@@ -1,0 +1,253 @@
+///| Tests for Wasm32 shadow-stack `$__sp` lower-bound guard (`WASM_STACK_GUARD = 0x10000`).
+
+///|
+fn wspg_bytes_find(hay : Array[Int], needle : Array[Int]) -> Int {
+  let hn = hay.length()
+  let nn = needle.length()
+  if nn == 0 {
+    return 0
+  }
+  let mut i = 0
+  while i + nn <= hn {
+    let mut j = 0
+    while j < nn && hay[i + j] == needle[j] {
+      j = j + 1
+    }
+    if j == nn {
+      return i
+    }
+    i = i + 1
+  }
+  -1
+}
+
+///|
+fn wspg_wasm_find(bs : Bytes, needle : Array[Int]) -> Int {
+  let hn = bs.length()
+  let nn = needle.length()
+  if nn == 0 {
+    return 0
+  }
+  let mut i = 0
+  while i + nn <= hn {
+    let mut j = 0
+    while j < nn && bs[i + j].to_int() == needle[j] {
+      j = j + 1
+    }
+    if j == nn {
+      return i
+    }
+    i = i + 1
+  }
+  -1
+}
+
+///|
+fn wspg_expected_guard(frame_size : Int, fp_local : Int) -> Array[Int] {
+  let out : Array[Int] = [0x23]
+  wasm_push_u32(out, 0)
+  out.push(0x41)
+  wasm_push_s32(out, frame_size)
+  out.push(0x6B)
+  out.push(0x22)
+  wasm_push_u32(out, fp_local)
+  out.push(0x41)
+  wasm_push_s32(out, WASM_STACK_GUARD)
+  out.push(0x48) // i32.lt_s
+  out.push(0x04) // if (void)
+  out.push(0x40)
+  out.push(0x00) // unreachable
+  out.push(0x0B) // end
+  out.push(0x20)
+  wasm_push_u32(out, fp_local)
+  out.push(0x24)
+  wasm_push_u32(out, 0)
+  out
+}
+
+///|
+fn wspg_unguarded_alloc(frame_size : Int, fp_local : Int) -> Array[Int] {
+  let out : Array[Int] = [0x23]
+  wasm_push_u32(out, 0)
+  out.push(0x41)
+  wasm_push_s32(out, frame_size)
+  out.push(0x6B)
+  out.push(0x22)
+  wasm_push_u32(out, fp_local)
+  out.push(0x24)
+  wasm_push_u32(out, 0)
+  out
+}
+
+///|
+fn wspg_first_code_body(bs : Bytes) -> Array[Int] {
+  let n = bs.length()
+  let mut pos = 8
+  while pos < n {
+    let sec_id = bs[pos].to_int()
+    pos = pos + 1
+    let (sec_len, sec_start) = wsimd_read_u32(bs, pos, n)
+    let sec_end = sec_start + sec_len
+    if sec_id == 10 {
+      let (_cnt, p0) = wsimd_read_u32(bs, sec_start, sec_end)
+      let (body_len, body_start) = wsimd_read_u32(bs, p0, sec_end)
+      let out : Array[Int] = []
+      let mut i = 0
+      while i < body_len && body_start + i < sec_end {
+        out.push(bs[body_start + i].to_int())
+        i = i + 1
+      }
+      return out
+    }
+    pos = sec_end
+  }
+  []
+}
+
+///| Skip the locals declaration header of a Wasm function body and return the first opcode index.
+fn wspg_body_code_start(body : Array[Int]) -> Int {
+  let n = body.length()
+  let mut p = 0
+  let mut nvec = 0
+  let mut shift = 0
+  while p < n {
+    let b = body[p]
+    p = p + 1
+    nvec = nvec | ((b & 0x7F) << shift)
+    if (b & 0x80) == 0 {
+      break
+    }
+    shift = shift + 7
+  }
+  let mut i = 0
+  while i < nvec && p < n {
+    while p < n {
+      let b = body[p]
+      p = p + 1
+      if (b & 0x80) == 0 {
+        break
+      }
+    }
+    if p < n {
+      p = p + 1 // valtype
+    }
+    i = i + 1
+  }
+  p
+}
+
+///|
+test "wasm_sp_guard_helper_encodings" {
+  assert_eq(WASM_STACK_GUARD, 65536)
+  assert_eq(WASM_STACK_BASE - WASM_STACK_GUARD, 131072)
+
+  let c0 : Array[Int] = []
+  wasm_emit_sp_alloc(c0, 0, 1)
+  assert_eq(c0.length(), 0)
+
+  let c32 : Array[Int] = []
+  wasm_emit_sp_alloc(c32, 32, 1)
+  assert_eq(c32, wspg_expected_guard(32, 1))
+
+  let cmax : Array[Int] = []
+  wasm_emit_sp_alloc(cmax, 131072, 2)
+  assert_eq(cmax, wspg_expected_guard(131072, 2))
+
+  let cover : Array[Int] = []
+  wasm_emit_sp_alloc(cover, 131073, 1)
+  assert_eq(cover, [0x00])
+
+  let cneg : Array[Int] = []
+  wasm_emit_sp_alloc(cneg, -16, 1)
+  assert_eq(cneg, [0x00])
+}
+
+///|
+test "wasm_sp_guard_leaf_and_framed_prologues" {
+  let leaf_ssa = "export function w $leaf(w %x) {\n@entry\n  %y =w add %x, 1\n  ret %y\n}\n"
+  let leaf_wasm = emit_wasm_from_ssa_opts(leaf_ssa, false)
+  let leaf_body = wspg_first_code_body(leaf_wasm)
+  wp_assert(leaf_body.length() > 0, "leaf code body present")
+  wp_assert(wspg_bytes_find(leaf_body, [0x23, 0x00]) < 0, "leaf must not emit global.get 0")
+  wp_assert(wspg_bytes_find(leaf_body, [0x24, 0x00]) < 0, "leaf must not emit global.set 0")
+  wp_assert(wspg_bytes_find(leaf_body, [0x41, 0x80, 0x80, 0x04, 0x48]) < 0, "leaf must not emit guard")
+
+  let framed_ssa =
+    #|export function l $framed(l %v) {
+    #|@entry
+    #|  %slot =l alloc8 32
+    #|  storel %v, %slot
+    #|  %out =l loadl %slot
+    #|  call $sink(l %slot)
+    #|  ret %out
+    #|}
+    #|function $sink(l %p) {
+    #|@entry
+    #|  ret
+    #|}
+    #|
+  let framed_wasm = emit_wasm_from_ssa_opts(framed_ssa, false)
+  let framed_body = wspg_first_code_body(framed_wasm)
+  let start = wspg_body_code_start(framed_body)
+  wp_assert(framed_body[start] == 0x23 && framed_body[start + 1] == 0x00, "framed prologue starts with global.get 0")
+  // Extract fp_local from the emitted guard sequence and verify exact bytes before global.set 0.
+  let guard_idx = wspg_bytes_find(framed_body, [0x41, 0x80, 0x80, 0x04, 0x48, 0x04, 0x40, 0x00, 0x0B])
+  wp_assert(guard_idx > start, "framed prologue must emit 0x10000 i32.lt_s if unreachable end")
+  let gset_idx = wspg_bytes_find(framed_body, [0x24, 0x00])
+  wp_assert(gset_idx > guard_idx + 9, "global.set 0 must appear strictly after the guard block")
+  let fp_local = framed_body[guard_idx - 1]
+  let want = wspg_expected_guard(32, fp_local)
+  wp_assert(wspg_bytes_find(framed_body, want) == start, "framed prologue must match wasm_emit_sp_alloc bytes")
+  wp_assert(wspg_bytes_find(framed_body, wspg_unguarded_alloc(32, fp_local)) < 0, "no unguarded $__sp sub")
+}
+
+///|
+test "wasm_sp_guard_exact_max_and_oversized_frames" {
+  let max_ssa =
+    #|export function w $max_frame(w %x) {
+    #|@entry
+    #|  %slot =l alloc16 131072
+    #|  storew %x, %slot
+    #|  call $sink(l %slot)
+    #|  %r =w loadw %slot
+    #|  ret %r
+    #|}
+    #|function $sink(l %p) {
+    #|@entry
+    #|  ret
+    #|}
+    #|
+  let max_wasm = emit_wasm_from_ssa_opts(max_ssa, false)
+  let max_body = wspg_first_code_body(max_wasm)
+  let max_start = wspg_body_code_start(max_body)
+  wp_assert(max_body[max_start] == 0x23 && max_body[max_start + 1] == 0x00, "exact 128 KiB frame stays guarded, not bare trap")
+  let max_guard = wspg_bytes_find(max_body, [0x41, 0x80, 0x80, 0x04, 0x48, 0x04, 0x40, 0x00, 0x0B])
+  wp_assert(max_guard > max_start, "exact 128 KiB frame must include 0x10000 guard")
+
+  let cases = [
+    "export function w $over(w %x) {\n@entry\n  %s =l alloc16 131088\n  call $sink(l %s)\n  ret %x\n}\nfunction $sink(l %p) {\n@entry\n  ret\n}\n",
+    "export function w $over_u32(w %x) {\n@entry\n  %s =l alloc8 2147483648\n  call $sink(l %s)\n  ret %x\n}\nfunction $sink(l %p) {\n@entry\n  ret\n}\n",
+    "export function w $over_sum(w %x) {\n@entry\n  %a =l alloc8 1100000000\n  %b =l alloc8 1100000000\n  call $sink(l %a)\n  call $sink(l %b)\n  ret %x\n}\nfunction $sink(l %p) {\n@entry\n  ret\n}\n",
+  ]
+  let mut ci = 0
+  while ci < cases.length() {
+    let wasm = emit_wasm_from_ssa_opts(cases[ci], false)
+    let body = wspg_first_code_body(wasm)
+    let start = wspg_body_code_start(body)
+    wp_assert(body.length() > start && body[start] == 0x00, "oversized frame must start with unreachable")
+    wp_assert(wspg_bytes_find(body, [0x24, 0x00]) < 0, "oversized frame must not write global 0")
+    wp_assert(wspg_wasm_find(wasm, [0x23, 0x00, 0x41, 0x80, 0x80, 0x04]) < 0, "oversized frame skips dynamic check")
+    ci = ci + 1
+  }
+}
+
+///|
+test "wasm_sp_guard_p2_int_format_helpers" {
+  let its_body = wasm_build_int_to_str_body(0)
+  wp_assert(wspg_bytes_find(its_body, wspg_expected_guard(32, 1)) >= 0, "int_to_str must use guarded sp alloc")
+  wp_assert(wspg_bytes_find(its_body, wspg_unguarded_alloc(32, 1)) < 0, "int_to_str must not keep unguarded sp alloc")
+
+  let sb_body = wasm_build_strbuf_push_int_body(0)
+  wp_assert(wspg_bytes_find(sb_body, wspg_expected_guard(32, 2)) >= 0, "strbuf_push_int must use guarded sp alloc")
+  wp_assert(wspg_bytes_find(sb_body, wspg_unguarded_alloc(32, 2)) < 0, "strbuf_push_int must not keep unguarded sp alloc")
+}

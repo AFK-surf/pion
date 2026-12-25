@@ -11367,6 +11367,170 @@ assert(ghInst.exports.run() === 314, "good_hyphen_field run mismatch");
 console.log("  wave_p3_plugin_abi (dev+rel+prof+ws+sf+CAS+override+traps+custom_imports+r2+r3): OK");
 ' "$P3_DIR/ws_plugin_dev.wasm" "$P3_DIR/ws_plugin_rel.wasm" "$P3_DIR/ws_default.wasm" "$P3_DIR/ws_nomain.wasm" "$P3_DIR/ws_entry.wasm" "$P3_DIR/ws_plugin_prof.wasm" "$P3_DIR/sf_default.wasm" "$P3_DIR/sf_nomain.wasm" "$P3_DIR/sf_trap.wasm" "$P3_DIR/sf_nomain_trap.wasm" "$P3_DIR/sf_plugin.wasm" "$P3_DIR/user_override.wasm" "$P3_DIR/custom_alloc_dev.wasm" "$P3_DIR/custom_alloc_rel.wasm" "$P3_DIR/abi_sym_collision.wasm" "$P3_DIR/coexist_dev.wasm" "$P3_DIR/coexist_rel.wasm" "$P3_DIR/coexist_rc.wasm" "$P3_DIR/coexist_alloc.wasm" "$P3_DIR/good_hyphen_field.wasm" "$PION_WASM_RT"
 
+echo "=== P29-C: Wasm32 Shadow-Stack Lower-Bound Guard (0x10000 unreachable, zero guard corruption) ==="
+cat > "$TMP_DIR/sp_guard.pion" <<'EOF'
+fn make_opt(x : Int64) -> Option[Int64] {
+  if x % 2L == 0L { Some(x) } else { Some(x + 1L) }
+}
+
+fn small_inner(x : Int64) -> Int64 {
+  let a = make_opt(x)
+  match a { Some(v) => v None => 0L }
+}
+
+fn rec_inner(n : Int, seed : Int64) -> Int64 {
+  if n <= 0 {
+    return seed
+  }
+  let a = make_opt(seed)
+  let b = make_opt(seed + 1L)
+  let c = make_opt(seed + 2L)
+  let d = make_opt(seed + 3L)
+  let r = rec_inner(n - 1, seed + 1L)
+  let mut s = r
+  match a { Some(v) => { s = s + v } None => () }
+  match b { Some(v) => { s = s + v } None => () }
+  match c { Some(v) => { s = s + v } None => () }
+  match d { Some(v) => { s = s + v } None => () }
+  s
+}
+
+fn rec_fmt_inner(n : Int, mode : Int, v : Int64) -> Int {
+  if n <= 0 {
+    if mode == 1 {
+      return v.to_string().length()
+    } else if mode == 2 {
+      let sb = StringBuilder::new()
+      sb.write_string(v.to_string())
+      return sb.to_string().length()
+    }
+    return 1
+  }
+  let a = make_opt(v)
+  let r = rec_fmt_inner(n - 1, mode, v)
+  match a { Some(_x) => r None => r }
+}
+
+fn rec_fmt_pad_outer(n : Int, mode : Int, v : Int64) -> Int {
+  let a = make_opt(v)
+  let r = rec_fmt_inner(n, mode, v)
+  match a { Some(_x) => r None => r }
+}
+
+pub extern "C" fn rec_stack(n : Int, seed : Int64) -> Int64 { rec_inner(n, seed) }
+pub extern "C" fn small_stack(x : Int64) -> Int64 { small_inner(x) }
+pub extern "C" fn rec_fmt(n : Int, mode : Int, v : Int64) -> Int { rec_fmt_inner(n, mode, v) }
+pub extern "C" fn rec_fmt_pad(n : Int, mode : Int, v : Int64) -> Int { rec_fmt_pad_outer(n, mode, v) }
+EOF
+SPG_WASM="$TMP_DIR/sp_guard.wasm"
+"$PIONC" build --release --target wasm32 -o "$SPG_WASM" "$TMP_DIR/sp_guard.pion"
+node --input-type=module -e '
+import fs from "node:fs";
+import assert from "node:assert/strict";
+import { createPionRuntime } from "'"$ROOT_DIR"'/runtime/pion_wasm_rt.mjs";
+
+const wasmBytes = fs.readFileSync(process.argv[1]);
+assert(WebAssembly.validate(wasmBytes), "sp_guard.wasm failed WebAssembly.validate()");
+
+// Inspect emitted bytecode: every global.set 0 after i32.sub must be guarded by 0x10000 i32.lt_s.
+const guardSeq = [0x41, 0x80, 0x80, 0x04, 0x48, 0x04, 0x40, 0x00, 0x0B];
+let guardedAllocs = 0;
+for (let i = 0; i + 10 < wasmBytes.length; i++) {
+  if (wasmBytes[i] === 0x23 && wasmBytes[i + 1] === 0x00 && wasmBytes[i + 2] === 0x41) {
+    let j = i + 3;
+    while (wasmBytes[j] & 0x80) j++;
+    j++;
+    if (wasmBytes[j] === 0x6B && wasmBytes[j + 1] === 0x22) {
+      j += 2;
+      while (wasmBytes[j] & 0x80) j++;
+      j++;
+      const ok = guardSeq.every((b, k) => wasmBytes[j + k] === b);
+      assert(ok, "unguarded $__sp allocation at byte " + i);
+      guardedAllocs++;
+    }
+  }
+}
+assert(guardedAllocs >= 3, "expected guarded prologue + int_to_str/strbuf_push_int, got " + guardedAllocs);
+
+const mkInst = async () => {
+  const rt = createPionRuntime({});
+  const { instance } = await WebAssembly.instantiate(wasmBytes, rt.imports);
+  rt.bindExports(instance.exports);
+  return instance;
+};
+const guardDirtyOff = (inst) => {
+  const u8 = new Uint8Array(inst.exports.memory.buffer);
+  for (let i = 0; i < 0x10000; i++) {
+    if (u8[i] !== 0) return i;
+  }
+  return -1;
+};
+const expectedRec = (n, seed) => {
+  let acc = seed + BigInt(n);
+  for (let k = n - 1; k >= 0; k--) {
+    const s = seed + BigInt(k);
+    for (let o = 0n; o < 4n; o++) {
+      const x = s + o;
+      acc += (x % 2n === 0n) ? x : x + 1n;
+    }
+  }
+  return acc;
+};
+
+// 1. Exact normal recursion up to shadow-stack limit returns exact value with zero guard writes.
+const insNorm = await mkInst();
+const normVal = insNorm.exports.rec_stack(10, 1n);
+assert.equal(normVal, expectedRec(10, 1n), "normal recursion mismatch");
+assert.equal(guardDirtyOff(insNorm), -1, "normal recursion touched guard region");
+
+let lo = 10, hi = 2000;
+while (lo < hi) {
+  const mid = (lo + hi + 1) >> 1;
+  const ins = await mkInst();
+  try { ins.exports.rec_stack(mid, 1n); lo = mid; } catch { hi = mid - 1; }
+}
+assert(lo >= 50 && lo < 1000, "unexpected rec_stack maxOk=" + lo);
+const insMax = await mkInst();
+assert.equal(insMax.exports.rec_stack(lo, 1n), expectedRec(lo, 1n), "maxOk recursion mismatch");
+assert.equal(guardDirtyOff(insMax), -1, "maxOk recursion touched guard region");
+
+// 2. One frame past the limit traps with unreachable (NOT out of bounds), leaves [0..0x10000) all zeros,
+//    and does not corrupt $__sp below 0x10000 (subsequent small_stack succeeds when room remains).
+const insTrap = await mkInst();
+let trapErr = null;
+try { insTrap.exports.rec_stack(lo + 1, 1n); } catch (e) { trapErr = e; }
+assert(trapErr instanceof WebAssembly.RuntimeError, "expected RuntimeError, got " + trapErr);
+assert(/unreachable/.test(trapErr.message), "expected unreachable trap, got " + trapErr.message);
+assert(!/out of bounds/i.test(trapErr.message), "must not wrap to memory OOB: " + trapErr.message);
+assert.equal(guardDirtyOff(insTrap), -1, "trapped recursion corrupted guard region [0..0x10000)");
+const after = insTrap.exports.small_stack(42n);
+assert.equal(after, 42n, "post-trap small_stack failed (possible $__sp corruption)");
+assert.equal(guardDirtyOff(insTrap), -1, "post-trap small_stack corrupted guard region");
+
+// 3. Pure-Wasm int_to_str / strbuf_push_int general paths return exact value and respect 0x10000 guard.
+const negBig = -1234567890123n;
+let flo = 10, fhi = 10000;
+while (flo < fhi) {
+  const mid = (flo + fhi + 1) >> 1;
+  const ins = await mkInst();
+  try { ins.exports.rec_fmt(mid, 0, negBig); flo = mid; } catch { fhi = mid - 1; }
+}
+for (const mode of [1, 2]) {
+  const insOk = await mkInst();
+  assert.equal(insOk.exports.rec_fmt(flo - 1, mode, negBig), 14, "rec_fmt mode=" + mode + " ok mismatch");
+  assert.equal(guardDirtyOff(insOk), -1, "rec_fmt mode=" + mode + " ok touched guard region");
+  // One extra frame past flo leaves < 32 B; trap must be unreachable with clean [0..0x10000).
+  const insT = await mkInst();
+  let e = null;
+  try { insT.exports.rec_fmt_pad(flo, mode, negBig); } catch (x) { e = x; }
+  assert(e instanceof WebAssembly.RuntimeError && /unreachable/.test(e.message) && !/out of bounds/i.test(e.message),
+    "rec_fmt_pad mode=" + mode + " unexpected error: " + e);
+  assert.equal(guardDirtyOff(insT), -1, "rec_fmt_pad mode=" + mode + " corrupted guard region");
+}
+
+console.log("  shadow_stack_guard: guardedAllocs=" + guardedAllocs + " recMaxOk=" + lo + " fmtMaxOk=" + flo + " (unreachable, guard=0): OK");
+' "$SPG_WASM"
+
 flush_each_rt
 ) > "$TMP_DIR/seg8.log" 2>&1 &
 SEG_PIDS="$SEG_PIDS $!"

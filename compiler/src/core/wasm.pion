@@ -9,6 +9,7 @@ let WASM_TY_F32 : Int = 3
 let WASM_TY_F64 : Int = 4
 let WASM_TY_V128 : Int = 5
 
+let WASM_STACK_GUARD : Int = 65536 // 0x10000 (64KB low-address guard region)
 let WASM_STACK_BASE : Int = 196608 // 0x30000 (64KB guard + 128KB shadow stack)
 let WASM_DATA_BASE : Int = 196608 // 0x30000
 // Wasm32 runtime ABI version (v6: tagged slot drop masks stored as `-1 - mask` (bit 31 set, 1 B sLEB for small masks); v5: 288B __pion_slab_ctl w/ Frontier/Sub-Arena heap_top at +280 + 18 O(1) medium buckets + 4 KiB-aligned coalescing huge freelist at +276 with low-address front-carving & exact min_grow + 32B linear-memory PionChannel ring buffer + dual-key wymix64 Map hash + flat inline RC struct arrays + iterative drop worklist)
@@ -5930,6 +5931,38 @@ fn wasm_emit_jump_to(
 }
 
 ///|
+///| Emit a guarded shadow-stack frame allocation (`$__sp -= frame_size`).
+///| Traps with `unreachable` before updating `$__sp` if `frame_size` exceeds the
+///| 128 KiB shadow stack or the new pointer would fall below `WASM_STACK_GUARD` (`0x10000`).
+fn wasm_emit_sp_alloc(code : Array[Int], frame_size : Int, fp_local : Int) -> Unit {
+  if frame_size == 0 {
+    return
+  }
+  if frame_size < 0 || frame_size > WASM_STACK_BASE - WASM_STACK_GUARD {
+    code.push(0x00) // unreachable
+    return
+  }
+  code.push(0x23) // global.get 0 ($__sp)
+  wasm_push_u32(code, 0)
+  code.push(0x41) // i32.const frame_size
+  wasm_push_s32(code, frame_size)
+  code.push(0x6B) // i32.sub
+  code.push(0x22) // local.tee $fp
+  wasm_push_u32(code, fp_local)
+  code.push(0x41) // i32.const WASM_STACK_GUARD (0x10000)
+  wasm_push_s32(code, WASM_STACK_GUARD)
+  code.push(0x48) // i32.lt_s (signed: also catches negative wrap)
+  code.push(0x04) // if (void)
+  code.push(0x40)
+  code.push(0x00) // unreachable
+  code.push(0x0B) // end
+  code.push(0x20) // local.get $fp
+  wasm_push_u32(code, fp_local)
+  code.push(0x24) // global.set 0 ($__sp) (commit only after guard passes)
+  wasm_push_u32(code, 0)
+}
+
+///|
 fn wasm_emit_epilogue(fctx : WasmFnCtx, code : Array[Int]) -> Unit {
   fctx.last_set_pos = -1
   fctx.last_set_promoted = false
@@ -9177,17 +9210,28 @@ fn wasm_compile_func_checked(
             } else {
               4
             }
-            let sz = if inst.args.length() > 0 {
-              wasm_parse_int64(inst.args[0]).to_int()
+            let max_frame = WASM_STACK_BASE - WASM_STACK_GUARD
+            let sz64 = if inst.args.length() > 0 {
+              wasm_parse_int64(inst.args[0])
             } else {
-              8
+              8L
             }
             frame_off = wasm_align_up(frame_off, align)
             if drid >= 0 {
               alloc_offsets.set(drid, frame_off)
               rt.flags[drid] = rt.flags[drid] | WASM_RF_ALLOC_OFF
             }
-            frame_off = frame_off + (if sz < 1 { 4 } else { sz })
+            if sz64 > max_frame.to_int64() || frame_off > max_frame {
+              frame_off = max_frame + 16
+            } else {
+              let sz = sz64.to_int()
+              let add = if sz < 1 { 4 } else { sz }
+              if add > max_frame - frame_off {
+                frame_off = max_frame + 16
+              } else {
+                frame_off = frame_off + add
+              }
+            }
           }
         }
         ii = ii + 1
@@ -9574,17 +9618,13 @@ fn wasm_compile_func_checked(
 
   let code : Array[Int] = []
   // Function prologue: allocate shadow stack frame
-  if frame_size > 0 {
-    code.push(0x23) // global.get 0 ($__sp)
-    wasm_push_u32(code, 0)
-    code.push(0x41) // i32.const frame_size
-    wasm_push_s32(code, frame_size)
-    code.push(0x6B) // i32.sub
-    code.push(0x22) // local.tee $fp
-    wasm_push_u32(code, fp_local)
-    code.push(0x24) // global.set 0 ($__sp)
-    wasm_push_u32(code, 0)
-  }
+  if frame_size < 0 || frame_size > WASM_STACK_BASE - WASM_STACK_GUARD {
+    wasm_emit_sp_alloc(code, frame_size, fp_local)
+    code.push(0x0B) // end function (unreachable on entry; skip dead epilogue/body)
+  } else {
+    if frame_size > 0 {
+      wasm_emit_sp_alloc(code, frame_size, fp_local)
+    }
 
   if nb == 0 {
     if f.ret_ty != WASM_TY_VOID {
@@ -9675,6 +9715,7 @@ fn wasm_compile_func_checked(
     }
   }
   code.push(0x0B) // end function
+  }
 
   // Encode local declarations (run-length encoded) + code
   let rle_cnt : Array[Int] = []
