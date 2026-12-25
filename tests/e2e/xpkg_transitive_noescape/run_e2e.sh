@@ -46,10 +46,11 @@ m = re.search(r"function [^\n]*_fn_main\([^\n]*\)\s*\{(.*?)\n\}", ssa, re.S)
 assert m, "main not found"
 body = m.group(1)
 fills = re.findall(r"call \$\S*Key__fill\((l [^,]+),", body)
-heap = [a for a in fills if a == "l 0"]
+heap = [a for a in fills if re.search(re.escape(a[2:]) + r" =l call \$pion_alloc_", body)]
 # Since pionc-v0.47, Router::maybe -> Option[Key] copies the four-field POD val struct
 # into wide %__sret. Key::fill uses a stack slot, but rs.push(r.maybe(...)) still boxes
-# eight returned keys. Only ten escaping cases and Router::new pass `l 0` to Key::fill.
+# eight returned keys. Only ten escaping cases and Router::new pass a heap box to Key::fill, which
+# only builds and so never gets a null slot (pionc-v0.50).
 assert len(fills) >= 13 and len(heap) == 11, "Key::fill sret args %s:\n%s" % (fills, body)
 assert "_fn_address(" in body, "address call not found:\n" + body
 print("xpkg_transitive_noescape SSA: %d Key::fill calls, %d heap sret (negatives only)" % (len(fills), len(heap)))

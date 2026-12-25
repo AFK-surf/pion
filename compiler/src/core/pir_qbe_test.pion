@@ -5651,6 +5651,71 @@ fn pir_sret_choose_scalar(a : PirSretScalar3, b : PirSretScalar3, left : Bool) -
 }
 
 ///|
+test "sret val struct: only functions that may return an existing struct take a null slot" {
+  let mk =
+    #|pub val struct V { pub a : Int64; pub b : Int64; pub s : String }
+    #|pub struct Box { pub mut v : V }
+    #|pub fn build(x : Int64, k : Int) -> V {
+    #|  while x < 0L { return V::{ a: 0L - x, b: x, s: "n" + k.to_string() } }
+    #|  match k {
+    #|    0 => V::{ a: x, b: 1L, s: "z" }
+    #|    _ => { let y = x * 2L; V::{ a: y, b: x, s: "k" + k.to_string() } }
+    #|  }
+    #|}
+    #|pub fn pick(p : V, q : V, l : Bool) -> V { while l { return p }; q }
+    #|pub fn early(p : V, x : Int64) -> V { while x == 0L { return p }; V::{ a: x, b: x, s: p.s } }
+    #|pub fn zero(k : Int) -> V { while k < 0 { return V::{ a: 1L, b: 0L, s: "" } }; V::{ a: 0L, b: 0L, s: "" } }
+    #|pub fn upd(p : V, x : Int64) -> V { while x < 0L { return V::{ ..p, b: x } }; V::{ ..p, a: x } }
+    #|pub fn fwd(x : Int64, k : Int) -> V { while x < 0L { return build(1L, k) }; build(x + 1L, k) }
+    #|pub fn local(x : Int64) -> V { while x < 0L { return local(0L) }; let v = V::{ a: x, b: x, s: "l" }; v }
+  let use_ =
+    #|pub fn put(b : Box, k : Int) -> Unit {
+    #|  b.v = build(3L, k)
+    #|  b.v = pick(b.v, b.v, k > 0)
+    #|  b.v = early(b.v, 0L)
+    #|  b.v = zero(k)
+    #|  b.v = upd(b.v, 4L)
+    #|  b.v = fwd(5L, k)
+    #|  b.v = local(6L)
+    #|}
+    #|pub fn as_value(k : Int) -> V {
+    #|  let f : (Int64, Int) -> V = build
+    #|  let g : (V, V, Bool) -> V = pick
+    #|  g(f(1L, k), f(2L, k), k > 0)
+    #|}
+  let cr = check_source_files_full("p_slot", ["mk.pion", "use.pion"], [mk, use_])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "").ssa
+  let body = fn(name : String) -> String {
+    let i = pir_test_find_from(ssa, " " + name + "(", 0)
+    assert_true(i >= 0, name + " missing")
+    ssa.slice(i, pir_test_find_from(ssa, "\n}\n", i))
+  }
+  assert_true(!body("$pion_fn_build").contains("%__sret, 0"), body("$pion_fn_build"))
+  for n in ["pick", "early", "zero", "upd", "fwd", "local"] {
+    assert_true(body("$pion_fn_" + n).contains("ceql %__sret, 0"), n + " takes a null slot")
+    assert_true(body("$pion_fn_put").contains("call $pion_fn_" + n + "(l 0"), n + " is handed a null slot")
+  }
+  assert_true(!ssa.contains("call $pion_fn_build(l 0"), "build is never handed a null slot")
+  assert_true(!ssa.contains("call $pion_fn_build(l %__sret"), "fwd allocates before its tail call to build")
+  // Another file, and another package, know it from the function's row alone.
+  match cli_prepare_qbe_units("p_slot", ["mk.pion", "use.pion"], [mk, use_]) {
+    Ok(prep) => {
+      let unit = emit_qbe_unit(prep, 1, true)
+      assert_true(unit.contains("call $pion_fn_pick(l 0") && unit.contains("call $pion_fn_build(l %"), unit)
+      assert_true(!unit.contains("call $pion_fn_build(l 0"), unit)
+    }
+    Err(e) => assert_true(false, e)
+  }
+  let stub = emit_pion_stub_ex_tc(cr.pkg, cr.tc, "", "")
+  for l in stub.split("\n") {
+    if l.starts_with("// @pion-feff build|") { assert_true(!l.contains("p1"), l) }
+    if l.starts_with("// @pion-feff pick|") { assert_true(l.ends_with("p1"), l) }
+  }
+  assert_true(stub.contains("// @pion-feff pick|"), stub)
+}
+
+///|
 test "pir_sret_val_struct_ssa_wasm_and_runtime" {
   // 1. Runtime semantics: scalar + RC (1-field & multi-field) sret, tail-call forwarding
   // (stack & %__sret=0 escaping), choose via fn value, copy_ret, discarded return,
@@ -5743,7 +5808,11 @@ test "pir_sret_val_struct_ssa_wasm_and_runtime" {
   assert_true(res_nat.ssa.contains("function l $pion_fn_mk_vs17(l %p0)"), "Vs17 (17 words) must stay boxed")
   assert_true(res_nat.ssa.contains("function l $pion_fn_mk_vsrc1(l %__sret,"), "VsRc1 (1 RC field) must use sret")
   assert_true(res_nat.ssa.contains("function l $pion_fn_mk_vsrc(l %__sret,"), "VsRc must use sret")
-  assert_true(res_nat.ssa.contains("@sret_vs_alloc_"), "sret val struct construct exit must emit lazy null-check alloc")
+  let mk_i = pir_test_find_from(res_nat.ssa, "function l $pion_fn_mk_vs2(", 0)
+  let mk_body = res_nat.ssa.slice(mk_i, pir_test_find_from(res_nat.ssa, "\n}\n", mk_i))
+  assert_true(!mk_body.contains("%__sret, 0") && !mk_body.contains("$pion_alloc"), "mk_vs2 only builds, so it fills %__sret without a test:\n" + mk_body)
+  assert_true(res_nat.ssa.contains("@sret_vs_alloc_"), "tail_vs2 may hold a null slot: it allocates before mk_vs2")
+  assert_true(!res_nat.ssa.contains("call $pion_fn_mk_vs2(l 0,"), "mk_vs2 never gets a null slot")
   assert_true(res_nat.ssa.contains("@sret_vs_pass_"), "choose_vs2 must emit zero-alloc pass-through when %__sret == 0")
   let ch_i = pir_test_find_from(res_nat.ssa, "function l $pion_fn_choose_vs2(", 0)
   assert_true(ch_i >= 0, "choose_vs2 missing")
@@ -8284,10 +8353,10 @@ test "wide sret branch payload forwarding and escaping values" {
       assert_true(calls[1].split("jnz ")[0].contains("loadl " + dst) && code.contains("storel 7,"), code)
     }
   }
-  assert_true(body("five").contains("call $pion_fn_tail_large(l 0,"), body("five"))
+  assert_true(body("five").contains("call $pion_alloc_uninit(w 40,") && body("five").contains("call $pion_fn_tail_large(l %"), body("five"))
   // Err carries a boxed payload even when the Ok payload is wide.
   assert_true(body("err").contains(call + "0,"), body("err"))
-  assert_true(body("owned").contains("call $pion_fn_tail_ref(l 0,"), body("owned"))
+  assert_true(body("owned").contains("call $pion_alloc_uninit(w 16,") && body("owned").contains("call $pion_fn_tail_ref(l %"), body("owned"))
   assert_true(body("keep").split(call + "0,").length() == 4, body("keep"))
 }
 
@@ -12495,9 +12564,9 @@ test "inline struct Option[8B] SSA, negatives, and Wasm32 layout" {
     assert_true(sb.length() > 0 && (pqt_has_box(sb) || sb.contains("pion_alloc") || sb.contains("w_box2")), lbl + " set_boxed generic must box Option:\n" + sb)
     let mvo = pir_test_extract_fn_ssa(ssa, "fn_mk_valopt(")
     let mvo_ok = if lbl == "native" {
-      mvo.contains("box2") && mvo.contains("pion_alloc_uninit(w 8, w 4100, l 1)")
+      mvo.contains("box2") && mvo.contains(", %__sret")
     } else {
-      mvo.contains("__pion_rtw2_box2") && mvo.contains("pion_alloc_uninit(w 8, w 4, l $pion_drop_slots_1)")
+      mvo.contains("__pion_rtw2_box2") && mvo.contains(", %__sret")
     }
     assert_true(mvo.length() > 0 && mvo_ok && !mvo.contains("pion_alloc_uninit(w 16, w 4, l 0)"), lbl + " mk_valopt must box Option inside 8 B val struct:\n" + mvo)
   }

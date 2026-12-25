@@ -209,8 +209,38 @@ fn qbe_prepare_sret_val_call(
     (qbe_alloc_sret_agg_stack_slot(g, si.field_tys, pe.rc_scopes.length() - 1), true, "", 0)
   } else if dest.length() == 0 {
     (qbe_alloc_raw_stack_buf(g, si.field_names.length() * 8), false, "", 0)
-  } else {
+  } else if callee is CItem(key, _, _) && qbe_sret_callee_may_pass(g, pe.lg, key) {
     ("0", false, "", 0)
+  } else {
+    (qbe_alloc_sret_val_struct_box(g, si), false, "", 0)
+  }
+}
+
+///|
+/// Whether the `val struct` function `item` of `pkg` takes a null result slot.
+/// Callers that miss its row pass a slot, which every such function accepts.
+fn qbe_sret_fn_may_pass(g : QbeGen, pkg : String, item : String, tc : TypeChecker, fd : FnDecl) -> Bool {
+  if pkg != g.tc.pkg_name { return sig_xpkg_ret_may_pass(tc, item) }
+  match g.unit_fn_effects.get(item) {
+    Some(eff) => eff.ret_pass
+    None => pir_same_file_allowed(g, pkg, item) && fn_ret_may_pass(fd)
+  }
+}
+
+///|
+fn qbe_sret_callee_may_pass(g : QbeGen, lg : LG, key : String) -> Bool {
+  match pir_lookup_citem_fn(g, lg, key) {
+    Some((pkg, item, tc, fi)) => qbe_sret_fn_may_pass(g, pkg, item, tc, fi.decl)
+    None => false
+  }
+}
+
+///|
+fn qbe_fn_value_may_pass(g : QbeGen, finfo : FnInfo, decl_pkg : String) -> Bool {
+  let pkg = if decl_pkg == "" { g.tc.pkg_name } else { decl_pkg }
+  match lg_tc(pir_get_lg(g), pkg) {
+    Some(tc) => qbe_sret_fn_may_pass(g, pkg, stub_fn_key(finfo.decl), tc, finfo.decl)
+    None => false
   }
 }
 
@@ -362,8 +392,9 @@ fn qbe_alloc_sret_val_struct_box(g : QbeGen, si : StructInfo) -> String {
   qbe_emit_alloc_uninit_tail(g, payload_sz, drop_arg, "alloc:val_struct")
 }
 
-///|
+///| `%__sret`, or a fresh box where the caller may have passed none.
 fn qbe_emit_sret_val_struct_dst(g : QbeGen, si : StructInfo) -> String {
+  if !g.sret_nullable { return "%__sret" }
   let pred_lbl = g.cur_lbl
   let is_null = qbe_tmp(g)
   let l_alloc = qbe_lbl(g, "sret_vs_alloc")
@@ -450,6 +481,10 @@ fn pir_emit_val_struct_noop_update(
   }
   let (l_hit, l_alloc, l_done, tl_mark) = (qbe_lbl(g, "upd_hit"), qbe_lbl(g, "upd_alloc"), qbe_lbl(g, "upd_done"), g.tl_regs.length())
   let preds : Array[String] = []; let pvals : Array[String] = []
+  if is_sret && !g.sret_nullable {
+    fill("%__sret"); pir_tl_trunc(g, tl_mark); pir_drop_temps(pe, bt); pir_drop_temps(pe, ub_temps)
+    return "%__sret"
+  }
   if is_sret {
     let (l_chk, l_sret, is_null) = (qbe_lbl(g, "upd_chk"), qbe_lbl(g, "upd_sret"), qbe_tmp(g))
     qbe_emit(g, is_null + " =w ceql %__sret, 0"); qbe_emit_term_jnz(g, is_null, l_chk, l_sret)
@@ -485,6 +520,10 @@ fn qbe_emit_sret_val_struct_pass_or_copy(
   ret_ty : Ty,
   si : StructInfo,
 ) -> String {
+  if !g.sret_nullable {
+    qbe_emit_copy_sret_val_struct(g, qval(reg, ret_ty), ret_ty, si, "%__sret")
+    return "%__sret"
+  }
   let is_null = qbe_tmp(g)
   let l_pass = qbe_lbl(g, "sret_vs_pass")
   let l_copy = qbe_lbl(g, "sret_vs_copy")
