@@ -566,6 +566,10 @@ fn pir_can_stack_alloc_agg(
               qbe_ty_is_stack_sum(g, ty2) &&
               pir_can_stack_alloc_agg(g, e, pod_only=true, blk_opt=Some(tb2), mut_vars_opt=mut_vars_opt) &&
               pir_can_stack_alloc_agg(g, e, pod_only=true, blk_opt=Some(eb2), mut_vars_opt=mut_vars_opt)
+            LSMatch(_, _, arms2, d2, ty2) if d2 == vn && (match mut_vars_opt { Some(mv) => !mv.contains(d2); None => true }) =>
+              match mut_vars_opt { Some(mv) => qbe_stack_sum_arms_ok(g, ty2, arms2, mv); None => false }
+            LSLet(d2, _, rhs) if d2 == vn && (match mut_vars_opt { Some(mv) => !mv.contains(d2); None => true }) =>
+              pir_can_stack_alloc_agg(g, rhs, pod_only=true)
             _ => false
           }
         Some(te) => pir_can_stack_alloc_agg(g, te, pod_only=true)
@@ -987,19 +991,27 @@ fn pir_collect_agg_cands_pass1(
           }
         }
       LSIf(_, tb, eb, dest, ty) => {
-        if dest.length() > 0 && !mut_vars.contains(dest) && !cand_set.contains(dest) &&
-          (qbe_sret_val_struct_pod(g, ty) is Some(_) || (qbe_ty_is_stack_sum(g, ty) &&
-          pir_can_stack_alloc_agg(g, LVar("", ty), pod_only=true, blk_opt=Some(tb), mut_vars_opt=Some(mut_vars)) &&
-          pir_can_stack_alloc_agg(g, LVar("", ty), pod_only=true, blk_opt=Some(eb), mut_vars_opt=Some(mut_vars)))) {
-          cand_set.set(dest, true)
-          cand_order.push(dest)
+        if dest.length() > 0 && !mut_vars.contains(dest) && !cand_set.contains(dest) {
+          if qbe_wide_branch_blk_ok(g, ty, tb, mut_vars) && qbe_wide_branch_blk_ok(g, ty, eb, mut_vars) {
+            cand_set.set(dest, false)
+            cand_order.push(dest)
+          } else if qbe_sret_val_struct_pod(g, ty) is Some(_) || (qbe_ty_is_stack_sum(g, ty) &&
+            pir_can_stack_alloc_agg(g, LVar("", ty), pod_only=true, blk_opt=Some(tb), mut_vars_opt=Some(mut_vars)) &&
+            pir_can_stack_alloc_agg(g, LVar("", ty), pod_only=true, blk_opt=Some(eb), mut_vars_opt=Some(mut_vars))) {
+            cand_set.set(dest, true)
+            cand_order.push(dest)
+          }
         }
         pir_collect_agg_cands_pass1(g, lg, tb, mut_vars, bv_cands, cand_order, cand_set)
         pir_collect_agg_cands_pass1(g, lg, eb, mut_vars, bv_cands, cand_order, cand_set)
       }
       LSMatch(_, sty, arms, mdest, mty) => {
-        if mdest.length() > 0 && !mut_vars.contains(mdest) && !cand_set.contains(mdest) && qbe_sret_val_struct_pod(g, mty) is Some(_) {
-          cand_set.set(mdest, true); cand_order.push(mdest)
+        if mdest.length() > 0 && !mut_vars.contains(mdest) && !cand_set.contains(mdest) {
+          if qbe_wide_branch_arms_ok(g, mty, arms, mut_vars) {
+            cand_set.set(mdest, false); cand_order.push(mdest)
+          } else if qbe_sret_val_struct_pod(g, mty) is Some(_) || qbe_stack_sum_arms_ok(g, mty, arms, mut_vars) {
+            cand_set.set(mdest, true); cand_order.push(mdest)
+          }
         }
         let mut j = 0
         while j < arms.length() {
