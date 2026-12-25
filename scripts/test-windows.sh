@@ -742,6 +742,54 @@ if [ -e "$JUNC_REAL/new.mjs" ]; then
   exit 1
 fi
 echo "[PASS] Windows directory junction, relative & drive-root --emit-web-rt collision guards verified"
+
+# Windows directory junction, case-insensitivity, relative/.. & .exe overlap guards for `pionc test --no-run -o`
+T_CAS="$TMP_DIR/cas_fg_junc_test"
+mkdir -p "$JUNC_REAL/t_pkg/src" "$T_CAS"
+cat > "$JUNC_REAL/t_pkg/pion.toml" <<'TOML'
+[package]
+name = "t_pkg"
+version = "0.1.0"
+TOML
+printf 'pub fn v() -> Int { 7 }\n' > "$JUNC_REAL/t_pkg/src/lib.pion"
+printf 'test "ok" { debug_assert(v() == 7, "ok") }\n' > "$JUNC_REAL/t_pkg/t_test.pion"
+T_TEST_ORIG="$(cat "$JUNC_REAL/t_pkg/t_test.pion" | tr -d '\r')"
+if PION_CACHE_DIR="$T_CAS" "$PIONC" test --no-run -o "$JUNC_LINK_WIN\\t_pkg\\t_test.pion" --json "$JUNC_REAL_WIN\\t_pkg" >"$JUNC_ERR" 2>&1; then
+  echo "FAIL: Windows test --no-run -o junction overlap should fail" >&2
+  exit 1
+fi
+grep -qi 'overlaps input' "$JUNC_ERR" || { echo "FAIL: Windows junction test overlap missing message: $(cat "$JUNC_ERR")" >&2; exit 1; }
+if PION_CACHE_DIR="$T_CAS" "$PIONC" test --no-run -o "$JUNC_REAL_WIN\\t_pkg\\T_TEST.PION" --json "$JUNC_REAL_WIN\\t_pkg" >"$JUNC_ERR" 2>&1; then
+  echo "FAIL: Windows test --no-run -o case-insensitive overlap should fail" >&2
+  exit 1
+fi
+grep -qi 'overlaps input' "$JUNC_ERR" || { echo "FAIL: Windows case test overlap missing message: $(cat "$JUNC_ERR")" >&2; exit 1; }
+if (cd "$JUNC_REAL/t_pkg" && PION_CACHE_DIR="$T_CAS" "$PIONC" test --no-run -o "src\\..\\t_test.pion" --json "." >"$JUNC_ERR" 2>&1); then
+  echo "FAIL: Windows test --no-run -o relative/.. overlap should fail" >&2
+  exit 1
+fi
+grep -qi 'overlaps input' "$JUNC_ERR" || { echo "FAIL: Windows rel/.. test overlap missing message: $(cat "$JUNC_ERR")" >&2; exit 1; }
+mkdir -p "$JUNC_REAL/t_exe_pkg/src"
+cat > "$JUNC_REAL/t_exe_pkg/pion.toml" <<'TOML'
+[package]
+name = "t_exe_pkg"
+version = "0.1.0"
+
+[link.test]
+objects = ["outbin.exe"]
+TOML
+printf 'pub fn e() -> Int { 1 }\n' > "$JUNC_REAL/t_exe_pkg/src/lib.pion"
+printf 'test "e" { debug_assert(e() == 1, "e") }\n' > "$JUNC_REAL/t_exe_pkg/e_test.pion"
+printf 'EXE_SENTINEL\n' > "$JUNC_REAL/t_exe_pkg/outbin.exe"
+if PION_CACHE_DIR="$T_CAS" "$PIONC" test --no-run -o "$JUNC_REAL_WIN\\t_exe_pkg\\outbin" --json "$JUNC_REAL_WIN\\t_exe_pkg" >"$JUNC_ERR" 2>&1; then
+  echo "FAIL: Windows test --no-run -o bare name colliding with .exe input should fail" >&2
+  exit 1
+fi
+grep -qi 'overlaps input' "$JUNC_ERR" || { echo "FAIL: Windows .exe test overlap missing message: $(cat "$JUNC_ERR")" >&2; exit 1; }
+[ "$(cat "$JUNC_REAL/t_pkg/t_test.pion" | tr -d '\r')" = "$T_TEST_ORIG" ] || { echo "FAIL: Windows overlap modified t_test.pion" >&2; exit 1; }
+[ "$(cat "$JUNC_REAL/t_exe_pkg/outbin.exe" | tr -d '\r')" = "EXE_SENTINEL" ] || { echo "FAIL: Windows overlap modified outbin.exe" >&2; exit 1; }
+PION_CACHE_DIR="$T_CAS" "$PIONC" test --no-run -o "$JUNC_REAL_WIN\\t_pkg\\ok_out" --json "$JUNC_REAL_WIN\\t_pkg" >"$TMP_DIR/fg_junc_ok.json"
+echo "[PASS] Windows directory junction, case-insensitive, relative/.. & .exe test --no-run -o collision guards verified"
 EOF
 
 cat > "$TMP_DIR/fg_winpar.sh" <<'EOF'
