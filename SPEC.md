@@ -6403,13 +6403,18 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
     `OutOfMemory` means that the process has no room for another mapping.
     A file may be grown and its new ranges mapped while others are mapped, and a range may be mapped any number of times; mappings of the same bytes show the same memory.
     `SharedMap` is opaque and `Send`, never gives out a pointer or `Bytes`, and is explicitly ended by `unmap(w, m) -> Result[Unit, IoError]`, which is idempotent across copies.
-    With no access in progress the memory is unmapped when `unmap` returns;
-    otherwise `unmap` returns `Ok` without waiting, later accesses panic, and the last access in progress unmaps (an error of that is dropped).
+    With no access or active `MapView` in progress the memory is unmapped when `unmap` returns;
+    otherwise `unmap` returns `Ok` without waiting, later accesses through the handle panic, and the last access or active `MapView` (`unpin_map`) to finish unmaps (an error of that is dropped).
     A second `unmap`, also one at the same time on another thread, returns `Ok` at once, possibly before the memory is unmapped: only the return of the call that does the unmapping shows that it is done.
     `map_anonymous(w, len) -> Result[SharedMap, IoError]` maps `len` zero bytes (a positive multiple of 4, else `InvalidInput`) that belong to no file and that no other process sees;
     everything else is as for a file.
     `share_map(w, m) -> SharedMap` makes another handle to the memory of `m` without a system call; it panics when `m` is unmapped.
-    All handles to a memory are equal: each has its own `unmap`, on any thread and in any order, and the last one to end unmaps the memory, so "the call that does the unmapping" is that of the last handle.
+    `pin_map(w, m) -> MapView` pins `m` into a non-`Send` view that keeps the mapping alive independently of `unmap(w, m)` until `unpin_map(w, v) -> Result[Unit, IoError]`.
+    `unpin_map` is idempotent across copies and zeroes the view's length so later accesses, including zero-length `read`/`write`, panic deterministically.
+    `with_map(w, m, op)` pins `m`, runs `op(v)`, and unpins `v` before returning so an escaped view cannot use unmapped memory.
+    `MapView` provides `length()`, `load_u16(off)`, `load_u32(off)`, `store_u16(off, v)`, `store_u32(off, v)`, `read(off, dst, dst_off, len)` and `write(off, src, src_off, len)` without per-access atomic handle reference counting.
+    Its word loads and stores use relaxed atomic ordering, ordered against other threads or processes by `memory_barrier()`, file locks or a `Mutex`.
+    All handles to a memory are equal: each has its own `unmap`, on any thread and in any order, and the last handle or active `MapView` (`unpin_map`) to end unmaps the memory, so "the call that does the unmapping" is that of whichever ends last.
     A plain copy (`let b = a`) is the same handle, which one `unmap` ends for both.
     Every access counts itself in and out of its handle; the counts of two handles are at least 128 bytes apart, so threads with a handle each do not slow each other down.
     A mapping and its `File` are independent and end in either order.
