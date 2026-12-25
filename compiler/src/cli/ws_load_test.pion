@@ -843,3 +843,95 @@ test "drv_locked_update_hint covers dev_mode and default-members combinations" {
   assert_eq(drv_locked_update_hint(1, true, plain_dep), dm_dev_hint)
   assert_eq(drv_locked_update_hint(2, true, plain_ws), dm_dev_hint)
 }
+
+///|
+test "posix exec spawn failure reports command and reason across stderr capture modes" (w : World) {
+  if (unsafe { c_cli_is_windows() }) != 0 {
+    return
+  }
+  let missing = "__pion_missing_cmd_for_spawn_err_test__"
+  let (c1, out1) = drv_exec_env_timeout([missing], "", 1, 5000L)
+  assert_eq(c1, 127)
+  assert_eq(out1, "")
+  let (c3, out3) = drv_exec_env_timeout([missing], "", 3, 5000L)
+  assert_eq(c3, 127)
+  assert_eq(out3, "")
+  let (c2, out2) = drv_exec_env_timeout([missing], "", 2, 5000L)
+  assert_eq(c2, 127)
+  assert(drv_starts_with(out2, missing + ": ") && drv_trim_ws(out2).length() > missing.length() + 2, out2)
+  let (c7, out7) = drv_exec_env_timeout([missing], "", 7, 5000L)
+  assert_eq(c7, 127)
+  assert(drv_starts_with(out7, missing + ": ") && drv_trim_ws(out7).length() > missing.length() + 2, out7)
+  let (c4, raw4) = drv_exec_env_timeout([missing], "", 4, 5000L)
+  assert_eq(c4, 127)
+  assert(drv_starts_with(raw4, "F" + missing + ": ") && drv_trim_ws(raw4).length() > missing.length() + 3, raw4)
+  let (c5, raw5) = drv_exec_env_timeout([missing], "", 5, 5000L)
+  assert_eq(c5, 127)
+  let (out5, tail5) = drv_split_err_tail(raw5)
+  assert_eq(out5, "")
+  assert(raw5.length() > 4 && drv_starts_with(tail5, missing + ": ") && drv_trim_ws(tail5).length() > missing.length() + 2, raw5)
+
+  // Mode 5 caps long command names cleanly while preserving the ": <reason>\n" suffix.
+  let sb = StringBuilder()
+  let mut i = 0
+  while i < 5000 {
+    sb.write_char('a')
+    i = i + 1
+  }
+  let long_missing = sb.to_string()
+  let (cl, rawl) = drv_exec_env_timeout([long_missing], "", 5, 5000L)
+  assert_eq(cl, 127)
+  let (outl, taill) = drv_split_err_tail(rawl)
+  assert_eq(outl, "")
+  assert(taill.length() <= 4096 && drv_find_substr(taill, ": ", 0) > 0 && drv_ends_with(taill, "\n"), rawl)
+  let trimmed_tail = drv_trim_ws(taill)
+  assert(!drv_ends_with(trimmed_tail, ":"), taill)
+
+  // Batch mode 5 spawn failure stays anomalous (rc == 1) rather than blaming test 0 (rc == 2).
+  let (brc, _, berr) = drv_exec_test_batch(w, "/__pion_missing_batch_bin__", "0", false, "")
+  assert_eq(brc, 1)
+  assert_eq(berr, "")
+
+  // End-to-end `drv_git_raw_timeout` path with missing `git` (warm bare cache, sh-only PATH).
+  let pionc = ws_test_pionc(w)
+  let tmp = cas_batch_test_dir(w)
+  let repo = drv_join_path(tmp, "src")
+  let app = drv_join_path(tmp, "app")
+  let cache = drv_join_path(tmp, "cache")
+  let sh_only = drv_join_path(tmp, "sh_only")
+  let _ = fs_mkdir_p(w, drv_join_path(repo, "src"))
+  let _ = fs_mkdir_p(w, drv_join_path(app, "src"))
+  let _ = fs_mkdir_p(w, cache)
+  let _ = fs_mkdir_p(w, sh_only)
+  ws_fixture_write(w, drv_join_path(repo, "pion.toml"), "[package]\nname = \"mylib\"\nversion = \"0.1.0\"\n")
+  ws_fixture_write(w, drv_join_path(repo, "src/lib.pion"), "pub fn x() -> Int { 1 }\n")
+  ws_fixture_write(w, drv_join_path(app, "pion.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\n")
+  ws_fixture_write(w, drv_join_path(app, "src/lib.pion"), "pub fn f() -> Int { 1 }\n")
+  let (rg1, og1) = drv_exec_env(["git", "-C", repo, "init", "-q"], "", 2)
+  assert(rg1 == 0, og1)
+  let (rg2, og2) = drv_exec_env(["git", "-C", repo, "config", "user.name", "t"], "", 2)
+  assert(rg2 == 0, og2)
+  let (rg3, og3) = drv_exec_env(["git", "-C", repo, "config", "user.email", "t@example.com"], "", 2)
+  assert(rg3 == 0, og3)
+  let (rg4, og4) = drv_exec_env(["git", "-C", repo, "add", "."], "", 2)
+  assert(rg4 == 0, og4)
+  let (rg5, og5) = drv_exec_env(["git", "-C", repo, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "init"], "", 2)
+  assert(rg5 == 0, og5)
+  let base_edits : Array[String] = [
+    "PION_CACHE_DIR=" + cache,
+    "PION_REGISTRY=off",
+    "PION_GIT_RETRY_BACKOFF_MS=0",
+  ]
+  let base_env = drv_nul_blob(base_edits)
+  let (radd, oadd) = drv_exec_env([pionc, "add", "--json", "mylib", "--git", "file://" + repo, app], base_env, 2)
+  assert(radd == 0, oadd)
+  let (rln, oln) = drv_exec_env(["ln", "-s", "/bin/sh", drv_join_path(sh_only, "sh")], "", 2)
+  assert(rln == 0, oln)
+  base_edits.push("PATH=" + sh_only)
+  let nogit_env = drv_nul_blob(base_edits)
+  let (rupd, oupd) = drv_exec_env([pionc, "update", "--json", app], nogit_env, 2)
+  assert(rupd != 0, oupd)
+  assert(oupd.contains("exit 127: git: "), oupd)
+  assert(!oupd.contains("exit 127: [stage="), oupd)
+  drv_rm_rf(w, tmp)
+}
