@@ -439,6 +439,7 @@ int32_t  pion_cli_lpath_is_coarse(const char *path);
 char    *pion_cli_stat_fp(const char *path, int64_t racy_ms);
 int32_t  pion_cli_is_native_exe(const char *path);
 int32_t  pion_cli_is_exec_file(const char *path);
+int32_t  pion_cli_publish_file_excl(const char *src_tmp, const char *dst);
 int32_t  pion_cli_setenv(const char *name, const char *val);
 int32_t  pion_cli_unsetenv(const char *name);
 char    *pion_cli_cas_list_bucket_nofollow(const char *cache_dir, const char *bucket);

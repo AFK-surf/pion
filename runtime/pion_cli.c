@@ -6346,9 +6346,16 @@ int32_t pion_cli_create_file_excl(const char *path, const char *data, int64_t le
 /* Atomically publish an already-staged file `src_tmp` to `dst` without
  * replacing any existing entry (regular file, symlink, or directory) at `dst`.
  * Returns 0 published (and unlinks `src_tmp`), 1 already exists (leaving `dst`
- * untouched; caller cleans `src_tmp`), -1 IO error. */
+ * untouched; caller cleans `src_tmp`), -1 IO error.
+ * On APFS `link` + `unlink` costs about four times one rename (5.8M against
+ * 1.4M instructions), and a build publishes each object this way. */
 int32_t pion_cli_publish_file_excl(const char *src_tmp, const char *dst) {
     if (!src_tmp || !*src_tmp || !dst || !*dst) return -1;
+#if defined(__APPLE__) && defined(RENAME_EXCL)
+    if (renamex_np(src_tmp, dst, RENAME_EXCL) == 0) return 0;
+    if (errno == EEXIST) return 1;
+    /* A file system without it (ENOTSUP): link. */
+#endif
     if (link(src_tmp, dst) == 0) {
         (void)unlink(src_tmp);
         return 0;
