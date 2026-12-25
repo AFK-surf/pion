@@ -3969,7 +3969,7 @@ fn tc_check_mut_globals_concurrency(
   tc : TypeChecker,
   check_file : Array[Bool],
   cached_peff : Array[Array[String]],
-  edges_out~ : Option[Map[Int, Array[String]]] = None,
+  edges_out~ : Option[MgRows] = None,
 ) -> Unit {
   let mut_globals = mg_find_mut_globals(pkg, tc, check_file, cached_peff)
   let tls_paths = MgTaint::{ origins: Map([]), via: Map([]), tls_only: true, kind: "mv" }
@@ -4104,10 +4104,21 @@ fn tc_check_mut_globals_concurrency(
   let decl_tps_by_key : Map[String, Array[String]] = Map([])
 
   let sb = mg_shadow_buf_new(tc, mg_build_top_defs(tc))
+  // First the checked files alone, if that may do.
+  let mut some = mg_may_keep(pkg, tc, check_file, cached_peff, edges_out)
   let mut fi = 0
-  while fi < pkg.files.length() {
+  while fi < pkg.files.length() || some {
+    if fi == pkg.files.length() {
+      if mg_keep(pkg, tc, check_file, cached_peff, edges_out) { tc.mg_tp_inst_tys.clear(); return }
+      some = false
+      node_keys.clear()
+      node_edges.clear()
+      tc.mg_tp_inst_tys.clear()
+      fi = 0
+    }
     let f = pkg.files[fi]
     let unchecked_file = fi < check_file.length() && !check_file[fi]
+    if some && unchecked_file { fi = fi + 1; continue }
     let kept = mg_file_edges_new(tc, fi, unchecked_file, cached_peff, edges_out)
     let mut di = 0
     while di < f.decls.length() {
@@ -4262,7 +4273,10 @@ fn tc_check_mut_globals_concurrency(
       }
       di = di + 1
     }
-    if !unchecked_file && edges_out is Some(out) && kept is Some(k) { out.set(fi, [k.out.to_string()]) }
+    if !unchecked_file && edges_out is Some(out) && kept is Some(k) {
+      mg_lock_rows(tc, f, sb, k.out)
+      out.by_file.set(fi, [k.out.to_string()])
+    }
     fi = fi + 1
   }
 
