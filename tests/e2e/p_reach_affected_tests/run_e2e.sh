@@ -698,20 +698,24 @@ p = d["selection"]["packages"][0]
 assert p["fallback_reason"] is None and p["selected"] == 2, p
 PY
 
-# (d) Edit helper.c -> env_changed fallback!
+# (d) An edit of helper.c that compiles to the same object changes nothing;
+# one that makes another object -> env_changed fallback!
 PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --write-reach "$NAT_SNAP" "$NAT/app_c" >/dev/null
-cat > "$NAT/app_c/helper.c" <<'EOF'
+for NAT_EDIT in 'none:0:return pion_c_cb(); /* same object */' 'env_changed:2:volatile int64_t v = pion_c_cb(); return v;'; do
+  cat > "$NAT/app_c/helper.c" <<EOF
 #include <stdint.h>
 extern int64_t pion_c_cb(void);
-int64_t c_call_pion(void) { return pion_c_cb() + 0; }
+int64_t c_call_pion(void) { ${NAT_EDIT#*:*:} }
 EOF
-NAT_CCHG="$(PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --affected-from "$NAT_SNAP" --json "$NAT/app_c")"
-python3 -I - "$NAT_CCHG" <<'PY'
+  NAT_CCHG="$(PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --affected-from "$NAT_SNAP" --json "$NAT/app_c")"
+  python3 -I - "$NAT_CCHG" "$NAT_EDIT" <<'PY'
 import json, sys
 d = json.loads(sys.argv[1])
+reason, selected, _ = sys.argv[2].split(":", 2)
 p = d["selection"]["packages"][0]
-assert p["fallback_reason"] == "env_changed" and p["selected"] == 2, p
+assert (p["fallback_reason"] or "none", p["selected"]) == (reason, int(selected)), (sys.argv[2], p)
 PY
+done
 
 # (e) @response-file in [link] flags -> link_input_incomplete fallback!
 PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --write-reach "$NAT_SNAP" "$NAT/app_c" >/dev/null
@@ -1500,6 +1504,92 @@ assert int(sys.argv[2]) != 0 and d["ok"] is False and d["failed"] == 1, d
 p = d["selection"]["packages"][0]
 assert p["fallback_reason"] == "env_changed" and p["selected"] == 2 and p["skipped"] == 0, p
 PY
+
+# 7(j) A git dependency at a revision whose sources are the same keeps every
+# test: its C stub includes a header outside its package, so the stub's CAS key
+# holds the checkout's path and the stub is compiled again, to the same bytes.
+# An edited C source, an edited outside header and another `cc_flags` each make
+# another object, and every test runs.
+GR="$TMP_DIR/reg_git_rev"
+GR_REPO="$GR/repo"
+GR_APP="$GR/app"
+mkdir -p "$GR_REPO/packages/cdep" "$GR_REPO/packages/shared" "$GR_APP"
+cat > "$GR_REPO/packages/shared/base.h" <<'EOF'
+#define BASE 40
+EOF
+cat > "$GR_REPO/packages/cdep/stub.c" <<'EOF'
+#include <stdint.h>
+#include "../shared/base.h"
+#ifndef EXTRA
+#define EXTRA 2
+#endif
+int64_t gr_answer(void) { return BASE + EXTRA; }
+EOF
+gr_manifest() { # gr_manifest <extra [link] lines>
+  printf '[package]\nname = "cdep"\nversion = "0.1.0"\n\n[link]\nc_sources = ["stub.c"]\n%s' "$1" > "$GR_REPO/packages/cdep/pion.toml"
+}
+gr_manifest ''
+cat > "$GR_REPO/packages/cdep/lib.pion" <<'EOF'
+extern "C" fn gr_answer() -> Int64 = "gr_answer"
+pub fn answer() -> Int64 { unsafe { gr_answer() } }
+EOF
+git init -q "$GR_REPO"
+printf '[maintenance]\n\tauto = false\n[gc]\n\tauto = 0\n' >> "$GR_REPO/.git/config"
+gr_commit() { # commit the working tree, print the revision
+  git -C "$GR_REPO" add -A
+  git -C "$GR_REPO" -c user.email=test@example.com -c user.name=Test -c commit.gpgsign=false commit -q --allow-empty -m "$1"
+  git -C "$GR_REPO" rev-parse HEAD
+}
+gr_pin() {
+  cat > "$GR_APP/pion.toml" <<EOF
+[package]
+name = "gr_app"
+version = "0.1.0"
+
+[dependencies]
+cdep = { git = "file://$GR_REPO", rev = "$1", subdir = "packages/cdep" }
+
+[native]
+allow_deps = ["cdep"]
+EOF
+}
+cat > "$GR_APP/main.pion" <<'EOF'
+import "cdep"
+test "t_answer" { if cdep::answer() != 42L { panic("bad answer") } }
+test "t_other" { if 2 + 2 != 4 { panic("bad math") } }
+EOF
+gr_test() { # gr_test <label> <expected fallback_reason or none> <expected selected> <expected failed>
+  gr_rc=0
+  PION_GIT_CACHE_DIR="$GR/git" PION_CACHE_DIR="$GR/cas" PION_CAS_TRACE=1 \
+    "$PIONC" test --affected-from "$GR/base.json" --json "$GR_APP" > "$GR/out.json" 2> "$GR/trace" || gr_rc=$?
+  python3 -I - "$GR/out.json" "$GR/trace" "$gr_rc" "$@" <<'PY'
+import json, sys
+out, trace, rc, label, reason, selected, failed = sys.argv[1:]
+d = json.load(open(out))
+p = d["selection"]["packages"][0]
+got = (p["fallback_reason"] or "none", p["candidates"], p["selected"], d["failed"], int(rc) != 0)
+assert got == (reason, 2, int(selected), int(failed), int(failed) != 0), (label, got, d)
+# Every step reaches the C compiler: what is skipped is the tests.
+stub = [l for l in open(trace) if "cstub=" in l]
+assert stub and not any(" HIT" in l for l in stub), (label, stub)
+PY
+}
+gr_pin "$(gr_commit base)"
+PION_GIT_CACHE_DIR="$GR/git" PION_CACHE_DIR="$GR/cas" "$PIONC" test --write-reach "$GR/base.json" "$GR_APP" > /dev/null
+gr_pin "$(gr_commit "same sources")"
+gr_test same-sources none 0 0
+echo '#define BASE 41' > "$GR_REPO/packages/shared/base.h"
+gr_pin "$(gr_commit "outside header")"
+gr_test outside-header env_changed 2 1
+echo '#define BASE 40' > "$GR_REPO/packages/shared/base.h"
+gr_manifest 'cc_flags = ["-DEXTRA=3"]
+'
+gr_pin "$(gr_commit "cc_flags")"
+gr_test cc-flags env_changed 2 1
+gr_manifest ''
+printf '%s\n' '#include <stdint.h>' '#include "../shared/base.h"' 'int64_t gr_answer(void) { return BASE + 1; }' > "$GR_REPO/packages/cdep/stub.c"
+gr_pin "$(gr_commit "C source")"
+gr_test c-source env_changed 2 1
 
 echo "=== [8/8] --always-filter union, priority, --filter / --write-reach & validation ==="
 # CLI validation: strictly assert exit 1 and error output for all 4 negative forms.

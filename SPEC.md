@@ -3140,6 +3140,9 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
     non-system/path `libs`, `search_paths`, non-whitelisted `flags` including `-all_load`, or untrackable linker environment variables),
     `reach_unavailable`, `reach_corrupt`, `reach_mismatch`, `dup_export`, `dup_test_name`, and `opaque_native_exports`.
     `env_changed` covers toolchain, `release`, `-D`, `cli_libs`, `[test] build_bin` executables, C/RC objects, link options, and effective link context.
+    A C object counts by its content, in link order, not by its CAS key, which also covers where its sources live:
+    a git dependency at another revision, or the same sources in another checkout, that compiles to the same bytes changes nothing,
+    while an edited C source or header, or another `cc_flags`, does as soon as the object differs.
 - **Per-package reachability fingerprint cache (`reachfp/`)**: caches the output of `reach_compute_pkg_fingerprints` (`init_order_fp`, `opaque_exports_fp`, `impure_reason`, and per-test `(test_pure, test_fp, test_name)`) when CAS pins are active (`pin.lock_handle >= 0`), so unchanged packages skip reading and decoding `.reach` sidecars and recomputing Tarjan SCCs.
   The key is `sha256` over `"reachfp-v4"`, `host_fp`, `stable_id`, `"testobj"`, `test_okey`, the ordered bound dependency tuples `(dep_sid, dep_lid, dep_chunk_idx, dep_key)`, the ordered `all_test_names`, `has_opaque_native`, `opaque_exports_incomplete`, and the C-stub scan outcome, each length-prefixed;
   the entry is `$PION_CACHE_DIR/reachfp/<reachfp_key>` (index key `reachfp:<reachfp_key>`), published atomically via `drv_write_cas_text_atomic` only on `Ok(...)` and verified on read as a regular file (never a symlink) with header `reachfp-v4`, matching trailing SHA-256 checksum, escaped `impure_reason` line, exact test count, hex-64 fingerprints, and exact `all_test_names` match (any mismatch fails closed as a miss).
