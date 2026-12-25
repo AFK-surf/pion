@@ -27,6 +27,325 @@
 #include <time.h>
 #include <unistd.h>
 
+#ifdef PION_TLS_TEST
+/* Opt-in per-process diagnostics for `duplex` failures; inactive unless
+ * `pion_tls_test_diag_enable()` is called (zero output on passing runs). */
+typedef struct {
+  int64_t ts_us;
+  uint8_t type;
+  uint32_t len;
+  uint64_t at_byte;
+} DiagRec;
+
+typedef struct {
+  int64_t ts_us;
+  int ok;
+  size_t got;
+  int ic_seen;
+  int delivered;
+  uint64_t total_before;
+} DiagFrEv;
+
+typedef struct {
+  int64_t ts_us;
+  uint64_t at_byte;
+  size_t len;
+  int is_complete;
+  int has_content;
+  int err_domain;
+  int err_code;
+  int in_err;
+  int in_alert;
+  size_t rx_len;
+  size_t rx_off;
+  int closing;
+} DiagRxEv;
+
+typedef struct {
+  int64_t ts_us;
+  int state;
+  int domain;
+  int code;
+  int hs_done;
+  int rx_err;
+  int cancelled;
+  uint64_t rx_total;
+} DiagStEv;
+
+static int g_diag_on;
+static pthread_mutex_t g_diag_mu = PTHREAD_MUTEX_INITIALIZER;
+static int64_t g_diag_t0;
+static uint64_t g_diag_in_bytes, g_diag_sent_local, g_diag_out_bytes;
+static int g_diag_in_err, g_diag_in_alert = -1, g_diag_out_err, g_diag_cut, g_diag_ended;
+static int g_diag_in_end_n = -999, g_diag_in_end_err, g_diag_in_end_alert = -1;
+static int g_diag_in_end_hdr_len;
+static uint8_t g_diag_in_end_hdr[5];
+static uint32_t g_diag_in_end_left;
+static uint64_t g_diag_in_end_at, g_diag_in_end_sent_local;
+static int g_diag_in_end_out_open = -1, g_diag_in_end_in_held = -1, g_diag_in_end_out_held = -1;
+static int64_t g_diag_in_end_ts;
+static int g_diag_local_end_n = -999, g_diag_local_end_err;
+static uint64_t g_diag_local_end_in, g_diag_local_end_sent_local, g_diag_local_end_out;
+static int g_diag_local_end_in_open = -1, g_diag_local_end_out_open = -1, g_diag_local_end_in_held = -1;
+static int g_diag_local_end_in_err, g_diag_local_end_in_alert = -1, g_diag_local_end_est = -1, g_diag_local_end_cut = -1;
+static int64_t g_diag_local_end_ts;
+static int g_diag_send_local_err, g_diag_send_user_err;
+static uint64_t g_diag_send_local_err_in, g_diag_send_local_err_sent, g_diag_send_user_err_out;
+static size_t g_diag_send_local_err_off, g_diag_send_local_err_len;
+static DiagRec g_diag_recs[16], g_diag_special_recs[16];
+static int g_diag_rec_idx, g_diag_special_count;
+static uint64_t g_diag_rec_total;
+static uint64_t g_diag_fr_calls, g_diag_fr_chunks, g_diag_fr_eagain, g_diag_fr_bytes, g_diag_fr_ic_cnt;
+static DiagFrEv g_diag_fr_ev[16], g_diag_fr_tail[8];
+static int g_diag_fr_ev_cnt, g_diag_fr_tail_idx;
+static uint64_t g_diag_rx_cb_cnt, g_diag_rx_bytes, g_diag_rx_ic_cnt;
+static DiagRxEv g_diag_rx_ev[16], g_diag_rx_tail[16];
+static int g_diag_rx_ev_cnt, g_diag_rx_tail_idx;
+static char g_diag_proto[32], g_diag_cipher[64];
+static DiagStEv g_diag_st_ev[16];
+static int g_diag_st_ev_cnt;
+
+static int64_t diag_now_us(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  int64_t t = (int64_t)ts.tv_sec * 1000000LL + (int64_t)(ts.tv_nsec / 1000L);
+  return t - g_diag_t0;
+}
+
+void pion_tls_test_diag_enable(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  pthread_mutex_lock(&g_diag_mu);
+  g_diag_t0 = (int64_t)ts.tv_sec * 1000000LL + (int64_t)(ts.tv_nsec / 1000L);
+  g_diag_in_bytes = g_diag_sent_local = g_diag_out_bytes = 0;
+  g_diag_in_err = 0;
+  g_diag_in_alert = -1;
+  g_diag_out_err = 0;
+  g_diag_cut = 0;
+  g_diag_ended = 0;
+  g_diag_in_end_n = -999;
+  g_diag_in_end_err = 0;
+  g_diag_in_end_alert = -1;
+  g_diag_in_end_hdr_len = 0;
+  memset(g_diag_in_end_hdr, 0, sizeof(g_diag_in_end_hdr));
+  g_diag_in_end_left = 0;
+  g_diag_in_end_at = g_diag_in_end_sent_local = 0;
+  g_diag_in_end_out_open = g_diag_in_end_in_held = g_diag_in_end_out_held = -1;
+  g_diag_in_end_ts = 0;
+  g_diag_local_end_n = -999;
+  g_diag_local_end_err = 0;
+  g_diag_local_end_in = g_diag_local_end_sent_local = g_diag_local_end_out = 0;
+  g_diag_local_end_in_open = g_diag_local_end_out_open = g_diag_local_end_in_held = -1;
+  g_diag_local_end_in_err = 0;
+  g_diag_local_end_in_alert = -1;
+  g_diag_local_end_est = g_diag_local_end_cut = -1;
+  g_diag_local_end_ts = 0;
+  g_diag_send_local_err = g_diag_send_user_err = 0;
+  g_diag_send_local_err_in = g_diag_send_local_err_sent = g_diag_send_user_err_out = 0;
+  g_diag_send_local_err_off = g_diag_send_local_err_len = 0;
+  memset(g_diag_recs, 0, sizeof(g_diag_recs));
+  memset(g_diag_special_recs, 0, sizeof(g_diag_special_recs));
+  g_diag_rec_idx = g_diag_special_count = 0;
+  g_diag_rec_total = 0;
+  g_diag_fr_calls = g_diag_fr_chunks = g_diag_fr_eagain = g_diag_fr_bytes = g_diag_fr_ic_cnt = 0;
+  memset(g_diag_fr_ev, 0, sizeof(g_diag_fr_ev));
+  memset(g_diag_fr_tail, 0, sizeof(g_diag_fr_tail));
+  g_diag_fr_ev_cnt = g_diag_fr_tail_idx = 0;
+  g_diag_rx_cb_cnt = g_diag_rx_bytes = g_diag_rx_ic_cnt = 0;
+  memset(g_diag_rx_ev, 0, sizeof(g_diag_rx_ev));
+  memset(g_diag_rx_tail, 0, sizeof(g_diag_rx_tail));
+  g_diag_rx_ev_cnt = g_diag_rx_tail_idx = 0;
+  g_diag_proto[0] = '\0';
+  g_diag_cipher[0] = '\0';
+  memset(g_diag_st_ev, 0, sizeof(g_diag_st_ev));
+  g_diag_st_ev_cnt = 0;
+  pthread_mutex_unlock(&g_diag_mu);
+  __atomic_store_n(&g_diag_on, 1, __ATOMIC_RELEASE);
+}
+
+void pion_tls_test_diag_dump(int32_t code) {
+  if (!__atomic_load_n(&g_diag_on, __ATOMIC_ACQUIRE)) {
+    return;
+  }
+  pthread_mutex_lock(&g_diag_mu);
+  fprintf(
+      stderr,
+      "=== TLS MACOS DIAG [code=%d] proto=%s cipher=%s ===\n",
+      (int)code,
+      g_diag_proto,
+      g_diag_cipher);
+  fprintf(
+      stderr,
+      "RELAY: in=%llu sent_local=%llu out=%llu in_err=%d in_alert=%d out_err=%d cut=%d ended=%d\n",
+      (unsigned long long)g_diag_in_bytes,
+      (unsigned long long)g_diag_sent_local,
+      (unsigned long long)g_diag_out_bytes,
+      g_diag_in_err,
+      g_diag_in_alert,
+      g_diag_out_err,
+      g_diag_cut,
+      g_diag_ended);
+  fprintf(
+      stderr,
+      "RELAY user_fd_end: ts=%lld n=%d err=%d alert=%d hdr_len=%d hdr=%02x%02x%02x%02x%02x left=%u at=%llu sent_local=%llu out_open=%d in_held=%d out_held=%d\n",
+      (long long)g_diag_in_end_ts,
+      g_diag_in_end_n,
+      g_diag_in_end_err,
+      g_diag_in_end_alert,
+      g_diag_in_end_hdr_len,
+      g_diag_in_end_hdr[0],
+      g_diag_in_end_hdr[1],
+      g_diag_in_end_hdr[2],
+      g_diag_in_end_hdr[3],
+      g_diag_in_end_hdr[4],
+      g_diag_in_end_left,
+      (unsigned long long)g_diag_in_end_at,
+      (unsigned long long)g_diag_in_end_sent_local,
+      g_diag_in_end_out_open,
+      g_diag_in_end_in_held,
+      g_diag_in_end_out_held);
+  fprintf(
+      stderr,
+      "RELAY local_fd_end: ts=%lld n=%d err=%d in=%llu sent_local=%llu out=%llu in_open=%d out_open=%d in_held=%d in_err=%d in_alert=%d est=%d cut=%d\n",
+      (long long)g_diag_local_end_ts,
+      g_diag_local_end_n,
+      g_diag_local_end_err,
+      (unsigned long long)g_diag_local_end_in,
+      (unsigned long long)g_diag_local_end_sent_local,
+      (unsigned long long)g_diag_local_end_out,
+      g_diag_local_end_in_open,
+      g_diag_local_end_out_open,
+      g_diag_local_end_in_held,
+      g_diag_local_end_in_err,
+      g_diag_local_end_in_alert,
+      g_diag_local_end_est,
+      g_diag_local_end_cut);
+  fprintf(
+      stderr,
+      "RELAY send_errs: local=%d(in=%llu,sent=%llu,off=%zu,len=%zu) user=%d(out=%llu)\n",
+      g_diag_send_local_err,
+      (unsigned long long)g_diag_send_local_err_in,
+      (unsigned long long)g_diag_send_local_err_sent,
+      g_diag_send_local_err_off,
+      g_diag_send_local_err_len,
+      g_diag_send_user_err,
+      (unsigned long long)g_diag_send_user_err_out);
+  fprintf(stderr, "RELAY total_recs=%llu special_recs=%d:\n", (unsigned long long)g_diag_rec_total, g_diag_special_count);
+  for (int i = 0; i < g_diag_special_count; i++) {
+    DiagRec *rc = &g_diag_special_recs[i];
+    fprintf(stderr, "  special[%d]: ts=%lld type=%u len=%u at=%llu\n", i, (long long)rc->ts_us, rc->type, rc->len, (unsigned long long)rc->at_byte);
+  }
+  fprintf(stderr, "RELAY last_recs:\n");
+  for (int i = 0; i < 16; i++) {
+    DiagRec *rc = &g_diag_recs[(g_diag_rec_idx + i) % 16];
+    if (rc->len || rc->type) {
+      fprintf(stderr, "  rec[%d]: ts=%lld type=%u len=%u at=%llu\n", i, (long long)rc->ts_us, rc->type, rc->len, (unsigned long long)rc->at_byte);
+    }
+  }
+  fprintf(
+      stderr,
+      "FRAMER: calls=%llu chunks=%llu eagain=%llu bytes=%llu ic_cnt=%llu special_ev=%d:\n",
+      (unsigned long long)g_diag_fr_calls,
+      (unsigned long long)g_diag_fr_chunks,
+      (unsigned long long)g_diag_fr_eagain,
+      (unsigned long long)g_diag_fr_bytes,
+      (unsigned long long)g_diag_fr_ic_cnt,
+      g_diag_fr_ev_cnt);
+  for (int i = 0; i < g_diag_fr_ev_cnt; i++) {
+    DiagFrEv *e = &g_diag_fr_ev[i];
+    fprintf(
+        stderr,
+        "  fr_ev[%d]: ts=%lld ok=%d got=%zu ic=%d deliv=%d before=%llu\n",
+        i,
+        (long long)e->ts_us,
+        e->ok,
+        e->got,
+        e->ic_seen,
+        e->delivered,
+        (unsigned long long)e->total_before);
+  }
+  fprintf(stderr, "FRAMER tail:\n");
+  for (int i = 0; i < 8; i++) {
+    DiagFrEv *e = &g_diag_fr_tail[(g_diag_fr_tail_idx + i) % 8];
+    if (e->got || e->ic_seen || e->ts_us) {
+      fprintf(
+          stderr,
+          "  fr_tail[%d]: ts=%lld ok=%d got=%zu ic=%d deliv=%d before=%llu\n",
+          i,
+          (long long)e->ts_us,
+          e->ok,
+          e->got,
+          e->ic_seen,
+          e->delivered,
+          (unsigned long long)e->total_before);
+    }
+  }
+  fprintf(
+      stderr,
+      "RX: cb_cnt=%llu bytes=%llu ic_cnt=%llu special_ev=%d:\n",
+      (unsigned long long)g_diag_rx_cb_cnt,
+      (unsigned long long)g_diag_rx_bytes,
+      (unsigned long long)g_diag_rx_ic_cnt,
+      g_diag_rx_ev_cnt);
+  for (int i = 0; i < g_diag_rx_ev_cnt; i++) {
+    DiagRxEv *e = &g_diag_rx_ev[i];
+    fprintf(
+        stderr,
+        "  rx_ev[%d]: ts=%lld at=%llu len=%zu ic=%d has=%d dom=%d code=%d in_err=%d in_alert=%d rx_len=%zu rx_off=%zu closing=%d\n",
+        i,
+        (long long)e->ts_us,
+        (unsigned long long)e->at_byte,
+        e->len,
+        e->is_complete,
+        e->has_content,
+        e->err_domain,
+        e->err_code,
+        e->in_err,
+        e->in_alert,
+        e->rx_len,
+        e->rx_off,
+        e->closing);
+  }
+  fprintf(stderr, "RX tail:\n");
+  for (int i = 0; i < 16; i++) {
+    DiagRxEv *e = &g_diag_rx_tail[(g_diag_rx_tail_idx + i) % 16];
+    if (e->len || e->is_complete || e->err_domain || e->ts_us) {
+      fprintf(
+          stderr,
+          "  rx_tail[%d]: ts=%lld at=%llu len=%zu ic=%d has=%d dom=%d code=%d in_err=%d in_alert=%d\n",
+          i,
+          (long long)e->ts_us,
+          (unsigned long long)e->at_byte,
+          e->len,
+          e->is_complete,
+          e->has_content,
+          e->err_domain,
+          e->err_code,
+          e->in_err,
+          e->in_alert);
+    }
+  }
+  fprintf(stderr, "STATE events (%d):\n", g_diag_st_ev_cnt);
+  for (int i = 0; i < g_diag_st_ev_cnt; i++) {
+    DiagStEv *e = &g_diag_st_ev[i];
+    fprintf(
+        stderr,
+        "  st[%d]: ts=%lld state=%d dom=%d code=%d hs_done=%d rx_err=%d cancelled=%d rx_total=%llu\n",
+        i,
+        (long long)e->ts_us,
+        e->state,
+        e->domain,
+        e->code,
+        e->hs_done,
+        e->rx_err,
+        e->cancelled,
+        (unsigned long long)e->rx_total);
+  }
+  fprintf(stderr, "=== END TLS MACOS DIAG ===\n");
+  pthread_mutex_unlock(&g_diag_mu);
+}
+#endif
+
 #if !TARGET_OS_IPHONE
 /* The one symbol whose type does not come from a public SDK header: the macOS
  * SDK exports SecIdentityCreate (Security.framework's .tbd lists it) but no
@@ -1281,6 +1600,21 @@ static void relay_follow_records(RelayRecs *s, const uint8_t *p, size_t n) {
       n -= k;
     }
     if (s->left == 0) {
+#ifdef PION_TLS_TEST
+      if (__atomic_load_n(&g_diag_on, __ATOMIC_RELAXED)) {
+        uint8_t rtype = s->hdr[0];
+        uint32_t rlen = (uint32_t)s->hdr[3] << 8 | s->hdr[4];
+        pthread_mutex_lock(&g_diag_mu);
+        DiagRec rc = {diag_now_us(), rtype, rlen, g_diag_in_bytes};
+        g_diag_recs[g_diag_rec_idx] = rc;
+        g_diag_rec_idx = (g_diag_rec_idx + 1) % 16;
+        g_diag_rec_total++;
+        if ((rtype != 23 || (rlen != 16401 && rlen != 16386)) && g_diag_special_count < 16) {
+          g_diag_special_recs[g_diag_special_count++] = rc;
+        }
+        pthread_mutex_unlock(&g_diag_mu);
+      }
+#endif
       s->alert = s->hdr[0] == 21 ? 1 : s->hdr[0] == 23 && s->hdr[3] == 0 && s->hdr[4] == 19 ? 2 : 0;
       s->hdr_len = 0;
     }
@@ -1359,6 +1693,25 @@ static void *relay_thread_main(void *arg) {
         out_off = 0;
         out_len = (size_t)n;
       } else if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+#ifdef PION_TLS_TEST
+        if (__atomic_load_n(&g_diag_on, __ATOMIC_RELAXED)) {
+          pthread_mutex_lock(&g_diag_mu);
+          g_diag_local_end_ts = diag_now_us();
+          g_diag_local_end_n = (int)n;
+          g_diag_local_end_err = n < 0 ? errno : 0;
+          g_diag_local_end_in = g_diag_in_bytes;
+          g_diag_local_end_sent_local = g_diag_sent_local;
+          g_diag_local_end_out = g_diag_out_bytes;
+          g_diag_local_end_in_open = in_open;
+          g_diag_local_end_out_open = out_open;
+          g_diag_local_end_in_held = in_held;
+          g_diag_local_end_in_err = __atomic_load_n(&r->in_err, __ATOMIC_ACQUIRE);
+          g_diag_local_end_in_alert = r->in_alert;
+          g_diag_local_end_est = __atomic_load_n(&r->established, __ATOMIC_ACQUIRE);
+          g_diag_local_end_cut = __atomic_load_n(&r->cut, __ATOMIC_ACQUIRE);
+          pthread_mutex_unlock(&g_diag_mu);
+        }
+#endif
         /* Network.framework closed its side. After a failed handshake (it
          * cancels the connection before wrap returns) the socket is still the
          * caller's: leave it as it is. */
@@ -1371,10 +1724,39 @@ static void *relay_thread_main(void *arg) {
     if (in_open && !in_held && pfds[1].revents) {
       ssize_t n = recv(r->user_fd, in, sizeof(in), 0);
       if (n > 0) {
+#ifdef PION_TLS_TEST
+        if (__atomic_load_n(&g_diag_on, __ATOMIC_RELAXED)) {
+          pthread_mutex_lock(&g_diag_mu);
+          g_diag_in_bytes += (uint64_t)n;
+          pthread_mutex_unlock(&g_diag_mu);
+        }
+#endif
         relay_follow_records(&recs, in, (size_t)n);
         in_off = 0;
         in_len = (size_t)n;
       } else if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+#ifdef PION_TLS_TEST
+        if (__atomic_load_n(&g_diag_on, __ATOMIC_RELAXED)) {
+          pthread_mutex_lock(&g_diag_mu);
+          g_diag_in_end_ts = diag_now_us();
+          g_diag_in_end_n = (int)n;
+          g_diag_in_end_err = n < 0 ? errno : 0;
+          g_diag_in_end_alert = recs.alert;
+          g_diag_in_end_hdr_len = recs.hdr_len;
+          memcpy(g_diag_in_end_hdr, recs.hdr, 5);
+          g_diag_in_end_left = recs.left;
+          g_diag_in_end_at = g_diag_in_bytes;
+          g_diag_in_end_sent_local = g_diag_sent_local;
+          g_diag_in_end_out_open = out_open;
+          g_diag_in_end_in_held = in_held;
+          g_diag_in_end_out_held = out_held;
+          if (n < 0) {
+            g_diag_in_alert = recs.alert;
+            g_diag_in_err = errno;
+          }
+          pthread_mutex_unlock(&g_diag_mu);
+        }
+#endif
         /* The peer sends no more; what the caller writes still goes out.
          * Closing local_fd here would reset it under a pending write, and
          * Network.framework would drop what it has not read yet. It takes the
@@ -1390,6 +1772,18 @@ static void *relay_thread_main(void *arg) {
     size_t out_was = out_off;
     int out_bad = out_open && relay_send_some(r->user_fd, out, &out_off, out_len) != 0;
     __atomic_fetch_add(&r->sent, out_off - out_was, __ATOMIC_RELEASE);
+#ifdef PION_TLS_TEST
+    if (__atomic_load_n(&g_diag_on, __ATOMIC_RELAXED) && (out_off > out_was || out_bad)) {
+      pthread_mutex_lock(&g_diag_mu);
+      g_diag_out_bytes += (uint64_t)(out_off - out_was);
+      if (out_bad) {
+        g_diag_send_user_err = errno;
+        g_diag_send_user_err_out = g_diag_out_bytes;
+        g_diag_out_err = errno;
+      }
+      pthread_mutex_unlock(&g_diag_mu);
+    }
+#endif
     if (out_bad) {
       if (!__atomic_load_n(&r->established, __ATOMIC_ACQUIRE)) {
         break;
@@ -1403,13 +1797,39 @@ static void *relay_thread_main(void *arg) {
     if (!out_open) {
       out_off = out_len;
     }
+#ifdef PION_TLS_TEST
+    size_t in_was = in_off;
+    int in_bad = relay_send_some(local_fd, in, &in_off, in_len) != 0;
+    if (__atomic_load_n(&g_diag_on, __ATOMIC_RELAXED) && (in_off > in_was || in_bad)) {
+      pthread_mutex_lock(&g_diag_mu);
+      g_diag_sent_local += (uint64_t)(in_off - in_was);
+      if (in_bad) {
+        g_diag_send_local_err = errno;
+        g_diag_send_local_err_in = g_diag_in_bytes;
+        g_diag_send_local_err_sent = g_diag_sent_local;
+        g_diag_send_local_err_off = in_off;
+        g_diag_send_local_err_len = in_len;
+      }
+      pthread_mutex_unlock(&g_diag_mu);
+    }
+    if (in_bad) {
+#else
     if (relay_send_some(local_fd, in, &in_off, in_len) != 0) {
+#endif
       /* Network.framework reads no more; what it wrote before still goes out. */
       in_open = 0;
       in_off = in_len;
     }
   }
   close(local_fd);
+#ifdef PION_TLS_TEST
+  if (__atomic_load_n(&g_diag_on, __ATOMIC_RELAXED)) {
+    pthread_mutex_lock(&g_diag_mu);
+    g_diag_ended = 1;
+    g_diag_cut = __atomic_load_n(&r->cut, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_diag_mu);
+  }
+#endif
   __atomic_store_n(&r->ended, 1, __ATOMIC_RELEASE);
   return NULL;
 }
@@ -1911,6 +2331,23 @@ static void attach_state_handler(PionMacConn *c) {
   nw_connection_set_queue(c->conn, c->queue);
   nw_connection_set_state_changed_handler(c->conn, ^(nw_connection_state_t state, nw_error_t error) {
     pthread_mutex_lock(&c->mu);
+#ifdef PION_TLS_TEST
+    if (__atomic_load_n(&g_diag_on, __ATOMIC_RELAXED)) {
+      pthread_mutex_lock(&g_diag_mu);
+      if (g_diag_st_ev_cnt < 16) {
+        DiagStEv *se = &g_diag_st_ev[g_diag_st_ev_cnt++];
+        se->ts_us = diag_now_us();
+        se->state = (int)state;
+        se->domain = error ? (int)nw_error_get_error_domain(error) : 0;
+        se->code = error ? (int)nw_error_get_error_code(error) : 0;
+        se->hs_done = c->hs_done;
+        se->rx_err = c->rx_err;
+        se->cancelled = c->cancelled;
+        se->rx_total = g_diag_rx_bytes;
+      }
+      pthread_mutex_unlock(&g_diag_mu);
+    }
+#endif
     if (state == nw_connection_state_ready) {
       if (!c->hs_done) {
         c->hs_done = 1;
@@ -1931,8 +2368,21 @@ static void attach_state_handler(PionMacConn *c) {
         } else {
           copy_cstr("connection waiting/refused", c->hs_err, (int32_t)sizeof(c->hs_err));
         }
-        pthread_cond_broadcast(&c->cv);
+      } else if (!c->rx_err) {
+        c->rx_err = 1;
+        if (error) {
+          mac_set_io_error(error, &c->rx_io_kind, &c->rx_io_code);
+          snprintf(
+              c->rx_err_msg,
+              sizeof(c->rx_err_msg),
+              "nw_connection waiting (domain=%d, code=%d)",
+              (int)nw_error_get_error_domain(error),
+              (int)nw_error_get_error_code(error));
+        } else {
+          copy_cstr("nw_connection waiting", c->rx_err_msg, (int32_t)sizeof(c->rx_err_msg));
+        }
       }
+      pthread_cond_broadcast(&c->cv);
       nw_connection_cancel(c->conn);
     } else if (state == nw_connection_state_failed) {
       if (!c->hs_done) {
@@ -2619,10 +3069,16 @@ static void mac_start_receive_locked(PionMacConn *c) {
       ^(dispatch_data_t content, nw_content_context_t context, bool is_complete, nw_error_t error) {
         (void)context;
         pthread_mutex_lock(&c->mu);
+#ifdef PION_TLS_TEST
+        __block size_t diag_cb_bytes = 0;
+#endif
         if (content && !c->closing) {
           dispatch_data_apply(content, ^bool(dispatch_data_t region, size_t offset, const void *buffer, size_t size) {
             (void)region;
             (void)offset;
+#ifdef PION_TLS_TEST
+            diag_cb_bytes += size;
+#endif
             if (!mac_rx_append_locked(c, (const uint8_t *)buffer, size)) {
               if (!c->rx_err) {
                 c->rx_err = 1;
@@ -2633,6 +3089,43 @@ static void mac_start_receive_locked(PionMacConn *c) {
             return true;
           });
         }
+#ifdef PION_TLS_TEST
+        if (__atomic_load_n(&g_diag_on, __ATOMIC_RELAXED)) {
+          int ie = c->has_relay && c->relay ? __atomic_load_n(&c->relay->in_err, __ATOMIC_ACQUIRE) : 0;
+          int ia = c->has_relay && c->relay ? c->relay->in_alert : -1;
+          pthread_mutex_lock(&g_diag_mu);
+          if (!g_diag_proto[0] && c->protocol[0]) {
+            copy_cstr(c->protocol, g_diag_proto, (int32_t)sizeof(g_diag_proto));
+          }
+          if (!g_diag_cipher[0] && c->cipher[0]) {
+            copy_cstr(c->cipher, g_diag_cipher, (int32_t)sizeof(g_diag_cipher));
+          }
+          DiagRxEv re = {
+              diag_now_us(),
+              g_diag_rx_bytes,
+              diag_cb_bytes,
+              is_complete ? 1 : 0,
+              content ? 1 : 0,
+              error ? (int)nw_error_get_error_domain(error) : 0,
+              error ? (int)nw_error_get_error_code(error) : 0,
+              ie,
+              ia,
+              c->rx_len,
+              c->rx_off,
+              c->closing};
+          g_diag_rx_bytes += diag_cb_bytes;
+          g_diag_rx_cb_cnt++;
+          if (is_complete) {
+            g_diag_rx_ic_cnt++;
+          }
+          g_diag_rx_tail[g_diag_rx_tail_idx] = re;
+          g_diag_rx_tail_idx = (g_diag_rx_tail_idx + 1) % 16;
+          if ((is_complete || error != NULL || !content || diag_cb_bytes == 0) && g_diag_rx_ev_cnt < 16) {
+            g_diag_rx_ev[g_diag_rx_ev_cnt++] = re;
+          }
+          pthread_mutex_unlock(&g_diag_mu);
+        }
+#endif
         int reset = is_complete && c->has_relay ? __atomic_load_n(&c->relay->in_err, __ATOMIC_ACQUIRE) : 0;
         if (reset && (c->relay->in_alert == 1 || (c->relay->in_alert == 2 && strcmp(c->protocol, "TLSv1.3") == 0))) {
           reset = 0; /* the peer had ended the stream before */
@@ -3183,11 +3676,42 @@ static void mac_framer_forward_input(nw_framer_t fr) {
             return 0;
           });
       if (!ok || (got == 0 && !ic_seen)) {
+#ifdef PION_TLS_TEST
+        if (__atomic_load_n(&g_diag_on, __ATOMIC_RELAXED)) {
+          pthread_mutex_lock(&g_diag_mu);
+          g_diag_fr_calls++;
+          if (!ok && !ic_seen) {
+            g_diag_fr_eagain++;
+          } else if (g_diag_fr_ev_cnt < 16) {
+            DiagFrEv fe = {diag_now_us(), ok ? 1 : 0, got, ic_seen ? 1 : 0, -1, g_diag_fr_bytes};
+            g_diag_fr_ev[g_diag_fr_ev_cnt++] = fe;
+          }
+          pthread_mutex_unlock(&g_diag_mu);
+        }
+#endif
         return 1;
       }
       nw_framer_message_t msg = nw_framer_message_create(f);
       bool delivered = nw_framer_deliver_input_no_copy(f, got, msg, ic_seen);
       nw_release(msg);
+#ifdef PION_TLS_TEST
+      if (__atomic_load_n(&g_diag_on, __ATOMIC_RELAXED)) {
+        pthread_mutex_lock(&g_diag_mu);
+        g_diag_fr_calls++;
+        g_diag_fr_chunks++;
+        if (ic_seen) {
+          g_diag_fr_ic_cnt++;
+        }
+        DiagFrEv fe = {diag_now_us(), ok ? 1 : 0, got, ic_seen ? 1 : 0, delivered ? 1 : 0, g_diag_fr_bytes};
+        g_diag_fr_tail[g_diag_fr_tail_idx] = fe;
+        g_diag_fr_tail_idx = (g_diag_fr_tail_idx + 1) % 8;
+        if ((ic_seen || !delivered || got == 0) && g_diag_fr_ev_cnt < 16) {
+          g_diag_fr_ev[g_diag_fr_ev_cnt++] = fe;
+        }
+        g_diag_fr_bytes += got;
+        pthread_mutex_unlock(&g_diag_mu);
+      }
+#endif
       if (!delivered) {
         return 1;
       }
