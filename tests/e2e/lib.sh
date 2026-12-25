@@ -9,6 +9,13 @@ wf() {
   while IFS= read -r _wf_line; do printf '%s\n' "$_wf_line"; done
 }
 
+# unit_recs_open <cas>: the records of its `usig/*.rec` as files in `<cas>.recs`
+# (`<source sha256>.sig`, `<unit key>.objs`, ... see unit_recs.py).
+# unit_recs_close <cas>: put the files of `<cas>.recs` back.
+E2E_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+unit_recs_open() { python3 -S "$E2E_DIR/unit_recs.py" unpack "$1" "$1.recs"; }
+unit_recs_close() { python3 -S "$E2E_DIR/unit_recs.py" pack "$1.recs" "$1"; }
+
 # Run two independent fixture groups. Keep the Linux pool serial within a
 # suite. On Darwin overlap subprocess waits, with private work and cache
 # directories. Call as a simple command under set -e (never in an if/||).

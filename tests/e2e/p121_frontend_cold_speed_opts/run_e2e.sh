@@ -110,9 +110,9 @@ NROW=$(wc -l < "$TMP_DIR/fan/links.txt" | tr -d ' ')
 [ "$NCALL" -eq 192 ] && [ "$NROW" -eq 48 ] || fail "fan-out generator: $NCALL calls / $NROW distinct rows, want 192 / 48"
 build_pkg fan "$TMP_DIR/fan/a.pion" "$TMP_DIR/fan/b.pion"
 expect_out fan "$(cat "$TMP_DIR/fan/expect.txt")"
-# A plain cold build writes lightweight `#sig-lite` unit signatures (`usig/*.sig`)
+# A plain cold build writes lightweight `#sig-lite` unit signatures (`.sig` records)
 # without eager `#fmutlink` rows; the first incremental rebuild on this const-call
-# package escalates to Tier 2 and materializes `usig/*.fsig`, where b.pion's must
+# package escalates to Tier 2 and materializes `.fsig` records, where b.pion's must
 # carry every distinct link exactly once, in first-occurrence order.
 PION_CACHE_DIR="$TMP_DIR/cas_fan_sig" "$PIONC" build -o "$TMP_DIR/fan_sig.bin" "$TMP_DIR/fan/a.pion" "$TMP_DIR/fan/b.pion" \
   || fail "fan: plain build failed"
@@ -120,7 +120,8 @@ expect_out fan_sig "$(cat "$TMP_DIR/fan/expect.txt")"
 PION_CACHE_DIR="$TMP_DIR/cas_fan_sig" "$PIONC" build -o "$TMP_DIR/fan_sig_warm.bin" "$TMP_DIR/fan/a.pion" "$TMP_DIR/fan/b.pion" \
   || fail "fan: tier-2 incremental build failed"
 expect_out fan_sig_warm "$(cat "$TMP_DIR/fan/expect.txt")"
-find "$TMP_DIR/cas_fan_sig/usig" -type f -name '*.fsig' -exec grep -h '^#fmutlink ' {} + > "$TMP_DIR/fan/rows.txt" || true
+python3 -S "$ROOT_DIR/tests/e2e/unit_recs.py" unpack "$TMP_DIR/cas_fan_sig" "$TMP_DIR/fan_recs"
+find "$TMP_DIR/fan_recs" -type f -name '*.fsig' -exec grep -h '^#fmutlink ' {} + > "$TMP_DIR/fan/rows.txt" || true
 cmp -s "$TMP_DIR/fan/rows.txt" "$TMP_DIR/fan/links.txt" \
   || { diff "$TMP_DIR/fan/links.txt" "$TMP_DIR/fan/rows.txt" | head -20 >&2; fail "fan: cached #fmutlink rows differ from the first-occurrence list"; }
 echo "  fan: 192 installer calls -> 48 #fmutlink rows, first-occurrence order (OK)"
@@ -155,10 +156,13 @@ EOF
 build_pkg call "$TMP_DIR/call/a.pion" "$TMP_DIR/call/b.pion"
 expect_out call "41"
 # Cold -> hot CAS. `--emit-ssa` builds keep no per-unit signatures, so first a
-# plain cold build fills a fresh cache (usig/*.sig + *.stub for both units),
+# plain cold build fills a fresh cache (.sig + .stub records for both units),
 # then b.pion changes twice and each rebuild reuses a.pion's cached unit.
 CAS_HOT="$TMP_DIR/cas_call_hot"
-usig_count() { find "$CAS_HOT/usig" -type f -name "*.$1" -size +0 2>/dev/null | wc -l | tr -d ' '; }
+usig_count() {
+  python3 -S "$ROOT_DIR/tests/e2e/unit_recs.py" unpack "$CAS_HOT" "$CAS_HOT.recs"
+  find "$CAS_HOT.recs" -type f -name "*.$1" -size +0 | wc -l | tr -d ' '
+}
 PION_CACHE_DIR="$CAS_HOT" "$PIONC" build -o "$TMP_DIR/call_cold.bin" "$TMP_DIR/call/a.pion" "$TMP_DIR/call/b.pion" \
   || fail "call: plain cold build failed"
 expect_out call_cold "41"

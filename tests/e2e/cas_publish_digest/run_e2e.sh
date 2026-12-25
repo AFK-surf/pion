@@ -2,7 +2,7 @@
 # Object digests taken off the publisher's thread (`drv_obj_tmp_digest`) and
 # reused for the link content key:
 #   1. A cold parallel multi-unit build hashes each new `.o` on the QBE worker
-#      that wrote it: every `obj/<key>.o` gets a `.cmeta` whose size and
+#      that wrote it: every `obj/<key>.o` gets a record whose size and
 #      SHA-256 are the file's own, and the link key built from those digests
 #      equals the key a later build computes by hashing the objects afresh
 #      (a warm rebuild outside the racy window hits the cached executable).
@@ -17,6 +17,7 @@
 #   5. A multi-package workspace: same `.cmeta` and link-key checks.
 # Usage: sh tests/e2e/cas_publish_digest/run_e2e.sh <pionc>
 set -eu
+. "$(dirname -- "$0")/../lib.sh"
 
 PIONC="${1:?usage: run_e2e.sh <pionc>}"
 case "$PIONC" in
@@ -70,7 +71,38 @@ printf '[package]\nname = "app"\nversion = "0.1.0"\n\n[dependencies]\nliba = { p
 printf 'import "liba"\n\npub fn main(world : World) -> Int {\n  io_println(world, liba::la_f2(5) + "|" + liba::lb_f40(1))\n  0\n}\n' > "$WS/app/src/main.pion"
 WS_EXPECTED="la unit 2 5!|lb unit 40 1"
 
-# Every shared CAS object carries a `.cmeta` that matches its own bytes.
+# Every shared CAS object of a multi-file build is listed in the package's
+# records with the size and SHA-256 of its own bytes.
+check_recs() { # check_recs <cas> <label> <min objects>
+  python3 - "$1" "$2" "$3" "$E2E_DIR" <<'PY' || fail "$2: an object list does not match its object"
+import hashlib, os, sys
+sys.path.insert(0, sys.argv[4])
+sys.dont_write_bytecode = True
+import unit_recs
+cas, label, want = sys.argv[1], sys.argv[2], int(sys.argv[3])
+names = os.listdir(os.path.join(cas, "obj"))
+tmps = [f for f in names if ".tmp." in f]
+assert not tmps, f"{label}: temporaries left in obj/: {tmps}"
+listed = {}
+for name, body in unit_recs.read(cas).items():
+    if name.endswith(".objs"):
+        head, rows = body.decode().split("\n", 1)
+        tag, unit, mac = head.split("\t")
+        assert (tag, unit) == ("objs-v2", name[:-5]), f"{label}: malformed {name}"
+        assert mac == hashlib.sha256(f"objs-v2|{unit}|{rows}".encode()).hexdigest(), f"{label}: {name} checksum"
+        for row in rows.splitlines():
+            key, size, sha = row.split("\t")
+            listed[key] = (int(size), sha)
+objs = sorted(f[:-2] for f in names if f.endswith(".o"))
+assert len(objs) >= want, f"{label}: only {len(objs)} objects (want >= {want})"
+assert objs == sorted(listed), f"{label}: objects {objs}, listed {sorted(listed)}"
+for key in objs:
+    data = open(os.path.join(cas, "obj", key + ".o"), "rb").read()
+    assert listed[key] == (len(data), hashlib.sha256(data).hexdigest()), f"{label}: {key}.o differs from its record"
+print(f"{label}: {len(objs)} objects match their records")
+PY
+}
+# Every shared object of a workspace build carries a `.cmeta` that matches its own bytes.
 check_cmeta() { # check_cmeta <cas> <label> <min objects>
   python3 - "$1/obj" "$2" "$3" <<'PY' || fail "$2: .cmeta does not match its object"
 import hashlib, os, sys
@@ -107,7 +139,7 @@ CAS1="$TMP_DIR/cas1"
 PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS1" "$PIONC" build --jobs 4 -o "$TMP_DIR/a1" "$PKG" 2>"$TMP_DIR/t1.err" ||
   { cat "$TMP_DIR/t1.err" >&2; fail "cold --jobs 4 build failed"; }
 [ "$("$TMP_DIR/a1")" = "$EXPECTED" ] || fail "cold --jobs 4 output"
-check_cmeta "$CAS1" "cold --jobs 4" 7
+check_recs "$CAS1" "cold --jobs 4" 7
 K1="$(bin_key "$TMP_DIR/t1.err" MISS)"
 [ -n "$K1" ] || fail "no bin MISS key in the cold trace"
 PION_TEST_STAT_RACY_MS=0 PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS1" "$PIONC" build --jobs 4 -o "$TMP_DIR/a1w" "$PKG" 2>"$TMP_DIR/t1w.err" ||
@@ -115,14 +147,14 @@ PION_TEST_STAT_RACY_MS=0 PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS1" "$PIONC" build 
 [ "$("$TMP_DIR/a1w")" = "$EXPECTED" ] || fail "warm --jobs 4 output"
 K1W="$(bin_key "$TMP_DIR/t1w.err" HIT)"
 [ "$K1W" = "$K1" ] || fail "warm rebuild did not hit the cold executable (cold key $K1, warm HIT '$K1W')"
-echo "(1) cold --jobs 4: worker digests == .cmeta == fresh hashes (bin key $K1) -> OK"
+echo "(1) cold --jobs 4: worker digests == records == fresh hashes (bin key $K1) -> OK"
 
 # 2. Serial publication: same objects, same link key.
 CAS2="$TMP_DIR/cas2"
 PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS2" "$PIONC" build --jobs 1 -o "$TMP_DIR/a2" "$PKG" 2>"$TMP_DIR/t2.err" ||
   fail "cold --jobs 1 build failed"
 [ "$("$TMP_DIR/a2")" = "$EXPECTED" ] || fail "cold --jobs 1 output"
-check_cmeta "$CAS2" "cold --jobs 1" 7
+check_recs "$CAS2" "cold --jobs 1" 7
 K2="$(bin_key "$TMP_DIR/t2.err" MISS)"
 [ "$K2" = "$K1" ] || fail "--jobs 1 bin key $K2 != --jobs 4 bin key $K1"
 echo "(2) cold --jobs 1: same link key -> OK"
@@ -170,7 +202,7 @@ PY
 PION_QBE="$TMP_DIR/qbe_trunc.sh" PION_CACHE_DIR="$CAS3" "$PIONC" build --jobs 4 -o "$TMP_DIR/a3" "$PKG" ||
   fail "rebuild after the rejected object failed"
 [ "$("$TMP_DIR/a3")" = "$EXPECTED" ] || fail "rebuild after the rejected object: output"
-check_cmeta "$CAS3" "rebuild after a truncated object" 7
+check_recs "$CAS3" "rebuild after a truncated object" 7
 echo "(3) truncated object -> publisher fallback rejects it, cache stays clean, rebuild OK"
 
 # 4. Unpinnable pins: private fallback, no shared object published.

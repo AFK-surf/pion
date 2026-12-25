@@ -740,7 +740,7 @@ fi
   # (PR #182 mut-field write invalidation + P1 array-mutation invalidation).
   # IMPORTANT: pass explicit source files (`a.pion b.pion`) instead of a
   # pion.toml directory so `pionc build` takes the real per-unit `unit_mode`
-  # CAS path (`INC_CAS/usig/*.sig`, `*.stub`, `INC_CAS/obj/*.o`).
+  # CAS path (`.sig` and `.stub` records, `INC_CAS/obj/*.o`).
   PKG_DIR="$TMP_DIR/inc_pkg"
   INC_CAS="$TMP_DIR/inc_cas"
   mkdir -p "$PKG_DIR/src" "$INC_CAS"
@@ -810,8 +810,9 @@ EOF
   CC="$FIX_DIR/cc_asan.sh" PION_RT_LIB="$FIX_DIR/libpionrt_asan.a" PION_CACHE_DIR="$INC_CAS" \
     "$PIONC" build --release -o "$TMP_DIR/inc_p1" "$PKG_DIR/src/a.pion" "$PKG_DIR/src/b.pion"
   P1_OUT="$(ASAN_OPTIONS="$ASAN_OPTS" "$TMP_DIR/inc_p1")"
-  P1_SIGS="$(count_glob "$INC_CAS/usig" "*.sig")"
-  P1_STUBS="$(count_glob "$INC_CAS/usig" "*.stub")"
+  unit_recs_open "$INC_CAS"
+  P1_SIGS="$(count_glob "$INC_CAS.recs" "*.sig")"
+  P1_STUBS="$(count_glob "$INC_CAS.recs" "*.stub")"
   P1_OBJS="$(count_glob "$INC_CAS/obj" "*.o")"
   echo "inc_cas_reg phase1 (pure) -> $P1_OUT (usig=$P1_SIGS/$P1_STUBS obj=$P1_OBJS)"
   [ "$P1_OUT" = "inc_ok f=8 a=11 h=orig_123 n=1" ] || { echo "FAIL: phase1 mismatch ($P1_OUT)" >&2; exit 1; }
@@ -871,7 +872,8 @@ EOF
     "$PIONC" build --release -o "$TMP_DIR/inc_p2" "$PKG_DIR/src/a.pion" "$PKG_DIR/src/b.pion"
   P2_OUT="$(ASAN_OPTIONS="$ASAN_OPTS" "$TMP_DIR/inc_p2")"
   P2_OBJS="$(count_glob "$INC_CAS/obj" "*.o")"
-  P2_MANS="$(count_glob "$INC_CAS/obj" "*.objs")"
+  unit_recs_open "$INC_CAS"
+  P2_MANS="$(count_glob "$INC_CAS.recs" "*.objs")"
   echo "inc_cas_reg phase2 (PR#182 field-write invalidation) -> $P2_OUT (obj=$P2_OBJS units=$P2_MANS)"
   [ "$P2_OUT" = "inc_ok f=8 a=11 h=replaced_301 n=1" ] || { echo "FAIL: phase2 mismatch ($P2_OUT)" >&2; exit 1; }
   # Both a.pion and b.pion unit manifests MUST be invalidated and re-emitted (3 -> 5).
@@ -902,7 +904,8 @@ EOF
     "$PIONC" build --release -o "$TMP_DIR/inc_p3" "$PKG_DIR/src/a.pion" "$PKG_DIR/src/b.pion"
   P3_OUT="$(ASAN_OPTIONS="$ASAN_OPTS" "$TMP_DIR/inc_p3")"
   P3_OBJS="$(count_glob "$INC_CAS/obj" "*.o")"
-  P3_MANS="$(count_glob "$INC_CAS/obj" "*.objs")"
+  unit_recs_open "$INC_CAS"
+  P3_MANS="$(count_glob "$INC_CAS.recs" "*.objs")"
   echo "inc_cas_reg phase3 (P1 array-mut invalidation) -> $P3_OUT (obj=$P3_OBJS units=$P3_MANS)"
   [ "$P3_OUT" = "inc_ok f=8 a=10 h=replaced_301 n=65" ] || { echo "FAIL: phase3 mismatch ($P3_OUT)" >&2; exit 1; }
   # Both units are re-emitted (manifests 5 -> 7); under Step 3 W2A (#feff

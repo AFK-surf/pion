@@ -2,13 +2,15 @@
 # P144 E2E: unit action cache + QBE chunk splitting on both the multi-file
 # (unit) build path and multi-package Native workspaces.
 #   1. A unit whose SSA reaches the chunk threshold is cut into several QBE
-#      chunk objects listed by its `obj/<unit key>.objs` (`objs-v2`) manifest;
+#      chunk objects listed by its `objs-v2` manifest (`<unit key>.objs`, a
+#      record of the package's `usig/<key>.rec`);
 #      the binary behaves exactly like the unsplit `--emit-ssa` build.
 #   2. A warm rebuild reuses every chunk (no new objects).
 #   3. Editing one function late OR early (with a new string literal & closure)
 #      in the big unit recompiles only the chunks whose SSA changed.
 #   4. A chunk object evicted, truncated (12 B), or bit-flipped behind the
-#      manifest's back, or a corrupt/swapped manifest, self-heals cleanly.
+#      manifest's back, or a corrupt/swapped manifest, self-heals cleanly,
+#      also when the manifest names the damaged chunk's digest.
 #   5. A package without `main` keeps one object per unit.
 #   6. Multi-package Native workspace (two parallel large deps `big_a`, `big_b`
 #      + `app`):
@@ -466,16 +468,17 @@ build_pair "$TMP_DIR/app1"
 OUT1="$("$TMP_DIR/app1" | strip_cr)"
 REF1="$("$TMP_DIR/ref" | strip_cr)"
 [ "$OUT1" = "$REF1" ] || fail "split build output ($OUT1) != unsplit reference ($REF1)"
-python3 -S - "$OBJ" "$TMP_DIR" <<'PY'
+unit_recs_open "$PION_CACHE_DIR"
+python3 -S - "$OBJ" "$TMP_DIR" "$PION_CACHE_DIR.recs" <<'PY'
 import os, sys
 sys.path.insert(0, sys.argv[2])
 from objs_helper import parse_objs_v2
-obj = sys.argv[1]
-mans = [f for f in os.listdir(obj) if f.endswith(".objs")]
+obj, recs = sys.argv[1], sys.argv[3]
+mans = [f for f in os.listdir(recs) if f.endswith(".objs")]
 assert len(mans) == 2, f"expected 2 unit manifests, got {mans}"
 counts = []
 for m in mans:
-    _, entries = parse_objs_v2(os.path.join(obj, m), expect_unit_key=m[:-5])
+    _, entries = parse_objs_v2(os.path.join(recs, m), expect_unit_key=m[:-5])
     counts.append(len(entries))
     for k, sz, _ in entries:
         p = os.path.join(obj, k + ".o")
@@ -487,15 +490,15 @@ PY
 # package prefix like any chunk-crossing local): one chunk defines it, every
 # other chunk with an exhaustive match references it.
 if command -v nm >/dev/null 2>&1 && [ "$IS_WIN" = 0 ]; then
-  python3 -S - "$OBJ" "$TMP_DIR" <<'PY'
+  python3 -S - "$OBJ" "$TMP_DIR" "$PION_CACHE_DIR.recs" <<'PY'
 import os, subprocess, sys
 sys.path.insert(0, sys.argv[2])
 from objs_helper import parse_objs_v2
-obj = sys.argv[1]
-for m in os.listdir(obj):
+obj, recs = sys.argv[1], sys.argv[3]
+for m in os.listdir(recs):
     if not m.endswith(".objs"):
         continue
-    _, entries = parse_objs_v2(os.path.join(obj, m), expect_unit_key=m[:-5])
+    _, entries = parse_objs_v2(os.path.join(recs, m), expect_unit_key=m[:-5])
     if len(entries) < 2:
         continue
     defs, refs = 0, 0
@@ -521,12 +524,12 @@ echo "cold: $OUT1, $N1 objects"
 [ "$(nobj)" = "$N1" ] || fail "warm rebuild created objects ($N1 -> $(nobj))"
 
 # 3. Edit the last function: only the chunks whose SSA changed recompile.
-CHUNKS="$(python3 -S - "$OBJ" "$TMP_DIR" <<'PY'
+CHUNKS="$(python3 -S - "$OBJ" "$TMP_DIR" "$PION_CACHE_DIR.recs" <<'PY'
 import os, sys
 sys.path.insert(0, sys.argv[2])
 from objs_helper import keys_of
-obj = sys.argv[1]
-print(max(len(keys_of(os.path.join(obj, m))) for m in os.listdir(obj) if m.endswith(".objs")))
+obj, recs = sys.argv[1], sys.argv[3]
+print(max(len(keys_of(os.path.join(recs, m))) for m in os.listdir(recs) if m.endswith(".objs")))
 PY
 )"
 gen 12345 > "$TMP_DIR/app/gen.pion"
@@ -555,18 +558,22 @@ echo "early edit: $OUT3B, $NEW3B new objects for a unit of $CHUNKS chunks"
 OUT3="$OUT3B"
 
 # 4a. A chunk object evicted behind the manifest's back is rebuilt.
-VICTIM="$(python3 -S - "$OBJ" "$TMP_DIR" <<'PY'
+unit_recs_open "$PION_CACHE_DIR"
+VICTIM="$(python3 -S - "$OBJ" "$TMP_DIR" "$PION_CACHE_DIR.recs" "$E2E_DIR" <<'PY'
 import os, sys
 sys.path.insert(0, sys.argv[2])
 from objs_helper import keys_of
-obj = sys.argv[1]
-mans = [m for m in os.listdir(obj) if m.endswith(".objs")]
-mans.sort(key=lambda m: os.stat(os.path.join(obj, m)).st_mtime_ns)
-for m in reversed(mans):
-    keys = keys_of(os.path.join(obj, m))
-    if len(keys) > 1:
-        print(keys[-1])
-        break
+obj, recs = sys.argv[1], sys.argv[3]
+sys.path.insert(0, sys.argv[4])
+sys.dont_write_bytecode = True
+import unit_recs
+# The lists the last build used come first.
+for m in unit_recs.read(os.path.dirname(obj)):
+    if m.endswith(".objs"):
+        keys = keys_of(os.path.join(recs, m))
+        if len(keys) > 1:
+            print(keys[-1])
+            break
 PY
 )"
 rm -f "$OBJ/$VICTIM.o"
@@ -575,26 +582,60 @@ rm -f "$OBJ/$VICTIM.o"
 [ -s "$OBJ/$VICTIM.o" ] || fail "lost chunk object $VICTIM.o was not rebuilt"
 
 # 4b. A corrupt manifest is a miss, never trusted.
-for m in "$OBJ"/*.objs; do
+unit_recs_open "$PION_CACHE_DIR"
+for m in "$PION_CACHE_DIR.recs"/*.objs; do
   printf 'not-a-key\n' > "$m"
 done
+unit_recs_close "$PION_CACHE_DIR"
 "$PIONC" build -o "$TMP_DIR/app5" "$TMP_DIR/app"
 [ "$("$TMP_DIR/app5" | strip_cr)" = "$OUT3" ] || fail "rebuild after corrupt manifests changed the output"
-python3 -S - "$OBJ" "$TMP_DIR" <<'PY'
+unit_recs_open "$PION_CACHE_DIR"
+python3 -S - "$OBJ" "$TMP_DIR" "$PION_CACHE_DIR.recs" <<'PY'
 import os, sys
 sys.path.insert(0, sys.argv[2])
 from objs_helper import parse_objs_v2
-obj = sys.argv[1]
+obj, recs = sys.argv[1], sys.argv[3]
 valid = []
-for m in os.listdir(obj):
+for m in os.listdir(recs):
     if m.endswith(".objs"):
         try:
-            parse_objs_v2(os.path.join(obj, m), expect_unit_key=m[:-5])
+            parse_objs_v2(os.path.join(recs, m), expect_unit_key=m[:-5])
             valid.append(m)
         except Exception:
             pass
 assert len(valid) == 2, f"expected the 2 current unit manifests rewritten as objs-v2, got {valid}"
 PY
+
+# 4c. A damaged chunk whose digest was written into the manifest without its
+#     checksum: the manifest vouches for nothing, and the chunk is made again.
+python3 -S - "$OBJ" "$PION_CACHE_DIR.recs" "$VICTIM" "$TMP_DIR/victim.o" <<'PY'
+import hashlib, os, sys
+obj, recs, key, keep = sys.argv[1:]
+path = os.path.join(obj, key + ".o")
+with open(path, "rb") as f:
+    good = f.read()
+with open(keep, "wb") as f:
+    f.write(good)
+bad = bytes(len(good))
+os.remove(path)
+with open(path, "wb") as f:
+    f.write(bad)
+old, new = (hashlib.sha256(b).hexdigest().encode() for b in (good, bad))
+hits = 0
+for m in os.listdir(recs):
+    if m.endswith(".objs"):
+        with open(os.path.join(recs, m), "rb") as f:
+            text = f.read()
+        if old in text:
+            hits += 1
+            with open(os.path.join(recs, m), "wb") as f:
+                f.write(text.replace(old, new))
+assert hits == 1, f"expected one manifest naming {key}, got {hits}"
+PY
+unit_recs_close "$PION_CACHE_DIR"
+"$PIONC" build -o "$TMP_DIR/app6" "$TMP_DIR/app"
+[ "$("$TMP_DIR/app6" | strip_cr)" = "$OUT3" ] || fail "rebuild after a damaged chunk and manifest changed the output"
+cmp "$TMP_DIR/victim.o" "$OBJ/$VICTIM.o" || fail "damaged chunk $VICTIM.o was reused"
 
 # 5. No `main`: one object per unit (app/gen.pion already holds gen 12345 77).
 setup_lib reuse-app
@@ -602,15 +643,16 @@ s0_lib_case() {
   [ "$TMP_DIR" = "$FIX_DIR" ] || trap p144_sub_cleanup EXIT
   LIB_CAS="$TMP_DIR/cas_lib"
   PION_CACHE_DIR="$LIB_CAS" "$PIONC" build "$LIB_DIR" > /dev/null
-  python3 -S - "$LIB_CAS/obj" "$FIX_DIR" <<'PY'
+  unit_recs_open "$LIB_CAS"
+  python3 -S - "$LIB_CAS/obj" "$FIX_DIR" "$LIB_CAS.recs" <<'PY'
 import os, sys
 sys.path.insert(0, sys.argv[2])
 from objs_helper import keys_of
-obj = sys.argv[1]
-mans = [f for f in os.listdir(obj) if f.endswith(".objs")]
+obj, recs = sys.argv[1], sys.argv[3]
+mans = [f for f in os.listdir(recs) if f.endswith(".objs")]
 assert mans, "library build wrote no unit manifests"
 for m in mans:
-    keys = keys_of(os.path.join(obj, m))
+    keys = keys_of(os.path.join(recs, m))
     assert len(keys) == 1, f"library unit {m} was split: {keys}"
 PY
 }
@@ -1258,15 +1300,16 @@ if [ "$IS_WIN" -eq 0 ]; then
   LIB_WR_CAS="$TMP_DIR/cas_lib_writable"
   mkdir -p "$LIB_WR_CAS"
   PION_CACHE_DIR="$LIB_WR_CAS" "$PIONC" build --jobs 4 "$LIB_DIR"
-  python3 -S - "$LIB_WR_CAS/obj" "$FIX_DIR" <<'PY'
+  unit_recs_open "$LIB_WR_CAS"
+  python3 -S - "$LIB_WR_CAS/obj" "$FIX_DIR" "$LIB_WR_CAS.recs" <<'PY'
 import os, sys
 sys.path.insert(0, sys.argv[2])
 from objs_helper import parse_objs_v2
-obj = sys.argv[1]
-mans = sorted(f for f in os.listdir(obj) if f.endswith(".objs"))
+obj, recs = sys.argv[1], sys.argv[3]
+mans = sorted(f for f in os.listdir(recs) if f.endswith(".objs"))
 assert len(mans) == 2, f"expected 2 unit manifests in writable library CAS, got {mans}"
 for m in mans:
-    _uk, rows = parse_objs_v2(os.path.join(obj, m), expect_unit_key=m[:-5])
+    _uk, rows = parse_objs_v2(os.path.join(recs, m), expect_unit_key=m[:-5])
     assert len(rows) == 1, f"expected 1 object per library unit, got {rows}"
     op = os.path.join(obj, rows[0][0] + ".o")
     assert os.path.isfile(op) and os.path.getsize(op) >= 64, f"writable no-main library object missing/unreadable: {op}"
