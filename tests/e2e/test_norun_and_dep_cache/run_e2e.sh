@@ -329,6 +329,28 @@ if PION_CACHE_DIR="$CAS2" "$PIONC" test --target wasm32 --no-run -o "$TMP/alias_
   echo "FAIL: wasm32 -o overlapping symlinked-parent input file unexpectedly succeeded" >&2
   exit 1
 fi
+# File symlink with a DIFFERENT basename pointing at the input file must fail.
+ln -s "$BARE" "$TMP/real_bare/other_name.bin"
+if PION_CACHE_DIR="$CAS2" "$PIONC" test --no-run -o "$TMP/real_bare/other_name.bin" --json "$BARE" > "$TMP/err_file_sym_overlap.json" 2>&1; then
+  echo "FAIL: -o file symlink (different basename) pointing to input unexpectedly succeeded" >&2
+  exit 1
+fi
+grep -q 'overlaps input' "$TMP/err_file_sym_overlap.json"
+# Non-existent -o colliding with non-existent enclosing workspace pion.lock must fail.
+[ ! -e "$WS/pion.lock" ]
+if PION_CACHE_DIR="$CAS2" "$PIONC" test --no-run -o "$WS/pion.lock" --json "$WS/pkg_a" > "$TMP/err_missing_lock_overlap.json" 2>&1; then
+  echo "FAIL: -o overlapping non-existent pion.lock unexpectedly succeeded" >&2
+  exit 1
+fi
+grep -q 'overlaps input' "$TMP/err_missing_lock_overlap.json"
+# Case-variant -o collision on case-insensitive filesystems (e.g. macOS APFS).
+if [ -e "$TMP/real_bare/BARE_TEST.PION" ]; then
+  if PION_CACHE_DIR="$CAS2" "$PIONC" test --no-run -o "$TMP/real_bare/BARE_TEST.PION" --json "$BARE" > "$TMP/err_case_overlap.json" 2>&1; then
+    echo "FAIL: case-insensitive -o overlapping input unexpectedly succeeded" >&2
+    exit 1
+  fi
+  grep -q 'overlaps input' "$TMP/err_case_overlap.json"
+fi
 [ "$(sha256_of "$BARE")" = "$BARE_SHA_BEFORE" ]
 PION_CACHE_DIR="$CAS2" "$PIONC" test --no-run -o "$TMP/bare_bin" --json "$BARE" > "$TMP/bare.json"
 

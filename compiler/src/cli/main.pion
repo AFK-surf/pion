@@ -3762,6 +3762,273 @@ fn drv_canon_out_path(_world : World, p : String) -> Result[String, String] {
 }
 
 ///|
+fn drv_canon_is_win_reserved_name(
+  p : String,
+  base_start : Int,
+  base_end : Int,
+) -> Bool {
+  let mut stem_end = base_start
+  while stem_end < base_end && str_code_at(p, stem_end) != 46 {
+    stem_end = stem_end + 1
+  }
+  while stem_end > base_start && str_code_at(p, stem_end - 1) == 32 {
+    stem_end = stem_end - 1
+  }
+  let stem_len = stem_end - base_start
+  if stem_len == 3 {
+    return drv_canon_range_ascii_eq_ci(p, base_start, stem_end, "con", 0, 3) ||
+      drv_canon_range_ascii_eq_ci(p, base_start, stem_end, "prn", 0, 3) ||
+      drv_canon_range_ascii_eq_ci(p, base_start, stem_end, "aux", 0, 3) ||
+      drv_canon_range_ascii_eq_ci(p, base_start, stem_end, "nul", 0, 3)
+  }
+  if stem_len == 4 {
+    let digit = str_code_at(p, base_start + 3)
+    if digit >= 49 && digit <= 57 {
+      return drv_canon_range_ascii_eq_ci(
+        p,
+        base_start,
+        base_start + 3,
+        "com",
+        0,
+        3,
+      ) ||
+        drv_canon_range_ascii_eq_ci(
+          p,
+          base_start,
+          base_start + 3,
+          "lpt",
+          0,
+          3,
+        )
+    }
+  }
+  false
+}
+
+///|
+/// Splits a path into `(parent, leaf)` for overlap-check fast paths without
+/// allocating. Returns `-2` when the path must fall back to full
+/// `drv_canon_out_path`, `-1` for a bare relative filename (parent `"."`),
+/// or the byte index of the last host separator.
+fn drv_canon_split_leaf(p : String, is_win : Bool) -> Int {
+  let n = p.length()
+  if n == 0 {
+    return -2
+  }
+  if is_win && n >= 4 {
+    let c0 = str_code_at(p, 0)
+    let c1 = str_code_at(p, 1)
+    let c2 = str_code_at(p, 2)
+    let c3 = str_code_at(p, 3)
+    if drv_is_host_path_sep(true, c0) &&
+      drv_is_host_path_sep(true, c1) &&
+      (c2 == 63 || c2 == 46) &&
+      drv_is_host_path_sep(true, c3) {
+      return -2
+    }
+  }
+  let mut sep = n - 1
+  while sep >= 0 {
+    if drv_is_host_path_sep(is_win, str_code_at(p, sep)) {
+      break
+    }
+    sep = sep - 1
+  }
+  if !is_win && sep == 1 && str_code_at(p, 0) == 47 {
+    return -2
+  }
+  if is_win &&
+    n >= 2 &&
+    drv_is_host_path_sep(true, str_code_at(p, 0)) &&
+    drv_is_host_path_sep(true, str_code_at(p, 1)) {
+    let mut has_share_sep = false
+    let mut k = 3
+    while k < sep {
+      if drv_is_host_path_sep(true, str_code_at(p, k)) {
+        has_share_sep = true
+        break
+      }
+      k = k + 1
+    }
+    if !has_share_sep {
+      return -2
+    }
+  }
+  let base_start = if sep < 0 { 0 } else { sep + 1 }
+  let base_len = n - base_start
+  if base_len <= 0 {
+    return -2
+  }
+  let first = str_code_at(p, base_start)
+  if (base_len == 1 && first == 46) ||
+    (base_len == 2 && first == 46 && str_code_at(p, base_start + 1) == 46) {
+    return -2
+  }
+  if is_win {
+    let last = str_code_at(p, n - 1)
+    // Win32 strips trailing dots/spaces when resolving filenames.
+    if last == 46 || last == 32 {
+      return -2
+    }
+  }
+  let mut i = base_start
+  while i < n {
+    let c = str_code_at(p, i)
+    // Restrict to printable ASCII (and exclude Windows `~` 8.3 short names
+    // and `:` drive-relative/ADS prefixes) so case folding and normalization
+    // match every host filesystem conservatively.
+    if c < 32 || c >= 127 || (is_win && (c == 126 || c == 58)) {
+      return -2
+    }
+    i = i + 1
+  }
+  if is_win && drv_canon_is_win_reserved_name(p, base_start, n) {
+    return -2
+  }
+  sep
+}
+
+///|
+/// Parent directory slice corresponding to `drv_canon_split_leaf(p, is_win)`
+/// without lexically folding `..` or following symlinks.
+fn drv_canon_parent_dir(p : String, last_sep : Int, is_win : Bool) -> String {
+  if last_sep < 0 {
+    return "."
+  }
+  if last_sep == 0 {
+    return slice_str(p, 0, 1)
+  }
+  if is_win && last_sep == 2 && str_code_at(p, 1) == 58 {
+    return slice_str(p, 0, 3)
+  }
+  let mut end = last_sep
+  while end > 1 && drv_is_host_path_sep(is_win, str_code_at(p, end - 1)) {
+    if is_win && end == 3 && str_code_at(p, 1) == 58 {
+      break
+    }
+    end = end - 1
+  }
+  slice_str(p, 0, end)
+}
+
+///|
+fn drv_canon_range_ascii_eq_ci(
+  a : String,
+  a_start : Int,
+  a_end : Int,
+  b : String,
+  b_start : Int,
+  b_end : Int,
+) -> Bool {
+  let len = a_end - a_start
+  if len != b_end - b_start {
+    return false
+  }
+  let mut i = 0
+  while i < len {
+    let mut ca = str_code_at(a, a_start + i)
+    let mut cb = str_code_at(b, b_start + i)
+    if ca >= 65 && ca <= 90 {
+      ca = ca + 32
+    }
+    if cb >= 65 && cb <= 90 {
+      cb = cb + 32
+    }
+    if ca != cb {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+///|
+fn drv_canon_out_dir_cached(
+  world : World,
+  cache : Map[String, String],
+  dir : String,
+) -> Result[String, String] {
+  match cache.get(dir) {
+    Some(v) => Ok(v)
+    None =>
+      match drv_canon_out_path(world, dir) {
+        Ok(v) => {
+          cache.set(dir, v)
+          Ok(v)
+        }
+        Err(e) => Err(e)
+      }
+  }
+}
+
+///|
+/// Returns `false` only when `inp` is proven unable to canonicalize to
+/// `dst_a` or `dst_b` (without invoking `realpath()` on `inp`).
+/// Basename matches always return `true` so the caller runs full
+/// `drv_canon_out_path(inp)`. When `strict_err` is `true`, parent-directory
+/// canonicalization errors and long paths also return `true` so error text
+/// matches calling `drv_canon_out_path(inp)` verbatim.
+fn drv_canon_may_collide(
+  world : World,
+  inp : String,
+  is_win : Bool,
+  can_skip_base : Bool,
+  dst_a : String,
+  sep_a : Int,
+  has_b : Bool,
+  dst_b : String,
+  sep_b : Int,
+  dir_cache : Map[String, String],
+  strict_err : Bool,
+) -> Bool {
+  if !can_skip_base {
+    return true
+  }
+  let sep = drv_canon_split_leaf(inp, is_win)
+  if sep < -1 {
+    return true
+  }
+  let n = inp.length()
+  let base_start = if sep < 0 { 0 } else { sep + 1 }
+  let match_a = drv_canon_range_ascii_eq_ci(
+    inp,
+    base_start,
+    n,
+    dst_a,
+    if sep_a < 0 { 0 } else { sep_a + 1 },
+    dst_a.length(),
+  )
+  let match_b = has_b &&
+    drv_canon_range_ascii_eq_ci(
+      inp,
+      base_start,
+      n,
+      dst_b,
+      if sep_b < 0 { 0 } else { sep_b + 1 },
+      dst_b.length(),
+    )
+  if match_a || match_b {
+    return true
+  }
+  // Fast skip requires `lstat` confirming a regular file (never symlink /
+  // junction / reparse point / directory / missing).
+  if drv_lstat_kind(inp) != 1 {
+    return true
+  }
+  if !strict_err {
+    return false
+  }
+  let dir = drv_canon_parent_dir(inp, sep, is_win)
+  match drv_canon_out_dir_cached(world, dir_cache, dir) {
+    Err(_) => true
+    Ok(canon_dir) => {
+      let max_len = if is_win { 240 } else { 1000 }
+      canon_dir.length() + 1 + (n - base_start) >= max_len
+    }
+  }
+}
+
+///|
 fn drv_check_web_rt_loaded_paths(
   world : World,
   web_rt_dst : String,
@@ -3775,9 +4042,30 @@ fn drv_check_web_rt_loaded_paths(
     Err(e) => return Err(e)
   }
   let dst_key = drv_ascii_lower(dst_canon)
+  let is_win = (unsafe { c_cli_is_windows() }) != 0
+  let dst_sep = drv_canon_split_leaf(dst_canon, is_win)
+  let can_skip_base = dst_sep >= -1
+  let dir_cache : Map[String, String] = Map([])
   let mut i = 0
   while i < paths.length() {
-    let p_canon = match drv_canon_out_path(world, paths[i]) {
+    let p = paths[i]
+    if !drv_canon_may_collide(
+      world,
+      p,
+      is_win,
+      can_skip_base,
+      dst_canon,
+      dst_sep,
+      false,
+      "",
+      -2,
+      dir_cache,
+      true,
+    ) {
+      i = i + 1
+      continue
+    }
+    let p_canon = match drv_canon_out_path(world, p) {
       Ok(v) => v
       Err(e) => return Err(e)
     }
