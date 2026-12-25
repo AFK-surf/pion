@@ -152,57 +152,78 @@ INTERP = re.compile(r"\[Requesting program interpreter: (.*)\]")
 VER = re.compile(r"Name: (GLIBC_[0-9.]+)")
 
 
-def run(ijob):
-    k, (seed, tag, edits) = ijob
-    name = os.path.basename(seed)
-    data = bytearray(BASES[seed])
-    for off, chunk in edits:
-        data[off:off + len(chunk)] = chunk
-    p = os.path.join(work, "%d_%s__%s" % (k, name, tag))
-    with open(p, "wb") as f:
-        f.write(data)
+def run_batch(batch):
+    paths = []
+    for k, seed, tag, edits in batch:
+        name = os.path.basename(seed)
+        data = bytearray(BASES[seed])
+        for off, chunk in edits:
+            data[off:off + len(chunk)] = chunk
+        p = os.path.join(work, "%d_%s__%s" % (k, name, tag))
+        with open(p, "wb") as f:
+            f.write(data)
+        paths.append(p)
     try:
         try:
-            r = subprocess.run([pionc, "diag", "deps", "--json", p], capture_output=True, timeout=10)
+            r = subprocess.run(
+                [pionc, "diag", "deps", "--batch", "--json"],
+                input=("\n".join(paths) + "\n").encode("utf-8"),
+                capture_output=True,
+                timeout=60,
+            )
         except subprocess.TimeoutExpired:
-            return [(name, tag, "timeout")]
+            return [(os.path.basename(seed), tag, "timeout") for _, seed, tag, _ in batch]
         if r.returncode not in (0, 1):
-            return [(name, tag, "pionc rc=%d" % r.returncode)]
-        try:
-            j = json.loads(r.stdout)
-        except Exception:
-            return [(name, tag, "pionc output is not JSON")]
-        if j.get("ok") is False:
-            if tag == "orig":
-                return [(name, tag, "a linker-made seed was rejected: %s" % j.get("error"))]
-            return [] if j.get("code") == "E_DIAG_DEPS_FORMAT" else [(name, tag, "code %r" % j.get("code"))]
-        try:
-            ref = subprocess.run([readelf, "-lWdV", p], capture_output=True, timeout=10)
-        except subprocess.TimeoutExpired:
-            return [(name, tag, "timeout")]
+            return [("batch", "rc", "pionc rc=%d" % r.returncode)]
+        lines = r.stdout.decode("utf-8", "replace").splitlines()
+        if len(lines) != len(batch):
+            return [("batch", "lines", "%d != %d" % (len(lines), len(batch)))]
+        bad = []
+        for (_, seed, tag, _), p, line in zip(batch, paths, lines):
+            name = os.path.basename(seed)
+            try:
+                j = json.loads(line)
+            except Exception:
+                bad.append((name, tag, "pionc output is not JSON"))
+                continue
+            if j.get("ok") is False:
+                if tag == "orig":
+                    bad.append((name, tag, "a linker-made seed was rejected: %s" % j.get("error")))
+                elif j.get("code") != "E_DIAG_DEPS_FORMAT":
+                    bad.append((name, tag, "code %r" % j.get("code")))
+                continue
+            try:
+                ref = subprocess.run([readelf, "-lWdV", p], capture_output=True, timeout=10)
+            except subprocess.TimeoutExpired:
+                bad.append((name, tag, "timeout"))
+                continue
+            txt = ref.stdout.decode("utf-8", "replace")
+            for lib in NEED.findall(txt):
+                if lib not in j["needed"]:
+                    bad.append((name, tag, "readelf NEEDED %s missing from %s" % (lib, j["needed"])))
+            for it in INTERP.findall(txt):
+                # readelf escapes non-printable bytes (`^C`, `<C1>`): compare those
+                # by presence, printable paths exactly.
+                printable = all(32 <= ord(c) < 127 and c not in "^<>" for c in it)
+                if j["interp"] is None or (printable and j["interp"] != it):
+                    bad.append((name, tag, "readelf interpreter %r, pionc %r" % (it, j["interp"])))
+            for v in VER.findall(txt):
+                if v not in j["glibc_versions"]:
+                    bad.append((name, tag, "readelf %s missing from %s" % (v, j["glibc_versions"])))
+        return bad
     finally:
-        if os.path.exists(p):
-            os.unlink(p)
-    txt = ref.stdout.decode("utf-8", "replace")
-    bad = []
-    for lib in NEED.findall(txt):
-        if lib not in j["needed"]:
-            bad.append((name, tag, "readelf NEEDED %s missing from %s" % (lib, j["needed"])))
-    for it in INTERP.findall(txt):
-        # readelf escapes non-printable bytes (`^C`, `<C1>`): compare those
-        # by presence, printable paths exactly.
-        printable = all(32 <= ord(c) < 127 and c not in "^<>" for c in it)
-        if j["interp"] is None or (printable and j["interp"] != it):
-            bad.append((name, tag, "readelf interpreter %r, pionc %r" % (it, j["interp"])))
-    for v in VER.findall(txt):
-        if v not in j["glibc_versions"]:
-            bad.append((name, tag, "readelf %s missing from %s" % (v, j["glibc_versions"])))
-    return bad
+        for p in paths:
+            if os.path.exists(p):
+                os.unlink(p)
 
 
 t0 = time.time()
-with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 1)) as ex:
-    results = list(ex.map(run, enumerate(jobs)))
+indexed = [(k, seed, tag, edits) for k, (seed, tag, edits) in enumerate(jobs)]
+workers = min(4, os.cpu_count() or 1)
+n_batches = max(1, min(workers, len(indexed)))
+batches = [indexed[i::n_batches] for i in range(n_batches)] if indexed else []
+with ThreadPoolExecutor(max_workers=workers) as ex:
+    results = list(ex.map(run_batch, batches))
 bad = [x for res in results for x in res]
 dt = time.time() - t0
 for x in bad[:20]:

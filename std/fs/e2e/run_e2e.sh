@@ -290,45 +290,83 @@ PYTHON=$(python3 -S -c 'import sys; sys.stdout.write(sys.executable)')
 #     walIndexWriteHdr / walIndexTryHdr); misuse ends the process.
 PION_FS_E2E_APP="$APP" sh "$ROOT_DIR/std/fs/e2e/map_stress.sh" "$PIONC"
 
-# misuse <case> <text of the panic>
-misuse() {
-  _rc=0
-  _out=$("$APP" map-misuse "$1" "$TMP_DIR/misuse" 2>&1) || _rc=$?
-  [ "$_rc" != 0 ] || fail "map-misuse $1: exited 0: $_out"
-  case "$_out" in
-    *"$2"*) ;;
-    *) fail "map-misuse $1: exit $_rc: $_out" ;;
-  esac
-}
-(
-  ulimit -c 0 2>/dev/null || true
-  OUTSIDE="is outside the SharedMap of 4096 bytes or not aligned to"
-  misuse past-end "4 bytes at 4096 $OUTSIDE 4"
-  misuse before-start "4 bytes at -4 $OUTSIDE 4"
-  misuse store-past-end "2 bytes at 4096 $OUTSIDE 2"
-  misuse unaligned-u32 "4 bytes at 2 $OUTSIDE 4"
-  misuse unaligned-u16 "2 bytes at 1 $OUTSIDE 2"
-  misuse u16-value "map_store_u16 of 65536"
-  misuse copy-past-end "8 bytes at 4089 $OUTSIDE 1"
-  misuse copy-overflow "8 bytes at 2147483647 $OUTSIDE 1"
-  misuse copy-past-buffer "copy of 8 bytes at 1 of a buffer of 8 bytes"
-  misuse copy-negative "copy of -1 bytes"
-  misuse read-only-buffer "cannot mutate read-only mmap Bytes"
-  misuse after-unmap "4 bytes at 0 of a SharedMap of 4096 bytes after unmap"
-  misuse copy-after-unmap "0 bytes at 0 of a SharedMap of 4096 bytes after unmap"
-  misuse share-after-unmap "0 bytes at 0 of a SharedMap of 4096 bytes after unmap"
-  misuse shared-past-end "4 bytes at 4096 $OUTSIDE 4"
-  misuse shared-after-unmap "4 bytes at 8 of a SharedMap of 4096 bytes after unmap"
-  misuse anonymous-past-end "4 bytes at 4096 $OUTSIDE 4"
-  misuse anonymous-after-unmap "4 bytes at 0 of a SharedMap of 4096 bytes after unmap"
-)
+# 16b. Misuse cases run concurrently (each with its own backing file) in a single
+#      Python pool so Windows avoids 18 serial MSYS2 subshell forks.
+APP_MISUSE="$APP"
+TMP_MISUSE="$TMP_DIR"
+if [ "$IS_WIN" = 1 ] && command -v cygpath >/dev/null 2>&1; then
+  APP_MISUSE=$(cygpath -w "$APP")
+  TMP_MISUSE=$(cygpath -w "$TMP_DIR")
+fi
+python3 -S - "$APP_MISUSE" "$TMP_MISUSE" <<'PY' || fail "map-misuse checks"
+import concurrent.futures as cf, os, subprocess, sys
+try:
+    import resource
+    def _no_core():
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+except Exception:
+    _no_core = None
+
+app, tmp = sys.argv[1], sys.argv[2]
+outside = "is outside the SharedMap of 4096 bytes or not aligned to"
+cases = [
+    ("past-end", f"4 bytes at 4096 {outside} 4"),
+    ("before-start", f"4 bytes at -4 {outside} 4"),
+    ("store-past-end", f"2 bytes at 4096 {outside} 2"),
+    ("unaligned-u32", f"4 bytes at 2 {outside} 4"),
+    ("unaligned-u16", f"2 bytes at 1 {outside} 2"),
+    ("u16-value", "map_store_u16 of 65536"),
+    ("copy-past-end", f"8 bytes at 4089 {outside} 1"),
+    ("copy-overflow", f"8 bytes at 2147483647 {outside} 1"),
+    ("copy-past-buffer", "copy of 8 bytes at 1 of a buffer of 8 bytes"),
+    ("copy-negative", "copy of -1 bytes"),
+    ("read-only-buffer", "cannot mutate read-only mmap Bytes"),
+    ("after-unmap", "4 bytes at 0 of a SharedMap of 4096 bytes after unmap"),
+    ("copy-after-unmap", "0 bytes at 0 of a SharedMap of 4096 bytes after unmap"),
+    ("share-after-unmap", "0 bytes at 0 of a SharedMap of 4096 bytes after unmap"),
+    ("shared-past-end", f"4 bytes at 4096 {outside} 4"),
+    ("shared-after-unmap", "4 bytes at 8 of a SharedMap of 4096 bytes after unmap"),
+    ("anonymous-past-end", f"4 bytes at 4096 {outside} 4"),
+    ("anonymous-after-unmap", "4 bytes at 0 of a SharedMap of 4096 bytes after unmap"),
+]
+
+def check_one(item):
+    idx, (name, want) = item
+    path = os.path.join(tmp, f"misuse_{idx}")
+    kw = {"preexec_fn": _no_core} if _no_core is not None and os.name != "nt" else {}
+    r = subprocess.run([app, "map-misuse", name, path], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **kw)
+    out = r.stdout.decode("utf-8", "replace")
+    if r.returncode == 0:
+        return f"map-misuse {name}: exited 0: {out}"
+    if want not in out:
+        return f"map-misuse {name}: exit {r.returncode}: {out}"
+    return None
+
+workers = min(4, os.cpu_count() or 1)
+with cf.ThreadPoolExecutor(max_workers=workers) as pool:
+    errs = [e for e in pool.map(check_one, enumerate(cases)) if e]
+if errs:
+    sys.stderr.write("\n".join(errs) + "\n")
+    sys.exit(1)
+PY
 echo "[SUMMARY] std/fs shared mapping: 18 misuses refused"
 
 # 17. A program that imports fs but maps nothing pays nothing for mappings:
 #     its sections are as large as with a copy of fs that has none.
 for V in with lean; do
-  mkdir -p "$TMP_DIR/$V/use/src"
-  cp -r "$ROOT_DIR/std/fs" "$ROOT_DIR/std/ioerr" "$TMP_DIR/$V"
+  mkdir -p "$TMP_DIR/$V/fs/csrc" "$TMP_DIR/$V/ioerr/csrc" "$TMP_DIR/$V/use/src"
+  cp "$ROOT_DIR/std/fs/pion.toml" "$TMP_DIR/$V/fs/"
+  for _f in "$ROOT_DIR"/std/fs/*.pion; do
+    case "$_f" in *_test.pion) continue ;; esac
+    cp "$_f" "$TMP_DIR/$V/fs/"
+  done
+  cp "$ROOT_DIR/std/fs/csrc/"* "$TMP_DIR/$V/fs/csrc/"
+  cp "$ROOT_DIR/std/ioerr/pion.toml" "$TMP_DIR/$V/ioerr/"
+  for _f in "$ROOT_DIR"/std/ioerr/*.pion; do
+    case "$_f" in *_test.pion) continue ;; esac
+    cp "$_f" "$TMP_DIR/$V/ioerr/"
+  done
+  cp "$ROOT_DIR/std/ioerr/csrc/"* "$TMP_DIR/$V/ioerr/csrc/"
   printf '[package]\nname = "use"\nversion = "0.1.0"\n\n[dependencies]\nfs = { path = "../fs" }\n' > "$TMP_DIR/$V/use/pion.toml"
   cat > "$TMP_DIR/$V/use/src/main.pion" <<'PION'
 import "fs"
@@ -355,13 +393,24 @@ sections() {
   _size=size
   command -v size >/dev/null 2>&1 || _size=llvm-size
   if [ "$(uname -s)" = Darwin ]; then
-    "$_size" -m "$TMP_DIR/$1.exe" | awk '$1 == "Section" { printf "%s %s ", $2, $3 }'
+    "$_size" -m "$TMP_DIR/$1.exe" | awk '$1 == "Section" { printf "%s %s ", $2, $3 } END { printf "\n" }'
   else
     "$_size" -B "$TMP_DIR/$1.exe" | awk 'NR == 2 { print "text", $1, "data", $2, "bss", $3 }'
   fi
 }
-WITH=$(sections with)
-LEAN=$(sections lean)
+sections with > "$TMP_DIR/sec_with.out" 2>"$TMP_DIR/sec_with.err" &
+SW_PID=$!
+sections lean > "$TMP_DIR/sec_lean.out" 2>"$TMP_DIR/sec_lean.err" &
+SL_PID=$!
+SW_RC=0; wait "$SW_PID" || SW_RC=$?
+SL_RC=0; wait "$SL_PID" || SL_RC=$?
+cat "$TMP_DIR/sec_with.err" "$TMP_DIR/sec_lean.err" >&2
+[ "$SW_RC" -eq 0 ] || fail "sections with build failed (rc=$SW_RC)"
+[ "$SL_RC" -eq 0 ] || fail "sections lean build failed (rc=$SL_RC)"
+WITH=""
+LEAN=""
+IFS= read -r WITH < "$TMP_DIR/sec_with.out" || true
+IFS= read -r LEAN < "$TMP_DIR/sec_lean.out" || true
 [ -n "$WITH" ] || fail "no section sizes"
 expect_eq "sections of a program without mappings" "$WITH" "$LEAN"
 echo "[SUMMARY] std/fs e2e: a program without mappings: $WITH (the same without std/fs/shared_map.pion)"

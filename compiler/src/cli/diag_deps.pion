@@ -1009,10 +1009,10 @@ fn dd_glibc_max(vs : Array[String]) -> String {
   while i < vs.length() {
     match dd_glibc_ver(vs[i]) {
       Some(v) =>
-        if best == "" || dd_ver_gt(v, best_v) {
-          best = slice_str(vs[i], 6, vs[i].length())
-          best_v = v
-        }
+      if best == "" || dd_ver_gt(v, best_v) {
+        best = slice_str(vs[i], 6, vs[i].length())
+        best_v = v
+      }
       None => ()
     }
     i = i + 1
@@ -1114,7 +1114,7 @@ fn dd_is_system_lib(format : String, lib : String) -> Bool {
 /// `pionc diag deps <bin> [--allow <name>[,<name>...]]... [--allow-system]
 /// [--max-glibc X.Y[.Z]] [--static] [--json]`.
 fn drv_run_diag_deps_cmd(world : World, args : Array[String]) -> Int {
-  let usage = "usage: pionc diag deps <bin> [--allow <lib>[,<lib>...]]... [--allow-system] [--max-glibc X.Y[.Z]] [--max-macos X.Y[.Z]] [--static] [--json]"
+  let usage = "usage: pionc diag deps (<bin> | --batch) [--allow <lib>[,<lib>...]]... [--allow-system] [--max-glibc X.Y[.Z]] [--max-macos X.Y[.Z]] [--static] [--json]"
   let mut as_json = false
   let mut scan = 3
   while scan < args.length() {
@@ -1124,6 +1124,7 @@ fn drv_run_diag_deps_cmd(world : World, args : Array[String]) -> Int {
     scan = scan + 1
   }
   let mut file = ""
+  let mut batch = false
   let allow : Array[String] = []
   let mut allow_given = false
   let mut allow_system = false
@@ -1139,6 +1140,8 @@ fn drv_run_diag_deps_cmd(world : World, args : Array[String]) -> Int {
       show_help = true
     } else if a == "--json" {
       help_json = true
+    } else if a == "--batch" {
+      batch = true
     } else if (a == "--allow" || a == "--max-glibc" || a == "--max-macos") && i + 1 >= args.length() {
       return drv_cmd_fail_code(world, as_json, "E_DIAG_DEPS_USAGE", "missing value for " + a + "; " + usage)
     } else if a == "--allow" || drv_starts_with(a, "--allow=") {
@@ -1194,9 +1197,73 @@ fn drv_run_diag_deps_cmd(world : World, args : Array[String]) -> Int {
   if show_help {
     return drv_command_help(world, args[1], args[2], help_json)
   }
+  if batch {
+    if !as_json {
+      return drv_cmd_fail_code(world, as_json, "E_DIAG_DEPS_USAGE", "--batch requires --json; " + usage)
+    }
+    if file != "" {
+      return drv_cmd_fail_code(world, as_json, "E_DIAG_DEPS_USAGE", "--batch reads paths from stdin; do not pass <bin>; " + usage)
+    }
+    let raw = match drv_read_stdin_source() {
+      Ok(s) => s
+      Err(e) => return drv_cmd_fail_code(world, as_json, "E_DIAG_DEPS_USAGE", e)
+    }
+    let lines = drv_split_lines(raw)
+    let mut rc = 0
+    let mut li = 0
+    while li < lines.length() {
+      let mut p = lines[li]
+      if p.length() > 0 && str_code_at(p, p.length() - 1) == 13 {
+        p = slice_str(p, 0, p.length() - 1)
+      }
+      if p.length() > 0 {
+        let one_rc = drv_run_diag_deps_one(
+          world,
+          p,
+          allow_given,
+          allow,
+          allow_system,
+          max_glibc,
+          max_macos,
+          want_static,
+          true,
+        )
+        if one_rc != 0 {
+          rc = 1
+        }
+      }
+      li = li + 1
+    }
+    return rc
+  }
   if file == "" {
     return drv_cmd_fail_code(world, as_json, "E_DIAG_DEPS_USAGE", usage)
   }
+  drv_run_diag_deps_one(
+    world,
+    file,
+    allow_given,
+    allow,
+    allow_system,
+    max_glibc,
+    max_macos,
+    want_static,
+    as_json,
+  )
+}
+
+///|
+fn drv_run_diag_deps_one(
+  world : World,
+  file : String,
+  allow_given : Bool,
+  allow : Array[String],
+  allow_system : Bool,
+  max_glibc : String,
+  max_macos : String,
+  want_static : Bool,
+  as_json : Bool,
+) -> Int {
   let bytes = match fs_read_bytes(world, file) {
     Ok(b) => b
     Err(e) => return drv_cmd_fail_code(world, as_json, "E_DIAG_DEPS_FORMAT", file + ": " + e)
@@ -1242,9 +1309,9 @@ fn drv_run_diag_deps_cmd(world : World, args : Array[String]) -> Int {
   if max_glibc != "" {
     match (dd_glibc_ver(max_glibc), dd_glibc_ver(glibc_max)) {
       (Some(lim), Some(got)) =>
-        if dd_ver_gt(got, lim) {
-          viols.push(("glibc_too_new", "GLIBC_" + glibc_max, "needs glibc " + glibc_max + " > --max-glibc " + max_glibc))
-        }
+      if dd_ver_gt(got, lim) {
+        viols.push(("glibc_too_new", "GLIBC_" + glibc_max, "needs glibc " + glibc_max + " > --max-glibc " + max_glibc))
+      }
       _ => ()
     }
   }
@@ -1265,21 +1332,21 @@ fn drv_run_diag_deps_cmd(world : World, args : Array[String]) -> Int {
     }
     match (dd_glibc_ver(max_macos), dd_glibc_ver(mac)) {
       (Some(lim), Some(got)) =>
-        if dd_ver_gt(got, lim) {
-          viols.push(("macos_too_new", "minos " + mac, "needs macOS " + mac + " > --max-macos " + max_macos))
-        }
+      if dd_ver_gt(got, lim) {
+        viols.push(("macos_too_new", "minos " + mac, "needs macOS " + mac + " > --max-macos " + max_macos))
+      }
       _ =>
-        viols.push(
-          (
-            "macos_too_new",
-            "minos unknown",
-            if rep.os_versions.length() == 0 {
-              "no minimum macOS version recorded (LC_BUILD_VERSION)"
-            } else {
-              "no macOS version command (platform " + rep.platform + ")"
-            },
-          ),
-        )
+      viols.push(
+        (
+          "macos_too_new",
+          "minos unknown",
+          if rep.os_versions.length() == 0 {
+            "no minimum macOS version recorded (LC_BUILD_VERSION)"
+          } else {
+            "no macOS version command (platform " + rep.platform + ")"
+          },
+        ),
+      )
     }
   }
   if want_static && !is_static {

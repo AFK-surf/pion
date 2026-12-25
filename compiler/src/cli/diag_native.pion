@@ -658,11 +658,11 @@ fn diag_native_closure_pkgs(ordered : Array[DiagNativeClampedSym]) -> Map[String
       let h = slice_str(c, 9, if c.length() >= 17 { 17 } else { c.length() })
       match by_hash.get(h) {
         Some(pkg) =>
-          if pkg.length() > 0 {
-            out.set(c, pkg)
-            diag_native_note_hash(by_hash, qbe_fn_hash8("$" + c), pkg)
-            changed = true
-          }
+        if pkg.length() > 0 {
+          out.set(c, pkg)
+          diag_native_note_hash(by_hash, qbe_fn_hash8("$" + c), pkg)
+          changed = true
+        }
         None => ()
       }
     }
@@ -1171,13 +1171,13 @@ fn diag_native_analyze(
     let st0 = match symtab_parse_for_size(bytes) {
       Ok(v) => v
       Err(e) =>
-        return Err(
-          if drv_starts_with(e, "unsupported executable format") {
-            "unsupported executable format (expected ELF64, Mach-O 64-bit or PE)"
-          } else {
-            e
-          },
-        )
+      return Err(
+        if drv_starts_with(e, "unsupported executable format") {
+          "unsupported executable format (expected ELF64, Mach-O 64-bit or PE)"
+        } else {
+          e
+        },
+      )
     }
     let secs0 = match symtab_parse_sections(bytes) {
       Ok(v) => v
@@ -1972,7 +1972,7 @@ fn diag_native_parse_nonneg(s : String) -> Int {
 
 ///|
 fn drv_run_diag_native_size_cmd(world : World, args : Array[String]) -> Int {
-  let usage = "usage: pionc diag native-size <bin> [--diff <old>] [--top <N>] [--max-bytes <N>] [--json]"
+  let usage = "usage: pionc diag native-size (<bin> | --batch) [--diff <old>] [--top <N>] [--max-bytes <N>] [--json]"
   let mut as_json = false
   let mut scan = 3
   while scan < args.length() {
@@ -1982,6 +1982,7 @@ fn drv_run_diag_native_size_cmd(world : World, args : Array[String]) -> Int {
     scan = scan + 1
   }
   let mut file = ""
+  let mut batch = false
   let mut compare = ""
   let mut top_n = 25
   let mut max_bytes = -1L
@@ -1994,6 +1995,8 @@ fn drv_run_diag_native_size_cmd(world : World, args : Array[String]) -> Int {
       show_help = true
     } else if arg == "--json" {
       help_json = true
+    } else if arg == "--batch" {
+      batch = true
     } else if arg == "--diff" {
       if i + 1 >= args.length() || drv_starts_with(args[i + 1], "--") || args[i + 1] == "" {
         return drv_cmd_fail_code(world, as_json, "E_DIAG_NATIVE_USAGE", "missing value for --diff")
@@ -2048,9 +2051,56 @@ fn drv_run_diag_native_size_cmd(world : World, args : Array[String]) -> Int {
   if show_help {
     return drv_command_help(world, args[1], args[2], help_json)
   }
+  if batch {
+    if !as_json {
+      return drv_cmd_fail_code(world, as_json, "E_DIAG_NATIVE_USAGE", "--batch requires --json")
+    }
+    if file != "" {
+      return drv_cmd_fail_code(world, as_json, "E_DIAG_NATIVE_USAGE", "--batch reads paths from stdin; do not pass <bin>")
+    }
+    if compare != "" {
+      return drv_cmd_fail_code(world, as_json, "E_DIAG_NATIVE_USAGE", "--batch cannot be combined with --diff")
+    }
+    let raw = match drv_read_stdin_source() {
+      Ok(s) => s
+      Err(e) => return drv_cmd_fail_code(world, as_json, "E_DIAG_NATIVE_USAGE", e)
+    }
+    let std_c = diag_native_std_c_table(world)
+    let lines = drv_split_lines(raw)
+    let mut rc = 0
+    let mut li = 0
+    while li < lines.length() {
+      let mut p = lines[li]
+      if p.length() > 0 && str_code_at(p, p.length() - 1) == 13 {
+        p = slice_str(p, 0, p.length() - 1)
+      }
+      if p.length() > 0 {
+        let one_rc = drv_run_diag_native_size_one(world, p, "", top_n, max_bytes, std_c, true)
+        if one_rc != 0 {
+          rc = 1
+        }
+      }
+      li = li + 1
+    }
+    return rc
+  }
   if file == "" {
     return drv_cmd_fail_code(world, as_json, "E_DIAG_NATIVE_USAGE", usage)
   }
+  let std_c = diag_native_std_c_table(world)
+  drv_run_diag_native_size_one(world, file, compare, top_n, max_bytes, std_c, as_json)
+}
+
+///|
+fn drv_run_diag_native_size_one(
+  world : World,
+  file : String,
+  compare : String,
+  top_n : Int,
+  max_bytes : Int64,
+  std_c : Map[String, Array[String]],
+  as_json : Bool,
+) -> Int {
   let cur_bytes = match fs_read_bytes(world, file) {
     Ok(b) => b
     Err(e) => return drv_cmd_fail_code(world, as_json, "E_DIAG_NATIVE_FORMAT", file + ": " + e)
@@ -2059,11 +2109,10 @@ fn drv_run_diag_native_size_cmd(world : World, args : Array[String]) -> Int {
   let over = max_bytes >= 0L && total > max_bytes
   let budget_code = "E_DIAG_SIZE_BUDGET"
   let budget_msg = file +
-    " is " +
-    total.to_string() +
-    " bytes, over --max-bytes " +
-    max_bytes.to_string()
-  let std_c = diag_native_std_c_table(world)
+  " is " +
+  total.to_string() +
+  " bytes, over --max-bytes " +
+  max_bytes.to_string()
   let rep = match diag_native_analyze(cur_bytes, std_c) {
     Ok(r) => r
     Err(e) => {
