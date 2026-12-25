@@ -35,8 +35,8 @@ fn reg_reached(st : RegionState, roots : Array[Int]) -> Array[Int] {
 let REG_CLO_UNKNOWN : Int = -2
 
 ///|
-fn reg_unknown_fn(st : RegionState, foreign~ : Bool = false) -> Int {
-  let r = reg_new(st, ext=foreign)
+fn reg_unknown_fn(st : RegionState, ext~ : Bool = false) -> Int {
+  let r = reg_new(st, ext=ext)
   st.nodes[r / 8].clo = REG_CLO_UNKNOWN
   r
 }
@@ -94,7 +94,10 @@ fn reg_elsewhere(st : RegionState, refs : Array[Int]) -> Int {
       owners = owners | om
       continue
     }
-    if n.foreign { return REG_FED_OUTSIDE }
+    if n.escaped_below_depth < (if st.lock_depths.length() > 0 { st.lock_depths[0] } else { 0 }) ||
+      (n.clo == REG_CLO_UNKNOWN && n.has_external_nonsend) {
+      return REG_FED_OUTSIDE
+    }
     if n.clo >= 0 {
       if !st.clos[n.clo].ret_holds { continue }
       work.push(st.clos[n.clo].ret / 8)
@@ -207,17 +210,49 @@ fn region_feed(
   st.feeding = true
   let mut ok = feed(bad)
   region_debts(tc, st, at)
-  if tc.diagnostics.length() == before && bad != REG_FED_OUTSIDE {
+  if tc.diagnostics.length() == before && !open {
+    let lock_depth = if st.lock_depths.length() > 0 { st.lock_depths[0] } else { 0 }
+    let clo_caps : Map[Int, Bool] = Map([])
+    if bad == REG_FED_OUTSIDE && kept.stored.length() > 0 {
+      let cw : Array[Int] = []
+      for q in clos { if st.clos[q].node >= 0 { for c in st.nodes[st.clos[q].node].children { cw.push(c) } } }
+      while cw.pop() is Some(id) {
+        if clo_caps.contains(id) { continue }
+        clo_caps.set(id, true)
+        if !st.nodes[id].detached { for c in st.nodes[id].children { cw.push(c) } }
+      }
+    }
+    let per_call_fresh = fn(x : Int) -> Bool {
+      let seen : Map[Int, Bool] = Map([])
+      let work = [x / 8]
+      while work.pop() is Some(id) {
+        if seen.contains(id) { continue }
+        seen.set(id, true)
+        let m = st.nodes[id]
+        if (m.owner_mask & st.active_locks) != 0 || m.escaped_below_depth < lock_depth || clo_caps.contains(id) { return false }
+        for q in clos {
+          if (m.param_mask & (1L << reg_min(q, REG_CLO_BITS))) != 0L && st.clos[q].ret_holds { return false }
+        }
+        if !m.detached {
+          if m.has_external_nonsend { return false }
+          for c in m.children { work.push(c) }
+        }
+      }
+      true
+    }
     let targets : Array[Int] = []
     for r in srcs { for id in reg_given(st, r) { targets.push(id) } }
     for id in targets {
+      let id_parts = match st.nodes[id].ty { Some(ty) => reg_parts_of(tc, st, ty); None => RegParts::{ ids: Map([]), opaque: true } }
+      if bad == REG_FED_OUTSIDE && (st.nodes[id].escaped_below_depth < lock_depth || (kept.stored.length() > 0 && !reg_parts_meet(id_parts, parts))) { continue }
       let owners = st.nodes[id].owner_mask & st.active_locks
       if owners == 0 {
         ok = feed(REG_FED_NEW) && ok
-        for x in kept.stored { ok = reg_edge(st, id * 8, x) && ok }
+        for x in kept.stored { if bad != REG_FED_OUTSIDE || !per_call_fresh(x) { ok = reg_edge(st, id * 8, x) && ok } }
       } else {
         for x in kept.stored {
           let n = st.nodes[x / 8]
+          if bad == REG_FED_OUTSIDE && per_call_fresh(x) { continue }
           if (owners & (n.owner_mask & n.in_lock_mask).lnot()) != 0 { st.ver = st.ver + 1 }
           n.owner_mask = n.owner_mask | owners
           n.in_lock_mask = n.in_lock_mask | owners

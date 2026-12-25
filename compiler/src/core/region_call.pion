@@ -593,9 +593,9 @@ fn region_args_at(tc : TypeChecker, env : Env, st : RegionState, call : RegCall,
   if st.now >= 0 {
     if call.ret is Some(ret) {
       let mut ok = true
-      let foreign = st.nodes[ret / 8].foreign
+      let outside = ret / 8 == reg_outside(st) / 8
       for r in shared {
-        if foreign {
+        if outside {
           if reg_borrow(st, r) != 0 { ok = false }
         } else {
           ok = reg_edge(st, ret, reg_part(r)) && ok
@@ -619,7 +619,7 @@ fn region_args_at(tc : TypeChecker, env : Env, st : RegionState, call : RegCall,
   }
   // A function in the result need not be one that the call was given, and may capture any argument.
   if named && gives_fn {
-    let f = reg_unknown_fn(st, foreign=!fresh)
+    let f = reg_unknown_fn(st, ext=!fresh)
     for ref in refs { match ref { Some(v) => { let _ = reg_edge(st, f, reg_strip(v.at)) }; None => () } }
     shared.push(f)
   }
@@ -658,34 +658,59 @@ fn region_eq_call(tc : TypeChecker, env : Env, st : RegionState, e : Expr, args 
 fn region_ask_calls(tc : TypeChecker, st : RegionState, locks : Int) -> Unit {
   if !tc.track_mg_tys { return }
   for c in st.calls {
-    let tys : Array[Ty] = []
+    let sp = expr_span(c.e)
+    let asks : Array[MgLockAsk] = []
     for s in c.seen {
       if (st.nodes[s.0].borrow_lock_mask & locks) == 0 || c.asked.contains(s.1) { continue }
       c.asked.push(s.1)
-      match c.refs[s.1] { Some(v) => tys.push(v.ty); None => () }
+      match c.refs[s.1] { Some(v) => asks.push(MgLockAsk::{ ty: v.ty, at: sp, kind: MgAskKeep }); None => () }
     }
-    let taken : Array[(Ty, Span)] = []
+    let taken : Array[MgLockAsk] = []
     for q in c.clos {
       let clo = st.clos[q]
-      let at = if clo.debts.length() > 0 { clo.debts[0].at } else { expr_span(c.e) }
+      let at = if clo.debts.length() > 0 { clo.debts[0].at } else { sp }
       for i in 0..<clo.params.length() {
         let n = st.nodes[clo.params[i]]
         // One that keeps nothing and is kept by nothing is only read.
-        if n.children.length() + n.parents.length() > 0 { taken.push((clo.param_tys[i], at)) }
+        if n.children.length() + n.parents.length() > 0 {
+          taken.push(MgLockAsk::{ ty: clo.param_tys[i], at, kind: MgAskSupply })
+        }
       }
     }
     let made = match c.ret { Some(r) => (st.nodes[r / 8].borrow_lock_mask & c.had.lnot() & locks) != 0; None => false }
-    if tys.length() + taken.length() == 0 && !made { continue }
-    let key = span_idx_intern_base(tc.span_idx, expr_span(c.e))
-    let ask = match mg_lock_call_at(tc, key) {
+    if asks.length() + taken.length() == 0 && !made { continue }
+    let key = span_idx_intern_base(tc.span_idx, sp)
+    let entry = match mg_lock_call_at(tc, key) {
       Some(a) => a
-      None => MgLockCall::{ call: c.e, tys: [], taken: [], made: None, fn_args: region_fn_args(tc, st, c) }
+      None => MgLockCall::{ call: c.e, asks: [], fn_args: region_fn_args(tc, st, c) }
     }
-    for t in tys { ask.tys.push(t) }
-    if made { ask.made = Some(c.t) }
+    for a in asks { entry.asks.push(a) }
+    let mut old_taken = 0
+    let mut has_made = false
+    for a in entry.asks {
+      match a.kind {
+        MgAskSupply => old_taken = old_taken + 1
+        MgAskResult => has_made = true
+        MgAskKeep => ()
+      }
+    }
+    if taken.length() >= old_taken && taken.length() > 0 {
+      let kept : Array[MgLockAsk] = []
+      let res : Array[MgLockAsk] = []
+      for a in entry.asks {
+        match a.kind {
+          MgAskKeep => kept.push(a)
+          MgAskResult => res.push(a)
+          MgAskSupply => ()
+        }
+      }
+      for a in taken { kept.push(a) }
+      for a in res { kept.push(a) }
+      entry.asks = kept
+    }
+    if made && !has_made { entry.asks.push(MgLockAsk::{ ty: c.t, at: sp, kind: MgAskResult }) }
     tc.cur_decl_has_mg_boundary = true
-    // Once a nested lock is released, less is known of what belonged to it.
-    tc.mg_lock_calls.set(key, if taken.length() < ask.taken.length() { ask } else { MgLockCall::{ ..ask, taken } })
+    tc.mg_lock_calls.set(key, entry)
   }
 }
 
