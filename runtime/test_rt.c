@@ -6751,6 +6751,35 @@ static void test_fs_lstat_kind(void) {
     assert(pion_fs_lstat_kind(base) == 0);
     printf("[PASS] fs_lstat_kind (missing / file / dir / symlink / query errors)\n");
 
+    /* pion_cli_publish_file_excl: moves, never replaces */
+    assert(pion_fs_mkdir_excl(base) == 0);
+    {
+        char pub_dst[700];
+        snprintf(pub_dst, sizeof(pub_dst), "%s/published", base);
+        for (int round = 0; round < 2; round++) {
+            f = fopen(file, "wb");
+            assert(f && fputc(round ? 'b' : 'a', f) != EOF && fclose(f) == 0);
+            assert(pion_cli_publish_file_excl(file, pub_dst) == round);
+            /* a published source is gone, a refused one stays */
+            assert(pion_fs_lstat_kind(file) == round);
+            f = fopen(pub_dst, "rb");
+            assert(f && fgetc(f) == 'a' && fgetc(f) == EOF && fclose(f) == 0);
+        }
+        assert(remove(pub_dst) == 0);
+        assert(pion_cli_publish_file_excl(missing, pub_dst) == -1);
+        assert(pion_fs_mkdir_excl(pub_dst) == 0);
+        assert(pion_cli_publish_file_excl(file, pub_dst) == 1);
+        assert(pion_fs_rmdir(pub_dst) == 0);
+#ifndef _WIN32
+        assert(symlink("missing", pub_dst) == 0);
+        assert(pion_cli_publish_file_excl(file, pub_dst) == 1);
+        assert(pion_fs_lstat_kind(pub_dst) == 3 && remove(pub_dst) == 0);
+#endif
+        assert(remove(file) == 0);
+    }
+    assert(pion_fs_rmdir(base) == 0);
+    printf("[PASS] cli_publish_file_excl (moves / never replaces)\n");
+
     /* pion_cli_sha256_file: empty, "abc", non-UTF-8 raw bytes, missing, directory */
     assert(pion_fs_mkdir_excl(base) == 0);
     assert(pion_cli_sha256_file(NULL) == NULL);
