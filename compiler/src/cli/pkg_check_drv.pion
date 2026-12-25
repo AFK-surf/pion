@@ -1,0 +1,310 @@
+///| Checking a package that is about to be emitted.
+
+///| Keep effect inference and its PIR cache in the emitting process. Only
+/// the order and exported mutable-global facts cross a process boundary.
+/// Only unit_build needs tc.mg_unit_hits. Workspace DAG emission never reads it.
+fn drv_ws_post_p3_fork_stub(
+  world : World, cr : CheckedPackage, node : PkgNodeInput, imports : Array[ImportedPkg],
+  dir : String, parent_pid : Int64, close_fds : Array[Int64], kept : Option[PkgKept],
+) -> Result[(String, Array[Diagnostic]), String] {
+  let tc = cr.tc
+  let worker = unsafe { c_cli_getpid() }
+  let base = dir + "/postp3_" + worker.to_string()
+  let paths = [base + "_ci", base + "_mg"]
+  let pids : Array[Int64] = []
+  if parent_pid > 0L { unsafe { c_cli_unwatch_parent() } }
+  for path in paths {
+    let pid = unsafe { c_cli_fork_worker() }
+    if pid == 0L {
+      drv_ws_close_fd_list(close_fds)
+      if (unsafe { c_cli_watch_parent(worker) }) < 0 { unsafe { c_cli_exit_worker(86) } }
+      let sb = StringBuilder()
+      if pids.length() == 0 {
+        let plan = tc_run_const_init_plan(cr.pkg, tc)
+        sb.write_string(if plan.has_cycle { "CYCLE" } else { "OK" })
+        for name in plan.order { sb.write_string("\n" + name) }
+        for l in const_order_rows(tc) { sb.write_string("\n\t" + l) }
+      } else {
+        let edges : Map[Int, Array[String]] = Map([])
+        tc_run_mut_globals(cr.pkg, tc, edges=if kept is None { None } else { Some(edges) })
+        sb.write_string(if tc.diagnostics.length() > 0 { "DIAG" } else { "OK" })
+        for k in tc.mut_global_exports.keys() {
+          let v = tc.mut_global_exports.get(k).unwrap_or("")
+          sb.write_string("\n" + drv_ws_spec_escape(k) + "\t" + drv_ws_spec_escape(v))
+        }
+        // A line that starts with a tab is a row of the file its number names.
+        if kept is Some(_) {
+          for fi, lines in pkg_check_rows(cr.pkg, tc, [], [], edges) {
+            for l in lines { sb.write_string("\n\t" + fi.to_string() + "\t" + l) }
+          }
+        }
+      }
+      unsafe { c_cli_exit_worker(if drv_ws_write_worker_result(world, path, sb.to_string()) { 0 } else { 1 }) }
+    }
+    pids.push(pid)
+  }
+  let lost_watch = parent_pid > 0L && unsafe { c_cli_watch_parent(parent_pid) } < 0
+  let pre = emit_pion_stub_pre_mg_tc(cr.pkg, tc, tc.pkg_root, tc.pkg_cwd)
+  // Reap both even on partial fork failure. Commit neither result until both validate.
+  let mut ok = true
+  let order : Array[String] = []
+  let order_rows : Array[String] = []
+  let marks : Map[String, String] = Map([])
+  let edges : Array[Array[String]] = []
+  for _ in cr.pkg.files { edges.push([]) }
+  let mut i = 0
+  while i < paths.length() {
+    if pids[i] <= 0L || (unsafe { c_cli_wait_worker(pids[i]) }) != 0 { ok = false }
+    let lines = match fs_read(world, paths[i]) { Ok(t) => drv_split_lines(t); Err(_) => [] }
+    let _ = fs_remove(world, paths[i])
+    if lines.length() == 0 || lines[0] != "OK" { ok = false }
+    let mut j = 1
+    while ok && j < lines.length() {
+      if i == 0 {
+        if lines[j].starts_with("\t") { order_rows.push(slice_str(lines[j], 1, lines[j].length())) } else { order.push(lines[j]) }
+      } else if lines[j].starts_with("\t") {
+        let cut = drv_find_substr(lines[j], "\t", 1)
+        edges[slice_str(lines[j], 1, cut).to_int().unwrap_or(0)].push(slice_str(lines[j], cut + 1, lines[j].length()))
+      } else {
+        let kv = drv_ws_split_tab(lines[j])
+        if kv.length() != 2 { ok = false; break }
+        marks.set(drv_ws_spec_unescape(kv[0]), drv_ws_spec_unescape(kv[1]))
+      }
+      j = j + 1
+    }
+    i = i + 1
+  }
+  if lost_watch { return Err("failed to restore parent watch") }
+  if ok {
+    for name in order { tc.const_init_order.push(name) }
+    for k in marks.keys() { tc.mut_global_exports.set(k, marks.get(k).unwrap_or("")) }
+    const_order_rows_put(tc, order_rows)
+    if kept is Some(k) { for lines in edges { k.edges.push(lines) } }
+  } else {
+    let ds = pkg_check_finish(cr, node, imports, kept)
+    if ds.length() > 0 { return Ok(("", ds)) }
+  }
+  // Match emit_pion_stub_ex_tc on validation failure (strict mode never forks).
+  let stub = match emit_pion_stub_finish_mg_tc(tc, pre, validate=false) { Ok(s) => s; Err(_) => "" }
+  Ok((stub, []))
+}
+
+///|
+/// The package-wide steps left of a check without diagnostics, and the rows it leaves
+/// for later builds.
+fn pkg_check_finish(
+  cr : CheckedPackage, node : PkgNodeInput, imports : Array[ImportedPkg], kept : Option[PkgKept],
+) -> Array[Diagnostic] {
+  let edges : Map[Int, Array[String]] = Map([])
+  let ds = tc_finish_post_p3_serial(
+    cr.pkg, cr.tc, node.sources, imports, node.dep_aliases, node.deps, mg_edges=if kept is None { None } else { Some(edges) },
+  )
+  if ds.length() == 0 && kept is Some(k) {
+    for lines in pkg_check_rows(cr.pkg, cr.tc, [], [], edges) { k.edges.push(lines) }
+  }
+  ds
+}
+
+///|
+/// What the check of a package leaves for later builds in its record (`pkg_rec.pion`),
+/// besides what its units do.
+struct PkgKept {
+  /// By file: the rows of `pkg_check_rows`.
+  edges : Array[Array[String]]
+  /// `D<digest>` of what the check rests on besides bodies, `T<pkg_generics_row>`, `O<order of initialization>`, `S<row of stub_input_rows>` for each,
+  /// `G<row of const_order_rows>` for each. Empty when another build cannot go on
+  /// from this one.
+  lines : Array[String]
+  /// Of the files before the check.
+  mut digests : Option[PkgDigests]
+  /// The files left unchecked, when this check went on from an earlier one.
+  mut rest : Option[PkgRest]
+}
+
+///|
+fn pkg_kept_new() -> PkgKept { PkgKept::{ edges: [], lines: [], digests: None, rest: None } }
+
+///|
+/// What `drv_ws_emit_package` fails with when a body left unchecked was not as the
+/// record said: the package then takes a check of every file.
+let PKG_RECHECK : String = "ERR\na package record does not hold"
+
+///|
+/// A record to go on from.
+struct PkgOldCheck {
+  stub : String
+  changed : Array[Bool]
+  kept : PkgKept
+}
+
+///|
+/// Of the records with the line `decls`, the one with the fewest
+/// other files.
+fn pkg_old_check(
+  world : World, cache : String, node : PkgNodeInput, names : Array[String], hashes : Array[String], decls : String, recs : UnitRecs,
+) -> Option[PkgOldCheck] {
+  let head = "\n" + decls + "\n"
+  let sources : Array[String] = []
+  for i, h in hashes { sources.push("F" + h + " " + names[i]) }
+  let mut best : Option[(String, String, Array[Bool])] = None
+  let mut least = names.length() + 1
+  for name in recs.order {
+    if !drv_ends_with(name, ".asks") { continue }
+    let text = unit_recs_get(recs, name).unwrap_or("")
+    let at = drv_find_substr(text, head, 0)
+    let from = drv_find_substr(text, "\nF", 0)
+    if !drv_starts_with(text, PKG_REC_MAGIC) || at < 0 || from < 0 || from > at { continue }
+    let lines = slice_str(text, from + 1, at).split("\n")
+    if lines.length() != sources.length() { continue }
+    let changed : Array[Bool] = []
+    let mut n = 0
+    for i, l in lines {
+      changed.push(l != sources[i])
+      if changed[i] { n = n + 1 }
+    }
+    if n < least {
+      least = n
+      best = Some((slice_str(name, 0, name.length() - 5), slice_str(text, at + 1, text.length()), changed))
+    }
+  }
+  let (key, text, changed) = best?
+  let kept = pkg_kept_new()
+  for _ in names { kept.edges.push([]) }
+  let mut count = 0
+  let mut said = -1
+  for l in text.split("\n") {
+    if l == "" { continue }
+    match l.code_unit_at(0) {
+      69 => {
+        let cut = drv_find_substr(l, " ", 1)
+        let i = slice_str(l, 1, cut).to_int().unwrap_or(-1)
+        if cut < 0 || i < 0 || i >= names.length() { return None }
+        kept.edges[i].push(slice_str(l, cut + 1, l.length()))
+        count = count + 1
+      }
+      68 | 71 | 79 | 83 | 84 => { kept.lines.push(l); count = count + 1 }
+      78 => said = slice_str(l, 1, l.length()).to_int().unwrap_or(-1)
+      _ => ()
+    }
+  }
+  if count != said { return None }
+  match fs_read(world, cache + "/sig/" + key + ".pionstub") {
+    Ok(stub) if stub != "" => Some(PkgOldCheck::{ stub, changed, kept })
+    _ => None
+  }
+}
+
+///|
+/// The rows of `kept` whose lines start with `tag`.
+fn pkg_kept_rows(kept : PkgKept, tag : String) -> Array[String] {
+  let out : Array[String] = []
+  for l in kept.lines { if drv_starts_with(l, tag) { out.push(slice_str(l, 1, l.length())) } }
+  out
+}
+
+///|
+/// The check of `files` that goes on from `old`, and the package's stub, or what calls
+/// for a check of every file.
+fn pkg_check_on(
+  world : World, node : PkgNodeInput, imports : Array[ImportedPkg], pkg_cwd : String, files : Array[SourceFile],
+  embed_env : () -> DrvEmbedEnv, pre : EmbedResolved, old : PkgOldCheck, kept : PkgKept,
+) -> Result[(CheckedPackage, EmbedResolved, String), String] {
+  let mut found : Option[Array[Array[String]]] = None
+  let (cr, res) = drv_tc(world, Some(embed_env), Some(pre), fn() {
+    let (cr, now) = pkg_check_again(node.name, files, imports, node.dep_aliases, node.deps, old.changed, old.kept.edges)
+    found = now
+    cr
+  })
+  let rows = match found { Some(rows) if cr.diagnostics.length() == 0 => rows; _ => return Err("bodies") }
+  if !str_arr_contains(old.kept.lines, "T" + pkg_generics_row(cr, drv_sha256_str)) { return Err("generics") }
+  if !const_order_holds(cr, pkg_kept_rows(old.kept, "G"), old.changed, drv_sha256_str) { return Err("order") }
+  if !stub_inputs_hold(cr, pkg_kept_rows(old.kept, "S"), old.stub, old.changed, drv_sha256_str) { return Err("effects") }
+  let order = pkg_kept_rows(old.kept, "O")
+  if order.length() != 1 { return Err("order") }
+  for name in order[0].split(" ") { if name != "" { cr.tc.const_init_order.push(name) } }
+  cr.tc.pkg_root = drv_normalize_path(drv_abs_path(world, node.dir))
+  cr.tc.pkg_cwd = pkg_cwd
+  let stub = match drv_emit_pion_stub(world, cr.pkg, cr.tc, cr.tc.pkg_root, pkg_cwd) { Ok(s) => s; Err(e) => return Err(e) }
+  if stub_inputs_stale(cr.tc) || cr.tc.fn_facts.missing { return Err("masks") }
+  cr.tc.stub_inputs = None
+  for r in rows { kept.edges.push(r) }
+  for l in old.kept.lines { kept.lines.push(l) }
+  let have = pkg_check_files(old.changed, old.kept.edges)
+  kept.rest = Some(pkg_rest_new(cr, have))
+  if drv_env_str(world, "PION_CAS_TRACE") == "1" {
+    let mut n = 0
+    for b in have { if b { n = n + 1 } }
+    io_eprintln(world, "[cas] checked=" + node.declared_name + " files=" + n.to_string() + "/" + have.length().to_string())
+  }
+  Ok((cr, res, stub))
+}
+
+///|
+/// The check of a package about to be emitted, with its stub: on from a record of an
+/// earlier build in `cache` if there is one, else of every file. `env` is that of
+/// `pkg_units_new`; with one, `kept` gets what the record of this build says.
+fn drv_ws_check_for_emit(
+  world : World, node : PkgNodeInput, imports : Array[ImportedPkg], pkg_cwd : String, embed_env : () -> DrvEmbedEnv,
+  pre : EmbedResolved, dir : String, parent_pid : Int64, close_fds : Array[Int64], fork_post : Bool,
+  cache : String, fp : String, env : String, kept : PkgKept, pre_parsed~ : Option[(Package, Array[Diagnostic])] = None,
+) -> (CheckedPackage, EmbedResolved, Result[String, String]) {
+  let mut parsed = pre_parsed
+  let mut decls = ""
+  if env != "" && node.sources.length() == node.paths.length() {
+    let (pkg, diags) = match parsed { Some(p) => p; None => parse_package_sources(node.name, node.paths, node.sources) }
+    parsed = Some((pkg, diags))
+    let names = drv_cas_rel_paths(node)
+    let of = qbe_pkg_digests(names, pkg.files, node.sources, drv_sha256_str)
+    kept.digests = Some(of)
+    decls = "D" + drv_sha256_str(env + " " + of.decls + " " + of.inits)
+    let recs = unit_recs_read(world, cache, unit_recs_key(fp, node.name, node.paths))
+    if diags.length() == 0 && recs.order.length() > 0 && pkg_old_check(world, cache, node, names, of.sources, decls, recs) is Some(old) {
+      match pkg_check_on(world, node, imports, pkg_cwd, pkg.files, embed_env, pre, old, kept) {
+        Ok((cr, res, stub)) => return (cr, res, Ok(stub))
+        Err(why) => if drv_env_str(world, "PION_CAS_TRACE") == "1" {
+          io_eprintln(world, "[cas] checked=" + node.declared_name + " whole: " + why)
+        }
+      }
+      // The check has rewritten these files.
+      parsed = None
+    }
+  }
+  let rows = if env != "" { Some(kept) } else { None }
+  let mut stub : Option[Result[String, String]] = None
+  let (cr, res) = drv_tc(world, Some(embed_env), Some(pre), fn() {
+    let checked = check_source_files_with_imports_mapped(
+      node.name, node.paths, node.sources, imports, node.dep_aliases, node.deps, true, false,
+      defer_post_p3=fork_post || rows is Some(_), pre_parsed=parsed,
+    )
+    checked.tc.pkg_root = drv_normalize_path(drv_abs_path(world, node.dir))
+    checked.tc.pkg_cwd = pkg_cwd
+    if checked.diagnostics.length() > 0 { return checked }
+    if rows is Some(_) { stub_inputs_begin(checked.tc, drv_sha256_str) }
+    if fork_post {
+      match drv_ws_post_p3_fork_stub(world, checked, node, imports, dir, parent_pid, close_fds, rows) {
+        Err(e) => stub = Some(Err(e))
+        Ok((s, ds)) => {
+          stub = Some(Ok(s))
+          for d in ds { checked.diagnostics.push(d) }
+        }
+      }
+    } else if rows is Some(_) {
+      for d in pkg_check_finish(checked, node, imports, rows) { checked.diagnostics.push(d) }
+    }
+    checked
+  })
+  if cr.diagnostics.length() > 0 { return (cr, res, Ok("")) }
+  let out = match stub { Some(s) => s; None => drv_emit_pion_stub(world, cr.pkg, cr.tc, cr.tc.pkg_root, pkg_cwd) }
+  if decls != "" && out is Ok(text) && text != "" {
+    let marks = stub_input_rows(cr.pkg, cr.tc)
+    if marks.length() > 0 {
+      kept.lines.push(decls)
+      kept.lines.push("T" + pkg_generics_row(cr, drv_sha256_str))
+      kept.lines.push("O" + cr.tc.const_init_order.join(" "))
+      for l in marks { kept.lines.push("S" + l) }
+      for l in const_order_rows(cr.tc) { kept.lines.push("G" + l) }
+    }
+  }
+  cr.tc.stub_inputs = None
+  (cr, res, out)
+}

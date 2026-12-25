@@ -59,6 +59,9 @@ fn pir_lg_new(tc : TypeChecker, pir_release : Bool) -> LG {
     pir_inline_cand_cache: Map([]),
     pir_noescape_cache: Map([]),
     pir_agg_noescape_cache: Map([]),
+    agg_trace: None,
+    agg_long: Map([]),
+    citem_fns: Map([]),
     def_clo_sites: sites,
     asks: None,
   }
@@ -215,7 +218,7 @@ fn pir_lower_fn_subst(
   key_override : String,
   eq_slots~ : Array[String] = [],
 ) -> Option[LFnDef] {
-  if g.asks is Some(_) { pkg_asks_body(g, tc.pkg_name, fd) }
+  if !pkg_body_read(g, tc, fd) { return None }
   let b = lb_new(g, tc, fd.name, if type_subst.length() > 0 { [] } else { fd.type_params })
   b.type_subst = type_subst
   b.eq_slots = eq_slots
@@ -594,6 +597,14 @@ fn pir_fn_ret_abi(g : QbeGen, is_sret : Bool, ret_ty : Ty) -> String {
 }
 
 ///|
+/// A body to emit. Without one in a unit that is given up there is nothing to emit.
+fn pir_lowered(lg : LG, lfn : Option[LFnDef], what : String, name : String) -> Option[LFnDef] {
+  if pkg_unit_void(lg) { return None }
+  if lfn is None { panic("ICE: PIR lower failed in " + what + name + ": " + pir_lower_diag_msg(lg)) }
+  lfn
+}
+
+///|
 fn pir_try_emit_fn_decl(g : QbeGen, fd : FnDecl, finfo : FnInfo, sym : String, out : StringBuilder) -> Bool {
   let is_poly = fd.type_params.length() > 0
   if is_poly {
@@ -618,10 +629,7 @@ fn pir_try_emit_fn_decl(g : QbeGen, fd : FnDecl, finfo : FnInfo, sym : String, o
   } else {
     pir_lower_fn(lg, g.tc, fd, finfo)
   }
-  let lfn = match lfn_opt {
-    Some(f) => f
-    None => panic("ICE: PIR lower failed in " + sym + ": " + pir_lower_diag_msg(lg))
-  }
+  let lfn = match pir_lowered(lg, lfn_opt, "", sym) { Some(f) => f; None => return true }
   let is_sret = qbe_fn_uses_sret_ret(g, finfo)
   let rc_zeros = pir_emit_lfn_into_buffers(
     g, lg, lfn, self_key, sym, fd.span, fd.is_verify, is_sret, false,
@@ -660,10 +668,7 @@ fn pir_try_emit_impl_method(
   }
   let lg = pir_get_lg(g)
   let self_key = "implfn:" + iinfo.pkg_name + "|" + l_gq(g.tc.pkg_name, iinfo.trait_name) + "|" + l_gq(g.tc.pkg_name, iinfo.target_type) + "|" + md.name
-  let lfn = match pir_lower_fn_subst(lg, g.tc, md, finfo, Map([]), self_key) {
-    Some(f) => f
-    None => panic("ICE: PIR lower failed in impl " + sym + ": " + pir_lower_diag_msg(lg))
-  }
+  let lfn = match pir_lowered(lg, pir_lower_fn_subst(lg, g.tc, md, finfo, Map([]), self_key), "impl ", sym) { Some(f) => f; None => return true }
   let is_sret = qbe_impl_method_uses_sret(g, iinfo, finfo)
   let rc_zeros = pir_emit_lfn_into_buffers(
     g, lg, lfn, self_key, sym, md.span, md.is_verify, is_sret, false,
@@ -698,10 +703,7 @@ fn pir_try_emit_mono_fn(g : QbeGen, req : QbeMonoReq, out : StringBuilder) -> Bo
     match req.subst.get(sk) { Some(ty) => qual_subst.set(sk, l_gq_ty(g.tc.pkg_name, ty)); None => () }
   }
   let slots = req.eq_slots
-  let lfn = match pir_lower_fn_subst(lg, mono_tc, fd, req.finfo, qual_subst, "", eq_slots=slots) {
-    Some(f) => f
-    None => panic("ICE: PIR lower failed in mono " + req.sym + ": " + pir_lower_diag_msg(lg))
-  }
+  let lfn = match pir_lowered(lg, pir_lower_fn_subst(lg, mono_tc, fd, req.finfo, qual_subst, "", eq_slots=slots), "mono ", req.sym) { Some(f) => f; None => return true }
   let saved_mono_pkg = g.mono_pkg
   let saved_canon_sym = g.canon_mono_sym
   let saved_canon_reps = g.canon_mono_rep_tys
@@ -754,10 +756,7 @@ fn pir_try_emit_extern_fn_decl(
   let pnames : Array[String] = []
   for p in ed.params { pnames.push(p.name) }
   let lg = pir_get_lg(g)
-  let lfn = match pir_lower_stmts_fn(lg, g.tc, ed.name, ed.body, pnames, einfo.param_tys, einfo.ret_ty) {
-    Some(f) => f
-    None => panic("ICE: PIR lower failed in extern " + ed.c_symbol + ": " + pir_lower_diag_msg(lg))
-  }
+  let lfn = match pir_lowered(lg, pir_lower_stmts_fn(lg, g.tc, ed.name, ed.body, pnames, einfo.param_tys, einfo.ret_ty), "extern ", ed.c_symbol) { Some(f) => f; None => return true }
   let needs_init = qbe_lblock_needs_init_consts(g, lfn.body)
   let eff_init_sym = if needs_init { ext_init_sym } else { "" }
   let eff_init_guard = if needs_init { ext_init_guard } else { "" }
@@ -782,10 +781,7 @@ fn pir_try_emit_extern_fn_decl(
 ///|
 fn pir_try_emit_const_init(g : QbeGen, tc : TypeChecker, cd : ConstDecl, cty : Ty, const_sym : String) -> Bool {
   let lg = pir_get_lg(g)
-  let lfn = match pir_lower_expr_fn(lg, tc, cd.name, cd.value, cty) {
-    Some(f) => f
-    None => panic("ICE: PIR lower failed in const " + cd.name + ": " + pir_lower_diag_msg(lg))
-  }
+  let lfn = match pir_lowered(lg, pir_lower_expr_fn(lg, tc, cd.name, cd.value, cty), "const ", cd.name) { Some(f) => f; None => return true }
   let mut_vars : Map[String, Bool] = Map([])
   let iw : Map[String, Int] = Map([])
   let clo_caps : Map[String, Bool] = Map([])
@@ -849,10 +845,7 @@ fn pir_try_emit_const_init(g : QbeGen, tc : TypeChecker, cd : ConstDecl, cty : T
 fn pir_try_emit_test_fn(g : QbeGen, td : TestDecl, tsym : String, world_sig : Bool, out : StringBuilder) -> Bool {
   let lg = pir_get_lg(g)
   let wn = test_decl_world_name(td)
-  let lfn = match pir_lower_stmts_fn(lg, g.tc, td.name, td.body, if wn != "" { [wn] } else { [] }, [TWorld], TUnit) {
-    Some(f) => f
-    None => panic("ICE: PIR lower failed in test " + td.name + ": " + pir_lower_diag_msg(lg))
-  }
+  let lfn = match pir_lowered(lg, pir_lower_stmts_fn(lg, g.tc, td.name, td.body, if wn != "" { [wn] } else { [] }, [TWorld], TUnit), "test ", td.name) { Some(f) => f; None => return true }
   let rc_zeros = pir_emit_lfn_into_buffers(
     g, lg, lfn, "", "$pion_test_fn:" + td.name, td.span, false, false, true,
     TUnit, TUnit, false, false, "", "", [], "", 0,
@@ -877,10 +870,7 @@ fn pir_try_emit_bench_fn(g : QbeGen, td : TestDecl, bsym : String, prof_enabled 
   body_with_ret.push(SExpr(EInt("0", td.span), td.span))
   let lg = pir_get_lg(g)
   let wn = test_decl_world_name(td)
-  let lfn = match pir_lower_stmts_fn(lg, g.tc, td.name, body_with_ret, if wn != "" { ["$bench_iters", "$bench_prof_win", wn] } else { ["$bench_iters", "$bench_prof_win"] }, [TInt64, TInt, TWorld], TInt) {
-    Some(f) => f
-    None => panic("ICE: PIR lower failed in bench " + td.name + ": " + pir_lower_diag_msg(lg))
-  }
+  let lfn = match pir_lowered(lg, pir_lower_stmts_fn(lg, g.tc, td.name, body_with_ret, if wn != "" { ["$bench_iters", "$bench_prof_win", wn] } else { ["$bench_iters", "$bench_prof_win"] }, [TInt64, TInt, TWorld], TInt), "bench ", td.name) { Some(f) => f; None => return true }
   let rc_zeros = pir_emit_lfn_into_buffers(
     g, lg, lfn, "", bsym, td.span, false, false, false,
     TInt, TInt, false, false, "", "", [], "", if prof_enabled { 2 } else { 1 },

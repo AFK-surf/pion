@@ -2051,12 +2051,11 @@ pub fn format_feff_effect_line(fn_key : String, eff : SigFnEffect) -> String {
 fn sig_feff_noesc_clear_name(active : Int64, names : Array[String], target : String) -> Int64 {
   if active == 0L || target.length() == 0 || target == "_" { return active }
   let mut cur = active
+  let mut rest = active
   let mut i = 0
-  while i < names.length() {
-    let bit = 1L << i.to_int64()
-    if (cur & bit) != 0L && names[i] == target {
-      cur = cur & (-1L ^ bit)
-    }
+  while rest != 0L && i < names.length() {
+    if (rest & 1L) != 0L && names[i] == target { cur = cur & (-1L ^ (1L << i.to_int64())) }
+    rest = rest >> 1L
     i = i + 1
   }
   cur
@@ -2113,18 +2112,22 @@ fn sig_feff_noesc_clear_names(active : Int64, names : Array[String], targets : A
 fn sig_feff_noesc_find(active : Int64, names : Array[String], target : String) -> Int {
   if active == 0L || target.length() == 0 { return -1 }
   let mut i = 0
-  while i < names.length() {
-    let bit = 1L << i.to_int64()
-    if (active & bit) != 0L && names[i] == target { return i }
+  let mut rest = active
+  while rest != 0L && i < names.length() {
+    if (rest & 1L) != 0L && names[i] == target { return i }
+    rest = rest >> 1L
     i = i + 1
   }
   -1
 }
 
 ///|
-fn sig_feff_noesc_escape(active : Int64, names : Array[String], target : String, masks : Array[Int64]) -> Unit {
-  let pi = sig_feff_noesc_find(active, names, target)
-  if pi >= 0 {
+fn sig_feff_noesc_escape(active : Int64, x : SigNoescX, target : String, masks : Array[Int64]) -> Unit {
+  // What escaped already needs no second look.
+  let live = active & (masks[0] | masks[1])
+  if live == 0L { return }
+  let pi = x.pidx.get(target).unwrap_or(-1)
+  if pi >= 0 && (live & (1L << pi.to_int64())) != 0L {
     let clear = -1L ^ (1L << pi.to_int64())
     masks[0] = masks[0] & clear
     masks[1] = masks[1] & clear
@@ -2166,14 +2169,14 @@ fn sig_feff_noesc_scan_expr(
     EInt(_, _) | EInt64(_, _) | EUInt(_, _) | EUInt64(_, _) |
     EDouble(_, _) | EFloat(_, _) | EBool(_, _) | EByte(_, _) |
     EChar(_, _) | EString(_, _) | EPath(_, _, _) | EUnit(_) => ()
-    EIdent(n, _) => sig_feff_noesc_escape(active, names, n, masks)
+    EIdent(n, _) => sig_feff_noesc_escape(active, x, n, masks)
     EUnary(_, inner, _) | EMove(inner, _) | EAs(inner, _, _) |
     ETry(inner, _) | ENamedArg(_, _, inner, _) =>
       sig_feff_noesc_scan_expr(inner, active, in_clo, names, kinds, masks, x)
     EMutArg(inner, _) =>
       match inner {
         EIdent(n, _) | EField(EIdent(n, _), _, _) =>
-          sig_feff_noesc_escape(active, names, n, masks)
+          sig_feff_noesc_escape(active, x, n, masks)
         _ => sig_feff_noesc_scan_expr(inner, active, in_clo, names, kinds, masks, x)
       }
     EField(obj, _, _) =>
@@ -2415,7 +2418,7 @@ fn sig_feff_noesc_scan_stmt(
     SAssign(lhs, rhs, _) | SCompoundAssign(_, lhs, rhs, _) => {
       match lhs {
         EIdent(n, _) | EField(EIdent(n, _), _, _) =>
-          sig_feff_noesc_escape(active, names, n, masks)
+          sig_feff_noesc_escape(active, x, n, masks)
         _ => sig_feff_noesc_scan_expr(lhs, active, in_clo, names, kinds, masks, x)
       }
       sig_feff_noesc_scan_expr(rhs, active, in_clo, names, kinds, masks, x)
@@ -2520,6 +2523,19 @@ fn sig_feff_compute_noescape_masks(
 ) -> (Int64, Int64) {
   let (am, cm, _, _) = sig_feff_noesc_masks_x(fd, self_ty, tparams, only_clo, Map([]))
   (am, cm)
+}
+
+///|
+/// The mask of the non-generic function `key`, too long to be lowered for it, by its body alone.
+fn sig_feff_long_mask(lg : LG, key : String, fd : FnDecl) -> Int64 {
+  match lg.agg_long.get(key) {
+    Some(m) => m
+    None => {
+      let m = sig_feff_compute_noescape_masks(fd, fd.receiver_type, [], false).0
+      lg.agg_long.set(key, m)
+      m
+    }
+  }
 }
 
 ///|
@@ -3764,12 +3780,20 @@ fn sig_resolve_xpkg_feff_with_priv(
     tc.stub_def_clo_sites = Map([])
     tc.stub_enum_by_global = Map([])
   }
-  if export_keys.length() == 0 {
-    return (Map([]), can_pir)
-  }
   let out : Map[String, SigFnEffect] = Map([])
   sig_sort_strs_fast(export_keys)
-  let noesc = sig_feff_pkg_noesc_masks(fn_decls, bt_shadow, imported, export_seen=export_seen)
+  let noesc = if export_keys.length() == 0 { Map([]) } else { sig_feff_pkg_noesc_masks(fn_decls, bt_shadow, imported, export_seen=export_seen) }
+  if tc_opt is Some(tc) && tc.stub_inputs is Some(si) && can_pir {
+    let keep = keep_priv_fns.keys()
+    sig_sort_strs_fast(keep)
+    let now = (si.hash)(stub_masks_text(noesc) + "\n\n" + keep.join("\n"))
+    if si.kept is Some(k) {
+      if k.masks != now { si.stale = true }
+      return parse_xpkg_stub_feff_lines(k.effects)
+    }
+    si.masks = now
+  }
+  if export_keys.length() == 0 { return (out, can_pir) }
   let mut qbe_opt : Option[(QbeGen, LG)] = None
   let effs : Array[SigFnEffect] = []
   let mut ei = 0
@@ -3797,7 +3821,10 @@ fn sig_resolve_xpkg_feff_with_priv(
   }
   // After the borrow summaries (the seeded `unit_fn_effects` would veto them).
   let pir_agg : Map[String, Int64] = match tc_opt {
-    Some(tc) if can_pir => sig_feff_pir_agg_masks(qbe_opt, tc, fn_decls, export_keys, noesc)
+    Some(tc) if can_pir => {
+      if tc.stub_inputs is Some(si) { si.reading = true }
+      sig_feff_pir_agg_masks(qbe_opt, tc, fn_decls, export_keys, noesc)
+    }
     _ => Map([])
   }
   ei = 0
@@ -3908,6 +3935,65 @@ fn sig_stub_save_pir(tc : TypeChecker, lg : LG, keep : (String) -> Bool) -> Unit
 }
 
 ///|
+/// What the analysis of aggregates (`sig_feff_pir_agg_masks`) takes from the body of
+/// `fd`: for each aggregate parameter `!` when the body itself lets it escape, else the
+/// calls that must not (callee and position), then the functions with an aggregate
+/// parameter it calls, which the analysis may go on to. While these stay it gives the
+/// same answers, whatever else the body does.
+fn stub_agg_facts(g : QbeGen, lg : LG, fd : FnDecl) -> String {
+  let tc = g.tc
+  let k = stub_fn_key(fd)
+  let sb = StringBuilder()
+  let lowered = match sig_feff_finfo(tc, k) {
+    Some(fi) if fi.decl.span.line == fd.span.line && fi.decl.span.file == fd.span.file && fi.decl.span.col == fd.span.col => {
+      if fd.type_params.length() > 0 || !pir_fn_has_stack_agg_param(g, fi) { return "-" }
+      let key = sig_feff_auth_key(tc, k)
+      match pir_lower_fn_cached(lg, tc, fd, fi, key) { Some(lfn) => Some((key, lfn)); None => None }
+    }
+    _ => None
+  }
+  let (key, lfn) = match lowered {
+    Some(p) => p
+    None => {
+      // A method of an impl, or a body without a lowering: all of it.
+      stub_write_stmts_loc(sb, stub_loc_disabled(), fd.body)
+      return sb.to_string()
+    }
+  }
+  // Of a long body the analysis reads the syntactic mask unless it starts from there.
+  if fd.body.length() > PIR_LOWER_CACHE_MAX_AST_STMTS {
+    sb.write_string("long " + sig_feff_long_mask(lg, key, fd).to_string() + " ")
+  }
+  let ret_copy = qbe_ret_copy_mode(g, key, lfn.ret_ty)
+  for pi in 0..<lfn.params.length() {
+    let p = lfn.params[pi]
+    if p.is_mut || !pir_ty_is_stack_agg_param(g, p.ty) { continue }
+    let asked : Array[String] = []
+    lg.agg_trace = Some(asked)
+    let kept = pir_agg_var_noescape_in_block(g, lg, pir_agg_param_body(g, lfn, p.name, ret_copy), p.name, 0, [key], [false], ret_copy=ret_copy, self_key=key, self_pi=pi)
+    lg.agg_trace = None
+    sb.write_string(pi.to_string() + (if kept { "(" + stub_names(asked) + ")" } else { "!" }))
+  }
+  let calls : Array[String] = []
+  sig_feff_block_callees(lfn.body, calls)
+  let on : Array[String] = []
+  for c in calls {
+    if pir_lookup_citem_fn(g, lg, c) is Some((cpkg, _, _, cfi)) && cpkg == tc.pkg_name && pir_fn_has_stack_agg_param(g, cfi) { on.push(c) }
+  }
+  sb.write_string(stub_names(on))
+  sb.to_string()
+}
+
+///|
+/// `names` once each, in order.
+fn stub_names(names : Array[String]) -> String {
+  sig_sort_strs_fast(names)
+  let sb = StringBuilder()
+  for i, n in names { if i == 0 || names[i - 1] != n { sb.write_char(' '); sb.write_string(n) } }
+  sb.to_string()
+}
+
+///|
 /// Typed `#feff` agg noescape masks: the PIR analysis the package's own calls use
 /// (`pir_get_agg_noescape_mask`), on top of the syntactic masks `ast`, for the exported
 /// (or kept) functions `export_keys` with a stack aggregate parameter the syntactic mask
@@ -3941,6 +4027,7 @@ fn sig_feff_pir_agg_masks(
     if lowerable(k) is Some(_) { any = true; break }
   }
   if !any {
+    if tc.stub_inputs is Some(si) { si.reading = false }
     if qbe_opt is Some((_, lg0)) { sig_stub_save_pir(tc, lg0, fn(k) { fn_decls.contains(k) }) }
     return Map([])
   }
@@ -3999,6 +4086,7 @@ fn sig_feff_pir_agg_masks(
     depth = depth + 1
   }
   if cands.length() == 0 {
+    stub_inputs_read_done(g, lg)
     sig_stub_save_pir(tc, lg, fn(k) { fn_decls.contains(k) })
     return masks
   }
@@ -4036,8 +4124,7 @@ fn sig_feff_pir_agg_masks(
         let bit = 1L << pi.to_int64()
         let p = lfn.params[pi]
         if (elig & bit) != 0L && (m & bit) == 0L && !p.is_mut && pir_ty_is_stack_agg_param(g, p.ty) {
-          let copied = ret_copy != 0 && (match lfn.body.tail { Some(te) => qbe_ret_copy_var(g, te, ret_copy) == p.name; None => false })
-          let body = if copied { LBlock::{ stmts: lfn.body.stmts, tail: None } } else { lfn.body }
+          let body = pir_agg_param_body(g, lfn, p.name, ret_copy)
           if pir_agg_var_noescape_in_block(g, lg, body, p.name, 0, [key], [false], ret_copy=ret_copy, self_key=key, self_pi=pi) { m = m | bit }
         }
         pi = pi + 1
@@ -4051,6 +4138,7 @@ fn sig_feff_pir_agg_masks(
   }
   g.unit_fn_effects = saved
   lg.pir_agg_noescape_cache.clear()
+  stub_inputs_read_done(g, lg)
   sig_stub_save_pir(tc, lg, fn(k) { fn_decls.contains(k) })
   masks
 }

@@ -3965,6 +3965,7 @@ fn tc_check_mut_globals_concurrency(
   tc : TypeChecker,
   check_file : Array[Bool],
   cached_peff : Array[Array[String]],
+  edges_out~ : Option[Map[Int, Array[String]]] = None,
 ) -> Unit {
   let mut_globals = mg_find_mut_globals(pkg, tc, check_file, cached_peff)
   let tls_paths = MgTaint::{ origins: Map([]), via: Map([]), tls_only: true, kind: "mv" }
@@ -3996,7 +3997,8 @@ fn tc_check_mut_globals_concurrency(
   !has_imported_marks &&
   tc.dyn_method_calls.length() == 0 &&
   tc.tparam_trait_calls.length() == 0 &&
-  tc.eq_tparams.length() == 0 {
+  tc.eq_tparams.length() == 0 &&
+  !(edges_out is Some(_) && mg_edges_recorded(check_file, cached_peff)) {
     return
   }
 
@@ -4102,6 +4104,7 @@ fn tc_check_mut_globals_concurrency(
   while fi < pkg.files.length() {
     let f = pkg.files[fi]
     let unchecked_file = fi < check_file.length() && !check_file[fi]
+    let kept = mg_file_edges_new(tc, fi, unchecked_file, cached_peff, edges_out)
     let mut di = 0
     while di < f.decls.length() {
       match f.decls[di] {
@@ -4122,7 +4125,6 @@ fn tc_check_mut_globals_concurrency(
           if fd.type_params.length() > 0 {
             decl_tps_by_key.set(key, fd.type_params)
           }
-          let edges : Array[String] = []
           let mut pi = 0
           while pi < fd.params.length() {
             match fd.params[pi].default_expr {
@@ -4134,17 +4136,15 @@ fn tc_check_mut_globals_concurrency(
                 if fd.type_params.length() > 0 {
                   decl_tps_by_key.set(dkey, fd.type_params)
                 }
-                let dedges : Array[String] = []
-                mg_collect_edges_expr(tc, dv, sb, dedges, unchecked_file)
                 node_keys.push(dkey)
-                node_edges.push(dedges)
+                node_edges.push(mg_node_edges(tc, kept, dkey, fn(es) { mg_collect_edges_expr(tc, dv, sb, es, unchecked_file) }))
               }
               None => ()
             }
             mg_shadow_buf_push(sb, fd.params[pi].name)
             pi = pi + 1
           }
-          mg_collect_edges_stmts(tc, fd.body, sb, edges, unchecked_file)
+          let edges = mg_node_edges(tc, kept, key, fn(es) { mg_collect_edges_stmts(tc, fd.body, sb, es, unchecked_file) })
           tc.cur_send_tparams = saved_send_tparams
           mg_shadow_buf_reset(sb)
           node_keys.push(key)
@@ -4155,13 +4155,12 @@ fn tc_check_mut_globals_concurrency(
           if ed.is_pub {
             pub_nodes.set(key, true)
           }
-          let edges : Array[String] = []
           let mut pi = 0
           while pi < ed.params.length() {
             mg_shadow_buf_push(sb, ed.params[pi].name)
             pi = pi + 1
           }
-          mg_collect_edges_stmts(tc, ed.body, sb, edges, unchecked_file)
+          let edges = mg_node_edges(tc, kept, key, fn(es) { mg_collect_edges_stmts(tc, ed.body, sb, es, unchecked_file) })
           mg_shadow_buf_reset(sb)
           node_keys.push(key)
           node_edges.push(edges)
@@ -4190,7 +4189,6 @@ fn tc_check_mut_globals_concurrency(
             if all_tps.length() > 0 {
               decl_tps_by_key.set(key, all_tps)
             }
-            let edges : Array[String] = []
             let mut pi = 0
             while pi < md.params.length() {
               match md.params[pi].default_expr {
@@ -4200,17 +4198,15 @@ fn tc_check_mut_globals_concurrency(
                   if all_tps.length() > 0 {
                     decl_tps_by_key.set(dkey, all_tps)
                   }
-                  let dedges : Array[String] = []
-                  mg_collect_edges_expr(tc, dv, sb, dedges, unchecked_file)
                   node_keys.push(dkey)
-                  node_edges.push(dedges)
+                  node_edges.push(mg_node_edges(tc, kept, dkey, fn(es) { mg_collect_edges_expr(tc, dv, sb, es, unchecked_file) }))
                 }
                 None => ()
               }
               mg_shadow_buf_push(sb, md.params[pi].name)
               pi = pi + 1
             }
-            mg_collect_edges_stmts(tc, md.body, sb, edges, unchecked_file)
+            let edges = mg_node_edges(tc, kept, key, fn(es) { mg_collect_edges_stmts(tc, md.body, sb, es, unchecked_file) })
             tc.cur_send_tparams = saved_send_tparams
             mg_shadow_buf_reset(sb)
             node_keys.push(key)
@@ -4223,18 +4219,22 @@ fn tc_check_mut_globals_concurrency(
           if cd.is_pub {
             pub_nodes.set(key, true)
           }
-          let track_value = !tainted.contains(key) && (cd.is_thread_local || match tc.consts.get(cd.name) {
+          let non_send = cd.is_thread_local || match tc.consts.get(cd.name) {
             Some(cty) => !is_send_ty(tc, cty, [])
             None => false
-          })
-          if track_value || (!unchecked_file && (tc.mg_boundary_decls.contains(mg_decl_key(fi, di, 0)) || tc.call_type_args.length() > 0)) {
-            let edges : Array[String] = []
-            mg_collect_edges_expr(tc, cd.value, sb, edges, unchecked_file)
+          }
+          // Whether it is tainted, other files decide too: kept edges do not depend on it.
+          let track_value = !tainted.contains(key) && non_send
+          let inits = if unchecked_file { mg_edges_kept(kept, key) } else {
+            tc.mg_boundary_decls.contains(mg_decl_key(fi, di, 0)) || tc.call_type_args.length() > 0
+          }
+          if track_value || inits || (non_send && kept is Some(_)) {
+            let edges = mg_node_edges(tc, kept, key, fn(es) { mg_collect_edges_expr(tc, cd.value, sb, es, unchecked_file) })
             mg_shadow_buf_reset(sb)
             if track_value {
               node_keys.push(key)
               node_edges.push(edges)
-            } else {
+            } else if inits {
               // Check instantiations in the initializer without tainting the constant's value.
               let insts : Array[String] = []
               for edge in edges { if starts_with_str(edge, "tpi_ty:") { insts.push(edge) } }
@@ -4258,6 +4258,7 @@ fn tc_check_mut_globals_concurrency(
       }
       di = di + 1
     }
+    if !unchecked_file && edges_out is Some(out) && kept is Some(k) { out.set(fi, [k.out.to_string()]) }
     fi = fi + 1
   }
 
@@ -4901,13 +4902,14 @@ fn tc_check_mut_globals_concurrency(
       tii2 = tii2 + 1
     }
   }
-  if sp_callers.length() > 0 { mg_mark_boundary_decls(pkg, tc, check_file, sp_callers) }
+  if sp_callers.length() > 0 { mg_mark_boundary_decls(pkg, tc, check_file, sp_callers, edges_out is Some(_)) }
   if tainted.length() == 0 && tls_work.length() == 0 {
     return
   }
   fi = 0
   while fi < pkg.files.length() {
-    if fi < check_file.length() && !check_file[fi] {
+    let unchecked_file = fi < check_file.length() && !check_file[fi]
+    if unchecked_file && edges_out is None {
       fi = fi + 1
       continue
     }
@@ -4917,6 +4919,7 @@ fn tc_check_mut_globals_concurrency(
       match f.decls[di] {
         DExternFn(ed) if ed.has_body && ed.any_thread =>
           match tainted.get("f:" + ed.name) {
+            Some(_) if unchecked_file => tc.fn_facts.missing = true
             Some(orig) => mg_report_any_thread_err(tc, ed.span, ed.name, orig, paths.via)
             None => ()
           }
@@ -4943,14 +4946,20 @@ fn tc_check_mut_globals_concurrency(
 
 ///|
 /// Marks the declarations with the node keys `callers` as boundaries. The build cache keeps
-/// that per file, since what they reach may change in another one.
-fn mg_mark_boundary_decls(pkg : Package, tc : TypeChecker, check_file : Array[Bool], callers : Map[String, Bool]) -> Unit {
+/// that per file, since what they reach may change in another one. With `kept` edges a new
+/// one in an unchecked file is known here, and only a check of all files can judge it.
+fn mg_mark_boundary_decls(
+  pkg : Package, tc : TypeChecker, check_file : Array[Bool], callers : Map[String, Bool], kept : Bool,
+) -> Unit {
   for fi in 0..pkg.files.length() {
-    if fi < check_file.length() && !check_file[fi] { continue }
+    let unchecked = fi < check_file.length() && !check_file[fi]
+    if unchecked && !kept { continue }
     let decls = pkg.files[fi].decls
     for di in 0..decls.length() {
       let mark = fn(mi : Int, key : String) {
-        if callers.contains(key) { tc.mg_boundary_decls.set(mg_decl_key(fi, di, mi), true) }
+        if callers.contains(key) {
+          if unchecked { tc.fn_facts.missing = true } else { tc.mg_boundary_decls.set(mg_decl_key(fi, di, mi), true) }
+        }
       }
       match decls[di] {
         DFn(fd) => mark(0, if fd.receiver_type != "" { "m:" + fd.receiver_type + "::" + fd.name } else { "f:" + fd.name })

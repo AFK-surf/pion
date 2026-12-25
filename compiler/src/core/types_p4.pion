@@ -5639,6 +5639,7 @@ fn check_package_with_imports_mapped_plan_qt(
   audit_only~ : Bool = false,
   assume_wrapped~ : Bool = false,
   force_verify_alias~ : Bool = false,
+  mg_edges~ : Option[Map[Int, Array[String]]] = None,
 ) -> CheckedPackage {
   let dep_map : Map[String, String] = Map([])
   // `[dev-dependencies]` edges (`pionc test` / `pionc lint` graphs only) carry a
@@ -5863,6 +5864,7 @@ fn check_package_with_imports_mapped_plan_qt(
     stub_fresh: Map([]),
     pkg_no_runtime_init: is_stub && pkg.files[0].stub_no_runtime_init,
     pure_memo: Map([]),
+    stub_inputs: None,
     eq_cache_stamp: -1,
     eq_comparable_cache: Map([]),
     eq_expansive_cache: Map([]),
@@ -7805,7 +7807,7 @@ fn check_package_with_imports_mapped_plan_qt(
     return CheckedPackage::{ pkg: pkg, tc: tc, diagnostics: tc.diagnostics }
   }
   tc_check_pass3_and_finish(pkg, tc, check_file, is_stub, skip_const_plan, plan_out, const_spans, cached_peff, generic_decls_only, false,
-    defer_post_p3=defer_post_p3, post_diag_cuts=post_diag_cuts, force_verify_alias=force_verify_alias)
+    defer_post_p3=defer_post_p3, post_diag_cuts=post_diag_cuts, force_verify_alias=force_verify_alias, mg_edges=mg_edges)
 }
 
 ///|
@@ -7890,15 +7892,16 @@ pub fn tc_run_const_init_plan(pkg : Package, tc : TypeChecker) -> ConstInitPlan 
 }
 
 ///|
-pub fn tc_run_mut_globals(pkg : Package, tc : TypeChecker) -> Unit {
-  tc_check_mut_globals_concurrency(pkg, tc, [], [])
+/// `edges`, if any, gets the rows of `mg_file_edges_new` by file.
+pub fn tc_run_mut_globals(pkg : Package, tc : TypeChecker, edges~ : Option[Map[Int, Array[String]]] = None) -> Unit {
+  tc_check_mut_globals_concurrency(pkg, tc, [], [], edges_out=edges)
 }
 
 ///| Reproduce the normal diagnostic pipeline, including parse-error filtering.
 pub fn tc_finish_post_p3_serial(
   pkg : Package, tc : TypeChecker, sources : Array[String], imported : Array[ImportedPkg],
   dep_aliases : Array[String], dep_targets : Array[String], parse_diags~ : Array[Diagnostic] = [],
-  post_diag_cuts~ : Array[Int] = [],
+  post_diag_cuts~ : Array[Int] = [], mg_edges~ : Option[Map[Int, Array[String]]] = None,
 ) -> Array[Diagnostic] {
   let plan = tc_run_const_init_plan(pkg, tc)
   let spans : Map[String, Span] = Map([])
@@ -7928,7 +7931,7 @@ pub fn tc_finish_post_p3_serial(
     i = i - 1
     tc.diagnostics.push(late[i])
   }
-  tc_run_mut_globals(pkg, tc)
+  tc_run_mut_globals(pkg, tc, edges=mg_edges)
   while i > 0 {
     i = i - 1
     tc.diagnostics.push(late[i])
@@ -8073,6 +8076,8 @@ fn tc_needs_verify_alias_tracking(tc : TypeChecker) -> Bool {
 /// need them. `par_worker` is such a forked worker
 /// (`cli_prepare_qbe_units_pass3`): it leaves the mutable-global concurrency
 /// check to its second step.
+/// With `mg_edges` every initializer is checked too. `rest` checks what such a
+/// check left out of the files selected now, or of them the one function it names.
 fn tc_check_pass3_and_finish(
   pkg : Package,
   tc : TypeChecker,
@@ -8087,10 +8092,12 @@ fn tc_check_pass3_and_finish(
   defer_post_p3~ : Bool = false,
   post_diag_cuts~ : Array[Int] = [],
   force_verify_alias~ : Bool = false,
+  mg_edges~ : Option[Map[Int, Array[String]]] = None,
+  rest~ : Option[PkgRest] = None,
 ) -> CheckedPackage {
   // Pass 3: type-check function bodies and constant initializers
   tc.in_pass3 = true
-  fn_facts_seed(pkg, tc, cached_peff)
+  if rest is None { fn_facts_seed(pkg, tc, cached_peff) }
   let track_verify_alias = tc_needs_verify_alias_tracking(tc)
   tc.track_mg_non_send = !is_stub && mg_pkg_has_potential_taint(pkg, tc)
   // Dependency-load fast path: non-generic `{ panic() }` / `= panic()` stub
@@ -8122,9 +8129,11 @@ fn tc_check_pass3_and_finish(
     while di < f.decls.length() {
       let decl_mark = tc_decl_mark(tc)
       match f.decls[di] {
+        d if rest is Some(r) && pkg_rest_skips(r, d) => ()
         DFn(fd) if gen_only && fd.type_params.length() == 0 => ()
         DExternFn(_) if gen_only => ()
-        DConst(_) if gen_only => ()
+        // The kept rows leave out what initializers evaluate to, which all code reads.
+        DConst(_) if gen_only && mg_edges is None => ()
         DTest(_) if gen_only => ()
         DImpl(id) if gen_only && !impl_decl_is_generic(id) => ()
         DFn(fd) => {
@@ -8433,7 +8442,8 @@ fn tc_check_pass3_and_finish(
               while mi < id.methods.length() {
                 let md = id.methods[mi]
                 let decl_mark = tc_decl_mark(tc)
-                if gen_only && id.type_params.length() == 0 && md.type_params.length() == 0 {
+                if (gen_only && id.type_params.length() == 0 && md.type_params.length() == 0) ||
+                  (rest is Some(r) && pkg_rest_skips_fn(r, md)) {
                   mi = mi + 1
                   continue
                 }
@@ -8738,7 +8748,7 @@ fn tc_check_pass3_and_finish(
   // every worker's per-file mutable-global hits are known
   // (`cli_prepare_qbe_units_pass3_mg`).
   if !is_stub && !par_worker && !defer_post_p3 {
-    tc_check_mut_globals_concurrency(pkg, tc, check_file, cached_peff)
+    tc_check_mut_globals_concurrency(pkg, tc, check_file, cached_peff, edges_out=mg_edges)
   }
   // Verify that generic built-in `impl Eq` bodies do not compare unbounded type parameters.
   fi = 0
@@ -8816,6 +8826,7 @@ fn tc_check_pass3_and_finish(
     }
     fi = fi + 1
   }
+  if rest is Some(_) { return CheckedPackage::{ pkg, tc, diagnostics: tc.diagnostics } }
   // Snapshot the final tables once, including imported methods. Unit workers
   // share the candidates, but apply their own visibility and effect filters.
   for table in [tc.fns, tc.methods] {
@@ -9392,6 +9403,7 @@ pub fn check_parsed_files_with_imports_selective(
   multi_pkg : Bool,
   check_file : Array[Bool],
   cached_peff : Array[Array[String]],
+  mg_edges~ : Option[Map[Int, Array[String]]] = None,
 ) -> CheckedPackage {
   let all_diags : Array[Diagnostic] = []
   let pkg = Package::{ name: pkg_name, files: files }
@@ -9410,6 +9422,7 @@ pub fn check_parsed_files_with_imports_selective(
     false,
     cached_peff=cached_peff,
     generic_decls_only=true,
+    mg_edges=mg_edges,
   )
   tc_append_non_parse_diags(pkg, all_diags, cr.diagnostics)
   CheckedPackage::{ pkg: pkg, tc: cr.tc, diagnostics: all_diags }

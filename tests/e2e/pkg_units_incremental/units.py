@@ -46,7 +46,7 @@ def write(path, text):
 
 
 def build(cache, out, jobs):
-    """(the program's bytes, units made of the package, units)"""
+    """(the program's bytes, units made of the package, units, files checked)"""
     env = dict(os.environ, PION_CACHE_DIR=os.path.join(TMP, cache))
     out = os.path.join(TMP, out)
     done = subprocess.run([PIONC, "build", "--release", "--jobs", str(jobs), "-o", out, "app"],
@@ -57,7 +57,8 @@ def build(cache, out, jobs):
     if not units:
         sys.exit(f"FAIL: no line of units made\n{done.stderr}")
     with open(out, "rb") as f:
-        return f.read(), int(units[1]), int(units[2])
+        checked = re.search(r"^\[cas\] checked=\S+ files=(\d+)/", done.stderr, re.M)
+        return f.read(), int(units[1]), int(units[2]), int(checked[1]) if checked else FILES
 
 
 def records(cache):
@@ -88,10 +89,10 @@ def main():
     calls = "\n".join(f"  sum = sum + lib::user{i}({i})" for i in range(FILES))
     write(os.path.join(TMP, "app", "src", "main.pion"),
           f'import "lib"\n\nfn main(world : World) -> Unit {{\n  let mut sum = 0\n{calls}\n  io_println(world, sum.to_string())\n}}\n')
-    _, made, count = build("warm", "warm_out", 4)
+    _, made, count, _ = build("warm", "warm_out", 4)
     if made != count:
         sys.exit(f"FAIL: an empty cache spared {count - made} of {count} units")
-    spared = 0
+    spared = few = 0
     for step in range(13):
         i = rng.randrange(FILES)
         # Each kind of edit in turn; the last adds a declaration, which every unit sees.
@@ -99,8 +100,8 @@ def main():
         v[i][kind] += 1
         write(os.path.join(LIB, "src", f"f{i:02}.pion"), source(i, v[i]))
         jobs = JOBS[step % len(JOBS)]
-        warm, made, count = build("warm", "warm_out", jobs)
-        cold, _, _ = build(f"cold{step}", "cold_out", 4)
+        warm, made, count, checked = build("warm", "warm_out", jobs)
+        cold, _, _, _ = build(f"cold{step}", "cold_out", 4)
         at = f"(seed {SEED}, edit {step} of kind {kind} in f{i:02}, --jobs {jobs})"
         if warm != cold:
             sys.exit(f"FAIL {at}: another program than from an empty cache")
@@ -108,11 +109,15 @@ def main():
         for name, want in records(f"cold{step}").items():
             if have.get(name) != want:
                 sys.exit(f"FAIL {at}: another record or other objects for {name}")
-        print(f"  edit {step} of kind {kind}: {made} of {count} units")
+        print(f"  edit {step} of kind {kind}: {made} of {count} units, {checked} of {FILES} files checked")
         if kind < 7:
             if made * 2 > count:
                 sys.exit(f"FAIL {at}: made {made} of {count} units again")
             spared += count - made
+            if checked < FILES:
+                few += 1
+    if few < 8:
+        sys.exit(f"FAIL (seed {SEED}): only {few} edits of a body spared the check of other files")
     print(f"PASS pkg_units_incremental: 13 edits, {spared} units spared")
 
 

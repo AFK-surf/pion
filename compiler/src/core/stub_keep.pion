@@ -1,0 +1,298 @@
+///|
+/// Taking a package's effect summaries, purity marks and order of initialization from
+/// an earlier build when some bodies changed.
+///
+/// The first two are worked out from facts that each follow from one body and the
+/// declarations: what the body does itself and whom it calls (`borrow_oi_direct`),
+/// what the analysis of aggregate parameters takes from it (`stub_agg_facts`), whether
+/// a function is pure, and the syntactic masks (compared as a whole). `stub_input_rows` writes a digest of
+/// these for each file. While the digests of the changed files stay, so do the results.
+///
+/// The order follows from the initializers and the dependency rows of the functions
+/// they lead to (`const_order_rows`).
+
+///|
+struct StubInputs {
+  hash : (String) -> String
+  /// By `fn:` key: the text of `borrow_oi_direct`.
+  direct : Map[String, String]
+  /// By `span_idx`: the functions the analysis of aggregates read, while `reading`,
+  /// then what it took from each (`stub_agg_facts`).
+  read : Map[Int64, FnDecl]
+  facts : Map[Int64, String]
+  mut reading : Bool
+  mut masks : String
+  /// By file: which functions the order of initialization looked at, and a digest of
+  /// their dependency rows.
+  mut order : Array[String]
+  /// The results of the earlier build, to be used as they are.
+  kept : Option[StubKept]
+  /// They do not hold.
+  mut stale : Bool
+}
+
+///|
+struct StubKept {
+  masks : String
+  effects : Array[String]
+  pure : Array[String]
+}
+
+///|
+/// From here on the stub made of `tc` notes what it rests on.
+pub fn stub_inputs_begin(tc : TypeChecker, hash : (String) -> String) -> Unit {
+  tc.stub_inputs = Some(StubInputs::{ hash, direct: Map([]), read: Map([]), facts: Map([]), reading: false, masks: "", order: [], kept: None, stale: false })
+}
+
+///|
+fn stub_inputs_kept(tc : TypeChecker) -> Option[StubKept] {
+  match tc.stub_inputs { Some(si) => si.kept; None => None }
+}
+
+///|
+fn stub_inputs_read(si : StubInputs, tc : TypeChecker, fd : FnDecl) -> Unit {
+  if si.reading { si.read.set(span_idx_intern_base(tc.span_idx, fd.span), fd) }
+}
+
+///|
+/// The analysis of aggregates is over: notes what it took from the bodies it read.
+fn stub_inputs_read_done(g : QbeGen, lg : LG) -> Unit {
+  let si = match g.tc.stub_inputs { Some(si) => si; None => return }
+  si.reading = false
+  for k in si.read.keys() { if si.read.get(k) is Some(fd) { si.facts.set(k, stub_agg_facts(g, lg, fd)) } }
+}
+
+///|
+fn stub_masks_text(masks : Map[String, (Int64, Int64)]) -> String {
+  let rows : Array[String] = []
+  for k in masks.keys() {
+    let (a, c) = masks.get(k).unwrap_or((0L, 0L))
+    if a != 0L || c != 0L { rows.push(k + " " + a.to_string() + " " + c.to_string()) }
+  }
+  sig_sort_strs_fast(rows)
+  rows.join("\n")
+}
+
+///|
+/// What the marks of one function say: `v` its effects were asked for, `b` its body
+/// was read, then its purity: `-` not asked, `i` impure, `p` or `r` and the height.
+struct StubMark {
+  seen : Bool
+  read : Bool
+  pure : Int
+}
+
+///|
+/// The functions of a file with their `fn:` keys ("" for a method of an impl).
+fn stub_input_fns(tc : TypeChecker, f : SourceFile) -> Array[(FnDecl, String)] {
+  let out : Array[(FnDecl, String)] = []
+  for d in f.decls {
+    match d {
+      DFn(fd) => out.push((fd, stub_fn_key(fd)))
+      DImpl(id) => { for fd in id.methods { out.push((fd, "")) } }
+      _ => ()
+    }
+  }
+  out
+}
+
+///|
+/// The text whose digest stands for a file. `mark` tells what was asked of each
+/// function by its number, `fn:` key and the key `direct` gives its effects by.
+fn stub_input_text(
+  tc : TypeChecker, f : SourceFile, mark : (Int, FnDecl, String, String) -> StubMark, direct : (String) -> String,
+  facts : (FnDecl) -> String, purity : (String) -> Int,
+) -> String {
+  let sb = StringBuilder()
+  for i, pair in stub_input_fns(tc, f) {
+    let (fd, key) = pair
+    let auth = if key == "" { "" } else { sig_feff_auth_key(tc, key) }
+    let m = mark(i, fd, key, auth)
+    sb.write_string(if key != "" && fd.type_bounds.length() == 0 && fn_ret_may_pass(fd) { "\n+" } else { "\n" })
+    if fd.body.length() > BORROW_OI_MAX_SUMMARY_NODES { sb.write_char('!') }
+    if m.seen { sb.write_string(direct(auth)) }
+    if m.read { sb.write_string("\n"); sb.write_string(facts(fd)) }
+    if m.pure != PUR_UNSEEN { sb.write_char(' '); sb.write_string(purity(key).to_string()) }
+  }
+  sb.to_string()
+}
+
+///|
+fn stub_marks_text(marks : Array[StubMark]) -> String {
+  let sb = StringBuilder()
+  for m in marks {
+    sb.write_char(((if m.seen { 1 } else { 0 }) + (if m.read { 2 } else { 0 }) +
+      (if m.pure == PUR_UNSEEN { 0 } else if (m.pure & PUR_P) == 0 { 4 } else if (m.pure & PUR_R) == 0 { 8 } else { 12 }) + 65).unsafe_to_char())
+    if m.pure != PUR_UNSEEN && (m.pure & PUR_P) != 0 { sb.write_char(((m.pure >> PUR_HEIGHT) + 48).unsafe_to_char()) }
+  }
+  sb.to_string()
+}
+
+///|
+fn stub_marks_read(text : String) -> Array[StubMark] {
+  let out : Array[StubMark] = []
+  let mut i = 0
+  while i < text.length() {
+    let c = text.code_unit_at(i) - 65
+    i = i + 1
+    let mut pure = if c < 4 { PUR_UNSEEN } else { 0 }
+    if c >= 8 {
+      if i >= text.length() { return [] }
+      pure = PUR_P | (if c >= 12 { PUR_R } else { 0 }) | ((text.code_unit_at(i) - 48) << PUR_HEIGHT)
+      i = i + 1
+    }
+    out.push(StubMark::{ seen: (c & 1) != 0, read: (c & 2) != 0, pure })
+  }
+  out
+}
+
+///|
+/// A row for each file, once the stub is made, then one for the package. Empty when
+/// it rests on something they do not name.
+pub fn stub_input_rows(pkg : Package, tc : TypeChecker) -> Array[String] {
+  let si = match tc.stub_inputs { Some(si) if !si.stale => si; _ => return [] }
+  let out : Array[String] = []
+  let purity = fn(k : String) -> Int {
+    match tc.pure_memo.get(k) { Some(v) => v & (-1 << PUR_HEIGHT | PUR_P | PUR_R); None => PUR_UNSEEN }
+  }
+  let mut seen = 0
+  let mut pure = 0
+  for f in pkg.files {
+    let marks : Array[StubMark] = []
+    let text = stub_input_text(tc, f, fn(_, fd, key, auth) {
+      let m = StubMark::{
+        seen: key != "" && si.direct.contains(auth), read: si.facts.contains(span_idx_intern_base(tc.span_idx, fd.span)),
+        pure: if key == "" { PUR_UNSEEN } else { purity(key) },
+      }
+      if m.seen { seen = seen + 1 }
+      if m.pure != PUR_UNSEEN { pure = pure + 1 }
+      marks.push(m)
+      m
+    }, fn(k) { si.direct.get(k).unwrap_or("") }, fn(fd) { si.facts.get(span_idx_intern_base(tc.span_idx, fd.span)).unwrap_or("") }, purity)
+    out.push((si.hash)(text) + " " + stub_marks_text(marks))
+  }
+  // A method of an impl was asked by a key of its own, or a name twice.
+  if seen != si.direct.length() || pure != tc.pure_memo.length() { return [] }
+  out.push(si.masks)
+  out
+}
+
+///|
+/// Whether the results in `stub`, made when `rows` were written, are those of the
+/// package now that the files `changed` differ. They are then what the stub of
+/// `cr.tc` takes, unless `stub_inputs_stale` says otherwise afterwards.
+pub fn stub_inputs_hold(cr : CheckedPackage, rows : Array[String], stub : String, changed : Array[Bool], hash : (String) -> String) -> Bool {
+  let tc = cr.tc
+  let n = cr.pkg.files.length()
+  if rows.length() != n + 1 { return false }
+  let marks : Array[Array[StubMark]] = []
+  stub_inputs_begin(tc, hash)
+  for i, f in cr.pkg.files {
+    let cut = rows[i].index_of(" ")
+    if cut < 0 { return false }
+    let ms = stub_marks_read(slice_str(rows[i], cut + 1, rows[i].length()))
+    let fns = stub_input_fns(tc, f)
+    if ms.length() != fns.length() { return false }
+    marks.push(ms)
+    if !changed[i] { for j, pair in fns { if pair.1 != "" { tc.pure_memo.set(pair.1, ms[j].pure) } } }
+  }
+  let g = qbe_new(tc, false, false)
+  let lg = pir_lg_new(tc, false)
+  for i, f in cr.pkg.files {
+    if !changed[i] { continue }
+    let text = stub_input_text(tc, f, fn(j, _, _, _) { marks[i][j] }, fn(key) {
+      let eff : Array[String] = []
+      let cs : Array[String] = []
+      borrow_oi_direct(g, lg, key, false, eff, Map([]), cs)
+      eff.join(",") + " " + cs.join(",")
+    }, fn(fd) { stub_agg_facts(g, lg, fd) }, fn(key) { pur_fn_flags(tc, key, 0) & (-1 << PUR_HEIGHT | PUR_P | PUR_R) })
+    if hash(text) + " " + stub_marks_text(marks[i]) != rows[i] || (match tc.stub_inputs { Some(si) => si.stale; None => true }) { return false }
+  }
+  tc.stub_inputs = Some(StubInputs::{
+    hash, direct: Map([]), read: Map([]), facts: Map([]), reading: false, masks: "", order: [], stale: false,
+    kept: Some(StubKept::{ masks: rows[n], effects: feff_marks_at(".pionstub", stub), pure: pure_marks_at(".pionstub", stub) }),
+  })
+  true
+}
+
+///|
+/// Whether the stub just made of `tc` took results that do not hold.
+pub fn stub_inputs_stale(tc : TypeChecker) -> Bool {
+  match tc.stub_inputs { Some(si) => si.stale; None => false }
+}
+
+///|
+/// The functions `order` of `StubInputs` tells of, by file: all when `all`.
+fn const_order_note(
+  tc : TypeChecker, fns : Array[Array[Array[Int]]], rows : Array[String], seen : Array[Bool], all : Bool,
+) -> Unit {
+  let si = match tc.stub_inputs { Some(si) => si; None => return }
+  si.order = if all { ["?"] } else { [] }
+  if all { return }
+  for file in fns {
+    let marks = StringBuilder()
+    let text = StringBuilder()
+    for d in file {
+      for i in d {
+        let here = i < seen.length() && seen[i]
+        marks.write_char(if here { '1' } else { '0' })
+        if here { text.write_string(rows[i]) }
+      }
+    }
+    si.order.push((si.hash)(text.to_string()) + " " + marks.to_string())
+  }
+}
+
+///|
+/// The same where the order was found from the rows of every function.
+fn const_order_note_files(tc : TypeChecker, pkg : Package) -> Unit {
+  let si = match tc.stub_inputs { Some(si) => si; None => return }
+  si.order = []
+  for f in pkg.files { si.order.push((si.hash)(emit_file_sig_entries_resolved(f, tc.resolved_method_calls)) + " *") }
+}
+
+///|
+/// A row for each file once the order of initialization is known, or none in a package
+/// without constants. Others never hold.
+pub fn const_order_rows(tc : TypeChecker) -> Array[String] {
+  match tc.stub_inputs { Some(si) => si.order; None => [] }
+}
+
+///|
+/// Gives `tc` the rows another process found.
+pub fn const_order_rows_put(tc : TypeChecker, rows : Array[String]) -> Unit {
+  if tc.stub_inputs is Some(si) { si.order = rows }
+}
+
+///|
+/// Whether the order found when `rows` were written is that of the package now that
+/// the files `changed` differ, in bodies of functions alone.
+pub fn const_order_holds(cr : CheckedPackage, rows : Array[String], changed : Array[Bool], hash : (String) -> String) -> Bool {
+  if rows.length() == 0 { return true }
+  if rows.length() != cr.pkg.files.length() { return false }
+  let resolved = cr.tc.resolved_method_calls
+  let scratch = sig_fn_dep_scratch_new(resolved, true)
+  for fi, f in cr.pkg.files {
+    if !changed[fi] { continue }
+    if rows[fi].contains("*") {
+      if hash(emit_file_sig_entries_resolved(f, resolved)) + " *" != rows[fi] { return false }
+      continue
+    }
+    let marks = slice_str(rows[fi], rows[fi].index_of(" ") + 1, rows[fi].length())
+    let text = StringBuilder()
+    let mut n = 0
+    let put = fn(key : String, fd : FnDecl) -> Unit {
+      if n < marks.length() && marks.code_unit_at(n) == 49 { sig_emit_fn_dep_line(text, key, fd, resolved, true, scratch) }
+      n = n + 1
+    }
+    for d in f.decls {
+      match d {
+        DFn(fd) => put(if fd.receiver_type != "" { fd.receiver_type + "::" + fd.name } else { fd.name }, fd)
+        DImpl(id) => { for md in id.methods { put(id.target_type + "::" + md.name, md) } }
+        _ => ()
+      }
+    }
+    if n != marks.length() || hash(text.to_string()) + " " + marks != rows[fi] { return false }
+  }
+  true
+}

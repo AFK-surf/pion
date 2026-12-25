@@ -48,9 +48,6 @@ let BORROW_OI_MAX_SUMMARY_DEPTH : Int = 64
 let BORROW_OI_MAX_TARJAN_NODES : Int = 256
 
 ///|
-let BORROW_OI_MAX_STUB_TARJAN_WORK : Int = 4096
-
-///|
 pub fn borrow_oi_set_enabled(v : Bool) -> Unit {
   BORROW_OI_ENABLED.store(if v { 1 } else { 0 })
 }
@@ -1213,11 +1210,8 @@ fn borrow_oi_lower(g : QbeGen, lg : LG, key : String, allow_xpkg : Bool, eff : A
         borrow_oi_set_top(eff)
         return None
       }
-      if cfd.body.length() <= PIR_LOWER_CACHE_MAX_AST_STMTS || lg.asks is Some(_) {
-        pir_lower_fn_cached(lg, ctc, cfd, cfi, key)
-      } else {
-        pir_lower_fn(lg, ctc, cfd, cfi)
-      }
+      // A long body too: the emission of the package takes it from there.
+      pir_lower_fn_cached(lg, ctc, cfd, cfi, key)
     }
     None => None
   }
@@ -1231,8 +1225,6 @@ struct BorrowOiTarjan {
   on : Map[String, Bool]
   eff : Map[String, Array[String]]
   next : Array[Int]
-  work : Array[Int]
-  truncated : Array[Bool]
 }
 
 ///|
@@ -1241,23 +1233,17 @@ fn borrow_oi_own_rel_key(key : String, allow_xpkg : Bool) -> String {
 }
 
 ///|
-fn borrow_oi_tj(g : QbeGen, lg : LG, key : String, st : BorrowOiTarjan, tj_depth : Int, allow_xpkg : Bool) -> Unit {
-  let n = st.next[0]
-  st.next[0] = n + 1
-  st.idx.set(key, n)
-  st.low.set(key, n)
-  st.stack.push(key)
-  st.on.set(key, true)
-  let eff : Array[String] = []
-  let eff_seen : Map[String, Bool] = Map([])
-  let cs : Array[String] = []
-  let cseen : Map[String, Bool] = Map([])
+/// What the body of `key` does itself, and the functions it calls. That follows from
+/// the body and the declarations alone, unless `allow_xpkg`.
+fn borrow_oi_direct(
+  g : QbeGen, lg : LG, key : String, allow_xpkg : Bool, eff : Array[String], eff_seen : Map[String, Bool], cs : Array[String],
+) -> Unit {
   match borrow_oi_lower(g, lg, key, allow_xpkg, eff) {
-    None if borrow_oi_is_top(eff) => st.work[0] = st.work[0] - 1
+    None if borrow_oi_is_top(eff) => ()
     Some(lfn) => {
       let ctx = BorrowOiScanCtx::{
         callees: Some(cs),
-        callee_seen: Some(cseen),
+        callee_seen: Some(Map([])),
         eff_seen,
         budget: [BORROW_OI_MAX_SUMMARY_NODES],
         fresh_arrs: borrow_oi_fresh_local_arrs(lfn),
@@ -1265,10 +1251,6 @@ fn borrow_oi_tj(g : QbeGen, lg : LG, key : String, st : BorrowOiTarjan, tj_depth
         local_clos: borrow_oi_local_clos(lfn),
       }
       borrow_oi_block_eff(g, lg, lfn.body, eff, ctx, 0)
-      if !allow_xpkg {
-        let used = BORROW_OI_MAX_SUMMARY_NODES - ctx.budget[0]
-        st.work[0] = st.work[0] - (if used > 0 { used } else { 1 })
-      }
     }
     None =>
       match pir_lookup_citem_fn(g, lg, key) {
@@ -1288,6 +1270,21 @@ fn borrow_oi_tj(g : QbeGen, lg : LG, key : String, st : BorrowOiTarjan, tj_depth
         None => borrow_oi_set_top(eff)
       }
   }
+}
+
+///|
+fn borrow_oi_tj(g : QbeGen, lg : LG, key : String, st : BorrowOiTarjan, tj_depth : Int, allow_xpkg : Bool) -> Unit {
+  let n = st.next[0]
+  st.next[0] = n + 1
+  st.idx.set(key, n)
+  st.low.set(key, n)
+  st.stack.push(key)
+  st.on.set(key, true)
+  let eff : Array[String] = []
+  let eff_seen : Map[String, Bool] = Map([])
+  let cs : Array[String] = []
+  borrow_oi_direct(g, lg, key, allow_xpkg, eff, eff_seen, cs)
+  if !allow_xpkg && g.tc.stub_inputs is Some(si) { si.direct.set(key, eff.join(",") + " " + cs.join(",")) }
   st.eff.set(key, eff)
   for c in cs {
     if borrow_oi_is_top(eff) {
@@ -1303,19 +1300,11 @@ fn borrow_oi_tj(g : QbeGen, lg : LG, key : String, st : BorrowOiTarjan, tj_depth
       None =>
       if !st.idx.contains(c) {
         if tj_depth >= BORROW_OI_MAX_SUMMARY_DEPTH ||
-          st.next[0] >= BORROW_OI_MAX_TARJAN_NODES ||
-          (!allow_xpkg && st.work[0] <= 0) {
-          if !allow_xpkg && st.work[0] <= 0 {
-            st.truncated[0] = true
-          }
+          st.next[0] >= BORROW_OI_MAX_TARJAN_NODES {
           borrow_oi_set_top(eff)
           break
         }
         borrow_oi_tj(g, lg, c, st, tj_depth + 1, allow_xpkg)
-        if st.truncated[0] {
-          borrow_oi_set_top(eff)
-          break
-        }
         match g.own_rel.get(c_ckey) {
           Some(r) => borrow_oi_union_seen(eff, eff_seen, r)
           None => {
@@ -1347,10 +1336,8 @@ fn borrow_oi_tj(g : QbeGen, lg : LG, key : String, st : BorrowOiTarjan, tj_depth
       }
     }
     let h = borrow_oi_heap_only(all)
-    if !st.truncated[0] {
-      for m in members {
-        g.own_rel.set(borrow_oi_own_rel_key(m, allow_xpkg), h)
-      }
+    for m in members {
+      g.own_rel.set(borrow_oi_own_rel_key(m, allow_xpkg), h)
     }
   }
 }
@@ -1424,7 +1411,7 @@ fn borrow_oi_rel_ex(g : QbeGen, lg : LG, key : String, allow_xpkg : Bool) -> Arr
       }
     None => ()
   }
-  let st = BorrowOiTarjan::{ idx: Map([]), low: Map([]), stack: [], on: Map([]), eff: Map([]), next: [0], work: [BORROW_OI_MAX_STUB_TARJAN_WORK], truncated: [false] }
+  let st = BorrowOiTarjan::{ idx: Map([]), low: Map([]), stack: [], on: Map([]), eff: Map([]), next: [0] }
   borrow_oi_tj(g, lg, key, st, 0, allow_xpkg)
   g.own_rel.get(ckey).unwrap_or([BORROW_OI_TOP])
 }

@@ -958,7 +958,8 @@ fn drv_ws_heaviest_first(weights : Array[Int]) -> Array[Int] {
 /// the units of a wave requested, which the next ones need. Up to `concurrency`
 /// processes, this one included, take a wave's units from a pipe, heaviest first,
 /// so none is left waiting for another's long share. They go on after an error:
-/// the lowest failing unit is reported whoever emits it.
+/// the lowest failing unit is reported whoever emits it, except that a record that
+/// does not hold (`PKG_RECHECK`) goes before what a unit made from it says.
 fn drv_ws_run_slices(
   world : World, waves : Array[Array[Int]], concurrency : Int, cache : String, stage : String,
   result_prefix : String, parent : Int64, tasks : Int64, events : Int64,
@@ -983,7 +984,7 @@ fn drv_ws_run_slices(
   }
   let accept = fn(si : Int, part : Result[(DrvUnitChunks, Bool), String]) -> Unit {
     match part {
-      Err(e) => if err == "" { err = e }
+      Err(e) => if err == "" || e == PKG_RECHECK { err = e }
       Ok((st, used_simd)) => {
         if used_simd { any_ext_simd = true }
         if err == "" {
@@ -1117,9 +1118,10 @@ fn drv_ws_emit_package(
   tasks~ : Int64 = -1L, events~ : Int64 = -1L,
   pkg_idx~ : Int = -1, pkg_gen~ : Int = 0, slq_prefix~ : String = "",
   syms_alt_path~ : String = "", rec_path~ : String = "", rec_out~ : Array[String] = [], reuse_env~ : String = "",
+  kept~ : PkgKept = pkg_kept_new(),
 ) -> Result[(String, Option[DrvUnitChunks], Bool), String] {
   let groups = if drv_ws_pkg_grouped(is_wasm, split, keep, fp, cr.pkg.files.length()) {
-    Some(qbe_pkg_groups(cr.pkg, cr.tc, release, target, embed, hash=drv_sha256_str))
+    Some(qbe_pkg_groups(cr.pkg, cr.tc, release, target, embed, hash=drv_sha256_str, rest=kept.rest))
   } else {
     None
   }
@@ -1144,7 +1146,8 @@ fn drv_ws_emit_package(
       upstream_monos=upstream_monos,
       init_symbol=if is_entry { init } else { "" }, embed=embed, groups=groups, unit=si,
     )
-    if res.error_json != "" { return Err("DIAG\n" + res.error_json) }
+    if kept.rest is Some(r) && !pkg_rest_ok(r) { return Err(PKG_RECHECK) }
+    if res.error_json != "" { return Err(if kept.rest is Some(_) { PKG_RECHECK } else { "DIAG\n" + res.error_json }) }
     if si < count - 1 {
       if fork_slices {
         if groups is Some(gs) && !drv_write_text_atomic(world, drv_ws_requests_path(prefix, si), qbe_pkg_unit_text(gs, si, res.mono_requests)) {
@@ -1234,7 +1237,7 @@ fn drv_ws_emit_package(
       None => []
     }
     let units = match groups {
-      Some(gs) => Some(pkg_units_new(world, cache, fp, if syms || all { "" } else { reuse_env }, node, cr, gs, embed))
+      Some(gs) => Some(pkg_units_new(world, cache, fp, if syms || all { "" } else { reuse_env }, node, cr, gs, embed, kept.digests))
       None => None
     }
     let taken : Map[Int, Bool] = Map::new()
@@ -1284,10 +1287,11 @@ fn drv_ws_emit_package(
         if slq_prefix == "" { drv_remove_files(world, st.ssas, 0) }
         Err("ERR\nmissing slice syms")
       }
+      Ok(_) if kept.rest is Some(r) && !pkg_rest_ok(r) => Err(PKG_RECHECK)
       Ok((st, used_simd)) => {
         if units is Some(u) {
           if use_up_monos { for sym in qbe_pkg_emitted_monos(u.groups) { monos_out.push(sym) } }
-          pkg_rec_stage(world, rec_path, rec_out, pkg_rec_text(fp, node, u))
+          pkg_rec_stage(world, rec_path, rec_out, pkg_rec_text(fp, node, u, kept))
           pkg_units_trace(world, node.declared_name, taken.length(), count)
         }
         if syms_parts is Some(parts) {
@@ -1657,10 +1661,10 @@ fn drv_run_ws_pkg_worker(world : World, args : Array[String]) -> Int {
     let _ = drv_ws_write_worker_result(world, result_path, "ERR\n" + e)
     return 2
   }
-  let (cr, w_res) = drv_ws_check_node(
-    world, node, k_imports,
-    fn() { drv_embed_env(node.dir, w_root, embed_version, embed_defines, embed_inline) },
-    Some(embed_pre),
+  let kept = pkg_kept_new()
+  let (cr, w_res, stub_res) = drv_ws_check_for_emit(
+    world, node, k_imports, pkg_cwd, fn() { drv_embed_env(node.dir, w_root, embed_version, embed_defines, embed_inline) },
+    embed_pre, "", 0L, [], false, chunk_cache_dir, chunk_fp, reuse_env, kept,
   )
   if cr.diagnostics.length() > 0 {
     let _ = drv_ws_write_worker_result(
@@ -1701,7 +1705,7 @@ fn drv_run_ws_pkg_worker(world : World, args : Array[String]) -> Int {
     }
   }
   let pionsig = emit_pionsig_tc(cr.pkg, cr.tc)
-  let pionstub = match drv_emit_pion_stub(world, cr.pkg, cr.tc, cr.tc.pkg_root, cr.tc.pkg_cwd) {
+  let pionstub = match stub_res {
     Ok(s) => s
     Err(msg) => {
       let _ = drv_ws_write_worker_result(world, result_path, "ERR\n" + msg)
@@ -1722,9 +1726,10 @@ fn drv_run_ws_pkg_worker(world : World, args : Array[String]) -> Int {
     no_main, init_symbol, j2_mask, syms_path.length() > 0, syms_path, no_inline_rc, embed_tbl, pass_m,
     true, keep_ssa, chunk_cache_dir, chunk_fp, chunk_stage_dir, bad_chunks, reach_key.length() > 0, false,
     upstream_monos=upstream, monos_out=monos, use_up_monos=monos_path != "",
-    syms_alt_path=syms_alt_path, rec_path=result_path + ".rec", reuse_env=reuse_env,
+    syms_alt_path=syms_alt_path, rec_path=result_path + ".rec", reuse_env=reuse_env, kept=kept,
   ) {
     Err(e) => {
+      if e == PKG_RECHECK { return 88 }
       let _ = drv_ws_write_worker_result(world, result_path, e)
       return if drv_starts_with(e, "DIAG\n") { 1 } else { 2 }
     }
@@ -2531,79 +2536,6 @@ fn drv_ws_want_post_p3_fork(world : World, nfiles : Int, max_conc : Int) -> Bool
     drv_env_str(world, "PION_STRICT_STUB") != "1" && drv_env_str(world, "PION_SIG_TRACE_DEMAND") != "1"
 }
 
-///| Keep effect inference and its PIR cache in the emitting process. Only
-/// the order and exported mutable-global facts cross a process boundary.
-/// Only unit_build needs tc.mg_unit_hits. Workspace DAG emission never reads it.
-fn drv_ws_post_p3_fork_stub(
-  world : World, cr : CheckedPackage, node : PkgNodeInput, imports : Array[ImportedPkg],
-  dir : String, parent_pid : Int64, close_fds : Array[Int64],
-) -> Result[(String, Array[Diagnostic]), String] {
-  let tc = cr.tc
-  let worker = unsafe { c_cli_getpid() }
-  let base = dir + "/postp3_" + worker.to_string()
-  let paths = [base + "_ci", base + "_mg"]
-  let pids : Array[Int64] = []
-  if parent_pid > 0L { unsafe { c_cli_unwatch_parent() } }
-  for path in paths {
-    let pid = unsafe { c_cli_fork_worker() }
-    if pid == 0L {
-      drv_ws_close_fd_list(close_fds)
-      if (unsafe { c_cli_watch_parent(worker) }) < 0 { unsafe { c_cli_exit_worker(86) } }
-      let sb = StringBuilder()
-      if pids.length() == 0 {
-        let plan = tc_run_const_init_plan(cr.pkg, tc)
-        sb.write_string(if plan.has_cycle { "CYCLE" } else { "OK" })
-        for name in plan.order { sb.write_string("\n" + name) }
-      } else {
-        tc_run_mut_globals(cr.pkg, tc)
-        sb.write_string(if tc.diagnostics.length() > 0 { "DIAG" } else { "OK" })
-        for k in tc.mut_global_exports.keys() {
-          let v = tc.mut_global_exports.get(k).unwrap_or("")
-          sb.write_string("\n" + drv_ws_spec_escape(k) + "\t" + drv_ws_spec_escape(v))
-        }
-      }
-      unsafe { c_cli_exit_worker(if drv_ws_write_worker_result(world, path, sb.to_string()) { 0 } else { 1 }) }
-    }
-    pids.push(pid)
-  }
-  let lost_watch = parent_pid > 0L && unsafe { c_cli_watch_parent(parent_pid) } < 0
-  let pre = emit_pion_stub_pre_mg_tc(cr.pkg, tc, tc.pkg_root, tc.pkg_cwd)
-  // Reap both even on partial fork failure. Commit neither result until both validate.
-  let mut ok = true
-  let order : Array[String] = []
-  let marks : Map[String, String] = Map([])
-  let mut i = 0
-  while i < paths.length() {
-    if pids[i] <= 0L || (unsafe { c_cli_wait_worker(pids[i]) }) != 0 { ok = false }
-    let lines = match fs_read(world, paths[i]) { Ok(t) => drv_split_lines(t); Err(_) => [] }
-    let _ = fs_remove(world, paths[i])
-    if lines.length() == 0 || lines[0] != "OK" { ok = false }
-    let mut j = 1
-    while ok && j < lines.length() {
-      if i == 0 {
-        order.push(lines[j])
-      } else {
-        let kv = drv_ws_split_tab(lines[j])
-        if kv.length() != 2 { ok = false; break }
-        marks.set(drv_ws_spec_unescape(kv[0]), drv_ws_spec_unescape(kv[1]))
-      }
-      j = j + 1
-    }
-    i = i + 1
-  }
-  if lost_watch { return Err("failed to restore parent watch") }
-  if ok {
-    for name in order { tc.const_init_order.push(name) }
-    for k in marks.keys() { tc.mut_global_exports.set(k, marks.get(k).unwrap_or("")) }
-  } else {
-    let ds = tc_finish_post_p3_serial(cr.pkg, tc, node.sources, imports, node.dep_aliases, node.deps)
-    if ds.length() > 0 { return Ok(("", ds)) }
-  }
-  // Match emit_pion_stub_ex_tc on validation failure (strict mode never forks).
-  let stub = match emit_pion_stub_finish_mg_tc(tc, pre, validate=false) { Ok(s) => s; Err(_) => "" }
-  Ok((stub, []))
-}
-
 ///|
 fn drv_ws_check_node(
   world : World, node : PkgNodeInput, imports : Array[ImportedPkg],
@@ -2614,34 +2546,6 @@ fn drv_ws_check_node(
       node.name, node.paths, node.sources, imports, node.dep_aliases, node.deps, true, false,
     )
   })
-}
-
-///| Finish deferred checks before drv_tc merges embed diagnostics.
-fn drv_ws_check_for_emit(
-  world : World, node : PkgNodeInput, imports : Array[ImportedPkg], pkg_cwd : String,
-  pre : EmbedResolved, dir : String, parent_pid : Int64, close_fds : Array[Int64], fork_post : Bool,
-  pre_parsed~ : Option[(Package, Array[Diagnostic])] = None,
-) -> (CheckedPackage, EmbedResolved, Result[String, String]) {
-  let mut stub : Result[String, String] = Ok("")
-  let (cr, res) = drv_tc(world, Some(fn() { drv_embed_env_node(world, node) }), Some(pre), fn() {
-    let checked = check_source_files_with_imports_mapped(
-      node.name, node.paths, node.sources, imports, node.dep_aliases, node.deps, true, false,
-      defer_post_p3=fork_post, pre_parsed=pre_parsed,
-    )
-    if fork_post && checked.diagnostics.length() == 0 {
-      checked.tc.pkg_root = drv_normalize_path(drv_abs_path(world, node.dir))
-      checked.tc.pkg_cwd = pkg_cwd
-      match drv_ws_post_p3_fork_stub(world, checked, node, imports, dir, parent_pid, close_fds) {
-        Err(e) => stub = Err(e)
-        Ok((s, ds)) => {
-          stub = Ok(s)
-          for d in ds { checked.diagnostics.push(d) }
-        }
-      }
-    }
-    checked
-  })
-  (cr, res, stub)
 }
 
 ///|
@@ -2803,10 +2707,11 @@ fn drv_ws_fork_worker_loop(
       continue
     }
     let fork_post = drv_ws_want_post_p3_fork(world, node.paths.length(), slice_conc)
+    let kept = pkg_kept_new()
     let pp = pre_parsed[idx]
     pre_parsed[idx] = None
-    let (cr, c_res, post_stub) = drv_ws_check_for_emit(world, node, k_imports, pkg_cwd,
-      embed_pre, stage_dir, parent_pid, [tasks_rd, events_wr], fork_post, pre_parsed=pp)
+    let (cr, c_res, post_stub) = drv_ws_check_for_emit(world, node, k_imports, pkg_cwd, fn() { drv_embed_env_node(world, node) },
+      embed_pre, stage_dir, parent_pid, [tasks_rd, events_wr], fork_post, cache_dir, chunk_fp, reuse_env, kept, pre_parsed=pp)
     if cr.diagnostics.length() > 0 {
       if !finish_notify("DIAG\n" + check_result_to_json(drv_annotate_split_pkg_diags(nodes, cr.diagnostics))) {
         return 1
@@ -2859,8 +2764,7 @@ fn drv_ws_fork_worker_loop(
       continue
     }
     let pionsig = emit_pionsig_tc(cr.pkg, cr.tc)
-    let stub_result = if fork_post { post_stub } else { drv_emit_pion_stub(world, cr.pkg, cr.tc, cr.tc.pkg_root, cr.tc.pkg_cwd) }
-    let pionstub = match stub_result {
+    let pionstub = match post_stub {
       Ok(s) => s
       Err(msg) => {
         if !finish_notify("ERR\n" + msg) {
@@ -2874,8 +2778,9 @@ fn drv_ws_fork_worker_loop(
     }
     let embed_line = if embed_k1.length() > 0 { "EMBED_K1\t" + embed_k1 + "\n" } else { "" }
     // Stage early stubs outside `cache/sig/<K0>` until emit determines
-    // whether the package belongs under `K0` or `K_ext`/`K_scalar`.
-    if allow_early_stub && !is_entry && has_dependents[idx] {
+    // whether the package belongs under `K0` or `K_ext`/`K_scalar`. A stub that rests
+    // on an earlier check waits for the emission, which may still find it wrong.
+    if allow_early_stub && kept.rest is None && !is_entry && has_dependents[idx] {
       let ssig_path = stage_dir + "/fork_stub_" + task_id + ".pionsig"
       let sstub_path = stage_dir + "/fork_stub_" + task_id + ".pionstub"
       let path = stage_dir + "/fork_stub_" + task_id + ".txt"
@@ -2906,14 +2811,14 @@ fn drv_ws_fork_worker_loop(
       slq_prefix=if ssa_stage_dir != "" && task_gen > 0 && use_split && !is_wasm && !keep_native_ssa {
         stage_dir + "/fork_slq_" + task_id + "_"
       } else { "" },
-      syms_alt_path=syms_alt_path, rec_path=res_path + ".rec", reuse_env=reuse_env,
+      syms_alt_path=syms_alt_path, rec_path=res_path + ".rec", reuse_env=reuse_env, kept=kept,
     )
     cr.tc.stub_pir_fn_cache = Map([])
     cr.tc.stub_def_clo_sites = Map([])
     cr.tc.stub_enum_by_global = Map([])
     let (final_ssa, slices, used_ext_simd) = match emitted {
       Err(e) => {
-        if !finish_notify(e) { return 1 }
+        if !finish_notify(if e == PKG_RECHECK { "RETRY88\n" } else { e }) { return 1 }
         continue
       }
       Ok(triple) => triple
@@ -2980,7 +2885,7 @@ fn drv_ws_fork_worker_loop(
       drv_ws_test_barrier(world, "PION_TEST_SLICE_QBE_BARRIER", task_id)
     }
     // Cache this package's TypeChecker only after emit & CAS staging succeed.
-    loaded_imported[idx] = Some(ImportedPkg::{ name: node.name, tc: cr.tc })
+    loaded_imported[idx] = if kept.rest is None { Some(ImportedPkg::{ name: node.name, tc: cr.tc }) } else { None }
     if !finish_notify(ok_payload) {
       return 1
     }
@@ -3605,8 +3510,11 @@ fn drv_ws_run_dag_ex(
     (upstream_sigs, target_key)
   }
 
+  // Packages whose record did not hold: checked whole.
+  let pkg_recheck : Map[Int, Bool] = Map([])
   // `reuse_env` of `drv_ws_emit_package`: what decides its units besides itself.
   let pkg_reuse_env = fn(idx : Int) -> String {
+    if pkg_recheck.contains(idx) { return "" }
     let node = nodes[topo_order[idx]]
     if !drv_ws_pkg_grouped(is_wasm, allow_split, keep_native_ssa, chunk_fp, node.paths.length()) { return "" }
     let (upstream_sigs, target_key) = pkg_env(idx)
@@ -4333,6 +4241,8 @@ fn drv_ws_run_dag_ex(
     let k_imports = match ensure_pkg_imports(idx) { Ok(v) => v; Err(e) => { mark_pkg_failed(idx, e); return } }
     if drv_ws_ensure_node_sources(world, node) is Err(e) { mark_pkg_failed(idx, e); return }
     let fork_post = drv_ws_want_post_p3_fork(world, node.paths.length(), max_workers)
+    let kept = pkg_kept_new()
+    let reuse = pkg_reuse_env(idx)
     let close_fds : Array[Int64] = []
     if fork_post {
       for fd in fork_tasks_wrs { close_fds.push(fd) }
@@ -4343,8 +4253,8 @@ fn drv_ws_run_dag_ex(
       for fd in pkg_sf_locks { if fd >= 0L { close_fds.push(fd) } }
       drv_ws_close_pin_locks(pin, close_fds)
     }
-    let (cr, c_res, post_stub) = drv_ws_check_for_emit(world, node, k_imports, pkg_cwd,
-      pkg_embed[idx], if stage_dir == "" { cache_dir + "/ssa" } else { stage_dir }, 0L, close_fds, fork_post)
+    let (cr, c_res, post_stub) = drv_ws_check_for_emit(world, node, k_imports, pkg_cwd, fn() { drv_embed_env_node(world, node) },
+      pkg_embed[idx], if stage_dir == "" { cache_dir + "/ssa" } else { stage_dir }, 0L, close_fds, fork_post, cache_dir, chunk_fp, reuse, kept)
     if cr.diagnostics.length() > 0 {
       mark_pkg_failed(idx, check_result_to_json(drv_annotate_split_pkg_diags(nodes, cr.diagnostics)))
       return
@@ -4377,8 +4287,7 @@ fn drv_ws_run_dag_ex(
     }
     let pionsig = emit_pionsig_tc(cr.pkg, cr.tc)
     sig_hashes.set(node.name, drv_effective_sig_hash(pionsig, node, sig_hashes))
-    let stub_result = if fork_post { post_stub } else { drv_emit_pion_stub(world, cr.pkg, cr.tc, cr.tc.pkg_root, cr.tc.pkg_cwd) }
-    let pionstub = match stub_result {
+    let pionstub = match post_stub {
       Ok(s) => s
       Err(msg) => {
         mark_pkg_failed(idx, msg)
@@ -4386,7 +4295,8 @@ fn drv_ws_run_dag_ex(
       }
     }
     stub_hashes.set(node.name, drv_stub_hash(pionstub, node, !emit_syms))
-    loaded_imported[idx] = Some(ImportedPkg::{ name: node.name, tc: cr.tc })
+    // Importers of a package with files left unchecked load its stub.
+    loaded_imported[idx] = if kept.rest is None { Some(ImportedPkg::{ name: node.name, tc: cr.tc }) } else { None }
     let pass_m = drv_ws_slice_metrics(want_scale)
     let upstream = match drv_monos_load_paths(world, drv_monos_elig_paths(elig_ancs[idx], monos_paths), mono_cache) {
       Ok(m) => m
@@ -4407,7 +4317,7 @@ fn drv_ws_run_dag_ex(
         pkg_embed[idx].table, m, allow_split, keep_native_ssa, cache_dir, chunk_fp, ssa_stage_dir,
         dag_bad_chunks, want_reach, all,
         upstream_monos=upstream, monos_out=monos, use_up_monos=use_up_monos,
-        syms_alt_path=syms_alt_path, rec_out=pkg_recs[idx], reuse_env=pkg_reuse_env(idx),
+        syms_alt_path=syms_alt_path, rec_out=pkg_recs[idx], reuse_env=reuse, kept=kept,
       )
     }
     let emitted = emit_pkg(pin.lock_handle < 0L, pass_m)
@@ -4415,6 +4325,12 @@ fn drv_ws_run_dag_ex(
     cr.tc.stub_def_clo_sites = Map([])
     cr.tc.stub_enum_by_global = Map([])
     let (final_ssa, slices, used_ext_simd) = match emitted {
+      Err(e) if e == PKG_RECHECK => {
+        // Built again next, under the lock it holds.
+        pkg_recheck.set(idx, true)
+        drv_ws_insert_sorted(ready_miss, idx)
+        return
+      }
       Err(e) => {
         release_pkg_sf_lock(idx)
         if idx < min_fail_idx { min_fail_idx = idx }
@@ -4685,6 +4601,14 @@ fn drv_ws_run_dag_ex(
       if idx < min_fail_idx {
         drv_ws_insert_sorted(ready_miss, idx)
       }
+      return
+    }
+    if rc == 88 {
+      // Only this package's record is at fault: the workers go on, and one of them
+      // builds it again as from an empty cache, under the same single-flight lock.
+      invalidate_pkg_early(idx)
+      pkg_recheck.set(idx, true)
+      if idx < min_fail_idx { drv_ws_insert_sorted(ready_miss, idx) }
       return
     }
     if rc == 86 {
@@ -5528,6 +5452,8 @@ fn drv_ws_run_dag_ex(
           87
         } else if drv_starts_with(t, "RETRY86\n") {
           86
+        } else if drv_starts_with(t, "RETRY88\n") {
+          88
         } else {
           255
         }
@@ -6113,6 +6039,7 @@ fn drv_ws_run_dag_ex(
         }
       }
     }
+    emit_scale_metrics()
     cleanup_failed_dag()
     return Err(fail_diag[min_fail_idx])
   }

@@ -6,7 +6,7 @@
 ///| build only has more to do.
 
 ///|
-let PKG_REC_MAGIC : String = "asks v2\n"
+let PKG_REC_MAGIC : String = "asks v3\n"
 
 ///|
 /// The units of one package in this build, and those of an earlier one.
@@ -30,17 +30,18 @@ struct PkgUnits {
 /// unit is taken from an earlier build, nor by a later one from this.
 fn pkg_units_new(
   world : World, cache : String, fp : String, env : String, node : PkgNodeInput, cr : CheckedPackage,
-  groups : QbePkgGroups, embed : EmbedTable,
+  groups : QbePkgGroups, embed : EmbedTable, digests : Option[PkgDigests],
 ) -> PkgUnits {
   let names = drv_cas_rel_paths(node)
   let sources : Array[String] = []
   let mut known = env != "" && node.sources.length() == cr.pkg.files.length()
   for i, f in cr.pkg.files {
     let given = i < node.sources.length() && node.paths[i] == f.path
-    sources.push(if given { drv_sha256_str(node.sources[i]) } else { "" })
+    sources.push(if given { node.sources[i] } else { "" })
     if !given { known = false }
   }
-  let keys = qbe_pkg_unit_keys(cr.pkg, cr.tc, env, names, sources, embed, hash=drv_sha256_str)
+  let of = match digests { Some(d) => d; None => qbe_pkg_digests(names, cr.pkg.files, sources, drv_sha256_str) }
+  let keys = qbe_pkg_unit_keys(cr.pkg, cr.tc, env, of, embed, hash=drv_sha256_str)
   let count = qbe_pkg_unit_count(groups)
   let none = PkgUnits::{
     groups, keys, names, made: Array::make(count, ""), old: [], old_ids: [], old_sent: [], asks: qbe_pkg_old_asks([], [], false),
@@ -140,12 +141,18 @@ fn pkg_units_trace(world : World, pkg_name : String, taken : Int, count : Int) -
 /// question any unit asked (first asked, first written), then for each unit the
 /// numbers of its questions and the instances it requested. The same for every
 /// `--jobs`.
-fn pkg_rec_text(compiler_fp : String, node : PkgNodeInput, u : PkgUnits) -> String {
+fn pkg_rec_text(compiler_fp : String, node : PkgNodeInput, u : PkgUnits, kept : PkgKept) -> String {
   let sb = StringBuilder()
   sb.write_string(unit_recs_key(compiler_fp, node.name, node.paths) + "\n" + PKG_REC_MAGIC)
   for line in u.made { sb.write_string("K" + line + "\n") }
   sb.write_string("C" + u.keys.consts + "\n")
   for i, hash in u.keys.sources { sb.write_string("F" + hash + " " + u.names[i] + "\n") }
+  if kept.lines.length() > 0 {
+    let mut count = kept.lines.length()
+    for rows in kept.edges { count = count + rows.length() }
+    for l in kept.lines { sb.write_string(l); sb.write_char('\n') }
+    sb.write_string("N" + count.to_string() + "\n")
+  }
   let ids : Map[String, Int] = Map::new()
   let units = StringBuilder()
   for unit in 0..<u.made.length() {
@@ -167,6 +174,7 @@ fn pkg_rec_text(compiler_fp : String, node : PkgNodeInput, u : PkgUnits) -> Stri
     for line in u.groups.sent.get(unit).unwrap_or([]) { units.write_string("R" + line + "\n") }
   }
   sb.write_builder(units)
+  if kept.lines.length() > 0 { for i, rows in kept.edges { for l in rows { sb.write_string("E" + i.to_string() + " "); sb.write_string(l); sb.write_char('\n') } } }
   sb.to_string()
 }
 
