@@ -59,10 +59,13 @@ MAX_PIONC_BYTES = 10 * 1024 * 1024
 LOW_PIONC_HEADROOM_WARN = 1024 * 1024  # Non-fatal [WARN] when a compiler binary has headroom < 1 MiB
 # Match within one directory so splits stay charged to their family.
 HOTSPOT_LIMITS = {
+    "cli/libsystem_stub.pion": 350,
     "cli/native_link*.pion": 9654,
     "cli/ws_dag*.pion": 8210,
     "cli/ws_load*.pion": 10950,
+    "core/agg_fresh*.pion": 920,
     "core/borrow*.pion": 4750,
+    "core/fn_facts*.pion": 820,
     "core/sig_p2.pion": 9750,
     "core/sig_p3.pion": 8640,
     "core/sig*.pion": 26950,
@@ -1604,7 +1607,10 @@ def run_self_test() -> int:
         # Exercise both split files and test exclusions at the family limits.
         os.makedirs(os.path.join(tmp, "compiler", "src", "cli"), exist_ok=True)
         for pattern, files in (
+            ("cli/libsystem_stub.pion", {"cli/libsystem_stub.pion": 350}),
             ("cli/ws_dag*.pion", {"cli/ws_dag.pion": 8000, "cli/ws_dag_p2.pion": 210, "cli/ws_dag_test.pion": 1}),
+            ("core/agg_fresh*.pion", {"core/agg_fresh.pion": 800, "core/agg_fresh_p2.pion": 120, "core/agg_fresh_test.pion": 1}),
+            ("core/fn_facts*.pion", {"core/fn_facts.pion": 700, "core/fn_facts_p2.pion": 120, "core/fn_facts_test.pion": 1}),
             ("core/sig_p2.pion", {"core/sig_p2.pion": 9750}),
             ("core/sig_p3.pion", {"core/sig_p3.pion": 8640}),
             ("core/sig*.pion", {"core/sig.pion": 8000, "core/sig_p2.pion": 9500, "core/sig_p3.pion": 8400,
@@ -1962,7 +1968,7 @@ def run_self_test() -> int:
         for e in seam_errs:
             print("FAIL self-test: " + e, file=sys.stderr)
         return 1
-    print("[PASS] check-invariants.sh --self-test (clean + 5 indexed tables + ss names: 3 violations + 10 hotspot LOC boundaries + 4 pionc size boundaries + 13 violation gates + borrow cert bridge: 13 violations, 2 accepted forms + cli seams: 14 violations, 7 accepted forms + cas class: 12 violations + tmp names: 5 violations + pionc build: 4 violations + size rows: 7 violations + trap exec: 5 violations + sh func env leak: 22 violations + rc stubs: 7 violations + rc stubs x64: 12 violations)")
+    print("[PASS] check-invariants.sh --self-test (clean + 5 indexed tables + ss names: 3 violations + 13 hotspot LOC boundaries + 4 pionc size boundaries + 13 violation gates + borrow cert bridge: 13 violations, 2 accepted forms + cli seams: 14 violations, 7 accepted forms + cas class: 12 violations + tmp names: 5 violations + pionc build: 4 violations + size rows: 7 violations + trap exec: 5 violations + sh func env leak: 22 violations + rc stubs: 7 violations + rc stubs x64: 12 violations)")
     return 0
 
 

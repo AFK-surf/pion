@@ -62,7 +62,7 @@ run_case() {
         # Keep libc calls as calls. GenMC 0.17 cannot promote some of the
         # intrinsics emitted for the runtime's opaque allocations.
         mkdir "$WORK/$name"
-        (cd "$WORK/$name" && run_timeout 45 "$GENMC" --rc11 --disable-estimation --check-liveness ${genmc_opts:-} -- "$@" \
+        (cd "$WORK/$name" && run_timeout 90 "$GENMC" --rc11 --disable-estimation --check-liveness ${genmc_opts:-} -- "$@" \
             -fno-builtin -D__GENMC__ "$file") > "$log" 2>&1 || status=$?
     else
         "${CC:-cc}" "$@" -DPION_MC_STRESS -O1 -g -fsanitize=thread \
@@ -148,21 +148,67 @@ check_slab() {
     run_case mutant-6 mc_slab 6 "$@"
 }
 
-# Run independent suites concurrently and collect every status before
-# cleaning their files. Each GenMC case writes its IR to a private directory.
-check_enter_mt > "$WORK/enter-suite" 2>&1 & enter_pid=$!
-check_rc > "$WORK/rc-suite" 2>&1 & rc_pid=$!
-check_mutex > "$WORK/mutex-suite" 2>&1 & mutex_pid=$!
-check_channel > "$WORK/channel-suite" 2>&1 & channel_pid=$!
-check_drain > "$WORK/drain-suite" 2>&1 & drain_pid=$!
-check_slab > "$WORK/slab-suite" 2>&1 & slab_pid=$!
+# Run independent suites with bounded concurrency (at most 3, capped by CPU
+# count) so concurrent GenMC/LLVM invocations do not thrash small runners.
+# Collect every status before cleaning their files. Each GenMC case writes its
+# IR to a private directory.
+cpu_count() {
+    if command -v nproc >/dev/null 2>&1; then
+        nproc
+    elif command -v getconf >/dev/null 2>&1; then
+        getconf _NPROCESSORS_ONLN
+    elif command -v sysctl >/dev/null 2>&1; then
+        sysctl -n hw.ncpu
+    else
+        echo 2
+    fi
+}
+
+max_jobs=$(cpu_count 2>/dev/null || echo 2)
+case "$max_jobs" in
+    ''|*[!0-9]*) max_jobs=2 ;;
+esac
+[ "$max_jobs" -ge 1 ] || max_jobs=1
+[ "$max_jobs" -le 3 ] || max_jobs=3
+
+# Start heavier suites first for balanced makespan; print in fixed order below.
+suites="enter channel rc slab mutex drain"
+active_list=""
 failed=0
-wait "$enter_pid" || failed=1
-wait "$rc_pid" || failed=1
-wait "$mutex_pid" || failed=1
-wait "$channel_pid" || failed=1
-wait "$drain_pid" || failed=1
-wait "$slab_pid" || failed=1
+for suite in $suites; do
+    while :; do
+        next_active=""
+        active=0
+        for entry in $active_list; do
+            s=${entry%%:*}
+            p=${entry#*:}
+            if [ -f "$WORK/$s.done" ] || ! kill -0 "$p" 2>/dev/null; then
+                wait "$p" || failed=1
+            else
+                next_active="$next_active $entry"
+                active=$((active + 1))
+            fi
+        done
+        active_list=$next_active
+        [ "$active" -lt "$max_jobs" ] && break
+        sleep 0.1 2>/dev/null || sleep 1
+    done
+    (
+        trap 'touch "$WORK/'"$suite"'.done" 2>/dev/null || :' EXIT
+        case "$suite" in
+            enter)   check_enter_mt ;;
+            rc)      check_rc ;;
+            mutex)   check_mutex ;;
+            channel) check_channel ;;
+            drain)   check_drain ;;
+            slab)    check_slab ;;
+        esac
+    ) > "$WORK/$suite-suite" 2>&1 &
+    active_list="$active_list $suite:$!"
+done
+for entry in $active_list; do
+    wait "${entry#*:}" || failed=1
+done
 cat "$WORK/enter-suite" "$WORK/rc-suite" "$WORK/mutex-suite" "$WORK/channel-suite" "$WORK/drain-suite" "$WORK/slab-suite"
 [ "$failed" -eq 0 ] || exit 1
 
