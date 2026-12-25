@@ -1205,6 +1205,17 @@ fail:
   return NULL;
 }
 
+/* Windows can spuriously return WSAENOBUFS once when an ephemeral port
+ * allocation wraps past an occupied port (e.g. 65534); retry once with no
+ * wait so genuine exhaustion still surfaces WSAENOBUFS. */
+static int win_connect_once(SOCKET s, const struct sockaddr *addr, int len) {
+  int rc = connect(s, addr, len);
+  if (rc != 0 && WSAGetLastError() == WSAENOBUFS) {
+    rc = connect(s, addr, len);
+  }
+  return rc;
+}
+
 void *pion_tls_connect_ex(
     const char *host,
     int32_t port,
@@ -1252,7 +1263,7 @@ void *pion_tls_connect_ex(
       continue;
     }
     if (connect_timeout_ms <= 0) {
-      if (connect(s, ai->ai_addr, (int)ai->ai_addrlen) == 0) {
+      if (win_connect_once(s, ai->ai_addr, (int)ai->ai_addrlen) == 0) {
         sock = s;
         break;
       }
@@ -1267,7 +1278,7 @@ void *pion_tls_connect_ex(
       }
       u_long nb = 1;
       ioctlsocket(s, FIONBIO, &nb);
-      int cr = connect(s, ai->ai_addr, (int)ai->ai_addrlen);
+      int cr = win_connect_once(s, ai->ai_addr, (int)ai->ai_addrlen);
       if (cr == 0) {
         nb = 0;
         ioctlsocket(s, FIONBIO, &nb);

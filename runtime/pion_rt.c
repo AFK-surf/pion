@@ -8985,6 +8985,26 @@ static PION_NOINLINE PION_IO_FN void pion_win_set_nodelay(SOCKET s) {
     (void)setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char *)&yes, (int)sizeof(yes));
 }
 
+/* Windows can spuriously return WSAENOBUFS once when an ephemeral port
+ * allocation wraps past an occupied port (e.g. 65534); retry once with no
+ * wait so genuine exhaustion still surfaces WSAENOBUFS. */
+static PION_NOINLINE PION_IO_FN int pion_win_sock_ephem(SOCKET s, const struct sockaddr *addr,
+                                                        int len, int flags) {
+    /* flags: bit 0 = connect (else bind), bit 1 = ephemeral (retry once on WSAENOBUFS) */
+    int retried = 0;
+    for (;;) {
+        int rc = (flags & 1) ? connect(s, addr, len) : bind(s, addr, len);
+        if (rc == 0) return 0;
+        int err = WSAGetLastError();
+        if ((flags & 1) && err == WSAEINTR) continue;
+        if ((flags & 2) && err == WSAENOBUFS && !retried) {
+            retried = 1;
+            continue;
+        }
+        return SOCKET_ERROR;
+    }
+}
+
 static PION_NOINLINE PION_IO_FN int32_t pion_tcp_open_impl(void *host_str, int32_t port, int mode) {
     /* mode: 0 = listen, 1 = listen_reuse, 2 = connect */
     pion_net_init();
@@ -8995,16 +9015,13 @@ static PION_NOINLINE PION_IO_FN int32_t pion_tcp_open_impl(void *host_str, int32
     if (s == INVALID_SOCKET) return -1;
     int ok;
     if (mode == 2) {
-        int rc;
-        do {
-            rc = connect(s, (struct sockaddr *)&addr, (int)sizeof(addr));
-        } while (rc == SOCKET_ERROR && WSAGetLastError() == WSAEINTR);
-        ok = (rc == 0);
+        ok = (pion_win_sock_ephem(s, (struct sockaddr *)&addr, (int)sizeof(addr), 3) == 0);
     } else {
         int yes = 1;
         (void)setsockopt(s, SOL_SOCKET, mode ? SO_REUSEADDR : SO_EXCLUSIVEADDRUSE,
                          (const char *)&yes, (int)sizeof(yes));
-        ok = (bind(s, (struct sockaddr *)&addr, (int)sizeof(addr)) == 0 && listen(s, 1024) == 0);
+        ok = (pion_win_sock_ephem(s, (struct sockaddr *)&addr, (int)sizeof(addr),
+                                  addr.sin_port == 0 ? 2 : 0) == 0 && listen(s, 1024) == 0);
     }
     if (!ok) {
         int werr = WSAGetLastError();
@@ -9283,14 +9300,15 @@ PION_IO_FN int64_t pion_poll_wakeup_open(void *w_ptr) {
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     addr.sin_port = 0;
     int slen = (int)sizeof(addr);
-    if (bind(lfd, (struct sockaddr *)&addr, slen) != 0 ||
+    if (pion_win_sock_ephem(lfd, (struct sockaddr *)&addr, slen, 2) != 0 ||
         listen(lfd, 1) != 0 ||
         getsockname(lfd, (struct sockaddr *)&addr, &slen) != 0) {
         closesocket(lfd);
         return -1;
     }
     SOCKET wfd = pion_win_socket_noinherit(IPPROTO_TCP);
-    if (wfd == INVALID_SOCKET || connect(wfd, (struct sockaddr *)&addr, slen) != 0) {
+    if (wfd == INVALID_SOCKET ||
+        pion_win_sock_ephem(wfd, (struct sockaddr *)&addr, slen, 3) != 0) {
         if (wfd != INVALID_SOCKET) closesocket(wfd);
         closesocket(lfd);
         return -1;
