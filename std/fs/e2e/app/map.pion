@@ -3,11 +3,14 @@
 ///| map_stress.sh pairs Pion with Pion and Pion with C. The range is the second
 ///| 32 KiB of the file, as a wal-index region that starts in the middle of a
 ///| Windows 64 KiB unit:
-///|     0  header, copy 1 (12 words)        48  header, copy 2
-///|    96  payload the header announces (4 words)
+///|     0  header, copy 1 (6 words)         48  header, copy 2
+///|    96  payload the header announces (4 times the low half of its number)
 ///|   128  stop: the reader is done
 ///|   132  ping (u32)   136  pong (u32)   140  ping's u16   142  pong's u16
-///|   144  ping's block (16 bytes)        160  pong's block
+///|   144  ping's block (2 words)         160  pong's block
+///| Words of a header or a block are 64-bit, so that no run wraps them. The
+///| payload may be read while the next one is written, and a copy is atomic by
+///| 4 bytes only: its words are 32-bit and compared modulo 2^32.
 import "fs"
 import "ioerr"
 
@@ -22,6 +25,10 @@ let PAYLOAD : Int = 96
 let STOP : Int = 128
 
 let ROUNDS : Int = 300
+
+/// The first header's number, as in map_peer.c: 2^32 - 25, so that every run
+/// wraps the payload's words within the 50 different headers a reader needs.
+let FIRST : Int64 = 4294967271L
 
 fn open_rw(w : World, path : String) -> fs::File {
   mustf(fs::open(w, path, fs::OpenOptions::{ ..fs::open_options(), write: true, create: true }), "open " + path)
@@ -56,22 +63,22 @@ fn await_peer(w : World, what : String, ready : () -> Bool) -> Unit {
 }
 
 /// Word `i` of a block that belongs to number `n`: no two numbers share one.
-fn block_word(n : Int, i : Int) -> Int {
-  n * 16 + i
+fn block_word(n : Int64, i : Int) -> Int64 {
+  n * 16L + i.to_int64()
 }
 
-fn fill(b : Bytes, n : Int) -> Unit {
+fn fill(b : Bytes, n : Int64) -> Unit {
   let mut i = 0
-  while i * 4 < b.length() {
-    b.write_i32_le(i * 4, block_word(n, i))
+  while i * 8 < b.length() {
+    b.write_i64_le(i * 8, block_word(n, i))
     i = i + 1
   }
 }
 
-fn is_filled(b : Bytes, n : Int) -> Bool {
+fn is_filled(b : Bytes, n : Int64) -> Bool {
   let mut i = 0
-  while i * 4 < b.length() {
-    if b.read_i32_le(i * 4) != block_word(n, i) {
+  while i * 8 < b.length() {
+    if b.read_i64_le(i * 8) != block_word(n, i) {
       return false
     }
     i = i + 1
@@ -93,7 +100,7 @@ fn tool_ping_pong(w : World, path : String, ping : Bool) -> Unit {
     let want = n.reinterpret_as_uint()
     await_peer(w, "ping-pong", fn() { fs::map_load_u32(w, m, 132 + 4 * theirs) == want })
     fs::map_read(w, m, 144 + 16 * theirs, block, 0, 16)
-    check(is_filled(block, n), "block of round " + n.to_string())
+    check(is_filled(block, n.to_int64()), "block of round " + n.to_string())
     check(fs::map_load_u16(w, m, 140 + 2 * theirs) == 65535 - n, "u16 of round " + n.to_string())
     if !ping {
       say(w, m, mine, n, block)
@@ -104,7 +111,7 @@ fn tool_ping_pong(w : World, path : String, ping : Bool) -> Unit {
 }
 
 fn say(w : World, m : fs::SharedMap, who : Int, n : Int, block : Bytes) -> Unit {
-  fill(block, n)
+  fill(block, n.to_int64())
   fs::map_write(w, m, 144 + 16 * who, block, 0, 16)
   fs::map_store_u16(w, m, 140 + 2 * who, 65535 - n)
   fs::map_store_u32(w, m, 132 + 4 * who, n.reinterpret_as_uint())
@@ -131,22 +138,26 @@ fn tool_hdr_write(w : World, path : String) -> Unit {
   let hdr = Bytes::new(HDR)
   let payload = Bytes::new(16)
   let deadline = clock_monotonic_us() + 60000000L
-  let mut n = 1
+  let mut n = FIRST
   while fs::map_load_u32(w, m, STOP) == 0U {
-    fill(payload, n)
+    let mut at = 0
+    while at < 16 {
+      payload.write_u32_le(at, low_half(n))
+      at = at + 4
+    }
     fill(hdr, n)
     fs::map_write(w, m, PAYLOAD, payload, 0, 16)
     hdr_write(w, m, hdr)
-    if n % 4096 == 0 {
+    if n % 4096L == 0L {
       check(clock_monotonic_us() < deadline, "hdr-write: the reader does not finish")
     }
     // Leave the reader a moment without a write.
-    let mut i = 0
-    while i < n % 64 {
+    let mut i = 0L
+    while i < n % 64L {
       let _ = fs::map_load_u32(w, m, STOP)
-      i = i + 1
+      i = i + 1L
     }
-    n = n + 1
+    n = n + 1L
   }
   mustf(fs::unmap(w, m), "unmap")
 }
@@ -163,19 +174,23 @@ fn tool_hdr_read(w : World, path : String) -> Unit {
   let mut accepted = 0
   let mut refused = 0
   let mut distinct = 0
-  let mut last = 0
+  let mut last = 0L
   let mut torn = 0
+  let mut first = ""
   while accepted < 200000 || distinct < 50 {
     if (accepted + refused) % 4096 == 4095 {
       check(clock_monotonic_us() < deadline, "hdr-read: the writer does not write")
     }
     if hdr_read(w, m, h1, h2) {
       accepted = accepted + 1
-      let n = h1.read_i32_le(0) / 16
-      if n > 0 {
+      let n = h1.read_i64_le(0) / 16L
+      if n != 0L {
         fs::memory_barrier()
         fs::map_read(w, m, PAYLOAD, payload, 0, 16)
         if n < last || !is_filled(h1, n) || !payload_since(payload, n) {
+          if torn == 0 {
+            first = "; first torn: n " + n.to_string() + ", last " + last.to_string() + ", h1[0] " + h1.read_i64_le(0).to_string() + ", payload[0] " + payload.read_u32_le(0).to_string()
+          }
           torn = torn + 1
         }
         if n != last {
@@ -189,16 +204,21 @@ fn tool_hdr_read(w : World, path : String) -> Unit {
   }
   fs::map_store_u32(w, m, STOP, 1U)
   mustf(fs::unmap(w, m), "unmap")
-  let seen = accepted.to_string() + " headers accepted (" + distinct.to_string() + " different), " + refused.to_string() + " refused, " + torn.to_string() + " torn"
+  let seen = accepted.to_string() + " headers accepted (" + distinct.to_string() + " different, up to number " + last.to_string() + "), " + refused.to_string() + " refused, " + torn.to_string() + " torn" + first
   io_println(w, seen)
   check(torn == 0, seen)
 }
 
-/// The payload may already be a later one, never an earlier one.
-fn payload_since(b : Bytes, n : Int) -> Bool {
+fn low_half(n : Int64) -> UInt {
+  n.reinterpret_as_uint64().to_uint()
+}
+
+/// The payload may already be a later one, never an earlier one. A run is far
+/// too short for 2^31 headers between the header and its payload.
+fn payload_since(b : Bytes, n : Int64) -> Bool {
   let mut i = 0
   while i < 4 {
-    if b.read_i32_le(i * 4) < block_word(n, i) {
+    if b.read_u32_le(i * 4) - low_half(n) >= 0x80000000U {
       return false
     }
     i = i + 1
