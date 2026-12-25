@@ -1,7 +1,7 @@
 ///|
 /// Checking a package again after some of its files changed, from rows kept by
 /// file: of the others only the declarations, initializers and generic bodies are checked.
-/// The rows of a file are `#embed` if it calls a compile-time builtin, those of
+/// The rows of a file are `#embed` if it calls a compile-time builtin, `body_row`, those of
 /// `mg_file_edges_new`, then those of `collect_pkg_mg_peff_per_file`. They hold for its text and the declarations of
 /// the package and its imports, and are only kept from a check without diagnostics.
 
@@ -16,6 +16,7 @@ pub fn pkg_check_rows(
   for fi in 0..out.length() {
     if fi < checked.length() && !checked[fi] { out[fi] = kept[fi]; continue }
     let rows = if embeds.contains(pkg.files[fi].path) { ["#embed"] } else { [] }
+    if body_row(pkg.files[fi]) is Some(l) { rows.push(l) }
     for l in edges.get(fi).unwrap_or([]) { rows.push(l) }
     for l in out[fi] { rows.push(l) }
     out[fi] = rows
@@ -36,6 +37,18 @@ pub fn pkg_check_files(changed : Array[Bool], kept : Array[Array[String]]) -> Ar
 }
 
 ///|
+/// By file the row to parse it with (`body_skip.pion`), "" where its bodies are needed.
+pub fn pkg_body_rows(changed : Array[Bool], kept : Array[Array[String]]) -> Array[String] {
+  let out : Array[String] = []
+  for fi, all in pkg_check_files(changed, kept) {
+    let mut row = ""
+    if !all { for l in kept[fi] { if starts_with_str(l, BODY_ROW) { row = l } } }
+    out.push(row)
+  }
+  out
+}
+
+///|
 /// Checks `files`, of which only those `changed` differ from the ones `kept` tells of.
 /// No rows when that does not settle it: a diagnostic, which only a check of every
 /// file words and orders right, or an answer that is not there or no longer holds.
@@ -48,7 +61,7 @@ pub fn pkg_check_again(
   let cr = check_parsed_files_with_imports_selective(
     name, files, imported, dep_aliases, dep_targets, true, checked, kept, mg_edges=Some(edges),
   )
-  if cr.diagnostics.length() > 0 || !fn_facts_selective_ok(cr.pkg, cr.tc, checked, kept) {
+  if cr.diagnostics.length() > 0 || !skipped_ok(files) || !fn_facts_selective_ok(cr.pkg, cr.tc, checked, kept) {
     return (cr, None)
   }
   let rows = pkg_check_rows(cr.pkg, cr.tc, checked, kept, edges)
@@ -113,7 +126,7 @@ pub fn pkg_rest_new(cr : CheckedPackage, checked : Array[Bool]) -> PkgRest {
 }
 
 ///|
-pub fn pkg_rest_ok(r : PkgRest) -> Bool { r.ok }
+pub fn pkg_rest_ok(r : PkgRest) -> Bool { r.ok && skipped_ok(r.cr.pkg.files) }
 
 ///|
 /// Whether `d` is not to be checked now. Generic declarations and initializers
@@ -311,4 +324,36 @@ fn mg_node_edges(tc : TypeChecker, file : Option[MgFileEdges], key : String, col
     }
   }
   edges
+}
+
+///|
+/// A row for each file: `StubInputs.bases` of its functions.
+pub fn stub_base_rows(pkg : Package, tc : TypeChecker) -> Array[String] {
+  let si = match tc.stub_inputs { Some(si) => si; None => return [] }
+  let out : Array[String] = []
+  for f in pkg.files {
+    let sb = StringBuilder()
+    for pair in stub_input_fns(tc, f) {
+      sb.write_char(',')
+      if si.bases.get(pair.1) is Some((a, c, on)) {
+        sb.write_string(a.to_string() + " " + c.to_string())
+        for k in on { sb.write_char(' '); sb.write_string(k) }
+      }
+    }
+    out.push(sb.to_string())
+  }
+  out
+}
+
+///|
+fn stub_bases_read(tc : TypeChecker, f : SourceFile, row : String, into : Map[String, (Int64, Int64, Array[String])]) -> Unit {
+  let parts = row.split(",")
+  for i, pair in stub_input_fns(tc, f) {
+    if i + 1 >= parts.length() { return }
+    let on = parts[i + 1].split(" ")
+    if on.length() >= 2 && on[0].to_int64() is Some(a) && on[1].to_int64() is Some(c) {
+      for _ in 0..<2 { let _ = on.remove(0) }
+      into.set(pair.1, (a, c, on))
+    }
+  }
 }

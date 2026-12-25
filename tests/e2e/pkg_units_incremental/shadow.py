@@ -160,6 +160,11 @@ def source(pkg, i, forms, blank):
         # A function on the line on which another ends, or on that of its attribute.
         text = re.sub(r"\n(fn (?:loops|calls|views|gen|cross|some)\{)", r"; \1", text).replace("#verify\n", "#verify ")
     text = re.sub(r"<(\w+)>", lambda m: FORMS[m[1]][forms[m[1]]], text)
+    # A build does not parse the bodies of a file that stayed if they are on several lines
+    # and cannot be inlined: so in every other file, with a loop in half of those.
+    pad = "  let mut pad = 0\n  for q in 0..<3 { pad = pad + q }\n" if i % 4 == 3 else ""
+    if i % 2:
+        text = re.sub(r"(?m)^((?:pub )?fn .*?\) -> [^{\n]*\{) (.*) \}$", lambda m: f"{m[1]}\n{pad}  {m[2]}\n}}", text)
     near = {"i": i, "j": (i + 3) % FILES, "k": (i + 11) % FILES, "l": (i + 17) % FILES}
     return re.sub(r"\{([ijkl])\}", lambda m: str(near[m[1]]), text)
 

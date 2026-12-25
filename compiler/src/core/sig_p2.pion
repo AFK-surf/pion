@@ -403,12 +403,12 @@ fn sig_emit_fn_dep_line(
     pi = pi + 1
   }
   ctx.isolated_struct_locals = sig_collect_isolated_struct_locals(
-    fd.body,
+    body_at(fd),
     param_idx,
     resolved_methods,
     ctx.empty_bool_map,
   )
-  sig_collect_stmts_deps_impl(fd.body, bound, idents, ident_list, calls, call_list, ctx, true)
+  sig_collect_stmts_deps_impl(body_at(fd), bound, idents, ident_list, calls, call_list, ctx, true)
   let mut ei = 0
   while ei < ctx.extra_fdeps.length() {
     sb.write_string(ctx.extra_fdeps[ei])
@@ -1736,6 +1736,7 @@ fn sig_feff_scan_stmt(
     return
   }
   match s {
+    SSkipped(_) => panic(BODY_LEFT_OUT)
     SLet(lname, _, te, init, _) => {
       sig_feff_scan_expr(init, tparams, acc)
       if acc.writes_any && acc.mutates_any_array {
@@ -2399,6 +2400,7 @@ fn sig_feff_noesc_scan_stmt(
 ) -> Int64 {
   if ((masks[0] | masks[1]) & active) == 0L && x.cands.length() == 0 { return active }
   match s {
+    SSkipped(_) => panic(BODY_LEFT_OUT)
     SLet(lname, _, _, init, _) => {
       sig_feff_noesc_shadow(x, [lname], None)
       sig_feff_noesc_scan_expr(init, active, in_clo, names, kinds, masks, x)
@@ -2695,7 +2697,7 @@ fn sig_feff_noesc_masks_x(
     }
     pi = pi + 1
   }
-  let _ = sig_feff_noesc_scan_stmts(fd.body, active, false, names, kinds, masks, x)
+  let _ = sig_feff_noesc_scan_stmts(body_at(fd), active, false, names, kinds, masks, x)
   let used = x.used.keys()
   sig_sort_strs_fast(used)
   (masks[0], masks[1], agg_cand, used)
@@ -2715,6 +2717,7 @@ fn sig_feff_pkg_noesc_masks(
   bt_shadow : Bool,
   blocked : Map[String, Bool],
   export_seen : Map[String, Bool] = Map([]),
+  inputs~ : Option[StubInputs] = None,
 ) -> Map[String, (Int64, Int64)] {
   let keys : Array[String] = []
   let base : Map[String, (Int64, Int64)] = Map([])
@@ -2723,7 +2726,7 @@ fn sig_feff_pkg_noesc_masks(
     if fn_decls.get(k) is Some((fd, _)) {
       // Private methods cannot be free-call candidates. Reachable small
       // methods are summarized on demand by the typed PIR walk below.
-      if fd.receiver_type.length() > 0 && fd.body.length() <= BORROW_OI_MAX_SUMMARY_NODES &&
+      if fd.receiver_type.length() > 0 && body_size(fd) <= BORROW_OI_MAX_SUMMARY_NODES &&
         export_seen.length() > 0 && !export_seen.contains(k) { continue }
       keys.push(k)
       if fd.receiver_type.length() == 0 && fd.type_params.length() == 0 && !blocked.contains(k) {
@@ -2740,14 +2743,20 @@ fn sig_feff_pkg_noesc_masks(
           let (_, cm) = sig_feff_compute_noescape_masks(fd, fd.receiver_type, fd.type_params, true)
           base.set(k, (0L, cm))
         } else {
-          let (am, cm, ac, cused) = sig_feff_noesc_masks_x(fd, fd.receiver_type, [], bt_shadow, Map([]), cands=free_cands)
+          let kept = match inputs { Some(si) => si.from.get(k); None => None }
+          let (am, cm, on) = match kept {
+            Some(b) => b
+            None => {
+              let (am, cm, ac, cused) = sig_feff_noesc_masks_x(fd, fd.receiver_type, [], bt_shadow, Map([]), cands=free_cands)
+              (am, cm, if am != ac { cused } else { [] })
+            }
+          }
+          if inputs is Some(si) { si.bases.set(k, (am, cm, on)) }
           base.set(k, (am, cm))
-          if am != ac {
-            for d in cused {
-              match callers.get(d) {
-                Some(cs) => cs.push(k)
-                None => callers.set(d, [k])
-              }
+          for d in on {
+            match callers.get(d) {
+              Some(cs) => cs.push(k)
+              None => callers.set(d, [k])
             }
           }
         }
@@ -3782,7 +3791,7 @@ fn sig_resolve_xpkg_feff_with_priv(
   }
   let out : Map[String, SigFnEffect] = Map([])
   sig_sort_strs_fast(export_keys)
-  let noesc = if export_keys.length() == 0 { Map([]) } else { sig_feff_pkg_noesc_masks(fn_decls, bt_shadow, imported, export_seen=export_seen) }
+  let noesc = if export_keys.length() == 0 { Map([]) } else { sig_feff_pkg_noesc_masks(fn_decls, bt_shadow, imported, export_seen=export_seen, inputs=match tc_opt { Some(tc) => tc.stub_inputs; None => None }) }
   if tc_opt is Some(tc) && tc.stub_inputs is Some(si) && can_pir {
     let keep = keep_priv_fns.keys()
     sig_sort_strs_fast(keep)
@@ -3802,7 +3811,7 @@ fn sig_resolve_xpkg_feff_with_priv(
     let b = match (fn_decls.get(fkey), tc_opt) {
       (Some((fd, _)), Some(tc)) if can_pir && fd.type_bounds.length() == 0 &&
         tc_pir_checked_fn_contains(tc, fd.span) &&
-        fd.body.length() <= BORROW_OI_MAX_SUMMARY_NODES => {
+        body_size(fd) <= BORROW_OI_MAX_SUMMARY_NODES => {
         let (g, lg) = match qbe_opt {
           Some(pair) => pair
           None => {
@@ -3956,12 +3965,12 @@ fn stub_agg_facts(g : QbeGen, lg : LG, fd : FnDecl) -> String {
     Some(p) => p
     None => {
       // A method of an impl, or a body without a lowering: all of it.
-      stub_write_stmts_loc(sb, stub_loc_disabled(), fd.body)
+      stub_write_stmts_loc(sb, stub_loc_disabled(), body_at(fd))
       return sb.to_string()
     }
   }
   // Of a long body the analysis reads the syntactic mask unless it starts from there.
-  if fd.body.length() > PIR_LOWER_CACHE_MAX_AST_STMTS {
+  if body_size(fd) > PIR_LOWER_CACHE_MAX_AST_STMTS {
     sb.write_string("long " + sig_feff_long_mask(lg, key, fd).to_string() + " ")
   }
   let ret_copy = qbe_ret_copy_mode(g, key, lfn.ret_ty)
@@ -4013,7 +4022,7 @@ fn sig_feff_pir_agg_masks(
   let lowerable = fn(k : String) -> Option[(FnDecl, FnInfo)] {
     match fn_decls.get(k) {
       Some((fd, _)) if fd.type_params.length() == 0 && fd.type_bounds.length() == 0 &&
-        fd.body.length() <= BORROW_OI_MAX_SUMMARY_NODES &&
+        body_size(fd) <= BORROW_OI_MAX_SUMMARY_NODES &&
         tc_pir_checked_fn_contains(tc, fd.span) =>
         match sig_feff_finfo(tc, k) {
           Some(fi) if sig_feff_may_have_agg_param(fi) => Some((fd, fi))
@@ -6253,6 +6262,7 @@ fn stub_write_stmts_loc(sb : StringBuilder, loc : StubLocCtx, stmts : Array[Stmt
   while i < stmts.length() {
     sb.write_string("  ")
     match stmts[i] {
+      SSkipped(_) => panic(BODY_LEFT_OUT)
       SLet(_, _, _, _, _) | SLetTuple(_, _, _, _) | SAssign(_, _, _) |
       SCompoundAssign(_, _, _, _) | SExpr(_, _) => stub_write_stmt_inline_loc(sb, loc, stmts[i])
       SGuard(cond, body, _) => {
@@ -6478,6 +6488,7 @@ fn stub_collect_refs_stmts(
         stub_collect_refs_expr(cond, out_names, out_methods)
         stub_collect_refs_stmts(body, out_names, out_methods)
       }
+      SSkipped(_) => panic(BODY_LEFT_OUT)
       SBenchLoop(body, _) => stub_collect_refs_stmts(body, out_names, out_methods)
       SFor(init_st, cond, step_st, body, _) => {
         stub_collect_refs_stmts([init_st], out_names, out_methods)
@@ -6601,7 +6612,7 @@ fn stub_collect_reachable_priv_deps(
             if !fd.is_pub {
               keep_fns.set(fk, true)
             }
-            stub_collect_refs_stmts(fd.body, q_names, q_methods)
+            stub_collect_refs_stmts(body_at(fd), q_names, q_methods)
           }
           if fd.is_pub || fd.is_into {
             let mut pi = 0
@@ -6642,7 +6653,7 @@ fn stub_collect_reachable_priv_deps(
               pi = pi + 1
             }
             if stub_keep_impl_body(id, m, xpkg_syms) {
-              stub_collect_refs_stmts(m.body, q_names, q_methods)
+              stub_collect_refs_stmts(body_at(m), q_names, q_methods)
             }
             mi = mi + 1
           }
@@ -6696,7 +6707,7 @@ fn stub_collect_reachable_priv_deps(
               pi = pi + 1
             }
             if stub_priv_needs_body(fd, xpkg_syms, exports_internals) {
-              stub_collect_refs_stmts(fd.body, q_names, q_methods)
+              stub_collect_refs_stmts(body_at(fd), q_names, q_methods)
             }
           }
           None => ()
@@ -7002,7 +7013,7 @@ fn emit_file_stub_with_syms(
         if emit_body {
           sb.write_string(" {\n")
           loc.verify = fd.is_verify || fd.is_verify_opaque
-          stub_write_stmts_loc(sb, loc, fd.body)
+          stub_write_stmts_loc(sb, loc, body_at(fd))
           loc.verify = false
           sb.write_string("}\n")
         } else {
@@ -7143,7 +7154,7 @@ fn emit_file_stub_with_syms(
           if emit_mbody {
             sb.write_string(" {\n")
             loc.verify = m.is_verify || m.is_verify_opaque
-            stub_write_stmts_loc(sb, loc, m.body)
+            stub_write_stmts_loc(sb, loc, body_at(m))
             loc.verify = false
             sb.write_string("  }\n")
           } else {

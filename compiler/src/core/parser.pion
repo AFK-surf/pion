@@ -71,6 +71,8 @@ pub struct Parser {
   nest_limit : Int
   mut nest_depth : Int
   mut nest_overflow_diag : Int
+  bodies : Array[BodyAt]
+  skip : Option[SkipFile]
 }
 
 ///|
@@ -81,6 +83,7 @@ fn parser_new(
   diags : Array[Diagnostic],
   nest_limit : Int,
   edit_ranges~ : Option[ParseEditRanges] = None,
+  skip~ : Option[SkipFile] = None,
 ) -> Parser {
   let lex_err_spans : Map[Int64, Bool] = Map([])
   let mut di = 0
@@ -129,6 +132,8 @@ fn parser_new(
     nest_limit: nest_limit,
     nest_depth: 0,
     nest_overflow_diag: -1,
+    bodies: [],
+    skip: skip,
   }
 }
 
@@ -2809,7 +2814,7 @@ fn p_parse_fn_decl(
   } else {
     TyMissing(p_peek_span(p))
   }
-  let body = p_parse_block_stmts(p)
+  let body = p_parse_fn_body(p)
   DFn(FnDecl::{
     is_unsafe: is_unsafe,
     is_pub: is_pub,
@@ -3327,7 +3332,7 @@ fn p_parse_impl_decl(
         } else {
           TyMissing(p_peek_span(p))
         }
-        let mbody = p_parse_block_stmts(p)
+        let mbody = p_parse_fn_body(p)
         methods.push(FnDecl::{
           is_unsafe: is_unsafe,
           is_pub: true,
@@ -6861,15 +6866,18 @@ fn p_derive_unknown_errs(
   close_sp : Span,
 ) -> Unit {
   let n = items.length()
-  let canonical = p_derive_canonical(p, hash_sp, has_bracket, items, close_sp)
   let target : Array[String] = []
   let seen : Map[String, Bool] = Map([])
+  let mut known = 0
   for it in items {
     let (tr, _) = it
     if p_derive_names().contains(tr) {
       seen.set(tr, true)
+      known = known + 1
     }
   }
+  if known == n { return }
+  let canonical = p_derive_canonical(p, hash_sp, has_bracket, items, close_sp)
   // Resolve in order, so of two names meaning one derive the first stays.
   for it in items {
     let (tr, _) = it
@@ -6946,8 +6954,8 @@ fn p_import_line(p : Parser, anchor : Int, shebang : Bool) -> Int {
   let line = if anchor >= 0 { raw_tok_line(p.tokens[anchor].pos_nl) } else { 1 }
   if anchor >= 0 && anchor + 1 < p.tokens.length() {
     let next = p.tokens[anchor + 1]
-    if !(next.tag is TEof) && raw_tok_line(next.pos_nl) == line {
-      return 0
+    if !(next.tag is TEof) {
+      return if raw_tok_line(next.pos_nl) == line { 0 } else { line + 1 }
     }
   }
   if line < p_ensure_line_starts(p).length() {
@@ -6969,9 +6977,11 @@ fn parse_source_nest_limit(
   source : String,
   nest_limit : Int,
   edit_ranges~ : Option[ParseEditRanges] = None,
+  skip~ : Option[SkipFile] = None,
 ) -> ParseResult {
-  let lex_res = lex_raw(path, source)
-  let p = parser_new(path, source, lex_res.tokens, lex_res.diagnostics, nest_limit, edit_ranges=edit_ranges)
+  let lex_res = lex_raw_impl(path, source, false, skip=skip)
+  if skip is Some(s) { s.next = 0 }
+  let p = parser_new(path, source, lex_res.tokens, lex_res.diagnostics, nest_limit, edit_ranges=edit_ranges, skip=skip)
   let imports : Array[ImportDecl] = []
   let uses : Array[UseDecl] = []
   let decls : Array[Decl] = []
@@ -7351,6 +7361,7 @@ fn parse_source_nest_limit(
     }
   }
 
+  if skip is Some(s) { skip_file_end(s, p) }
   if file_verify {
     p_apply_file_verify(decls)
   }
@@ -7379,7 +7390,7 @@ fn parse_source_nest_limit(
       uses: uses,
       decls: decls,
       stub_locs: lex_res.stub_locs,
-      unsafe_blocks: p.unsafe_blocks,
+      unsafe_blocks: match skip { Some(s) => { for k in p.unsafe_blocks.keys() { s.unsafe_blocks.set(k, true) }; s.unsafe_blocks }; None => p.unsafe_blocks },
       forbid_unsafe: forbid_unsafe,
       unsafe_check: if has_unsafe_attr { unsafe_check } else { UnsafeDeny },
       src_decls: [],
@@ -7394,6 +7405,8 @@ fn parse_source_nest_limit(
       member_spans: p.member_spans,
       has_move_or_spawn: p.has_move_or_spawn,
       has_owner_decl: p.has_owner_decl,
+      bodies: p.bodies,
+      skipped: skip,
       derive_count: p.derive_count,
       user_decls: -1,
       import_line: p_import_line(p, if last_import_tok >= 0 { last_import_tok } else { head_tok }, shebang),

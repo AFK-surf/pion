@@ -5808,6 +5808,7 @@ fn check_package_with_imports_mapped_plan_qt(
     generic_call_sites: [],
     cross_params: Map([]),
     cross_param_keys: [],
+    decl_cross: Map([]),
     cur_fn_key: "",
     cur_send_tparams: [],
     fn_send_tparams: Map([]),
@@ -5967,6 +5968,7 @@ fn check_package_with_imports_mapped_plan_qt(
   while fi_imp < pkg.files.length() {
     let f = pkg.files[fi_imp]
     let mut msi = 0
+    if f.skipped is Some(s) { s.members = Some((tc.span_idx, tc.member_spans)) }
     while msi < f.member_spans.length() {
       let (dot_sp, ident_sp) = f.member_spans[msi]
       tc.member_spans.set(span_idx_intern_base(tc.span_idx, dot_sp), ident_sp)
@@ -8180,7 +8182,7 @@ fn tc_check_pass3_and_finish(
             !fd.no_io &&
             !(fd.ret_ty is TyMissing(_)) &&
             tc_params_allow_stub_skip(fd.params) &&
-            tc_is_stub_panic_body(fd.body) {
+            tc_is_stub_panic_body(body_at(fd)) {
             di = di + 1
             continue
           }
@@ -8277,18 +8279,18 @@ fn tc_check_pass3_and_finish(
                 pi = pi + 1
               }
               let body_has_move = f.has_move_or_spawn &&
-                (params_have_move(fd.params) || stmts_track_owner(tc, fd.body, finfo.param_tys, finfo.ret_ty, force_verify_alias))
+                (params_have_move(fd.params) || stmts_track_owner(tc, body_at(fd), finfo.param_tys, finfo.ret_ty, force_verify_alias))
               env.track_verify_alias = track_verify_alias && !env.in_verify &&
-                (force_verify_alias || body_has_move || stmts_call_alias_name(tc.alias_call_names, fd.body, env.type_bounds.length() > 0))
+                (force_verify_alias || body_has_move || stmts_call_alias_name(tc.alias_call_names, body_at(fd), env.type_bounds.length() > 0))
               env.track_unique = body_has_move || env.track_verify_alias
               env.in_unsafe = fd.is_unsafe
               if tc.collect_unsafe_sites && fd.is_unsafe {
                 env.unsafe_guard_kind = "unsafe_fn"
                 env.unsafe_guard_span = fd.span
               }
-              let body_ty = check_stmts(tc, env, fd.body, Some(finfo.ret_ty))
+              let body_ty = check_stmts(tc, env, body_at(fd), Some(finfo.ret_ty))
               if f.has_move_or_spawn && (body_has_move || params_has_move(fd.params)) {
-                tc_check_moves_fn_decl(tc, fd.params, fd.body)
+                tc_check_moves_fn_decl(tc, fd.params, body_at(fd))
               }
               if fd.is_verify {
                 verify_check_fn(tc, fd, finfo, env.verify_fn_name, env.fn_key)
@@ -8316,7 +8318,7 @@ fn tc_check_pass3_and_finish(
                 _ => false
               }
               if is_never_ret {
-                if !stmts_diverge(tc, env, fd.body, 1, false) {
+                if !stmts_diverge(tc, env, body_at(fd), 1, false) {
                   tc_err(
                     tc,
                     fd.span,
@@ -8492,7 +8494,7 @@ fn tc_check_pass3_and_finish(
                   !md.no_io &&
                   !(md.ret_ty is TyMissing(_)) &&
                   tc_params_allow_stub_skip(md.params) &&
-                  tc_is_stub_panic_body(md.body) {
+                  tc_is_stub_panic_body(body_at(md)) {
                   mi = mi + 1
                   continue
                 }
@@ -8597,18 +8599,18 @@ fn tc_check_pass3_and_finish(
                       pi = pi + 1
                     }
                     let md_has_move = f.has_move_or_spawn &&
-                      (params_have_move(md.params) || stmts_track_owner(tc, md.body, finfo.param_tys, finfo.ret_ty, force_verify_alias))
+                      (params_have_move(md.params) || stmts_track_owner(tc, body_at(md), finfo.param_tys, finfo.ret_ty, force_verify_alias))
                     env.track_verify_alias = track_verify_alias && !env.in_verify &&
-                      (force_verify_alias || md_has_move || stmts_call_alias_name(tc.alias_call_names, md.body, env.type_bounds.length() > 0))
+                      (force_verify_alias || md_has_move || stmts_call_alias_name(tc.alias_call_names, body_at(md), env.type_bounds.length() > 0))
                     env.track_unique = md_has_move || env.track_verify_alias
                     env.in_unsafe = md.is_unsafe
                     if tc.collect_unsafe_sites && md.is_unsafe {
                       env.unsafe_guard_kind = "unsafe_fn"
                       env.unsafe_guard_span = md.span
                     }
-                    let body_ty = check_stmts(tc, env, md.body, Some(finfo.ret_ty))
+                    let body_ty = check_stmts(tc, env, body_at(md), Some(finfo.ret_ty))
                     if f.has_move_or_spawn && (md_has_move || params_has_move(md.params)) {
-                      tc_check_moves_fn_decl(tc, md.params, md.body)
+                      tc_check_moves_fn_decl(tc, md.params, body_at(md))
                     }
                     if md.is_verify {
                       verify_check_fn(tc, md, finfo, env.verify_fn_name, env.fn_key)
@@ -8618,7 +8620,7 @@ fn tc_check_pass3_and_finish(
                       _ => false
                     }
                     if is_never_ret {
-                      if !stmts_diverge(tc, env, md.body, 1, false) {
+                      if !stmts_diverge(tc, env, body_at(md), 1, false) {
                         tc_err(
                           tc,
                           md.span,
@@ -8900,7 +8902,7 @@ fn tc_check_pass3_and_finish(
         match decl {
           DFn(fd) if xpkg_fn_is_inlinable_tc(tc, fd) || xpkg_fn_is_inlinable_priv_leaf_tc(tc, fd) => {
             let refs : Array[String] = []
-            stub_collect_refs_stmts(fd.body, refs, [])
+            stub_collect_refs_stmts(body_at(fd), refs, [])
             for name in refs {
               if tc.xpkg_tables.contains(name) { tc.xpkg_tables.set(name, true) }
               if !fd.is_pub { continue }
@@ -8985,16 +8987,20 @@ pub fn check_source_files_with_imports_ex(
 }
 
 ///|
+/// `rows` by file: with one of `body_row` for this text, its bodies are left out.
 pub fn parse_package_sources(
   pkg_name : String,
   paths : Array[String],
   sources : Array[String],
+  rows~ : Array[String] = [],
 ) -> (Package, Array[Diagnostic]) {
   let all_diags : Array[Diagnostic] = []
   let files : Array[SourceFile] = Array::with_capacity(paths.length())
   let mut i = 0
   while i < paths.length() && i < sources.length() {
-    let pr = parse_source(paths[i], sources[i])
+    let pr = parse_source_nest_limit(
+      paths[i], sources[i], PARSE_NEST_LIMIT, skip=if i < rows.length() { skip_file_new(paths[i], sources[i], rows[i]) } else { None },
+    )
     let mut j = 0
     while j < pr.diagnostics.length() {
       all_diags.push(pr.diagnostics[j])
@@ -10387,6 +10393,7 @@ fn expr_has_outer_loop_ctrl(e : Expr, target_depth : Int) -> Bool {
 ///|
 fn stmt_has_outer_loop_ctrl(s : Stmt, target_depth : Int) -> Bool {
   match s {
+    SSkipped(_) => panic(BODY_LEFT_OUT)
     SBreak(_) | SContinue(_) => target_depth == 0
     SReturn(opt, _) =>
       match opt {

@@ -4,14 +4,38 @@ fn pc_eq(got : String, want : String) -> Unit {
 }
 
 ///|
-fn pc_files(srcs : Array[String]) -> Array[SourceFile] {
-  let out : Array[SourceFile] = []
-  for i in 0..srcs.length() {
-    let pr = parse_source("f" + i.to_string() + ".pion", srcs[i])
-    if pr.diagnostics.length() > 0 { panic(check_result_to_json(pr.diagnostics)) }
-    out.push(pr.file)
+fn pc_files(srcs : Array[String], rows~ : Array[String] = []) -> Array[SourceFile] {
+  let paths : Array[String] = []
+  for i in 0..srcs.length() { paths.push("f" + i.to_string() + ".pion") }
+  let (pkg, diags) = parse_package_sources("pc", paths, srcs, rows=rows)
+  if diags.length() > 0 { panic(check_result_to_json(diags)) }
+  pkg.files
+}
+
+///|
+/// `srcs` with every one-line function written on more lines and with a loop, so that
+/// a build leaves its body out.
+fn pc_long(srcs : Array[String]) -> Array[String] {
+  let out : Array[String] = []
+  for src in srcs {
+    let lines = src.split("\n")
+    for i, l in lines {
+      let ret = l.index_of(") -> ")
+      if ret < 0 || !(starts_with_str(l, "pub fn") || starts_with_str(l, "fn")) || !l.ends_with("}") { continue }
+      let at = ret + slice_str(l, ret, l.length()).index_of(" { ") + 3
+      lines[i] = slice_str(l, 0, at) + "let mut pad_ = 0\n  for i_ in 0..<3 { pad_ = pad_ + i_ }\n  " + slice_str(l, at, l.length() - 1) + "\n}"
+    }
+    out.push(lines.join("\n"))
   }
   out
+}
+
+///|
+/// `after` parsed as a build does that finds the rows `kept`.
+fn pc_near(after : Array[String], changed : Array[Bool], kept : Array[Array[String]]) -> Array[SourceFile] {
+  let files = pc_files(after, rows=pkg_body_rows(changed, kept))
+  for i, all in pkg_check_files(changed, kept) { if all { bodies_read(files[i]) } }
+  files
 }
 
 ///|
@@ -74,12 +98,12 @@ fn pc_again(
 
 ///|
 fn pc_try(before : Array[String], after : Array[String], imports : Array[ImportedPkg], kept : Array[Array[String]], want : PcWhole) -> Result[(String, Array[Array[String]]), String] {
-  let files = pc_files(after)
+  let changed : Array[Bool] = []
+  for i in 0..after.length() { changed.push(before[i] != after[i]) }
+  let files = pc_near(after, changed, kept)
   if emit_all_sigs(Package::{ name: "pc", files: pc_files(before) }) != emit_all_sigs(Package::{ name: "pc", files: files }) {
     return Ok(("declarations", []))
   }
-  let changed : Array[Bool] = []
-  for i in 0..after.length() { changed.push(before[i] != after[i]) }
   let aliases : Array[String] = []
   for ip in imports { aliases.push(ip.name) }
   match pc_again("pc", files, imports, aliases, aliases, changed, kept) {
@@ -302,13 +326,16 @@ fn pc_edits() -> Array[(String, String, Bool)] {
 ///|
 test "package check: one edited body is judged as by a check of every file" {
   let ups = [pc_up()]
-  let web = pc_loud_web()
-  let was = pc_whole(web, ups)
-  pc_eq(was.json, PC_CLEAN)
+  let long = pc_long(pc_loud_web())
+  let left = pc_near(long, [false, false, false], pc_whole(long, ups).rows)
+  assert_true(bs_left_out(left[0]) + bs_left_out(left[1]) + bs_left_out(left[2]) != "", "every body is parsed")
   let mut some = 0
-  for e in pc_edits() {
+  for out in [false, true] { for e in pc_edits() {
     let (from, to, all) = e
-    let after = pc_with(web, from, to)
+    let web = if out { long } else { pc_loud_web() }
+    let was = pc_whole(web, ups)
+    pc_eq(was.json, PC_CLEAN)
+    let after = if out { pc_long(pc_with(pc_loud_web(), from, to)) } else { pc_with(web, from, to) }
     let want = pc_whole(after, ups)
     pc_eq(to + pc_edit(web, after, ups, was.rows, want), to + (if all { "all" } else { "some" }))
     if all { assert_true(want.json != PC_CLEAN, to + want.json) } else {
@@ -316,8 +343,8 @@ test "package check: one edited body is judged as by a check of every file" {
       // And back, from what this check left.
       pc_eq(pc_edit(after, web, ups, want.rows, was), "some")
     }
-  }
-  pc_eq(some.to_string(), "7")
+  } }
+  pc_eq(some.to_string(), "14")
 }
 
 ///|
@@ -389,7 +416,7 @@ fn pc_code(srcs : Array[String], imports : Array[ImportedPkg], first : Option[Ar
   for ip in imports { aliases.push(ip.name) }
   let (cr, rest) = match first {
     None => (was.cr, None)
-    Some(changed) => match pc_again("pc", pc_files(srcs), imports, aliases, aliases, changed, was.rows) {
+    Some(changed) => match pc_again("pc", pc_near(srcs, changed, was.rows), imports, aliases, aliases, changed, was.rows) {
       Some((cr, _)) => {
         for name in was.cr.tc.const_init_order { cr.tc.const_init_order.push(name) }
         (cr, Some(pkg_rest_new(cr, pkg_check_files(changed, was.rows))))
@@ -407,13 +434,13 @@ fn pc_code(srcs : Array[String], imports : Array[ImportedPkg], first : Option[Ar
     let u = if back && i < count - 1 { count - 2 - i } else { i }
     out[u] = asks_emit(cr, gs, u)
   }
-  if rest is Some(r) { assert_true(r.ok, "a body was not as vouched for") }
+  if rest is Some(r) { assert_true(pkg_rest_ok(r), "a body was not as vouched for") }
   out
 }
 
 ///|
 test "package check: bodies checked when they are needed give the same code" {
-  for part in [(pc_web(), [pc_up()]), (keys_texts(), [])] {
+  for part in [(pc_web(), [pc_up()]), (keys_texts(), []), (pc_long(pc_web()), [pc_up()]), (pc_long(keys_texts()), [])] {
     let (srcs, ups) = part
     let want = pc_code(srcs, ups, None, false)
     for changed in 0..<srcs.length() + 1 {
@@ -429,10 +456,10 @@ test "package check: bodies checked when they are needed give the same code" {
 
 ///|
 /// The stub of `cr`, with the rows it leaves.
-fn pc_stub(cr : CheckedPackage) -> (String, Array[String]) {
+fn pc_stub(cr : CheckedPackage) -> (String, Array[String], Array[String]) {
   stub_inputs_begin(cr.tc, cas_sha256_hex)
   let stub = emit_pion_stub_ex_tc(cr.pkg, cr.tc, "", "")
-  (stub, stub_input_rows(cr.pkg, cr.tc))
+  (stub, stub_input_rows(cr.pkg, cr.tc), stub_base_rows(cr.pkg, cr.tc))
 }
 
 ///|
@@ -469,22 +496,31 @@ fn pc_marked() -> Array[String] {
 ///|
 /// Whether the stub of `after` can take the results of `before`, and does so for good.
 fn pc_stub_kept(before : Array[String], after : Array[String]) -> Bool {
+  let short = pc_stub_kept_in(before, after)
+  assert_true(pc_stub_kept_in(pc_long(before), pc_long(after)) == short, "otherwise with bodies left out")
+  short
+}
+
+///|
+fn pc_stub_kept_in(before : Array[String], after : Array[String]) -> Bool {
   let was = pc_whole(before, [])
   let now = pc_whole(after, [])
   pc_eq(was.json + now.json, PC_CLEAN + PC_CLEAN)
-  let (old, rows) = pc_stub(was.cr)
-  let (want, want_rows) = pc_stub(now.cr)
+  let (old, rows, bases) = pc_stub(was.cr)
+  let (want, want_rows, want_bases) = pc_stub(now.cr)
   assert_true(rows.length() == before.length() + 1, "no rows")
   let changed : Array[Bool] = []
   for i in 0..after.length() { changed.push(before[i] != after[i]) }
-  match pc_again("pc", pc_files(after), [], [], [], changed, was.rows) {
+  match pc_again("pc", pc_near(after, changed, was.rows), [], [], [], changed, was.rows) {
     None => panic("not settled")
     Some((cr, _)) => {
-      if !stub_inputs_hold(cr, rows, old, changed, cas_sha256_hex) { return false }
+      if !stub_inputs_hold(cr, rows, bases, old, changed, cas_sha256_hex) { return false }
       let got = emit_pion_stub_ex_tc(cr.pkg, cr.tc, "", "")
       if stub_inputs_stale(cr.tc) { return false }
       pc_eq(got, want)
       pc_eq(rows.join("\n"), want_rows.join("\n"))
+      pc_eq(stub_base_rows(cr.pkg, cr.tc).join("\n"), want_bases.join("\n"))
+      assert_true(skipped_ok(cr.pkg.files), "a row did not fit")
       true
     }
   }
@@ -512,6 +548,36 @@ test "package check: a stub takes the results that an edit left alone" {
     want.push(to + " " + kept.to_string() + " " + kept.to_string())
   }
   pc_eq(got.join("\n"), want.join("\n"))
+}
+
+///|
+test "package check: a stub that carries long private functions of unchanged files" {
+  let json =
+  #|import "json"
+  #|#derive(Json)
+  #|pub struct Row {
+  #|  #json(default = far(1))
+  #|  pub n : Int
+  #|}
+  let table =
+  #|let CODES : ImmArray[Int] = [3, 1, 4]
+  #|pub fn code(n : Int) -> Option[Int] { far(CODES, n) }
+  for part in [(json, "n : Int) -> Int { near(n) + 1 }"), (table, "t : ImmArray[Int], n : Int) -> Option[Int] { Some(t[near(n)]) }")] {
+    // `far` and `near` go into the stub whole, each from a file read without its bodies.
+    let web = pc_long(["fn far(" + part.1 + "\n", "fn near(n : Int) -> Int { last(n) + 3 }\n", "fn last(n : Int) -> Int { n % 3 }\n"])
+    web.push(part.0 + "\n")
+    let whole = pc_files(web)
+    let rows : Array[String] = []
+    for f in whole { rows.push(match body_row(f) { Some(row) => row; None => panic("no row") }) }
+    let left = pc_files(web, rows=rows)
+    let want = emit_pion_stub(Package::{ name: "pc", files: whole })
+    for i, name in ["far", "near", "last"] {
+      pc_eq(bs_left_out(left[i]), name)
+      let at = want.index_of("fn " + name + "(")
+      assert_true(at >= 0 && slice_str(want, at, want.length()).contains("pad_ + i_"), name + " in " + want)
+    }
+    pc_eq(emit_pion_stub(Package::{ name: "pc", files: left }), want)
+  }
 }
 
 ///|
@@ -546,7 +612,7 @@ test "package check: a chain of calls too long to judge is not kept" {
     let sb = StringBuilder()
     for i in 0..n { sb.write_string("pub fn f" + i.to_string() + "(n : Int) -> Int { f" + (i + 1).to_string() + "(n) + 1 }\n") }
     sb.write_string("pub fn f" + n.to_string() + "(n : Int) -> Int { n }\n")
-    let (_, rows) = pc_stub(pc_whole(["pub fn g(n : Int) -> Int { f0(n) }\n", sb.to_string()], []).cr)
+    let (_, rows, _) = pc_stub(pc_whole(["pub fn g(n : Int) -> Int { f0(n) }\n", sb.to_string()], []).cr)
     pc_eq(rows.length().to_string(), if n == 20 { "3" } else { "0" })
   }
 }
@@ -589,7 +655,7 @@ test "package check: the order of initialization is kept while the functions it 
       let now = pc_whole(after, [])
       let (want, want_rows) = pc_order(now.cr)
       let changed = [web[0] != after[0], web[1] != after[1]]
-      let holds = match pc_again("pc", pc_files(after), [], [], [], changed, was.rows) {
+      let holds = match pc_again("pc", pc_near(after, changed, was.rows), [], [], [], changed, was.rows) {
         Some((cr, _)) => const_order_holds(cr, rows, changed, cas_sha256_hex)
         None => panic("not settled")
       }

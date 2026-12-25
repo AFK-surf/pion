@@ -138,12 +138,12 @@ struct PkgOldCheck {
 }
 
 ///|
-/// Of the records with the line `decls`, the one with the fewest
-/// other files.
+/// Of the records with the line `decls`, or of all if it is "", the one with the
+/// fewest other files.
 fn pkg_old_check(
   world : World, cache : String, node : PkgNodeInput, names : Array[String], hashes : Array[String], decls : String, recs : UnitRecs,
 ) -> Option[PkgOldCheck] {
-  let head = "\n" + decls + "\n"
+  let head = if decls == "" { "\nD" } else { "\n" + decls + "\n" }
   let sources : Array[String] = []
   for i, h in hashes { sources.push("F" + h + " " + names[i]) }
   let mut best : Option[(String, String, Array[Bool])] = None
@@ -182,7 +182,7 @@ fn pkg_old_check(
         kept.edges[i].push(slice_str(l, cut + 1, l.length()))
         count = count + 1
       }
-      68 | 71 | 79 | 83 | 84 => { kept.lines.push(l); count = count + 1 }
+      68 | 71 | 77 | 79 | 80 | 83 | 84 => { kept.lines.push(l); count = count + 1 }
       78 => said = slice_str(l, 1, l.length()).to_int().unwrap_or(-1)
       _ => ()
     }
@@ -209,6 +209,8 @@ fn pkg_check_on(
   world : World, node : PkgNodeInput, imports : Array[ImportedPkg], pkg_cwd : String, files : Array[SourceFile],
   embed_env : () -> DrvEmbedEnv, pre : EmbedResolved, old : PkgOldCheck, kept : PkgKept,
 ) -> Result[(CheckedPackage, EmbedResolved, String), String] {
+  let have = pkg_check_files(old.changed, old.kept.edges)
+  for i, f in files { if have[i] { bodies_read(f) } }
   let mut found : Option[Array[Array[String]]] = None
   let (cr, res) = drv_tc(world, Some(embed_env), Some(pre), fn() {
     let (cr, now) = pkg_check_again(node.name, files, imports, node.dep_aliases, node.deps, old.changed, old.kept.edges)
@@ -218,18 +220,19 @@ fn pkg_check_on(
   let rows = match found { Some(rows) if cr.diagnostics.length() == 0 => rows; _ => return Err("bodies") }
   if !str_arr_contains(old.kept.lines, "T" + pkg_generics_row(cr, drv_sha256_str)) { return Err("generics") }
   if !const_order_holds(cr, pkg_kept_rows(old.kept, "G"), old.changed, drv_sha256_str) { return Err("order") }
-  if !stub_inputs_hold(cr, pkg_kept_rows(old.kept, "S"), old.stub, old.changed, drv_sha256_str) { return Err("effects") }
+  if !stub_inputs_hold(cr, pkg_kept_rows(old.kept, "S"), pkg_kept_rows(old.kept, "M"), old.stub, old.changed, drv_sha256_str) { return Err("effects") }
   let order = pkg_kept_rows(old.kept, "O")
   if order.length() != 1 { return Err("order") }
   for name in order[0].split(" ") { if name != "" { cr.tc.const_init_order.push(name) } }
   cr.tc.pkg_root = drv_normalize_path(drv_abs_path(world, node.dir))
   cr.tc.pkg_cwd = pkg_cwd
   let stub = match drv_emit_pion_stub(world, cr.pkg, cr.tc, cr.tc.pkg_root, pkg_cwd) { Ok(s) => s; Err(e) => return Err(e) }
-  if stub_inputs_stale(cr.tc) || cr.tc.fn_facts.missing { return Err("masks") }
+  if stub_inputs_stale(cr.tc) || cr.tc.fn_facts.missing || !skipped_ok(cr.pkg.files) { return Err("masks") }
+  let bases = stub_base_rows(cr.pkg, cr.tc)
   cr.tc.stub_inputs = None
   for r in rows { kept.edges.push(r) }
-  for l in old.kept.lines { kept.lines.push(l) }
-  let have = pkg_check_files(old.changed, old.kept.edges)
+  for l in old.kept.lines { if !drv_starts_with(l, "M") && !drv_starts_with(l, "P") { kept.lines.push(l) } }
+  pkg_kept_file_rows(kept, bases)
   kept.rest = Some(pkg_rest_new(cr, have))
   if drv_env_str(world, "PION_CAS_TRACE") == "1" {
     let mut n = 0
@@ -237,6 +240,13 @@ fn pkg_check_on(
     io_eprintln(world, "[cas] checked=" + node.declared_name + " files=" + n.to_string() + "/" + have.length().to_string())
   }
   Ok((cr, res, stub))
+}
+
+///|
+/// The rows by file that a check of some of the files writes anew.
+fn pkg_kept_file_rows(kept : PkgKept, bases : Array[String]) -> Unit {
+  for l in bases { kept.lines.push("M" + l) }
+  if kept.digests is Some(of) { for l in of.files { kept.lines.push("P" + l) } }
 }
 
 ///|
@@ -251,14 +261,25 @@ fn drv_ws_check_for_emit(
   let mut parsed = pre_parsed
   let mut decls = ""
   if env != "" && node.sources.length() == node.paths.length() {
-    let (pkg, diags) = match parsed { Some(p) => p; None => parse_package_sources(node.name, node.paths, node.sources) }
-    parsed = Some((pkg, diags))
     let names = drv_cas_rel_paths(node)
-    let of = qbe_pkg_digests(names, pkg.files, node.sources, drv_sha256_str)
+    let hashes : Array[String] = []
+    for s in node.sources { hashes.push(drv_sha256_str(s)) }
+    let recs = unit_recs_read(world, cache, unit_recs_key(fp, node.name, node.paths))
+    // Of a file as it was then, only the declarations are parsed.
+    let near = if parsed is None { pkg_old_check(world, cache, node, names, hashes, "", recs) } else { None }
+    let rows = match near { Some(old) => pkg_body_rows(old.changed, old.kept.edges); None => [] }
+    let (pkg, diags) = match parsed { Some(p) => p; None => parse_package_sources(node.name, node.paths, node.sources, rows=rows) }
+    if near is None { parsed = Some((pkg, diags)) }
+    let known = match near { Some(old) => pkg_kept_rows(old.kept, "P"); None => [] }
+    for i in 0..<known.length() { if i >= rows.length() || rows[i] == "" || known[i].length() < 64 { known[i] = "" } }
+    let of = qbe_pkg_digests(names, pkg.files, node.sources, drv_sha256_str, hashes=hashes, known=known)
     kept.digests = Some(of)
     decls = "D" + drv_sha256_str(env + " " + of.decls + " " + of.inits)
-    let recs = unit_recs_read(world, cache, unit_recs_key(fp, node.name, node.paths))
-    if diags.length() == 0 && recs.order.length() > 0 && pkg_old_check(world, cache, node, names, of.sources, decls, recs) is Some(old) {
+    let from = match near {
+      Some(old) if str_arr_contains(old.kept.lines, decls) => near
+      _ => pkg_old_check(world, cache, node, names, hashes, decls, recs)
+    }
+    if diags.length() == 0 && skipped_ok(pkg.files) && from is Some(old) {
       match pkg_check_on(world, node, imports, pkg_cwd, pkg.files, embed_env, pre, old, kept) {
         Ok((cr, res, stub)) => return (cr, res, Ok(stub))
         Err(why) => if drv_env_str(world, "PION_CAS_TRACE") == "1" {
@@ -267,6 +288,14 @@ fn drv_ws_check_for_emit(
       }
       // The check has rewritten these files.
       parsed = None
+    }
+    if near is Some(_) {
+      // What was read by the rows of that record may be wrong, the digests too.
+      let (pkg, diags) = parse_package_sources(node.name, node.paths, node.sources)
+      let of = qbe_pkg_digests(names, pkg.files, node.sources, drv_sha256_str, hashes=hashes)
+      kept.digests = Some(of)
+      decls = "D" + drv_sha256_str(env + " " + of.decls + " " + of.inits)
+      parsed = Some((pkg, diags))
     }
   }
   let rows = if env != "" { Some(kept) } else { None }
@@ -303,6 +332,7 @@ fn drv_ws_check_for_emit(
       kept.lines.push("O" + cr.tc.const_init_order.join(" "))
       for l in marks { kept.lines.push("S" + l) }
       for l in const_order_rows(cr.tc) { kept.lines.push("G" + l) }
+      pkg_kept_file_rows(kept, stub_base_rows(cr.pkg, cr.tc))
     }
   }
   cr.tc.stub_inputs = None

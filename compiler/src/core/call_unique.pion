@@ -421,7 +421,7 @@ fn uc_bound(t : UcTypes, n : String) -> Option[UcName] {
       match fi.decl.params[i].default_expr { Some(e) => uc_scan(t, e); None => () }
       i = i + 1
     }
-    uc_scan_stmts(t, fi.decl.body)
+    uc_scan_stmts(t, body_at(fi.decl))
     t.b.limit = t.b.names.length()
   }
   t.b.names.get(n)
@@ -490,6 +490,7 @@ fn uc_scan_stmt(t : UcTypes, s : Stmt) -> Unit {
     SLetTuple(ns, _, x, _) => { uc_scan(t, x); for n in ns { uc_bind(t, n, None, None, None, false) } }
     SAssign(l, r, _) | SCompoundAssign(_, l, r, _) => { uc_mark_reassigned(t, l); uc_scan(t, l); uc_scan(t, r) }
     SDebugAssert(l, r, _) => { uc_scan(t, l); uc_scan(t, r) }
+    SSkipped(_) => panic(BODY_LEFT_OUT)
     SGuard(c, body, _) | SWhile(c, body, _) => { uc_scan(t, c); uc_scan_stmts(t, body) }
     SBenchLoop(body, _) => uc_scan_stmts(t, body)
     SFor(init, c, step, body, _) => {
@@ -1069,6 +1070,7 @@ fn uf_block(c : UcFlow, stmts : Array[Stmt]) -> Bool {
 fn uf_stmt(c : UcFlow, s : Stmt) -> Unit {
   if c.why != "" { return }
   match s {
+    SSkipped(_) => panic(BODY_LEFT_OUT)
     SLet(n, _, _, x, _) => if uf(c, x) { uf_mark(c, n) }
     SLetTuple(ns, _, x, _) => if uf(c, x) { for n in ns { uf_mark(c, n) } }
     SAssign(l, r, _) => {
@@ -1177,7 +1179,7 @@ fn uc_param_flow(tc : TypeChecker, fi : FnInfo, i : Int) -> UcFlow {
       _ => ()
     }
   }
-  let v = uf_run(c, fi.decl.body)
+  let v = uf_run(c, body_at(fi.decl))
   if c.why == "" && (v || c.out) && !ty_is_pure_immut_send(tc, fi.ret_ty) { let _ = uf_fail(c, "returns it, or a part of it") }
   c
 }
@@ -1528,6 +1530,7 @@ fn ug_stmt(c : UcWrites, s : Stmt) -> Unit {
     SLet(_, _, _, x, _) | SLetTuple(_, _, x, _) | SExpr(x, _) | SReturn(Some(x), _) => ug(c, x)
     SAssign(l, r, _) | SCompoundAssign(_, l, r, _) => { ug_store(c, l); ug(c, r) }
     SDebugAssert(l, r, _) => { ug(c, l); ug(c, r) }
+    SSkipped(_) => panic(BODY_LEFT_OUT)
     SGuard(cond, body, _) | SWhile(cond, body, _) => { ug(c, cond); ug_stmts(c, body) }
     SBenchLoop(body, _) => ug_stmts(c, body)
     SFor(init, cond, step, body, _) => {
@@ -1567,7 +1570,7 @@ fn uc_writes(tc : TypeChecker, fi : FnInfo) -> UcWrites {
     if p.is_into { ug_into(c) }
     match p.default_expr { Some(de) => ug(c, de); None => () }
   }
-  ug_stmts(c, fi.decl.body)
+  ug_stmts(c, body_at(fi.decl))
   c
 }
 
@@ -1993,7 +1996,7 @@ fn uc_defer_fresh(tc : TypeChecker, env : Env, cal : UcCallee, line : Int) -> Bo
     let rty = fi.ret_ty
     if ty_has_tparam(rty) { return uc_result_lost(tc, env, cal, line) }
     if !ty_is_flat_verify_unique(tc, rty) &&
-      !(agg_tail(fi.decl.body) is Some(tail) && agg_shape_may_build(fi.decl, tail, true)) {
+      !(agg_tail(body_at(fi.decl)) is Some(tail) && agg_shape_may_build(fi.decl, tail, true)) {
       return uc_result_lost(tc, env, cal, line)
     }
     let ut = uc_track(env)
@@ -2181,7 +2184,7 @@ fn uc_fn_fresh_why(tc : TypeChecker, fi : FnInfo) -> Option[UcNote] {
   let params = fn_known_param_tys(fi)
   let flat = ty_is_flat_verify_unique(tc, ty) && flat_body_returns_fresh(tc, fi.decl, params, ty)
   // Most bodies fail on the shape of what they return: before the walk.
-  if !flat && !(agg_tail(fi.decl.body) is Some(tail) && agg_shape_may_build(fi.decl, tail, true)) { return Some(note) }
+  if !flat && !(agg_tail(body_at(fi.decl)) is Some(tail) && agg_shape_may_build(fi.decl, tail, true)) { return Some(note) }
   if (flat ||
     agg_fn_returns_fresh(tc, fi.decl, params, ty, Some(uc_types(tc, fi)), note)) && !fn_hides_callee(tc, fi.decl) {
     None
