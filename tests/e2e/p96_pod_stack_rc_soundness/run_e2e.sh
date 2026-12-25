@@ -1429,3 +1429,206 @@ if command -v node >/dev/null 2>&1; then
   test "$WASM_C8" = "$OUT_C8"
 fi
 echo "p96 Case 8 OK (P1C stack TEnum mut-switch LSIf + ASan/LSan 0-leak + RC extract + Wasm32 Wide4/Flag)"
+
+# Case 9: ret_copy noescape vs PIR inlining (mode 2 sret val struct + mode 1 wide Option/Result/tuple),
+# including early returns, inherent methods, trait impls, and cross-package calls with conflicting local struct names.
+mkdir -p "$TMP_DIR/c9/dep/src" "$TMP_DIR/c9/app/src"
+cat <<'P9T' > "$TMP_DIR/c9/dep/pion.toml"
+[package]
+name = "dep"
+version = "0.1.0"
+P9T
+cat <<'P9D' > "$TMP_DIR/c9/dep/src/lib.pion"
+pub val struct Wide {
+  pub p : Int64
+  pub q : Int64
+  pub r : Int64
+  pub s : Int64
+  pub t : Int
+}
+pub val struct Four {
+  pub a : Int64
+  pub b : Int64
+  pub c : Int64
+  pub d : Int64
+}
+pub fn copy_more(v : Wide) -> Wide { v }
+pub fn Wide::id(self : Wide) -> Wide { self }
+pub fn wrap_four(v : Four) -> Option[Four] { Some(v) }
+pub fn wrap_four_ok(v : Four) -> Result[Four, Int] { Ok(v) }
+pub fn wrap_tup(t : (Int64, Int64)) -> Option[(Int64, Int64)] { Some(t) }
+P9D
+cat <<'P9AT' > "$TMP_DIR/c9/app/pion.toml"
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+dep = { path = "../dep" }
+P9AT
+cat <<'P9A' > "$TMP_DIR/c9/app/src/main.pion"
+import "dep"
+
+pub val struct Wide {
+  pub p : Int64
+  pub q : Int64
+  pub r : Int64
+  pub s : Int64
+  pub t : Int
+}
+pub val struct Four {
+  pub a : Int64
+  pub b : Int64
+  pub c : Int64
+  pub d : Int64
+}
+trait WideId {
+  fn trait_id(self : Self) -> Self
+}
+fn wide(n : Int) -> Wide { Wide::{ p: 1L, q: 2L, r: 3L, s: 4L, t: n } }
+fn dep_wide(n : Int) -> dep::Wide { dep::Wide::{ p: 1L, q: 2L, r: 3L, s: 4L, t: n } }
+fn four(n : Int) -> Four {
+  let k = n.to_int64()
+  Four::{ a: k, b: k + 10L, c: k + 20L, d: k + 30L }
+}
+fn dep_four(n : Int) -> dep::Four {
+  let k = n.to_int64()
+  dep::Four::{ a: k, b: k + 10L, c: k + 20L, d: k + 30L }
+}
+fn copy_tail(v : Wide) -> Wide { v }
+fn copy_if_ret(v : Wide, c : Bool) -> Wide {
+  if c { return v }
+  Wide::{ p: 9L, q: 9L, r: 9L, s: 9L, t: 9 }
+}
+fn copy_match_ret(v : Wide, m : Int) -> Wide {
+  match m {
+    0 => { return v }
+    _ => ()
+  }
+  Wide::{ p: 9L, q: 9L, r: 9L, s: 9L, t: 9 }
+}
+fn Wide::id(self : Wide) -> Wide { self }
+impl WideId for Wide {
+  fn trait_id(self : Wide) -> Wide { self }
+}
+fn some_tail(v : Wide, n : Int) -> Option[Wide] { let mut i = n; while i > 9 { i = i / 3 }; Some(copy_tail(v)) }
+fn some_if(v : Wide, n : Int, c : Bool) -> Option[Wide] { let mut i = n; while i > 9 { i = i / 3 }; Some(copy_if_ret(v, c)) }
+fn some_match(v : Wide, n : Int, m : Int) -> Option[Wide] { let mut i = n; while i > 9 { i = i / 3 }; Some(copy_match_ret(v, m)) }
+fn some_id(v : Wide, n : Int) -> Option[Wide] { let mut i = n; while i > 9 { i = i / 3 }; Some(v.id()) }
+fn some_trait_id(v : Wide, n : Int) -> Option[Wide] { let mut i = n; while i > 9 { i = i / 3 }; Some(v.trait_id()) }
+fn some_xpkg(v : dep::Wide, n : Int) -> Option[dep::Wide] { let mut i = n; while i > 9 { i = i / 3 }; Some(dep::copy_more(v)) }
+fn some_xpkg_id(v : dep::Wide, n : Int) -> Option[dep::Wide] { let mut i = n; while i > 9 { i = i / 3 }; Some(v.id()) }
+fn wrap_four(v : Four) -> Option[Four] { Some(v) }
+fn wrap_four_ok(v : Four) -> Result[Four, Int] { Ok(v) }
+fn wrap_four_if_ret(v : Four, c : Bool) -> Option[Four] {
+  if c { return Some(v) }
+  None
+}
+fn wrap_four_ok_if_ret(v : Four, c : Bool) -> Result[Four, Int] {
+  if c { return Ok(v) }
+  Err(1)
+}
+fn wrap_tup(t : (Int64, Int64)) -> Option[(Int64, Int64)] { Some(t) }
+fn leak_opts(v : Four, xs : Array[Option[Four]], n : Int) -> Unit {
+  let mut i = n; while i > 9 { i = i / 3 }; xs.push(wrap_four(v))
+}
+fn leak_oks(v : Four, xs : Array[Result[Four, Int]], n : Int) -> Unit {
+  let mut i = n; while i > 9 { i = i / 3 }; xs.push(wrap_four_ok(v))
+}
+fn leak_if_opts(v : Four, xs : Array[Option[Four]], n : Int, c : Bool) -> Unit {
+  let mut i = n; while i > 9 { i = i / 3 }; xs.push(wrap_four_if_ret(v, c))
+}
+fn leak_if_oks(v : Four, xs : Array[Result[Four, Int]], n : Int, c : Bool) -> Unit {
+  let mut i = n; while i > 9 { i = i / 3 }; xs.push(wrap_four_ok_if_ret(v, c))
+}
+fn leak_x_opts(v : dep::Four, xs : Array[Option[dep::Four]], n : Int) -> Unit {
+  let mut i = n; while i > 9 { i = i / 3 }; xs.push(dep::wrap_four(v))
+}
+fn leak_x_oks(v : dep::Four, xs : Array[Result[dep::Four, Int]], n : Int) -> Unit {
+  let mut i = n; while i > 9 { i = i / 3 }; xs.push(dep::wrap_four_ok(v))
+}
+fn leak_tups(t : (Int64, Int64), xs : Array[Option[(Int64, Int64)]], n : Int) -> Unit {
+  let mut i = n; while i > 9 { i = i / 3 }; xs.push(wrap_tup(t))
+}
+fn leak_x_tups(t : (Int64, Int64), xs : Array[Option[(Int64, Int64)]], n : Int) -> Unit {
+  let mut i = n; while i > 9 { i = i / 3 }; xs.push(dep::wrap_tup(t))
+}
+fn clobber(depth : Int) -> Int64 {
+  let buf : FixedArray[Int64] = [123456L, 234567L, 345678L, 456789L, 567890L, 678901L, 789012L, 890123L]
+  if depth <= 0 { buf[0] } else { clobber(depth - 1) + buf[depth & 7] }
+}
+fn fill_all(
+  opts : Array[Option[Four]], oks : Array[Result[Four, Int]],
+  if_opts : Array[Option[Four]], if_oks : Array[Result[Four, Int]],
+  x_opts : Array[Option[dep::Four]], x_oks : Array[Result[dep::Four, Int]],
+  tups : Array[Option[(Int64, Int64)]], x_tups : Array[Option[(Int64, Int64)]],
+) -> Unit {
+  for k in 0..<5 {
+    leak_opts(four(k), opts, k)
+    leak_oks(four(k), oks, k)
+    leak_if_opts(four(k), if_opts, k, (k & 1) == 0)
+    leak_if_oks(four(k), if_oks, k, (k & 1) == 1)
+    leak_x_opts(dep_four(k), x_opts, k)
+    leak_x_oks(dep_four(k), x_oks, k)
+    let ki = k.to_int64()
+    leak_tups((ki, ki + 100L), tups, k)
+    leak_x_tups((ki, ki + 200L), x_tups, k)
+  }
+}
+fn main(w : World) -> Unit {
+  let mut m2 = 0
+  for k in 0..<5 {
+    m2 = m2 + (match some_tail(wide(k), k) { Some(v) => v.t; None => 0 })
+    m2 = m2 + (match some_if(wide(k), k, (k & 1) == 0) { Some(v) => v.t; None => 0 })
+    m2 = m2 + (match some_match(wide(k), k, k & 1) { Some(v) => v.t; None => 0 })
+    m2 = m2 + (match some_id(wide(k), k) { Some(v) => v.t; None => 0 })
+    m2 = m2 + (match some_trait_id(wide(k), k) { Some(v) => v.t; None => 0 })
+    m2 = m2 + (match some_xpkg(dep_wide(k), k) { Some(v) => v.t; None => 0 })
+    m2 = m2 + (match some_xpkg_id(dep_wide(k), k) { Some(v) => v.t; None => 0 })
+  }
+  let opts : Array[Option[Four]] = []
+  let oks : Array[Result[Four, Int]] = []
+  let if_opts : Array[Option[Four]] = []
+  let if_oks : Array[Result[Four, Int]] = []
+  let x_opts : Array[Option[dep::Four]] = []
+  let x_oks : Array[Result[dep::Four, Int]] = []
+  let tups : Array[Option[(Int64, Int64)]] = []
+  let x_tups : Array[Option[(Int64, Int64)]] = []
+  fill_all(opts, oks, if_opts, if_oks, x_opts, x_oks, tups, x_tups)
+  let _ = clobber(32)
+  let mut m1 = 0L
+  for x in opts { match x { Some(v) => { m1 = m1 + v.a + v.b + v.c + v.d }; None => () } }
+  for x in oks { match x { Ok(v) => { m1 = m1 + v.a + v.b + v.c + v.d }; Err(_) => () } }
+  for x in if_opts { match x { Some(v) => { m1 = m1 + v.a + v.b + v.c + v.d }; None => () } }
+  for x in if_oks { match x { Ok(v) => { m1 = m1 + v.a + v.b + v.c + v.d }; Err(_) => () } }
+  for x in x_opts { match x { Some(v) => { m1 = m1 + v.a + v.b + v.c + v.d }; None => () } }
+  for x in x_oks { match x { Ok(v) => { m1 = m1 + v.a + v.b + v.c + v.d }; Err(_) => () } }
+  for x in tups { match x { Some(t) => { m1 = m1 + t.0 + t.1 }; None => () } }
+  for x in x_tups { match x { Some(t) => { m1 = m1 + t.0 + t.1 }; None => () } }
+  io_println(w, "c9 m2=" + m2.to_string() + " m1=" + m1.to_string())
+}
+P9A
+CAS_C9="$TMP_DIR/cas_c9"
+for MODE in "" "--release"; do
+  TAG="${MODE#--}"
+  TAG="${TAG:-dev}"
+  PION_CACHE_DIR="$CAS_C9" "$PIONC" build $MODE -o "$TMP_DIR/c9_$TAG" "$TMP_DIR/c9/app"
+  OUT_C9=$("$TMP_DIR/c9_$TAG")
+  echo "p96 Case 9 native $TAG -> $OUT_C9"
+  test "$OUT_C9" = "c9 m2=98 m1=3240"
+  if [ -f "$TMP_DIR/libpionrt_asan.a" ]; then
+    PION_CACHE_DIR="$CAS_C9" "$PIONC" build $MODE --emit-staticlib "$TMP_DIR/libc9_$TAG.a" "$TMP_DIR/c9/app"
+    "$CC_BIN" -fsanitize=address -Wl,--whole-archive "$TMP_DIR/libc9_$TAG.a" -Wl,--no-whole-archive "$TMP_DIR/libpionrt_asan.a" -lm -lpthread -o "$TMP_DIR/c9_asan_$TAG" 2>/dev/null \
+      || "$CC_BIN" -fsanitize=address -Wl,-force_load,"$TMP_DIR/libc9_$TAG.a" "$TMP_DIR/libpionrt_asan.a" -lm -lpthread -o "$TMP_DIR/c9_asan_$TAG"
+    ASAN_C9=$(ASAN_OPTIONS=detect_leaks=1 "$TMP_DIR/c9_asan_$TAG")
+    echo "p96 Case 9 ASan/LSan $TAG -> $ASAN_C9"
+    test "$ASAN_C9" = "c9 m2=98 m1=3240"
+  fi
+  if command -v node >/dev/null 2>&1; then
+    PION_CACHE_DIR="$CAS_C9" "$PIONC" build $MODE --target wasm32 -o "$TMP_DIR/c9_$TAG.wasm" "$TMP_DIR/c9/app"
+    WASM_C9=$(node "$WASM_RT" "$TMP_DIR/c9_$TAG.wasm")
+    echo "p96 Case 9 wasm32 $TAG -> $WASM_C9"
+    test "$WASM_C9" = "c9 m2=98 m1=3240"
+  fi
+done
+echo "p96 Case 9 OK (ret_copy noescape vs inline: mode 1/2, early-return, method, trait impl, xpkg)"

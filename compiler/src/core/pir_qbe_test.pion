@@ -15709,3 +15709,108 @@ test "result_unbox_r2_p0_regressions" {
     i = i + 1
   }
 }
+
+///|
+test "pir_inline_cand rejects ret_copy callees while keeping noescape and leaf inlining" {
+  let dep_src =
+    #|pub val struct Wide {
+    #|  pub p : Int64
+    #|  pub q : Int64
+    #|  pub r : Int64
+    #|  pub s : Int64
+    #|  pub t : Int
+    #|}
+    #|pub val struct Four {
+    #|  pub a : Int64
+    #|  pub b : Int64
+    #|  pub c : Int64
+    #|  pub d : Int64
+    #|}
+    #|pub trait WideId {
+    #|  fn trait_id(self : Self) -> Self
+    #|}
+    #|pub fn copy_tail(v : Wide) -> Wide { v }
+    #|pub fn copy_if_ret(v : Wide, c : Bool) -> Wide {
+    #|  if c { return v }
+    #|  Wide::{ p: 9L, q: 9L, r: 9L, s: 9L, t: 9 }
+    #|}
+    #|pub fn copy_match_ret(v : Wide, n : Int) -> Wide {
+    #|  match n {
+    #|    0 => { return v }
+    #|    _ => ()
+    #|  }
+    #|  Wide::{ p: 9L, q: 9L, r: 9L, s: 9L, t: 9 }
+    #|}
+    #|pub fn Wide::id(self : Wide) -> Wide { self }
+    #|impl WideId for Wide {
+    #|  pub fn trait_id(self : Wide) -> Wide { self }
+    #|}
+    #|pub fn wrap_four(v : Four) -> Option[Four] { Some(v) }
+    #|pub fn wrap_four_ok(v : Four) -> Result[Four, Int] { Ok(v) }
+    #|pub fn wrap_four_if_ret(v : Four, c : Bool) -> Option[Four] {
+    #|  if c { return Some(v) }
+    #|  None
+    #|}
+    #|pub fn wrap_tup(t : (Int64, Int64)) -> Option[(Int64, Int64)] { Some(t) }
+    #|pub fn mk_wide(n : Int) -> Wide {
+    #|  Wide::{ p: 1L, q: 2L, r: 3L, s: 4L, t: n }
+    #|}
+    #|pub fn fwd_wide(v : Wide) -> Wide { copy_tail(v) }
+    #|pub fn read_wide(v : Wide) -> Int { v.t }
+  let dep_cr = check_source_files_with_imports("rcdep", ["rcdep.pion"], [dep_src], [], true)
+  assert_true(dep_cr.diagnostics.length() == 0, check_result_to_json(dep_cr.diagnostics))
+  let stub = emit_pion_stub_ex_tc(dep_cr.pkg, dep_cr.tc, "", "")
+  let stub_cr = check_source_files_with_imports("rcdep", ["rcdep.pionstub"], [stub], [], true)
+  assert_true(stub_cr.diagnostics.length() == 0, check_result_to_json(stub_cr.diagnostics))
+  let no_inl_items = [
+    "copy_tail", "copy_if_ret", "copy_match_ret", "Wide::id",
+    "wrap_four", "wrap_four_ok", "wrap_four_if_ret", "wrap_tup",
+  ]
+  for rel in [false, true] {
+    let g = qbe_new(dep_cr.tc, rel, false)
+    let lg = pir_lg_new(dep_cr.tc, rel)
+    let ctx = PirInlineCtx::{
+      g: g, lg: lg, caller_cost: 0, next_id: 0, budget_used: 0, stack: [], self_fn_key: "", used_init: false,
+      root_body: LBlock::{ stmts: [], tail: None }, root_params: [], root_extra: [], used_names: Map([]),
+    }
+    for nm in no_inl_items {
+      let key = "fn:rcdep::" + nm
+      assert_true(pir_get_inline_cand_in(ctx, key, [], Map([])) is None, "same-pkg must not inline " + nm)
+      assert_eq(pir_get_agg_noescape_mask(g, lg, key), 1L)
+    }
+    assert_eq(pir_get_agg_noescape_mask(g, lg, "implfn:rcdep|rcdep::WideId|rcdep::Wide|trait_id"), 0L)
+    for pos in ["mk_wide", "read_wide"] {
+      assert_true(pir_get_inline_cand_in(ctx, "fn:rcdep::" + pos, [], Map([])) is Some(_), "must keep inlining " + pos)
+    }
+    if rel {
+      assert_true(pir_get_inline_cand_in(ctx, "fn:rcdep::fwd_wide", [], Map([])) is Some(_), "fwd_wide keeps inlining")
+    }
+    assert_eq(pir_get_agg_noescape_mask(g, lg, "fn:rcdep::read_wide"), 1L)
+  }
+  for nm in no_inl_items {
+    assert_eq(sig_xpkg_agg_noescape_mask(stub_cr.tc, nm), 1L)
+  }
+  // Conflicting local `Wide` and `Four` in `rcapp` verify cross-package type qualification.
+  let app_src =
+    #|import "rcdep"
+    #|pub struct Wide { pub x : Int, pub y : Int }
+    #|pub struct Four { pub s : String }
+    #|pub fn touch(w : rcdep::Wide, f : rcdep::Four) -> Int { w.t + f.a.to_int() }
+  let app_cr = check_source_files_with_imports("rcapp", ["rcapp.pion"], [app_src], [imported_pkg_new("rcdep", dep_cr.tc)], true)
+  assert_true(app_cr.diagnostics.length() == 0, check_result_to_json(app_cr.diagnostics))
+  for rel in [false, true] {
+    let g = qbe_new(app_cr.tc, rel, false)
+    let lg = pir_lg_new(app_cr.tc, rel)
+    let ctx = PirInlineCtx::{
+      g: g, lg: lg, caller_cost: 0, next_id: 0, budget_used: 0, stack: [], self_fn_key: "", used_init: false,
+      root_body: LBlock::{ stmts: [], tail: None }, root_params: [], root_extra: [], used_names: Map([]),
+    }
+    for nm in ["copy_tail", "Wide::id", "wrap_four", "wrap_four_ok", "wrap_tup"] {
+      let key = "fn:rcdep::" + nm
+      assert_true(pir_get_inline_cand_in(ctx, key, [], Map([])) is None, "xpkg cold must not inline " + nm)
+      assert_true(pir_get_inline_cand_in(ctx, key, [], Map([])) is None, "xpkg warm must not inline " + nm)
+    }
+    assert_true(pir_get_inline_cand_in(ctx, "fn:rcdep::mk_wide", [], Map([])) is Some(_), "xpkg mk_wide keeps inlining")
+    assert_true(pir_get_inline_cand_in(ctx, "fn:rcdep::read_wide", [], Map([])) is Some(_), "xpkg read_wide keeps inlining")
+  }
+}
