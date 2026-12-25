@@ -61,6 +61,7 @@ LOW_PIONC_HEADROOM_WARN = 1024 * 1024  # Non-fatal [WARN] when a compiler binary
 HOTSPOT_LIMITS = {
     "cli/libsystem_stub.pion": 350,
     "cli/native_link*.pion": 9654,
+    "cli/pkg_check_drv.pion": 360,
     "cli/pkg_rec.pion": 290,
     "cli/ws_dag*.pion": 8210,
     "cli/ws_load*.pion": 10950,
@@ -68,11 +69,13 @@ HOTSPOT_LIMITS = {
     "core/borrow*.pion": 4750,
     "core/fn_facts*.pion": 820,
     "core/pkg_asks.pion": 540,
+    "core/pkg_check.pion": 370,
     "core/pkg_groups.pion": 660,
     "core/pkg_keys.pion": 260,
     "core/sig_p2.pion": 9750,
     "core/sig_p3.pion": 8640,
     "core/sig*.pion": 26950,
+    "core/stub_keep.pion": 340,
     "core/types*.pion": 50000,
     "core/verify*.pion": 4200,
     "core/weak*.pion": 3400,
@@ -585,6 +588,132 @@ def pionc_build_self_test() -> list:
     for label, (path, text) in bad.items():
         if not any("[pionc-build]" in e for e in check_pionc_build(dict(good, **{path: text}))):
             errs.append(f"pionc build self-test: not caught: {label}")
+    return errs
+
+
+# Incremental builds reuse what followed from bodies, so every reader of a body leaves a
+# trace a later build compares (`pkg_asks.pion`, `stub_keep.pion`). A lowered body is
+# handed out by two functions, which start with `pkg_body_read`. A body as written has no
+# such door: its readers are listed here, by function and number of reads, with what
+# records them. A new one is an error until it is shown to be recorded.
+# Every module of core is looked at but those that only check, format, answer questions
+# or work on another representation: nothing they find reaches a stub or an object.
+BODY_OFFLINE = {"core/lean.pion", "core/lint.pion", "core/lint_antifootgun.pion", "core/mutex_fix.pion",
+                "core/query.pion", "core/query_types.pion", "core/reexport.pion", "core/stub_pos.pion"}
+# Lowered functions and inline candidates, not declarations; so are the arms of a match,
+# by any name that a loop over `arms` or an index gives them (`BODY_ARM_RE`).
+BODY_LOWERED_RE = re.compile(r"(?:\blfn|\bclfn|\bcand|\bcands\[ci\]\.2|\br?arms\[[^\]]*\])\.body\b")
+BODY_ARM_RE = re.compile(r"\b(?:for (?:\w+, )?(\w+) in (?:\w+\.)*r?arms\b|let (\w+) = (?:\w+\.)*r?arms\[)")
+BODY_DOORS = {"pir_lower_fn_cached": "core/pir_qbe.pion", "pir_lower_fn_subst": "core/pir_decls.pion"}
+BODY_CACHE_RE = re.compile(r"\b(?:stub_)?pir_fn_cache\b")
+BODY_READS = {
+    # The unit's own functions: their file is in its key.
+    "own": {"collect_file_typed_feff_lines_ctx": 2, "unit_typed_feff_ast_is_stub_panic": 2, "pir_try_emit_fn_decl": 1,
+            "pir_try_emit_extern_fn_decl": 1, "pir_try_emit_test_fn": 1, "pir_try_emit_bench_fn": 3, "qbe_decl_span_lines": 3},
+    # Behind `pkg_body_read`, or a lookup that notes the body (`pkg_asks_read`).
+    "noted": {"pir_lower_fn_subst": 1, "borrow_oi_lower": 2, "pir_get_inline_cand_in": 8, "pir_fn_no_arr_mut_vis": 1,
+              "pir_callee_returns_immortal_str": 1, "pir_get_agg_noescape_mask_in": 1, "pir_resolve_citem": 1},
+    # Generics, and through them only generics: `pkg_generic_reach`.
+    "generic": {"pir_eq_mode": 2, "pir_guard_check_body": 2, "pkg_generic_reach": 1, "qbe_ensure_generic_eq_arith": 1,
+                "qbe_fn_uses_option_depth": 1, "qbe_fn_uses_sync_or_container_inner": 1, "qbe_fn_uses_array_layout_inner": 2,
+                "qbe_fn_uses_map_inner": 1, "qbe_generic_is_canon_unsafe": 2},
+    # Digests that the records are made of.
+    "digest": {"pkg_body_digest": 1, "stub_input_text": 1, "stub_agg_facts": 2, "sig_emit_fn_dep_line": 2},
+    # Compared by `stub_input_text` or as a whole (`StubInputs.masks`).
+    "stub": {"fn_ret_may_pass": 2, "pur_analyze_fn": 5, "sig_feff_noesc_masks_x": 1, "sig_feff_pkg_noesc_masks": 1,
+             "sig_feff_pir_agg_masks": 1, "sig_resolve_xpkg_feff_with_priv": 1},
+    # Worked out again in every build: the text of stubs and signatures.
+    "again": {"fn_hides_callee": 1, "agg_scan_fn": 2, "agg_fn_returns_fresh": 4, "fn_relays_payload": 2, "agg_top_let": 1, "agg_local_moves": 5,
+              "sig_compute_borrow_effect_with_acc": 1, "xpkg_fn_is_inlinable_priv_leaf_view": 3, "xpkg_fn_inline_cost_tc": 2,
+              "xpkg_fn_is_inlinable_priv_leaf_tc": 2, "xpkg_fn_is_inlinable_view": 5, "xpkg_fn_is_inlinable_tc": 2,
+              "impl_inline_result_ok": 2, "stub_collect_reachable_priv_deps": 3, "emit_file_stub_with_syms": 2, "lg_fn_binds_strong": 1},
+    # The checker: what one file's check takes from another's body goes through `fn_facts`
+    # and `#edges`, and a file is checked again, or on demand, before its code is made.
+    "check": {"mg_find_mut_globals": 4, "tc_check_mut_globals_concurrency": 4, "mg_check_boundary_decls": 4, "verify_check_fn": 1,
+              "verify_body_is_closed_pure": 1, "flat_body_returns_fresh": 1, "flat_body_preserves_param": 1,
+              "check_package_with_imports_mapped_plan_qt": 1, "tc_check_pass3_and_finish": 22, "qualify_fn_info": 1},
+    # Only for Lean.
+    "lean": {"lg_lower_fn": 1, "llbc_build": 2, "lg_propagate_all_eq_tparams": 1},
+}
+# Makes, shares and saves of the cache, and an emitted function taking its own entry.
+BODY_CACHE_USES = {"lg_new": 1, "llbc_input_new": 1, "emit_pkg_cache_new": 1, "check_package_with_imports_mapped_plan_qt": 1,
+                   "pir_lower_fn_cached": 3, "pir_try_emit_fn_decl": 2, "pir_lg_new": 1, "qbe_pkg_unit_begin": 2,
+                   "sig_resolve_xpkg_feff_with_priv": 2, "sig_stub_save_pir": 4}
+
+
+def _pion_fns(text: str):
+    """(name, its lines without comments) of each top-level function."""
+    name, lines = "", []
+    for line in text.splitlines():
+        m = re.match(r"(?:pub )?(?:unsafe )?fn\s*(?:\[[^\]]*\]\s*)?([\w:]+)", line)
+        if m:
+            if name:
+                yield name, lines
+            name, lines = m.group(1), []
+        if name:
+            lines.append(re.sub(r"//.*", "", line))
+    if name:
+        yield name, lines
+
+
+def check_body_reads(files: dict) -> list:
+    """files: src-relative path -> text of the compiler's non-test modules."""
+    errs, reads, uses = [], {}, {}
+    allowed = {fn: n for group in BODY_READS.values() for fn, n in group.items()}
+    for path, text in sorted(files.items()):
+        if not path.startswith("core/") or path in BODY_OFFLINE or path.endswith("_test.pion"):
+            continue
+        for fn, lines in _pion_fns(text):
+            body = "\n".join(lines)
+            if BODY_DOORS.get(fn) == path:
+                first = body.partition("{\n")[2].strip().split("\n")[0]
+                if not re.match(r"if !pkg_body_read\(\w+, tc, fd\) \{ return None \}$", first):
+                    errs.append(f"[body-reads] {path}: {fn} must start with if !pkg_body_read(...) {{ return None }}")
+            n = len(re.findall(r"\.body\b", body)) - len(BODY_LOWERED_RE.findall(body))
+            for arm in {a or b for a, b in BODY_ARM_RE.findall(body)}:
+                n -= len(re.findall(rf"(?<![\w.]){arm}\.body\b", body))
+            if n:
+                reads[fn] = reads.get(fn, 0) + n
+            n = len(BODY_CACHE_RE.findall(body))
+            if n:
+                uses[fn] = uses.get(fn, 0) + n
+    for fn, n in sorted(reads.items()):
+        if n > allowed.get(fn, 0):
+            errs.append(f"[body-reads] {fn} reads the body of a declaration {n} times (listed: {allowed.get(fn, 0)}); take it lowered "
+                        "(pir_lower_fn_cached), or show what records the read and list it in BODY_READS")
+    for fn, n in sorted(uses.items()):
+        if n > BODY_CACHE_USES.get(fn, 0):
+            errs.append(f"[body-reads] {fn} goes to the cache of lowered bodies past pkg_body_read; call pir_lower_fn_cached")
+    return errs
+
+
+def body_reads_self_test() -> list:
+    base = {
+        "core/pir_qbe.pion": "fn pir_lower_fn_cached(lg : LG) -> Int {\n  if !pkg_body_read(lg, tc, fd) { return None }\n  lg.pir_fn_cache.get(key)\n}\n",
+        "core/pir_decls.pion": "fn pir_lower_fn_subst(\n  g : LG,\n) -> Int {\n  if !pkg_body_read(g, tc, fd) { return None }\n  lb_stmts(b, fd.body)\n}\n",
+        "core/pir_x.pion": "fn walk(lfn : LFnDef) -> Int {\n  // fd.body is not read\n  for a in arms { walk(a.body) }\n  walk(lfn.body)\n}\n",
+    }
+    door = "  if !pkg_body_read(lg, tc, fd) { return None }\n"
+    bad = {
+        "a new reader of a body": ("core/sig_p2.pion", "fn fresh_look(fd : FnDecl) -> Int {\n  fd.body.length()\n}\n"),
+        "through a lookup": ("core/pir_x.pion", "fn fresh_look(fi : FnInfo) -> Int {\n  scan(fi.decl.body)\n}\n"),
+        "one read more in a listed function": ("core/borrow_oi.pion", "fn borrow_oi_lower(cfd : FnDecl) -> Int {\n  f(cfd.body) + g(cfd.body) + h(cfd.body)\n}\n"),
+        "the cache read directly": ("core/stub_keep.pion", "fn quick(lg : LG) -> Int {\n  lg.pir_fn_cache.get(key)\n}\n"),
+        "the seeds read directly": ("core/pir_x.pion", "fn quick(tc : TypeChecker) -> Int {\n  tc.stub_pir_fn_cache.get(key)\n}\n"),
+        "a door that no longer notes": ("core/pir_qbe.pion", base["core/pir_qbe.pion"].replace(door, "")),
+        "under the name of an arm": ("core/borrow_oi.pion", "fn fresh_look(a : FnDecl) -> Int {\n  scan(a.body)\n}\n"),
+        "next to an arm": ("core/sig_p2.pion", "fn fresh_look(c : FnDecl) -> Int {\n  for a in arms { scan(a.body) }\n  scan(c.body)\n}\n"),
+        "in a module of another name": ("core/inline_rc.pion", "fn fresh_look(fd : FnDecl) -> Int {\n  scan(fd.body)\n}\n"),
+        "in a new module": ("core/fresh.pion", "fn fresh_look(fi : FnInfo) -> Int {\n  scan(fi.decl.body)\n}\n"),
+        "a door that does not stop": ("core/pir_qbe.pion", base["core/pir_qbe.pion"].replace(door, "  let _ = pkg_body_read(lg, tc, fd)\n")),
+        "a door that returns first": ("core/pir_qbe.pion", base["core/pir_qbe.pion"].replace(door, "  if hit { return seed }\n" + door)),
+    }
+    errs = []
+    if check_body_reads(base):
+        errs.append(f"body reads self-test: false positive: {check_body_reads(base)}")
+    for label, (path, text) in bad.items():
+        if not check_body_reads(dict(base, **{path: text})):
+            errs.append(f"body reads self-test: not caught: {label}")
     return errs
 
 
@@ -1463,6 +1592,7 @@ def check_repo(repo_root: str, out_dir: str = "", warnings: list[str] | None = N
                         src_files[sub + "/" + fname] = f.read()
         if "core/cas.pion" in src_files:
             errors.extend(check_cas_class(src_files))
+            errors.extend(check_body_reads(src_files))
 
     # 12. Temporary names: one naming function.
     if os.path.isdir(comp_dir):
@@ -1967,12 +2097,12 @@ def run_self_test() -> int:
             for p in created:
                 os.remove(p)
 
-    seam_errs = index_writes_self_test() + ss_names_self_test() + cli_seams_self_test() + cas_class_self_test() + tmp_names_self_test() + pionc_build_self_test() + size_rows_self_test() + trap_exec_self_test() + sh_func_env_leak_self_test() + rc_stubs_self_test() + rc_stubs_x64_self_test()
+    seam_errs = index_writes_self_test() + ss_names_self_test() + cli_seams_self_test() + cas_class_self_test() + body_reads_self_test() + tmp_names_self_test() + pionc_build_self_test() + size_rows_self_test() + trap_exec_self_test() + sh_func_env_leak_self_test() + rc_stubs_self_test() + rc_stubs_x64_self_test()
     if seam_errs:
         for e in seam_errs:
             print("FAIL self-test: " + e, file=sys.stderr)
         return 1
-    print("[PASS] check-invariants.sh --self-test (clean + 5 indexed tables + ss names: 3 violations + 13 hotspot LOC boundaries + 4 pionc size boundaries + 13 violation gates + borrow cert bridge: 13 violations, 2 accepted forms + cli seams: 14 violations, 7 accepted forms + cas class: 12 violations + tmp names: 5 violations + pionc build: 4 violations + size rows: 7 violations + trap exec: 5 violations + sh func env leak: 22 violations + rc stubs: 7 violations + rc stubs x64: 12 violations)")
+    print("[PASS] check-invariants.sh --self-test (clean + 5 indexed tables + ss names: 3 violations + 13 hotspot LOC boundaries + 4 pionc size boundaries + 13 violation gates + borrow cert bridge: 13 violations, 2 accepted forms + cli seams: 14 violations, 7 accepted forms + cas class: 12 violations + body reads: 7 violations + tmp names: 5 violations + pionc build: 4 violations + size rows: 7 violations + trap exec: 5 violations + sh func env leak: 22 violations + rc stubs: 7 violations + rc stubs x64: 12 violations)")
     return 0
 
 

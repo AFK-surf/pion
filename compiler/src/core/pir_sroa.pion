@@ -759,6 +759,9 @@ fn pir_agg_var_noescape_in_block(
                           ai < 62 => {
                           if self_pi >= 0 && key == self_key && ai == self_pi {
                             true
+                          } else if lg.agg_trace is Some(asked) {
+                            asked.push(key + "#" + ai.to_string())
+                            true
                           } else {
                             if !mask_loaded {
                               let next_depth = if visiting.length() == 0 { 0 } else { depth + 1 }
@@ -843,6 +846,14 @@ fn pir_filter_feff_agg_mask(g : QbeGen, cpkg : String, finfo : FnInfo, raw_mask 
 }
 
 ///|
+/// The body of `lfn` for the analysis of its parameter `name`: without the tail when that
+/// only copies the parameter into the result.
+fn pir_agg_param_body(g : QbeGen, lfn : LFnDef, name : String, ret_copy : Int) -> LBlock {
+  let copied = ret_copy != 0 && (match lfn.body.tail { Some(te) => qbe_ret_copy_var(g, te, ret_copy) == name; None => false })
+  if copied { LBlock::{ stmts: lfn.body.stmts, tail: None } } else { lfn.body }
+}
+
+///|
 /// Demand-driven, memoized, cycle-safe non-escaping immutable-aggregate
 /// parameter bitmask for a single same-package or cross-package PIR callee.
 /// Never scans unrelated functions in the package; direct same-slot
@@ -883,7 +894,7 @@ fn pir_get_agg_noescape_mask_in(
       if fd.body.length() > PIR_LOWER_CACHE_MAX_AST_STMTS {
         let raw_mask = match g.unit_fn_effects.get(item) {
           Some(eff) => eff.agg_noescape_mask
-          None => sig_feff_compute_noescape_masks(fd, fd.receiver_type, [], false).0
+          None => sig_feff_long_mask(lg, key, fd)
         }
         let mask = pir_filter_feff_agg_mask(g, cpkg, finfo, raw_mask)
         lg.pir_agg_noescape_cache.set(key, mask); return mask
@@ -898,8 +909,7 @@ fn pir_get_agg_noescape_mask_in(
           while pi < lfn.params.length() && pi < 62 {
             let p = lfn.params[pi]
             if !p.is_mut && pir_ty_is_stack_agg_param(g, p.ty) {
-              let copied = ret_copy != 0 && (match lfn.body.tail { Some(te) => qbe_ret_copy_var(g, te, ret_copy) == p.name; None => false })
-              let body = if copied { LBlock::{ stmts: lfn.body.stmts, tail: None } } else { lfn.body }
+              let body = pir_agg_param_body(g, lfn, p.name, ret_copy)
               if pir_agg_var_noescape_in_block(g, lg, body, p.name, depth, visiting, local_inc, ret_copy=ret_copy, self_key=key, self_pi=pi) {
                 mask = mask | (1L << pi.to_int64())
               }

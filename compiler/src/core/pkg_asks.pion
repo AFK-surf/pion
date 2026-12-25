@@ -52,6 +52,8 @@ struct PkgJudge {
 /// and collects what it reads.
 struct PkgAsks {
   judge : Option[PkgJudge]
+  /// The package being generated.
+  home : String
   /// Paths of the unit's own files: their functions are no question.
   own : Map[String, Bool]
   asked : Map[String, Bool]
@@ -61,18 +63,20 @@ struct PkgAsks {
   consts : Map[String, Bool]
   /// Bodies that went into an inline candidate.
   bodies : Array[FnDecl]
+  /// Set when the bodies of some files are not checked yet.
+  rest : Option[PkgRest]
 }
 
 ///|
-fn pkg_asks_new(judge : Option[PkgJudge]) -> PkgAsks {
+fn pkg_asks_new(home : String, judge : Option[PkgJudge], rest~ : Option[PkgRest] = None) -> PkgAsks {
   PkgAsks::{
-    judge, own: Map([]), asked: Map([]), order: [], files: Map([]), consts: Map([]), bodies: [],
+    judge, home, own: Map([]), asked: Map([]), order: [], files: Map([]), consts: Map([]), bodies: [], rest,
   }
 }
 
 ///|
-fn pkg_judge_new(g : QbeGen, pkg : Package, hash : (String) -> String) -> PkgJudge {
-  let scratch = pkg_asks_new(None)
+fn pkg_judge_new(g : QbeGen, pkg : Package, hash : (String) -> String, rest~ : Option[PkgRest] = None) -> PkgJudge {
+  let scratch = pkg_asks_new(g.tc.pkg_name, None, rest=rest)
   pir_get_lg(g).asks = Some(scratch)
   let files : Map[String, Int] = Map([])
   let traits : Map[String, String] = Map([])
@@ -142,12 +146,37 @@ fn pkg_judge_forget(j : PkgJudge, lg : LG) -> Unit {
 }
 
 ///|
-/// The judge looked `fd` up: its answer may rest on that body.
-fn pkg_asks_read(g : QbeGen, lg : LG, cpkg : String, fd : FnDecl) -> Unit {
+/// `fd` of `tc` was looked up: an answer of the judge, or the stub being made, may
+/// rest on that body.
+fn pkg_asks_read(lg : LG, tc : TypeChecker, fd : FnDecl) -> Unit {
   match lg.asks {
-    Some(a) if a.judge is None && cpkg == g.tc.pkg_name => a.files.set(fd.span.file, true)
+    Some(a) if a.judge is None && tc.pkg_name == a.home => {
+      a.files.set(fd.span.file, true)
+      if a.rest is Some(r) { pkg_rest_need_fn(r, fd) }
+    }
+    None => if tc.stub_inputs is Some(si) { stub_inputs_read(si, tc, fd) }
     _ => ()
   }
+}
+
+///|
+/// The one way to a lowered body: `pir_lower_fn_cached` and `pir_lower_fn_subst` start
+/// with it, so no caller can take a body that a later build does not know of. Reads of
+/// a body as it was written are listed in `scripts/check-invariants.sh` instead.
+/// `false` when the unit is given up (`pkg_unit_void`): there is no body to give.
+fn pkg_body_read(lg : LG, tc : TypeChecker, fd : FnDecl) -> Bool {
+  match lg.asks {
+    Some(a) if a.judge is Some(_) => pkg_asks_body(lg, tc.pkg_name, fd)
+    _ => pkg_asks_read(lg, tc, fd)
+  }
+  !pkg_unit_void(lg)
+}
+
+///|
+/// A body was not as the record of an earlier check vouched for. What is generated
+/// now is thrown away and the package checked whole, so nothing more is lowered.
+fn pkg_unit_void(lg : LG) -> Bool {
+  match lg.asks { Some(a) => (match a.rest { Some(r) => !r.ok; None => false }); None => false }
 }
 
 ///|
@@ -179,7 +208,7 @@ fn pkg_ask_immortal_ret(a : PkgAsks, key : String) -> Bool {
 fn pkg_ask_may_pass(a : PkgAsks, item : String, fd : FnDecl) -> Bool {
   let at = match a.judge { Some(j) => pkg_fn_at(j, fd); None => "" }
   pkg_ask_bool(a, "S" + at, fn(g, lg) {
-    pkg_asks_read(g, lg, g.tc.pkg_name, fd)
+    pkg_asks_read(lg, g.tc, fd)
     qbe_sret_fn_may_pass(g, g.tc.pkg_name, item, g.tc, fd)
   })
 }
@@ -265,7 +294,10 @@ fn pkg_asks_body(lg : LG, cpkg : String, fd : FnDecl) -> Unit {
   let a = match lg.asks { Some(a) if a.judge is Some(_) => a; _ => return }
   let j = match a.judge { Some(j) => j; None => return }
   if cpkg != "" && cpkg != j.g.tc.pkg_name { return }
-  if fd.type_params.length() == 0 && a.own.contains(fd.span.file) { return }
+  if fd.type_params.length() == 0 {
+    if a.own.contains(fd.span.file) { return }
+    if a.rest is Some(r) { pkg_rest_need_fn(r, fd) }
+  }
   pkg_ask_body(a, j, fd)
 }
 
@@ -432,7 +464,7 @@ fn pkg_ask_line(j : PkgJudge, q : String) -> String {
 /// or "" when it cannot be asked again.
 fn pkg_ask_again(j : PkgJudge, q : String) -> String {
   if j.lines.get(q) is Some(line) { return line }
-  let a = pkg_asks_new(Some(j))
+  let a = pkg_asks_new(j.g.tc.pkg_name, Some(j))
   let key = slice_str(q, 1, q.length())
   match slice_str(q, 0, 1) {
     "I" => {

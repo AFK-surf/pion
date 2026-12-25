@@ -48,6 +48,15 @@ let PUR_BUSY : Int = 8
 let PUR_CAP : Int = 16
 
 ///|
+/// A pure function's flags carry from this bit on the length of its longest
+/// chain of calls, so a remembered callee is cut off where a new one would be.
+let PUR_HEIGHT : Int = 8
+
+///|
+/// In the memo: a function whose body this check has not looked at.
+let PUR_UNSEEN : Int = -1
+
+///|
 /// Call-chain depth guard (cycles are cut by `PUR_BUSY`; this only bounds
 /// the recursion of the analysis itself).
 let PUR_MAX_DEPTH : Int = 64
@@ -123,6 +132,7 @@ fn pur_flags_str(f : Int) -> String {
 fn pure_mark_lines(pkg : Package, tc_opt : Option[TypeChecker], keep_priv_fns : Map[String, Bool]) -> String {
   let sb = StringBuilder()
   match tc_opt {
+    Some(tc) if stub_inputs_kept(tc) is Some(k) => { for l in k.pure { sb.write_string(PURE_MARK + l + "\n") } }
     Some(tc) if !tc.from_stub => {
       let keys : Array[String] = []
       let seen : Map[String, Bool] = Map([])
@@ -187,6 +197,8 @@ struct PurCtx {
   in_fn : Bool
   mut impure : Bool
   mut capped : Bool
+  /// The longest chain of calls below the body.
+  mut height : Int
 }
 
 ///|
@@ -202,6 +214,7 @@ fn pur_ctx_new(tc : TypeChecker, depth : Int, outer : Array[Map[String, Int]], i
     in_fn,
     impure: false,
     capped: false,
+    height: 0,
   }
 }
 
@@ -262,6 +275,8 @@ fn pur_note(ctx : PurCtx, f : Int) -> Int {
   if (f & PUR_CAP) != 0 {
     ctx.capped = true
   }
+  let below = (f >> PUR_HEIGHT) + 1
+  if below > ctx.height { ctx.height = below }
   f
 }
 
@@ -270,7 +285,14 @@ fn pur_note(ctx : PurCtx, f : Int) -> Int {
 /// (`PUR_CAP` set when the answer was cut off by the depth guard).
 pub fn pur_fn_flags(tc : TypeChecker, key : String, depth : Int) -> Int {
   match tc.pure_memo.get(key) {
-    Some(v) => return if (v & PUR_BUSY) != 0 { 0 } else { v & (PUR_P | PUR_R) }
+    Some(v) => {
+      if v == PUR_UNSEEN {
+        if tc.stub_inputs is Some(si) { si.stale = true }
+        return 0
+      }
+      if (v & PUR_BUSY) != 0 { return 0 }
+      return if depth + (v >> PUR_HEIGHT) > PUR_MAX_DEPTH { PUR_CAP } else { v & (-1 << PUR_HEIGHT | PUR_P | PUR_R) }
+    }
     None => ()
   }
   if depth > PUR_MAX_DEPTH {
@@ -298,10 +320,18 @@ pub fn pur_fn_flags(tc : TypeChecker, key : String, depth : Int) -> Int {
   let f = pur_analyze_fn(tc, fi, depth)
   if (f & PUR_CAP) != 0 {
     tc.pure_memo.remove(key)
+    // What a stub takes from the chain is then not among its marks.
+    if tc.stub_inputs is Some(si) { si.stale = true }
     return f
   }
   tc.pure_memo.set(key, f | PUR_DONE)
   f
+}
+
+///|
+/// The flags of `key` in `tc`: as its stub has them when that is another package.
+fn pur_far_flags(ctx : PurCtx, tc : TypeChecker, key : String) -> Int {
+  if tc.pkg_name == ctx.tc.pkg_name { pur_fn_flags(tc, key, ctx.depth + 1) } else { pur_fn_flags(tc, key, 0) & (PUR_P | PUR_R) }
 }
 
 ///|
@@ -362,7 +392,7 @@ fn pur_analyze_fn(tc : TypeChecker, fi : FnInfo, depth : Int) -> Int {
   if ctx.impure {
     return cap
   }
-  cap | (if fresh_ret { PUR_P | PUR_R } else { PUR_P })
+  cap | (ctx.height << PUR_HEIGHT) | (if fresh_ret { PUR_P | PUR_R } else { PUR_P })
 }
 
 ///|
@@ -1053,14 +1083,14 @@ fn pur_call_flags(ctx : PurCtx, callee : Expr) -> Int {
       if has_qual_sep(q) {
         let qp = split_qual_name(q)
         return match resolve_alias_pkg(tc, qp.prefix) {
-          Some(ip) => pur_fn_flags(ip.tc, qp.name + "::" + m, ctx.depth + 1)
+          Some(ip) => pur_far_flags(ctx, ip.tc, qp.name + "::" + m)
           None => 0
         }
       }
       match resolve_alias_pkg(tc, q) {
         Some(ip) =>
         return if ip.tc.fns.contains(m) {
-          pur_fn_flags(ip.tc, m, ctx.depth + 1)
+          pur_far_flags(ctx, ip.tc, m)
         } else if ip.tc.variant_to_enum.contains(m) {
           PUR_P
         } else {
@@ -1107,7 +1137,7 @@ fn pur_method_flags(ctx : PurCtx, obj : Expr, m : String) -> Int {
   match pur_ty(ctx, obj) {
     Some(TStruct(n, _)) | Some(TEnum(n, _)) =>
     match pur_type_owner(ctx, n) {
-      Some((otc, ln, _)) => pur_fn_flags(otc, ln + "::" + m, ctx.depth + 1)
+      Some((otc, ln, _)) => pur_far_flags(ctx, otc, ln + "::" + m)
       None => 0
     }
     Some(t) => {

@@ -1,0 +1,601 @@
+///|
+fn pc_eq(got : String, want : String) -> Unit {
+  if got != want { panic("got:\n" + got + "\nwant:\n" + want) }
+}
+
+///|
+fn pc_files(srcs : Array[String]) -> Array[SourceFile] {
+  let out : Array[SourceFile] = []
+  for i in 0..srcs.length() {
+    let pr = parse_source("f" + i.to_string() + ".pion", srcs[i])
+    if pr.diagnostics.length() > 0 { panic(check_result_to_json(pr.diagnostics)) }
+    out.push(pr.file)
+  }
+  out
+}
+
+///|
+struct PcWhole {
+  json : String
+  cr : CheckedPackage
+  rows : Array[Array[String]]
+}
+
+///|
+/// A check of every file, and the rows it leaves.
+fn pc_whole(srcs : Array[String], imports : Array[ImportedPkg]) -> PcWhole {
+  let edges : Map[Int, Array[String]] = Map([])
+  let aliases : Array[String] = []
+  for ip in imports { aliases.push(ip.name) }
+  let cr = check_package_with_imports_mapped_plan_qt(
+    Package::{ name: "pc", files: pc_files(srcs) }, [], imports, aliases, aliases, true, false, None, false, 0, Map([]), false,
+    mg_edges=Some(edges),
+  )
+  PcWhole::{ json: check_result_to_json(cr.diagnostics), cr: cr, rows: pkg_check_rows(cr.pkg, cr.tc, [], [], edges) }
+}
+
+///|
+/// What the package tells other packages and its own boundaries about mutable globals.
+fn pc_told(tc : TypeChecker) -> String {
+  let out : Array[String] = []
+  for k in tc.mut_global_exports.keys() { out.push("export " + k + " = " + tc.mut_global_exports.get(k).unwrap_or("")) }
+  for k in tc.mg_tp_obligs.keys() {
+    let ms = tc.mg_tp_obligs.get(k).unwrap_or([]).copy()
+    sig_sort_strs_fast(ms)
+    out.push("needs " + k + " = " + ms.join(","))
+  }
+  sig_sort_strs_fast(out)
+  out.join("\n")
+}
+
+///|
+/// How a build that finds the rows `kept` of `before` ends at `after`: "some" when the
+/// changed files settle it, "all" when it checks every file, "declarations" when its
+/// rows are not even looked at. A panic where it takes for good what a check of every
+/// file does not, or tells other packages something else.
+fn pc_edit(before : Array[String], after : Array[String], imports : Array[ImportedPkg], kept : Array[Array[String]], want : PcWhole) -> String {
+  match pc_try(before, after, imports, kept, want) {
+    Ok((how, now)) => {
+      for i in 0..now.length() { pc_eq(i.to_string() + pc_edge_rows(now[i]).join("\n"), i.to_string() + pc_edge_rows(want.rows[i]).join("\n")) }
+      how
+    }
+    Err(why) => panic(why)
+  }
+}
+
+///|
+fn pc_again(
+  name : String, files : Array[SourceFile], imported : Array[ImportedPkg], aliases : Array[String], targets : Array[String],
+  changed : Array[Bool], kept : Array[Array[String]],
+) -> Option[(CheckedPackage, Array[Array[String]])] {
+  let (cr, rows) = pkg_check_again(name, files, imported, aliases, targets, changed, kept)
+  Some((cr, rows?))
+}
+
+///|
+fn pc_try(before : Array[String], after : Array[String], imports : Array[ImportedPkg], kept : Array[Array[String]], want : PcWhole) -> Result[(String, Array[Array[String]]), String] {
+  let files = pc_files(after)
+  if emit_all_sigs(Package::{ name: "pc", files: pc_files(before) }) != emit_all_sigs(Package::{ name: "pc", files: files }) {
+    return Ok(("declarations", []))
+  }
+  let changed : Array[Bool] = []
+  for i in 0..after.length() { changed.push(before[i] != after[i]) }
+  let aliases : Array[String] = []
+  for ip in imports { aliases.push(ip.name) }
+  match pc_again("pc", files, imports, aliases, aliases, changed, kept) {
+    None => Ok(("all", []))
+    Some((cr, now)) => {
+      if want.json != PC_CLEAN { return Err("missed " + want.json) }
+      if pc_told(cr.tc) != pc_told(want.cr.tc) { return Err("told:\n" + pc_told(cr.tc) + "\nwant:\n" + pc_told(want.cr.tc)) }
+      Ok(("some", now))
+    }
+  }
+}
+
+///|
+let PC_CLEAN : String = "{\"ok\":true,\"diagnostics\":[]}"
+
+///|
+fn pc_edge_rows(rows : Array[String]) -> Array[String] {
+  let out : Array[String] = []
+  for l in rows { if starts_with_str(l, "#edge") { out.push(l) } }
+  out
+}
+
+///|
+fn pc_up() -> ImportedPkg {
+  let src =
+  #|pub let NUMS : Array[Int] = [1, 2]
+  #|pub struct Item { pub n : Int }
+  #|pub fn Item::show(self : Item) -> Int { self.n }
+  #|pub fn Item::fresh() -> Item { Item::{ n: 0 } }
+  #|impl Eq for Item { fn equal(self : Item, other : Item) -> Bool { self.n == other.n } }
+  #|pub fn tally(x : Int) -> Int { NUMS.push(x); NUMS.length() }
+  #|pub fn[T] keep(x : T) -> T { x }
+  #|pub fn preset(x~ : Int = 3) -> Int { x }
+  let cr = check_source_files_with_imports("up", ["up.pion"], [src + "\n"], [], true)
+  if cr.diagnostics.length() > 0 { panic(check_result_to_json(cr.diagnostics)) }
+  imported_pkg_new("up", cr.tc)
+}
+
+///|
+/// Files that reach each other in every way the mutable-global check follows.
+fn pc_web() -> Array[String] {
+  let decls =
+  #|let LOG : Array[Int] = []
+  #|let TABLE : Array[Int] = [1, 2, 3]
+  #|pub trait Job { fn run(self) -> Int }
+  #|pub struct Quiet { pub n : Int }
+  #|pub struct Loud { pub n : Int }
+  #|pub struct Pair[A, B] { pub a : A, pub b : B }
+  #|#derive(Eq)
+  #|pub struct Wrap[T] { pub v : T }
+  #|#derive(Eq)
+  #|pub struct Flat { pub q : Quiet }
+  #|let HELD : Array[Array[Int]] = []
+  #|#verify
+  #|pub fn both(mut a : Array[Int], b : Array[Int]) -> Unit { a.push(b[0]) }
+  #|#derive(Eq)
+  #|pub enum Either { L(Quiet), R(Int) }
+  let impls =
+  #|impl Job for Quiet { fn run(self : Quiet) -> Int { self.n } }
+  #|impl Job for Loud { fn run(self : Loud) -> Int { note(self.n) } }
+  #|impl Eq for Quiet { fn equal(self : Quiet, other : Quiet) -> Bool { same(self.n, other.n) } }
+  #|impl[A : Eq, B] Eq for Pair[A, B] { fn equal(self : Pair[A, B], other : Pair[A, B]) -> Bool { self.a == other.a } }
+  let leaves =
+  #|pub fn note(x : Int) -> Int { x + 1 }
+  #|pub fn same(x : Int, y : Int) -> Bool { x == y }
+  #|pub fn size() -> Int { TABLE.length() }
+  #|pub fn stash(xs : Array[Int]) -> Unit { xs.push(1) }
+  #|pub fn made() -> Array[Int] { [1, 2] }
+  #|let FN : (Int) -> Int = fn(x : Int) -> Int { note(x) }
+  let generic =
+  #|pub fn[T : Job] go(x : T) -> Int { x.run() }
+  #|pub fn[T : Job] twice(x : T) -> Int { go(x) + go(x) }
+  #|pub fn[T : Eq] alike(x : T, y : T) -> Bool { x == y }
+  let crossing =
+  #|pub fn[T : Job + Send] straight(s : Scope, x : T) -> Unit { spawn(s, fn() -> Unit { ignore(x.run()) }) }
+  #|pub fn[T : Job + Send] held(s : Scope, x : T) -> Unit { let g = fn() -> Unit { ignore(x.run() + go(x)) }; spawn(s, g) }
+  #|pub fn[T : Job] locked(m : Mutex[T]) -> Unit { m.with_lock(fn(x : T) -> Unit { ignore(x.run() + go(x)) }) }
+  #|pub fn[T : Job + Send] off(s : Scope, x : T) -> Unit { spawn(s, fn() -> Unit { ignore(go(x)) }) }
+  let user =
+  #|import "up"
+  #|pub fn quiet_one() -> Int { go(Quiet::{ n: 1 }) }
+  #|pub fn pairs() -> Bool { alike(Pair::{ a: Quiet::{ n: 1 }, b: "x" }, Pair::{ a: Quiet::{ n: 2 }, b: "y" }) }
+  #|pub fn wraps() -> Bool { Wrap::{ v: Quiet::{ n: 1 } } == Wrap::{ v: Quiet::{ n: 2 } } }
+  #|pub fn eithers(x : Either) -> Bool { alike(x, L(Quiet::{ n: 3 })) }
+  #|pub fn either_eq(x : Either) -> Bool { x == R(1) }
+  #|pub fn flats() -> Bool { Flat::{ q: Quiet::{ n: 1 } } == Flat::{ q: Quiet::{ n: 2 } } }
+  #|pub fn merged(mut x : Array[Int]) -> Unit { both(mut x, made()) }
+  #|pub fn direct() -> Int { Loud::{ n: 1 }.run() + up::Item::{ n: 1 }.show() + up::Item::fresh().n }
+  #|pub fn from_up() -> Int { up::tally(2) + up::NUMS.length() + up::keep(Quiet::{ n: 1 }).n + up::preset() }
+  #|pub fn up_eq() -> Bool { up::Item::{ n: 1 } == up::Item::{ n: 2 } }
+  #|pub fn dynamic(x : dyn Job) -> Int { x.run() }
+  #|pub fn loud() -> Int { let j : dyn Job = Loud::{ n: 2 }; dynamic(j) }
+  #|pub fn preset(x~ : Int = note(4)) -> Int { x }
+  #|pub fn through(f : (Int) -> Int) -> Int { f(2) }
+  #|pub fn passed() -> Int { let g = note; through(g) + through(fn(x : Int) -> Int { note(x) }) + FN(3) }
+  #|#any_thread
+  #|pub extern "C" fn entry() -> Int { size() }
+  let edge =
+  #|pub fn start(w : World) -> Int {
+  #|  scope(w, fn(s : Scope) -> Unit {
+  #|    spawn(s, fn() -> Unit { ignore(quiet_one()) })
+  #|    off(s, Quiet::{ n: 5 })
+  #|  })
+  #|  let m = Mutex::new([1])
+  #|  m.with_lock(fn(xs : Array[Int]) -> Unit { xs.push(size()); stash(xs) })
+  #|  0
+  #|}
+  [decls + "\n", impls + "\n", leaves + "\n", generic + "\n", crossing + "\n", user + "\n", edge + "\n"]
+}
+
+///|
+/// An edge as text that does not depend on the run: a type by its name.
+fn pc_edge_text(tc : TypeChecker, edges : Array[String]) -> Array[String] {
+  let out : Array[String] = []
+  for e in edges {
+    let t = if starts_with_str(e, "tpi_ty:") {
+      let (idx, slot) = mg_split_pipe(slice_str(e, 7, e.length()))
+      "tpi_ty:" + ty_to_string(tc.mg_tp_inst_tys[idx.to_int().unwrap_or(0)]) + "|" + slot
+    } else { e }
+    if !str_arr_contains(out, t) { out.push(t) }
+  }
+  out
+}
+
+///|
+test "package check: the edges read back are the ones the bodies have" {
+  let w = pc_whole(pc_web(), [pc_up()])
+  pc_eq(w.json, PC_CLEAN)
+  let tc = w.cr.tc
+  let sb = mg_shadow_buf_new(tc, mg_build_top_defs(tc))
+  let mut nodes = 0
+  let kinds : Map[String, Bool] = Map([])
+  for fi in 0..w.rows.length() {
+    let kept = mg_file_edges_new(tc, fi, true, w.rows, Some(Map([])))
+    let compare = fn(key : String, collect : (Array[String]) -> Unit) {
+      let found : Array[String] = []
+      collect(found)
+      let here = pc_edge_text(tc, found)
+      let back = pc_edge_text(tc, mg_node_edges(tc, kept, key, fn(_ : Array[String]) -> Unit { panic("collected") }))
+      pc_eq(key + ": " + back.join(" "), key + ": " + here.join(" "))
+      nodes = nodes + 1
+      for e in here { kinds.set(slice_str(e, 0, if e.index_of(":") < 0 { e.length() } else { e.index_of(":") }), true) }
+    }
+    let params = fn(ps : Array[Param], key : String) {
+      for pi in 0..ps.length() {
+        match ps[pi].default_expr {
+          Some(dv) => compare("d:" + key + "#" + pi.to_string(), fn(es : Array[String]) -> Unit { mg_collect_edges_expr(tc, dv, sb, es, false) })
+          None => ()
+        }
+        mg_shadow_buf_push(sb, ps[pi].name)
+      }
+    }
+    for d in w.cr.pkg.files[fi].decls {
+      match d {
+        DFn(fd) => {
+          tc.cur_send_tparams = tc.fn_send_tparams.get(span_key(fd.span)).unwrap_or([])
+          params(fd.params, "f:" + fd.name)
+          compare("f:" + fd.name, fn(es : Array[String]) -> Unit { mg_collect_edges_stmts(tc, fd.body, sb, es, false) })
+        }
+        DExternFn(ed) => compare("f:" + ed.name, fn(es : Array[String]) -> Unit { mg_collect_edges_stmts(tc, ed.body, sb, es, false) })
+        DImpl(id) => { for md in id.methods {
+          tc.cur_send_tparams = tc.fn_send_tparams.get(span_key(md.span)).unwrap_or([])
+          let key = "it:" + canon_trait_name(tc, id.trait_name) + "|" + id.target_type + "|" + md.name
+          params(md.params, key)
+          compare(key, fn(es : Array[String]) -> Unit { mg_collect_edges_stmts(tc, md.body, sb, es, false) })
+        } }
+        DConst(cd) if cd.name != "TABLE" => compare("c:" + cd.name, fn(es : Array[String]) -> Unit { mg_collect_edges_expr(tc, cd.value, sb, es, false) })
+        _ => ()
+      }
+      mg_shadow_buf_reset(sb)
+    }
+  }
+  let ks = kinds.keys()
+  sig_sort_strs_fast(ks)
+  pc_eq(ks.join(" "), "c dyn_m eq_e eq_s ext f i it lk_tpc lk_tpf m mv_tpc mv_tpf sp_tpc sp_tpf tpc tpf tpi_ty")
+  assert_true(nodes > 30, nodes.to_string())
+}
+
+///|
+/// `pc_web` with `from` replaced by `to`, which is there once.
+fn pc_with(web : Array[String], from : String, to : String) -> Array[String] {
+  let out : Array[String] = []
+  let mut n = 0
+  for src in web { if src.contains(from) { n = n + 1 }; out.push(src.replace(from, to)) }
+  pc_eq(from + ": " + n.to_string(), from + ": 1")
+  out
+}
+
+///|
+/// `pc_web` where `note` writes `LOG`: nothing a thread runs reaches it yet.
+fn pc_loud_web() -> Array[String] {
+  pc_with(pc_web(), "note(x : Int) -> Int { x + 1 }", "note(x : Int) -> Int { LOG.push(x); x }")
+}
+
+///|
+/// Edits of one body: what is replaced, by what, and whether every file is checked.
+fn pc_edits() -> Array[(String, String, Bool)] {
+  [
+    ("{ LOG.push(x); x }", "{ x + 2 }", false), ("{ LOG.push(x); x }", "{ LOG.push(2); x }", false),
+    // A thread in another file now reaches `LOG`: at once, and through a third file.
+    ("size() -> Int { TABLE", "size() -> Int { LOG.push(1); TABLE", true),
+    ("run(self : Quiet) -> Int { self.n }", "run(self : Quiet) -> Int { note(self.n) }", true),
+    ("size() -> Int { TABLE", "size() -> Int { note(1); TABLE", true),
+    // The type argument of a bounded generic, and what a function value holds.
+    ("quiet_one() -> Int { go(Quiet::{ n: 1 }) }", "quiet_one() -> Int { go(Loud::{ n: 1 }) }", true),
+    ("quiet_one() -> Int { go(Quiet::{ n: 1 }) }", "quiet_one() -> Int { through(note) }", true),
+    ("quiet_one() -> Int { go(Quiet::{ n: 1 }) }", "quiet_one() -> Int { preset() }", true),
+    ("quiet_one() -> Int { go(Quiet::{ n: 1 }) }", "quiet_one() -> Int { up::tally(1) }", true),
+    ("same(x : Int, y : Int) -> Bool { x == y }", "same(x : Int, y : Int) -> Bool { note(x) == y }", false),
+    ("dynamic(x : dyn Job) -> Int { x.run() }", "dynamic(x : dyn Job) -> Int { x.run() + 1 }", false),
+    ("eithers(x : Either) -> Bool { alike(x, L(Quiet::{ n: 3 })) }", "eithers(x : Either) -> Bool { alike(1, 2) }", false),
+    // What a lock guards gets out, and an argument is no longer apart from the other.
+    ("stash(xs : Array[Int]) -> Unit { xs.push(1) }", "stash(xs : Array[Int]) -> Unit { HELD.push(xs) }", true),
+    ("made() -> Array[Int] { [1, 2] }", "made() -> Array[Int] { TABLE }", true),
+    ("made() -> Array[Int] { [1, 2] }", "made() -> Array[Int] { [1, 2, 3] }", false),
+    ("xs.push(size())", "xs.push(note(1))", false),
+  ]
+}
+
+///|
+test "package check: one edited body is judged as by a check of every file" {
+  let ups = [pc_up()]
+  let web = pc_loud_web()
+  let was = pc_whole(web, ups)
+  pc_eq(was.json, PC_CLEAN)
+  let mut some = 0
+  for e in pc_edits() {
+    let (from, to, all) = e
+    let after = pc_with(web, from, to)
+    let want = pc_whole(after, ups)
+    pc_eq(to + pc_edit(web, after, ups, was.rows, want), to + (if all { "all" } else { "some" }))
+    if all { assert_true(want.json != PC_CLEAN, to + want.json) } else {
+      some = some + 1
+      // And back, from what this check left.
+      pc_eq(pc_edit(after, web, ups, want.rows, was), "some")
+    }
+  }
+  pc_eq(some.to_string(), "7")
+}
+
+///|
+/// `rows` without the kept edges `gone` names by their start.
+fn pc_forget(rows : Array[Array[String]], gone : Array[String]) -> Array[Array[String]] {
+  let out : Array[Array[String]] = []
+  for file in rows {
+    let mine : Array[String] = []
+    for l in file {
+      if !starts_with_str(l, "#edge") { mine.push(l); continue }
+      let nodes : Array[String] = []
+      for node in l.split("\r") {
+        let keep : Array[String] = []
+        for i, part in node.split("\t") {
+          let mut lost = false
+          if i > 0 { for g in gone { if starts_with_str(part, g) { lost = true } } }
+          if !lost { keep.push(part) }
+        }
+        nodes.push(keep.join("\t"))
+      }
+      mine.push(nodes.join("\r"))
+    }
+    out.push(mine)
+  }
+  out
+}
+
+///|
+test "package check: no kind of kept edge can be left out" {
+  let ups = [pc_up()]
+  let web = pc_loud_web()
+  let was = pc_whole(web, ups)
+  let wants : Array[(Array[String], PcWhole)] = []
+  for e in pc_edits() {
+    let (from, to, _) = e
+    let after = pc_with(web, from, to)
+    wants.push((after, pc_whole(after, ups)))
+  }
+  let unseen : Array[String] = []
+  // A method call leaves `m:`, `i:` and `it:`, any of which leads to the method.
+  // What a thread or a lock needs of a type parameter is found in files with a boundary
+  // alone, and those are always checked.
+  for file in was.rows {
+    if str_arr_contains(file, "#mg B") || str_arr_contains(file, "#mg BD") { continue }
+    for l in file {
+      for e in l.split("\t") { assert_true(!starts_with_str(e, "sp_") && !starts_with_str(e, "mv_") && !starts_with_str(e, "lk_"), l) }
+    }
+  }
+  for kind in ["c:", "dyn_m:", "eq_e:", "eq_s:", "ext:", "f:", "m: i: b: it:", "tpc:", "tpf:", "tpi_ty:"] {
+    let kept = pc_forget(was.rows, kind.split(" "))
+    let mut seen = false
+    for w in wants {
+      let (after, want) = w
+      if pc_try(web, after, ups, kept, want) is Err(_) { seen = true; break }
+    }
+    if !seen { unseen.push(kind) }
+  }
+  pc_eq(unseen.join(" "), "")
+}
+
+///|
+/// The code of every unit of `srcs`, one file to a group: from a check of every file,
+/// or from one of the files `first` with the others checked as they are needed. The
+/// first wave runs in the order `back` says.
+fn pc_code(srcs : Array[String], imports : Array[ImportedPkg], first : Option[Array[Bool]], back : Bool) -> Array[String] {
+  let was = pc_whole(srcs, imports)
+  pc_eq(was.json, PC_CLEAN)
+  let aliases : Array[String] = []
+  for ip in imports { aliases.push(ip.name) }
+  let (cr, rest) = match first {
+    None => (was.cr, None)
+    Some(changed) => match pc_again("pc", pc_files(srcs), imports, aliases, aliases, changed, was.rows) {
+      Some((cr, _)) => {
+        for name in was.cr.tc.const_init_order { cr.tc.const_init_order.push(name) }
+        (cr, Some(pkg_rest_new(cr, pkg_check_files(changed, was.rows))))
+      }
+      None => panic("not settled")
+    }
+  }
+  let one = qbe_pkg_groups(cr.pkg, cr.tc, true, "amd64_sysv", embed_table_empty(), rest=rest)
+  let files : Array[Array[Int]] = []
+  for i in 0..srcs.length() { files.push([i]) }
+  let gs = QbePkgGroups::{ ..one, files, shards: 0 }
+  let count = qbe_pkg_unit_count(gs)
+  let out = Array::make(count, "")
+  for i in 0..<count {
+    let u = if back && i < count - 1 { count - 2 - i } else { i }
+    out[u] = asks_emit(cr, gs, u)
+  }
+  if rest is Some(r) { assert_true(r.ok, "a body was not as vouched for") }
+  out
+}
+
+///|
+test "package check: bodies checked when they are needed give the same code" {
+  for part in [(pc_web(), [pc_up()]), (keys_texts(), [])] {
+    let (srcs, ups) = part
+    let want = pc_code(srcs, ups, None, false)
+    for changed in 0..<srcs.length() + 1 {
+      let first : Array[Bool] = []
+      for i in 0..srcs.length() { first.push(i == changed) }
+      for back in [false, true] {
+        let got = pc_code(srcs, ups, Some(first), back)
+        for u in 0..want.length() { pc_eq(changed.to_string() + " unit " + u.to_string() + "\n" + got[u], changed.to_string() + " unit " + u.to_string() + "\n" + want[u]) }
+      }
+    }
+  }
+}
+
+///|
+/// The stub of `cr`, with the rows it leaves.
+fn pc_stub(cr : CheckedPackage) -> (String, Array[String]) {
+  stub_inputs_begin(cr.tc, cas_sha256_hex)
+  let stub = emit_pion_stub_ex_tc(cr.pkg, cr.tc, "", "")
+  (stub, stub_input_rows(cr.pkg, cr.tc))
+}
+
+///|
+/// Functions whose effects, purity and aggregate parameters rest on other files.
+fn pc_marked() -> Array[String] {
+  let user =
+  #|pub fn total(p : Point) -> Int { plus(p.x, p.y) + weigh(p) }
+  #|pub fn fill(xs : Array[Int], n : Int) -> Unit { put(xs, plus(n, 1)) }
+  #|pub fn kept(p : Point) -> Point { pass(p) }
+  #|pub fn count(n : Int) -> Int { if n > 0 { back(n - 1) } else { 0 } }
+  #|pub fn rename(b : Name) -> Unit { set_name(b, "x") }
+  #|pub fn area(q : Shape) -> Int { sides(q, 2) }
+  let mid =
+  #|pub struct Point { pub x : Int, pub y : Int, pub tag : String }
+  #|pub struct Name { pub mut text : String, pub mut size : Int }
+  #|pub enum Shape { Round(Point), Flat(Int) }
+  #|pub fn plus(a : Int, b : Int) -> Int { twice(a) + b }
+  #|pub fn weigh(p : Point) -> Int { p.tag.length() + p.x }
+  #|pub fn put(xs : Array[Int], n : Int) -> Unit { xs.push(n) }
+  #|pub fn pass(p : Point) -> Point { p }
+  #|pub fn back(n : Int) -> Int { count(n) }
+  #|fn Point::sum(self : Point) -> Int { self.x + self.y }
+  #|fn hidden(n : Int) -> Int { n * 3 }
+  let low =
+  #|pub fn twice(n : Int) -> Int { n * 2 }
+  #|pub fn set_name(b : Name, s : String) -> Unit { b.text = s }
+  #|pub fn sides(q : Shape, n : Int) -> Int { match q { Round(p) => weigh(p) * n, Flat(k) => k } }
+  #|pub fn alone(n : Int) -> Int { let mut s = 0; for i in 0..<n { s = s + i }; s }
+  #|pub fn sink(p : Point, out : Array[Point]) -> Int { let b = Point::{ x: 1, y: 2, tag: "t" }; out.push(b); p.sum() + b.x }
+  #|pub fn[T : Eq] same(a : T, b : T) -> Int { if a == b { 1 } else { 2 } }
+  [user + "\n", mid + "\n", low + "\n"]
+}
+
+///|
+/// Whether the stub of `after` can take the results of `before`, and does so for good.
+fn pc_stub_kept(before : Array[String], after : Array[String]) -> Bool {
+  let was = pc_whole(before, [])
+  let now = pc_whole(after, [])
+  pc_eq(was.json + now.json, PC_CLEAN + PC_CLEAN)
+  let (old, rows) = pc_stub(was.cr)
+  let (want, want_rows) = pc_stub(now.cr)
+  assert_true(rows.length() == before.length() + 1, "no rows")
+  let changed : Array[Bool] = []
+  for i in 0..after.length() { changed.push(before[i] != after[i]) }
+  match pc_again("pc", pc_files(after), [], [], [], changed, was.rows) {
+    None => panic("not settled")
+    Some((cr, _)) => {
+      if !stub_inputs_hold(cr, rows, old, changed, cas_sha256_hex) { return false }
+      let got = emit_pion_stub_ex_tc(cr.pkg, cr.tc, "", "")
+      if stub_inputs_stale(cr.tc) { return false }
+      pc_eq(got, want)
+      pc_eq(rows.join("\n"), want_rows.join("\n"))
+      true
+    }
+  }
+}
+
+///|
+test "package check: a stub takes the results that an edit left alone" {
+  let web = pc_marked()
+  let got : Array[String] = []
+  let want : Array[String] = []
+  for e in [
+    ("n * 2 }", "n * 3 }", true), ("s = s + i }", "s = s + i * 2 }", true), ("b.text = s }", "b.text = s + s }", true),
+    // Another effect, another callee, no longer pure, another chain of calls.
+    ("b.text = s }", "b.size = 1; b.text = s }", false), ("xs.push(n) }", "ignore(xs.length() + n) }", false),
+    ("n * 2 }", "alone(n) }", false), ("n * 2 }", "ignore(put([1], n)); n }", false), ("{ count(n) }", "{ n }", false),
+    ("twice(a) + b }", "a + b }", false), ("{ p }", "{ Point::{ x: 1, y: p.y, tag: p.tag } }", false),
+    ("weigh(p) * n", "pass(p).x * n", false), ("p.tag.length() + p.x }", "pass(p).x }", false),
+    ("else { 0 } }", "else { 1 } }", true), ("p.sum() + b.x }", "p.sum() * 2 }", true),
+    // A parameter escapes, but not in the syntactic masks; a private function comes into the stub.
+    ("out.push(b)", "out.push(p)", false), ("{ 1 } else { 2 }", "{ hidden(1) } else { 2 }", false),
+  ] {
+    let (from, to, kept) = e
+    let after = pc_with(web, from, to)
+    got.push(to + " " + pc_stub_kept(web, after).to_string() + " " + pc_stub_kept(after, web).to_string())
+    want.push(to + " " + kept.to_string() + " " + kept.to_string())
+  }
+  pc_eq(got.join("\n"), want.join("\n"))
+}
+
+///|
+test "package check: a stub rests on the syntactic mask of a long function" {
+  let user = "pub fn relay(p : Point, out : Array[Point]) -> Int { tall(p, 1, out) + p.x }\n"
+  let low = StringBuilder()
+  low.write_string("pub struct Point { pub x : Int, pub y : Int, pub tag : String }\npub fn tall(p : Point, n : Int, out : Array[Point]) -> Int { let mut s = n; ")
+  for i in 0..20 { low.write_string("s = s * 3 + " + i.to_string() + "; ") }
+  low.write_string("s + p.y }\n")
+  let web = [user, low.to_string()]
+  let got : Array[String] = []
+  for to in ["s * p.y }", "{ let q = p; s + q.y } }", "{ out.push(p); s + p.y } }"] {
+    let after = pc_with(web, "s + p.y }", to)
+    got.push(to + " " + pc_stub_kept(web, after).to_string() + " " + pc_stub_kept(after, web).to_string())
+    // The mask of its body alone, which the analysis takes, is there whatever the
+    // masks of the package are (`bt_shadow` turns those off).
+    let cr = pc_whole(after, []).cr
+    let g = qbe_new(cr.tc, false, false)
+    let lg = pir_lg_new(cr.tc, false)
+    match cr.tc.fns.get("tall") {
+      Some(fi) => got.push(stub_agg_facts(g, lg, fi.decl).split(" ")[0] + " " + stub_agg_facts(g, lg, fi.decl).split(" ")[1])
+      None => panic("no tall")
+    }
+  }
+  pc_eq(got.join("\n"),
+    "s * p.y } true true\nlong 1\n{ let q = p; s + q.y } } false false\nlong 0\n{ out.push(p); s + p.y } } false false\nlong 0")
+}
+
+///|
+test "package check: a chain of calls too long to judge is not kept" {
+  for n in [20, PUR_MAX_DEPTH + 20] {
+    let sb = StringBuilder()
+    for i in 0..n { sb.write_string("pub fn f" + i.to_string() + "(n : Int) -> Int { f" + (i + 1).to_string() + "(n) + 1 }\n") }
+    sb.write_string("pub fn f" + n.to_string() + "(n : Int) -> Int { n }\n")
+    let (_, rows) = pc_stub(pc_whole(["pub fn g(n : Int) -> Int { f0(n) }\n", sb.to_string()], []).cr)
+    pc_eq(rows.length().to_string(), if n == 20 { "3" } else { "0" })
+  }
+}
+
+///|
+/// The order of initialization of `cr`, with the rows it leaves.
+fn pc_order(cr : CheckedPackage) -> (String, Array[String]) {
+  stub_inputs_begin(cr.tc, cas_sha256_hex)
+  let plan = tc_run_const_init_plan(cr.pkg, cr.tc)
+  (plan.order.join(" "), const_order_rows(cr.tc))
+}
+
+///|
+test "package check: the order of initialization is kept while the functions it leads to are as they were" {
+  let user =
+  #|pub let A : Int = first(1)
+  #|pub let D : Int = 5
+  #|pub fn far(n : Int) -> Int { n + D }
+  let lib =
+  #|pub let B : Int = 2 + C
+  #|pub let C : Int = second()
+  #|pub struct P { pub n : Int }
+  #|pub fn P::get(self : P) -> Int { self.n }
+  #|pub fn first(n : Int) -> Int { let p = P::{ n: n }; n + B + p.get() }
+  #|pub fn second() -> Int { 7 }
+  let mut whole = 0
+  for local in ["", "#thread_local\npub let L : Array[Int] = [1]\n"] {
+    let web = [local + user + "\n", lib + "\n"]
+    let was = pc_whole(web, [])
+    let (old, rows) = pc_order(was.cr)
+    pc_eq(rows.length().to_string(), "2")
+    if rows[0].contains("*") { whole = whole + 1 }
+    for e in [
+      ("n + D }", "n + D + D }", true), ("n + B + p.get()", "n + B * 2 + p.get()", true), ("{ 7 }", "{ 8 }", true),
+      ("{ 7 }", "{ D }", false), ("n + B + p.get()", "n + p.get()", false), ("{ self.n }", "{ self.n + D }", false),
+      ("n + D }", "n + first(D) }", local == ""),
+    ] {
+      let (from, to, kept) = e
+      let after = pc_with(web, from, to)
+      let now = pc_whole(after, [])
+      let (want, want_rows) = pc_order(now.cr)
+      let changed = [web[0] != after[0], web[1] != after[1]]
+      let holds = match pc_again("pc", pc_files(after), [], [], [], changed, was.rows) {
+        Some((cr, _)) => const_order_holds(cr, rows, changed, cas_sha256_hex)
+        None => panic("not settled")
+      }
+      pc_eq(to + " " + holds.to_string(), to + " " + kept.to_string())
+      if holds { pc_eq(want + "\n" + want_rows.join("\n"), old + "\n" + rows.join("\n")) }
+    }
+  }
+  pc_eq(whole.to_string(), "1")
+}

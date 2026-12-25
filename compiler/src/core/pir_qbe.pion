@@ -608,7 +608,7 @@ fn pir_lookup_citem_fn(g : QbeGen, lg : LG, key : String) -> Option[(String, Str
     if starts_with_str(key, "implfn:") {
       match pir_lookup_impl_fn(g, lg, key) {
         Some((tc, ii, fi)) => {
-          pkg_asks_read(g, lg, tc.pkg_name, fi.decl)
+          pkg_asks_read(lg, tc, fi.decl)
           let item = "impl:" + ii.decl.trait_name + "::" + ii.decl.target_type + "::" + fi.decl.name
           return Some((tc.pkg_name, item, tc, fi))
         }
@@ -617,21 +617,18 @@ fn pir_lookup_citem_fn(g : QbeGen, lg : LG, key : String) -> Option[(String, Str
     }
     return None
   }
-  let (cpkg, item) = match pir_split_fn_key(g, lg, key) {
-    Some(p) => p
-    None => return None
+  let hit = match lg.citem_fns.get(key) {
+    Some(h) => h
+    None => {
+      let (cpkg, item) = pir_split_fn_key(g, lg, key)?
+      let ctc = lg_tc(lg, cpkg)?
+      let h = (cpkg, item, ctc, lg_find_fn(lg, cpkg, item)?)
+      lg.citem_fns.set(key, h)
+      h
+    }
   }
-  match lg_tc(lg, cpkg) {
-    Some(ctc) =>
-      match lg_find_fn(lg, cpkg, item) {
-        Some(cfi) => {
-          pkg_asks_read(g, lg, cpkg, cfi.decl)
-          Some((cpkg, item, ctc, cfi))
-        }
-        None => None
-      }
-    None => None
-  }
+  pkg_asks_read(lg, hit.2, hit.3.decl)
+  Some(hit)
 }
 
 ///|
@@ -710,11 +707,9 @@ fn pir_expr_immortal_returns_only(e : Expr) -> Bool {
 /// Cached per-package PIR lowering helper so callees referenced from many
 /// callers are lowered at most once per `QbeGen`.
 fn pir_lower_fn_cached(lg : LG, tc : TypeChecker, fd : FnDecl, fi : FnInfo, key : String) -> Option[LFnDef] {
+  if !pkg_body_read(lg, tc, fd) { return None }
   match lg.pir_fn_cache.get(key) {
-    Some(cached) => {
-      if lg.asks is Some(_) { pkg_asks_body(lg, tc.pkg_name, fd) }
-      cached
-    }
+    Some(cached) => cached
     None => {
       if tc.stub_pir_fn_cache.get(key) is Some(seed) { return seed }
       let res = pir_lower_fn_subst(lg, tc, fd, fi, Map([]), key)

@@ -19,20 +19,44 @@ pub struct PkgUnitKeys {
 }
 
 ///|
+pub struct PkgDigests {
+  /// Of the names and declarations, and of the initializers.
+  decls : String
+  inits : String
+  sources : Array[String]
+}
+
+///|
 /// `env` stands for the compiler, the options and the upstream interfaces.
 pub fn qbe_pkg_unit_keys(
-  pkg : Package, tc : TypeChecker, env : String, names : Array[String], sources : Array[String], embed : EmbedTable,
+  pkg : Package, tc : TypeChecker, env : String, digests : PkgDigests, embed : EmbedTable,
   hash~ : (String) -> String = cas_sha256_hex,
 ) -> PkgUnitKeys {
   let sb = StringBuilder()
-  sb.write_string("pkg-unit-v1\n" + env + "\n" + names.join("\n") + "\n")
+  sb.write_string("pkg-unit-v1\n" + env + "\n" + digests.decls + "\n")
   for flag in [tc.multi_pkg, tc.exports_internals, tc.pkg_no_runtime_init, embed.inline_blobs] {
     sb.write_string(if flag { "1" } else { "0" })
   }
   pkg_write_embeds(sb, embed)
+  // A body anywhere that writes to a table changes how all code reads it.
   let consts = StringBuilder()
-  for f in pkg.files { pkg_write_decls(sb, consts, tc, f) }
-  PkgUnitKeys::{ all: hash(sb.to_string()), sources, consts: hash(consts.to_string()) }
+  consts.write_string(digests.inits)
+  for f in pkg.files { for d in f.decls { if d is DConst(cd) { consts.write_string(" " + mg_const_class_of(tc, cd.name).to_string()) } } }
+  PkgUnitKeys::{ all: hash(sb.to_string()), sources: digests.sources, consts: hash(consts.to_string()) }
+}
+
+///|
+/// The digests of parsed `files`. A check rewrites some of what they are made from.
+pub fn qbe_pkg_digests(
+  names : Array[String], files : Array[SourceFile], sources : Array[String], hash : (String) -> String,
+) -> PkgDigests {
+  let decls = StringBuilder()
+  decls.write_string(names.join("\n") + "\n")
+  let inits = StringBuilder()
+  for f in files { pkg_write_decls(decls, inits, f) }
+  let hashes : Array[String] = []
+  for s in sources { hashes.push(hash(s)) }
+  PkgDigests::{ decls: hash(decls.to_string()), inits: hash(inits.to_string()), sources: hashes }
 }
 
 ///|
@@ -59,9 +83,8 @@ fn pkg_pad(digits : String) -> String {
 
 ///|
 /// Every declaration of `f` without the bodies of its functions; initializers
-/// go to `consts`, each with its class: a body anywhere that writes to a table
-/// changes how all code reads it. Panics in defaults and initializers count with their lines.
-fn pkg_write_decls(sb : StringBuilder, consts : StringBuilder, tc : TypeChecker, f : SourceFile) -> Unit {
+/// go to `inits`. Panics in defaults and initializers count with their lines.
+fn pkg_write_decls(sb : StringBuilder, inits : StringBuilder, f : SourceFile) -> Unit {
   sb.write_string("\n@file " + f.handle_mask.to_string())
   for im in f.imports { sb.write_string("\nimport " + im.alias_name + " " + im.path) }
   for u in f.uses { sb.write_string("\nuse " + u.alias_name + " " + u.sym + " " + u.export_name) }
@@ -81,19 +104,19 @@ fn pkg_write_decls(sb : StringBuilder, consts : StringBuilder, tc : TypeChecker,
   }
   for d in f.decls {
     match d {
-      DStruct(sd) => sb.write_string("\n" + format_struct_sig(sd))
-      DEnum(ed) => sb.write_string("\n" + format_enum_sig(ed))
+      DStruct(sd) => sb.write_string((if sd.is_pub { "\npub " } else { "\n" }) + format_struct_sig(sd))
+      DEnum(ed) => sb.write_string((if ed.is_pub { "\npub " } else { "\n" }) + format_enum_sig(ed))
       DFn(fd) => put_fn(fd)
-      DExternFn(ed) => sb.write_string("\n" + format_extern_fn_sig(ed))
-      DTrait(td) => sb.write_string("\n" + format_trait_sig(td))
+      DExternFn(ed) => sb.write_string((if ed.no_io { "\n#no_io " } else { "\n" }) + format_extern_fn_sig(ed))
+      DTrait(td) => sb.write_string((if td.is_pub { "\npub " } else { "\n" }) + format_trait_sig(td))
       DImpl(id) => {
         sb.write_string("\n" + format_impl_sig(id))
         for fd in id.methods { put_fn(fd) }
       }
       DConst(cd) => {
         sb.write_string((if cd.is_pub { "\npub " } else { "\n" }) + format_const_sig(cd))
-        consts.write_string("\n" + mg_const_class_of(tc, cd.name).to_string() + " " + cd.name + " = ")
-        stub_write_expr_loc(consts, loc, cd.value)
+        inits.write_string("\n" + cd.name + (if cd.no_io { " #no_io = " } else { " = " }))
+        stub_write_expr_loc(inits, loc, cd.value)
       }
       DTest(_) => ()
     }
