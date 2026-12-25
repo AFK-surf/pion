@@ -349,4 +349,61 @@ for J in 1 4; do
 done
 [ "$(grep -c ' single$' "$TMP_DIR/log_kill")" = 3 ] || fail "jobs 4: only the 3 killed tests may run alone: $(grep ' single$' "$TMP_DIR/log_kill")"
 
+echo "=== [5/5] --pion-run-batch multi-module isolation, caching, and trap recovery ==="
+RB_WASM="$TMP_DIR/rb_app.wasm"
+RB_WASM2="$TMP_DIR/rb_app2.wasm"
+cat > "$TMP_DIR/rb_app.pion" <<'EOF'
+let seen : Array[Int] = []
+pub fn main(w : World) -> Int {
+  let args = world_args(w)
+  let mode = if args.length() > 1 { args[1] } else { "ok" }
+  seen.push(1)
+  if mode == "trap" {
+    panic("rb_boom")
+  }
+  io_println(w, mode + ":" + seen.length().to_string())
+  0
+}
+EOF
+cat > "$TMP_DIR/rb_app2.pion" <<'EOF'
+pub fn main(w : World) -> Int {
+  io_println(w, "second_ok")
+  0
+}
+EOF
+"$PIONC" build --target wasm32 -o "$RB_WASM" "$TMP_DIR/rb_app.pion"
+"$PIONC" build --target wasm32 -o "$RB_WASM2" "$TMP_DIR/rb_app2.pion"
+python3 -S - "$RT" "$RB_WASM" "$RB_WASM2" <<'PYEOF'
+import json, subprocess, sys
+rt, w1, w2 = sys.argv[1], sys.argv[2], sys.argv[3]
+specs = [
+    {"wasm": w1, "args": ["a"]},
+    {"wasm": w1, "args": ["trap"]},
+    {"wasm": w1, "args": ["b"]},
+    {"wasm": w2, "args": []},
+]
+tok = "RB_SELF_TEST"
+stdin = "".join(json.dumps(s) + "\n" for s in specs)
+r = subprocess.run(["node", rt, "--pion-run-batch", tok], input=stdin, capture_output=True, text=True)
+assert r.returncode == 0, f"run-batch failed rc={r.returncode}: {r.stderr}"
+got = {}
+for line in r.stdout.splitlines():
+    p = line.split("\t", 3)
+    if len(p) == 4 and p[0] == tok:
+        rc = int(p[2])
+        out = bytearray()
+        err = []
+        for ch in p[3].split(",") if p[3] else []:
+            if ch.startswith("o"):
+                out.extend(bytes.fromhex(ch[1:]))
+            elif ch.startswith("e"):
+                err.append(bytes.fromhex(ch[1:]).decode("utf-8", "replace"))
+        got[int(p[1])] = (rc, bytes(out).decode("utf-8", "replace"), "\n".join(err))
+assert len(got) == 4, got
+assert got[0][0] == 0 and got[0][1] == "a:1\n" and got[0][2] == "", got[0]
+assert got[1][0] != 0 and "rb_boom" in got[1][2], got[1]
+assert got[2][0] == 0 and got[2][1] == "b:1\n" and got[2][2] == "", got[2]
+assert got[3][0] == 0 and got[3][1] == "second_ok\n" and got[3][2] == "", got[3]
+PYEOF
+
 echo "[PASS] wasm_test_batch"

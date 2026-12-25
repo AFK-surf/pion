@@ -26,9 +26,24 @@ export PION_WASM_RT="$ROOT_DIR/runtime/pion_wasm_rt.mjs"
 PION_WASM_RT_WEB="$ROOT_DIR/runtime/pion_wasm_rt_web.mjs"
 # One Node process runs an ESM check against both runtimes (`each_rt.mjs`:
 # `@RT@` takes each runtime's path; the check is a fresh module per runtime).
+# Inside a section subshell with EACH_RT_BATCH set, checks queue up and run in
+# one Node process at `flush_each_rt`.
 EACH_RT="$ROOT_DIR/tests/e2e/p29c_wasm32/each_rt.mjs"
 node_each_rt() {
-  node "$EACH_RT" "$PION_WASM_RT" "$PION_WASM_RT_WEB" -- "$@"
+  if [ -n "${EACH_RT_BATCH:-}" ]; then
+    _ERB_N=$(( ${_ERB_N:-0} + 1 ))
+    _ERB_FILE="$EACH_RT_BATCH/$(printf '%04d' "$_ERB_N").rec"
+    printf '%s\0' "$PION_WASM_RT" "$PION_WASM_RT_WEB" "$@" > "$_ERB_FILE"
+  else
+    node "$EACH_RT" "$PION_WASM_RT" "$PION_WASM_RT_WEB" -- "$@"
+  fi
+}
+flush_each_rt() {
+  if [ -n "${EACH_RT_BATCH:-}" ] && [ "${_ERB_N:-0}" -gt 0 ]; then
+    node "$EACH_RT" --batch "$EACH_RT_BATCH"
+    rm -f "$EACH_RT_BATCH"/*.rec
+    _ERB_N=0
+  fi
 }
 
 echo "=== P29-C host runtime memory safety (bytes_copy_to_ptr, map_get, str_from_cstr, mutex) ==="
@@ -149,6 +164,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 (
+EACH_RT_BATCH="$TMP_DIR/erb1"; _ERB_N=0; mkdir -p "$EACH_RT_BATCH"
 echo "=== P29-C [1/5] pionc build --target wasm32 + WebAssembly.validate() ==="
 HELLO_WASM="$TMP_DIR/hello.wasm"
 T0=$(now_ms)
@@ -1003,10 +1019,12 @@ pion_rc_dec(p2);
 
 console.log("  slab_mix (" + rtLabel + "): out=" + out + " mem=" + (memBytes / (1024 * 1024)).toFixed(2) + "MiB (<=4MiB) slab_reuse=OK");
 ' "$SLAB_WASM" @RT@
+flush_each_rt
 ) > "$TMP_DIR/seg1.log" 2>&1 &
 SEG_PIDS="$SEG_PIDS $!"
 
 (
+EACH_RT_BATCH="$TMP_DIR/erb2"; _ERB_N=0; mkdir -p "$EACH_RT_BATCH"
 echo "=== P29-C [12/12] Pure-Wasm String & HashMap Hot Paths (INT64_MIN, str_eq, concat_n, Map grow + RC) ==="
 cat > "$TMP_DIR/str_map_fast.pion" <<'EOF'
 fn must(cond : Bool, msg : String) -> Unit {
@@ -2086,10 +2104,12 @@ if (memBytes > 4 * 1024 * 1024) {
 }
 console.log("  flat_rc_arr (" + mode + "/" + rtLabel + "): out=" + out + " mem=" + memBytes + "B OK");
 ' "$FRC_REL_WASM" @RT@ "release" -- "$FRC_DEV_WASM" @RT@ "dev"
+flush_each_rt
 ) > "$TMP_DIR/seg2.log" 2>&1 &
 SEG_PIDS="$SEG_PIDS $!"
 
 (
+EACH_RT_BATCH="$TMP_DIR/erb3"; _ERB_N=0; mkdir -p "$EACH_RT_BATCH"
 echo "[21/21] P42-C Wasm32 memarg.offset + jnz NaN/int cmp + const div/rem strength reduction (release+dev x Node+Web)"
 cat > "$TMP_DIR/p42c_wasm_opts.pion" <<'EOF'
 struct Box4 {
@@ -3768,10 +3788,12 @@ if (leaked !== 0) {
 }
 console.log("  p52a (" + mode + "/" + rtLabel + "): " + out + " freed=" + freed + " leaked=0 OK");
 ' "$P52A_REL_WASM" @RT@ "release" -- "$P52A_DEV_WASM" @RT@ "dev"
+flush_each_rt
 ) > "$TMP_DIR/seg3.log" 2>&1 &
 SEG_PIDS="$SEG_PIDS $!"
 
 (
+EACH_RT_BATCH="$TMP_DIR/erb4"; _ERB_N=0; mkdir -p "$EACH_RT_BATCH"
 echo "=== P53-A Regression: Selective Hot-Site Inlining (80 Cold Branches Size Cap + Hot Loop & Self-Rec Correctness) ==="
 {
   cat <<'EOF'
@@ -5643,6 +5665,7 @@ if (leaked !== 0) {
 }
 console.log("  p69a (" + rtLabel + "): out=" + out + " leaked=0 OK");
 ' "$P69A_WASM" @RT@
+flush_each_rt
 ) > "$TMP_DIR/seg4.log" 2>&1 &
 SEG_PIDS="$SEG_PIDS $!"
 
@@ -5663,6 +5686,7 @@ FULL_WASM="$TMP_DIR/full_features.wasm"
 # Wave 2 sections are independent (Wave 1 completed and full_features.{pion,wasm} exist).
 # Run them as four concurrent groups sharing the CAS.
 (
+EACH_RT_BATCH="$TMP_DIR/erb5"; _ERB_N=0; mkdir -p "$EACH_RT_BATCH"
 echo "=== P82-C: Wasm32 Bidirectional Runtime ABI Handshake (PION_WASM_RT_ABI = 6, dev + --release) ==="
 FULL_REL_WASM="$TMP_DIR/full_features_rel.wasm"
 "$PIONC" build --release --target wasm32 -o "$FULL_REL_WASM" "$TMP_DIR/full_features.pion"
@@ -6528,10 +6552,12 @@ for (const mode of ["no-sab", "main-thread-throw"]) {
 console.log("  chan_timeout_rt (" + rtLabel + "): normal + non-blocking main-thread zero-poll reject OK");
 ' "$CHAN_TO_WASM" @RT@
 
+flush_each_rt
 ) > "$TMP_DIR/seg5.log" 2>&1 &
 SEG_PIDS="$SEG_PIDS $!"
 
 (
+EACH_RT_BATCH="$TMP_DIR/erb6"; _ERB_N=0; mkdir -p "$EACH_RT_BATCH"
 echo "=== Wasm32 Size & Memory Opts: Static Consts, Demand Pure-Const DCE, Chunked Init, Packed Strings & Freeze Elision ==="
 WSZ_DIR="$TMP_DIR/wasm_size_opts"
 WSZ_CAS="$WSZ_DIR/cas"
@@ -8418,10 +8444,12 @@ const { pathToFileURL } = require("url");
 })().catch((e) => { console.error(e); process.exit(1); });
 ' "$WSZ_DIR/w3c_clash.wasm" "$PION_WASM_RT" "$W3C_CLASH_NAT"
 
+flush_each_rt
 ) > "$TMP_DIR/seg6.log" 2>&1 &
 SEG_PIDS="$SEG_PIDS $!"
 
 (
+EACH_RT_BATCH="$TMP_DIR/erb7"; _ERB_N=0; mkdir -p "$EACH_RT_BATCH"
 echo "=== Track P Wave P1: Zero-Import Pure-Wasm Instantiation, Native Math, Deep Drop, Large Recycle & OOM Trap ==="
 P1_DIR="$TMP_DIR/wave_p1"
 mkdir -p "$P1_DIR"
@@ -9811,10 +9839,12 @@ for (const m of syms) {
 console.log("  abi6 profile drop masks: " + syms.sort((a, b) => a - b).join(","));
 ' "$MASK_DIR/prof.raw"
 echo "  abi6 tagged slot masks: OK"
+flush_each_rt
 ) > "$TMP_DIR/seg7.log" 2>&1 &
 SEG_PIDS="$SEG_PIDS $!"
 
 (
+EACH_RT_BATCH="$TMP_DIR/erb8"; _ERB_N=0; mkdir -p "$EACH_RT_BATCH"
 echo "=== Track P Wave P2: Zero-Import Full Container/String/Map/StrBuf/Sync/SHA256/SIMD Plugin ==="
 P2_DIR="$TMP_DIR/wave_p2"
 mkdir -p "$P2_DIR"
@@ -11337,6 +11367,7 @@ assert(ghInst.exports.run() === 314, "good_hyphen_field run mismatch");
 console.log("  wave_p3_plugin_abi (dev+rel+prof+ws+sf+CAS+override+traps+custom_imports+r2+r3): OK");
 ' "$P3_DIR/ws_plugin_dev.wasm" "$P3_DIR/ws_plugin_rel.wasm" "$P3_DIR/ws_default.wasm" "$P3_DIR/ws_nomain.wasm" "$P3_DIR/ws_entry.wasm" "$P3_DIR/ws_plugin_prof.wasm" "$P3_DIR/sf_default.wasm" "$P3_DIR/sf_nomain.wasm" "$P3_DIR/sf_trap.wasm" "$P3_DIR/sf_nomain_trap.wasm" "$P3_DIR/sf_plugin.wasm" "$P3_DIR/user_override.wasm" "$P3_DIR/custom_alloc_dev.wasm" "$P3_DIR/custom_alloc_rel.wasm" "$P3_DIR/abi_sym_collision.wasm" "$P3_DIR/coexist_dev.wasm" "$P3_DIR/coexist_rel.wasm" "$P3_DIR/coexist_rc.wasm" "$P3_DIR/coexist_alloc.wasm" "$P3_DIR/good_hyphen_field.wasm" "$PION_WASM_RT"
 
+flush_each_rt
 ) > "$TMP_DIR/seg8.log" 2>&1 &
 SEG_PIDS="$SEG_PIDS $!"
 

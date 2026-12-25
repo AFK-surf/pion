@@ -38,15 +38,55 @@ run_native_and_wasm() {
   if [ "$HAVE_NODE" -eq 1 ]; then
     out_wasm="$TMP_DIR/${label}.wasm"
     "$PIONC" build --target wasm32 -o "$out_wasm" "$pkg_dir"
-    wgot="$(node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$out_wasm")"
-    if [ "$wgot" != "$expected" ]; then
-      echo "FAIL: $label (wasm32) expected '$expected', got '$wgot'" >&2
-      exit 1
+    if [ -n "${WASM_BATCH_TSV:-}" ]; then
+      printf '%s\t%s\t%s\n' "$label" "$out_wasm" "$expected" >> "$WASM_BATCH_TSV"
+    else
+      wgot="$(node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$out_wasm")"
+      if [ "$wgot" != "$expected" ]; then
+        echo "FAIL: $label (wasm32) expected '$expected', got '$wgot'" >&2
+        exit 1
+      fi
     fi
   fi
 }
 
+flush_wasm_batch() {
+  if [ "$HAVE_NODE" -eq 1 ] && [ -n "${WASM_BATCH_TSV:-}" ] && [ -s "$WASM_BATCH_TSV" ]; then
+    python3 -S - "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$WASM_BATCH_TSV" <<'PYEOF'
+import json, subprocess, sys
+rt, tsv = sys.argv[1], sys.argv[2]
+rows = [line.rstrip("\n").split("\t", 2) for line in open(tsv, encoding="utf-8") if line.strip()]
+tok = "WAVE_J4B_WASM"
+stdin = "".join(json.dumps({"wasm": wasm, "args": []}) + "\n" for _, wasm, _ in rows)
+r = subprocess.run(["node", rt, "--pion-run-batch", tok], input=stdin, capture_output=True, text=True)
+assert r.returncode == 0, f"wave_j4b wasm batch failed rc={r.returncode}: {r.stderr}"
+receipts = {}
+for line in r.stdout.splitlines():
+    parts = line.split("\t", 3)
+    if len(parts) == 4 and parts[0] == tok:
+        receipts[int(parts[1])] = (int(parts[2]), parts[3])
+assert len(receipts) == len(rows), (len(receipts), len(rows))
+for i, (label, wasm, expected) in enumerate(rows):
+    rc, chunks_s = receipts[i]
+    out_b = bytearray()
+    err_lines = []
+    if chunks_s:
+        for ch in chunks_s.split(","):
+            if ch.startswith("o"):
+                out_b.extend(bytes.fromhex(ch[1:]))
+            elif ch.startswith("e"):
+                err_lines.append(bytes.fromhex(ch[1:]).decode("utf-8", "replace"))
+    wgot = bytes(out_b).decode("utf-8", "replace").rstrip("\r\n")
+    if rc != 0 or wgot != expected:
+        sys.exit(f"FAIL: {label} (wasm32) rc={rc} expected '{expected}', got '{wgot}' err={err_lines!r}")
+PYEOF
+    : > "$WASM_BATCH_TSV"
+  fi
+}
+
 alias_cases() {
+WASM_BATCH_TSV="$TMP_DIR/wb_alias.tsv"
+: > "$WASM_BATCH_TSV"
 # ============================================================================
 # 1. Diamond same-source dual-alias (lib_a uses `j1`, lib_b uses `j2` -> same
 #    physical `json` package -> `j1::Doc` == `j2::Doc`, Native + Wasm32)
@@ -2143,10 +2183,13 @@ for SYM_NS in checkouts sparse; do
     exit 1
   fi
 done
+flush_wasm_batch
 echo "20. Legacy writable git checkout repair & symlink fail-closed guard (checkouts+sparse) under fetch --locked --offline -> OK"
 }
 
 monorepo_cases() {
+WASM_BATCH_TSV="$TMP_DIR/wb_mono.tsv"
+: > "$WASM_BATCH_TSV"
 # 21. Monorepo diamond-dep root_pins convergence (workspace root + explicit member +
 #     cold symlinked PION_CACHE_DIR + aliased local dep isolation) and split-identity
 #     E_TYPE_MISMATCH source-listing fixit across check/build/test.
@@ -3652,6 +3695,7 @@ if (w["sources"] != ["path %s/view" % c for c in "abcde"]
     sys.exit("wrong truncated warning: %r" % w)
 PYV
 echo "24. Shortest duplicate package chains and root selection -> OK"
+flush_wasm_batch
 }
 
 # Section 22 reuses the diamond from section 1. Keep them in one group.
