@@ -788,3 +788,312 @@ test "ca_local_closure_devirt_ssa_wasm_and_rt" {
   let ir = (fn(v : Int) -> Int { ia = ia + v; ia })(5)
   assert_eq(ir + ia, 16)
 }
+
+///|
+struct CaNullRelBox {
+  n : Int
+}
+
+///|
+trait CaNullRelVal {
+  fn get_val(self : Self) -> Int
+}
+
+///|
+impl CaNullRelVal for CaNullRelBox {
+  fn get_val(self : Self) -> Int { self.n }
+}
+
+///|
+fn ca_nr_mk(n : Int) -> Option[Strong[CaNullRelBox]] {
+  Some(Strong::new(CaNullRelBox::{ n: n }))
+}
+
+///|
+fn ca_nr_put(q : Array[() -> Int], f : () -> Int) -> Bool {
+  q.push(f)
+  false
+}
+
+///|
+fn ca_nr_put_at(q : Array[() -> Int], f : () -> Int, ret : Bool) -> Bool {
+  q.push(f)
+  ret
+}
+
+///|
+fn ca_nr_put_gen[T](q : Array[() -> T], f : () -> T) -> Bool {
+  q.push(f)
+  false
+}
+
+///|
+fn ca_nr_guard(q : Array[() -> Int]) -> Int {
+  guard ca_nr_mk(7) is Some(s) && ca_nr_put(q, fn() -> Int { s.get().n }) else {
+    return 2
+  }
+  1
+}
+
+///|
+fn ca_nr_match(q : Array[() -> Int]) -> Int {
+  match ca_nr_mk(9) {
+    Some(s) if ca_nr_put(q, fn() -> Int { s.get().n }) => 1
+    _ => 2
+  }
+}
+
+///|
+fn ca_nr_match_is_and(q : Array[() -> Int]) -> Int {
+  match 1 {
+    _ if ca_nr_mk(11) is Some(s) && ca_nr_put(q, fn() -> Int { s.get().n }) => 1
+    _ => 2
+  }
+}
+
+///|
+fn ca_nr_guard_drop() -> Bool {
+  let ws : Array[Weak[CaNullRelBox]] = []
+  let keep = fn(s : Strong[CaNullRelBox]) -> Bool {
+    ws.push(s.downgrade())
+    false
+  }
+  guard ca_nr_mk(1) is Some(s) && keep(s) else {
+    return !ws[0].is_alive()
+  }
+  false
+}
+
+///|
+fn ca_nr_gen_cap[T](o : Option[T], q : Array[() -> T]) -> Int {
+  if o is Some(x) && ca_nr_put_gen(q, fn() -> T { x }) { 1 } else { 2 }
+}
+
+///|
+test "ca_is_and_closure_null_release" {
+  // 1. Unit checks for `ca_is_null_release` and `ca_build_boxed_mut_vars`.
+  assert_true(ca_is_null_release(LLit("null", "0", TString)), "null literal is release")
+  assert_true(!ca_is_null_release(LLit("int", "0", TInt)), "int 0 is not release")
+  let src =
+  #|struct Boxed { n : Int }
+  #|trait Val { fn get_val(self : Self) -> Int }
+  #|struct DynBox { n : Int }
+  #|impl Val for DynBox { fn get_val(self : Self) -> Int { self.n } }
+  #|fn mk_strong(n : Int) -> Option[Strong[Boxed]] { Some(Strong::new(Boxed::{ n: n })) }
+  #|fn put_clo(q : Array[() -> Int], f : () -> Int) -> Bool { q.push(f); false }
+  #|fn put_clo_at(q : Array[() -> Int], f : () -> Int, ret : Bool) -> Bool { q.push(f); ret }
+  #|fn put_gen[T](q : Array[() -> T], f : () -> T) -> Bool { q.push(f); false }
+  #|fn f_guard(q : Array[() -> Int]) -> Int {
+  #|  guard mk_strong(7) is Some(s) && put_clo(q, fn() -> Int { s.get().n }) else { return 2 }
+  #|  1
+  #|}
+  #|fn f_match(q : Array[() -> Int]) -> Int {
+  #|  match mk_strong(9) {
+  #|    Some(s) if put_clo(q, fn() -> Int { s.get().n }) => 1
+  #|    _ => 2
+  #|  }
+  #|}
+  #|fn f_match_is_and(q : Array[() -> Int]) -> Int {
+  #|  match 1 {
+  #|    _ if mk_strong(11) is Some(s) && put_clo(q, fn() -> Int { s.get().n }) => 1
+  #|    _ => 2
+  #|  }
+  #|}
+  #|fn gen_cap[T](o : Option[T], q : Array[() -> T]) -> Int {
+  #|  if o is Some(x) && put_gen(q, fn() -> T { x }) { 1 } else { 2 }
+  #|}
+  #|fn main() -> Unit {
+  #|  let q : Array[() -> Int] = []
+  #|  let _ = if mk_strong(5) is Some(s) && put_clo(q, fn() -> Int { s.get().n }) { 1 } else { 2 }
+  #|  let mut idx = 0
+  #|  while mk_strong(10 + idx) is Some(s) && put_clo_at(q, fn() -> Int { s.get().n }, idx < 2) { idx = idx + 1 }
+  #|  let _ = f_guard(q)
+  #|  let _ = f_match(q)
+  #|  let _ = f_match_is_and(q)
+  #|  let outer = fn() -> Int {
+  #|    let qn : Array[() -> Int] = []
+  #|    let r = if mk_strong(15) is Some(s) && put_clo(qn, fn() -> Int { s.get().n }) { 1 } else { 2 }
+  #|    r + (qn[0])()
+  #|  }
+  #|  let _ = outer()
+  #|  let fo : Option[() -> Int] = Some(fn() -> Int { 42 })
+  #|  let _ = if fo is Some(f) && put_clo(q, fn() -> Int { f() }) { 1 } else { 2 }
+  #|  let dy : Option[dyn Val] = Some(DynBox::{ n: 21 } as dyn Val)
+  #|  let _ = if dy is Some(d) && put_clo(q, fn() -> Int { d.get_val() }) { 1 } else { 2 }
+  #|  let qs : Array[() -> Strong[Boxed]] = []
+  #|  let _ = gen_cap(mk_strong(31), qs)
+  #|  let qstr : Array[() -> String] = []
+  #|  let _ = gen_cap(Some("ok"), qstr)
+  #|  let qdbl : Array[() -> Double] = []
+  #|  let _ = gen_cap(Some(3.5), qdbl)
+  #|  let qflt : Array[() -> Float] = []
+  #|  let _ = gen_cap(Some(2.5 as Float), qflt)
+  #|}
+  let cr = check_source_files_with_imports("canr", ["main.pion"], [src], [], false)
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let lg = lg_new([])
+  let g_ca = qbe_new(cr.tc, false, false)
+  let esc_s = LClosure([], TUnit, [("s", TString)], LBlock::{ stmts: [], tail: None }, EMPTY_SPAN, TFn([], TUnit))
+  let null_rel_blk = LBlock::{
+    stmts: [
+      LSLet("s", TString, LLit("string", "a", TString)),
+      LSLet("m", TString, LLit("string", "b", TString)),
+      LSCall("sink", TUnit, CBuiltin("sink"), [AVal(esc_s)], [], false, EMPTY_SPAN),
+      LSAssign("s", LLit("null", "0", TString)),
+      LSLoop(LBlock::{
+        stmts: [
+          LSCall("sink", TUnit, CBuiltin("sink"), [AVal(esc_s)], [], false, EMPTY_SPAN),
+          LSAssign("s", LLit("null", "0", TString)),
+        ],
+        tail: None,
+      }),
+      LSLet(
+        "nested",
+        TFn([], TUnit),
+        LClosure(
+          [],
+          TUnit,
+          [("s", TString), ("m", TString)],
+          LBlock::{
+            stmts: [
+              LSAssign("s", LLit("null", "0", TString)),
+              LSAssign("m", LVar("s", TString)),
+            ],
+            tail: None,
+          },
+          EMPTY_SPAN,
+          TFn([], TUnit),
+        ),
+      ),
+    ],
+    tail: None,
+  }
+  let mv : Map[String, Bool] = Map([("s", true), ("m", true)])
+  let cc : Map[String, Bool] = Map([("s", true), ("m", true)])
+  let boxed = ca_build_boxed_mut_vars(g_ca, lg, null_rel_blk, Map([]), mv, cc)
+  assert_true(!boxed.contains("s"), "synthetic null release must not box captured var s")
+  assert_true(boxed.contains("m"), "real closure write must still box captured var m")
+
+  // 2. Direct PIR checks for `LLit("null", _, TDouble/TFloat)` and `LSAssign` defense-in-depth.
+  let g_p = qbe_new(cr.tc, false, false)
+  g_p.boxed_mut_vars = Map([("bs", true)])
+  let lfn = LFnDef::{
+    key: "nr", pkg: "canr", lean_name: "nr", type_params: [], bounds: [], eq_tparams: [],
+    params: [], ret_ty: TUnit, body: LBlock::{ stmts: [], tail: None },
+    var_tys: Map([("d", TDouble), ("f", TFloat), ("bs", TString)]),
+    var_spans: Map([]), callees: [], has_debug_assert: false,
+  }
+  let pe = pir_new_emit(g_p, lg, lfn, false, false, Map([]), Map([]), Map([]), Map([("d", true), ("f", true), ("bs", true)]), Map([]), EMPTY_SPAN, [])
+  qbe_emit_lbl(g_p, "@start")
+  let vd = pir_emit_expr_borrowed(pe, LLit("null", "0", TDouble), [])
+  let vf = pir_emit_expr_borrowed(pe, LLit("null", "0", TFloat), [])
+  assert_eq(vd.reg, "d_0.0")
+  assert_eq(vf.reg, "s_0.0")
+  let before_len = g_p.fn_body.to_string().length()
+  pir_emit_stmt(pe, LSAssign("d", LLit("null", "0", TDouble)))
+  pir_emit_stmt(pe, LSAssign("f", LLit("null", "0", TFloat)))
+  pir_emit_stmt(pe, LSAssign("bs", LLit("null", "0", TString)))
+  let emitted = slice_str(g_p.fn_body.to_string(), before_len, g_p.fn_body.to_string().length())
+  assert_true(!emitted.contains("stored") && !emitted.contains("stores"), "non-RC null release must be no-op:\n" + emitted)
+  assert_true(!emitted.contains("$pion_rc_slot_set") && !emitted.contains("storel 0"), "boxed null release must not overwrite cell:\n" + emitted)
+
+  // 3. SSA hygiene across Native dev, Native release, and Wasm32 (plus valid Wasm encoding).
+  let dev_ssa = emit_qbe_package_multi(cr.pkg, cr.tc, false, false, []).ssa
+  let rel_ssa = emit_qbe_package_multi(cr.pkg, cr.tc, true, false, []).ssa
+  let wasm_ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, false, "wasm32").ssa
+  for pair in [("dev", dev_ssa), ("rel", rel_ssa), ("wasm", wasm_ssa)] {
+    let (label, ssa) = pair
+    assert_true(!ssa.contains("$pion_rc_slot_set"), label + " must not write null into boxed cell:\n" + ssa)
+    assert_true(!ssa.contains("w 4100"), label + " must not allocate boxed cell for immutable pattern var:\n" + ssa)
+    assert_true(!ssa.contains("stored 0,") && !ssa.contains("stores 0,"), label + " must not emit invalid float/double zero store:\n" + ssa)
+  }
+  let _ = emit_wasm_from_ssa(wasm_ssa)
+
+  // 4. Runtime checks in this binary itself.
+  let q1 : Array[() -> Int] = []
+  let r1 = if ca_nr_mk(5) is Some(s) && ca_nr_put(q1, fn() -> Int { s.get().n }) { 1 } else { 2 }
+  assert_eq(r1, 2)
+  assert_eq((q1[0])(), 5)
+
+  let qw : Array[() -> Int] = []
+  let mut idx = 0
+  while ca_nr_mk(10 + idx) is Some(s) && ca_nr_put_at(qw, fn() -> Int { s.get().n }, idx < 2) {
+    idx = idx + 1
+  }
+  assert_eq(idx, 2)
+  assert_eq(qw.length(), 3)
+  assert_eq((qw[0])() + (qw[1])() + (qw[2])(), 33)
+
+  let qg : Array[() -> Int] = []
+  assert_eq(ca_nr_guard(qg), 2)
+  assert_eq((qg[0])(), 7)
+
+  let qm : Array[() -> Int] = []
+  assert_eq(ca_nr_match(qm), 2)
+  assert_eq((qm[0])(), 9)
+  assert_eq(ca_nr_match_is_and(qm), 2)
+  assert_eq((qm[1])(), 11)
+
+  let qc : Array[() -> Int] = []
+  let rc = if ca_nr_mk(3) is Some(a) && ca_nr_mk(4) is Some(b) && ca_nr_put(qc, fn() -> Int { a.get().n + b.get().n }) { 1 } else { 2 }
+  assert_eq(rc, 2)
+  assert_eq((qc[0])(), 7)
+
+  let outer = fn() -> Int {
+    let qn : Array[() -> Int] = []
+    let rn = if ca_nr_mk(15) is Some(s) && ca_nr_put(qn, fn() -> Int { s.get().n }) { 1 } else { 2 }
+    let rni = if ca_nr_mk(20) is Some(s2) && ca_nr_put(qn, fn() -> Int { (fn() -> Int { s2.get().n })() }) { 1 } else { 2 }
+    rn + rni + (qn[0])() + (qn[1])()
+  }
+  assert_eq(outer(), 39)
+
+  let qf : Array[() -> Int] = []
+  let fo : Option[() -> Int] = Some(fn() -> Int { 42 })
+  let rf = if fo is Some(f) && ca_nr_put(qf, fn() -> Int { f() }) { 1 } else { 2 }
+  assert_eq(rf, 2)
+  assert_eq((qf[0])(), 42)
+
+  let qd : Array[() -> Int] = []
+  let dy : Option[dyn CaNullRelVal] = Some(CaNullRelBox::{ n: 21 } as dyn CaNullRelVal)
+  let rd = if dy is Some(d) && ca_nr_put(qd, fn() -> Int { d.get_val() }) { 1 } else { 2 }
+  assert_eq(rd, 2)
+  assert_eq((qd[0])(), 21)
+
+  let qs : Array[() -> Strong[CaNullRelBox]] = []
+  assert_eq(ca_nr_gen_cap(ca_nr_mk(31), qs), 2)
+  assert_eq((qs[0])().get().n, 31)
+  let qstr : Array[() -> String] = []
+  assert_eq(ca_nr_gen_cap(Some("ok"), qstr), 2)
+  assert_eq((qstr[0])(), "ok")
+  let qdbl : Array[() -> Double] = []
+  assert_eq(ca_nr_gen_cap(Some(3.5), qdbl), 2)
+  assert_eq((qdbl[0])(), 3.5)
+  let qflt : Array[() -> Float] = []
+  assert_eq(ca_nr_gen_cap(Some(2.5 as Float), qflt), 2)
+  assert_eq((qflt[0])(), 2.5 as Float)
+
+  // Deterministic release (`SPEC.md §4.1.2`) when not captured by escaping closure.
+  let ws_if : Array[Weak[CaNullRelBox]] = []
+  let track_if = fn(s : Strong[CaNullRelBox]) -> Bool { ws_if.push(s.downgrade()); false }
+  let dead_if = if ca_nr_mk(1) is Some(s) && track_if(s) { false } else { !ws_if[0].is_alive() }
+  assert_true(dead_if, "if else must release pattern binding")
+
+  let ws_w : Array[Weak[CaNullRelBox]] = []
+  let mut wi = 0
+  let track_w = fn(s : Strong[CaNullRelBox]) -> Bool { ws_w.push(s.downgrade()); wi < 2 }
+  while ca_nr_mk(100 + wi) is Some(s) && track_w(s) {
+    wi = wi + 1
+  }
+  assert_eq(ws_w.length(), 3)
+  assert_true(!ws_w[0].is_alive() && !ws_w[1].is_alive() && !ws_w[2].is_alive(), "while else must release pattern bindings")
+
+  assert_true(ca_nr_guard_drop(), "guard else must release pattern binding")
+
+  let ws_m : Array[Weak[CaNullRelBox]] = []
+  let track_m = fn(s : Strong[CaNullRelBox]) -> Bool { ws_m.push(s.downgrade()); false }
+  let dead_m = match 1 {
+    _ if ca_nr_mk(1) is Some(s) && track_m(s) => false
+    _ => !ws_m[0].is_alive()
+  }
+  assert_true(dead_m, "match guard is+&& else must release pattern binding")
+}
