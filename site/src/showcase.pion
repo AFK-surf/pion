@@ -1,0 +1,233 @@
+// The products made with Pion (site/data/showcase.json) and Invar's looks: read, checked, and set as lists beside what they show.
+
+import "json"
+
+// ── HTML helpers ────────────────────────────────────────────────────────────
+
+pub fn html_escape(s : String) -> String {
+  let sb = StringBuilder()
+  let n = s.length()
+  let mut run = 0
+  let mut i = 0
+  while i < n {
+    let c = s.code_unit_at(i)
+    let rep = if c == 38 {
+      "&amp;"
+    } else if c == 60 {
+      "&lt;"
+    } else if c == 62 {
+      "&gt;"
+    } else if c == 34 {
+      "&quot;"
+    } else {
+      ""
+    }
+    if rep.length() > 0 {
+      sb.write_string(s.slice(run, i))
+      sb.write_string(rep)
+      run = i + 1
+    }
+    i += 1
+  }
+  sb.write_string(s.slice(run, n))
+  sb.to_string()
+}
+
+// ── Reading JSON ────────────────────────────────────────────────────────────
+
+fn get_str(v : json::JsonValue, key : String) -> String {
+  match json::obj_get(v, key) {
+    Some(x) =>
+    match json::as_str(x) {
+      Some(s) => s
+      None => ""
+    }
+    None => ""
+  }
+}
+
+// One decimal, the way the page prints milliseconds.
+pub fn fmt_1dp(x : Double) -> String {
+  let tenths = (x * 10.0).round().to_int()
+  (tenths / 10).to_string() + "." + (tenths % 10).to_string()
+}
+
+// ── Showcase ────────────────────────────────────────────────────────────────
+
+pub struct ShowItem {
+  pub name : String
+  pub href : String
+  pub en : String
+  pub zh : String
+  pub platforms_en : String
+  pub platforms_zh : String
+  pub alt : String
+  // Its windows: web/mocks/<mock>.html.
+  pub mock : String
+}
+
+fn need_str(v : json::JsonValue, key : String, who : String) -> Result[String, String] {
+  let s = get_str(v, key)
+  if s.length() == 0 {
+    return Err("showcase item " + who + ": missing \"" + key + "\"")
+  }
+  Ok(s)
+}
+
+// The name of a file in web/mocks, without its ".html": lower-case letters and digits.
+fn is_mock_name(s : String) -> Bool {
+  let mut i = 0
+  while i < s.length() {
+    let c = s.code_unit_at(i)
+    if !((c >= 97 && c <= 122) || (c >= 48 && c <= 57)) {
+      return false
+    }
+    i += 1
+  }
+  true
+}
+
+pub fn parse_showcase(text : String) -> Result[Array[ShowItem], String] {
+  let root = match json::parse(text) {
+    Ok(v) => v
+    Err(e) => return Err("showcase data is not JSON: " + e)
+  }
+  let items = match json::as_arr(root) {
+    Some(a) => a
+    None => return Err("showcase data must be an array")
+  }
+  let out : Array[ShowItem] = []
+  let mut idx = 0
+  for it in items {
+    idx += 1
+    let who = "#" + idx.to_string()
+    let name = need_str(it, "name", who)?
+    let href = need_str(it, "href", name)?
+    if !href.starts_with("https://") || href.contains("\"") || href.contains("<") || href.contains(" ") {
+      return Err("showcase item " + name + ": href must be an https:// URL")
+    }
+    let mock = need_str(it, "mock", name)?
+    if !is_mock_name(mock) {
+      return Err("showcase item " + name + ": mock must be the name of a file in web/mocks")
+    }
+    out.push(
+      ShowItem::{
+        name,
+        href,
+        en: need_str(it, "en", name)?,
+        zh: need_str(it, "zh", name)?,
+        platforms_en: need_str(it, "platforms_en", name)?,
+        platforms_zh: need_str(it, "platforms_zh", name)?,
+        alt: need_str(it, "alt", name)?,
+        mock,
+      },
+    )
+  }
+  if out.length() == 0 {
+    return Err("showcase data is empty")
+  }
+  Ok(out)
+}
+
+// A row of a list: what is said of it is in its data, which site.mjs reads as it is chosen.
+fn tab_html(name : String, zh_name : String, first : Bool, data : String) -> String {
+  "          <button type=\"button\" role=\"tab\" aria-selected=\""
+  + (if first { "true" } else { "false" })
+  + "\""
+  + (if first { "" } else { " tabindex=\"-1\"" })
+  + data
+  + (if zh_name.length() > 0 { " data-zh=\"" + html_escape(zh_name) + "\"" } else { "" })
+  + ">"
+  + html_escape(name)
+  + "</button>\n"
+}
+
+fn attr(name : String, value : String) -> String {
+  if value.length() == 0 { "" } else { " data-" + name + "=\"" + html_escape(value) + "\"" }
+}
+
+pub fn render_work_tabs(items : Array[ShowItem]) -> String {
+  let sb = StringBuilder()
+  for i, it in items {
+    let data = attr("what", it.en)
+    + attr("zh-what", it.zh)
+    + attr("where", it.platforms_en)
+    + attr("zh-where", it.platforms_zh)
+    + attr("href", it.href)
+    sb.write_string(tab_html(it.name, "", i == 0, data))
+  }
+  sb.to_string()
+}
+
+// Every product's windows, the first one's shown; `mocks` holds them in the order of `items`.
+pub fn render_work_stage(items : Array[ShowItem], mocks : Array[String]) -> Result[String, String] {
+  if mocks.length() != items.length() {
+    return Err("showcase: " + items.length().to_string() + " products and " + mocks.length().to_string() + " mocks")
+  }
+  let sb = StringBuilder()
+  sb.write_string("        <div class=\"stage\">\n")
+  for i, it in items {
+    sb.write_string("<div class=\"mock\" role=\"img\" aria-label=\"" + html_escape(it.alt) + "\"" + (if i == 0 { "" } else { " hidden" }) + ">")
+    sb.write_string(mocks[i])
+    sb.write_string("</div>\n")
+  }
+  let it = items[0]
+  sb.write_string("        </div>\n        <div class=\"cap\" aria-live=\"polite\"><p data-zh=\"" + html_escape(it.zh) + "\">" + html_escape(it.en))
+  sb.write_string("</p><p data-zh=\"" + html_escape(it.platforms_zh) + "\">" + html_escape(it.platforms_en))
+  sb.write_string("</p><p><a class=\"link\" href=\"" + html_escape(it.href) + "\"><span data-zh=\"打开 " + html_escape(it.name) + "\">Open " + html_escape(it.name) + "</span></a></p></div>\n")
+  Ok(sb.to_string())
+}
+
+// ── Invar's looks ───────────────────────────────────────────────────────────
+
+// The looks /invar/ shows one wall of components in: its name, its name in Chinese and its picture.
+pub fn looks() -> Array[(String, String, String)] {
+  [
+    ("Warm paper", "暖纸", "invar-look-paper.webp"),
+    ("Default", "默认", "invar-look-default.webp"),
+    ("Trading desk", "交易台", "invar-look-desk.webp"),
+    ("Midnight", "午夜", "invar-look-midnight.webp"),
+    ("Consumer", "消费级", "invar-look-consumer.webp"),
+  ]
+}
+
+// The files of web/assets a mock names, in its `src`, `srcset`, `poster` or `data-src`, or in its escaped `data-zh`.
+pub fn mock_assets(mock : String) -> Array[String] {
+  let out : Array[String] = []
+  for i, part in mock.split("./assets/") {
+    if i == 0 {
+      continue
+    }
+    let mut end = 0
+    while end < part.length() && part.code_unit_at(end) != 34 && part.code_unit_at(end) != 38 {
+      end = end + 1
+    }
+    out.push(part.slice(0, end))
+  }
+  out
+}
+
+pub fn look_assets() -> Array[String] {
+  let out : Array[String] = []
+  for l in looks() {
+    out.push(l.2)
+  }
+  out
+}
+
+pub fn render_look_tabs() -> String {
+  let sb = StringBuilder()
+  for i, l in looks() {
+    sb.write_string(tab_html(l.0, l.1, i == 0, attr("shot", l.2) + attr("alt", "Invar components in the " + l.0 + " look")))
+  }
+  sb.to_string()
+}
+
+pub fn render_look_stage() -> String {
+  let (name, _, shot) = looks()[0]
+  "        <div class=\"stage vt-plate\"><img src=\"../assets/"
+  + shot
+  + "\" alt=\"Invar components in the "
+  + name
+  + " look\" width=\"1800\" height=\"1125\" decoding=\"async\"></div>\n"
+}
