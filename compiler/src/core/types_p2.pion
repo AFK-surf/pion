@@ -9564,10 +9564,30 @@ fn check_cond_with_bindings(
         }
         EIs(scrut, pat, isp) => {
           let sty = check_is_scrut(tc, env, scrut, pat)
+          let scrut_fresh = env.last_expr_fresh
+          let scrut_weak = env.last_expr_weak
+          let uc_scrut = if env.track_unique {
+            match env.uc { Some(ut) if ut.has_asks || ut.last_lost is Some(_) => { uc_match_push_scrut(ut); true }; _ => false }
+          } else {
+            false
+          }
           tc_check_dup_pattern_bindings(tc, pat)
+          let saved_pbf = env.pat_bind_fresh
+          let saved_pbw = env.pat_bind_weak
+          env.pat_bind_fresh = scrut_fresh
+          env.pat_bind_weak = scrut_weak
+          let uc_bind = if env.track_unique {
+            match env.uc { Some(ut) if uc_scrut || ut.has_asks || ut.pat_bind_lost is Some(_) => { uc_match_arm_enter(ut, uc_scrut); true }; _ => false }
+          } else {
+            false
+          }
           bind_pattern(tc, env, pat, sty)
           tc_note_src(tc, env, pat, scrut, sty, false, false)
           region_bind_pattern(tc, env, pat, scrut)
+          env.pat_bind_fresh = saved_pbf
+          env.pat_bind_weak = saved_pbw
+          if uc_bind { match env.uc { Some(ut) => uc_match_arm_leave_bind(ut); None => () } }
+          if uc_scrut { match env.uc { Some(ut) => uc_match_exit(ut, true, false, false); None => () } }
           if tc.record_types {
             qt_record_expr(tc, env, isp, "EIs", TBool, false, TError)
           }
@@ -11102,10 +11122,21 @@ fn check_stmt(
       TUnit
     }
     SGuard(cond, else_body, sp) => {
+      let guard_snap = uniq_snapshot_active(env)
+      if env.track_unique {
+        let g_caps : Array[CaptureInfo] = []
+        collect_expr_captures(cond, Map([]), g_caps)
+        for gc in g_caps {
+          if !gc.is_moved { env_set_unique(env, gc.name, false) }
+        }
+      }
       env_push(env)
+      env.branch_depth = env.branch_depth + 1
       let diag_before = tc.diagnostics.length()
       let else_ty = check_stmts_ex(tc, env, else_body, None, false)
+      env.branch_depth = env.branch_depth - 1
       env_pop(env)
+      uniq_branch_record_and_restore(env, guard_snap, true)
       let else_has_err = tc.diagnostics.length() > diag_before ||
         match else_ty {
           TError => true

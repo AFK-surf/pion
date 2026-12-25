@@ -3139,6 +3139,7 @@ fn check_move_arg(tc : TypeChecker, env : Env, e : Expr, p : Param, formal : Ty,
             "pass a freshly created value or transfer an unaliased local with `move " + name + "`",
           ),
         )
+        tc_note_missing_move(tc, env, e)
         return
       }
       _ => ()
@@ -5219,10 +5220,14 @@ fn make_default_arg_env(
     last_expr_send_clo: false,
     last_expr_pure_send_clo: false,
     children_all_fresh: true,
+    children_all_lit_fresh: true,
     pat_bind_fresh: false,
     last_expr_weak: false,
     children_weak: false,
     pat_bind_weak: false,
+    last_ident_move_ok: false,
+    last_ident_move_sc: false,
+    move_fix_cands: None,
     uc: None,
     branch_depth: 0,
     uniq_repeat_depth: 0,
@@ -7002,6 +7007,9 @@ struct MoveState {
   closure_moved_stack : Array[Map[String, Span]]
   closure_scope_depth : Array[Int]
   reported_spans : Map[String, Bool]
+  mut probe_move_key : String
+  mut probe_hit : Bool
+  mut probe_failed : Bool
 }
 
 ///|
@@ -7017,6 +7025,9 @@ fn move_state_new() -> MoveState {
     closure_moved_stack: [],
     closure_scope_depth: [],
     reported_spans: Map([]),
+    probe_move_key: "",
+    probe_hit: false,
+    probe_failed: false,
   }
 }
 
@@ -7106,6 +7117,10 @@ fn ms_err_moved(
   msg : String,
   hint : String,
 ) -> Unit {
+  if ms.probe_move_key != "" {
+    ms.probe_failed = true
+    return
+  }
   let key = span_key(sp)
   if ms.reported_spans.contains(key) {
     return
@@ -7730,7 +7745,29 @@ fn tc_check_moves_in_expr(
   }
   match e {
     EIdent(x, isp) =>
-      if ms.env.moved.contains(x) {
+      if ms.probe_move_key != "" && span_key(isp) == ms.probe_move_key {
+        ms.probe_hit = true
+        if ms.env.moved.contains(x) {
+          ms.probe_failed = true
+        } else {
+          match env_lookup(ms.env, x) {
+            Some(_) => {
+              ms.env.moved.set(x, isp)
+              let bdepth = env_binding_depth(ms.env, x)
+              if bdepth >= 0 {
+                let mut ci = 0
+                while ci < ms.closure_moved_stack.length() {
+                  if bdepth < ms.closure_scope_depth[ci] {
+                    ms.closure_moved_stack[ci].set(x, isp)
+                  }
+                  ci = ci + 1
+                }
+              }
+            }
+            None => ()
+          }
+        }
+      } else if ms.env.moved.contains(x) {
         ms_err_moved(
           tc,
           ms,
@@ -8244,12 +8281,12 @@ fn expr_calls_alias_name(names : Map[String, Int], e : Expr, has_bounds : Bool) 
 }
 
 ///|
-fn tc_check_moves_fn_decl(
+fn tc_check_moves_fn_decl_with(
   tc : TypeChecker,
+  ms : MoveState,
   params : Array[Param],
   body : Array[Stmt],
 ) -> Unit {
-  let ms = move_state_new()
   let mut pi = 0
   while pi < params.length() {
     match params[pi].default_expr {
@@ -8271,6 +8308,144 @@ fn tc_check_moves_fn_decl(
     pi = pi + 1
   }
   tc_check_moves_in_stmts(tc, ms, body)
+}
+
+///|
+fn tc_check_moves_fn_decl(
+  tc : TypeChecker,
+  params : Array[Param],
+  body : Array[Stmt],
+) -> Unit {
+  let ms = move_state_new()
+  tc_check_moves_fn_decl_with(tc, ms, params, body)
+}
+
+///|
+/// Records a bare-identifier `E_NOT_SEND` site that may be fixed by inserting `move `.
+/// When unique tracking was off on the first pass, asks `tc_end_decl` to retry once with it on.
+fn tc_note_missing_move(
+  tc : TypeChecker,
+  env : Env,
+  e : Expr,
+  allow_send_clo~ : Bool = false,
+) -> Unit {
+  if env.in_verify || env.in_default_arg { return }
+  let inner = match e { ENamedArg(_, _, x, _) => x; x => x }
+  let (name, sp) = match inner {
+    EIdent(n, isp) if isp.line > 0 && isp.col > 0 && isp.col < DERIVE_COL_BASE => (n, isp)
+    _ => return
+  }
+  if env_lookup(env, name) is None { return }
+  if !env.track_unique {
+    if !tc.late_pass { tc.late_again = true }
+    return
+  }
+  if !(env.last_ident_move_ok || (allow_send_clo && env.last_ident_move_sc)) { return }
+  let diag_idx = tc.diagnostics.length() - 1
+  if diag_idx < 0 || tc.diagnostics[diag_idx].code != "E_NOT_SEND" { return }
+  let cand = MoveFixCand::{ diag_idx, span: sp, name }
+  match env.move_fix_cands {
+    Some(cs) => cs.push(cand)
+    None => env.move_fix_cands = Some([cand])
+  }
+}
+
+///|
+/// Validates recorded missing-`move` candidates with the move checker and attaches
+/// `"machine"` `move ` insertions only when the binding is not used afterwards.
+fn tc_finish_move_fixes(
+  tc : TypeChecker,
+  env : Env,
+  params : Array[Param],
+  body : Array[Stmt],
+  decl_diag_start : Int,
+) -> Unit {
+  if tc.late_again { return }
+  let cands = match env.move_fix_cands { Some(cs) => cs; None => return }
+  let mut di = decl_diag_start
+  while di < tc.diagnostics.length() {
+    if tc.diagnostics[di].code != "E_NOT_SEND" { return }
+    di = di + 1
+  }
+  let failed_names : Map[String, Bool] = Map([])
+  for c in cands {
+    if failed_names.contains(c.name) { continue }
+    if c.diag_idx < decl_diag_start || c.diag_idx >= tc.diagnostics.length() { continue }
+    let d = tc.diagnostics[c.diag_idx]
+    if d.code != "E_NOT_SEND" || d.edits.length() > 0 { continue }
+    let ms = move_state_new()
+    ms.probe_move_key = span_key(c.span)
+    tc_check_moves_fn_decl_with(tc, ms, params, body)
+    if ms.probe_hit && !ms.probe_failed {
+      let suffix = ": value may be aliased"
+      let tail = ": write `move " + c.name + "` to transfer ownership"
+      let new_msg = if d.message.ends_with(suffix) {
+        slice_str(d.message, 0, d.message.length() - suffix.length()) + tail
+      } else {
+        d.message + tail
+      }
+      tc.diagnostics[c.diag_idx] = Diagnostic::{ ..d, message: new_msg, fixit: "write `move " + c.name + "`" }
+      tc_add_edit_at(tc, c.diag_idx, text_edit_insert(c.span, 0, "move "))
+    } else {
+      failed_names.set(c.name, true)
+    }
+  }
+}
+
+///|
+/// Whether a value of type `t` is safe to share as a component of a fresh
+/// non-`Send` aggregate across threads (never used under `#verify` aliasing).
+fn ty_is_send_lit_part(tc : TypeChecker, t : Ty) -> Bool {
+  ty_is_pure_immut_send(tc, t) ||
+    (!(t is TError) && !ty_has_unresolved(t) && is_send_ty(tc, t, []) &&
+      ty_cross_class(tc, t, false, Map([])) == CROSS_PLAIN)
+}
+
+///|
+fn ty_is_fresh_send_part(tc : TypeChecker, _env : Env, t : Ty) -> Bool {
+  ty_is_send_lit_part(tc, t)
+}
+
+///|
+fn tc_decl_send_tparams(fd : FnDecl) -> Array[String] {
+  let out : Array[String] = []
+  for tb in fd.type_bounds {
+    if str_arr_contains(tb.traits, "@builtin:Send") || str_arr_contains(tb.traits, "Send") {
+      out.push(tb.param)
+    }
+  }
+  out
+}
+
+///|
+fn agg_if_built(c : AggFresh, cond : Expr, yes : Array[Stmt], no : Expr, ty : Ty, sp : Span) -> Bool {
+  let had = c.moves.keys()
+  let noted = c.note.why != ""
+  let rest_len = c.rest.length()
+  c.rest.push(cond)
+  if agg_block_built(c, yes, ty, sp) && agg_built(c, no, ty) { return true }
+  let t = match c.wide { Some(t) => t; None => return false }
+  if c.owned.length() > 16 { return false }
+  let (scrut, pat, tail_cond) = match cond {
+    EIs(x, p, _) => (x, p, None)
+    EBinary("&&", EIs(x, p, _), r, _) => (x, p, Some(r))
+    _ => return false
+  }
+  let ns : Array[String] = []
+  mg_pat_collect_names(pat, ns)
+  if ns.length() != 1 { return false }
+  let xt = match uc_ty(t, scrut) { Some(xt) => xt; None => return false }
+  if !noted { c.note.why = ""; c.note.via = None; c.note.c_param = "" }
+  for n in c.moves.keys() { if !had.contains(n) { c.moves.remove(n) } }
+  c.rest.truncate(rest_len)
+  if !agg_built(c, scrut, xt) { return false }
+  match tail_cond { Some(r) => c.rest.push(r); None => () }
+  let bound = ns[0]
+  let had_owned = c.owned.get(bound)
+  c.owned.set(bound, xt)
+  let ok_yes = agg_block_built(c, yes, ty, sp)
+  match had_owned { Some(prev) => c.owned.set(bound, prev); None => c.owned.remove(bound) }
+  ok_yes && agg_built(c, no, ty)
 }
 
 ///|
@@ -11305,7 +11480,7 @@ fn uniq_ty_no_ptr_or_opaque(tc : TypeChecker, t : Ty, visiting : Array[String]) 
   }
   match t {
     TInt | TInt64 | TUInt | TUInt64 | TDouble | TFloat | TBool | TByte | TInt8 | TChar | TString | TStrView | TBytes | TBytesView | TImmBytes | TImmBytesView | TStringBuilder | TUnit | TWorld | TAtomicInt | TScope | TNever | TError => true
-    TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) =>
+    TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) | TMutex(e) | TChannel(e) =>
       uniq_ty_no_ptr_or_opaque(tc, e, visiting)
     TResult(ok, err) =>
       uniq_ty_no_ptr_or_opaque(tc, ok, visiting) && uniq_ty_no_ptr_or_opaque(tc, err, visiting)
@@ -12931,12 +13106,14 @@ fn check_expr_slow(
   let mut u_saved_r_u = false
   let mut u_call_idxs : Option[Array[Int]] = None
   let u_parent_children_fresh = env.children_all_fresh
+  let u_parent_children_lit_fresh = env.children_all_lit_fresh
   let mut u_uc_pushed = false
   let u_parent_weak = env.children_weak
   // What only the rules for threads take for unowned.
   let mut u_weak = false
   if env.track_unique {
     env.children_all_fresh = true
+    env.children_all_lit_fresh = true
     match env.uc {
       Some(ut) if ut.has_asks => {
         ut.expr_stack.push(ut.children_asks)
@@ -13114,12 +13291,17 @@ fn check_expr_slow(
   let ty = if tc.scope_live { tc_check_scope_value(tc, expr, ty) } else { ty }
   if env.track_unique {
     let u_children_fresh = env.children_all_fresh
+    let u_children_lit_fresh = env.children_all_lit_fresh
     let u_children_asks = match env.uc { Some(ut) => ut.children_asks; None => None }
     let u_last_child_fresh = env.last_expr_fresh
     let u_last_child_asks = match env.uc { Some(ut) => ut.last_asks; None => None }
     let u_last_child_pure_sc = env.last_expr_pure_send_clo
+    let u_last_ident_move_ok = env.last_ident_move_ok
+    let u_last_ident_move_sc = env.last_ident_move_sc
     env.last_expr_send_clo = false
     env.last_expr_pure_send_clo = false
+    env.last_ident_move_ok = false
+    env.last_ident_move_sc = false
     match env.uc {
       Some(ut) => {
         ut.last_asks = None
@@ -13135,13 +13317,15 @@ fn check_expr_slow(
         match env_lookup(env, name) {
           Some(b) => {
             env.last_expr_send_clo = b.is_send_clo
+            if b.is_unique {
+              uc_settle(tc, env, b)
+            }
             match env.region_st {
-              Some(st) => {
-                uc_settle(tc, env, b)
-                st.ident_unique = b.is_unique
-              }
+              Some(st) => st.ident_unique = b.is_unique
               None => ()
             }
+            env.last_ident_move_ok = b.is_unique && b.repeat_depth >= env.uniq_repeat_depth
+            env.last_ident_move_sc = b.is_send_clo && b.repeat_depth >= env.uniq_repeat_depth
             b.is_unique = false
           }
           None => {
@@ -13301,8 +13485,9 @@ fn check_expr_slow(
           if ty_is_pure_immut_send(tc, ty) {
             true
           } else {
-            if u_children_fresh && u_children_asks is Some(_) { uc_track(env).last_asks = u_children_asks }
-            u_children_fresh
+            u_weak = env.track_verify_alias && !u_children_fresh
+            if u_children_lit_fresh && u_children_asks is Some(_) { uc_track(env).last_asks = u_children_asks }
+            u_children_lit_fresh
           }
         } else {
           let strict_fresh = uniq_call_returns_fresh(tc, env, callee, args, ty, u_children_fresh, strict=true)
@@ -13344,8 +13529,20 @@ fn check_expr_slow(
         env.last_expr_pure_send_clo = u_clo_pure_send
         env.last_expr_fresh = u_clo_all_owned
       }
-      EArrayLit(_, _) | ETuple(_, _) | EStructLit(_, _, _, _) | EDotVariant(_, _, _)
-      | EUnary(_, _, _) | EAs(_, _, _) | ETry(_, _) | ENamedArg(_, _, _, _) => {
+      EArrayLit(_, _) | ETuple(_, _) | EStructLit(_, _, _, _) | EDotVariant(_, _, _) => {
+        if ty_is_pure_immut_send(tc, ty) {
+          env.last_expr_fresh = true
+        } else {
+          u_weak = env.track_verify_alias && !u_children_fresh
+          if u_children_lit_fresh && u_children_asks is Some(_) { uc_track(env).last_asks = u_children_asks }
+          env.last_expr_fresh = u_children_lit_fresh
+        }
+      }
+      EUnary(_, _, _) | EAs(_, _, _) | ETry(_, _) | ENamedArg(_, _, _, _) => {
+        if expr is ENamedArg(_, _, _, _) {
+          env.last_ident_move_ok = u_last_ident_move_ok
+          env.last_ident_move_sc = u_last_ident_move_sc
+        }
         if ty_is_pure_immut_send(tc, ty) {
           env.last_expr_fresh = true
         } else {
@@ -13371,11 +13568,14 @@ fn check_expr_slow(
         env.last_expr_fresh = true
       _ => env.last_expr_fresh = ty_is_pure_immut_send(tc, ty)
     }
+    let is_send_part = ty_is_fresh_send_part(tc, env, ty)
     env.children_all_fresh = u_parent_children_fresh && env.last_expr_fresh
+    env.children_all_lit_fresh = u_parent_children_lit_fresh && (env.last_expr_fresh || is_send_part)
     match env.uc {
       Some(ut) if ut.has_asks => {
         let parent_asks = if u_uc_pushed { ut.expr_stack.pop().unwrap_or(None) } else { None }
-        ut.children_asks = if env.children_all_fresh { uc_add_asks(parent_asks, ut.last_asks) } else { None }
+        let child_asks = if env.children_all_fresh || !is_send_part { ut.last_asks } else { None }
+        ut.children_asks = if env.children_all_lit_fresh { uc_add_asks(parent_asks, child_asks) } else { None }
       }
       _ => ()
     }

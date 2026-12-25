@@ -112,7 +112,8 @@ This spec is the **single source of truth** shared by `runtime/`, `vendor/qbe/`,
          what a callback parameter is given, and what it returns to be written to;
          a top-level or `#thread_local` `let` that the callee, or anything it calls, can write to (reading one, or taking a handle out of one to use it, does not count).
          `Ptr`, function values, `dyn Trait`, an unconstrained type parameter, `Strong`, `Weak`, `Scope` and every type containing one of them can hold a `Ptr`; `World` cannot.
-       - The result of a call is uniquely owned when the body only returns new values, for methods with a non-`Send` receiver, through `Result` and `Option` taken apart with `match` or `?`, and through functions that hand on such a result.
+       - The result of a call is uniquely owned when the body only returns new values, for methods with a non-`Send` receiver, through `Result` and `Option` taken apart with `match`, `if let`, or `?`, and through functions that hand on such a result.
+         For thread boundaries (outside `#verify` aliasing proofs), any `Send` component of a struct, tuple, array, or enum literal (such as a `Mutex`, `Channel`, or `AtomicInt`) preserves the outer literal's unique ownership, while `Ptr`, `Strong`/`Weak`, and unconstrained type parameters keep the strict rule.
          A free function that makes a handle from a handle (`fn accept(l : Listener) -> Conn`) returns a uniquely owned one unless the result contains the argument or its `Ptr`;
          the method form (`db.prepare()`) does not.
        - The address of a `Bytes` or an array (`bytes_data_ptr`, `array_data_ptr`, `fixed_array_data_ptr`) given to an `extern "C" fn` counts as kept by C.
@@ -2873,6 +2874,8 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
     Any change in an unedited file or a package-level diagnostic, or any failure on the second check, cancels the batch.
     Ambiguous captures, escapes, layouts or typing keep just the fix-it.
     Nested pairs can be fixed inside out on successive rounds.
+  - `E_NOT_SEND` (missing `move` on an unaliased last-use local, `"machine"`) — when a uniquely owned local variable that is not used again is passed directly to `Mutex::new`, `Mutex::{set,replace,unlock,update,replace_with}`, `Channel::{send,try_send}`, or a `move` parameter without `move`, the diagnostic asks to write `move <name>` and attaches a `"machine"` insertion of `move `.
+    No `"machine"` edit is emitted when the variable is used afterwards, aliased, stored, or bound outside an enclosing loop.
   - `E_NOT_SEND` (`"maybe"`) — a captured non-`Send` local: wraps its declaration in `Mutex::new(...)` (and its type annotation in `Mutex[...]`), or prefixes the capture with `move` where ownership transfer fits.
     Uses of the binding inside the closure are left as they are and may need a second step (e.g. `with_lock`).
   - `E_UNHANDLED_RESULT` (`"machine"`) — prefixes the discarded statement with `let _ = `.
