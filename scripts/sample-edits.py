@@ -16,9 +16,10 @@ built. A path dependency outside PROJECT must be absolute, since a copy is
 built. PION_SRC, PION_QBE, PION_RT_LIB and PION_GIT_CACHE_DIR are passed on;
 the build cache is a new one.
 
-A package counts as rebuilt whole when it has several files and either the
-manifest build missed it in the cache, or the build of its sources read the
-bodies of more than half its files or compiled more than half its units.
+A package counts as rebuilt whole when it has several files and more than half
+its units were made again, or, where the compiler does not say how many it
+made, when the manifest build missed it in the cache, or the build of its
+sources read the bodies of more than half its files.
 
 The cost is instructions: `perf stat` on Linux, which includes the QBE
 processes; `/usr/bin/time -l` on macOS, which leaves them out. Compare numbers
@@ -40,6 +41,7 @@ import time
 
 FN = r"^(?:pub )?fn (%s)\([^{\n]*\) -> [^{\n]*\{\n"
 MISS = re.compile(r"^\[cas(?:-wasm)?\] pkg=(\S+) MISS", re.M)
+UNITS = re.compile(r"^\[cas\] units=(\S+) made=(\d+)/(\d+)", re.M)
 CHECKED = re.compile(r"^\[cas\] checked=(\S+) files=(\d+)/(\d+)", re.M)
 
 
@@ -83,7 +85,7 @@ class Builder:
         self.env = dict(os.environ, PION_CACHE_DIR=os.path.join(work, "cas"), PION_CAS_TRACE="1")
 
     def build(self):
-        """(cost, packages rebuilt whole), or the error text of a failed build."""
+        """(cost, packages missed, packages rebuilt whole, units made), or the error text of a failed build."""
         time.sleep(2)  # a file written in the last moments is read again: keep that out of the cost
         if os.path.exists(self.report):
             os.remove(self.report)
@@ -96,13 +98,15 @@ class Builder:
             cost = int(self.read.search(done.stderr).group(1)) / 1e6
         else:
             cost = (after.ru_utime + after.ru_stime - before.ru_utime - before.ru_stime) * 1e3
-        missed = set(MISS.findall(done.stderr))
+        units = UNITS.findall(done.stderr)
+        missed = set(MISS.findall(done.stderr)) - {name for name, _, _ in units}
         whole = {name for name, some, of in CHECKED.findall(done.stderr) if int(of) > 1 and int(some) * 2 > int(of)}
+        whole |= {name for name, some, of in units if int(some) * 2 > int(of)}
         with open(self.report, encoding="utf-8") as f:
             cas = json.load(f)["cas"]
         if not whole and cas["scope"] == "native_units" and cas["hit"] + cas["miss"] > 1 and cas["miss"] > cas["hit"]:
             whole.add("the package built")
-        return cost, missed, whole
+        return cost, missed, whole, [f"{name} {some}/{of}" for name, some, of in units]
 
 
 def main():
@@ -145,12 +149,13 @@ def main():
                 failed.append(where)
                 print(f"  FAILED  {where}\n{got}", flush=True)
                 continue
-            cost, missed, packages = got
+            cost, missed, packages, units = got
             # A manifest build compiles a package it missed as one piece.
             if missed and sum(map(is_source, os.listdir(os.path.dirname(full)))) > 1:
                 packages |= missed
             (whole if packages else rest).append((cost, where))
-            print(f"  {cost:8.0f}  {where}" + ("  WHOLE " + " ".join(sorted(packages)) if packages else ""), flush=True)
+            made = "  units " + ", ".join(sorted(units)) if units else ""
+            print(f"  {cost:8.0f}  {where}{made}" + ("  WHOLE " + " ".join(sorted(packages)) if packages else ""), flush=True)
             b.build()
         print(f"whole package again: {len(whole)} of {len(sample)}")
         for cost, where in sorted(whole, reverse=True):

@@ -1,0 +1,169 @@
+// ---------------------------------------------------------------------------
+// When a unit of `pkg_groups.pion` can be taken from an earlier build.
+//
+// 1. Its key is the same: the compiler, options and upstream interfaces, every
+//    declaration of the package, and the unit's own input. That is the sources
+//    of a group, the initializers of all constants for the package unit, and
+//    the requested instances for the others.
+// 2. The questions it asked then (`pkg_asks.pion`) have the same answers now.
+// ---------------------------------------------------------------------------
+
+///|
+pub struct PkgUnitKeys {
+  /// What all units share.
+  all : String
+  /// SHA-256 of each source file.
+  sources : Array[String]
+  /// Digest of the initializers.
+  consts : String
+}
+
+///|
+/// `env` stands for the compiler, the options and the upstream interfaces.
+pub fn qbe_pkg_unit_keys(
+  pkg : Package, tc : TypeChecker, env : String, names : Array[String], sources : Array[String], embed : EmbedTable,
+  hash~ : (String) -> String = cas_sha256_hex,
+) -> PkgUnitKeys {
+  let sb = StringBuilder()
+  sb.write_string("pkg-unit-v1\n" + env + "\n" + names.join("\n") + "\n")
+  for flag in [tc.multi_pkg, tc.exports_internals, tc.pkg_no_runtime_init, embed.inline_blobs] {
+    sb.write_string(if flag { "1" } else { "0" })
+  }
+  pkg_write_embeds(sb, embed)
+  let consts = StringBuilder()
+  for f in pkg.files { pkg_write_decls(sb, consts, tc, f) }
+  PkgUnitKeys::{ all: hash(sb.to_string()), sources, consts: hash(consts.to_string()) }
+}
+
+///|
+/// The compile-time builtins' values in the order of their calls, which stays
+/// when lines move.
+fn pkg_write_embeds(sb : StringBuilder, embed : EmbedTable) -> Unit {
+  if embed.vals.length() == 0 { return }
+  let rows : Array[String] = []
+  for key in embed.vals.keys() {
+    let v = match embed.vals.get(key) { Some(v) => v; None => continue }
+    let parts = key.split(":")
+    let at = slice_str(key, parts[0].length() + parts[1].length() + 2, key.length())
+    rows.push(at + "\n" + pkg_pad(parts[0]) + pkg_pad(parts[1]) + "\n" + v.kind.to_string() + " " +
+      (if v.present { "1 " } else { "0 " }) + v.len.to_string() + " " + v.sha + " " + cas_sha256_hex(v.text))
+  }
+  rows.sort()
+  for row in rows { sb.write_string("\n" + row.split("\n")[2]) }
+}
+
+///|
+fn pkg_pad(digits : String) -> String {
+  slice_str("0000000000", 0, 10 - digits.length()) + digits
+}
+
+///|
+/// Every declaration of `f` without the bodies of its functions; initializers
+/// go to `consts`, each with its class: a body anywhere that writes to a table
+/// changes how all code reads it. Panics in defaults and initializers count with their lines.
+fn pkg_write_decls(sb : StringBuilder, consts : StringBuilder, tc : TypeChecker, f : SourceFile) -> Unit {
+  sb.write_string("\n@file " + f.handle_mask.to_string())
+  for im in f.imports { sb.write_string("\nimport " + im.alias_name + " " + im.path) }
+  for u in f.uses { sb.write_string("\nuse " + u.alias_name + " " + u.sym + " " + u.export_name) }
+  let loc = StubLocCtx::{
+    ..stub_loc_disabled(), enabled: true, cur_file: "@unit", last_raw_file: f.path, last_san_file: "@unit", verify: true,
+  }
+  let put_fn = fn(fd : FnDecl) -> Unit {
+    sb.write_string(if fd.is_pub { "\npub " } else { "\n" })
+    if fd.no_io { sb.write_string("#no_io ") }
+    sb.write_string(format_fn_sig(fd))
+    for p in fd.params {
+      if p.default_expr is Some(e) {
+        sb.write_string("\n= ")
+        stub_write_expr_loc(sb, loc, e)
+      }
+    }
+  }
+  for d in f.decls {
+    match d {
+      DStruct(sd) => sb.write_string("\n" + format_struct_sig(sd))
+      DEnum(ed) => sb.write_string("\n" + format_enum_sig(ed))
+      DFn(fd) => put_fn(fd)
+      DExternFn(ed) => sb.write_string("\n" + format_extern_fn_sig(ed))
+      DTrait(td) => sb.write_string("\n" + format_trait_sig(td))
+      DImpl(id) => {
+        sb.write_string("\n" + format_impl_sig(id))
+        for fd in id.methods { put_fn(fd) }
+      }
+      DConst(cd) => {
+        sb.write_string((if cd.is_pub { "\npub " } else { "\n" }) + format_const_sig(cd))
+        consts.write_string("\n" + mg_const_class_of(tc, cd.name).to_string() + " " + cd.name + " = ")
+        stub_write_expr_loc(consts, loc, cd.value)
+      }
+      DTest(_) => ()
+    }
+  }
+}
+
+///|
+/// The key of `unit`, once the waves before its own are done.
+pub fn qbe_pkg_unit_key(groups : QbePkgGroups, keys : PkgUnitKeys, unit : Int) -> String {
+  let n = groups.files.length()
+  let sb = StringBuilder()
+  sb.write_string(keys.all + " " + unit.to_string() + "\n")
+  if unit < n {
+    for i in groups.files[unit] { sb.write_string(keys.sources[i] + "\n") }
+  } else if unit == n {
+    sb.write_string(keys.consts)
+  } else {
+    sb.write_string(pkg_unit_requests(groups, unit).join("\n"))
+    if unit == qbe_pkg_unit_count(groups) - 1 { sb.write_string("\n\n" + pkg_requested_names(groups).join("\n")) }
+  }
+  (groups.judge.hash)(sb.to_string())
+}
+
+///|
+/// What an earlier build wrote down about a package.
+pub struct PkgOldAsks {
+  /// Lines of `pkg_asks_lines`, each once.
+  lines : Array[String]
+  /// Whether a source file is as it was, and all initializers are.
+  files : Array[Bool]
+  consts : Bool
+  /// Today's line for each of `lines` looked at so far, "-" where the answer
+  /// is another.
+  today : Array[String]
+}
+
+///|
+pub fn qbe_pkg_old_asks(lines : Array[String], files : Array[Bool], consts : Bool) -> PkgOldAsks {
+  PkgOldAsks::{ lines, files, consts, today: Array::make(lines.length(), "") }
+}
+
+///|
+/// Today's lines for the questions `ids`, or None when an answer changed. An
+/// answer whose files and constants are as they were stands. Any other is found
+/// again from scratch.
+pub fn qbe_pkg_same_answers(groups : QbePkgGroups, old : PkgOldAsks, ids : Array[Int]) -> Option[Array[String]] {
+  let out : Array[String] = []
+  for id in ids {
+    if id < 0 || id >= old.lines.length() { return None }
+    if old.today[id] == "" { old.today[id] = pkg_today_line(groups.judge, old, old.lines[id]) }
+    if old.today[id] == "-" { return None }
+    out.push(old.today[id])
+  }
+  Some(out)
+}
+
+///|
+fn pkg_today_line(j : PkgJudge, old : PkgOldAsks, line : String) -> String {
+  // A damaged line, which must not pass into the next record.
+  if line.split("\t").length() != 4 { return "-" }
+  let q = pkg_req_field(line, 0)
+  let read = pkg_req_field(line, 2)
+  if read != "" && (old.consts || pkg_req_field(line, 3) == "") {
+    let mut same = true
+    for i in read.split(",") {
+      let fi = i.to_int().unwrap_or(-1)
+      if fi < 0 || fi >= old.files.length() || !old.files[fi] { same = false }
+    }
+    if same { return line }
+  }
+  let now = pkg_ask_again(j, q)
+  if now != "" && pkg_req_field(now, 1) == pkg_req_field(line, 1) { now } else { "-" }
+}

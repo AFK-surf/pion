@@ -1,0 +1,119 @@
+"""The edits and comparisons of run_e2e.sh: units.py <pionc> <empty dir>."""
+import glob
+import os
+import random
+import re
+import subprocess
+import sys
+
+PIONC, TMP = sys.argv[1:]
+SEED = int(os.environ.get("PION_UNITS_SEED", "20261225"))
+FILES = 72
+JOBS = (1, 4, 2, 8)
+LIB = os.path.join(TMP, "lib")
+
+
+def source(i, v):
+    """File i. Each number of v decides one body or value."""
+    a, b, c = (i + 1) % FILES, (i + 9) % FILES, (i + 21) % FILES
+    blank = "\n" * v[0]
+    keep = "let fs = [f]; i + fs[0](i)" if v[1] % 2 else "i + f(i)"
+    push = "xs.push(i); " if v[2] % 2 else ""
+    panics = f'if i > {90 + v[3]} {{ panic("no") }}; '
+    sets = f"T{b}[0] = n; " if v[8] % 2 else ""
+    extra = f"fn extra{i}(n : Int) -> Int {{ n + {v[7]} }}\n" if v[7] else ""
+    return f"""{blank}let K{i} : Int = {v[4]}
+let T{i} : Array[Int] = made{i}(3)
+fn made{i}(n : Int) -> Array[Int] {{ let mut i = n; while i > 9 {{ i = i / 2 }}; [i, {v[5]}] }}
+fn small{i}(n : Int) -> Int {{ n * {v[6] + 2} + 1 }}
+fn each{i}(n : Int, f : (Int) -> Int) -> Int {{ let mut i = n; while i > 9 {{ i = i / 3 }}; {keep} }}
+fn reads{i}(xs : Array[Int], n : Int) -> Int {{ let mut i = n; while i > 9 {{ i = i / 3 }}; {push}i + xs.length() }}
+fn twice{i}[T](x : T, n : Int) -> Array[T] {{ let mut i = n; while i > 9 {{ i = i / 3 }}; {panics}[x, x] }}
+fn sets{i}(n : Int) -> Int {{ let mut i = n; while i > 9 {{ i = i / 3 }}; {sets}i }}
+{extra}pub fn user{i}(n : Int) -> Int {{
+  let xs = [n, small{a}(n)]
+  let mut sum = K{b} + T{c}[1] + each{b}(n, fn(k) {{ k + n }}) + twice{c}(n, 2).length()
+  for k in 0..<xs.length() {{ sum = sum + xs[k] + reads{a}(xs, n) }}
+  sum + twice{a}("s", n).length() + sets{i}(n)
+}}
+"""
+
+
+def write(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(text)
+
+
+def build(cache, out, jobs):
+    """(the program's bytes, units made of the package, units)"""
+    env = dict(os.environ, PION_CACHE_DIR=os.path.join(TMP, cache))
+    out = os.path.join(TMP, out)
+    done = subprocess.run([PIONC, "build", "--release", "--jobs", str(jobs), "-o", out, "app"],
+                          cwd=TMP, env=env, capture_output=True, text=True)
+    if done.returncode:
+        sys.exit(f"FAIL (seed {SEED}): build\n{done.stdout}{done.stderr}")
+    units = re.search(r"^\[cas\] units=\S+ made=(\d+)/(\d+)", done.stderr, re.M)
+    if not units:
+        sys.exit(f"FAIL: no line of units made\n{done.stderr}")
+    with open(out, "rb") as f:
+        return f.read(), int(units[1]), int(units[2])
+
+
+def records(cache):
+    """The `.asks` records of a cache by package key, with the package's objects."""
+    found = {}
+    for path in glob.glob(os.path.join(TMP, cache, "usig", "*.rec")):
+        with open(path, "rb") as f:
+            data = f.read()
+        at = data.index(b"\n") + 1
+        while data[at:at + 4] != b"end\n":
+            end = data.index(b"\n", at)
+            name, size = data[at:end].decode().rsplit(" ", 1)
+            at = end + 1 + int(size) + 1
+            if name.endswith(".asks"):
+                with open(os.path.join(TMP, cache, "obj", name[:-5] + ".objs"), "rb") as f:
+                    found[name] = (data[end + 1:at - 1], f.read())
+    return found
+
+
+def main():
+    rng = random.Random(SEED)
+    v = [[0] * 9 for _ in range(FILES)]
+    write(os.path.join(LIB, "pion.toml"), '[package]\nname = "lib"\nversion = "0.1.0"\n')
+    for i in range(FILES):
+        write(os.path.join(LIB, "src", f"f{i:02}.pion"), source(i, v[i]))
+    write(os.path.join(TMP, "app", "pion.toml"),
+          '[package]\nname = "app"\nversion = "0.1.0"\n\n[dependencies]\nlib = { path = "../lib" }\n')
+    calls = "\n".join(f"  sum = sum + lib::user{i}({i})" for i in range(FILES))
+    write(os.path.join(TMP, "app", "src", "main.pion"),
+          f'import "lib"\n\nfn main(world : World) -> Unit {{\n  let mut sum = 0\n{calls}\n  io_println(world, sum.to_string())\n}}\n')
+    _, made, count = build("warm", "warm_out", 4)
+    if made != count:
+        sys.exit(f"FAIL: an empty cache spared {count - made} of {count} units")
+    spared = 0
+    for step in range(13):
+        i = rng.randrange(FILES)
+        # Each kind of edit in turn; the last adds a declaration, which every unit sees.
+        kind = [1, 2, 3, 4, 5, 6, 0, 8, 1, 2, 3, 6, 7][step]
+        v[i][kind] += 1
+        write(os.path.join(LIB, "src", f"f{i:02}.pion"), source(i, v[i]))
+        jobs = JOBS[step % len(JOBS)]
+        warm, made, count = build("warm", "warm_out", jobs)
+        cold, _, _ = build(f"cold{step}", "cold_out", 4)
+        at = f"(seed {SEED}, edit {step} of kind {kind} in f{i:02}, --jobs {jobs})"
+        if warm != cold:
+            sys.exit(f"FAIL {at}: another program than from an empty cache")
+        have = records("warm")
+        for name, want in records(f"cold{step}").items():
+            if have.get(name) != want:
+                sys.exit(f"FAIL {at}: another record or other objects for {name}")
+        print(f"  edit {step} of kind {kind}: {made} of {count} units")
+        if kind < 7:
+            if made * 2 > count:
+                sys.exit(f"FAIL {at}: made {made} of {count} units again")
+            spared += count - made
+    print(f"PASS pkg_units_incremental: 13 edits, {spared} units spared")
+
+
+main()

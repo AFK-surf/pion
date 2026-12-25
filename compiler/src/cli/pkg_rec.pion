@@ -1,4 +1,4 @@
-///| What a grouped package's units asked and requested, for later builds.
+///| What a grouped package's units were made from, for later builds.
 ///|
 ///| One text per package, kept as the record `<package key>.asks` of its
 ///| `usig/<key>.rec` (`unit_recs.pion`). Workers stage it beside their result;
@@ -6,22 +6,151 @@
 ///| build only has more to do.
 
 ///|
-let PKG_REC_MAGIC : String = "asks v1\n"
+let PKG_REC_MAGIC : String = "asks v2\n"
 
 ///|
-/// The name of the package's `.rec`, then the record: a line for each source
-/// file, a line for each question any unit asked (first asked, first written),
-/// then for each unit the numbers of its questions and the instances it
-/// requested. The same for every `--jobs`.
-fn pkg_rec_text(compiler_fp : String, node : PkgNodeInput, pkg : Package, groups : QbePkgGroups) -> String {
+/// The units of one package in this build, and those of an earlier one.
+struct PkgUnits {
+  groups : QbePkgGroups
+  keys : PkgUnitKeys
+  /// Names of the source files.
+  names : Array[String]
+  /// By unit: its line `<key> <1 for extension SIMD> <chunk keys>`.
+  made : Array[String]
+  /// The same lines of the earlier build; empty when there is none to use.
+  old : Array[String]
+  /// By unit: numbers of its questions in `asks`, and what it requested.
+  old_ids : Array[Array[Int]]
+  old_sent : Array[Array[String]]
+  asks : PkgOldAsks
+}
+
+///|
+/// `env` names the compiler, options and upstream interfaces; with none, no
+/// unit is taken from an earlier build, nor by a later one from this.
+fn pkg_units_new(
+  world : World, cache : String, fp : String, env : String, node : PkgNodeInput, cr : CheckedPackage,
+  groups : QbePkgGroups, embed : EmbedTable,
+) -> PkgUnits {
+  let names = drv_cas_rel_paths(node)
+  let sources : Array[String] = []
+  let mut known = env != "" && node.sources.length() == cr.pkg.files.length()
+  for i, f in cr.pkg.files {
+    let given = i < node.sources.length() && node.paths[i] == f.path
+    sources.push(if given { drv_sha256_str(node.sources[i]) } else { "" })
+    if !given { known = false }
+  }
+  let keys = qbe_pkg_unit_keys(cr.pkg, cr.tc, env, names, sources, embed, hash=drv_sha256_str)
+  let count = qbe_pkg_unit_count(groups)
+  let none = PkgUnits::{
+    groups, keys, names, made: Array::make(count, ""), old: [], old_ids: [], old_sent: [], asks: qbe_pkg_old_asks([], [], false),
+  }
+  if !known { return none }
+  let recs = unit_recs_read(world, cache, unit_recs_key(fp, node.name, node.paths))
+  // Of all records the one that spares most: another worktree may have written
+  // the newest.
+  let want : Array[String] = []
+  for unit in 0..<groups.files.length() + 1 { want.push("\nK" + qbe_pkg_unit_key(groups, keys, unit) + " ") }
+  let mut most = 0
+  let mut best = ""
+  for name in recs.order {
+    if !drv_ends_with(name, ".asks") { continue }
+    let text = unit_recs_get(recs, name).unwrap_or("")
+    if !drv_starts_with(text, PKG_REC_MAGIC) { continue }
+    let head = slice_str(text, 0, drv_find_substr(text, "\nF", 0) + 1)
+    let mut hits = 0
+    for key in want { if head.contains(key) { hits = hits + 1 } }
+    if hits > most {
+      most = hits
+      best = text
+    }
+  }
+  if most == 0 { none } else { pkg_units_read(none, best) }
+}
+
+///|
+fn pkg_units_read(now : PkgUnits, text : String) -> PkgUnits {
+  let old : Array[String] = []
+  let ids : Array[Array[Int]] = []
+  let sent : Array[Array[String]] = []
+  let asks : Array[String] = []
+  let files : Array[Bool] = []
+  let mut consts = false
+  for line in text.split("\n") {
+    if line == "" { continue }
+    let rest = slice_str(line, 1, line.length())
+    match slice_str(line, 0, 1) {
+      "K" => old.push(rest)
+      "C" => consts = rest == now.keys.consts
+      "F" => {
+        let i = files.length()
+        files.push(i < now.names.length() && rest == now.keys.sources[i] + " " + now.names[i])
+      }
+      "Q" => asks.push(rest)
+      "U" => {
+        let of : Array[Int] = []
+        for n in rest.split(" ") { if n != "" { of.push(n.to_int().unwrap_or(-1)) } }
+        ids.push(of)
+        sent.push([])
+      }
+      "R" => if sent.length() > 0 { sent[sent.length() - 1].push(rest) }
+      _ => ()
+    }
+  }
+  if old.length() != now.made.length() || ids.length() != old.length() || files.length() != now.names.length() { return now }
+  PkgUnits::{ ..now, old, old_ids: ids, old_sent: sent, asks: qbe_pkg_old_asks(asks, files, consts) }
+}
+
+///|
+/// Chunk keys of `unit`, and whether it uses extension SIMD, if an earlier build
+/// made it from the same input. `usable` says whether an object is still there.
+/// Its questions and requests then count as this build's.
+fn pkg_unit_reuse(u : PkgUnits, unit : Int, usable : (String) -> Bool) -> Option[(Array[String], Bool)] {
+  if u.old.length() == 0 { return None }
+  let parts = u.old[unit].split(" ")
+  if parts.length() < 3 || (parts[1] != "0" && parts[1] != "1") || parts[0] != qbe_pkg_unit_key(u.groups, u.keys, unit) { return None }
+  let keys : Array[String] = []
+  for i in 2..<parts.length() {
+    if !drv_is_cas_hex_key(parts[i]) || !usable(parts[i]) { return None }
+    keys.push(parts[i])
+  }
+  let asks = qbe_pkg_same_answers(u.groups, u.asks, u.old_ids[unit])?
+  u.groups.asks.set(unit, asks)
+  qbe_pkg_groups_request(u.groups, unit, u.old_sent[unit])
+  Some((keys, parts[1] == "1"))
+}
+
+///|
+/// `unit` has these chunks now. Its key follows from the waves before its own.
+fn pkg_unit_made(u : PkgUnits, unit : Int, chunks : Array[String], simd : Bool) -> Unit {
+  u.made[unit] = qbe_pkg_unit_key(u.groups, u.keys, unit) + (if simd { " 1 " } else { " 0 " }) + chunks.join(" ")
+}
+
+///|
+/// Traces how many of a package's units this build made.
+fn pkg_units_trace(world : World, pkg_name : String, taken : Int, count : Int) -> Unit {
+  if drv_env_str(world, "PION_CAS_TRACE") == "1" {
+    io_eprintln(world, "[cas] units=" + pkg_name + " made=" + (count - taken).to_string() + "/" + count.to_string())
+  }
+}
+
+///|
+/// The name of the package's `.rec`, then the record: each unit's line, the
+/// digest of the constants, a line for each source file, a line for each
+/// question any unit asked (first asked, first written), then for each unit the
+/// numbers of its questions and the instances it requested. The same for every
+/// `--jobs`.
+fn pkg_rec_text(compiler_fp : String, node : PkgNodeInput, u : PkgUnits) -> String {
   let sb = StringBuilder()
   sb.write_string(unit_recs_key(compiler_fp, node.name, node.paths) + "\n" + PKG_REC_MAGIC)
-  for f in pkg.files { sb.write_string("F" + drv_path_basename(f.path) + "\n") }
+  for line in u.made { sb.write_string("K" + line + "\n") }
+  sb.write_string("C" + u.keys.consts + "\n")
+  for i, hash in u.keys.sources { sb.write_string("F" + hash + " " + u.names[i] + "\n") }
   let ids : Map[String, Int] = Map::new()
   let units = StringBuilder()
-  for unit in 0..<qbe_pkg_unit_count(groups) {
+  for unit in 0..<u.made.length() {
     units.write_string("U")
-    for line in groups.asks.get(unit).unwrap_or([]) {
+    for line in u.groups.asks.get(unit).unwrap_or([]) {
       let id = match ids.get(line) {
         Some(id) => id
         None => {
@@ -35,7 +164,7 @@ fn pkg_rec_text(compiler_fp : String, node : PkgNodeInput, pkg : Package, groups
       units.write_string(id.to_string())
     }
     units.write_char('\n')
-    for line in groups.sent.get(unit).unwrap_or([]) { units.write_string("R" + line + "\n") }
+    for line in u.groups.sent.get(unit).unwrap_or([]) { units.write_string("R" + line + "\n") }
   }
   sb.write_builder(units)
   sb.to_string()
