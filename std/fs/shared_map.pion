@@ -1,11 +1,20 @@
 ///| Writable shared file mappings: memory that other processes mapping the same
 ///| file read and write at the same time, like the wal-index (`-shm`) of
-///| SQLite. Nothing here hands out the memory as `Bytes`: the compiler may
-///| assume that only the program changes those.
+///| SQLite, and memory of this process alone behind the same type. Nothing here
+///| hands out the memory as `Bytes`: the compiler may assume that only the
+///| program changes those.
 
 import "ioerr"
 
 extern "C" fn c_fs_map_shared(h : Int64, offset : Int64, len : Int, err_buf : Ptr, err_cap : Int) -> Int64 = "pion_fs_std_map_shared"
+
+extern "C" fn c_fs_map_anonymous(len : Int, err_buf : Ptr, err_cap : Int) -> Int64 = "pion_fs_std_map_anonymous"
+
+extern "C" fn c_fs_map_count_in(room : Ptr) -> Int64 = "pion_fs_std_map_count_in"
+
+extern "C" fn c_fs_map_count_add(at : Int64, d : Int) -> Int = "pion_fs_std_map_count_add"
+
+extern "C" fn c_fs_map_count_or(at : Int64, bits : Int) -> Int = "pion_fs_std_map_count_or"
 
 extern "C" fn c_fs_unmap(at : Int64, len : Int, err_buf : Ptr, err_cap : Int) -> Int = "pion_fs_std_unmap"
 
@@ -23,18 +32,19 @@ extern "C" fn c_fs_map_read(at : Int64, dst : Ptr, len : Int) -> Unit = "pion_fs
 
 extern "C" fn c_fs_map_write(at : Int64, src : Ptr, len : Int) -> Unit = "pion_fs_std_map_write"
 
-/// A range of a file mapped by `map_shared`. Copies share the one mapping;
-/// `unmap` ends it for all of them. `Send`: threads may use and unmap it at
+/// A handle to memory mapped by `map_shared` or `map_anonymous`. A copy is the
+/// same handle: `unmap` ends it for all of them. `share_map` makes another
+/// handle to the same memory. `Send`: threads may use and unmap one handle at
 /// the same time, as with `File`. Threads that access it all the time do so
-/// faster through a mapping each, since every access counts itself in and out.
+/// faster through a handle each, since every access counts itself in and out.
 ///
 /// An access outside the range, not aligned to its width or after `unmap`
 /// panics.
 ///
-/// The memory is the file: when another process truncates the file, or the
-/// disk is full and a hole is written, an access is a fault the system ends
-/// the process with (`SIGBUS`; on Windows a truncation is refused while a
-/// mapping exists). Processes that share a file must agree, by a lock, not to
+/// The memory of `map_shared` is the file: when another process truncates the
+/// file, or the disk is full and a hole is written, an access is a fault the
+/// system ends the process with (`SIGBUS`; on Windows a truncation is refused
+/// while a mapping exists). Processes that share a file must agree, by a lock, not to
 /// truncate it while it is mapped, and grow it by writing rather than
 /// `set_len` where a full disk must be an `Err`.
 ///
@@ -43,9 +53,12 @@ pub struct SharedMap {
   // Of the first byte of the range, which need not start a page.
   addr : Int64
   len : Int
-  // As in File.
-  users : AtomicInt
-  gate : Mutex[Int]
+  // The address of the use count, which is what `users` is in File, but on a
+  // cache line of its own inside `room`. Nothing else touches `room`.
+  users : Int64
+  room : Mutex[Bytes]
+  // Handles to the memory that are not released yet, one count for all.
+  handles : AtomicInt
 }
 
 /// Maps bytes `[offset, offset + len)` of `f` for reading and writing, shared
@@ -73,26 +86,79 @@ pub fn map_shared(w : World, f : File, offset : Int64, len : Int) -> Result[Shar
     return Err(ctx(unsafe { take_err(err_buf) }, ": " + f.path))
   }
   unsafe { free_err_buf(err_buf) }
-  Ok(SharedMap::{ addr, len, users: AtomicInt::new(0), gate: Mutex::new(0) })
+  Ok(new_handle(addr, len, AtomicInt::new(0)))
 }
 
-/// Ends the mapping; idempotent. With no access in progress the memory is
-/// unmapped when it returns. A second call, also one at the same time on
-/// another thread, returns `Ok` at once, possibly before that: only the return
-/// of the call that does the unmapping shows that it is done. Like `close`, it does not wait for accesses in
-/// progress on other threads: the last of them unmaps, and an error of that is
-/// dropped. So before giving up a lock that keeps others from truncating
-/// the file, make sure no thread is still in an access.
+/// Maps `len` zero bytes (a positive multiple of 4, else `InvalidInput`) that
+/// belong to no file and that no other process sees, for code that works on a
+/// `SharedMap` either way. Everything else is as with `map_shared`.
+/// `OutOfMemory` when there is no room.
+pub fn map_anonymous(w : World, len : Int) -> Result[SharedMap, ioerr::IoError] {
+  let _ = w
+  let err_buf = new_err_buf()
+  let addr = unsafe { c_fs_map_anonymous(len, err_buf, ERR_BUF_CAP) }
+  if addr == 0L {
+    return Err(unsafe { take_err(err_buf) })
+  }
+  unsafe { free_err_buf(err_buf) }
+  Ok(new_handle(addr, len, AtomicInt::new(0)))
+}
+
+/// Another handle to the memory of `m`, for example for another thread. All
+/// handles are equal: each is ended by its own `unmap`, in any order, and the
+/// last one to end unmaps the memory. Takes no system call and no further
+/// mapping. Panics when `m` is unmapped. A plain copy is not another handle:
+/// see `unmap`.
+pub fn share_map(w : World, m : SharedMap) -> SharedMap {
+  let _ = w
+  // Counted in, `m` is not released, so the memory stays while it is counted.
+  let _ = enter_map(m, 0, 0, 1)
+  let other = new_handle(m.addr, m.len, m.handles)
+  leave_map(m)
+  other
+}
+
+fn new_handle(addr : Int64, len : Int, handles : AtomicInt) -> SharedMap {
+  let _ = handles.fetch_add(1)
+  let room = Mutex::new(Bytes::new(248))
+  let users = room.with_lock(fn(b : Bytes) -> Int64 { unsafe { c_fs_map_count_in(bytes_data_ptr(b)) } })
+  SharedMap::{ addr, len, users, room, handles }
+}
+
+/// Ends this handle and its copies (`let b = a`), not those `share_map` made;
+/// idempotent. The memory is unmapped with the last handle: with no access in
+/// progress, when `unmap` of that returns. A second call, also one at the same
+/// time on another thread, returns `Ok` at once, possibly before that: only the
+/// return of the call that does the unmapping shows that it is done.
+///
+/// ```pion
+/// let same = m                    // a copy: the same handle
+/// let other = fs::share_map(w, m) // another handle
+/// let _ = fs::unmap(w, m)         // ends `m` and `same`, not `other`
+/// let _ = fs::unmap(w, other)     // the last one: the memory is unmapped
+/// ```
+///
+/// Like `close`, it does not wait for accesses in progress on other threads:
+/// the last of them unmaps, and an error of that is dropped. So before giving
+/// up a lock that keeps others from truncating the file, unmap every handle
+/// and make sure no thread is still in an access.
 pub fn unmap(w : World, m : SharedMap) -> Result[Unit, ioerr::IoError] {
   let _ = w
-  if retire(m.users, m.gate) {
+  // Whoever finds the handle closed and unused releases it: this call, or the
+  // last access to return. An access that comes too late panics, so unlike the
+  // calls on a File it never drains the count a second time.
+  if unsafe { c_fs_map_count_or(m.users, HANDLE_CLOSED) } == 0 {
     release_map(m)
   } else {
     Ok(())
   }
 }
 
+/// Once for each handle, when nothing uses it any more.
 fn release_map(m : SharedMap) -> Result[Unit, ioerr::IoError] {
+  if m.handles.fetch_add(-1) > 1 {
+    return Ok(())
+  }
   let err_buf = new_err_buf()
   unsafe { ok_unit(unsafe { c_fs_unmap(m.addr, m.len, err_buf, ERR_BUF_CAP) }, err_buf) }
 }
@@ -105,7 +171,7 @@ fn enter_map(m : SharedMap, off : Int, width : Int, align : Int) -> Int64 {
       m.len.to_string() + " bytes or not aligned to " + align.to_string(),
     )
   }
-  if m.users.fetch_add(1) >= HANDLE_CLOSED {
+  if unsafe { c_fs_map_count_add(m.users, 1) } >= HANDLE_CLOSED {
     panic(
       "std/fs: access to " + width.to_string() + " bytes at " + off.to_string() + " of a SharedMap of " +
       m.len.to_string() + " bytes after unmap",
@@ -115,7 +181,7 @@ fn enter_map(m : SharedMap, off : Int, width : Int, align : Int) -> Int64 {
 }
 
 fn leave_map(m : SharedMap) -> Unit {
-  if m.users.fetch_add(-1) == HANDLE_CLOSED + 1 && claim_release(m.gate) {
+  if unsafe { c_fs_map_count_add(m.users, -1) } == HANDLE_CLOSED + 1 {
     let _ = release_map(m)
   }
 }

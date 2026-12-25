@@ -4671,10 +4671,10 @@ test "memory_barrier: two writers cannot both miss the other's write" (w : World
   let a = must(map_shared(w, f, 0L, 4096), "map")
   let b = must(map_shared(w, f, 0L, 4096), "map again")
   let (a_at, b_at) = (a.addr, b.addr)
-  // Without the barrier 20,000 rounds do not always show it; many do.
+  // Short runs, so that a busy machine ends in time too.
   let until = clock_monotonic_us() + 1000000L
   let mut runs = 0
-  while runs < 40 && (runs == 0 || clock_monotonic_us() < until) {
+  while runs < 800 && (runs == 0 || clock_monotonic_us() < until) {
     map_store_u32(w, a, 0, 0U)
     map_store_u32(w, a, 256, 0U)
     scope(w, fn(s : Scope) -> Unit {
@@ -4689,4 +4689,142 @@ test "memory_barrier: two writers cannot both miss the other's write" (w : World
   must(unmap(w, b), "unmap")
   must(close(w, f), "close")
   must(remove_all(w, root), "cleanup")
+}
+
+test "map_anonymous: zero bytes that belong to this process" (w : World) {
+  let invalid = ioerr::ErrorKind::InvalidInput
+  let _ = must_kind(map_anonymous(w, 0), invalid, "empty")
+  let _ = must_kind(map_anonymous(w, -4), invalid, "negative length")
+  let _ = must_kind(map_anonymous(w, 6), invalid, "length inside a word")
+  let m = must(map_anonymous(w, 100000), "map")
+  let b = Bytes::new(100000)
+  let mut i = 0
+  while i < 100000 {
+    b[i] = b'x'
+    i = i + 1
+  }
+  map_read(w, m, 0, b, 0, 100000)
+  check(b == Bytes::new(100000), "all zero")
+  let other = must(map_anonymous(w, 4), "map another")
+  map_store_u32(w, m, 0, 7U)
+  map_store_u16(w, m, 99998, 65535)
+  check(map_load_u32(w, m, 0) == 7U && map_load_u16(w, m, 99998) == 65535, "first and last")
+  check(map_load_u32(w, other, 0) == 0U, "separate memory")
+  must(unmap(w, m), "unmap")
+  must(unmap(w, m), "unmap is idempotent")
+  check(!is_mapped(m) && is_mapped(other), "only its own memory is unmapped")
+  must(unmap(w, other), "unmap")
+  check(!is_mapped(other), "unmapped")
+}
+
+test "share_map: handles end in any order, the last one unmaps" (w : World) {
+  let root = w_root(w, "map-share")
+  let f = w_open_rw(w, join(root, "f"))
+  must(set_len(w, f, 65536L), "set_len")
+  let orders = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]]
+  for order in orders {
+    // The file range starts inside a page and inside a Windows 64 KiB unit.
+    let maps = [must(map_anonymous(w, 4096), "anonymous"), must(map_shared(w, f, 32772L, 4096), "of a file")]
+    for m in maps {
+      let a = share_map(w, m)
+      let hs = [m, a, share_map(w, a)]
+      let mut i = 0
+      while i < 3 {
+        map_store_u32(w, hs[order[2]], 0, i.reinterpret_as_uint())
+        check(map_load_u32(w, hs[order[i]], 0) == i.reinterpret_as_uint(), "the same memory")
+        must(unmap(w, hs[order[i]]), "unmap")
+        must(unmap(w, hs[order[i]]), "again: counted once")
+        check(is_mapped(m) == (i < 2), "mapped until the last handle ends")
+        i = i + 1
+      }
+    }
+  }
+  // An access in progress on one handle outlives all the others.
+  let m = must(map_anonymous(w, 4096), "map")
+  let busy = share_map(w, m)
+  let at = enter_map(busy, 0, 4, 4)
+  must(unmap(w, busy), "unmap the busy handle")
+  must(unmap(w, m), "unmap the last idle one")
+  check(is_mapped(m), "mapped until the access returns")
+  let _ = unsafe { c_fs_map_load_u32(at) }
+  leave_map(busy)
+  check(!is_mapped(m), "then unmapped")
+  must(close(w, f), "close")
+  must(remove_all(w, root), "cleanup")
+}
+
+test "share_map: a handle outlives the original on another thread" (w : World) {
+  let m = must(map_anonymous(w, 4096), "map")
+  let handles : Channel[SharedMap] = Channel::new(1)
+  let used : Channel[Int] = Channel::new(1)
+  let ended : Channel[Int] = Channel::new(1)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let h = match handles.recv() {
+        Some(h) => h
+        None => panic("no handle")
+      }
+      map_store_u32(w, h, 0, 1U)
+      let _ = used.send(0)
+      let _ = ended.recv()
+      check(is_mapped(h) && map_load_u32(w, h, 0) == 2U, "still there after the original ended")
+      map_write(w, h, 4, "work".to_bytes(), 0, 4)
+      check(map_bytes(w, h, 4, 4) == "work", "still writable")
+      must(unmap(w, h), "unmap here")
+    })
+    let _ = handles.send(share_map(w, m))
+    let _ = used.recv()
+    check(map_load_u32(w, m, 0) == 1U, "written over there")
+    map_store_u32(w, m, 0, 2U)
+    must(unmap(w, m), "unmap the original")
+    let _ = ended.send(0)
+  })
+  check(!is_mapped(m), "unmapped over there")
+}
+
+test "share_map: threads make, use and end handles of one handle at once" (w : World) {
+  let m = must(map_anonymous(w, 4096), "map")
+  scope(w, fn(s : Scope) -> Unit {
+    let mut k = 0
+    while k < 4 {
+      let at = k * 4
+      spawn(s, fn() -> Unit {
+        let mut i = 0
+        while i < 2000 {
+          let h = share_map(w, m)
+          map_store_u32(w, h, at, i.reinterpret_as_uint())
+          check(map_load_u32(w, h, at) == i.reinterpret_as_uint(), "own word")
+          must(unmap(w, h), "unmap")
+          i = i + 1
+        }
+      })
+      k = k + 1
+    }
+  })
+  check(is_mapped(m) && m.handles.load() == 1, "only the first handle is left")
+  must(unmap(w, m), "unmap")
+  check(!is_mapped(m), "unmapped")
+}
+
+test "the use counts of SharedMap handles never share a cache line" (w : World) {
+  let m = must(map_anonymous(w, 4), "map")
+  let hs = [m]
+  while hs.length() < 32 {
+    hs.push(share_map(w, m))
+  }
+  let mut i = 0
+  while i < 32 {
+    let mut j = 0
+    while j < i {
+      let d = hs[i].users - hs[j].users
+      check(d >= 128L || d <= -128L, "counts " + d.to_string() + " bytes apart")
+      check(hs[i].users % 128L == 0L, "at the start of a line")
+      j = j + 1
+    }
+    i = i + 1
+  }
+  for h in hs {
+    must(unmap(w, h), "unmap")
+  }
+  check(!is_mapped(m), "unmapped")
 }

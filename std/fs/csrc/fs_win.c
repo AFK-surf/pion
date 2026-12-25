@@ -681,6 +681,28 @@ too_short:
     return 0;
 }
 
+/* See fs_posix.c. Memory of the paging file, so that it is unmapped like a
+ * file. It is all reserved at once: when the system has none left the error is
+ * ERROR_COMMITMENT_LIMIT, which `std/ioerr` does not know. */
+int64_t pion_fs_std_map_anonymous(int32_t len, char *err_buf, int32_t err_cap) {
+    if (!fs_map_range_ok(0, len)) {
+        set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, fs_map_length);
+        return 0;
+    }
+    const char *step = step_section;
+    void *p = NULL;
+    HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, (DWORD)len, NULL);
+    DWORD e = GetLastError();
+    if (section) {
+        step = step_view;
+        p = MapViewOfFile(section, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, (SIZE_T)len);
+        e = GetLastError();
+        CloseHandle(section);
+    }
+    if (!p) set_win_err(err_buf, err_cap, step, e == ERROR_COMMITMENT_LIMIT ? ERROR_NOT_ENOUGH_MEMORY : e);
+    return (int64_t)(uintptr_t)p;
+}
+
 int32_t pion_fs_std_unmap(int64_t at, int32_t len, char *err_buf, int32_t err_cap) {
     (void)len;
     int64_t skew = at & (map_granularity() - 1);
