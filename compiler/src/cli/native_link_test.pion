@@ -897,9 +897,10 @@ test "direct Apple ld argv" (w : World) {
   let opts = drv_link_opts_empty()
   opts.libs.push("foo")
   let saved = env_get(w, "LIBRARY_PATH")
+  let mut stub = ""
   let argv = fn() -> String {
     let (a, _) = drv_build_apple_ld_argv(
-      w, "arm64_apple", tools, "15.0", ["/o/a.o"], "/rt/libx.a", opts, "", "/o/out", "", false, false, "",
+      w, "arm64_apple", tools, "15.0", ["/o/a.o"], "/rt/libx.a", opts, "", "/o/out", "", false, false, "", stub,
     )
     drv_join_char(a, " ")
   }
@@ -909,6 +910,9 @@ test "direct Apple ld argv" (w : World) {
   let empty = argv()
   drv_setenv("LIBRARY_PATH", "/a::rel:/a:")
   let set = argv()
+  stub = "/c/s.tbd"
+  let stubbed = argv()
+  stub = ""
   let _ = fs_remove(w, rt_dir + "/libclang_rt.osx.a")
   let _ = fs_remove(w, old_rt + "/libclang_rt.osx.a")
   let _ = fs_remove(w, sdk_lib + "/libSystem.tbd")
@@ -923,7 +927,103 @@ test "direct Apple ld argv" (w : World) {
   debug_assert(unset == head + objs + "-lSystem" + clang_rt, unset)
   debug_assert(empty == unset, empty)
   debug_assert(set == head + dirs + objs + sdk_lib + "/libSystem.tbd" + clang_rt, set)
+  debug_assert(stubbed == head + dirs + objs + "/c/s.tbd" + clang_rt, stubbed)
   debug_assert(bare == head + dirs + objs + "-lSystem", bare)
+}
+
+///|
+/// A `libSystem.tbd` of two documents, laid out as in Apple's SDKs.
+fn nl_test_system_tbd() -> String {
+  "--- !tapi-tbd\ntbd-version:     4\ntargets:         [ x86_64-macos, arm64-macos, \n                   arm64e-macos ]\n" +
+  "install-name:    '/usr/lib/libSystem.B.dylib'\ncurrent-version: 1359.40.3\nreexported-libraries:\n" +
+  "  - targets:         [ x86_64-macos ]\n    libraries:       [ '/usr/lib/system/libintel.dylib' ]\n" +
+  "  - targets:         [ x86_64-macos, arm64-macos ]\n    libraries:       [ '/usr/lib/system/libsub.dylib' ]\n" +
+  "exports:\n  - targets:         [ x86_64-macos ]\n    symbols:         [ 'R8$_close', _intel ]\n" +
+  "  - targets:         [ arm64-macos, arm64e-macos ]\n    symbols:         [ '$ld$hide$os10.4$_a', '$ld$weak$os10.11$_b', _a, \n" +
+  "                       '_a$X' ]\n    weak-symbols:    [ __Znwm ]\n" +
+  "--- !tapi-tbd\ntbd-version:     4\ntargets:         [ x86_64-macos, arm64e-macos ]\n" +
+  "install-name:    '/usr/lib/system/libsub.dylib'\ncurrent-version: 7\nparent-umbrella:\n" +
+  "  - targets:         [ x86_64-macos, arm64e-macos ]\n    umbrella:        System\n" +
+  "exports:\n  - targets:         [ arm64e-macos ]\n    symbols:         [ _a, _sub ]\n    objc-classes:    [ OS_obj ]\n...\n"
+}
+
+///|
+test "flattened libSystem stub: the arm64 macOS symbols, or none" {
+  let src = nl_test_system_tbd()
+  let flat = drv_flatten_libsystem_tbd(src).unwrap_or("none")
+  let want = "--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64-macos ]\ninstall-name: '/usr/lib/libSystem.B.dylib'\n" +
+    "current-version: 1359.40.3\nexports:\n  - targets: [ arm64-macos ]\n    symbols: [ '_a', '_a$X', '_sub' ]\n" +
+    "    weak-symbols: [ '__Znwm' ]\n    objc-classes: [ 'OS_obj' ]\n...\n"
+  debug_assert(flat == want, flat)
+  // Whatever could mean something else to `ld` keeps the SDK's file.
+  for edit in [
+    ("tbd-version:     4", "tbd-version:     5"),
+    ("libSystem.B", "libOther.B"),
+    ("system/libsub.dylib' ]\nexports", "system/libsub.dylib', '/usr/lib/libgone.dylib' ]\nexports"),
+    ("name:    '/usr/lib/system/libsub", "name:    '/usr/lib/system/libmore"),
+    ("[ x86_64-macos, arm64e-macos ]\ninstall", "[ x86_64-macos ]\ninstall"),
+    ("$ld$hide$os10.4$", "$ld$hide$os11.0$"),
+    ("$ld$weak$os10.11$_b", "$ld$previous$/usr/lib/o.dylib$$1$10.0$11.0$$"),
+    ("weak-symbols:", "odd-symbols:"),
+    ("parent-umbrella:", "flags:"),
+    ("_a, _sub ]", "_a, _sub "),
+    ("[ _a, _sub ]", "[ _a, 'it''s' ]"),
+    ("\n...\n", "\n"),
+    ("current-version: 1359.40.3\n", ""),
+  ] {
+    let (from, to) = edit
+    let changed = src.replace(from, to)
+    debug_assert(changed != src, from)
+    debug_assert(drv_flatten_libsystem_tbd(changed) is None, from)
+  }
+}
+
+///|
+test "flattened libSystem stub: Apple ld writes the same bytes as with the SDK's" (w : World) {
+  let tools = drv_probe_apple_tools(w, "arm64_apple")
+  let sdk_tbd = tools.sdk_path + "/usr/lib/libSystem.tbd"
+  let text = if tools.ok { fs_read(w, sdk_tbd).unwrap_or("") } else { "" }
+  if drv_find_substr(slice_str(text, 0, if text.length() < 64 { text.length() } else { 64 }), "tbd-version:     4\n", 0) < 0 {
+    return // not macOS, or an SDK whose stub has another format
+  }
+  let d = cas_batch_test_dir(w)
+  let _ = fs_mkdir_p(w, d)
+  let stub = drv_apple_libsystem_stub(w, d, tools.sdk_path)
+  let again = drv_apple_libsystem_stub(w, d, tools.sdk_path)
+  let _ = fs_write(w, stub, "--- !tapi-tbd\n")
+  let healed = drv_apple_libsystem_stub(w, d, tools.sdk_path)
+  let healed_ok = fs_read(w, healed).unwrap_or("").ends_with(" ]\n...\n")
+  let no_sdk = drv_apple_libsystem_stub(w, d, d)
+  // Functions, data, a thread-local, an `$INODE64`-style alias and a weak import.
+  let _ = fs_write(
+    w,
+    d + "/t.c",
+    "#include <errno.h>\n#include <math.h>\n#include <pthread.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <sys/stat.h>\n" +
+    "extern int os_sync_wake_by_address_any(void *, size_t, unsigned) __attribute__((weak_import));\n" +
+    "static __thread int tl;\nint main(int c, char **v) {\n  struct stat st;\n  char *p = malloc(64);\n  if (!p) abort();\n" +
+    "  memset(p, 0, 64);\n  tl = stat(v[0], &st);\n  fprintf(stderr, \"%d %d %f %p\", tl, errno, sin((double)c), (void *)pthread_self());\n" +
+    "  free(p);\n  return os_sync_wake_by_address_any == 0;\n}\n",
+  )
+  let (cc_rc, cc_out) = drv_exec_env(
+    [tools.clang_bin, "-isysroot", tools.sdk_path, "-arch", "arm64", "-mmacosx-version-min=14.0", "-O1", "-c", "-o", d + "/t.o", d + "/t.c"],
+    "",
+    2,
+  )
+  let shas : Array[String] = []
+  for lib in ["-lSystem", stub] {
+    let (rc, out) = drv_exec_env(
+      [tools.ld_bin, "-arch", "arm64", "-platform_version", "macos", "14.0", "14.0", "-syslibroot", tools.sdk_path, "-dead_strip", "-o", d + "/t", d + "/t.o", lib],
+      "",
+      2,
+    )
+    debug_assert(rc == 0, out)
+    shas.push(drv_cas_sha256_file_uncached(d + "/t").unwrap_or(""))
+  }
+  drv_rm_rf(w, d)
+  debug_assert(cc_rc == 0, cc_out)
+  debug_assert(stub.length() > 0 && again == stub && healed == stub && healed_ok, stub + " " + again + " " + healed)
+  debug_assert(no_sdk == "", no_sdk)
+  debug_assert(shas[0].length() == 64 && shas[0] == shas[1], shas[0] + " " + shas[1])
 }
 
 ///|

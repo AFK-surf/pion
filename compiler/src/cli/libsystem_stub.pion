@@ -1,0 +1,300 @@
+///|
+/// Apple's `ld` parses the SDK's whole `libSystem.tbd` on every link: 40 YAML
+/// documents for every architecture, about half of the CPU a small link takes.
+/// A direct link gets this one-document equivalent instead, written once per
+/// SDK: every symbol the umbrella and the libraries it re-exports offer an
+/// arm64 macOS program, under the umbrella's own install name and versions, so
+/// `ld` writes the same bytes (it records re-exported symbols against the
+/// umbrella anyway). Anything the reader does not know gives `None`, and the
+/// link uses the SDK's file.
+
+///|
+let LIBSYSTEM_INSTALL_NAME : String = "/usr/lib/libSystem.B.dylib"
+
+///|
+/// The items of the flow sequence that starts at `[` (`pos`), quotes removed,
+/// and the position after its `]`; `None` when it is not closed, or an item
+/// uses an escape or holds a character that is not plain in YAML.
+fn tbd_flow_list(s : String, pos : Int) -> Option[(Array[String], Int)] {
+  let out : Array[String] = []
+  let n = s.length()
+  let mut i = pos + 1
+  while i < n {
+    let c = str_code_at(s, i)
+    if c == 93 {
+      return Some((out, i + 1))
+    }
+    if c == 32 || c == 10 || c == 44 {
+      i = i + 1
+      continue
+    }
+    let quoted = c == 39
+    let from = if quoted { i + 1 } else { i }
+    let mut j = from
+    while j < n {
+      let d = str_code_at(s, j)
+      if quoted {
+        if d == 39 { break }
+      } else if d == 32 || d == 10 || d == 44 || d == 93 {
+        break
+      } else if d == 34 || d == 39 || d == 58 || d == 91 {
+        return None
+      }
+      j = j + 1
+    }
+    if j >= n || j == from || (quoted && j + 1 < n && str_code_at(s, j + 1) == 39) {
+      return None
+    }
+    out.push(slice_str(s, from, j))
+    i = if quoted { j + 1 } else { j }
+  }
+  None
+}
+
+///|
+/// The one-document text stub equivalent to the `libSystem.tbd` text `src` for
+/// an arm64 macOS link, or `None` when `src` holds anything not known to mean
+/// the same there.
+fn drv_flatten_libsystem_tbd(src : String) -> Option[String] {
+  let n = src.length()
+  let kinds : Array[String] = []
+  let lists : Array[StringBuilder] = []
+  let seen : Map[String, Bool] = Map()
+  // Install names the umbrella re-exports and no document has described yet.
+  let want : Map[String, Bool] = Map()
+  let mut cur_ver = ""
+  let mut compat_ver = ""
+  let mut docs = 0
+  let mut closed = false
+  let mut target = ""
+  let mut section = ""
+  let mut on = false
+  let mut p = 0
+  while p < n {
+    let mut q = p
+    while q < n && str_code_at(src, q) == 32 {
+      q = q + 1
+    }
+    if q < n && str_code_at(src, q) == 10 {
+      p = q + 1
+      continue
+    }
+    let mut eol = q
+    while eol < n && str_code_at(src, eol) != 10 {
+      eol = eol + 1
+    }
+    if closed {
+      return None
+    }
+    if q == p && eol - p >= 3 && slice_str(src, p, p + 3) == "---" {
+      if slice_str(src, p, eol) != "--- !tapi-tbd" {
+        return None
+      }
+      docs = docs + 1
+      target = ""
+      section = ""
+      on = false
+      p = eol + 1
+      continue
+    }
+    if q == p && slice_str(src, p, eol) == "..." {
+      closed = true
+      p = eol + 1
+      continue
+    }
+    let top = q == p
+    let item = q + 1 < n && str_code_at(src, q) == 45 && str_code_at(src, q + 1) == 32
+    if item {
+      q = q + 2
+    }
+    let mut colon = q
+    while colon < eol && str_code_at(src, colon) != 58 {
+      colon = colon + 1
+    }
+    if docs == 0 || colon >= eol || (top && item) {
+      return None
+    }
+    let key = slice_str(src, q, colon)
+    let mut v = colon + 1
+    while v < eol && str_code_at(src, v) == 32 {
+      v = v + 1
+    }
+    let (vals, next) = if v < eol && str_code_at(src, v) == 91 {
+      match tbd_flow_list(src, v) {
+        Some(r) => r
+        None => return None
+      }
+    } else {
+      ([], eol)
+    }
+    let mut after = next
+    while after < n && str_code_at(src, after) == 32 {
+      after = after + 1
+    }
+    if after < n && str_code_at(src, after) != 10 {
+      return None
+    }
+    let text = slice_str(src, v, eol)
+    p = after + 1
+    if top {
+      section = ""
+      on = false
+      if key == "tbd-version" {
+        if text != "4" {
+          return None
+        }
+      } else if key == "targets" {
+        // An arm64 link takes the arm64e slice of a library without its own.
+        target = if vals.contains("arm64-macos") {
+          "arm64-macos"
+        } else if vals.contains("arm64e-macos") {
+          "arm64e-macos"
+        } else {
+          return None
+        }
+      } else if key == "install-name" {
+        let name = drv_tbd_unquote(text)
+        if docs == 1 {
+          if name != LIBSYSTEM_INSTALL_NAME {
+            return None
+          }
+        } else if want.contains(name) {
+          want.remove(name)
+        } else {
+          return None
+        }
+      } else if key == "current-version" {
+        if docs == 1 {
+          cur_ver = text
+        }
+      } else if key == "compatibility-version" {
+        if docs == 1 {
+          compat_ver = text
+        }
+      } else if text.length() == 0 && target.length() > 0 &&
+      (key == "exports" || key == "reexports" || key == "parent-umbrella" || key == "reexported-libraries") {
+        section = key
+      } else {
+        return None
+      }
+    } else if section.length() == 0 {
+      return None
+    } else if item {
+      if key != "targets" {
+        return None
+      }
+      on = vals.contains(target)
+    } else if section == "parent-umbrella" {
+      if key != "umbrella" {
+        return None
+      }
+    } else if section == "reexported-libraries" {
+      if key != "libraries" || docs != 1 {
+        return None
+      }
+      if on {
+        for lib in vals {
+          want.set(lib, true)
+        }
+      }
+    } else if key == "symbols" || key == "weak-symbols" || key == "thread-local-symbols" || key == "objc-classes" {
+      if on {
+        let mut k = 0
+        while k < kinds.length() && kinds[k] != key {
+          k = k + 1
+        }
+        if k == kinds.length() {
+          kinds.push(key)
+          lists.push(StringBuilder())
+        }
+        let sb = lists[k]
+        for sym in vals {
+          if drv_starts_with(sym, "$ld$") {
+            // Linker directives for one deployment target; arm64 starts at 11.0.
+            if drv_starts_with(sym, "$ld$hide$os10.") || drv_starts_with(sym, "$ld$weak$os10.") {
+              continue
+            }
+            return None
+          }
+          let id = key + " " + sym
+          if !seen.contains(id) {
+            seen.set(id, true)
+            sb.write_string(if sb.length() == 0 { "'" } else { ", '" })
+            sb.write_string(sym)
+            sb.write_string("'")
+          }
+        }
+      }
+    } else {
+      return None
+    }
+  }
+  if !closed || cur_ver.length() == 0 || want.length() > 0 || kinds.length() == 0 {
+    return None
+  }
+  let out = StringBuilder()
+  out.write_string("--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64-macos ]\ninstall-name: '" + LIBSYSTEM_INSTALL_NAME)
+  out.write_string("'\ncurrent-version: " + cur_ver + "\n")
+  if compat_ver.length() > 0 {
+    out.write_string("compatibility-version: " + compat_ver + "\n")
+  }
+  out.write_string("exports:\n  - targets: [ arm64-macos ]\n")
+  for k, kind in kinds {
+    out.write_string("    " + kind + ": [ ")
+    out.write_string(lists[k].to_string())
+    out.write_string(" ]\n")
+  }
+  out.write_string("...\n")
+  Some(out.to_string())
+}
+
+///|
+fn drv_tbd_unquote(s : String) -> String {
+  let n = s.length()
+  if n >= 2 && str_code_at(s, 0) == 39 && str_code_at(s, n - 1) == 39 {
+    slice_str(s, 1, n - 1)
+  } else {
+    s
+  }
+}
+
+///|
+/// The flattened stub of the SDK's `libSystem.tbd` in the cache, written on its
+/// first use, or `""` when there is none (the link then uses the SDK's file).
+/// Its name holds the identity of the file it was made from: another SDK, or an
+/// updated one, gets its own.
+fn drv_apple_libsystem_stub(world : World, cache_dir : String, sdk_path : String) -> String {
+  if cache_dir.length() == 0 {
+    return ""
+  }
+  let real_p = drv_cstub_canon_path(world, sdk_path + "/usr/lib/libSystem.tbd")
+  if real_p.length() == 0 {
+    return ""
+  }
+  let ident = fn() -> String {
+    let changed = unsafe { c_cli_path_change_ms(drv_cpath(real_p)) }
+    if changed < 0L { "" } else { fs_size(world, real_p).to_string() + "|" + changed.to_string() }
+  }
+  let id = ident()
+  if id.length() == 0 {
+    return ""
+  }
+  let dir = cache_dir + "/ccver"
+  let path = dir + "/libSystem-" + sha256_hex("libsystem-tbd-v1|" + real_p + "|" + id) + ".tbd"
+  match drv_ccver_disk_read(world, path) {
+    // Complete to its end marker: a crash may leave a shorter file.
+    Some(txt) => if txt.ends_with(" ]\n...\n") { return path }
+    None => ()
+  }
+  let src = match fs_read(world, real_p) {
+    Ok(t) => t
+    Err(_) => return ""
+  }
+  match drv_flatten_libsystem_tbd(src) {
+    Some(txt) => {
+      let _ = fs_mkdir_p(world, dir)
+      if ident() == id && drv_write_text_atomic(world, path, txt) { path } else { "" }
+    }
+    None => ""
+  }
+}
