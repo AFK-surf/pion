@@ -4631,6 +4631,9 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
     The last unit holds the instances no earlier unit defines.
     Instances are emitted in symbol order, so the objects do not depend on `--jobs`.
     A unit emits its own weak copy of an instance that the list cannot describe.
+    Beyond the declarations of the package, what a unit learns about functions of other files comes from answers of fixed kinds: whether and as what body a function is inlined, which of its closure and aggregate parameters do not escape, what it may release, whether it writes certain arrays, whether it returns only literal strings or may leave its result empty, the body of a generic with the generics it reaches, the value of a constant, and the order in which constants are initialized.
+    Each answer is worked out from the source alone, never from an earlier answer, so it does not depend on the unit that asks, on the order of units or on `--jobs`.
+    The package's `.asks` record (`usig/<key>.rec` below) lists them.
     Under canonical verification and `--profile=rc`, every unit emits its own instances.
   - `ssa/<sha256>.ssa` (persisted for Wasm32 targets and when `--emit-ssa` / `--emit-asm` or `PION_KEEP_NATIVE_SSA=1` is active;
     Native builds otherwise stage temporary `.ssa` files in kernel-locked per-process directories under `ssa_tmp/` and delete them immediately after `.o` emission, with stale directories from crashed processes reaped automatically on subsequent runs)
@@ -4645,13 +4648,16 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
     A `.osha` is written only inside the `index.tsv.lock` critical section, after `index.tsv` was read, and recorded with its object's key (size including the sidecar);
     when the index cannot be written back it is put back as it was (removed when new, its previous content restored otherwise). A build that cannot take the lock or read the index hashes objects but adds no file to the CAS.
   - `usig/<key>.rec` (indexed as `usig:<key>`;
-    multi-file unit build path): the small records the package's builds leave for the next ones, in one file, `<key>` being `sha256("unit-recs-v1" | compiler_fp | pkg | names of the source directories)`.
+    multi-file unit build path, and workspace packages generated in groups): the small records the package's builds leave for the next ones, in one file, `<key>` being `sha256("unit-recs-v1" | compiler_fp | pkg | names of the source directories)`.
     The text is `urec1\n`, then `<name> <bytes>\n<body>\n` for each record, then `end\n`;
     reading stops at the first malformed record, and a record that is missing only means that its unit is processed again.
-    A record is named after the content it describes, so an earlier version of a file and another worktree of the package find their own: `<src sha256>.sig`, `.stub`, `.sigh`, `.fsig`, `.fsigh` and `.peff` for a source file, `<unit key>.objs` for a unit's object list (`objs-v2`, below).
+    A record is named after the content it describes, so an earlier version of a file and another worktree of the package find their own: `<src sha256>.sig`, `.stub`, `.sigh`, `.fsig`, `.fsigh` and `.peff` for a source file, `<unit key>.objs` for a unit's object list (`objs-v2`, below), `<package key>.asks` for a workspace package generated in groups.
     A build reads the file once and, only when it adds a record, replaces it as a whole when it ends: first the records it used, then the older ones while the file stays within three times those plus 256 KiB.
     A file that another build replaced in between is read again first, under `index.tsv.lock`, so that neither loses its records, and that file's older records go before this build's.
     Only a regular file is read (never through a symlink), and nothing is written when the cache's keys cannot be pinned.
+    The `.asks` record starts with `asks v1`, then has one `F<base name>` line for each source file, one `Q<question>\t<digest>\t<files>\t<constants>` line for each question that any unit asked, and for each unit a line `U` with the numbers of its questions followed by one `R` line for each instance it requested.
+    `<files>` are the numbers of the files whose bodies decided the answer and `<constants>` the constants whose values did;
+    it is the same for every `--jobs`, and no build reads it yet.
     The `.sig` record is a unit's lightweight signature text (`#sig-lite` when the unit declares any `fn` or `impl` method, omitting eager per-function `#fdep` rows while retaining declaration signatures, `#cdep`/`#cf*`, `#fnm`, `#feff`, and `#handle`;
     byte-identical to full signatures — including 0 bytes for comment-only units — when no functions/methods exist), its stub, and the SHA-256 of `.sig` (`.sigh`).
     Only when a package's `const` initializers actually require function-body dependency analysis (`summarize_file_sigs_try_lite` returns `None`) does Tier 2 lazily materialize full per-function `#fdep` signatures in `.fsig` alongside `.fsigh` (`sha256(.fsig)`, or `sha256(.sig)` for non-lite units).

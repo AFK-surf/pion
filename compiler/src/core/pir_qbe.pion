@@ -481,6 +481,7 @@ fn pir_const_sym(g : QbeGen, key : String) -> Option[(String, String, String)] {
   if !starts_with_str(key, "const:") { return None }
   let rest = slice_str(key, 6, key.length())
   let (cpkg, cname) = qual_pair(rest)
+  pkg_asks_const(g, cpkg, cname)
   let sym = if cpkg == g.tc.pkg_name {
     qbe_local_const_sym(g, cname)
   } else {
@@ -607,6 +608,7 @@ fn pir_lookup_citem_fn(g : QbeGen, lg : LG, key : String) -> Option[(String, Str
     if starts_with_str(key, "implfn:") {
       match pir_lookup_impl_fn(g, lg, key) {
         Some((tc, ii, fi)) => {
+          pkg_asks_read(g, lg, tc.pkg_name, fi.decl)
           let item = "impl:" + ii.decl.trait_name + "::" + ii.decl.target_type + "::" + fi.decl.name
           return Some((tc.pkg_name, item, tc, fi))
         }
@@ -622,7 +624,10 @@ fn pir_lookup_citem_fn(g : QbeGen, lg : LG, key : String) -> Option[(String, Str
   match lg_tc(lg, cpkg) {
     Some(ctc) =>
       match lg_find_fn(lg, cpkg, item) {
-        Some(cfi) => Some((cpkg, item, ctc, cfi))
+        Some(cfi) => {
+          pkg_asks_read(g, lg, cpkg, cfi.decl)
+          Some((cpkg, item, ctc, cfi))
+        }
         None => None
       }
     None => None
@@ -646,9 +651,11 @@ fn pir_callee_returns_immortal_str(g : QbeGen, lg : LG, key : String) -> Bool {
   g.immortal_str_ret_cache.set(key, false)
   let ok = match pir_lookup_citem_fn(g, lg, key) {
     Some((cpkg, item, ctc, fi)) =>
-      cpkg == g.tc.pkg_name && !ctc.from_stub && pir_same_file_allowed(g, cpkg, item) &&
+      if pkg_asks_for(g, lg, cpkg, fi.decl) is Some(a) {
+        pkg_ask_bool(a, "T" + key, fn(jg, jlg) { pir_callee_returns_immortal_str(jg, jlg, key) })
+      } else { cpkg == g.tc.pkg_name && !ctc.from_stub && pir_same_file_allowed(g, cpkg, item) &&
         fi.decl.type_params.length() == 0 && fi.decl.type_bounds.length() == 0 &&
-        fi.ret_ty is TString && pir_stmts_return_immortal_str(fi.decl.body)
+        fi.ret_ty is TString && pir_stmts_return_immortal_str(fi.decl.body) }
     None => false
   }
   g.immortal_str_ret_cache.set(key, ok); ok
@@ -704,7 +711,10 @@ fn pir_expr_immortal_returns_only(e : Expr) -> Bool {
 /// callers are lowered at most once per `QbeGen`.
 fn pir_lower_fn_cached(lg : LG, tc : TypeChecker, fd : FnDecl, fi : FnInfo, key : String) -> Option[LFnDef] {
   match lg.pir_fn_cache.get(key) {
-    Some(cached) => cached
+    Some(cached) => {
+      if lg.asks is Some(_) { pkg_asks_body(lg, tc.pkg_name, fd) }
+      cached
+    }
     None => {
       if tc.stub_pir_fn_cache.get(key) is Some(seed) { return seed }
       let res = pir_lower_fn_subst(lg, tc, fd, fi, Map([]), key)

@@ -1104,7 +1104,7 @@ fn drv_ws_emit_package(
   concurrency~ : Int = 1, prefix~ : String = "", parent~ : Int64 = 0L,
   tasks~ : Int64 = -1L, events~ : Int64 = -1L,
   pkg_idx~ : Int = -1, pkg_gen~ : Int = 0, slq_prefix~ : String = "",
-  syms_alt_path~ : String = "",
+  syms_alt_path~ : String = "", rec_path~ : String = "", rec_out~ : Array[String] = [],
 ) -> Result[(String, Option[DrvUnitChunks], Bool), String] {
   let groups = if drv_ws_pkg_grouped(is_wasm, split, keep, fp, cr.pkg.files.length()) {
     Some(qbe_pkg_groups(cr.pkg, cr.tc, release, target, embed))
@@ -1135,7 +1135,7 @@ fn drv_ws_emit_package(
     if res.error_json != "" { return Err("DIAG\n" + res.error_json) }
     if si < count - 1 {
       if fork_slices {
-        if !drv_write_text_atomic(world, drv_ws_requests_path(prefix, si), res.mono_requests.join("\n")) {
+        if groups is Some(gs) && !drv_write_text_atomic(world, drv_ws_requests_path(prefix, si), qbe_pkg_unit_text(gs, si, res.mono_requests)) {
           return Err("ERR\nfailed to stage instance requests")
         }
       } else if groups is Some(gs) {
@@ -1225,7 +1225,7 @@ fn drv_ws_emit_package(
         for si in lo..<hi {
           let path = drv_ws_requests_path(prefix, si)
           match (fs_read(world, path), groups) {
-            (Ok(txt), Some(gs)) => qbe_pkg_groups_request(gs, si, drv_split_lines(txt))
+            (Ok(txt), Some(gs)) => qbe_pkg_unit_read(gs, si, txt)
             _ => ok = false
           }
           let _ = fs_remove(world, path)
@@ -1264,6 +1264,9 @@ fn drv_ws_emit_package(
       }
       Err(e) => Err(e)
     }
+  }
+  if groups is Some(gs) && result is Ok(_) {
+    pkg_rec_stage(world, rec_path, rec_out, pkg_rec_text(fp, node, cr.pkg, gs))
   }
   if want {
     metrics[6] = metrics[6] + lower
@@ -1682,7 +1685,7 @@ fn drv_run_ws_pkg_worker(world : World, args : Array[String]) -> Int {
     no_main, init_symbol, j2_mask, syms_path.length() > 0, syms_path, no_inline_rc, embed_tbl, pass_m,
     true, keep_ssa, chunk_cache_dir, chunk_fp, chunk_stage_dir, bad_chunks, reach_key.length() > 0, false,
     upstream_monos=upstream, monos_out=monos, use_up_monos=monos_path != "",
-    syms_alt_path=syms_alt_path,
+    syms_alt_path=syms_alt_path, rec_path=result_path + ".rec",
   ) {
     Err(e) => {
       let _ = drv_ws_write_worker_result(world, result_path, e)
@@ -1856,6 +1859,8 @@ struct DrvWsDagOut {
   pkg_reach_missing : Array[Bool]
   pkg_obj_done : Array[Bool]
   pkg_unpinned : Array[Bool]
+  /// The staged record (`pkg_rec.pion`) of each package compiled in groups.
+  pkg_recs : Array[Array[String]]
   pkg_ssa_paths : Array[String]
   pkg_ssa_mem : Array[String]
   pkg_obj_paths : Array[String]
@@ -2862,7 +2867,7 @@ fn drv_ws_fork_worker_loop(
       slq_prefix=if ssa_stage_dir != "" && task_gen > 0 && use_split && !is_wasm && !keep_native_ssa {
         stage_dir + "/fork_slq_" + task_id + "_"
       } else { "" },
-      syms_alt_path=syms_alt_path,
+      syms_alt_path=syms_alt_path, rec_path=res_path + ".rec",
     )
     cr.tc.stub_pir_fn_cache = Map([])
     cr.tc.stub_def_clo_sites = Map([])
@@ -3112,6 +3117,8 @@ fn drv_ws_run_dag_ex(
   let pkg_reach_missing : Array[Bool] = Array::make(n, false)
   let pkg_obj_done : Array[Bool] = Array::make(n, false)
   let pkg_unpinned : Array[Bool] = Array::make(n, false)
+  let pkg_recs : Array[Array[String]] = []
+  for _ in 0..<n { pkg_recs.push([]) }
   let pkg_chunk_retries : Array[Int] = Array::make(n, 0)
   let pkg_ssa_paths : Array[String] = Array::make(n, "")
   let pkg_ssa_mem : Array[String] = Array::make(n, "")
@@ -4343,7 +4350,7 @@ fn drv_ws_run_dag_ex(
         pkg_embed[idx].table, m, allow_split, keep_native_ssa, cache_dir, chunk_fp, ssa_stage_dir,
         dag_bad_chunks, want_reach, all,
         upstream_monos=upstream, monos_out=monos, use_up_monos=use_up_monos,
-        syms_alt_path=syms_alt_path,
+        syms_alt_path=syms_alt_path, rec_out=pkg_recs[idx],
       )
     }
     let emitted = emit_pkg(pin.lock_handle < 0L, pass_m)
@@ -4634,6 +4641,7 @@ fn drv_ws_run_dag_ex(
       return
     }
     if rc == 0 {
+      pkg_recs[idx] = [pkg_rec_staged(world, res_path + ".rec")]
       let mut res_txt_ok = ""
       let res_ok = match fs_read(world, res_path) {
         Ok(t) =>
@@ -5320,7 +5328,7 @@ fn drv_ws_run_dag_ex(
   let write_fork_task = fn(idx : Int) -> Bool {
     let task_path = stage_dir + "/fork_task_" + idx.to_string() + ".txt"
     let res_path = stage_dir + "/fork_res_" + idx.to_string() + ".txt"
-    let _ = fs_remove(world, res_path)
+    for path in [res_path, res_path + ".rec"] { let _ = fs_remove(world, path) }
     let sb = StringBuilder()
     drv_ws_spec_raw(sb, "GEN", pkg_gen[idx].to_string())
     drv_ws_spec_raw(sb, "KEY", pkg_keys[idx])
@@ -6097,6 +6105,7 @@ fn drv_ws_run_dag_ex(
     pkg_reach_missing: pkg_reach_missing,
     pkg_obj_done: pkg_obj_done,
     pkg_unpinned: pkg_unpinned,
+    pkg_recs: pkg_recs,
     pkg_ssa_paths: pkg_ssa_paths,
     pkg_ssa_mem: pkg_ssa_mem,
     pkg_obj_paths: pkg_obj_paths,
@@ -7084,6 +7093,7 @@ fn drv_finalize_ws_native_dag(
         let pkey = dag.pkg_keys[mk]
         let ckeys = dag.pkg_chunk_keys[mk]
         drv_ws_record_unique_key(world, cache_dir, pkey, seen_key, record_keys, record_sizes)
+        for rec in dag.pkg_recs[mk] { pkg_rec_save(world, cache_dir, pin, rec, pkey, record_keys, record_sizes) }
         if ckeys.length() > 1 {
           for ck in ckeys {
             drv_ws_record_unique_key(world, cache_dir, ck, seen_key, record_keys, record_sizes)

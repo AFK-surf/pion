@@ -1,0 +1,75 @@
+///| What a grouped package's units asked and requested, for later builds.
+///|
+///| One text per package, kept as the record `<package key>.asks` of its
+///| `usig/<key>.rec` (`unit_recs.pion`). Workers stage it beside their result;
+///| the process that owns the build writes the record. Without one, a later
+///| build only has more to do.
+
+///|
+let PKG_REC_MAGIC : String = "asks v1\n"
+
+///|
+/// The name of the package's `.rec`, then the record: a line for each source
+/// file, a line for each question any unit asked (first asked, first written),
+/// then for each unit the numbers of its questions and the instances it
+/// requested. The same for every `--jobs`.
+fn pkg_rec_text(compiler_fp : String, node : PkgNodeInput, pkg : Package, groups : QbePkgGroups) -> String {
+  let sb = StringBuilder()
+  sb.write_string(unit_recs_key(compiler_fp, node.name, node.paths) + "\n" + PKG_REC_MAGIC)
+  for f in pkg.files { sb.write_string("F" + drv_path_basename(f.path) + "\n") }
+  let ids : Map[String, Int] = Map::new()
+  let units = StringBuilder()
+  for unit in 0..<qbe_pkg_unit_count(groups) {
+    units.write_string("U")
+    for line in groups.asks.get(unit).unwrap_or([]) {
+      let id = match ids.get(line) {
+        Some(id) => id
+        None => {
+          let id = ids.length()
+          ids.set(line, id)
+          sb.write_string("Q" + line + "\n")
+          id
+        }
+      }
+      units.write_char(' ')
+      units.write_string(id.to_string())
+    }
+    units.write_char('\n')
+    for line in groups.sent.get(unit).unwrap_or([]) { units.write_string("R" + line + "\n") }
+  }
+  sb.write_builder(units)
+  sb.to_string()
+}
+
+///|
+/// Hands the record to the process that owns the build: through `path`, or in
+/// `out` when this is that process.
+fn pkg_rec_stage(world : World, path : String, out : Array[String], text : String) -> Unit {
+  out.clear()
+  if path == "" { out.push(text) } else { let _ = drv_write_text_atomic(world, path, text) }
+}
+
+///|
+fn pkg_rec_staged(world : World, path : String) -> String {
+  match fs_read_if_exists(world, path) {
+    Ok(Some(text)) => {
+      let _ = fs_remove(world, path)
+      text
+    }
+    _ => ""
+  }
+}
+
+///|
+/// Adds the staged record of the package `pkg_key` to its `.rec`.
+fn pkg_rec_save(
+  world : World, cache_dir : String, pin : DrvCasPinSession, staged : String, pkg_key : String,
+  new_keys : Array[String], new_sizes : Array[Int64],
+) -> Unit {
+  let nl = drv_find_substr(staged, "\n", 0)
+  if nl <= 0 { return }
+  let _ = fs_mkdir_p(world, cache_dir + "/usig")
+  let recs = unit_recs_open(world, cache_dir, pin, slice_str(staged, 0, nl))
+  unit_recs_put(recs, pkg_key + ".asks", slice_str(staged, nl + 1, staged.length()))
+  unit_recs_save(world, pin, recs, new_keys, new_sizes)
+}

@@ -1,0 +1,227 @@
+///|
+/// `a.pion` asks one question of each kind about `b.pion`, `edit`ed.
+fn asks_pkg(find : String, put : String) -> CheckedPackage {
+  let a =
+    #|pub fn user(xs : Array[String], n : Int) -> Int {
+    #|  let mut sum = plus(n, 1) + LIMIT
+    #|  each(n, fn(i) { sum = sum + i })
+    #|  let first = xs[0]
+    #|  wipe(xs)
+    #|  sum + first.length() + label(n).length() + twice([n], 2).length()
+    #|}
+    #|pub fn total(xs : Array[Int], n : Int) -> Int {
+    #|  let mut s = 0
+    #|  for i in 0..<xs.length() { s = s + xs[i] + peek(xs, n) }
+    #|  s
+    #|}
+  let b =
+    #|let LIMIT : Int = 40
+    #|let OTHER : Int = 2
+    #|fn plus(a : Int, b : Int) -> Int { a + b * 3 }
+    #|fn each(n : Int, f : (Int) -> Unit) -> Unit {
+    #|  let mut i = 0
+    #|  while i < n { f(i); i = i + 1; if i % 7 == 3 { f(i * 2) }; if i % 5 == 1 { f(i * 3) } }
+    #|}
+    #|fn wipe(xs : Array[String]) -> Unit {
+    #|  let mut i = 0
+    #|  while i < xs.length() { xs[i] = i.to_string(); i = i + 1 }
+    #|  note(i)
+    #|}
+    #|fn label(n : Int) -> String {
+    #|  let mut i = n
+    #|  while i > 9 { i = i / 3 }
+    #|  if i == 1 { "one" } else if i == 2 { "two" } else { "many" }
+    #|}
+    #|fn twice[T](xs : Array[T], n : Int) -> Array[T] {
+    #|  for _ in 0..<n { more(xs) }
+    #|  xs
+    #|}
+    #|fn peek(xs : Array[Int], n : Int) -> Int {
+    #|  let mut i = n
+    #|  while i >= xs.length() { i = i - xs.length() }
+    #|  xs[i]
+    #|}
+  let c =
+    #|fn more[T](xs : Array[T]) -> Unit { xs.push(xs[0]) }
+    #|fn note(n : Int) -> Unit { if n < 0 { panic("no") } }
+    #|pub fn apart(n : Int) -> Int {
+    #|  let mut i = n
+    #|  while i > 5 { i = i - 2 }
+    #|  i
+    #|}
+  let all = [a, b, c]
+  let texts : Array[String] = []
+  let mut hits = 0
+  for text in all {
+    let parts = text.split(find)
+    hits = hits + parts.length() - 1
+    texts.push(parts.join(put))
+  }
+  assert_true(find == put || hits == 1, find)
+  let cr = check_source_files_with_imports("asks", ["a.pion", "b.pion", "c.pion"], texts, [], true)
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  cr
+}
+
+///|
+fn asks_emit(cr : CheckedPackage, gs : QbePkgGroups, unit : Int) -> String {
+  let res = emit_qbe_package_multi_entry_target_opts_syms(cr.pkg, cr.tc, true, false, [], false,
+    "amd64_sysv", "", false, 0, false, groups=Some(gs), unit=unit)
+  assert_eq(res.error_json, "")
+  qbe_pkg_groups_request(gs, unit, res.mono_requests)
+  res.ssa
+}
+
+///|
+/// What the first unit asked, and its code.
+fn asks_first(find : String, put : String) -> (Array[String], String) {
+  let cr = asks_pkg(find, put)
+  let gs = groups_of(cr, [[0], [1], [2]])
+  let ssa = asks_emit(cr, gs, 0)
+  (gs.asks.get(0).unwrap_or([]), ssa)
+}
+
+///|
+test "package questions: answers and code do not depend on which units ran before" {
+  let cr = asks_pkg("", "")
+  let files = [[0], [1], [2]]
+  let gs = groups_of(cr, files)
+  let ssas : Array[String] = []
+  for u in 0..<3 { ssas.push(asks_emit(cr, gs, u)) }
+  let back = groups_of(cr, files)
+  for k in 0..<3 {
+    let u = 2 - k
+    assert_eq(asks_emit(cr, back, u), ssas[u])
+    let alone = groups_of(cr, files)
+    assert_eq(asks_emit(cr, alone, u), ssas[u])
+    for other in [back, alone] {
+      assert_eq(qbe_pkg_unit_text(other, u, other.sent.get(u).unwrap_or([])), qbe_pkg_unit_text(gs, u, gs.sent.get(u).unwrap_or([])))
+    }
+  }
+}
+
+///|
+test "package questions: only an edit that changes an answer changes the unit" {
+  let (asks, ssa) = asks_first("", "")
+  let kinds : Map[String, Bool] = Map([])
+  for q in asks { kinds.set(slice_str(q, 0, 1), true) }
+  let seen = kinds.keys()
+  seen.sort()
+  assert_eq(seen.join(""), "CGIMNOT")
+  // An edit, and the kinds of the questions it answers differently.
+  for edit in [
+    ("i = i - 2", "i = i - 3", ""),
+    ("OTHER : Int = 2", "OTHER : Int = 3", ""),
+    ("f(i * 3)", "f(i * 4)", ""),
+    ("i = i / 3", "i = i / 4", ""),
+    ("\"many\"", "\"lots\"", ""),
+    ("a + b * 3", "a + b * 5", "I"),
+    ("LIMIT : Int = 40", "LIMIT : Int = 41", "C"),
+    ("xs.push(xs[0])", "xs.push(xs[1])", "G"),
+    ("else { \"many\" }", "else { n.to_string() }", "T"),
+  ] {
+    let (find, put, changed) = edit
+    let (now, code) = asks_first(find, put)
+    let kinds : Map[String, Bool] = Map([])
+    for q in now { if !asks.contains(q) { kinds.set(slice_str(q, 0, 1), true) } }
+    let diff = kinds.keys()
+    diff.sort()
+    assert_true(diff.join("") == changed, put + ": " + diff.join("") + " " + now.join("\n"))
+    assert_true(now != asks || code == ssa, "same answers, other code: " + put)
+  }
+}
+
+///|
+test "package questions: a generic without code of its own is still asked about" {
+  let ask = fn(body : String) -> (Array[String], Array[String]) {
+    let cr = check_source_files_with_imports("erased", ["a.pion", "b.pion"], [
+      "pub fn outer[T](x : T) -> Int { inner(x) }",
+      "fn inner[T](x : T) -> Int { let mut i = 0; while i < 9 { i = i + 2 }; " + body + " }",
+    ], [], true)
+    assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+    let gs = groups_of(cr, [[0], [1]])
+    let ssa = asks_emit(cr, gs, 0)
+    (gs.asks.get(0).unwrap_or([]), [ssa])
+  }
+  let (with_map, none) = ask("let m : Map[Int, T] = Map([]); m.set(i, x); m.length()")
+  let (plain, some) = ask("let m : Array[T] = [x]; m.length()")
+  assert_true(!none[0].contains("fn_outer(") && some[0].contains("fn_outer("), some[0])
+  assert_true(with_map.length() > 0 && with_map != plain, with_map.join("\n"))
+}
+
+///|
+test "package questions: a verify caller inlines a verify body with its checks, no other caller does" {
+  let ask = fn(callers : String) -> (Array[String], String) {
+    let cr = check_source_files_with_imports("vfy", ["a.pion", "b.pion"], [
+      callers, "#verify\nfn half(a : Int, b : Int) -> Int { a / b }",
+    ], [], true)
+    assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+    let gs = groups_of(cr, [[0], [1]])
+    let ssa = asks_emit(cr, gs, 0)
+    (gs.asks.get(0).unwrap_or([]), ssa)
+  }
+  let checked = "#verify\npub fn checked(a : Int, b : Int) -> Int { half(a, b) + 1 }\n"
+  let plain = "pub fn plain(a : Int, b : Int) -> Int { half(a, b) + 2 }\n"
+  let mut last = ""
+  // In either order: neither candidate serves the other caller.
+  for src in [checked + plain, plain + checked] {
+    let (asks, ssa) = ask(src)
+    let of = fn(name : String) -> String { ssa.split("fn_" + name + "(")[1].split("\n}")[0] }
+    assert_true(!of("checked").contains("fn_half(") && of("plain").contains("fn_half("), ssa)
+    let mine : Array[String] = []
+    for q in asks { if q.starts_with("I") { mine.push(q) } }
+    mine.sort()
+    assert_eq(mine.length(), 2)
+    assert_true(last == "" || last == mine.join("\n"), last)
+    last = mine.join("\n")
+  }
+}
+
+///|
+test "package questions: a unit's text reads back in the parent" {
+  let cr = asks_pkg("", "")
+  let files = [[0], [1], [2]]
+  let worker = groups_of(cr, files)
+  let _ = asks_emit(cr, worker, 0)
+  let text = qbe_pkg_unit_text(worker, 0, worker.sent.get(0).unwrap_or([]))
+  let parent = groups_of(cr, files)
+  qbe_pkg_unit_read(parent, 0, text)
+  assert_true(worker.sent.get(0).unwrap_or([]).length() > 0, "no requests")
+  assert_eq(parent.sent.get(0), worker.sent.get(0))
+  assert_eq(parent.asks.get(0), worker.asks.get(0))
+  assert_eq(parent.requests[0].keys(), worker.requests[0].keys())
+  qbe_pkg_unit_read(parent, 1, "0")
+  assert_eq(parent.asks.get(1).unwrap_or(["x"]).length(), 0)
+}
+
+///|
+test "package questions: an inlined body keeps the identity of its default closures" {
+  let cr = check_source_files_with_imports("dflt", ["a.pion", "b.pion"], [
+    "pub fn user() -> () -> Unit { wrap() }",
+    "pub fn first(cb~ : () -> Unit = fn() { () }) -> () -> Unit { cb }\npub fn wrap() -> () -> Unit { first() }",
+  ], [], true)
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let ssa = asks_emit(cr, groups_of(cr, [[0], [1]]), 0)
+  assert_true(ssa.contains("$__pion_clo_env_h") && !ssa.contains("_fn_wrap("), ssa)
+}
+
+///|
+test "package questions: the unit of the constants asks for their order" {
+  let order = fn(body : String) -> (Array[String], String) {
+    let cr = check_source_files_with_imports("order", ["a.pion", "b.pion"], [
+      "let first : Array[Int] = made()\nlet later : Array[Int] = [1, 2]\npub fn sum() -> Int { first.length() + later.length() }",
+      "fn made() -> Array[Int] { let xs = [3]; let mut i = 0; while i < 40 { i = i + 7; xs.push(i) }; " + body + "; xs }",
+    ], [], true)
+    assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+    let gs = groups_of(cr, [[0], [1]])
+    let ssa = asks_emit(cr, gs, 2)
+    (gs.asks.get(2).unwrap_or([]), ssa)
+  }
+  let (with_later, code) = order("xs.push(later.length())")
+  let (without, other) = order("xs.push(2)")
+  let p = fn(asks : Array[String]) -> String {
+    for q in asks { if q.starts_with("P") { return q } }
+    ""
+  }
+  assert_true(code != other && p(with_later) != "" && p(with_later) != p(without), with_later.join("\n"))
+}
