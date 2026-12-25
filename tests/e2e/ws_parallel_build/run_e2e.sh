@@ -2775,9 +2775,9 @@ write_pkg("fl_core", [], 40)
 mids = [f"fl_m{i}" for i in range(16)]
 for m in mids:
     write_pkg(m, ["fl_core"], 160)
-# One mid has 48 files, so it is emitted as groups of files that call each other.
-for i in range(47):
-    more = f" + stripe_{i + 17}(x)" if i < 30 else ""
+# One mid has 120 files, so it is emitted as groups of files that call each other.
+for i in range(119):
+    more = f" + stripe_{i + 47}(x)" if i < 72 else ""
     with open(os.path.join(ws, mids[0], "src", f"stripe_{i}.pion"), "w") as f:
         f.write(f"pub fn stripe_{i}(x : Int) -> Int {{ x + {i}{more} }}\n")
 adir = os.path.join(ws, "fl_app")

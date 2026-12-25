@@ -316,7 +316,7 @@ printf 'pub fn value0() -> Int { 0 }\n' > "$R/cdep/lib.pion"
 printf '\n[link.test]\nc_sources = ["stub.c"]\n' >> "$R/capp/pion.toml"
 printf 'int stub(void) { return 42; }\n' > "$R/capp/stub.c"
 i=0
-while [ "$i" -lt 48 ]; do
+while [ "$i" -lt 120 ]; do
   printf 'pub fn value%s() -> Int { %s }\n' "$i" "$i" > "$R/bigdep/f$i.pion"
   i=$((i + 1))
 done

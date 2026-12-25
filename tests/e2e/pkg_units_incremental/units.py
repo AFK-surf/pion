@@ -9,10 +9,10 @@ import sys
 
 PIONC, TMP = sys.argv[1:]
 SEED = int(os.environ.get("PION_UNITS_SEED", "20261225"))
-FILES = 72
+FILES = 120
 JOBS = (1, 4, 2, 8)
 # A unit is cut into slices by the lines of its functions: comments make one long.
-LONG = "  //\n" * 800
+LONG = "  //\n" * 500
 LIB = os.path.join(TMP, "lib")
 
 
