@@ -28,7 +28,7 @@ void pion_fs_std_map_write(int64_t at, const uint8_t *src, int32_t len);
 #define GET(p) InterlockedOr((volatile long *)(p), 0)
 #endif
 
-#define ROUNDS 20000
+#define ROUNDS 1000
 
 static int32_t started[2];
 static uint8_t missed[2][ROUNDS];

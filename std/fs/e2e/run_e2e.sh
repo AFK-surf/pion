@@ -316,8 +316,13 @@ misuse() {
   misuse read-only-buffer "cannot mutate read-only mmap Bytes"
   misuse after-unmap "4 bytes at 0 of a SharedMap of 4096 bytes after unmap"
   misuse copy-after-unmap "0 bytes at 0 of a SharedMap of 4096 bytes after unmap"
+  misuse share-after-unmap "0 bytes at 0 of a SharedMap of 4096 bytes after unmap"
+  misuse shared-past-end "4 bytes at 4096 $OUTSIDE 4"
+  misuse shared-after-unmap "4 bytes at 8 of a SharedMap of 4096 bytes after unmap"
+  misuse anonymous-past-end "4 bytes at 4096 $OUTSIDE 4"
+  misuse anonymous-after-unmap "4 bytes at 0 of a SharedMap of 4096 bytes after unmap"
 )
-echo "[SUMMARY] std/fs shared mapping: 13 misuses refused"
+echo "[SUMMARY] std/fs shared mapping: 18 misuses refused"
 
 # 17. A program that imports fs but maps nothing pays nothing for mappings:
 #     its sections are as large as with a copy of fs that has none.

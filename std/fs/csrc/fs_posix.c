@@ -1609,7 +1609,21 @@ int64_t pion_fs_std_map_shared(int64_t h, int64_t offset, int32_t len, char *err
     return (int64_t)((uintptr_t)p + (uintptr_t)skew);
 }
 
-/* `at` and `len` as `pion_fs_std_map_shared` returned and took them. */
+/* `len` zero bytes of this process alone. */
+int64_t pion_fs_std_map_anonymous(int32_t len, char *err_buf, int32_t err_cap) {
+    if (!fs_map_range_ok(0, len)) {
+        set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, fs_map_length);
+        return 0;
+    }
+    void *p = mmap(NULL, (size_t)len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) {
+        set_errno_err(err_buf, err_cap, "mmap failed", errno);
+        return 0;
+    }
+    return (int64_t)(uintptr_t)p;
+}
+
+/* `at` and `len` as the function that mapped them returned and took them. */
 int32_t pion_fs_std_unmap(int64_t at, int32_t len, char *err_buf, int32_t err_cap) {
     int64_t skew = at & (sysconf(_SC_PAGESIZE) - 1);
     if (munmap((void *)(uintptr_t)(at - skew), (size_t)(len + skew)) != 0) {

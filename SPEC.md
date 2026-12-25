@@ -348,7 +348,7 @@ This spec is the **single source of truth** shared by `runtime/`, `vendor/qbe/`,
      Release builds also compile plain C `c_sources` (`.c`, not C++ / ObjC++) without unwind tables, with the runtime's own flags for the target (`scripts/build-runtime.sh`: Linux `-fno-unwind-tables -fno-asynchronous-unwind-tables`, macOS `-fno-asynchronous-unwind-tables`), except with `cl.exe` / `clang-cl` and when `cc_flags` mention unwind tables or `-fsanitize=`.
      Of the Windows targets only `amd64_win` with the MinGW ABI gets them (the Linux pair), because GNU ld keeps every function that has a `.pdata` entry, used or not;
      the MSVC ABI and `arm64_win` keep `.pdata` / `.xdata` for SEH.
-     A MinGW package whose C functions must be unwound through (a crash handler's stack, a C++ exception crossing them) sets `cc_flags = ["-funwind-tables"]`.
+     A MinGW package whose C functions must be unwound through (a crash handler's stack, a C++ exception or a `longjmp` across them) sets `cc_flags = ["-funwind-tables"]`.
      The flag is part of each C object's cache key.
    - **Release backend** (`--release`): the same embedded QBE pipeline (no LLVM, no separate optimizing toolchain) with release-mode IL, stripping `debug_assert`.
    - **Encapsulation, field mutability, enum methods & scoped testing**:
@@ -6158,6 +6158,12 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
     With no access in progress the memory is unmapped when `unmap` returns;
     otherwise `unmap` returns `Ok` without waiting, later accesses panic, and the last access in progress unmaps (an error of that is dropped).
     A second `unmap`, also one at the same time on another thread, returns `Ok` at once, possibly before the memory is unmapped: only the return of the call that does the unmapping shows that it is done.
+    `map_anonymous(w, len) -> Result[SharedMap, IoError]` maps `len` zero bytes (a positive multiple of 4, else `InvalidInput`) that belong to no file and that no other process sees;
+    everything else is as for a file.
+    `share_map(w, m) -> SharedMap` makes another handle to the memory of `m` without a system call; it panics when `m` is unmapped.
+    All handles to a memory are equal: each has its own `unmap`, on any thread and in any order, and the last one to end unmaps the memory, so "the call that does the unmapping" is that of the last handle.
+    A plain copy (`let b = a`) is the same handle, which one `unmap` ends for both.
+    Every access counts itself in and out of its handle; the counts of two handles are at least 128 bytes apart, so threads with a handle each do not slow each other down.
     A mapping and its `File` are independent and end in either order.
     Mapping and unmapping open, duplicate and close no handle, so the process's record locks stay.
     Closing the `File` while a mapping lasts need not release its `lock` (Linux keeps an `flock` until the last mapping ends): `unlock` first.
