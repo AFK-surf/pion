@@ -789,7 +789,34 @@ def pump(s, total, recv_total, info=None):
             info["sent"] = sent
             info["got"] = got
 
-jobs = [("both", int(os.environ.get("DUPLEX_PIECES", "1024"))), ("half", 256), ("close", 1), ("close", 256)]
+def send_slow(s, total, child, info=None):
+    sent = 0
+    woke = False
+    try:
+        while sent < total:
+            try:
+                sent += s.send(memoryview(piece)[sent % len(piece):][:16384])
+            except (ssl.SSLWantReadError, ssl.SSLWantWriteError) as e:
+                rd, wr = ([s], []) if isinstance(e, ssl.SSLWantReadError) else ([], [s])
+                if not woke and not any(select.select(rd, wr, [], 0.1)):
+                    child.stdin.write(b"\n")
+                    child.stdin.flush()
+                    woke = True
+                elif not any(select.select(rd, wr, [], 30)):
+                    sys.exit("stalled for 30 s: sent %d of %d" % (sent, total))
+    finally:
+        if info is not None:
+            info["sent"] = sent
+            info["got"] = 0
+    return woke
+
+jobs = [
+    ("both", int(os.environ.get("DUPLEX_PIECES", "1024"))),
+    ("slow", int(os.environ.get("DUPLEX_SLOW_PIECES", "512"))),
+    ("half", 256),
+    ("close", 1),
+    ("close", 256),
+]
 if sys.platform == "darwin":
     for version in versions:
         # The peer's close_notify makes the end clean although a reset follows,
@@ -835,7 +862,9 @@ for mode, pieces, *how in jobs:
                 info["ver"] = s.version()
                 info["cipher"] = s.cipher()
                 s.setblocking(False)
-                pump(s, total, total if mode == "both" else 0, info)
+                woke = send_slow(s, total, child, info) if mode == "slow" else True
+                if mode != "slow":
+                    pump(s, total, total if mode == "both" else 0, info)
                 info["nwrite_pre"] = nwrite(s)
                 while True:  # sends close_notify; the client's is not waited for
                     try:
@@ -851,6 +880,9 @@ for mode, pieces, *how in jobs:
                     break
                 info["nwrite_post"] = nwrite(s)
                 s.close()
+                if not woke:
+                    child.stdin.write(b"\n")
+                    child.stdin.flush()
         except OSError as e:
             lost = e
             print("peer: %s: %s" % (what, e), flush=True)
