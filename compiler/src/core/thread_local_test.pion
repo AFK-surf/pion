@@ -279,3 +279,46 @@ test "thread_local: default arguments, function values and callbacks keep the in
   tl_expect("cycle default", "let A : Int = pick()\nfn pick(n~ : Int = T) -> Int { n }\n#thread_local\nlet T : Int = A + 1\n", "E_CONST_CYCLE", "A")
   tl_expect("cycle closure", "let A : Int = F(1)\n#thread_local\nlet F : (Int) -> Int = fn(x : Int) -> Int { x + A }\n", "E_CONST_CYCLE", "A")
 }
+
+///|
+test "thread_local: move function parameter allows thread-local access in body and rejects escapes" {
+  let hdr =
+    "#thread_local\nlet TL : Array[Int] = [1]\n" +
+    "fn start_like(move f : () -> Unit) -> Unit { f() }\n" +
+    "fn take_arr(move x : Array[Int]) -> Unit { ignore(x) }\n" +
+    "fn touch() -> Unit { TL.push(1) }\n" +
+    "fn get_tl() -> Array[Int] { TL }\n" +
+    "fn make_clo() -> () -> Unit { let a = TL; fn() { a.push(1) } }\n"
+  // Positive: named fn, closure literal, immutable local bound to closure/named fn, helper call.
+  tl_ok("move fn literal", hdr + "fn ok() -> Unit { start_like(fn() { TL.push(2) }) }\n")
+  tl_ok("move fn named", hdr + "fn ok() -> Unit { start_like(touch) }\n")
+  tl_ok("move fn local clo", hdr + "fn ok() -> Unit { let f = fn() { TL.push(2) }; start_like(f) }\n")
+  tl_ok("move fn local named", hdr + "fn ok() -> Unit { let f = touch; start_like(f) }\n")
+  tl_ok("move fn helper", hdr + "fn ok() -> Unit { start_like(fn() { touch() }) }\n")
+  tl_ok("spawn local clo", hdr + "fn ok(w : World) -> Unit { let f = fn() { TL.push(2) }; scope(w, fn(s) { spawn(s, f) }) }\n")
+  // Mandatory counterexamples (direct & wrapped):
+  // 1. `let a = TL` captured by closure
+  tl_expect("cap tl direct", hdr + "fn bad() -> Unit { let a = TL; start_like(fn() { a.push(1) }) }\n", "E_NOT_SEND", "")
+  tl_expect("cap tl wrapped", hdr + "fn bad() -> Unit { let a = TL; let f = fn() { a.push(1) }; start_like(f) }\n", "E_NOT_SEND", "")
+  // 2. `make_clo()` returning a closure that captured TL
+  tl_expect("make direct", hdr + "fn bad() -> Unit { start_like(make_clo()) }\n", "E_NOT_SEND", "")
+  tl_expect("make wrapped", hdr + "fn bad() -> Unit { let f = make_clo(); start_like(f) }\n", "E_NOT_SEND", "")
+  // 3. Body puts TL into Mutex / Channel / captured container
+  tl_expect("mutex in clo", hdr + "fn bad() -> Unit { let m = Mutex::new([0]); start_like(fn() { m.set(TL) }) }\n", "E_NOT_SEND", "")
+  tl_expect("chan in clo", hdr + "fn bad() -> Unit { let ch : Channel[Array[Int]] = Channel::new(1); start_like(fn() { let _ = ch.send(TL) }) }\n", "E_NOT_SEND", "")
+  tl_expect("mutex in named", hdr + "fn bad(m : Mutex[Array[Int]]) -> Unit { m.set(TL) }\n", "E_NOT_SEND", "")
+  // 4. `f` returns TL and sends it away (direct & wrapped)
+  tl_expect("ret tl direct", hdr + "fn bad() -> Unit { take_arr(get_tl()) }\n", "E_NOT_SEND", "")
+  tl_expect("ret tl wrapped", hdr + "fn bad() -> Unit { let f = fn() -> Array[Int] { TL }; let x = f(); let _ = Mutex::new(move x) }\n", "E_NOT_SEND", "")
+  tl_expect("ret tl move param", hdr + "fn bad() -> Unit { let f = fn() -> Array[Int] { TL }; take_arr(f()) }\n", "E_NOT_SEND", "")
+  tl_expect("non-fn move param", hdr + "fn bad() -> Unit { take_arr(TL) }\n", "E_NOT_SEND", "")
+  // 5. P0-1: `let f` bound to a #thread_local-returning closure/fn must stay tainted for sync HOFs / Mutex / containers
+  tl_expect("sync makei let clo", hdr + "fn bad() -> Unit { let f = fn(_ : Int) -> Array[Int] { TL }; let xs = FixedArray::makei(1, move f); let _ = Mutex::new(move xs) }\n", "E_NOT_SEND", "")
+  tl_expect("mutex let clo", hdr + "fn bad() -> Unit { let f = fn() -> Array[Int] { TL }; let _ = Mutex::new(move f) }\n", "E_NOT_SEND", "")
+  // 6. P0-2a/2b: generic `move x : T` and `move g : (Int) -> !Send` must NOT defer #thread_local checks
+  tl_expect("generic move T", hdr + "fn box_m[T](move x : T) -> Mutex[T] { Mutex::new(move x) }\nfn bad() -> Unit { let _ = box_m(fn() -> Array[Int] { TL }) }\n", "E_NOT_SEND", "")
+  tl_expect("move fn nonsend ret", hdr + "fn run_m(m : Mutex[FixedArray[Array[Int]]], move g : (Int) -> Array[Int]) -> Unit { m.set(FixedArray::makei(1, move g)) }\nfn bad(m : Mutex[FixedArray[Array[Int]]]) -> Unit { run_m(m, fn(_ : Int) -> Array[Int] { TL }) }\n", "E_NOT_SEND", "")
+  // 7. P1-3 & P2-6: generic trait #thread_local in move-fn closure, and inner shadowing of tainted outer local
+  tl_ok("generic trait tl", hdr + "trait TTouch { fn ttouch() -> Unit }\nstruct TT {}\nimpl TTouch for TT { fn ttouch() -> Unit { TL.push(1) } }\nfn gen[T : TTouch](_ : T) -> Unit { start_like(fn() { T::ttouch() }) }\nfn ok() -> Unit { gen(TT::{}) }\n")
+  tl_ok("shadow tainted local", hdr + "fn start_i(move f : (Int) -> Unit) -> Unit { f(1) }\nfn ok() -> Unit { let a = TL; start_like(fn() { let a = [1]; a.push(2) }); start_i(fn(a : Int) { ignore(a + 1) }); ignore(a.length()) }\n")
+}

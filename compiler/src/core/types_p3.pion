@@ -3044,7 +3044,9 @@ fn check_move_arg(tc : TypeChecker, env : Env, e : Expr, p : Param, formal : Ty,
     ECall(EPath("Option", "Some", csp), args, _) if csp.line == 0 && args.length() == 1 => args[0]
     _ => e
   }
-  mg_mark_expr_boundary(tc, expr_span(e), MG_MOVE_PARAM_TAG, 5)
+  let is_fn = formal is TFn(_, _)
+  let is_safe_move_fn = is_fn && (match t { TFn(_, ret) => is_send_ty(tc, ret, []); _ => false })
+  mg_mark_expr_boundary(tc, expr_span(e), if is_safe_move_fn { MG_MOVE_FN_PARAM_TAG } else { MG_MOVE_PARAM_TAG }, 5)
   let what = "`move` parameter `" + p.name + "` of `" + fn_name + "`"
   if !ty_has_unresolved(t) {
     // `Strong` / `Weak` stay on their thread even when uniquely owned.
@@ -3054,10 +3056,94 @@ fn check_move_arg(tc : TypeChecker, env : Env, e : Expr, p : Param, formal : Ty,
     }
     if check_cross_class(tc, c, t, expr_span(e), "cannot pass this value to " + what) { return }
   }
-  // The callee may run a function parameter on several threads, so owning its
-  // captures is not enough: they must all be `Send`.
-  let is_fn = formal is TFn(_, _)
   if env.last_expr_send_clo || (!is_fn && uc_settle_expr(tc, env)) { return }
+  if is_fn {
+    match e {
+      EClosure(params, _, body, _) => {
+        let locals : Map[String, Bool] = Map([])
+        for cp in params { locals.set(cp.name, true) }
+        let caps : Array[CaptureInfo] = []
+        collect_stmts_captures(body, locals, caps)
+        let checked : Map[String, Bool] = Map([])
+        let mut reported = false
+        for cap in caps {
+          if checked.contains(cap.name) { continue }
+          match env_lookup(env, cap.name) {
+            Some(b) => {
+              checked.set(cap.name, true)
+              if ty_holds_scope(b.ty) { reported = true; continue }
+              if b.is_mut {
+                tc_err(
+                  tc,
+                  cap.span,
+                  "E_NOT_SEND",
+                  "cannot capture mutable variable `" + cap.name + "` inside " + what,
+                  "Send",
+                  "mut " + ty_to_string(b.ty),
+                  "wrap `" + cap.name + "` in `Mutex::new(...)` or `AtomicInt::new(...)`",
+                )
+                reported = true
+              } else if !is_send_ty(tc, b.ty, []) && !b.is_send_clo {
+                tc_err(
+                  tc,
+                  cap.span,
+                  "E_NOT_SEND",
+                  "cannot capture non-Send value `" + cap.name + "` inside " + what,
+                  "Send",
+                  ty_to_string(b.ty),
+                  tc_not_send_hint(
+                    tc,
+                    b.ty,
+                    "wrap `" + cap.name + "` in `Mutex::new(...)` or convert to a `Send` type (e.g. `ImmBytes`/`ImmArray`)",
+                  ),
+                )
+                reported = true
+              }
+            }
+            None => ()
+          }
+        }
+        if reported { return }
+      }
+      EIdent(name, fsp) | EMove(EIdent(name, fsp), _) =>
+        match env_lookup(env, name) {
+          Some(_) => {
+            tc_err(
+              tc,
+              fsp,
+              "E_NOT_SEND",
+              "cannot pass non-Send closure `" + name + "` to " + what + ": it may capture a non-`Send` value",
+              "function capturing only `Send` values",
+              ty_to_string(t),
+              "capture only `Send` values in `" + name + "`, or pass a named function",
+            )
+            return
+          }
+          None => ()
+        }
+      _ => ()
+    }
+  } else {
+    match e {
+      EIdent(name, _) | EMove(EIdent(name, _), _) => {
+        tc_err(
+          tc,
+          expr_span(e),
+          "E_NOT_SEND",
+          "cannot pass non-Send value `" + name + "` to " + what + ": value may be aliased",
+          "uniquely owned value or Send",
+          ty_to_string(t),
+          tc_not_send_hint(
+            tc,
+            t,
+            "pass a freshly created value or transfer an unaliased local with `move " + name + "`",
+          ),
+        )
+        return
+      }
+      _ => ()
+    }
+  }
   tc_err(
     tc,
     expr_span(e),
@@ -5126,7 +5212,7 @@ fn make_default_arg_env(
     moved_shadow_pool: [],
     track_verify_alias: env.track_verify_alias,
     track_unique: env.track_verify_alias || up_to < params.length() && (match params[up_to].default_expr {
-      Some(e) => expr_has_move(e)
+      Some(e) => expr_has_move(e) || (tc.move_param_names.length() > 0 && expr_may_own(tc.move_param_names, e, true))
       None => false
     }),
     last_expr_fresh: true,

@@ -2004,6 +2004,23 @@ fn mg_collect_edges_expr(
   }
   let boundary = mg_boundary_at(tc, base)
   let boundary_kind = boundary & MG_CALL_KIND_MASK
+  let is_deferred_move_clo = (boundary & (MG_MOVE_FN_PARAM_BIT | MG_STORE_RETURN_BIT)) == MG_MOVE_FN_PARAM_BIT &&
+    (match e { EClosure(_, _, _, _) | EMove(EClosure(_, _, _, _), _) => true; _ => false })
+  if is_deferred_move_clo && sb.ltp.length() > 0 {
+    let e0 = match e { EMove(sub, _) => sub; _ => e }
+    if e0 is EClosure(params, _, body, _) {
+      let locals : Map[String, Bool] = Map([])
+      for param in params { locals.set(param.name, true) }
+      let captures : Array[CaptureInfo] = []
+      collect_stmts_captures(body, locals, captures)
+      for capture in captures {
+        match sb.ltp.get(capture.name) {
+          Some(deps) => { for dep in deps { edges.push("mv_" + dep) } }
+          None => ()
+        }
+      }
+    }
+  }
   let return_start = if mg_expr_boundary(boundary, e) != "" { edges.length() } else { -1 }
   match e {
     EIdent(name, _) => {
@@ -2374,7 +2391,7 @@ fn mg_collect_edges_expr(
     _ => ()
   }
   if return_start >= 0 {
-    mg_promote_boundary_tp_edges(edges, return_start, true)
+    mg_promote_boundary_tp_edges(edges, return_start, !is_deferred_move_clo)
   }
 }
 
@@ -2501,12 +2518,56 @@ fn mg_find_symbol(
 }
 
 ///|
+struct MgLocals {
+  taint : Map[String, String]
+  tls_fns : Map[String, Int]
+}
+
+///|
+fn mg_is_tls_fn_local(sh : Map[String, Int], tl : MgLocals, name : String) -> Bool {
+  match sh.get(name) {
+    Some(d) if d > 0 => tl.tls_fns.get(name) == Some(d)
+    _ => false
+  }
+}
+
+///|
+fn mg_mask_push(
+  sh : Map[String, Int],
+  tl : MgLocals,
+  saved : Array[(String, Option[String])],
+  name : String,
+) -> Unit {
+  saved.push((name, tl.taint.get(name)))
+  tl.taint.remove(name)
+  mg_shadow_push(sh, name)
+}
+
+///|
+fn mg_mask_unwind(
+  sh : Map[String, Int],
+  tl : MgLocals,
+  saved : Array[(String, Option[String])],
+) -> Unit {
+  let mut i = saved.length() - 1
+  while i >= 0 {
+    let (nm, old_v) = saved[i]
+    mg_shadow_pop(sh, nm)
+    match old_v {
+      Some(v) => tl.taint.set(nm, v)
+      None => tl.taint.remove(nm)
+    }
+    i = i - 1
+  }
+}
+
+///|
 fn mg_find_taint_in_expr(
   tc : TypeChecker,
   e : Expr,
   sh : Map[String, Int],
   tainted : MgTaint,
-  tainted_locals : Map[String, String],
+  tainted_locals : MgLocals,
   deferred : Bool,
   as_callee~ : Bool = false,
 ) -> Option[(String, Span)] {
@@ -2516,12 +2577,23 @@ fn mg_find_taint_in_expr(
   if !deferred && !as_callee && mg_expr_is_send_ty(tc, e) {
     return None
   }
+  if tainted.tls_only && deferred && !as_callee && tc.mg_boundaries.length() > 0 {
+    let b = mg_boundary_at(tc, span_idx_lookup_base(tc.span_idx, expr_span(e)))
+    if (b & (MG_MOVE_FN_PARAM_BIT | MG_STORE_RETURN_BIT)) == MG_MOVE_FN_PARAM_BIT &&
+      mg_expr_is_tls_thread_fn(tc, e, sh, tainted_locals) {
+      return None
+    }
+  }
   match e {
     EIdent(name, sp) =>
     if mg_is_shadowed(sh, name) {
-      match tainted_locals.get(name) {
-        Some(key) => Some((key, sp))
-        None => None
+      if tainted.tls_only && deferred && as_callee && mg_is_tls_fn_local(sh, tainted_locals, name) {
+        None
+      } else {
+        match tainted_locals.taint.get(name) {
+          Some(key) => Some((key, sp))
+          None => None
+        }
       }
     } else if tainted.tls_only && deferred {
       None
@@ -2654,10 +2726,21 @@ fn mg_find_taint_in_expr(
         None => mg_find_taint_in_expr(tc, r, sh, tainted, tainted_locals, deferred)
       }
     }
-    EIndex(l, r, _) | EScope(l, r, _) | ESpawn(l, r, _) =>
+    EIndex(l, r, _) | EScope(l, r, _) =>
     match mg_find_taint_in_expr(tc, l, sh, tainted, tainted_locals, deferred) {
       Some(hit) => Some(hit)
       None => mg_find_taint_in_expr(tc, r, sh, tainted, tainted_locals, deferred)
+    }
+    ESpawn(l, r, _) =>
+    match mg_find_taint_in_expr(tc, l, sh, tainted, tainted_locals, deferred) {
+      Some(hit) => Some(hit)
+      None =>
+      if tainted.tls_only && mg_expr_is_tls_thread_fn(tc, r, sh, tainted_locals) {
+        None
+      } else {
+        let r0 = match r { EMove(sub, _) => sub; _ => r }
+        mg_find_taint_in_expr(tc, r, sh, tainted, tainted_locals, deferred || !tainted.tls_only || (r0 is EClosure(_, _, _, _)))
+      }
     }
     EStructLit(_, spread, fields, _) => {
       match spread {
@@ -2686,17 +2769,10 @@ fn mg_find_taint_in_expr(
       }
       let is_names : Array[String] = []
       mg_collect_is_bindings(cond, is_names)
-      let mut ni = 0
-      while ni < is_names.length() {
-        mg_shadow_push(sh, is_names[ni])
-        ni = ni + 1
-      }
+      let saved : Array[(String, Option[String])] = []
+      for nm in is_names { mg_mask_push(sh, tainted_locals, saved, nm) }
       let thit = mg_find_taint_in_stmts(tc, then_s, sh, tainted, tainted_locals, deferred)
-      ni = is_names.length() - 1
-      while ni >= 0 {
-        mg_shadow_pop(sh, is_names[ni])
-        ni = ni - 1
-      }
+      mg_mask_unwind(sh, tainted_locals, saved)
       match thit {
         Some(hit) => return Some(hit)
         None => ()
@@ -2715,11 +2791,8 @@ fn mg_find_taint_in_expr(
       while i < arms.length() {
         let pnames : Array[String] = []
         mg_pat_collect_names(arms[i].pat, pnames)
-        let mut ni = 0
-        while ni < pnames.length() {
-          mg_shadow_push(sh, pnames[ni])
-          ni = ni + 1
-        }
+        let saved : Array[(String, Option[String])] = []
+        for nm in pnames { mg_mask_push(sh, tainted_locals, saved, nm) }
         let mut hit : Option[(String, Span)] = match arms[i].guard_expr {
           Some(ge) => mg_find_taint_in_expr(tc, ge, sh, tainted, tainted_locals, deferred)
           None => None
@@ -2727,11 +2800,7 @@ fn mg_find_taint_in_expr(
         if hit is None {
           hit = mg_find_taint_in_expr(tc, arms[i].body, sh, tainted, tainted_locals, deferred)
         }
-        ni = pnames.length() - 1
-        while ni >= 0 {
-          mg_shadow_pop(sh, pnames[ni])
-          ni = ni - 1
-        }
+        mg_mask_unwind(sh, tainted_locals, saved)
         if hit is Some(_) {
           return hit
         }
@@ -2740,17 +2809,10 @@ fn mg_find_taint_in_expr(
       None
     }
     EClosure(params, _, body, _) => {
-      let mut i = 0
-      while i < params.length() {
-        mg_shadow_push(sh, params[i].name)
-        i = i + 1
-      }
+      let saved : Array[(String, Option[String])] = []
+      for cp in params { mg_mask_push(sh, tainted_locals, saved, cp.name) }
       let hit = mg_find_taint_in_stmts(tc, body, sh, tainted, tainted_locals, deferred || !tainted.tls_only)
-      i = params.length() - 1
-      while i >= 0 {
-        mg_shadow_pop(sh, params[i].name)
-        i = i - 1
-      }
+      mg_mask_unwind(sh, tainted_locals, saved)
       hit
     }
     _ => None
@@ -2763,27 +2825,21 @@ fn mg_find_taint_in_stmts(
   stmts : Array[Stmt],
   sh : Map[String, Int],
   tainted : MgTaint,
-  tainted_locals : Map[String, String],
+  tainted_locals : MgLocals,
   deferred : Bool,
 ) -> Option[(String, Span)] {
-  let pushed : Array[String] = []
+  let saved : Array[(String, Option[String])] = []
   let mut hit : Option[(String, Span)] = None
   let mut i = 0
   while i < stmts.length() && hit is None {
     match stmts[i] {
       SLet(name, _, _, init, _) => {
         hit = mg_find_taint_in_expr(tc, init, sh, tainted, tainted_locals, deferred)
-        mg_shadow_push(sh, name)
-        pushed.push(name)
+        mg_mask_push(sh, tainted_locals, saved, name)
       }
       SLetTuple(names, _, init, _) => {
         hit = mg_find_taint_in_expr(tc, init, sh, tainted, tainted_locals, deferred)
-        let mut ni = 0
-        while ni < names.length() {
-          mg_shadow_push(sh, names[ni])
-          pushed.push(names[ni])
-          ni = ni + 1
-        }
+        for nm in names { mg_mask_push(sh, tainted_locals, saved, nm) }
       }
       SAssign(lhs, rhs, _) | SCompoundAssign(_, lhs, rhs, _) => {
         hit = mg_find_taint_in_expr(tc, lhs, sh, tainted, tainted_locals, deferred)
@@ -2798,12 +2854,7 @@ fn mg_find_taint_in_stmts(
         }
         let is_names : Array[String] = []
         mg_collect_is_bindings(cond, is_names)
-        let mut ni = 0
-        while ni < is_names.length() {
-          mg_shadow_push(sh, is_names[ni])
-          pushed.push(is_names[ni])
-          ni = ni + 1
-        }
+        for nm in is_names { mg_mask_push(sh, tainted_locals, saved, nm) }
       }
       SWhile(cond, body, _) => {
         hit = mg_find_taint_in_expr(tc, cond, sh, tainted, tainted_locals, deferred)
@@ -2814,12 +2865,11 @@ fn mg_find_taint_in_stmts(
       SSkipped(_) => panic(BODY_LEFT_OUT)
       SBenchLoop(body, _) => hit = mg_find_taint_in_stmts(tc, body, sh, tainted, tainted_locals, deferred)
       SFor(init, cond, step, body, _) => {
-        let fp : Array[String] = []
+        let fsaved : Array[(String, Option[String])] = []
         match init {
           SLet(n, _, _, rhs, _) => {
             hit = mg_find_taint_in_expr(tc, rhs, sh, tainted, tainted_locals, deferred)
-            mg_shadow_push(sh, n)
-            fp.push(n)
+            mg_mask_push(sh, tainted_locals, fsaved, n)
           }
           _ => hit = mg_find_taint_in_stmts(tc, [init], sh, tainted, tainted_locals, deferred)
         }
@@ -2832,32 +2882,29 @@ fn mg_find_taint_in_stmts(
         if hit is None {
           hit = mg_find_taint_in_stmts(tc, body, sh, tainted, tainted_locals, deferred)
         }
-        let mut ni = fp.length() - 1
-        while ni >= 0 {
-          mg_shadow_pop(sh, fp[ni])
-          ni = ni - 1
-        }
+        mg_mask_unwind(sh, tainted_locals, fsaved)
       }
       SForRange(v, s, e, _, body, _) => {
         hit = mg_find_taint_in_expr(tc, s, sh, tainted, tainted_locals, deferred)
         if hit is None {
           hit = mg_find_taint_in_expr(tc, e, sh, tainted, tainted_locals, deferred)
         }
-        mg_shadow_push(sh, v)
+        let fsaved : Array[(String, Option[String])] = []
+        mg_mask_push(sh, tainted_locals, fsaved, v)
         if hit is None {
           hit = mg_find_taint_in_stmts(tc, body, sh, tainted, tainted_locals, deferred)
         }
-        mg_shadow_pop(sh, v)
+        mg_mask_unwind(sh, tainted_locals, fsaved)
       }
       SForIn(k, v, iter, body, _) => {
         hit = mg_find_taint_in_expr(tc, iter, sh, tainted, tainted_locals, deferred)
-        mg_shadow_push(sh, k)
-        mg_shadow_push(sh, v)
+        let fsaved : Array[(String, Option[String])] = []
+        mg_mask_push(sh, tainted_locals, fsaved, k)
+        mg_mask_push(sh, tainted_locals, fsaved, v)
         if hit is None {
           hit = mg_find_taint_in_stmts(tc, body, sh, tainted, tainted_locals, deferred)
         }
-        mg_shadow_pop(sh, v)
-        mg_shadow_pop(sh, k)
+        mg_mask_unwind(sh, tainted_locals, fsaved)
       }
       SReturn(opt, _) =>
       match opt {
@@ -2875,11 +2922,7 @@ fn mg_find_taint_in_stmts(
     }
     i = i + 1
   }
-  let mut pi = pushed.length() - 1
-  while pi >= 0 {
-    mg_shadow_pop(sh, pushed[pi])
-    pi = pi - 1
-  }
+  mg_mask_unwind(sh, tainted_locals, saved)
   hit
 }
 
@@ -2921,10 +2964,12 @@ let MG_CALL_KIND_MASK : Int = 7
 let MG_STORE_RETURN_TAG : Int64 = 1L
 let MG_MOVE_PARAM_TAG : Int64 = 2L
 let MG_INWARD_LOCK_TAG : Int64 = 4L
+let MG_MOVE_FN_PARAM_TAG : Int64 = 18L
 let MG_STORE_RETURN_BIT : Int = 8
 let MG_MOVE_PARAM_BIT : Int = 16
 let MG_INWARD_LOCK_BIT : Int = 32
 let MG_REPLACE_RETURN_BIT : Int = 64
+let MG_MOVE_FN_PARAM_BIT : Int = 128
 
 ///|
 fn mg_mark_expr_boundary(tc : TypeChecker, sp : Span, tag : Int64, kind : Int) -> Unit {
@@ -3187,12 +3232,32 @@ fn mg_report_any_thread_err(
 }
 
 ///|
+fn mg_expr_is_named_thread_fn(tc : TypeChecker, e : Expr, sh : Map[String, Int]) -> Bool {
+  let e0 = match e { EMove(sub, _) => sub; _ => e }
+  match e0 {
+    EIdent(name, _) => !mg_is_shadowed(sh, name) && tc_is_named_thread_fn(tc, name)
+    EPath(q, m, _) => expr_is_named_thread_fn(tc, q, m)
+    _ => false
+  }
+}
+
+///|
+fn mg_expr_is_tls_thread_fn(tc : TypeChecker, e : Expr, sh : Map[String, Int], tl : MgLocals) -> Bool {
+  if mg_expr_is_named_thread_fn(tc, e, sh) { return true }
+  let e0 = match e { EMove(sub, _) => sub; _ => e }
+  match e0 {
+    EIdent(name, _) => mg_is_tls_fn_local(sh, tl, name)
+    _ => false
+  }
+}
+
+///|
 fn mg_check_boundaries_expr(
   tc : TypeChecker,
   e : Expr,
   sh : Map[String, Int],
   tainted : MgTaint,
-  tainted_locals : Map[String, String],
+  tainted_locals : MgLocals,
 ) -> Unit {
   let boundary = if tc.mg_boundaries.length() > 0 {
     mg_boundary_at(tc, span_idx_lookup_base(tc.span_idx, expr_span(e)))
@@ -3202,26 +3267,33 @@ fn mg_check_boundaries_expr(
   let boundary_kind = boundary & MG_CALL_KIND_MASK
   let own_boundary = mg_expr_boundary(boundary, e)
   if own_boundary != "" && !mg_expr_is_send_ty(tc, e) {
-    match mg_find_taint_in_expr(tc, e, sh, tainted, tainted_locals, false) {
-      Some((key, hsp)) => mg_report_tainted_key(tc, hsp, tainted, key, own_boundary, passing=true)
-      None => ()
+    let move_param_tls = tainted.tls_only &&
+      (boundary & MG_STORE_RETURN_BIT) == 0 && (boundary & MG_MOVE_FN_PARAM_BIT) != 0
+    if !(move_param_tls && mg_expr_is_tls_thread_fn(tc, e, sh, tainted_locals)) {
+      let e0 = match e { EMove(sub, _) => sub; _ => e }
+      let deferred = move_param_tls && (e0 is EClosure(_, _, _, _))
+      match mg_find_taint_in_expr(tc, e0, sh, tainted, tainted_locals, deferred) {
+        Some((key, hsp)) => mg_report_tainted_key(tc, hsp, tainted, key, own_boundary, passing=true)
+        None => ()
+      }
     }
   }
   match e {
     ESpawn(sc, f_expr, _) => {
       mg_check_boundaries_expr(tc, sc, sh, tainted, tainted_locals)
       // Invalid named constants already received a diagnostic in check_spawn_expr.
-      match f_expr {
+      let f0 = match f_expr { EMove(sub, _) => sub; _ => f_expr }
+      match f0 {
         EIdent(name, _) if !mg_is_shadowed(sh, name) && tc.consts.contains(name) &&
           !tc_is_named_thread_fn(tc, name) => return
         EPath(q, m, _) if !expr_is_named_thread_fn(tc, q, m) => return
-        EIdent(name, _) if tainted.tls_only && !mg_is_shadowed(sh, name) && tc_is_named_thread_fn(tc, name) =>
-          return
-        EPath(_, _, _) if tainted.tls_only => return
         _ => ()
       }
-      let deferred = !tainted.tls_only || (f_expr is EClosure(_, _, _, _))
-      match mg_find_taint_in_expr(tc, f_expr, sh, tainted, tainted_locals, deferred) {
+      if tainted.tls_only && mg_expr_is_tls_thread_fn(tc, f0, sh, tainted_locals) {
+        return
+      }
+      let deferred = !tainted.tls_only || (f0 is EClosure(_, _, _, _))
+      match mg_find_taint_in_expr(tc, f0, sh, tainted, tainted_locals, deferred) {
         Some((key, hsp)) => mg_report_tainted_key(tc, hsp, tainted, key, "`spawn`")
         None => mg_check_boundaries_expr(tc, f_expr, sh, tainted, tainted_locals)
       }
@@ -3261,7 +3333,7 @@ fn mg_check_boundaries_expr(
             while ai < args.length() {
               if !mg_expr_is_send_ty(tc, args[ai]) {
                 match mg_find_taint_in_expr(tc, args[ai], sh, tainted, tainted_locals, false) {
-                  Some((key, _)) => tainted_locals.set(oname, key)
+                  Some((key, _)) => tainted_locals.taint.set(oname, key)
                   None => ()
                 }
               }
@@ -3383,27 +3455,42 @@ fn mg_check_boundaries_stmts(
   stmts : Array[Stmt],
   sh : Map[String, Int],
   tainted : MgTaint,
-  tainted_locals : Map[String, String],
+  tainted_locals : MgLocals,
 ) -> Unit {
   let pushed : Array[String] = []
   let prev_taint : Array[(String, Option[String])] = []
+  let prev_tls : Array[(String, Option[Int])] = []
   let mut i = 0
   while i < stmts.length() {
     match stmts[i] {
-      SLet(name, _, _, init, _) => {
+      SLet(name, is_mut, _, init, _) => {
         mg_check_boundaries_expr(tc, init, sh, tainted, tainted_locals)
         let rhs_hit = if !mg_expr_is_send_ty(tc, init) {
           mg_find_taint_in_expr(tc, init, sh, tainted, tainted_locals, false)
         } else {
           None
         }
-        prev_taint.push((name, tainted_locals.get(name)))
+        let init0 = match init { EMove(sub, _) => sub; _ => init }
+        let ok_tls_fn = tainted.tls_only && !is_mut && (
+          mg_expr_is_tls_thread_fn(tc, init0, sh, tainted_locals) ||
+          ((init0 is EClosure(_, _, _, _)) &&
+            mg_find_taint_in_expr(tc, init0, sh, tainted, tainted_locals, true) is None)
+        )
+        prev_taint.push((name, tainted_locals.taint.get(name)))
         match rhs_hit {
-          Some((key, _)) => tainted_locals.set(name, key)
-          None => tainted_locals.remove(name)
+          Some((key, _)) => tainted_locals.taint.set(name, key)
+          None => tainted_locals.taint.remove(name)
         }
         mg_shadow_push(sh, name)
         pushed.push(name)
+        if tainted.tls_only && name.length() > 0 && name != "_" {
+          prev_tls.push((name, tainted_locals.tls_fns.get(name)))
+          if ok_tls_fn {
+            tainted_locals.tls_fns.set(name, sh.get(name).unwrap_or(1))
+          } else {
+            tainted_locals.tls_fns.remove(name)
+          }
+        }
       }
       SLetTuple(names, _, init, _) => {
         mg_check_boundaries_expr(tc, init, sh, tainted, tainted_locals)
@@ -3415,10 +3502,10 @@ fn mg_check_boundaries_stmts(
         let mut ni = 0
         while ni < names.length() {
           let nm = names[ni]
-          prev_taint.push((nm, tainted_locals.get(nm)))
+          prev_taint.push((nm, tainted_locals.taint.get(nm)))
           match rhs_hit {
-            Some((key, _)) => tainted_locals.set(nm, key)
-            None => tainted_locals.remove(nm)
+            Some((key, _)) => tainted_locals.taint.set(nm, key)
+            None => tainted_locals.taint.remove(nm)
           }
           mg_shadow_push(sh, nm)
           pushed.push(nm)
@@ -3436,7 +3523,7 @@ fn mg_check_boundaries_stmts(
               while !done {
                 match cur {
                   EIdent(nm, _) if mg_is_shadowed(sh, nm) => {
-                    tainted_locals.set(nm, key)
+                    tainted_locals.taint.set(nm, key)
                     done = true
                   }
                   EIndex(o, _, _) | EField(o, _, _) => cur = o
@@ -3519,12 +3606,21 @@ fn mg_check_boundaries_stmts(
     mg_shadow_pop(sh, pushed[pi])
     pi = pi - 1
   }
+  pi = prev_tls.length() - 1
+  while pi >= 0 {
+    let (nm, old_d) = prev_tls[pi]
+    match old_d {
+      Some(od) => tainted_locals.tls_fns.set(nm, od)
+      None => tainted_locals.tls_fns.remove(nm)
+    }
+    pi = pi - 1
+  }
   pi = prev_taint.length() - 1
   while pi >= 0 {
     let (nm, old_v) = prev_taint[pi]
     match old_v {
-      Some(ov) => tainted_locals.set(nm, ov)
-      None => tainted_locals.remove(nm)
+      Some(ov) => tainted_locals.taint.set(nm, ov)
+      None => tainted_locals.taint.remove(nm)
     }
     pi = pi - 1
   }
@@ -5038,7 +5134,7 @@ fn mg_check_boundary_decls(
           let saved_send_tparams = tc.cur_send_tparams
           tc.cur_send_tparams = tc.fn_send_tparams.get(span_key(fd.span)).unwrap_or([])
           let bsh : Map[String, Int] = Map([])
-          let tl : Map[String, String] = Map([])
+          let tl = MgLocals::{ taint: Map([]), tls_fns: Map([]) }
           let mut pi = 0
           while pi < fd.params.length() {
             match fd.params[pi].default_expr {
@@ -5054,7 +5150,7 @@ fn mg_check_boundary_decls(
         DExternFn(ed) if ed.has_body =>
         if tc.mg_boundary_decls.contains(mg_decl_key(fi, di, 0)) {
           let bsh : Map[String, Int] = Map([])
-          let tl : Map[String, String] = Map([])
+          let tl = MgLocals::{ taint: Map([]), tls_fns: Map([]) }
           let mut pi = 0
           while pi < ed.params.length() {
             mg_shadow_push(bsh, ed.params[pi].name)
@@ -5070,7 +5166,7 @@ fn mg_check_boundary_decls(
               let saved_send_tparams = tc.cur_send_tparams
               tc.cur_send_tparams = tc.fn_send_tparams.get(span_key(md.span)).unwrap_or([])
               let bsh : Map[String, Int] = Map([])
-              let tl : Map[String, String] = Map([])
+              let tl = MgLocals::{ taint: Map([]), tls_fns: Map([]) }
               let mut pi = 0
               while pi < md.params.length() {
                 match md.params[pi].default_expr {
@@ -5089,13 +5185,13 @@ fn mg_check_boundary_decls(
         DConst(cd) =>
         if tc.mg_boundary_decls.contains(mg_decl_key(fi, di, 0)) {
           let bsh : Map[String, Int] = Map([])
-          let tl : Map[String, String] = Map([])
+          let tl = MgLocals::{ taint: Map([]), tls_fns: Map([]) }
           mg_check_boundaries_expr(tc, cd.value, bsh, paths, tl)
         }
         DTest(td) =>
         if tc.mg_boundary_decls.contains(mg_decl_key(fi, di, 0)) {
           let bsh : Map[String, Int] = Map([])
-          let tl : Map[String, String] = Map([])
+          let tl = MgLocals::{ taint: Map([]), tls_fns: Map([]) }
           for tp in td.params { mg_shadow_push(bsh, tp.name) }
           mg_check_boundaries_stmts(tc, td.body, bsh, paths, tl)
         }
