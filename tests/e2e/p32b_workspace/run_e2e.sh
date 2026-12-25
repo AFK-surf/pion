@@ -2298,6 +2298,107 @@ EOF
   echo "$EDM_C" | grep -q 'pion.toml line 3' || { echo "FAIL: check --workspace swallowed parse error: $EDM_C" >&2; exit 1; }
   echo "$EDM_T" | grep -q 'pion.toml line 3' || { echo "FAIL: test --workspace swallowed parse error: $EDM_T" >&2; exit 1; }
   echo "$EDM_L" | grep -q 'pion.toml line 3' || { echo "FAIL: lint --workspace swallowed parse error: $EDM_L" >&2; exit 1; }
+
+  # 14. Partial default-members load warns when keeping a stale earlier rev, and
+  # `--locked --workspace` hints include both `pionc fetch` and `--workspace`.
+  STALE_DEP_REPO="$TMP_DIR/stale_dm_dep"
+  mkdir -p "$STALE_DEP_REPO/src"
+  wf > "$STALE_DEP_REPO/pion.toml" <<'EOF'
+[package]
+name = "stale_dep"
+version = "0.1.0"
+EOF
+  wf > "$STALE_DEP_REPO/src/lib.pion" <<'EOF'
+pub fn ver() -> Int { 1 }
+EOF
+  (cd "$STALE_DEP_REPO" && git_fixture_init . && git add -A && git -c user.email="test@example.com" -c user.name="Test" commit -q -m "v1")
+  STALE_REV1="$(git -C "$STALE_DEP_REPO" rev-parse HEAD)"
+  wf > "$STALE_DEP_REPO/src/lib.pion" <<'EOF'
+pub fn ver() -> Int { 2 }
+EOF
+  (cd "$STALE_DEP_REPO" && git add -A && git -c user.email="test@example.com" -c user.name="Test" commit -q -m "v2")
+  STALE_REV2="$(git -C "$STALE_DEP_REPO" rev-parse HEAD)"
+
+  STALE_WS="$TMP_DIR/stale_dm_ws"
+  mkdir -p "$STALE_WS/a/src" "$STALE_WS/b/src"
+  wf > "$STALE_WS/pion.toml" <<'EOF'
+[workspace]
+members = ["a", "b"]
+default-members = ["a"]
+EOF
+  wf > "$STALE_WS/a/pion.toml" <<EOF
+[package]
+name = "a"
+version = "0.1.0"
+
+[dependencies]
+stale_dep = { git = "file://$STALE_DEP_REPO", rev = "$STALE_REV1" }
+EOF
+  wf > "$STALE_WS/a/src/lib.pion" <<'EOF'
+import "stale_dep"
+pub fn use_ver() -> Int { stale_dep::ver() }
+EOF
+  wf > "$STALE_WS/b/pion.toml" <<'EOF'
+[package]
+name = "b"
+version = "0.1.0"
+EOF
+  wf > "$STALE_WS/b/src/lib.pion" <<'EOF'
+pub fn ok_b() -> Int { 1 }
+EOF
+  "$PIONC" fetch "$STALE_WS" >/dev/null
+  grep -q "$STALE_REV1" "$STALE_WS/pion.lock" || { echo "FAIL: initial fetch missing rev1" >&2; exit 1; }
+
+  wf > "$STALE_WS/a/pion.toml" <<EOF
+[package]
+name = "a"
+version = "0.1.0"
+
+[dependencies]
+stale_dep = { git = "file://$STALE_DEP_REPO", rev = "$STALE_REV2" }
+EOF
+  "$PIONC" check "$STALE_WS" >"$TMP_DIR/stale_chk.out" 2>"$TMP_DIR/stale_chk.err" || {
+    echo "FAIL: default-members check after rev bump failed: $(cat "$TMP_DIR/stale_chk.err")" >&2
+    exit 1
+  }
+  grep -q "$STALE_REV1" "$STALE_WS/pion.lock" || { echo "FAIL: partial check unexpectedly dropped rev1" >&2; exit 1; }
+  grep -q "$STALE_REV2" "$STALE_WS/pion.lock" || { echo "FAIL: partial check missing rev2" >&2; exit 1; }
+  STALE_NOTE="note: $STALE_WS/pion.lock kept 1 stale entry(s) for earlier rev(s) because only part of the workspace was loaded; run \`pionc fetch\` to prune stale entries"
+  grep -Fq "$STALE_NOTE" "$TMP_DIR/stale_chk.err" || {
+    echo "FAIL: partial check stderr missing stale note (want: $STALE_NOTE): $(cat "$TMP_DIR/stale_chk.err")" >&2
+    exit 1
+  }
+
+  set +e
+  STALE_LOCKED_OUT="$("$PIONC" check --locked --workspace "$STALE_WS" 2>&1)"
+  STALE_LOCKED_RC=$?
+  STALE_DEV_LOCKED_OUT="$("$PIONC" check --include-tests --locked --workspace "$STALE_WS" 2>&1)"
+  STALE_DEV_LOCKED_RC=$?
+  set -e
+  [ "$STALE_LOCKED_RC" -ne 0 ] || { echo "FAIL: check --locked --workspace must reject stale rev1" >&2; exit 1; }
+  echo "$STALE_LOCKED_OUT" | grep -Fq 'pionc fetch' || { echo "FAIL: --locked --workspace missing pionc fetch hint: $STALE_LOCKED_OUT" >&2; exit 1; }
+  echo "$STALE_LOCKED_OUT" | grep -Fq -- '--workspace' || { echo "FAIL: --locked --workspace missing --workspace hint: $STALE_LOCKED_OUT" >&2; exit 1; }
+  [ "$STALE_DEV_LOCKED_RC" -ne 0 ] || { echo "FAIL: check --include-tests --locked --workspace must reject stale rev1" >&2; exit 1; }
+  echo "$STALE_DEV_LOCKED_OUT" | grep -Fq 'pionc fetch' || { echo "FAIL: dev --locked --workspace missing pionc fetch hint: $STALE_DEV_LOCKED_OUT" >&2; exit 1; }
+  echo "$STALE_DEV_LOCKED_OUT" | grep -Fq 'pionc check --include-tests --workspace' || { echo "FAIL: dev --locked --workspace missing --workspace dev hint: $STALE_DEV_LOCKED_OUT" >&2; exit 1; }
+
+  "$PIONC" fetch "$STALE_WS" >"$TMP_DIR/stale_fetch.out" 2>"$TMP_DIR/stale_fetch.err" || {
+    echo "FAIL: pionc fetch failed: $(cat "$TMP_DIR/stale_fetch.err")" >&2
+    exit 1
+  }
+  grep -q "$STALE_REV2" "$STALE_WS/pion.lock" || { echo "FAIL: fetch missing rev2" >&2; exit 1; }
+  if grep -q "$STALE_REV1" "$STALE_WS/pion.lock"; then
+    echo "FAIL: fetch did not prune stale rev1: $(cat "$STALE_WS/pion.lock")" >&2
+    exit 1
+  fi
+  if grep -Fq 'stale entry(s)' "$TMP_DIR/stale_fetch.err"; then
+    echo "FAIL: fetch unexpectedly emitted stale note: $(cat "$TMP_DIR/stale_fetch.err")" >&2
+    exit 1
+  fi
+  "$PIONC" check --locked --workspace "$STALE_WS" >/dev/null || {
+    echo "FAIL: check --locked --workspace failed after fetch" >&2
+    exit 1
+  }
 }
 
 # Both path|v61049|shared and path|v76393|shared hash to 9b119736

@@ -1435,6 +1435,8 @@ struct DrvGitCtx {
   /// A local package declared `[dev-dependencies]` this load did not resolve:
   /// keep the existing `pion.lock` entries instead of pruning them.
   mut dev_skipped : Bool
+  /// Whether the loaded root manifest is a workspace declaring `default-members`.
+  has_default_members : Bool
   /// Dev edges to resolve once the production graph is loaded.
   dev_pending : Array[DrvDevPending]
   /// Per-load memoization of `drv_canon_dir` (`realpath`) to avoid redundant
@@ -6178,7 +6180,11 @@ fn drv_git_dep_dir(
   if rev.length() == 0 && (ctx.locked || ctx.offline) {
     let path = if ctx.lock_path.length() == 0 { "pion.lock" } else { ctx.lock_path }
     let reason = if ctx.locked {
-      drv_locked_update_hint(ctx.dev_mode, " (re-run without --locked to update ")
+      drv_locked_update_hint(
+        ctx.dev_mode,
+        ctx.has_default_members,
+        " (re-run without --locked to update ",
+      )
     } else {
       " and --offline prevents fetching (lockfile: "
     }
@@ -7286,9 +7292,21 @@ fn drv_load_workspace(world : World, root_dir : String) -> Result[DrvWsLoad, Str
 ///|
 /// The refresh hint of a `--locked` lockfile error. A load that resolves
 /// `[dev-dependencies]` (`dev_mode > 0`) needs a refresh that resolves them
-/// too: a plain `pionc check` / `build` never locks them.
-fn drv_locked_update_hint(dev_mode : Int, plain : String) -> String {
-  if dev_mode == 0 {
+/// too: a plain `pionc check` / `build` never locks them. In a workspace with
+/// `default-members`, refreshing without `--workspace` only loads the default
+/// members and retains stale entries from the rest of the lock.
+fn drv_locked_update_hint(
+  dev_mode : Int,
+  has_default_members : Bool,
+  plain : String,
+) -> String {
+  if has_default_members {
+    if dev_mode > 0 {
+      " (run `pionc fetch` or `pionc check --include-tests --workspace` without --locked to lock all workspace members and dev-dependencies and update "
+    } else {
+      " (run `pionc fetch` or re-run with `--workspace` without --locked to update "
+    }
+  } else if dev_mode == 0 {
     plain
   } else {
     " (run `pionc fetch` or `pionc check --include-tests` without --locked to lock dev-dependencies and update "
@@ -8691,6 +8709,7 @@ fn drv_load_workspace_core_ex(
     dev_mode: dev_mode,
     dev_roots: Map([]),
     dev_skipped: false,
+    has_default_members: root_mf.is_workspace && root_mf.has_workspace_default_members,
     dev_pending: [],
     canon_memo: Map([]),
     co_seal_memo: Map([]),
@@ -9038,21 +9057,37 @@ fn drv_load_workspace_core_ex(
     (explicit_roots.length() > 0 && (root_mf.is_workspace || in_enclosing_ws)) ||
     (root_mf.is_workspace && !all_ws_members && root_mf.has_workspace_default_members) ||
     (!root_mf.is_workspace && in_enclosing_ws)
+  let mut retained_stale_refs = 0
   if partial_member_load {
     let mut ol_i = 0
     while ol_i < ctx.old_lock.length() {
       let oe = ctx.old_lock[ol_i]
+      let oe_name = lock_entry_pkg_name(oe)
       let mut present = false
       let mut fl_i = 0
       while fl_i < final_lock.length() {
         let fe = final_lock[fl_i]
-        if drv_lock_entry_key_eq(fe, lock_entry_pkg_name(oe), oe.git, oe.subdir, oe.reference) {
+        if drv_lock_entry_key_eq(fe, oe_name, oe.git, oe.subdir, oe.reference) {
           present = true
           break
         }
         fl_i = fl_i + 1
       }
       if !present {
+        let oe_git = pkg_normalize_git_url(oe.git)
+        let oe_sub = pkg_normalize_subdir(oe.subdir)
+        let mut nl_j = 0
+        while nl_j < ctx.new_lock.length() {
+          let ne = ctx.new_lock[nl_j]
+          if lock_entry_pkg_name(ne) == oe_name &&
+            pkg_normalize_git_url(ne.git) == oe_git &&
+            pkg_normalize_subdir(ne.subdir) == oe_sub &&
+            ne.reference != oe.reference {
+            retained_stale_refs = retained_stale_refs + 1
+            break
+          }
+          nl_j = nl_j + 1
+        }
         final_lock.push(oe)
       }
       ol_i = ol_i + 1
@@ -9079,7 +9114,11 @@ fn drv_load_workspace_core_ex(
         if locked {
           return Err(
             "pion.lock is out of date" +
-            drv_locked_update_hint(dev_mode, " (run without --locked to update ") +
+            drv_locked_update_hint(
+              dev_mode,
+              ctx.has_default_members,
+              " (run without --locked to update ",
+            ) +
             lock_path +
             ")" + diff,
           )
@@ -9091,6 +9130,13 @@ fn drv_load_workspace_core_ex(
     } else if !no_write_lock && new_text != old_text && !sem_same {
       if !drv_write_text_atomic(world, lock_path, new_text) {
         return Err("failed to write " + lock_path)
+      }
+      if retained_stale_refs > 0 {
+        io_eprintln(
+          world,
+          "note: " + lock_path + " kept " + retained_stale_refs.to_string() +
+            " stale entry(s) for earlier rev(s) because only part of the workspace was loaded; run `pionc fetch` to prune stale entries",
+        )
       }
     }
   }
