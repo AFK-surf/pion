@@ -8422,7 +8422,7 @@ static PION_NOINLINE PION_IO_FN void pion_win_sb_put(PionWinSb *sb, char ch, siz
     sb->cap = cap;
 }
 
-PION_IO_FN static char *pion_win_build_cmdline(PionArray *arr) {
+PION_IO_FN static char *pion_win_build_cmdline(PionArray *arr, size_t *len_out) {
     PionWinSb sb = {NULL, 0, 0};
     for (int64_t i = 0; i < arr->len; i++) {
         if (i > 0) pion_win_sb_put(&sb, ' ', 1);
@@ -8448,6 +8448,7 @@ PION_IO_FN static char *pion_win_build_cmdline(PionArray *arr) {
             pion_win_sb_put(&sb, c, 1);
         }
     }
+    if (len_out) *len_out = sb.len;
     return sb.buf ? sb.buf : (char *)PION_RT_CALLOC(1, 1);
 }
 #endif
@@ -8524,11 +8525,14 @@ int accept4(int sockfd, struct sockaddr *addr, socklen_t *addrlen, int flags);
  * stdio handles via PROC_THREAD_ATTRIBUTE_HANDLE_LIST so unrelated inheritable
  * handles (such as Winsock sockets) are never leaked into child processes. */
 static PION_IO_FN BOOL pion_win_spawn_process(
-    char *cmdline, const HANDLE std[3], int use_std, PROCESS_INFORMATION *pi) {
+    const char *cmdline, size_t cmdlen, const HANDLE std[3], int use_std, PROCESS_INFORMATION *pi) {
     memset(pi, 0, sizeof(*pi));
-    STARTUPINFOEXA siex;
+    wchar_t wbuf[PION_WBUF];
+    wchar_t *wcmd = pion_utf8_to_wide(cmdline, cmdlen, wbuf);
+    if (!wcmd) return FALSE;
+    STARTUPINFOEXW siex;
     memset(&siex, 0, sizeof(siex));
-    siex.StartupInfo.cb = (DWORD)sizeof(STARTUPINFOA);
+    siex.StartupInfo.cb = (DWORD)sizeof(STARTUPINFOW);
     if (use_std) {
         siex.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
         siex.StartupInfo.hStdInput = std[0];
@@ -8566,9 +8570,10 @@ static PION_IO_FN BOOL pion_win_spawn_process(
         }
         inherit = TRUE;
     }
-    BOOL ok = CreateProcessA(NULL, cmdline, NULL, NULL, inherit, flags, NULL, NULL, &siex.StartupInfo, pi);
+    BOOL ok = CreateProcessW(NULL, wcmd, NULL, NULL, inherit, flags, NULL, NULL, &siex.StartupInfo, pi);
     if (al_init) DeleteProcThreadAttributeList(al);
     pion_rt_free(al);
+    pion_wfree(wcmd, wbuf);
     return ok;
 }
 #endif
@@ -8580,7 +8585,8 @@ static PION_NOINLINE PION_IO_FN void *pion_exec_impl(void *argv_arr, int mode, i
 #ifdef _WIN32
     PionArray *arr = (PionArray *)argv_arr;
     if (!arr || arr->len <= 0) goto empty;
-    char *cmdline = pion_win_build_cmdline(arr);
+    size_t cmdlen = 0;
+    char *cmdline = pion_win_build_cmdline(arr, &cmdlen);
     if (!cmdline) goto empty;
     HANDLE rd = NULL, wr = NULL, nul_h = INVALID_HANDLE_VALUE;
     HANDLE std[3] = {
@@ -8604,7 +8610,7 @@ static PION_NOINLINE PION_IO_FN void *pion_exec_impl(void *argv_arr, int mode, i
         }
     }
     if (ok) {
-        ok = pion_win_spawn_process(cmdline, std, mode, &pi);
+        ok = pion_win_spawn_process(cmdline, cmdlen, std, mode, &pi);
         if (!ok && exit_code_out) *exit_code_out = 127;
     }
     if (wr) CloseHandle(wr);

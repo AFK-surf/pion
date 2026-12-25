@@ -4432,7 +4432,7 @@ static void test_win_mt_fs_write_rename_with_exec(int argc, char **argv) {
         pion_scope_spawn(sc, win_hold_child_worker, ce);
         pion_rc_dec(ce);
 
-        /* Wait until the child is definitely running (past CreateProcessA), then close parent FILE*. */
+        /* Wait until the child is definitely running (past CreateProcessW), then close parent FILE*. */
         win_wait_file_exists(ready_p);
         assert(fclose(f) == 0);
 
@@ -8048,6 +8048,286 @@ static void test_utf8_paths_and_embedded_nul(int argc, char **argv) {
     for (size_t i = 0; i < sizeof(objs) / sizeof(objs[0]); i++) pion_rc_dec(objs[i]);
     pion_rc_dec(w);
     printf("[PASS] utf8_paths_and_embedded_nul\n");
+}
+
+static int run_utf8_proc_echo(int argc, char **argv) {
+    void *w = pion_world_init(argc, argv);
+    int64_t n = pion_world_argc(w);
+    assert(n >= 4);
+    void *out_s = pion_world_argv(w, 2);
+    void *mode_s = pion_world_argv(w, 3);
+    const char *mode = ((PionString *)mode_s)->data;
+    int with_exe = (strcmp(mode, "write") == 0);
+    int rc = (strcmp(mode, "exit7") == 0) ? 7 : 0;
+
+    size_t cap = 256, len = 0;
+    char *buf = (char *)malloc(cap);
+    assert(buf != NULL);
+    int64_t start = with_exe ? 0 : 4;
+    for (int64_t i = start; i < n; i++) {
+        if (with_exe && i >= 1 && i <= 3) continue;
+        if (len > 0 || (with_exe && i > 0) || (!with_exe && i > 4)) {
+            if (len + 1 > cap) {
+                cap *= 2;
+                buf = (char *)realloc(buf, cap);
+                assert(buf != NULL);
+            }
+            buf[len++] = '\x1f';
+        }
+        void *s = pion_world_argv(w, i);
+        size_t sl = (size_t)pion_str_len(s);
+        while (len + sl > cap) {
+            cap *= 2;
+            buf = (char *)realloc(buf, cap);
+            assert(buf != NULL);
+        }
+        if (sl) memcpy(buf + len, ((PionString *)s)->data, sl);
+        len += sl;
+        pion_rc_dec(s);
+    }
+
+    if (with_exe) {
+        void *pay = pion_str_from_cstr(buf, (int64_t)len);
+        assert(pion_world_fs_write(w, out_s, pay) == 1);
+        pion_rc_dec(pay);
+    } else {
+        if (strcmp(mode, "print-err") == 0) {
+            fprintf(stderr, "noisy-stderr-\xE9\x9B\xAA\xF0\x9F\x8C\x8C\n");
+            fflush(stderr);
+        }
+#ifdef _WIN32
+        _setmode(_fileno(stdout), _O_BINARY);
+#endif
+        if (len) assert(fwrite(buf, 1, len, stdout) == len);
+        fflush(stdout);
+    }
+    free(buf);
+    pion_rc_dec(mode_s);
+    pion_rc_dec(out_s);
+    pion_rc_dec(w);
+    return rc;
+}
+
+static void u8_proc_push_bytes(void *arr, const char *data, size_t len) {
+    void *s = pion_str_from_cstr(data, (int64_t)len);
+    pion_arr_push_owned(arr, (int64_t)(uintptr_t)s);
+}
+
+static void u8_proc_push_cstr(void *arr, const char *s) {
+    u8_proc_push_bytes(arr, s, strlen(s));
+}
+
+static void test_utf8_proc_exec(int argc, char **argv) {
+    void *w = pion_world_init(argc, argv);
+    int32_t ok = 0;
+    char root[512], dir[640], exe[768], outp[768], missing[768];
+    snprintf(root, sizeof(root), "%s/pion_u8_proc_%d", pion_test_tmpdir(), pion_test_getpid());
+#ifdef _WIN32
+    if (root[0] && root[1] == ':') {
+        for (char *q = root; *q; q++) if (*q == '\\') *q = '/';
+    }
+#endif
+    snprintf(dir, sizeof(dir), "%s/\xE9\x9B\xAA\xF0\x9F\x8C\x8C \xE7\x9B\xAE\xE5\xBD\x95", root);
+#ifdef _WIN32
+    snprintf(exe, sizeof(exe), "%s/\xE5\xAD\x90\xE7\xA8\x8B\xE5\xBA\x8F \xE9\x9B\xAA.exe", dir);
+#else
+    snprintf(exe, sizeof(exe), "%s/\xE5\xAD\x90\xE7\xA8\x8B\xE5\xBA\x8F \xE9\x9B\xAA", dir);
+#endif
+    snprintf(outp, sizeof(outp), "%s/\xE8\xBE\x93\xE5\x87\xBA \xE9\x9B\xAA.txt", dir);
+    snprintf(missing, sizeof(missing), "%s/\xE4\xB8\x8D\xE5\xAD\x98\xE5\x9C\xA8_\xE9\x9B\xAA\xF0\x9F\x8C\x8C", dir);
+
+    void *dir_s = pion_str_from_cstr(dir, -1);
+    void *exe_s = pion_str_from_cstr(exe, -1);
+    void *out_s = pion_str_from_cstr(outp, -1);
+    void *self_s = pion_world_argv(w, 0);
+    assert(pion_world_fs_mkdir_p(w, dir_s) == 1);
+    void *self_bytes = pion_world_fs_read_bytes(w, self_s, &ok);
+    assert(ok == 1 && pion_bytes_len(self_bytes) > 0);
+    assert(pion_world_fs_write_bytes(w, exe_s, self_bytes) == 1);
+    assert(pion_world_fs_chmod(w, exe_s, 0755) == 1);
+    pion_rc_dec(self_bytes);
+    pion_rc_dec(self_s);
+
+    /* Build a long UTF-8 argument (> 512 UTF-16 code units) to exercise heap conversion + pion_wfree. */
+    const char *unit = "\xE9\x9B\xAA\xF0\x9F\x8C\x8C ";
+    size_t ulen = strlen(unit);
+    size_t long_len = ulen * 200u;
+    char *long_arg = (char *)malloc(long_len + 1u);
+    assert(long_arg != NULL);
+    for (size_t i = 0; i < 200u; i++) memcpy(long_arg + i * ulen, unit, ulen);
+    long_arg[long_len] = '\0';
+
+    const char *arg_emoji = "\xE9\x9B\xAA\xF0\x9F\x8C\x8C";
+    const char *arg_quote = "\xE4\xB8\xAD\xE6\x96\x87 \"\xE5\xBC\x95\xE5\x8F\xB7\" \xE7\xA9\xBA\xE6\xA0\xBC \xE9\x9B\xAA\xF0\x9F\x8C\x8C \\";
+    const char *arg_empty = "";
+
+    size_t want_len = strlen(arg_emoji) + 1 + strlen(arg_quote) + 1 + strlen(arg_empty) + 1 + long_len;
+    char *want = (char *)malloc(want_len + 1u);
+    assert(want != NULL);
+    size_t wp = 0;
+    memcpy(want + wp, arg_emoji, strlen(arg_emoji)); wp += strlen(arg_emoji); want[wp++] = '\x1f';
+    memcpy(want + wp, arg_quote, strlen(arg_quote)); wp += strlen(arg_quote); want[wp++] = '\x1f';
+    memcpy(want + wp, arg_empty, strlen(arg_empty)); wp += strlen(arg_empty); want[wp++] = '\x1f';
+    memcpy(want + wp, long_arg, long_len); wp += long_len;
+    want[wp] = '\0';
+    assert(wp == want_len);
+
+    /* Case 1-4: pion_world_exec with non-ASCII exe path, emoji, spaces+quotes+bs, empty arg, long arg. */
+    (void)pion_world_fs_remove(w, out_s);
+    void *cmd_w = pion_arr_new(8, 1);
+    u8_proc_push_cstr(cmd_w, exe);
+    u8_proc_push_cstr(cmd_w, "--utf8-proc-echo");
+    u8_proc_push_cstr(cmd_w, outp);
+    u8_proc_push_cstr(cmd_w, "write");
+    u8_proc_push_cstr(cmd_w, arg_emoji);
+    u8_proc_push_cstr(cmd_w, arg_quote);
+    u8_proc_push_cstr(cmd_w, arg_empty);
+    u8_proc_push_bytes(cmd_w, long_arg, long_len);
+    assert(pion_world_exec(w, cmd_w) == 0);
+    pion_rc_dec(cmd_w);
+
+    size_t want_wlen = strlen(exe) + 1 + want_len;
+    char *want_w = (char *)malloc(want_wlen + 1u);
+    assert(want_w != NULL);
+    memcpy(want_w, exe, strlen(exe));
+    want_w[strlen(exe)] = '\x1f';
+    memcpy(want_w + strlen(exe) + 1, want, want_len + 1u);
+    void *fcontent = pion_world_fs_read(w, out_s, &ok);
+    assert(ok == 1 && (size_t)pion_str_len(fcontent) == want_wlen);
+    assert(memcmp(((PionString *)fcontent)->data, want_w, want_wlen) == 0);
+    pion_rc_dec(fcontent);
+    assert(pion_world_fs_remove(w, out_s) == 1);
+    free(want_w);
+
+    /* Case 5: pion_world_exec_capture and pion_world_exec_capture_bytes byte-for-byte parity (+ stderr silenced). */
+    void *cmd_c = pion_arr_new(8, 1);
+    u8_proc_push_cstr(cmd_c, exe);
+    u8_proc_push_cstr(cmd_c, "--utf8-proc-echo");
+    u8_proc_push_cstr(cmd_c, outp);
+    u8_proc_push_cstr(cmd_c, "print");
+    u8_proc_push_cstr(cmd_c, arg_emoji);
+    u8_proc_push_cstr(cmd_c, arg_quote);
+    u8_proc_push_cstr(cmd_c, arg_empty);
+    u8_proc_push_bytes(cmd_c, long_arg, long_len);
+    int32_t ec = -1;
+    void *cap_s = pion_world_exec_capture(w, cmd_c, &ec);
+    assert(ec == 0 && (size_t)pion_str_len(cap_s) == want_len);
+    assert(memcmp(((PionString *)cap_s)->data, want, want_len) == 0);
+    pion_rc_dec(cmd_c);
+
+    void *cmd_b = pion_arr_new(8, 1);
+    u8_proc_push_cstr(cmd_b, exe);
+    u8_proc_push_cstr(cmd_b, "--utf8-proc-echo");
+    u8_proc_push_cstr(cmd_b, outp);
+    u8_proc_push_cstr(cmd_b, "print-err");
+    u8_proc_push_cstr(cmd_b, arg_emoji);
+    u8_proc_push_cstr(cmd_b, arg_quote);
+    u8_proc_push_cstr(cmd_b, arg_empty);
+    u8_proc_push_bytes(cmd_b, long_arg, long_len);
+    ec = -1;
+    void *cap_b = pion_world_exec_capture_bytes(w, cmd_b, &ec);
+    assert(ec == 0 && (size_t)pion_bytes_len(cap_b) == want_len);
+    assert(pion_bytes_len(cap_b) == pion_str_len(cap_s));
+    assert(memcmp(((PionBytes *)cap_b)->data, ((PionString *)cap_s)->data, want_len) == 0);
+    pion_rc_dec(cap_b);
+    pion_rc_dec(cap_s);
+    pion_rc_dec(cmd_b);
+
+    /* Case 6: non-zero exit with UTF-8 stdout, empty argv, and missing non-ASCII executable. */
+    void *cmd_e7 = pion_arr_new(5, 1);
+    u8_proc_push_cstr(cmd_e7, exe);
+    u8_proc_push_cstr(cmd_e7, "--utf8-proc-echo");
+    u8_proc_push_cstr(cmd_e7, outp);
+    u8_proc_push_cstr(cmd_e7, "exit7");
+    u8_proc_push_cstr(cmd_e7, arg_emoji);
+    ec = 0;
+    void *e7_s = pion_world_exec_capture(w, cmd_e7, &ec);
+    assert(ec == 7 && (size_t)pion_str_len(e7_s) == strlen(arg_emoji));
+    assert(memcmp(((PionString *)e7_s)->data, arg_emoji, strlen(arg_emoji)) == 0);
+    pion_rc_dec(e7_s);
+    ec = 0;
+    void *e7_b = pion_world_exec_capture_bytes(w, cmd_e7, &ec);
+    assert(ec == 7 && (size_t)pion_bytes_len(e7_b) == strlen(arg_emoji));
+    assert(memcmp(((PionBytes *)e7_b)->data, arg_emoji, strlen(arg_emoji)) == 0);
+    pion_rc_dec(e7_b);
+    pion_rc_dec(cmd_e7);
+
+    void *empty_argv = pion_arr_new(0, 1);
+    assert(pion_world_exec(w, empty_argv) == -1);
+    ec = 99;
+    void *emp_s = pion_world_exec_capture(w, empty_argv, &ec);
+    assert(ec == -1 && pion_str_len(emp_s) == 0);
+    pion_rc_dec(emp_s);
+    ec = 99;
+    void *emp_b = pion_world_exec_capture_bytes(w, empty_argv, &ec);
+    assert(ec == -1 && pion_bytes_len(emp_b) == 0);
+    pion_rc_dec(emp_b);
+    pion_rc_dec(empty_argv);
+
+    void *miss_argv = pion_arr_new(1, 1);
+    u8_proc_push_cstr(miss_argv, missing);
+    assert(pion_world_exec(w, miss_argv) == 127);
+    ec = 0;
+    void *miss_s = pion_world_exec_capture(w, miss_argv, &ec);
+    assert(ec == 127 && pion_str_len(miss_s) == 0);
+    pion_rc_dec(miss_s);
+    ec = 0;
+    void *miss_b = pion_world_exec_capture_bytes(w, miss_argv, &ec);
+    assert(ec == 127 && pion_bytes_len(miss_b) == 0);
+    pion_rc_dec(miss_b);
+    pion_rc_dec(miss_argv);
+
+#ifdef _WIN32
+    /* Case 7: strict UTF-8 & embedded-NUL rejection on Windows (no U+FFFD replacement, no truncation). */
+    const char bad_u8[2] = { (char)0xFF, (char)0xFE };
+    void *cmd_bad = pion_arr_new(5, 1);
+    u8_proc_push_cstr(cmd_bad, exe);
+    u8_proc_push_cstr(cmd_bad, "--utf8-proc-echo");
+    u8_proc_push_cstr(cmd_bad, outp);
+    u8_proc_push_cstr(cmd_bad, "write");
+    u8_proc_push_bytes(cmd_bad, bad_u8, 2);
+    assert(pion_world_exec(w, cmd_bad) == 127);
+    ec = 0;
+    void *bad_s = pion_world_exec_capture(w, cmd_bad, &ec);
+    assert(ec == 127 && pion_str_len(bad_s) == 0);
+    pion_rc_dec(bad_s);
+    ec = 0;
+    void *bad_b = pion_world_exec_capture_bytes(w, cmd_bad, &ec);
+    assert(ec == 127 && pion_bytes_len(bad_b) == 0);
+    pion_rc_dec(bad_b);
+    assert(pion_world_fs_exists(w, out_s) == 0);
+    pion_rc_dec(cmd_bad);
+
+    const char bad_nul[7] = { 'o', 'k', '\0', 'e', 'v', 'i', 'l' };
+    void *cmd_nul = pion_arr_new(5, 1);
+    u8_proc_push_cstr(cmd_nul, exe);
+    u8_proc_push_cstr(cmd_nul, "--utf8-proc-echo");
+    u8_proc_push_cstr(cmd_nul, outp);
+    u8_proc_push_cstr(cmd_nul, "write");
+    u8_proc_push_bytes(cmd_nul, bad_nul, sizeof(bad_nul));
+    assert(pion_world_exec(w, cmd_nul) == 127);
+    ec = 0;
+    void *nul_s = pion_world_exec_capture(w, cmd_nul, &ec);
+    assert(ec == 127 && pion_str_len(nul_s) == 0);
+    pion_rc_dec(nul_s);
+    ec = 0;
+    void *nul_b = pion_world_exec_capture_bytes(w, cmd_nul, &ec);
+    assert(ec == 127 && pion_bytes_len(nul_b) == 0);
+    pion_rc_dec(nul_b);
+    assert(pion_world_fs_exists(w, out_s) == 0);
+    pion_rc_dec(cmd_nul);
+#endif
+
+    free(want);
+    free(long_arg);
+    assert(pion_world_fs_remove(w, exe_s) == 1);
+    assert(pion_test_rmdir_u8(dir) == 0);
+    assert(pion_test_rmdir_u8(root) == 0);
+    pion_rc_dec(out_s);
+    pion_rc_dec(exe_s);
+    pion_rc_dec(dir_s);
+    pion_rc_dec(w);
+    printf("[PASS] utf8_proc_exec (CJK+emoji, spaces+quotes+bs, non-ASCII exe, long>512w, byte parity, exit/empty/missing/strict-utf8/NUL)\n");
 }
 
 /* String spans, scalar map entries and managed String file reads
@@ -16536,6 +16816,8 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "--immortal-ascii-state1-fallback") == 0) {
             return test_immortal_ascii_state1_fallback();
 #endif
+        } else if (strcmp(argv[i], "--utf8-proc-echo") == 0 && i + 2 < argc) {
+            return run_utf8_proc_echo(argc, argv);
         } else if (strcmp(argv[i], "--st-frozen-recycle") == 0) {
             test_st_fresh_frozen_and_local_recycle();
             return 0;
@@ -16575,6 +16857,7 @@ int main(int argc, char **argv) {
 #endif
     test_p22a_systems_io(argc, argv);
     test_utf8_paths_and_embedded_nul(argc, argv);
+    test_utf8_proc_exec(argc, argv);
     test_fs_tristate_strict(argc, argv);
     test_fs_lstat_kind();
     test_cli_uname_sm();

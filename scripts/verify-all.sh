@@ -285,6 +285,9 @@ PYEOF
       [ "$P22A_OUT" = "p22a_systems_io ok" ] || { echo "FAIL: p22a_systems_io output mismatch" >&2; exit 1; }
       FSTRI_OUT=$(PION_FS_TRISTATE_DIR="$G_TMP" "$PIONC2" run "$ROOT_DIR/tests/e2e/fs_tristate_io.pion")
       [ "$FSTRI_OUT" = "fs_tristate_io ok" ] || { echo "FAIL: fs_tristate_io native mismatch: $FSTRI_OUT" >&2; exit 1; }
+      PROC_U8_OUT=$(PION_PROC_UTF8_DIR="$G_TMP" "$PIONC2" run "$ROOT_DIR/tests/e2e/proc_utf8_io.pion")
+      echo "proc_utf8_io -> $PROC_U8_OUT"
+      [ "$PROC_U8_OUT" = "proc_utf8_io ok" ] || { echo "FAIL: proc_utf8_io native mismatch: $PROC_U8_OUT" >&2; exit 1; }
       if command -v node >/dev/null 2>&1; then
         FSTRI_W_OUT=$(PION_FS_TRISTATE_DIR="$G_TMP" "$PIONC2" run --target wasm32 "$ROOT_DIR/tests/e2e/fs_tristate_io.pion")
         [ "$FSTRI_W_OUT" = "fs_tristate_io ok" ] || { echo "FAIL: fs_tristate_io wasm32 mismatch: $FSTRI_W_OUT" >&2; exit 1; }
@@ -487,7 +490,7 @@ FMT_OUT=$("$PIONC2" fmt --check --json "$ROOT_DIR/examples/text_stats" "$ROOT_DI
   "$ROOT_DIR/tests/e2e/utf8_text.pion" "$ROOT_DIR/std" \
   "$ROOT_DIR/tests/e2e/p17a_ergonomics_mt.pion" "$ROOT_DIR/examples/https_server" \
   "$ROOT_DIR/tests/e2e/dyn_trait.pion" "$ROOT_DIR/tests/e2e/p22a_systems_io.pion" \
-  "$ROOT_DIR/tests/e2e/p25a_c_varargs.pion" "$ROOT_DIR/tests/e2e/p27a_ergonomics_bug4.pion" \
+  "$ROOT_DIR/tests/e2e/p25a_c_varargs.pion" "$ROOT_DIR/tests/e2e/proc_utf8_io.pion" "$ROOT_DIR/tests/e2e/p27a_ergonomics_bug4.pion" \
   "$ROOT_DIR/examples/pion_station")
 printf 'pionc2 fmt --check --json -> %s\n' "$FMT_OUT"
 if ! printf '%s' "$FMT_OUT" | grep -q '"ok":true'; then
