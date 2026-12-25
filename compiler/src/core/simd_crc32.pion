@@ -1,7 +1,7 @@
 ///|
-/// Fills an 8-table (8 KiB .bss) slice-by-8 CRC-32 table for `%poly` (Native and Wasm32).
-fn simd_crc32_tbl8_init_ssa() -> String {
-  #|function $__pion_rtw2_crc32_tbl8_init(l %t, w %poly) {
+/// Fills a 16-table (16 KiB .bss) slice-by-16 CRC-32 table for `%poly` (Native and Wasm32).
+fn simd_crc32_tbl16_init_ssa() -> String {
+  #|function $__pion_rtw2_crc32_tbl16_init(l %t, w %poly) {
   #|@entry
   #|    jmp @t0_outer
   #|@t0_outer
@@ -30,7 +30,7 @@ fn simd_crc32_tbl8_init_ssa() -> String {
   #|    jmp @t0_outer
   #|@ext_j
   #|    %j =w phi @t0_outer 1, @ext_j_next %j1
-  #|    %jmore =w csltw %j, 8
+  #|    %jmore =w csltw %j, 16
   #|    jnz %jmore, @ext_i_init, @done
   #|@ext_i_init
   #|    %jo =l extuw %j
@@ -68,137 +68,255 @@ fn simd_crc32_tbl8_init_ssa() -> String {
 }
 
 ///|
-/// Slice-by-8 CRC-32 entry over a table that its first call fills. `ready` is
+/// True for ARM64 native targets where precomputing 16 table base pointers keeps
+/// every lookup in one `ldr w, [base, idx, lsl #2]`.
+fn simd_crc32_is_arm64(target : String) -> Bool {
+  target == "arm64_apple" ||
+  target == "arm64" ||
+  target == "arm64_win" ||
+  target == "ios_arm64" ||
+  target == "ios_sim_arm64" ||
+  target == "android_arm64"
+}
+
+///|
+/// Emits lookup and 4-way XOR reduction for one 32-bit word `src` across tables
+/// `tbl_base .. tbl_base + 3` (byte 0 uses `tbl_base + 3`, byte 3 uses `tbl_base`).
+fn simd_crc32_word_xor(
+  sb : StringBuilder,
+  pfx : String,
+  src : String,
+  tbl_base : Int,
+  multi_base : Bool,
+) -> String {
+  let b0 = "%" + pfx + "_b0"
+  let b1s = "%" + pfx + "_b1s"
+  let b1 = "%" + pfx + "_b1"
+  let b2s = "%" + pfx + "_b2s"
+  let b2 = "%" + pfx + "_b2"
+  let b3 = "%" + pfx + "_b3"
+  sb.write_string("    " + b0 + " =w and " + src + ", 255\n")
+  sb.write_string("    " + b1s + " =w shr " + src + ", 8\n")
+  sb.write_string("    " + b1 + " =w and " + b1s + ", 255\n")
+  sb.write_string("    " + b2s + " =w shr " + src + ", 16\n")
+  sb.write_string("    " + b2 + " =w and " + b2s + ", 255\n")
+  sb.write_string("    " + b3 + " =w shr " + src + ", 24\n")
+  let bs = [b0, b1, b2, b3]
+  let mut j = 0
+  while j < 4 {
+    let tidx = tbl_base + (3 - j)
+    let off = tidx * 1024
+    let o = "%" + pfx + "_o" + j.to_string()
+    let os = "%" + pfx + "_os" + j.to_string()
+    let q = "%" + pfx + "_q" + j.to_string()
+    let v = "%" + pfx + "_v" + j.to_string()
+    sb.write_string("    " + o + " =l extuw " + bs[j] + "\n")
+    sb.write_string("    " + os + " =l shl " + o + ", 2\n")
+    if multi_base {
+      sb.write_string("    " + q + " =l add %t" + tidx.to_string() + ", " + os + "\n")
+    } else if off == 0 {
+      sb.write_string("    " + q + " =l add %t, " + os + "\n")
+    } else {
+      let a = "%" + pfx + "_a" + j.to_string()
+      sb.write_string("    " + a + " =l add %t, " + os + "\n")
+      sb.write_string("    " + q + " =l add " + a + ", " + off.to_string() + "\n")
+    }
+    sb.write_string("    " + v + " =w loadw " + q + "\n")
+    j = j + 1
+  }
+  let xa = "%" + pfx + "_xa"
+  let xb = "%" + pfx + "_xb"
+  let xw = "%" + pfx + "_xw"
+  sb.write_string("    " + xa + " =w xor %" + pfx + "_v0, %" + pfx + "_v1\n")
+  sb.write_string("    " + xb + " =w xor %" + pfx + "_v2, %" + pfx + "_v3\n")
+  sb.write_string("    " + xw + " =w xor " + xa + ", " + xb + "\n")
+  xw
+}
+
+///|
+/// Shared slice-by-16 CRC-32 loop (with a single 8-byte step for 8..15-byte tails).
+/// Taking `%t` as a function parameter keeps QBE from folding `$tbl + off` into
+/// per-row `adrp`/`add` or `lea (%rip)` inside the inner loop, and shares one
+/// loop body when both IEEE CRC-32 and Castagnoli CRC-32C are linked.
+fn simd_crc32_tbl16_run_ssa(multi_base : Bool) -> String {
+  let sb = StringBuilder()
+  sb.write_string("function w $__pion_rtw2_crc32_tbl16_run(w %crc, l %cur0, w %rem0, l %t) {\n")
+  sb.write_string("@start_loop\n")
+  sb.write_string("    %init =w xor %crc, -1\n")
+  if multi_base {
+    let mut i = 1
+    while i < 16 {
+      sb.write_string("    %t" + i.to_string() + " =l add %t, " + (i * 1024).to_string() + "\n")
+      i = i + 1
+    }
+    sb.write_string("    %t0 =l copy %t\n")
+  }
+  sb.write_string("    jmp @loop16\n")
+  sb.write_string("@loop16\n")
+  sb.write_string("    %cur =l phi @start_loop %cur0, @step16 %cur16\n")
+  sb.write_string("    %rem =w phi @start_loop %rem0, @step16 %rem16\n")
+  sb.write_string("    %r =w phi @start_loop %init, @step16 %r16\n")
+  sb.write_string("    %ge16 =w csgtw %rem, 15\n")
+  sb.write_string("    jnz %ge16, @step16, @tail8\n")
+  sb.write_string("@step16\n")
+  if multi_base {
+    // Issue all four input loads up front and all 12 `%r`-independent table lookups
+    // before mixing `%r ^ w0`, maximizing MLP on ARM64 (4 base reloads on entry to
+    // the final 4-table group overlap with the preceding loads).
+    sb.write_string("    %w0 =w loadw %cur\n")
+    sb.write_string("    %p4 =l add %cur, 4\n    %w1 =w loadw %p4\n")
+    sb.write_string("    %p8 =l add %cur, 8\n    %w2 =w loadw %p8\n")
+    sb.write_string("    %p12 =l add %cur, 12\n    %w3 =w loadw %p12\n")
+    let mut w = 1
+    while w < 4 {
+      let src = "%w" + w.to_string()
+      let pfx = "m" + w.to_string()
+      let b0 = "%" + pfx + "_b0"
+      let b1s = "%" + pfx + "_b1s"
+      let b1 = "%" + pfx + "_b1"
+      let b2s = "%" + pfx + "_b2s"
+      let b2 = "%" + pfx + "_b2"
+      let b3 = "%" + pfx + "_b3"
+      sb.write_string("    " + b0 + " =w and " + src + ", 255\n")
+      sb.write_string("    " + b1s + " =w shr " + src + ", 8\n    " + b1 + " =w and " + b1s + ", 255\n")
+      sb.write_string("    " + b2s + " =w shr " + src + ", 16\n    " + b2 + " =w and " + b2s + ", 255\n")
+      sb.write_string("    " + b3 + " =w shr " + src + ", 24\n")
+      w = w + 1
+    }
+    w = 1
+    while w < 4 {
+      let pfx = "m" + w.to_string()
+      let tbl_base = (3 - w) * 4
+      let mut j = 0
+      while j < 4 {
+        let tidx = tbl_base + (3 - j)
+        let b = "%" + pfx + "_b" + j.to_string()
+        let o = "%" + pfx + "_o" + j.to_string()
+        let os = "%" + pfx + "_os" + j.to_string()
+        let q = "%" + pfx + "_q" + j.to_string()
+        let v = "%" + pfx + "_v" + j.to_string()
+        sb.write_string("    " + o + " =l extuw " + b + "\n")
+        sb.write_string("    " + os + " =l shl " + o + ", 2\n")
+        sb.write_string("    " + q + " =l add %t" + tidx.to_string() + ", " + os + "\n")
+        sb.write_string("    " + v + " =w loadw " + q + "\n")
+        j = j + 1
+      }
+      w = w + 1
+    }
+    w = 1
+    while w < 4 {
+      let pfx = "m" + w.to_string()
+      sb.write_string("    %" + pfx + "_xa =w xor %" + pfx + "_v0, %" + pfx + "_v1\n")
+      sb.write_string("    %" + pfx + "_xb =w xor %" + pfx + "_v2, %" + pfx + "_v3\n")
+      sb.write_string("    %" + pfx + "_xw =w xor %" + pfx + "_xa, %" + pfx + "_xb\n")
+      w = w + 1
+    }
+    sb.write_string("    %x23 =w xor %m2_xw, %m3_xw\n")
+    sb.write_string("    %xhi =w xor %m1_xw, %x23\n")
+    sb.write_string("    %x0 =w xor %r, %w0\n")
+    let xlo = simd_crc32_word_xor(sb, "m0", "%x0", 12, true)
+    sb.write_string("    %r16 =w xor %xhi, " + xlo + "\n")
+  } else {
+    // Reduce high words one at a time first so x86-64/rv64/Wasm32 stay spill-free
+    // with a single table base register `%t` and folded `disp(%base, %idx, 4)` loads.
+    sb.write_string("    %p12 =l add %cur, 12\n    %w3 =w loadw %p12\n")
+    let x3 = simd_crc32_word_xor(sb, "m3", "%w3", 0, false)
+    sb.write_string("    %p8 =l add %cur, 8\n    %w2 =w loadw %p8\n")
+    let x2 = simd_crc32_word_xor(sb, "m2", "%w2", 4, false)
+    sb.write_string("    %p4 =l add %cur, 4\n    %w1 =w loadw %p4\n")
+    let x1 = simd_crc32_word_xor(sb, "m1", "%w1", 8, false)
+    sb.write_string("    %x23 =w xor " + x2 + ", " + x3 + "\n")
+    sb.write_string("    %xhi =w xor " + x1 + ", %x23\n")
+    sb.write_string("    %w0 =w loadw %cur\n")
+    sb.write_string("    %x0 =w xor %r, %w0\n")
+    let x0 = simd_crc32_word_xor(sb, "m0", "%x0", 12, false)
+    sb.write_string("    %r16 =w xor %xhi, " + x0 + "\n")
+  }
+  sb.write_string("    %cur16 =l add %cur, 16\n")
+  sb.write_string("    %rem16 =w sub %rem, 16\n")
+  sb.write_string("    jmp @loop16\n")
+  sb.write_string("@tail8\n")
+  sb.write_string("    %ge8 =w csgtw %rem, 7\n")
+  sb.write_string("    jnz %ge8, @step8, @tail_init\n")
+  sb.write_string("@step8\n")
+  sb.write_string("    %sp4 =l add %cur, 4\n    %sw1 =w loadw %sp4\n")
+  let sx1 = simd_crc32_word_xor(sb, "s1", "%sw1", 0, multi_base)
+  sb.write_string("    %sw0 =w loadw %cur\n")
+  sb.write_string("    %sx0 =w xor %r, %sw0\n")
+  let sx0 = simd_crc32_word_xor(sb, "s0", "%sx0", 4, multi_base)
+  sb.write_string("    %r8 =w xor " + sx1 + ", " + sx0 + "\n")
+  sb.write_string("    %cur8 =l add %cur, 8\n")
+  sb.write_string("    %rem8 =w sub %rem, 8\n")
+  sb.write_string("    jmp @tail_init\n")
+  sb.write_string("@tail_init\n")
+  sb.write_string("    %bcur =l phi @tail8 %cur, @step8 %cur8\n")
+  sb.write_string("    %brem =w phi @tail8 %rem, @step8 %rem8\n")
+  sb.write_string("    %br =w phi @tail8 %r, @step8 %r8\n")
+  sb.write_string("    jmp @tail\n")
+  sb.write_string("@tail\n")
+  sb.write_string("    %tcur =l phi @tail_init %bcur, @tstep %tcur1\n")
+  sb.write_string("    %trem =w phi @tail_init %brem, @tstep %trem1\n")
+  sb.write_string("    %tr =w phi @tail_init %br, @tstep %tr1\n")
+  sb.write_string("    %tmore =w csgtw %trem, 0\n")
+  sb.write_string("    jnz %tmore, @tstep, @out\n")
+  sb.write_string("@tstep\n")
+  sb.write_string("    %tvb =w loadub %tcur\n")
+  sb.write_string("    %tx =w xor %tr, %tvb\n")
+  sb.write_string("    %ti =w and %tx, 255\n")
+  sb.write_string("    %ti64 =l extuw %ti\n")
+  sb.write_string("    %toff =l shl %ti64, 2\n")
+  sb.write_string("    %tp =l add %t, %toff\n")
+  sb.write_string("    %tv =w loadw %tp\n")
+  sb.write_string("    %tsr =w shr %tr, 8\n")
+  sb.write_string("    %tr1 =w xor %tsr, %tv\n")
+  sb.write_string("    %tcur1 =l add %tcur, 1\n")
+  sb.write_string("    %trem1 =w sub %trem, 1\n")
+  sb.write_string("    jmp @tail\n")
+  sb.write_string("@out\n")
+  sb.write_string("    %res =w xor %tr, -1\n")
+  sb.write_string("    ret %res\n")
+  sb.write_string("}\n\n")
+  sb.to_string()
+}
+
+///|
+/// Slice-by-16 CRC-32 entry over a table that its first call fills. `ready` is
 /// the SSA between `%t` and `@start_loop` that makes sure the table is full.
-fn simd_crc32_tbl8_ssa(entry : String, tbl : String, poly : String, ready : String) -> String {
+fn simd_crc32_tbl16_entry_ssa(entry : String, tbl : String, poly : String, ready : String) -> String {
   let raw =
-    #|function w $__ENTRY__(w %crc, l %b, w %start, w %end) {
-    #|@entry
-    #|    %p =l call $__pion_rtw2_sb_chk(l %b, w %start, w %end, w 0)
-    #|    %eq =w ceqw %start, %end
-    #|    jnz %eq, @empty, @go
-    #|@empty
-    #|    ret %crc
-    #|@go
-    #|    %t =l copy $__TBL__
-    #|__READY__
-    #|@start_loop
-    #|    %init =w xor %crc, -1
-    #|    %s64 =l extuw %start
-    #|    %cur0 =l add %p, %s64
-    #|    %rem0 =w sub %end, %start
-    #|    jmp @loop8
-    #|@loop8
-    #|    %cur =l phi @start_loop %cur0, @step8 %cur8
-    #|    %rem =w phi @start_loop %rem0, @step8 %rem8
-    #|    %r =w phi @start_loop %init, @step8 %r8
-    #|    %ge8 =w csgtw %rem, 7
-    #|    jnz %ge8, @step8, @tail
-    #|@step8
-    #|    %w0 =w loadw %cur
-    #|    %p4 =l add %cur, 4
-    #|    %w1 =w loadw %p4
-    #|    %x =w xor %r, %w0
-    #|    %b0 =w and %x, 255
-    #|    %b1s =w shr %x, 8
-    #|    %b1 =w and %b1s, 255
-    #|    %b2s =w shr %x, 16
-    #|    %b2 =w and %b2s, 255
-    #|    %b3 =w shr %x, 24
-    #|    %b4 =w and %w1, 255
-    #|    %b5s =w shr %w1, 8
-    #|    %b5 =w and %b5s, 255
-    #|    %b6s =w shr %w1, 16
-    #|    %b6 =w and %b6s, 255
-    #|    %b7 =w shr %w1, 24
-    #|    %o0 =l extuw %b0
-    #|    %o0s =l shl %o0, 2
-    #|    %a0 =l add %t, %o0s
-    #|    %q0 =l add %a0, 7168
-    #|    %v0 =w loadw %q0
-    #|    %o1 =l extuw %b1
-    #|    %o1s =l shl %o1, 2
-    #|    %a1 =l add %t, %o1s
-    #|    %q1 =l add %a1, 6144
-    #|    %v1 =w loadw %q1
-    #|    %o2 =l extuw %b2
-    #|    %o2s =l shl %o2, 2
-    #|    %a2 =l add %t, %o2s
-    #|    %q2 =l add %a2, 5120
-    #|    %v2 =w loadw %q2
-    #|    %o3 =l extuw %b3
-    #|    %o3s =l shl %o3, 2
-    #|    %a3 =l add %t, %o3s
-    #|    %q3 =l add %a3, 4096
-    #|    %v3 =w loadw %q3
-    #|    %o4 =l extuw %b4
-    #|    %o4s =l shl %o4, 2
-    #|    %a4 =l add %t, %o4s
-    #|    %q4 =l add %a4, 3072
-    #|    %v4 =w loadw %q4
-    #|    %o5 =l extuw %b5
-    #|    %o5s =l shl %o5, 2
-    #|    %a5 =l add %t, %o5s
-    #|    %q5 =l add %a5, 2048
-    #|    %v5 =w loadw %q5
-    #|    %o6 =l extuw %b6
-    #|    %o6s =l shl %o6, 2
-    #|    %a6 =l add %t, %o6s
-    #|    %q6 =l add %a6, 1024
-    #|    %v6 =w loadw %q6
-    #|    %o7 =l extuw %b7
-    #|    %o7s =l shl %o7, 2
-    #|    %q7 =l add %t, %o7s
-    #|    %v7 =w loadw %q7
-    #|    %x01 =w xor %v0, %v1
-    #|    %x23 =w xor %v2, %v3
-    #|    %x45 =w xor %v4, %v5
-    #|    %x67 =w xor %v6, %v7
-    #|    %x03 =w xor %x01, %x23
-    #|    %x47 =w xor %x45, %x67
-    #|    %r8 =w xor %x03, %x47
-    #|    %cur8 =l add %cur, 8
-    #|    %rem8 =w sub %rem, 8
-    #|    jmp @loop8
-    #|@tail
-    #|    %tcur =l phi @loop8 %cur, @tstep %tcur1
-    #|    %trem =w phi @loop8 %rem, @tstep %trem1
-    #|    %tr =w phi @loop8 %r, @tstep %tr1
-    #|    %tmore =w csgtw %trem, 0
-    #|    jnz %tmore, @tstep, @out
-    #|@tstep
-    #|    %tvb =w loadub %tcur
-    #|    %tx =w xor %tr, %tvb
-    #|    %ti =w and %tx, 255
-    #|    %ti64 =l extuw %ti
-    #|    %toff =l shl %ti64, 2
-    #|    %tp =l add %t, %toff
-    #|    %tv =w loadw %tp
-    #|    %tsr =w shr %tr, 8
-    #|    %tr1 =w xor %tsr, %tv
-    #|    %tcur1 =l add %tcur, 1
-    #|    %trem1 =w sub %trem, 1
-    #|    jmp @tail
-    #|@out
-    #|    %res =w xor %tr, -1
-    #|    ret %res
-    #|}
-    #|
-    #|
+  #|function w $__ENTRY__(w %crc, l %b, w %start, w %end) {
+  #|@entry
+  #|    %p =l call $__pion_rtw2_sb_chk(l %b, w %start, w %end, w 0)
+  #|    %eq =w ceqw %start, %end
+  #|    jnz %eq, @empty, @go
+  #|@empty
+  #|    ret %crc
+  #|@go
+  #|    %t =l copy $__TBL__
+  #|__READY__
+  #|@start_loop
+  #|    %s64 =l extuw %start
+  #|    %cur0 =l add %p, %s64
+  #|    %rem0 =w sub %end, %start
+  #|    %res =w call $__pion_rtw2_crc32_tbl16_run(w %crc, l %cur0, w %rem0, l %t)
+  #|    ret %res
+  #|}
+  #|
+  #|
   raw.replace("__READY__", ready).replace("__ENTRY__", entry).replace("__TBL__", tbl).replace("__POLY__", poly)
 }
 
 ///|
 /// Wasm32 is single-threaded: a nonzero entry 1 means the table is full.
-fn simd_crc32_tbl8_wasm_ssa(entry : String, tbl : String, poly : String) -> String {
+fn simd_crc32_tbl16_wasm_ssa(entry : String, tbl : String, poly : String) -> String {
   let ready =
-    #|    %chk_p =l add %t, 4
-    #|    %ready =w loadw %chk_p
-    #|    jnz %ready, @start_loop, @do_init
-    #|@do_init
-    #|    call $__pion_rtw2_crc32_tbl8_init(l %t, w __POLY__)
-    #|    jmp @start_loop
-  "data $" + tbl + " = align 4 { z 8192 }\n\n" + simd_crc32_tbl8_ssa(entry, tbl, poly, ready)
+  #|    %chk_p =l add %t, 4
+  #|    %ready =w loadw %chk_p
+  #|    jnz %ready, @start_loop, @do_init
+  #|@do_init
+  #|    call $__pion_rtw2_crc32_tbl16_init(l %t, w __POLY__)
+  #|    jmp @start_loop
+  "data $" + tbl + " = align 4 { z 16384 }\n\n" + simd_crc32_tbl16_entry_ssa(entry, tbl, poly, ready)
 }
 
 ///|
@@ -208,54 +326,56 @@ fn simd_crc32_tbl8_wasm_ssa(entry : String, tbl : String, poly : String) -> Stri
 /// nobody waits, and a signal handler or a forked child may do the same. The
 /// load is an acquire and the store a release; the entries are aligned words,
 /// which every target loads and stores in one piece.
-fn simd_crc32_tbl8_native_ssa(entry : String, tbl : String, poly : String) -> String {
+fn simd_crc32_tbl16_native_ssa(entry : String, tbl : String, poly : String) -> String {
   let ready =
-    #|    %full_p =l add %t, 8192
-    #|    %full =l call $pion_atomic_load(l %full_p)
-    #|    %is_full =w cnel %full, 0
-    #|    jnz %is_full, @start_loop, @do_init
-    #|@do_init
-    #|    call $__pion_rtw2_crc32_tbl8_init(l %t, w __POLY__)
-    #|    call $pion_atomic_store(l %full_p, l 1)
-    #|    jmp @start_loop
-  simd_crc32_tbl8_ssa(entry, tbl, poly, ready)
+  #|    %full_p =l add %t, 16384
+  #|    %full =l call $pion_atomic_load(l %full_p)
+  #|    %is_full =w cnel %full, 0
+  #|    jnz %is_full, @start_loop, @do_init
+  #|@do_init
+  #|    call $__pion_rtw2_crc32_tbl16_init(l %t, w __POLY__)
+  #|    call $pion_atomic_store(l %full_p, l 1)
+  #|    jmp @start_loop
+  simd_crc32_tbl16_entry_ssa(entry, tbl, poly, ready)
 }
 
 ///|
 /// The table of `sym` and its "full" word in one datum, so that the linker, which
 /// keeps one `weak` copy per program, never pairs the word of one copy with the
 /// table of another. "" for a primitive without a table.
-fn simd_crc32_tbl8_data(sym : String, weak : Bool) -> String {
+fn simd_crc32_tbl16_data(sym : String, weak : Bool) -> String {
   let tbl = if sym == "pion_simd_crc32_ieee_bytes" {
-    "__pion_rtw2_crc32_tbl8"
+    "__pion_rtw2_crc32_tbl16"
   } else if sym == "pion_simd_crc32c_bytes" {
-    "__pion_rtw2_crc32c_tbl8"
+    "__pion_rtw2_crc32c_tbl16"
   } else {
     return ""
   }
-  (if weak { "weak data $" } else { "data $" }) + tbl + " = align 8 { z 8200 }\n\n"
+  (if weak { "weak data $" } else { "data $" }) + tbl + " = align 8 { z 16392 }\n\n"
 }
 
 ///|
-/// Wasm32 single-threaded lazy-initialized 8-table (8 KiB .bss) slice-by-8 IEEE CRC-32.
+/// Wasm32 single-threaded lazy-initialized 16-table (16 KiB .bss) slice-by-16 IEEE CRC-32.
 fn simd_crc32_wasm_ssa() -> String {
-  simd_crc32_tbl8_init_ssa() +
-  simd_crc32_tbl8_wasm_ssa("pion_simd_crc32_ieee_bytes", "__pion_rtw2_crc32_tbl8", "-306674912")
+  simd_crc32_tbl16_init_ssa() +
+  simd_crc32_tbl16_run_ssa(false) +
+  simd_crc32_tbl16_wasm_ssa("pion_simd_crc32_ieee_bytes", "__pion_rtw2_crc32_tbl16", "-306674912")
 }
 
 ///|
-/// Wasm32 single-threaded lazy-initialized 8-table (8 KiB .bss) slice-by-8 Castagnoli CRC-32C.
+/// Wasm32 single-threaded lazy-initialized 16-table (16 KiB .bss) slice-by-16 Castagnoli CRC-32C.
 fn simd_crc32c_wasm_ssa() -> String {
-  simd_crc32_tbl8_init_ssa() +
-  simd_crc32_tbl8_wasm_ssa("pion_simd_crc32c_bytes", "__pion_rtw2_crc32c_tbl8", "-2097792136")
+  simd_crc32_tbl16_init_ssa() +
+  simd_crc32_tbl16_run_ssa(false) +
+  simd_crc32_tbl16_wasm_ssa("pion_simd_crc32c_bytes", "__pion_rtw2_crc32c_tbl16", "-2097792136")
 }
 
 ///|
 fn simd_crc32_ssa() -> String {
-  simd_crc32_tbl8_native_ssa("pion_simd_crc32_ieee_bytes", "__pion_rtw2_crc32_tbl8", "-306674912")
+  simd_crc32_tbl16_native_ssa("pion_simd_crc32_ieee_bytes", "__pion_rtw2_crc32_tbl16", "-306674912")
 }
 
 ///|
 fn simd_crc32c_ssa() -> String {
-  simd_crc32_tbl8_native_ssa("pion_simd_crc32c_bytes", "__pion_rtw2_crc32c_tbl8", "-2097792136")
+  simd_crc32_tbl16_native_ssa("pion_simd_crc32c_bytes", "__pion_rtw2_crc32c_tbl16", "-2097792136")
 }
