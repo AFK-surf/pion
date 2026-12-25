@@ -63,16 +63,19 @@ HOTSPOT_LIMITS = {
     "cli/native_link*.pion": 9654,
     "cli/pkg_check_drv.pion": 360,
     "cli/pkg_rec.pion": 290,
+    "cli/unit_recs.pion": 300,
     "cli/ws_dag*.pion": 8210,
     "cli/ws_load*.pion": 10950,
     "core/agg_fresh*.pion": 920,
     "core/borrow*.pion": 4750,
     "core/fn_facts*.pion": 820,
+    "core/owner_names.pion": 280,
     "core/pkg_asks.pion": 540,
     "core/pkg_check.pion": 370,
     "core/pkg_groups.pion": 660,
     "core/pkg_keys.pion": 260,
     "core/region_repeat.pion": 350,
+    "core/region*.pion": 1500,
     "core/sig_p2.pion": 9750,
     "core/sig_p3.pion": 8640,
     "core/sig*.pion": 26950,
@@ -81,6 +84,83 @@ HOTSPOT_LIMITS = {
     "core/verify*.pion": 4200,
     "core/weak*.pion": 3400,
 }
+
+# Frozen allowlist of historical non-test compiler/src/{core,cli}/*.pion files
+# already > MAX_UNGATED_NEW_FILE_LOC without an explicit LOC budget rule above
+# (or pir_*/qbe*/llbc.pion/borrow_cert_bridge.pion). Any new or newly split file
+# exceeding MAX_UNGATED_NEW_FILE_LOC must be registered in HOTSPOT_LIMITS instead.
+MAX_UNGATED_NEW_FILE_LOC = 200
+LEGACY_UNGATED_PION_FILES = frozenset({
+    "cli/cache_bench_cmd.pion",
+    "cli/cross.pion",
+    "cli/cstub_scan.pion",
+    "cli/diag_compile.pion",
+    "cli/diag_deps.pion",
+    "cli/diag_native.pion",
+    "cli/diag_wasm.pion",
+    "cli/docs.pion",
+    "cli/docs_index.pion",
+    "cli/embed_drv.pion",
+    "cli/install.pion",
+    "cli/link_line.pion",
+    "cli/main.pion",
+    "cli/prebuilt.pion",
+    "cli/provenance_drv.pion",
+    "cli/reach_drv.pion",
+    "cli/remote_cas.pion",
+    "cli/test_cmd.pion",
+    "cli/test_events.pion",
+    "cli/tools_cmd.pion",
+    "cli/unit_build.pion",
+    "cli/unlisted.pion",
+    "core/ast.pion",
+    "core/audit.pion",
+    "core/cas.pion",
+    "core/closure_analysis.pion",
+    "core/demangle.pion",
+    "core/derive.pion",
+    "core/diag.pion",
+    "core/embed.pion",
+    "core/fmt.pion",
+    "core/init_elide.pion",
+    "core/inline_rc.pion",
+    "core/inline_rc_tv.pion",
+    "core/lean.pion",
+    "core/lexer.pion",
+    "core/lint.pion",
+    "core/lint_antifootgun.pion",
+    "core/lint_mutex.pion",
+    "core/lint_purity.pion",
+    "core/manifest.pion",
+    "core/mut_global.pion",
+    "core/mutarg.pion",
+    "core/mutex_fix.pion",
+    "core/parser.pion",
+    "core/profile.pion",
+    "core/provenance.pion",
+    "core/query.pion",
+    "core/query_types.pion",
+    "core/reach.pion",
+    "core/reexport.pion",
+    "core/remote_cas_proto.pion",
+    "core/scope_escape.pion",
+    "core/simd_bytes.pion",
+    "core/simd_crc32.pion",
+    "core/simd_f32.pion",
+    "core/simd_rgba8.pion",
+    "core/simd_strip.pion",
+    "core/sort_int.pion",
+    "core/ssa_dedup.pion",
+    "core/stub_pos.pion",
+    "core/symtab.pion",
+    "core/wasm.pion",
+    "core/wasm_p2.pion",
+    "core/wasm_p3.pion",
+    "core/wasm_rt_ssa.pion",
+    "core/wasm_simd.pion",
+})
+
+MAX_TLS_MACOS_LOC = 4400          # Bounded std/tls/csrc/tls_macos.c LOC ceiling
 
 MAX_PIR_TOTAL_LOC = 22000         # P5 bounded-retirement ceiling across all non-test pir_*.pion
 MAX_BORROW_CERT_BRIDGE_LOC = 1100  # borrow_cert_bridge.pion stays a pure PIR -> `#verify` projection (no emitters)
@@ -1251,6 +1331,109 @@ def sh_func_env_leak_self_test() -> list:
     return errs
 
 
+def _is_loc_budgeted_pion(sub: str, fname: str) -> bool:
+    """Whether non-test `compiler/src/{sub}/{fname}` is covered by an existing LOC budget."""
+    if not fname.endswith(".pion") or fname.endswith("_test.pion"):
+        return False
+    if any(
+        pat.split("/")[0] == sub and fnmatchcase(fname, pat.split("/")[1])
+        for pat in HOTSPOT_LIMITS
+    ):
+        return True
+    if sub == "core":
+        if fname.startswith(("pir_", "qbe")):
+            return True
+        if fname in ("llbc.pion", "borrow_cert_bridge.pion"):
+            return True
+    return False
+
+
+def check_ungated_new_files(
+    file_locs: dict[str, int],
+    present_subs: set[str],
+    legacy: frozenset[str] = LEGACY_UNGATED_PION_FILES,
+) -> tuple[list[str], list[str]]:
+    """Reject unregistered non-test compiler/src/{core,cli}/*.pion files over MAX_UNGATED_NEW_FILE_LOC,
+    and warn on stale LEGACY_UNGATED_PION_FILES entries (deleted, shrunk, or now budgeted)."""
+    errs: list[str] = []
+    warns: list[str] = []
+    for rel, n_loc in sorted(file_locs.items()):
+        sub, fname = rel.split("/", 1)
+        if not fname.endswith(".pion") or fname.endswith("_test.pion"):
+            continue
+        if _is_loc_budgeted_pion(sub, fname) or rel in legacy:
+            continue
+        if n_loc > MAX_UNGATED_NEW_FILE_LOC:
+            errs.append(
+                f"[ungated-new-file] compiler/src/{rel} is {n_loc} non-test LOC "
+                f"(limit <= {MAX_UNGATED_NEW_FILE_LOC} for unregistered files); "
+                f"add it (or its family glob) to HOTSPOT_LIMITS in scripts/check-invariants.sh"
+            )
+    for rel in sorted(legacy):
+        sub, fname = rel.split("/", 1)
+        if _is_loc_budgeted_pion(sub, fname):
+            warns.append(
+                f"[ungated-new-file] stale LEGACY_UNGATED_PION_FILES entry compiler/src/{rel}: "
+                f"already covered by a LOC budget; remove it"
+            )
+        elif sub in present_subs:
+            if rel not in file_locs:
+                warns.append(
+                    f"[ungated-new-file] stale LEGACY_UNGATED_PION_FILES entry compiler/src/{rel}: "
+                    f"file no longer exists; remove it"
+                )
+            elif file_locs[rel] <= MAX_UNGATED_NEW_FILE_LOC:
+                warns.append(
+                    f"[ungated-new-file] stale LEGACY_UNGATED_PION_FILES entry compiler/src/{rel}: "
+                    f"now {file_locs[rel]} LOC (<= {MAX_UNGATED_NEW_FILE_LOC}); remove it"
+                )
+    return errs, warns
+
+
+def ungated_new_files_self_test() -> list[str]:
+    errs: list[str] = []
+    legacy = frozenset({
+        "core/old_big.pion",
+        "cli/old_gone.pion",
+        "core/old_shrunk.pion",
+        "core/pir_old.pion",
+        "cli/unit_recs.pion",
+    })
+    locs = {
+        "core/old_big.pion": 250,
+        "core/old_shrunk.pion": 200,
+        "core/pir_old.pion": 250,
+        "cli/unit_recs.pion": 251,
+        "core/new_ok.pion": 200,
+        "cli/new_ok.pion": 200,
+        "core/new_big.pion": 201,
+        "cli/new_big.pion": 201,
+        "core/new_big_test.pion": 500,
+        "cli/new_big_test.pion": 500,
+        "core/pir_extra.pion": 250,
+        "core/qbe_extra.pion": 250,
+        "core/llbc.pion": 500,
+        "core/borrow_cert_bridge.pion": 500,
+        "core/region_repeat.pion": 383,
+    }
+    got_errs, got_warns = check_ungated_new_files(locs, {"cli", "core"}, legacy=legacy)
+    want_errs = {"compiler/src/cli/new_big.pion", "compiler/src/core/new_big.pion"}
+    got_err_rels = {
+        e.split()[1] for e in got_errs if e.startswith("[ungated-new-file] ")
+    }
+    if len(got_errs) != 2 or got_err_rels != want_errs:
+        errs.append(f"ungated new files self-test: unexpected errors: {got_errs}")
+    want_warns = (
+        "compiler/src/cli/old_gone.pion: file no longer exists",
+        "compiler/src/cli/unit_recs.pion: already covered by a LOC budget",
+        "compiler/src/core/old_shrunk.pion: now 200 LOC",
+        "compiler/src/core/pir_old.pion: already covered by a LOC budget",
+    )
+    if len(got_warns) != len(want_warns) or any(not any(w in gw for gw in got_warns) for w in want_warns):
+        errs.append(f"ungated new files self-test: unexpected stale warnings: {got_warns}")
+    return errs
+
+
 def check_repo(repo_root: str, out_dir: str = "", warnings: list[str] | None = None, notes: list[str] | None = None) -> list[str]:
     errors: list[str] = []
     if warnings is None:
@@ -1261,6 +1444,8 @@ def check_repo(repo_root: str, out_dir: str = "", warnings: list[str] | None = N
     # 1. Pure-Pion compiler source tree: no MoonBit/Rust/LLVM files or refs.
     comp_dir = os.path.join(repo_root, "compiler", "src")
     hotspot_loc = dict.fromkeys(HOTSPOT_LIMITS, 0)
+    seen_comp_pion: dict[str, int] = {}
+    present_comp_subs = {sub for sub in ("cli", "core") if os.path.isdir(os.path.join(comp_dir, sub))}
     if os.path.isdir(comp_dir):
         for dirpath, _dirnames, filenames in os.walk(comp_dir):
             for fname in sorted(filenames):
@@ -1275,6 +1460,10 @@ def check_repo(repo_root: str, out_dir: str = "", warnings: list[str] | None = N
                     lines = f.readlines()
                 is_test_file = fname.endswith("_test.pion")
                 if not is_test_file:
+                    for sub in present_comp_subs:
+                        if dirpath == os.path.join(comp_dir, sub):
+                            seen_comp_pion[f"{sub}/{fname}"] = len(lines)
+                            break
                     for pattern in HOTSPOT_LIMITS:
                         directory, glob = pattern.split("/")
                         if dirpath == os.path.join(comp_dir, directory) and fnmatchcase(fname, glob):
@@ -1325,6 +1514,25 @@ def check_repo(repo_root: str, out_dir: str = "", warnings: list[str] | None = N
         val = hotspot_loc[pattern]
         label = f"[loc-budget] compiler/src/{pattern}"
         _check_loc_budget(label, val, limit, f"{label} is {val} non-test LOC (limit <= {limit})", errors, warnings)
+
+    ungated_errs, ungated_warns = check_ungated_new_files(seen_comp_pion, present_comp_subs)
+    errors.extend(ungated_errs)
+    warnings.extend(ungated_warns)
+
+    # 1b. Bounded std/tls/csrc/tls_macos.c LOC ceiling.
+    tls_macos_p = os.path.join(repo_root, "std", "tls", "csrc", "tls_macos.c")
+    if os.path.isfile(tls_macos_p):
+        with open(tls_macos_p, "r", encoding="utf-8", errors="replace") as f:
+            tls_macos_loc = sum(1 for _ in f)
+        label = "[loc-budget] std/tls/csrc/tls_macos.c"
+        _check_loc_budget(
+            label,
+            tls_macos_loc,
+            MAX_TLS_MACOS_LOC,
+            f"{label} is {tls_macos_loc} LOC (limit <= {MAX_TLS_MACOS_LOC})",
+            errors,
+            warnings,
+        )
 
     # 2. vendor/qbe constitution guard: no auto-vectorization / wide vector regclass / LLVM,
     # plus total vendor/qbe/**/*.{c,h}, vendor/qbe/spill.c and vendor/qbe/postopt.c LOC ceilings.
@@ -1743,9 +1951,20 @@ def run_self_test() -> int:
         os.makedirs(os.path.join(tmp, "compiler", "src", "cli"), exist_ok=True)
         for pattern, files in (
             ("cli/libsystem_stub.pion", {"cli/libsystem_stub.pion": 350}),
+            ("cli/unit_recs.pion", {"cli/unit_recs.pion": 300}),
             ("cli/ws_dag*.pion", {"cli/ws_dag.pion": 8000, "cli/ws_dag_p2.pion": 210, "cli/ws_dag_test.pion": 1}),
             ("core/agg_fresh*.pion", {"core/agg_fresh.pion": 800, "core/agg_fresh_p2.pion": 120, "core/agg_fresh_test.pion": 1}),
             ("core/fn_facts*.pion", {"core/fn_facts.pion": 700, "core/fn_facts_p2.pion": 120, "core/fn_facts_test.pion": 1}),
+            ("core/owner_names.pion", {"core/owner_names.pion": 280}),
+            ("core/region_repeat.pion", {"core/region_repeat.pion": 350}),
+            ("core/region*.pion", {
+                "core/region_builtin.pion": 146,
+                "core/region_call.pion": 797,
+                "core/region_cert_core.pion": 35,
+                "core/region_closure.pion": 294,
+                "core/region_repeat.pion": 228,
+                "core/region_repeat_test.pion": 500,
+            }),
             ("core/sig_p2.pion", {"core/sig_p2.pion": 9750}),
             ("core/sig_p3.pion", {"core/sig_p3.pion": 8640}),
             ("core/sig*.pion", {"core/sig.pion": 8000, "core/sig_p2.pion": 9500, "core/sig_p3.pion": 8400,
@@ -2098,12 +2317,62 @@ def run_self_test() -> int:
             for p in created:
                 os.remove(p)
 
-    seam_errs = index_writes_self_test() + ss_names_self_test() + cli_seams_self_test() + cas_class_self_test() + body_reads_self_test() + tmp_names_self_test() + pionc_build_self_test() + size_rows_self_test() + trap_exec_self_test() + sh_func_env_leak_self_test() + rc_stubs_self_test() + rc_stubs_x64_self_test()
+        # Case 17: std/tls/csrc/tls_macos.c LOC ceiling (4400 pass with headroom=0 warning, 4401 fail).
+        tls_dir = os.path.join(tmp, "std", "tls", "csrc")
+        os.makedirs(tls_dir, exist_ok=True)
+        tls_macos_f = os.path.join(tls_dir, "tls_macos.c")
+        with open(tls_macos_f, "w") as f:
+            f.write("\n" * MAX_TLS_MACOS_LOC)
+        warns = []
+        errs = check_repo(tmp, warnings=warns)
+        if (
+            any("[loc-budget] std/tls/csrc/tls_macos.c" in e for e in errs)
+            or not any(
+                f"[loc-budget] std/tls/csrc/tls_macos.c headroom < {LOW_HEADROOM_WARN} ({MAX_TLS_MACOS_LOC} / {MAX_TLS_MACOS_LOC}, headroom=0)" in w
+                for w in warns
+            )
+        ):
+            print(f"FAIL self-test: tls_macos.c at exact limit {MAX_TLS_MACOS_LOC} must pass with headroom=0 warning: errs={errs} warns={warns}", file=sys.stderr)
+            return 1
+        with open(tls_macos_f, "a") as f:
+            f.write("\n")
+        errs = check_repo(tmp)
+        if not any(f"[loc-budget] std/tls/csrc/tls_macos.c is {MAX_TLS_MACOS_LOC + 1} LOC (limit <= {MAX_TLS_MACOS_LOC})" in e for e in errs):
+            print(f"FAIL self-test: failed to catch tls_macos.c {MAX_TLS_MACOS_LOC + 1} LOC overflow: {errs}", file=sys.stderr)
+            return 1
+        os.remove(tls_macos_f)
+
+        # Case 18: end-to-end [ungated-new-file] guard through check_repo (<= 200 pass,
+        # 201 unregistered fail, *_test.pion > 200 exempt).
+        for sub in ("cli", "core"):
+            d = os.path.join(tmp, "compiler", "src", sub)
+            ok_f = os.path.join(d, "synth_new_ok.pion")
+            test_f = os.path.join(d, "synth_new_big_test.pion")
+            bad_f = os.path.join(d, "synth_new_big.pion")
+            with open(ok_f, "w") as f:
+                f.write("\n" * MAX_UNGATED_NEW_FILE_LOC)
+            with open(test_f, "w") as f:
+                f.write("\n" * (MAX_UNGATED_NEW_FILE_LOC + 50))
+            errs = check_repo(tmp)
+            if any("[ungated-new-file]" in e for e in errs):
+                print(f"FAIL self-test: {sub} 200-LOC new file or >200-LOC _test.pion rejected: {errs}", file=sys.stderr)
+                return 1
+            with open(bad_f, "w") as f:
+                f.write("\n" * (MAX_UNGATED_NEW_FILE_LOC + 1))
+            errs = check_repo(tmp)
+            want = f"[ungated-new-file] compiler/src/{sub}/synth_new_big.pion is {MAX_UNGATED_NEW_FILE_LOC + 1} non-test LOC"
+            if not any(want in e for e in errs):
+                print(f"FAIL self-test: failed to catch {sub}/synth_new_big.pion (201 LOC): {errs}", file=sys.stderr)
+                return 1
+            for p in (ok_f, test_f, bad_f):
+                os.remove(p)
+
+    seam_errs = index_writes_self_test() + ss_names_self_test() + cli_seams_self_test() + cas_class_self_test() + body_reads_self_test() + tmp_names_self_test() + pionc_build_self_test() + size_rows_self_test() + trap_exec_self_test() + sh_func_env_leak_self_test() + rc_stubs_self_test() + rc_stubs_x64_self_test() + ungated_new_files_self_test()
     if seam_errs:
         for e in seam_errs:
             print("FAIL self-test: " + e, file=sys.stderr)
         return 1
-    print("[PASS] check-invariants.sh --self-test (clean + 5 indexed tables + ss names: 3 violations + 13 hotspot LOC boundaries + 4 pionc size boundaries + 13 violation gates + borrow cert bridge: 13 violations, 2 accepted forms + cli seams: 14 violations, 7 accepted forms + cas class: 12 violations + body reads: 7 violations + tmp names: 5 violations + pionc build: 4 violations + size rows: 7 violations + trap exec: 5 violations + sh func env leak: 22 violations + rc stubs: 7 violations + rc stubs x64: 12 violations)")
+    print("[PASS] check-invariants.sh --self-test (clean + 5 indexed tables + ss names: 3 violations + 17 hotspot LOC boundaries + 1 tls_macos.c LOC boundary + ungated new files: 4 e2e/unit violations, 4 stale warnings + 4 pionc size boundaries + 13 violation gates + borrow cert bridge: 13 violations, 2 accepted forms + cli seams: 14 violations, 7 accepted forms + cas class: 12 violations + body reads: 7 violations + tmp names: 5 violations + pionc build: 4 violations + size rows: 7 violations + trap exec: 5 violations + sh func env leak: 22 violations + rc stubs: 7 violations + rc stubs x64: 12 violations)")
     return 0
 
 
