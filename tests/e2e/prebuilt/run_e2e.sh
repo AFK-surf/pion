@@ -103,29 +103,50 @@ sha() {
 }
 # Shell-builtin file read / directory checks (avoid MSYS2 forks on Windows).
 first_line() { _fl=""; IFS= read -r _fl < "$1" || true; printf '%s\n' "${_fl%$CR}"; }
+first_line_eq() { _fl=""; IFS= read -r _fl < "$1" || true; [ "${_fl%$CR}" = "$2" ]; }
 CR="$(printf '\r')"
-count_dir() {
+count_dir_into() {
   _cd_n=0
-  for _cd_f in "$1"/*; do
+  for _cd_f in "$2"/*; do
     [ -e "$_cd_f" ] || [ -L "$_cd_f" ] || continue
     _cd_n=$((_cd_n + 1))
   done
-  printf '%s\n' "$_cd_n"
+  eval "$1=\$_cd_n"
 }
-count_match() {
+count_match_into() {
   _cm_n=0
-  for _cm_f in "$1"/*"$2"*; do
+  for _cm_f in "$2"/*"$3"*; do
     [ -e "$_cm_f" ] || [ -L "$_cm_f" ] || continue
     _cm_n=$((_cm_n + 1))
   done
-  printf '%s\n' "$_cm_n"
+  eval "$1=\$_cm_n"
 }
+count_dir() { count_dir_into _cd_out "$1"; printf '%s\n' "$_cd_out"; }
+count_match() { count_match_into _cm_out "$1" "$2"; printf '%s\n' "$_cm_out"; }
 dir_names() {
   for _dn_f in "$1"/*; do
     [ -e "$_dn_f" ] || [ -L "$_dn_f" ] || continue
     printf '%s\n' "${_dn_f##*/}"
   done
 }
+dir_names_into() {
+  _dn_out=""
+  for _dn_f in "$2"/*; do
+    [ -e "$_dn_f" ] || [ -L "$_dn_f" ] || continue
+    _dn_out="${_dn_out:+$_dn_out
+}${_dn_f##*/}"
+  done
+  eval "$1=\$_dn_out"
+}
+sha_into() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    _sh_line="$(sha256sum "$2")"
+  else
+    _sh_line="$(shasum -a 256 "$2")"
+  fi
+  eval "$1=\${_sh_line%% *}"
+}
+file_is() { cmp -s "$1" "$2"; }
 FULL="$(sha "$TMP_DIR/full.tgz")"
 STAT="$(sha "$TMP_DIR/stat.tgz")"
 # Nothing but the one file.
@@ -221,7 +242,9 @@ out plain
 lib_toml "$(section full "$HOST" full.tgz "$FULL")"
 out section
 same_linked_image "$W/out/plain/app" "$W/out/section/app" || fail "an unselected prebuilt changed the program"
-[ "$(dir_names "$W/out/section")" = "$(dir_names "$W/out/plain")" ] || fail "an unselected prebuilt placed files"
+dir_names_into _dn_sec "$W/out/section"
+dir_names_into _dn_pln "$W/out/plain"
+[ "$_dn_sec" = "$_dn_pln" ] || fail "an unselected prebuilt placed files"
 choose none
 lib_toml "$(section default "$HOST" full.tgz "$FULL")"
 out none
@@ -259,9 +282,10 @@ mv "$W/out/ship" "$W/out/moved"
 mv "$PION_CACHE_DIR" "$PION_CACHE_DIR.away"
 [ "$("$W/out/moved/app")" = 1007 ] || fail "the program does not run from another directory without the cache"
 mv "$PION_CACHE_DIR.away" "$PION_CACHE_DIR"
-[ "$(count_match "$W/out/moved" zv)" = 1 ] || fail "placed files: $(dir_names "$W/out/moved")"
-[ "$(cat "$W/out/moved/licenses/zl/Z.txt" "$W/out/moved/licenses/zl/more/SOURCE.txt")" = "the licence
-where the source is" ] || fail "the licences are not beside the program"
+count_match_into _cm_zv "$W/out/moved" zv
+[ "$_cm_zv" = 1 ] || fail "placed files: $(dir_names "$W/out/moved")"
+first_line_eq "$W/out/moved/licenses/zl/Z.txt" "the licence" &&
+  first_line_eq "$W/out/moved/licenses/zl/more/SOURCE.txt" "where the source is" || fail "the licences are not beside the program"
 # One archive, first for its static library, then for the dynamic one.
 mkdir -p "$W/both"
 cp -R "$P/include" "$P/lib" "$P/licenses" "$W/both/"
@@ -288,12 +312,12 @@ if [ "$(uname -s)" = Darwin ]; then
 else
   printf x >> "$T/$SHIP"
 fi
-MINE="$(sha "$T/$SHIP")"
-[ "$MINE" != "$(sha "$P/lib/$SHIP")" ] || fail "the placed library was not changed"
+cp "$T/$SHIP" "$W/mine.keep"
+! file_is "$T/$SHIP" "$P/lib/$SHIP" || fail "the placed library was not changed"
 rm "$T/licenses/zl/Z.txt"
 for i in 1 2; do
   turn "a changed library, build $i"
-  [ "$(sha "$T/$SHIP")" = "$MINE" ] || fail "a changed library was replaced, build $i"
+  file_is "$T/$SHIP" "$W/mine.keep" || fail "a changed library was replaced, build $i"
 done
 [ -f "$T/licenses/zl/Z.txt" ] || fail "a missing copy was not replaced"
 # The next version replaces what the last build placed, but not that one.
@@ -301,18 +325,18 @@ cp -R "$W/both" "$W/next"
 printf next >> "$W/next/lib/$SHIP"
 echo "the next licence" > "$W/next/licenses/Z.txt"
 tar -czf "$TMP_DIR/next.tgz" -C "$W/next" include lib licenses
-NEXT_SHA="$(sha "$TMP_DIR/next.tgz")"
+sha_into NEXT_SHA "$TMP_DIR/next.tgz"
 lib_toml "$LIBS
 $(section moving "$HOST" next.tgz "$NEXT_SHA")"
 if err="$("$PIONC" build "$W/app" -o "$T/app" 2>&1)"; then fail "another library over a changed one: built"; fi
 has "$err" "another library over a changed one" 'error[E_PREBUILT_FETCH]' "$SHIP" "changed since"
-[ "$(sha "$T/$SHIP")" = "$MINE" ] || fail "a changed library was replaced by another"
+file_is "$T/$SHIP" "$W/mine.keep" || fail "a changed library was replaced by another"
 rm "$T/$SHIP"
 # The directory by another name is the same one.
 A="$T"
 [ $WIN = 1 ] || { A="$W/out/alias"; ln -s turn "$A"; }
 turn "the next version" "$A"
-[ "$(first_line "$T/licenses/zl/Z.txt")" = "the next licence" ] && [ "$(sha "$T/$SHIP")" = "$(sha "$W/next/lib/$SHIP")" ] || fail "the next version was not placed"
+first_line_eq "$T/licenses/zl/Z.txt" "the next licence" && file_is "$T/$SHIP" "$W/next/lib/$SHIP" || fail "the next version was not placed"
 # Another program there with another version: the first one keeps its own, also
 # when it was gone while the other was built, and nothing had to be copied for it.
 rm "$T/app"
@@ -324,7 +348,7 @@ other() { # <what> <needle>...: the second program with another version is an er
   _o=$1; shift
   if err="$("$PIONC" build "$W/app" -o "$T/other" 2>&1)"; then fail "$_o: built"; fi
   has "$err" "$_o" "$SHIP" "$@"
-  [ "$(sha "$T/$SHIP")" = "$(sha "$W/next/lib/$SHIP")" ] || fail "$_o: the library was replaced"
+  file_is "$T/$SHIP" "$W/next/lib/$SHIP" || fail "$_o: the library was replaced"
 }
 other "two versions for two programs in one directory" 'error[E_PREBUILT_SELECT]' "another directory"
 # Also when the same cache is written another way.
@@ -346,7 +370,7 @@ other "a record cut short" 'error[E_PREBUILT_FETCH]' "did not put there"
 # A link that fails leaves the library, which the program there still uses.
 V="$W/out/fail"
 turn "the first version" "$V"
-OLD="$(sha "$V/$SHIP")"
+cp "$V/$SHIP" "$W/old_v.keep"
 NEXT="$LIBS
 $(section moving "$HOST" next.tgz "$NEXT_SHA")"
 lib_toml "$NEXT"
@@ -357,7 +381,7 @@ libs = ["zv_nosuch"]
 prebuilt = "moving"'
 if err="$("$PIONC" build "$W/app" -o "$V/app" 2>&1)"; then fail "a link without a library: built"; fi
 has "$err" "a link without a library" zv_nosuch
-[ "$(sha "$V/$SHIP")" = "$OLD" ] && [ "$(first_line "$V/licenses/zl/Z.txt")" = "the licence" ] || fail "a failed link replaced the library"
+file_is "$V/$SHIP" "$W/old_v.keep" && first_line_eq "$V/licenses/zl/Z.txt" "the licence" || fail "a failed link replaced the library"
 # A program that no longer uses it is not in the way of another version.
 lib_toml "$LIBS
 $(section moving "$HOST" both.tgz "$BOTH")"
@@ -369,7 +393,7 @@ lib_toml ""
 choose moving
 lib_toml "$NEXT"
 turn "another version once the second program has none" "$V"
-[ "$(sha "$V/$SHIP")" = "$(sha "$W/next/lib/$SHIP")" ] || fail "another version once the second program has none: not placed"
+file_is "$V/$SHIP" "$W/next/lib/$SHIP" || fail "another version once the second program has none: not placed"
 # A record says who expects which version, not what is there. `stuck` lets no
 # file be written into the licences, so that a build fails after its link; the
 # library, which comes first, is then placed.
@@ -390,6 +414,7 @@ $(section moving "$HOST" both.tgz "$BOTH")"
     chmod 755 "$V/licenses/zl"
   }
   is() { [ "$(sha "$V/$SHIP")" = "$1" ] || fail "$2: the library is another"; } # <sha> <what>
+  OLD="$(sha "$W/old_v.keep")"
   N="$(sha "$W/next/lib/$SHIP")"
   # The same licences: only the library is in the way.
   cp "$W/both/licenses/Z.txt" "$W/next/licenses/"
@@ -469,7 +494,8 @@ mkdir -p "$W/out/js"
 echo '[{"package":"old"}]' > "$W/out/js/app-$HOST.prebuilt.json"
 json="$("$PIONC" build --json "$W/app" -o "$W/out/js/app" 2> /dev/null)" || fail "build --json: $json"
 has "$json" "build --json" '"prebuilt":[{"package":"zl","name":"full","kind":"prebuilt binary"' "\"sha256\":\"$FULL\"" "$SHIP\"," 'Z.txt"' 'SOURCE.txt"]'
-[ "$(count_dir "$W/out/js")" = 3 ] || fail "build --json left files: $(dir_names "$W/out/js")"
+count_dir_into _cd_js "$W/out/js"
+[ "$_cd_js" = 3 ] || fail "build --json left files: $(dir_names "$W/out/js")"
 
 if [ "$(uname -s)" = Darwin ]; then
   # In a bundle: code beside the program, the licences in the resources.
@@ -489,8 +515,9 @@ $(section stat "$HOST" stat.tgz "$STAT" zv-1.2/libzv.a)"
 choose stat
 "$PIONC" build "$W/app" -o "$W/out/obj/app" 2> /dev/null || fail "objects"
 [ "$("$W/out/obj/app")" = 1009 ] || fail "objects: value"
-[ "$(count_match "$W/out/obj" zv)" = 0 ] || fail "objects placed a file"
-[ "$(first_line "$W/out/obj/licenses/zl/Z.txt")" = "static licence" ] || fail "objects: the licence is not beside the program"
+count_match_into _cm_obj "$W/out/obj" zv
+[ "$_cm_obj" = 0 ] || fail "objects placed a file"
+first_line_eq "$W/out/obj/licenses/zl/Z.txt" "static licence" || fail "objects: the licence is not beside the program"
 # Another package under the same address: only `sha256` changes in the library.
 # (With a dynamic library every test runs each time, as with any other.)
 "$PIONC" test --write-reach "$W/reach" "$W/app" > "$W/log" 2>&1 || { cat "$W/log" >&2; fail "test --write-reach"; }
@@ -718,7 +745,7 @@ for p in $BY; do
 done
 refused "a library of the user" 'error[E_PREBUILT_FETCH]' "$SHIP" "did not put there"
 for p in $BY; do
-  [ "$(first_line "$W/$p/$SHIP")" = mine ] || fail "the user's own library was replaced ($p)"
+  first_line_eq "$W/$p/$SHIP" mine || fail "the user's own library was replaced ($p)"
   rm "$W/$p/$SHIP"
 done
 if [ $WIN = 0 ]; then

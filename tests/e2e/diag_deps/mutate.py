@@ -45,36 +45,53 @@ for name, regions in PLAN.items():
             open(p, "wb").write(base[:cut])
             jobs.append((name, cut, "cut", 0, p))
 
-def run(job):
-    name, off, val, width, p = job
+def run_batch(args, batch):
     out = []
-    cmds = [["diag", "deps", "--json", "--allow-system", "--max-glibc", "2.28"]]
-    if name.endswith(".exe"):
-        # PE support of `native-size` is this command's own reader.
-        cmds.append(["diag", "native-size", "--json"])
-    for cmd in cmds:
+    cmd_name = args[1]
+    inp = "\n".join(job[4] for job in batch) + "\n"
+    try:
+        r = subprocess.run([pionc] + args + ["--batch"], input=inp.encode("utf-8"), capture_output=True, timeout=60)
+    except subprocess.TimeoutExpired:
+        return [(job[:4], cmd_name, "timeout") for job in batch]
+    if r.returncode not in (0, 1):
+        return [(batch[0][:4], cmd_name, "rc=%d %r" % (r.returncode, r.stderr[-160:]))]
+    lines = r.stdout.decode("utf-8", "replace").splitlines()
+    if len(lines) != len(batch):
+        return [(batch[0][:4], cmd_name, "batch lines %d != %d (stderr=%r)" % (len(lines), len(batch), r.stderr[-160:]))]
+    any_fail = False
+    for job, line in zip(batch, lines):
         try:
-            r = subprocess.run([pionc] + cmd + [p], capture_output=True, timeout=10)
-        except subprocess.TimeoutExpired:
-            out.append((job[:4], cmd[1], "timeout"))
-            continue
-        if r.returncode not in (0, 1):
-            out.append((job[:4], cmd[1], "rc=%d %r" % (r.returncode, r.stderr[-160:])))
-            continue
-        try:
-            j = json.loads(r.stdout)
+            j = json.loads(line)
         except Exception:
-            out.append((job[:4], cmd[1], "not json: %r" % r.stdout[:160]))
+            out.append((job[:4], cmd_name, "not json: %r" % line[:160]))
             continue
-        if (r.returncode == 1) != (j.get("ok") is False):
-            out.append((job[:4], cmd[1], "rc %d with ok %r" % (r.returncode, j.get("ok"))))
-        if cmd[1] == "deps" and j.get("ok") is False and j.get("code") not in ("E_DIAG_DEPS_FORMAT", "E_DIAG_DEPS_GATE"):
-            out.append((job[:4], cmd[1], "code %r" % j.get("code")))
+        if type(j.get("ok")) is not bool:
+            out.append((job[:4], cmd_name, "ok %r" % (j.get("ok"),)))
+            continue
+        if j.get("ok") is False:
+            any_fail = True
+            if cmd_name == "deps" and j.get("code") not in ("E_DIAG_DEPS_FORMAT", "E_DIAG_DEPS_GATE"):
+                out.append((job[:4], cmd_name, "code %r" % j.get("code")))
+    if not out and (r.returncode == 1) != any_fail:
+        out.append((batch[0][:4], cmd_name, "rc %d != any_fail %r" % (r.returncode, any_fail)))
     return out
 
+
+def chunk_jobs(items, workers):
+    n = max(1, min(workers, len(items)))
+    return [items[i::n] for i in range(n)] if items else []
+
+
 t0 = time.time()
-with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 1)) as ex:
-    bad = [x for res in ex.map(run, jobs) for x in res]
+workers = min(4, os.cpu_count() or 1)
+batches = []
+for b in chunk_jobs(jobs, workers):
+    batches.append((["diag", "deps", "--json", "--allow-system", "--max-glibc", "2.28"], b))
+exe_jobs = [j for j in jobs if j[0].endswith(".exe")]
+for b in chunk_jobs(exe_jobs, workers):
+    batches.append((["diag", "native-size", "--json"], b))
+with ThreadPoolExecutor(max_workers=workers) as ex:
+    bad = [x for res in ex.map(lambda item: run_batch(*item), batches) for x in res]
 dt = time.time() - t0
 for x in bad[:15]:
     print("BAD", x)

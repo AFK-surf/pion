@@ -84,35 +84,63 @@ for s in seeds:
 DLL = re.compile(r"DLL Name: (\S+)")
 
 
-def run(ijob):
-    k, (seed, tag, edits) = ijob
-    data = bytearray(BASES[seed])
-    for off, chunk in edits:
-        data[off:off + len(chunk)] = chunk
-    p = os.path.join(work, "%d_%s__%s.exe" % (k, os.path.basename(seed), tag))
-    with open(p, "wb") as f:
-        f.write(data)
+def run_all():
+    paths = []
+    for k, (seed, tag, edits) in enumerate(jobs):
+        data = bytearray(BASES[seed])
+        for off, chunk in edits:
+            data[off:off + len(chunk)] = chunk
+        p = os.path.join(work, "%d_%s__%s.exe" % (k, os.path.basename(seed), tag))
+        with open(p, "wb") as f:
+            f.write(data)
+        paths.append(p)
     try:
-        r = subprocess.run([pionc, "diag", "deps", "--json", p], capture_output=True, timeout=10)
-        ref = subprocess.run([objdump, "-p", p], capture_output=True, timeout=10)
-    except subprocess.TimeoutExpired:
-        return [(tag, "timeout")]
-    os.unlink(p)
-    if r.returncode not in (0, 1):
-        return [(tag, "pionc rc=%d" % r.returncode)]
-    j = json.loads(r.stdout)
-    if j.get("ok") is False:
-        if tag == "orig":
-            return [(tag, "a linker-made seed was rejected: %s" % j.get("error"))]
-        return [] if j.get("code") == "E_DIAG_DEPS_FORMAT" else [(tag, "code %r" % j.get("code"))]
-    have = {n.lower() for n in j["needed"]}
-    return [(os.path.basename(seed), tag, "objdump DLL %s missing from %s" % (n, j["needed"]))
-            for n in DLL.findall(ref.stdout.decode("utf-8", "replace")) if n.lower() not in have]
+        try:
+            r = subprocess.run(
+                [pionc, "diag", "deps", "--batch", "--json"],
+                input=("\n".join(paths) + "\n").encode("utf-8"),
+                capture_output=True,
+                timeout=30,
+            )
+        except subprocess.TimeoutExpired:
+            return [("batch", "timeout")]
+        if r.returncode not in (0, 1):
+            return [("batch", "pionc rc=%d" % r.returncode)]
+        lines = r.stdout.decode("utf-8", "replace").splitlines()
+        if len(lines) != len(jobs):
+            return [("batch", "lines %d != %d" % (len(lines), len(jobs)))]
+        bad = []
+        to_diff = []
+        for (seed, tag, _), p, line in zip(jobs, paths, lines):
+            j = json.loads(line)
+            if j.get("ok") is False:
+                if tag == "orig":
+                    bad.append((tag, "a linker-made seed was rejected: %s" % j.get("error")))
+                elif j.get("code") != "E_DIAG_DEPS_FORMAT":
+                    bad.append((tag, "code %r" % j.get("code")))
+                continue
+            to_diff.append((seed, tag, p, {n.lower() for n in j["needed"]}))
+        def check_ref(item):
+            seed, tag, p, have = item
+            try:
+                ref = subprocess.run([objdump, "-p", p], capture_output=True, timeout=10)
+            except subprocess.TimeoutExpired:
+                return [(tag, "timeout")]
+            return [(os.path.basename(seed), tag, "objdump DLL %s missing from %s" % (n, sorted(have)))
+                    for n in DLL.findall(ref.stdout.decode("utf-8", "replace")) if n.lower() not in have]
+        if to_diff:
+            with ThreadPoolExecutor(max_workers=min(4, os.cpu_count() or 1)) as ex:
+                for res in ex.map(check_ref, to_diff):
+                    bad.extend(res)
+        return bad
+    finally:
+        for p in paths:
+            if os.path.exists(p):
+                os.unlink(p)
 
 
 t0 = time.time()
-with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 1)) as ex:
-    bad = [x for res in ex.map(run, enumerate(jobs)) for x in res]
+bad = run_all()
 for x in bad[:20]:
     print("BAD", x)
 print("[%s] diag deps vs objdump (PE): %d variants of %d seeds in %.1fs, %d failures" % (

@@ -118,6 +118,15 @@ r_badg = subprocess.run([pionc, "diag", "deps", "--json", "--max-glibc", "two", 
 assert '"code":"E_DIAG_DEPS_USAGE"' in r_badg.stdout, r_badg.stdout
 r_txt = subprocess.run([pionc, "diag", "deps", "--max-glibc", "2.17", E], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
 assert "error[E_DIAG_DEPS_GATE]: glibc_too_new: GLIBC_2.28" in r_txt.stderr, r_txt.stderr
+for bad_batch, want_code in (
+    (["deps", "--batch"], "E_DIAG_DEPS_USAGE"),
+    (["deps", "--batch", "--json", E], "E_DIAG_DEPS_USAGE"),
+    (["native-size", "--batch"], "E_DIAG_NATIVE_USAGE"),
+    (["native-size", "--batch", "--json", E], "E_DIAG_NATIVE_USAGE"),
+    (["native-size", "--batch", "--json", "--diff", E], "E_DIAG_NATIVE_USAGE"),
+):
+    rb = subprocess.run([pionc, "diag", *bad_batch], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    assert rb.returncode == 1 and want_code in rb.stdout, (bad_batch, rb.returncode, rb.stdout)
 print("[PASS] diag deps: ELF64 / PE32+ x64+ARM64 / Mach-O parsing and gates", flush=True)
 
 bad_deps = [

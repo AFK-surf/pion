@@ -4440,7 +4440,8 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
   It excludes section layout changes, rewriting callers, and data.
   Diff uses names (and occurrences for duplicate names), export/import names if available, or indices in stripped modules.
   An unsupported instruction encoding yields a structured error instead of a partial graph.
-- **Native size diagnosis** — `pionc diag native-size <bin> [--diff <old>] [--top <N>] [--max-bytes <N>] [--json]` inspects ELF64, Mach-O 64-bit and PE32 / PE32+ (Windows x64 / ARM64;
+- **Native size diagnosis** — `pionc diag native-size (<bin> | --batch) [--diff <old>] [--top <N>] [--max-bytes <N>] [--json]` inspects ELF64, Mach-O 64-bit and PE32 / PE32+ (Windows x64 / ARM64;
+  `--batch` requires `--json`, forbids `<bin>` and `--diff`, reads one path per line from stdin, emits one JSON object line per non-empty path, and exits `1` if any entry failed;
   `format` `"pe32"` / `"pe32+"`) native executables offline (PE, read with the same bounds-checked reader as `diag deps`, so every structural check of §6.1's PE row applies, plus: a COFF symbol table pointer and count both zero (stripped) or both set, a string table whose size field is at least 4 and lies inside the file, long names inside it, auxiliary records inside the table, and `ImageBase + RVA + size` without 64-bit overflow — any other shape is an error, never a smaller report;
   sections at `ImageBase + RVA`, executable = `IMAGE_SCN_MEM_EXECUTE` / `IMAGE_SCN_CNT_CODE`, function symbols from the COFF symbol table that MinGW links keep — storage class external / static in an executable section, auxiliary records skipped — bounded by the next symbol of their section, `symbol_bounds: "next_symbol"`;
   a PE without a COFF symbol table — any Zig / `lld` link, with or without `--strip`, since Zig's link step never keeps one — gets a sections-only report with `"analysis":"partial"` and a `reason` pointing to the Linux / macOS build of the same program or a MinGW-linked PE for per-package attribution;
@@ -4843,7 +4844,8 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
   without them a one-target build is unchanged.
   On POSIX hosts each child's stdout and stderr are captured per target (through `/bin/sh`), so `--json` stdout is exactly one JSON line and parallel targets' diagnostics never interleave: after the builds each target with output gets a `--- <spec> (exit code <n>) ---` block on stderr, and its text is the target's `"output"` field;
   on Windows hosts children inherit the streams (`"output"` is empty).
-- **`pionc diag deps <bin> [--allow <lib>[,<lib>...]]... [--allow-system] [--max-glibc X.Y[.Z]] [--max-macos X.Y[.Z]] [--static] [--json]`**: lists an executable's dynamic dependencies, parsed in pure Pion (no `readelf` / `otool` / `objdump`): ELF64 `PT_INTERP`, `DT_NEEDED` (in order, with the filtees of `DT_AUXILIARY` / `DT_FILTER`, which the loader loads too) and every `GLIBC_*` version of `.gnu.version_r` (`DT_VERNEED` chains);
+- **`pionc diag deps (<bin> | --batch) [--allow <lib>[,<lib>...]]... [--allow-system] [--max-glibc X.Y[.Z]] [--max-macos X.Y[.Z]] [--static] [--json]`**: lists an executable's dynamic dependencies, parsed in pure Pion (no `readelf` / `otool` / `objdump`): ELF64 `PT_INTERP`, `DT_NEEDED` (in order, with the filtees of `DT_AUXILIARY` / `DT_FILTER`, which the loader loads too) and every `GLIBC_*` version of `.gnu.version_r` (`DT_VERNEED` chains);
+  `--batch` requires `--json`, forbids `<bin>`, reads one path per line from stdin, emits one JSON object line per non-empty path, and exits `1` if any entry failed;
   Mach-O 64-bit `LC_LOAD_DYLIB` / `LC_LOAD_WEAK_DYLIB` / `LC_REEXPORT_DYLIB` / `LC_LAZY_LOAD_DYLIB` / `LC_LOAD_UPWARD_DYLIB`;
   PE32 / PE32+ import and delay-import DLLs (deduplicated, machine `x86_64` / `arm64`). Fat Mach-O is rejected.
   Input is untrusted.
