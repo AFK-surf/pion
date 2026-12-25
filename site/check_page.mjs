@@ -120,7 +120,7 @@ for (const [name, html] of [['/', home], ['/invar/', invar]]) {
   if (/[·—]/.test(html)) fail(`${name} has a middle dot or an em dash`);
   const body = html.slice(html.indexOf('<body>')).replace(/<script>[\s\S]*?<\/script>/g, '');
   for (const [, attrs, inner] of body.matchAll(/<(?:p|h1|h2|summary|td|th)\b([^>]*)>([^<]+)</g)) {
-    if (/[a-z]{3}/i.test(inner) && !/data-zh=/.test(attrs) && !/id="cli"/.test(attrs) && !/scope="col"/.test(attrs)) fail(`${name} says ${JSON.stringify(inner.trim())} in English alone`);
+    if (/[a-z]{3}/i.test(inner) && !/data-zh=/.test(attrs) && !/id="cli"|class="cmd"/.test(attrs) && !/scope="col"/.test(attrs)) fail(`${name} says ${JSON.stringify(inner.trim())} in English alone`);
   }
   for (const [, attrs, inner] of body.matchAll(/<(?:div|span|b)\b([^>]*)>([^<]+)</g)) {
     if (/^[^A-Z]*[A-Z]?[a-z]+ [a-z]/.test(inner) && !/data-zh=/.test(attrs)) fail(`${name} draws ${JSON.stringify(inner.trim())} in English alone`);

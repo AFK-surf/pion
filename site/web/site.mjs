@@ -3,6 +3,7 @@
 const root = document.documentElement;
 const $$ = (q, el = document) => [...el.querySelectorAll(q)];
 const still = matchMedia('(prefers-reduced-motion: reduce)');
+const narrow = matchMedia('(max-width: 760px)');
 const INOUT = 'cubic-bezier(.65, 0, .35, 1)';
 
 // ── Language ────────────────────────────────────────────────────────────────
@@ -16,13 +17,17 @@ function setLanguage(zh) {
 }
 const refreshers = [];
 let turns = 0;
+let zhNow = root.lang === 'zh-CN';
 langButton?.addEventListener('click', () => {
-  const to = root.lang !== 'zh-CN';
+  // What was asked for last, not what is shown: that comes a frame later.
+  const to = zhNow = !zhNow;
   if (!document.startViewTransition || still.matches) return setLanguage(to);
   // A second press ends the first turn early: only the last one takes the mark away.
   const me = ++turns;
   root.classList.add('plain');
-  document.startViewTransition(() => setLanguage(to)).finished.finally(() => { if (me === turns) root.classList.remove('plain'); });
+  const turn = document.startViewTransition(() => setLanguage(to));
+  turn.ready.catch(() => {});
+  turn.finished.catch(() => {}).finally(() => { if (me === turns) root.classList.remove('plain'); });
 });
 
 // ── The race: three builds on one clock, at the speed they were measured ────
@@ -61,7 +66,14 @@ if (race) {
 // ── A list and what it shows: the next one is uncovered over the last ───────
 for (const sec of $$('.work')) {
   const tabs = $$('[role=tab]', sec), stage = sec.querySelector('.stage'), cap = sec.querySelector('.cap');
-  const scenes = $$('.mock', stage);
+  const scenes = $$('.mock', stage), list = sec.querySelector('[role=tablist]');
+  stage.id = `${sec.id}-shown`;
+  stage.setAttribute('role', 'tabpanel');
+  tabs.forEach((t, i) => { t.id = `${sec.id}-tab-${i}`; t.setAttribute('aria-controls', stage.id); });
+  stage.setAttribute('aria-labelledby', tabs[0].id);
+  const lie = () => list.setAttribute('aria-orientation', narrow.matches ? 'horizontal' : 'vertical');
+  narrow.addEventListener('change', lie);
+  lie();
   let at = 0, turn = 0;
   const zh = () => root.lang === 'zh-CN';
   const words = () => {
@@ -104,6 +116,7 @@ for (const sec of $$('.work')) {
     at = i;
     tabs[i].setAttribute('aria-selected', 'true');
     tabs[i].tabIndex = 0;
+    stage.setAttribute('aria-labelledby', tabs[i].id);
     words();
     const [next, ready] = picture(i);
     await ready;
@@ -116,10 +129,12 @@ for (const sec of $$('.work')) {
     next.style.zIndex = old.length;
     if (scenes.length) { next.hidden = false; play(next, true); } else stage.append(next);
     if (!still.matches) {
-      const time = { duration: 760, easing: INOUT };
-      old.at(-1)?.animate([{ transform: 'none' }, { transform: `translateY(${down ? -7 : 7}%)` }], { ...time, fill: 'forwards' });
-      next.animate([{ transform: `translateY(${down ? 7 : -7}%)` }, { transform: 'none' }], time);
-      await next.animate([{ clipPath: down ? 'inset(93% 0 0 0)' : 'inset(0 0 93% 0)' }, { clipPath: 'inset(0 0 0 0)' }], time).finished.catch(() => {});
+      // The way the list runs: down beside it, across under it on a phone.
+      const x = narrow.matches, time = { duration: x ? 520 : 760, easing: INOUT }, by = (n) => `translate${x ? 'X' : 'Y'}(${n}%)`;
+      const from = x ? (down ? 'inset(0 0 0 100%)' : 'inset(0 100% 0 0)') : (down ? 'inset(93% 0 0 0)' : 'inset(0 0 93% 0)');
+      old.at(-1)?.animate([{ transform: 'none' }, { transform: by(down ? -7 : 7) }], { ...time, fill: 'forwards' });
+      next.animate([{ transform: by(down ? 7 : -7) }, { transform: 'none' }], time);
+      await next.animate([{ clipPath: from }, { clipPath: 'inset(0 0 0 0)' }], time).finished.catch(() => {});
       if (me !== turn) return;
     }
     old.forEach(away);
@@ -127,12 +142,29 @@ for (const sec of $$('.work')) {
   tabs.forEach((t, i) => {
     t.addEventListener('click', () => {
       if (i !== at) show(i);
-      t.scrollIntoView({ block: 'nearest', inline: 'center', behavior: still.matches ? 'auto' : 'smooth' });
+      // (the list alone: the page stays where it is)
+      list.scrollTo({ left: list.scrollLeft + t.getBoundingClientRect().left - (list.clientWidth - t.offsetWidth) / 2, behavior: still.matches ? 'auto' : 'smooth' });
     });
     if (scenes.length) t.addEventListener('pointerenter', () => load(scenes[i]), { once: true });
     else t.addEventListener('pointerenter', () => { new Image().src = sec.dataset.assets + t.dataset.shot; }, { once: true });
   });
-  sec.querySelector('[role=tablist]').addEventListener('keydown', (e) => {
+  // On a phone the next one is a swipe away, but where the swipe scrolls code that is wider than the screen.
+  let from = null;
+  stage.addEventListener('touchstart', (e) => {
+    // (a finger on a word is on its text, not on an element, in Safari)
+    const el = e.target instanceof Element ? e.target : e.target.parentElement;
+    const pre = el?.closest('pre'), one = e.touches.length === 1;
+    from = one && narrow.matches && !(pre && pre.scrollWidth > pre.clientWidth) ? e.touches[0] : null;
+  }, { passive: true });
+  stage.addEventListener('touchend', (e) => {
+    const to = from && [...e.changedTouches].find((t) => t.identifier === from.identifier);
+    if (!to) return;
+    const dx = to.clientX - from.clientX, dy = to.clientY - from.clientY;
+    from = null;
+    if (Math.abs(dx) > 48 && Math.abs(dx) > 1.5 * Math.abs(dy)) tabs[at + (dx < 0 ? 1 : -1)]?.click();
+  });
+  stage.addEventListener('touchcancel', () => { from = null; });
+  list.addEventListener('keydown', (e) => {
     const by = { ArrowDown: 1, ArrowRight: 1, ArrowUp: -1, ArrowLeft: -1 }[e.key];
     const to = e.key === 'Home' ? 0 : e.key === 'End' ? tabs.length - 1 : by ? (at + by + tabs.length) % tabs.length : -1;
     if (to < 0) return;
