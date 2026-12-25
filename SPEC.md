@@ -164,7 +164,7 @@ This spec is the **single source of truth** shared by `runtime/`, `vendor/qbe/`,
    - Package-level separate compilation via `.pionsig` compact interface files: editing a function body without changing its `pub` signature yields 100% cache hit on downstream packages.
    - **Global Content-Addressed Cache** (`$PION_CACHE_DIR`, default `~/.cache/pion/cas`), LRU-evicted (`$PION_CACHE_MAX_MB`,
      default 2048). **NEVER writes a `target/` or `_build/` directory inside the source tree.** Every CAS bucket (`sig/`, `usig/`, `ssa/`, `obj/`, `rt/`, `bin/`, `testbin/`, `testmeta/`, `testres/`, `reachfp/`,
-     `benchbin/`, `lean/`) is tracked in `index.tsv` (using prefixes `nativebin:`, `wasmbin:`, `testbin:`, `testmeta:`, `testres:`, `reachfp:`, `benchbin:`, `usig:`, `fsum:`, `lean:`,
+     `benchbin/`, `lean/`) is tracked in `index.tsv` (using prefixes `nativebin:`, `wasmbin:`, `testbin:`, `testmeta:`, `testres:`, `reachfp:`, `benchbin:`, `usig:`, `fsum:`, `pack:`, `lean:`,
      or bare hash keys) and cleaned by `pionc cache clear`/`clean`.
      When total indexed bytes stay within `$PION_CACHE_MAX_MB` (`total <= max_bytes`), eviction is a no-op (zero entries removed).
      When `total > max_bytes`, unprotected entries are evicted in global LRU order down to the 80% watermark, breaking same-timestamp ties by evicting final-linked executables (`nativebin:`, `wasmbin:`, `testbin:`, `benchbin:`) before reusable `sig/`/`obj/`/`testmeta:`/`testres:`/`reachfp:` artifacts (always respecting active pins and returned `keep_keys`, and recomputing remaining disk bytes + reporting `failed_evictions` if any file fails to unlink).
@@ -172,7 +172,7 @@ This spec is the **single source of truth** shared by `runtime/`, `vendor/qbe/`,
      a snapshot-based self-healing orphan sweeper (`drv_cas_sweep_orphans`) treats the bucket directories as the truth and `index.tsv` as their cache.
      Every finished artifact is published under a temporary name and renamed into place, so a regular file that no row owns (ownership is per file, through the rows' file lists `cas_key_files`,
      the same live set the sweeper keeps, looked up through the few keys that can own a name, `cas_file_owner_keys`) and whose name a key owns (`cas_adoptable_key`, checked against that key's file list: `<key>.o`/`.objs`/`.cmeta`/… in `obj/`, `testbin:<name>`,
-     `testmeta:<name>.tsv`, `testres:<64 hex>`, `reachfp:<64 hex>`, `nativebin:`/`wasmbin:` in `bin/`, `usig:`/`fsum:` in `usig/`, …) non-empty or empty in a format that may be (`cas_artifact_may_be_empty`: `sig/*.pionsig`/`*.pionstub`
+     `testmeta:<name>.tsv`, `testres:<64 hex>`, `reachfp:<64 hex>`, `nativebin:`/`wasmbin:` in `bin/`, `usig:`/`fsum:` in `usig/`, `pack:` in `ssa/`, …) non-empty or empty in a format that may be (`cas_artifact_may_be_empty`: `sig/*.pionsig`/`*.pionstub`
      and `*.syms`) — published by a run killed before it wrote the index, or restored by CI `actions/cache` without its row and with an old mtime — is adopted into `index.tsv` at any age with its on-disk size and clamped `mtime`,
      and afterwards leaves the CAS only through LRU eviction;
      adoption and deletion are one decision per file under `index.tsv.lock`, so no adoptable file is ever unlinked first.
@@ -4665,7 +4665,12 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
     First, its key is the same: the compiler, the options, the interfaces of the packages below, every declaration of the package (defaults included, bodies not) and the unit's own input, which is the sources of a group, the initializers of all constants and which of their tables any body writes for the package unit, and the lines of the requested instances for the others (for the last unit also the names of all of them).
     Second, every question the unit asked then has the same answer now.
     An answer stands while the files it read and, if it read a constant, all initializers and the tables written are the same, and is worked out again otherwise.
-    A build with `--emit-syms` or a profile generates every unit.
+    A group that has to be generated and whose functions span at least 8,000 source lines is generated in slices: runs of consecutive declarations of 1,600 to 4,400 lines, cut after a function whose name says so (the last may be shorter, and one longer function is a slice of its own).
+    A slice asks about every function outside it, also about one of its own file, and requests instances like a group does.
+    The SSA of the slices becomes one text, in which a definition that several of them contain stands once: such a definition has the same text in each, so the unit's objects depend on its sources and on where it is cut only.
+    A helper that compares two values is therefore named after its own text (`$pion_eq_like_<24 hex of its SHA-256>`) unless its type contains itself, the numbering inside a shared helper starts over, and a loop that calls a function which its slice does not export expands no reference counting in it.
+    The next build takes a slice from the unit's pack (`ssa/<key>.<unit>.pack` below) when its text, the declarations of the package and the answers to its questions are the same, and generates the others.
+    A build with `--emit-syms` or a profile generates every unit, and none in slices.
     Such a build also goes on from the check of an earlier one with the same `D` line, choosing the record with the fewest changed files.
     It checks the bodies of the changed files, of files with a thread boundary or a compile-time file builtin, and all generic bodies and initializers;
     of the other files it takes the kept rows, and checks a function of theirs when an answer or a generated unit reads its body.
@@ -4673,6 +4678,12 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
     Under canonical verification and `--profile=rc`, every unit emits its own instances.
   - `ssa/<sha256>.ssa` (persisted for Wasm32 targets and when `--emit-ssa` / `--emit-asm` or `PION_KEEP_NATIVE_SSA=1` is active;
     Native builds otherwise stage temporary `.ssa` files in kernel-locked per-process directories under `ssa_tmp/` and delete them immediately after `.o` emission, with stale directories from crashed processes reaped automatically on subsequent runs)
+  - `ssa/<key>.<unit>.pack` (indexed as `pack:<key>.<unit>` when the build that wrote it ends;
+    `<key>` is that of the package's `usig/<key>.rec`): the slices of one unit of a package generated in groups, as the last build that generated the unit left them.
+    The file holds the unit's SSA, the definitions left out of it because an earlier slice has them, and a table that starts with `pack v1\n`: the `K` line all units' keys share, the `C`, `F` and `Q` lines of the `.asks` record, and for each slice one `S<hashes of its text>\t<lines where it stands, or - when none reached the output>\t<1 with extension SIMD, else 0>\t<offsets of its SSA in the file>\t<numbers of its questions>` line followed by one `R` line for each instance it calls without defining it.
+    The last line is `E<offset of the table, 10 columns><bytes of the unit's SSA, 10 columns><SHA-256 of that SSA><SHA-256 of the rest before this line>`.
+    A pack with a wrong byte, of another length or of other declarations is ignored as a whole: every slice of the unit is generated and the pack written again.
+    Packages of at most 16 files, and units below the size above, have none.
   - `prebuilt/<sha256>/` (the unpacked archive with that SHA-256), `prebuilt/<sha256>.used` (its time is the last use) and `prebuilt/<sha256>.lock` (held while downloading); not indexed.
     A directory without its `.used` is not whole and is downloaded again.
     `cache prune`, and a build or `fetch` that has just downloaded one, keep these packages within a budget of their own, equal to the CAS budget, removing the least recently used first and never one pinned by a running process;

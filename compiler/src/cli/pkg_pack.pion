@@ -1,0 +1,351 @@
+///| The slices of a large unit of a grouped package (`core/pkg_slices.pion`), kept
+///| for the next build in `ssa/<unit_recs_key>.<unit>.pack` (index key
+///| `pack:<unit_recs_key>.<unit>`): the finished SSA of the unit, then what each
+///| slice was made from, asked and requested, and where its SSA stands.
+
+///|
+let PKG_PACK_MAGIC : String = "pack v1\n"
+
+///|
+/// `E`, where the table starts and how much of the file is the unit's SSA, in 10
+/// columns each, the SHA-256 of that SSA and of the rest before this line.
+let PKG_PACK_END : Int = 150
+
+///|
+/// One slice: of this build, or as an earlier one left it.
+struct PkgSliceOut {
+  key : String
+  /// Where its text stood, or "-" when no line reached the output.
+  lines : String
+  simd : Bool
+  asks : Array[String]
+  sent : Array[String]
+  /// The SSA is `text[runs[0], runs[1])`, `text[runs[2], runs[3])` and so on.
+  text : String
+  runs : Array[Int]
+}
+
+///|
+/// The slices of an earlier build by key, each with the numbers of its questions.
+struct PkgPack {
+  slices : Map[String, (PkgSliceOut, Array[Int])]
+  asks : PkgOldAsks
+}
+
+///|
+fn pkg_pack_file(cache : String, key : String, unit : Int) -> String {
+  cache + "/ssa/" + key + "." + unit.to_string() + ".pack"
+}
+
+///|
+/// Numbers separated by blanks, or None when one is not a number below `limit`.
+fn pkg_pack_numbers(text : String, limit : Int) -> Option[Array[Int]] {
+  let out : Array[Int] = []
+  for n in text.split(" ") {
+    if n == "" { continue }
+    let v = n.to_int().unwrap_or(-1)
+    if v < 0 || v >= limit { return None }
+    out.push(v)
+  }
+  Some(out)
+}
+
+///|
+/// The table and the SSA of a pack, None unless every byte is as it was written.
+fn pkg_pack_open(text : String) -> Option[(String, Int)] {
+  let end = text.length() - PKG_PACK_END
+  if end < 0 || slice_str(text, end, end + 1) != "E" { return None }
+  let body = slice_str(text, end + 1, end + 11).trim().to_int().unwrap_or(-1)
+  let ssa = slice_str(text, end + 11, end + 21).trim().to_int().unwrap_or(-1)
+  if ssa < 0 || ssa > body || body >= end { return None }
+  let sums = drv_sha256_str(slice_str(text, 0, ssa)) + drv_sha256_str(slice_str(text, ssa, end)) + "\n"
+  if slice_str(text, end + 21, text.length()) != sums { return None }
+  let table = slice_str(text, body, end)
+  if drv_starts_with(table, PKG_PACK_MAGIC) { Some((table, body)) } else { None }
+}
+
+///|
+/// The pack at `path`. One that is not there, is damaged or is of other
+/// declarations has no slices, and every slice is made again.
+fn pkg_pack_read(world : World, path : String, u : PkgUnits) -> PkgPack {
+  let none = PkgPack::{ slices: Map::new(), asks: qbe_pkg_old_asks([], [], false) }
+  let text = match fs_read_if_exists(world, path) { Ok(Some(t)) => t; _ => return none }
+  match pkg_pack_parse(text, u) { Some(p) => p; None => none }
+}
+
+///|
+fn pkg_pack_parse(text : String, u : PkgUnits) -> Option[PkgPack] {
+  let (table, body) = pkg_pack_open(text)?
+  let files : Array[Bool] = []
+  let mut consts = false
+  let mut keyed = false
+  let asks : Array[String] = []
+  let slices : Map[String, (PkgSliceOut, Array[Int])] = Map::new()
+  let mut sent : Array[String] = []
+  for line in table.split("\n") {
+    if line == "" { continue }
+    let rest = slice_str(line, 1, line.length())
+    match slice_str(line, 0, 1) {
+      "K" => { if rest != u.keys.all { return None }; keyed = true }
+      "C" => consts = rest == u.keys.consts
+      "F" => {
+        let i = files.length()
+        if i >= u.names.length() || !rest.ends_with(" " + u.names[i]) { return None }
+        files.push(rest == u.keys.sources[i] + " " + u.names[i])
+      }
+      "Q" => asks.push(rest)
+      "S" => {
+        let p = rest.split("\t")
+        if p.length() != 5 { return None }
+        let runs = pkg_pack_numbers(p[3], body + 1)?
+        if runs.length() % 2 != 0 { return None }
+        for i in 0..<runs.length() / 2 { if runs[2 * i] > runs[2 * i + 1] { return None } }
+        sent = []
+        slices.set(p[0], (PkgSliceOut::{ key: p[0], lines: p[1], simd: p[2] == "1", asks: [], sent, text, runs }, pkg_pack_numbers(p[4], asks.length())?))
+      }
+      "R" => sent.push(rest)
+      _ => ()
+    }
+  }
+  if !keyed || files.length() != u.names.length() { return None }
+  Some(PkgPack::{ slices, asks: qbe_pkg_old_asks(asks, files, consts) })
+}
+
+///|
+/// Each question of the slices once, and by slice their numbers.
+fn pkg_slices_intern(slices : Array[PkgSliceOut]) -> (Array[String], Array[Array[Int]]) {
+  let ids : Map[String, Int] = Map::new()
+  let lines : Array[String] = []
+  let of : Array[Array[Int]] = []
+  for s in slices {
+    let mine : Array[Int] = []
+    for line in s.asks {
+      match ids.get(line) {
+        Some(id) => mine.push(id)
+        None => {
+          mine.push(lines.length())
+          ids.set(line, lines.length())
+          lines.push(line)
+        }
+      }
+    }
+    of.push(mine)
+  }
+  (lines, of)
+}
+
+///|
+fn pkg_pack_column(n : Int) -> String {
+  let s = n.to_string()
+  slice_str("          ", 0, 10 - s.length()) + s
+}
+
+///|
+fn pkg_pack_write(world : World, path : String, u : PkgUnits, slices : Array[PkgSliceOut], lines : Array[String], ids : Array[Array[Int]], ssa : PkgSlicesText) -> Unit {
+  let sb = StringBuilder::with_capacity(65536)
+  sb.write_string(ssa.extra)
+  let body = ssa.text.length() + ssa.extra.length()
+  sb.write_string(PKG_PACK_MAGIC)
+  sb.write_string("K" + u.keys.all + "\nC" + u.keys.consts + "\n")
+  for i, hash in u.keys.sources { sb.write_string("F" + hash + " " + u.names[i] + "\n") }
+  for line in lines {
+    sb.write_string("Q")
+    sb.write_string(line)
+    sb.write_char('\n')
+  }
+  for k, s in slices {
+    sb.write_string("S" + s.key + "\t" + s.lines + (if s.simd { "\t1\t" } else { "\t0\t" }))
+    for r in ssa.runs[k] {
+      sb.write_char(' ')
+      // Below zero: in `extra`.
+      sb.write_string((if r < 0 { ssa.text.length() - r - 1 } else { r }).to_string())
+    }
+    sb.write_char('\t')
+    for id in ids[k] {
+      sb.write_char(' ')
+      sb.write_string(id.to_string())
+    }
+    sb.write_char('\n')
+    for line in s.sent { sb.write_string("R" + line + "\n") }
+  }
+  let rest = sb.to_string()
+  let end = "E" + pkg_pack_column(body) + pkg_pack_column(ssa.text.length()) + drv_sha256_str(ssa.text) + drv_sha256_str(rest) + "\n"
+  let tmp = drv_tmp_path(path, drv_tmp_tag(world, path + "|" + unsafe { c_cli_next_seq() }.to_string()))
+  if fs_write(world, tmp, ssa.text) is Ok(_) && fs_append(world, tmp, rest + end) is Ok(_) {
+    let _ = drv_publish_tmp(world, tmp, path, false)
+  } else {
+    let _ = fs_remove(world, tmp)
+  }
+}
+
+///|
+/// The merged SSA, the definitions left out of it, and where each slice's own
+/// SSA stands in the two: an offset `r` in `extra` is written `-1 - r`.
+struct PkgSlicesText {
+  text : String
+  extra : String
+  runs : Array[Array[Int]]
+}
+
+///|
+/// The slices' SSA as one text: of what several define, the first. A definition
+/// has the same text in every slice; `clash` gets those that do not.
+fn pkg_slices_merge(slices : Array[PkgSliceOut], clash~ : Option[Array[String]] = None) -> PkgSlicesText {
+  let mut size = 0
+  for s in slices {
+    let mut i = 0
+    while i < s.runs.length() {
+      size = size + s.runs[i + 1] - s.runs[i]
+      i = i + 2
+    }
+  }
+  let extra = StringBuilder()
+  let all_runs : Array[Array[Int]] = []
+  let mut out = 0
+  let mut left = 0
+  let sb = StringBuilder::with_capacity(size)
+  let seen : Map[String, String] = Map::new()
+  for s in slices {
+    let t = s.text
+    let mine : Array[Int] = []
+    all_runs.push(mine)
+    let mut ri = 0
+    while ri < s.runs.length() {
+    let n = s.runs[ri + 1]
+    let mut pos = s.runs[ri]
+    ri = ri + 2
+    // Kept so far and not yet written: `[from, pos)`.
+    let mut from = pos
+    while pos < n {
+      let nl = t.view(pos, n).index_of_byte(b'\n')
+      let le = if nl < 0 { n } else { pos + nl }
+      let mut end = if le < n { le + 1 } else { n }
+      let mut keep = false
+      if le > pos {
+        let c0 = t.code_unit_at(pos)
+        let mut name = ""
+        if c0 == 35 || c0 == 116 {
+          name = slice_str(t, pos, le)
+        } else {
+          let mut d = pos
+          while d < le && t.code_unit_at(d) != 36 { d = d + 1 }
+          let mut e = d + 1
+          while e < le && drv_ssa_is_ident_char(t.code_unit_at(e)) { e = e + 1 }
+          // A line that defines no symbol counts as a whole.
+          name = if d < le { slice_str(t, d, e) } else { slice_str(t, pos, le) }
+          if t.code_unit_at(le - 1) == 123 {
+            let mut p = end
+            while p < n {
+              let off = t.view(p, n).index_of_byte(b'}')
+              if off < 0 { p = n; break }
+              let cp = p + off
+              if t.code_unit_at(cp - 1) == 10 && (cp + 1 == n || t.code_unit_at(cp + 1) == 10) {
+                p = if cp + 1 < n { cp + 2 } else { n }
+                break
+              }
+              p = cp + 1
+            }
+            end = p
+          }
+        }
+        if !seen.contains(name) {
+          seen.set(name, if clash is Some(_) { slice_str(t, pos, end) } else { "" })
+          keep = true
+        } else if clash is Some(c) && seen.get(name).unwrap_or("") != slice_str(t, pos, end) {
+          c.push(seen.get(name).unwrap_or("") + "---\n" + slice_str(t, pos, end))
+        }
+      }
+      if !keep {
+        if pos > from {
+          sb.write_substring(t, from, pos)
+          mine.push(out)
+          out = out + pos - from
+          mine.push(out)
+        }
+        from = end
+        if le > pos {
+          extra.write_substring(t, pos, end)
+          mine.push(-1 - left)
+          left = left + end - pos
+          mine.push(-1 - left)
+        }
+      }
+      pos = end
+    }
+    if pos > from {
+      sb.write_substring(t, from, pos)
+      mine.push(out)
+      out = out + pos - from
+      mine.push(out)
+    }
+    }
+  }
+  PkgSlicesText::{ text: sb.to_string(), extra: extra.to_string(), runs: all_runs }
+}
+
+///|
+/// The finished SSA of `unit` made slice by slice, or None for a unit that is not
+/// cut: `make` generates one, `finish` is what every SSA goes through after that.
+/// A slice whose text, declarations and answers are as in the unit's pack is taken
+/// from there.
+fn pkg_emit_sliced(
+  world : World, u : PkgUnits, unit : Int, cache : String, sources : Array[String],
+  make : (PkgSlice) -> Result[QbeEmitResult, String], finish : (String) -> String, sizes~ : PkgSliceSizes = pkg_slice_sizes(),
+) -> Result[Option[QbeEmitResult], String] {
+  let gs = u.groups
+  let slices = if sources.length() == u.names.length() { qbe_pkg_slices(gs, unit, sizes=sizes) } else { [] }
+  if slices.length() == 0 { return Ok(None) }
+  let inputs = qbe_pkg_slice_inputs(gs, slices, sources)
+  let path = pkg_pack_file(cache, u.recs_key, unit)
+  let old = if u.old.length() > 0 { pkg_pack_read(world, path, u) } else { PkgPack::{ slices: Map::new(), asks: qbe_pkg_old_asks([], [], false) } }
+  let parts : Array[PkgSliceOut] = []
+  let mut made = 0
+  for k, slice in slices {
+    let (key, lines) = inputs[k]
+    if old.slices.get(key) is Some((o, ids)) && (o.lines == "-" || o.lines == lines) && qbe_pkg_same_answers(gs, old.asks, ids) is Some(asks) {
+      parts.push(PkgSliceOut::{ ..o, asks })
+      continue
+    }
+    made = made + 1
+    let res = make(slice)?
+    let ssa = finish(res.ssa)
+    parts.push(PkgSliceOut::{
+      key, lines: if slice.reads_lines[0] { lines } else { "-" }, simd: res.used_ext_simd, asks: qbe_pkg_asked(gs, unit), sent: res.mono_requests, text: ssa, runs: [0, ssa.length()],
+    })
+  }
+  let sent : Array[String] = []
+  let known : Map[String, Bool] = Map::new()
+  let mut simd = false
+  for p in parts {
+    if p.simd { simd = true }
+    for line in p.sent {
+      if !known.contains(line) {
+        known.set(line, true)
+        sent.push(line)
+      }
+    }
+  }
+  let (lines, ids) = pkg_slices_intern(parts)
+  qbe_pkg_slices_asked(gs, unit, lines)
+  let ssa = pkg_slices_merge(parts)
+  if u.recs_key != "" { pkg_pack_write(world, path, u, parts, lines, ids, ssa) }
+  if drv_env_str(world, "PION_CAS_TRACE") == "1" {
+    io_eprintln(world, "[cas] slices=" + gs.judge.pkg.name + "." + unit.to_string() + " made=" + made.to_string() + "/" + slices.length().to_string())
+  }
+  Ok(Some(QbeEmitResult::{ error_json: "", ssa: ssa.text, has_main: false, emitted_monos: [], mono_requests: sent, syms_sidecar: "", used_ext_simd: simd }))
+}
+
+///|
+/// Notes the packs of the package's units, so that they are evicted like its record.
+fn pkg_packs_note(
+  world : World, cache : String, pin : DrvCasPinSession, key : String, units : Int, new_keys : Array[String], new_sizes : Array[Int64],
+) -> Unit {
+  for unit in 0..<units {
+    if drv_is_regular_file(pkg_pack_file(cache, key, unit)) {
+      let ek = "pack:" + key + "." + unit.to_string()
+      drv_cas_pin_add(pin, ek)
+      new_keys.push(ek)
+      new_sizes.push(drv_cas_key_disk_bytes(world, cache, ek))
+    }
+  }
+}

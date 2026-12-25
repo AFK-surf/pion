@@ -7480,6 +7480,7 @@ fn irc_process_ssa_metrics(
   do_inline : Bool,
   disable_mask : Int,
   metrics : Array[Int64],
+  slice~ : Bool = false,
 ) -> String {
   let track_metrics = metrics.length() >= 2
   if (do_inline && !irc_release_has_rc(ssa)) ||
@@ -7696,7 +7697,7 @@ fn irc_process_ssa_metrics(
   // Release (`do_inline == true`): pass 1 cleans all RC-bearing functions,
   // builds CFGs + compact hot-loop sets and collects intra-module call graph
   // + loop-call seeds; pass 2 emits the module with selective RC expansion.
-  let st = irc_release_pass1(ssa, 0, n, disable_mask, metrics, 0)
+  let st = irc_release_pass1(ssa, 0, n, disable_mask, metrics, 0, slice=slice)
   let hot = irc_hot_callee_plan(st.eff_names, st.eff_vals, st.loop_callees, st.edge_callers, st.edge_callees)
   raw_start = irc_emit_mod_fns(ssa, st.mod_fns, irc_name_set(hot.hot), irc_name_set(hot.flat), 6, raw_start, out)
 
@@ -7810,6 +7811,10 @@ pub struct IrcRangeState {
 /// `cut_stride` bytes apart, the line starts where the lexer is neutral:
 /// pass 1 restarted at such a line computes exactly what one pass over the
 /// whole SSA computes for the rest.
+///
+/// `slice`: the SSA is a slice of a unit (`pkg_slices.pion`), and a function it does not
+/// export may stand in other slices too, with the same text. So no loop call reaches it in
+/// the plan: a slice that calls it in a loop must not expand it where another does not.
 fn irc_release_pass1(
   ssa : String,
   lo : Int,
@@ -7817,6 +7822,7 @@ fn irc_release_pass1(
   disable_mask : Int,
   metrics : Array[Int64],
   cut_stride : Int,
+  slice~ : Bool = false,
 ) -> IrcRangeState {
   let track_metrics = metrics.length() >= 2
   let n = ssa.length()
@@ -8006,6 +8012,7 @@ fn irc_release_pass1(
       let body_lines = body_ends.length()
       let fn_hdr = irc_slice(ssa, line_start, line_end)
       let fn_name = irc_extract_fn_name(fn_hdr)
+      let planned = fn_name.length() > 0 && (!slice || fn_hdr.starts_with("export "))
       if !has_rc {
         let count = if body_has_hash { -1 } else { irc_forward_inst_count(ssa, body_start, body_ends) }
         if count >= 0 &&
@@ -8020,7 +8027,7 @@ fn irc_release_pass1(
           if track_metrics {
             metrics[1] = metrics[1] + body_lines.to_int64()
           }
-          if fn_name.length() > 0 {
+          if planned {
             st.eff_names.push(fn_name)
             st.eff_vals.push(count)
           }
@@ -8048,7 +8055,7 @@ fn irc_release_pass1(
           st.edge_callers,
           st.edge_callees,
         )
-        if fn_name.length() > 0 {
+        if planned {
           st.eff_names.push(fn_name)
           st.eff_vals.push(eff_insts)
         }
@@ -8090,7 +8097,7 @@ fn irc_release_pass1(
         st.edge_callers,
         st.edge_callees,
       )
-      if fn_name.length() > 0 {
+      if planned {
         st.eff_names.push(fn_name)
         st.eff_vals.push(eff_insts)
       }
@@ -8431,18 +8438,19 @@ pub fn inline_pion_native_rc_ssa_opts(ssa : String, disable_mask : Int) -> Strin
 ///|
 /// Same as `inline_pion_native_rc_ssa_opts`, recording deterministic work counters
 /// into `metrics[0]` (dedup fn scans) and `metrics[1]` (inline_rc lines processed)
-/// when `metrics.length() >= 2`.
+/// when `metrics.length() >= 2`. `slice`: see `irc_release_pass1`.
 pub fn inline_pion_native_rc_ssa_opts_metrics(
   ssa : String,
   disable_mask : Int,
   metrics : Array[Int64],
+  slice~ : Bool = false,
 ) -> String {
   let base = if (disable_mask & 64) == 0 {
     dedup_pion_native_ssa_metrics(ssa, metrics)
   } else {
     ssa
   }
-  irc_process_ssa_metrics(base, true, disable_mask, metrics)
+  irc_process_ssa_metrics(base, true, disable_mask, metrics, slice=slice)
 }
 
 ///|

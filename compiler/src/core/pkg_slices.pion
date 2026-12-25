@@ -1,0 +1,298 @@
+///| Generates a large unit of a grouped package (`pkg_groups.pion`) slice by slice.
+///|
+///| A slice is a run of declarations with a generator of its own. Every function
+///| outside it is a question to the judge, also one of the same file, so a later
+///| build makes only the slices that an edit reaches (`cli/pkg_pack.pion`).
+
+///|
+/// Declarations `[lo, hi)` of file `file`.
+pub struct PkgSliceSeg {
+  file : Int
+  lo : Int
+  hi : Int
+}
+
+///|
+pub struct PkgSlice {
+  segs : Array[PkgSliceSeg]
+  /// One cell: a source line of the slice's files reached the output.
+  reads_lines : Array[Bool]
+}
+
+///|
+/// Emission weights: a slice closes after a declaration whose name says so once it
+/// has `min`, and before one that would take it over `max`. A unit below `unit` is
+/// not cut: it is cheap to make again, and a pack costs space.
+pub struct PkgSliceSizes {
+  min : Int
+  max : Int
+  unit : Int
+}
+
+///|
+pub fn pkg_slice_sizes() -> PkgSliceSizes { PkgSliceSizes::{ min: 1600, max: 4400, unit: 8000 } }
+
+///|
+fn pkg_slice_name(d : Decl) -> String {
+  match d {
+    DFn(fd) => stub_fn_key(fd)
+    DImpl(id) => id.trait_name + (if id.methods.length() > 0 { stub_fn_key(id.methods[0]) } else { "" })
+    DExternFn(ed) => ed.name
+    _ => ""
+  }
+}
+
+///|
+/// The slices of `unit`; none when it is not cut.
+pub fn qbe_pkg_slices(groups : QbePkgGroups, unit : Int, sizes~ : PkgSliceSizes = pkg_slice_sizes()) -> Array[PkgSlice] {
+  let out : Array[PkgSlice] = []
+  if unit >= groups.files.length() || groups.weights[unit] < sizes.unit { return out }
+  let mut segs : Array[PkgSliceSeg] = []
+  let mut w = 0
+  for fi in groups.files[unit] {
+    let f = groups.judge.pkg.files[fi]
+    let mut lo = 0
+    for di, d in f.decls {
+      let dw = qbe_decl_emit_weight(f, di)
+      if dw == 0 { continue }
+      if w > 0 && (w + dw > sizes.max || (w >= sizes.min && pkg_group_hash8(pkg_slice_name(d), 0) < 2)) {
+        if di > lo { segs.push(PkgSliceSeg::{ file: fi, lo, hi: di }) }
+        out.push(PkgSlice::{ segs, reads_lines: [false] })
+        segs = []
+        lo = di
+        w = 0
+      }
+      w = w + dw
+    }
+    if f.decls.length() > lo { segs.push(PkgSliceSeg::{ file: fi, lo, hi: f.decls.length() }) }
+  }
+  if segs.length() > 0 { out.push(PkgSlice::{ segs, reads_lines: [false] }) }
+  out
+}
+
+///|
+/// Where each line of `text` starts.
+fn pkg_slice_offsets(text : String) -> Array[Int] {
+  let out : Array[Int] = [0]
+  let n = text.length()
+  let mut pos = 0
+  while pos < n {
+    let nl = text.view(pos, n).index_of_byte(b'\n')
+    if nl < 0 { break }
+    pos = pos + nl + 1
+    out.push(pos)
+  }
+  out
+}
+
+///|
+/// Offset of declaration `di` of `f`, written in the file.
+fn pkg_slice_at(f : SourceFile, offs : Array[Int], di : Int) -> Int {
+  let sp = qbe_decl_span(f.decls[di])
+  offs[sp.line - 1] + sp.col - 1
+}
+
+///|
+/// Where to begin with declaration `di`, written in the file: at the last line above
+/// it that starts with `}`, or at the declaration before it. So nothing between the
+/// two is missed; what this takes of the one before is hashed twice.
+fn pkg_slice_from(f : SourceFile, text : String, offs : Array[Int], di : Int) -> Int {
+  if di == 0 { return 0 }
+  let top = qbe_decl_span(f.decls[di - 1]).line
+  let line = qbe_decl_span(f.decls[di]).line
+  // On the line of the one before: all of it, for the columns.
+  if line <= top { return offs[line - 1] }
+  let mut l = line - 1
+  while l > top && text.code_unit_at(offs[l - 1]) != 125 { l = l - 1 }
+  if l == top { pkg_slice_at(f, offs, di - 1) } else { offs[l - 1] }
+}
+
+///|
+/// What a slice is made from besides `PkgUnitKeys.all`: the hashes of its text,
+/// and where that text stands.
+pub fn qbe_pkg_slice_inputs(
+  groups : QbePkgGroups, slices : Array[PkgSlice], sources : Array[String],
+) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  let mut o : Array[Int] = []
+  let mut o_of = -1
+  for s in slices {
+    let sb = StringBuilder()
+    let at = StringBuilder()
+    for seg in s.segs {
+      let f = groups.judge.pkg.files[seg.file]
+      let text = sources[seg.file]
+      if o_of != seg.file {
+        o = pkg_slice_offsets(text)
+        o_of = seg.file
+      }
+      sb.write_string("@" + seg.file.to_string())
+      // Every byte is some slice's: one ends exactly where the declaration after it
+      // starts, and that one's slice begins there or before.
+      let user = if f.user_decls < 0 { f.decls.length() } else { f.user_decls }
+      if seg.lo < user {
+        let line = if seg.lo == 0 { 1 } else { qbe_decl_span(f.decls[seg.lo]).line }
+        let a = pkg_slice_from(f, text, o, seg.lo)
+        let b = if seg.hi < user { pkg_slice_at(f, o, seg.hi) } else { text.length() }
+        sb.write_string(" " + (groups.judge.hash)(slice_str(text, a, b)))
+        at.write_string(" " + line.to_string())
+      }
+      // Derived ones follow from their type, and stand at it.
+      for di in int_max(seg.lo, user)..<seg.hi {
+        sb.write_string(" " + pkg_slice_name(f.decls[di]))
+        at.write_string(" d" + qbe_decl_span(f.decls[di]).line.to_string())
+      }
+    }
+    out.push((sb.to_string(), at.to_string()))
+  }
+  out
+}
+
+///|
+/// The functions of `slice`, by position.
+fn pkg_slice_own(pkg : Package, slice : PkgSlice, a : PkgAsks, rest : Option[PkgRest]) -> Unit {
+  a.own_fns.set("", true)
+  let add = fn(fd : FnDecl) -> Unit {
+    a.own_fns.set(span_key(fd.span), true)
+    if rest is Some(r) { pkg_rest_need_fn(r, fd) }
+  }
+  for seg in slice.segs {
+    a.own.set(pkg.files[seg.file].path, true)
+    for di in seg.lo..<seg.hi {
+      match pkg.files[seg.file].decls[di] {
+        DFn(fd) => add(fd)
+        DImpl(id) => { for fd in id.methods { add(fd) } }
+        _ => ()
+      }
+    }
+  }
+}
+
+///|
+/// What the slices of `unit` asked, without what its own sources answer.
+pub fn qbe_pkg_slices_asked(groups : QbePkgGroups, unit : Int, lines : Array[String]) -> Unit {
+  let out : Array[String] = []
+  let mine : Map[String, Bool] = Map([])
+  for i in groups.files[unit] { mine.set(i.to_string(), true) }
+  for line in lines {
+    // `<files>\t` at the end: no constant decided it.
+    if line.length() > 0 && line.code_unit_at(line.length() - 1) == 9 {
+      let read = pkg_req_field(line, 2)
+      let mut inside = read != ""
+      if inside { for i in read.split(",") { if !mine.contains(i) { inside = false } } }
+      if inside { continue }
+    }
+    out.push(line)
+  }
+  groups.asks.set(unit, out)
+}
+
+///|
+pub fn qbe_pkg_asked(groups : QbePkgGroups, unit : Int) -> Array[String] {
+  groups.asks.get(unit).unwrap_or([])
+}
+
+///|
+/// Tables that follow from declarations alone, filled as slices need them.
+struct PkgSliceShared {
+  g : QbeGen
+  enums : Array[String]
+  consts : Array[ConstDecl]
+}
+
+///|
+fn pkg_slice_share(g : QbeGen, groups : QbePkgGroups, pkg : Package) -> Unit {
+  g.slice_eqs = Some(PkgSliceEqs::{ hash: groups.judge.hash, names: Map([]), busy: [], cycles: Map([]) })
+  if groups.shared.length() == 0 {
+    let consts : Array[ConstDecl] = []
+    qbe_scan_pkg_decls(g, pkg, g.tc, consts, [], [], 0, scalars=false)
+    if g.tc.pkg_no_runtime_init {
+      for cd in consts { g.const_static_syms.set("const:" + g.tc.pkg_name + "::" + cd.name, true) }
+    }
+    groups.shared.push(PkgSliceShared::{ g, enums: g.enum_order.copy(), consts })
+    return
+  }
+  let of = groups.shared[0]
+  let s = of.g
+  g.enum_order = of.enums.copy()
+  g.const_static_syms = s.const_static_syms
+  g.layouts = s.layouts
+  g.cur_layouts_pkg = "-"
+  g.pir_citem_nongen_cache = s.pir_citem_nongen_cache
+  g.custom_eq_cache = s.custom_eq_cache
+  g.may_float_cache = s.may_float_cache
+  g.ty_has_map_cache = s.ty_has_map_cache
+  g.ty_has_array_cache = s.ty_has_array_cache
+  g.enum_layout_cache = s.enum_layout_cache
+  g.tmp_pool = s.tmp_pool
+  g.num_pool = s.num_pool
+  g.resolved_loc_files = s.resolved_loc_files
+  g.extern_c_syms = s.extern_c_syms
+  g.canon_sym_memo = s.canon_sym_memo
+  g.canon_root_aborted = s.canon_root_aborted
+  g.canon_class_memo = s.canon_class_memo
+  g.mono_lines = s.mono_lines
+  let lg = pir_get_lg(g)
+  let of_lg = pir_get_lg(s)
+  lg.citem_fns = of_lg.citem_fns
+  lg.enum_by_global_name = of_lg.enum_by_global_name
+}
+
+///|
+fn pkg_slice_consts(groups : QbePkgGroups, into : Array[ConstDecl]) -> Unit {
+  for cd in groups.shared[0].consts { into.push(cd) }
+}
+
+///|
+/// The equality functions of a slice, by the name `$pion_eq_<type>`.
+struct PkgSliceEqs {
+  hash : (String) -> String
+  /// What a finished one is called.
+  names : Map[String, String]
+  /// Those being written, each called by the one before it.
+  busy : Array[String]
+  /// Of those that call themselves through others: the earliest in `busy` that
+  /// each reaches.
+  cycles : Map[String, String]
+}
+
+///|
+/// The equality function of `rty`, named after its text. Types that compare
+/// alike share one, so `dedup_native_ssa` has none left to fold into another:
+/// which of them it kept would depend on what else the slice compares, and with
+/// it the text of their callers. Types that contain each other keep their names.
+fn pkg_slice_eq_fn(g : QbeGen, e : PkgSliceEqs, rty : Ty, own : String) -> String {
+  let depth = e.busy.length()
+  // The part of `busy` that `own` leads back to.
+  let mut back = depth
+  let mut top = own
+  while e.cycles.get(top) is Some(up) && up != top { top = up }
+  for i, s in e.busy {
+    if s == top { back = i }
+  }
+  if back < depth {
+    for i in back..<depth { e.cycles.set(e.busy[i], top) }
+    return own
+  }
+  if e.names.get(own) is Some(name) { return name }
+  e.busy.push(own)
+  let count = g.extra_fns.length()
+  let sym = qbe_emit_eq_fn_resolved(g, rty, own)
+  let _ = e.busy.pop()
+  let head = "function w " + own
+  let mut name = sym
+  if g.extra_fns.length() > count && !e.cycles.contains(own) {
+    let text = g.extra_fns[g.extra_fns.length() - 1]
+    if text.starts_with(head + "(") {
+      let rest = slice_str(text, head.length(), text.length())
+      name = "$pion_eq_like_" + slice_str((e.hash)(rest), 0, 24)
+      let _ = g.extra_fns.pop()
+      if !g.eq_fn_seen.contains(name) {
+        g.eq_fn_seen.set(name, true)
+        g.extra_fns.push("function w " + name + rest)
+      }
+    }
+  }
+  e.names.set(own, name)
+  name
+}

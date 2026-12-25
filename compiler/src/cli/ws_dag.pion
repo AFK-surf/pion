@@ -1136,18 +1136,40 @@ fn drv_ws_emit_package(
     []
   }
   let single_syms : Array[String] = [""]
-  let emit = fn(si : Int, m : Array[Int64]) -> Result[(String, Bool), String] {
-    let before = if want { drv_tc_xpkg_steps(cr.tc) } else { 0L }
-    let lower = cr.tc.scale_lower_steps
-    let impl_before = cr.tc.scale_impl_steps
+  let units = match groups {
+    Some(gs) => Some(pkg_units_new(world, cache, fp, if syms || all { "" } else { reuse_env }, node, cr, gs, embed, kept.digests))
+    None => None
+  }
+  let generate = fn(si : Int, slice : Option[PkgSlice]) -> Result[QbeEmitResult, String] {
     let res = emit_qbe_package_multi_entry_target_opts_syms(
       cr.pkg, cr.tc, release, is_entry, deps, is_wasm, if is_wasm { "wasm32" } else { target },
       entry, no_main, mask, syms, prof_sites=prof_sites,
       upstream_monos=upstream_monos,
-      init_symbol=if is_entry { init } else { "" }, embed=embed, groups=groups, unit=si,
+      init_symbol=if is_entry && slice is None { init } else { "" }, embed=embed, groups=groups, unit=si, slice=slice,
     )
     if kept.rest is Some(r) && !pkg_rest_ok(r) { return Err(PKG_RECHECK) }
     if res.error_json != "" { return Err(if kept.rest is Some(_) { PKG_RECHECK } else { "DIAG\n" + res.error_json }) }
+    Ok(res)
+  }
+  let finish = fn(ssa : String, m : Array[Int64], slice : Bool) -> String {
+    if release && !no_inline_rc {
+      inline_pion_native_rc_ssa_opts_metrics(ssa, mask, m, slice=slice)
+    } else {
+      // Keep the worker single-threaded for the next fork wave.
+      let cleaned = drv_cleanup_ssa(world, ssa, mask, 1)
+      if no_inline_rc { prof_rewrite_ssa_sites(cleaned) } else { cleaned }
+    }
+  }
+  let emit = fn(si : Int, m : Array[Int64]) -> Result[(String, Bool), String] {
+    let before = if want { drv_tc_xpkg_steps(cr.tc) } else { 0L }
+    let lower = cr.tc.scale_lower_steps
+    let impl_before = cr.tc.scale_impl_steps
+    // Under `all` too, with no pack: its objects are those of any other build.
+    let sliced = match units {
+      Some(u) if !syms => pkg_emit_sliced(world, u, si, cache, node.sources, fn(slice) { generate(si, Some(slice)) }, fn(ssa) { finish(ssa, m, true) })?
+      _ => None
+    }
+    let res = match sliced { Some(r) => r; None => generate(si, None)? }
     if si < count - 1 {
       if fork_slices {
         if groups is Some(gs) && !drv_write_text_atomic(world, drv_ws_requests_path(prefix, si), qbe_pkg_unit_text(gs, si, res.mono_requests)) {
@@ -1187,13 +1209,7 @@ fn drv_ws_emit_package(
         slice_syms_mem[si] = res.syms_sidecar
       }
     }
-    let ssa = if release && !no_inline_rc {
-      inline_pion_native_rc_ssa_opts_metrics(res.ssa, mask, m)
-    } else {
-      // Keep the worker single-threaded for the next fork wave.
-      let cleaned = drv_cleanup_ssa(world, res.ssa, mask, 1)
-      if no_inline_rc { prof_rewrite_ssa_sites(cleaned) } else { cleaned }
-    }
+    let ssa = if sliced is Some(_) { res.ssa } else { finish(res.ssa, m, false) }
     if want {
       let (fns, blocks, lines) = scale_scan_ssa_stats(ssa)
       m[2] = fns.to_int64()
@@ -1235,10 +1251,6 @@ fn drv_ws_emit_package(
     let waves = match groups {
       Some(gs) => qbe_pkg_unit_waves(gs)
       None => []
-    }
-    let units = match groups {
-      Some(gs) => Some(pkg_units_new(world, cache, fp, if syms || all { "" } else { reuse_env }, node, cr, gs, embed, kept.digests))
-      None => None
     }
     let taken : Map[Int, Bool] = Map::new()
     let sha_memo : Map[String, String] = Map::new()
