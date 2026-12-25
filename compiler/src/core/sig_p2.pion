@@ -689,6 +689,8 @@ pub struct SigFnEffect {
   callees : Array[String]
   agg_noescape_mask : Int64
   clo_noescape_mask : Int64
+  /// See `fn_ret_may_pass`.
+  ret_pass : Bool
 }
 
 ///|
@@ -1923,6 +1925,7 @@ fn sig_compute_borrow_effect_with_acc(
     callees: callees,
     agg_noescape_mask: 0L,
     clo_noescape_mask: 0L,
+    ret_pass: false,
   }
 }
 
@@ -1966,10 +1969,11 @@ fn sig_compute_fn_effect_with_acc(
     tl_consts,
   )
   let (agg_mask, clo_mask) = sig_feff_compute_noescape_masks(fd, self_ty, tparams, false)
-  if agg_mask == 0L && clo_mask == 0L {
+  let ret_pass = fn_ret_may_pass(fd)
+  if agg_mask == 0L && clo_mask == 0L && !ret_pass {
     base
   } else {
-    SigFnEffect::{ ..base, agg_noescape_mask: agg_mask, clo_noescape_mask: clo_mask }
+    SigFnEffect::{ ..base, agg_noescape_mask: agg_mask, clo_noescape_mask: clo_mask, ret_pass: ret_pass }
   }
 }
 
@@ -2014,7 +2018,7 @@ fn write_feff_effect_line(sb : StringBuilder, prefix : String, fn_key : String, 
       ci = ci + 1
     }
   }
-  if eff.agg_noescape_mask != 0L || eff.clo_noescape_mask != 0L {
+  if eff.agg_noescape_mask != 0L || eff.clo_noescape_mask != 0L || eff.ret_pass {
     sb.write_string("|")
     if eff.agg_noescape_mask != 0L {
       sb.write_string("a")
@@ -2026,6 +2030,10 @@ fn write_feff_effect_line(sb : StringBuilder, prefix : String, fn_key : String, 
     if eff.clo_noescape_mask != 0L {
       sb.write_string("c")
       sb.write_string(eff.clo_noescape_mask.to_string())
+    }
+    if eff.ret_pass {
+      if eff.agg_noescape_mask != 0L || eff.clo_noescape_mask != 0L { sb.write_string(",") }
+      sb.write_string("p1")
     }
   }
 }
@@ -3322,6 +3330,7 @@ pub fn parse_feff_lines(lines : Array[String]) -> Map[String, SigFnEffect] {
         let callees_s = if p4 > p3 { slice_str(rest, p3 + 1, p4) } else { slice_str(rest, p3 + 1, n) }
         let mut agg_mask : Int64 = 0L
         let mut clo_mask : Int64 = 0L
+        let mut ret_pass = false
         if p4 > p3 && p4 + 1 < n {
           let parts = sig_split_csv(slice_str(rest, p4 + 1, n))
           let mut pi = 0
@@ -3331,7 +3340,7 @@ pub fn parse_feff_lines(lines : Array[String]) -> Map[String, SigFnEffect] {
               let c0 = pt.code_unit_at(0)
               match slice_str(pt, 1, pt.length()).to_int64() {
                 Some(v) if v > 0L =>
-                  if c0 == 97 { agg_mask = v } else if c0 == 99 { clo_mask = v }
+                  if c0 == 97 { agg_mask = v } else if c0 == 99 { clo_mask = v } else if c0 == 112 { ret_pass = true }
                 _ => ()
               }
             }
@@ -3369,6 +3378,7 @@ pub fn parse_feff_lines(lines : Array[String]) -> Map[String, SigFnEffect] {
             callees: callees,
             agg_noescape_mask: agg_mask,
             clo_noescape_mask: clo_mask,
+            ret_pass: ret_pass,
           },
         )
       }
@@ -3444,6 +3454,7 @@ fn sig_feff_opaque() -> SigFnEffect {
     callees: [],
     agg_noescape_mask: 0L,
     clo_noescape_mask: 0L,
+    ret_pass: false,
   }
 }
 
@@ -3557,7 +3568,7 @@ pub fn feff_peff_rows_ok(lines : Array[String]) -> Bool {
       None => return false
       Some((key, eff)) => {
         if keys.contains(key) || eff.writes_any || eff.has_custom_eq_risk || eff.has_arg_call ||
-          eff.agg_noescape_mask != 0L || eff.clo_noescape_mask != 0L {
+          eff.agg_noescape_mask != 0L || eff.clo_noescape_mask != 0L || eff.ret_pass {
           return false
         }
         keys.set(key, true)
@@ -3620,13 +3631,14 @@ pub fn parse_xpkg_stub_feff_lines(lines : Array[String]) -> (Map[String, SigFnEf
   let stripped : Map[String, SigFnEffect] = Map([])
   for fkey in out.keys() {
     match out.get(fkey) {
-      Some(eff) if eff.agg_noescape_mask != 0L || eff.clo_noescape_mask != 0L =>
+      Some(eff) if eff.agg_noescape_mask != 0L || eff.clo_noescape_mask != 0L || eff.ret_pass =>
         stripped.set(
           fkey,
           SigFnEffect::{
             ..sig_feff_opaque(),
             agg_noescape_mask: eff.agg_noescape_mask,
             clo_noescape_mask: eff.clo_noescape_mask,
+            ret_pass: eff.ret_pass,
           },
         )
       _ => ()
@@ -3682,16 +3694,7 @@ fn sig_feff_from_borrow_oi_heap(heap_effs : Array[String]) -> SigFnEffect {
   }
   let written_fields = fields_map.keys()
   sig_sort_strs_fast(written_fields)
-  SigFnEffect::{
-    writes_any: false,
-    mutates_any_array: mut_arr,
-    has_custom_eq_risk: false,
-    has_arg_call: false,
-    written_fields: written_fields,
-    callees: [],
-    agg_noescape_mask: 0L,
-    clo_noescape_mask: 0L,
-  }
+  SigFnEffect::{ ..sig_feff_opaque(), writes_any: false, mutates_any_array: mut_arr, written_fields: written_fields }
 }
 
 ///|
@@ -3805,11 +3808,12 @@ fn sig_resolve_xpkg_feff_with_priv(
     // The typed PIR mask extends the syntactic one through calls, methods, inline enum
     // payloads and flat array literals.
     let agg_m = ast_m | pir_agg.get(fkey).unwrap_or(0L)
-    if !b.writes_any || agg_m != 0L || clo_m != 0L {
-      if agg_m == 0L && clo_m == 0L {
+    let ret_pass = match fn_decls.get(fkey) { Some((fd, _)) => fn_ret_may_pass(fd); None => false }
+    if !b.writes_any || agg_m != 0L || clo_m != 0L || ret_pass {
+      if agg_m == 0L && clo_m == 0L && !ret_pass {
         out.set(fkey, b)
       } else {
-        out.set(fkey, SigFnEffect::{ ..b, agg_noescape_mask: agg_m, clo_noescape_mask: clo_m })
+        out.set(fkey, SigFnEffect::{ ..b, agg_noescape_mask: agg_m, clo_noescape_mask: clo_m, ret_pass: ret_pass })
       }
     }
     ei = ei + 1
@@ -4151,6 +4155,12 @@ pub fn sig_xpkg_agg_noescape_mask(ctc : TypeChecker, item : String) -> Int64 {
     Some(eff) => eff.agg_noescape_mask
     None => 0L
   }
+}
+
+///|
+fn sig_xpkg_ret_may_pass(ctc : TypeChecker, item : String) -> Bool {
+  sig_ensure_xpkg_borrow_feff(ctc)
+  match ctc.xpkg_fn_effects.get(item) { Some(eff) => eff.ret_pass; None => false }
 }
 
 ///|

@@ -768,3 +768,119 @@ fn agg_shape_block_may_build(fd : FnDecl, stmts : Array[Stmt], in_let : Bool) ->
     _ => false
   }
 }
+
+///|
+/// Whether some exit of `fd` may return a struct that already exists: a
+/// parameter, a call's result, a constant. A `val struct` function without such
+/// an exit always fills the caller's result slot (`pionc-v0.50`), and one with it
+/// may be handed a null slot to return the object as it is. Reads the text
+/// alone, so the function's own file, its `#feff` row and its stub agree; types
+/// that name no user struct are left out. Any answer is correct as long as they
+/// agree: a wrong one copies a struct that could have been shared.
+fn fn_ret_may_pass(fd : FnDecl) -> Bool {
+  match fd.ret_ty {
+    TyName(n, _, _) => if ret_ty_is_builtin(n) { return false }
+    _ => return false
+  }
+  !ret_block_builds_struct(fd.body) || !ret_exits_build_struct(fd.body)
+}
+
+///|
+/// Asked of every function, so by length first: a struct's name costs no compare.
+fn ret_ty_is_builtin(n : String) -> Bool {
+  match n.length() {
+    3 => n == "Int" || n == "Map"
+    4 => n == "Unit" || n == "Bool" || n == "Byte" || n == "Char" || n == "UInt" || n == "Int8"
+    5 => n == "Array" || n == "Bytes" || n == "Int64" || n == "Float" || n == "Never"
+    6 => n == "String" || n == "Option" || n == "Result" || n == "Double" || n == "UInt64"
+    7 => n == "StrView" || n == "Float32"
+    8 => n == "ImmBytes" || n == "ImmArray"
+    10 => n == "FixedArray"
+    12 => n == "ImmBytesView"
+    13 => n == "StringBuilder"
+    _ => false
+  }
+}
+
+///|
+/// `e` leaves the function or evaluates to a struct literal that is not constant.
+fn ret_builds_struct(e : Expr) -> Bool {
+  match e {
+    EStructLit(_, None, fields, _) => {
+      for f in fields { if expr_varies(f.value) { return true } }
+      false
+    }
+    EBlock(stmts, _) => ret_block_builds_struct(stmts)
+    EIf(_, yes, Some(no), _) => ret_block_builds_struct(yes) && ret_builds_struct(no)
+    EMatch(_, arms, _) => {
+      for arm in arms { if !ret_builds_struct(arm.body) { return false } }
+      true
+    }
+    ECall(EIdent("panic", _), _, _) => true
+    _ => false
+  }
+}
+
+///|
+fn ret_block_builds_struct(stmts : Array[Stmt]) -> Bool {
+  if stmts.length() == 0 { return false }
+  match stmts[stmts.length() - 1] {
+    SExpr(x, _) | SReturn(Some(x), _) => ret_builds_struct(x)
+    _ => false
+  }
+}
+
+///|
+/// The same for every `return` in statement position under `stmts`.
+fn ret_exits_build_struct(stmts : Array[Stmt]) -> Bool {
+  for st in stmts {
+    if !(match st {
+      SReturn(Some(x), _) => ret_builds_struct(x)
+      SExpr(x, _) => ret_expr_exits_build_struct(x)
+      SGuard(_, body, _) | SWhile(_, body, _) | SFor(_, _, _, body, _) | SForRange(_, _, _, _, body, _) | SForIn(_, _, _, body, _) =>
+        ret_exits_build_struct(body)
+      SLet(_, _, _, x, _) => ret_expr_exits_build_struct(x)
+      _ => true
+    }) { return false }
+  }
+  true
+}
+
+///|
+fn ret_expr_exits_build_struct(e : Expr) -> Bool {
+  match e {
+    EBlock(stmts, _) => ret_exits_build_struct(stmts)
+    EIf(_, yes, no, _) =>
+      ret_exits_build_struct(yes) && (match no { Some(x) => ret_expr_exits_build_struct(x); None => true })
+    EMatch(_, arms, _) => {
+      for arm in arms { if !ret_expr_exits_build_struct(arm.body) { return false } }
+      true
+    }
+    _ => true
+  }
+}
+
+///|
+/// Whether `e` reads a name that is not a constructor's or constant's (upper case).
+fn expr_varies(e : Expr) -> Bool {
+  match e {
+    EIdent(n, _) => n.length() > 0 && !(n.code_unit_at(0) >= 65 && n.code_unit_at(0) <= 90)
+    EUnary(_, x, _) | EField(x, _, _) | EMove(x, _) | EAs(x, _, _) | ETry(x, _) | ENamedArg(_, _, x, _) | EMutArg(x, _) =>
+      expr_varies(x)
+    EBinary(_, l, r, _) => expr_varies(l) || expr_varies(r)
+    ECall(_, es, _) | EDotVariant(_, es, _) | EInterp(es, _) | ETuple(es, _) => exprs_vary(es)
+    EStructLit(_, base, fields, _) => {
+      for f in fields { if expr_varies(f.value) { return true } }
+      match base { Some(b) => expr_varies(b); None => false }
+    }
+    EMethodCall(x, _, es, _) => expr_varies(x) || exprs_vary(es)
+    EArrayLit(_, _) | EIndex(_, _, _) | EBlock(_, _) | EIf(_, _, _, _) | EMatch(_, _, _) | EClosure(_, _, _, _) => true
+    _ => false
+  }
+}
+
+///|
+fn exprs_vary(es : Array[Expr]) -> Bool {
+  for x in es { if expr_varies(x) { return true } }
+  false
+}
