@@ -3278,3 +3278,73 @@ test "cstub: what was absent before a compile" {
   debug_assert(!drv_cstub_absent_before(snap, "/p/inc", "/p/inc/Opt.h"), "a name in another case")
   debug_assert(!drv_cstub_absent_before(snap, "/p", "/p/x.h"), "a directory that was not read")
 }
+
+///|
+test "drv_static_members embeds SIMD archive members on demand and skips metadata" (w : World) {
+  let d = cas_batch_test_dir(w)
+  let _ = fs_mkdir_p(w, d + "/stage")
+  let plain_obj = d + "/plain.o"
+  let simd_obj = d + "/simd.o"
+  let simd_ar = d + "/libsimd.a"
+  let single_simd = d + "/single_simd.o"
+  let bad_ar = d + "/bad.a"
+  let _ = fs_write(w, plain_obj, "plain-object")
+  let _ = fs_write(w, simd_obj, "ref:pion_simd_find_byte_str")
+  let _ = fs_write(w, single_simd, "single-simd")
+
+  // Construct an archive with 1 metadata member (`//`) and 2 ordinary members (one odd-sized).
+  let m1 = "ORD1!"
+  let m2 = "ORD2"
+  let meta = "longname/\n"
+  let ar_len = 8 + 60 + meta.length() + meta.length() % 2 + 60 + m1.length() + m1.length() % 2 + 60 + m2.length()
+  let ar = Bytes::new(ar_len)
+  nl_test_put_bytes(ar, 0, "!<arch>\n")
+  let mut off = 8
+  nl_test_ar_hdr(ar, off, "//              ", meta.length())
+  nl_test_put_bytes(ar, off + 60, meta)
+  off = off + 60 + meta.length() + meta.length() % 2
+  nl_test_ar_hdr(ar, off, "m1.o/           ", m1.length())
+  nl_test_put_bytes(ar, off + 60, m1)
+  off = off + 60 + m1.length() + m1.length() % 2
+  nl_test_ar_hdr(ar, off, "m2.o/           ", m2.length())
+  nl_test_put_bytes(ar, off + 60, m2)
+  nl_test_write_bytes(w, simd_ar, ar)
+
+  // Malformed/truncated archive must fail closed.
+  let bad = Bytes::new(12)
+  nl_test_put_bytes(bad, 0, "!<arch>\nxxxx")
+  nl_test_write_bytes(w, bad_ar, bad)
+
+  let no_simd = match drv_static_members(w, d + "/stage", [plain_obj], simd_ar) {
+    Ok(xs) => xs
+    Err(e) => panic("plain object failed: " + e)
+  }
+  assert_eq(no_simd, [d + "/stage/pion0.o"])
+
+  let empty_rt = match drv_static_members(w, d + "/stage", [simd_obj], "") {
+    Ok(xs) => xs
+    Err(e) => panic("empty simd_rt failed: " + e)
+  }
+  assert_eq(empty_rt, [d + "/stage/pion0.o"])
+
+  let with_simd = match drv_static_members(w, d + "/stage", [plain_obj, simd_obj], simd_ar) {
+    Ok(xs) => xs
+    Err(e) => panic("simd archive unpack failed: " + e)
+  }
+  assert_eq(with_simd, [d + "/stage/pion0.o", d + "/stage/pion1.o", d + "/stage/pion2.o", d + "/stage/pion3.o"])
+  debug_assert(fs_read(w, with_simd[2]).unwrap_or("") == m1, "first ordinary member content mismatch")
+  debug_assert(fs_read(w, with_simd[3]).unwrap_or("") == m2, "second ordinary member content mismatch")
+
+  let with_single = match drv_static_members(w, d + "/stage", [simd_obj], single_simd) {
+    Ok(xs) => xs
+    Err(e) => panic("single simd object failed: " + e)
+  }
+  assert_eq(with_single, [d + "/stage/pion0.o", d + "/stage/pion1.o"])
+  debug_assert(fs_read(w, with_single[1]).unwrap_or("") == "single-simd", "single simd object mismatch")
+
+  match drv_static_members(w, d + "/stage", [simd_obj], bad_ar) {
+    Ok(_) => panic("truncated SIMD archive must fail")
+    Err(_) => ()
+  }
+  drv_rm_rf(w, d)
+}

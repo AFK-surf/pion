@@ -2,13 +2,13 @@
 # End-to-end tests for per-package `used_ext_simd` CAS keying (`K0` / `K_ext` / `K_scalar`):
 #   1. SIMD-free packages share `K0` (100% HIT, byte-identical `.o`) across
 #      `--release --emit-staticlib` <-> `--release`, debug `--emit-staticlib` <-> `build`,
-#      and `pionc test --release`.
-#   2. Direct SIMD packages never share `K0` across modes (`K_ext != K_scalar`),
-#      keep `--emit-staticlib` self-contained (0 undefined `pion_simd_*`), and
-#      still emit external `pion_simd_*` calls in linked mode.
+#      `PION_RT_SIMD_LIB=0 --release --emit-staticlib`, and `pionc test --release`.
+#   2. Direct SIMD packages share `K_ext` between default `--emit-staticlib` (embedding
+#      `libpionrt_simd.a` members with 0 unresolved `pion_simd_*`) and linked `-o`, while
+#      never sharing `K0` with `PION_RT_SIMD_LIB=0` (`K_ext != K_scalar`).
 #   3. Cross-package generic monomorphizations calling `simd_*` route the emitting
 #      package to `K_ext` / `K_scalar` with zero cross-mode false hits and zero
-#      undefined `pion_simd_*` in `--emit-staticlib`.
+#      unresolved `pion_simd_*` in `--emit-staticlib`.
 #   4. Sliced (`SLICE_QBE`, >16 files) packages where only 1 slice calls `simd_*`
 #      aggregate `used_ext_simd` across slices for `--jobs 1`, `--jobs 4` (spawn),
 #      and `--jobs 4` (fork).
@@ -255,26 +255,35 @@ test "pure_lib shared K0" {
     for order in ("lib_first", "bin_first"):
         cas = d / f"cas_w1_{order}"
         lib_a = d / f"w1_{order}.a"
+        lib_sc_a = d / f"w1_{order}_sc.a"
         bin_p = d / f"w1_{order}"
         if order == "lib_first":
             l1 = run_cmd(cas, "build", "--release", "--emit-staticlib", str(lib_a), str(ws1 / "simd_app"))
             keys1 = sig_keys(cas)
             r1 = pkg_rows(l1)
-            l2 = run_cmd(cas, "build", "--release", "-o", str(bin_p), str(ws1 / "simd_app"))
+            lb = run_cmd(cas, "build", "--release", "-o", str(bin_p), str(ws1 / "simd_app"))
+            rb = pkg_rows(lb)
+            assert all(v[0] == "HIT" for v in rb.values()), (order, r1, rb)
+            assert sig_keys(cas) == keys1, (order, keys1, sig_keys(cas))
+            l2 = run_cmd(cas, "build", "--release", "--emit-staticlib", str(lib_sc_a), str(ws1 / "simd_app"), PION_RT_SIMD_LIB="0")
             keys2 = sig_keys(cas) - keys1
             r2 = pkg_rows(l2)
-            r_lib, r_bin = r1, r2
+            r_sc, r_bin = r2, rb
             assert len(keys1) == 3 and len(keys2) == 1, (order, keys1, keys2)
-            k_scalar = (keys1 - {k for k in keys1 if k.startswith(r2["pure_lib"][1]) or k.startswith(r2["simd_app"][1])}).pop()
-            k_ext = next(iter(keys2))
+            k_ext = (keys1 - {k for k in keys1 if k.startswith(r2["pure_lib"][1]) or k.startswith(r2["simd_app"][1])}).pop()
+            k_scalar = next(iter(keys2))
         else:
             l1 = run_cmd(cas, "build", "--release", "-o", str(bin_p), str(ws1 / "simd_app"))
             keys1 = sig_keys(cas)
             r1 = pkg_rows(l1)
-            l2 = run_cmd(cas, "build", "--release", "--emit-staticlib", str(lib_a), str(ws1 / "simd_app"))
+            le = run_cmd(cas, "build", "--release", "--emit-staticlib", str(lib_a), str(ws1 / "simd_app"))
+            re_ext = pkg_rows(le)
+            assert all(v[0] == "HIT" for v in re_ext.values()), (order, r1, re_ext)
+            assert sig_keys(cas) == keys1, (order, keys1, sig_keys(cas))
+            l2 = run_cmd(cas, "build", "--release", "--emit-staticlib", str(lib_sc_a), str(ws1 / "simd_app"), PION_RT_SIMD_LIB="0")
             keys2 = sig_keys(cas) - keys1
             r2 = pkg_rows(l2)
-            r_bin, r_lib = r1, r2
+            r_bin, r_sc = r1, r2
             assert len(keys1) == 3 and len(keys2) == 1, (order, keys1, keys2)
             k_ext = (keys1 - {k for k in keys1 if k.startswith(r2["pure_lib"][1]) or k.startswith(r2["simd_app"][1])}).pop()
             k_scalar = next(iter(keys2))
@@ -289,11 +298,11 @@ test "pure_lib shared K0" {
         assert k_scalar != k_ext and not k_scalar.startswith(k0_simd_pre) and not k_ext.startswith(k0_simd_pre)
         assert_no_k0_artifacts(cas, k0_simd_pre)
 
-        pure_lib_o = pkg_obj_files(cas, r_lib["pure_lib"][1])
+        pure_lib_o = pkg_obj_files(cas, r_sc["pure_lib"][1])
         pure_bin_o = pkg_obj_files(cas, r_bin["pure_lib"][1])
         assert [p.read_bytes() for p in pure_lib_o] == [p.read_bytes() for p in pure_bin_o]
         assert not objs_undef_pion_simd(pure_lib_o)
-        assert not objs_undef_pion_simd(pkg_obj_files(cas, r_lib["simd_app"][1]))
+        assert not objs_undef_pion_simd(pkg_obj_files(cas, r_sc["simd_app"][1]))
 
         scalar_o = pkg_obj_files(cas, k_scalar)
         ext_o = pkg_obj_files(cas, k_ext)
@@ -302,7 +311,9 @@ test "pure_lib shared K0" {
             f"linked .o must reference external pion_simd_find_byte_str: {ext_o}"
         )
         u_a, d_a = nm_undef_pion_simd(lib_a)
-        assert not (u_a - d_a) and not u_a, f"--emit-staticlib archive leaked undefined pion_simd_*: {u_a} / {d_a}"
+        assert not (u_a - d_a) and "pion_simd_find_byte_str" in d_a, f"--emit-staticlib SIMD archive wrong symbols: {u_a} / {d_a}"
+        u_sc, d_sc = nm_undef_pion_simd(lib_sc_a)
+        assert not (u_sc - d_sc) and not u_sc, f"PION_RT_SIMD_LIB=0 archive leaked undefined pion_simd_*: {u_sc} / {d_sc}"
 
         out = subprocess.check_output([str(bin_p)], text=True).strip()
         assert out == "v=44", out
@@ -314,22 +325,28 @@ test "pure_lib shared K0" {
         if order == "lib_first":
             lt = run_cmd(cas, "test", "--release", str(ws1 / "pure_test"))
             rt = pkg_rows(lt)
-            assert rt.get("pure_lib") == ("HIT", r_lib["pure_lib"][1]), f"test --release missed K0 for pure_lib: {rt} vs {r_lib}\n{lt}"
+            assert rt.get("pure_lib") == ("HIT", r_sc["pure_lib"][1]), f"test --release missed K0 for pure_lib: {rt} vs {r_sc}\n{lt}"
 
     # Debug mode K0 reuse
     cas_dbg = d / "cas_w1_dbg"
     lib_dbg = d / "w1_dbg.a"
+    lib_dbg_sc = d / "w1_dbg_sc.a"
     bin_dbg = d / "w1_dbg"
     ld1 = run_cmd(cas_dbg, "build", "--emit-staticlib", str(lib_dbg), str(ws1 / "simd_app"))
     dkeys1 = sig_keys(cas_dbg)
-    ld2 = run_cmd(cas_dbg, "build", "-o", str(bin_dbg), str(ws1 / "simd_app"))
+    lde = run_cmd(cas_dbg, "build", "-o", str(bin_dbg), str(ws1 / "simd_app"))
+    assert all(v[0] == "HIT" for v in pkg_rows(lde).values()), lde
+    assert sig_keys(cas_dbg) == dkeys1
+    ld2 = run_cmd(cas_dbg, "build", "--emit-staticlib", str(lib_dbg_sc), str(ws1 / "simd_app"), PION_RT_SIMD_LIB="0")
     dkeys2 = sig_keys(cas_dbg) - dkeys1
     rd1, rd2 = pkg_rows(ld1), pkg_rows(ld2)
     assert rd2["pure_lib"] == ("HIT", rd1["pure_lib"][1]), (rd1, rd2)
     assert rd2["simd_app"] == ("HIT", rd1["simd_app"][1]), (rd1, rd2)
     assert rd2["simd_direct"][0] == "MISS" and len(dkeys1) == 3 and len(dkeys2) == 1, (rd1, rd2, dkeys1, dkeys2)
     assert_no_k0_artifacts(cas_dbg, rd1["simd_direct"][1])
-    assert not nm_undef_pion_simd(lib_dbg)[0]
+    u_dbg, d_dbg = nm_undef_pion_simd(lib_dbg)
+    assert not (u_dbg - d_dbg) and "pion_simd_find_byte_str" in d_dbg
+    assert not nm_undef_pion_simd(lib_dbg_sc)[0]
     assert subprocess.check_output([str(bin_dbg)], text=True).strip() == "v=44"
     print("OK Case 1 & 2 (release both orders, debug, test --release)")
 
@@ -363,24 +380,30 @@ pub fn main(w : World) -> Int {
     )
     cas_g = d / "cas_w2"
     lib_g = d / "w2.a"
+    lib_g_sc = d / "w2_sc.a"
     bin_g = d / "w2"
     lg1 = run_cmd(cas_g, "build", "--release", "--emit-staticlib", str(lib_g), str(ws2 / "gen_app"))
     gkeys1 = sig_keys(cas_g)
-    lg2 = run_cmd(cas_g, "build", "--release", "-o", str(bin_g), str(ws2 / "gen_app"))
+    lge = run_cmd(cas_g, "build", "--release", "-o", str(bin_g), str(ws2 / "gen_app"))
+    assert all(v[0] == "HIT" for v in pkg_rows(lge).values()), lge
+    assert sig_keys(cas_g) == gkeys1
+    lg2 = run_cmd(cas_g, "build", "--release", "--emit-staticlib", str(lib_g_sc), str(ws2 / "gen_app"), PION_RT_SIMD_LIB="0")
     gkeys2 = sig_keys(cas_g) - gkeys1
     rg1, rg2 = pkg_rows(lg1), pkg_rows(lg2)
     assert len(gkeys1) == 2 and len(gkeys2) >= 1, (rg1, rg2, gkeys1, gkeys2)
     hit_pres = {rg2[p][1] for p in ("simd_gen", "gen_app") if rg2[p][0] == "HIT"}
-    scalar_new = {k for k in gkeys1 if not any(k.startswith(h) for h in hit_pres)}
-    for k in gkeys1:
+    ext_new = {k for k in gkeys1 if not any(k.startswith(h) for h in hit_pres)}
+    for k in gkeys2:
         assert not objs_undef_pion_simd(pkg_obj_files(cas_g, k)), f"scalar .o {k} leaked pion_simd_*"
-    ext_emitters = [k for k in gkeys2 if "pion_simd_find_byte_str" in objs_undef_pion_simd(pkg_obj_files(cas_g, k))]
-    assert ext_emitters, f"expected at least one new linked .o to emit pion_simd_find_byte_str: {gkeys2}"
-    assert len(scalar_new) == len(gkeys2), (rg1, rg2, gkeys1, gkeys2)
+    ext_emitters = [k for k in ext_new if "pion_simd_find_byte_str" in objs_undef_pion_simd(pkg_obj_files(cas_g, k))]
+    assert ext_emitters, f"expected at least one new linked .o to emit pion_simd_find_byte_str: {ext_new}"
+    assert len(ext_new) == len(gkeys2), (rg1, rg2, gkeys1, gkeys2)
     for p in ("simd_gen", "gen_app"):
         if rg2[p][0] == "MISS":
             assert_no_k0_artifacts(cas_g, rg1[p][1])
-    assert not nm_undef_pion_simd(lib_g)[0], "generic mono --emit-staticlib archive leaked pion_simd_*"
+    u_g, d_g = nm_undef_pion_simd(lib_g)
+    assert not (u_g - d_g) and "pion_simd_find_byte_str" in d_g, f"generic mono --emit-staticlib archive wrong symbols: {u_g} / {d_g}"
+    assert not nm_undef_pion_simd(lib_g_sc)[0], "generic mono PION_RT_SIMD_LIB=0 archive leaked pion_simd_*"
     assert subprocess.check_output([str(bin_g)], text=True).strip() == "idx=3"
     emitters = [p for p in ("simd_gen", "gen_app") if rg2[p][0] == "MISS"]
     print(f"OK Case 3 (mono emitters={emitters}, rg2={rg2}, ext_emitters={len(ext_emitters)})")
@@ -423,10 +446,14 @@ pub fn main(w : World) -> Int {{
     ):
         cas_s = d / f"cas_w3_{mode}"
         lib_s = d / f"w3_{mode}.a"
+        lib_s_sc = d / f"w3_{mode}_sc.a"
         bin_s = d / f"w3_{mode}"
         ls1 = run_cmd(cas_s, "build", "--release", "--jobs", extra["jobs"], "--emit-staticlib", str(lib_s), str(ws3 / "sliced_app"), **extra["env"])
         skeys1 = sig_keys(cas_s)
-        ls2 = run_cmd(cas_s, "build", "--release", "--jobs", extra["jobs"], "-o", str(bin_s), str(ws3 / "sliced_app"), **extra["env"])
+        lse = run_cmd(cas_s, "build", "--release", "--jobs", extra["jobs"], "-o", str(bin_s), str(ws3 / "sliced_app"), **extra["env"])
+        assert all(v[0] == "HIT" for v in pkg_rows(lse).values()), (mode, lse)
+        assert sig_keys(cas_s) == skeys1, mode
+        ls2 = run_cmd(cas_s, "build", "--release", "--jobs", extra["jobs"], "--emit-staticlib", str(lib_s_sc), str(ws3 / "sliced_app"), PION_RT_SIMD_LIB="0", **extra["env"])
         skeys2 = sig_keys(cas_s) - skeys1
         rs1, rs2 = pkg_rows(ls1), pkg_rows(ls2)
         assert rs2["pure_side"] == ("HIT", rs1["pure_side"][1]), (mode, rs1, rs2)
@@ -434,15 +461,17 @@ pub fn main(w : World) -> Int {{
         assert rs2["sliced_simd"][0] == "MISS" and len(skeys1) == 3 and len(skeys2) == 1, (mode, rs1, rs2, skeys1, skeys2)
         k0_sl_pre = rs1["sliced_simd"][1]
         assert_no_k0_artifacts(cas_s, k0_sl_pre)
-        sk_scalar = (skeys1 - {k for k in skeys1 if k.startswith(rs2["pure_side"][1]) or k.startswith(rs2["sliced_app"][1])}).pop()
-        sk_ext = next(iter(skeys2))
+        sk_ext = (skeys1 - {k for k in skeys1 if k.startswith(rs2["pure_side"][1]) or k.startswith(rs2["sliced_app"][1])}).pop()
+        sk_scalar = next(iter(skeys2))
 
         scalar_chunks = pkg_obj_files(cas_s, sk_scalar)
         ext_chunks = pkg_obj_files(cas_s, sk_ext)
         assert len(scalar_chunks) >= 4 and len(ext_chunks) >= 4, (mode, len(scalar_chunks), len(ext_chunks))
         assert not objs_undef_pion_simd(scalar_chunks), (mode, "scalar slice leaked pion_simd_*")
         assert "pion_simd_find_byte_str" in objs_undef_pion_simd(ext_chunks), (mode, "ext slice missing pion_simd_find_byte_str")
-        assert not nm_undef_pion_simd(lib_s)[0], (mode, "sliced archive leaked pion_simd_*")
+        u_s, d_s = nm_undef_pion_simd(lib_s)
+        assert not (u_s - d_s) and "pion_simd_find_byte_str" in d_s, (mode, "sliced archive wrong symbols", u_s, d_s)
+        assert not nm_undef_pion_simd(lib_s_sc)[0], (mode, "sliced PION_RT_SIMD_LIB=0 archive leaked pion_simd_*")
         assert subprocess.check_output([str(bin_s)], text=True).strip() == "sv=1277"
         assert len(sig_keys(cas_s)) == 4, mode
         print(f"OK Case 4 mode={mode}: chunks={len(ext_chunks)}")
@@ -458,7 +487,7 @@ pub fn main(w : World) -> Int {{
         lib_r = d / "wr.a"
         lr1 = run_cmd(
             cas_r_put_s, "build", "--release", "--emit-staticlib", str(lib_r), str(ws1 / "simd_app"),
-            PION_REMOTE_CAS_URL=url,
+            PION_REMOTE_CAS_URL=url, PION_RT_SIMD_LIB="0",
         )
         rr1 = pkg_rows(lr1)
         k_pure_pre = rr1["pure_lib"][1]
@@ -499,7 +528,7 @@ pub fn main(w : World) -> Int {{
         cas_r_ro_s = d / "cas_r_ro_s"
         lr3 = run_cmd(
             cas_r_ro_s, "build", "--release", "--emit-staticlib", str(lib_r), str(ws1 / "simd_app"),
-            PION_REMOTE_CAS_URL=url, PION_REMOTE_CAS_READONLY="1",
+            PION_REMOTE_CAS_URL=url, PION_REMOTE_CAS_READONLY="1", PION_RT_SIMD_LIB="0",
         )
         rr3 = pkg_rows(lr3)
         assert all(v[0] == "HIT" for v in rr3.values()), rr3
@@ -517,6 +546,14 @@ pub fn main(w : World) -> Int {{
         assert all(v[0] == "HIT" for v in rr4.values()), rr4
         gs4 = [(key_from_path(p), code) for p, code in state.gets]
         assert gs4.index((k0_simd, 404)) < gs4.index((k_simd_ext, 200)), gs4
+        assert not state.puts, state.puts
+        state.reset()
+        cas_r_ro_sl = d / "cas_r_ro_sl"
+        lr5 = run_cmd(
+            cas_r_ro_sl, "build", "--release", "--emit-staticlib", str(lib_r), str(ws1 / "simd_app"),
+            PION_REMOTE_CAS_URL=url, PION_REMOTE_CAS_READONLY="1",
+        )
+        assert all(v[0] == "HIT" for v in pkg_rows(lr5).values()), lr5
         assert not state.puts, state.puts
         print("OK Case 5 (remote CAS K0->K_mode order, zero K0 uploads)")
     finally:
