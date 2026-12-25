@@ -101,11 +101,12 @@ No `mut` fields, all fields `Send`; stored flat in arrays (no per-element alloca
 Static methods (no `self`): `trait FromArg { fn parse_arg(s : String) -> Option[Self] }`. Call by path via bound (`[T : FromArg]`) or impl target. Neither values (wrap in closure) nor `dyn`-safe.
 Impls repeat trait labels and `opt?` (`fn fmt(self : Self, width~ : Int, pre? : String)`). All trait calls take named args. Omitted `opt?` is `None`. No default arguments on trait methods (`E_TRAIT_METHOD_SIGNATURE`): use `opt?` and `unwrap_or`.
 
-### derive | json,show,serialize,deserialize,debug,#json | §3.2 | `#derive(Json)` / `#derive(Show)`
-  import "json"   // json = { std = true }; Show: `import "fmt"`
+### derive | json,show,fromtree,serialize,deserialize,debug,#json | §3.2 | `#derive(Json, Show, FromTree)`
+  import "json"   // json = { std = true }; Show: "fmt"
   #derive(Json, Show)
   pub struct Conf { #json(rename = "listen-addr") addr : String  #json(default = 8080) port : Int  verbose : Option[Bool] }
-`json::to_string(c)` / `let c : Conf = json::from_str(text)?` (`$.port: expected integer (Int), found string (byte 12)`), `fmt::show(c)`. Field `rename`, `default = <expr>`, `skip`, `omit_default` (no key at the default/`None`); type `rename_all`, `omit_default`, `tag`, `content`. Enums: `"Empty"`, `{"Circle":1.5}`, `{"Rect":[1.0,2.0]}`. Generic: `v.to_json_string()` / `T::from_json_str(text)` / `v.show_string()`; arrays `json::array_to_string` / `array_from_str`. `E_DERIVE_*`.
+`json::to_string(c)` / `let c : Conf = json::from_str(text)?` (`$.port: expected integer (Int), found string`), `fmt::show(c)`. Field `rename`, `default = <expr>`, `skip`, `omit_default`; type also `rename_all`, `tag`, `content`. Enums: `"Empty"`, `{"Circle":1.5}`, `{"Rect":[1.0,2.0]}`. Generic: `v.to_json_string()` / `T::from_json_str(text)` / `v.show_string()`; arrays `json::array_to_string` / `array_from_str`.
+`FromTree`: `T::read_tree(Some(node), prev)` (`json::TreeNode`), reuses `prev`.
 
 ### dyn | dyn_trait | §3.2 | `dyn Trait`
 Trait objects; `x as dyn T`; object-safe traits only; `!Send`.

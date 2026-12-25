@@ -13,6 +13,8 @@ set -eu
 #  3. the entry points that reuse or print source: check --json (diagnostic
 #     positions), check --server (repeated overlays), lint / lint --fix, fmt,
 #     query defs / analyze, extract-lean.
+# `#derive(FromTree)` (tree/) runs in 1 and 2: its values, what it shares with
+# the last value and random changes, native and Wasm32, and across packages.
 PIONC="${1:-}"
 if [ -z "$PIONC" ] || [ ! -x "$PIONC" ]; then
   echo "usage: $0 <path-to-pionc>" >&2
@@ -148,6 +150,9 @@ echo "json e2e: $SUMMARY"
 [ "$SUMMARY" = "floats ok 7883 round-trip; normal identical to serde 7785 / 7785" ] || fail "float corpus: $SUMMARY"
 "$APP" show > "$W/show.txt"
 same "$E2E/expected.show.txt" "$W/show.txt" "Show output differs"
+"$PIONC" build -o "$W/tree.exe" "$E2E/tree" || fail "build the FromTree fixture"
+"$W/tree.exe" > "$W/tree.txt" || fail "FromTree fixture: $(cat "$W/tree.txt")"
+same "$E2E/expected.tree.txt" "$W/tree.txt" "FromTree output differs"
 
 if command -v node >/dev/null 2>&1; then
   "$PIONC" build --target wasm32 -o "$W/derive_app.wasm" "$E2E/app" || fail "build wasm32"
@@ -155,6 +160,9 @@ if command -v node >/dev/null 2>&1; then
   same "$W/enc.txt" "$W/wenc.txt" "wasm32 encode differs from native"
   node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$W/derive_app.wasm" dec > "$W/wdec.txt"
   same "$E2E/expected.dec.txt" "$W/wdec.txt" "wasm32 decode differs"
+  "$PIONC" build --target wasm32 -o "$W/tree.wasm" "$E2E/tree" || fail "build the FromTree fixture for wasm32"
+  node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$W/tree.wasm" > "$W/wtree.txt" || fail "wasm32 FromTree fixture: $(cat "$W/wtree.txt")"
+  same "$E2E/expected.tree.txt" "$W/wtree.txt" "wasm32 FromTree output differs"
   FLOATS="$E2E/oracle/serde.floats.txt"
   if command -v cygpath >/dev/null 2>&1; then FLOATS=$(cygpath -m "$FLOATS"); fi
   WOUT=$(out_of node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$W/derive_app.wasm" floats "$FLOATS")
@@ -168,6 +176,7 @@ fi
 mkdir -p "$W/xp/lib" "$W/xp/b" "$W/xp/c" "$W/xp/app/src" "$W/xp/tiny" "$W/xp/tapp/src" \
   "$W/xp/dlib" "$W/xp/dapp/src" "$W/xp/dstub/src" "$W/xp/alt" "$W/xp/plib" "$W/xp/papp/src" \
   "$W/xp/alt2" "$W/xp/qlib" "$W/xp/qlibapp/src" "$W/xp/glib" "$W/xp/glibapp/src" \
+  "$W/xp/trlib" "$W/xp/trmid" "$W/xp/trapp/src" \
   "$W/xp/olib" "$W/xp/oapp/src" "$W/xp/iapp/src" \
   "$W/p/src" "$W/bad/src" "$W/ver/src"
 # put <file>: `cat > file` for a here-document, in the shell.
@@ -473,6 +482,103 @@ OUT=$(PION_STRICT_STUB=1 PION_CACHE_DIR="$W/cas_strict" "$PIONC" build --release
 if command -v node >/dev/null 2>&1; then
   "$PIONC" build --target wasm32 -o "$W/dapp.wasm" "$W/xp/dapp" || fail "generic #json(default) wasm32 build"
   [ "$(out_of node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$W/dapp.wasm")" = "$DA_WANT" ] || fail "generic #json(default) wasm32 output"
+fi
+# `#derive(FromTree)` across packages: `read_tree` has the tree as its type
+# parameter, so a dependent makes its own copy, which calls the library's
+# private `d__default_*` and other packages' `read_tree` / `read_tree_list`.
+write_toml trlib
+put "$W/xp/trlib/a.pion" <<'EOF'
+import "json" as j
+import "fmt" as x
+
+let BASE : Int = 40
+
+fn dflt() -> String {
+  x::show(BASE + 2)
+}
+
+#derive(FromTree)
+pub struct Item {
+  pub name : String
+  #json(default = dflt())
+  pub note : String
+}
+
+#derive(FromTree)
+#json(entry)
+pub struct Row {
+  pub key : String
+  pub item : Item
+}
+
+pub fn parsed(t : String) -> j::JsonValue {
+  match j::parse(t) {
+    Ok(v) => v
+    Err(e) => panic(e)
+  }
+}
+EOF
+put "$W/xp/trlib/z.pion" <<'EOF'
+import "json" as x
+
+pub fn enc(n : Int) -> String {
+  x::to_string(n)
+}
+EOF
+write_toml trmid trlib
+put "$W/xp/trmid/b.pion" <<'EOF'
+import "trlib"
+import "json"
+
+#derive(FromTree)
+#json(rename_all = "camelCase")
+pub struct Page {
+  pub top_item : trlib::Item
+  pub opt : Option[trlib::Item]
+  pub items : ImmArray[trlib::Item]
+  pub rows : ImmArray[trlib::Row]
+}
+EOF
+write_toml trapp trmid trlib
+put "$W/xp/trapp/src/main.pion" <<'EOF'
+import "trmid"
+import "trlib"
+
+fn dflt() -> String {
+  "WRONG"
+}
+
+fn text(i : trlib::Item) -> String {
+  i.name + "/" + i.note
+}
+
+pub fn main(world : World) -> Int {
+  let v = trlib::parsed("{\"topItem\":{\"name\":\"t\"},\"items\":[{\"note\":\"n\"},3],\"rows\":{\"k\":{\"name\":\"r\"}}}")
+  let p = trmid::Page::read_tree(Some(v), None)
+  let q = trmid::Page::read_tree(Some(v), Some((v, p)))
+  for d in [p, q] {
+    let out = [text(d.top_item), if d.opt is None { "-" } else { "+" }]
+    for i in d.items {
+      out.push(text(i))
+    }
+    for r in d.rows {
+      out.push(r.key + ":" + text(r.item))
+    }
+    io_println(world, out.join(" ") + trlib::enc(1) + (if dflt() == "WRONG" { "" } else { "?" }))
+  }
+  0
+}
+EOF
+TR_WANT='t/42 - /n /42 k:r/421
+t/42 - /n /42 k:r/421'
+"$PIONC" build -o "$W/trapp.exe" "$W/xp/trapp" || fail "FromTree dependent build"
+[ "$(out_of "$W/trapp.exe")" = "$TR_WANT" ] || fail "FromTree dependent output: $(out_of "$W/trapp.exe")"
+OUT=$(PION_STRICT_STUB=1 PION_CACHE_DIR="$W/cas_strict" "$PIONC" build --release -o "$W/trapp2.exe" "$W/xp/trapp" 2>&1) ||
+  fail "FromTree PION_STRICT_STUB=1 --release build: $OUT"
+[ "$(out_of "$W/trapp2.exe")" = "$TR_WANT" ] || fail "FromTree PION_STRICT_STUB=1 --release output"
+if command -v node >/dev/null 2>&1; then
+  "$PIONC" build --target wasm32 -o "$W/trapp.wasm" "$W/xp/trapp" || fail "FromTree dependent wasm32 build"
+  [ "$(out_of node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$W/trapp.wasm")" = "$TR_WANT" ] || fail "FromTree dependent wasm32 output"
 fi
 # `omit_default` across packages: what the encoder leaves out is what the
 # decoder puts back, for generic and non-generic types, whether the attribute
