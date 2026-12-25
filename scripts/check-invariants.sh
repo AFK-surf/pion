@@ -156,7 +156,7 @@ def _pion_code_only(text: str) -> str:
 
 def _fn_spans(code: str) -> list:
     """(name, start, end) of each top-level `fn`."""
-    starts = [(m.group(1), m.start()) for m in re.finditer(r"^(?:pub )?fn ([A-Za-z0-9_]+)", code, re.M)]
+    starts = [(m.group(1), m.start()) for m in re.finditer(r"^(?:pub )?(?:unsafe )?fn ([A-Za-z0-9_]+)", code, re.M)]
     spans = []
     for k, (nm, st) in enumerate(starts):
         en = starts[k + 1][1] if k + 1 < len(starts) else len(code)
@@ -304,6 +304,8 @@ def check_cli_seams(files: dict) -> list:
             if re.search(r"\bfn\s+$", code[code.rfind("\n", 0, m.start()) + 1:m.start()]):
                 continue  # the `extern "C" fn` declaration itself
             fn = _fn_at(spans, m.start())
+            if fname == "provenance_drv.pion" and fn == "drv_prov_frame_plain":
+                continue  # hashes the opened file's buffer in place
             if fn != "drv_embed_read_opened":
                 errs.append(f"[embed-read] compiler/src/cli/{fname}:{line_of(m.start())} (fn `{fn}`) opens an embedded file outside `drv_embed_read_opened`")
         for m in re.finditer(r"\bdrv_embed_read_opened\s*\(", code):
@@ -356,6 +358,13 @@ def cli_seams_self_test() -> list:
         errs.append("cli seams self-test: allowed a different provenance reader")
     if not check_cli_seams({"main.pion": prov}):
         errs.append("cli seams self-test: allowed the provenance reader in another file")
+    frame = bad["embed read with_fp outside"].replace("fn other(", "unsafe fn drv_prov_frame_plain(")
+    if check_cli_seams({"provenance_drv.pion": frame}):
+        errs.append("cli seams self-test: rejected the provenance frame reader")
+    if not check_cli_seams({"main.pion": frame}):
+        errs.append("cli seams self-test: allowed the provenance frame reader in another file")
+    if not check_cli_seams({"provenance_drv.pion": frame + bad["embed read with_fp outside"].replace("fn other(", "unsafe fn other(")}):
+        errs.append("cli seams self-test: an unsafe fn hid behind the provenance frame reader")
     for label, src in bad.items():
         if not check_cli_seams({"embed_drv.pion" if "embed_drv" in label else "main.pion": src}):
             errs.append(f"cli seams self-test: not caught: {label}")

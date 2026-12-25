@@ -6852,6 +6852,69 @@ static void test_fs_lstat_kind(void) {
             assert(n == er[ei].want);
             free(b3);
         }
+        /* pion_cli_list_dir_stat: a file and a directory; no fingerprint on Windows. */
+        {
+            char ld[640], p1[700], p2[700];
+            snprintf(ld, sizeof(ld), "%s/list_kind", croot);
+            snprintf(p1, sizeof(p1), "%s/one", ld);
+            snprintf(p2, sizeof(p2), "%s/sub", ld);
+            assert(pion_fs_mkdir_excl(ld) == 0);
+            char *l0 = pion_cli_list_dir_stat(ld, 0);
+            assert(l0 && l0[0] == '\0');
+            free(l0);
+            f = fopen(p1, "wb");
+            assert(f && fputs("abc", f) >= 0);
+            fclose(f);
+            assert(pion_fs_mkdir_excl(p2) == 0);
+            char *ls = pion_cli_list_dir_stat(ld, 0);
+            assert(ls && strstr(ls, ":1\t") && strstr(ls, "\tone\n") && strstr(ls, "6:2\t\tsub\n"));
+#ifdef _WIN32
+            assert(strstr(ls, "6:1\t\tone\n"));
+#endif
+            free(ls);
+            assert(!pion_cli_list_dir_stat(p1, 0) && !pion_cli_list_dir_stat(miss, 0));
+            remove(p1);
+            pion_fs_rmdir(p2);
+            pion_fs_rmdir(ld);
+        }
+#ifndef _WIN32
+        /* pion_cli_list_dir_stat: every kind, the fingerprint of pion_cli_stat_fp,
+         * racy files marked, never through a symlink to a directory. */
+        {
+            char ld[640], p1[700], p2[700], p3[700], p4[700];
+            snprintf(ld, sizeof(ld), "%s/list_stat", croot);
+            snprintf(p1, sizeof(p1), "%s/f\tone\n", ld);
+            snprintf(p2, sizeof(p2), "%s/sub", ld);
+            snprintf(p3, sizeof(p3), "%s/ln", ld);
+            snprintf(p4, sizeof(p4), "%s/pipe", ld);
+            assert(mkdir(ld, 0755) == 0);
+            char *l0 = pion_cli_list_dir_stat(ld, 0);
+            assert(l0 && l0[0] == '\0');
+            free(l0);
+            f = fopen(p1, "wb");
+            assert(f && fputs("abc", f) >= 0);
+            fclose(f);
+            assert(mkdir(p2, 0755) == 0 && symlink("sub", p3) == 0 && mkfifo(p4, 0600) == 0);
+            for (int racy = 0; racy <= 1; racy++) {
+                char *ls = pion_cli_list_dir_stat(ld, racy ? 3600000 : 0);
+                char *fp = pion_cli_stat_fp(p1, racy ? 3600000 : 0);
+                assert(ls && fp && fp[0] == (racy ? 'r' : 's'));
+                char w[256];
+                snprintf(w, sizeof(w), "%zu:1\t%s\tf\tone\n\n", strlen(fp) + 9, fp);
+                assert(strstr(ls, w));
+                assert(strstr(ls, "6:2\t\tsub\n") && strstr(ls, "5:3\t\tln\n") && strstr(ls, "7:4\t\tpipe\n"));
+                free(fp);
+                free(ls);
+            }
+            assert(!pion_cli_list_dir_stat(p3, 0) && !pion_cli_list_dir_stat(p1, 0) && !pion_cli_list_dir_stat("", 0));
+            unlink(p1); rmdir(p2); unlink(p3); unlink(p4); rmdir(ld);
+        }
+#endif
+        assert(pion_cli_mem_contains("xinclude_str", 12, "include_") == 1);
+        assert(pion_cli_mem_contains("a\0_include_", 11, "include_") == 1);
+        assert(pion_cli_mem_contains("include_", 7, "include_") == 0);
+        assert(pion_cli_mem_contains("__include-_", 11, "include_") == 0);
+        assert(pion_cli_mem_contains(NULL, 0, "a") == 0 && pion_cli_mem_contains("a", 1, "") == 0);
         /* pion_cli_embed_read_with_fp: regular + embedded NUL + racy window + FIFO */
         {
             static const char emb_bin[7] = { 'a', 0, 'b', (char)0x80, (char)0xff, 'c', 'd' };

@@ -400,6 +400,34 @@ fn prov_drv_test_manifest_str(p : DrvProv) -> String {
 }
 
 ///|
+/// A file read straight into the hash and one read the long way (racy, or one
+/// that may embed another file) give the same tree digest, and an edit in the
+/// same instant as the one before is seen by the cached lookup.
+test "drv_prov_tree_sha256 plain and closely read files hash alike" (w : World) {
+  let d = cas_batch_test_dir(w)
+  let pkg = d + "/pkg"
+  let cas = d + "/cas"
+  let saved_racy = env_get(w, "PION_TEST_STAT_RACY_MS")
+  prov_drv_test_seed_ptree_pkg(w, pkg)
+  prov_drv_test_must_write(w, pkg + "/src/empty.pion", "")
+  prov_drv_test_must_write(w, pkg + "/src/nul.pion", "// a\u{0}b include_ 你好\n")
+  prov_drv_test_must_write(w, pkg + "/src/deep/er/plain_test.pion", "fn plain() -> Int { 1 }\n")
+  drv_setenv("PION_TEST_STAT_RACY_MS", "0")
+  let plain = prov_drv_test_must_tree(w, pkg, "", "plain")
+  drv_setenv("PION_TEST_STAT_RACY_MS", "3600000")
+  assert_eq(prov_drv_test_must_tree(w, pkg, "", "closely"), plain)
+  let mut last = plain
+  for v in ["2", "3", "4"] {
+    prov_drv_test_must_write(w, pkg + "/src/deep/er/plain_test.pion", "fn plain() -> Int { " + v + " }\n")
+    let now = prov_drv_test_must_tree(w, pkg, cas, "edit " + v)
+    assert_true(now != last, "an edit of the same length and instant must change the hash")
+    assert_eq(now, prov_drv_test_must_tree(w, pkg, "", "cold " + v))
+    last = now
+  }
+  prov_drv_test_restore_env("PION_TEST_STAT_RACY_MS", saved_racy)
+}
+
+///|
 test "drv_prov_tree_sha256 hstat cache hit, invalidation, symlink, corrupt, and FIFO" (w : World) {
   let d = cas_batch_test_dir(w)
   let pkg = d + "/pkg"
