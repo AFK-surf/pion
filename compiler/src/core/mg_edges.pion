@@ -1,0 +1,214 @@
+///|
+/// What the functions of a file call and name (`mut_global.pion`), as a row of the
+/// package record for builds that do not check the file again.
+
+///|
+/// A row `#edges\r<node key>\t<edge>...\r<node key>...`: what the bodies of one file reach,
+/// kept for builds that do not check the file again. They follow from the file and
+/// the declarations of the package and its imports. An edge has its text where the row
+/// first has it and its number from there on, once for each node (`mg_edge_text`).
+let MG_EDGES_MARK : String = "#edges"
+
+///|
+struct MgFileEdges {
+  /// For a file not checked now, the edges that were kept, by node.
+  kept : Option[Map[String, Array[String]]]
+  /// For a checked one, the row to keep.
+  out : StringBuilder
+  /// The number of each text in `out`, by number the edges it stands for and the last
+  /// node that has it, and the number first given to an edge or a run that starts with it.
+  nums : Map[String, Int]
+  runs : Array[Array[String]]
+  last : Array[Int]
+  first : Map[String, Int]
+  mut node : Int
+}
+
+///|
+fn mg_file_edges_new(
+  tc : TypeChecker, fi : Int, unchecked : Bool, cached : Array[Array[String]], out : Option[MgRows],
+) -> Option[MgFileEdges] {
+  let _ = out?
+  let row = StringBuilder::with_capacity(if unchecked { 0 } else { 8192 })
+  let mut kept : Option[Map[String, Array[String]]] = None
+  if unchecked {
+    let was = if fi < cached.length() { mg_edges_row(cached[fi]) } else { "" }
+    if was == "" { tc.fn_facts.missing = true }
+    kept = Some(mg_edges_read(tc, was))
+  } else {
+    row.write_string(MG_EDGES_MARK)
+  }
+  Some(MgFileEdges::{ kept, out: row, nums: Map([]), runs: [], last: [], first: Map([]), node: 0 })
+}
+
+///|
+/// The edges in a row by node, as `mg_node_edges` was given them, less repeats.
+fn mg_edges_read(tc : TypeChecker, row : String) -> Map[String, Array[String]] {
+  let kept : Map[String, Array[String]] = Map([])
+  let texts : Array[Array[String]] = []
+  let nodes = row.split("\r")
+  for i in 1..<nodes.length() {
+    let parts = nodes[i].split("\t")
+    // The calls under a lock come last, in a form of their own (`mg_lock_rows`).
+    if starts_with_str(parts[0], "lock:") { break }
+    // Defaults of one method of two traits share a node.
+    let edges = kept.get(parts[0]).unwrap_or([])
+    for k in 1..<parts.length() {
+      let e = parts[k]
+      if e != "" && e.code_unit_at(0) <= 57 {
+        match e.to_int() {
+          Some(n) if n >= 0 && n < texts.length() => edges.extend(texts[n])
+          _ => tc.fn_facts.missing = true
+        }
+        continue
+      }
+      let text = mg_edge_read(tc, e)
+      texts.push(text)
+      edges.extend(text)
+    }
+    kept.set(parts[0], edges)
+  }
+  kept
+}
+
+///|
+fn mg_edges_row(rows : Array[String]) -> String {
+  for l in rows { if starts_with_str(l, MG_EDGES_MARK) { return l } }
+  ""
+}
+
+///|
+/// Whether a file not checked now has kept edges: its trait calls count too, though
+/// the tables of this run lack them.
+fn mg_edges_recorded(check_file : Array[Bool], cached : Array[Array[String]]) -> Bool {
+  for fi in 0..check_file.length() {
+    if !check_file[fi] && fi < cached.length() && mg_edges_row(cached[fi]) != "" { return true }
+  }
+  false
+}
+
+///|
+fn mg_edges_kept(file : Option[MgFileEdges], key : String) -> Bool {
+  file is Some(f) && f.kept is Some(kept) && kept.contains(key)
+}
+
+///|
+/// The edges of node `key`: read back when its file is not checked now, found by
+/// `collect` otherwise.
+fn mg_node_edges(tc : TypeChecker, file : Option[MgFileEdges], key : String, collect : (Array[String]) -> Unit) -> Array[String] {
+  if file is Some(f) && f.kept is Some(kept) { return kept.get(key).unwrap_or([]) }
+  let edges : Array[String] = []
+  collect(edges)
+  if file is Some(f) && edges.length() > 0 {
+    f.node = f.node + 1
+    f.out.write_char('\r')
+    f.out.write_string(key)
+    let mut i = 0
+    while i < edges.length() {
+      let mut n = f.first.get(edges[i]).unwrap_or(-1)
+      let mut text = ""
+      if n < 0 || !mg_edges_at(edges, i, f.runs[n]) {
+        let known = n >= 0
+        let (t, next) = mg_edge_text(tc, edges, i)
+        n = f.nums.get(t).unwrap_or(-1)
+        if n < 0 {
+          n = f.last.length()
+          text = t
+          f.nums.set(t, n)
+          f.last.push(-1)
+          let run : Array[String] = []
+          for k in i..<next { run.push(edges[k]) }
+          f.runs.push(run)
+        }
+        if !known { f.first.set(edges[i], n) }
+      }
+      i = i + f.runs[n].length()
+      if f.last[n] != f.node {
+        f.last[n] = f.node
+        f.out.write_char('\t')
+        f.out.write_string(if text == "" { n.to_string() } else { text })
+      }
+    }
+  }
+  edges
+}
+
+///|
+fn mg_edges_at(edges : Array[String], i : Int, run : Array[String]) -> Bool {
+  if i + run.length() > edges.length() { return false }
+  for k, e in run { if edges[i + k] != e { return false } }
+  true
+}
+
+///|
+/// The text of the edge at `i` and of those after it that say the same of one name,
+/// and where the next begins:
+///   b:X      m:X  i:X
+///   x:P::X   m:P::X  i:P::X  ext:P:m:X  ext:P:i:X
+///   z:P:m:X  ext:P:m:X  ext:P:i:X
+///   z:P:c:X  ext:P:c:X  ext:P:f:X
+/// A `tpi_ty:` edge names its type by a number of this run (`tc.mg_tp_inst_tys`);
+/// its text has the type itself.
+fn mg_edge_text(tc : TypeChecker, edges : Array[String], i : Int) -> (String, Int) {
+  let e = edges[i]
+  let n = e.length()
+  if starts_with_str(e, "tpi_ty:") {
+    let mut idx = 0
+    let mut k = 7
+    while e.code_unit_at(k) != 124 { idx = idx * 10 + e.code_unit_at(k) - 48; k = k + 1 }
+    let sb = StringBuilder::new()
+    sb.write_string("tpi_ty:")
+    ty_code_write(sb, tc.mg_tp_inst_tys[idx])
+    sb.write_substring(e, k, n)
+    return (sb.to_string(), i + 1)
+  }
+  if i + 1 >= edges.length() || edges[i + 1].length() != n { return (e, i + 1) }
+  if starts_with_str(e, "m:") {
+    let name = slice_str(e, 2, n)
+    if edges[i + 1] != "i:" + name { return (e, i + 1) }
+    if i + 3 < edges.length() && edges[i + 2].length() == n + 3 && starts_with_str(edges[i + 2], "ext:") {
+      let all = mg_edge_read(tc, "x:" + name)
+      if edges[i + 2] == all[2] && edges[i + 3] == all[3] { return ("x:" + name, i + 4) }
+    }
+    return ("b:" + name, i + 2)
+  }
+  if starts_with_str(e, "ext:") {
+    let z = "z:" + slice_str(e, 4, n)
+    let all = mg_edge_read(tc, z)
+    if all[0] == e && all[1] == edges[i + 1] { return (z, i + 2) }
+  }
+  (e, i + 1)
+}
+
+///|
+/// The edges that `text` of `mg_edge_text` stands for.
+fn mg_edge_read(tc : TypeChecker, text : String) -> Array[String] {
+  let n = text.length()
+  let name = slice_str(text, 2, n)
+  if starts_with_str(text, "b:") { return ["m:" + name, "i:" + name] }
+  if starts_with_str(text, "x:") {
+    let at = name.index_of("::")
+    let ext = "ext:" + slice_str(name, 0, at)
+    let rest = slice_str(name, at + 2, name.length())
+    return ["m:" + name, "i:" + name, ext + ":m:" + rest, ext + ":i:" + rest]
+  }
+  if starts_with_str(text, "z:") {
+    let at = name.index_of(":")
+    let kind = slice_str(name, at, at + 3)
+    let ext = "ext:" + slice_str(name, 0, at)
+    let rest = slice_str(name, at + 3, name.length())
+    return [ext + kind + rest, ext + (if kind == ":c:" { ":f:" } else { ":i:" }) + rest]
+  }
+  if starts_with_str(text, "tpi_ty:") {
+    let (code, slot) = mg_split_pipe(slice_str(text, 7, n))
+    match ty_code_read_all(code) {
+      Some(ts) if ts.length() == 1 => {
+        tc.mg_tp_inst_tys.push(ts[0])
+        return ["tpi_ty:" + (tc.mg_tp_inst_tys.length() - 1).to_string() + "|" + slot]
+      }
+      _ => tc.fn_facts.missing = true
+    }
+    return []
+  }
+  [text]
+}
