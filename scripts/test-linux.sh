@@ -1096,6 +1096,8 @@ PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/pionc_check_server/run_e2e.sh" "$PIONC
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/check_stub_parity/run_e2e.sh" "$PIONC"  # shard 1
 # Seeded single-edit differential oracle: warm `check --server` vs cold `check --json`, warm vs empty CAS native + wasm32 builds (8 edit classes).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/cas_incremental_oracle/run_e2e.sh" "$PIONC"  # shard 0
+# A package above the group threshold: after each edit, warm == cold (program, objects, record), and only the units it reaches are made.
+PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/pkg_units_incremental/run_e2e.sh" "$PIONC"  # shard 0
 E2E
 # Every std/<pkg>/e2e/run_e2e.sh except the tls_client / fetch groups' own
 # (scripts/std-pkgs.sh): std/fs, std/os, std/proc, std/term today. Their

@@ -215,6 +215,7 @@ fn drv_ws_split_hit_chunks(
   cache_dir : String,
   chunk_keys : Array[String],
   miss_objs : Array[String],
+  want_reach : Bool,
 ) -> (Array[String], Array[String]) {
   let staged_objs : Map[String, Bool] = Map::new()
   for mo in miss_objs {
@@ -227,6 +228,7 @@ fn drv_ws_split_hit_chunks(
     if !staged_objs.contains(co) {
       hit_keys.push(ck)
       hit_objs.push(co)
+      if want_reach { hit_objs.push(cache_dir + "/ssa/" + ck + ".reach") }
     }
   }
   (hit_keys, hit_objs)
@@ -630,7 +632,7 @@ fn drv_ws_write_pkg_spec(
   monos_path~ : String = "", elig_paths~ : Array[String] = [],
   embed_pre~ : String = "",
   reach_key~ : String = "",
-  simd_key~ : String = "",
+  simd_key~ : String = "", reuse_env~ : String = "",
 ) -> Result[Unit, String] {
   let pkg_indices : Array[Int] = []
   let deps_t = trans_dep_topo[pkg_topo_idx]
@@ -679,6 +681,7 @@ fn drv_ws_write_pkg_spec(
   for mp in elig_paths { drv_ws_spec_kv(sb, "ELIG_MONO", mp) }
   drv_ws_spec_opt_kv(sb, "SYMS_PATH", syms_path)
   if simd_key.length() > 0 { drv_ws_spec_raw(sb, "SIMD_KEY", simd_key) }
+  drv_ws_spec_opt_kv(sb, "REUSE_ENV", reuse_env)
   drv_ws_spec_kv(sb, "PKG_CWD", pkg_cwd)
   drv_ws_spec_kv(sb, "SIG_PATH", sig_path)
   drv_ws_spec_kv(sb, "STUB_PATH", stub_path)
@@ -960,7 +963,8 @@ fn drv_ws_run_slices(
   world : World, waves : Array[Array[Int]], concurrency : Int, cache : String, stage : String,
   result_prefix : String, parent : Int64, tasks : Int64, events : Int64,
   pkg_idx : Int, pkg_gen : Int, slq_prefix : String,
-  totals : Array[Int64], join : (Int, Int) -> Bool, emit : (Int, Array[Int64]) -> Result[(DrvUnitChunks, Bool), String],
+  totals : Array[Int64], join : (Int, Int) -> Bool, reuse : (Int) -> Option[(DrvUnitChunks, Bool)],
+  made : (Int, DrvUnitChunks, Bool) -> Unit, emit : (Int, Array[Int64]) -> Result[(DrvUnitChunks, Bool), String],
 ) -> Result[(DrvUnitChunks, Bool), String] {
   let base = if stage == "" { cache + "/ssa/" } else { stage + "/" }
   let out = drv_ws_empty_chunks()
@@ -977,12 +981,13 @@ fn drv_ws_run_slices(
     }
     part
   }
-  let accept = fn(part : Result[(DrvUnitChunks, Bool), String]) -> Unit {
+  let accept = fn(si : Int, part : Result[(DrvUnitChunks, Bool), String]) -> Unit {
     match part {
       Err(e) => if err == "" { err = e }
       Ok((st, used_simd)) => {
         if used_simd { any_ext_simd = true }
         if err == "" {
+          made(si, st, used_simd)
           drv_ws_append_slice(out, st)
         } else if slq_prefix == "" { drv_remove_files(world, st.ssas, 0) }
       }
@@ -990,13 +995,20 @@ fn drv_ws_run_slices(
   }
   for wave in waves {
     if err != "" { break }
-    let count = wave.length()
-    let parts : Array[Option[Result[(DrvUnitChunks, Bool), String]]] = Array::make(count, None)
+    let all = wave.length()
+    let parts : Array[Option[Result[(DrvUnitChunks, Bool), String]]] = Array::make(all, None)
+    let order : Array[Int] = []
+    for i in drv_ws_heaviest_first(wave) {
+      match reuse(lo + i) {
+        Some(part) => parts[i] = Some(Ok(part))
+        None => order.push(i)
+      }
+    }
+    let count = order.length()
     let pids : Array[Int64] = []
     let queue = if concurrency > 1 && count > 1 { unsafe { c_cli_pipe(1) } } else { -1L }
     let next = queue >> 32
     let mut queued = 0
-    let order = drv_ws_heaviest_first(wave)
     if queue >= 0L {
       while queued < count && (unsafe { c_cli_pipe_put(queue & 4294967295L, order[queued]) }) == 0 { queued = queued + 1 }
       // No writer is left, so an empty queue reads as its end.
@@ -1056,15 +1068,15 @@ fn drv_ws_run_slices(
     // Even on error, reap every worker and consume every result.
     let mut ok = true
     for pid in pids { if (unsafe { c_cli_wait_worker(pid) }) != 0 { ok = false } }
-    for i in 0..<count {
+    for i in 0..<all {
       if parts[i] is Some(part) {
-        accept(part)
+        accept(lo + i, part)
       } else if queued > 0 {
         let path = result_prefix + (lo + i).to_string() + ".txt"
         let body = fs_read(world, path)
         let _ = fs_remove(world, path)
         let m = drv_ws_slice_metrics(totals.length() > 0)
-        accept(match body {
+        accept(lo + i, match body {
           Ok(t) => drv_ws_read_slice(t, base, cache, m)
           _ => Err("ERR\nslice worker failed")
         })
@@ -1073,10 +1085,10 @@ fn drv_ws_run_slices(
     }
     if !ok && err == "" { err = "ERR\nslice worker failed" }
     // `join` also clears what the units staged, so it runs on errors too.
-    if !join(lo, lo + count) && err == "" { err = "ERR\nmissing instance requests" }
-    lo = lo + count
+    if !join(lo, lo + all) && err == "" { err = "ERR\nmissing instance requests" }
+    lo = lo + all
   }
-  if err == "" { accept(run(lo)) }
+  if err == "" { accept(lo, match reuse(lo) { Some(part) => Ok(part); None => run(lo) }) }
   if err != "" {
     if slq_prefix == "" { drv_remove_files(world, out.ssas, 0) }
     return Err(err)
@@ -1104,10 +1116,10 @@ fn drv_ws_emit_package(
   concurrency~ : Int = 1, prefix~ : String = "", parent~ : Int64 = 0L,
   tasks~ : Int64 = -1L, events~ : Int64 = -1L,
   pkg_idx~ : Int = -1, pkg_gen~ : Int = 0, slq_prefix~ : String = "",
-  syms_alt_path~ : String = "", rec_path~ : String = "", rec_out~ : Array[String] = [],
+  syms_alt_path~ : String = "", rec_path~ : String = "", rec_out~ : Array[String] = [], reuse_env~ : String = "",
 ) -> Result[(String, Option[DrvUnitChunks], Bool), String] {
   let groups = if drv_ws_pkg_grouped(is_wasm, split, keep, fp, cr.pkg.files.length()) {
-    Some(qbe_pkg_groups(cr.pkg, cr.tc, release, target, embed))
+    Some(qbe_pkg_groups(cr.pkg, cr.tc, release, target, embed, hash=drv_sha256_str))
   } else {
     None
   }
@@ -1141,6 +1153,8 @@ fn drv_ws_emit_package(
       } else if groups is Some(gs) {
         qbe_pkg_groups_request(gs, si, res.mono_requests)
       }
+    } else if groups is Some(gs) {
+      qbe_pkg_groups_request(gs, si, res.emitted_monos)
     } else if use_up_monos {
       for sym in res.emitted_monos { monos_out.push(sym) }
     }
@@ -1219,10 +1233,29 @@ fn drv_ws_emit_package(
       Some(gs) => qbe_pkg_unit_waves(gs)
       None => []
     }
+    let units = match groups {
+      Some(gs) => Some(pkg_units_new(world, cache, fp, if syms || all { "" } else { reuse_env }, node, cr, gs, embed))
+      None => None
+    }
+    let taken : Map[Int, Bool] = Map::new()
+    let sha_memo : Map[String, String] = Map::new()
+    let usable = fn(key : String) -> Bool {
+      !bad.contains(key) && drv_verify_cached_chunk_obj(world, cache, key, sha_memo, []) &&
+        (!reach || drv_is_nonempty_regular_file(world, cache + "/ssa/" + key + ".reach"))
+    }
+    let reuse = fn(si : Int) -> Option[(DrvUnitChunks, Bool)] {
+      let (keys, simd) = pkg_unit_reuse(units?, si, usable)?
+      taken.set(si, true)
+      Some((DrvUnitChunks::{ ..drv_ws_empty_chunks(), keys }, simd))
+    }
+    let made = fn(si : Int, st : DrvUnitChunks, simd : Bool) -> Unit {
+      if units is Some(u) { pkg_unit_made(u, si, st.keys, simd) }
+    }
     let join = fn(lo : Int, hi : Int) -> Bool {
       let mut ok = true
       if fork_slices {
         for si in lo..<hi {
+          if taken.contains(si) { continue }
           let path = drv_ws_requests_path(prefix, si)
           match (fs_read(world, path), groups) {
             (Ok(txt), Some(gs)) => qbe_pkg_unit_read(gs, si, txt)
@@ -1233,7 +1266,7 @@ fn drv_ws_emit_package(
       }
       ok
     }
-    let staged = drv_ws_run_slices(world, waves, if fork_slices { concurrency } else { 1 }, cache, stage, prefix, parent, tasks, events, pkg_idx, pkg_gen, slq_prefix, metrics, join, stage_one)
+    let staged = drv_ws_run_slices(world, waves, if fork_slices { concurrency } else { 1 }, cache, stage, prefix, parent, tasks, events, pkg_idx, pkg_gen, slq_prefix, metrics, join, reuse, made, stage_one)
     let syms_parts : Option[Array[String]] = if stage_slice_syms {
       if staged is Ok(_) {
         drv_ws_collect_slice_syms(world, prefix, count)
@@ -1252,6 +1285,11 @@ fn drv_ws_emit_package(
         Err("ERR\nmissing slice syms")
       }
       Ok((st, used_simd)) => {
+        if units is Some(u) {
+          if use_up_monos { for sym in qbe_pkg_emitted_monos(u.groups) { monos_out.push(sym) } }
+          pkg_rec_stage(world, rec_path, rec_out, pkg_rec_text(fp, node, u))
+          pkg_units_trace(world, node.declared_name, taken.length(), count)
+        }
         if syms_parts is Some(parts) {
           let merged = drv_ws_merge_slice_syms(parts)
           let dst_syms = if used_simd && syms_alt_path.length() > 0 { syms_alt_path } else { syms_path }
@@ -1264,9 +1302,6 @@ fn drv_ws_emit_package(
       }
       Err(e) => Err(e)
     }
-  }
-  if groups is Some(gs) && result is Ok(_) {
-    pkg_rec_stage(world, rec_path, rec_out, pkg_rec_text(fp, node, cr.pkg, gs))
   }
   if want {
     metrics[6] = metrics[6] + lower
@@ -1455,6 +1490,7 @@ fn drv_run_ws_pkg_worker(world : World, args : Array[String]) -> Int {
   let mut no_inline_rc = false
   let mut syms_path = ""
   let mut simd_key = ""
+  let mut reuse_env = ""
   let mut monos_path = ""
   let elig_paths : Array[String] = []
   let mut reach_key = ""
@@ -1518,6 +1554,7 @@ fn drv_run_ws_pkg_worker(world : World, args : Array[String]) -> Int {
           "NO_INLINE_RC" => no_inline_rc = v == "1"
           "SYMS_PATH" => syms_path = drv_ws_spec_unescape(v)
           "SIMD_KEY" => simd_key = v
+          "REUSE_ENV" => reuse_env = drv_ws_spec_unescape(v)
           "MONOS_PATH" => monos_path = drv_ws_spec_unescape(v)
           "ELIG_MONO" => elig_paths.push(drv_ws_spec_unescape(v))
           "REACH_KEY" => reach_key = drv_ws_spec_unescape(v)
@@ -1685,7 +1722,7 @@ fn drv_run_ws_pkg_worker(world : World, args : Array[String]) -> Int {
     no_main, init_symbol, j2_mask, syms_path.length() > 0, syms_path, no_inline_rc, embed_tbl, pass_m,
     true, keep_ssa, chunk_cache_dir, chunk_fp, chunk_stage_dir, bad_chunks, reach_key.length() > 0, false,
     upstream_monos=upstream, monos_out=monos, use_up_monos=monos_path != "",
-    syms_alt_path=syms_alt_path, rec_path=result_path + ".rec",
+    syms_alt_path=syms_alt_path, rec_path=result_path + ".rec", reuse_env=reuse_env,
   ) {
     Err(e) => {
       let _ = drv_ws_write_worker_result(world, result_path, e)
@@ -2710,6 +2747,7 @@ fn drv_ws_fork_worker_loop(
     let elig_paths : Array[String] = []
     let mut task_gen = 0
     let mut use_split = false
+    let mut reuse_env = ""
     let mut embed_pre = embed_resolved_empty()
     let bad_chunks : Map[String, Bool] = Map::new()
     for ln in drv_split_lines(task_txt) {
@@ -2728,6 +2766,7 @@ fn drv_ws_fork_worker_loop(
           "SSA" => ssa_path = drv_ws_spec_unescape(v)
           "SIG" => sig_path = drv_ws_spec_unescape(v)
           "SPLIT" => use_split = v == "1"
+          "REUSE_ENV" => reuse_env = drv_ws_spec_unescape(v)
           "EMBED_PRE" => embed_pre = drv_ws_spec_decode_embed_pre(v)
           "BAD_CHUNK" => bad_chunks.set(v, true)
           _ => ()
@@ -2867,7 +2906,7 @@ fn drv_ws_fork_worker_loop(
       slq_prefix=if ssa_stage_dir != "" && task_gen > 0 && use_split && !is_wasm && !keep_native_ssa {
         stage_dir + "/fork_slq_" + task_id + "_"
       } else { "" },
-      syms_alt_path=syms_alt_path, rec_path=res_path + ".rec",
+      syms_alt_path=syms_alt_path, rec_path=res_path + ".rec", reuse_env=reuse_env,
     )
     cr.tc.stub_pir_fn_cache = Map([])
     cr.tc.stub_def_clo_sites = Map([])
@@ -3508,7 +3547,9 @@ fn drv_ws_run_dag_ex(
     }
   }
 
-  let compute_pkg_key = fn(idx : Int) -> Result[String, String] {
+  // What a package's key holds besides its sources: the upstream interfaces and
+  // options, and the target.
+  let pkg_env = fn(idx : Int) -> (Array[String], String) {
     let node = nodes[topo_order[idx]]
     let is_entry = !is_lib_only && idx == n - 1
     let upstream_sigs : Array[String] = []
@@ -3561,6 +3602,22 @@ fn drv_ws_run_dag_ex(
       }
       qbe_target
     }
+    (upstream_sigs, target_key)
+  }
+
+  // `reuse_env` of `drv_ws_emit_package`: what decides its units besides itself.
+  let pkg_reuse_env = fn(idx : Int) -> String {
+    let node = nodes[topo_order[idx]]
+    if !drv_ws_pkg_grouped(is_wasm, allow_split, keep_native_ssa, chunk_fp, node.paths.length()) { return "" }
+    let (upstream_sigs, target_key) = pkg_env(idx)
+    for name in trans.topo_names[idx] { upstream_sigs.push("__pion_topo__:" + name) }
+    let key = cas_compute_key_with(node.name, [], [], upstream_sigs, target_key, release, compiler_fp, drv_sha256_str)
+    drv_extsimd_key(compiler_fp, key, use_ext_simd) + ":" + key + ":" + chunk_fp + ":" + j2_mask.to_string()
+  }
+
+  let compute_pkg_key = fn(idx : Int) -> Result[String, String] {
+    let node = nodes[topo_order[idx]]
+    let (upstream_sigs, target_key) = pkg_env(idx)
     let rel_paths = drv_cas_rel_paths(node)
     let mut k0 = ""
     if node.sources.length() < node.paths.length() {
@@ -4350,7 +4407,7 @@ fn drv_ws_run_dag_ex(
         pkg_embed[idx].table, m, allow_split, keep_native_ssa, cache_dir, chunk_fp, ssa_stage_dir,
         dag_bad_chunks, want_reach, all,
         upstream_monos=upstream, monos_out=monos, use_up_monos=use_up_monos,
-        syms_alt_path=syms_alt_path, rec_out=pkg_recs[idx],
+        syms_alt_path=syms_alt_path, rec_out=pkg_recs[idx], reuse_env=pkg_reuse_env(idx),
       )
     }
     let emitted = emit_pkg(pin.lock_handle < 0L, pass_m)
@@ -4448,7 +4505,7 @@ fn drv_ws_run_dag_ex(
         Ok(st0) =>
           if st0.keys.length() > 1 {
             let mut st = st0
-            let (hit_keys, hit_objs) = drv_ws_split_hit_chunks(cache_dir, st.keys, st.objs)
+            let (hit_keys, hit_objs) = drv_ws_split_hit_chunks(cache_dir, st.keys, st.objs, want_reach)
             if hit_keys.length() > 0 &&
               (pin.lock_handle < 0L || !drv_cas_pin_and_verify(world, cache_dir, pin, hit_keys, hit_objs)) {
               drv_remove_files(world, st.ssas, 0)
@@ -4825,7 +4882,7 @@ fn drv_ws_run_dag_ex(
           } else {
             let mut chunk_ok = true
             if saw_split {
-              let (hit_keys, hit_objs) = drv_ws_split_hit_chunks(cache_dir, w_chunk_keys, w_miss_objs)
+              let (hit_keys, hit_objs) = drv_ws_split_hit_chunks(cache_dir, w_chunk_keys, w_miss_objs, want_reach)
               if hit_keys.length() > 0 {
                 let mut all_hits_ok = pin.lock_handle >= 0L &&
                   drv_cas_pin_and_verify(world, cache_dir, pin, hit_keys, hit_objs)
@@ -5335,6 +5392,7 @@ fn drv_ws_run_dag_ex(
     if pkg_k0[idx].length() > 0 { drv_ws_spec_raw(sb, "K0", pkg_k0[idx]) }
     drv_ws_spec_kv(sb, "SSA", pkg_ssa_paths[idx])
     drv_ws_spec_kv(sb, "SIG", pkg_sig_paths[idx])
+    drv_ws_spec_opt_kv(sb, "REUSE_ENV", pkg_reuse_env(idx))
     drv_ws_spec_flag(sb, "SPLIT", allow_split && pin.lock_handle >= 0L && pkg_chunk_retries[idx] < 2)
     if pkg_embed[idx].reqs_text.length() > 0 {
       drv_ws_spec_raw(sb, "EMBED_PRE", embed_hex_encode(embed_res_pack(pkg_embed[idx])))
@@ -5909,7 +5967,7 @@ fn drv_ws_run_dag_ex(
         embed_key=key,
         embed_pre=if pkg_embed[idx].reqs_text.length() > 0 { embed_res_pack(pkg_embed[idx]) } else { "" },
         reach_key=if want_reach && !is_wasm { key } else { "" },
-        simd_key=pkg_simd_key(pkg_base_keys[idx]),
+        simd_key=pkg_simd_key(pkg_base_keys[idx]), reuse_env=pkg_reuse_env(idx),
       ) {
         Err(_) => {
           can_spawn = false

@@ -30,8 +30,13 @@ struct PkgAnswer {
 /// Answers for all units of one process.
 struct PkgJudge {
   g : QbeGen
+  pkg : Package
+  /// SHA-256 in hex, by the fastest way the host has.
+  hash : (String) -> String
   scratch : PkgAsks
   files : Map[String, Int]
+  /// The trait of each impl method, by its position.
+  traits : Map[String, String]
   answers : Map[String, PkgAnswer]
   masks : Map[String, Int64]
   effs : Map[String, Array[String]]
@@ -66,12 +71,18 @@ fn pkg_asks_new(judge : Option[PkgJudge]) -> PkgAsks {
 }
 
 ///|
-fn pkg_judge_new(g : QbeGen, pkg : Package) -> PkgJudge {
+fn pkg_judge_new(g : QbeGen, pkg : Package, hash : (String) -> String) -> PkgJudge {
   let scratch = pkg_asks_new(None)
   pir_get_lg(g).asks = Some(scratch)
   let files : Map[String, Int] = Map([])
-  for i, f in pkg.files { files.set(f.path, i) }
-  PkgJudge::{ g, scratch, files, answers: Map([]), masks: Map([]), effs: Map([]), cands: Map([]), bodies: Map([]), lines: Map([]) }
+  let traits : Map[String, String] = Map([])
+  for i, f in pkg.files {
+    files.set(f.path, i)
+    for d in f.decls {
+      if d is DImpl(id) { for fd in id.methods { traits.set(span_key(fd.span), id.trait_name) } }
+    }
+  }
+  PkgJudge::{ g, pkg, hash, scratch, files, traits, answers: Map([]), masks: Map([]), effs: Map([]), cands: Map([]), bodies: Map([]), lines: Map([]) }
 }
 
 ///|
@@ -150,6 +161,30 @@ fn pkg_ask_bool(a : PkgAsks, q : String, eval : (QbeGen, LG) -> Bool) -> Bool {
 }
 
 ///|
+fn pkg_ask_noescape(a : PkgAsks, key : String) -> Int64 {
+  pkg_ask_mask(a, "N" + key, fn(g, lg) { pir_get_noescape_mask(g, lg, key) })
+}
+
+///|
+fn pkg_ask_agg_noescape(a : PkgAsks, key : String) -> Int64 {
+  pkg_ask_mask(a, "A" + key, fn(g, lg) { pir_get_agg_noescape_mask(g, lg, key) })
+}
+
+///|
+fn pkg_ask_immortal_ret(a : PkgAsks, key : String) -> Bool {
+  pkg_ask_bool(a, "T" + key, fn(g, lg) { pir_callee_returns_immortal_str(g, lg, key) })
+}
+
+///|
+fn pkg_ask_may_pass(a : PkgAsks, item : String, fd : FnDecl) -> Bool {
+  let at = match a.judge { Some(j) => pkg_fn_at(j, fd); None => "" }
+  pkg_ask_bool(a, "S" + at, fn(g, lg) {
+    pkg_asks_read(g, lg, g.tc.pkg_name, fd)
+    qbe_sret_fn_may_pass(g, g.tc.pkg_name, item, g.tc, fd)
+  })
+}
+
+///|
 fn pkg_ask_no_arr_mut(a : PkgAsks, key : String, req_kind : Int, mut_field : String, bk : Int, ety : Ty) -> Bool {
   let sb = StringBuilder()
   sb.write_string("M" + key + " " + req_kind.to_string() + " " + mut_field + " " + bk.to_string() + " ")
@@ -198,29 +233,31 @@ fn pkg_bodies_digest(j : PkgJudge, fds : Array[FnDecl]) -> String {
     all.push(match j.bodies.get(k) {
       Some(d) => d
       None => {
-        let d = pkg_body_digest(fd)
+        let d = pkg_body_digest(j, fd)
         j.bodies.set(k, d)
         d
       }
     })
   }
-  if all.length() == 1 { all[0] } else { slice_str(cas_sha256_hex(all.join(" ")), 0, 32) }
+  if all.length() == 1 { all[0] } else { pkg_digest(j, all.join(" ")) }
 }
 
 ///|
-/// A body as `generic_body_digest` writes it: with the lines that code
-/// generation can read, and no others.
-fn pkg_body_digest(fd : FnDecl) -> String {
+/// A body with the lines that reach its code: those of its panics. The lines of
+/// declarations and closures go to `.syms` alone.
+fn pkg_body_digest(j : PkgJudge, fd : FnDecl) -> String {
   let sb = StringBuilder()
   let loc = StubLocCtx::{
-    ..stub_loc_disabled(), enabled: true, generic_symbol_lines: true, cur_file: "@unit",
+    ..stub_loc_disabled(), enabled: true, cur_file: "@unit",
     last_raw_file: fd.span.file, last_san_file: "@unit", verify: fd.is_verify || fd.is_verify_opaque,
   }
   sb.write_string(stub_fn_key(fd) + "\n")
-  if fd.type_params.length() > 0 { stub_write_loc(sb, loc, fd.span) }
   stub_write_stmts_loc(sb, loc, fd.body)
-  slice_str(cas_sha256_hex(sb.to_string()), 0, 32)
+  pkg_digest(j, sb.to_string())
 }
+
+///|
+fn pkg_digest(j : PkgJudge, text : String) -> String { slice_str((j.hash)(text), 0, 32) }
 
 ///|
 /// A unit names or lowers `fd` of `cpkg`.
@@ -228,14 +265,31 @@ fn pkg_asks_body(lg : LG, cpkg : String, fd : FnDecl) -> Unit {
   let a = match lg.asks { Some(a) if a.judge is Some(_) => a; _ => return }
   let j = match a.judge { Some(j) => j; None => return }
   if cpkg != "" && cpkg != j.g.tc.pkg_name { return }
-  let generic = fd.type_params.length() > 0
-  if !generic && a.own.contains(fd.span.file) { return }
-  let at = j.files.get(fd.span.file).unwrap_or(-1).to_string()
-  let q = (if generic { "G" } else { "B" }) + at + " " + stub_fn_key(fd)
-  if generic && a.asked.contains(q) { return }
+  if fd.type_params.length() == 0 && a.own.contains(fd.span.file) { return }
+  pkg_ask_body(a, j, fd)
+}
+
+///|
+/// Names `fd` for `pkg_named_fn`: `<file> <name>`, or `<file> <trait> <name>` in
+/// an impl, since a type may have a method of that name besides those of its impls.
+fn pkg_fn_at(j : PkgJudge, fd : FnDecl) -> String {
+  let at = j.files.get(fd.span.file).unwrap_or(-1).to_string() + " "
+  if fd.receiver_type != "" && j.traits.get(span_key(fd.span)) is Some(t) { at + t + " " + stub_fn_key(fd) } else { at + stub_fn_key(fd) }
+}
+
+///|
+fn pkg_ask_body(a : PkgAsks, j : PkgJudge, fd : FnDecl) -> Unit {
+  let q = (if fd.type_params.length() > 0 { "G" } else { "B" }) + pkg_fn_at(j, fd)
+  if a.asked.contains(q) { return }
   pkg_asks_note(a, q)
   if j.answers.contains(q) { return }
-  let bodies = if generic { pkg_generic_reach(j, fd) } else { [fd] }
+  pkg_answer_body(j, q, fd)
+}
+
+///|
+/// The answer to the `G` or `B` question `q`, which is about `fd`.
+fn pkg_answer_body(j : PkgJudge, q : String, fd : FnDecl) -> Unit {
+  let bodies = if q.starts_with("G") { pkg_generic_reach(j, fd) } else { [fd] }
   let files : Array[Int] = []
   for b in bodies {
     let i = j.files.get(b.span.file).unwrap_or(-1)
@@ -243,6 +297,23 @@ fn pkg_asks_body(lg : LG, cpkg : String, fd : FnDecl) -> Unit {
   }
   files.sort()
   j.answers.set(q, PkgAnswer::{ digest: pkg_bodies_digest(j, bodies), files, consts: [] })
+}
+
+///|
+/// The function that `pkg_fn_at` named so.
+fn pkg_named_fn(j : PkgJudge, text : String) -> Option[FnDecl] {
+  let file = text.split(" ")[0]
+  let at = file.to_int().unwrap_or(-1)
+  let name = slice_str(text, file.length() + 1, text.length())
+  if at < 0 || at >= j.pkg.files.length() { return None }
+  for d in j.pkg.files[at].decls {
+    match d {
+      DFn(fd) if stub_fn_key(fd) == name => return Some(fd)
+      DImpl(id) => { for fd in id.methods { if id.trait_name + " " + stub_fn_key(fd) == name { return Some(fd) } } }
+      _ => ()
+    }
+  }
+  None
 }
 
 ///|
@@ -259,7 +330,9 @@ fn pkg_generic_reach(j : PkgJudge, fd : FnDecl) -> Array[FnDecl] {
       out.push(f)
     }
   }
-  add(fd)
+  // Its declaration in an impl does not name the impl's type parameters.
+  seen.set(span_key(fd.span), true)
+  out.push(fd)
   let named = fn(item : String) -> Unit {
     if tc.fns.get(item) is Some(fi) { add(fi.decl) }
     if tc.methods.get(item) is Some(fi) { add(fi.decl) }
@@ -340,7 +413,7 @@ fn pkg_ask_line(j : PkgJudge, q : String) -> String {
   if q.starts_with("C") {
     sb.write_string(pkg_const_digest(j.g, slice_str(q, 1, q.length())) + "\t\t")
   } else if q == "P" {
-    sb.write_string(slice_str(cas_sha256_hex(j.g.tc.const_init_order.join(" ")), 0, 32) + "\t\t")
+    sb.write_string(pkg_digest(j, j.g.tc.const_init_order.join(" ")) + "\t\t")
   } else if j.answers.get(q) is Some(r) {
     sb.write_string(r.digest)
     sb.write_char('\t')
@@ -352,4 +425,52 @@ fn pkg_ask_line(j : PkgJudge, q : String) -> String {
     sb.write_string(r.consts.join(","))
   }
   sb.to_string()
+}
+
+///|
+/// The line today's sources give a question that an earlier build wrote down,
+/// or "" when it cannot be asked again.
+fn pkg_ask_again(j : PkgJudge, q : String) -> String {
+  if j.lines.get(q) is Some(line) { return line }
+  let a = pkg_asks_new(Some(j))
+  let key = slice_str(q, 1, q.length())
+  match slice_str(q, 0, 1) {
+    "I" => {
+      let verify = key.starts_with("V|")
+      let _ = pkg_ask_inline_cand(a, if verify { slice_str(key, 2, key.length()) } else { key }, verify)
+    }
+    "N" => { let _ = pkg_ask_noescape(a, key) }
+    "A" => { let _ = pkg_ask_agg_noescape(a, key) }
+    "O" => { let _ = pkg_ask_effects(a, key) }
+    "T" => { let _ = pkg_ask_immortal_ret(a, key) }
+    "S" => { let fd = match pkg_named_fn(j, key) { Some(fd) => fd; None => return "" }; let _ = pkg_ask_may_pass(a, stub_fn_key(fd), fd) }
+    "M" => {
+      // `<key> <kind> <field> <binding> <type>`: only the key may hold spaces.
+      let parts = key.split(" ")
+      let n = parts.length()
+      if n < 5 { return "" }
+      let kind = parts[n - 4].to_int().unwrap_or(-1)
+      let bk = parts[n - 2].to_int().unwrap_or(-1)
+      let ety = match ty_code_read_all(parts[n - 1]) {
+        Some(ts) if ts.length() == 1 => ts[0]
+        Some(ts) if ts.length() == 0 && bk == 0 => TUnit
+        _ => return ""
+      }
+      let _ = pkg_ask_no_arr_mut(a, slice_str(key, 0, key.length() - parts[n - 4].length() - parts[n - 3].length() - parts[n - 2].length() - parts[n - 1].length() - 4), kind, parts[n - 3], bk, ety)
+    }
+    "G" | "B" => {
+      match pkg_named_fn(j, key) {
+        Some(fd) => if !j.answers.contains(q) { pkg_answer_body(j, q, fd) }
+        None => return ""
+      }
+    }
+    "C" => if !j.g.tc.consts.contains(key) { return "" }
+    "P" => if key != "" { return "" }
+    _ => return ""
+  }
+  let line = pkg_ask_line(j, q)
+  // The question it put is the one it was given, or the answer is another's.
+  if a.order.length() > 0 && a.order[0] != q { return "" }
+  j.lines.set(q, line)
+  line
 }

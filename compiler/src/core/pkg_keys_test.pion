@@ -1,0 +1,338 @@
+///|
+fn keys_of(cr : CheckedPackage, texts : Array[String]) -> PkgUnitKeys {
+  let names : Array[String] = []
+  let sources : Array[String] = []
+  for i, f in cr.pkg.files {
+    names.push(f.path)
+    sources.push(sha256_hex(texts[i]))
+  }
+  qbe_pkg_unit_keys(cr.pkg, cr.tc, "env", names, sources, embed_table_empty())
+}
+
+///|
+struct KeysBuild {
+  keys : PkgUnitKeys
+  /// By unit: its key, the numbers of its questions in `lines`, its code.
+  unit : Array[String]
+  ids : Array[Array[Int]]
+  lines : Array[String]
+  code : Array[String]
+  groups : QbePkgGroups
+}
+
+///|
+fn keys_build(texts : Array[String], shards~ : Int = 0) -> KeysBuild {
+  let paths : Array[String] = []
+  for i in 0..<texts.length() { paths.push("f" + i.to_string() + ".pion") }
+  let cr = check_source_files_with_imports("asks", paths, texts, [], true)
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let files : Array[Array[Int]] = []
+  for i in 0..<texts.length() { files.push([i]) }
+  let gs = groups_of(cr, files, shards=shards)
+  let b = KeysBuild::{ keys: keys_of(cr, texts), unit: [], ids: [], lines: [], code: [], groups: gs }
+  for u in 0..<qbe_pkg_unit_count(gs) {
+    b.unit.push(qbe_pkg_unit_key(gs, b.keys, u))
+    b.code.push(asks_emit(cr, gs, u))
+    let ids : Array[Int] = []
+    for line in gs.asks.get(u).unwrap_or([]) {
+      ids.push(b.lines.length())
+      b.lines.push(line)
+    }
+    b.ids.push(ids)
+  }
+  b
+}
+
+///|
+/// The units of `now` that `old` spares.
+fn keys_spared(old : KeysBuild, now : KeysBuild, all_read : Bool) -> Array[Int] {
+  let out = keys_same(old, now, all_read, "")
+  for u in out { assert_true(now.code[u] == old.code[u], "unit " + u.to_string() + " changed") }
+  out
+}
+
+///|
+/// The same without the questions of one kind.
+fn keys_same(old : KeysBuild, now : KeysBuild, all_read : Bool, but : String) -> Array[Int] {
+  let files : Array[Bool] = []
+  for i, h in now.keys.sources { files.push(!all_read && h == old.keys.sources[i]) }
+  // A judge of its own: `now` knows the answers already.
+  let gs = QbePkgGroups::{ ..now.groups, judge: pkg_judge_new(now.groups.judge.g, now.groups.judge.pkg, now.groups.judge.hash) }
+  let asks = qbe_pkg_old_asks(old.lines, files, old.keys.consts == now.keys.consts)
+  let out : Array[Int] = []
+  for u in 0..<now.unit.length() {
+    if old.unit[u] != now.unit[u] { continue }
+    let ids : Array[Int] = []
+    for id in old.ids[u] { if but == "" || !old.lines[id].starts_with(but) { ids.push(id) } }
+    match qbe_pkg_same_answers(gs, asks, ids) {
+      Some(lines) => {
+        if but == "" { assert_true(lines == now.groups.asks.get(u).unwrap_or([]), "other answers for unit " + u.to_string()) }
+        out.push(u)
+      }
+      None => ()
+    }
+  }
+  out
+}
+
+///|
+fn pkg_test_ints(xs : Array[Int]) -> String {
+  let out : Array[String] = []
+  for x in xs { out.push(x.to_string()) }
+  out.join(" ")
+}
+
+///|
+fn keys_texts() -> Array[String] {
+  let user =
+    #|pub fn user(xs : Array[String], n : Int) -> Int {
+    #|  let mut sum = plus(n, 1) + LIMIT
+    #|  each(n, fn(i) { sum = sum + i })
+    #|  let first = xs[0]
+    #|  wipe(xs)
+    #|  sum + first.length() + twice([n], 2).length()
+    #|}
+    #|pub fn total(xs : Array[Int], n : Int) -> Int {
+    #|  let mut s = 0
+    #|  for i in 0..<xs.length() { s = s + xs[i] + peek(xs, n) }
+    #|  s
+    #|}
+  let other =
+    #|pub fn boxed(n : Int) -> Int { let b = Box::{ v: n }; b.left() + LATE.length() + later() }
+    #|let LATE : Array[Int] = [1, 2]
+  let lib =
+    #|let LIMIT : Int = 40
+    #|fn plus(a : Int, b : Int) -> Int { a + b * 3 }
+    #|fn each(n : Int, f : (Int) -> Unit) -> Unit {
+    #|  let mut i = 0
+    #|  while i < n { f(i); i = i + 1; if i % 7 == 3 { f(i * 2) }; if i % 5 == 1 { f(i * 3) } }
+    #|}
+    #|fn wipe(xs : Array[String]) -> Unit { let mut i = 0; while i < xs.length() { xs[i] = "x"; i = i + 1 } }
+    #|fn peek(xs : Array[Int], n : Int) -> Int { let mut i = n; while i >= xs.length() { i = i - xs.length() }; xs[i] }
+    #|fn later(n~ : Int = if LIMIT > 90 { panic("limit") } else { 4 }) -> Int { n }
+  let generic =
+    #|fn twice[T](xs : Array[T], n : Int) -> Array[T] { for _ in 0..<n { more(xs) }; xs }
+    #|fn more[T](xs : Array[T]) -> Unit { xs.push(xs[0]) }
+    #|struct Box[T] { v : T }
+    #|fn Box::left[T](self : Box[T]) -> Int { let mut i = 0; while i < 9 { i = i + 2 }; i }
+  [user, other, lib, generic]
+}
+
+///|
+test "unit keys: an edit spares the units it does not reach, whose code is the same" {
+  let texts = keys_texts()
+  let old = keys_build(texts)
+  let count = old.unit.length()
+  let every : Array[Int] = []
+  for u in 0..<count { every.push(u) }
+  assert_eq(keys_spared(old, keys_build(texts), false), every)
+  // Every recorded question can be put again, and has its answer.
+  assert_eq(keys_spared(old, keys_build(texts), true), every)
+  // An edit of a file, and the units made again.
+  for edit in [
+    (2, "i * 3", "i * 4", [2]),
+    (2, "b * 3", "b * 5", [0, 2]),
+    (2, "= 40", "= 41", [0, 1, 2, 4]),
+    (2, "xs[i] = \"x\"", "let _ = xs[i]", [0, 2]),
+    (3, "xs.push(xs[0])", "xs.push(xs[1])", [0, 3, 5]),
+    (3, "i + 2", "i + 3", [1, 3, 5]),
+    (1, "[1, 2]", "[1, 3]", [1, 4]),
+    (0, "s + xs[i]", "s - xs[i]", [0]),
+    // A default's panic writes its line into the callers, and a new
+    // declaration is known everywhere.
+    (2, "fn later", "\nfn later", every),
+    (0, "pub fn total", "fn extra() -> Int { 1 }\npub fn total", every),
+  ] {
+    let (at, find, put, again) = edit
+    let next = texts.copy()
+    next[at] = next[at].split(find).join(put)
+    assert_true(next[at] != texts[at], find)
+    let now = keys_build(next)
+    let spared = keys_spared(old, now, false)
+    let made : Array[Int] = []
+    for u in every { if !spared.contains(u) { made.push(u) } }
+    assert_true(made == again, put + ": " + pkg_test_ints(made))
+  }
+}
+
+///|
+/// File `i` of `n`. Each number of `v` decides one body or value; what the file
+/// calls in others never changes.
+fn keys_random_file(i : Int, n : Int, v : Array[Int]) -> String {
+  let id = i.to_string()
+  let to = fn(k : Int) -> String { ((i + k) % n).to_string() }
+  let sb = StringBuilder()
+  let put = fn(line : String) -> Unit { sb.write_string(line + "\n") }
+  let loop_ = "let mut i = n; while i > 9 { i = i / " + (v[0] % 5 + 2).to_string() + " }"
+  if v[1] % 3 == 0 { put("") }
+  put("let K" + id + " : Int = " + (v[2] % 4).to_string())
+  put("let T" + id + " : Array[Int] = made" + id + "(3)")
+  put("pub struct H" + id + " { mut name : String }")
+  put("pub struct B" + id + " { a : Int; b : Int }")
+  put("pub val struct V" + id + " { a : Int; b : String; c : Int }")
+  put("fn made" + id + "(n : Int) -> Array[Int] { " + loop_ + "; [i, " +
+    (if i + 1 < n && v[3] % 2 == 1 { "T" + (i + 1).to_string() + ".length()" } else { "7" }) + "] }")
+  put("fn small" + id + "(n : Int) -> Int { n * " + (v[4] % 5 + 2).to_string() + " + 1 }")
+  put("fn each" + id + "(n : Int, f : (Int) -> Int) -> Int { " + loop_ + "; " +
+    (if v[5] % 2 == 1 { "let fs = [f]; i + fs[0](i) + fs.length()" } else { "i + f(i)" }) + " }")
+  put("fn reads" + id + "(xs : Array[Int], n : Int) -> Int { " + loop_ + "; " +
+    (if v[6] % 2 == 1 { "xs.push(i); " } else { "" }) + "i + xs.length() }")
+  put("fn label" + id + "(n : Int) -> String { " + loop_ + "; if i > 4 { \"many\" } else { " +
+    (if v[7] % 2 == 1 { "i.to_string()" } else { "\"few\"" }) + " } }")
+  put("fn twice" + id + "[T](x : T, n : Int) -> Array[T] { " + loop_ + "; let xs = [x]; for _ in 0..<" +
+    (v[8] % 3).to_string() + " { xs.push(x) }; if i > 40 { panic(\"no\") }; xs }")
+  put("fn takes" + id + "(b : B" + id + ", n : Int) -> Int { " + loop_ + "; " +
+    (if v[9] % 2 == 1 { "let bs = [b]; i + bs[0].a" } else { "i + b.a" }) + " }")
+  put("fn touch" + id + "(h : H" + id + ", n : Int) -> Int { " + loop_ + "; " +
+    (if v[10] % 2 == 1 { "h.name = i.to_string(); " } else { "" }) + "i + h.name.length() }")
+  put("fn pair" + id + "(n : Int) -> V" + id + " { " + loop_ + "; if i > 3 { V" + id + "::{ a: " +
+    (if v[11] % 2 == 1 { "1" } else { "i" }) + ", b: \"p\", c: 1 } } else { V" + id + "::{ a: 2, b: \"q\", c: i } } }")
+  put("let F" + id + " : FixedArray[Int] = [1, 2, 3]")
+  put("fn first" + id + "() -> Int { F" + id + "[0] }")
+  put("pub fn sets" + id + "(n : Int) -> Int { " + loop_ + "; " +
+    (if v[12] % 2 == 1 { "F" + to(2) + "[0] = i; " } else { "" }) + "i }")
+  put("struct E" + id + "[T] { v : T }")
+  put("fn E" + id + "::equal[T](self : E" + id + "[T], other : E" + id + "[T]) -> Bool { " + loop_.split("n;").join("4;") + "; i == 1 }")
+  put("impl[T : Eq] Eq for E" + id + "[T] { fn equal(self : E" + id + "[T], other : E" + id + "[T]) -> Bool { " +
+    loop_.split("n;").join("4;") + "; i == " + (v[13] % 3).to_string() + " || self.v == other.v } }")
+  put("pub fn passed" + id + "(n : Int) -> V" + to(4) + " { pair" + to(4) + "(n) }")
+  put("pub fn user" + id + "(n : Int, h : H" + to(2) + ") -> Int {")
+  put("  let mut sum = small" + to(1) + "(n) + K" + to(2) + " + T" + to(3) + "[0]")
+  put("  sum = sum + each" + to(4) + "(n, fn(k) { k + n }) + label" + to(5) + "(n).length()")
+  put("  let xs = [n, sum]")
+  put("  for k in 0..<xs.length() { sum = sum + xs[k] + reads" + to(1) + "(xs, n) }")
+  put("  let name = h.name")
+  put("  sum = sum + twice" + to(3) + "(n, 2).length() + takes" + to(1) + "(B" + to(1) + "::{ a: n, b: 1 }, n) + touch" + to(2) + "(h, n) + name.length()")
+  put("  let e = E" + to(5) + "::{ v: n }")
+  put("  if e.equal(e) && e == e { sum = sum + first" + to(1) + "() }")
+  put("  let p = pair" + to(4) + "(n)")
+  put("  sum + p.a + p.b.length() + p.c")
+  put("}")
+  sb.to_string()
+}
+
+///|
+test "unit keys: random edits in a row, and no kind of question can be left out" {
+  let n = 6
+  let mut seed = 20261225L
+  let next = fn(below : Int) -> Int {
+    seed = (seed * 6364136223846793005L + 1442695040888963407L) & 9223372036854775807L
+    ((seed >> 33) % below.to_int64()).to_int()
+  }
+  let v : Array[Array[Int]] = []
+  for _ in 0..<n {
+    let row : Array[Int] = []
+    for _ in 0..<14 { row.push(next(60)) }
+    v.push(row)
+  }
+  let texts : Array[String] = []
+  for i in 0..<n { texts.push(keys_random_file(i, n, v[i])) }
+  let mut old = keys_build(texts, shards=2)
+  let missed : Map[String, Bool] = Map([])
+  let mut spared = 0
+  for step in 0..<56 {
+    let at = next(n)
+    // Every number in turn, so each kind of answer changes a few times.
+    v[at][step % 14] = v[at][step % 14] + 1
+    texts[at] = keys_random_file(at, n, v[at])
+    let now = keys_build(texts, shards=2)
+    spared = spared + keys_spared(old, now, false).length()
+    for kind in ["I", "N", "A", "O", "M", "T", "S", "G", "C", "P"] {
+      for u in keys_same(old, now, false, kind) { if now.code[u] != old.code[u] { missed.set(kind, true) } }
+    }
+    old = now
+  }
+  let kinds = missed.keys()
+  kinds.sort()
+  assert_true(kinds.join("") == "ACGIMNOPST", kinds.join(""))
+  assert_true(spared > 56 * 8, spared.to_string())
+}
+
+///|
+/// The units made again after `find` in file `at` became `put`. Those spared have
+/// the code of a build from nothing (`keys_spared`).
+fn keys_made(texts : Array[String], at : Int, find : String, put : String) -> Array[Int] {
+  let next = texts.copy()
+  next[at] = next[at].split(find).join(put)
+  assert_true(next[at] != texts[at], find)
+  let now = keys_build(next)
+  let spared = keys_spared(keys_build(texts), now, false)
+  let out : Array[Int] = []
+  for u in 0..<now.unit.length() { if !spared.contains(u) { out.push(u) } }
+  out
+}
+
+///|
+test "unit keys: a first write to a table elsewhere reaches its storage and its readers" {
+  for kind in [("Array", "TBL.push(30)"), ("Array", "TBL[0] = 99"), ("FixedArray", "TBL[0] = 99")] {
+    let (ty, write) = kind
+    let made = keys_made([
+      "let TBL : " + ty + "[Int] = [10, 20, 30, 40, 50, 60, 70, 80, 90]",
+      "fn get0() -> Int { TBL[0] }",
+      "pub fn reads(n : Int) -> Int { let mut i = n; while i > 9 { i = i / 3 }; i + get0() }",
+      "pub fn late(n : Int) -> Int { let mut i = n; while i > 9 { i = i / 3 }; let _ = TBL[0]; i }",
+      "pub fn apart(n : Int) -> Int { n + 1 }",
+    ], 3, "let _ = TBL[0]", write)
+    for u in [1, 2, 3, 5] { assert_true(made.contains(u), write + ": " + pkg_test_ints(made)) }
+    assert_true(!made.contains(4), write + ": " + pkg_test_ints(made))
+  }
+}
+
+///|
+test "unit keys: a method and an impl's method of one name are told apart" {
+  let slow = "let mut i = 0; while i < 3 { i = i + 1 }; "
+  let made = keys_made([
+    "pub fn user(n : Int) -> Bool { let x = Foo::{ v: n }; let y = Foo::{ v: 1 }; x.equal(y) && x == y }",
+    "struct Foo[T] { v : T }\nfn Foo::equal[T](self : Foo[T], other : Foo[T]) -> Bool { " + slow + "i == 3 }\n" +
+    "impl[T : Eq] Eq for Foo[T] { fn equal(self : Foo[T], other : Foo[T]) -> Bool { " + slow + "i == 4 || self.v == other.v } }",
+  ], 1, "i == 4", "i == 3")
+  assert_true(made.contains(0) && made.contains(3), pkg_test_ints(made))
+}
+
+///|
+test "unit keys: every function of a file has a name of its own that leads back to it" {
+  let b = keys_build([
+    "pub struct S { v : Int }\nstruct Foo[T] { v : T }\nstruct Two[T] { v : T }\n" +
+    "trait One { fn make(self : Self) -> Int }\ntrait Other { fn make(self : Self) -> Int }\n" +
+    "fn make() -> Int { 1 }\nfn S::make(self : S) -> Int { 2 }\n" +
+    "impl One for S { fn make(self : S) -> Int { 3 } }\nimpl Other for S { fn make(self : S) -> Int { 4 } }\n" +
+    "fn Foo::equal[T](self : Foo[T], other : Foo[T]) -> Bool { true }\n" +
+    "impl[T : Eq] Eq for Foo[T] { fn equal(self : Foo[T], other : Foo[T]) -> Bool { self.v == other.v } }\n" +
+    "impl[T : Eq] Eq for Two[T] { fn equal(self : Two[T], other : Two[T]) -> Bool { self.v == other.v } }",
+  ])
+  let j = b.groups.judge
+  let names : Array[String] = []
+  let check = fn(fd : FnDecl) -> Unit {
+    let name = pkg_fn_at(j, fd)
+    assert_true(!names.contains(name), name)
+    names.push(name)
+    let found = match pkg_named_fn(j, name) { Some(f) => span_key(f.span); None => "" }
+    assert_eq(found, span_key(fd.span))
+  }
+  for d in j.pkg.files[0].decls {
+    match d { DFn(fd) => check(fd); DImpl(id) => { for fd in id.methods { check(fd) } }; _ => () }
+  }
+  assert_eq(names.length(), 7)
+}
+
+///|
+test "unit keys: a damaged line of a record answers nothing" {
+  let b = keys_build(keys_texts())
+  let judge = b.groups.judge
+  let gs = QbePkgGroups::{ ..b.groups, judge: pkg_judge_new(judge.g, judge.pkg, judge.hash) }
+  let same = fn(line : String, files : Bool) -> Bool {
+    let old = qbe_pkg_old_asks([line], Array::make(4, files), files)
+    qbe_pkg_same_answers(gs, old, [0]) is Some(_)
+  }
+  let mut n = 0
+  for line in b.lines {
+    assert_true(same(line, false) && same(line, true), line)
+    let q = line.split("\t")[0]
+    for bad in ["", q, q + "x", line + "\t", q + line.split("\t")[1], line.split("\t").join("")] {
+      assert_true(!same(bad, true) && !same(bad, false), bad)
+    }
+    n = n + 1
+  }
+  assert_true(n > 9, n.to_string())
+  for q in ["Px", "Cnone", "S9 a", "S0 none", "B-1 user", "G", "Z1"] { assert_true(!same(q + "\t\t\t", false), q) }
+}

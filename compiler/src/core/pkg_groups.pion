@@ -39,10 +39,13 @@ pub struct QbePkgGroups {
   /// What each wave requested and none before it: symbol to the least request
   /// line for it.
   requests : Array[Map[String, String]]
+  /// By unit: the lines of `requests` it defines (`pkg_unit_requests`).
+  mine : Map[Int, Array[String]]
   judge : PkgJudge
   /// By unit: the lines of `pkg_asks_lines`.
   asks : Map[Int, Array[String]]
-  /// By unit: the request lines it made.
+  /// By unit: a request line for each instance it calls and does not define;
+  /// for the last unit the names of those it added.
   sent : Map[Int, Array[String]]
 }
 
@@ -117,7 +120,10 @@ fn pkg_group_files(paths : Array[String]) -> Array[Array[Int]] {
 }
 
 ///|
-pub fn qbe_pkg_groups(pkg : Package, tc : TypeChecker, release : Bool, target_name : String, embed : EmbedTable) -> QbePkgGroups {
+pub fn qbe_pkg_groups(
+  pkg : Package, tc : TypeChecker, release : Bool, target_name : String, embed : EmbedTable,
+  hash~ : (String) -> String = cas_sha256_hex,
+) -> QbePkgGroups {
   let paths : Array[String] = []
   for f in pkg.files { paths.push(f.path) }
   let files = pkg_group_files(paths)
@@ -138,7 +144,7 @@ pub fn qbe_pkg_groups(pkg : Package, tc : TypeChecker, release : Bool, target_na
   let prep = qbe_new_for_target_name(tc, release, false, false, target_name)
   prep.embed = embed
   qbe_record_pkg_scalar_consts(prep, pkg, tc, -1)
-  QbePkgGroups::{ files, shards: pkg_group_shards(files.length()), weights, prep, requests: [Map([]), Map([]), Map([])], judge: pkg_judge_new(prep, pkg), asks: Map([]), sent: Map([]) }
+  QbePkgGroups::{ files, shards: pkg_group_shards(files.length()), weights, prep, requests: [Map([]), Map([]), Map([])], mine: Map([]), judge: pkg_judge_new(prep, pkg, hash), asks: Map([]), sent: Map([]) }
 }
 
 ///|
@@ -170,13 +176,18 @@ fn qbe_pkg_unit_end(g : QbeGen, groups : QbePkgGroups, unit : Int) -> Unit {
 /// Records what one unit requested. The least line wins, so the order in
 /// which units finish does not matter.
 pub fn qbe_pkg_groups_request(groups : QbePkgGroups, unit : Int, lines : Array[String]) -> Unit {
-  // The last unit never requests: no unit would be left to define it.
   if lines.length() == 0 { return }
   groups.sent.set(unit, lines)
-  let into = groups.requests[pkg_unit_wave(groups, unit)]
+  // The last unit never requests: no unit would be left to define it.
+  if unit == qbe_pkg_unit_count(groups) - 1 { return }
+  let wave = pkg_unit_wave(groups, unit)
+  let into = groups.requests[wave]
   for line in lines {
     let sym = pkg_req_field(line, 0)
     if sym == "" { continue }
+    let mut known = false
+    for w in 0..<wave { if groups.requests[w].contains(sym) { known = true } }
+    if known { continue }
     match into.get(sym) {
       Some(prev) if prev <= line => ()
       _ => into.set(sym, line)
@@ -221,26 +232,55 @@ fn qbe_share_scalar_consts(g : QbeGen, prep : QbeGen) -> Unit {
 }
 
 ///|
-/// Queues the instances `unit` defines, in symbol order, and marks those that
-/// another unit defines as seen. The last unit reports all of them.
-fn qbe_load_mono_requests(g : QbeGen, groups : QbePkgGroups, unit : Int) -> Unit {
+/// The request lines of the instances `unit` defines, in symbol order, once the
+/// waves before its own are done.
+fn pkg_unit_requests(groups : QbePkgGroups, unit : Int) -> Array[String] {
+  if groups.mine.get(unit) is Some(lines) { return lines }
   let wave = pkg_unit_wave(groups, unit)
-  let is_last = unit == qbe_pkg_unit_count(groups) - 1
-  let mine : Array[String] = []
-  for w in 0..<wave {
-    for sym in groups.requests[w].keys() {
-      g.mono_seen.set(sym, true)
-      if is_last { g.emitted_monos.push(sym) }
-      if w == wave - 1 && (is_last || pkg_group_hash8(sym, 0) % groups.shards == (unit - groups.files.length() - 1) % groups.shards) {
-        mine.push(sym)
-      }
-    }
+  if wave == 0 { return [] }
+  let from = groups.requests[wave - 1]
+  let syms = from.keys()
+  syms.sort()
+  let all = unit == qbe_pkg_unit_count(groups) - 1
+  let first = if all { unit } else { groups.files.length() + 1 + (wave - 1) * groups.shards }
+  let parts : Array[Array[String]] = []
+  for _ in 0..<(if all { 1 } else { groups.shards }) { parts.push([]) }
+  for sym in syms {
+    parts[if all { 0 } else { pkg_group_hash8(sym, 0) % groups.shards }].push(from.get(sym).unwrap_or(""))
   }
-  mine.sort()
-  for sym in mine {
-    let line = groups.requests[wave - 1].get(sym).unwrap_or("")
+  for i, lines in parts { groups.mine.set(first + i, lines) }
+  parts[unit - first]
+}
+
+///|
+/// The names of all requested instances, in order.
+fn pkg_requested_names(groups : QbePkgGroups) -> Array[String] {
+  let out : Array[String] = []
+  for wave in groups.requests { for sym in wave.keys() { out.push(sym) } }
+  out.sort()
+  out
+}
+
+///|
+/// The instances this package defines for others, once every unit is done.
+pub fn qbe_pkg_emitted_monos(groups : QbePkgGroups) -> Array[String] {
+  let out = pkg_requested_names(groups)
+  for sym in groups.sent.get(qbe_pkg_unit_count(groups) - 1).unwrap_or([]) { out.push(sym) }
+  out
+}
+
+///|
+/// Queues the instances `unit` defines. Only the last unit takes those of
+/// others as given: the rest write a request for every instance they call, so
+/// what they say does not depend on what other units called.
+fn qbe_load_mono_requests(g : QbeGen, groups : QbePkgGroups, unit : Int) -> Unit {
+  if unit == qbe_pkg_unit_count(groups) - 1 {
+    for sym in pkg_requested_names(groups) { g.mono_seen.set(sym, true) }
+  }
+  for line in pkg_unit_requests(groups, unit) {
     match qbe_mono_req_parse(g, line) {
       Some(req) => {
+        g.mono_seen.set(req.sym, true)
         pkg_asks_body(pir_get_lg(g), req.pkg, req.finfo.decl)
         g.mono_queue.push(req)
       }
