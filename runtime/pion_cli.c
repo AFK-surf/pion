@@ -4510,6 +4510,21 @@ int32_t pion_cli_sha256_update_frame(void *ctx_ptr,
     return 0;
 }
 
+/* Whether the `n` bytes at `p` contain the non-empty string `needle`. */
+int32_t pion_cli_mem_contains(const void *p, int64_t n, const char *needle) {
+    if (!p || n <= 0 || !needle || !*needle) return 0;
+    size_t m = strlen(needle);
+    const char *s = (const char *)p, *end = s + n;
+    while ((size_t)(end - s) >= m) {
+        /* The last byte of `needle` leads: `_` is rarer than a letter. */
+        const char *hit = (const char *)memchr(s + m - 1, needle[m - 1], (size_t)(end - s) - (m - 1));
+        if (!hit) return 0;
+        if (memcmp(hit - (m - 1), needle, m) == 0) return 1;
+        s = hit - (m - 1) + 1;
+    }
+    return 0;
+}
+
 char *pion_cli_sha256_finish_free(void *ctx_ptr) {
     if (!ctx_ptr) return NULL;
     PionCliSha256Ctx *ctx = (PionCliSha256Ctx *)ctx_ptr;
@@ -5505,6 +5520,41 @@ char *pion_cli_list_dir_exact(const char *path) {
     return out;
 }
 
+/* pion_cli_list_dir_stat: see the POSIX definition below; here the names are
+ * those of `pion_cli_cas_list_bucket_nofollow` and the fingerprint is empty. */
+char *pion_cli_list_dir_stat(const char *dir, int64_t racy_ms) {
+    (void)racy_ms;
+    char *names = pion_cli_cas_list_bucket_nofollow(dir, "");
+    if (!names) return NULL;
+    size_t dl = strlen(dir), cap = 4096, len = 0;
+    char *out = (char *)malloc(cap);
+    if (out) out[0] = '\0';
+    for (char *p = names; out && *p;) {
+        char *name = NULL;
+        size_t nl = (size_t)strtoull(p, &name, 10);
+        name++;
+        char *path = (char *)malloc(dl + nl + 2);
+        char *row = (char *)malloc(nl + 16);
+        int ok = path && row;
+        if (ok) {
+            memcpy(path, dir, dl);
+            path[dl] = '/';
+            memcpy(path + dl + 1, name, nl);
+            path[dl + 1 + nl] = '\0';
+            int32_t kind = pion_fs_lstat_kind(path);
+            int hl = snprintf(row, 16, "%d\t\t", (int)(kind == 0 ? -1 : kind));
+            memcpy(row + hl, name, nl);
+            ok = pion_cli_list_put(&out, &len, &cap, row, (size_t)hl + nl);
+        }
+        free(path);
+        free(row);
+        if (!ok) { free(out); out = NULL; }
+        p = name + nl + 1;
+    }
+    free(names);
+    return out;
+}
+
 int32_t pion_cli_cas_unlink_in_bucket_nofollow(const char *cache_dir, const char *bucket, const char *name) {
     if (!pion_cli_is_safe_rel_component(name)) return -1;
     wchar_t *bucket_final = NULL;
@@ -5921,6 +5971,53 @@ char *pion_cli_list_dir_exact(const char *path) {
         }
         if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
         if (!pion_cli_list_put(&out, &len, &cap, de->d_name, strlen(de->d_name))) {
+            free(out);
+            closedir(dp);
+            return NULL;
+        }
+    }
+    closedir(dp);
+    return out;
+}
+
+/* Every entry of the directory `dir` itself (never a symlink to one) with what
+ * `lstat` says of it, read with one directory open and one `fstatat` each:
+ * `<byte_len>:<kind>\t<fp>\t<raw_name>\n`, <kind> as `pion_fs_lstat_kind` (-1
+ * when the entry vanished or cannot be read) and <fp> as `pion_cli_stat_fp` for
+ * a regular file, else empty. NULL as `pion_cli_list_dir_exact`. */
+char *pion_cli_list_dir_stat(const char *dir, int64_t racy_ms) {
+    if (!dir || !dir[0]) return NULL;
+    int fd;
+    do {
+        fd = open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    } while (fd < 0 && errno == EINTR);
+    if (fd < 0) return NULL;
+    DIR *dp = fdopendir(fd);
+    if (!dp) { close(fd); return NULL; }
+    size_t cap = 4096, len = 0;
+    char *out = (char *)malloc(cap);
+    if (!out) { closedir(dp); return NULL; }
+    out[0] = '\0';
+    for (;;) {
+        errno = 0;
+        struct dirent *de = readdir(dp);
+        if (!de) {
+            if (errno == 0) break;
+            free(out);
+            closedir(dp);
+            return NULL;
+        }
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+        struct stat st;
+        int kind = -1;
+        char fp[128] = "";
+        if (fstatat(dirfd(dp), de->d_name, &st, AT_SYMLINK_NOFOLLOW) == 0) {
+            kind = S_ISREG(st.st_mode) ? 1 : S_ISDIR(st.st_mode) ? 2 : S_ISLNK(st.st_mode) ? 3 : 4;
+            if (kind == 1 && !pion_cli_format_stat_fp_struct(&st, racy_ms, fp, sizeof(fp))) fp[0] = '\0';
+        }
+        char row[sizeof(de->d_name) + sizeof(fp) + 16];
+        int rl = snprintf(row, sizeof(row), "%d\t%s\t%s", kind, fp, de->d_name);
+        if (rl < 0 || (size_t)rl >= sizeof(row) || !pion_cli_list_put(&out, &len, &cap, row, (size_t)rl)) {
             free(out);
             closedir(dp);
             return NULL;

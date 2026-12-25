@@ -285,6 +285,31 @@ unsafe fn drv_prov_sha_frame(ctx : Ptr, key : String, data : String) -> Result[U
   Ok(())
 }
 
+///| Hashes the frame of one regular file straight from the buffer it was read
+///| into, and returns its fingerprint. `None`, with nothing hashed, for a file
+///| that needs a closer look (`drv_prov_read_source`): one that may embed
+///| another file, or that was not read whole and unchanged from exactly `path`.
+unsafe fn drv_prov_frame_plain(ctx : Ptr, root : String, rel : String, path : String, racy_ms : Int64) -> Option[String] {
+  // No fingerprint is taken there.
+  if (unsafe { c_cli_is_windows() }) != 0 { return None }
+  let blk = unsafe { c_cli_embed_read_with_fp(drv_cpath(path), drv_cpath(root), 2147483647L, racy_ms) }
+  if ptr_is_null(blk) { return None }
+  let n = unsafe { ptr_read_i64(blk, 0L) }
+  let meta_len = if n < 0L { 0L } else { unsafe { ptr_read_i64(blk, 8L) } }
+  let mut out : Option[String] = None
+  if meta_len > 0L {
+    let data = unsafe { ptr_offset(blk, 16L) }
+    let meta = unsafe { bytes_from_ptr(ptr_offset(data, n), meta_len.to_int()) }.to_string()
+    let nl = drv_find_substr(meta, "\n", 0)
+    let may_embed = drv_ends_with(rel, ".pion") && (unsafe { c_cli_mem_contains(data, n, drv_cpath("include_")) }) != 0
+    if nl > 0 && !may_embed && drv_prov_fd_fp([slice_str(meta, 0, nl), slice_str(meta, nl + 1, meta.length())], path) is Some(fp) {
+      if (unsafe { c_cli_sha256_update_frame(ctx, str_data_ptr(rel), rel.length().to_int64(), data, n) }) == 0 { out = Some(fp) }
+    }
+  }
+  unsafe { ptr_free(blk) }
+  out
+}
+
 ///| Parse only potential embed sites. The same AST shape as the type
 ///| checker avoids matching comments, strings and ordinary method calls.
 fn drv_prov_embeds(
@@ -524,40 +549,37 @@ fn drv_prov_tree_cache_hit(
     None => if drv_lstat_kind(mf) != 0 { return None }
   }
   let todo = [""]
+  // `<rel>\t<fp body>` a file, like `cached_files` joined.
   let walk_files : Array[String] = []
   let mut i = 0
   while i < todo.length() {
     let parent = todo[i]
     i = i + 1
-    let names = match drv_list_dir_checked_nofollow(world, if parent == "" { root } else { drv_join_path(root, parent) }) {
+    let entries = match drv_list_dir_stat(world, if parent == "" { root } else { drv_join_path(root, parent) }) {
       Some(v) => v
       None => return None
     }
-    for name in names {
+    for entry in entries {
+      let (name, kind, fp) = entry
       if prov_tree_excluded(name) { continue }
       let rel = if parent == "" { name } else { parent + "/" + name }
-      let path = drv_join_path(root, rel)
-      let kind = drv_lstat_kind(path)
       if kind <= 0 { return None }
       if kind == 2 {
         todo.push(rel)
       } else if prov_tree_file(name, cached_headers) || cached_sources.contains(rel) {
         if kind != 1 { return None }
-        walk_files.push(rel)
+        match drv_prov_stable_fp_body(Some(fp)) {
+          Some(body) => walk_files.push(rel + "\t" + body)
+          None => return None
+        }
       }
     }
   }
   walk_files.sort()
   if walk_files.length() != cached_files.length() { return None }
   for idx in 0..<walk_files.length() {
-    let rel = walk_files[idx]
     let (c_rel, c_fp) = cached_files[idx]
-    if rel != c_rel { return None }
-    if rel == "pion.toml" { continue }
-    match drv_prov_stable_fp_body(drv_cli_stat_fp(world, drv_join_path(root, rel))) {
-      Some(cur) => if cur != c_fp { return None }
-      None => return None
-    }
+    if walk_files[idx] != c_rel + "\t" + c_fp { return None }
   }
   for entry in cached_embeds {
     let (rel, c_fp) = entry
@@ -654,19 +676,19 @@ fn drv_prov_tree_sha256(
   }
   let todo = [""]
   let files : Array[String] = []
+  let regular : Map[String, Bool] = Map([])
   let mut i = 0
   while i < todo.length() {
     let parent = todo[i]
     i = i + 1
-    let names = match drv_list_dir_checked_nofollow(world, if parent == "" { root } else { drv_join_path(root, parent) }) {
+    let entries = match drv_list_dir_stat(world, if parent == "" { root } else { drv_join_path(root, parent) }) {
       Some(v) => v
       None => return Err("cannot list provenance source directory")
     }
-    for name in names {
+    for entry in entries {
+      let (name, kind, _) = entry
       if prov_tree_excluded(name) { continue }
       let rel = if parent == "" { name } else { parent + "/" + name }
-      let path = drv_join_path(root, rel)
-      let kind = drv_lstat_kind(path)
       if kind <= 0 { return Err("cannot stat provenance source") }
       if kind == 2 {
         todo.push(rel)
@@ -674,7 +696,8 @@ fn drv_prov_tree_sha256(
         if cacheable && (kind != 1 || !prov_subdir_ok(rel) || rel.contains("\t") || rel.contains("\n") || rel.contains("\r")) {
           cacheable = false
         }
-        if kind == 3 && drv_lstat_kind(drv_canon_out_path(world, path)?) == 2 { continue }
+        if kind == 3 && drv_lstat_kind(drv_canon_out_path(world, drv_join_path(root, rel))?) == 2 { continue }
+        if kind == 1 { regular.set(rel, true) }
         files.push(rel)
       }
     }
@@ -687,8 +710,19 @@ fn drv_prov_tree_sha256(
   let embed_fps : Map[String, String] = Map([])
   let embed_cacheable : Array[Bool] = [cacheable]
   let mut saw_manifest = false
+  let racy_ms = drv_cli_stat_racy_ms(world)
   for rel in files {
     let path = drv_join_path(root, rel)
+    if rel != "pion.toml" && regular.contains(rel) {
+      let plain = unsafe { drv_prov_frame_plain(ctx, root, rel, path, racy_ms) }
+      match plain {
+        Some(fp) => {
+          if cacheable { file_fps.push((rel, fp)) }
+          continue
+        }
+        None => ()
+      }
+    }
     let src_fp_buf : Array[String] = []
     let input = if rel == "pion.toml" {
       manifest
