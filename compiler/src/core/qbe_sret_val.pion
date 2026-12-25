@@ -77,6 +77,43 @@ fn qbe_ret_copy_var(g : QbeGen, e : LExpr, mode : Int) -> String {
   else { "" }
 }
 
+///| Returns true iff `blk` contains a `return` statement copying a param in `pnames` via `ret_copy`.
+fn qbe_block_has_ret_copy_return(g : QbeGen, blk : LBlock, ret_copy : Int, pnames : Array[String]) -> Bool {
+  for st in blk.stmts {
+    match st {
+      LSReturn(e) =>
+        if str_arr_contains(pnames, qbe_ret_copy_var(g, e, ret_copy)) { return true }
+      LSIf(_, tb, eb, _, _) =>
+        if qbe_block_has_ret_copy_return(g, tb, ret_copy, pnames) ||
+          qbe_block_has_ret_copy_return(g, eb, ret_copy, pnames) { return true }
+      LSMatch(_, _, arms, _, _) => {
+        for arm in arms {
+          if qbe_block_has_ret_copy_return(g, arm.body, ret_copy, pnames) { return true }
+        }
+      }
+      LSLoop(body) =>
+        if qbe_block_has_ret_copy_return(g, body, ret_copy, pnames) { return true }
+      _ => ()
+    }
+  }
+  false
+}
+
+///| True iff `lfn` copies an immutable stack-aggregate param into `%__sret` via `ret_copy` (must not inline).
+fn qbe_lfn_uses_ret_copy_param(g : QbeGen, key : String, lfn : LFnDef) -> Bool {
+  let ret_copy = qbe_ret_copy_mode(g, key, lfn.ret_ty)
+  if ret_copy == 0 { return false }
+  let pnames : Array[String] = []
+  for p in lfn.params {
+    if !p.is_mut && p.name.length() > 0 && pir_ty_is_stack_agg_param(g, p.ty) { pnames.push(p.name) }
+  }
+  if pnames.length() == 0 { return false }
+  (match lfn.body.tail {
+    Some(te) => str_arr_contains(pnames, qbe_ret_copy_var(g, te, ret_copy))
+    None => false
+  }) || qbe_block_has_ret_copy_return(g, lfn.body, ret_copy, pnames)
+}
+
 ///| True iff `vn` is an immutable parameter of a concrete non-generic fn returning an sret val struct.
 fn qbe_is_sret_val_copy_param(pe : PirEmit, vn : String) -> Bool {
   if pe.g.in_mono_body || pe.g.cur_tparams.length() > 0 { return false }
