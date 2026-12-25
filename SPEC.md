@@ -2868,14 +2868,17 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
   the runner counts the exact completed prefix `m` (`0 <= m < K`) in `O(1)`: tests `0..m-1` are accepted immediately without re-running (keeping their flushed stdout prefix and discarding any partial stdout from test `m`),
   test `m` alone is queued for Phase 3 isolated replay (`bin <idx>`), and the unexecuted tail `m+1..K-1` resumes in a fresh continuation batch (or directly in Phase 3 when only 1 tail test remains,
   or when a continuation batch fails again at local index `0` to circuit-break all-fail batches straight to parallel Phase 3 isolation);
-  unexpected exit anomalies (`m >= K` on non-zero exit, or `exit 127` / `exit -1` spawn/pipe failures with empty stdout) conservatively isolate the whole batch.
+  a batch process that exits non-zero after all `K` tests completed (`m >= K`: an `atexit` handler, a crash in teardown) and a batch process that could not start isolate the whole batch.
   When a test fails or exits `0` early in a shared batch but passes in Phase 3 isolation, `pionc test` prints a `warning:` diagnostic to stderr in deterministic job/test order (naming the test, failure kind / prior-test count, and isolated rerun duration) so shared mutable global state or early exits are surfaced immediately.
   The warning then lists the tests that ran before it in that batch process, in execution order (`; batch prior: [a, b]`; over 16, the first 8, `... (+K more)` and the last 8),
-  and what the batch run printed when it failed (`; batch error: <line>`, at most 512 bytes): the last non-empty stderr line of the batch process (a panic's `pion panic at <file>:<line>: <msg>`), else `exit status N` or `killed by signal N (exit status 128+N)`;
+  and what the batch run printed when it failed (`; batch error: <line>`, at most 512 bytes): the last non-empty stderr line of the batch process (a panic's `pion panic at <file>:<line>: <msg>`;
+  otherwise a sanitizer's `SUMMARY:` line among the last 4 KiB comes first), else `exit status N` or `killed by signal N (exit status 128+N)`;
   an early `exit(0)` is `exited 0 without returning`, followed by `: <line>` when stderr had one (the bare form is left out of the warning, which already says it).
   The batch process's stderr goes to an unlinked temporary file whose last 4 KiB the runner reads after it exits (stdout stays unbounded on the pipe).
+  For a batch that failed at exit, where no single test is to blame, one warning names the package and all tests of the batch (`; batch: [a, b]`, shortened the same way) with the batch error, whatever the reruns gave,
+  and every test that then passed alone counts as recovered.
   When at least one such test recovers, the text summary adds `; N isolated rerun` (plural `reruns` for N > 1) and single-package and workspace JSON reports add top-level `isolated_reruns` counting these passes.
-  Each recovered test adds `isolated_rerun: true`, `batch_fail` (`failed` or `early_exit`) and, when known, `batch_prior_tests` followed by `batch_prior` (the names of those tests in execution order, complete, so the failing sequence can be replayed) and, when not empty, `batch_error` (the same text as the warning's, at most 512 bytes).
+  Each recovered test adds `isolated_rerun: true`, `batch_fail` (`failed`, `early_exit`, or `exit` for a batch that failed at exit, which has no prior tests to list) and, when known, `batch_prior_tests` followed by `batch_prior` (the names of those tests in execution order, complete, so the failing sequence can be replayed) and, when not empty, `batch_error` (the same text as the warning's, at most 512 bytes).
   Tests that did not recover this way carry none of these fields.
   Only with `--timings`, recovered tests also include `isolated_rerun_ms` when the isolated duration is known.
   Passing `--isolate` or setting `PION_TEST_ISOLATE=1` forces strict per-test isolated child processes from the start;
@@ -2932,7 +2935,8 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
   - `run_start` follows the last build (streaming disables build/run overlap) and gives `target` (`native` or `wasm32`), selected `total`, `packages` (only packages with selected tests, in report order, `[""]` for selected bare inputs and `[]` for an empty selection), effective `isolate`, `jobs` (effective test execution concurrency: `--run-jobs` when set, else `--jobs`) and `build_ms`.
   - `unit_start` precedes a child process and gives a run-unique integer `unit`, `phase` (`run` for initial dispatch including explicit isolation, `continue` for a resumed batch, `isolate` for fallback), `pkg`, zero-based package `indices` and corresponding `tests` in execution order.
   - `unit_done` repeats those fields after the child exits and adds `duration_ms`, `ok` (all tests passed), settled `passed` and `failed` counts and `rerun` (tests sent directly to isolation).
-    A native batch crash credits only its completed prefix, defers the failed test to isolation and leaves any continuation tail uncounted until it runs.
+    A native batch crash credits only its completed prefix, defers the failed test to isolation and leaves any continuation tail uncounted until it runs;
+    a batch that failed at exit credits none and defers all.
   - `summary` gives test outcome `ok`, final `total`, `passed`, `failed`, `isolated_reruns` (fallback processes only), `build_ms` and `run_ms`.
     An allowed empty selection emits only `run_start` and a successful zero-test `summary`.
 - **Build-only test inspection (`--no-run [-o <out>|--output <out>]`)**: compiles and links the selected test binary(ies) (native host or `--target wasm32`, sharing the exact same `testbin` / `testmeta` CAS entries as normal `pionc test` for pure-Pion packages without requiring `node` for `wasm32`;
@@ -3091,7 +3095,7 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
     any test, preparation or argument error exits `1`, with or without a snapshot error, so a caller that can do without the new snapshot accepts `4` and nothing else.
     A successful run writes `"verified": true` exactly when tests were enabled and every test skipped by reachability was vouched for by a verified baseline.
     The format holds no per-test verdict: a snapshot is written only after every test that ran passed, so a verified snapshot lists only tests that passed then or were skipped on a verified baseline.
-    A test that failed in the shared process and passed only in its isolated rerun does not stop the snapshot but is left out of it, like it is never recorded in the pure-test result cache: a later run that has only this snapshot as its baseline selects the test as `added`, until it passes without a rerun.
+    A test that failed in the shared process, or whose shared process failed at exit, and passed only in its isolated rerun does not stop the snapshot but is left out of it, like it is never recorded in the pure-test result cache: a later run that has only this snapshot as its baseline selects the test as `added`, until it passes without a rerun.
     Both `--no-run` and skips based on an unverified baseline write `"verified": false`.
     Format: `{"format":"reach-snap-v1","hash_mode":"noline-v1","verified":bool,"packages":[{"package":"...","stable_id":"...","env_fp":"<sha256>","tests":[{"name":"...","fp":"<sha256>"}]}]}`.
   - **Selection before linking, 0-selected short-circuit, `--filter`, `--no-run`, and `--json`**: `--affected-from <path>` diffs each package before linking its test binary against post-`--filter` `candidates`

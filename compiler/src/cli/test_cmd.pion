@@ -1607,13 +1607,14 @@ fn drv_parse_batch_tokens(out : String, tok : String) -> DrvBatchParse {
 /// - `3 + 2 * m` (`0 <= m < K`): tests `0..m-1` passed, test `m` exited `0`
 ///   early (e.g. `_Exit(0)` / `exit(0)`) without returning, and `m+1..K-1`
 ///   did not execute yet.
-/// - `1`: anomalous failure (spawn/pipe failure with exit code `127` / `-1`
-///   and empty output, teardown crash after test `K-1`, or unexpected token
+/// - `2 + 2 * K`: all `K` tests completed and the process then exited non-zero
+///   (an `atexit` handler, a crash in teardown): every test is run alone.
+/// - `1`: anomalous failure (the process did not start, or unexpected token
 ///   count) — fall back to isolating all `K` tests with no false contamination
 ///   warning.
 ///
 /// The third value is the batch error (`drv_batch_error`) when the code is
-/// `2 + 2 * m` or `3 + 2 * m`, else empty.
+/// 2 or more, else empty.
 fn drv_exec_test_batch(
   world : World,
   bin : String,
@@ -1634,7 +1635,13 @@ fn drv_exec_test_batch(
   }
   let (code, raw) = drv_exec_env(argv, env, 5)
   let (out, err_tail) = drv_split_err_tail(raw)
-  let (rc, durs_csv) = drv_test_batch_outcome(world, code, out, tok, expected, as_json, timings)
+  // Mode 5 ends the output of a process that ran with the length of its stderr
+  // tail, so nothing at all means that none started: a test may exit 127 too.
+  let (rc, durs_csv) = if raw.length() == 0 {
+    (1, "")
+  } else {
+    drv_test_batch_outcome(world, code, out, tok, expected, as_json, timings)
+  }
   (rc, durs_csv, if rc >= 2 { drv_batch_error(err_tail, code, rc % 2 == 1) } else { "" })
 }
 
@@ -1664,8 +1671,9 @@ fn drv_split_err_tail(raw : String) -> (String, String) {
 
 ///|
 /// What failed test `m` of a shared batch left: the last non-empty stderr
-/// line (a panic prints `pion panic at <file>:<line>: <msg>` last), else the
-/// exit status, or `exited 0 without returning` for an early `exit(0)`.
+/// line (a panic prints `pion panic at <file>:<line>: <msg>` last) or, before
+/// it, the last `SUMMARY: ...Sanitizer: ` line (AddressSanitizer ends with
+/// `==<pid>==ABORTING`), else the exit status, or `exited 0 without returning` for an early `exit(0)`.
 fn drv_batch_error(err_tail : String, code : Int, early_exit : Bool) -> String {
   let mut end = err_tail.length()
   while end > 0 {
@@ -1681,7 +1689,12 @@ fn drv_batch_error(err_tail : String, code : Int, early_exit : Bool) -> String {
     while start > 0 && str_code_at(err_tail, start - 1) != 10 {
       start = start - 1
     }
-    let line = slice_str(err_tail, start, end)
+    let mut line = slice_str(err_tail, start, end)
+    if !drv_starts_with(line, "pion panic at ") {
+      for l in drv_split_lines(err_tail) {
+        if drv_starts_with(l, "SUMMARY: ") && drv_find_substr(l, "Sanitizer: ", 0) > 0 { line = drv_trim_ws(l) }
+      }
+    }
     return if early_exit { "exited 0 without returning: " + line } else { line }
   }
   if early_exit {
@@ -1721,9 +1734,6 @@ fn drv_test_batch_outcome(
         (1, "")
       }
     } else {
-      if out.length() == 0 && (code == 127 || code == -1) {
-        return (1, "")
-      }
       let p = drv_parse_batch_tokens(out, tok)
       if p.count >= 0 && p.count < expected {
         if !as_json && p.clean_prefix.length() > 0 {
@@ -1731,7 +1741,7 @@ fn drv_test_batch_outcome(
         }
         (2 + 2 * p.count, "")
       } else {
-        (1, "")
+        (if p.count >= expected { 2 + 2 * expected } else { 1 }, "")
       }
     }
   } else if code == 0 {
@@ -1750,9 +1760,6 @@ fn drv_test_batch_outcome(
       (1, "")
     }
   } else {
-    if out.length() == 0 && (code == 127 || code == -1) {
-      return (1, "")
-    }
     let p = drv_parse_batch_tokens_timed(out, tok)
     if p.count >= 0 && p.count < expected && p.durs_us.length() == p.count {
       if !as_json && p.clean_prefix.length() > 0 {
@@ -1760,7 +1767,7 @@ fn drv_test_batch_outcome(
       }
       (2 + 2 * p.count, drv_durs_to_csv(p.durs_us))
     } else {
-      (1, "")
+      (if p.count >= expected { 2 + 2 * expected } else { 1 }, "")
     }
   }
 }
@@ -1813,15 +1820,15 @@ fn drv_batch_prior_names(job : DrvTestJob, jgi : Int, gis : Array[Int]) -> Array
 }
 
 ///|
-/// The tail of a shared-batch recovery warning: `; batch prior: [a, b]` (at
+/// The tail of a shared-batch recovery warning: `; <list>: [a, b]` (at
 /// most 16 names: the first 8, `... (+K more)`, the last 8) and
 /// `; batch error: <line>` (cut to 512 bytes; omitted for a bare early exit,
 /// which the warning already says).
-fn drv_batch_diag_suffix(names : Array[String], err : String, early_exit : Bool) -> String {
+fn drv_batch_diag_suffix(names : Array[String], err : String, early_exit : Bool, list~ : String = "batch prior") -> String {
   let sb = StringBuilder()
   let n = names.length()
   if n > 0 {
-    sb.write_string("; batch prior: [")
+    sb.write_string("; " + list + ": [")
     let mut i = 0
     while i < n {
       if n > 16 && i == 8 {
@@ -1909,6 +1916,21 @@ fn drv_record_test_unit_rc(
           job_idx: job_idx,
           gis: drv_slice_ints(gis, m + 1, gis.length()),
         })
+      }
+      return
+    }
+    if m == gis.length() {
+      // Every test completed, then the process failed: no test is to blame
+      // and none passed cleanly. The first one carries the batch's tests.
+      for k, gi in gis {
+        if gi >= 0 && gi < rcs.length() {
+          rcs[gi] = -2
+          batch_fail_kind[gi] = 3
+          batch_err[gi] = fail_err
+          if k == 0 {
+            batch_prior_gis[gi] = gis
+          }
+        }
       }
       return
     }
@@ -5165,14 +5187,29 @@ fn drv_exec_test_jobs(
   }
 
   // Deterministic-order stderr warnings for tests that failed or exited 0
-  // early in a shared batch but passed when re-run in isolation.
+  // early in a shared batch but passed when re-run in isolation, and for
+  // batches that failed at exit (once each, at their first test, whatever the
+  // tests did alone).
   let mut gi_w = 0
   j = 0
   while j < jobs_list.length() {
     let job = jobs_list[j]
     let mut ri = 0
     while ri < job.run_idx.length() {
-      if rcs[gi_w] == 0 && batch_fail_kind[gi_w] > 0 {
+      if batch_fail_kind[gi_w] == 3 {
+        let names = drv_batch_prior_names(job, job_gis[j], batch_prior_gis[gi_w])
+        if names.length() > 0 {
+          io_eprintln(
+            world,
+            "warning: a shared batch" +
+            (if job.label.length() > 0 { " of " + job.label } else { "" }) +
+            " failed at exit after all its " +
+            names.length().to_string() +
+            " test(s) completed; each was rerun alone" +
+            drv_batch_diag_suffix(names, batch_err[gi_w], false, list="batch"),
+          )
+        }
+      } else if rcs[gi_w] == 0 && batch_fail_kind[gi_w] > 0 {
         let tname = job.names[job.run_idx[ri]]
         let shown = if job.label.length() > 0 {
           job.label + "::" + tname

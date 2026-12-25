@@ -2153,7 +2153,11 @@ failed = [t["name"] for t in d["tests"] if not t["ok"]]
 assert failed == ["th_2_teardown_crash"], failed
 tr = open(os.path.join(td, "bish_warm.trace")).read()
 assert "units=1 fallbacks=4 bisects=0" in tr, tr
+# The three passes are marked, and the batch is named once.
+assert d["isolated_reruns"] == 3 and all(t.get("batch_fail") == "exit" for t in d["tests"] if t["ok"]), d
+assert tr.count("warning:") == 1 and "failed at exit after all its 4 test(s) completed" in tr, tr
 PYEOF
+python3 -S "$SCRIPT_DIR/exit_rerun.py" "$PIONC"
 echo "(h6) deterministic interleaved 16-test batching + O(1) progress-token localization (h6a-h6h) -> OK"
 
 # (h7) O(1) $__pion_test_fns dispatch table: 64-test package batch, --filter,
