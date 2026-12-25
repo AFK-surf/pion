@@ -4685,7 +4685,7 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
   - `sig/<sha256>.pionsig`, `sig/<sha256>.pionstub`
   - Native workspace builds outside profiling and canonical verification store sorted, unique weak specializations in `sig/<sha256>.monos` (`monos v1` then one symbol per line). A consumer skips definitions from eligible ancestors and keys on their list hashes.
     A dependency qualifies when the largest sum of intervening source bytes on a path to the consumer is positive and at least its own source size.
-  - A Native workspace package of more than 16 files is generated as groups of 8 to 24 files, one package unit, instance units and one last unit, each at least one object of its own.
+  - A Native workspace package of more than 16 files is generated as groups of 24 to 72 files, one package unit, instance units and one last unit, each at least one object of its own.
     A group boundary depends only on the hashes of file base names, so adding, removing or renaming a file moves only the boundaries next to it.
     A group holds the functions of its files.
     The package holds one copy of each generic instance it needs, and a unit lists the instances it calls without defining them.

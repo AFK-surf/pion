@@ -93,8 +93,8 @@ fn private_value() -> Int { pick(1, 2) }
         'pub fn zero() -> Int { 0 }\n//' + "z" * 2048 + "\n",
     )
 
-    # 52-file app package (emitted as groups of files). Put the exact same
-    # non-tail closure body in f00.pion and f51.pion so under --profile=alloc,rc
+    # 130-file app package (emitted as groups of files). Put the exact same
+    # non-tail closure body in f000.pion and f129.pion so under --profile=alloc,rc
     # both emit closures in different slices.
     write(
         d / "app/pion.toml",
@@ -112,13 +112,13 @@ fn private_value() -> Int { pick(1, 2) }
   out
 }}
 '''
-    for i in range(52):
-        if i in (0, 51):
-            write(d / "app" / f"f{i:02d}.pion", closure_fn.format(idx=f"{i:02d}"))
+    for i in range(130):
+        if i in (0, 129):
+            write(d / "app" / f"f{i:03d}.pion", closure_fn.format(idx=f"{i:03d}"))
         else:
-            write(d / "app" / f"f{i:02d}.pion", f"pub fn f{i:02d}(x : Int) -> Int {{ x + {i} }}\n")
+            write(d / "app" / f"f{i:03d}.pion", f"pub fn f{i:03d}(x : Int) -> Int {{ x + {i} }}\n")
 
-    calls = " + ".join(f"f{i:02d}(1)" for i in range(1, 51))
+    calls = " + ".join(f"f{i:03d}(1)" for i in range(1, 129))
     write(
         d / "app/main.pion",
         f'''import "pb"
@@ -135,8 +135,8 @@ fn burn_cpu(iters : Int) -> Int64 {{
 }}
 
 pub fn main(_world : World) -> Int {{
-  let a = make_00(300)
-  let b = make_51(500)
+  let a = make_000(300)
+  let b = make_129(500)
   let s = {calls} + pb::pick(41, 3) + pb::value() + side::zero()
   let mut c = 0L
   let mut r = 0
@@ -248,9 +248,9 @@ pub fn main(_world : World) -> Int {{
     assert len(site_lines) == len(set(site_lines)), "duplicate #site: rows found in alloc,rc .syms"
     clo_sym_rows = [ln for ln in rc_lines if "\tclosure\t" in ln]
     clo_files = sorted(ln.split("\t")[4].replace("\\", "/").split("/")[-1] for ln in clo_sym_rows)
-    assert clo_files == ["f00.pion", "f51.pion"], (clo_files, clo_sym_rows)
+    assert clo_files == ["f000.pion", "f129.pion"], (clo_files, clo_sym_rows)
     clo_idxs = sorted(rc_lines.index(ln) for ln in clo_sym_rows)
-    assert "#unit" in rc_lines[clo_idxs[0]:clo_idxs[1]], "expected #unit boundary between f00 and f51 closures"
+    assert "#unit" in rc_lines[clo_idxs[0]:clo_idxs[1]], "expected #unit boundary between f000 and f129 closures"
 
     # 3. Verify runtime attribution under `pionc run --release --profile=alloc,rc` (reusing grouped CAS)
     import json
@@ -264,7 +264,7 @@ pub fn main(_world : World) -> Int {{
     assert not any("(collision)" in f["name"] for f in rc_data["top_functions"]), rc_data["top_functions"]
     clo_rows = [f for f in rc_data["top_functions"] if f["name"].startswith("closure#")]
     got_clo = sorted((f["file"].replace("\\", "/").split("/")[-1], f["line"], f["alloc_count"]) for f in clo_rows)
-    assert got_clo == [("f00.pion", 3, 300), ("f51.pion", 3, 500)], f"bad sliced alloc,rc closure attribution: {got_clo}"
+    assert got_clo == [("f000.pion", 3, 300), ("f129.pion", 3, 500)], f"bad sliced alloc,rc closure attribution: {got_clo}"
     assert rc_data.get("alloc_reasons"), rc_data
     assert rc_data.get("rc_reasons"), rc_data
     print(f"OK alloc,rc runtime attribution: closures={got_clo} sites={len(site_lines)}")
