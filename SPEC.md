@@ -4713,6 +4713,8 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
     Parsed with the file are only bodies written on one line, generic ones, those with proofs or of a stub, and those small enough to be inlined in another package.
     A body that is not where its row says makes it check every file.
     It checks every file instead when there is any diagnostic, so the diagnostics are those of an empty cache, or when a kept answer no longer holds: a `#fact` row, what generic bodies ask of their type arguments, the order of initialization, or what the `.pionstub` marks follow from.
+    Which parameters do not escape and which functions return a fresh value follow from all bodies at once: the stub takes the earlier answers while the `M` rows of the changed files and the facts of their functions are the same, and works them out for the package otherwise.
+    An `H` line has only the facts that the fresh results rest on, not what checks of bodies asked besides, and may keep some that an edit since left unasked.
     Under canonical verification and `--profile=rc`, every unit emits its own instances.
   - `ssa/<sha256>.ssa` (persisted for Wasm32 targets and when `--emit-ssa` / `--emit-asm` or `PION_KEEP_NATIVE_SSA=1` is active;
     Native builds otherwise stage temporary `.ssa` files in kernel-locked per-process directories under `ssa_tmp/` and delete them immediately after `.o` emission, with stale directories from crashed processes reaped automatically on subsequent runs)
@@ -4746,7 +4748,12 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
     it is the same for every `--jobs`, and for a build that took units from an earlier one.
     A build reads the record that spares it the most units, of equals the one with the most files as they are now, then the oldest.
     When it adds a record it writes that one next, so that the sources which edits go out from and come back to keep theirs.
-    After the `F` lines a record that a check of part of the files can go on from (below) has one `D<digest of the options, the interfaces of the packages below, the declarations and the initializers>`, one `T<digest of what generic bodies ask of their type arguments>`, one `O<order in which constants are initialized>`, one `S` line for each file and one for the package on what the `.pionstub` marks follow from, one `G` line for each file on what the initialization order follows from, one `M` line for each file with the parameters of its functions that do not escape by their own bodies, one `P` line for each file with the digests of its declarations and of its initializers, and `N<how many of these lines there are, with the E lines>`;
+    After the `F` lines a record that a check of part of the files can go on from (below) has one `D<digest of the options, the interfaces of the packages below, the declarations and the initializers>`,
+    one `T<digest of what generic bodies ask of their type arguments>`, one `O<order in which constants are initialized>`,
+    one `S` line for each file and one for the package on what the `.pionstub` marks follow from, one `G` line for each file on what the initialization order follows from,
+    one `M` line for each file with the parameters of its functions that do not escape by their own bodies and the calls that would add to them,
+    one `H` line for each file with the facts of its functions that the stub's fresh results rest on, one `P` line for each file with the digests of its declarations and of its initializers,
+    and `N<how many of these lines there are, with the E lines>`;
     at its end it has `E<file number> <row>` lines: the `#mg` and `#fact` rows of `.peff`, `#edges` with what each function of the file calls or names, `#embed` for a file with compile-time file builtins, and `#bodies` with what the parser found in the file as a whole, line, column, height and end column of each body that can be left out, the numbers of names the parser made up in it, its number of statements, and a check sum.
     A record that lacks a line, and a unit whose line or questions are not of this form, spare nothing.
     The `.sig` record is a unit's lightweight signature text (`#sig-lite` when the unit declares any `fn` or `impl` method, omitting eager per-function `#fdep` rows while retaining declaration signatures, `#cdep`/`#cf*`, `#fnm`, `#feff`, and `#handle`;

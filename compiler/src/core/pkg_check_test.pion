@@ -456,10 +456,10 @@ test "package check: bodies checked when they are needed give the same code" {
 
 ///|
 /// The stub of `cr`, with the rows it leaves.
-fn pc_stub(cr : CheckedPackage) -> (String, Array[String], Array[String]) {
+fn pc_stub(cr : CheckedPackage) -> (String, Array[String], Array[String], Array[String]) {
   stub_inputs_begin(cr.tc, cas_sha256_hex)
   let stub = emit_pion_stub_ex_tc(cr.pkg, cr.tc, "", "")
-  (stub, stub_input_rows(cr.pkg, cr.tc), stub_base_rows(cr.pkg, cr.tc))
+  (stub, stub_input_rows(cr.pkg, cr.tc), stub_base_rows(cr.pkg, cr.tc), stub_fact_rows(cr.pkg, cr.tc))
 }
 
 ///|
@@ -506,15 +506,15 @@ fn pc_stub_kept_in(before : Array[String], after : Array[String]) -> Bool {
   let was = pc_whole(before, [])
   let now = pc_whole(after, [])
   pc_eq(was.json + now.json, PC_CLEAN + PC_CLEAN)
-  let (old, rows, bases) = pc_stub(was.cr)
-  let (want, want_rows, want_bases) = pc_stub(now.cr)
+  let (old, rows, bases, facts) = pc_stub(was.cr)
+  let (want, want_rows, want_bases, _) = pc_stub(now.cr)
   assert_true(rows.length() == before.length() + 1, "no rows")
   let changed : Array[Bool] = []
   for i in 0..after.length() { changed.push(before[i] != after[i]) }
   match pc_again("pc", pc_near(after, changed, was.rows), [], [], [], changed, was.rows) {
     None => panic("not settled")
     Some((cr, _)) => {
-      if !stub_inputs_hold(cr, rows, bases, old, changed, cas_sha256_hex) { return false }
+      if !stub_inputs_hold(cr, rows, bases, facts, old, changed, cas_sha256_hex) { return false }
       let got = emit_pion_stub_ex_tc(cr.pkg, cr.tc, "", "")
       if stub_inputs_stale(cr.tc) { return false }
       pc_eq(got, want)
@@ -581,6 +581,161 @@ test "package check: a stub that carries long private functions of unchanged fil
 }
 
 ///|
+/// Edits of `web` and whether the stub takes the masks and the fresh marks of before, there
+/// and back.
+fn pc_same_as_before(web : Array[String], edits : Array[(String, String, String, String)]) -> Unit {
+  let got : Array[String] = []
+  let want : Array[String] = []
+  for e in edits {
+    let (from, to, there, back) = e
+    let after = pc_with(web, from, to)
+    for pair in [(web, after), (after, web)] {
+      let (a, b) = pair
+      let was = pc_whole(a, [])
+      let now = pc_whole(b, [])
+      pc_eq(was.json + now.json, PC_CLEAN + PC_CLEAN)
+      let (old, rows, bases, facts) = pc_stub(was.cr)
+      let (all, _, _, _) = pc_stub(now.cr)
+      let changed : Array[Bool] = []
+      for i in 0..b.length() { changed.push(a[i] != b[i]) }
+      let cr = match pc_again("pc", pc_near(b, changed, was.rows), [], [], [], changed, was.rows) { Some((cr, _)) => cr; None => panic("not settled") }
+      if !stub_inputs_hold(cr, rows, bases, facts, old, changed, cas_sha256_hex) { got.push(to + " no"); continue }
+      let stub = emit_pion_stub_ex_tc(cr.pkg, cr.tc, "", "")
+      if !stub_inputs_stale(cr.tc) { pc_eq(stub, all) }
+      let masks = match cr.tc.stub_inputs { Some(si) => si.same; None => false }
+      got.push(to + (if masks { " masks" } else { "" }) + (if cr.tc.fn_facts.fresh is Some(_) { " fresh" } else { "" }))
+    }
+    want.push(to + there)
+    want.push(to + back)
+  }
+  pc_eq(got.join("\n"), want.join("\n"))
+}
+
+///|
+test "package check: which masks and fresh results stay is told by the changed functions" {
+  let far =
+  #|pub struct P { pub x : Int, pub y : Int, pub s : String }
+  #|pub fn make(n : Int) -> Array[Int] { let a = [n]; a }
+  #|pub struct Q { pub n : Int, pub xs : Array[Int] }
+  #|pub fn ping(q : Q) -> Array[Int] { if q.n > 0 { pong(q) } else { make(q.n) } }
+  #|pub fn circle(n : Int) -> Array[Int] { if n > 0 { round(n - 1) } else { make(n) } }
+  #|pub fn via(p : P) -> Int { leaf(p) + 1 }
+  #|pub fn top(p : P) -> Int { via(p) }
+  let near =
+  #|pub fn pong(q : Q) -> Array[Int] { LONG [q.n] }
+  #|pub fn round(n : Int) -> Array[Int] { LONG let a = circle(n - 1); [a.length()] }
+  #|pub fn leaf(p : P) -> Int { over(p, 1) }
+  #|pub fn over(p : P, n : Int) -> Int { p.x * n }
+  // Too long for the analysis of effects, so that nothing but the fresh result tells.
+  let sb = StringBuilder()
+  sb.write_string("let mut s = 1;")
+  for i in 0..20 { sb.write_string(" s = s * 3 + " + i.to_string() + ";") }
+  pc_same_as_before([far + "\n", near.replace("LONG", sb.to_string()) + "\n"], [
+    ("p.x * n }", "p.x * n + 2 }", " masks fresh", " masks fresh"),
+    ("over(p, 1) }", "over(p, 2) }", " masks fresh", " masks fresh"),
+    // Escapes, by itself and through a callee. A bit less takes a check of every file.
+    ("p.x * n }", "{ let q = p; q.x * n } }", " fresh", " no"),
+    ("over(p, 1) }", "{ let q = p; over(q, 1) } }", " fresh", " no"),
+    ("[q.n] }", "[q.n + 1] }", " masks fresh", " masks fresh"),
+    // Each now rests on the other: neither is proved.
+    ("[a.length()] }", "a }", " masks", " masks"),
+  ])
+}
+
+///|
+/// The words of `row`, sorted.
+fn pc_words(row : String) -> Array[String] {
+  let out : Array[String] = []
+  for w in row.split(" ") { if w != "" { out.push(w) } }
+  sig_sort_strs_fast(out)
+  out
+}
+
+///|
+/// Builds of `web` then of each of `steps`, each from the rows of the one before: whether
+/// the fresh results stood, and a panic if a build does not know of the functions what a
+/// check of every file does.
+fn pc_fresh_chain(web : Array[String], steps : Array[Array[String]]) -> String {
+  let said : Array[String] = []
+  let mut before = web
+  let mut whole = pc_whole(web, [])
+  pc_eq(whole.json, PC_CLEAN)
+  let first = pc_stub(whole.cr)
+  let mut old = first.0
+  let mut rows = first.1
+  let mut bases = first.2
+  let mut facts = first.3
+  for after in steps {
+    let now = pc_whole(after, [])
+    pc_eq(now.json, PC_CLEAN)
+    let (want, want_rows, want_bases, want_facts) = pc_stub(now.cr)
+    let changed : Array[Bool] = []
+    for i in 0..after.length() { changed.push(before[i] != after[i]) }
+    let cr = match pc_again("pc", pc_near(after, changed, whole.rows), [], [], [], changed, whole.rows) { Some((cr, _)) => cr; None => panic("not settled") }
+    assert_true(stub_inputs_hold(cr, rows, bases, facts, old, changed, cas_sha256_hex), "other effects")
+    pc_eq(emit_pion_stub_ex_tc(cr.pkg, cr.tc, "", ""), want)
+    said.push(if cr.tc.fn_facts.fresh is Some(_) { "kept" } else { "anew" })
+    facts = stub_fact_rows(cr.pkg, cr.tc)
+    for i in 0..after.length() {
+      let have = pc_words(facts[i])
+      for w in pc_words(want_facts[i]) { assert_true(have.contains(w), i.to_string() + " lacks " + w + " in " + have.join(" ")) }
+      if cr.tc.fn_facts.fresh is None { pc_eq(have.join(" "), pc_words(want_facts[i]).join(" ")) }
+    }
+    before = after
+    whole = now
+    old = want
+    rows = want_rows
+    bases = want_bases
+  }
+  said.join(" ")
+}
+
+///|
+test "package check: the facts kept for fresh results are those these rest on" {
+  let sb = StringBuilder()
+  sb.write_string("let mut s = 1;")
+  for i in 0..20 { sb.write_string(" s = s * 3 + " + i.to_string() + ";") }
+  // `asks` asks what `helper` does to its argument, for its own check alone.
+  let asks =
+  #|let KEPT : Array[Array[Int]] = []
+  #|fn asks(n : Int) -> Int { let mut a = [n]; let b = [n + 1]; let k = helper(a); both(mut a, b); k + a.length() }
+  #|#verify
+  #|fn both(mut a : Array[Int], b : Array[Int]) -> Unit { a.push(b[0]) }
+  #|pub fn uses(n : Int) -> Array[Int] { if n > 0 { make(n) } else { [n] } }
+  let rest =
+  #|#verify
+  #|fn helper(a : Array[Int]) -> Int { LONG a.length() + s }
+  #|pub fn make(n : Int) -> Array[Int] { if n > 0 { more(n - 1) } else { [n] } }
+  #|fn more(n : Int) -> Array[Int] { LONG let a = make(n - 1); let z = far(s); [a.length(), z.length()] }
+  // `mixed` is not fresh for another reason than what it read of `least`.
+  let third =
+  #|pub let ONE : Array[Int] = [1]
+  #|pub fn mixed(n : Int) -> Array[Int] { if n > 0 { least(n) } else { ONE } }
+  #|fn least(n : Int) -> Array[Int] { [n] }
+  let web = [asks + "\n", rest.replace("LONG", sb.to_string()) + "\n", third + "\nfn far(n : Int) -> Array[Int] { " + sb.to_string() + " let b = make(s); [b.length(), n] }\n"]
+  let whole = pc_whole(web, [])
+  let asked = whole.cr.tc.fn_facts.known.keys()
+  assert_true(asked.contains("helper:k0"), asked.join(" "))
+  let rows = pc_stub(whole.cr).3
+  pc_eq(pc_words(rows[0]).join(" ") + "|" + pc_words(rows[1]).join(" ") + "|" + pc_words(rows[2]).join(" "), "uses+r|make+r more+r|least+r mixed-r")
+  // Nothing exported rests on `helper`.
+  let helper = pc_with(web, "a.length() + s }", "a.length() + s * 2 }")
+  // Two that rest on each other are not proved fresh.
+  let stale = pc_with(helper, "[a.length(), z.length()] }", "a }")
+  // What a callee in a third file returns comes in, then changes alone.
+  let reached = pc_with(web, "[a.length(), z.length()] }", "z }")
+  let last = pc_with(reached, "[b.length(), n] }", "b }")
+  pc_eq(pc_fresh_chain(web, [helper, stale, web]), "kept anew anew")
+  pc_eq(pc_fresh_chain(web, [reached, last, reached]), "kept anew anew")
+}
+
+///|
+test "package check: a kept fact that cannot be read keeps nothing" {
+  for bad in ["", "make", "+r", "-"] { assert_true(stub_fact_read(bad) is None, bad) }
+  match stub_fact_read("P::make-k10") { Some((name, holds)) => pc_eq(name + " " + holds.to_string(), "P::make:k10 false"); None => panic("not read") }
+}
+
+///|
 test "package check: a stub rests on the syntactic mask of a long function" {
   let user = "pub fn relay(p : Point, out : Array[Point]) -> Int { tall(p, 1, out) + p.x }\n"
   let low = StringBuilder()
@@ -612,7 +767,7 @@ test "package check: a chain of calls too long to judge is not kept" {
     let sb = StringBuilder()
     for i in 0..n { sb.write_string("pub fn f" + i.to_string() + "(n : Int) -> Int { f" + (i + 1).to_string() + "(n) + 1 }\n") }
     sb.write_string("pub fn f" + n.to_string() + "(n : Int) -> Int { n }\n")
-    let (_, rows, _) = pc_stub(pc_whole(["pub fn g(n : Int) -> Int { f0(n) }\n", sb.to_string()], []).cr)
+    let (_, rows, _, _) = pc_stub(pc_whole(["pub fn g(n : Int) -> Int { f0(n) }\n", sb.to_string()], []).cr)
     pc_eq(rows.length().to_string(), if n == 20 { "3" } else { "0" })
   }
 }

@@ -1,0 +1,175 @@
+///|
+/// What the stub of a package rests on that follows from all its bodies at once: the
+/// syntactic masks and which functions return a fresh value (`stub_keep.pion` has the
+/// rest). Both are the fewest or most that equations hold for, one for each function.
+/// Where the answers of the changed functions are those of before, so are all others,
+/// since their equations are.
+
+///|
+/// `StubInputs.bases` of one function.
+fn stub_base_text(base : (Int64, Int64, Array[NoescSite])) -> String {
+  let sb = StringBuilder()
+  sb.write_string(base.0.to_string() + " " + base.1.to_string())
+  for s in base.2 { sb.write_string(" " + s.callee + ":" + s.arg.to_string() + ":" + s.param.to_string()) }
+  sb.to_string()
+}
+
+///|
+/// `stub_base_text` read back.
+fn stub_base_read(text : String) -> Option[(Int64, Int64, Array[NoescSite])] {
+  let parts = text.split(" ")
+  if parts.length() < 2 { return None }
+  let on : Array[NoescSite] = []
+  for i in 2..<parts.length() {
+    let s = parts[i].split(":")
+    if s.length() != 3 { return None }
+    on.push(NoescSite::{ callee: s[0], arg: s[1].to_int()?, param: s[2].to_int()? })
+  }
+  Some((parts[0].to_int64()?, parts[1].to_int64()?, on))
+}
+
+///|
+/// A row for each file: `StubInputs.bases` of its functions.
+pub fn stub_base_rows(pkg : Package, tc : TypeChecker) -> Array[String] {
+  let si = match tc.stub_inputs { Some(si) => si; None => return [] }
+  if si.same && si.kept is Some(k) { return k.bases }
+  let out : Array[String] = []
+  for f in pkg.files {
+    let sb = StringBuilder()
+    for pair in stub_input_fns(tc, f) {
+      sb.write_char(',')
+      if si.bases.get(pair.1) is Some(b) { sb.write_string(stub_base_text(b)) }
+    }
+    out.push(sb.to_string())
+  }
+  out
+}
+
+///|
+fn stub_bases_read(tc : TypeChecker, f : SourceFile, row : String, into : Map[String, (Int64, Int64, Array[NoescSite])]) -> Unit {
+  let parts = row.split(",")
+  for i, pair in stub_input_fns(tc, f) {
+    if i + 1 >= parts.length() { return }
+    if stub_base_read(parts[i + 1]) is Some(b) { into.set(pair.1, b) }
+  }
+}
+
+///|
+/// Whether the masks of the package are those of the kept build. `base` finds what a
+/// function brings to `StubInputs.bases`, `keep` is the digest of the private functions
+/// that go into the stub.
+fn stub_masks_same(tc : TypeChecker, pkg : Package, si : StubInputs, k : StubKept, keep : String, base : (String, FnDecl) -> Option[(Int64, Int64, Array[NoescSite])]) -> Bool {
+  if k.bases.length() != pkg.files.length() || !k.masks.ends_with(" " + keep) { return false }
+  for i, f in pkg.files {
+    if !k.changed[i] { continue }
+    let parts = k.bases[i].split(",")
+    let fns = stub_input_fns(tc, f)
+    if parts.length() != fns.length() + 1 { return false }
+    for j, pair in fns {
+      let now = if pair.1 == "" { None } else { base(pair.1, pair.0) }
+      if parts[j + 1] != (match now { Some(b) => stub_base_text(b); None => "" }) { return false }
+    }
+  }
+  si.same = true
+  true
+}
+
+///|
+/// The exported functions that may return a fresh value: the keys of what the stub asks of them.
+fn stub_fresh_asked(f : SourceFile) -> Array[String] {
+  let out : Array[String] = []
+  for d in f.decls {
+    if d is DFn(fd) && fd.is_pub && fd.type_params.length() == 0 && !fn_has_self(fd) { out.push(stub_fn_key(fd)) }
+  }
+  out
+}
+
+///|
+/// The name and the answer of a fact written `<fn key><+ or -><kind>`.
+fn stub_fact_read(word : String) -> Option[(String, Bool)] {
+  let mut cut = word.length() - 1
+  while cut > 0 && word.code_unit_at(cut) != 43 && word.code_unit_at(cut) != 45 { cut = cut - 1 }
+  if cut <= 0 { return None }
+  Some((slice_str(word, 0, cut) + ":" + slice_str(word, cut + 1, word.length()), word.code_unit_at(cut) == 43))
+}
+
+///|
+/// A row for each file: the facts of its functions that the fresh marks of the stub rest
+/// on, each as `stub_fact_read` takes it. With every one of them, all that its answer was
+/// read from are there. What checks of bodies asked besides is not: a build that leaves
+/// some of them out does not ask it.
+pub fn stub_fact_rows(pkg : Package, tc : TypeChecker) -> Array[String] {
+  let si = match tc.stub_inputs { Some(si) => si; None => return [] }
+  let kept = match si.kept { Some(k) if tc.fn_facts.fresh is Some(_) => Some(k); _ => None }
+  let out : Array[String] = []
+  let at : Map[String, Int] = Map([])
+  let have : Array[Option[Map[String, Bool]]] = []
+  let work : Array[String] = []
+  for i, f in pkg.files {
+    at.set(f.path, i)
+    have.push(None)
+    out.push(match kept { Some(k) => k.facts[i]; None => "" })
+    match kept {
+      Some(k) => if k.changed[i] { for word in out[i].split(" ") { if stub_fact_read(word) is Some(x) { work.push(x.0) } } }
+      None => { for key in stub_fresh_asked(f) { work.push(key + ":r") } }
+    }
+  }
+  let met : Map[String, Bool] = Map([])
+  while work.length() > 0 {
+    let name = match work.pop() { Some(x) => x; None => break }
+    if met.contains(name) { continue }
+    met.set(name, true)
+    let fact = match tc.fn_facts.known.get(name) { Some(x) => x; None => continue }
+    for n in fact.deps { work.push(n) }
+    for n in fact.others { work.push(n) }
+    let (key, kind) = fact_split(name)
+    let info = match tc.fns.get(key) { Some(x) => x; None => match tc.methods.get(key) { Some(x) => x; None => continue } }
+    let i = match at.get(info.decl.span.file) { Some(i) if !info.is_imported => i; _ => continue }
+    let word = key + (if fact.holds { "+" } else { "-" }) + kind
+    let seen = match have[i] {
+      Some(m) => m
+      None => {
+        let m : Map[String, Bool] = Map([])
+        for w in out[i].split(" ") { m.set(w, true) }
+        have[i] = Some(m)
+        m
+      }
+    }
+    if !seen.contains(word) { out[i] = out[i] + " " + word }
+  }
+  out
+}
+
+///|
+/// The functions of the package that return a fresh value, if they are those of the kept build.
+fn stub_fresh_same(tc : TypeChecker) -> Option[Array[String]] {
+  if tc.fn_facts.fresh is Some(_) { return tc.fn_facts.fresh }
+  let k = stub_inputs_kept(tc)?
+  if k.facts.length() != k.changed.length() || tc.unit_stub_fns.length() > 0 { return None }
+  for i, row in k.facts {
+    if !k.changed[i] { continue }
+    for word in row.split(" ") {
+      if word == "" { continue }
+      let (name, holds) = stub_fact_read(word)?
+      if fact_holds(tc, name) != holds { return None }
+    }
+  }
+  tc.fn_facts.fresh = Some(k.fresh)
+  tc.fn_facts.fresh
+}
+
+///|
+/// The exported functions that return a fresh value, sorted.
+fn stub_fresh_keys(pkg : Package, tc : TypeChecker, keys : Array[String]) -> Unit {
+  if stub_fresh_same(tc) is Some(same) { for k in same { if k != EVERY_FN + ":g" { keys.push(k) } }; return }
+  let seen : Map[String, Bool] = Map([])
+  for f in pkg.files {
+    for k in stub_fresh_asked(f) {
+      if !seen.contains(k) {
+        seen.set(k, true)
+        if fn_returns_verify_fresh(tc, k) { keys.push(k) }
+      }
+    }
+  }
+  sig_sort_strs_fast(keys)
+}

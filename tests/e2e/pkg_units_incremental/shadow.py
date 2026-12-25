@@ -5,7 +5,8 @@ shadow.py <pionc> <empty dir> [<edits> [<seed>]]
 A warm cache follows a chain of edits. After each one everything it holds for
 the sources as they are now, whether made again or taken from an earlier build,
 must be byte for byte what an empty cache gives: the program, the stubs and
-signatures of every package, the objects of every unit and the records. So a
+signatures of every package, the objects of every unit and the records (but for
+what `same_record` allows). So a
 unit, stub or order that a build took for reusable is made anew each time and
 compared. Two large packages, one on the other, and two small ones are built
 side by side. An edit changes one to three bodies or values, sometimes in both
@@ -59,6 +60,11 @@ fn copy{i}(v : Wide, n : Int) -> Wide { let mut i = n; while i > 9 { i = i / 3 }
 fn some{i}(v : Wide, n : Int) -> Option[Wide] { let mut i = n; while i > 9 { i = i / 3 }; <some> }
 #verify
 fn proved{i}(n : Int) -> Int { <proved> }
+#verify
+fn both{i}(mut a : Array[Int], b : Array[Int]) -> Unit { a.push(b[0]) }
+fn reads{i}(xs : Array[Int]) -> Int { <reads> }
+pub fn fresh{i}(n : Int) -> Array[Int] { <fresh> }
+fn apart{i}(n : Int) -> Int { let mut a = [n]; let b = [n + 1]; let s = reads{j}(a); both{k}(mut a, b); s + a.length() }
 pub fn sink{i}(b : Big, out : Array[Big]) -> Int { let c = big(1); <sink> }
 pub fn[T : Eq] same{i}(a : T, b : T) -> Int { if a == b { <same> } else { 2 } }
 pub fn small{i}(n : Int) -> Int { <small> }
@@ -71,7 +77,7 @@ pub fn user{i}(n : Int) -> Int {
   for q in 0..<xs.length() { s = s + xs[q] + takes{k}(xs, 0) }
   s + text{j}(n).length() + views{l}(b, n) + sets{j}(n) + b.m{k}() + sink{l}(big(n), out) + out.length() + same{j}(n, 3) + gen{j}("s", n).length() +
     Own{k}::{ b, n }.shown().length() + cross{l}(b) +
-    copy{j}(wide(n), n).t + (match some{k}(wide(n), n) { Some(v) => v.t; None => 0 }) + proved{l}(n % 9)
+    copy{j}(wide(n), n).t + (match some{k}(wide(n), n) { Some(v) => v.t; None => 0 }) + proved{l}(n % 9) + apart{k}(n) + fresh{l}(n).length()
 }
 """
 FORMS = {
@@ -96,14 +102,21 @@ FORMS = {
     "copy": ["v", "Wide::{ ..v, t: i }", "copy_more{j}(v)", "WIDE.push(v); v", "if i > 3 { v } else { wide(i) }"],
     "some": ["Some(v)", "Some(copy_more{j}(v))", "if i > 3 { None } else { Some(v) }", "WIDE.push(v); Some(v)", "let c = copy_more{j}(v); if c.t > 3 { Some(wide(i)) } else { None }"],
     "proved": ["n * 2", "n * 3 + {i}", "proved_more{j}(n)", "let mut s = 0; for q in 0..<4 { s = s + q * n }; s"],
+    # What the check of `apart` asks about, and what the stub does: neither tells of the other.
+    "reads": ["xs.length()", "xs.length() + 1", "low{k}(xs[0])", "reads_more{l}(xs)"],
+    "fresh": ["if n > 3 { turn{i}(n - 4) } else { [n] }", "[n, {i}]", "T{j}", "let s = reads{k}([n]); made{l}(s)", "if n > 3 { fresh{j}(n - 4) } else { [n] }", "fresh_more{k}(n)"],
     "locks": ["low{j}(n)", "proved{k}(n % 9)", "n + {i}", "let xs = [n, low{j}(n)]; xs[1]"],
     "holds": ["let _ = total.update(fn(t) { t + got })", "let t = total.lock(); total.unlock(t + got)", "let _ = total.update(fn(t) { t + low{k}(got) })"],
     "long": ["v9 + b.m{j}()", "KEPT.push(b); v9", "v9 + b.sum()", "v9 + views{j}(b, 1)"],
     "tall": ["v9 + self.a", "KEPT.push(self); v9", "v9 + self.m{j}()", "v9 + long{j}(self)"],
+    # Each fresh by the other or by itself: too long for the stub to follow its effects.
+    "turn": ["[a.length(), v9]", "a", "[v9]"],
     "small": ["n + 1", "low{j}(n)", "n + K{j}", "loops{j}(n)"],
 }
 TAIL = """fn takes_more{i}(xs : Array[Int]) -> Int { xs.length() }
 fn pair_of{i}(n : Int) -> Pair { Pair::{ x: n + 2, y: n } }
+fn reads_more{i}(xs : Array[Int]) -> Int { xs.length() * 2 }
+fn fresh_more{i}(n : Int) -> Array[Int] { [n, n] }
 fn hidden{i}(n : Int) -> Int { n * {i} }
 fn copy_more{i}(v : Wide) -> Wide { v }
 #verify
@@ -123,6 +136,10 @@ LONG = """fn long{i}(b : Big) -> Int {
 }
 fn Big::tall{i}(self : Big) -> Int {
 <lines>  <tall>
+}
+fn turn{i}(n : Int) -> Array[Int] {
+<lines>  let a = fresh{i}(n - 1)
+  <turn>
 }
 pub fn long_user{i}(b : Big) -> Int { if b.a > 99 { 0 } else { long{i}(b) + 1 } }
 pub fn tall_user{i}(b : Big) -> Int { if b.a > 99 { 0 } else { b.tall{i}() + 1 } }
@@ -153,7 +170,7 @@ def has_locks(i):
 def source(pkg, i, forms, blank):
     # Long bodies, which the analyses of a package take as they were written.
     lines = "".join(f"  let v{n} = b.a + {n}\n" for n in range(70 if i % 4 == 1 else 20))
-    text = "\n" * blank + FILE + TAIL + LONG.replace("<lines>", lines, 1).replace("<lines>", lines.replace("b.a", "self.a")) + (UPPER if pkg == "mid" else "") + (LOCKS if has_locks(i) else "")
+    text = "\n" * blank + FILE + TAIL + LONG.replace("<lines>", lines, 1).replace("<lines>", lines.replace("b.a", "self.a"), 1).replace("<lines>", lines.replace("b.a", "n")) + (UPPER if pkg == "mid" else "") + (LOCKS if has_locks(i) else "")
     for name in ("user", "small"):
         text = re.sub(r"(pub fn %s\{i\}\([^{\n]*\{)" % name, lambda m: m[1] + "\n" + WEIGHT, text)
     if i % 3 == 1:
@@ -196,6 +213,44 @@ def records(cache):
     return found
 
 
+def same_record(name, warm, cold):
+    """Whether two records say the same. What a package knows of its functions
+    (the `H` rows of `.asks`, and `#fact` rows) may hold more in the warm one, left from
+    questions that an edit took away, but all that the cold one knows, and no other
+    answer. `N` counts the rows."""
+    if warm is None or not name.endswith(".asks"):
+        return warm == cold
+    known, rows, rest = [], [], []
+    for body in (warm, cold):
+        lines = body.split(b"\n")
+        known.append(dict(fact for row in lines if is_fact(row) for fact in facts(row)))
+        rows.append([row for row in lines if row[:1] == b"H"])
+        rest.append([row for row in lines if row[:1] not in (b"H", b"N") and not is_fact(row)])
+    return (rest[0] == rest[1] and known[1].items() <= known[0].items() and len(rows[0]) == len(rows[1])
+            and all(set(c[1:].split()) <= set(w[1:].split()) for w, c in zip(*rows))
+            and not any(opposite(fact) in w[1:].split() for w in rows[0] for fact in w[1:].split()))
+
+
+def is_fact(row):
+    return re.match(rb"E\d+ #fact ", row) is not None
+
+
+def facts(row):
+    """What a `#fact` row says: each mark that is not `?`, and what each answer rests on."""
+    of, *fields = row.split(b"|")
+    for field in fields:
+        if field[1:2] == b"=":
+            yield from (((of, field[:1], i), mark) for i, mark in enumerate(field[2:].decode()) if mark != "?")
+        else:
+            yield from (((of, part), "") for part in field.split(b";") if part)
+
+
+def opposite(fact):
+    """The fact `<function><+ or -><kind>` with the other answer."""
+    at = max(fact.rfind(b"+"), fact.rfind(b"-"))
+    return fact[:at] + (b"-" if fact[at:at + 1] == b"+" else b"+") + fact[at + 1:]
+
+
 def judge(step, warm):
     """What an empty cache gives for the sources of `step`, against `warm`."""
     tree, cache, out = (os.path.join(TMP, f"{n}{step}") for n in ("tree", "cold", "cold_out"))
@@ -216,10 +271,20 @@ def judge(step, warm):
             with open(path, "rb") as f:
                 if warm["files"].get(name) != f.read():
                     bad.append(name)
-    for name, body in records(cache).items():
+    now = records(cache)
+    for name, body in now.items():
         count += 1
-        if warm["records"].get(name) != body:
+        if not same_record(name, warm["records"].get(name), body):
             bad.append(name)
+    # Nothing is kept about a function that is gone.
+    there = set()
+    for path in glob.glob(os.path.join(tree, "**", "*.pion"), recursive=True):
+        with open(path, encoding="utf-8") as f:
+            there |= set(re.findall(r"\bfn (?:\w+::)?(\w+)", f.read()))
+    for name, body in warm["records"].items():
+        if name in now and name.endswith(".asks"):
+            of = {re.split(r"[+-]", fact)[0].split(":")[-1] for row in re.findall(rb"(?m)^H.*$", body) for fact in row.decode()[1:].split()}
+            bad += [f"{name} knows of {fn}" for fn in sorted(of - there)]
     ran = subprocess.run([out], capture_output=True, text=True)
     if ran.returncode:
         bad.append(f"the program ends with {ran.returncode}: {ran.stderr[:300]}")
