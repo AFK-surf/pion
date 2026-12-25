@@ -3131,6 +3131,35 @@ test "cstub scan: whatever may read a file it cannot name" {
 }
 
 ///|
+test "cstub scan: pieces of `__has_include`" {
+  let piece = fn(t : String) -> Bool {
+    let b = t.to_bytes()
+    let first = drv_cstub_scan_first_piece(b)
+    first == 2 || (first == 1 && drv_cstub_scan_has_second_piece(b))
+  }
+  for t in [
+    "#if CAT(__ha, s_include)(\"a.h\")", "#if CAT(_, _ha)", "#if CAT3(_, _, has_include)", "#define U _\n#define V _h // c",
+    "#define P(x) _ ## x\n#if P(_has)", "#define P(a, b) a##_##b\n#if P(, _has)", "%:define P(x) __##x\n#if P(has)", "#if /*\n*/ CAT(__, h)",
+    "#if '\"' == 34 /* \" */ && CAT(_, _ha) // \"", "#if L'\\' + 1'000 && CAT(__ha, x)", "#pragma it's CAT(__ha, x)",
+    "#if L'\"' == 34 && CAT(__ha, x)", "#if u'\"' && CAT(__ha, x)", "#if U'\"' && CAT(__ha, x)", "#if u8'\"' && CAT(__ha, x)",
+    "#define Q R\"(\")\" CAT(__ha, x)", "#if CAT(__, has_include_next)", "#if CAT(__, has_embed)", "#if CAT(__has_e, mbed)",
+    "#if CAT3(_, _has_em, bed)", "#if CAT(__has_include_n, ext)",
+  ] {
+    debug_assert(piece(t), t)
+  }
+  for t in [
+    "#define _(s) gettext(s)\n#if __has_feature(x)", "#define F(a, b) f_##a##_##b\nint has;", "#define SEP '_'\n#define T \"_\" has",
+    "#define LIST(_) _(a) F(_)\n#define h 1", "#define F(a, _, has) G(_, has)", "#define F(__h) G(__h)", "#if CAT(_, x)\n#define H(h) h", "#include \"a.h\"\n#define U _",
+    // MinGW's headers.
+    "#define L(sym) PASTE(_,sym)\n#define B(x) M(\"I \" S(x) \" has layout\")\n#if A /* clang has it */\n#define C 1 // has",
+    "#define A \"\\\" __ha\" /* __ha */ // __ha",
+    "#define DECLARE_HANDLE(name) struct name##__ { int unused; }\n#define X FOURCC(\'h\', \'d\')", "#if __hal || a_ || a__", "int _ = __ + has;", "#endif // __has",
+  ] {
+    debug_assert(!piece(t), t)
+  }
+}
+
+///|
 test "cstub scan: sources whose assembly is looked at" {
   nl_test_scans([
     ("__asm__(\"nop\");", "asm||"),
@@ -3155,10 +3184,16 @@ test "cstub: assembly in preprocessed C that reads a file" {
     ("asm(\".in\" \"cbin \\\"x\\\"\");", "!"),
     ("asm(\"nop\\n.INCLUDE \\\"x\\\"\");", "!"),
     ("asm(\".macro m op\\n.\\\\op \\\"x\\\"\\n.endm\");", "!"),
-    ("asm(\"\\x2eincbin x\");", "-"),
-    ("asm(\"\\056\" \"incb\" \"in x\");", "-"),
+    ("asm(\"\\x2eincbin x\");", "!"),
+    ("asm(\"\\056\" \"incb\" \"in x\");", "!"),
+    ("asm(\"\\456\" \"incb\" \"in x\");", "!"),
+    ("asm(\"\\u002eincb\" \"in x\");", "!"),
+    ("asm(\".\\incbin x\");", "!"),
+    ("asm(\".\\155acro m op\\n.in\\134op x\\n.endm\");", "!"),
+    ("asm(\".{i|i}ncbin x\");", "!"),
+    ("asm(\"\\x{2e}incb\" \"in x\");", "-"),
     ("asm(\"\\N{FULL STOP}incb\" \"in x\");", "-"),
-    ("asm(\"nop\\x1f\\0x\");", "nop?1f?x\n"),
+    ("asm(\"nop\\x1f\\0x\\t\\x41\\12\\%\\r\");", "nop??x A\n% \n"),
     ("asm((text()));", "-"),
     ("asm(R\"(.incbin \"x\")\");", "-"),
     ("asm(\"nop\" text);", "-"),
@@ -3179,11 +3214,12 @@ test "cstub: assembly in preprocessed C that reads a file" {
 test "cstub: assembly that may read a file" {
   for t in [
     ".INCBIN \"x\"", " .include \"x\"", ".macro m op", ".irpc c, ab", ".altmacro", "\\a\\b \"x\"", ".%c0ncbin \"x\"",
-    "nop; .in%c[k]bin x",
+    "nop; .in%c[k]bin x", "{.in|.in}cbin x", ".incl{ude|ude} x",
+    ".m{a|a}cro m", ".a{l|l}tmacro", ".a%c1tmacro", ".m%c0cro", ".ir{p|p}c c,ab",
   ] {
     debug_assert(drv_cstub_asm_reads_file(t), t)
   }
-  for t in ["mov %0, %1", "jmp .L%=x", ".p2align %c0", ".rept 4", "vaddps %ymm0, %ymm1, %ymm2"] {
+  for t in ["mov %0, %1", "jmp .L%=x", ".p2align %c0", ".rept 4", "vaddps %ymm0, %ymm1, %ymm2", "vmovups %0%{%k1%}", "ld1 {v0.b}[0]", "mov{l}\t{%0|eax}", ".p2align{ 4| 4}", ".align %c0"] {
     debug_assert(!drv_cstub_asm_reads_file(t), t)
   }
 }
@@ -3204,7 +3240,8 @@ test "cstub: compile flags that are known to hide no input" {
   for fl in ["-I", "-isystem", "-iquote", "-include", "-imacros", "-D", "-arch", "-target"] {
     debug_assert(drv_cstub_known_flag(fl, false) == 2, fl)
   }
-  for c in [("/O2", 1), ("/I", 2), ("/Iinc", 1), ("/std:c11", 1), ("/external:I", 0), ("/FIx.h", 0), ("/Yux.h", 0), ("/clang:-O2", 1), ("/clang:-Bx", 0)] {
+  for c in [("/O2", 1), ("/I", 2), ("/Iinc", 1), ("/std:c11", 1), ("/external:I", 0), ("/FIx.h", 0), ("/Yux.h", 0), ("/clang:-O2", 1), ("/clang:-Bx", 0), ("/clang:-Iinc", 0), ("/clang:-isysteminc", 0), ("/clang:-iquoteinc", 0),
+    ("/clang:-DX=1", 0), ("-clang:-UX", 0)] {
     debug_assert(drv_cstub_known_flag(c.0, true) == c.1, c.0)
   }
 }

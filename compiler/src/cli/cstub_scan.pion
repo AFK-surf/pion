@@ -299,28 +299,171 @@ fn drv_cstub_scan_asks(
 }
 
 ///|
-/// Whether a directive of `b` has a first piece of `__has_include`, for `##`
-/// to complete.
-fn drv_cstub_scan_has_piece(b : Bytes) -> Bool {
-  let n = b.length()
-  let w = "__".to_bytes()
-  let mut p = simd_find_bytes(b, 0, n, w)
-  while p >= 0 {
-    if !drv_cstub_scan_is_word(drv_cstub_scan_at(b, p - 1)) {
-      let word = drv_cstub_scan_word_at(b, p)
-      if word.length() < 13 && drv_starts_with("__has_include", word) && drv_cstub_scan_directive_line(b, p) >= 0 {
-        return true
-      }
+/// Whether `word` is a parameter of the `#define` at `line`.
+fn drv_cstub_scan_is_param(b : Bytes, line : Int, word : String) -> Bool {
+  let hash = drv_cstub_scan_skip_blanks(b, line, 1)
+  let head = drv_cstub_scan_skip_blanks(b, hash + (if drv_cstub_scan_at(b, hash) == 37 { 2 } else { 1 }), 1)
+  if drv_cstub_scan_word_at(b, head) != "define" {
+    return false
+  }
+  let name = drv_cstub_scan_skip_blanks(b, head + 6, 1)
+  let mut p = name + drv_cstub_scan_word_at(b, name).length()
+  if p == name || drv_cstub_scan_at(b, p) != 40 {
+    return false
+  }
+  while true {
+    p = drv_cstub_scan_skip_blanks(b, p + 1, 1)
+    let x = drv_cstub_scan_word_at(b, p)
+    if x == word {
+      return true
     }
-    p = simd_find_bytes(b, p + 2, n, w)
+    p = drv_cstub_scan_skip_blanks(b, p + x.length(), 1)
+    if x == "" || drv_cstub_scan_at(b, p) != 44 {
+      return false
+    }
   }
   false
 }
 
 ///|
-/// Whether the escape at `p` (a backslash) may be a letter of `.include` or
-/// `.incbin`.
-fn drv_cstub_scan_is_letter_escape(b : Bytes, p : Int) -> Bool {
+/// Whether `word` starts, and is not all of, a name that asks for a file, less
+/// its first `skip` letters.
+fn drv_cstub_scan_starts_ask(word : String, skip : Int) -> Bool {
+  for name in ["__has_include_next", "__has_embed"] {
+    let rest = slice_str(name, skip, name.length())
+    if word.length() < rest.length() && drv_starts_with(rest, word) {
+      return true
+    }
+  }
+  false
+}
+
+///|
+/// The first pieces of `__has_include` (`__has_include_next`, `__has_embed`)
+/// in the directives of `b`, for `##` to
+/// complete: 2 for one with the `h` (`__ha`), 1 for only `_` or `__`, which
+/// need a piece of `drv_cstub_scan_has_second_piece` too: `name##__` is common.
+/// The `##` may be anywhere, as in glibc's `__CONCAT`.
+fn drv_cstub_scan_first_piece(b : Bytes) -> Int {
+  let n = b.length()
+  let w = "_".to_bytes()
+  let mut found = 0
+  let mut p = simd_find_bytes(b, 0, n, w)
+  while p >= 0 {
+    let at = p
+    p = p + 1
+    while drv_cstub_scan_is_word(drv_cstub_scan_at(b, p)) {
+      p = p + 1
+    }
+    let len = p - at
+    p = simd_find_bytes(b, p, n, w)
+    if len > 17 || (len <= 2 && found == 1) || drv_cstub_scan_is_word(drv_cstub_scan_at(b, at - 1)) {
+      continue
+    }
+    let word = b.slice(at, at + len).to_string()
+    // `__has_include` itself is for `drv_cstub_scan_asks`.
+    if word != "__has_include" && drv_cstub_scan_starts_ask(word, 0) && drv_cstub_scan_is_literal_piece(b, at, word) {
+      if len > 2 {
+        return 2
+      }
+      found = 1
+    }
+  }
+  found
+}
+
+///|
+/// Whether a directive of `b` has the piece of `__has_include` with the `h`,
+/// when the first is `_` or `__`: `_ha`, `has`, `_h`.
+fn drv_cstub_scan_has_second_piece(b : Bytes) -> Bool {
+  let n = b.length()
+  let w = "h".to_bytes()
+  let mut p = simd_find_bytes(b, 0, n, w)
+  while p >= 0 {
+    let at = if drv_cstub_scan_at(b, p - 1) == 95 { p - 1 } else { p }
+    let mut e = p + 1
+    while drv_cstub_scan_is_word(drv_cstub_scan_at(b, e)) {
+      e = e + 1
+    }
+    // Not the `h` of `"zstd.h"`.
+    let before = drv_cstub_scan_at(b, at - 1)
+    if e - p <= 16 && before != 46 && !drv_cstub_scan_is_word(before) {
+      let word = b.slice(at, e).to_string()
+      let rest = b.slice(p, e).to_string()
+      if (drv_cstub_scan_starts_ask(rest, 2) || rest == "has_include_next" || rest == "has_embed") && drv_cstub_scan_is_literal_piece(b, at, word) {
+        return true
+      }
+    }
+    p = simd_find_bytes(b, e, n, w)
+  }
+  false
+}
+
+///|
+/// Whether `word` at `at` is a token of a directive and no parameter there:
+/// strings and comments hold no tokens.
+fn drv_cstub_scan_is_literal_piece(b : Bytes, at : Int, word : String) -> Bool {
+  let line = drv_cstub_scan_directive_line(b, at)
+  line >= 0 && !drv_cstub_scan_is_param(b, line, word) && !drv_cstub_scan_is_quoted(b, line, at)
+}
+
+///|
+/// Whether `at` is in a string or a comment that starts on its line, at
+/// `line`. False when a comment of an earlier line may end here.
+fn drv_cstub_scan_is_quoted(b : Bytes, line : Int, at : Int) -> Bool {
+  let first = drv_cstub_scan_at(b, drv_cstub_scan_skip_blanks(b, line, 1))
+  if first != 35 && first != 37 {
+    return false
+  }
+  let mut p = line
+  while p < at {
+    let c = drv_cstub_scan_at(b, p)
+    let next = drv_cstub_scan_at(b, p + 1)
+    if c == 47 && next == 47 {
+      return true
+    }
+    if c == 47 && next == 42 {
+      let close = simd_find_bytes(b, p + 2, b.length(), "*/".to_bytes())
+      if close < 0 || close >= at {
+        return true
+      }
+      p = close + 2
+    } else if c == 34 || c == 39 {
+      let mut s = p
+      while drv_cstub_scan_is_word(drv_cstub_scan_at(b, s - 1)) {
+        s = s - 1
+      }
+      let prefix = b.slice(s, p).to_string()
+      if c == 34 && drv_ends_with(prefix, "R") {
+        return false // a raw string
+      }
+      if c == 39 && prefix != "" && prefix != "L" && prefix != "u" && prefix != "U" && prefix != "u8" {
+        p = p + 1 // `1'000`
+        continue
+      }
+      let mut e = p + 1
+      while drv_cstub_scan_at(b, e) != c {
+        let d = drv_cstub_scan_at(b, e)
+        if d < 0 || d == 10 {
+          return false // it does not close
+        }
+        e = if d == 92 { e + 2 } else { e + 1 }
+      }
+      if e > at {
+        return true
+      }
+      p = e + 1
+    } else {
+      p = p + 1
+    }
+  }
+  false
+}
+
+///|
+/// What the escape at `p` (a backslash) puts into a string, `?` for a byte no
+/// directive has, and the position after it. `None` for `\N{...}`, `\x{...}`.
+fn drv_cstub_scan_escape(b : Bytes, p : Int) -> Option[(String, Int)] {
   let digit = fn(i : Int) -> Int {
     let c = drv_cstub_scan_at(b, i)
     if c >= 48 && c <= 57 {
@@ -334,28 +477,38 @@ fn drv_cstub_scan_is_letter_escape(b : Bytes, p : Int) -> Bool {
     }
   }
   let c = drv_cstub_scan_at(b, p + 1)
-  let braced = drv_cstub_scan_at(b, p + 2) == 123
-  let mut v = 0
-  if c == 120 || c == 117 || c == 85 {
-    // `\x2e`, `\u002e`, `\U0000002e`.
-    let mut i = p + 2
-    let end = if c == 120 { b.length() } else if c == 117 { p + 6 } else { p + 10 }
-    while i < end && digit(i) < 16 {
-      v = if v > 65535 { v } else { v * 16 + digit(i) }
-      i = i + 1
-    }
-  } else if digit(p + 1) < 8 {
-    let mut i = p + 1
-    while i < p + 4 && digit(i) < 8 {
-      v = v * 8 + digit(i)
-      i = i + 1
-    }
-  } else {
-    return braced && (c == 78 || c == 111) // `\N{FULL STOP}`, `\o{56}`
+  if drv_cstub_scan_at(b, p + 2) == 123 && (c == 78 || c == 111 || c == 117 || c == 120) {
+    return None
   }
-  // `\x{2e}`, `\u{2e}`; else one of `.bcdeilnuBCDEILNU`.
-  let low = if v >= 65 && v <= 90 { v + 32 } else { v }
-  braced || low == 46 || (low >= 98 && low <= 101) || low == 105 || low == 108 || low == 110 || low == 117
+  let (base, from, end) = if c == 120 {
+    (16, p + 2, b.length())
+  } else if c == 117 {
+    (16, p + 2, p + 6)
+  } else if c == 85 {
+    (16, p + 2, p + 10)
+  } else if digit(p + 1) < 8 {
+    (8, p + 1, p + 4)
+  } else {
+    let text = match c {
+      110 => "\n"
+      114 | 116 | 118 | 102 => " "
+      97 | 98 | 101 | 69 => "?"
+      // `\\` and `\"`; and compilers take `\i` for an `i`.
+      _ => if c < 32 || c > 126 { "?" } else { b.slice(p + 1, p + 2).to_string() }
+    }
+    return Some((text, p + 2))
+  }
+  let mut v = 0
+  let mut i = from
+  while i < end && digit(i) < base {
+    // GCC keeps the low byte of one out of range.
+    v = (v * base + digit(i)) % (if c == 117 || c == 85 { 65536 } else { 256 })
+    i = i + 1
+  }
+  let low = if v == 9 || (v >= 11 && v <= 13) { 32 } else if v != 10 && (v < 32 || v > 126) { 63 } else { v }
+  let out = StringBuilder()
+  out.write_byte(low.to_byte())
+  Some((out.to_string(), i))
 }
 
 ///|
@@ -516,20 +669,14 @@ fn drv_cstub_asm_text(b : Bytes) -> Option[String] {
           p = p + 1
           continue
         }
-        if drv_cstub_scan_is_letter_escape(b, p) {
-          return None
-        }
         out.write_string(b.slice(from, p).to_string())
-        out.write_string(
-          match drv_cstub_scan_at(b, p + 1) {
-            92 => "\\"
-            110 => "\n"
-            116 => " "
-            34 => "\""
-            _ => "?"
-          },
-        )
-        p = p + 2
+        match drv_cstub_scan_escape(b, p) {
+          Some((text, next)) => {
+            out.write_string(text)
+            p = next
+          }
+          None => return None
+        }
         from = p
       }
       out.write_string(b.slice(from, p).to_string())
@@ -546,8 +693,8 @@ fn drv_cstub_asm_text(b : Bytes) -> Option[String] {
 
 ///|
 /// Whether assembly names a file with `.include` or `.incbin`, or may put such
-/// a directive together: with a macro, or from an operand of C's `asm`
-/// (`.%c0ncbin`).
+/// a directive together: with a macro, or from an operand or a choice of C's
+/// `asm` (`.%c0ncbin`, `.{i|i}ncbin`).
 fn drv_cstub_asm_reads_file(asm_text : String) -> Bool {
   let low = cas_ascii_lower(asm_text)
   for word in [".inc", "incbin", ".macro", ".irp", ".altmacro", "\\"] {
@@ -557,20 +704,24 @@ fn drv_cstub_asm_reads_file(asm_text : String) -> Bool {
   }
   let b = low.to_bytes()
   let n = b.length()
-  let percent = "%".to_bytes()
-  let mut p = simd_find_bytes(b, 0, n, percent)
-  while p >= 0 {
-    let mut from = p
-    while drv_cstub_scan_is_word(drv_cstub_scan_at(b, from - 1)) {
-      from = from - 1
-    }
-    if drv_cstub_scan_at(b, from - 1) == 46 {
-      let start = b.slice(from, p).to_string()
-      if drv_starts_with("include", start) || drv_starts_with("incbin", start) {
-        return true
+  for mark in ["%", "{", "|", "}"] {
+    let m = mark.to_bytes()
+    let mut p = simd_find_bytes(b, 0, n, m)
+    while p >= 0 {
+      let mut from = p
+      while drv_cstub_scan_is_word(drv_cstub_scan_at(b, from - 1)) {
+        from = from - 1
       }
+      if drv_cstub_scan_at(b, from - 1) == 46 {
+        let start = b.slice(from, p).to_string()
+        for name in ["include", "incbin", "macro", "irp", "altmacro"] {
+          if drv_starts_with(name, start) {
+            return true
+          }
+        }
+      }
+      p = simd_find_bytes(b, p + 1, n, m)
     }
-    p = simd_find_bytes(b, p + 1, n, percent)
   }
   false
 }
@@ -624,7 +775,10 @@ fn drv_cstub_known_flag(fl : String, is_cl : Bool) -> Int {
       _ => ()
     }
     if drv_starts_with(s, "clang:") {
-      return if drv_cstub_known_flag(slice_str(s, 6, s.length()), false) == 1 { 1 } else { 0 }
+      // Header directories and macros are only read from flags that are not
+      // wrapped: `/I`, `/D`.
+      let inner = slice_str(s, 6, s.length())
+      return if !any(inner, ["-I", "-isystem", "-iquote", "-D", "-U"]) && drv_cstub_known_flag(inner, false) == 1 { 1 } else { 0 }
     }
     if any(
       s,
@@ -1084,9 +1238,8 @@ fn drv_cstub_hidden_inputs(
   let mut has_asm = is_asm
   let scans : Array[DrvCstubScan] = []
   let aliases : Array[String] = []
-  let mut pastes = false
-  let mut piece = false
   let mut computed = false
+  let mut piece = 0
   for fi in 0..=files.length() {
     // The flags come last, as one more file.
     let b = if fi == files.length() {
@@ -1098,14 +1251,12 @@ fn drv_cstub_hidden_inputs(
       }
     }
     let scan = drv_cstub_scan_source(b)
-    for paste in ["##", "%:%:"] {
-      pastes = pastes || simd_find_bytes(scan.text, 0, scan.text.length(), paste.to_bytes()) >= 0
-    }
-    piece = piece || drv_cstub_scan_has_piece(scan.text)
     computed = computed || scan.computed
     if scan.reason != "" {
       return scan.reason
     }
+    let first = drv_cstub_scan_first_piece(scan.text)
+    piece = if first > piece { first } else { piece }
     // The macro with the `asm` may be one of the compiler's own headers'.
     has_asm = has_asm || scan.asm || drv_cstub_scan_names_asm_file(scan.text)
     for a in scan.aliases {
@@ -1115,7 +1266,12 @@ fn drv_cstub_hidden_inputs(
     }
     scans.push(scan)
   }
-  if pastes && piece {
+  if piece == 1 {
+    for scan in scans {
+      piece = if piece == 1 && drv_cstub_scan_has_second_piece(scan.text) { 2 } else { piece }
+    }
+  }
+  if piece == 2 {
     return "has_include"
   }
   if gch && computed && drv_cstub_misses_header(world, argv, out_found) {

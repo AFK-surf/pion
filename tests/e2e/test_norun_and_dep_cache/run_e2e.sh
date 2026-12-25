@@ -2405,7 +2405,7 @@ version = "0.1.0"
 flagged = { path = "flagged" }
 
 [link]
-c_sources = ["data.c", "asm.c", "probe.c", "pch.c", "own.c", "shade.c", "spelled.c", "alias.c"]
+c_sources = ["data.c", "asm.c", "probe.c", "pch.c", "own.c", "shade.c", "spelled.c", "alias.c", "escaped.c", "pasted.c", "next.c"]
 cc_flags = ["-Iinc1", "-Iinc2"]
 EOF
 mkdir -p "$HI_PKG/flagged/src"
@@ -2432,11 +2432,16 @@ extern "C" fn c_own() -> Int = "c_own"
 extern "C" fn c_shade() -> Int = "c_shade"
 extern "C" fn c_spelled() -> Int = "c_spelled"
 extern "C" fn c_alias() -> Int = "c_alias"
+extern "C" fn c_escaped() -> Int = "c_escaped"
+extern "C" fn c_pasted() -> Int = "c_pasted"
+extern "C" fn c_next() -> Int = "c_next"
 fn values() -> String {
   "values " + unsafe { c_data() }.to_string() + unsafe { c_asm() }.to_string() +
     unsafe { c_probe() }.to_string() + unsafe { c_pch() }.to_string() + flagged::flagged().to_string() +
     unsafe { c_own() }.to_string() + unsafe { c_shade() }.to_string() +
-    unsafe { c_spelled() }.to_string() + unsafe { c_alias() }.to_string()
+    unsafe { c_spelled() }.to_string() + unsafe { c_alias() }.to_string() +
+    unsafe { c_escaped() }.to_string() + unsafe { c_pasted() }.to_string() +
+    unsafe { c_next() }.to_string()
 }
 fn main(w : World) -> Unit { io_println(w, values()) }
 test "values" (w : World) { io_println(w, values()) }
@@ -2459,6 +2464,11 @@ printf '#define S_(x) #x\n#define S(x) S_(x)\n#define J(a, b) a##b\n#define A __
 printf '#include "macros.h"\nBLOB("%s");\nextern const unsigned char blob_spelled[];\nint c_spelled(void) { return blob_spelled[0]; }\n' \
   "$HI_PKG/data.in" > "$HI_PKG/spelled.c"
 printf '#include "macros.h"\n#if HAS("alias_made.h")\n#include "alias_made.h"\n#else\n#define ALIASED 7\n#endif\nint c_alias(void) { return ALIASED; }\n' > "$HI_PKG/alias.c"
+# Escapes that spell `.incbin`, and `__has_include` pasted by a macro of libc.
+printf '__asm__("%s\\n%sblob_escaped:\\n.\\incbin \\"%s\\"\\n%s\\n");\nextern const unsigned char blob_escaped[];\nint c_escaped(void) { return blob_escaped[0]; }\n' \
+  "$_sec" "$_us" "$HI_PKG/data.in" "$_end" > "$HI_PKG/escaped.c"
+printf '#include <sys/cdefs.h>\n#if L\047"\047 == 34 && __CONCAT(__ha, s_include)("pasted_made.h")\n#include "pasted_made.h"\n#else\n#define PASTED 7\n#endif\nint c_pasted(void) { return PASTED; }\n' > "$HI_PKG/pasted.c"
+printf '#include <sys/cdefs.h>\n#if __CONCAT(__, has_include_next)("next_made.h")\n#include "next_made.h"\n#else\n#define NEXT 7\n#endif\nint c_next(void) { return NEXT; }\n' > "$HI_PKG/next.c"
 printf '#include "pch.h"\nint c_pch(void) { return PCH; }\n' > "$HI_PKG/pch.c"
 printf 'int c_flagged(void) { return FLAG; }\n' > "$HI_PKG/flagged/flagged.c"
 # A header of the package that is named like one of the compiler's.
@@ -2478,6 +2488,8 @@ hidden_inputs() { # <digit>
     printf '#define OWN %s\n' "$1" > "$HI_PKG/own_made.h"
     printf '#define SHADE %s\n' "$1" > "$HI_PKG/inc1/shade.h"
     printf '#define ALIASED %s\n' "$1" > "$HI_PKG/alias_made.h"
+    printf '#define PASTED %s\n' "$1" > "$HI_PKG/pasted_made.h"
+    printf '#define NEXT %s\n' "$1" > "$HI_PKG/next_made.h"
   fi
   # GCC loads `pch.h.gch` for `#include "pch.h"` and lists neither.
   if [ "$(uname -s)" = "Linux" ] && command -v gcc > /dev/null 2>&1; then
@@ -2492,7 +2504,7 @@ hidden_values() { # <digit>: `pionc build` and `pionc test` both see it
   # One digit per input, each reported by its name.
   _bad=0
   _pos=0
-  for _name in .incbin .include __has_include precompiled-header @file package-header-named-like-a-system-one earlier-include-dir .incbin-spelled-by-macros macro-for-__has_include; do
+  for _name in .incbin .include __has_include precompiled-header @file package-header-named-like-a-system-one earlier-include-dir .incbin-spelled-by-macros macro-for-__has_include .incbin-spelled-with-escapes pasted-__has_include pasted-__has_include_next; do
     _pos=$((_pos + 1))
     [ "$(sed -n 's/.*values \([0-9][0-9]*\).*/\1/p' "$TMP/hidden.out" | cut -c$_pos | tr -d '\n')" = "$1$1" ] || {
       echo "FAIL: $_name: build or test used a C object compiled from old inputs" >&2
