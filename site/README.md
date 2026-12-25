@@ -28,15 +28,15 @@ It runs the generator's own tests, builds the site from outside the repository, 
 
 ## Design
 
-After [Base UI](https://base-ui.com): one near-white ground, one weight of Inter, four columns with each section's name in the first, hairlines between rows, underlined links. Less is more: no decoration, no label above a heading, no capitals, no middle dot, no slogan.
+One near-white ground, one weight of one typeface, four columns. The first column is the index: the mark, the links and each section's name. Sections stand apart by white space alone; the only lines are those of rows: a table's, the race's, the questions' and the one under a file's name. A title and a paragraph open with their claim in black and go on in gray. Less is more: no decoration, no label above a heading, no capitals, no middle dot, no slogan.
 
-One colour, the brand's blue (`--blue`): Pion's own row in the race and column in the table, focus, selected text, and a detail in each product's drawing. Everything else is gray.
+One colour, the brand's blue (`--blue`): Pion's own row in the race and column in the table, keywords in code, focus, selected text, and a detail in a product's drawing. Everything else is gray.
 
 What moves, each on `cubic-bezier(.65, 0, .35, 1)` and none of it under `prefers-reduced-motion`:
 
-- the title rises out of its line, and hairlines are drawn as they scroll in (CSS scroll-driven animation);
+- the title settles and its second half fades to gray, and lines are drawn as they scroll in (CSS scroll-driven animation);
 - the race plays five copies of a 50,000-line project being built, at the speed it was measured;
-- a product or a look is uncovered over the last one;
+- a product, a look or a piece of code is uncovered over the last one;
 - the picture of Invar on the home page becomes the one on `/invar/` (cross-document view transition), and a change of language crossfades.
 
 ## Where things are
@@ -46,10 +46,13 @@ What moves, each on `cubic-bezier(.65, 0, .35, 1)` and none of it under `prefers
 - `src/main.pion`: fills `__NAME__` in the templates (one left over fails the build), and writes `_headers` and `_redirects`. The style and the script are asked for with `?v=<hash>`, so they may be cached for good.
 - `src/figures.pion`: the race and the table, from `../benchmarks/results/{ci-loop.linux-x86_64,v2-sizes.darwin-arm64,classic.linux-x86_64}.json` and `data/builds.json` (the 50,000-line builds, as the root README tells them). A source that lacks a figure fails the build.
 - `src/showcase.pion`: the products in `data/showcase.json` and Invar's looks.
+- `src/code.pion`, `data/code/`: the code on the page, and what the compiler answers to `race.pion` (`pionc check --json`) and `clamp.pion` (`pionc extract-lean`). `run_e2e.sh` asks this compiler again and compares.
 - `web/mocks/*.html`: one per product, named by its `mock` in `data/showcase.json`: the product's real interface, in one or more windows (`.win`) on a gray scene of 1000 by 625, drawn close to the piece that matters. Pictures hold up to 2 px a unit and only what the scene shows. A product with a dark look or a Chinese interface has a picture of each (`<picture>`, `data-zh`). A phone shows the 470 units around `--fx`.
 - `web/assets/invar-look-*.webp`: the components of [Invar UI](https://afk-surf.github.io/invar-ui/) in five looks, 1800×1125.
 
 ## Fonts
+
+The style asks for Suisse Int'l first. It is a licensed typeface, so its files are not in this repository: they are laid beside the built site, with their `@font-face`, when pion.run is deployed, and a site built from here is set in Inter.
 
 `web/assets/inter.woff2` is a subset of Inter 4.1 (`InterVariable.ttf`, `4.001;git-9221beed3`): Latin and the arrows, the optical size axis whole, the weight axis limited to 400–600. To regenerate it with [fontTools](https://github.com/fonttools/fonttools):
 

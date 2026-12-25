@@ -204,6 +204,14 @@ const LAYOUT = `(() => {
       if (r.width) end = r.right;
     }
   }
+  // On a phone what is pressed at the top is 44 high, and no two of them share a place.
+  if (W <= 760) {
+    const at = [...document.querySelectorAll('.top a, .top button')].map((e) => [name(e), e.getBoundingClientRect()]);
+    for (const [i, [n, r]] of at.entries()) {
+      if (r.height < 43.5) out.push('is ' + r.height + ' high for a finger: ' + n);
+      for (const [m, q] of at.slice(i + 1)) if (Math.min(r.right, q.right) - Math.max(r.left, q.left) > 0.5 && Math.min(r.bottom, q.bottom) - Math.max(r.top, q.top) > 0.5) out.push('lies over another: ' + n + ', ' + m);
+    }
+  }
   if (!document.fonts.check('400 16px Inter')) out.push('Inter is not in');
   return out;
 })()`;
@@ -319,6 +327,35 @@ const moves = async () => {
   await p.ev("document.querySelector('#work [role=tab]').dispatchEvent(new KeyboardEvent('keydown', { key: 'Home', bubbles: true })); new Promise((r) => setTimeout(r, 50))");
   if (await p.ev("document.querySelector('#work .mock').getAnimations().length")) fail('Home on the first product plays it again');
 
+  // On a phone a swipe goes to the next one, a finger on the code's own words too, and the page does not move for it.
+  await p.size(390, 844);
+  await p.open('?lang=en');
+  const swipe = (q, dx) => p.ev(`(() => {
+    const e = ${q}, r = document.createRange(); r.selectNode(e);
+    const b = r.getBoundingClientRect(), y = b.top + 4, x = 200;
+    const say = (type, x, on) => { const t = new Touch({ identifier: 7, target: e, clientX: x, clientY: y }); e.dispatchEvent(new TouchEvent(type, { bubbles: true, touches: on ? [t] : [], changedTouches: [t] })); };
+    say('touchstart', x, true); say('touchend', x + ${dx}, false);
+  })()`);
+  for (const [id, q] of [['language', "document.querySelector('#language .mock:not([hidden]) code').lastChild"], ['work', "document.querySelector('#work .mock:not([hidden])')"]]) {
+    const at = `[...document.querySelectorAll('#${id} [role=tab]')].findIndex((t) => t.ariaSelected === 'true')`;
+    // (its list out of sight over the window's top)
+    await p.ev(`document.querySelector('#${id} .stage').scrollIntoView({ block: 'start', behavior: 'instant' })`);
+    const y = await p.ev('scrollY');
+    await swipe(q, -90);
+    await p.until(`${at} === 1 && document.querySelectorAll('#${id} .mock:not([hidden])').length === 1`, `a swipe on #${id} does not go on`);
+    // (a sample wider than the screen scrolls under the finger instead: the way back is beside it)
+    const wide = await p.ev(`(() => { const e = document.querySelector('#${id} .mock:not([hidden]) pre'); return !!e && e.scrollWidth > e.clientWidth; })()`);
+    if (wide) {
+      await swipe(q, 90);
+      if ((await p.ev(at)) !== 1) fail(`a swipe over code that scrolls on #${id} goes back`);
+    }
+    await swipe(wide ? `document.querySelector('#${id} .stage')` : q, 90);
+    await p.until(`${at} === 0 && document.querySelectorAll('#${id} .mock:not([hidden])').length === 1`, `a swipe back on #${id} does not go back`);
+    await swipe(q, 20);
+    if ((await p.ev(at)) !== 0) fail(`a finger barely moved on #${id} goes on`);
+    if (Math.abs((await p.ev('scrollY')) - y) > 1) fail(`a swipe on #${id} moves the page`);
+  }
+
   // At the end of each page, in a tall window too, every line is drawn whole.
   for (const [w, h] of [[1440, 900], [1440, 1440], [1440, 2160], [390, 844]]) for (const at of PAGES) {
     await p.size(w, h);
@@ -327,6 +364,17 @@ const moves = async () => {
     const short = await p.ev("[...document.querySelectorAll('.faq details')].flatMap((d) => ['::before', '::after'].map((q) => getComputedStyle(d, q)).filter((s) => s.content !== 'none').map((s) => new DOMMatrix(s.transform).a)).filter((x) => x < 0.999)");
     if (short.length) fail(`/${at} at ${w} by ${h} ends with lines drawn to ${short.join(', ')}`);
   }
+};
+
+// The language, turned with motion: a page of its own after the others, as the pages share what is kept.
+const turns = async () => {
+  const p = await openPage();
+  await p.motion('no-preference');
+  await p.size(1440);
+  await p.open('?lang=en');
+  // The language pressed twice at once: the second turn cuts the first short, and nothing is left behind.
+  await p.ev("(() => { const b = document.querySelector('.lang'); b.click(); setTimeout(() => b.click(), 15); })()");
+  await p.until("document.documentElement.lang === 'en' && !document.documentElement.classList.contains('plain') && !document.getAnimations().some((a) => a.effect.pseudoElement?.startsWith('::view-transition'))", 'two quick turns of the language do not end');
 };
 
 // Without the script the page still says everything.
@@ -344,6 +392,7 @@ const unscripted = async () => {
 try {
   await connect();
   await Promise.all([layouts(), presses(), moves(), unscripted()]);
+  await turns();
 } catch (e) {
   await die(e.stack || String(e));
 }
