@@ -95,7 +95,7 @@ static size_t g_diag_send_local_err_off, g_diag_send_local_err_len;
 static DiagRec g_diag_recs[16], g_diag_special_recs[16];
 static int g_diag_rec_idx, g_diag_special_count;
 static uint64_t g_diag_rec_total;
-static uint64_t g_diag_fr_calls, g_diag_fr_chunks, g_diag_fr_eagain, g_diag_fr_bytes, g_diag_fr_ic_cnt;
+static uint64_t g_diag_fr_calls, g_diag_fr_chunks, g_diag_fr_eagain, g_diag_fr_bytes, g_diag_fr_ic_cnt, g_diag_fr_pass;
 static DiagFrEv g_diag_fr_ev[16], g_diag_fr_tail[8];
 static int g_diag_fr_ev_cnt, g_diag_fr_tail_idx;
 static uint64_t g_diag_rx_cb_cnt, g_diag_rx_bytes, g_diag_rx_ic_cnt;
@@ -147,7 +147,7 @@ void pion_tls_test_diag_enable(void) {
   memset(g_diag_special_recs, 0, sizeof(g_diag_special_recs));
   g_diag_rec_idx = g_diag_special_count = 0;
   g_diag_rec_total = 0;
-  g_diag_fr_calls = g_diag_fr_chunks = g_diag_fr_eagain = g_diag_fr_bytes = g_diag_fr_ic_cnt = 0;
+  g_diag_fr_calls = g_diag_fr_chunks = g_diag_fr_eagain = g_diag_fr_bytes = g_diag_fr_ic_cnt = g_diag_fr_pass = 0;
   memset(g_diag_fr_ev, 0, sizeof(g_diag_fr_ev));
   memset(g_diag_fr_tail, 0, sizeof(g_diag_fr_tail));
   g_diag_fr_ev_cnt = g_diag_fr_tail_idx = 0;
@@ -242,15 +242,10 @@ void pion_tls_test_diag_dump(int32_t code) {
       fprintf(stderr, "  rec[%d]: ts=%lld type=%u len=%u at=%llu\n", i, (long long)rc->ts_us, rc->type, rc->len, (unsigned long long)rc->at_byte);
     }
   }
-  fprintf(
-      stderr,
-      "FRAMER: calls=%llu chunks=%llu eagain=%llu bytes=%llu ic_cnt=%llu special_ev=%d:\n",
-      (unsigned long long)g_diag_fr_calls,
-      (unsigned long long)g_diag_fr_chunks,
-      (unsigned long long)g_diag_fr_eagain,
-      (unsigned long long)g_diag_fr_bytes,
-      (unsigned long long)g_diag_fr_ic_cnt,
-      g_diag_fr_ev_cnt);
+  fprintf(stderr, "FRAMER: calls=%llu chunks=%llu eagain=%llu bytes=%llu ic_cnt=%llu pass=%llu special_ev=%d:\n",
+      (unsigned long long)g_diag_fr_calls, (unsigned long long)g_diag_fr_chunks,
+      (unsigned long long)g_diag_fr_eagain, (unsigned long long)g_diag_fr_bytes,
+      (unsigned long long)g_diag_fr_ic_cnt, (unsigned long long)g_diag_fr_pass, g_diag_fr_ev_cnt);
   for (int i = 0; i < g_diag_fr_ev_cnt; i++) {
     DiagFrEv *e = &g_diag_fr_ev[i];
     fprintf(
@@ -416,6 +411,7 @@ extern SecIdentityRef SecIdentityCreate(
   X(NW, nw_endpoint_get_type) \
   X(NW, nw_error_get_error_code) \
   X(NW, nw_error_get_error_domain) \
+  X(NW, nw_framer_async) \
   X(NW, nw_framer_copy_local_endpoint) \
   X(NW, nw_framer_copy_remote_endpoint) \
   X(NW, nw_framer_create_definition) \
@@ -424,6 +420,7 @@ extern SecIdentityRef SecIdentityCreate(
   X(NW, nw_framer_message_create) \
   X(NW, nw_framer_parse_input) \
   X(NW, nw_framer_parse_output) \
+  X(NW, nw_framer_pass_through_input) \
   X(NW, nw_framer_set_cleanup_handler) \
   X(NW, nw_framer_set_input_handler) \
   X(NW, nw_framer_set_output_handler) \
@@ -603,6 +600,7 @@ static int fw_ready(char *err_buf, int32_t err_cap) {
 #define nw_endpoint_get_type (*p_nw_endpoint_get_type)
 #define nw_error_get_error_code (*p_nw_error_get_error_code)
 #define nw_error_get_error_domain (*p_nw_error_get_error_domain)
+#define nw_framer_async (*p_nw_framer_async)
 #define nw_framer_copy_local_endpoint (*p_nw_framer_copy_local_endpoint)
 #define nw_framer_copy_remote_endpoint (*p_nw_framer_copy_remote_endpoint)
 #define nw_framer_create_definition (*p_nw_framer_create_definition)
@@ -611,6 +609,7 @@ static int fw_ready(char *err_buf, int32_t err_cap) {
 #define nw_framer_message_create (*p_nw_framer_message_create)
 #define nw_framer_parse_input (*p_nw_framer_parse_input)
 #define nw_framer_parse_output (*p_nw_framer_parse_output)
+#define nw_framer_pass_through_input (*p_nw_framer_pass_through_input)
 #define nw_framer_set_cleanup_handler (*p_nw_framer_set_cleanup_handler)
 #define nw_framer_set_input_handler (*p_nw_framer_set_input_handler)
 #define nw_framer_set_output_handler (*p_nw_framer_set_output_handler)
@@ -1940,6 +1939,8 @@ static void mac_snapshot_tx_base_locked(PionMacConn *c);
 static int64_t mac_undelivered_bytes(PionMacConn *c);
 static void mac_ask_release(PionMacAsk *a);
 static void mac_detach_framer(PionMacConn *c);
+static nw_framer_t mac_fr_take_pass(struct PionMacFrState *fs);
+static void mac_fr_pass_input_async(struct PionMacFrState *fs, nw_framer_t fr);
 static uint64_t fr_next_lid(void);
 struct PionMacTuple;
 static struct PionMacFrState *fr_map_add(uint64_t lid, const struct PionMacTuple *t);
@@ -2330,6 +2331,8 @@ static void destroy_conn(PionMacConn *c) {
 static void attach_state_handler(PionMacConn *c) {
   nw_connection_set_queue(c->conn, c->queue);
   nw_connection_set_state_changed_handler(c->conn, ^(nw_connection_state_t state, nw_error_t error) {
+    nw_framer_t pass_fr = NULL;
+    struct PionMacFrState *pass_fs = NULL;
     pthread_mutex_lock(&c->mu);
 #ifdef PION_TLS_TEST
     if (__atomic_load_n(&g_diag_on, __ATOMIC_RELAXED)) {
@@ -2349,6 +2352,9 @@ static void attach_state_handler(PionMacConn *c) {
     }
 #endif
     if (state == nw_connection_state_ready) {
+      if (c->fr && (pass_fr = mac_fr_take_pass(c->fr))) {
+        pass_fs = c->fr;
+      }
       if (!c->hs_done) {
         c->hs_done = 1;
         c->hs_ok = 1;
@@ -2426,6 +2432,9 @@ static void attach_state_handler(PionMacConn *c) {
       pthread_cond_broadcast(&c->cv);
     }
     pthread_mutex_unlock(&c->mu);
+    if (pass_fr) {
+      mac_fr_pass_input_async(pass_fs, pass_fr);
+    }
   });
 }
 
@@ -3302,6 +3311,8 @@ typedef struct PionMacFrState {
   pthread_mutex_t mu;
   int refs;
   int attached;
+  int rx_pass;
+  nw_framer_t framer; /* switch to pass-through once ready */
   uint64_t app_recs;
   uint64_t app_cipher_bytes;
   /* Application-data records sent on whole, and the most plain text they can
@@ -3355,6 +3366,38 @@ static void fr_state_release(PionMacFrState *fs) {
     pthread_mutex_destroy(&fs->mu);
     free(fs);
   }
+}
+
+static nw_framer_t mac_fr_take_pass(PionMacFrState *fs) {
+  pthread_mutex_lock(&fs->mu);
+  nw_framer_t fr = (fs->framer && !fs->rx_pass) ? fs->framer : NULL;
+  if (fr) {
+    fs->rx_pass = 1;
+    fs->refs++;
+    nw_retain(fr);
+  }
+  pthread_mutex_unlock(&fs->mu);
+  return fr;
+}
+
+static void mac_fr_pass_input_async(PionMacFrState *fs, nw_framer_t fr) {
+  nw_framer_async(fr, ^{
+    pthread_mutex_lock(&fs->mu);
+    int live = fs->framer == fr;
+    pthread_mutex_unlock(&fs->mu);
+    if (live) {
+      nw_framer_pass_through_input(fr);
+#ifdef PION_TLS_TEST
+      if (__atomic_load_n(&g_diag_on, __ATOMIC_RELAXED)) {
+        pthread_mutex_lock(&g_diag_mu);
+        g_diag_fr_pass++;
+        pthread_mutex_unlock(&g_diag_mu);
+      }
+#endif
+    }
+    fr_state_release(fs);
+    nw_release(fr);
+  });
 }
 
 static void fr_feed_bytes(PionMacFrState *fs, PionMacFrParse *ps, const uint8_t *p, size_t n) {
@@ -3659,10 +3702,9 @@ static void mac_detach_framer(PionMacConn *c) {
   }
 }
 
-/* Forward inbound bytes explicitly instead of calling nw_framer_pass_through_input():
- * under concurrent accept/start load on macOS Network.framework (reproduced on
- * macOS 15.8.3 and 27.3), pass_through_input can silently stall an early
- * ClientHello until the peer closes the connection. */
+/* Forward inbound bytes explicitly during the handshake: under concurrent load
+ * on macOS Network.framework (15.8.3 and 27.3), pass_through_input can stall
+ * handshakes; mac_fr_pass_input_async switches to pass-through once ready. */
 static void mac_framer_forward_input(nw_framer_t fr) {
   nw_framer_set_input_handler(fr, ^size_t(nw_framer_t f) {
     for (;;) {
@@ -3722,8 +3764,9 @@ static void mac_framer_forward_input(nw_framer_t fr) {
   });
 }
 
-/* TLS over the tracking framer over TCP. The framer finds its state in the
- * registry under `lid`: the block outlives no pointer of ours. */
+/* TLS over the tracking framer over TCP. Forward inbound bytes explicitly
+ * during the handshake (avoids Network.framework's handshake stall), then
+ * switch to pass-through on ready so bulk reads never queue framer msgs. */
 static nw_parameters_t mac_tls_params(uint64_t lid, nw_protocol_options_t tls_opts) {
   nw_protocol_definition_t fr_def = nw_framer_create_definition(
       "pion.tls.drain",
@@ -3745,7 +3788,14 @@ static nw_parameters_t mac_tls_params(uint64_t lid, nw_protocol_options_t tls_op
         }
         pthread_mutex_lock(&fs->mu);
         fs->attached = 1;
+        nw_framer_t prev = NULL;
+        if (!fs->rx_pass) {
+          prev = fs->framer;
+          nw_retain(fr);
+          fs->framer = fr;
+        }
         pthread_mutex_unlock(&fs->mu);
+        if (prev) nw_release(prev);
         /* Of this framer alone: a client may race several addresses. */
         __block PionMacFrParse ps = {{0}, 0, 0, 0, 0, 0};
         nw_framer_set_output_handler(
@@ -3776,7 +3826,11 @@ static nw_parameters_t mac_tls_params(uint64_t lid, nw_protocol_options_t tls_op
               }
             });
         nw_framer_set_cleanup_handler(fr, ^(nw_framer_t f) {
-          (void)f;
+          pthread_mutex_lock(&fs->mu);
+          nw_framer_t old = fs->framer == f ? fs->framer : NULL;
+          if (old) fs->framer = NULL;
+          pthread_mutex_unlock(&fs->mu);
+          if (old) nw_release(old);
           fr_state_release(fs);
         });
         return nw_framer_start_result_ready;
