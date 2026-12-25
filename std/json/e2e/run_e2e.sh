@@ -73,6 +73,9 @@ out_of() {
 }
 # Compares ignoring CR (Windows checkouts may turn the expected files into CRLF).
 same() {
+  if cmp -s "$1" "$2"; then
+    return 0
+  fi
   tr -d '\r' < "$1" > "$W/same_a"
   tr -d '\r' < "$2" > "$W/same_b"
   if ! cmp -s "$W/same_a" "$W/same_b"; then
@@ -90,17 +93,35 @@ same() {
 # decoder) is checked on PE too; `legacy` and `encdec` would only be built.
 size_check() {
   case "$(uname -s)" in
-    MINGW* | MSYS* | CYGWIN*) SIZE_ONLY="--only enc" ;;
+    MINGW* | MSYS* | CYGWIN*) SIZE_ONLY="enc" ;;
     *) SIZE_ONLY="" ;;
   esac
   [ -z "$SIZE_ONLY" ] || echo "NOTE: std/json size: Windows builds the enc probe only (legacy and encdec have no PE budget and no absent list)"
   # A misspelled or missing --only name is a usage error (exit 2) instead of
-  # checking nothing.
-  rc=0; python3 -S "$E2E/size/check_size.py" "$PIONC" --only no_such_probe > /dev/null 2>&1 || rc=$?
-  [ "$rc" -eq 2 ] || fail "check_size.py --only no_such_probe: exit $rc, want 2"
-  rc=0; python3 -S "$E2E/size/check_size.py" "$PIONC" --only > /dev/null 2>&1 || rc=$?
-  [ "$rc" -eq 2 ] || fail "check_size.py --only without a name: exit $rc, want 2"
-  python3 -S "$E2E/size/check_size.py" "$PIONC" $SIZE_ONLY || fail "std/json code size budget"
+  # checking nothing; run all three invocations inside one Python process.
+  python3 -S - "$E2E/size/check_size.py" "$PIONC" "$SIZE_ONLY" <<'PYEOF' || fail "std/json code size budget"
+import contextlib, importlib.util, io, sys
+script, pionc, only = sys.argv[1], sys.argv[2], sys.argv[3]
+spec = importlib.util.spec_from_file_location("check_size", script)
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+for label, args in (
+    ("check_size.py --only no_such_probe", [script, pionc, "--only", "no_such_probe"]),
+    ("check_size.py --only without a name", [script, pionc, "--only"]),
+):
+    sys.argv = args
+    rc = 0
+    try:
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            mod.main()
+    except SystemExit as e:
+        rc = e.code if isinstance(e.code, int) else 1
+    if rc != 2:
+        sys.stderr.write(f"FAIL: std/json e2e: {label}: exit {rc}, want 2\n")
+        sys.exit(1)
+sys.argv = [script, pionc] + (["--only", only] if only else [])
+mod.main()
+PYEOF
 }
 if command -v python3 >/dev/null 2>&1; then
   size_check > "$W/size.log" 2>&1 &
@@ -1173,7 +1194,7 @@ if command -v python3 >/dev/null 2>&1; then
     SHP_PY=$(cygpath -m "$W/shp")
   fi
   python3 -S - "$PIONC_PY" "$SHP_PY" <<'PYEOF' || fail "attribute matrix"
-import concurrent.futures
+import json
 import os
 import subprocess
 import sys
@@ -1185,35 +1206,44 @@ if not cases:
     sys.stderr.write("FAIL: std/json e2e: attrs.tsv is empty\n")
     sys.exit(1)
 
-def check_one(item):
-    c, want = item
-    pkg = os.path.join(shp_dir, "attrs", c)
-    r = subprocess.run(
-        [pionc, "check", "--json", pkg],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
-    out = r.stdout
+# All attr packages share the same pion.toml dependencies (json, fmt): feed all
+# cases as overlays into one `pionc check --server` session (39 -> 1 process).
+host_pkg = os.path.join(shp_dir, "attrs", cases[0][0])
+reqs = []
+for i, (c, _) in enumerate(cases, 1):
+    src_path = os.path.join(shp_dir, "attrs", c, "src", "main.pion")
+    with open(src_path, "r", encoding="utf-8") as sf:
+        src = sf.read()
+    reqs.append(json.dumps({"id": i, "files": {"src/main.pion": src}}))
+reqs.append(json.dumps({"id": len(cases) + 1, "quit": True}))
+r = subprocess.run(
+    [pionc, "check", "--server", host_pkg],
+    input="\n".join(reqs) + "\n",
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+    text=True,
+    encoding="utf-8",
+    errors="replace",
+)
+by_id = {}
+for line in r.stdout.splitlines():
+    line = line.strip()
+    if line.startswith("{"):
+        doc = json.loads(line)
+        if "id" in doc:
+            by_id[doc["id"]] = line
+for i, (c, want) in enumerate(cases, 1):
+    out = by_id.get(i)
+    if out is None:
+        sys.stderr.write(f"FAIL: std/json e2e: attribute case {c}: missing server response (rc={r.returncode}, stderr={r.stderr})\n")
+        sys.exit(1)
     needle = '"ok":true' if want == "ok" else f'"code":"{want}"'
     if needle not in out:
-        return f"attribute case {c}: expected '{needle}' in: {out}"
-    return None
-
-# Warm shared PION_CACHE_DIR (std/json .pionsig) with the first package, then fan out the rest.
-err = check_one(cases[0])
-if err:
-    sys.stderr.write(f"FAIL: std/json e2e: {err}\n")
+        sys.stderr.write(f"FAIL: std/json e2e: attribute case {c}: expected '{needle}' in: {out}\n")
+        sys.exit(1)
+if len(cases) + 1 not in by_id or r.returncode != 0:
+    sys.stderr.write(f"FAIL: std/json e2e: attribute server exit rc={r.returncode}, stderr={r.stderr}\n")
     sys.exit(1)
-if len(cases) > 1:
-    workers = min(os.cpu_count() or 1, 4)
-    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-        for err in pool.map(check_one, cases[1:]):
-            if err:
-                sys.stderr.write(f"FAIL: std/json e2e: {err}\n")
-                sys.exit(1)
 PYEOF
   python3 -S - "$W/unbox_reg" <<'PYEOF' || fail "generate unbox_reg"
 import os, sys

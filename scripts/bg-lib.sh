@@ -25,7 +25,7 @@ _bg_start_win_job() {
   _bg_wlog="$1"
   shift
   _bg_py='
-import ctypes, ctypes.wintypes as w, os, shutil, subprocess, sys, time
+import ctypes, ctypes.wintypes as w, msvcrt, os, shlex, shutil, subprocess, sys, time
 
 if sys.platform != "win32":
     sys.stderr.write("FAIL: bg-lib requires native Win32 Python for Windows Job Object isolation (got %s)\n" % sys.platform)
@@ -76,6 +76,36 @@ class _ACCT(ctypes.Structure):
         ("TotalTerminatedProcesses", w.DWORD),
     ]
 
+class _STARTUPINFOW(ctypes.Structure):
+    _fields_ = [
+        ("cb", w.DWORD),
+        ("lpReserved", w.LPWSTR),
+        ("lpDesktop", w.LPWSTR),
+        ("lpTitle", w.LPWSTR),
+        ("dwX", w.DWORD),
+        ("dwY", w.DWORD),
+        ("dwXSize", w.DWORD),
+        ("dwYSize", w.DWORD),
+        ("dwXCountChars", w.DWORD),
+        ("dwYCountChars", w.DWORD),
+        ("dwFillAttribute", w.DWORD),
+        ("dwFlags", w.DWORD),
+        ("wShowWindow", w.WORD),
+        ("cbReserved2", w.WORD),
+        ("lpReserved2", ctypes.c_void_p),
+        ("hStdInput", w.HANDLE),
+        ("hStdOutput", w.HANDLE),
+        ("hStdError", w.HANDLE),
+    ]
+
+class _PROCESS_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("hProcess", w.HANDLE),
+        ("hThread", w.HANDLE),
+        ("dwProcessId", w.DWORD),
+        ("dwThreadId", w.DWORD),
+    ]
+
 k32 = ctypes.WinDLL("kernel32", use_last_error=True)
 k32.CreateJobObjectW.argtypes = [w.LPVOID, w.LPCWSTR]
 k32.CreateJobObjectW.restype = w.HANDLE
@@ -87,6 +117,23 @@ k32.TerminateJobObject.argtypes = [w.HANDLE, w.UINT]
 k32.TerminateJobObject.restype = w.BOOL
 k32.QueryInformationJobObject.argtypes = [w.HANDLE, ctypes.c_int, w.LPVOID, w.DWORD, ctypes.POINTER(w.DWORD)]
 k32.QueryInformationJobObject.restype = w.BOOL
+k32.GetCurrentProcess.argtypes = []
+k32.GetCurrentProcess.restype = w.HANDLE
+k32.DuplicateHandle.argtypes = [w.HANDLE, w.HANDLE, w.HANDLE, ctypes.POINTER(w.HANDLE), w.DWORD, w.BOOL, w.DWORD]
+k32.DuplicateHandle.restype = w.BOOL
+k32.CreateProcessW.argtypes = [
+    w.LPCWSTR, w.LPWSTR, w.LPVOID, w.LPVOID, w.BOOL, w.DWORD, w.LPVOID, w.LPCWSTR,
+    ctypes.POINTER(_STARTUPINFOW), ctypes.POINTER(_PROCESS_INFORMATION),
+]
+k32.CreateProcessW.restype = w.BOOL
+k32.ResumeThread.argtypes = [w.HANDLE]
+k32.ResumeThread.restype = w.DWORD
+k32.WaitForSingleObject.argtypes = [w.HANDLE, w.DWORD]
+k32.WaitForSingleObject.restype = w.DWORD
+k32.GetExitCodeProcess.argtypes = [w.HANDLE, ctypes.POINTER(w.DWORD)]
+k32.GetExitCodeProcess.restype = w.BOOL
+k32.TerminateProcess.argtypes = [w.HANDLE, w.UINT]
+k32.TerminateProcess.restype = w.BOOL
 k32.CloseHandle.argtypes = [w.HANDLE]
 k32.CloseHandle.restype = w.BOOL
 
@@ -96,6 +143,29 @@ if orig_npc is None:
     child_env.pop("MSYS_NO_PATHCONV", None)
 else:
     child_env["MSYS_NO_PATHCONV"] = orig_npc
+
+# The step runs under MSYS2 sh with its arguments passed as one shell-quoted
+# variable, never on the command line: a program started by a native process
+# splits that line itself, and MSYS2 also splits at newlines, expands globs and
+# drops backslashes, while list2cmdline quotes only for spaces and tabs. A list
+# with one item per line arrived as its first item, the rest as further arguments.
+# Windows holds 32767 characters in a variable: a longer list fails the step.
+# Create it suspended directly from this process and assign it to the job before
+# resuming, eliminating the extra Python child.
+cmd = sys.argv[1:]
+sh = shutil.which("sh")
+if sh:
+    run = "eval " + chr(34) + "set -- $_PION_BG_ARGV" + chr(34) + "; unset _PION_BG_ARGV; exec " + chr(34) + "$@" + chr(34)
+    argv = shlex.join(cmd)
+    if len(argv) > 32000:
+        sys.exit("FAIL: bg-lib: %d characters of arguments, at most 32000 on Windows: pass a file" % len(argv))
+    child_env["_PION_BG_ARGV"] = argv
+    app = sh
+    cmd_line = subprocess.list2cmdline([sh, "-c", run, "bg"])
+else:
+    exe = shutil.which(cmd[0]) or cmd[0]
+    app = exe
+    cmd_line = subprocess.list2cmdline([exe] + cmd[1:])
 
 job = k32.CreateJobObjectW(None, None)
 if not job:
@@ -116,65 +186,80 @@ if not k32.SetInformationJobObject(job, 9, ctypes.byref(ext), ctypes.sizeof(ext)
     sys.stderr.write("FAIL: bg-lib SetInformationJobObject failed (winerr=%d)\n" % err)
     sys.exit(97)
 
-# The step runs under the MSYS2 sh. Its arguments go there as one shell-quoted
-# variable, never on the command line: a program started by a native process
-# splits that line itself, and MSYS2 also splits at newlines, expands globs and
-# drops backslashes, while list2cmdline quotes only for spaces and tabs. A list
-# with one item per line arrived as its first item, the rest as further arguments.
-# Windows holds 32767 characters in a variable: a longer list fails the step.
-child_code = (
-    "import os, shlex, shutil, subprocess, sys\n"
-    "if sys.stdin.buffer.read(1) != b\"1\":\n"
-    "    sys.exit(98)\n"
-    "cmd = sys.argv[1:]\n"
-    "sh = shutil.which(\"sh\")\n"
-    "if sh:\n"
-    "    run = \"eval \" + chr(34) + \"set -- $_PION_BG_ARGV\" + chr(34) + \"; unset _PION_BG_ARGV; exec \" + chr(34) + \"$@\" + chr(34)\n"
-    "    argv = shlex.join(cmd)\n"
-    "    if len(argv) > 32000:\n"
-    "        sys.exit(\"FAIL: bg-lib: %d characters of arguments, at most 32000 on Windows: pass a file\" % len(argv))\n"
-    "    env = dict(os.environ, _PION_BG_ARGV=argv)\n"
-    "    rc = subprocess.call([sh, \"-c\", run, \"bg\"], stdin=subprocess.DEVNULL, env=env)\n"
-    "else:\n"
-    "    exe = shutil.which(cmd[0]) or cmd[0]\n"
-    "    rc = subprocess.call([exe] + cmd[1:], stdin=subprocess.DEVNULL)\n"
-    "sys.exit(rc)\n"
-)
+cur_proc = k32.GetCurrentProcess()
+def dup_inherit(fd):
+    dst = w.HANDLE()
+    src = w.HANDLE(msvcrt.get_osfhandle(fd))
+    if not k32.DuplicateHandle(cur_proc, src, cur_proc, ctypes.byref(dst), 0, True, 0x2):
+        raise OSError(ctypes.get_last_error(), "DuplicateHandle failed")
+    return dst
 
-p = subprocess.Popen(
-    [sys.executable, "-c", child_code] + sys.argv[1:],
-    stdin=subprocess.PIPE,
-    env=child_env,
-)
-if not k32.AssignProcessToJobObject(job, int(p._handle)):
+fd_null = -1
+dups = []
+pi = _PROCESS_INFORMATION()
+try:
+    fd_null = os.open(os.devnull, os.O_RDONLY)
+    h_in = dup_inherit(fd_null); dups.append(h_in)
+    h_out = dup_inherit(1); dups.append(h_out)
+    h_err = dup_inherit(2); dups.append(h_err)
+    si = _STARTUPINFOW()
+    si.cb = ctypes.sizeof(_STARTUPINFOW)
+    si.dwFlags = 0x100
+    si.hStdInput = h_in
+    si.hStdOutput = h_out
+    si.hStdError = h_err
+    env_items = sorted(child_env.items(), key=lambda kv: kv[0].upper())
+    env_buf = ctypes.create_unicode_buffer("\0".join("%s=%s" % (k, v) for k, v in env_items) + "\0\0")
+    cmd_buf = ctypes.create_unicode_buffer(cmd_line)
+    # CREATE_SUSPENDED (0x4) | CREATE_UNICODE_ENVIRONMENT (0x400)
+    ok = k32.CreateProcessW(
+        app, cmd_buf, None, None, True, 0x404, ctypes.cast(env_buf, w.LPVOID), None,
+        ctypes.byref(si), ctypes.byref(pi),
+    )
+    if not ok:
+        err = ctypes.get_last_error()
+        sys.stderr.write("FAIL: bg-lib CreateProcessW failed (winerr=%d)\n" % err)
+        sys.exit(97)
+finally:
+    for h in dups:
+        k32.CloseHandle(h)
+    if fd_null >= 0:
+        os.close(fd_null)
+    if not pi.hProcess:
+        k32.CloseHandle(job)
+
+if not k32.AssignProcessToJobObject(job, pi.hProcess):
     err = ctypes.get_last_error()
-    try:
-        p.stdin.close()
-    except OSError:
-        pass
-    p.kill()
-    p.wait()
+    k32.TerminateProcess(pi.hProcess, 1)
+    k32.WaitForSingleObject(pi.hProcess, 2000)
+    k32.CloseHandle(pi.hThread)
+    k32.CloseHandle(pi.hProcess)
     k32.CloseHandle(job)
     sys.stderr.write("FAIL: bg-lib AssignProcessToJobObject failed (winerr=%d)\n" % err)
     sys.exit(97)
-try:
-    p.stdin.write(b"1")
-    p.stdin.flush()
-    p.stdin.close()
-except OSError:
-    p.kill()
-    p.wait()
-    k32.TerminateJobObject(job, 1)
+if k32.ResumeThread(pi.hThread) == 0xFFFFFFFF:
+    err = ctypes.get_last_error()
+    k32.TerminateProcess(pi.hProcess, 1)
+    k32.WaitForSingleObject(pi.hProcess, 2000)
+    k32.CloseHandle(pi.hThread)
+    k32.CloseHandle(pi.hProcess)
     k32.CloseHandle(job)
-    sys.stderr.write("FAIL: bg-lib failed to signal child after job assignment\n")
+    sys.stderr.write("FAIL: bg-lib ResumeThread failed (winerr=%d)\n" % err)
     sys.exit(97)
-rc = p.wait()
+k32.CloseHandle(pi.hThread)
+k32.WaitForSingleObject(pi.hProcess, 0xFFFFFFFF)
+rc_dw = w.DWORD(1)
+if not k32.GetExitCodeProcess(pi.hProcess, ctypes.byref(rc_dw)):
+    rc_dw.value = 1
+k32.CloseHandle(pi.hProcess)
+rc = rc_dw.value
 acct = _ACCT()
 if k32.QueryInformationJobObject(job, 1, ctypes.byref(acct), ctypes.sizeof(acct), None):
     sys.stderr.write("[BG_CPU] user=%.1fs kernel=%.1fs processes=%d\n" % (
         acct.TotalUserTime / 1e7, acct.TotalKernelTime / 1e7, acct.TotalProcesses))
     if acct.ActiveProcesses > 0:
         sys.stderr.write("[WARN] bg-lib: reaping %d straggler Windows job process(es)\n" % acct.ActiveProcesses)
+    sys.stderr.flush()
 k32.TerminateJobObject(job, 1)
 deadline = time.time() + 2.0
 while time.time() < deadline:
@@ -187,9 +272,9 @@ k32.CloseHandle(job)
 sys.exit(rc)
 '
   if [ "${MSYS_NO_PATHCONV+x}" = "x" ]; then
-    _PION_BG_ORIG_NPC="$MSYS_NO_PATHCONV" MSYS_NO_PATHCONV=1 python3 -c "$_bg_py" "$@" > "$_bg_wlog" 2>&1 &
+    _PION_BG_ORIG_NPC="$MSYS_NO_PATHCONV" MSYS_NO_PATHCONV=1 python3 -S -c "$_bg_py" "$@" > "$_bg_wlog" 2>&1 &
   else
-    MSYS_NO_PATHCONV=1 python3 -c "$_bg_py" "$@" > "$_bg_wlog" 2>&1 &
+    MSYS_NO_PATHCONV=1 python3 -S -c "$_bg_py" "$@" > "$_bg_wlog" 2>&1 &
   fi
   BG_PID=$!
 }

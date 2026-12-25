@@ -25,6 +25,7 @@ import http.server
 import io
 import json
 import os
+import queue
 import re
 import shutil
 import signal
@@ -246,14 +247,355 @@ def _stop_fork_server():
                 pass
     if d:
         shutil.rmtree(d, ignore_errors=True)
+    _stop_win_workers()
+
+
+# Persistent Windows Python worker pool: avoids ~100 fresh python.exe startups and stdlib
+# imports on Windows where os.fork/AF_UNIX do not exist. Each request executes the compiled
+# script with fresh __main__ globals, isolated env/cwd/argv, and fd-level stdout/stderr capture.
+_WIN_WORKER_SRC = r"""
+import argparse, concurrent.futures, datetime, fnmatch, glob, hashlib, http.client
+import importlib.util, json, math, os, platform, re, runpy, select, shlex, shutil
+import signal, socket, stat, struct, subprocess, sys, tarfile, tempfile, threading
+import time, traceback, urllib.error, urllib.parse, urllib.request, zipfile
+
+proto_out = os.fdopen(os.dup(1), "wb", buffering=0)
+proto_in = os.fdopen(os.dup(0), "rb")
+base_path = [p for p in sys.path if p != ""]
+code_cache = {}
+devnull_fd = os.open(os.devnull, os.O_RDONLY)
+_real_os_exit = os._exit
+_exit_lock = threading.Lock()
+_exit_sent = [False]
+
+def _send_exit(code, dirty):
+    with _exit_lock:
+        if _exit_sent[0]:
+            return
+        _exit_sent[0] = True
+    try:
+        sys.stdout.flush()
+        sys.stderr.flush()
+    except Exception:
+        pass
+    tag = b"EXIT_DIRTY" if dirty else b"EXIT"
+    try:
+        proto_out.write(b"%s %d\n" % (tag, code))
+    except OSError:
+        pass
+
+def _worker_os_exit(code=0):
+    code = int(code)
+    _send_exit(code, True)
+    _real_os_exit(code)
+
+os._exit = _worker_os_exit
+
+def run_one(req):
+    with _exit_lock:
+        _exit_sent[0] = False
+    tempfile.tempdir = None
+    out_fd = os.open(req["out"], os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    err_fd = os.open(req["err"], os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    old_in = os.dup(0)
+    old_out = os.dup(1)
+    old_err = os.dup(2)
+    old_cwd = os.getcwd()
+    old_env = dict(os.environ)
+    rc = 0
+    try:
+        os.dup2(devnull_fd, 0)
+        os.dup2(out_fd, 1)
+        os.dup2(err_fd, 2)
+        os.close(out_fd); out_fd = -1
+        os.close(err_fd); err_fd = -1
+        os.environ.clear()
+        os.environ.update(req["env"])
+        sys.dont_write_bytecode = bool(os.environ.get("PYTHONDONTWRITEBYTECODE"))
+        if req.get("cwd"):
+            os.chdir(req["cwd"])
+        script = req["script"]
+        sys.argv = [script] + req["args"]
+        sdir = os.path.dirname(os.path.abspath(script))
+        sys.path = [sdir] + [p for p in base_path if p != sdir]
+        st = os.stat(script)
+        key = (script, st.st_mtime_ns, st.st_size)
+        code = code_cache.get(key)
+        if code is None:
+            with open(script, "rb") as sf:
+                code = compile(sf.read(), script, "exec")
+            code_cache[key] = code
+        ns = {"__name__": "__main__", "__file__": script, "__package__": None, "__cached__": None}
+        try:
+            exec(code, ns)
+        except SystemExit as e:
+            if e.code is None:
+                rc = 0
+            elif isinstance(e.code, int):
+                rc = e.code
+            else:
+                sys.stderr.write(str(e.code) + "\n")
+                rc = 1
+        except BaseException:
+            traceback.print_exc()
+            rc = 1
+        finally:
+            try:
+                sys.stdout.flush()
+                sys.stderr.flush()
+            except Exception:
+                pass
+    finally:
+        if out_fd >= 0:
+            os.close(out_fd)
+        if err_fd >= 0:
+            os.close(err_fd)
+        os.dup2(old_in, 0); os.close(old_in)
+        os.dup2(old_out, 1); os.close(old_out)
+        os.dup2(old_err, 2); os.close(old_err)
+        try:
+            os.chdir(old_cwd)
+        except OSError:
+            pass
+        os.environ.clear()
+        os.environ.update(old_env)
+        sys.path = list(base_path)
+    return rc, threading.active_count() > 1
+
+while True:
+    line = proto_in.readline()
+    if not line:
+        break
+    req = json.loads(line.decode("utf-8"))
+    rc, dirty = run_one(req)
+    _send_exit(rc, dirty)
+"""
+
+_WIN_WORKERS_LOCK = threading.Lock()
+_WIN_WORKERS_ALL = []
+_WIN_WORKERS_ERRS = {}
+_WIN_WORKERS_SPAWNING = 0
+_WIN_WORKERS_FREE = queue.Queue()
+_WIN_WORKER_DIR = None
+_WIN_WORKER_MAX = 4
+
+
+def _ensure_win_worker_dir():
+    global _WIN_WORKER_DIR
+    with _WIN_WORKERS_LOCK:
+        if _WIN_WORKER_DIR is None:
+            _WIN_WORKER_DIR = tempfile.mkdtemp(prefix="spw-")
+        return _WIN_WORKER_DIR
+
+
+def _read_win_worker_err(proc):
+    with _WIN_WORKERS_LOCK:
+        path = _WIN_WORKERS_ERRS.get(proc.pid)
+    if not path:
+        return ""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            data = f.read()
+        return data[-2000:].strip()
+    except OSError:
+        return ""
+
+
+def _drop_win_worker(proc):
+    with _WIN_WORKERS_LOCK:
+        try:
+            _WIN_WORKERS_ALL.remove(proc)
+        except ValueError:
+            pass
+        err_path = _WIN_WORKERS_ERRS.pop(proc.pid, None)
+    if proc.poll() is None:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=2)
+    except Exception:
+        pass
+    if err_path:
+        try:
+            os.unlink(err_path)
+        except OSError:
+            pass
+
+
+def _spawn_win_worker(wdir):
+    global _WIN_WORKERS_SPAWNING
+    err_fd, err_path = tempfile.mkstemp(dir=wdir, prefix="werr-")
+    os.close(err_fd)
+    err_f = None
+    try:
+        err_f = open(err_path, "wb")
+        proc = subprocess.Popen(
+            [PY, "-c", _WIN_WORKER_SRC],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=err_f,
+        )
+        err_f.close()
+        err_f = None
+        with _WIN_WORKERS_LOCK:
+            _WIN_WORKERS_ALL.append(proc)
+            _WIN_WORKERS_ERRS[proc.pid] = err_path
+        return proc
+    except BaseException:
+        if err_f is not None:
+            err_f.close()
+        try:
+            os.unlink(err_path)
+        except OSError:
+            pass
+        raise
+    finally:
+        with _WIN_WORKERS_LOCK:
+            _WIN_WORKERS_SPAWNING -= 1
+
+
+def _acquire_win_worker(wdir, argv, timeout):
+    global _WIN_WORKERS_SPAWNING
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            proc = _WIN_WORKERS_FREE.get_nowait()
+            if proc.poll() is None:
+                return proc
+            _drop_win_worker(proc)
+            continue
+        except queue.Empty:
+            pass
+        should_spawn = False
+        dead = []
+        with _WIN_WORKERS_LOCK:
+            alive = []
+            for p in _WIN_WORKERS_ALL:
+                if p.poll() is None:
+                    alive.append(p)
+                else:
+                    dead.append(p)
+            _WIN_WORKERS_ALL[:] = alive
+            if len(alive) + _WIN_WORKERS_SPAWNING < _WIN_WORKER_MAX:
+                _WIN_WORKERS_SPAWNING += 1
+                should_spawn = True
+        for p in dead:
+            _drop_win_worker(p)
+        if should_spawn:
+            return _spawn_win_worker(wdir)
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            raise subprocess.TimeoutExpired(argv, timeout)
+        try:
+            proc = _WIN_WORKERS_FREE.get(timeout=min(0.5, rem))
+            if proc.poll() is None:
+                return proc
+            _drop_win_worker(proc)
+        except queue.Empty:
+            pass
+
+
+def _stop_win_workers():
+    global _WIN_WORKER_DIR, _WIN_WORKERS_SPAWNING
+    with _WIN_WORKERS_LOCK:
+        procs = list(_WIN_WORKERS_ALL)
+        _WIN_WORKERS_ALL.clear()
+        errs = list(_WIN_WORKERS_ERRS.values())
+        _WIN_WORKERS_ERRS.clear()
+        _WIN_WORKERS_SPAWNING = 0
+        d = _WIN_WORKER_DIR
+        _WIN_WORKER_DIR = None
+    while not _WIN_WORKERS_FREE.empty():
+        try:
+            _WIN_WORKERS_FREE.get_nowait()
+        except queue.Empty:
+            break
+    for proc in procs:
+        if proc.poll() is None:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=1)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+    for p in errs:
+        try:
+            os.unlink(p)
+        except OSError:
+            pass
+    if d:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def _win_pool_run(argv, script, args, env, cwd, timeout):
+    wdir = _ensure_win_worker_dir()
+    out_fd, out_path = tempfile.mkstemp(dir=wdir, prefix="out-")
+    err_fd, err_path = tempfile.mkstemp(dir=wdir, prefix="err-")
+    os.close(out_fd)
+    os.close(err_fd)
+    proc = _acquire_win_worker(wdir, argv, timeout)
+    reusable = False
+    try:
+        payload = json.dumps({
+            "script": script,
+            "args": args,
+            "env": dict(os.environ if env is None else env),
+            "cwd": cwd or os.getcwd(),
+            "out": out_path,
+            "err": err_path,
+        }).encode("utf-8") + b"\n"
+        proc.stdin.write(payload)
+        proc.stdin.flush()
+        holder = [None]
+        def _read():
+            holder[0] = proc.stdout.readline()
+        t = threading.Thread(target=_read, daemon=True)
+        t.start()
+        t.join(timeout)
+        if t.is_alive():
+            _drop_win_worker(proc)
+            raise subprocess.TimeoutExpired(argv, timeout)
+        reply = holder[0]
+        if not reply or not (reply.startswith(b"EXIT ") or reply.startswith(b"EXIT_DIRTY ")):
+            werr = _read_win_worker_err(proc)
+            extra = f"\nworker stderr:\n{werr}" if werr else ""
+            raise RuntimeError(f"win worker closed unexpectedly: {reply!r}{extra}")
+        parts = reply.split(None, 1)
+        reusable = (parts[0] == b"EXIT")
+        rc = int(parts[1].strip())
+        with open(out_path, encoding="utf-8", errors="replace") as f:
+            stdout = f.read()
+        with open(err_path, encoding="utf-8", errors="replace") as f:
+            stderr = f.read()
+        return subprocess.CompletedProcess(argv, rc, stdout, stderr)
+    finally:
+        if reusable and proc.poll() is None:
+            _WIN_WORKERS_FREE.put(proc)
+        else:
+            _drop_win_worker(proc)
+        for p in (out_path, err_path):
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
 
 
 atexit.register(_stop_fork_server)
 
 
 def py_run(argv, env=None, cwd=None, timeout=90):
-    """Run a Python script command via the pre-warmed POSIX fork-server when applicable, else
-    subprocess.run. Preserves full OS-process isolation (PID, env, cwd, stdout/stderr, audit hooks)."""
+    """Run a Python script command via the pre-warmed POSIX fork-server (or persistent Windows
+    worker pool) when applicable, else subprocess.run."""
+    if WIN and os.environ.get("PION_SETUP_TEST_NO_FORK") != "1" and argv and argv[0] == PY:
+        if len(argv) >= 2 and not argv[1].startswith("-"):
+            return _win_pool_run(argv, argv[1], list(argv[2:]), env, cwd, timeout)
     sock_path = _ensure_fork_server() if argv and argv[0] == PY else None
     script = None
     args = None
@@ -3929,21 +4271,25 @@ def shim_section(tmp, ws, old_pionc, empty_path):
         info.external_attr = (stat.S_IFREG | 0o755) << 16
         zf.writestr(info, "#!/bin/sh\n")
 
-    # Windows exercises the real unzip.cmd through cmd.exe; POSIX runs the sh shim.
+    # Windows exercises the real unzip.cmd through cmd.exe for core quoting/overwrite/zipslip
+    # cases; the remaining option/evil variants run setup-pion-ci.py unzip through py_run.
     shim = os.path.join(shim_dir, "unzip.cmd" if WIN else "unzip")
+    shim_py = os.path.join(shim_dir, "setup-pion-ci.py")
 
-    def unzip(args):
+    def unzip(args, real=False):
+        if WIN and not real and os.path.isfile(shim_py):
+            return py_run([PY, shim_py, "unzip", *args], cwd=zdir)
         return subprocess.run([shim, *args], capture_output=True, text=True, cwd=zdir)
 
-    u1 = unzip(["-q", "-d", "out1", "--", "good.zip"])
+    u1 = unzip(["-q", "-d", "out1", "--", "good.zip"], real=True)
     check("unzip.extract", u1.returncode == 0 and os.path.isfile(os.path.join(zdir, "out1", "pkg", "a.txt")) and open(os.path.join(zdir, "out1", "pkg", "a.txt")).read() == "hello", u1.stderr)
     if not WIN:
         check("unzip.exec_bit", os.access(os.path.join(zdir, "out1", "pkg", "bin", "tool"), os.X_OK), "exec bit lost")
-    u2 = unzip(["-q", "-d", "out1", "good.zip"])
+    u2 = unzip(["-q", "-d", "out1", "good.zip"], real=True)
     check("unzip.no_overwrite_without_o", u2.returncode == 1 and "exists" in u2.stderr, u2.stderr)
-    u3 = unzip(["-qo", "-d", "out1", "good.zip"])
+    u3 = unzip(["-qo", "-d", "out1", "good.zip"], real=True)
     check("unzip.overwrite_qo", u3.returncode == 0, u3.stderr)
-    u4 = unzip(["-oq", "good.zip", "-d", "out2"])
+    u4 = unzip(["-oq", "good.zip", "-d", "out2"], real=True)
     check("unzip.oq_after_archive", u4.returncode == 0 and os.path.isfile(os.path.join(zdir, "out2", "pkg", "a.txt")), u4.stderr)
     for bad in (["-x", "good.zip"], ["-l", "good.zip"], ["-qj", "good.zip"], ["--help"]):
         ub = unzip(bad)
@@ -3957,7 +4303,7 @@ def shim_section(tmp, ws, old_pionc, empty_path):
         with zipfile.ZipFile(evil_zip, "w") as zf:
             zf.writestr("ok.txt", "ok")
             zf.writestr(evil_name, "pwned")
-        ue = unzip(["-o", "-d", "out3", f"evil{i}.zip"])
+        ue = unzip(["-o", "-d", "out3", f"evil{i}.zip"], real=(i == 0))
         check(f"unzip.zipslip.{evil_name}", ue.returncode == 3 and "refusing" in ue.stderr, (ue.returncode, ue.stderr))
         check(f"unzip.zipslip_nothing_written.{evil_name}", not os.path.exists(os.path.join(zdir, "evil.txt")) and not os.path.exists(os.path.join(zdir, "out3", "ok.txt")), "partial extraction")
     link_zip = os.path.join(zdir, "link.zip")

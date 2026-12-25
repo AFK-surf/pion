@@ -106,7 +106,8 @@ bg_task_running b || { echo "b not registered" >&2; exit 1; }
 bg_task_running c && { echo "c registered" >&2; exit 1; }
 grep -q "^a	" "$TMP_DIR/bg_tasks.tsv" || { echo "a missing from bg_tasks.tsv" >&2; exit 1; }
 grep -q "^b	.*	step b (x)\$" "$TMP_DIR/bg_tasks.tsv" || { echo "b missing from bg_tasks.tsv" >&2; exit 1; }
-[ "$(bg_task_pids | wc -w | tr -d ' ')" = 2 ] || { echo "expected 2 pids" >&2; exit 1; }
+_np=0; for _p in $(bg_task_pids); do _np=$((_np + 1)); done
+[ "$_np" -eq 2 ] || { echo "expected 2 pids, got $_np" >&2; exit 1; }
 if (bg_task a "dup" true) 2>/dev/null; then echo "duplicate id accepted" >&2; exit 1; fi
 bg_task_join b
 bg_task_running b && { echo "b still registered after its join" >&2; exit 1; }
@@ -160,7 +161,9 @@ WORK="$WORK" ROOT_DIR="$ROOT_DIR" TMP_DIR="$WORK/t3" sh "$WORK/t3.sh" > "$WORK/t
 GATE=$!
 has_join_marker() { [ -e "$WORK/t3/joining" ] && [ -s "$WORK/t3/slow.pid" ]; }
 wait_for 30 has_join_marker || { kill "$GATE" 2>/dev/null || true; fail "case 3: the gate never reached its join (stderr: $(cat "$WORK/t3.err"))"; }
-SLOW_PID="$(tr -d '\r\n ' < "$WORK/t3/slow.pid")"
+IFS= read -r SLOW_PID < "$WORK/t3/slow.pid" || true
+SLOW_PID="${SLOW_PID%"$(printf '\r')"}"
+SLOW_PID="${SLOW_PID% }"
 alive "$SLOW_PID" || fail "case 3: the hanging step is not running"
 grep -q "^slow	.*	the hanging step\$" "$WORK/t3/bg_tasks.tsv" || fail "case 3: the step being joined is missing from bg_tasks.tsv: $(cat "$WORK/t3/bg_tasks.tsv")"
 grep -q "^quick	" "$WORK/t3/bg_tasks.tsv" && fail "case 3: a joined step is still in bg_tasks.tsv"
@@ -268,7 +271,9 @@ check_join() {
   _c=$1
   _want=$2
   shift 2
-  _rc="$(cat "$WORK/pac_$_c/rc")"
+  _rc=""
+  IFS= read -r _rc < "$WORK/pac_$_c/rc" || true
+  _rc="${_rc%"$(printf '\r')"}"
   _out="$(cat "$WORK/pac_$_c/out")"
   if [ "$_want" = 0 ]; then
     [ "$_rc" = 0 ] || fail "case 4 ($_c): rc=$_rc, want 0: $_out"

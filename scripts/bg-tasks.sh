@@ -66,18 +66,29 @@ seg_mark() {
 bg_start_t() {
   _bt_log="$1"
   shift
-  gate_ms > "$_bt_log.t0"
+  gate_clock
+  printf '%s\n' "$GATE_MS" > "$_bt_log.t0"
   bg_start "$_bt_log" sh -c '
     _l="$1"
     shift
     _rc=0
     "$@" || _rc=$?
-    _t="$(date +%s%N 2>/dev/null || true)"
-    case "$_t" in
-      "" | *[!0-9]*) _t="$(python3 -S -c "import time; print(int(time.time()*1000))" 2>/dev/null || true)" ;;
-      *) _t=$((_t / 1000000)) ;;
+    _t=""
+    _bt_now=${EPOCHREALTIME:-}
+    case "$_bt_now" in
+      [0-9]*[.,][0-9][0-9][0-9][0-9][0-9][0-9])
+        _tf=${_bt_now#*[.,]}
+        _t="${_bt_now%[.,]*}${_tf%???}"
+        ;;
+      *)
+        _t="$(date +%s%N 2>/dev/null || true)"
+        case "$_t" in
+          "" | *[!0-9]*) _t="$(python3 -S -c "import time; print(int(time.time()*1000))" 2>/dev/null || true)" ;;
+          *) _t=$((_t / 1000000)) ;;
+        esac
+        ;;
     esac
-    echo "$_t" > "$_l.t1"
+    printf "%s\n" "$_t" > "$_l.t1"
     exit "$_rc"
   ' bg_t "$_bt_log" "$@"
 }

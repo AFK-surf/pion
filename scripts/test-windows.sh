@@ -131,7 +131,8 @@ trap 'exit 143' TERM
 # Verify Windows Job Object cleanup and fail-closed startup gates:
 # 1. A failing wrapper that leaves a detached native child must propagate
 #    failure through bg_finish AND leave the child dead.
-# 2. EOF on child_code's release pipe must exit non-zero without starting the workload.
+# 2. _bg_py must launch with CREATE_SUSPENDED and gate ResumeThread behind
+#    AssignProcessToJobObject (terminating + exiting on assign failure).
 # 3. AssignProcessToJobObject failure in a normal-env bg_start must fail closed,
 #    preserve the Win32 error, and never start the workload.
 verify_bg_win_job() {
@@ -183,35 +184,77 @@ if h:
     k32.CloseHandle(h)
     assert res == 0, f"FAIL: native child PID {pid} still alive after bg_finish (wait={res})"
 
-# 2. EOF on child_code release pipe must NOT start the workload.
+# 2. CreateProcessW must pass CREATE_SUSPENDED (0x4), and AssignProcessToJobObject
+#    must guard ResumeThread with TerminateProcess + sys.exit on failure.
 txt = open(sys.argv[2]).read()
 m = re.search(r"_bg_py='\n(.*?)\n'\n", txt, re.S)
 assert m, "missing _bg_py"
 tree = ast.parse(m.group(1))
-child_src = None
+cp_flags = None
+assign_if = None
+resume_lines = []
 for node in ast.walk(tree):
-    if isinstance(node, ast.Assign) and len(node.targets) == 1 and getattr(node.targets[0], "id", "") == "child_code":
-        child_src = ast.literal_eval(node.value)
-        break
-assert child_src, "missing child_code"
-r_eof = subprocess.run(
-    [sys.executable, "-c", child_src, "sh", "-c", "echo WORKLOAD_STARTED"],
-    input=b"",
-    capture_output=True,
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+        if isinstance(node.func.value, ast.Name) and node.func.value.id == "k32":
+            if node.func.attr == "CreateProcessW" and len(node.args) >= 6:
+                cp_flags = ast.literal_eval(node.args[5])
+            elif node.func.attr == "ResumeThread":
+                resume_lines.append(node.lineno)
+    if isinstance(node, ast.If) and isinstance(node.test, ast.UnaryOp) and isinstance(node.test.op, ast.Not):
+        call = node.test.operand
+        if (
+            isinstance(call, ast.Call)
+            and isinstance(call.func, ast.Attribute)
+            and isinstance(call.func.value, ast.Name)
+            and call.func.value.id == "k32"
+            and call.func.attr == "AssignProcessToJobObject"
+        ):
+            assign_if = node
+assert cp_flags is not None and (cp_flags & 0x4), f"FAIL: CreateProcessW missing CREATE_SUSPENDED (flags={cp_flags!r})"
+assert assign_if is not None, "FAIL: missing `if not k32.AssignProcessToJobObject(...)` guard"
+assert resume_lines and all(ln > assign_if.lineno for ln in resume_lines), (
+    f"FAIL: ResumeThread (lines={resume_lines}) not gated behind AssignProcessToJobObject (line={assign_if.lineno})"
 )
-assert r_eof.returncode != 0, f"FAIL: child_code succeeded on EOF (rc={r_eof.returncode})"
-assert b"WORKLOAD_STARTED" not in r_eof.stdout, f"FAIL: workload started on EOF: {r_eof.stdout!r}"
-print(f"[PASS] bg-lib Windows Job Object reparented-child cleanup & EOF fail-closed verified (child pid={pid} exited, eof_rc={r_eof.returncode})")
+has_term = any(
+    isinstance(n, ast.Call)
+    and isinstance(n.func, ast.Attribute)
+    and isinstance(n.func.value, ast.Name)
+    and n.func.value.id == "k32"
+    and n.func.attr == "TerminateProcess"
+    for stmt in assign_if.body
+    for n in ast.walk(stmt)
+)
+has_exit = any(
+    isinstance(n, ast.Call)
+    and isinstance(n.func, ast.Attribute)
+    and isinstance(n.func.value, ast.Name)
+    and n.func.value.id == "sys"
+    and n.func.attr == "exit"
+    for stmt in assign_if.body
+    for n in ast.walk(stmt)
+)
+assert has_term and has_exit, f"FAIL: assign failure branch must call TerminateProcess and sys.exit (term={has_term}, exit={has_exit})"
+print(f"[PASS] bg-lib Windows Job Object reparented-child cleanup & CREATE_SUSPENDED guard verified (child pid={pid} exited, flags=0x{cp_flags:x})")
 PYEOF
 
   # 3. Normal-env AssignProcessToJobObject failure must fail closed with Win32 error and never run workload.
+  # Shadow `shlex` via PYTHONPATH because bg-lib runs `python3 -S` (which skips sitecustomize.py
+  # while still honoring PYTHONPATH ahead of stdlib).
   _inj_dir="$TMP_DIR/win_job_inject"
   _inj_marker="$TMP_DIR/win_job_inject.marker"
   _inj_log="$TMP_DIR/win_job_inject.log"
   mkdir -p "$_inj_dir"
   rm -f "$_inj_marker" "$_inj_log"
-  cat > "$_inj_dir/sitecustomize.py" <<'PYEOF'
-import ctypes
+  cat > "$_inj_dir/shlex.py" <<'PYEOF'
+import ctypes, importlib, os, sys
+_here = os.path.normcase(os.path.abspath(os.path.dirname(__file__)))
+_orig_path = list(sys.path)
+sys.path = [p for p in _orig_path if os.path.normcase(os.path.abspath(p or ".")) != _here]
+sys.modules.pop("shlex", None)
+_real = importlib.import_module("shlex")
+sys.path = _orig_path
+sys.modules["shlex"] = _real
+globals().update(_real.__dict__)
 _orig_windll = ctypes.WinDLL
 class _FailAssign:
     def __init__(self, inner):
