@@ -5907,6 +5907,21 @@ static void test_p22a_systems_io(int argc, char **argv) {
     assert(ok == 1 && pion_str_eq(rl, tgt_s) == 1);
     pion_rc_dec(rl);
 
+    /* Symlink target longer than 256 bytes (below macOS 1 KiB PATH_MAX). */
+    char long_tgt[501], long_lnk[320];
+    memset(long_tgt, 'a', 500);
+    long_tgt[500] = '\0';
+    snprintf(long_lnk, sizeof(long_lnk), "%s/long_sym", dirbuf);
+    assert(symlink(long_tgt, long_lnk) == 0);
+    void *ll_s = pion_str_from_cstr(long_lnk, (int64_t)strlen(long_lnk));
+    void *lt_s = pion_str_from_cstr(long_tgt, 500);
+    void *rl_long = pion_world_fs_readlink(w, ll_s, &ok);
+    assert(ok == 1 && pion_str_eq(rl_long, lt_s) == 1);
+    pion_rc_dec(rl_long);
+    pion_rc_dec(lt_s);
+    pion_rc_dec(ll_s);
+    assert(unlink(long_lnk) == 0);
+
     /* pion_fs_canon_path: symlink, dangling symlink, nonexistent dir + '..', cycle -> NULL & empty */
     char *cp_f = pion_fs_canon_path(fbuf);
     char *cp_l = pion_fs_canon_path(lbuf);

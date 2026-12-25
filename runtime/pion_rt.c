@@ -131,6 +131,19 @@ extern char **environ;
 #define PION_COLD
 #endif
 
+#if defined(__GNUC__) || defined(__clang__)
+#define PION_ALWAYS_INLINE __attribute__((always_inline)) inline
+#else
+#define PION_ALWAYS_INLINE inline
+#endif
+/* Cold helpers that Clang folds smaller when inlined into their callers, while
+ * GCC produces tighter code with an out-of-line copy. */
+#if defined(__clang__)
+#define PION_COLD_INLINE_CLANG PION_ALWAYS_INLINE
+#else
+#define PION_COLD_INLINE_CLANG PION_NOINLINE PION_COLD PION_MINSIZE
+#endif
+
 /* PE/COFF pads every section to 16 bytes, so a function with a section of its own
  * (-ffunction-sections) carries 7 bytes of padding on average. Cold functions that are
  * always linked together share one section instead: BASE for those every program
@@ -541,12 +554,6 @@ typedef struct PionThreadExit {
     int32_t tp_slot;
 #endif
 } PionThreadExit;
-
-#if defined(__GNUC__) || defined(__clang__)
-#define PION_ALWAYS_INLINE __attribute__((always_inline)) inline
-#else
-#define PION_ALWAYS_INLINE inline
-#endif
 
 #if PION_TP_CACHE
 
@@ -1097,7 +1104,9 @@ static _Atomic(size_t) g_lvm_pg;
  *   ptr == PION_LVM_OP_ALLOC      : allocate `bytes` (16-byte size prefix, 4-slot <= 16 MiB + granule best-fit <=1.5x LRU cache)
  *   ptr == PION_LVM_OP_ALLOC_ZERO : same, guaranteed zero-filled (fresh mmap skips memset; cache hit zeroes `bytes`)
  *   otherwise                     : free `ptr` back to LRU cache or munmap */
-static PION_NOINLINE PION_COLD PION_MINSIZE void *pion_large_vm_op(void *ptr, size_t bytes) {
+/* Each call site passes a constant opcode (ALLOC/ALLOC_ZERO vs a live pointer),
+ * so Clang drops the unreachable half when inlining it. */
+static PION_COLD_INLINE_CLANG void *pion_large_vm_op(void *ptr, size_t bytes) {
     /* Mapping granule: 16 KiB, or the OS page when larger (64 KiB-page Linux
      * kernels) so the size prefix is exactly the bytes mapped. x86-64 pages
      * are always 4 KiB, so only other Linux targets ask the OS. */
@@ -1548,7 +1557,7 @@ static PION_COLD PION_MINSIZE PION_SEC_TRIM void pion_slab_madvise(PionSlabPage 
     }
 }
 
-static PION_NOINLINE PION_COLD PION_MINSIZE uint32_t pion_slab_first_cold(uint32_t cls) {
+static PION_COLD_INLINE_CLANG uint32_t pion_slab_first_cold(uint32_t cls) {
     return pion_slab_first(cls);
 }
 
@@ -1567,7 +1576,12 @@ static inline uint32_t pion_slab_span(uint32_t o, uint32_t size) {
  * then (0: nothing new, the flag stays clear). Hidden slots stay counted in
  * free_seen, so the page is unmapped once its last live slot is freed. Every
  * bit of the mask covers at least one slot. */
+/* Single caller (pion_slab_trim_run); keep PION_SEC_TRIM on GCC. */
+#if defined(__clang__)
+static PION_ALWAYS_INLINE uint32_t pion_slab_advise_page(PionSlabPage *page) {
+#else
 static PION_NOINLINE PION_COLD PION_MINSIZE PION_SEC_TRIM uint32_t pion_slab_advise_page(PionSlabPage *page) {
+#endif
 #ifdef PION_TEST_SCOPE_REAP_HOOK
     pion_test_slab_advise_scans++;
 #endif
@@ -2935,7 +2949,7 @@ PION_HOT void *pion_alloc(uint32_t payload_size, uint16_t type_tag, PionDropFn d
 
 static PION_NOINLINE void pion_destroy(PionHeader *hdr, void *obj);
 
-static PION_COLD PION_NOINLINE PION_MINSIZE_WHOLE PION_SEC_BASE void pion_wl_push(PionWorklist *wl, void *item) {
+static PION_COLD PION_NOINLINE PION_MINSIZE PION_SEC_BASE void pion_wl_push(PionWorklist *wl, void *item) {
     if (wl->len == wl->cap) {
         uint32_t ncap = wl->cap ? wl->cap * 2u : 256u;
         void **nq = (void **)PION_RT_REALLOC(wl->q, (size_t)ncap * sizeof(void *));
@@ -2946,7 +2960,7 @@ static PION_COLD PION_NOINLINE PION_MINSIZE_WHOLE PION_SEC_BASE void pion_wl_pus
     wl->q[wl->len++] = item;
 }
 
-static PION_COLD PION_NOINLINE PION_MINSIZE_WHOLE PION_SEC_BASE void pion_drop_worklist_drain(PionWorklist *td) {
+static PION_COLD PION_NOINLINE PION_MINSIZE PION_SEC_BASE void pion_drop_worklist_drain(PionWorklist *td) {
     td->depth = 1u;
     while (td->len > 0u) {
         void *x = td->q[--td->len];
@@ -3902,7 +3916,7 @@ static PION_MINSIZE void pion_slots_freeze(void *base, uint64_t mask) {
     }
 }
 
-static PION_NOINLINE PION_MINSIZE_WHOLE void pion_freeze_children(
+static PION_NOINLINE PION_MINSIZE void pion_freeze_children(
     PionThreadTLS *tls, void *obj, int immortal) {
     PionHeader *hdr = pion_hdr(obj);
     uint16_t flags = PION_HDR_FLAGS(hdr);
@@ -4675,7 +4689,8 @@ PION_MINSIZE int64_t pion_str_to_int(void *s, int32_t *ok_out) {
     return (int64_t)v;
 }
 
-static PION_NOINLINE PION_MINSIZE double pion_parse_double_strtod_fallback(
+/* Single caller (pion_parse_double_span, itself PION_NOINLINE PION_MINSIZE). */
+static PION_ALWAYS_INLINE double pion_parse_double_strtod_fallback(
     const char *p, size_t len, int32_t *ok_out
 ) {
     PionString *str = (PionString *)pion_str_from_cstr(p, (int64_t)len); /* NUL-terminated */
@@ -4876,7 +4891,8 @@ PION_MINSIZE void *pion_str_trim(void *s) {
 
 static PION_NOINLINE PION_MINSIZE void pion_arr_grow(PionArray *a);
 
-static PION_NOINLINE PION_MINSIZE_WHOLE void pion_split_emit(PionArray *a, const char *s, int64_t len) {
+/* Called only inside pion_str_split_cold (PION_NOINLINE PION_MINSIZE). */
+static PION_ALWAYS_INLINE void pion_split_emit(PionArray *a, const char *s, int64_t len) {
     pion_arr_push_owned(a, (int64_t)(uintptr_t)pion_str_from_cstr(s, len));
 }
 
@@ -5530,7 +5546,7 @@ static inline size_t pion_arr_stride(const PionArray *a) {
     return a->elem_stride ? (size_t)a->elem_stride : sizeof(int64_t);
 }
 
-static PION_NOINLINE PION_MINSIZE_WHOLE void pion_arr_foreach_obj_from(PionArray *a, int64_t start, int op) {
+static PION_NOINLINE PION_MINSIZE void pion_arr_foreach_obj_from(PionArray *a, int64_t start, int op) {
     if (!a->elem_is_obj || start >= a->len) return;
     PionDropFn fn = pion_rc_op_fn(op);
     size_t words = a->elem_stride > 8 ? ((size_t)a->elem_stride >> 3) : 1;
@@ -5897,7 +5913,7 @@ PION_MINSIZE void *pion_arr_take_imm(void *a_ptr) {
     return out;
 }
 
-PION_MINSIZE_WHOLE void pion_arr_extend(void *dst_ptr, void *src_ptr) {
+PION_MINSIZE void pion_arr_extend(void *dst_ptr, void *src_ptr) {
     PionArray *dst = (PionArray *)dst_ptr;
     PionArray *src = (PionArray *)src_ptr;
     if (!dst || !src || src->len <= 0) return;
@@ -7660,7 +7676,7 @@ PION_IO_FN static int64_t pion_win_filetime_to_ms(FILETIME ft) {
 #endif
 
 #ifndef _WIN32
-static PION_NOINLINE PION_IO_FN int pion_stat_path(void *path_str, struct stat *st) {
+static PION_ALWAYS_INLINE int pion_stat_path(void *path_str, struct stat *st) {
     const char *cpath = pion_path_cstr(path_str);
     return cpath && stat(cpath, st) == 0;
 }
@@ -8068,24 +8084,24 @@ fail:
 #else
     const char *cpath = pion_path_cstr(path_str);
     int err = EINVAL;
-    char *buf = NULL;
     if (cpath) {
-        for (size_t cap = 256; ; cap *= 2) {
-            char *nb = (char *)PION_RT_REALLOC(buf, cap);
-            if (!nb) { err = ENOMEM; break; }
-            buf = nb;
+        /* Larger than PATH_MAX on macOS (1 KiB) and Linux (4 KiB); a single
+         * read avoids the realloc loop. */
+        const size_t cap = 8192;
+        char *buf = (char *)PION_RT_MALLOC(cap);
+        if (!buf) {
+            err = ENOMEM;
+        } else {
             ssize_t n = readlink(cpath, buf, cap);
-            if (n < 0) { err = pion_errno(); break; }
-            if ((size_t)n < cap) {
-                void *out = pion_str_from_cstr(buf, (int64_t)n);
-                pion_rt_free(buf);
+            err = n < 0 ? pion_errno() : ENAMETOOLONG;
+            void *out = (size_t)n < cap ? pion_str_from_cstr(buf, (int64_t)n) : NULL;
+            pion_rt_free(buf);
+            if (out) {
                 if (ok_out) *ok_out = 1;
                 return out;
             }
-            if (cap >= (1u << 20)) { err = ENAMETOOLONG; break; }
         }
     }
-    pion_rt_free(buf);
     return pion_errno_str(err);
 #endif
 }
