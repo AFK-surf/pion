@@ -687,7 +687,37 @@ LEAN=""
 IFS= read -r WITH < "$TMP_DIR/sec_with.out" || true
 IFS= read -r LEAN < "$TMP_DIR/sec_lean.out" || true
 [ -n "$WITH" ] || fail "no section sizes"
-expect_eq "sections of a program without mappings" "$WITH" "$LEAN"
-echo "[SUMMARY] std/fs e2e: a program without mappings: $WITH (the same without std/fs/shared_map.pion)"
+if [ "$(uname -s)" = Darwin ]; then
+  expect_eq "sections of a program without mappings" "$WITH" "$LEAN"
+else
+  # Removing dead mapping functions from fs_win.c/fs_posix.c can shift GCC's
+  # unit-wide inlining/alignment of unrelated code by a few bytes (e.g. `with`
+  # smaller than `lean`), so require exact data/bss, text <= lean, and zero
+  # mapping error strings in the linked binary.
+  python3 -S - "$WITH" "$LEAN" "$TMP_DIR/with.exe" <<'PY'
+import sys
+def parse(s):
+    parts = s.split()
+    assert len(parts) == 6 and parts[0] == "text" and parts[2] == "data" and parts[4] == "bss", s
+    return int(parts[1]), int(parts[3]), int(parts[5])
+wt, wd, wb = parse(sys.argv[1])
+lt, ld, lb = parse(sys.argv[2])
+if wd != ld or wb != lb or wt > lt:
+    sys.stderr.write(f"FAIL: std/fs e2e: sections of a program without mappings\n--- got:\n{sys.argv[1]}\n--- want (text <=, data ==, bss ==):\n{sys.argv[2]}\n")
+    sys.exit(1)
+data = open(sys.argv[3], "rb").read()
+for marker in (
+    b"CreateFileMappingW failed",
+    b"MapViewOfFile failed",
+    b"UnmapViewOfFile failed",
+    b"mmap failed",
+    b"munmap failed",
+):
+    if marker in data:
+        sys.stderr.write(f"FAIL: std/fs e2e: mapping string leaked into program without mappings: {marker!r}\n")
+        sys.exit(1)
+PY
+fi
+echo "[SUMMARY] std/fs e2e: a program without mappings: $WITH (lean without std/fs/shared_map.pion: $LEAN)"
 
 echo "[PASS] std/fs e2e (World tests: find / find -L loop-safe / -maxdepth / prune, cp -r incl. read-only + links, rm -rf without leaving the tree, streaming hash, cross-process locks incl. killed holder, IoError kinds + ? in Result[_, String] callers; shell: copy_all, mv via move_path (rename / copy + remove across devices), create_dir_all and write_atomic raced between processes, write_atomic past RLIMIT_FSIZE, read_file of a FIFO, a named pipe client on Windows, SQLite byte-range lock interoperability, shared mappings between Pion and C processes)"

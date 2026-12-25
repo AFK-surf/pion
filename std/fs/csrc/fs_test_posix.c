@@ -154,6 +154,33 @@ int32_t pion_fs_test_delete_pending_vs_denied(const char *dir) {
     return 0;
 }
 
+/* Windows-only DACL loosening and second-user read checks. */
+int32_t pion_fs_test_grant_users_read(const char *path) {
+    (void)path;
+    return -1;
+}
+
+int32_t pion_fs_test_set_null_dacl(const char *path) {
+    (void)path;
+    return -1;
+}
+
+int32_t pion_fs_test_unprotect_dacl(const char *path) {
+    (void)path;
+    return -1;
+}
+
+int32_t pion_fs_test_other_user_read_check(const char *parent_dir, const char *public_file,
+                                           const char *priv_file, const char *priv_dir_file,
+                                           const char *loosened_file) {
+    (void)parent_dir;
+    (void)public_file;
+    (void)priv_file;
+    (void)priv_dir_file;
+    (void)loosened_file;
+    return 1;
+}
+
 /* Whether the page holding `at` is mapped. */
 int32_t pion_fs_test_is_mapped(int64_t at) {
     int64_t page = sysconf(_SC_PAGESIZE);

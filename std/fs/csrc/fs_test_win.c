@@ -573,4 +573,315 @@ int32_t pion_fs_test_is_mapped(int64_t at) {
     return VirtualQuery((void *)(uintptr_t)at, &mi, sizeof mi) != 0 && mi.State == MEM_COMMIT;
 }
 
+/* ---- Windows DACL loosening and second-standard-user read tests ---------- */
+
+#ifndef LOAD_LIBRARY_SEARCH_SYSTEM32
+#define LOAD_LIBRARY_SEARCH_SYSTEM32 0x00000800
+#endif
+#ifndef SE_FILE_OBJECT
+#define SE_FILE_OBJECT 1
+#endif
+#ifndef DACL_SECURITY_INFORMATION
+#define DACL_SECURITY_INFORMATION 0x00000004L
+#endif
+#ifndef PROTECTED_DACL_SECURITY_INFORMATION
+#define PROTECTED_DACL_SECURITY_INFORMATION 0x80000000L
+#endif
+#ifndef UNPROTECTED_DACL_SECURITY_INFORMATION
+#define UNPROTECTED_DACL_SECURITY_INFORMATION 0x20000000L
+#endif
+#ifndef SECURITY_MAX_SID_SIZE
+#define SECURITY_MAX_SID_SIZE 68
+#endif
+#ifndef LOGON32_LOGON_INTERACTIVE
+#define LOGON32_LOGON_INTERACTIVE 2
+#endif
+#ifndef LOGON32_PROVIDER_DEFAULT
+#define LOGON32_PROVIDER_DEFAULT 0
+#endif
+#ifndef UF_SCRIPT
+#define UF_SCRIPT 0x0001
+#endif
+#ifndef UF_DONT_EXPIRE_PASSWD
+#define UF_DONT_EXPIRE_PASSWD 0x10000
+#endif
+#ifndef USER_PRIV_USER
+#define USER_PRIV_USER 1
+#endif
+
+typedef struct {
+    DWORD grfAccessPermissions;
+    int grfAccessMode; /* 1 = GRANT_ACCESS */
+    DWORD grfInheritance; /* 0 = NO_INHERITANCE, 3 = SUB_CONTAINERS_AND_OBJECTS_INHERIT */
+    void *pMultipleTrustee;
+    int MultipleTrusteeOperation;
+    int TrusteeForm; /* 0 = TRUSTEE_IS_SID */
+    int TrusteeType; /* 2 = TRUSTEE_IS_GROUP */
+    WCHAR *ptstrName;
+} TestExplicitAccessW;
+
+typedef struct {
+    LPWSTR usri1_name;
+    LPWSTR usri1_password;
+    DWORD usri1_password_age;
+    DWORD usri1_priv;
+    LPWSTR usri1_home_dir;
+    LPWSTR usri1_comment;
+    DWORD usri1_flags;
+    LPWSTR usri1_script_path;
+} TestUserInfo1;
+
+typedef struct {
+    LPWSTR lgrmi3_domainandname;
+} TestLocalGroupMembersInfo3;
+
+typedef DWORD(WINAPI *TestGetNamedSecInfoWFn)(LPCWSTR, DWORD, DWORD, PSID *, PSID *, PACL *, PACL *, PSECURITY_DESCRIPTOR *);
+typedef DWORD(WINAPI *TestSetNamedSecInfoWFn)(LPWSTR, DWORD, DWORD, PSID, PSID, PACL, PACL);
+typedef DWORD(WINAPI *TestSetEntriesInAclWFn)(ULONG, TestExplicitAccessW *, PACL, PACL *);
+typedef BOOL(WINAPI *TestCreateWellKnownSidFn)(WELL_KNOWN_SID_TYPE, PSID, PSID, DWORD *);
+typedef BOOL(WINAPI *TestLogonUserWFn)(LPCWSTR, LPCWSTR, LPCWSTR, DWORD, DWORD, PHANDLE);
+typedef BOOL(WINAPI *TestImpersonateFn)(HANDLE);
+typedef BOOL(WINAPI *TestRevertToSelfFn)(void);
+typedef BOOLEAN(WINAPI *TestRtlGenRandomFn)(PVOID, ULONG);
+typedef DWORD(WINAPI *TestNetUserAddFn)(LPCWSTR, DWORD, LPBYTE, LPDWORD);
+typedef DWORD(WINAPI *TestNetUserDelFn)(LPCWSTR, LPCWSTR);
+typedef DWORD(WINAPI *TestNetLocalGroupAddMembersFn)(LPCWSTR, LPCWSTR, DWORD, LPBYTE, DWORD);
+
+static int grant_users_access(const char *path, DWORD rights, DWORD inherit) {
+    WCHAR *wp = to_wide(path);
+    if (!wp) return -1;
+    HMODULE adv = LoadLibraryExW(L"advapi32.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!adv) {
+        free(wp);
+        return -1;
+    }
+    TestGetNamedSecInfoWFn fn_get = (TestGetNamedSecInfoWFn)(uintptr_t)GetProcAddress(adv, "GetNamedSecurityInfoW");
+    TestSetNamedSecInfoWFn fn_set = (TestSetNamedSecInfoWFn)(uintptr_t)GetProcAddress(adv, "SetNamedSecurityInfoW");
+    TestSetEntriesInAclWFn fn_acl = (TestSetEntriesInAclWFn)(uintptr_t)GetProcAddress(adv, "SetEntriesInAclW");
+    TestCreateWellKnownSidFn fn_wk = (TestCreateWellKnownSidFn)(uintptr_t)GetProcAddress(adv, "CreateWellKnownSid");
+    int rc = -1;
+    BYTE users_sid[SECURITY_MAX_SID_SIZE];
+    DWORD sid_len = (DWORD)sizeof(users_sid);
+    PSECURITY_DESCRIPTOR sd = NULL;
+    PACL old_dacl = NULL, new_dacl = NULL;
+    if (fn_get && fn_set && fn_acl && fn_wk &&
+        fn_wk(WinBuiltinUsersSid, NULL, users_sid, &sid_len) &&
+        fn_get(wp, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, &old_dacl, NULL, &sd) == ERROR_SUCCESS) {
+        TestExplicitAccessW ea;
+        memset(&ea, 0, sizeof(ea));
+        ea.grfAccessPermissions = rights;
+        ea.grfAccessMode = 1; /* GRANT_ACCESS */
+        ea.grfInheritance = inherit;
+        ea.TrusteeForm = 0; /* TRUSTEE_IS_SID */
+        ea.TrusteeType = 2; /* TRUSTEE_IS_GROUP */
+        ea.ptstrName = (WCHAR *)users_sid;
+        if (fn_acl(1, &ea, old_dacl, &new_dacl) == ERROR_SUCCESS) {
+            if (fn_set(wp, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, new_dacl, NULL) == ERROR_SUCCESS) {
+                rc = 0;
+            }
+        }
+    }
+    if (new_dacl) LocalFree(new_dacl);
+    if (sd) LocalFree(sd);
+    FreeLibrary(adv);
+    free(wp);
+    return rc;
+}
+
+int32_t pion_fs_test_grant_users_read(const char *path) {
+    return grant_users_access(path, GENERIC_READ, 0);
+}
+
+int32_t pion_fs_test_set_null_dacl(const char *path) {
+    WCHAR *wp = to_wide(path);
+    if (!wp) return -1;
+    HMODULE adv = LoadLibraryExW(L"advapi32.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!adv) {
+        free(wp);
+        return -1;
+    }
+    TestSetNamedSecInfoWFn fn_set = (TestSetNamedSecInfoWFn)(uintptr_t)GetProcAddress(adv, "SetNamedSecurityInfoW");
+    int rc = (fn_set && fn_set(wp, SE_FILE_OBJECT,
+                               DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                               NULL, NULL, NULL, NULL) == ERROR_SUCCESS) ? 0 : -1;
+    FreeLibrary(adv);
+    free(wp);
+    return rc;
+}
+
+int32_t pion_fs_test_unprotect_dacl(const char *path) {
+    WCHAR *wp = to_wide(path);
+    if (!wp) return -1;
+    HMODULE adv = LoadLibraryExW(L"advapi32.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!adv) {
+        free(wp);
+        return -1;
+    }
+    TestGetNamedSecInfoWFn fn_get = (TestGetNamedSecInfoWFn)(uintptr_t)GetProcAddress(adv, "GetNamedSecurityInfoW");
+    TestSetNamedSecInfoWFn fn_set = (TestSetNamedSecInfoWFn)(uintptr_t)GetProcAddress(adv, "SetNamedSecurityInfoW");
+    int rc = -1;
+    PSECURITY_DESCRIPTOR sd = NULL;
+    PACL dacl = NULL;
+    if (fn_get && fn_set &&
+        fn_get(wp, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, &dacl, NULL, &sd) == ERROR_SUCCESS &&
+        fn_set(wp, SE_FILE_OBJECT,
+               DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION,
+               NULL, NULL, dacl, NULL) == ERROR_SUCCESS) {
+        rc = 0;
+    }
+    if (sd) LocalFree(sd);
+    FreeLibrary(adv);
+    free(wp);
+    return rc;
+}
+
+static int try_open_read(const char *path, DWORD *err_out) {
+    WCHAR *wp = to_wide(path);
+    if (!wp) {
+        *err_out = ERROR_INVALID_PARAMETER;
+        return 0;
+    }
+    HANDLE h = CreateFileW(wp, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    DWORD e = (h == INVALID_HANDLE_VALUE) ? GetLastError() : 0;
+    if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+    free(wp);
+    *err_out = e;
+    return h != INVALID_HANDLE_VALUE;
+}
+
+/* Creates a temporary non-admin local user (deleted unconditionally before
+ * returning), impersonates it, and asserts:
+ *   - public_file is readable (positive control proving parent traversal)
+ *   - priv_file and priv_dir_file fail with ERROR_ACCESS_DENIED (5)
+ *   - loosened_file (after grant_users_read) is readable again
+ * Returns 0 on pass, 1 when unprivileged (only non-CI local dev), <0 on failure. */
+int32_t pion_fs_test_other_user_read_check(const char *parent_dir, const char *public_file,
+                                           const char *priv_file, const char *priv_dir_file,
+                                           const char *loosened_file) {
+    HMODULE adv = LoadLibraryExW(L"advapi32.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    HMODULE net = LoadLibraryExW(L"netapi32.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!adv || !net) {
+        if (adv) FreeLibrary(adv);
+        if (net) FreeLibrary(net);
+        return -10;
+    }
+    TestLogonUserWFn fn_logon = (TestLogonUserWFn)(uintptr_t)GetProcAddress(adv, "LogonUserW");
+    TestImpersonateFn fn_imp = (TestImpersonateFn)(uintptr_t)GetProcAddress(adv, "ImpersonateLoggedOnUser");
+    TestRevertToSelfFn fn_rev = (TestRevertToSelfFn)(uintptr_t)GetProcAddress(adv, "RevertToSelf");
+    TestRtlGenRandomFn fn_rng = (TestRtlGenRandomFn)(uintptr_t)GetProcAddress(adv, "SystemFunction036");
+    TestNetUserAddFn fn_add = (TestNetUserAddFn)(uintptr_t)GetProcAddress(net, "NetUserAdd");
+    TestNetUserDelFn fn_del = (TestNetUserDelFn)(uintptr_t)GetProcAddress(net, "NetUserDel");
+    TestNetLocalGroupAddMembersFn fn_grp =
+        (TestNetLocalGroupAddMembersFn)(uintptr_t)GetProcAddress(net, "NetLocalGroupAddMembers");
+    if (!fn_logon || !fn_imp || !fn_rev || !fn_rng || !fn_add || !fn_del || !fn_grp) {
+        FreeLibrary(net);
+        FreeLibrary(adv);
+        return -11;
+    }
+    WCHAR uname[32];
+    swprintf(uname, 32, L"pfst%lu", (unsigned long)GetCurrentProcessId());
+    unsigned char rnd[12];
+    if (!fn_rng(rnd, (ULONG)sizeof(rnd))) {
+        FreeLibrary(net);
+        FreeLibrary(adv);
+        return -12;
+    }
+    static const WCHAR k_hex[] = L"0123456789abcdef";
+    WCHAR pw[40];
+    pw[0] = L'P';
+    pw[1] = L'!';
+    pw[2] = L'a';
+    pw[3] = L'9';
+    for (int i = 0; i < 12; i++) {
+        pw[4 + i * 2] = k_hex[rnd[i] >> 4];
+        pw[4 + i * 2 + 1] = k_hex[rnd[i] & 0x0f];
+    }
+    pw[28] = L'\0';
+    TestUserInfo1 ui;
+    memset(&ui, 0, sizeof(ui));
+    ui.usri1_name = uname;
+    ui.usri1_password = pw;
+    ui.usri1_priv = USER_PRIV_USER;
+    ui.usri1_flags = UF_SCRIPT | UF_DONT_EXPIRE_PASSWD;
+    DWORD add_rc = fn_add(NULL, 1, (LPBYTE)&ui, NULL);
+    if (add_rc == ERROR_ACCESS_DENIED) {
+        SecureZeroMemory(pw, sizeof(pw));
+        FreeLibrary(net);
+        FreeLibrary(adv);
+        int in_ci = (getenv("CI") != NULL && getenv("CI")[0] != '\0') ||
+                    (getenv("GITHUB_ACTIONS") != NULL && getenv("GITHUB_ACTIONS")[0] != '\0');
+        fprintf(stderr, "std/fs test: second-user ACL test %s (NetUserAdd access denied)\n",
+                in_ci ? "FAILED" : "SKIPPED");
+        fflush(stderr);
+        return in_ci ? -13 : 1;
+    }
+    if (add_rc != 0) {
+        SecureZeroMemory(pw, sizeof(pw));
+        fprintf(stderr, "std/fs test: NetUserAdd failed (err=%lu)\n", (unsigned long)add_rc);
+        fflush(stderr);
+        FreeLibrary(net);
+        FreeLibrary(adv);
+        return -14;
+    }
+    int32_t rc = 0;
+    HANDLE tok = NULL;
+    int imp = 0;
+    TestLocalGroupMembersInfo3 gm;
+    gm.lgrmi3_domainandname = uname;
+    DWORD grp_rc = fn_grp(NULL, L"Users", 3, (LPBYTE)&gm, 1);
+    if (grp_rc != 0 && grp_rc != 1378 /* ERROR_MEMBER_IN_ALIAS */) {
+        fprintf(stderr, "std/fs test: NetLocalGroupAddMembers(Users) failed (err=%lu)\n", (unsigned long)grp_rc);
+        rc = -15;
+        goto cleanup;
+    }
+    if (grant_users_access(parent_dir, FILE_TRAVERSE | FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES, 0) != 0) {
+        fprintf(stderr, "std/fs test: failed to allow Users traversal on test root\n");
+        rc = -16;
+        goto cleanup;
+    }
+    if (!fn_logon(uname, L".", pw, LOGON32_LOGON_INTERACTIVE, LOGON32_PROVIDER_DEFAULT, &tok)) {
+        fprintf(stderr, "std/fs test: LogonUserW failed (err=%lu)\n", (unsigned long)GetLastError());
+        rc = -17;
+        goto cleanup;
+    }
+    if (!fn_imp(tok)) {
+        fprintf(stderr, "std/fs test: ImpersonateLoggedOnUser failed (err=%lu)\n", (unsigned long)GetLastError());
+        rc = -18;
+        goto cleanup;
+    }
+    imp = 1;
+    DWORD e = 0;
+    if (!try_open_read(public_file, &e)) {
+        fprintf(stderr, "std/fs test: second user could not read public control file (winerr=%lu)\n", (unsigned long)e);
+        rc = -20;
+        goto cleanup;
+    }
+    if (try_open_read(priv_file, &e) || e != ERROR_ACCESS_DENIED) {
+        fprintf(stderr, "std/fs test: second user read private 0600 file or wrong error (winerr=%lu)\n", (unsigned long)e);
+        rc = -21;
+        goto cleanup;
+    }
+    if (try_open_read(priv_dir_file, &e) || e != ERROR_ACCESS_DENIED) {
+        fprintf(stderr, "std/fs test: second user read file in 0700 dir or wrong error (winerr=%lu)\n", (unsigned long)e);
+        rc = -22;
+        goto cleanup;
+    }
+    if (!try_open_read(loosened_file, &e)) {
+        fprintf(stderr, "std/fs test: second user could not read loosened control file (winerr=%lu)\n", (unsigned long)e);
+        rc = -23;
+        goto cleanup;
+    }
+    fprintf(stderr, "std/fs test: second-user ACL test RAN (public=ok, priv=denied, priv_dir=denied, loosened=ok)\n");
+    fflush(stderr);
+cleanup:
+    if (imp) fn_rev();
+    if (tok) CloseHandle(tok);
+    SecureZeroMemory(pw, sizeof(pw));
+    (void)fn_del(NULL, uname);
+    FreeLibrary(net);
+    FreeLibrary(adv);
+    return rc;
+}
+
 #endif

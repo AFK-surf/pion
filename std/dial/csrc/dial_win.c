@@ -24,6 +24,7 @@
 #include <wchar.h>
 
 #include "pion_ioerr.h"
+#include "pion_win_sddl.h"
 #include "dial_internal.h"
 #include "dial_numeric.h"
 
@@ -82,111 +83,11 @@ int32_t pion_dial_unix_socketpair(int32_t *out_fds, char *err_buf, int32_t err_c
 #ifndef PIPE_REJECT_REMOTE_CLIENTS
 #define PIPE_REJECT_REMOTE_CLIENTS 0x00000008
 #endif
-#ifndef LOAD_LIBRARY_SEARCH_SYSTEM32
-#define LOAD_LIBRARY_SEARCH_SYSTEM32 0x00000800
-#endif
-#ifndef SDDL_REVISION_1
-#define SDDL_REVISION_1 1
-#endif
 
 static void win_err_text(DWORD err, char *out, size_t cap);
 static WCHAR *utf8_to_wide(const char *s);
 
 /* ---- Cross-platform Local IPC (Windows Named Pipe) ----------------------- */
-
-typedef BOOL(WINAPI *PionOpenProcessToken)(HANDLE, DWORD, PHANDLE);
-typedef BOOL(WINAPI *PionGetTokenInformation)(HANDLE, TOKEN_INFORMATION_CLASS, LPVOID, DWORD, PDWORD);
-typedef BOOL(WINAPI *PionConvertSidToStringSidW)(PSID, LPWSTR *);
-typedef BOOL(WINAPI *PionConvertStringSDW)(LPCWSTR, DWORD, PSECURITY_DESCRIPTOR *, PULONG);
-
-static INIT_ONCE g_sddl_once = INIT_ONCE_STATIC_INIT;
-static PionConvertStringSDW g_convert_sddl_w = NULL;
-static WCHAR g_owner_sddl[256];
-static int g_owner_sddl_ready = 0;
-static DWORD g_sddl_load_err = 0;
-
-static BOOL CALLBACK load_sddl_once(PINIT_ONCE once, PVOID param, PVOID *ctx) {
-    (void)once;
-    (void)param;
-    (void)ctx;
-    HMODULE mod = LoadLibraryExW(L"advapi32.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if (!mod) {
-        g_sddl_load_err = GetLastError();
-        return TRUE;
-    }
-    PionOpenProcessToken fn_open_tok =
-        (PionOpenProcessToken)(uintptr_t)GetProcAddress(mod, "OpenProcessToken");
-    PionGetTokenInformation fn_get_tok =
-        (PionGetTokenInformation)(uintptr_t)GetProcAddress(mod, "GetTokenInformation");
-    PionConvertSidToStringSidW fn_sid_str =
-        (PionConvertSidToStringSidW)(uintptr_t)GetProcAddress(mod, "ConvertSidToStringSidW");
-    PionConvertStringSDW fn_sddl =
-        (PionConvertStringSDW)(uintptr_t)GetProcAddress(mod, "ConvertStringSecurityDescriptorToSecurityDescriptorW");
-    if (!fn_open_tok || !fn_get_tok || !fn_sid_str || !fn_sddl) {
-        g_sddl_load_err = GetLastError();
-        if (!g_sddl_load_err) g_sddl_load_err = ERROR_PROC_NOT_FOUND;
-        FreeLibrary(mod);
-        return TRUE;
-    }
-    HANDLE tok = NULL;
-    if (!fn_open_tok(GetCurrentProcess(), TOKEN_QUERY, &tok)) {
-        g_sddl_load_err = GetLastError();
-        FreeLibrary(mod);
-        return TRUE;
-    }
-    DWORD need = 0;
-    (void)fn_get_tok(tok, TokenUser, NULL, 0, &need);
-    DWORD ge = GetLastError();
-    if (need == 0 || (ge != ERROR_INSUFFICIENT_BUFFER && ge != 0)) {
-        g_sddl_load_err = ge ? ge : ERROR_ACCESS_DENIED;
-        CloseHandle(tok);
-        FreeLibrary(mod);
-        return TRUE;
-    }
-    void *buf = malloc((size_t)need);
-    if (!buf) {
-        g_sddl_load_err = ERROR_NOT_ENOUGH_MEMORY;
-        CloseHandle(tok);
-        FreeLibrary(mod);
-        return TRUE;
-    }
-    if (!fn_get_tok(tok, TokenUser, buf, need, &need)) {
-        g_sddl_load_err = GetLastError();
-        free(buf);
-        CloseHandle(tok);
-        FreeLibrary(mod);
-        return TRUE;
-    }
-    CloseHandle(tok);
-    TOKEN_USER *tu = (TOKEN_USER *)buf;
-    LPWSTR sid_str = NULL;
-    if (!fn_sid_str(tu->User.Sid, &sid_str) || !sid_str) {
-        g_sddl_load_err = GetLastError();
-        free(buf);
-        FreeLibrary(mod);
-        return TRUE;
-    }
-    free(buf);
-    static const WCHAR k_prefix[] = L"D:P(A;;GA;;;";
-    static const WCHAR k_suffix[] = L")(A;;GA;;;SY)";
-    size_t pre_len = (sizeof(k_prefix) / sizeof(k_prefix[0])) - 1;
-    size_t suf_len = (sizeof(k_suffix) / sizeof(k_suffix[0])) - 1;
-    size_t sid_len = wcslen(sid_str);
-    size_t total = pre_len + sid_len + suf_len;
-    if (sid_len == 0 || total + 1 > (sizeof(g_owner_sddl) / sizeof(g_owner_sddl[0]))) {
-        g_sddl_load_err = ERROR_BUFFER_OVERFLOW;
-        LocalFree(sid_str);
-        FreeLibrary(mod);
-        return TRUE;
-    }
-    memcpy(g_owner_sddl, k_prefix, pre_len * sizeof(WCHAR));
-    memcpy(g_owner_sddl + pre_len, sid_str, sid_len * sizeof(WCHAR));
-    memcpy(g_owner_sddl + pre_len + sid_len, k_suffix, (suf_len + 1) * sizeof(WCHAR));
-    LocalFree(sid_str);
-    g_convert_sddl_w = fn_sddl;
-    g_owner_sddl_ready = 1;
-    return TRUE;
-}
 
 typedef struct {
     WCHAR *pipe_name; /* NUL-terminated L"\\\\.\\pipe\\<name>" */
@@ -268,16 +169,8 @@ static WCHAR *normalize_pipe_name(const char *endpoint, int32_t endpoint_len,
 static HANDLE create_pipe_instance(const WCHAR *wpipe, int first_instance, DWORD *err_out, int *sd_failed_out) {
     *err_out = 0;
     *sd_failed_out = 0;
-    InitOnceExecuteOnce(&g_sddl_once, load_sddl_once, NULL, NULL);
-    if (!g_convert_sddl_w || !g_owner_sddl_ready) {
-        *err_out = g_sddl_load_err ? g_sddl_load_err : ERROR_PROC_NOT_FOUND;
-        *sd_failed_out = 1;
-        return INVALID_HANDLE_VALUE;
-    }
     PSECURITY_DESCRIPTOR sd = NULL;
-    if (!g_convert_sddl_w(g_owner_sddl, SDDL_REVISION_1, &sd, NULL) || !sd) {
-        DWORD se = GetLastError();
-        *err_out = se ? se : ERROR_ACCESS_DENIED;
+    if (!pion_win_sddl_alloc_sd(0, &sd, err_out)) {
         *sd_failed_out = 1;
         return INVALID_HANDLE_VALUE;
     }
