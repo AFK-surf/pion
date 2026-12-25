@@ -937,6 +937,25 @@ static SOCKET new_socket(int family) {
     return WSASocketW(family, SOCK_STREAM, IPPROTO_TCP, NULL, 0, WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
 }
 
+/* Windows can spuriously return WSAENOBUFS once when an ephemeral port
+ * allocation wraps past an occupied port (e.g. 65534); retry once with no
+ * wait so genuine exhaustion still surfaces WSAENOBUFS. */
+static int win_bind_once(SOCKET s, const struct sockaddr *addr, int len, int ephemeral) {
+    int rc = bind(s, addr, len);
+    if (rc != 0 && ephemeral && WSAGetLastError() == WSAENOBUFS) {
+        rc = bind(s, addr, len);
+    }
+    return rc;
+}
+
+static int win_connect_once(SOCKET s, const struct sockaddr *addr, int len) {
+    int rc = connect(s, addr, len);
+    if (rc != 0 && WSAGetLastError() == WSAENOBUFS) {
+        rc = connect(s, addr, len);
+    }
+    return rc;
+}
+
 /* 1 connected at once, 0 in progress, -1 failed (`*err`). */
 static int start_attempt(const DialTarget *t, SOCKET *out, DWORD *err) {
     u_long nb = 1;
@@ -952,7 +971,8 @@ static int start_attempt(const DialTarget *t, SOCKET *out, DWORD *err) {
         memset(&a, 0, sizeof(a));
         a.sin_family = AF_INET;
         a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        if (bind(s, (struct sockaddr *)&a, sizeof(a)) != 0 || listen(s, 1) != 0 || ioctlsocket(s, FIONBIO, &nb) != 0) {
+        if (win_bind_once(s, (struct sockaddr *)&a, (int)sizeof(a), a.sin_port == 0) != 0 ||
+            listen(s, 1) != 0 || ioctlsocket(s, FIONBIO, &nb) != 0) {
             *err = (DWORD)WSAGetLastError();
             closesocket(s);
             return -1;
@@ -970,7 +990,7 @@ static int start_attempt(const DialTarget *t, SOCKET *out, DWORD *err) {
         closesocket(s);
         return -1;
     }
-    if (connect(s, (const struct sockaddr *)t->addr, t->addr_len) == 0) {
+    if (win_connect_once(s, (const struct sockaddr *)t->addr, t->addr_len) == 0) {
         *out = s;
         return 1;
     }

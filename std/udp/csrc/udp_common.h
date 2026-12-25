@@ -185,6 +185,13 @@ int64_t pion_udp_bind(const char *ip, int32_t port, int32_t reuse_addr,
     if (rc == 0 && reuse_port) rc = pion_udp_option(raw, UDP_REUSE_PORT, 1, err);
     if (rc == 0) {
         UDP_RETRY(rc, bind(fd, &addr.sa, (udp_socklen)len));
+#ifdef _WIN32
+        /* Windows can spuriously return WSAENOBUFS once when an ephemeral port
+         * wraps past an occupied port (e.g. 65534); retry once with no wait. */
+        if (rc < 0 && port == 0 && udp_last_error() == WSAENOBUFS) {
+            UDP_RETRY(rc, bind(fd, &addr.sa, (udp_socklen)len));
+        }
+#endif
         if (rc < 0) udp_error(err, "bind", udp_last_error());
     }
     if (rc < 0) {

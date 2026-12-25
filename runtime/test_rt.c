@@ -16707,6 +16707,52 @@ static void test_print_line_single_write(void) {
 }
 #endif
 
+#ifdef _WIN32
+static void test_win_ephemeral_port_wrap_65534(int argc, char **argv) {
+    void *w = pion_world_init(argc, argv);
+    void *lo_host = pion_str_from_cstr("127.0.0.1", 9);
+    /* Hold 127.0.0.1:65534 when free; if another process already holds it,
+     * wraparound still hits the occupied port. Close only if we bound it. */
+    int32_t guard = pion_tcp_listen(w, lo_host, 65534);
+    /* Explicit non-zero port bind must never swallow or retry onto another port. */
+    errno = 0;
+    int32_t dup = pion_tcp_listen(w, lo_host, 65534);
+    assert(dup == -1 && errno == EADDRINUSE);
+
+    ULONGLONG t0 = GetTickCount64();
+    int wakeup_hits = 0;
+    for (int i = 0; i < 17000; i++) {
+        int32_t lfd = pion_tcp_listen(w, lo_host, 0);
+        if (lfd < 0) {
+            fprintf(stderr, "FAIL: win ephemeral bind(0) failed at iter=%d werr=%d errno=%d\n",
+                    i, WSAGetLastError(), errno);
+            assert(lfd >= 0);
+        }
+        int32_t port = pion_tcp_local_port(w, lfd);
+        assert(port > 0 && port <= 65535);
+        pion_tcp_close(w, lfd);
+        if (port == 65532 || port == 65533) {
+            int64_t packed = pion_poll_wakeup_open(w);
+            if (packed < 0) {
+                fprintf(stderr, "FAIL: pion_poll_wakeup_open failed after port=%d werr=%d\n",
+                        (int)port, WSAGetLastError());
+                assert(packed >= 0);
+            }
+            int32_t rfd = (int32_t)((packed >> 32) & 0x7FFFFFFF);
+            int32_t wfd = (int32_t)(packed & 0x7FFFFFFF);
+            pion_poll_wakeup_close(w, rfd, wfd);
+            wakeup_hits++;
+        }
+    }
+    ULONGLONG elapsed_ms = GetTickCount64() - t0;
+    if (guard >= 0) pion_tcp_close(w, guard);
+    pion_rc_dec(lo_host);
+    pion_rc_dec(w);
+    printf("[PASS] win_ephemeral_port_wrap_65534 (17000 binds, guard=%d, wakeup_hits=%d, %llu ms)\n",
+           guard >= 0 ? 1 : 0, wakeup_hits, (unsigned long long)elapsed_ms);
+}
+#endif
+
 int main(int argc, char **argv) {
     int run_bench = 0;
     for (int i = 1; i < argc; i++) {
@@ -16947,6 +16993,8 @@ int main(int argc, char **argv) {
 #ifndef _WIN32
     test_print_line_single_write();
     test_panic_hook();
+#else
+    test_win_ephemeral_port_wrap_65534(argc, argv);
 #endif
 
     if (run_bench) {

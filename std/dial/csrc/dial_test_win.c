@@ -61,6 +61,17 @@ static void wsa_init(void) {
     }
 }
 
+/* Windows can spuriously return WSAENOBUFS once when an ephemeral port
+ * allocation wraps past an occupied port (e.g. 65534); retry once with no
+ * wait so genuine exhaustion still surfaces WSAENOBUFS. */
+static int win_bind_once(SOCKET s, const struct sockaddr *addr, int len, int ephemeral) {
+    int rc = bind(s, addr, len);
+    if (rc != 0 && ephemeral && WSAGetLastError() == WSAENOBUFS) {
+        rc = bind(s, addr, len);
+    }
+    return rc;
+}
+
 int32_t pion_dial_test_listen(int32_t v6, int32_t *port) {
     wsa_init();
     SOCKET s = WSASocketW(v6 ? AF_INET6 : AF_INET, SOCK_STREAM, IPPROTO_TCP, NULL, 0, WSA_FLAG_NO_HANDLE_INHERIT);
@@ -73,7 +84,8 @@ int32_t pion_dial_test_listen(int32_t v6, int32_t *port) {
         a.sin6_family = AF_INET6;
         a.sin6_addr = in6addr_loopback;
         int l = (int)sizeof(a);
-        if (bind(s, (struct sockaddr *)&a, sizeof(a)) != 0 || listen(s, 64) != 0 ||
+        if (win_bind_once(s, (struct sockaddr *)&a, (int)sizeof(a), a.sin6_port == 0) != 0 ||
+            listen(s, 64) != 0 ||
             getsockname(s, (struct sockaddr *)&a, &l) != 0)
             goto fail;
         *port = ntohs(a.sin6_port);
@@ -83,7 +95,8 @@ int32_t pion_dial_test_listen(int32_t v6, int32_t *port) {
         a.sin_family = AF_INET;
         a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
         int l = (int)sizeof(a);
-        if (bind(s, (struct sockaddr *)&a, sizeof(a)) != 0 || listen(s, 64) != 0 ||
+        if (win_bind_once(s, (struct sockaddr *)&a, (int)sizeof(a), a.sin_port == 0) != 0 ||
+            listen(s, 64) != 0 ||
             getsockname(s, (struct sockaddr *)&a, &l) != 0)
             goto fail;
         *port = ntohs(a.sin_port);
