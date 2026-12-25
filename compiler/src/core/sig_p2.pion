@@ -3406,58 +3406,6 @@ pub fn parse_feff_lines(lines : Array[String]) -> Map[String, SigFnEffect] {
 let UNIT_STUB_MARK : String = "// @pion-unit-stub"
 
 ///|
-fn unit_stub_mark_at(text : String) -> Bool {
-  if !lex_eq_at(text, 0, "// @pion-") {
-    return false
-  }
-  let n = text.length()
-  let mut pos = 0
-  while pos < n {
-    let mut eol = pos
-    while eol < n && text.code_unit_at(eol) != 10 {
-      eol = eol + 1
-    }
-    if lex_eq_at(text, pos, UNIT_STUB_MARK) {
-      return true
-    }
-    if lex_eq_at(text, pos, "// @pion-") {
-      pos = if eol < n { eol + 1 } else { n }
-      continue
-    }
-    break
-  }
-  false
-}
-
-///|
-fn feff_marks_at(path : String, text : String) -> Array[String] {
-  if !path.ends_with(".pionstub") || !lex_eq_at(text, 0, "// @pion-") {
-    return []
-  }
-  let out : Array[String] = []
-  let n = text.length()
-  let mut pos = 0
-  while pos < n {
-    let mut eol = pos
-    while eol < n && text.code_unit_at(eol) != 10 {
-      eol = eol + 1
-    }
-    let line_end = if eol > pos && text.code_unit_at(eol - 1) == 13 { eol - 1 } else { eol }
-    if lex_eq_at(text, pos, HANDLE_MARK) || lex_eq_at(text, pos, MUT_GLOBAL_MARK) || lex_eq_at(text, pos, PURE_MARK) {
-      pos = if eol < n { eol + 1 } else { n }
-      continue
-    }
-    if lex_eq_at(text, pos, FEFF_MARK) {
-      out.push("#feff " + slice_str(text, pos + FEFF_MARK.length(), line_end))
-      pos = if eol < n { eol + 1 } else { n }
-      continue
-    }
-    break
-  }
-  out
-}
-
-///|
 fn sig_feff_opaque() -> SigFnEffect {
   SigFnEffect::{
     writes_any: true,
@@ -6875,9 +6823,10 @@ fn emit_file_stub_with_syms(
   keep_priv_consts : Map[String, Bool],
   prune_priv : Bool,
   loc : StubLocCtx,
-  diag : StringBuilder,
+  hidden : StringBuilder,
   lookup : Option[(TypeChecker, Map[String, String])],
   exports_internals~ : Bool = false,
+  names~ : StringBuilder = StringBuilder(),
 ) -> String {
   loc.unsafe_blocks = f.unsafe_blocks
   let sb = StringBuilder()
@@ -6989,14 +6938,8 @@ fn emit_file_stub_with_syms(
         if prune_priv && !fd.is_pub && !fd.is_into && !keep_priv_fns.contains(stub_fn_key(fd)) {
           // Minimal name-only stub preserves E_PRIVATE_SYMBOL diagnostics while
           // avoiding complex parameter/return type resolution for unreachable privates.
-          let dest = if !exports_internals && !stub_shadows_lookup(lookup, f.decls[di]) { diag } else { sb }
-          dest.write_string(if fd.is_unsafe { "unsafe fn " } else { "fn " })
-          if fd.receiver_type != "" {
-            dest.write_string(fd.receiver_type)
-            dest.write_string("::")
-          }
-          dest.write_string(fd.name)
-          dest.write_string("() -> Unit { panic() }\n")
+          let into = if exports_internals || stub_shadows_lookup(lookup, f.decls[di]) { names } else { hidden }
+          stub_names_add(into, if fd.is_unsafe { "u:" } else { "f:" }, stub_fn_key(fd))
           di = di + 1
           continue
         }
@@ -7196,13 +7139,8 @@ fn emit_file_stub_with_syms(
       }
       DConst(cd) => {
         if prune_priv && !cd.is_pub && !keep_priv_consts.contains(cd.name) {
-          let dest = if !exports_internals && !stub_shadows_lookup(lookup, f.decls[di]) { diag } else { sb }
-          if cd.is_thread_local {
-            dest.write_string("#thread_local\n")
-          }
-          dest.write_string("let ")
-          dest.write_string(cd.name)
-          dest.write_string(" : Unit = panic()\n")
+          let into = if exports_internals || stub_shadows_lookup(lookup, f.decls[di]) { names } else { hidden }
+          stub_names_add(into, if cd.is_thread_local { "t:" } else { "l:" }, cd.name)
           di = di + 1
           continue
         }
@@ -7694,23 +7632,22 @@ fn stub_pre_mg(
     verify: false,
     in_default: false,
   }
-  let diag = StringBuilder()
+  let names = StringBuilder()
+  let hidden = StringBuilder()
+  for f in pkg.files {
+    for n in f.stub_names { stub_names_add(names, "", n) }
+    for n in f.stub_hidden { stub_names_add(hidden, "", n) }
+  }
   let lookup = match tc_opt { Some(tc) => stub_lookup(tc); None => None }
   fi = 0
   while fi < pkg.files.length() {
     let sf = rx_rewrite_file_aliases(pkg.files[fi], file_stub_renames[fi])
-    body.write_string(emit_file_stub_with_syms(sf, Some(syms), keep_priv_fns, keep_priv_consts, true, loc, diag, lookup, exports_internals=exp_int))
+    body.write_string(emit_file_stub_with_syms(sf, Some(syms), keep_priv_fns, keep_priv_consts, true, loc, hidden, lookup, exports_internals=exp_int, names=names))
     fi = fi + 1
   }
-  let tail = diag.to_string()
-  if tail.length() > 0 {
-    sb.write_string(STUB_DIAG_MARK + tail.length().to_string() + "\n")
-  }
+  if names.length() > 0 { sb.write_string(NAMES_MARK + names.to_string() + "\n") }
+  if hidden.length() > 0 { sb.write_string(HIDDEN_MARK + hidden.to_string() + "\n") }
   sb.write_string(body.to_string())
-  if tail.length() > 0 {
-    sb.write_string(STUB_DIAG_START)
-    sb.write_string(tail)
-  }
   let bare_marks = (if fresh_marks == THREAD_MARK + EVERY_FN + " g\n" { fresh_marks } else { "" }) + nri_line
   StubPreMg::{ pkg: pkg, ng_count: ng_count, early_empty: false, syms: Some(syms),
     keep: Some(keep_priv_consts), before_mg: header.to_string(), after_mg: sb.to_string(), nri_line: bare_marks }
