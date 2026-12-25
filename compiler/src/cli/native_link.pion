@@ -4506,6 +4506,7 @@ struct DrvWsBuilt {
   link_key : String
   link_opts : DrvLinkOpts
   has_local_cstub : Bool
+  simd_rt_lib : String
   cc_ver_cache : Map[String, String]
   file_hash_memo : Map[String, String]
   mut prebuilts : Array[DrvPrebuilt]
@@ -8365,6 +8366,37 @@ fn drv_ar_exec_batched(
 }
 
 ///|
+fn drv_static_members(world : World, stage : String, obj_paths : Array[String], simd_rt : String) -> Result[Array[String], String] {
+  let members : Array[String] = []
+  let emit_m = fn(b : Bytes) -> Result[Unit, String] {
+    let path = stage + "/pion" + members.length().to_string() + ".o"
+    fs_write_bytes(world, path, b)?; members.push(path); Ok(())
+  }
+  let needle = "pion_simd_"; let mut need_simd = false
+  for obj in obj_paths {
+    let b = fs_read_bytes(world, obj)?
+    if !need_simd && simd_rt != "" && (unsafe { c_cli_mem_contains(bytes_data_ptr(b), b.length().to_int64(), drv_cpath(needle)) }) != 0 { need_simd = true }
+    emit_m(b)?
+  }
+  if need_simd {
+    let sb = fs_read_bytes(world, simd_rt)?
+    if !drv_ar_magic(sb) { emit_m(sb)? } else {
+      let sn = sb.length(); let mut pos = 8
+      while pos + 60 <= sn {
+        let (pay, sz, meta) = match drv_ar_member(sb, pos, sn - pos) {
+          None => return Err("invalid SIMD runtime archive: " + simd_rt)
+          Some(m) => m
+        }
+        if !meta && sz > 0 { emit_m(sb.slice(pay, pay + sz))? }
+        pos = pay + sz + (pay + sz) % 2
+      }
+      if pos != sn { return Err("invalid SIMD runtime archive: " + simd_rt) }
+    }
+  }
+  Ok(members)
+}
+
+///|
 /// ar records basenames and replaces members with the same name. Assign
 /// one name per link position, independent of CAS keys and private paths.
 fn drv_emit_static_lib(
@@ -8372,19 +8404,13 @@ fn drv_emit_static_lib(
   qbe_target : String,
   obj_paths : Array[String],
   out_path : String,
+  simd_rt~ : String = "",
 ) -> Result[String, String] {
   drv_ensure_parent_dir(world, out_path)
   let (dir, _) = drv_split_dir_base(world, out_path)
   let stage = drv_make_out_stage(world, dir)?
   let archive = fn() -> Result[String, String] {
-    let members : Array[String] = []
-    for obj in obj_paths {
-      let path = stage + "/pion" + members.length().to_string() + ".o"
-      let bytes = fs_read_bytes(world, obj)?
-      fs_write_bytes(world, path, bytes)?
-      members.push(path)
-    }
-    drv_archive_static_lib(world, qbe_target, members, out_path, false)
+    drv_archive_static_lib(world, qbe_target, drv_static_members(world, stage, obj_paths, simd_rt)?, out_path, false)
   }
   let result = archive()
   drv_staged_result(result, drv_drop_out_stage(world, stage))

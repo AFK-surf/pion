@@ -597,4 +597,115 @@ if command -v nm >/dev/null 2>&1 && nm "$TMP_DIR/fsapp_bin" 2>/dev/null | grep -
 fi
 echo "PASS: read_into traps on fs_mmap_ro Bytes before reading; std/fs program links no pion_simd_find_*"
 
+echo "=== 6. --emit-staticlib: on-demand hardware SIMD embedding (workspace, single-file cold/warm, non-SIMD, scalar fallback) ==="
+SIMD_LIB_SL="$(dirname "$RT_LIB_E2E")/libpionrt_simd.a"
+if [ -s "$SIMD_LIB_SL" ]; then
+  SL_WS="$TMP_DIR/sl_simd_ws"
+  SL_NO_WS="$TMP_DIR/sl_plain_ws"
+  SL_CAS_WS="$TMP_DIR/cas_sl_ws"
+  SL_CAS_SF="$TMP_DIR/cas_sl_sf"
+  SL_CAS_NO="$TMP_DIR/cas_sl_no"
+  SL_CAS_SC="$TMP_DIR/cas_sl_sc"
+  mkdir -p "$SL_WS/src" "$SL_NO_WS/src"
+  printf '[package]\nname = "sl_simd_ws"\nversion = "0.1.0"\n' > "$SL_WS/pion.toml"
+  cat > "$SL_WS/src/lib.pion" <<'EOF'
+pub extern "C" fn sl_ws_find() -> Int {
+  let s = "0123456789abcdef\nxyz"
+  simd_find_byte_str(s, 0, s.length(), 10)
+}
+EOF
+  printf '[package]\nname = "sl_plain_ws"\nversion = "0.1.0"\n' > "$SL_NO_WS/pion.toml"
+  cat > "$SL_NO_WS/src/lib.pion" <<'EOF'
+pub extern "C" fn sl_plain_add(x : Int) -> Int { x + 7 }
+EOF
+  cat > "$TMP_DIR/sl_sf.pion" <<'EOF'
+pub extern "C" fn sl_sf_find() -> Int {
+  let s = "hello world\n!"
+  simd_find_byte_str(s, 0, s.length(), 10)
+}
+EOF
+  cat > "$TMP_DIR/sl_ws_host.c" <<'EOF'
+#include <stdio.h>
+extern int sl_ws_find(void);
+int main(void) { printf("%d\n", sl_ws_find()); return 0; }
+EOF
+  cat > "$TMP_DIR/sl_sf_host.c" <<'EOF'
+#include <stdio.h>
+extern int sl_sf_find(void);
+int main(void) { printf("%d\n", sl_sf_find()); return 0; }
+EOF
+
+  # Path A: workspace --emit-staticlib using simd_find_byte_str, linked ONLY with libpionrt.a
+  PION_CACHE_DIR="$SL_CAS_WS" "$PIONC" build --release --no-main --emit-staticlib "$TMP_DIR/libsl_ws.a" "$SL_WS"
+  ${CC:-cc} -O1 "$TMP_DIR/sl_ws_host.c" "$TMP_DIR/libsl_ws.a" "$RT_LIB_E2E" -lpthread -lm -o "$TMP_DIR/sl_ws_host"
+  [ "$("$TMP_DIR/sl_ws_host")" = "16" ] || { echo "FAIL: Path A workspace staticlib SIMD output mismatch" >&2; exit 1; }
+
+  # Path B: single-file --emit-staticlib using simd_find_byte_str (cold + warm CAS hit)
+  PION_CACHE_DIR="$SL_CAS_SF" "$PIONC" build --release --no-main --emit-staticlib "$TMP_DIR/libsl_sf1.a" "$TMP_DIR/sl_sf.pion"
+  PION_CACHE_DIR="$SL_CAS_SF" "$PIONC" build --release --no-main --emit-staticlib "$TMP_DIR/libsl_sf2.a" "$TMP_DIR/sl_sf.pion"
+  ${CC:-cc} -O1 "$TMP_DIR/sl_sf_host.c" "$TMP_DIR/libsl_sf1.a" "$RT_LIB_E2E" -lpthread -lm -o "$TMP_DIR/sl_sf_host1"
+  ${CC:-cc} -O1 "$TMP_DIR/sl_sf_host.c" "$TMP_DIR/libsl_sf2.a" "$RT_LIB_E2E" -lpthread -lm -o "$TMP_DIR/sl_sf_host2"
+  [ "$("$TMP_DIR/sl_sf_host1")" = "11" ] && [ "$("$TMP_DIR/sl_sf_host2")" = "11" ] || { echo "FAIL: Path B single-file staticlib SIMD output mismatch" >&2; exit 1; }
+
+  # Path C: workspace --emit-staticlib without SIMD must embed zero extra members (+0 B)
+  PION_CACHE_DIR="$SL_CAS_NO" "$PIONC" build --release --no-main --emit-staticlib "$TMP_DIR/libsl_no.a" "$SL_NO_WS"
+
+  # Path D: PION_RT_SIMD_LIB=0 disables SIMD embedding and falls back to scalar
+  PION_RT_SIMD_LIB=0 PION_CACHE_DIR="$SL_CAS_SC" "$PIONC" build --release --no-main --emit-staticlib "$TMP_DIR/libsl_sc.a" "$SL_WS"
+  ${CC:-cc} -O1 "$TMP_DIR/sl_ws_host.c" "$TMP_DIR/libsl_sc.a" "$RT_LIB_E2E" -lpthread -lm -o "$TMP_DIR/sl_sc_host"
+  [ "$("$TMP_DIR/sl_sc_host")" = "16" ] || { echo "FAIL: Path D scalar staticlib output mismatch" >&2; exit 1; }
+
+  python3 -S - "$TMP_DIR/libsl_ws.a" "$TMP_DIR/libsl_sf1.a" "$TMP_DIR/libsl_sf2.a" "$TMP_DIR/libsl_no.a" "$TMP_DIR/libsl_sc.a" <<'PY'
+import shutil, subprocess, sys
+ws_a, sf1_a, sf2_a, no_a, sc_a = sys.argv[1:]
+
+def ar_members(path):
+    data = open(path, "rb").read()
+    assert data[:8] == b"!<arch>\n", path
+    out, pos = [], 8
+    while pos + 60 <= len(data):
+        hdr = data[pos:pos + 60]
+        name = hdr[:16].decode("latin1").strip()
+        sz = int(hdr[48:58].decode("latin1").strip())
+        ext = 0
+        if name.startswith("#1/"):
+            ext = int(name[3:])
+            name = data[pos + 60:pos + 60 + ext].rstrip(b"\0").decode("latin1")
+        if name not in ("/", "//", "/SYM64/", "__.SYMDEF", "__.SYMDEF SORTED", "__.SYMDEF_64", "__.SYMDEF_64 SORTED", "__.SYMDEF/", "__.SYMDEF_64/"):
+            out.append(name)
+        pos += 60 + sz + (sz & 1)
+    return out
+
+assert len(ar_members(ws_a)) > 1, ar_members(ws_a)
+assert len(ar_members(sf1_a)) > 1 and ar_members(sf1_a) == ar_members(sf2_a), (ar_members(sf1_a), ar_members(sf2_a))
+assert ar_members(no_a) == ["pion0.o"] or ar_members(no_a) == ["pion0.o/"], ar_members(no_a)
+assert ar_members(sc_a) == ["pion0.o"] or ar_members(sc_a) == ["pion0.o/"], ar_members(sc_a)
+assert open(sf1_a, "rb").read() == open(sf2_a, "rb").read(), "single-file cold/warm staticlib bytes differ"
+
+if shutil.which("nm"):
+    def sym_sets(path):
+        out = subprocess.check_output(["nm", path], text=True)
+        undef, gdef = set(), set()
+        for ln in out.splitlines():
+            p = ln.strip().split()
+            if len(p) < 2:
+                continue
+            sym = p[-1][1:] if p[-1].startswith("_pion_simd_") else p[-1]
+            if not sym.startswith("pion_simd_"):
+                continue
+            if p[-2] == "U":
+                undef.add(sym)
+            elif p[-2] == "T":
+                gdef.add(sym)
+        return undef, gdef
+    for p in (ws_a, sf1_a, sf2_a):
+        u, gd = sym_sets(p)
+        assert "pion_simd_find_byte_str" in gd, (p, gd)
+        assert not (u - gd), (p, u, gd)
+    assert sym_sets(no_a) == (set(), set()), sym_sets(no_a)
+    assert sym_sets(sc_a) == (set(), set()), sym_sets(sc_a)
+PY
+  echo "PASS: --emit-staticlib embeds hardware SIMD on demand (paths A/B/C/D verified)"
+fi
+
 echo "=== SIMD BYTES E2E ALL PASSED ==="
