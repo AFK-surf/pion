@@ -23,7 +23,7 @@ export PION_RT_LIB="$RT_LIB"
 export PION_CACHE_DIR="$TMP_DIR/cas"
 mkdir -p "$PION_CACHE_DIR"
 
-python3 - "$TMP_DIR" <<'PYEOF'
+python3 -S - "$TMP_DIR" <<'PYEOF'
 import os, random, sys
 random.seed(460)
 out = sys.argv[1]

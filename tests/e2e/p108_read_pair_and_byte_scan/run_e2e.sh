@@ -26,7 +26,7 @@ for MODE in dev release; do
   else
     "$PIONC" build --emit-ssa "$SSA" -o "$EXE" "$SRC"
   fi
-  python3 - "$SSA" "$EXE" "$MODE" <<'PYEOF'
+  python3 -S - "$SSA" "$EXE" "$MODE" <<'PYEOF'
 import re, resource, subprocess, sys
 resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 ssa_path, exe, mode = sys.argv[1], sys.argv[2], sys.argv[3]
@@ -92,7 +92,7 @@ if command -v node >/dev/null 2>&1; then
     else
       "$PIONC" build --target wasm32 -o "$WASM" "$SRC"
     fi
-    python3 - "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$WASM" "$MODE" <<'PYEOF'
+    python3 -S - "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$WASM" "$MODE" <<'PYEOF'
 import subprocess, sys
 rt, wasm, mode = sys.argv[1], sys.argv[2], sys.argv[3]
 ok_cases = {

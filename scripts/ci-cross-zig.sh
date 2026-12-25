@@ -71,7 +71,7 @@ if [ ! -x "$ZIG" ]; then
   GOT="$(sha256sum "$WHEEL" | cut -d' ' -f1)"
   [ "$GOT" = "$SHA" ] || { echo "FAIL: zig wheel sha256 $GOT != $SHA" >&2; exit 1; }
   rm -rf "$DIR.tmp"
-  python3 -I - "$WHEEL" "$DIR.tmp" <<'PYEOF'
+  python3 -SI - "$WHEEL" "$DIR.tmp" <<'PYEOF'
 import re, sys, zipfile
 # Linux and Windows (MinGW) targets only: skip other OSes' libc sources and
 # headers and libc++.
@@ -102,7 +102,7 @@ if [ -n "${PION_CI_ZIG_LIBCACHE:-}" ]; then
   cat > "$CACHE-shim/zig" <<SHIM
 #!/bin/sh
 case "\$1" in
-  cc|c++) exec python3 -I "$ROOT_DIR/scripts/ci-zig-libcache.py" "$ZIG" "$PION_CI_ZIG_LIBCACHE" "\$@" ;;
+  cc|c++) exec python3 -SI "$ROOT_DIR/scripts/ci-zig-libcache.py" "$ZIG" "$PION_CI_ZIG_LIBCACHE" "\$@" ;;
 esac
 exec "$ZIG" "\$@"
 SHIM

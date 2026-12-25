@@ -97,7 +97,7 @@ expect_codes() {
   rc=$?
   set -e
   [ "$rc" -ne 0 ] || { echo "FAIL: neg/$f must not check: $out" >&2; exit 1; }
-  got=$(printf '%s' "$out" | python3 -c '
+  got=$(printf '%s' "$out" | python3 -S -c '
 import collections, json, sys
 c = collections.Counter(d["code"] for d in json.load(sys.stdin)["diagnostics"])
 print(" ".join("%s:%d" % kv for kv in sorted(c.items())))')
@@ -127,7 +127,7 @@ neg_workspace() {
     set +e
     out=$(PION_STRICT_STUB=$st "$PIONC" check --json "$TMP_DIR/negws/app")
     set -e
-    got=$(printf '%s' "$out" | python3 -c '
+    got=$(printf '%s' "$out" | python3 -S -c '
 import collections, json, sys
 c = collections.Counter(d["code"] for d in json.load(sys.stdin)["diagnostics"])
 print(" ".join("%s:%d" % kv for kv in sorted(c.items())))')

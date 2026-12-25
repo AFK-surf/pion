@@ -37,7 +37,7 @@ fn view(st : State) -> Int {
 EOF
 
 SINGLE_JSON="$("$PIONC" query analyze --json "$TMP_DIR/single.pion")"
-printf '%s' "$SINGLE_JSON" | python3 -c '
+printf '%s' "$SINGLE_JSON" | python3 -S -c '
 import json, sys
 d = json.load(sys.stdin)
 assert d["ok"] is True, d
@@ -128,7 +128,7 @@ pub fn run() -> Int { pkg_b::with_default() }
 EOF
 
 WS_JSON="$("$PIONC" query analyze --json "$TMP_DIR/ws")"
-printf '%s' "$WS_JSON" | python3 -c '
+printf '%s' "$WS_JSON" | python3 -S -c '
 import json, sys
 d = json.load(sys.stdin)
 assert d["ok"] is True, d
@@ -172,7 +172,7 @@ if [ "$BAD_RC" -eq 0 ]; then
   echo "FAIL: expected non-zero exit code for query analyze with type error" >&2
   exit 1
 fi
-printf '%s' "$BAD_JSON" | python3 -c '
+printf '%s' "$BAD_JSON" | python3 -S -c '
 import json, sys
 d = json.load(sys.stdin)
 assert d["ok"] is False, d
@@ -289,7 +289,7 @@ if [ "$WS_NO_T_RC" -ne 0 ]; then
   printf '%s\n' "$WS_NO_T" >&2
   exit 1
 fi
-printf '%s' "$WS_NO_T" | python3 -c '
+printf '%s' "$WS_NO_T" | python3 -S -c '
 import json, sys
 d = json.load(sys.stdin)
 assert d["ok"] is True, d
@@ -316,7 +316,7 @@ if [ "$WS_WITH_T_RC" -ne 0 ]; then
   printf '%s\n' "$WS_WITH_T" >&2
   exit 1
 fi
-printf '%s' "$WS_WITH_T" | python3 -c '
+printf '%s' "$WS_WITH_T" | python3 -S -c '
 import json, sys
 d = json.load(sys.stdin)
 assert d["ok"] is True, d
@@ -352,7 +352,7 @@ if [ "$WS_LEAK_RC" -eq 0 ]; then
   echo "FAIL: expected non-zero exit when another package imports a dev-dep" >&2
   exit 1
 fi
-printf '%s' "$WS_LEAK" | python3 -c '
+printf '%s' "$WS_LEAK" | python3 -S -c '
 import json, sys
 d = json.load(sys.stdin)
 assert d["ok"] is False, d
@@ -377,7 +377,7 @@ qa_expect_fail() {
     printf '%s\n' "$out" >&2
     exit 1
   fi
-  printf '%s' "$out" | python3 -c '
+  printf '%s' "$out" | python3 -S -c '
 import json, sys
 d = json.load(sys.stdin)
 assert d["ok"] is False, d
@@ -446,7 +446,7 @@ test "broken test" {
 }
 EOF
 qa_expect_fail "production failure" query analyze --include-tests --json "$TMP_DIR/ws_t"
-printf '%s' "$QA_OUT" | python3 -c '
+printf '%s' "$QA_OUT" | python3 -S -c '
 import json, sys
 d = json.load(sys.stdin)
 files = sorted({x["file"].rsplit("/", 1)[-1] for x in d["diagnostics"]})
@@ -487,19 +487,19 @@ test "flat2 test" {
 }
 EOF
 qa_expect_ok "flat directory without --include-tests" query analyze --json "$TMP_DIR/flat"
-printf '%s' "$QA_OUT" | python3 -c '
+printf '%s' "$QA_OUT" | python3 -S -c '
 import json, sys
 assert json.load(sys.stdin)["tests"] == []
 '
 qa_expect_ok "flat directory --include-tests" query analyze --include-tests --json "$TMP_DIR/flat"
-printf '%s' "$QA_OUT" | python3 -c '
+printf '%s' "$QA_OUT" | python3 -S -c '
 import json, sys
 d = json.load(sys.stdin)
 t = [(t["name"], [c["target"].split("::")[-1] for c in t["calls"]]) for t in d["tests"]]
 assert t == [("flat test", ["ok"])], t
 '
 qa_expect_ok "several directories --include-tests" query analyze --include-tests --json "$TMP_DIR/flat" "$TMP_DIR/flat2"
-printf '%s' "$QA_OUT" | python3 -c '
+printf '%s' "$QA_OUT" | python3 -S -c '
 import json, sys
 d = json.load(sys.stdin)
 assert sorted(t["name"] for t in d["tests"]) == ["flat test", "flat2 test"], d["tests"]
@@ -550,7 +550,7 @@ test "a@canon:b" {
 }
 EOF
 qa_expect_ok "@canon: user strings" query analyze --json "$TMP_DIR/meta.pion"
-printf '%s' "$QA_OUT" | python3 -c '
+printf '%s' "$QA_OUT" | python3 -S -c '
 import json, sys
 d = json.load(sys.stdin)
 ex = {e["name"]: e for e in d["externs"]}
@@ -575,7 +575,7 @@ qa_expect_json_error() {
     printf '%s\n' "$out" >&2
     exit 1
   fi
-  printf '%s' "$out" | python3 -c '
+  printf '%s' "$out" | python3 -S -c '
 import json, sys
 d = json.load(sys.stdin)
 assert d["ok"] is False and d["error"], d

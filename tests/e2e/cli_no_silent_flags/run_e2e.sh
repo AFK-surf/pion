@@ -46,12 +46,12 @@ for k in deps defs callers; do
 done
 refused "--package applies to \`pionc query types\` only, not \`pionc query analyze\`" "$PIONC" query analyze --package p .
 refused '{"ok":false,"error":"--package applies to' "$PIONC" query analyze --json -p p .
-"$PIONC" query analyze --include-tests --json . | python3 -c '
+"$PIONC" query analyze --include-tests --json . | python3 -S -c '
 import json, sys
 d = json.load(sys.stdin)
 assert [(t["name"], t["kind"]) for t in d["tests"]] == [("one", "test")], d["tests"]
 ' || fail "query analyze takes --include-tests"
-"$PIONC" query analyze --json . | python3 -c '
+"$PIONC" query analyze --json . | python3 -S -c '
 import json, sys
 d = json.load(sys.stdin)
 assert d["tests"] == [], d["tests"]
@@ -98,7 +98,7 @@ refused "$mixed" "$PIONC" test --only-pkg sync .
 case "$out" in *"$hint") ;; *) fail "missing selector hint: $out" ;; esac
 message=${out#error: }
 refused "$mixed" "$PIONC" test --json --only-pkg sync .
-printf '%s' "$out" | python3 -c '
+printf '%s' "$out" | python3 -S -c '
 import json, sys
 d = json.load(sys.stdin)
 assert d["ok"] is False and d["error"] == sys.argv[1], d

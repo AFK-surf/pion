@@ -47,7 +47,7 @@ for MODE in dev release; do
   FLAG=""
   [ "$MODE" = "release" ] && FLAG="--release"
   "$PIONC" build $FLAG --emit-ssa "$TMP_DIR/n$MODE.ssa" -o "$TMP_DIR/n$MODE.bin" "$SRC"
-  python3 - "$TMP_DIR/n$MODE.ssa" "$MODE" <<'PY'
+  python3 -S - "$TMP_DIR/n$MODE.ssa" "$MODE" <<'PY'
 import re, sys
 ssa = open(sys.argv[1]).read()
 def body(name):

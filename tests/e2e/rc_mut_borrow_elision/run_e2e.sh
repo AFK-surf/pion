@@ -46,7 +46,7 @@ if [ -f "$ROOT_DIR/out/libpionrt_prof.a" ] || [ -n "${PION_RT_PROF_LIB:-}" ]; th
     for N in 1000 2000; do
       env -u PION_RT_LIB "$PIONC" run --profile=rc --profile-out "$TMP_DIR/prof_${M}_$N.json" "$HOT" -- "$M" "$N" >/dev/null
     done
-    python3 - "$TMP_DIR/prof_${M}_1000.json" "$TMP_DIR/prof_${M}_2000.json" "$M" <<'PY'
+    python3 -S - "$TMP_DIR/prof_${M}_1000.json" "$TMP_DIR/prof_${M}_2000.json" "$M" <<'PY'
 import json, sys
 a = json.load(open(sys.argv[1]))["rc"]
 b = json.load(open(sys.argv[2]))["rc"]
@@ -59,7 +59,7 @@ PY
   # Cross-package: 50 `peek(c.s, ..)` calls drop their pin (the `@pir-v1` facts
   # say `peek` writes no field), the 50 aliasing `swap_in(c.s, c, ..)` keep it.
   env -u PION_RT_LIB "$PIONC" run --profile=rc --profile-out "$TMP_DIR/prof_xpkg.json" "$DIR/xpkg/app" >/dev/null
-  python3 - "$TMP_DIR/prof_xpkg.json" <<'PY'
+  python3 -S - "$TMP_DIR/prof_xpkg.json" <<'PY'
 import json, sys
 rc = json.load(open(sys.argv[1]))["rc"]
 assert rc["inc"] <= 101, f"xpkg: expected at most 101 RC increments (no pin for `peek`), got {rc}"

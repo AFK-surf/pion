@@ -39,7 +39,7 @@ fi
 # 10. poc_flag_split_diff_cmp: 2 Jhlt blocks with distinct csgtl compares
 #     followed by identical zero-arg copy + $trap_flag call (tests that
 #     merge_hlt_tails never splits across live CPU flags between cmp and setg).
-python3 - "$TMP_DIR/stress.ssa" <<'PYEOF'
+python3 -S - "$TMP_DIR/stress.ssa" <<'PYEOF'
 import sys
 
 out = ['dbgfile "p160.pion"']
@@ -541,7 +541,7 @@ done
 echo "p160: all 5 targets -K --obj emit ok"
 
 # 3. Verify amd64_sysv frame compaction and disp8(%rbp) placement on multi_phase_spill
-python3 - "$TMP_DIR/amd64_sysv.s" "$TMP_DIR/amd64_win.s" <<'PYEOF'
+python3 -S - "$TMP_DIR/amd64_sysv.s" "$TMP_DIR/amd64_win.s" <<'PYEOF'
 import re, sys
 
 asm = open(sys.argv[1]).read()

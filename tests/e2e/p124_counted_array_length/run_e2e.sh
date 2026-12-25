@@ -30,13 +30,13 @@ set -eu
 PIONC="${1:?usage: run_e2e.sh <pionc>}"
 ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
 DIR="$ROOT_DIR/tests/e2e/p124_counted_array_length"
-check() { python3 -E "$DIR/check.py" "$@"; }
+check() { python3 -SE "$DIR/check.py" "$@"; }
 TMP_DIR=$(mktemp -d)
 trap 'rm -rf "$TMP_DIR"' EXIT
 export PION_CACHE_DIR="$TMP_DIR/cas"
 mkdir -p "$PION_CACHE_DIR"
 
-python3 -E "$DIR/gen.py" "$TMP_DIR"
+python3 -SE "$DIR/gen.py" "$TMP_DIR"
 N_CASE=0
 while read -r NAME CODE IMM MIN MAX ALL DYN; do
   for MODE in release dev; do

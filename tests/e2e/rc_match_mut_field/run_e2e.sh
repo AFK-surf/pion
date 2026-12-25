@@ -33,7 +33,7 @@ echo "=== E2E: rc_match_mut_field ==="
 
 # Counts `$pion_rc_inc(` / `$pion_rc_dec(` in the SSA bodies of the named functions.
 rc_in_fns() {
-  python3 - "$@" <<'PY'
+  python3 -S - "$@" <<'PY'
 import re, sys
 src = open(sys.argv[1], encoding="utf-8", errors="ignore").read().splitlines()
 want = sys.argv[2:]
@@ -91,7 +91,7 @@ if [ -f "$ROOT_DIR/out/libpionrt_prof.a" ] || [ -n "${PION_RT_PROF_LIB:-}" ]; th
     for N in 1000 2000; do
       env -u PION_RT_LIB "$PIONC" run --profile=rc --profile-out "$TMP_DIR/prof_${M}_$N.json" "$HOT" -- "$M" "$N" >/dev/null
     done
-    python3 - "$TMP_DIR/prof_${M}_1000.json" "$TMP_DIR/prof_${M}_2000.json" "$M" <<'PY'
+    python3 -S - "$TMP_DIR/prof_${M}_1000.json" "$TMP_DIR/prof_${M}_2000.json" "$M" <<'PY'
 import json, sys
 a = json.load(open(sys.argv[1]))["rc"]
 b = json.load(open(sys.argv[2]))["rc"]

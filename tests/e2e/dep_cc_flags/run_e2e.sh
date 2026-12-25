@@ -354,7 +354,7 @@ run_test() {
       cat "$TMP_DIR/$_tag.json" "$TMP_DIR/$_tag.trace" >&2
       fail "pionc test $* ($_tag)"
     }
-  python3 - "$TMP_DIR/$_tag.json" "$_total" <<'PYEOF'
+  python3 -S - "$TMP_DIR/$_tag.json" "$_total" <<'PYEOF'
 import json, sys
 d = json.load(open(sys.argv[1]))
 n = int(sys.argv[2])

@@ -12,7 +12,7 @@ if [ ! -x "$PIONC" ]; then
 fi
 
 now_ms() {
-  python3 -c 'import time; print(int(time.time()*1000))'
+  python3 -S -c 'import time; print(int(time.time()*1000))'
 }
 
 TMP_DIR=$(mktemp -d)

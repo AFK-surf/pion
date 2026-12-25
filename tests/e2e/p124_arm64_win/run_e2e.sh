@@ -190,7 +190,7 @@ echo "=== P124 [1b/3] direct arm64_win PE/COFF (--obj / --obj-batch / SEH / BIGO
 "$QBE" -t arm64_win --obj -o "$TMP_DIR/fix_direct.obj" "$DIR/fixture.il"
 "$QBE" --seh -t arm64_win --obj -o "$TMP_DIR/fixseh_direct.obj" "$DIR/fixture.il"
 $CHK obj "$TMP_DIR/fixseh_direct.obj" "$TMP_DIR/fixseh.s"
-python3 -E - "$DIR" "$TMP_DIR/fix_direct.obj" "$QBE" "$TMP_DIR" <<'PY'
+python3 -SE - "$DIR" "$TMP_DIR/fix_direct.obj" "$QBE" "$TMP_DIR" <<'PY'
 import struct, subprocess, sys
 sys.path.insert(0, sys.argv[1])
 import check_arm64_win as chk
@@ -308,7 +308,7 @@ else
   $MSVC_CC $MSVC_TARGET_FLAG -c -x assembler -o "$TMP_DIR/fixseh.obj" "$TMP_DIR/fixseh.s"
   $CHK obj "$TMP_DIR/fixseh.obj" "$TMP_DIR/fixseh.s"
   # a patched .xdata (first unwind code of the first entry) must be rejected
-  python3 -E - "$TMP_DIR/fixseh.obj" "$TMP_DIR/mut.obj" <<'EOF'
+  python3 -SE - "$TMP_DIR/fixseh.obj" "$TMP_DIR/mut.obj" <<'EOF'
 import struct, sys
 d = bytearray(open(sys.argv[1], "rb").read())
 nsec, opt = struct.unpack_from("<H", d, 2)[0], struct.unpack_from("<H", d, 16)[0]
@@ -411,7 +411,7 @@ EOF
   )
   [ -s "$TMP_DIR/hello.exe" ] || fail "pionc did not write hello.exe"
   $CHK pe "$TMP_DIR/hello.exe" --stack 16777216
-  python3 -E - "$TMP_DIR/libhello.a" <<'EOF'
+  python3 -SE - "$TMP_DIR/libhello.a" <<'EOF'
 import struct, sys
 d = open(sys.argv[1], "rb").read()
 assert d[:8] == b"!<arch>\n", "not an ar archive"

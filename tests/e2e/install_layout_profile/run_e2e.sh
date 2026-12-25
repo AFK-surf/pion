@@ -35,7 +35,7 @@ PIONC="$PIONC" PION_CACHE_DIR="$TMP_DIR/cas-install" sh "$ROOT_DIR/scripts/insta
 [ -s "$TMP_DIR/tc/lib/libpionrt_prof.a" ] || fail "install.sh did not install lib/libpionrt_prof.a"
 
 # Absolute __FILE__ paths would give the same QBE sources a different host fingerprint per checkout.
-python3 - "$TMP_DIR/tc/bin/qbe" "$ROOT_DIR" <<'PY'
+python3 -S - "$TMP_DIR/tc/bin/qbe" "$ROOT_DIR" <<'PY'
 import os, sys
 with open(sys.argv[1], "rb") as f:
     qbe = f.read()
@@ -52,7 +52,7 @@ run_profiled() {  # <label>: init + run --profile=rc of a hello, empty environme
     || fail "$1: pionc init failed"
   (cd "$d/hello" && env -i PATH=/usr/bin:/bin HOME="$d" PION_CACHE_DIR="$d/cas" "$TMP_DIR/tc/bin/pionc" run --profile=rc \
       --profile-out "$d/prof.json" . > "$d/run.log" 2>&1) || { cat "$d/run.log" >&2; fail "$1: pionc run --profile=rc failed"; }
-  python3 -c 'import json, sys; d = json.load(open(sys.argv[1])); sys.exit(0 if d else 1)' "$d/prof.json" \
+  python3 -S -c 'import json, sys; d = json.load(open(sys.argv[1])); sys.exit(0 if d else 1)' "$d/prof.json" \
     || fail "$1: no profile JSON"
 }
 

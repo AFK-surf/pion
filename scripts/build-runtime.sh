@@ -98,7 +98,7 @@ STEP="reading the arguments"
 # with build-prof-rt.sh, before either builder publishes its outputs.
 # Keep in sync with drv_ar_zero_symdef_slack in compiler/src/cli/native_link.pion.
 zero_symdef_padding() {
-  python3 - "$@" <<'PY'
+  python3 -S - "$@" <<'PY'
 import sys
 
 for path in sys.argv[1:]:

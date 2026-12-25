@@ -263,7 +263,7 @@ PYEOF
       IDX_DB="$G_TMP/sqlite_indexer_check.db"
       IDX_JSON=$("$G_TMP/sqlite_indexer" "$ROOT_DIR/compiler/src/core" "$IDX_DB")
       echo "sqlite_indexer -> $(printf '%s' "$IDX_JSON" | cut -c1-160)..."
-      IDX_WANT=$(printf '%s' "$IDX_JSON" | python3 -c 'import json, sys; t = json.load(sys.stdin)["totals"]; print("%d|%d" % (t["files"], t["lines"]))')
+      IDX_WANT=$(printf '%s' "$IDX_JSON" | python3 -S -c 'import json, sys; t = json.load(sys.stdin)["totals"]; print("%d|%d" % (t["files"], t["lines"]))')
       if command -v sqlite3 >/dev/null 2>&1; then
         IDX_GOT=$(sqlite3 "$IDX_DB" "SELECT COUNT(*), SUM(lines) FROM files;")
         if [ "$IDX_GOT" != "$IDX_WANT" ]; then
@@ -412,7 +412,7 @@ PYEOF
 fi
 
 . "$ROOT_DIR/scripts/bg-lib.sh"
-T_GATE_START=$(python3 -c 'import time; print(int(time.time()))')
+T_GATE_START=$(python3 -S -c 'import time; print(int(time.time()))')
 MODE="full"
 E2E_SHARD=""
 while [ $# -gt 0 ]; do
@@ -512,8 +512,8 @@ echo "pionc2 fmt keeps UTF-8 text byte-for-byte: OK"
 # this platform (a hello build is ~1 s warm).
 HELLO_TMP=$(mktemp -d)
 "$PIONC2" build --release -o "$HELLO_TMP/hello" "$ROOT_DIR/benchmarks/pion/hello.pion"
-python3 "$ROOT_DIR/scripts/test-repro.py" "$PIONC2"
-python3 "$ROOT_DIR/scripts/test-provenance.py" "$PIONC2"
+python3 -S "$ROOT_DIR/scripts/test-repro.py" "$PIONC2"
+python3 -S "$ROOT_DIR/scripts/test-provenance.py" "$PIONC2"
 sh "$ROOT_DIR/scripts/check-example-size.sh" hello "$HELLO_TMP/hello"
 rm -rf "$HELLO_TMP"
 
@@ -559,7 +559,7 @@ fi
 
 if [ "$MODE" = "bootstrap" ]; then
   echo "=== VERIFY-ALL BOOTSTRAP GATES PASSED ==="
-  GATE_ELAPSED_S=$(( $(python3 -c 'import time; print(int(time.time()))') - T_GATE_START ))
+  GATE_ELAPSED_S=$(( $(python3 -S -c 'import time; print(int(time.time()))') - T_GATE_START ))
   echo "verify-all.sh --bootstrap-only duration: ${GATE_ELAPSED_S}s"
   if [ "$GATE_ELAPSED_S" -gt 60 ]; then
     if [ "${GITHUB_ACTIONS:-}" = "true" ]; then
@@ -1103,7 +1103,7 @@ if [ "$MODE" != "e2e-offloaded" ] && { [ -z "$E2E_SHARD" ] || [ "${E2E_SHARD%%/*
 fi
 
 echo "=== ALL 6 VERIFY-ALL GATES PASSED ==="
-GATE_ELAPSED_S=$(( $(python3 -c 'import time; print(int(time.time()))') - T_GATE_START ))
+GATE_ELAPSED_S=$(( $(python3 -S -c 'import time; print(int(time.time()))') - T_GATE_START ))
 echo "verify-all.sh total duration: ${GATE_ELAPSED_S}s"
 if [ "$GATE_ELAPSED_S" -gt 60 ]; then
   if [ "${GITHUB_ACTIONS:-}" = "true" ]; then

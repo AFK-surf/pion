@@ -102,7 +102,7 @@ for t in arm64 arm64_apple arm64_win; do
     || { fn_lines "$TMP_DIR/rs_$t.s" mbst >&2; fail "$t: mbst must keep both moves into x0 (a store between)"; }
   # C. the stubs
   if [ "$t" = arm64_win ]; then
-    python3 -B -E "$HERE/check_coff.py" "$QBE" "$t" "$HERE/rs.ssa" "$TMP_DIR"
+    python3 -SB -E "$HERE/check_coff.py" "$QBE" "$t" "$HERE/rs.ssa" "$TMP_DIR"
     [ "$(count "$TMP_DIR/far_$t.s" rcfar "$stub")" -eq 2 ] || fail "$t: rcfar must call two stubs"
     continue
   fi

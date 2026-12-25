@@ -14,7 +14,7 @@ fi
 # Timings are informational: GNU date prints milliseconds without starting
 # Python; elsewhere (BSD date) fall back to Python.
 case "$(date +%s%3N 2>/dev/null)" in
-  ""|*[!0-9]*) now_ms() { python3 -c 'import time; print(int(time.time()*1000))'; } ;;
+  ""|*[!0-9]*) now_ms() { python3 -S -c 'import time; print(int(time.time()*1000))'; } ;;
   *) now_ms() { date +%s%3N; } ;;
 esac
 
@@ -5961,7 +5961,7 @@ fn main(w : World) -> Unit {
   io_println(w, DATA[0].to_int().to_string())
 }
 EOF
-  payload() { python3 -c 'import sys; open("payload.bin", "wb").write(sys.argv[1].encode() * 4096)' "$1"; }
+  payload() { python3 -S -c 'import sys; open("payload.bin", "wb").write(sys.argv[1].encode() * 4096)' "$1"; }
   single_build() {
     expected=$1
     calls=$2
@@ -5977,7 +5977,7 @@ EOF
   export PION_CACHE_DIR="$PWD/single-cas"
   single_build MISS 1 -o a.wasm
   single_build HIT 1 -o nested/b.wasm --diag-compile=hot.json
-  python3 - <<'CHECK'
+  python3 -S - <<'CHECK'
 import json
 report = json.load(open("hot.json"))
 assert report["cas"]["hit"] == 1 and report["cas"]["miss"] == 0, report
@@ -5995,7 +5995,7 @@ CHECK
   single_build HIT 1 -o comment.wasm
   "$PIONC" provenance --json -- "$PWD/a.wasm" >old.json
   "$PIONC" provenance --json -- "$PWD/comment.wasm" >new.json
-  python3 - <<'CHECK'
+  python3 -S - <<'CHECK'
 import hashlib, json
 old, new = (json.load(open(f)) for f in ("old.json", "new.json"))
 assert old["packages"] != new["packages"]
@@ -6008,7 +6008,7 @@ CHECK
   cmp a.wasm implicit-cas/prov/prov_*.wasm
   payload B
   single_build MISS 3 -o changed.wasm
-  python3 - <<'PY'
+  python3 -S - <<'PY'
 from pathlib import Path
 assert b"A" * 4096 in Path("a.wasm").read_bytes()
 assert b"B" * 4096 in Path("changed.wasm").read_bytes()
@@ -6990,7 +6990,7 @@ done
 echo "  wasm_size_opts (extern C runtime helper name clash raw+opt: 12/2/6): OK"
 
 # Long strings (> 256 B) stay unpacked so crossing 7 -> 8 strings never inflates initial memory pages.
-python3 - "$WSZ_DIR" <<'PY'
+python3 -S - "$WSZ_DIR" <<'PY'
 import os, sys
 root = sys.argv[1]
 for n in (7, 8):
@@ -7907,7 +7907,7 @@ EOF
 # Pre-warm CAS with a normal (non-profiled) build first to verify CAS-hit .syms backfill.
 PION_NO_WASM_OPT=1 PION_CACHE_DIR="$WSZ_CAS/w3b_mp_prof" "$PIONC" build --release --target wasm32 -o "$WSZ_DIR/w3b_mp_prof.wasm" "$WSZ_DIR/w3b_mp_prof/app"
 W3B_MP_PROF_JSON="$(PION_NO_WASM_OPT=1 PION_CACHE_DIR="$WSZ_CAS/w3b_mp_prof" "$PIONC" run --release --target wasm32 --profile=alloc,rc --sample-rate 1 --json "$WSZ_DIR/w3b_mp_prof/app")"
-python3 - "$W3B_PROF_JSON" "$W3B_MP_PROF_JSON" <<'PY'
+python3 -S - "$W3B_PROF_JSON" "$W3B_MP_PROF_JSON" <<'PY'
 import json, sys
 rep = json.loads(sys.argv[1])
 funcs = rep.get("top_functions", [])
@@ -8025,7 +8025,7 @@ import { pathToFileURL } from "node:url";
 # and verify the profile keeps `user` (app C export) and the `.wasm.syms` sidecar keeps
 # `runtime_mem` for the disambiguated `__u0_1` helper (the monomorphized callers never run it).
 PION_NO_WASM_OPT=1 PION_CACHE_DIR="$WSZ_CAS/w3b_mp_prof" "$PIONC" build --release --target wasm32 --emit-ssa "$WSZ_DIR/w3b_mp_dep.ssa" -o "$WSZ_DIR/w3b_mp_dep.wasm" "$WSZ_DIR/w3b_mp_prof/app"
-W3B_DEP_SYM="$(python3 - "$WSZ_DIR/w3b_mp_dep.ssa" <<'PY'
+W3B_DEP_SYM="$(python3 -S - "$WSZ_DIR/w3b_mp_dep.ssa" <<'PY'
 import re, sys
 m = re.search(r"^function l \$([A-Za-z0-9_]*w3b_lib[A-Za-z0-9_]*w_box2)\(", open(sys.argv[1]).read(), re.M)
 print(m.group(1) if m else "")
@@ -8054,7 +8054,7 @@ pub fn main(world : World) -> Int {
 EOF
 W3B_MP_CLASH_JSON="$(PION_NO_WASM_OPT=1 PION_CACHE_DIR="$WSZ_CAS/w3b_mp_prof" "$PIONC" run --release --target wasm32 --profile=alloc,rc --sample-rate 1 --json "$WSZ_DIR/w3b_mp_prof/app")"
 PION_NO_WASM_OPT=1 PION_CACHE_DIR="$WSZ_CAS/w3b_mp_prof" "$PIONC" build --release --target wasm32 --profile=alloc,rc --emit-ssa "$WSZ_DIR/w3b_mp_clash.ssa" -o "$WSZ_DIR/w3b_mp_clash.wasm" "$WSZ_DIR/w3b_mp_prof/app"
-python3 - "$W3B_MP_CLASH_JSON" "$W3B_DEP_SYM" "$WSZ_DIR/w3b_mp_clash.wasm.syms" <<'PY'
+python3 -S - "$W3B_MP_CLASH_JSON" "$W3B_DEP_SYM" "$WSZ_DIR/w3b_mp_clash.wasm.syms" <<'PY'
 import json, sys
 rep = json.loads(sys.argv[1])
 dep_sym = sys.argv[2]
@@ -8086,7 +8086,7 @@ printf '\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n' > "$WSZ_DIR/w3b_line16/a.pion"
 cat "$WSZ_DIR/w3b_line1/a.pion" >> "$WSZ_DIR/w3b_line16/a.pion"
 W3B_L1_JSON="$(PION_NO_WASM_OPT=1 PION_CACHE_DIR="$WSZ_CAS/w3b_iso" "$PIONC" run --target wasm32 --profile=alloc,rc --sample-rate 1 --json "$WSZ_DIR/w3b_line1/a.pion")"
 W3B_L16_JSON="$(PION_NO_WASM_OPT=1 PION_CACHE_DIR="$WSZ_CAS/w3b_iso" "$PIONC" run --target wasm32 --profile=alloc,rc --sample-rate 1 --json "$WSZ_DIR/w3b_line16/a.pion")"
-python3 - "$W3B_L1_JSON" "$W3B_L16_JSON" "$WSZ_CAS/w3b_iso/bin" <<'PY'
+python3 -S - "$W3B_L1_JSON" "$W3B_L16_JSON" "$WSZ_CAS/w3b_iso/bin" <<'PY'
 import glob, json, os, sys
 r1 = json.loads(sys.argv[1])
 r16 = json.loads(sys.argv[2])
@@ -8107,7 +8107,7 @@ cp -R "$WSZ_DIR/w3b_mp_prof" "$WSZ_DIR/w3b_wsb"
 W3B_WSA_JSON="$(PION_NO_WASM_OPT=1 PION_CACHE_DIR="$WSZ_CAS/w3b_xwt" "$PIONC" run --release --target wasm32 --profile=alloc,rc --sample-rate 1 --json "$WSZ_DIR/w3b_wsa/app")"
 W3B_WSB_JSON="$(PION_NO_WASM_OPT=1 PION_CACHE_DIR="$WSZ_CAS/w3b_xwt" "$PIONC" run --release --target wasm32 --profile=alloc,rc --sample-rate 1 --json "$WSZ_DIR/w3b_wsb/app")"
 PION_NO_WASM_OPT=1 PION_CACHE_DIR="$WSZ_CAS/w3b_xwt" "$PIONC" build --release --target wasm32 --profile=alloc,rc --emit-ssa "$WSZ_DIR/w3b_wsb_relink.ssa" -o "$WSZ_DIR/w3b_wsb_relink.wasm" "$WSZ_DIR/w3b_wsb/app"
-python3 - "$W3B_WSA_JSON" "$W3B_WSB_JSON" "$WSZ_DIR/w3b_wsb_relink.wasm.syms" <<'PY'
+python3 -S - "$W3B_WSA_JSON" "$W3B_WSB_JSON" "$WSZ_DIR/w3b_wsb_relink.wasm.syms" <<'PY'
 import json, sys
 ra = json.loads(sys.argv[1])
 rb = json.loads(sys.argv[2])
@@ -9369,7 +9369,7 @@ import { pathToFileURL } from "node:url";
 echo "=== Parallel Wasm32 emit (--jobs 1 vs --jobs 4 byte-for-byte parity) ==="
 PAR_DIR="$TMP_DIR/par_wasm_emit"
 mkdir -p "$PAR_DIR/cas1" "$PAR_DIR/cas4"
-python3 - "$PAR_DIR/par_app.pion" <<'PY'
+python3 -S - "$PAR_DIR/par_app.pion" <<'PY'
 import sys
 out = []
 # 40 identical helpers (dedup) + 40 distinct helpers + 12 nested-loop functions (outlining)

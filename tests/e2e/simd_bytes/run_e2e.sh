@@ -219,7 +219,7 @@ bench "cmp_all" {
 EOF
 if command -v python3 >/dev/null 2>&1; then
   env -u PION_RT_LIB -u PION_RT_SIMD_LIB "$PIONC" bench --release --iters 1 --samples 1 --profile=alloc,rc --json "$TMP_DIR/sb_rc.pion" > "$TMP_DIR/sb_rc.json"
-  python3 -I - "$TMP_DIR/sb_rc.json" <<'PY'
+  python3 -SI - "$TMP_DIR/sb_rc.json" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1], encoding="utf-8"))
 got = (d["managed"]["alloc_count"], d["rc"]["inc"], d["rc"]["dec"])

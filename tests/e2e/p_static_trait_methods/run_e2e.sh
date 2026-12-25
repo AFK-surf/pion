@@ -99,7 +99,7 @@ expect_not_send() {
   rc=$?
   set -e
   [ "$rc" -ne 0 ] || { echo "FAIL: $1 must not check: $out" >&2; exit 1; }
-  n=$(printf '%s' "$out" | python3 -c 'import json, sys; print(sum(1 for d in json.load(sys.stdin)["diagnostics"] if d["code"] == "E_NOT_SEND"))')
+  n=$(printf '%s' "$out" | python3 -S -c 'import json, sys; print(sum(1 for d in json.load(sys.stdin)["diagnostics"] if d["code"] == "E_NOT_SEND"))')
   [ "$n" = "$2" ] || { echo "FAIL: $1: expected $2 E_NOT_SEND, got $n: $out" >&2; exit 1; }
 }
 expect_not_send "$TMP_DIR/mgws/app" 1
@@ -127,7 +127,7 @@ for f in dot rename; do
   [ "$rc" -ne 0 ] || { echo "FAIL: fix/$f.pion must not check: $out" >&2; exit 1; }
   cmp -s "$HERE/fix/$f.pion" "$TMP_DIR/fix/$f.pion" || { echo "FAIL: check --fix changed fix/$f.pion" >&2; exit 1; }
 done
-n=$("$PIONC" check --json "$TMP_DIR/fix/dot.pion" | python3 -c 'import json, sys
+n=$("$PIONC" check --json "$TMP_DIR/fix/dot.pion" | python3 -S -c 'import json, sys
 ds = json.load(sys.stdin)["diagnostics"]
 print(sum(1 for d in ds if "call it by path" in d["fixit"] and "Int::mk(" in d["fixit"] and not d.get("edits")))')
 [ "$n" = "3" ] || { echo "FAIL: fix/dot.pion: expected 3 path-call fix-its without edits, got $n" >&2; exit 1; }

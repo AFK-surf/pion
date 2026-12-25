@@ -36,7 +36,7 @@ QBE="${PION_QBE:-$ROOT_DIR/out/qbe}"
 CC_BIN="${CC:-cc}"
 # check ARGS...: the structure checker (a function, so that paths with spaces
 # stay one argument).
-check() { python3 -E "$DIR/check.py" "$@"; }
+check() { python3 -SE "$DIR/check.py" "$@"; }
 TMP_DIR=$(mktemp -d)
 trap 'rm -rf "$TMP_DIR"' EXIT
 export PION_CACHE_DIR="$TMP_DIR/cas"
@@ -52,7 +52,7 @@ if [ ! -x "$QBE" ]; then
   exit 1
 fi
 
-python3 -E "$DIR/gen.py" "$TMP_DIR"
+python3 -SE "$DIR/gen.py" "$TMP_DIR"
 EDGES="$TMP_DIR/edges.pion"
 
 # 1. Execution against the reference (dev & release).

@@ -302,7 +302,7 @@ pub fn main(world : World) -> Unit {
 }
 EOF
 "$PIONC" extract-lean --json --out "$TMP_DIR/a1_lean_out" "$TMP_DIR/a1_lean/app" | grep -q '"ok":true'
-python3 -c '
+python3 -S -c '
 import glob, sys
 files = glob.glob(sys.argv[1] + "/**/*.lean", recursive=True)
 assert files, "no lean files generated"
@@ -504,7 +504,7 @@ EOF
 "$PIONC" build -o "$TMP_DIR/a2_lean_bin" "$TMP_DIR/a2_lean"
 [ "$("$TMP_DIR/a2_lean_bin")" = "a2lean=7:1:0" ]
 "$PIONC" extract-lean --json --out "$TMP_DIR/a2_lean_out" "$TMP_DIR/a2_lean" | grep -q '"ok":true'
-python3 -c '
+python3 -S -c '
 import glob, re, sys
 files = glob.glob(sys.argv[1] + "/**/*.lean", recursive=True)
 assert files, "no lean files generated"
@@ -603,7 +603,7 @@ check_single_json() {
   LABEL="$1"
   OUT="$2"
   EXPECT_OK="$3"
-  python3 -c '
+  python3 -S -c '
 import json, sys
 raw = sys.argv[1]
 expect_ok = sys.argv[2] == "true"

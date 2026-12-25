@@ -73,7 +73,7 @@ start_x64_package_tests() {
 }
 
 now_ms() {
-  python3 -c 'import time; print(int(time.time()*1000))'
+  python3 -S -c 'import time; print(int(time.time()*1000))'
 }
 T_GATE_START="$(now_ms)"
 
@@ -140,7 +140,7 @@ verify_bg_win_job() {
   rm -f "$_job_pid_file"
   _job_rc=0
   (
-    bg_start "$_job_log" python3 -c '
+    bg_start "$_job_log" python3 -S -c '
 import os, subprocess, sys
 child = subprocess.Popen(
     [sys.executable, "-c", "import os, sys, time; print(os.getpid(), flush=True); time.sleep(30)"],
@@ -165,7 +165,7 @@ os._exit(1)
     cat "$_job_log" >&2 || true
     exit 1
   fi
-  python3 - "$_job_pid_file" "$ROOT_DIR/scripts/bg-lib.sh" <<'PYEOF'
+  python3 -S - "$_job_pid_file" "$ROOT_DIR/scripts/bg-lib.sh" <<'PYEOF'
 import ast, ctypes, ctypes.wintypes as w, re, subprocess, sys
 
 # 1. Reparented native child must be dead after bg_finish.
@@ -347,7 +347,7 @@ bg_task test_rt "test_rt (runtime unit + MT + TCP loopback)" sh -euc '
     echo "FAIL: tcp_loopback_mt did not run the real 127.0.0.1 TCP loopback on Windows" >&2
     exit 1
   }
-  python3 "$RT_DIR/../scripts/test-image-id.py" "$TMP_DIR/test_rt_win.exe"
+  python3 -S "$RT_DIR/../scripts/test-image-id.py" "$TMP_DIR/test_rt_win.exe"
   "$TMP_DIR/test_rt_win.exe" --slab-subpage
   "$TMP_DIR/test_rt_win.exe" --immortal-ascii-mt
   "$TMP_DIR/test_rt_reap_win.exe" --scope-reap
@@ -497,8 +497,8 @@ bg_task fp_asm "Stage ${FP_A} == Stage ${FP_B} assembly" sh -euc '
 
 # Both Stage 4 checks run in isolated temporary directories with private caches,
 # so overlap them with private staging, fp_asm and [4.5/5] (joined before exit).
-bg_task s4_repro "Stage 4 reproducibility" python3 "$ROOT_DIR/scripts/test-repro.py" "$TMP_DIR/pionc_win_s4.exe"
-bg_task s4_prov "Stage 4 provenance" env CC="$CC" python3 "$ROOT_DIR/scripts/test-provenance.py" "$TMP_DIR/pionc_win_s4.exe"
+bg_task s4_repro "Stage 4 reproducibility" python3 -S "$ROOT_DIR/scripts/test-repro.py" "$TMP_DIR/pionc_win_s4.exe"
+bg_task s4_prov "Stage 4 provenance" env CC="$CC" python3 -S "$ROOT_DIR/scripts/test-provenance.py" "$TMP_DIR/pionc_win_s4.exe"
 
 echo "=== [4.5/5] Windows Multi-Unit Parallel direct_obj build --release (no --emit-ssa) ==="
 # Exercises the parallel `direct_obj && jobs > 1` `ssa_tmp/.pion_ws.*` write + concurrent
@@ -506,7 +506,7 @@ echo "=== [4.5/5] Windows Multi-Unit Parallel direct_obj build --release (no --e
 # inheritable handles into sibling `CreateProcessA` children).
 WIN_PAR_DIR="$TMP_DIR/win_par_units"
 mkdir -p "$WIN_PAR_DIR/src"
-WIN_PAR_EXPECTED="$(python3 - "$WIN_PAR_DIR/src" <<'PY'
+WIN_PAR_EXPECTED="$(python3 -S - "$WIN_PAR_DIR/src" <<'PY'
 import os, sys
 src_dir = sys.argv[1]
 tot = 0
@@ -598,7 +598,7 @@ echo "=== [5/5] Native Windows x86_64 pionc: core / std / e2e / V1 Benchmark Che
 # prematurely killing a slow 171-179s passing run).
 if [ "${GITHUB_ACTIONS:-}" = "true" ] && [ -n "${JOB_START_EPOCH:-}" ] && command -v python3 >/dev/null 2>&1; then
   _WD_TMP="$(cygpath -w "$TMP_DIR" 2>/dev/null || printf '%s' "$TMP_DIR")"
-  python3 "$ROOT_DIR/scripts/bg-tasks-watchdog.py" "$JOB_START_EPOCH" "$_WD_TMP" "${PION_WIN_DEADLINE_SECS:-170}" \
+  python3 -S "$ROOT_DIR/scripts/bg-tasks-watchdog.py" "$JOB_START_EPOCH" "$_WD_TMP" "${PION_WIN_DEADLINE_SECS:-170}" \
     win_msvc_cstub_1.trace &
   DEADLINE_PID="$!"
 fi
@@ -631,7 +631,7 @@ bg_task setup_pion_tc "scripts/test-setup-pion-ci.sh (toolchain-windows)" \
   env PION_SETUP_TEST_ONLY=toolchain-windows PION_SETUP_TEST_DEADLINE_S=60 sh "$ROOT_DIR/scripts/test-setup-pion-ci.sh"
 # The cold MSVC build on its own CAS (LLVM clang/clang++ + the VS environment; its
 # CAS keys hold clang's identity and the MSVC environment, nothing the install adds).
-bg_task msvc_cstub "WIN_CSTUB_PAR MSVC" python3 "$ROOT_DIR/scripts/test-windows-msvc-cstub.py" \
+bg_task msvc_cstub "WIN_CSTUB_PAR MSVC" python3 -S "$ROOT_DIR/scripts/test-windows-msvc-cstub.py" \
   "$TMP_DIR" "$ROOT_DIR" "$PIONC" "$PION_QBE"
 # The pionc CLI checks: five took 42 s in series. Balanced as docs + wasm-size (pure
 # pionc, Wave 0) against diag compile + the two cache tests (Wave 2), each lane with
@@ -643,7 +643,7 @@ cli_checks() {
     PION_CACHE_DIR="$TMP_DIR/cas_$lane" sh -eu -c '
       for check do
         t0=$(date +%s)
-        python3 "$ROOT_DIR/tests/e2e/$check" "$PIONC_W"
+        python3 -S "$ROOT_DIR/tests/e2e/$check" "$PIONC_W"
         echo "[SUB_TIME] $check: $(( $(date +%s) - t0 ))s"
       done
     ' cli "$@"
@@ -841,8 +841,8 @@ if command -v cygpath >/dev/null 2>&1; then
   JUNC_REAL_WIN="$(cygpath -w "$JUNC_REAL")"
   JUNC_LINK_WIN="$(cygpath -w "$JUNC_LINK")"
 else
-  JUNC_REAL_WIN="$(python3 -c 'import os, sys; print(os.path.abspath(sys.argv[1]))' "$JUNC_REAL")"
-  JUNC_LINK_WIN="$(python3 -c 'import os, sys; print(os.path.abspath(sys.argv[1]))' "$JUNC_LINK")"
+  JUNC_REAL_WIN="$(python3 -S -c 'import os, sys; print(os.path.abspath(sys.argv[1]))' "$JUNC_REAL")"
+  JUNC_LINK_WIN="$(python3 -S -c 'import os, sys; print(os.path.abspath(sys.argv[1]))' "$JUNC_LINK")"
 fi
 MSYS_NO_PATHCONV=1 cmd /c mklink /J "$JUNC_LINK_WIN" "$JUNC_REAL_WIN" >/dev/null
 JUNC_ERR="$TMP_DIR/junc_err.txt"
@@ -954,7 +954,7 @@ bg_task bench "V1 benchmark checksums" env PIONC="$PIONC" ROOT_DIR="$ROOT_DIR" s
   ms() {
     _t="$(date +%s%N 2>/dev/null || true)"
     case "$_t" in
-      "" | *[!0-9]*) python3 -c "import time; print(int(time.time()*1000))" ;;
+      "" | *[!0-9]*) python3 -S -c "import time; print(int(time.time()*1000))" ;;
       *) echo $((_t / 1000000)) ;;
     esac
   }
@@ -1044,7 +1044,7 @@ fi
 # Verify Windows classifies cached git dependencies as external (`source: "git"`, not `"path"`)
 # and `pionc test --no-run --deps` skips the external git dependency.
 env -u MSYS PATH="$WIN_GIT_PATH" PION_CACHE_DIR="$WIN_GIT_CAS" "$PIONC" fetch --json "$WIN_GIT_APP" >"$TMP_DIR/win_git_fetch.json"
-python3 - "$TMP_DIR/win_git_fetch.json" <<'PY'
+python3 -S - "$TMP_DIR/win_git_fetch.json" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1]))
 assert d.get("ok") is True, d
@@ -1057,7 +1057,7 @@ EOF
 printf 'test "win_gapp_src" { debug_assert(true, "ok") }\n' > "$WIN_GIT_APP/src/in_src_test.pion"
 env -u MSYS PATH="$WIN_GIT_PATH" PION_CACHE_DIR="$WIN_GIT_CAS" "$PIONC" test --no-run --deps --json "$WIN_GIT_APP" >"$TMP_DIR/win_git_norun.json"
 env -u MSYS PATH="$WIN_GIT_PATH" PION_CACHE_DIR="$WIN_GIT_CAS" "$PIONC" test --no-run --deps --json "$(cygpath -w "$WIN_GIT_APP")" >"$TMP_DIR/win_git_norun_w.json"
-python3 - "$TMP_DIR/win_git_norun.json" "$TMP_DIR/win_git_norun_w.json" <<'PY'
+python3 -S - "$TMP_DIR/win_git_norun.json" "$TMP_DIR/win_git_norun_w.json" <<'PY'
 import json, sys
 for path in sys.argv[1:]:
     d = json.load(open(path))
@@ -1069,7 +1069,7 @@ for path in sys.argv[1:]:
     assert sorted(zip(b["tests"], b["files"])) == [("win_gapp_ok", "win_gapp_test.pion"), ("win_gapp_src", "src/in_src_test.pion")], d
 PY
 rm -f "$WIN_GIT_APP/win_gapp_test.pion" "$WIN_GIT_APP/src/in_src_test.pion"
-python3 - "$(cygpath -w "$WIN_CO_FILE")" <<'PY'
+python3 -S - "$(cygpath -w "$WIN_CO_FILE")" <<'PY'
 import ctypes, sys
 p = sys.argv[1]
 attrs = ctypes.windll.kernel32.GetFileAttributesW(p)
@@ -1090,7 +1090,7 @@ if [ ! -f "$WIN_CO_FILE2" ] || [ -e "$WIN_GIT_CAS2/git/checkouts/$WIN_GIT_REV/.g
   echo "FAIL: expected clean read-only checkout in second CAS $WIN_CO_FILE2" >&2
   exit 1
 fi
-python3 - "$(cygpath -w "$WIN_CO_FILE2")" <<'PY'
+python3 -S - "$(cygpath -w "$WIN_CO_FILE2")" <<'PY'
 import ctypes, sys
 p = sys.argv[1]
 attrs = ctypes.windll.kernel32.GetFileAttributesW(p)
@@ -1141,7 +1141,7 @@ printf '[package]\nname = "auth_app"\nversion = "0.1.0"\n\n[dependencies]\nauth_
 printf 'pub fn one() -> Int { 1 }\n' > "$WIN_AUTH_DIR/src/lib.pion"
 printf '[package]\nname = "auth_ext"\nversion = "0.1.0"\n' > "$WIN_AUTH_DIR/$WIN_AUTH_EXT/pion.toml"
 cp "$WIN_GIT_REPO/src/lib.pion" "$WIN_AUTH_DIR/$WIN_AUTH_EXT/src/lib.pion"
-env -u MSYS PATH="$WIN_GIT_PATH" PION_CACHE_DIR="$WIN_GIT_CAS" python3 - "$(cygpath -w "$PIONC")" "$(cygpath -aw "$WIN_NAT_WS")" "$(cygpath -aw "$WIN_DRV_WS")" "$(cygpath -aw "$WIN_AUTH_DIR")" "$WIN_AUTH_EXT" <<'PY'
+env -u MSYS PATH="$WIN_GIT_PATH" PION_CACHE_DIR="$WIN_GIT_CAS" python3 -S - "$(cygpath -w "$PIONC")" "$(cygpath -aw "$WIN_NAT_WS")" "$(cygpath -aw "$WIN_DRV_WS")" "$(cygpath -aw "$WIN_AUTH_DIR")" "$WIN_AUTH_EXT" <<'PY'
 import os, re, subprocess, sys
 pionc, ws, drv_ws, auth, ext = sys.argv[1:]
 drive = next(d + ":" for d in "ZYXWVUTSRQP" if not os.path.exists(d + ":\\"))
@@ -1226,7 +1226,7 @@ bg_task_join_all
 if [ -n "$CPU_SAMPLER_PID" ]; then
   kill "$CPU_SAMPLER_PID" 2>/dev/null || true
   wait "$CPU_SAMPLER_PID" 2>/dev/null || true
-  python3 - "$TMP_DIR/cpu_sample.csv" "$CPU_SAMPLE_T0" <<'PYEOF' || true
+  python3 -S - "$TMP_DIR/cpu_sample.csv" "$CPU_SAMPLE_T0" <<'PYEOF' || true
 import csv, sys
 rows = [r for r in csv.reader(open(sys.argv[1], errors="replace")) if r]
 head, data = rows[0], rows[1:]

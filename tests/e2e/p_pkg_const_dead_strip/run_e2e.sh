@@ -264,7 +264,7 @@ done
 # Initialization order across an import graph stays the global Kahn order
 # (state <- aa <- xx, state <- bb <- yy; unused declared, never imported).
 K="$TMP_DIR/kahn"
-python3 - "$K" << 'PY'
+python3 -S - "$K" << 'PY'
 import sys
 from pathlib import Path
 root = Path(sys.argv[1])
@@ -298,7 +298,7 @@ S="$TMP_DIR/size"
 mkdir -p "$S/big/src" "$S/plain/src" "$S/table/src"
 cp -R "$W/unused" "$S/unused"
 printf '[package]\nname = "big"\nversion = "0.1.0"\n' > "$S/big/pion.toml"
-python3 - "$S/big/src/big.pion" << 'PY'
+python3 -S - "$S/big/src/big.pion" << 'PY'
 import sys
 imm = ", ".join(str((i * 2654435761) % 100000 - 50000) for i in range(4096))
 fx = ", ".join("%dUL" % ((i * 0x9E3779B97F4A7C15) & 0xFFFFFFFFFFFFFFFF) for i in range(4096))
@@ -339,7 +339,7 @@ fn main(w : World) -> Int {
   0
 }
 PION
-EXP_SUM=$(python3 - << 'PY'
+EXP_SUM=$(python3 -S - << 'PY'
 imm = [(i * 2654435761) % 100000 - 50000 for i in range(4096)]
 fx = [(i * 0x9E3779B97F4A7C15) & 0xFFFFFFFFFFFFFFFF for i in range(4096)]
 print(sum(imm[i % 4096] + fx[i % 4096] % 1000 for i in range(10000)))

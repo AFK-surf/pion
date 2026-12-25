@@ -223,7 +223,7 @@ fi
 # 3. `--profile=alloc,rc --retained`: every allocation released (inuse=0).
 if [ -f "$ROOT_DIR/out/libpionrt_prof.a" ] || [ -n "${PION_RT_PROF_LIB:-}" ]; then
   PROF_JSON="$("$PIONC" run --profile=alloc,rc --retained --sample-rate 1 --json "$TMP_DIR/p143.pion")"
-  printf '%s' "$PROF_JSON" | python3 -c '
+  printf '%s' "$PROF_JSON" | python3 -S -c '
 import json, sys
 d = json.load(sys.stdin)
 m = d["managed"]

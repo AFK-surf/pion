@@ -7,7 +7,7 @@
 #   sh scripts/check-invariants.sh --self-test
 set -eu
 
-exec python3 - "$@" <<'PYEOF'
+exec python3 -S - "$@" <<'PYEOF'
 from __future__ import annotations
 import os
 from fnmatch import fnmatchcase

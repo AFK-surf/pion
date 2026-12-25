@@ -72,7 +72,7 @@ fi
 # 2b. Zero leaked objects via --profile=alloc,rc --retained.
 if [ -f "$ROOT_DIR/out/libpionrt_prof.a" ] || [ -n "${PION_RT_PROF_LIB:-}" ]; then
   PROF_JSON="$(env -u PION_RT_LIB "$PIONC" run --profile=alloc,rc --retained --sample-rate 1 --json "$SRC")"
-  printf '%s' "$PROF_JSON" | python3 -c '
+  printf '%s' "$PROF_JSON" | python3 -S -c '
 import json, sys
 d = json.load(sys.stdin)
 m = d["managed"]

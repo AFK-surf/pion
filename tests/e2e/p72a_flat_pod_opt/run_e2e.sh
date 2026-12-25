@@ -148,7 +148,7 @@ EOF
 M5_OUT=$("$TMP_DIR/m5_check")
 echo "p72a m5_check -> $M5_OUT"
 
-python3 - "$TMP_DIR/m5_check.ssa" <<'PYEOF'
+python3 -S - "$TMP_DIR/m5_check.ssa" <<'PYEOF'
 import sys, re
 ssa = open(sys.argv[1]).read()
 def fn_body(name):
@@ -318,7 +318,7 @@ echo "p72a res_pod_check -> $RES_OUT"
 # For i in 0..999: d3 = (i + 4 secs, 0 nanos) => sum((i + 4)*1000) = 1000*(999*500 + 4000) = 503500000
 test "$RES_OUT" = "res_pod=503500000"
 
-python3 - "$TMP_DIR/res_pod_check.ssa" <<'PYEOF'
+python3 -S - "$TMP_DIR/res_pod_check.ssa" <<'PYEOF'
 import sys, re
 ssa = open(sys.argv[1]).read()
 m = re.search(r"function [^\n]*\$[^\s(]*run_chain\([^\n]*\)\s*\{(.*?)\n\}", ssa, re.S)

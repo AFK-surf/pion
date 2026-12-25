@@ -22,5 +22,5 @@ case "$1" in
 esac
 cache="$HOME/.cache/pion-ci-zig-libs"
 if [ ! -d "$cache" ] || [ -z "$(ls "$cache")" ]; then state=part; fi
-digest=$(ls "$cache" 2>/dev/null | LC_ALL=C sort | python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest()[:16])')
+digest=$(ls "$cache" 2>/dev/null | LC_ALL=C sort | python3 -S -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest()[:16])')
 echo "d=$state-$digest" >> "$GITHUB_OUTPUT"

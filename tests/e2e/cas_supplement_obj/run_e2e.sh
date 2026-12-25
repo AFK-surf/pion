@@ -43,7 +43,7 @@ prof() {
 }
 bm_objs() { ls "$PION_CACHE_DIR/v1/prof_bm" 2>/dev/null | grep -c '\.o$' || true; }
 
-python3 "$HERE/minos.py" "$PIONC"
+python3 -S "$HERE/minos.py" "$PIONC"
 
 case "$(uname -s)" in
   Darwin)
@@ -59,10 +59,10 @@ case "$(uname -s)" in
     echo "(1) macOS: MACOSX_DEPLOYMENT_TARGET 14.0 / 15.0 -> two prof_bm objects (minos 14.0, 15.0) -> OK"
     ;;
   Linux)
-    QBE="$(cd "$WS" && "$PIONC" doctor --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["qbe"]["path"])')"
+    QBE="$(cd "$WS" && "$PIONC" doctor --json | python3 -S -c 'import json,sys; print(json.load(sys.stdin)["qbe"]["path"])')"
     prof env
     [ "$(bm_objs)" = 1 ] || fail "want 1 prof_bm object, got $(bm_objs)"
-    python3 - "$QBE" "$TMP_DIR/qbe_other" <<'PY'
+    python3 -S - "$QBE" "$TMP_DIR/qbe_other" <<'PY'
 import sys
 b = bytearray(open(sys.argv[1], "rb").read())
 tag = b"\nPION-QBE-SRC-ID:"

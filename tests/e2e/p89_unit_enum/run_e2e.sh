@@ -446,7 +446,7 @@ fi
 
 # 1c. SSA audit
 "$PIONC" build --release --emit-ssa "$TMP_DIR/p89_core.ssa" "$TMP_DIR/p89_core.pion"
-python3 - "$TMP_DIR/p89_core.ssa" <<'SSA_EOF'
+python3 -S - "$TMP_DIR/p89_core.ssa" <<'SSA_EOF'
 import sys
 ssa = open(sys.argv[1]).read()
 assert "$pion_enum_u_Color_" not in ssa, "unexpected static $pion_enum_u_Color_ hdr"
@@ -1382,7 +1382,7 @@ echo "p89 aa3 hot consumer release -> $OUT_AA3_REL"
 [ "$OUT_AA3_REL" = "$EXP_AA3_K2" ] || { echo "FAIL: aa3 release mismatch" >&2; exit 1; }
 # Whole-package SSA of the same files: Native uses PION_FLAG_DROP_MASK (0 drop helpers).
 "$PIONC" build --release --emit-ssa "$TMP_DIR/aa3_units.ssa" "$TMP_DIR/aa3/units"
-python3 - "$TMP_DIR/aa3_units.ssa" <<'SSA_EOF'
+python3 -S - "$TMP_DIR/aa3_units.ssa" <<'SSA_EOF'
 import re, sys
 ssa = open(sys.argv[1]).read()
 assert "$pion_drop_struct_" not in ssa, "unexpected $pion_drop_struct_*"
@@ -1425,7 +1425,7 @@ echo "p89 aa3 xpkg symbol audit -> OK"
 # aa3app's own allocation sites (whole-workspace SSA via the Wasm32 path, which
 # supports --emit-ssa for manifest builds): drop operand of every constructor.
 "$PIONC" build --release --target wasm32 --emit-ssa "$TMP_DIR/aa3x_wasm.ssa" -o "$TMP_DIR/aa3x_ssa.wasm" "$TMP_DIR/aa3/app"
-python3 - "$TMP_DIR/aa3x_wasm.ssa" <<'SSA_EOF'
+python3 -S - "$TMP_DIR/aa3x_wasm.ssa" <<'SSA_EOF'
 import re, sys
 ssa = open(sys.argv[1]).read()
 bodies = []
@@ -1475,7 +1475,7 @@ fi
 #   - A parameter named `None` is a live value: `Holder::{ value: None }`
 #     must keep its drop function (no leak under LSan).
 # =====================================================================
-python3 - "$TMP_DIR/aa3_wide.pion" <<'GEN_EOF'
+python3 -S - "$TMP_DIR/aa3_wide.pion" <<'GEN_EOF'
 import sys
 n = 4016
 fields = "".join(f"  f{i} : Int\n" for i in range(n))
@@ -1537,7 +1537,7 @@ GEN_EOF
 # acc = sum over k < 20 of 3 * (1 + digits(k)) + 2k = 3 * 50 + 380 = 530
 EXP_AA3_WIDE="aa3 wide ok acc=530"
 "$PIONC" build --emit-ssa "$TMP_DIR/aa3_wide.ssa" -o "$TMP_DIR/aa3_wide_dev" "$TMP_DIR/aa3_wide.pion"
-python3 - "$TMP_DIR/aa3_wide.ssa" <<'SSA_EOF'
+python3 -S - "$TMP_DIR/aa3_wide.ssa" <<'SSA_EOF'
 import re, sys
 ssa = open(sys.argv[1]).read()
 syms = set(re.findall(r"\$[A-Za-z0-9_.]+", ssa))

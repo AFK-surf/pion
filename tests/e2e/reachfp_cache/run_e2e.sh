@@ -117,7 +117,7 @@ PY
 echo "=== [3/6] Corrupt, truncated, and symlinked entries fail closed and self-heal ==="
 cp "$ENTRY1" "$TMP_DIR/entry1.orig"
 # Flip one byte inside the payload.
-python3 -I - "$ENTRY1" <<'PY'
+python3 -SI - "$ENTRY1" <<'PY'
 import sys
 p = sys.argv[1]
 b = bytearray(open(p, "rb").read())

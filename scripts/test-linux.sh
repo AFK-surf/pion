@@ -260,7 +260,7 @@ now_ms() {
   # GNU date on Linux. Keep the Python fallback for other date utilities.
   _ms=$(date +%s%3N 2>/dev/null || true)
   case "$_ms" in ''|*[!0-9]*) ;; *) echo "$_ms"; return ;; esac
-  python3 -c 'import time; print(int(time.time()*1000))'
+  python3 -S -c 'import time; print(int(time.time()*1000))'
 }
 T_GATE_START="$(now_ms)"
 
@@ -458,7 +458,7 @@ PION_NO_THP=1 "$OUT_DIR/test_rt_linux" --slab-subpage
 PION_NO_THP=0 "$OUT_DIR/test_rt_linux" --slab-thp
 PION_NO_THP=1 "$OUT_DIR/test_rt_linux" --slab-thp
 PION_NO_THP=1 "$OUT_DIR/test_rt_linux" --slab-thp-rlimit
-python3 "$ROOT_DIR/scripts/test-image-id.py" "$OUT_DIR/test_rt_reap_linux"
+python3 -S "$ROOT_DIR/scripts/test-image-id.py" "$OUT_DIR/test_rt_reap_linux"
 PION_NO_THP=1 "$OUT_DIR/test_rt_reap_linux" --scope-reap
 PION_NO_THP=1 "$OUT_DIR/test_rt_reap_linux" --slab-subpage
 PION_NO_THP=1 "$OUT_DIR/test_rt_reap_linux" --immortal-ascii-mt
@@ -719,8 +719,8 @@ cp "$TMP_DIR/linux_stage${FP_B}.ssa" "$OUT_DIR/linux_stage.ssa"
 cp "$TMP_DIR/pionc_linux_s4" "$OUT_DIR/pionc_linux"
 PIONC="$OUT_DIR/pionc_linux"
 # The C fixture needs the host assembler when cc is GCC.
-PATH="$ORIG_PATH" python3 "$ROOT_DIR/scripts/test-repro.py" "$PIONC"
-PATH="$ORIG_PATH" python3 "$ROOT_DIR/scripts/test-provenance.py" "$PIONC"
+PATH="$ORIG_PATH" python3 -S "$ROOT_DIR/scripts/test-repro.py" "$PIONC"
+PATH="$ORIG_PATH" python3 -S "$ROOT_DIR/scripts/test-provenance.py" "$PIONC"
 # What the Lean gate builds on, extracted for real, against tests/lean/inputs.lock.
 sh "$ROOT_DIR/scripts/lean-lock.sh" "$PIONC" --check
 build_join "$SAN_BG_PID" "$TMP_DIR/san_rt.log" SAN_BG_PID
@@ -769,7 +769,7 @@ fi
 # Python server (its port arrives through a FIFO, no sleeps).
 PORT_FIFO="$TMP_DIR/http_port.fifo"
 mkfifo "$PORT_FIFO"
-python3 - "$PORT_FIFO" <<'PYEOF' &
+python3 -S - "$PORT_FIFO" <<'PYEOF' &
 import http.server, sys
 class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
@@ -1483,10 +1483,10 @@ BENCH_LOAD="$OUT_DIR/bench_load" BENCH_MEASURE="$OUT_DIR/bench_measure" sh "$ROO
 KEEP_ALIVE=1 BENCH_LOAD="$OUT_DIR/bench_load" BENCH_MEASURE="$OUT_DIR/bench_measure" sh "$ROOT_DIR/examples/http_kv_service/run_bench.sh" "$PIONC" 8 500 8
 
 # Batch runner policy and cleanup with test doubles only (no Podman or images).
-python3 -I -B "$ROOT_DIR/scripts/test-pion-batch.py"
+python3 -SI -B "$ROOT_DIR/scripts/test-pion-batch.py"
 
 # The benchmark tables of README.md and benchmarks/README.md are generated from benchmarks/results/*.json.
-python3 "$ROOT_DIR/scripts/bench-tables.py" --check
+python3 -S "$ROOT_DIR/scripts/bench-tables.py" --check
 
 echo "ALL LINUX ${LINUX_ARCH_LABEL} (${LINUX_TARGET}) NATIVE BUILD, SELF-HOST & BENCHMARK CHECKSUM GATES PASSED!"
 GATE_ELAPSED_S=$(( ($(now_ms) - T_GATE_START) / 1000 ))

@@ -2384,7 +2384,7 @@ EOF
       echo "FAIL: fetch --json ($label): $(cat "$fd/out.json")" >&2
       exit 1
     }
-    python3 - "$label" "$want" "$fd/out.json" <<'PY'
+    python3 -S - "$label" "$want" "$fd/out.json" <<'PY'
 import json, os, sys
 label, want, out = sys.argv[1:4]
 j = json.load(open(out))
@@ -2449,7 +2449,7 @@ PY
       echo "FAIL: fetch --json with two versions of one package in $d: $(cat "$fd/out.json")" >&2
       exit 1
     }
-    python3 - "$d" "$fd/out.json" "$fdv" <<'PY'
+    python3 -S - "$d" "$fd/out.json" "$fdv" <<'PY'
 import json, os, sys
 d, out, root = sys.argv[1:4]
 j = json.load(open(out))

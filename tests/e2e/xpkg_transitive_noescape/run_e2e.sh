@@ -39,7 +39,7 @@ PION_KEEP_NATIVE_SSA=1 PION_CACHE_DIR="$CAS_DIR/rel" "$PIONC" build --release -o
 check "native release" "$("$TMP_DIR/rel")"
 APP_SSA=$(grep -l "_fn_main(" "$CAS_DIR"/rel/ssa/*.ssa | head -n 1)
 test -n "$APP_SSA"
-python3 - "$APP_SSA" <<'PY'
+python3 -S - "$APP_SSA" <<'PY'
 import re, sys
 ssa = open(sys.argv[1]).read()
 m = re.search(r"function [^\n]*_fn_main\([^\n]*\)\s*\{(.*?)\n\}", ssa, re.S)
@@ -63,7 +63,7 @@ if [ -s "$PROF_LIB" ]; then
   env -u PION_RT_LIB PION_RT_PROF_LIB="$PROF_LIB" PION_CACHE_DIR="$CAS_DIR/prof" \
     "$PIONC" run --profile=alloc,rc --profile-out "$TMP_DIR/p.json" "$APP" > "$TMP_DIR/p.out"
   check "native profile" "$(head -n 1 "$TMP_DIR/p.out")"
-  python3 - "$TMP_DIR/p.json" <<'PY'
+  python3 -S - "$TMP_DIR/p.json" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1]))
 m = d["managed"]

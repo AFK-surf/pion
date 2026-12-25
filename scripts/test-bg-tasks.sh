@@ -134,7 +134,7 @@ grep -q "^slow	.*	the hanging step\$" "$WORK/t3/bg_tasks.tsv" || fail "case 3: t
 grep -q "^quick	" "$WORK/t3/bg_tasks.tsv" && fail "case 3: a joined step is still in bg_tasks.tsv"
 WD_DIR="$WORK/t3"
 if command -v cygpath >/dev/null 2>&1; then WD_DIR="$(cygpath -w "$WD_DIR")"; fi
-WD_ERR="$(python3 "$ROOT_DIR/scripts/bg-tasks-watchdog.py" "$(($(date +%s) - 1))" "$WD_DIR" 0 2>&1 >/dev/null)"
+WD_ERR="$(python3 -S "$ROOT_DIR/scripts/bg-tasks-watchdog.py" "$(($(date +%s) - 1))" "$WD_DIR" 0 2>&1 >/dev/null)"
 case "$WD_ERR" in
   *"[watchdog tail: the hanging step]"*SLOW-STARTED*) ;;
   *) fail "case 3: the watchdog did not dump the step being joined: $WD_ERR" ;;

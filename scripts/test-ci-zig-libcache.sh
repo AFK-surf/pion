@@ -75,7 +75,7 @@ with open(out, "w") as f:
     for p in link:
         f.write(open(p).read())
 EOF
-printf '#!/bin/sh\nexec python3 -I "%s" "$@"\n' "$TMP/fakezig.py" > "$TMP/zig"
+printf '#!/bin/sh\nexec python3 -SI "%s" "$@"\n' "$TMP/fakezig.py" > "$TMP/zig"
 chmod +x "$TMP/zig"
 printf 'obj\n' > "$TMP/main.o"
 export FAKE_BUILDS="$TMP/builds"
@@ -85,7 +85,7 @@ link() {
   # link "<VAR=value ...>" <target> <out>  (env for this call only: function
   # prefix assignments persist in some shells)
   # shellcheck disable=SC2086
-  env $1 python3 -I "$ROOT_DIR/scripts/ci-zig-libcache.py" "$TMP/zig" "$CACHE" cc -target "$2" "$TMP/main.o" -lm -o "$3"
+  env $1 python3 -SI "$ROOT_DIR/scripts/ci-zig-libcache.py" "$TMP/zig" "$CACHE" cc -target "$2" "$TMP/main.o" -lm -o "$3"
 }
 builds() { wc -l < "$FAKE_BUILDS" | tr -d ' '; }
 
@@ -138,7 +138,7 @@ export ZIG_GLOBAL_CACHE_DIR="$TMP/zc5"
 B0="$(builds)"
 link_flags() {
   # link_flags <flag> <target> <out>
-  env PION_CI_ZIG_MISS=skip python3 -I "$ROOT_DIR/scripts/ci-zig-libcache.py" "$TMP/zig" "$CACHE" cc -target "$2" "$TMP/main.o" "$1" -lm -o "$3"
+  env PION_CI_ZIG_MISS=skip python3 -SI "$ROOT_DIR/scripts/ci-zig-libcache.py" "$TMP/zig" "$CACHE" cc -target "$2" "$TMP/main.o" "$1" -lm -o "$3"
 }
 link_flags -Wl,--as-needed t-a "$TMP/a5" 2>"$TMP/err" || fail "same-libs link: $(cat "$TMP/err")"
 grep -q 'linked from entry .* with the same libraries' "$TMP/err" || fail "want a same-libs link: $(cat "$TMP/err")"
@@ -270,7 +270,7 @@ fi
 )
 # Restore chooses the first matching prefix, newest entry first within it.
 # Exercise the actual workflow keys so a newer partial cannot mask an older full entry.
-python3 - "$ROOT_DIR/.github/workflows/ci.yml" <<'PY'
+python3 -S - "$ROOT_DIR/.github/workflows/ci.yml" <<'PY'
 import re, sys
 text = open(sys.argv[1], encoding="utf-8").read()
 blocks = re.findall(r"^          restore-keys: \|\n((?:            cross-zig-.+\n)+)", text, re.M)

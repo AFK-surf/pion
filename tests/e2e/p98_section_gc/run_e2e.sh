@@ -304,7 +304,7 @@ if [ -n "$MINGW_CC" ]; then
   BIGOBJ_S="$TMP/bigobj.s"
   CBIG_C="$CBIG/csrc/big.c"
 fi
-python3 - "$TMP/pkg_a_win_mingw.s" "$TMP/pkg_a_win_msvc.s" "$MAC_ARM_ASM" "$MAC_X64_ASM" "$BIGOBJ_S" "$CBIG_C" <<'PYEOF'
+python3 -S - "$TMP/pkg_a_win_mingw.s" "$TMP/pkg_a_win_msvc.s" "$MAC_ARM_ASM" "$MAC_X64_ASM" "$BIGOBJ_S" "$CBIG_C" <<'PYEOF'
 import re, sys
 
 def check_win(path, mode):
@@ -412,7 +412,7 @@ if [ -n "$MINGW_CC" ]; then
   bg_start "$TMP/bigobj.log" sh -euc '
     "$3" -Wa,-mbig-obj -c "$1/bigobj.s" -o "$1/bigobj.o"
     # A big-obj with COMDAT sections on both sides of the 65,279 limit of standard COFF.
-    python3 - "$1/bigobj.o" <<'\''PYEOF'\''
+    python3 -S - "$1/bigobj.o" <<'\''PYEOF'\''
 import struct, sys
 with open(sys.argv[1], "rb") as f:
     d = f.read(56 + 40 * 70000)
@@ -460,7 +460,7 @@ EOF
         "$2" build --release --target amd64_win -o "$1/c_bigobj.exe" "$3"
     fi
     # Confirm big.c genuinely exceeds the 65,279-section standard COFF limit (COFF BigObj).
-    python3 - "$1/cas_cbig" <<'\''PYEOF'\''
+    python3 -S - "$1/cas_cbig" <<'\''PYEOF'\''
 import glob, os, struct, sys
 max_sec = 0
 for p in glob.glob(os.path.join(sys.argv[1], "**", "*.o"), recursive=True):
@@ -707,7 +707,7 @@ fi
 
 QBE_BIN="${PION_QBE:-$ROOT_DIR/out/qbe}"
 if [ "$UNAME_S" = Linux ] && [ "$(uname -m)" = x86_64 ]; then
-  python3 "$ROOT_DIR/tests/e2e/p98_section_gc/jcc.py" "$QBE_BIN" "$TMP"
+  python3 -S "$ROOT_DIR/tests/e2e/p98_section_gc/jcc.py" "$QBE_BIN" "$TMP"
 fi
 if [ -x "$QBE_BIN" ]; then
   put "$TMP/dup1.ssa" <<'EOF'
@@ -944,7 +944,7 @@ fi
 # (PE32+ stack reserve/commit), `dup_err|<log>|<linker>` (the duplicate-symbol error
 # names dup_strong), `loc_mingw|<gc exe>|<no-gc exe>`, `loc_msvc|<gc>|<no-gc>|<linker>`.
 if [ -n "$PE_CHECKS" ]; then
-  python3 - "$UNAME_S" "$TMP" "$PE_CHECKS" <<'PYEOF'
+  python3 -S - "$UNAME_S" "$TMP" "$PE_CHECKS" <<'PYEOF'
 import os, re, struct, subprocess, sys
 uname_s = sys.argv[1]
 on_windows = uname_s.startswith(("MINGW", "MSYS", "CYGWIN"))
@@ -1239,7 +1239,7 @@ EOF
       "$PIONC" build --release --target amd64_win -o "$TMP/cl_out_${CASE}.exe" "$CL_PKG"
   done
   # shellcheck disable=SC2086
-  python3 - "$TMP" $CL_CASES <<'PYEOF'
+  python3 -S - "$TMP" $CL_CASES <<'PYEOF'
 import os, sys
 tmp = sys.argv[1]
 for case in sys.argv[2:]:

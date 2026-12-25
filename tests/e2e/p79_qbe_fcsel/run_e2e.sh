@@ -289,7 +289,7 @@ if [ "$(uname -s)" = Darwin ] && [ "$(uname -m)" = arm64 ]; then
   done
 
   # Verify Viterbi inner loops and min/max/abs/clamp use branchless fcsel (+ csel for Viterbi).
-  python3 - "$DIS" <<'PYEOF'
+  python3 -S - "$DIS" <<'PYEOF'
 import re, sys
 
 funcs = {}

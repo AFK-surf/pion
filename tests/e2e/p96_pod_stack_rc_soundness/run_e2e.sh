@@ -371,7 +371,7 @@ WANT="p96=3000,6300,51,7070,9800"
 #    - `collect_two_flat`: fields stored straight into the flat slot (or a headerless `alloc8 16`), 0 `$pion_alloc_uninit(w 16, ...)`, 0 24B header stores.
 #    - `shadow_save_into` / `shadow_save_is_into`: heap-allocated `$pion_alloc_uninit(w 16, ...)`, NEVER `alloc8 16` / `alloc8 40`.
 "$PIONC" build --release --emit-ssa "$TMP_DIR/p96.ssa" "$TMP_DIR/p96_repro.pion"
-python3 - "$TMP_DIR/p96.ssa" <<'PYEOF'
+python3 -S - "$TMP_DIR/p96.ssa" <<'PYEOF'
 import sys, re
 
 ssa = open(sys.argv[1]).read()
@@ -677,7 +677,7 @@ for ORD in 1 2; do
   test "$OUT_C5" = "c5_${ORD}=hello-keeper-123"
   C5_SSA=$(grep -l "fn_keep_view(" "$CAS_C5"/ssa/*.ssa | head -n 1)
   test -n "$C5_SSA"
-  python3 - "$C5_SSA" <<'PY5'
+  python3 -S - "$C5_SSA" <<'PY5'
 import sys, re
 def box3_struct(st):
     m = re.match(r"^(%\S+)\s*=l\s+call\s+\$pion_box3(?:\(w (\d+)|_m([0-9a-f]{4})\(|_r\([^)]*, w (\d+)\)$)", st)
@@ -824,7 +824,7 @@ check_c6_ssa() {
   _ssa_file="$1"
   _label="$2"
   _want_safe="$3"
-  python3 - "$_ssa_file" "$_label" "$_want_safe" <<'PY6'
+  python3 -S - "$_ssa_file" "$_label" "$_want_safe" <<'PY6'
 import sys, re
 def box3_struct(st):
     m = re.match(r"^(%\S+)\s*=l\s+call\s+\$pion_box3(?:\(w (\d+)|_m([0-9a-f]{4})\(|_r\([^)]*, w (\d+)\)$)", st)
@@ -1192,7 +1192,7 @@ OUT_C7=$("$TMP_DIR/c7_rel")
 echo "p96 Case 7 native rel -> $OUT_C7"
 test "$OUT_C7" = "c7=enum-var-ok:330:enum-var-ok:440:enum-var-ok:550:enum-var-ok:660:770:23"
 C7_SSA=$(grep -l "fn_make_local_v(" "$CAS_C7"/ssa/*.ssa | head -n 1)
-python3 - "$C7_SSA" <<'PY7'
+python3 -S - "$C7_SSA" <<'PY7'
 import sys, re
 ssa = open(sys.argv[1]).read()
 def fn_b(name):

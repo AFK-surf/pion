@@ -110,7 +110,7 @@ if [ ! -x "$QBE" ]; then
   exit 1
 fi
 "$QBE" -d G -o "$TMP_DIR/dump.txt" "$DIR/sched.ssa" 2> "$TMP_DIR/gcm.txt"
-python3 -E - "$TMP_DIR/gcm.txt" <<'PYEOF'
+python3 -SE - "$TMP_DIR/gcm.txt" <<'PYEOF'
 import re, sys
 def need(ok, msg):
     if not ok:

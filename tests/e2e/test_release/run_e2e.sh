@@ -480,7 +480,7 @@ mkdir -p "$CAS_ASSERT"
 
 for mode in --dev --release; do
   PION_CACHE_DIR="$CAS_ASSERT" "$PIONC" test "$mode" --filter assert_ok_lazy --json "$TMP_DIR/assert_test.pion" > "$TMP_DIR/assert_ok.json"
-  python3 - "$TMP_DIR/assert_ok.json" <<'PY'
+  python3 -S - "$TMP_DIR/assert_ok.json" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1]))
 assert d["ok"] is True and d["passed"] == 1 and d["failed"] == 0, d
@@ -508,7 +508,7 @@ PY
   grep -Fq "assert-dyn-7" "$TMP_DIR/assert_dyn.json" || fail "missing dyn message in $mode: $(cat "$TMP_DIR/assert_dyn.json")"
 
   PION_CACHE_DIR="$CAS_ASSERT" "$PIONC" test "$mode" --json "$TMP_DIR/assert_shadow_test.pion" > "$TMP_DIR/assert_shadow.json"
-  python3 - "$TMP_DIR/assert_shadow.json" <<'PY'
+  python3 -S - "$TMP_DIR/assert_shadow.json" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1]))
 assert d["ok"] is True and d["passed"] == 1 and d["failed"] == 0, d
@@ -517,7 +517,7 @@ done
 
 if command -v node >/dev/null 2>&1; then
   PION_CACHE_DIR="$CAS_ASSERT" "$PIONC" test --release --target wasm32 --filter assert_ok_lazy --json "$TMP_DIR/assert_test.pion" > "$TMP_DIR/assert_wasm_ok.json"
-  python3 - "$TMP_DIR/assert_wasm_ok.json" <<'PY'
+  python3 -S - "$TMP_DIR/assert_wasm_ok.json" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1]))
 assert d["ok"] is True and d["passed"] == 1 and d["failed"] == 0, d
@@ -527,7 +527,7 @@ PY
   rc=$?
   set -e
   [ "$rc" -ne 0 ] || fail "wasm32 release assert(false, lit) must fail"
-  python3 - "$TMP_DIR/assert_wasm_fail.json" <<'PY'
+  python3 -S - "$TMP_DIR/assert_wasm_fail.json" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1]))
 assert d.get("ok") is False and d.get("failed") == 1, d
@@ -535,7 +535,7 @@ failed_names = [t.get("name") for t in d.get("tests", []) if not t.get("ok")]
 assert failed_names == ["assert_fail_lit"], (failed_names, d)
 PY
   PION_CACHE_DIR="$CAS_ASSERT" "$PIONC" test --release --target wasm32 --json "$TMP_DIR/assert_shadow_test.pion" > "$TMP_DIR/assert_wasm_shadow.json"
-  python3 - "$TMP_DIR/assert_wasm_shadow.json" <<'PY'
+  python3 -S - "$TMP_DIR/assert_wasm_shadow.json" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1]))
 assert d["ok"] is True and d["passed"] == 1 and d["failed"] == 0, d
@@ -642,13 +642,13 @@ for flag in "" "--release"; do
   rc1=$?
   set -e
   [ "$rc1" -ne 0 ] || fail "R4 P1-1 ($flag): caller assert(false) must panic"
-  python3 - "$TMP_DIR/r4_c1.json" <<'PY'
+  python3 -S - "$TMP_DIR/r4_c1.json" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1]))
 assert d.get("ok") is False and d.get("failed") == 1, d
 PY
   PION_CACHE_DIR="$CAS_ASSERT" "$PIONC" test $flag --json "$TMP_DIR/r4_c2" > "$TMP_DIR/r4_c2.json"
-  python3 - "$TMP_DIR/r4_c2.json" <<'PY'
+  python3 -S - "$TMP_DIR/r4_c2.json" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1]))
 assert d.get("ok") is True and d.get("passed") == 1 and d.get("failed") == 0, d
@@ -693,7 +693,7 @@ for flag in "" "--release"; do
   rc=$?
   set -e
   [ "$rc" -ne 0 ] || fail "R5 P1-1 ($flag): caller assert( false) must panic"
-  python3 - "$TMP_DIR/r5p1_c.json" <<'PY'
+  python3 -S - "$TMP_DIR/r5p1_c.json" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1]))
 assert d.get("ok") is False and d.get("failed") == 1, d

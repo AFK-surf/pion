@@ -31,7 +31,7 @@ echo "=== E2E: rc_mut_arg_inplace ==="
 # 1. #811 reproducer: zero RC traffic on borrowed / `mut` argument forwarding.
 LAY="$DIR/layered.pion"
 "$PIONC" build --release --emit-ssa "$TMP_DIR/lay.ssa" -o "$TMP_DIR/lay" "$LAY"
-python3 - "$TMP_DIR/lay.ssa" <<'PY'
+python3 -S - "$TMP_DIR/lay.ssa" <<'PY'
 import re, sys
 fn = None
 cnt = {}
@@ -63,7 +63,7 @@ LAY_F="$("$TMP_DIR/lay" flat 1000)"
 if [ -f "$ROOT_DIR/out/libpionrt_prof.a" ] || [ -n "${PION_RT_PROF_LIB:-}" ]; then
   for M in layered flat; do
     env -u PION_RT_LIB "$PIONC" run --profile=rc --profile-out "$TMP_DIR/prof_$M.json" "$LAY" -- "$M" 1000 >/dev/null
-    python3 - "$TMP_DIR/prof_$M.json" "$M" <<'PY'
+    python3 -S - "$TMP_DIR/prof_$M.json" "$M" <<'PY'
 import json, sys
 rc = json.load(open(sys.argv[1]))["rc"]
 assert rc["inc"] == 0, f"{sys.argv[2]}: expected 0 RC increments for 1000 calls, got {rc}"

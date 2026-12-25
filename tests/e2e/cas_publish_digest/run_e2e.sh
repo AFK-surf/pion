@@ -131,7 +131,7 @@ echo "(2) cold --jobs 1: same link key -> OK"
 # publisher measures it itself and rejects it.
 REAL_QBE="${PION_QBE:-}"
 if [ -z "$REAL_QBE" ]; then
-  REAL_QBE="$(cd "$PKG" && "$PIONC" doctor --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["qbe"]["path"])')"
+  REAL_QBE="$(cd "$PKG" && "$PIONC" doctor --json | python3 -S -c 'import json,sys; print(json.load(sys.stdin)["qbe"]["path"])')"
 fi
 [ -x "$REAL_QBE" ] || fail "no qbe found ($REAL_QBE)"
 cat > "$TMP_DIR/qbe_trunc.sh" <<QBEWRAP

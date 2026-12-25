@@ -62,7 +62,7 @@ if [ -n "${PION_RT_PROF_LIB:-}" ] && [ -f "${PION_RT_PROF_LIB:-}" ]; then
   for n in 1000 3000; do
     env -u PION_RT_LIB "$PIONC" run --profile=alloc,rc --sample-rate 1 --profile-out "$TMP_DIR/p$n.json" "$REPRO" wide "$n" > /dev/null
   done
-  python3 - "$TMP_DIR/p1000.json" "$TMP_DIR/p3000.json" <<'PY'
+  python3 -S - "$TMP_DIR/p1000.json" "$TMP_DIR/p3000.json" <<'PY'
 import json, sys
 a, b = (json.load(open(p))["managed"] for p in sys.argv[1:3])
 if a["alloc_count"] != b["alloc_count"] or a["inuse_count"] != 0 or b["inuse_count"] != 0:

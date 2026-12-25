@@ -9,7 +9,7 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 echo "[e2e] pionc_check_server: protocol, equivalence, query types, 19-case for-in matrix, pipe regression"
 
 # 1. Protocol, 4-way equivalence, reload, filter_files, 64 MiB limit, query types, byte-identical diagnostics
-python3 - "$PIONC" "$TMP_DIR" <<'PY'
+python3 -S - "$PIONC" "$TMP_DIR" <<'PY'
 import hashlib
 import json
 import os
@@ -256,7 +256,7 @@ PY
 #     files read again), checks only edited bodies against the last clean full
 #     check, and falls back to the full check for everything else. Every answer
 #     is compared with a cold `pionc check --json` of the same sources.
-python3 - "$PIONC" "$TMP_DIR" <<'PY'
+python3 -S - "$PIONC" "$TMP_DIR" <<'PY'
 import json
 import os
 import re

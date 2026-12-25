@@ -438,7 +438,7 @@ fi
 REAL_RT="${PION_RT_LIB:-$ROOT_DIR/out/libpionrt.a}"
 if [ -f "$REAL_RT" ] && command -v python3 >/dev/null 2>&1; then
   cp "$REAL_RT" "$TMP_DIR/rt_a.a"
-  python3 - "$TMP_DIR/rt_a.a" "$TMP_DIR/rt_b.a" <<'PY'
+  python3 -S - "$TMP_DIR/rt_a.a" "$TMP_DIR/rt_b.a" <<'PY'
 import sys
 data = bytearray(open(sys.argv[1], "rb").read())
 assert data[:8] == b"!<arch>\n"
@@ -522,10 +522,10 @@ EOF
   FP_CAS_ST2="$TMP_DIR/fp_cas_st2"
   mkdir -p "$FP_CAS_ST1" "$FP_CAS_ST2"
   PION_CACHE_DIR="$FP_CAS_ST1" "$PIONC" build --release --emit-staticlib "$TMP_DIR/libfp_static_1.a" "$TMP_DIR/fp_test_pkg" >/dev/null
-  python3 -c 'import os, sys; os.utime(sys.argv[1], (1700000000, 1700000000))' "$TMP_DIR/fp_test_pkg/src/lib.pion"
+  python3 -S -c 'import os, sys; os.utime(sys.argv[1], (1700000000, 1700000000))' "$TMP_DIR/fp_test_pkg/src/lib.pion"
   PION_CACHE_DIR="$FP_CAS_ST2" "$PIONC" build --release --emit-staticlib "$TMP_DIR/libfp_static_2.a" "$TMP_DIR/fp_test_pkg" >/dev/null
   cmp "$TMP_DIR/libfp_static_1.a" "$TMP_DIR/libfp_static_2.a"
-  python3 - "$REAL_RT" "$TMP_DIR/libfp_static_1.a" <<'PY'
+  python3 -S - "$REAL_RT" "$TMP_DIR/libfp_static_1.a" <<'PY'
 import sys
 for path in sys.argv[1:]:
     data = open(path, "rb").read()

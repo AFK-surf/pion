@@ -93,7 +93,7 @@ PFX="$PKG_TMP_DIR/prefix"
 PFX_ENV="$PFX"
 [ -z "$EXE" ] || PFX_ENV="$(cygpath -m "$PFX")"
 J1="$(PION_INSTALL_ROOT="$PFX_ENV" "$PIONC" install --json "$LOCAL")" || fail "path install: $J1"
-printf '%s' "$J1" | python3 -c '
+printf '%s' "$J1" | python3 -S -c '
 import json, os, sys
 d = json.load(sys.stdin)
 assert d["ok"] and d["action"] == "install" and d["package"] == "local_tool" and d["version"] == "0.1.0", d
@@ -126,7 +126,7 @@ sec2_git() {
 PFX2="$TMP_DIR/prefix2"
 export PION_GIT_CACHE_DIR="$TMP_DIR/git_cache"
 J4="$("$PIONC" install --root "$PFX2" --json "$REPO_URL" --tag v2 --subdir tools/hello)" || fail "git install: $J4"
-printf '%s' "$J4" | python3 -c '
+printf '%s' "$J4" | python3 -S -c '
 import json, sys
 d = json.load(sys.stdin)
 assert d["ok"] and d["package"] == "hello_tool" and d["version"] == "0.2.0" and d["source"] == "git", d
@@ -184,7 +184,7 @@ sec3_reg() {
 # 3. Registry package name (local registry), --bin rename.
 # Runs in pair_b right after sec2_git so it reuses the warm git/build cache for $REPO_URL.
 J6="$("$PIONC" install --root "$PFX2" --registry "$REG" --bin hi --json hello_tool)" || fail "registry install: $J6"
-printf '%s' "$J6" | python3 -c '
+printf '%s' "$J6" | python3 -S -c '
 import json, sys
 d = json.load(sys.stdin)
 assert d["ok"] and d["package"] == "hello_tool" and d["source"] == "registry" and len(d["rev"]) == 40, d

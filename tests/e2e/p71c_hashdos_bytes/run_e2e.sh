@@ -103,7 +103,7 @@ sed 's/__K__/14/g' "$TMP_DIR/hashdos.pion" > "$TMP_DIR/hashdos_wasm.pion"
 "$PIONC" build --release --target wasm32 -o "$TMP_DIR/hashdos.wasm" "$TMP_DIR/hashdos_wasm.pion"
 
 # Native 32,768 attack keys (k=15): must finish < 500ms
-python3 - "$TMP_DIR/hashdos_native" <<'PYEOF'
+python3 -S - "$TMP_DIR/hashdos_native" <<'PYEOF'
 import subprocess, time, sys
 exe = sys.argv[1]
 t0 = time.perf_counter()
@@ -115,7 +115,7 @@ assert dt < 1000.0, f"Native 32,768-key HashDoS too slow: {dt:.1f} ms (expected 
 PYEOF
 
 # Wasm32 Node 16,384 attack keys (k=14): must finish < 2000ms (O(N^2) collision takes >30s)
-python3 - "$WASM_RT" "$TMP_DIR/hashdos.wasm" <<'PYEOF'
+python3 -S - "$WASM_RT" "$TMP_DIR/hashdos.wasm" <<'PYEOF'
 import subprocess, time, sys
 rt, wasm = sys.argv[1], sys.argv[2]
 t0 = time.perf_counter()

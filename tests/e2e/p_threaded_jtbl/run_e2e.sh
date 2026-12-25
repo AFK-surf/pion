@@ -32,7 +32,7 @@ fail() {
 
 F="$TMP_DIR/fix"
 mkdir -p "$F"
-python3 -E - "$F" <<'PYEOF'
+python3 -SE - "$F" <<'PYEOF'
 import os, sys
 
 out_dir = sys.argv[1]
@@ -450,7 +450,7 @@ for T in amd64_sysv amd64_win arm64 arm64_apple; do
   "$QBE" -t "$T" --obj -o "$TMP_DIR/interp_$T.o" "$F/interp.ssa"
 done
 
-python3 -E - "$TMP_DIR" <<'PYEOF'
+python3 -SE - "$TMP_DIR" <<'PYEOF'
 import re, sys
 
 td = sys.argv[1]
@@ -539,7 +539,7 @@ PYEOF
 "$QBE" -t arm64 -o "$TMP_DIR/far_arm64.s" "$F/far_arm64.ssa"
 "$QBE" -t arm64_apple -o "$TMP_DIR/far_arm64_apple.s" "$F/far_arm64.ssa"
 "$QBE" -t arm64_apple --obj -o "$TMP_DIR/far_arm64_apple.o" "$F/far_arm64.ssa"
-python3 -E - "$TMP_DIR" <<'PYEOF'
+python3 -SE - "$TMP_DIR" <<'PYEOF'
 import re, sys
 td = sys.argv[1]
 for t in ("arm64", "arm64_apple"):

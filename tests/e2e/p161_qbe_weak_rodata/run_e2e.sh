@@ -77,7 +77,7 @@ done
 for t in amd64_sysv amd64_win arm64 arm64_apple arm64_win; do
   "$QBE" -t "$t" --obj -o "$TMP_DIR/u_a_$t.o" "$TMP_DIR/u_a.ssa"
 done
-python3 - "$TMP_DIR" <<'PY'
+python3 -S - "$TMP_DIR" <<'PY'
 import struct, sys
 d = sys.argv[1]
 def s(t): return open(f"{d}/u_a_{t}.s").read()
@@ -221,8 +221,8 @@ case "$(uname -s)" in
   *) GC="-Wl,--gc-sections"; case "$(uname -m)" in x86_64|amd64|aarch64|arm64) OBJ_OK=1 ;; *) OBJ_OK=0 ;; esac ;;
 esac
 one_copy() {
-  n_lit=$(python3 -c 'import sys; print(open(sys.argv[1],"rb").read().count(b"weak-rodata-marker-7f3a"))' "$1")
-  n_cs=$(python3 -c 'import sys; print(open(sys.argv[1],"rb").read().count(b"cstr-marker-91c2"))' "$1")
+  n_lit=$(python3 -S -c 'import sys; print(open(sys.argv[1],"rb").read().count(b"weak-rodata-marker-7f3a"))' "$1")
+  n_cs=$(python3 -S -c 'import sys; print(open(sys.argv[1],"rb").read().count(b"cstr-marker-91c2"))' "$1")
   if [ "$n_lit" != 1 ] || [ "$n_cs" != 1 ]; then
     echo "FAIL: p161 $2 kept $n_lit literal / $n_cs cstring copies, want 1 each" >&2
     exit 1
@@ -300,7 +300,7 @@ fi
 # 4. Shared string literals. `short` is padded to 40 bytes with and without a
 # trailing NUL of its own, `y` fills the largest ELF entry size and `long` is one
 # byte over it.
-python3 - "$TMP_DIR" <<'PY'
+python3 -S - "$TMP_DIR" <<'PY'
 import hashlib, sys
 d = sys.argv[1]
 lits = [b"", b"ab", b"ab\0", b"ab\0\0", b"abc", b"x" * 23, b"x" * 24, b"y" * 95, b"long" * 24]
@@ -351,7 +351,7 @@ PY
 for t in amd64_sysv arm64 arm64_apple amd64_win arm64_win; do
   "$QBE" -t "$t" --obj -o "$TMP_DIR/s_a_$t.o" "$TMP_DIR/s_a.ssa"
 done
-python3 - "$TMP_DIR" <<'PY'
+python3 -S - "$TMP_DIR" <<'PY'
 import hashlib, struct, sys
 d = sys.argv[1]
 DIGITS = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz$_"
@@ -395,7 +395,7 @@ if [ "$OBJ_OK" = 1 ]; then
   "$QBE" --obj-batch "$TMP_DIR/s_a.ssa" "$TMP_DIR/s_a.o" "$TMP_DIR/s_b.ssa" "$TMP_DIR/s_b.o"
   "$QBE" -o "$TMP_DIR/s_b.s" "$TMP_DIR/s_b.ssa"
   lit_link lit "" "$TMP_DIR/s_a.o" "$TMP_DIR/s_b.o"
-  names=$(python3 -c 'import sys; print(open(sys.argv[1],"rb").read().count(b"pion_str_h"))' "$TMP_DIR/s_lit")
+  names=$(python3 -S -c 'import sys; print(open(sys.argv[1],"rb").read().count(b"pion_str_h"))' "$TMP_DIR/s_lit")
   case "$(uname -s)" in Darwin) want=0 ;; *) want=1 ;; esac
   [ "$names" -le "$want" ] || { echo "FAIL: p161 literals: $names literal names in the image, want at most $want" >&2; exit 1; }
   ar rcs "$TMP_DIR/libs_b.a" "$TMP_DIR/s_b.o"

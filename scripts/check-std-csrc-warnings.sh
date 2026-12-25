@@ -14,7 +14,7 @@ TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 [ "$(uname -s)" = Linux ] || { echo "[SKIP] std C glue warning check: Linux sources (this is $(uname -s))"; exit 0; }
 JOBS="$(nproc 2>/dev/null || echo 4)"
-python3 -I - "$ROOT_DIR" "$CC_BIN" "$TMP" "$JOBS" <<'PY'
+python3 -SI - "$ROOT_DIR" "$CC_BIN" "$TMP" "$JOBS" <<'PY'
 import concurrent.futures, glob, os, re, subprocess, sys, time
 
 t0 = time.monotonic()

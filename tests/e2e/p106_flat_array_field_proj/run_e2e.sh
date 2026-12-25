@@ -28,7 +28,7 @@ SRC="$DIR/p106.pion"
 
 # 1. SSA zero-boxing verification
 "$PIONC" build --release --emit-ssa "$TMP_DIR/p106.ssa" "$SRC"
-python3 - "$TMP_DIR/p106.ssa" <<'PYEOF'
+python3 -S - "$TMP_DIR/p106.ssa" <<'PYEOF'
 import sys, re
 ssa = open(sys.argv[1]).read()
 def fn_body(name):

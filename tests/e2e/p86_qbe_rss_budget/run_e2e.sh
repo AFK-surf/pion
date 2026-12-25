@@ -25,7 +25,7 @@ mkdir -p "$PION_CACHE_DIR"
 
 echo "=== P86 E2E: QBE RSS & Unified Native/Wasm Inline Budget ==="
 
-python3 - "$TMP_DIR" <<'PYEOF'
+python3 -S - "$TMP_DIR" <<'PYEOF'
 import os, sys
 
 out_dir = sys.argv[1]
@@ -159,7 +159,7 @@ if [ "$OUT_CSS" != "p86_css total=-1008898243" ]; then
 fi
 
 # Verify native caller inline budget capped inlining inside apply_css_prop's own body
-python3 - "$TMP_DIR/stress_css.ssa" <<'PYEOF'
+python3 -S - "$TMP_DIR/stress_css.ssa" <<'PYEOF'
 import re, sys
 txt = open(sys.argv[1]).read()
 m = re.search(r'export function [^{]+\$pion_fn_apply_css_prop\([^{]+\{(.*?)\n\}', txt, re.S)
@@ -181,7 +181,7 @@ if [ "$UNAME_S" = "Linux" ] || [ "$UNAME_S" = "Darwin" ]; then
     echo "FAIL: QBE binary not found at $QBE" >&2
     exit 1
   fi
-  python3 - "$UNAME_S" "$(uname -m)" "$QBE" "$TMP_DIR" <<'PYEOF'
+  python3 -S - "$UNAME_S" "$(uname -m)" "$QBE" "$TMP_DIR" <<'PYEOF'
 import os, resource, subprocess, sys, time
 
 os_name, arch, qbe, tmp_dir = sys.argv[1:5]
@@ -218,7 +218,7 @@ PYEOF
 fi
 
 # 1b. 1,000-level `else if` chains under a 4 MB stack (dev + --release).
-python3 - "$TMP_DIR/deep_else_if.pion" <<'PYEOF'
+python3 -S - "$TMP_DIR/deep_else_if.pion" <<'PYEOF'
 import sys
 n = 1000
 lines = ['fn stmt_chain(x : Int) -> Int {', '  let mut out = 0']
@@ -256,7 +256,7 @@ done
 "$PIONC" build --release -o "$TMP_DIR/cssapp_bin" "$TMP_DIR/app"
 OUT_XPKG="$("$TMP_DIR/cssapp_bin")"
 echo "p86 multi-pkg 4-path output: $OUT_XPKG"
-EXPECTED_XPKG="$(python3 - <<'PYEOF'
+EXPECTED_XPKG="$(python3 -S - <<'PYEOF'
 def parse_px(v, scale):
     a = v * scale + 3
     b = a ^ (scale + 7)

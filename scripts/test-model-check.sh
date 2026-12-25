@@ -36,7 +36,7 @@ run_timeout() {
     if command -v timeout >/dev/null 2>&1; then
         timeout "$@"
     else
-        python3 -c 'import subprocess, sys
+        python3 -S -c 'import subprocess, sys
 try: status = subprocess.run(sys.argv[2:], timeout=float(sys.argv[1])).returncode
 except subprocess.TimeoutExpired: status = 124
 sys.exit(status if status >= 0 else 128 - status)' "$@"

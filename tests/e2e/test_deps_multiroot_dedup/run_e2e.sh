@@ -58,7 +58,7 @@ mkpkg "$R/web" web web_t app
 
 # check_json <file> <expected packages, comma separated> [deps_skipped]
 check_json() {
-  python3 - "$@" <<'PYEOF'
+  python3 -S - "$@" <<'PYEOF'
 import json, sys
 d = json.load(open(sys.argv[1]))
 want = sys.argv[2].split(",")
@@ -102,7 +102,7 @@ for tgt in native wasm32; do
   grep -q '^test result: ok. 5 passed; 0 failed' "$TMP/s_$tgt.txt" || fail "$tgt text summary"
   # shellcheck disable=SC2086
   "$PIONC" test $TA --deps --no-run --json "$R/host" "$R/mobile" "$R/web" > "$TMP/s_$tgt.norun.json"
-  python3 - "$TMP/s_$tgt.norun.json" <<'PYEOF'
+  python3 -S - "$TMP/s_$tgt.norun.json" <<'PYEOF'
 import json, sys
 d = json.load(open(sys.argv[1]))
 assert d["ok"] is True and d["no_run"] is True, d
@@ -135,7 +135,7 @@ echo "2. root that is another root's dependency tested once (both orders) -> OK"
 # Before the dedup `-p app` selected `app` in every root and `-o` refused the
 # resulting 3 binaries.
 "$PIONC" test --no-run -p app -o "$TMP/app_test.bin" --json "$R/host" "$R/mobile" "$R/web" > "$TMP/p_o.json"
-python3 - "$TMP/p_o.json" "$TMP/app_test.bin" <<'PYEOF'
+python3 -S - "$TMP/p_o.json" "$TMP/app_test.bin" <<'PYEOF'
 import json, os, subprocess, sys
 d = json.load(open(sys.argv[1]))
 assert d["ok"] is True and d["packages"] == ["app"], d
@@ -153,7 +153,7 @@ printf 'import "kit"\n\n///|\ntest "core_kit" {\n  debug_assert(kit::kit_v() == 
 mkpkg "$D/host" host host_t core
 mkpkg "$D/web" web web_t core
 "$PIONC" test --deps --json "$D/host" "$D/core" "$D/web" > "$TMP/dv.json"
-python3 - "$TMP/dv.json" <<'PYEOF'
+python3 -S - "$TMP/dv.json" <<'PYEOF'
 import json, sys
 d = json.load(open(sys.argv[1]))
 assert d["ok"] is True, d
@@ -276,7 +276,7 @@ for tgt in native wasm32; do
   for kind in sparse checkouts; do
     ls -d "$CAS6"/git/$kind/*/ >/dev/null 2>&1 || fail "$tgt: no git $kind checkout (scenario not reached)"
   done
-  python3 - "$TMP/c_$tgt.json" <<'PYEOF'
+  python3 -S - "$TMP/c_$tgt.json" <<'PYEOF'
 import json, sys
 d = json.load(open(sys.argv[1]))
 assert d["ok"] is True, d

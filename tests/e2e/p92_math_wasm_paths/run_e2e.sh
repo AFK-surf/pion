@@ -145,7 +145,7 @@ node --input-type=module -e '
   process.stdout.write(runtime.getStdout());
 ' "$TMP_DIR/math_test.wasm" "$WASM_RT_WEB" > "$TMP_DIR/math_wasm_web.out"
 
-python3 - "$TMP_DIR/math_native.out" "$TMP_DIR/math_wasm_node.out" "$TMP_DIR/math_wasm_web.out" <<'PYEOF'
+python3 -S - "$TMP_DIR/math_native.out" "$TMP_DIR/math_wasm_node.out" "$TMP_DIR/math_wasm_web.out" <<'PYEOF'
 import math, struct, sys
 
 def f64_to_bits(v):
@@ -272,7 +272,7 @@ if [ "$ARITY_RC" -eq 0 ] || [ "$ARITY_BUILD_RC" -eq 0 ]; then
   echo "FAIL: expected E_ARITY_MISMATCH failure on bad math arity" >&2
   exit 1
 fi
-python3 - "$ARITY_JSON" <<'PYEOF'
+python3 -S - "$ARITY_JSON" <<'PYEOF'
 import json, sys
 d = json.loads(sys.argv[1])
 codes = [x["code"] for x in d["diagnostics"]]
@@ -563,7 +563,7 @@ make_dual_ws "$DIR_BETA"
 "$PIONC" build --target wasm32 -o "$TMP_DIR/ws_alpha.wasm" "$DIR_ALPHA/app"
 "$PIONC" build --target wasm32 -o "$TMP_DIR/ws_beta.wasm" "$DIR_BETA/app"
 
-python3 - "$TMP_DIR/ws_alpha_nat" "$TMP_DIR/ws_alpha_hot_nat" "$TMP_DIR/ws_beta_nat" "$TMP_DIR/ws_alpha.wasm" "$TMP_DIR/ws_beta.wasm" <<'PYEOF'
+python3 -S - "$TMP_DIR/ws_alpha_nat" "$TMP_DIR/ws_alpha_hot_nat" "$TMP_DIR/ws_beta_nat" "$TMP_DIR/ws_alpha.wasm" "$TMP_DIR/ws_beta.wasm" <<'PYEOF'
 import sys
 for p in sys.argv[1:]:
     data = open(p, "rb").read()
@@ -620,7 +620,7 @@ fi
 printf '%s' "$BARE_OUT" | grep -q 'at main.pion:2:' || { echo "FAIL: bare file panic expected 'at main.pion:2:', got '$BARE_OUT'" >&2; exit 1; }
 printf '%s' "$BARE_WASM_OUT" | grep -q 'at main.pion:2:' || { echo "FAIL: bare wasm panic expected 'at main.pion:2:', got '$BARE_WASM_OUT'" >&2; exit 1; }
 printf '%s' "$BARE_REL_WASM_OUT" | grep -q 'at main.pion:2:' || { echo "FAIL: bare rel wasm panic expected 'at main.pion:2:', got '$BARE_REL_WASM_OUT'" >&2; exit 1; }
-python3 - "$TMP_DIR/bare_nat" "$TMP_DIR/bare_rel_nat" "$TMP_DIR/bare.wasm" "$TMP_DIR/bare_rel.wasm" <<'PYEOF'
+python3 -S - "$TMP_DIR/bare_nat" "$TMP_DIR/bare_rel_nat" "$TMP_DIR/bare.wasm" "$TMP_DIR/bare_rel.wasm" <<'PYEOF'
 import sys
 for p in sys.argv[1:]:
     data = open(p, "rb").read()
@@ -738,7 +738,7 @@ set +e
 DIAG_JSON="$("$PIONC" check --json "$DIAG_WS")"
 BARE_DIAG_JSON="$("$PIONC" check --json "$BARE_DIR/diag_bare.pion")"
 set -e
-python3 - "$DIAG_JSON" "$DIAG_WS/pkg_a/src/lib.pion" "$DIAG_WS/pkg_b/src/lib.pion" "$BARE_DIAG_JSON" "$BARE_DIR/diag_bare.pion" <<'PYEOF'
+python3 -S - "$DIAG_JSON" "$DIAG_WS/pkg_a/src/lib.pion" "$DIAG_WS/pkg_b/src/lib.pion" "$BARE_DIAG_JSON" "$BARE_DIR/diag_bare.pion" <<'PYEOF'
 import json, sys
 d = json.loads(sys.argv[1])
 want_a, want_b = sys.argv[2], sys.argv[3]

@@ -213,7 +213,7 @@ bg_start() {
   elif command -v setsid >/dev/null 2>&1; then
     setsid env PION_BG_INHERIT_PG=1 "$@" > "$BG_LOG" 2>&1 &
   elif command -v python3 >/dev/null 2>&1; then
-    python3 -c 'import os, sys; os.setsid(); os.environ["PION_BG_INHERIT_PG"] = "1"; os.execvp(sys.argv[1], sys.argv[1:])' "$@" > "$BG_LOG" 2>&1 &
+    python3 -S -c 'import os, sys; os.setsid(); os.environ["PION_BG_INHERIT_PG"] = "1"; os.execvp(sys.argv[1], sys.argv[1:])' "$@" > "$BG_LOG" 2>&1 &
   else
     env PION_BG_INHERIT_PG=1 "$@" > "$BG_LOG" 2>&1 &
   fi

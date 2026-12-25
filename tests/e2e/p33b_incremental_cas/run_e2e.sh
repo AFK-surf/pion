@@ -24,7 +24,7 @@ mkdir -p "$PION_CACHE_DIR"
 
 # A successful downstream check must not survive a new private declaration
 # which would win name lookup. Exercise each command in its own CAS.
-python3 - "$PIONC" "$TMP_DIR" <<'PY'
+python3 -S - "$PIONC" "$TMP_DIR" <<'PY'
 import os
 from pathlib import Path
 import subprocess
@@ -488,7 +488,7 @@ cat > "$GC_WS/deadlib/pion.toml" <<'EOF'
 name = "deadlib"
 version = "0.1.0"
 EOF
-python3 - "$GC_WS/deadlib/src/lib.pion" <<'PYEOF'
+python3 -S - "$GC_WS/deadlib/src/lib.pion" <<'PYEOF'
 import sys
 payload = "DEAD_SENTINEL_P35B_" + ("Z" * 65536)
 with open(sys.argv[1], "w") as f:

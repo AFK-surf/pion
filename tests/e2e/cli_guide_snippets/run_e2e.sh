@@ -9,8 +9,8 @@
 #     argument parsing and fetch configuration (pion_same.py).
 set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
-python3 "$root/scripts/guide-snippets.py" --self-test
-python3 "$root/scripts/guide-snippets.py" --check
-python3 "$root/benchmarks/cli_rosetta/pion_same.py" --self-test
-python3 "$root/benchmarks/cli_rosetta/pion_same.py"
+python3 -S "$root/scripts/guide-snippets.py" --self-test
+python3 -S "$root/scripts/guide-snippets.py" --check
+python3 -S "$root/benchmarks/cli_rosetta/pion_same.py" --self-test
+python3 -S "$root/benchmarks/cli_rosetta/pion_same.py"
 echo "[PASS] cli guide snippets + cli_rosetta implementations"

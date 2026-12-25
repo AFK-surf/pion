@@ -482,7 +482,7 @@ fn main(world : World) -> Unit {
   io_println(world, out)
 }
 EOF
-WANT_BCE="$(python3 - <<'PY'
+WANT_BCE="$(python3 -S - <<'PY'
 import struct
 M64=(1<<64)-1
 def s64(x):

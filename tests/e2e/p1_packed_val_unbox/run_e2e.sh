@@ -766,7 +766,7 @@ pub fn main(w : World) -> Int {
 EOF
   OUT_PROF="$(env -u PION_RT_LIB "$PIONC" run --release --profile=all --profile-out "$TMP_DIR/val_prof.json" "$TMP_DIR/val_baseline.pion" | head -n 1)"
   [ "$OUT_PROF" = "151308080" ] || { echo "FAIL val_baseline output: $OUT_PROF" >&2; exit 1; }
-  python3 - "$TMP_DIR/val_prof.json" << 'PY'
+  python3 -S - "$TMP_DIR/val_prof.json" << 'PY'
 import json, sys
 d = json.load(open(sys.argv[1]))
 m = d["managed"]

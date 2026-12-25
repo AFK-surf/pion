@@ -35,7 +35,7 @@ mkdir -p "$PION_CACHE_DIR"
 
 echo "=== E2E: p137_rc_crossblock_borrow ==="
 
-python3 - "$TMP_DIR/p137.pion" <<'PY'
+python3 -S - "$TMP_DIR/p137.pion" <<'PY'
 import sys
 
 lines = []
@@ -721,7 +721,7 @@ fi
 # 2b. Exact RC & zero-leak check via --profile=alloc,rc --retained.
 if [ -f "$ROOT_DIR/out/libpionrt_prof.a" ] || [ -n "${PION_RT_PROF_LIB:-}" ]; then
   PROF_JSON="$("$PIONC" run --profile=alloc,rc --retained --sample-rate 1 --json "$TMP_DIR/p137.pion")"
-  printf '%s' "$PROF_JSON" | python3 -c '
+  printf '%s' "$PROF_JSON" | python3 -S -c '
 import json, sys
 d = json.load(sys.stdin)
 m = d["managed"]

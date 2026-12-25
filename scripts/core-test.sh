@@ -9,7 +9,7 @@ ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 PIONC="$(CDPATH= cd -- "$(dirname -- "$PIONC")" && pwd)/$(basename -- "$PIONC")"
 
 cd "$ROOT_DIR"
-exec python3 - "$PIONC" <<'PY'
+exec python3 -S - "$PIONC" <<'PY'
 import glob, json, os, re, subprocess, sys
 
 pionc = sys.argv[1]

@@ -381,7 +381,7 @@ echo "1b. Native dev -> OK"
 
 # 2. SSA audit: Array[Int8] loadsb, Array[Float] elem_flags=4 + shl 2 + loads/stores
 "$PIONC" build --release --emit-ssa "$TMP_DIR/p75a.ssa" --emit-asm "$TMP_DIR/p75a_host.s" "$TMP_DIR/main.pion"
-python3 - "$TMP_DIR/p75a.ssa" "$TMP_DIR/p75a_host.s" "$(uname -m)" <<'SSA_AUDIT'
+python3 -S - "$TMP_DIR/p75a.ssa" "$TMP_DIR/p75a_host.s" "$(uname -m)" <<'SSA_AUDIT'
 import sys, re
 ssa = open(sys.argv[1]).read()
 def fn_body(name):
@@ -434,7 +434,7 @@ pub fn main(world : World) -> Int {
 }
 EOF
 "$PIONC" build --release -o "$TMP_DIR/p75a_rss" "$TMP_DIR/rss.pion"
-python3 - "$TMP_DIR/p75a_rss" <<'RSS_CHK'
+python3 -S - "$TMP_DIR/p75a_rss" <<'RSS_CHK'
 import os, resource, subprocess, sys
 out = subprocess.check_output([sys.argv[1]], text=True).strip()
 assert out == "4", f"expected 4, got {out!r}"

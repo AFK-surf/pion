@@ -331,7 +331,7 @@ trace_release() {
 }
 snapshot() {
   trace_release --write-reach "$R/$1.json" "$R/$2"
-  python3 -I - "$R/$1.json" "$2" <<'PY'
+  python3 -SI - "$R/$1.json" "$2" <<'PY'
 import json, sys
 snap = json.load(open(sys.argv[1]))
 assert snap["verified"] and any(p["package"] == sys.argv[2] and p["tests"] for p in snap["packages"]), snap
@@ -413,7 +413,7 @@ expect_line "$log" "pkg=cdep REBUILD_REACH" explicit
 expect_line "$log" "testmeta=capp REBUILD_REACH" explicit
 PION_CAS_TRACE=1 "$PIONC" test --release --json --affected-from "$R/native.json" "$R/capp" > "$R/selected.json" 2> "$log"
 reject_line "$log" reach_mismatch affected
-python3 -I - "$R/selected.json" "$R/native.json" <<'PY'
+python3 -SI - "$R/selected.json" "$R/native.json" <<'PY'
 import json, sys
 result = json.load(open(sys.argv[1]))
 assert result["ok"] and result["selection"]["baseline"] == sys.argv[2], result

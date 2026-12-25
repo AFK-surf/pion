@@ -190,7 +190,7 @@ fi
 
 # 1., 2b-direct, 2c (frames, layout), 3., 4., 5.: one Python process; it also
 # writes the fixture, the runtime mutants and (Linux) their ELF form.
-python3 -E "$DIR/p120_batch.py" static "$DIR" "$TMP_DIR" "$QBE" "$PIONC" "$ROOT_DIR" "$CLANG_BIN" "$SKIP_SEED" "$SAN_QBE" "$RUN"
+python3 -SE "$DIR/p120_batch.py" static "$DIR" "$TMP_DIR" "$QBE" "$PIONC" "$ROOT_DIR" "$CLANG_BIN" "$SKIP_SEED" "$SAN_QBE" "$RUN"
 F="$TMP_DIR/fix dir"
 read -r NCALLS < "$TMP_DIR/ncalls"
 
@@ -473,7 +473,7 @@ elif [ "$HOST_S/$HOST_M" = "Darwin/arm64" ] && [ "${PION_OFFLOAD_ONLY:-0}" != 1 
 fi
 
 # The checks of everything cc / clang / lld-link built above, in one process.
-python3 -E "$DIR/p120_batch.py" verify "$@"
+python3 -SE "$DIR/p120_batch.py" verify "$@"
 printf '%s' "$DONE"
 if [ "$SKIP_SEED" = 1 ]; then
   echo "p120 benchmarks (seed skipped on Windows PE): amd64_win frames OK; amd64_sysv without xmm saves; xmm0..xmm5-only code saves nothing; mixed alloc4+alloc8(+alloc16) aligned across all 6 targets"

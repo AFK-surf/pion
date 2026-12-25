@@ -32,7 +32,7 @@ SRC="$DIR/p107.pion"
 # 1. SSA stride checks: plain struct Array[Pair[Int, Int]] uses pointer storage (w 1),
 #    while explicit val struct Array[ValIntPair] keeps flat 16B stride (w 16).
 "$PIONC" build --release --emit-ssa "$TMP_DIR/p107.ssa" "$SRC"
-python3 - "$TMP_DIR/p107.ssa" <<'PYEOF'
+python3 -S - "$TMP_DIR/p107.ssa" <<'PYEOF'
 import sys, re
 ssa = open(sys.argv[1]).read()
 m = re.search(r"function [^\n]*\$[^\s(]*make_flat_int_pairs\([^\n]*\)\s*\{(.*?)\n\}", ssa, re.S)
