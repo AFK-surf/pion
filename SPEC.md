@@ -96,6 +96,8 @@ This spec is the **single source of truth** shared by `runtime/`, `vendor/qbe/`,
        so elements released on any thread keep an atomic RC.
        Bare `Array` / `Map` outside a `Mutex`, `Ptr` and closures stay `!Send`.
      - Capturing a non-`Send` variable in `spawn` or sending a non-`Send` value over `Channel[T]` is a compile-time error (`E_NOT_SEND`).
+     - A `let` without a type is judged by the type its later uses give it (`let xs = []; xs.push(v)`, `let mut x = Ok(1); x = Err(e)`), from the `let` on, as if that type were written there:
+       whether it may cross a thread, is uniquely owned, or may leave or enter a lock callback does not depend on writing the type.
      - **Mutable top-level `!Send` globals across threads**: accessing a mutable or escaping `!Send` top-level `let` binding from `spawn` — whether directly,
        through a helper function/method/trait `impl` (including custom `Eq` `==`/`!=` and omitted default-parameter expressions), via a top-level function value (`spawn(s, work)`),
        via a local or top-level closure (even with `move`), or across packages (persisted in `.pionsig` and `.pionstub` via `// @pion-mut-global <key>`) — or shipping a `!Send` value/closure retaining such access over `Channel::send` or `Mutex::new`,

@@ -8615,6 +8615,7 @@ fn infer_refine_binding(tc : TypeChecker, env : Env, name : String, new_ty : Ty)
         tc_check_late_map_key(tc, env, new_ty, b.decl_span)
         tc.infer_pending.remove(key)
         tc.let_infer.set(key, new_ty)
+        tc_late_let(tc, env, key, b.ty, new_ty)
         env.sc.binds[slot] = VarBinding::{
           name: b.name,
           ty: new_ty,
@@ -8783,6 +8784,32 @@ fn tc_fill_pat(tc : TypeChecker, t : Ty, pat : Pattern, name : String, want : Ty
 }
 
 ///|
+/// The `let` at `key`, bound as `was` until now, has type `ty`. What was judged meanwhile
+/// (whether it is still uniquely owned, what a lock may hold) took the unknown part for
+/// `Send`: when it is not, the declaration is checked once more with the type written there.
+/// Every declaration that starts a thread or calls a lock tracks ownership (`stmts_has_move`).
+fn tc_late_let(tc : TypeChecker, env : Env, key : Int64, was : Ty, ty : Ty) -> Unit {
+  if tc.late_pass || !env.track_unique || ty_fill_is_send(tc, was, ty) { return }
+  tc.late_tys.set(key, ty)
+  tc.late_again = true
+}
+
+///|
+/// Whether every part of `ty` that `was` left unknown is `Send`.
+fn ty_fill_is_send(tc : TypeChecker, was : Ty, ty : Ty) -> Bool {
+  match (was, ty) {
+    (TError, _) => is_send_ty(tc, ty, [])
+    (TArray(a), TArray(b)) | (TFixedArray(a), TFixedArray(b)) | (TImmArray(a), TImmArray(b)) | (TOption(a), TOption(b)) => ty_fill_is_send(tc, a, b)
+    (TMap(a, c), TMap(b, d)) | (TResult(a, c), TResult(b, d)) => ty_fill_is_send(tc, a, b) && ty_fill_is_send(tc, c, d)
+    (TTuple(xs), TTuple(ys)) if xs.length() == ys.length() => {
+      for i, x in xs { if !ty_fill_is_send(tc, x, ys[i]) { return false } }
+      true
+    }
+    _ => !ty_has_unresolved(was)
+  }
+}
+
+///|
 /// Lengths of the lists a declaration's check adds to, taken before it (`tc_end_decl`).
 struct DeclMark {
   diags : Int
@@ -8793,6 +8820,7 @@ struct DeclMark {
   gcall_sites : Int
   gcalls : Int
   closures : Int
+  had_locks : Bool
 }
 
 ///|
@@ -8807,6 +8835,7 @@ fn tc_decl_mark(tc : TypeChecker) -> DeclMark {
     gcall_sites: tc.generic_call_sites.length(),
     gcalls: tc.pending_gcalls.length(),
     closures: tc.unres_closures.length(),
+    had_locks: tc.lock_sites is Some(_),
   }
 }
 
@@ -8816,9 +8845,21 @@ fn tc_decl_mark(tc : TypeChecker) -> DeclMark {
 /// check found stands. Otherwise every type the code generator reads is now final, so what
 /// must see final types (such as `Send` over bindings typed late) belongs here.
 fn tc_end_decl(tc : TypeChecker, m : DeclMark, sp : Span) -> Bool {
-  let again = tc.late_again && !tc.late_pass && tc.diagnostics.length() == m.diags
+  let mut again = tc.late_again && !tc.late_pass
   tc.late_again = false
+  let mut i = m.diags
+  // An error stands, unless a type still unknown then may have caused it.
+  while again && i < tc.diagnostics.length() {
+    again = tc.diagnostics[i].code == "E_NOT_SEND"
+    i = i + 1
+  }
   if again {
+    // What the dropped errors registered goes with them, so the second check reports it anew.
+    for k in m.diags..<tc.diagnostics.length() {
+      for e in tc.diagnostics[k].edits { tc.edit_keys.remove(tc_edit_key(e)) }
+    }
+    tc.diagnostics.truncate(m.diags)
+    if !m.had_locks { tc.lock_sites = None }
     tc.late_decls = tc.late_decls + 1
     tc.embed_reqs.truncate(m.embeds)
     tc.unsafe_sites.truncate(m.sites)
@@ -9549,7 +9590,7 @@ fn check_let(
   hint : Option[Ty],
 ) -> Ty {
   let ann_opt : Option[Ty] = match ty_expr {
-    TyMissing(_) => None
+    TyMissing(_) => if tc.late_pass { tc.late_tys.get(span_idx_lookup_base(tc.span_idx, sp)) } else { None }
     _ => Some(resolve_type_expr(tc, ty_expr, env.type_params))
   }
   let exp = match ann_opt {
