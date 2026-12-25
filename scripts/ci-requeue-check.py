@@ -30,9 +30,33 @@ def same_change(head, queued):
         files = commit["files"]
         if not files or len(files) >= 3000 or any(not f.get("patch") for f in files):
             raise ValueError("incomplete patch for " + commit["sha"])
-        return sorted((f["filename"], f["patch"]) for f in files)
+        # Compare the changed lines only, in any order: the queue rebases, which moves the
+        # line numbers and function names of `@@` headers, the context and, among equal
+        # lines, which of them the diff marks.
+        rows = [(f["filename"], f.get("status") or "", f.get("previous_filename") or "",
+                 sorted(line for line in f["patch"].split("\n") if line[:1] in ("+", "-")))
+                for f in files]
+        if not all(row[3] for row in rows):
+            raise ValueError("patch without changed lines for " + commit["sha"])
+        return sorted(rows)
 
     return patches(head) == patches(queued)
+
+
+def was_queued(head, queued, head_seen, run_created):
+    """Whether the queue run `queued`, created at run_created, tested the PR head `head`.
+
+    head_seen is when CI first ran on `head` (None: never). A head that CI saw before the
+    queue run is the one that was queued, whatever the patches look like. A head that came
+    later is another change if its changed lines differ. Raises when neither is known.
+    """
+    if head_seen and head_seen < run_created:
+        return True
+    if same_change(head, queued):
+        return True
+    if not head_seen:
+        raise ValueError("cannot tell whether %s was queued: no CI run of it" % head["sha"])
+    return False
 
 
 def seconds(item):
@@ -286,8 +310,11 @@ def check(repo, pr, head, upstream_fix=None):
             continue
         if run["conclusion"] in ("success", "skipped") and run["run_attempt"] == 1:
             continue
-        candidate = candidate or commit(head)
-        if same_change(candidate, commit(run["head_sha"])):
+        if candidate is None:
+            candidate = commit(head)
+            seen = min((r["created_at"] for r in listing(
+                "actions/runs?head_sha=" + head.lower(), "workflow_runs")), default=None)
+        if was_queued(candidate, commit(run["head_sha"]), seen, run["created_at"]):
             if run["run_attempt"] != 1:
                 return False, run["html_url"] + " queue run was re-run"
             matches.append(run)
@@ -316,7 +343,7 @@ def check(repo, pr, head, upstream_fix=None):
 
 def self_test():
     def commit(tree, patch):
-        return {"commit": {"tree": {"sha": tree}}, "files": [{"filename": "a", "patch": patch}]}
+        return {"sha": tree, "commit": {"tree": {"sha": tree}}, "files": [{"filename": "a", "patch": "+" + patch}]}
 
     def step(name, result="failure"):
         return {"name": name, "conclusion": result}
@@ -401,6 +428,40 @@ def self_test():
         actual, why = decide(matches, jobs, {"lane": 118})
         if actual != expected:
             sys.exit("[FAIL] %s: %s" % (name, why))
+
+    # Queue run 51687580957 of #1396: rebased over a change above it in the same file.
+    def patched(patch, **more):
+        return {"sha": "s", "commit": {"tree": {"sha": patch}},
+                "files": [dict({"filename": "SPEC.md", "status": "modified", "patch": patch}, **more)]}
+
+    before, after = "2026-01-01T00:00:00Z", "2026-01-01T02:00:00Z"
+    queued_at = "2026-01-01T01:00:00Z"
+    old = patched("@@ -6306,2 +6306,3 @@ fn a\n x\n+new\n y")
+    moved = patched("@@ -6325,2 +6325,3 @@ fn b\n z\n+new\n y")
+    slid = patched("@@ -1 +1,3 @@\n+a\n+b\n a")
+    slid2 = patched("@@ -1 +1,3 @@\n a\n+b\n+a")
+    other = patched("@@ -6306,2 +6306,3 @@ fn a\n x\n+fixed\n y")
+    queue = [
+        ("moved lines", old, moved, after, True),
+        ("moved lines, head never seen", old, moved, None, True),
+        ("equal lines marked differently", slid, slid2, after, True),
+        ("new head", old, other, after, False),
+        ("added, not removed", old, patched("@@ -1 +1 @@\n-new"), after, False),
+        ("other file", old, patched("@@ -1 +1 @@\n+new", filename="x"), after, False),
+        ("mode of change", old, patched("@@ -1 +1 @@\n+new", status="added"), after, False),
+        ("queued head, unlike patch", old, other, before, True),
+        ("queued head, no patch", old, patched(None), before, True),
+        ("unlike patch, head never seen", old, other, None, ValueError),
+        ("no patch", old, patched(None), after, ValueError),
+        ("no changed line", old, patched("@@ -1 +1 @@\n x"), after, ValueError),
+    ]
+    for name, mine, theirs, seen, expected in queue:
+        try:
+            actual = was_queued(mine, theirs, seen, queued_at)
+        except ValueError:
+            actual = ValueError
+        if actual != expected:
+            sys.exit("[FAIL] %s: %s" % (name, actual))
 
     if decide(["run", "retry"], [starved()], {"lane": 117})[0]:
         sys.exit("[FAIL] platform-starved second retry")
@@ -539,7 +600,7 @@ def self_test():
     _, why = decide_upstream_fix(fix, evidence(head_runs=head_runs("skipped")))
     if win not in why or "ci:windows" not in why:
         sys.exit("[FAIL] missing job named: " + why)
-    print("[PASS] ci-requeue-check: %d cases" % (len(cases) + len(starvation) + 1 +
+    print("[PASS] ci-requeue-check: %d cases" % (len(cases) + len(queue) + len(starvation) + 1 +
                                                 len(post_complete) + 1 + len(upstream) + 1))
 
 
