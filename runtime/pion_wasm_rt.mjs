@@ -3729,6 +3729,63 @@ export async function runPionTestBatch(argv, fs, timed = false) {
   return 0;
 }
 
+// Internal multi-module batch runner (not a user CLI):
+//   node pion_wasm_rt.mjs --pion-run-batch <token>
+// Reads one JSON object per line from stdin: {"wasm":"<path>","args":[...]}
+// Caches compiled WebAssembly.Module by (path, size, mtimeMs) while giving
+// every entry a fresh createPionRuntime + WebAssembly.Instance (fresh linear
+// memory, globals and data segments). Emits one receipt line per entry:
+//   <token>\t<index>\t<exit code>\t<chunks>\n
+// using the same `o<hex>` / `e<hex>` chunk encoding as `--pion-test-batch`.
+export async function runPionRunBatch(argv, fs) {
+  const [token] = argv;
+  if (!token) {
+    process.stderr.write("usage: node pion_wasm_rt.mjs --pion-run-batch <token>\n");
+    return 2;
+  }
+  const crypto = HAS_GET_BUILTIN ? undefined : await import("node:crypto");
+  const raw = fs.readFileSync(0, "utf8");
+  const lines = raw.split(/\r?\n/).filter((l) => l.length > 0);
+  const modCache = new Map();
+  const hex = (s) => Buffer.from(s, "utf8").toString("hex");
+  for (let i = 0; i < lines.length; i++) {
+    const chunks = [];
+    const out = (s) => { if (s.length > 0) chunks.push("o" + hex(s)); };
+    let code = 1;
+    try {
+      const spec = JSON.parse(lines[i]);
+      const wasmPath = spec.wasm;
+      const args = [wasmPath, ...(Array.isArray(spec.args) ? spec.args : [])];
+      const st = fs.statSync(wasmPath);
+      const cacheKey = `${wasmPath}\0${st.size}\0${st.mtimeMs}`;
+      let entry = modCache.get(cacheKey);
+      if (!entry) {
+        const wasmBytes = fs.readFileSync(wasmPath);
+        const mod = await WebAssembly.compile(wasmBytes);
+        entry = { wasmBytes, mod };
+        modCache.set(cacheKey, entry);
+      }
+      const rt = createPionRuntime({
+        fs, crypto, args, wasmBytes: entry.wasmBytes,
+        print: out,
+        println: (s) => out(s + "\n"),
+        eprintln: (s) => { chunks.push("e" + hex(s)); },
+      });
+      const instance = await WebAssembly.instantiate(entry.mod, rt.imports);
+      rt.bindExports(instance.exports);
+      const mainFn = instance.exports.main || instance.exports._start || instance.exports.pion_main;
+      if (typeof mainFn !== "function") throw new Error("Wasm module does not export main()");
+      const rc = mainFn(args.length | 0, 0n);
+      code = typeof rc === "number" ? rc | 0 : 0;
+    } catch (err) {
+      chunks.push("e" + hex(err && err.stack ? err.stack : String(err)));
+      code = 1;
+    }
+    process.stdout.write(`${token}\t${i}\t${code}\t${chunks.join(",")}\n`);
+  }
+  return 0;
+}
+
 // In eval/print mode argv[1] is user data, even when it names this module.
 // Older Node versions lack import.meta.main, so check interpreter flags there.
 function isNodeEvalInvocation(execArgv) {
@@ -3787,6 +3844,17 @@ if (isCliEntry) {
             process.exitCode = 1;
           },
         );
+      } else if (wasmPath === "--pion-run-batch") {
+        runPionRunBatch(
+          process.argv.slice(3),
+          fsMod || getBuiltin("node:fs"),
+        ).then(
+          (code) => { process.exitCode = code; },
+          (err) => {
+            process.stderr.write((err && err.stack ? err.stack : String(err)) + "\n");
+            process.exitCode = 1;
+          },
+        );
       } else {
         const progArgs = process.argv.slice(2);
         try {
@@ -3828,6 +3896,10 @@ if (isCliEntry) {
           fsAsync,
           wasmPath === "--pion-test-batch-timed",
         );
+        return;
+      }
+      if (wasmPath === "--pion-run-batch") {
+        process.exitCode = await runPionRunBatch(process.argv.slice(3), fsAsync);
         return;
       }
       const { exitCode } = await runWasmFile(wasmPath, progArgs);

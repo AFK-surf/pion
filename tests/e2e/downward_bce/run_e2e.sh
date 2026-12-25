@@ -215,20 +215,54 @@ PY
 if command -v node >/dev/null 2>&1; then
   WASM_RT="$ROOT_DIR/runtime/pion_wasm_rt.mjs"
   "$PIONC" build --release --target wasm32 -o "$TMP_DIR/app_rel.wasm" "$TMP_DIR/app.pion"
-  WOUT="$(node "$WASM_RT" "$TMP_DIR/app_rel.wasm" ok)"
-  [ "$WOUT" = "$WANT" ] || fail "wasm32 ok printed '$WOUT', want '$WANT'"
+  WASM_BATCH_TSV="$TMP_DIR/wasm_batch_1.tsv"
+  : > "$WASM_BATCH_TSV"
+  printf 'ok\t%s\t%s\t\t\n' "$TMP_DIR/app_rel.wasm" "$WANT" >> "$WASM_BATCH_TSV"
   check_wasm_oob() {
     case_name="$1"
     idx="$2"
     len="$3"
     bin="$4"
-    set +e
-    err="$(node "$WASM_RT" "$bin" "$case_name" 2>&1)"
-    rc=$?
-    set -e
-    if [ "$rc" -eq 0 ] || ! printf '%s' "$err" | grep -qF "index out of bounds: idx=${idx}, len=${len}"; then
-      fail "wasm32 case $case_name: rc=$rc output='$err' (want non-zero and 'index out of bounds: idx=${idx}, len=${len}')"
-    fi
+    printf 'oob\t%s\t%s\t%s\t%s\n' "$bin" "$case_name" "$idx" "$len" >> "$WASM_BATCH_TSV"
+  }
+  flush_wasm_batch() {
+    python3 -S - "$WASM_RT" "$WASM_BATCH_TSV" <<'PYEOF'
+import json, subprocess, sys
+rt, tsv = sys.argv[1], sys.argv[2]
+rows = [line.rstrip("\n").split("\t") for line in open(tsv, encoding="utf-8") if line.strip()]
+tok = "DOWNWARD_BCE_WASM"
+stdin = "".join(
+    json.dumps({"wasm": bin_p, "args": ["ok" if kind == "ok" else case_or_want]}) + "\n"
+    for kind, bin_p, case_or_want, _, _ in rows
+)
+r = subprocess.run(["node", rt, "--pion-run-batch", tok], input=stdin, capture_output=True, text=True)
+assert r.returncode == 0, f"wasm32 batch failed rc={r.returncode}: {r.stderr}"
+receipts = {}
+for line in r.stdout.splitlines():
+    parts = line.split("\t", 3)
+    if len(parts) == 4 and parts[0] == tok:
+        receipts[int(parts[1])] = (int(parts[2]), parts[3])
+assert len(receipts) == len(rows), (len(receipts), len(rows))
+for i, (kind, bin_p, case_or_want, idx, length) in enumerate(rows):
+    rc, chunks_s = receipts[i]
+    out_b = bytearray()
+    err_lines = []
+    if chunks_s:
+        for ch in chunks_s.split(","):
+            if ch.startswith("o"):
+                out_b.extend(bytes.fromhex(ch[1:]))
+            elif ch.startswith("e"):
+                err_lines.append(bytes.fromhex(ch[1:]).decode("utf-8", "replace"))
+    if kind == "ok":
+        wout = bytes(out_b).decode("utf-8", "replace").rstrip("\r\n")
+        assert rc == 0 and wout == case_or_want, f"FAIL: wasm32 ok printed '{wout}', want '{case_or_want}' (rc={rc} err={err_lines})"
+    else:
+        want_msg = f"index out of bounds: idx={idx}, len={length}"
+        err = "\n".join(err_lines)
+        if rc == 0 or want_msg not in err:
+            sys.exit(f"FAIL: wasm32 case {case_or_want}: rc={rc} output='{err}' (want non-zero and '{want_msg}')")
+PYEOF
+    : > "$WASM_BATCH_TSV"
   }
   check_wasm_oob cond_k_underflow -2147483647 1 "$TMP_DIR/app_rel.wasm"
   check_wasm_oob entry_wrap -2147483648 3 "$TMP_DIR/app_rel.wasm"
@@ -236,6 +270,7 @@ if command -v node >/dev/null 2>&1; then
   check_wasm_oob lower_oob -1 3 "$TMP_DIR/app_rel.wasm"
   check_wasm_oob rhs_adj_wrap -2147483648 4 "$TMP_DIR/app_rel.wasm"
   check_wasm_oob shrunk 2 2 "$TMP_DIR/app_rel.wasm"
+  flush_wasm_batch
 
   cat > "$TMP_DIR/wasm_containers.pion" <<'EOF'
 val struct Pair {
@@ -379,8 +414,7 @@ EOF
   "$PIONC" build --release -o "$TMP_DIR/wc_nat" "$TMP_DIR/wasm_containers.pion"
   "$PIONC" build --release --target wasm32 -o "$TMP_DIR/wc_rel.wasm" "$TMP_DIR/wasm_containers.pion"
   NAT_WC="$("$TMP_DIR/wc_nat" ok)"
-  WASM_WC="$(node "$WASM_RT" "$TMP_DIR/wc_rel.wasm" ok)"
-  [ "$WASM_WC" = "$NAT_WC" ] || fail "wasm32 containers ok printed '$WASM_WC', want '$NAT_WC'"
+  printf 'ok\t%s\t%s\t\t\n' "$TMP_DIR/wc_rel.wasm" "$NAT_WC" >> "$WASM_BATCH_TSV"
   check_wasm_oob bytes_set_oob 4 4 "$TMP_DIR/wc_rel.wasm"
   check_wasm_oob str_oob 3 3 "$TMP_DIR/wc_rel.wasm"
   check_wasm_oob flat_oob 1 1 "$TMP_DIR/wc_rel.wasm"
@@ -388,6 +422,7 @@ EOF
   check_wasm_oob bytesview_oob 2 2 "$TMP_DIR/wc_rel.wasm"
   check_wasm_oob bytes_read_u32_oob 4 6 "$TMP_DIR/wc_rel.wasm"
   check_wasm_oob bytes_read_u64_oob 8 10 "$TMP_DIR/wc_rel.wasm"
+  flush_wasm_batch
   echo "4. wasm32 --release Node parity & 13 OOB/wrap/shrunk trap cases -> OK"
 fi
 echo "=== downward_bce: ALL PASSED ==="

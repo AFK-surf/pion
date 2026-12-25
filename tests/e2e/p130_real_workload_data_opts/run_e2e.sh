@@ -107,6 +107,8 @@ check_programs() {
 expected_count=$1
 shift
 N=0
+WASM_BATCH_TSV="$TMP_DIR/wasm_batch_$$.tsv"
+: > "$WASM_BATCH_TSV"
 for PROG in "$@"; do
   SRC="$GEN/$PROG.pion"
   EXP="$GEN/$PROG.expected"
@@ -131,9 +133,7 @@ for PROG in "$@"; do
       case "$PROG" in
         sparse | sparsecap) python3 -SE "$DIR/check.py" wasm "$PROG" "$BASE.wasm" "$GEN" ;;
       esac
-      node "$WASM_RT" "$BASE.wasm" > "$BASE.wout" 2> "$BASE.werr"
-      same_output "$PROG $MODE Wasm32" "$EXP" "$BASE.wout"
-      no_stderr "$PROG $MODE Wasm32" "$BASE.werr"
+      printf '%s\t%s\t%s\n' "$PROG $MODE Wasm32" "$BASE.wasm" "$EXP" >> "$WASM_BATCH_TSV"
     fi
     echo "p130 $PROG $MODE: output matches the reference (native=$HOST_CHECKS, Wasm32=$RUN_WASM)"
   done
@@ -155,6 +155,39 @@ for PROG in "$@"; do
       ;;
   esac
 done
+if [ "$RUN_WASM" = 1 ] && [ -s "$WASM_BATCH_TSV" ]; then
+  python3 -S - "$WASM_RT" "$WASM_BATCH_TSV" <<'PYEOF'
+import json, subprocess, sys
+rt, tsv = sys.argv[1], sys.argv[2]
+rows = [line.rstrip("\n").split("\t", 2) for line in open(tsv, encoding="utf-8") if line.strip()]
+tok = "P130_WASM_BATCH"
+stdin = "".join(json.dumps({"wasm": wasm, "args": []}) + "\n" for _, wasm, _ in rows)
+r = subprocess.run(["node", rt, "--pion-run-batch", tok], input=stdin, capture_output=True, text=True)
+assert r.returncode == 0, f"p130 wasm batch failed rc={r.returncode}: {r.stderr}"
+receipts = {}
+for line in r.stdout.splitlines():
+    parts = line.split("\t", 3)
+    if len(parts) == 4 and parts[0] == tok:
+        receipts[int(parts[1])] = (int(parts[2]), parts[3])
+assert len(receipts) == len(rows), (len(receipts), len(rows))
+for i, (label, wasm, exp_path) in enumerate(rows):
+    rc, chunks_s = receipts[i]
+    out_b = bytearray()
+    err_lines = []
+    if chunks_s:
+        for ch in chunks_s.split(","):
+            if ch.startswith("o"):
+                out_b.extend(bytes.fromhex(ch[1:]))
+            elif ch.startswith("e"):
+                err_lines.append(bytes.fromhex(ch[1:]).decode("utf-8", "replace"))
+    if rc != 0 or err_lines:
+        sys.exit(f"FAIL: p130 {label} rc={rc} stderr={err_lines!r}")
+    want = open(exp_path, "rb").read()
+    got = bytes(out_b)
+    if not got or got != want:
+        sys.exit(f"FAIL: p130 {label} output differs from the reference")
+PYEOF
+fi
 [ "$N" -eq "$expected_count" ]
 }
 

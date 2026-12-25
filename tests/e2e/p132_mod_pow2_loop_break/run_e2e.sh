@@ -83,6 +83,8 @@ HAVE_NODE=0
 command -v node >/dev/null 2>&1 && HAVE_NODE=1
 
 N=0
+WASM_BATCH_TSV="$TMP_DIR/wasm_batch_main.tsv"
+: > "$WASM_BATCH_TSV"
 for PROG in modpow loops edge; do
   SRC="$TMP_DIR/$PROG.pion"
   REF="$TMP_DIR/$PROG.expected"
@@ -112,17 +114,48 @@ for PROG in modpow loops edge; do
     if [ "$HAVE_NODE" -eq 1 ]; then
       fresh_cas
       "$PIONC" build $FLAG --target wasm32 -o "$BASE.wasm" "$SRC"
-      set +e
-      node "$WASM_RT" "$BASE.wasm" > "$BASE.wout" 2> "$BASE.werr"
-      RC=$?
-      set -e
-      check "$PROG $MODE Wasm32" "$REF" "$BASE.wout" "$BASE.werr" "$RC"
+      printf '%s\t%s\t%s\n' "$PROG $MODE Wasm32" "$BASE.wasm" "$REF" >> "$WASM_BATCH_TSV"
       LEGS="$LEGS + Wasm32"
     fi
     echo "p132 $PROG $MODE: $LEGS output equals the reference"
   done
   N=$((N + 1))
 done
+if [ "$HAVE_NODE" -eq 1 ] && [ -s "$WASM_BATCH_TSV" ]; then
+  python3 -S - "$WASM_RT" "$WASM_BATCH_TSV" <<'PYEOF'
+import json, subprocess, sys
+rt, tsv = sys.argv[1], sys.argv[2]
+rows = [line.rstrip("\n").split("\t", 2) for line in open(tsv, encoding="utf-8") if line.strip()]
+tok = "P132_WASM_BATCH"
+stdin = "".join(json.dumps({"wasm": wasm, "args": []}) + "\n" for _, wasm, _ in rows)
+r = subprocess.run(["node", rt, "--pion-run-batch", tok], input=stdin, capture_output=True, text=True)
+assert r.returncode == 0, f"p132 wasm batch failed rc={r.returncode}: {r.stderr}"
+receipts = {}
+for line in r.stdout.splitlines():
+    parts = line.split("\t", 3)
+    if len(parts) == 4 and parts[0] == tok:
+        receipts[int(parts[1])] = (int(parts[2]), parts[3])
+assert len(receipts) == len(rows), (len(receipts), len(rows))
+for i, (label, wasm, ref_path) in enumerate(rows):
+    rc, chunks_s = receipts[i]
+    out_b = bytearray()
+    err_lines = []
+    if chunks_s:
+        for ch in chunks_s.split(","):
+            if ch.startswith("o"):
+                out_b.extend(bytes.fromhex(ch[1:]))
+            elif ch.startswith("e"):
+                err_lines.append(bytes.fromhex(ch[1:]).decode("utf-8", "replace"))
+    if rc != 0:
+        sys.exit(f"FAIL: p132 {label} exited {rc}: {err_lines!r}")
+    if err_lines:
+        sys.exit(f"FAIL: p132 {label} wrote to stderr: {err_lines!r}")
+    ref = open(ref_path, "rb").read()
+    got = bytes(out_b)
+    if not ref or not got or got != ref:
+        sys.exit(f"FAIL: p132 {label} stdout differs from the reference (or is empty)")
+PYEOF
+fi
 [ "$N" -eq 3 ]
 
 # Divisors narrowed to 0 are a division by zero, never folded: `#verify`
@@ -152,13 +185,40 @@ for MODE in dev release; do
     LEGS="native wasm"
   fi
   for LEG in $LEGS; do
-    for V in verify8 verify32 folded unfolded; do
-      if [ "$LEG" = "native" ]; then
+    if [ "$LEG" = "native" ]; then
+      for V in verify8 verify32 folded unfolded; do
         run_mode "$BASE" "$V" "$BASE.$LEG.$V"
-      else
-        run_wasm_mode "$BASE.wasm" "$V" "$BASE.$LEG.$V"
-      fi
-    done
+      done
+    else
+      python3 -S - "$WASM_RT" "$BASE.wasm" "$BASE.$LEG" <<'PYEOF'
+import json, subprocess, sys
+rt, wasm, prefix = sys.argv[1], sys.argv[2], sys.argv[3]
+modes = ["verify8", "verify32", "folded", "unfolded"]
+tok = "P132_DIVZERO_BATCH"
+stdin = "".join(json.dumps({"wasm": wasm, "args": [m]}) + "\n" for m in modes)
+r = subprocess.run(["node", rt, "--pion-run-batch", tok], input=stdin, capture_output=True, text=True)
+assert r.returncode == 0, f"p132 divzero wasm batch failed rc={r.returncode}: {r.stderr}"
+receipts = {}
+for line in r.stdout.splitlines():
+    parts = line.split("\t", 3)
+    if len(parts) == 4 and parts[0] == tok:
+        receipts[int(parts[1])] = (int(parts[2]), parts[3])
+assert len(receipts) == len(modes), (len(receipts), len(modes))
+for i, m in enumerate(modes):
+    rc, chunks_s = receipts[i]
+    out_b = bytearray()
+    err_lines = []
+    if chunks_s:
+        for ch in chunks_s.split(","):
+            if ch.startswith("o"):
+                out_b.extend(bytes.fromhex(ch[1:]))
+            elif ch.startswith("e"):
+                err_lines.append(bytes.fromhex(ch[1:]).decode("utf-8", "replace"))
+    open(f"{prefix}.{m}.rc", "w").write(f"{rc}\n")
+    open(f"{prefix}.{m}.out", "wb").write(bytes(out_b))
+    open(f"{prefix}.{m}.err", "w").write("\n".join(err_lines) + ("\n" if err_lines else ""))
+PYEOF
+    fi
     for V in verify8 verify32; do
       R="$BASE.$LEG.$V"
       LINE=10

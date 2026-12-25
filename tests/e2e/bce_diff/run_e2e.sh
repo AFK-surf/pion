@@ -382,18 +382,45 @@ PY
 if command -v node >/dev/null 2>&1; then
   WASM_RT="$ROOT_DIR/runtime/pion_wasm_rt.mjs"
   "$PIONC" build --release --target wasm32 -o "$TMP_DIR/app_rel.wasm" "$TMP_DIR/app.pion"
-  WOUT="$(node "$WASM_RT" "$TMP_DIR/app_rel.wasm" ok)"
-  [ "$WOUT" = "$OUT" ] || fail "wasm32 ok printed '$WOUT', want '$OUT'"
-  for c in neg_read_u32_off1 neg_window_off1 neg_mut_between neg_unguarded_b neg_down_unguarded_k neg_minus_idx neg_short_circuit_assign neg_boxed_mut_call neg_shadow_bdefs neg_shadow_container neg_p01_up_wrap neg_p01_down_wrap neg_p02_reassign; do
-    set +e
-    err="$(node "$WASM_RT" "$TMP_DIR/app_rel.wasm" "$c" 2>&1)"
-    rc=$?
-    set -e
-    if [ "$rc" -eq 0 ] || ! printf '%s' "$err" | grep -qF "out of bounds"; then
-      fail "wasm32 $c: rc=$rc output='$err' (want non-zero OOB trap)"
-    fi
-    echo "   - wasm32 $c: rc=$rc"
-  done
+  python3 -S - "$WASM_RT" "$TMP_DIR/app_rel.wasm" "$OUT" <<'PYEOF'
+import json, subprocess, sys
+rt, wasm, want_out = sys.argv[1], sys.argv[2], sys.argv[3]
+cases = [
+    "ok",
+    "neg_read_u32_off1", "neg_window_off1", "neg_mut_between", "neg_unguarded_b",
+    "neg_down_unguarded_k", "neg_minus_idx", "neg_short_circuit_assign",
+    "neg_boxed_mut_call", "neg_shadow_bdefs", "neg_shadow_container",
+    "neg_p01_up_wrap", "neg_p01_down_wrap", "neg_p02_reassign",
+]
+tok = "BCE_DIFF_WASM"
+stdin = "".join(json.dumps({"wasm": wasm, "args": [c]}) + "\n" for c in cases)
+r = subprocess.run(["node", rt, "--pion-run-batch", tok], input=stdin, capture_output=True, text=True)
+assert r.returncode == 0, f"wasm32 batch failed rc={r.returncode}: {r.stderr}"
+receipts = {}
+for line in r.stdout.splitlines():
+    parts = line.split("\t", 3)
+    if len(parts) == 4 and parts[0] == tok:
+        receipts[int(parts[1])] = (int(parts[2]), parts[3])
+assert len(receipts) == len(cases), (len(receipts), len(cases))
+for i, c in enumerate(cases):
+    rc, chunks_s = receipts[i]
+    out_b = bytearray()
+    err_lines = []
+    if chunks_s:
+        for ch in chunks_s.split(","):
+            if ch.startswith("o"):
+                out_b.extend(bytes.fromhex(ch[1:]))
+            elif ch.startswith("e"):
+                err_lines.append(bytes.fromhex(ch[1:]).decode("utf-8", "replace"))
+    if c == "ok":
+        wout = bytes(out_b).decode("utf-8", "replace").rstrip("\r\n")
+        assert rc == 0 and wout == want_out, f"FAIL: wasm32 ok printed '{wout}', want '{want_out}' (rc={rc} err={err_lines})"
+    else:
+        err = "\n".join(err_lines)
+        if rc == 0 or "out of bounds" not in err:
+            sys.exit(f"FAIL: wasm32 {c}: rc={rc} output='{err}' (want non-zero OOB trap)")
+        print(f"   - wasm32 {c}: rc={rc}")
+PYEOF
   echo "4. wasm32 --release Node parity & 13 OOB trap cases -> OK"
 fi
 echo "=== bce_diff: ALL PASSED ==="

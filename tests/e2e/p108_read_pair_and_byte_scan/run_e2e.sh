@@ -93,7 +93,7 @@ if command -v node >/dev/null 2>&1; then
       "$PIONC" build --target wasm32 -o "$WASM" "$SRC"
     fi
     python3 -S - "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$WASM" "$MODE" <<'PYEOF'
-import subprocess, sys
+import json, subprocess, sys
 rt, wasm, mode = sys.argv[1], sys.argv[2], sys.argv[3]
 ok_cases = {
     'ok': 24, 'skip': 0, 'repeat': 4, 'frozen': 4, 'views': 100, 'cont': 22,
@@ -101,14 +101,33 @@ ok_cases = {
     's1': 1, 's2': 3, 's3': 1, 's6': -1, 's7': 3, 's8': 2, 's9': 0, 's10': 3,
 }
 trap_cases = ['both', 'second', 'neg', 'empty', 's4', 's5']
-for k, want in ok_cases.items():
-    r = subprocess.run(['node', rt, wasm, k], capture_output=True)
-    assert r.returncode == 0 and r.stdout == f"{want}\n".encode(), (
-        f"wasm32 {mode} {k}: got rc={r.returncode} out={r.stdout!r} err={r.stderr!r}, want {want}"
-    )
-for k in trap_cases:
-    r = subprocess.run(['node', rt, wasm, k], capture_output=True)
-    assert r.returncode != 0, f"wasm32 {mode} {k}: expected trap, got rc=0 out={r.stdout!r}"
+ordered = [(k, want) for k, want in ok_cases.items()] + [(k, None) for k in trap_cases]
+tok = "P108_WASM_BATCH"
+stdin = "".join(json.dumps({"wasm": wasm, "args": [k]}) + "\n" for k, _ in ordered)
+r = subprocess.run(['node', rt, '--pion-run-batch', tok], input=stdin, capture_output=True, text=True)
+assert r.returncode == 0, f"wasm32 {mode} batch failed rc={r.returncode} err={r.stderr!r}"
+receipts = {}
+for line in r.stdout.splitlines():
+    parts = line.split('\t', 3)
+    if len(parts) == 4 and parts[0] == tok:
+        receipts[int(parts[1])] = (int(parts[2]), parts[3])
+assert len(receipts) == len(ordered), f"wasm32 {mode}: got {len(receipts)} receipts, want {len(ordered)}"
+for i, (k, want) in enumerate(ordered):
+    rc, chunks_s = receipts[i]
+    out_b = bytearray()
+    err_lines = []
+    if chunks_s:
+        for ch in chunks_s.split(','):
+            if ch.startswith('o'):
+                out_b.extend(bytes.fromhex(ch[1:]))
+            elif ch.startswith('e'):
+                err_lines.append(bytes.fromhex(ch[1:]).decode('utf-8', 'replace'))
+    if want is not None:
+        assert rc == 0 and bytes(out_b) == f"{want}\n".encode(), (
+            f"wasm32 {mode} {k}: got rc={rc} out={bytes(out_b)!r} err={err_lines!r}, want {want}"
+        )
+    else:
+        assert rc != 0, f"wasm32 {mode} {k}: expected trap, got rc=0 out={bytes(out_b)!r}"
 print(f"p108 wasm32 {mode}: {len(ok_cases)} ok + {len(trap_cases)} traps ok")
 PYEOF
   done
