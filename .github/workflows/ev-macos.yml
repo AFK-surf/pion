@@ -5,23 +5,27 @@ jobs:
   ev:
     runs-on: macos-15
     timeout-minutes: 16
-    strategy: { fail-fast: false, matrix: { n: [0, 1] } }
-    name: trace ${{ matrix.n }}
+    strategy: { fail-fast: false, matrix: { n: [0, 1, 2] } }
+    name: shard ${{ matrix.n }}
     env: { PION_REQUIRE_SANITIZERS: 1, GH_TOKEN: "${{ github.token }}" }
     steps:
       - run: sudo -n -b mdutil -a -i off >/dev/null 2>&1 </dev/null || true
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with: { persist-credentials: false, path: base, ref: d2b5d709b2e71bad9d6bff8b140c28fdd7de6698 }
+        with: { persist-credentials: false, path: new, ref: 284a7aff6a97a7b3dfd5e8bd86b85931ad4e4e75 }
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with: { persist-credentials: false, path: ev }
-      - run: gh run download 51679725587 -R "$GITHUB_REPOSITORY" -n out-macos-arm64 -D dl && tar -xf dl/out-macos.tar -C base && ls base/out | head -40
-      - name: trace
+        with: { persist-credentials: false, path: old, ref: 926547aeded25d17e768dd83a726bb541794af76 }
+      - run: gh run download 51716745183 -R "$GITHUB_REPOSITORY" -n out-macos-arm64 -D dl && for d in new old; do tar -xf dl/out-macos.tar -C $d; done; ls new/out | head -40
+      - name: compare
         run: |
-          set +e; mkdir -p log; L="$PWD/log"; EV="$PWD/ev/scripts"; cd base
-          P2="$PWD/out/pionc2"
-          export PION_RT_LIB="$PWD/out/libpionrt.a" PION_QBE="$PWD/out/qbe"
-          BASE="$PWD" python3 "$EV/ev-ldx.py"
-          exit 0
+          set +e; mkdir -p log; L="$PWD/log"
+          # the compiler before the change, built by the one after it
+          (cd old && PION_NO_PROVENANCE=1 PION_CACHE_DIR="$PWD/../oc" PION_RT_LIB="$PWD/out/libpionrt_cli.a" ../new/out/pionc2 build -o out/pionc2 compiler/src/core compiler/src/cli); echo "[EV] old compiler rc=$?"
+          (cd old && [ -f out/pionc1 ] && cp out/pionc2 out/pionc1); shasum new/out/pionc2 old/out/pionc2
+          k=0
+          for v in old new new old; do
+            k=$((k+1)); (cd $v; /usr/bin/time -p sh scripts/verify-all.sh --e2e-only --shard ${{ matrix.n }}/3 > "$L/$k-$v.txt" 2>&1; echo "[EV] shard ${{ matrix.n }} $k $v rc=$? $(grep 'run-e2e-parallel: .*wall' "$L/$k-$v.txt") cpu $(tail -3 "$L/$k-$v.txt" | tr '\n' ' ')")
+          done
+          grep -c 'libSystem' "$L"/*.txt; exit 0
       - if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with: { name: "ev-${{ matrix.n }}", path: log }
