@@ -145,6 +145,10 @@ This spec is the **single source of truth** shared by `runtime/`, `vendor/qbe/`,
        Raw pointers (`Ptr`, which are `!Send`) and external C calls are outside Pion's type-system guarantee; `#any_thread` does not claim that arbitrary external C behavior is thread-safe.
        On native targets, each `#any_thread` entry completes `pion_enter_mt()` before checking parameter ownership, initializing the package or executing the body, including when linked from an object or a static archive.
        The host must freeze shared handles and observe the single-threaded handoff rules (§4.2).
+       The one hazard for host threads is a second thread entering Pion concurrently while the runtime is still in single-threaded mode, regardless of global types (even when every global is wrapped in `Mutex`).
+       To start or enter Pion from another thread safely, do one of three things: use `pion_scope_spawn` (`scope`/`spawn`), mark the exported function that spawns the thread with `#any_thread`, or have the thread currently running Pion call `pion_enter_mt()` before spawning the new thread.
+       Marking only the worker entry with `#any_thread` is not enough, because the live single-threaded caller still collides with the switch and aborts.
+       Once switched, the process stays in multi-threaded mode permanently, and any other thread that later touches an unlocked mutable `!Send` global aborts (§4.2).
        Unmarked `extern "C" fn` declarations do not enforce `#any_thread`'s `Send` parameter/return check or entry-point taint check;
        existing thread-crossing boundaries (`spawn`, `Channel::send`, `Mutex::new`) still check transitive access through local bodied `extern "C" fn` definitions (code that previously reached mutable `!Send` top-level state from `spawn` via a local bodied `extern "C" fn` migrates by wrapping the shared state in `Mutex`, `AtomicInt`, `#thread_local`, or an immutable `ImmArray` / `ImmBytes`).
        `#render_thread` remains strictly the `#no_io` zero-`World` alias.
