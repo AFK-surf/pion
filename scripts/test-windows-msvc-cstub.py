@@ -2,12 +2,14 @@
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import datetime
+import hashlib
 import io
 import json
 import os
 from pathlib import Path
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import threading
@@ -380,6 +382,33 @@ def run_pionc(cmd, env, trace, label, *, cold=False, test_out=None):
     return text
 
 
+def read_coff_header(path, label):
+    with path.open("rb") as f:
+        hdr = f.read(20)
+    if len(hdr) < 20:
+        sys.exit(f"FAIL: {label}: truncated COFF header in {path.name}")
+    w0, w1 = struct.unpack_from("<HH", hdr, 0)
+    if w0 == 0 and w1 == 0xFFFF:
+        ver, mach, ts = struct.unpack_from("<HHI", hdr, 4)
+        if ver != 2:
+            sys.exit(f"FAIL: {label}: unexpected bigobj version {ver} in {path.name}")
+        return mach, ts, True
+    return w0, struct.unpack_from("<I", hdr, 4)[0], False
+
+
+def assert_coff_zero_timestamp(cas_dir, label, out=sys.stdout):
+    objs = sorted((cas_dir / "obj").glob("cstub_*.o"))
+    if not objs:
+        sys.exit(f"FAIL: {label}: no cstub_*.o in {cas_dir / 'obj'}")
+    for path in objs:
+        mach, ts, _ = read_coff_header(path, label)
+        if mach not in (0x8664, 0xAA64, 0x014C):
+            sys.exit(f"FAIL: {label}: unexpected COFF machine 0x{mach:x} in {path.name}")
+        if ts != 0:
+            sys.exit(f"FAIL: {label}: COFF TimeDateStamp=0x{ts:08x} (want 0) in {path.name}")
+    print(f"[PASS] {label}: {len(objs)} COFF .obj TimeDateStamp == 0", file=out)
+
+
 def check_cas(cas, traces):
     for folder, pattern, expected in (("obj", "cstub_*.o", 5), ("bin", "msvc_app_*.exe", 2)):
         print(f"=== [WIN_CSTUB_PAR MSVC] CAS {folder}/ ===")
@@ -389,6 +418,7 @@ def check_cas(cas, traces):
         count = sum(p.is_file() and p.match(pattern) for p in files)
         if count != expected:
             sys.exit(f"FAIL: WIN_CSTUB_PAR MSVC expected {expected} {pattern}, got {count}")
+    assert_coff_zero_timestamp(cas, "WIN_CSTUB_PAR MSVC clang")
 
     # The cold build's five misses compiled in the runner beside the package DAG
     # (`drv_ws_cstub_overlap_start`; its job object on Windows), with a result.
@@ -606,6 +636,8 @@ test "sum" (w : World) { io_println(w, sum()) }
             fail(f"want sum={total}")
         print(f"[PASS] WIN_NORUN_CSTUB {name}: {case}: {got[0]} compiled, {got[1]} reused", file=out)
 
+    t0 = int(time.time())
+    cas_dir = tmp / f"cas_norun_{name}"
     norun = ["--no-run", "--json"]
     step("first --no-run", norun, (3, 0), 121)
     step("second --no-run", norun, (0, 3), 121)
@@ -615,6 +647,56 @@ test "sum" (w : World) { io_println(w, sum()) }
     write("made.h", "#define MADE 300\n")
     step("header found by __has_include added", norun, (1, 2), 325)
     step("test after both", [], (0, 3), 325)
+    t1 = int(time.time())
+    if name == "cl":
+        # MSVC cl.exe /Brepro replaces the wall-clock TimeDateStamp with a
+        # deterministic content hash (not 0), while still recording /Fo in
+        # .debug$S (S_OBJNAME). Verify pionc-built objects avoid the wall-clock
+        # window and direct cl.exe /Brepro with a fixed /Fo is byte-identical
+        # across wall-clock seconds.
+        objs = sorted((cas_dir / "obj").glob("cstub_*.o"))
+        if not objs:
+            sys.exit(f"FAIL: WIN_NORUN_CSTUB cl: no cstub_*.o in {cas_dir / 'obj'}")
+        lo, hi = t0 - 60, t1 + 60
+        for op in objs:
+            mach, ts, _ = read_coff_header(op, "WIN_NORUN_CSTUB cl")
+            if mach not in (0x8664, 0xAA64, 0x014C):
+                sys.exit(f"FAIL: WIN_NORUN_CSTUB cl: unexpected COFF machine 0x{mach:x} in {op.name}")
+            if ts != 0 and lo <= ts <= hi:
+                sys.exit(
+                    f"FAIL: WIN_NORUN_CSTUB cl: COFF TimeDateStamp=0x{ts:08x} inside "
+                    f"wall-clock window 0x{lo:08x}..0x{hi:08x} in {op.name}"
+                )
+        repro_dir = tmp / "cl_repro_check"
+        repro_dir.mkdir(parents=True, exist_ok=True)
+        fo = repro_dir / "x.obj"
+        cmd = [str(cc), "/nologo", "/O2", "/Gy", "/Gw", "/bigobj", "/Brepro", "/c", str(pkg / "two.c"), f"/Fo{fo}"]
+        subprocess.run(cmd, env=env, check=True)
+        b1 = fo.read_bytes()
+        _, ts1, _ = read_coff_header(fo, "WIN_NORUN_CSTUB cl /Brepro #1")
+        time.sleep(1.1)
+        subprocess.run(cmd, env=env, check=True)
+        b2 = fo.read_bytes()
+        _, ts2, _ = read_coff_header(fo, "WIN_NORUN_CSTUB cl /Brepro #2")
+        sha1, sha2 = hashlib.sha256(b1).hexdigest(), hashlib.sha256(b2).hexdigest()
+        t_hi = int(time.time()) + 60
+        if b1 != b2 or sha1 != sha2 or ts1 != ts2:
+            sys.exit(
+                f"FAIL: WIN_NORUN_CSTUB cl: /Brepro same-/Fo differed across 1.1s "
+                f"(ts 0x{ts1:08x} vs 0x{ts2:08x}, sha256 {sha1[:12]} vs {sha2[:12]})"
+            )
+        if ts1 != 0 and lo <= ts1 <= t_hi:
+            sys.exit(
+                f"FAIL: WIN_NORUN_CSTUB cl: /Brepro same-/Fo TimeDateStamp=0x{ts1:08x} inside "
+                f"wall-clock window 0x{lo:08x}..0x{t_hi:08x}"
+            )
+        print(
+            f"[PASS] WIN_NORUN_CSTUB cl: {len(objs)} pionc COFF .obj non-wall-clock; "
+            f"same-/Fo /Brepro byte-identical across 1.1s (TimeDateStamp=0x{ts1:08x}, sha256={sha1[:12]})",
+            file=out,
+        )
+    else:
+        assert_coff_zero_timestamp(cas_dir, f"WIN_NORUN_CSTUB {name}", out=out)
 
 
 # The std e2e tests link MinGW. Also compile every Windows C source for the
