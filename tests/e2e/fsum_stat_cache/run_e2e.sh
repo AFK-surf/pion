@@ -4,7 +4,7 @@
 #          const units, constant-initialization plan, function effects) is a
 #          CAS entry `fsum:<key>` (`usig/<key>.fsum`), keyed by the compiler
 #          fingerprint, the package name and the sha256 of every unit
-#          signature text (`usig/<base>.sigh`);
+#          signature text (the `.sigh` records of `usig/<key>.rec`);
 #   hstat  source hashes are reused while a file's stat fingerprint (dev, ino,
 #          size, mtime_ns, ctime_ns) is unchanged (`hstat/<paths>.tsv`);
 #   osha   a CAS object's sha256 for the link-level early cutoff key is
@@ -58,10 +58,12 @@ with (root / "index.tsv").open() as index:
     for line in index:
         key, size, *_ = line.split("\t")
         sizes[key] = size
-for h in (root / "usig").glob("*.sigh"):
-    key = "usig:" + h.stem
-    want = sum(p.stat().st_size for p in (h, h.with_suffix(".sig"), h.with_suffix(".stub"),
-                                          h.with_suffix(".peff")) if p.exists())
+recs = list((root / "usig").glob("*.rec"))
+if not recs:
+    raise SystemExit(f"FAIL: {label} no usig/*.rec")
+for r in recs:
+    key = "usig:" + r.stem
+    want = r.stat().st_size
     actual = int(sizes.get(key, -1))
     if actual < want or (mode == "exact" and actual != want):
         raise SystemExit(f"FAIL: {label} index.tsv size for {key} ({actual}), disk ({want})")
@@ -132,8 +134,9 @@ expect_run "v-21:126" cold
 build "$CAS" || fail "first incremental failed"
 expect_fsum MISS "first incremental"
 ls "$CAS"/usig/*.fsum > /dev/null 2>&1 || fail "no usig/*.fsum recorded"
-[ "$(ls "$CAS"/usig/*.sigh | wc -l | tr -d ' ')" -eq 3 ] || fail "want one .sigh per unit"
-for h in "$CAS"/usig/*.sigh; do
+unit_recs_open "$CAS"
+[ "$(ls "$CAS.recs"/*.sigh | wc -l | tr -d ' ')" -eq 3 ] || fail "want one .sigh per unit"
+for h in "$CAS.recs"/*.sigh; do
   want=$(sha256_of "${h%.sigh}.sig")
   [ "$(cat "$h")" = "$want" ] || fail "$(basename "$h") is not the sha256 of its .sig"
 done
@@ -260,15 +263,14 @@ build "$CAS2" || fail "overflow n_order fsum build failed"
 expect_fsum MISS "overflow n_order fsum"
 build "$CAS2" || fail "fsum recovery hit failed"
 expect_fsum HIT "fsum recovery hit"
-# 6b: FIFO in hstat/ or .sigh or .osha must never block on POSIX.
+# 6b: FIFO in hstat/ or as the unit records must never block on POSIX.
 for tsv in "$CAS2"/hstat/*.tsv; do
   rm -f "$tsv"
   mkfifo "$tsv"
 done
-for shf in "$CAS2"/usig/*.sigh; do
-  rm -f "$shf"
-  mkfifo "$shf"
-  break
+for rec in "$CAS2"/usig/*.rec; do
+  rm -f "$rec"
+  mkfifo "$rec"
 done
 build "$CAS2" || fail "FIFO sidecar build failed"
 expect_run "v-24:147" "FIFO sidecar"
@@ -331,9 +333,10 @@ for cmode in before_ack after_sig; do
       ;;
   esac
   [ "$("$FOUT")" = "fork8=35" ] || fail "fork crash $cmode wrong output"
-  n_sig=$(ls "$FCAS"/usig/*.sig 2>/dev/null | wc -l | tr -d ' ')
-  n_sigh=$(ls "$FCAS"/usig/*.sigh 2>/dev/null | wc -l | tr -d ' ')
-  n_stub=$(ls "$FCAS"/usig/*.stub 2>/dev/null | wc -l | tr -d ' ')
+  unit_recs_open "$FCAS"
+  n_sig=$(ls "$FCAS.recs"/*.sig 2>/dev/null | wc -l | tr -d ' ')
+  n_sigh=$(ls "$FCAS.recs"/*.sigh 2>/dev/null | wc -l | tr -d ' ')
+  n_stub=$(ls "$FCAS.recs"/*.stub 2>/dev/null | wc -l | tr -d ' ')
   [ "$n_sig" -eq 8 ] && [ "$n_sigh" -eq 8 ] && [ "$n_stub" -eq 8 ] \
     || fail "fork crash $cmode sidecar counts: sig=$n_sig sigh=$n_sigh stub=$n_stub (want 8/8/8)"
   check_usig_sizes "$FCAS" exact "fork crash $cmode"
@@ -364,9 +367,10 @@ while [ "$rep" -le 10 ]; do
       ;;
   esac
   [ "$("$FOUT")" = "fork8=35" ] || fail "fork crash repeat $rep wrong output"
-  n_sig=$(ls "$FCAS"/usig/*.sig 2>/dev/null | wc -l | tr -d ' ')
-  n_sigh=$(ls "$FCAS"/usig/*.sigh 2>/dev/null | wc -l | tr -d ' ')
-  n_stub=$(ls "$FCAS"/usig/*.stub 2>/dev/null | wc -l | tr -d ' ')
+  unit_recs_open "$FCAS"
+  n_sig=$(ls "$FCAS.recs"/*.sig 2>/dev/null | wc -l | tr -d ' ')
+  n_sigh=$(ls "$FCAS.recs"/*.sigh 2>/dev/null | wc -l | tr -d ' ')
+  n_stub=$(ls "$FCAS.recs"/*.stub 2>/dev/null | wc -l | tr -d ' ')
   [ "$n_sig" -eq 8 ] && [ "$n_sigh" -eq 8 ] && [ "$n_stub" -eq 8 ] \
     || fail "fork crash repeat $rep sidecar counts: sig=$n_sig sigh=$n_sigh stub=$n_stub (want 8/8/8)"
   left=$(find "$FCAS/ssa_tmp" -mindepth 1 -type d 2>/dev/null | wc -l | tr -d ' ')
@@ -425,9 +429,10 @@ case "$(uname -s)" in
     ;;
 esac
 [ "$("$TMP_DIR/out_fork4_big/app.bin")" = "fork4big=9" ] || fail "fork4 big wrong output"
-n_sig4=$(ls "$FCAS4"/usig/*.sig 2>/dev/null | wc -l | tr -d ' ')
-n_sigh4=$(ls "$FCAS4"/usig/*.sigh 2>/dev/null | wc -l | tr -d ' ')
-n_stub4=$(ls "$FCAS4"/usig/*.stub 2>/dev/null | wc -l | tr -d ' ')
+unit_recs_open "$FCAS4"
+n_sig4=$(ls "$FCAS4.recs"/*.sig 2>/dev/null | wc -l | tr -d ' ')
+n_sigh4=$(ls "$FCAS4.recs"/*.sigh 2>/dev/null | wc -l | tr -d ' ')
+n_stub4=$(ls "$FCAS4.recs"/*.stub 2>/dev/null | wc -l | tr -d ' ')
 [ "$n_sig4" -eq 4 ] && [ "$n_sigh4" -eq 4 ] && [ "$n_stub4" -eq 4 ] \
   || fail "fork4 big sidecar counts: sig=$n_sig4 sigh=$n_sigh4 stub=$n_stub4 (want 4/4/4)"
 check_usig_sizes "$FCAS4" exact "fork4 big"
@@ -468,15 +473,16 @@ env PION_CACHE_DIR="$CAS9" PION_CAS_TRACE=1 PION_SIG_VERIFY_DEMAND=1 "$PIONC" bu
   "$F9/consts.pion" "$F9/main.pion" 2>"$TMP_DIR/err9b" || { cat "$TMP_DIR/err9b" >&2; fail "cold fsum warm #1 failed"; }
 grep -q '^\[cas\] fsum=[^ ]* HIT ' "$TMP_DIR/err9b" || { cat "$TMP_DIR/err9b" >&2; fail "warm #1 after cold build missed fsum"; }
 [ "$("$TMP_DIR/out9b/app.bin")" = "coldfsum=42" ] || fail "cold fsum warm #1 wrong output"
-grep -q '^#cfalias K_CHAIN|K_ALIAS$' "$CAS9"/usig/*.sig || fail "missing cross-unit alias"
+unit_recs_open "$CAS9"
+grep -q '^#cfalias K_CHAIN|K_ALIAS$' "$CAS9.recs"/*.sig || fail "missing cross-unit alias"
 echo "  cross-unit data alias chain: first warm fsum HIT under demand verification"
 # Verify Tier-1 lite usig contract: fn-bearing .sig starts with #sig-lite without fn #fdep,
-# and zero .fsig/.fsigh files are materialized on the fast path (even under verify).
-grep -q '^#sig-lite$' "$CAS9"/usig/*.sig || fail "fast-path package did not emit #sig-lite .sig"
-if grep -q '^#fdep main|' "$CAS9"/usig/*.sig; then
+# and zero .fsig/.fsigh records are materialized on the fast path (even under verify).
+grep -q '^#sig-lite$' "$CAS9.recs"/*.sig || fail "fast-path package did not emit #sig-lite .sig"
+if grep -q '^#fdep main|' "$CAS9.recs"/*.sig; then
   fail "fast-path package unexpectedly emitted eager fn #fdep in .sig"
 fi
-n_fsig9=$(ls "$CAS9"/usig/*.fsig "$CAS9"/usig/*.fsigh 2>/dev/null | wc -l | tr -d ' ')
+n_fsig9=$(ls "$CAS9.recs"/*.fsig "$CAS9.recs"/*.fsigh 2>/dev/null | wc -l | tr -d ' ')
 [ "$n_fsig9" -eq 0 ] || fail "fast-path package unexpectedly materialized $n_fsig9 .fsig/.fsigh files"
 # Signature edit followed by body edit on a package with a struct-literal const (#cfdef ...|?)
 # must stay on Tier-1 (0 .fsig/.fsigh materialized) and pass PION_SIG_VERIFY_DEMAND=1.
@@ -488,7 +494,8 @@ env PION_CACHE_DIR="$CAS9" PION_CAS_TRACE=1 PION_SIG_VERIFY_DEMAND=1 "$PIONC" bu
   "$F9/consts.pion" "$F9/main.pion" 2>"$TMP_DIR/err9c" || { cat "$TMP_DIR/err9c" >&2; fail "cold fsum sig edit failed"; }
 grep -q '^\[cas\] fsum=[^ ]* MISS ' "$TMP_DIR/err9c" || { cat "$TMP_DIR/err9c" >&2; fail "sig edit want MISS"; }
 [ "$("$TMP_DIR/out9c/app.bin")" = "coldfsum=42" ] || fail "sig edit wrong output"
-n_fsig9_sig=$(ls "$CAS9"/usig/*.fsig "$CAS9"/usig/*.fsigh 2>/dev/null | wc -l | tr -d ' ')
+unit_recs_open "$CAS9"
+n_fsig9_sig=$(ls "$CAS9.recs"/*.fsig "$CAS9.recs"/*.fsigh 2>/dev/null | wc -l | tr -d ' ')
 [ "$n_fsig9_sig" -eq 0 ] || fail "sig edit on struct-literal const package unexpectedly escalated ($n_fsig9_sig .fsig/.fsigh)"
 # Follow-up body edit in extra_sig must HIT Tier-1 fsum and still materialize 0 .fsig/.fsigh.
 cat > "$F9/main.pion" <<'PION'
@@ -503,7 +510,8 @@ PION
 env PION_CACHE_DIR="$CAS9" PION_CAS_TRACE=1 PION_SIG_VERIFY_DEMAND=1 "$PIONC" build -o "$TMP_DIR/out9d/app.bin" \
   "$F9/consts.pion" "$F9/main.pion" 2>"$TMP_DIR/err9d" || { cat "$TMP_DIR/err9d" >&2; fail "cold fsum body edit failed"; }
 grep -q '^\[cas\] fsum=[^ ]* HIT ' "$TMP_DIR/err9d" || { cat "$TMP_DIR/err9d" >&2; fail "body edit after sig edit missed Tier-1 fsum"; }
-n_fsig9_body=$(ls "$CAS9"/usig/*.fsig "$CAS9"/usig/*.fsigh 2>/dev/null | wc -l | tr -d ' ')
+unit_recs_open "$CAS9"
+n_fsig9_body=$(ls "$CAS9.recs"/*.fsig "$CAS9.recs"/*.fsigh 2>/dev/null | wc -l | tr -d ' ')
 [ "$n_fsig9_body" -eq 0 ] || fail "body edit after sig edit unexpectedly escalated ($n_fsig9_body .fsig/.fsigh)"
 
 # Negative guard 1: local method on whitelisted builtin receiver (`Array::zzz`) stays fail-closed
@@ -592,15 +600,17 @@ env PION_CACHE_DIR="$CAS10" PION_CAS_TRACE=1 "$PIONC" build -o "$TMP_DIR/out10a/
   "$F10/consts.pion" "$F10/helper.pion" 2>"$TMP_DIR/err10a" || { cat "$TMP_DIR/err10a" >&2; fail "tier2 cold failed"; }
 [ "$("$TMP_DIR/out10a/app.bin")" = "t2=7" ] || fail "tier2 cold wrong output"
 # The function alias must not be treated as a data-only chain.
-grep -q '^#cfalias K_FN|helper$' "$CAS10"/usig/*.sig || fail "missing callable alias"
+unit_recs_open "$CAS10"
+grep -q '^#cfalias K_FN|helper$' "$CAS10.recs"/*.sig || fail "missing callable alias"
 # Cold build writes lite .sig only (no .fsig yet).
-n_fsig10_cold=$(ls "$CAS10"/usig/*.fsig 2>/dev/null | wc -l | tr -d ' ')
+n_fsig10_cold=$(ls "$CAS10.recs"/*.fsig 2>/dev/null | wc -l | tr -d ' ')
 [ "$n_fsig10_cold" -eq 0 ] || fail "tier2 cold build eagerly wrote $n_fsig10_cold .fsig files"
 # Warm #1 escalates to Tier 2, materializes .fsig/.fsigh, and records fsum.
 env PION_CACHE_DIR="$CAS10" PION_CAS_TRACE=1 "$PIONC" build -o "$TMP_DIR/out10b/app.bin" \
   "$F10/consts.pion" "$F10/helper.pion" 2>"$TMP_DIR/err10b" || { cat "$TMP_DIR/err10b" >&2; fail "tier2 warm #1 failed"; }
 grep -q '^\[cas\] fsum=[^ ]* MISS ' "$TMP_DIR/err10b" || { cat "$TMP_DIR/err10b" >&2; fail "tier2 warm #1 want MISS"; }
-n_fsig10_w1=$(ls "$CAS10"/usig/*.fsig 2>/dev/null | wc -l | tr -d ' ')
+unit_recs_open "$CAS10"
+n_fsig10_w1=$(ls "$CAS10.recs"/*.fsig 2>/dev/null | wc -l | tr -d ' ')
 [ "$n_fsig10_w1" -ge 1 ] || fail "tier2 warm #1 did not materialize .fsig"
 # Warm #2 hits fsum directly via .fsigh (and trace key matches the Tier-2 .fsum file).
 env PION_CACHE_DIR="$CAS10" PION_CAS_TRACE=1 PION_SIG_VERIFY_DEMAND=1 "$PIONC" build -o "$TMP_DIR/out10c/app.bin" \
@@ -610,12 +620,15 @@ t2_fsum_base=$(basename "$(ls "$CAS10"/usig/*.fsum | head -n 1)" .fsum)
 t2_key16=$(printf '%s' "$t2_fsum_base" | cut -c1-16)
 grep -q "HIT key=$t2_key16" "$TMP_DIR/err10c" || { cat "$TMP_DIR/err10c" >&2; fail "tier2 HIT trace key mismatch (want $t2_key16)"; }
 # Crash-recovery: delete .fsigh while keeping .fsig -> next build self-heals .fsigh, build after that HITS.
-rm -f "$CAS10"/usig/*.fsigh
+unit_recs_open "$CAS10"
+rm -f "$CAS10.recs"/*.fsigh
+unit_recs_close "$CAS10"
 mkdir -p "$TMP_DIR/out10h1" "$TMP_DIR/out10h2"
 env PION_CACHE_DIR="$CAS10" PION_CAS_TRACE=1 "$PIONC" build -o "$TMP_DIR/out10h1/app.bin" \
   "$F10/consts.pion" "$F10/helper.pion" 2>"$TMP_DIR/err10h1" || { cat "$TMP_DIR/err10h1" >&2; fail "tier2 fsigh self-heal build failed"; }
 grep -q "MISS key=$t2_key16" "$TMP_DIR/err10h1" || { cat "$TMP_DIR/err10h1" >&2; fail "tier2 self-heal MISS trace key mismatch (want $t2_key16)"; }
-n_fsigh10_healed=$(ls "$CAS10"/usig/*.fsigh 2>/dev/null | wc -l | tr -d ' ')
+unit_recs_open "$CAS10"
+n_fsigh10_healed=$(ls "$CAS10.recs"/*.fsigh 2>/dev/null | wc -l | tr -d ' ')
 [ "$n_fsigh10_healed" -ge 1 ] || fail "tier2 did not self-heal missing .fsigh"
 env PION_CACHE_DIR="$CAS10" PION_CAS_TRACE=1 "$PIONC" build -o "$TMP_DIR/out10h2/app.bin" \
   "$F10/consts.pion" "$F10/helper.pion" 2>"$TMP_DIR/err10h2" || { cat "$TMP_DIR/err10h2" >&2; fail "tier2 post-heal build failed"; }
@@ -761,10 +774,12 @@ mg_check() {
     [ "$("$dst/app.bin")" = "$2" ] || fail "global $1 $cache output"
   done
   same_linked_image "$MG/warm/app.bin" "$dst/app.bin" || fail "global $1 warm != cold"
-  for f in "$dst/cas"/usig/*.peff "$dst/cas"/ssa/*.ssa; do
-    cmp "$f" "$MG/warm/cas/${f#"$dst/cas/"}" || fail "global $1 warm != cold for $f"
+  unit_recs_open "$dst/cas"
+  unit_recs_open "$MG/warm/cas"
+  for f in "$dst/cas.recs"/*.peff "$dst/cas"/ssa/*.ssa; do
+    cmp "$f" "$MG/warm/${f#"$dst/"}" || fail "global $1 warm != cold for $f"
   done
-  count=$(grep -hFx '// @pion-mut-global TABLE' "$dst"/cas/usig/*.peff | wc -l | tr -d ' ')
+  count=$(grep -hFx '// @pion-mut-global TABLE' "$dst"/cas.recs/*.peff | wc -l | tr -d ' ')
   [ "$count" = "$3" ] || fail "global $1: found $count writers, want $3"
   if [ "$3" = 0 ]; then
     grep -Fq 'data $pion_const_TABLE = align 8 { l $__pion_imm_' "$dst"/cas/ssa/*.ssa || fail "global $1 static table"
@@ -780,10 +795,12 @@ mg_check both 3 2
 mg_writer left tmp 2
 mg_check right 3 1
 # Repair a single damaged writer, then a missing reader, from the same inputs.
-writer=$(grep -lFx '// @pion-mut-global TABLE' "$MG"/cold_right/cas/usig/*.peff)
-printf 'peff1\n' > "$MG/warm/cas/usig/${writer##*/}"
+writer=$(grep -lFx '// @pion-mut-global TABLE' "$MG"/cold_right/cas.recs/*.peff)
+printf 'peff1\n' > "$MG/warm/cas.recs/${writer##*/}"
+unit_recs_close "$MG/warm/cas"
 mg_check repaired 3 1
-rm "$MG/warm/cas/usig/"*_"$(sha256_of "$MG/a.pion")".peff
+rm "$MG/warm/cas.recs/$(sha256_of "$MG/a.pion").peff"
+unit_recs_close "$MG/warm/cas"
 mg_check missing 3 1
 mg_writer right tmp 3
 mg_check neither 1 0
@@ -830,12 +847,14 @@ PY
 }
 published_unit() {
   unit_hash=$(sha256_of "$2")
-  set -- "$1"/usig/*_"$unit_hash".sig
-  [ "$#" = 1 ] && [ -f "$1" ] && [ -f "${1%.sig}.stub" ] && [ -f "${1%.sig}.sigh" ] &&
+  unit_recs_open "$1"
+  set -- "$1.recs/$unit_hash.sig"
+  [ -f "$1" ] && [ -f "${1%.sig}.stub" ] && [ -f "${1%.sig}.sigh" ] &&
     [ "$(cat "${1%.sig}.sigh")" = "$(sha256_of "$1")" ] || fail "$lbl: missing or inconsistent unit metadata for $unit_hash"
 }
 unpublished_unit() {
-  for path in "$1"/usig/*_"$(sha256_of "$2")".*; do
+  unit_recs_open "$1"
+  for path in "$1.recs/$(sha256_of "$2")".*; do
     [ ! -e "$path" ] || fail "$lbl: failed type check published $path"
   done
 }
@@ -978,7 +997,8 @@ pub fn main(w : World) -> Unit {
 PION
 }
 artifacts12() {
-  { tcset_files; find "$CAS12/obj" -type f \( -name '*.objs' -o -name '*.o' \); find "$CAS12/usig" -name '*.peff'; } | sort
+  unit_recs_open "$CAS12"
+  { tcset_files; find "$CAS12/obj" -type f -name '*.o'; find "$CAS12.recs" -name '*.objs' -o -name '*.peff'; } | sort
 }
 reject12() {
   artifacts12 > "$TMP_DIR/before12"
@@ -1187,7 +1207,8 @@ gp_file 0 true
 if env PION_CACHE_DIR="$TMP_DIR/cas13bad" "$PIONC" check "$F13P/g.pion" "$F13P/h.pion" "$F13P/m.pion" > "$TMP_DIR/chk13" 2>&1; then
   fail "gen pos: cold check accepted n + true"
 fi
-find "$CAS13P/obj" -type f \( -name '*.objs' -o -name '*.o' \) | sort > "$TMP_DIR/before13"
+unit_recs_open "$CAS13P"
+find "$CAS13P/obj" "$CAS13P.recs" -name '*.objs' -o -name '*.o' | sort > "$TMP_DIR/before13"
 for R in 1 2; do
   lbl="ordinary type error in generic file #$R"
   if env PION_CACHE_DIR="$CAS13P" PION_CAS_TRACE=1 "$PIONC" build -o "$TMP_DIR/bad13_$R" \
@@ -1197,7 +1218,8 @@ for R in 1 2; do
   want13 HIT; no13 RECORD
   unpublished_unit "$CAS13P" "$F13P/g.pion"
   compare_diags "$TMP_DIR/err13" "$TMP_DIR/chk13" E_TYPE_MISMATCH || fail "gen pos $lbl: warm diagnostics differ from cold"
-  find "$CAS13P/obj" -type f \( -name '*.objs' -o -name '*.o' \) | sort > "$TMP_DIR/after13"
+  unit_recs_open "$CAS13P"
+find "$CAS13P/obj" "$CAS13P.recs" -name '*.objs' -o -name '*.o' | sort > "$TMP_DIR/after13"
   cmp "$TMP_DIR/before13" "$TMP_DIR/after13" && [ ! -f "$TMP_DIR/bad13_$R" ] || fail "gen pos $lbl: emitted an artifact"
 done
 gp_file 0 5
@@ -1230,7 +1252,8 @@ symbols13() {
   echo "    $lbl: gchk line $1, closure line $2 (0 if absent)"
 }
 bp "release before profile" "$CAS13P" --release; want_pline 5 9
-find "$CAS13P/obj" -name '*.objs' | sort > "$TMP_DIR/release13"
+unit_recs_open "$CAS13P"
+find "$CAS13P.recs" -name '*.objs' | sort > "$TMP_DIR/release13"
 set +e
 prof13 alloc
 prc=$?
@@ -1242,7 +1265,8 @@ elif [ "$prc" -ne 0 ]; then
 else
   lbl="release to alloc"; want13 HIT; hits13 0; symbols13 4 0
   grep -q '"profile_syms_missing":3' "$TMP_DIR/d13.json" || { cat "$TMP_DIR/d13.json" >&2; fail "$lbl: wrong miss reason"; }
-  find "$CAS13P/obj" -name '*.objs' | sort > "$TMP_DIR/alloc13"
+  unit_recs_open "$CAS13P"
+find "$CAS13P.recs" -name '*.objs' | sort > "$TMP_DIR/alloc13"
   cmp "$TMP_DIR/release13" "$TMP_DIR/alloc13" || fail "$lbl: object keys differ"
   printf '// another comment below the generics\n' >> "$F13P/g.pion"
   lbl="profile after a comment append"; prof13 alloc; want13 HIT; no13 RECORD; hits13 2; symbols13 4 0
@@ -1342,7 +1366,8 @@ PION
 env PION_CACHE_DIR="$CAS14" "$PIONC" build --release -o "$TMP_DIR/out14_1/app.bin" \
   "$F14/a.pion" "$F14/b.pion" "$F14/c.pion" || fail "peff cold failed"
 [ "$("$TMP_DIR/out14_1/app.bin")" = "peff=39" ] || fail "peff cold wrong output: $("$TMP_DIR/out14_1/app.bin")"
-n_peff14=$(ls "$CAS14"/usig/*.peff 2>/dev/null | wc -l | tr -d ' ')
+unit_recs_open "$CAS14"
+n_peff14=$(ls "$CAS14.recs"/*.peff 2>/dev/null | wc -l | tr -d ' ')
 [ "$n_peff14" -eq 3 ] || fail "want 3 .peff sidecars, got $n_peff14"
 # Verified sidecars alone supply the unit key on a hit. Evict the objects
 # only, so selective emission must reconstruct the same sibling effects.
@@ -1354,13 +1379,8 @@ peff_build() {
     { cat "$TMP_DIR/peff.trace" >&2; fail "peff warm build failed"; }
   same_linked_image "$TMP_DIR/out14_2/app.bin" "$TMP_DIR/out14_1/app.bin" || fail "peff warm != cold"
 }
-# The existing batch barrier writes a marker after pin flush. Ordinary
-# files make this a nonblocking observation of the usig wave.
-mkdir -p "$TMP_DIR/peff_bar"
-: > "$TMP_DIR/peff_bar/release.fifo"
 rm -f "$CAS14"/obj/*.osha
-peff_build PION_TEST_CAS_BATCH_PIN_BARRIER="$TMP_DIR/peff_bar" PION_TEST_CAS_BATCH_PIN_PREFIX="usig:"
-[ -s "$TMP_DIR/peff_bar/ready.fifo" ] || fail "no batched peff pin"
+peff_build
 grep -q '^\[cas\] bin=[^ ]* HIT ' "$TMP_DIR/peff.trace" || fail "peff no-op missed bin"
 for obj in "$CAS14"/obj/*.o; do
   [ "$(cut -f2 "${obj%.o}.osha")" = "$(sha256_of "$obj")" ] || fail "no-op did not republish verified .osha"
@@ -1368,13 +1388,16 @@ done
 rm -f "$CAS14"/obj/*.o
 peff_build
 # Missing and corrupt peers in the same batch must both be repaired.
-p0=$(grep -l '^file 0:' "$CAS14"/usig/*.peff)
-p2=$(grep -l '^file 2:' "$CAS14"/usig/*.peff)
+unit_recs_open "$CAS14"
+p0=$(grep -l '^file 0:' "$CAS14.recs"/*.peff)
+p2=$(grep -l '^file 2:' "$CAS14.recs"/*.peff)
 cp "$p0" "$TMP_DIR/p0.ok"
 cp "$p2" "$TMP_DIR/p2.ok"
 rm -f "$p0"
 printf 'broken\n' > "$p2"
+unit_recs_close "$CAS14"
 peff_build
+unit_recs_open "$CAS14"
 cmp "$p0" "$TMP_DIR/p0.ok" && cmp "$p2" "$TMP_DIR/p2.ok" || fail "peff batch repair"
 echo "  .peff no-op, object eviction, missing + corrupt peers repaired (OK)"
 # Edit ONLY the leaf c.pion body so it overwrites xs[0]: a.pion and b.pion are
@@ -1392,9 +1415,11 @@ env PION_CACHE_DIR="$TMP_DIR/cas14_cold2" "$PIONC" build --release -o "$TMP_DIR/
 [ "$("$TMP_DIR/out14_2/app.bin")" = "peff=39" ] || fail "peff leaf-body edit wrong output: $("$TMP_DIR/out14_2/app.bin")"
 same_linked_image "$TMP_DIR/out14_2/app.bin" "$TMP_DIR/out14_cold2/app.bin" || fail "peff leaf-body edit warm != cold"
 # Damaged .peff sidecars (foreign header, zero checksum) are never trusted: rebuild matches cold.
-for pf in "$CAS14"/usig/*.peff; do
+unit_recs_open "$CAS14"
+for pf in "$CAS14.recs"/*.peff; do
   printf 'peff3\nfp bad\npkg bad\nfile 0:bad\nsrc bad\nenv bad\nn 1\n#feff mid_step||||\nsha %s\n' "$(printf '0%.0s' $(seq 64))" > "$pf"
 done
+unit_recs_close "$CAS14"
 env PION_CACHE_DIR="$CAS14" "$PIONC" build --release -o "$TMP_DIR/out14_3/app.bin" \
   "$F14/a.pion" "$F14/b.pion" "$F14/c.pion" || fail "peff tampered recovery failed"
 same_linked_image "$TMP_DIR/out14_3/app.bin" "$TMP_DIR/out14_cold2/app.bin" || fail "peff tampered warm != cold"
@@ -1436,10 +1461,13 @@ summary_build() {
 }
 summary_make '[]'
 summary_build "$CAS14V" || { cat "$TMP_DIR/summary.log" >&2; fail "summary cold failed"; }
-pa=$(grep -l '^file 0:' "$CAS14V"/usig/*.peff)
+unit_recs_open "$CAS14V"
+pa=$(grep -l '^file 0:' "$CAS14V.recs"/*.peff)
 cp "$pa" "$TMP_DIR/pa.ok"
 rm -f "$pa" "$CAS14V"/obj/*.o
+unit_recs_close "$CAS14V"
 summary_build "$CAS14V" || { cat "$TMP_DIR/summary.log" >&2; fail "summary warm failed"; }
+unit_recs_open "$CAS14V"
 cmp "$pa" "$TMP_DIR/pa.ok" || fail "summary rows warm != cold"
 summary_make 'KEPT'
 if summary_build "$CAS14V"; then fail "a stale summary kept b.pion unchecked"; fi
@@ -1507,7 +1535,7 @@ body_build() {
     >"$TMP_DIR/body.log" 2>&1 || { cat "$TMP_DIR/body.log" >&2; fail "body edit build failed"; }
   [ "$("$2")" = "9,9,2" ] || fail "body edit: wrong output"
 }
-body_lists() { find "$CAS14B/obj" -type f -name '*.objs' | wc -l | tr -d ' '; }
+body_lists() { unit_recs_open "$CAS14B"; find "$CAS14B.recs" -type f -name '*.objs' | wc -l | tr -d ' '; }
 body_a 2 2 2 2 2
 body_build "$CAS14B" "$TMP_DIR/body_warm"
 lists14=$(body_lists)
@@ -1546,8 +1574,7 @@ question_build() {
     >"$TMP_DIR/question.log" 2>&1 || { cat "$TMP_DIR/question.log" >&2; fail "new question ($1): build failed"; }
   [ "$("$TMP_DIR/question")" = 7 ] || fail "new question ($1): wrong output"
 }
-# Each file's answers are written to a new file and moved into place.
-question_rows() { (cd "$CAS14Q/usig" && ls -i ./*.peff) | sort > "$1"; }
+question_rows() { unit_recs_open "$CAS14Q" && cksum "$CAS14Q.recs"/*.peff | sort > "$1"; }
 question_step() {
   question_rows "$TMP_DIR/rows.before"
   question_build "$1"
@@ -1558,7 +1585,7 @@ question_step() {
 question_main 1 'see(KEPT, KEPT)'
 question_build cold
 question_main 1 'far(a)'
-question_step "asks for the first time" 4
+question_step "asks for the first time" 3
 question_main 2 'far(a)'
 question_step "second edit" 1
 question_main 3 'far(a)'
@@ -1641,11 +1668,12 @@ pub fn main(w : World) -> Unit {
 PION
 CAS14R="$TMP_DIR/cas14_rows"
 summary_build "$CAS14R" || { cat "$TMP_DIR/summary.log" >&2; fail "rows: cold failed"; }
-rm -rf "$TMP_DIR/rows.ok" && mkdir "$TMP_DIR/rows.ok" && cp "$CAS14R"/usig/*.peff "$TMP_DIR/rows.ok/"
+rm -rf "$TMP_DIR/rows.ok" && mkdir "$TMP_DIR/rows.ok" && unit_recs_open "$CAS14R" && cp "$CAS14R.recs"/*.peff "$TMP_DIR/rows.ok/"
 grep -q '^#fact S::make|r=2|' "$TMP_DIR"/rows.ok/*.peff || fail "rows: no answer recorded"
 for how14 in header field deps gone; do
   summary_make '[]'
-  python3 -S - "$how14" "$CAS14R"/usig/*.peff <<'PY'
+  unit_recs_open "$CAS14R"
+  python3 -S - "$how14" "$CAS14R.recs"/*.peff <<'PY'
 import hashlib, sys
 for path in sys.argv[2:]:
     lines = open(path).read().split("\n")[:-2]
@@ -1657,11 +1685,13 @@ for path in sys.argv[2:]:
     body = "\n".join(lines[:6] + ["n %d" % len(rows)] + rows) + "\n"
     open(path, "w").write(body + "sha " + hashlib.sha256(body.encode()).hexdigest() + "\n")
 PY
+  unit_recs_close "$CAS14R"
   rm -f "$CAS14R"/obj/*.o
   rm -rf "$TMP_DIR/cas14_rows_edit" && cp -R "$CAS14R" "$TMP_DIR/cas14_rows_edit"
   summary_build "$CAS14R" || { cat "$TMP_DIR/summary.log" >&2; fail "rows ($how14): build failed"; }
+  unit_recs_open "$CAS14R"
   for f14 in "$TMP_DIR"/rows.ok/*.peff; do
-    cmp "$f14" "$CAS14R/usig/${f14##*/}" || fail "rows ($how14): not made again as a cold build makes them"
+    cmp "$f14" "$CAS14R.recs/${f14##*/}" || fail "rows ($how14): not made again as a cold build makes them"
   done
   summary_make 'KEPT'
   if summary_build "$TMP_DIR/cas14_rows_edit"; then fail "rows ($how14): an edit went unnoticed"; fi

@@ -996,11 +996,12 @@ fn drv_finish_unit_ssa(raw : String, release : Bool, mask : Int, no_inline_rc : 
 }
 
 ///| Emit one unit on the producer thread; the prepared type checker stays local.
-fn drv_emit_unit_file(
+/// The finished SSA, also written to `keep_path` when that is set.
+fn drv_emit_unit_ssa(
   world : World,
   prep : PreparedPackage,
   idx : Int,
-  output : String,
+  keep_path : String,
   release : Bool,
   target : String,
   entry_symbol : String,
@@ -1009,7 +1010,7 @@ fn drv_emit_unit_file(
   syms_output : String,
   init_symbol~ : String = "",
   use_ext_simd~ : Bool = false,
-) -> Result[Unit, String] {
+) -> Result[String, String] {
   let mask = drv_j2_disable_mask(world) | (if use_ext_simd { 256 } else { 0 })
   let want_syms = syms_output.length() > 0
   let res = emit_qbe_unit_entry_target_opts_syms(
@@ -1030,10 +1031,11 @@ fn drv_emit_unit_file(
   if want_syms {
     let _ = drv_write_cas_text_atomic(world, syms_output, res.syms_sidecar)
   }
-  if !drv_write_cas_text_atomic(world, output, drv_finish_unit_ssa(res.ssa, release, mask, no_inline_rc)) {
-    return Err("failed to write CAS unit ssa: " + output)
+  let ssa = drv_finish_unit_ssa(res.ssa, release, mask, no_inline_rc)
+  if keep_path != "" && !drv_write_cas_text_atomic(world, keep_path, ssa) {
+    return Err("failed to write CAS unit ssa: " + keep_path)
   }
-  Ok(())
+  Ok(ssa)
 }
 
 ///|
@@ -1270,31 +1272,6 @@ fn drv_prehash_stat_cached(
 }
 
 ///|
-/// Path of the sha256 of a unit signature text, stored beside the immutable
-/// `usig/<base>.sig` it describes (part of the `usig:<base>` CAS entry).
-fn drv_usig_sigh_path(cache_dir : String, usig_base : String) -> String {
-  cache_dir + "/usig/" + usig_base + ".sigh"
-}
-
-///|
-/// Path of the lazy full per-file signature (with per-function `#fdep` rows),
-/// populated on demand only when a package's `const` initializers require
-/// function-body dependency analysis (part of the `usig:<base>` CAS entry).
-fn drv_usig_fsig_path(cache_dir : String, usig_base : String) -> String {
-  cache_dir + "/usig/" + usig_base + ".fsig"
-}
-
-///|
-fn drv_usig_fsigh_path(cache_dir : String, usig_base : String) -> String {
-  cache_dir + "/usig/" + usig_base + ".fsigh"
-}
-
-///|
-fn drv_usig_peff_path(cache_dir : String, usig_base : String) -> String {
-  cache_dir + "/usig/" + usig_base + ".peff"
-}
-
-///|
 fn drv_usig_peff_encode(
   compiler_fp : String,
   pkg_name : String,
@@ -1413,11 +1390,9 @@ fn drv_usig_peff_decode(
 }
 
 ///|
+/// Sibling effect rows recorded for a source file in this package position.
 fn drv_read_usig_peff(
-  world : World,
-  cache_dir : String,
-  pin : DrvCasPinSession,
-  usig_base : String,
+  recs : UnitRecs,
   compiler_fp : String,
   pkg_name : String,
   unit_idx : Int,
@@ -1425,58 +1400,9 @@ fn drv_read_usig_peff(
   src_hash : String,
   env_sigs_hash : String,
 ) -> Option[Array[String]] {
-  let peff_p = drv_usig_peff_path(cache_dir, usig_base)
-  let uk = "usig:" + usig_base
-  if !drv_is_regular_file(peff_p) ||
-    !drv_cas_pin_and_verify_ex(world, cache_dir, pin, [uk], [peff_p], false) {
-    return None
-  }
-  drv_read_pinned_peff(world, peff_p, compiler_fp, pkg_name, unit_idx, unit_path, src_hash, env_sigs_hash)
-}
-
-///|
-/// The caller has verified the path under the index lock (or directly for
-/// a read-only cache). Always validate the full contents after opening it.
-fn drv_read_pinned_peff(
-  world : World,
-  peff_p : String,
-  compiler_fp : String,
-  pkg_name : String,
-  unit_idx : Int,
-  unit_path : String,
-  src_hash : String,
-  env_sigs_hash : String,
-) -> Option[Array[String]] {
-  match fs_read_if_exists(world, peff_p) {
-    Ok(Some(t)) =>
-      drv_usig_peff_decode(t, compiler_fp, pkg_name, unit_idx, unit_path, src_hash, env_sigs_hash)
-    _ => None
-  }
-}
-
-///|
-fn drv_write_usig_peff(
-  world : World,
-  cache_dir : String,
-  pin : DrvCasPinSession,
-  usig_base : String,
-  compiler_fp : String,
-  pkg_name : String,
-  unit_idx : Int,
-  unit_path : String,
-  src_hash : String,
-  env_sigs_hash : String,
-  lines : Array[String],
-  new_keys : Array[String],
-  new_sizes : Array[Int64],
-) -> Unit {
-  let peff_p = drv_usig_peff_path(cache_dir, usig_base)
-  let txt = drv_usig_peff_encode(compiler_fp, pkg_name, unit_idx, unit_path, src_hash, env_sigs_hash, lines)
-  if drv_write_cas_text_atomic(world, peff_p, txt) {
-    let uk = "usig:" + usig_base
-    drv_cas_pin_add(pin, uk)
-    new_keys.push(uk)
-    new_sizes.push(drv_cas_key_disk_bytes(world, cache_dir, uk))
+  match unit_recs_get(recs, src_hash + ".peff") {
+    Some(t) => drv_usig_peff_decode(t, compiler_fp, pkg_name, unit_idx, unit_path, src_hash, env_sigs_hash)
+    None => None
   }
 }
 
@@ -1489,14 +1415,11 @@ fn drv_unit_sigs_hash(obj_sig_base : String, typed_feff_hash : String, n_units :
 }
 
 ///|
-/// Writes the `.peff` sidecar of every unit selected by `write_unit` from the per-unit
+/// Records the rows of every unit selected by `write_unit` from the per-unit
 /// type-checked rows `per_file` (each bound to its source hash and the package
 /// `sigs_hash`), and returns the digest of all units' rows.
 fn drv_write_usig_peffs(
-  world : World,
-  cache_dir : String,
-  pin : DrvCasPinSession,
-  usig_bases : Array[String],
+  recs : UnitRecs,
   compiler_fp : String,
   pkg_name : String,
   paths : Array[String],
@@ -1504,17 +1427,15 @@ fn drv_write_usig_peffs(
   env_sigs_hash : String,
   per_file : Array[Array[String]],
   write_unit : Array[Bool],
-  new_keys : Array[String],
-  new_sizes : Array[Int64],
 ) -> String {
   let n_units = paths.length()
   let mut ui = 0
   while n_units > 1 && ui < n_units {
     if write_unit[ui] {
       let u_lines = if ui < per_file.length() { per_file[ui] } else { [] }
-      drv_write_usig_peff(
-        world, cache_dir, pin, usig_bases[ui], compiler_fp, pkg_name, ui, paths[ui],
-        src_hashes[ui], env_sigs_hash, u_lines, new_keys, new_sizes,
+      unit_recs_put(
+        recs, src_hashes[ui] + ".peff",
+        drv_usig_peff_encode(compiler_fp, pkg_name, ui, paths[ui], src_hashes[ui], env_sigs_hash, u_lines),
       )
     }
     ui = ui + 1
@@ -1528,9 +1449,7 @@ fn drv_write_usig_peffs(
 /// a missing or invalid stub still requires parsing and checking the source.
 /// Returns the files with their `check_file` mask, or the parse diagnostics as JSON.
 fn drv_selective_parse_units(
-  world : World,
-  cache_dir : String,
-  fp_pre : String,
+  recs : UnitRecs,
   paths : Array[String],
   sources : Array[String],
   src_hashes : Array[String],
@@ -1552,13 +1471,12 @@ fn drv_selective_parse_units(
     let stub_loaded = if must_check || generic {
       None
     } else {
-      let ustub_p = cache_dir + "/usig/" + fp_pre + "_" + src_hashes[ui] + ".stub"
-      match fs_read(world, ustub_p) {
-        Ok(stxt) => {
+      match unit_recs_get(recs, src_hashes[ui] + ".stub") {
+        Some(stxt) => {
           let spr = parse_source(paths[ui], stxt)
           if spr.diagnostics.length() == 0 { Some(spr.file) } else { None }
         }
-        Err(_) => None
+        None => None
       }
     }
     match stub_loaded {
@@ -1589,60 +1507,6 @@ fn drv_selective_parse_units(
     return Err(check_result_to_json(parse_diags))
   }
   Ok((files, check_file))
-}
-
-///|
-fn drv_read_usig_fsigh(world : World, cache_dir : String, usig_base : String) -> Option[String] {
-  match fs_read_if_exists(world, drv_usig_fsigh_path(cache_dir, usig_base)) {
-    Ok(Some(t)) =>
-      if t.length() == 64 && drv_is_lower_hex_slice(t, 0, 64) {
-        Some(t)
-      } else {
-        None
-      }
-    _ => None
-  }
-}
-
-///|
-fn drv_record_usig_fsigh(world : World, cache_dir : String, usig_base : String, hash : String) -> Bool {
-  match drv_read_usig_fsigh(world, cache_dir, usig_base) {
-    Some(cur) =>
-      if cur == hash {
-        return false
-      }
-    None => ()
-  }
-  drv_write_cas_text_atomic(world, drv_usig_fsigh_path(cache_dir, usig_base), hash)
-}
-
-///|
-/// The recorded sha256 of `usig/<base>.sig`, if present and well-formed.
-fn drv_read_usig_sigh(world : World, cache_dir : String, usig_base : String) -> Option[String] {
-  match fs_read_if_exists(world, drv_usig_sigh_path(cache_dir, usig_base)) {
-    Ok(Some(t)) =>
-      if t.length() == 64 && drv_is_lower_hex_slice(t, 0, 64) {
-        Some(t)
-      } else {
-        None
-      }
-    _ => None
-  }
-}
-
-///|
-/// Hashes a unit signature text and records it beside its `usig` entry,
-/// returning `(hash, wrote_new)`.
-fn drv_record_usig_sigh(world : World, cache_dir : String, usig_base : String, sig_txt : String) -> (String, Bool) {
-  let h = drv_sha256_str(sig_txt)
-  let p = drv_usig_sigh_path(cache_dir, usig_base)
-  let mut wrote = false
-  if !drv_is_regular_file(p) {
-    if drv_write_cas_text_atomic(world, p, h) {
-      wrote = true
-    }
-  }
-  (h, wrote)
 }
 
 ///|
@@ -1881,8 +1745,8 @@ fn drv_cached_file_sigs_summary(
   pkg_name : String,
   paths : Array[String],
   sources : Array[String],
-  usig_paths : Array[String],
-  usig_bases : Array[String],
+  recs : UnitRecs,
+  src_hashes : Array[String],
   sig_hashes : Array[String],
   sig_loaded : Array[Bool],
   file_sigs : Array[String],
@@ -1912,15 +1776,15 @@ fn drv_cached_file_sigs_summary(
   } else {
     None
   }
-  if cached is None && !force_full && usig_bases.length() == sig_hashes.length() {
+  if cached is None && !force_full && src_hashes.length() == sig_hashes.length() {
     let cached_fsighs : Array[String] = []
-    let mut all_clean_fsigh = usig_bases.length() > 0
+    let mut all_clean_fsigh = src_hashes.length() > 0
     let mut n_clean = 0
     let mut fi = 0
-    while fi < usig_bases.length() {
+    while fi < src_hashes.length() {
       if has_usig[fi] {
         n_clean = n_clean + 1
-        match drv_read_usig_fsigh(world, cache_dir, usig_bases[fi]) {
+        match unit_recs_hash(recs, src_hashes[fi] + ".fsigh") {
           Some(h) => cached_fsighs.push(h)
           None => {
             all_clean_fsigh = false
@@ -1935,7 +1799,7 @@ fn drv_cached_file_sigs_summary(
     if all_clean_fsigh && n_clean > 0 {
       let mut all_fsigh = true
       fi = 0
-      while fi < usig_bases.length() {
+      while fi < src_hashes.length() {
         if !has_usig[fi] {
           if !sig_is_lite_entries(file_sigs[fi]) {
             cached_fsighs[fi] = sig_hashes[fi]
@@ -1997,9 +1861,9 @@ fn drv_cached_file_sigs_summary(
   let mut ui = 0
   while ui < file_sigs.length() {
     if !sig_loaded[ui] {
-      match fs_read(world, usig_paths[ui]) {
-        Ok(t) => file_sigs[ui] = t
-        Err(_) => {
+      match unit_recs_get(recs, src_hashes[ui] + ".sig") {
+        Some(t) => file_sigs[ui] = t
+        None => {
           let pr = parse_source(paths[ui], sources[ui])
           let mut di = 0
           while di < pr.diagnostics.length() {
@@ -2050,44 +1914,25 @@ fn drv_cached_file_sigs_summary(
         full_sigs.push(cur)
         let fh = drv_sha256_str(cur)
         full_hashes.push(fh)
-        if persist_fsig && has_usig[ui] && ui < usig_bases.length() {
-          if drv_record_usig_fsigh(world, cache_dir, usig_bases[ui], fh) {
-            let uk = "usig:" + usig_bases[ui]
-            drv_cas_pin_add(pin, uk)
-            new_keys.push(uk)
-            new_sizes.push(drv_cas_key_disk_bytes(world, cache_dir, uk))
-          }
+        if persist_fsig && has_usig[ui] {
+          unit_recs_put(recs, src_hashes[ui] + ".fsigh", fh)
         }
       } else {
-        let ubase = usig_bases[ui]
-        let fsig_p = drv_usig_fsig_path(cache_dir, ubase)
-        let uk = "usig:" + ubase
+        let base = src_hashes[ui]
         let mut ftxt_opt : Option[String] = None
-        let mut from_disk_fsig = false
         if !has_usig[ui] && dirty_full_sigs[ui].length() > 0 {
           ftxt_opt = Some(dirty_full_sigs[ui])
-        } else if has_usig[ui] &&
-          drv_is_regular_file(fsig_p) &&
-          drv_cas_pin_and_verify_ex(world, cache_dir, pin, [uk], [fsig_p], false) {
-          match fs_read_if_exists(world, fsig_p) {
-            Ok(Some(t)) =>
-              if !sig_is_lite_entries(t) {
-                ftxt_opt = Some(t)
-                from_disk_fsig = true
-              }
-            _ => ()
+        } else if has_usig[ui] {
+          match unit_recs_get(recs, base + ".fsig") {
+            Some(t) => if !sig_is_lite_entries(t) { ftxt_opt = Some(t) }
+            None => ()
           }
         }
         let (ftxt, fh) = match ftxt_opt {
           Some(t) => {
             let h = drv_sha256_str(t)
-            if from_disk_fsig && persist_fsig {
-              // Self-heal missing/stale `.fsigh` when `.fsig` already exists on disk.
-              if drv_record_usig_fsigh(world, cache_dir, ubase, h) {
-                drv_cas_pin_add(pin, uk)
-                new_keys.push(uk)
-                new_sizes.push(drv_cas_key_disk_bytes(world, cache_dir, uk))
-              }
+            if has_usig[ui] && persist_fsig {
+              unit_recs_put(recs, base + ".fsigh", h)
             }
             (t, h)
           }
@@ -2115,18 +1960,8 @@ fn drv_cached_file_sigs_summary(
                 if !has_usig[ui] {
                   dirty_full_sigs[ui] = ft
                 } else if persist_fsig {
-                  let mut wrote_f = false
-                  if drv_write_cas_text_atomic(world, fsig_p, ft) {
-                    wrote_f = true
-                  }
-                  if drv_record_usig_fsigh(world, cache_dir, ubase, h) {
-                    wrote_f = true
-                  }
-                  if wrote_f {
-                    drv_cas_pin_add(pin, uk)
-                    new_keys.push(uk)
-                    new_sizes.push(drv_cas_key_disk_bytes(world, cache_dir, uk))
-                  }
+                  unit_recs_put(recs, base + ".fsig", ft)
+                  unit_recs_put(recs, base + ".fsigh", h)
                 }
                 (ft, h)
               }
@@ -2224,48 +2059,12 @@ fn drv_unit_fn_rows(fn_rows : Array[Array[String]], ui : Int) -> Array[String] {
 }
 
 ///|
-/// Writes a unit's CAS per-file `.sig`, `.sigh`, and `.stub`
-/// (`usig/<usig_base>.*`, read by later incremental builds) when missing;
-/// true when this call created any of them.
-fn drv_write_unit_usig(
-  world : World,
-  cache_dir : String,
-  usig_base : String,
-  file : SourceFile,
-  digest : String,
-  rows : Array[String],
-  in_worker~ : Bool = false,
-) -> Bool {
-  let usig_p = cache_dir + "/usig/" + usig_base + ".sig"
-  let ustub_p = cache_dir + "/usig/" + usig_base + ".stub"
-  let usigh_p = drv_usig_sigh_path(cache_dir, usig_base)
-  let crash_mode = if in_worker { drv_env_str(world, "PION_TEST_FORK_USIG_CRASH") } else { "" }
-  let mut wrote_u = false
-  if !drv_is_regular_file(usig_p) {
-    let sig_txt = emit_file_sig_entries_lite(file, generic_digest=Some(digest), rows=rows)
-    if drv_write_cas_text_atomic(world, usig_p, sig_txt) {
-      if crash_mode == "after_sig" {
-        unsafe { c_cli_exit_worker(72) }
-      }
-      let _ = drv_record_usig_sigh(world, cache_dir, usig_base, sig_txt)
-      wrote_u = true
-    }
-  } else if !drv_is_regular_file(usigh_p) {
-    let sig_txt = match fs_read_if_exists(world, usig_p) {
-      Ok(Some(t)) => t
-      _ => emit_file_sig_entries_lite(file, generic_digest=Some(digest), rows=rows)
-    }
-    let (_, wrote_sigh) = drv_record_usig_sigh(world, cache_dir, usig_base, sig_txt)
-    if wrote_sigh {
-      wrote_u = true
-    }
-  }
-  if !drv_is_regular_file(ustub_p) {
-    if drv_write_cas_text_atomic(world, ustub_p, emit_file_stub(file)) {
-      wrote_u = true
-    }
-  }
-  wrote_u
+/// Records a unit's signature, its hash and its stub, which later incremental
+/// builds read instead of the source.
+fn drv_put_unit_usig(recs : UnitRecs, src_hash : String, sig : String, stub : String) -> Unit {
+  unit_recs_put(recs, src_hash + ".sig", sig)
+  unit_recs_put(recs, src_hash + ".sigh", drv_sha256_str(sig))
+  unit_recs_put(recs, src_hash + ".stub", stub)
 }
 
 ///|
@@ -2317,9 +2116,8 @@ fn drv_is_ascii_digits(s : String) -> Bool {
 /// unshadowed `ctor?:<builtin>::<ident>`, `<builtin>::<ident>@<digits>`, or
 /// `ctor?:Some|Ok|Err`).
 fn drv_cold_fsum_is_sig_safe(
-  world : World,
-  cache_dir : String,
-  usig_bases : Array[String],
+  recs : UnitRecs,
+  src_hashes : Array[String],
   prep : PreparedPackage,
 ) -> Bool {
   if prep.tc.thread_local_consts.length() > 0 {
@@ -2334,13 +2132,12 @@ fn drv_cold_fsum_is_sig_safe(
   let mut ci = 0
   while ci < prep.const_units.length() {
     let ui = prep.const_units[ci]
-    if ui < 0 || ui >= usig_bases.length() {
+    if ui < 0 || ui >= src_hashes.length() {
       return false
     }
-    let sig_p = cache_dir + "/usig/" + usig_bases[ui] + ".sig"
-    let txt = match fs_read_if_exists(world, sig_p) {
-      Ok(Some(t)) => t
-      _ => return false
+    let txt = match unit_recs_get(recs, src_hashes[ui] + ".sig") {
+      Some(t) => t
+      None => return false
     }
     let lines = txt.split("\n")
     let mut li = 0
@@ -2648,7 +2445,7 @@ fn drv_tcset_record(
 
 ///|
 /// Records `usig/<key>.fsum` at the end of a cold multi-file build when all
-/// unit `.sigh` hashes exist on disk and `drv_cold_fsum_is_sig_safe` holds,
+/// unit `.sigh` hashes are recorded and `drv_cold_fsum_is_sig_safe` holds,
 /// so the very first incremental/no-op rebuild hits `fsum` immediately.
 fn drv_record_cold_fsum(
   world : World,
@@ -2656,26 +2453,27 @@ fn drv_record_cold_fsum(
   pin : DrvCasPinSession,
   compiler_fp : String,
   pkg_name : String,
-  usig_bases : Array[String],
+  recs : UnitRecs,
+  src_hashes : Array[String],
   prep : PreparedPackage,
   generic_units : Array[Int],
   generic_digests : Array[String],
   new_keys : Array[String],
   new_sizes : Array[Int64],
 ) -> Unit {
-  if usig_bases.length() == 0 {
+  if src_hashes.length() == 0 {
     return ()
   }
   let sig_hashes : Array[String] = []
   let mut ui = 0
-  while ui < usig_bases.length() {
-    match drv_read_usig_sigh(world, cache_dir, usig_bases[ui]) {
+  while ui < src_hashes.length() {
+    match unit_recs_hash(recs, src_hashes[ui] + ".sigh") {
       Some(h) => sig_hashes.push(h)
       None => return ()
     }
     ui = ui + 1
   }
-  if !drv_cold_fsum_is_sig_safe(world, cache_dir, usig_bases, prep) {
+  if !drv_cold_fsum_is_sig_safe(recs, src_hashes, prep) {
     return ()
   }
   let key = drv_fsum_key(compiler_fp, pkg_name, sig_hashes)
@@ -2708,70 +2506,75 @@ fn drv_record_cold_fsum(
 ///|
 /// Publish Tier 2 metadata only after a dirty unit passes checking. A
 /// signature without the lite marker is already its own full signature.
-fn drv_publish_dirty_fsig(
-  world : World,
-  cache_dir : String,
-  base : String,
-  sig_text : String,
-  sig_hash : String,
-  full : String,
-) -> Bool {
+fn drv_publish_dirty_fsig(recs : UnitRecs, src_hash : String, sig_text : String, sig_hash : String, full : String) -> Unit {
   if !sig_is_lite_entries(sig_text) {
-    return drv_record_usig_fsigh(world, cache_dir, base, sig_hash)
+    unit_recs_put(recs, src_hash + ".fsigh", sig_hash)
+  } else if full != "" {
+    unit_recs_put(recs, src_hash + ".fsig", full)
+    unit_recs_put(recs, src_hash + ".fsigh", drv_sha256_str(full))
   }
-  if full == "" {
-    return false
-  }
-  let path = drv_usig_fsig_path(cache_dir, base)
-  let wrote = !drv_is_regular_file(path) && drv_write_cas_text_atomic(world, path, full)
-  drv_record_usig_fsigh(world, cache_dir, base, drv_sha256_str(full)) || wrote
 }
 
 ///|
-/// Ensures every `usig_todo` unit's CAS `.sig` / `.sigh` / `.stub` is complete
-/// when no emit worker reported completion (`usig_state` 0, covering serial
-/// builds and workers that exited after partial or full publication before
-/// acking), then idempotently pins and records the exact on-disk size.
+/// Records the signature and stub of every `usig_todo` unit no emit worker
+/// reported (`usig_done`: serial builds, and workers that died first).
 fn drv_finish_unit_usigs(
-  world : World,
-  cache_dir : String,
-  pin : DrvCasPinSession,
-  usig_bases : Array[String],
+  recs : UnitRecs,
+  src_hashes : Array[String],
   files : Array[SourceFile],
   fn_rows : Array[Array[String]],
   usig_todo : Array[(Int, String)],
-  usig_state : Array[Int],
+  usig_done : Array[Bool],
   tier2 : Bool,
   file_sigs : Array[String],
   sig_hashes : Array[String],
   dirty_full_sigs : Array[String],
-  new_keys : Array[String],
-  new_sizes : Array[Int64],
 ) -> Unit {
-  let recorded : Array[String] = []
   let mut j = 0
   while j < usig_todo.length() {
     let (ui, digest) = usig_todo[j]
-    let usig_base = usig_bases[ui]
-    let record_u = if usig_state[j] == 0 {
-      let _ = drv_write_unit_usig(world, cache_dir, usig_base, files[ui], digest, drv_unit_fn_rows(fn_rows, ui))
-      drv_is_regular_file(cache_dir + "/usig/" + usig_base + ".sig") ||
-      drv_is_regular_file(cache_dir + "/usig/" + usig_base + ".stub")
-    } else {
-      usig_state[j] == 2
+    if !usig_done[j] {
+      let sig = emit_file_sig_entries_lite(files[ui], generic_digest=Some(digest), rows=drv_unit_fn_rows(fn_rows, ui))
+      drv_put_unit_usig(recs, src_hashes[ui], sig, emit_file_stub(files[ui]))
     }
-    let wrote_full = tier2 && drv_publish_dirty_fsig(world, cache_dir, usig_base, file_sigs[ui], sig_hashes[ui], dirty_full_sigs[ui])
-    if record_u || wrote_full {
-      let usig_key = "usig:" + usig_base
-      drv_cas_pin_add(pin, usig_key)
-      new_keys.push(usig_key)
-      recorded.push(usig_key)
+    if tier2 {
+      drv_publish_dirty_fsig(recs, src_hashes[ui], file_sigs[ui], sig_hashes[ui], dirty_full_sigs[ui])
     }
     j = j + 1
   }
-  for size in drv_cas_keys_disk_bytes_batch(world, cache_dir, recorded) {
-    new_sizes.push(size)
+}
+
+///|
+/// Takes over the signatures and stubs the emit workers left in their stage
+/// directory. An incomplete file leaves its unit to `drv_finish_unit_usigs`.
+fn drv_collect_unit_usigs(
+  world : World,
+  recs : UnitRecs,
+  stage_dir : String,
+  src_hashes : Array[String],
+  usig_todo : Array[(Int, String)],
+  usig_done : Array[Bool],
+) -> Unit {
+  let mut j = 0
+  while j < usig_todo.length() {
+    if usig_done[j] {
+      let r = drv_p3_read(world, drv_unit_usig_stage_path(stage_dir, j))
+      let sig = drv_p3_str(r)
+      let stub = drv_p3_str(r)
+      if r.ok {
+        let (ui, _) = usig_todo[j]
+        drv_put_unit_usig(recs, src_hashes[ui], sig, stub)
+      } else {
+        usig_done[j] = false
+      }
+    }
+    j = j + 1
   }
+}
+
+///|
+fn drv_unit_usig_stage_path(dir : String, j : Int) -> String {
+  dir + "/usig_" + j.to_string()
 }
 
 ///|
@@ -2822,7 +2625,7 @@ fn drv_fork_unit_emitters(
   miss_bytes : Int,
   n : Int,
   jobs : Int,
-  usig_bases : Array[String],
+  known_chunks : String,
   usig_todo : Array[(Int, String)],
   measure : Bool,
   init_symbol~ : String = "",
@@ -2855,7 +2658,7 @@ fn drv_fork_unit_emitters(
   let tasks_wr = tp & 4294967295L
   let events_rd = ep >> 32
   let events_wr = ep & 4294967295L
-  // Units largest first, then the CAS `.sig` / `.stub` writes (task
+  // Units largest first, then the `.sig` / `.stub` records (task
   // `n_miss + j` for `usig_todo[j]`), which nothing waits for.
   let n_tasks = n_miss + usig_todo.length()
   let mut oi = 0
@@ -2888,7 +2691,7 @@ fn drv_fork_unit_emitters(
           world, prep, tasks_rd, [], events_wr, stage.dir, miss_indices, unit_keys,
           release, target, entry_symbol, no_main, mask, emit_syms, no_inline_rc,
           keep_unit_ssa, ssa_paths, prefixes, cache_dir, chunk_fp, allow_split,
-          heavy_mi, n, usig_bases, usig_todo, measure,
+          heavy_mi, n, known_chunks, usig_todo, measure,
           init_symbol=init_symbol,
         )
         unsafe { c_cli_exit_worker(rc) }
@@ -2914,8 +2717,8 @@ fn drv_fork_unit_emitters(
 /// the `tasks` pipe until it is empty (or, with `tasks < 0`, from the fixed
 /// list `task_list`, `drv_p3_worker`), emits, finishes and stages each unit like the
 /// pipelined unit step, writes its `drv_unit_stage_text` into `stage_dir`
-/// and reports it on `events` (task `n_miss + j` writes the CAS `.sig` /
-/// `.stub` of `usig_todo[j]`, reported as `n_miss + 2 * j + <created>`). A
+/// and reports it on `events` (task `n_miss + j` leaves the `.sig` and `.stub`
+/// of `usig_todo[j]` there too, for `drv_collect_unit_usigs`). A
 /// unit it fails on goes unreported, and the parent emits it again (and
 /// reports any error) itself.
 fn drv_unit_emit_worker(
@@ -2942,7 +2745,7 @@ fn drv_unit_emit_worker(
   allow_split : Bool,
   heavy_mi : Int,
   n : Int,
-  usig_bases : Array[String],
+  known_chunks : String,
   usig_todo : Array[(Int, String)],
   measure : Bool,
   init_symbol~ : String = "",
@@ -2963,11 +2766,20 @@ fn drv_unit_emit_worker(
     }
     if mi >= n_miss {
       let (ui, digest) = usig_todo[mi - n_miss]
-      let wrote = drv_write_unit_usig(world, cache_dir, usig_bases[ui], prep.pkg.files[ui], digest, drv_unit_fn_rows(prep.fn_rows, ui), in_worker=true)
-      if drv_env_str(world, "PION_TEST_FORK_USIG_CRASH") == "before_ack" {
+      let sig = StringBuilder()
+      drv_p3_put(sig, emit_file_sig_entries_lite(prep.pkg.files[ui], generic_digest=Some(digest), rows=drv_unit_fn_rows(prep.fn_rows, ui)))
+      let path = drv_unit_usig_stage_path(stage_dir, mi - n_miss)
+      let crash = drv_env_str(world, "PION_TEST_FORK_USIG_CRASH")
+      if crash == "after_sig" {
+        let _ = fs_write(world, path, sig.to_string())
         return 72
       }
-      if (unsafe { c_cli_pipe_put(events, n_miss + 2 * (mi - n_miss) + (if wrote { 1 } else { 0 })) }) != 0 {
+      drv_p3_put(sig, emit_file_stub(prep.pkg.files[ui]))
+      let wrote = fs_write(world, path, sig.to_string()) is Ok(_)
+      if crash == "before_ack" {
+        return 72
+      }
+      if wrote && (unsafe { c_cli_pipe_put(events, mi) }) != 0 {
         return 1
       }
       continue
@@ -2990,7 +2802,7 @@ fn drv_unit_emit_worker(
     let cleanup_par = if mi == heavy_mi && n >= 8 { n / 2 } else { 0 }
     let keep = if keep_unit_ssa { ssa_paths[mi] } else { "" }
     let rc_measure = if measure { Some([0L]) } else { None }
-    match drv_finish_and_stage_unit(world, ures.ssa, cleanup_par, release, mask, no_inline_rc, keep, cache_dir, chunk_fp, prefixes[mi], allow_split, stage_dir=stage_dir, rc_measure=rc_measure) {
+    match drv_finish_and_stage_unit(world, ures.ssa, cleanup_par, release, mask, no_inline_rc, keep, cache_dir, chunk_fp, prefixes[mi], allow_split, stage_dir=stage_dir, rc_measure=rc_measure, known=known_chunks) {
       Ok(st) => {
         if rc_measure is Some(clock) {
           let _ = fs_write(world, drv_unit_stage_path(stage_dir, mi) + ".diag",
@@ -3010,7 +2822,7 @@ fn drv_unit_emit_worker(
       Err(_) => ()
     }
   }
-  let _ = unsafe { c_cli_pipe_put(events, n_miss + 2 * usig_todo.length()) }
+  let _ = unsafe { c_cli_pipe_put(events, n_miss + usig_todo.length()) }
   0
 }
 
@@ -3264,6 +3076,7 @@ fn drv_p3_pool_check(
   on_phase : Option[(String) -> Unit],
   pools : Array[DrvP3Pool],
   recorded : Array[Array[String]],
+  known_chunks : String,
 ) -> Option[PreparedPackage] {
   let n = paths.length()
   let feff_lines : Array[String] = []
@@ -3357,7 +3170,7 @@ fn drv_p3_pool_check(
         own.push(pool.owner[fi] == w)
         fi = fi + 1
       }
-      let rc = drv_p3_worker(world, prep, w, own, ctl_rd, events_wr, stage.dir, recorded)
+      let rc = drv_p3_worker(world, prep, w, own, ctl_rd, events_wr, stage.dir, recorded, known_chunks)
       unsafe { c_cli_exit_worker(rc) }
     }
     unsafe { c_cli_fd_close(ctl_rd) }
@@ -3557,6 +3370,7 @@ fn drv_p3_worker(
   events : Int64,
   dir : String,
   recorded : Array[Array[String]],
+  known_chunks : String,
 ) -> Int {
   let n = prep.pkg.files.length()
   let embed_base = prep.tc.embed_reqs.length()
@@ -3761,12 +3575,6 @@ fn drv_p3_worker(
   let allow_split = drv_p3_str(r) == "1"
   let heavy_mi = drv_p3_int(r)
   let nw = drv_p3_int(r)
-  let usig_bases : Array[String] = []
-  i = 0
-  while r.ok && i < n {
-    usig_bases.push(drv_p3_str(r))
-    i = i + 1
-  }
   let usig_todo : Array[(Int, String)] = []
   let n_todo = drv_p3_int(r)
   i = 0
@@ -3829,7 +3637,7 @@ fn drv_p3_worker(
     world, eprep, -1L, tasks, events, dir, miss_indices, unit_keys, release, target,
     entry_symbol, no_main, mask, emit_syms, no_inline_rc, keep_unit_ssa,
     ssa_paths.to_imm(), prefixes.to_imm(), cache_dir, chunk_fp, allow_split,
-    heavy_mi, nw, usig_bases, usig_todo, measure,
+    heavy_mi, nw, known_chunks, usig_todo, measure,
     init_symbol=init_symbol,
   )
 }
@@ -3866,7 +3674,6 @@ fn drv_p3_pool_emit(
   heavy_mi : Int,
   miss_bytes : Int,
   n : Int,
-  usig_bases : Array[String],
   usig_todo : Array[(Int, String)],
   measure : Bool,
   init_symbol~ : String = "",
@@ -3929,11 +3736,6 @@ fn drv_p3_pool_emit(
   drv_p3_put(sb, drv_p3_bool(allow_split))
   drv_p3_put(sb, heavy_mi.to_string())
   drv_p3_put(sb, n.to_string())
-  i = 0
-  while i < nf {
-    drv_p3_put(sb, usig_bases[i])
-    i = i + 1
-  }
   drv_p3_put(sb, usig_todo.length().to_string())
   for t in usig_todo {
     let (ui, digest) = t
@@ -4591,7 +4393,6 @@ fn drv_build_targets_with_pin_pools(
     Ok(f) => f
   }
   let compiler_fp = drv_fp_with_extsimd(fps.front, use_ext_simd)
-  let fp_pre = drv_prefix16(compiler_fp)
   let apple_tools = drv_probe_apple_tools(world, qbe_target)
   let link_opts = drv_link_opts_from_libs(cli_libs)
   let qbe_macos_ver = drv_qbe_apple_ver(world, qbe_target, apple_tools)
@@ -4632,91 +4433,27 @@ fn drv_build_targets_with_pin_pools(
     let unit_new_sizes : Array[Int64] = []
     let has_usig : Array[Bool] = []
     let file_sigs : Array[String] = []
+    let recs = unit_recs_open(world, cache_dir, pin, unit_recs_key(compiler_fp, pkg_name, paths))
     let mut n_usig_hits = 0
-    let cand_usig_idxs : Array[Int] = []
-    let cand_usig_keys : Array[String] = []
-    let cand_usig_paths : Array[String] = []
-    let usig_paths_all : Array[String] = []
-    let ustub_paths_all : Array[String] = []
-    let usig_keys_all : Array[String] = []
-    let usig_bases_all : Array[String] = []
     // Unit signature text hashes (`.sigh`) and whether `file_sigs[ui]` holds
     // the text: a cached package summary (`drv_fsum_key`) needs only hashes.
     let sig_hashes : Array[String] = []
     let sig_loaded : Array[Bool] = []
     let mut ui = 0
     while ui < n_units {
-      let usig_base = fp_pre + "_" + src_hashes[ui]
-      let usig_p = cache_dir + "/usig/" + usig_base + ".sig"
-      let ustub_p = cache_dir + "/usig/" + usig_base + ".stub"
-      let usig_key = "usig:" + usig_base
-      usig_paths_all.push(usig_p)
-      ustub_paths_all.push(ustub_p)
-      usig_keys_all.push(usig_key)
-      usig_bases_all.push(usig_base)
-      has_usig.push(false)
+      let sigh = if unit_recs_has(recs, src_hashes[ui] + ".sig") && unit_recs_has(recs, src_hashes[ui] + ".stub") {
+        unit_recs_hash(recs, src_hashes[ui] + ".sigh")
+      } else {
+        None
+      }
+      has_usig.push(sigh is Some(_))
       file_sigs.push("")
-      sig_hashes.push("")
+      sig_hashes.push(match sigh { Some(h) => h; None => "" })
       sig_loaded.push(false)
-      if drv_is_regular_file(usig_p) && drv_is_regular_file(ustub_p) {
-        cand_usig_idxs.push(ui)
-        cand_usig_keys.push(usig_key)
-        cand_usig_paths.push(usig_p)
-        cand_usig_paths.push(ustub_p)
+      if sigh is Some(_) {
+        n_usig_hits = n_usig_hits + 1
       }
       ui = ui + 1
-    }
-    if cand_usig_idxs.length() > 0 {
-      let all_usig_ok = drv_cas_pin_and_verify_ex(
-        world,
-        cache_dir,
-        pin,
-        cand_usig_keys,
-        cand_usig_paths,
-        true,
-      )
-      let mut ci = 0
-      while ci < cand_usig_idxs.length() {
-        let uidx = cand_usig_idxs[ci]
-        let ok_u = if all_usig_ok {
-          true
-        } else {
-          drv_cas_pin_and_verify_ex(
-            world,
-            cache_dir,
-            pin,
-            [usig_keys_all[uidx]],
-            [usig_paths_all[uidx], ustub_paths_all[uidx]],
-            true,
-          )
-        }
-        if ok_u {
-          match drv_read_usig_sigh(world, cache_dir, usig_bases_all[uidx]) {
-            Some(h) => {
-              has_usig[uidx] = true
-              sig_hashes[uidx] = h
-              n_usig_hits = n_usig_hits + 1
-            }
-            None =>
-              match fs_read(world, usig_paths_all[uidx]) {
-                Ok(sig_txt) => {
-                  has_usig[uidx] = true
-                  file_sigs[uidx] = sig_txt
-                  sig_loaded[uidx] = true
-                  let (sh, wrote_sigh) = drv_record_usig_sigh(world, cache_dir, usig_bases_all[uidx], sig_txt)
-                  sig_hashes[uidx] = sh
-                  if wrote_sigh {
-                    unit_new_keys.push(usig_keys_all[uidx])
-                    unit_new_sizes.push(drv_cas_key_disk_bytes(world, cache_dir, usig_keys_all[uidx]))
-                  }
-                  n_usig_hits = n_usig_hits + 1
-                }
-                Err(_) => ()
-              }
-          }
-        }
-        ci = ci + 1
-      }
     }
 
     let mut sigs_hash = ""
@@ -4737,10 +4474,10 @@ fn drv_build_targets_with_pin_pools(
     let parsed_dirty : Array[Option[SourceFile]] = []
     let dirty_full_sigs : Array[String] = []
     let used_tier2 : Array[Bool] = [false]
-    // Units whose CAS .sig / .stub a full check still has to write, and for
-    // each 0 (not yet), 1 (done) or 2 (done, creating a file).
+    // Units whose `.sig` / `.stub` a full check still has to record, and which
+    // of them an emit worker has done.
     let usig_todo : Array[(Int, String)] = []
-    let usig_state : Array[Int] = []
+    let usig_done : Array[Bool] = []
 
     if drv_env_str(world, "PION_CAS_TRACE") == "1" {
       io_eprintln(world, "[cas] usig=" + pkg_name + " dirty=" + (n_units - n_usig_hits).to_string())
@@ -4780,8 +4517,8 @@ fn drv_build_targets_with_pin_pools(
         pkg_name,
         paths,
         sources,
-        usig_paths_all,
-        usig_bases_all,
+        recs,
+        src_hashes,
         sig_hashes,
         sig_loaded,
         file_sigs,
@@ -4822,40 +4559,23 @@ fn drv_build_targets_with_pin_pools(
     let has_peff : Array[Bool] = []
     let mut n_peff_missing = 0
     if !need_full && n_units > 1 {
-      // One pin flush and locked lstat wave. Per-path results preserve the
-      // other hits if eviction removed a sidecar before the lock was taken.
-      let peff_idxs : Array[Int] = []
-      let peff_keys : Array[String] = []
-      let peff_paths : Array[String] = []
+      n_peff_missing = n_units
       ui = 0
       while ui < n_units {
-        typed_per_file.push([])
-        has_peff.push(false)
-        if has_usig[ui] {
-          peff_idxs.push(ui)
-          peff_keys.push(usig_keys_all[ui])
-          peff_paths.push(drv_usig_peff_path(cache_dir, usig_bases_all[ui]))
+        let rows = if has_usig[ui] {
+          drv_read_usig_peff(recs, compiler_fp, pkg_name, ui, paths[ui], src_hashes[ui], sigs_hash)
+        } else {
+          None
+        }
+        has_peff.push(rows is Some(_))
+        match rows {
+          Some(lines) => {
+            typed_per_file.push(lines)
+            n_peff_missing = n_peff_missing - 1
+          }
+          None => typed_per_file.push([])
         }
         ui = ui + 1
-      }
-      let verified = drv_cas_pin_and_verify_batch(world, cache_dir, pin, peff_keys, peff_paths)
-      n_peff_missing = n_units
-      let mut pi = 0
-      while pi < peff_idxs.length() {
-        let idx = peff_idxs[pi]
-        if verified[pi] {
-          match drv_read_pinned_peff(
-            world, peff_paths[pi], compiler_fp, pkg_name, idx, paths[idx], src_hashes[idx], sigs_hash,
-          ) {
-            Some(lines) => {
-              typed_per_file[idx] = lines
-              has_peff[idx] = true
-              n_peff_missing = n_peff_missing - 1
-            }
-            None => ()
-          }
-        }
-        pi = pi + 1
       }
       need_full = n_peff_missing == n_units
     }
@@ -4872,7 +4592,7 @@ fn drv_build_targets_with_pin_pools(
         ui = ui + 1
       }
       let (peff_files, peff_check) = match drv_selective_parse_units(
-        world, cache_dir, fp_pre, paths, sources, src_hashes, parsed_dirty, generic_units, peff_want,
+        recs, paths, sources, src_hashes, parsed_dirty, generic_units, peff_want,
       ) {
         Err(diag_json) => return Err(diag_json)
         Ok(r) => r
@@ -4951,7 +4671,7 @@ fn drv_build_targets_with_pin_pools(
       let par = if direct_obj && p3_nw >= 2 && (p3_nw >= 8 || p3_bytes >= 16384) &&
         (unsafe { c_cli_is_windows() }) == 0 && (unsafe { c_cli_can_reap_children() }) != 0 &&
         drv_env_str(world, "PION_NO_FORK_EMIT") != "1" && drv_env_str(world, "PION_NO_PAR_PASS3") != "1" {
-        drv_p3_pool_check(world, cache_dir, pin, pkg_name, paths, sources, p3_pool_n, on_phase, p3_pools, recorded)
+        drv_p3_pool_check(world, cache_dir, pin, pkg_name, paths, sources, p3_pool_n, on_phase, p3_pools, recorded, unit_recs_chunks(recs))
       } else {
         None
       }
@@ -5006,7 +4726,7 @@ fn drv_build_targets_with_pin_pools(
         }
         if !has_usig[ui] {
           usig_todo.push((ui, digest))
-          usig_state.push(0)
+          usig_done.push(false)
         }
         ui = ui + 1
       }
@@ -5040,7 +4760,7 @@ fn drv_build_targets_with_pin_pools(
           di = di + 1
         }
         if changed {
-          drv_diag_prior_signature(world, d, cache_dir, compiler_fp, pkg_name, paths, entry_tag, no_inline_rc)
+          drv_diag_prior_signature(world, d, cache_dir, recs, compiler_fp, pkg_name, paths, entry_tag, no_inline_rc)
         } else {
           ""
         }
@@ -5058,8 +4778,8 @@ fn drv_build_targets_with_pin_pools(
         match pre_sel_opt {
           Some(_) => {
             typed_feff_hash = drv_write_usig_peffs(
-              world, cache_dir, pin, usig_bases_all, compiler_fp, pkg_name, paths, src_hashes,
-              sigs_hash, typed_per_file, pre_checked, unit_new_keys, unit_new_sizes,
+              recs, compiler_fp, pkg_name, paths, src_hashes,
+              sigs_hash, typed_per_file, pre_checked,
             )
           }
           None => typed_feff_hash = typed_feff_digest(typed_per_file)
@@ -5107,6 +4827,12 @@ fn drv_build_targets_with_pin_pools(
     let cand_obj_paths : Array[Array[String]] = []
     let cand_objs : Array[Array[String]] = []
     let cand_mans : Array[DrvUnitManifest] = []
+    let unit_man = fn(k : String) -> Option[DrvUnitManifest] {
+      match unit_recs_get(recs, k + ".objs") {
+        Some(t) => drv_parse_unit_manifest(t, k)
+        None => None
+      }
+    }
     ui = 0
     while ui < n_units {
       let u_sigs_hash = if ui == 0 { unit0_sigs_hash } else { unit_sigs_hash }
@@ -5123,7 +4849,7 @@ fn drv_build_targets_with_pin_pools(
       // A unit with compile-time builtin calls keeps its artifacts under `K1`
       // (`embed_drv.pion`); only a `K0` miss looks for its request list.
       let mut ukey = k0u
-      let mut man_opt = drv_read_unit_manifest(world, cache_dir, k0u)
+      let mut man_opt = unit_man(k0u)
       unit_embed.push(embed_resolved_empty())
       if man_opt is None {
         match drv_embed_redirect(world, cache_dir, k0u, embed_env_of(), paths, pin=Some(pin)) {
@@ -5134,7 +4860,7 @@ fn drv_build_targets_with_pin_pools(
             }
             ukey = k1
             unit_embed[ui] = res
-            man_opt = drv_read_unit_manifest(world, cache_dir, k1)
+            man_opt = unit_man(k1)
           }
           None => ()
         }
@@ -5151,9 +4877,10 @@ fn drv_build_targets_with_pin_pools(
       match man_opt {
         Some(man) => {
           let ckeys = man.keys
-          let keys : Array[String] = [ukey]
-          let files : Array[String] = [drv_unit_manifest_path(cache_dir, ukey)]
+          let keys : Array[String] = []
+          let files : Array[String] = []
           if keep_unit_ssa {
+            keys.push(ukey)
             files.push(cache_dir + "/ssa/" + ukey + ".ssa")
           }
           let objs : Array[String] = []
@@ -5265,7 +4992,9 @@ fn drv_build_targets_with_pin_pools(
     ui = 0
     while ui < n_units {
       if is_miss[ui] {
-        drv_cas_pin_add(pin, unit_keys[ui])
+        if keep_unit_ssa || emit_syms {
+          drv_cas_pin_add(pin, unit_keys[ui])
+        }
         miss_indices.push(ui)
       }
       ui = ui + 1
@@ -5279,13 +5008,13 @@ fn drv_build_targets_with_pin_pools(
           let previous_source = match d.prior_sources.get(paths[index]) { Some(hash) => hash; None => "" }
           let reason = if !is_miss[index] { "" }
             else if unit_syms_missing[index] { "profile_syms_missing" }
-            else if drv_is_regular_file(drv_unit_manifest_path(cache_dir, unit_keys[index])) { "artifact_missing_or_invalid" }
+            else if unit_recs_has(recs, unit_keys[index] + ".objs") { "artifact_missing_or_invalid" }
             else if diag_cold { "cold" }
             else if previous_source != "" && previous_source != src_hashes[index] { "src_changed" }
             else if previous_source == src_hashes[index] && previous_sig != "" && previous_sig != unit_sigs_hash &&
-              drv_is_regular_file(drv_unit_manifest_path(cache_dir, cas_compute_unit_key(
+              unit_recs_has(recs, cas_compute_unit_key(
                 pkg_name, index, paths[index], src_hashes[index], previous_sig, qbe_target, release, compiler_fp,
-              ))) { "dep_sig_changed" }
+              ) + ".objs") { "dep_sig_changed" }
             else if !has_usig[index] { "source_signature_absent" }
             else { "unit_key_changed_or_evicted" }
           drv_diag_cas(d, "native_units", !is_miss[index], reason)
@@ -5300,33 +5029,10 @@ fn drv_build_targets_with_pin_pools(
     } else {
       drv_open_temp_ssa_stage(world, cache_dir)
     }
-    let unit_ssa_tag = if keep_unit_ssa || miss_indices.length() == 0 {
-      ""
-    } else {
-      drv_tmp_tag(world, "unit_ssa")
-    }
+    // Where each unit's SSA is kept, "" when it is not.
+    let unit_ssa_path = fn(k : String) -> String { if keep_unit_ssa { cache_dir + "/ssa/" + k + ".ssa" } else { "" } }
     let unit_ssa_paths : Array[String] = []
-    ui = 0
-    while ui < n_units {
-      if keep_unit_ssa {
-        unit_ssa_paths.push(cache_dir + "/ssa/" + unit_keys[ui] + ".ssa")
-      } else {
-        unit_ssa_paths.push(
-          drv_temp_ssa_path(cache_dir, unit_ssa_stage.dir, unit_keys[ui], unit_ssa_tag, ui),
-        )
-      }
-      ui = ui + 1
-    }
-    let cleanup_unit_ssas = fn() -> Unit {
-      if !keep_unit_ssa {
-        let mut ci = 0
-        while ci < miss_indices.length() {
-          let _ = fs_remove(world, unit_ssa_paths[miss_indices[ci]])
-          ci = ci + 1
-        }
-      }
-      drv_close_temp_ssa_stage(world, cache_dir, unit_ssa_stage)
-    }
+    for k in unit_keys { unit_ssa_paths.push(unit_ssa_path(k)) }
     let unit_syms_paths : Array[String] = []
     if emit_syms {
       let mut usi = 0
@@ -5347,7 +5053,7 @@ fn drv_build_targets_with_pin_pools(
     let unit_link_rt_lib = if prof_mask != 0 {
       match drv_resolve_prof_rt_lib_pinned(world, qbe_target, sysroot, false, pin) {
         Err(e) => {
-          cleanup_unit_ssas()
+          drv_close_temp_ssa_stage(world, cache_dir, unit_ssa_stage)
           drv_cas_pin_close(world, pin)
           return Err(e)
         }
@@ -5358,7 +5064,7 @@ fn drv_build_targets_with_pin_pools(
     } else {
       match drv_resolve_rt_lib_for_pinned(world, qbe_target, sysroot, false, pin) {
         Err(e) => {
-          cleanup_unit_ssas()
+          drv_close_temp_ssa_stage(world, cache_dir, unit_ssa_stage)
           drv_cas_pin_close(world, pin)
           return Err(e)
         }
@@ -5379,8 +5085,8 @@ fn drv_build_targets_with_pin_pools(
         match prep_opt {
           Some(prep) => {
             let _ = drv_write_usig_peffs(
-              world, cache_dir, pin, usig_bases_all, compiler_fp, pkg_name, paths, src_hashes,
-              sigs_hash, prep.unit_typed_feff_per_file, Array::make(n_units, true), unit_new_keys, unit_new_sizes,
+              recs, compiler_fp, pkg_name, paths, src_hashes,
+              sigs_hash, prep.unit_typed_feff_per_file, Array::make(n_units, true),
             )
           }
           None => ()
@@ -5389,18 +5095,19 @@ fn drv_build_targets_with_pin_pools(
       if usig_todo.length() > 0 {
         match prep_opt {
           Some(p) => {
-            drv_finish_unit_usigs(world, cache_dir, pin, usig_bases_all, p.pkg.files, p.fn_rows, usig_todo, usig_state, used_tier2[0], file_sigs, sig_hashes, dirty_full_sigs, unit_new_keys, unit_new_sizes)
+            drv_finish_unit_usigs(recs, src_hashes, p.pkg.files, p.fn_rows, usig_todo, usig_done, used_tier2[0], file_sigs, sig_hashes, dirty_full_sigs)
             if n_usig_hits == 0 {
-              drv_record_cold_fsum(world, cache_dir, pin, compiler_fp, pkg_name, usig_bases_all, p, generic_units, generic_digests, unit_new_keys, unit_new_sizes)
+              drv_record_cold_fsum(world, cache_dir, pin, compiler_fp, pkg_name, recs, src_hashes, p, generic_units, generic_digests, unit_new_keys, unit_new_sizes)
             }
             while usig_todo.length() > 0 {
               let _ = usig_todo.pop()
-              let _ = usig_state.pop()
+              let _ = usig_done.pop()
             }
           }
           None => ()
         }
       }
+      unit_recs_save(world, pin, recs, unit_new_keys, unit_new_sizes)
       if pin.lock_handle >= 0L && (unit_new_keys.length() > 0 || unit_osha_updated.length() > 0) {
         drv_cas_record_batch_and_evict_pinned(
           world,
@@ -5526,7 +5233,7 @@ fn drv_build_targets_with_pin_pools(
                 ui = ui + 1
               }
               let (files, check_file) = match drv_selective_parse_units(
-                world, cache_dir, fp_pre, paths, sources, src_hashes, parsed_dirty, generic_units, want_full,
+                recs, paths, sources, src_hashes, parsed_dirty, generic_units, want_full,
               ) {
                 Err(diag_json) => return Err(diag_json)
                 Ok(r) => r
@@ -5553,8 +5260,8 @@ fn drv_build_targets_with_pin_pools(
                     Ok(full) => {
                       drv_checked_trace(world, pkg_name, Array::make(n_units, true))
                       let _ = drv_write_usig_peffs(
-                        world, cache_dir, pin, usig_bases_all, compiler_fp, pkg_name, paths, src_hashes,
-                        sigs_hash, full.unit_typed_feff_per_file, Array::make(n_units, true), unit_new_keys, unit_new_sizes,
+                        recs, compiler_fp, pkg_name, paths, src_hashes,
+                        sigs_hash, full.unit_typed_feff_per_file, Array::make(n_units, true),
                       )
                       Ok(full)
                     }
@@ -5573,33 +5280,13 @@ fn drv_build_targets_with_pin_pools(
             }
           }
           has_main = sel.has_main
-          // Save newly validated dirty units' .sig and .stub to CAS
+          // Record the newly accepted dirty units.
           ui = 0
           while ui < n_units {
             if !has_usig[ui] {
-              let usig_base = fp_pre + "_" + src_hashes[ui]
-              let usig_p = cache_dir + "/usig/" + usig_base + ".sig"
-              let ustub_p = cache_dir + "/usig/" + usig_base + ".stub"
-              let mut wrote_u = false
-              if !drv_is_regular_file(usig_p) {
-                if drv_write_cas_text_atomic(world, usig_p, file_sigs[ui]) {
-                  let _ = drv_record_usig_sigh(world, cache_dir, usig_base, file_sigs[ui])
-                  wrote_u = true
-                }
-              }
-              if !drv_is_regular_file(ustub_p) {
-                if drv_write_cas_text_atomic(world, ustub_p, emit_file_stub(sel.pkg.files[ui])) {
-                  wrote_u = true
-                }
-              }
-              if used_tier2[0] && drv_publish_dirty_fsig(world, cache_dir, usig_base, file_sigs[ui], sig_hashes[ui], dirty_full_sigs[ui]) {
-                wrote_u = true
-              }
-              if wrote_u {
-                let usig_key = "usig:" + usig_base
-                drv_cas_pin_add(pin, usig_key)
-                unit_new_keys.push(usig_key)
-                unit_new_sizes.push(drv_cas_key_disk_bytes(world, cache_dir, usig_key))
+              drv_put_unit_usig(recs, src_hashes[ui], file_sigs[ui], emit_file_stub(sel.pkg.files[ui]))
+              if used_tier2[0] {
+                drv_publish_dirty_fsig(recs, src_hashes[ui], file_sigs[ui], sig_hashes[ui], dirty_full_sigs[ui])
               }
             }
             ui = ui + 1
@@ -5611,7 +5298,7 @@ fn drv_build_targets_with_pin_pools(
       if init_symbol.length() > 0 {
         match tc_check_init_symbol_conflict(prep.tc, init_symbol) {
           Some(msg) => {
-            cleanup_unit_ssas()
+            drv_close_temp_ssa_stage(world, cache_dir, unit_ssa_stage)
             drv_cas_pin_close(world, pin)
             return Err(msg)
           }
@@ -5627,13 +5314,13 @@ fn drv_build_targets_with_pin_pools(
         let idx = miss_indices[emi]
         match drv_embed_compile(world, cache_dir, unit_k0s[idx], unit_keys[idx], drv_embed_resolve_once(world, embed_env_of(), Some(unit_embed[idx]), drv_embed_reqs_of_file(prep.tc.embed_reqs, paths[idx])), pin=Some(pin)) {
           Err(e) => {
-            cleanup_unit_ssas()
+            drv_close_temp_ssa_stage(world, cache_dir, unit_ssa_stage)
             drv_cas_pin_close(world, pin)
             return Err(e)
           }
           Ok((k, res)) => {
             if res.diags.length() > 0 {
-              cleanup_unit_ssas()
+              drv_close_temp_ssa_stage(world, cache_dir, unit_ssa_stage)
               drv_cas_pin_close(world, pin)
               return Err(check_result_to_json(res.diags))
             }
@@ -5643,15 +5330,13 @@ fn drv_build_targets_with_pin_pools(
             }
             if k != unit_keys[idx] {
               unit_keys[idx] = k
-              unit_ssa_paths[idx] = if keep_unit_ssa {
-                cache_dir + "/ssa/" + k + ".ssa"
-              } else {
-                drv_temp_ssa_path(cache_dir, unit_ssa_stage.dir, k, unit_ssa_tag, idx)
-              }
+              unit_ssa_paths[idx] = unit_ssa_path(k)
               if idx < unit_syms_paths.length() {
                 unit_syms_paths[idx] = cache_dir + "/ssa/" + k + ".syms"
               }
-              drv_cas_pin_add(pin, k)
+              if keep_unit_ssa || emit_syms {
+                drv_cas_pin_add(pin, k)
+              }
               keys_moved = true
             }
           }
@@ -5670,30 +5355,7 @@ fn drv_build_targets_with_pin_pools(
         pkg_link_key = if prof_mask != 0 { pkg_key + "|prof:" + prof_mask.to_string() } else { pkg_key }
       }
 
-      if direct_obj && jobs > 1 && miss_indices.length() > 0 {
-        prep_opt = Some(prep)
-      } else {
-        let prep = match drv_p3_parent_prep(world, p3_pools, prep, pkg_name, paths, sources) {
-          Ok(p) => p
-          Err(e) => {
-            cleanup_unit_ssas()
-            return Err(e)
-          }
-        }
-        let serial_emit_started = drv_diag_now(world, diag)
-        let mut mi = 0
-        while mi < miss_indices.length() {
-          let idx = miss_indices[mi]
-          let path = unit_ssa_paths[idx]
-          let syms_out = if emit_syms { cache_dir + "/ssa/" + unit_keys[idx] + ".syms" } else { "" }
-          if drv_emit_unit_file(world, prep, idx, path, release, qbe_target, entry_symbol, no_main, no_inline_rc, syms_out, init_symbol=init_symbol, use_ext_simd=use_ext_simd) is Err(e) {
-            cleanup_unit_ssas()
-            return Err(e)
-          }
-          mi = mi + 1
-        }
-        drv_diag_phase(world, diag, "serial_emit_and_rc", serial_emit_started)
-      }
+      prep_opt = Some(prep)
     }
 
     // Compile missed units. Each finished unit SSA is cut into QBE chunks
@@ -5715,9 +5377,18 @@ fn drv_build_targets_with_pin_pools(
       mk = mk + 1
     }
     let new_chunk_keys : Array[String] = []
-    // Plans units whose SSA files exist (`unit_ssa_paths`), pinning reused
-    // chunks on this thread, then compiles the missing chunks.
-    let compile_from_files = fn(mis : Array[Int]) -> String {
+    // Objects a former build recorded, and the sizes of those this one publishes.
+    let known_chunks = if n_miss > 0 { unit_recs_chunks(recs) } else { "" }
+    let unit_obj_sizes : Map[String, Int64] = Map::new()
+    // Emits units and stages their chunks one after another on this thread,
+    // pinning reused chunks, then compiles the missing chunks. `diag` counts
+    // both, except where a wave around them already does (`None`).
+    let compile_serially = fn(prep : PreparedPackage, mis : Array[Int], diag : Option[DrvCompileDiag]) -> String {
+      let emit_started = drv_diag_now(world, diag)
+      let prep = match drv_p3_parent_prep(world, p3_pools, prep, pkg_name, paths, sources) {
+        Ok(p) => p
+        Err(e) => return e
+      }
       let job_ssas : Array[String] = []
       let job_objs : Array[String] = []
       let job_sizes : Array[Int] = []
@@ -5725,14 +5396,15 @@ fn drv_build_targets_with_pin_pools(
       while k < mis.length() {
         let mi = mis[k]
         let idx = miss_indices[mi]
-        let text = match fs_read(world, unit_ssa_paths[idx]) {
+        let syms_out = if emit_syms { cache_dir + "/ssa/" + unit_keys[idx] + ".syms" } else { "" }
+        let text = match drv_emit_unit_ssa(world, prep, idx, unit_ssa_paths[idx], release, qbe_target, entry_symbol, no_main, no_inline_rc, syms_out, init_symbol=init_symbol, use_ext_simd=use_ext_simd) {
           Ok(t) => t
           Err(e) => {
             drv_remove_files(world, job_ssas, 0)
-            return "failed to read CAS unit ssa " + unit_ssa_paths[idx] + ": " + e
+            return e
           }
         }
-        let staged = match drv_stage_unit_chunks(world, cache_dir, chunk_fp, drv_chunk_prefix(pkg_name, idx), text, allow_split, pin.lock_handle < 0L, stage_dir=unit_ssa_stage.dir, bad_chunks=unit_bad_chunks, sha_memo=unit_sha_memo, osha_updated_keys=unit_osha_updated) {
+        let staged = match drv_stage_unit_chunks(world, cache_dir, chunk_fp, drv_chunk_prefix(pkg_name, idx), text, allow_split, pin.lock_handle < 0L, stage_dir=unit_ssa_stage.dir, bad_chunks=unit_bad_chunks, sha_memo=unit_sha_memo, osha_updated_keys=unit_osha_updated, known=known_chunks) {
           Ok(st) => st
           Err(e) => {
             drv_remove_files(world, job_ssas, 0)
@@ -5793,8 +5465,10 @@ fn drv_build_targets_with_pin_pools(
         miss_chunk_keys[mi] = staged.keys
         k = k + 1
       }
-      if direct_obj {
-        drv_run_chunk_jobs(world, qbe_bin, qbe_target, qbe_macos_ver, qbe_seh, job_ssas, job_objs, job_sizes, jobs, drv_qbe_slots(jobs), pin=Some(pin), sha_memo=Some(unit_sha_memo), priv_objs_out=Some(unit_priv_objs))
+      drv_diag_phase(world, diag, "serial_emit_and_rc", emit_started)
+      let qbe_started = drv_diag_now(world, diag)
+      let err = if direct_obj {
+        drv_run_chunk_jobs(world, qbe_bin, qbe_target, qbe_macos_ver, qbe_seh, job_ssas, job_objs, job_sizes, jobs, drv_qbe_slots(jobs), pin=Some(pin), sha_memo=Some(unit_sha_memo), priv_objs_out=Some(unit_priv_objs), obj_sizes=Some(unit_obj_sizes))
       } else {
         // `as` targets: one chunk per unit (no split), compiled from its SSA.
         let res = drv_compile_missed_asm_pool(
@@ -5818,6 +5492,8 @@ fn drv_build_targets_with_pin_pools(
           Ok(_) => ""
         }
       }
+      drv_diag_phase(world, diag, "qbe", qbe_started)
+      err
     }
     if n_miss > 0 && direct_obj && jobs > 1 {
       // Pipelined: on POSIX with `nw >= 2` (and `>= 16 KiB` missed source when
@@ -5915,7 +5591,7 @@ fn drv_build_targets_with_pin_pools(
               if emit_syms {
                 let _ = drv_write_cas_text_atomic(world, cache_dir + "/ssa/" + unit_keys[miss_indices[mi]] + ".syms", ures.syms_sidecar)
               }
-              drv_finish_and_stage_unit(world, ures.ssa, jobs, release, mask, no_inline_rc, if keep_unit_ssa { ssa_paths_imm[mi] } else { "" }, cache_dir, chunk_fp, prefix_imm[mi], allow_split, stage_dir=unit_ssa_stage.dir, rc_measure=rc_measure, force_all=pin.lock_handle < 0L, bad_chunks=unit_bad_chunks, sha_memo=unit_sha_memo, osha_updated_keys=unit_osha_updated)
+              drv_finish_and_stage_unit(world, ures.ssa, jobs, release, mask, no_inline_rc, if keep_unit_ssa { ssa_paths_imm[mi] } else { "" }, cache_dir, chunk_fp, prefix_imm[mi], allow_split, stage_dir=unit_ssa_stage.dir, rc_measure=rc_measure, force_all=pin.lock_handle < 0L, bad_chunks=unit_bad_chunks, sha_memo=unit_sha_memo, osha_updated_keys=unit_osha_updated, known=known_chunks)
             }
           }
         }
@@ -5928,7 +5604,7 @@ fn drv_build_targets_with_pin_pools(
             }
             let _ = plan_ch.send(drv_unit_plan_line(mi, st.keys))
             let qbe_started = drv_diag_clock(measure_units)
-            let err = drv_run_chunk_jobs(world, qb, qt, qmv, qseh, st.ssas, st.objs, st.sizes, par_cap, qbe_slots, pin=Some(pin), sha_memo=Some(unit_sha_memo), priv_objs_out=Some(unit_priv_objs))
+            let err = drv_run_chunk_jobs(world, qb, qt, qmv, qseh, st.ssas, st.objs, st.sizes, par_cap, qbe_slots, pin=Some(pin), sha_memo=Some(unit_sha_memo), priv_objs_out=Some(unit_priv_objs), obj_sizes=Some(unit_obj_sizes))
             if rc_measure is Some(t) {
               let _ = plan_ch.send(drv_diag_unit_wire(mi, emit_ms, t[0], qbe_started, emit_started))
             }
@@ -5956,7 +5632,7 @@ fn drv_build_targets_with_pin_pools(
             world, p3_pools[0], prep, unit_embed, order, miss_indices, unit_keys, release, qt, entry_symbol,
             no_main, mask, emit_syms, no_inline_rc, keep_unit_ssa, ssa_paths_imm,
             prefix_imm, cache_dir, chunk_fp, allow_split, heavy_mi, total_miss_bytes, nw,
-            usig_bases_all, usig_todo, measure_units,
+            usig_todo, measure_units,
             init_symbol=init_symbol,
           )
         } else {
@@ -5964,7 +5640,7 @@ fn drv_build_targets_with_pin_pools(
             world, prep, order, miss_indices, unit_keys, release, qt, entry_symbol,
             no_main, mask, emit_syms, no_inline_rc, keep_unit_ssa, ssa_paths_imm,
             prefix_imm, cache_dir, chunk_fp, allow_split, heavy_mi, total_miss_bytes, nw,
-            jobs, usig_bases_all, usig_todo, measure_units,
+            jobs, known_chunks, usig_todo, measure_units,
             init_symbol=init_symbol,
           )
         }
@@ -5990,7 +5666,7 @@ fn drv_build_targets_with_pin_pools(
         let fork_stage_dir = forks.stage.dir
         let unit_stage_dir_imm = unit_ssa_stage.dir
         let unit_force_bad = unit_bad_chunks.length() > 0 || pin.lock_handle < 0L
-        let compiled_ch : Channel[(ImmArray[String], ImmArray[String], ImmArray[Int64], ImmArray[String], ImmArray[String])] = Channel::new(n_miss + 1)
+        let compiled_ch : Channel[(ImmArray[String], ImmArray[String], ImmArray[Int64], ImmArray[String])] = Channel::new(n_miss + 1)
         let queue : Channel[(Int, Bool, String)] = Channel::new(if forked { n_miss + 1 } else { 1 })
         scope(world, fn(s : Scope) -> Unit {
           let mut wi = 0
@@ -6054,7 +5730,7 @@ fn drv_build_targets_with_pin_pools(
                       let cleanup_par = if mi == heavy_mi && nw >= 8 { nw / 2 } else { 0 }
                       let keep = if keep_unit_ssa { ssa_paths_imm[mi] } else { "" }
                       let rc_measure = if measure_units { Some([0L]) } else { None }
-                      match drv_finish_and_stage_unit(world, raw, cleanup_par, release, mask, no_inline_rc, keep, cache_dir, chunk_fp, prefix_imm[mi], allow_split, stage_dir=unit_stage_dir_imm, rc_measure=rc_measure, force_all=unit_force_bad) {
+                      match drv_finish_and_stage_unit(world, raw, cleanup_par, release, mask, no_inline_rc, keep, cache_dir, chunk_fp, prefix_imm[mi], allow_split, stage_dir=unit_stage_dir_imm, rc_measure=rc_measure, force_all=unit_force_bad, known=known_chunks) {
                         Ok(st) => {
                           let _ = plan_ch.send(drv_unit_plan_line(mi, st.keys))
                           job = st
@@ -6078,27 +5754,7 @@ fn drv_build_targets_with_pin_pools(
                 match drv_compile_chunk_jobs_digest(world, qb, qt, qmv, qseh, job.ssas, job.sizes, par_cap, qbe_slots, true) {
                   Ok(cc) => {
                     if cc.tmps.length() > 0 {
-                      let cm_tmps : Array[String] = []
-                      let mut cmi = 0
-                      while cmi < cc.tmps.length() {
-                        let ck = if cmi < job.objs.length() { drv_cas_obj_key_from_path(job.objs[cmi]) } else { "" }
-                        let mut ct = ""
-                        if ck.length() > 0 && cmi < cc.sizes.length() && cmi < cc.shas.length() {
-                          match drv_format_chunk_meta(ck, cc.sizes[cmi], cc.shas[cmi]) {
-                            Some(line) => {
-                              let cand = cc.tmps[cmi] + ".cmeta"
-                              match fs_write(world, cand, line) {
-                                Ok(_) => ct = cand
-                                Err(_) => { let _ = fs_remove(world, cand) }
-                              }
-                            }
-                            None => ()
-                          }
-                        }
-                        cm_tmps.push(ct)
-                        cmi = cmi + 1
-                      }
-                      let _ = compiled_ch.send((job.objs.to_imm(), cc.tmps.to_imm(), cc.sizes.to_imm(), cc.shas.to_imm(), cm_tmps.to_imm()))
+                      let _ = compiled_ch.send((job.objs.to_imm(), cc.tmps.to_imm(), cc.sizes.to_imm(), cc.shas.to_imm()))
                     }
                     if measure_units && unit >= 0 {
                       let _ = plan_ch.send(drv_diag_unit_wire(unit, emit_ms, rc_ms, qbe_started, emit_at))
@@ -6117,7 +5773,7 @@ fn drv_build_targets_with_pin_pools(
           }
           let reported : Array[Bool] = Array::make(n_miss, false)
           if forked {
-            let worker_exit_event = n_miss + 2 * usig_todo.length()
+            let worker_exit_event = n_miss + usig_todo.length()
             while true {
               let mi = unsafe { c_cli_pipe_get(forks.events) }
               if mi < 0 || mi > worker_exit_event {
@@ -6131,7 +5787,7 @@ fn drv_build_targets_with_pin_pools(
                 continue
               }
               if mi >= n_miss {
-                usig_state[(mi - n_miss) / 2] = 1 + (mi - n_miss) % 2
+                usig_done[mi - n_miss] = true
                 continue
               }
               match fs_read(world, drv_unit_stage_path(forks.stage.dir, mi)) {
@@ -6195,19 +5851,16 @@ fn drv_build_targets_with_pin_pools(
         let par_tmps : Array[String] = []
         let par_sizes : Array[Int64] = []
         let par_shas : Array[String] = []
-        let par_cmetas : Array[String] = []
         while true {
           match compiled_ch.recv() {
-            Some((o_imm, t_imm, z_imm, h_imm, cm_imm)) => {
+            Some((o_imm, t_imm, z_imm, h_imm)) => {
               let digested = z_imm.length() == t_imm.length() && h_imm.length() == t_imm.length()
-              let has_cm = cm_imm.length() == t_imm.length()
               let mut ci = 0
               while ci < t_imm.length() {
                 par_objs.push(o_imm[ci])
                 par_tmps.push(t_imm[ci])
                 par_sizes.push(if digested { z_imm[ci] } else { 0L })
                 par_shas.push(if digested { h_imm[ci] } else { "" })
-                par_cmetas.push(if has_cm { cm_imm[ci] } else { "" })
                 ci = ci + 1
               }
             }
@@ -6218,25 +5871,27 @@ fn drv_build_targets_with_pin_pools(
         match err_ch.recv() {
           Some(err_msg) => {
             drv_remove_files(world, par_tmps, 0)
-            drv_remove_files(world, par_cmetas, 0)
             if forked {
               drv_close_temp_ssa_stage(world, cache_dir, forks.stage)
             }
-            cleanup_unit_ssas()
+            drv_close_temp_ssa_stage(world, cache_dir, unit_ssa_stage)
             return Err(err_msg)
           }
           None => ()
+        }
+        if forked {
+          drv_collect_unit_usigs(world, recs, forks.stage.dir, src_hashes, usig_todo, usig_done)
         }
         // Pin & flush all newly compiled chunks on the parent thread BEFORE
         // publishing any `.o` into shared CAS `obj/`.
         if par_tmps.length() > 0 {
           let publish_started = drv_diag_now(world, diag)
-          match drv_publish_unit_objs_pinned(world, par_tmps, par_objs, pin=Some(pin), sha_memo=Some(unit_sha_memo), priv_objs_out=Some(unit_priv_objs), pre_sizes=Some(par_sizes), pre_shas=Some(par_shas), pre_cmetas=Some(par_cmetas)) {
+          match drv_publish_unit_objs_pinned(world, par_tmps, par_objs, pin=Some(pin), sha_memo=Some(unit_sha_memo), priv_objs_out=Some(unit_priv_objs), pre_sizes=Some(par_sizes), pre_shas=Some(par_shas), obj_sizes=Some(unit_obj_sizes)) {
             Err(pub_err) => {
               if forked {
                 drv_close_temp_ssa_stage(world, cache_dir, forks.stage)
               }
-              cleanup_unit_ssas()
+              drv_close_temp_ssa_stage(world, cache_dir, unit_ssa_stage)
               return Err(pub_err)
             }
             Ok(_) => ()
@@ -6251,7 +5906,7 @@ fn drv_build_targets_with_pin_pools(
         err_ch.close()
         match err_ch.recv() {
           Some(err_msg) => {
-            cleanup_unit_ssas()
+            drv_close_temp_ssa_stage(world, cache_dir, unit_ssa_stage)
             return Err(err_msg)
           }
           None => ()
@@ -6343,26 +5998,9 @@ fn drv_build_targets_with_pin_pools(
       // eviction re-emits and recompiles, and stays in the wave only.
       drv_diag_wave_pin(diag, drv_diag_elapsed(pin_started, drv_diag_now(world, diag)))
       if redo.length() > 0 {
-        let prep = match drv_p3_parent_prep(world, p3_pools, prep, pkg_name, paths, sources) {
-          Ok(p) => p
-          Err(e) => {
-            cleanup_unit_ssas()
-            return Err(e)
-          }
-        }
-        let mut r = 0
-        while r < redo.length() {
-          let idx = miss_indices[redo[r]]
-          let syms_out = if emit_syms { cache_dir + "/ssa/" + unit_keys[idx] + ".syms" } else { "" }
-          if drv_emit_unit_file(world, prep, idx, unit_ssa_paths[idx], release, qbe_target, entry_symbol, no_main, no_inline_rc, syms_out, init_symbol=init_symbol, use_ext_simd=use_ext_simd) is Err(e) {
-            cleanup_unit_ssas()
-            return Err(e)
-          }
-          r = r + 1
-        }
-        let err = compile_from_files(redo)
+        let err = compile_serially(prep, redo, None)
         if err != "" {
-          cleanup_unit_ssas()
+          drv_close_temp_ssa_stage(world, cache_dir, unit_ssa_stage)
           return Err(err)
         }
       }
@@ -6374,16 +6012,17 @@ fn drv_build_targets_with_pin_pools(
         all_mis.push(k)
         k = k + 1
       }
-      let serial_qbe_started = drv_diag_now(world, diag)
-      let err = compile_from_files(all_mis)
-      drv_diag_phase(world, diag, "qbe", serial_qbe_started)
+      let err = match prep_opt {
+        Some(p) => compile_serially(p, all_mis, diag)
+        None => "missing prepared package for unit emission"
+      }
       drv_diag_gaps_next(diag, "cas_post")
       if err != "" {
-        cleanup_unit_ssas()
+        drv_close_temp_ssa_stage(world, cache_dir, unit_ssa_stage)
         return Err(err)
       }
     }
-    cleanup_unit_ssas()
+    drv_close_temp_ssa_stage(world, cache_dir, unit_ssa_stage)
     let miss_has_priv : Array[Bool] = []
     let mut rmi = 0
     while rmi < miss_indices.length() {
@@ -6415,8 +6054,8 @@ fn drv_build_targets_with_pin_pools(
         match prep_opt {
           Some(prep) => {
             let _ = drv_write_usig_peffs(
-              world, cache_dir, pin, usig_bases_all, compiler_fp, pkg_name, paths, src_hashes,
-              sigs_hash, prep.unit_typed_feff_per_file, Array::make(n_units, true), unit_new_keys, unit_new_sizes,
+              recs, compiler_fp, pkg_name, paths, src_hashes,
+              sigs_hash, prep.unit_typed_feff_per_file, Array::make(n_units, true),
             )
           }
           None => ()
@@ -6425,54 +6064,32 @@ fn drv_build_targets_with_pin_pools(
       if usig_todo.length() > 0 {
         match prep_opt {
           Some(p) => {
-            drv_finish_unit_usigs(world, cache_dir, pin, usig_bases_all, p.pkg.files, p.fn_rows, usig_todo, usig_state, used_tier2[0], file_sigs, sig_hashes, dirty_full_sigs, unit_new_keys, unit_new_sizes)
+            drv_finish_unit_usigs(recs, src_hashes, p.pkg.files, p.fn_rows, usig_todo, usig_done, used_tier2[0], file_sigs, sig_hashes, dirty_full_sigs)
             if n_usig_hits == 0 {
-              drv_record_cold_fsum(world, cache_dir, pin, compiler_fp, pkg_name, usig_bases_all, p, generic_units, generic_digests, unit_new_keys, unit_new_sizes)
+              drv_record_cold_fsum(world, cache_dir, pin, compiler_fp, pkg_name, recs, src_hashes, p, generic_units, generic_digests, unit_new_keys, unit_new_sizes)
             }
           }
           None => ()
         }
       }
 
-      let man_keys : Array[String] = []
-      let man_tmps : Array[String] = []
-      let man_paths : Array[String] = []
-      let side_sizes : Array[Int64] = []
       let mut m_i = 0
       while m_i < miss_indices.length() {
         let idx = miss_indices[m_i]
         let ukey = unit_keys[idx]
-        let keys = miss_chunk_keys[m_i]
         if !miss_has_priv[m_i] && pin.lock_handle >= 0L {
-          let (tmp, man, _) = match drv_prepare_unit_manifest_tmp(world, cache_dir, ukey, keys, unit_sha_memo, unit_osha_updated) {
-            Err(e) => {
-              drv_remove_temp_files(world, man_tmps)
-              return Err(e)
-            }
-            Ok(v) => v
+          match drv_unit_manifest_text(world, cache_dir, ukey, miss_chunk_keys[m_i], unit_sha_memo, unit_osha_updated, obj_sizes=unit_obj_sizes) {
+            Err(e) => return Err(e)
+            Ok(text) => unit_recs_put(recs, ukey + ".objs", text)
           }
-          let sz_s = if keep_unit_ssa { fs_size(world, unit_ssa_paths[idx]) } else { 0L }
-          let sz_y = if emit_syms { fs_size(world, cache_dir + "/ssa/" + ukey + ".syms") } else { 0L }
-          man_keys.push(ukey)
-          man_tmps.push(tmp)
-          man_paths.push(man)
-          side_sizes.push((if sz_s > 0L { sz_s } else { 0L }) + (if sz_y > 0L { sz_y } else { 0L }))
+          if keep_unit_ssa || emit_syms {
+            unit_new_keys.push(ukey)
+            unit_new_sizes.push(drv_cas_key_disk_bytes(world, cache_dir, ukey))
+          }
         }
         m_i = m_i + 1
       }
-      let man_sizes : Array[Int64] = []
-      let published = drv_cas_publish_files_pinned_batch(world, cache_dir, pin, man_keys, man_tmps, man_paths, out_sizes=man_sizes)
-      let mut mi = 0
-      while mi < published.length() {
-        if published[mi] < 0 {
-          return Err("failed to publish CAS unit manifest: " + man_paths[mi])
-        }
-        if published[mi] == 1 {
-          unit_new_keys.push(man_keys[mi])
-          unit_new_sizes.push(man_sizes[mi] + side_sizes[mi])
-        }
-        mi = mi + 1
-      }
+      unit_recs_save(world, pin, recs, unit_new_keys, unit_new_sizes)
       // Chunk objects (new or reused by this run) under their own keys.
       let seen_chunk : Map[String, Bool] = Map::new()
       // `.osha` sidecars of shared (not private) objects, written and recorded
@@ -6487,20 +6104,33 @@ fn drv_build_targets_with_pin_pools(
           }
         }
         let chunk_keys_batch : Array[String] = []
+        let fresh_keys : Array[String] = []
+        let fresh_sizes : Array[Int64] = []
         let mut nc = 0
         while nc < new_chunk_keys.length() {
           let ck = new_chunk_keys[nc]
           let co = cache_dir + "/obj/" + ck + ".o"
           if !seen_chunk.contains(ck) && !unit_priv_objs.contains(co) {
             seen_chunk.set(ck, true)
-            chunk_keys_batch.push(ck)
-            unit_new_keys.push(ck)
+            // A replaced object may have older files beside it.
+            match unit_obj_sizes.get(co) {
+              Some(size) if !unit_bad_chunks.contains(ck) => {
+                fresh_keys.push(ck)
+                fresh_sizes.push(size)
+              }
+              _ => {
+                chunk_keys_batch.push(ck)
+                unit_new_keys.push(ck)
+              }
+            }
           }
           nc = nc + 1
         }
         for size in drv_cas_keys_disk_bytes_batch(world, cache_dir, chunk_keys_batch) {
           unit_new_sizes.push(size)
         }
+        for ck in fresh_keys { unit_new_keys.push(ck) }
+        for size in fresh_sizes { unit_new_sizes.push(size) }
       }
       if (unit_new_keys.length() > 0 || unit_osha.length() > 0) && pin.lock_handle >= 0L {
         drv_cas_record_batch_and_evict_pinned(
@@ -6545,7 +6175,7 @@ fn drv_build_targets_with_pin_pools(
         drv_cas_pin_close(world, pin)
         return Err("cannot publish library object to CAS (pinning unavailable); pass --emit-obj or --emit-staticlib")
       }
-      let keep_lib : Array[String] = [unit_keys[0]]
+      let keep_lib : Array[String] = []
       let mut kc = 0
       while kc < unit_chunk_keys[0].length() {
         keep_lib.push(unit_chunk_keys[0][kc])

@@ -15,15 +15,20 @@
 #   5. one file edited after the parallel build: the incremental (selective)
 #      rebuild is right and equals a fresh `--jobs 1` build.
 set -eu
+. "$(dirname -- "$0")/../lib.sh"
 PIONC="${1:?usage: run_e2e.sh <pionc>}"
 TMP_DIR=$(mktemp -d)
 trap 'rm -rf "$TMP_DIR"' EXIT
-python3 -S - "$PIONC" "$TMP_DIR" <<'PYEOF'
+python3 -S - "$PIONC" "$TMP_DIR" "$E2E_DIR" <<'PYEOF'
 import hashlib
 import os
 import platform
 import subprocess
 import sys
+
+sys.path.insert(0, sys.argv[3])
+sys.dont_write_bytecode = True
+import unit_recs
 
 PIONC = os.path.abspath(sys.argv[1])
 TMP = sys.argv[2]
@@ -210,9 +215,7 @@ def digest(path):
 
 
 def peff_view(cas):
-    d = os.path.join(cas, "usig")
-    return {n: digest(os.path.join(d, n)) for n in sorted(os.listdir(d)) if n.endswith(".peff")} \
-        if os.path.isdir(d) else {}
+    return {n: body for n, body in sorted(unit_recs.read(cas).items()) if n.endswith(".peff")}
 
 
 def cas_view(cas):

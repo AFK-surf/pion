@@ -1,7 +1,7 @@
 #!/bin/sh
 # End-to-end verification for global CAS orphan GC, full bucket indexing, and global LRU quota:
 #   1. All CAS write sites are indexed and cleaned cleanly:
-#      - Multi-file directory build indexes `usig:*`, unit `obj/<key>.objs` + chunk `obj/<key>.o`, and `nativebin:*`
+#      - Multi-file directory build indexes `usig:*` (the package's unit records), chunk `obj/<key>.o`, and `nativebin:*`
 #      - `pionc bench` indexes `benchbin:*`, counted by `cache stats`, removed by `clean`
 #      - Single-file Wasm32 build without `-o` indexes `nativebin:<pkg>_<hash>.wasm`
 #      - `pionc check --fix` on a multi-package workspace indexes `sig/` entries
@@ -53,8 +53,11 @@ EOF
 
 OUT_M="$(PION_CACHE_DIR="$CAS1" "$PIONC" run "$TMP_DIR/mfile")"
 [ "$OUT_M" = "42" ] || { echo "FAIL mfile run: $OUT_M" >&2; exit 1; }
-python3 -S - "$CAS1" <<'PY'
+python3 -S - "$CAS1" "$ROOT_DIR/tests/e2e" <<'PY'
 import os, sys
+sys.path.insert(0, sys.argv[2])
+sys.dont_write_bytecode = True
+import unit_recs
 cas = sys.argv[1]
 idx = open(os.path.join(cas, "index.tsv")).read().splitlines()
 keys = [line.split("\t")[0] for line in idx if line.strip()]
@@ -66,11 +69,12 @@ assert len(objs) >= 2, f"expected >=2 unit .o files, got {objs}"
 key_set = set(keys)
 for ok in objs:
     assert ok in key_set, f"unindexed unit .o key {ok} not in {keys}"
-# ... and every unit manifest `obj/<unit key>.objs` (action cache).
-mans = [f[:-5] for f in os.listdir(os.path.join(cas, "obj")) if f.endswith(".objs")]
-assert len(mans) >= 2, f"expected >=2 unit .objs manifests, got {mans}"
-for mk in mans:
-    assert mk in key_set, f"unindexed unit manifest key {mk} not in {keys}"
+# ... and the package's records, with one object list per unit (action cache).
+recs = [os.path.basename(p)[:-4] for p in unit_recs.rec_files(cas)]
+assert len(recs) == 1, f"expected one usig/*.rec, got {recs}"
+assert "usig:" + recs[0] in key_set, f"unindexed unit records {recs[0]} not in {keys}"
+mans = [n for n in unit_recs.read(cas) if n.endswith(".objs")]
+assert len(mans) == 2, f"expected 2 unit object lists, got {mans}"
 PY
 
 # Single-file Wasm32 without -o indexes nativebin:*.wasm
@@ -572,16 +576,19 @@ OUT_E1="$(PION_CACHE_DIR="$CAS5" "$PIONC" run "$TMP_DIR/mfile_empty")"
 rm -f "$CAS5/index.tsv"
 OUT_E2="$(PION_CACHE_DIR="$CAS5" "$PIONC" run "$TMP_DIR/mfile_empty")"
 [ "$OUT_E2" = "ok_empty_usig" ] || { echo "FAIL mfile_empty run2: $OUT_E2" >&2; exit 1; }
-python3 -S - "$CAS5" <<'PY'
+python3 -S - "$CAS5" "$ROOT_DIR/tests/e2e" <<'PY'
 import os, sys
+sys.path.insert(0, sys.argv[2])
+sys.dont_write_bytecode = True
+import unit_recs
 cas = sys.argv[1]
 idx_p = os.path.join(cas, "index.tsv")
 assert os.path.isfile(idx_p), "warm HIT did not heal missing index.tsv!"
 keys = [line.split("\t")[0] for line in open(idx_p) if line.strip()]
 assert any(k.startswith("usig:") for k in keys), f"missing healed usig: in {keys}"
 assert any(k.startswith("nativebin:") for k in keys), f"missing healed nativebin: in {keys}"
-usigs = [f for f in os.listdir(os.path.join(cas, "usig")) if f.endswith(".sig")]
-assert any(os.path.getsize(os.path.join(cas, "usig", f)) == 0 for f in usigs), "expected 0-byte .sig file"
+sigs = [body for name, body in unit_recs.read(cas).items() if name.endswith(".sig")]
+assert b"" in sigs, "expected a 0-byte .sig record"
 PY
 
 # Space in single-file Wasm AND native `run` filename + automatic orphan sweep + `-o .lock`

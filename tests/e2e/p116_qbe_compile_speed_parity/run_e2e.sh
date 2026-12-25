@@ -169,10 +169,14 @@ check_prog() { # $1 label, $2 output
   fi
 }
 cas_digest() { # every SSA unit and object of a CAS: relative path, size, SHA-256
-  python3 -S -E - "$1" <<'PYEOF'
+  python3 -S -E - "$1" "$E2E_DIR" <<'PYEOF'
 import hashlib, os, sys
+sys.path.insert(0, sys.argv[2])
+sys.dont_write_bytecode = True
+import unit_recs
 root = sys.argv[1]
-rows = []
+rows = [(n, len(b), hashlib.sha256(b).hexdigest()) for n, b in unit_recs.read(root).items() if n.endswith('.objs')]
+n_man = len(rows)
 for sub in ('ssa', 'obj'):
     for dp, _, fs in os.walk(os.path.join(root, sub)):
         for f in fs:
@@ -182,7 +186,6 @@ for sub in ('ssa', 'obj'):
             rows.append((os.path.relpath(p, root), os.path.getsize(p), hashlib.sha256(open(p, 'rb').read()).hexdigest()))
 n_ssa = sum(r[0].startswith('ssa' + os.sep) for r in rows)
 n_obj = sum(r[0].startswith('obj' + os.sep) and r[0].endswith('.o') for r in rows)
-n_man = sum(r[0].startswith('obj' + os.sep) and r[0].endswith('.objs') for r in rows)
 if n_ssa != 4 or n_obj != 4 or n_man != 4:
     raise SystemExit(f"FAIL: p116 CAS holds {[r[0] for r in rows]}, want 4 SSA units, 4 objects and 4 unit manifests")
 for r in sorted(rows):

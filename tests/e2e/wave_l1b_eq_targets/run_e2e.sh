@@ -1359,8 +1359,8 @@ pub fn make_records() -> Array[Record] {
 }
 EOF
 PION_CACHE_DIR="$VAL_CAS_DIR" "$PIONC" build -o "$TMP_DIR/val_cas_1" "$TMP_DIR/val_cas/src"
-VAL_USIG_1="$(find "$VAL_CAS_DIR/usig" -maxdepth 1 -name '*.sig' 2>/dev/null | wc -l | tr -d ' ')"
-[ "$VAL_USIG_1" -gt 0 ] || { echo "FAIL: val_cas step 1 did not use unit_mode (usig/*.sig count=$VAL_USIG_1)" >&2; exit 1; }
+VAL_USIG_1="$(find "$VAL_CAS_DIR/usig" -maxdepth 1 -name '*.rec' 2>/dev/null | wc -l | tr -d ' ')"
+[ "$VAL_USIG_1" -gt 0 ] || { echo "FAIL: val_cas step 1 did not use unit_mode (usig/*.rec count=$VAL_USIG_1)" >&2; exit 1; }
 OUT_1="$("$TMP_DIR/val_cas_1")"
 [ "$OUT_1" = "ptr:100" ] || { echo "FAIL: val_cas step 1 expected ptr:100, got $OUT_1" >&2; exit 1; }
 cat > "$TMP_DIR/val_cas/src/def.pion" <<'EOF'
@@ -1436,8 +1436,8 @@ pub fn make_records() -> Array[Record] {
 }
 EOF
 PION_CACHE_DIR="$VAL_CAS_DERIVE_DIR" "$PIONC" build -o "$TMP_DIR/val_cas_d1" "$TMP_DIR/val_cas_derive/src"
-VAL_DUSIG_1="$(find "$VAL_CAS_DERIVE_DIR/usig" -maxdepth 1 -name '*.sig' 2>/dev/null | wc -l | tr -d ' ')"
-[ "$VAL_DUSIG_1" -gt 0 ] || { echo "FAIL: val_cas_derive step 1 did not use unit_mode (usig/*.sig count=$VAL_DUSIG_1)" >&2; exit 1; }
+VAL_DUSIG_1="$(find "$VAL_CAS_DERIVE_DIR/usig" -maxdepth 1 -name '*.rec' 2>/dev/null | wc -l | tr -d ' ')"
+[ "$VAL_DUSIG_1" -gt 0 ] || { echo "FAIL: val_cas_derive step 1 did not use unit_mode (usig/*.rec count=$VAL_DUSIG_1)" >&2; exit 1; }
 DOUT_1="$("$TMP_DIR/val_cas_d1")"
 [ "$DOUT_1" = "ptr:100:eq" ] || { echo "FAIL: val_cas_derive step 1 expected ptr:100:eq, got $DOUT_1" >&2; exit 1; }
 cat > "$TMP_DIR/val_cas_derive/src/def.pion" <<'EOF'

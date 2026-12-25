@@ -1,0 +1,169 @@
+///|
+fn unit_recs_test_dir(w : World) -> String {
+  match drv_mktemp_dir_near(w, drv_temp_dir(w) + "/unit-recs") {
+    Ok(d) => {
+      let _ = fs_mkdir_p(w, d + "/usig")
+      d
+    }
+    Err(e) => panic(e)
+  }
+}
+
+///|
+/// The records in `text`, as `name=body;` in file order.
+fn unit_recs_test_scan(text : String) -> String {
+  let r = UnitRecs::{ path: "", key: "", at: Map::new(), order: [], used: Map::new(), seen: "", dirty: false }
+  unit_recs_scan(r, text, r.order)
+  let sb = StringBuilder()
+  for name in r.order {
+    if unit_recs_get(r, name) is Some(body) {
+      sb.write_string(name + "=" + body + ";")
+    }
+  }
+  sb.to_string()
+}
+
+///|
+fn unit_recs_test_body(size : Int) -> String {
+  let sb = StringBuilder()
+  for _ in 0..<size { sb.write_string("x") }
+  sb.to_string()
+}
+
+///|
+/// The object list of unit `u` naming one chunk, and that chunk's line.
+fn unit_recs_test_objs(u : String) -> (String, String) {
+  let line = sha256_hex(u) + "\t70\t" + sha256_hex(u + " object") + "\n"
+  ("objs-v2\t" + u + "\t" + sha256_hex("objs-v2|" + u + "|" + line) + "\n" + line, line)
+}
+
+///|
+test "unit records: a cut or damaged file keeps the records before the damage" {
+  let text = "urec1\na.sig 3\nx\ny\nb.stub 0\n\nc.objs 2\nzz\nend\n"
+  assert_eq(unit_recs_test_scan(text), "a.sig=x\ny;b.stub=;c.objs=zz;")
+  let whole = ["", "a.sig=x\ny;", "a.sig=x\ny;b.stub=;", "a.sig=x\ny;b.stub=;c.objs=zz;"]
+  let mut cut = 0
+  while cut < text.length() {
+    let got = unit_recs_test_scan(slice_str(text, 0, cut))
+    assert_true(whole.contains(got), "cut at " + cut.to_string() + ": " + got)
+    cut = cut + 1
+  }
+  assert_eq(unit_recs_test_scan("urec0\na.sig 1\nx\nend\n"), "")
+  assert_eq(unit_recs_test_scan("urec1\na.sig 1\nx\nb.sig 9999999999\nx\nend\n"), "a.sig=x;")
+  assert_eq(unit_recs_test_scan("urec1\na.sig 1\nx\nb.sig 1\nxx\nend\n"), "a.sig=x;")
+}
+
+///|
+test "unit records: two builds at once both keep what they add, a no-op writes nothing" (w : World) {
+  let d = unit_recs_test_dir(w)
+  let pin = drv_cas_pin_open(w, d)
+  let keys : Array[String] = []
+  let sizes : Array[Int64] = []
+  let one = unit_recs_open(w, d, pin, "k")
+  let two = unit_recs_open(w, d, pin, "k")
+  unit_recs_put(one, "a.sig", "one")
+  unit_recs_put(two, "b.sig", "two")
+  let (objs, line) = unit_recs_test_objs("u")
+  unit_recs_put(two, "u.objs", objs)
+  unit_recs_save(w, pin, one, keys, sizes)
+  unit_recs_save(w, pin, two, keys, sizes)
+  assert_eq(keys.length(), 2)
+  assert_eq(keys[1], "usig:k")
+  assert_eq(sizes[1], fs_size(w, d + "/usig/k.rec"))
+  let r = unit_recs_open(w, d, pin, "k")
+  assert_eq(unit_recs_get(r, "a.sig"), Some("one"))
+  assert_eq(unit_recs_get(r, "b.sig"), Some("two"))
+  assert_eq(unit_recs_chunks(r), "\n" + line)
+  // The same bytes again are not a change.
+  unit_recs_put(r, "a.sig", "one")
+  unit_recs_save(w, pin, r, keys, sizes)
+  assert_eq(keys.length(), 2)
+  drv_cas_pin_close(w, pin)
+  drv_rm_rf(w, d)
+}
+
+///|
+test "unit records: an object list counts only with its checksum and for its unit" {
+  let r = UnitRecs::{ path: "", key: "", at: Map::new(), order: [], used: Map::new(), seen: "", dirty: false }
+  let (objs, line) = unit_recs_test_objs("u")
+  let other = sha256_hex("u object")
+  unit_recs_put(r, "u.objs", objs.replace(other, sha256_hex("damaged")))
+  unit_recs_put(r, "v.objs", objs)
+  unit_recs_put(r, "w.objs", slice_str(objs, 0, objs.length() - 1))
+  assert_eq(unit_recs_chunks(r), "\n")
+  unit_recs_put(r, "u.objs", objs)
+  assert_eq(unit_recs_chunks(r), "\n" + line)
+}
+
+///|
+test "unit records: only a regular file is read, a link is replaced" (w : World) {
+  if (unsafe { c_cli_is_windows() }) != 0 {
+    return
+  }
+  let d = unit_recs_test_dir(w)
+  let pin = drv_cas_pin_open(w, d)
+  let outside = "urec1\na.sig 1\nx\nend\n"
+  assert_true(fs_write(w, d + "/outside", outside) is Ok(_), "fixture")
+  assert_true(fs_symlink(w, "../outside", d + "/usig/k.rec"), "symlink")
+  let r = unit_recs_open(w, d, pin, "k")
+  assert_true(!unit_recs_has(r, "a.sig"), "read through a link")
+  unit_recs_put(r, "b.sig", "y")
+  unit_recs_save(w, pin, r, [], [])
+  assert_true(drv_is_regular_file(d + "/usig/k.rec"), "link left in place")
+  assert_eq(fs_read(w, d + "/usig/k.rec").unwrap_or(""), "urec1\nb.sig 1\ny\nend\n")
+  assert_eq(fs_read(w, d + "/outside").unwrap_or(""), outside)
+  drv_cas_pin_close(w, pin)
+  drv_rm_rf(w, d)
+}
+
+///|
+test "unit records: a cache without a pin is not written" (w : World) {
+  let d = unit_recs_test_dir(w)
+  let pin = DrvCasPinSession::{ ..drv_cas_pin_none(), cache_dir: d }
+  let r = unit_recs_open(w, d, pin, "k")
+  unit_recs_put(r, "a.sig", "x")
+  let keys : Array[String] = []
+  unit_recs_save(w, pin, r, keys, [])
+  assert_eq(keys.length(), 0)
+  assert_true(!fs_exists(w, d + "/usig/k.rec"), "written")
+  drv_rm_rf(w, d)
+}
+
+///|
+test "unit records: another build's new records outlive old unused ones" (w : World) {
+  let d = unit_recs_test_dir(w)
+  let pin = drv_cas_pin_open(w, d)
+  let big = unit_recs_test_body(150000)
+  let first = unit_recs_open(w, d, pin, "k")
+  unit_recs_put(first, "old.sig", big)
+  unit_recs_save(w, pin, first, [], [])
+  let one = unit_recs_open(w, d, pin, "k")
+  let two = unit_recs_open(w, d, pin, "k")
+  unit_recs_put(two, "new.sig", big)
+  unit_recs_save(w, pin, two, [], [])
+  unit_recs_put(one, "a.sig", "x")
+  unit_recs_save(w, pin, one, [], [])
+  let r = unit_recs_open(w, d, pin, "k")
+  assert_true(unit_recs_has(r, "a.sig") && unit_recs_has(r, "new.sig") && !unit_recs_has(r, "old.sig"), "kept the wrong ones")
+  drv_cas_pin_close(w, pin)
+  drv_rm_rf(w, d)
+}
+
+///|
+test "unit records: old records leave when they outgrow the used ones" (w : World) {
+  let d = unit_recs_test_dir(w)
+  let pin = drv_cas_pin_open(w, d)
+  let body = unit_recs_test_body(100000)
+  let mut i = 0
+  while i < 12 {
+    let r = unit_recs_open(w, d, pin, "k")
+    unit_recs_put(r, i.to_string() + ".sig", body)
+    unit_recs_save(w, pin, r, [], [])
+    i = i + 1
+  }
+  let r = unit_recs_open(w, d, pin, "k")
+  assert_true(unit_recs_has(r, "11.sig") && unit_recs_has(r, "10.sig"), "the newest stay")
+  assert_true(fs_size(w, d + "/usig/k.rec") <= 600000L, "size limit")
+  drv_cas_pin_close(w, pin)
+  drv_rm_rf(w, d)
+}

@@ -1,0 +1,244 @@
+///| The small records of a multi-file build, one file per package.
+///|
+///| Every source file and unit of a multi-file build leaves short texts for the
+///| next one: its signature, stub, type-checked effect rows and object list.
+///| They share `usig/<key>.rec` (index key `usig:<key>`), read once when the
+///| build starts and replaced as a whole when something was added. A record is
+///| named after the content it describes, so a returning source or a second
+///| worktree finds its own; a lost or damaged file only means more work.
+
+///|
+let UNIT_RECS_MAGIC : String = "urec1\n"
+
+///|
+/// `text[start, end)`.
+struct UnitRec {
+  text : String
+  start : Int
+  end : Int
+}
+
+///|
+struct UnitRecs {
+  path : String
+  key : String
+  at : Map[String, UnitRec]
+  /// Record names, oldest file position first.
+  order : Array[String]
+  /// Names this build read or wrote.
+  used : Map[String, Bool]
+  /// `drv_cli_stat_fp` of the file when read.
+  mut seen : String
+  mut dirty : Bool
+}
+
+///|
+/// Names the file: the compiler fingerprint, the package name and the names of
+/// its source directories. The directories only keep unrelated programs of one
+/// name apart; their absolute paths would keep worktrees apart too.
+fn unit_recs_key(compiler_fp : String, pkg_name : String, paths : Array[String]) -> String {
+  let sb = StringBuilder()
+  sb.write_string("unit-recs-v1\n")
+  sb.write_string(compiler_fp)
+  sb.write_string("\n" + pkg_name + "\n")
+  let mut last = ""
+  for p in paths {
+    let dir = drv_parent_dir(p)
+    if dir != last {
+      last = dir
+      sb.write_string(drv_path_basename(dir) + "\n")
+    }
+  }
+  cas_tag_key(compiler_fp, sha256_hex(sb.to_string()))
+}
+
+///|
+/// The fingerprint of `path` without its age mark; "" when there is no file, or
+/// no cheap fingerprint (Windows).
+fn unit_recs_stat(world : World, path : String) -> String {
+  match drv_cli_stat_fp(world, path) {
+    Some(fp) => slice_str(fp, 2, fp.length())
+    None => ""
+  }
+}
+
+///|
+/// Adds the records of `text` that `r` does not have, and all their names to
+/// `order`. Reads `<name> <length>\n<body>\n` until `end\n`; anything else ends
+/// the reading.
+fn unit_recs_scan(r : UnitRecs, text : String, order : Array[String]) -> Unit {
+  if !drv_starts_with(text, UNIT_RECS_MAGIC) {
+    return
+  }
+  let n = text.length()
+  let mut i = UNIT_RECS_MAGIC.length()
+  while i < n {
+    let name_at = i
+    while i < n && str_code_at(text, i) != 32 && str_code_at(text, i) != 10 {
+      i = i + 1
+    }
+    if i >= n || str_code_at(text, i) != 32 {
+      return
+    }
+    let name_end = i
+    i = i + 1
+    let mut len = 0
+    let digits_at = i
+    while i < n && str_code_at(text, i) >= 48 && str_code_at(text, i) <= 57 && i - digits_at < 9 {
+      len = len * 10 + (str_code_at(text, i) - 48)
+      i = i + 1
+    }
+    if i == digits_at || i >= n || str_code_at(text, i) != 10 || len > n - i - 2 {
+      return
+    }
+    let start = i + 1
+    i = start + len
+    if str_code_at(text, i) != 10 {
+      return
+    }
+    i = i + 1
+    let name = slice_str(text, name_at, name_end)
+    order.push(name)
+    if !r.at.contains(name) {
+      r.at.set(name, UnitRec::{ text, start, end: start + len })
+    }
+  }
+}
+
+///|
+fn unit_recs_open(world : World, cache_dir : String, pin : DrvCasPinSession, key : String) -> UnitRecs {
+  let path = cache_dir + "/usig/" + key + ".rec"
+  let r = UnitRecs::{
+    path, key: "usig:" + key, at: Map::new(), order: [], used: Map::new(),
+    seen: "", dirty: false,
+  }
+  if drv_is_regular_file(path) {
+    r.seen = unit_recs_stat(world, path)
+    if fs_read_if_exists(world, path) is Ok(Some(text)) {
+      unit_recs_scan(r, text, r.order)
+      drv_cas_pin_add(pin, r.key)
+    }
+  }
+  r
+}
+
+///|
+fn unit_recs_has(r : UnitRecs, name : String) -> Bool {
+  r.at.contains(name)
+}
+
+///|
+fn unit_recs_get(r : UnitRecs, name : String) -> Option[String] {
+  match r.at.get(name) {
+    Some(e) => {
+      r.used.set(name, true)
+      Some(slice_str(e.text, e.start, e.end))
+    }
+    None => None
+  }
+}
+
+///|
+fn unit_recs_put(r : UnitRecs, name : String, body : String) -> Unit {
+  r.used.set(name, true)
+  match r.at.get(name) {
+    Some(e) => if slice_str(e.text, e.start, e.end) == body { return }
+    None => r.order.push(name)
+  }
+  r.at.set(name, UnitRec::{ text: body, start: 0, end: body.length() })
+  r.dirty = true
+}
+
+///|
+/// A recorded SHA-256, if well-formed.
+fn unit_recs_hash(r : UnitRecs, name : String) -> Option[String] {
+  match unit_recs_get(r, name) {
+    Some(h) => if h.length() == 64 && drv_is_lower_hex_slice(h, 0, 64) { Some(h) } else { None }
+    None => None
+  }
+}
+
+///|
+/// The lines `<chunk key>\t<bytes>\t<sha256>` of every object list whose checksum
+/// holds, each after a newline: `drv_verify_cached_chunk_obj` looks a chunk up in
+/// it. A text, since it also crosses to emit threads.
+fn unit_recs_chunks(r : UnitRecs) -> String {
+  let sb = StringBuilder()
+  sb.write_string("\n")
+  for name in r.order {
+    if cas_ends_with(name, ".objs") {
+      if r.at.get(name) is Some(e) {
+        let list = slice_str(e.text, e.start, e.end)
+        if drv_parse_unit_manifest(list, slice_str(name, 0, name.length() - 5)) is Some(_) {
+          sb.write_substring(list, drv_find_substr(list, "\n", 0) + 1, list.length())
+        }
+      }
+    }
+  }
+  sb.to_string()
+}
+
+///|
+/// Writes the file back when a record was added: what this build used first,
+/// then older records while the whole stays within three times that. A file
+/// another build replaced meanwhile is read again first, under the index lock,
+/// so both keep theirs, and its order goes before this build's older one. A
+/// cache whose keys cannot be pinned is left alone.
+fn unit_recs_save(
+  world : World,
+  pin : DrvCasPinSession,
+  r : UnitRecs,
+  new_keys : Array[String],
+  new_sizes : Array[Int64],
+) -> Unit {
+  if !r.dirty || pin.lock_handle < 0L {
+    return
+  }
+  let lock = drv_cas_index_lock(world, pin.cache_dir)
+  let order : Array[String] = []
+  if drv_is_regular_file(r.path) {
+    let now = unit_recs_stat(world, r.path)
+    if now == "" || now != r.seen {
+      if fs_read_if_exists(world, r.path) is Ok(Some(text)) {
+        unit_recs_scan(r, text, order)
+      }
+    }
+  }
+  for name in r.order {
+    order.push(name)
+  }
+  let sb = StringBuilder()
+  sb.write_string(UNIT_RECS_MAGIC)
+  let written : Map[String, Bool] = Map::new()
+  let mut size = 0
+  let mut limit = 0
+  for old in [false, true] {
+    for name in order {
+      if r.used.contains(name) != old && !written.contains(name) && r.at.get(name) is Some(e) {
+        size = size + name.length() + e.end - e.start
+        if !old || size <= limit {
+          written.set(name, true)
+          sb.write_string(name)
+          sb.write_string(" ")
+          sb.write_string((e.end - e.start).to_string())
+          sb.write_string("\n")
+          sb.write_substring(e.text, e.start, e.end)
+          sb.write_string("\n")
+        }
+      }
+    }
+    limit = 3 * size + 262144
+  }
+  sb.write_string("end\n")
+  let text = sb.to_string()
+  if drv_write_cas_text_atomic(world, r.path, text) {
+    r.dirty = false
+    r.seen = unit_recs_stat(world, r.path)
+    drv_cas_pin_add(pin, r.key)
+    new_keys.push(r.key)
+    new_sizes.push(text.length().to_int64())
+  }
+  if lock >= 0L {
+    unsafe { c_fs_unlock(lock) }
+  }
+}

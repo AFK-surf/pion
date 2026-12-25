@@ -5130,20 +5130,48 @@ fn drv_read_chunk_meta(
 }
 
 ///|
+/// Size and SHA-256 of `chunk_key` in the lines of `unit_recs_chunks`.
+fn drv_known_chunk(known : String, chunk_key : String) -> Option[(Int64, String)] {
+  if known.length() <= 1 {
+    return None
+  }
+  let at = drv_find_substr(known, "\n" + chunk_key + "\t", 0)
+  if at < 0 {
+    return None
+  }
+  let start = at + chunk_key.length() + 2
+  let end = drv_find_substr(known, "\n", start)
+  if end < 0 {
+    return None
+  }
+  let cols = drv_ws_split_tab(slice_str(known, start, end))
+  if cols.length() != 2 || !drv_is_obj_sha256_hex(cols[1]) {
+    return None
+  }
+  let size = drv_parse_pos_int64(cols[0], 0L)
+  if size < 64L { None } else { Some((size, cols[1])) }
+}
+
+///|
 /// Verifies an existing cached chunk object `obj/<chunk_key>.o` against its
 /// checksum-bound `obj/<chunk_key>.cmeta` sidecar (exact size + SHA-256, reusing
-/// `.osha` stat fingerprints when stable). Missing `.cmeta` or any mismatch
-/// evicts any stale in-process `sha_memo` entry and returns `false` so callers
-/// recompile the chunk instead of reusing a corrupt object across pkg-key edits.
+/// `.osha` stat fingerprints when stable). `known` (`unit_recs_chunks`) is asked
+/// before the sidecar. No record of the chunk or any mismatch evicts any stale
+/// in-process `sha_memo` entry and returns `false` so callers recompile the chunk instead of reusing a corrupt object across pkg-key edits.
 fn drv_verify_cached_chunk_obj(
   world : World,
   cache_dir : String,
   chunk_key : String,
   sha_memo : Map[String, String],
   osha_updated_keys : Array[String],
+  known~ : String = "",
 ) -> Bool {
   let obj = cache_dir + "/obj/" + chunk_key + ".o"
-  match drv_read_chunk_meta(world, cache_dir, chunk_key) {
+  let meta = match drv_known_chunk(known, chunk_key) {
+    None => drv_read_chunk_meta(world, cache_dir, chunk_key)
+    k => k
+  }
+  match meta {
     None => {
       sha_memo.remove(obj)
       false
@@ -5222,6 +5250,9 @@ fn drv_obj_tmp_digest(world : World, tmp : String) -> (Int64, String) {
 /// thread's `lstat` + SHA-256 of `tmps[j]` when they hold a well-formed digest
 /// (`>= 64` bytes, 64 lowercase hex digits); any other entry, or arrays of
 /// another length, are measured here as before.
+///
+/// With `obj_sizes` the caller keeps each object's size and digest in its own
+/// records (`unit_recs.pion`): sizes go there and no `.cmeta` is written.
 fn drv_publish_unit_objs_pinned(
   world : World,
   tmps : Array[String],
@@ -5231,7 +5262,7 @@ fn drv_publish_unit_objs_pinned(
   priv_objs_out~ : Option[Map[String, String]] = None,
   pre_sizes~ : Option[Array[Int64]] = None,
   pre_shas~ : Option[Array[String]] = None,
-  pre_cmetas~ : Option[Array[String]] = None,
+  obj_sizes~ : Option[Map[String, Int64]] = None,
 ) -> Result[Bool, String] {
   let n = tmps.length()
   if n == 0 {
@@ -5245,12 +5276,7 @@ fn drv_publish_unit_objs_pinned(
     Some(a) => if a.length() == n { a } else { [] }
     None => []
   }
-  let pre_cm : Array[String] = match pre_cmetas {
-    Some(a) => if a.length() == n { a } else { [] }
-    None => []
-  }
   let use_pre = pre_sz.length() == n && pre_sh.length() == n
-  let use_pre_cm = pre_cm.length() == n
   let sizes : Array[Int64] = []
   let shas : Array[String] = []
   let mut j = 0
@@ -5268,16 +5294,10 @@ fn drv_publish_unit_objs_pinned(
           v
         } else {
           drv_remove_files(world, tmps, 0)
-          if use_pre_cm {
-            drv_remove_files(world, pre_cm, 0)
-          }
           return Err("truncated compiled object: " + tmp)
         }
       None => {
         drv_remove_files(world, tmps, 0)
-        if use_pre_cm {
-          drv_remove_files(world, pre_cm, 0)
-        }
         return Err("missing compiled object: " + tmp)
       }
     }
@@ -5285,9 +5305,6 @@ fn drv_publish_unit_objs_pinned(
       Some(h) => h
       None => {
         drv_remove_files(world, tmps, 0)
-        if use_pre_cm {
-          drv_remove_files(world, pre_cm, 0)
-        }
         return Err("failed to hash compiled object: " + tmp)
       }
     }
@@ -5325,9 +5342,6 @@ fn drv_publish_unit_objs_pinned(
   }
 
   if !can_publish {
-    if use_pre_cm {
-      drv_remove_files(world, pre_cm, 0)
-    }
     let p = match pin {
       Some(v) => v
       None => {
@@ -5384,36 +5398,20 @@ fn drv_publish_unit_objs_pinned(
     }
     if !pub_ok {
       drv_remove_files(world, tmps, j + 1)
-      if use_pre_cm {
-        drv_remove_files(world, pre_cm, j)
-      }
       pub_err = "failed to publish CAS object: " + obj
       break
     }
     let ck = drv_cas_obj_key_from_path(obj)
-    if ck.length() > 0 {
+    if obj_sizes is Some(out) {
+      out.set(obj, sz)
+    } else if ck.length() > 0 {
       let cmeta_path = slice_str(obj, 0, obj.length() - 2) + ".cmeta"
-      let pre_c = if use_pre_cm { pre_cm[j] } else { "" }
-      let cmeta_ok = if pre_c.length() > 0 {
-        if fs_rename(world, pre_c, cmeta_path) {
-          true
-        } else {
-          let _ = fs_remove(world, pre_c)
-          drv_write_chunk_meta_at(world, cmeta_path, ck, sz, sha)
-        }
-      } else {
-        drv_write_chunk_meta_at(world, cmeta_path, ck, sz, sha)
-      }
+      let cmeta_ok = drv_write_chunk_meta_at(world, cmeta_path, ck, sz, sha)
       if !cmeta_ok {
         drv_remove_files(world, tmps, j + 1)
-        if use_pre_cm {
-          drv_remove_files(world, pre_cm, j + 1)
-        }
         pub_err = "failed to write CAS chunk metadata: " + cmeta_path
         break
       }
-    } else if use_pre_cm && pre_cm[j].length() > 0 {
-      let _ = fs_remove(world, pre_cm[j])
     }
     match sha_memo {
       Some(m) => m.set(obj, sha)
@@ -5992,14 +5990,17 @@ fn drv_is_plausible_cached_obj(world : World, path : String) -> Bool {
 }
 
 ///|
-fn drv_prepare_unit_manifest_tmp(
+/// The `objs-v2` text of a unit's object list. `obj_sizes` holds the sizes of
+/// the objects this build published; the others are looked at.
+fn drv_unit_manifest_text(
   world : World,
   cache_dir : String,
   unit_key : String,
   keys : Array[String],
   sha_memo : Map[String, String],
   osha_updated_keys : Array[String],
-) -> Result[(String, String, Int64), String] {
+  obj_sizes~ : Map[String, Int64] = Map::new(),
+) -> Result[String, String] {
   if keys.length() == 0 {
     return Err("empty chunk key list for CAS unit manifest: " + unit_key)
   }
@@ -6008,7 +6009,11 @@ fn drv_prepare_unit_manifest_tmp(
   while c < keys.length() {
     let ck = keys[c]
     let obj = cache_dir + "/obj/" + ck + ".o"
-    let sz = match drv_lstat_regular_size(world, obj) {
+    let known = match obj_sizes.get(obj) {
+      None => drv_lstat_regular_size(world, obj)
+      v => v
+    }
+    let sz = match known {
       Some(v) =>
         if v >= 64L {
           v
@@ -6031,7 +6036,19 @@ fn drv_prepare_unit_manifest_tmp(
   }
   let body = body_sb.to_string()
   let csum = sha256_hex("objs-v2|" + unit_key + "|" + body)
-  let full = "objs-v2\t" + unit_key + "\t" + csum + "\n" + body
+  Ok("objs-v2\t" + unit_key + "\t" + csum + "\n" + body)
+}
+
+///|
+fn drv_prepare_unit_manifest_tmp(
+  world : World,
+  cache_dir : String,
+  unit_key : String,
+  keys : Array[String],
+  sha_memo : Map[String, String],
+  osha_updated_keys : Array[String],
+) -> Result[(String, String, Int64), String] {
+  let full = drv_unit_manifest_text(world, cache_dir, unit_key, keys, sha_memo, osha_updated_keys)?
   let man = drv_unit_manifest_path(cache_dir, unit_key)
   let man_tmp = drv_tmp_path(man, drv_tmp_tag(world, man + "|" + unsafe { c_cli_next_seq() }.to_string()))
   match fs_write(world, man_tmp, full) {
@@ -6095,10 +6112,14 @@ fn drv_read_unit_manifest(world : World, cache_dir : String, unit_key : String) 
   if !drv_is_regular_file(path) {
     return None
   }
-  let txt = match fs_read(world, path) {
-    Ok(t) => t
-    Err(_) => return None
+  match fs_read(world, path) {
+    Ok(t) => drv_parse_unit_manifest(t, unit_key)
+    Err(_) => None
   }
+}
+
+///|
+fn drv_parse_unit_manifest(txt : String, unit_key : String) -> Option[DrvUnitManifest] {
   let nl = drv_find_substr(txt, "\n", 0)
   if nl <= 0 {
     return None
@@ -6226,6 +6247,7 @@ fn drv_stage_unit_chunks(
   osha_updated_keys~ : Array[String] = [],
   want_reach~ : Bool = false,
   exported_c_syms~ : Array[String] = [],
+  known~ : String = "",
 ) -> Result[DrvUnitChunks, String] {
   let plan = if allow_split {
     drv_ssa_chunk_plan(ssa)
@@ -6251,7 +6273,7 @@ fn drv_stage_unit_chunks(
     let obj = cache_dir + "/obj/" + key + ".o"
     let reusable = !all &&
       !bad_chunks.contains(key) &&
-      drv_verify_cached_chunk_obj(world, cache_dir, key, sha_memo, osha_updated_keys)
+      drv_verify_cached_chunk_obj(world, cache_dir, key, sha_memo, osha_updated_keys, known=known)
     if !reusable {
       let basename = drv_tmp_path(key + ".o.ssa", tag + "_" + c.to_string())
       let sp = if stage_dir.length() == 0 {
@@ -6301,6 +6323,7 @@ fn drv_finish_and_stage_unit(
   bad_chunks~ : Map[String, Bool] = Map::new(),
   sha_memo~ : Map[String, String] = Map::new(),
   osha_updated_keys~ : Array[String] = [],
+  known~ : String = "",
 ) -> Result[DrvUnitChunks, String] {
   let rc_started = drv_diag_clock(rc_measure is Some(_))
   let text = if cleanup_par <= 0 {
@@ -6329,6 +6352,7 @@ fn drv_finish_and_stage_unit(
     bad_chunks=bad_chunks,
     sha_memo=sha_memo,
     osha_updated_keys=osha_updated_keys,
+    known=known,
   )
 }
 
@@ -6739,11 +6763,12 @@ fn drv_run_chunk_jobs(
   sha_memo~ : Option[Map[String, String]] = None,
   priv_objs_out~ : Option[Map[String, String]] = None,
   quiet~ : Bool = false,
+  obj_sizes~ : Option[Map[String, Int64]] = None,
 ) -> String {
   match drv_compile_chunk_jobs_digest(world, qbe_bin, qbe_target, qbe_macos_ver, qbe_seh, ssas, sizes, par, slots, true, quiet=quiet) {
     Err(msg) => msg
     Ok(c) =>
-      match drv_publish_unit_objs_pinned(world, c.tmps, objs, pin=pin, sha_memo=sha_memo, priv_objs_out=priv_objs_out, pre_sizes=Some(c.sizes), pre_shas=Some(c.shas)) {
+      match drv_publish_unit_objs_pinned(world, c.tmps, objs, pin=pin, sha_memo=sha_memo, priv_objs_out=priv_objs_out, pre_sizes=Some(c.sizes), pre_shas=Some(c.shas), obj_sizes=obj_sizes) {
         Ok(_) => ""
         Err(e) => e
       }
@@ -7876,47 +7901,6 @@ fn drv_cas_publish_locked(
 }
 
 ///|
-/// Takes ownership of all staged manifests. Stop on the first failed rename;
-/// zeros denote skipped entries, including when the pin or lock is unavailable.
-fn drv_cas_publish_files_pinned_batch(
-  world : World,
-  cache_dir : String,
-  pin : DrvCasPinSession,
-  keys : Array[String],
-  src_tmps : Array[String],
-  dst_cass : Array[String],
-  out_sizes~ : Array[Int64] = [],
-) -> Array[Int] {
-  let statuses : Array[Int] = []
-  if keys.length() == 0 {
-    return statuses
-  }
-  while statuses.length() < keys.length() {
-    statuses.push(0)
-  }
-  let lk = drv_cas_lock_for_publish(world, cache_dir, pin, keys)
-  let mut i = 0
-  if lk >= 0L {
-    while i < keys.length() {
-      let size = drv_cas_publish_locked(world, src_tmps[i], dst_cass[i])
-      if size < 0L {
-        statuses[i] = -1
-        break
-      }
-      statuses[i] = 1
-      out_sizes.push(size)
-      i = i + 1
-    }
-    unsafe { c_fs_unlock(lk) }
-  }
-  while i < src_tmps.length() {
-    let _ = fs_remove(world, src_tmps[i])
-    i = i + 1
-  }
-  statuses
-}
-
-///|
 /// Strict locked CAS publication returning a 3-state status:
 /// - `1`: pinned, flushed, locked, verified (non-empty unless `allow_empty`),
 ///        and published at `dst_cas`
@@ -8310,7 +8294,8 @@ fn drv_cas_is_sweepable_orphan_name(bucket : String, name : String) -> Bool {
       drv_ends_with(name, ".emb")
   }
   if bucket == "usig" {
-    return drv_ends_with(name, ".sig") ||
+    return drv_ends_with(name, ".rec") ||
+      drv_ends_with(name, ".sig") ||
       drv_ends_with(name, ".stub") ||
       drv_ends_with(name, ".sigh") ||
       drv_ends_with(name, ".fsig") ||
@@ -9023,7 +9008,7 @@ fn drv_cas_post_run_evict(
   let heal_key = fn(k : String) -> Unit {
     if cas_is_safe_key(k) && !seen_idx.contains(k) {
       let sz = drv_cas_key_disk_bytes(world, cache_dir, k)
-      if sz > 0L || drv_starts_with(k, "usig:") {
+      if sz > 0L {
         entries.push(CasEntry::{ key: k, bytes: sz, last_access_ms: now })
         seen_idx.set(k, true)
         healed_any = true
