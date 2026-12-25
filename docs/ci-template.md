@@ -49,6 +49,8 @@ The source rules are off by default in the reusable workflow, so callers turn th
 
 `AFK-surf/pion/.github/actions/setup-pion` (Python 3 stdlib only) restores and saves the Pion CAS and git dependency caches. Keys come from `pionc cache key --json` (toolchain identity, `cc --version` + macOS `xcrun --show-sdk-version`, never `ImageVersion`, and the `pion.lock` files); an older `pionc`, `pion-id:` or `cc: none` uses an equivalent built-in implementation. By default, the CAS is saved at most once per lock state per UTC day (`<key>-<YYYY-MM-DD>`) and restored by the same-locks prefix first, then by the toolchain prefix; the git cache is keyed by the lock files alone. For frequent pushes with unchanged or absent lock files, set `refresh-hours` on restore to a positive divisor of 24 (default `24`). With `4`, the CAS key gains a UTC suffix from `-h00` through `-h20` in four-hour steps. The first eligible main build in each bucket can restore the previous snapshot and save a fresh one. Start with `4` for busy repositories because shorter intervals such as `1` can create more snapshots per day and use up the repository’s [default 10 GB cache quota](https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching#usage-limits-and-eviction-policy) faster.
 
+**Pin the action to `refs/heads/setup-pion`, not `main`.** When pinning `uses: AFK-surf/pion/.github/actions/setup-pion@<setup-pion branch sha>`, use a commit on the minimal-tree linear branch `refs/heads/setup-pion` (for example, `a4bf0c26783db2fb37084e23e341a0f429042d5c`; fetch the latest with `git ls-remote https://github.com/AFK-surf/pion.git refs/heads/setup-pion`). Pinning a `main` commit makes GitHub Actions `Set up job` download the whole repository tarball (~20 MB), whereas `refs/heads/setup-pion` is a linear, append-only orphan branch (never force-pushed) containing only `.github/actions/setup-pion/{action.yml,setup-pion-ci.py}` (~30 KB), synced by appending a commit after changes to `.github/actions/setup-pion/**` on `main`. This keeps the action path identical (`AFK-surf/pion/.github/actions/setup-pion@<sha>`) and remains compatible with `scripts/check-ci-policy.sh`. Keep `PION_REV` pinned to a full 40-hex commit SHA on `main` (used to fetch prebuilt toolchains or bootstrap from source); only `uses: AFK-surf/pion/.github/actions/setup-pion@...` pins a commit on `refs/heads/setup-pion`.
+
 Packing delegates to `pionc cache pack-ci --json` the same way. `mode: restore` always exports both `PION_CACHE_DIR` and an explicit `PION_GIT_CACHE_DIR` (never derived from `PION_CACHE_DIR`), so a later `PION_CACHE_DIR` override cannot orphan the restored git cache. `mode: save` only saves on the default branch (unless `save-on-pr: true`), only when `JOB_START_EPOCH + job-timeout-s - now >= save-reserve-s` (without `JOB_START_EPOCH`, measured from the restore step), only on a non-exact hit, and never saves the git cache when it holds 0 bytes after packing (repositories without git dependencies); before saving it drops transient state (`pins/`, `ssa_tmp/`, `ws_stage/`, `priv_obj/`, `inflight/`, `.pion_ld.*`, `.pion_ws.*`, `*.tmp.*`, git `repos-v2/`/`repos/`/`trash/`; optional `drop-ssa`, `drop-testbin` (reusable `testbin/*.o`, `testbin/*.reach` and `testmeta/` entries stay while linked test executables go), `drop-bin` and `max-mb` LRU) while keeping `ssa/` by default (wasm32 units hit on `ssa/<key>.ssa`). `drop-ssa` removes only the `.ssa` texts: `ssa/<key>.syms` and `ssa/<key>.reach` sidecars stay, because `--profile` builds reuse a cached unit only with `.syms` and reachability runs avoid `REBUILD_REACH` only with `.reach`. `working-set: true` (off by default) keeps only the CAS rows the job used since the restore step (`pionc cache pack-ci --used-since <restore time>`), which stops a cache inherited through `restore-keys` from only ever growing; it is off by default because a run that skipped some steps (a failed or partial job) would drop the units of those steps, and the next run recompiles them. The built-in fallback cannot tell which rows were used and keeps the whole CAS (with a warning).
 
 ```yaml
@@ -56,14 +58,14 @@ Packing delegates to `pionc cache pack-ci --json` the same way. `mode: restore` 
         run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
       # ... restore or build the pinned toolchain so `pionc` is on PATH ...
-      - uses: AFK-surf/pion/.github/actions/setup-pion@<full commit sha>
+      - uses: AFK-surf/pion/.github/actions/setup-pion@<setup-pion branch sha>   # commit on refs/heads/setup-pion, e.g. a4bf0c26783db2fb37084e23e341a0f429042d5c
         with:
           mode: restore
           refresh-hours: 4              # optional, defaults to 24
           pion-id: ${{ env.PION_REV }}   # optional: skip hashing pionc + libpionrt.a
           win-unzip-shim: ${{ runner.os == 'Windows' }}
       - run: pionc test --json
-      - uses: AFK-surf/pion/.github/actions/setup-pion@<full commit sha>
+      - uses: AFK-surf/pion/.github/actions/setup-pion@<setup-pion branch sha>   # commit on refs/heads/setup-pion
         with:
           mode: save
           job-timeout-s: 180
@@ -141,12 +143,12 @@ With it, the fetch does not read the release's `.sha256` at all; it hashes the a
 
 The fetch never reuses or replaces anything on disk: `toolchain-dir` must not exist or be empty (anything else is a miss without a download), and without it every fetch installs into a new directory under `$RUNNER_TEMP`. Call it once per job, read the directory from its `toolchain-dir` output, and do not put that directory in `actions/cache`: each job downloads again (1–4 s). Keep the job's fallback (cache restore + bootstrap) in a directory of its own, with `PION_REV` in that cache's key and no restore prefix that spans revs, so the fallback never picks up another rev's compiler either. The key also carries a layout version (`pion-toolchain-v2-…`; v1 was the three copied files without `share/pion/runtime`, where `--profile` fails): bump it whenever what the bootstrap step installs changes, or an exact hit restores the old layout and skips the install.
 
-Recommended order in a job: **fetch → only on a miss: the job's own toolchain cache + source bootstrap (another directory) → `setup-pion` `restore` → build/test → `setup-pion` `save`**. Pin the action to a commit: it executes the binaries it downloads, and `@main` would run whatever `main` holds on each run.
+Recommended order in a job: **fetch → only on a miss: the job's own toolchain cache + source bootstrap (another directory) → `setup-pion` `restore` → build/test → `setup-pion` `save`**. Pin the action to a commit on `refs/heads/setup-pion` (not a `main` commit or `@main`): it executes the binaries it downloads, `@main` would run whatever `main` holds on each run, and pinning a `main` SHA downloads the full ~20 MB repository tarball instead of the ~30 KB minimal action tree. Keep `PION_REV` pinned to a full 40-hex commit SHA on `main` (for prebuilt toolchains and source bootstrap); only the `uses:` ref comes from `refs/heads/setup-pion` (e.g. `a4bf0c26783db2fb37084e23e341a0f429042d5c`, latest via `git ls-remote https://github.com/AFK-surf/pion.git refs/heads/setup-pion`).
 
 ```yaml
       - name: Fetch the prebuilt Pion toolchain
         id: pion
-        uses: AFK-surf/pion/.github/actions/setup-pion@<full commit sha>   # pinned, not @main
+        uses: AFK-surf/pion/.github/actions/setup-pion@<setup-pion branch sha>   # commit on refs/heads/setup-pion, e.g. a4bf0c26783db2fb37084e23e341a0f429042d5c (not PION_REV or @main)
         with:
           mode: fetch
           pion-rev: ${{ env.PION_REV }}
@@ -154,7 +156,7 @@ Recommended order in a job: **fetch → only on a miss: the job's own toolchain 
       - name: Restore Pion toolchain (miss only)
         if: steps.pion.outputs.toolchain-hit != 'true'
         # ... actions/cache/restore + source bootstrap + actions/cache/save of ~/.cache/pion-toolchain, as in the template below ...
-      - uses: AFK-surf/pion/.github/actions/setup-pion@<full commit sha>
+      - uses: AFK-surf/pion/.github/actions/setup-pion@<setup-pion branch sha>   # commit on refs/heads/setup-pion
         with:
           mode: restore
           pion-id: ${{ env.PION_REV }}
@@ -179,7 +181,7 @@ A repository that merges through a merge queue triggers its CI on `pull_request`
 
 ## Standard Single-Job Workflow Template (Linux, macOS, Windows)
 
-Copy and adapt this template for Pion repositories. Pin action SHAs and set `PION_REV` to the full Pion commit SHA your repository builds against (setup-pion's `mode: fetch` takes only full SHAs).
+Copy and adapt this template for Pion repositories. Pin `uses: AFK-surf/pion/.github/actions/setup-pion@<setup-pion branch sha>` to a commit on the minimal-tree linear branch `refs/heads/setup-pion` (e.g. `a4bf0c26783db2fb37084e23e341a0f429042d5c`; latest via `git ls-remote https://github.com/AFK-surf/pion.git refs/heads/setup-pion`) rather than a `main` commit so `Set up job` downloads ~30 KB instead of ~20 MB. Set `PION_REV` separately to the full 40-hex `main` commit SHA your repository builds against (setup-pion's `mode: fetch` takes only full `main` SHAs).
 
 ```yaml
 name: ci
@@ -214,7 +216,7 @@ jobs:
       # (fail-open: a miss runs the bootstrap below into ~/.cache/pion-toolchain). Same layout.
       - name: Fetch the prebuilt Pion toolchain
         id: pion
-        uses: AFK-surf/pion/.github/actions/setup-pion@<full commit sha>
+        uses: AFK-surf/pion/.github/actions/setup-pion@<setup-pion branch sha>   # commit on refs/heads/setup-pion, e.g. a4bf0c26783db2fb37084e23e341a0f429042d5c
         with:
           mode: fetch
           pion-rev: ${{ env.PION_REV }}
@@ -317,7 +319,7 @@ jobs:
 
       - name: Fetch the prebuilt Pion toolchain
         id: pion
-        uses: AFK-surf/pion/.github/actions/setup-pion@<full commit sha>
+        uses: AFK-surf/pion/.github/actions/setup-pion@<setup-pion branch sha>   # commit on refs/heads/setup-pion, e.g. a4bf0c26783db2fb37084e23e341a0f429042d5c
         with:
           mode: fetch
           pion-rev: ${{ env.PION_REV }}
@@ -404,7 +406,7 @@ jobs:
       # action's own directory; the fallback bootstraps into RUNNER_TEMP/pion-bootstrap.
       - name: Fetch the prebuilt Pion toolchain
         id: pion
-        uses: AFK-surf/pion/.github/actions/setup-pion@<full commit sha>
+        uses: AFK-surf/pion/.github/actions/setup-pion@<setup-pion branch sha>   # commit on refs/heads/setup-pion, e.g. a4bf0c26783db2fb37084e23e341a0f429042d5c
         with:
           mode: fetch
           pion-rev: ${{ env.PION_REV }}
