@@ -9,7 +9,7 @@
 #   3. Cross-package generic monomorphizations calling `simd_*` route the emitting
 #      package to `K_ext` / `K_scalar` with zero cross-mode false hits and zero
 #      undefined `pion_simd_*` in `--emit-staticlib`.
-#   4. Sliced (`SLICE_QBE`, >=48 files) packages where only 1 slice calls `simd_*`
+#   4. Sliced (`SLICE_QBE`, >16 files) packages where only 1 slice calls `simd_*`
 #      aggregate `used_ext_simd` across slices for `--jobs 1`, `--jobs 4` (spawn),
 #      and `--jobs 4` (fork).
 #   5. Remote CAS probes `K0` before `K_mode` and never uploads SIMD packages to `K0`.

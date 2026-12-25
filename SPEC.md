@@ -4620,6 +4620,16 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
   - `sig/<sha256>.pionsig`, `sig/<sha256>.pionstub`
   - Native workspace builds outside profiling and canonical verification store sorted, unique weak specializations in `sig/<sha256>.monos` (`monos v1` then one symbol per line). A consumer skips definitions from eligible ancestors and keys on their list hashes.
     A dependency qualifies when the largest sum of intervening source bytes on a path to the consumer is positive and at least its own source size.
+  - A Native workspace package of more than 16 files is generated as groups of 8 to 24 files, one package unit, instance units and one last unit, each at least one object of its own.
+    A group boundary depends only on the hashes of file base names, so adding, removing or renaming a file moves only the boundaries next to it.
+    A group holds the functions of its files.
+    The package holds one copy of each generic instance it needs, and a unit lists the instances it calls without defining them.
+    The package unit holds constant storage and initialization, thread locals and `main`.
+    From four groups on, four instance units share the instances these units list by symbol hash, and four more share those that only the first four list.
+    The last unit holds the instances no earlier unit defines.
+    Instances are emitted in symbol order, so the objects do not depend on `--jobs`.
+    A unit emits its own weak copy of an instance that the list cannot describe.
+    Under canonical verification and `--profile=rc`, every unit emits its own instances.
   - `ssa/<sha256>.ssa` (persisted for Wasm32 targets and when `--emit-ssa` / `--emit-asm` or `PION_KEEP_NATIVE_SSA=1` is active;
     Native builds otherwise stage temporary `.ssa` files in kernel-locked per-process directories under `ssa_tmp/` and delete them immediately after `.o` emission, with stale directories from crashed processes reaped automatically on subsequent runs)
   - `prebuilt/<sha256>/` (the unpacked archive with that SHA-256), `prebuilt/<sha256>.used` (its time is the last use) and `prebuilt/<sha256>.lock` (held while downloading); not indexed.
@@ -4692,7 +4702,7 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
     on the multi-file unit build path the same text is the record `<unit key>.objs` of `usig/<key>.rec`: header `objs-v2\t<unit_key>\t<sha256("objs-v2|" + unit_key + "|" + body)>` followed by one `<chunk_key>\t<bytes>\t<sha256>` line per chunk in link order;
     `--emit-obj` isolates its single-object package key via `__pion_single_obj__:1` so mixed `--emit-obj` / `--emit-staticlib` / normal builds in a shared CAS never alter each other's artifact representation). A finished SSA of at least 4 MiB on a Native direct-object target (in a multi-file package with `main`, or any workspace package outside `--emit-obj`) is cut at function boundaries into QBE chunks: chunk 0 keeps every non-function line and all `data` items except the weak string literals, which each chunk defines for itself (starting functions in chunk 1 when non-trivial data is present so data edits do not shift function chunk boundaries);
     both local and exported functions are distributed across chunks in emission order targeting `[1.5 MiB, 3.0 MiB]` using content-defined function-name anchors (`(fnv1a64(name) & 63) == 0`, with a `3.0 MiB` pre-append cut threshold so an individual large function or data section may exceed `3.0 MiB`, and chunks resynchronize at the next shared anchor where both versions have reached the 1.5 MiB minimum chunk size after an earlier edit;
-    runs without an anchor before the threshold fall back to the threshold cut), with each later chunk beginning with a copy of the `type` lines and local symbols exported under the reserved unit/package-unique hidden prefix `pion_pkg_u<8 hex of sha256(pkg|unit index)>_` (QBE keeps `pion_pkg_*` hidden on ELF and emits these private extern on Mach-O, so they stay out of the executable's export trie;
+    runs without an anchor before the threshold fall back to the threshold cut), with each later chunk beginning with a copy of the `type` lines and local symbols exported under the reserved unit/package-unique hidden prefix `pion_pkg_u<8 hex of sha256(pkg|unit index)>_` (QBE keeps `pion_pkg_*` and its other internal names hidden on ELF and private extern on Mach-O, so they stay out of the executable's export trie;
     profiles strip the prefix). Each chunk compiles to `obj/<sha256("chunk-v1|" + compiler/target/QBE-flag fingerprint + "|" + sha256(chunk SSA))>.o` alongside an unkeyed SHA-256 checksum-bound `obj/<chunk_key>.cmeta` integrity sidecar outside the multi-file unit build path, whose object lists already hold each chunk's size and SHA-256 (`cmeta-v1\t<chunk_key>\t<bytes>\t<sha256>\t<checksum>`, recording the freshly compiled QBE output's size and SHA-256 under the chunk's own index key, pinned persistently and published under `index.tsv.lock`;
     when persistent pinning or locking is unavailable, compiled or warm-reused objects are staged inside a kernel-locked build-private directory under `priv_obj/` with their canonical `<key>.o` basenames — never published unpinned into shared `obj/`,
     cleaned on exit, and reaped by `pionc cache prune` after crashes). An unchanged unit/package is a hit through its verified `objs-v2` manifest after every listed object is pinned (or staged privately when pinning is unavailable) and checked against its recorded size and SHA-256,
@@ -4997,6 +5007,7 @@ Append one frame per distinct embedded file, sorted by resolved relative path, k
 Resolve top-level `include_str` and `include_bytes` through the same package boundary and opened-file checks as the compiler.
 For builds without a manifest, frame only loaded sources (by basename in input order) and resolved embeds.
 For native `layer1_sha256`, hash frames of direct Pion objects keyed by `<pkg_id>\0<unit_name>` in byte order (canonical source ID for packages or the name for loose inputs, and zero-based object index within that package), excluding C objects and the provenance object.
+An object that several units share is linked once and counts for the first package in link order that has it.
 Wasm uses SHA-256 of the raw module before optimization or provenance.
 Omit the field for `amd64_apple`, `rv64` or `no_direct_obj = true` and require it otherwise.
 

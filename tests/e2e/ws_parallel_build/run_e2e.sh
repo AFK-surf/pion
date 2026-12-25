@@ -2775,7 +2775,7 @@ write_pkg("fl_core", [], 40)
 mids = [f"fl_m{i}" for i in range(16)]
 for m in mids:
     write_pkg(m, ["fl_core"], 160)
-# One mid has exactly 48 files and is eligible for four-way slicing.
+# One mid has 48 files, so it is emitted as groups of files.
 for i in range(47):
     with open(os.path.join(ws, mids[0], "src", f"stripe_{i}.pion"), "w") as f:
         f.write(f"pub fn stripe_{i}(x : Int) -> Int {{ x + {i} }}\n")

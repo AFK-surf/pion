@@ -987,6 +987,7 @@ pion_is_startup_sym(const char *n)
 	return pion_is_init_const_suffix(n);
 }
 void emitfnlnk(char *, Lnk *, FILE *);
+int is_pion_internal_sym(const char *);
 void emitdat(Dat *, FILE *);
 void emitdbgfile(char *, FILE *);
 void emitdbgloc(uint, uint, FILE *);

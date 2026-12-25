@@ -24946,106 +24946,113 @@ test "E186 parse Option loop reuse" {
   assert_true(saved[0] == Some(42L) && saved[1] == None && saved[2] == Some(-7L), "saved parses")
 }
 
+///| `qbe_pkg_groups` with an explicit partition.
+fn groups_of(cr : CheckedPackage, files : Array[Array[Int]], shards~ : Int = 0) -> QbePkgGroups {
+  let gs = qbe_pkg_groups(cr.pkg, cr.tc, true, "amd64_sysv", embed_table_empty())
+  QbePkgGroups::{ files, shards, weights: gs.weights, prep: gs.prep, requests: gs.requests }
+}
+
+///| Every unit of `cr` under one partition, in order.
+fn emit_groups(cr : CheckedPackage, files : Array[Array[Int]], is_entry~ : Bool = false, shards~ : Int = 0) -> Array[QbeEmitResult] {
+  let gs = groups_of(cr, files, shards=shards)
+  let out : Array[QbeEmitResult] = []
+  for u in 0..<qbe_pkg_unit_count(gs) {
+    let res = emit_qbe_package_multi_entry_target_opts_syms(cr.pkg, cr.tc, true, is_entry, [], false,
+      "amd64_sysv", "", false, 0, false, groups=Some(gs), unit=u)
+    assert_eq(res.error_json, "")
+    qbe_pkg_groups_request(gs, u, res.mono_requests)
+    out.push(res)
+  }
+  out
+}
+
 ///|
-test "package slices own disjoint functions and a single set of constants" {
+test "package groups own disjoint functions and the package unit owns the constants" {
   let cr = check_source_files_with_imports("stripe",
     ["a.pion", "b.pion", "c.pion", "d.pion", "e.pion"], [
       "let S : String = \"stripe\"\nlet T : ImmArray[Int] = [11, 12]\nlet R : Array[Int] = [3]\nfn first() -> Int { second() }",
       "fn second() -> Int { S.length() + T[0] + R[0] }",
       "fn third() -> Int { first() }",
       "pub fn main() -> Int { third() }",
-      "fn fifth() -> Int { 5 }",
+      "trait Marker {}\nstruct Item { n : Int }\nimpl Marker for Item {}\nfn fifth() -> Int { 5 }",
     ], [], true)
   assert_eq(cr.diagnostics.length(), 0)
-  let emit = fn(i : Int, n : Int) -> QbeEmitResult {
-    emit_qbe_package_multi_entry_target_opts_syms(cr.pkg, cr.tc, true, true, [], false,
-      "amd64_sysv", "", false, 0, false, slice_idx=i, slice_cnt=n)
-  }
-  let normal = emit_qbe_package_multi_entry_target_opts_syms(cr.pkg, cr.tc, true, true, [], false,
-    "amd64_sysv", "", false, 0, false)
-  assert_eq(emit(0, 1).ssa, normal.ssa)
   let names = ["first", "second", "third", "main", "fifth"]
-  let owners = Array::make(names.length(), 0)
-  let mut i = 0
-  while i < 4 {
-    let res = emit(i, 4)
-    assert_eq(res.error_json, "")
-    assert_eq(res.has_main, i == 0)
-    let mut j = 0
-    while j < names.length() {
-      let symbol = "export function w $pion_pkg_stripe_fn_" + names[j] + "("
-      owners[j] = owners[j] + res.ssa.split(symbol).length() - 1
-      j = j + 1
+  let owners = Array::make(names.length(), -1)
+  let units = emit_groups(cr, [[0, 1], [2, 3], [4]], is_entry=true)
+  for i, res in units {
+    assert_eq(res.has_main, i == 3)
+    for j, name in names {
+      let count = res.ssa.split("export function w $pion_pkg_stripe_fn_" + name + "(").length() - 1
+      if count > 0 {
+        assert_eq(count, 1)
+        assert_eq(owners[j], -1)
+        owners[j] = i
+      }
     }
     for decl in ["export data $pion_pkg_stripe_const_S", "export data $pion_pkg_stripe_const_T",
       "export data $pion_pkg_stripe_const_R", "export function $pion_pkg_stripe_init_consts(",
       "export data $pion_pkg_stripe_consts_inited", "export function w $main(",
       "data $pion_str_", "data $__pion_imm_"] {
-      assert_true(res.ssa.contains(decl) == (i == 0), decl + "\n" + res.ssa)
+      assert_true(res.ssa.contains(decl) == (i == 3), decl)
     }
-    i = i + 1
   }
-  for count in owners { assert_eq(count, 1) }
+  assert_eq(owners, [0, 0, 1, 1, 2])
+  assert_eq(units.length(), 5)
 }
 
-///| Count definitions, including duplicates within a slice, in source order.
-fn check_decl_slices(paths : Array[String], sources : Array[String], names : Array[String]) -> Array[Int] {
-  let cr = check_source_files_with_imports("bands", paths, sources, [], true)
+///|
+test "package groups leave one copy of each instance to the last unit" {
+  let cr = check_source_files_with_imports("inst", ["a.pion", "b.pion", "c.pion", "d.pion"], [
+    "#derive(Eq)\nstruct P[T] { x : T }\nfn pick[T](x : T, n : Int) -> T {\n  let xs = [x]\n  for i in 0..<n { xs.push(nest(x, i)) }\n  xs[n]\n}\nfn nest[T](x : T, n : Int) -> T {\n  let xs = [x]\n  for _ in 0..<n { xs.push(x) }\n  xs[n]\n}",
+    "pub fn one() -> Int { pick(1, 2) + pick(\"a\", 1).length() }\npub fn eq1(a : P[Int], b : P[Int]) -> Bool { a == b }",
+    "pub fn two() -> Int { pick(1, 3) + pick((1, \"x\"), 1).0 }\npub fn eq2(a : P[Int], b : P[Int]) -> Bool { a == b }",
+    "pub fn three() -> Int { pick([1], 1).length() }",
+  ], [], true)
   assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
-  let owner = Array::make(names.length(), -1)
-  let mut i = 0
-  while i < 4 {
-    let res = emit_qbe_package_multi_entry_target_opts_syms(cr.pkg, cr.tc, true, false, [], false,
-      "amd64_sysv", "", false, 0, false, slice_idx=i, slice_cnt=4)
-    assert_eq(res.error_json, "")
-    let mut j = 0
-    while j < names.length() {
-      let symbol = "export function w $pion_pkg_bands_fn_" + names[j] + "("
-      let count = res.ssa.split(symbol).length() - 1
-      if count > 0 {
-        assert_eq(count, 1)
-        assert_eq(owner[j], -1)
-        owner[j] = i
+  let mut last = ""
+  for files in [[[0, 1, 2, 3]], [[0], [1], [2], [3]], [[0, 3], [1, 2]]] {
+    let units = emit_groups(cr, files)
+    let n = units.length() - 1
+    for i, res in units {
+      let mut defs = 0
+      for line in res.ssa.split("\n") {
+        if line.starts_with("weak function") && line.contains("__mono") { defs = defs + 1 }
       }
-      j = j + 1
+      assert_true((i < n) == (defs == 0), "unit " + i.to_string() + " defines " + defs.to_string())
+      if i < n { assert_eq(res.emitted_monos.length(), 0) }
     }
-    i = i + 1
-  }
-  let mut prev = 0
-  for idx in owner {
-    assert_true(idx >= prev, "missing or non-contiguous declaration")
-    prev = idx
-  }
-  owner
-}
-
-///|
-test "package slices split one large file into contiguous declaration bands" {
-  let names = ["aa", "bb", "cc", "dd", "ee", "ff", "gg", "hh", "tiny"]
-  let big = StringBuilder::with_capacity(8192)
-  let mut i = 0
-  while i < 8 {
-    big.write_string("pub fn " + names[i] + "() -> Int {\n")
-    let mut n = 16 * (i + 1)
-    while n > 0 {
-      big.write_string("  // padding\n")
-      n = n - 1
+    let owner = units[n].ssa
+    assert_true(units[n].emitted_monos.length() >= 6, units[n].emitted_monos.join(" "))
+    for sym in units[n].emitted_monos {
+      assert_eq(owner.split(" " + sym + "(").length() - 1 >= 1, true)
     }
-    big.write_string("  1\n}\n")
-    i = i + 1
+    if last != "" { assert_eq(owner, last) }
+    last = owner
   }
-  let owner = check_decl_slices(["big.pion", "tiny.pion"],
-    [big.to_string(), "pub fn tiny() -> Int { 2 }"], names)
-  assert_true(owner[0] < owner[7], "the large file must span multiple slices")
-}
-
-///|
-test "package slices handle constants only, same-line functions and empty impls" {
-  let _constants = check_decl_slices(["data.pion"], ["pub let Items : Array[Int] = [3]"], [])
-  let _same = check_decl_slices(["same.pion"],
-    ["pub fn left() -> Int { 1 } pub fn right() -> Int { 2 }"], ["left", "right"])
-  let _empty = check_decl_slices(["empty.pion"],
-    ["trait Marker {}\nstruct Item { n : Int }\nimpl Marker for Item {}"], [])
+  // Instance units: the same instances, each defined once, whatever the groups.
+  let all = emit_groups(cr, [[0, 1, 2, 3]])[2].emitted_monos
+  all.sort()
+  let mut prev = ""
+  for files in [[[0], [1], [2], [3]], [[0, 3], [1, 2]]] {
+    let units = emit_groups(cr, files, shards=2)
+    let n = units.length() - 1
+    assert_eq(n, files.length() + 5)
+    let got = units[n].emitted_monos
+    got.sort()
+    assert_eq(got, all)
+    let mut later = ""
+    for u in files.length() + 1..<n + 1 { later = later + units[u].ssa }
+    for sym in all {
+      let mut defs = 0
+      for line in later.split("\n") {
+        if line.starts_with("weak function") && line.contains(sym + "(") { defs = defs + 1 }
+      }
+      assert_eq(defs, 1)
+    }
+    if prev != "" { assert_eq(later, prev) }
+    prev = later
+  }
 }
 
 ///|
@@ -25397,17 +25404,18 @@ test "emit_qbe_package tracks used_ext_simd across scalar fallback, ext simd, sl
     "external SIMD mode must not emit file-local helper")
 
   let mut simd_slices = 0
-  let mut s = 0
-  while s < 4 {
+  let every : Array[Array[Int]] = []
+  for i in 0..<simd_cr.pkg.files.length() { every.push([i]) }
+  let gs = groups_of(simd_cr, every)
+  for s in 0..<every.length() + 1 {
     let sr = emit_qbe_package_multi_entry_target_opts_syms(
       simd_cr.pkg, simd_cr.tc, true, false, [], false, "amd64_sysv", "", true, 0, false,
-      slice_idx=s, slice_cnt=4,
+      groups=Some(gs), unit=s,
     )
     assert_eq(sr.error_json, "")
     if sr.used_ext_simd {
       simd_slices = simd_slices + 1
     }
-    s = s + 1
   }
   assert_eq(simd_slices, 1)
 }

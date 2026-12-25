@@ -1,0 +1,470 @@
+// ---------------------------------------------------------------------------
+// A large package is emitted in units, in this order:
+//   1. Groups of source files: the functions of those files.
+//   2. The package unit: constant storage and initialization, thread locals
+//      and `main`.
+//   3. Instance units: the generic instances the units above call, shared out
+//      by symbol hash; then as many again for those that only these call. A
+//      package of few groups has none.
+//   4. The last unit: the instances no unit above defines.
+// 1 and 2 are one wave of units that do not depend on each other. Each half of
+// 3 is another.
+// A unit writes down the instances it calls and does not define
+// (`QbeEmitResult.mono_requests`). Later units emit the union in symbol order,
+// so neither the grouping nor the workers' schedule can change their bytes.
+// ---------------------------------------------------------------------------
+
+///|
+/// Groups close at a file whose name hashes to a cut, within these sizes, so
+/// adding or removing a file moves only the boundaries next to it.
+let PKG_GROUP_MIN_FILES : Int = 8
+
+///|
+let PKG_GROUP_MAX_FILES : Int = 24
+
+///|
+/// Packages of at most this many files stay one unit.
+pub let PKG_GROUP_THRESHOLD : Int = 16
+
+///|
+pub struct QbePkgGroups {
+  /// File indexes of each group.
+  files : Array[Array[Int]]
+  /// Instance units per wave.
+  shards : Int
+  /// Emission weight of each group, then of the package unit, for scheduling only.
+  weights : Array[Int]
+  /// Holds the package's scalar constants, evaluated once for all units.
+  prep : QbeGen
+  /// What each wave requested and none before it: symbol to the least request
+  /// line for it.
+  requests : Array[Map[String, String]]
+}
+
+///|
+pub fn qbe_pkg_unit_count(groups : QbePkgGroups) -> Int {
+  groups.files.length() + groups.shards * 2 + 2
+}
+
+///|
+/// Scheduling weights of the units of each wave. The last unit is in none.
+pub fn qbe_pkg_unit_waves(groups : QbePkgGroups) -> Array[Array[Int]] {
+  if groups.shards == 0 { return [groups.weights] }
+  let even = Array::make(groups.shards, 1)
+  [groups.weights, even, even]
+}
+
+///|
+/// The wave of `unit`. The last unit counts as one of its own.
+fn pkg_unit_wave(groups : QbePkgGroups, unit : Int) -> Int {
+  let i = unit - groups.files.length() - 1
+  if i < 0 { 0 } else if groups.shards == 0 { 1 } else { i / groups.shards + 1 }
+}
+
+///|
+/// Fixed from four groups on, so a change of the group count keeps every
+/// instance in its unit.
+fn pkg_group_shards(groups : Int) -> Int {
+  if groups < 4 { 0 } else { 4 }
+}
+
+///|
+/// Cut decision of one file: FNV-1a of its name without directories, which
+/// differ between checkouts.
+fn pkg_group_cuts(path : String) -> Bool {
+  let mut start = path.length()
+  while start > 0 && path.code_unit_at(start - 1) != 47 && path.code_unit_at(start - 1) != 92 {
+    start = start - 1
+  }
+  pkg_group_hash8(path, start) == 0
+}
+
+///|
+/// Three bits of the FNV-1a hash of `s` from `start` on.
+fn pkg_group_hash8(s : String, start : Int) -> Int {
+  let mut h : Int64 = -3750763034362895579L
+  for i in start..<s.length() {
+    h = (h ^ s.code_unit_at(i).to_int64()) * 1099511628211L
+  }
+  ((h >> 32) & 7L).to_int()
+}
+
+///|
+fn pkg_group_files(paths : Array[String]) -> Array[Array[Int]] {
+  let out : Array[Array[Int]] = []
+  let mut cur : Array[Int] = []
+  for i in 0..<paths.length() {
+    cur.push(i)
+    if cur.length() >= PKG_GROUP_MAX_FILES || (cur.length() >= PKG_GROUP_MIN_FILES && pkg_group_cuts(paths[i])) {
+      out.push(cur)
+      cur = []
+    }
+  }
+  if cur.length() > 0 {
+    if cur.length() < PKG_GROUP_MIN_FILES && out.length() > 0 {
+      let last = out[out.length() - 1]
+      for i in cur { last.push(i) }
+    } else {
+      out.push(cur)
+    }
+  }
+  out
+}
+
+///|
+pub fn qbe_pkg_groups(pkg : Package, tc : TypeChecker, release : Bool, target_name : String, embed : EmbedTable) -> QbePkgGroups {
+  let paths : Array[String] = []
+  for f in pkg.files { paths.push(f.path) }
+  let files = pkg_group_files(paths)
+  let weights : Array[Int] = []
+  for group in files {
+    let mut w = 0
+    for fi in group {
+      let f = pkg.files[fi]
+      for di in 0..<f.decls.length() { w = w + qbe_decl_emit_weight(f, di) }
+    }
+    weights.push(w)
+  }
+  let mut consts = 0
+  for f in pkg.files {
+    for di, d in f.decls { if d is DConst(_) { consts = consts + qbe_decl_span_lines(f, di) } }
+  }
+  weights.push(consts)
+  let prep = qbe_new_for_target_name(tc, release, false, false, target_name)
+  prep.embed = embed
+  qbe_record_pkg_scalar_consts(prep, pkg, tc, -1)
+  QbePkgGroups::{ files, shards: pkg_group_shards(files.length()), weights, prep, requests: [Map([]), Map([]), Map([])] }
+}
+
+///|
+/// Records what one unit requested. The least line wins, so the order in
+/// which units finish does not matter.
+pub fn qbe_pkg_groups_request(groups : QbePkgGroups, unit : Int, lines : Array[String]) -> Unit {
+  // The last unit never requests: no unit would be left to define it.
+  if lines.length() == 0 { return }
+  let into = groups.requests[pkg_unit_wave(groups, unit)]
+  for line in lines {
+    let sym = pkg_req_field(line, 0)
+    if sym == "" { continue }
+    match into.get(sym) {
+      Some(prev) if prev <= line => ()
+      _ => into.set(sym, line)
+    }
+  }
+}
+
+///|
+/// The evaluated constants are read-only from here on: units share them.
+fn qbe_share_scalar_consts(g : QbeGen, prep : QbeGen) -> Unit {
+  g.const_int_vals = prep.const_int_vals
+  g.const_u32_vals = prep.const_u32_vals
+  g.const_i64_vals = prep.const_i64_vals
+  g.const_u64_vals = prep.const_u64_vals
+  g.const_f32_lits = prep.const_f32_lits
+  g.const_f32_bits = prep.const_f32_bits
+  g.const_f64_lits = prep.const_f64_lits
+  g.const_f64_bits = prep.const_f64_bits
+  g.const_bool_vals = prep.const_bool_vals
+}
+
+///|
+/// Queues the instances `unit` defines, in symbol order, and marks those that
+/// another unit defines as seen. The last unit reports all of them.
+fn qbe_load_mono_requests(g : QbeGen, groups : QbePkgGroups, unit : Int) -> Unit {
+  let wave = pkg_unit_wave(groups, unit)
+  let is_last = unit == qbe_pkg_unit_count(groups) - 1
+  let mine : Array[String] = []
+  for w in 0..<wave {
+    for sym in groups.requests[w].keys() {
+      g.mono_seen.set(sym, true)
+      if is_last { g.emitted_monos.push(sym) }
+      if w == wave - 1 && (is_last || pkg_group_hash8(sym, 0) % groups.shards == (unit - groups.files.length() - 1) % groups.shards) {
+        mine.push(sym)
+      }
+    }
+  }
+  mine.sort()
+  for sym in mine {
+    let line = groups.requests[wave - 1].get(sym).unwrap_or("")
+    match qbe_mono_req_parse(g, line) {
+      Some(req) => g.mono_queue.push(req)
+      None => panic("ICE: invalid instance request " + line)
+    }
+  }
+}
+
+///|
+fn pkg_req_field(line : String, n : Int) -> String {
+  let mut start = 0
+  let mut left = n
+  for i in 0..<line.length() {
+    if line.code_unit_at(i) == 9 {
+      if left == 0 { return slice_str(line, start, i) }
+      left = left - 1
+      start = i + 1
+    }
+  }
+  if left == 0 { slice_str(line, start, line.length()) } else { "" }
+}
+
+///|
+/// How another unit finds a request's function again: `f` and its name in
+/// `pkg`, or `e` and the type whose `Eq` impl it belongs to.
+fn qbe_mono_req_finfo(g : QbeGen, pkg : String, loc : String) -> Option[FnInfo] {
+  let name = slice_str(loc, 1, loc.length())
+  if starts_with_str(loc, "e") {
+    return match tc_lookup_builtin_eq_impl(g.tc, name) {
+      Some(ii) => ii.methods.get("equal")
+      None => None
+    }
+  }
+  match lg_find_fn(pir_get_lg(g), if pkg == "" { g.tc.pkg_name } else { pkg }, name) {
+    Some(fi) if pkg != "" =>
+      match g.tc.all_imported_pkgs.get(pkg) {
+        Some(ipkg) => Some(qualify_fn_info_cached(ipkg, name, fi))
+        None => Some(fi)
+      }
+    r => r
+  }
+}
+
+///|
+/// One instance request as a tab-separated line, or "" when its function cannot
+/// be found again by name: the group then emits its own weak copy.
+fn qbe_mono_req_line(g : QbeGen, req : QbeMonoReq, eq_type : String) -> String {
+  let fd = req.finfo.decl
+  let loc = if eq_type != "" {
+    "e" + eq_type
+  } else {
+    "f" + (if fd.receiver_type != "" { fd.receiver_type + "::" } else { "" }) + fd.name
+  }
+  match qbe_mono_req_finfo(g, req.pkg, loc) {
+    Some(fi) if fi.decl.name == fd.name && fi.decl.span.file == fd.span.file &&
+      fi.decl.span.line == fd.span.line && fi.decl.span.col == fd.span.col => ()
+    _ => return ""
+  }
+  let sb = StringBuilder()
+  for part in [req.sym, req.base_sym, if req.is_canon { "1" } else { "0" }, req.pkg, loc] {
+    sb.write_string(part)
+    sb.write_char('\t')
+  }
+  for i, slot in req.eq_slots {
+    if i > 0 { sb.write_char(',') }
+    sb.write_string(slot)
+  }
+  sb.write_char('\t')
+  for t in req.canon_rep_tys { ty_code_write(sb, t) }
+  sb.write_char('\t')
+  for tp in fd.type_params {
+    match req.subst.get(tp) {
+      Some(t) => ty_code_write(sb, t)
+      None => return ""
+    }
+  }
+  sb.to_string()
+}
+
+///|
+fn qbe_mono_req_parse(g : QbeGen, line : String) -> Option[QbeMonoReq] {
+  let pkg = pkg_req_field(line, 3)
+  let finfo = match qbe_mono_req_finfo(g, pkg, pkg_req_field(line, 4)) {
+    Some(fi) => fi
+    None => return None
+  }
+  let slots = pkg_req_field(line, 5)
+  let canon_rep_tys = match ty_code_read_all(pkg_req_field(line, 6)) {
+    Some(ts) => ts
+    None => return None
+  }
+  let args = match ty_code_read_all(pkg_req_field(line, 7)) {
+    Some(ts) if ts.length() == finfo.decl.type_params.length() => ts
+    _ => return None
+  }
+  Some(QbeMonoReq::{
+    eq_slots: if slots == "" { [] } else { slots.split(",") },
+    sym: pkg_req_field(line, 0),
+    base_sym: pkg_req_field(line, 1),
+    is_canon: pkg_req_field(line, 2) == "1",
+    canon_rep_tys,
+    finfo,
+    subst: make_subst(finfo.decl.type_params, args),
+    pkg,
+  })
+}
+
+///|
+/// Prefix code of a type: one letter per constructor, names as `<length>:<name>`,
+/// argument counts as `<count>:`. Unlike `ty_to_string` it reads back exactly.
+fn ty_code_write(sb : StringBuilder, t : Ty) -> Unit {
+  let many = fn(tag : String, name : String, xs : Array[Ty]) -> Unit {
+    sb.write_string(tag)
+    if name != "" { sb.write_string(name.length().to_string() + ":" + name) }
+    sb.write_string(xs.length().to_string() + ":")
+    for x in xs { ty_code_write(sb, x) }
+  }
+  let named = fn(tag : String, name : String) -> Unit {
+    sb.write_string(tag + name.length().to_string() + ":" + name)
+  }
+  let one = fn(tag : String, x : Ty) -> Unit {
+    sb.write_string(tag)
+    ty_code_write(sb, x)
+  }
+  let two = fn(tag : String, x : Ty, y : Ty) -> Unit {
+    one(tag, x)
+    ty_code_write(sb, y)
+  }
+  match t {
+    TArray(x) => one("A", x)
+    TFixedArray(x) => one("F", x)
+    TImmArray(x) => one("I", x)
+    TOption(x) => one("O", x)
+    TChannel(x) => one("C", x)
+    TMutex(x) => one("X", x)
+    TStrong(x) => one("G", x)
+    TWeak(x) => one("K", x)
+    TResult(x, y) => two("R", x, y)
+    TMap(x, y) => two("M", x, y)
+    TStruct(n, xs) => many("S", n, xs)
+    TEnum(n, xs) => many("E", n, xs)
+    TTuple(xs) => many("T", "", xs)
+    TFn(ps, r) => {
+      many("N", "", ps)
+      ty_code_write(sb, r)
+    }
+    TDynTrait(n) => named("D", n)
+    TParam(n) => named("P", n)
+    TInt => sb.write_char('i')
+    TInt64 => sb.write_char('l')
+    TUInt => sb.write_char('u')
+    TUInt64 => sb.write_char('g')
+    TDouble => sb.write_char('d')
+    TFloat => sb.write_char('f')
+    TBool => sb.write_char('b')
+    TByte => sb.write_char('y')
+    TInt8 => sb.write_char('z')
+    TChar => sb.write_char('c')
+    TString => sb.write_char('s')
+    TUnit => sb.write_char('v')
+    TPtr => sb.write_char('p')
+    TStringBuilder => sb.write_char('j')
+    TBytes => sb.write_char('k')
+    TImmBytes => sb.write_char('m')
+    TStrView => sb.write_char('q')
+    TBytesView => sb.write_char('r')
+    TImmBytesView => sb.write_char('t')
+    TWorld => sb.write_char('w')
+    TScope => sb.write_char('o')
+    TAtomicInt => sb.write_char('a')
+    TNever => sb.write_char('n')
+    TError => sb.write_char('e')
+  }
+}
+
+///|
+fn ty_code_read_all(s : String) -> Option[Array[Ty]] {
+  let out : Array[Ty] = []
+  let mut pos = 0
+  while pos < s.length() {
+    match ty_code_read(s, mut pos) {
+      Some(t) => out.push(t)
+      None => return None
+    }
+  }
+  Some(out)
+}
+
+///|
+fn ty_code_read_num(s : String, mut pos : Int) -> Option[Int] {
+  let start = pos
+  let mut n = 0
+  while pos < s.length() && s.code_unit_at(pos) != 58 {
+    let c = s.code_unit_at(pos)
+    if c < 48 || c > 57 || pos - start > 7 { return None }
+    n = n * 10 + c - 48
+    pos = pos + 1
+  }
+  if pos >= s.length() || pos == start { return None }
+  pos = pos + 1
+  Some(n)
+}
+
+///|
+fn ty_code_read_name(s : String, mut pos : Int) -> Option[String] {
+  let n = ty_code_read_num(s, mut pos)?
+  if n > s.length() - pos { return None }
+  pos = pos + n
+  Some(slice_str(s, pos - n, pos))
+}
+
+///|
+fn ty_code_read_many(s : String, mut pos : Int) -> Option[Array[Ty]] {
+  let n = ty_code_read_num(s, mut pos)?
+  let out : Array[Ty] = []
+  while out.length() < n { out.push(ty_code_read(s, mut pos)?) }
+  Some(out)
+}
+
+///|
+fn ty_code_read(s : String, mut pos : Int) -> Option[Ty] {
+  if pos >= s.length() { return None }
+  let c = s.code_unit_at(pos).unsafe_to_char()
+  pos = pos + 1
+  match c {
+    'A' => Some(TArray(ty_code_read(s, mut pos)?))
+    'F' => Some(TFixedArray(ty_code_read(s, mut pos)?))
+    'I' => Some(TImmArray(ty_code_read(s, mut pos)?))
+    'O' => Some(TOption(ty_code_read(s, mut pos)?))
+    'C' => Some(TChannel(ty_code_read(s, mut pos)?))
+    'X' => Some(TMutex(ty_code_read(s, mut pos)?))
+    'G' => Some(TStrong(ty_code_read(s, mut pos)?))
+    'K' => Some(TWeak(ty_code_read(s, mut pos)?))
+    'R' => {
+      let a = ty_code_read(s, mut pos)?
+      Some(TResult(a, ty_code_read(s, mut pos)?))
+    }
+    'M' => {
+      let a = ty_code_read(s, mut pos)?
+      Some(TMap(a, ty_code_read(s, mut pos)?))
+    }
+    'S' => {
+      let n = ty_code_read_name(s, mut pos)?
+      Some(TStruct(n, ty_code_read_many(s, mut pos)?))
+    }
+    'E' => {
+      let n = ty_code_read_name(s, mut pos)?
+      Some(TEnum(n, ty_code_read_many(s, mut pos)?))
+    }
+    'T' => Some(TTuple(ty_code_read_many(s, mut pos)?))
+    'N' => {
+      let ps = ty_code_read_many(s, mut pos)?
+      Some(TFn(ps, ty_code_read(s, mut pos)?))
+    }
+    'D' => Some(TDynTrait(ty_code_read_name(s, mut pos)?))
+    'P' => Some(TParam(ty_code_read_name(s, mut pos)?))
+    'i' => Some(TInt)
+    'l' => Some(TInt64)
+    'u' => Some(TUInt)
+    'g' => Some(TUInt64)
+    'd' => Some(TDouble)
+    'f' => Some(TFloat)
+    'b' => Some(TBool)
+    'y' => Some(TByte)
+    'z' => Some(TInt8)
+    'c' => Some(TChar)
+    's' => Some(TString)
+    'v' => Some(TUnit)
+    'p' => Some(TPtr)
+    'j' => Some(TStringBuilder)
+    'k' => Some(TBytes)
+    'm' => Some(TImmBytes)
+    'q' => Some(TStrView)
+    'r' => Some(TBytesView)
+    't' => Some(TImmBytesView)
+    'w' => Some(TWorld)
+    'o' => Some(TScope)
+    'a' => Some(TAtomicInt)
+    'n' => Some(TNever)
+    'e' => Some(TError)
+    _ => None
+  }
+}

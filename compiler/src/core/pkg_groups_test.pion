@@ -1,0 +1,83 @@
+///|
+test "group boundaries depend on nearby file names only" {
+  let paths : Array[String] = []
+  for i in 0..<200 { paths.push("/checkout/a/src/file_" + (1000 + i).to_string() + ".pion") }
+  let base = pkg_group_files(paths)
+  let mut next = 0
+  for g in base {
+    assert_true(g.length() >= PKG_GROUP_MIN_FILES && g.length() < PKG_GROUP_MAX_FILES + PKG_GROUP_MIN_FILES, g.length().to_string())
+    for i in g {
+      assert_eq(i, next)
+      next = next + 1
+    }
+  }
+  assert_eq(next, 200)
+  let moved : Array[String] = []
+  for i in 0..<200 { moved.push("C:\\other\\src\\file_" + (1000 + i).to_string() + ".pion") }
+  assert_eq(pkg_group_files(moved), base)
+  let names = fn(ps : Array[String]) -> Array[String] {
+    let out : Array[String] = []
+    for g in pkg_group_files(ps) {
+      let mut text = ""
+      for i in g { text = text + ps[i] + "," }
+      out.push(text)
+    }
+    out
+  }
+  let before = names(paths)
+  for at in [0, 57, 120, 199] {
+    let more = paths.copy()
+    more.insert(at, "/checkout/a/src/new.pion")
+    let mut changed = 0
+    for g in names(more) { if !before.contains(g) { changed = changed + 1 } }
+    assert_true(changed >= 1 && changed <= 4, changed.to_string())
+  }
+  assert_eq(pkg_group_files([]).length(), 0)
+}
+
+///|
+test "type codes read back exactly and reject damage" {
+  let plain = [
+    TInt, TInt64, TUInt, TUInt64, TDouble, TFloat, TBool, TByte, TInt8, TChar, TString, TUnit, TPtr,
+    TStringBuilder, TBytes, TImmBytes, TStrView, TBytesView, TImmBytesView, TWorld, TScope, TAtomicInt,
+    TNever, TError,
+  ]
+  let all = plain.copy()
+  for t in plain {
+    for u in [
+      TArray(t), TFixedArray(t), TImmArray(t), TOption(t), TChannel(t), TMutex(t), TStrong(t), TWeak(t),
+      TResult(t, TInt), TMap(TString, t), TStruct("dep::Box", [t, TInt]), TEnum("E", []), TFn([t], t), TFn([], t),
+      TTuple([t, t]),
+    ] { all.push(u) }
+  }
+  all.push(TDynTrait("p::Show"))
+  all.push(TParam("T"))
+  all.push(TArray(TOption(TFn([TStruct("9:x", [TTuple([TMap(TInt, TString)])])], TEnum("p::Q", [TParam("U")])))))
+  let sb = StringBuilder()
+  for t in all { ty_code_write(sb, t) }
+  let text = sb.to_string()
+  let back = match ty_code_read_all(text) {
+    Some(ts) => ts
+    None => panic(text)
+  }
+  assert_eq(back.length(), all.length())
+  for i, t in back { assert_eq(ty_to_string(t), ty_to_string(all[i])) }
+  let again = StringBuilder()
+  for t in back { ty_code_write(again, t) }
+  assert_eq(again.to_string(), text)
+  for bad in ["A", "?", "S3:ab", "S1:a", "S1:a1:", "S:a0:", "Sx:a0:", "T2:i", "N1:i", "R" + "i", "P99999999:a", "T-1:"] {
+    assert_true(ty_code_read_all(bad) is None, bad)
+  }
+}
+
+///|
+test "the least request line of a symbol wins in any order" {
+  let cr = check_source_files_with_imports("r", ["a.pion"], ["pub fn f() -> Int { 1 }"], [], true)
+  for lines in [["$b\t2", "$a\t1", "$b\t1"], ["$b\t1", "$b\t2", "", "$a\t1"]] {
+    let gs = qbe_pkg_groups(cr.pkg, cr.tc, true, "amd64_sysv", embed_table_empty())
+    qbe_pkg_groups_request(gs, 0, lines)
+    assert_eq(gs.requests[0].length(), 2)
+    assert_eq(gs.requests[0].get("$b"), Some("$b\t1"))
+  }
+  for i, want in ["a", "", "c", ""] { assert_eq(pkg_req_field("a\t\tc", i), want) }
+}

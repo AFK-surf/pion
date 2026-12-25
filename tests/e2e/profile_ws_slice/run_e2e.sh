@@ -93,7 +93,7 @@ fn private_value() -> Int { pick(1, 2) }
         'pub fn zero() -> Int { 0 }\n//' + "z" * 2048 + "\n",
     )
 
-    # 52-file app package (>= WS_PKG_SLICE_MIN_FILES = 48). Put the exact same
+    # 52-file app package (emitted as groups of files). Put the exact same
     # non-tail closure body in f00.pion and f51.pion so under --profile=alloc,rc
     # both emit closures in different slices.
     write(
@@ -252,7 +252,7 @@ pub fn main(_world : World) -> Int {{
     clo_idxs = sorted(rc_lines.index(ln) for ln in clo_sym_rows)
     assert "#unit" in rc_lines[clo_idxs[0]:clo_idxs[1]], "expected #unit boundary between f00 and f51 closures"
 
-    # 3. Verify runtime attribution under `pionc run --release --profile=alloc,rc` (reusing 4-way sliced CAS)
+    # 3. Verify runtime attribution under `pionc run --release --profile=alloc,rc` (reusing grouped CAS)
     import json
 
     rc_json_out = run_cmd(
@@ -269,7 +269,7 @@ pub fn main(_world : World) -> Int {{
     assert rc_data.get("rc_reasons"), rc_data
     print(f"OK alloc,rc runtime attribution: closures={got_clo} sites={len(site_lines)}")
 
-    # 4. Verify runtime cpu attribution under `pionc run --release --profile=cpu` (reusing 4-way sliced CAS)
+    # 4. Verify runtime cpu attribution under `pionc run --release --profile=cpu` (reusing grouped CAS)
     cpu_json_out = run_cmd(
         d / "cas_cpu_fork",
         "run", "--release", "--profile=cpu", "--json", str(d / "app"),
