@@ -712,11 +712,17 @@ PION_PROC_TEST_TIMING=1; export PION_PROC_TEST_TIMING
 # the bounded LPT pool keeps the 4 vCPUs busy without starving them.
 cat > "$TMP_DIR/fg_p27.sh" <<'EOF'
 set -eu
-PIONC="$1"; ROOT_DIR="$2"
+PIONC="$1"; ROOT_DIR="$2"; TMP_DIR="$3"
 P27A_OUT="$("$PIONC" run "$ROOT_DIR/tests/e2e/p27a_ergonomics_bug4.pion" | tr -d '\r')"
 echo "pionc_win run p27a_ergonomics_bug4 -> $P27A_OUT"
 if [ "$P27A_OUT" != "p27a_ergonomics_bug4 ok" ]; then
   echo "FAIL: p27a_ergonomics_bug4 output mismatch: '$P27A_OUT'" >&2
+  exit 1
+fi
+PROC_U8_OUT="$(PION_PROC_UTF8_DIR="$TMP_DIR" "$PIONC" run "$ROOT_DIR/tests/e2e/proc_utf8_io.pion" | tr -d '\r')"
+echo "pionc_win run proc_utf8_io -> $PROC_U8_OUT"
+if [ "$PROC_U8_OUT" != "proc_utf8_io ok" ]; then
+  echo "FAIL: proc_utf8_io output mismatch: '$PROC_U8_OUT'" >&2
   exit 1
 fi
 sh "$ROOT_DIR/tests/e2e/p27c2_float_uint_fixedarray/run_e2e.sh" "$PIONC"
@@ -1260,7 +1266,7 @@ bg_queue_task fg_winpar "Windows multi-package parallel build" sh "$TMP_DIR/fg_w
 if [ "$WIN_QBE_T" = amd64_win ]; then
   bg_queue_task rc_incremental "Windows RC incremental link" sh "$ROOT_DIR/tests/e2e/wave_l1a_soundness/rc_incremental.sh" "$PIONC"
 fi
-bg_queue_task fg_p27 "p27a + p27c2" sh "$TMP_DIR/fg_p27.sh" "$PIONC" "$ROOT_DIR"
+bg_queue_task fg_p27 "p27a + proc_utf8_io + p27c2" sh "$TMP_DIR/fg_p27.sh" "$PIONC" "$ROOT_DIR" "$TMP_DIR"
 cli_check_one cli_cas_gc cas_orphan_gc_and_quota/run_windows_e2e.py
 cli_check_one cli_cache_pack cache_pack_ci_and_key/run_e2e.py
 for _p in $STD_E2E_EXTRA; do

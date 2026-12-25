@@ -2402,8 +2402,8 @@ the next sequence number is tried, up to 16 names), writes it with `WriteFile` +
 invalid UTF-8 (bad bytes, overlongs, encoded surrogates, truncated sequences) fails the call and is never replaced by U+FFFD.
 Directory entries come back through `WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS)` and are then sorted by bytes like on POSIX;
 an entry whose name is not valid UTF-16 (an unpaired surrogate) has no UTF-8 spelling and is omitted.
-Process `argv` and `env_get` are UTF-8 on Windows too (see `pion_world_init` / `pion_world_env_get` below). Not yet covered on Windows (still ANSI / code-page dependent): subprocesses (`CreateProcessW` for `proc_exec*`;
-`std/proc` is UTF-16 throughout), the console code page, and `\\?\` paths longer than `MAX_PATH` (260).
+Process `argv`, `env_get`, and subprocesses (`CreateProcessW` for `proc_exec*`;
+`std/proc` is UTF-16 throughout) are UTF-8 on Windows too (see `pion_world_init` / `pion_world_env_get` / `pion_world_exec` below). Not yet covered on Windows (still ANSI / code-page dependent): the console code page, and `\\?\` paths longer than `MAX_PATH` (260).
 
 - `void*   pion_world_init(int argc, char **argv);` (POSIX: keeps `argv` as given.
   Windows: when the given `argc`/`argv` hold the CRT's own command line (same count and strings as `__argc`/`__argv`;
@@ -2554,7 +2554,7 @@ Process `argv` and `env_get` are UTF-8 on Windows too (see `pion_world_init` / `
   the CRT `getenv` cache is not consulted)
 - `int64_t pion_world_clock_ms(void *w);`
 - `int32_t pion_world_exec(void *w, void *argv_arr);` (`posix_spawnp` + `waitpid` on POSIX, with runtime-created sockets, pollers, pipes, and temporary file descriptors marked close-on-exec — atomically via `SOCK_CLOEXEC`/`accept4`/`pipe2`/`epoll_create1`/`eventfd`/`O_CLOEXEC`/`fopen("...e")` on Linux, lock-free via `POSIX_SPAWN_CLOEXEC_DEFAULT` + `posix_spawn_file_actions_addinherit_np` on macOS so spawned children inherit only open non-`FD_CLOEXEC` stdio fds `0..2` (matching Windows' stdio-only whitelist, whereas Linux inherits non-`FD_CLOEXEC` parent fds `>= 3`) alongside `kqueue()`/`FD_CLOEXEC` for external `fork`/`exec` callers, and `PION_SPAWN_LOCK()`+`FD_CLOEXEC` on other POSIX platforms;
-  `STARTUPINFOEXA` + `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` on Windows explicitly whitelisting only deduplicated inheritable stdio handles — or `bInheritHandles = FALSE` when none are inheritable — paired with `WSA_FLAG_NO_HANDLE_INHERIT` / `HANDLE_FLAG_INHERIT = 0` on Winsock sockets so unrelated handles do not leak into `pion_world_exec` children;
+  `STARTUPINFOEXW` + `CreateProcessW` + `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` on Windows explicitly whitelisting only deduplicated inheritable stdio handles — or `bInheritHandles = FALSE` when none are inheritable — paired with `WSA_FLAG_NO_HANDLE_INHERIT` / `HANDLE_FLAG_INHERIT = 0` on Winsock sockets so unrelated handles do not leak into `pion_world_exec` children, converting the command line strictly from UTF-8 to UTF-16 (if `argv` contains invalid UTF-8 or an embedded NUL, no child process is spawned and exit code `127` is returned);
   `std/proc` spawns separately;
   returns exit code)
 - `void*   pion_world_exec_capture(void *w, void *argv_arr, int32_t *exit_code_out);` (`proc_exec_capture -> Result[String, String]`;
