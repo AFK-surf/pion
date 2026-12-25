@@ -46,7 +46,9 @@ static struct {
 	{ Ocltd,   Ki, "flt.d %=, %0, %1" },
 	{ Ostoreb, Kw, "sb %0, %M1" },
 	{ Ostoreh, Kw, "sh %0, %M1" },
+	{ Ostorevh, Kw, "sh %0, %M1" },
 	{ Ostorew, Kw, "sw %0, %M1" },
+	{ Ostorevw, Kw, "sw %0, %M1" },
 	{ Ostorel, Ki, "sd %0, %M1" },
 	{ Ostores, Kw, "fsw %0, %M1" },
 	{ Ostored, Kw, "fsd %0, %M1" },
@@ -54,12 +56,15 @@ static struct {
 	{ Oloadub, Ki, "lbu %=, %M0" },
 	{ Oloadsh, Ki, "lh %=, %M0" },
 	{ Oloaduh, Ki, "lhu %=, %M0" },
+	{ Oloadvuh, Ki, "lhu %=, %M0" },
 	{ Oloadsw, Ki, "lw %=, %M0" },
 	/* riscv64 always sign-extends 32-bit
 	 * values stored in 64-bit registers
 	 */
 	{ Oloaduw, Kw, "lw %=, %M0" },
 	{ Oloaduw, Kl, "lwu %=, %M0" },
+	{ Oloadvuw, Kw, "lw %=, %M0" },
+	{ Oloadvuw, Kl, "lwu %=, %M0" },
 	{ Oload,   Kw, "lw %=, %M0" },
 	{ Oload,   Kl, "ld %=, %M0" },
 	{ Oload,   Ks, "flw %=, %M0" },
@@ -207,7 +212,7 @@ emitf(char *s, Ins *i, Fn *fn, FILE *f)
 				pc = &fn->con[r.val];
 				assert(pc->type == CAddr);
 				emitaddr(pc, f);
-				if (isstore(i->op)
+				if (isstore(i->op) || isvstore(i->op)
 				|| (isload(i->op) && KBASE(i->cls) == 1)) {
 					/* store (and float load)
 					 * pseudo-instructions need a
@@ -322,9 +327,9 @@ emitins(Ins *i, Fn *fn, FILE *f)
 
 	switch (i->op) {
 	default:
-		if (isload(i->op))
+		if (isload(i->op) || isvload(i->op))
 			fixmem(&i->arg[0], fn, f);
-		else if (isstore(i->op))
+		else if (isstore(i->op) || isvstore(i->op))
 			fixmem(&i->arg[1], fn, f);
 	Table:
 		/* most instructions are just pulled out of

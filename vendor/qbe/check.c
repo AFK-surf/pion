@@ -127,8 +127,10 @@ initshape(void)
 
 	for (o=Ostoreb; o<=Ostored; o++)
 		opshape[o] = SStore;
+	opshape[Ostorevh] = opshape[Ostorevw] = SStore;
 	for (o=Oloadsb; o<=Oload; o++)
 		opshape[o] = SLoad;
+	opshape[Oloadvuh] = opshape[Oloadvuw] = SLoad;
 	for (o=Oextsb; o<=Ocast; o++)
 		opshape[o] = SUn;
 	opshape[Ocopy] = SCopy;

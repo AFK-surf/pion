@@ -473,7 +473,7 @@ groupconverts(Blk *b)
 			early[n] = 1;
 			count++;
 		}
-		if (isstore(i->op) || i->op == Ocall)
+		if (isstore(i->op) || isvstore(i->op) || isvload(i->op) || i->op == Ocall)
 			return;
 		/* Only reorder virtual temporaries: a physical register may be
 		 * defined more than once, so the def search below would be unsound. */

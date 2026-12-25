@@ -491,6 +491,141 @@ PION
 done
 echo "[SUMMARY] std/fs shared mapping: MapView/SharedMap E_PRIVATE_FIELD compile-time checks refused (mutate_len, construct_view, update_map)"
 
+# 16e. Cross-package --release inlining, non-forwarding, and multi-threaded spin-wait
+#      for MapView::{load_u32, store_u32, load_u16, store_u16}.
+XPKG_DIR="$TMP_DIR/map_xpkg"
+XPKG_DIR_ARG="$XPKG_DIR"
+if [ "$IS_WIN" = 1 ] && command -v cygpath >/dev/null 2>&1; then
+  XPKG_DIR_ARG=$(cygpath -m "$XPKG_DIR")
+fi
+mkdir -p "$XPKG_DIR/src"
+printf '[package]\nname = "map_xpkg"\nversion = "0.1.0"\n\n[dependencies]\nfs = { path = "%s/std/fs" }\n' "$NEG_ROOT" > "$XPKG_DIR/pion.toml"
+cat > "$XPKG_DIR/src/main.pion" <<'PION'
+import "fs"
+
+pub fn same_fn_u32(v : fs::MapView, x : UInt, n : Int) -> UInt {
+  let mut i = 0
+  let mut r = 0U
+  while i < n {
+    v.store_u32(0, x)
+    r = v.load_u32(0)
+    i = i + 1
+  }
+  r
+}
+
+pub fn same_fn_u16(v : fs::MapView, x : Int, n : Int) -> Int {
+  let mut i = 0
+  let mut r = 0
+  while i < n {
+    v.store_u16(4, x)
+    r = v.load_u16(4)
+    i = i + 1
+  }
+  r
+}
+
+pub fn loop_sum_u32(v : fs::MapView, n : Int) -> UInt {
+  let mut i = 0
+  let mut s = 0U
+  while i < n {
+    s = s + v.load_u32(i * 4)
+    i = i + 1
+  }
+  s
+}
+
+pub fn loop_sum_u16(v : fs::MapView, n : Int) -> Int {
+  let mut i = 0
+  let mut s = 0
+  while i < n {
+    s = s + v.load_u16(i * 2)
+    i = i + 1
+  }
+  s
+}
+
+pub fn loop_put_u32(v : fs::MapView, n : Int, x : UInt) -> Unit {
+  let mut i = 0
+  while i < n {
+    v.store_u32(i * 4, x)
+    i = i + 1
+  }
+}
+
+pub fn loop_put_u16(v : fs::MapView, n : Int, x : Int) -> Unit {
+  let mut i = 0
+  while i < n {
+    v.store_u16(i * 2, x)
+    i = i + 1
+  }
+}
+
+pub fn main(w : World) -> Int {
+  let m = match fs::map_anonymous(w, 4096) {
+    Ok(m) => m
+    Err(e) => panic(e.message)
+  }
+  let v = fs::pin_map(w, m)
+  if same_fn_u32(v, 0x13579BDFU, 1) != 0x13579BDFU { panic("same_fn_u32 mismatch") }
+  if same_fn_u16(v, 0xBEEF, 1) != 0xBEEF { panic("same_fn_u16 mismatch") }
+  loop_put_u32(v, 4, 7U)
+  if loop_sum_u32(v, 4) != 28U { panic("loop_sum_u32 mismatch") }
+  loop_put_u16(v, 4, 9)
+  if loop_sum_u16(v, 4) != 36 { panic("loop_sum_u16 mismatch") }
+  // Clear handshake slots: [0]=u32 done, [4]=u16 done, [8]=u32 ready, [12]=u16 ready
+  v.store_u32(0, 0U)
+  v.store_u16(4, 0)
+  v.store_u32(8, 0U)
+  v.store_u16(12, 0)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let vb = fs::pin_map(w, m)
+      while vb.load_u32(8) == 0U {}
+      vb.store_u32(0, 0xCAFEBABEU)
+      while vb.load_u16(12) == 0 {}
+      vb.store_u16(4, 0xABCD)
+      let _ = fs::unpin_map(w, vb)
+    })
+    v.store_u32(8, 1U)
+    while v.load_u32(0) == 0U {}
+    if v.load_u32(0) != 0xCAFEBABEU { panic("spin u32 value mismatch") }
+    v.store_u16(12, 1)
+    while v.load_u16(4) == 0 {}
+    if v.load_u16(4) != 0xABCD { panic("spin u16 value mismatch") }
+  })
+  let _ = fs::unpin_map(w, v)
+  let _ = fs::unmap(w, m)
+  io_println(w, "spin ok")
+  0
+}
+PION
+"$PIONC" build --release --emit-ssa "$TMP_DIR/map_xpkg.ssa" -o "$TMP_DIR/map_xpkg.exe" "$XPKG_DIR_ARG"
+python3 -S - "$TMP_DIR/map_xpkg.ssa" <<'PY'
+import re, sys
+ssa = open(sys.argv[1]).read()
+def fn_body(name):
+    m = re.search(rf'^export function \S+ \$pion_pkg_\S+_fn_{name}\(.*?\n\}}', ssa, re.M | re.S)
+    assert m, f"missing function {name}"
+    return m.group(0)
+for fn, op in [
+    ("loop_sum_u32", "loadvuw"),
+    ("loop_sum_u16", "loadvuh"),
+    ("loop_put_u32", "storevw"),
+    ("loop_put_u16", "storevh"),
+]:
+    b = fn_body(fn)
+    assert re.search(rf'\b{op}\b', b), f"{fn} missing {op}:\n{b}"
+    assert "pion_fs_std_map_" not in b and "MapView" not in b, f"{fn} did not inline MapView:\n{b}"
+b32 = fn_body("same_fn_u32")
+assert "storevw" in b32 and "loadvuw" in b32 and "pion_fs_std_map_" not in b32, b32
+b16 = fn_body("same_fn_u16")
+assert "storevh" in b16 and "loadvuh" in b16 and "pion_fs_std_map_" not in b16, b16
+PY
+SPIN_OUT=$("$TMP_DIR/map_xpkg.exe" | tr -d '\r')
+expect_eq "map_xpkg spin-wait" "$SPIN_OUT" "spin ok"
+echo "[SUMMARY] std/fs shared mapping: MapView --release cross-package inline (0 hot-path calls, anti-forwarding, u32/u16 spin-wait)"
+
 # 17. A program that imports fs but maps nothing pays nothing for mappings:
 #     its sections are as large as with a copy of fs that has none.
 for V in with lean; do

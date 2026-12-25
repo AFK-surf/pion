@@ -90,7 +90,9 @@ static struct {
 	{ Odiv,     Ka, "-div%k %1, %=" },
 	{ Ostorel,  Ka, "movq %L0, %M1" },
 	{ Ostorew,  Ka, "movl %W0, %M1" },
+	{ Ostorevw, Ka, "movl %W0, %M1" },
 	{ Ostoreh,  Ka, "movw %H0, %M1" },
+	{ Ostorevh, Ka, "movw %H0, %M1" },
 	{ Ostoreb,  Ka, "movb %B0, %M1" },
 	{ Ostores,  Ka, "movss %S0, %M1" },
 	{ Ostored,  Ka, "movsd %D0, %M1" },
@@ -98,8 +100,10 @@ static struct {
 	{ Oloadsw,  Kl, "movslq %M0, %L=" },
 	{ Oloadsw,  Kw, "movl %M0, %W=" },
 	{ Oloaduw,  Ki, "movl %M0, %W=" },
+	{ Oloadvuw, Ki, "movl %M0, %W=" },
 	{ Oloadsh,  Ki, "movsw%k %M0, %=" },
 	{ Oloaduh,  Ki, "movzw%k %M0, %=" },
+	{ Oloadvuh, Ki, "movzw%k %M0, %=" },
 	{ Oloadsb,  Ki, "movsb%k %M0, %=" },
 	{ Oloadub,  Ki, "movzb%k %M0, %=" },
 	{ Oextsw,   Kl, "movslq %W0, %L=" },
@@ -756,7 +760,7 @@ flags_dead_before(Ins *i, int after)
 	case Ostosi: case Odtosi: case Oexts: case Otruncd: case Osqrt:
 		return after;
 	default:
-		return (isload(i->op) || isstore(i->op) || isext(i->op)) ? after : 0;
+		return (isload(i->op) || isstore(i->op) || isvload(i->op) || isvstore(i->op) || isext(i->op)) ? after : 0;
 	}
 }
 
@@ -1687,8 +1691,8 @@ z_ins_reads(const Fn *fn, const Ins *i)
 	case Oxcmp: case Oxtest:
 	case Oxbsf: case Oxbsr:
 	case Oload: case Oloadsb: case Oloadub: case Oloadsh:
-	case Oloaduh: case Oloadsw: case Oloaduw:
-	case Ostoreb: case Ostoreh: case Ostorew: case Ostorel:
+	case Oloaduh: case Oloadvuh: case Oloadsw: case Oloaduw: case Oloadvuw:
+	case Ostoreb: case Ostoreh: case Ostorevh: case Ostorew: case Ostorevw: case Ostorel:
 	case Ostores: case Ostored:
 	case Oextsb: case Oextub: case Oextsh: case Oextuh:
 	case Oextsw: case Oextuw: case Oexts: case Otruncd:
@@ -1754,8 +1758,8 @@ z_ins_may_write(const Ins *i, uint32_t caller_mask)
 	case Oxcmp: case Oxtest:
 	case Oxbsf: case Oxbsr:
 	case Oload: case Oloadsb: case Oloadub: case Oloadsh:
-	case Oloaduh: case Oloadsw: case Oloaduw:
-	case Ostoreb: case Ostoreh: case Ostorew: case Ostorel:
+	case Oloaduh: case Oloadvuh: case Oloadsw: case Oloaduw: case Oloadvuw:
+	case Ostoreb: case Ostoreh: case Ostorevh: case Ostorew: case Ostorevw: case Ostorel:
 	case Ostores: case Ostored:
 	case Oextsb: case Oextub: case Oextsh: case Oextuh:
 	case Oextsw: case Oextuw: case Oexts: case Otruncd:
@@ -1788,7 +1792,7 @@ z_ins_must_write(const Ins *i)
 			return 0u;
 		return z_gpr_bit(i->to.val);
 	case Oload: case Oloadsb: case Oloadub: case Oloadsh:
-	case Oloaduh: case Oloadsw: case Oloaduw:
+	case Oloaduh: case Oloadvuh: case Oloadsw: case Oloaduw: case Oloadvuw:
 	case Oaddr:
 	case Oextsb: case Oextub: case Oextsh: case Oextuh:
 	case Oextsw: case Oextuw: case Ostosi: case Odtosi: case Ocast:

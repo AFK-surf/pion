@@ -556,21 +556,21 @@ sel(Ins i, Blk *b, Ins *cur, Fn *fn, int *dead_xblk)
 		emiti(i);
 		return;
 	}
-	if (isload(i.op)) {
+	if (isload(i.op) || isvload(i.op)) {
 		emiti(i);
 		iarg = curi->arg;
 		if (!seladdr(&iarg[0], loadsz(&i), b, cur, fn, dead_xblk))
 			fixarg(&iarg[0], argcls(&i, 0), 0, fn);
 		return;
 	}
-	if (isstore(i.op)) {
+	if (isstore(i.op) || isvstore(i.op)) {
 		emiti(i);
 		iarg = curi->arg;
 		/* Selection runs backwards: keep the address next to the store. */
 		if (!seladdr(&iarg[1], storesz(&i), b, cur, fn, dead_xblk))
 			fixarg(&iarg[1], argcls(&i, 1), 0, fn);
-		if (!((i.op == Ostoreb || i.op == Ostoreh
-		    || i.op == Ostorew || i.op == Ostorel)
+		if (!((i.op == Ostoreb || i.op == Ostoreh || i.op == Ostorevh
+		    || i.op == Ostorew || i.op == Ostorevw || i.op == Ostorel)
 		   && arm64_is_zcon(fn, iarg[0])))
 			fixarg(&iarg[0], argcls(&i, 0), 0, fn);
 		return;

@@ -162,8 +162,8 @@ fixarg(Ref *r, int k, Ins *i, Fn *fn)
 			r1 = r0;
 		}
 	}
-	else if (!(isstore(op) && r == &i->arg[1])
-	&& !isload(op) && op != Ocall && rtype(r0) == RCon
+	else if (!((isstore(op) || isvstore(op)) && r == &i->arg[1])
+	&& !isload(op) && !isvload(op) && op != Ocall && rtype(r0) == RCon
 	&& fn->con[r0.val].type == CAddr) {
 		/* turn address operands into
 		 * lea/mov instructions
@@ -642,7 +642,9 @@ sel(Ins i, Blk *b, Ins *ip, AddrNums *tn, Fn *fn)
 	case Ostores:
 	case Ostorel:
 	case Ostorew:
+	case Ostorevw:
 	case Ostoreh:
+	case Ostorevh:
 	case Ostoreb:
 		if (rtype(i.arg[0]) == RCon) {
 			if (i.op == Ostored)
@@ -698,7 +700,7 @@ Emit:
 			goto case_Oext;
 		if (isxsel(i.op))
 			goto case_Oxsel;
-		if (isload(i.op))
+		if (isload(i.op) || isvload(i.op))
 			goto case_Oload;
 		if (iscmp(i.op, &kc, &x)) {
 			switch (x) {

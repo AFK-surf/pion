@@ -1678,6 +1678,7 @@ Types are classified as **Forbidden** (`World`, `Ptr`, `Scope`, `Channel`, `Mute
   An instruction's value also goes through `vg_canon_bin_inst`: `and x, 0xff` / `0xffff` (`l`: `0xffff_ffff`) is the zero extension of the low bits (`bitopt`), and `or` / `xor` / `add` of `shr x, s` and `shl x, W - s` (`0 < s < W`, same class, same `x`) is `ror x, s` (`fuse_rotate`);
   a select is `e + (t - e) * (c != 0)` (`vg_canon_sel`, after folding equal arms and a constant `c`), so the value graph needs no select node, and a source phi whose two arms leave the same `jnz` (directly or through a block whose only predecessor is the branch) is that select (`phi_select`).
   The front end skips functions that use anything outside this subset.
+  The pinned relaxed-atomic word operations `loadvuh`, `loadvuw`, `storevh`, and `storevw` are outside this subset.
 - **Refinement.** Every terminating execution of the source with a result (return value or `hlt`, plus the final world after its loads / stores / calls / allocs) is matched by an execution of the target with the same result.
   Loads and trapping divisions of the source may be dropped (they do not change the world unless they trap, and a trap is undefined behaviour);
   every other effect is kept in order with equal operands.
@@ -6426,6 +6427,8 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
     `with_map(w, m, op)` pins `m`, runs `op(v)`, and unpins `v` before returning so an escaped view cannot use unmapped memory.
     `MapView` provides `length()`, `load_u16(off)`, `load_u32(off)`, `store_u16(off, v)`, `store_u32(off, v)`, `read(off, dst, dst_off, len)` and `write(off, src, src_off, len)` without per-access atomic handle reference counting.
     Its word loads and stores use relaxed atomic ordering, ordered against other threads or processes by `memory_barrier()`, file locks or a `Mutex`.
+    On non-Wasm32 native targets they lower directly to QBE's pinned `loadvuh` / `loadvuw` / `storevh` / `storevw` instructions;
+    matching C11 relaxed atomic semantics, a load whose result is unused may be omitted by instruction selection.
     All handles to a memory are equal: each has its own `unmap`, on any thread and in any order, and the last handle or active `MapView` (`unpin_map`) to end unmaps the memory, so "the call that does the unmapping" is that of whichever ends last.
     A plain copy (`let b = a`) is the same handle, which one `unmap` ends for both.
     Every access counts itself in and out of its handle; the counts of two handles are at least 128 bytes apart, so threads with a handle each do not slow each other down.

@@ -1387,7 +1387,8 @@ pr_init_flags(void)
 			|| INRANGE(op, Oflag, Oflag1)
 			|| INRANGE(op, Oxsel, Oxsel1));
 
-		if (op == Ocall || op == Oswap || op == Oblit0 || op == Oblit1 || op == Osalloc) {
+		if (op == Ocall || op == Oswap || op == Oblit0 || op == Oblit1 || op == Osalloc
+		|| isvload(op) || isvstore(op)) {
 			fx |= PRF_BARRIER;
 			fa |= PRF_BARRIER;
 		}

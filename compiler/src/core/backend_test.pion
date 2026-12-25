@@ -20504,6 +20504,105 @@ test "p474: imported pub Option method must not flip has_pub_opt_res parity" {
 }
 
 ///|
+test "xpkg inline: extern C and private Never helper parity with exports_internals gate" {
+  let make_src = fn(with_gen : Bool) -> String {
+    let base =
+      #|extern "C" fn c_load(p : Int64) -> UInt = "pion_fs_std_map_load_u32_relaxed"
+      #|extern "C" fn c_other() -> Int64 = "tm_dep_c_val"
+      #|fn fail_bounds(len : Int, off : Int) -> Never {
+      #|  panic("oob " + len.to_string() + " " + off.to_string())
+      #|}
+      #|pub struct View { addr : Int64, len : Int }
+      #|pub fn View::get(self : View, off : Int) -> UInt {
+      #|  if off < 0 || off > self.len - 4 || (off & 3) != 0 {
+      #|    fail_bounds(self.len, off)
+      #|  }
+      #|  unsafe { c_load(self.addr + off.to_int64()) }
+      #|}
+      #|pub fn ext_only(p : Int64) -> UInt { unsafe { c_load(p) } }
+      #|pub fn c_wrap() -> Int64 { unsafe { c_other() } + 1L }
+    if with_gen { base + "\npub fn id[T](x : T) -> T { x }\n" } else { base }
+  }
+  let cr_exp = check_source_files_with_imports("xk_exp", ["lib.pion"], [make_src(true)], [], true)
+  assert_true(cr_exp.diagnostics.length() == 0, check_result_to_json(cr_exp.diagnostics))
+  let syms_exp = xpkg_pub_syms_from_pkg(cr_exp.pkg)
+  match cr_exp.tc.methods.get("View::get") {
+    Some(mi) => {
+      let a = xpkg_fn_is_inlinable_tc(cr_exp.tc, mi.decl)
+      let b = xpkg_fn_is_inlinable(syms_exp, mi.decl)
+      assert_true(a && b, "View::get must inline with exports_internals: tc=" + a.to_string() + " syms=" + b.to_string())
+    }
+    None => assert_true(false, "missing View::get (exp)")
+  }
+  match cr_exp.tc.fns.get("c_wrap") {
+    Some(fi) => {
+      let a = xpkg_fn_is_inlinable_tc(cr_exp.tc, fi.decl)
+      let b = xpkg_fn_is_inlinable(syms_exp, fi.decl)
+      assert_true(!a && !b, "arbitrary extern C wrapper must not inline (exp): tc=" + a.to_string() + " syms=" + b.to_string())
+    }
+    None => assert_true(false, "missing c_wrap (exp)")
+  }
+  let cr_no = check_source_files_with_imports("xk_no", ["lib.pion"], [make_src(false)], [], true)
+  assert_true(cr_no.diagnostics.length() == 0, check_result_to_json(cr_no.diagnostics))
+  let syms_no = xpkg_pub_syms_from_pkg(cr_no.pkg)
+  match cr_no.tc.methods.get("View::get") {
+    Some(mi) => {
+      let a = xpkg_fn_is_inlinable_tc(cr_no.tc, mi.decl)
+      let b = xpkg_fn_is_inlinable(syms_no, mi.decl)
+      assert_true(!a && !b, "View::get must not inline without exports_internals: tc=" + a.to_string() + " syms=" + b.to_string())
+    }
+    None => assert_true(false, "missing View::get (no)")
+  }
+  match cr_no.tc.fns.get("ext_only") {
+    Some(fi) => {
+      let a = xpkg_fn_is_inlinable_tc(cr_no.tc, fi.decl)
+      let b = xpkg_fn_is_inlinable(syms_no, fi.decl)
+      assert_true(a && b, "ext_only must inline: tc=" + a.to_string() + " syms=" + b.to_string())
+    }
+    None => assert_true(false, "missing ext_only")
+  }
+  match cr_no.tc.fns.get("c_wrap") {
+    Some(fi) => {
+      let a = xpkg_fn_is_inlinable_tc(cr_no.tc, fi.decl)
+      let b = xpkg_fn_is_inlinable(syms_no, fi.decl)
+      assert_true(!a && !b, "arbitrary extern C wrapper must not inline (no): tc=" + a.to_string() + " syms=" + b.to_string())
+    }
+    None => assert_true(false, "missing c_wrap (no)")
+  }
+}
+
+///|
+test "xpkg inline: priv leaf before priv Never helper keeps tc/syms parity" {
+  let src =
+    #|fn leaf_before_never(x : Int) -> Int {
+    #|  if x < 0 { fail_later(x) }
+    #|  x + 1
+    #|}
+    #|fn fail_later(x : Int) -> Never { panic("neg " + x.to_string()) }
+    #|pub fn opt_caller(x : Int) -> Option[Int] {
+    #|  if x == 0 { None } else { Some(leaf_before_never(x)) }
+    #|}
+    #|pub fn res_caller(x : Int) -> Result[Int, Int] {
+    #|  if x == 0 { Err(0) } else { Ok(leaf_before_never(x)) }
+    #|}
+    #|pub fn id[T](x : T) -> T { x }
+  let cr = check_source_files_with_imports("xk_ord", ["lib.pion"], [src], [], true)
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let syms = xpkg_pub_syms_from_pkg(cr.pkg)
+  assert_true(syms.inline_priv_fns.contains("leaf_before_never"), "leaf_before_never must be recorded in inline_priv_fns")
+  for nm in ["opt_caller", "res_caller"] {
+    match cr.tc.fns.get(nm) {
+      Some(fi) => {
+        let a = xpkg_fn_is_inlinable_tc(cr.tc, fi.decl)
+        let b = xpkg_fn_is_inlinable(syms, fi.decl)
+        assert_true(a && b, nm + " tc/syms mismatch: tc=" + a.to_string() + " syms=" + b.to_string())
+      }
+      None => assert_true(false, "missing " + nm)
+    }
+  }
+}
+
+///|
 test "p479: CClosure pins mut RC field arguments and callee" {
   let src =
     #|pub struct Actor {

@@ -2196,3 +2196,152 @@ assert syms[b'_m16_a'][0] == matched_sects[0] and syms[b'_m16_b'][0] == matched_
 assert syms[b'_m16_a'][1] != syms[b'_m16_b'][1], syms
 print('[PASS] arm64_apple Mach-O 16B custom section name exact + dedup')
 PY
+
+python3 - "$QBE" "$TMP" <<'PY'
+import pathlib, re, subprocess, sys
+qbe, tmp = sys.argv[1], pathlib.Path(sys.argv[2])
+ssa = tmp / 'volatile_relaxed.ssa'
+ssa.write_text("""
+export function w $anti_fwd_w(l %p, w %x) {
+@start
+	storevw %x, %p
+	%r =w loadvuw %p
+	ret %r
+}
+export function w $anti_fwd_h(l %p, w %x) {
+@start
+	storevh %x, %p
+	%r =w loadvuh %p
+	ret %r
+}
+export function w $clobber_esc_w() {
+@start
+	%s =l alloc4 4
+	storew 11, %s
+	%a =w loaduw %s
+	storevw 22, %s
+	%b =w loaduw %s
+	%c =w add %a, %b
+	ret %c
+}
+export function w $clobber_esc_h() {
+@start
+	%s =l alloc4 4
+	storeh 11, %s
+	%a =w loaduh %s
+	storevh 22, %s
+	%b =w loaduh %s
+	%c =w add %a, %b
+	ret %c
+}
+export function w $spin_w(l %p) {
+@start
+@l
+	%v =w loadvuw %p
+	%c =w ceqw %v, 0
+	jnz %c, @l, @d
+@d
+	ret %v
+}
+export function w $spin_h(l %p) {
+@start
+@l
+	%v =w loadvuh %p
+	%c =w ceqw %v, 0
+	jnz %c, @l, @d
+@d
+	ret %v
+}
+export function w $big_frame_vh_vw(w %x) {
+@start
+	%pad =l alloc8 17000
+	%s =l alloc4 4
+	storevh %x, %s
+	%h =w loadvuh %s
+	storevw %h, %s
+	%w =w loadvuw %s
+	call $use(l %pad)
+	ret %w
+}
+""")
+def fn_slice(txt, name, t):
+    m = re.search(rf'^_?{re.escape(name)}:\s*\n(.*?)/\* end function {re.escape(name)} \*/', txt, re.M | re.S)
+    assert m, (t, name, 'missing function slice', txt)
+    return m.group(1)
+
+def must_order(body, store_re, load_re, t, name):
+    ms = re.search(store_re, body, re.M)
+    assert ms, (t, name, 'missing store', store_re, body)
+    ml = re.search(load_re, body[ms.end():], re.M)
+    assert ml, (t, name, 'missing load after store', load_re, body)
+
+def must_spin(body, load_re, br_re, t, name):
+    mb = re.search(br_re, body, re.M)
+    assert mb, (t, name, 'missing back-edge branch', br_re, body)
+    lbl = mb.group(1)
+    mlbl = re.search(rf'^{re.escape(lbl)}:\s*$', body[:mb.start()], re.M)
+    assert mlbl, (t, name, 'missing loop label before branch', lbl, body)
+    loop = body[mlbl.end():mb.start()]
+    assert re.search(load_re, loop, re.M), (t, name, 'load hoisted out of spin loop', loop)
+
+for t in ('amd64_sysv', 'amd64_apple', 'amd64_win', 'arm64', 'arm64_apple', 'arm64_win', 'rv64'):
+    out_s = tmp / f'vol_{t}.s'
+    subprocess.run([qbe, '-K', '-t', t, '-o', str(out_s), str(ssa)], check=True)
+    txt = out_s.read_text()
+    if t.startswith('amd64'):
+        p_reg, w_reg, h_reg = ('%rcx', '%edx', '%dx') if t == 'amd64_win' else ('%rdi', '%esi', '%si')
+        must_order(fn_slice(txt, 'anti_fwd_w', t), rf'\bmovl\s+{w_reg},\s*\({p_reg}\)', rf'\bmovl\s+\({p_reg}\),', t, 'anti_fwd_w')
+        must_order(fn_slice(txt, 'anti_fwd_h', t), rf'\bmovw\s+{h_reg},\s*\({p_reg}\)', rf'\bmovzwl\s+\({p_reg}\),', t, 'anti_fwd_h')
+        for fn, st, ld in [
+            ('clobber_esc_w', r'\$22,\s*\S*\(%rsp\)', r'\bmovl\s+\S*\(%rsp\),'),
+            ('clobber_esc_h', r'\$22,\s*\S*\(%rsp\)', r'\bmovzwl\s+\S*\(%rsp\),'),
+        ]:
+            b = fn_slice(txt, fn, t)
+            must_order(b, st, ld, t, fn)
+            assert not re.search(r'\bmovl\s+\$22,\s*%eax\b', b), (t, fn, 'folded to constant 22', b)
+            assert re.search(r'\baddl\s+\$11,', b), (t, fn, 'missing add 11', b)
+        must_spin(fn_slice(txt, 'spin_w', t), r'\bmovl\s+\(%[a-z0-9]+\),', r'\bjz\s+(\.?L[A-Za-z0-9_]+)\b', t, 'spin_w')
+        must_spin(fn_slice(txt, 'spin_h', t), r'\bmovzwl\s+\(%[a-z0-9]+\),', r'\bjz\s+(\.?L[A-Za-z0-9_]+)\b', t, 'spin_h')
+        bf = fn_slice(txt, 'big_frame_vh_vw', t)
+        assert re.search(r'\bcallq?\s+_?use\b', bf), (t, 'big_frame_vh_vw', 'missing use(pad)', bf)
+        assert 'movw' in bf and 'movzwl' in bf and 'movl' in bf, (t, 'big_frame_vh_vw', bf)
+    elif t.startswith('arm64'):
+        must_order(fn_slice(txt, 'anti_fwd_w', t), r'\bstr\s+w\d+,\s*\[x\d+\]', r'\bldr\s+w\d+,\s*\[x\d+\]', t, 'anti_fwd_w')
+        must_order(fn_slice(txt, 'anti_fwd_h', t), r'\bstrh\s+w\d+,\s*\[x\d+\]', r'\bldrh\s+w\d+,\s*\[x\d+\]', t, 'anti_fwd_h')
+        for fn, st, ld in [
+            ('clobber_esc_w', r'#22\b[\s\S]*?\bstr\s+w\d+,\s*\[x29,', r'\bldr\s+w\d+,\s*\[x29,'),
+            ('clobber_esc_h', r'#22\b[\s\S]*?\bstrh\s+w\d+,\s*\[x29,', r'\bldrh\s+w\d+,\s*\[x29,'),
+        ]:
+            b = fn_slice(txt, fn, t)
+            must_order(b, st, ld, t, fn)
+            assert not re.search(r'\bmov\s+w0,\s*#22\b\s*\n(?:\s*ldp\b.*\n)?\s*ret\b', b), (t, fn, 'folded to constant 22', b)
+            assert re.search(r'\badd\s+w\d+,\s*w\d+,\s*#11\b', b), (t, fn, 'missing add 11', b)
+        must_spin(fn_slice(txt, 'spin_w', t), r'\bldr\s+w\d+,\s*\[x\d+\]', r'\bcbz\s+w\d+,\s*(\.?L[A-Za-z0-9_]+)\b', t, 'spin_w')
+        must_spin(fn_slice(txt, 'spin_h', t), r'\bldrh\s+w\d+,\s*\[x\d+\]', r'\bcbz\s+w\d+,\s*(\.?L[A-Za-z0-9_]+)\b', t, 'spin_h')
+        bf = fn_slice(txt, 'big_frame_vh_vw', t)
+        assert re.search(r'\bbl\s+_?use\b', bf), (t, 'big_frame_vh_vw', 'missing use(pad)', bf)
+        assert re.search(r'\bstrh\s+w', bf) and re.search(r'\bldrh\s+w', bf) and re.search(r'\bstr\s+w', bf) and re.search(r'\bldr\s+w', bf), (t, 'big_frame_vh_vw', bf)
+        big_reg = 'x18' if t == 'arm64' else 'x17'
+        assert re.search(rf'\badd\s+{big_reg},\s*x29,\s*{big_reg}\b', bf), (t, 'big_frame_vh_vw', f'missing large-offset {big_reg} fixarg', bf)
+    else:
+        must_order(fn_slice(txt, 'anti_fwd_w', t), r'\bsw\s+a1,\s*0\(a0\)', r'\blw\s+a0,\s*0\(a0\)', t, 'anti_fwd_w')
+        must_order(fn_slice(txt, 'anti_fwd_h', t), r'\bsh\s+a1,\s*0\(a0\)', r'\blhu\s+a0,\s*0\(a0\)', t, 'anti_fwd_h')
+        for fn, st, ld in [
+            ('clobber_esc_w', r'\bli\s+t\d+,\s*22\b[\s\S]*?\bsw\s+t\d+,\s*-?\d+\(fp\)', r'\blw\s+t\d+,\s*-?\d+\(fp\)'),
+            ('clobber_esc_h', r'\bli\s+t\d+,\s*22\b[\s\S]*?\bsh\s+t\d+,\s*-?\d+\(fp\)', r'\blhu\s+t\d+,\s*-?\d+\(fp\)'),
+        ]:
+            b = fn_slice(txt, fn, t)
+            must_order(b, st, ld, t, fn)
+            assert not re.search(r'\bli\s+a0,\s*22\b', b), (t, fn, 'folded to constant 22', b)
+            assert re.search(r'\baddw\s+a0,\s*t\d+,\s*11\b', b), (t, fn, 'missing add 11', b)
+        must_spin(fn_slice(txt, 'spin_w', t), r'\blw\s+a0,\s*0\([a-z0-9]+\)', r'\bbnez\s+t\d+,\s*(\.?L[A-Za-z0-9_]+)\b', t, 'spin_w')
+        must_spin(fn_slice(txt, 'spin_h', t), r'\blhu\s+a0,\s*0\([a-z0-9]+\)', r'\bbnez\s+t\d+,\s*(\.?L[A-Za-z0-9_]+)\b', t, 'spin_h')
+        bf = fn_slice(txt, 'big_frame_vh_vw', t)
+        assert re.search(r'\bcall\s+use\b', bf), (t, 'big_frame_vh_vw', 'missing use(pad)', bf)
+        assert 'sh ' in bf and 'lhu ' in bf and 'sw ' in bf and 'lw ' in bf, (t, 'big_frame_vh_vw', bf)
+    if t not in ('amd64_apple', 'rv64'):
+        out_o = tmp / f'vol_{t}.o'
+        subprocess.run([qbe, '-K', '-t', t, '--obj', '-o', str(out_o), str(ssa)], check=True)
+        assert out_o.stat().st_size > 0
+print('[PASS] volatile relaxed ops (storevh/storevw/loadvuh/loadvuw): 7 targets asm + 5 targets --obj under -K')
+PY

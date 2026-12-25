@@ -1308,7 +1308,9 @@ emitins(Ins i, EF *e)
 
 	case Ostorel:
 	case Ostorew:
+	case Ostorevw:
 	case Ostoreh:
+	case Ostorevh:
 	case Ostoreb: {
 		RmOp m = ref_to_rm(i.arg[1], 1, e);
 		if (rtype(i.arg[0]) == RCon) {
@@ -1320,9 +1322,11 @@ emitins(Ins i, EF *e)
 				emit_modrm(0, 1, 0, 0xc7, -1, 0, m, 4, (uint64_t)c->bits.i);
 				break;
 			case Ostorew:
+			case Ostorevw:
 				emit_modrm(0, 0, 0, 0xc7, -1, 0, m, 4, (uint64_t)c->bits.i);
 				break;
 			case Ostoreh:
+			case Ostorevh:
 				emit_modrm(0x66, 0, 0, 0xc7, -1, 0, m, 2, (uint64_t)c->bits.i);
 				break;
 			case Ostoreb:
@@ -1335,14 +1339,14 @@ emitins(Ins i, EF *e)
 			if (is_xmm(i.arg[0].val)) {
 				switch (i.op) {
 				case Ostorel: emit_modrm(0x66, 0, 0, 0x0f, 0xd6, r, m, 0, 0); break; /* movq %xmm, m64 */
-				case Ostorew: emit_modrm(0x66, 0, 0, 0x0f, 0x7e, r, m, 0, 0); break; /* movd %xmm, m32 */
+				case Ostorew: case Ostorevw: emit_modrm(0x66, 0, 0, 0x0f, 0x7e, r, m, 0, 0); break; /* movd %xmm, m32 */
 				default: die("elf: invalid xmm store op %s", optab[i.op].name);
 				}
 			} else {
 				switch (i.op) {
 				case Ostorel: emit_modrm(0, 1, 0, 0x89, -1, r, m, 0, 0); break;
-				case Ostorew: emit_modrm(0, 0, 0, 0x89, -1, r, m, 0, 0); break;
-				case Ostoreh: emit_modrm(0x66, 0, 0, 0x89, -1, r, m, 0, 0); break;
+				case Ostorew: case Ostorevw: emit_modrm(0, 0, 0, 0x89, -1, r, m, 0, 0); break;
+				case Ostoreh: case Ostorevh: emit_modrm(0x66, 0, 0, 0x89, -1, r, m, 0, 0); break;
 				case Ostoreb: emit_modrm(0, 0, needs_byte_rex(r), 0x88, -1, r, m, 0, 0); break;
 				}
 			}
@@ -1387,7 +1391,8 @@ emitins(Ins i, EF *e)
 		break;
 	}
 
-	case Oloaduw: {
+	case Oloaduw:
+	case Oloadvuw: {
 		RmOp m = ref_to_rm(i.arg[0], 1, e);
 		assert(isreg(i.to));
 		emit_modrm(0, 0, 0, 0x8b, -1, hw_reg(i.to.val), m, 0, 0);
@@ -1401,7 +1406,8 @@ emitins(Ins i, EF *e)
 		break;
 	}
 
-	case Oloaduh: {
+	case Oloaduh:
+	case Oloadvuh: {
 		RmOp m = ref_to_rm(i.arg[0], 1, e);
 		assert(isreg(i.to));
 		emit_modrm(0, is64, 0, 0x0f, 0xb7, hw_reg(i.to.val), m, 0, 0);
@@ -1999,7 +2005,7 @@ flags_dead_before(Ins *i, int after)
 	case Ostosi: case Odtosi: case Oexts: case Otruncd: case Osqrt:
 		return after;
 	default:
-		return (isload(i->op) || isstore(i->op) || isext(i->op)) ? after : 0;
+		return (isload(i->op) || isstore(i->op) || isvload(i->op) || isvstore(i->op) || isext(i->op)) ? after : 0;
 	}
 }
 

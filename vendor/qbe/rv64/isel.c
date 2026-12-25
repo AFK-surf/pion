@@ -3,9 +3,9 @@
 static int
 memarg(Ref *r, int op, Ins *i)
 {
-	if (isload(op) || op == Ocall)
+	if (isload(op) || isvload(op) || op == Ocall)
 		return r == &i->arg[0];
-	if (isstore(op))
+	if (isstore(op) || isvstore(op))
 		return r == &i->arg[1];
 	return 0;
 }
