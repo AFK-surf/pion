@@ -194,6 +194,18 @@ let hits : Array[Int] = []
 
 let total : AtomicInt = AtomicInt::new(0)
 
+#thread_local
+let tl_buf : Array[Int] = [0]
+
+fn tl_touch() -> Unit {
+  tl_buf.push(1)
+}
+
+fn tl_make_clo() -> () -> Unit {
+  let a = tl_buf
+  fn() { a.push(1) }
+}
+
 fn work() -> Unit {
   hits.push(1)
 }
@@ -209,6 +221,11 @@ fn go(move f : () -> Unit) -> Unit {
 
 fn go_spawn(world : World, move f : () -> Unit) -> Unit {
   scope(world, fn(s : Scope) -> Unit { spawn(s, f) })
+}
+
+/// Capturing a `move f` parameter inside `spawn` without `move`.
+fn go_spawn_wrapped(world : World, move f : () -> Unit) -> Unit {
+  scope(world, fn(s : Scope) -> Unit { spawn(s, fn() { f() }) })
 }
 
 /// The caller owes that `f` may run on another thread, so it may be captured.
@@ -232,14 +249,22 @@ fn allowed(world : World) -> Unit {
   go(fn() { n.store(1) })
   dep::go(fn() { n.store(2) })
   go_spawn(world, fn() { n.store(3) })
+  go_spawn_wrapped(world, fn() { n.store(3) })
   go_wrapped(fn() { n.store(4) })
-  // A closure in a closure passes for what it captures (`spawn` refuses any).
-  // The checker only looks into the local in a function with a `move`.
+  // A Send-only local closure works in both `thread::start` and `spawn`,
+  // directly or captured in another closure, without any `move` in this body.
   let set = fn() { n.store(5) }
-  let own = [1]
-  let taken = move own
-  n.store(taken.length())
+  let _ = thread::start(set)
   let _ = thread::start(fn() { set() })
+  scope(world, fn(s : Scope) -> Unit {
+    spawn(s, set)
+    spawn(s, fn() { set() })
+  })
+  // `#thread_local` accessed inside a thread body (named fn, literal, or local closure).
+  let _ = thread::start(fn() { tl_buf.push(1) })
+  let _ = thread::start(tl_touch)
+  let tl_clo = fn() { tl_buf.push(2) }
+  let _ = thread::start(tl_clo)
 }
 
 fn start_array() -> Unit {
@@ -530,6 +555,20 @@ fn nested_replaced() -> Unit {
   let mut k = fn() { () }
   if a.length() > 0 { k = fn() { a.push(1) } }
   let _ = thread::start(fn() { k() }) // no
+}
+
+fn tl_captured_local() -> Unit {
+  let a = tl_buf
+  let _ = thread::start(fn() { a.push(1) }) // no
+}
+
+fn tl_from_call() -> Unit {
+  let _ = thread::start(tl_make_clo()) // no
+}
+
+fn tl_into_mutex() -> Unit {
+  let m = Mutex::new([0])
+  let _ = thread::start(fn() { m.set(tl_buf) }) // no
 }
 
 pub fn main(world : World) -> Int {

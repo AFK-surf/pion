@@ -41,12 +41,14 @@ fn tys_mention_mutex(ts : Array[Ty]) -> Bool {
 }
 
 ///|
-/// Fills `tc.owner_names` from the declarations of `pkg` and the names of its imports.
+/// Fills `tc.owner_names` and `tc.move_param_names` from the declarations of `pkg` and its imports.
 fn tc_collect_owner_names(tc : TypeChecker, pkg : Package) -> Unit {
   let names = tc.owner_names
+  let move_names = tc.move_param_names
   for key in tc.all_imported_pkgs.keys() {
     if tc.all_imported_pkgs.get(key) is Some(imported) {
       for name in imported.tc.owner_names.keys() { names.set(name, true) }
+      for name in imported.tc.move_param_names.keys() { move_names.set(name, true) }
     }
   }
   let mut declared = false
@@ -55,6 +57,7 @@ fn tc_collect_owner_names(tc : TypeChecker, pkg : Package) -> Unit {
     if names.length() > 0 {
       for reexport in file.uses {
         if names.contains(reexport.sym) { names.set(reexport.export_name, true) }
+        if move_names.contains(reexport.sym) { move_names.set(reexport.export_name, true) }
       }
     }
   }
@@ -79,26 +82,32 @@ fn tc_collect_owner_names(tc : TypeChecker, pkg : Package) -> Unit {
   }
   for table in [tc.fns, tc.methods] {
     for key in table.keys() {
-      if table.get(key) is Some(fi) { owner_names_add_fn(names, fi) }
+      if table.get(key) is Some(fi) { owner_names_add_fn(names, move_names, fi) }
     }
   }
   for key in tc.impls.keys() {
     if tc.impls.get(key) is Some(ii) {
       for name in ii.method_names {
-        if ii.methods.get(name) is Some(fi) { owner_names_add_fn(names, fi) }
+        if ii.methods.get(name) is Some(fi) { owner_names_add_fn(names, move_names, fi) }
       }
     }
   }
   for key in tc.extern_fns.keys() {
-    if tc.extern_fns.get(key) is Some(ei) &&
-      (params_have_move(ei.decl.params) || tys_mention_mutex(ei.param_tys) || ty_mentions_mutex(ei.ret_ty)) {
-      names.set(ei.decl.name, true)
+    if tc.extern_fns.get(key) is Some(ei) {
+      let has_mv = params_have_move(ei.decl.params)
+      if has_mv { move_names.set(ei.decl.name, true) }
+      if has_mv || tys_mention_mutex(ei.param_tys) || ty_mentions_mutex(ei.ret_ty) {
+        names.set(ei.decl.name, true)
+      }
     }
   }
   for key in tc.traits.keys() {
     if tc.traits.get(key) is Some(ti) {
       for m in ti.decl.methods {
-        if params_have_move(m.params) { names.set(m.name, true) }
+        if params_have_move(m.params) {
+          names.set(m.name, true)
+          move_names.set(m.name, true)
+        }
       }
       for m in ti.methods {
         if tys_mention_mutex(m.param_tys) || ty_mentions_mutex(m.ret_ty) { names.set(m.name, true) }
@@ -108,98 +117,116 @@ fn tc_collect_owner_names(tc : TypeChecker, pkg : Package) -> Unit {
 }
 
 ///|
-fn owner_names_add_fn(names : Map[String, Bool], fi : FnInfo) -> Unit {
-  if params_have_move(fi.decl.params) || tys_mention_mutex(fi.param_tys) || ty_mentions_mutex(fi.ret_ty) {
+fn owner_names_add_fn(names : Map[String, Bool], move_names : Map[String, Bool], fi : FnInfo) -> Unit {
+  let has_mv = params_have_move(fi.decl.params)
+  if has_mv { move_names.set(fi.decl.name, true) }
+  if has_mv || tys_mention_mutex(fi.param_tys) || ty_mentions_mutex(fi.ret_ty) {
     names.set(fi.decl.name, true)
   }
 }
 
 ///|
-/// Whether to track ownership in a body with a `move`, a `spawn`, `Mutex::new` or a call
-/// named like a `Mutex` store (`stmts_has_move`).
+/// Whether to track ownership in a body with a `move`, a `spawn`, `Mutex::new`, a call
+/// named like a `Mutex` store (`stmts_has_move`), or a call to a `move`-parameter function.
 fn stmts_track_owner(tc : TypeChecker, body : Array[Stmt], param_tys : Array[Ty], ret : Ty, all : Bool) -> Bool {
-  stmts_has_move(body) &&
-  (all || tys_mention_mutex(param_tys) || ty_mentions_mutex(ret) || stmts_may_own(tc.owner_names, body))
+  (stmts_has_move(body) &&
+  (all || tys_mention_mutex(param_tys) || ty_mentions_mutex(ret) || stmts_may_own(tc.owner_names, body, false))) ||
+  (tc.move_param_names.length() > 0 && stmts_may_own(tc.move_param_names, body, true))
 }
 
 ///|
-fn stmts_may_own(names : Map[String, Bool], ss : Array[Stmt]) -> Bool {
+fn body_track_owner(tc : TypeChecker, has_move_or_spawn : Bool, body : Array[Stmt], param_tys : Array[Ty], ret : Ty, all : Bool) -> Bool {
+  if has_move_or_spawn {
+    stmts_track_owner(tc, body, param_tys, ret, all)
+  } else {
+    tc.move_param_names.length() > 0 && stmts_may_own(tc.move_param_names, body, true)
+  }
+}
+
+///|
+fn stmts_may_own(names : Map[String, Bool], ss : Array[Stmt], calls_only : Bool) -> Bool {
   for s in ss {
-    if stmt_may_own(names, s) { return true }
+    if stmt_may_own(names, s, calls_only) { return true }
   }
   false
 }
 
 ///|
-fn stmt_may_own(names : Map[String, Bool], s : Stmt) -> Bool {
+fn stmt_may_own(names : Map[String, Bool], s : Stmt, calls_only : Bool) -> Bool {
   match s {
     SSkipped(_) => panic(BODY_LEFT_OUT)
-    SLet(_, _, t, e, _) | SLetTuple(_, t, e, _) => type_expr_names_mutex(t) || expr_may_own(names, e)
-    SExpr(e, _) => expr_may_own(names, e)
+    SLet(_, _, t, e, _) | SLetTuple(_, t, e, _) => (!calls_only && type_expr_names_mutex(t)) || expr_may_own(names, e, calls_only)
+    SExpr(e, _) => expr_may_own(names, e, calls_only)
     SAssign(l, r, _) | SCompoundAssign(_, l, r, _) | SDebugAssert(l, r, _) =>
-    expr_may_own(names, l) || expr_may_own(names, r)
-    SGuard(c, ss, _) | SWhile(c, ss, _) => expr_may_own(names, c) || stmts_may_own(names, ss)
-    SBenchLoop(ss, _) => stmts_may_own(names, ss)
+    expr_may_own(names, l, calls_only) || expr_may_own(names, r, calls_only)
+    SGuard(c, ss, _) | SWhile(c, ss, _) => expr_may_own(names, c, calls_only) || stmts_may_own(names, ss, calls_only)
+    SBenchLoop(ss, _) => stmts_may_own(names, ss, calls_only)
     SFor(init, cond, step, ss, _) =>
-    stmt_may_own(names, init) || expr_may_own(names, cond) || stmt_may_own(names, step) || stmts_may_own(names, ss)
+    stmt_may_own(names, init, calls_only) || expr_may_own(names, cond, calls_only) || stmt_may_own(names, step, calls_only) || stmts_may_own(names, ss, calls_only)
     SForRange(_, lo, hi, _, ss, _) =>
-    expr_may_own(names, lo) || expr_may_own(names, hi) || stmts_may_own(names, ss)
-    SForIn(_, _, iter, ss, _) => expr_may_own(names, iter) || stmts_may_own(names, ss)
-    SReturn(Some(e), _) => expr_may_own(names, e)
+    expr_may_own(names, lo, calls_only) || expr_may_own(names, hi, calls_only) || stmts_may_own(names, ss, calls_only)
+    SForIn(_, _, iter, ss, _) => expr_may_own(names, iter, calls_only) || stmts_may_own(names, ss, calls_only)
+    SReturn(Some(e), _) => expr_may_own(names, e, calls_only)
     SReturn(None, _) | SBreak(_) | SContinue(_) => false
   }
 }
 
 ///|
-fn exprs_may_own(names : Map[String, Bool], es : Array[Expr]) -> Bool {
+fn exprs_may_own(names : Map[String, Bool], es : Array[Expr], calls_only : Bool) -> Bool {
   for e in es {
-    if expr_may_own(names, e) { return true }
+    if expr_may_own(names, e, calls_only) { return true }
   }
   false
 }
 
 ///|
-/// Whether `e` moves, spawns, makes a `Mutex` or writes one of `names`.
-fn expr_may_own(names : Map[String, Bool], e : Expr) -> Bool {
+/// Whether `e` moves, spawns, makes a `Mutex` or writes one of `names` (or, when
+/// `calls_only`, calls one of `names`).
+fn expr_may_own(names : Map[String, Bool], e : Expr, calls_only : Bool) -> Bool {
   match e {
     EInt(_, _) | EInt64(_, _) | EUInt(_, _) | EUInt64(_, _) | EDouble(_, _) | EFloat(_, _)
     | EBool(_, _) | EByte(_, _) | EChar(_, _) | EString(_, _) | EUnit(_) => false
-    EMove(_, _) | ESpawn(_, _, _) => true
-    EIdent(name, _) => names.contains(name)
-    EPath(q, name, _) => q == "Mutex" || names.contains(name)
-    EField(x, name, _) => names.contains(name) || expr_may_own(names, x)
-    EDotVariant(name, es, _) => names.contains(name) || exprs_may_own(names, es)
-    EMethodCall(r, name, args, _) => names.contains(name) || expr_may_own(names, r) || exprs_may_own(names, args)
-    ECall(c, args, _) => expr_may_own(names, c) || exprs_may_own(names, args)
-    EUnary(_, x, _) | ETry(x, _) | ENamedArg(_, _, x, _) | EMutArg(x, _) => expr_may_own(names, x)
-    EAs(x, t, _) => type_expr_names_mutex(t) || expr_may_own(names, x)
-    EIs(x, pat, _) => pat_may_own(names, pat) || expr_may_own(names, x)
-    EBinary(_, l, r, _) | EIndex(l, r, _) | EScope(l, r, _) => expr_may_own(names, l) || expr_may_own(names, r)
-    EArrayLit(es, _) | ETuple(es, _) | EInterp(es, _) => exprs_may_own(names, es)
+    EMove(_, _) | ESpawn(_, _, _) => !calls_only
+    EIdent(name, _) => !calls_only && names.contains(name)
+    EPath(q, name, _) => !calls_only && (q == "Mutex" || names.contains(name))
+    EField(x, name, _) => (!calls_only && names.contains(name)) || expr_may_own(names, x, calls_only)
+    EDotVariant(name, es, _) => (!calls_only && names.contains(name)) || exprs_may_own(names, es, calls_only)
+    EMethodCall(r, name, args, _) => names.contains(name) || expr_may_own(names, r, calls_only) || exprs_may_own(names, args, calls_only)
+    ECall(c, args, _) => {
+      let hit = calls_only && (match c { EIdent(name, _) | EPath(_, name, _) => names.contains(name); _ => false })
+      hit || expr_may_own(names, c, calls_only) || exprs_may_own(names, args, calls_only)
+    }
+    EUnary(_, x, _) | ETry(x, _) | ENamedArg(_, _, x, _) | EMutArg(x, _) => expr_may_own(names, x, calls_only)
+    EAs(x, t, _) => (!calls_only && type_expr_names_mutex(t)) || expr_may_own(names, x, calls_only)
+    EIs(x, pat, _) => (!calls_only && pat_may_own(names, pat)) || expr_may_own(names, x, calls_only)
+    EBinary(_, l, r, _) | EIndex(l, r, _) | EScope(l, r, _) => expr_may_own(names, l, calls_only) || expr_may_own(names, r, calls_only)
+    EArrayLit(es, _) | ETuple(es, _) | EInterp(es, _) => exprs_may_own(names, es, calls_only)
     EStructLit(_, spread, fields, _) => {
-      if spread is Some(x) && expr_may_own(names, x) { return true }
+      if spread is Some(x) && expr_may_own(names, x, calls_only) { return true }
       for f in fields {
-        if names.contains(f.name) || expr_may_own(names, f.value) { return true }
+        if (!calls_only && names.contains(f.name)) || expr_may_own(names, f.value, calls_only) { return true }
       }
       false
     }
-    EBlock(ss, _) => stmts_may_own(names, ss)
+    EBlock(ss, _) => stmts_may_own(names, ss, calls_only)
     EIf(c, yes, no, _) =>
-    expr_may_own(names, c) || stmts_may_own(names, yes) || (no is Some(x) && expr_may_own(names, x))
+    expr_may_own(names, c, calls_only) || stmts_may_own(names, yes, calls_only) || (no is Some(x) && expr_may_own(names, x, calls_only))
     EMatch(x, arms, _) => {
-      if expr_may_own(names, x) { return true }
+      if expr_may_own(names, x, calls_only) { return true }
       for arm in arms {
-        if pat_may_own(names, arm.pat) || expr_may_own(names, arm.body) ||
-        (arm.guard_expr is Some(g) && expr_may_own(names, g)) { return true }
+        if (!calls_only && pat_may_own(names, arm.pat)) || expr_may_own(names, arm.body, calls_only) ||
+        (arm.guard_expr is Some(g) && expr_may_own(names, g, calls_only)) { return true }
       }
       false
     }
     EClosure(params, ret, ss, _) => {
-      if params_has_move(params) || type_expr_names_mutex(ret) { return true }
-      for p in params {
-        if type_expr_names_mutex(p.ty) { return true }
+      if !calls_only {
+        if params_has_move(params) || type_expr_names_mutex(ret) { return true }
+        for p in params {
+          if type_expr_names_mutex(p.ty) { return true }
+        }
       }
-      stmts_may_own(names, ss)
+      stmts_may_own(names, ss, calls_only)
     }
   }
 }

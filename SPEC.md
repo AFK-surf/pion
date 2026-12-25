@@ -720,8 +720,8 @@ bench "bench name" {
   `mut` fields, `Array`/`Map` contents etc. are mutated in place, the binding itself is not assignable.
   Exactly one attribute on a top-level `let` (`#![thread_local]`, `#thread_local(...)`, a duplicate, end of file, any other declaration or a method are `E_PARSE`;
   it does not combine with any other declaration attribute such as `#verify`, `#verify_opaque`, `#no_io` / `#render_thread`, `#any_thread`, `#derive`, `#into` or `#wasm_import`, while a file-level `#![no_io]` still applies to it). A pure Wasm32 initializer that reads one is never dropped as dead code.
-  - **Types and threads**: any type is allowed, including `!Send` values and `Strong[T]` / `Weak[T]` (§3.3: they never cross a thread). A `spawn` body may read the binding — it touches only the worker's own copy, so it is not a mutable shared global (`E_NOT_SEND`) — unless the initializer itself reads or calls into shared mutable top-level state, which is reported as for any other mutable global;
-    A `!Send` value derived from the binding on the current thread cannot be transferred to a worker or into a `Channel` or `Mutex`, even through a call returning the value.
+  - **Types and threads**: any type is allowed, including `!Send` values and `Strong[T]` / `Weak[T]` (§3.3: they never cross a thread). A `spawn` body or a function passed to a `move` function parameter with a `Send` return type (named function, closure literal, or immutable local bound to one) may read the binding — it touches only the running thread's own copy, so it is not a mutable shared global (`E_NOT_SEND`) — unless the initializer itself reads or calls into shared mutable top-level state, which is reported as for any other mutable global;
+    A `!Send` value derived from the binding on the current thread cannot be transferred to a worker, to a `move` parameter (including a generic `move x : T` or a `move` function parameter returning `!Send`), or into a `Channel` or `Mutex`, even through a call returning the value (including a closure returned by a call).
     The frontend follows dependencies on mutable thread-local bindings to conservatively identify results that could retain an alias.
     A worker's thread-local objects keep owner-thread (non-atomic) reference counting.
   - **Restrictions**: reading the binding in a `#verify` function is `E_VERIFY_UNSUPPORTED` (and `pionc extract-lean` rejects one reached through a constant with `E_EXTRACT_UNSUPPORTED`);
@@ -1589,7 +1589,8 @@ this ABI is part of `PION_COMPILER_ABI_REV` `pionc-v0.17`.
 - **Body**: `p` is a uniquely owned immutable local, so `move p` is accepted once where an owned value is required (`Mutex::new`, `m.set`, `ch.send`, a `spawn` capture, another `move` parameter);
   any alias made before that takes the ownership away as for a local.
   It is not owned when a later parameter's default mentions it, or when its type can hide a `Ptr`, a function value or a `dyn Trait`.
-- A `move f : (A) -> R` parameter may be run on several threads: the caller passes a named function or a closure whose captures are all `Send`.
+- A `move f : (A) -> R` parameter may be run on several threads: the caller passes a named function or a closure (literal or immutable local bound to one) whose captures are all `Send` (including `move` function parameters and other `Send`-only closures);
+  the body may capture `f` inside `spawn` or pass it to another `move` function parameter without `move`.
 - **Generics**: in `fn wrap[T](move v : T) -> Mutex[T] { Mutex::new(move v) }` the caller proves the same for the instantiated `T`, including that it is no alias of thread-local or mutable top-level state reached through a trait method of `T`.
 - A function with `move` parameters cannot be used as a first-class value (`E_TYPE_MISMATCH`), and a trait with `move` parameters is not object-safe for `dyn`, since a function type does not carry the callers' obligation;
   an `impl` method's `move` markers must match its trait's, and `Eq::equal`, which `==` calls, takes none (`E_TRAIT_METHOD_SIGNATURE`).

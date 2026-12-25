@@ -244,3 +244,66 @@ test "owner names: an untracked body vouches for no parameter" {
   env.track_unique = true
   assert_true(!mutex_param_escaped(env, "v"), "tracked: no capture was noted")
 }
+
+///|
+test "owner names: calling a move-param fn tracks closure Send proof without move/spawn in caller" {
+  // Exact P2 minimal repro: caller file has neither `move` nor `spawn` nor `Mutex`.
+  let runner = alias_gate_test_compare("runner",
+    "pub fn run(world : World, move f : () -> Unit) -> Unit { scope(world, fn(s) { spawn(s, f) }) }\n" +
+    "pub fn run_wrapped(world : World, move f : () -> Unit) -> Unit { scope(world, fn(s) { spawn(s, fn() { f() }) }) }\n")
+  assert_true(runner.diagnostics.length() == 0, check_result_to_json(runner.diagnostics))
+  let imports = [ImportedPkg::{ name: "runner", tc: runner.tc }]
+  // Caller has NO `move`, NO `spawn`, NO `.set`.
+  let ok = alias_gate_test_compare("caller",
+    "import \"runner\"\n" +
+    "fn ok(world : World) -> Unit {\n" +
+    "  let n = AtomicInt::new(0)\n" +
+    "  let f = fn() { let _ = n.fetch_add(1) }\n" +
+    "  runner::run(world, f)\n" +
+    "  runner::run(world, fn() { f() })\n" +
+    "  runner::run_wrapped(world, f)\n" +
+    "}\n" +
+    "fn plain() -> Int { let x = 1; x + 2 }\n",
+    imports~)
+  assert_true(ok.diagnostics.length() == 0, check_result_to_json(ok.diagnostics))
+  assert_true(mn_tracked(ok, "ok"), "caller of move-param fn must be tracked")
+  assert_true(!mn_tracked(ok, "plain"), "plain fn not calling move-param fn must not be tracked")
+  // Same-file `spawn` capturing Send-only local closure and `move f` param without `move`.
+  let sp_ok = alias_gate_test_compare("sp",
+    "fn go(world : World, move f : () -> Unit) -> Unit {\n" +
+    "  let n = AtomicInt::new(0)\n" +
+    "  let g = fn() { let _ = n.fetch_add(1) }\n" +
+    "  scope(world, fn(s) { spawn(s, fn() { f(); g() }) })\n" +
+    "}\n")
+  assert_true(sp_ok.diagnostics.length() == 0, check_result_to_json(sp_ok.diagnostics))
+  // `check_move_arg` diagnostics name the specific offending variable and suggest a fix.
+  let bad_cap = alias_gate_test_compare("bad1",
+    "import \"runner\"\nfn f(world : World) -> Unit { let xs = [1]; runner::run(world, fn() { xs.push(2) }) }\n",
+    imports~)
+  let j1 = check_result_to_json(bad_cap.diagnostics)
+  assert_true(j1.contains("E_NOT_SEND") && j1.contains("`xs`") && j1.contains("Mutex::new"), j1)
+  let bad_mut = alias_gate_test_compare("bad2",
+    "import \"runner\"\nfn f(world : World) -> Unit { let mut cnt = 0; runner::run(world, fn() { cnt = cnt + 1 }); ignore(cnt) }\n",
+    imports~)
+  let j2 = check_result_to_json(bad_mut.diagnostics)
+  assert_true(j2.contains("E_NOT_SEND") && j2.contains("`cnt`") && j2.contains("AtomicInt::new"), j2)
+  let bad_var = alias_gate_test_compare("bad3",
+    "import \"runner\"\nfn f(world : World) -> Unit { let xs = [1]; let cb = fn() { xs.push(2) }; runner::run(world, cb) }\n",
+    imports~)
+  let j3 = check_result_to_json(bad_var.diagnostics)
+  assert_true(j3.contains("E_NOT_SEND") && j3.contains("`cb`"), j3)
+  // P2-5: Scope-only capture emits only E_SCOPE_ESCAPE, no stray E_NOT_SEND.
+  let bad_scope = alias_gate_test_compare("bad4",
+    "import \"runner\"\nfn f(world : World) -> Unit { scope(world, fn(s : Scope) -> Unit { runner::run(world, fn() { ignore(s) }) }) }\n",
+    imports~)
+  let j4 = check_result_to_json(bad_scope.diagnostics)
+  assert_true(j4.contains("E_SCOPE_ESCAPE") && !j4.contains("E_NOT_SEND"), j4)
+  // P1-4: Cross-package static method `dep::Worker::work` accepted even when Strong/Weak is present.
+  let xdep = alias_gate_test_compare("xdep",
+    "pub struct Worker {}\npub fn Worker::work() -> Unit { () }\npub fn hold(_ : Strong[Int]) -> Unit { () }\n")
+  assert_true(xdep.diagnostics.length() == 0, check_result_to_json(xdep.diagnostics))
+  let xcall = alias_gate_test_compare("xcall",
+    "import \"runner\"\nimport \"xdep\"\nfn ok(w : World) -> Unit { runner::run(w, xdep::Worker::work); scope(w, fn(s) { spawn(s, xdep::Worker::work) }) }\n",
+    imports=[ImportedPkg::{ name: "runner", tc: runner.tc }, ImportedPkg::{ name: "xdep", tc: xdep.tc }])
+  assert_true(xcall.diagnostics.length() == 0, check_result_to_json(xcall.diagnostics))
+}
