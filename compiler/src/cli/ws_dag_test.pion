@@ -369,6 +369,128 @@ test "workspace slices report the lowest failing stripe" (w : World) {
 }
 
 ///|
+/// Three waves of three units and a last one, made by `n` processes. In wave `at`
+/// one of the others does `how` with the first unit it gets: `exit0`, `exit7` or `err`.
+/// With `kill` it is killed after that wave, before the next has units, and with
+/// `blind` none ever learns anything. Each process holds its first unit of a wave
+/// until all have one, so all of them always work. The result, the process ids of
+/// the others in each wave they came to, and the waves joined.
+fn ws_slice_waves(w : World, n : Int, how : String, at : Int) -> (String, Array[Array[Int]], Array[Int]) {
+  let d = match drv_mktemp_dir_near(w, drv_temp_dir(w) + "/slice-waves") {
+    Ok(p) => p
+    Err(e) => panic(e)
+  }
+  let me = unsafe { c_cli_getpid() }
+  let tell = unsafe { c_cli_pipe(0) }
+  let back = unsafe { c_cli_pipe(0) }
+  let known : Array[Int] = []
+  let seen : Array[Array[Int]] = []
+  let joined : Array[Int] = []
+  let here : Array[Int] = []
+  let has = fn(si : Int) -> Bool { fs_read(w, drv_ws_requests_path(d + "/", si)) is Ok(_) }
+  let zeros = "000000000000000000000000000000000000000000000000000000000000000"
+  let write_requests = fn(si : Int) -> Bool { drv_write_text_atomic(w, drv_ws_requests_path(d + "/", si), "0") }
+  let res = drv_ws_run_slices(
+    w, [[1, 1, 1], [1, 1, 1], [1, 1, 1]], n, d, d, d + "/", unsafe { c_cli_getppid() }, -1L, -1L, -1, 0, "", [],
+    fn(lo, hi, keep) {
+      joined.push(lo)
+      if how == "nojoin" && lo == 3 * at { return false }
+      if how == "kill" && lo == 3 * at { assert_eq(drv_exec_env(["kill", "-9", seen[at][0].to_string()], "", 2).0, 0) }
+      // Units of a wave whose maker died left no requests.
+      for si in lo..<hi { if has(si) { known.push(si) } }
+      keep == (lo < 6)
+    },
+    fn(lo, hi) {
+      if how == "blind" {
+        let _ = unsafe { c_cli_pipe_put(tell & 4294967295L, 0) }
+        return false
+      }
+      for si in lo..<hi { if !has(si) { return false }; known.push(si) }
+      true
+    },
+    fn(_) { None }, fn(_, _, _) { () },
+    fn(si, _) {
+      let wave = si / 3
+      let pid = unsafe { c_cli_getpid() }
+      if si < 9 && here.length() <= wave && !(how == "kill" && wave > at) {
+        here.push(si)
+        if pid != me {
+          let _ = unsafe { c_cli_pipe_put(tell & 4294967295L, pid.to_int()) }
+          let chosen = (unsafe { c_cli_pipe_get(back >> 32) }) == 1
+          if chosen && wave == at && how == "exit0" { unsafe { c_cli_exit_worker(0) } }
+          if chosen && wave == at && how == "exit7" { unsafe { c_cli_exit_worker(7) } }
+          if chosen && wave == at && how == "err" { return Err("ERR\nunit " + wave.to_string()) }
+        } else {
+          let others : Array[Int] = []
+          for _ in 1..<n { others.push(unsafe { c_cli_pipe_get(tell >> 32) }) }
+          for i in 1..<n { let _ = unsafe { c_cli_pipe_put(back & 4294967295L, i) } }
+          others.sort()
+          seen.push(others)
+        }
+      }
+      // Whoever makes a unit knows of every unit of the waves before.
+      if known.length() < 3 * wave { return Err("ERR\nunit " + si.to_string() + " knows " + known.length().to_string()) }
+      if si < 9 && !write_requests(si) { return Err("ERR\nwrite") }
+      Ok((DrvUnitChunks::{ ..drv_ws_empty_chunks(), keys: [zeros + si.to_string()] }, false))
+    },
+  )
+  unsafe { c_cli_unwatch_parent() }
+  for fds in [tell, back] {
+    unsafe { c_cli_fd_close(fds & 4294967295L) }
+    unsafe { c_cli_fd_close(fds >> 32) }
+  }
+  let left : Array[Int] = []
+  for si in 0..<9 { if has(si) { left.push(si) } }
+  drv_rm_rf(w, d)
+  let units = fn(st : DrvUnitChunks) -> String { st.keys.join("").replace(zeros, "") }
+  (match res { Ok((st, _)) => units(st); Err(e) => e } + (if left.length() > 0 { " left files" } else { "" }), seen, joined)
+}
+
+///|
+/// The numbers the next twelve pipes get: other ones when some were left open.
+fn ws_free_fds() -> Array[Int64] {
+  let pipes : Array[Int64] = []
+  for _ in 0..<12 { pipes.push(unsafe { c_cli_pipe(0) }) }
+  for p in pipes {
+    unsafe { c_cli_fd_close(p >> 32) }
+    unsafe { c_cli_fd_close(p & 4294967295L) }
+  }
+  pipes
+}
+
+///|
+test "workspace slices: a process makes units of every wave, and its death ends the build" (w : World) {
+  if (unsafe { c_cli_is_windows() }) != 0 { return }
+  let fds = ws_free_fds()
+  // With three, one of the others lives on and has to end by itself.
+  for n in 2..<4 {
+    let gone = fn(pids : Array[Array[Int]]) -> Unit {
+      for pid in pids[0] { assert_eq(unsafe { c_cli_wait_worker(pid.to_int64()) }, -1) }
+    }
+    let (res, pids, joined) = ws_slice_waves(w, n, "", 0)
+    assert_eq(res, "0123456789")
+    assert_eq(joined, [0, 3, 6])
+    assert_eq(pids[0].length(), n - 1)
+    assert_eq(pids, [pids[0], pids[0], pids[0]])
+    gone(pids)
+    for at in 0..<3 {
+      for how in ["exit0", "exit7", "err", "nojoin", "kill"] {
+        // After the last wave the others have nothing left to do.
+        if how == "kill" && at == 2 { continue }
+        let (res, pids, joined) = ws_slice_waves(w, n, how, at)
+        assert_eq(how + " " + res, how + " ERR\n" + (if how == "err" { "unit " + at.to_string() } else if how == "nojoin" { "missing instance requests" } else { "slice worker failed" }))
+        // No wave after the one that shows it began, and no process is left.
+        assert_eq(joined, [[0], [0, 3], [0, 3, 6]][if how == "kill" { at + 1 } else { at }])
+        assert_eq(pids.length(), at + 1)
+        gone(pids)
+      }
+    }
+    assert_eq(ws_slice_waves(w, n, "blind", 0).0, "ERR\nslice worker failed")
+  }
+  assert_eq(ws_free_fds(), fds)
+}
+
+///|
 fn ws_post_p3_compare(w : World, extra : String, codes : Array[String]) -> Unit {
   if (unsafe { c_cli_is_windows() }) != 0 || (unsafe { c_cli_cpu_count() }) < 2 { return }
   let (d, pionc) = ws_three_packages(w)
