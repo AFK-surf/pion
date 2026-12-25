@@ -72,9 +72,10 @@ HOTSPOT_LIMITS = {
     "core/borrow*.pion": 4750,
     "core/call_unique.pion": 2400,
     "core/fn_facts*.pion": 820,
+    "core/mg_edges.pion": 230,
     "core/owner_names.pion": 280,
     "core/pkg_asks.pion": 540,
-    "core/pkg_check.pion": 370,
+    "core/pkg_check.pion": 220,
     "core/pkg_groups.pion": 660,
     "core/pkg_keys.pion": 260,
     "core/pkg_slices.pion": 340,
@@ -734,9 +735,9 @@ BODY_FIELD = {fn for group in ("own", "generic", "door", "lean") for fn in BODY_
     "lg_fn_binds_strong", "mg_find_mut_globals",
     "tc_check_mut_globals_concurrency", "mg_check_boundary_decls", "verify_check_fn", "check_package_with_imports_mapped_plan_qt",
     "tc_check_pass3_and_finish", "qualify_fn_info"}
-# Makes, shares and saves of the cache, and an emitted function taking its own entry.
+# Makes, shares, saves and cuts of the cache, and an emitted function taking its own entry.
 BODY_CACHE_USES = {"lg_new": 1, "llbc_input_new": 1, "emit_pkg_cache_new": 1, "check_package_with_imports_mapped_plan_qt": 1,
-                   "pir_lower_fn_cached": 3, "pir_try_emit_fn_decl": 2, "pir_lg_new": 1, "qbe_pkg_unit_begin": 2,
+                   "pir_lower_fn_cached": 3, "pir_try_emit_fn_decl": 2, "pir_lg_new": 1, "qbe_pkg_unit_begin": 2, "pkg_judge_let_go": 1,
                    "sig_resolve_xpkg_feff_with_priv": 2, "sig_stub_save_pir": 4}
 
 

@@ -280,6 +280,36 @@ test "package check: the edges read back are the ones the bodies have" {
   sig_sort_strs_fast(ks)
   pc_eq(ks.join(" "), "c dyn_m eq_e eq_s ext f i it lk_tpc lk_tpf m mv_tpc mv_tpf sp_tpc sp_tpf tpc tpf tpi_ty")
   assert_true(nodes > 30, nodes.to_string())
+  // Every form of `mg_edge_text` is there, and a number.
+  let mut all = ""
+  for r in w.rows { all = all + mg_edges_row(r) }
+  for form in ["\tb:up::Item", "\tx:up:", "\tz:up:c:", "\tz:up:m:", "\t0"] { assert_true(all.contains(form), form + all) }
+}
+
+///|
+test "package check: an edge is told apart from a run that starts with it" {
+  let tc = pc_whole(pc_web(), [pc_up()]).cr.tc
+  let up = ["m:up::T::x", "i:up::T::x", "ext:up:m:T::x", "ext:up:i:T::x"]
+  let nodes = [
+    up, ["m:up::T::x", "i:up::T::x"], ["m:up::T::x", "f:g"], ["i:up::T::x"], ["ext:up:m:T::x"], ["ext:up:m:T::x", "ext:up:i:T::x"], ["ext:up:m:T::x", "f:g"],
+    ["m:up::T::x", "i:up::T::x", "ext:up:m:T::y", "ext:up:i:T::x"], ["m:up::T::x", "i:up::T::y"], up, ["f:g", "f:h", "f:g"],
+    ["ext:up:c:N", "ext:up:f:N"], ["ext:up:c:N", "ext:up:i:N"], ["ext:up:c:N"], ["lk_tpc:T|A::b", "lk_tpf:T|f:g#0"],
+  ]
+  let rows = mg_rows_new()
+  let file = mg_file_edges_new(tc, 0, false, [], Some(rows))
+  for i, edges in nodes {
+    let _ = mg_node_edges(tc, file, "f:n" + i.to_string(), fn(es : Array[String]) -> Unit { es.extend(edges) })
+  }
+  let row = match file { Some(f) => f.out.to_string(); None => "" }
+  let kept = mg_file_edges_new(tc, 0, true, [[row]], Some(rows))
+  for i, edges in nodes {
+    let back = mg_node_edges(tc, kept, "f:n" + i.to_string(), fn(_ : Array[String]) -> Unit { panic("collected") })
+    pc_eq(pc_edge_text(tc, back).join(" "), pc_edge_text(tc, edges).join(" "))
+  }
+  pc_eq(tc.fn_facts.missing.to_string(), "false")
+  // A number the row has no text for.
+  let _ = mg_file_edges_new(tc, 0, true, [["#edges\rf:n\tf:g\t1"]], Some(rows))
+  pc_eq(tc.fn_facts.missing.to_string(), "true")
 }
 
 ///|
@@ -348,20 +378,25 @@ test "package check: one edited body is judged as by a check of every file" {
 }
 
 ///|
-/// `rows` without the kept edges `gone` names by their start.
-fn pc_forget(rows : Array[Array[String]], gone : Array[String]) -> Array[Array[String]] {
+/// `rows` without the kept edges `gone` names by their start, the others in full.
+fn pc_forget(tc : TypeChecker, rows : Array[Array[String]], gone : Array[String]) -> Array[Array[String]] {
   let out : Array[Array[String]] = []
   for file in rows {
     let mine : Array[String] = []
     for l in file {
       if !starts_with_str(l, "#edge") { mine.push(l); continue }
       let nodes : Array[String] = []
+      let texts : Array[String] = []
       for node in l.split("\r") {
         let keep : Array[String] = []
         for i, part in node.split("\t") {
-          let mut lost = false
-          if i > 0 { for g in gone { if starts_with_str(part, g) { lost = true } } }
-          if !lost { keep.push(part) }
+          if i == 0 || node.starts_with("lock:") { keep.push(part); continue }
+          let text = match part.to_int() { Some(n) => texts[n]; None => { texts.push(part); part } }
+          for e in if text.starts_with("tpi_ty:") { [text] } else { mg_edge_read(tc, text) } {
+            let mut lost = false
+            for g in gone { if starts_with_str(e, g) { lost = true } }
+            if !lost { keep.push(e) }
+          }
         }
         nodes.push(keep.join("\t"))
       }
@@ -393,8 +428,8 @@ test "package check: no kind of kept edge can be left out" {
       for e in l.split("\t") { assert_true(!starts_with_str(e, "sp_") && !starts_with_str(e, "mv_") && !starts_with_str(e, "lk_"), l) }
     }
   }
-  for kind in ["c:", "dyn_m:", "eq_e:", "eq_s:", "ext:", "f:", "m: i: b: it:", "tpc:", "tpf:", "tpi_ty:"] {
-    let kept = pc_forget(was.rows, kind.split(" "))
+  for kind in ["c:", "dyn_m:", "eq_e:", "eq_s:", "ext:", "f:", "m: i: it:", "tpc:", "tpf:", "tpi_ty:"] {
+    let kept = pc_forget(was.cr.tc, was.rows, kind.split(" "))
     let mut seen = false
     for w in wants {
       let (after, want) = w
@@ -825,14 +860,14 @@ test "package check: the order of initialization is kept while the functions it 
 /// How the mutable-global check ends for an edit when the stub of `before` is there: "kept"
 /// when it takes that stub's word, "followed" when it follows every call, "all" when the
 /// build checks every file. A panic if exports or rows are not those of a check of every file.
-fn pc_globals(before : Array[String], after : Array[String]) -> String {
+fn pc_globals(before : Array[String], after : Array[String], no_stub~ : Bool = false) -> String {
   let ups = [pc_up()]
   let was = pc_whole(before, ups)
   pc_eq(was.json, PC_CLEAN)
   let want = pc_whole(after, ups)
   let changed : Array[Bool] = []
   for i in 0..after.length() { changed.push(before[i] != after[i]) }
-  let stub = emit_pion_stub_ex_tc(was.cr.pkg, was.cr.tc, "", "")
+  let stub = if no_stub { "" } else { emit_pion_stub_ex_tc(was.cr.pkg, was.cr.tc, "", "") }
   let (cr, rows) = pkg_check_again("pc", pc_near(after, changed, was.rows), ups, ["up"], ["up"], changed, was.rows, stub=Some(stub))
   let now = match rows { Some(r) => r; None => return "all" }
   pc_eq(want.json, PC_CLEAN)
@@ -868,10 +903,15 @@ test "package check: what globals the package reaches is kept only while the cha
   let pick =
   #|pub fn pick(xs : Array[Array[Int]]) -> Array[Int] { xs[0] }
   #|pub fn beside() -> Int { 1 }
-  for src in [ends, guards, pick] { more.push(src + "\n") }
+  let raw =
+  #|pub trait Raw { unsafe fn raw(self) -> Int }
+  #|impl Raw for Quiet { unsafe fn raw(self : Quiet) -> Int { self.n } }
+  #|pub fn by_raw() -> Int { 1 }
+  for src in [ends, guards, pick, raw] { more.push(src + "\n") }
   let tried = [
     (web, "{ LOG.push(x); x }", "{ LOG.push(2); x }", "kept", "kept"),
     (more, "beside() -> Int { 1 }", "beside() -> Int { 2 }", "kept", "kept"),
+    (more, "by_raw() -> Int { 1 }", "by_raw() -> Int { 2 }", "followed", "followed"),
     (more, "Array[Int] { xs[0] }", "Array[Int] { [xs[0][0]] }", "followed", "followed"),
     (web, "made() -> Array[Int] { [1, 2] }", "made() -> Array[Int] { unsafe { [1, 2] } }", "followed", "kept"),
     (web, "go(x : T) -> Int { x.run() }", "go(x : T) -> Int { x.run() + 1 }", "kept", "kept"),
@@ -887,6 +927,7 @@ test "package check: what globals the package reaches is kept only while the cha
     (web, "{ f(2) }", "{ f(3) }", "followed", "followed"),
     (tested, "stash(xs : Array[Int]) -> Unit { xs.push(1) }", "stash(xs : Array[Int]) -> Unit { xs.push(2) }", "followed", "followed"),
   ]
+  pc_eq(pc_globals(web, pc_with(web, "{ LOG.push(x); x }", "{ LOG.push(2); x }"), no_stub=true), "followed")
   for t in tried {
     let (from_web, from, to, there, back) = t
     let after = pc_with(from_web, from, to)

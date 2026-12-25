@@ -232,7 +232,8 @@ def same_record(name, warm, cold):
         known.append(dict(fact for row in lines if is_fact(row) for fact in facts(row)))
         rows.append([row for row in lines if row[:1] == b"H"])
         said.append({row.split(b"|")[0]: (marks(row), row) for row in lines if is_fact(row)})
-        if [int(row[1:]) for row in lines if row[:1] == b"N"] != [sum(row[:1] in COUNTED for row in lines if row)]:
+        n = sum(row[:1] in COUNTED for row in lines if row)
+        if [int(row[1:]) for row in lines if row[:1] == b"N"] != ([n] if n else []):
             return False
         rest.append([row for row in lines if row[:1] not in (b"H", b"N") and not is_fact(row)])
     if any(of in said[0] and said[0][of][0] == mine[0] and said[0][of] != mine for of, mine in said[1].items()):
