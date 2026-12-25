@@ -1,0 +1,91 @@
+///|
+/// Taking what the mutable-global check found from an earlier build when some bodies
+/// changed. It follows from the declarations, which are those of before, from what
+/// each body reaches (`mg_file_edges_new`) and from which globals each file writes. Where
+/// the changed files say of these what they said then, all of it stands, and a check
+/// that had nothing to report has nothing to report now.
+
+///|
+/// The rows a mutable-global check leaves, and what it may go on from.
+pub struct MgRows {
+  /// By checked file: the rows of `mg_file_edges_new`.
+  by_file : Map[Int, Array[String]]
+  /// The package's stub of the earlier build, and the files changed since.
+  old : Option[(String, Array[Bool])]
+}
+
+///|
+pub fn mg_rows_new(old~ : Option[(String, Array[Bool])] = None) -> MgRows { MgRows::{ by_file: Map([]), old } }
+
+///|
+fn mg_row_is_boundary(l : String) -> Bool { l == "#mg B" || l == "#mg BD" }
+
+///|
+/// Whether the check may go on from the earlier one, as far as that is known before
+/// the bodies are followed. Not when a changed file has, or had, code that another
+/// thread runs or a lock guards, nor when it has unsafe code or a test.
+fn mg_may_keep(pkg : Package, tc : TypeChecker, check_file : Array[Bool], cached : Array[Array[String]], rows : Option[MgRows]) -> Bool {
+  let (_, changed) = match rows { Some(r) if r.old is Some(old) => old; _ => return false }
+  let n = pkg.files.length()
+  if check_file.length() != n || cached.length() != n || changed.length() != n || n < 2 { return false }
+  let crossing = Array::make(n, false)
+  for key in tc.mg_boundary_decls.keys() { crossing[mg_decl_file(key)] = true }
+  for fi, f in pkg.files {
+    if !changed[fi] { continue }
+    if crossing[fi] || !check_file[fi] || f.unsafe_blocks.length() > 0 { return false }
+    let hits : Array[String] = []
+    for l in cached[fi] {
+      if mg_row_is_boundary(l) { return false }
+      if starts_with_str(l, MUT_GLOBAL_MARK) { hits.push(slice_str(l, MUT_GLOBAL_MARK.length(), l.length())) }
+    }
+    if hits != tc.mg_unit_hits.get(fi).unwrap_or([]) { return false }
+    for d in f.decls {
+      match d {
+        DFn(fd) if fd.is_unsafe => return false
+        DExternFn(ed) if ed.any_thread || ed.is_unsafe => return false
+        DTest(_) => return false
+        _ => ()
+      }
+    }
+  }
+  true
+}
+
+///|
+/// Whether every checked file reaches what it did. `tc` then has the results of the
+/// earlier build.
+fn mg_keep(pkg : Package, tc : TypeChecker, check_file : Array[Bool], cached : Array[Array[String]], rows : Option[MgRows]) -> Bool {
+  let (by_file, stub) = match rows { Some(r) if r.old is Some(old) => (r.by_file, old.0); _ => return false }
+  for fi in 0..<pkg.files.length() {
+    if !check_file[fi] { continue }
+    let was = mg_edges_row(cached[fi])
+    if was == "" || by_file.get(fi).unwrap_or([]) != [was] { return false }
+  }
+  let marks = parse_mut_global_marks(mut_global_marks_at(".pionstub", stub))
+  for key in marks.keys() { tc.mut_global_exports.set(key, marks.get(key).unwrap_or("")) }
+  // Some boundaries are only found by following the calls.
+  for fi in 0..<pkg.files.length() {
+    if check_file[fi] { for l in cached[fi] { if mg_row_is_boundary(l) { tc.mg_boundary_decls.set(mg_decl_key(fi, 0, 0), true) } } }
+  }
+  true
+}
+
+///|
+/// The calls of `f` that are given part of a guarded value, as nodes of its row: what each
+/// is given and runs.
+fn mg_lock_rows(tc : TypeChecker, f : SourceFile, sb : MgShadowBuf, out : StringBuilder) -> Unit {
+  let rows : Array[String] = []
+  for k in tc.mg_lock_calls.keys() {
+    let c = match tc.mg_lock_calls.get(k) { Some(c) => c; None => continue }
+    let sp = expr_span(c.call)
+    if sp.file != f.path { continue }
+    let said = ["\rlock:" + sp.line.to_string() + ":" + sp.col.to_string(), c.fn_args.to_string()]
+    for t in c.tys { said.push("t" + ty_to_string(t)) }
+    for t in c.taken { said.push("s" + t.1.line.to_string() + ":" + t.1.col.to_string() + " " + ty_to_string(t.0)) }
+    if c.made is Some(t) { said.push("m" + ty_to_string(t)) }
+    for e in sb.lock_edges.get(k).unwrap_or([]) { said.push(if starts_with_str(e, "tpi_ty:") { slice_str(e, e.index_of("|"), e.length()) } else { e }) }
+    rows.push(said.join("\t"))
+  }
+  rows.sort()
+  for r in rows { out.write_string(r) }
+}

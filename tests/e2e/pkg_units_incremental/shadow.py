@@ -64,6 +64,7 @@ fn proved{i}(n : Int) -> Int { <proved> }
 fn both{i}(mut a : Array[Int], b : Array[Int]) -> Unit { a.push(b[0]) }
 fn reads{i}(xs : Array[Int]) -> Int { <reads> }
 pub fn fresh{i}(n : Int) -> Array[Int] { <fresh> }
+fn pick{i}(xs : Array[Array[Int]]) -> Array[Int] { <pick> }
 fn apart{i}(n : Int) -> Int { let mut a = [n]; let b = [n + 1]; let s = reads{j}(a); both{k}(mut a, b); s + a.length() }
 pub fn sink{i}(b : Big, out : Array[Big]) -> Int { let c = big(1); <sink> }
 pub fn[T : Eq] same{i}(a : T, b : T) -> Int { if a == b { <same> } else { 2 } }
@@ -105,6 +106,8 @@ FORMS = {
     # What the check of `apart` asks about, and what the stub does: neither tells of the other.
     "reads": ["xs.length()", "xs.length() + 1", "low{k}(xs[0])", "reads_more{l}(xs)"],
     "fresh": ["if n > 3 { turn{i}(n - 4) } else { [n] }", "[n, {i}]", "T{j}", "let s = reads{k}([n]); made{l}(s)", "if n > 3 { fresh{j}(n - 4) } else { [n] }", "fresh_more{k}(n)"],
+    # Whether a part of what a lock guards goes on to the function that takes it.
+    "pick": ["xs[0]", "[xs[0][0]]", "pick_more{j}(xs)", "unsafe { xs[0] }", "let s = reads{k}(xs[0]); [s]"],
     "locks": ["low{j}(n)", "proved{k}(n % 9)", "n + {i}", "let xs = [n, low{j}(n)]; xs[1]"],
     "holds": ["let _ = total.update(fn(t) { t + got })", "let t = total.lock(); total.unlock(t + got)", "let _ = total.update(fn(t) { t + low{k}(got) })"],
     "long": ["v9 + b.m{j}()", "KEPT.push(b); v9", "v9 + b.sum()", "v9 + views{j}(b, 1)"],
@@ -119,6 +122,7 @@ fn reads_more{i}(xs : Array[Int]) -> Int { xs.length() * 2 }
 fn fresh_more{i}(n : Int) -> Array[Int] { [n, n] }
 fn hidden{i}(n : Int) -> Int { n * {i} }
 fn copy_more{i}(v : Wide) -> Wide { v }
+fn pick_more{i}(xs : Array[Array[Int]]) -> Array[Int] { xs[0] }
 #verify
 fn proved_more{i}(n : Int) -> Int { n - {i} }
 """
@@ -128,6 +132,8 @@ LOCKS = """pub fn locks{i}(w : World, n : Int) -> Int {
   scope(w, fn(s : Scope) -> Unit {
     for _ in 0..<3 { spawn(s, fn() -> Unit { let got = { <locks> }; <holds> }) }
   })
+  let guarded = Mutex::new([[n, 1]])
+  guarded.with_lock(fn(xs : Array[Array[Int]]) -> Unit { ignore(takes{j}(pick{k}(xs), 0) + reads{l}(pick{l}(xs))) })
   total.lock()
 }
 """
@@ -217,18 +223,31 @@ def same_record(name, warm, cold):
     """Whether two records say the same. What a package knows of its functions
     (the `H` rows of `.asks`, and `#fact` rows) may hold more in the warm one, left from
     questions that an edit took away, but all that the cold one knows, and no other
-    answer. `N` counts the rows."""
+    answer; a `#fact` row with the same answers rests on the same. `N` counts the rows."""
     if warm is None or not name.endswith(".asks"):
         return warm == cold
-    known, rows, rest = [], [], []
+    known, rows, rest, said = [], [], [], []
     for body in (warm, cold):
         lines = body.split(b"\n")
         known.append(dict(fact for row in lines if is_fact(row) for fact in facts(row)))
         rows.append([row for row in lines if row[:1] == b"H"])
+        said.append({row.split(b"|")[0]: (marks(row), row) for row in lines if is_fact(row)})
+        if [int(row[1:]) for row in lines if row[:1] == b"N"] != [sum(row[:1] in COUNTED for row in lines if row)]:
+            return False
         rest.append([row for row in lines if row[:1] not in (b"H", b"N") and not is_fact(row)])
+    if any(of in said[0] and said[0][of][0] == mine[0] and said[0][of] != mine for of, mine in said[1].items()):
+        return False
     return (rest[0] == rest[1] and known[1].items() <= known[0].items() and len(rows[0]) == len(rows[1])
             and all(set(c[1:].split()) <= set(w[1:].split()) for w, c in zip(*rows))
             and not any(opposite(fact) in w[1:].split() for w in rows[0] for fact in w[1:].split()))
+
+
+# The rows of a record that its `N` counts.
+COUNTED = tuple(bytes([c]) for c in b"DEGHMOPST")
+
+
+def marks(row):
+    return [field for field in row.split(b"|")[1:] if field[1:2] == b"="]
 
 
 def is_fact(row):

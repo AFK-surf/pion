@@ -99,7 +99,7 @@ def build(root, cache, jobs, **more):
     if os.path.exists(out):
         os.remove(out)
     done = subprocess.run([PIONC, "build", "--release", "--jobs", str(jobs), "-o", out, "app"], cwd=root, env=env, capture_output=True, text=True)
-    trace = "\n".join(re.findall(r"^\[cas\] checked=lib.*", done.stderr, re.M))
+    trace = "\n".join(re.findall(r"^\[cas\] checked=(?:lib|mid).*", done.stderr, re.M))
     said = done.stdout + "".join(l for l in done.stderr.splitlines(True) if not l.startswith("[cas]"))
     program = b""
     if done.returncode == 0:
@@ -328,9 +328,41 @@ def stubs():
     return fails, trace
 
 
+def below():
+    """What a thread reaches in the package below changes while the package that starts
+    it has only an edit of its own that says nothing of it: the next build says what one
+    from an empty cache says."""
+    root = os.path.join(TMP, "below")
+    mid = os.path.join(root, "mid", "src")
+    for name, deps in (("low", ()), ("mid", ("low",)), ("app", ("low", "mid"))):
+        write(os.path.join(root, name, "pion.toml"), f'[package]\nname = "{name}"\nversion = "0.1.0"\n\n[dependencies]\n'
+              + "".join(f'{d} = {{ path = "../{d}" }}\n' for d in deps))
+    write(os.path.join(root, "app", "src", "main.pion"), 'import "low"\nimport "mid"\n\nfn main(w : World) -> Unit { mid::start(w); io_println(w, (mid::part0(1) + low::seen()).to_string()) }\n')
+    for i in range(20):
+        write(os.path.join(mid, f"part{i:02}.pion"), f"pub fn part{i}(n : Int) -> Int {{ n + {i} }}\n")
+    write(os.path.join(mid, "head.pion"), "let MINE : Array[Int] = []\npub fn mine(n : Int) -> Int { MINE.push(n); MINE.length() }\n")
+    write(os.path.join(mid, "between.pion"), 'import "low"\nfn between(n : Int) -> Unit { low::note(n) }\n')
+    quiet, loud = "ignore(n)", "LOG.push(n)"
+    starts, waits = "spawn(s, fn() -> Unit { between(1) })", "between(1); ignore(s)"
+    fails, trace = [], ""
+    # What `low::hidden` does, whether a thread runs what leads there, and if that is an error.
+    for step, (does, runs, bad) in enumerate(((quiet, starts, False), (loud, starts, True), (quiet, starts, False),
+                                              (loud, waits, False), (loud, starts, True), (quiet, waits, False), (quiet, starts, False))):
+        write(os.path.join(root, "low", "src", "low.pion"),
+              f"let LOG : Array[Int] = []\nfn hidden(n : Int) -> Unit {{ {does} }}\npub fn note(n : Int) -> Unit {{ hidden(n) }}\npub fn seen() -> Int {{ LOG.length() }}\n")
+        write(os.path.join(mid, "user.pion"), f"pub fn start(w : World) -> Unit {{ scope(w, fn(s : Scope) -> Unit {{ {runs} }}) }}\n")
+        write(os.path.join(mid, "part03.pion"), f"pub fn part3(n : Int) -> Int {{ n + {step} }}\n")
+        got, how = build(root, os.path.join(root, "warm"), 1 + step % 3)
+        want, _ = build(root, os.path.join(root, f"cold{step}"), 2)
+        trace += f"  below {step}: {how or 'no line'}\n"
+        if got != want or ("E_NOT_SEND" in want[1]) != bad or (want[0] != 0) != bad:
+            fails.append(f"below {step}: warm {got[:2]}\n   full {want[:2]}")
+    return fails, trace
+
+
 def main():
     with ThreadPoolExecutor(3) as pool:
-        done = list(pool.map(case, range(len(CASES)))) + list(pool.map(believed, [(1, "match"), (1, "type"), (2, "name"), (2, "type"), (8, "match"), (8, "type")])) + list(pool.map(early, (2, 8))) + [stubs()]
+        done = list(pool.map(case, range(len(CASES)))) + list(pool.map(believed, [(1, "match"), (1, "type"), (2, "name"), (2, "type"), (8, "match"), (8, "type")])) + list(pool.map(early, (2, 8))) + [below(), stubs()]
     if os.environ.get("PION_UNITS_SHOW"):
         print("".join(t for _, t in done), end="")
     fails = [f for fs, _ in done for f in fs]

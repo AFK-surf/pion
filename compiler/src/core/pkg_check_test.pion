@@ -48,14 +48,14 @@ struct PcWhole {
 ///|
 /// A check of every file, and the rows it leaves.
 fn pc_whole(srcs : Array[String], imports : Array[ImportedPkg]) -> PcWhole {
-  let edges : Map[Int, Array[String]] = Map([])
+  let edges = mg_rows_new()
   let aliases : Array[String] = []
   for ip in imports { aliases.push(ip.name) }
   let cr = check_package_with_imports_mapped_plan_qt(
     Package::{ name: "pc", files: pc_files(srcs) }, [], imports, aliases, aliases, true, false, None, false, 0, Map([]), false,
     mg_edges=Some(edges),
   )
-  PcWhole::{ json: check_result_to_json(cr.diagnostics), cr: cr, rows: pkg_check_rows(cr.pkg, cr.tc, [], [], edges) }
+  PcWhole::{ json: check_result_to_json(cr.diagnostics), cr: cr, rows: pkg_check_rows(cr.pkg, cr.tc, [], [], edges.by_file) }
 }
 
 ///|
@@ -237,7 +237,7 @@ test "package check: the edges read back are the ones the bodies have" {
   let mut nodes = 0
   let kinds : Map[String, Bool] = Map([])
   for fi in 0..w.rows.length() {
-    let kept = mg_file_edges_new(tc, fi, true, w.rows, Some(Map([])))
+    let kept = mg_file_edges_new(tc, fi, true, w.rows, Some(mg_rows_new()))
     let compare = fn(key : String, collect : (Array[String]) -> Unit) {
       let found : Array[String] = []
       collect(found)
@@ -731,7 +731,7 @@ test "package check: the facts kept for fresh results are those these rest on" {
 
 ///|
 test "package check: a kept fact that cannot be read keeps nothing" {
-  for bad in ["", "make", "+r", "-"] { assert_true(stub_fact_read(bad) is None, bad) }
+  for bad in ["", "make", "+r", "-", "make+", "P::make-"] { assert_true(stub_fact_read(bad) is None, bad) }
   match stub_fact_read("P::make-k10") { Some((name, holds)) => pc_eq(name + " " + holds.to_string(), "P::make:k10 false"); None => panic("not read") }
 }
 
@@ -819,4 +819,78 @@ test "package check: the order of initialization is kept while the functions it 
     }
   }
   pc_eq(whole.to_string(), "1")
+}
+
+///|
+/// How the mutable-global check ends for an edit when the stub of `before` is there: "kept"
+/// when it takes that stub's word, "followed" when it follows every call, "all" when the
+/// build checks every file. A panic if exports or rows are not those of a check of every file.
+fn pc_globals(before : Array[String], after : Array[String]) -> String {
+  let ups = [pc_up()]
+  let was = pc_whole(before, ups)
+  pc_eq(was.json, PC_CLEAN)
+  let want = pc_whole(after, ups)
+  let changed : Array[Bool] = []
+  for i in 0..after.length() { changed.push(before[i] != after[i]) }
+  let stub = emit_pion_stub_ex_tc(was.cr.pkg, was.cr.tc, "", "")
+  let (cr, rows) = pkg_check_again("pc", pc_near(after, changed, was.rows), ups, ["up"], ["up"], changed, was.rows, stub=Some(stub))
+  let now = match rows { Some(r) => r; None => return "all" }
+  pc_eq(want.json, PC_CLEAN)
+  let told = fn(tc : TypeChecker) -> String {
+    let out : Array[String] = []
+    for l in pc_told(tc).split("\n") { if starts_with_str(l, "export ") { out.push(l) } }
+    out.join("\n")
+  }
+  pc_eq(told(cr.tc), told(want.cr.tc))
+  for i in 0..now.length() {
+    let there = fn(all : Array[String]) -> String {
+      let out = pc_edge_rows(all)
+      for l in all { if starts_with_str(l, "#mg") || starts_with_str(l, MUT_GLOBAL_MARK) { out.push(l) } }
+      out.join("\n")
+    }
+    pc_eq(there(now[i]), there(want.rows[i]))
+  }
+  if cr.tc.mg_tp_obligs.length() == 0 { "kept" } else { "followed" }
+}
+
+///|
+test "package check: what globals the package reaches is kept only while the changed files say the same" {
+  let web = pc_loud_web()
+  let tested = pc_with(web, "size() -> Int {", "size() -> Int { 0 }\ntest \"t\" { ignore(note(1)) }\npub fn size2() -> Int {")
+  let more : Array[String] = []
+  for src in web { more.push(src) }
+  // Only the calls it leads to make the first a boundary. What the callback of the second
+  // gives `stash` is guarded or not, as `pick` says.
+  let ends =
+  #|pub fn again(s : Scope) -> Unit { off(s, Quiet::{ n: 6 }) }
+  let guards =
+  #|pub fn guards() -> Unit { Mutex::new([[1]]).with_lock(fn(xs : Array[Array[Int]]) -> Unit { stash(pick(xs)) }) }
+  let pick =
+  #|pub fn pick(xs : Array[Array[Int]]) -> Array[Int] { xs[0] }
+  #|pub fn beside() -> Int { 1 }
+  for src in [ends, guards, pick] { more.push(src + "\n") }
+  let tried = [
+    (web, "{ LOG.push(x); x }", "{ LOG.push(2); x }", "kept", "kept"),
+    (more, "beside() -> Int { 1 }", "beside() -> Int { 2 }", "kept", "kept"),
+    (more, "Array[Int] { xs[0] }", "Array[Int] { [xs[0][0]] }", "followed", "followed"),
+    (web, "made() -> Array[Int] { [1, 2] }", "made() -> Array[Int] { unsafe { [1, 2] } }", "followed", "kept"),
+    (web, "go(x : T) -> Int { x.run() }", "go(x : T) -> Int { x.run() + 1 }", "kept", "kept"),
+    // Read where it was written, with the same edges.
+    (web, "{ LOG.push(x); x }", "{ LOG.length() + x }", "followed", "followed"),
+    // Reached by a thread of an unchanged file, straight and through others.
+    (web, "run(self : Quiet) -> Int { self.n }", "run(self : Quiet) -> Int { note(self.n) }", "all", ""),
+    (web, "size() -> Int { TABLE", "size() -> Int { note(1); TABLE", "all", ""),
+    // A boundary in the changed file: now, before, and in both.
+    (web, "made() -> Array[Int] { [1, 2] }", "made() -> Array[Int] { ignore(Mutex::new(1)); [1, 2] }", "followed", "followed"),
+    (web, "Mutex::new([1])", "Mutex::new([2])", "followed", "followed"),
+    // Beside a function any thread may call, and beside a test.
+    (web, "{ f(2) }", "{ f(3) }", "followed", "followed"),
+    (tested, "stash(xs : Array[Int]) -> Unit { xs.push(1) }", "stash(xs : Array[Int]) -> Unit { xs.push(2) }", "followed", "followed"),
+  ]
+  for t in tried {
+    let (from_web, from, to, there, back) = t
+    let after = pc_with(from_web, from, to)
+    pc_eq(to + ": " + pc_globals(from_web, after), to + ": " + there)
+    if back != "" { pc_eq("back from " + to + ": " + pc_globals(after, from_web), "back from " + to + ": " + back) }
+  }
 }
