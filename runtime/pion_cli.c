@@ -4526,6 +4526,25 @@ int32_t pion_cli_mem_contains(const void *p, int64_t n, const char *needle) {
     return 0;
 }
 
+/* Whether the `n` bytes at `p` contain `"\0" sym "\0"` for non-empty `sym`. */
+int32_t pion_cli_mem_has_nul_sym(const void *p, int64_t n, const char *sym) {
+    if (!p || n < 2 || !sym || !*sym) return 0;
+    size_t m = strlen(sym);
+    if (m > (uint64_t)n - 2u) return 0;
+    const char *base = (const char *)p;
+    const char *s = base + 1;
+    const char *end = base + (size_t)n - 1;
+    while ((size_t)(end - s) >= m) {
+        /* The last byte of `sym` leads; confirm both enclosing NULs before `memcmp`. */
+        const char *hit = (const char *)memchr(s + m - 1, sym[m - 1], (size_t)(end - s) - (m - 1));
+        if (!hit) return 0;
+        const char *cand = hit - (m - 1);
+        if (cand[-1] == '\0' && cand[m] == '\0' && memcmp(cand, sym, m) == 0) return 1;
+        s = cand + 1;
+    }
+    return 0;
+}
+
 char *pion_cli_sha256_finish_free(void *ctx_ptr) {
     if (!ctx_ptr) return NULL;
     PionCliSha256Ctx *ctx = (PionCliSha256Ctx *)ctx_ptr;
@@ -6909,52 +6928,86 @@ char *pion_cli_compiler_id(void) {
 char *pion_cli_qbe_src_id(const char *path) {
     static const char tag[] = "\nPION-QBE-SRC-ID:";
     const size_t tlen = sizeof(tag) - 1;
+    const size_t mlen = tlen + 65;
+    const size_t keep = mlen - 1;
+    const size_t aoff = 6; /* 'Q' in tag: far rarer than '\n' in executables */
+    const size_t bsz = 65536; /* stays below glibc's 128 KiB mmap threshold */
+    const size_t max_bytes = (size_t)64 << 20;
     if (!path || !*path) return NULL;
 #ifdef _WIN32
     wchar_t *wp = pion_cli_utf8_to_wide(path, strlen(path));
     if (!wp) return NULL;
     FILE *f = _wfopen(wp, L"rbN");
     free(wp);
-#else
-    FILE *f = fopen(path, "rb");
-#endif
     if (!f) return NULL;
-    size_t cap = 1u << 20, len = 0;
-    char *buf = (char *)malloc(cap);
-    while (buf) {
-        if (len == cap) {
-            if (cap >= ((size_t)64 << 20)) { free(buf); buf = NULL; break; }
-            char *nb = (char *)realloc(buf, cap * 2);
-            if (!nb) { free(buf); buf = NULL; break; }
-            buf = nb;
-            cap *= 2;
-        }
-        size_t got = fread(buf + len, 1, cap - len, f);
-        len += got;
-        if (got == 0) break;
-    }
-    int read_err = ferror(f);
-    fclose(f);
-    if (!buf || read_err) {
-        free(buf);
+#else
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return NULL;
+#endif
+    char *buf = (char *)malloc(bsz);
+    if (!buf) {
+#ifdef _WIN32
+        fclose(f);
+#else
+        close(fd);
+#endif
         return NULL;
     }
     char found[65];
-    int nfound = 0;
-    for (size_t i = 0; i + tlen + 65 <= len; i++) {
-        if (buf[i] != '\n' || memcmp(buf + i, tag, tlen) != 0) continue;
-        const char *h = buf + i + tlen;
-        if (!pion_cli_is_hex64(h) || h[64] != '\n') continue;
-        if (nfound > 0 && memcmp(found, h, 64) != 0) {
-            free(buf);
-            return NULL;
+    int nfound = 0, err = 0;
+    size_t carry = 0, total = 0;
+    for (;;) {
+        size_t want = bsz - carry;
+        size_t got = 0;
+#ifdef _WIN32
+        got = fread(buf + carry, 1, want, f);
+        if (got == 0 && ferror(f)) { err = 1; break; }
+#else
+        ssize_t r;
+        do {
+            r = read(fd, buf + carry, want);
+        } while (r < 0 && errno == EINTR);
+        if (r < 0) { err = 1; break; }
+        got = (size_t)r;
+#endif
+        if (got == 0) break;
+        if (got >= max_bytes - total) { err = 1; break; }
+        total += got;
+        size_t len = carry + got;
+        if (len >= mlen) {
+            const char *s = buf;
+            const char *limit = buf + (len - mlen) + 1;
+            while (s < limit) {
+                const char *hit = (const char *)memchr(s + aoff, tag[aoff], (size_t)(limit - s));
+                if (!hit) break;
+                const char *cand = hit - aoff;
+                if (memcmp(cand, tag, tlen) == 0 &&
+                    pion_cli_is_hex64(cand + tlen) &&
+                    cand[tlen + 64] == '\n') {
+                    if (nfound > 0 && memcmp(found, cand + tlen, 64) != 0) {
+                        err = 1;
+                        break;
+                    }
+                    memcpy(found, cand + tlen, 64);
+                    found[64] = '\0';
+                    nfound++;
+                }
+                s = cand + 1;
+            }
+            if (err) break;
+            memmove(buf, buf + (len - keep), keep);
+            carry = keep;
+        } else {
+            carry = len;
         }
-        memcpy(found, h, 64);
-        found[64] = '\0';
-        nfound++;
     }
     free(buf);
-    if (nfound == 0) return NULL;
+#ifdef _WIN32
+    fclose(f);
+#else
+    close(fd);
+#endif
+    if (err || nfound == 0) return NULL;
     char *out = (char *)malloc(65);
     if (out) memcpy(out, found, 65);
     return out;
