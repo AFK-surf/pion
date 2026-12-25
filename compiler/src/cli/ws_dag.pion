@@ -762,24 +762,13 @@ fn drv_ws_write_pkg_spec(
 }
 
 ///|
-let WS_PKG_SLICE_MIN_FILES : Int = 48
-
-///|
-let WS_PKG_SLICE_COUNT : Int = 4
-
-///|
-/// The partition determines object keys and link order. Only scheduling may
-/// depend on the host, available workers or whether fork succeeds.
-fn drv_ws_pkg_slice_count(
-  is_wasm : Bool, use_split : Bool, keep_native_ssa : Bool, _emit_syms : Bool,
-  chunk_fp : String, file_count : Int,
-) -> Int {
-  if !is_wasm && use_split && !keep_native_ssa &&
-    chunk_fp.length() > 0 && file_count >= WS_PKG_SLICE_MIN_FILES {
-    WS_PKG_SLICE_COUNT
-  } else {
-    1
-  }
+/// Whether a package is emitted in the units of `pkg_groups.pion`.
+/// That decides object keys and link order, so it depends on
+/// the package and output options alone: never on the host, free workers or fork.
+fn drv_ws_pkg_grouped(
+  is_wasm : Bool, use_split : Bool, keep_native_ssa : Bool, chunk_fp : String, file_count : Int,
+) -> Bool {
+  !is_wasm && use_split && !keep_native_ssa && chunk_fp.length() > 0 && file_count > PKG_GROUP_THRESHOLD
 }
 
 ///|
@@ -932,14 +921,14 @@ fn drv_ws_notify_slice_qbe(
   world : World, events : Int64, pkg_idx : Int, gen : Int, prefix : String,
   si : Int, st : DrvUnitChunks,
 ) -> Unit {
-  if prefix == "" || pkg_idx < 0 || pkg_idx >= 16777216 || si < 0 || si >= 16 || st.ssas.length() == 0 { return }
+  if prefix == "" || pkg_idx < 0 || pkg_idx >= WS_FORK_SLICE_MAX_PKGS || si < 0 || si >= WS_FORK_SLICE_MAX || st.ssas.length() == 0 { return }
   let sb = StringBuilder()
   sb.write_string("SLICE_QBE\nGEN\t" + gen.to_string() + "\n")
   for i in 0..<st.ssas.length() {
     sb.write_string("CHUNK_MISS\t" + st.keys[st.miss_idxs[i]] + "\t" + st.miss_names[i] + "\t" + st.sizes[i].to_string() + "\n")
   }
   if drv_ws_write_worker_result(world, prefix + si.to_string() + ".txt", sb.to_string() + "END\n") {
-    let _ = unsafe { c_cli_pipe_put(events, WS_FORK_SLICE_READY_TAG + pkg_idx * 16 + si) }
+    let _ = unsafe { c_cli_pipe_put(events, WS_FORK_SLICE_READY_TAG + pkg_idx * WS_FORK_SLICE_MAX + si) }
   }
 }
 
@@ -951,93 +940,153 @@ fn drv_ws_slice_metrics(want : Bool) -> Array[Int64] {
 }
 
 ///|
+/// `0..<weights.length()`, heaviest first.
+fn drv_ws_heaviest_first(weights : Array[Int]) -> Array[Int] {
+  let keys : Array[Int64] = []
+  for i, w in weights { keys.push(((2147483647L - w.to_int64()) << 24) | i.to_int64()) }
+  keys.sort()
+  let order : Array[Int] = []
+  for key in keys { order.push((key & 16777215L).to_int()) }
+  order
+}
+
+///|
+/// Emits each wave of units, then the last unit. `join(lo, hi)` collects what
+/// the units of a wave requested, which the next ones need. Up to `concurrency`
+/// processes, this one included, take a wave's units from a pipe, heaviest first,
+/// so none is left waiting for another's long share. They go on after an error:
+/// the lowest failing unit is reported whoever emits it.
 fn drv_ws_run_slices(
-  world : World, count : Int, concurrency : Int, cache : String, stage : String,
+  world : World, waves : Array[Array[Int]], concurrency : Int, cache : String, stage : String,
   result_prefix : String, parent : Int64, tasks : Int64, events : Int64,
   pkg_idx : Int, pkg_gen : Int, slq_prefix : String,
-  totals : Array[Int64], emit : (Int, Array[Int64]) -> Result[(DrvUnitChunks, Bool), String],
+  totals : Array[Int64], join : (Int, Int) -> Bool, emit : (Int, Array[Int64]) -> Result[(DrvUnitChunks, Bool), String],
 ) -> Result[(DrvUnitChunks, Bool), String] {
   let base = if stage == "" { cache + "/ssa/" } else { stage + "/" }
   let out = drv_ws_empty_chunks()
   let mut any_ext_simd = false
   let worker = unsafe { c_cli_getpid() }
-  let mut width = concurrency
-  let mut first = 0
-  while first < count {
-    let pids : Array[Int64] = []
-    let parallel = width > 1 && first + 1 < count
-    if parallel { unsafe { c_cli_unwatch_parent() } }
-    let mut si = first + 1
-    while si < count && si < first + width {
-      let pid = unsafe { c_cli_fork_worker() }
-      if pid < 0L {
-        width = 1
-        break
-      }
-      if pid == 0L {
-        unsafe { c_cli_fd_close(tasks) }
-        if (unsafe { c_cli_watch_parent(worker) }) < 0 { unsafe { c_cli_exit_worker(86) } }
-        let m = drv_ws_slice_metrics(totals.length() > 0)
-        let path = result_prefix + si.to_string() + ".txt"
-        let ok = match emit(si, m) {
-          Err(e) => drv_ws_write_worker_result(world, path, e)
-          Ok((st, used_simd)) => {
-            let sb = StringBuilder()
-            sb.write_string("OK")
-            for v in m { sb.write_string("\t" + v.to_string()) }
-            sb.write_string(if used_simd { "\nSIMD\t1\n" } else { "\nSIMD\t0\n" })
-            sb.write_string(drv_ws_chunk_lines(st))
-            let wrote = drv_ws_write_worker_result(world, path, sb.to_string())
-            if wrote {
-              drv_ws_notify_slice_qbe(world, events, pkg_idx, pkg_gen, slq_prefix, si, st)
-            } else { drv_remove_files(world, st.ssas, 0) }
-            wrote
-          }
-        }
-        unsafe { c_cli_fd_close(events) }
-        unsafe { c_cli_exit_worker(if ok { 0 } else { 1 }) }
-      }
-      pids.push(pid)
-      si = si + 1
+  let mut err = ""
+  let mut lo = 0
+  let run = fn(si : Int) -> Result[(DrvUnitChunks, Bool), String] {
+    let m = drv_ws_slice_metrics(totals.length() > 0)
+    let part = emit(si, m)
+    if part is Ok((st, _)) {
+      drv_ws_notify_slice_qbe(world, events, pkg_idx, pkg_gen, slq_prefix, si, st)
+      drv_ws_merge_slice_metrics(totals, m)
     }
-    let mut err = ""
-    if parallel && (unsafe { c_cli_watch_parent(parent) }) < 0 { err = "ERR\nfailed to restore parent watch" }
-    // Even on error, reap and consume the whole wave, retaining its first error.
-    let mut j = 0
-    while j <= pids.length() {
-      let m = drv_ws_slice_metrics(totals.length() > 0)
-      let part = if j == 0 {
-        emit(first, m)
-      } else {
-        let path = result_prefix + (first + j).to_string() + ".txt"
-        let rc = unsafe { c_cli_wait_worker(pids[j - 1]) }
+    part
+  }
+  let accept = fn(part : Result[(DrvUnitChunks, Bool), String]) -> Unit {
+    match part {
+      Err(e) => if err == "" { err = e }
+      Ok((st, used_simd)) => {
+        if used_simd { any_ext_simd = true }
+        if err == "" {
+          drv_ws_append_slice(out, st)
+        } else if slq_prefix == "" { drv_remove_files(world, st.ssas, 0) }
+      }
+    }
+  }
+  for wave in waves {
+    if err != "" { break }
+    let count = wave.length()
+    let parts : Array[Option[Result[(DrvUnitChunks, Bool), String]]] = Array::make(count, None)
+    let pids : Array[Int64] = []
+    let queue = if concurrency > 1 && count > 1 { unsafe { c_cli_pipe(1) } } else { -1L }
+    let next = queue >> 32
+    let mut queued = 0
+    let order = drv_ws_heaviest_first(wave)
+    if queue >= 0L {
+      while queued < count && (unsafe { c_cli_pipe_put(queue & 4294967295L, order[queued]) }) == 0 { queued = queued + 1 }
+      // No writer is left, so an empty queue reads as its end.
+      unsafe { c_cli_fd_close(queue & 4294967295L) }
+      unsafe { c_cli_unwatch_parent() }
+      while pids.length() + 1 < concurrency && pids.length() + 1 < count {
+        let pid = unsafe { c_cli_fork_worker() }
+        if pid < 0L { break }
+        if pid == 0L {
+          unsafe { c_cli_fd_close(tasks) }
+          if (unsafe { c_cli_watch_parent(worker) }) < 0 { unsafe { c_cli_exit_worker(86) } }
+          let mut ok = true
+          while ok {
+            let i = unsafe { c_cli_pipe_get(next) }
+            if i < 0 { break }
+            let si = lo + i
+            let m = drv_ws_slice_metrics(totals.length() > 0)
+            let path = result_prefix + si.to_string() + ".txt"
+            match emit(si, m) {
+              Err(e) => ok = drv_ws_write_worker_result(world, path, e)
+              Ok((st, used_simd)) => {
+                let sb = StringBuilder()
+                sb.write_string("OK")
+                for v in m { sb.write_string("\t" + v.to_string()) }
+                sb.write_string(if used_simd { "\nSIMD\t1\n" } else { "\nSIMD\t0\n" })
+                sb.write_string(drv_ws_chunk_lines(st))
+                ok = drv_ws_write_worker_result(world, path, sb.to_string())
+                if ok {
+                  drv_ws_notify_slice_qbe(world, events, pkg_idx, pkg_gen, slq_prefix, si, st)
+                } else { drv_remove_files(world, st.ssas, 0) }
+              }
+            }
+          }
+          unsafe { c_cli_fd_close(events) }
+          unsafe { c_cli_exit_worker(if ok { 0 } else { 1 }) }
+        }
+        pids.push(pid)
+      }
+      if (unsafe { c_cli_watch_parent(parent) }) < 0 { err = "ERR\nfailed to restore parent watch" }
+      while true {
+        let i = unsafe { c_cli_pipe_get(next) }
+        if i < 0 { break }
+        parts[i] = Some(run(lo + i))
+      }
+      unsafe { c_cli_fd_close(next) }
+    }
+    // In order, what the queue did not take: without one, the whole wave.
+    let rest : Array[Int] = []
+    for k in queued..<count { rest.push(order[k]) }
+    rest.sort()
+    for i in rest {
+      let part = run(lo + i)
+      let failed = part is Err(_)
+      parts[i] = Some(part)
+      if failed && queued == 0 { break }
+    }
+    // Even on error, reap every worker and consume every result.
+    let mut ok = true
+    for pid in pids { if (unsafe { c_cli_wait_worker(pid) }) != 0 { ok = false } }
+    for i in 0..<count {
+      if parts[i] is Some(part) {
+        accept(part)
+      } else if queued > 0 {
+        let path = result_prefix + (lo + i).to_string() + ".txt"
         let body = fs_read(world, path)
         let _ = fs_remove(world, path)
-        match body {
-          Ok(t) if rc == 0 => drv_ws_read_slice(t, base, cache, m)
+        let m = drv_ws_slice_metrics(totals.length() > 0)
+        accept(match body {
+          Ok(t) => drv_ws_read_slice(t, base, cache, m)
           _ => Err("ERR\nslice worker failed")
-        }
+        })
+        drv_ws_merge_slice_metrics(totals, m)
       }
-      match part {
-        Err(e) => if err == "" { err = e }
-        Ok((st, used_simd)) => {
-          if used_simd { any_ext_simd = true }
-          if err == "" {
-            if j == 0 { drv_ws_notify_slice_qbe(world, events, pkg_idx, pkg_gen, slq_prefix, first, st) }
-            drv_ws_append_slice(out, st)
-          } else if slq_prefix == "" { drv_remove_files(world, st.ssas, 0) }
-          drv_ws_merge_slice_metrics(totals, m)
-        }
-      }
-      j = j + 1
     }
-    if err != "" {
-      if slq_prefix == "" { drv_remove_files(world, out.ssas, 0) }
-      return Err(err)
-    }
-    first = first + j
+    if !ok && err == "" { err = "ERR\nslice worker failed" }
+    // `join` also clears what the units staged, so it runs on errors too.
+    if !join(lo, lo + count) && err == "" { err = "ERR\nmissing instance requests" }
+    lo = lo + count
+  }
+  if err == "" { accept(run(lo)) }
+  if err != "" {
+    if slq_prefix == "" { drv_remove_files(world, out.ssas, 0) }
+    return Err(err)
   }
   Ok((out, any_ext_simd))
+}
+
+///|
+fn drv_ws_requests_path(prefix : String, si : Int) -> String {
+  prefix + "q" + si.to_string() + ".txt"
 }
 
 ///|
@@ -1057,11 +1106,15 @@ fn drv_ws_emit_package(
   pkg_idx~ : Int = -1, pkg_gen~ : Int = 0, slq_prefix~ : String = "",
   syms_alt_path~ : String = "",
 ) -> Result[(String, Option[DrvUnitChunks], Bool), String] {
-  let count = drv_ws_pkg_slice_count(is_wasm, split, keep, syms, fp, cr.pkg.files.length())
+  let groups = if drv_ws_pkg_grouped(is_wasm, split, keep, fp, cr.pkg.files.length()) {
+    Some(qbe_pkg_groups(cr.pkg, cr.tc, release, target, embed))
+  } else {
+    None
+  }
+  let count = match groups { Some(gs) => qbe_pkg_unit_count(gs); None => 1 }
   let want = metrics.length() > 0
   let prof_sites = syms && no_inline_rc && !is_wasm
   let fork_slices = count > 1 && concurrency > 1 && prefix != ""
-  let stage_slice_monos = fork_slices && use_up_monos
   let stage_slice_syms = fork_slices && syms
   let slice_syms_mem : Array[String] = if count > 1 && syms && !fork_slices {
     Array::make(count, "")
@@ -1077,11 +1130,19 @@ fn drv_ws_emit_package(
       cr.pkg, cr.tc, release, is_entry, deps, is_wasm, if is_wasm { "wasm32" } else { target },
       entry, no_main, mask, syms, prof_sites=prof_sites,
       upstream_monos=upstream_monos,
-      init_symbol=if is_entry { init } else { "" }, embed=embed, slice_idx=si, slice_cnt=count,
+      init_symbol=if is_entry { init } else { "" }, embed=embed, groups=groups, unit=si,
     )
     if res.error_json != "" { return Err("DIAG\n" + res.error_json) }
-    if use_up_monos {
-      drv_monos_stage_slice(world, if stage_slice_monos { prefix } else { "" }, si, res.emitted_monos, monos_out)?
+    if si < count - 1 {
+      if fork_slices {
+        if !drv_write_text_atomic(world, drv_ws_requests_path(prefix, si), res.mono_requests.join("\n")) {
+          return Err("ERR\nfailed to stage instance requests")
+        }
+      } else if groups is Some(gs) {
+        qbe_pkg_groups_request(gs, si, res.mono_requests)
+      }
+    } else if use_up_monos {
+      for sym in res.emitted_monos { monos_out.push(sym) }
     }
     if want {
       m[5] = drv_tc_xpkg_steps(cr.tc) - before
@@ -1154,20 +1215,27 @@ fn drv_ws_emit_package(
         Ok(st) => Ok((st, used_simd))
       }
     }
-    let staged = drv_ws_run_slices(world, count, concurrency, cache, stage, prefix, parent, tasks, events, pkg_idx, pkg_gen, slq_prefix, metrics, stage_one)
-    let monos_ok = if stage_slice_monos {
-      if staged is Ok(_) {
-        drv_monos_collect_slices(world, prefix, count, monos_out)
-      } else {
-        let discarded : Array[String] = []
-        let _ = drv_monos_collect_slices(world, prefix, count, discarded)
-        false
-      }
-    } else {
-      true
+    let waves = match groups {
+      Some(gs) => qbe_pkg_unit_waves(gs)
+      None => []
     }
+    let join = fn(lo : Int, hi : Int) -> Bool {
+      let mut ok = true
+      if fork_slices {
+        for si in lo..<hi {
+          let path = drv_ws_requests_path(prefix, si)
+          match (fs_read(world, path), groups) {
+            (Ok(txt), Some(gs)) => qbe_pkg_groups_request(gs, si, drv_split_lines(txt))
+            _ => ok = false
+          }
+          let _ = fs_remove(world, path)
+        }
+      }
+      ok
+    }
+    let staged = drv_ws_run_slices(world, waves, if fork_slices { concurrency } else { 1 }, cache, stage, prefix, parent, tasks, events, pkg_idx, pkg_gen, slq_prefix, metrics, join, stage_one)
     let syms_parts : Option[Array[String]] = if stage_slice_syms {
-      if staged is Ok(_) && monos_ok {
+      if staged is Ok(_) {
         drv_ws_collect_slice_syms(world, prefix, count)
       } else {
         let _ = drv_ws_collect_slice_syms(world, prefix, count)
@@ -1179,10 +1247,6 @@ fn drv_ws_emit_package(
       None
     }
     match staged {
-      Ok((st, _)) if !monos_ok => {
-        if slq_prefix == "" { drv_remove_files(world, st.ssas, 0) }
-        Err("ERR\nmissing slice monos")
-      }
       Ok((st, _)) if syms && syms_parts is None => {
         if slq_prefix == "" { drv_remove_files(world, st.ssas, 0) }
         Err("ERR\nmissing slice syms")
@@ -2325,6 +2389,14 @@ let WS_FORK_PREPARSE_TAG : Int = 268435456
 let WS_FORK_PREWARM_TAG : Int = 536870912
 ///|
 let WS_FORK_SLICE_READY_TAG : Int = 805306368
+
+///|
+/// Slices and packages one `WS_FORK_SLICE_READY_TAG` event can name. Beyond them
+/// QBE only starts later: the notice is advisory.
+let WS_FORK_SLICE_MAX : Int = 64
+
+///|
+let WS_FORK_SLICE_MAX_PKGS : Int = 4194304
 
 ///|
 let WS_FORK_STUB_READY_TAG : Int = 1073741824
@@ -5293,8 +5365,8 @@ fn drv_ws_run_dag_ex(
     }
     if done_idx >= WS_FORK_SLICE_READY_TAG && done_idx < WS_FORK_STUB_READY_TAG {
       let code = done_idx - WS_FORK_SLICE_READY_TAG
-      let sidx = code / 16
-      let si = code % 16
+      let sidx = code / WS_FORK_SLICE_MAX
+      let si = code % WS_FORK_SLICE_MAX
       if sidx < 0 || sidx >= n || sidx >= min_fail_idx || fork_worker_of_idx[sidx] < 0 ||
         !allow_split || is_wasm || !has_qbe_overlap || min_fail_idx < n || qbe_err != "" { return true }
       let path = stage_dir + "/fork_slq_" + sidx.to_string() + "_" + si.to_string() + ".txt"
@@ -7336,6 +7408,9 @@ fn drv_build_nodes_objects_entry(
   }
   drv_diag_ws_close(diag, diag_ws, nodes, topo.order)
   let pion_groups : Array[(String, Int)] = []
+  // Units of the same generic instances (or of none) share one object, in one
+  // package or across two. It is linked once and counts for the first package.
+  let linked : Map[String, Bool] = Map([])
   k = 0
   while k < n {
     let is_entry = k == n - 1
@@ -7345,10 +7420,11 @@ fn drv_build_nodes_objects_entry(
     }
     let olist = dag.pkg_obj_lists[k]
     let first_obj = obj_paths.length()
-    if olist.length() > 0 {
-      for op in olist { obj_paths.push(op) }
-    } else {
-      obj_paths.push(dag.pkg_obj_paths[k])
+    for op in if olist.length() > 0 { olist } else { [dag.pkg_obj_paths[k]] } {
+      if !linked.contains(op) {
+        linked.set(op, true)
+        obj_paths.push(op)
+      }
     }
     pion_groups.push((nodes[topo.order[k]].source_id, obj_paths.length() - first_obj))
     k = k + 1

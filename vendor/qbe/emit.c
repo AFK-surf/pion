@@ -6,7 +6,9 @@ enum {
 	SecBss,
 };
 
-static int
+/* A name other objects of the program may use but nothing outside it: hidden
+ * (ELF) or private extern (Mach-O), so it takes no room in the export trie. */
+int
 is_pion_internal_sym(const char *n)
 {
 	return strncmp(n, "pion_pkg_", 9) == 0 ||
@@ -141,8 +143,8 @@ emitlnk(char *n, Lnk *l, int s, FILE *f)
 		}
 	} else if (l->export) {
 		fprintf(f, ".globl %s%s\n", pfx, n);
-		if (!T.apple && !T.windows && is_pion_internal_sym(n))
-			fprintf(f, ".hidden %s%s\n", pfx, n);
+		if (!T.windows && is_pion_internal_sym(n))
+			fprintf(f, T.apple ? ".private_extern %s%s\n" : ".hidden %s%s\n", pfx, n);
 	}
 	fprintf(f, "%s%s%s:\n", pfx, n, sfx);
 }
