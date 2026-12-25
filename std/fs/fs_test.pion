@@ -4828,3 +4828,196 @@ test "the use counts of SharedMap handles never share a cache line" (w : World) 
   }
   check(!is_mapped(m), "unmapped")
 }
+
+test "MapView: pin_map, unpin_map, with_map, boundary values and cross-page access" (w : World) {
+  let root = w_root(w, "map-view")
+  let f = w_open_rw(w, join(root, "f"))
+  must(set_len(w, f, 65536L), "set_len")
+  let m = must(map_shared(w, f, 0L, 65536), "map")
+  // Shared file mapping across page boundaries.
+  let v = pin_map(w, m)
+  check(v.length() == 65536, "length")
+  v.store_u32(0, 0xDEADBEEFU)
+  v.store_u32(4092, 0xCAFEBABEU)
+  v.store_u32(4096, 0x12345678U)
+  v.store_u32(65532, 0xFFFFFFFFU)
+  v.store_u16(6, 65535)
+  v.store_u16(4, 258)
+  v.store_u16(65530, 0)
+  check(v.load_u32(0) == 0xDEADBEEFU, "first u32")
+  check(v.load_u32(4092) == 0xCAFEBABEU && v.load_u32(4096) == 0x12345678U, "cross-page u32")
+  check(v.load_u32(65532) == 0xFFFFFFFFU, "last u32 all bits")
+  check(v.load_u16(4) == 258 && v.load_u16(6) == 65535, "u16 neighbours")
+  check(v.load_u32(4) == 0xFFFF0102U, "u16 halves of a word")
+  check(v.load_u16(65530) == 0, "u16 zero")
+  // Cross-page read/write and zero-length copy while pinned.
+  let payload = "0123456789abcdef".to_bytes()
+  v.write(4088, payload, 0, 16)
+  let got = Bytes::new(16)
+  v.read(4088, got, 0, 16)
+  check(got == payload, "cross-page copy")
+  v.write(65536, payload, 0, 0)
+  v.read(65536, got, 0, 0)
+  // Visible through SharedMap as well after a barrier.
+  memory_barrier()
+  check(map_load_u32(w, m, 0) == 0xDEADBEEFU, "visible on SharedMap")
+  // Alias copy shares `mut len`: unpin_map zeroes it and is idempotent.
+  let alias = v
+  must(unpin_map(w, v), "unpin")
+  check(v.length() == 0 && alias.length() == 0, "length zeroed on all copies")
+  must(unpin_map(w, v), "unpin idempotent")
+  must(unpin_map(w, alias), "unpin alias idempotent")
+  check(is_mapped(m), "original handle still mapped")
+  // with_map on an anonymous mapping, including explicit idempotent unpin inside op.
+  let anon = must(map_anonymous(w, 8192), "anon")
+  let sum = with_map(w, anon, fn(av : MapView) -> UInt {
+    check(av.length() == 8192, "anon length")
+    av.store_u32(0, 10U)
+    av.store_u32(4096, 20U)
+    av.store_u16(8190, 42)
+    av.load_u32(0) + av.load_u32(4096) + av.load_u16(8190).reinterpret_as_uint()
+  })
+  check(sum == 72U, "with_map result")
+  let escaped = with_map(w, anon, fn(av : MapView) -> MapView {
+    av.store_u32(8, 99U)
+    check(av.load_u32(8) == 99U, "inside with_map")
+    av
+  })
+  check(escaped.length() == 0, "escaped view zeroed")
+  check(is_mapped(anon), "anon still mapped")
+  must(unmap(w, anon), "unmap anon")
+  check(!is_mapped(anon), "anon unmapped")
+  must(unmap(w, m), "unmap")
+  check(!is_mapped(m), "file map unmapped")
+  must(close(w, f), "close")
+  must(remove_all(w, root), "cleanup")
+}
+
+test "MapView: outlives cross-thread unmap and unmaps when last view ends" (w : World) {
+  let m = must(map_anonymous(w, 4096), "map")
+  let v = pin_map(w, m)
+  v.store_u32(0, 0xA5A55A5AU)
+  v.store_u16(4, 54321)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      must(unmap(w, m), "unmap on worker")
+    })
+  })
+  check(is_mapped(m), "pinned view keeps mapping alive")
+  check(v.load_u32(0) == 0xA5A55A5AU && v.load_u16(4) == 54321, "readable after SharedMap unmap")
+  v.store_u32(8, 77U)
+  check(v.load_u32(8) == 77U, "writable after SharedMap unmap")
+  must(unpin_map(w, v), "unpin last view")
+  check(v.length() == 0 && !is_mapped(m), "unmapped when last view ends")
+  must(unpin_map(w, v), "unpin again")
+  // share_map + pin_map: unmapping both handles leaves the view valid until unpin_map.
+  let m2 = must(map_anonymous(w, 4096), "map2")
+  let m2b = share_map(w, m2)
+  let v2 = pin_map(w, m2b)
+  v2.store_u32(0, 0x13579BDFU)
+  must(unmap(w, m2), "unmap m2")
+  check(is_mapped(m2) && v2.load_u32(0) == 0x13579BDFU, "alive with m2b and v2")
+  must(unmap(w, m2b), "unmap m2b")
+  check(is_mapped(m2) && v2.load_u32(0) == 0x13579BDFU, "alive with v2 alone")
+  must(unpin_map(w, v2), "unpin v2")
+  check(!is_mapped(m2), "unmapped after all handles and views end")
+}
+
+test "MapView: SharedMap fast path handles high-bit values and closed status" (w : World) {
+  let m = must(map_anonymous(w, 4096), "map")
+  map_store_u32(w, m, 0, 0xFFFFFFFFU)
+  check(map_load_u32(w, m, 0) == 0xFFFFFFFFU, "u32 max")
+  map_store_u32(w, m, 4, 0x80000000U)
+  check(map_load_u32(w, m, 4) == 0x80000000U, "u32 sign bit")
+  map_store_u16(w, m, 8, 65535)
+  check(map_load_u16(w, m, 8) == 65535, "u16 max")
+  map_store_u16(w, m, 10, 0)
+  check(map_load_u16(w, m, 10) == 0, "u16 min")
+  let c = must(map_anonymous(w, 4096), "map close status")
+  map_store_u32(w, c, 0, 0xDEADBEEFU)
+  map_store_u16(w, c, 4, 0xABCD)
+  check(unsafe { c_fs_map_load_u32_sc(c.users, c.addr) } == 0xDEADBEEFL, "sc u32 ok")
+  check(unsafe { c_fs_map_load_u16_sc(c.users, c.addr + 4L) } == 0xABCD, "sc u16 ok")
+  check(unsafe { c_fs_map_store_u32_sc(c.users, c.addr, 0xCAFEBABEU) } == 0, "sc store u32 ok")
+  check(unsafe { c_fs_map_store_u16_sc(c.users, c.addr + 4L, 0x1234) } == 0, "sc store u16 ok")
+  let _ = unsafe { c_fs_map_count_or(c.users, HANDLE_CLOSED) }
+  check(is_mapped(c), "still mapped before release")
+  check(unsafe { c_fs_map_load_u32_sc(c.users, c.addr) } == -1L, "closed u32 load returns -1")
+  check(unsafe { c_fs_map_load_u16_sc(c.users, c.addr + 4L) } == -1, "closed u16 load returns -1")
+  check(unsafe { c_fs_map_store_u32_sc(c.users, c.addr, 1U) } == -1, "closed u32 store returns -1")
+  check(unsafe { c_fs_map_store_u16_sc(c.users, c.addr + 4L, 1) } == -1, "closed u16 store returns -1")
+  must(release_map(c), "release c")
+  must(unmap(w, m), "unmap m")
+  check(!is_mapped(c) && !is_mapped(m), "all unmapped")
+}
+
+test "MapView: Mutex[MapView] works across threads via with_lock" (w : World) {
+  let m = must(map_anonymous(w, 4096), "map")
+  let mu = Mutex::new(pin_map(w, m))
+  scope(w, fn(s : Scope) -> Unit {
+    let mut k = 0
+    while k < 4 {
+      spawn(s, fn() -> Unit {
+        let mut i = 0
+        while i < 500 {
+          mu.with_lock(fn(v : MapView) -> Unit {
+            v.store_u32(0, v.load_u32(0) + 1U)
+          })
+          i = i + 1
+        }
+      })
+      k = k + 1
+    }
+  })
+  mu.with_lock(fn(v : MapView) -> Unit {
+    check(v.load_u32(0) == 2000U, "mutex sum")
+    must(unpin_map(w, v), "unpin inside lock")
+  })
+  check(is_mapped(m), "SharedMap still mapped")
+  must(unmap(w, m), "unmap")
+  check(!is_mapped(m), "unmapped")
+}
+
+test "MapView: concurrent pin_map, load_u32, unpin_map and unmap interleaving" (w : World) {
+  let rounds = 200
+  let ch : Channel[SharedMap] = Channel::new(1)
+  let ack : Channel[Int] = Channel::new(1)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let mut i = 0
+      while i < rounds {
+        let m2 = match ch.recv() {
+          Some(m) => m
+          None => panic("ch closed early")
+        }
+        let want = 0x10000U + i.reinterpret_as_uint()
+        let v = pin_map(w, m2)
+        check(v.load_u32(0) == want, "worker load before unmap")
+        must(unmap(w, m2), "worker unmap")
+        check(v.load_u32(0) == want, "worker load after own unmap")
+        must(unpin_map(w, v), "worker unpin")
+        let _ = ack.send(i)
+        i = i + 1
+      }
+    })
+    let mut i = 0
+    while i < rounds {
+      let m = must(map_anonymous(w, 4096), "map")
+      let want = 0x10000U + i.reinterpret_as_uint()
+      map_store_u32(w, m, 0, want)
+      let m2 = share_map(w, m)
+      let _ = ch.send(m2)
+      let v = pin_map(w, m)
+      check(v.load_u32(0) == want, "main load before unmap")
+      must(unmap(w, m), "main unmap")
+      check(v.load_u32(0) == want, "main load after own unmap")
+      must(unpin_map(w, v), "main unpin")
+      match ack.recv() {
+        Some(got) => check(got == i, "round ack")
+        None => panic("ack closed early")
+      }
+      check(!is_mapped(m), "unmapped after both handles and views end")
+      i = i + 1
+    }
+  })
+}

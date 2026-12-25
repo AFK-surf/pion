@@ -7,6 +7,7 @@
 #define PION_FS_SHARED_MAP_H
 
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 #if defined(__GNUC__) || defined(__clang__)
@@ -75,6 +76,75 @@ int32_t pion_fs_std_map_load_u16(int64_t at) {
 
 void pion_fs_std_map_store_u16(int64_t at, int32_t v) {
     FS_MAP_PUT_SC(uint16_t, (uintptr_t)at, (uint16_t)v);
+}
+
+/* Shared reference count for the set of `SharedMap` handles (counted as 1
+ * while `handles > 0`) plus each live pinned `MapView` (1 each). Stored as an
+ * opaque `int64_t` address so `MapView` carries only copyable fields besides
+ * `mut len` and `pin_map` is inferred `@pion-fresh`. */
+int64_t pion_fs_std_map_ctrl_new(void) {
+    int32_t *p = (int32_t *)malloc(sizeof(int32_t));
+    if (!p) return 0;
+    *p = 1;
+    return (int64_t)(uintptr_t)p;
+}
+
+void pion_fs_std_map_ctrl_free(int64_t ctrl) {
+    free((void *)(uintptr_t)ctrl);
+}
+
+#define FS_MAP_HANDLE_CLOSED (1 << 30) /* must match HANDLE_CLOSED in fs.pion */
+
+/* Checked single-call fast paths for `SharedMap` word accesses: enter,
+ * perform the sequentially consistent access, and leave in one FFI call.
+ * Returns -1 when the handle is closed, 0 (or the value) on success, and sets
+ * the release flag (1 for stores, 0x10000 for u16, 1LL << 32 for u32) when
+ * this call was the last user of a closed handle and Pion must call
+ * `release_map`. */
+int64_t pion_fs_std_map_load_u32_sc(int64_t users, int64_t at) {
+    if (FS_MAP_ADD((uintptr_t)users, 1) >= FS_MAP_HANDLE_CLOSED) return -1;
+    uint32_t v;
+    FS_MAP_GET_SC(uint32_t, v, (uintptr_t)at);
+    int32_t prev = FS_MAP_ADD((uintptr_t)users, -1);
+    return prev == FS_MAP_HANDLE_CLOSED + 1 ? (((int64_t)1 << 32) | (int64_t)v) : (int64_t)v;
+}
+
+int32_t pion_fs_std_map_store_u32_sc(int64_t users, int64_t at, uint32_t v) {
+    if (FS_MAP_ADD((uintptr_t)users, 1) >= FS_MAP_HANDLE_CLOSED) return -1;
+    FS_MAP_PUT_SC(uint32_t, (uintptr_t)at, v);
+    return FS_MAP_ADD((uintptr_t)users, -1) == FS_MAP_HANDLE_CLOSED + 1 ? 1 : 0;
+}
+
+int32_t pion_fs_std_map_load_u16_sc(int64_t users, int64_t at) {
+    if (FS_MAP_ADD((uintptr_t)users, 1) >= FS_MAP_HANDLE_CLOSED) return -1;
+    uint16_t v;
+    FS_MAP_GET_SC(uint16_t, v, (uintptr_t)at);
+    int32_t prev = FS_MAP_ADD((uintptr_t)users, -1);
+    return prev == FS_MAP_HANDLE_CLOSED + 1 ? (0x10000 | (int32_t)v) : (int32_t)v;
+}
+
+int32_t pion_fs_std_map_store_u16_sc(int64_t users, int64_t at, int32_t v) {
+    if (FS_MAP_ADD((uintptr_t)users, 1) >= FS_MAP_HANDLE_CLOSED) return -1;
+    FS_MAP_PUT_SC(uint16_t, (uintptr_t)at, (uint16_t)v);
+    return FS_MAP_ADD((uintptr_t)users, -1) == FS_MAP_HANDLE_CLOSED + 1 ? 1 : 0;
+}
+
+/* Relaxed word accesses for a pinned `!Send` `MapView`: ordered only by
+ * `pion_fs_std_map_barrier` or external locks, as with `map_read`/`map_write`. */
+uint32_t pion_fs_std_map_load_u32_relaxed(int64_t at) {
+    return FS_MAP_GET(uint32_t, (uintptr_t)at);
+}
+
+void pion_fs_std_map_store_u32_relaxed(int64_t at, uint32_t v) {
+    FS_MAP_PUT(uint32_t, (uintptr_t)at, v);
+}
+
+int32_t pion_fs_std_map_load_u16_relaxed(int64_t at) {
+    return FS_MAP_GET(uint16_t, (uintptr_t)at);
+}
+
+void pion_fs_std_map_store_u16_relaxed(int64_t at, int32_t v) {
+    FS_MAP_PUT(uint16_t, (uintptr_t)at, (uint16_t)v);
 }
 
 void pion_fs_std_map_barrier(void) {

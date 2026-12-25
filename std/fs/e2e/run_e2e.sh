@@ -309,6 +309,7 @@ except Exception:
 
 app, tmp = sys.argv[1], sys.argv[2]
 outside = "is outside the SharedMap of 4096 bytes or not aligned to"
+voutside = "is outside the MapView of 4096 bytes or not aligned to"
 cases = [
     ("past-end", f"4 bytes at 4096 {outside} 4"),
     ("before-start", f"4 bytes at -4 {outside} 4"),
@@ -328,6 +329,24 @@ cases = [
     ("shared-after-unmap", "4 bytes at 8 of a SharedMap of 4096 bytes after unmap"),
     ("anonymous-past-end", f"4 bytes at 4096 {outside} 4"),
     ("anonymous-after-unmap", "4 bytes at 0 of a SharedMap of 4096 bytes after unmap"),
+    ("view-past-end", f"4 bytes at 4096 {voutside} 4"),
+    ("view-before-start", f"4 bytes at -4 {voutside} 4"),
+    ("view-store-past-end", f"2 bytes at 4096 {voutside} 2"),
+    ("view-unaligned-u32", f"4 bytes at 2 {voutside} 4"),
+    ("view-unaligned-u16", f"2 bytes at 1 {voutside} 2"),
+    ("view-u16-value", "MapView::store_u16 of 65536"),
+    ("view-copy-past-end", f"8 bytes at 4089 {voutside} 1"),
+    ("view-copy-overflow", f"8 bytes at 2147483647 {voutside} 1"),
+    ("view-copy-past-buffer", "copy of 8 bytes at 1 of a buffer of 8 bytes"),
+    ("view-copy-negative", "copy of -1 bytes"),
+    ("view-read-only-buffer", "cannot mutate read-only mmap Bytes"),
+    ("view-after-unpin", "4 bytes at 0 of a MapView of 4096 bytes after unpin"),
+    ("view-after-unpin-u16", "2 bytes at 0 of a MapView of 4096 bytes after unpin"),
+    ("view-zero-read-after-unpin", "0 bytes at 0 of a MapView of 4096 bytes after unpin"),
+    ("view-zero-write-after-unpin", "0 bytes at 0 of a MapView of 4096 bytes after unpin"),
+    ("view-escape-with-map", "4 bytes at 0 of a MapView of 4096 bytes after unpin"),
+    ("view-escape-with-map-zero-write", "0 bytes at 0 of a MapView of 4096 bytes after unpin"),
+    ("pin-after-unmap", "0 bytes at 0 of a SharedMap of 4096 bytes after unmap"),
 ]
 
 def check_one(item):
@@ -349,7 +368,128 @@ if errs:
     sys.stderr.write("\n".join(errs) + "\n")
     sys.exit(1)
 PY
-echo "[SUMMARY] std/fs shared mapping: 18 misuses refused"
+echo "[SUMMARY] std/fs shared mapping: 36 misuses refused"
+
+# 16c. Compile-time negative checks: MapView is !Send (cannot be captured by
+#      spawn or sent through a Channel).
+NEG_ROOT="$ROOT_DIR"
+if [ "$IS_WIN" = 1 ] && command -v cygpath >/dev/null 2>&1; then
+  NEG_ROOT=$(cygpath -m "$ROOT_DIR")
+fi
+for NEG in spawn chan; do
+  NEG_DIR="$TMP_DIR/neg_view_$NEG"
+  NEG_DIR_ARG="$NEG_DIR"
+  if [ "$IS_WIN" = 1 ] && command -v cygpath >/dev/null 2>&1; then
+    NEG_DIR_ARG=$(cygpath -m "$NEG_DIR")
+  fi
+  mkdir -p "$NEG_DIR/src"
+  printf '[package]\nname = "neg_view_%s"\nversion = "0.1.0"\n\n[dependencies]\nfs = { path = "%s/std/fs" }\n' "$NEG" "$NEG_ROOT" > "$NEG_DIR/pion.toml"
+  if [ "$NEG" = spawn ]; then
+    cat > "$NEG_DIR/src/main.pion" <<'PION'
+import "fs"
+
+pub fn main(w : World) -> Int {
+  let m = match fs::map_anonymous(w, 4096) {
+    Ok(m) => m
+    Err(e) => panic(e.message)
+  }
+  let v = fs::pin_map(w, m)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let _ = v.load_u32(0)
+    })
+  })
+  let _ = fs::unpin_map(w, v)
+  let _ = fs::unmap(w, m)
+  0
+}
+PION
+  else
+    cat > "$NEG_DIR/src/main.pion" <<'PION'
+import "fs"
+
+pub fn main(w : World) -> Int {
+  let m = match fs::map_anonymous(w, 4096) {
+    Ok(m) => m
+    Err(e) => panic(e.message)
+  }
+  let v = fs::pin_map(w, m)
+  let ch : Channel[fs::MapView] = Channel::new(1)
+  let _ = ch.send(v)
+  let _ = fs::unpin_map(w, v)
+  let _ = fs::unmap(w, m)
+  0
+}
+PION
+  fi
+  NEG_OUT=$("$PIONC" check --json "$NEG_DIR_ARG" 2>&1) && fail "MapView !Send check ($NEG) unexpectedly succeeded: $NEG_OUT"
+  case "$NEG_OUT" in
+    *"E_NOT_SEND"*) ;;
+    *) fail "MapView !Send check ($NEG) failed without E_NOT_SEND diagnostic: $NEG_OUT" ;;
+  esac
+done
+echo "[SUMMARY] std/fs shared mapping: MapView !Send compile-time checks refused (spawn, channel)"
+
+# 16d. Compile-time negative checks: MapView and SharedMap fields are private
+#      (cannot be mutated, constructed, or updated from outside std/fs).
+for NEG in mutate_len construct_view update_map; do
+  NEG_DIR="$TMP_DIR/neg_priv_$NEG"
+  NEG_DIR_ARG="$NEG_DIR"
+  if [ "$IS_WIN" = 1 ] && command -v cygpath >/dev/null 2>&1; then
+    NEG_DIR_ARG=$(cygpath -m "$NEG_DIR")
+  fi
+  mkdir -p "$NEG_DIR/src"
+  printf '[package]\nname = "neg_priv_%s"\nversion = "0.1.0"\n\n[dependencies]\nfs = { path = "%s/std/fs" }\n' "$NEG" "$NEG_ROOT" > "$NEG_DIR/pion.toml"
+  if [ "$NEG" = mutate_len ]; then
+    cat > "$NEG_DIR/src/main.pion" <<'PION'
+import "fs"
+
+pub fn main(w : World) -> Int {
+  let m = match fs::map_anonymous(w, 4096) {
+    Ok(m) => m
+    Err(e) => panic(e.message)
+  }
+  let v = fs::pin_map(w, m)
+  v.len = 4096
+  let _ = fs::unpin_map(w, v)
+  let _ = fs::unmap(w, m)
+  0
+}
+PION
+  elif [ "$NEG" = construct_view ]; then
+    cat > "$NEG_DIR/src/main.pion" <<'PION'
+import "fs"
+
+pub fn main(w : World) -> Int {
+  let _ = w
+  let v = fs::MapView::{ addr: 0L, len: 4, orig_len: 4, ctrl: 0L }
+  let _ = v.length()
+  0
+}
+PION
+  else
+    cat > "$NEG_DIR/src/main.pion" <<'PION'
+import "fs"
+
+pub fn main(w : World) -> Int {
+  let m = match fs::map_anonymous(w, 4096) {
+    Ok(m) => m
+    Err(e) => panic(e.message)
+  }
+  let m2 = fs::SharedMap::{ ..m, len: 1000000 }
+  let _ = fs::unmap(w, m2)
+  let _ = fs::unmap(w, m)
+  0
+}
+PION
+  fi
+  NEG_OUT=$("$PIONC" check --json "$NEG_DIR_ARG" 2>&1) && fail "MapView/SharedMap privacy check ($NEG) unexpectedly succeeded: $NEG_OUT"
+  case "$NEG_OUT" in
+    *"E_PRIVATE_FIELD"*) ;;
+    *) fail "MapView/SharedMap privacy check ($NEG) failed without E_PRIVATE_FIELD diagnostic: $NEG_OUT" ;;
+  esac
+done
+echo "[SUMMARY] std/fs shared mapping: MapView/SharedMap E_PRIVATE_FIELD compile-time checks refused (mutate_len, construct_view, update_map)"
 
 # 17. A program that imports fs but maps nothing pays nothing for mappings:
 #     its sections are as large as with a copy of fs that has none.
