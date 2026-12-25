@@ -189,9 +189,13 @@ def green(names, runs):
 
 
 def label(name):
-    for word, tag in (("Windows", "ci:windows"), ("macOS", "ci:macos"), ("ARM64", "ci:arm64")):
+    # ci-macos.yml runs when its label is added, never on a push; ci.yml reads the
+    # labels a pull request has when it is pushed.
+    for word, hint in (("Windows", "label ci:windows, then push"),
+                       ("macOS", "push, then add/re-add label ci:macos"),
+                       ("ARM64", "label ci:arm64, then push")):
         if word in name:
-            return " (label %s, then push)" % tag
+            return " (%s)" % hint
     return ""
 
 
@@ -600,8 +604,22 @@ def self_test():
     _, why = decide_upstream_fix(fix, evidence(head_runs=head_runs("skipped")))
     if win not in why or "ci:windows" not in why:
         sys.exit("[FAIL] missing job named: " + why)
+
+    hints = [
+        (win, " (label ci:windows, then push)"),
+        (mac, " (push, then add/re-add label ci:macos)"),
+        ("macOS ARM64 / " + mac, " (push, then add/re-add label ci:macos)"),
+        ("Linux ARM64 E2E", " (label ci:arm64, then push)"),
+        ("Linux x86_64", ""),
+    ]
+    for name, expected in hints:
+        if label(name) != expected:
+            sys.exit("[FAIL] label hint of %s: %r" % (name, label(name)))
+    _, why = decide_upstream_fix(fix, evidence(head_runs=head_runs()[:1]))
+    if mac + " (push, then add/re-add label ci:macos)" not in why:
+        sys.exit("[FAIL] missing macOS job named: " + why)
     print("[PASS] ci-requeue-check: %d cases" % (len(cases) + len(queue) + len(starvation) + 1 +
-                                                len(post_complete) + 1 + len(upstream) + 1))
+                                                len(post_complete) + 1 + len(upstream) + 1 + len(hints) + 1))
 
 
 def main():
