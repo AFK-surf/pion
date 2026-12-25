@@ -24,7 +24,8 @@ means "everything runs, no stress loops".
       on.push.paths-ignore lists exactly the patterns of scripts/ci-ignored-paths.txt,
       in order; pull_request and merge_group carry no path filter; every cross-zig
       cache key hashes the same files, ZIG_KEY_INPUTS among them, and the `changes`
-      sparse checkout holds every file PION_CACHE_PREFIXES hashes.
+      sparse checkout holds every file PION_CACHE_PREFIXES hashes; no Windows job
+      calls hashFiles (it would not match `changes`, which runs on Linux).
   python3 scripts/ci-changes.py self-test
 """
 import os, re, subprocess, sys, tempfile
@@ -206,6 +207,68 @@ def required_step_order(text):
     return errs
 
 
+WIN_QBE_OUTPUT = "qbe_windows_x86_64_prefix"
+WIN_QBE_REF = "${{ needs.changes.outputs.%s }}" % WIN_QBE_OUTPUT
+
+
+def windows_key_errors(text):
+    """hashFiles(...) on Windows never matches the same call in `changes`, which runs
+    on Linux: Git checks text out as CRLF there and the glob order ignores case. So a
+    Windows job calls no hashFiles, and it restores and saves the QBE cache under the
+    prefix `changes` hashed, emits from its `decide` step and exports as a job output."""
+    jobs = dict(re.findall(r"^  ([\w-]+):[ \t]*\n((?:    .*\n|[ \t]*\n|[ \t]*#.*\n)+)", text, re.M))
+    errs = []
+    for name, job in jobs.items():
+        runs_on = re.search(r"^    runs-on:(.*\n(?:      .*\n)*)", job, re.M)
+        # A runner picked by an expression (a matrix) counts as Windows if the job names one.
+        where = job if runs_on and "${{" in runs_on[1] else runs_on[1] if runs_on else ""
+        if "windows" not in where.lower():
+            continue
+        code = "\n".join(l for l in job.splitlines() if not l.lstrip().startswith("#"))
+        if re.search(r"\bhashFiles\s*\(", code, re.I):
+            errs.append("Windows job `%s` calls hashFiles: it never matches the hash `changes` computes on Linux "
+                        "(CRLF checkout, case-insensitive order); take the prefix from a `changes` output" % name)
+    changes, win = jobs.get("changes", ""), jobs.get("windows-x86_64-bootstrap", "")
+    if "      %s: ${{ steps.decide.outputs.%s }}\n" % (WIN_QBE_OUTPUT, WIN_QBE_OUTPUT) not in changes:
+        errs.append("changes does not export its decide step's %s" % WIN_QBE_OUTPUT)
+    if 'echo "%s=$WIN_QBE" >> "$GITHUB_OUTPUT"\n' % WIN_QBE_OUTPUT not in changes:
+        errs.append("changes does not write %s from PION_CACHE_PREFIXES" % WIN_QBE_OUTPUT)
+    if not re.search(r"^    needs: (?:changes|\[(?:.*[ ,])?changes(?:[ ,].*)?\])$", win, re.M):
+        errs.append("windows-x86_64-bootstrap does not need `changes`, whose QBE prefix its keys use")
+    uses = {"restore": [], "save": []}
+    for step in re.split(r"^      - ", win, flags=re.M)[1:]:
+        action = re.search(r"^(?:        )?uses: actions/cache/(restore|save)@", step, re.M)
+        key = re.search(r"^          key: (.+)$", step, re.M)
+        if action and key and "out/qbe-build" in step:
+            uses[action[1]].append(key[1].strip())
+    want = [WIN_QBE_REF + "${{ steps.qbe_key.outputs.h }}"]
+    if uses != {"restore": want, "save": want}:
+        errs.append("windows-x86_64-bootstrap must restore and save its QBE cache once each under %s (got %r)" % (want[0], uses))
+    return errs
+
+
+def windows_prefix_shell_errors(text):
+    """Run the shell that writes WIN_QBE_OUTPUT (the start of the `decide` step): it must emit
+    exactly the qbe-windows line of PION_CACHE_PREFIXES, and fail when that line is absent or
+    its hash is empty, instead of leaving the Windows job a key nobody looks up."""
+    m = re.search(r"^        id: decide\n(?:        .*\n)*?        run: \|\n((?:          .*\n)+?)          no_reuse\(\) \{\n", text, re.M)
+    if not m:
+        return ["cannot find the shell before no_reuse() in the `decide` step of changes"]
+    good, other = "qbe-windows-x86_64-v1-" + "e" * 64 + "-", "qbe-darwin-arm64-v1-" + "c" * 64 + "-"
+    errs = []
+    for lines, want in (([other, good], "%s=%s\n" % (WIN_QBE_OUTPUT, good)), ([other], ""),
+                        ([other, good.replace("e" * 64, "")], "")):
+        with tempfile.TemporaryDirectory() as td:
+            out = os.path.join(td, "out")
+            open(out, "w").close()
+            r = subprocess.run(["bash", "-e", "-c", m[1]], capture_output=True, text=True, timeout=30,
+                               env=dict(os.environ, GITHUB_OUTPUT=out, PION_CACHE_PREFIXES="\n".join(lines) + "\n"))
+            got = open(out, encoding="utf-8").read()
+        if got != want or (r.returncode == 0) != bool(want):
+            errs.append("changes' decide step turns PION_CACHE_PREFIXES %r into %r (exit %d), want %r" % (lines, got, r.returncode, want))
+    return errs
+
+
 def cache_prefix_errors(text, macos_text=""):
     """Compare the literal expressions, including hashFiles arguments and their order.
     Read the same two-space job / step layout as the other workflow checks above."""
@@ -215,6 +278,8 @@ def cache_prefix_errors(text, macos_text=""):
     if not block:
         return ["changes is missing PION_CACHE_PREFIXES"]
     declared = [line.strip() for line in block[1].splitlines()]
+    # The Windows job names the declared prefix through a `changes` output.
+    win_qbe = [p for p in declared if p.startswith("qbe-windows-x86_64-")]
     producers = []
     suffix = "${{ steps.zigdigest.outputs.d }}"
     qbe_suffix = "${{ steps.qbe_key.outputs.h }}"
@@ -229,8 +294,10 @@ def cache_prefix_errors(text, macos_text=""):
             value = key[1].strip()
             if value.startswith("cross-zig-") and value.endswith(suffix):
                 producers.append(value[:-len(suffix)])
-            elif value.startswith(("qbe-darwin-arm64-", "qbe-windows-x86_64-")) and value.endswith(qbe_suffix):
+            elif value.startswith("qbe-darwin-arm64-") and value.endswith(qbe_suffix):
                 producers.append(value[:-len(qbe_suffix)])
+            elif value == WIN_QBE_REF + qbe_suffix:
+                producers += win_qbe
             elif value.startswith("qbe-san-linux-") and value.endswith(san_suffix):
                 producers.append(value[:-len(san_suffix)])
             elif value.startswith(("wasm-plugin-wasmi-", "msys2-")):
@@ -341,7 +408,7 @@ def check_workflow(path):
     macos_path = os.path.join(os.path.dirname(os.path.abspath(path)), "macos-lanes.yml")
     macos_text = open(macos_path, encoding="utf-8").read() if os.path.isfile(macos_path) else ""
     f = workflow_filters(text)
-    errs = required_step_order(text) + cache_prefix_errors(text, macos_text) + link_line_delegation_errors(path)
+    errs = required_step_order(text) + cache_prefix_errors(text, macos_text) + windows_key_errors(text) + windows_prefix_shell_errors(text) + link_line_delegation_errors(path)
     got = f.get("push", {}).get("paths-ignore")
     if got != patterns():
         errs.append("on.push.paths-ignore of %s must list exactly scripts/ci-ignored-paths.txt, in order "
@@ -357,7 +424,7 @@ def check_workflow(path):
         print("FAIL: ci-changes: " + e)
     if errs:
         sys.exit(1)
-    print("[PASS] ci-changes: %s path filters match scripts/ci-ignored-paths.txt; cache producers match discovery, hash every Zig link input and are in changes' sparse checkout; the verdict runs first in ci-required" % path)
+    print("[PASS] ci-changes: %s path filters match scripts/ci-ignored-paths.txt; cache producers match discovery, hash every Zig link input and are in changes' sparse checkout; no Windows job hashes a key; the verdict runs first in ci-required" % path)
 
 
 def self_test():
@@ -469,7 +536,7 @@ def self_test():
     wf += "  build:\n" + "".join("      - uses: actions/cache/save@v4\n          key: " + p + "${{ steps.zigdigest.outputs.d }}\n" for p in zig)
     wf += "      - uses: actions/cache@v4\n          key: " + wasmi + "\n"
     wf += "".join("      - uses: actions/cache/save@v4\n          key: " + p + "\n" for p in msys2)
-    wf += "      - uses: actions/cache/save@v4\n          key: " + qbe_win + "${{ steps.qbe_key.outputs.h }}\n"
+    wf += "      - uses: actions/cache/save@v4\n          key: " + WIN_QBE_REF + "${{ steps.qbe_key.outputs.h }}\n"
     wf += "".join("      - uses: actions/cache/save@v4\n          key: " + p + "${{ steps.qbe_san_key.outputs.h }}\n" for p in san)
     macos_wf = "  macos-arm64-bootstrap:\n      - uses: actions/cache/save@v4\n          key: " + qbe + "${{ steps.qbe_key.outputs.h }}\n"
     swapped = zig_in.replace("'scripts/ci-zig-libcache.py', 'scripts/ci-cross-zig.sh'",
@@ -497,8 +564,9 @@ def self_test():
             (wf, macos_wf.replace("actions/cache/save@", "actions/cache/restore@"), True),
             (wf, macos_wf.replace("v1-", "v2-"), True),
             (wf.replace("            " + qbe_win + "\n", ""), macos_wf, True),
-            (wf.replace("      - uses: actions/cache/save@v4\n          key: " + qbe_win, "      - uses: actions/cache/restore@v4\n          key: " + qbe_win), macos_wf, True),
-            (wf.replace("key: " + qbe_win, "key: " + qbe_win.replace("v1-", "v2-")), macos_wf, True),
+            (wf.replace("      - uses: actions/cache/save@v4\n          key: " + WIN_QBE_REF, "      - uses: actions/cache/restore@v4\n          key: " + WIN_QBE_REF), macos_wf, True),
+            # The same expression hashed on Windows is another key, whatever its text says.
+            (wf.replace("key: " + WIN_QBE_REF, "key: " + qbe_win), macos_wf, True),
             *((wf.replace("            " + p + "\n", ""), macos_wf, True) for p in san),
             *((wf.replace("save@v4\n          key: " + p, "restore@v4\n          key: " + p), macos_wf, True) for p in san),
             *((wf.replace("key: " + p, "key: " + p.replace("v1-", "v2-")), macos_wf, True) for p in san),
@@ -506,6 +574,49 @@ def self_test():
         if bool(cache_prefix_errors(sample, m_sample)) != want_errors:
             print("FAIL: ci-changes self-test: cache prefix parity %r / %r" % (sample, m_sample))
             bad += 1
+    # Windows jobs: no hashFiles, and one prefix from `changes` to the restore and the save.
+    ref = "          key: " + WIN_QBE_REF + "${{ steps.qbe_key.outputs.h }}\n"
+    cache = "      - uses: actions/cache/%s@v4\n        with:\n          path: |\n            out/qbe-build\n" + ref
+    win_wf = ("jobs:\n  changes:\n    runs-on: ubuntu-latest\n    outputs:\n"
+              "      " + WIN_QBE_OUTPUT + ": ${{ steps.decide.outputs." + WIN_QBE_OUTPUT + " }}\n    steps:\n"
+              "      - run: |\n          K=${{ hashFiles('a') }}\n"
+              '          echo "' + WIN_QBE_OUTPUT + '=$WIN_QBE" >> "$GITHUB_OUTPUT"\n\n'
+              "  # a comment between jobs\n  windows-x86_64-bootstrap:\n    runs-on: windows-latest\n    needs: [changes]\n    steps:\n"
+              + cache % "restore" + "\n      # hashFiles('x') in a comment is fine\n" + cache % "save"
+              + "  other:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo windows\n")
+    hashing = "      - env:\n          K: ${{ hashfiles ('vendor/qbe/**') }}\n        run: true\n"
+    win_key_cases = (
+        ("good", win_wf, False),
+        ("restore hashes", win_wf.replace(ref, "          key: " + qbe_win + "${{ steps.qbe_key.outputs.h }}\n", 1), True),
+        ("both hash", win_wf.replace(ref, "          key: " + qbe_win + "${{ steps.qbe_key.outputs.h }}\n"), True),
+        ("restore and save differ", win_wf.replace(ref, ref.replace("key: ", "key: x-"), 1), True),
+        ("no save", win_wf.replace(cache % "save", ""), True),
+        ("no output", win_wf.replace("      " + WIN_QBE_OUTPUT + ": $", "      other: $"), True),
+        ("output not written", win_wf.replace("=$WIN_QBE", "="), True),
+        ("no needs", win_wf.replace("    needs: [changes]\n", ""), True),
+        ("other Windows job hashes", win_wf + "  win2:\n    runs-on: windows-11-arm\n    steps:\n" + hashing, True),
+        ("runner list hashes", win_wf + "  win3:\n    runs-on:\n      - self-hosted\n      - Windows\n    steps:\n" + hashing, True),
+        ("matrix hashes", win_wf + "  mx:\n    strategy:\n      matrix:\n        os: [windows-latest]\n"
+         "    runs-on: ${{ matrix.os }}\n    steps:\n" + hashing, True),
+        ("Linux job hashes", win_wf + "  lx:\n    runs-on: ubuntu-latest\n    steps:\n" + hashing, False))
+    for name, text, want_errors in win_key_cases:
+        got = windows_key_errors(text)
+        if bool(got) != want_errors:
+            bad += 1
+            print("FAIL: ci-changes self-test: Windows cache keys (%s) -> %s" % (name, got))
+    # The emitting shell itself: the first runs as the workflow has it, the others misbehave.
+    decide = ("        id: decide\n        env:\n          A: b\n        run: |\n%s"
+              '          echo "' + WIN_QBE_OUTPUT + '=$WIN_QBE" >> "$GITHUB_OUTPUT"\n          no_reuse() {\n')
+    grep = "          WIN_QBE=$(printf '%%s\\n' \"$PION_CACHE_PREFIXES\" | grep -xE 'qbe-%s-v[0-9]+-[0-9a-f]{64}-')%s\n"
+    shell_cases = (("good", decide % (grep % ("windows-x86_64", "")), False),
+                   ("miss ignored", decide % (grep % ("windows-x86_64", " || true")), True),
+                   ("wrong line", decide % (grep % ("darwin-arm64", "")), True),
+                   ("no step", "", True))
+    for name, text, want_errors in shell_cases:
+        got = windows_prefix_shell_errors(text)
+        if bool(got) != want_errors:
+            bad += 1
+            print("FAIL: ci-changes self-test: Windows QBE prefix shell (%s) -> %s" % (name, got))
     # link_line_delegation_errors fails closed if link_line.pion disappears or
     # native_link.pion bypasses delegation (missing native_link.pion = sparse checkout).
     with tempfile.TemporaryDirectory() as td:
@@ -587,7 +698,7 @@ def self_test():
         print("FAIL: ci-changes self-test: pull_request path filter not detected")
     if bad:
         sys.exit(1)
-    print("[PASS] ci-changes self-test (%d cases)" % (len(cases) + 5 + 5 + len(win_cases) + len(arm64_cases) + 3 + 11 + 3 + 2))
+    print("[PASS] ci-changes self-test (%d cases)" % (len(cases) + 5 + 5 + len(win_cases) + len(arm64_cases) + 3 + 11 + 3 + 2 + len(win_key_cases) + len(shell_cases)))
 
 
 def main(argv):
