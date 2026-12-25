@@ -111,6 +111,31 @@ fn wait_eof(w : World, fd : Int) -> Unit {
   }
 }
 
+/// The connections of one test server: how many it accepted, how many it closed.
+/// Only the server moves them, so a check never has to know how many a client
+/// was able to make.
+struct Conns {
+  accepted : AtomicInt
+  closed : AtomicInt
+}
+
+fn conns_new() -> Conns {
+  Conns::{ accepted: AtomicInt::new(0), closed: AtomicInt::new(0) }
+}
+
+fn conn_accept(w : World, lfd : Int, conns : Conns) -> Int {
+  let fd = tcp_accept(w, lfd)
+  if fd >= 0 {
+    let _ = conns.accepted.fetch_add(1)
+  }
+  fd
+}
+
+fn conn_close(w : World, fd : Int, conns : Conns) -> Unit {
+  tcp_close(w, fd)
+  let _ = conns.closed.fetch_add(1)
+}
+
 /// `n` repetitions of every byte value 0..255 (NUL, invalid UTF-8, 0x80..0xFF).
 fn all_bytes(n : Int) -> Bytes {
   let b = Bytes::new(256 * n)
@@ -178,11 +203,11 @@ fn parse_i64(s : String) -> Int64 {
 }
 
 /// One origin connection; `false` after `/quit`.
-fn handle_origin(w : World, fd : Int, piece : String, s : Scope, stalls_closed : AtomicInt) -> Bool {
+fn handle_origin(w : World, fd : Int, piece : String, s : Scope, conns : Conns) -> Bool {
   let req = match http::read_http_request(w, fd) {
     Ok(r) => r
     Err(_) => {
-      tcp_close(w, fd)
+      conn_close(w, fd, conns)
       return true
     }
   }
@@ -190,7 +215,7 @@ fn handle_origin(w : World, fd : Int, piece : String, s : Scope, stalls_closed :
   let mut out = ""
   if p == "/quit" {
     let _ = tcp_write(w, fd, http_resp("200 OK", "", "bye"))
-    tcp_close(w, fd)
+    conn_close(w, fd, conns)
     return false
   } else if p == "/cl" {
     out = http_resp("200 OK", "Content-Type: text/plain\r\n", "hello-cl")
@@ -222,8 +247,7 @@ fn handle_origin(w : World, fd : Int, piece : String, s : Scope, stalls_closed :
         let _ = STALLS.fetch_add(1)
       }
       wait_eof(w, fd)
-      tcp_close(w, fd)
-      let _ = stalls_closed.fetch_add(1)
+      conn_close(w, fd, conns)
     })
     return true
   } else if p == "/stall-body" {
@@ -234,13 +258,12 @@ fn handle_origin(w : World, fd : Int, piece : String, s : Scope, stalls_closed :
         let _ = STALLS.fetch_add(1)
       }
       wait_eof(w, fd)
-      tcp_close(w, fd)
-      let _ = stalls_closed.fetch_add(1)
+      conn_close(w, fd, conns)
     })
     return true
   } else if p == "/big" || p == "/bigchunked" {
     send_big(w, fd, parse_i64(q(req, "n")), p == "/bigchunked", piece)
-    tcp_close(w, fd)
+    conn_close(w, fd, conns)
     return true
   } else if p == "/allbytes" || p == "/allbytes-chunked" {
     let body = all_bytes(parse_i64(q(req, "n")).to_int()).to_string()
@@ -330,18 +353,18 @@ fn handle_origin(w : World, fd : Int, piece : String, s : Scope, stalls_closed :
   if out.length() > 0 {
     let _ = tcp_write(w, fd, out)
   }
-  tcp_close(w, fd)
+  conn_close(w, fd, conns)
   true
 }
 
-fn serve_origin(w : World, lfd : Int, piece : String, stalls_closed : AtomicInt) -> Unit {
+fn serve_origin(w : World, lfd : Int, piece : String, conns : Conns) -> Unit {
   scope(w, fn(s : Scope) -> Unit {
     while true {
-      let fd = tcp_accept(w, lfd)
+      let fd = conn_accept(w, lfd, conns)
       if fd < 0 {
         return
       }
-      if !handle_origin(w, fd, piece, s, stalls_closed) {
+      if !handle_origin(w, fd, piece, s, conns) {
         return
       }
     }
@@ -361,10 +384,10 @@ fn relay(w : World, from : Int, to : Int) -> Unit {
 /// Forward proxy: answers absolute-form requests itself (echoing the request
 /// line and `Proxy-Authorization`) and tunnels `CONNECT` to `localhost`
 /// when it carries `Basic dTpw` (`u:p`), else answers 407.
-fn serve_proxy(w : World, lfd : Int, hits : AtomicInt, stall_closed : AtomicInt) -> Unit {
+fn serve_proxy(w : World, lfd : Int, hits : AtomicInt, conns : Conns) -> Unit {
   scope(w, fn(s : Scope) -> Unit {
     while true {
-      let fd = tcp_accept(w, lfd)
+      let fd = conn_accept(w, lfd, conns)
       if fd < 0 {
         return
       }
@@ -372,7 +395,7 @@ fn serve_proxy(w : World, lfd : Int, hits : AtomicInt, stall_closed : AtomicInt)
         Ok(req) =>
         if req.path == "/quit" {
           let _ = tcp_write(w, fd, http_resp("200 OK", "", "bye"))
-          tcp_close(w, fd)
+          conn_close(w, fd, conns)
           return
         } else {
           let _ = hits.fetch_add(1)
@@ -381,8 +404,7 @@ fn serve_proxy(w : World, lfd : Int, hits : AtomicInt, stall_closed : AtomicInt)
             if req.path == "stall.invalid:443" {
               spawn(s, fn() -> Unit {
                 wait_eof(w, fd)
-                tcp_close(w, fd)
-                let _ = stall_closed.fetch_add(1)
+                conn_close(w, fd, conns)
               })
               continue
             } else if auth != "Basic dTpw" && auth != "Basic dTI6cA==" {
@@ -415,7 +437,7 @@ fn serve_proxy(w : World, lfd : Int, hits : AtomicInt, stall_closed : AtomicInt)
         }
         Err(_) => ()
       }
-      tcp_close(w, fd)
+      conn_close(w, fd, conns)
     }
   })
 }
@@ -482,22 +504,20 @@ fn serve_socks_case(w : World, fd : Int, endpoint : String, port : Int, auth : S
 /// Accepts connections and never answers (TLS handshake timeouts) until a
 /// connection sends `QUIT`. Spawns stalled connections after the first read so
 /// independent handshake-timeout checks overlap without blocking `QUIT`.
-fn serve_silent(w : World, lfd : Int, closed : AtomicInt) -> Unit {
+fn serve_silent(w : World, lfd : Int, conns : Conns) -> Unit {
   scope(w, fn(s : Scope) -> Unit {
     while true {
-      let fd = tcp_accept(w, lfd)
+      let fd = conn_accept(w, lfd, conns)
       if fd < 0 {
         return
       }
       let first = tcp_read(w, fd, 65536)
       if first.length() == 0 {
-        tcp_close(w, fd)
-        let _ = closed.fetch_add(1)
+        conn_close(w, fd, conns)
         continue
       }
       if first.contains("QUIT") {
-        tcp_close(w, fd)
-        let _ = closed.fetch_add(1)
+        conn_close(w, fd, conns)
         return
       }
       spawn(s, fn() -> Unit {
@@ -512,8 +532,7 @@ fn serve_silent(w : World, lfd : Int, closed : AtomicInt) -> Unit {
             break
           }
         }
-        tcp_close(w, fd)
-        let _ = closed.fetch_add(1)
+        conn_close(w, fd, conns)
       })
     }
   })
@@ -521,25 +540,28 @@ fn serve_silent(w : World, lfd : Int, closed : AtomicInt) -> Unit {
 
 /// Answers whatever arrives first (a ClientHello) with a plain HTTP error and
 /// waits for the client to close. Stop on `QUIT`.
-fn serve_garbage(w : World, lfd : Int, closed : AtomicInt) -> Unit {
-  while true {
-    let fd = tcp_accept(w, lfd)
-    if fd < 0 {
-      return
+fn serve_garbage(w : World, lfd : Int, conns : Conns) -> Unit {
+  scope(w, fn(s : Scope) -> Unit {
+    while true {
+      let fd = conn_accept(w, lfd, conns)
+      if fd < 0 {
+        return
+      }
+      let b = tcp_read(w, fd, 65536)
+      if b.contains("QUIT") {
+        conn_close(w, fd, conns)
+        return
+      }
+      // A connection the client leaks must not hold up the ones after it.
+      spawn(s, fn() -> Unit {
+        let _ = tcp_write(w, fd, "HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+        // Drain any remaining ClientHello bytes or TLS alert. Closing with unread
+        // data can reset the connection before the client sees the HTTP response.
+        wait_eof(w, fd)
+        conn_close(w, fd, conns)
+      })
     }
-    let b = tcp_read(w, fd, 65536)
-    if b.contains("QUIT") {
-      tcp_close(w, fd)
-      let _ = closed.fetch_add(1)
-      return
-    }
-    let _ = tcp_write(w, fd, "HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
-    // Drain any remaining ClientHello bytes or TLS alert. Closing with unread
-    // data can reset the connection before the client sees the HTTP response.
-    wait_eof(w, fd)
-    tcp_close(w, fd)
-    let _ = closed.fetch_add(1)
-  }
+  })
 }
 
 /// localhost may reach another test's [::1] listener before our IPv4 one.
@@ -607,7 +629,7 @@ fn tls_listen_ipv4_free_v6(w : World, cert : String, key : String) -> Result[tls
   Ok(listeners[keep])
 }
 
-fn serve_tls(w : World, cert : String, key : String, ready : Channel[Int], piece : String, tls_closed : AtomicInt) -> Unit {
+fn serve_tls(w : World, cert : String, key : String, ready : Channel[Int], piece : String, conns : Conns) -> Unit {
   let l = match tls_listen_ipv4_free_v6(w, cert, key) {
     Ok(l) => l
     Err(e) => {
@@ -622,6 +644,7 @@ fn serve_tls(w : World, cert : String, key : String, ready : Channel[Int], piece
       Ok(c) => c
       Err(_) => continue
     }
+    let _ = conns.accepted.fetch_add(1)
     let mut more = true
     match tls::tls_read_http_request(w, c) {
       Ok(req) =>
@@ -660,7 +683,7 @@ fn serve_tls(w : World, cert : String, key : String, ready : Channel[Int], piece
       Err(_) => ()
     }
     tls::tls_close(w, c)
-    let _ = tls_closed.fetch_add(1)
+    let _ = conns.closed.fetch_add(1)
     if !more {
       break
     }
@@ -974,15 +997,54 @@ fn redirects(w : World, base : String, base2 : String) -> Unit {
   let _ = fails(get(w, base + "/bad/location"), fetch::ErrorKind::Protocol, "unsupported Location scheme")
 }
 
-fn wait_closed(w : World, closed : AtomicInt, want : Int, what : String) -> Unit {
+/// Fails at once, also with `FETCH_E2E_KEEP_GOING`: a server that waits for a
+/// connection to end would keep this process from ending.
+fn stuck(what : String) -> Unit {
+  panic(FAILURES.with_lock(fn(v : String) -> String { v }) + "fetch e2e FAIL: " + what)
+}
+
+/// Waits until the server has closed every connection it accepted.
+fn wait_closed(w : World, conns : Conns, what : String) -> Unit {
   let deadline = clock_monotonic_us() + 5000000L
-  while closed.load() < want && clock_monotonic_us() < deadline {
+  while conns.closed.load() < conns.accepted.load() && clock_monotonic_us() < deadline {
     sleep_ms(w, 1)
   }
-  check(
-    closed.load() >= want,
-    what + ": server closed " + closed.load().to_string() + " of " + want.to_string(),
-  )
+  let closed = conns.closed.load()
+  let accepted = conns.accepted.load()
+  if closed != accepted {
+    stuck(what + ": server closed " + closed.to_string() + " of " + accepted.to_string() + " accepted")
+  }
+}
+
+/// Waits until the server has no connection left, once its clients are done.
+/// A client that gave up can leave a connection the server has yet to accept.
+/// Connections are accepted in order, so one more is made first: when the
+/// server hangs up on it, everything before it has been accepted and counted.
+fn wait_drained(w : World, port : Int, conns : Conns, what : String) -> Unit {
+  let fd = match dial::tcp_connect_timeout(w, "127.0.0.1", port, 5000) {
+    Ok(fd) => fd
+    Err(e) => {
+      check(false, what + ": last connection: " + e.message)
+      return
+    }
+  }
+  let _ = tcp_shutdown_write(w, fd)
+  let _ = tcp_set_nonblock(w, fd, true)
+  let deadline = clock_monotonic_us() + 5000000L
+  let sb = StringBuilder()
+  let mut n = tcp_read_nb(w, fd, sb, 4096)
+  // -2: nothing yet; 0 or -1: the server hung up
+  while (n > 0 || n == -2) && clock_monotonic_us() < deadline {
+    if n == -2 {
+      sleep_ms(w, 1)
+    }
+    n = tcp_read_nb(w, fd, sb, 4096)
+  }
+  tcp_close(w, fd)
+  if n != 0 && n != -1 {
+    stuck(what + ": the server did not get to the last connection")
+  }
+  wait_closed(w, conns, what)
 }
 
 fn timeouts(
@@ -992,15 +1054,12 @@ fn timeouts(
   proxy_port : Int,
   silent_port : Int,
   garbage_port : Int,
-  origin_stalls_closed : AtomicInt,
-  proxy_stalls_closed : AtomicInt,
-  silent_closed : AtomicInt,
-  garbage_closed : AtomicInt,
+  origin_conns : Conns,
+  proxy_conns : Conns,
+  silent_conns : Conns,
+  garbage_conns : Conns,
 ) -> Unit {
   let full = env_port(w, "FETCH_E2E_FULL_PORT")
-  let silent_before = silent_closed.load()
-  let origin_before = origin_stalls_closed.load()
-  let proxy_before = proxy_stalls_closed.load()
   let purl = "http://127.0.0.1:" + proxy_port.to_string()
   // Overlap all independent pure-timer waits (origin stalls, proxy CONNECT
   // stalls, SYN-dropping full listener, silent TLS handshakes, credential
@@ -1153,22 +1212,22 @@ fn timeouts(
       abort_blocked_write(w)
     })
   })
-  // Wait for every parallel stalled server handler to close before capturing
-  // the isolated garbage-handshake FD baseline.
-  wait_closed(w, silent_closed, silent_before + 4, "silent server before fd baseline")
-  wait_closed(w, origin_stalls_closed, origin_before + 5, "origin stalls before fd baseline")
-  wait_closed(w, proxy_stalls_closed, proxy_before + 2, "proxy stalls before fd baseline")
+  // Every server must be done with the connections above before the descriptors
+  // are counted. How many there were is not known here: a request whose timeout
+  // ends early (a busy machine, a slow `localhost` lookup) never connects.
+  wait_drained(w, silent_port, silent_conns, "silent server before fd baseline")
+  wait_drained(w, port_of(base), origin_conns, "origin before fd baseline")
+  wait_drained(w, proxy_port, proxy_conns, "proxy before fd baseline")
   // A plain HTTP server answering the ClientHello with garbage: Tls, and the
   // socket is closed every time (no descriptor leak, POSIX).
   let plain = "https://127.0.0.1:" + garbage_port.to_string() + "/"
-  let garbage_before = garbage_closed.load()
   let fds0 = open_fds(w)
   let mut k = 0
   while k < 20 {
     let _ = fails_cause(fetch::send(w, direct("GET", plain)), fetch::ErrorKind::Tls, None, "HTTPS to a plain HTTP server")
     k = k + 1
   }
-  wait_closed(w, garbage_closed, garbage_before + 20, "garbage server after failed handshakes")
+  wait_drained(w, garbage_port, garbage_conns, "garbage server after failed handshakes")
   let fds1 = open_fds(w)
   if fds0 >= 0 {
     // Other connections may close meanwhile; 20 leaked sockets cannot hide.
@@ -2310,7 +2369,7 @@ fn socks_case(
   tcp_close(w, l)
 }
 
-fn additional_proxy_cases(w : World, base : String, port : Int, tls_port : Int, tls_closed : AtomicInt) -> Unit {
+fn additional_proxy_cases(w : World, base : String, port : Int, tls_port : Int, tls_conns : Conns) -> Unit {
   let before = open_fds(w)
   let ipv4 = "\x01\x7f\x00\x00\x01"
   let ipv6 = "\x04\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01"
@@ -2320,7 +2379,6 @@ fn additional_proxy_cases(w : World, base : String, port : Int, tls_port : Int, 
   socks_case(w, "http://proxy.tested:" + port.to_string() + "/cl", "socks5h://u:p@", dns, port, "\x01\x01u\x01p", dns, Some("hello-cl"))
   socks_case(w, base + "/cl", "socks5://u:x@", ipv4, port, "\x01\x01u\x01x", ipv4, None)
   if tls_port > 0 {
-    let tls_before = tls_closed.load()
     let target = "https://localhost:" + tls_port.to_string() + "/hello"
     socks_case(w, target, "socks5h://", "\x03\x09localhost", tls_port, "", dns, Some("hello-tls localhost:" + tls_port.to_string()))
     let https_proxy = "https://u:p@localhost:" + tls_port.to_string()
@@ -2334,7 +2392,8 @@ fn additional_proxy_cases(w : World, base : String, port : Int, tls_port : Int, 
     fetch::set_proxy(nested, https_proxy)
     let err = fails(fetch::send(w, nested), fetch::ErrorKind::Proxy, "HTTPS origin through HTTPS proxy")
     check(err.contains("nested TLS"), "nested TLS diagnostic")
-    wait_closed(w, tls_closed, tls_before + 2, "tls server after proxy cases")
+    // (both requests were answered, so both connections are counted already)
+    wait_closed(w, tls_conns, "tls server after proxy cases")
   }
   if before >= 0 {
     // Network.framework can release its descriptors after tls_close returns.
@@ -2406,30 +2465,31 @@ fn run_all(w : World, cert : String, key : String, dir : String) -> Unit {
   let pp = tcp_local_port(w, lp)
   let ps = tcp_local_port(w, ls)
   let hits = AtomicInt::new(0)
-  let origin_stalls_closed = AtomicInt::new(0)
-  let proxy_stalls_closed = AtomicInt::new(0)
-  let silent_closed = AtomicInt::new(0)
-  let garbage_closed = AtomicInt::new(0)
+  let origin_conns = conns_new()
+  let origin2_conns = conns_new()
+  let proxy_conns = conns_new()
+  let silent_conns = conns_new()
+  let garbage_conns = conns_new()
   let tls_ready : Channel[Int] = Channel::new(1)
-  let tls_closed = AtomicInt::new(0)
+  let tls_conns = conns_new()
   scope(w, fn(s : Scope) -> Unit {
     spawn(s, fn() -> Unit {
-      serve_origin(w, l1, piece, origin_stalls_closed)
+      serve_origin(w, l1, piece, origin_conns)
     })
     spawn(s, fn() -> Unit {
-      serve_origin(w, l2, piece, origin_stalls_closed)
+      serve_origin(w, l2, piece, origin2_conns)
     })
     spawn(s, fn() -> Unit {
-      serve_proxy(w, lp, hits, proxy_stalls_closed)
+      serve_proxy(w, lp, hits, proxy_conns)
     })
     spawn(s, fn() -> Unit {
-      serve_silent(w, ls, silent_closed)
+      serve_silent(w, ls, silent_conns)
     })
     spawn(s, fn() -> Unit {
-      serve_garbage(w, lg, garbage_closed)
+      serve_garbage(w, lg, garbage_conns)
     })
     spawn(s, fn() -> Unit {
-      serve_tls(w, cert, key, tls_ready, piece, tls_closed)
+      serve_tls(w, cert, key, tls_ready, piece, tls_conns)
     })
     let tls_port = match tls_ready.recv() {
       Some(p) => p
@@ -2439,9 +2499,9 @@ fn run_all(w : World, cert : String, key : String, dir : String) -> Unit {
     let base2 = "http://127.0.0.1:" + p2.to_string()
     bodies_and_headers(w, base)
     redirects(w, base, base2)
-    timeouts(w, base, dir, pp, ps, pg, origin_stalls_closed, proxy_stalls_closed, silent_closed, garbage_closed)
+    timeouts(w, base, dir, pp, ps, pg, origin_conns, proxy_conns, silent_conns, garbage_conns)
     proxies(w, base, pp, tls_port, hits)
-    additional_proxy_cases(w, base, p1, tls_port, tls_closed)
+    additional_proxy_cases(w, base, p1, tls_port, tls_conns)
     injection_and_malformed(w, base)
     streaming(w, base, dir)
     stream_head(w, base)
@@ -2487,8 +2547,7 @@ fn run_big(w : World, dir : String, n : Int64, chunked : Bool) -> Unit {
   let port = tcp_local_port(w, l)
   scope(w, fn(s : Scope) -> Unit {
     spawn(s, fn() -> Unit {
-      let unused_closed = AtomicInt::new(0)
-      serve_origin(w, l, piece, unused_closed)
+      serve_origin(w, l, piece, conns_new())
     })
     let path = dir + "/big.bin"
     let route = if chunked { "/bigchunked" } else { "/big" }

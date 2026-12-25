@@ -2052,107 +2052,94 @@ jobs:
           restore-keys: |
             msys2-clangarm64-v1-clang
 
+      # In native PowerShell, not `msys2 {0}`: the MSYS2 bash (x64, emulated here) can die without
+      # a word with 0x80000004 when child processes exit, most likely when many do on a busy
+      # machine (git-for-windows/git#6595). No MSYS2 shell runs here, except inside pacman when a
+      # package is missing.
       - name: Ensure CLANGARM64 toolchain (clang, lld, llvm-tools, gzip, diffutils)
+        shell: pwsh
         env:
           CACHE_HIT: ${{ steps.msys2_clangarm64.outputs.cache-hit }}
         run: |
+          $msys = 'C:\msys64'
+          $tc = "$msys\clangarm64"
+          $usrBin = "$msys\usr\bin"
+          function Fail($msg) { Write-Output "::error title=CLANGARM64 toolchain::$msg"; exit 1 }
           # The cache holds only C:\msys64\clangarm64: the MSYS tools (/usr/bin) are checked one
           # by one, so a missing diff or cmp does not reinstall the cached toolchain too.
-          need_tc=false
-          for f in clang clang++ lld ld.lld llvm-ar llvm-rc llvm-readobj llvm-objdump llvm-size; do
-            [ -x "/clangarm64/bin/$f.exe" ] || need_tc=true
-          done
-          pkgs=""
-          if [ "$need_tc" = true ]; then
-            pkgs="mingw-w64-clang-aarch64-clang mingw-w64-clang-aarch64-lld mingw-w64-clang-aarch64-llvm-tools"
-          fi
-          command -v gzip >/dev/null 2>&1 || pkgs="$pkgs gzip"
+          $pkgs = @()
+          foreach ($f in 'clang', 'clang++', 'lld', 'ld.lld', 'llvm-ar', 'llvm-rc', 'llvm-readobj', 'llvm-objdump', 'llvm-size') {
+            if (-not (Test-Path "$tc\bin\$f.exe")) {
+              $pkgs = 'clang', 'lld', 'llvm-tools' | ForEach-Object { "mingw-w64-clang-aarch64-$_" }
+              break
+            }
+          }
+          if (-not (Test-Path "$usrBin\gzip.exe")) { $pkgs += 'gzip' }
           # Git for Windows (preinstalled on every Windows runner) ships diff and cmp with its own
           # msys-2.0.dll beside them: reuse them through /usr/bin shims instead of a pacman -Sy for
           # diffutils on every run. Git's runtime has its own mount table, so the shim hands it
           # absolute POSIX arguments as C:/... paths. Fall back to diffutils when they are absent.
-          git_usr="/c/Program Files/Git/usr/bin"
-          for tool in diff cmp; do
-            if ! command -v "$tool" >/dev/null 2>&1 && [ -x "$git_usr/$tool.exe" ] \
-              && "$git_usr/$tool.exe" --version >/dev/null 2>&1; then
-              printf '%s\n' '#!/bin/sh' 'for a do' '  shift' \
-                '  case $a in /*) a="$(cygpath -m -- "$a")" ;; esac' '  set -- "$@" "$a"' 'done' \
-                "exec \"$git_usr/$tool.exe\" \"\$@\"" > "/usr/bin/$tool"
-              chmod +x "/usr/bin/$tool"
-            fi
-          done
-          { command -v diff >/dev/null 2>&1 && command -v cmp >/dev/null 2>&1; } || pkgs="$pkgs diffutils"
-          if [ -n "$pkgs" ]; then
+          $gitUsr = 'C:\Program Files\Git\usr\bin'
+          $diffDir = $usrBin
+          if (-not ((Test-Path "$usrBin\diff.exe") -and (Test-Path "$usrBin\cmp.exe"))) {
+            if ((Test-Path "$gitUsr\diff.exe") -and (Test-Path "$gitUsr\cmp.exe")) {
+              $diffDir = $gitUsr
+              foreach ($tool in 'diff', 'cmp') {
+                $shim = '#!/bin/sh', 'for a do', '  shift',
+                  '  case $a in /*) a="$(cygpath -m -- "$a")" ;; esac', '  set -- "$@" "$a"', 'done',
+                  "exec `"/c/Program Files/Git/usr/bin/$tool.exe`" `"`$@`"", ''
+                [IO.File]::WriteAllText("$usrBin\$tool", $shim -join "`n")
+              }
+            } else {
+              $pkgs += 'diffutils'
+            }
+          }
+          if ($pkgs) {
             # -y: the image's sync databases are stale (404s on every mirror without it).
-            pacman --noconfirm -Sy --needed --overwrite '*' $pkgs
-          fi
+            # One word for --overwrite: pacman expands a bare * from a native parent itself.
+            $env:PATH = "$usrBin;$env:PATH"
+            & "$usrBin\pacman.exe" --noconfirm -Sy --needed '--overwrite=*' @pkgs
+            if ($LASTEXITCODE -ne 0) { Fail "pacman failed ($LASTEXITCODE)" }
+          }
           # Prune unused LLVM/Clang static libs, embedding headers, unreachable DLLs and tools
           # before test-windows.sh and main-only cache/save (keeps lib/clang/*/include builtins,
           # include/c++, libc++, libLLVM-23.dll, libclang-cpp.dll and all required CLI tools).
-          if [ "$CACHE_HIT" != true ]; then
-            rm -rf \
-              /clangarm64/include/clang /clangarm64/include/clang-c /clangarm64/include/lld \
-              /clangarm64/share/doc /clangarm64/share/man /clangarm64/share/info \
-              /clangarm64/share/licenses /clangarm64/share/libc++ /clangarm64/share/clang \
-              /clangarm64/share/opt-viewer /clangarm64/lib/cmake /clangarm64/lib/pkgconfig \
-              /clangarm64/lib/python*
-            rm -f \
-              /clangarm64/include/*.idl \
-              /clangarm64/lib/libclang*.a /clangarm64/lib/libLLVM*.a /clangarm64/lib/liblld*.a \
-              /clangarm64/bin/libclang.dll /clangarm64/bin/libLTO.dll /clangarm64/bin/libRemarks.dll
-            for f in /clangarm64/bin/*.exe; do
-              case "${f##*/}" in
-                clang.exe|clang++.exe|clang-cl.exe|clang-cpp.exe|\
-                aarch64-w64-mingw32-clang.exe|aarch64-w64-mingw32-clang++.exe|\
-                aarch64-w64-mingw32-cc.exe|aarch64-w64-mingw32-c++.exe|\
-                lld.exe|ld.lld.exe|lld-link.exe|ld.exe|\
-                llvm-ar.exe|llvm-ranlib.exe|llvm-strip.exe|llvm-objcopy.exe|\
-                llvm-objdump.exe|llvm-readobj.exe|llvm-readelf.exe|\
-                llvm-rc.exe|llvm-windres.exe|llvm-nm.exe|llvm-dlltool.exe|\
-                llvm-lib.exe|llvm-mt.exe|llvm-size.exe|size.exe|\
-                llvm-strings.exe|strings.exe|objdump.exe|readelf.exe|\
-                strip.exe|objcopy.exe|ar.exe|ranlib.exe|nm.exe|windres.exe) ;;
-                *) rm -f "$f" ;;
-              esac
-            done
-          fi
-          [ -x /clangarm64/bin/llvm-rc.exe ] || { echo "::error title=CLANGARM64 toolchain::llvm-rc.exe missing"; exit 1; }
-          # Fail closed whether or not the cache hit (run checks concurrently to cut MSYS2 forks).
-          ver_dir="$(mktemp -d)"
-          trap 'rm -rf "$ver_dir"' EXIT
-          ver_pids=""
-          for t in clang clang++ ld.lld llvm-ar llvm-readobj llvm-objdump llvm-size gzip diff cmp; do
-            "$t" --version >"$ver_dir/$t.out" 2>&1 &
-            ver_pids="$ver_pids $t:$!"
-          done
-          ver_failed=0
-          for entry in $ver_pids; do
-            t="${entry%%:*}"
-            pid="${entry#*:}"
-            if ! wait "$pid"; then
-              [ -f "$ver_dir/$t.out" ] && cat "$ver_dir/$t.out"
-              echo "::error title=CLANGARM64 toolchain::$t is not runnable"
-              ver_failed=1
-            else
-              first=""
-              found=""
-              seen_first=0
-              while IFS= read -r line || [ -n "$line" ]; do
-                if [ "$seen_first" -eq 0 ]; then
-                  first="$line"
-                  seen_first=1
-                fi
-                case "$line" in
-                  *[Vv][Ee][Rr][Ss][Ii][Oo][Nn]*)
-                    found="$line"
-                    break
-                    ;;
-                esac
-              done < "$ver_dir/$t.out"
-              printf '%s: %s\n' "$t" "${found:-$first}"
-            fi
-          done
-          [ "$ver_failed" -eq 0 ] || exit 1
+          if ($env:CACHE_HIT -ne 'true') {
+            $drop = 'include\clang', 'include\clang-c', 'include\lld', 'include\*.idl',
+              'share\doc', 'share\man', 'share\info', 'share\licenses', 'share\libc++', 'share\clang', 'share\opt-viewer',
+              'lib\cmake', 'lib\pkgconfig', 'lib\python*', 'lib\libclang*.a', 'lib\libLLVM*.a', 'lib\liblld*.a',
+              'bin\libclang.dll', 'bin\libLTO.dll', 'bin\libRemarks.dll' | ForEach-Object { "$tc\$_" }
+            Get-Item -Path $drop -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force
+            $keep = @('clang', 'clang++', 'clang-cl', 'clang-cpp',
+              'aarch64-w64-mingw32-clang', 'aarch64-w64-mingw32-clang++', 'aarch64-w64-mingw32-cc', 'aarch64-w64-mingw32-c++',
+              'lld', 'ld.lld', 'lld-link', 'ld',
+              'llvm-ar', 'llvm-ranlib', 'llvm-strip', 'llvm-objcopy', 'llvm-objdump', 'llvm-readobj', 'llvm-readelf',
+              'llvm-rc', 'llvm-windres', 'llvm-nm', 'llvm-dlltool', 'llvm-lib', 'llvm-mt', 'llvm-size', 'size',
+              'llvm-strings', 'strings', 'objdump', 'readelf', 'strip', 'objcopy', 'ar', 'ranlib', 'nm', 'windres')
+            Get-ChildItem "$tc\bin\*.exe" | Where-Object { $_.BaseName -notin $keep } | Remove-Item -Force
+          }
+          if (-not (Test-Path "$tc\bin\llvm-rc.exe")) { Fail 'llvm-rc.exe missing' }
+          # Fail closed whether or not the cache hit.
+          $tools = @('clang', 'clang++', 'ld.lld', 'llvm-ar', 'llvm-readobj', 'llvm-objdump', 'llvm-size' | ForEach-Object { "$tc\bin\$_.exe" })
+          $tools += "$usrBin\gzip.exe"
+          if (-not (Test-Path "$diffDir\diff.exe")) { $diffDir = $usrBin }
+          $tools += "$diffDir\diff.exe", "$diffDir\cmp.exe"
+          $running = foreach ($exe in $tools) {
+            $info = [Diagnostics.ProcessStartInfo]::new($exe, '--version')
+            $info.UseShellExecute = $false
+            $info.RedirectStandardOutput = $info.RedirectStandardError = $true
+            try { $proc = [Diagnostics.Process]::Start($info) } catch { Fail "$exe does not start: $($_.Exception.Message)" }
+            @{ exe = $exe; proc = $proc; out = $proc.StandardOutput.ReadToEndAsync(); err = $proc.StandardError.ReadToEndAsync() }
+          }
+          $bad = @()
+          foreach ($r in $running) {
+            $name = [IO.Path]::GetFileNameWithoutExtension($r.exe)
+            if (-not $r.proc.WaitForExit(30000)) { $r.proc.Kill($true); $bad += "$name (no exit in 30 s)"; continue }
+            $lines = ($r.out.Result + $r.err.Result) -split "`r?`n"
+            if ($r.proc.ExitCode -ne 0) { $lines; $bad += "$name (exit $($r.proc.ExitCode))"; continue }
+            "${name}: $(@($lines -match 'version')[0] ?? $lines[0])"
+          }
+          if ($bad) { Fail "not runnable: $($bad -join ', ')" }
 
       - name: Download the Zig-cross-compiled Windows executables
         if: (needs.changes.outputs.reuse_run_id == '' || contains(format(',{0},', needs.changes.outputs.reuse_miss_caches), ',arm64-prep,')) && needs.linux-arm64-bootstrap.result == 'success'
