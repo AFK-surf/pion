@@ -68,6 +68,7 @@ HOTSPOT_LIMITS = {
     "cli/ws_load*.pion": 10950,
     "core/agg_fresh*.pion": 920,
     "core/borrow*.pion": 4750,
+    "core/call_unique.pion": 2400,
     "core/fn_facts*.pion": 820,
     "core/owner_names.pion": 280,
     "core/pkg_asks.pion": 540,
@@ -712,6 +713,7 @@ BODY_READS = {
     # and `#edges`, and a file is checked again, or on demand, before its code is made.
     "check": {"mg_find_mut_globals": 4, "tc_check_mut_globals_concurrency": 4, "mg_check_boundary_decls": 4, "verify_check_fn": 1,
               "verify_body_is_closed_pure": 1, "flat_body_returns_fresh": 1, "flat_body_preserves_param": 1,
+              "uc_bound": 1, "uc_defer_fresh": 1, "uc_fn_fresh_why": 1, "uc_param_flow": 1, "uc_writes": 1,
               "check_package_with_imports_mapped_plan_qt": 1, "tc_check_pass3_and_finish": 22, "qualify_fn_info": 1},
     # Only for Lean.
     "lean": {"lg_lower_fn": 1, "llbc_build": 2, "lg_propagate_all_eq_tparams": 1},

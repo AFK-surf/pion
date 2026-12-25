@@ -7,7 +7,7 @@
 // fact is found when a check first asks for it, never for every function.
 //
 // In a package of several files the `.peff` record of a file holds
-//   #fact <fn key>|r=2|k=?1|a=?1|i=?1|p=?|r<other:r,third:k0;k1<other:a2>
+//   #fact <fn key>|r=2|k=?1|a=?1|i=?1|p=?|g=?|w=?|u=?1|r<other:r,third:k0;k1<other:a2>
 // for each of its functions some check asked about, and
 //   #asked <fn key>|r=2|k=?1
 // for what the check of the file itself asked about functions of other files,
@@ -22,10 +22,11 @@
 //   i  per parameter: 1 when the call puts nothing into it that is reachable
 //      elsewhere
 //   p  1 for a `#verify` function that reaches only such functions
-// A parameter is still unique after the call when `k`, `a` and `i` are all 1.
-//
-// A fact is named `<fn key>:<kind>`, the kind being `r`, `p` or `k<index>`; the
-// last one stands for `k`, `a` and `i` together, the only way it is asked now.
+//   g  1 when neither the function nor anything it calls puts a `Ptr` in a top-level `let`
+//   n  1 when `g` and none turns a `Ptr` into a number (except comparison)
+//   w  1 when nothing else can write to the result across threads (`call_unique.pion`)
+//   u  per parameter: `k`, `a` and `i` by the rules for threads
+// A fact is `<fn key>:<kind>` (`r`, `p`, `g`, `n`, `w`, `u<index>`, or `k<index>` for k+a+i).
 //
 // The last field tells for each kind what its answer rests on: a yes on every
 // yes it read, a no on every no it read (so the values need not be written).
@@ -95,13 +96,29 @@ struct FnFacts {
   mut evals : Int
   /// A stub's answer was not recorded, or rests on one that has changed.
   mut missing : Bool
+  /// The parameter of a C function (`<fn>.<parameter>`) that keeps a fact from
+  /// holding, by the name of the fact.
+  c_params : Map[String, String]
+  /// What the bodies looked into bind.
+  types : Map[String, UcBody]
+  /// `uc_holds_ptr`, `uc_takes_ptr`, and `uc_has_fn` of the types without arguments.
+  holds_ptr : Map[String, Bool]
+  takes_ptr : Map[String, Bool]
+  has_fn : Map[String, Bool]
+  /// `uc_pkg_quiet` of the package: 1 yes, 2 no, 0 not asked.
+  mut quiet : Int
+  /// Whether every source file of this package sets `#![forbid_unsafe]`.
+  mut pkg_forbid_unsafe : Bool
+  /// `uc_ty_open` of the types without arguments.
+  open : Map[String, Bool]
 }
 
 ///|
 fn fn_facts_new() -> FnFacts {
   FnFacts::{
     known: Map([]), stack: [], opened: [], again: [], busy: false, depth_max: FACT_DEPTH_MAX,
-    asked: Map([]), file: -1, recorded: Map([]), evals: 0, missing: false,
+    asked: Map([]), file: -1, recorded: Map([]), evals: 0, missing: false, c_params: Map([]), types: Map([]),
+    holds_ptr: Map([]), takes_ptr: Map([]), has_fn: Map([]), quiet: 0, pkg_forbid_unsafe: false, open: Map([]),
   }
 }
 
@@ -237,7 +254,20 @@ fn fact_from_body(tc : TypeChecker, fkey : String, kind : String) -> Bool {
   }
   if kind == "r" { return fn_body_returns_fresh(tc, fi) }
   if kind == "p" { return verify_body_is_closed_pure(tc, fi) }
+  if kind == "g" { return uc_takes_no_ptr(tc, fi) || uc_writes(tc, fi).why == "" }
+  if kind == "w" {
+    return match uc_fn_fresh_why(tc, fi) {
+      None => true
+      Some(note) => { uc_note_c(tc, fkey + ":" + kind, note.c_param, note.via); false }
+    }
+  }
   match slice_str(kind, 1, kind.length()).to_int() {
+    Some(i) if i < fi.decl.params.length() && kind.starts_with("u") => {
+      if i >= fi.param_tys.length() { return false }
+      let c = uc_param_flow(tc, fi, i)
+      if c.why != "" { uc_note_c(tc, fkey + ":" + kind, c.c_param, c.via) }
+      c.why == ""
+    }
     Some(i) if i < fi.decl.params.length() => fn_body_preserves_flat_arg(tc, fi, i)
     _ => false
   }
@@ -253,13 +283,16 @@ struct FactRow {
   a : String
   i : String
   p : String
+  g : String
+  w : String
+  u : String
   /// What the answer of each kind rests on, possibly repeated; written once each.
   deps : Map[String, Array[String]]
 }
 
 ///|
 fn fact_row_new(fkey : String) -> FactRow {
-  FactRow::{ fkey: fkey, r: "?", k: "", a: "", i: "", p: "?", deps: Map([]) }
+  FactRow::{ fkey: fkey, r: "?", k: "", a: "", i: "", p: "?", g: "?", w: "?", u: "", deps: Map([]) }
 }
 
 ///|
@@ -283,7 +316,10 @@ fn fact_marks_set(s : String, i : Int, holds : Bool) -> String {
 fn fact_row_with(row : FactRow, kind : String, holds : Bool) -> FactRow {
   if kind == "r" { return FactRow::{ ..row, r: if holds { "2" } else { "0" } } }
   if kind == "p" { return FactRow::{ ..row, p: if holds { "1" } else { "0" } } }
+  if kind == "g" { return FactRow::{ ..row, g: if holds { "1" } else { "0" } } }
+  if kind == "w" { return FactRow::{ ..row, w: if holds { "1" } else { "0" } } }
   match slice_str(kind, 1, kind.length()).to_int() {
+    Some(x) if kind.starts_with("u") => FactRow::{ ..row, u: fact_marks_set(row.u, x, holds) }
     Some(x) =>
       FactRow::{ ..row, k: fact_marks_set(row.k, x, holds), a: fact_marks_set(row.a, x, holds), i: fact_marks_set(row.i, x, holds) }
     None => row
@@ -294,8 +330,15 @@ fn fact_row_with(row : FactRow, kind : String, holds : Bool) -> FactRow {
 /// Whether `kind` of the row's function holds; `None` when not answered.
 fn fact_row_get(row : FactRow, kind : String) -> Option[Bool] {
   if kind == "r" { return if row.r == "?" { None } else { Some(row.r == "2") } }
-  if kind == "p" { return if row.p == "?" { None } else { Some(row.p == "1") } }
+  if kind == "p" || kind == "g" || kind == "w" {
+    let v = if kind == "p" { row.p } else if kind == "g" { row.g } else { row.w }
+    return if v == "?" { None } else { Some(v == "1") }
+  }
   match slice_str(kind, 1, kind.length()).to_int() {
+    Some(x) if kind.starts_with("u") => {
+      let v = fact_marks_at(row.u, x)
+      if v == "?" { None } else { Some(v == "1") }
+    }
     Some(x) => {
       let (k, a, i) = (fact_marks_at(row.k, x), fact_marks_at(row.a, x), fact_marks_at(row.i, x))
       if k == "0" || a == "0" || i == "0" { Some(false) } else if k == "1" && a == "1" && i == "1" { Some(true) } else { None }
@@ -310,7 +353,14 @@ fn fact_row_kinds(row : FactRow) -> Array[String] {
   let out : Array[String] = []
   if row.r != "?" { out.push("r") }
   if row.p != "?" { out.push("p") }
+  if row.g != "?" { out.push("g") }
+  if row.w != "?" { out.push("w") }
   let mut x = 0
+  while x < row.u.length() {
+    if fact_marks_at(row.u, x) != "?" { out.push("u" + x.to_string()) }
+    x = x + 1
+  }
+  x = 0
   while x < row.k.length() || x < row.a.length() || x < row.i.length() {
     if fact_row_get(row, "k" + x.to_string()) is Some(_) { out.push("k" + x.to_string()) }
     x = x + 1
@@ -323,7 +373,7 @@ fn fact_row_text(row : FactRow, asked : Bool) -> String {
   let sb = StringBuilder()
   sb.write_string(if asked { ASKED_MARK } else { FACT_MARK })
   sb.write_string(row.fkey)
-  for f in [("r", row.r), ("k", row.k), ("a", row.a), ("i", row.i), ("p", row.p)] {
+  for f in [("r", row.r), ("k", row.k), ("a", row.a), ("i", row.i), ("p", row.p), ("g", row.g), ("w", row.w), ("u", row.u)] {
     let (name, v) = f
     if !asked || (v != "" && v != "?") {
       sb.write_string("|" + name + "=" + (if v == "" { "?" } else { v }))
@@ -367,8 +417,8 @@ fn fact_marks_ok(s : String) -> Bool {
 
 ///|
 fn fact_kind_ok(kind : String) -> Bool {
-  if kind == "r" || kind == "p" { return true }
-  if !(kind.starts_with("k") || kind.starts_with("a") || kind.starts_with("i")) { return false }
+  if kind == "r" || kind == "p" || kind == "g" || kind == "w" { return true }
+  if !(kind.starts_with("k") || kind.starts_with("u") || kind.starts_with("a") || kind.starts_with("i")) { return false }
   let digits = slice_str(kind, 1, kind.length())
   match digits.to_int() { Some(x) => x >= 0 && x < 63 && x.to_string() == digits; None => false }
 }
@@ -379,12 +429,12 @@ fn fact_row_parse(line : String, asked : Bool) -> Option[FactRow] {
   let mark = if asked { ASKED_MARK } else { FACT_MARK }
   if !starts_with_str(line, mark) { return None }
   let parts = slice_str(line, mark.length(), line.length()).split("|")
-  if !feff_fn_key_ok(parts[0]) || (if asked { parts.length() < 2 } else { parts.length() != 7 }) { return None }
+  if !feff_fn_key_ok(parts[0]) || (if asked { parts.length() < 2 } else { parts.length() != 10 }) { return None }
   let mut row = fact_row_new(parts[0])
-  let names = ["r", "k", "a", "i", "p"]
+  let names = ["r", "k", "a", "i", "p", "g", "w", "u"]
   let mut from = 0
   let mut pi = 1
-  while pi < (if asked { parts.length() } else { 6 }) {
+  while pi < (if asked { parts.length() } else { 9 }) {
     let part = parts[pi]
     if part.length() < 3 || part.code_unit_at(1) != 61 { return None }
     let name = slice_str(part, 0, 1)
@@ -397,21 +447,21 @@ fn fact_row_parse(line : String, asked : Bool) -> Option[FactRow] {
     if name == "r" {
       if !(v == "?" || v == "0" || v == "1" || v == "2") { return None }
       row = FactRow::{ ..row, r: v }
-    } else if name == "p" {
+    } else if name == "p" || name == "g" || name == "w" {
       if !(v == "?" || v == "0" || v == "1") { return None }
-      row = FactRow::{ ..row, p: v }
+      row = if name == "p" { FactRow::{ ..row, p: v } } else if name == "g" { FactRow::{ ..row, g: v } } else { FactRow::{ ..row, w: v } }
     } else {
       if !fact_marks_ok(v) { return None }
       let marks = if v == "?" { "" } else { v }
-      row = if name == "k" { FactRow::{ ..row, k: marks } } else if name == "a" { FactRow::{ ..row, a: marks } } else { FactRow::{ ..row, i: marks } }
+      row = if name == "u" { FactRow::{ ..row, u: marks } } else if name == "k" { FactRow::{ ..row, k: marks } } else if name == "a" { FactRow::{ ..row, a: marks } } else { FactRow::{ ..row, i: marks } }
     }
     pi = pi + 1
   }
   if asked { return Some(row) }
-  if parts[6] != "" {
+  if parts[9] != "" {
     let kinds = fact_row_kinds(row)
     let mut at = 0
-    for group in parts[6].split(";") {
+    for group in parts[9].split(";") {
       let mut cut = 0
       while cut < group.length() && group.code_unit_at(cut) != 60 { cut = cut + 1 }
       if cut == group.length() { return None }
@@ -423,7 +473,8 @@ fn fact_row_parse(line : String, asked : Bool) -> Option[FactRow] {
       for d in slice_str(group, cut + 1, group.length()).split(",") {
         let (fkey, kind) = fact_split(d)
         if !feff_fn_key_ok(fkey) || !fact_kind_ok(kind) { return None }
-        let name = if kind == "r" || kind == "p" { d } else { fkey + ":k" + slice_str(kind, 1, kind.length()) }
+        let shared = kind.starts_with("k") || kind.starts_with("a") || kind.starts_with("i")
+        let name = if shared { fkey + ":k" + slice_str(kind, 1, kind.length()) } else { d }
         if !seen.contains(name) { seen.set(name, true); deps.push(name) }
       }
       row.deps.set(kinds[at], deps)
@@ -480,7 +531,8 @@ pub fn fn_facts_agree(per_file : Array[Array[String]]) -> Bool {
   }
   for q in asks {
     let f = match facts.get(q.fkey) { Some(x) => x; None => return false }
-    if (q.r != "?" && q.r != f.r) || (q.p != "?" && q.p != f.p) ||
+    if (q.r != "?" && q.r != f.r) || (q.p != "?" && q.p != f.p) || (q.g != "?" && q.g != f.g) || (q.w != "?" && q.w != f.w) ||
+      !fact_marks_agree(q.u, f.u) ||
       !fact_marks_agree(q.k, f.k) || !fact_marks_agree(q.a, f.a) || !fact_marks_agree(q.i, f.i) {
       return false
     }
@@ -684,6 +736,20 @@ fn fact_marks_merge(x : String, y : String) -> Option[String] {
 }
 
 ///|
+/// Both rows of one function, `x` first; `None` when they disagree.
+fn fact_rows_merge(x : FactRow, y : FactRow) -> Option[FactRow] {
+  let out : Array[String] = []
+  for f in [(x.r, y.r), (x.k, y.k), (x.a, y.a), (x.i, y.i), (x.p, y.p), (x.g, y.g), (x.w, y.w), (x.u, y.u)] {
+    let (a, b) = f
+    match fact_marks_merge(a, b) { Some(v) => out.push(v); None => return None }
+  }
+  for kind in fact_row_kinds(y) {
+    match y.deps.get(kind) { Some(ds) if fact_row_get(x, kind) is None => x.deps.set(kind, ds); _ => () }
+  }
+  Some(FactRow::{ ..x, r: out[0], k: out[1], a: out[2], i: out[3], p: out[4], g: out[5], w: out[6], u: out[7] })
+}
+
+///|
 /// Adds to `per_file` the `#fact` / `#asked` rows of the workers, `more`, one
 /// worker after the other. The answers are the same, but workers may have
 /// proved one in different ways: the first worker's stands. Its rows hold all
@@ -712,15 +778,7 @@ pub fn fn_facts_merge(per_file : Array[Array[String]], more : Array[(Int, String
       match into.get(row.fkey) {
         None => into.set(row.fkey, row)
         Some(had) =>
-          match (fact_marks_merge(had.r, row.r), fact_marks_merge(had.k, row.k), fact_marks_merge(had.a, row.a), fact_marks_merge(had.i, row.i), fact_marks_merge(had.p, row.p)) {
-            (Some(r), Some(k), Some(a), Some(i), Some(p)) => {
-              for kind in fact_row_kinds(row) {
-                match row.deps.get(kind) { Some(ds) if fact_row_get(had, kind) is None => had.deps.set(kind, ds); _ => () }
-              }
-              into.set(row.fkey, FactRow::{ ..had, r: r, k: k, a: a, i: i, p: p })
-            }
-            _ => return false
-          }
+          match fact_rows_merge(had, row) { Some(both) => into.set(row.fkey, both); None => return false }
       }
     }
     if touched {

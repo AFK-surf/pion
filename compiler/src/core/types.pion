@@ -663,6 +663,8 @@ pub struct Env {
   mut last_expr_weak : Bool
   mut children_weak : Bool
   mut pat_bind_weak : Bool
+  /// Lazily allocated unique-after-call tracking state (stays `None` unless needed).
+  mut uc : Option[UcTrack]
   mut branch_depth : Int
   mut uniq_repeat_depth : Int
   loop_preserved_unique : Map[Int, Bool]
@@ -1147,6 +1149,9 @@ pub struct TypeChecker {
   stub_pure : Map[String, Int]
   /// `// @pion-fresh` functions of a `.pionstub`.
   stub_fresh : Map[String, Bool]
+  /// The value of the call being checked that is not the only owner of what it
+  /// holds, and why, for `tc_not_send_hint`.
+  mut uniq_lost : Option[(String, UniqLost)]
   pure_memo : Map[String, Int]
   /// Set while a package's stub is made in a build that keeps records of it.
   mut stub_inputs : Option[StubInputs]
@@ -1400,6 +1405,7 @@ fn env_new(ret_ty : Ty, type_params : Array[String]) -> Env {
     last_expr_weak: false,
     children_weak: false,
     pat_bind_weak: false,
+    uc: None,
     branch_depth: 0,
     uniq_repeat_depth: 0,
     loop_preserved_unique: Map([]),
@@ -1471,6 +1477,7 @@ fn env_new_pooled(
     last_expr_weak: false,
     children_weak: false,
     pat_bind_weak: false,
+    uc: None,
     branch_depth: 0,
     uniq_repeat_depth: 0,
     loop_preserved_unique: Map([]),
@@ -1651,6 +1658,13 @@ fn env_pop(env : Env) -> Unit {
             }
             None => ()
           }
+          match env.uc {
+            Some(ut) => {
+              if ut.asks.length() > 0 { for i in m..n { ut.asks.remove(i) } }
+              if ut.lost.length() > 0 { for i in m..n { ut.lost.remove(i) } }
+            }
+            None => ()
+          }
           let clear_moved = env.moved.length() > 0
           let mut i = n - 1
           while i >= m {
@@ -1773,6 +1787,7 @@ fn env_set_fresh(env : Env, name : String, weak : Bool) -> Unit {
   match env_lookup(env, name) {
     Some(b) => {
       b.is_unique = true
+      uc_clear_asks(env, name)
       b.is_weak = weak
     }
     None => ()
@@ -10057,6 +10072,7 @@ fn check_method_call(
           if move_ident_name.length() > 0 {
             match env_lookup(env, move_ident_name) {
               Some(mb) => {
+                uc_settle(tc, env, mb)
                 move_was_unique = mb.is_unique && mb.repeat_depth >= env.uniq_repeat_depth
                 move_was_send_clo = mb.is_send_clo
               }

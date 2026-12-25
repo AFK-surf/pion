@@ -1383,10 +1383,10 @@ fn check_call_expr(
           let mty = check_expr(tc, env, a1, Some(TString))
           env.branch_depth = env.branch_depth - 1
           if has_outer_ctrl {
-            uniq_branch_record_and_restore(msg_u_snapshot, false)
-            uniq_branch_commit(msg_u_snapshot)
+            uniq_branch_record_and_restore(env, msg_u_snapshot, false)
+            uniq_branch_commit(env, msg_u_snapshot)
           } else {
-            uniq_branch_record_and_restore(msg_u_snapshot, true)
+            uniq_branch_record_and_restore(env, msg_u_snapshot, true)
           }
           if !ty_compat(TString, mty) {
             tc_err(
@@ -3678,18 +3678,27 @@ fn check_if_expr(
     Some(_) => check_stmts(tc, env, then_stmts, expected)
   }
   let then_weak = env.last_expr_weak
+  let uc_if_pushed = if env.track_unique {
+    match env.uc {
+      Some(ut) if ut.has_asks => { ut.if_stack.push(if then_ty is TNever { None } else { ut.last_asks }); true }
+      _ => false
+    }
+  } else {
+    false
+  }
   let then_fresh = env.last_expr_fresh || (match then_ty { TNever => true; _ => false })
   env.branch_depth = env.branch_depth - 1
   env_pop(env)
   match else_opt {
     None => {
-      uniq_branch_record_and_restore(if_u_snapshot, false)
-      uniq_branch_commit(if_u_snapshot)
+      uniq_branch_record_and_restore(env, if_u_snapshot, false)
+      uniq_branch_commit(env, if_u_snapshot)
       env.last_expr_fresh = true
+      if uc_if_pushed { match env.uc { Some(ut) => { let _ = ut.if_stack.pop(); ut.last_asks = None }; None => () } }
       TUnit
     }
     Some(el) => {
-      uniq_branch_record_and_restore(if_u_snapshot, true)
+      uniq_branch_record_and_restore(env, if_u_snapshot, true)
       let else_exp = match expected {
         None =>
           if !ty_has_unresolved(then_ty) && !ty_contains_never(then_ty) {
@@ -3710,9 +3719,12 @@ fn check_if_expr(
       let else_ty = check_expr(tc, env, el, else_exp)
       let else_fresh = env.last_expr_fresh || (match else_ty { TNever => true; _ => false })
       env.branch_depth = env.branch_depth - 1
-      uniq_branch_record_and_restore(if_u_snapshot, false)
-      uniq_branch_commit(if_u_snapshot)
+      uniq_branch_record_and_restore(env, if_u_snapshot, false)
+      uniq_branch_commit(env, if_u_snapshot)
       env.last_expr_fresh = then_fresh && else_fresh
+      if env.track_unique {
+        match env.uc { Some(ut) if uc_if_pushed || ut.has_asks => uc_if_finish(ut, uc_if_pushed, env.last_expr_fresh, else_ty is TNever); _ => () }
+      }
       env.last_expr_weak = then_weak || env.last_expr_weak
       let branch_ok = match then_ty {
         TNever => true
@@ -3781,16 +3793,22 @@ fn check_match_expr(
   }
   let scrut_ty = check_expr(tc, env, scrut, None)
   let scrut_fresh = env.last_expr_fresh
+  let uc_m_scrut = if env.track_unique {
+    match env.uc { Some(ut) if ut.has_asks || ut.last_lost is Some(_) => { uc_match_push_scrut(ut); true }; _ => false }
+  } else {
+    false
+  }
   let scrut_weak = env.last_expr_weak
   tc.allow_pending_ident_span = saved_allow
   let mut res_ty : Option[Ty] = expected
   let mut all_arms_fresh = true
+  let mut uc_m_all = false
   let mut arms_weak = false
   let m_u_snapshot = uniq_snapshot_active(env)
   let mut i = 0
   while i < arms.length() {
     if i > 0 {
-      uniq_branch_record_and_restore(m_u_snapshot, true)
+      uniq_branch_record_and_restore(env, m_u_snapshot, true)
     }
     tc_check_dup_pattern_bindings(tc, arms[i].pat)
     env_push(env)
@@ -3798,11 +3816,17 @@ fn check_match_expr(
     let saved_pbw = env.pat_bind_weak
     env.pat_bind_fresh = scrut_fresh
     env.pat_bind_weak = scrut_weak
+    let uc_m_bind = if env.track_unique {
+      match env.uc { Some(ut) if uc_m_scrut || ut.has_asks || ut.pat_bind_lost is Some(_) => { uc_match_arm_enter(ut, uc_m_scrut); true }; _ => false }
+    } else {
+      false
+    }
     bind_pattern(tc, env, arms[i].pat, scrut_ty)
     tc_note_src(tc, env, arms[i].pat, scrut, scrut_ty, false, false)
     region_bind_pattern(tc, env, arms[i].pat, scrut)
     env.pat_bind_fresh = saved_pbf
     env.pat_bind_weak = saved_pbw
+    if uc_m_bind { match env.uc { Some(ut) => uc_match_arm_leave_bind(ut); None => () } }
     env.branch_depth = env.branch_depth + 1
     match arms[i].guard_expr {
       Some(ge) => {
@@ -3827,6 +3851,7 @@ fn check_match_expr(
           if env_binding_depth(env, an) >= env_depth(env) - 1 {
             match env_lookup(env, an) {
               Some(ab) => {
+                uc_settle(tc, env, ab)
                 if ab.is_weak { arms_weak = true }
                 ab.is_unique
               }
@@ -3844,11 +3869,13 @@ fn check_match_expr(
     let arm_fresh = arm_local_u || env.last_expr_fresh || (match bty { TNever => true; _ => false })
     if !arm_fresh {
       all_arms_fresh = false
+    } else if env.track_unique && !arm_local_u && !(bty is TNever) {
+      match env.uc { Some(ut) if ut.has_asks => uc_m_all = uc_match_arm_collect(ut, uc_m_all); _ => () }
     }
     arms_weak = arms_weak || env.last_expr_weak
     env.branch_depth = env.branch_depth - 1
     env_pop(env)
-    uniq_branch_record_and_restore(m_u_snapshot, false)
+    uniq_branch_record_and_restore(env, m_u_snapshot, false)
     match res_ty {
       None =>
         match bty {
@@ -3907,9 +3934,12 @@ fn check_match_expr(
     }
     i = i + 1
   }
-  uniq_branch_commit(m_u_snapshot)
+  uniq_branch_commit(env, m_u_snapshot)
   check_match_exhaustiveness(tc, scrut_ty, arms, sp)
   env.last_expr_fresh = all_arms_fresh
+  if env.track_unique {
+    match env.uc { Some(ut) if uc_m_scrut || uc_m_all || ut.has_asks => uc_match_exit(ut, uc_m_scrut, uc_m_all, all_arms_fresh); _ => () }
+  }
   env.last_expr_weak = arms_weak
   match res_ty {
     Some(t) => t
@@ -4558,6 +4588,8 @@ fn check_spawn_expr(
                 })
               }
             } else if cap.is_moved {
+              uc_settle(tc, env, b)
+              if !b.is_unique { tc.uniq_lost = uc_lost_of(env, b) }
               // Linear ownership transfer into spawned thread requires either `Send`
               // (or a Send-only closure) or uniquely owned local at the same loop/closure depth.
               if !is_send_ty(tc, b.ty, []) && !b.is_send_clo &&
@@ -4631,7 +4663,8 @@ fn check_spawn_expr(
         match f_expr {
           EMove(EIdent(fname, fsp), _) =>
             match env_lookup(env, fname) {
-              Some(fb) =>
+              Some(fb) => {
+                uc_settle(tc, env, fb)
                 if !is_send_ty(tc, fb.ty, []) && !fb.is_send_clo &&
                   !(fb.is_unique && fb.repeat_depth >= env.uniq_repeat_depth) {
                   tc_err(
@@ -4648,6 +4681,7 @@ fn check_spawn_expr(
                     ),
                   )
                 }
+              }
               None => ()
             }
           EIdent(fname, fsp) =>
@@ -5863,6 +5897,7 @@ fn check_package_with_imports_mapped_plan_qt(
     xpkg_src_files: if is_stub { [] } else { pkg.files },
     stub_pure: if is_stub { parse_pure_marks(pkg.files[0].stub_pure_marks) } else { Map([]) },
     stub_fresh: Map([]),
+    uniq_lost: None,
     pkg_no_runtime_init: is_stub && pkg.files[0].stub_no_runtime_init,
     pure_memo: Map([]),
     stub_inputs: None,
@@ -8349,6 +8384,7 @@ fn tc_check_pass3_and_finish(
             match tc.extern_fns.get(ed.name) {
               Some(einfo) => {
                 let env = env_new_pooled(tc, einfo.ret_ty, [])
+                tc.uniq_lost = None
                 tc_begin_decl_mg(tc)
                 env.in_no_io = ed.no_io
                 env.no_io_fn_name = ed.name
@@ -8732,6 +8768,9 @@ fn tc_check_pass3_and_finish(
   assert(tc.empty_arg_indices.length() == 0)
   tc.unsafe_check = UnsafeDeny
   tc.forbid_unsafe = false
+  let mut all_forbid = !tc.from_stub && pkg.files.length() > 0
+  for pf in pkg.files { if !pf.forbid_unsafe { all_forbid = false; break } }
+  tc.fn_facts.pkg_forbid_unsafe = all_forbid
   tc.unsafe_blocks = Map([])
 
   if !defer_post_p3 && !skip_const_plan && check_file.length() == 0 {

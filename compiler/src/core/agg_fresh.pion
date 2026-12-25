@@ -23,54 +23,11 @@
 let FRESH_MARK : String = "// @pion-fresh "
 
 ///|
-fn fresh_marks_at(path : String, text : String) -> Array[String] {
-  if !path.ends_with(".pionstub") { return [] }
-  let out : Array[String] = []
-  let n = text.length()
-  let mut pos = 0
-  while pos < n && lex_eq_at(text, pos, "// @pion-") {
-    let mut eol = pos
-    while eol < n && text.code_unit_at(eol) != 10 { eol = eol + 1 }
-    let line_end = if eol > pos && text.code_unit_at(eol - 1) == 13 { eol - 1 } else { eol }
-    if lex_eq_at(text, pos, FRESH_MARK) {
-      let key = slice_str(text, pos + FRESH_MARK.length(), line_end)
-      if feff_fn_key_ok(key) { out.push(key) }
-    }
-    pos = if eol < n { eol + 1 } else { n }
-  }
-  out
-}
+/// Package-level fact header (`// @pion-fact * g`).
+let THREAD_MARK : String = "// @pion-fact "
 
 ///|
-/// Sorted `// @pion-fresh` lines of `pkg`. A package read from its own stub
-/// keeps the lines it was loaded with: its bodies are placeholders.
-fn fresh_mark_lines(pkg : Package, tc_opt : Option[TypeChecker]) -> String {
-  let keys : Array[String] = []
-  match tc_opt {
-    Some(tc) if !tc.from_stub => {
-      let seen : Map[String, Bool] = Map([])
-      for f in pkg.files {
-        for d in f.decls {
-          match d {
-            DFn(fd) if fd.is_pub && fd.type_params.length() == 0 => {
-              let k = stub_fn_key(fd)
-              if !seen.contains(k) {
-                seen.set(k, true)
-                if fn_returns_verify_fresh(tc, k) { keys.push(k) }
-              }
-            }
-            _ => ()
-          }
-        }
-      }
-      sig_sort_strs_fast(keys)
-    }
-    _ => if pkg.files.length() == 1 { for k in pkg.files[0].stub_fresh_fns { keys.push(k) } }
-  }
-  let sb = StringBuilder()
-  for k in keys { sb.write_string(FRESH_MARK + k + "\n") }
-  sb.to_string()
-}
+let EVERY_FN : String = "*"
 
 ///|
 /// Whether calling `q::m` builds a variant, resolved in the order
@@ -387,36 +344,54 @@ struct AggFresh {
   at : Int
   moves : Map[String, Ty]
   rest : Array[Expr]
+  /// By the rules for threads only (fact `w`): methods, `?` and values matched
+  /// out of a new one count too, and what one thread may read while another does
+  /// may come from anywhere.
+  wide : Option[UcTypes]
+  /// Parts of a new value a pattern took out, each free to move once.
+  owned : Map[String, Ty]
+  note : UcNote
 }
 
 ///|
-fn agg_fn_returns_fresh(tc : TypeChecker, fd : FnDecl, params : Map[String, Ty], ret_ty : Ty) -> Bool {
+/// A part of type `ty` may come from anywhere.
+fn agg_is_leaf(c : AggFresh, ty : Ty) -> Bool {
+  agg_ty_is_copy(c.tc, ty) || (c.wide is Some(_) && ty_is_pure_immut_send(c.tc, ty))
+}
+
+///|
+fn agg_fn_returns_fresh(
+  tc : TypeChecker, fd : FnDecl, params : Map[String, Ty], ret_ty : Ty, wide : Option[UcTypes], note : UcNote,
+) -> Bool {
   if agg_ty_is_copy(tc, ret_ty) { return false }
   let tail = match agg_tail(fd.body) { Some(e) => e; None => return false }
   // Most bodies fail on the shape of what they return: before the walk.
-  if !agg_shape_may_build(fd, tail) { return false }
+  if !agg_shape_may_build(fd, tail, wide is Some(_)) { return false }
   let s = agg_scan_fn(fd, tail)
   if s.has_try {
     // `?` returns the operand's error as it is.
     match ret_ty {
       TOption(_) => ()
-      TResult(_, err) if agg_ty_is_copy(tc, err) => ()
+      TResult(_, err) if agg_ty_is_copy(tc, err) || (wide is Some(_) && ty_is_pure_immut_send(tc, err)) => ()
       _ => return false
     }
   }
-  for r in s.rets { if !agg_built_at(tc, fd.body, params, s.names, -1, r, ret_ty) { return false } }
-  agg_built_at(tc, fd.body, params, s.names, fd.body.length() - 1, tail, ret_ty)
+  for r in s.rets { if !agg_built_at(tc, fd.body, params, s.names, -1, r, ret_ty, wide, note) { return false } }
+  agg_built_at(tc, fd.body, params, s.names, fd.body.length() - 1, tail, ret_ty, wide, note)
 }
 
 ///|
 /// `e`, evaluated in top-level statement `at`, is a fresh value of type `ty`.
 fn agg_built_at(
   tc : TypeChecker, body : Array[Stmt], params : Map[String, Ty], names : Map[String, Int],
-  at : Int, e : Expr, ty : Ty,
+  at : Int, e : Expr, ty : Ty, wide : Option[UcTypes], note : UcNote,
 ) -> Bool {
-  let c = AggFresh::{ tc: tc, body: body, params: params, names: names, at: at, moves: Map([]), rest: [] }
+  let c = AggFresh::{
+    tc: tc, body: body, params: params, names: names, at: at, moves: Map([]), rest: [], wide: wide, owned: Map([]), note: note,
+  }
   if !agg_built(c, e, ty) { return false }
   if c.moves.length() == 0 { return true }
+  match wide { Some(t) => return agg_rest_lets_go(c, t); None => () }
   let flat : Array[String] = []
   let other : Array[String] = []
   let known = agg_known_tys(c)
@@ -485,11 +460,14 @@ fn agg_block_built(c : AggFresh, stmts : Array[Stmt], ty : Ty, sp : Span) -> Boo
 ///|
 fn agg_built(c : AggFresh, e : Expr, ty : Ty) -> Bool {
   let tc = c.tc
-  if agg_ty_is_copy(tc, ty) { c.rest.push(e); return true }
+  if agg_is_leaf(c, ty) { c.rest.push(e); return true }
   match e {
     EIdent(n, _) | EMove(EIdent(n, _), _) =>
-      if c.names.contains(n) {
-        agg_local_moves(c, n, ty)
+      if c.owned.contains(n) && c.names.get(n) is Some(1) && !c.moves.contains(n) {
+        c.moves.set(n, ty)
+        true
+      } else if c.names.contains(n) {
+        agg_local_moves(c, n, ty) || agg_note(c, "it returns `" + n + "`, which is not known to be new", None)
       } else {
         !tc.consts.contains(n) && (match agg_variant_tys(tc, ty, n) { Some(ts) => ts.length() == 0; None => false })
       }
@@ -513,14 +491,48 @@ fn agg_built(c : AggFresh, e : Expr, ty : Ty) -> Bool {
       agg_block_built(c, yes, ty, sp) && agg_built(c, no, ty)
     }
     EMatch(x, arms, _) => {
+      let had = c.moves.keys()
+      let noted = c.note.why != ""
       c.rest.push(x)
+      if agg_arms_built(c, arms, ty) { return true }
+      let xt = match c.wide { Some(t) => match uc_ty(t, x) { Some(xt) => xt; None => return false }; None => return false }
+      if c.owned.length() > 16 { return false }
+      // The reason, if there is one, is in the second try.
+      if !noted { c.note.why = ""; c.note.via = None; c.note.c_param = "" }
+      for n in c.moves.keys() { if !had.contains(n) { c.moves.remove(n) } }
+      if !agg_built(c, x, xt) { return false }
       for arm in arms {
-        match arm.guard_expr { Some(g) => c.rest.push(g); None => () }
-        if !agg_built(c, arm.body, ty) { return false }
+        let ns : Array[String] = []
+        mg_pat_collect_names(arm.pat, ns)
+        for n in ns { c.owned.set(n, xt) }
       }
-      arms.length() > 0
+      agg_arms_built(c, arms, ty)
     }
+    ETry(x, _) =>
+      match c.wide {
+        Some(t) =>
+          match uc_ty(t, x) {
+            Some(xt) => (match xt { TResult(a, _) | TOption(a) => ty_to_string(a) == ty_to_string(ty); _ => false }) && agg_built(c, x, xt)
+            None => false
+          }
+        None => false
+      }
     EMethodCall(recv, m, args, _) => {
+      match c.wide {
+        Some(t) => {
+          c.rest.push(recv)
+          for a in args { c.rest.push(a) }
+          let rty = match uc_ty(t, recv) {
+            Some(rt) => rt
+            None => return agg_note(c, "it calls `." + m + "()` on a value whose type is not clear before the body is checked", None)
+          }
+          return match uc_method(tc, rty, m) {
+            Some(cal) => agg_callee_fresh(c, cal, ty)
+            None => ty_is_flat_verify_unique(tc, ty) && method_copies_flat(rty, m)
+          }
+        }
+        None => ()
+      }
       c.rest.push(recv)
       for a in args { c.rest.push(a) }
       ty_is_flat_verify_unique(tc, ty) && (match agg_syn_ty(c, recv) {
@@ -531,6 +543,15 @@ fn agg_built(c : AggFresh, e : Expr, ty : Ty) -> Bool {
     ECall(callee, args, _) => agg_call_built(c, callee, args, ty)
     _ => false
   }
+}
+
+///|
+fn agg_arms_built(c : AggFresh, arms : Array[MatchArm], ty : Ty) -> Bool {
+  for arm in arms {
+    match arm.guard_expr { Some(g) => c.rest.push(g); None => () }
+    if !agg_built(c, arm.body, ty) { return false }
+  }
+  arms.length() > 0
 }
 
 ///|
@@ -609,6 +630,7 @@ fn agg_call_built(c : AggFresh, callee : Expr, args : Array[Expr], ty : Ty) -> B
       match tc.fns.get(n) {
         Some(fi) => {
           for a in args { c.rest.push(a) }
+          if c.wide is Some(_) && !(fi.ret_ty is TNever) { return match uc_fn(tc, n) { Some(cal) => agg_callee_fresh(c, cal, ty); None => false } }
           return fi.ret_ty is TNever || (ty_to_string(fi.ret_ty) == ty_to_string(ty) && fn_returns_verify_fresh(tc, n))
         }
         None => ()
@@ -624,7 +646,9 @@ fn agg_call_built(c : AggFresh, callee : Expr, args : Array[Expr], ty : Ty) -> B
         return match agg_variant_tys(tc, ty, m) { Some(ts) => agg_built_all(c, args, ts); None => false }
       }
       for a in args { c.rest.push(a) }
-      builtin_alloc_is_fresh(tc, callee, args, ty) || path_returns_fresh(tc, q, m, ty)
+      if builtin_alloc_is_fresh(tc, callee, args, ty) { return true }
+      if c.wide is Some(_) { return match uc_path(tc, q, m) { Some(cal) => agg_callee_fresh(c, cal, ty); None => false } }
+      path_returns_fresh(tc, q, m, ty)
     }
     _ => false
   }
@@ -660,12 +684,14 @@ fn agg_local_moves(c : AggFresh, n : String, ty : Ty) -> Bool {
   while i < c.at {
     match c.body[i] {
       SLet(ln, _, _, init, _) if ln == n => {
-        if !agg_built_at(c.tc, c.body, c.params, c.names, i, init, ty) ||
+        if !agg_built_at(c.tc, c.body, c.params, c.names, i, init, ty, c.wide, c.note) ||
           flat_stmts_mention_any(agg_stmts(c.body, c.at + 1, c.body.length()), [n]) {
           return false
         }
         let between = agg_stmts(c.body, i + 1, c.at)
-        let ok = if ty_is_flat_verify_unique(c.tc, ty) {
+        let ok = if c.wide is Some(t) {
+          agg_lets_go(c, t, between, n)
+        } else if ty_is_flat_verify_unique(c.tc, ty) {
           let known = agg_known_tys(c)
           known.set(n, ty)
           flat_stmts_safe(c.tc, None, known, between, [n], false, "", [])
@@ -739,20 +765,21 @@ fn agg_top_let(fd : FnDecl, n : String) -> Option[Expr] {
 ///|
 /// `false` when no typing of `e` as a value with mutable storage is fresh.
 /// `in_let` stops at the initializer of a local.
-fn agg_shape_may_build(fd : FnDecl, e : Expr, in_let~ : Bool = false) -> Bool {
+fn agg_shape_may_build(fd : FnDecl, e : Expr, wide : Bool, in_let~ : Bool = false) -> Bool {
   match e {
     EIdent(n, _) | EMove(EIdent(n, _), _) => {
       for p in fd.params { if p.name == n { return false } }
       if in_let { return true }
-      match agg_top_let(fd, n) { Some(init) => agg_shape_may_build(fd, init, in_let=true); None => true }
+      match agg_top_let(fd, n) { Some(init) => agg_shape_may_build(fd, init, wide, in_let=true); None => true }
     }
     EPath(_, _, _) | EDotVariant(_, _, _) | EArrayLit(_, _) | ETuple(_, _) | EStructLit(_, _, _, _)
     | ECall(_, _, _) => true
-    EMethodCall(_, m, _, _) => method_may_copy_flat(m)
-    EBlock(stmts, _) => agg_shape_block_may_build(fd, stmts, in_let)
-    EIf(_, yes, Some(no), _) => agg_shape_block_may_build(fd, yes, in_let) && agg_shape_may_build(fd, no, in_let=in_let)
+    EMethodCall(_, m, _, _) => wide || method_may_copy_flat(m)
+    ETry(x, _) => wide && agg_shape_may_build(fd, x, wide, in_let=in_let)
+    EBlock(stmts, _) => agg_shape_block_may_build(fd, stmts, wide, in_let)
+    EIf(_, yes, Some(no), _) => agg_shape_block_may_build(fd, yes, wide, in_let) && agg_shape_may_build(fd, no, wide, in_let=in_let)
     EMatch(_, arms, _) => {
-      for arm in arms { if !agg_shape_may_build(fd, arm.body, in_let=in_let) { return false } }
+      for arm in arms { if !agg_shape_may_build(fd, arm.body, wide, in_let=in_let) { return false } }
       true
     }
     _ => false
@@ -760,10 +787,10 @@ fn agg_shape_may_build(fd : FnDecl, e : Expr, in_let~ : Bool = false) -> Bool {
 }
 
 ///|
-fn agg_shape_block_may_build(fd : FnDecl, stmts : Array[Stmt], in_let : Bool) -> Bool {
+fn agg_shape_block_may_build(fd : FnDecl, stmts : Array[Stmt], wide : Bool, in_let : Bool) -> Bool {
   if stmts.length() == 0 { return false }
   match stmts[stmts.length() - 1] {
-    SExpr(x, _) => agg_shape_may_build(fd, x, in_let=in_let)
+    SExpr(x, _) => agg_shape_may_build(fd, x, wide, in_let=in_let)
     SReturn(Some(_), _) => true
     _ => false
   }
