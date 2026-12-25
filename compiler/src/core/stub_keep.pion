@@ -22,6 +22,10 @@ struct StubInputs {
   facts : Map[Int64, String]
   mut reading : Bool
   mut masks : String
+  /// By function key: its masks before any call is followed, and the callees that
+  /// may add to them. `from` has those of an earlier build for files that stayed.
+  bases : Map[String, (Int64, Int64, Array[String])]
+  from : Map[String, (Int64, Int64, Array[String])]
   /// By file: which functions the order of initialization looked at, and a digest of
   /// their dependency rows.
   mut order : Array[String]
@@ -41,7 +45,7 @@ struct StubKept {
 ///|
 /// From here on the stub made of `tc` notes what it rests on.
 pub fn stub_inputs_begin(tc : TypeChecker, hash : (String) -> String) -> Unit {
-  tc.stub_inputs = Some(StubInputs::{ hash, direct: Map([]), read: Map([]), facts: Map([]), reading: false, masks: "", order: [], kept: None, stale: false })
+  tc.stub_inputs = Some(StubInputs::{ hash, direct: Map([]), read: Map([]), facts: Map([]), reading: false, masks: "", bases: Map([]), from: Map([]), order: [], kept: None, stale: false })
 }
 
 ///|
@@ -109,7 +113,7 @@ fn stub_input_text(
     let auth = if key == "" { "" } else { sig_feff_auth_key(tc, key) }
     let m = mark(i, fd, key, auth)
     sb.write_string(if key != "" && fd.type_bounds.length() == 0 && fn_ret_may_pass(fd) { "\n+" } else { "\n" })
-    if fd.body.length() > BORROW_OI_MAX_SUMMARY_NODES { sb.write_char('!') }
+    if body_size(fd) > BORROW_OI_MAX_SUMMARY_NODES { sb.write_char('!') }
     if m.seen { sb.write_string(direct(auth)) }
     if m.read { sb.write_string("\n"); sb.write_string(facts(fd)) }
     if m.pure != PUR_UNSEEN { sb.write_char(' '); sb.write_string(purity(key).to_string()) }
@@ -181,7 +185,9 @@ pub fn stub_input_rows(pkg : Package, tc : TypeChecker) -> Array[String] {
 /// Whether the results in `stub`, made when `rows` were written, are those of the
 /// package now that the files `changed` differ. They are then what the stub of
 /// `cr.tc` takes, unless `stub_inputs_stale` says otherwise afterwards.
-pub fn stub_inputs_hold(cr : CheckedPackage, rows : Array[String], stub : String, changed : Array[Bool], hash : (String) -> String) -> Bool {
+pub fn stub_inputs_hold(
+  cr : CheckedPackage, rows : Array[String], bases : Array[String], stub : String, changed : Array[Bool], hash : (String) -> String,
+) -> Bool {
   let tc = cr.tc
   let n = cr.pkg.files.length()
   if rows.length() != n + 1 { return false }
@@ -208,8 +214,10 @@ pub fn stub_inputs_hold(cr : CheckedPackage, rows : Array[String], stub : String
     }, fn(fd) { stub_agg_facts(g, lg, fd) }, fn(key) { pur_fn_flags(tc, key, 0) & (-1 << PUR_HEIGHT | PUR_P | PUR_R) })
     if hash(text) + " " + stub_marks_text(marks[i]) != rows[i] || (match tc.stub_inputs { Some(si) => si.stale; None => true }) { return false }
   }
+  let from : Map[String, (Int64, Int64, Array[String])] = Map([])
+  if bases.length() == n { for i, f in cr.pkg.files { if !changed[i] { stub_bases_read(tc, f, bases[i], from) } } }
   tc.stub_inputs = Some(StubInputs::{
-    hash, direct: Map([]), read: Map([]), facts: Map([]), reading: false, masks: "", order: [], stale: false,
+    hash, direct: Map([]), read: Map([]), facts: Map([]), reading: false, masks: "", bases: Map([]), from, order: [], stale: false,
     kept: Some(StubKept::{ masks: rows[n], effects: feff_marks_at(".pionstub", stub), pure: pure_marks_at(".pionstub", stub) }),
   })
   true

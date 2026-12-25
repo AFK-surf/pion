@@ -1,0 +1,226 @@
+///|
+/// Every kind of thing whose place or made-up name a body keeps, and names that
+/// nothing declares, so that a check tells where each stands.
+fn bs_source() -> String {
+  let src =
+  #|#!sheb
+  #|import "std/fmt" as fmt
+  #|#derive(Eq)
+  #|pub struct P { pub n : Int, pub s : String }
+  #|pub enum E { A(Int); B(Int); C }
+  #|pub fn small(n : Int) -> Int { n + 1 }
+  #|pub fn lines(n : Int) -> Int {
+  #|  let word = "ü { \{lost_a + n} }"
+  #|  let c = '}'
+  #|  // }
+  #|  let mut t = lost_b
+  #|  for i in 0..<n { t = t + i * lost_c(word, c) }
+  #|  while t > 3 { t = t - 1; if t == lost_d { break } }
+  #|  match n { 1 | 2 => lost_e, _ => t }
+  #|}
+  #|trait Both { fn both(self, e : E) -> P; fn raw(self) -> Int }
+  #|impl Both for P {
+  #|  fn both(self : P, e : E) -> P {
+  #|    let k = match e { A(x) | B(x) => x + lost_f, C => 0 }
+  #|    let f = fn(a : Int) -> Int { a + k + lost_g }
+  #|    for i in 0..<k { let _ = f(i); let _ = self .  nn }
+  #|    unsafe { let _ = lost_h }
+  #|    P::{ n: f(k) + lost_i, s: self.s }
+  #|  }
+  #|  fn raw(self : P) -> Int {
+  #|    let text =
+  #|    #|  }
+  #|    for i in 0..<self.n { lost_j(text, i) }
+  #|    self.n
+  #|  }
+  #|}
+  #|fn[T] kept(xs : Array[T]) -> Int {
+  #|  let mut n = 0
+  #|  for x in xs { n = n + lost_k(x) }
+  #|  n
+  #|}
+  #|pub fn view(n : Int) -> Int { let mut t = 0
+  #|  for i in 0..<n { t = t + (<Row a={i}><Cell b={n} /></Row>) }
+  #|  match n { 3 | 4 | 5 => t
+  #|    _ => lost_m } }
+  #|let LAST : Int = 3
+  src.replace("#!sheb", "#!/usr/bin/env pionc") + "\n"
+}
+
+///|
+fn bs_parse(src : String, row : String) -> SourceFile {
+  let pr = parse_source_nest_limit("bs.pion", src, PARSE_NEST_LIMIT, skip=skip_file_new("bs.pion", src, row))
+  if pr.diagnostics.length() > 0 { panic(check_result_to_json(pr.diagnostics)) }
+  pr.file
+}
+
+///|
+fn bs_fns(f : SourceFile) -> Array[FnDecl] {
+  let out : Array[FnDecl] = []
+  for d in f.decls {
+    match d {
+      DFn(fd) => out.push(fd)
+      DImpl(id) => { for fd in id.methods { out.push(fd) } }
+      _ => ()
+    }
+  }
+  out
+}
+
+///|
+fn bs_left_out(f : SourceFile) -> String {
+  let out : Array[String] = []
+  for fd in bs_fns(f) { if fd.body.length() == 1 && fd.body[0] is SSkipped(_) { out.push(fd.name) } }
+  out.join(" ")
+}
+
+///|
+/// The bodies as a stub writes them, and what the parser says of the file besides.
+fn bs_text(f : SourceFile) -> String {
+  let sb = StringBuilder()
+  let loc = StubLocCtx::{ ..stub_loc_disabled(), enabled: true, cur_file: "@", last_raw_file: f.path, last_san_file: "@", verify: true }
+  for fd in bs_fns(f) {
+    sb.write_string(fd.name + " " + body_size(fd).to_string() + " " + fn_ret_may_pass(fd).to_string() + "\n")
+    stub_write_stmts_loc(sb, loc, body_at(fd))
+  }
+  let blocks : Array[String] = []
+  for k in f.unsafe_blocks.keys() { blocks.push(k.to_string()) }
+  blocks.sort()
+  sb.write_string(blocks.join(" ") + "\n" + f.handle_mask.to_string() + f.has_move_or_spawn.to_string() + f.has_owner_decl.to_string())
+  sb.to_string()
+}
+
+///|
+/// The diagnostics of a check of every body.
+fn bs_check(f : SourceFile) -> String {
+  let cr = check_package_with_imports_mapped_plan_qt(
+    Package::{ name: "bs", files: [f] }, [], [], [], [], true, false, None, false, 0, Map([]), false,
+  )
+  check_result_to_json(cr.diagnostics)
+}
+
+///|
+fn bs_row(src : String) -> String {
+  match body_row(bs_parse(src, "")) { Some(row) => row; None => panic("no row") }
+}
+
+///|
+/// `row` with its number `at` changed to `v`, and the sum made to fit.
+fn bs_forge(row : String, at : Int, v : Int) -> String {
+  let ns = row.split(" ")
+  ns[at + 1] = v.to_string()
+  let mut sum = 0
+  for i in 1..<ns.length() - 1 { sum = body_row_sum(sum, ns[i].to_int().unwrap_or(0)) }
+  ns[ns.length() - 1] = sum.to_string()
+  ns.join(" ")
+}
+
+///|
+test "bodies: a body left out is the one parsed with its file" {
+  let src = bs_source()
+  let row = bs_row(src)
+  let whole = bs_parse(src, "")
+  let left = bs_parse(src, row)
+  pc_eq(bs_left_out(whole), "")
+  pc_eq(bs_left_out(left), "lines both raw view")
+  assert_eq(left.import_line, whole.import_line)
+  // Sizes and `fn_ret_may_pass` are known without parsing.
+  for i, fd in bs_fns(left) {
+    assert_eq(body_size(fd), bs_fns(whole)[i].body.length())
+    assert_eq(fn_ret_may_pass(fd), fn_ret_may_pass(bs_fns(whole)[i]))
+  }
+  pc_eq(bs_left_out(left), "lines both raw view")
+  // In any order: names made up in a body do not depend on what was parsed before it.
+  let back = bs_fns(left)
+  for i in 0..<back.length() { let _ = body_at(back[back.length() - 1 - i]) }
+  pc_eq(bs_left_out(left), "")
+  pc_eq(bs_text(left), bs_text(whole))
+  assert_eq(skipped_ok([left]), true)
+  // Every place, that of the name in `self .  nn` included, which only its fix-it tells.
+  let want = bs_check(bs_parse(src, ""))
+  for name in ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "m"] { if !want.contains("lost_" + name) { panic(name + " in " + want) } }
+  assert_true(want.contains("\"col\":52,\"end_line\""), want)
+  let again = bs_parse(src, row)
+  bodies_read(again)
+  // Once they are read, the file leaves the row of one parsed whole.
+  pc_eq(body_row(again).unwrap_or(""), row)
+  pc_eq(bs_check(again), want)
+  // The check itself asks for the bodies it needs.
+  pc_eq(bs_check(bs_parse(src, row)), want)
+}
+
+///|
+test "bodies: what the parser says of a file holds with its bodies left out" {
+  for part in [
+    ("", "let _ = Weak::empty()"), ("", "let q = move n"), ("", "let q : Option[Mutex[Int]] = None"),
+    ("", "scope(w, fn(s : Scope) -> Unit { spawn(s, fn() -> Unit { ignore(1) }) })"),
+    ("fn own(move x : Int) -> Int { x }", ""), ("fn h(x : Strong[Int]) -> Int { 1 }", ""),
+  ] {
+    let (decl, stmt) = part
+    let src = decl + "\nfn long(n : Int) -> Int {\n  let mut t = 0\n  for i in 0..<n { t = t + i }\n  " + stmt + "\n  t\n}\n"
+    let whole = bs_parse(src, "")
+    let left = bs_parse(src, bs_row(src))
+    pc_eq(bs_left_out(left), "long")
+    assert_eq(left.handle_mask, whole.handle_mask)
+    assert_eq(left.has_move_or_spawn, whole.has_move_or_spawn)
+    assert_eq(left.has_owner_decl, whole.has_owner_decl)
+    pc_eq(bs_text(left), bs_text(whole))
+  }
+}
+
+///|
+test "bodies: a damaged row of bodies is not used, a forged one is noticed" {
+  let src = bs_source()
+  let row = bs_row(src)
+  let want = bs_text(bs_parse(src, ""))
+  let ns = row.split(" ")
+  for bad in ["", "#bodies", "#bodies ", "#bodies x", "#bodies 1 2", "#bodies -1 0 0", "#edge 1", row + " 1", slice_str(row, 0, row.length() - 3)] {
+    assert_eq(skip_file_new("bs.pion", src, bad) is None, true)
+  }
+  let mut noticed = 0
+  let mut tried = 0
+  for i in 0..<ns.length() - 2 {
+    let v = ns[i + 1].to_int().unwrap_or(0)
+    for to in [v + 1, v - 1, v + 7, 0, 2147483647] {
+      if to == v || to < 0 { continue }
+      let hurt = ns.copy()
+      hurt[i + 1] = to.to_string()
+      assert_eq(skip_file_new("bs.pion", src, hurt.join(" ")) is None, true)
+      // With a sum that fits: noticed at once, or by the time every body is read.
+      if i < 2 { continue }
+      let pr = parse_source_nest_limit("bs.pion", src, PARSE_NEST_LIMIT, skip=skip_file_new("bs.pion", src, bs_forge(row, i, to)))
+      tried = tried + 1
+      if pr.diagnostics.length() > 0 || !skipped_ok([pr.file]) { noticed = noticed + 1; continue }
+      bodies_read(pr.file)
+      if !skipped_ok([pr.file]) { noticed = noticed + 1 } else {
+        // Only whether a value passes through is taken on trust.
+        assert_eq((i - 2) % BODY_FIELDS, 6)
+        pc_eq(bs_text(pr.file), want)
+      }
+    }
+  }
+  assert_eq(tried > 100 && noticed > tried - 8, true)
+  // The row of another text.
+  let other = parse_source_nest_limit("bs.pion", src.replace("pub fn small", "pub  fn small\n"), PARSE_NEST_LIMIT, skip=skip_file_new("bs.pion", src, row))
+  assert_eq(!skipped_ok([other.file]) || other.diagnostics.length() > 0, true)
+}
+
+///|
+test "bodies: small, generic and one-line bodies are parsed with their file" {
+  let loops = "for i in 0..<n { t = t + i }"
+  for part in [
+    ("fn f(n : Int) -> Int {\n  let mut t = 0\n  " + loops + "\n  t\n}", "f"),
+    ("fn f(n : Int) -> Int { let mut t = 0; " + loops + "; t }", ""),
+    ("fn f(n : Int) -> Int {\n  n + 1\n}", ""),
+    ("fn[T] f(n : Int, x : T) -> Int {\n  let mut t = 0\n  " + loops + "\n  t\n}", ""),
+    ("struct S[T] { x : T }\ntrait F { fn f(self, n : Int) -> Int }\nimpl[T] F for S[T] {\n  fn f(self : S[T], n : Int) -> Int {\n    let mut t = 0\n    " + loops + "\n    t\n  }\n}", ""),
+    ("#verify\nfn f(n : Int) -> Int {\n  let mut t = 0\n  " + loops + "\n  t\n}", ""),
+    ("fn f(n : Int) -> Int {\n  panic()\n}", ""),
+    ("test \"t\" {\n  let mut t = 0\n  for i in 0..<3 { t = t + i }\n  assert_eq(t, 3)\n}", ""),
+  ] {
+    let (src, want) = part
+    let left = bs_parse(src + "\n", bs_row(src + "\n"))
+    pc_eq(bs_left_out(left), want)
+    pc_eq(bs_text(left), bs_text(bs_parse(src + "\n", "")))
+  }
+}

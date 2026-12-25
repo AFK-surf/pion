@@ -93,6 +93,43 @@ def records(cache):
     return found
 
 
+def hurt_records(cache, places):
+    """Moves every body one line down in the records, with check sums that fit, if
+    `places`, else changes the digests of the declarations of every file."""
+    hurt = 0
+
+    def digest(m):
+        nonlocal hurt
+        hurt += 1
+        return m[1] + (b"0" if m[2] != b"0" else b"1")
+
+    def row(m):
+        nonlocal hurt
+        ns = [int(n) for n in m[2].split()[:-1]]
+        hurt += (len(ns) - 2) // 7
+        ns[2::7] = [n + 1 for n in ns[2::7]]
+        total = 0
+        for n in ns:
+            total = (total * 31 + n % 1000003) % 1000003
+        return m[1] + b" ".join(b"%d" % n for n in ns + [total])
+
+    for path in glob.glob(os.path.join(TMP, cache, "usig", "*.rec")):
+        with open(path, "rb") as f:
+            data = f.read()
+        at = data.index(b"\n") + 1
+        out = data[:at]
+        while data[at:at + 4] != b"end\n":
+            end = data.index(b"\n", at)
+            name, size = data[at:end].rsplit(b" ", 1)
+            body = data[end + 1:end + 1 + int(size)]
+            body = re.sub(rb"(?m)^(E\d+ #bodies )(.*)$", row, body) if places else re.sub(rb"(?m)^(P)([0-9a-f])", digest, body)
+            out += name + b" %d\n" % len(body) + body + b"\n"
+            at = end + 1 + int(size) + 1
+        with open(path, "wb") as f:
+            f.write(out + data[at:])
+    return hurt
+
+
 def main():
     rng = random.Random(SEED)
     v = [[0] * 9 for _ in range(FILES)]
@@ -158,6 +195,20 @@ def main():
         sys.exit(f"FAIL (seed {SEED}): slices taken from damaged packs: {SLICES}")
     if warm != build("damaged", "cold_out", 4)[0]:
         sys.exit(f"FAIL (seed {SEED}): another program after damaged packs")
+    # Places of bodies that are not those of this text, or digests that are not those of
+    # its declarations: every file is checked then, and nothing of them goes on.
+    for places, what in ((True, "places"), (False, "digests")):
+        if hurt_records("warm", places) < FILES:
+            sys.exit(f"FAIL: the record has no {what} of bodies")
+        v[3][6] += 1
+        write(os.path.join(LIB, "src", "f03.pion"), source(3, v[3]))
+        warm, _, _, checked = build("warm", "warm_out", 4)
+        if checked != FILES or warm != build(f"hurt_{what}", "cold_out", 4)[0]:
+            sys.exit(f"FAIL (seed {SEED}): {checked} files checked with wrong {what}, or another program")
+        have = records("warm")
+        for name, want in records(f"hurt_{what}").items():
+            if have.get(name) != want:
+                sys.exit(f"FAIL (seed {SEED}): another record or other objects for {name} after wrong {what}")
     if few < 8:
         sys.exit(f"FAIL (seed {SEED}): only {few} edits of a body spared the check of other files")
     # Edits that are undone, all in other units: each costs what it does in a cache that has not seen the others.

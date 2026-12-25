@@ -1201,12 +1201,12 @@ fn lex_stub_loc(cx : LexCtx, pos : Int) -> Int {
 }
 
 ///|
-fn lex_raw_impl(file : String, source : String, record_spans : Bool) -> RawLexResult {
+fn lex_raw_impl(file : String, source : String, record_spans : Bool, skip~ : Option[SkipFile] = None, only~ : Option[SkippedBody] = None) -> RawLexResult {
   let utf8 = host_str_is_utf8()
   let is_stub = file.ends_with(".pionstub")
   let stub_locs : Map[Int64, StubLoc] = Map([])
-  let len = source.length()
-  let est_toks = len / 4 + 16
+  let len = match only { Some(b) => b.end; None => source.length() }
+  let est_toks = (match only { Some(b) => len - b.off; None => len }) / 4 + 16
   let tokens : Array[RawTok] = Array::with_capacity(est_toks)
   let starts : Array[Int] = if record_spans { Array::with_capacity(est_toks) } else { [] }
   let ends : Array[Int] = if record_spans { Array::with_capacity(est_toks) } else { [] }
@@ -1234,11 +1234,17 @@ fn lex_raw_impl(file : String, source : String, record_spans : Bool) -> RawLexRe
   let mut line = 1
   let mut col = 1
   let mut saw_newline = true
+  let mut skip_on = match skip { Some(s) => skip_line(s); None => -1 }
+  if only is Some(b) {
+    pos = b.off
+    line = raw_tok_line(b.open)
+    col = raw_tok_col(b.open)
+  }
 
   // Line-1 Unix shebang (`#!` at byte offset 0, not followed by `[` so `#![verify]`
   // inner attributes stay intact). Leaves the trailing `\n` for the main loop so
   // 1-based line numbers remain aligned with the physical file.
-  if len >= 2 &&
+  if len >= 2 && pos == 0 &&
     source.code_unit_at(0) == 35 &&
     source.code_unit_at(1) == 33 &&
     !(len >= 3 && source.code_unit_at(2) == 91) {
@@ -1386,6 +1392,17 @@ fn lex_raw_impl(file : String, source : String, record_spans : Bool) -> RawLexRe
       if record_spans {
         starts.push(start_pos)
         ends.push(pos)
+      }
+      if start_line == skip_on && ch == 123 && skip is Some(s) {
+        let i = s.next * BODY_FIELDS
+        let end = skip_jump(s, tokens.length() - 1, pos, start_col)
+        if end >= 0 {
+          pos = end
+          line = line + s.at[i + 2]
+          col = s.at[i + 3]
+          saw_newline = true
+          skip_on = skip_line(s)
+        }
       }
       continue
     }

@@ -1,0 +1,277 @@
+// ---------------------------------------------------------------------------
+// Reading a file without parsing the bodies of its functions.
+//
+// A build that goes on from the record of an earlier one (`pkg_check.pion`) needs of
+// an unchanged file its declarations, and few of its bodies. The record says where
+// they are (`body_row`); the text being the same, so are the places. The lexer jumps
+// from the `{` of such a body to its `}`, the parser leaves an `SSkipped` there, and
+// `body_at` parses it in place once something asks.
+//
+// Everything that reads a body it might find so goes through `body_at`; the readers
+// are listed in `scripts/check-invariants.sh`. Two questions are answered from the
+// row: how many statements there are, and `fn_ret_may_pass`. A body that could be
+// inlined in another package is never left out: stubs write those.
+// ---------------------------------------------------------------------------
+
+///|
+let BODY_ROW : String = "#bodies "
+
+///|
+/// The numbers of one body in a row: line and column of its `{`, how many lines
+/// below and in which column its `}` is, how many names of either kind the parser made
+/// up in it, and twice its statements, with 1 if `fn_ret_may_pass`.
+let BODY_FIELDS : Int = 7
+
+///|
+/// What a walk over statements fails with when it was not given `body_at`.
+let BODY_LEFT_OUT : String = "internal error: a body that was left out is read"
+
+///|
+/// What a row ends with, from the sum so far and its next number.
+fn body_row_sum(sum : Int, v : Int) -> Int { (sum * 31 + v % 1000003) % 1000003 }
+
+///|
+/// The most a function may cost to be inlined in another package.
+let BODY_INLINE_MAX : Int = 180
+
+///|
+/// The braces of a body as it was parsed, and the names made up in it.
+pub struct BodyAt {
+  open : Int64
+  close : Int64
+  jsx : Int
+  ors : Int
+}
+
+///|
+/// One file read so.
+pub struct SkipFile {
+  path : String
+  source : String
+  handle_mask : Int
+  has_move_or_spawn : Bool
+  has_owner_decl : Bool
+  /// `BODY_FIELDS` numbers for each body to leave out.
+  at : Array[Int]
+  /// The next body in `at`, for the lexer and then for the parser.
+  mut next : Int
+  /// By body: the number of its `{` among the tokens, its offset and that behind its `}`.
+  jumps : Array[Int]
+  /// The row was not of this text.
+  mut bad : Bool
+  /// Of the file and its checker, for what is found in the bodies.
+  unsafe_blocks : Map[Int64, Bool]
+  mut members : Option[(SpanIndex, Map[Int64, Span])]
+  /// `SourceFile.member_spans` itself, for a body read before its file is checked.
+  mut member_spans : Array[(Span, Span)]
+}
+
+///|
+/// A body left out.
+pub struct SkippedBody {
+  file : SkipFile
+  off : Int
+  end : Int
+  open : Int64
+  /// The number of the first name of either kind made up in it, and of the first one after it.
+  jsx : Int
+  ors : Int
+  jsx_end : Int
+  ors_end : Int
+  size : Int
+  may_pass : Bool
+  /// Rewrites names in it (`reexport.pion`).
+  rx : Option[RxCtx]
+}
+
+///|
+/// How to read `source`, by a row of `body_row` for this very text.
+pub fn skip_file_new(path : String, source : String, row : String) -> Option[SkipFile] {
+  if !starts_with_str(row, BODY_ROW) { return None }
+  let at : Array[Int] = []
+  for n in slice_str(row, BODY_ROW.length(), row.length()).split(" ") {
+    let v = n.to_int()?
+    if v < 0 { return None }
+    at.push(v)
+  }
+  if at.length() < 3 || (at.length() - 3) % BODY_FIELDS != 0 { return None }
+  let mut sum = 0
+  for i in 0..<at.length() - 1 { sum = body_row_sum(sum, at[i]) }
+  if at.pop() != Some(sum) { return None }
+  let (mask, flags) = (at[0], at[1])
+  let _ = at.remove(0)
+  let _ = at.remove(0)
+  Some(SkipFile::{
+    path, source, handle_mask: mask, has_move_or_spawn: (flags & 1) != 0, has_owner_decl: (flags & 2) != 0,
+    at, next: 0, jumps: [], bad: false, unsafe_blocks: Map([]), members: None, member_spans: [],
+  })
+}
+
+///|
+/// The line of the next `{` to jump from, -1 when there is none.
+fn skip_line(s : SkipFile) -> Int {
+  let i = s.next * BODY_FIELDS
+  if i < s.at.length() { s.at[i] } else { -1 }
+}
+
+///|
+/// The `{` before `pos` is token `tok`, in column `col` of a line with bodies to
+/// leave out. If it opens the next one, the offset of its `}`, else -1.
+fn skip_jump(s : SkipFile, tok : Int, pos : Int, col : Int) -> Int {
+  let i = s.next * BODY_FIELDS
+  if s.at[i + 1] != col { return -1 }
+  let n = s.source.length()
+  let mut lines = s.at[i + 2]
+  let mut p = pos
+  while lines > 0 {
+    let k = s.source.view(p, n).index_of_byte(b'\n')
+    if k < 0 { break }
+    p = p + k + 1
+    lines = lines - 1
+  }
+  let end = s.at[i + 3]
+  if lines > 0 || end > n - p { s.bad = true; return -1 }
+  p = p + end - 1
+  if p <= pos || s.source.code_unit_at(p) != 125 { s.bad = true; return -1 }
+  s.next = s.next + 1
+  for v in [tok, pos - 1, p + 1] { s.jumps.push(v) }
+  p
+}
+
+///|
+/// Parses the body of a function or method, or leaves it out.
+fn p_parse_fn_body(p : Parser) -> Array[Stmt] {
+  let first = p.pos
+  let jsx = p.jsx_next_id
+  let ors = p.or_group_next_id
+  if p.skip is Some(s) && s.next * 3 < s.jumps.length() && s.jumps[s.next * 3] == first {
+    let i = s.next * BODY_FIELDS
+    let j = s.next * 3
+    s.next = s.next + 1
+    p_skip(p)
+    p_skip(p)
+    p.jsx_next_id = jsx + s.at[i + 4]
+    p.or_group_next_id = ors + s.at[i + 5]
+    p.bodies.push(BodyAt::{
+      open: p.tokens[first].pos_nl, close: raw_pack_pos(s.at[i] + s.at[i + 2], s.at[i + 3], false), jsx: s.at[i + 4], ors: s.at[i + 5],
+    })
+    return [SSkipped(SkippedBody::{
+      file: s, off: s.jumps[j + 1], end: s.jumps[j + 2], open: p.tokens[first].pos_nl, jsx, ors, jsx_end: p.jsx_next_id, ors_end: p.or_group_next_id,
+      size: s.at[i + 6] / 2, may_pass: s.at[i + 6] % 2 == 1, rx: None,
+    })]
+  }
+  let body = p_parse_block_stmts(p)
+  if p.pos > first {
+    p.bodies.push(BodyAt::{
+      open: p.tokens[first].pos_nl, close: p.tokens[p.pos - 1].pos_nl, jsx: p.jsx_next_id - jsx, ors: p.or_group_next_id - ors,
+    })
+  }
+  body
+}
+
+///|
+/// The parser is through: every body of the row was jumped over, and was a function's.
+fn skip_file_end(s : SkipFile, p : Parser) -> Unit {
+  if s.next * BODY_FIELDS != s.at.length() || s.next * 3 != s.jumps.length() || p.diagnostics.length() > 0 { s.bad = true }
+  p.handle_mask = s.handle_mask
+  p.has_move_or_spawn = s.has_move_or_spawn
+  p.has_owner_decl = s.has_owner_decl
+  s.member_spans = p.member_spans
+}
+
+///|
+/// The body of `fd`, parsed now if it was left out.
+fn body_at(fd : FnDecl) -> Array[Stmt] {
+  if fd.body.length() == 1 && fd.body[0] is SSkipped(b) { body_parse(b, fd.body) }
+  fd.body
+}
+
+///|
+fn body_parse(b : SkippedBody, into : Array[Stmt]) -> Unit {
+  let s = b.file
+  let lexed = lex_raw_impl(s.path, s.source, false, only=Some(b))
+  let p = parser_new(s.path, s.source, lexed.tokens, lexed.diagnostics, PARSE_NEST_LIMIT)
+  p.jsx_next_id = b.jsx
+  p.or_group_next_id = b.ors
+  let body = p_parse_block_stmts(p)
+  if !p_is_eof(p) || p.diagnostics.length() > 0 || body.length() != b.size || p.jsx_next_id != b.jsx_end || p.or_group_next_id != b.ors_end {
+    s.bad = true
+  }
+  for k in p.unsafe_blocks.keys() { s.unsafe_blocks.set(k, true) }
+  for m in p.member_spans {
+    s.member_spans.push(m)
+    if s.members is Some((idx, members)) { members.set(span_idx_intern_base(idx, m.0), m.1) }
+  }
+  into.clear()
+  for st in (match b.rx { Some(ctx) => rx_stmts(ctx, body); None => body }) { into.push(st) }
+}
+
+///|
+/// `fd.body.length()`, for a body left out too.
+fn body_size(fd : FnDecl) -> Int {
+  if fd.body.length() == 1 && fd.body[0] is SSkipped(b) { b.size } else { fd.body.length() }
+}
+
+///|
+/// Leaves none out in `f`.
+pub fn bodies_read(f : SourceFile) -> Unit {
+  if f.skipped is None { return }
+  for d in f.decls {
+    match d {
+      DFn(fd) => { let _ = body_at(fd) }
+      DImpl(id) => { for fd in id.methods { let _ = body_at(fd) } }
+      _ => ()
+    }
+  }
+}
+
+///|
+/// Whether every body read so far was where its row said.
+pub fn skipped_ok(files : Array[SourceFile]) -> Bool {
+  for f in files { if f.skipped is Some(s) && s.bad { return false } }
+  true
+}
+
+///|
+/// The bodies of `f` that a later build may leave out while the text stays.
+fn body_row(f : SourceFile) -> Option[String] {
+  let decls = if f.src_decls.length() > 0 { f.src_decls } else { f.decls }
+  let row = [f.handle_mask, (if f.has_move_or_spawn { 1 } else { 0 }) + (if f.has_owner_decl { 2 } else { 0 })]
+  let mut n = 0
+  let put = fn(fd : FnDecl, generic : Bool) -> Unit {
+    if n < f.bodies.length() && !generic && body_may_skip(fd) {
+      let b = f.bodies[n]
+      let line = raw_tok_line(b.open)
+      let down = raw_tok_line(b.close) - line
+      if down > 0 {
+        for v in [line, raw_tok_col(b.open), down, raw_tok_col(b.close), b.jsx, b.ors, fd.body.length() * 2 + (if fn_ret_may_pass(fd) { 1 } else { 0 })] { row.push(v) }
+      }
+    }
+    n = n + 1
+  }
+  let end = if f.user_decls >= 0 { f.user_decls } else { decls.length() }
+  for i in 0..<end {
+    match decls[i] {
+      DFn(fd) => put(fd, false)
+      DImpl(id) => { for fd in id.methods { put(fd, impl_decl_is_generic(id)) } }
+      _ => ()
+    }
+  }
+  if n != f.bodies.length() { return None }
+  let sb = StringBuilder()
+  sb.write_string(BODY_ROW)
+  let mut sum = 0
+  for v in row { sb.write_string(v.to_string() + " "); sum = body_row_sum(sum, v) }
+  sb.write_string(sum.to_string())
+  Some(sb.to_string())
+}
+
+///|
+/// A generic body is checked in every build, one with proofs stays with its function
+/// in a stub, and so does one small enough to be inlined anywhere.
+fn body_may_skip(fd : FnDecl) -> Bool {
+  if fd.type_params.length() > 0 || fd.is_verify || fd.is_verify_opaque || fd.body.length() == 0 || tc_is_stub_panic_body(fd.body) { return false }
+  let name = if fd.receiver_type != "" { fd.receiver_type + "::" + fd.name } else { fd.name }
+  let cost = qbe_stmts_inline_cost_in(fd.body, name, false, 1)
+  cost < 0 || cost > BODY_INLINE_MAX
+}
