@@ -609,14 +609,7 @@ fn qbe_stmts_have_map(
   cycle_flag : Array[Bool],
   stmts : Array[Stmt],
 ) -> Bool {
-  let cur_tc = if g.mono_pkg != "" {
-    match lookup_imported_pkg_transitive(g.tc, g.mono_pkg) {
-      Some(ipkg) => ipkg.tc
-      None => g.tc
-    }
-  } else {
-    g.tc
-  }
+  let cur_tc = qbe_cur_tc(g)
   qbe_ast_any_stmts(
     stmts,
     depth,
@@ -1527,7 +1520,7 @@ fn qbe_canon_te_scan(
   te : TypeExpr,
   acc : QbeCanonScanAcc,
 ) -> Unit {
-  if !qbe_type_expr_has_sync_or_map(g, te, 0, Map([])) {
+  if !qbe_type_expr_has_prop(g, 3, te, 0, Some(Map([]))) {
     return
   }
   let ty = resolve_type_expr(cur_tc, te, acc.tparams)
@@ -1549,146 +1542,6 @@ fn qbe_canon_map_at(g : QbeGen, cur_tc : TypeChecker, sp : Span, acc : QbeCanonS
         acc.local_unsafe = true
       }
     None => acc.local_unsafe = true
-  }
-}
-
-///|
-/// Whether `ty` reaches a sync type or a map: the cheap filter before resolving a written type.
-fn qbe_ty_has_sync_or_map(
-  g : QbeGen,
-  ty : Ty,
-  depth : Int,
-  seen : Map[String, Bool],
-) -> Bool {
-  if depth > 24 {
-    return true
-  }
-  match ty {
-    TChannel(_) | TMutex(_) | TStrong(_) | TWeak(_) | TMap(_, _) | TDynTrait(_) => true
-    TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) =>
-      qbe_ty_has_sync_or_map(g, e, depth + 1, seen)
-    TResult(a, b) =>
-      qbe_ty_has_sync_or_map(g, a, depth + 1, seen) ||
-      qbe_ty_has_sync_or_map(g, b, depth + 1, seen)
-    TTuple(elems) => {
-      let mut i = 0
-      while i < elems.length() {
-        if qbe_ty_has_sync_or_map(g, elems[i], depth + 1, seen) {
-          return true
-        }
-        i = i + 1
-      }
-      false
-    }
-    TFn(ps, r) => {
-      if qbe_ty_has_sync_or_map(g, r, depth + 1, seen) {
-        return true
-      }
-      let mut i = 0
-      while i < ps.length() {
-        if qbe_ty_has_sync_or_map(g, ps[i], depth + 1, seen) {
-          return true
-        }
-        i = i + 1
-      }
-      false
-    }
-    TStruct(sname, sargs) => {
-      let mut i = 0
-      while i < sargs.length() {
-        if qbe_ty_has_sync_or_map(g, sargs[i], depth + 1, seen) {
-          return true
-        }
-        i = i + 1
-      }
-      let sk = "S:" + g.mono_pkg + "::" + sname
-      if seen.contains(sk) {
-        return false
-      }
-      seen.set(sk, true)
-      match qbe_lookup_struct_info_with_pkg(g, sname) {
-        Some((sinfo, sub_pkg)) => qbe_any_struct_field_in(g, sinfo, sub_pkg, fn(ft) { qbe_ty_has_sync_or_map(g, ft, depth + 1, seen) })
-        None => false
-      }
-    }
-    TEnum(ename, eargs) => {
-      let mut i = 0
-      while i < eargs.length() {
-        if qbe_ty_has_sync_or_map(g, eargs[i], depth + 1, seen) {
-          return true
-        }
-        i = i + 1
-      }
-      let ek = "E:" + g.mono_pkg + "::" + ename
-      if seen.contains(ek) {
-        return false
-      }
-      seen.set(ek, true)
-      match qbe_lookup_enum_info_with_pkg(g, ename) {
-        Some((einfo, sub_pkg)) => qbe_any_enum_field_in(g, einfo, sub_pkg, fn(ft) { qbe_ty_has_sync_or_map(g, ft, depth + 1, seen) })
-        None => false
-      }
-    }
-    _ => false
-  }
-}
-
-///|
-fn qbe_type_expr_has_sync_or_map(
-  g : QbeGen,
-  te : TypeExpr,
-  depth : Int,
-  seen : Map[String, Bool],
-) -> Bool {
-  if depth > 24 {
-    return true
-  }
-  match te {
-    TyDynTrait(_, _) => true
-    TyName(name, args, _) => {
-      // A written `alias::T` names the type the alias imports here.
-      let rname = qbe_resolve_source_type_name(g, name)
-      if name == "Channel" || name == "Mutex" || name == "Strong" || name == "Weak" || name == "Map" {
-        return true
-      }
-      let mut i = 0
-      while i < args.length() {
-        if qbe_type_expr_has_sync_or_map(g, args[i], depth + 1, seen) {
-          return true
-        }
-        i = i + 1
-      }
-      let nk = "N:" + g.mono_pkg + "::" + name
-      if seen.contains(nk) {
-        return false
-      }
-      seen.set(nk, true)
-      qbe_any_nominal_field(g, rname, fn(ft) { qbe_ty_has_sync_or_map(g, ft, depth + 1, seen) })
-    }
-    TyTuple(elems, _) => {
-      let mut i = 0
-      while i < elems.length() {
-        if qbe_type_expr_has_sync_or_map(g, elems[i], depth + 1, seen) {
-          return true
-        }
-        i = i + 1
-      }
-      false
-    }
-    TyFn(ps, r, _) => {
-      if qbe_type_expr_has_sync_or_map(g, r, depth + 1, seen) {
-        return true
-      }
-      let mut i = 0
-      while i < ps.length() {
-        if qbe_type_expr_has_sync_or_map(g, ps[i], depth + 1, seen) {
-          return true
-        }
-        i = i + 1
-      }
-      false
-    }
-    _ => false
   }
 }
 
@@ -1799,63 +1652,24 @@ fn qbe_canon_expr_is_pure_arg(e : Expr) -> Bool {
   if qbe_expr_has_assign(e) {
     return false
   }
-  match e {
-    EInt(_, _)
-    | EInt64(_, _)
-    | EUInt(_, _)
-    | EUInt64(_, _)
-    | EDouble(_, _)
-    | EFloat(_, _)
-    | EBool(_, _)
-    | EByte(_, _)
-    | EChar(_, _)
-    | EString(_, _)
-    | EIdent(_, _)
-    | EPath(_, _, _)
-    | EUnit(_) => true
-    EUnary(_, inner, _) | EAs(inner, _, _) | ENamedArg(_, _, inner, _) | EField(inner, _, _) =>
-      qbe_canon_expr_is_pure_arg(inner)
-    EBinary(_, l, r, _) | EIndex(l, r, _) =>
-      qbe_canon_expr_is_pure_arg(l) && qbe_canon_expr_is_pure_arg(r)
-    ECall(callee, args, _) => {
-      if !qbe_canon_expr_is_pure_arg(callee) {
-        return false
+  !qbe_ast_any_expr(
+    e,
+    0,
+    -1,
+    false,
+    fn(ce, _d) {
+      match ce {
+        EInt(_, _) | EInt64(_, _) | EUInt(_, _) | EUInt64(_, _) | EDouble(_, _) | EFloat(_, _)
+        | EBool(_, _) | EByte(_, _) | EChar(_, _) | EString(_, _) | EIdent(_, _) | EPath(_, _, _)
+        | EUnit(_) => -1
+        EUnary(_, _, _) | EAs(_, _, _) | ENamedArg(_, _, _, _) | EField(_, _, _)
+        | EBinary(_, _, _, _) | EIndex(_, _, _) | ECall(_, _, _) | EArrayLit(_, _)
+        | ETuple(_, _) | EInterp(_, _) | EDotVariant(_, _, _) | EStructLit(_, _, _, _) => 0
+        _ => 1
       }
-      let mut i = 0
-      while i < args.length() {
-        if !qbe_canon_expr_is_pure_arg(args[i]) {
-          return false
-        }
-        i = i + 1
-      }
-      true
-    }
-    EArrayLit(es, _) | ETuple(es, _) | EInterp(es, _) | EDotVariant(_, es, _) => {
-      let mut i = 0
-      while i < es.length() {
-        if !qbe_canon_expr_is_pure_arg(es[i]) {
-          return false
-        }
-        i = i + 1
-      }
-      true
-    }
-    EStructLit(_, spread, fields, _) => {
-      match spread {
-        Some(sp_e) => if !qbe_canon_expr_is_pure_arg(sp_e) { return false }
-        None => ()
-      }
-      let mut i = 0
-      while i < fields.length() {
-        if !qbe_canon_expr_is_pure_arg(fields[i].value) {
-          return false
-        }
-        i = i + 1
-      }
-      true
-    }
-    _ => false
-  }
+    },
+    fn(_, _) { 1 },
+  )
 }
 
 ///|

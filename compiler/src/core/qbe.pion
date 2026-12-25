@@ -7,13 +7,6 @@ pub struct QbeVal {
 }
 
 ///|
-pub struct QbeCloRes {
-  env : String
-  fn_sym : String
-  ty : Ty
-}
-
-///|
 pub struct QbeEmitResult {
   error_json : String
   ssa : String
@@ -2101,18 +2094,23 @@ fn qbe_lookup_builtin_eq_impl(g : QbeGen, raw_ty : Ty) -> Option[ImplInfo] {
 }
 
 ///|
+fn qbe_mono_ipkg(g : QbeGen) -> Option[ImportedPkg] {
+  if g.mono_pkg == "" { None } else { lookup_imported_pkg_transitive(g.tc, g.mono_pkg) }
+}
+
+///|
+fn qbe_cur_tc(g : QbeGen) -> TypeChecker {
+  match qbe_mono_ipkg(g) {
+    Some(ipkg) => ipkg.tc
+    None => g.tc
+  }
+}
+
+///|
 fn qbe_resolve_type(g : QbeGen, te : TypeExpr) -> Ty {
-  let raw = if g.mono_pkg != "" {
-    match lookup_imported_pkg_transitive(g.tc, g.mono_pkg) {
-      Some(ipkg) =>
-        qualify_imported_ty(
-          ipkg.name,
-          resolve_type_expr(ipkg.tc, te, g.cur_tparams),
-        )
-      None => resolve_type_expr(g.tc, te, g.cur_tparams)
-    }
-  } else {
-    resolve_type_expr(g.tc, te, g.cur_tparams)
+  let raw = match qbe_mono_ipkg(g) {
+    Some(ipkg) => qualify_imported_ty(ipkg.name, resolve_type_expr(ipkg.tc, te, g.cur_tparams))
+    None => resolve_type_expr(g.tc, te, g.cur_tparams)
   }
   subst_ty(raw, g.lexical_type_subst)
 }
@@ -2149,33 +2147,18 @@ fn qbe_let_infer_tag(g : QbeGen, sp : Span, tag : Int64) -> Option[Ty] {
   if g.mono_pkg == "" && g.tc.let_infer.length() == 0 {
     return None
   }
-  let raw = if g.mono_pkg != "" {
-    match lookup_imported_pkg_transitive(g.tc, g.mono_pkg) {
-      Some(ipkg) =>
-        if ipkg.tc.let_infer.length() == 0 {
-          None
-        } else {
-          let base = qbe_span_base(g, ipkg.tc, sp)
-          if base < 0L {
-            None
-          } else {
-            match ipkg.tc.let_infer.get(base | tag) {
-              Some(t) => Some(qualify_imported_ty(ipkg.name, t))
-              None => None
-            }
-          }
-        }
-      None => {
-        let base = qbe_span_base(g, g.tc, sp)
-        if base < 0L { None } else { g.tc.let_infer.get(base | tag) }
-      }
-    }
-  } else {
-    let base = qbe_span_base(g, g.tc, sp)
-    if base < 0L { None } else { g.tc.let_infer.get(base | tag) }
+  let ipkg_opt = qbe_mono_ipkg(g)
+  let tc = match ipkg_opt { Some(ipkg) => ipkg.tc; None => g.tc }
+  if tc.let_infer.length() == 0 {
+    return None
   }
-  match raw {
-    Some(t) => Some(subst_ty(t, g.lexical_type_subst))
+  let base = qbe_span_base(g, tc, sp)
+  if base < 0L {
+    return None
+  }
+  match tc.let_infer.get(base | tag) {
+    Some(t) =>
+      Some(subst_ty(match ipkg_opt { Some(ipkg) => qualify_imported_ty(ipkg.name, t); None => t }, g.lexical_type_subst))
     None => None
   }
 }
@@ -2216,24 +2199,14 @@ fn qbe_call_infer(g : QbeGen, sp : Span, tag : String) -> Option[Ty] {
     return None
   }
   let key = span_key(sp) + tag
-  let raw = if g.mono_pkg != "" {
-    match lookup_imported_pkg_transitive(g.tc, g.mono_pkg) {
-      Some(ipkg) =>
-        if ipkg.tc.let_infer_targs.length() == 0 {
-          None
-        } else {
-          match ipkg.tc.let_infer_targs.get(key) {
-            Some(t) => Some(qualify_imported_ty(ipkg.name, t))
-            None => None
-          }
-        }
-      None => g.tc.let_infer_targs.get(key)
-    }
-  } else {
-    g.tc.let_infer_targs.get(key)
+  let ipkg_opt = qbe_mono_ipkg(g)
+  let tc = match ipkg_opt { Some(ipkg) => ipkg.tc; None => g.tc }
+  if tc.let_infer_targs.length() == 0 {
+    return None
   }
-  match raw {
-    Some(t) => Some(subst_ty(t, g.lexical_type_subst))
+  match tc.let_infer_targs.get(key) {
+    Some(t) =>
+      Some(subst_ty(match ipkg_opt { Some(ipkg) => qualify_imported_ty(ipkg.name, t); None => t }, g.lexical_type_subst))
     None => None
   }
 }
@@ -2888,8 +2861,9 @@ fn qbe_untyped_norm_tuple(
 }
 
 ///|
-fn qbe_normalize_untyped_result_in_val(
+fn qbe_normalize_untyped_val(
   g : QbeGen,
+  is_none : Bool,
   reg : String,
   src_ty_opt : Option[Ty],
   raw_ty : Ty,
@@ -2906,59 +2880,105 @@ fn qbe_normalize_untyped_result_in_val(
           }
         None => None
       }
-      if !qbe_untyped_norm_need(g, false, src_oin_opt, oin) {
-        if !dec_old && qbe_is_obj_ty(g, ty) {
+      if is_none && (qbe_is_niche_opt_inner(g, oin) || qbe_is_packed_opt_inner(g, oin)) {
+        let outer_need = match src_oin_opt {
+          Some(TError) | None => true
+          Some(_) => false
+        }
+        let inner_need = qbe_is_niche_opt_inner(g, oin) && qbe_untyped_norm_need(g, true, src_oin_opt, oin)
+        if !outer_need && !inner_need {
+          if !dec_old && qbe_is_obj_ty(g, ty) {
+            qbe_rc_inc(g, reg, ty)
+          }
+          return reg
+        }
+        let cur = if outer_need { qbe_normalize_untyped_none(g, reg) } else { reg }
+        if !inner_need {
+          if !dec_old && qbe_is_obj_ty(g, ty) {
+            qbe_rc_inc(g, cur, ty)
+          }
+          return cur
+        }
+        return qbe_untyped_norm_niche_opt(g, true, cur, src_oin_opt, oin, dec_old, "opt_nn_")
+      }
+      if !qbe_untyped_norm_need(g, is_none, src_oin_opt, oin) {
+        if !dec_old && (is_none || qbe_is_obj_ty(g, ty)) {
           qbe_rc_inc(g, reg, ty)
         }
         return reg
       }
-      if qbe_is_niche_opt_inner(g, oin) {
+      if !is_none && qbe_is_niche_opt_inner(g, oin) {
         qbe_untyped_norm_niche_opt(g, false, reg, src_oin_opt, oin, dec_old, "opt_rn_")
-      } else if qbe_is_packed_opt_inner(g, oin) {
+      } else if !is_none && qbe_is_packed_opt_inner(g, oin) {
         reg
       } else {
-        qbe_untyped_norm_boxed_opt(g, false, reg, src_oin_opt, oin, ty, dec_old, "opt_rn_b")
+        let pfx = if is_none { "opt_nn_b" } else { "opt_rn_b" }
+        qbe_untyped_norm_boxed_opt(g, is_none, reg, src_oin_opt, oin, ty, dec_old, pfx)
       }
     }
     TResult(ok_ty, err_ty) =>
       if qbe_is_packed_result(g, ok_ty, err_ty) {
-        qbe_unbox_untyped_result_to_packed(g, reg, ok_ty, err_ty, dec_old)
+        if is_none { reg } else { qbe_unbox_untyped_result_to_packed(g, reg, ok_ty, err_ty, dec_old) }
       } else {
         let (src_ok_opt, src_err_opt) : (Option[Ty], Option[Ty]) = match src_ty_opt {
-          Some(TResult(so, se)) => (Some(so), Some(se))
-          _ => (None, None)
+          Some(st0) => {
+            let st = if is_none { subst_ty(st0, g.cur_type_subst) } else { st0 }
+            match st {
+              TResult(so, se) => (Some(so), Some(se))
+              _ => (None, None)
+            }
+          }
+          None => (None, None)
         }
-        let need_ok = qbe_untyped_norm_need(g, false, src_ok_opt, ok_ty)
-        let need_err = qbe_untyped_norm_need(g, false, src_err_opt, err_ty)
+        let need_ok = qbe_untyped_norm_need(g, is_none, src_ok_opt, ok_ty)
+        let need_err = qbe_untyped_norm_need(g, is_none, src_err_opt, err_ty)
         if !need_ok && !need_err {
           if !dec_old {
             qbe_rc_inc(g, reg, ty)
           }
           return reg
         }
-        let srcs = (src_ok_opt, src_err_opt)
-        qbe_untyped_norm_boxed_result(g, false, reg, srcs, (need_ok, need_err), ty, ok_ty, err_ty, dec_old, "res_nn_")
+        let pfx = if is_none { "res_on_" } else { "res_nn_" }
+        qbe_untyped_norm_boxed_result(g, is_none, reg, (src_ok_opt, src_err_opt), (need_ok, need_err), ty, ok_ty, err_ty, dec_old, pfx)
       }
-    TTuple(elems) =>
-      if !qbe_ty_has_packed_result(g, ty) {
+    TTuple(elems) => {
+      let need = if is_none { qbe_untyped_norm_need(g, true, src_ty_opt, ty) } else { qbe_ty_has_packed_result(g, ty) }
+      if !need {
         if !dec_old {
           qbe_rc_inc(g, reg, ty)
         }
-        reg
-      } else {
-        let src_elems_opt : Option[Array[Ty]] = match src_ty_opt {
-          Some(TTuple(se)) => if se.length() == elems.length() { Some(se) } else { None }
-          _ => None
-        }
-        qbe_untyped_norm_tuple(g, false, reg, src_elems_opt, elems, dec_old)
+        return reg
       }
+      let src_elems_opt : Option[Array[Ty]] = match src_ty_opt {
+        Some(st0) => {
+          let st = if is_none { subst_ty(st0, g.cur_type_subst) } else { st0 }
+          match st {
+            TTuple(se) => if se.length() == elems.length() { Some(se) } else { None }
+            _ => None
+          }
+        }
+        None => None
+      }
+      qbe_untyped_norm_tuple(g, is_none, reg, src_elems_opt, elems, dec_old)
+    }
     _ => {
-      if !dec_old {
+      if !dec_old && (!is_none || qbe_is_obj_ty(g, ty)) {
         qbe_rc_inc(g, reg, ty)
       }
       reg
     }
   }
+}
+
+///|
+fn qbe_normalize_untyped_result_in_val(
+  g : QbeGen,
+  reg : String,
+  src_ty_opt : Option[Ty],
+  raw_ty : Ty,
+  dec_old : Bool,
+) -> String {
+  qbe_normalize_untyped_val(g, false, reg, src_ty_opt, raw_ty, dec_old)
 }
 
 ///|
@@ -3249,99 +3269,7 @@ fn qbe_normalize_untyped_none_in_val(
   raw_ty : Ty,
   dec_old : Bool,
 ) -> String {
-  let ty = subst_ty(raw_ty, g.cur_type_subst)
-  match ty {
-    TOption(oin) => {
-      let src_oin_opt : Option[Ty] = match src_ty_opt {
-        Some(st) =>
-          match subst_ty(st, g.cur_type_subst) {
-            TOption(so) => Some(so)
-            _ => None
-          }
-        None => None
-      }
-      if qbe_is_niche_opt_inner(g, oin) || qbe_is_packed_opt_inner(g, oin) {
-        let outer_need = match src_oin_opt {
-          Some(TError) => true
-          Some(_) => false
-          None => true
-        }
-        let inner_need = qbe_is_niche_opt_inner(g, oin) && qbe_untyped_norm_need(g, true, src_oin_opt, oin)
-        if !outer_need && !inner_need {
-          if !dec_old && qbe_is_obj_ty(g, ty) {
-            qbe_rc_inc(g, reg, ty)
-          }
-          return reg
-        }
-        let cur = if outer_need {
-          qbe_normalize_untyped_none(g, reg)
-        } else {
-          reg
-        }
-        if !inner_need {
-          if !dec_old && qbe_is_obj_ty(g, ty) {
-            qbe_rc_inc(g, cur, ty)
-          }
-          return cur
-        }
-        qbe_untyped_norm_niche_opt(g, true, cur, src_oin_opt, oin, dec_old, "opt_nn_")
-      } else {
-        if !qbe_untyped_norm_need(g, true, src_oin_opt, oin) {
-          if !dec_old {
-            qbe_rc_inc(g, reg, ty)
-          }
-          return reg
-        }
-        qbe_untyped_norm_boxed_opt(g, true, reg, src_oin_opt, oin, ty, dec_old, "opt_nn_b")
-      }
-    }
-    TResult(ok_ty, err_ty) =>
-      if qbe_is_packed_result(g, ok_ty, err_ty) {
-        reg
-      } else {
-        let (src_ok_opt, src_err_opt) : (Option[Ty], Option[Ty]) = match src_ty_opt {
-          Some(st) =>
-            match subst_ty(st, g.cur_type_subst) {
-              TResult(so, se) => (Some(so), Some(se))
-              _ => (None, None)
-            }
-          None => (None, None)
-        }
-        let need_ok = qbe_untyped_norm_need(g, true, src_ok_opt, ok_ty)
-        let need_err = qbe_untyped_norm_need(g, true, src_err_opt, err_ty)
-        if !need_ok && !need_err {
-          if !dec_old {
-            qbe_rc_inc(g, reg, ty)
-          }
-          return reg
-        }
-        let srcs = (src_ok_opt, src_err_opt)
-        qbe_untyped_norm_boxed_result(g, true, reg, srcs, (need_ok, need_err), ty, ok_ty, err_ty, dec_old, "res_on_")
-      }
-    TTuple(elems) => {
-      if !qbe_untyped_norm_need(g, true, src_ty_opt, ty) {
-        if !dec_old {
-          qbe_rc_inc(g, reg, ty)
-        }
-        return reg
-      }
-      let src_elems_opt : Option[Array[Ty]] = match src_ty_opt {
-        Some(st) =>
-          match subst_ty(st, g.cur_type_subst) {
-            TTuple(se) => if se.length() == elems.length() { Some(se) } else { None }
-            _ => None
-          }
-        None => None
-      }
-      qbe_untyped_norm_tuple(g, true, reg, src_elems_opt, elems, dec_old)
-    }
-    _ => {
-      if !dec_old && qbe_is_obj_ty(g, ty) {
-        qbe_rc_inc(g, reg, ty)
-      }
-      reg
-    }
-  }
+  qbe_normalize_untyped_val(g, true, reg, src_ty_opt, raw_ty, dec_old)
 }
 
 ///|
@@ -4730,15 +4658,13 @@ fn qbe_lookup_method_info(
 
 ///|
 fn qbe_lookup_const_ty(g : QbeGen, name : String) -> Option[Ty] {
-  if g.mono_pkg != "" {
-    match lookup_imported_pkg_transitive(g.tc, g.mono_pkg) {
-      Some(ipkg) =>
-        match ipkg.tc.consts.get(name) {
-          Some(cty) => return Some(qualify_imported_ty(ipkg.name, cty))
-          None => ()
-        }
-      None => ()
-    }
+  match qbe_mono_ipkg(g) {
+    Some(ipkg) =>
+      match ipkg.tc.consts.get(name) {
+        Some(cty) => return Some(qualify_imported_ty(ipkg.name, cty))
+        None => ()
+      }
+    None => ()
   }
   g.tc.consts.get(name)
 }
@@ -5725,155 +5651,179 @@ fn qbe_any_nominal_field(g : QbeGen, rname : String, pred : (Ty) -> Bool) -> Boo
 }
 
 ///|
-/// Generic fns are monomorphized when bounded, or when their body uses
-/// `==` / `!=` and every type argument is concrete: the erased body would
-/// compare `T` values by pointer, while `String` must compare bytes and
-/// payload-less enums their tags.
-fn qbe_ty_has_option(g : QbeGen, ty : Ty, depth : Int) -> Bool {
-  if depth > 4 {
-    return false
+/// Shared recursive property check on resolved `Ty` and written `TypeExpr`.
+/// `mode`: 0 = Option/Result (depth<=4, generic nominal fields only),
+///         1 = Mutex/Channel/Map (depth<=12),
+///         2 = Mutex/Channel/Map/Array* (depth<=12),
+///         3 = Channel/Mutex/Strong/Weak/Map/dyn (depth<=24, cycle-tracked, over-ret=true).
+fn qbe_tys_have_prop(
+  g : QbeGen,
+  mode : Int,
+  tys : Array[Ty],
+  depth : Int,
+  seen : Option[Map[String, Bool]],
+) -> Bool {
+  for t in tys {
+    if qbe_ty_has_prop(g, mode, t, depth, seen) { return true }
+  }
+  false
+}
+
+///|
+fn qbe_ty_prop_nominal(
+  g : QbeGen,
+  mode : Int,
+  sname : String,
+  is_enum : Bool,
+  depth : Int,
+  seen : Option[Map[String, Bool]],
+) -> Bool {
+  match seen {
+    Some(sm) => {
+      let k = (if is_enum { "E:" } else { "S:" }) + g.mono_pkg + "::" + sname
+      if sm.contains(k) { return false }
+      sm.set(k, true)
+    }
+    None => ()
+  }
+  let saved_pkg = g.mono_pkg
+  let hit = if is_enum {
+    match qbe_lookup_enum_info_with_pkg(g, sname) {
+      Some((einfo, sub_pkg)) => {
+        g.mono_pkg = sub_pkg
+        let mut h = false
+        for v in einfo.variants {
+          if qbe_tys_have_prop(g, mode, v.field_tys, depth + 1, seen) { h = true; break }
+        }
+        h
+      }
+      None => false
+    }
+  } else {
+    match qbe_lookup_struct_info_with_pkg(g, sname) {
+      Some((sinfo, sub_pkg)) => {
+        g.mono_pkg = sub_pkg
+        qbe_tys_have_prop(g, mode, sinfo.field_tys, depth + 1, seen)
+      }
+      None => false
+    }
+  }
+  g.mono_pkg = saved_pkg
+  hit
+}
+
+///|
+fn qbe_ty_has_prop(
+  g : QbeGen,
+  mode : Int,
+  ty : Ty,
+  depth : Int,
+  seen : Option[Map[String, Bool]],
+) -> Bool {
+  let limit = if mode == 0 { 4 } else if mode == 3 { 24 } else { 12 }
+  if depth > limit {
+    return mode == 3
   }
   match ty {
-    TOption(_) | TResult(_, _) => true
-    TArray(e) | TFixedArray(e) | TImmArray(e) | TChannel(e) | TMutex(e) | TStrong(e) | TWeak(e) => qbe_ty_has_option(g, e, depth + 1)
-    TMap(a, b) =>
-      qbe_ty_has_option(g, a, depth + 1) || qbe_ty_has_option(g, b, depth + 1)
-    TTuple(elems) => {
-      let mut i = 0
-      while i < elems.length() {
-        if qbe_ty_has_option(g, elems[i], depth + 1) {
-          return true
-        }
-        i = i + 1
-      }
-      false
-    }
-    TFn(ps, r) => {
-      if qbe_ty_has_option(g, r, depth + 1) {
-        return true
-      }
-      let mut i = 0
-      while i < ps.length() {
-        if qbe_ty_has_option(g, ps[i], depth + 1) {
-          return true
-        }
-        i = i + 1
-      }
-      false
-    }
-    TStruct(sname, sargs) => {
-      let mut i = 0
-      while i < sargs.length() {
-        if qbe_ty_has_option(g, sargs[i], depth + 1) {
-          return true
-        }
-        i = i + 1
-      }
-      if sargs.length() > 0 {
-        match qbe_lookup_struct_info_with_pkg(g, sname) {
-          Some((sinfo, sub_pkg)) => return qbe_any_struct_field_in(g, sinfo, sub_pkg, fn(ft) { qbe_ty_has_option(g, ft, depth + 1) })
-          None => ()
-        }
-      }
-      false
-    }
-    TEnum(ename, eargs) => {
-      let mut i = 0
-      while i < eargs.length() {
-        if qbe_ty_has_option(g, eargs[i], depth + 1) {
-          return true
-        }
-        i = i + 1
-      }
-      if eargs.length() > 0 {
-        match qbe_lookup_enum_info_with_pkg(g, ename) {
-          Some((einfo, sub_pkg)) => return qbe_any_enum_field_in(g, einfo, sub_pkg, fn(ft) { qbe_ty_has_option(g, ft, depth + 1) })
-          None => ()
-        }
-      }
-      false
-    }
+    TOption(_) | TResult(_, _) if mode == 0 => true
+    TMutex(_) | TChannel(_) | TMap(_, _) if mode >= 1 => true
+    TStrong(_) | TWeak(_) | TDynTrait(_) if mode == 3 => true
+    TArray(_) | TFixedArray(_) | TImmArray(_) if mode == 2 => true
+    TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) | TChannel(e) | TMutex(e) | TStrong(e) | TWeak(e) =>
+      qbe_ty_has_prop(g, mode, e, depth + 1, seen)
+    TMap(a, b) | TResult(a, b) =>
+      qbe_ty_has_prop(g, mode, a, depth + 1, seen) ||
+      qbe_ty_has_prop(g, mode, b, depth + 1, seen)
+    TTuple(elems) => qbe_tys_have_prop(g, mode, elems, depth + 1, seen)
+    TFn(ps, r) =>
+      qbe_ty_has_prop(g, mode, r, depth + 1, seen) ||
+      qbe_tys_have_prop(g, mode, ps, depth + 1, seen)
+    TStruct(sname, sargs) =>
+      qbe_tys_have_prop(g, mode, sargs, depth + 1, seen) ||
+      ((mode != 0 || sargs.length() > 0) && qbe_ty_prop_nominal(g, mode, sname, false, depth, seen))
+    TEnum(ename, eargs) =>
+      qbe_tys_have_prop(g, mode, eargs, depth + 1, seen) ||
+      ((mode != 0 || eargs.length() > 0) && qbe_ty_prop_nominal(g, mode, ename, true, depth, seen))
     _ => false
   }
 }
 
 ///|
-fn qbe_type_expr_has_option(g : QbeGen, te : TypeExpr, depth : Int) -> Bool {
-  if depth > 4 {
-    return false
+fn qbe_type_exprs_have_prop(
+  g : QbeGen,
+  mode : Int,
+  tes : Array[TypeExpr],
+  depth : Int,
+  seen : Option[Map[String, Bool]],
+) -> Bool {
+  for te in tes {
+    if qbe_type_expr_has_prop(g, mode, te, depth, seen) { return true }
+  }
+  false
+}
+
+///|
+fn qbe_type_expr_has_prop(
+  g : QbeGen,
+  mode : Int,
+  te : TypeExpr,
+  depth : Int,
+  seen : Option[Map[String, Bool]],
+) -> Bool {
+  let limit = if mode == 0 { 4 } else if mode == 3 { 24 } else { 12 }
+  if depth > limit {
+    return mode == 3
   }
   match te {
+    TyDynTrait(_, _) if mode == 3 => true
     TyName(name, args, _) => {
+      let hit = if mode == 0 {
+        name == "Option" || name == "Result"
+      } else {
+        name == "Mutex" || name == "Channel" || name == "Map" ||
+        (mode == 2 && (name == "Array" || name == "FixedArray" || name == "ImmArray")) ||
+        (mode == 3 && (name == "Strong" || name == "Weak"))
+      }
+      if hit { return true }
       // A written `alias::T` names the type the alias imports here.
       let rname = qbe_resolve_source_type_name(g, name)
-      if name == "Option" || name == "Result" {
+      if qbe_type_exprs_have_prop(g, mode, args, depth + 1, seen) {
         return true
       }
-      let mut i = 0
-      while i < args.length() {
-        if qbe_type_expr_has_option(g, args[i], depth + 1) {
-          return true
-        }
-        i = i + 1
+      if mode == 0 && args.length() == 0 {
+        return false
       }
-      if args.length() > 0 {
-        match qbe_lookup_struct_info(g, rname) {
-          Some(sinfo) => {
-            let mut fi = 0
-            while fi < sinfo.field_tys.length() {
-              if qbe_ty_has_option(g, sinfo.field_tys[fi], depth + 1) {
-                return true
-              }
-              fi = fi + 1
-            }
-          }
-          None => ()
+      match seen {
+        Some(sm) => {
+          let nk = "N:" + g.mono_pkg + "::" + name
+          if sm.contains(nk) { return false }
+          sm.set(nk, true)
         }
-        match qbe_lookup_enum_info(g, rname) {
-          Some(einfo) => {
-            let mut vi = 0
-            while vi < einfo.variants.length() {
-              let v = einfo.variants[vi]
-              let mut fi = 0
-              while fi < v.field_tys.length() {
-                if qbe_ty_has_option(g, v.field_tys[fi], depth + 1) {
-                  return true
-                }
-                fi = fi + 1
-              }
-              vi = vi + 1
-            }
-          }
-          None => ()
-        }
+        None => ()
       }
-      false
+      qbe_ty_prop_nominal(g, mode, rname, false, depth, seen) ||
+      qbe_ty_prop_nominal(g, mode, rname, true, depth, seen)
     }
-    TyTuple(elems, _) => {
-      let mut i = 0
-      while i < elems.length() {
-        if qbe_type_expr_has_option(g, elems[i], depth + 1) {
-          return true
-        }
-        i = i + 1
-      }
-      false
-    }
-    TyFn(ps, r, _) => {
-      if qbe_type_expr_has_option(g, r, depth + 1) {
-        return true
-      }
-      let mut i = 0
-      while i < ps.length() {
-        if qbe_type_expr_has_option(g, ps[i], depth + 1) {
-          return true
-        }
-        i = i + 1
-      }
-      false
-    }
+    TyTuple(elems, _) => qbe_type_exprs_have_prop(g, mode, elems, depth + 1, seen)
+    TyFn(ps, r, _) =>
+      qbe_type_expr_has_prop(g, mode, r, depth + 1, seen) ||
+      qbe_type_exprs_have_prop(g, mode, ps, depth + 1, seen)
     _ => false
   }
+}
+
+///|
+/// Generic fns are monomorphized when bounded, or when their body uses
+/// `==` / `!=` and every type argument is concrete: the erased body would
+/// compare `T` values by pointer, while `String` must compare bytes and
+/// payload-less enums their tags.
+fn qbe_ty_has_option(g : QbeGen, ty : Ty, depth : Int) -> Bool {
+  qbe_ty_has_prop(g, 0, ty, depth, None)
+}
+
+///|
+fn qbe_type_expr_has_option(g : QbeGen, te : TypeExpr, depth : Int) -> Bool {
+  qbe_type_expr_has_prop(g, 0, te, depth, None)
 }
 
 ///|
@@ -5925,14 +5875,7 @@ fn qbe_stmts_have_option(g : QbeGen, depth : Int, stmts : Array[Stmt]) -> Bool {
                 return 1
               }
               if d <= 12 {
-                let cf_opt : Option[FnInfo] = if g.mono_pkg != "" {
-                  match lookup_imported_pkg_transitive(g.tc, g.mono_pkg) {
-                    Some(ipkg) => ipkg.tc.fns.get(cname)
-                    None => g.tc.fns.get(cname)
-                  }
-                } else {
-                  g.tc.fns.get(cname)
-                }
+                let cf_opt = qbe_cur_tc(g).fns.get(cname)
                 match cf_opt {
                   Some(cf) =>
                     if cf.decl.type_params.length() > 0 &&
@@ -5948,29 +5891,18 @@ fn qbe_stmts_have_option(g : QbeGen, depth : Int, stmts : Array[Stmt]) -> Bool {
                 let mut cf_opt : Option[FnInfo] = None
                 let mut cf_pkg = g.mono_pkg
                 let mkey = qual + "::" + mem
-                let scope_tc = if g.mono_pkg != "" {
-                  match lookup_imported_pkg_transitive(g.tc, g.mono_pkg) {
-                    Some(ipkg) => Some(ipkg.tc)
-                    None => None
-                  }
-                } else {
-                  Some(g.tc)
-                }
-                match scope_tc {
-                  Some(stc) =>
-                    match stc.methods.get(mkey) {
-                      Some(mi) => cf_opt = Some(mi)
-                      None =>
-                        match qbe_resolve_pkg_in_scope(g, qual) {
-                          Some(ipkg) =>
-                            match ipkg.tc.fns.get(mem) {
-                              Some(fi) => { cf_opt = Some(fi); cf_pkg = ipkg.name }
-                              None => ()
-                            }
+                let stc = qbe_cur_tc(g)
+                match stc.methods.get(mkey) {
+                  Some(mi) => cf_opt = Some(mi)
+                  None =>
+                    match qbe_resolve_pkg_in_scope(g, qual) {
+                      Some(ipkg) =>
+                        match ipkg.tc.fns.get(mem) {
+                          Some(fi) => { cf_opt = Some(fi); cf_pkg = ipkg.name }
                           None => ()
                         }
+                      None => ()
                     }
-                  None => ()
                 }
                 match cf_opt {
                   Some(cf) =>
@@ -6155,66 +6087,7 @@ fn qbe_ty_has_sync_or_container(
   depth : Int,
   include_read_arr : Bool,
 ) -> Bool {
-  if depth > 12 {
-    return false
-  }
-  match ty {
-    TMutex(_) | TChannel(_) | TMap(_, _) => true
-    TArray(e) | TFixedArray(e) | TImmArray(e) =>
-      include_read_arr ||
-      qbe_ty_has_sync_or_container(g, e, depth + 1, include_read_arr)
-    TFn(ps, ret) => {
-      let mut i = 0
-      while i < ps.length() {
-        if qbe_ty_has_sync_or_container(g, ps[i], depth + 1, include_read_arr) {
-          return true
-        }
-        i = i + 1
-      }
-      qbe_ty_has_sync_or_container(g, ret, depth + 1, include_read_arr)
-    }
-    TOption(e) | TStrong(e) | TWeak(e) => qbe_ty_has_sync_or_container(g, e, depth + 1, include_read_arr)
-    TResult(a, b) =>
-      qbe_ty_has_sync_or_container(g, a, depth + 1, include_read_arr) ||
-      qbe_ty_has_sync_or_container(g, b, depth + 1, include_read_arr)
-    TTuple(elems) => {
-      let mut i = 0
-      while i < elems.length() {
-        if qbe_ty_has_sync_or_container(g, elems[i], depth + 1, include_read_arr) {
-          return true
-        }
-        i = i + 1
-      }
-      false
-    }
-    TStruct(sname, sargs) => {
-      let mut i = 0
-      while i < sargs.length() {
-        if qbe_ty_has_sync_or_container(g, sargs[i], depth + 1, include_read_arr) {
-          return true
-        }
-        i = i + 1
-      }
-      match qbe_lookup_struct_info_with_pkg(g, sname) {
-        Some((sinfo, sub_pkg)) => qbe_any_struct_field_in(g, sinfo, sub_pkg, fn(ft) { qbe_ty_has_sync_or_container(g, ft, depth + 1, include_read_arr) })
-        None => false
-      }
-    }
-    TEnum(ename, eargs) => {
-      let mut i = 0
-      while i < eargs.length() {
-        if qbe_ty_has_sync_or_container(g, eargs[i], depth + 1, include_read_arr) {
-          return true
-        }
-        i = i + 1
-      }
-      match qbe_lookup_enum_info_with_pkg(g, ename) {
-        Some((einfo, sub_pkg)) => qbe_any_enum_field_in(g, einfo, sub_pkg, fn(ft) { qbe_ty_has_sync_or_container(g, ft, depth + 1, include_read_arr) })
-        None => false
-      }
-    }
-    _ => false
-  }
+  qbe_ty_has_prop(g, if include_read_arr { 2 } else { 1 }, ty, depth, None)
 }
 
 ///|
@@ -6224,51 +6097,7 @@ fn qbe_type_expr_has_sync_or_container(
   depth : Int,
   include_read_arr : Bool,
 ) -> Bool {
-  if depth > 12 {
-    return false
-  }
-  match te {
-    TyName(name, args, _) => {
-      // A written `alias::T` names the type the alias imports here.
-      let rname = qbe_resolve_source_type_name(g, name)
-      if name == "Mutex" ||
-        name == "Channel" ||
-        name == "Map" ||
-        (include_read_arr &&
-          (name == "Array" || name == "FixedArray" || name == "ImmArray")) {
-        return true
-      }
-      let mut i = 0
-      while i < args.length() {
-        if qbe_type_expr_has_sync_or_container(g, args[i], depth + 1, include_read_arr) {
-          return true
-        }
-        i = i + 1
-      }
-      qbe_any_nominal_field(g, rname, fn(ft) { qbe_ty_has_sync_or_container(g, ft, depth + 1, include_read_arr) })
-    }
-    TyTuple(elems, _) => {
-      let mut i = 0
-      while i < elems.length() {
-        if qbe_type_expr_has_sync_or_container(g, elems[i], depth + 1, include_read_arr) {
-          return true
-        }
-        i = i + 1
-      }
-      false
-    }
-    TyFn(ps, ret, _) => {
-      let mut i = 0
-      while i < ps.length() {
-        if qbe_type_expr_has_sync_or_container(g, ps[i], depth + 1, include_read_arr) {
-          return true
-        }
-        i = i + 1
-      }
-      qbe_type_expr_has_sync_or_container(g, ret, depth + 1, include_read_arr)
-    }
-    _ => false
-  }
+  qbe_type_expr_has_prop(g, if include_read_arr { 2 } else { 1 }, te, depth, None)
 }
 
 ///|
@@ -6332,14 +6161,7 @@ fn qbe_stmts_have_sync_or_container(
   if call_depth > 8 {
     return true
   }
-  let cur_tc = if g.mono_pkg != "" {
-    match lookup_imported_pkg_transitive(g.tc, g.mono_pkg) {
-      Some(ipkg) => ipkg.tc
-      None => g.tc
-    }
-  } else {
-    g.tc
-  }
+  let cur_tc = qbe_cur_tc(g)
   qbe_ast_any_stmts(
     stmts,
     depth,
@@ -6565,14 +6387,7 @@ fn qbe_stmts_have_array_layout(
   scalar_params : Map[String, Ty],
   stmts : Array[Stmt],
 ) -> Bool {
-  let cur_tc = if g.mono_pkg != "" {
-    match lookup_imported_pkg_transitive(g.tc, g.mono_pkg) {
-      Some(ipkg) => ipkg.tc
-      None => g.tc
-    }
-  } else {
-    g.tc
-  }
+  let cur_tc = qbe_cur_tc(g)
   let on_stmt = fn(st : Stmt, _d : Int) -> Int {
     match st {
       SLet(_, _, ty, init, _) | SLetTuple(_, ty, init, _) =>
