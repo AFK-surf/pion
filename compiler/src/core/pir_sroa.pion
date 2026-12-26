@@ -194,15 +194,13 @@ fn pir_emit_block_returning(pe : PirEmit, blk : LBlock, is_top~ : Bool = false) 
         ty_compat_eq(ity, pe.lfn.ret_ty) &&
         (pe.is_sret || !pir_tail_if_is_int_switch_cand(pe, blk.stmts, n - 1, cond, eb)) =>
         if !pir_block_mentions_from(blk.stmts, 0, None, dest, limit=n - 1) { 2 } else { 0 }
-      (LSMatch(scrut, sty, arms, dest, mty), Some(LVar(tn, _))) if tn == dest &&
+      (LSMatch(_, sty, arms, dest, mty), Some(LVar(tn, _))) if tn == dest &&
         dest.length() > 0 &&
         !pe.mut_vars.contains(dest) &&
         ty_compat_eq(mty, pe.lfn.ret_ty) => {
-        // Preserve tuple dispatch and unit-only enum jump tables outside sret.
-        let prefer_dispatch = !pe.is_sret && (match (scrut, sty) {
-          (LTuple(elems, _), TTuple(etys)) if elems.length() == etys.length() &&
-            (pir_packed_val_info(g, sty) is None) => pir_arms_all_tuple_or_wild(arms, elems.length())
-          (_, TEnum(ename, _)) if arms.length() >= 4 =>
+        // Preserve unit-only enum jump tables outside sret.
+        let prefer_dispatch = !pe.is_sret && (match sty {
+          TEnum(ename, _) if arms.length() >= 4 =>
             match pir_lookup_enum_info(g, ename) {
               Some(einfo) => qbe_enum_layout_for_info(einfo).is_unit_only
               None => false
@@ -227,14 +225,17 @@ fn pir_emit_block_returning(pe : PirEmit, blk : LBlock, is_top~ : Bool = false) 
         }
         LSIf(cond, tb, eb, _, _) => {
           pir_clear_oob_cache(pe)
-          let ctemps : Array[(String, Ty)] = []
-          let cv = pir_emit_expr_borrowed(pe, cond, ctemps)
-          let cw = qbe_tmp(g)
-          qbe_emit3(g, cw, " =w copy ", cv.reg)
-          pir_drop_temps(pe, ctemps)
+          let cw = if cond is LLit("else", _, _) { "" } else {
+            let ctemps : Array[(String, Ty)] = []
+            let cv = pir_emit_expr_borrowed(pe, cond, ctemps)
+            let cw = qbe_tmp(g)
+            qbe_emit3(g, cw, " =w copy ", cv.reg)
+            pir_drop_temps(pe, ctemps)
+            cw
+          }
           let l_then = qbe_lbl(g, "pir_then")
           let l_else = qbe_lbl(g, "pir_else")
-          qbe_emit_term_jnz(g, cw, l_then, l_else)
+          if cw == "" { pir_emit_cond_branch(pe, cond, l_then, l_else) } else { qbe_emit_term_jnz(g, cw, l_then, l_else) }
           qbe_emit_lbl(g, l_then)
           pir_clear_oob_cache(pe)
           pir_push_rc_scope(pe)
@@ -250,26 +251,12 @@ fn pir_emit_block_returning(pe : PirEmit, blk : LBlock, is_top~ : Bool = false) 
         }
         LSMatch(scrut, sty, arms, _, _) => {
           pir_clear_oob_cache(pe)
-          let (sreg, match_anchor, pin_match_anchor, match_anchor_was_pinned) = pir_match_enter_scrutinee(pe, scrut, sty, arms, "")
-          let mut i = 0
-          while i < arms.length() {
-            let is_last = i == arms.length() - 1
-            let next_lbl = pir_match_arm_next_lbl(g, arms, i, sty, true)
-            let arm_binds : Array[(String, Ty, String)] = []
-            pir_emit_pat_test(pe, arms[i].pat, sreg, sty, next_lbl, arm_binds)
+          pir_emit_match_arms(pe, pir_match_enter_scrutinee(pe, scrut, sty, arms, ""), sty, arms, fn(b) {
             pir_clear_oob_cache(pe)
-            let borrowed_names = pir_match_bind_arm_vars(pe, arm_binds, match_anchor, [])
-            let none_mark = pir_none_arm_mark(g, arms[i].pat, sty, sreg)
-            pir_emit_block_returning(pe, arms[i].body)
-            if none_mark { g.immortal_regs.remove(sreg) }
+            pir_emit_block_returning(pe, b)
             g.block_term = true
             pir_pop_rc_scope_skip(pe, [])
-            pir_match_finish_arm(pe, borrowed_names, next_lbl, is_last)
-            i = i + 1
-          }
-          if pin_match_anchor && !match_anchor_was_pinned {
-            pe.pinned_borrow_anchors.remove(match_anchor)
-          }
+          })
           g.block_term = true
           pir_pop_rc_scope_skip(pe, [])
         }
@@ -859,7 +846,7 @@ fn pir_agg_var_noescape_in_block(
         mok
       }
       LSLoop(body) => pir_agg_var_noescape_in_block(g, lg, body, v, depth, visiting, incomplete, ret_copy=ret_copy, self_key=self_key, self_pi=self_pi)
-      LSBreak | LSContinue | LSPanic(_, _) => true
+      LSBreak | LSContinue | LSPanic(_, _) | LSToElse(_) => true
     }
     if !ok { return false }
     i = i + 1
@@ -1213,7 +1200,10 @@ fn pir_mark_agg_escapes_block(
   })
   let mut i = 0
   while i < n {
-    let tail = forward && i == n - 1
+    let tail = forward && i == n - 1 || cands.contains("") && i + 1 < n && (match (blk.stmts[i], blk.stmts[i + 1]) {
+      (LSIf(_, _, _, d, t), LSReturn(LVar(v, _))) | (LSMatch(_, _, _, d, t), LSReturn(LVar(v, _))) => v == d && !mut_vars.contains(d) && ty_compat_eq(t, ret_ty)
+      _ => false
+    })
     match blk.stmts[i] {
       LSLet(_, _, e) if tail && (e is LVar(_, _) || qbe_wide_ok_ctor_var(g, e).length() > 0) => ()
       LSReturn(LVar(_, _)) if cands.contains("") => ()
@@ -1301,8 +1291,8 @@ fn pir_mark_agg_escapes_block(
           pir_mark_agg_escapes_block(g, lg, body, cands, escaped, mut_vars, in_ret=tail, ret_ty=ret_ty)
         }
       }
-      LSLoop(body) => pir_mark_agg_escapes_block(g, lg, body, cands, escaped, mut_vars)
-      LSBreak | LSContinue | LSPanic(_, _) => ()
+      LSLoop(body) => pir_mark_agg_escapes_block(g, lg, body, cands, escaped, mut_vars, ret_ty=ret_ty)
+      LSBreak | LSContinue | LSPanic(_, _) | LSToElse(_) => ()
     }
     i = i + 1
   }
@@ -1702,7 +1692,7 @@ fn pir_collect_block_mentions(
         }
       }
       LSLoop(body) => pir_collect_block_mentions(body.stmts, 0, body.stmts.length(), body.tail, idx, out)
-      LSBreak | LSContinue | LSPanic(_, _) => ()
+      LSBreak | LSContinue | LSPanic(_, _) | LSToElse(_) => ()
     }
     k = k + 1
   }
@@ -2173,109 +2163,6 @@ fn pir_try_emit_byte_scan_loop(pe : PirEmit, body : LBlock) -> Bool {
   qbe_emit_lbl(g, done)
   pir_drop_temps(pe, stop_temps)
   true
-}
-
-///|
-/// Zero-alloc `LSMatch` emitter when the scrutinee is a literal tuple
-/// `(e0, e1, ...)` and every arm is `LPWild` or `LPTuple(...)`, eliminating
-/// heap tuple boxing & RC churn on multi-value `match (a, b, ...)` dispatch
-/// while borrowing immutable element projections (0 `$pion_rc_inc`/`$pion_rc_dec`
-/// when pinned by an immutable anchor or `__mscrut` temp).
-fn pir_emit_tuple_match_elems(
-  pe : PirEmit, elems : Array[LExpr], etys : Array[Ty], arms : Array[LArm], dest : String, ty : Ty,
-) -> Unit {
-  let g = pe.g
-  pir_clear_oob_cache(pe)
-  let immut_dest = dest.length() > 0 && !pe.mut_vars.contains(dest) && !g.boxed_mut_vars.contains(dest)
-  let use_phi = immut_dest && arms.length() <= 62
-  if dest.length() > 0 && !use_phi {
-    if g.boxed_mut_vars.contains(dest) {
-      pir_ensure_boxed_cell(pe, dest, ty)
-    } else {
-      let _ = pir_get_slot(pe, dest, ty)
-    }
-  }
-  pir_push_rc_scope(pe)
-  let scrut_temps : Array[(String, Ty)] = []
-  let elem_regs : Array[String] = []
-  let elem_anchors : Array[String] = []
-  let pinned_added : Array[String] = []
-  let mut k = 0
-  while k < elems.length() {
-    let prev_temps = scrut_temps.length()
-    let ev = pir_emit_expr_borrowed_pin(pe, elems[k], scrut_temps, true)
-    let mut ev_in_temps = false
-    let mut ti = prev_temps
-    while ti < scrut_temps.length() {
-      if scrut_temps[ti].0 == ev.reg {
-        ev_in_temps = true
-      }
-      ti = ti + 1
-    }
-    let anc = match pir_borrowable_let_anchor(pe, elems[k]) {
-      Some(a) => a
-      None => if ev_in_temps { "__mscrut" } else { "" }
-    }
-    elem_regs.push(qbe_coerce_val(g, ev, etys[k]))
-    elem_anchors.push(anc)
-    if anc.length() > 0 && anc != "<const>" && anc != "__mscrut" &&
-      !pe.pinned_borrow_anchors.contains(anc) {
-      pe.pinned_borrow_anchors.set(anc, true)
-      pinned_added.push(anc)
-    }
-    k = k + 1
-  }
-  let mut st_i = 0
-  while st_i < scrut_temps.length() {
-    pe.rc_scopes[pe.rc_scopes.length() - 1].push(PirRcVar::{
-      name: "__mscrut",
-      ty: scrut_temps[st_i].1,
-      is_slot: false,
-      reg_or_slot: scrut_temps[st_i].0,
-    })
-    st_i = st_i + 1
-  }
-  let l_end = qbe_lbl(g, "pir_mend")
-  let phi_preds : Array[String] = []
-  let phi_regs : Array[String] = []
-  let mut any_fell = false
-  let mut i = 0
-  while i < arms.length() {
-    let is_last = i == arms.length() - 1
-    let next_lbl = pir_match_arm_next_lbl(g, arms, i, TTuple(etys), false)
-    let arm_binds : Array[(String, Ty, String)] = []
-    let arm_bind_anchors : Array[String] = []
-    match arms[i].pat {
-      LPWild => ()
-      LPTuple(subs) => {
-        let mut sj = 0
-        while sj < subs.length() {
-          let before_len = arm_binds.length()
-          pir_emit_pat_test(pe, subs[sj], elem_regs[sj], etys[sj], next_lbl, arm_binds)
-          let mut ab_i = before_len
-          while ab_i < arm_binds.length() {
-            arm_bind_anchors.push(elem_anchors[sj])
-            ab_i = ab_i + 1
-          }
-          sj = sj + 1
-        }
-      }
-      _ => ()
-    }
-    let borrowed_names = pir_match_bind_arm_vars(pe, arm_binds, "", arm_bind_anchors)
-    if pir_match_emit_arm_body(pe, arms[i].body, dest, ty, use_phi, l_end, phi_preds, phi_regs) {
-      any_fell = true
-    }
-    pir_match_finish_arm(pe, borrowed_names, next_lbl, is_last)
-    i = i + 1
-  }
-  let mut pi = 0
-  while pi < pinned_added.length() {
-    pe.pinned_borrow_anchors.remove(pinned_added[pi])
-    pi = pi + 1
-  }
-  pir_match_finish_join(pe, any_fell, l_end, dest, ty, immut_dest, use_phi, phi_preds, phi_regs)
-  pir_clear_oob_cache(pe)
 }
 
 ///|
@@ -2770,7 +2657,7 @@ fn pir_span_walk(
         ok_n && pir_span_walk(pe, Some(e), stmts, 0, 0, None, dest, "", 0, [])
       }
       LSReturn(e) | LSAssert(e, _, _) => pir_span_walk(pe, Some(e), stmts, 0, 0, None, dest, "", 0, [])
-      LSBreak | LSContinue | LSPanic(_, _) => true
+      LSBreak | LSContinue | LSPanic(_, _) | LSToElse(_) => true
       LSCall(cdest, _, CBuiltin("Pion.StringBuilder.write_string"), args, _, _, _) if cdest != dest && args.length() == 2 => {
         let a0_ok = pir_span_walk(pe, Some(pir_arg_expr(args[0])), stmts, 0, 0, None, dest, "", 0, [])
         let a1_ok = match pir_arg_expr(args[1]) {

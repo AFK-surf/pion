@@ -4,8 +4,10 @@
 # right operand that may leave early (`return`, `break`, `continue`, `?`)
 # runs, and released exactly once on every path. cond.pion covers String
 # `==` / `!=` / `<` / `>=`, loop `break` / `continue`, `?` in Result functions, Array[Int], #derive(Eq) struct / enum
-# with String fields, StrView over a fresh String, and a left operand that
-# leaves itself.
+# with String fields, StrView over a fresh String, a left operand that
+# leaves itself, handles that an earlier `is` of the condition bound, `?` on an
+# `Option[Unit]`, results returned from within a loop, `match` arms that write
+# over the place they took a value from, and arms whose guard only compares.
 # For dev and --release, each build in its own empty PION_CACHE_DIR: exact
 # stdout, exit status 0 and empty stderr natively, with an AddressSanitizer
 # runtime (LeakSanitizer on Linux) and on Wasm32.

@@ -2837,23 +2837,62 @@ fn tail_return(n : Int, acc : Int) -> Int {
 }
 
 ///|
-/// Wrapped and taken apart by hand, and looked at once more where it is `None`.
+/// Wrapped and taken apart by hand, and looked at once more: where it is `None`, afterwards, and
+/// before it is given its next value.
 fn wrapped_by_hand(n : Int, log : Array[Int]) -> Int {
   let o = if tail_opt(n, 1) is Some(a) { log.push(a); Some(a) } else { log.push(n); None }
   match o { Some(v) => v; None => if o is None { 100 } else { 200 } }
 }
 
 ///|
-/// The same, but what it gives is not what the function gives.
 fn wrapped_for_more(n : Int) -> Int {
   let o = if tail_opt(n, 1) is Some(a) { Some(a) } else { None }
   let r = match o { Some(v) => v; None => 7 }
-  r + 100
+  r + (if o is None { 100 } else { 200 })
+}
+
+///|
+fn wrapped_for_a_step(n : Int, log : Array[Int]) -> Int {
+  let o = if tail_opt(n, 1) is Some(a) { Some(a) } else { None }
+  let r = match o { Some(v) => v; None => 7 }
+  log.push(o.unwrap_or(9))
+  r
+}
+
+///|
+fn wrapped_for_the_end(n : Int) -> (Int, Option[Int]) {
+  let o = if tail_opt(n, 1) is Some(a) { Some(a) } else { None }
+  let r = match o { Some(v) => v; None => 7 }
+  (r, o)
+}
+
+///|
+fn wrapped_for_another(n : Int, other : Int) -> Int {
+  let o = if tail_opt(n, 1) is Some(a) { Some(a) } else { None }
+  match o { Some(v) => other; None => n }
+}
+
+///|
+fn wrapped_and_noted(n : Int, log : Array[Int]) -> Int {
+  let o = if tail_opt(n, 1) is Some(a) { Some(a) } else { None }
+  match o { Some(v) => { log.push(v); v }; None => n }
+}
+
+///|
+fn wrapped_in_turn(n : Int) -> Int {
+  let mut o : Option[Int] = None
+  let mut s = 0
+  for i in 0..<n {
+    s = s * 3 + o.unwrap_or(50)
+    o = if tail_opt(i, 1) is Some(a) && a > 3 { Some(a) } else { None }
+    s = s + (match o { Some(v) => v; None => 7 })
+  }
+  s
 }
 
 ///|
 /// Long `else`s in a function without a value, where more may follow.
-fn wrapped_steps(n : Int, log : Array[Int]) -> Unit {
+fn else_steps(n : Int, log : Array[Int]) -> Unit {
   if n > 9 {
     return if tail_opt(n, 1) is Some(a) && a > 5 { log.push(a) } else { log.push(n * 2 + n * 3 + n * 4 + n * 5 + n * 6 + n * 7) }
   }
@@ -2862,6 +2901,95 @@ fn wrapped_steps(n : Int, log : Array[Int]) -> Unit {
     false
   }
   if done { } else { log.push(0 - n) }
+}
+
+///|
+/// `return if …` in a callback that is put in place of its call returns from the callback alone.
+fn else_in_lock(mu : Mutex[Int], n : Int) -> Int {
+  let got = mu.with_lock(fn(q : Int) -> Int {
+    if n > 4 { return if tail_opt(n, q) is Some(a) && a > 5 { a } else { n * 2 + n * 3 + n * 4 + n * 5 + n * 6 + n * 7 } }
+    0 - n
+  })
+  got * 10 + mu.with_lock(fn(q : Int) -> Int { q })
+}
+
+///|
+/// Loops that the arms and the `else` leave.
+fn else_leaves(n : Int, log : Array[Int]) -> Int {
+  let mut i = n
+  let mut s = 0
+  while true {
+    match tail_opt(i, 7) {
+      Some(a) if a > 1 && s < 90 => { i = i + a; s = s + a }
+      Some(5) => i = i + 1
+      _ => break
+    }
+  }
+  for k in 0..<9 {
+    let v = if tail_opt(k, n) is Some(a) && a > 1 { if a == 7 { continue }; a } else { if k * 2 + k * 3 + k * 4 + k * 5 > 80 { break }; log.push(k); 1 }
+    s = s * 2 + v
+  }
+  s * 1000 + i
+}
+
+///|
+struct ElseHeld { v : Int }
+
+///|
+fn else_held(n : Int, seen : Array[Weak[ElseHeld]]) -> Option[Strong[ElseHeld]] {
+  if n % 3 == 0 { return None }
+  let h = Strong::new(ElseHeld::{ v: n })
+  seen.push(h.downgrade())
+  Some(h)
+}
+
+///|
+fn else_alive(seen : Array[Weak[ElseHeld]]) -> Int {
+  let mut c = 0
+  for w in seen { if w.is_alive() { c = c + 1 } }
+  c
+}
+
+///|
+/// How many handles there were, how many of them the `else` finds alive, and how many are left.
+fn else_releases(n : Int) -> (Int, Int, Int) {
+  let seen : Array[Weak[ElseHeld]] = []
+  let found = if else_held(n, seen) is Some(a) && else_held(a.get().v + 1, seen) is Some(b) && b.get().v % 2 == 0 {
+    a.get().v + b.get().v
+  } else {
+    let mut c = 0
+    for i in 0..<3 { c = c + else_alive(seen) * 10 + i * 2 + i * 3 + i * 4 }
+    c - 27
+  }
+  (seen.length(), found, else_alive(seen))
+}
+
+///|
+/// A tuple that is only matched: what an arm binds stays alive in it, whatever it writes. How many
+/// handles there were, what the arm made of them (with how many it finds alive), and how many are left.
+fn else_of_pair(n : Int, seen : Array[Weak[ElseHeld]]) -> (Int, Option[Int64], Int) {
+  let mut o = else_held(n, seen)
+  let found : Option[Int64] = match (o, else_held(n + 1, seen), n) {
+    (Some(a), Some(b), k) if b.get().v + k > 6 => {
+      o = else_held(n + 3, seen)
+      Some((a.get().v * 100 + b.get().v * 10 + else_alive(seen)).to_int64())
+    }
+    _ => if else_alive(seen) == 1 { Some(1L) } else { None }
+  }
+  o = None
+  (seen.length(), found, else_alive(seen))
+}
+
+///|
+fn else_of_pair_at_end(n : Int, seen : Array[Weak[ElseHeld]]) -> Option[Strong[ElseHeld]] {
+  let mut o = else_held(n, seen)
+  match (o, else_held(n + 1, seen)) {
+    (Some(a), Some(b)) if b.get().v > 3 => {
+      o = None
+      if a.get().v % 2 == 0 { Some(a) } else { Some(b) }
+    }
+    _ => else_held(n + 4, seen)
+  }
 }
 
 ///|
@@ -2912,7 +3040,7 @@ fn ww_probe_call(c : Bool, write : Bool, ws : Array[Weak[Int]]) -> Strong[Int] {
 }
 
 ///|
-test "pir_early_returns keeps outer let mut slot alive when rest only writes it" {
+test "a value wrapped by hand that the `None` arm writes again lives on" {
   let cases = [
     (true, true, 11, true),
     (true, false, 11, true),
@@ -2933,11 +3061,42 @@ test "pir_early_returns keeps outer let mut slot alive when rest only writes it"
 }
 
 ///|
-test "a value wrapped by hand is returned early only where it is what the function gives" {
+test "a value wrapped by hand is unwrapped only where nothing else looks at it" {
   let log : Array[Int] = []
-  assert_eq([wrapped_by_hand(6, log), wrapped_by_hand(2, log), wrapped_for_more(6), wrapped_for_more(2)], [100, 8, 107, 108])
-  for n in [3, 4, 5, 10, 12] { wrapped_steps(n, log) }
-  assert_eq(log, [6, 8, 6, -3, 108, -4, 5, 270, 10])
+  assert_eq([wrapped_by_hand(6, log), wrapped_by_hand(2, log), wrapped_for_more(6), wrapped_for_more(2)], [100, 8, 107, 208])
+  log.clear()
+  assert_eq([wrapped_for_a_step(6, log), wrapped_for_a_step(2, log), log[0], log[1]], [7, 8, 9, 8])
+  assert_eq([wrapped_for_the_end(6), wrapped_for_the_end(2)], [(7, None), (8, Some(8))])
+  assert_eq([wrapped_for_another(6, 50), wrapped_for_another(2, 50)], [6, 50])
+  assert_eq([wrapped_and_noted(6, log), wrapped_and_noted(2, log), log.length(), log[2]], [6, 8, 3, 8])
+  assert_eq(wrapped_in_turn(9), 523534)
+}
+
+///|
+test "an else that several conditions share follows what they leave" {
+  let log : Array[Int] = []
+  for n in [3, 4, 5, 10, 12] { else_steps(n, log) }
+  assert_eq(log, [6, -3, 108, -4, 5, 270, 10])
+  let mu = Mutex::new(5)
+  assert_eq([else_in_lock(mu, 4), else_in_lock(mu, 5), else_in_lock(mu, 6), else_in_lock(mu, 9)], [-35, 65, 1625, 2435])
+  log.clear()
+  let left : Array[Int] = []
+  for n in 1..<9 { left.push(else_leaves(n, log)) }
+  assert_eq(left, [2018028, 1143035, 462003, 825014, 8802035, 3321028, 342007, 1235021])
+  assert_eq(log, [0, 1, 5, 1, 4, 2, 3, 2, 1, 3, 0, 3, 4])
+  let held : Array[(Int, Int, Int)] = []
+  for n in 1..<9 { held.push(else_releases(n)) }
+  assert_eq(held, [(2, 3, 0), (1, 0, 0), (0, 0, 0), (2, 0, 0), (1, 0, 0), (0, 0, 0), (2, 15, 0), (1, 0, 0)])
+  let pairs : Array[(Int, Option[Int64], Int)] = []
+  for n in 1..<9 { pairs.push(else_of_pair(n, [])) }
+  assert_eq(pairs, [(2, None, 0), (1, Some(1L), 0), (1, Some(1L), 0), (3, Some(453L), 0), (1, Some(1L), 0), (1, Some(1L), 0), (3, Some(783L), 0), (1, Some(1L), 0)])
+  let ends : Array[(Int, Int, Int)] = []
+  for n in 1..<9 {
+    let seen : Array[Weak[ElseHeld]] = []
+    let v = match else_of_pair_at_end(n, seen) { Some(h) => h.get().v * 10 + else_alive(seen); None => else_alive(seen) }
+    ends.push((seen.length(), v, else_alive(seen)))
+  }
+  assert_eq(ends, [(3, 51, 0), (1, 0, 0), (2, 71, 0), (2, 41, 0), (1, 0, 0), (2, 101, 0), (2, 81, 0), (1, 0, 0)])
 }
 
 ///|
@@ -2958,7 +3117,10 @@ test "an else that the parts of its condition share is compiled once, unless it 
   let somes = fn(body : String) -> Int { p58_count_substr(ssa_of(body), ", 4294967296") }
   assert_eq(somes("let c = [fn(n : Int) -> Int { " + form + " }]\nc[0](n)"), somes(form))
   // An arm that returns by itself needs no such value either.
-  assert_eq(ssa_of("if opt(n, 1) is Some(a) && a > 1 { return a } else { " + long + " }"), ssa_of(form))
+  assert_eq(somes("if opt(n, 1) is Some(a) && a > 1 { return a } else { " + long + " }"), somes(form))
+  // In a loop, a field that the first part reads is read once, before the loop.
+  let looped = ssa_of("n\n}\npub struct At { pad : Int; mut at : Int }\npub fn g(p : At, n : Int, log : Array[Int]) -> Int {\n  let mut s = 0\n  for n in 0..<n { s = s + (if n < p.at && opt(n, 1) is Some(a) && a > 1 { a } else { " + long + " }) }\n  s").split("$pion_fn_g(")[1].split("@wh_b")
+  assert_eq([looped[0].contains("add %p0, 8"), looped[1].contains("add %p0, 8")], [true, false])
   // `else if` after `else if`: as much code for each one more, not twice the code.
   let chain = fn(n : Int, cond : String, then_c : String, else_c : String) -> String {
     let sb = StringBuilder::new()
@@ -2984,7 +3146,7 @@ test "an else that the parts of its condition share is compiled once, unless it 
     assert_eq(lasts, [lasts[0], lasts[0], lasts[0], lasts[0]])
     assert_true(sizes[3] - sizes[2] <= (sizes[1] - sizes[0]) * 11 / 10, "\{sizes[0]} \{sizes[1]} \{sizes[2]} \{sizes[3]}")
   }
-  // `#verify` functions run `pir_early_returns` too so `--release` tail calls stay loops.
+  // In a `#verify` function too, a call that ends either part stays a tail call.
   let vsrc =
     #|#verify
     #|pub fn vopt(n : Int, i : Int) -> Option[Int] {
@@ -3028,7 +3190,7 @@ test "an else that the parts of its condition share is compiled once, unless it 
     }
   }
   assert_eq(tail_calls, 4)
-  // After inlining `g` into `f`, `pir_early_returns` must still unwrap `Some` so `f`'s self-calls stay TCO/tail calls.
+  // And in a function that was inlined.
   let isrc =
     #|pub fn opt(n : Int, i : Int) -> Option[Int] {
     #|  if (n + i) % 7 == 0 { None } else { Some((n % 1000 * 31 + i) % 11) }
@@ -3062,6 +3224,64 @@ test "an else that the parts of its condition share is compiled once, unless it 
       assert_true(i + 1 < ilines.length() && ilines[i + 1].trim().starts_with("ret %"), line)
     }
   }
+}
+
+///|
+test "what a condition with several parts gives takes no heap memory" {
+  let fill = fn(value : String, by : String) -> String { value.replace("%", by) }
+  let long = "last(log, 7 + i * 2 + i * 3 + i * 4 + i * 5 + i * 6)"
+  let once = fn(value : String) -> String { "if opt(i, 3) is Some(a) && a > 1 { " + fill(value, "a") + " } else { " + fill(value, long) + " }" }
+  let src = StringBuilder::new()
+  src.write_string("val struct P { x : Double; y : Double }\npub fn opt(n : Int, m : Int) -> Option[Int] { if n % m == 0 { None } else { Some(n % m) } }\npub fn last(log : Array[Int], n : Int) -> Int { log[0] = (log[0] + n) % 9973; log[0] }\n")
+  for k, t in [
+    ("P", "P::{ x: (%).to_double(), y: 1.0 }", "v.x.to_int()"),
+    ("Int64", "(%).to_int64()", "v.to_int()"),
+    ("Option[Int64]", "Some((%).to_int64())", "v.unwrap_or(3L).to_int()"),
+    ("Result[Int, String]", "Ok(%)", "(match v { Ok(q) => q; Err(e) => e.length() })"),
+    ("Option[P]", "Some(P::{ x: (%).to_double(), y: 1.0 })", "(match v { Some(q) => q.y.to_int(); None => 3 })"),
+    ("(Int, String)", "(%, \"k\")", "v.0"),
+    ("(Int64, Int64)", "((%).to_int64(), 5L)", "v.0.to_int()"),
+    ("StrView", "\"abcdefg\".view(0, (%) & 7)", "v.length()"),
+  ] {
+    let (ty, value, use_v) = t
+    let leaving = fn(first : String) -> String { "let v : " + ty + " = if opt(i, 3) is Some(a) && a > 1 { " + first + " } else { " + fill(value, long) + " }; s = s + " + use_v }
+    src.write_string("fn end\{k}(log : Array[Int], i : Int) -> " + ty + " { " + once(value) + " }\n")
+    src.write_string("fn mid\{k}(log : Array[Int], n : Int) -> " + ty + " {\n  for i in n..<n + 3 { if i % 3 == 2 { return " + once(value) + " } }\n  " + fill(value, "n") + "\n}\n")
+    let steps = ["let v = end\{k}(log, i); s = s + " + use_v, "let v = mid\{k}(log, i); s = s + " + use_v, leaving("continue")]
+    if k >= 5 {
+      // A pair or a view is a heap block where an `if` gives it, unless a pair is taken apart at once.
+      if k < 7 { steps.push("let (p, _) = " + once(value) + "; s = s + p.to_int()") }
+    } else {
+      steps.push(leaving("if a == 2 { continue }; " + fill(value, "a")))
+      steps.push("let v : " + ty + " = match opt(i, 3) { Some(a) => " + fill(value, "a") + "; None => continue }; s = s + " + use_v)
+      steps.push("let v : " + ty + " = " + once(value) + "; s = s + " + use_v)
+      steps.push("let v : " + ty + " = match opt(i, 3) { Some(a) if a > 1 => " + fill(value, "a") + "; _ => " + fill(value, "last(log, i)") + " }; s = s + " + use_v)
+      steps.push("let g = fn(i : Int) -> " + ty + " { " + once(value) + " }; let v = g(i); s = s + " + use_v)
+      steps.push("let v : " + ty + " = match i { 1 => " + fill(value, "4") + "; m if m > n - 3 => " + fill(value, "m") + "; _ => " + fill(value, "3") + " }; s = s + " + use_v)
+      src.write_string("fn may\{k}(i : Int) -> Option[" + ty + "] { if i % 5 == 0 { None } else { Some(" + fill(value, "i") + ") } }\n")
+      steps.push("let v : " + ty + " = match may\{k}(i) { Some(q) => q; None => " + fill(value, "3") + " }; s = s + " + use_v)
+    }
+    if k == 1 { steps.push("s = s + mu.with_lock(fn(q : Int) -> Int { let i = i + q; let v : " + ty + " = " + once(value) + "; " + use_v + " })") }
+    for w, step in steps {
+      src.write_string("pub fn f\{k}_\{w}(log : Array[Int], n : Int, mu : Mutex[Int]) -> Int {\n  let mut s = 0\n  for i in 0..<n { " + step + " }\n  s\n}\n")
+    }
+  }
+  // Nor does a tuple that is only matched, though one of a type parameter is a block where it is
+  // made, or one taken apart at once. An `else` that nothing goes to is not there.
+  src.write_string("pub fn g_mid[T](a : Option[T], b : Option[Int], f : (T) -> Int) -> Int { let v = match (a, b) { (Some(x), Some(y)) if y > 1 => f(x) + y; _ => 1 }; v * 2 }\n")
+  src.write_string("pub fn g_end[T](a : Option[T], b : Option[Int], c : Int, f : (T) -> Int) -> Int { match (a, b, c) { (Some(x), Some(y), z) if y > z => f(x) + y; _ => 1 } }\n")
+  src.write_string("pub fn g_or(a : Option[String], b : Option[String], n : Int) -> Int { let v = match n { 1 => 2; m if m > 3 => match (a, b) { (Some(x), None) | (None, Some(x)) => x.length(); _ => m }; _ => 3 }; v + 1 }\n")
+  src.write_string("pub fn g_pair(a : Bool, b : Bool, d : Double) -> Double { let (w, h) = match (a, b) { (true, true) => (9.0 * d, 5.0); (false, true) => (7.0 * d, 6.0); _ => (d, 5.5) }; w + h }\n")
+  src.write_string("pub fn g_never(a : Int, b : Int) -> Int { match (match (a, b) { (x, y) => Some(x + y); _ => None }) { Some(z) => z; None => panic(\"nothing comes here\") } }\n")
+  let cr = check_source_files_full("else_heap", ["else_heap.pion"], [src.to_string()])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let mut name = ""
+  let taking : Array[String] = []
+  for line in emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "").ssa.split("\n") {
+    if line.contains("function ") { name = line.split("(")[0] }
+    if (line.contains("call $pion_box") || line.contains("call $pion_alloc")) && !name.contains("_may") || line.contains("nothing comes here") { taking.push(name + ": " + line) }
+  }
+  assert_true(taking.length() == 0, taking.join("\n"))
 }
 
 ///|

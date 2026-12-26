@@ -793,95 +793,137 @@ fn pir_tco_rewrite_block(
 /// What `lb_emit_opt_dispatch` emits: the value it takes apart, where what it gives goes, its `None` part.
 fn pir_opt_dispatch_of(s : LStmt) -> Option[(String, String, LBlock)] {
   match s {
-    LSMatch(LVar(m, _), _, arms, d, _) if d.length() > 0 && arms.length() == 2 =>
+    LSMatch(LVar(m, _), _, arms, d, ty) if l_wants_value(ty) && arms.length() == 2 =>
       match (arms[0].pat, arms[0].body.tail, arms[1].pat) {
-        (LPCtor("Option", "Some", ps), Some(LVar(v, _)), LPCtor("Option", "None", _)) if arms[0].body.stmts.length() == 0 && (match ps[0] { LPVar(x, _) => x == v; _ => false }) => Some((m, d, arms[1].body))
+        (LPCtor("Option", "Some", ps), Some(LVar(v, _)), LPCtor("Option", "None", _)) if arms[0].body.stmts.length() == 0 &&
+          (match ps[0] { LPVar(x, _) => x == v; _ => false }) => Some((m, d, arms[1].body))
         _ => None
       }
-    LSIf(LVar(m, _), hit, rest, "", _) if hit.stmts.length() == 0 && (hit.tail is None || hit.tail is Some(LLit("unit", _, _))) => Some((m, "", rest))
+    LSIf(LVar(m, _), hit, rest, "", _) if hit.stmts.length() == 0 => Some((m, "", rest))
     _ => None
   }
 }
 
 ///|
-/// The `if` / `match` `s`, whose value `t` is `Some(v)` / `None` (`true` / `false` for `Unit`), as
-/// one that gives nothing: it goes on where it gave `None`, and returns `v` from the function where
-/// it gave `Some(v)`. Absent when a value comes about in another way, or a `Some` does while
-/// `may_return` is false.
-fn pir_hit_branch(s : LStmt, t : String, may_return : Bool) -> Option[LStmt] {
+/// The `if` / `match` `s`, whose value `t` is `Some(v)` / `None` (`true` / `false` for `Unit`),
+/// giving `v : ty` instead, and leaving for the `else` of `m` where it gave `None`. Without an `m`
+/// it goes on there, and must not give `Some(v)`. `made` has a 0 for each name made up so far, and
+/// a 1 for each way to that `else`. Absent when a value comes about in another way.
+fn pir_hit_branch(s : LStmt, t : String, m : String, ty : Ty, made : Array[Int]) -> Option[LStmt] {
+  let (dest, dty) = if l_wants_value(ty) { (t, ty) } else { ("", TUnit) }
   match s {
-    LSIf(c, a, b, d, _) if d == t => match (pir_hit_block(a, may_return), pir_hit_block(b, may_return)) { (Some(a2), Some(b2)) => Some(LSIf(c, a2, b2, "", TUnit)); _ => None }
+    LSIf(c, a, b, d, _) if d == t =>
+      match (pir_hit_block(a, m, ty, made), pir_hit_block(b, m, ty, made)) {
+        (Some(a2), Some(b2)) => Some(LSIf(c, a2, b2, dest, dty))
+        _ => None
+      }
     LSMatch(sv, st, arms, d, _) if d == t => {
       let out : Array[LArm] = []
-      for arm in arms { match pir_hit_block(arm.body, may_return) { Some(body) => out.push(LArm::{ pat: arm.pat, body: body }); None => return None } }
-      Some(LSMatch(sv, st, out, "", TUnit))
+      for arm in arms {
+        match pir_hit_block(arm.body, m, ty, made) {
+          Some(body) => out.push(LArm::{ pat: arm.pat, body: body })
+          None => return None
+        }
+      }
+      Some(LSMatch(sv, st, out, dest, dty))
     }
+    LSLet(d, lty, LIte(c, a, b, _)) if d == t =>
+      pir_hit_branch(LSIf(c, LBlock::{ stmts: [], tail: Some(a) }, LBlock::{ stmts: [], tail: Some(b) }, t, lty), t, m, ty, made)
     _ => None
   }
 }
 
 ///|
-fn pir_hit_block(blk : LBlock, may_return : Bool) -> Option[LBlock] {
-  let n = blk.stmts.length()
-  let (keep, last) = match blk.tail {
+fn pir_hit_block(blk : LBlock, m : String, ty : Ty, made : Array[Int]) -> Option[LBlock] {
+  let out : Array[LStmt] = []
+  for s in blk.stmts { out.push(s) }
+  let t = match blk.tail {
     None => return Some(blk)
-    Some(LCtor("Option", "None", _, _)) | Some(LLit("bool", "false", _)) => return Some(LBlock::{ stmts: blk.stmts, tail: None })
-    Some(LCtor("Option", "Some", vs, _)) if may_return => (n, Some(LSReturn(vs[0])))
-    Some(LLit("bool", "true", _)) if may_return => (n, Some(LSReturn(l_unit())))
-    Some(LIte(c, a, b, ty)) => (n, pir_hit_branch(LSIf(c, LBlock::{ stmts: [], tail: Some(a) }, LBlock::{ stmts: [], tail: Some(b) }, "", ty), "", may_return))
-    Some(LVar(t, _)) if n > 0 => (n - 1, pir_hit_branch(blk.stmts[n - 1], t, may_return))
+    Some(LCtor("Option", "None", _, _)) | Some(LLit("bool", "false", _)) => {
+      if m != "" { made.push(1); out.push(LSToElse(m)) }
+      return Some(LBlock::{ stmts: out, tail: None })
+    }
+    Some(LCtor("Option", "Some", _, _)) | Some(LLit("bool", "true", _)) if m == "" => return None
+    Some(LCtor("Option", "Some", vs, _)) => return Some(LBlock::{ stmts: out, tail: Some(vs[0]) })
+    Some(LLit("bool", "true", _)) => return Some(LBlock::{ stmts: out, tail: None })
+    Some(LIte(c, a, b, lty)) => {
+      made.push(0)
+      let t = "\{m}'\{made.length()}"
+      out.push(LSLet(t, lty, LIte(c, a, b, lty)))
+      t
+    }
+    Some(LVar(t, _)) if out.length() > 0 => t
     _ => return None
   }
-  match last {
-    Some(s) => { let out : Array[LStmt] = []; for i in 0..keep { out.push(blk.stmts[i]) }; out.push(s); Some(LBlock::{ stmts: out, tail: None }) }
+  match pir_hit_branch(out[out.length() - 1], t, m, ty, made) {
+    Some(s) => {
+      out[out.length() - 1] = s
+      Some(LBlock::{ stmts: out, tail: l_dest_tail(if l_wants_value(ty) { t } else { "" }, ty) })
+    }
     None => None
   }
 }
 
 ///|
-/// `blk`, the last step of a function when `last`, in which a value wrapped only to be taken apart
-/// and given back (a guarded arm, an `else` that the parts of its condition share) is returned
-/// where it is made, so that a call it comes from is a tail call.
-fn pir_early_returns(blk : LBlock, last : Bool) -> LBlock {
-  let out : Array[LStmt] = []
-  let mut cur = blk
-  let mut ret = false
-  while true {
-    let mut n = cur.stmts.length()
-    let mut tail = cur.tail
-    if n > 0 && cur.stmts[n - 1] is LSReturn(v) { n = n - 1; tail = Some(v); ret = true }
-    let dest = match tail { Some(LVar(d, _)) if last || ret => d; Some(LLit("unit", _, _)) | None if last || ret => ""; _ => "?" }
-    let hit = match (if n > 1 { pir_opt_dispatch_of(cur.stmts[n - 1]) } else { None }) {
-      Some((m, d, rest)) if d == dest && !pir_block_mentions_from(rest.stmts, 0, rest.tail, m) && pir_count_var_defs_block(rest, m) == 0 =>
-        match pir_hit_branch(cur.stmts[n - 2], m, true) { Some(s) => Some((s, rest)); None => None }
-      _ => None
+/// `s` with `f` of each of its blocks.
+fn pir_map_blocks(s : LStmt, f : (LBlock) -> LBlock) -> LStmt {
+  match s {
+    LSIf(c, a, b, d, ty) => LSIf(c, f(a), f(b), d, ty)
+    LSMatch(sv, st, arms, d, ty) => {
+      let out : Array[LArm] = []
+      for arm in arms { out.push(LArm::{ pat: arm.pat, body: f(arm.body) }) }
+      LSMatch(sv, st, out, d, ty)
     }
-    for i in 0..(if hit is None { n } else { n - 2 }) { out.push(pir_early_returns_in(cur.stmts[i], if i == n - 1 { dest } else { "?" })) }
-    match hit {
-      Some((s, rest)) => { out.push(pir_early_returns_in(s, "?")); cur = rest }
-      None => {
-        if !ret { return LBlock::{ stmts: out, tail: tail } }
-        if tail is Some(_) || !(n > 0 && l_stmt_diverges(cur.stmts[n - 1])) { out.push(LSReturn(tail.unwrap_or(l_unit()))) }
-        return LBlock::{ stmts: out, tail: None }
-      }
-    }
+    LSLoop(body) => LSLoop(f(body))
+    _ => s
   }
-  blk
 }
 
 ///|
-/// `pir_early_returns` in the blocks of `s`, which are the last step too when `s` gives `dest`.
-fn pir_early_returns_in(s : LStmt, dest : String) -> LStmt {
-  match s {
-    LSIf(c, a, b, d, ty) => LSIf(c, pir_early_returns(a, d == dest), pir_early_returns(b, d == dest), d, ty)
-    LSMatch(sv, st, arms, d, ty) => {
-      let out : Array[LArm] = []
-      for arm in arms { out.push(LArm::{ pat: arm.pat, body: pir_early_returns(arm.body, d == dest) }) }
-      LSMatch(sv, st, out, d, ty)
+/// `blk` in which no value is wrapped only to be taken apart (a guarded arm, an `else` that the
+/// parts of its condition share): `Some(v)` may be a heap block, and hides a tail call.
+///   m = if a { if b { Some(v) } else { None } } else { None }; d = match m { Some(x) => x; None => rest }
+///   d = if "else m" { m = if a { if b { v } else { to else m } } else { to else m }; m } else { rest }
+/// The outer condition always holds. Its `else` runs after a part of its `then`, so this comes
+/// after every pass that takes the two for exclusive (`ca_flow_block`). `m` must be mentioned
+/// nowhere else: `later` holds the names in what comes after `blk`.
+fn pir_share_elses(blk : LBlock, later : Map[String, Bool]) -> LBlock {
+  let back : Array[(LStmt, Bool)] = []
+  if blk.tail is Some(e) { pir_collect_all_names_expr(e, later) }
+  let mut i = blk.stmts.length() - 1
+  while i >= 0 {
+    let mut s = pir_map_blocks(blk.stmts[i], fn(b) { pir_share_elses(b, later) })
+    match (s, if i > 0 { blk.stmts[i - 1] } else { s }) {
+      // Not kept apart from its `match`, a tuple that nothing else needs is not built.
+      (LSMatch(LVar(v, _), _, arms, d, ty), LSLet(t, tty, LTuple(xs, xt))) if v == t && !later.contains(t) &&
+        pir_arms_all_tuple_or_wild(arms, xs.length()) => { s = LSMatch(LTuple(xs, xt), tty, arms, d, ty); i = i - 1 }
+      _ => ()
     }
-    LSLoop(body) => LSLoop(pir_early_returns(body, false))
-    _ => s
+    back.push((s, pir_opt_dispatch_of(s) is Some((m, _, _)) && !later.contains(m)))
+    match s {
+      LSIf(e, _, _, _, _) | LSMatch(e, _, _, _, _) => pir_collect_all_names_expr(e, later)
+      LSLoop(_) => ()
+      _ => pir_collect_all_names_block(blk, later, start=i, end=i + 1)
+    }
+    i = i - 1
   }
+  let out : Array[LStmt] = []
+  while back.pop() is Some((s, only_here)) {
+    let made : Array[Int] = []
+    let ty = match s { LSIf(_, _, _, _, ty) | LSMatch(_, _, _, _, ty) => ty; _ => TUnit }
+    let once = match (if only_here && out.length() > 0 { pir_opt_dispatch_of(s) } else { None }) {
+      Some((m, d, rest)) =>
+        match pir_hit_branch(out[out.length() - 1], m, m, ty, made) {
+          Some(LSIf(c, a, b, _, t)) if !made.contains(1) => Some(LSIf(c, a, b, d, t))
+          Some(LSMatch(v, st, arms, _, t)) if !made.contains(1) => Some(LSMatch(v, st, arms, d, t))
+          Some(hit) => Some(LSIf(LLit("else", m, TBool), LBlock::{ stmts: [hit], tail: l_dest_tail(if d == "" { "" } else { m }, ty) }, rest, d, ty))
+          None => None
+        }
+      None => None
+    }
+    match once { Some(o) => out[out.length() - 1] = o; None => out.push(s) }
+  }
+  LBlock::{ stmts: out, tail: blk.tail }
 }
 
 ///|
