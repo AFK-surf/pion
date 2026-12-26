@@ -519,4 +519,104 @@ trace_release "$R/raw_ptr_impure"
 expect_line "$log" "testres=raw_ptr_impure hit=0 miss=0 impure=1" raw-ptr-impure
 expect_line "$log" "[cas] testres-impure=raw_ptr_impure reason=ext:pion_ptr_alloc" raw-ptr-impure-reason
 
+echo "=== [9/9] >=8k-line sliced unit reach rebuild and unsliced fallback ==="
+# A grouped unit with >=8,000 emit-weight lines triggers `pkg_emit_sliced`.
+# Rebuilding missing `.reach` sidecars must match sliced release/dev manifests
+# without touching `.pack`/`.rec`, and fall back to unsliced when a prior
+# `syms=true` (`--profile=alloc`) or `PION_KEEP_NATIVE_SSA=1` build left one.
+S="$TMP_DIR/sliced_8k"
+mkdir -p "$S/ws/sdep" "$S/ws/sapp"
+printf '[workspace]\nmembers = ["sdep", "sapp"]\n' > "$S/ws/pion.toml"
+printf '[package]\nname = "sdep"\nversion = "0.1.0"\n' > "$S/ws/sdep/pion.toml"
+printf '[package]\nname = "sapp"\nversion = "0.1.0"\n[dependencies]\nsdep = { path = "../sdep" }\n' > "$S/ws/sapp/pion.toml"
+wf > "$S/ws/sapp/main.pion" <<'EOF'
+import "sdep"
+pub fn main() -> Int { sdep::f0(1) - 1 }
+test "ok" { if sdep::f0(1) != 1 { panic("bad") } }
+EOF
+python3 -SI - "$S/ws/sdep" <<'PY'
+from pathlib import Path
+import sys
+d = Path(sys.argv[1])
+# 18 files (> PKG_GROUP_THRESHOLD=16, single group) x ~504 lines (~9,072 >= 8,000).
+for i in range(18):
+    lines = [f"pub fn f{i}(x : Int) -> Int {{", "  let mut acc = x"]
+    for j in range(500):
+        lines.append(f"  acc = acc + {1 if j % 2 == 0 else -1}")
+    lines.extend(["  acc", "}"])
+    (d / f"m{i:02d}.pion").write_text("\n".join(lines) + "\n")
+PY
+check_reach_written() {
+  _j="$1"
+  _label="$2"
+  python3 -SI - "$_j" "$_label" <<'PY'
+import json, sys
+doc = json.load(open(sys.argv[1]))
+assert doc.get("ok") is True and doc.get("reach_snapshot") == {"written": True}, (sys.argv[2], doc)
+PY
+}
+# Release sliced build -> rebuild with --jobs 1 and --jobs 4 (no .pack/.rec written).
+for jobs in 1 4; do
+  export PION_CACHE_DIR="$S/cas_rel_j$jobs"
+  mkdir -p "$PION_CACHE_DIR"
+  PION_CAS_TRACE=1 "$PIONC" build --release --jobs "$jobs" -o "$S/sapp_rel" "$S/ws/sapp" > "$S/build_rel_j$jobs.log" 2>&1 ||
+    { cat "$S/build_rel_j$jobs.log" >&2; fail "sliced release build j=$jobs"; }
+  expect_line "$S/build_rel_j$jobs.log" "[cas] slices=sdep__" "sliced-rel-build-j$jobs"
+  no_sidecars "sliced-rel-build-j$jobs"
+  find "$PION_CACHE_DIR" \( -name '*.pack' -o -name '*.rec' \) -delete
+  PION_CAS_TRACE=1 "$PIONC" test --release --jobs "$jobs" --json --write-reach "$S/snap_rel_j$jobs.json" "$S/ws/sapp" > "$S/rel_j$jobs.json" 2> "$S/rel_j$jobs.log" ||
+    { cat "$S/rel_j$jobs.log" "$S/rel_j$jobs.json" >&2; fail "sliced release test j=$jobs"; }
+  reject_line "$S/rel_j$jobs.log" reach_mismatch "sliced-rel-j$jobs"
+  expect_line "$S/rel_j$jobs.log" "pkg=sdep HIT" "sliced-rel-j$jobs-hit"
+  expect_line "$S/rel_j$jobs.log" "pkg=sdep REBUILD_REACH" "sliced-rel-j$jobs-rebuild"
+  expect_line "$S/rel_j$jobs.log" "[cas] slices=sdep__" "sliced-rel-j$jobs-slices"
+  check_reach_written "$S/rel_j$jobs.json" "sliced-rel-j$jobs"
+  [ -z "$(find "$PION_CACHE_DIR" \( -name '*.pack' -o -name '*.rec' \) -print)" ] ||
+    fail "sliced-rel-j$jobs wrote pack/rec during reach rebuild"
+  [ "$(find "$PION_CACHE_DIR/ssa" -name '*.reach' | wc -l | tr -d ' ')" -ge 1 ] ||
+    fail "sliced-rel-j$jobs missing .reach sidecars"
+done
+# Dev sliced build -> rebuild.
+export PION_CACHE_DIR="$S/cas_dev"
+mkdir -p "$PION_CACHE_DIR"
+PION_CAS_TRACE=1 "$PIONC" build -o "$S/sapp_dev" "$S/ws/sapp" > "$S/build_dev.log" 2>&1 ||
+  { cat "$S/build_dev.log" >&2; fail "sliced dev build"; }
+expect_line "$S/build_dev.log" "[cas] slices=sdep__" "sliced-dev-build"
+no_sidecars "sliced-dev-build"
+PION_CAS_TRACE=1 "$PIONC" test --json --write-reach "$S/snap_dev.json" "$S/ws/sapp" > "$S/dev.json" 2> "$S/dev.log" ||
+  { cat "$S/dev.log" "$S/dev.json" >&2; fail "sliced dev test"; }
+reject_line "$S/dev.log" reach_mismatch "sliced-dev"
+expect_line "$S/dev.log" "pkg=sdep HIT" "sliced-dev-hit"
+expect_line "$S/dev.log" "pkg=sdep REBUILD_REACH" "sliced-dev-rebuild"
+expect_line "$S/dev.log" "[cas] slices=sdep__" "sliced-dev-slices"
+check_reach_written "$S/dev.json" "sliced-dev"
+# syms=true (--profile=alloc) build skips slicing under the same package key;
+# reach rebuild tries slicing, detects mismatch, and falls back to unsliced.
+export PION_CACHE_DIR="$S/cas_syms"
+mkdir -p "$PION_CACHE_DIR"
+PION_CAS_TRACE=1 "$PIONC" build --release --profile=alloc -o "$S/sapp_prof" "$S/ws/sapp" > "$S/build_syms.log" 2>&1 ||
+  { cat "$S/build_syms.log" >&2; fail "syms release build"; }
+reject_line "$S/build_syms.log" '\[cas\] slices=sdep__' "syms-build-unsliced"
+no_sidecars "syms-build"
+PION_CAS_TRACE=1 "$PIONC" test --release --json --write-reach "$S/snap_syms.json" "$S/ws/sapp" > "$S/syms.json" 2> "$S/syms.log" ||
+  { cat "$S/syms.log" "$S/syms.json" >&2; fail "syms fallback test"; }
+reject_line "$S/syms.log" reach_mismatch "syms-fallback"
+expect_line "$S/syms.log" "pkg=sdep HIT" "syms-fallback-hit"
+expect_line "$S/syms.log" "pkg=sdep REBUILD_REACH" "syms-fallback-rebuild"
+expect_line "$S/syms.log" "[cas] slices=sdep__" "syms-fallback-tried-slices"
+check_reach_written "$S/syms.json" "syms-fallback"
+# Ungrouped PION_KEEP_NATIVE_SSA=1 build -> normal reach rebuild falls back to sc=1.
+export PION_CACHE_DIR="$S/cas_keep"
+mkdir -p "$PION_CACHE_DIR"
+PION_KEEP_NATIVE_SSA=1 PION_CAS_TRACE=1 "$PIONC" build --release -o "$S/sapp_keep" "$S/ws/sapp" > "$S/build_keep.log" 2>&1 ||
+  { cat "$S/build_keep.log" >&2; fail "keep_native_ssa build"; }
+reject_line "$S/build_keep.log" '\[cas\] slices=sdep__' "keep-build-unsliced"
+no_sidecars "keep-build"
+PION_CAS_TRACE=1 "$PIONC" test --release --json --write-reach "$S/snap_keep.json" "$S/ws/sapp" > "$S/keep.json" 2> "$S/keep.log" ||
+  { cat "$S/keep.log" "$S/keep.json" >&2; fail "keep_native_ssa fallback test"; }
+reject_line "$S/keep.log" reach_mismatch "keep-fallback"
+expect_line "$S/keep.log" "pkg=sdep HIT" "keep-fallback-hit"
+expect_line "$S/keep.log" "pkg=sdep REBUILD_REACH" "keep-fallback-rebuild"
+check_reach_written "$S/keep.json" "keep-fallback"
+
 echo "testres_cache: all checks passed"
