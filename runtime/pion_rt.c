@@ -1568,7 +1568,7 @@ static PION_COLD PION_MINSIZE PION_SEC_TRIM void pion_vm_release(void *addr, siz
 #endif
 }
 
-#ifndef _WIN32
+#ifdef __APPLE__
 PION_NOINLINE
 #endif
 static PION_COLD PION_MINSIZE PION_SEC_TRIM void pion_slab_madvise(PionSlabPage *page, uint32_t mask, int advice) {
@@ -1647,7 +1647,12 @@ static PION_NOINLINE PION_COLD PION_MINSIZE PION_SEC_TRIM uint32_t pion_slab_adv
 
 /* Under slab_pages_lock(): the hidden slots of an advised page go back on
  * its head (free_seen already counts them). */
+/* Single caller (pion_slab_acquire_cold); GCC folds smaller inline, Clang keeps out of line. */
+#if defined(__clang__)
 static PION_NOINLINE PION_COLD PION_MINSIZE PION_SEC_TRIM void pion_slab_unhide(PionSlabPage *page) {
+#else
+static PION_COLD PION_MINSIZE PION_SEC_TRIM void pion_slab_unhide(PionSlabPage *page) {
+#endif
     uint32_t old = page->advised_mask;
     if (!old) return;
     uint32_t cls = pion_page_cls(page), size = pion_slab_sizes[cls];
@@ -2205,7 +2210,11 @@ static PION_NOINLINE PION_COLD PION_MINSIZE PION_SEC_TRIM int pion_slab_trim_run
     atomic_store_explicit(&g_slab_vm.trim_flush_fn, pion_slab_maybe_flush_cold, memory_order_release);
     pion_slab_arm();
     PionSlabPage *unmap_head = NULL;
+#if defined(__clang__)
     static size_t live[PION_SLAB_CLASSES]; /* live, adv_batch: under trim_lock, which a nested trim cannot take */
+#else
+    size_t live[PION_SLAB_CLASSES];
+#endif
     memset(live, 0, sizeof(live));
     /* Slice 0: put the caller's own lists and the remote inbox back on their
      * pages without clearing reclaim/advised/orphan lists or
@@ -2227,7 +2236,11 @@ static PION_NOINLINE PION_COLD PION_MINSIZE PION_SEC_TRIM int pion_slab_trim_run
     PionSlabPage **link = &g_slab_vm.pages, *cur, *first_kept = NULL;
     while ((cur = *link) != NULL) {
         uint32_t scanned = 256u, adv_n = 0;
+#if defined(__clang__)
         static PionSlabPage *adv_batch[16];
+#else
+        PionSlabPage *adv_batch[16];
+#endif
         while ((cur = *link) != NULL && scanned-- && adv_n < 16u) {
             uint32_t cls = pion_page_cls(cur);
             uint32_t issued = atomic_load_explicit(&cur->issued, memory_order_relaxed);
@@ -2553,9 +2566,11 @@ PION_NOINLINE PION_COLD PION_MINSIZE void pion_rt_allocator_stats(int64_t *out, 
     vals[14] = (int64_t)(big / PION_LIVE_BIG_ONE);
 #ifdef PION_LARGE_VM
     vals[11] = atomic_load_explicit(&g_lvm_live, memory_order_relaxed);
+    int64_t lvm_c = 0;
     for (uint32_t i = 0; i < PION_LVM_SLOTS && g_lvm[i].p; i++) {
-        vals[12] += (int64_t)g_lvm[i].sz;
+        lvm_c += (int64_t)g_lvm[i].sz;
     }
+    vals[12] = lvm_c;
 #endif
     for (int32_t i = 0; i < count; ++i) {
         out[i] = i < 15 ? vals[i] : 0;
@@ -4626,7 +4641,7 @@ static PION_NOINLINE PION_MINSIZE int pion_fmt_double_buf(double v, char *buf) {
     int32_t exp10 = k;
     int decided = 0;
     if (s >= 10ULL) {
-        uint64_t q10 = pion_umul128(s, 0xcccccccccccccccdULL).hi >> 3;
+        uint64_t q10 = s / 10ULL;
         uint64_t vp = q10 * 10ULL;
         uint64_t wp = vp + 10ULL;
         int u_in = (vp << 2) >= lower;
@@ -4665,19 +4680,12 @@ static PION_NOINLINE PION_MINSIZE int pion_fmt_double_buf(double v, char *buf) {
     if (point <= 0) {
         *out++ = '0';
         *out++ = '.';
-        memset(out, '0', (size_t)-point);
-        out -= point;
-    } else if (point < ndig) {
-        pion_copy_small(out, dptr, (size_t)point);
-        out += point;
-        dptr += point;
-        *out++ = '.';
     }
-    pion_copy_small(out, dptr, (size_t)(dend - dptr));
-    out += dend - dptr;
-    if (point > ndig) {
-        memset(out, '0', (size_t)(point - ndig));
-        out += point - ndig;
+    int lo_i = point < 0 ? point : 0;
+    int hi_i = point > ndig ? point : ndig;
+    for (int i = lo_i; i < hi_i; i++) {
+        if (i == point && point > 0) *out++ = '.';
+        *out++ = (i >= 0 && i < ndig) ? dptr[i] : '0';
     }
     if (scientific) {
         *out++ = 'e';
@@ -4685,7 +4693,7 @@ static PION_NOINLINE PION_MINSIZE int pion_fmt_double_buf(double v, char *buf) {
         /* The significand is consumed, so reuse its scratch space. */
         char *end = buf + 48;
         char *start = pion_fmt_i64_end(dec_exp, end);
-        pion_copy_small(out, start, (size_t)(end - start));
+        memcpy(out, start, (size_t)(end - start));
         out += end - start;
     }
     *out = '\0';
@@ -4756,16 +4764,10 @@ static PION_NOINLINE PION_MINSIZE double pion_parse_double_span(const char *p, s
             uint32_t d = (uint32_t)(p[i] - '0');
             if (w < 1000000000000000000ULL) {
                 w = w * 10ULL + d;
-                if (frac) {
-                    if (exp_adj > -1000000LL) exp_adj--;
-                    else if (w != 0) truncated = 1;
-                }
+                exp_adj -= frac;
             } else {
                 if (d != 0) truncated = 1;
-                if (!frac) {
-                    if (exp_adj < 1000000LL) exp_adj++;
-                    else truncated = 1;
-                }
+                exp_adj += !frac;
             }
             i++;
         }
@@ -4792,20 +4794,18 @@ static PION_NOINLINE PION_MINSIZE double pion_parse_double_span(const char *p, s
 
     if (i != len) return 0.0;
 
-    if (w == 0) {
-        if (ok_out) *ok_out = 1;
-        return neg ? -0.0 : 0.0;
-    }
-
+    double out;
+    uint64_t bits;
     int64_t q = exp_val + exp_adj;
+    if (exp_adj < -1000000LL || exp_adj > 1000000LL) truncated = 1;
+    if (w == 0 || (!truncated && q < -342LL)) {
+        bits = (uint64_t)neg << 63;
+        goto ok_bits;
+    }
     if (!truncated) {
-        if (q < -342LL) {
-            if (ok_out) *ok_out = 1;
-            return neg ? -0.0 : 0.0;
-        }
         if (q > 308LL) {
-            if (ok_out) *ok_out = 1;
-            return neg ? -INFINITY : INFINITY;
+            bits = ((uint64_t)neg << 63) | 0x7ff0000000000000ULL;
+            goto ok_bits;
         }
         int lz = pion_clz64(w);
         uint64_t wn = w << lz;
@@ -4828,18 +4828,25 @@ static PION_NOINLINE PION_MINSIZE double pion_parse_double_span(const char *p, s
                         power2++;
                     }
                     if (power2 < 2047) {
-                        uint64_t bits = ((uint64_t)neg << 63) | ((uint64_t)power2 << 52) | (mant & ((1ULL << 52) - 1ULL));
-                        double out;
-                        memcpy(&out, &bits, sizeof(out));
-                        if (ok_out) *ok_out = 1;
-                        return out;
+                        bits = ((uint64_t)neg << 63) | ((uint64_t)power2 << 52) | (mant & ((1ULL << 52) - 1ULL));
+                        goto ok_bits;
                     }
                 }
             }
         }
     }
 
-    return pion_parse_double_strtod_fallback(p, len, ok_out);
+    {
+        int32_t fb_ok = 0;
+        out = pion_parse_double_strtod_fallback(p, len, &fb_ok);
+        if (!fb_ok) return 0.0;
+        goto ok;
+    }
+ok_bits:
+    memcpy(&out, &bits, sizeof(out));
+ok:
+    if (ok_out) *ok_out = 1;
+    return out;
 }
 
 PION_MINSIZE double pion_str_to_double(void *s, int32_t *ok_out) {
@@ -5239,14 +5246,7 @@ static PION_NOINLINE PION_MINSIZE void *pion_steal_buf(void *src, int flags, Pio
     uint32_t obj_sz = is_arr ? (uint32_t)sizeof(PionArray) + 8u /* PION_ARR_MIN_INLINE */ : (uint32_t)sizeof(PionBytes);
     uint16_t tag = is_arr ? PION_TAG_ARRAY : PION_TAG_BYTES;
     void *out = pion_alloc_uninit(obj_sz, tag, drop_fn);
-    if (is_arr) {
-        memcpy(out, src, sizeof(PionArray));
-    } else {
-        PionBytes *ob = (PionBytes *)out;
-        ob->len = len;
-        ob->cap = cap;
-        ob->data = (uint8_t *)data;
-    }
+    memcpy(out, src, is_arr ? sizeof(PionArray) : sizeof(PionBytes));
     memset(src, 0, sizeof(int64_t) * 2u);
     memset((char *)src + data_off, 0, sizeof(void *));
     return out;
@@ -6388,7 +6388,7 @@ PION_MINSIZE_WHOLE void pion_map_remove(void *m_ptr, void *key_str) {
     memset(&m->entries[hole], 0, sizeof(PionMapEntry));
 }
 
-PION_MINSIZE_WHOLE void pion_map_clear(void *m_ptr) {
+PION_MINSIZE void pion_map_clear(void *m_ptr) {
     PionMap *m = (PionMap *)m_ptr;
     if (!m || m->len == 0 || !m->entries) return;
     pion_map_hint_invalidate(m);
@@ -6397,7 +6397,7 @@ PION_MINSIZE_WHOLE void pion_map_clear(void *m_ptr) {
     m->len = 0;
 }
 
-PION_MINSIZE_WHOLE void *pion_map_copy(void *m_ptr) {
+PION_MINSIZE void *pion_map_copy(void *m_ptr) {
     PionMap *m = (PionMap *)m_ptr;
     if (!m) return pion_map_new(0);
     PionMap *cp = (PionMap *)(m->key_is_int ? pion_map_new_int(m->val_is_obj) : pion_map_new(m->val_is_obj));
@@ -7067,7 +7067,8 @@ typedef struct PionWorld {
  * argv[0] ends at the first unquoted blank, quotes toggle, no escapes; then
  * 2n backslashes + `"` -> n backslashes + toggle, 2n+1 -> n + literal `"`,
  * `""` inside quotes -> literal `"`. One never-freed block; NULL on failure. */
-static PION_NOINLINE PION_MINSIZE PION_SEC_BASE char **pion_win_argv(int *argc_out) {
+/* Single caller (pion_world_init on Windows). */
+static PION_MINSIZE PION_SEC_BASE char **pion_win_argv(int *argc_out) {
     const wchar_t *p = GetCommandLineW();
     size_t n = p ? wcslen(p) + 2 : 0;
     if (!n || n > (1u << 24)) return NULL;
