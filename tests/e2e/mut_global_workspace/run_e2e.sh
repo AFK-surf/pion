@@ -4,6 +4,7 @@
 # 2. Same-CAS incremental `pionc check` invalidation when upstream adds/removes mut-global effect.
 # 3. Cross-package custom `impl Eq` (`==`) and default-parameter omission vs explicit arg.
 set -eu
+. "$(dirname -- "$0")/../lib.sh"
 
 PIONC="${1:?usage: run_e2e.sh <pionc>}"
 TMP_DIR=$(mktemp -d)
@@ -43,7 +44,8 @@ mid = { path = "$MID_DIR" }
 EOF
 
 check_public_names() {
-  if printf '%s\n' "$1" | grep -qE '::(c|f|m|i|it|d|dyn_m):|__[0-9a-f]{8}'; then
+  _cpn_body=$(printf '%s\n' "$1" | strip_json_files)
+  if printf '%s\n' "$_cpn_body" | grep -qE '::(c|f|m|i|it|d|dyn_m):|__[0-9a-f]{8}'; then
     echo "FAIL: internal export tag or canonical ID in diagnostic: $1"
     exit 1
   fi
@@ -1440,7 +1442,8 @@ for AT_MODE in warm cold; do
     echo "FAIL (any_thread step 2 $AT_MODE): expected E_NOT_SEND on cb_entry (rc=$AT_RC): $AT_OUT"
     exit 1
   fi
-  if echo "$AT_OUT" | grep -qE '(^|[^A-Za-z0-9_])(c:|f:|m:|i:|it:|d:|dyn_m:|ext:)'; then
+  AT_BODY=$(printf '%s' "$AT_OUT" | strip_json_files)
+  if printf '%s\n' "$AT_BODY" | grep -qE '(^|[^A-Za-z0-9_])(c:|f:|m:|i:|it:|d:|dyn_m:|ext:)'; then
     echo "FAIL (any_thread step 2 $AT_MODE): diagnostic leaked internal key: $AT_OUT"
     exit 1
   fi

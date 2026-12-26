@@ -63,10 +63,15 @@ fi
 CC_BIN="${CC:-cc}"
 ASAN_LIB="${PION_RT_ASAN_LIB:-${PION_ASAN_RT_LIB:-$TMP_DIR/libpionrt_asan.a}}"
 if [ -s "$ASAN_LIB" ] || CC="$CC_BIN" sh "$ROOT_DIR/scripts/san-rt.sh" address "$ASAN_LIB"; then
+  # LeakSanitizer is unavailable on Darwin (Apple Clang ASan aborts on detect_leaks=1).
+  ASAN_OPTS="detect_leaks=1"
+  if [ "$(uname -s)" = "Darwin" ]; then
+    ASAN_OPTS="detect_leaks=0"
+  fi
   for MODE in "" --release; do
     "$PIONC" build $MODE --emit-obj "$TMP_DIR/main.o" "$SRC"
     "$CC_BIN" -fsanitize=address "$TMP_DIR/main.o" "$ASAN_LIB" -lm -lpthread -o "$TMP_DIR/main_asan"
-    ASAN_OPTIONS=detect_leaks=1 "$TMP_DIR/main_asan" > "$TMP_DIR/out"
+    ASAN_OPTIONS="$ASAN_OPTS" "$TMP_DIR/main_asan" > "$TMP_DIR/out"
     check "ASan/LSan ${MODE:-dev}" "$TMP_DIR/out"
   done
 elif [ "${PION_REQUIRE_SANITIZERS:-0}" = 1 ]; then

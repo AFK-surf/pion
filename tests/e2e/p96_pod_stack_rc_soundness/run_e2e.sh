@@ -1620,7 +1620,12 @@ for MODE in "" "--release"; do
     PION_CACHE_DIR="$CAS_C9" "$PIONC" build $MODE --emit-staticlib "$TMP_DIR/libc9_$TAG.a" "$TMP_DIR/c9/app"
     "$CC_BIN" -fsanitize=address -Wl,--whole-archive "$TMP_DIR/libc9_$TAG.a" -Wl,--no-whole-archive "$TMP_DIR/libpionrt_asan.a" -lm -lpthread -o "$TMP_DIR/c9_asan_$TAG" 2>/dev/null \
       || "$CC_BIN" -fsanitize=address -Wl,-force_load,"$TMP_DIR/libc9_$TAG.a" "$TMP_DIR/libpionrt_asan.a" -lm -lpthread -o "$TMP_DIR/c9_asan_$TAG"
-    ASAN_C9=$(ASAN_OPTIONS=detect_leaks=1 "$TMP_DIR/c9_asan_$TAG")
+    # LeakSanitizer is unavailable on Darwin (Apple Clang ASan aborts on detect_leaks=1).
+    ASAN_C9_OPTS="detect_leaks=1"
+    if [ "$(uname -s)" = "Darwin" ]; then
+      ASAN_C9_OPTS="detect_leaks=0"
+    fi
+    ASAN_C9=$(ASAN_OPTIONS="$ASAN_C9_OPTS" "$TMP_DIR/c9_asan_$TAG")
     echo "p96 Case 9 ASan/LSan $TAG -> $ASAN_C9"
     test "$ASAN_C9" = "c9 m2=98 m1=3240"
   fi

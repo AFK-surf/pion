@@ -132,16 +132,21 @@ fi
 CC_BIN="${CC:-cc}"
 ASAN_LIB="${PION_RT_ASAN_LIB:-${PION_ASAN_RT_LIB:-$TMP_DIR/libpionrt_asan.a}}"
 if [ -s "$ASAN_LIB" ] || CC="$CC_BIN" sh "$ROOT_DIR/scripts/san-rt.sh" address "$ASAN_LIB"; then
+  # LeakSanitizer is unavailable on Darwin (Apple Clang ASan aborts on detect_leaks=1).
+  ASAN_OPTS="detect_leaks=1"
+  if [ "$(uname -s)" = "Darwin" ]; then
+    ASAN_OPTS="detect_leaks=0"
+  fi
   for MODE in "" --release; do
     for P in adversarial hot regress cache; do
       PION_CACHE_DIR="$CAS_DIR/asan" "$PIONC" build $MODE --emit-obj "$TMP_DIR/$P.o" "$DIR/$P.pion"
       "$CC_BIN" -fsanitize=address "$TMP_DIR/$P.o" "$ASAN_LIB" -lm -lpthread -o "$TMP_DIR/${P}_asan"
     done
-    ASAN_OPTIONS=detect_leaks=1 "$TMP_DIR/adversarial_asan" > "$TMP_DIR/asan.out"
+    ASAN_OPTIONS="$ASAN_OPTS" "$TMP_DIR/adversarial_asan" > "$TMP_DIR/asan.out"
     check "ASan/LSan ${MODE:-dev}" "$TMP_DIR/asan.out"
-    check_hot "ASan/LSan ${MODE:-dev}" "$(ASAN_OPTIONS=detect_leaks=1 "$TMP_DIR/hot_asan")"
-    check_reg "ASan/LSan ${MODE:-dev}" "$(ASAN_OPTIONS=detect_leaks=1 "$TMP_DIR/regress_asan")"
-    [ "$(ASAN_OPTIONS=detect_leaks=1 "$TMP_DIR/cache_asan")" = "cache 800" ] || { echo "FAIL: cache ASan/LSan ${MODE:-dev}" >&2; exit 1; }
+    check_hot "ASan/LSan ${MODE:-dev}" "$(ASAN_OPTIONS="$ASAN_OPTS" "$TMP_DIR/hot_asan")"
+    check_reg "ASan/LSan ${MODE:-dev}" "$(ASAN_OPTIONS="$ASAN_OPTS" "$TMP_DIR/regress_asan")"
+    [ "$(ASAN_OPTIONS="$ASAN_OPTS" "$TMP_DIR/cache_asan")" = "cache 800" ] || { echo "FAIL: cache ASan/LSan ${MODE:-dev}" >&2; exit 1; }
   done
 elif [ "${PION_REQUIRE_SANITIZERS:-0}" = 1 ]; then
   echo "FAIL: PION_REQUIRE_SANITIZERS=1 but cc -fsanitize=address is unavailable" >&2

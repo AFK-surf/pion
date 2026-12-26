@@ -203,7 +203,12 @@ if [ -n "${PION_ASAN_RT:-}" ]; then
   chmod +x "$TMP/cc-asan"
   CC="$TMP/cc-asan" PION_RT_LIB="$PION_ASAN_RT" PION_CACHE_DIR="$TMP/cas_asan" \
     "$PIONC" build -o "$TMP/https_server_asan" "$ROOT/examples/https_server"
-  ASAN_OPTIONS="detect_leaks=1:abort_on_error=0:halt_on_error=1" SSL_CERT_FILE="$TMP/cert.pem" \
+  # LeakSanitizer is unavailable on Darwin (Apple Clang ASan aborts on detect_leaks=1).
+  ASAN_OPTS="detect_leaks=1:abort_on_error=0:halt_on_error=1"
+  if [ "$(uname -s)" = "Darwin" ]; then
+    ASAN_OPTS="detect_leaks=0:abort_on_error=0:halt_on_error=1"
+  fi
+  ASAN_OPTIONS="$ASAN_OPTS" SSL_CERT_FILE="$TMP/cert.pem" \
     "$TMP/https_server_asan" --self-test --cert "$TMP/cert.pem" --key "$TMP/key.pem"
   echo "[asan] self-test clean under ASan + LSan"
 fi

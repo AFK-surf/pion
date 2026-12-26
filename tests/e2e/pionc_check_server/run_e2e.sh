@@ -1047,30 +1047,59 @@ fi
 if [ "${PION_E2E_ASAN:-0}" = "1" ]; then
   QBE_BIN="${PION_QBE:-}"
   if [ -n "$QBE_BIN" ] && [ -x "$QBE_BIN" ]; then
-    "$PIONC" build --emit-ssa "$TMP_DIR/for_in_matrix.ssa" "$TMP_DIR/for_in_matrix.pion"
-    "$QBE_BIN" -t amd64_sysv "$TMP_DIR/for_in_matrix.ssa" -o "$TMP_DIR/for_in_matrix.s"
-    cc -fsanitize=address,leak -fno-omit-frame-pointer -O1 -g -c "$ROOT_DIR/runtime/pion_rt.c" -o "$TMP_DIR/pion_rt_asan.o"
-    cc -fsanitize=address,leak -fno-omit-frame-pointer -O1 -g "$TMP_DIR/for_in_matrix.s" "$TMP_DIR/pion_rt_asan.o" -lm -o "$TMP_DIR/for_in_matrix_asan"
-    OUT_ASAN="$(ASAN_OPTIONS=detect_leaks=1 "$TMP_DIR/for_in_matrix_asan")"
-    [ "$OUT_ASAN" = "MATRIX_OK" ] || { echo "FAIL ASan/LSan: $OUT_ASAN"; exit 1; }
-    "$PIONC" build --emit-ssa "$TMP_DIR/for_in_shrink_trap.ssa" "$TMP_DIR/for_in_shrink_trap.pion"
-    "$QBE_BIN" -t amd64_sysv "$TMP_DIR/for_in_shrink_trap.ssa" -o "$TMP_DIR/for_in_shrink_trap.s"
-    cc -fsanitize=address,leak -fno-omit-frame-pointer -O1 -g "$TMP_DIR/for_in_shrink_trap.s" "$TMP_DIR/pion_rt_asan.o" -lm -o "$TMP_DIR/for_in_shrink_trap_asan"
-    if ASAN_OPTIONS=detect_leaks=1 "$TMP_DIR/for_in_shrink_trap_asan" >"$TMP_DIR/trap_asan.out" 2>"$TMP_DIR/trap_asan.err"; then
-      echo "FAIL: Case 19 shrink-without-break must trap under ASan/LSan"
-      exit 1
+    # LeakSanitizer is unavailable on Darwin (Apple Clang rejects -fsanitize=leak and aborts on detect_leaks=1).
+    case "$(uname -s)/$(uname -m)" in
+      Linux/x86_64)
+        QBE_T=amd64_sysv
+        SAN_FLAGS="-fsanitize=address,leak"
+        ASAN_OPTS="detect_leaks=1"
+        ;;
+      Linux/aarch64 | Linux/arm64)
+        QBE_T=arm64
+        SAN_FLAGS="-fsanitize=address,leak"
+        ASAN_OPTS="detect_leaks=1"
+        ;;
+      Darwin/arm64)
+        QBE_T=arm64_apple
+        SAN_FLAGS="-fsanitize=address"
+        ASAN_OPTS="detect_leaks=0"
+        ;;
+      Darwin/x86_64)
+        QBE_T=amd64_apple
+        SAN_FLAGS="-fsanitize=address"
+        ASAN_OPTS="detect_leaks=0"
+        ;;
+      *)
+        echo "  for-in 19-case matrix + Case 19 trap (ASan): skipped on $(uname -s)/$(uname -m)"
+        QBE_T=""
+        ;;
+    esac
+    if [ -n "$QBE_T" ]; then
+      "$PIONC" build --emit-ssa "$TMP_DIR/for_in_matrix.ssa" "$TMP_DIR/for_in_matrix.pion"
+      "$QBE_BIN" -t "$QBE_T" "$TMP_DIR/for_in_matrix.ssa" -o "$TMP_DIR/for_in_matrix.s"
+      cc "$SAN_FLAGS" -fno-omit-frame-pointer -O1 -g -c "$ROOT_DIR/runtime/pion_rt.c" -o "$TMP_DIR/pion_rt_asan.o"
+      cc "$SAN_FLAGS" -fno-omit-frame-pointer -O1 -g "$TMP_DIR/for_in_matrix.s" "$TMP_DIR/pion_rt_asan.o" -lm -o "$TMP_DIR/for_in_matrix_asan"
+      OUT_ASAN="$(ASAN_OPTIONS="$ASAN_OPTS" "$TMP_DIR/for_in_matrix_asan")"
+      [ "$OUT_ASAN" = "MATRIX_OK" ] || { echo "FAIL ASan/LSan: $OUT_ASAN"; exit 1; }
+      "$PIONC" build --emit-ssa "$TMP_DIR/for_in_shrink_trap.ssa" "$TMP_DIR/for_in_shrink_trap.pion"
+      "$QBE_BIN" -t "$QBE_T" "$TMP_DIR/for_in_shrink_trap.ssa" -o "$TMP_DIR/for_in_shrink_trap.s"
+      cc "$SAN_FLAGS" -fno-omit-frame-pointer -O1 -g "$TMP_DIR/for_in_shrink_trap.s" "$TMP_DIR/pion_rt_asan.o" -lm -o "$TMP_DIR/for_in_shrink_trap_asan"
+      if ASAN_OPTIONS="$ASAN_OPTS" "$TMP_DIR/for_in_shrink_trap_asan" >"$TMP_DIR/trap_asan.out" 2>"$TMP_DIR/trap_asan.err"; then
+        echo "FAIL: Case 19 shrink-without-break must trap under ASan/LSan"
+        exit 1
+      fi
+      if grep -qE "ERROR: (AddressSanitizer|LeakSanitizer)" "$TMP_DIR/trap_asan.err"; then
+        echo "FAIL: Case 19 triggered ASan/LSan error:"
+        cat "$TMP_DIR/trap_asan.err"
+        exit 1
+      fi
+      if ! grep -qE "out of bounds" "$TMP_DIR/trap_asan.err"; then
+        echo "FAIL: Case 19 did not emit expected out-of-bounds panic:"
+        cat "$TMP_DIR/trap_asan.err"
+        exit 1
+      fi
+      echo "  for-in 19-case matrix + Case 19 trap (ASan/LSan): OK"
     fi
-    if grep -qE "ERROR: (AddressSanitizer|LeakSanitizer)" "$TMP_DIR/trap_asan.err"; then
-      echo "FAIL: Case 19 triggered ASan/LSan error:"
-      cat "$TMP_DIR/trap_asan.err"
-      exit 1
-    fi
-    if ! grep -qE "out of bounds" "$TMP_DIR/trap_asan.err"; then
-      echo "FAIL: Case 19 did not emit expected out-of-bounds panic:"
-      cat "$TMP_DIR/trap_asan.err"
-      exit 1
-    fi
-    echo "  for-in 19-case matrix + Case 19 trap (ASan/LSan): OK"
   else
     echo "FAIL: PION_E2E_ASAN=1 requires executable PION_QBE"
     exit 1

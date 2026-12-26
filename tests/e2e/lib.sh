@@ -137,3 +137,55 @@ same_bin_after_switch() {
     echo "Darwin cold/HIT UUID and segments match; both HITs byte-identical"
   fi
 }
+
+# strip_json_files [path_prefix...]: read compiler output on stdin and drop
+# every JSON `"file"` field (including nested `edits[].file`) so random temp
+# directory names never collide with negative assertions on diagnostic text or
+# symbols. Non-JSON lines (e.g. plain-text `ICE:` panics) pass through with any
+# non-empty path_prefix arguments replaced by `<PATH>`.
+strip_json_files() {
+  python3 -S -c '
+import json, os, sys
+
+def strip(v):
+    if isinstance(v, dict):
+        return {k: strip(x) for k, x in v.items() if k != "file"}
+    if isinstance(v, list):
+        return [strip(x) for x in v]
+    return v
+
+def emit_json(obj):
+    sys.stdout.buffer.write((json.dumps(strip(obj), ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8"))
+
+prefixes = []
+for p in sys.argv[1:]:
+    if len(p) <= 1:
+        continue
+    if p not in prefixes:
+        prefixes.append(p)
+    rp = os.path.realpath(p)
+    if len(rp) > 1 and rp not in prefixes:
+        prefixes.append(rp)
+prefixes.sort(key=len, reverse=True)
+
+raw = sys.stdin.buffer.read().decode("utf-8", "replace")
+s = raw.strip()
+if s.startswith(("{", "[")):
+    try:
+        emit_json(json.loads(s))
+        sys.exit(0)
+    except ValueError:
+        pass
+for line in raw.splitlines(True):
+    ls = line.strip()
+    if ls.startswith(("{", "[")):
+        try:
+            emit_json(json.loads(ls))
+            continue
+        except ValueError:
+            pass
+    for p in prefixes:
+        line = line.replace(p, "<PATH>")
+    sys.stdout.buffer.write(line.encode("utf-8"))
+' "$@"
+}

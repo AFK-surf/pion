@@ -1,5 +1,6 @@
 #!/bin/sh
 set -eu
+. "$(dirname -- "$0")/../lib.sh"
 
 PIONC="${1:?usage: run_e2e.sh <pionc>}"
 ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
@@ -406,7 +407,8 @@ set -e
 echo "p134 frontend neg rc=$NEG_RC"
 [ "$NEG_RC" -ne 0 ] || { echo "FAIL: expected frontend check error on private/missing symbol" >&2; exit 1; }
 printf '%s' "$NEG_OUT" | grep -q '"ok":false' || { echo "FAIL: expected JSON ok:false, got: $NEG_OUT" >&2; exit 1; }
-if printf '%s' "$NEG_OUT" | grep -q 'ICE:'; then
+NEG_BODY=$(printf '%s' "$NEG_OUT" | strip_json_files)
+if printf '%s\n' "$NEG_BODY" | grep -q 'ICE:'; then
   echo "FAIL: frontend error triggered ICE instead of diagnostic: $NEG_OUT" >&2
   exit 1
 fi
