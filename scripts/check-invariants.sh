@@ -592,6 +592,50 @@ TMP_BUILD_RES = [
 ]
 
 
+# 19. Sliced unit emission and group instance request recording go through
+# `pkg_unit_emit` (and `pkg_unit_reuse` for replayed unit requests).
+def check_slice_emit(files: dict) -> list:
+    """`files`: path under compiler/src/cli -> text (non-test `.pion` only)."""
+    errs = []
+    for fname, text in sorted(files.items()):
+        code = _pion_code_only(text)
+        spans = _fn_spans(code)
+        line_of = lambda pos: code.count("\n", 0, pos) + 1
+        for m in re.finditer(r"\bpkg_emit_sliced\s*\(", code):
+            if re.search(r"\bfn\s+$", code[code.rfind("\n", 0, m.start()) + 1:m.start()]):
+                continue
+            fn = _fn_at(spans, m.start())
+            if fname == "pkg_pack.pion" and fn == "pkg_unit_emit":
+                continue
+            errs.append(f"[slice-emit] compiler/src/cli/{fname}:{line_of(m.start())} (fn `{fn}`) calls `pkg_emit_sliced` outside `pkg_unit_emit`")
+        for m in re.finditer(r"\bqbe_pkg_groups_request\s*\(", code):
+            fn = _fn_at(spans, m.start())
+            if (fname == "pkg_pack.pion" and fn == "pkg_unit_emit") or (fname == "pkg_rec.pion" and fn == "pkg_unit_reuse"):
+                continue
+            errs.append(f"[slice-emit] compiler/src/cli/{fname}:{line_of(m.start())} (fn `{fn}`) calls `qbe_pkg_groups_request` outside `pkg_unit_emit`/`pkg_unit_reuse`")
+    return errs
+
+
+def slice_emit_self_test() -> list:
+    errs = []
+    good = {
+        "pkg_pack.pion": "fn pkg_emit_sliced() -> Unit {}\nfn pkg_unit_emit() -> Unit {\n  pkg_emit_sliced()\n  qbe_pkg_groups_request()\n}\n",
+        "pkg_rec.pion": "fn pkg_unit_reuse() -> Unit {\n  qbe_pkg_groups_request()\n}\n",
+        "ws_dag.pion": "// pkg_emit_sliced() qbe_pkg_groups_request()\nfn f() -> Unit { let _ = \"pkg_emit_sliced()\" }\n",
+    }
+    if check_slice_emit(good):
+        errs.append(f"slice emit self-test: false positive: {check_slice_emit(good)}")
+    for label, files in [
+        ("direct pkg_emit_sliced in ws_dag", {"ws_dag.pion": "fn drv_ws_emit_package() -> Unit {\n  pkg_emit_sliced()\n}\n"}),
+        ("direct pkg_emit_sliced in reach_drv", {"reach_drv.pion": "fn drv_reach_rebuild_pkg_no_qbe() -> Unit {\n  pkg_emit_sliced()\n}\n"}),
+        ("fake pkg_unit_emit in other file", {"other.pion": "fn pkg_unit_emit() -> Unit {\n  pkg_emit_sliced()\n}\n"}),
+        ("direct qbe_pkg_groups_request in reach_drv", {"reach_drv.pion": "fn drv_reach_rebuild_pkg_no_qbe() -> Unit {\n  qbe_pkg_groups_request()\n}\n"}),
+    ]:
+        if not any("[slice-emit]" in e for e in check_slice_emit(files)):
+            errs.append(f"slice emit self-test: not caught: {label}")
+    return errs
+
+
 def check_tmp_names(files: dict) -> list:
     """`files`: path under compiler/src/cli -> text (non-test `.pion` only).
     12. A temporary path is built only by `drv_tmp_path`."""
@@ -1838,6 +1882,7 @@ def check_repo(repo_root: str, out_dir: str = "", warnings: list[str] | None = N
                     with open(os.path.join(cli_d, fname), encoding="utf-8") as f:
                         cli_src[fname] = f.read()
         errors.extend(check_tmp_names(cli_src))
+        errors.extend(check_slice_emit(cli_src))
 
     # 13. One official build of an installed or packaged pionc.
     scan = {}
@@ -2392,12 +2437,12 @@ def run_self_test() -> int:
             for p in (ok_f, test_f, bad_f):
                 os.remove(p)
 
-    seam_errs = index_writes_self_test() + ss_names_self_test() + cli_seams_self_test() + cas_class_self_test() + body_reads_self_test() + tmp_names_self_test() + pionc_build_self_test() + size_rows_self_test() + trap_exec_self_test() + sh_func_env_leak_self_test() + rc_stubs_self_test() + rc_stubs_x64_self_test() + ungated_new_files_self_test()
+    seam_errs = index_writes_self_test() + ss_names_self_test() + cli_seams_self_test() + cas_class_self_test() + body_reads_self_test() + tmp_names_self_test() + slice_emit_self_test() + pionc_build_self_test() + size_rows_self_test() + trap_exec_self_test() + sh_func_env_leak_self_test() + rc_stubs_self_test() + rc_stubs_x64_self_test() + ungated_new_files_self_test()
     if seam_errs:
         for e in seam_errs:
             print("FAIL self-test: " + e, file=sys.stderr)
         return 1
-    print("[PASS] check-invariants.sh --self-test (clean + 5 indexed tables + ss names: 3 violations + 17 hotspot LOC boundaries + 1 tls_macos.c LOC boundary + ungated new files: 4 e2e/unit violations, 4 stale warnings + 4 pionc size boundaries + 13 violation gates + borrow cert bridge: 13 violations, 2 accepted forms + cli seams: 14 violations, 7 accepted forms + cas class: 12 violations + body reads: 14 violations + tmp names: 5 violations + pionc build: 4 violations + size rows: 7 violations + trap exec: 5 violations + sh func env leak: 22 violations + rc stubs: 7 violations + rc stubs x64: 12 violations)")
+    print("[PASS] check-invariants.sh --self-test (clean + 5 indexed tables + ss names: 3 violations + 17 hotspot LOC boundaries + 1 tls_macos.c LOC boundary + ungated new files: 4 e2e/unit violations, 4 stale warnings + 4 pionc size boundaries + 13 violation gates + borrow cert bridge: 13 violations, 2 accepted forms + cli seams: 14 violations, 7 accepted forms + cas class: 12 violations + body reads: 14 violations + tmp names: 5 violations + slice emit: 4 violations + pionc build: 4 violations + size rows: 7 violations + trap exec: 5 violations + sh func env leak: 22 violations + rc stubs: 7 violations + rc stubs x64: 12 violations)")
     return 0
 
 

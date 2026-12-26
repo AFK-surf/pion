@@ -767,26 +767,26 @@ fn drv_reach_rebuild_pkg_no_qbe(
       cleanup_native_rc_ssa_opts(ssa, j2_mask)
     }
   }
-  let emit = fn(si : Int, sc : Int, try_slice : Bool) -> Result[(String, QbeEmitResult, Bool), String] {
-    let sliced = match units {
-      Some(u) if sc > 1 && try_slice =>
-        pkg_emit_sliced(world, u, si, cache_dir, node.sources, fn(slice) { generate(si, sc, Some(slice)) }, fn(ssa) { finish(ssa, true) })?
-      _ => None
+  let match_unit = fn(si : Int, ssa : String, global_ci : Int, ckeys : Array[String]) -> Bool {
+    ckeys.clear()
+    let plan = drv_ssa_chunk_plan(ssa)
+    let prefix = drv_chunk_prefix(node.name, si)
+    if global_ci + plan.n_chunks > chunk_keys.length() { return false }
+    let mut ci = 0
+    while ci < plan.n_chunks {
+      let ckey = drv_chunk_key(chunk_fp, drv_ssa_chunk_text(ssa, plan, ci, prefix))
+      if ckey != chunk_keys[global_ci + ci] { return false }
+      ckeys.push(ckey)
+      ci = ci + 1
     }
-    match sliced {
-      Some(res) => Ok((res.ssa, res, true))
-      None => {
-        let res = generate(si, sc, None)?
-        Ok((finish(res.ssa, false), res, false))
-      }
-    }
+    true
   }
   let rec_keys : Array[String] = []
   let rec_sizes : Array[Int64] = []
   if chunk_keys.length() <= 1 {
-    let (final_ssa, _, _) = emit(0, 1, false)?
+    let (res, _, _) = pkg_unit_emit(world, None, None, 0, 1, false, cache_dir, node.sources, true, fn(slice) { generate(0, 1, slice) }, finish)?
     let rpath = cache_dir + "/ssa/" + pkg_key + ".reach"
-    if !drv_reach_write_unit_sidecar(world, rpath, final_ssa, pkg_key, cr.tc.exported_c_sym_names) {
+    if !drv_reach_write_unit_sidecar(world, rpath, res.ssa, pkg_key, cr.tc.exported_c_sym_names) {
       return Err("reach_unavailable")
     }
     drv_cas_pin_add(pin, pkg_key)
@@ -802,44 +802,25 @@ fn drv_reach_rebuild_pkg_no_qbe(
     let mut si = 0
     let mut try_slice = true
     while si < sc {
-      let (final_ssa, res, was_sliced) = emit(si, sc, try_slice)?
-      let plan = drv_ssa_chunk_plan(final_ssa)
-      let prefix = drv_chunk_prefix(node.name, si)
       let ckeys : Array[String] = []
-      let mut matched = global_ci + plan.n_chunks <= chunk_keys.length()
-      if matched {
-        let mut ci = 0
-        while ci < plan.n_chunks {
-          let ctext = drv_ssa_chunk_text(final_ssa, plan, ci, prefix)
-          let ckey = drv_chunk_key(chunk_fp, ctext)
-          if ckey != chunk_keys[global_ci + ci] {
-            matched = false
-            break
-          }
-          ckeys.push(ckey)
-          ci = ci + 1
-        }
-      }
-      if !matched {
-        // `syms=true` builds (e.g. --profile=alloc/cpu) skip `pkg_emit_sliced`,
-        // leaving an unsliced unit under the same package key.
-        if was_sliced {
-          try_slice = false
-          continue
-        }
-        if sc > 1 && si == 0 && global_ci == 0 {
-          sc = 1
-          try_slice = false
-          continue
-        }
+      let (res, ok, slice_miss) = pkg_unit_emit(
+        world, if sc > 1 { groups } else { None }, units, si, sc, sc > 1 && try_slice,
+        cache_dir, node.sources, true, fn(slice) { generate(si, sc, slice) }, finish,
+        accept=Some(fn(ssa) { match_unit(si, ssa, global_ci, ckeys) }),
+      )?
+      // `syms=true` builds (e.g. --profile=alloc/cpu) skip `pkg_emit_sliced`,
+      // so once a unit falls back, keep later units unsliced too.
+      if slice_miss { try_slice = false }
+      if !ok {
+        if sc > 1 && si == 0 && global_ci == 0 { sc = 1; try_slice = false; continue }
         return Err("reach_mismatch")
       }
-      let mut ci = 0
-      while ci < plan.n_chunks {
-        let ckey = ckeys[ci]
+      let plan = drv_ssa_chunk_plan(res.ssa)
+      let prefix = drv_chunk_prefix(node.name, si)
+      for ci, ckey in ckeys {
         let rpath = cache_dir + "/ssa/" + ckey + ".reach"
         if !drv_is_nonempty_regular_file(world, rpath) {
-          let ctext = drv_ssa_chunk_text(final_ssa, plan, ci, prefix)
+          let ctext = drv_ssa_chunk_text(res.ssa, plan, ci, prefix)
           if !drv_reach_write_unit_sidecar(world, rpath, ctext, ckey, cr.tc.exported_c_sym_names) {
             return Err("reach_unavailable")
           }
@@ -847,18 +828,9 @@ fn drv_reach_rebuild_pkg_no_qbe(
           rec_keys.push(ckey)
           rec_sizes.push(drv_cas_key_disk_bytes(world, cache_dir, ckey))
         }
-        ci = ci + 1
       }
-      if sc > 1 && groups is Some(gs) {
-        if si < sc - 1 {
-          qbe_pkg_groups_request(gs, si, res.mono_requests)
-        } else {
-          qbe_pkg_groups_request(gs, si, res.emitted_monos)
-        }
-      }
-      global_ci = global_ci + plan.n_chunks
+      global_ci = global_ci + ckeys.length()
       si = si + 1
-      try_slice = true
     }
     if global_ci != chunk_keys.length() { return Err("reach_mismatch") }
   }

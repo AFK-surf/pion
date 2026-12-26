@@ -336,6 +336,35 @@ fn pkg_emit_sliced(
 }
 
 ///|
+/// Emits unit `si` (sliced if allowed), finishes SSA once, checks `accept`, retries
+/// unsliced once on a rejected slice, and records group requests when accepted.
+fn pkg_unit_emit(
+  world : World, groups : Option[QbePkgGroups], units : Option[PkgUnits], si : Int, count : Int,
+  try_slice : Bool, cache : String, sources : Array[String], finish_ssa : Bool,
+  make : (Option[PkgSlice]) -> Result[QbeEmitResult, String], finish : (String, Bool) -> String,
+  stage_reqs~ : Option[(QbePkgGroups, Array[String]) -> Result[Unit, String]] = None,
+  accept~ : Option[(String) -> Bool] = None,
+) -> Result[(QbeEmitResult, Bool, Bool), String] {
+  let sliced = if try_slice && units is Some(u) {
+    pkg_emit_sliced(world, u, si, cache, sources, fn(s) { make(Some(s)) }, fn(ssa) { finish(ssa, true) })?
+  } else { None }
+  let whole = fn() -> Result[(QbeEmitResult, Bool), String] {
+    let r = make(None)?
+    let res = if finish_ssa { QbeEmitResult::{ ..r, ssa: finish(r.ssa, false) } } else { r }
+    Ok((res, match accept { Some(check) => check(res.ssa); None => true }))
+  }
+  let (res, ok, slice_miss) = match sliced {
+    Some(r) if accept is Some(check) && !check(r.ssa) => { let (w, wok) = whole()?; (w, wok, true) }
+    Some(r) => (r, true, false)
+    None => { let (w, wok) = whole()?; (w, wok, false) }
+  }
+  if ok && groups is Some(gs) && si < count - 1 {
+    match stage_reqs { Some(f) => f(gs, res.mono_requests)?; None => qbe_pkg_groups_request(gs, si, res.mono_requests) }
+  } else if ok && groups is Some(gs) { qbe_pkg_groups_request(gs, si, res.emitted_monos) }
+  Ok((res, ok, slice_miss))
+}
+
+///|
 /// Notes the packs of the package's units, so that they are evicted like its record.
 fn pkg_packs_note(
   world : World, cache : String, pin : DrvCasPinSession, key : String, units : Int, new_keys : Array[String], new_sizes : Array[Int64],

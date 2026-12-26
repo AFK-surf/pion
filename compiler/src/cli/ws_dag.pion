@@ -1209,24 +1209,16 @@ fn drv_ws_emit_package(
     let lower = cr.tc.scale_lower_steps
     let impl_before = cr.tc.scale_impl_steps
     // Under `all` too, with no pack: its objects are those of any other build.
-    let sliced = match units {
-      Some(u) if !syms => pkg_emit_sliced(world, u, si, cache, node.sources, fn(slice) { generate(si, Some(slice)) }, fn(ssa) { finish(ssa, m, true) })?
-      _ => None
-    }
-    let res = match sliced { Some(r) => r; None => generate(si, None)? }
-    if si < count - 1 {
-      if fork_slices {
-        if groups is Some(gs) && !drv_write_text_atomic(world, drv_ws_requests_path(prefix, si), qbe_pkg_unit_text(gs, si, res.mono_requests)) {
-          return Err("ERR\nfailed to stage instance requests")
-        }
-      } else if groups is Some(gs) {
-        qbe_pkg_groups_request(gs, si, res.mono_requests)
-      }
-    } else if groups is Some(gs) {
-      qbe_pkg_groups_request(gs, si, res.emitted_monos)
-    } else if use_up_monos {
-      for sym in res.emitted_monos { monos_out.push(sym) }
-    }
+    let stage_reqs = if fork_slices {
+      Some(fn(gs : QbePkgGroups, reqs : Array[String]) -> Result[Unit, String] {
+        if drv_write_text_atomic(world, drv_ws_requests_path(prefix, si), qbe_pkg_unit_text(gs, si, reqs)) { Ok(()) } else { Err("ERR\nfailed to stage instance requests") }
+      })
+    } else { None }
+    let (res, _, _) = pkg_unit_emit(
+      world, groups, units, si, count, !syms, cache, node.sources, !is_wasm,
+      fn(slice) { generate(si, slice) }, fn(ssa, slice) { finish(ssa, m, slice) }, stage_reqs=stage_reqs,
+    )?
+    if groups is None && use_up_monos { for sym in res.emitted_monos { monos_out.push(sym) } }
     if want {
       m[5] = drv_tc_xpkg_steps(cr.tc) - before
       m[6] = cr.tc.scale_lower_steps - lower
@@ -1253,14 +1245,13 @@ fn drv_ws_emit_package(
         slice_syms_mem[si] = res.syms_sidecar
       }
     }
-    let ssa = if sliced is Some(_) { res.ssa } else { finish(res.ssa, m, false) }
     if want {
-      let (fns, blocks, lines) = scale_scan_ssa_stats(ssa)
+      let (fns, blocks, lines) = scale_scan_ssa_stats(res.ssa)
       m[2] = fns.to_int64()
       m[3] = blocks.to_int64()
       m[4] = lines.to_int64()
     }
-    Ok((ssa, res.used_ext_simd))
+    Ok((res.ssa, res.used_ext_simd))
   }
   let lower = cr.tc.scale_lower_steps
   let impl_before = cr.tc.scale_impl_steps
