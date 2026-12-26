@@ -5638,6 +5638,7 @@ fn pir_try_emit_tuple_pair_fused(
       pir_block_last_mention_cached(stmts, next_idx, tail, tmp, mention_cache) < 0 => {
       let elem_slots = pir_alloc_rc_slots(pe, es)
       pir_emit_branch_into_tuple_slots(pe, s0, es, elem_slots)
+      qbe_drop_dead_match_scrutinee(pe, s0, stmts, next_idx, tail, mention_cache)
       pir_emit_tuple_bind_from_slots(pe, elem_slots, es, names, tys)
       return true
     }
@@ -6247,6 +6248,7 @@ fn pir_emit_stmts_seq(
         let pre_unlock_drops = qbe_mutex_pre_unlock_plan(pe, st, stmts, i + 1, tail, mention_cache)
         pir_emit_stmt(pe, st, mv=mv, pre_unlock_drops=pre_unlock_drops)
         qbe_prune_moved(pe, mv)
+        qbe_drop_dead_match_scrutinee(pe, st, stmts, i + 1, tail, mention_cache)
         match st {
           LSLet(tmp, ty, _) | LSCall(tmp, ty, _, _, _, _, _) if tmp.length() > 0 && ty is TStruct(_, _) =>
             pir_preload_imm_scalar_flds(pe, tmp, ty, stmts, i + 1, tail, flat_cleanup)
@@ -6855,7 +6857,7 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "", defer_r
                         match pir_sret_result_rc_payload(g, sret_target, ok_ty, err_ty) {
                           Some((pr, pt)) =>
                             if sret_res_stack {
-                              pe.rc_scopes[pe.rc_scopes.length() - 1].push(PirRcVar::{ name: "__sres", ty: pt, is_slot: false, reg_or_slot: pr })
+                              pe.rc_scopes[pe.rc_scopes.length() - 1].push(PirRcVar::{ name: if dest.length() > 0 { "__sres:" + dest } else { "__sres" }, ty: pt, is_slot: false, reg_or_slot: pr })
                             } else {
                               qbe_rc_dec(g, pr, pt)
                             }
@@ -6867,7 +6869,7 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "", defer_r
                   }
                 } else if sret_tuple_stack || sret_discard_tuple {
                   match qbe_sret_tuple_elems(g, spec.ret_ty) {
-                    Some(etys) => qbe_finish_sret_agg_rc_fields(pe, sret_target, etys, sret_tuple_stack)
+                    Some(etys) => qbe_finish_sret_agg_rc_fields(pe, sret_target, etys, sret_tuple_stack, dest)
                     None => ()
                   }
                   if sret_tuple_stack { qval(sret_target, spec.ret_ty) } else { qval("0", TUnit) }
@@ -7079,6 +7081,15 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "", defer_r
         pe.pinned_borrow_anchors.remove(match_anchor)
       }
       pir_match_finish_join(pe, any_fell, l_end, dest, ty, immut_dest, use_phi, phi_preds, phi_regs, stk_dst=stk_dst, defer_rc_inc=defer_match_inc, stack_enum_obj=cur_stack_obj)
+      if any_fell && dest.length() > 0 && qbe_sret_wide_reg(g, sreg) {
+        let dr = pe.ssa_vals.get(dest).unwrap_or("")
+        if dr.length() > 0 && g.immortal_regs.contains(dr) {
+          if match_anchor.length() > 0 && (pe.slots.contains(match_anchor) || borrow_oi_is_real_var(pe, match_anchor)) {
+            pe.borrow_anchors.set(dest, match_anchor)
+            pe.pinned_borrow_anchors.set(match_anchor, true)
+          }
+        }
+      }
       if any_fell && stack_pod_enum && stack_enum_obj.length() == 0 {
         qbe_register_stack_sum_release(pe, pe.ssa_vals.get(dest).unwrap_or(""), ty)
       }
