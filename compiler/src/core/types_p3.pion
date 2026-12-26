@@ -11171,6 +11171,7 @@ struct UniqSnap {
   inv : Array[Bool]
   asks : Array[Option[Array[UniqAsk]]]
   all : Array[Option[Array[UniqAsk]]]
+  guard_inv : Array[Bool]
 }
 
 ///|
@@ -11202,7 +11203,7 @@ fn uniq_snapshot_below(env : Env, limit : Int) -> Option[UniqSnap] {
   if slots.length() == 0 {
     None
   } else {
-    Some(UniqSnap::{ slots: slots, inv: inv, asks: asks, all: if has_ut { asks.copy() } else { [] } })
+    Some(UniqSnap::{ slots: slots, inv: inv, asks: asks, all: if has_ut { asks.copy() } else { [] }, guard_inv: [] })
   }
 }
 
@@ -11246,8 +11247,53 @@ fn uniq_branch_record_and_restore(env : Env, snapshot : Option[UniqSnap], restor
       }
       None => ()
     }
-    if restore {
+    if restore && !(i < s.guard_inv.length() && s.guard_inv[i]) {
       b.is_unique = true
+    }
+    i = i + 1
+  }
+}
+
+///|
+/// Persists uniqueness invalidations and newly recorded `UniqAsk`s produced by a
+/// `match` arm guard so later arms and code after the `match` observe them.
+fn uniq_branch_persist_guard(env : Env, snapshot : Option[UniqSnap]) -> Unit {
+  let s = match snapshot {
+    Some(value) => value
+    None => return
+  }
+  let (slots, inv) = (s.slots, s.inv)
+  let binds = env.sc.binds
+  let ut_opt = match env.uc { Some(ut) if ut.asks.length() > 0 => Some(ut); _ => None }
+  let mut i = 0
+  while i < slots.length() {
+    let slot = slots[i]
+    if !binds[slot].is_unique {
+      inv[i] = true
+      while s.guard_inv.length() < slots.length() { s.guard_inv.push(false) }
+      s.guard_inv[i] = true
+    } else {
+      match ut_opt {
+        Some(ut) =>
+          match ut.asks.get(slot) {
+            Some(now) => {
+              let base = if i < s.asks.length() { s.asks[i] } else { None }
+              let base_len = match base { Some(xs) => xs.length(); None => 0 }
+              if now.length() != base_len {
+                while s.asks.length() < slots.length() { s.asks.push(None) }
+                while s.all.length() < slots.length() { s.all.push(None) }
+                let merged = match base { Some(xs) => xs.copy(); None => [] }
+                for a in now { if !uc_asked(merged, a) { merged.push(a) } }
+                s.asks[i] = Some(merged)
+                let all = match s.all[i] { Some(xs) => xs.copy(); None => [] }
+                for a in now { if !uc_asked(all, a) { all.push(a) } }
+                s.all[i] = Some(all)
+              }
+            }
+            None => ()
+          }
+        None => ()
+      }
     }
     i = i + 1
   }
@@ -14588,6 +14634,7 @@ fn check_ident_expr(
           None => ()
         }
         if tc.allow_pending_ident_span < 0L || span_idx_lookup_base(tc.span_idx, sp) != tc.allow_pending_ident_span {
+          let found_ty = ty_to_string(b.ty)
           infer_clear_pending_for_err(tc, env, name)
           tc_err(
             tc,
@@ -14595,7 +14642,7 @@ fn check_ident_expr(
             "E_MISSING_TYPE",
             "cannot use `" + name + "` before its type is known",
             "concrete type",
-            ty_to_string(b.ty),
+            found_ty,
             "add an explicit type annotation to `let " + name + "` or refine it via a method call or typed context first",
           )
           return TError
