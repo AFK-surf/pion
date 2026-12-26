@@ -145,6 +145,9 @@ exit 1
                 write(root / "runtime" / path.name, path.name)
         write(root / "std/pkg/pion.toml", '[package]\nname = "pkg"\n')
         write(root / "std/pkg/src/lib.pion", "// contents")
+        # Compiling std C needs a real compiler: tests/e2e/prebuilt_std_c_obj covers it.
+        write(root / "scripts/build-std-c-objs.sh",
+              'mkdir -p "$2/lib/std-c-obj/t"\necho v1 > "$2/lib/std-c-obj/t/manifest.tsv"\n')
         for path in ("LICENSE", "THIRD_PARTY_NOTICES.md", "vendor/qbe/LICENSE",
                      "out/pionc", "out/qbe", "out/libpionrt.a", "out/libpionrt_prof.a"):
             write(root / path, path)

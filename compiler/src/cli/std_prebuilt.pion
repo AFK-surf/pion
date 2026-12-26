@@ -1,0 +1,191 @@
+///| Exact-match lookup for bundled precompiled std C objects (`<lib>/std-c-obj/<target>/manifest.tsv`).
+struct StdPrebuiltEntry { flags_sig : String; inputs_sha : String; obj_name : String; obj_sha : String }
+struct StdPrebuiltManifest { ok : Bool; target : String; abi : String; macos_minos : String; entries : Map[String, StdPrebuiltEntry] }
+let STD_PREBUILT_CACHE : Mutex[Map[String, String]] = Mutex::new(Map::new())
+
+fn std_pb_bad() -> StdPrebuiltManifest { StdPrebuiltManifest::{ ok: false, target: "", abi: "", macos_minos: "", entries: Map::new() } }
+fn std_pb_strip_cr(s : String) -> String { if s.length() > 0 && str_code_at(s, s.length() - 1) == 13 { slice_str(s, 0, s.length() - 1) } else { s } }
+fn std_pb_parse_manifest(text : String) -> StdPrebuiltManifest {
+  let lines = drv_split_lines(text)
+  if lines.length() < 3 || std_pb_strip_cr(lines[0]) != "v1" { return std_pb_bad() }
+  let mut target = ""
+  let mut abi = ""
+  let mut minos = ""
+  for kv in drv_split_char(std_pb_strip_cr(lines[1]), 9) {
+    if drv_starts_with(kv, "target=") { target = slice_str(kv, 7, kv.length()) }
+    else if drv_starts_with(kv, "abi=") { abi = slice_str(kv, 4, kv.length()) }
+    else if drv_starts_with(kv, "macos_minos=") { minos = slice_str(kv, 12, kv.length()) }
+  }
+  if target.length() == 0 || abi.length() == 0 { return std_pb_bad() }
+  let entries : Map[String, StdPrebuiltEntry] = Map::new()
+  for i in 2..<lines.length() {
+    let line = std_pb_strip_cr(lines[i])
+    if line.length() == 0 { continue }
+    let c = drv_split_char(line, 9)
+    let safe = c.length() == 5 && c[2].length() == 64 && c[4].length() == 64 && c[3].length() > 2 &&
+    drv_ends_with(c[3], ".o") && drv_find_substr(c[3], "/", 0) < 0 &&
+    drv_find_substr(c[3], "\\", 0) < 0 && drv_find_substr(c[3], "..", 0) < 0
+    if !safe { return std_pb_bad() }
+    entries.set(c[0], StdPrebuiltEntry::{ flags_sig: c[1], inputs_sha: c[2], obj_name: c[3], obj_sha: c[4] })
+  }
+  StdPrebuiltManifest::{ ok: entries.length() > 0, target: target, abi: abi, macos_minos: minos, entries: entries }
+}
+
+fn std_pb_load(world : World, path : String) -> Option[StdPrebuiltManifest] {
+  let cached = STD_PREBUILT_CACHE.with_lock(fn(m : Map[String, String]) -> Option[String] { m.get(path) })
+  let raw = match cached {
+    Some(t) => t
+    None => {
+      let t = match fs_read_if_exists(world, path) { Ok(Some(text)) => text, _ => "" }
+      STD_PREBUILT_CACHE.with_lock(fn(m : Map[String, String]) { m.set(path, t) }); t
+    }
+  }
+  if raw.length() == 0 { return None }
+  let mf = std_pb_parse_manifest(raw)
+  if mf.ok { Some(mf) } else { None }
+}
+fn std_pb_ver_num(s : String) -> Int {
+  let ps = drv_split_char(s, 46)
+  if ps.length() == 0 || ps.length() > 3 { return -1 }
+  let nums : Array[Int] = [0, 0, 0]
+  for i in 0..<ps.length() {
+    if ps[i].length() == 0 { return -1 }
+    for j in 0..<ps[i].length() {
+      let ch = str_code_at(ps[i], j)
+      let v = nums[i] * 10 + (ch - 48)
+      if ch < 48 || ch > 57 || v >= 1000 { return -1 }
+      nums[i] = v
+    }
+  }
+  nums[0] * 1000000 + nums[1] * 1000 + nums[2]
+}
+fn std_pb_ver_ge(got : String, minos : String) -> Bool {
+  let gv = std_pb_ver_num(got); let mv = std_pb_ver_num(minos); gv >= 0 && mv >= 0 && gv >= mv
+}
+fn std_pb_env_ok(world : World, qbe_target : String, compiler : String, sysroot : String, base_flags : Array[String], mf : StdPrebuiltManifest) -> Bool {
+  if sysroot.length() > 0 || drv_env_str(world, "PION_TARGET_LIBC").length() > 0 { return false }
+  let blocked : Array[String] = [
+    "CC", "PION_CC", "PION_ZIG", "CFLAGS", "CPATH", "C_INCLUDE_PATH", "OBJC_INCLUDE_PATH",
+    "INCLUDE", "EXTERNAL_INCLUDE", "COMPILER_PATH", "SDKROOT", "GCC_EXEC_PREFIX",
+    "CCC_OVERRIDE_OPTIONS", "CL", "_CL_", "PION_CSTUB_HASH_SYS_HDRS",
+  ]
+  for k in blocked { if drv_env_str(world, k).length() > 0 { return false } }
+  if mf.target != qbe_target || qbe_target != drv_host_native_target(world) { return false }
+  if drv_target_is_windows(qbe_target) {
+    mf.abi == "mingw" && base_flags.length() == 0 && !drv_is_cl_exe_driver(compiler) &&
+    !drv_is_windows_msvc_cc(world, qbe_target, compiler)
+  } else if drv_target_os(qbe_target) == "macos" {
+    let mdt = drv_env_str(world, "MACOSX_DEPLOYMENT_TARGET")
+    let fmin = if qbe_target == "amd64_apple" && base_flags.length() == 3 && base_flags[0] == "-arch" && base_flags[1] == "x86_64" { base_flags[2] }
+    else if qbe_target == "arm64_apple" && base_flags.length() == 1 { base_flags[0] } else { "" }
+    mf.abi == "darwin" && mf.macos_minos.length() > 0 && (mdt.length() == 0 || std_pb_ver_ge(mdt, mf.macos_minos)) &&
+    drv_starts_with(fmin, "-mmacosx-version-min=") && std_pb_ver_ge(slice_str(fmin, 21, fmin.length()), mf.macos_minos)
+  } else {
+    mf.abi == "gnu" && base_flags.length() == 0
+  }
+}
+
+///|
+fn std_pb_flags_sig(node : PkgNodeInput, os : String, qbe_target : String) -> Option[String] {
+  let parts : Array[String] = []
+  let add = fn(fls : Array[String]) -> Bool {
+    for fl in fls {
+      if fl.length() == 0 { return false }
+      for i in 0..<fl.length() {
+        let ch = str_code_at(fl, i)
+        if ch == 32 || ch == 9 || ch == 10 || ch == 13 { return false }
+      }
+      parts.push(fl)
+    }
+    true
+  }
+  if !add(node.link_common.cc_flags) || !add(drv_ws_node_plat_link(node, os).cc_flags) { return None }
+  match node.link_targets.get(qbe_target) {
+    Some(ts) => if !add(ts.cc_flags) { return None }
+    None => ()
+  }
+  let sb = StringBuilder()
+  for i in 0..<parts.length() {
+    if i > 0 { sb.write_char(' ') }
+    sb.write_string(parts[i])
+  }
+  Some(sb.to_string())
+}
+
+fn std_pb_str_lt(a : String, b : String) -> Bool {
+  let n = if a.length() < b.length() { a.length() } else { b.length() }
+  for i in 0..<n {
+    if str_code_at(a, i) != str_code_at(b, i) { return str_code_at(a, i) < str_code_at(b, i) }
+  }
+  a.length() < b.length()
+}
+fn std_pb_collect_hdrs(world : World, dir : String, prefix : String, out : Array[(String, String)]) -> Bool {
+  let rows = match drv_list_dir_stat(world, dir) { Some(v) => v, None => return false }
+  for row in rows {
+    if row.1 == 2 || (drv_ends_with(row.0, ".h") && row.1 != 1) { return false }
+    if drv_ends_with(row.0, ".h") { out.push((prefix + "/" + row.0, drv_join_path(dir, row.0))) }
+  }
+  true
+}
+
+///|
+fn std_pb_inputs_sha(world : World, pkg : String, nd : String, rel_c : String, src_path : String, rt_inc_dirs : Array[String], memo : Map[String, String]) -> Option[String] {
+  let pairs : Array[(String, String)] = [("std/" + pkg + "/" + rel_c, src_path)]
+  if !std_pb_collect_hdrs(world, nd + "/csrc", "std/" + pkg + "/csrc", pairs) { return None }
+  if pkg != "ioerr" && !std_pb_collect_hdrs(world, drv_parent_dir(nd) + "/ioerr/csrc", "std/ioerr/csrc", pairs) { return None }
+  let mut rt_h = ""
+  for d in rt_inc_dirs {
+    let cand = drv_join_path(d, "pion_rt.h")
+    if fs_exists(world, cand) { rt_h = cand; break }
+  }
+  if rt_h.length() == 0 {
+    let cand = drv_self_exe_dir(world) + "/../share/pion/runtime/pion_rt.h"
+    if fs_exists(world, cand) { rt_h = cand } else { return None }
+  }
+  pairs.push(("runtime/pion_rt.h", rt_h))
+  for i in 1..<pairs.length() {
+    let cur = pairs[i]
+    let mut j = i - 1
+    while j >= 0 && std_pb_str_lt(cur.0, pairs[j].0) { pairs[j + 1] = pairs[j]; j = j - 1 }
+    pairs[j + 1] = cur
+  }
+  let sb = StringBuilder()
+  for p in pairs {
+    let h = match drv_sha256_file(p.1, memo) { Some(v) => v, None => return None }
+    sb.write_string(p.0); sb.write_char('\u{0}'); sb.write_string(h); sb.write_char('\n')
+  }
+  Some(drv_sha256_bytes_str(sb.to_string()))
+}
+
+///|
+fn drv_try_prebuilt_std_c_obj(world : World, node : PkgNodeInput, qbe_target : String, sysroot : String, base_flags : Array[String], rt_lib : String, rt_inc_dirs : Array[String], src_path : String, is_test_c : Bool, eff_rel : Bool, has_dep_flags : Bool, compiler : String, memo : Map[String, String], trace_cas : Bool) -> Option[(String, String)] {
+  if !eff_rel || is_test_c || has_dep_flags || !drv_ends_with(src_path, ".c") || drv_env_str(world, "PION_NO_PREBUILT_STD_C") == "1" { return None }
+  let pkg = if node.declared_name.length() > 0 { node.declared_name } else { node.name }
+  let mut nd = drv_fwd_slashes(drv_cstub_abs_lexical_path(world, node.dir))
+  if nd.length() > 1 && drv_ends_with(nd, "/") { nd = slice_str(nd, 0, nd.length() - 1) }
+  if !drv_starts_with(node.source_id, "std|") && !drv_ends_with(nd, "/std/" + pkg) { return None }
+  let sp = drv_fwd_slashes(src_path)
+  if !drv_starts_with(sp, nd + "/") { return None }
+  let rel_c = slice_str(sp, nd.length() + 1, sp.length())
+  let mut mf_dir = ""
+  let mut mf_opt : Option[StdPrebuiltManifest] = None
+  if rt_lib.length() > 0 {
+    let d = drv_file_dir(world, rt_lib) + "/std-c-obj/" + qbe_target
+    mf_opt = std_pb_load(world, d + "/manifest.tsv")
+    if mf_opt is Some(_) { mf_dir = d }
+  }
+  if mf_opt is None {
+    let d = drv_self_exe_dir(world) + "/../lib/std-c-obj/" + qbe_target
+    mf_opt = std_pb_load(world, d + "/manifest.tsv")
+    if mf_opt is Some(_) { mf_dir = d }
+  }
+  let mf = match mf_opt { Some(v) => v, None => return None }
+  if !std_pb_env_ok(world, qbe_target, compiler, sysroot, base_flags, mf) { return None }
+  let entry = match mf.entries.get("std/" + pkg + "/" + rel_c) { Some(v) => v, None => return None }
+  if std_pb_flags_sig(node, drv_target_os(qbe_target), qbe_target) != Some(entry.flags_sig) { return None }
+  if std_pb_inputs_sha(world, pkg, nd, rel_c, src_path, rt_inc_dirs, memo) != Some(entry.inputs_sha) { return None }
+  let obj_path = mf_dir + "/" + entry.obj_name
+  if drv_sha256_file(obj_path, memo) != Some(entry.obj_sha) { return None }
+  if trace_cas { io_eprintln(world, "[cas] cstub=" + src_path + " PREBUILT key=" + drv_prefix16(entry.obj_sha)) }
+  Some((obj_path, "stdprebuilt_" + entry.obj_sha))
+}
