@@ -10016,12 +10016,16 @@ static void *foreign_c_thread_fn(void *arg) {
 #endif
 
 /* A task goes on here: what it made is still its own, unfrozen. */
-static void set_tid_body(void **task) { /* its tid, a map that was just asked for its key, the key, a string */
+static void set_tid_body(void **task) { /* tid, map, key, string, handle of the thread it came from */
     uint64_t own = pion_cur_tid(), tid = (uint64_t)(uintptr_t)task[0];
     void *mine = tl_node();
     assert(own != tid && pion_hdr_owner(mine) == (uint32_t)own);
     pion_rc_set_tid(tid);
     assert(pion_cur_tid() == tid);
+    uint32_t other = (uint32_t)pion_rc_new_tid();
+    void *thread = pion_rc_switch_tid(NULL, other);
+    assert(thread && thread != task[4] && pion_cur_tid() == other);
+    assert(pion_rc_switch_tid(thread, (uint32_t)tid) == thread && pion_cur_tid() == tid);
     int64_t v = 0;
     assert(pion_map_try_get(task[1], task[2], &v) == 1 && v == 1);
     for (int i = 0; i < 200; i++) { /* its entries move */
@@ -10059,7 +10063,11 @@ static void test_mt_set_tid(void) {
     assert(own == 1u && tid > 1u && other > tid);
     void *here = pion_str_from_cstr("the_thread's", 12);
     pion_rc_set_tid(tid);
-    void *task[4] = {(void *)(uintptr_t)tid, pion_map_new(0), pion_str_from_cstr("asked_last", 10), pion_str_from_cstr("made_here", 9)};
+    void *thread = pion_rc_switch_tid(NULL, (uint32_t)other);
+    assert(thread && pion_cur_tid() == other);
+    assert(pion_rc_switch_tid(thread, (uint32_t)tid) == thread && pion_cur_tid() == tid);
+    void *task[5] = {(void *)(uintptr_t)tid, pion_map_new(0), pion_str_from_cstr("asked_last", 10),
+                     pion_str_from_cstr("made_here", 9), thread};
     int64_t v = 0;
     pion_map_set(task[1], task[2], 1);
     assert(pion_map_try_get(task[1], task[2], &v) == 1 && v == 1);
@@ -10085,6 +10093,32 @@ static void test_mt_set_tid(void) {
     pion_rc_set_tid(0);
     pion_rc_dec(here);
     printf("[PASS] mt_set_tid (a task goes on at another thread with what it made)\n");
+}
+
+/* A map can return from another thread with a different table. Keep the
+ * old entry alive so a stale hint gives a definite wrong answer. */
+static void test_mt_switch_tid(void) {
+    uint32_t a = (uint32_t)pion_rc_new_tid(), b = (uint32_t)pion_rc_new_tid();
+    pion_rc_set_tid(b);
+    void *thread = pion_rc_switch_tid(NULL, a);
+    PionMap *map = pion_map_new(0), *old = pion_map_new(0);
+    void *key = pion_int_to_str(42);
+    pion_map_set(map, key, 1);
+    pion_map_set(old, key, 2);
+    int64_t v = 0;
+    assert(pion_map_try_get(map, key, &v) && v == 1);
+    assert(pion_rc_switch_tid(thread, b) == thread && pion_cur_tid() == b);
+    assert(pion_rc_switch_tid(thread, a) == thread && pion_cur_tid() == a);
+    assert(map->cap == old->cap);
+    PionMapEntry *entries = map->entries;
+    map->entries = old->entries;
+    old->entries = entries;
+    assert(pion_map_try_get(map, key, &v) && v == 2);
+    pion_rc_dec(key);
+    pion_rc_dec(old);
+    pion_rc_dec(map);
+    pion_rc_set_tid(0);
+    printf("[PASS] mt_switch_tid (a task cannot reuse a map hint across a switch)\n");
 }
 
 static void test_mt_deep_freeze_and_tls_hotpaths(void) {
@@ -12530,8 +12564,15 @@ static void rc_task_body(const char *op) {
     pion_rc_param_owner(g_ro_live);
     if (strcmp(op, "tl_seen") == 0) assert(pion_tl_get(&cell, task_tl_init, 0) == 1u);
     uint64_t tid = strcmp(op, "tid1") == 0 ? 1u : strcmp(op, "tid_high") == 0 ? UINT64_C(0x80000000) : pion_rc_new_tid();
+    if (strcmp(op, "switch_thread") == 0) {
+        pion_rc_switch_tid(NULL, (uint32_t)tid);
+        return;
+    }
     pion_rc_set_tid(tid);
-    if (strcmp(op, "param") == 0) {
+    if (strcmp(op, "switch_zero") == 0) pion_rc_switch_tid(NULL, 0u);
+    else if (strcmp(op, "switch_one") == 0) pion_rc_switch_tid(NULL, 1u);
+    else if (strcmp(op, "switch_high") == 0) pion_rc_switch_tid(NULL, 0x80000000u);
+    else if (strcmp(op, "param") == 0) {
         pion_rc_param_owner(g_ro_frozen);
         pion_rc_param_owner(g_ro_live);
     } else if (strcmp(op, "inc") == 0) {
@@ -12769,7 +12810,10 @@ static void queue_rc_owner_cross_thread(void) {
     rt_expect_child("mg_load", "wrong thread for global");
     rt_expect_child("lazy_mg_load", "wrong thread for global");
     /* pion_rc_set_tid: a task has nothing of the thread it runs on, or of another task. */
-    static const char *const tasks[] = { "task_param", "task_inc", "task_other", "task_tid1", "task_tid_high" };
+    static const char *const tasks[] = {
+        "task_param", "task_inc", "task_other", "task_tid1", "task_tid_high",
+        "task_switch_zero", "task_switch_one", "task_switch_high", "task_switch_thread",
+    };
     for (size_t i = 0; i < sizeof(tasks) / sizeof(tasks[0]); i++) {
         rt_expect_child(tasks[i], "rc on non-owning thread");
     }
@@ -12797,7 +12841,7 @@ static void queue_rc_owner_cross_thread(void) {
 }
 
 static void test_child_checks(const char *argv0) {
-    size_t want = 34;
+    size_t want = 38;
     queue_rc_owner_cross_thread();
 #ifdef PION_TEST_SCOPE_REAP_HOOK
     want += 1; /* limit_tid */
@@ -17534,6 +17578,7 @@ int main(int argc, char **argv) {
     test_mt_poll_wakeup_and_tcp_half_close(argc, argv);
     test_mt_deep_freeze_and_tls_hotpaths();
     test_mt_set_tid();
+    test_mt_switch_tid();
     test_w4_slab_raw_realloc_tiers();
     test_w3_rt_refactors(argc, argv);
     test_mt_slab_exit_handoff();

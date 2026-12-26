@@ -2068,6 +2068,14 @@ All symbols use `pion_` prefix and C calling convention (`arm64_apple` / `amd64_
   While the runtime is single-threaded the call does nothing; after that a `tid` of `1`, or one above 2^31 - 1, aborts.
   A task with a tid of its own cannot read a mutable `!Send` top-level binding published statically or while single-threaded (`wrong thread for global`), nor a `#thread_local`, which is the thread's (`#thread_local reentry`).
   A `Mutex` is unlocked on the thread that locked it.)
+- `void *pion_rc_switch_tid(void *thread, uint32_t tid);` (native only, for the same library to switch directly between two tasks).
+  Use only in multi-threaded mode after `pion_rc_set_tid` with a nonzero tid on this OS thread.
+  Pass `NULL` to obtain the thread's opaque handle and switch in one call, or pass the handle previously returned on this thread.
+  The handle belongs to the OS thread until it exits and must never travel with a task.
+  On resuming a task elsewhere, use the new thread's handle or `NULL`.
+  The call forgets the last map lookup and changes the owner as `pion_rc_set_tid` does, keeping the thread's own slots inaccessible.
+  A tid outside 2 through 2^31 - 1 aborts.
+  Keep using `pion_rc_set_tid` to enter or leave task mode and while single-threaded.
 - `void  pion_enter_mt(void);` (atomically publishes multi-threaded mode `g_pion_mt = 1` (switching, already read as multi-threaded) / `pion_mt_flag = 1`, deep-freezes all single-threaded roots deferred by `pion_rc_immortalize` before marking each root `PION_FLAG_IMMORTAL`, then sets `g_pion_mt = 2` (done), so every immortalized module-level global and its reachable subgraph has `owner_tid == 0` before any second thread starts while children populated during single-threaded execution are only frozen and remain reclaimable if later removed.
   External host threading contract: (1) sequential cross-thread handoffs — e.g. main-thread initialization followed by a single render/worker thread — may continue in single-threaded mode (`tid = 1`, including opaque unfrozen handles and subsequent `scope`/`spawn` launched after handoff) when no Pion frame is live and no `#thread_local` owner remains.
   If a thread has claimed tid `1` through `#thread_local`, the host must join that thread or equivalently synchronize with its full exit before resuming single-threaded work on another thread (§3.2).

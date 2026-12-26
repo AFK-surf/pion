@@ -754,6 +754,17 @@ PION_MINSIZE void pion_rc_set_tid(uint64_t tid) {
     tls->tl_cap = task ? 0u : ed->tl_cap;
 }
 
+/* Directly from one task to another. The thread's own slots stay out of
+ * reach until pion_rc_set_tid(0). Only the scheduler of this thread may
+ * keep the result. A task that moves must use its new scheduler's copy. */
+PION_HOT void *pion_rc_switch_tid(void *thread, uint32_t tid) {
+    PionThreadTLS *tls = thread ? thread : pion_tls_raw();
+    if (tid - 2u > 0x7FFFFFFDu || tls->tl != (PionTlSlot *)(uintptr_t)1u) PION_FAIL(rc_owner);
+    tls->map_hint.map = NULL;
+    tls->tid = tid;
+    return tls;
+}
+
 #if PION_USE_SLAB
 
 #define PION_SLAB_CLASSES      18u

@@ -145,6 +145,9 @@ uint64_t pion_tl_get(uint32_t *id_cell, uint64_t (*init_fn)(void), int32_t is_ob
 uint64_t pion_cur_tid(void);
 uint64_t pion_rc_new_tid(void);
 void     pion_rc_set_tid(uint64_t tid);
+/* MT only, between tasks with nonzero tids. Pass NULL on first use.
+ * The result belongs to this OS thread alone, until its exit. */
+void    *pion_rc_switch_tid(void *thread, uint32_t tid);
 void*    pion_alloc(uint32_t payload_size, uint16_t type_tag, PionDropFn drop_fn);
 /* Release fully free native slab pages visible to this thread and trim its
  * medium-block cache, advancing the cross-thread trim epoch so other live
