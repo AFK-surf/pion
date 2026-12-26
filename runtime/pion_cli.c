@@ -2171,6 +2171,7 @@ void pion_cli_close_locked_fd(int64_t handle) {
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
+#include <sys/ioctl.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/utsname.h>
@@ -3775,6 +3776,57 @@ static uint8_t *pion_cli_spawn_err_buf(const char *prog, int err, int32_t captur
     return msg;
 }
 
+/* The output of a child until it exits. A process it left behind may hold the
+ * pipe open for good, and may keep writing: so the child is looked at every
+ * 50 ms by the clock, and once it is gone only the `left` bytes that were in the
+ * pipe then are read. All the child wrote is among them. */
+typedef struct {
+    int fd;
+    pid_t pid;
+    int64_t deadline_ms; /* 0 = none */
+    int64_t check_ms;
+    int64_t left; /* -1 while the child runs */
+} PionCliChildOut;
+
+/* Reads up to `n` bytes: 0 = end, -1 = the deadline passed. The child stays
+ * unreaped. */
+static ssize_t pion_cli_child_read(PionCliChildOut *o, uint8_t *dst, size_t n) {
+    while (o->left != 0) {
+        int64_t wait_ms = 0;
+        if (o->left < 0) {
+            int64_t now = pion_cli_mono_ms();
+            int late = o->deadline_ms > 0 && now >= o->deadline_ms;
+            if (late || now >= o->check_ms) {
+                siginfo_t si;
+                memset(&si, 0, sizeof(si));
+                int wr = waitid(P_PID, (id_t)o->pid, &si, WEXITED | WNOHANG | WNOWAIT);
+                if (wr < 0 && errno == EINTR) continue;
+                /* ECHILD: SIGCHLD is ignored, so nothing is left to wait for. */
+                if (wr < 0 ? errno == ECHILD : si.si_pid == o->pid) {
+                    int avail = 0;
+                    o->left = ioctl(o->fd, FIONREAD, &avail) == 0 ? avail : 1 << 20;
+                    continue;
+                }
+                if (late) return -1;
+                o->check_ms = now + 50;
+            }
+            wait_ms = o->check_ms - now;
+            if (o->deadline_ms > 0 && o->deadline_ms - now < wait_ms) wait_ms = o->deadline_ms - now;
+        }
+        struct pollfd pf = {o->fd, POLLIN, 0};
+        int pr = poll(&pf, 1, (int)wait_ms);
+        if (pr < 0 && errno != EINTR) return 0;
+        if (pr == 0 && o->left > 0) return 0;
+        if (pr <= 0) continue;
+        ssize_t got = read(o->fd, dst, o->left > 0 && (size_t)o->left < n ? (size_t)o->left : n);
+        if (got < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+        if (got <= 0) return 0;
+        if (o->left > 0) o->left -= got;
+        return got;
+    }
+    return 0;
+}
+
 static uint8_t *pion_cli_exec_core_posix(const char *argv_blob, int64_t argv_len, const char *env_blob, int64_t env_len,
                                          const char *stdin_data, int64_t stdin_len, int use_stdin_pipe,
                                          int32_t capture, int64_t timeout_ms, int32_t *exit_code_out, int64_t *out_len) {
@@ -4043,31 +4095,15 @@ static uint8_t *pion_cli_exec_core_posix(const char *argv_blob, int64_t argv_len
     } else {
         if (in_pfd[1] >= 0) close(in_pfd[1]);
         if (capture && has_timeout) (void)pion_cli_set_nonblock(pfd[0]);
+        PionCliChildOut out = {pfd[0], pid, deadline_ms, pion_cli_mono_ms() + 50, -1};
         if (capture == 4) {
             PionCliCap4 c4;
             memset(&c4, 0, sizeof(c4));
             int ok4 = 1;
             while (ok4) {
-                if (has_timeout) {
-                    int64_t rem = deadline_ms - pion_cli_mono_ms();
-                    if (rem <= 0) { timed_out = 1; break; }
-                    struct pollfd pf;
-                    pf.fd = pfd[0];
-                    pf.events = POLLIN;
-                    pf.revents = 0;
-                    int pr = poll(&pf, 1, rem > INT_MAX ? INT_MAX : (int)rem);
-                    if (pr < 0) {
-                        if (errno == EINTR) continue;
-                        break;
-                    }
-                    if (pr == 0) {
-                        if (pion_cli_mono_ms() >= deadline_ms) { timed_out = 1; break; }
-                        continue;
-                    }
-                }
                 uint8_t chunk[4096];
-                ssize_t got = read(pfd[0], chunk, sizeof(chunk));
-                if (got < 0 && (errno == EINTR || (has_timeout && (errno == EAGAIN || errno == EWOULDBLOCK)))) continue;
+                ssize_t got = pion_cli_child_read(&out, chunk, sizeof(chunk));
+                timed_out = got < 0;
                 if (got <= 0) break;
                 ok4 = pion_cli_cap4_feed(&c4, chunk, (size_t)got);
             }
@@ -4079,28 +4115,11 @@ static uint8_t *pion_cli_exec_core_posix(const char *argv_blob, int64_t argv_len
             size_t keep = capture == 2 ? (size_t)PION_CLI_CAPTURE2_MAX + 1 : (size_t)-1;
             buf = (uint8_t *)malloc(cap);
             while (buf) {
-                if (has_timeout) {
-                    int64_t rem = deadline_ms - pion_cli_mono_ms();
-                    if (rem <= 0) { timed_out = 1; break; }
-                    struct pollfd pf;
-                    pf.fd = pfd[0];
-                    pf.events = POLLIN;
-                    pf.revents = 0;
-                    int pr = poll(&pf, 1, rem > INT_MAX ? INT_MAX : (int)rem);
-                    if (pr < 0) {
-                        if (errno == EINTR) continue;
-                        break;
-                    }
-                    if (pr == 0) {
-                        if (pion_cli_mono_ms() >= deadline_ms) { timed_out = 1; break; }
-                        continue;
-                    }
-                }
                 if (len >= keep) {
                     /* Drain to EOF so the child never blocks on a full pipe. */
                     uint8_t sink[4096];
-                    ssize_t got = read(pfd[0], sink, sizeof(sink));
-                    if (got < 0 && (errno == EINTR || (has_timeout && (errno == EAGAIN || errno == EWOULDBLOCK)))) continue;
+                    ssize_t got = pion_cli_child_read(&out, sink, sizeof(sink));
+                    timed_out = got < 0;
                     if (got <= 0) break;
                     if (echo) pion_cli_echo_stderr(sink, (size_t)got);
                     continue;
@@ -4112,8 +4131,8 @@ static uint8_t *pion_cli_exec_core_posix(const char *argv_blob, int64_t argv_len
                     buf = nb;
                 }
                 size_t want = cap - len < keep - len ? cap - len : keep - len;
-                ssize_t got = read(pfd[0], buf + len, want);
-                if (got < 0 && (errno == EINTR || (has_timeout && (errno == EAGAIN || errno == EWOULDBLOCK)))) continue;
+                ssize_t got = pion_cli_child_read(&out, buf + len, want);
+                timed_out = got < 0;
                 if (got <= 0) break;
                 if (echo) pion_cli_echo_stderr(buf + len, (size_t)got);
                 len += (size_t)got;
