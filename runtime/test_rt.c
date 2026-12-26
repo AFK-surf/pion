@@ -2225,6 +2225,17 @@ static void *tl_owner_thread(void *arg) {
     return NULL;
 }
 
+static void *tl_bystander_thread(void *mine) {
+    /* The lists the owner left are its successor's: this thread has others,
+     * and so another slab page. */
+    void *p = pion_alloc_uninit(sizeof(TestNode), PION_TAG_STRUCT, NULL);
+    int64_t st[2];
+    pion_rt_allocator_stats(st, 2);
+    assert(st[1] == 0 || ((uintptr_t)p ^ (uintptr_t)mine) >= 65536u);
+    pion_rc_dec(p);
+    return NULL;
+}
+
 static void *tl_successor_thread(void *arg) {
     int mt_first = *(const int *)arg;
     int64_t drops = atomic_load(&g_drop_count);
@@ -2240,6 +2251,9 @@ static void *tl_successor_thread(void *arg) {
     pion_enter_mt();
     assert(pion_mt_flag == 1u && pion_cur_tid() == tid);
     assert(pion_hdr_owner(mine) == tid && pion_hdr_owner(n) == tid);
+    pthread_t th;
+    assert(pthread_create(&th, NULL, tl_bystander_thread, mine) == 0);
+    assert(pthread_join(th, NULL) == 0);
     pion_rc_freeze(mine);
     assert(pion_hdr_owner(mine) == 0u);
     pion_rc_dec(mine);
@@ -10717,6 +10731,7 @@ static void test_st_slab_parent_first_reuse(void) {
 
 #ifdef PION_TEST_SCOPE_REAP_HOOK
 extern size_t pion_test_slab_vm_page_count(void);
+extern size_t pion_test_slab_lists(void);
 extern int pion_test_slab_tls_is_null(void);
 extern size_t pion_test_slab_advised_granules(void);
 #endif
@@ -10749,8 +10764,8 @@ static void slab_exit_worker(void *env) {
         void *loc = pion_alloc(48u, PION_TAG_STRUCT, NULL);
         pion_rc_dec(loc);
     } else if (ctx->mode == 1) {
-        /* Receive & drop frozen array -> flushes >= 12 remote batches of 32 per class into
-         * g_slab_vm.remote AND leaves partial remote_head (< 32) in TLS. Then pop 1 list per
+        /* Receive & drop frozen array -> sends >= 12 remote batches of 32 per class to the
+         * inbox of their owner AND leaves partial remote_head (< 32) in TLS. Then pop 1 list per
          * class, free 1 local slot so local_free is populated, and exit with local_free +
          * remote_head + bump all non-empty. */
         int64_t v = 0;
@@ -10862,7 +10877,7 @@ static void test_mt_slab_exit_handoff(void) {
     /* Phase 1b: verify pion_rt_trim() stages remote lists & caller local_free after a slow pop.
      * Worker 0 seeds multiple remote batches via main dropping the received array; main
      * then allocates 1 object of payload 496u (cls 14, untouched by PionScope) to pop
-     * 1 remote list into main's local_free[14] (leaving the rest in g_slab_vm.remote[14]),
+     * 1 remote list into main's local_free[14] (leaving the rest in an inbox),
      * drops it, and calls trim. */
     g_slab_exit_ctx.mode = 0;
     sc = pion_scope_begin();
@@ -10973,7 +10988,7 @@ static void test_mt_slab_short_lived_bounded(int total_rounds) {
     void *ch = pion_chan_new(8, 1);
 #ifdef PION_TEST_SCOPE_REAP_HOOK
     const int warmup_rounds = 30;
-    size_t pages_warm = 0;
+    size_t pages_warm = 0, lists_warm = 0;
     /* Pages are thread-owned: main and the 2 workers each keep one page per
      * size class they use (6), which the churn may only reach after warmup. */
     const size_t pages_floor = 3u * 6u;
@@ -11014,6 +11029,7 @@ static void test_mt_slab_short_lived_bounded(int total_rounds) {
 #ifdef PION_TEST_SCOPE_REAP_HOOK
         if (r + 1 == warmup_rounds) {
             pages_warm = pion_test_slab_vm_page_count();
+            lists_warm = pion_test_slab_lists();
         } else if (r + 1 > warmup_rounds && (r + 1) % 1000 == 0) {
             size_t pages_now = pion_test_slab_vm_page_count();
             assert(pages_now <= pages_warm + 4u || pages_now <= pages_floor + 4u);
@@ -11026,6 +11042,8 @@ static void test_mt_slab_short_lived_bounded(int total_rounds) {
            total_rounds, warmup_rounds, pages_warm, total_rounds, pages_end);
     fflush(stdout);
     assert(pages_end <= pages_warm + 4u || pages_end <= pages_floor + 4u);
+    /* Both of a round exit: the next two take over the lists of both. */
+    assert(pion_test_slab_lists() <= lists_warm + 2u);
 #endif
     pion_rc_dec(ch);
     pion_rt_trim();
@@ -15311,38 +15329,300 @@ static void test_mt_trim_thread_idle(void) {
 #endif
 
 #ifdef PION_TEST_SCOPE_REAP_HOOK
-static void *g_inbox_objs[32];
+/* Slots that one thread frees for another: they go to the inbox of the thread
+ * that owns their page. Only one thread runs at a time here, so the counts are
+ * exact. Blocks of 256 B slots, a size nothing else here allocates. */
+extern void (*pion_test_slab_send_hook)(void);
 
-static void inbox_worker(void *arg) {
-    (void)arg;
-    /* 256 B slots, more than one page of them: 32 in a row on one page. */
-    void *o[300];
-    int at = 0;
-    for (int i = 0; i < 300; i++) {
-        o[i] = pion_alloc_uninit(232u, PION_TAG_STRUCT, NULL);
-        pion_rc_freeze(o[i]);
-        if (((uintptr_t)o[i] ^ (uintptr_t)o[at]) >= 65536u) at = i;
-        if (i - at == 31) break;
-    }
-    assert(((uintptr_t)o[at + 31] ^ (uintptr_t)o[at]) < 65536u);
-    memcpy(g_inbox_objs, o + at, sizeof(g_inbox_objs));
+enum { INBOX_MAX = 600 };
+static void *g_inbox_objs[INBOX_MAX];
+static int g_inbox_n;
+static void *g_inbox_scope;
+static _Atomic(int) g_inbox_step;
+
+static void inbox_step(int n) { atomic_store_explicit(&g_inbox_step, n, memory_order_release); }
+
+static uintptr_t inbox_page(void *o) { return (uintptr_t)o >> 16; }
+
+/* Frozen: any thread may free it, and it comes back as another thread's would. */
+static void *inbox_new(void) {
+    void *o = pion_alloc_uninit(232u, PION_TAG_STRUCT, NULL);
+    pion_rc_freeze(o);
+    return o;
 }
 
-/* A batch of the remote inbox goes back to its pages under the lock every
- * allocating thread waits for: one splice for a run of slots of one page. */
+/* A thread's first block takes the lock to get its lists. This one leaves a
+ * free slot of another size there: a thread that took an old trim for one it
+ * has to answer would take the lock again to put it back. */
+static size_t inbox_first(void) {
+    pion_rc_dec(pion_alloc_uninit(8u, PION_TAG_STRUCT, NULL));
+    return atomic_load(&pion_test_slab_locks);
+}
+
+/* Blocks up to the first one on a second page. Those of one page take the
+ * lock once. */
+static void inbox_fill(void) {
+    size_t locks = inbox_first() + 1u;
+    g_inbox_n = 0;
+    for (;;) {
+        assert(g_inbox_n < INBOX_MAX);
+        void *o = g_inbox_objs[g_inbox_n++] = inbox_new();
+        if (inbox_page(o) != inbox_page(g_inbox_objs[0])) return;
+        assert(atomic_load(&pion_test_slab_locks) == locks);
+    }
+}
+
+/* Inboxes that are not empty. */
+static int64_t inbox_waiting(void) {
+    int64_t st[4] = {0};
+    pion_rt_allocator_stats(st, 4);
+    return st[3];
+}
+
+static void inbox_begin(void (*fn)(void *)) {
+    inbox_step(0);
+    g_inbox_scope = pion_scope_begin();
+    pion_scope_spawn(g_inbox_scope, fn, NULL);
+    rt_test_wait_ge(&g_inbox_step, 1);
+}
+
+static void inbox_filler(void *arg) {
+    (void)arg;
+    inbox_fill();
+    inbox_step(1);
+    rt_test_wait_ge(&g_inbox_step, 2);
+}
+
+/* The slots of a thread that is gone serve the next one short of a page,
+ * whether they were sent before it exited or after: no page is mapped. */
+static void test_mt_inbox_orphans(int late) {
+    pion_rt_trim();
+    size_t base = pion_test_slab_vm_page_count();
+    inbox_begin(inbox_filler);
+    if (late) {
+        inbox_step(2);
+        pion_scope_end(g_inbox_scope);
+    }
+    size_t locks = atomic_load(&pion_test_slab_locks);
+    for (int i = 0; i < g_inbox_n; i++) pion_rc_dec(g_inbox_objs[i]);
+    assert(atomic_load(&pion_test_slab_locks) == locks);
+    assert(inbox_waiting() == 1);
+    if (!late) {
+        inbox_step(2);
+        pion_scope_end(g_inbox_scope);
+        assert(inbox_waiting() == 0);
+    }
+    size_t pages = pion_test_slab_vm_page_count(), segs = atomic_load(&pion_test_slab_segs);
+    /* A page holds g_inbox_n - 1. The second one has issued one of them, and
+     * the last g_inbox_n % 32 blocks are still in this thread's own list. */
+    int n = g_inbox_n - 2 + (g_inbox_n & ~31);
+    void **mine = (void **)malloc((size_t)n * sizeof(void *));
+    assert(mine);
+    for (int i = 0; i < n; i++) mine[i] = inbox_new();
+    assert(pion_test_slab_vm_page_count() == pages);
+    assert(inbox_waiting() == 0);
+    segs = atomic_load(&pion_test_slab_segs) - segs;
+    if (late) {
+        /* A batch goes back on its page before a page is adopted, in one
+         * piece: only the last one can have a slot of the second page. */
+        assert(inbox_page(mine[0]) == inbox_page(g_inbox_objs[0]));
+        assert(segs <= (size_t)g_inbox_n / 32u + 1u);
+    } else {
+        assert(segs == 0);
+    }
+    for (int i = 0; i < n; i++) pion_rc_dec(mine[i]);
+    free(mine);
+    pion_rt_trim();
+    assert(inbox_waiting() == 0);
+    assert(pion_test_slab_vm_page_count() <= base);
+    printf("[PASS] mt_inbox_orphans (sent %s the exit)\n", late ? "after" : "before");
+}
+
+/* A trim puts the slots of one page back on it in one piece, however many
+ * batches they came in. */
 static void test_mt_inbox_runs(void) {
     pion_rt_trim();
-    void *sc = pion_scope_begin();
-    pion_scope_spawn(sc, inbox_worker, NULL);
-    pion_scope_end(sc);
-    pion_rt_trim(); /* nothing of the class is cached here or in the inbox */
-    for (int i = 0; i < 32; i++) pion_rc_dec(g_inbox_objs[i]);
+    inbox_begin(inbox_filler);
+    inbox_step(2);
+    pion_scope_end(g_inbox_scope);
+    pion_rt_trim(); /* nothing of the class is cached here or in an inbox */
+    for (int i = 0; i < 64; i++) pion_rc_dec(g_inbox_objs[i]);
     size_t segs = atomic_load(&pion_test_slab_segs);
-    void *o = pion_alloc_uninit(232u, PION_TAG_STRUCT, NULL);
-    segs = atomic_load(&pion_test_slab_segs) - segs;
-    assert(segs == 1);
-    pion_rc_dec(o);
+    pion_rt_trim();
+    assert(atomic_load(&pion_test_slab_segs) - segs == 1);
+    for (int i = 64; i < g_inbox_n; i++) pion_rc_dec(g_inbox_objs[i]);
     printf("[PASS] mt_inbox_runs\n");
+}
+
+static void inbox_parked(void *arg) {
+    (void)arg;
+    inbox_fill();
+    inbox_step(1);
+    rt_test_wait_ge(&g_inbox_step, 2);
+    if (atomic_load(&g_inbox_step) == 2) {
+        /* The first block on that page again took everything that was sent:
+         * all but its batch stays in the inbox. */
+        void *o[INBOX_MAX];
+        int n = 0;
+        do {
+            assert(n < INBOX_MAX);
+            o[n] = pion_alloc_uninit(232u, PION_TAG_STRUCT, NULL);
+        } while (inbox_page(o[n++]) != inbox_page(g_inbox_objs[0]));
+        while (n) pion_rc_dec(o[--n]);
+        pion_rt_trim_thread();
+        inbox_step(3);
+    }
+    rt_test_wait_ge(&g_inbox_step, 4);
+}
+
+/* A trim unmaps a page whose last slots wait in the inbox of a thread that
+ * does nothing, whether it has looked there or not. */
+static void test_mt_inbox_trim(int looked) {
+    pion_rt_trim();
+    inbox_begin(inbox_parked);
+    int64_t st[14] = {0};
+    pion_rt_allocator_stats(st, 14);
+    assert(st[13] == 0); /* no trim waits for a thread that began after it */
+    size_t pages = pion_test_slab_vm_page_count();
+    for (int i = 0; i < g_inbox_n - 1; i++) pion_rc_dec(g_inbox_objs[i]);
+    if (looked) {
+        inbox_step(2);
+        rt_test_wait_ge(&g_inbox_step, 3);
+    }
+    assert(inbox_waiting() == 1);
+    assert(pion_test_slab_vm_page_count() == pages);
+    pion_rt_trim();
+    assert(inbox_waiting() == 0);
+    /* A thread that looked put its own lists back as well: with the page of
+     * the slots that wait goes the one of the small slot (inbox_first). */
+    assert(pion_test_slab_vm_page_count() == pages - 1 - (size_t)looked);
+    inbox_step(4);
+    pion_scope_end(g_inbox_scope);
+    pion_rc_dec(g_inbox_objs[g_inbox_n - 1]);
+    printf("[PASS] mt_inbox_trim (%s)\n", looked ? "a list it took" : "a list it did not take");
+}
+
+/* One batch with the slots of two threads: each gets its own. */
+static void test_mt_inbox_split(void) {
+    pion_rt_trim();
+    inbox_begin(inbox_filler);
+    void *o[INBOX_MAX];
+    for (int i = 0; i < 16; i++) o[i] = inbox_new();
+    for (int i = 0; i < 16; i++) {
+        pion_rc_dec(g_inbox_objs[i]);
+        pion_rc_dec(o[i]); /* the last one is this thread's own */
+    }
+    assert(inbox_waiting() == 2);
+    /* What the first refill left comes first, then the slots freed above. */
+    int n = 16, back = 0;
+    while (back < 16) {
+        assert(n < INBOX_MAX);
+        o[n] = inbox_new();
+        assert(inbox_page(o[n]) != inbox_page(g_inbox_objs[0]));
+        for (int k = 0; k < 16; k++) back += o[n] == o[k];
+        n++;
+    }
+    assert(inbox_waiting() == 1);
+    inbox_step(2);
+    pion_scope_end(g_inbox_scope);
+    for (int i = 16; i < n; i++) pion_rc_dec(o[i]);
+    for (int i = 16; i < g_inbox_n; i++) pion_rc_dec(g_inbox_objs[i]);
+    printf("[PASS] mt_inbox_split\n");
+}
+
+static void inbox_owner_exits(void) {
+    pion_test_slab_send_hook = NULL;
+    inbox_step(2);
+    pion_scope_end(g_inbox_scope);
+}
+
+static void inbox_heir(void *arg) {
+    (void)arg;
+    size_t locks = inbox_first();
+    void *o[32];
+    for (int i = 0; i < 32; i++) o[i] = inbox_new();
+    assert(atomic_load(&pion_test_slab_locks) == locks);
+    for (int i = 0; i < 32; i++) {
+        int found = 0;
+        for (int k = 0; k < 32; k++) found += o[i] == g_inbox_objs[k];
+        for (int k = 0; k < i; k++) assert(o[i] != o[k]);
+        assert(found == 1);
+    }
+    for (int i = 0; i < 32; i++) pion_rc_dec(o[i]);
+    inbox_step(1);
+}
+
+/* A thread exits between the moment another one reads that it owns a page and
+ * the moment that one sends it the slots: the next thread, or a trim, finds
+ * them. */
+static void test_mt_inbox_owner_gone(int heir) {
+    pion_rt_trim();
+    size_t base = pion_test_slab_vm_page_count();
+    inbox_begin(inbox_filler);
+    pion_test_slab_send_hook = inbox_owner_exits;
+    for (int i = 0; i < 32; i++) pion_rc_dec(g_inbox_objs[i]);
+    assert(!pion_test_slab_send_hook);
+    assert(inbox_waiting() == 1);
+    if (heir) {
+        inbox_begin(inbox_heir);
+        pion_scope_end(g_inbox_scope);
+    }
+    for (int i = 32; i < g_inbox_n; i++) pion_rc_dec(g_inbox_objs[i]);
+    pion_rt_trim();
+    assert(inbox_waiting() == 0);
+    assert(pion_test_slab_vm_page_count() <= base);
+    printf("[PASS] mt_inbox_owner_gone (%s)\n", heir ? "the next thread" : "a trim");
+}
+
+enum { INBOX_ROUNDS = 40, INBOX_WARM = 8 };
+
+/* Frees what the other thread gave, and gives it as many new blocks. */
+static void inbox_round(int me) {
+    static const uint32_t payload[3] = {8u, 40u, 232u};
+    static void *given[2][INBOX_MAX];
+    for (int i = 0; i < INBOX_MAX; i++) {
+        if (given[!me][i]) pion_rc_dec(given[!me][i]);
+        given[!me][i] = NULL;
+    }
+    for (int i = 0; g_inbox_n && i < INBOX_MAX; i++) {
+        given[me][i] = pion_alloc_uninit(payload[i % 3], PION_TAG_STRUCT, NULL);
+        pion_rc_freeze(given[me][i]);
+    }
+}
+
+static void inbox_peer(void *arg) {
+    (void)arg;
+    inbox_step(1);
+    for (int r = 1; r <= INBOX_ROUNDS; r++) {
+        rt_test_wait_ge(&g_inbox_step, 2 * r);
+        inbox_round(1);
+        inbox_step(2 * r + 1);
+    }
+}
+
+/* Two threads that go on freeing each other's blocks take no lock and map no
+ * page. */
+static void test_mt_inbox_steady(void) {
+    pion_rt_trim();
+    g_inbox_n = 1;
+    inbox_begin(inbox_peer);
+    size_t locks = 0, pages = 0;
+    for (int r = 1; r <= INBOX_ROUNDS; r++) {
+        if (r == INBOX_WARM) {
+            pages = pion_test_slab_vm_page_count();
+            locks = atomic_load(&pion_test_slab_locks);
+        }
+        if (r == INBOX_ROUNDS) {
+            assert(atomic_load(&pion_test_slab_locks) == locks);
+            assert(pion_test_slab_vm_page_count() == pages);
+            g_inbox_n = 0; /* the last round only frees */
+        }
+        inbox_round(0);
+        inbox_step(2 * r);
+        rt_test_wait_ge(&g_inbox_step, 2 * r + 1);
+    }
+    pion_scope_end(g_inbox_scope);
+    printf("[PASS] mt_inbox_steady\n");
 }
 #endif
 
@@ -15355,7 +15635,14 @@ static void test_slab_trim_thread(void) {
         trim_thread_coalesce(400000, 0);
         trim_thread_coalesce(400000, 1);
         test_mt_trim_thread_idle();
+        test_mt_inbox_steady();
+        test_mt_inbox_split();
         test_mt_inbox_runs();
+        for (int i = 0; i < 2; i++) {
+            test_mt_inbox_orphans(i);
+            test_mt_inbox_trim(i);
+            test_mt_inbox_owner_gone(i);
+        }
         return;
     }
     printf("[SKIP] slab_trim_thread (no VM slab pages)\n");

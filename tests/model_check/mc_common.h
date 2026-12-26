@@ -33,16 +33,13 @@ static inline uintptr_t pion_mc_tp_read(void) { return mc_tp; }
 
 /* GenMC interprets these byte accesses, including dynamic-length zeroing and
  * copies, directly. Its libc stubs reject an actual memcpy/memset call. */
-#define MC_TLS_LISTS 360u /* offsetof(PionSlabTLS, med_free) */
 static void *mc_memset(void *dest, int value, size_t size) {
 #ifdef MC_SLAB
     /* Slab metadata is zeroed field by field: GenMC matches a load only with
-     * stores of its own address and size. All of it is 8-byte words but the
-     * remote counts, which end the lists a thread exit clears. */
+     * stores of its own address and size. What a thread exit clears is all
+     * 8-byte words. */
     if (!value && !(((uintptr_t)dest | size) & 7u)) {
-        size_t words = size == MC_TLS_LISTS ? 2u * 18u : size / 8u;
-        for (size_t i = 0; i < words; ++i) ((uint64_t *)dest)[i] = 0;
-        for (size_t i = words * 2u; i < size / 4u; ++i) ((uint32_t *)dest)[i] = 0;
+        for (size_t i = 0; i < size / 8u; ++i) ((uint64_t *)dest)[i] = 0;
         return dest;
     }
 #endif
@@ -195,8 +192,8 @@ static char *mc_page;
 static void *mc_mmap(void) {
     assert(!mc_page);
     uint64_t *page = aligned_alloc(MC_CHUNK, MC_CHUNK);
-    for (size_t i = 0; i < 6u; ++i) if (i != 3u) page[i] = 0;
-    for (size_t i = 12; i < 16u; ++i) ((uint16_t *)page)[i] = 0; /* capacity .. advised_mask */
+    for (size_t i = 0; i < 5u; ++i) page[i] = 0; /* owner .. head */
+    for (size_t i = 20; i < 24u; ++i) ((uint16_t *)page)[i] = 0; /* capacity .. advised_mask */
     mc_page = (char *)page;
     return page;
 }
@@ -215,9 +212,10 @@ static void *mc_mmap(void) { return (void *)mc_base(); }
 static int mc_munmap(void *addr, size_t len) {
     if ((uintptr_t)addr - mc_base() >= 32u * MC_CHUNK) return 0;
     for (; len; len -= MC_CHUNK, addr = (char *)addr + MC_CHUNK) {
-        *(void **)addr = NULL;
-        ((uint16_t *)addr)[12] = 0;
-        ((uint16_t *)addr)[14] = 0;
+        ((void **)addr)[0] = NULL;
+        ((void **)addr)[1] = NULL;
+        ((uint16_t *)addr)[20] = 0;
+        ((uint16_t *)addr)[22] = 0;
         ++mc_unmapped;
     }
     return 0;
@@ -231,12 +229,9 @@ static int mc_munmap(void *addr, size_t len) {
 
 #include "../../runtime/pion_rt.c"
 #ifdef MC_SLAB
-_Static_assert(offsetof(PionSlabPage, next) == 0 && offsetof(PionSlabPage, capacity) == 24 &&
-               offsetof(PionSlabPage, free_cls) == 28, "mc_munmap writes these fields");
-#ifdef __GENMC__
-_Static_assert(offsetof(PionSlabTLS, remote_count) == 288 && offsetof(PionSlabTLS, med_free) == MC_TLS_LISTS,
-               "mc_memset clears these fields");
-#endif
+_Static_assert(offsetof(PionSlabPage, owner) == 0 && offsetof(PionSlabPage, next) == 8 &&
+               offsetof(PionSlabPage, capacity) == 40 && offsetof(PionSlabPage, free_cls) == 44,
+               "mc_munmap writes these fields");
 #endif
 
 static void mc_setup(void) {

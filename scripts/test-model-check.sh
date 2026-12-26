@@ -90,7 +90,7 @@ run_case() {
             fi
         fi
     elif [ "$engine" = genmc ]; then
-        if [ "$status" -eq 0 ] || ! grep -Eiq 'assertion violation|safety violation|liveness violation|data race|non-atomic race|freed memory|deadlock' "$log"; then
+        if [ "$status" -eq 0 ] || ! grep -Eiq '^error: .*(assertion violation|safety violation|liveness violation|data race|non-atomic race|access freed memory|uninitialized memory|deadlock)' "$log"; then
             cat "$log" >&2
             echo "$name: expected a model-check violation, got $status" >&2
             exit 1
@@ -108,7 +108,7 @@ run_case() {
     fi
     printf '%s: %s (status %s)\n' "$name" "$([ "$mutant" = 0 ] && echo pass || echo rejected)" "$status"
     if [ "$mutant" -ne 0 ]; then
-        grep -Eim1 'assertion violation|Assertion|safety violation|liveness violation|data race|non-atomic race|freed memory|mutex reentry|deadlock' "$log" || :
+        grep -Eim1 'assertion violation|Assertion|safety violation|liveness violation|data race|non-atomic race|access freed memory|uninitialized memory|mutex reentry|deadlock' "$log" || :
     fi
 }
 
@@ -150,6 +150,18 @@ check_slab() {
     run_case slab-full mc_slab 0 "$@" -DMC_FULL_PAGE
     run_case mutant-5 mc_slab 5 "$@" -DMC_FULL_PAGE
     run_case mutant-6 mc_slab 6 "$@"
+    run_case slab-inbox mc_slab_inbox 0 "$@" -DMC_OWNER_LOOKS
+    run_case slab-inbox-trim mc_slab_inbox 0 "$@" -DMC_OWNER_LOOKS -DMC_TRIM
+    run_case slab-inbox-two-senders mc_slab_inbox 0 "$@" -DMC_OWNER_LOOKS -DMC_SENDERS=2u
+    run_case slab-inbox-heir mc_slab_inbox 0 "$@"
+    run_case slab-inbox-new-heir mc_slab_inbox 0 "$@" -DMC_NEW_LISTS
+    # Stress runs seldom hit the few instructions these leave open.
+    [ "$engine" = genmc ] || return 0
+    run_case mutant-7 mc_slab_inbox 7 "$@" -DMC_NEW_LISTS
+    run_case mutant-8 mc_slab_inbox 8 "$@" -DMC_OWNER_LOOKS
+    run_case mutant-9 mc_slab_inbox 9 "$@" -DMC_OWNER_LOOKS
+    run_case mutant-10 mc_slab_inbox 10 "$@"
+    run_case mutant-11 mc_slab_inbox 11 "$@" -DMC_OWNER_LOOKS -DMC_SENDERS=2u
 }
 
 # Run independent suites with bounded concurrency (at most 3, capped by CPU
