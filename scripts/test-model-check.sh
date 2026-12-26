@@ -128,11 +128,15 @@ check_mutex() {
     run_case mutex mc_mutex 0 -DPION_TP_CACHE=0
 }
 check_channel() {
-    run_case channel-open mc_channel 0 -DPION_TP_CACHE=0 -DMC_CAPACITY=1 -DMC_OPEN_XFER
+    genmc_opts=$open_opts run_case channel-open mc_channel 0 -DPION_TP_CACHE=0 -DMC_CAPACITY=1 -DMC_OPEN_XFER
     run_case channel-cap-1 mc_channel 0 -DPION_TP_CACHE=0 -DMC_CAPACITY=1
     run_case channel-cap-2 mc_channel 0 -DPION_TP_CACHE=0 -DMC_CAPACITY=2
 }
-check_drain() {
+check_channel_edges() {
+    run_case channel-spin mc_channel 0 -DPION_TP_CACHE=0 -DMC_SPIN
+    run_case channel-rewait mc_channel 0 -DPION_TP_CACHE=0 -DMC_AFTER_STEAL=1
+    run_case channel-rewait-close mc_channel 0 -DPION_TP_CACHE=0 -DMC_AFTER_STEAL=0
+    run_case channel-rewait-timeout mc_channel 0 -DPION_TP_CACHE=0 -DMC_AFTER_STEAL=-1
     run_case channel-drain-cap-1 mc_channel 0 -DPION_TP_CACHE=0 -DMC_DRAIN -DMC_CAPACITY=1
     run_case channel-drain-cap-2 mc_channel 0 -DPION_TP_CACHE=0 -DMC_DRAIN -DMC_CAPACITY=2
     run_case mutant-4 mc_channel 4 -DPION_TP_CACHE=0 -DMC_DRAIN -DMC_CAPACITY=2
@@ -169,10 +173,16 @@ case "$max_jobs" in
     ''|*[!0-9]*) max_jobs=2 ;;
 esac
 [ "$max_jobs" -ge 1 ] || max_jobs=1
-[ "$max_jobs" -le 3 ] || max_jobs=3
+open_opts=""
+if [ "$max_jobs" -gt 3 ]; then
+    # The 2P2C open case now explores retries after a competing receive.
+    # Use one spare CPU for its search, keeping at most three LLVM processes.
+    max_jobs=3
+    open_opts=--nthreads=2
+fi
 
 # Start heavier suites first for balanced makespan; print in fixed order below.
-suites="enter channel rc slab mutex drain"
+suites="enter channel rc slab mutex edges"
 active_list=""
 failed=0
 for suite in $suites; do
@@ -200,7 +210,7 @@ for suite in $suites; do
             rc)      check_rc ;;
             mutex)   check_mutex ;;
             channel) check_channel ;;
-            drain)   check_drain ;;
+            edges)   check_channel_edges ;;
             slab)    check_slab ;;
         esac
     ) > "$WORK/$suite-suite" 2>&1 &
@@ -209,7 +219,7 @@ done
 for entry in $active_list; do
     wait "${entry#*:}" || failed=1
 done
-cat "$WORK/enter-suite" "$WORK/rc-suite" "$WORK/mutex-suite" "$WORK/channel-suite" "$WORK/drain-suite" "$WORK/slab-suite"
+cat "$WORK/enter-suite" "$WORK/rc-suite" "$WORK/mutex-suite" "$WORK/channel-suite" "$WORK/edges-suite" "$WORK/slab-suite"
 [ "$failed" -eq 0 ] || exit 1
 
 git -C "$ROOT_DIR" status --porcelain=v1 --untracked-files=all --ignored > "$WORK/after"

@@ -88,27 +88,73 @@ static void t_in_time(void) {
     while (!held) sched_yield();
     assert(pion_chan_send(ch, 2) == 1);
     join(second);
-    assert(b.result == 1 && b.value == 2);
+    assert(b.result == 1 && (b.value == 1 || b.value == 2));
     release = 1;
     join(first);
-    assert(a.result == 1 && a.value == 1);
+    assert(a.result == 1 && a.value == 3 - b.value);
     pause_at = NULL;
     pion_rc_dec(ch);
 }
 
 /* The timer expired but the waiter has not taken the lock to unlink yet. */
 static void t_just_then(void) {
-    for (int closes = 0; closes <= 1; ++closes) {
+    enum { SEND, CLOSE, STEAL };
+    for (int action = SEND; action <= STEAL; ++action) {
         void *ch = pion_chan_new(4, 0);
         Call a = {.ch = ch, .ms = 1, .value = -5};
         hold_next(CHAN_TIMED_OUT);
         pthread_t t = start(receive_one, &a);
         while (!held) sched_yield();
-        if (closes) pion_chan_close(ch);
+        int before = parks;
+        if (action == CLOSE) pion_chan_close(ch);
         else assert(pion_chan_send(ch, 9) == 1);
+        if (action == STEAL) {
+            int64_t v;
+            assert(pion_chan_recv_timeout(ch, 0, &v) == 1 && v == 9);
+        }
         release = 1;
         join(t);
-        assert(a.result == !closes && a.value == (closes ? -5 : 9));
+        assert(a.result == (action == SEND ? 1 : action == CLOSE ? 0 : -1));
+        assert(a.value == (action == SEND ? 9 : -5));
+        assert(parks == before); /* Losing the value cannot restart the timer. */
+        pause_at = NULL;
+        pion_rc_dec(ch);
+    }
+}
+
+/* The first receiver is notified but cannot run. A refill must notify the
+ * second receiver, and close must let it consume an already buffered value. */
+static void t_sleeping_receivers(void) {
+    enum { RECV, DRAIN, CLOSE };
+    for (int action = RECV; action <= CLOSE; ++action) {
+        void *ch = pion_chan_new(1, 0);
+        Call a = {.ch = ch, .value = -1}, b = {.ch = ch}, s = {.ch = ch, .value = 2};
+        hold_next(CHAN_BEFORE_PARK);
+        pthread_t first = start(receive_one, &a);
+        while (!held) sched_yield();
+        pthread_t second = start(receive_one, &b);
+        while (waiting != 2) sched_yield();
+        assert(pion_chan_try_send(ch, 1) == 1);
+        pthread_t sender = start(send_one, &s);
+        while (waiting != 3) sched_yield();
+        if (action == RECV) {
+            int64_t v;
+            assert(pion_chan_recv_timeout(ch, 0, &v) == 1 && v == 1);
+        } else if (action == DRAIN) {
+            PionArray *out = pion_arr_new(1, 0);
+            assert(pion_chan_try_drain(ch, out, 1) == 1 && pion_arr_get(out, 0) == 1);
+            pion_rc_dec(out);
+        } else {
+            pion_chan_close(ch);
+        }
+        join(sender);
+        join(second);
+        assert(s.result == (action != CLOSE));
+        assert(b.result == 1 && b.value == (action == CLOSE ? 1 : 2));
+        pion_chan_close(ch);
+        release = 1;
+        join(first);
+        assert(!a.result && a.value == -1);
         pause_at = NULL;
         pion_rc_dec(ch);
     }
@@ -191,7 +237,7 @@ static void t_signal(void) {
     pion_rc_dec(ch);
 }
 
-static void t_called_in_turn(void) {
+static void t_each_once(void) {
     enum { N = 12 };
     void *ch = pion_chan_new(N, 0);
     Call a[N];
@@ -202,9 +248,12 @@ static void t_called_in_turn(void) {
         while (waiting != i + 1) sched_yield();
     }
     for (int i = 0; i < N; ++i) assert(pion_chan_send(ch, i) == 1);
+    int taken[N] = {0};
     for (int i = 0; i < N; ++i) {
         join(t[i]);
-        assert(a[i].result == 1 && a[i].value == i);
+        assert(a[i].result == 1 && a[i].value >= 0 && a[i].value < N);
+        assert(!taken[a[i].value]);
+        taken[a[i].value] = 1;
     }
     pion_rc_dec(ch);
 }
@@ -319,11 +368,12 @@ void pion_test_chan_gaps(void) {
     assert(!waiting);
     t_in_time();
     t_just_then();
+    t_sleeping_receivers();
 #ifdef __linux__
     t_stack_gone();
 #endif
     t_signal();
-    t_called_in_turn();
+    t_each_once();
     t_all_woken();
     t_drain();
     t_batch(1);

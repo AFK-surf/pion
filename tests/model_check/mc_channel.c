@@ -1,3 +1,8 @@
+#ifdef MC_AFTER_STEAL
+#define PION_CHAN_TEST_GAPS
+static _Thread_local int clock_us;
+#define PION_CHAN_NOW() clock_us
+#endif
 #include "mc_common.h"
 
 #if defined(__GENMC__) && !defined(MC_OPEN_XFER) && !defined(MC_DRAIN)
@@ -72,11 +77,37 @@ static void *close_chan(void *arg) {
     return NULL;
 }
 
-static void *send_after_drain(void *arg) {
+static void *send_one(void *arg) {
     mc_worker((uintptr_t)arg);
     assert(pion_chan_send(chan, (int64_t)(uintptr_t)arg) == 1);
     return NULL;
 }
+
+#ifdef MC_AFTER_STEAL
+/* The first notification is not a transfer. Let the active worker take
+ * the value before the notified receiver can check the ring. */
+static _Atomic int queued;
+static pthread_mutex_t gate = PTHREAD_MUTEX_INITIALIZER;
+
+void pion_test_chan_gap(int at) {
+    if (at == CHAN_QUEUED) assert(++queued <= 2);
+    if (at == CHAN_RETURNING && queued == 1) {
+        pthread_mutex_lock(&gate);
+        pthread_mutex_unlock(&gate);
+        clock_us = 999; /* One microsecond remains on the original timer. */
+    }
+    if (at == CHAN_BEFORE_PARK && queued == 2 && MC_AFTER_STEAL == -1) clock_us = 1000;
+}
+
+static void *recv_after_steal(void *arg) {
+    mc_worker((uintptr_t)arg);
+    int64_t v = -1;
+    assert(pion_chan_recv_timeout(chan, 1, &v) == MC_AFTER_STEAL);
+    assert(v == (MC_AFTER_STEAL == 1 ? 2 : -1));
+    mc_thread_cleanup();
+    return NULL;
+}
+#endif
 
 static unsigned waiting_senders(void) {
     unsigned n = 0;
@@ -97,7 +128,32 @@ static unsigned waiting_senders(void) {
 int main(void) {
     mc_setup();
     pion_enter_mt();
-#ifdef MC_DRAIN
+#ifdef MC_SPIN
+    chan = pion_chan_new(1, 0);
+    mc_phase_threads(1);
+    pthread_t a = mc_start(send_one, 1);
+    int64_t v;
+    assert(pion_chan_recv(chan, &v) == 1 && v == 1);
+    mc_join(a);
+    pion_chan_close(chan);
+#elif defined(MC_AFTER_STEAL)
+    chan = pion_chan_new(1, 0);
+    mc_phase_threads(1);
+    pthread_mutex_lock(&gate);
+    pthread_t r = mc_start(recv_after_steal, 1);
+    while (queued != 1) {}
+    assert(pion_chan_send(chan, 1));
+    int64_t v;
+    assert(pion_chan_recv_timeout(chan, 0, &v) == 1 && v == 1);
+    pthread_mutex_unlock(&gate);
+    while (queued != 2) {}
+    if (MC_AFTER_STEAL == 1) assert(pion_chan_send(chan, 2));
+    if (MC_AFTER_STEAL == 0) pion_chan_close(chan);
+    mc_join(r);
+    pthread_mutex_destroy(&gate);
+    assert(!chan->count && !chan->first[PION_CHAN_RECV]);
+    pion_chan_close(chan);
+#elif defined(MC_DRAIN)
     /* Queue two senders behind a full channel before freeing any slots. */
     chan = pion_chan_new(MC_CAPACITY, 0);
     PionArray *out = pion_arr_new(MC_CAPACITY, 0);
@@ -106,8 +162,8 @@ int main(void) {
     assert(pion_chan_try_send(chan, 11) == 1);
 #endif
     mc_phase_threads(2);
-    pthread_t a = mc_start(send_after_drain, 1);
-    pthread_t b = mc_start(send_after_drain, 2);
+    pthread_t a = mc_start(send_one, 1);
+    pthread_t b = mc_start(send_one, 2);
 #ifdef __GENMC__
     /* A failed assume would leave both senders waiting while the drain
      * thread is pruned. Wait for the real registrations instead. */
