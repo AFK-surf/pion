@@ -2858,15 +2858,17 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
   a reserved keyword used as the name of a parameter, `let` or tuple binding, loop variable or closure parameter is reported at that declaration, and its uses within the scope of the binding are read as an identifier instead of being reported again, except where the spelling could be the keyword's own syntax (`scope(`, `guard (`, `match -x`), which keeps that meaning;
   downstream type-checker diagnostics whose line falls inside the enclosing top-level declaration range of an `E_PARSE` error are suppressed while unaffected sibling declarations, clean sibling files, and recoverable `E_HABIT_*` diagnostics continue to report normally.
 - `edits` (optional, emitted only when non-empty): source patches `[{"file","line","col","end_line","end_col","replacement","applicability"}]` replacing the 1-based range `[line:col, end_line:end_col)` (end exclusive, columns in bytes;
-  an empty range is an insertion). `applicability` is `"machine"` (deterministic, safe to apply blindly without placeholders or follow-up edits) or `"maybe"` (inserts placeholders such as `panic("todo")`/`0`, wraps a binding in `Mutex::new(...)`, or requires follow-up edits at other sites).
-  `pionc check --fix` and `pionc lint --fix` apply only `"machine"` edits. Edits of one diagnostic never overlap: apply them from the last offset to the first.
+  an empty range is an insertion). `applicability` is `"machine"` (deterministic, safe to apply blindly without placeholders or follow-up edits) or `"maybe"` (inserts placeholders such as `panic("todo")`/`0`, wraps a binding in `Mutex::new(...)`, requires follow-up edits at other sites, or settles what only the author can: which of two types is meant, that an error may be dropped, that a private name becomes public, which name a misspelt one stands for).
+  `pionc check --fix` and `pionc lint --fix` apply only `"machine"` edits.
+  Neither writes to a git dependency's checkout in the shared cache or to the standard library shipped with `pionc` (unless it is the target itself).
+  Edits of one diagnostic never overlap: apply them from the last offset to the first.
   Each distinct edit is attached once.
   All 12 agent error classes of `benchmarks/agent_eval` carry one:
-  - `E_TYPE_MISMATCH` (return type, `"machine"`) — a function body whose type contradicts the declared return type: rewrites the declared return type to the body's type.
+  - `E_TYPE_MISMATCH` (return type, `"maybe"`) — a function body whose type contradicts the declared return type: rewrites the declared return type to the body's type, after which the callers may need edits.
   - `E_TYPE_MISMATCH` (arity, `"maybe"`) — too many arguments: deletes the extra ones; too few: appends a type-default placeholder for each missing parameter (`0`, `""`, `false`, ...).
-  - `E_TYPE_MISMATCH` (unknown field, `"machine"`) — replaces a misspelt field with the closest declared field when it is unique and within Levenshtein distance 2.
+  - `E_TYPE_MISMATCH` (unknown field, `"maybe"`) — replaces a misspelt field with the closest declared field when it is unique and within Levenshtein distance 2.
   - `E_NON_EXHAUSTIVE` (`"maybe"`) — inserts the missing `match` arms (`panic`-bodied) before the first arm.
-  - `E_PRIVATE_SYMBOL` (`"machine"`) — inserts `pub ` at the target declaration.
+  - `E_PRIVATE_SYMBOL` (`"maybe"`) — inserts `pub ` at the target declaration.
   - `E_TRAIT_NOT_IMPLEMENTED` (`"maybe"`) — appends an `impl Trait for Type { ... }` skeleton (every trait method with its signature, `panic("todo")` bodies) after the type's declaration (generic bounds and `dyn Trait` conversions).
   - `E_TRAIT_METHOD_SIGNATURE` (`"machine"`) — rewrites the impl method's return type to the trait's.
   - `E_NOT_SEND` (bare non-`Send` mutex lock, `"machine"`) — `check --fix` can replace an isolated `let v = m.lock()` and the matching `m.unlock()` in the same block with `m.with_lock(fn(v) { ... })`, or `m.unlock(value)` with `m.update(fn(v) { ...; value })`.
@@ -2887,7 +2889,7 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
     No `"machine"` edit is emitted when the variable is used afterwards, aliased, stored, or bound outside an enclosing loop.
   - `E_NOT_SEND` (`"maybe"`) — a captured non-`Send` local: wraps its declaration in `Mutex::new(...)` (and its type annotation in `Mutex[...]`), or prefixes the capture with `move` where ownership transfer fits.
     Uses of the binding inside the closure are left as they are and may need a second step (e.g. `with_lock`).
-  - `E_UNHANDLED_RESULT` (`"machine"`) — prefixes the discarded statement with `let _ = `.
+  - `E_UNHANDLED_RESULT` (`"maybe"`) — prefixes the discarded statement with `let _ = `, which drops the error as well. No edit for a `match` arm without braces, where `let` needs `{ }` round it.
   - `E_CAPABILITY_MISSING` (`"maybe"`) — inserts `world : World` as the first parameter of the enclosing function; its call sites then report the arity and need a second step passing `world`.
   - `E_NO_IO_VIOLATION` — emitted (with no `edits`) when a `#no_io` / `#render_thread` function, `impl` method, or nested closure accepts/references `World` or calls any `World`-gated IO builtin, runtime primitive, `scope`, or library-mode filesystem IO primitive (`fs_mmap_ro`, `fs_write_atomic_bytes`).
   - `E_GUARD_ELSE_NOT_DIVERGE` — emitted (with advisory `fixit`, no semantic-changing `edits`) when a `guard ... else { ... }` block can fall through without diverging.

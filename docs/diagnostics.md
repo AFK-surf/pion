@@ -1,6 +1,6 @@
 # Pion Diagnostics Reference
 
-Every diagnostic emitted by `pionc check --json` carries a stable `code`, a concise `fixit`, and (when a source patch is known) an `edits` array where each edit carries `"applicability": "machine"` (deterministic, safe to apply blindly) or `"applicability": "maybe"` (contains placeholders or needs follow-up edits).
+Every diagnostic emitted by `pionc check --json` carries a stable `code`, a concise `fixit`, and (when a source patch is known) an `edits` array where each edit carries `"applicability": "machine"` (deterministic, safe to apply blindly) or `"applicability": "maybe"` (contains placeholders, needs follow-up edits, or settles what only the author can). `pionc check --fix` applies the first kind alone.
 
 The before/after pairs below are **executable tests**.
 `compiler/src/core/diagnostics_doc_test.pion` verifies that every `pion before` block triggers its section's code and every `pion after` block checks with 0 diagnostics.
@@ -395,7 +395,7 @@ pub fn run(world : World) -> Unit {
 
 ### E_UNHANDLED_RESULT
 
-A `Result[T, E]` value is silently discarded as a statement. Handle it with `match` or `?`, or explicitly discard it with `let _ = ...`.
+A `Result[T, E]` value is silently discarded as a statement. Handle it with `match` or `?`, or explicitly discard it with `let _ = ...`. `--fix` leaves it alone: inserting `let _ = ` would hide an error that nobody has looked at.
 
 ```pion before
 fn parse(s : String) -> Result[Int, String] {

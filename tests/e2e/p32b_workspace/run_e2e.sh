@@ -1273,12 +1273,17 @@ printf '%s\n' "$MANY" | grep -Fq '... (+1 more); bare .pion files: a.pion, b.pio
 printf '%s' "$BARE_P_OUT" | grep -q -- '--package needs a pion.toml' || { echo "FAIL: unexpected bare -p error: $BARE_P_OUT" >&2; exit 1; }
 printf '%s' "$BAD_J_OUT" | grep -q -- '--jobs requires a positive integer' || { echo "FAIL: unexpected --jobs 0 error: $BAD_J_OUT" >&2; exit 1; }
 
+wf > "$PWS2/src/lib.pion" <<'EOF'
+pub fn ws2_bad() {
+  "broken_ws2"
+}
+EOF
 FIX_OUT="$(PION_CACHE_DIR="$TMP_DIR/pc_fix" "$PIONC" check --fix --jobs 4 --json "$PWS2")"
 printf '%s' "$FIX_OUT" | grep -q '"ok":true' || { echo "FAIL: check --fix --jobs 4 failed: $FIX_OUT" >&2; exit 1; }
 printf '%s' "$FIX_OUT" | grep -q '"fixed":1' || { echo "FAIL: check --fix --jobs 4 expected fixed=1: $FIX_OUT" >&2; exit 1; }
 
-# 6f. Cross-package E_PRIVATE_SYMBOL machine-applicable edits & --fix parity across
-# --jobs 1 vs --jobs 4 on both cold and warm caches.
+# 6f. Cross-package E_PRIVATE_SYMBOL edits across --jobs 1 vs --jobs 4 on both cold
+# and warm caches; --fix leaves what is private private.
 mk_priv_ws() {
   local dst="$1"
   mkdir -p "$dst/base/src" "$dst/c1/src" "$dst/c2/src"
@@ -1356,21 +1361,40 @@ for diag in diags:
     assert diag["code"] == "E_PRIVATE_SYMBOL", diag
     edits = diag.get("edits", [])
     assert len(edits) == 1, f"missing cross-pkg edit: {diag}"
-    assert edits[0]["replacement"] == "pub ", edits
+    assert edits[0]["replacement"] == "pub " and edits[0]["applicability"] == "maybe", edits
     assert edits[0]["file"].endswith("lib.pion") and not edits[0]["file"].endswith(".pionstub"), edits
 PY
 
-PRIV_FIX_J1="$TMP_DIR/priv_fix_j1"
-PRIV_FIX_J4="$TMP_DIR/priv_fix_j4"
-mk_priv_ws "$PRIV_FIX_J1"
-mk_priv_ws "$PRIV_FIX_J4"
-PRIV_FIX_OUT_J1="$(PION_CACHE_DIR="$TMP_DIR/pc_priv_fix_j1" "$PIONC" check --fix --jobs 1 --json "$PRIV_FIX_J1")"
-PRIV_FIX_OUT_J4="$(PION_CACHE_DIR="$TMP_DIR/pc_priv_fix_j4" "$PIONC" check --fix --jobs 4 --json "$PRIV_FIX_J4")"
-printf '%s' "$PRIV_FIX_OUT_J1" | grep -q '"ok":true' || { echo "FAIL: priv --fix --jobs 1 failed: $PRIV_FIX_OUT_J1" >&2; exit 1; }
-printf '%s' "$PRIV_FIX_OUT_J4" | grep -q '"ok":true' || { echo "FAIL: priv --fix --jobs 4 failed: $PRIV_FIX_OUT_J4" >&2; exit 1; }
-printf '%s' "$PRIV_FIX_OUT_J1" | grep -q '"fixed":1' || { echo "FAIL: priv --fix --jobs 1 expected fixed=1: $PRIV_FIX_OUT_J1" >&2; exit 1; }
-printf '%s' "$PRIV_FIX_OUT_J4" | grep -q '"fixed":1' || { echo "FAIL: priv --fix --jobs 4 expected fixed=1: $PRIV_FIX_OUT_J4" >&2; exit 1; }
-diff -u "$PRIV_FIX_J1/base/src/lib.pion" "$PRIV_FIX_J4/base/src/lib.pion" || { echo "FAIL: priv --fix patched file diverged between j1 and j4" >&2; exit 1; }
+for jobs in 1 4; do
+  if PRIV_FIX_OUT="$(PION_CACHE_DIR="$TMP_DIR/pc_priv_cold_j1" "$PIONC" check --fix --jobs "$jobs" --json "$PRIV_WS")"; then
+    echo "FAIL: priv --fix --jobs $jobs made a private function public: $PRIV_FIX_OUT" >&2
+    exit 1
+  fi
+  printf '%s' "$PRIV_FIX_OUT" | grep -q '"fixed":0' || { echo "FAIL: priv --fix --jobs $jobs expected fixed=0: $PRIV_FIX_OUT" >&2; exit 1; }
+done
+grep -q '^fn hidden' "$PRIV_WS/base/src/lib.pion" || { echo "FAIL: priv --fix wrote to $PRIV_WS/base" >&2; exit 1; }
+
+# 6f2. `check --fix` leaves a git dependency's checkout in the shared cache as its
+# commit has it: `pub ` written there would hold on this machine alone.
+GFIX="$TMP_DIR/git_fix"
+mkdir -p "$GFIX/dep/src" "$GFIX/app/src"
+printf '[package]\nname = "gdep"\nversion = "0.1.0"\n' > "$GFIX/dep/pion.toml"
+printf 'fn hidden() -> Int { 42 }\npub fn visible() -> Int { hidden() }\n' > "$GFIX/dep/src/lib.pion"
+git -C "$GFIX/dep" init -q
+git -C "$GFIX/dep" add -A
+git -C "$GFIX/dep" -c user.name=test -c user.email=test@example.com commit -qm one
+printf '[package]\nname = "gapp"\nversion = "0.1.0"\n\n[dependencies]\ngdep = { git = "file://%s/dep", rev = "%s" }\n' \
+  "$GFIX" "$(git -C "$GFIX/dep" rev-parse HEAD)" > "$GFIX/app/pion.toml"
+printf 'import "gdep"\npub fn f() -> Int { gdep::hidden() }\n' > "$GFIX/app/src/lib.pion"
+if GFIX_OUT="$(PION_GIT_CACHE_DIR="$GFIX/cache" PION_CACHE_DIR="$TMP_DIR/pc_git_fix" "$PIONC" check --fix --json "$GFIX/app")"; then
+  echo "FAIL: check --fix made a git dependency's private function public: $GFIX_OUT" >&2
+  exit 1
+fi
+printf '%s' "$GFIX_OUT" | grep -q '"code":"E_PRIVATE_SYMBOL"' || { echo "FAIL: git dep --fix lost its error: $GFIX_OUT" >&2; exit 1; }
+if grep -rq '^pub fn hidden' "$GFIX/cache"; then
+  echo "FAIL: check --fix wrote to the shared git cache" >&2
+  exit 1
+fi
 
 # 6g. Filtered transitive dependency CLI slot ordering (`-p base -p ext ws/aa ext ws/bb`
 # emits `base` before `ext`; `-p bb -p ext ws/aa ext ws/bb` emits `ext` before `base`).
@@ -1992,7 +2016,7 @@ name = "b"
 version = "0.1.0"
 EOF
   wf > "$FIX_WS/b/src/lib.pion" <<'EOF'
-pub fn fix_me() -> String {
+pub fn fix_me() {
   1
 }
 pub fn still_bad() -> Int {
