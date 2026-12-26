@@ -518,6 +518,16 @@ HELLO_TMP=$(mktemp -d)
 python3 -S "$ROOT_DIR/scripts/test-repro.py" "$PIONC2"
 python3 -S "$ROOT_DIR/scripts/test-provenance.py" "$PIONC2"
 sh "$ROOT_DIR/scripts/check-example-size.sh" hello "$HELLO_TMP/hello"
+for _ws_spec in \
+  "hello:benchmarks/pion/hello.pion" \
+  "json_query:benchmarks/v2/pion/json_query.pion" \
+  "bytecode_vm:benchmarks/v2/pion/bytecode_vm.pion" \
+  "hashmap_str:benchmarks/pion/hashmap_str.pion"; do
+  _ws_name="${_ws_spec%%:*}"
+  _ws_src="${_ws_spec#*:}"
+  "$PIONC2" build --release --no-provenance --target wasm32 --no-wasm-opt -o "$HELLO_TMP/${_ws_name}.wasm" "$ROOT_DIR/${_ws_src}"
+  sh "$ROOT_DIR/scripts/check-example-size.sh" "$_ws_name" "$HELLO_TMP/${_ws_name}.wasm"
+done
 rm -rf "$HELLO_TMP"
 
 echo "=== Joining async runtime gates (TSan + ASan + QBE smoke + profiler build) ==="

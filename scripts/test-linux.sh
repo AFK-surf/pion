@@ -1482,6 +1482,20 @@ sh "$ROOT_DIR/scripts/check-example-size.sh" hello "$OUT_DIR/hello"
 sh "$ROOT_DIR/scripts/check-example-size.sh" --self-test hello "$OUT_DIR/hello"
 rm -f "$OUT_DIR/http_event_server" "$OUT_DIR/hello"
 
+# Wasm32 raw wire-byte ratchet (benchmarks/example-size.tsv): deterministic across hosts and wasm-opt versions.
+WASM_SIZE_TMP="$(mktemp -d)"
+for _ws_spec in \
+  "hello:benchmarks/pion/hello.pion" \
+  "json_query:benchmarks/v2/pion/json_query.pion" \
+  "bytecode_vm:benchmarks/v2/pion/bytecode_vm.pion" \
+  "hashmap_str:benchmarks/pion/hashmap_str.pion"; do
+  _ws_name="${_ws_spec%%:*}"
+  _ws_src="${_ws_spec#*:}"
+  "$PIONC" build --release --no-provenance --target wasm32 --no-wasm-opt -o "$WASM_SIZE_TMP/${_ws_name}.wasm" "$ROOT_DIR/${_ws_src}"
+  sh "$ROOT_DIR/scripts/check-example-size.sh" "$_ws_name" "$WASM_SIZE_TMP/${_ws_name}.wasm"
+done
+rm -rf "$WASM_SIZE_TMP"
+
 # Dogfood: multithreaded HTTP+JSON KV service under real 8 x 500 TCP load (0 errors, exact /stats).
 KV_TEST="$("$PIONC" test --json "$ROOT_DIR/examples/http_kv_service")"
 echo "pionc_linux test --json examples/http_kv_service -> $KV_TEST"

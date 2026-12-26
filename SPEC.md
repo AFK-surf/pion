@@ -4542,11 +4542,12 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
   reads past `+0` check `has_pay_mask` and RC operations check `rc_mask` (with `w0 == 2` releasing `w1` even when `rc_mask == 0`);
   escaping call sites and function-value wrappers forward `w0 == 2` directly and box unboxed states via `$__pion_wide_box_enum_*` (canonical package-qualified `weak function` in native multi-package and per-unit builds referencing `weak` qualified `$pion_enum_{u,b}_*_hdr` headers, unit-local otherwise;
   preserving unit and `TBool` static singletons using a stack result slot so 32+ `TBool` variants avoid QBE's 63-arg `phi` limit;
-  inlined when native `prof_sites` is enabled (for example `--profile=rc`, `--profile=all`, or `--profile=alloc,rc`; profile modes without RC site hooks and Wasm32 keep the helper),
+  inlined when native `prof_sites` is enabled (for example `--profile=rc`, `--profile=all`, or `--profile=alloc,rc`; profile modes without RC site hooks keep the helper),
   and recognized by `closure_analysis.pion` for canonical weak names, `demangle.pion`, and `profile.pion`);
   RC payload extraction goes through `$__pion_wide_enum_rc_ptr(buf, mode, rcm)` (`weak function` in native multi-package and per-unit builds, unit-local otherwise;
-  inlined when native `prof_sites` is enabled (for example `--profile=rc`, `--profile=all`, or `--profile=alloc,rc`; profile modes without RC site hooks and Wasm32 keep the helper),
+  inlined when native `prof_sites` is enabled (for example `--profile=rc`, `--profile=all`, or `--profile=alloc,rc`; profile modes without RC site hooks keep the helper),
   recognized by `closure_analysis.pion`, `demangle.pion`, and `profile.pion`);
+  on Wasm32 (`target_wasm`), wide enum `sret` is disabled so `Result[Enum1, E]` and `Option[Enum1]` use the standard 2-word `Result` / niche `Option` return convention without wide-enum helpers;
   and function-value wrappers are emitted before the unit header so wrapper-only enum singletons are always defined, with 0 B C runtime delta);
   `pionc-v0.48` (extends the 3-slot `%__sret` convention of `pionc-v0.40` to `StrView`, `BytesView`, and `ImmBytesView` returns, matching their 24-byte `[owner (RC), ptr, len]` layout (`tag = 4`, drop mask `1` on Native, slot-0 drop helper on Wasm32);
   non-escaping callers pass a scope-pooled immortal stack slot (`flags = 3`, registering only slot 0 `owner` in the scope) and non-escaping local views inside `sret` view-returning callees stack-allocate before copying 3 words into `%__sret` with `pion_rc_inc(owner)`, while escaping call sites and function-value wrappers continue to box a 24-byte heap view object, with 0 B C runtime delta);

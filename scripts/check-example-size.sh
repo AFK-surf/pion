@@ -84,8 +84,25 @@ host_cc_version() {
   printf '%s\n' "${_v:-unknown}"
 }
 
-# text+rodata of a binary; exits 2 with a clear message when it cannot be read.
+# text+rodata of a native binary (or total wire bytes of a `*.wasm` module,
+# gated under target `wasm32`); exits 2 with a clear message when it cannot be read.
+wasm_bytes() {
+  if [ ! -f "$1" ]; then
+    echo "ERROR: example-size: binary not found: $1" >&2
+    exit 2
+  fi
+  _magic="$(od -An -tx1 -N4 "$1" 2>/dev/null | tr -d ' \t\r\n')"
+  if [ "$_magic" != "0061736d" ]; then
+    echo "ERROR: example-size: not a Wasm module (bad magic '${_magic}'): $1" >&2
+    exit 2
+  fi
+  wc -c < "$1" | tr -d ' '
+}
+
 text_rodata() {
+  case "$1" in
+    *.wasm) wasm_bytes "$1"; return ;;
+  esac
   if [ ! -f "$1" ]; then
     echo "ERROR: example-size: binary not found: $1" >&2
     exit 2
@@ -120,6 +137,15 @@ text_rodata() {
 
 # Over the ceiling (stderr): <example> <target> <got> <limit> <cc here> <cc of the row> [binary].
 report_over() {
+  if [ "$2" = wasm32 ]; then
+    echo "FAIL: example-size: $1 ($2) wire bytes $3 B > ceiling $4 B (+$(($3 - $4)) B over)" >&2
+    echo "  Find what grew against a build of the base commit:" >&2
+    echo "    pionc diag wasm-size <new.wasm> --diff <base.wasm> --json" >&2
+    echo "  Shrink it, or raise the ceiling in benchmarks/example-size.tsv with a per-item byte account in the pull request description." >&2
+    echo "  Toolchain here: $5" >&2
+    echo "  Ceiling measured with: ${6:-(not recorded)}" >&2
+    return
+  fi
   echo "FAIL: example-size: $1 ($2) text+rodata $3 B > ceiling $4 B (+$(($3 - $4)) B over)" >&2
   echo "  Find what grew against a build of the base commit:" >&2
   echo "    pionc diag native-size <new-binary> --diff <base-binary> [--top 40]" >&2
@@ -307,7 +333,38 @@ EOF_NOTES
     echo "FAIL: check-example-size self-test: failed on a shell arithmetic error" >&2
     exit 1
   fi
-  echo "[PASS] check-example-size self-test (${ex}: ceiling ${got} - 1 B fails, ${got} B passes; missing binary and duplicated row fail clearly; far under: ${_ratchet} hints to lower, libpionrt does not; over: libpionrt never asks to raise; Windows hello hints from max observed + 5%)"
+  # Wasm32 raw wire-byte gating: magic check, ceiling - 1 fails with diag wasm-size, equal passes, far under hints.
+  printf '\000asm\001\000\000\000' > "$tmp/tiny.wasm"
+  printf 'json_query\twasm32\t7\n' > "$tmp/w_under.tsv"
+  if PION_EXAMPLE_SIZE_TSV="$tmp/w_under.tsv" sh "$0" json_query "$tmp/tiny.wasm" > "$tmp/w_under.out" 2>&1; then
+    cat "$tmp/w_under.out"
+    echo "FAIL: check-example-size self-test: wasm32 ceiling 7 B did not fail for 8 B module" >&2
+    exit 1
+  fi
+  grep -q "(+1 B over)" "$tmp/w_under.out" && grep -q "pionc diag wasm-size" "$tmp/w_under.out" || {
+    cat "$tmp/w_under.out"
+    echo "FAIL: check-example-size self-test: wasm32 over-ceiling report missing delta or diag hint" >&2
+    exit 1
+  }
+  printf 'json_query\twasm32\t8\n' > "$tmp/w_eq.tsv"
+  if ! PION_EXAMPLE_SIZE_TSV="$tmp/w_eq.tsv" sh "$0" json_query "$tmp/tiny.wasm" > "$tmp/w_eq.out" 2>&1; then
+    cat "$tmp/w_eq.out"
+    echo "FAIL: check-example-size self-test: wasm32 ceiling 8 B failed for 8 B module" >&2
+    exit 1
+  fi
+  printf 'json_query\twasm32\t100\n' > "$tmp/w_far.tsv"
+  if ! PION_EXAMPLE_SIZE_TSV="$tmp/w_far.tsv" sh "$0" json_query "$tmp/tiny.wasm" > "$tmp/w_far.out" 2>&1 || ! grep -q "lower it in benchmarks/example-size.tsv" "$tmp/w_far.out"; then
+    cat "$tmp/w_far.out"
+    echo "FAIL: check-example-size self-test: wasm32 far-under did not pass with lower hint" >&2
+    exit 1
+  fi
+  echo 'not-wasm' > "$tmp/bad.wasm"
+  if PION_EXAMPLE_SIZE_TSV="$tmp/w_eq.tsv" sh "$0" json_query "$tmp/bad.wasm" > "$tmp/w_bad.out" 2>&1 || ! grep -q "not a Wasm module" "$tmp/w_bad.out"; then
+    cat "$tmp/w_bad.out"
+    echo "FAIL: check-example-size self-test: bad wasm magic did not fail clearly" >&2
+    exit 1
+  fi
+  echo "[PASS] check-example-size self-test (${ex}: ceiling ${got} - 1 B fails, ${got} B passes; missing binary and duplicated row fail clearly; far under: ${_ratchet} hints to lower, libpionrt does not; over: libpionrt never asks to raise; Windows hello hints from max observed + 5%; wasm32 wire-byte gate ok)"
   exit 0
 fi
 
@@ -326,16 +383,26 @@ text_rodata_all() {
   printf '%s\n' "$_sum"
 }
 tsv="${PION_EXAMPLE_SIZE_TSV:-$ROOT_DIR/benchmarks/example-size.tsv}"
-tgt="$(host_target)"
+case "$bin" in
+  *.wasm)
+    tgt=wasm32
+    metric="wire bytes"
+    cc_now="pionc --target wasm32 --no-wasm-opt --no-provenance"
+    ;;
+  *)
+    tgt="$(host_target)"
+    metric="text+rodata"
+    cc_now="$(host_cc_version)"
+    ;;
+esac
 if [ ! -f "$tsv" ]; then
   echo "ERROR: example-size: ceiling table not found: $tsv" >&2
   exit 2
 fi
-cc_now="$(host_cc_version)"
 rows="$(awk -F '\t' -v e="$ex" -v t="$tgt" '$1 == e && $2 == t' "$tsv" | wc -l | tr -d ' ')"
 if [ "$rows" -eq 0 ]; then
   got="$(text_rodata_all "$@")" || exit 2
-  echo "[SUMMARY] example-size: ${ex} (${tgt}) text+rodata ${got} B, no ceiling for this target in $(basename "$tsv"): not gated (cc: ${cc_now})"
+  echo "[SUMMARY] example-size: ${ex} (${tgt}) ${metric} ${got} B, no ceiling for this target in $(basename "$tsv"): not gated (cc: ${cc_now})"
   exit 0
 fi
 if [ "$rows" -gt 1 ]; then
@@ -357,5 +424,5 @@ if [ "$got" -gt "$limit" ]; then
 fi
 under=$((limit - got))
 # `[SUMMARY] ` lines also surface from the parallel E2E pool (run-e2e-parallel.sh).
-echo "[SUMMARY] example-size: ${ex} (${tgt}) text+rodata ${got} B <= ceiling ${limit} B (${under} B under; cc: ${cc_now})"
+echo "[SUMMARY] example-size: ${ex} (${tgt}) ${metric} ${got} B <= ceiling ${limit} B (${under} B under; cc: ${cc_now})"
 note_under "$ex" "$tgt" "$got" "$limit"
