@@ -46,7 +46,10 @@ for f in \
   assets/inter.woff2 \
   assets/jetbrains-mono.woff2 \
   assets/pion-favicon.svg \
-  assets/invar-favicon.svg
+  assets/invar-favicon.svg \
+  assets/pion-icon.png \
+  assets/invar-icon.png \
+  favicon.ico
 do
   if [ ! -f "$TMPD/dist/$f" ]; then
     echo "FAIL: missing site output $f" >&2
