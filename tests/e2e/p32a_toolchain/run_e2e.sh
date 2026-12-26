@@ -186,13 +186,10 @@ fn compute(x : Int) {
   x * 2 + 1
 }
 
-fn may_ok(v : Int) -> Result[Int, String] {
-  Ok(v)
-}
-
 pub fn main(world : World) -> Int {
-  may_ok(10)
-  io_println(world, "fixed=" + compute(20).to_string())
+  let x = 10
+  x = 20
+  io_println(world, "fixed=" + compute(x).to_string())
   0
 }
 EOF

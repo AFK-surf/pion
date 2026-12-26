@@ -6107,6 +6107,30 @@ fn drv_str_arr_contains(arr : Array[String], needle : String) -> Bool {
 }
 
 ///|
+/// The folders of sources every project on the machine reads: the git
+/// checkouts of the shared cache and the standard library beside `pionc`. One
+/// that a target itself lies in is left out.
+fn drv_shared_source_roots(world : World, targets : Array[String]) -> Array[String] {
+  let roots : Array[String] = []
+  for raw in [drv_git_cache_root_raw(world), drv_find_std_root(world)] {
+    if raw.length() > 0 {
+      let root = drv_canon_path_with_ancestor(world, raw)
+      let mut own = false
+      for t in targets {
+        own = own || drv_path_lies_in(drv_canon_path_with_ancestor(world, t), root)
+      }
+      if !own { roots.push(root) }
+    }
+  }
+  roots
+}
+
+///|
+fn drv_path_lies_in(path : String, dir : String) -> Bool {
+  path == dir || path.starts_with(dir + "/") || path.starts_with(dir + "\\")
+}
+
+///|
 fn drv_run_check_fix_cmd(
   world : World,
   targets : Array[String],
@@ -6121,6 +6145,15 @@ fn drv_run_check_fix_cmd(
   all_workspace~ : Bool = false,
 ) -> Int {
   let modified_files : Array[String] = []
+  let shared_roots = drv_shared_source_roots(world, targets)
+  let is_shared = fn(path : String) -> Bool {
+    let p = drv_canon_path_with_ancestor(world, path)
+    let mut found = false
+    for root in shared_roots {
+      found = found || drv_path_lies_in(p, root)
+    }
+    found
+  }
   let mut total_applied = 0
   let mut round = 0
   while round < 3 {
@@ -6154,7 +6187,9 @@ fn drv_run_check_fix_cmd(
         let e = es[ei]
         // Only `"machine"` edits apply unseen; a `"maybe"` one (a guess, a
         // placeholder, or one needing more edits) stays in the output.
-        if e.file.length() > 0 && e.applicability == "machine" {
+        // A dependency's checkout stays as its commit has it: written to, it
+        // would differ from what `pion.lock` names, here only, for every project.
+        if e.file.length() > 0 && e.applicability == "machine" && !is_shared(e.file) {
           raw_edits.push(e)
           if !drv_str_arr_contains(files, e.file) {
             files.push(e.file)

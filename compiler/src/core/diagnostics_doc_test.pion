@@ -448,12 +448,30 @@ test "p1: edits.applicability distinguishes machine vs maybe in JSON" {
   assert_eq(diags_mut[0].edits[0].applicability, "machine")
   assert_true(str_contains(json_mut, "\"applicability\":\"machine\""), json_mut)
 
-  // Machine-applicable: E_UNHANDLED_RESULT -> let _ =
-  let (_, json_res, diags_res) = check_one(
-    "fn p() -> Result[Int, String] { Ok(1) }\npub fn f() -> Int {\n  p()\n  0\n}\n",
+  // Maybe-applicable, what only the author can settle: whether an error may be
+  // dropped, which of two types a function promises, which field was meant.
+  let result_fn = "fn p() -> Result[Int, String] { Ok(1) }\n"
+  let point = "struct P { left : Int, right : Int }\n"
+  for src in [
+    result_fn + "pub fn f() -> Int {\n  p()\n  0\n}\n",
+    "pub fn width() -> Double { 8 }\n",
+    point + "pub fn f(p : P) -> Int { p.rigth }\n",
+    point + "pub fn f() -> P { P::{ left: 1, rigth: 2 } }\n",
+  ] {
+    let (_, json, diags) = check_one(src)
+    assert_true(diags.length() >= 1 && diags[0].edits.length() == 1, src + json)
+    assert_eq(diags[0].edits[0].applicability, "maybe")
+  }
+
+  // An arm without braces takes no `let`: no edit, and the fix-it says the braces.
+  let (_, json_arm, diags_arm) = check_one(
+    result_fn + "pub fn f(n : Int) -> Unit {\n  match n {\n    0 => ()\n    _ => p()\n  }\n}\n",
   )
-  assert_true(diags_res.length() == 1 && diags_res[0].edits.length() == 1, json_res)
-  assert_eq(diags_res[0].edits[0].applicability, "machine")
+  assert_true(diags_arm.length() == 1 && diags_arm[0].code == "E_UNHANDLED_RESULT", json_arm)
+  assert_true(diags_arm[0].edits.length() == 0 && str_contains(diags_arm[0].fixit, "`{ let _ = ... }`"), json_arm)
+  let braced = result_fn + "pub fn f(n : Int) -> Unit {\n  match n {\n    0 => ()\n    _ => { let _ = p() }\n  }\n}\n"
+  let (ok_braced, json_braced, _) = check_one(braced)
+  assert_true(ok_braced, json_braced)
 
   // Maybe-applicable: E_NON_EXHAUSTIVE -> panic("unhandled ...")
   let (_, json_exh, diags_exh) = check_one(
