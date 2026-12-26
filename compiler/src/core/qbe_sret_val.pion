@@ -716,8 +716,10 @@ fn qbe_finish_sret_agg_rc_fields(
   sret_target : String,
   ftys : Array[Ty],
   is_stack : Bool,
+  dest : String,
 ) -> Unit {
   let g = pe.g
+  let tag = if dest.length() > 0 { "__sres:" + dest } else { "__sres" }
   let mut ti = 0
   while ti < ftys.length() {
     if pir_needs_rc(g, ftys[ti]) {
@@ -725,7 +727,7 @@ fn qbe_finish_sret_agg_rc_fields(
       let v = qbe_tmp(g)
       qbe_emit3(g, v, " =l loadl ", fp)
       if is_stack {
-        pe.rc_scopes[pe.rc_scopes.length() - 1].push(PirRcVar::{ name: "__sres", ty: ftys[ti], is_slot: false, reg_or_slot: v })
+        pe.rc_scopes[pe.rc_scopes.length() - 1].push(PirRcVar::{ name: tag, ty: ftys[ti], is_slot: false, reg_or_slot: v })
       } else {
         qbe_rc_dec(g, v, ftys[ti])
       }
@@ -746,7 +748,7 @@ fn qbe_finish_sret_val_struct_call(
   let g = pe.g
   if sret_val_stack || dest.length() == 0 {
     match qbe_sret_val_struct_info(g, ret_ty) {
-      Some(si) => qbe_finish_sret_agg_rc_fields(pe, sret_target, si.field_tys, sret_val_stack)
+      Some(si) => qbe_finish_sret_agg_rc_fields(pe, sret_target, si.field_tys, sret_val_stack, dest)
       None => ()
     }
   }
@@ -1278,7 +1280,7 @@ fn qbe_finish_sret_wide_call(pe : PirEmit, dest : String, buf : String, ret_ty :
   if !stack && dest.length() > 0 {
     return match subst_ty(ret_ty, g.cur_type_subst) {
       TResult(ok_ty, err_ty) if pe.noescape_local_aggs.contains(dest) && pe.rc_scopes.length() > 0 =>
-        qval(qbe_narrow_sret_wide(pe, buf, ok_ty, err_ty), ret_ty)
+        qval(qbe_narrow_sret_wide(pe, dest, buf, ok_ty, err_ty), ret_ty)
       _ => qval(qbe_box_sret_result(g, buf, ret_ty), ret_ty)
     }
   }
@@ -1303,7 +1305,7 @@ fn qbe_finish_sret_wide_call(pe : PirEmit, dest : String, buf : String, ret_ty :
   match rc_opt {
     Some(pr) =>
       if stack {
-        pe.rc_scopes[pe.rc_scopes.length() - 1].push(PirRcVar::{ name: "__sres", ty: TString, is_slot: false, reg_or_slot: pr })
+        pe.rc_scopes[pe.rc_scopes.length() - 1].push(PirRcVar::{ name: if dest.length() > 0 { "__sres:" + dest } else { "__sres" }, ty: TString, is_slot: false, reg_or_slot: pr })
       } else {
         qbe_rc_dec_nullable(g, pr, TString)
       }
@@ -1314,7 +1316,7 @@ fn qbe_finish_sret_wide_call(pe : PirEmit, dest : String, buf : String, ret_ty :
 
 ///| A narrowed wide `Result`: the scope-pooled immortal stack `Result` (`[tag, payload]`) of a
 ///| non-escaping local whose `Ok` payload is freshly boxed (released by tag at scope exit).
-fn qbe_narrow_sret_wide(pe : PirEmit, buf : String, ok_ty : Ty, err_ty : Ty) -> String {
+fn qbe_narrow_sret_wide(pe : PirEmit, dest : String, buf : String, ok_ty : Ty, err_ty : Ty) -> String {
   let g = pe.g
   let pool = g.sret_res_pool
   let pool_key = (5 << 8) | 3
@@ -1370,7 +1372,7 @@ fn qbe_narrow_sret_wide(pe : PirEmit, buf : String, ok_ty : Ty, err_ty : Ty) -> 
   qbe_emit_term2(g, "jmp ", l_end)
   qbe_emit_lbl(g, l_end)
   match pir_sret_result_rc_payload(g, obj, ok_ty, err_ty) {
-    Some((pr, pt)) => pe.rc_scopes[depth].push(PirRcVar::{ name: "__sres", ty: pt, is_slot: false, reg_or_slot: pr })
+    Some((pr, pt)) => pe.rc_scopes[depth].push(PirRcVar::{ name: if dest.length() > 0 { "__sres:" + dest } else { "__sres" }, ty: pt, is_slot: false, reg_or_slot: pr })
     None => ()
   }
   obj
@@ -2437,4 +2439,70 @@ fn qbe_mutex_pre_unlock_plan(
     }
     _ => None
   }
+}
+
+///|
+fn qbe_rc_var_matches_scrut(pe : PirEmit, rv : PirRcVar, sv : String, sres_name : String) -> Bool {
+  if rv.name == sres_name { return true }
+  if rv.name != sv { return false }
+  if rv.is_slot { pe.slots.get(sv).unwrap_or("") == rv.reg_or_slot } else { pe.ssa_vals.get(sv).unwrap_or("") == rv.reg_or_slot }
+}
+
+///|
+/// Drops a dead scrutinee (`sv` or `"__sres:" + sv`) in the innermost RC scope right after
+/// `LSMatch(LVar(sv, _), sty, _, dest, mty)` falls through; `sret_res_pool` recycles at scope exit.
+fn qbe_drop_dead_match_scrutinee(
+  pe : PirEmit, s : LStmt, stmts : Array[LStmt], next_i : Int, tail : Option[LExpr], mc : Array[Map[String, Int]],
+) -> Unit {
+  if pe.g.block_term { return }
+  let d = pe.rc_scopes.length() - 1
+  if d < 0 || pe.rc_scopes[d].length() == 0 { return }
+  let (sv, sty, dest, mty) = match s {
+    LSMatch(LVar(sv, _), sty, _, dest, mty) if sv.length() > 0 && sv != dest => (sv, sty, dest, mty)
+    _ => return
+  }
+  if pe.mut_vars.contains(sv) || pe.mut_param_set.contains(sv) || pe.g.boxed_mut_vars.contains(sv) ||
+    pir_is_pinned_owner(pe, sv) || pe.ephemeral_borrows.contains(sv) || pe.str_spans.contains(sv) {
+    return
+  }
+  let g = pe.g
+  // Kept wide sret buffers hand out borrowed in-place enum/tuple pointers via `qbe_sret_sum_payload`.
+  let sv_reg = pe.ssa_vals.get(sv).unwrap_or("")
+  if sv_reg.length() > 0 && qbe_sret_wide_reg(g, sv_reg) && dest.length() > 0 {
+    let dr = pe.ssa_vals.get(dest).unwrap_or("")
+    let dmty = subst_ty(mty, g.cur_type_subst)
+    if (dr.length() > 0 && g.immortal_regs.contains(dr)) || dmty is TEnum(_, _) || dmty is TTuple(_) {
+      return
+    }
+  }
+  let sres_name = "__sres:" + sv
+  let sc = pe.rc_scopes[d]
+  let mut any = false
+  for rv in sc { if qbe_rc_var_matches_scrut(pe, rv, sv, sres_name) { any = true; break } }
+  if !any || pir_block_last_mention_cached(stmts, next_i, tail, sv, mc) >= 0 { return }
+  if pe.borrow_anchors.length() > 0 {
+    for k in pe.borrow_anchors.keys() {
+      if pe.borrow_anchors.get(k).unwrap_or("") == sv { return }
+    }
+  }
+  let check_strong = lg_uses_handles(pe.lg)
+  if check_strong && lg_ty_holds_strong(pe.lg, l_gq_ty(g.tc.pkg_name, subst_ty(sty, g.cur_type_subst))) { return }
+  let drops : Array[PirRcVar] = []
+  let keep_rev : Array[PirRcVar] = []
+  let mut j = sc.length() - 1
+  while j >= 0 {
+    let rv = sc[j]
+    if qbe_rc_var_matches_scrut(pe, rv, sv, sres_name) {
+      if check_strong && lg_ty_holds_strong(pe.lg, l_gq_ty(g.tc.pkg_name, subst_ty(rv.ty, g.cur_type_subst))) { return }
+      drops.push(rv)
+    } else {
+      keep_rev.push(rv)
+    }
+    j = j - 1
+  }
+  for rv in drops { pir_emit_rc_drop_var(pe, rv, true) }
+  let keep : Array[PirRcVar] = []
+  let mut m = keep_rev.length() - 1
+  while m >= 0 { keep.push(keep_rev[m]); m = m - 1 }
+  pe.rc_scopes[d] = keep
 }

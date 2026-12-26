@@ -15875,3 +15875,395 @@ test "pir_inline_cand rejects ret_copy callees while keeping noescape and leaf i
     assert_true(pir_get_inline_cand_in(ctx, "fn:rcdep::read_wide", [], Map([])) is Some(_), "xpkg read_wide keeps inlining")
   }
 }
+
+///|
+test "match_dead_scrutinee: early drop before take_imm across Result/sret/wide/tuple and guards" {
+  let src =
+    #|enum WideErr {
+    #|  Small(Int)
+    #|  Big(Int64, Int64)
+    #|}
+    #|enum WideOk {
+    #|  Empty
+    #|  Buf(Bytes)
+    #|  Pair(Int64, Int64)
+    #|}
+    #|enum Payload {
+    #|  Empty
+    #|  Buf(Bytes)
+    #|  Code(Int)
+    #|}
+    #|enum State {
+    #|  Idle
+    #|  Loaded(Bytes)
+    #|  Failed(Int)
+    #|}
+    #|struct Keep {
+    #|  mut t : (Bytes, Int)
+    #|}
+    #|fn make_buf(n : Int) -> Bytes {
+    #|  let b = Bytes::new(n)
+    #|  b[0] = b'\x42'
+    #|  b
+    #|}
+    #|fn mk_res_str(n : Int) -> Result[Bytes, String] {
+    #|  if n < 0 { return Err("neg") }
+    #|  let b = make_buf(n)
+    #|  let mut s = 0
+    #|  let mut i = 0
+    #|  while i < 2 { s = s + b[i].to_int(); i = i + 1 }
+    #|  if s < 0 { return Err("bad") }
+    #|  Ok(b)
+    #|}
+    #|fn mk_res_int(n : Int) -> Result[Bytes, Int] {
+    #|  if n < 0 { return Err(-1) }
+    #|  let b = make_buf(n)
+    #|  let mut s = 0
+    #|  let mut i = 0
+    #|  while i < 2 { s = s + b[i].to_int(); i = i + 1 }
+    #|  if s < 0 { return Err(-2) }
+    #|  Ok(b)
+    #|}
+    #|fn mk_res_wide(n : Int) -> Result[Bytes, WideErr] {
+    #|  if n < 0 { return Err(WideErr::Small(-1)) }
+    #|  let b = make_buf(n)
+    #|  let mut s = 0
+    #|  let mut i = 0
+    #|  while i < 2 { s = s + b[i].to_int(); i = i + 1 }
+    #|  if s < 0 { return Err(WideErr::Big(1L, 2L)) }
+    #|  Ok(b)
+    #|}
+    #|fn mk_res_wide_ok(n : Int) -> Result[WideOk, String] {
+    #|  if n < 0 { return Err("neg") }
+    #|  let b = make_buf(n)
+    #|  let mut s = 0
+    #|  let mut i = 0
+    #|  while i < 2 { s = s + b[i].to_int(); i = i + 1 }
+    #|  if s < 0 { return Err("bad") }
+    #|  Ok(WideOk::Buf(b))
+    #|}
+    #|fn mk_tup(n : Int) -> (Bytes, Int) {
+    #|  let b = make_buf(n)
+    #|  let mut s = 0
+    #|  let mut i = 0
+    #|  while i < 2 { s = s + b[i].to_int(); i = i + 1 }
+    #|  (b, s)
+    #|}
+    #|fn make_payload(n : Int) -> Result[Payload, Int] {
+    #|  if n < 0 { return Err(-1) }
+    #|  let b = make_buf(n)
+    #|  let mut s = 0
+    #|  let mut i = 0
+    #|  while i < 2 { s = s + b[i].to_int(); i = i + 1 }
+    #|  if s < 0 { return Err(-2) }
+    #|  Ok(Payload::Buf(b))
+    #|}
+    #|fn make_opt_payload(n : Int) -> Option[Payload] {
+    #|  if n < 0 { return None }
+    #|  let b = make_buf(n)
+    #|  let mut s = 0
+    #|  let mut i = 0
+    #|  while i < 2 { s = s + b[i].to_int(); i = i + 1 }
+    #|  if s < 0 { return None }
+    #|  Some(Payload::Buf(b))
+    #|}
+    #|fn make_state(n : Int) -> State {
+    #|  if n < 0 { return State::Idle }
+    #|  State::Loaded(make_buf(n))
+    #|}
+    #|fn state_byte(s : State) -> Int {
+    #|  match s { State::Loaded(b) => b[0].to_int(); State::Idle => 0; State::Failed(_) => 0 }
+    #|}
+    #|fn mk_strong_res() -> Result[Strong[Int], Int] { Ok(Strong::new(42)) }
+    #|pub fn pos_boxed_match(n : Int, f : (Int) -> Result[Bytes, String]) -> Result[Int, String] {
+    #|  let data = match f(n) { Ok(b) => b; Err(e) => return Err(e) }
+    #|  let imm = data.take_imm()
+    #|  Ok(imm.length())
+    #|}
+    #|pub fn pos_try_str(n : Int) -> Result[Int, String] {
+    #|  let data = mk_res_str(n)?
+    #|  let imm = data.take_imm()
+    #|  Ok(imm.length())
+    #|}
+    #|pub fn pos_sret_int(n : Int) -> Result[Int, Int] {
+    #|  let data = match mk_res_int(n) { Ok(b) => b; Err(e) => return Err(e) }
+    #|  let imm = data.take_imm()
+    #|  Ok(imm.length())
+    #|}
+    #|pub fn pos_sret_wide(n : Int) -> Result[Int, WideErr] {
+    #|  let data = match mk_res_wide(n) { Ok(b) => b; Err(e) => return Err(e) }
+    #|  let imm = data.take_imm()
+    #|  Ok(imm.length())
+    #|}
+    #|pub fn pos_sret_wide_ok(n : Int) -> Result[Int, String] {
+    #|  let data = match mk_res_wide_ok(n) { Ok(WideOk::Buf(b)) => b; Ok(_) => Bytes::new(0); Err(e) => return Err(e) }
+    #|  let imm = data.take_imm()
+    #|  Ok(imm.length())
+    #|}
+    #|pub fn pos_named_try(n : Int) -> Result[Int, String] {
+    #|  let r = mk_res_str(n)
+    #|  let d = r?
+    #|  let imm = d.take_imm()
+    #|  Ok(imm.length())
+    #|}
+    #|pub fn pos_tuple_match(n : Int) -> Int {
+    #|  let d = match mk_tup(n) { (b, _) => b }
+    #|  let imm = d.take_imm()
+    #|  imm.length()
+    #|}
+    #|pub fn pos_pattern3(n : Int) -> Result[Int, Int] {
+    #|  let (d, k) = match mk_res_int(n) { Ok(b) => (b, 1); Err(e) => return Err(e) }
+    #|  let imm = d.take_imm()
+    #|  Ok(imm.length() + k)
+    #|}
+    #|pub fn neg_live_after(n : Int) -> Int {
+    #|  let r = mk_res_str(n)
+    #|  let d = match r { Ok(b) => b; Err(_) => Bytes::new(0) }
+    #|  let imm = d.take_imm()
+    #|  let extra = match r { Ok(b) => b.length(); Err(_) => 0 }
+    #|  imm.length() + extra
+    #|}
+    #|pub fn neg_loop_outer(n : Int) -> Int {
+    #|  let r = mk_res_int(n)
+    #|  let mut acc = 0
+    #|  let mut k = 0
+    #|  while k < 3 {
+    #|    let d = match r { Ok(b) => b; Err(_) => Bytes::new(0) }
+    #|    acc = acc + d.length()
+    #|    k = k + 1
+    #|  }
+    #|  acc
+    #|}
+    #|pub fn neg_anchor_alias(n : Int) -> Int {
+    #|  let r = mk_res_str(n)
+    #|  let a = r
+    #|  let d = match r { Ok(b) => b; Err(_) => Bytes::new(0) }
+    #|  let imm = d.take_imm()
+    #|  let extra = match a { Ok(b) => b.length(); Err(_) => 0 }
+    #|  imm.length() + extra
+    #|}
+    #|pub fn pos_wide_enum_buf(n : Int) -> Result[Int, Int] {
+    #|  let data = match make_payload(n) { Ok(Payload::Buf(b)) => b; Ok(_) => Bytes::new(0); Err(e) => return Err(e) }
+    #|  let imm = data.take_imm()
+    #|  Ok(imm.length())
+    #|}
+    #|pub fn neg_wide_enum_try(n : Int) -> Result[Int, Int] {
+    #|  let item = make_payload(n)?
+    #|  Ok(match item { Payload::Buf(b) => b.length(); _ => 0 })
+    #|}
+    #|pub fn neg_wide_opt_payload(n : Int) -> Option[Int] {
+    #|  let item = make_opt_payload(n)?
+    #|  Some(match item { Payload::Buf(b) => b.length(); _ => 0 })
+    #|}
+    #|pub fn neg_wa_match_match(n : Int) -> Result[Int, Int] {
+    #|  let r = make_payload(n)
+    #|  let item = match r { Ok(p) => p; Err(e) => return Err(e) }
+    #|  let ok = match r { Ok(_) => 1; Err(_) => 0 }
+    #|  let other = make_buf(n)
+    #|  let got = match item { Payload::Buf(b) => b[0].to_int(); Payload::Code(c) => c; Payload::Empty => 0 }
+    #|  Ok(ok * 1000 + got + other[0].to_int())
+    #|}
+    #|pub fn neg_wa_try_match(n : Int) -> Result[Int, Int] {
+    #|  let r = make_payload(n)
+    #|  let item = r?
+    #|  let ok = match r { Ok(_) => 1; Err(_) => 0 }
+    #|  let other = make_buf(n)
+    #|  let got = match item { Payload::Buf(b) => b[0].to_int(); Payload::Code(c) => c; Payload::Empty => 0 }
+    #|  Ok(ok * 1000 + got + other[0].to_int())
+    #|}
+    #|pub fn neg_wa_opt(n : Int) -> Option[Int] {
+    #|  let r = make_opt_payload(n)
+    #|  let item = r?
+    #|  let ok = match r { Some(_) => 1; None => 0 }
+    #|  let other = make_buf(n)
+    #|  let got = match item { Payload::Buf(b) => b[0].to_int(); Payload::Code(c) => c; Payload::Empty => 0 }
+    #|  Some(ok * 1000 + got + other[0].to_int())
+    #|}
+    #|pub fn neg_wa_stmt(n : Int, log : StringBuilder) -> Result[Int, Int] {
+    #|  let r = make_payload(n)
+    #|  let item = r?
+    #|  match r { Ok(_) => log.write_string("k"); Err(_) => log.write_string("e") }
+    #|  let other = make_buf(n)
+    #|  let got = match item { Payload::Buf(b) => b[0].to_int(); Payload::Code(c) => c; Payload::Empty => 0 }
+    #|  Ok(1000 + got + other[0].to_int())
+    #|}
+    #|pub fn neg_wa_is(n : Int) -> Result[Int, Int] {
+    #|  let r = make_payload(n)
+    #|  let item = r?
+    #|  let ok = if r is Ok(_) { 1 } else { 0 }
+    #|  let other = make_buf(n)
+    #|  let got = match item { Payload::Buf(b) => b[0].to_int(); Payload::Code(c) => c; Payload::Empty => 0 }
+    #|  Ok(ok * 1000 + got + other[0].to_int())
+    #|}
+    #|pub fn neg_oa_g_tuple_part(n : Int) -> Int {
+    #|  let r = make_payload(n)
+    #|  let hdr = match r { Ok(Payload::Buf(b)) => (make_buf(b.length()), b.length()); Ok(_) => (make_buf(8), 0); Err(e) => (make_buf(8), e) }
+    #|  let body = hdr.0
+    #|  let ok = match hdr { (_, k) => if k == n { 1 } else { 0 } }
+    #|  let other = make_buf(n)
+    #|  ok * 1000 + body[0].to_int() + other[0].to_int()
+    #|}
+    #|pub fn neg_oa_h_closure(n : Int) -> Int {
+    #|  let r = make_payload(n)
+    #|  let st = match r { Ok(Payload::Buf(b)) => State::Loaded(b); Ok(_) => State::Idle; Err(e) => State::Failed(e) }
+    #|  let read = fn(i : Int) -> Int { match st { State::Loaded(b) => b[i].to_int(); State::Idle => 0; State::Failed(_) => 0 } }
+    #|  let ok = match st { State::Loaded(_) => 1; State::Idle => 0; State::Failed(_) => 0 }
+    #|  let other = make_state(n)
+    #|  ok * 1000 + read(0) + state_byte(other)
+    #|}
+    #|pub fn neg_oa_i_pair(n : Int) -> Int {
+    #|  let r = make_payload(n)
+    #|  let st = match r { Ok(Payload::Buf(b)) => State::Loaded(b); Ok(_) => State::Idle; Err(e) => State::Failed(e) }
+    #|  let saved = (st, n)
+    #|  let ok = match st { State::Loaded(_) => 1; State::Idle => 0; State::Failed(_) => 0 }
+    #|  let other = make_state(n)
+    #|  let got = match saved { (State::Loaded(b), _) => b[0].to_int(); (_, _) => 0 }
+    #|  ok * 1000 + got + state_byte(other)
+    #|}
+    #|pub fn neg_oa_j_move(n : Int) -> Int {
+    #|  let r = make_payload(n)
+    #|  let hdr = match r { Ok(Payload::Buf(b)) => (make_buf(b.length()), b.length()); Ok(_) => (make_buf(8), 0); Err(e) => (make_buf(8), e) }
+    #|  let body = hdr.0
+    #|  let keep = Keep::{ t: hdr }
+    #|  keep.t = (make_buf(8), 3)
+    #|  let ok = if keep.t.1 == 3 { 1 } else { 0 }
+    #|  let other = make_buf(n)
+    #|  ok * 1000 + body[0].to_int() + other[0].to_int()
+    #|}
+    #|pub fn neg_dunder_tuple(n : Int) -> Int {
+    #|  let __r = mk_res_int(n)
+    #|  let saved = (__r, n)
+    #|  let x = match __r { Ok(b) => b.length(); Err(_) => 0 }
+    #|  let y = match saved { (Ok(b), _) => b.length(); _ => 0 }
+    #|  x + y
+    #|}
+    #|pub fn neg_dunder_clo(n : Int) -> Int {
+    #|  let __r = mk_res_int(n)
+    #|  let read = fn() -> Int { match __r { Ok(b) => b.length(); Err(_) => 0 } }
+    #|  let x = match __r { Ok(b) => b.length(); Err(_) => 0 }
+    #|  x + read() + read()
+    #|}
+    #|pub fn neg_strong_u() -> Bool {
+    #|  let __u = mk_strong_res()
+    #|  let w = match __u { Ok(s) => s.downgrade(); Err(_) => Weak::empty() }
+    #|  w.is_alive()
+    #|}
+    #|pub fn neg_strong_t() -> Bool {
+    #|  let __t = mk_strong_res()
+    #|  let w = match __t { Ok(s) => s.downgrade(); Err(_) => Weak::empty() }
+    #|  w.is_alive()
+    #|}
+    #|pub fn neg_strong_same_stmt() -> Bool {
+    #|  (match mk_strong_res() { Ok(s) => s.downgrade(); Err(_) => Weak::empty() }).is_alive()
+    #|}
+    #|pub fn neg_named_strong() -> Bool {
+    #|  let r = mk_strong_res()
+    #|  let w = match r { Ok(s) => s.downgrade(); Err(_) => Weak::empty() }
+    #|  w.is_alive()
+    #|}
+    #|pub fn pos_temp_strong() -> Bool {
+    #|  let w = match mk_strong_res() { Ok(s) => s.downgrade(); Err(_) => Weak::empty() }
+    #|  w.is_alive()
+    #|}
+  let cr = check_source_files_full("mds", ["main.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, false, "amd64_sysv").ssa
+  // Confirm `Payload` actually lowers through the wide enum sret path (`$__pion_wide_enum_rc_ptr` + `@ssp_`).
+  assert_true(ssa.contains("$__pion_wide_enum_rc_ptr("), "expected $__pion_wide_enum_rc_ptr( in SSA")
+  // Positive cases: scrutinee `pion_rc_dec` appears inside `@pir_mend_` before `$pion_bytes_take_imm`.
+  for nm in [
+    "pos_boxed_match", "pos_try_str", "pos_sret_int", "pos_sret_wide",
+    "pos_sret_wide_ok", "pos_wide_enum_buf", "pos_named_try", "pos_tuple_match", "pos_pattern3",
+  ] {
+    let body = j2_extract_fn(ssa, "$pion_fn_" + nm + "(")
+    let join_lbl = if nm == "pos_pattern3" { "\n@pir_endif_" } else { "\n@pir_mend_" }
+    let mend_i = body.index_of(join_lbl)
+    let take_i = body.index_of("$pion_bytes_take_imm(")
+    assert_true(body.length() > 0 && mend_i >= 0 && take_i > mend_i, nm + " missing join/take_imm:\n" + body)
+    let between = body.slice(mend_i, take_i)
+    assert_true(between.contains("call $pion_rc_dec("), nm + " must drop dead scrutinee before take_imm:\n" + body)
+  }
+  assert_true(j2_extract_fn(ssa, "$pion_fn_pos_wide_enum_buf(").contains("@ssp_"), "pos_wide_enum_buf must hit @ssp_ wide enum path")
+  // Negative wide enum cases: `item` borrows the wide buffer via `@ssp_`, so must NOT drop before `match item`.
+  for nm in ["neg_wide_enum_try", "neg_wide_opt_payload"] {
+    let body = j2_extract_fn(ssa, "$pion_fn_" + nm + "(")
+    assert_true(body.contains("@ssp_"), nm + " must hit @ssp_ wide enum path:\n" + body)
+    let first_mend = body.index_of("\n@pir_mend_")
+    let after_first = if first_mend >= 0 { body.slice(first_mend + 1, body.length()) } else { "" }
+    let second_mend = after_first.index_of("\n@pir_mend_")
+    assert_true(first_mend >= 0 && second_mend >= 0, nm + " missing two @pir_mend_ joins:\n" + body)
+    let between = after_first.slice(0, second_mend)
+    assert_true(!between.contains("call $pion_rc_dec("), nm + " must NOT drop wide buffer while borrowed item is live:\n" + body)
+  }
+  // Negative wide enum alias cases: matching/testing `r` a second time after `item = r?` / `match r`
+  // must keep `r` pinned via `borrow_anchors` + `pinned_borrow_anchors` until scope exit.
+  for nm in ["neg_wa_match_match", "neg_wa_try_match", "neg_wa_opt", "neg_wa_stmt", "neg_wa_is"] {
+    let body = j2_extract_fn(ssa, "$pion_fn_" + nm + "(")
+    assert_true(body.contains("@ssp_"), nm + " must hit @ssp_ wide enum path:\n" + body)
+    let first_mend = body.index_of("\n@pir_mend_")
+    let mb_i = body.index_of("$pion_fn_make_buf(")
+    assert_true(first_mend >= 0 && mb_i > first_mend, nm + " missing @pir_mend_ or make_buf:\n" + body)
+    let between = body.slice(first_mend, mb_i)
+    assert_true(!between.contains("call $pion_rc_dec("), nm + " must NOT drop wide buffer while borrowed item is live:\n" + body)
+  }
+  // Negative owned-result cases: a newly built owned tuple/enum from `match r` must NOT be
+  // recorded as borrowing from `r`, so later borrows pin the owned result instead of `r`.
+  for nm in ["neg_oa_g_tuple_part", "neg_oa_h_closure", "neg_oa_i_pair"] {
+    let body = j2_extract_fn(ssa, "$pion_fn_" + nm + "(")
+    assert_true(body.contains("@ssp_"), nm + " must hit @ssp_ wide enum path:\n" + body)
+    let first_mend = body.index_of("\n@pir_mend_")
+    let after_first = if first_mend >= 0 { body.slice(first_mend + 1, body.length()) } else { "" }
+    let second_mend = after_first.index_of("\n@pir_mend_")
+    let next_call = if nm == "neg_oa_g_tuple_part" { "$pion_fn_make_buf(" } else { "$pion_fn_make_state(" }
+    let after_second = if second_mend >= 0 { after_first.slice(second_mend, after_first.length()) } else { "" }
+    let call_i = after_second.index_of(next_call)
+    assert_true(first_mend >= 0 && second_mend >= 0 && call_i > 0, nm + " missing second @pir_mend_ or next alloc:\n" + body)
+    assert_true(!after_second.slice(0, call_i).contains("call $pion_rc_dec("), nm + " must NOT drop owned hdr/st while borrowed:\n" + body)
+  }
+  let f_oaj = j2_extract_fn(ssa, "$pion_fn_neg_oa_j_move(")
+  assert_true(f_oaj.contains("@ssp_"), "neg_oa_j_move must hit @ssp_ wide enum path:\n" + f_oaj)
+  let oaj_mend = f_oaj.index_of("\n@pir_mend_")
+  let oaj_box = f_oaj.index_of("call $pion_box1(")
+  assert_true(oaj_mend >= 0 && oaj_box > oaj_mend, "neg_oa_j_move missing @pir_mend_ or $pion_box1:\n" + f_oaj)
+  assert_true(f_oaj.slice(oaj_mend, oaj_box).contains("call $pion_rc_inc("), "neg_oa_j_move must rc_inc hdr instead of moving it while body borrows:\n" + f_oaj)
+  // Negative: `__r` pinned in stack tuple / non-escaping stack closure must NOT drop after first `match __r`.
+  for nm in ["neg_dunder_tuple", "neg_dunder_clo"] {
+    let body = j2_extract_fn(ssa, "$pion_fn_" + nm + "(")
+    let first_mend = body.index_of("\n@pir_mend_")
+    let after_first = if first_mend >= 0 { body.slice(first_mend + 1, body.length()) } else { "" }
+    let dec_i = after_first.index_of("call $pion_rc_dec(")
+    let second_read = if nm == "neg_dunder_tuple" { after_first.index_of(" =w ceql ") } else { after_first.index_of("call $pion_clo_") }
+    assert_true(first_mend >= 0 && second_read >= 0 && (dec_i < 0 || dec_i > second_read), nm + " must keep __r alive across saved/read:\n" + body)
+  }
+  // Negative: `r` still read after `match` must NOT drop in `@pir_mend_` before `take_imm`.
+  for nm in ["neg_live_after", "neg_anchor_alias"] {
+    let body = j2_extract_fn(ssa, "$pion_fn_" + nm + "(")
+    let mend_i = body.index_of("\n@pir_mend_")
+    let take_i = body.index_of("$pion_bytes_take_imm(")
+    assert_true(body.length() > 0 && mend_i >= 0 && take_i > mend_i, nm + " missing join/take_imm:\n" + body)
+    let between = body.slice(mend_i, take_i)
+    assert_true(!between.contains("call $pion_rc_dec("), nm + " must NOT drop live/aliased scrutinee before take_imm:\n" + body)
+  }
+  // Negative: loop body matching outer `r` must NOT drop `r` inside the loop body (`@pir_mend_` .. `@wh_c_`).
+  let f_loop = j2_extract_fn(ssa, "$pion_fn_neg_loop_outer(")
+  let lm = f_loop.index_of("\n@pir_mend_")
+  let lc = f_loop.index_of("\n@wh_c_")
+  assert_true(f_loop.length() > 0 && lm >= 0 && lc > lm, "neg_loop_outer layout:\n" + f_loop)
+  assert_true(p58_count_substr(f_loop.slice(lm, lc), "call $pion_rc_dec(") == 1, "neg_loop_outer must drop only arm-local d inside loop, not outer r:\n" + f_loop)
+  // Weak/Strong observability: `__u`, `__t`, same-stmt expr, and named `r` all stay alive past `w.is_alive()`
+  // (field load before `dec`), while split-stmt `let w = match mk_strong_res() ...; w.is_alive()` drops before `w.is_alive()`.
+  for nm in ["neg_strong_u", "neg_strong_t", "neg_strong_same_stmt", "neg_named_strong"] {
+    let f_ns = j2_extract_fn(ssa, "$pion_fn_" + nm + "(")
+    let ns_mend = f_ns.slice(f_ns.index_of("\n@pir_mend_"), f_ns.length())
+    let ns_load = ns_mend.index_of(" =l loadl ")
+    let ns_decs = p58_count_substr(ns_mend, "call $pion_rc_dec(")
+    assert_true(ns_decs == 2 && ns_load >= 0 && ns_mend.index_of("call $pion_rc_dec(") > ns_load, nm + " must keep Strong alive across w.is_alive():\n" + f_ns)
+  }
+  let f_ts = j2_extract_fn(ssa, "$pion_fn_pos_temp_strong(")
+  let ts_mend = f_ts.slice(f_ts.index_of("\n@pir_mend_"), f_ts.length())
+  let ts_st = ts_mend.index_of("storel 0, ")
+  let ts_after = if ts_st >= 0 { ts_mend.slice(ts_st, ts_mend.length()) } else { "" }
+  let ts_dec = ts_after.index_of("call $pion_rc_dec(")
+  let ts_load = ts_after.index_of(" =l loadl ")
+  assert_true(ts_st >= 0 && ts_dec >= 0 && ts_load > ts_dec, "pos_temp_strong must drop temp before w.is_alive():\n" + f_ts)
+}
