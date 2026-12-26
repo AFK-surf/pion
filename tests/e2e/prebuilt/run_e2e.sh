@@ -7,11 +7,13 @@
 #      directory, a missing or older copy replaced); `run` and `test` use the cached copy
 #      and leave the source directory as it was; `build --json` lists it.
 #   3. `objects`: only the listed file is linked, nothing is placed.
+#      `full` is a `.tar.xz`, for which no `xz` ever runs.
 #   4. Errors: no such name (`check` says so too), no such package, no package
 #      for the target, --offline, no curl, a dead address, a wrong checksum, a
-#      missing `objects` path, an archive that leaves its directory or has no
-#      end, a library without a usable name inside, a file of the user or of
-#      another program in the way. What a library selects does not count.
+#      missing `objects` path, an archive that leaves its directory, has no end
+#      or is cut off or damaged inside, a library without a usable name inside,
+#      a file of the user or of another program in the way. What a library
+#      selects does not count.
 #      A server on this machine plays the network: cut short, busy, going on or
 #      not, for good; `PION_PREBUILT_MIRROR` leads to it (not on Windows).
 #   5. Two builds at once download once; `cache prune` keeps what a running
@@ -86,7 +88,7 @@ case "$(uname -s)" in
     ln -s "$SHIP" "$P/lib/libzv.so"
     ;;
 esac
-# Archives (full.tgz, stat.tgz, flat.tgz) are built in one Python call below.
+# Archives (full.txz, stat.tgz, flat.tgz) are built in one Python call below.
 S="$W/st/zv-1.2"
 mkdir -p "$S/include" "$S/licenses"
 cp "$P/include/zv.h" "$S/include/"
@@ -189,10 +191,10 @@ list_tree_into() { # <out_var> <root_dir> <subdirs...> (pure shell, no find/sort
 }
 file_is() { cmp -s "$1" "$2"; }
 _init_shas="$(python3 -S - "$TMP_DIR" "$P" "$W/st" "$S" <<'PY'
-import hashlib, os, sys, tarfile
+import hashlib, lzma, os, sys, tarfile
 tmp, p_dir, st_dir, s_dir = sys.argv[1:5]
 def pack(arc, base, names):
-    with tarfile.open(arc, "w:gz") as t:
+    with tarfile.open(arc, "w:" + arc[-2:]) as t:
         for name in names:
             t.add(os.path.join(base, name), arcname=name)
     h = hashlib.sha256()
@@ -200,9 +202,20 @@ def pack(arc, base, names):
         for chunk in iter(lambda: f.read(65536), b""):
             h.update(chunk)
     return h.hexdigest()
-print(pack(os.path.join(tmp, "full.tgz"), p_dir, ["include", "lib", "licenses"]))
+print(pack(os.path.join(tmp, "full.txz"), p_dir, ["include", "lib", "licenses"]))
 print(pack(os.path.join(tmp, "stat.tgz"), st_dir, ["zv-1.2"]))
 print(pack(os.path.join(tmp, "flat.tgz"), s_dir, ["libzv.a"]))
+def write(name, data):
+    with open(os.path.join(tmp, name), "wb") as f:
+        f.write(data)
+# Half of it, and the whole with one bit of the checksum behind its only block
+# changed: the index follows, as long as the footer says.
+with open(os.path.join(tmp, "full.txz"), "rb") as f:
+    xz = f.read()
+write("half.txz", xz[:len(xz) // 2])
+at = len(xz) - 13 - (int.from_bytes(xz[-8:-4], "little") + 1) * 4
+write("sum.txz", xz[:at] + bytes([xz[at] ^ 1]) + xz[at + 1:])
+write("x86.txz", lzma.compress(lzma.decompress(xz), filters=[{"id": lzma.FILTER_X86}, {"id": lzma.FILTER_LZMA2}]))
 PY
 )"
 { IFS= read -r FULL; IFS= read -r STAT; IFS= read -r FLAT; } <<EOF
@@ -287,6 +300,9 @@ EOF
 printf '#!/bin/sh\necho called >> "%s/curl.log"\nexit 99\n' "$W" > "$W/fake/curl"
 chmod +x "$W/fake/curl"
 nocurl() { PATH="$W/fake:$PATH" "$@"; }
+mkdir -p "$W/noxz"
+printf '#!/bin/sh\necho called >> "%s/xz.log"\nexit 99\n' "$W" > "$W/noxz/xz"
+chmod +x "$W/noxz/xz"
 
 out() { nocurl "$PIONC" build --no-provenance "$W/app" -o "$W/out/$1/app" > "$W/log" 2>&1 || { cat "$W/log" >&2; fail "build $1"; }; }
 
@@ -296,14 +312,14 @@ lib_toml ""
 out plain
 [ "$("$W/out/plain/app")" = 1 ] || fail "plain build"
 # The section alone changes nothing.
-lib_toml "$(section full "$HOST" full.tgz "$FULL")"
+lib_toml "$(section full "$HOST" full.txz "$FULL")"
 out section
 same_linked_image "$W/out/plain/app" "$W/out/section/app" || fail "an unselected prebuilt changed the program"
 dir_names_into _dn_sec "$W/out/section"
 dir_names_into _dn_pln "$W/out/plain"
 [ "$_dn_sec" = "$_dn_pln" ] || fail "an unselected prebuilt placed files"
 choose none
-lib_toml "$(section default "$HOST" full.tgz "$FULL")"
+lib_toml "$(section default "$HOST" full.txz "$FULL")"
 out none
 same_linked_image "$W/out/plain/app" "$W/out/none/app" || fail "prebuilt = \"none\" changed the program"
 app_toml ""
@@ -314,10 +330,12 @@ LIBS='libs = ["zv"]'
 # The header comes from the sources: the archive of `flat` has none.
 lib_toml "$LIBS
 cc_flags = [\"-I../pk/include\"]
-$(section default "$HOST" full.tgz "$FULL")
+$(section default "$HOST" full.txz "$FULL")
 $(section flat "$HOST" flat.tgz "$FLAT" libzv.a)"
-# The first download: the user's options for `tar` do not reach it.
-[ "$(TAR_OPTIONS=--strip-components=1 TAR_READER_OPTIONS=hdrcharset=nosuch "$PIONC" run "$W/app" 2> "$W/log")" = 1007 ] || { cat "$W/log" >&2; fail "\`default\` is not used by itself, or TAR_OPTIONS or TAR_READER_OPTIONS counts"; }
+# The first download: the user's options for `tar` do not reach it, and nobody
+# asks for `xz`.
+[ "$(PATH="$W/noxz:$PATH" TAR_OPTIONS=--strip-components=1 TAR_READER_OPTIONS=hdrcharset=nosuch "$PIONC" run "$W/app" 2> "$W/log")" = 1007 ] || { cat "$W/log" >&2; fail "\`default\` is not used by itself, or TAR_OPTIONS or TAR_READER_OPTIONS counts, or a .tar.xz takes \`xz\`"; }
+[ ! -e "$W/xz.log" ] || fail "a .tar.xz went to \`xz\`"
 app_toml "
 [link.dep.zl]
 prebuilt = \"none\"
@@ -327,7 +345,7 @@ prebuilt = \"flat\""
 
 echo "[2/6] build, run and test"
 lib_toml "$LIBS
-$(section full "$HOST" full.tgz "$FULL")"
+$(section full "$HOST" full.txz "$FULL")"
 choose full
 list_tree_into before "$W" app zl
 [ "$("$PIONC" run "$W/app" 2> /dev/null)" = 1007 ] || fail "run"
@@ -544,7 +562,7 @@ prebuilt = "moving"'
 fi
 unset PION_TEST_STAT_RACY_MS
 lib_toml "$LIBS
-$(section full "$HOST" full.tgz "$FULL")"
+$(section full "$HOST" full.txz "$FULL")"
 choose full
 mkdir -p "$W/out/js"
 echo '[{"package":"old"}]' > "$W/out/js/app-$HOST.prebuilt.json"
@@ -623,7 +641,7 @@ has "$err" "unknown package beside dev-dependencies" 'note: ' 'written for `zll`
 if err="$("$PIONC" test "$W/app" 2>&1)"; then fail "test with an unknown package: passed"; fi
 has "$err" "test with an unknown package" 'E_PREBUILT_SELECT' 'written for `zll`'
 lib_toml "$LIBS
-$(section full "$OTHER" full.tgz "$FULL")"
+$(section full "$OTHER" full.txz "$FULL")"
 choose full
 bad "no package for the target" 'error[E_PREBUILT_SELECT]' "[prebuilt.full.$HOST]\` (it has: full.$OTHER)" "
 [link.dep.zl.$HOST]
@@ -632,8 +650,8 @@ prebuilt = \"none\""
 Z="$(printf '%064d' 0)"
 if [ "$HOST" = arm64_apple ]; then
   lib_toml "$LIBS
-$(section full ios_arm64 full.tgz "$FULL")
-$(section full ios_sim_arm64 full.tgz "$FULL")"
+$(section full ios_arm64 full.txz "$FULL")
+$(section full ios_sim_arm64 full.txz "$FULL")"
   bad "iOS packages for a macOS program" 'error[E_PREBUILT_SELECT]' "(it has: full.ios_arm64, full.ios_sim_arm64)"
   for t in ios_arm64 ios_sim_arm64; do
     if err="$("$PIONC" build --target $t "$W/app" -o "$W/out/bad/app" 2>&1)"; then fail "dynamic library for $t: built"; fi
@@ -641,13 +659,13 @@ $(section full ios_sim_arm64 full.tgz "$FULL")"
   done
   for o in lib/libzv.dylib Z.framework/Z; do
     lib_toml "$LIBS
-$(section full ios_arm64 full.tgz "$FULL" "$o")"
+$(section full ios_arm64 full.txz "$FULL" "$o")"
     if err="$("$PIONC" build --target ios_arm64 "$W/app" -o "$W/out/bad/app" 2>&1)"; then fail "objects $o for iOS: built"; fi
     has "$err" "objects $o for iOS" 'error[E_PREBUILT_SELECT]' "\`${o##*/}\`" "does not embed or sign frameworks"
   done
 fi
 lib_toml "$LIBS
-$(section full "$HOST" full.tgz "$Z")"
+$(section full "$HOST" full.txz "$Z")"
 bad "wrong checksum" 'error[E_PREBUILT_FETCH]' "$Z" "$FULL" "nothing was kept"
 [ ! -e "$PION_CACHE_DIR/prebuilt/$Z" ] || fail "a package with a wrong checksum was kept"
 lib_toml "$LIBS
@@ -807,7 +825,7 @@ with open(ready, "w") as f:
 s.serve_forever()
 EOF
   mkfifo "$W/port"
-  python3 -S "$W/net.py" "$TMP_DIR/full.tgz" "$W/net.log" "$W/port" &
+  python3 -S "$W/net.py" "$TMP_DIR/full.txz" "$W/net.log" "$W/port" &
   NET=$!
   trap 'kill $NET 2> /dev/null; rm -rf "$TMP_DIR"' EXIT
   read -r port < "$W/port"
@@ -832,7 +850,7 @@ sha256 = \"${2:-$FULL}\""
   }
   choose full
   PART="$PION_CACHE_DIR/prebuilt/$FULL.part"
-  HALF=$(($(wc -c < "$TMP_DIR/full.tgz") / 2))
+  HALF=$(($(wc -c < "$TMP_DIR/full.txz") / 2))
   export no_proxy=127.0.0.1 PION_PREBUILT_MIRROR="http://127.0.0.1:$port"
   net cut
   comes "cut half way"
@@ -860,11 +878,11 @@ sha256 = \"${2:-$FULL}\""
   # What the last build left is whole already, or longer than the file.
   net cut
   mkdir -p "${PART%/*}"
-  cp "$TMP_DIR/full.tgz" "$PART"
+  cp "$TMP_DIR/full.txz" "$PART"
   comes "a whole one left"
   [ ! -s "$W/net.log" ] || fail "a whole one left: downloaded again"
   net plain
-  { cat "$TMP_DIR/full.tgz"; echo more; } > "$PART"
+  { cat "$TMP_DIR/full.txz"; echo more; } > "$PART"
   comes "a longer one left"
   # Nothing to wait for: said at once, nothing kept.
   net gone
@@ -880,7 +898,7 @@ sha256 = \"${2:-$FULL}\""
   [ ! -e "$PART" ] || fail "cache clear left $PART"
   # A directory; what stands before the address's own `https://` as well.
   mkdir -p "$W/mirror/plain/v1"
-  cp "$TMP_DIR/full.tgz" "$W/mirror/plain/v1/zv.tgz"
+  cp "$TMP_DIR/full.txz" "$W/mirror/plain/v1/zv.tgz"
   PION_PREBUILT_MIRROR="file://$W/mirror/"
   comes "a directory as the mirror"
   net plain
@@ -945,7 +963,7 @@ use() { # <archive> [objects]
   lib_toml "$LIBS
 $(section full "$HOST" "$1" "$(sha "$TMP_DIR/$1")" ${2:+"$2"})"
 }
-use full.tgz
+use full.txz
 for p in $BY; do
   # A file of that name that pionc did not place stays.
   echo mine > "$W/$p/$SHIP"
@@ -955,7 +973,21 @@ for p in $BY; do
   first_line_eq "$W/$p/$SHIP" mine || fail "the user's own library was replaced ($p)"
   rm "$W/$p/$SHIP"
 done
+# Broken before its SHA-256 was taken: nothing of it is used, or kept.
+BY=app
+for a in half sum; do
+  use $a.txz
+  refused "$a.txz" 'error[E_PREBUILT_FETCH]' "$URL/$a.txz" "is cut off or damaged inside, though its SHA-256 is right"
+  kept="$PION_CACHE_DIR/prebuilt/$(sha "$TMP_DIR/$a.txz")"
+  [ ! -e "$kept" ] && [ ! -e "$kept.part" ] || fail "$a.txz: something was kept"
+done
 if [ $WIN = 0 ]; then
+  # One that `pionc` leaves to `tar`.
+  if [ "$(uname -s)" = Darwin ] || command -v xz > /dev/null; then
+    use x86.txz
+    "$PIONC" build "$W/app" -o "$W/out/x86/app" 2> "$W/log" || { cat "$W/log" >&2; fail "a .tar.xz with another filter"; }
+    [ "$("$W/out/x86/app")" = 1007 ] || fail "a .tar.xz with another filter: value"
+  fi
   BY=far
   for p in $BY; do ln -s ../victim "$W/$p/$SHIP"; done
   refused "a link of the user" 'error[E_PREBUILT_FETCH]' "did not put there"
@@ -1002,10 +1034,11 @@ with tarfile.open(d + "/fixed.tgz", "w:gz") as t:
     t.add(d + "/outside.a", "lib/libzv.a")
     directory(t, "licenses", 0o555)
     t.add(text, "licenses/Foo::Bar.3")
-with tarfile.open(d + "/big.tgz", "w:gz", compresslevel=1) as t:
-    i = tarfile.TarInfo("lib/libzv.a")
-    i.size = 5 << 20
-    t.addfile(i, io.BytesIO(bytes(i.size)))
+for name, mode in ("/big.tgz", "w:gz"), ("/big.txz", "w:xz"):
+    with tarfile.open(d + name, mode) as t:
+        i = tarfile.TarInfo("lib/libzv.a")
+        i.size = 5 << 20
+        t.addfile(i, io.BytesIO(bytes(i.size)))
 # Says it unpacks to one byte.
 with tarfile.open(d + "/sparse.tgz", "w:gz", format=tarfile.PAX_FORMAT, compresslevel=1) as t:
     i = tarfile.TarInfo("lib/libzv.a")
@@ -1030,6 +1063,8 @@ PY
     refused "a large archive" 'error[E_PREBUILT_FETCH]' "unpacks to more than 4 MB" PION_PREBUILT_MAX_MB
   done
   BY=app
+  use big.txz
+  refused "a large .tar.xz" 'error[E_PREBUILT_FETCH]' "unpacks to more than 4 MB" PION_PREBUILT_MAX_MB
   # `curl` knows no size for a device, as for a server that tells none.
   lib_toml "$LIBS
 
@@ -1060,7 +1095,7 @@ sha256 = \"$Z\""
   fi
 fi
 lib_toml "$LIBS
-$(section full "$HOST" full.tgz "$FULL")"
+$(section full "$HOST" full.txz "$FULL")"
 wf > "$W/mid/pion.toml" <<'EOF'
 [package]
 name = "mid"
@@ -1074,7 +1109,7 @@ prebuilt = "full"
 EOF
 printf 'import "zl"\npub fn v() -> Int64 { zl::value() }\n' > "$W/mid/src/lib.pion"
 lib_toml "$LIBS
-$(section full "$HOST" full.tgz "$FULL")
+$(section full "$HOST" full.txz "$FULL")
 $(section stat "$HOST" stat.tgz "$STAT" zv-1.2/libzv.a)"
 app_toml 'mid = { path = "../mid" }
 [link.dep.zl]
@@ -1090,7 +1125,7 @@ if [ $WIN = 0 ]; then
   "$PIONC" cache clear > /dev/null || fail "cache clear with read-only directories"
   [ ! -d "$PION_CACHE_DIR/prebuilt/$(sha "$TMP_DIR/fixed.tgz")" ] || fail "read-only directories stay in the cache"
   lib_toml "$LIBS
-$(section full "$HOST" full.tgz "$FULL")"
+$(section full "$HOST" full.txz "$FULL")"
 fi
 
 echo "[5/6] shared cache"
@@ -1129,7 +1164,7 @@ if [ $WIN = 0 ]; then
   "$PIONC" build "$W/app" -o "$W/out/room/app" 2> /dev/null || fail "build over the budget"
   [ -d "$PION_CACHE_DIR/prebuilt/$FULL" ] || fail "a build without a download emptied the cache"
   lib_toml "$LIBS
-$(section full "$HOST" full.tgz "$FULL")
+$(section full "$HOST" full.txz "$FULL")
 $(section stat "$HOST" stat.tgz "$STAT" zv-1.2/libzv.a)"
   choose stat
   "$PIONC" build "$W/app" -o "$W/out/room/app" 2> /dev/null || fail "build with a download"
@@ -1153,7 +1188,7 @@ $(section stat "$HOST" stat.tgz "$STAT" zv-1.2/libzv.a)"
   "$PIONC" fetch "$W/ws/c" > /dev/null 2>&1 || fail "fetch in a member"
   [ ! -d "$PION_CACHE_DIR/prebuilt/$FULL" ] || fail "fetch in a member took another's"
   lib_toml "$LIBS
-$(section full "$HOST" full.tgz "$FULL")"
+$(section full "$HOST" full.txz "$FULL")"
   choose full
 fi
 PION_CACHE_MAX_KB=1 "$PIONC" cache prune > /dev/null || fail "prune"
@@ -1174,7 +1209,7 @@ if [ $WIN = 0 ]; then # the MSYS2 of CI has no git
 [package]
 name = "zl"
 version = "0.1.0"
-$(section full "$HOST" full.tgz "$FULL")
+$(section full "$HOST" full.txz "$FULL")
 EOF
   git_fixture_init "$W/zl"
   git -C "$W/zl" add -A
@@ -1187,7 +1222,7 @@ version = "0.1.0"
 [dependencies]
 zl = { git = "$URL/w/zl" }
 EOF
-  bad "authorization" 'error[E_EXTERNAL_NATIVE_DENIED]' "[prebuilt.full.$HOST] (prebuilt binary $URL/full.tgz)" "[native] allow_deps"
+  bad "authorization" 'error[E_EXTERNAL_NATIVE_DENIED]' "[prebuilt.full.$HOST] (prebuilt binary $URL/full.txz)" "[native] allow_deps"
 fi
 
 echo "PASS: prebuilt native libraries"

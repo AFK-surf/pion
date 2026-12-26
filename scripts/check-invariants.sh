@@ -68,6 +68,7 @@ HOTSPOT_LIMITS = {
     "cli/unit_recs.pion": 300,
     "cli/ws_dag*.pion": 8210,
     "cli/ws_load*.pion": 10950,
+    "cli/xz.pion": 760,
     "core/agg_fresh*.pion": 920,
     "core/body_skip.pion": 350,
     "core/borrow*.pion": 4750,

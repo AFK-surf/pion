@@ -522,8 +522,18 @@ fn drv_prebuilt_curl(from : String, part : String, mb : Int64, left : Int64, res
 ///|
 /// Checks what `stage/archive` holds, and unpacks it to `dir`.
 fn drv_prebuilt_unpack(world : World, stage : String, dir : String, what : String, mb : Int64) -> Result[Unit, String] {
-  let archive = stage + "/archive"
   let max = mb * 1048576L
+  let large = what + " unpacks to more than " + (mb * 4L).to_string() + " MB; if that is right, set PION_PREBUILT_MAX_MB, a quarter of it"
+  // A `.xz` is unpacked here, since not every system has what its `tar` needs
+  // for that. The end of a tar may add 10 KB.
+  let plain = stage + "/archive.tar"
+  let archive = match drv_xz_unpack(world, stage + "/archive", plain, max * 4L + 10240L) {
+    XZ_OK => plain
+    XZ_OPTIONS_ERROR => stage + "/archive"
+    XZ_MEMLIMIT_ERROR => return Err(large)
+    XZ_PUT_ERROR => return Err("cannot write " + plain)
+    _ => return Err(what + " is cut off or damaged inside, though its SHA-256 is right: it has to be made anew")
+  }
   let names = drv_prebuilt_tar(world, "", ["-tf", archive], what)?
   for raw in names {
     let n = drv_trim_ws(raw)
@@ -560,7 +570,7 @@ fn drv_prebuilt_unpack(world : World, stage : String, dir : String, what : Strin
       }
       left = left - 4096L - (if size < left { size } else { left })
       if left < 0L || block > max / 128L {
-        return Err(what + " unpacks to more than " + (mb * 4L).to_string() + " MB; if that is right, set PION_PREBUILT_MAX_MB, a quarter of it")
+        return Err(large)
       }
     }
   }
@@ -606,7 +616,7 @@ fn drv_prebuilt_tar_argv(world : World, own : String, args : Array[String]) -> A
 fn drv_prebuilt_tar(world : World, own : String, args : Array[String], what : String) -> Result[Array[String], String] {
   match proc_exec_capture_bytes(world, drv_prebuilt_tar_argv(world, own, args)) {
     Ok(b) => Ok(drv_split_lines(b.to_string()))
-    Err(e) => Err("`tar` cannot read " + what + " (a .tar.xz needs xz): " + e)
+    Err(e) => Err("`tar` cannot read " + what + ": " + e)
   }
 }
 

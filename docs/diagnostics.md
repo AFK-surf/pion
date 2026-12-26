@@ -465,7 +465,7 @@ prebuilt = "none"
 
 Prebuilt not downloaded or verified.
 
-The message says which step: `curl` or `tar` missing, the network or the address, `--offline` without a cached copy, a SHA-256 that differs (the real one is printed), an archive over the size limit (`PION_PREBUILT_MAX_MB`, 512 by default) or with a path or link that leaves it, an `objects` entry the archive does not have (its files are listed), a dynamic library without a plain SONAME or an `@rpath/` install name, which would run on this machine only, or a file beside the output that `pionc` did not put there (or that was changed since, when the library is now another): move or remove it.
+The message says which step: `curl` or `tar` missing, the network or the address, `--offline` without a cached copy, a SHA-256 that differs (the real one is printed), an archive that is cut off or damaged inside though its SHA-256 is right (whoever publishes it has to make it anew), one over the size limit (`PION_PREBUILT_MAX_MB`, 512 by default) or with a path or link that leaves it, an `objects` entry the archive does not have (its files are listed), a dynamic library without a plain SONAME or an `@rpath/` install name, which would run on this machine only, or a file beside the output that `pionc` did not put there (or that was changed since, when the library is now another): move or remove it.
 
 A download that breaks off goes on by itself, and once it is given up, with the next build. Where the address cannot be reached at all, or only slowly, load from a mirror: `PION_PREBUILT_MIRROR` stands in place of the `https://` of every address, and the SHA-256 is compared all the same.
 

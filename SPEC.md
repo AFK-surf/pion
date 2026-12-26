@@ -4099,7 +4099,7 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
       the library puts there every text its licences ask for, and where the source is.
       For an output inside a macOS bundle (`<x>.app/Contents/...`) they go to `Contents/Resources/licenses/<pkg>/` of the innermost one, since `codesign` takes every file in its other directories for code.
       For Android they land in `jniLibs/<abi>/licenses/`, and the Android Gradle Plugin leaves whatever is not a library there out of the APK without a word (seen with 9.3.1), so the app has to carry them itself, for example copied to `src/main/assets/licenses/`.
-    - **Download**: the system's `curl` and `tar` do the work (a `.tar.xz` needs `xz` where `tar` does), so proxies are the ones `curl` reads from the environment (`~/.curlrc`, `TAR_OPTIONS` and `TAR_READER_OPTIONS` are not read, on Windows either).
+    - **Download**: the system's `curl` and `tar` do the work, so proxies are the ones `curl` reads from the environment (`~/.curlrc`, `TAR_OPTIONS` and `TAR_READER_OPTIONS` are not read, on Windows either).
       A redirect may only lead to `https://`; a connection gets 10 s, and a transfer slower than 1000 B/s for 20 s is given up.
       After a failure that may pass (no connection, a transfer cut short or given up, HTTP 408, 429 and 5xx) it goes on where it stopped, and gives up once four tries in a row brought nothing.
       What came by then stays as `$PION_CACHE_DIR/prebuilt/<sha256>.part`, where the next build goes on;
@@ -4110,6 +4110,8 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
       After `file://` it is a folder of this machine (`file:///<path>/`, never a network share), and a package whose address has `..`, `?` or `#` in it is refused then.
       The archive's SHA-256 is compared, its list is checked, it is unpacked in a temporary directory of the cache, paths, links and special files that leave it are refused, and the tree is renamed to `$PION_CACHE_DIR/prebuilt/<sha256>/`;
       concurrent builds download it once.
+      `pionc` itself undoes the `.xz` of a `.tar.xz`, so that neither an `xz` nor a `tar` that knows one has to be there, and compares the checksums in it: one that is cut off or damaged inside is an error.
+      Only one with another filter in front of LZMA2 (`xz --x86`) or a dictionary over 512 MB is left to `tar`, which needs `xz` for it where it does not read that itself.
       Every directory is made readable and writable for its owner before the check, and one that cannot be listed is an error.
       A name with a backslash or a control character is refused, and on Windows one with a colon;
       letters that are not ASCII are fine in every locale.
