@@ -656,6 +656,14 @@ static inline void pion_tls_attach(PionThreadTLS *tls) {
     tls->ed = ed;
 }
 
+/* A tid nobody has or had: for a thread, or for a task that changes threads. */
+PION_NOINLINE PION_COLD PION_MINSIZE PION_SEC_BASE uint64_t pion_rc_new_tid(void) {
+    /* 64-bit, so it never wraps back to a live tid; a tid stays below 2^31. */
+    uint64_t t = atomic_fetch_add_explicit(&g_next_tid, 1u, memory_order_relaxed);
+    if (__builtin_expect(t > 0x7FFFFFFFu, 0)) PION_FAIL(tid_exhausted);
+    return t;
+}
+
 static PION_NOINLINE PION_COLD PION_MINSIZE PION_SEC_BASE PionThreadTLS *pion_tls_mt(void) {
 #if PION_TP_CACHE
     PionThreadTLS *tls = pion_tls_slow_addr();
@@ -665,12 +673,7 @@ static PION_NOINLINE PION_COLD PION_MINSIZE PION_SEC_BASE PionThreadTLS *pion_tl
     /* Every thread that runs MT code (or owns #thread_local slots) gets a tid
      * (lazily, foreign threads included) and its exit hook once. */
     if (__builtin_expect(!tls->ed, 0)) {
-        if (!tls->tid) {
-            /* 64-bit, so it never wraps back to a live tid; a tid stays below 2^31. */
-            uint64_t t = atomic_fetch_add_explicit(&g_next_tid, 1u, memory_order_relaxed);
-            if (__builtin_expect(t > 0x7FFFFFFFu, 0)) PION_FAIL(tid_exhausted);
-            tls->tid = (uint32_t)t;
-        }
+        if (!tls->tid) tls->tid = (uint32_t)pion_rc_new_tid();
 #ifdef PION_PROF
         pion_prof_thread_init(); /* CPU samples of a thread without it have no callers */
 #endif
@@ -733,6 +736,23 @@ PION_HOT uint64_t pion_cur_tid(void) {
 #endif
 }
 
+/* For a library that lets a task go on at another thread (SPEC §4.2): the thread
+ * takes the task's own tid while it runs the task, and its own back with 0. It
+ * has no #thread_local slots meanwhile, as in its teardown: their objects are
+ * its own. The map hint goes too, on both threads: the map it names may be freed
+ * at the other one. The slab stays. */
+PION_MINSIZE void pion_rc_set_tid(uint64_t tid) {
+    if (!atomic_load_explicit(&g_pion_mt, memory_order_relaxed)) return;
+    PionThreadTLS *tls = pion_tls_mt();
+    PionThreadExit *ed = tls->ed;
+    int task = tid != 0u;
+    if (!task) tid = ed->tid;
+    else if (tid - 2u > 0x7FFFFFFDu) PION_FAIL(rc_owner); /* never tid 1 */
+    tls->map_hint.map = NULL;
+    tls->tid = (uint32_t)tid;
+    tls->tl = task ? (PionTlSlot *)(uintptr_t)1u : ed->tl;
+    tls->tl_cap = task ? 0u : ed->tl_cap;
+}
 
 #if PION_USE_SLAB
 

@@ -9848,6 +9848,78 @@ static void *foreign_c_thread_fn(void *arg) {
 }
 #endif
 
+/* A task goes on here: what it made is still its own, unfrozen. */
+static void set_tid_body(void **task) { /* its tid, a map that was just asked for its key, the key, a string */
+    uint64_t own = pion_cur_tid(), tid = (uint64_t)(uintptr_t)task[0];
+    void *mine = tl_node();
+    assert(own != tid && pion_hdr_owner(mine) == (uint32_t)own);
+    pion_rc_set_tid(tid);
+    assert(pion_cur_tid() == tid);
+    int64_t v = 0;
+    assert(pion_map_try_get(task[1], task[2], &v) == 1 && v == 1);
+    for (int i = 0; i < 200; i++) { /* its entries move */
+        void *k = pion_int_to_str(i);
+        pion_map_set(task[1], k, i);
+        pion_rc_dec(k);
+    }
+    pion_map_set(task[1], task[2], 2);
+    pion_rc_inc(task[3]);
+    pion_rc_dec(task[3]);
+    pion_rc_dec(task[3]);
+    task[3] = pion_int_to_str(4711);
+    assert(pion_hdr_owner(task[3]) == (uint32_t)tid);
+    pion_rc_set_tid(0);
+    assert(pion_cur_tid() == own);
+    assert(tl_node() == mine);
+    pion_rc_inc(mine);
+    pion_rc_dec(mine);
+    pion_rc_set_tid(tid); /* the exit hook drops `mine` with the thread's own tid */
+}
+#ifdef _WIN32
+static DWORD WINAPI set_tid_thread(LPVOID task) {
+    set_tid_body(task);
+    return 0;
+}
+#else
+static void *set_tid_thread(void *task) {
+    set_tid_body(task);
+    return NULL;
+}
+#endif
+
+static void test_mt_set_tid(void) {
+    uint64_t own = pion_cur_tid(), tid = pion_rc_new_tid(), other = pion_rc_new_tid();
+    assert(own == 1u && tid > 1u && other > tid);
+    void *here = pion_str_from_cstr("the_thread's", 12);
+    pion_rc_set_tid(tid);
+    void *task[4] = {(void *)(uintptr_t)tid, pion_map_new(0), pion_str_from_cstr("asked_last", 10), pion_str_from_cstr("made_here", 9)};
+    int64_t v = 0;
+    pion_map_set(task[1], task[2], 1);
+    assert(pion_map_try_get(task[1], task[2], &v) == 1 && v == 1);
+    assert(pion_hdr_owner(task[1]) == (uint32_t)tid);
+    pion_rc_set_tid(0); /* it leaves */
+    assert(pion_cur_tid() == own);
+    pion_rc_inc(here);
+    pion_rc_dec(here);
+#ifdef _WIN32
+    HANDLE th = CreateThread(NULL, 0, set_tid_thread, task, 0, NULL);
+    assert(th != NULL);
+    assert(WaitForSingleObject(th, INFINITE) == WAIT_OBJECT_0);
+    CloseHandle(th);
+#else
+    pthread_t th;
+    assert(pthread_create(&th, NULL, set_tid_thread, task) == 0);
+    assert(pthread_join(th, NULL) == 0);
+#endif
+    pion_rc_set_tid(tid); /* and is back */
+    assert(pion_map_try_get(task[1], task[2], &v) == 1 && v == 2);
+    assert(pion_map_len(task[1]) == 201);
+    for (int i = 1; i < 4; i++) pion_rc_dec(task[i]);
+    pion_rc_set_tid(0);
+    pion_rc_dec(here);
+    printf("[PASS] mt_set_tid (a task goes on at another thread with what it made)\n");
+}
+
 static void test_mt_deep_freeze_and_tls_hotpaths(void) {
     /* 1. Build 300k-node list on main thread, send through Channel (triggers pion_rc_freeze),
      *    receive and destroy on worker thread (triggers pion_destroy worklist in MT). */
@@ -12273,6 +12345,33 @@ static int rt_child_stderr(void) {
     return !err || freopen(err, "w", stderr) != NULL;
 }
 
+static uint64_t task_tl_init(void) { return 1u; }
+/* A task on the main thread, with a tid of its own: it reaches nothing of that thread. */
+static void rc_task_body(const char *op) {
+    static uint32_t cell;
+    pion_rc_param_owner(g_ro_live);
+    if (strcmp(op, "tl_seen") == 0) assert(pion_tl_get(&cell, task_tl_init, 0) == 1u);
+    uint64_t tid = strcmp(op, "tid1") == 0 ? 1u : strcmp(op, "tid_high") == 0 ? UINT64_C(0x80000000) : pion_rc_new_tid();
+    pion_rc_set_tid(tid);
+    if (strcmp(op, "param") == 0) {
+        pion_rc_param_owner(g_ro_frozen);
+        pion_rc_param_owner(g_ro_live);
+    } else if (strcmp(op, "inc") == 0) {
+        pion_rc_inc(g_ro_live);
+    } else if (strcmp(op, "other") == 0) { /* what another task made */
+        void *theirs = test_node_new(3, NULL);
+        pion_rc_set_tid(pion_rc_new_tid());
+        pion_rc_dec(theirs);
+    } else if (strcmp(op, "mg_load") == 0) {
+        uint64_t slot[2] = { 0x12345678ULL, 0u }; /* initialized while multi-threaded: anybody's */
+        assert(pion_rc_mg_load(slot) == slot[0]);
+        slot[1] = 1u;
+        (void)pion_rc_mg_load(slot);
+    } else if (strcmp(op, "tl") == 0 || strcmp(op, "tl_seen") == 0) {
+        (void)pion_tl_get(&cell, task_tl_init, 0);
+    }
+}
+
 static int rc_owner_death_child(const char *mode) {
     if (!rt_child_stderr()) return 90;
 #ifdef _WIN32
@@ -12291,7 +12390,8 @@ static int rc_owner_death_child(const char *mode) {
     atomic_store(&g_drop_count, 0);
     pion_enter_mt();
     assert(pion_cur_tid() == 1u && pion_hdr_owner(g_ro_live) == 1u);
-    rc_owner_run_foreign(mode);
+    if (strncmp(mode, "task_", 5) == 0) rc_task_body(mode + 5);
+    else rc_owner_run_foreign(mode);
     /* Reached only without the check: report what the foreign RC did. */
     PionHeader *h = ((PionHeader *)g_ro_live) - 1;
     long long drops = (long long)atomic_load(&g_drop_count);
@@ -12490,6 +12590,14 @@ static void queue_rc_owner_cross_thread(void) {
     }
     rt_expect_child("mg_load", "wrong thread for global");
     rt_expect_child("lazy_mg_load", "wrong thread for global");
+    /* pion_rc_set_tid: a task has nothing of the thread it runs on, or of another task. */
+    static const char *const tasks[] = { "task_param", "task_inc", "task_other", "task_tid1", "task_tid_high" };
+    for (size_t i = 0; i < sizeof(tasks) / sizeof(tasks[0]); i++) {
+        rt_expect_child(tasks[i], "rc on non-owning thread");
+    }
+    rt_expect_child("task_mg_load", "wrong thread for global");
+    rt_expect_child("task_tl", "#thread_local reentry");
+    rt_expect_child("task_tl_seen", "#thread_local reentry"); /* the thread has a value there already */
     /* RC counts stop at 2^31 - 1, a thread cannot lock its own mutex again, and
      * tids are never reused. */
     static const char *const rc_limits[] = {
@@ -12511,7 +12619,7 @@ static void queue_rc_owner_cross_thread(void) {
 }
 
 static void test_child_checks(const char *argv0) {
-    size_t want = 26;
+    size_t want = 34;
     queue_rc_owner_cross_thread();
 #ifdef PION_TEST_SCOPE_REAP_HOOK
     want += 1; /* limit_tid */
@@ -16960,6 +17068,7 @@ int main(int argc, char **argv) {
     test_mt_scope_auto_reap();
     test_mt_poll_wakeup_and_tcp_half_close(argc, argv);
     test_mt_deep_freeze_and_tls_hotpaths();
+    test_mt_set_tid();
     test_w4_slab_raw_realloc_tiers();
     test_w3_rt_refactors(argc, argv);
     test_mt_slab_exit_handoff();

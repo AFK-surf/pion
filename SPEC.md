@@ -2026,6 +2026,15 @@ All symbols use `pion_` prefix and C calling convention (`arm64_apple` / `amd64_
   a non-immortal object calls `pion_rc_inc` / `pion_rc_dec`, which own the frozen `shared_rc` update (plain single-threaded, atomic multi-threaded), so no site loads `pion_rc_key`.
   A decrement that would reach zero stores nothing and calls `pion_rc_dec` on the untouched header, which owns the drop and its multi-threaded `shared_rc == 0` guard.
   `--profile=rc` (`NO_INLINE_RC`) and Wasm32 never expand.)
+- `uint64_t pion_rc_new_tid(void);` and `void pion_rc_set_tid(uint64_t tid);` (native only, for a native library that lets a task, a stack of its own, stop on one thread and go on at another.
+  `pion_rc_new_tid` gives an owner tid that no thread and no other task has or had, never `1`.
+  There are 2^31 - 2 of them in a process (`tid exhausted`), so a library keeps one with each stack and uses it for the next task there, once all that the last one owned is gone.
+  `pion_rc_set_tid(tid)` makes the calling thread own what `tid` owns, and what it then allocates belongs to `tid`; `0` gives the thread its own tid back, and so does the thread's exit.
+  The library sets the task's tid before it enters the task's stack, so every function of the task caches that one, and `0` when it leaves it: a tid is then on one thread at a time, and an unfrozen object of the thread, or of another task, aborts with `rc on non-owning thread` as on any foreign thread.
+  Every call also forgets the thread's last map lookup.
+  While the runtime is single-threaded the call does nothing; after that a `tid` of `1`, or one above 2^31 - 1, aborts.
+  A task with a tid of its own cannot read a mutable `!Send` top-level binding published statically or while single-threaded (`wrong thread for global`), nor a `#thread_local`, which is the thread's (`#thread_local reentry`).
+  A `Mutex` is unlocked on the thread that locked it.)
 - `void  pion_enter_mt(void);` (atomically publishes multi-threaded mode `g_pion_mt = 1` (switching, already read as multi-threaded) / `pion_mt_flag = 1`, deep-freezes all single-threaded roots deferred by `pion_rc_immortalize` before marking each root `PION_FLAG_IMMORTAL`, then sets `g_pion_mt = 2` (done), so every immortalized module-level global and its reachable subgraph has `owner_tid == 0` before any second thread starts while children populated during single-threaded execution are only frozen and remain reclaimable if later removed.
   External host threading contract: (1) sequential cross-thread handoffs — e.g. main-thread initialization followed by a single render/worker thread — may continue in single-threaded mode (`tid = 1`, including opaque unfrozen handles and subsequent `scope`/`spawn` launched after handoff) when no Pion frame is live and no `#thread_local` owner remains.
   If a thread has claimed tid `1` through `#thread_local`, the host must join that thread or equivalently synchronize with its full exit before resuming single-threaded work on another thread (§3.2).
