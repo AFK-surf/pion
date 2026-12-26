@@ -2,10 +2,12 @@
  * (`#include "pion_win_sddl.h"`, `-I../ioerr/csrc`). Loads advapi32.dll from
  * System32 only on first use so callers link zero extra import libraries.
  *
- * Protected DACLs grant GENERIC_ALL exclusively to the current process
- * TokenUser SID and LocalSystem (SY):
- *   files / pipes: D:P(A;;GA;;;<UserSid>)(A;;GA;;;SY)
- *   directories:   D:P(A;OICI;GA;;;<UserSid>)(A;OICI;GA;;;SY)
+ * Protected owner-only SDs assign Owner to TokenUser and grant GENERIC_ALL
+ * exclusively to the current process TokenUser SID and LocalSystem (SY):
+ *   files / pipes: O:<UserSid>D:P(A;;GA;;;<UserSid>)(A;;GA;;;SY)
+ *   directories:   O:<UserSid>D:P(A;OICI;GA;;;<UserSid>)(A;OICI;GA;;;SY)
+ * Setting Owner explicitly avoids elevated processes defaulting new objects to
+ * BUILTIN\Administrators, which later fails cross-shell/non-elevated checks.
  */
 #ifndef PION_WIN_SDDL_H
 #define PION_WIN_SDDL_H
@@ -82,8 +84,8 @@ typedef struct {
     HMODULE advapi;
     PionConvertSidToStringSidWFn sid_to_str;
     PionConvertStringSDWFn str_to_sd;
-    WCHAR file_sddl[256];
-    WCHAR dir_sddl[256];
+    WCHAR file_sddl[512];
+    WCHAR dir_sddl[512];
     BYTE user_sid[SECURITY_MAX_SID_SIZE];
     BYTE owner_sid[SECURITY_MAX_SID_SIZE];
     BYTE sy_sid[SECURITY_MAX_SID_SIZE];
@@ -108,17 +110,29 @@ static inline PionWinSddlState *pion_win_sddl_state(void) {
     return &st;
 }
 
-static inline int pion_win_sddl_build(WCHAR *dst, size_t cap, int is_dir, const WCHAR *prefix, const WCHAR *sid_str) {
-    static const WCHAR k_suffix[] = L")(A;;GA;;;SY)";
-    static const WCHAR k_dir_suffix[] = L")(A;OICI;GA;;;SY)";
-    const WCHAR *suf = is_dir ? k_dir_suffix : k_suffix;
-    size_t pre_len = wcslen(prefix);
-    size_t sid_len = wcslen(sid_str);
-    size_t suf_len = wcslen(suf);
-    if (sid_len == 0 || pre_len + sid_len + suf_len + 1 > cap) return 0;
-    memcpy(dst, prefix, pre_len * sizeof(WCHAR));
-    memcpy(dst + pre_len, sid_str, sid_len * sizeof(WCHAR));
-    memcpy(dst + pre_len + sid_len, suf, (suf_len + 1) * sizeof(WCHAR));
+static inline int pion_win_sddl_build(WCHAR *dst, size_t cap, int is_dir, const WCHAR *sid_str) {
+    static const WCHAR k_o[] = L"O:";
+    static const WCHAR k_d_file[] = L"D:P(A;;GA;;;";
+    static const WCHAR k_d_dir[] = L"D:P(A;OICI;GA;;;";
+    static const WCHAR k_s_file[] = L")(A;;GA;;;SY)";
+    static const WCHAR k_s_dir[] = L")(A;OICI;GA;;;SY)";
+    const WCHAR *d = is_dir ? k_d_dir : k_d_file;
+    const WCHAR *s = is_dir ? k_s_dir : k_s_file;
+    size_t lo = wcslen(k_o);
+    size_t ld = wcslen(d);
+    size_t ls = wcslen(sid_str);
+    size_t lx = wcslen(s);
+    if (ls == 0 || lo + ls + ld + ls + lx + 1 > cap) return 0;
+    size_t p = 0;
+    memcpy(dst + p, k_o, lo * sizeof(WCHAR));
+    p += lo;
+    memcpy(dst + p, sid_str, ls * sizeof(WCHAR));
+    p += ls;
+    memcpy(dst + p, d, ld * sizeof(WCHAR));
+    p += ld;
+    memcpy(dst + p, sid_str, ls * sizeof(WCHAR));
+    p += ls;
+    memcpy(dst + p, s, (lx + 1) * sizeof(WCHAR));
     return 1;
 }
 
@@ -211,10 +225,8 @@ static inline BOOL CALLBACK pion_win_sddl_init_base(PINIT_ONCE once, PVOID param
         free(obuf);
     }
     CloseHandle(tok);
-    int ok_file = pion_win_sddl_build(st->file_sddl, sizeof(st->file_sddl) / sizeof(WCHAR),
-                                      0, L"D:P(A;;GA;;;", sid_str);
-    int ok_dir = pion_win_sddl_build(st->dir_sddl, sizeof(st->dir_sddl) / sizeof(WCHAR),
-                                     1, L"D:P(A;OICI;GA;;;", sid_str);
+    int ok_file = pion_win_sddl_build(st->file_sddl, sizeof(st->file_sddl) / sizeof(WCHAR), 0, sid_str);
+    int ok_dir = pion_win_sddl_build(st->dir_sddl, sizeof(st->dir_sddl) / sizeof(WCHAR), 1, sid_str);
     LocalFree(sid_str);
     if (!ok_file || !ok_dir) {
         st->base_err = ERROR_BUFFER_OVERFLOW;
@@ -300,8 +312,11 @@ static inline PionWinSddlState *pion_win_sddl_acl(DWORD *err_out) {
 }
 
 /* Replaces the DACL on an open file/directory handle (requiring
- * READ_CONTROL | WRITE_DAC) with the protected owner-only DACL. */
-static inline int pion_win_sddl_apply_handle(HANDLE h, int is_dir, DWORD *err_out) {
+ * READ_CONTROL | WRITE_DAC) with the protected owner-only DACL.
+ * When `allow_set_owner` is non-zero (handle has WRITE_OWNER) and the object
+ * is owned by TokenOwner rather than TokenUser (e.g. BUILTIN\Administrators
+ * from an elevated shell), normalizes its owner to TokenUser too. */
+static inline int pion_win_sddl_apply_handle(HANDLE h, int is_dir, int allow_set_owner, DWORD *err_out) {
     if (err_out) *err_out = 0;
     PionWinSddlState *st = pion_win_sddl_acl(err_out);
     if (!st) return 0;
@@ -313,9 +328,23 @@ static inline int pion_win_sddl_apply_handle(HANDLE h, int is_dir, DWORD *err_ou
     if (!st->get_sd_dacl(sd, &present, &dacl, &defaulted) || !present || !dacl) {
         if (err_out) *err_out = ERROR_INVALID_SECURITY_DESCR;
     } else {
-        DWORD se = st->set_sec_info(h, SE_FILE_OBJECT,
-                                    DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                                    NULL, NULL, dacl, NULL);
+        SECURITY_INFORMATION si = DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION;
+        PSID new_owner = NULL;
+        if (allow_set_owner) {
+            PSID cur_owner = NULL;
+            PSECURITY_DESCRIPTOR cur_sd = NULL;
+            if (st->get_sec_info(h, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION,
+                                 &cur_owner, NULL, NULL, NULL, &cur_sd) == ERROR_SUCCESS && cur_sd) {
+                if (cur_owner && st->is_valid_sid(cur_owner) &&
+                    !st->equal_sid(cur_owner, st->user_sid) &&
+                    st->has_owner_sid && st->equal_sid(cur_owner, st->owner_sid)) {
+                    si |= OWNER_SECURITY_INFORMATION;
+                    new_owner = st->user_sid;
+                }
+                LocalFree(cur_sd);
+            }
+        }
+        DWORD se = st->set_sec_info(h, SE_FILE_OBJECT, si, new_owner, NULL, dacl, NULL);
         if (se == ERROR_SUCCESS) {
             ok = 1;
         } else if (err_out) {

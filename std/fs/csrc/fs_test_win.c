@@ -884,4 +884,116 @@ cleanup:
     return rc;
 }
 
+static void sid_to_utf8(HMODULE adv, PSID sid, char *out, size_t cap) {
+    typedef BOOL(WINAPI *ConvFn)(PSID, LPWSTR *);
+    out[0] = '\0';
+    ConvFn fn_conv = (ConvFn)(uintptr_t)GetProcAddress(adv, "ConvertSidToStringSidW");
+    LPWSTR ws = NULL;
+    if (sid && fn_conv && fn_conv(sid, &ws) && ws) {
+        (void)WideCharToMultiByte(CP_UTF8, 0, ws, -1, out, (int)cap, NULL, NULL);
+        LocalFree(ws);
+    }
+    if (!out[0]) snprintf(out, cap, "<unknown>");
+}
+
+static int query_token_sid(HMODULE adv, TOKEN_INFORMATION_CLASS cls, void **buf_out, PSID *sid_out) {
+    typedef BOOL(WINAPI *OpenTokFn)(HANDLE, DWORD, PHANDLE);
+    typedef BOOL(WINAPI *GetTokFn)(HANDLE, TOKEN_INFORMATION_CLASS, LPVOID, DWORD, PDWORD);
+    *buf_out = NULL;
+    *sid_out = NULL;
+    OpenTokFn fn_open = (OpenTokFn)(uintptr_t)GetProcAddress(adv, "OpenProcessToken");
+    GetTokFn fn_get = (GetTokFn)(uintptr_t)GetProcAddress(adv, "GetTokenInformation");
+    if (!fn_open || !fn_get) return -1;
+    HANDLE tok = NULL;
+    if (!fn_open(GetCurrentProcess(), TOKEN_QUERY, &tok)) return -2;
+    DWORD need = 0;
+    (void)fn_get(tok, cls, NULL, 0, &need);
+    if (need == 0) {
+        CloseHandle(tok);
+        return -3;
+    }
+    void *buf = malloc((size_t)need);
+    if (!buf || !fn_get(tok, cls, buf, need, &need)) {
+        free(buf);
+        CloseHandle(tok);
+        return -4;
+    }
+    CloseHandle(tok);
+    *buf_out = buf;
+    *sid_out = (cls == TokenUser) ? ((TOKEN_USER *)buf)->User.Sid : ((TOKEN_OWNER *)buf)->Owner;
+    return 0;
+}
+
+int32_t pion_fs_test_owner_is_token_user(const char *path) {
+    typedef BOOL(WINAPI *EqSidFn)(PSID, PSID);
+    WCHAR *wp = to_wide(path);
+    if (!wp) return -1;
+    HMODULE adv = LoadLibraryExW(L"advapi32.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!adv) {
+        free(wp);
+        return -2;
+    }
+    TestGetNamedSecInfoWFn fn_get = (TestGetNamedSecInfoWFn)(uintptr_t)GetProcAddress(adv, "GetNamedSecurityInfoW");
+    EqSidFn fn_eq = (EqSidFn)(uintptr_t)GetProcAddress(adv, "EqualSid");
+    int rc = -3;
+    void *ubuf = NULL, *obuf = NULL;
+    PSID usid = NULL, to_sid = NULL, fowner = NULL;
+    PSECURITY_DESCRIPTOR sd = NULL;
+    if (fn_get && fn_eq &&
+        query_token_sid(adv, TokenUser, &ubuf, &usid) == 0 &&
+        query_token_sid(adv, TokenOwner, &obuf, &to_sid) == 0 &&
+        fn_get(wp, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, &fowner, NULL, NULL, NULL, &sd) == ERROR_SUCCESS &&
+        sd && fowner) {
+        char s_owner[128], s_user[128], s_to[128];
+        sid_to_utf8(adv, fowner, s_owner, sizeof(s_owner));
+        sid_to_utf8(adv, usid, s_user, sizeof(s_user));
+        sid_to_utf8(adv, to_sid, s_to, sizeof(s_to));
+        int ok = fn_eq(fowner, usid) ? 1 : 0;
+        fprintf(stderr, "std/fs test: owner check ok=%d owner=%s token_user=%s token_owner=%s\n",
+                ok, s_owner, s_user, s_to);
+        fflush(stderr);
+        rc = ok ? 0 : -4;
+    }
+    if (sd) LocalFree(sd);
+    free(ubuf);
+    free(obuf);
+    FreeLibrary(adv);
+    free(wp);
+    return rc;
+}
+
+int32_t pion_fs_test_set_owner_token_owner(const char *path) {
+    typedef BOOL(WINAPI *EqSidFn)(PSID, PSID);
+    WCHAR *wp = to_wide(path);
+    if (!wp) return -1;
+    HMODULE adv = LoadLibraryExW(L"advapi32.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!adv) {
+        free(wp);
+        return -2;
+    }
+    TestSetNamedSecInfoWFn fn_set = (TestSetNamedSecInfoWFn)(uintptr_t)GetProcAddress(adv, "SetNamedSecurityInfoW");
+    EqSidFn fn_eq = (EqSidFn)(uintptr_t)GetProcAddress(adv, "EqualSid");
+    int rc = -3;
+    void *ubuf = NULL, *obuf = NULL;
+    PSID usid = NULL, to_sid = NULL;
+    if (fn_set && fn_eq &&
+        query_token_sid(adv, TokenUser, &ubuf, &usid) == 0 &&
+        query_token_sid(adv, TokenOwner, &obuf, &to_sid) == 0) {
+        if (fn_eq(usid, to_sid)) {
+            rc = 1;
+        } else if (fn_set(wp, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, to_sid, NULL, NULL, NULL) == ERROR_SUCCESS) {
+            rc = 0;
+        } else {
+            fprintf(stderr, "std/fs test: SetNamedSecurityInfoW(TokenOwner) failed err=%lu\n",
+                    (unsigned long)GetLastError());
+            rc = -4;
+        }
+    }
+    free(ubuf);
+    free(obuf);
+    FreeLibrary(adv);
+    free(wp);
+    return rc;
+}
+
 #endif

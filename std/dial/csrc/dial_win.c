@@ -164,7 +164,7 @@ static WCHAR *normalize_pipe_name(const char *endpoint, int32_t endpoint_len,
 
 /* Creates a named pipe instance with a strict private DACL
  * (current process TokenUser SID + LocalSystem only:
- * D:P(A;;GA;;;<UserSid>)(A;;GA;;;SY)) and PIPE_REJECT_REMOTE_CLIENTS.
+ * O:<UserSid>D:P(A;;GA;;;<UserSid>)(A;;GA;;;SY)) and PIPE_REJECT_REMOTE_CLIENTS.
  * Fails closed if advapi32/TokenUser/SDDL fails. */
 static HANDLE create_pipe_instance(const WCHAR *wpipe, int first_instance, DWORD *err_out, int *sd_failed_out) {
     *err_out = 0;

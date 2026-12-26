@@ -181,6 +181,16 @@ int32_t pion_fs_test_other_user_read_check(const char *parent_dir, const char *p
     return 1;
 }
 
+int32_t pion_fs_test_owner_is_token_user(const char *path) {
+    (void)path;
+    return 0;
+}
+
+int32_t pion_fs_test_set_owner_token_owner(const char *path) {
+    (void)path;
+    return 1;
+}
+
 /* Whether the page holding `at` is mapped. */
 int32_t pion_fs_test_is_mapped(int64_t at) {
     int64_t page = sysconf(_SC_PAGESIZE);
