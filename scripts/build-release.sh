@@ -159,7 +159,7 @@ T0=$(now_ms)
 sh "$ROOT_DIR/scripts/build-pionc-release.sh" "$RELEASE_BIN" "$TMP_DIR/pionc_release_b$EXE" --ssa "$TMP_DIR/release_b.ssa"
 T1=$(now_ms)
 echo "pionc_release self-rebuild (+ its SSA): $(( T1 - T0 )) ms"
-if ! cmp "$TMP_DIR/release_a.ssa" "$TMP_DIR/release_b.ssa"; then
+if ! pion_same_file "$TMP_DIR/release_a.ssa" "$TMP_DIR/release_b.ssa"; then
   echo "FAIL: the --release pionc emits different SSA for compiler/src than the dev stage 1" >&2
   exit 1
 fi
