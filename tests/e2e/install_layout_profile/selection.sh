@@ -67,6 +67,7 @@ package() {
 # build-pionc-release.sh reports the size of what it built and never fails on it.
 cat > "$work/bin/sized" <<'SIZED'
 #!/bin/sh
+[ -z "${ARGS_LOG:-}" ] || printf '%s\n' "$@" > "$ARGS_LOG"
 [ "$SIZE" != fail ] || exit 7
 while [ "$1" != -o ]; do shift; done
 dd if=/dev/zero of="$2" bs=1 count=0 seek="$SIZE" 2>/dev/null
@@ -103,6 +104,10 @@ SIZE=fail sh scripts/build-pionc-release.sh "$work/bin/sized" "$work/pionc_x" 2>
 [ "$rc" = 7 ] && [ ! -s "$work/err" ] || fail "failed build: exit $rc"
 grep -q '^PIONC_SIZE_LIMIT=10485760$' scripts/build-pionc-release.sh &&
   grep -q '^MAX_PIONC_BYTES = 10 \* 1024 \* 1024$' "$root/scripts/check-invariants.sh" || fail 'the two pionc size limits differ'
+ARGS_LOG="$work/sized.args" SIZE=9437184 sh scripts/build-pionc-release.sh "$work/bin/sized" "$work/pionc_x" 2> "$work/err" ||
+  fail "strip argv check: exit $?"
+grep -qx -- '--release' "$work/sized.args" && grep -qx -- '--strip' "$work/sized.args" ||
+  { cat "$work/sized.args" >&2; fail 'build-pionc-release.sh must pass --release and --strip'; }
 
 cp "$CC" out/pionc_win.exe
 echo '# stale' >> out/pionc_win.exe
