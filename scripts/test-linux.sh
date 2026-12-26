@@ -1327,6 +1327,8 @@ PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p144_cmp_index_proj_borrow/run_e2e.sh"
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/match_let_tuple_fusion/run_e2e.sh" "$PIONC"  # shard 1
 # Dead match/`?` scrutinees drop right after `LSMatch` falls through so `Bytes::take_imm()` stays zero-copy (profile=alloc + ASan/LSan).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/match_dead_scrutinee/run_e2e.sh" "$PIONC"  # shard 1
+# `Channel::send_via` / `recv_via` with real C callbacks: two threads, RC payloads, failure then retry, `match` tails in closures and trait methods (dev, --release, ASan/LSan, Wasm32 rejection).
+PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/channel_send_recv_via/run_e2e.sh" "$PIONC"  # shard 1
 # P32-C: amd64_sysv direct ELF64 XMM stack-arg encoding (>8 Double/Float + mixed GPR/XMM).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p32c_abi_fp_stack/run_e2e.sh" "$PIONC"  # shard 0
 # P105: AArch64 private spill-slot stp/ldp pairing (arm64_slotpair unit test, text asm, qemu / native Mach-O --obj).

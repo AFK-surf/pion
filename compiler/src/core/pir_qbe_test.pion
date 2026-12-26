@@ -17172,3 +17172,189 @@ test "Map.get coerces half-open stored value layouts to expected Option element 
     }
   }
 }
+
+///|
+test "channel_send_recv_via_ssa_and_xpkg_inline" {
+  let src =
+    #|extern "C" fn my_send(ctx : Int64, ch : Ptr, v : Int64) -> Int64 = "my_send"
+    #|extern "C" fn my_recv(ctx : Int64, ch : Ptr, out : Ptr) -> Int64 = "my_recv"
+    #|pub fn send_u64(ch : Channel[UInt64], ctx : Int64, v : UInt64) -> Int64 {
+    #|  unsafe { ch.send_via(c_fn_ptr(my_send), ctx, v) }
+    #|}
+    #|pub fn send_str(ch : Channel[String], ctx : Int64, s : String) -> Int64 {
+    #|  unsafe { ch.send_via(c_fn_ptr(my_send), ctx, s) }
+    #|}
+    #|pub fn send_if_args(ch : Channel[Int64], n : Int) -> Int64 {
+    #|  let ctx = match n { 0 => 2L; _ => 3L }
+    #|  unsafe { ch.send_via(c_fn_ptr(my_send), ctx, if n > 99 { 1L } else { 7L }) }
+    #|}
+    #|fn describe_err(r : Result[UInt64, Int64], ms : Int64) -> Result[Option[UInt64], Int64] {
+    #|  match r {
+    #|    Ok(v) => Ok(Some(v))
+    #|    Err(e) => Err(e * 10L + ms)
+    #|  }
+    #|}
+    #|pub fn recv_err_uses_r(ch : Channel[UInt64], ctx : Int64) -> Result[Option[UInt64], Int64] {
+    #|  let r = unsafe { ch.recv_via(c_fn_ptr(my_recv), ctx) }
+    #|  match r {
+    #|    Ok(v) => Ok(Some(v))
+    #|    Err(ms) => describe_err(r, ms)
+    #|  }
+    #|}
+    #|pub fn recv_closure_tail(ch : Channel[UInt64]) -> () -> Result[Option[UInt64], Int64] {
+    #|  fn() -> Result[Option[UInt64], Int64] {
+    #|    match unsafe { ch.recv_via(c_fn_ptr(my_recv), 0L) } {
+    #|      Ok(v) => Ok(Some(v))
+    #|      Err(ms) => if ms == -7L { Ok(None) } else { Err(ms) }
+    #|    }
+    #|  }
+    #|}
+    #|trait ViaSrc {
+    #|  fn next(self : Self) -> Result[Option[UInt64], Int64]
+    #|}
+    #|struct ViaPort { ch : Channel[UInt64] }
+    #|impl ViaSrc for ViaPort {
+    #|  fn next(self : ViaPort) -> Result[Option[UInt64], Int64] {
+    #|    match unsafe { self.ch.recv_via(c_fn_ptr(my_recv), 0L) } {
+    #|      Ok(v) => Ok(Some(v))
+    #|      Err(ms) => if ms == -7L { Ok(None) } else { Err(ms) }
+    #|    }
+    #|  }
+    #|}
+    #|pub fn recv_trait_tail(ch : Channel[UInt64]) -> Result[Option[UInt64], Int64] {
+    #|  let p = ViaPort::{ ch: ch }
+    #|  p.next()
+    #|}
+    #|pub fn recv_u64_local(ch : Channel[UInt64], ctx : Int64) -> UInt64 {
+    #|  let r = unsafe { ch.recv_via(c_fn_ptr(my_recv), ctx) }
+    #|  match r {
+    #|    Ok(v) => v
+    #|    Err(rc) => rc.to_uint64()
+    #|  }
+    #|}
+    #|pub fn recv_str_local(ch : Channel[String], ctx : Int64) -> Int64 {
+    #|  let r = unsafe { ch.recv_via(c_fn_ptr(my_recv), ctx) }
+    #|  match r {
+    #|    Ok(s) => s.length().to_int64()
+    #|    Err(rc) => rc
+    #|  }
+    #|}
+    #|pub fn recv_u64_wide(ch : Channel[UInt64], ctx : Int64) -> Result[Option[UInt64], Int64] {
+    #|  match unsafe { ch.recv_via(c_fn_ptr(my_recv), ctx) } {
+    #|    Ok(v) => Ok(Some(v))
+    #|    Err(rc) => Err(rc)
+    #|  }
+    #|}
+  let cr = check_source_files_full("chan_via_ssa", ["main.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let rel_res = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "")
+  assert_true(rel_res.error_json == "", rel_res.error_json)
+  let ssa = rel_res.ssa
+  let f_send = pir_t_extract_fn(ssa, "send_u64")
+  assert_true(f_send.contains("=l call $my_send(l ") && !f_send.contains("copy $my_send"), "send_u64 direct call:\n" + f_send)
+  let f_send_s = pir_t_extract_fn(ssa, "send_str")
+  assert_true(
+    f_send_s.contains("call $pion_rc_freeze(l ") && f_send_s.contains("=l call $my_send(l "),
+    "send_str must deep-freeze top-level String on native:\n" + f_send_s,
+  )
+  let f_send_if = pir_t_extract_fn(ssa, "send_if_args")
+  assert_true(f_send_if.contains("=l call $my_send(l ") && !f_send_if.contains("copy $my_send"), "send_if_args direct call:\n" + f_send_if)
+  let f_err_r = pir_t_extract_fn(ssa, "recv_err_uses_r")
+  assert_true(
+    f_err_r.contains("=l alloc8 16") && f_err_r.contains("=l call $my_recv(l ") && f_err_r.contains("@pir_rvia_ok_") && f_err_r.contains("@pir_rvia_err_"),
+    "recv_err_uses_r must keep r in its own stack slot when Err arm references r:\n" + f_err_r,
+  )
+  // A closure body and an `impl` method taking `self` return a pointer: they have no `%__sret` to write the result into.
+  let mut has_sret = false
+  let mut plain_calls = 0
+  for line in ssa.split("\n") {
+    if starts_with_str(line, "function ") || starts_with_str(line, "export function ") {
+      has_sret = line.contains("%__sret")
+    } else {
+      assert_true(has_sret || !line.contains("%__sret"), "`%__sret` used in a function without one: " + line + "\n" + ssa)
+      if !has_sret && line.contains("=l call $my_recv(l ") { plain_calls = plain_calls + 1 }
+    }
+  }
+  assert_true(plain_calls >= 4, "the closure and the trait method must call my_recv themselves:\n" + ssa)
+  let f_ru = pir_t_extract_fn(ssa, "recv_u64_local")
+  assert_true(
+    f_ru.contains("=l call $my_recv(l ") && !f_ru.contains("copy $my_recv") &&
+    f_ru.contains("=w cnel ") && !f_ru.contains("$pion_alloc(") && !f_ru.contains("$pion_rc_dec("),
+    "recv_u64_local zero-box direct stack:\n" + f_ru,
+  )
+  let f_rs = pir_t_extract_fn(ssa, "recv_str_local")
+  assert_true(
+    f_rs.contains("=l call $my_recv(l ") && f_rs.contains("=w cnel ") &&
+    !f_rs.contains("$pion_alloc(") && f_rs.contains("ceql ") && f_rs.contains(", 0"),
+    "recv_str_local zero-box masked RC drop:\n" + f_rs,
+  )
+  let f_rw = pir_t_extract_fn(ssa, "recv_u64_wide")
+  assert_true(
+    f_rw.contains("add %__sret, 16") && f_rw.contains("=l call $my_recv(l ") &&
+    f_rw.contains("storel 0, %__sret") && f_rw.contains("storel 1, ") &&
+    !f_rw.contains("$pion_alloc("),
+    "recv_u64_wide direct write into %__sret+16:\n" + f_rw,
+  )
+  // Wasm32 must fail cleanly with E_UNSUPPORTED_TARGET (not panic).
+  let wres = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, false, "wasm32")
+  assert_true(wres.error_json.contains("E_UNSUPPORTED_TARGET"), "wasm32 must report E_UNSUPPORTED_TARGET: " + wres.error_json)
+  // Cross-package generic thin wrappers `put` / `take` must inline inside loops.
+  let aio_src =
+    #|extern "C" fn aio_send(ctx : Int64, ch : Ptr, v : Int64) -> Int64 = "pion_aio_chan_send"
+    #|extern "C" fn aio_recv(ctx : Int64, ch : Ptr, out : Ptr) -> Int64 = "pion_aio_chan_recv"
+    #|pub struct Io { raw : Int64 }
+    #|pub fn Io::put_more[T : Send](self : Io, _ch : Channel[T], _v : T, ms : Int64) -> Result[Unit, Int64] {
+    #|  if ms == 0L { Ok(()) } else { Err(ms) }
+    #|}
+    #|pub fn Io::take_more[T : Send](self : Io, _ch : Channel[T], ms : Int64) -> Result[Option[T], Int64] {
+    #|  if ms == 0L { Ok(None) } else { Err(ms) }
+    #|}
+    #|pub fn Io::put[T : Send](self : Io, ch : Channel[T], v : T) -> Result[Unit, Int64] {
+    #|  let ms = unsafe { ch.send_via(c_fn_ptr(aio_send), self.raw, v) }
+    #|  if ms != 0L { self.put_more(ch, v, ms) } else { Ok(()) }
+    #|}
+    #|pub fn Io::take[T : Send](self : Io, ch : Channel[T]) -> Result[Option[T], Int64] {
+    #|  match unsafe { ch.recv_via(c_fn_ptr(aio_recv), self.raw) } {
+    #|    Ok(v) => Ok(Some(v))
+    #|    Err(ms) => self.take_more(ch, ms)
+    #|  }
+    #|}
+    #|pub fn put_u64_ng(io : Io, ch : Channel[UInt64], v : UInt64) -> Int64 {
+    #|  unsafe { ch.send_via(c_fn_ptr(aio_send), io.raw, v) }
+    #|}
+  let aio_cr = check_source_files_with_imports("aiolib", ["io.pion"], [aio_src], [], true)
+  assert_true(aio_cr.diagnostics.length() == 0, check_result_to_json(aio_cr.diagnostics))
+  match aio_cr.tc.fns.get("put_u64_ng") {
+    Some(fi) => assert_true(xpkg_fn_is_inlinable_tc(aio_cr.tc, fi.decl), "non-generic pub fn using c_fn_ptr must be xpkg-inlinable")
+    None => assert_true(false, "missing put_u64_ng")
+  }
+  let app_src =
+    #|import "aiolib"
+    #|pub fn ping(io : aiolib::Io, ch : Channel[UInt64], n : Int) -> UInt64 {
+    #|  let mut acc = 0UL
+    #|  let mut i = 0
+    #|  while i < n {
+    #|    match io.put(ch, i.to_int64().to_uint64()) {
+    #|      Ok(_) => ()
+    #|      Err(_) => break
+    #|    }
+    #|    match io.take(ch) {
+    #|      Ok(Some(v)) => acc = acc + v
+    #|      _ => break
+    #|    }
+    #|    i = i + 1
+    #|  }
+    #|  acc
+    #|}
+  let app_cr = check_source_files_with_imports("aioapp", ["app.pion"], [app_src], [imported_pkg_new("aiolib", aio_cr.tc)], true)
+  assert_true(app_cr.diagnostics.length() == 0, check_result_to_json(app_cr.diagnostics))
+  let xres = emit_qbe_package_multi_for_target(app_cr.pkg, app_cr.tc, true, false, ["aiolib"], false)
+  assert_true(xres.error_json == "", xres.error_json)
+  let f_ping = pir_test_extract_fn_ssa(xres.ssa, "$pion_pkg_aioapp_fn_ping(")
+  assert_true(
+    f_ping.length() > 0 && f_ping.contains("call $pion_aio_chan_send(l ") && f_ping.contains("call $pion_aio_chan_recv(l ") &&
+    !f_ping.contains("_m_Io__put__") && !f_ping.contains("_m_Io__take__") &&
+    !f_ping.contains("$pion_alloc(") && !f_ping.contains("$pion_box") && !f_ping.contains("$pion_rc_dec("),
+    "ping must inline Io::put and Io::take with direct C calls and 0 heap allocs:\n" + f_ping,
+  )
+}

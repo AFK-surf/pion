@@ -27789,3 +27789,103 @@ test "alias gate: renamed public re-exports propagate trigger names" {
     #|fn run() -> Int { let mut buf = [1]; bridge::renamed(mut buf, [2]) }
   let _ = alias_gate_test_compare("reexport", source, imports=[ImportedPkg::{ name: "bridge", tc: bridge.tc }])
 }
+
+///|
+test "channel_send_recv_via_frontend" {
+  let ext_hdr =
+    #|extern "C" fn ok_send(ctx : Int64, ch : Ptr, v : Int64) -> Int64 = "c_ok_send"
+    #|extern "C" fn ok_recv(ctx : Int64, ch : Ptr, out : Ptr) -> Int64 = "c_ok_recv"
+    #|extern "C" fn va_send(ctx : Int64, ch : Ptr, v : Int64, ...) -> Int64 = "c_va_send"
+    #|extern "C" fn va_recv(ctx : Int64, ch : Ptr, out : Ptr, ...) -> Int64 = "c_va_recv"
+    #|extern "C" fn bad_arg2(ctx : Int64, ch : Ptr, v : Int) -> Int64 = "c_bad_arg2"
+    #|extern "C" fn bad_ret(ctx : Int64, ch : Ptr, v : Int64) -> Int = "c_bad_ret"
+    #|extern "C" fn bad_arity(ctx : Int64, ch : Ptr) -> Int64 = "c_bad_arity"
+  let good = ext_hdr +
+    #|pub fn f(ch : Channel[UInt64], cs : Channel[String], ca : Channel[Array[Int]]) -> Int64 {
+    #|  let r1 = unsafe { ch.send_via(c_fn_ptr(ok_send), 7L, 99UL) }
+    #|  let r2 = unsafe { ch.recv_via(c_fn_ptr(ok_recv), 7L) }
+    #|  let _ : Result[UInt64, Int64] = r2
+    #|  let _ = unsafe { cs.send_via(c_fn_ptr(ok_send), 1L, "hi") }
+    #|  let _ : Result[String, Int64] = unsafe { cs.recv_via(c_fn_ptr(ok_recv), 1L) }
+    #|  let arr : Array[Int] = [1, 2]
+    #|  let _ = unsafe { ca.send_via(c_fn_ptr(ok_send), 2L, move arr) }
+    #|  r1
+    #|}
+    #|pub fn def_ch() -> Result[Int, Int64] {
+    #|  let ch = Channel::new(4)
+    #|  let _ = unsafe { ch.send_via(c_fn_ptr(ok_send), 0L, 12) }
+    #|  unsafe { ch.recv_via(c_fn_ptr(ok_recv), 0L) }
+    #|}
+  let (ok_g, json_g, _) = check_one(good)
+  assert_true(ok_g, json_g)
+  // Missing unsafe block
+  let (ok_u1, j_u1, _) = check_one(ext_hdr + "\npub fn f(ch : Channel[UInt64]) -> Int64 { ch.send_via(c_fn_ptr(ok_send), 0L, 1UL) }\n")
+  assert_true(!ok_u1 && str_contains(j_u1, "E_UNSAFE_REQUIRED"), j_u1)
+  let (ok_u2, j_u2, _) = check_one(ext_hdr + "\npub fn f(ch : Channel[UInt64]) -> Result[UInt64, Int64] { ch.recv_via(c_fn_ptr(ok_recv), 0L) }\n")
+  assert_true(!ok_u2 && str_contains(j_u2, "E_UNSAFE_REQUIRED"), j_u2)
+  // Non-literal c_fn_ptr variable
+  let (ok_fp, j_fp, _) = check_one(ext_hdr + "\npub fn f(ch : Channel[UInt64]) -> Int64 {\n  let fp = unsafe { c_fn_ptr(ok_send) }\n  unsafe { ch.send_via(fp, 0L, 1UL) }\n}\n")
+  assert_true(!ok_fp && str_contains(j_fp, "E_TYPE_MISMATCH"), j_fp)
+  // Wrong signatures, swapped send/recv, variadic, bad ctx, bad arity
+  for bad_src in [
+    ext_hdr + "\npub fn f(ch : Channel[UInt64]) -> Int64 { unsafe { ch.send_via(c_fn_ptr(ok_recv), 0L, 1UL) } }\n",
+    ext_hdr + "\npub fn f(ch : Channel[UInt64]) -> Result[UInt64, Int64] { unsafe { ch.recv_via(c_fn_ptr(ok_send), 0L) } }\n",
+    ext_hdr + "\npub fn f(ch : Channel[UInt64]) -> Int64 { unsafe { ch.send_via(c_fn_ptr(va_send), 0L, 1UL) } }\n",
+    ext_hdr + "\npub fn f(ch : Channel[UInt64]) -> Result[UInt64, Int64] { unsafe { ch.recv_via(c_fn_ptr(va_recv), 0L) } }\n",
+    ext_hdr + "\npub fn f(ch : Channel[UInt64]) -> Int64 { unsafe { ch.send_via(c_fn_ptr(bad_arg2), 0L, 1UL) } }\n",
+    ext_hdr + "\npub fn f(ch : Channel[UInt64]) -> Int64 { unsafe { ch.send_via(c_fn_ptr(bad_ret), 0L, 1UL) } }\n",
+    ext_hdr + "\npub fn f(ch : Channel[UInt64]) -> Int64 { unsafe { ch.send_via(c_fn_ptr(bad_arity), 0L, 1UL) } }\n",
+    ext_hdr + "\npub fn f(ch : Channel[UInt64]) -> Int64 { unsafe { ch.send_via(c_fn_ptr(ok_send), 0, 1UL) } }\n",
+    ext_hdr + "\npub fn f(ch : Channel[UInt64]) -> Result[UInt64, Int64] { unsafe { ch.recv_via(c_fn_ptr(ok_recv), 0) } }\n",
+  ] {
+    let (ok_b, j_b, _) = check_one(bad_src)
+    assert_true(!ok_b && str_contains(j_b, "E_TYPE_MISMATCH"), bad_src + "\n" + j_b)
+  }
+  let (ok_ar1, j_ar1, _) = check_one(ext_hdr + "\npub fn f(ch : Channel[UInt64]) -> Int64 { unsafe { ch.send_via(c_fn_ptr(ok_send), 0L) } }\n")
+  assert_true(!ok_ar1 && str_contains(j_ar1, "E_ARITY_MISMATCH"), j_ar1)
+  let (ok_ar2, j_ar2, _) = check_one(ext_hdr + "\npub fn f(ch : Channel[UInt64]) -> Result[UInt64, Int64] { unsafe { ch.recv_via(c_fn_ptr(ok_recv)) } }\n")
+  assert_true(!ok_ar2 && str_contains(j_ar2, "E_ARITY_MISMATCH"), j_ar2)
+  // !Send without move must fail E_NOT_SEND
+  let (ok_ns, j_ns, _) = check_one(ext_hdr + "\npub fn f(ch : Channel[Array[Int]], xs : Array[Int]) -> Int64 { unsafe { ch.send_via(c_fn_ptr(ok_send), 0L, xs) } }\n")
+  assert_true(!ok_ns && str_contains(j_ns, "E_NOT_SEND"), j_ns)
+  // Cross-package pub vs private extern "C" fn
+  let lib_src =
+    #|pub extern "C" fn ext_send(ctx : Int64, ch : Ptr, v : Int64) -> Int64 = "c_ext_send"
+    #|pub extern "C" fn ext_recv(ctx : Int64, ch : Ptr, out : Ptr) -> Int64 = "c_ext_recv"
+    #|extern "C" fn priv_send(ctx : Int64, ch : Ptr, v : Int64) -> Int64 = "c_priv_send"
+  let lib_cr = check_source_files_with_imports("vialib", ["lib.pion"], [lib_src], [], true)
+  assert_true(lib_cr.diagnostics.length() == 0, check_result_to_json(lib_cr.diagnostics))
+  let ok_xpkg = check_source_files_with_imports(
+    "viaapp", ["app.pion"],
+    ["import \"vialib\"\npub fn f(ch : Channel[UInt64]) -> Result[UInt64, Int64] {\n  let _ = unsafe { ch.send_via(c_fn_ptr(vialib::ext_send), 5L, 42UL) }\n  unsafe { ch.recv_via(c_fn_ptr(vialib::ext_recv), 5L) }\n}\n"],
+    [ImportedPkg::{ name: "vialib", tc: lib_cr.tc }], true,
+  )
+  assert_true(ok_xpkg.diagnostics.length() == 0, check_result_to_json(ok_xpkg.diagnostics))
+  let bad_xpkg = check_source_files_with_imports(
+    "viaapp2", ["app.pion"],
+    ["import \"vialib\"\npub fn f(ch : Channel[UInt64]) -> Int64 { unsafe { ch.send_via(c_fn_ptr(vialib::priv_send), 5L, 42UL) } }\n"],
+    [ImportedPkg::{ name: "vialib", tc: lib_cr.tc }], true,
+  )
+  let bad_xj = check_result_to_json(bad_xpkg.diagnostics)
+  assert_true(bad_xpkg.diagnostics.length() > 0 && str_contains(bad_xj, "E_PRIVATE_SYMBOL"), bad_xj)
+  // P2-1: `send_via(move a)` preserves receiver uniqueness so `move ch` into `spawn` works.
+  let uniq_src = ext_hdr +
+    #|pub fn f(w : World) -> Unit {
+    #|  let ch : Channel[Array[Int]] = Channel::new(2)
+    #|  let a : Array[Int] = [1, 2, 3]
+    #|  let _ = unsafe { ch.send_via(c_fn_ptr(ok_send), 0L, move a) }
+    #|  scope(w, fn(s : Scope) -> Unit {
+    #|    spawn(s, fn() -> Unit { let c = move ch; let _ = c.try_recv() })
+    #|  })
+    #|}
+  let (ok_uq, j_uq, _) = check_one(uniq_src)
+  assert_true(ok_uq, "send_via(move a) must preserve Channel uniqueness: " + j_uq)
+  // P2-2: Local variable shadowing `c_fn_ptr` reports a clean type error without ICE.
+  let sh_src = ext_hdr +
+    #|pub fn f(ch : Channel[UInt64]) -> Int64 {
+    #|  let c_fn_ptr = fn(x : Int64) -> Int64 { x }
+    #|  unsafe { ch.send_via(c_fn_ptr(ok_send), 0L, 42UL) }
+    #|}
+  let (ok_sh, j_sh, _) = check_one(sh_src)
+  assert_true(!ok_sh && str_contains(j_sh, "E_TYPE_MISMATCH") && !str_contains(j_sh, "ICE"), j_sh)
+}
