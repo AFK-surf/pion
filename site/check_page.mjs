@@ -145,6 +145,15 @@ for (const [name, html] of [['/', home], ['/invar/', invar]]) {
       if (!fs.existsSync(path.join(dist, 'assets', f))) fail(`${dir || '/'} names ${f}, which is not in the build`);
       used.add(f);
     }
+    // The picture a link is shown with: asked for whole, from outside, and as big as the page says.
+    const say = (k) => html.match(new RegExp(`<meta property="og:image${k}" content="([^"]+)">`))?.[1] ?? '';
+    const pic = say('').match(/^https:\/\/pion\.run\/assets\/([\w-]+\.png)$/)?.[1];
+    if (!pic || !fs.existsSync(path.join(dist, 'assets', pic))) fail(`${dir || '/'} has no link picture in the build`);
+    else {
+      const b = fs.readFileSync(path.join(dist, 'assets', pic));
+      if (`${b.readUInt32BE(16)}x${b.readUInt32BE(20)}` !== `${say(':width')}x${say(':height')}`) fail(`${pic} is not as big as ${dir || '/'} says`);
+      used.add(pic);
+    }
   }
   for (const [, f] of read(dist, 'styles.css').matchAll(/assets\/([^)"']+)/g)) used.add(f);
   for (const f of fs.readdirSync(path.join(siteDir, 'web/assets'))) {
