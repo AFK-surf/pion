@@ -6,7 +6,7 @@
 
 ## For agents
 
-1. Install: `git clone https://github.com/AFK-surf/pion && cd pion && sh scripts/install.sh`, then `export PATH="$HOME/.pion/bin:$PATH"`.
+1. Install: `git clone --depth 1 https://github.com/AFK-surf/pion && cd pion && sh scripts/install.sh`, then `export PATH="$HOME/.pion/bin:$PATH"`.
 2. Before writing code, read [`BEST_PRACTICES.md`](BEST_PRACTICES.md).
 3. Look up syntax and the standard library offline with `pionc docs`, check every edit with `pionc check --json`, and find and add packages with `pionc search` and `pionc add`.
 
@@ -19,6 +19,8 @@
 - **100% self-hosted**: pure Pion compiler (`compiler/src/`) bootstrapped from `bootstrap/pionc-seed.ssa.gz` to a bit-for-bit fixed point with a C11 toolchain and Python 3.
 
 ## Quick Start
+
+Prebuilt archives are available from [GitHub Releases](https://github.com/AFK-surf/pion/releases) (no source bootstrap required).
 
 Use a C11 toolchain and Python 3. On Windows, run the same commands in Git Bash or MSYS2 with a MinGW toolchain (GCC or llvm-mingw) on `PATH`.
 The build tries `python3`, `python`, then `py` and uses the first working Python 3 interpreter. Set `PION_PY3` to its executable path to select one explicitly.

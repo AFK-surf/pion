@@ -91,7 +91,7 @@ const text = (s) => unescape(s.replace(/<[^>]*>/g, ''));
     if (part.startsWith('pionc ')) { if (!hasCmd(part)) fail(`README "For agents" names ${part}, which pionc --help does not have`); }
     else if (part.startsWith('sh ')) { if (!here(part.slice(3))) fail(`README "For agents" runs ${part}, which is not in the repository`); }
     else if (part.startsWith('export PATH=')) { if (part !== PATH_LINE || !install.includes('export PATH=\\"$PREFIX/bin:\\$PATH\\"') || !install.includes('PREFIX="${HOME:-/tmp}/.pion"')) fail(`README "For agents" sets ${part}, not the PATH line scripts/install.sh prints`); }
-    else if (part.startsWith('git clone ')) { if (part !== 'git clone https://github.com/AFK-surf/pion') fail(`README "For agents" clones ${part}`); }
+    else if (part.startsWith('git clone ')) { if (part !== 'git clone --depth 1 https://github.com/AFK-surf/pion') fail(`README "For agents" clones ${part}`); }
     else if (part === 'cd pion') {}
     else if (/^[\w./-]+\.\w+$/.test(part)) { if (!here(part)) fail(`README "For agents" names ${part}, which is not in the repository`); }
     else fail(`README "For agents" names ${part}, which this check does not know how to verify`);
@@ -108,7 +108,7 @@ const text = (s) => unescape(s.replace(/<[^>]*>/g, ''));
     else if (/[`*]/.test(raw)) fail(`the prompt ${JSON.stringify(raw)} must copy as plain text`);
   }
   const cli = text((home.match(/id="cli">([^<]*)</) || [])[1] || '');
-  const want = `git clone https://github.com/AFK-surf/pion && cd pion && sh scripts/install.sh && ${PATH_LINE}`;
+  const want = `git clone --depth 1 https://github.com/AFK-surf/pion && cd pion && sh scripts/install.sh && ${PATH_LINE}`;
   if (cli !== want) fail(`the install command is ${JSON.stringify(cli)}, want ${JSON.stringify(want)}`);
   // The commands the questions name.
   for (const [, c] of home.matchAll(/<code>(pionc [^<]*)<\/code>/g)) if (!hasCmd(c)) fail(`the page names ${c}, which pionc --help does not have`);
