@@ -101,7 +101,7 @@ This spec is the **single source of truth** shared by `runtime/`, `vendor/qbe/`,
      - **Unique ownership after a call.** A local `x` passed to a function or method (as an argument or as the receiver) is still uniquely owned afterwards only when the body proves it, and a call is never judged more leniently than its body written in place:
        the callee must not keep `x` or a non-`Send` part of it (a top-level or `#thread_local` `let`, another parameter, a closure that is kept), must not return it, and must not put a value into it that something else may reach.
        What is not proved counts as shared: function values, a value holding one passed to a call, `dyn Trait` and trait methods, functions that call each other, bodied `extern "C" fn`s, parameters after the 63rd, and functions in another package.
-       Bodies of other packages are not inspected: only what the signature settles, the package-level `// @pion-fact * g` header (the package and its imports have no C import taking a closure, no top-level `let` that can hold a `Ptr`, nor any mutable or `Ptr`-bearing top-level `let` unless `#![forbid_unsafe]` is set, for calls without open caller-supplied code), or `// @pion-fresh` for a fresh return value, holds.
+       Bodies of other packages are not inspected: only what the signature settles, the package-level `// @pion-fact * g` header (the package and its imports have no top-level `let` that can hold a `Ptr`, nor any mutable or `Ptr`-bearing top-level `let` unless `#![forbid_unsafe]` is set, for calls without open caller-supplied code that do not reach a C import taking a closure per `// @pion-mut-global cb:...`), or `// @pion-fresh` for a fresh return value, holds.
        Calls that prove it leave `x` uniquely owned in structs, containers and methods alike within the same package.
        The body is looked at only when `x` later reaches a thread boundary, for the function as it was resolved at the call.
        - A **handle** is a `Ptr`, or an immutable `struct` whose fields are `Ptr` or `Send`, at least one being a `Ptr`: the object behind it belongs to C.
@@ -2659,7 +2659,8 @@ Process `argv`, `env_get`, and subprocesses (`CreateProcessW` for `proc_exec*`;
   A captured closure passed to C has a reference-counted header even if C never retains it.
   A named top-level function has an immortal closure object and accepts the same operations.
   To call either from C, export a Pion function such as `extern "C" fn invoke(f : (Int) -> Int, x : Int) -> Int { f(x) }` and pass the object to it.
-  The thread that passed the closure to C must perform both `pion_rc_inc(f)` and `pion_rc_dec(f)` and every call through a Pion export, even after C has retained the closure.
+  By default, the thread that passed the closure to C must perform both `pion_rc_inc(f)` and `pion_rc_dec(f)` and every call through a Pion export, even after C has retained the closure.
+  To hand it to another thread concurrently, its captures must satisfy the cross-thread rules and the passing thread must complete `pion_enter_mt` and `pion_rc_freeze` before handoff (for single-threaded sequential handoff before multi-threaded mode, see §4.2 `pion_enter_mt`).
   The same borrowing rule applies to Wasm32 host imports.
   This uses the existing closure ABI and reference counting (+0 B in `libpionrt`).
   C import return types are unchanged.

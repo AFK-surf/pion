@@ -866,3 +866,168 @@ test "extern C closure arguments keep handles through local function values unle
   let (ok, json, _) = check_one(head + "\n" + param)
   assert_true(ok, json)
 }
+
+///|
+test "quiet package stays quiet beside unused extern C closure imports, rejecting only reaching functions" {
+  let mid_src =
+    #|pub struct Decoder {
+    #|  priv p : Ptr
+    #|}
+    #|pub fn empty() -> Decoder { Decoder::{ p: ptr_null() } }
+    #|pub fn Decoder::is_empty(self : Decoder) -> Bool { self.p == ptr_null() }
+    #|pub fn is_empty_fn(d : Decoder) -> Bool { d.p == ptr_null() }
+    #|extern "C" fn keep(f : () -> Unit) -> Unit
+    #|extern "C" fn use_p(p : Ptr) -> Unit
+    #|pub struct Sink { put : (() -> Unit) -> Unit }
+    #|pub trait Do { fn run(self : Self) -> Unit }
+    #|impl Do for Decoder {
+    #|  fn run(self : Decoder) -> Unit { unsafe { keep(fn() { unsafe { use_p(self.p) } }) } }
+    #|}
+    #|pub fn later(f : () -> Unit) -> Unit { unsafe { keep(f) } }
+    #|pub fn hold(d : Decoder) -> Unit { unsafe { keep(fn() { unsafe { use_p(d.p) } }) } }
+    #|pub fn Decoder::hold_m(self : Decoder) -> Unit { unsafe { keep(fn() { unsafe { use_p(self.p) } }) } }
+    #|pub fn hold_alias(d : Decoder) -> Unit { let k = fn(f : () -> Unit) -> Unit { unsafe { keep(f) } }; k(fn() { unsafe { use_p(d.p) } }) }
+    #|pub fn hold_struct(d : Decoder) -> Unit { let s = Sink::{ put: fn(f : () -> Unit) -> Unit { unsafe { keep(f) } } }; (s.put)(fn() { unsafe { use_p(d.p) } }) }
+    #|pub fn hold_nested(d : Decoder) -> Unit { let f = fn() { unsafe { keep(fn() { unsafe { use_p(d.p) } }) } }; f() }
+    #|pub fn hold_generic[T](x : T, d : Decoder) -> Unit { let _ = x; later(fn() { unsafe { use_p(d.p) } }) }
+    #|pub fn hold_trait(d : Decoder) -> Unit { d.run() }
+    #|pub fn hold_default_def(d : Decoder, k : (() -> Unit) -> Unit = fn(f) { unsafe { keep(f) } }) -> Unit { k(fn() { unsafe { use_p(d.p) } }) }
+    #|pub fn hold_default_call(d : Decoder) -> Unit { hold_default_def(d) }
+    #|extern "C" fn prepare_p(p : Ptr) -> Ptr
+    #|struct Stmt { q : Ptr }
+    #|fn reg(d : Decoder) -> Int { hold(d); 0 }
+    #|fn count(d : Decoder) -> Int { if d.is_empty() { 1 } else { 0 } }
+    #|fn Int::watch(d : Decoder) -> Int { reg(d) }
+    #|fn prepare(d : Decoder) -> Stmt { Stmt::{ q: unsafe { prepare_p(d.p) } } }
+    #|fn run_stmt(move s : Stmt) -> Unit { unsafe { keep(fn() { unsafe { use_p(s.q) } }) } }
+    #|pub fn default_count(d : Decoder, n : Int = count(d)) -> Int { let _ = d; n }
+    #|pub fn default_reg(d : Decoder, n : Int = reg(d)) -> Int { let _ = d; n }
+    #|pub fn Decoder::default_reg_m(self : Decoder, n : Int = reg(self)) -> Int { let _ = self; n }
+    #|pub fn hold_builtin_type(d : Decoder) -> Int { Int::watch(d) }
+    #|pub fn hold_same_name(d : Decoder) -> Int { let mut reg = 0; reg = reg(d); reg }
+    #|pub fn hold_derived(d : Decoder) -> Unit { let s = prepare(d); run_stmt(move s) }
+  let mid = cu_check("mid", [("mid.pion", mid_src)], [])
+  assert_eq(mid.diagnostics.length(), 0)
+  let mid_stub = emit_pion_stub_ex_tc(mid.pkg, mid.tc, "", "")
+  assert_true(mid_stub.contains("// @pion-fact * g"), "mid must keep *:g:\n" + mid_stub)
+  assert_true(!mid_stub.contains("m:Decoder::is_empty"), "is_empty must not carry cb: mark:\n" + mid_stub)
+  assert_true(!mid_stub.contains("f:is_empty_fn"), "is_empty_fn must not carry cb: mark:\n" + mid_stub)
+  assert_true(mid_stub.contains(":f:hold\n"), "hold must carry cb: mark:\n" + mid_stub)
+  assert_true(mid_stub.contains(":m:Decoder::hold_m\n"), "Decoder::hold_m must carry cb: mark:\n" + mid_stub)
+  let cases = [
+    ("let d = mid::empty(); if !d.is_empty() { return 1 }; let m = Mutex::new(move d); if m.with_lock(fn(x) { x.is_empty() }) { 0 } else { 1 }", true),
+    ("let d = mid::empty(); if !mid::Decoder::is_empty(d) { return 1 }; let _ = Mutex::new(move d); 0", true),
+    ("let d = mid::empty(); if !mid::is_empty_fn(d) { return 1 }; let _ = Mutex::new(move d); 0", true),
+    ("let d = mid::empty(); mid::hold(d); let _ = Mutex::new(move d); 0", false),
+    ("let d = mid::empty(); d.hold_m(); let _ = Mutex::new(move d); 0", false),
+    ("let d = mid::empty(); mid::Decoder::hold_m(d); let _ = Mutex::new(move d); 0", false),
+    ("let d = mid::empty(); mid::hold_alias(d); let _ = Mutex::new(move d); 0", false),
+    ("let d = mid::empty(); mid::hold_struct(d); let _ = Mutex::new(move d); 0", false),
+    ("let d = mid::empty(); mid::hold_nested(d); let _ = Mutex::new(move d); 0", false),
+    ("let d = mid::empty(); mid::hold_generic(1, d); let _ = Mutex::new(move d); 0", false),
+    ("let d = mid::empty(); mid::hold_trait(d); let _ = Mutex::new(move d); 0", false),
+    ("let d = mid::empty(); mid::hold_default_def(d); let _ = Mutex::new(move d); 0", false),
+    ("let d = mid::empty(); mid::hold_default_call(d); let _ = Mutex::new(move d); 0", false),
+    // A default value runs in the call; only one that reaches the import counts.
+    ("let d = mid::empty(); let _ = mid::default_count(d); let _ = Mutex::new(move d); 0", true),
+    ("let d = mid::empty(); let _ = mid::default_reg(d); let _ = Mutex::new(move d); 0", false),
+    ("let d = mid::empty(); let _ = d.default_reg_m(); let _ = Mutex::new(move d); 0", false),
+    // `Type::f` of a built-in type.
+    ("let d = mid::empty(); let _ = mid::hold_builtin_type(d); let _ = Mutex::new(move d); 0", false),
+    // A local that is not a function does not take the call.
+    ("let d = mid::empty(); let _ = mid::hold_same_name(d); let _ = Mutex::new(move d); 0", false),
+    // C keeps an object made from the handle, given away with `move`.
+    ("let d = mid::empty(); mid::hold_derived(d); let _ = Mutex::new(move d); 0", false),
+  ]
+  for ip in [cu_import(mid), cu_stub(mid, [])] {
+    for row in cases {
+      let (body, allowed) = row
+      let cr = cu_check("app", [("app.pion", "import \"mid\"\npub fn run() -> Int { " + body + " }\n")], [ip])
+      let ds = cr.diagnostics
+      assert_true(if allowed { ds.length() == 0 } else { ds.length() == 1 && ds[0].code == "E_NOT_SEND" }, body + "\n" + check_result_to_json(ds))
+    }
+  }
+}
+
+///|
+test "quiet package with transitive C callback import (app -> mid -> aio, borrow and move f)" {
+  let aio_src =
+    #|extern "C" fn keep(f : () -> Unit) -> Unit
+    #|pub fn start_borrow(f : () -> Unit) -> Unit { unsafe { keep(f) } }
+    #|pub fn start_move(move f : () -> Unit) -> Unit { unsafe { keep(f) } }
+  let aio = cu_check("aio", [("aio.pion", aio_src)], [])
+  assert_eq(aio.diagnostics.length(), 0)
+  let aio_src_ip = cu_import(aio)
+  let aio_stub_ip = cu_stub(aio, [])
+  assert_true(emit_pion_stub_ex_tc(aio.pkg, aio.tc, "", "").contains("// @pion-fact * g"), "aio must keep *:g")
+  let mid_src =
+    #|import "aio"
+    #|extern "C" fn use_p(p : Ptr) -> Unit
+    #|pub struct Decoder {
+    #|  priv p : Ptr
+    #|}
+    #|pub fn empty() -> Decoder { Decoder::{ p: ptr_null() } }
+    #|pub fn Decoder::is_empty(self : Decoder) -> Bool { self.p == ptr_null() }
+    #|fn helper(d : Decoder) -> Unit { aio::start_borrow(fn() { unsafe { use_p(d.p) } }) }
+    #|pub fn hold_via_aio(d : Decoder) -> Unit { aio::start_borrow(fn() { unsafe { use_p(d.p) } }) }
+    #|pub fn Decoder::hold_via_aio_m(self : Decoder) -> Unit { aio::start_borrow(fn() { unsafe { use_p(self.p) } }) }
+    #|pub fn hold_via_aio_two_hop(d : Decoder) -> Unit { helper(d) }
+    #|pub fn hold_via_aio_val(d : Decoder) -> Unit { let k = aio::start_borrow; k(fn() { unsafe { use_p(d.p) } }) }
+    #|pub fn hold_via_aio_generic[T](x : T, d : Decoder) -> Unit { let _ = x; aio::start_borrow(fn() { unsafe { use_p(d.p) } }) }
+    #|pub fn pass_send_move(move f : () -> Unit) -> Unit { aio::start_move(f) }
+  // An import alias named like a type of the package does not hide the type's functions.
+  let alias_src =
+    #|import "aio" as Reg
+    #|extern "C" fn use_p(p : Ptr) -> Unit
+    #|pub struct Decoder { priv p : Ptr }
+    #|struct Reg { n : Int }
+    #|pub fn empty() -> Decoder { Decoder::{ p: ptr_null() } }
+    #|fn Reg::add(d : Decoder) -> Unit { Reg::start_borrow(fn() { unsafe { use_p(d.p) } }) }
+    #|pub fn hold_alias_type(d : Decoder) -> Unit { Reg::add(d) }
+  let alias = cu_check("alias", [("alias.pion", alias_src)], [aio_src_ip])
+  assert_true(alias.diagnostics.length() == 0, check_result_to_json(alias.diagnostics))
+  for ip in [cu_import(alias), cu_stub(alias, [aio_src_ip])] {
+    let cr = cu_check("app", [("app.pion", "import \"alias\"\npub fn run() -> Int { let d = alias::empty(); alias::hold_alias_type(d); let _ = Mutex::new(move d); 0 }\n")], [ip])
+    assert_true(cr.diagnostics.length() == 1 && cr.diagnostics[0].code == "E_NOT_SEND", check_result_to_json(cr.diagnostics))
+  }
+  // Capturing a handle in a `move` closure param is rejected when checking `mid`.
+  let bad_mid = cu_check("mid", [("mid.pion", mid_src + "\npub fn sneaky_move(d : Decoder) -> Unit { aio::start_move(fn() { unsafe { use_p(d.p) } }) }\n")], [aio_src_ip])
+  assert_true(bad_mid.diagnostics.length() == 1 && bad_mid.diagnostics[0].code == "E_NOT_SEND", check_result_to_json(bad_mid.diagnostics))
+  // Valid `mid` checked against both source and stub `aio`; `app` checked against both source and stub `mid`.
+  for mode in [0, 1] {
+    let aio_ip = if mode == 0 { aio_src_ip } else { aio_stub_ip }
+    let mid = cu_check("mid", [("mid.pion", mid_src)], [aio_ip])
+    assert_eq(mid.diagnostics.length(), 0)
+    let mid_stub = emit_pion_stub_ex_tc(mid.pkg, mid.tc, "", "")
+    assert_true(mid_stub.contains("// @pion-fact * g"), mid_stub)
+    assert_true(!mid_stub.contains("m:Decoder::is_empty"), mid_stub)
+    let mid_ip = if mode == 0 { cu_import(mid) } else { cu_stub(mid, [aio_ip]) }
+    let cases = [
+      ("let d = mid::empty(); if !d.is_empty() { return 1 }; let _ = Mutex::new(move d); 0", true),
+      ("let d = mid::empty(); mid::hold_via_aio(d); let _ = Mutex::new(move d); 0", false),
+      ("let d = mid::empty(); d.hold_via_aio_m(); let _ = Mutex::new(move d); 0", false),
+      ("let d = mid::empty(); mid::hold_via_aio_two_hop(d); let _ = Mutex::new(move d); 0", false),
+      ("let d = mid::empty(); mid::hold_via_aio_val(d); let _ = Mutex::new(move d); 0", false),
+      ("let d = mid::empty(); mid::hold_via_aio_generic(1, d); let _ = Mutex::new(move d); 0", false),
+    ]
+    for row in cases {
+      let (body, allowed) = row
+      let cr = cu_check("app", [("app.pion", "import \"mid\"\npub fn run() -> Int { " + body + " }\n")], [mid_ip])
+      let ds = cr.diagnostics
+      assert_true(if allowed { ds.length() == 0 } else { ds.length() == 1 && ds[0].code == "E_NOT_SEND" }, "mode=" + mode.to_string() + " " + body + "\n" + check_result_to_json(ds))
+    }
+    let pm = cu_check("app", [("app.pion", "import \"mid\"\npub fn run() -> Int { let d = mid::empty(); mid::pass_send_move(fn() { let _ = d.is_empty() }); let _ = Mutex::new(move d); 0 }\n")], [mid_ip])
+    assert_true(pm.diagnostics.length() >= 1 && pm.diagnostics[0].code == "E_NOT_SEND" && pm.diagnostics[0].message.contains("`move` parameter"), "mode=" + mode.to_string() + " pass_send_move\n" + check_result_to_json(pm.diagnostics))
+    // `#![forbid_unsafe]` intermediate package importing `aio` stays quiet for untouched functions.
+    let safe_mid = cu_check("safe_mid", [("safe_mid.pion", "#![forbid_unsafe]\nimport \"aio\"\npub struct Tok { priv p : Ptr }\nlet CALLS : AtomicInt = AtomicInt::new(0)\npub fn mk() -> Tok { Tok::{ p: ptr_null() } }\npub fn ping(t : Tok) -> Int { let _ = t; CALLS.fetch_add(1) }\npub fn hold_tok(t : Tok) -> Unit { aio::start_borrow(fn() { let _ = t }) }\n")], [aio_ip])
+    assert_eq(safe_mid.diagnostics.length(), 0)
+    let safe_stub = emit_pion_stub_ex_tc(safe_mid.pkg, safe_mid.tc, "", "")
+    assert_true(safe_stub.contains("// @pion-fact * g"), safe_stub)
+    assert_true(safe_stub.contains(":f:hold_tok\n"), safe_stub)
+    let safe_ip = if mode == 0 { cu_import(safe_mid) } else { cu_stub(safe_mid, [aio_ip]) }
+    let sm_ok = cu_check("app", [("app.pion", "import \"safe_mid\"\npub fn run() -> Mutex[safe_mid::Tok] { let t = safe_mid::mk(); let _ = safe_mid::ping(t); Mutex::new(move t) }\n")], [safe_ip, aio_ip])
+    assert_true(sm_ok.diagnostics.length() == 0, check_result_to_json(sm_ok.diagnostics))
+    let sm_bad = cu_check("app", [("app.pion", "import \"safe_mid\"\npub fn run() -> Mutex[safe_mid::Tok] { let t = safe_mid::mk(); safe_mid::hold_tok(t); Mutex::new(move t) }\n")], [safe_ip, aio_ip])
+    assert_true(sm_bad.diagnostics.length() == 1 && sm_bad.diagnostics[0].code == "E_NOT_SEND", check_result_to_json(sm_bad.diagnostics))
+  }
+}

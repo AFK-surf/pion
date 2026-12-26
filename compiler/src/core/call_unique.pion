@@ -103,13 +103,13 @@ fn uc_name(tc : TypeChecker, cal : UcCallee) -> String {
 ///|
 /// Fact `kind` of `cal`. Bodies of another package are not inspected: only what
 /// its signature settles, the package-level `*:g` header (no top-level `let`
-/// holding `Ptr`), or an existing `// @pion-fresh` mark for `w`, holds.
+/// holding `Ptr`, and no `cb:` reachability in `mut_global_exports`), or `// @pion-fresh`.
 fn uc_holds(tc : TypeChecker, cal : UcCallee, kind : String) -> Bool {
   let name = cal.key + ":" + kind
   let ip = match cal.ip { Some(ip) => ip; None => return fact_holds(tc, name) }
   if kind == "g" {
     if uc_takes_no_ptr(ip.tc, cal.fi) { return true }
-    if (if ip.tc.from_stub { ip.tc.stub_fresh.contains(EVERY_FN + ":g") } else { uc_pkg_quiet(ip.tc) }) && !uc_brings_code(ip.tc, cal.fi) {
+    if (if ip.tc.from_stub { ip.tc.stub_fresh.contains(EVERY_FN + ":g") } else { uc_pkg_quiet(ip.tc) }) && !uc_brings_code(ip.tc, cal.fi) && !mg_has_cb_export(ip.tc, cal.key) {
       return true
     }
   }
@@ -2231,7 +2231,7 @@ fn uc_lost_text(tc : TypeChecker, lost : UniqLost) -> String {
         if a.kind == "w" {
           return "it is the result of " + f + at + ", which is in another package so its body is not checked here; wrap the call or copy the value before moving it across threads"
         } else if a.kind == "g" {
-          return "it is passed to " + f + at + ", which is in another package (whose body is not checked here and whose package may hold a `Ptr` in top-level state or run caller-supplied code); move the handle into a `Mutex` before calling it, or wrap the operation in the same package"
+          return "it is passed to " + f + at + ", which is in another package (whose body is not checked here and whose package may hold a `Ptr` in top-level state, reach a C import taking a closure, or run caller-supplied code); move the handle into a `Mutex` before calling it, or wrap the operation in the same package"
         } else {
           return "it is passed to " + f + at + ", which is in another package so how it uses this value is not checked here; move it into a `Mutex` before calling it, pass a copy, or call a helper in the same package"
         }
@@ -2300,16 +2300,13 @@ fn uc_can_stash_unsafe(tc : TypeChecker, t : Ty, visiting : Array[String]) -> Bo
 }
 
 ///|
-/// Whether this package and its dependencies have no top-level place to
-/// store a `Ptr` and no C import that could keep a closure containing it.
-/// If so, only caller-supplied code might keep it (`*:g`).
+/// Whether no top-level `let` of the package, or of any it uses, has a place a
+/// `Ptr` could be written to: then no function without open caller-supplied code
+/// or a C callback import can store a `Ptr` in top-level state (`*:g`).
 fn uc_pkg_quiet(tc : TypeChecker) -> Bool {
   if tc.fn_facts.quiet == 0 {
     let mut quiet = true
     let has_unsafe = !tc.fn_facts.pkg_forbid_unsafe
-    for n in tc.extern_fns.keys() {
-      if tc.extern_fns.get(n) is Some(ei) && uc_c_callback(ei) { quiet = false; break }
-    }
     for n in tc.consts.keys() {
       match tc.consts.get(n) {
         Some(t) if (if has_unsafe { uc_can_stash_unsafe(tc, t, []) } else { uc_takes_ptr(tc, t) }) => { quiet = false; break }
