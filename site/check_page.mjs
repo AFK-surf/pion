@@ -153,7 +153,7 @@ for (const [name, html] of [['/', home], ['/invar/', invar]]) {
     }
     // The picture a link is shown with: asked for whole, from outside, and as big as the page says.
     const say = (k) => html.match(new RegExp(`<meta property="og:image${k}" content="([^"]+)">`))?.[1] ?? '';
-    const pic = say('').match(/^https:\/\/pion\.run\/assets\/([\w-]+\.png)$/)?.[1];
+    const pic = say('').match(/^https:\/\/pion\.run\/assets\/([\w-]+\.png)(?:\?v=\d+)?$/)?.[1];
     if (!pic || !fs.existsSync(path.join(dist, 'assets', pic))) fail(`${dir || '/'} has no link picture in the build`);
     else {
       const b = fs.readFileSync(path.join(dist, 'assets', pic));
