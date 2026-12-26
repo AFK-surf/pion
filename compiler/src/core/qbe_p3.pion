@@ -7187,6 +7187,7 @@ pub fn emit_qbe_test_package_target_release_opts(
   }
 
   let emit_native_timed = test_decls.length() > 0 && !g.target_wasm
+  let emit_claims = emit_native_timed && !g.target_name.ends_with("_win")
   let sid_tab_s = if emit_native_timed {
     qbe_intern_string(g, "\t").to_string()
   } else {
@@ -7233,6 +7234,63 @@ pub fn emit_qbe_test_package_target_release_opts(
     }
     out.write_string("}\n\n")
   }
+  if emit_claims {
+    // With a claim pipe, a test starts only for a record read from it: the runner
+    // takes back the ones it gives to another process. `%m`: `-3`, then the pipe.
+    // A failed read ends the process with code 1: it must not pass for the end of
+    // file, since the tests left have not run. So does one that would wait: all
+    // records were written before the start, so a test put another file there.
+    out.write_string(
+      #|function w $__pion_test_more(l %m, l %i, l %n) {
+      #|@start
+      #|    %b =l alloc4 4
+      #|    %q =l alloc4 8
+      #|    %p =l add %m, 4
+      #|    %fd =w loadw %p
+      #|    %y =w csltl %i, %n
+      #|    %c =w cnew %fd, 0
+      #|    %c =w and %c, %y
+      #|    jnz %c, @rd, @end
+      #|@rd
+      #|    storew %fd, %q
+      #|    %e =l add %q, 4
+      #|    storew 1, %e
+      #|    %now =w call $poll(l %q, l 1, w 0)
+      #|    %now =w ceqw %now, 1
+      #|    jnz %now, @get, @bad
+      #|@get
+      #|    %r =l call $read(w %fd, l %b, l 4)
+      #|    %got =w ceql %r, 4
+      #|    jnz %got, @end, @no
+      #|@no
+      #|    %y =w copy 0
+      #|    %bad =w cnel %r, 0
+      #|    jnz %bad, @bad, @end
+      #|@bad
+      #|    call $exit(w 1)
+      #|    hlt
+      #|@end
+      #|    ret %y
+      #|}
+      #|
+      #|function w $__pion_test_claims(l %m, l %idx, l %tok) {
+      #|@start
+      #|    %s =l loadl %tok
+      #|    %t =w cnel %s, 0
+      #|    %c =w csltl %idx, -4
+      #|    %y =w and %t, %c
+      #|    jnz %y, @set, @end
+      #|@set
+      #|    %fd =l sub -2, %idx
+      #|    %p =l add %m, 4
+      #|    storew %fd, %p
+      #|@end
+      #|    ret %y
+      #|}
+      #|
+      #|
+    )
+  }
 
   out.write_string("export function w $main(w %argc, l %argv) {\n@start\n")
   out.write_string("    %ok_slot =l alloc4 4\n")
@@ -7240,7 +7298,7 @@ pub fn emit_qbe_test_package_target_release_opts(
     out.write_string("    %ai_slot =l alloc8 8\n")
     out.write_string("    %tok_slot =l alloc8 8\n")
     if emit_native_timed {
-      out.write_string("    %tm_s =l alloc4 4\n")
+      out.write_string("    %tm_s =l alloc8 8\n")
       out.write_string("    %t0_s =l alloc8 8\n")
     }
     out.write_string("    %all_argc_slot =l alloc8 8\n")
@@ -7251,7 +7309,7 @@ pub fn emit_qbe_test_package_target_release_opts(
   if test_decls.length() > 0 {
     out.write_string("    storel 0, %tok_slot\n")
     if emit_native_timed {
-      out.write_string("    storew 0, %tm_s\n")
+      out.write_string("    storel 0, %tm_s\n")
     }
     out.write_string("    storel 2, %all_argc_slot\n")
     out.write_string("    %argc_l =l extsw %argc\n")
@@ -7294,7 +7352,11 @@ pub fn emit_qbe_test_package_target_release_opts(
     out.write_string("    jmp @loop_hdr\n")
     out.write_string("@loop_hdr\n")
     out.write_string("    %ai =l loadl %ai_slot\n")
-    out.write_string("    %more =w csltl %ai, %argc_l\n")
+    if emit_claims {
+      out.write_string("    %more =w call $__pion_test_more(l %tm_s, l %ai, l %argc_l)\n")
+    } else {
+      out.write_string("    %more =w csltl %ai, %argc_l\n")
+    }
     out.write_string("    jnz %more, @loop_body, @done\n")
     out.write_string("@loop_body\n")
     out.write_string("    %ai_next =l add %ai, 1\n")
@@ -7326,12 +7388,16 @@ pub fn emit_qbe_test_package_target_release_opts(
     out.write_string("    call %fn_a" + call_args + "\n")
     out.write_string("    jmp @run_all_hdr\n")
     out.write_string("@dispatch_0\n")
-    out.write_string("    %ge0 =w csgel %idx, 0\n")
-    out.write_string("    jnz %ge0, @dispatch_hi, @fail\n")
-    out.write_string("@dispatch_hi\n")
-    out.write_string("    %lt_n =w csltl %idx, ")
+    out.write_string("    %in_t =w cultl %idx, ")
     out.write_string(n_tests_s)
-    out.write_string("\n    jnz %lt_n, @dispatch_call, @fail\n")
+    if emit_claims {
+      out.write_string("\n    jnz %in_t, @dispatch_call, @claims\n")
+      out.write_string("@claims\n")
+      out.write_string("    %cl =w call $__pion_test_claims(l %tm_s, l %idx, l %tok_slot)\n")
+      out.write_string("    jnz %cl, @loop_hdr, @fail\n")
+    } else {
+      out.write_string("\n    jnz %in_t, @dispatch_call, @fail\n")
+    }
     out.write_string("@dispatch_call\n")
     out.write_string("    %off_d =l shl %idx, 3\n")
     out.write_string("    %tbl_d =l copy $__pion_test_fns\n")

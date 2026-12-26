@@ -1,0 +1,57 @@
+///|
+/// A piece whose process ended with `code` after writing a token for each of
+/// `toks`: a test that ended, or, last, the end of the process (`""`).
+fn split_piece(start : Int, count : Int, toks : Array[String], code : Int) -> DrvSplitPiece {
+  let raw = StringBuilder()
+  for t in toks {
+    raw.write_string("TOK" + t + "\n")
+  }
+  raw.write_string("0000")
+  DrvSplitPiece::{ start: start, count: count, tok: "TOK", code: code, raw: raw.to_string() }
+}
+
+///|
+test "pieces of a divided batch are judged in test order and always to an end" (w : World) {
+  let judge = fn(pieces : Array[DrvSplitPiece]) -> Int { drv_split_judge(w, pieces.to_imm(), true, false).0 }
+  let first = split_piece(0, 2, ["\t1", "\t1", ""], 0)
+  let rest = split_piece(2, 3, ["\t1", "\t1", "\t1", ""], 0)
+  assert_eq(judge([rest, first]), 0)
+  // An empty piece in front of the one that has its tests.
+  assert_eq(judge([split_piece(0, 0, [""], 0), first]), 0)
+  // No piece holds test 1, and none holds test 0.
+  assert_eq(judge([split_piece(0, 1, ["\t1", ""], 0), split_piece(2, 1, ["\t1", ""], 0)]), 1)
+  assert_eq(judge([split_piece(1, 1, ["\t1", ""], 0)]), 1)
+  // Test 3 of five fails, or ends its process with exit code 0; the process
+  // fails at exit; it does not start.
+  assert_eq(judge([first, split_piece(2, 3, ["\t1"], 1)]), 2 + 2 * 3)
+  assert_eq(judge([first, split_piece(2, 3, ["\t1"], 0)]), 3 + 2 * 3)
+  assert_eq(judge([first, split_piece(2, 3, ["\t1", "\t1", "\t1"], 1)]), 2 + 2 * 5)
+  let lost = DrvSplitPiece::{ start: 2, count: 3, tok: "TOK", code: 127, raw: "" }
+  assert_eq(judge([first, lost]), 1)
+  // Test 1 fails: whatever the later piece did, its tests run again.
+  let bad = split_piece(0, 2, ["\t1"], 1)
+  assert_eq(judge([bad, rest]), 2 + 2 * 1)
+  assert_eq(judge([lost, bad]), 2 + 2 * 1)
+  // The process read an end of file too early, and says so with a last token
+  // after one or two of three tests; or it ran more than it was left.
+  for code in [0, 7] {
+    assert_eq(judge([first, split_piece(2, 3, ["\t1", ""], code)]), 1)
+  }
+  assert_eq(judge([first, split_piece(2, 3, ["\t1", "\t1", ""], 0)]), 1)
+  assert_eq(judge([first, split_piece(2, 3, ["\t1", "\t1", ""], 7)]), 2 + 2 * 5)
+  assert_eq(judge([first, split_piece(2, 3, ["\t1", "\t1", "\t1", "\t1", ""], 0)]), 1)
+}
+
+///|
+test "the times of a divided batch are in test order, up to a failure" (w : World) {
+  let timed = fn(pieces : Array[DrvSplitPiece]) -> String {
+    let (rc, csv, _) = drv_split_judge(w, pieces.to_imm(), true, true)
+    rc.to_string() + ":" + csv
+  }
+  let first = split_piece(0, 2, ["\t10", "\t20", ""], 0)
+  let rest = split_piece(2, 2, ["\t30", "\t40", ""], 0)
+  assert_eq(timed([rest, first]), "0:10,20,30,40")
+  assert_eq(timed([split_piece(2, 2, ["\t30"], 1), first]), "8:10,20,30")
+  assert_eq(timed([rest, split_piece(0, 2, ["\t10"], 1)]), "4:10")
+  assert_eq(drv_split_judge(w, [first, rest].to_imm(), true, false).1, "")
+}

@@ -3001,9 +3001,15 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
   `ceil(N / 16)` batches for `17 <= N <= 1024`;
   `64` batches of 16–128 tests each for `1025 <= N <= 8192`;
   and `ceil(N / 128)` batches of at most 128 tests each for `N > 8192` (test `i` goes to batch `i % num_batches`;
-  `bin -2 <token> -1` remains accepted for direct binary invocation), independent of `--jobs` so batch boundaries and `--json` output stay byte-for-byte identical for any `--jobs`. Tests within the same batch share process state.
+  `bin -2 <token> -1` remains accepted for direct binary invocation), independent of `--jobs` so batch boundaries and `--json` output stay byte-for-byte identical for any `--jobs`. Tests within the same batch share process state, unless the batch is divided while it runs (below): then each process runs a consecutive part of the planned batch.
   For a parallel run of a package with at least 2 batches, the runner may dispatch whole batches longest first using elapsed times from a previous successful run with the same ordered test selection.
   These optional hints live in `$PION_CACHE_DIR/test-schedule/`; missing or invalid history falls back to batch order and never decides which tests execute.
+  A parallel native run without `--events` divides a slow batch while it runs: once no unit waits and a run worker is idle, that worker takes the tests a batch running for 500 ms has not started (all but the first if it has started none), and runs them as a batch of its own, which may be divided again.
+  The process they are taken from finishes the test it is in and starts no other, so every test starts once; `--run-jobs 1` and Windows never divide a batch.
+  Text and `--json` output stay those of the planned batch (`--timings` aside): the pieces are read in test order, and after a failure the later ones are discarded and their tests run again like the unstarted tests of any failed batch.
+  So which tests share a process state depends on how long they take: a test must not rely on an earlier one of its planned batch.
+  The runner passes such a process `bin -3 <token> -<fd + 2> <i0> ... <ik>` (`fd >= 3`;
+  `-3` puts a time after each test's token, so the final one is not taken for a test's): before each test it reads one 4-byte record from pipe `fd`, ends as after its last test at end of file, and exits non-zero when the read fails or would wait (a test closed or replaced `fd`), since the tests left have not run.
   On the explicit-index token form (`bin -2 <token> <i0> ... <ik>`), the test harness flushes `<token>\n` after every completed test plus one final `<token>\n` upon reaching `@done` (whereas `bin -2 <token> -1` emits only the final `@done` token). If a batch exits non-zero (panic,
   assertion failure, crash, or non-zero exit) or exits `0` early without emitting all `K + 1` tokens (e.g. a test calling `exit(0)` / `_Exit(0)`),
   the runner counts the exact completed prefix `m` (`0 <= m < K`) in `O(1)`: tests `0..m-1` are accepted immediately without re-running (keeping their flushed stdout prefix and discarding any partial stdout from test `m`),
@@ -3011,7 +3017,8 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
   or when a continuation batch fails again at local index `0` to circuit-break all-fail batches straight to parallel Phase 3 isolation);
   a batch process that exits non-zero after all `K` tests completed (`m >= K`: an `atexit` handler, a crash in teardown) and a batch process that could not start isolate the whole batch.
   When a test fails or exits `0` early in a shared batch but passes in Phase 3 isolation, `pionc test` prints a `warning:` diagnostic to stderr in deterministic job/test order (naming the test, failure kind / prior-test count, and isolated rerun duration) so shared mutable global state or early exits are surfaced immediately.
-  The warning then lists the tests that ran before it in that batch process, in execution order (`; batch prior: [a, b]`; over 16, the first 8, `... (+K more)` and the last 8),
+  The warning then lists the tests before it in the planned batch, in execution order, whichever process of a divided batch ran them (`; batch prior: [a, b]`;
+  over 16, the first 8, `... (+K more)` and the last 8),
   and what the batch run printed when it failed (`; batch error: <line>`, at most 512 bytes): the last non-empty stderr line of the batch process (a panic's `pion panic at <file>:<line>: <msg>`;
   where that line is a sanitizer's `==<pid>==ABORTING`, the last `SUMMARY:` line of a sanitizer among the last 4 KiB instead), else `exit status N` or `killed by signal N (exit status 128+N)`;
   an early `exit(0)` is `exited 0 without returning`, followed by `: <line>` when stderr had one (the bare form is left out of the warning, which already says it).
