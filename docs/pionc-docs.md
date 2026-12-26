@@ -38,7 +38,7 @@ Explicit param/return types:
 `42` Int (32-bit), `42L` Int64, `42U` UInt, `3.14` Double, `1.5f` Float, `b'a'` Byte, `'a'` Char; UTF-8 `"x=\{e}"`; raw lines `#|`.
 
 ### control_flow | if,while,for,loop,break,continue,guard | §3.3 | if / while / for / guard
-`if c { a } else { b }` expr; `for i in 0..n` (`0..=n` closed), `for i, x in arr`, `while c { }`, `guard n > 0 else { return 0 }`. No tuple pattern in `for`: `for p in pairs { let (a, b) = p }`.
+`if c { a } else { b }` expr; `for i in 0..n` (`0..=n` closed), `for i, x in arr`, `while c { }`, `guard n > 0 else { return 0 }`. No tuple pattern in `for`: `for p in pairs { let (a, b) = p }`. See `closures`.
 
 ### match | pattern,patterns,is,exhaustive | §3.3 | match, patterns, `is`
 `match v { Some(s) if s != "" => 1, _ => 0 }`, exhaustive (`E_NON_EXHAUSTIVE`); `if v is Some(x) { }` binds.
@@ -47,7 +47,10 @@ Explicit param/return types:
 `r?`: `Result[T, E]` in `Result[_, E2]` fn (single-hop `#into` on `E`), `Option[T]` in `Option[_]`. Discarded `Result`: `E_UNHANDLED_RESULT` (`let _ = r`).
 
 ### closures | closure,lambda,fn_value | §3.3 | Closures and function values
-`fn(x : Int) -> Int { x + 1 }`; `(Int) -> Int`; captures immutable bindings by value.
+`fn(x : Int) -> Int { x + 1 }`; `(Int) -> Int`; captures immutable bindings by value, shares a `let mut` and so the `i` of `for i = 0; ...`: `for i in 0..<n` has one a round. Cannot call itself: write a top-level `fn`.
+
+### tags | jsx,element,component,attribute | §3.3 | `<Tag ... />`
+`<Card title="a" n={2} open on_press=>{ save() }>...</Card>` calls `Card(parent, title="a", n=2, open=true, on_press=fn() { save() }, children=fn(p) { ... })`; `in={v}` names another `parent`.
 
 ### mut_params | mut,inout,mut_self | §3.4 | `mut` (in-out) parameters
   fn bump(mut c : Counter, by : Int) -> Unit { c.n = c.n + by }
@@ -146,7 +149,7 @@ Explicit casts (`to_int64()`, `to_double()`); `to_string(radix=16)`; `Int::unsaf
 `StringBuilder()`, `StringBuilder::with_capacity(n)`.
 
 ### Array | vec,list | §4.2 | Array[T]
-`[1, 2]`, `Array::new()`, `Array::make(n, v)`; `pop() -> Option[T]`, `remove(i) -> T`, `insert(i, v)`, `index_of(v) -> Option[Int]`. `sort()` (`Int`/`Int64`/`String`; int introsort, worst `O(n log n)`) not `#verify`-able.
+`[1, 2]`, `Array::new()`, `Array::make(n, v)`; `pop() -> Option[T]`, `remove(i) -> T`, `insert(i, v)`, `index_of(v) -> Option[Int]`. No `map`, `filter`: write a `for` loop. `sort()` (`Int`/`Int64`/`String`; int introsort, worst `O(n log n)`) not `#verify`-able.
 
 ### FixedArray | fixed_array | §3.3 | FixedArray[T]
 `FixedArray::make(n, v)`, `FixedArray::makei(n, f)`, `FixedArray::from_array(a)`.
