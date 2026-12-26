@@ -3228,21 +3228,132 @@ test "cstub: assembly that may read a file" {
 test "cstub: compile flags that are known to hide no input" {
   for fl in [
     "@a.rsp", "-Wa,--noexecstack,@a", "-Wa,more.s", "-Xassembler", "-include-pch", "-fprofile-use=p", "-fplugin=x.so",
-    "--config=c", "-ivfsoverlay", "-iprefix", "-iwithprefix", "-iwithprefixbefore", "-idirafter", "-Wp,-I,x", "-Wp,-DX", "-B/t",
+    "--config=c", "-ivfsoverlay", "-iprefix", "-iwithprefix", "-iwithprefixbefore", "-imultilib", "-Wp,-I,x", "-Wp,-DX", "-B/t",
     "--include-directory=/i", "--include=x.h", "--sysroot=/s", "-isysroot", "-F/f", "-Xpreprocessor", "-Xclang", "-x", "-specs=s",
     "-fmodule-file=m", "-fopt-info=/x", "-mllvm", "x.o",
   ] {
     debug_assert(drv_cstub_known_flag(fl, false) == 0, fl)
   }
-  for fl in ["-I/a@b", "-isystem/i", "-Wa,--noexecstack", "-fprofile-generate", "-Os", "-DX=@", "-fPIC", "-mavx2", "-std=c11", "-Wall", "-pthread"] {
+  for fl in ["-I/a@b", "-isystem/i", "-idirafter/after", "-Wa,--noexecstack", "-fprofile-generate", "-Os", "-DX=@", "-fPIC", "-mavx2", "-std=c11", "-Wall", "-pthread"] {
     debug_assert(drv_cstub_known_flag(fl, false) == 1, fl)
   }
-  for fl in ["-I", "-isystem", "-iquote", "-include", "-imacros", "-D", "-arch", "-target"] {
+  for fl in ["-I", "-isystem", "-iquote", "-idirafter", "-include", "-imacros", "-D", "-arch", "-target"] {
     debug_assert(drv_cstub_known_flag(fl, false) == 2, fl)
   }
   for c in [("/O2", 1), ("/I", 2), ("/Iinc", 1), ("/std:c11", 1), ("/external:I", 0), ("/FIx.h", 0), ("/Yux.h", 0), ("/clang:-O2", 1), ("/clang:-Bx", 0), ("/clang:-Iinc", 0), ("/clang:-isysteminc", 0), ("/clang:-iquoteinc", 0),
-    ("/clang:-DX=1", 0), ("-clang:-UX", 0)] {
+    ("-idirafter", 0), ("-idirafter/after", 0), ("/idirafter", 0), ("/clang:-idirafter", 0), ("/clang:-idirafter/after", 0), ("-clang:-idirafter/after", 0), ("/clang:-DX=1", 0), ("-clang:-UX", 0)] {
     debug_assert(drv_cstub_known_flag(c.0, true) == c.1, c.0)
+  }
+}
+
+///|
+test "cstub: -idirafter split, key relocation, search order, and uncacheable checks" (w : World) {
+  match drv_cstub_inc_flag_split("-idirafter/opt/after") {
+    Some((pref, dir)) => {
+      assert_eq(pref, "-idirafter")
+      assert_eq(dir, "/opt/after")
+    }
+    None => panic("expected -idirafter split")
+  }
+  let root = drv_cstub_abs_lexical_path(w, cas_batch_test_dir(w))
+  let _ = fs_mkdir_p(w, root + "/csrc")
+  let _ = fs_mkdir_p(w, root + "/after_a")
+  let _ = fs_mkdir_p(w, root + "/after_b")
+  let mapped = drv_cstub_key_cc_flags(
+    w,
+    root,
+    "./csrc/a.c",
+    [],
+    ["-idirafter", root + "/after_a", "-idirafter" + root + "/after_b"],
+  )
+  assert_eq(mapped, ["-idirafter", "./after_a", "-idirafter./after_b"])
+  let dirs = drv_cstub_collect_search_dirs(
+    w,
+    root + "/csrc/a.c",
+    ["-idirafter", root + "/after_split", "-idirafter" + root + "/after_join", "-isystem", root + "/sys", "-I", root + "/inc", "-iquote", root + "/quote"],
+    [root + "/rt"],
+  )
+  assert_eq(dirs, [
+    root + "/csrc",
+    root + "/quote",
+    root + "/inc",
+    root + "/rt",
+    root + "/sys",
+    root + "/after_split",
+    root + "/after_join",
+  ])
+  let defs = StringBuilder()
+  assert_eq(drv_cstub_unknown_flag(["cc", "-idirafter", "@/tmp/dir.rsp", "-c", "a.c"], 1, false, defs), "@/tmp/dir.rsp")
+  assert_eq(drv_cstub_unknown_flag(["cc", "-I", "@/tmp/dir.rsp", "-c", "a.c"], 1, false, defs), "@/tmp/dir.rsp")
+  assert_eq(drv_cstub_unknown_flag(["cc", "-idirafter", "after", "-c", "a.c"], 1, false, defs), "-idirafter")
+  assert_eq(drv_cstub_unknown_flag(["cc", "-idirafter", "./after", "-c", "a.c"], 1, false, defs), "-idirafter")
+  assert_eq(drv_cstub_unknown_flag(["cc", "-idirafterafter", "-c", "a.c"], 1, false, defs), "-idirafterafter")
+  assert_eq(drv_cstub_unknown_flag(["cc", "-idirafter", root + "/after_a", "-c", "a.c"], 1, false, defs), "")
+  assert_eq(drv_cstub_unknown_flag(["cc", "-idirafter" + root + "/after_a", "-c", "a.c"], 1, false, defs), "")
+  assert_eq(drv_cstub_unknown_flag(["cc", "-idirafter", root + "/a@b", "-c", "a.c"], 1, false, defs), "")
+  assert_eq(drv_cstub_scan_source("int f(void) { return __TIMESTAMP__[0]; }".to_bytes()).reason, "timestamp")
+  assert_eq(drv_cstub_scans_may_paste_timestamp([drv_cstub_scan_source("#define JOIN(a,b) a ## b\nint f(void) { return JOIN(__TIME,STAMP__)[0]; }".to_bytes())]), true)
+  assert_eq(drv_cstub_scans_may_paste_timestamp([drv_cstub_scan_source("int P = 1;".to_bytes())]), false)
+  assert_eq(drv_cstub_scans_may_paste_timestamp([drv_cstub_scan_source("int __TIME = 1;".to_bytes()), drv_cstub_scan_source("int STAMP__ = 2;".to_bytes())]), true)
+  assert_eq(drv_cstub_has_debug_flag(["cc", "-g"], []), true)
+  assert_eq(drv_cstub_has_debug_flag(["cc"], ["-g2"]), true)
+  assert_eq(drv_cstub_has_debug_flag(["cc"], ["/Z7"]), true)
+  assert_eq(drv_cstub_has_debug_flag(["cc"], ["-g0"]), false)
+  assert_eq(drv_cstub_args_have_rel_search(["cc"], ["-I", "rel"]), true)
+  assert_eq(drv_cstub_args_have_rel_search(["cc"], ["-Irel"]), true)
+  assert_eq(drv_cstub_args_have_rel_search(["cc"], ["-isystem", "rel"]), true)
+  assert_eq(drv_cstub_args_have_rel_search(["cc"], ["-iquote", "rel"]), true)
+  assert_eq(drv_cstub_args_have_rel_search(["cc"], ["-include", "a.h"]), true)
+  assert_eq(drv_cstub_args_have_rel_search(["cc"], ["-include-pch", "x"]), false)
+  assert_eq(drv_cstub_args_have_rel_search(["cc"], ["--sysroot=rel"]), true)
+  assert_eq(drv_cstub_args_have_rel_search(["cc", "-I", "rel"], []), true)
+  assert_eq(drv_cstub_args_have_rel_search(["cc"], ["-I", root + "/after_a", "-isystem" + root + "/after_b", "-include", root + "/csrc/a.c"]), false)
+  assert_eq(drv_cstub_has_rel_search(w, ["cc"], ["-I", "rel"]), true)
+  let mut host_env_rel = false
+  let env_sep = if (unsafe { c_cli_is_windows() }) != 0 { 59 } else { 58 }
+  for ek in ["CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "OBJC_INCLUDE_PATH", "OBJCPLUS_INCLUDE_PATH", "INCLUDE", "EXTERNAL_INCLUDE"] {
+    let ev = drv_env_str(w, ek)
+    if ev != "" {
+      for part in drv_split_char(ev, env_sep) {
+        if part == "" || !drv_is_host_abs_path(part) {
+          host_env_rel = true
+        }
+      }
+    }
+  }
+  assert_eq(drv_cstub_has_rel_search(w, ["cc"], ["-I", root + "/after_a", "-isystem" + root + "/after_b", "-include", root + "/csrc/a.c"]), host_env_rel)
+  let imp_lit = drv_cstub_scan_source("#import \"a.h\"\n#import <b.h>\n#import_other \"c.h\"\n".to_bytes())
+  assert_eq(imp_lit.includes.length(), 2)
+  assert_eq(imp_lit.includes[0].0, "a.h")
+  assert_eq(imp_lit.includes[1].0, "b.h")
+  assert_eq(imp_lit.computed, false)
+  assert_eq(drv_cstub_scan_source("#import HDR\n".to_bytes()).computed, true)
+  let h_src = root + "/csrc/h.c"
+  let h_a = root + "/csrc/a.h"
+  let h_indep = root + "/csrc/indep.h"
+  let h_plain1 = root + "/csrc/plain1.h"
+  let h_plain2 = root + "/csrc/plain2.h"
+  let _ = fs_write(w, h_src, "int x;\n")
+  let _ = fs_write(w, h_a, "#pragma once\nint y;\n")
+  let _ = fs_write(w, h_indep, "#pragma once\nint y;\n")
+  let _ = fs_write(w, h_plain1, "int z;\n")
+  let _ = fs_write(w, h_plain2, "int z;\n")
+  let memo : Map[String, String] = Map([])
+  assert_eq(drv_cstub_hdrs_have_alias(w, h_src, [h_plain1, h_plain2], memo), false)
+  assert_eq(drv_cstub_hdrs_have_alias(w, h_src, [h_a, h_a], memo), false)
+  assert_eq(drv_cstub_hdrs_have_alias(w, h_src, [h_a, h_indep], memo), true)
+  if (unsafe { c_cli_is_windows() }) == 0 {
+    let h_sym = root + "/csrc/sym.h"
+    let h_hard = root + "/csrc/hard.h"
+    if !fs_symlink(w, h_plain1, h_sym) {
+      panic("cannot create header symlink")
+    }
+    let (rc_hl, out_hl) = drv_exec_env(["ln", h_plain1, h_hard], "", 2)
+    if rc_hl != 0 {
+      panic("cannot create header hardlink: " + out_hl)
+    }
+    assert_eq(drv_cstub_hdrs_have_alias(w, h_src, [h_plain1, h_sym], memo), true)
+    assert_eq(drv_cstub_hdrs_have_alias(w, h_src, [h_plain1, h_hard], memo), true)
   }
 }
 
@@ -3253,51 +3364,51 @@ test "cstub: Windows COFF reproducible flags in drv_cstub_path_map" (w : World) 
   let src = want_root + "/csrc/a.c"
   for tgt in ["amd64_win", "arm64_win"] {
     let clang_flags : Array[String] = ["-O2"]
-    let clang_root = drv_cstub_path_map(w, tgt, "clang", "clang", 19, pkg, src, clang_flags)
+    let clang_root = drv_cstub_path_map(w, tgt, "clang", "clang", 19, pkg, src, clang_flags, false)
     assert_eq(clang_root, want_root)
     assert_eq(clang_flags, ["-O2", "-mno-incremental-linker-compatible", "-fno-ident"])
 
     let clang_keep : Array[String] = ["-mincremental-linker-compatible"]
-    let _ = drv_cstub_path_map(w, tgt, "clang", "clang", 19, pkg, src, clang_keep)
+    let _ = drv_cstub_path_map(w, tgt, "clang", "clang", 19, pkg, src, clang_keep, false)
     assert_eq(clang_keep, ["-mincremental-linker-compatible", "-fno-ident"])
 
     let clang_dup : Array[String] = ["-mno-incremental-linker-compatible"]
-    let _ = drv_cstub_path_map(w, tgt, "clang", "clang", 19, pkg, src, clang_dup)
+    let _ = drv_cstub_path_map(w, tgt, "clang", "clang", 19, pkg, src, clang_dup, false)
     assert_eq(clang_dup, ["-mno-incremental-linker-compatible", "-fno-ident"])
 
     let ccl_flags : Array[String] = ["/O2"]
-    let ccl_root = drv_cstub_path_map(w, tgt, "clang-cl.exe", "clang", 19, pkg, src, ccl_flags)
+    let ccl_root = drv_cstub_path_map(w, tgt, "clang-cl.exe", "clang", 19, pkg, src, ccl_flags, false)
     assert_eq(ccl_root, want_root)
     assert_eq(ccl_flags, ["/O2", "/Brepro", "/clang:-fno-ident"])
 
     let ccl_keep_dash : Array[String] = ["-Brepro"]
-    let _ = drv_cstub_path_map(w, tgt, "clang-cl", "other", 0, pkg, src, ccl_keep_dash)
+    let _ = drv_cstub_path_map(w, tgt, "clang-cl", "other", 0, pkg, src, ccl_keep_dash, false)
     assert_eq(ccl_keep_dash, ["-Brepro", "/clang:-fno-ident"])
 
     let ccl_keep_slash : Array[String] = ["/Brepro"]
-    let _ = drv_cstub_path_map(w, tgt, "clang-cl.exe", "clang", 19, pkg, src, ccl_keep_slash)
+    let _ = drv_cstub_path_map(w, tgt, "clang-cl.exe", "clang", 19, pkg, src, ccl_keep_slash, false)
     assert_eq(ccl_keep_slash, ["/Brepro", "/clang:-fno-ident"])
 
     let cl_flags : Array[String] = ["/O2"]
-    let cl_root = drv_cstub_path_map(w, tgt, "cl.exe", "other", 0, pkg, src, cl_flags)
+    let cl_root = drv_cstub_path_map(w, tgt, "cl.exe", "other", 0, pkg, src, cl_flags, false)
     assert_eq(cl_root, "")
     assert_eq(cl_flags, ["/O2", "/Brepro"])
 
     let cl_keep_dash : Array[String] = ["-Brepro"]
-    let _ = drv_cstub_path_map(w, tgt, "cl", "other", 0, pkg, src, cl_keep_dash)
+    let _ = drv_cstub_path_map(w, tgt, "cl", "other", 0, pkg, src, cl_keep_dash, false)
     assert_eq(cl_keep_dash, ["-Brepro"])
 
     let cl_keep_slash : Array[String] = ["/Brepro"]
-    let _ = drv_cstub_path_map(w, tgt, "cl.exe", "other", 0, pkg, src, cl_keep_slash)
+    let _ = drv_cstub_path_map(w, tgt, "cl.exe", "other", 0, pkg, src, cl_keep_slash, false)
     assert_eq(cl_keep_slash, ["/Brepro"])
 
     let gcc_flags : Array[String] = ["-O2"]
-    let _ = drv_cstub_path_map(w, tgt, "gcc", "gcc", 14, pkg, src, gcc_flags)
+    let _ = drv_cstub_path_map(w, tgt, "gcc", "gcc", 14, pkg, src, gcc_flags, false)
     assert_eq(gcc_flags, ["-O2", "-fno-ident"])
   }
   for tgt in ["amd64_sysv", "arm64", "arm64_apple"] {
     let nonwin_flags : Array[String] = ["-O2"]
-    let _ = drv_cstub_path_map(w, tgt, "clang", "clang", 19, pkg, src, nonwin_flags)
+    let _ = drv_cstub_path_map(w, tgt, "clang", "clang", 19, pkg, src, nonwin_flags, false)
     assert_eq(nonwin_flags, ["-O2", "-fno-ident"])
   }
   debug_assert(drv_cstub_known_flag("-mno-incremental-linker-compatible", false) == 1, "clang flag")

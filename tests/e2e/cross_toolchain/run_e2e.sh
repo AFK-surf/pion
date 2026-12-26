@@ -427,7 +427,7 @@ PYEOF
     # release c_sources defaults across dev and --release so they hit the same
     # CAS key; root/tested packages keep dev defaults; [link.dep.<pkg>] -O0 wins.
     (
-    unset COMPILER_PATH GCC_EXEC_PREFIX CCC_OVERRIDE_OPTIONS
+    unset COMPILER_PATH GCC_EXEC_PREFIX CCC_OVERRIDE_OPTIONS SOURCE_DATE_EPOCH
     DP="$OL/deps"
     mkdir -p "$DP/dep/csrc" "$DP/dep/src" "$DP/ext_repo/csrc" "$DP/ext_repo/src" "$DP/app/csrc" "$DP/app/src" "$DP/app_o0/src" "$DP/mix_dep/csrc" "$DP/mix_dep/src" "$DP/mix_app/src"
     REAL_CXX="$(command -v c++ || command -v g++ || command -v clang++ || true)"
@@ -618,6 +618,455 @@ PYEOF
     done
     echo "[PASS] dependency c_sources share release defaults (-Os / /O1 + unwind) and CAS keys across dev, --release, and test; root/tested keep dev; [link.dep.<pkg>] -O0 wins; mixed CC/CXX and cl /nologo handled"
     ) || exit 1
+    # 3e. Cross-depth consumers share the same cstub CAS object (declared_name,
+    #     not canon_id), and absolute `-idirafter` (split & joined) is cacheable
+    #     with GCC/Clang search order (-I / -isystem / system > -idirafter) and
+    #     header-edit invalidation. Also cover cold same-named test deps,
+    #     relative `-idirafter`, env overrides, prefix-map boundary, and
+    #     `__TIMESTAMP__`.
+    unset COMPILER_PATH GCC_EXEC_PREFIX CCC_OVERRIDE_OPTIONS SOURCE_DATE_EPOCH
+    D3E="$OL/depth_idirafter"
+    CAS_3E="$D3E/cas"
+    mkdir -p "$D3E/dep/csrc" "$D3E/dep/src" "$D3E/a/src" "$D3E/x/y/src" \
+      "$D3E/other/dep/csrc" "$D3E/other/dep/src" "$D3E/other/app/src" \
+      "$D3E/dbg_d1/dep/csrc" "$D3E/dbg_d1/dep/src" "$D3E/dbg_d1/app/src" \
+      "$D3E/dbg_d2/dep/csrc" "$D3E/dbg_d2/dep/src" "$D3E/dbg_d2/app/src" \
+      "$D3E/ia_split/csrc" "$D3E/ia_split/src" "$D3E/ia_join/csrc" "$D3E/ia_join/src" \
+      "$D3E/ia_inc" "$D3E/ia_sys" "$D3E/ia_after" "$CAS_3E" \
+      "$D3E/ws_cold/dep_a/csrc" "$D3E/ws_cold/dep_a/src" "$D3E/ws_cold/app_a/src" \
+      "$D3E/ws_cold/dep_b/csrc" "$D3E/ws_cold/dep_b/src" "$D3E/ws_cold/app_b/src" \
+      "$D3E/rel_ia/pkg/csrc" "$D3E/rel_ia/pkg/src" "$D3E/rel_ia/A/after" "$D3E/rel_ia/B/after" \
+      "$D3E/env_ov/pkg/csrc" "$D3E/env_ov/pkg/src" "$D3E/env_ov/hdr" \
+      "$D3E/sib/dep/csrc" "$D3E/sib/dep/src" "$D3E/sib/dep_extras" \
+      "$D3E/ts/t1/csrc" "$D3E/ts/t1/src" "$D3E/ts/t2/csrc" "$D3E/ts/t2/src"
+    cas_key_for_3e() {
+      python3 -S - "$1" "$2" <<'PYEOF'
+import re, sys
+trace, pat = sys.argv[1], sys.argv[2]
+keys = []
+with open(trace, encoding="utf-8", errors="replace") as f:
+    for line in f:
+        if "[cas] cstub=" in line and pat in line:
+            m = re.search(r"\bkey=([0-9a-f]+)", line)
+            if m:
+                keys.append(m.group(1))
+if len(keys) != 1:
+    print(("expected 1 CAS key", pat, keys), file=sys.stderr)
+    sys.exit(1)
+print(keys[0])
+PYEOF
+    }
+    count_cc_3e() {
+      python3 -S - "$1" "$2" <<'PYEOF'
+import os, sys
+log, pat = sys.argv[1], sys.argv[2]
+if not os.path.exists(log):
+    print(0)
+    sys.exit(0)
+with open(log, encoding="utf-8", errors="replace") as f:
+    print(sum(1 for line in f if pat in line))
+PYEOF
+    }
+    printf 'int cd_val(void) { return 41; }\n' > "$D3E/dep/csrc/cd.c"
+    printf 'extern "C" fn cd_val() -> Int\npub fn cd_get() -> Int { unsafe { cd_val() } }\n' > "$D3E/dep/src/lib.pion"
+    printf 'fn main(w : World) -> Unit { io_println(w, cd_get().to_string()) }\n' > "$D3E/dep/src/main.pion"
+    printf 'test "cd_self" { assert(cd_get() == 41, "cd_self") }\n' > "$D3E/dep/src/lib_test.pion"
+    printf '[package]\nname = "dep"\nversion = "0.1.0"\n\n[link]\nc_sources = ["csrc/cd.c"]\n' > "$D3E/dep/pion.toml"
+    printf 'import "dep"\nfn main(w : World) -> Unit { io_println(w, dep::cd_get().to_string()) }\n' > "$D3E/a/src/main.pion"
+    printf 'test "cd_a" { assert(dep::cd_get() == 41, "cd_a") }\n' > "$D3E/a/src/a_test.pion"
+    printf '[package]\nname = "app1"\nversion = "0.1.0"\n\n[dependencies]\ndep = { path = "../dep" }\n' > "$D3E/a/pion.toml"
+    printf 'import "dep"\nfn main(w : World) -> Unit { io_println(w, dep::cd_get().to_string()) }\n' > "$D3E/x/y/src/main.pion"
+    printf '[package]\nname = "app2"\nversion = "0.1.0"\n\n[dependencies]\ndep = { path = "../../dep" }\n' > "$D3E/x/y/pion.toml"
+    printf 'int cd_val(void) { return 99; }\n' > "$D3E/other/dep/csrc/cd.c"
+    printf 'extern "C" fn cd_val() -> Int\npub fn cd_get() -> Int { unsafe { cd_val() } }\n' > "$D3E/other/dep/src/lib.pion"
+    printf '[package]\nname = "dep"\nversion = "0.1.0"\n\n[link]\nc_sources = ["csrc/cd.c"]\n' > "$D3E/other/dep/pion.toml"
+    printf 'import "dep"\nfn main(w : World) -> Unit { io_println(w, dep::cd_get().to_string()) }\n' > "$D3E/other/app/src/main.pion"
+    printf '[package]\nname = "app3"\nversion = "0.1.0"\n\n[dependencies]\ndep = { path = "../dep" }\n' > "$D3E/other/app/pion.toml"
+    for dk in dbg_d1 dbg_d2; do
+      printf 'int cd_val(void) { return 41; }\n' > "$D3E/$dk/dep/csrc/cd.c"
+      printf 'extern "C" fn cd_val() -> Int\npub fn cd_get() -> Int { unsafe { cd_val() } }\n' > "$D3E/$dk/dep/src/lib.pion"
+      printf '[package]\nname = "dep"\nversion = "0.1.0"\n\n[link]\nc_sources = ["csrc/cd.c"]\ncc_flags = ["-g"]\n' > "$D3E/$dk/dep/pion.toml"
+      printf 'import "dep"\nfn main(w : World) -> Unit { io_println(w, dep::cd_get().to_string()) }\n' > "$D3E/$dk/app/src/main.pion"
+      printf '[package]\nname = "%s_app"\nversion = "0.1.0"\n\n[dependencies]\ndep = { path = "../dep" }\n' "$dk" > "$D3E/$dk/app/pion.toml"
+    done
+    TZ=UTC touch -t 202001010000 "$D3E/dep/csrc/cd.c" "$D3E/other/dep/csrc/cd.c" "$D3E/dbg_d1/dep/csrc/cd.c" "$D3E/dbg_d2/dep/csrc/cd.c"
+    rm -f "$OL/log"
+    PION_CACHE_DIR="$CAS_3E" PION_CAS_TRACE=1 CC="$OL/drv/cc" "$PIONC" build -o "$D3E/bin_a" "$D3E/a" >/dev/null 2>"$D3E/a.trace" || fail "3e app1 build"
+    OUT_3E="$("$D3E/bin_a")" || fail "3e app1 run"
+    [ "$OUT_3E" = 41 ] || fail "3e app1 output: got '$OUT_3E'"
+    [ "$(count_cc_3e "$OL/log" "cd.c")" = 1 ] || fail "3e app1 must compile cd.c once"
+    if grep -q 'local:' "$D3E/a.trace"; then fail "3e app1 must be cacheable: $(cat "$D3E/a.trace")"; fi
+    KEY_CD_A="$(cas_key_for_3e "$D3E/a.trace" "cd.c")" || fail "3e app1 key missing"
+    rm -f "$OL/log"
+    PION_CACHE_DIR="$CAS_3E" PION_CAS_TRACE=1 CC="$OL/drv/cc" "$PIONC" build -o "$D3E/bin_xy" "$D3E/x/y" >/dev/null 2>"$D3E/xy.trace" || fail "3e app2 build"
+    OUT_3E="$("$D3E/bin_xy")" || fail "3e app2 run"
+    [ "$OUT_3E" = 41 ] || fail "3e app2 output: got '$OUT_3E'"
+    grep -Eq '\[cas\] cstub=.*cd\.c HIT ' "$D3E/xy.trace" || fail "3e app2 must HIT cd.c across directory depth: $(cat "$D3E/xy.trace")"
+    [ "$(count_cc_3e "$OL/log" "cd.c")" = 0 ] || fail "3e app2 must not recompile cd.c"
+    KEY_CD_XY="$(cas_key_for_3e "$D3E/xy.trace" "cd.c")" || fail "3e app2 key missing"
+    [ "$KEY_CD_XY" = "$KEY_CD_A" ] || fail "3e app2 key $KEY_CD_XY != app1 key $KEY_CD_A"
+    rm -f "$OL/log"
+    PION_CACHE_DIR="$CAS_3E" PION_CAS_TRACE=1 CC="$OL/drv/cc" "$PIONC" build --release -o "$D3E/bin_dep_rel" "$D3E/dep" >/dev/null 2>"$D3E/dep_rel.trace" || fail "3e dep release build"
+    OUT_3E="$("$D3E/bin_dep_rel")" || fail "3e dep release run"
+    [ "$OUT_3E" = 41 ] || fail "3e dep release output: got '$OUT_3E'"
+    grep -Eq '\[cas\] cstub=.*cd\.c HIT ' "$D3E/dep_rel.trace" || fail "3e dep --release must HIT cd.c: $(cat "$D3E/dep_rel.trace")"
+    [ "$(count_cc_3e "$OL/log" "cd.c")" = 0 ] || fail "3e dep --release must not recompile cd.c"
+    KEY_CD_DEP_REL="$(cas_key_for_3e "$D3E/dep_rel.trace" "cd.c")" || fail "3e dep release key missing"
+    [ "$KEY_CD_DEP_REL" = "$KEY_CD_A" ] || fail "3e dep --release key $KEY_CD_DEP_REL != app1 key $KEY_CD_A"
+    rm -f "$OL/log"
+    PION_CACHE_DIR="$CAS_3E" PION_CAS_TRACE=1 CC="$OL/drv/cc" "$PIONC" test --release "$D3E/dep" >/dev/null 2>"$D3E/dep_test_rel.trace" || fail "3e dep test --release"
+    grep -Eq '\[cas\] cstub=.*cd\.c HIT ' "$D3E/dep_test_rel.trace" || fail "3e dep test --release must HIT cd.c: $(cat "$D3E/dep_test_rel.trace")"
+    [ "$(count_cc_3e "$OL/log" "cd.c")" = 0 ] || fail "3e dep test --release must not recompile cd.c"
+    KEY_CD_DEP_TEST="$(cas_key_for_3e "$D3E/dep_test_rel.trace" "cd.c")" || fail "3e dep test key missing"
+    [ "$KEY_CD_DEP_TEST" = "$KEY_CD_A" ] || fail "3e dep test --release key $KEY_CD_DEP_TEST != app1 key $KEY_CD_A"
+    rm -f "$OL/log"
+    PION_CACHE_DIR="$CAS_3E" PION_CAS_TRACE=1 CC="$OL/drv/cc" "$PIONC" test --dev "$D3E/a" >/dev/null 2>"$D3E/a_test.trace" || fail "3e app1 test --dev"
+    grep -Eq '\[cas\] cstub=.*cd\.c HIT ' "$D3E/a_test.trace" || fail "3e app1 test --dev must HIT cd.c: $(cat "$D3E/a_test.trace")"
+    [ "$(count_cc_3e "$OL/log" "cd.c")" = 0 ] || fail "3e app1 test --dev must not recompile cd.c"
+    KEY_CD_A_TEST="$(cas_key_for_3e "$D3E/a_test.trace" "cd.c")" || fail "3e app1 test key missing"
+    [ "$KEY_CD_A_TEST" = "$KEY_CD_A" ] || fail "3e app1 test --dev key $KEY_CD_A_TEST != app1 key $KEY_CD_A"
+    rm -f "$OL/log"
+    PION_CACHE_DIR="$CAS_3E" PION_CAS_TRACE=1 CC="$OL/drv/cc" "$PIONC" build -o "$D3E/bin_other" "$D3E/other/app" >/dev/null 2>"$D3E/other.trace" || fail "3e other dep build"
+    OUT_3E="$("$D3E/bin_other")" || fail "3e other dep run"
+    [ "$OUT_3E" = 99 ] || fail "3e other dep output: got '$OUT_3E'"
+    grep -Eq '\[cas\] cstub=.*cd\.c MISS ' "$D3E/other.trace" || fail "3e same-named dep with different content must MISS"
+    if grep -q 'local:' "$D3E/other.trace"; then fail "3e other dep must be cacheable: $(cat "$D3E/other.trace")"; fi
+    KEY_CD_OTHER="$(cas_key_for_3e "$D3E/other.trace" "cd.c")" || fail "3e other key missing"
+    [ "$KEY_CD_OTHER" != "$KEY_CD_A" ] || fail "3e same-named dep with different content must have distinct key"
+    rm -f "$OL/log"
+    PION_CACHE_DIR="$CAS_3E" PION_CAS_TRACE=1 CC="$OL/drv/cc" "$PIONC" build -o "$D3E/bin_dbg1" "$D3E/dbg_d1/app" >/dev/null 2>"$D3E/dbg1.trace" || fail "3e dbg_d1 build"
+    if grep -q 'local:' "$D3E/dbg1.trace"; then fail "3e dbg_d1 must be cacheable: $(cat "$D3E/dbg1.trace")"; fi
+    KEY_DBG1="$(cas_key_for_3e "$D3E/dbg1.trace" "cd.c")" || fail "3e dbg_d1 key missing"
+    rm -f "$OL/log"
+    PION_CACHE_DIR="$CAS_3E" PION_CAS_TRACE=1 CC="$OL/drv/cc" "$PIONC" build -o "$D3E/bin_dbg2" "$D3E/dbg_d2/app" >/dev/null 2>"$D3E/dbg2.trace" || fail "3e dbg_d2 build"
+    OUT_3E="$("$D3E/bin_dbg2")" || fail "3e dbg_d2 run"
+    [ "$OUT_3E" = 41 ] || fail "3e dbg_d2 output: got '$OUT_3E'"
+    grep -Eq '\[cas\] cstub=.*cd\.c MISS ' "$D3E/dbg2.trace" || fail "3e same-named -g dep at different path must MISS"
+    if grep -q 'local:' "$D3E/dbg2.trace"; then fail "3e dbg_d2 must be cacheable: $(cat "$D3E/dbg2.trace")"; fi
+    KEY_DBG2="$(cas_key_for_3e "$D3E/dbg2.trace" "cd.c")" || fail "3e dbg_d2 key missing"
+    [ "$KEY_DBG2" != "$KEY_DBG1" ] || fail "3e same-named -g dep at different path must have distinct key"
+    # Cold `pionc test --jobs 1` workspace with two distinct same-named `dep` packages.
+    for side in a b; do
+      if [ "$side" = a ]; then s_num=11; else s_num=22; fi
+      printf '[package]\nname = "dep"\nversion = "0.1.0"\n\n[link]\nc_sources = ["csrc/stub.c"]\n' > "$D3E/ws_cold/dep_$side/pion.toml"
+      printf '#include "value.h"\nint get_number(void) { return NUM; }\n' > "$D3E/ws_cold/dep_$side/csrc/stub.c"
+      printf '#define NUM %s\n' "$s_num" > "$D3E/ws_cold/dep_$side/csrc/value.h"
+      printf 'extern "C" fn get_number() -> Int\npub fn get() -> Int { unsafe { get_number() } }\n' > "$D3E/ws_cold/dep_$side/src/lib.pion"
+      printf '[package]\nname = "app_%s"\nversion = "0.1.0"\n\n[dependencies]\ndep = { path = "../dep_%s" }\n' "$side" "$side" > "$D3E/ws_cold/app_$side/pion.toml"
+      printf 'import "dep"\ntest "check_%s" { assert(dep::get() == %s, "expected %s") }\n' "$side" "$s_num" "$s_num" > "$D3E/ws_cold/app_$side/src/main_test.pion"
+      TZ=UTC touch -t 202001010000 "$D3E/ws_cold/dep_$side/csrc/stub.c" "$D3E/ws_cold/dep_$side/csrc/value.h"
+    done
+    printf '[workspace]\nmembers = ["app_a", "app_b"]\n' > "$D3E/ws_cold/pion.toml"
+    rm -f "$OL/log"
+    PION_CACHE_DIR="$D3E/cas_ws_cold" PION_CAS_TRACE=1 CC="$OL/drv/cc" "$PIONC" test --jobs 1 "$D3E/ws_cold" >/dev/null 2>"$D3E/ws_cold.trace" || fail "3e cold workspace same-named deps test: $(cat "$D3E/ws_cold.trace")"
+    [ "$(count_cc_3e "$OL/log" "stub.c")" = 2 ] || fail "3e cold workspace must compile both dep_a and dep_b stub.c"
+    if grep -q 'local:' "$D3E/ws_cold.trace"; then fail "3e cold workspace must be cacheable: $(cat "$D3E/ws_cold.trace")"; fi
+    # `-idirafter` split and joined forms: cache HIT, -I / -isystem / system order, and header edit MISS.
+    printf '#define PICK_VAL 10\n' > "$D3E/ia_after/pick.h"
+    printf '#define AFTER_VAL 5\n' > "$D3E/ia_after/only_after.h"
+    printf '#define SYS_PICK 999\n' > "$D3E/ia_after/sys_pick.h"
+    printf '#error idirafter_beat_system\n' > "$D3E/ia_after/errno.h"
+    printf '#define SYS_PICK 3\n' > "$D3E/ia_sys/sys_pick.h"
+    for ik in ia_split ia_join; do
+      cat > "$D3E/$ik/csrc/ia.c" <<'CEOF'
+#include <errno.h>
+#include "pick.h"
+#include "only_after.h"
+#include "sys_pick.h"
+int ia_val(void) { return PICK_VAL + AFTER_VAL + SYS_PICK; }
+CEOF
+      printf 'extern "C" fn ia_val() -> Int\nfn main(w : World) -> Unit { io_println(w, unsafe { ia_val() }.to_string()) }\n' > "$D3E/$ik/src/main.pion"
+      TZ=UTC touch -t 202001010000 "$D3E/$ik/csrc/ia.c"
+    done
+    printf '[package]\nname = "ia_split"\nversion = "0.1.0"\n\n[link]\nc_sources = ["csrc/ia.c"]\ncc_flags = ["-I%s/ia_inc", "-isystem", "%s/ia_sys", "-idirafter", "%s/ia_after"]\n' "$D3E" "$D3E" "$D3E" > "$D3E/ia_split/pion.toml"
+    printf '[package]\nname = "ia_join"\nversion = "0.1.0"\n\n[link]\nc_sources = ["csrc/ia.c"]\ncc_flags = ["-I%s/ia_inc", "-isystem", "%s/ia_sys", "-idirafter%s/ia_after"]\n' "$D3E" "$D3E" "$D3E" > "$D3E/ia_join/pion.toml"
+    TZ=UTC touch -t 202001010000 "$D3E/ia_after/pick.h" "$D3E/ia_after/only_after.h" "$D3E/ia_after/sys_pick.h" "$D3E/ia_after/errno.h" "$D3E/ia_sys/sys_pick.h" "$D3E/ia_after" "$D3E/ia_sys" "$D3E/ia_inc"
+    rm -f "$OL/log"
+    PION_CACHE_DIR="$CAS_3E" PION_CAS_TRACE=1 CC="$OL/drv/cc" "$PIONC" build -o "$D3E/ia_s1" "$D3E/ia_split" >/dev/null 2>"$D3E/ia_s1.trace" || fail "3e ia_split cold build"
+    OUT_3E="$("$D3E/ia_s1")" || fail "3e ia_s1 run"
+    [ "$OUT_3E" = 18 ] || fail "3e ia_split cold output: expected 18, got '$OUT_3E'"
+    grep -Eq '\[cas\] cstub=.*ia\.c MISS ' "$D3E/ia_s1.trace" || fail "3e ia_split cold must MISS"
+    if grep -q 'hidden_input=' "$D3E/ia_s1.trace"; then
+      fail "3e ia_split must not disable caching: $(cat "$D3E/ia_s1.trace")"
+    fi
+    KEY_IA_S1="$(cas_key_for_3e "$D3E/ia_s1.trace" "ia.c")" || fail "3e ia_split cold key missing"
+    rm -f "$OL/log"
+    PION_CACHE_DIR="$CAS_3E" PION_CAS_TRACE=1 CC="$OL/drv/cc" "$PIONC" build -o "$D3E/ia_s2" "$D3E/ia_split" >/dev/null 2>"$D3E/ia_s2.trace" || fail "3e ia_split warm build"
+    OUT_3E="$("$D3E/ia_s2")" || fail "3e ia_s2 run"
+    [ "$OUT_3E" = 18 ] || fail "3e ia_split warm output: got '$OUT_3E'"
+    grep -Eq '\[cas\] cstub=.*ia\.c HIT ' "$D3E/ia_s2.trace" || fail "3e ia_split warm must HIT: $(cat "$D3E/ia_s2.trace")"
+    [ "$(count_cc_3e "$OL/log" "ia.c")" = 0 ] || fail "3e ia_split warm must not recompile ia.c"
+    KEY_IA_S2="$(cas_key_for_3e "$D3E/ia_s2.trace" "ia.c")" || fail "3e ia_split warm key missing"
+    [ "$KEY_IA_S2" = "$KEY_IA_S1" ] || fail "3e ia_split warm key mismatch"
+    printf '#define PICK_VAL 20\n' > "$D3E/ia_inc/pick.h"
+    rm -f "$OL/log"
+    PION_CACHE_DIR="$CAS_3E" PION_CAS_TRACE=1 CC="$OL/drv/cc" "$PIONC" build -o "$D3E/ia_s3" "$D3E/ia_split" >/dev/null 2>"$D3E/ia_s3.trace" || fail "3e ia_split -I shadow build"
+    OUT_3E="$("$D3E/ia_s3")" || fail "3e ia_s3 run"
+    [ "$OUT_3E" = 28 ] || fail "3e ia_split -I must shadow -idirafter: expected 28, got '$OUT_3E'"
+    grep -Eq '\[cas\] cstub=.*ia\.c MISS ' "$D3E/ia_s3.trace" || fail "3e ia_split -I shadow must MISS"
+    printf '#define AFTER_VAL 8\n' > "$D3E/ia_after/only_after.h"
+    rm -f "$OL/log"
+    PION_CACHE_DIR="$CAS_3E" PION_CAS_TRACE=1 CC="$OL/drv/cc" "$PIONC" build -o "$D3E/ia_s4" "$D3E/ia_split" >/dev/null 2>"$D3E/ia_s4.trace" || fail "3e ia_split header edit build"
+    OUT_3E="$("$D3E/ia_s4")" || fail "3e ia_s4 run"
+    [ "$OUT_3E" = 31 ] || fail "3e ia_split header edit output: expected 31, got '$OUT_3E'"
+    grep -Eq '\[cas\] cstub=.*ia\.c MISS ' "$D3E/ia_s4.trace" || fail "3e ia_split header edit must MISS"
+    TZ=UTC touch -t 202001010000 "$D3E/ia_after/only_after.h" "$D3E/ia_inc/pick.h" "$D3E/ia_after" "$D3E/ia_inc"
+    rm -f "$OL/log"
+    PION_CACHE_DIR="$CAS_3E" PION_CAS_TRACE=1 CC="$OL/drv/cc" "$PIONC" build -o "$D3E/ia_j1" "$D3E/ia_join" >/dev/null 2>"$D3E/ia_j1.trace" || fail "3e ia_join cold build"
+    OUT_3E="$("$D3E/ia_j1")" || fail "3e ia_j1 run"
+    [ "$OUT_3E" = 31 ] || fail "3e ia_join cold output: expected 31, got '$OUT_3E'"
+    grep -Eq '\[cas\] cstub=.*ia\.c MISS ' "$D3E/ia_j1.trace" || fail "3e ia_join cold must MISS"
+    if grep -q 'hidden_input=' "$D3E/ia_j1.trace"; then
+      fail "3e ia_join must not disable caching: $(cat "$D3E/ia_j1.trace")"
+    fi
+    KEY_IA_J1="$(cas_key_for_3e "$D3E/ia_j1.trace" "ia.c")" || fail "3e ia_join cold key missing"
+    rm -f "$OL/log"
+    PION_CACHE_DIR="$CAS_3E" PION_CAS_TRACE=1 CC="$OL/drv/cc" "$PIONC" build -o "$D3E/ia_j2" "$D3E/ia_join" >/dev/null 2>"$D3E/ia_j2.trace" || fail "3e ia_join warm build"
+    OUT_3E="$("$D3E/ia_j2")" || fail "3e ia_j2 run"
+    [ "$OUT_3E" = 31 ] || fail "3e ia_join warm output: got '$OUT_3E'"
+    grep -Eq '\[cas\] cstub=.*ia\.c HIT ' "$D3E/ia_j2.trace" || fail "3e ia_join warm must HIT: $(cat "$D3E/ia_j2.trace")"
+    [ "$(count_cc_3e "$OL/log" "ia.c")" = 0 ] || fail "3e ia_join warm must not recompile ia.c"
+    KEY_IA_J2="$(cas_key_for_3e "$D3E/ia_j2.trace" "ia.c")" || fail "3e ia_join warm key missing"
+    [ "$KEY_IA_J2" = "$KEY_IA_J1" ] || fail "3e ia_join warm key mismatch"
+    printf '#define AFTER_VAL 9\n' > "$D3E/ia_after/only_after.h"
+    rm -f "$OL/log"
+    PION_CACHE_DIR="$CAS_3E" PION_CAS_TRACE=1 CC="$OL/drv/cc" "$PIONC" build -o "$D3E/ia_j3" "$D3E/ia_join" >/dev/null 2>"$D3E/ia_j3.trace" || fail "3e ia_join header edit build"
+    OUT_3E="$("$D3E/ia_j3")" || fail "3e ia_join header edit output: got '$OUT_3E'"
+    [ "$OUT_3E" = 32 ] || fail "3e ia_join header edit output: expected 32, got '$OUT_3E'"
+    grep -Eq '\[cas\] cstub=.*ia\.c MISS ' "$D3E/ia_j3.trace" || fail "3e ia_join header edit must MISS"
+    # Relative `-idirafter` must bypass cache lookup and never mis-hit across cwds.
+    printf '#define NUM 11\n' > "$D3E/rel_ia/A/after/rv.h"
+    printf '#define NUM 22\n' > "$D3E/rel_ia/B/after/rv.h"
+    printf '[package]\nname = "rel_ia"\nversion = "0.1.0"\n\n[link]\nc_sources = ["csrc/rv.c"]\ncc_flags = ["-idirafter", "after"]\n' > "$D3E/rel_ia/pkg/pion.toml"
+    printf '#include <rv.h>\nint rv_val(void) { return NUM; }\n' > "$D3E/rel_ia/pkg/csrc/rv.c"
+    printf 'extern "C" fn rv_val() -> Int\nfn main(w : World) -> Unit { io_println(w, unsafe { rv_val() }.to_string()) }\n' > "$D3E/rel_ia/pkg/src/main.pion"
+    TZ=UTC touch -t 202001010000 "$D3E/rel_ia/A/after/rv.h" "$D3E/rel_ia/B/after/rv.h" "$D3E/rel_ia/pkg/csrc/rv.c"
+    (cd "$D3E/rel_ia/A" && PION_CACHE_DIR="$D3E/cas_rel_ia" PION_CAS_TRACE=1 CC="$OL/drv/cc" "$PIONC" build -o "$D3E/rel_ia_a" ../pkg) >/dev/null 2>"$D3E/rel_ia_a.trace" || fail "3e rel_ia A build"
+    OUT_3E="$("$D3E/rel_ia_a")" || fail "3e rel_ia A run"
+    [ "$OUT_3E" = 11 ] || fail "3e rel_ia A output: expected 11, got '$OUT_3E'"
+    grep -q 'local: hidden_input=flag -idirafter' "$D3E/rel_ia_a.trace" || fail "3e rel_ia A must be uncacheable: $(cat "$D3E/rel_ia_a.trace")"
+    (cd "$D3E/rel_ia/B" && PION_CACHE_DIR="$D3E/cas_rel_ia" PION_CAS_TRACE=1 CC="$OL/drv/cc" "$PIONC" build -o "$D3E/rel_ia_b" ../pkg) >/dev/null 2>"$D3E/rel_ia_b.trace" || fail "3e rel_ia B build"
+    OUT_3E="$("$D3E/rel_ia_b")" || fail "3e rel_ia B run"
+    [ "$OUT_3E" = 22 ] || fail "3e rel_ia B output: expected 22, got '$OUT_3E'"
+    grep -q 'local: hidden_input=flag -idirafter' "$D3E/rel_ia_b.trace" || fail "3e rel_ia B must be uncacheable: $(cat "$D3E/rel_ia_b.trace")"
+    # Environment overrides bypass warm cache HIT (COMPILER_PATH; plus CCC_OVERRIDE_OPTIONS with clang).
+    PION_CACHE_DIR="$CAS_3E" PION_CAS_TRACE=1 CC="$OL/drv/cc" "$PIONC" build --release -o "$D3E/bin_env_warm" "$D3E/dep" >/dev/null 2>"$D3E/env_warm.trace" || fail "3e dep release warm build"
+    grep -Eq '\[cas\] cstub=.*cd\.c HIT ' "$D3E/env_warm.trace" || fail "3e dep release must HIT before COMPILER_PATH check: $(cat "$D3E/env_warm.trace")"
+    PION_CACHE_DIR="$CAS_3E" PION_CAS_TRACE=1 CC="$OL/drv/cc" COMPILER_PATH=/usr/bin "$PIONC" build --release -o "$D3E/bin_env_cp" "$D3E/dep" >/dev/null 2>"$D3E/env_cp.trace" || fail "3e COMPILER_PATH build"
+    grep -Eq '\[cas\] cstub=.*cd\.c MISS .*local: hidden_input=env COMPILER_PATH' "$D3E/env_cp.trace" || fail "3e COMPILER_PATH must bypass warm HIT: $(cat "$D3E/env_cp.trace")"
+    if command -v clang >/dev/null 2>&1; then
+      printf '#ifdef CHECK_3E\n#define NUM 22\n#else\n#define NUM 11\n#endif\n' > "$D3E/env_ov/hdr/ev.h"
+      printf '[package]\nname = "env_ov"\nversion = "0.1.0"\n\n[link]\nc_sources = ["csrc/ev.c"]\ncc_flags = ["-idirafter", "%s/env_ov/hdr"]\n' "$D3E" > "$D3E/env_ov/pkg/pion.toml"
+      printf '#include <ev.h>\nint ev_val(void) { return NUM; }\n' > "$D3E/env_ov/pkg/csrc/ev.c"
+      printf 'extern "C" fn ev_val() -> Int\nfn main(w : World) -> Unit { io_println(w, unsafe { ev_val() }.to_string()) }\n' > "$D3E/env_ov/pkg/src/main.pion"
+      TZ=UTC touch -t 202001010000 "$D3E/env_ov/hdr/ev.h" "$D3E/env_ov/pkg/csrc/ev.c"
+      PION_CACHE_DIR="$D3E/cas_env_clang" PION_CAS_TRACE=1 CC=clang "$PIONC" build -o "$D3E/env_ov1" "$D3E/env_ov/pkg" >/dev/null 2>"$D3E/env_ov1.trace" || fail "3e clang env cold build"
+      OUT_3E="$("$D3E/env_ov1")" || fail "3e clang env cold run"
+      [ "$OUT_3E" = 11 ] || fail "3e clang env cold output: expected 11, got '$OUT_3E'"
+      if grep -q 'local:' "$D3E/env_ov1.trace"; then fail "3e clang env cold must be cacheable: $(cat "$D3E/env_ov1.trace")"; fi
+      PION_CACHE_DIR="$D3E/cas_env_clang" PION_CAS_TRACE=1 CC=clang CCC_OVERRIDE_OPTIONS='#+-DCHECK_3E' "$PIONC" build -o "$D3E/env_ov2" "$D3E/env_ov/pkg" >/dev/null 2>"$D3E/env_ov2.trace" || fail "3e clang CCC_OVERRIDE_OPTIONS build"
+      OUT_3E="$("$D3E/env_ov2")" || fail "3e clang CCC_OVERRIDE_OPTIONS run"
+      [ "$OUT_3E" = 22 ] || fail "3e clang CCC_OVERRIDE_OPTIONS output: expected 22, got '$OUT_3E'"
+      grep -q 'local: hidden_input=env CCC_OVERRIDE_OPTIONS' "$D3E/env_ov2.trace" || fail "3e CCC_OVERRIDE_OPTIONS must bypass HIT: $(cat "$D3E/env_ov2.trace")"
+    fi
+    # Trailing slash on `-ffile-prefix-map` keeps sibling `/dep_extras` untouched.
+    printf 'static const char *sib_origin = __FILE__;\n' > "$D3E/sib/dep_extras/foreign.h"
+    printf '[package]\nname = "sib"\nversion = "0.1.0"\n\n[link]\nc_sources = ["csrc/sib.c"]\ncc_flags = ["-I%s/sib/dep_extras"]\n' "$D3E" > "$D3E/sib/dep/pion.toml"
+    printf '#include <foreign.h>\nint sib_val(void) { return (int)sib_origin[0]; }\n' > "$D3E/sib/dep/csrc/sib.c"
+    printf 'extern "C" fn sib_val() -> Int\nfn main(w : World) -> Unit { io_println(w, unsafe { sib_val() }.to_string()) }\n' > "$D3E/sib/dep/src/main.pion"
+    TZ=UTC touch -t 202001010000 "$D3E/sib/dep_extras/foreign.h" "$D3E/sib/dep/csrc/sib.c"
+    PION_CACHE_DIR="$CAS_3E" PION_CAS_TRACE=1 CC="$OL/drv/cc" "$PIONC" build -o "$D3E/bin_sib" "$D3E/sib/dep" >/dev/null 2>"$D3E/sib.trace" || fail "3e sibling prefix-map build"
+    OUT_3E="$("$D3E/bin_sib")" || fail "3e sibling prefix-map run"
+    [ "$OUT_3E" = 47 ] || fail "3e sibling prefix-map must keep /dep_extras untouched (expected 47, got '$OUT_3E')"
+    # `__TIMESTAMP__` (literal and macro-pasted) depends on source mtime and must not be cached.
+    for tk in t1 t2; do
+      printf '[package]\nname = "ts"\nversion = "0.1.0"\n\n[link]\nc_sources = ["csrc/ts.c"]\n' > "$D3E/ts/$tk/pion.toml"
+      printf "int ts_val(void) { return __TIMESTAMP__[23] - '0'; }\n" > "$D3E/ts/$tk/csrc/ts.c"
+      printf 'extern "C" fn ts_val() -> Int\nfn main(w : World) -> Unit { io_println(w, unsafe { ts_val() }.to_string()) }\n' > "$D3E/ts/$tk/src/main.pion"
+    done
+    TZ=UTC touch -t 202001010000 "$D3E/ts/t1/csrc/ts.c"
+    TZ=UTC touch -t 202201010000 "$D3E/ts/t2/csrc/ts.c"
+    TZ=UTC PION_CACHE_DIR="$D3E/cas_ts" PION_CAS_TRACE=1 CC="$OL/drv/cc" "$PIONC" build -o "$D3E/bin_ts1" "$D3E/ts/t1" >/dev/null 2>"$D3E/ts1.trace" || fail "3e timestamp t1 build"
+    OUT_3E="$("$D3E/bin_ts1")" || fail "3e timestamp t1 run"
+    [ "$OUT_3E" = 0 ] || fail "3e timestamp t1 output: expected 0, got '$OUT_3E'"
+    grep -q 'local: hidden_input=timestamp' "$D3E/ts1.trace" || fail "3e timestamp t1 must be uncacheable: $(cat "$D3E/ts1.trace")"
+    TZ=UTC PION_CACHE_DIR="$D3E/cas_ts" PION_CAS_TRACE=1 CC="$OL/drv/cc" "$PIONC" build -o "$D3E/bin_ts2" "$D3E/ts/t2" >/dev/null 2>"$D3E/ts2.trace" || fail "3e timestamp t2 build"
+    OUT_3E="$("$D3E/bin_ts2")" || fail "3e timestamp t2 run"
+    [ "$OUT_3E" = 2 ] || fail "3e timestamp t2 output: expected 2, got '$OUT_3E'"
+    grep -q 'local: hidden_input=timestamp' "$D3E/ts2.trace" || fail "3e timestamp t2 must be uncacheable: $(cat "$D3E/ts2.trace")"
+    for tk in p1 p2; do
+      mkdir -p "$D3E/ts/$tk/csrc" "$D3E/ts/$tk/src"
+      printf '[package]\nname = "tsp"\nversion = "0.1.0"\n\n[link]\nc_sources = ["csrc/tsp.c"]\n' > "$D3E/ts/$tk/pion.toml"
+      printf "#define JOIN(a,b) a ## b\nint tsp_val(void) { return JOIN(__TIME,STAMP__)[23] - '0'; }\n" > "$D3E/ts/$tk/csrc/tsp.c"
+      printf 'extern "C" fn tsp_val() -> Int\nfn main(w : World) -> Unit { io_println(w, unsafe { tsp_val() }.to_string()) }\n' > "$D3E/ts/$tk/src/main.pion"
+    done
+    TZ=UTC touch -t 202001010000 "$D3E/ts/p1/csrc/tsp.c"
+    TZ=UTC touch -t 202201010000 "$D3E/ts/p2/csrc/tsp.c"
+    TZ=UTC PION_CACHE_DIR="$D3E/cas_tsp" PION_CAS_TRACE=1 CC="$OL/drv/cc" "$PIONC" build -o "$D3E/bin_tsp1" "$D3E/ts/p1" >/dev/null 2>"$D3E/tsp1.trace" || fail "3e pasted timestamp p1 build"
+    OUT_3E="$("$D3E/bin_tsp1")" || fail "3e pasted timestamp p1 run"
+    [ "$OUT_3E" = 0 ] || fail "3e pasted timestamp p1 output: expected 0, got '$OUT_3E'"
+    grep -q 'local: hidden_input=timestamp' "$D3E/tsp1.trace" || fail "3e pasted timestamp p1 must be uncacheable: $(cat "$D3E/tsp1.trace")"
+    TZ=UTC PION_CACHE_DIR="$D3E/cas_tsp" PION_CAS_TRACE=1 CC="$OL/drv/cc" "$PIONC" build -o "$D3E/bin_tsp2" "$D3E/ts/p2" >/dev/null 2>"$D3E/tsp2.trace" || fail "3e pasted timestamp p2 build"
+    OUT_3E="$("$D3E/bin_tsp2")" || fail "3e pasted timestamp p2 run"
+    [ "$OUT_3E" = 2 ] || fail "3e pasted timestamp p2 output: expected 2, got '$OUT_3E'"
+    grep -q 'local: hidden_input=timestamp' "$D3E/tsp2.trace" || fail "3e pasted timestamp p2 must be uncacheable: $(cat "$D3E/tsp2.trace")"
+    # Cross-cwd relative `-I`, `-isystem`, and `CPATH` include cwd in the key and never mis-hit.
+    mkdir -p "$D3E/rel_cwd/a/inc" "$D3E/rel_cwd/x/y/inc" "$D3E/rel_cwd/pkg_i/csrc" "$D3E/rel_cwd/pkg_i/src" \
+      "$D3E/rel_cwd/pkg_sys/csrc" "$D3E/rel_cwd/pkg_sys/src" "$D3E/rel_cwd/pkg_cp/csrc" "$D3E/rel_cwd/pkg_cp/src"
+    printf '#define NUM 11\n' > "$D3E/rel_cwd/a/inc/rw.h"
+    printf '#define NUM 22\n' > "$D3E/rel_cwd/x/y/inc/rw.h"
+    TZ=UTC touch -t 202001010000 "$D3E/rel_cwd/a/inc/rw.h" "$D3E/rel_cwd/x/y/inc/rw.h"
+    for rk in pkg_i pkg_sys pkg_cp; do
+      printf '#include <rw.h>\nint rw_val(void) { return NUM; }\n' > "$D3E/rel_cwd/$rk/csrc/rw.c"
+      printf 'extern "C" fn rw_val() -> Int\nfn main(w : World) -> Unit { io_println(w, unsafe { rw_val() }.to_string()) }\n' > "$D3E/rel_cwd/$rk/src/main.pion"
+      TZ=UTC touch -t 202001010000 "$D3E/rel_cwd/$rk/csrc/rw.c"
+    done
+    printf '[package]\nname = "rw_i"\nversion = "0.1.0"\n\n[link]\nc_sources = ["csrc/rw.c"]\ncc_flags = ["-I", "inc"]\n' > "$D3E/rel_cwd/pkg_i/pion.toml"
+    printf '[package]\nname = "rw_sys"\nversion = "0.1.0"\n\n[link]\nc_sources = ["csrc/rw.c"]\ncc_flags = ["-isystem", "inc"]\n' > "$D3E/rel_cwd/pkg_sys/pion.toml"
+    printf '[package]\nname = "rw_cp"\nversion = "0.1.0"\n\n[link]\nc_sources = ["csrc/rw.c"]\n' > "$D3E/rel_cwd/pkg_cp/pion.toml"
+    for rk in pkg_i pkg_sys pkg_cp; do
+      if [ "$rk" = pkg_cp ]; then
+        (cd "$D3E/rel_cwd/a" && PION_CACHE_DIR="$D3E/cas_rw_$rk" PION_CAS_TRACE=1 CPATH=inc CC="$OL/drv/cc" "$PIONC" build -o "$D3E/rw_${rk}_a" "../$rk") >/dev/null 2>"$D3E/rw_${rk}_a.trace" || fail "3e $rk a build"
+        (cd "$D3E/rel_cwd/x/y" && PION_CACHE_DIR="$D3E/cas_rw_$rk" PION_CAS_TRACE=1 CPATH=inc CC="$OL/drv/cc" "$PIONC" build -o "$D3E/rw_${rk}_xy" "../../$rk") >/dev/null 2>"$D3E/rw_${rk}_xy.trace" || fail "3e $rk xy build"
+      else
+        (cd "$D3E/rel_cwd/a" && PION_CACHE_DIR="$D3E/cas_rw_$rk" PION_CAS_TRACE=1 CC="$OL/drv/cc" "$PIONC" build -o "$D3E/rw_${rk}_a" "../$rk") >/dev/null 2>"$D3E/rw_${rk}_a.trace" || fail "3e $rk a build"
+        (cd "$D3E/rel_cwd/x/y" && PION_CACHE_DIR="$D3E/cas_rw_$rk" PION_CAS_TRACE=1 CC="$OL/drv/cc" "$PIONC" build -o "$D3E/rw_${rk}_xy" "../../$rk") >/dev/null 2>"$D3E/rw_${rk}_xy.trace" || fail "3e $rk xy build"
+      fi
+      OUT_3E="$("$D3E/rw_${rk}_a")" || fail "3e $rk a run"
+      [ "$OUT_3E" = 11 ] || fail "3e $rk a output: expected 11, got '$OUT_3E'"
+      OUT_3E="$("$D3E/rw_${rk}_xy")" || fail "3e $rk xy run"
+      [ "$OUT_3E" = 22 ] || fail "3e $rk xy output: expected 22, got '$OUT_3E'"
+      grep -Eq '\[cas\] cstub=.*rw\.c MISS ' "$D3E/rw_${rk}_xy.trace" || fail "3e $rk cross-cwd must MISS: $(cat "$D3E/rw_${rk}_xy.trace")"
+    done
+    # `CC="... -g"` retains absolute key and separates cwds (both roots MISS).
+    (cd "$D3E/a" && PION_CACHE_DIR="$D3E/cas_cc_g" PION_CAS_TRACE=1 CC="$OL/drv/cc -g" "$PIONC" build -o "$D3E/ccg_a" .) >/dev/null 2>"$D3E/ccg_a.trace" || fail "3e CC=-g a build"
+    (cd "$D3E/x/y" && PION_CACHE_DIR="$D3E/cas_cc_g" PION_CAS_TRACE=1 CC="$OL/drv/cc -g" "$PIONC" build -o "$D3E/ccg_xy" .) >/dev/null 2>"$D3E/ccg_xy.trace" || fail "3e CC=-g xy build"
+    grep -Eq '\[cas\] cstub=.*cd\.c MISS ' "$D3E/ccg_xy.trace" || fail "3e CC=-g across cwds must MISS: $(cat "$D3E/ccg_xy.trace")"
+    KEY_CCG_A="$(cas_key_for_3e "$D3E/ccg_a.trace" "cd.c")" || fail "3e CC=-g a key missing"
+    KEY_CCG_XY="$(cas_key_for_3e "$D3E/ccg_xy.trace" "cd.c")" || fail "3e CC=-g xy key missing"
+    [ "$KEY_CCG_A" != "$KEY_CCG_XY" ] || fail "3e CC=-g across cwds must have distinct keys"
+    # `#pragma once` copy/symlink/hardlink header aliases: refuse caching & block reverse mis-hits
+    # while ordinary distinct `#pragma once` headers stay cached across depths.
+    for al_mode in sym_diff hard_diff sym_rev hard_rev copy_diff copy_rev sym_equal hard_equal; do
+      mkdir -p "$D3E/alias/$al_mode/p1/csrc" "$D3E/alias/$al_mode/p1/src" \
+        "$D3E/alias/$al_mode/p2/csrc" "$D3E/alias/$al_mode/p2/src"
+      for ap in p1 p2; do
+        printf '[package]\nname = "al"\nversion = "0.1.0"\n\n[link]\nc_sources = ["csrc/al.c"]\n' > "$D3E/alias/$al_mode/$ap/pion.toml"
+        printf '#include "a.h"\n#include "b.h"\nint al_val(void) { return ACC; }\n' > "$D3E/alias/$al_mode/$ap/csrc/al.c"
+        printf 'extern "C" fn al_val() -> Int\nfn main(w : World) -> Unit { io_println(w, unsafe { al_val() }.to_string()) }\n' > "$D3E/alias/$al_mode/$ap/src/main.pion"
+        printf '#pragma once\n#ifdef ACC\n#undef ACC\n#define ACC 22\n#else\n#define ACC 11\n#endif\n' > "$D3E/alias/$al_mode/$ap/csrc/a.h"
+      done
+      AL_T1=202001010000; AL_T2=202001010000
+      case "$al_mode" in
+        sym_diff)
+          ln -s "$D3E/alias/$al_mode/p1/csrc/a.h" "$D3E/alias/$al_mode/p1/csrc/b.h"
+          cp "$D3E/alias/$al_mode/p2/csrc/a.h" "$D3E/alias/$al_mode/p2/csrc/b.h"
+          printf '/* indep */\n' >> "$D3E/alias/$al_mode/p2/csrc/b.h"
+          AL_E1=11; AL_E2=22
+          ;;
+        hard_diff)
+          ln "$D3E/alias/$al_mode/p1/csrc/a.h" "$D3E/alias/$al_mode/p1/csrc/b.h"
+          cp "$D3E/alias/$al_mode/p2/csrc/a.h" "$D3E/alias/$al_mode/p2/csrc/b.h"
+          printf '/* indep */\n' >> "$D3E/alias/$al_mode/p2/csrc/b.h"
+          AL_E1=11; AL_E2=22
+          ;;
+        sym_rev)
+          cp "$D3E/alias/$al_mode/p1/csrc/a.h" "$D3E/alias/$al_mode/p1/csrc/b.h"
+          printf '/* indep */\n' >> "$D3E/alias/$al_mode/p1/csrc/b.h"
+          ln -s "$D3E/alias/$al_mode/p2/csrc/a.h" "$D3E/alias/$al_mode/p2/csrc/b.h"
+          AL_E1=22; AL_E2=11
+          ;;
+        hard_rev)
+          cp "$D3E/alias/$al_mode/p1/csrc/a.h" "$D3E/alias/$al_mode/p1/csrc/b.h"
+          printf '/* indep */\n' >> "$D3E/alias/$al_mode/p1/csrc/b.h"
+          ln "$D3E/alias/$al_mode/p2/csrc/a.h" "$D3E/alias/$al_mode/p2/csrc/b.h"
+          AL_E1=22; AL_E2=11
+          ;;
+        copy_diff)
+          cp "$D3E/alias/$al_mode/p1/csrc/a.h" "$D3E/alias/$al_mode/p1/csrc/b.h"
+          cp "$D3E/alias/$al_mode/p2/csrc/a.h" "$D3E/alias/$al_mode/p2/csrc/b.h"
+          AL_T2=202001010001
+          AL_E1=cold; AL_E2=22
+          ;;
+        copy_rev)
+          cp "$D3E/alias/$al_mode/p1/csrc/a.h" "$D3E/alias/$al_mode/p1/csrc/b.h"
+          cp "$D3E/alias/$al_mode/p2/csrc/a.h" "$D3E/alias/$al_mode/p2/csrc/b.h"
+          AL_T1=202001010001
+          AL_E1=22; AL_E2=cold
+          ;;
+        sym_equal)
+          ln -s "$D3E/alias/$al_mode/p1/csrc/a.h" "$D3E/alias/$al_mode/p1/csrc/b.h"
+          cp "$D3E/alias/$al_mode/p2/csrc/a.h" "$D3E/alias/$al_mode/p2/csrc/b.h"
+          AL_T2=202001010001
+          AL_E1=11; AL_E2=22
+          ;;
+        hard_equal)
+          ln "$D3E/alias/$al_mode/p1/csrc/a.h" "$D3E/alias/$al_mode/p1/csrc/b.h"
+          cp "$D3E/alias/$al_mode/p2/csrc/a.h" "$D3E/alias/$al_mode/p2/csrc/b.h"
+          AL_T2=202001010001
+          AL_E1=11; AL_E2=22
+          ;;
+      esac
+      TZ=UTC touch -t 202001010000 "$D3E/alias/$al_mode/p1/csrc/al.c" "$D3E/alias/$al_mode/p1/csrc/a.h" \
+        "$D3E/alias/$al_mode/p2/csrc/al.c" "$D3E/alias/$al_mode/p2/csrc/a.h"
+      if [ ! -L "$D3E/alias/$al_mode/p1/csrc/b.h" ]; then TZ=UTC touch -t "$AL_T1" "$D3E/alias/$al_mode/p1/csrc/b.h"; fi
+      if [ ! -L "$D3E/alias/$al_mode/p2/csrc/b.h" ]; then TZ=UTC touch -t "$AL_T2" "$D3E/alias/$al_mode/p2/csrc/b.h"; fi
+      PION_CACHE_DIR="$D3E/cas_al_$al_mode" PION_CAS_TRACE=1 CC="$OL/drv/cc" "$PIONC" build -o "$D3E/al_${al_mode}_1" "$D3E/alias/$al_mode/p1" >/dev/null 2>"$D3E/al_${al_mode}_1.trace" || fail "3e alias $al_mode p1 build"
+      OUT_3E="$("$D3E/al_${al_mode}_1")" || fail "3e alias $al_mode p1 run"
+      if [ "$AL_E1" = cold ]; then
+        PION_CACHE_DIR="$D3E/cas_al_${al_mode}_cold1" CC="$OL/drv/cc" "$PIONC" build -o "$D3E/al_${al_mode}_c1" "$D3E/alias/$al_mode/p1" >/dev/null 2>&1 || fail "3e alias $al_mode cold p1 build"
+        COLD_3E="$("$D3E/al_${al_mode}_c1")" || fail "3e alias $al_mode cold p1 run"
+        [ "$OUT_3E" = "$COLD_3E" ] || fail "3e alias $al_mode p1 output: expected cold $COLD_3E, got '$OUT_3E'"
+      else
+        [ "$OUT_3E" = "$AL_E1" ] || fail "3e alias $al_mode p1 output: expected $AL_E1, got '$OUT_3E'"
+      fi
+      PION_CACHE_DIR="$D3E/cas_al_$al_mode" PION_CAS_TRACE=1 CC="$OL/drv/cc" "$PIONC" build -o "$D3E/al_${al_mode}_2" "$D3E/alias/$al_mode/p2" >/dev/null 2>"$D3E/al_${al_mode}_2.trace" || fail "3e alias $al_mode p2 build"
+      OUT_3E="$("$D3E/al_${al_mode}_2")" || fail "3e alias $al_mode p2 run"
+      if [ "$AL_E2" = cold ]; then
+        PION_CACHE_DIR="$D3E/cas_al_${al_mode}_cold2" CC="$OL/drv/cc" "$PIONC" build -o "$D3E/al_${al_mode}_c2" "$D3E/alias/$al_mode/p2" >/dev/null 2>&1 || fail "3e alias $al_mode cold p2 build"
+        COLD_3E="$("$D3E/al_${al_mode}_c2")" || fail "3e alias $al_mode cold p2 run"
+        [ "$OUT_3E" = "$COLD_3E" ] || fail "3e alias $al_mode p2 output: expected cold $COLD_3E, got '$OUT_3E'"
+      else
+        [ "$OUT_3E" = "$AL_E2" ] || fail "3e alias $al_mode p2 output: expected $AL_E2, got '$OUT_3E'"
+      fi
+      case "$al_mode" in
+        sym_diff|hard_diff)
+          grep -q 'local: hidden_input=header_alias' "$D3E/al_${al_mode}_1.trace" || fail "3e alias $al_mode p1 must report header_alias: $(cat "$D3E/al_${al_mode}_1.trace")"
+          grep -Eq '\[cas\] cstub=.*al\.c MISS ' "$D3E/al_${al_mode}_2.trace" || fail "3e alias $al_mode p2 must MISS: $(cat "$D3E/al_${al_mode}_2.trace")"
+          if grep -q 'local:' "$D3E/al_${al_mode}_2.trace"; then fail "3e alias $al_mode p2 must stay cacheable: $(cat "$D3E/al_${al_mode}_2.trace")"; fi
+          ;;
+        sym_rev|hard_rev)
+          grep -Eq '\[cas\] cstub=.*al\.c MISS ' "$D3E/al_${al_mode}_1.trace" || fail "3e alias $al_mode p1 must MISS: $(cat "$D3E/al_${al_mode}_1.trace")"
+          if grep -q 'local:' "$D3E/al_${al_mode}_1.trace"; then fail "3e alias $al_mode p1 must stay cacheable: $(cat "$D3E/al_${al_mode}_1.trace")"; fi
+          grep -q 'local: hidden_input=header_alias' "$D3E/al_${al_mode}_2.trace" || fail "3e alias $al_mode p2 must report header_alias: $(cat "$D3E/al_${al_mode}_2.trace")"
+          ;;
+        copy_diff|copy_rev|sym_equal|hard_equal)
+          grep -q 'local: hidden_input=header_alias' "$D3E/al_${al_mode}_1.trace" || fail "3e alias $al_mode p1 must report header_alias: $(cat "$D3E/al_${al_mode}_1.trace")"
+          grep -q 'local: hidden_input=header_alias' "$D3E/al_${al_mode}_2.trace" || fail "3e alias $al_mode p2 must report header_alias: $(cat "$D3E/al_${al_mode}_2.trace")"
+          ;;
+      esac
+    done
+    # Ordinary `#pragma once` header stays cached across consumer depths.
+    mkdir -p "$D3E/once_ok/dep/csrc" "$D3E/once_ok/dep/src" "$D3E/once_ok/a/src" "$D3E/once_ok/x/y/src"
+    printf '[package]\nname = "once_dep"\nversion = "0.1.0"\n\n[link]\nc_sources = ["csrc/o.c"]\n' > "$D3E/once_ok/dep/pion.toml"
+    printf '#pragma once\n#define ONCE_VAL 77\n' > "$D3E/once_ok/dep/csrc/once.h"
+    printf '#include "once.h"\n#include "once.h"\nint once_get(void) { return ONCE_VAL; }\n' > "$D3E/once_ok/dep/csrc/o.c"
+    printf 'extern "C" fn once_get() -> Int\npub fn get() -> Int { unsafe { once_get() } }\n' > "$D3E/once_ok/dep/src/lib.pion"
+    printf '[package]\nname = "oa"\nversion = "0.1.0"\n\n[dependencies]\nonce_dep = { path = "../dep" }\n' > "$D3E/once_ok/a/pion.toml"
+    printf '[package]\nname = "oy"\nversion = "0.1.0"\n\n[dependencies]\nonce_dep = { path = "../../dep" }\n' > "$D3E/once_ok/x/y/pion.toml"
+    for op in a x/y; do
+      printf 'import "once_dep"\nfn main(w : World) -> Unit { io_println(w, once_dep::get().to_string()) }\n' > "$D3E/once_ok/$op/src/main.pion"
+    done
+    TZ=UTC touch -t 202001010000 "$D3E/once_ok/dep/csrc/once.h" "$D3E/once_ok/dep/csrc/o.c"
+    PION_CACHE_DIR="$D3E/cas_once_ok" PION_CAS_TRACE=1 CC="$OL/drv/cc" "$PIONC" build -o "$D3E/once_a" "$D3E/once_ok/a" >/dev/null 2>"$D3E/once_a.trace" || fail "3e once_ok a build"
+    OUT_3E="$("$D3E/once_a")" || fail "3e once_ok a run"
+    [ "$OUT_3E" = 77 ] || fail "3e once_ok a output: $OUT_3E"
+    if grep -q 'local:' "$D3E/once_a.trace"; then fail "3e once_ok a must stay cacheable: $(cat "$D3E/once_a.trace")"; fi
+    PION_CACHE_DIR="$D3E/cas_once_ok" PION_CAS_TRACE=1 CC="$OL/drv/cc" "$PIONC" build -o "$D3E/once_y" "$D3E/once_ok/x/y" >/dev/null 2>"$D3E/once_y.trace" || fail "3e once_ok x/y build"
+    OUT_3E="$("$D3E/once_y")" || fail "3e once_ok x/y run"
+    [ "$OUT_3E" = 77 ] || fail "3e once_ok x/y output: $OUT_3E"
+    grep -Eq '\[cas\] cstub=.*o\.c HIT ' "$D3E/once_y.trace" || fail "3e once_ok x/y must HIT: $(cat "$D3E/once_y.trace")"
+    echo "[PASS] cross-depth cstub CAS reuse, cold workspace isolation, -idirafter (abs/rel/order/edit), rel -I/-isystem/CPATH cwd key, CC=-g, env override, prefix-map boundary, __TIMESTAMP__ (literal & pasted), and header aliases"
     # Android ELF targets keep per-function and per-data sections in their
     # resolved runtime C flags (even though they take the legacy fallback in
     # drv_rt_resolve_cflags); Apple targets do not.
