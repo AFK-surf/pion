@@ -382,7 +382,9 @@ jobs:
         run: |
           set -eu
           err_file=$(mktemp)
-          trap 'rm -f "$err_file" && rm -rf verify-draft' EXIT
+          raw_notes_file=$(mktemp)
+          notes_file=$(mktemp)
+          trap 'rm -f "$err_file" "$raw_notes_file" "$notes_file" && rm -rf verify-draft' EXIT
           if IS_DRAFT=$(gh release view "$TAG" --json isDraft --jq .isDraft 2>"$err_file"); then
             :
           elif grep -qi 'release not found' "$err_file"; then
@@ -403,7 +405,81 @@ jobs:
             missing)
               PRE=""
               case "$VERSION" in *-*) PRE="--prerelease" ;; esac
-              gh release create "$TAG" --verify-tag --draft --title "Pion $TAG" --generate-notes $PRE release-assets/*
+              api_ok=1
+              if ! gh api -X POST "repos/$GH_REPO/releases/generate-notes" -f tag_name="$TAG" --jq '.body // ""' >"$raw_notes_file" 2>"$err_file"; then
+                api_ok=0
+                echo "warning: generate-notes failed; using fallback release notes:" >&2
+                cat "$err_file" >&2
+              fi
+              python3 -S - "$raw_notes_file" "$notes_file" "$GH_REPO" "$TAG" "$api_ok" <<'PYEOF'
+          import sys
+
+          MAX_CHARS = 120_000
+          raw_path, out_path, repo, tag, api_ok_s = sys.argv[1:6]
+          api_ok = api_ok_s == "1"
+          with open(raw_path, "r", encoding="utf-8", errors="replace") as f:
+              raw = f.read()
+          if raw.endswith("\n"):
+              raw = raw[:-1]
+
+          tag_url = f"https://github.com/{repo}/releases/tag/{tag}"
+          commits_url = f"https://github.com/{repo}/commits/{tag}"
+          fallback = (
+              f"Pion {tag}\n\n"
+              f"Release notes could not be generated automatically. "
+              f"See {tag_url} and {commits_url} for details.\n"
+          )
+
+          if not api_ok or not raw.strip():
+              out = fallback[:MAX_CHARS]
+          elif len(raw) <= MAX_CHARS:
+              out = raw
+          else:
+              normalized = raw.replace("\r\n", "\n").replace("\r", "\n").rstrip("\n")
+              lines = normalized.split("\n")
+              full_changelog = ""
+              if lines and lines[-1].lstrip().startswith("**Full Changelog**:"):
+                  full_changelog = lines[-1].strip()
+                  content_lines = lines[:-1]
+              else:
+                  content_lines = lines
+              if full_changelog:
+                  suffix = (
+                      "\n\n...\n\n"
+                      "_Release notes truncated to fit GitHub's 125,000-character limit._\n\n"
+                      f"{full_changelog}"
+                  )
+              else:
+                  suffix = (
+                      "\n\n...\n\n"
+                      "_Release notes truncated to fit GitHub's 125,000-character limit._\n\n"
+                      f"See {tag_url} and {commits_url} for full release details."
+                  )
+              budget = MAX_CHARS - len(suffix)
+              if budget <= 0:
+                  out = (
+                      "_Release notes truncated to fit GitHub's 125,000-character limit._\n\n"
+                      f"See {tag_url} and {commits_url} for full release details."
+                  )[:MAX_CHARS]
+              else:
+                  prefix_parts = []
+                  used = 0
+                  for line in content_lines:
+                      add = len(line) + (1 if prefix_parts else 0)
+                      if used + add > budget:
+                          break
+                      prefix_parts.append(line)
+                      used += add
+                  if prefix_parts:
+                      out = "\n".join(prefix_parts).rstrip("\n") + suffix
+                  else:
+                      out = "\n".join(content_lines)[:budget].rstrip() + suffix
+              assert len(out) <= MAX_CHARS, f"release notes too long: {len(out)}"
+
+          with open(out_path, "w", encoding="utf-8") as f:
+              f.write(out)
+          PYEOF
+              gh release create "$TAG" --verify-tag --draft --title "Pion $TAG" --notes-file "$notes_file" $PRE release-assets/*
               ;;
             *)
               echo "error: unexpected isDraft for $TAG: $IS_DRAFT" >&2

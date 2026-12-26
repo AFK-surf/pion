@@ -57,6 +57,46 @@ ALLOWED_TRACKED_ARTIFACTS: dict[str, str] = {}
 # PIONC_SIZE_LIMIT in scripts/build-pionc-release.sh: change both together.
 MAX_PIONC_BYTES = 10 * 1024 * 1024
 LOW_PIONC_HEADROOM_WARN = 1024 * 1024  # Non-fatal [WARN] when a compiler binary has headroom < 1 MiB
+ORPHAN_E2E_SCRIPTS = (
+    "scripts/test-linux.sh",
+    "scripts/verify-all.sh",
+    "scripts/test-windows.sh",
+    "scripts/test-qbe-gate.sh",
+)
+
+
+def check_orphan_e2e(repo_root: str) -> list[str]:
+    """Every tests/e2e/<name>/run_e2e.sh must be referenced (outside `#` comments)
+    by at least one CI entry script or workflow file."""
+    e2e_root = os.path.join(repo_root, "tests", "e2e")
+    if not os.path.isdir(e2e_root):
+        return []
+    entries: list[str] = []
+    for rel in ORPHAN_E2E_SCRIPTS:
+        p = os.path.join(repo_root, rel)
+        if os.path.isfile(p):
+            with open(p, "r", encoding="utf-8", errors="replace") as f:
+                entries.append("\n".join(l for l in f if not l.lstrip().startswith("#")))
+    wf_dir = os.path.join(repo_root, ".github", "workflows")
+    if os.path.isdir(wf_dir):
+        for fname in sorted(os.listdir(wf_dir)):
+            if fname.endswith((".yml", ".yaml")):
+                p = os.path.join(wf_dir, fname)
+                if os.path.isfile(p):
+                    with open(p, "r", encoding="utf-8", errors="replace") as f:
+                        entries.append("\n".join(l for l in f if not l.lstrip().startswith("#")))
+    errors: list[str] = []
+    for name in sorted(os.listdir(e2e_root)):
+        runner = os.path.join(e2e_root, name, "run_e2e.sh")
+        if not os.path.isfile(runner):
+            continue
+        pat = re.compile(rf"tests[/\\]e2e[/\\]{re.escape(name)}[/\\]run_e2e\.sh(?![A-Za-z0-9_.-])")
+        if not any(pat.search(txt) for txt in entries):
+            errors.append(
+                f"[orphan-e2e] tests/e2e/{name}/run_e2e.sh is not referenced by any CI entry script "
+                f"({', '.join(ORPHAN_E2E_SCRIPTS)}) or .github/workflows/*.yml"
+            )
+    return errors
 # Match within one directory so splits stay charged to their family.
 HOTSPOT_LIMITS = {
     "cli/libsystem_stub.pion": 350,
@@ -1966,6 +2006,9 @@ def check_repo(repo_root: str, out_dir: str = "", warnings: list[str] | None = N
                     "(git rm --cached it; a deliberate fixture goes in ALLOWED_TRACKED_ARTIFACTS with its reason)"
                 )
 
+    # 19. Every tests/e2e/*/run_e2e.sh must be wired into CI.
+    errors.extend(check_orphan_e2e(repo_root))
+
     return errors
 
 
@@ -2439,12 +2482,57 @@ def run_self_test() -> int:
             for p in (ok_f, test_f, bad_f):
                 os.remove(p)
 
+        # Case 19: [orphan-e2e] catches unreferenced and comment-only tests/e2e/*/run_e2e.sh,
+        # and accepts suites referenced by test-linux.sh, test-windows.sh, or workflows.
+        e2e_base = os.path.join(tmp, "tests", "e2e")
+        scripts_base = os.path.join(tmp, "scripts")
+        wf_base = os.path.join(tmp, ".github", "workflows")
+        os.makedirs(scripts_base, exist_ok=True)
+        os.makedirs(wf_base, exist_ok=True)
+        for d in ("synth_wired", "synth_win", "synth_wf", "synth_commented", "synth_orphan"):
+            dd = os.path.join(e2e_base, d)
+            os.makedirs(dd, exist_ok=True)
+            with open(os.path.join(dd, "run_e2e.sh"), "w") as f:
+                f.write("#!/bin/sh\nexit 0\n")
+        tl_p = os.path.join(scripts_base, "test-linux.sh")
+        tw_p = os.path.join(scripts_base, "test-windows.sh")
+        wf_p = os.path.join(wf_base, "extra.yml")
+        with open(tl_p, "w") as f:
+            f.write(
+                'PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/synth_wired/run_e2e.sh" "$PIONC"\n'
+                '# sh "$ROOT_DIR/tests/e2e/synth_commented/run_e2e.sh" "$PIONC"\n'
+            )
+        with open(tw_p, "w") as f:
+            f.write('sh "$ROOT_DIR/tests/e2e/synth_win/run_e2e.sh" "$PIONC"\n')
+        with open(wf_p, "w") as f:
+            f.write('      - run: sh tests/e2e/synth_wf/run_e2e.sh\n')
+        got_orphan = [e for e in check_repo(tmp) if e.startswith("[orphan-e2e]")]
+        if (
+            len(got_orphan) != 2
+            or not any("tests/e2e/synth_orphan/run_e2e.sh" in e for e in got_orphan)
+            or not any("tests/e2e/synth_commented/run_e2e.sh" in e for e in got_orphan)
+        ):
+            print(f"FAIL self-test: orphan-e2e unexpected errors: {got_orphan}", file=sys.stderr)
+            return 1
+        with open(tl_p, "a") as f:
+            f.write(
+                'sh "$ROOT_DIR/tests/e2e/synth_orphan/run_e2e.sh" "$PIONC"\n'
+                'sh "$ROOT_DIR/tests/e2e/synth_commented/run_e2e.sh" "$PIONC"\n'
+            )
+        got_orphan = [e for e in check_repo(tmp) if e.startswith("[orphan-e2e]")]
+        if got_orphan:
+            print(f"FAIL self-test: orphan-e2e false positive after wiring all suites: {got_orphan}", file=sys.stderr)
+            return 1
+        import shutil
+        for p in (os.path.join(tmp, "tests"), scripts_base, os.path.join(tmp, ".github")):
+            shutil.rmtree(p)
+
     seam_errs = index_writes_self_test() + ss_names_self_test() + cli_seams_self_test() + cas_class_self_test() + body_reads_self_test() + tmp_names_self_test() + slice_emit_self_test() + pionc_build_self_test() + size_rows_self_test() + trap_exec_self_test() + sh_func_env_leak_self_test() + rc_stubs_self_test() + rc_stubs_x64_self_test() + ungated_new_files_self_test()
     if seam_errs:
         for e in seam_errs:
             print("FAIL self-test: " + e, file=sys.stderr)
         return 1
-    print("[PASS] check-invariants.sh --self-test (clean + 5 indexed tables + ss names: 3 violations + 17 hotspot LOC boundaries + 1 tls_macos.c LOC boundary + ungated new files: 4 e2e/unit violations, 4 stale warnings + 4 pionc size boundaries + 13 violation gates + borrow cert bridge: 13 violations, 2 accepted forms + cli seams: 14 violations, 7 accepted forms + cas class: 12 violations + body reads: 14 violations + tmp names: 5 violations + slice emit: 4 violations + pionc build: 4 violations + size rows: 7 violations + trap exec: 5 violations + sh func env leak: 22 violations + rc stubs: 7 violations + rc stubs x64: 12 violations)")
+    print("[PASS] check-invariants.sh --self-test (clean + 5 indexed tables + ss names: 3 violations + 17 hotspot LOC boundaries + 1 tls_macos.c LOC boundary + ungated new files: 4 e2e/unit violations, 4 stale warnings + orphan e2e: 2 violations, 3 accepted forms + 4 pionc size boundaries + 13 violation gates + borrow cert bridge: 13 violations, 2 accepted forms + cli seams: 14 violations, 7 accepted forms + cas class: 12 violations + body reads: 14 violations + tmp names: 5 violations + slice emit: 4 violations + pionc build: 4 violations + size rows: 7 violations + trap exec: 5 violations + sh func env leak: 22 violations + rc stubs: 7 violations + rc stubs x64: 12 violations)")
     return 0
 
 

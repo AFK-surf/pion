@@ -1,5 +1,6 @@
 """Run with Python 3 on Linux/macOS. Exercise both archive formats without a bootstrap."""
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -215,6 +216,195 @@ exit 1
                     self.assertFalse(os.access(pkg / "LICENSE", os.X_OK))
                 for name in ("short", "a longer path"):
                     shutil.rmtree(self.work / name)
+
+    def test_release_notes(self):
+        wf_lines = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8").splitlines()
+        start = next(
+            i for i, line in enumerate(wf_lines)
+            if line.strip() == "- name: Publish GitHub Release (draft, verify all 9 assets, then make public)"
+        )
+        run_idx = next(i for i in range(start + 1, len(wf_lines)) if wf_lines[i].strip() == "run: |")
+        base_indent = len(wf_lines[run_idx]) - len(wf_lines[run_idx].lstrip()) + 2
+        step_lines = []
+        for line in wf_lines[run_idx + 1:]:
+            if line.strip() and len(line) - len(line.lstrip()) < base_indent:
+                break
+            step_lines.append(line[base_indent:] if len(line) >= base_indent else "")
+        script = "\n".join(step_lines) + "\n"
+        self.assertNotIn("--generate-notes", script)
+        self.assertIn("--notes-file", script)
+
+        mock_bin = self.work / "mock-gh-bin"
+        write(mock_bin / "gh", """#!/usr/bin/env python3
+import json, os, shutil, sys
+
+args = sys.argv[1:]
+state_file = os.environ["MOCK_GH_STATE"]
+state = json.loads(open(state_file, encoding="utf-8").read())
+assets_dir = os.environ["MOCK_ASSETS_DIR"]
+
+def save():
+    open(state_file, "w", encoding="utf-8").write(json.dumps(state))
+
+if args[:2] == ["release", "view"]:
+    state["views"] += 1
+    save()
+    if state["views"] == 1:
+        sys.stderr.write("release not found\\n")
+        sys.exit(1)
+    if "--json" in args:
+        items = [{"name": n, "size": os.path.getsize(os.path.join(assets_dir, n))}
+                 for n in sorted(os.listdir(assets_dir))]
+        for item in items:
+            print(f"{item['name']} {item['size']}")
+    sys.exit(0)
+
+if args[:3] == ["api", "-X", "POST"] and "releases/generate-notes" in args[3]:
+    state["api_calls"] += 1
+    save()
+    if os.environ.get("MOCK_API_FAIL") == "1":
+        sys.stderr.write("HTTP 422: body is too long\\n")
+        sys.exit(1)
+    raw = open(os.environ["MOCK_RAW_NOTES"], encoding="utf-8").read()
+    sys.stdout.write(raw)
+    if not raw.endswith("\\n"):
+        sys.stdout.write("\\n")
+    sys.exit(0)
+
+if args[:2] == ["release", "create"]:
+    state["create_args"] = args
+    if "--notes-file" in args:
+        nf = args[args.index("--notes-file") + 1]
+        state["notes_written"] = open(nf, encoding="utf-8").read()
+    save()
+    sys.exit(0)
+
+if args[:2] == ["release", "download"]:
+    dest = args[args.index("-D") + 1]
+    for name in os.listdir(assets_dir):
+        shutil.copy2(os.path.join(assets_dir, name), os.path.join(dest, name))
+    sys.exit(0)
+
+if args[:2] == ["release", "edit"]:
+    state["edited"] = args
+    save()
+    sys.exit(0)
+
+sys.stderr.write(f"unexpected gh call: {args}\\n")
+sys.exit(2)
+""", 0o755)
+
+        changelog = "**Full Changelog**: https://github.com/AFK-surf/pion/compare/v0.1.0...v0.2.0"
+        short_body = "## What's Changed\n* feat: small release\n\n" + changelog
+        exact_cap_body = ("a" * 100 + "\n") * 1100 + ("b" * (120_000 - 1100 * 101))
+        self.assertEqual(len(exact_cap_body), 120_000)
+        long_lines = "\n".join(f"* PR #{i}: change description item {i:04d} padding-text" for i in range(3000))
+        over_with_cl = long_lines + "\n\n" + changelog
+        self.assertGreater(len(over_with_cl), 125_000)
+        over_no_cl = long_lines
+        self.assertGreater(len(over_no_cl), 125_000)
+        one_giant_line = "x" * 130_000 + "\n" + changelog
+
+        cases = [
+            ("short", short_body, False),
+            ("exact_120k", exact_cap_body, False),
+            ("over_with_changelog", over_with_cl, False),
+            ("over_no_changelog", over_no_cl, False),
+            ("single_giant_line", one_giant_line, False),
+            ("api_empty", "", False),
+            ("api_whitespace", "   \n  ", False),
+            ("api_fail", short_body, True),
+        ]
+
+        asset_names = [
+            "pion-0.2.0-darwin-arm64.tar.gz",
+            "pion-0.2.0-darwin-arm64.tar.gz.sha256",
+            "pion-0.2.0-linux-x86_64.tar.gz",
+            "pion-0.2.0-linux-x86_64.tar.gz.sha256",
+            "pion-0.2.0-linux-arm64.tar.gz",
+            "pion-0.2.0-linux-arm64.tar.gz.sha256",
+            "pion-0.2.0-windows-x86_64.zip",
+            "pion-0.2.0-windows-x86_64.zip.sha256",
+        ]
+        sha_cmd = "sha256sum" if shutil.which("sha256sum") else None
+
+        for name, raw_body, api_fail in cases:
+            with self.subTest(case=name):
+                case_dir = self.work / f"rn_{name}"
+                assets_dir = case_dir / "release-assets"
+                assets_dir.mkdir(parents=True)
+                tmp_dir = case_dir / "tmp"
+                tmp_dir.mkdir()
+                bin_dir = case_dir / "bin"
+                bin_dir.mkdir()
+                if not sha_cmd:
+                    write(bin_dir / "sha256sum", """#!/usr/bin/env python3
+import hashlib, sys
+if sys.argv[1:] == ["-c", "SHA256SUMS"]:
+    for line in open("SHA256SUMS", encoding="utf-8"):
+        want, path = line.strip().split()
+        got = hashlib.sha256(open(path, "rb").read()).hexdigest()
+        if want != got:
+            sys.exit(1)
+    sys.exit(0)
+for p in sys.argv[1:]:
+    print(f"{hashlib.sha256(open(p, 'rb').read()).hexdigest()}  {p}")
+""", 0o755)
+                sums = []
+                for an in asset_names:
+                    payload = f"payload-{an}\n".encode()
+                    (assets_dir / an).write_bytes(payload)
+                    sums.append(f"{hashlib.sha256(payload).hexdigest()}  {an}\n")
+                (assets_dir / "SHA256SUMS").write_text("".join(sums), encoding="utf-8")
+
+                raw_path = case_dir / "raw.txt"
+                raw_path.write_text(raw_body, encoding="utf-8")
+                state_path = case_dir / "state.json"
+                state_path.write_text(json.dumps({"views": 0, "api_calls": 0}), encoding="utf-8")
+                env = dict(
+                    os.environ,
+                    PATH=f"{mock_bin}:{bin_dir}:{os.environ['PATH']}",
+                    TMPDIR=str(tmp_dir),
+                    GH_REPO="AFK-surf/pion",
+                    TAG="v0.2.0",
+                    VERSION="0.2.0",
+                    MOCK_GH_STATE=str(state_path),
+                    MOCK_ASSETS_DIR=str(assets_dir),
+                    MOCK_RAW_NOTES=str(raw_path),
+                    MOCK_API_FAIL="1" if api_fail else "0",
+                )
+                subprocess.run(["sh", "-eu", "-c", script], cwd=case_dir, env=env, check=True,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                state = json.loads(state_path.read_text(encoding="utf-8"))
+                self.assertEqual(state["api_calls"], 1)
+                self.assertNotIn("--generate-notes", state["create_args"])
+                self.assertIn("--notes-file", state["create_args"])
+                self.assertIn("--draft=false", state["edited"])
+                self.assertEqual(list(tmp_dir.iterdir()), [])
+                self.assertFalse((case_dir / "verify-draft").exists())
+
+                got = state["notes_written"]
+                self.assertLessEqual(len(got), 120_000)
+                if name in ("short", "exact_120k"):
+                    self.assertEqual(got, raw_body)
+                elif name == "over_with_changelog":
+                    self.assertIn("truncated to fit GitHub's 125,000-character limit", got)
+                    self.assertTrue(got.endswith("\n\n" + changelog))
+                    prefix = got.split("\n\n...\n\n", 1)[0]
+                    self.assertTrue(long_lines.startswith(prefix))
+                    self.assertIn(prefix.split("\n")[-1], long_lines.split("\n"))
+                elif name == "over_no_changelog":
+                    self.assertIn("truncated to fit GitHub's 125,000-character limit", got)
+                    self.assertIn("https://github.com/AFK-surf/pion/releases/tag/v0.2.0", got)
+                    prefix = got.split("\n\n...\n\n", 1)[0]
+                    self.assertIn(prefix.split("\n")[-1], long_lines.split("\n"))
+                elif name == "single_giant_line":
+                    self.assertIn("truncated to fit GitHub's 125,000-character limit", got)
+                    self.assertTrue(got.endswith("\n\n" + changelog))
+                else:
+                    self.assertIn("Pion v0.2.0", got)
+                    self.assertIn("https://github.com/AFK-surf/pion/releases/tag/v0.2.0", got)
+                    self.assertIn("https://github.com/AFK-surf/pion/commits/v0.2.0", got)
 
 
 if __name__ == "__main__":
