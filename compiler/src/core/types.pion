@@ -576,6 +576,8 @@ pub struct VarBinding {
   init_span : Span
   init_end_col : Int
   mut is_unique : Bool
+  /// Count of enclosing out-of-order `UniqOrder` frames pre-invalidating this binding.
+  mut uniq_pre_inv : Int
   /// Unique by the rules for threads only, not by those for `mut` arguments of `#verify`.
   mut is_weak : Bool
   mut is_send_clo : Bool
@@ -1784,6 +1786,7 @@ fn env_define_line(
     init_span: span_empty(),
     init_end_col: -1,
     is_unique: false,
+    uniq_pre_inv: 0,
     is_weak: false,
     is_send_clo: false,
     is_escaped: false,
@@ -1848,6 +1851,7 @@ fn env_define_param(
     init_span: span_empty(),
     init_end_col: -1,
     is_unique: false,
+    uniq_pre_inv: 0,
     is_weak: false,
     is_send_clo: false,
     is_escaped: false,
@@ -1883,6 +1887,7 @@ fn env_define_param_at(
     init_span: span_empty(),
     init_end_col: -1,
     is_unique: false,
+    uniq_pre_inv: 0,
     is_weak: false,
     is_send_clo: false,
     is_escaped: false,
@@ -1921,6 +1926,7 @@ fn env_update_closure_param_ty(
           init_span: b.init_span,
           init_end_col: b.init_end_col,
           is_unique: b.is_unique,
+          uniq_pre_inv: b.uniq_pre_inv,
           is_weak: b.is_weak,
           is_send_clo: b.is_send_clo,
           is_escaped: b.is_escaped,
@@ -1978,6 +1984,7 @@ fn env_define_let(
     init_span: init_span,
     init_end_col: init_end_col,
     is_unique: false,
+    uniq_pre_inv: 0,
     is_weak: false,
     is_send_clo: false,
     is_escaped: false,
@@ -10099,7 +10106,7 @@ fn check_method_call(
             match env_lookup(env, move_ident_name) {
               Some(mb) => {
                 uc_settle(tc, env, mb)
-                move_was_unique = mb.is_unique && mb.repeat_depth >= env.uniq_repeat_depth
+                move_was_unique = uniq_usable(env, mb)
                 move_was_send_clo = mb.is_send_clo
               }
               None => ()
@@ -10721,6 +10728,10 @@ fn check_method_call(
               cei = cei + 1
             }
           }
+          let (first_defer_ci, last_eager_ci) = uniq_defer_bounds(check_order, defer_flags, default_flags)
+          let uniq_out_of_order = has_deferred && first_defer_ci < last_eager_ci
+          let mut uniq_defer : Option[UniqOrder] = None
+          let mut uniq_defer_active = false
           let mut pass = 0
           while pass < 2 {
           if pass == 1 && !has_deferred {
@@ -10732,9 +10743,22 @@ fn check_method_call(
             let p_idx = i + 1
             let is_def = i < default_flags.length() && default_flags[i]
             let defer_cl = i < defer_flags.length() && defer_flags[i]
-            if (pass == 0 && defer_cl) || (pass == 1 && !defer_cl) {
+            if pass == 0 && defer_cl {
+              if uniq_out_of_order && ci == first_defer_ci {
+                env.branch_depth = env.branch_depth + 1
+                uniq_defer_active = true
+                uniq_defer = uniq_order_new(env, check_order.length())
+              }
+              let _ = uniq_order_pre_inv(tc, env, uniq_defer, resolved_args[i])
               ci = ci + 1
               continue
+            }
+            if pass == 1 && !defer_cl {
+              ci = ci + 1
+              continue
+            }
+            if pass == 1 {
+              uniq_order_restore_for_step(env, uniq_defer, ci)
             }
             let p_is_into = !is_def && param_is_into_at(minfo.decl.params, p_idx)
             let raw_i = if use_named {
@@ -11037,9 +11061,19 @@ fn check_method_call(
               }
               qt_tx_commit(tc)
             }
+            if !is_def {
+              uniq_order_finish_step(env, uniq_defer, ci)
+            }
             ci = ci + 1
           }
+          if pass == 0 {
+            uniq_order_end_pass0(env, uniq_defer)
+          }
           pass = pass + 1
+          }
+          uniq_order_commit(env, uniq_defer)
+          if uniq_defer_active {
+            env.branch_depth = env.branch_depth - 1
           }
           let recheck_mark = tc.diagnostics.length()
           if has_tp {
