@@ -62,6 +62,7 @@ static void *recv_item(void *arg) {
         assert(atomic_fetch_add_explicit(&received[*p], 1, memory_order_relaxed) == 0);
         pion_rc_dec(p);
     }
+    mc_thread_cleanup();
     return NULL;
 }
 
@@ -77,19 +78,27 @@ static void *send_after_drain(void *arg) {
     return NULL;
 }
 
-static int both_senders_waiting(void) {
-    pion_mu_lock(&chan->mu);
-    int ready = chan->send_waiters == 2;
-    pion_mu_unlock(&chan->mu);
-    return ready;
+static unsigned waiting_senders(void) {
+    unsigned n = 0;
+    pion_chan_mu_lock(&chan->mu);
+    PionChanWaiter *first = chan->first[PION_CHAN_SEND];
+    if (first) {
+        PionChanWaiter *w = first;
+        do {
+            assert(w->next->before == w && n < 2);
+            ++n;
+            w = w->next;
+        } while (w != first);
+    }
+    pion_chan_mu_unlock(&chan->mu);
+    return n;
 }
 
 int main(void) {
     mc_setup();
     pion_enter_mt();
 #ifdef MC_DRAIN
-    /* Two slots must be freed by the same drain to distinguish broadcast
-     * from signal without a later receive supplying a second notification. */
+    /* Queue two senders behind a full channel before freeing any slots. */
     chan = pion_chan_new(MC_CAPACITY, 0);
     PionArray *out = pion_arr_new(MC_CAPACITY, 0);
     assert(pion_chan_try_send(chan, 10) == 1);
@@ -102,24 +111,22 @@ int main(void) {
 #ifdef __GENMC__
     /* A failed assume would leave both senders waiting while the drain
      * thread is pruned. Wait for the real registrations instead. */
-    while (atomic_load_explicit(&chan->not_full.registrations, memory_order_acquire) < 2) {}
+    while (atomic_load_explicit(&mc_registrations, memory_order_acquire) < 2) {}
+    assert(waiting_senders() == 2);
 #else
-    mc_await(both_senders_waiting());
+    mc_await(waiting_senders() == 2);
 #endif
     assert(pion_chan_try_drain(chan, out, MC_CAPACITY) == MC_CAPACITY);
 #if MC_CAPACITY == 1
-    /* Only one sender can refill a one-slot channel. Receive its value
-     * before joining both senders so the second can also enqueue. */
+    /* The drain filled the only slot. Receiving that value has to admit
+     * the other sender, even if the first has not resumed. */
+    assert(waiting_senders() == 1);
     int64_t first;
     assert(pion_chan_recv(chan, &first) == 1);
     assert(first == 1 || first == 2);
-#elif defined(__GENMC__)
-    /* At this point both sends fit, so any remaining registration has
-     * missed the drain's wake. GenMC can prune blocked spin executions. */
-    pthread_mutex_lock(&chan->not_full.mu);
-    assert(chan->not_full.head == NULL);
-    pthread_mutex_unlock(&chan->not_full.mu);
 #endif
+    /* Check the ring before a blocked join could be pruned by GenMC. */
+    assert(waiting_senders() == 0);
     mc_join(a);
     mc_join(b);
     assert(chan->count == MC_CAPACITY);
@@ -175,6 +182,15 @@ int main(void) {
     assert(chan->closed && chan->count == 0);
 #endif
     pion_rc_dec(chan);
+    /* The process-wide pool normally survives until exit. All wakers have
+     * joined, so GenMC can now check that every bed is back and idle. */
+    while (g_chan_beds) {
+        PionChanBed *bed = g_chan_beds;
+        g_chan_beds = bed->next;
+        pion_cv_destroy(&bed->cv);
+        pion_mu_destroy(&bed->mu);
+        pion_rt_free(bed);
+    }
     mc_thread_cleanup();
     return 0;
 }

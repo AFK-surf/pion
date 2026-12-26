@@ -1167,7 +1167,7 @@ bench "bench name" {
       `Ok(0)` when the channel is open and empty, or when `max <= 0` (returns at once, without taking the lock or looking at `close`);
       `Err(())` only when the channel is closed **and** empty — so unlike `try_recv`, `Err` means "no value will ever arrive" and a drain loop reads `while ch.try_drain(buf, 64) is Ok(n) && n > 0`. Values keep the reference the channel held (no extra RC operations);
       a flat `val struct` array copies the fields out of the boxed value.
-      When the drain frees space in a bounded channel, every blocked sender is woken.
+      A drain on a bounded native channel admits as many blocked senders as fit in the space it frees and wakes them.
       Arity is checked (`E_ARITY_MISMATCH`): `send` and `try_send` each take exactly 1 argument and `try_drain` 2 (`dst` must be `Array[T]` of the channel's element type and `max` an `Int`, else `E_TYPE_MISMATCH`);
       `recv` / `try_recv` / `close` take none (`E_TYPE_MISMATCH`, like other zero-argument built-ins).
   - `Mutex::new(v)`, `m.with_lock(fn(v : T) -> R { ... })` / `m.lock()` + `m.set(v)` + `m.unlock()` / `m.unlock(v)`, `m.update(fn(v : T) -> T { ... })`, `m.replace_with(fn(v : T) -> (T, R) { ... })`, `m.replace(v)`
@@ -2438,7 +2438,7 @@ A runtime built as one object (`pionc`'s MSVC runtime object) compiles them into
   a positive `ms` on an open empty channel waits via `Atomics.wait` on hosts that allow synchronous blocking (Node / Web Workers) and traps immediately without busy-waiting on hosts where `Atomics.wait` is unavailable or disallowed such as the browser main thread.)
 - `int32_t pion_chan_try_drain(void *ch, void *dst_arr, int64_t max_n);` (`Channel::try_drain(dst, max) -> Result[Int, Unit]`: returns `n > 0` → `Ok(n)` after moving `n = min(count, max)` values onto `dst` under one lock (reserving `dst` once;
   `elem_stride` 1/4/8 arrays take the value as `pion_arr_push_owned` does, `elem_stride >= 16` flat `val struct` arrays copy the boxed fields, `pion_rc_inc_mask` the RC fields and drop the box), `0` → `Ok(0)` when open & empty or `max <= 0` (no lock), `-1` → `Err(())` when closed & empty;
-  broadcasts `not_full` (still holding the lock, which keeps the code smaller) when it freed slots for blocked senders.
+  fills freed slots from the queue of waiting senders under the same lock and wakes the admitted senders.
   The compiler forms the packed `Result[Int, Unit]` branch-free as `zext(r) + (r < 0)`. Wasm32 materializes it as pure-Wasm SSA (single-threaded, no host import);
   `pion_wasm_rt*.mjs` export it for `--profile=alloc`/`rc`.)
 - `void    pion_chan_close(void *ch);`

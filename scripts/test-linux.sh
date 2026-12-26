@@ -391,10 +391,10 @@ CC_RT_PID="$BG_PID"
 # Deterministic scope auto-reap gate (test-only hook; zero cost in production libpionrt.a).
 # Compile the large test and its hooked runtime independently. Keep the
 # same defines on every source and the same object order at link time.
-bg_start "$TMP_DIR/cc_reap_test.log" "$CC" -std=c11 -O2 -DPION_TEST_SCOPE_REAP_HOOK -DPION_TEST_IMMORTAL_ASCII_HOOK -Wall -Wextra -Werror -I"$RT_DIR" \
+bg_start "$TMP_DIR/cc_reap_test.log" "$CC" -std=c11 -O2 -DPION_TEST_SCOPE_REAP_HOOK -DPION_TEST_IMMORTAL_ASCII_HOOK -DPION_CHAN_TEST_GAPS -Wall -Wextra -Werror -I"$RT_DIR" \
   -c "$RT_DIR/test_rt.c" -o "$TMP_DIR/test_rt_reap.o"
 CC_REAP_TEST_PID="$BG_PID"
-bg_start "$TMP_DIR/cc_reap.log" "$CC" -std=c11 -O2 -DPION_TEST_SCOPE_REAP_HOOK -DPION_TEST_IMMORTAL_ASCII_HOOK -Wall -Wextra -Werror -I"$RT_DIR" \
+bg_start "$TMP_DIR/cc_reap.log" "$CC" -std=c11 -O2 -DPION_TEST_SCOPE_REAP_HOOK -DPION_TEST_IMMORTAL_ASCII_HOOK -DPION_CHAN_TEST_GAPS -Wall -Wextra -Werror -I"$RT_DIR" \
   -c "$RT_DIR/pion_rt.c" -o "$TMP_DIR/rt_reap.o"
 CC_REAP_PID="$BG_PID"
 # Optional PION_RT_{MALLOC,CALLOC,REALLOC,FREE} custom allocator override + FFI boundary gate.
@@ -431,8 +431,8 @@ build_join "$CC_PROF_PID" "$TMP_DIR/cc_prof.log" CC_PROF_PID
 build_join "$CC_RT_PID" "$TMP_DIR/cc_rt.log" CC_RT_PID
 build_join "$CC_REAP_PID" "$TMP_DIR/cc_reap.log" CC_REAP_PID
 build_join "$CC_REAP_TEST_PID" "$TMP_DIR/cc_reap_test.log" CC_REAP_TEST_PID
-"$CC" -std=c11 -O2 -DPION_TEST_SCOPE_REAP_HOOK -DPION_TEST_IMMORTAL_ASCII_HOOK -Wall -Wextra -Werror -I"$RT_DIR" \
-  "$TMP_DIR/rt_reap.o" "$RT_DIR/pion_math.c" "$RT_DIR/pion_budget_stub.c" "$OUT_DIR/pion_cli.o" "$TMP_DIR/test_rt_reap.o" -lm -lpthread -Wl,--build-id=none -o "$OUT_DIR/test_rt_reap_linux"
+"$CC" -std=c11 -O2 -DPION_TEST_SCOPE_REAP_HOOK -DPION_TEST_IMMORTAL_ASCII_HOOK -DPION_CHAN_TEST_GAPS -Wall -Wextra -Werror -I"$RT_DIR" \
+  "$TMP_DIR/rt_reap.o" "$RT_DIR/test_chan.c" "$RT_DIR/pion_math.c" "$RT_DIR/pion_budget_stub.c" "$OUT_DIR/pion_cli.o" "$TMP_DIR/test_rt_reap.o" -lm -lpthread -Wl,--build-id=none -o "$OUT_DIR/test_rt_reap_linux"
 build_join "$CC_HOOKS_PID" "$TMP_DIR/cc_hooks.log" CC_HOOKS_PID
 build_join "$CC_ADJ_PID" "$TMP_DIR/cc_adj.log" CC_ADJ_PID
 build_join "$CC_HOOKS_AR_PID" "$TMP_DIR/cc_hooks_ar.log" CC_HOOKS_AR_PID
@@ -463,6 +463,7 @@ PION_NO_THP=1 "$OUT_DIR/test_rt_linux" --slab-thp
 PION_NO_THP=1 "$OUT_DIR/test_rt_linux" --slab-thp-rlimit
 python3 -S "$ROOT_DIR/scripts/test-image-id.py" "$OUT_DIR/test_rt_reap_linux"
 PION_NO_THP=1 "$OUT_DIR/test_rt_reap_linux" --scope-reap
+PION_NO_THP=1 "$OUT_DIR/test_rt_reap_linux" --chan-gaps
 PION_NO_THP=1 "$OUT_DIR/test_rt_reap_linux" --slab-subpage
 PION_NO_THP=1 "$OUT_DIR/test_rt_reap_linux" --immortal-ascii-mt
 PION_NO_THP=1 "$OUT_DIR/test_rt_reap_linux" --immortal-ascii-state1-fallback

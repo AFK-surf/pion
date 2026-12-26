@@ -9080,6 +9080,159 @@ static void test_mt_chan_try_and_timeout(void) {
     printf("[PASS] mt_chan_try_and_timeout (try_recv, real timeout, send/close wakeup)\n");
 }
 
+#ifdef PION_CHAN_TEST_GAPS
+#include "test_chan.h"
+#endif
+
+static void rt_test_yield(void);
+
+enum { CHAN_PREFIX = 16, CHAN_WORKERS = 4 };
+
+typedef struct ChanCloseRaceEnv {
+    void *ch;
+    void *gate;
+    void *sent;
+    void *created;
+    void *recv_cnt;
+    void *sent_sum;
+    void *recv_sum;
+    int64_t id;
+} ChanCloseRaceEnv;
+
+static void chan_close_race_env_drop(void *p) {
+    ChanCloseRaceEnv *e = (ChanCloseRaceEnv *)p;
+    pion_rc_dec(e->ch);
+    pion_rc_dec(e->gate);
+    pion_rc_dec(e->sent);
+    pion_rc_dec(e->created);
+    pion_rc_dec(e->recv_cnt);
+    pion_rc_dec(e->sent_sum);
+    pion_rc_dec(e->recv_sum);
+}
+
+static void chan_close_race_sender(void *arg) {
+    ChanCloseRaceEnv *e = (ChanCloseRaceEnv *)arg;
+    for (int64_t i = 1; i <= 250; i++) {
+        int64_t id = e->id * 1000 + i;
+        void *n = test_node_new(id, NULL);
+        pion_atomic_fetch_add(e->created, 1);
+        int32_t ok = pion_chan_send(e->ch, (int64_t)(uintptr_t)n);
+        pion_rc_dec(n);
+        if (!ok) break;
+        pion_atomic_fetch_add(e->sent, 1);
+        pion_atomic_fetch_add(e->sent_sum, id);
+        if (e->gate && i == CHAN_PREFIX) assert(pion_chan_recv(e->gate, NULL) == 0);
+    }
+}
+
+static void chan_close_race_receiver(void *arg) {
+    ChanCloseRaceEnv *e = (ChanCloseRaceEnv *)arg;
+    int64_t v = 0;
+    for (int i = 1;; ++i) {
+        int32_t r = (e->id & 1) ? pion_chan_recv_timeout(e->ch, INT64_MAX, &v)
+                                : pion_chan_recv(e->ch, &v);
+        if (r == 0) break;
+        assert(r == 1);
+        TestNode *n = (TestNode *)(uintptr_t)v;
+        pion_atomic_fetch_add(e->recv_sum, n->id);
+        pion_atomic_fetch_add(e->recv_cnt, 1);
+        pion_rc_dec(n);
+        if (e->gate && i == CHAN_PREFIX) assert(pion_chan_recv(e->gate, NULL) == 0);
+    }
+}
+
+static void test_chan_fast_edges(void) {
+    /* 1. Bounded cap > inline cells (20 > 16): wrap past 16 and grow 16 -> 20. */
+    void *ch = pion_chan_new(20, 0);
+    int64_t out = -1;
+    for (int64_t i = 0; i < 10; i++) assert(pion_chan_send(ch, i) == 1);
+    for (int64_t i = 0; i < 5; i++) assert(pion_chan_recv(ch, &out) == 1 && out == i);
+    for (int64_t i = 10; i < 25; i++) assert(pion_chan_try_send(ch, i) == 1);
+    assert(pion_chan_try_send(ch, 25) == -1);
+    for (int64_t i = 5; i < 25; i++) assert(pion_chan_recv(ch, &out) == 1 && out == i);
+    assert(pion_chan_recv_timeout(ch, 0, &out) == -1);
+    assert(pion_chan_recv_timeout(ch, INT64_MIN, &out) == -1);
+    pion_rc_dec(ch);
+
+    /* 2. INT64_MAX timeout woken immediately by send and by close (no overflow). */
+    void *ich = pion_chan_new(2, 1);
+    void *gate = pion_chan_new(1, 0);
+    void *sc = pion_scope_begin();
+    ChanTimeoutEnv *te = (ChanTimeoutEnv *)pion_alloc(sizeof(ChanTimeoutEnv), PION_TAG_STRUCT, chan_timeout_env_drop);
+    pion_rc_inc(ich); pion_rc_inc(gate);
+    te->ch = ich; te->gate = gate; te->close_instead = 0;
+    pion_scope_spawn(sc, chan_timeout_worker, te);
+    pion_rc_dec(te);
+    assert(pion_chan_send(gate, 1) == 1);
+    assert(pion_chan_recv_timeout(ich, INT64_MAX, &out) == 1);
+    pion_rc_dec((void *)(uintptr_t)out);
+    pion_scope_end(sc);
+    void *sc2 = pion_scope_begin();
+    ChanTimeoutEnv *te2 = (ChanTimeoutEnv *)pion_alloc(sizeof(ChanTimeoutEnv), PION_TAG_STRUCT, chan_timeout_env_drop);
+    pion_rc_inc(ich); pion_rc_inc(gate);
+    te2->ch = ich; te2->gate = gate; te2->close_instead = 1;
+    pion_scope_spawn(sc2, chan_timeout_worker, te2);
+    pion_rc_dec(te2);
+    assert(pion_chan_send(gate, 1) == 1);
+    assert(pion_chan_recv_timeout(ich, INT64_MAX, &out) == 0);
+    pion_scope_end(sc2);
+    pion_rc_dec(gate);
+    pion_rc_dec(ich);
+
+    /* A bounded channel cannot be both full and empty. After a real
+     * transfer, hold one side at a gate so the other queues on the channel.
+     * Also race close with both sides running, including unbounded sends. */
+    const int64_t caps[] = {1, 4, 0};
+    enum { FULL, EMPTY, RUNNING };
+    for (int ci = 0; ci < 3; ci++) {
+        for (int mode = caps[ci] ? FULL : RUNNING; mode <= RUNNING; mode++) {
+            atomic_store(&g_drop_count, 0);
+            void *rc_ch = pion_chan_new(caps[ci], 1);
+            void *pause = mode == RUNNING ? NULL : pion_chan_new(1, 0);
+            void *sent = pion_atomic_new(0), *created = pion_atomic_new(0);
+            void *rcnt = pion_atomic_new(0), *ssum = pion_atomic_new(0), *rsum = pion_atomic_new(0);
+            void *psc = pion_scope_begin();
+            for (int k = 0; k < 2 * CHAN_WORKERS; k++) {
+                int receiver = k < CHAN_WORKERS;
+                ChanCloseRaceEnv *e = pion_alloc(sizeof(*e), PION_TAG_STRUCT, chan_close_race_env_drop);
+                e->gate = (receiver ? mode == FULL : mode == EMPTY) ? pause : NULL;
+                if (e->gate) pion_rc_inc(e->gate);
+                pion_rc_inc(rc_ch); pion_rc_inc(sent); pion_rc_inc(created);
+                pion_rc_inc(rcnt); pion_rc_inc(ssum); pion_rc_inc(rsum);
+                e->ch = rc_ch; e->sent = sent; e->created = created;
+                e->recv_cnt = rcnt; e->sent_sum = ssum; e->recv_sum = rsum;
+                e->id = k + 1;
+                pion_scope_spawn(psc, receiver ? chan_close_race_receiver : chan_close_race_sender, e);
+                pion_rc_dec(e);
+            }
+            int64_t prefix = CHAN_WORKERS * CHAN_PREFIX;
+            int64_t expected = prefix + (mode == FULL ? caps[ci] : 0);
+            while (pion_atomic_load(rcnt) < prefix || pion_atomic_load(sent) < expected) rt_test_yield();
+#ifdef PION_CHAN_TEST_GAPS
+            /* Four on the gate, four on the full or empty channel. */
+            if (pause) while (pion_test_chan_waiting() != 2 * CHAN_WORKERS) rt_test_yield();
+#endif
+            pion_chan_close(rc_ch);
+            if (pause) pion_chan_close(pause);
+            pion_scope_end(psc);
+            assert(pion_atomic_load(sent) > 0);
+            assert(pion_atomic_load(sent) == pion_atomic_load(rcnt));
+            assert(pion_atomic_load(ssum) == pion_atomic_load(rsum));
+            int64_t made = pion_atomic_load(created);
+            if (pause) {
+                assert(pion_atomic_load(sent) == expected);
+                assert(made == expected + CHAN_WORKERS);
+                pion_rc_dec(pause);
+            }
+            pion_rc_dec(rc_ch);
+            pion_rc_dec(sent); pion_rc_dec(created); pion_rc_dec(rcnt);
+            pion_rc_dec(ssum); pion_rc_dec(rsum);
+            assert(atomic_load(&g_drop_count) == made);
+        }
+    }
+    printf("[PASS] chan_fast_edges (cap=20 wrap/grow, INT64_MAX timeout, concurrent close RC)\n");
+}
+
 static void scope_reap_worker(void *arg) {
     void **ch_box = (void **)arg;
     assert(pion_chan_send(*ch_box, 1) == 1);
@@ -12309,6 +12462,13 @@ static int heap_limit_child(const char *mode) {
     } else if (strcmp(mode, "heap_channel_length") == 0) {
         pion_rc_dec(pion_chan_new((1LL << 61) + 1, 1));
     } else if (strcmp(mode, "heap_reclaim") == 0) {
+        /* The 17th send moves the ring off the 16 inline cells. Leaving 128 bytes
+         * charged per channel would exhaust the 4 MiB limit. */
+        for (int round = 0; round < 40000; ++round) {
+            void *ch = pion_chan_new(0, 0);
+            for (int i = 0; i < 17; ++i) assert(pion_chan_send(ch, i) == 1);
+            pion_rc_dec(ch);
+        }
         for (int round = 0; round < 4; round++) {
             void *medium[12];
             for (size_t i = 0; i < sizeof(medium) / sizeof(medium[0]); i++) {
@@ -16922,6 +17082,13 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "--mg-load-st-handoff") == 0) {
             if (!rt_child_stderr()) return 90;
             return test_mg_load_st_handoff();
+#ifdef PION_CHAN_TEST_GAPS
+        } else if (strcmp(argv[i], "--chan-gaps") == 0) {
+            pion_enter_mt();
+            test_chan_fast_edges();
+            pion_test_chan_gaps();
+            return 0;
+#endif
         } else if (strcmp(argv[i], "--scope-reap") == 0) {
             test_mt_slab_partial_page_trim(1);
 #ifdef PION_TEST_SCOPE_REAP_HOOK
@@ -17075,6 +17242,7 @@ int main(int argc, char **argv) {
     test_mt_chan_try_and_timeout();
     test_chan_try_send();
     test_chan_try_drain();
+    test_chan_fast_edges();
     test_mt_scope_auto_reap();
     test_mt_poll_wakeup_and_tcp_half_close(argc, argv);
     test_mt_deep_freeze_and_tls_hotpaths();

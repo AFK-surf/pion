@@ -309,8 +309,8 @@ if [ "$HOST_OS" = "Linux" ]; then
             ;;
     esac
 fi
-prep_start reap "$CC" -std=c11 -O2 -DPION_TEST_SCOPE_REAP_HOOK -Wall -Wextra -Werror -I"$RT_DIR" \
-    "$RT_DIR/pion_rt.c" "$RT_DIR/pion_math.c" "$RT_DIR/pion_budget_stub.c" "$OUT_DIR/pion_cli.o" "$RT_DIR/test_rt.c" -lm -lpthread -o "$OUT_DIR/test_rt_reap"
+prep_start reap "$CC" -std=c11 -O2 -DPION_TEST_SCOPE_REAP_HOOK -DPION_CHAN_TEST_GAPS -Wall -Wextra -Werror -I"$RT_DIR" \
+    "$RT_DIR/pion_rt.c" "$RT_DIR/pion_math.c" "$RT_DIR/pion_budget_stub.c" "$OUT_DIR/pion_cli.o" "$RT_DIR/test_rt.c" "$RT_DIR/test_chan.c" -lm -lpthread -o "$OUT_DIR/test_rt_reap"
 prep_start hooks "$CC" -std=c11 -O2 -Wall -Wextra -Werror -I"$RT_DIR" \
     '-DPION_RT_ALLOC_HEADER="test_alloc_hooks.h"' \
     -DPION_RT_MALLOC=pion_test_hook_malloc \
@@ -410,6 +410,7 @@ for f in --mix-over64 --mix-neg; do
 done
 # Deterministic scope auto-reap gate (test-only hook; zero cost in production libpionrt.a).
 PION_NO_THP=1 "$OUT_DIR/test_rt_reap" --scope-reap
+PION_NO_THP=1 "$OUT_DIR/test_rt_reap" --chan-gaps
 PION_NO_THP=1 "$OUT_DIR/test_rt_reap" --slab-subpage
 PION_NO_THP=1 "$OUT_DIR/test_rt_reap" --slab-short-lived
 # Optional PION_RT_{MALLOC,CALLOC,REALLOC,FREE} custom allocator override + FFI boundary gate.

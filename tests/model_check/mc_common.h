@@ -125,17 +125,16 @@ typedef struct McWaiter {
 typedef struct {
     pthread_mutex_t mu;
     McWaiter *head;
-#ifdef MC_DRAIN
-    _Atomic unsigned registrations;
-#endif
 } McCond;
+
+#ifdef MC_DRAIN
+/* Each blocked sender borrows a different bed. */
+static _Atomic unsigned mc_registrations;
+#endif
 
 static void mc_cv_init(McCond *cv) {
     assert(pthread_mutex_init(&cv->mu, NULL) == 0);
     cv->head = NULL;
-#ifdef MC_DRAIN
-    atomic_init(&cv->registrations, 0);
-#endif
 }
 static void mc_cv_destroy(McCond *cv) {
     assert(!cv->head);
@@ -147,7 +146,7 @@ static void mc_cv_wait(McCond *cv, pthread_mutex_t *mu) {
     waiter.next = cv->head;
     cv->head = &waiter;
 #ifdef MC_DRAIN
-    atomic_fetch_add_explicit(&cv->registrations, 1, memory_order_release);
+    atomic_fetch_add_explicit(&mc_registrations, 1, memory_order_release);
 #endif
     pthread_mutex_unlock(&cv->mu);
     pthread_mutex_unlock(mu);
