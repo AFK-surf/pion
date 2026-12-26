@@ -3485,3 +3485,120 @@ test "cstub dependency classification and default opt/unwind flags" (w : World) 
   drv_cstub_push_default_unwind(w, u_dep_asan, true, "/x/a.c", "cc", "amd64_sysv", ["-fsanitize=address"])
   assert_eq(u_dep_asan, [])
 }
+
+///|
+test "cstub link.dep flags order ignores unrelated dev_deps and caller order" {
+  let mk = fn(
+    name : String,
+    deps : Array[String],
+    dev_deps : Array[String],
+    dep_flags : Array[String],
+  ) -> PkgNodeInput {
+    let n = pkg_node_input_new(name, "/tmp/" + name, deps, [], [])
+    let lm : Map[String, Array[String]] = if dep_flags.length() > 0 {
+      Map([("c", dep_flags)])
+    } else {
+      Map([])
+    }
+    PkgNodeInput::{ ..n, declared_name: name, dev_deps: dev_deps, link_dep_cc_flags: lm }
+  }
+  // 0=c, 1=a (dev_deps=[b]), 2=b, 3=root (deps=[a, b]), 4=inactive_z (deps=[c])
+  let nodes = [
+    mk("c", [], [], []),
+    mk("a", ["c"], ["b"], ["-O0", "-DVAL=1"]),
+    mk("b", ["c"], [], ["-O2", "-DVAL=2"]),
+    mk("root", ["a", "b"], [], []),
+    mk("z", ["c"], [], ["-DVAL=77"]),
+  ]
+  // Polluted test order puts b before a because of a's dev_deps=[b].
+  let f_test : Array[String] = []
+  let ho_test = drv_cstub_append_dep_flags(
+    nodes,
+    [0, 2, 1, 3, 4],
+    [true, true, true, true, false],
+    3,
+    0,
+    "linux",
+    "amd64_sysv",
+    f_test,
+    false,
+  )
+  assert_eq(ho_test, true)
+  assert_eq(f_test, ["-O0", "-DVAL=1", "-O2", "-DVAL=2"])
+
+  // Build order (dev_root_k = -1) produces the exact same flag sequence.
+  let f_build : Array[String] = []
+  let ho_build = drv_cstub_append_dep_flags(
+    nodes,
+    [0, 1, 2, 3],
+    [true, true, true, true],
+    -1,
+    0,
+    "linux",
+    "amd64_sysv",
+    f_build,
+    false,
+  )
+  assert_eq(ho_build, true)
+  assert_eq(f_build, f_test)
+
+  // When a itself is under test, its own dev_deps=[b] places b before a.
+  let f_a_self : Array[String] = []
+  let ho_a_self = drv_cstub_append_dep_flags(
+    nodes,
+    [0, 2, 1, 3],
+    [true, true, true, false],
+    2,
+    0,
+    "linux",
+    "amd64_sysv",
+    f_a_self,
+    false,
+  )
+  assert_eq(ho_a_self, true)
+  assert_eq(f_a_self, ["-O2", "-DVAL=2", "-O0", "-DVAL=1"])
+
+  // Non-topological caller order where dev_root (with dev_deps) precedes target.
+  let nodes2 = [
+    mk("c", [], [], []),
+    mk("a", ["c"], [], ["-O0", "-DVAL=1"]),
+    mk("b", ["c"], [], ["-O2", "-DVAL=2"]),
+    mk("root", ["a"], ["b"], ["-DVAL=9"]),
+  ]
+  let f_non_topo : Array[String] = []
+  let ho_non_topo = drv_cstub_append_dep_flags(
+    nodes2,
+    [3, 2, 0, 1],
+    [true, true, true, true],
+    0,
+    2,
+    "linux",
+    "amd64_sysv",
+    f_non_topo,
+    false,
+  )
+  assert_eq(ho_non_topo, true)
+  assert_eq(f_non_topo, ["-O0", "-DVAL=1", "-O2", "-DVAL=2", "-DVAL=9"])
+
+  // Non-root dev_deps edge directly to target does not make it a consumer.
+  let nodes3 = [
+    mk("c", [], [], []),
+    mk("a", [], ["c"], ["-DVAL=99"]),
+    mk("b", ["c"], [], ["-DVAL=2"]),
+    mk("root", ["a", "b"], [], []),
+  ]
+  let f_no_dev_leak : Array[String] = []
+  let ho_no_dev_leak = drv_cstub_append_dep_flags(
+    nodes3,
+    [0, 1, 2, 3],
+    [true, true, true, true],
+    3,
+    0,
+    "linux",
+    "amd64_sysv",
+    f_no_dev_leak,
+    false,
+  )
+  assert_eq(ho_no_dev_leak, false)
+  assert_eq(f_no_dev_leak, ["-DVAL=2"])
+}
