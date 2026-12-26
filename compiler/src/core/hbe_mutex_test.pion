@@ -1,0 +1,283 @@
+// Tests for H (Mutex::update same-lock part reuse + pre-unlock release),
+// B (with_lock returning fresh disjoint non-Send copy), and
+// E (immediate built-in closure literal read-only capture).
+
+///|
+fn hbe_check(src : String) -> Array[Diagnostic] {
+  let cr = check_source_files_with_imports("hbe_t", ["hbe_t.pion"], [src], [], false)
+  cr.diagnostics
+}
+
+///|
+fn hbe_has_err(src : String, code : String) -> Bool {
+  for d in hbe_check(src) {
+    if d.code == code { return true }
+  }
+  false
+}
+
+///|
+test "H: Mutex::update allows returning new value reusing same-lock parts" {
+  let src =
+    #|struct State { a : Array[Int], b : Array[Int], n : Int }
+    #|pub fn ok_cases(m : Mutex[State]) -> Unit {
+    #|  // 1. Return guarded parameter directly
+    #|  m.update(fn(st) { st })
+    #|  // 2. Construct new struct reusing parts of st
+    #|  m.update(fn(st) { State::{ a: st.a, b: st.b, n: st.n + 1 } })
+    #|  // 3. Same part referenced twice in new struct
+    #|  m.update(fn(st) { State::{ a: st.a, b: st.a, n: st.n + 2 } })
+    #|  // 4. In-place mutate then return new struct reusing part
+    #|  m.update(fn(st) {
+    #|    st.a.push(st.n)
+    #|    let next = State::{ a: st.a, b: [st.n], n: st.n + 1 }
+    #|    next.b.push(99)
+    #|    next
+    #|  })
+    #|}
+  let ds = hbe_check(src)
+  assert_true(ds.length() == 0, check_result_to_json(ds))
+}
+
+///|
+test "H: Mutex::update rejects 8 leak forms, 6 closure forms, early return, global store, and cross-lock mixing" {
+  let hdr =
+    #|struct State { mut a : Array[Int], mut b : Array[Int], mut n : Int }
+    #|struct Box { mut xs : Array[Int] }
+    #|#thread_local let G_ARR : Array[Array[Int]] = []
+    #|fn keep_global(xs : Array[Int]) -> Unit { G_ARR.push(xs) }
+    #|fn sink_box(b : Box, xs : Array[Int]) -> Unit { b.xs = xs }
+    #|fn call_it(f : () -> Unit) -> Unit { f() }
+    #|
+
+  // 8 leak forms (all using update)
+  let leaks : Array[(String, String)] = [
+    ("1_push_outer", "pub fn f(m : Mutex[State], out : Array[Array[Int]]) -> Unit { m.update(fn(st) { out.push(st.a); State::{ a: st.a, b: st.b, n: st.n + 1 } }) }"),
+    ("2_assign_outer_field", "pub fn f(m : Mutex[State], out : Box) -> Unit { m.update(fn(st) { out.xs = st.a; State::{ a: st.a, b: st.b, n: st.n + 1 } }) }"),
+    ("3_delayed_outer_order", "pub fn f(m : Mutex[State], out : Array[Array[Int]]) -> Unit { m.update(fn(st) { let tmp = [1]; out.push(tmp); State::{ a: tmp, b: st.b, n: st.n } }) }"),
+    ("4_outer_into_new_struct", "pub fn f(m : Mutex[State], ext : Array[Int]) -> Unit { m.update(fn(st) { State::{ a: ext, b: st.b, n: st.n } }) }"),
+    ("5_outer_in_named_call", "pub fn f(m : Mutex[State], out : Box) -> Unit { m.update(fn(st) { sink_box(out, st.a); State::{ a: st.a, b: st.b, n: st.n } }) }"),
+    ("6_rebind_mut_outer", "pub fn f(m : Mutex[State]) -> Unit { let mut cap : Array[Int] = []; m.update(fn(st) { cap = st.a; State::{ a: st.a, b: st.b, n: st.n } }); ignore(cap) }"),
+    ("7_leak_via_tmp_struct", "pub fn f(m : Mutex[State], out : Array[State]) -> Unit { m.update(fn(st) { let next = State::{ a: st.a, b: st.b, n: st.n + 1 }; out.push(next); next }) }"),
+    ("8_store_tl_directly", "pub fn f(m : Mutex[State]) -> Unit { m.update(fn(st) { G_ARR.push(st.a); State::{ a: st.a, b: st.b, n: st.n } }) }"),
+  ]
+  for item in leaks {
+    assert_true(hbe_has_err(hdr + item.1, "E_NOT_SEND"), "expected E_NOT_SEND for leak " + item.0)
+  }
+
+  // 6 closure forms (all using update)
+  let clos : Array[(String, String)] = [
+    ("c1_escape_clo_to_outer", "pub fn f(m : Mutex[State], fs : Array[() -> Unit]) -> Unit { m.update(fn(st) { fs.push(fn() { st.a.push(1) }); State::{ a: st.a, b: st.b, n: st.n } }) }"),
+    ("c2_clo_writes_outer", "pub fn f(m : Mutex[State], out : Box) -> Unit { m.update(fn(st) { let c = fn() { out.xs = st.a }; c(); State::{ a: st.a, b: st.b, n: st.n } }) }"),
+    ("c3_clo_param_from_outer", "pub fn f(m : Mutex[State], out : Box) -> Unit { m.update(fn(st) { let c = fn(b : Box) { b.xs = st.a }; c(out); State::{ a: st.a, b: st.b, n: st.n } }) }"),
+    ("c4_clo_captures_outer_into_ret", "pub fn f(m : Mutex[State], ext : Array[Int]) -> Unit { m.update(fn(st) { let c = fn() -> Array[Int] { ext }; State::{ a: c(), b: st.b, n: st.n } }) }"),
+    ("c5_clo_escapes_st_direct", "pub fn f(m : Mutex[State]) -> Unit { let mut saved : () -> Unit = fn() { () }; m.update(fn(st) { saved = fn() { ignore(st) }; State::{ a: st.a, b: st.b, n: st.n } }); call_it(saved) }"),
+    ("c6_clo_leaks_to_global", "pub fn f(m : Mutex[State]) -> Unit { m.update(fn(st) { let c = fn() { keep_global(st.a) }; c(); State::{ a: st.a, b: st.b, n: st.n } }) }"),
+  ]
+  for item in clos {
+    assert_true(hbe_has_err(hdr + item.1, "E_NOT_SEND"), "expected E_NOT_SEND for closure " + item.0)
+  }
+
+  // Early return external value in if/match
+  let early_if = hdr +
+    "pub fn f(m : Mutex[State], ext : State, cond : Bool) -> Unit { m.update(fn(st) { if cond { return ext }; State::{ a: st.a, b: st.b, n: st.n + 1 } }) }"
+  assert_true(hbe_has_err(early_if, "E_NOT_SEND"), "expected E_NOT_SEND for early if return")
+  let early_match = hdr +
+    "pub fn f(m : Mutex[State], ext : State, opt : Option[Int]) -> Unit { m.update(fn(st) { match opt { Some(_) => return ext; None => () }; State::{ a: st.a, b: st.b, n: st.n + 1 } }) }"
+  assert_true(hbe_has_err(early_match, "E_NOT_SEND"), "expected E_NOT_SEND for early match return")
+
+  // Store into global via named function (before and after building return value)
+  let via_fn_before = hdr +
+    "pub fn f(m : Mutex[State]) -> Unit { m.update(fn(st) { let fresh = [1]; keep_global(fresh); State::{ a: fresh, b: st.b, n: st.n } }) }"
+  assert_true(hbe_has_err(via_fn_before, "E_NOT_SEND"), "expected E_NOT_SEND for keep_global before build")
+  let via_fn_after = hdr +
+    "pub fn f(m : Mutex[State]) -> Unit { m.update(fn(st) { let next = State::{ a: [1], b: st.b, n: st.n }; keep_global(next.a); next }) }"
+  assert_true(hbe_has_err(via_fn_after, "E_NOT_SEND"), "expected E_NOT_SEND for keep_global after build")
+
+  // Nested two locks mixing parts
+  let nested_mix = hdr +
+    "pub fn f(m1 : Mutex[State], m2 : Mutex[State]) -> Unit { m1.update(fn(s1) { m2.update(fn(s2) { State::{ a: s1.a, b: s2.b, n: 0 } }); s1 }) }"
+  assert_true(hbe_has_err(nested_mix, "E_NOT_SEND"), "expected E_NOT_SEND for nested lock mixing")
+
+  // replace_with MUST NOT be relaxed to reuse parts of guarded param
+  let replace_part = hdr +
+    "pub fn f(m : Mutex[State]) -> State { m.replace_with(fn(st) { (State::{ a: st.a, b: [], n: 0 }, st) }) }"
+  assert_true(hbe_has_err(replace_part, "E_NOT_SEND"), "expected E_NOT_SEND for replace_with part reuse")
+
+  // P0-3A: `?` early return in Mutex::update must check non-Send Err payload (aliased, TLS, cross-lock)
+  let try_alias = hdr +
+    "pub fn f(m : Mutex[Result[Int, Array[Int]]]) -> Unit { let s = [1, 2]; let _k = [s]; let r : Result[Int, Array[Int]] = Err(s); m.update(fn(st) { let _ = r?; st }) }"
+  assert_true(hbe_has_err(try_alias, "E_NOT_SEND"), "expected E_NOT_SEND for update ? aliased Err")
+  let try_tls = hdr +
+    "pub fn f(m : Mutex[Result[Int, Array[Int]]]) -> Unit { let r : Result[Int, Array[Int]] = Err(G_ARR[0]); m.update(fn(st) { let _ = r?; st }) }"
+  assert_true(hbe_has_err(try_tls, "E_NOT_SEND"), "expected E_NOT_SEND for update ? TLS Err")
+  let try_cross = hdr +
+    "pub fn f(m1 : Mutex[Array[Int]], m2 : Mutex[Result[Int, Array[Int]]]) -> Unit { m1.with_lock(fn(v1) { m2.update(fn(st) { let r : Result[Int, Array[Int]] = Err(v1); let _ = r?; st }) }) }"
+  assert_true(hbe_has_err(try_cross, "E_NOT_SEND"), "expected E_NOT_SEND for update ? cross-lock Err")
+
+  // P0-3B + W2 P1-4: same_guard must not bypass Ptr or unconstrained generic T (including inside TFn)
+  let gen_reuse =
+    "struct GenState[T] { mut x : T, mut a : Array[Int] }\npub fn f[T](m : Mutex[GenState[T]]) -> Unit { m.update(fn(st) { GenState::{ x: st.x, a: [1] } }) }"
+  assert_true(hbe_has_err(gen_reuse, "E_NOT_SEND"), "expected E_NOT_SEND for generic T reuse in update")
+  let ptr_reuse =
+    "#![allow_unsafe]\nstruct PtrState { mut p : Ptr[Int], mut a : Array[Int] }\npub fn f(m : Mutex[PtrState]) -> Unit { m.update(fn(st) { PtrState::{ p: st.p, a: [1] } }) }"
+  assert_true(hbe_has_err(ptr_reuse, "E_NOT_SEND"), "expected E_NOT_SEND for Ptr reuse in update")
+  let fn_gen_reuse =
+    "struct FnGen[T] { mut f : () -> T, mut a : Array[Int] }\npub fn f[T](m : Mutex[FnGen[T]]) -> Unit { m.update(fn(st) { FnGen::{ f: st.f, a: [1] } }) }"
+  assert_true(hbe_has_err(fn_gen_reuse, "E_NOT_SEND"), "expected E_NOT_SEND for TFn returning T in update")
+  let fn_ptr_reuse =
+    "#![allow_unsafe]\nstruct FnPtrState { mut f : () -> Ptr[Int], mut a : Array[Int] }\npub fn f(m : Mutex[FnPtrState]) -> Unit { m.update(fn(st) { FnPtrState::{ f: st.f, a: [1] } }) }"
+  assert_true(hbe_has_err(fn_ptr_reuse, "E_NOT_SEND"), "expected E_NOT_SEND for TFn returning Ptr in update")
+  let fn_concrete_ok =
+    "struct FnBox { mut f : () -> Int, mut a : Array[Int] }\npub fn f(m : Mutex[FnBox]) -> Unit { m.update(fn(st) { FnBox::{ f: st.f, a: [1] } }) }"
+  assert_true(hbe_check(fn_concrete_ok).length() == 0, "expected concrete FnBox reuse in update to pass")
+}
+
+///|
+test "H: codegen releases all in-lock references before pion_mutex_unlock" {
+  let src =
+    #|struct State { a : Array[Int], n : Int }
+    #|pub fn do_upd(m : Mutex[State]) -> Unit {
+    #|  m.update(fn(st) { State::{ a: st.a, n: st.n + 1 } })
+    #|}
+    #|pub fn do_wl(m : Mutex[State]) -> Int {
+    #|  m.with_lock(fn(st) {
+    #|    m.set(State::{ a: [], n: 0 })
+    #|    st.n
+    #|  })
+    #|}
+    #|pub fn do_rw(m : Mutex[State]) -> State {
+    #|  m.replace_with(fn(st) { (State::{ a: [], n: 0 }, st) })
+    #|}
+    #|fn make_upd(seed : Int) -> (String) -> String { let s = "p_" + seed.to_string(); fn(_old) { s } }
+    #|fn make_rw(seed : Int) -> (String) -> (String, Int) { let s = "r_" + seed.to_string(); fn(old) { (s, old.length()) } }
+    #|fn make_rd(seed : Int) -> (String) -> Int { let s = "d_" + seed.to_string(); fn(cur) { cur.length() + s.length() } }
+    #|pub fn do_ni_upd(m : Mutex[String], seed : Int) -> Unit { m.update(make_upd(seed)) }
+    #|pub fn do_ni_rw(m : Mutex[String], seed : Int) -> Int { m.replace_with(make_rw(seed)) }
+    #|pub fn do_ni_wl(m : Mutex[String], seed : Int) -> Int { m.with_lock(make_rd(seed)) }
+    #|struct Box { mut xs : Array[String] }
+    #|fn make_arr(seed : Int) -> Array[String] { ["v_" + seed.to_string()] }
+    #|pub fn do_compound_rep(m : Mutex[Box], seed : Int) -> Box { m.replace(Box::{ xs: make_arr(seed) }) }
+    #|pub fn do_compound_unl(m : Mutex[Box], seed : Int) -> Unit { m.unlock(Box::{ xs: make_arr(seed) }) }
+    #|pub fn do_inline_upd_move(m : Mutex[Box], seed : Int) -> Unit { let fresh = make_arr(seed); m.update(fn(_old) { Box::{ xs: move fresh } }) }
+    #|pub fn do_block_wl(m : Mutex[String], seed : Int) -> Int { m.with_lock({ let cb = make_rd(seed); cb }) }
+    #|pub fn do_branch_wl(m : Mutex[String], c : Bool, seed : Int) -> Int { m.with_lock(if c { make_rd(seed) } else { make_rd(seed + 1) }) }
+    #|pub fn do_live_t_rep(m : Mutex[String], seed : Int) -> String { let __t_s = "v_" + seed.to_string(); let _ = m.replace(__t_s); __t_s }
+  let cr = check_source_files_with_imports("hbe_ssa", ["hbe_ssa.pion"], [src], [], false)
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  for target in ["", "wasm32"] {
+    let ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, target).ssa
+    let body = fn(name : String) -> String {
+      let tail = slice_str(ssa, ssa.index_of("$pion_fn_" + name + "("), ssa.length())
+      slice_str(tail, 0, tail.index_of("\n}"))
+    }
+    for name in ["do_upd", "do_rw", "do_ni_upd", "do_ni_rw", "do_compound_rep", "do_compound_unl", "do_inline_upd_move"] {
+      let f = body(name)
+      let store = f.index_of("$pion_mutex_set(")
+      let unlock = f.index_of("$pion_mutex_unlock(")
+      assert_true(store > 0 && unlock > store, name + ":\n" + f)
+      assert_true(!slice_str(f, unlock, f.length()).contains("$pion_rc_dec"), name + " post-unlock dec:\n" + f)
+    }
+    for name in ["do_wl", "do_ni_wl", "do_block_wl", "do_branch_wl"] {
+      let wl = body(name)
+      let unlock = wl.index_of("$pion_mutex_unlock(")
+      assert_true(unlock > 0, name + ":\n" + wl)
+      assert_true(!slice_str(wl, unlock, wl.length()).contains("$pion_rc_dec"), name + " post-unlock dec:\n" + wl)
+    }
+    // Live `__t_s` used after `m.replace(__t_s)` must NOT be dropped between set and unlock.
+    let live = body("do_live_t_rep")
+    let store = live.index_of("$pion_mutex_set(")
+    let unlock = live.index_of("$pion_mutex_unlock(")
+    assert_true(store > 0 && unlock > store, "do_live_t_rep:\n" + live)
+    assert_true(!slice_str(live, store, unlock).contains("$pion_rc_dec"), "do_live_t_rep premature pre-unlock dec:\n" + live)
+  }
+}
+
+///|
+test "B: with_lock allows fresh disjoint non-Send copies and rejects shallow copies or guarded refs" {
+  let ok_src =
+    #|fn clone_ints(xs : Array[Int]) -> Array[Int] { xs.copy() }
+    #|fn clone_bytes(b : Bytes) -> Bytes { b.slice(0, b.length()) }
+    #|pub fn ok_b(ma : Mutex[Array[Int]], mb : Mutex[Bytes], mm : Mutex[Map[String, Int]]) -> Unit {
+    #|  let a1 = ma.with_lock(fn(v) { v.copy() })
+    #|  let a2 = ma.with_lock(fn(v) { clone_ints(v) })
+    #|  let a3 = ma.with_lock(fn(v) { let out : Array[Int] = []; for x in v { out.push(x) }; out })
+    #|  let b1 = mb.with_lock(fn(v) { v.slice(0, v.length()) })
+    #|  let b2 = mb.with_lock(fn(v) { clone_bytes(v) })
+    #|  let b3 = mb.with_lock(fn(v) { let sb = StringBuilder(); sb.write_bytes(v); sb.to_bytes() })
+    #|  let m1 = mm.with_lock(fn(v) { v.copy() })
+    #|  let w1 = ma.with_lock(fn(v) { (Some(v.copy()), v.length()) })
+    #|  ignore(a1); ignore(a2); ignore(a3); ignore(b1); ignore(b2); ignore(b3); ignore(m1); ignore(w1)
+    #|}
+  let ok_ds = hbe_check(ok_src)
+  assert_true(ok_ds.length() == 0, check_result_to_json(ok_ds))
+
+  let bads : Array[(String, String)] = [
+    ("shallow_inline", "pub fn f(m : Mutex[Array[Array[Int]]]) -> Array[Array[Int]] { m.with_lock(fn(v) { v.copy() }) }"),
+    ("shallow_wrapper", "fn sc(xs : Array[Array[Int]]) -> Array[Array[Int]] { xs.copy() }\npub fn f(m : Mutex[Array[Array[Int]]]) -> Array[Array[Int]] { m.with_lock(fn(v) { sc(v) }) }"),
+    ("bytes_view", "pub fn f(m : Mutex[Bytes]) -> BytesView { m.with_lock(fn(v) { v.as_view() }) }"),
+    ("return_v_branch", "pub fn f(m : Mutex[Array[Int]], c : Bool) -> Array[Int] { m.with_lock(fn(v) { if c { v.copy() } else { v } }) }"),
+    ("early_return_v", "pub fn f(m : Mutex[Array[Int]], c : Bool) -> Array[Int] { m.with_lock(fn(v) { if c { return v }; v.copy() }) }"),
+    ("return_closure", "pub fn f(m : Mutex[Array[Int]]) -> () -> Int { m.with_lock(fn(v) { fn() { v.length() } }) }"),
+    ("shallow_map", "pub fn f(m : Mutex[Map[String, Array[Int]]]) -> Map[String, Array[Int]] { m.with_lock(fn(v) { v.copy() }) }"),
+    ("unproved_tls_helper", "#thread_local let G : Array[Array[Int]] = [[1]]\nfn leak(_n : Int) -> Array[Int] { G[0] }\npub fn f(m : Mutex[Array[Int]]) -> Array[Int] { m.with_lock(fn(_v) { leak(0) }) }"),
+    ("unproved_tls_arg_helper", "#thread_local let G : Array[Array[Int]] = [[1]]\nfn leak(x : Array[Int]) -> Array[Int] { G.push(x); G[0] }\npub fn f(m : Mutex[Array[Int]]) -> Array[Int] { m.with_lock(fn(_v) { leak([1]) }) }"),
+    ("with_lock_tls_launder", "#thread_local let G : Array[Array[Int]] = []\nfn keep(x : Array[Int]) -> Unit { G.push(x) }\npub fn f() -> Mutex[Array[Int]] { let x = Mutex::new([0]).with_lock(fn(_v) { let s = [1]; keep(s); s }); Mutex::new(move x) }"),
+    ("wrapped_copy_mix_live", "pub fn f(m : Mutex[Array[Int]]) -> (Array[Int], Array[Int]) { m.with_lock(fn(v) { (v.copy(), v) }) }"),
+    ("made_ret_stashes_arg_tls", "#thread_local let G : Array[Array[Int]] = []\nstruct Box { xs : Array[Int] }\nfn stash_and_make(xs : Array[Int]) -> Box { G.push(xs); Box::{ xs: [99] } }\npub fn f(m : Mutex[Array[Int]]) -> Array[Int] { m.with_lock(fn(_v) { let s = [1, 2]; let _ = stash_and_make(s); s }) }"),
+  ]
+  for item in bads {
+    assert_true(hbe_has_err(item.1, "E_NOT_SEND"), "expected E_NOT_SEND for B bad " + item.0)
+  }
+}
+
+///|
+test "E: immediate built-in closure literal with read-only capture preserves uniqueness; escaping/mut/lock rejected" {
+  let ok_src =
+    #|pub fn ok_e(w : World, m : Mutex[Array[Int]], m2 : Mutex[Array[Int]]) -> Unit {
+    #|  let buf1 = [1, 2, 3]
+    #|  let fa = FixedArray::makei(3, fn(i : Int) { buf1[i] + 1 })
+    #|  ignore(fa)
+    #|  m.set(move buf1)
+    #|
+    #|  let buf2 = [4, 5]
+    #|  let n = m.with_lock(fn(v) { v.length() + buf2.length() })
+    #|  ignore(n)
+    #|  m2.set(move buf2)
+    #|
+    #|  let buf3 = [6, 7]
+    #|  scope(w, fn(_s) { ignore(buf3.length()) })
+    #|  m2.set(move buf3)
+    #|}
+  let ok_ds = hbe_check(ok_src)
+  assert_true(ok_ds.length() == 0, check_result_to_json(ok_ds))
+
+  let bads : Array[(String, String)] = [
+    ("bound_closure", "pub fn f(m : Mutex[Array[Int]]) -> Unit { let buf = [1]; let g = fn(i : Int) -> Int { buf[i] }; ignore(FixedArray::makei(1, g)); m.set(move buf) }"),
+    ("mut_capture", "pub fn f(m : Mutex[Array[Int]]) -> Unit { let mut buf = [1]; ignore(FixedArray::makei(1, fn(i : Int) { buf[i] })); m.set(move buf) }"),
+    ("escape_return_makei", "pub fn f(m : Mutex[Array[Int]]) -> Unit { let buf = [1]; let fa = FixedArray::makei(1, fn(_i : Int) { buf }); ignore(fa); m.set(move buf) }"),
+    ("store_in_mutex", "pub fn f(m : Mutex[() -> Int]) -> Unit { let buf = [1]; m.set(fn() { buf.length() }); ignore(buf) }"),
+    ("nested_escape_clo", "pub fn f(m : Mutex[Array[Int]], fs : Array[() -> Int]) -> Unit { let buf = [1]; ignore(FixedArray::makei(1, fn(_i : Int) { fs.push(fn() { buf.length() }); 0 })); m.set(move buf) }"),
+    ("move_in_makei", "pub fn f(m : Mutex[Array[Int]]) -> Unit { let buf = [1]; ignore(FixedArray::makei(2, fn(_i : Int) { m.set(move buf); 0 })) }"),
+    ("guard_return_in_with_lock", "pub fn f(g : Mutex[Int]) -> Mutex[Array[Int]] { let xs = [1, 2]; let keep : Array[Array[Int]] = []; g.with_lock(fn(_v) { guard false else { keep.push(xs); return () } }); Mutex::new(move xs) }"),
+    ("assert_return_in_makei", "pub fn f() -> Mutex[Array[Int]] { let xs = [1, 2]; let keep : Array[Array[Int]] = []; let _ = FixedArray::makei(1, fn(_i : Int) -> Int { assert(false, { keep.push(xs); return 0 }); 0 }); Mutex::new(move xs) }"),
+  ]
+  for item in bads {
+    assert_true(hbe_has_err(item.1, "E_NOT_SEND"), "expected E_NOT_SEND for E bad " + item.0)
+  }
+}
+
+///|
+test "H: generic Mutex[Array[T]] in-lock same-guard re-push remains allowed while update reuse of T is rejected" {
+  let ok_src =
+    #|pub fn repush_generic[T](m : Mutex[Array[T]]) -> Unit {
+    #|  m.with_lock(fn(q : Array[T]) -> Unit {
+    #|    let rest : Array[T] = []
+    #|    for item in q { rest.push(item) }
+    #|    q.clear()
+    #|    for item in rest { q.push(item) }
+    #|  })
+    #|}
+  let ok_ds = hbe_check(ok_src)
+  assert_true(ok_ds.length() == 0, check_result_to_json(ok_ds))
+}

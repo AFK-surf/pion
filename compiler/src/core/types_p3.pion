@@ -5235,6 +5235,7 @@ fn make_default_arg_env(
     loop_preserved_unique: Map([]),
     uniq_last_recv_ty: TError,
     next_clo_once: false,
+    next_clo_immediate: false,
     next_scope_callback: false,
     next_spawn_scope: "",
     next_mutex_callback: false,
@@ -5243,6 +5244,7 @@ fn make_default_arg_env(
     mutex_store_returns: None,
     open_rets: [],
     mutex_takes: false,
+    mutex_ret_fresh: false,
   }
 }
 
@@ -11208,7 +11210,7 @@ fn uniq_snapshot_below(env : Env, limit : Int) -> Option[UniqSnap] {
 }
 
 ///|
-fn uniq_branch_record_and_restore(env : Env, snapshot : Option[UniqSnap], restore : Bool) -> Unit {
+fn uniq_branch_record_and_restore(env : Env, snapshot : Option[UniqSnap], restore : Bool, keep_below~ : Int = 0) -> Unit {
   let s = match snapshot {
     Some(value) => value
     None => return
@@ -11220,6 +11222,7 @@ fn uniq_branch_record_and_restore(env : Env, snapshot : Option[UniqSnap], restor
   while i < slots.length() {
     let slot = slots[i]
     let b = binds[slot]
+    let do_restore = restore && slot >= keep_below && !(i < s.guard_inv.length() && s.guard_inv[i])
     if !b.is_unique {
       inv[i] = true
     }
@@ -11234,7 +11237,7 @@ fn uniq_branch_record_and_restore(env : Env, snapshot : Option[UniqSnap], restor
               let all = match s.all[i] { Some(xs) => xs.copy(); None => [] }
               for a in now { if !uc_asked(all, a) { all.push(a) } }
               s.all[i] = Some(all)
-              if restore {
+              if do_restore {
                 match base {
                   Some(xs) => ut.asks.set(slot, xs)
                   None => ut.asks.remove(slot)
@@ -11247,7 +11250,7 @@ fn uniq_branch_record_and_restore(env : Env, snapshot : Option[UniqSnap], restor
       }
       None => ()
     }
-    if restore && !(i < s.guard_inv.length() && s.guard_inv[i]) {
+    if do_restore {
       b.is_unique = true
     }
     i = i + 1
@@ -12107,22 +12110,29 @@ fn uniq_method_preserves_recv(
 }
 
 ///|
-fn uniq_ty_no_ptr_or_opaque(tc : TypeChecker, t : Ty, visiting : Array[String]) -> Bool {
+fn uniq_ty_no_ptr_or_opaque(tc : TypeChecker, t : Ty, visiting : Array[String], allow_fn~ : Bool = false) -> Bool {
   if visiting.length() > 32 {
     return false
   }
   match t {
     TInt | TInt64 | TUInt | TUInt64 | TDouble | TFloat | TBool | TByte | TInt8 | TChar | TString | TStrView | TBytes | TBytesView | TImmBytes | TImmBytesView | TStringBuilder | TUnit | TWorld | TAtomicInt | TScope | TNever | TError => true
+    TFn(ptys, rty) => {
+      if !allow_fn { return false }
+      for pt in ptys {
+        if !uniq_ty_no_ptr_or_opaque(tc, pt, visiting, allow_fn=true) { return false }
+      }
+      uniq_ty_no_ptr_or_opaque(tc, rty, visiting, allow_fn=true)
+    }
     TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) | TMutex(e) | TChannel(e) =>
-      uniq_ty_no_ptr_or_opaque(tc, e, visiting)
+      uniq_ty_no_ptr_or_opaque(tc, e, visiting, allow_fn=allow_fn)
     TResult(ok, err) =>
-      uniq_ty_no_ptr_or_opaque(tc, ok, visiting) && uniq_ty_no_ptr_or_opaque(tc, err, visiting)
+      uniq_ty_no_ptr_or_opaque(tc, ok, visiting, allow_fn=allow_fn) && uniq_ty_no_ptr_or_opaque(tc, err, visiting, allow_fn=allow_fn)
     TMap(k, v) =>
-      uniq_ty_no_ptr_or_opaque(tc, k, visiting) && uniq_ty_no_ptr_or_opaque(tc, v, visiting)
+      uniq_ty_no_ptr_or_opaque(tc, k, visiting, allow_fn=allow_fn) && uniq_ty_no_ptr_or_opaque(tc, v, visiting, allow_fn=allow_fn)
     TTuple(es) => {
       let mut i = 0
       while i < es.length() {
-        if !uniq_ty_no_ptr_or_opaque(tc, es[i], visiting) {
+        if !uniq_ty_no_ptr_or_opaque(tc, es[i], visiting, allow_fn=allow_fn) {
           return false
         }
         i = i + 1
@@ -12142,7 +12152,7 @@ fn uniq_ty_no_ptr_or_opaque(tc : TypeChecker, t : Ty, visiting : Array[String]) 
           let subst = make_subst(sinfo.decl.type_params, args)
           let mut i = 0
           while i < sinfo.field_tys.length() {
-            if !uniq_ty_no_ptr_or_opaque(tc, subst_ty(sinfo.field_tys[i], subst), next_vis) {
+            if !uniq_ty_no_ptr_or_opaque(tc, subst_ty(sinfo.field_tys[i], subst), next_vis, allow_fn=allow_fn) {
               return false
             }
             i = i + 1
@@ -12167,7 +12177,7 @@ fn uniq_ty_no_ptr_or_opaque(tc : TypeChecker, t : Ty, visiting : Array[String]) 
             let v = einfo.variants[vi]
             let mut fi = 0
             while fi < v.field_tys.length() {
-              if !uniq_ty_no_ptr_or_opaque(tc, subst_ty(v.field_tys[fi], subst), next_vis) {
+              if !uniq_ty_no_ptr_or_opaque(tc, subst_ty(v.field_tys[fi], subst), next_vis, allow_fn=allow_fn) {
                 return false
               }
               fi = fi + 1
@@ -13773,6 +13783,8 @@ fn check_expr_slow(
           None => ()
         }
       EClosure(params, _, body, _) => {
+        let is_imm_clo = env.next_clo_immediate
+        env.next_clo_immediate = false
         let locals : Map[String, Bool] = Map([])
         let mut pi = 0
         while pi < params.length() {
@@ -13788,7 +13800,8 @@ fn check_expr_slow(
         while ci < caps.length() {
           match env_lookup(env, caps[ci].name) {
             Some(cb) => {
-              cb.is_escaped = true
+              let imm_ro = is_imm_clo && !cb.is_mut && !caps[ci].is_moved
+              if !imm_ro { cb.is_escaped = true }
               if caps[ci].is_moved { uc_settle(tc, env, cb) }
               let cap_send = !cb.is_mut && (is_send_ty(tc, cb.ty, []) || cb.is_send_clo)
               let cap_pure_send = !cb.is_mut && ty_is_pure_immut_send(tc, cb.ty)
@@ -13801,7 +13814,7 @@ fn check_expr_slow(
               if !cap_send {
                 u_clo_all_send = false
               }
-              if !caps[ci].is_moved {
+              if !caps[ci].is_moved && !imm_ro {
                 match u_clo_nonmoved {
                   Some(names) => names.push(caps[ci].name)
                   None => u_clo_nonmoved = Some([caps[ci].name])
@@ -14030,7 +14043,7 @@ fn check_expr_slow(
         }
         let non_fresh_m = mname == "as_view" || mname == "view" || mname == "subview" ||
           mname == "get" || mname == "first" || mname == "last" || mname == "pop" ||
-          mname == "remove" || mname == "swap_remove" || mname == "lock"
+          mname == "remove" || mname == "swap_remove" || mname == "lock" || mname == "with_lock"
         let copy_m = method_copies_flat(env.uniq_last_recv_ty, mname)
         match u_call_idxs {
           Some(idxs) => {

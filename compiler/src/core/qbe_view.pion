@@ -221,6 +221,8 @@ fn pir_emit_view_conc_builtin(
   _sp : Span,
 ) -> QbeVal {
   let g = pe.g
+  let pre_unlock = pe.pre_unlock_drops
+  pe.pre_unlock_drops = []
   if bname == "Pion.Scope" && args.length() == 2 {
     match args[1] {
       AVal(LClosure(cparams, _, _, cbody, _, _)) if cparams.length() <= 1 => {
@@ -297,11 +299,13 @@ fn pir_emit_view_conc_builtin(
           }
           let nl = qbe_as_l(g, qval(nv, elem))
           qbe_emit_deep_freeze(g, nl, elem)
-          qbe_emit(g, "call $pion_mutex_set_and_unlock(l " + mv.reg + ", l " + nl + ")")
+          qbe_emit(g, "call $pion_mutex_set(l " + mv.reg + ", l " + nl + ")")
           qbe_rc_dec(g, nl, elem)
           if !elide_cur_rc {
             qbe_rc_dec(g, cur_v, elem)
           }
+          pir_drop_pre_unlock(pe, pre_unlock)
+          qbe_emit(g, "call $pion_mutex_unlock(l " + mv.reg + ")")
           pir_drop_temps(pe, m_temps)
           return match aux_ty {
             TUnit | TNever => qval("0", TUnit)
@@ -327,18 +331,21 @@ fn pir_emit_view_conc_builtin(
             qbe_as_l(g, qval(pir_load_slot(g, res_slot, elem), elem))
           }
           qbe_emit_deep_freeze(g, nl, elem)
-          qbe_emit(g, "call $pion_mutex_set_and_unlock(l " + mv.reg + ", l " + nl + ")")
+          qbe_emit(g, "call $pion_mutex_set(l " + mv.reg + ", l " + nl + ")")
           qbe_rc_dec(g, nl, elem)
           if !elide_cur_rc {
             qbe_rc_dec(g, cur_v, elem)
           }
+          pir_drop_pre_unlock(pe, pre_unlock)
+          qbe_emit(g, "call $pion_mutex_unlock(l " + mv.reg + ")")
           pir_drop_temps(pe, m_temps)
           return qval("0", TUnit)
         }
-        qbe_emit(g, "call $pion_mutex_unlock(l " + mv.reg + ")")
         if !elide_cur_rc {
           qbe_rc_dec(g, cur_v, elem)
         }
+        pir_drop_pre_unlock(pe, pre_unlock)
+        qbe_emit(g, "call $pion_mutex_unlock(l " + mv.reg + ")")
         pir_drop_temps(pe, m_temps)
         if res_slot.length() == 0 {
           return qval("0", TUnit)
@@ -366,7 +373,7 @@ fn pir_emit_view_conc_builtin(
       None => ()
     }
   }
-  let (call_temps, arg_vals, arg_tys) = bo_emit_builtin_pinned_args(pe, bname, args)
+  let (call_temps, arg_vals, arg_tys, arg0_temps) = bo_emit_builtin_pinned_args(pe, bname, args)
 
   let mut invalidates = false
   let obj_val = arg_vals[0]
@@ -529,18 +536,31 @@ fn pir_emit_view_conc_builtin(
           // mutex held, which can be the last one.
           let nl = qbe_as_l(g, qval(pir_coerce_borrowed(pe, qval(arg_vals[1], arg_tys[1]), elem, call_temps), elem))
           qbe_emit_deep_freeze(g, nl, elem)
-          qbe_emit(g, "call $pion_mutex_set_and_unlock(l " + obj_val + ", l " + nl + ")")
+          if pir_needs_rc(g, elem) || pre_unlock.length() > 0 || arg0_temps < call_temps.length() {
+            qbe_emit(g, "call $pion_mutex_set(l " + obj_val + ", l " + nl + ")")
+            pir_drop_temps_from(pe, call_temps, arg0_temps, pre_unlock)
+            qbe_emit(g, "call $pion_mutex_unlock(l " + obj_val + ")")
+          } else {
+            qbe_emit(g, "call $pion_mutex_set_and_unlock(l " + obj_val + ", l " + nl + ")")
+          }
         }
         qval(qbe_from_l(g, r, elem), raw_elem)
       } else if m == "unlock" && arg_vals.length() == 1 {
         qbe_emit(g, "call $pion_mutex_unlock(l " + obj_val + ")")
         qval("0", TUnit)
       } else if m == "set" || m == "unlock" {
-        // `m.unlock(v)` stores `v` and releases the lock in one runtime call.
+        // `m.unlock(v)` stores `v` and releases the lock in one runtime call (or releases
+        // any temporary owned reference to `v` before unlocking when `elem` is RC-managed).
         let vc = pir_coerce_borrowed(pe, qval(arg_vals[1], arg_tys[1]), elem, call_temps)
         let vl = qbe_as_l(g, qval(vc, elem))
         qbe_emit_deep_freeze(g, vl, elem)
-        qbe_emit(g, "call $pion_mutex_" + if m == "set" { "set" } else { "set_and_unlock" } + "(l " + obj_val + ", l " + vl + ")")
+        if m == "unlock" && (pir_needs_rc(g, elem) || pre_unlock.length() > 0 || arg0_temps < call_temps.length()) {
+          qbe_emit(g, "call $pion_mutex_set(l " + obj_val + ", l " + vl + ")")
+          pir_drop_temps_from(pe, call_temps, arg0_temps, pre_unlock)
+          qbe_emit(g, "call $pion_mutex_unlock(l " + obj_val + ")")
+        } else {
+          qbe_emit(g, "call $pion_mutex_" + if m == "set" { "set" } else { "set_and_unlock" } + "(l " + obj_val + ", l " + vl + ")")
+        }
         qval("0", TUnit)
       } else {
         // `with_lock(f)` / `update(f)` / `replace_with(f)`: `f` borrows the guarded value under the lock.
@@ -551,8 +571,10 @@ fn pir_emit_view_conc_builtin(
         if m == "update" {
           let nl = qbe_as_l(g, qval(qbe_clo_call_result(g, r, arg_tys[1], elem), elem))
           qbe_emit_deep_freeze(g, nl, elem)
-          qbe_emit(g, "call $pion_mutex_set_and_unlock(l " + obj_val + ", l " + nl + ")")
+          qbe_emit(g, "call $pion_mutex_set(l " + obj_val + ", l " + nl + ")")
           qbe_rc_dec(g, nl, elem)
+          pir_drop_temps_from(pe, call_temps, arg0_temps, pre_unlock)
+          qbe_emit(g, "call $pion_mutex_unlock(l " + obj_val + ")")
           qval("0", TUnit)
         } else if m == "replace_with" {
           let aux_ty = pir_unqual_local_ty(g, ret_ty)
@@ -568,16 +590,19 @@ fn pir_emit_view_conc_builtin(
           }
           let nl = qbe_as_l(g, qval(nv, elem))
           qbe_emit_deep_freeze(g, nl, elem)
-          qbe_emit(g, "call $pion_mutex_set_and_unlock(l " + obj_val + ", l " + nl + ")")
+          qbe_emit(g, "call $pion_mutex_set(l " + obj_val + ", l " + nl + ")")
           if packed is None {
             if pir_needs_rc(g, aux_ty) { qbe_rc_inc(g, aux, aux_ty) }
             qbe_rc_dec(g, pair, pair_ty)
           }
+          pir_drop_temps_from(pe, call_temps, arg0_temps, pre_unlock)
+          qbe_emit(g, "call $pion_mutex_unlock(l " + obj_val + ")")
           match aux_ty {
             TUnit | TNever => qval("0", TUnit)
             _ => qval(aux, ret_ty)
           }
         } else {
+          pir_drop_temps_from(pe, call_temps, arg0_temps, pre_unlock)
           qbe_emit(g, "call $pion_mutex_unlock(l " + obj_val + ")")
           match pir_unqual_local_ty(g, ret_ty) {
             TUnit => qval("0", TUnit)
@@ -1109,6 +1134,37 @@ fn pir_emit_view_conc_builtin(
     pir_clear_oob_cache(pe)
   }
   rv
+}
+
+///|
+fn pir_drop_pre_unlock(pe : PirEmit, names : Array[String]) -> Unit {
+  if names.length() == 0 || pe.rc_scopes.length() == 0 { return }
+  let sc = pe.rc_scopes[pe.rc_scopes.length() - 1]
+  let mut k = names.length() - 1
+  while k >= 0 {
+    let vn = names[k]
+    let mut i = sc.length() - 1
+    while i >= 0 {
+      if sc[i].name == vn {
+        pir_emit_rc_drop_var(pe, sc[i], true)
+        let _ = sc.remove(i)
+        break
+      }
+      i = i - 1
+    }
+    k = k - 1
+  }
+}
+
+///|
+fn pir_drop_temps_from(pe : PirEmit, temps : Array[(String, Ty)], start : Int, pre_unlock : Array[String]) -> Unit {
+  if start < temps.length() {
+    let drop : Array[(String, Ty)] = []
+    for i in start..<temps.length() { drop.push(temps[i]) }
+    temps.truncate(start)
+    pir_drop_temps(pe, drop)
+  }
+  pir_drop_pre_unlock(pe, pre_unlock)
 }
 
 ///|

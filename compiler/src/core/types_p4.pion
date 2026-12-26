@@ -1387,11 +1387,16 @@ fn check_call_expr(
           env.branch_depth = env.branch_depth + 1
           let mty = check_expr(tc, env, a1, Some(TString))
           env.branch_depth = env.branch_depth - 1
+          let keep_below = if env.closure_scope_floor > 0 && expr_has_outer_loop_ctrl(a1, 0, stop_on_ret=true) {
+            env.sc.marks[env.closure_scope_floor]
+          } else {
+            0
+          }
           if has_outer_ctrl {
             uniq_branch_record_and_restore(env, msg_u_snapshot, false)
             uniq_branch_commit(env, msg_u_snapshot)
           } else {
-            uniq_branch_record_and_restore(env, msg_u_snapshot, true)
+            uniq_branch_record_and_restore(env, msg_u_snapshot, true, keep_below=keep_below)
           }
           if !ty_compat(TString, mty) {
             tc_err(
@@ -2071,7 +2076,9 @@ fn check_call_expr(
           Some(e) => Some(TFn([TInt], e))
           None => None
         }
+        env.next_clo_immediate = args[1] is EClosure(_, _, _, _)
         let fty = check_expr(tc, env, args[1], exp_fn)
+        env.next_clo_immediate = false
         // The caller compares the element type with what it expects.
         let _ = tc_callback_ok(
           tc, args[1], TFn([TInt], TError), fty, "`FixedArray::makei` expects a function from an index to its element",
@@ -4173,7 +4180,11 @@ fn check_closure_expr(
   if mutex_callback && params.length() == 1 {
     region_enter_lock(tc, env, params[0].name, ptys[0], sp=params[0].span)
     if !(mutex_store is MsNone) {
-      let rets = MutexReturns::{ param: params[0].name, depth: env_depth(env) - 1, store: mutex_store, leaves: Map([]), takes: mutex_store is MsReplace }
+      let root = match env.region_st {
+        Some(st) => match reg_var(tc, env, st, params[0].name) { Some(r) => r; None => -1 }
+        None => -1
+      }
+      let rets = MutexReturns::{ param: params[0].name, depth: env_depth(env) - 1, store: mutex_store, leaves: Map([]), takes: mutex_store is MsReplace, root }
       match mutex_tail_expr(body) {
         Some(tail) => mutex_mark_store_returns(tail, rets)
         None => ()
@@ -4195,12 +4206,19 @@ fn check_closure_expr(
     Some(rets) => rets.takes
     None => false
   }
+  env.mutex_ret_fresh = false
   env.mutex_store_returns = saved_store_returns
   match env.region_st {
     Some(st) => {
       st.last_ret = None
       if mutex_callback && params.length() == 1 {
-        if mutex_store is MsNone { region_returns(st, reg_tail(tc, env, st, body)) }
+        if mutex_store is MsNone {
+          region_returns(st, reg_tail(tc, env, st, body))
+          if st.lock_stack.length() > 0 {
+            let k = st.lock_stack[st.lock_stack.length() - 1]
+            if k >= 0 { env.mutex_ret_fresh = region_ret_is_fresh_copy(st, 1 << k, st.lock_depths[k]) }
+          }
+        }
         region_leave_lock(tc, env, st)
         st.last_ret = st.ret
       } else {
@@ -4468,8 +4486,10 @@ fn check_scope_expr(
     )
   }
   env.next_clo_once = true
+  env.next_clo_immediate = f_expr is EClosure(_, _, _, _)
   env.next_scope_callback = f_expr is EClosure(_, _, _, _)
   check_scope_callback(tc, env, f_expr)
+  env.next_clo_immediate = false
   env.next_clo_once = false
   env.next_scope_callback = false
   TUnit
@@ -4891,6 +4911,18 @@ fn check_try_expr(
                     "return a matching error type `" + ty_to_string(fn_err_ty) + "`" + ir.available_hint,
                   )
                 }
+            }
+          }
+          if env.mutex_store_returns is Some(rets) && rets.store is MsUpdate {
+            let chk_ty = if !is_send_ty(tc, err_ty, []) { err_ty } else { fn_err_ty }
+            if !is_send_ty(tc, chk_ty, []) {
+              mg_mark_store_return(tc, sp, rets.store)
+              if rets.root >= 0 && env.region_st is Some(st) && !reg_is_send(tc, st, chk_ty) {
+                let from = match reg_of(tc, env, st, inner) { Some(v) => reg_part(v); None => reg_outside(st) }
+                let _ = region_link_store(tc, env, st, rets.root, from, inner, chk_ty, keep_move=true)
+              } else {
+                let _ = check_mutex_value(tc, env, inner, chk_ty)
+              }
             }
           }
           if exp_is_unit && ty_has_unresolved(ok_ty) {
@@ -10334,10 +10366,10 @@ fn tc_check_arg_values(tc : TypeChecker, env : Env, args : Array[Expr], start : 
 /// Whether `e` contains a syntactic `break` or `continue` targeting an
 /// enclosing loop outside `e` (nested loops increment `target_depth`;
 /// closures are skipped).
-fn exprs_has_outer_loop_ctrl(exprs : Array[Expr], target_depth : Int) -> Bool {
+fn exprs_has_outer_loop_ctrl(exprs : Array[Expr], target_depth : Int, stop_on_ret~ : Bool = false) -> Bool {
   let mut i = 0
   while i < exprs.length() {
-    if expr_has_outer_loop_ctrl(exprs[i], target_depth) {
+    if expr_has_outer_loop_ctrl(exprs[i], target_depth, stop_on_ret=stop_on_ret) {
       return true
     }
     i = i + 1
@@ -10346,27 +10378,27 @@ fn exprs_has_outer_loop_ctrl(exprs : Array[Expr], target_depth : Int) -> Bool {
 }
 
 ///|
-fn expr_has_outer_loop_ctrl(e : Expr, target_depth : Int) -> Bool {
+fn expr_has_outer_loop_ctrl(e : Expr, target_depth : Int, stop_on_ret~ : Bool = false) -> Bool {
   match e {
-    EBlock(stmts, _) => stmts_has_outer_loop_ctrl(stmts, target_depth)
+    EBlock(stmts, _) => stmts_has_outer_loop_ctrl(stmts, target_depth, stop_on_ret=stop_on_ret)
     EIf(cond, then_stmts, else_opt, _) =>
-      expr_has_outer_loop_ctrl(cond, target_depth) ||
-      stmts_has_outer_loop_ctrl(then_stmts, target_depth) ||
+      expr_has_outer_loop_ctrl(cond, target_depth, stop_on_ret=stop_on_ret) ||
+      stmts_has_outer_loop_ctrl(then_stmts, target_depth, stop_on_ret=stop_on_ret) ||
       (match else_opt {
-        Some(else_e) => expr_has_outer_loop_ctrl(else_e, target_depth)
+        Some(else_e) => expr_has_outer_loop_ctrl(else_e, target_depth, stop_on_ret=stop_on_ret)
         None => false
       })
     EMatch(scrut, arms, _) => {
-      if expr_has_outer_loop_ctrl(scrut, target_depth) {
+      if expr_has_outer_loop_ctrl(scrut, target_depth, stop_on_ret=stop_on_ret) {
         return true
       }
       let mut i = 0
       while i < arms.length() {
         match arms[i].guard_expr {
-          Some(ge) => if expr_has_outer_loop_ctrl(ge, target_depth) { return true }
+          Some(ge) => if expr_has_outer_loop_ctrl(ge, target_depth, stop_on_ret=stop_on_ret) { return true }
           None => ()
         }
-        if expr_has_outer_loop_ctrl(arms[i].body, target_depth) {
+        if expr_has_outer_loop_ctrl(arms[i].body, target_depth, stop_on_ret=stop_on_ret) {
           return true
         }
         i = i + 1
@@ -10375,32 +10407,32 @@ fn expr_has_outer_loop_ctrl(e : Expr, target_depth : Int) -> Bool {
     }
     EClosure(_, _, _, _) => false
     ECall(callee, args, _) =>
-      expr_has_outer_loop_ctrl(callee, target_depth) ||
-      exprs_has_outer_loop_ctrl(args, target_depth)
+      expr_has_outer_loop_ctrl(callee, target_depth, stop_on_ret=stop_on_ret) ||
+      exprs_has_outer_loop_ctrl(args, target_depth, stop_on_ret=stop_on_ret)
     EMethodCall(recv, _, args, _) =>
-      expr_has_outer_loop_ctrl(recv, target_depth) ||
-      exprs_has_outer_loop_ctrl(args, target_depth)
+      expr_has_outer_loop_ctrl(recv, target_depth, stop_on_ret=stop_on_ret) ||
+      exprs_has_outer_loop_ctrl(args, target_depth, stop_on_ret=stop_on_ret)
+    ETry(inner, _) => stop_on_ret || expr_has_outer_loop_ctrl(inner, target_depth, stop_on_ret=stop_on_ret)
     EUnary(_, inner, _)
     | EField(inner, _, _)
     | EMove(inner, _)
     | EAs(inner, _, _)
-    | ETry(inner, _)
     | ENamedArg(_, _, inner, _)
     | EMutArg(inner, _)
-    | EIs(inner, _, _) => expr_has_outer_loop_ctrl(inner, target_depth)
+    | EIs(inner, _, _) => expr_has_outer_loop_ctrl(inner, target_depth, stop_on_ret=stop_on_ret)
     EBinary(_, lhs, rhs, _) | EIndex(lhs, rhs, _) | EScope(lhs, rhs, _) | ESpawn(lhs, rhs, _) =>
-      expr_has_outer_loop_ctrl(lhs, target_depth) ||
-      expr_has_outer_loop_ctrl(rhs, target_depth)
+      expr_has_outer_loop_ctrl(lhs, target_depth, stop_on_ret=stop_on_ret) ||
+      expr_has_outer_loop_ctrl(rhs, target_depth, stop_on_ret=stop_on_ret)
     EArrayLit(xs, _) | ETuple(xs, _) | EInterp(xs, _) | EDotVariant(_, xs, _) =>
-      exprs_has_outer_loop_ctrl(xs, target_depth)
+      exprs_has_outer_loop_ctrl(xs, target_depth, stop_on_ret=stop_on_ret)
     EStructLit(_, spread_opt, fields, _) => {
       match spread_opt {
-        Some(se) => if expr_has_outer_loop_ctrl(se, target_depth) { return true }
+        Some(se) => if expr_has_outer_loop_ctrl(se, target_depth, stop_on_ret=stop_on_ret) { return true }
         None => ()
       }
       let mut i = 0
       while i < fields.length() {
-        if expr_has_outer_loop_ctrl(fields[i].value, target_depth) {
+        if expr_has_outer_loop_ctrl(fields[i].value, target_depth, stop_on_ret=stop_on_ret) {
           return true
         }
         i = i + 1
@@ -10412,51 +10444,52 @@ fn expr_has_outer_loop_ctrl(e : Expr, target_depth : Int) -> Bool {
 }
 
 ///|
-fn stmt_has_outer_loop_ctrl(s : Stmt, target_depth : Int) -> Bool {
+fn stmt_has_outer_loop_ctrl(s : Stmt, target_depth : Int, stop_on_ret~ : Bool = false) -> Bool {
   match s {
     SSkipped(_) => panic(BODY_LEFT_OUT)
     SBreak(_) | SContinue(_) => target_depth == 0
     SReturn(opt, _) =>
+      stop_on_ret ||
       match opt {
-        Some(e) => expr_has_outer_loop_ctrl(e, target_depth)
+        Some(e) => expr_has_outer_loop_ctrl(e, target_depth, stop_on_ret=stop_on_ret)
         None => false
       }
     SLet(_, _, _, e, _) | SLetTuple(_, _, e, _) | SExpr(e, _) =>
-      expr_has_outer_loop_ctrl(e, target_depth)
+      expr_has_outer_loop_ctrl(e, target_depth, stop_on_ret=stop_on_ret)
     SAssign(lhs, rhs, _) | SCompoundAssign(_, lhs, rhs, _) =>
-      expr_has_outer_loop_ctrl(lhs, target_depth) ||
-      expr_has_outer_loop_ctrl(rhs, target_depth)
+      expr_has_outer_loop_ctrl(lhs, target_depth, stop_on_ret=stop_on_ret) ||
+      expr_has_outer_loop_ctrl(rhs, target_depth, stop_on_ret=stop_on_ret)
     SDebugAssert(cond, msg, _) =>
-      expr_has_outer_loop_ctrl(cond, target_depth) ||
-      expr_has_outer_loop_ctrl(msg, target_depth)
+      expr_has_outer_loop_ctrl(cond, target_depth, stop_on_ret=stop_on_ret) ||
+      expr_has_outer_loop_ctrl(msg, target_depth, stop_on_ret=stop_on_ret)
     SGuard(cond, eb, _) =>
-      expr_has_outer_loop_ctrl(cond, target_depth) ||
-      stmts_has_outer_loop_ctrl(eb, target_depth)
+      expr_has_outer_loop_ctrl(cond, target_depth, stop_on_ret=stop_on_ret) ||
+      stmts_has_outer_loop_ctrl(eb, target_depth, stop_on_ret=stop_on_ret)
     SWhile(cond, body, _) =>
-      expr_has_outer_loop_ctrl(cond, target_depth + 1) ||
-      stmts_has_outer_loop_ctrl(body, target_depth + 1)
+      expr_has_outer_loop_ctrl(cond, target_depth + 1, stop_on_ret=stop_on_ret) ||
+      stmts_has_outer_loop_ctrl(body, target_depth + 1, stop_on_ret=stop_on_ret)
     SBenchLoop(body, _) =>
-      stmts_has_outer_loop_ctrl(body, target_depth + 1)
+      stmts_has_outer_loop_ctrl(body, target_depth + 1, stop_on_ret=stop_on_ret)
     SFor(init_s, cond, step_s, body, _) =>
-      stmt_has_outer_loop_ctrl(init_s, target_depth) ||
-      expr_has_outer_loop_ctrl(cond, target_depth + 1) ||
-      stmts_has_outer_loop_ctrl(body, target_depth + 1) ||
-      stmt_has_outer_loop_ctrl(step_s, target_depth + 1)
+      stmt_has_outer_loop_ctrl(init_s, target_depth, stop_on_ret=stop_on_ret) ||
+      expr_has_outer_loop_ctrl(cond, target_depth + 1, stop_on_ret=stop_on_ret) ||
+      stmts_has_outer_loop_ctrl(body, target_depth + 1, stop_on_ret=stop_on_ret) ||
+      stmt_has_outer_loop_ctrl(step_s, target_depth + 1, stop_on_ret=stop_on_ret)
     SForRange(_, s_e, e_e, _, body, _) =>
-      expr_has_outer_loop_ctrl(s_e, target_depth) ||
-      expr_has_outer_loop_ctrl(e_e, target_depth) ||
-      stmts_has_outer_loop_ctrl(body, target_depth + 1)
+      expr_has_outer_loop_ctrl(s_e, target_depth, stop_on_ret=stop_on_ret) ||
+      expr_has_outer_loop_ctrl(e_e, target_depth, stop_on_ret=stop_on_ret) ||
+      stmts_has_outer_loop_ctrl(body, target_depth + 1, stop_on_ret=stop_on_ret)
     SForIn(_, _, iter_e, body, _) =>
-      expr_has_outer_loop_ctrl(iter_e, target_depth) ||
-      stmts_has_outer_loop_ctrl(body, target_depth + 1)
+      expr_has_outer_loop_ctrl(iter_e, target_depth, stop_on_ret=stop_on_ret) ||
+      stmts_has_outer_loop_ctrl(body, target_depth + 1, stop_on_ret=stop_on_ret)
   }
 }
 
 ///|
-fn stmts_has_outer_loop_ctrl(stmts : Array[Stmt], target_depth : Int) -> Bool {
+fn stmts_has_outer_loop_ctrl(stmts : Array[Stmt], target_depth : Int, stop_on_ret~ : Bool = false) -> Bool {
   let mut i = 0
   while i < stmts.length() {
-    if stmt_has_outer_loop_ctrl(stmts[i], target_depth) {
+    if stmt_has_outer_loop_ctrl(stmts[i], target_depth, stop_on_ret=stop_on_ret) {
       return true
     }
     i = i + 1

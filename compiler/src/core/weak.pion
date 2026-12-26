@@ -759,7 +759,6 @@ let MUTEX_ALIAS_DIAG : String = "cannot put this non-Send value in a `Mutex`: va
 fn check_mutex_value(
   tc : TypeChecker, env : Env, e : Expr, t : Ty, same_guard~ : Bool = false, by_call~ : Bool = false,
 ) -> Bool {
-  if same_guard { return false }
   let c = match t {
     TFn(_, _) => expr_cross_class(tc, env, e, t)
     _ => boundary_ty_cross_class(tc, t)
@@ -767,6 +766,7 @@ fn check_mutex_value(
   if !ty_has_unresolved(t) && check_cross_class(tc, c, t, expr_span(e), if by_call { MUTEX_CALL_DIAG } else { "cannot put this value in a `Mutex`" }) {
     return true
   }
+  if same_guard { return false }
   if !(t is TError) && !is_send_ty(tc, t, []) &&
     !(env.track_unique && (uc_settle_expr(tc, env) || env.last_expr_send_clo)) {
     tc_err(
@@ -1379,6 +1379,8 @@ struct MutexReturns {
   leaves : Map[String, MutexLeaf]
   /// Every result so far is the old value itself, taken out, or a new one.
   mut takes : Bool
+  /// Region node of the guarded parameter for `update` return-leaf checks (`-1` if none).
+  root : Int
 }
 
 ///|
@@ -1394,7 +1396,9 @@ fn check_mutex_callback(
   env.next_mutex_callback = is_lit && needs_check
   env.next_mutex_store = if env.next_mutex_callback { store } else { MsNone }
   env.next_clo_once = is_lit
+  env.next_clo_immediate = is_lit
   let ty = check_expr(tc, env, e, Some(want))
+  env.next_clo_immediate = false
   env.next_clo_once = false
   env.next_mutex_callback = false
   env.next_mutex_store = MsNone
@@ -1487,6 +1491,15 @@ fn check_mutex_store_result(tc : TypeChecker, env : Env, e : Expr, ty : Ty, rets
           return
         }
         if !mutex_param_escaped(env, name) { return }
+      }
+      if rets.store is MsUpdate && rets.root >= 0 {
+        if env.region_st is Some(st) && !reg_is_send(tc, st, ty) {
+          let from = reg_held(st, reg_of(tc, env, st, e))
+          if reg_shares(st, from, st.active_locks) || !(env.track_unique && (env.last_expr_fresh || env.last_expr_send_clo)) {
+            let _ = region_link_store(tc, env, st, rets.root, from, e, ty, keep_move=true)
+            return
+          }
+        }
       }
       let _ = check_mutex_value(tc, env, e, ty)
     }
@@ -2472,7 +2485,7 @@ fn reg_either(st : RegionState, refs : Array[Option[Int]]) -> Int {
 /// `into`: the objects that may change, when `dst` is given to a function (`reg_given`).
 fn region_link_store(
   tc : TypeChecker, env : Env, st : RegionState, dst : Int, rhs : Int, value : Expr, t : Ty, slot~ : Bool = false,
-  into~ : Option[Array[Int]] = None,
+  into~ : Option[Array[Int]] = None, keep_move~ : Bool = false,
 ) -> Bool {
   if !slot { reg_log(st, EvStore(dst, rhs, value, t, env.last_expr_fresh, env.last_expr_send_clo)) }
   let targets = match into { Some(ids) => ids; None => [] }
@@ -2485,7 +2498,7 @@ fn region_link_store(
       locks = locks | (st.nodes[id].in_lock_mask & st.active_locks)
     }
   }
-  if locks != 0 && !region_check_inward(tc, env, st, locks, rhs, value, t, into is Some(_)) { return false }
+  if locks != 0 && !region_check_inward(tc, env, st, locks, rhs, value, t, into is Some(_), keep_move=keep_move) { return false }
   let borrow = reg_borrow(st, rhs)
   let mut ok = true
   for id in targets {
@@ -2518,16 +2531,20 @@ fn region_link_store(
 /// A value put into a guarded one must come from that same value, or be owned by nobody else.
 fn region_check_inward(
   tc : TypeChecker, env : Env, st : RegionState, locks : Int, rhs : Int, value : Expr, t : Ty, by_call : Bool,
+  keep_move~ : Bool = false,
 ) -> Bool {
   mg_mark_expr_boundary(tc, expr_span(match value { ENamedArg(_, _, x, _) => x; _ => value }), MG_INWARD_LOCK_TAG, 7)
   let fresh = env.last_expr_fresh
   let send_clo = env.last_expr_send_clo
   let move_ok = env.last_ident_move_ok
   let n = st.nodes[rhs / 8]
-  let same_guard = (locks & (locks - 1)) == 0 && (n.borrow_lock_mask & st.active_locks) == locks && !n.has_external_nonsend
-  env.last_expr_fresh = !reg_shares(st, rhs, st.active_locks) && ((rhs & REG_FRESH) != 0 || ((rhs & REG_LOCAL) != 0 && (n.borrow_lock_mask & st.active_locks) == 0))
-  env.last_expr_send_clo = false
-  env.last_ident_move_ok = false
+  let same_guard = (locks & (locks - 1)) == 0 && (n.borrow_lock_mask & st.active_locks) == locks && !n.has_external_nonsend && (!keep_move || uniq_ty_no_ptr_or_opaque(tc, t, [], allow_fn=true))
+  let reg_fresh = !reg_shares(st, rhs, st.active_locks) && ((rhs & REG_FRESH) != 0 || ((rhs & REG_LOCAL) != 0 && (n.borrow_lock_mask & st.active_locks) == 0))
+  env.last_expr_fresh = reg_fresh || (keep_move && fresh && !reg_shares(st, rhs, st.active_locks))
+  if !keep_move {
+    env.last_expr_send_clo = false
+    env.last_ident_move_ok = false
+  }
   let bad = check_mutex_value(tc, env, value, t, same_guard=same_guard, by_call=by_call)
   env.last_expr_fresh = fresh
   env.last_expr_send_clo = send_clo
@@ -2604,7 +2621,9 @@ fn region_check_replace(tc : TypeChecker, env : Env, st : RegionState, es : Arra
 /// rejected when it is opaque (a closure, `dyn Trait`, type parameter or `Ptr` may
 /// capture anything) or when one of its mutable parts has a type that also occurs
 /// inside the guarded value.
-fn check_with_lock_ret(tc : TypeChecker, elem : Ty, ret : Ty, sp : Span, method_name : String) -> Unit {
+fn check_with_lock_ret(
+  tc : TypeChecker, elem : Ty, ret : Ty, sp : Span, method_name : String, fresh_copy~ : Bool = false,
+) -> Unit {
   match ret {
     TError => return
     _ => ()
@@ -2631,7 +2650,7 @@ fn check_with_lock_ret(tc : TypeChecker, elem : Ty, ret : Ty, sp : Span, method_
       }
     }
   }
-  if opaque || elem_opaque || shared != "" {
+  if opaque || elem_opaque || (shared != "" && !fresh_copy) {
     mutex_ret_err(tc, sp, method_name, shared, opaque || elem_opaque, ty_intern_display(intern, ret_id))
   }
 }

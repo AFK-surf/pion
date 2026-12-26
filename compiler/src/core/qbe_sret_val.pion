@@ -2391,3 +2391,49 @@ fn qbe_prune_moved(pe : PirEmit, mv : Option[(Int, Array[(Int, Int)], Int)]) -> 
     _ => ()
   }
 }
+
+///|
+/// Plans pre-unlock RC drops for dead bindings in the innermost scope mentioned
+/// by the value/callback argument (not the receiver) of a Mutex unlock-bearing call.
+fn qbe_mutex_pre_unlock_plan(
+  pe : PirEmit,
+  s : LStmt,
+  stmts : Array[LStmt],
+  next_i : Int,
+  tail : Option[LExpr],
+  mc : Array[Map[String, Int]],
+) -> Unit {
+  pe.pre_unlock_drops = []
+  let d = pe.rc_scopes.length() - 1
+  if d < 0 || pe.rc_scopes[d].length() == 0 { return }
+  match s {
+    LSCall(_, _, CBuiltin(bn), args, _, false, _) if args.length() == 2 && (
+      bn == "Pion.Mutex.replace" || bn == "Pion.Mutex.unlock" ||
+      bn == "Pion.Mutex.with_lock" || bn == "Pion.Mutex.update" ||
+      bn == "Pion.Mutex.replace_with"
+    ) => {
+      let e0 = pir_arg_expr(args[0])
+      let e1 = pir_arg_expr(args[1])
+      let anchors : Map[String, Bool] = Map([])
+      for k in pe.borrow_anchors.keys() { anchors.set(pe.borrow_anchors.get(k).unwrap_or(""), true) }
+      for rv in pe.rc_scopes[d] {
+        let n = rv.name
+        let reg_ok = if rv.is_slot {
+          pe.slots.get(n).unwrap_or("") == rv.reg_or_slot
+        } else {
+          pe.ssa_vals.get(n).unwrap_or("") == rv.reg_or_slot
+        }
+        if reg_ok &&
+          l_expr_mentions(e1, n) && !l_expr_mentions(e0, n) &&
+          !pe.mut_vars.contains(n) && !pe.mut_param_set.contains(n) &&
+          !pe.g.boxed_mut_vars.contains(n) &&
+          !pir_is_pinned_owner(pe, n) && !pe.ephemeral_borrows.contains(n) &&
+          !pe.str_spans.contains(n) && !anchors.contains(n) &&
+          pir_block_last_mention_cached(stmts, next_i, tail, n, mc) < 0 {
+          pe.pre_unlock_drops.push(n)
+        }
+      }
+    }
+    _ => ()
+  }
+}
