@@ -657,8 +657,7 @@ fn drv_run_init_cmd(
 ///|
 /// Registry index cache: `$PION_REGISTRY_CACHE_DIR`, else
 /// `$PION_DEP_CACHE_DIR/registry`, else `$PION_CACHE_DIR/registry`, else
-/// `$HOME/.cache/pion/registry`; `<sha256(url)>.git` is a bare mirror of each
-/// registry's index repository.
+/// `$HOME/.cache/pion/registry`; `drv_registry_repo_path` names what lies in it.
 fn drv_registry_cache_root(world : World) -> String {
   let is_win = unsafe { c_cli_is_windows() } != 0
   let custom_reg = drv_env_str(world, "PION_REGISTRY_CACHE_DIR")
@@ -844,8 +843,22 @@ fn drv_pick_registry(
 
 ///|
 /// Bare mirror of the (normalized) registry `url`, shared by `add`, `update`
-/// and `search`: `<registry cache>/<sha256(url)>.git`.
+/// and `search`: `<registry cache>/<sha256(url)>.thin.git`, which holds what
+/// they read of its newest commit (`drv_registry_is_thin`). The whole
+/// repository is in `<sha256(url)>.git`: that of a registry on this machine,
+/// where it costs next to nothing, one that an older pionc made and may still
+/// use, and that of a server which cannot send less.
 fn drv_registry_repo_path(world : World, url : String) -> String {
+  let whole = drv_registry_whole_path(world, url)
+  if !drv_registry_is_remote(url) || drv_registry_has_mirror(world, whole) {
+    whole
+  } else {
+    drv_registry_cache_root(world) + "/" + sha256_hex(url) + ".thin.git"
+  }
+}
+
+///|
+fn drv_registry_whole_path(world : World, url : String) -> String {
   drv_registry_cache_root(world) + "/" + sha256_hex(url) + ".git"
 }
 
@@ -923,8 +936,13 @@ fn drv_registry_sync_head(
   }
   // The advertised commit must be local before publishing: a detached
   // upstream HEAD outside every ref, or a branch moved after the fetch,
-  // needs one explicit fetch.
-  if !drv_git_has_commit(world, repo, oid) {
+  // needs one explicit fetch. A thin mirror has fetched nothing yet.
+  if drv_registry_is_thin(repo) {
+    match drv_registry_fill(world, repo, oid) {
+      Err(e) => return Err(e)
+      Ok(_) => ()
+    }
+  } else if !drv_git_has_commit(world, repo, oid) {
     let spec = if target.length() > 0 { "+" + target + ":" + target } else { "HEAD" }
     match drv_git_remote(world, ["--git-dir", repo, "fetch", "--quiet", "--", "origin", spec]) {
       Err(e) => return Err(e)
@@ -1025,7 +1043,7 @@ fn drv_registry_sync_oid(
   fetched : Map[String, Bool],
 ) -> Result[(String, String), String] {
   let root = drv_registry_cache_root(world)
-  let repo = drv_registry_repo_path(world, url)
+  let mut repo = drv_registry_repo_path(world, url)
   if fetched.contains(repo) {
     return Ok((repo, ""))
   }
@@ -1033,7 +1051,7 @@ fn drv_registry_sync_oid(
   if drv_starts_with(url, "-") {
     return Err("refusing registry `" + url + "`: it must not start with `-`")
   }
-  let existing = fs_is_dir(world, repo)
+  let mut existing = fs_is_dir(world, repo)
   let cur_oid = if existing { drv_registry_mirror_oid(world, repo) } else { "" }
   let mut new_oid = ""
   if cur_oid.length() == 0 {
@@ -1044,7 +1062,30 @@ fn drv_registry_sync_oid(
       Err(e) => return Err(e)
       Ok(d) => d
     }
-    match drv_git_remote_clone(world, ["clone", "--quiet", "--mirror", "--", url, tmp], tmp) {
+    let mut cloned : Result[Unit, String] = Ok(())
+    if drv_registry_is_thin(repo) {
+      cloned = drv_registry_clone_thin(world, url, tmp)
+      if cloned is Err(e) &&
+        !drv_git_is_fatal_remote_err(e) &&
+        !drv_git_is_transient_net_err(e) {
+        // This server, or this git, cannot do that.
+        drv_rm_rf(world, tmp)
+        repo = drv_registry_whole_path(world, url)
+        fetched.set(repo, true)
+        existing = fs_is_dir(world, repo)
+      }
+    }
+    if !drv_registry_is_thin(repo) {
+      cloned = match drv_git_remote_clone(
+        world,
+        ["clone", "--quiet", "--mirror", "--", url, tmp],
+        tmp,
+      ) {
+        Err(e) => Err(e)
+        Ok(_) => Ok(())
+      }
+    }
+    match cloned {
       Err(e) => {
         drv_rm_rf(world, tmp)
         return Err("cannot clone registry " + url + ": " + e)
@@ -1130,16 +1171,20 @@ fn drv_registry_sync_oid(
         Err(_) => ()
       }
     }
-    // One fetch; --prune only touches branches and tags.
-    match drv_git_remote(
-      world,
-      [
-        "--git-dir", repo, "fetch", "--quiet", "--prune", "--", "origin", "+refs/heads/*:refs/heads/*",
-        "+refs/tags/*:refs/tags/*",
-      ],
-    ) {
-      Err(e) => return Err("cannot fetch registry " + url + ": " + e)
-      Ok(_) => ()
+    // One fetch; --prune only touches branches and tags. A thin mirror has
+    // none to keep: it asks for the newest commit first, and fetches that one
+    // only when it is new.
+    if !drv_registry_is_thin(repo) {
+      match drv_git_remote(
+        world,
+        [
+          "--git-dir", repo, "fetch", "--quiet", "--prune", "--", "origin", "+refs/heads/*:refs/heads/*",
+          "+refs/tags/*:refs/tags/*",
+        ],
+      ) {
+        Err(e) => return Err("cannot fetch registry " + url + ": " + e)
+        Ok(_) => ()
+      }
     }
     // `drv_registry_sync_head` has checked that `HEAD` now resolves to the
     // upstream commit, and the clone above detached it at its first commit.
@@ -2884,13 +2929,16 @@ fn drv_run_search_cmd(world : World, args : Array[String]) -> Int {
     return drv_cmd_fail_code(world, as_json, pick.code, pick.error)
   }
   let url = pick.url
-  let repo = drv_registry_repo_path(world, url)
+  let mut repo = drv_registry_repo_path(world, url)
   let mut stale = false
   let mut warning = ""
   let mut synced_oid = ""
   if !offline && (refresh || !drv_registry_is_fresh(world, repo)) {
     match drv_registry_sync_oid(world, url, Map([])) {
-      Ok((_, o)) => synced_oid = o
+      Ok((r, o)) => {
+        repo = r
+        synced_oid = o
+      }
       Err(e) => {
         stale = true
         warning = e
@@ -8911,11 +8959,19 @@ fn drv_rm_rf_native_checked(world : World, path : String) -> (Int, Int64, Bool) 
 
 ///|
 fn drv_is_pion_registry_entry(e : String) -> Bool {
-  if e.length() < 68 || !drv_is_lower_hex_slice(e, 0, 64) || slice_str(e, 64, 68) != ".git" {
+  if e.length() < 68 || !drv_is_lower_hex_slice(e, 0, 64) {
     return false
   }
-  let rest = slice_str(e, 68, e.length())
+  let kind = slice_str(e, 64, e.length())
+  let rest = if drv_starts_with(kind, ".thin.git") {
+    slice_str(kind, 9, kind.length())
+  } else if drv_starts_with(kind, ".git") {
+    slice_str(kind, 4, kind.length())
+  } else {
+    return false
+  }
   rest.length() == 0 ||
+  rest == ".flock" ||
   rest == ".replace.flock" ||
   rest == ".replace.lock" ||
   drv_starts_with(rest, ".tmp.")
