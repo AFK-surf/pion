@@ -377,7 +377,11 @@ fn pir_emit_lfn_into_buffers(
   if pre_if_writes.length() > 0 { pre_if_writes.clear() }
   let pre_clo_caps = g.pir_pre_clo_caps
   if pre_clo_caps.length() > 0 { pre_clo_caps.clear() }
-  pir_collect_mut_vars_block(lfn.body, pre_mut_vars, pre_if_writes, pre_clo_caps)
+  let body_flags = g.pir_body_flags
+  body_flags[0] = false
+  body_flags[1] = false
+  body_flags[2] = false
+  pir_collect_mut_vars_block(lfn.body, pre_mut_vars, pre_if_writes, pre_clo_caps, body_flags=body_flags)
   let mut_params : Array[PirMutParam] = []
   let mut mut_param_set = g.empty_str_bool
   let mut pi = 0
@@ -392,11 +396,6 @@ fn pir_emit_lfn_into_buffers(
     }
     pi = pi + 1
   }
-  let body_flags = g.pir_body_flags
-  body_flags[0] = false
-  body_flags[1] = false
-  body_flags[2] = false
-  pir_scan_body_flags(lfn.body, body_flags)
   let mut did_inline_any = false
   let inlined_body = if body_flags[0] && self_key.length() > 0 {
     let inl_ctx = pir_new_inline_ctx_for_fn(g, lg, lfn, self_key)
@@ -428,22 +427,20 @@ fn pir_emit_lfn_into_buffers(
   }
   let tup_body = if !is_verify && (did_inline_any || body_flags[2]) {
     let def_counts : Map[String, Int] = Map([])
-    for p in lfn.params { pir_bump_def_count(def_counts, Map([]), p.name) }
-    pir_count_defs_block(rot_body, def_counts, Map([]), false)
+    for p in lfn.params { pir_bump_def_count(def_counts, g.empty_str_bool, p.name) }
+    pir_count_defs_block(rot_body, def_counts, g.empty_str_bool, false)
     pir_fold_tuple_block(g, rot_body, mut_vars, def_counts, Map([]), Map([]))
   } else {
     rot_body
   }
   g.boxed_mut_vars = ca_build_boxed_mut_vars(g, lg, tup_body, g.empty_str_bool, mut_vars, clo_caps)
-  let borrowed_mut_vars : Map[String, Bool] = Map([])
+  let mut borrowed_mut_vars = g.empty_str_bool
   let opt_body = if !is_verify && g.live_tparams.length() == 0 && self_key.length() > 0 && mut_params.length() == 0 && g.boxed_mut_vars.length() == 0 && pir_block_any_stmt(tup_body, PIR_BLK_CALLS_KEY, self_key) && !(lg_uses_handles(lg) && lg_block_binds_strong(lg, lfn.body)) {
-    match pir_opt_tco_block(g, lfn, self_key, tup_body, mut_vars, borrowed_mut_vars) {
-      Some(tb) => tb
-      None => tup_body
-    }
-  } else {
-    tup_body
-  }
+    let bmv : Map[String, Bool] = Map([])
+    let tb = pir_opt_tco_block(g, lfn, self_key, tup_body, mut_vars, bmv).unwrap_or(tup_body)
+    if bmv.length() > 0 { borrowed_mut_vars = bmv }
+    tb
+  } else { tup_body }
   let opt_body = if is_sret { qbe_sret_wide_mut_sroa(g, lfn, opt_body, mut_vars) } else { opt_body }
   let outer_param_names : Array[String] = []
   for p in lfn.params { outer_param_names.push(p.name) }

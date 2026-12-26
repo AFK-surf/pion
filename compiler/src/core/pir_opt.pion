@@ -59,6 +59,8 @@ let PIR_BLK_EXIT_CALL : Int = 6
 
 /// Every path through an if returns. Loops and matches cannot prove this.
 let PIR_BLK_ALWAYS_RETURNS : Int = 7
+/// A `LSLet` binds a literal `LClosure` or `LFnRef` (inline/beta-reduction work).
+let PIR_BLK_HAS_CLO_BIND : Int = 8
 
 ///|
 /// Shared block predicate. EXIT_CALL tests only this block; the other
@@ -110,6 +112,7 @@ fn pir_block_any_stmt(blk : LBlock, mode : Int, key : String) -> Bool {
             }
         }
       }
+      LSLet(_, _, LClosure(_, _, _, _, _, _)) | LSLet(_, _, LFnRef(_, _, _)) if mode == PIR_BLK_HAS_CLO_BIND => return true
       LSReturn(_) if mode == PIR_BLK_HAS_RETURN => return true
       LSLoop(body) => if mode == PIR_BLK_HAS_LOOP || pir_block_any_stmt(body, mode, key) { return true }
       LSIf(_, tb, eb, _, _) => if pir_block_any_stmt(tb, mode, key) || pir_block_any_stmt(eb, mode, key) { return true }
@@ -509,11 +512,37 @@ fn pir_rename_block(blk : LBlock, pfx : String, subst : Map[String, String]) -> 
 /// Counts all bindings, reassignments, `mut_outs`, and `AMut(LVar)` passes of
 /// `target` anywhere in `blk` (including nested blocks).
 fn pir_count_var_defs_block(blk : LBlock, target : String) -> Int {
-  let counts : Map[String, Int] = Map([])
-  let filter : Map[String, Bool] = Map([])
-  filter.set(target, true)
-  pir_count_defs_block(blk, counts, filter, false)
-  counts.get(target).unwrap_or(0)
+  if target.length() == 0 || target == "_" { return 0 }
+  let mut n = 0
+  for st in blk.stmts {
+    match st {
+      LSLet(v, _, _) | LSAssign(v, _) => if v == target { n = n + 1 }
+      LSLetTuple(vs, _, _) => { for v in vs { if v == target { n = n + 1 } } }
+      LSCall(d, _, _, args, mos, _, _) => {
+        if d == target { n = n + 1 }
+        for mo in mos { if mo == target { n = n + 1 } }
+        for a in args { if a is AMut(LVar(v, _)) && v == target { n = n + 1 } }
+      }
+      LSIf(_, tb, eb, d, _) => n = n + (if d == target { 1 } else { 0 }) + pir_count_var_defs_block(tb, target) + pir_count_var_defs_block(eb, target)
+      LSMatch(_, _, arms, d, _) => {
+        if d == target { n = n + 1 }
+        for arm in arms {
+          match arm.pat {
+            LPVar(pn, _) => if pn == target { n = n + 1 }
+            LPCtor(_, _, _) | LPTuple(_) | LPOr(_) => {
+              let pw : Array[LPat] = [arm.pat]
+              while pw.length() > 0 { match pw.pop() { Some(LPVar(pn, _)) => if pn == target { n = n + 1 }; Some(LPCtor(_, _, ps)) | Some(LPTuple(ps)) | Some(LPOr(ps)) => { for p in ps { pw.push(p) } }; _ => () } }
+            }
+            _ => ()
+          }
+          n = n + pir_count_var_defs_block(arm.body, target)
+        }
+      }
+      LSLoop(b) => n = n + pir_count_var_defs_block(b, target)
+      _ => ()
+    }
+  }
+  n
 }
 
 ///|
@@ -568,6 +597,7 @@ struct PirInlineCand {
   body : LBlock
   cost : Int
   has_call : Bool
+  has_inl_work : Bool
   is_xpkg : Bool
   trait_leaf : Bool
   table_wrapper : Bool
@@ -587,7 +617,7 @@ struct PirInlineCtx {
   root_body : LBlock
   root_params : Array[LParam]
   root_extra : Array[String]
-  used_names : Map[String, Bool]
+  mut used_names : Map[String, Bool]
 }
 
 ///|
@@ -617,9 +647,11 @@ fn pir_collect_all_names_expr(e : LExpr, out : Map[String, Bool]) -> Unit {
 }
 
 ///|
-fn pir_collect_all_names_block(blk : LBlock, out : Map[String, Bool]) -> Unit {
-  for st in blk.stmts {
-    match st {
+fn pir_collect_all_names_block(blk : LBlock, out : Map[String, Bool], start~ : Int = 0, end~ : Int = -1) -> Unit {
+  let limit = if end < 0 || end > blk.stmts.length() { blk.stmts.length() } else { end }
+  let mut si = start
+  while si < limit {
+    match blk.stmts[si] {
       LSLet(n, _, e) | LSAssign(n, e) => {
         out.set(n, true)
         pir_collect_all_names_expr(e, out)
@@ -663,10 +695,10 @@ fn pir_collect_all_names_block(blk : LBlock, out : Map[String, Bool]) -> Unit {
       LSReturn(e) | LSAssert(e, _, _) => pir_collect_all_names_expr(e, out)
       LSBreak | LSContinue | LSPanic(_, _) => ()
     }
+    si = si + 1
   }
-  match blk.tail {
-    Some(te) => pir_collect_all_names_expr(te, out)
-    None => ()
+  if end < 0 {
+    match blk.tail { Some(te) => pir_collect_all_names_expr(te, out); None => () }
   }
 }
 
@@ -674,9 +706,11 @@ fn pir_collect_all_names_block(blk : LBlock, out : Map[String, Bool]) -> Unit {
 fn pir_ensure_used_names(ctx : PirInlineCtx) -> Unit {
   if ctx.used_init { return }
   ctx.used_init = true
-  for p in ctx.root_params { ctx.used_names.set(p.name, true) }
-  for nm in ctx.root_extra { ctx.used_names.set(nm, true) }
-  pir_collect_all_names_block(ctx.root_body, ctx.used_names)
+  let used : Map[String, Bool] = Map([])
+  for p in ctx.root_params { used.set(p.name, true) }
+  for nm in ctx.root_extra { used.set(nm, true) }
+  pir_collect_all_names_block(ctx.root_body, used)
+  ctx.used_names = used
 }
 
 ///|
@@ -684,7 +718,7 @@ fn pir_new_inline_ctx_for_fn(g : QbeGen, lg : LG, lfn : LFnDef, self_key : Strin
   PirInlineCtx::{
     g: g, lg: lg, caller_cost: pir_block_cost(lfn.body), next_id: 0, budget_used: 0,
     stack: [self_key], self_fn_key: lfn.key, used_init: false, root_body: lfn.body,
-    root_params: lfn.params, root_extra: [], used_names: Map([]),
+    root_params: lfn.params, root_extra: [], used_names: g.empty_str_bool,
   }
 }
 
@@ -702,19 +736,23 @@ fn pir_alloc_fresh_prefix(
   let keys = bnames.keys()
   let mut id = ctx.next_id
   let mut pfx = stem + id.to_string() + "_"
+  let minted : Array[String] = Array::with_capacity(keys.length())
   while true {
+    minted.clear()
     let mut clash = false
     for kn in keys {
-      if !subst.contains(kn) && ctx.used_names.contains(pfx + kn) { clash = true; break }
+      if !subst.contains(kn) {
+        let nm = pfx + kn
+        if ctx.used_names.contains(nm) { clash = true; break }
+        minted.push(nm)
+      }
     }
     if !clash { break }
     id = id + 1
     pfx = stem + id.to_string() + "_"
   }
   ctx.next_id = id + 1
-  for kn in keys {
-    if !subst.contains(kn) { ctx.used_names.set(pfx + kn, true) }
-  }
+  for nm in minted { ctx.used_names.set(nm, true) }
   pfx
 }
 
@@ -1046,7 +1084,7 @@ fn pir_get_inline_cand_in(
                   let norm_body = if (!is_gen || bounded) && ctx.g.release && !is_xpkg && cost0 <= 16 && pir_block_any_stmt(norm_body0, PIR_BLK_REAL_CALL, "") {
                     let norm_ctx = PirInlineCtx::{
                       g: ctx.g, lg: ctx.lg, caller_cost: cost0, next_id: 0, budget_used: 0, stack: [key],
-                      self_fn_key: "", used_init: false, root_body: norm_body0, root_params: clfn.params, root_extra: [], used_names: Map([]),
+                      self_fn_key: "", used_init: false, root_body: norm_body0, root_params: clfn.params, root_extra: [], used_names: ctx.g.empty_str_bool,
                     }
                     let nmv : Map[String, Bool] = Map([])
                     let niw : Map[String, Int] = Map([])
@@ -1081,6 +1119,7 @@ fn pir_get_inline_cand_in(
                   if cand_ok && (!is_xpkg || !pir_block_scan_flag(ctx.g, ctx.lg, norm_body, false)) {
                     Some(PirInlineCand::{
                       lfn: clfn, body: norm_body, cost: cost, has_call: has_call,
+                      has_inl_work: has_call || pir_block_any_stmt(norm_body, PIR_BLK_HAS_CLO_BIND, ""),
                       is_xpkg: is_xpkg, is_pub: cfd.is_pub, trait_leaf: trait_leaf,
                       // `xg` bodies are capped by `PIR_XG_MAX_COST`, not the xpkg loop cap of 24.
                       table_wrapper: xg || is_xpkg && has_call && ctc.xpkg_helpers.length() > 0 &&
@@ -1261,7 +1300,7 @@ fn pir_opt_inline_block_in(
                 // Register this callee's parameter and body names in `ctx.used_names`
                 // BEFORE recursively inlining inside `cand.body` so inner `__inl`/`__clo`
                 // bindings can never collide with `cand`'s own user bindings.
-                let body_opt = if in_norm {
+                let body_opt = if in_norm || !cand.has_inl_work {
                   cand.body
                 } else {
                   pir_ensure_used_names(ctx)
@@ -1495,12 +1534,14 @@ fn pir_merge_clo_caps(base : Map[String, Bool], extra : Map[String, Bool]) -> Ma
 ///|
 fn pir_collect_mut_vars_block(
   blk : LBlock, mut_vars : Map[String, Bool], if_dest_writes : Map[String, Int], clo_caps : Map[String, Bool],
+  body_flags~ : Array[Bool] = [],
 ) -> Unit {
+  let has_flags = body_flags.length() >= 3
   let mut i = 0
   while i < blk.stmts.length() {
     match blk.stmts[i] {
-      LSLet(_, _, e) => pir_collect_clo_caps_expr(e, mut_vars, if_dest_writes, clo_caps)
-      LSLetTuple(_, _, e) => pir_collect_clo_caps_expr(e, mut_vars, if_dest_writes, clo_caps)
+      LSLet(_, _, e) => { if has_flags && (e is LTuple(_, _) || e is LTupleGet(_, _, _) || e is LVar(_, _)) { body_flags[2] = true }; pir_collect_clo_caps_expr(e, mut_vars, if_dest_writes, clo_caps) }
+      LSLetTuple(_, _, e) => { if has_flags { body_flags[2] = true }; pir_collect_clo_caps_expr(e, mut_vars, if_dest_writes, clo_caps) }
       LSAssign(name, e) => {
         mut_vars.set(name, true)
         pir_collect_clo_caps_expr(e, mut_vars, if_dest_writes, clo_caps)
@@ -1514,7 +1555,12 @@ fn pir_collect_mut_vars_block(
           mi = mi + 1
         }
         match callee {
-          CClosure(ce) => pir_collect_clo_caps_expr(ce, mut_vars, if_dest_writes, clo_caps)
+          CItem(_, _, _) => if has_flags { body_flags[0] = true }
+          CClosure(ce) => { if has_flags { body_flags[0] = true }; pir_collect_clo_caps_expr(ce, mut_vars, if_dest_writes, clo_caps) }
+          CBuiltin(bn) if has_flags => {
+            if pir_is_runtime_op_builtin(bn, args.length()) { body_flags[0] = true }
+            if bn == "Pion.U32.shl" || bn == "Pion.U32.shr" || bn == "Pion.U32.shl_i32" || bn == "Pion.U32.shr_i32" || bn == "Pion.U64.shl" || bn == "Pion.U64.shr" || bn == "Pion.U64.shl_i32" || bn == "Pion.U64.shr_i32" { body_flags[1] = true }
+          }
           _ => ()
         }
         let mut inlined_scope = false
@@ -1551,8 +1597,8 @@ fn pir_collect_mut_vars_block(
           if_dest_writes.set(dest, prev + 1)
           if prev >= 1 { mut_vars.set(dest, true) }
         }
-        pir_collect_mut_vars_block(tb, mut_vars, if_dest_writes, clo_caps)
-        pir_collect_mut_vars_block(eb, mut_vars, if_dest_writes, clo_caps)
+        pir_collect_mut_vars_block(tb, mut_vars, if_dest_writes, clo_caps, body_flags=body_flags)
+        pir_collect_mut_vars_block(eb, mut_vars, if_dest_writes, clo_caps, body_flags=body_flags)
       }
       LSMatch(sc, _, arms, dest, _) => {
         pir_collect_clo_caps_expr(sc, mut_vars, if_dest_writes, clo_caps)
@@ -1563,7 +1609,7 @@ fn pir_collect_mut_vars_block(
         }
         let mut j = 0
         while j < arms.length() {
-          pir_collect_mut_vars_block(arms[j].body, mut_vars, if_dest_writes, clo_caps)
+          pir_collect_mut_vars_block(arms[j].body, mut_vars, if_dest_writes, clo_caps, body_flags=body_flags)
           j = j + 1
         }
       }
@@ -1571,7 +1617,7 @@ fn pir_collect_mut_vars_block(
         // An `LSIf` inside a loop may execute multiple times, so force slot if
         // its dest is ever read outside, or conservatively let loop-interior
         // `if` still use `phi` (each iteration dominates its own uses).
-        pir_collect_mut_vars_block(body, mut_vars, if_dest_writes, clo_caps)
+        pir_collect_mut_vars_block(body, mut_vars, if_dest_writes, clo_caps, body_flags=body_flags)
       }
       LSReturn(e) | LSAssert(e, _, _) =>
         pir_collect_clo_caps_expr(e, mut_vars, if_dest_writes, clo_caps)
@@ -3414,11 +3460,12 @@ fn pir_fold_tuple_block(
   let live : Map[String, Bool] = Map([])
   match new_tail { Some(te) => pir_collect_all_names_expr(te, live); None => () }
   let dead : Map[Int, Bool] = Map([])
+  let out_blk = LBlock::{ stmts: out, tail: None }
   let mut di = out.length() - 1
   while di >= 0 {
     match elim_cands.get(di) {
       Some(v) if !live.contains(v) => dead.set(di, true)
-      _ => pir_collect_all_names_block({ stmts: [out[di]], tail: None }, live)
+      _ => pir_collect_all_names_block(out_blk, live, start=di, end=di + 1)
     }
     di = di - 1
   }
