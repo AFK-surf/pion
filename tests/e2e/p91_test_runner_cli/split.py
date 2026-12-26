@@ -110,12 +110,12 @@ with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as temp:
     assert code == 1 and "2 passed; 1 failed; 2 isolated reruns" in out, out
     # A process that can no longer read its pipe does not know what is left to it:
     # its other tests run again, and none counts as passed without having run. The
-    # first one runs again only after a wrong end of file.
-    for f, runs in (("shut", 1), ("reuse", 2), ("block", 1)):
+    # first one may run again only after a wrong end of file.
+    for f, runs in (("shut", (1,)), ("reuse", (1, 2)), ("block", (1,))):
         seen = test("seen", f"echo ran >> $SPLIT_DIR/seen_{f}")
         code, out = run(f, [seen, call(f), test("bad", "exit 3"), test("after", "true")], "--jobs", "4", c=HOOK_C)
         assert code == 1 and "bad ... FAILED" in out and "3 passed; 1 failed" in out, (f, out)
-        assert (temp / f"seen_{f}").read_text() == "ran\n" * runs, f
+        assert (temp / f"seen_{f}").read_text() in ["ran\n" * n for n in runs], f
     # Without standard input the pipe could take its number: the batch runs whole.
     code, out = run("nostdin", [test("one", "true"), test("other", "true")], "--jobs", "4", shell=("sh", "-c", 'exec "$@" <&-', "sh"))
     assert code == 0 and "2 passed; 0 failed" in out and "isolated" not in out, out

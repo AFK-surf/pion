@@ -3151,6 +3151,8 @@ fn drv_exec_test_jobs(
   let mut history_count = 0
   // Tests that wait behind another in their batch: each may need a worker.
   let mut n_batched = 0
+  // How long each planned unit took in the run its history comes from, or empty.
+  let unit_ms : Array[Array[Int64]] = []
   let mut gi_base = 0
   let mut j = 0
   while j < jobs_list.length() {
@@ -3179,7 +3181,8 @@ fn drv_exec_test_jobs(
     let mut hint_path = ""
     let mut hint_key = ""
     let mut offset = -1
-    if !use_priv_tb && run_nw > 1 && !isolate_eff && job_units.length() >= 2 {
+    let mut job_ms : Array[Int64] = []
+    if !use_priv_tb && run_nw > 1 && !isolate_eff && job_units.length() >= 1 {
       let _ = fs_mkdir_p(world, history_dir)
       if drv_lstat_kind(history_dir) == 2 {
         hint_path = history_dir + "/" + sha256_hex(if job.label == "" { job.pkg_dir } else { job.label })
@@ -3188,7 +3191,9 @@ fn drv_exec_test_jobs(
         history_count = history_count + job_units.length()
         if drv_lstat_regular_size(world, hint_path) is Some(sz) && sz <= 66L + job_units.length().to_int64() * 20L {
           if fs_read(world, hint_path) is Ok(raw) && drv_starts_with(raw, hint_key + "\n") {
-            job_units = drv_test_order_units(job_units, slice_str(raw, 65, raw.length()))
+            let (units, ms) = drv_test_order_units(job_units, slice_str(raw, 65, raw.length()))
+            job_units = units
+            job_ms = ms
           }
         }
       }
@@ -3199,6 +3204,7 @@ fn drv_exec_test_jobs(
     for u in job_units {
       n_batched = n_batched + (if u.is_batch { u.gis.length() - 1 } else { 0 })
     }
+    unit_ms.push(job_ms)
     all_units.push(job_units)
     let job_bin_cache_ok = !use_priv_tb &&
       !job.has_local_cstub &&
@@ -4863,7 +4869,8 @@ fn drv_exec_test_jobs(
       out_phase_ms[2] = if lms > 0L { lms } else { 0L }
     }
   }
-  let run_lines : Array[String] = []
+  let mut run_lines : Array[String] = []
+  let run_ms : Array[Int64] = []
   let run_job_order : Array[Int] = if run_nw > 1 && jobs_list.length() > 1 {
     let rjw : Array[Int64] = []
     let mut rji = 0
@@ -4898,6 +4905,7 @@ fn drv_exec_test_jobs(
     while ui < units.length() {
       let u = units[ui]
       if u.gis.length() > 0 && rcs[u.gis[0]] == -1 {
+        run_ms.push(if ui < unit_ms[j].length() { unit_ms[j][ui] } else { drv_test_unknown_ms })
         run_lines.push(
           bins[j] +
           "\t" +
@@ -4913,6 +4921,14 @@ fn drv_exec_test_jobs(
       ui = ui + 1
     }
     rjo = rjo + 1
+  }
+  if run_nw > 1 {
+    // Longest first over the whole workspace; equal ones keep the order above.
+    let planned = run_lines
+    run_lines = []
+    for ix in drv_sort_idx_desc_i64(run_ms) {
+      run_lines.push(planned[ix])
+    }
   }
   let nr = run_lines.length()
   let mut n_bisects = 0

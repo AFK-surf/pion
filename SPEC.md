@@ -3011,7 +3011,8 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
   `64` batches of 16–128 tests each for `1025 <= N <= 8192`;
   and `ceil(N / 128)` batches of at most 128 tests each for `N > 8192` (test `i` goes to batch `i % num_batches`;
   `bin -2 <token> -1` remains accepted for direct binary invocation), independent of `--jobs` so batch boundaries and `--json` output stay byte-for-byte identical for any `--jobs`. Tests within the same batch share process state, unless the batch is divided while it runs (below): then each process runs a consecutive part of the planned batch.
-  For a parallel run of a package with at least 2 batches, the runner may dispatch whole batches longest first using elapsed times from a previous successful run with the same ordered test selection.
+  A parallel run may dispatch whole batches longest first, over all packages of the workspace, using each package's elapsed times from a previous successful run with the same ordered test selection.
+  A batch without such a time counts as 1000 ms, and batches that overlap the build of other packages start as their package links.
   These optional hints live in `$PION_CACHE_DIR/test-schedule/`; missing or invalid history falls back to batch order and never decides which tests execute.
   A parallel native run without `--events` divides a slow batch while it runs: once no unit waits and a run worker is idle, that worker takes the tests a batch running for 500 ms has not started (all but the first if it has started none), and runs them as a batch of its own, which may be divided again.
   The process they are taken from finishes the test it is in and starts no other, so every test starts once; `--run-jobs 1` and Windows never divide a batch.

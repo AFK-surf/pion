@@ -91,3 +91,43 @@ small_profile.write_bytes(key + b"\n1,1,1,1000,1000")
 warm, first = run_small()
 assert first >= 3, first
 assert cold == warm
+
+# Units of a whole workspace share one order: with two workers, one of the two
+# heavy units starts first, though their packages are the smallest. Each is the
+# only unit of its package, so it proves that such a package keeps history too.
+ws = temp / "schedule_ws"
+counts = {"a_big": 40, "y_slow": 2, "z_slow": 2}
+for name, count in counts.items():
+    (ws / name / "src").mkdir(parents=True)
+    (ws / name / "pion.toml").write_text(f'[package]\nname = "{name}"\nversion = "0.1.0"\n')
+    (ws / name / "src" / "lib.pion").write_text("pub fn id(x : Int) -> Int { x }\n")
+    (ws / name / "src" / "lib_test.pion").write_text(
+        "".join(f'test "w{i}" {{ debug_assert(id({i}) == {i}) }}\n' for i in range(count)))
+(ws / "pion.toml").write_text('[workspace]\nmembers = ["a_big", "y_slow", "z_slow"]\n')
+before = set(profile.parent.iterdir())
+
+
+def run_ws():
+    result = subprocess.run(
+        [compiler, "test", "--jobs", "2", "--json", "--events", str(events), str(ws)],
+        capture_output=True, timeout=60)
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    rows = [json.loads(line) for line in events.read_bytes().splitlines()]
+    starts = [r["pkg"] for r in rows if r["event"] == "unit_start" and r["phase"] == "run"]
+    assert len(starts) == 5, starts
+    return result.stdout, starts
+
+
+cold, _ = run_ws()
+profiles = set(profile.parent.iterdir()) - before
+assert len(profiles) == 3, profiles
+for path in profiles:
+    key, values = path.read_bytes().split(b"\n")
+    path.write_bytes(key + b"\n" + (b"1,1,1" if values.count(b",") == 2 else b"1000"))
+warm, starts = run_ws()
+assert "slow" in starts[0], starts
+assert cold == warm
+# A damaged history counts as none.
+for path in profiles:
+    path.write_bytes(path.read_bytes().split(b"\n")[0] + b"\nx")
+assert run_ws()[0] == cold
