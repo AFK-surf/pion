@@ -3285,6 +3285,66 @@ test "what a condition with several parts gives takes no heap memory" {
 }
 
 ///|
+test "the last step of a block borrows what it reads, and what a condition kept is let go right after it" {
+  let src =
+    #|pub enum Ex { Nil; Num(Int); Name(String); Two(Ex, Ex) }
+    #|pub enum Sh { Dot(Int, Int); Box(Double, Double); No }
+    #|pub struct Rec { n : Int; t : String }
+    #|pub struct Many[T] { mut all : Array[T] }
+    #|pub struct Env { mut st : Option[String]; mut top : Ex; mut low : Ex; xs : Array[Ex]; rs : Array[Rec]; ps : Array[(Int, String, Int)] }
+    #|pub fn size(e : Ex) -> Int { match e { Nil => 0; Num(n) => n; Name(s) => s.length(); Two(a, b) => size(a) + size(b) } }
+    #|pub fn redo(e : Env, k : Int) -> Unit { e.st = None; e.top = Ex::Num(k); e.xs[0] = Ex::Num(k + 1); e.xs[1] = Ex::Nil }
+    #|pub fn sum(e : Env, x : Ex, k : Int) -> Result[Int, String] { if k > 9 { Err("no") } else { Ok(size(x) + e.xs.length()) } }
+    #|pub fn sum_redo(e : Env, x : Ex, k : Int) -> Result[Int, String] { redo(e, k); if k > 9 { Err("no") } else { Ok(size(x)) } }
+    #|pub fn r_match(e : Env) -> Int { match e.xs[0] { Ex::Num(n) => n; Ex::Two(_, Ex::Num(n)) => n + 1; _ => 0 } }
+    #|pub fn w_match(e : Env) -> Int { match e.xs[0] { Ex::Num(n) => n; Ex::Two(_, x) => { redo(e, 1); size(x) }; _ => 0 } }
+    #|pub fn r_if(e : Env, k : Int) -> Int { let x = e.top; if k > 1 && k < 5 { size(x) } else { size(x) + k } }
+    #|pub fn w_if(e : Env, k : Int) -> Int { let x = e.top; if k > 1 && k < 5 { size(x) } else { redo(e, k); size(x) + k } }
+    #|pub fn r_pick(e : Env, k : Int) -> Int { let x = if k > 2 { e.top } else { e.low }; if k > 1 && k < 5 { size(x) } else { size(x) + k } }
+    #|pub fn w_pick(e : Env, k : Int) -> Int { let x = if k > 2 { e.top } else { e.low }; if k > 1 && k < 5 { size(x) } else { redo(e, k); size(x) + k } }
+    #|pub fn r_many[T](m : Many[T], k : Int) -> Int { let xs = m.all; if k > 1 && k < 5 { xs.length() } else { xs.length() + k } }
+    #|pub fn w_many[T](m : Many[T], k : Int) -> Int { let xs = m.all; if k > 1 && k < 5 { xs.length() } else { m.all = []; xs.length() + k } }
+    #|pub fn r_flat(e : Env, k : Int) -> Int { let p = e.ps[0]; let n = p.0 + k; if k > 1 && k < 5 { p.1.length() + n } else { p.1.length() } }
+    #|pub fn w_flat(e : Env, k : Int) -> Int { let p = e.ps[0]; let n = p.0 + k; if k > 1 && k < 5 { p.1.length() + n } else { e.ps[0] = (1, "a\{k}", 2); p.1.length() } }
+    #|pub fn r_call(e : Env, k : Int) -> Result[Int, String] { let x = e.xs[0]; sum(e, x, k) }
+    #|pub fn w_call(e : Env, k : Int) -> Result[Int, String] { let x = e.xs[0]; sum_redo(e, x, k) }
+    #|pub fn r_pair(e : Env, k : Int) -> Double {
+    #|  let (a, b) = match k { 2 | 3 => { let x = e.top; if k > 2 { (size(x), 1.5) } else { (k, size(x).to_double()) } }; _ => return 0.5 }
+    #|  a.to_double() + b
+    #|}
+    #|pub fn w_pair(e : Env, k : Int) -> Double {
+    #|  let (a, b) = match k { 2 | 3 => { let x = e.top; if k > 2 { (size(x), 1.5) } else { redo(e, k); (k, size(x).to_double()) } }; _ => return 0.5 }
+    #|  a.to_double() + b
+    #|}
+    #|pub fn r_some(e : Env, k : Int) -> Double { match (if k > 1 { let x = e.top; if k > 2 && k < 9 { Some(size(x).to_double()) } else { None } } else { None }) { Some(d) => d + 1.0; None => 0.5 } }
+    #|pub fn w_some(e : Env, k : Int) -> Double { match (if k > 1 { let x = e.top; if k > 2 && k < 9 { redo(e, k); Some(size(x).to_double()) } else { None } } else { None }) { Some(d) => d + 1.0; None => 0.5 } }
+    #|pub fn r_made(e : Env, k : Int) -> Int { let o : Sh = if k > 1 { let x = e.rs[0]; let r = Sh::Dot(x.n, x.n + k); r } else { Sh::No }; match o { Dot(d, f) => d + f; Box(_, _) => 7; No => 0 } }
+    #|pub fn note(log : Array[Int], k : Int) -> Unit { log.push(k); log.push(k + 1); log.push(k + 2); log.push(k * 3) }
+    #|pub fn kept(e : Env, k : Int, log : Array[Int]) -> Int {
+    #|  match e.st { Some(s) if k == 1 || k == 2 => { redo(e, k); log.push(s.length()) }; _ => () }
+    #|  note(log, k)
+    #|  if k == 3 { return 1 }
+    #|  log.length()
+    #|}
+  let cr = check_source_files_full("last_step", ["last_step.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "").ssa
+  let count = fn(name : String, what : String) -> Int { p58_count_substr(pir_t_extract_fn(ssa, name), what) }
+  for form in ["match", "if", "pick", "many", "flat", "call", "pair", "some", "made"] {
+    assert_eq((form, count("r_" + form, "call $pion_rc_inc(")), (form, 0))
+    // Not where that step writes over the place.
+    if form != "made" { assert_true(count("w_" + form, "call $pion_rc_inc(") > 0, form) }
+  }
+  // An `if` at the end goes to its sides from each part of the condition.
+  assert_eq(count("r_if", "pir_sc_rhs"), 0)
+  let around : Array[(Int, Int)] = []
+  for part in pir_t_extract_fn(ssa, "kept").split("call $pion_fn_note(") {
+    around.push((p58_count_substr(part, "call $pion_rc_inc("), p58_count_substr(part, "call $pion_rc_dec(")))
+  }
+  assert_eq(around, [(1, 1), (0, 0)])
+}
+
+///|
 test "pir_p5_1_self_recursion_and_tco_trma" {
   // 1. Runtime verification: mutable-field unlink must NOT UAF, 2-param RC swap,
   //    non-tail self-recursion (`fib`), `__tco_a_0` name collision, and
@@ -9106,25 +9166,28 @@ test "pir deferred RC joins and retained flat snapshots" {
 
 ///|
 test "typed_oob PIR emits native layout tags and removes real snapshot retains" {
-  // Mutable fields force owned snapshots across both arms of the branch.
   let src =
   #|val struct Triple { a : Int64; b : Int64; c : Int64 }
-  #|struct Box { mut s : String; mut xs : Array[Triple] }
+  #|struct Box { mut s : String; mut xs : Array[Int64] }
   #|pub fn last(b : Box) -> Bool {
   #|  let t = b.s
   #|  if t.length() > 0 { t.code_unit_at(t.length() - 1) >= 128 } else { false }
   #|}
   #|pub fn field(b : Box, i : Int) -> Int64 {
   #|  let xs = b.xs
-  #|  if i >= 0 { xs[i].c } else { 0L }
+  #|  if i >= 0 { xs[i] } else { 0L }
   #|}
+  #|pub fn part(a : Array[Triple], i : Int) -> Int64 { a[i].c }
   #|pub fn bytes(b : Bytes, i : Int) -> Byte { b[i] }
   #|pub fn narrow(a : Array[Byte], i : Int) -> Byte { a[i] }
   #|pub fn word(a : Array[Int], i : Int) -> Int { a[i] }
   #|pub fn wide(a : Array[Int64], i : Int) -> Int64 { a[i] }
   let cr = check_source_files_full("typed_oob", ["reads.pion"], [src])
   assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
-  let raw = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, false, "amd64_sysv").ssa
+  // Disable PIR borrowing: a snapshot of a mutable field is owned across both arms of the branch.
+  let raw = emit_qbe_package_multi_entry_target_opts_syms(
+    cr.pkg, cr.tc, false, false, [], false, "amd64_sysv", "main", true, 512, false,
+  ).ssa
   for label in ["@str_oob_", "@bytes_oob_", "@arr_oob_w1_", "@arr_oob_w4_", "@arr_oob_w8_", "@farr_oob_s24_"] {
     assert_true(raw.contains(label), label + raw)
   }
