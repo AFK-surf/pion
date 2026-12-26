@@ -73,8 +73,9 @@ With expected enum/`Option`/`Result` type: `let c : Color = .Red`, `draw(mode=.F
 `import "json"` (`json::parse(...)`), `import "x" as y`; deps in `pion.toml` (`pionc add`).
 Stdlib (`os`, `proc`, `json`, `http`, `tls`, ...) ships with pionc: `os = { std = true }` (`pionc add --std os`), no git rev, works `--offline`.
 
-### pub_use | use,reexport,re-export,facade | §3.2 | `pub use` re-exports
+### pub_use | use,reexport,re-export,facade,renamed,deprecated | §3.2 | `pub use` re-exports
 `import "a"`; `pub use a::Foo` / `pub use a::Foo as Bar`. Downstream `b::Bar` is `a::Foo` (same type, no wrapper or `import "a"`). One `pub` symbol per line; no `*` or bare `use`.
+`#![renamed("Old", "New")]`: errors name `New`.
 
 ### embed | include_str,include_bytes,pkg_version,build_define,go_embed,ldflags,version | §3.3 | Compile-time files and build info
 Whole top-level `let` initializer only (`E_EMBED_CONTEXT`): `let HELP : String = include_str("help.txt")`, `let LOGO : ImmBytes = include_bytes("logo.png")` (literal pkg-local source-relative paths), `let VERSION : String = pkg_version()` (calling pkg's `[package] version`; read in exe, pass to libs), `let SHA : Option[String] = build_define("GIT_SHA")` (`pionc build|run|test -D GIT_SHA=$(git rev-parse HEAD)`).
