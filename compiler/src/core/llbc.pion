@@ -886,6 +886,29 @@ fn lb_pop_scope(b : LB) -> Unit {
 }
 
 ///|
+/// Takes the scopes from `depth` on off, for code written outside them that is lowered here;
+/// `lb_reenter_scopes` puts them back.
+fn lb_leave_scopes(b : LB, depth : Int) -> Array[Map[String, String]] {
+  let inner : Array[Map[String, String]] = []
+  while b.scopes.length() > depth {
+    match b.scopes.pop() {
+      Some(sc) => inner.push(sc)
+      None => break
+    }
+  }
+  inner
+}
+
+///|
+fn lb_reenter_scopes(b : LB, inner : Array[Map[String, String]]) -> Unit {
+  let mut i = inner.length() - 1
+  while i >= 0 {
+    b.scopes.push(inner[i])
+    i = i - 1
+  }
+}
+
+///|
 fn lb_emit(b : LB, s : LStmt) -> Unit {
   b.blocks[b.blocks.length() - 1].push(s)
 }
@@ -4316,7 +4339,8 @@ enum LCode {
   /// Wraps a match arm body's value in `Some(v)` (or `true` for `Unit`) for
   /// guard-with-`is` dispatch without duplicating the fallback `rest`.
   LCWrapSome(LCode, Ty)
-  /// Clears the temporaries and the locals from this scope depth on first (`weak.pion`).
+  /// Clears the temporaries and the locals from this scope depth on first (`weak.pion`); the
+  /// code does not see those locals.
   LCRelease(Array[(String, Ty)], Int, LCode)
 }
 
@@ -4423,7 +4447,8 @@ fn lb_cond_branch(b : LB, cond : Expr, then_c : LCode, else_c : LCode, ty : Ty) 
             return lb_cond_branch_flat(b, terms, then_c, else_c, ty)
           }
         }
-        return lb_cond_branch(b, l, LCCond(r, then_c, else_c), else_c, ty)
+        // The `else` stands outside the scope of what `l` binds.
+        return lb_cond_branch(b, l, LCCond(r, then_c, l_else_releasing(else_c, [], b.scopes.length())), else_c, ty)
       }
     EIs(x, pat, _) => {
       let mark0 = lb_cur(b).length()
@@ -5869,19 +5894,9 @@ fn lb_emit_prelude(b : LB) -> Unit {
     PNone => ()
     PStep(st, scope_len) => {
       // The step runs in the loop header's scope, outside any body-local shadowing.
-      let saved : Array[Map[String, String]] = []
-      while b.scopes.length() > scope_len {
-        match b.scopes.pop() {
-          Some(sc) => saved.push(sc)
-          None => break
-        }
-      }
+      let inner = lb_leave_scopes(b, scope_len)
       lb_stmt(b, st)
-      let mut si = saved.length() - 1
-      while si >= 0 {
-        b.scopes.push(saved[si])
-        si = si - 1
-      }
+      lb_reenter_scopes(b, inner)
     }
     PIncr(iv, ty) => lb_emit(b, LSAssign(iv, LBin("+", LVar(iv, ty), l_int_lit(1, ty), ty)))
     PIncrIncl(iv, ev, done, ty) => {
