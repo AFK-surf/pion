@@ -441,7 +441,7 @@ No such `[prebuilt.*]` here.
 
 The library has none of that name, or none for this target (the message lists what it has as `<name>.<target>`; `default` is chosen when the program says nothing); `[link.dep.<pkg>]` names a package the program does not use; packages tested in one run choose differently; the archive has a dynamic library for iOS; two binaries bring different files of one name; another program in the output directory uses another version of a file; or a library has the name of the output, which needs another one.
 
-Pick a name the library lists, or turn it off for the one target and link the system's library there. Only the `pion.toml` of the program decides. Two targets or programs whose files differ need a directory each (`-o`, `--out-dir`).
+Pick a name the library lists, or turn it off for the one target, with the lines the message ends in, and link the system's library there. Only the `pion.toml` of the program decides. Two targets or programs whose files differ need a directory each (`-o`, `--out-dir`).
 
 ```toml before
 [link.dep.sqlite]
@@ -462,7 +462,15 @@ Prebuilt not downloaded or verified.
 
 The message says which step: `curl` or `tar` missing, the network or the address, `--offline` without a cached copy, a SHA-256 that differs (the real one is printed), an archive over the size limit (`PION_PREBUILT_MAX_MB`, 512 by default) or with a path or link that leaves it, an `objects` entry the archive does not have (its files are listed), a dynamic library without a plain SONAME or an `@rpath/` install name, which would run on this machine only, or a file beside the output that `pionc` did not put there (or that was changed since, when the library is now another): move or remove it.
 
-Nothing is kept after a failure, so building again retries. On a different SHA-256, find out why the file changed before you update `sha256`.
+A download that breaks off goes on by itself, and once it is given up, with the next build. Where the address cannot be reached at all, or only slowly, load from a mirror: `PION_PREBUILT_MIRROR` stands in place of the `https://` of every address, and the SHA-256 is compared all the same.
+
+```sh
+export PION_PREBUILT_MIRROR=https://files.example/                # asks https://files.example/github.com/...
+export PION_PREBUILT_MIRROR=https://proxy.example/https://        # asks https://proxy.example/https://github.com/...
+export PION_PREBUILT_MIRROR=file:///srv/mirror/                   # reads /srv/mirror/github.com/...
+```
+
+After any other failure nothing is kept, so building again retries. On a different SHA-256, find out why the file changed before you update `sha256`.
 
 ### E_EXTERNAL_NATIVE_DENIED
 

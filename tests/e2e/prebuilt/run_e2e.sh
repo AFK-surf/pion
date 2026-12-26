@@ -1,6 +1,6 @@
 #!/bin/sh
 # `[prebuilt.<name>.<target>]` of a library, `[link.dep.<pkg>] prebuilt` of a
-# program. Every address is a local `file://`; no network.
+# program. No network but a server of its own.
 #   1. Who takes effect: nothing written / `default` declared / `none` / a name.
 #      Not selected: `curl` never runs and the program is the same file.
 #   2. `build -o` ships the library beside the program (runs from another
@@ -12,6 +12,8 @@
 #      missing `objects` path, an archive that leaves its directory or has no
 #      end, a library without a usable name inside, a file of the user or of
 #      another program in the way. What a library selects does not count.
+#      A server on this machine plays the network: cut short, busy, going on or
+#      not, for good; `PION_PREBUILT_MIRROR` leads to it (not on Windows).
 #   5. Two builds at once download once; `cache prune` keeps what a running
 #      program uses and removes it afterwards, a download removes old ones;
 #      `fetch` fills the cache, for each member of a workspace.
@@ -33,8 +35,8 @@ fail() {
   echo "FAIL (prebuilt): $*" >&2
   exit 1
 }
-has() { # <text> <what> <needle>...
-  _t=$1; _w=$2; shift 2
+has() { # <text> <what> <needle>...; Windows ends its lines with CR LF
+  _t="$(printf '%s' "$1" | tr -d '\r')"; _w=$2; shift 2
   for _n in "$@"; do
     case "$_t" in *"$_n"*) ;; *) fail "$_w: no \`$_n\` in: $_t" ;; esac
   done
@@ -623,7 +625,9 @@ has "$err" "test with an unknown package" 'E_PREBUILT_SELECT' 'written for `zll`
 lib_toml "$LIBS
 $(section full "$OTHER" full.tgz "$FULL")"
 choose full
-bad "no package for the target" 'error[E_PREBUILT_SELECT]' "[prebuilt.full.$HOST]\` (it has: full.$OTHER)" 'prebuilt = "none"'
+bad "no package for the target" 'error[E_PREBUILT_SELECT]' "[prebuilt.full.$HOST]\` (it has: full.$OTHER)" "
+[link.dep.zl.$HOST]
+prebuilt = \"none\""
 # Apple's three systems are three targets.
 Z="$(printf '%064d' 0)"
 if [ "$HOST" = arm64_apple ]; then
@@ -751,7 +755,156 @@ url = \"https://example.invalid/zv.tgz\"
 sha256 = \"$Z\""
   if PATH="$W/fake2:$PATH" "$PIONC" build "$W/app" -o "$W/out/bad/app" > /dev/null 2>&1; then fail "failing curl: built"; fi
   [ "$(grep -A1 '^--proto-redir$' "$W/curl.args" | tail -n 1)" = "=https" ] || fail "curl may follow a redirect to http"
-  [ "$(grep -A1 '^--speed-time$' "$W/curl.args" | tail -n 1)" = 60 ] || fail "curl may wait for ever"
+  [ "$(grep -A1 '^--speed-time$' "$W/curl.args" | tail -n 1)" = 20 ] || fail "curl may wait for ever"
+  [ "$(grep -A1 '^--connect-timeout$' "$W/curl.args" | tail -n 1)" = 10 ] || fail "curl may wait long for a connection"
+  # The network, played by a server: its answer goes by the first directory of
+  # the address, and by how often that address was asked. A mirror reaches it.
+  echo "  a download that breaks off, a mirror"
+  wf > "$W/net.py" <<'EOF'
+import http.server, sys
+data = open(sys.argv[1], "rb").read()
+log, ready = open(sys.argv[2], "a"), sys.argv[3]
+asked = {}
+
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def do_GET(self):
+        kind = self.path.split("/")[1]
+        n = asked[self.path] = asked.get(self.path, 0) + 1
+        at = self.headers.get("Range")
+        log.write("%s %d %s\n" % (self.path, n, at or "-"))
+        log.flush()
+        half = len(data) // 2
+        if kind == "busy" and n < 3 or kind == "dead":
+            return self.answer(503, b"", 0)
+        if kind == "gone":
+            return self.answer(404, b"", 0)
+        body = data
+        if kind == "other" and n == 1:
+            body = bytes(len(data))
+        begin = int(at[6:].rstrip("-")) if at and kind not in ("whole", "never") else 0
+        if begin >= len(body):
+            return self.answer(416, b"", 0)
+        end = len(body)
+        if kind == "never" or n == 1 and kind in ("cut", "whole", "other") or kind == "stop" and n <= 5:
+            end = half if begin < half else begin
+        self.answer(206 if begin else 200, body[begin:end], len(body) - begin, begin, len(body))
+
+    def answer(self, code, body, length, begin=0, total=0):
+        self.send_response(code)
+        self.send_header("Content-Length", str(length))
+        if code == 206:
+            self.send_header("Content-Range", "bytes %d-%d/%d" % (begin, total - 1, total))
+        self.end_headers()
+        self.wfile.write(body)
+        self.close_connection = True
+
+s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+with open(ready, "w") as f:
+    f.write("%d\n" % s.server_port)
+s.serve_forever()
+EOF
+  mkfifo "$W/port"
+  python3 -S "$W/net.py" "$TMP_DIR/full.tgz" "$W/net.log" "$W/port" &
+  NET=$!
+  trap 'kill $NET 2> /dev/null; rm -rf "$TMP_DIR"' EXIT
+  read -r port < "$W/port"
+  net() { # <kind>: the package at an address of that kind, which nothing else asks
+    lib_toml "$LIBS
+
+[prebuilt.full.$HOST]
+url = \"https://$1/v1/zv.tgz\"
+sha256 = \"${2:-$FULL}\""
+    : > "$W/net.log"
+    "$PIONC" cache clear > /dev/null
+  }
+  asked() { # <what> <line>...: just these questions
+    _w=$1; shift
+    printf '%s\n' "$@" > "$W/want.log"
+    cmp -s "$W/want.log" "$W/net.log" || { diff "$W/want.log" "$W/net.log" >&2 || true; fail "$_w: what the server was asked"; }
+  }
+  comes() { # <what>
+    "$PIONC" build "$W/app" -o "$W/out/net/app" > "$W/log" 2>&1 || { cat "$W/log" >&2; fail "$1: did not build"; }
+    [ "$("$W/out/net/app")" = 1007 ] || fail "$1: value"
+    [ ! -e "$PART" ] || fail "$1: left $PART"
+  }
+  choose full
+  PART="$PION_CACHE_DIR/prebuilt/$FULL.part"
+  HALF=$(($(wc -c < "$TMP_DIR/full.tgz") / 2))
+  export no_proxy=127.0.0.1 PION_PREBUILT_MIRROR="http://127.0.0.1:$port"
+  net cut
+  comes "cut half way"
+  asked "cut half way" "/cut/v1/zv.tgz 1 -" "/cut/v1/zv.tgz 2 bytes=$HALF-"
+  has "$(cat "$W/log")" "cut half way" "from http://127.0.0.1:$port/cut/v1/zv.tgz" "broke off"
+  net busy
+  comes "a server that is busy"
+  asked "a server that is busy" "/busy/v1/zv.tgz 1 -" "/busy/v1/zv.tgz 2 -" "/busy/v1/zv.tgz 3 -"
+  # A server that cannot go on, and one that had another file the first time.
+  for k in whole other; do
+    net $k
+    comes "$k"
+    asked "$k" "/$k/v1/zv.tgz 1 -" "/$k/v1/zv.tgz 2 bytes=$HALF-" "/$k/v1/zv.tgz 3 -"
+  done
+  # Given up: what came stays, and the next build goes on there.
+  net stop
+  bad "a network that stays away" 'error[E_PREBUILT_FETCH]' "/stop/v1/zv.tgz" "curl exit code" "the next build goes on after"
+  [ "$(wc -c < "$PART" | tr -d ' ')" = $HALF ] || fail "a network that stays away: nothing was kept"
+  comes "the build after that"
+  [ "$(tail -n 1 "$W/net.log")" = "/stop/v1/zv.tgz 6 bytes=$HALF-" ] || fail "the build after that: $(cat "$W/net.log")"
+  # Cut short each time by a server that never goes on: an end all the same.
+  net never
+  bad "cut short for ever" 'error[E_PREBUILT_FETCH]' "/never/v1/zv.tgz" "curl exit code"
+  [ "$(wc -l < "$W/net.log" | tr -d ' ')" = 7 ] || fail "cut short for ever: $(cat "$W/net.log")"
+  # What the last build left is whole already, or longer than the file.
+  net cut
+  mkdir -p "${PART%/*}"
+  cp "$TMP_DIR/full.tgz" "$PART"
+  comes "a whole one left"
+  [ ! -s "$W/net.log" ] || fail "a whole one left: downloaded again"
+  net plain
+  { cat "$TMP_DIR/full.tgz"; echo more; } > "$PART"
+  comes "a longer one left"
+  # Nothing to wait for: said at once, nothing kept.
+  net gone
+  bad "no such file" 'error[E_PREBUILT_FETCH]' "404"
+  asked "no such file" "/gone/v1/zv.tgz 1 -"
+  net plain "$Z"
+  bad "a mirror with something else" 'error[E_PREBUILT_FETCH]' "wrong checksum" "from http://127.0.0.1:$port/plain" "nothing was kept"
+  [ ! -e "$PION_CACHE_DIR/prebuilt/$Z.part" ] || fail "a mirror with something else: kept"
+  # What was left is removed with the rest.
+  net plain
+  echo x > "$PART"
+  "$PIONC" cache clear > /dev/null
+  [ ! -e "$PART" ] || fail "cache clear left $PART"
+  # A directory; what stands before the address's own `https://` as well.
+  mkdir -p "$W/mirror/plain/v1"
+  cp "$TMP_DIR/full.tgz" "$W/mirror/plain/v1/zv.tgz"
+  PION_PREBUILT_MIRROR="file://$W/mirror/"
+  comes "a directory as the mirror"
+  net plain
+  "$PIONC" build --offline "$W/app" -o "$W/out/net/app" > "$W/log" 2>&1 || { cat "$W/log" >&2; fail "a directory as the mirror, --offline"; }
+  # It names no share, and no package leads out of it.
+  for k in plain/v1/../../plain plain/%2E%2e 'plain?/../plain'; do
+    net "$k"
+    bad "an address that leaves the directory" 'error[E_PREBUILT_FETCH]' "not a plain path" "$k"
+  done
+  net plain
+  for k in "file://server/share" "file:////server/share" 'file:///\\server'; do
+    PION_PREBUILT_MIRROR="$k"
+    bad "a network share as the mirror" 'error[E_PREBUILT_FETCH]' "names a folder of this machine"
+  done
+  net plain
+  PION_PREBUILT_MIRROR="http://127.0.0.1:$port/proxy/https://"
+  comes "a mirror that takes the whole address"
+  asked "a mirror that takes the whole address" "/proxy/https://plain/v1/zv.tgz 1 -"
+  net plain
+  PION_PREBUILT_MIRROR="mirror.example"
+  bad "a mirror without https://" 'error[E_PREBUILT_FETCH]' "PION_PREBUILT_MIRROR has to begin with https://"
+  unset PION_PREBUILT_MIRROR no_proxy
+  kill $NET
+  trap 'rm -rf "$TMP_DIR"' EXIT
 fi
 # --- what an archive may not do, for a program that uses the library itself
 # (`app`) or gets it through another package (`far`) ---

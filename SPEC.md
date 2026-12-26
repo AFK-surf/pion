@@ -4047,18 +4047,26 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
       For an output inside a macOS bundle (`<x>.app/Contents/...`) they go to `Contents/Resources/licenses/<pkg>/` of the innermost one, since `codesign` takes every file in its other directories for code.
       For Android they land in `jniLibs/<abi>/licenses/`, and the Android Gradle Plugin leaves whatever is not a library there out of the APK without a word (seen with 9.3.1), so the app has to carry them itself, for example copied to `src/main/assets/licenses/`.
     - **Download**: the system's `curl` and `tar` do the work (a `.tar.xz` needs `xz` where `tar` does), so proxies are the ones `curl` reads from the environment (`~/.curlrc`, `TAR_OPTIONS` and `TAR_READER_OPTIONS` are not read, on Windows either).
-      A redirect may only lead to `https://`, and a transfer slower than 1000 B/s for 60 s is given up (`curl` tries three more times).
-      The archive goes to a temporary directory of the cache, its SHA-256 is compared, its list is checked, it is unpacked, paths, links and special files that leave it are refused, and the tree is renamed to `$PION_CACHE_DIR/prebuilt/<sha256>/`;
+      A redirect may only lead to `https://`; a connection gets 10 s, and a transfer slower than 1000 B/s for 20 s is given up.
+      After a failure that may pass (no connection, a transfer cut short or given up, HTTP 408, 429 and 5xx) it goes on where it stopped, and gives up once four tries in a row brought nothing.
+      What came by then stays as `$PION_CACHE_DIR/prebuilt/<sha256>.part`, where the next build goes on;
+      a server that cannot go on, or a wrong SHA-256 of a download that was resumed, makes it begin anew from the start, at most three times.
+      `cache clear` removes such a file, and so does a later download or `cache prune` once it is a day old.
+      `PION_PREBUILT_MIRROR` names another place to load from, and then the only one: it stands in place of the `https://` of every address, so `https://files.example/` turns `https://github.com/o/r/a.tar.xz` into `https://files.example/github.com/o/r/a.tar.xz`, and a proxy that takes whole addresses is written `https://proxy.example/https://`.
+      It begins with `https://`, `http://` (which then may be redirected to as well) or `file://`; the SHA-256 is compared as ever, and messages name the address that was asked.
+      After `file://` it is a folder of this machine (`file:///<path>/`, never a network share), and a package whose address has `..`, `?` or `#` in it is refused then.
+      The archive's SHA-256 is compared, its list is checked, it is unpacked in a temporary directory of the cache, paths, links and special files that leave it are refused, and the tree is renamed to `$PION_CACHE_DIR/prebuilt/<sha256>/`;
       concurrent builds download it once.
       Every directory is made readable and writable for its owner before the check, and one that cannot be listed is an error.
       A name with a backslash or a control character is refused, and on Windows one with a colon;
       letters that are not ASCII are fine in every locale.
       An archive over 512 MB is given up while it is downloaded, whether or not the server says how long it is, and one that would unpack to over four times that, by the sizes it lists or by its own, is not unpacked;
       `PION_PREBUILT_MAX_MB` sets another number of MB.
-      Every failure is `E_PREBUILT_FETCH` and keeps nothing.
+      Every failure is `E_PREBUILT_FETCH`, and only one of the network keeps anything.
       A package in the cache is used without the network and without comparing its SHA-256 again:
       only the user who runs `pionc` can write there, and that user can change the program as well.
-      `--offline` forbids the download, not a cached copy or a `file://` address; `pionc fetch` downloads what the host target needs, in a workspace for each member as if it were built alone.
+      `--offline` forbids the download, not a cached copy, a `file://` address or a `file://` mirror;
+      `pionc fetch` downloads what the host target needs, in a workspace for each member as if it were built alone.
       Commands that do not link (`check`, `lint`, `query`, `doc`) never download.
     - **Authorization**: the tables count as native settings of an external package, so `[native] allow_deps` must list it, and `E_EXTERNAL_NATIVE_DENIED` names them as prebuilt binaries.
   - **C/C++/ObjC stub compilation (`c_sources`)**: each package's active `c_sources` are compiled in topological order (`.cc`/`.cpp`/`.mm` with `$CXX` or `c++`, `.c`/`.m` with `$CC` or `cc`),

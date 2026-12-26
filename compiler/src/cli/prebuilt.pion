@@ -58,13 +58,17 @@ fn drv_prebuilt_title(pkg : String, pb : PrebuiltPkg) -> String {
 }
 
 ///|
+/// `name`: `<name>`, or `<name>.<target>` for a build. The lines to write are
+/// whole, to be copied.
 fn drv_prebuilt_missing(pkg : String, name : String, all : Array[PrebuiltPkg]) -> String {
   let have : Array[String] = []
   for pb in all {
     have.push(pb.name + "." + pb.target)
   }
+  let dot = drv_find_substr(name, ".", 0)
   "E_PREBUILT_SELECT: `" + pkg + "` has no `[prebuilt." + name + "]` (it has: " + drv_join_char(have, ", ") +
-  "); to build without one, write `prebuilt = \"none\"` in `[link.dep.<pkg>.<target>]` of the program's pion.toml"
+  "); to build without one, write in the program's pion.toml:\n\n[link.dep" + "." + pkg +
+  (if dot < 0 { "" } else { slice_str(name, dot, name.length()) }) + "]\nprebuilt = \"none\"\n"
 }
 
 ///|
@@ -305,7 +309,11 @@ fn drv_prebuilt_fetch(
   }
   let what = drv_prebuilt_title(pkg, pb) + " (" + pb.url + ")"
   if !hit {
-    if offline && !drv_starts_with(pb.url, "file://") {
+    let from = match drv_prebuilt_address(world, pb.url) {
+      Ok(at) => at
+      Err(e) => return Err("E_PREBUILT_FETCH: " + e)
+    }
+    if offline && !drv_starts_with(from, "file://") {
       return Err("E_PREBUILT_FETCH: " + what + " is not in the cache; run `pionc fetch` once without --offline")
     }
     let _ = fs_mkdir_p(world, root)
@@ -313,7 +321,7 @@ fn drv_prebuilt_fetch(
     if one < 0L {
       return Err("E_PREBUILT_FETCH: cannot write " + dir + ".lock")
     }
-    let res = if fs_exists(world, dir + ".used") { Ok(()) } else { drv_prebuilt_download(world, root, dir, pb, what) }
+    let res = if fs_exists(world, dir + ".used") { Ok(()) } else { drv_prebuilt_download(world, root, dir, pb, from, what) }
     unsafe { c_fs_unlock(one) }
     if res is Err(e) {
       return Err(if drv_starts_with(e, "E_") { e } else { "E_PREBUILT_FETCH: " + e })
@@ -325,10 +333,10 @@ fn drv_prebuilt_fetch(
 }
 
 ///|
-fn drv_prebuilt_download(world : World, root : String, dir : String, pb : PrebuiltPkg, what : String) -> Result[Unit, String] {
+fn drv_prebuilt_download(world : World, root : String, dir : String, pb : PrebuiltPkg, from : String, what : String) -> Result[Unit, String] {
   drv_cleanup_stale_ws_stages(world, root)
   let stage = drv_make_ws_stage(world, root)?
-  let res = drv_prebuilt_get(world, stage.dir, dir, pb, what)
+  let res = drv_prebuilt_get(world, stage.dir, dir, pb, from, what)
   // A `tar` that failed may have left directories closed to their owner.
   let _ = drv_prebuilt_files(world, stage.dir, "", fix=true)
   let _ = drv_remove_tree_nofollow(world, stage.dir)
@@ -338,11 +346,160 @@ fn drv_prebuilt_download(world : World, root : String, dir : String, pb : Prebui
 
 ///|
 /// Downloads `pb` to `stage/archive`, and unpacks it to `dir`.
-fn drv_prebuilt_get(world : World, stage : String, dir : String, pb : PrebuiltPkg, what : String) -> Result[Unit, String] {
-  let archive = stage + "/archive"
-  io_eprintln(world, "downloading " + what)
+fn drv_prebuilt_get(world : World, stage : String, dir : String, pb : PrebuiltPkg, from : String, what : String) -> Result[Unit, String] {
   let mb = drv_prebuilt_max_mb(world)
+  // Beside the package and not in the stage: what came before the network
+  // failed is where the next build goes on. `<sha256>.lock` is held.
+  let part = dir + ".part"
+  drv_prebuilt_load(world, part, pb, from, what, mb)?
+  if !fs_rename(world, part, stage + "/archive") {
+    return Err("cannot move " + part + " into " + stage)
+  }
+  drv_prebuilt_unpack(world, stage, dir, what, mb)
+}
+
+///|
+/// The address `url` is asked at: `PION_PREBUILT_MIRROR` stands in place of its
+/// `https://`.
+fn drv_prebuilt_address(world : World, url : String) -> Result[String, String] {
+  let m = drv_trim_ws(drv_env_str(world, "PION_PREBUILT_MIRROR"))
+  if m == "" || !drv_starts_with(url, "https://") {
+    return Ok(url)
+  }
+  if !drv_starts_with(m, "https://") && !drv_starts_with(m, "http://") && !drv_starts_with(m, "file://") {
+    return Err("PION_PREBUILT_MIRROR has to begin with https://, http:// or file://: " + m)
+  }
+  let rest = slice_str(url, 8, url.length())
+  let from = m + (if m.ends_with("/") { "" } else { "/" }) + rest
+  if drv_starts_with(from, "file://") {
+    // The mirror is the user's, and what follows a package's: it stays in there.
+    let segments = drv_split_char(drv_join_char(drv_split_char(pkg_ascii_lower(rest), 63), "/../"), 47)
+    for s in segments {
+      if s == ".." || s.contains("%2e") || s.contains("#") {
+        return Err("PION_PREBUILT_MIRROR names files of this machine, and this address is not a plain path in there: " + url)
+      }
+    }
+    if !toml_local_file_url(from) {
+      return Err("PION_PREBUILT_MIRROR=file:// names a folder of this machine: `file:///<path>/`, without `//`, `\\`, `%2F`, `%3F` or `%5C` in it, and so do the addresses of packages: " + from)
+    }
+  }
+  Ok(from)
+}
+
+///|
+/// `pb` in the file `part`, with the right checksum. It goes on where `part`
+/// ends, also after a try that broke off, until four in a row brought nothing or
+/// it had to begin anew three times.
+/// `part` stays after a failure of the network, and only then.
+fn drv_prebuilt_load(world : World, part : String, pb : PrebuiltPkg, from : String, what : String, mb : Int64) -> Result[Unit, String] {
   let max = mb * 1048576L
+  let asked = if from == pb.url { what } else { what + " from " + from }
+  let resumes = !drv_starts_with(from, "file://")
+  let mut had = 0L
+  if !resumes {
+    let _ = fs_remove(world, part)
+  } else {
+    had = drv_lstat_regular_size(world, part).unwrap_or(0L)
+    if had >= max {
+      drv_prebuilt_drop(world, part)?
+      had = 0L
+    }
+    // It may be whole: the last build ended before it was unpacked.
+    if had > 0L && drv_prebuilt_sha(part) == pb.sha256 {
+      return Ok(())
+    }
+  }
+  io_eprintln(world, "downloading " + asked + (if had > 0L { ", from " + drv_prebuilt_mb_text(had) + " on" } else { "" }))
+  // Whether what is there is all of this process: if not, its beginning may
+  // be of another file.
+  let mut own = had == 0L
+  let mut idle = 0
+  let mut tries = 0
+  let mut anew = 0
+  while true {
+    let (rc, detail) = drv_exec_tool(world, drv_prebuilt_curl(from, part, mb, max - had, resumes), true)
+    tries = tries + 1
+    let now = drv_lstat_regular_size(world, part).unwrap_or(0L)
+    if rc == 63 || now > max {
+      let _ = fs_remove(world, part)
+      return Err(asked + " is larger than " + mb.to_string() + " MB; if that is right, set PION_PREBUILT_MAX_MB")
+    }
+    if rc == 0 {
+      let actual = drv_prebuilt_sha(part)
+      if actual == pb.sha256 {
+        return Ok(())
+      }
+      drv_prebuilt_drop(world, part)?
+      if own {
+        return Err("wrong checksum for " + asked + ": pion.toml has " + pb.sha256 + ", the download " + actual + "; nothing was kept. Find out why before you write the new one")
+      }
+    } else if !own && (rc == 33 || rc == 36 || detail.contains("error: 416")) {
+      // The server does not go on, or has nothing behind that.
+      drv_prebuilt_drop(world, part)?
+    } else {
+      let why = if rc == 127 || rc < 0 {
+        "it takes `curl`, which is not on PATH"
+      } else {
+        drv_tool_err("curl exit code " + rc.to_string(), detail)
+      }
+      idle = if now > had { 0 } else { idle + 1 }
+      if !drv_prebuilt_again(rc, detail) || idle >= 4 || anew >= 3 || tries >= 100 {
+        let kept = drv_prebuilt_again(rc, detail) && resumes && now > 0L
+        if !kept {
+          let _ = fs_remove(world, part)
+        }
+        return Err(
+          "cannot download " + asked + ": " + why + (if kept { "; the next build goes on after the " + drv_prebuilt_mb_text(now) + " that came" } else { "" }) +
+          (if drv_prebuilt_again(rc, detail) && from == pb.url { "; PION_PREBUILT_MIRROR sets another address (docs/diagnostics.md, E_PREBUILT_FETCH)" } else { "" }),
+        )
+      }
+      io_eprintln(world, "the download broke off (curl exit code " + rc.to_string() + "), trying again from " + drv_prebuilt_mb_text(now) + " on")
+      if idle > 0 {
+        sleep_ms(world, idle * 500)
+      }
+      had = now
+      // A part of this process that a try goes on from can be mixed as well.
+      own = own && now == 0L
+      continue
+    }
+    // From the beginning. Not for ever: a server may cut each try short and go
+    // on with none.
+    anew = anew + 1
+    idle = 0
+    had = 0L
+    own = true
+  }
+  Err("unreachable")
+}
+
+///|
+/// Removes `part`. A try after it would else go on from what was found wrong.
+fn drv_prebuilt_drop(world : World, part : String) -> Result[Unit, String] {
+  if !fs_remove(world, part) && fs_exists(world, part) {
+    return Err("cannot remove " + part)
+  }
+  Ok(())
+}
+
+///|
+/// Whether `curl` failed for a reason that may be gone at the next try.
+fn drv_prebuilt_again(rc : Int, detail : String) -> Bool {
+  // No name, no connection, cut short, too slow, TLS broken off, nothing
+  // answered, sending or receiving failed, HTTP/2 and HTTP/3.
+  [5, 6, 7, 16, 18, 28, 35, 52, 55, 56, 92, 95, 96].contains(rc) ||
+  rc == 22 && (detail.contains("error: 5") || detail.contains("error: 408") || detail.contains("error: 429"))
+}
+
+///|
+fn drv_prebuilt_mb_text(bytes : Int64) -> String {
+  let tenths = bytes * 10L / 1048576L
+  (tenths / 10L).to_string() + "." + (tenths % 10L).to_string() + " MB"
+}
+
+///|
+/// The `curl` that asks `from` for what `part` does not have yet, `left` bytes
+/// at most.
+fn drv_prebuilt_curl(from : String, part : String, mb : Int64, left : Int64, resumes : Bool) -> Array[String] {
   let argv : Array[String] = []
   if (unsafe { c_cli_is_windows() }) == 0 {
     // Before 8.4.0 `curl` knows its limit only for a size the server tells. The
@@ -350,29 +507,16 @@ fn drv_prebuilt_get(world : World, stage : String, dir : String, pb : PrebuiltPk
     drv_push_all_str(argv, ["/bin/sh", "-c", "ulimit -f " + (mb * 2048L + 8L).to_string() + "; exec \"$0\" \"$@\""])
   }
   argv.push(rcas_curl_bin())
-  drv_push_all_str(
-    argv,
-    drv_split_char("-q --globoff --proto =https,file --proto-redir =https -fsSL --retry 3 --connect-timeout 30 --speed-limit 1000 --speed-time 60 --max-filesize", 32),
-  )
-  drv_push_all_str(argv, [max.to_string(), "-o", archive, pb.url])
-  let (rc, detail) = drv_exec_tool(world, argv, true)
-  if rc == 63 || drv_lstat_regular_size(world, archive).unwrap_or(0L) > max {
-    return Err(what + " is larger than " + mb.to_string() + " MB; if that is right, set PION_PREBUILT_MAX_MB")
+  // `http://` only for a mirror that is written so; the checksum decides.
+  let protos = if drv_starts_with(from, "http://") { "=http,https" } else { "=https" }
+  drv_push_all_str(argv, ["-q", "--globoff", "--proto", protos + ",file", "--proto-redir", protos])
+  drv_push_all_str(argv, drv_split_char("-fsSL --connect-timeout 10 --speed-limit 1000 --speed-time 20 --max-filesize", 32))
+  argv.push(left.to_string())
+  if resumes {
+    drv_push_all_str(argv, ["-C", "-"])
   }
-  if rc != 0 {
-    return Err(
-      "cannot download " + what + ": " + (if rc == 127 || rc < 0 {
-        "it takes `curl`, which is not on PATH"
-      } else {
-        drv_tool_err("curl exit code " + rc.to_string(), detail)
-      }),
-    )
-  }
-  let actual = drv_prebuilt_sha(archive)
-  if actual != pb.sha256 {
-    return Err("wrong checksum for " + what + ": pion.toml has " + pb.sha256 + ", the download " + actual + "; nothing was kept. Find out why before you write the new one")
-  }
-  drv_prebuilt_unpack(world, stage, dir, what, mb)
+  drv_push_all_str(argv, ["-o", part, from])
+  argv
 }
 
 ///|
@@ -1060,6 +1204,14 @@ fn drv_prebuilt_sweep(world : World, cache_dir : String, pinned : Array[String],
     drv_cleanup_stale_ws_stages(world, root)
     let order : Array[String] = []
     for name in fs_list_dir(world, root) {
+      // What a download that broke off left, unless it was a moment ago.
+      if name.ends_with(".part") && (max_bytes == 0L || clock_now_ms(world) - fs_mtime_ms(world, root + "/" + name) > 86400000L) {
+        let one = unsafe { c_fs_trylock(drv_cpath(root + "/" + slice_str(name, 0, name.length() - 5) + ".lock")) }
+        if one >= 0L {
+          let _ = fs_remove(world, root + "/" + name)
+          unsafe { c_fs_unlock(one) }
+        }
+      }
       if name.length() == 64 && !pinned.contains("prebuilt-" + name) {
         // Zero-padded times sort as text.
         let t = (1000000000000000L + fs_mtime_ms(world, root + "/" + name + ".used")).to_string()
