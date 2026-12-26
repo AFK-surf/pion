@@ -778,6 +778,7 @@ fn qbe_emit_map_get(
   let temps : Array[(String, Ty)] = []
   let ov = pir_emit_expr_borrowed(pe, args[0], temps)
   let (kty_u, vty_u) = pir_map_kv_tys(g, ov.ty)
+  let exp_vty = match subst_ty(ty, g.cur_type_subst) { TOption(e) => e; _ => vty_u }
   let out_slot = qbe_alloc_slot(g)
   let hw = qbe_tmp(g)
   if qbe_is_vmap_key_ty(g, kty_u) {
@@ -794,10 +795,11 @@ fn qbe_emit_map_get(
   let l_end = qbe_lbl(g, "pir_mget_e")
   qbe_emit_term_jnz(g, hw, l_hit, l_miss)
   qbe_emit_lbl(g, l_hit)
-  let mv = qbe_tmp(g)
-  qbe_emit3(g, mv, " =l loadl ", out_slot)
-  qbe_rc_inc(g, mv, vty_u)
-  let rc_val = pir_needs_rc(g, vty_u)
+  let mv_raw = qbe_tmp(g)
+  qbe_emit3(g, mv_raw, " =l loadl ", out_slot)
+  let (mv, coerced_owned) = if qbe_needs_untyped_val_norm(g, vty_u, exp_vty) { qbe_coerce_val_ex(g, qval(mv_raw, vty_u), exp_vty, false) } else { (mv_raw, false) }
+  if !coerced_owned { qbe_rc_inc(g, mv, exp_vty) }
+  let rc_val = pir_needs_rc(g, exp_vty)
   if sret_dst.length() > 0 { // tail `m.get(k)` of a sret `Option` fn: `(1, +1 value)` or `(0, _)`
     qbe_emit3(g, "storel 1, ", sret_dst, "")
     qbe_emit4(g, "storel ", mv, ", ", pir_off_ptr(g, sret_dst, 8))
@@ -811,15 +813,15 @@ fn qbe_emit_map_get(
   }
   let res_slot = qbe_alloc_slot(g)
   let some_obj = if stk {
-    qbe_emit_stack_enum_obj(g, 1, if rc_val { 3 } else { 11 }, [mv], [if rc_val { vty_u } else { TInt64 }]) // raw `l` word
+    qbe_emit_stack_enum_obj(g, 1, if rc_val { 3 } else { 11 }, [mv], [if rc_val { exp_vty } else { TInt64 }]) // raw `l` word
   } else {
-    qbe_emit_some(g, mv, vty_u)
+    qbe_emit_some(g, mv, exp_vty)
   }
   qbe_emit4(g, "storel ", some_obj, ", ", res_slot)
   let hit_pred = g.cur_lbl
   qbe_emit_term2(g, "jmp ", l_end)
   qbe_emit_lbl(g, l_miss)
-  let none_obj = qbe_emit_none(g, vty_u)
+  let none_obj = qbe_emit_none(g, exp_vty)
   qbe_emit4(g, "storel ", none_obj, ", ", res_slot)
   let miss_pred = g.cur_lbl
   qbe_emit_term2(g, "jmp ", l_end)
@@ -829,9 +831,9 @@ fn qbe_emit_map_get(
     let rel = qbe_tmp(g)
     pir_emit_phi(g, rel, "l", hit_pred, mv, miss_pred, "0")
     if use_call_temps {
-      pir_push_temp(pe, call_temps, rel, vty_u)
+      pir_push_temp(pe, call_temps, rel, exp_vty)
     } else {
-      pe.rc_scopes[pe.rc_scopes.length() - 1].push(PirRcVar::{ name: "__ssum", ty: vty_u, is_slot: false, reg_or_slot: rel })
+      pe.rc_scopes[pe.rc_scopes.length() - 1].push(PirRcVar::{ name: "__ssum", ty: exp_vty, is_slot: false, reg_or_slot: rel })
     }
   }
   pir_drop_temps(pe, temps)

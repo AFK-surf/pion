@@ -16794,3 +16794,98 @@ test "pir_wide_result_option_sret predicates, SSA, escapes, RC err, and wasm32" 
     Err(e) => assert_true(false, e)
   }
 }
+
+///|
+test "Map.get coerces half-open stored value layouts to expected Option element type" {
+  let src =
+    #|pub fn vmap_res(i : Int, k : Int) -> Option[Result[Int, Int]] {
+    #|  for m in [Map([(1, Ok(i))])] { return m.get(k) }
+    #|  None
+    #|}
+    #|pub fn vmap_opt(k : Int) -> Option[Option[Int]] {
+    #|  for m in [Map([(1, None)])] { return m.get(k) }
+    #|  None
+    #|}
+    #|pub fn smap_res(i : Int, k : String) -> Option[Result[Int, Int]] {
+    #|  for m in [Map([("a", Ok(i))])] { return m.get(k) }
+    #|  None
+    #|}
+    #|pub fn smap_opt(k : String) -> Option[Option[Int]] {
+    #|  for m in [Map([("a", None)])] { return m.get(k) }
+    #|  None
+    #|}
+    #|pub fn vmap_nested(i : Int, k : Int) -> Option[Result[Result[Int, Int], String]] {
+    #|  for m in [Map([(1, Ok(Ok(i)))])] { return m.get(k) }
+    #|  None
+    #|}
+    #|pub fn vmap_opt_str(k : Int) -> Option[Option[String]] {
+    #|  for m in [Map([(1, None)])] { return m.get(k) }
+    #|  None
+    #|}
+    #|pub fn vmap_tup_rs(i : Int, s : String, k : Int) -> Option[(Result[Int, Int], String)] {
+    #|  for m in [Map([(1, (Ok(i), s + "!"))])] { return m.get(k) }
+    #|  None
+    #|}
+    #|pub fn smap_stk_res(i : Int) -> Int {
+    #|  for m in [Map([("a", Ok(i))])] {
+    #|    return match m.get("a") { Some(Ok(x)) => x; Some(Err(e)) => e; None => -1 }
+    #|  }
+    #|  -2
+    #|}
+    #|pub fn smap_heap_opt() -> Array[Option[Option[String]]] {
+    #|  let xs : Array[Option[Option[String]]] = []
+    #|  for m in [Map([("a", None)])] { xs.push(m.get("a")) }
+    #|  xs
+    #|}
+    #|pub fn vmap_idx_assign(i : Int) -> Result[Int, Int] {
+    #|  let mut r : Result[Int, Int] = Err(3)
+    #|  for m in [Map([(1, Ok(i))])] { r = m[1] }
+    #|  r
+    #|}
+    #|pub fn vmap_idx_match(i : Int) -> Result[Int, Int] {
+    #|  for m in [Map([(1, Ok(i))])] { return match i { 0 => Err(0); _ => m[1] } }
+    #|  Err(-1)
+    #|}
+    #|pub fn arr_idx_assign(i : Int) -> Result[Int, Int] {
+    #|  let mut r : Result[Int, Int] = Err(3)
+    #|  for xs in [[Ok(i)]] { r = xs[0] }
+    #|  r
+    #|}
+    #|pub fn arr_pop_assign(i : Int) -> Option[Result[Int, Int]] {
+    #|  let mut r : Option[Result[Int, Int]] = None
+    #|  for xs in [[Ok(i)]] { r = xs.pop() }
+    #|  r
+    #|}
+    #|pub fn mutex_replace_assign(i : Int) -> Result[Int, Int] {
+    #|  let mut r : Result[Int, Int] = Err(3)
+    #|  let mx : Mutex[Result[Int, Int]] = Mutex::new(Err(1))
+    #|  r = mx.replace(Ok(i))
+    #|  r
+    #|}
+  let cr = check_source_files_full("map_get_coerce_test", ["mgc.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  for target in ["amd64_sysv", "arm64_apple", "wasm32"] {
+    for rel in [false, true] {
+      let ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, rel, target).ssa
+      let lbl = target + (if rel { " rel" } else { " dev" })
+      for fn_name in ["vmap_res", "smap_res", "vmap_idx_assign", "vmap_idx_match", "arr_idx_assign", "arr_pop_assign"] {
+        let f = pir_t_extract_fn(ssa, fn_name)
+        assert_true(f.contains("@res_upk_ok_"), lbl + " " + fn_name + " must unbox packed Result:\n" + f)
+      }
+      for fn_name in ["vmap_opt", "smap_opt", "vmap_opt_str"] {
+        let f = pir_t_extract_fn(ssa, fn_name)
+        assert_true(f.contains("@opt_zn_"), lbl + " " + fn_name + " must normalize untyped None:\n" + f)
+      }
+      let fn_nested = pir_t_extract_fn(ssa, "vmap_nested")
+      assert_true(fn_nested.contains("@res_upk_ok_"), lbl + " vmap_nested must normalize inner Result:\n" + fn_nested)
+      let fn_tup = pir_t_extract_fn(ssa, "vmap_tup_rs")
+      assert_true(fn_tup.contains("@res_upk_ok_"), lbl + " vmap_tup_rs must normalize tuple Result:\n" + fn_tup)
+      let fn_stk = pir_t_extract_fn(ssa, "smap_stk_res")
+      assert_true(fn_stk.contains("$pion_map_try_get(") && fn_stk.contains("@pir_mget_h_") && fn_stk.contains("call $pion_rc_dec(") && !fn_stk.contains("$pion_map_get("), lbl + " smap_stk_res must use try_get and drop Result:\n" + fn_stk)
+      let fn_heap = pir_t_extract_fn(ssa, "smap_heap_opt")
+      assert_true(fn_heap.contains("$pion_map_try_get(") && fn_heap.contains("@opt_zn_"), lbl + " smap_heap_opt must normalize untyped None:\n" + fn_heap)
+      let fn_mtx = pir_t_extract_fn(ssa, "mutex_replace_assign")
+      assert_true(fn_mtx.length() > 0 && !fn_mtx.contains("pion_rc_inc"), lbl + " mutex_replace_assign packed:\n" + fn_mtx)
+    }
+  }
+}
