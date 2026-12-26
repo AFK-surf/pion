@@ -2772,7 +2772,10 @@ fn check_mut_place(tc : TypeChecker, env : Env, e : Expr, check_index : Bool) ->
     EField(obj, fname, sp) => {
       let oty = check_mut_place(tc, env, obj, check_index)
       match oty {
-        TError => TError
+        TError => {
+          tc_need_elem_ty(tc, obj, "take `mut ." + fname + "`")
+          TError
+        }
         TStruct(sname, sargs) =>
           match tc_lookup_struct_info(tc, sname) {
             None => TError
@@ -2876,7 +2879,10 @@ fn check_mut_place(tc : TypeChecker, env : Env, e : Expr, check_index : Bool) ->
       match oty {
         TArray(elem) | TFixedArray(elem) => elem
         TBytes => TByte
-        TError => TError
+        TError => {
+          tc_need_elem_ty(tc, obj, "index this value")
+          TError
+        }
         _ => {
           tc_err(
             tc,
@@ -4234,10 +4240,12 @@ fn tc_hole_slot_open(tc : TypeChecker, e : Expr) -> Bool {
 }
 
 ///|
-/// An operation on `e`, typed `TError`, picks its code by that type: reported here when `e`
-/// is an element whose container has no known element type.
+/// An operation on `e`, typed `TError`, picks its code by that type: reported here when no
+/// error says why it is unknown.
 fn tc_need_elem_ty(tc : TypeChecker, e : Expr, what : String) -> Unit {
-  if tc_hole_is_elem(tc, e) && !tc_hole_explained(tc, expr_span(e)) {
+  if !tc_hole_is_elem(tc, e) {
+    tc_need_ty(tc, expr_span(e), what)
+  } else if !tc_hole_explained(tc, expr_span(e)) {
     tc_err(
       tc,
       expr_span(e),
@@ -4251,11 +4259,49 @@ fn tc_need_elem_ty(tc : TypeChecker, e : Expr, what : String) -> Unit {
 }
 
 ///|
+/// `tc_need_elem_ty` for a value that is no element: (a part of) the half of an `Option` or
+/// `Result` that nothing shows. Its declaration reports the first such use, and only when it
+/// has no other error; `tc_end_decl` drops the report when a later use shows the type.
+fn tc_need_ty(tc : TypeChecker, sp : Span, what : String) -> Unit {
+  if tc_unknown_explained(tc, sp) { return }
+  tc_err(
+    tc,
+    sp,
+    "E_MISSING_TYPE",
+    "cannot " + what + " before its type is known",
+    "known type",
+    "unknown",
+    "nothing shows the type of this value: annotate what it was taken from, e.g. `let r : Result[Int, String] = Ok(1)`",
+  )
+}
+
+///|
+/// Whether an error says why the value at `sp`, which is no element, has no known type.
+fn tc_unknown_explained(tc : TypeChecker, sp : Span) -> Bool {
+  tc.diagnostics.length() > tc.decl_diags || tc_hole_explained(tc, sp)
+}
+
+///|
+/// Whether a call of `decl` picks an `impl` by the type argument for `tp`.
+fn tc_tp_has_impl_bound(tc : TypeChecker, decl : FnDecl, tp : String) -> Bool {
+  for tb in decl.type_bounds {
+    if tb.param == tp {
+      for tr in tb.traits {
+        let name = canon_trait_name(tc, tr)
+        if name != "@builtin:Eq" && name != "@builtin:Send" { return true }
+      }
+    }
+  }
+  false
+}
+
+///|
 /// Whether an unknown element type at `sp` needs no report of its own: there is one, or
-/// another kind of error came before, which may be why the type is unknown.
+/// another error may be why the type is unknown: one of another kind, a type that a
+/// signature or a constant leaves out, or one in an imported package.
 fn tc_hole_explained(tc : TypeChecker, sp : Span) -> Bool {
-  for d in tc.diagnostics { if d.code != "E_MISSING_TYPE" { return true } }
-  tc_has_diag_at_span_since(tc, 0, sp)
+  for d in tc.diagnostics { if d.code != "E_MISSING_TYPE" || d.expected.starts_with("explicit ") { return true } }
+  tc.import_errs || tc_has_diag_at_span_since(tc, 0, sp)
 }
 
 ///|
@@ -9010,7 +9056,8 @@ fn check_fn_call(
           let mut utk = 0
           while utk < finfo.decl.type_params.length() {
             let utp = finfo.decl.type_params[utk]
-            if ty_mentions_tparam(finfo.param_tys[i], utp) && !str_arr_contains(arg_unres_tparams, utp) {
+            if ty_mentions_tparam(finfo.param_tys[i], utp) && !str_arr_contains(arg_unres_tparams, utp) &&
+              !(eff_aty is TError && tc_tp_has_impl_bound(tc, finfo.decl, utp) && !tc_unknown_explained(tc, sp)) {
               arg_unres_tparams.push(utp)
             }
             utk = utk + 1
@@ -9962,8 +10009,17 @@ fn check_binary_combine(
 ) -> Ty {
   let op = frame.op
   let sp = frame.span
-  if lty is TError && rty is TError {
+  // The operands of `&&`, `||` and shifts have types of their own, those of any other operator share one.
+  let lty = if !(lty is TError) || op == "&&" || op == "||" || op == "<<" || op == ">>" {
+    lty
+  } else if rty is TError {
     tc_need_elem_ty(tc, if tc_hole_is_elem(tc, frame.lhs) { frame.lhs } else { frame.rhs }, "apply `" + op + "` to this value")
+    lty
+  } else if rty is TNever || tc_unknown_explained(tc, expr_span(frame.lhs)) {
+    lty
+  } else {
+    tc_refine_fn_values(tc, env, frame.lhs, rty, "left operand of `" + op + "` type mismatch")
+    rty
   }
   match env.region_st {
     Some(st) if op == "==" || op == "!=" => region_eq_call(tc, env, st, EBinary(op, frame.lhs, frame.rhs, sp), [frame.lhs, frame.rhs])

@@ -903,7 +903,7 @@ fn check_call_expr(
                   "bind the value to a local variable first: `let tmp = <expr>; array_data_ptr(tmp)`",
                 )
               }
-            TError => ()
+            TError => tc_need_elem_ty(tc, args[0], "take a pointer into this value")
             _ =>
               tc_err(
                 tc,
@@ -945,7 +945,7 @@ fn check_call_expr(
                   "bind the value to a local variable first: `let tmp = <expr>; fixed_array_data_ptr(tmp)`",
                 )
               }
-            TError => ()
+            TError => tc_need_elem_ty(tc, args[0], "take a pointer into this value")
             _ =>
               tc_err(
                 tc,
@@ -2661,6 +2661,7 @@ fn check_call_expr(
           rty
         }
         TError => {
+          tc_need_elem_ty(tc, callee, "call this value")
           if tc.record_types {
             qt_record_call(tc, env, sp, "ECall", "", "unresolved", [], [], TError)
           }
@@ -3660,6 +3661,11 @@ fn check_struct_lit_expr(
         Some(_) => ()
       }
       let res_ty = TStruct(resolved_name, targs)
+      match (spread_opt, base_ty_opt) {
+        (Some(base_e), Some(TError)) =>
+          tc_refine_fn_values(tc, env, base_e, res_ty, "in the base of a `" + resolved_name + "`")
+        _ => ()
+      }
       if targs.length() > 0 {
         tc_check_map_keys_in_ty_rec(tc, env.fn_key, res_ty, sp, true, Map([]), Map([]))
       }
@@ -4790,7 +4796,11 @@ fn check_as_expr(
 ) -> Ty {
   let rty = resolve_type_expr(tc, target, env.type_params)
   match rty {
-    TDynTrait(_) => check_expr(tc, env, inner, Some(rty))
+    TDynTrait(_) => {
+      let ity = check_expr(tc, env, inner, Some(rty))
+      if ity is TError { tc_need_elem_ty(tc, inner, "convert this value") }
+      ity
+    }
     _ => {
       let ity = check_expr(tc, env, inner, if rty is TStrong(_) || rty is TWeak(_) { Some(rty) } else { None })
       if rty is TPtr && (ity is TInt || ity is TInt64 || ity is TUInt || ity is TUInt64) {
@@ -4805,6 +4815,7 @@ fn check_as_expr(
         _ => false
       }
       if rty_err || ity_err {
+        if !rty_err { tc_need_elem_ty(tc, inner, "convert this value") }
         rty
       } else {
         let rty_never = match rty {
@@ -4896,7 +4907,10 @@ fn check_try_expr(
   }
   let ity = check_expr(tc, env, inner, inner_exp)
   match ity {
-    TError => TError
+    TError => {
+      tc_need_elem_ty(tc, inner, "use `?` on this value")
+      TError
+    }
     TResult(ok_ty, err_ty) =>
       match env.ret_ty {
         TResult(_, fn_err_ty) => {
@@ -5951,6 +5965,8 @@ fn check_package_with_imports_mapped_plan_qt(
     late_again: false,
     late_pass: false,
     late_decls: 0,
+    decl_diags: 0,
+    import_errs: false,
     closure_lets: [],
     no_else_lets: Map([]),
     closure_param_refine: Map([]),
