@@ -816,11 +816,15 @@ bench "bench name" {
 - A struct field may be written `pub name : Type` (MoonBit compatibility); the fields of a `pub struct` are always visible to importers.
 - **Built-in method parameters**. A direct call to a built-in method must supply exactly the declared number of arguments, excluding the receiver.
   A missing or extra argument reports `E_ARITY_MISMATCH` at the call, and the checker still visits the argument expressions.
+  An argument of another type than its parameter reports `E_TYPE_MISMATCH` at the argument: an index and a bound are an `Int`, and a map's `get`, `contains` and `remove` take its key type.
   For example, `xs.length()`, `xs.push(value)` and `m.set(key, value)` take zero, one and two arguments respectively.
   The selected signature also supplies `param_tys` to `query types`, even if an argument is missing.
   `String` and `StrView` accept `trim()` or `trim(chars)` (also `chars=`), the integer formatting methods accept `to_string()` or `to_string(radix=base)`, and a mutex accepts `unlock()` or `unlock(value)`.
   `FixedArray.blit_to` requires `dst` and `len` and accepts optional `src_offset` and `dst_offset`, with all four slots in the declared signature.
   A method resolved through a trait or user declaration follows that declaration's parameter rules.
+- **Built-in functions and constructors** follow the same two rules: `fs_read(world, path)` takes one `String` after the `World`, `Double::from_bits(n)` one `Int64`, `FixedArray::make(len, init)` two arguments.
+  `panic` and `abort` take one `String` or nothing.
+  `Some`, `Ok` and `Err` hold one value (`Some((a, b))` for two) and `None` holds none; another number is `E_TYPE_MISMATCH`, as for a variant of any other `enum`.
 - **Trait method parameters**: labeled (`w~`) and optional (`opt?`, an `Option[T]` inside the impl) parameters of a trait method are declared once, in the `trait`, the single source of truth for every call.
   Every call path (`x.m(...)` on a concrete or built-in type, on `T : Trait` and on `dyn Trait`, and the static `T::m(...)` / `Type::m(...)`) resolves its arguments against the trait's declaration as a function call does: named and punned arguments, `opt=v` / `opt?=o`, an omitted `opt?` passed as `None` of its type, and `E_TYPE_MISMATCH` for unknown, duplicate, missing or extra arguments.
   A call that writes every parameter positionally still passes them in declaration order, labels included.
@@ -1459,6 +1463,8 @@ bench "bench name" {
       `pionc fmt|query|doc|emit-sig|extract-lean` resolve nothing.
       No table or embedded content outlives the package compilation or the server request that resolved it.
 - Operators: `+`, `-`, `*`, `/`, `%`, `==`, `!=`, `<`, `<=`, `>`, `>=`, `&&`, `||`, `!`, `&`, `|`, `^`, `<<`, `>>`, unary `-`, range `..` / `..<` / `..=`, pipe `|>`, pattern test `is`, compound assign `+=`/`-=`/`*=`/`/=`/`%=`/`&=`/`|=`/`^=`/`<<=`/`>>=`, postfix `?`.
+- `x as T` converts between the numeric types, `Bool` and `Char`, between `Ptr` and `Int`, `Int64`, `UInt` or `UInt64` (to a `Ptr` only in `unsafe`), and from a value to a `dyn Trait` it implements.
+  With any other `T` it names the type of `x`, as the annotation of a `let` does (`[] as Array[Int]`, `Weak::empty() as Weak[T]`): a value of another type is `E_TYPE_MISMATCH`.
 - Equality & built-in `Eq` bound: `==` / `!=` compare by value and are defined on `Int`, `Int64`, `UInt`, `UInt64`, `Double`, `Float`, `Bool`, `Byte`, `Int8`, `Char`, `String` (content), `StrView` (content), `Bytes` (length + byte content;
   capacity is ignored), `BytesView` (length + content of the viewed range, regardless of owner or offset;
   neither is ordered or a `Map` key), `Ptr` (address), `Unit`, `Option[T]` (all layouts: pointer-niche, unboxed unit-enum niche, and boxed), `Result[T, E]`, tuples `(T1, ..., Tn)`, `ImmArray[T]`, `Array[T]`, `FixedArray[T]` (element-wise whenever element/component types are value-comparable), `#derive(Eq)` structs/enums, payload-less `enum`s (every variant has no fields;
@@ -1486,6 +1492,9 @@ bench "bench name" {
 - Ordering & generic operator instantiation constraints:
   - Unary `-` requires a numeric type (`Int`, `Int64`, `UInt`, `UInt64`, `Double`, `Float`, `Byte`, `Int8`);
     non-numeric operands (including `String`, `Bool`, structs, enums, containers, `Unit`) are rejected with `E_TYPE_MISMATCH`.
+  - `<<` and `>>` require an integer type (`Int`, `Int64`, `UInt`, `UInt64`, `Byte`, `Int8`) on the left, and as the count an `Int` or a value of the type on the left.
+    Other operands are rejected with `E_TYPE_MISMATCH`.
+  - The index in `x[i]` is an `Int`, and in `m[k]` a key of the map `m`; another type is rejected with `E_TYPE_MISMATCH`.
   - Ordering operators `<`, `<=`, `>`, `>=` are defined only on numeric types, `Bool`, `Char`, `String`, `StrView`, and unboxed payload-less `enum`s (compared by variant tag, including across packages);
     structs, tuples, payload-carrying enums, `Option`, `Result`, `Array`, `Map`, and other reference types are rejected with `E_TYPE_MISMATCH` (no implicit pointer-order comparison).
   - Generic type parameters `T` used with operators record per-function instantiation constraints (`num` for unary `-` and binary `-`/`*`/`/`/`%` and `-=`/`*=`/`/=`: numeric types;
@@ -2932,6 +2941,8 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
   - `E_TYPE_MISMATCH` (arity, `"maybe"`) — too many arguments: deletes the extra ones; too few: appends a type-default placeholder for each missing parameter (`0`, `""`, `false`, ...).
   - `E_TYPE_MISMATCH` (unknown field, `"maybe"`) — replaces a misspelt field with the closest declared field when it is unique and within Levenshtein distance 2.
   - `E_TYPE_MISMATCH` / `E_UNKNOWN_VARIANT` (a name the library renamed, `"machine"`) — writes the new name (§3.2 **Renamed names**).
+  - `E_TYPE_MISMATCH` (`panic(e)` or `abort(e)` with a name or a field that is no `String`, `"machine"`) — appends `.to_string()` where that is a method without parameters that returns a `String`, else removes the argument.
+    Such a call used to compile and to stop like `panic()`.
   - `E_NON_EXHAUSTIVE` (`"maybe"`) — inserts the missing `match` arms (`panic`-bodied) before the first arm.
   - `E_PRIVATE_SYMBOL` (`"maybe"`) — inserts `pub ` at the target declaration.
   - `E_TRAIT_NOT_IMPLEMENTED` (`"maybe"`) — appends an `impl Trait for Type { ... }` skeleton (every trait method with its signature, `panic("todo")` bodies) after the type's declaration (generic bounds and `dyn Trait` conversions).
@@ -3394,7 +3405,7 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
   `std/cmdtest` (§7) reads these variables.
 - JSON error contract: under `--json`, stdout is always a single valid JSON document with non-zero exit code on failure — infrastructure, argument, manifest, `--package`, build/QBE/C-stub/link, and runner errors emit `{"ok":false,"error":"..."}` (or compiler diagnostic JSON `{"ok":false,"diagnostics":[...]}`), never empty stdout and never partial test output followed by an error document.
   A `--write-reach` snapshot that was not written is reported in `reach_snapshot` (above) of the full test report, not as an error document.
-- Built-in constructors `StringBuilder::new()`, `Map::new()`, `Array::new()` require 0 arguments;
+- Built-in constructors `StringBuilder()`, `StringBuilder::new()`, `Map::new()`, `Array::new()` require 0 arguments;
   `Bytes::new([len])` and `Channel::new([cap])` take 0 or 1 positional `Int` argument;
   `Mutex::new(v)` and `Strong::new(v)` take 1 positional argument, `Weak::empty()` none;
   `AtomicInt::new(v)`, `StringBuilder::with_capacity(cap)`, `Map::with_capacity(cap)`, and `Array::with_capacity(cap)` take 1 positional `Int` argument.

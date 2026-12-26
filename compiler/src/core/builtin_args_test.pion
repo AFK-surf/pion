@@ -1,0 +1,265 @@
+///|
+// Every built-in operation checks what it is given: how many arguments, and the type of each. The
+// names come from the type checker itself (`rb_names`) and the parameters from what it publishes of
+// a call (`query types`), so a built-in that is added later is covered here without a new line.
+
+///|
+/// A built-in as a program writes it: `head` before the parentheses (`x.slice`, `fs_read`), the
+/// type of `x`, and the type the result is used at.
+struct BaOp {
+  head : String
+  recv : String
+  ret : String
+  mut params : Array[String]
+}
+
+///|
+/// `String x.slice(Int, Int)`: the type of `x`, and the call with arguments of the types `tys`.
+fn BaOp::text(self : BaOp, tys : Array[String]) -> String {
+  (if self.recv == "" { "" } else { self.recv + " " }) + self.head + "(" + tys.join(", ") + ")"
+}
+
+///|
+/// The parameters and the body of a function that calls it with arguments of the types `tys`.
+fn BaOp::call(self : BaOp, tys : Array[String]) -> (String, String) {
+  let ps : Array[String] = []
+  let args : Array[String] = []
+  if self.recv != "" { ps.push("x : " + self.recv) }
+  for i, t in tys {
+    args.push("a\{i}")
+    ps.push("a\{i} : " + t)
+  }
+  (ps.join(", "), "let r" + (if self.ret == "" { "" } else { " : " + self.ret }) + " = " + self.head + "(" + args.join(", ") + "); ignore(r)")
+}
+
+///|
+/// Built-ins of which a call without arguments does not publish every parameter: the type depends
+/// on the call, or the argument can be left out.
+let BA_BY_HAND : Map[String, Array[String]] = Map([
+  ("assert()", ["Bool", "String"]),
+  ("panic()", ["String"]),
+  ("abort()", ["String"]),
+  ("ignore()", ["Zz"]),
+  ("black_box()", ["Zz"]),
+  ("physical_equal()", ["Zz", "Zz"]),
+  ("array_data_ptr()", ["Array[Int]"]),
+  ("fixed_array_data_ptr()", ["FixedArray[Int]"]),
+  ("ptr_read_f32()", ["Ptr", "Int64"]),
+  ("ptr_read_f64()", ["Ptr", "Int64"]),
+  ("ptr_read_float()", ["Ptr", "Int64"]),
+  ("ptr_write_f32()", ["Ptr", "Int64", "Double"]),
+  ("ptr_write_f64()", ["Ptr", "Int64", "Double"]),
+  ("ptr_write_float()", ["Ptr", "Int64", "Float"]),
+  ("Some()", ["Int"]),
+  ("Option::Some()", ["Int"]),
+  ("Ok()", ["Int"]),
+  ("Result::Ok()", ["Int"]),
+  ("Err()", ["String"]),
+  ("Result::Err()", ["String"]),
+  ("Bytes::new()", ["Int"]),
+  ("Channel::new()", ["Int"]),
+  ("String x.trim()", ["String"]),
+  ("StrView x.trim()", ["String"]),
+  ("Mutex[Int] x.unlock()", ["Int"]),
+])
+
+///|
+/// Built-ins with an argument that is no value (the name of a C function), or that a function
+/// cannot call (`let X : String = include_str("x")`).
+let BA_NOT_HERE : Array[String] = ["c_fn_ptr", "x.send_via", "x.recv_via", "build_define", "include_bytes", "include_str", "pkg_version"]
+
+///|
+/// The operations of `heads` that exist: a call without arguments has no report that contains
+/// `unknown`.
+fn ba_add(ops : Array[BaOp], recv : String, ret : String, heads : Array[String], unknown : String) -> Unit {
+  let calls : Array[String] = []
+  for h in heads { calls.push(h + "()") }
+  for i in rb_known(if recv == "" { "" } else { "x : " + recv }, calls, unknown) {
+    if !BA_NOT_HERE.contains(heads[i]) { ops.push(BaOp::{ head: heads[i], recv, ret, params: [] }) }
+  }
+}
+
+///|
+/// Every built-in operation with the types of its parameters.
+fn ba_ops() -> Array[BaOp] {
+  let names = rb_names()
+  let ops : Array[BaOp] = []
+  let with = fn(q : String) -> Array[String] {
+    let out : Array[String] = []
+    for n in names { out.push(q + n) }
+    out
+  }
+  for t in ["Int", "Int64", "UInt", "UInt64", "Byte", "Int8", "Double", "Float", "Bool", "Char", "String", "StrView", "Bytes", "BytesView", "ImmBytes", "ImmBytesView", "StringBuilder", "Array[String]", "FixedArray[Int]", "ImmArray[Int]", "Map[String, Int]", "Option[Int]", "Result[Int, String]", "Channel[Int]", "Mutex[Int]", "AtomicInt", "Strong[Int]", "Weak[Int]"] {
+    ba_add(ops, t, "", with("x."), "unknown method")
+  }
+  ba_add(ops, "", "", with(""), "cannot call undefined function")
+  ba_add(ops, "", "", ["StringBuilder"], "cannot call undefined function")
+  ba_add(ops, "", "Map[String, Int]", ["Map"], "cannot call undefined function")
+  ba_add(ops, "", "Option[Int]", ["Some", "Option::Some", "Option::None"], "has no variant")
+  ba_add(ops, "", "Result[Int, String]", ["Ok", "Err", "Result::Ok", "Result::Err"], "has no variant")
+  for q in [("Array", "Array[Int]"), ("FixedArray", "FixedArray[Int]"), ("ImmArray", "ImmArray[Int]"), ("Map", "Map[String, Int]"), ("Channel", "Channel[Int]"), ("Mutex", "Mutex[Int]"), ("Strong", "Strong[Int]"), ("Weak", "Weak[Int]"), ("Bytes", ""), ("ImmBytes", ""), ("BytesView", ""), ("StringBuilder", ""), ("AtomicInt", ""), ("Ptr", ""), ("Double", ""), ("Float", "")] {
+    ba_add(ops, "", q.1, with(q.0 + "::"), "unknown static function")
+  }
+  let sb = StringBuilder::new()
+  let line_of : Array[Int] = []
+  for i, op in ops {
+    let (ps, body) = op.call([])
+    sb.write_string("unsafe fn f\{i}(" + ps + ") -> Unit { unsafe { " + body + " } }\n")
+    while line_of.length() < sb.length() { line_of.push(i) }
+  }
+  let src = sb.to_string()
+  let (_, col, _) = qt_test_run(src)
+  for cl in col.calls {
+    let op = ops[line_of[cl.start_byte]]
+    if slice_str(src, cl.start_byte, cl.end_byte) != op.head + "()" { continue }
+    for t in cl.rec.param_tys { op.params.push(ty_to_string(t)) }
+  }
+  for op in ops { if BA_BY_HAND.get(op.text([])) is Some(ps) { op.params = ps } }
+  for op in ops { assert(!op.text(op.params).contains("<"), "no type published: " + op.text(op.params)) }
+  assert(ops.length() > 500, "too few operations: \{ops.length()}")
+  ops
+}
+
+///|
+/// Of `fns`, each the parameters and the body of a function, the first report in each that has one.
+fn ba_refused(fns : Array[(String, String)]) -> Map[Int, String] {
+  let sb = StringBuilder::new()
+  sb.write_string("struct Zz { mut n : Int }\n")
+  for i, f in fns { sb.write_string("unsafe fn f\{i}(" + f.0 + ") -> Unit { unsafe { " + f.1 + " } }\n") }
+  let (_, json, ds) = check_one(sb.to_string())
+  let out : Map[Int, String] = Map::new()
+  for d in ds {
+    assert(d.code != "E_PARSE", json)
+    if !out.contains(d.line - 2) { out.set(d.line - 2, d.code + " " + d.message) }
+  }
+  out
+}
+
+///|
+/// The functions of `fns` are refused where `want` says so, and only there.
+fn ba_expect(fns : Array[(String, String)], what : Array[String], want : Array[Bool]) -> Unit {
+  let bad = ba_refused(fns)
+  let out : Array[String] = []
+  for i, w in what {
+    if bad.contains(i) != want[i] { out.push(w + ": " + bad.get(i).unwrap_or("compiles")) }
+  }
+  assert(out.length() == 0, "\{out.length()} of \{fns.length()} calls:\n" + out.join("\n"))
+}
+
+///|
+/// What an argument is replaced by.
+let BA_OTHERS : Array[String] = ["Zz", "Int", "Int64", "Double", "Bool", "String", "Bytes", "Array[Int]", "Option[Int]", "() -> Int", "World"]
+
+///|
+/// The calls with another type or another number of arguments that are right.
+fn ba_also_fits(op : BaOp, tys : Array[String]) -> Bool {
+  // These read bytes from any of the six byte containers.
+  if ["simd_mismatch_bytes", "simd_cmp_bytes", "simd_count_chars_bytes", "simd_find_range_bytes"].contains(op.head) {
+    return tys.join(" ").replace("String", "Bytes") == op.params.join(" ")
+  }
+  if op.head == "ignore" || op.head == "black_box" { return tys.length() == 1 }
+  if tys.length() + 1 != op.params.length() { return false }
+  [
+    "assert(Bool)", "panic()", "abort()", "Bytes::new()", "Channel::new()", "String x.trim()", "StrView x.trim()", "Mutex[Int] x.unlock()",
+    "FixedArray[Int] x.blit_to(FixedArray[Int], Int, Int)",
+  ].contains(op.text(tys))
+}
+
+///|
+test "built-in operations: number and types of the arguments" {
+  let fns : Array[(String, String)] = []
+  let what : Array[String] = []
+  let want : Array[Bool] = []
+  let add = fn(op : BaOp, tys : Array[String]) -> Unit {
+    fns.push(op.call(tys))
+    what.push(op.text(tys))
+    want.push(tys != op.params && !ba_also_fits(op, tys))
+  }
+  for op in ba_ops() {
+    add(op, op.params)
+    for t in BA_OTHERS {
+      for k in 0..<op.params.length() {
+        let tys = op.params.copy()
+        tys[k] = t
+        if tys != op.params { add(op, tys) }
+      }
+      let more = op.params.copy()
+      more.push(t)
+      add(op, more)
+    }
+    let less = op.params.copy()
+    if less.pop() is Some(_) { add(op, less) }
+  }
+  ba_expect(fns, what, want)
+}
+
+///|
+/// The operand types of the operators.
+let BA_OPERANDS : Array[String] = ["Int", "Int64", "UInt", "UInt64", "Byte", "Int8", "Double", "Float", "Bool", "Char", "Ptr", "String", "StrView", "Bytes", "Array[Int]", "Map[String, Int]", "Option[Int]", "Zz", "() -> Int", "World"]
+
+///|
+test "built-in operations: operands of `[]`, `<<`, `>>`, `-`, `!` and `as`" {
+  let fns : Array[(String, String)] = []
+  let what : Array[String] = []
+  let want : Array[Bool] = []
+  let add = fn(text : String, x : String, y : String, ok : Bool) -> Unit {
+    fns.push(("x : " + x + ", y : " + y, "let r = " + text + "; ignore(r)"))
+    what.push(text + " with x : " + x + ", y : " + y)
+    want.push(!ok)
+  }
+  let ints = ["Int", "Int64", "UInt", "UInt64", "Byte", "Int8"]
+  let nums = ["Int", "Int64", "UInt", "UInt64", "Byte", "Int8", "Double", "Float"]
+  let casts = ["Int", "Int64", "UInt", "UInt64", "Byte", "Int8", "Double", "Float", "Bool", "Char"]
+  let words = ["Int", "Int64", "UInt", "UInt64"]
+  for y in BA_OPERANDS {
+    for x in ["Array[Int]", "FixedArray[Int]", "ImmArray[Int]", "String", "StrView", "Bytes", "BytesView", "ImmBytes", "ImmBytesView"] { add("x[y]", x, y, y == "Int") }
+    for x in ["Array[Int]", "FixedArray[Int]", "Bytes"] { add("{ x[y] = x[0]; 0 }", x, y, y == "Int") }
+    for x in ["Array[Int]", "FixedArray[Int]", "Bytes", "Map[String, Int]"] { add(if x == "Map[String, Int]" { "{ x[\"\"] = y; 0 }" } else { "{ x[0] = y; 0 }" }, x, y, y == (if x == "Bytes" { "Byte" } else { "Int" })) }
+    add("x[y]", "Map[String, Int]", y, y == "String")
+    add("{ x[y] = 1; 0 }", "Map[String, Int]", y, y == "String")
+    add("-y", "Int", y, nums.contains(y))
+    add("!y", "Int", y, y == "Bool")
+    for x in BA_OPERANDS {
+      for op in ["<<", ">>"] {
+        add("x " + op + " y", x, y, ints.contains(x) && (y == "Int" || y == x))
+        // An assignment takes a count of the type it assigns to.
+        add("{ let mut v = x; v " + op + "= y; v }", x, y, ints.contains(x) && y == x)
+      }
+      add("x as " + y, x, y, x == y || casts.contains(x) && casts.contains(y) || x == "Ptr" && words.contains(y) || y == "Ptr" && words.contains(x))
+    }
+  }
+  ba_expect(fns, what, want)
+}
+
+///|
+test "built-in operations: `panic(e)` becomes `panic(e.to_string())`, or `panic()` where `e` has no text" {
+  let decls = "struct A { mut n : Int }\nfn A::to_string(self : A) -> String { self.n.to_string() }\n" +
+    "struct B { mut n : Int }\nfn B::to_string(self : B, more : Int) -> String { (self.n + more).to_string() }\n" +
+    "struct C { mut a : A; mut b : B }\n"
+  for row in [
+    ("A", "panic(x)", "panic(x.to_string())", "write `x.to_string()`"),
+    ("C", "abort(x.a)", "abort(x.a.to_string())", "write `x.a.to_string()`"),
+    ("Int", "panic( x )", "panic( x.to_string() )", "write `x.to_string()`"),
+    ("StrView", "panic((x))", "panic((x.to_string()))", "write `x.to_string()`"),
+    ("B", "panic(x)", "panic()", "pass a `String` value"),
+    ("C", "abort(x.b)", "abort()", "pass a `String` value"),
+    ("Option[Int]", "panic(x)", "panic()", "pass a `String` value"),
+    // Only a name can go without a trace, and only its own parentheses are known.
+    ("Array[A]", "panic(x[0])", "", "write `<value>.to_string()`"),
+    ("Array[B]", "panic(x[0])", "", "pass a `String` value"),
+    ("B", "panic((x))", "", "pass a `String` value"),
+    // Elsewhere the text of a value may be the wrong one.
+    ("Int", "ignore(env_get(world, x))", "", "write `x.to_string()`"),
+  ] {
+    let (ty, call, want, fixit) = row
+    let src = decls + "fn f(world : World, x : " + ty + ") -> Unit { ignore(world); " + call + " }\n"
+    let (_, json, ds) = check_one(src)
+    assert(ds.length() == 1 && ds[0].code == "E_TYPE_MISMATCH" && ds[0].fixit == fixit, call + ": " + json)
+    if want == "" {
+      assert(ds[0].edits.length() == 0, json)
+    } else {
+      expect_edit_fixes(src, "E_TYPE_MISMATCH", want)
+      assert(ds[0].edits[0].applicability == "machine", json)
+    }
+  }
+}

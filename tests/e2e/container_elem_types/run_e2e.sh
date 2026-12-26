@@ -4,7 +4,7 @@
 # a method, field, index, `match`, generic call, block, `if`, closure, ... (SPEC.md §3.2).
 #   1. Each shape in cases / parts / late / handles.pion.in is built for each
 #      element type, grown and read back, on one thread and across two: native dev and
-#      `--release`, Wasm32, and ASan + LSan.
+#      `--release`, Wasm32, and ASan + LSan. So is `x as T` that names the type `x` has.
 #   2. Where nothing decides the type, or two uses disagree, the program is rejected, never built.
 #   3. A container whose elements nothing reads still builds.
 #   4. So does what only passes on the half of an `Option` / `Result` that nothing shows, or

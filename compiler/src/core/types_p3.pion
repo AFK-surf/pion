@@ -14,6 +14,19 @@ fn tc_unknown_variant_hint(ename : String, einfo : EnumInfo, vname : String) -> 
 }
 
 ///|
+fn tc_variant_arity_err(tc : TypeChecker, sp : Span, vname : String, want : Int, got : Int) -> Unit {
+  tc_err(
+    tc,
+    sp,
+    "E_TYPE_MISMATCH",
+    "variant `" + vname + "` expects " + want.to_string() + " argument(s), found " + got.to_string(),
+    want.to_string() + " args",
+    got.to_string() + " args",
+    "pass the exact number of fields for `" + vname + "`",
+  )
+}
+
+///|
 fn check_variant_ctor(
   tc : TypeChecker,
   env : Env,
@@ -28,6 +41,8 @@ fn check_variant_ctor(
   if sp.line > 0 {
     rm_set_flag(tc.resolved_method_calls, sp, RM_TAG_CTOR)
   }
+  // `Some`, `Ok` and `Err` hold one value, `None` none.
+  let held = if vname == "None" { 0 } else { 1 }
   if enum_name == "Option" || (enum_name == "" && (vname == "Some" || vname == "None")) {
     if vname != "Some" && vname != "None" {
       let mut ai = 0
@@ -46,6 +61,7 @@ fn check_variant_ctor(
       )
       return TError
     }
+    if args.length() != held { tc_variant_arity_err(tc, sp, vname, held, args.length()) }
     let exp_inner : Option[Ty] = match expected {
       Some(TOption(inner)) => Some(inner)
       _ => None
@@ -99,6 +115,7 @@ fn check_variant_ctor(
       )
       return TError
     }
+    if args.length() != held { tc_variant_arity_err(tc, sp, vname, held, args.length()) }
     let mut exp_ok : Option[Ty] = None
     let mut exp_err : Option[Ty] = None
     match expected {
@@ -202,20 +219,7 @@ fn check_variant_ctor(
         if v.name == vname {
           found = true
           if args.length() != v.field_tys.length() {
-            tc_err(
-              tc,
-              sp,
-              "E_TYPE_MISMATCH",
-              "variant `" +
-              vname +
-              "` expects " +
-              v.field_tys.length().to_string() +
-              " argument(s), found " +
-              args.length().to_string(),
-              v.field_tys.length().to_string() + " args",
-              args.length().to_string() + " args",
-              "pass the exact number of fields for `" + vname + "`",
-            )
+            tc_variant_arity_err(tc, sp, vname, v.field_tys.length(), args.length())
           }
           if !is_generic {
             let mut fi = 0
@@ -1625,49 +1629,9 @@ fn qt_record_builtin_call_sig(
         }
         None => ()
       }
-      let ptys_opt : Option[Array[Ty]] = if name == "io_print" ||
-        name == "io_println" ||
-        name == "io_eprintln" {
-        Some(w_ptys([TString]))
-      } else if name == "io_read_line" ||
-        name == "args_get" ||
-        name == "world_args" ||
-        name == "clock_now_ms" ||
-        name == "world_argc" {
-        Some(w_ptys([]))
-      } else if name == "fs_read" ||
-        name == "fs_read_if_exists" ||
-        name == "fs_lstat" ||
-        name == "fs_readlink" ||
-        name == "fs_read_bytes" ||
-        name == "fs_read_bytes_if_exists" ||
-        name == "fs_mtime_ms" ||
-        name == "fs_exists" ||
-        name == "fs_is_dir" ||
-        name == "fs_mkdir_p" ||
-        name == "fs_remove" ||
-        name == "fs_remove_if_exists" ||
-        name == "fs_size" ||
-        name == "fs_list_dir" ||
-        name == "env_get" {
-        Some(w_ptys([TString]))
-      } else if name == "fs_write" ||
-        name == "fs_append" ||
-        name == "fs_rename" ||
-        name == "fs_symlink" {
-        Some(w_ptys([TString, TString]))
-      } else if name == "fs_read_range_nofollow" {
-        Some(w_ptys([TString, TInt64, TInt, TInt64]))
-      } else if name == "fs_write_bytes" {
-        Some(w_ptys([TString, TBytes]))
-      } else if name == "fs_chmod" {
-        Some(w_ptys([TString, TInt]))
-      } else if name == "proc_exec" ||
-        name == "proc_exec_capture" ||
-        name == "proc_exec_capture_bytes" {
-        Some(w_ptys([TArray(TString)]))
-      } else if name == "world_argv" {
-        Some(w_ptys([TInt]))
+      let world_sig = world_builtin_sig(name)
+      let ptys_opt : Option[Array[Ty]] = if world_sig is Some((ps, _)) {
+        Some(w_ptys(ps))
       } else if name == "StringBuilder" || name == "ptr_null" {
         Some([])
       } else if name == "sha256_hex" || name == "str_data_ptr" || name == "fs_mmap_ro" {
@@ -2852,18 +2816,7 @@ fn check_mut_place(tc : TypeChecker, env : Env, e : Expr, check_index : Bool) ->
     EIndex(obj, idx, sp) => {
       let oty = check_mut_place(tc, env, obj, check_index)
       if check_index {
-        let ity = check_expr(tc, env, idx, Some(TInt))
-        if !ty_compat(TInt, ity) {
-          tc_err(
-            tc,
-            sp,
-            "E_TYPE_MISMATCH",
-            "array index must be `Int`",
-            "Int",
-            ty_to_string(ity),
-            "use an `Int` index",
-          )
-        }
+        tc_check_index(tc, env, oty, idx, sp)
       }
       if !mut_index_is_simple(idx) {
         tc_err(
@@ -4059,6 +4012,12 @@ fn tc_refine_fn_values_ex(
         }
         _ => ()
       }
+    // The value has the type of the operand.
+    EUnary("-", x, sp) | EBinary("<<", x, _, sp) | EBinary(">>", x, _, sp) => {
+      let (op, kind) = match e { EBinary(o, _, _, _) => ("operator `" + o + "`", "int"); _ => ("unary `-`", "num") }
+      if !op_ty_satisfies(tc, kind, exp) && !tc_unknown_explained(tc, sp) { tc_operand_err(tc, sp, op, kind, exp, "") }
+      return tc_refine_fn_values_ex(tc, env, x, exp, label, exact)
+    }
     // A nullary variant holds no container, and an `as` names its type.
     EPath(_, _, _) | EAs(_, _, _) | EClosure(_, _, _, _) => return true
     EIdent(_, sp) =>
@@ -10122,91 +10081,27 @@ fn check_binary_combine(
       )
     }
     TBool
-  } else if op == "<<" || op == ">>" {
-    if !ty_compat(TInt, rty) && !ty_compat(lty, rty) {
-      tc_err(
-        tc,
-        sp,
-        "E_TYPE_MISMATCH",
-        "shift operator `" + op + "` count must be `Int`",
-        "Int",
-        ty_to_string(rty),
-        "use an `Int` shift count for `" + op + "`",
-      )
-    }
-    op_tparams_record(tc, env, "int", lty)
-    lty
   } else {
-    let op_ok = if op == "+" {
-      op_tparams_record(tc, env, "add", lty)
-      op_tparams_record(tc, env, "add", rty)
-      match lty {
-        TInt
-        | TInt64
-        | TUInt
-        | TUInt64
-        | TDouble
-        | TFloat
-        | TByte
-        | TInt8
-        | TString
-        | TParam(_)
-        | TError
-        | TNever => true
-        _ => false
-      }
-    } else if op == "-" || op == "*" || op == "/" || op == "%" {
-      op_tparams_record(tc, env, "num", lty)
-      op_tparams_record(tc, env, "num", rty)
-      match lty {
-        TInt
-        | TInt64
-        | TUInt
-        | TUInt64
-        | TDouble
-        | TFloat
-        | TByte
-        | TInt8
-        | TParam(_)
-        | TError
-        | TNever => true
-        _ => false
-      }
-    } else if op == "&" || op == "|" || op == "^" {
-      op_tparams_record(tc, env, "int", lty)
-      op_tparams_record(tc, env, "int", rty)
-      match lty {
-        TInt
-        | TInt64
-        | TUInt
-        | TUInt64
-        | TByte
-        | TInt8
-        | TParam(_)
-        | TError
-        | TNever => true
-        _ => false
-      }
-    } else {
-      true
-    }
-    if !op_ok {
-      tc_err(
-        tc,
-        sp,
-        "E_TYPE_MISMATCH",
-        "operator `" + op + "` is not supported on `" + ty_to_string(lty) + "`",
-        if op == "+" {
-          "numeric type or String"
-        } else if op == "&" || op == "|" || op == "^" {
-          "integer type"
-        } else {
-          "numeric type"
-        },
-        ty_to_string(lty),
-        tc_no_else_hint(tc, env, frame.lhs, "use a supported operand type for `" + op + "`"),
-      )
+    let shift = op == "<<" || op == ">>"
+    let kind = if op == "+" { "add" } else if op == "-" || op == "*" || op == "/" || op == "%" { "num" } else { "int" }
+    op_tparams_record(tc, env, kind, lty)
+    if !shift { op_tparams_record(tc, env, kind, rty) }
+    if !op_ty_satisfies(tc, kind, lty) {
+      tc_operand_err(tc, sp, "operator `" + op + "`", kind, lty, tc_no_else_hint(tc, env, frame.lhs, ""))
       return TError
+    }
+    if shift {
+      if !ty_compat(TInt, rty) && !(ty_compat(lty, rty) && op_ty_satisfies(tc, kind, rty)) {
+        tc_err(
+          tc,
+          sp,
+          "E_TYPE_MISMATCH",
+          "shift operator `" + op + "` count must be `Int`",
+          "Int",
+          ty_to_string(rty),
+          "use an `Int` shift count for `" + op + "`",
+        )
+      }
     } else if !ty_compat(lty, rty) {
       tc_err(
         tc,
@@ -10220,6 +10115,14 @@ fn check_binary_combine(
     }
     lty
   }
+}
+
+///|
+/// Reports `op` (`operator `<<``) used on a value of type `ty`, which is not of `kind` (`op_ty_satisfies`).
+fn tc_operand_err(tc : TypeChecker, sp : Span, op : String, kind : String, ty : Ty, hint : String) -> Unit {
+  let want = if kind == "int" { "integer type" } else if kind == "num" { "numeric type" } else { "numeric type or String" }
+  let found = ty_to_string(ty)
+  tc_err(tc, sp, "E_TYPE_MISMATCH", op + " is not supported on `" + found + "`", want, found, if hint == "" { "use a supported operand type for " + op } else { hint })
 }
 
 ///|

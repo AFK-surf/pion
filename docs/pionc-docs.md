@@ -9,10 +9,9 @@ from the repository, into `compiler/src/cli/docs_index.pion`:
     first paragraph; every diagnostic code emitted by the compiler must be documented
     (there or here) and every documented code must still be emitted;
   - cli: the usage line of each command is read from `drv_usage_text()`;
-  - world: the `World`-gated builtin list is read from `is_world_builtin`; the
-    `world-builtins` entry gives every builtin's signature and one line, checked
-    against that list and the return types of `check_world_builtin_call`, and
-    becomes one entry per builtin;
+  - world: the `world-builtins` entry gives the signature and one line of every
+    `World`-gated builtin, checked against the table the compiler checks calls with
+    (`world_builtin_sig`), and becomes one entry per builtin;
   - std: one entry per `std/<pkg>` (the first sentence of its SPEC.md §7 item and
     every `pub` name); `pionc docs <pkg>::<name>` adds the full signatures at run
     time from the toolchain's `std` directory. The topic has no curated entries.
