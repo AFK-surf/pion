@@ -12,7 +12,8 @@
 #    generics (before / after the argument fixing the type param), bound to a
 #    concretely typed local, through nested generics, as static method values,
 #    `Float` / `UInt` / `Double` thunk ABIs, user fns named like thunk suffixes;
-#    `if` / `else if` / `&&` / `guard` `is Some(x)` over an outer `x : Int`.
+#    `if` / `else if` / `&&` / `guard` `is Some(x)` over an outer `x : Int`,
+#    whose `else` reads the outer `x`.
 # 3. The same across packages: `d::second_of`, `d::Tool::pick`, a dep's
 #    private generic and plain fn values inside its generic instantiated here.
 # 4. Rejected: generic fn values violating a trait bound (also of one type
