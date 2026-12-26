@@ -787,3 +787,97 @@ test "weak: a clean declaration holding an unclean argument is walked in full" {
     for d in ds { assert_true(d.code == "E_NOT_SEND" && d.line == 6, js) }
   }
 }
+
+///|
+fn wk_has_true_if(blk : LBlock) -> Bool {
+  for s in blk.stmts {
+    match s {
+      LSIf(LLit("bool", "true", _), _, _, _, _) => return true
+      LSIf(_, tb, eb, _, _) => if wk_has_true_if(tb) || wk_has_true_if(eb) { return true }
+      _ => ()
+    }
+  }
+  false
+}
+
+///|
+fn wk_has_null_assign(blk : LBlock, name : String) -> Bool {
+  for s in blk.stmts {
+    match s {
+      LSAssign(n, LLit("null", "0", _)) => if n == name { return true }
+      LSIf(_, tb, eb, _, _) => if wk_has_null_assign(tb, name) || wk_has_null_assign(eb, name) { return true }
+      _ => ()
+    }
+  }
+  false
+}
+
+///|
+fn wk_find_assign_call_out(blk : LBlock) -> String {
+  for s in blk.stmts {
+    match s {
+      LSCall(_, _, _, _, outs, true, _) => if outs.length() > 0 { return outs[0] }
+      LSIf(_, tb, eb, _, _) => {
+        let a = wk_find_assign_call_out(tb)
+        if a.length() > 0 { return a }
+        let b = wk_find_assign_call_out(eb)
+        if b.length() > 0 { return b }
+      }
+      _ => ()
+    }
+  }
+  ""
+}
+
+///|
+test "weak: mut_outs write-back temps release and plain mut avoids scoped wrap" {
+  let src = "struct Item { id : Int }\n"
+    + "struct Holder { mut s : Option[Strong[Item]], mut t : Option[Strong[Item]] }\n"
+    + "fn mk_holder(id : Int) -> (Holder, Weak[Item]) { let s = Strong::new(Item::{ id: id }); (Holder::{ s: Some(s), t: None }, s.downgrade()) }\n"
+    + "fn fill(mut slot : Option[Strong[Item]]) -> Int { ignore(slot); 1 }\n"
+    + "fn take_two(a : Int, b : Bool) -> Bool { ignore(a); b }\n"
+    + "pub fn plain_block() -> Int {\n"
+    + "  let (p0, _) = mk_holder(1)\n"
+    + "  let mut plain : Option[Strong[Item]] = p0.s\n"
+    + "  let _ = { let _ = fill(mut plain); 1 }\n"
+    + "  1\n"
+    + "}\n"
+    + "pub fn assign_field() -> Int {\n"
+    + "  let (p0, _) = mk_holder(2)\n"
+    + "  let mut p = p0\n"
+    + "  let mut r = 0\n"
+    + "  r = fill(mut p.s)\n"
+    + "  r\n"
+    + "}\n"
+    + "pub fn tail_field() -> Bool {\n"
+    + "  let (p0, w) = mk_holder(3)\n"
+    + "  let mut p = p0\n"
+    + "  take_two({ fill(mut p.s) }, { p.s = None; !w.is_alive() })\n"
+    + "}\n"
+  let cr = check_source_files_with_imports("mut_outs", ["mut_outs.pion"], [src], [], true)
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let lg = pir_lg_new(cr.tc, true)
+  match cr.tc.fns.get("plain_block") {
+    Some(plain_fi) => {
+      let plain_body = lg_lower_fn(lg, cr.tc, "fn:mut_outs::plain_block", "plain_block", plain_fi).body
+      assert_true(!wk_has_true_if(plain_body), "plain outer mut must not wrap LSIf(true, ...)")
+    }
+    None => assert_true(false, "missing plain_block")
+  }
+  match cr.tc.fns.get("assign_field") {
+    Some(assign_fi) => {
+      let assign_body = lg_lower_fn(lg, cr.tc, "fn:mut_outs::assign_field", "assign_field", assign_fi).body
+      let out_tmp = wk_find_assign_call_out(assign_body)
+      assert_true(out_tmp.length() > 0, "expected is_assign=true LSCall with mut_outs temp")
+      assert_true(wk_has_null_assign(assign_body, out_tmp), "expected LSAssign(" + out_tmp + ", null)")
+    }
+    None => assert_true(false, "missing assign_field")
+  }
+  match cr.tc.fns.get("tail_field") {
+    Some(tail_fi) => {
+      let tail_body = lg_lower_fn(lg, cr.tc, "fn:mut_outs::tail_field", "tail_field", tail_fi).body
+      assert_true(wk_has_true_if(tail_body), "block tail field mut_outs must wrap LSIf(true, ...)")
+    }
+    None => assert_true(false, "missing tail_field")
+  }
+}
