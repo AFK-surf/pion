@@ -12,7 +12,7 @@ set -eu
 ROOT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 OUT_DIR="$ROOT_DIR/out"
 DIST_DIR="${1:-$ROOT_DIR/dist}"
-VERSION="${PION_VERSION:-0.1.0}"
+VERSION="${PION_VERSION:-0.2.0}"
 PACKAGE_COMMIT="${PION_PACKAGE_COMMIT:-}"
 if [ -n "$PACKAGE_COMMIT" ] && ! printf '%s\n' "$PACKAGE_COMMIT" | grep -Eq '^[0-9a-f]{40}$'; then
   echo "error: invalid PION_PACKAGE_COMMIT (expected a lower-case 40-hex SHA): $PACKAGE_COMMIT" >&2
