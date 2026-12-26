@@ -52,6 +52,7 @@ What moves, each on `cubic-bezier(.65, 0, .35, 1)` and none of it under `prefers
 - `web/mocks/*.html`: one per product, named by its `mock` in `data/showcase.json`: the product's real interface, in one or more windows (`.win`) on a gray scene of 1000 by 625, drawn close to the piece that matters. Pictures hold up to 2 px a unit and only what the scene shows. A product with a dark look or a Chinese interface has a picture of each (`<picture>`, `data-zh`). A phone shows the 470 units around `--fx`.
 - `web/assets/invar-look-*.webp`: the components of [Invar UI](https://afk-surf.github.io/invar-ui/) in five looks, 1800×1125.
 - `web/assets/og-*.png`: the picture a link to each page is shown with: its mark and its title, nothing else. Drawn from `og.html` (`og.html#invar`) at 1200 by 630, 2 px a unit, with Suisse Int'l beside it as `suisse-regular.woff2`; draw them again when a title changes.
+- `web/assets/*-icon.png`, `web/favicon.ico`: each page's mark on the page's ground, for what reads no SVG icon (link cards, home screens).
 
 ## Fonts
 
