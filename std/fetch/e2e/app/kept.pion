@@ -1,0 +1,281 @@
+///| Connections left open between requests (`fetch::Keep`), against servers in
+///| this process that answer several requests on one connection.
+import "fetch"
+import "http"
+import "tls"
+
+/// An origin that leaves its connections open. The body of an answer is
+/// `c<n>r<m>`: the m-th request on the n-th connection, so a check reads there
+/// which connection a request took. Every connection has a thread of its own;
+/// one that the client neither uses nor closes for 20 s fails the test. For
+/// `/hang-up` the server waits for `go` after its answer, closes, and then says
+/// so on `gone`. Ends on `/quit`.
+fn serve_open(w : World, lfd : Int, conns : Conns, go : Channel[Int], gone : Channel[Int]) -> Unit {
+  let quit = AtomicInt::new(0)
+  scope(w, fn(s : Scope) -> Unit {
+    while true {
+      let fd = conn_accept(w, lfd, conns)
+      if fd < 0 {
+        return
+      }
+      if quit.load() != 0 {
+        conn_close(w, fd, conns)
+        return
+      }
+      let n = conns.accepted.load()
+      spawn(s, fn() -> Unit {
+        let last = open_conn(w, fd, n, go)
+        conn_close(w, fd, conns)
+        check(last != "?", "connection " + n.to_string() + " was left open")
+        if last == "/hang-up" {
+          let _ = gone.send(1)
+        } else if last == "/quit" {
+          // (wakes the accept above)
+          quit.store(1)
+          let wake = tcp_connect(w, "127.0.0.1", tcp_local_port(w, lfd))
+          if wake >= 0 {
+            tcp_close(w, wake)
+          }
+        }
+      })
+    }
+  })
+}
+
+/// Answers the requests of one connection until it is to be closed: the path
+/// after which the server closes it, `""` when the client did, `"?"` when it
+/// did not.
+fn open_conn(w : World, fd : Int, n : Int, go : Channel[Int]) -> String {
+  let c = http::new_conn(fd)
+  let mut m = 0
+  while true {
+    let req = match http::conn_read_request_timeout(w, c, 20000) {
+      Ok(Some(r)) => r
+      Ok(None) => return ""
+      Err(_) => return "?"
+    }
+    m = m + 1
+    let p = req.path
+    let who = "c" + n.to_string() + "r" + m.to_string()
+    let body = if p == "/echo" { who + " " + req.method + " " + req.body } else { who }
+    let plain = "Content-Length: " + body.length().to_string() + "\r\n\r\n" + (if req.method == "HEAD" { "" } else { body })
+    let out = if p == "/chunked" {
+      "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" + body.length().to_string(radix=16) + "\r\n" + body + "\r\n0\r\n\r\n"
+    } else if p == "/none" {
+      "HTTP/1.1 204 No Content\r\n\r\n"
+    } else if p == "/last" {
+      "HTTP/1.1 200 OK\r\nConnection: close\r\n" + plain
+    } else if p == "/old" {
+      "HTTP/1.0 200 OK\r\n" + plain
+    } else if p == "/until" {
+      "HTTP/1.1 200 OK\r\n\r\n" + body
+    } else if p == "/cut" {
+      "HTTP/1.1 200 OK\r\nContent-Length: 99\r\n\r\n" + body
+    } else if p == "/more" {
+      "HTTP/1.1 200 OK\r\n" + plain + "HTTP/1.1 408 Request Timeout\r\nContent-Length: 0\r\n\r\n"
+    } else if p == "/to" {
+      "HTTP/1.1 302 Found\r\nLocation: /n\r\nContent-Length: 0\r\n\r\n"
+    } else {
+      "HTTP/1.1 200 OK\r\n" + plain
+    }
+    let _ = tcp_write(w, fd, out)
+    if p == "/hang-up" {
+      let _ = go.recv()
+      if q(req, "say") == "1" {
+        let _ = tcp_write(w, fd, "HTTP/1.1 408 Request Timeout\r\nConnection: close\r\n\r\n")
+      }
+    }
+    // (not after `/last` and `/old`: there it is for the client to close)
+    if p == "/hang-up" || p == "/until" || p == "/cut" || p == "/quit" {
+      return p
+    }
+  }
+  ""
+}
+
+/// `/open` on the TLS origin: answers `r<m>` for the m-th request of the
+/// connection until the client closes it; after `/open-last` the server does.
+fn serve_open_tls(w : World, c : tls::TlsConn, first : http::HttpRequest) -> Unit {
+  let mut req = first
+  let mut m = 0
+  while true {
+    m = m + 1
+    let body = "r" + m.to_string()
+    let _ = tls::tls_write(w, c, "HTTP/1.1 200 OK\r\nContent-Length: " + body.length().to_string() + "\r\n\r\n" + body)
+    if req.path == "/open-last" {
+      return
+    }
+    req = match tls::tls_read_http_request_timeout(w, c, 20000) {
+      Ok(r) => r
+      Err(_) => return
+    }
+  }
+}
+
+fn keeping(k : fetch::Keep, method : String, url : String) -> fetch::Request {
+  let r = direct(method, url)
+  fetch::set_keep(r, k)
+  r
+}
+
+/// `GET url` with `k` is answered by `who` (`c<n>r<m>`).
+fn answered_by(w : World, k : fetch::Keep, url : String, who : String, what : String) -> Unit {
+  let got = fetch::text(ok(fetch::send(w, keeping(k, "GET", url)), what))
+  check(got == who, what + ": answered by " + got + ", want " + who)
+}
+
+fn kept_cases(w : World, other : String) -> Unit {
+  let fds0 = open_fds(w)
+  let l = tcp_listen(w, "127.0.0.1", 0)
+  let l2 = tcp_listen(w, "127.0.0.1", 0)
+  check(l >= 0 && l2 >= 0, "listen")
+  let conns = conns_new()
+  let conns2 = conns_new()
+  let go : Channel[Int] = Channel::new(1)
+  let gone : Channel[Int] = Channel::new(1)
+  let base = "http://127.0.0.1:" + tcp_local_port(w, l).to_string()
+  let base2 = "http://127.0.0.1:" + tcp_local_port(w, l2).to_string()
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit { serve_open(w, l, conns, go, gone) })
+    spawn(s, fn() -> Unit { serve_open(w, l2, conns2, go, gone) })
+    kept_plain(w, base, base2, other, go, gone)
+    quit_plain(w, tcp_local_port(w, l))
+    quit_plain(w, tcp_local_port(w, l2))
+  })
+  check(conns.closed.load() == conns.accepted.load(), "the client closed all of " + conns.accepted.load().to_string() + " connections: " + conns.closed.load().to_string())
+  tcp_close(w, l)
+  tcp_close(w, l2)
+  let fds1 = open_fds(w)
+  check(fds0 < 0 || fds1 <= fds0, "descriptors " + fds0.to_string() + " -> " + fds1.to_string())
+}
+
+fn kept_plain(w : World, base : String, base2 : String, other : String, go : Channel[Int], gone : Channel[Int]) -> Unit {
+  let n = base + "/n"
+  // Without a Keep every request has a connection of its own.
+  check(fetch::text(ok(get(w, n), "no keep")) == "c1r1", "no keep: first")
+  check(fetch::text(ok(get(w, n), "no keep")) == "c2r1", "no keep: second")
+  // With one they follow one another on the same.
+  let k = fetch::keep_new(0)
+  answered_by(w, k, n, "c3r1", "first")
+  answered_by(w, k, n, "c3r2", "second")
+  answered_by(w, k, base + "/chunked", "c3r3", "a chunked body")
+  answered_by(w, k, n, "c3r4", "after a chunked body")
+  let h = ok(fetch::send(w, keeping(k, "HEAD", n)), "HEAD")
+  check(h.status == 200 && fetch::header(h, "content-length") == Some("4") && h.body.length() == 0, "HEAD")
+  check(ok(fetch::send(w, keeping(k, "GET", base + "/none")), "204").status == 204, "204")
+  let post = keeping(k, "POST", base + "/echo")
+  fetch::set_body_string(post, "said")
+  let echo = fetch::text(ok(fetch::send(w, post), "POST"))
+  check(echo == "c3r7 POST said", "POST on a kept connection: " + echo)
+  check(ok(fetch::send(w, keeping(k, "GET", base + "/to")), "302").status == 200, "a redirect is followed")
+  // (the redirect was the 8th on c3; c4 brought its target and is kept)
+  answered_by(w, k, n, "c4r2", "after a redirect")
+  // Another origin has its own connection, and this one is still there after.
+  answered_by(w, k, base2 + "/n", "c1r1", "another origin")
+  answered_by(w, k, n, "c4r3", "the first origin again")
+  answered_by(w, k, base2 + "/n", "c1r2", "the other origin again")
+  // What the server ends, or does not end by length, is not used again.
+  answered_by(w, k, base + "/last", "c4r4", "Connection: close")
+  answered_by(w, k, base + "/old", "c5r1", "after Connection: close")
+  answered_by(w, k, base + "/until", "c6r1", "after HTTP/1.0")
+  answered_by(w, k, base + "/more", "c7r1", "after a body until close")
+  answered_by(w, k, n, "c8r1", "after bytes that belong to no answer")
+  let cut = fails(fetch::send(w, keeping(k, "GET", base + "/cut")), fetch::ErrorKind::Protocol, "a cut-off body")
+  check(cut.contains("connection closed after 4 of 99"), cut)
+  answered_by(w, k, n, "c9r1", "after an error")
+  let stop = fails(
+    fetch::send_stream(w, keeping(k, "GET", n), fn(b : Bytes) -> Result[Unit, String] {
+      let _ = b
+      Err("enough")
+    }),
+    fetch::ErrorKind::Aborted,
+    "the receiver stops",
+  )
+  check(stop.contains("enough"), stop)
+  answered_by(w, k, n, "c10r1", "after the receiver stopped")
+  // The server hangs up while the connection waits: a new one, no error. (The
+  // exchange with another server in between lets the end of the first arrive.)
+  for say in ["", "?say=1"] {
+    let gets = if say == "" { "c10r2" } else { "c11r2" }
+    answered_by(w, k, base + "/hang-up" + say, gets, "before the server hangs up")
+    let _ = go.send(1)
+    let _ = gone.recv()
+    check(fetch::text(ok(get(w, other + "/cl"), "in between")) == "hello-cl", "in between")
+    answered_by(w, k, n, if say == "" { "c11r1" } else { "c12r1" }, "after the server hung up" + say)
+  }
+  // A request made while another is on: a second connection. Both wait then,
+  // and the last one to come back goes first.
+  let r = ok(
+    fetch::send_stream(w, keeping(k, "GET", n), fn(b : Bytes) -> Result[Unit, String] {
+      check(b.to_string() == "c12r2", "the outer one: " + b.to_string())
+      answered_by(w, k, n, "c13r1", "one inside another")
+      Ok(())
+    }),
+    "the outer one",
+  )
+  check(r.received == 5L, "the outer one's length")
+  answered_by(w, k, n, "c12r3", "the outer one's connection came back last")
+  // A cancelled handle ends the requests it was given to, not the connection
+  // they left.
+  let a = fetch::abort_new()
+  let first = keeping(k, "GET", n)
+  fetch::set_abort(first, a)
+  check(fetch::text(ok(fetch::send(w, first), "with an abort")) == "c12r4", "with an abort")
+  fetch::abort_cancel(w, a)
+  let _ = fails(fetch::send(w, first), fetch::ErrorKind::Aborted, "cancelled")
+  answered_by(w, k, n, "c12r5", "after a cancelled request")
+  // What is refused before any connection is refused with one waiting, too.
+  let strict = fetch::minimal("GET", n)
+  fetch::set_keep(strict, k)
+  let _ = fails(fetch::send(w, strict), fetch::ErrorKind::HttpNotAllowed, "http:// without allow_http")
+  // A download goes over it like the rest.
+  answered_by(w, k, n, "c12r6", "still there")
+  fetch::keep_close(k)
+  answered_by(w, k, n, "c14r1", "after keep_close")
+  fetch::keep_close(k)
+}
+
+/// The same over TLS, directly and through a proxy's tunnel. The TLS server
+/// takes one connection after another, so each is closed before the next, and a
+/// request that opens one beside it is not answered: hence the time limits.
+fn kept_tls(w : World, base : String, tls_port : Int, proxy_port : Int, hits : AtomicInt, conns : Conns) -> Unit {
+  let url = "https://localhost:" + tls_port.to_string() + "/open"
+  let k = fetch::keep_new(0)
+  let before = conns.accepted.load()
+  let first = keeping(k, "GET", url)
+  first.timeout_ms = 30000
+  let a = fetch::abort_new()
+  fetch::set_abort(first, a)
+  check(fetch::text(ok(fetch::send(w, first), "TLS, first")) == "r1", "TLS, first")
+  fetch::abort_cancel(w, a)
+  let second = keeping(k, "GET", url)
+  second.timeout_ms = 20000
+  let r2 = fetch::text(ok(fetch::send(w, second), "TLS, second"))
+  if r2 != "r2" {
+    stuck("TLS, second: answered by " + r2 + ", want r2")
+  }
+  let post = keeping(k, "POST", url)
+  fetch::set_body(post, Bytes::new(200000))
+  check(fetch::text(ok(fetch::send(w, post), "TLS, a large body")) == "r3", "TLS, a large body")
+  answered_by(w, k, url, "r4", "TLS, after a large body")
+  check(conns.accepted.load() == before + 1, "TLS: one connection for four requests")
+  // The server closes it while it waits.
+  answered_by(w, k, url + "-last", "r5", "TLS, before the server hangs up")
+  wait_closed(w, conns, "TLS server after it hung up")
+  check(fetch::text(ok(get(w, base + "/cl"), "in between")) == "hello-cl", "in between")
+  answered_by(w, k, url, "r1", "TLS, after the server hung up")
+  fetch::keep_close(k)
+  wait_closed(w, conns, "TLS server after keep_close")
+  // Through a CONNECT tunnel: one tunnel for all of them.
+  let h0 = hits.load()
+  for i in 1..4 {
+    let t = keeping(k, "GET", url)
+    fetch::set_proxy(t, "http://u:p@127.0.0.1:" + proxy_port.to_string())
+    t.timeout_ms = 20000
+    let got = fetch::text(ok(fetch::send(w, t), "tunnel"))
+    check(got == "r" + i.to_string(), "tunnel, request " + i.to_string() + ": " + got)
+  }
+  check(hits.load() == h0 + 1, "one CONNECT for three requests: " + (hits.load() - h0).to_string())
+  fetch::keep_close(k)
+  wait_closed(w, conns, "TLS server after the tunnel")
+}

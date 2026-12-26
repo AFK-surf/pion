@@ -1,0 +1,162 @@
+///| std/fetch connections left open between requests: with the same `Keep` given
+///| to several requests (`set_keep`), one takes the connection an earlier one
+///| left and saves the TCP connect and the TLS handshake.
+///|
+///| `set_keep` registers the code below as function values (`KeepOps`), so a
+///| program that never calls it links none of it, and its requests go on asking
+///| the server to close (`Connection: close`).
+
+import "http"
+
+/// Connections waiting for the next request to the same place, for requests one
+/// after another on one thread. Give it to each of them with `set_keep`;
+/// `keep_close` closes what waits in it, which nothing else does.
+pub struct Keep {
+  priv max_idle_ms : Int
+  priv waiting : Array[Kept]
+}
+
+/// A connection that waits, and since when.
+struct Kept {
+  route : Route
+  since_us : Int64
+}
+
+/// `set_keep`'s part in a request: the connection to send it over (`open`),
+/// whether the server leaves that open after the response (`stays`), and what
+/// becomes of it then (`done`: it waits when `Route.again` is set, else it is
+/// closed).
+struct KeepOps {
+  open : (World, Request, Url, Deadline) -> Result[Route, FetchError]
+  stays : (http::ResponseHead, Headers) -> Bool
+  done : (Route) -> Unit
+}
+
+/// Most connections waiting in one `Keep`; the one that waited longest goes.
+let MAX_KEPT : Int = 8
+
+/// Nothing waits in it yet. A connection that waited for more than
+/// `max_idle_ms` is closed instead of used (`<= 0`: no limit). Choose less than
+/// the server and whatever is on the way (a NAT, a proxy) allow: past their
+/// limit a connection can be gone without a sign of it, and the request sent
+/// over it gets no answer.
+pub fn keep_new(max_idle_ms : Int) -> Keep {
+  Keep::{ max_idle_ms, waiting: [] }
+}
+
+/// Lets `req` take a connection waiting in `k`, and leave its own there when
+/// the response is through.
+///
+/// A connection is only taken for the same scheme, host and port, the same
+/// proxy (with its credentials) or none, and the same `verify_cert`; not when
+/// it waited too long (`keep_new`), and not when the server has closed it or
+/// sent something nobody asked for. Then, or when none waits, a new one is
+/// opened. It is left there when the response ended by its own length or
+/// chunks, the server speaks HTTP/1.1 and did not say `Connection: close`;
+/// after an error, a redirect that is followed or a body read until the server
+/// closes, it is closed.
+///
+/// A request is sent once. A server can still close a connection in the moment
+/// the next request is on its way: the request then fails as it does when any
+/// connection is lost, and only the caller knows whether to send it again.
+///
+/// A program that never calls it links none of this.
+pub fn set_keep(req : Request, k : Keep) -> Unit {
+  req.keep = Some(KeepOps::{
+    open: fn(w : World, r : Request, u : Url, d : Deadline) -> Result[Route, FetchError] { keep_open(w, k, r, u, d) },
+    stays: keep_stays,
+    done: fn(r : Route) -> Unit { keep_done(k, r) },
+  })
+}
+
+/// Closes the connections waiting in `k`: at the end of the thread or of the
+/// work it was made for. (`k` can be used again.)
+pub fn keep_close(k : Keep) -> Unit {
+  while k.waiting.length() > 0 {
+    (k.waiting.remove(0).route.conn.close)()
+  }
+}
+
+/// The connection waiting for `u`, or a new one.
+fn keep_open(w : World, k : Keep, req : Request, u : Url, d : Deadline) -> Result[Route, FetchError] {
+  check_route(req, u, d)?
+  let via = pick_proxy(w, req, u, d)?
+  let key = keep_key(u, via, req.tls.verify_cert)
+  match keep_take(k, key) {
+    Some(r) => Ok(r)
+    None => Ok(Route::{ ..connect_route(w, req, u, via, d)?, key })
+  }
+}
+
+/// What two requests must have in common to go over the same connection. (The
+/// name's length keeps it apart from the password.)
+fn keep_key(u : Url, via : Option[Url], verify : Bool) -> String {
+  let to = url_origin(u) + (if verify { "" } else { " unverified" })
+  match via {
+    Some(px) => to + " via " + url_origin(px) + " " + px.username.length().to_string() + ":" + px.username + px.password
+    None => to
+  }
+}
+
+/// The connection to `key` that came last and is still good, taken out of `k`.
+fn keep_take(k : Keep, key : String) -> Option[Route] {
+  // (they are in the order they came)
+  let now = clock_monotonic_us()
+  while k.max_idle_ms > 0 && k.waiting.length() > 0 && now - k.waiting[0].since_us > k.max_idle_ms.to_int64() * 1000L {
+    (k.waiting.remove(0).route.conn.close)()
+  }
+  let mut i = k.waiting.length() - 1
+  while i >= 0 {
+    if k.waiting[i].route.key == key {
+      let r = k.waiting.remove(i).route
+      if keep_silent(r) {
+        r.again = false
+        return Some(r)
+      }
+      (r.conn.close)()
+    }
+    i = i - 1
+  }
+  None
+}
+
+/// Whether the connection is open and says nothing, as it should between two
+/// requests: a read of 1 ms finds nothing. Its end, an error, or bytes that
+/// belong to no request make it useless.
+fn keep_silent(r : Route) -> Bool {
+  match (r.conn.read)(deadline_new(0, 1, None)) {
+    Ok(_) => false
+    Err(e) => e.kind == ErrorKind::ReadTimeout
+  }
+}
+
+/// Whether the server leaves the connection open after this response. (Some
+/// older proxies say that they will not in a field of their own.)
+fn keep_stays(rh : http::ResponseHead, h : Headers) -> Bool {
+  if rh.version != "HTTP/1.1" {
+    return false
+  }
+  let said = (headers_get_all(h, "Connection").join(",") + "," + headers_get_all(h, "Proxy-Connection").join(",")).split(",")
+  let mut i = 0
+  while i < said.length() {
+    if name_eq(said[i].trim(), "close") {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+/// The request is through with `r`. (Reading here already is what makes the
+/// server's end known when it comes: Network.framework reports it only to a
+/// read that waits for it, and one goes on waiting after its time is up.)
+fn keep_done(k : Keep, r : Route) -> Unit {
+  if !r.again || !keep_silent(r) {
+    (r.conn.close)()
+    return
+  }
+  if k.waiting.length() >= MAX_KEPT {
+    (k.waiting.remove(0).route.conn.close)()
+  }
+  k.waiting.push(Kept::{ route: r, since_us: clock_monotonic_us() })
+}

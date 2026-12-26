@@ -333,6 +333,8 @@ Open it write-only (`read: false`): `open_options()` starts from `read: true`, a
   `request` has the defaults a CLI expects: redirects followed, `http` allowed, proxy settings from the environment.
 - Large bodies: `send_stream` hands the body over in pieces; `download(w, req, path, on_progress)` writes beside `path` and renames into place only after a 2xx answer arrived in full — on any failure `path` is left as it was, and the temporary file is removed (best effort: a failure to remove it is not reported).
 - Timeouts: `connect_timeout_ms`, `read_timeout_ms` and `timeout_ms` on the request.
+- Several requests to the same server: give them one `let k = fetch::keep_new(15000)` with `fetch::set_keep(req, k)`, and all but the first are spared the connect and the TLS handshake (one after another, on one thread; `fetch::keep_close(k)` at the end).
+  A connection is not used after waiting longer than the milliseconds given to `keep_new`; stay below what the server allows.
 - Errors: `FetchError.kind` is fetch's own (`connect`, `tls`, `timeout`, `protocol`, …); `cause` carries the operating system's `IoError` when there is one (`connection_refused`).
 - Compression: `fetch::accept_gzip(req, max)` asks for gzip and decodes a gzip body as it arrives, at most `max` decoded bytes (`BodyTooLarge` past that, so a small body that would decode to gigabytes is stopped).
   Without it, `request()` and `get` refuse a 2xx body that arrives with a `Content-Encoding` anyway (`Protocol` at its first byte, the message naming `accept_gzip`; a `Content-Length` known to exceed `max_body_bytes` is `BodyTooLarge` first), unless the request set an `Accept-Encoding` of its own (then the bytes are handed over as they came, as `minimal()` always does).
@@ -507,6 +509,7 @@ The other benchmark numbers are in §2 (the `argp` sentence, from [`benchmarks/r
 | Signals in this process | `os::signal_notify`, `os::install_terminate_handler`, `os::terminated_signal` |
 | HTTP(S) request | `fetch::get`, `fetch::request` + `fetch::send` |
 | Request headers, bearer token, proxy | `fetch::set_header`, `fetch::set_bearer`; `fetch::request` reads the proxy environment, `fetch::set_proxy` sets an HTTP, HTTPS, SOCKS5 or SOCKS5h proxy, `fetch::use_system_proxy` adds OS settings, and `fetch::resolve_system_proxy` returns the selection |
+| Several requests to one server | `fetch::keep_new`, `fetch::set_keep`, `fetch::keep_close` |
 | Large body, download | `fetch::send_stream`, `fetch::download` |
 | Compressed transfer (gzip) | `fetch::accept_gzip(req, max)`; for large data, `Accept-Encoding` of your own and `flate` (registry) `gzip_decompress_with_limit` (§6) |
 | TCP with a deadline | `dial::tcp_connect_timeout` |

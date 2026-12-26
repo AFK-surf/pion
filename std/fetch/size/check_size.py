@@ -7,10 +7,11 @@ Builds the probes in this directory with `pionc build --release`, reads
   * the `fetch` package's code bytes exceed the budget in `budget.json` for the
     binary format (`macho64` = macOS ARM64, `elf64` = Linux x86-64), or
   * a function of an optional path is linked into a probe that never turns it
-    on (`absent` in `budget.json`): the proxy, redirect, plain-HTTP, stream and
-    download code is registered as function values by `use_env_proxy` /
-    `set_proxy`, `follow_redirects`, `allow_http`, `send_stream` and
-    `download`, so a program that calls none of them links none of it, or
+    on (`absent` in `budget.json`): the proxy, redirect, plain-HTTP, stream,
+    download and kept-connection code is registered as function values by
+    `use_env_proxy` / `set_proxy`, `follow_redirects`, `allow_http`,
+    `send_stream`, `download` and `set_keep`, so a program that calls none of
+    them links none of it, or
   * a package listed in `no_code_from` contributes anything to a probe but its
     constant initialiser, which the compiler links for every imported package
     (`std/fs` is only reached through `download`).
