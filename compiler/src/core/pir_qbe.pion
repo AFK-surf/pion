@@ -71,8 +71,7 @@ struct PirEmit {
   mut lfn : LFnDef
   mut is_sret : Bool
   mut is_clo_ret : Bool
-  mut noescape_local_clos : Map[String, Int64]
-  mut local_clo_fn_syms : Map[String, String]
+  mut local_clos : Map[String, (Int64, String)]
   mut noescape_local_aggs : Map[String, Bool]
   mut mut_vars : Map[String, Bool]
   mut borrowed_mut_vars : Map[String, Bool]
@@ -105,7 +104,6 @@ struct PirEmit {
   mut var_aliases : Map[String, String]
   mut mut_params : Array[PirMutParam]
   mut str_spans : Map[String, PirStrSpan]
-  mut pre_unlock_drops : Array[String]
 }
 
 ///|
@@ -3374,7 +3372,7 @@ fn pir_emit_expr_moving(pe : PirEmit, e : LExpr, min_depth : Int, moved : Array[
     LIte(c, t, el, ty) => pir_emit_lite(pe, c, t, el, ty, true)
     LArrayLit(elems, ty) => pir_emit_array_lit_owned(pe, elems, ty, min_depth, moved)
     LClosure(ps, rt, caps, body, sp, fty) =>
-      pir_emit_closure_val(pe, ps, rt, caps, body, sp, fty, false)
+      pir_emit_closure_val_sym(pe, ps, rt, caps, body, sp, fty, false).0
     LFnRef(key, sp, fty) => pir_emit_fn_ref(pe, key, sp, fty)
   }
 }
@@ -3656,38 +3654,6 @@ fn pir_emit_pat_test(
 }
 
 ///|
-fn pir_emit_flat_struct_fields_eval(
-  pe : PirEmit, fields : Array[LExpr], ftys : Array[Ty], adopt_arr : String, temps : Array[(String, Ty)],
-) -> Array[String] {
-  let g = pe.g
-  let fregs : Array[String] = []
-  let adopt_regs : Array[String] = []
-  let adopt_tys : Array[Ty] = []
-  let mut fi = 0
-  while fi < fields.length() {
-    let fty = ftys[fi]
-    let fr = if pir_needs_rc(g, fty) {
-      let fv = pir_emit_expr_owned(pe, fields[fi])
-      let r = qbe_as_l(g, qval(qbe_coerce_val(g, fv, fty), fty))
-      if adopt_arr != "" {
-        adopt_regs.push(r)
-        adopt_tys.push(fty)
-      }
-      r
-    } else {
-      let fv = pir_emit_expr_borrowed(pe, fields[fi], temps)
-      qbe_as_l(g, qval(pir_coerce_borrowed(pe, fv, fty, temps), fty))
-    }
-    fregs.push(fr)
-    fi = fi + 1
-  }
-  if adopt_regs.length() > 0 {
-    qbe_emit_adopt_many_if_frozen(g, adopt_arr, adopt_regs, adopt_tys)
-  }
-  fregs
-}
-
-///|
 fn pir_emit_flat_store_fields(
   g : QbeGen, dst_ep : String, fregs : Array[String], ftys : Array[Ty], dec_old : Bool,
 ) -> Unit {
@@ -3870,29 +3836,6 @@ fn pir_emit_container_checked_dp(
 }
 
 ///|
-/// Pins the root local owning a `*_data_ptr` argument (following `borrow_anchors`)
-/// so later last-use moves cannot hand off and drop the backing allocation.
-fn pir_pin_data_ptr_arg(pe : PirEmit, arg : LExpr) -> Unit {
-  let mut cur = arg
-  let mut root = ""
-  while true {
-    match cur {
-      LVar(n, _) => { root = n; break }
-      LField(obj, _, _, _) | LTupleGet(obj, _, _) => cur = obj
-      _ => break
-    }
-  }
-  let mut hops = 0
-  while root.length() > 0 && hops < 16 {
-    if root != "<const>" && root != "<mutex_borrow>" { pe.data_ptr_pins.set(root, true) }
-    match pe.borrow_anchors.get(root) {
-      Some(next) if next != root => { root = next; hops = hops + 1 }
-      _ => root = ""
-    }
-  }
-}
-
-///|
 fn pir_alloc_rc_slots(pe : PirEmit, es : Array[Ty]) -> Array[String] {
   let elem_slots : Array[String] = []
   let mut k = 0
@@ -3912,13 +3855,29 @@ fn pir_push_poly_tp_flags(arg_abis : Array[String], arg_regs : Array[String], fl
 }
 
 ///|
-fn pir_emit_fallible_builtin(pe : PirEmit, bname : String, args : Array[LArg], ty : Ty, sp : Span, mv~ : Option[(Int, Array[(Int, Int)], Int)] = None, discard~ : Bool = false) -> QbeVal {
+fn pir_emit_fallible_builtin(pe : PirEmit, bname : String, args : Array[LArg], ty : Ty, sp : Span, mv~ : Option[(Int, Array[(Int, Int)], Int)] = None, discard~ : Bool = false, pre_unlock_drops~ : Option[Array[String]] = None) -> QbeVal {
   let g = pe.g
   if pir_is_runtime_op_builtin(bname, args.length()) {
     if pir_is_data_ptr_builtin(bname) {
-      pir_pin_data_ptr_arg(pe, pir_arg_expr(args[0]))
+      let mut cur = pir_arg_expr(args[0])
+      let mut root = ""
+      while true {
+        match cur {
+          LVar(n, _) => { root = n; break }
+          LField(obj, _, _, _) | LTupleGet(obj, _, _) => cur = obj
+          _ => break
+        }
+      }
+      let mut hops = 0
+      while root.length() > 0 && hops < 16 {
+        if root != "<const>" && root != "<mutex_borrow>" { pe.data_ptr_pins.set(root, true) }
+        match pe.borrow_anchors.get(root) {
+          Some(next) if next != root => { root = next; hops = hops + 1 }
+          _ => root = ""
+        }
+      }
     }
-    return pir_emit_runtime_op_builtin(pe, bname, args, ty, sp)
+    return pir_emit_runtime_op_builtin(pe, bname, args, ty, sp, pre_unlock_drops=pre_unlock_drops)
   }
   let e0 = pir_arg_expr(args[0])
   let hdr = pir_container_hdr(pe, e0)
@@ -4280,7 +4239,36 @@ fn pir_emit_fallible_builtin(pe : PirEmit, bname : String, args : Array[LArg], t
       Some(ftys) =>
         match e1 {
           LStruct(_, fields, _) | LTuple(fields, _) if fields.length() == ftys.length() => {
-            let fregs = match mv { Some((d, m, _)) => qbe_pir_flat_fields_moving(pe, fields, ftys, av.reg, d, m); None => pir_emit_flat_struct_fields_eval(pe, fields, ftys, av.reg, temps) }
+            let fregs = match mv {
+              Some((d, m, _)) => qbe_pir_flat_fields_moving(pe, fields, ftys, av.reg, d, m)
+              None => {
+                let fregs : Array[String] = []
+                let adopt_regs : Array[String] = []
+                let adopt_tys : Array[Ty] = []
+                let mut fi = 0
+                while fi < fields.length() {
+                  let fty = ftys[fi]
+                  let fr = if pir_needs_rc(g, fty) {
+                    let fv = pir_emit_expr_owned(pe, fields[fi])
+                    let r = qbe_as_l(g, qval(qbe_coerce_val(g, fv, fty), fty))
+                    if av.reg != "" {
+                      adopt_regs.push(r)
+                      adopt_tys.push(fty)
+                    }
+                    r
+                  } else {
+                    let fv = pir_emit_expr_borrowed(pe, fields[fi], temps)
+                    qbe_as_l(g, qval(pir_coerce_borrowed(pe, fv, fty, temps), fty))
+                  }
+                  fregs.push(fr)
+                  fi = fi + 1
+                }
+                if adopt_regs.length() > 0 {
+                  qbe_emit_adopt_many_if_frozen(g, av.reg, adopt_regs, adopt_tys)
+                }
+                fregs
+              }
+            }
             qbe_emit_flat_push(g, av.reg, ftys, fregs, "")
           }
           _ => {
@@ -4449,7 +4437,7 @@ fn pir_emit_fallible_builtin(pe : PirEmit, bname : String, args : Array[LArg], t
       qbe_emit_fixed_array_fill_vals(g, a0.reg, qbe_as_l(g, qval(fc, elem)), elem)
       return pir_drop_ret_unit(pe, temps)
     }
-    let fn_v = match e1 { LClosure(ps, rt, caps, b, sp, fty) => pir_emit_closure_val(pe, ps, rt, caps, b, sp, fty, true); _ => pir_emit_expr_borrowed(pe, e1, temps) }
+    let fn_v = match e1 { LClosure(ps, rt, caps, b, sp, fty) => pir_emit_closure_val_sym(pe, ps, rt, caps, b, sp, fty, true).0; _ => pir_emit_expr_borrowed(pe, e1, temps) }
     let elem = match ty { TFixedArray(e) => e; _ => match fn_v.ty { TFn(_, rt) => rt; _ => TError } }
     let arr = qbe_emit_fixed_array_makei_vals(g, qbe_as_l(g, a0), fn_v.reg, fn_v.ty, elem)
     pir_drop_temps(pe, temps)
@@ -6304,9 +6292,8 @@ fn pir_emit_stmts_seq(
           s => s
         }
         let mv = qbe_let_move_plan(pe, st, stmts, i + 1, tail, mention_cache)
-        qbe_mutex_pre_unlock_plan(pe, st, stmts, i + 1, tail, mention_cache)
-        pir_emit_stmt(pe, st, mv=mv)
-        pe.pre_unlock_drops = []
+        let pre_unlock_drops = qbe_mutex_pre_unlock_plan(pe, st, stmts, i + 1, tail, mention_cache)
+        pir_emit_stmt(pe, st, mv=mv, pre_unlock_drops=pre_unlock_drops)
         qbe_prune_moved(pe, mv)
         match st {
           LSLet(tmp, ty, _) | LSCall(tmp, ty, _, _, _, _, _) if tmp.length() > 0 && ty is TStruct(_, _) =>
@@ -6472,7 +6459,7 @@ fn pir_emit_block(
 }
 
 ///|
-fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "", defer_rc_inc~ : Bool = false, mv~ : Option[(Int, Array[(Int, Int)], Int)] = None) -> Unit {
+fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "", defer_rc_inc~ : Bool = false, mv~ : Option[(Int, Array[(Int, Int)], Int)] = None, pre_unlock_drops~ : Option[Array[String]] = None) -> Unit {
   let g = pe.g
   if g.block_term { return }
   match s {
@@ -6508,15 +6495,17 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "", defer_r
       } else {
         match e {
           LClosure(ps, rt, caps, body, sp, fty) if is_immut && !g.boxed_mut_vars.contains(name) => {
-            let is_noesc = (pe.noescape_local_clos.get(name).unwrap_or(0L) & PIR_CLO_SELF_NOESC) != 0L
+            let clo_info = pe.local_clos.get(name)
+            let clo_mask = match clo_info { Some((m, _)) => m; None => 0L }
+            let is_noesc = (clo_mask & PIR_CLO_SELF_NOESC) != 0L
             let (cv, fn_sym) = pir_emit_closure_val_sym(pe, ps, rt, caps, body, sp, fty, is_noesc)
             let reg = if is_noesc { cv.reg } else { qbe_coerce_val(g, cv, ty) }
             pir_bind_var(pe, name, ty, reg)
             if !is_noesc {
               pir_register_rc_local(pe, name, ty, reg)
             }
-            if reg == cv.reg && fn_sym.length() > 0 && pe.local_clo_fn_syms.contains(name) {
-              pe.local_clo_fn_syms.set(name, fn_sym)
+            if reg == cv.reg && fn_sym.length() > 0 && clo_info is Some(_) {
+              pe.local_clos.set(name, (clo_mask, fn_sym))
             }
           }
           _ if is_immut && pe.noescape_local_aggs.contains(name) && pir_is_stack_strbuf_expr(g, e) && pe.rc_scopes.length() > 0 && !qbe_needs_untyped_val_norm(g, let_et, ty) => {
@@ -6747,7 +6736,7 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "", defer_r
           return
         }
         CBuiltin(bname) => {
-          let r = pir_emit_fallible_builtin(pe, bname, args, ty, sp, mv=mv, discard=dest.length() == 0)
+          let r = pir_emit_fallible_builtin(pe, bname, args, ty, sp, mv=mv, discard=dest.length() == 0, pre_unlock_drops=pre_unlock_drops)
           if pir_track_bce_lin(pe) { pir_bce_update_lin(pe.bce_lin_env, dest, bname, args, if pe.bce_proven.length() > 0 { pe.bce_iv } else { "" }, is_assign, pe.mut_vars) }
           if (starts_with_str(bname, "Pion.Array.") && !pir_is_non_resizing_array_builtin(bname)) ||
             bname == "Pion.Bytes.take_imm" {
@@ -6844,7 +6833,7 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "", defer_r
                     let arg_noesc = i < 62 && ((noesc_mask >> i.to_int64()) & 1L) != 0L
                     let av = match ae {
                       LClosure(ps, rt, caps, body, sp, fty) if arg_noesc =>
-                        pir_emit_closure_val(pe, ps, rt, caps, body, sp, fty, true)
+                        pir_emit_closure_val_sym(pe, ps, rt, caps, body, sp, fty, true).0
                       _ =>
                         if targs.length() == 0 &&
                           dicts.length() == 0 &&
