@@ -123,14 +123,12 @@ fn pir_recycle_emit(g : QbeGen, pe : PirEmit) -> Unit {
   pe.ret_slot = ""
   if pe.ret_epis.length() > 0 { pe.ret_epis.clear() }
   if pe.var_aliases.length() > 0 { pe.var_aliases.clear() }
-  pe.noescape_local_clos = g.empty_str_int64
-  pe.local_clo_fn_syms = g.empty_str_str
+  pe.local_clos = g.empty_str_clo
   pe.noescape_local_aggs = g.empty_str_bool
   pe.mut_vars = g.empty_str_bool
   pe.borrowed_mut_vars = g.empty_str_bool
   pe.mut_param_set = g.empty_str_bool
   pe.mut_params = []
-  pe.pre_unlock_drops = []
   g.pe_pool.push(pe)
 }
 
@@ -140,16 +138,14 @@ fn pir_new_emit(
   lfn : LFnDef,
   is_sret : Bool,
   is_clo_ret : Bool,
-  noesc_clos : Map[String, Int64],
+  local_clos : Map[String, (Int64, String)],
   noesc_aggs : Map[String, Bool],
   mut_vars : Map[String, Bool],
   borrowed_mut_vars : Map[String, Bool],
   mut_param_set : Map[String, Bool],
   fn_span : Span,
   mut_params : Array[PirMutParam],
-  local_clo_fn_syms~ : Option[Map[String, String]] = None,
 ) -> PirEmit {
-  let clo_syms = match local_clo_fn_syms { Some(m) => m; None => g.empty_str_str }
   g.sret_res_pool = []
   let pe = match g.pe_pool.pop() {
     Some(p) => {
@@ -157,8 +153,7 @@ fn pir_new_emit(
       p.lfn = lfn
       p.is_sret = is_sret
       p.is_clo_ret = is_clo_ret
-      p.noescape_local_clos = noesc_clos
-      p.local_clo_fn_syms = clo_syms
+      p.local_clos = local_clos
       p.noescape_local_aggs = noesc_aggs
       p.mut_vars = mut_vars
       p.borrowed_mut_vars = borrowed_mut_vars
@@ -170,7 +165,7 @@ fn pir_new_emit(
     None =>
       PirEmit::{
         g: g, lg: lg, lfn: lfn, is_sret: is_sret, is_clo_ret: is_clo_ret,
-        noescape_local_clos: noesc_clos, local_clo_fn_syms: clo_syms, noescape_local_aggs: noesc_aggs,
+        local_clos: local_clos, noescape_local_aggs: noesc_aggs,
         mut_vars: mut_vars, borrowed_mut_vars: borrowed_mut_vars,
         ssa_vals: Map([]), slots: Map([]), slot_tys: Map([]),
         rc_slot_zeros: StringBuilder(), rc_scopes: [], loops: [],
@@ -182,7 +177,7 @@ fn pir_new_emit(
         str_spans: Map([]),
         hot_loop_depth: 0,
         ret_slot: "", ret_epis: [], fn_span: fn_span, var_aliases: Map([]),
-        mut_params: mut_params, pre_unlock_drops: [],
+        mut_params: mut_params,
       }
   }
   g.cur_pe = Some(pe)
@@ -452,13 +447,13 @@ fn pir_emit_lfn_into_buffers(
   let opt_body = if is_sret { qbe_sret_wide_mut_sroa(g, lfn, opt_body, mut_vars) } else { opt_body }
   let outer_param_names : Array[String] = []
   for p in lfn.params { outer_param_names.push(p.name) }
-  let (noesc_locals, local_clo_syms) = pir_collect_local_clos(g, lg, opt_body, mut_vars, outer_param_names)
+  let local_clos = pir_collect_local_clos(g, lg, opt_body, mut_vars, outer_param_names)
   let noesc_aggs = if g.live_tparams.length() == 0 {
     pir_collect_noescape_local_aggs(g, lg, opt_body, mut_vars, is_sret && (qbe_sret_result_tys(g, lfn.ret_ty) is Some(_) || is_sret_val || qbe_sret_wide_payload_words(g, lfn.ret_ty) > 0 || (match subst_ty(lfn.ret_ty, g.cur_type_subst) { TStrView | TBytesView | TImmBytesView => true; _ => false })), ret_ty=lfn.ret_ty, excl_mut_pod=qbe_build_mut_pod_excl(mut_vars, outer_param_names, mut_param_set, borrowed_mut_vars), mut_var_tys=lfn.var_tys)
   } else {
     g.empty_str_bool
   }
-  let pe = pir_new_emit(g, lg, lfn, is_sret, false, noesc_locals, noesc_aggs, mut_vars, borrowed_mut_vars, mut_param_set, fn_span, mut_params, local_clo_fn_syms=Some(local_clo_syms))
+  let pe = pir_new_emit(g, lg, lfn, is_sret, false, local_clos, noesc_aggs, mut_vars, borrowed_mut_vars, mut_param_set, fn_span, mut_params)
 
   if enter_mt {
     // Wait for the complete transition before checking borrowed handles,
@@ -792,13 +787,12 @@ fn pir_try_emit_const_init(g : QbeGen, tc : TypeChecker, cd : ConstDecl, cty : T
   pir_collect_mut_vars_block(lfn.body, mut_vars, iw, clo_caps)
   let saved_boxed = g.boxed_mut_vars
   g.boxed_mut_vars = ca_build_boxed_mut_vars(g, lg, lfn.body, Map([]), mut_vars, clo_caps)
-  let (noesc_locals, local_clo_syms) = pir_collect_local_clos(g, lg, lfn.body, mut_vars, [])
+  let local_clos = pir_collect_local_clos(g, lg, lfn.body, mut_vars, [])
   let pe = pir_new_emit(
     g, lg, lfn, false, false,
-    noesc_locals,
+    local_clos,
     pir_collect_noescape_local_aggs(g, lg, lfn.body, mut_vars, false),
     mut_vars, Map([]), Map([]), cd.span, [],
-    local_clo_fn_syms=Some(local_clo_syms),
   )
   g.sret_res_pool = [("", -1, 0, 0)] // shared init fn: per-site stack sret Result headers, no pooling
   let tl_mark = g.tl_regs.length()

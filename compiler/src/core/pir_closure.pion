@@ -387,19 +387,14 @@ fn pir_get_noescape_mask(g : QbeGen, lg : LG, callee_key : String) -> Int64 {
 }
 
 ///|
-/// Computes per-local-closure non-escape masks (`0..61`: non-escaping `TFn`
-/// params for `CClosure(LVar(f))`; bit `62` `PIR_CLO_SELF_NOESC`: `f` itself).
+/// Computes per-unique-local-closure `(noescape_mask, fn_sym)` entries (`0..61`:
+/// non-escaping `TFn` params for `CClosure(LVar(f))`; bit `62` `PIR_CLO_SELF_NOESC`:
+/// `f` itself; `fn_sym` starts empty and is filled on emission).
 /// Scans only for immutable `let f = LClosure(...)` candidates first so the
 /// common zero-closure case avoids building `def_counts` or work stacks.
-fn pir_collect_noescape_local_clos(
-  g : QbeGen, lg : LG, blk : LBlock, mut_vars : Map[String, Bool], outer_names : Array[String],
-) -> Map[String, Int64] {
-  pir_collect_local_clos(g, lg, blk, mut_vars, outer_names).0
-}
-
 fn pir_collect_local_clos(
   g : QbeGen, lg : LG, blk : LBlock, mut_vars : Map[String, Bool], outer_names : Array[String],
-) -> (Map[String, Int64], Map[String, String]) {
+) -> Map[String, (Int64, String)] {
   let cands : Array[(String, Array[(String, Ty)], LBlock)] = []
   let blk_work : Array[LBlock] = [blk]
   while blk_work.length() > 0 {
@@ -422,9 +417,8 @@ fn pir_collect_local_clos(
       None => ()
     }
   }
-  if cands.length() == 0 { return (g.empty_str_int64, g.empty_str_str) }
-  let mut out = g.empty_str_int64
-  let mut clo_syms = g.empty_str_str
+  if cands.length() == 0 { return g.empty_str_clo }
+  let mut out = g.empty_str_clo
   let cand_set : Map[String, Bool] = Map([])
   let mut ci = 0
   while ci < cands.length() { cand_set.set(cands[ci].0, true); ci = ci + 1 }
@@ -491,18 +485,14 @@ fn pir_collect_local_clos(
     let mut m = local_masks.get(cname).unwrap_or(0L)
     let unique = def_counts.get(cname).unwrap_or(0) == 1 && !str_arr_contains(outer_names, cname)
     if unique {
-      if physical_equal(clo_syms, g.empty_str_str) { clo_syms = Map([]) }
-      clo_syms.set(cname, "")
+      if physical_equal(out, g.empty_str_clo) { out = Map([]) }
       if pir_var_noescape_in_block(blk, cname, lg.pir_noescape_cache, local_masks) {
         m = m | PIR_CLO_SELF_NOESC
       }
-    }
-    if m != 0L {
-      if out.length() == 0 { out = Map([]) }
-      out.set(cname, m)
+      out.set(cname, (m, ""))
     }
   }
-  (out, clo_syms)
+  out
 }
 
 ///|
@@ -976,7 +966,7 @@ fn pir_emit_closure_body(
   }
   let opt_body = pir_opt_rotate_block(inlined_body, mut_vars)
   g.boxed_mut_vars = ca_build_boxed_mut_vars(g, pe.lg, opt_body, cap_boxed, mut_vars, clo_caps)
-  let (noesc_locals, local_clo_syms) = pir_collect_local_clos(g, pe.lg, opt_body, mut_vars, clo_extra_names)
+  let local_clos = pir_collect_local_clos(g, pe.lg, opt_body, mut_vars, clo_extra_names)
   let noesc_aggs = pir_collect_noescape_local_aggs(g, pe.lg, opt_body, mut_vars, false)
 
   let c_lparams : Array[LParam] = []
@@ -997,7 +987,7 @@ fn pir_emit_closure_body(
     has_debug_assert: pe.lfn.has_debug_assert,
   }
   let saved_sres_pool = g.sret_res_pool
-  let cpe = pir_new_emit(g, pe.lg, c_lfn, false, true, noesc_locals, noesc_aggs, mut_vars, Map([]), Map([]), sp, [], local_clo_fn_syms=Some(local_clo_syms))
+  let cpe = pir_new_emit(g, pe.lg, c_lfn, false, true, local_clos, noesc_aggs, mut_vars, Map([]), Map([]), sp, [])
 
   pir_push_rc_scope(cpe)
   // Unpack borrowed captures from `%env + 8 * (1 + i)`.
@@ -1117,25 +1107,6 @@ fn pir_emit_closure_body(
   g.boxed_mut_vars = saved_boxed_mut
 
   (fn_sym, used_tparams, env_sym)
-}
-
-///|
-/// Emits a closure value `LClosure(...)`:
-///   - 0 captures & 0 used tparams: `.rodata` immortal static header (0 alloc).
-///   - `is_noescape`: 24 B immortal stack header (`flags = IMMORTAL | FROZEN = 3`)
-///     with borrowed captures and used `%tp_*` words (0 heap alloc, 0 RC).
-///   - escaping: heap-allocated owned (`+1`) closure.
-fn pir_emit_closure_val(
-  pe : PirEmit,
-  params : Array[(String, Ty)],
-  ret_ty : Ty,
-  caps : Array[(String, Ty)],
-  body : LBlock,
-  sp : Span,
-  fn_ty : Ty,
-  is_noescape : Bool,
-) -> QbeVal {
-  pir_emit_closure_val_sym(pe, params, ret_ty, caps, body, sp, fn_ty, is_noescape).0
 }
 
 ///|
@@ -1319,7 +1290,7 @@ fn pir_reabstract_fn(pe : PirEmit, v : QbeVal, dst_ty : Ty) -> String {
     stmts: [LSCall(rn, dr, CClosure(LVar(fname, v.ty)), args, [], false, pe.fn_span)],
     tail: Some(LVar(rn, dr)),
   }
-  pir_emit_closure_val(pe, params, dr, [(fname, v.ty)], body, pe.fn_span, dst_ty, false).reg
+  pir_emit_closure_val_sym(pe, params, dr, [(fname, v.ty)], body, pe.fn_span, dst_ty, false).0.reg
 }
 
 ///|
@@ -1333,23 +1304,29 @@ fn pir_emit_closure_call(pe : PirEmit, callee_e : LExpr, args : Array[LArg], ret
       pir_emit_closure_val_sym(pe, ps, rt, caps, b, sp, fty, true)
     _ => (pir_emit_expr_borrowed_pin(pe, callee_e, temps, true), "")
   }
-  let direct_sym = if init_sym.length() > 0 {
-    init_sym
-  } else if pe.local_clo_fn_syms.length() > 0 {
+  let clo_info = if init_sym.length() == 0 && pe.local_clos.length() > 0 {
     match callee_e {
-      LVar(cn, _) => pe.local_clo_fn_syms.get(cn).unwrap_or("")
-      _ => ""
+      LVar(cn, _) => pe.local_clos.get(cn)
+      _ => None
     }
   } else {
-    ""
+    None
+  }
+  let direct_sym = if init_sym.length() > 0 {
+    init_sym
+  } else {
+    match clo_info {
+      Some((_, s)) => s
+      None => ""
+    }
   }
   let ptys : Array[Ty] = match cv.ty {
     TFn(ps, _) => ps
     _ => []
   }
-  let noesc_mask = match callee_e {
-    LVar(cn, _) => pe.noescape_local_clos.get(cn).unwrap_or(0L)
-    _ => 0L
+  let noesc_mask = match clo_info {
+    Some((m, _)) => m
+    None => 0L
   }
   let l_args : Array[String] = []
   let mut i = 0
@@ -1359,7 +1336,7 @@ fn pir_emit_closure_call(pe : PirEmit, callee_e : LExpr, args : Array[LArg], ret
         let arg_noesc = i < 62 && ((noesc_mask >> i.to_int64()) & 1L) != 0L
         let av = match ae {
           LClosure(ps, rt, caps, body, sp, fty) if arg_noesc =>
-            pir_emit_closure_val(pe, ps, rt, caps, body, sp, fty, true)
+            pir_emit_closure_val_sym(pe, ps, rt, caps, body, sp, fty, true).0
           _ => pir_emit_expr_borrowed_pin(pe, ae, temps, true)
         }
         let pty = if i < ptys.length() { ptys[i] } else { av.ty }
