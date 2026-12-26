@@ -1859,6 +1859,9 @@ fn mg_path_edges(tc : TypeChecker, sb : MgShadowBuf, qual : String, mem : String
       }
     }
   }
+  if tc.methods.contains(qual + "::" + mem) && !edges.contains("m:" + qual + "::" + mem) {
+    edges.push("m:" + qual + "::" + mem)
+  }
   sb.path_cache.set(key, edges)
   edges
 }
@@ -2022,7 +2025,7 @@ fn mg_collect_edges_expr(
           let mut fn_key = ""
           match sb.top_defs.get(name) {
             Some(td) =>
-            if sh.length() == 0 || !mg_is_shadowed(sh, name) {
+            if sh.length() == 0 || !mg_is_shadowed(sh, name) || rm_contains(tc.resolved_method_calls, sp, RM_TAG_CALL_NONLOCAL) {
               if (td.bits & MG_TOP_CONST) != 0 {
                 edges.push(td.c_key)
               }
@@ -3727,7 +3730,7 @@ fn mg_callback_args(tc : TypeChecker, key : String) -> Int64 {
   if uc_has_fn(tc, fi.ret_ty) { return -1L }
   let mut args = 0L
   for i, t in fi.param_tys {
-    if fi.decl.params[i].is_move || t is TScope || t is TOption(TScope) { continue }
+    if fi.decl.params[i].is_move && (t is TFn(_, _) || !uc_holds_ptr(tc, t)) || t is TScope || t is TOption(TScope) { continue }
     if !ty_has_tparam(t) && is_send_ty_quick(tc, t) { continue }
     if i >= 63 { return -1L }
     if !tc.in_pass3 || uc_holds_ptr(tc, t) || !fact_holds(tc, name + ":u" + i.to_string()) {
@@ -3751,6 +3754,34 @@ fn mg_callback_reads(tc : TypeChecker, callbacks : MgTaint, e : Expr, arg : Int)
   let mask = callbacks.origins.get(key).unwrap_or("").to_int64().unwrap_or(-1L)
   let i = uc_slot(cal.fi.decl.params, 0, args, arg)
   i >= 0 && i < 63 && (mask & (1L << i.to_int64())) == 0L
+}
+
+///|
+/// Whether `key` (`Type::method` or free function name) can reach a C import
+/// taking a closure, per `mut_global_exports` (including `d:` default-arg owners).
+fn mg_has_cb_export(tc : TypeChecker, key : String) -> Bool {
+  if tc.mut_global_exports.length() == 0 { return false }
+  let set = match tc.mg_cb_export_set {
+    Some(s) => s
+    None => {
+      let s : Map[String, Bool] = Map([])
+      for k in tc.mut_global_exports.keys() {
+        if starts_with_str(k, "cb:") {
+          let (_, sym) = mg_split_first_colon(slice_str(k, 3, k.length()))
+          if starts_with_str(sym, "d:") {
+            let (owner, _) = mg_split_hash(slice_str(sym, 2, sym.length()))
+            if owner.length() > 0 { s.set(owner, true) }
+          } else if sym.length() > 0 {
+            s.set(sym, true)
+          }
+        }
+      }
+      tc.mg_cb_export_set = Some(s)
+      s
+    }
+  }
+  let target = (if has_qual_sep(key) { "m:" } else { "f:" }) + key
+  set.contains(target)
 }
 
 ///|
