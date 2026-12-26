@@ -34,7 +34,6 @@ if (!lean.includes(def.trim())) { console.error("FAIL: site/data/code/clamp.lean
 
 for f in \
   index.html \
-  invar/index.html \
   styles.css \
   site.mjs \
   _headers \
@@ -46,9 +45,7 @@ for f in \
   assets/inter.woff2 \
   assets/jetbrains-mono.woff2 \
   assets/pion-favicon.svg \
-  assets/invar-favicon.svg \
   assets/pion-icon.png \
-  assets/invar-icon.png \
   favicon.ico
 do
   if [ ! -f "$TMPD/dist/$f" ]; then

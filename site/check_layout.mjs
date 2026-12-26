@@ -1,4 +1,4 @@
-// Lays both generated pages out in headless Chrome / Chromium: nothing overflows or is cut, in English and Chinese, at
+// Lays the generated page out in headless Chrome / Chromium: nothing overflows or is cut, in English and Chinese, at
 // every width from a small phone to a large display; every picture loads; and what a visitor can press does its work.
 //   node site/check_layout.mjs <dist>
 // The browser is $PION_SITE_CHROME, else the first Chrome/Chromium found on this machine.
@@ -40,8 +40,12 @@ const types = {
   '.woff2': 'font/woff2',
 };
 
+// What stands in for invar.style: it says what it was asked for, and what it is told. This check asks nothing of the net.
+const WALL = '<!doctype html><title>wall</title><script>onmessage = (e) => { document.title = e.data.invarLang; parent.postMessage({ told: e.data.invarLang }, "*"); }; parent.postMessage({ asked: location.search }, "*"); if (!/quiet/.test(location.search)) parent.postMessage({ invar: "drawn" }, "*");</script>';
+
 const server = http.createServer((q, s) => {
   let p = decodeURIComponent(q.url.split('?')[0]);
+  if (p === '/__wall') { s.writeHead(200, { 'content-type': types['.html'] }); s.end(WALL); return; }
   if (p.endsWith('/')) p += 'index.html';
   const f = path.join(dist, path.normalize(p));
   if (!f.startsWith(dist)) { s.writeHead(403); s.end(); return; }
@@ -97,6 +101,7 @@ const connect = async () => {
     '--disable-backgrounding-occluded-windows',
     '--remote-debugging-port=0',
     '--use-mock-keychain',
+    '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1, EXCLUDE localhost',
     `--user-data-dir=${profile}`,
     'about:blank',
   ];
@@ -216,16 +221,15 @@ const LAYOUT = `(() => {
   return out;
 })()`;
 
-const PAGES = ['', 'invar/'];
 const WIDTHS = [1920, 1440, 1024, 768, 390, 320];
 
 const layouts = async () => {
   const p = await openPage();
   await p.motion('reduce');
-  for (const at of PAGES) for (const lang of ['en', 'zh']) {
+  for (const lang of ['en', 'zh']) {
     await p.size(WIDTHS[0]);
-    await p.open(`${at}?lang=${lang}`);
-    const where = `/${at} ${lang}`;
+    await p.open(`?lang=${lang}`);
+    const where = lang;
     if ((await p.ev('document.documentElement.lang')) !== (lang === 'zh' ? 'zh-CN' : 'en')) fail(`${where}: opened in another language`);
     for (const w of WIDTHS) {
       await p.size(w);
@@ -258,33 +262,62 @@ const presses = async () => {
   await p.ev("document.querySelector('#work [role=tab]').focus(); document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'End', bubbles: true }))");
   await p.until("document.activeElement === [...document.querySelectorAll('#work [role=tab]')].at(-1) && document.activeElement.getAttribute('aria-selected') === 'true'", 'End does not go to the last product');
 
-  // Language, kept for the next page.
+  // Language, kept for the next time.
   await press('.lang');
   await p.until("document.documentElement.lang === 'zh-CN' && document.querySelector('#work .cap a').textContent.startsWith('打开 ') && /系统编程语言/.test(document.title)", 'the page does not turn to Chinese');
-  await p.open('invar/');
-  if ((await p.ev('document.documentElement.lang')) !== 'zh-CN') fail('the language is not kept from page to page');
+  await p.open('');
+  if ((await p.ev('document.documentElement.lang')) !== 'zh-CN') fail('the language is not kept');
   await press('.lang');
-  await p.until("document.documentElement.lang === 'en' && document.querySelector('h1').textContent.startsWith('Invar draws')", 'the page does not turn back to English');
+  await p.until("document.documentElement.lang === 'en' && document.querySelector('h1').textContent.startsWith('Pion is')", 'the page does not turn back to English');
 
-  // Every look.
-  const looks = await p.ev("document.querySelectorAll('#looks [role=tab]').length");
-  for (let i = 1; i <= looks; i++) {
-    const q = `document.querySelectorAll('#looks [role=tab]')[${i % looks}]`;
-    await p.ev(`${q}.click()`);
-    await p.until(`(() => { const s = document.querySelectorAll('#looks .stage > *'); return s.length === 1 && s[0].src.endsWith('/' + ${q}.dataset.shot) && s[0].naturalWidth > 0; })()`, `look ${i % looks} does not show its picture`);
-  }
-
-  // Copying, and the way to Invar.
+  // Copying.
   await p.open('?lang=en');
   await p.ev("window.__copied = []; Object.defineProperty(navigator, 'clipboard', { value: { writeText: async (s) => { __copied.push(s); } } })");
   for (const id of ['prompt', 'cli']) {
     await press(`[data-from=${id}]`);
     await p.until(`__copied.at(-1) === document.getElementById('${id}').textContent && document.querySelector('[data-from=${id}] [role=status]').textContent === 'Copied'`, `${id} is not copied`);
   }
-  const went = p.loaded();
-  await press('#invar .plate');
-  await went;
-  if ((await p.ev('location.pathname')) !== '/invar/') fail('the picture of Invar does not lead to /invar/');
+};
+
+// The components of Invar UI: asked for as the reader comes near, over their picture once they are drawn, and told the
+// language as it is turned.
+const invar = async () => {
+  const p = await openPage();
+  await p.motion('reduce');
+  await p.size(1440);
+  const wall = "document.querySelector('#invar iframe')";
+  const near = async (src) => {
+    await p.open('?lang=en');
+    await p.ev(`window.__said = []; addEventListener('message', (e) => __said.push(e.data)); ${wall}.dataset.src = ${JSON.stringify(base.replace('127.0.0.1', 'localhost'))} + ${JSON.stringify(src)}`);
+    if (await p.ev(`${wall}.hasAttribute('src')`)) fail('the components are asked for before the reader comes near');
+    await p.ev(`${wall}.scrollIntoView({ block: 'center', behavior: 'instant' })`);
+  };
+  await near('__wall?wall=warm-paper');
+  await p.until(`${wall}.classList.contains('is-live') && getComputedStyle(${wall}).opacity === '1'`, 'the components do not come once they are drawn');
+  await p.until("__said.some((m) => m.asked === '?wall=warm-paper&lang=en')", 'the components are asked for in another language or look');
+  const hit = await p.ev(`(() => { const r = ${wall}.getBoundingClientRect(); return document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2) === ${wall}; })()`);
+  if (!hit) fail('something lies over the components');
+  await p.ev("__said.length = 0; document.querySelector('.lang').click()");
+  await p.until("__said.some((m) => m.told === 'zh')", 'the components are not told the language');
+  // At every width their picture has as many columns as they run in: three from 860, two from 540, else one.
+  for (const w of [320, 390, 579, 580, 760, 761, 791, 792, 1024, 1253, 1254, 1440, 1640, 1920]) {
+    await p.size(w);
+    const [room, of] = JSON.parse(await p.ev(`(() => {
+      const on = [...document.querySelectorAll('#invar source')].find((s) => matchMedia(s.media).matches);
+      return JSON.stringify([document.querySelector('.plate').getBoundingClientRect().width, (on ? on.srcset : document.querySelector('#invar img').getAttribute('src')).match(/invar-ui-([a-z]+)/)[1]]);
+    })()`));
+    const want = room >= 860 ? 'mid wide' : room >= 540 ? 'tablet' : 'narrow';
+    if (!want.split(' ').includes(of)) fail(`at ${w} the components have ${room}, and their picture is the ${of} one`);
+  }
+  await p.size(1440);
+  // Until they are drawn, and where they cannot be, their picture is there and nothing over it is pressed.
+  await near('__wall?wall=quiet');
+  await p.until("__said.some((m) => m.asked)", 'the quiet wall is not asked for');
+  // (nor by another who says so, nor told anything yet)
+  await p.ev("postMessage({ invar: 'drawn' }, '*'); document.querySelector('.lang').click(); new Promise((r) => setTimeout(r, 100))");
+  if (await p.ev("__said.some((m) => m.told)")) fail('the components are told the language before they are drawn');
+  if ((await p.ev(`getComputedStyle(${wall}).opacity + ${wall}.inert`)) !== '0true') fail('the components are shown before they are drawn');
+  await p.until("(() => { const i = document.querySelector('#invar .plate img'); return i.complete && i.naturalWidth > 0; })()", 'there is no picture of the components');
 };
 
 // With motion: the race runs for as long as the slowest build took, and a wipe leaves one product.
@@ -358,13 +391,13 @@ const moves = async () => {
     if (Math.abs((await p.ev('scrollY')) - y) > 1) fail(`a swipe on #${id} moves the page`);
   }
 
-  // At the end of each page, in a tall window too, every line is drawn whole.
-  for (const [w, h] of [[1440, 900], [1440, 1440], [1440, 2160], [390, 844]]) for (const at of PAGES) {
+  // At the end of the page, in a tall window too, every line is drawn whole.
+  for (const [w, h] of [[1440, 900], [1440, 1440], [1440, 2160], [390, 844]]) {
     await p.size(w, h);
-    await p.open(at + '?lang=en');
+    await p.open('?lang=en');
     await p.ev("scrollTo({ top: document.documentElement.scrollHeight, behavior: 'instant' }); new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))");
     const short = await p.ev("[...document.querySelectorAll('.faq details')].flatMap((d) => ['::before', '::after'].map((q) => getComputedStyle(d, q)).filter((s) => s.content !== 'none').map((s) => new DOMMatrix(s.transform).a)).filter((x) => x < 0.999)");
-    if (short.length) fail(`/${at} at ${w} by ${h} ends with lines drawn to ${short.join(', ')}`);
+    if (short.length) fail(`the page at ${w} by ${h} ends with lines drawn to ${short.join(', ')}`);
   }
 };
 
@@ -376,7 +409,7 @@ const turns = async () => {
   await p.open('?lang=en');
   // The language pressed twice at once: the second turn cuts the first short, and nothing is left behind.
   await p.ev("(() => { const b = document.querySelector('.lang'); b.click(); setTimeout(() => b.click(), 15); })()");
-  await p.until("document.documentElement.lang === 'en' && !document.documentElement.classList.contains('plain') && !document.getAnimations().some((a) => a.effect.pseudoElement?.startsWith('::view-transition'))", 'two quick turns of the language do not end');
+  await p.until("document.documentElement.lang === 'en' && !document.getAnimations().some((a) => a.effect.pseudoElement?.startsWith('::view-transition'))", 'two quick turns of the language do not end');
 };
 
 // Without the script the page still says everything.
@@ -384,16 +417,14 @@ const unscripted = async () => {
   const p = await openPage();
   await p.c('Emulation.setScriptExecutionDisabled', { value: true });
   await p.size(1440);
-  for (const at of PAGES) {
-    await p.open(at);
-    const hidden = await p.ev("[...document.querySelectorAll('h1, h2, main p')].filter((e) => !e.closest('details') && (!e.getBoundingClientRect().height || getComputedStyle(e).visibility === 'hidden')).map((e) => e.textContent.slice(0, 40))");
-    if (hidden.length) fail(`/${at} without scripts hides ${JSON.stringify(hidden)}`);
-  }
+  await p.open('');
+  const hidden = await p.ev("[...document.querySelectorAll('h1, h2, main p')].filter((e) => !e.closest('details') && (!e.getBoundingClientRect().height || getComputedStyle(e).visibility === 'hidden')).map((e) => e.textContent.slice(0, 40))");
+  if (hidden.length) fail(`the page without scripts hides ${JSON.stringify(hidden)}`);
 };
 
 try {
   await connect();
-  await Promise.all([layouts(), presses(), moves(), unscripted()]);
+  await Promise.all([layouts(), presses(), invar(), moves(), unscripted()]);
   await turns();
 } catch (e) {
   await die(e.stack || String(e));
@@ -404,4 +435,4 @@ if (fails.length) {
   for (const f of new Set(fails)) console.error(`FAIL: ${f}`);
   process.exit(1);
 }
-console.log(`PASS: both pages lay out at ${WIDTHS.join(', ')} px in English and Chinese; products, looks, language, copying, the race and the page without scripts`);
+console.log(`PASS: the page lays out at ${WIDTHS.join(', ')} px in English and Chinese; products, language, the components of Invar UI, copying, the race and the page without scripts`);

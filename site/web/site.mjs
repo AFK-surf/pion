@@ -1,4 +1,4 @@
-// Pion's site: language, the race, the picture lists, copying. Every page is complete without it.
+// Pion's site: language, the race, the lists, Invar UI, copying. The page is complete without it.
 
 const root = document.documentElement;
 const $$ = (q, el = document) => [...el.querySelectorAll(q)];
@@ -16,18 +16,13 @@ function setLanguage(zh) {
   for (const show of refreshers) show();
 }
 const refreshers = [];
-let turns = 0;
 let zhNow = root.lang === 'zh-CN';
 langButton?.addEventListener('click', () => {
   // What was asked for last, not what is shown: that comes a frame later.
   const to = zhNow = !zhNow;
   if (!document.startViewTransition || still.matches) return setLanguage(to);
-  // A second press ends the first turn early: only the last one takes the mark away.
-  const me = ++turns;
-  root.classList.add('plain');
-  const turn = document.startViewTransition(() => setLanguage(to));
-  turn.ready.catch(() => {});
-  turn.finished.catch(() => {}).finally(() => { if (me === turns) root.classList.remove('plain'); });
+  // (a second press ends the first turn early)
+  document.startViewTransition(() => setLanguage(to)).ready.catch(() => {});
 });
 
 // ── The race: three builds on one clock, at the speed they were measured ────
@@ -96,15 +91,7 @@ for (const sec of $$('.work')) {
       v.play().catch(() => {});
     }
   };
-  const picture = (i) => {
-    if (scenes.length) return [scenes[i], load(scenes[i])];
-    const img = new Image();
-    img.src = sec.dataset.assets + tabs[i].dataset.shot;
-    img.alt = tabs[i].dataset.alt;
-    return [img, img.decode().catch(() => {})];
-  };
   const away = (el) => {
-    if (!scenes.length) return el.remove();
     play(el, false);
     el.hidden = true;
     el.className = 'mock';
@@ -120,8 +107,8 @@ for (const sec of $$('.work')) {
     tabs[i].tabIndex = 0;
     stage.setAttribute('aria-labelledby', tabs[i].id);
     words();
-    const [next, ready] = picture(i);
-    await ready;
+    const next = scenes[i];
+    await load(next);
     if (me !== turn) return;
     // What is still there lies in the order it came, the last one shown on top, and the next one over it all.
     const old = [...stage.children].filter((o) => o !== next && !o.hidden).sort((a, b) => a.style.zIndex - b.style.zIndex);
@@ -129,7 +116,8 @@ for (const sec of $$('.work')) {
     next.getAnimations().forEach((a) => a.cancel());
     next.classList.add('is-new');
     next.style.zIndex = old.length;
-    if (scenes.length) { next.hidden = false; play(next, true); } else stage.append(next);
+    next.hidden = false;
+    play(next, true);
     if (!still.matches) {
       // The way the list runs: down beside it, across under it on a phone.
       const x = narrow.matches, time = { duration: x ? 520 : 760, easing: INOUT }, by = (n) => `translate${x ? 'X' : 'Y'}(${n}%)`;
@@ -147,8 +135,7 @@ for (const sec of $$('.work')) {
       // (the list alone: the page stays where it is)
       list.scrollTo({ left: list.scrollLeft + t.getBoundingClientRect().left - (list.clientWidth - t.offsetWidth) / 2, behavior: still.matches ? 'auto' : 'smooth' });
     });
-    if (scenes.length) t.addEventListener('pointerenter', () => load(scenes[i]), { once: true });
-    else t.addEventListener('pointerenter', () => { new Image().src = sec.dataset.assets + t.dataset.shot; }, { once: true });
+    t.addEventListener('pointerenter', () => load(scenes[i]), { once: true });
   });
   // On a phone the next one is a swipe away, but where the swipe scrolls code that is wider than the screen.
   let from = null;
@@ -176,6 +163,30 @@ for (const sec of $$('.work')) {
   });
   refreshers.push(words);
   if (zh()) words();
+}
+
+// ── Invar UI, running ───────────────────────────────────────────────────────
+// invar.style with nothing but its wall of components, over a picture of the same wall: asked for as the reader comes
+// near, shown once it says that it is drawn. Where it cannot run, or is not to be fetched, the picture stays.
+const wall = document.querySelector('.plate iframe');
+if (wall && !navigator.connection?.saveData) {
+  const home = () => new URL(wall.dataset.src).origin;
+  const zh = () => root.lang === 'zh-CN';
+  const say = () => { if (!wall.inert) wall.contentWindow.postMessage({ invarLang: zh() ? 'zh' : 'en' }, home()); };
+  addEventListener('message', (e) => {
+    if (e.source !== wall.contentWindow || e.origin !== home() || e.data?.invar !== 'drawn') return;
+    wall.inert = false;
+    // (the language may have been turned on its way here)
+    say();
+    wall.classList.add('is-live');
+  });
+  refreshers.push(say);
+  const near = new IntersectionObserver((e) => {
+    if (!e.some((x) => x.isIntersecting)) return;
+    near.disconnect();
+    wall.src = `${wall.dataset.src}&lang=${zh() ? 'zh' : 'en'}`;
+  }, { rootMargin: '400px 0px' });
+  near.observe(wall);
 }
 
 // ── Copying ─────────────────────────────────────────────────────────────────
