@@ -93,10 +93,19 @@ fi
 CC_BIN="${CC:-cc}"
 ASAN_LIB="${PION_RT_ASAN_LIB:-${PION_ASAN_RT_LIB:-$TMP_DIR/libpionrt_asan.a}}"
 if [ -s "$ASAN_LIB" ] || CC="$CC_BIN" sh "$ROOT_DIR/scripts/san-rt.sh" address "$ASAN_LIB"; then
+  # LeakSanitizer is unavailable on Darwin (Apple Clang ASan aborts on detect_leaks=1).
+  ASAN_OPTS="detect_leaks=1"
+  if [ "$(uname -s)" = "Darwin" ]; then
+    ASAN_OPTS="detect_leaks=0"
+  fi
   for MODE in "" --release; do
     PION_CACHE_DIR="$CAS_DIR/asan" "$PIONC" build $MODE --emit-staticlib "$TMP_DIR/libapp.a" "$APP"
-    "$CC_BIN" -fsanitize=address -Wl,--whole-archive "$TMP_DIR/libapp.a" -Wl,--no-whole-archive "$ASAN_LIB" -lm -lpthread -o "$TMP_DIR/app_asan"
-    check "ASan/LSan ${MODE:-dev}" "$(ASAN_OPTIONS=detect_leaks=1 "$TMP_DIR/app_asan")"
+    if [ "$(uname -s)" = "Darwin" ]; then
+      "$CC_BIN" -fsanitize=address -Wl,-force_load,"$TMP_DIR/libapp.a" "$ASAN_LIB" -lm -lpthread -o "$TMP_DIR/app_asan"
+    else
+      "$CC_BIN" -fsanitize=address -Wl,--whole-archive "$TMP_DIR/libapp.a" -Wl,--no-whole-archive "$ASAN_LIB" -lm -lpthread -o "$TMP_DIR/app_asan"
+    fi
+    check "ASan/LSan ${MODE:-dev}" "$(ASAN_OPTIONS="$ASAN_OPTS" "$TMP_DIR/app_asan")"
   done
 elif [ "${PION_REQUIRE_SANITIZERS:-0}" = 1 ]; then
   echo "FAIL: PION_REQUIRE_SANITIZERS=1 but cc -fsanitize=address is unavailable" >&2

@@ -58,6 +58,55 @@ expect() {
 expect_not() {
   if has_pat "$1" "$2"; then fail "$3: unexpected '$2' in: $1"; fi
 }
+# Drop every JSON `"file"` field (including nested `edits[].file`) so random
+# temp directory names never collide with negative assertions. Non-JSON lines
+# pass through with any non-empty path_prefix arguments replaced by `<PATH>`.
+strip_json_files() {
+  python3 -S -c '
+import json, os, sys
+
+def strip(v):
+    if isinstance(v, dict):
+        return {k: strip(x) for k, x in v.items() if k != "file"}
+    if isinstance(v, list):
+        return [strip(x) for x in v]
+    return v
+
+def emit_json(obj):
+    sys.stdout.buffer.write((json.dumps(strip(obj), ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8"))
+
+prefixes = []
+for p in sys.argv[1:]:
+    if len(p) <= 1:
+        continue
+    if p not in prefixes:
+        prefixes.append(p)
+    rp = os.path.realpath(p)
+    if len(rp) > 1 and rp not in prefixes:
+        prefixes.append(rp)
+prefixes.sort(key=len, reverse=True)
+
+raw = sys.stdin.buffer.read().decode("utf-8", "replace")
+s = raw.strip()
+if s.startswith(("{", "[")):
+    try:
+        emit_json(json.loads(s))
+        sys.exit(0)
+    except ValueError:
+        pass
+for line in raw.splitlines(True):
+    ls = line.strip()
+    if ls.startswith(("{", "[")):
+        try:
+            emit_json(json.loads(ls))
+            continue
+        except ValueError:
+            pass
+    for p in prefixes:
+        line = line.replace(p, "<PATH>")
+    sys.stdout.buffer.write(line.encode("utf-8"))
+' "$@"
+}
 CR=$(printf '\r')
 # Runs a built program; Windows consoles end lines with CRLF. Same text as
 # `"$@" | tr -d '\r'` inside `$(...)`, whose exit status is ignored too.
@@ -1090,9 +1139,11 @@ expect "$OUT" '"ok":true' "lint: a provider import used only by #derive is used"
 "$PIONC" fmt --check "$P" || fail "fmt --check on #derive / #json"
 OUT=$("$PIONC" query defs --json "$P")
 expect "$OUT" 'struct Conf { addr: String; port: Int } #derive(Json, Show) addr=#json(rename = \\"listen-addr\\") port=#json(default = default_port())' "query defs signature"
-expect_not "$OUT" 'd__' "query defs hides generated helpers"
+OUT_NOFILE=$(printf '%s' "$OUT" | strip_json_files)
+expect_not "$OUT_NOFILE" 'd__' "query defs hides generated helpers"
 OUT=$("$PIONC" query analyze --json "$P")
-expect_not "$OUT" 'd__' "query analyze hides generated helpers"
+OUT_NOFILE=$(printf '%s' "$OUT" | strip_json_files)
+expect_not "$OUT_NOFILE" 'd__' "query analyze hides generated helpers"
 expect_not "$OUT" '"col":10737' "query analyze has no synthesized columns"
 "$PIONC" extract-lean --out "$W/lean" --json "$P" > "$W/lean.json" || fail "extract-lean"
 expect "$(cat "$W/lean.json")" '"ok":true' "extract-lean ok"
@@ -1143,7 +1194,8 @@ expect "$OUT" 'add `#derive(Json)` to its declaration' "missing impl fix-it"
 expect "$OUT" '"line":10,"col":19,"code":"E_TYPE_MISMATCH","message":"`#json(default = ...)` value does not have the field'"'"'s type"' "default mismatch on the expression"
 expect "$OUT" 'generic `#derive(Json)` type, which has no trait impl yet: use `v.to_json_string()`' "generic misuse hint"
 expect_not "$OUT" '"col":10737' "no synthesized column reaches --json"
-expect_not "$OUT" 'd__' "no generated name reaches --json"
+OUT_NOFILE=$(printf '%s' "$OUT" | strip_json_files)
+expect_not "$OUT_NOFILE" 'd__' "no generated name reaches --json"
 
 # A derived method called from `#verify` code: the fix-it says it cannot be annotated.
 VER="$W/ver"
@@ -1179,7 +1231,8 @@ OUT=$("$PIONC" check --server "$P" < "$W/srv.in")
 [ "$(printf '%s\n' "$OUT" | grep -c 'E_DERIVE_UNSUPPORTED')" = "2" ] || fail "check --server overlays: $OUT"
 expect "$(printf '%s\n' "$OUT" | sed -n 3p)" '"id":3,"ok":true' "check --server fixed overlay"
 expect "$(printf '%s\n' "$OUT" | sed -n 4p)" '"id":4,"ok":true' "check --server baseline"
-expect_not "$OUT" 'E_DUP_DEF' "check --server never duplicates derived impls"
+OUT_NOFILE=$(printf '%s' "$OUT" | strip_json_files)
+expect_not "$OUT_NOFILE" 'E_DUP_DEF' "check --server never duplicates derived impls"
 
 # --- 3b) table-driven type shapes x attributes (shapes/gen.py) ---------------
 if command -v python3 >/dev/null 2>&1; then

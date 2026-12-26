@@ -39,7 +39,12 @@ if [ "${ASAN:-0}" = "1" ]; then
   chmod +x "$TMP/cc_asan"
   export PION_RT_LIB="$TMP/libpionrt_asan.a"
   export CC="$TMP/cc_asan"
-  export ASAN_OPTIONS="detect_leaks=1:abort_on_error=0:exitcode=23"
+  # LeakSanitizer is unavailable on Darwin (Apple Clang ASan aborts on detect_leaks=1).
+  if [ "$(uname -s)" = "Darwin" ]; then
+    export ASAN_OPTIONS="detect_leaks=0:abort_on_error=0:exitcode=23"
+  else
+    export ASAN_OPTIONS="detect_leaks=1:abort_on_error=0:exitcode=23"
+  fi
 fi
 
 T0="$(python3 -c 'import time; print(int(time.time()*1000))')"

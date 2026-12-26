@@ -14,6 +14,7 @@
 #   5. wlib <- wplain (no handles) <- wmix (handles): one generic's instances for
 #      the same types, emitted as weak symbols by both, keep wmix's release points.
 set -eu
+. "$(dirname -- "$0")/../lib.sh"
 
 PIONC="${1:?usage: run_e2e.sh <pionc>}"
 case "$PIONC" in
@@ -262,7 +263,8 @@ neg() {
   NEG="$("$PIONC" check --json "$TMP_DIR/neg.pion" || :)"
   printf '%s' "$NEG" | grep -q "\"code\":\"$2\"" || fail "neg $1 expected $2: $NEG"
   if "$PIONC" build -o "$TMP_DIR/neg" "$TMP_DIR/neg.pion" > "$TMP_DIR/neg.log" 2>&1; then fail "neg $1 built"; fi
-  if grep -q 'ICE' "$TMP_DIR/neg.log"; then fail "neg $1 reached the backend: $(cat "$TMP_DIR/neg.log")"; fi
+  NEG_BODY=$(strip_json_files "$TMP_DIR" < "$TMP_DIR/neg.log")
+  if printf '%s\n' "$NEG_BODY" | grep -q 'ICE'; then fail "neg $1 reached the backend: $(cat "$TMP_DIR/neg.log")"; fi
 }
 neg closure_var E_NOT_SEND 'let f = fn() -> Unit { ignore(w.is_alive()) }; scope(world, fn(c : Scope) -> Unit { spawn(c, f) })'
 neg closure_move E_NOT_SEND 'let f = fn() -> Unit { ignore(w.is_alive()) }; let ch : Channel[() -> Unit] = Channel::new(1); ignore(ch.send(move f))'
