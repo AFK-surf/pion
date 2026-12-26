@@ -150,7 +150,7 @@ const text = (s) => unescape(s.replace(/<[^>]*>/g, ''));
     if (`${b.readUInt32BE(16)}x${b.readUInt32BE(20)}` !== `${say(':width')}x${say(':height')}`) fail(`${pic} is not as big as the page says`);
     used.add(pic);
   }
-  for (const [, f] of read(dist, 'styles.css').matchAll(/assets\/([^)"']+)/g)) used.add(f);
+  for (const [, f] of home.match(/<style>([^]*?)<\/style>/)[1].matchAll(/assets\/([^)"']+)/g)) used.add(f);
   for (const f of fs.readdirSync(path.join(siteDir, 'web/assets'))) {
     if (!fs.existsSync(path.join(dist, 'assets', f))) fail(`web/assets/${f} is not shipped (delete it or use it)`);
     else if (!used.has(f)) fail(`web/assets/${f} is shipped, and nothing names it`);
