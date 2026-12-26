@@ -1401,3 +1401,33 @@ test "lint: L_DEBUG_ASSERT_IN_TEST is opt-in diagnostic-only and scopes to DTest
   lt_assert(prod_hits == 3, "expected 3 hits in prod.pion (incl. nested), got " + prod_hits.to_string())
   lt_assert(helper_hits == 4, "expected 4 hits in helper_test.pion, got " + helper_hits.to_string())
 }
+
+///|
+test "lint: Channel::send_via and recv_via must-check and debug_assert side effect" {
+  let src =
+  #|extern "C" fn c_s(ctx : Int64, ch : Ptr, v : Int64) -> Int64 = "c_s"
+  #|extern "C" fn c_r(ctx : Int64, ch : Ptr, out : Ptr) -> Int64 = "c_r"
+  #|fn f(ch : Channel[UInt64]) -> Unit {
+  #|  unsafe { ch.send_via(c_fn_ptr(c_s), 0L, 1UL) }
+  #|  let _ = unsafe { ch.send_via(c_fn_ptr(c_s), 0L, 2UL) }
+  #|  unsafe { ch.send_via(c_fn_ptr(c_s), 0L, 3UL) } |> ignore
+  #|  debug_assert(unsafe { ch.send_via(c_fn_ptr(c_s), 0L, 4UL) } == 0L)
+  #|  debug_assert(unsafe { ch.recv_via(c_fn_ptr(c_r), 0L) } is Ok(_))
+  #|}
+  let ds = lt_lint_one(src)
+  lt_assert(lt_lines_of(ds, "L_IGNORED_MUST_CHECK") == [4], check_result_to_json(ds))
+  lt_assert(!lt_has_code(ds, "L_REDUNDANT_DISCARD"), check_result_to_json(ds))
+  lt_assert(lt_lines_of(ds, "L_DEBUG_ASSERT_SIDE_EFFECT") == [7, 8], check_result_to_json(ds))
+  // In an `unsafe fn` (or a longer `unsafe` block) the call is a statement of its own.
+  let own =
+  #|extern "C" fn c_s(ctx : Int64, ch : Ptr, v : Int64) -> Int64 = "c_s"
+  #|unsafe fn g(ch : Channel[UInt64]) -> Unit {
+  #|  ch.send_via(c_fn_ptr(c_s), 0L, 1UL)
+  #|  let _ = ch.send_via(c_fn_ptr(c_s), 0L, 2UL)
+  #|  ch.send_via(c_fn_ptr(c_s), 0L, 3UL)
+  #|}
+  let own_ds = lt_lint_one(own)
+  let own_js = check_result_to_json(own_ds)
+  lt_assert(lt_lines_of(own_ds, "L_IGNORED_MUST_CHECK") == [3, 5] && own_js.contains("`Channel::send_via` result"), own_js)
+  lt_assert(!lt_has_code(own_ds, "L_REDUNDANT_DISCARD"), own_js)
+}

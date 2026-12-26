@@ -43,17 +43,26 @@
 
 ///|
 /// Must-check values: dropping one silently loses an outcome.
-/// - `ch.send(v)` on a `Channel[T]`: `false` means the channel was closed and
-///   `v` was never delivered;
+/// - `ch.send(v)` / `ch.send_via(fp, ctx, v)` on a `Channel[T]`: `false` /
+///   non-zero means the value was never delivered;
 /// - any `Result[T, E]`.
 /// Shared by L_IGNORED_MUST_CHECK (reports the bare statement) and
 /// L_REDUNDANT_DISCARD (keeps `let _ = ...` / `|> ignore` of such a value), so
 /// the two rules never disagree on one statement.
 fn lint_is_must_check_expr(tc : TypeChecker, e : Expr) -> Bool {
   match e {
-    EMethodCall(obj, "send", args, _) if args.length() == 1 =>
+    EMethodCall(obj, m, args, _) if (m == "send" && args.length() == 1) || (m == "send_via" && args.length() == 3) =>
     match tc_expr_ty_get(tc, expr_span(obj)) {
       Some(TChannel(_)) => return true
+      _ => ()
+    }
+    EBlock(ss, _) if ss.length() == 1 =>
+    match ss[0] {
+      SExpr(EMethodCall(obj, "send_via", args, _), _) if args.length() == 3 =>
+      match tc_expr_ty_get(tc, expr_span(obj)) {
+        Some(TChannel(_)) => return true
+        _ => ()
+      }
       _ => ()
     }
     _ => ()
@@ -1351,20 +1360,37 @@ fn af_unit_ret(t : TypeExpr) -> Bool {
 
 ///|
 fn af_report_must_check(ctx : AfCtx, e : Expr) -> Unit {
-  let is_send = match e {
-    EMethodCall(_, "send", _, _) => true
-    _ => false
+  let inner = match e {
+    EBlock(ss, _) if ss.length() == 1 =>
+      match ss[0] {
+        SExpr(x, _) => x
+        _ => e
+      }
+    _ => e
   }
-  let what = if is_send { "`Channel::send` result (`false`: the channel is closed and the value was dropped)" } else { "`Result`" }
+  let kind = match inner {
+    EMethodCall(_, "send", _, _) => 1
+    EMethodCall(_, "send_via", _, _) => 2
+    _ => 0
+  }
+  let what = if kind == 1 {
+    "`Channel::send` result (`false`: the channel is closed and the value was dropped)"
+  } else if kind == 2 {
+    "`Channel::send_via` result (non-zero: the value was not delivered)"
+  } else {
+    "`Result`"
+  }
   ctx.out.push(
     diag_new(
       expr_span(e),
       "L_IGNORED_MUST_CHECK",
       "this " + what + " is silently dropped",
       "checked value",
-      "ignored " + (if is_send { "`Bool` from `send`" } else { "`Result`" }),
-      if is_send {
+      "ignored " + (if kind == 1 { "`Bool` from `send`" } else if kind == 2 { "`Int64` from `send_via`" } else { "`Result`" }),
+      if kind == 1 {
         "check it (`if !ch.send(v) { ... }`), or write `let _ = ch.send(v)` when a closed channel is fine"
+      } else if kind == 2 {
+        "check it (`if ch.send_via(fp, ctx, v) != 0L { ... }`), or write `let _ = ch.send_via(...)` when ignoring failure is intended"
       } else {
         "handle it with `match` / `?`, or write `let _ = ...` when the error is intentionally ignored"
       },
@@ -2320,7 +2346,7 @@ fn da_builtin(d : DaCtx, obj : Expr, m : String, args : Array[Expr], offset : In
   match pur_ty(d.env, obj) {
     Some(t) => {
       let changes = match t {
-        TChannel(_) => pur_str_in(m, ["send", "recv", "try_send", "try_recv", "close"])
+        TChannel(_) => pur_str_in(m, ["send", "recv", "try_send", "try_recv", "send_via", "recv_via", "close"])
         TMutex(_) => m == "lock" || m == "unlock"
         TAtomicInt => pur_str_in(m, ["store", "fetch_add", "fetch_sub", "swap", "compare_exchange"])
         _ => pur_is_builtin_recv(t) && (pur_is_mutating_builtin_method(m) || pur_is_effect_builtin_method(m))

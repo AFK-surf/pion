@@ -1669,3 +1669,42 @@ test "stub PIR reuse preserves into and repeated method and path taint" {
   let (_, json, ds) = check_one(src + "\n" + spawn_src)
   assert_true(mg_test_has_not_send(ds), json)
 }
+
+///|
+test "mut_global: Channel::send_via checks value arg index 2 not c_fn_ptr" {
+  let hdr =
+    #|extern "C" fn q_send(ctx : Int64, ch : Ptr, v : Int64) -> Int64 = "q_send"
+    #|let G : Array[Int] = []
+  let bad = hdr +
+    #|pub fn f(ch : Channel[() -> Unit]) -> Int64 {
+    #|  let cb = fn() -> Unit { G.push(1) }
+    #|  unsafe { ch.send_via(c_fn_ptr(q_send), 1L, move cb) }
+    #|}
+  let (_, j_bad, d_bad) = check_one(bad)
+  assert_true(mg_test_has_not_send(d_bad), "send_via must reject global-mutating closure: " + j_bad)
+  let good = hdr +
+    #|pub fn f(ch : Channel[() -> Int]) -> Int64 {
+    #|  let cb = fn() -> Int { 7 }
+    #|  unsafe { ch.send_via(c_fn_ptr(q_send), 1L, move cb) }
+    #|}
+  let (ok_g, j_g, _) = check_one(good)
+  assert_true(ok_g, "send_via must allow pure closure: " + j_g)
+  // The closure reaches the global only through the `T::mk` its caller picks.
+  let via_trait = hdr +
+    #|pub trait Mk {
+    #|  fn mk() -> Self
+    #|}
+    #|impl Mk for Int {
+    #|  fn mk() -> Int {
+    #|    G.push(1)
+    #|    G.length()
+    #|  }
+    #|}
+    #|fn put[T : Mk](ch : Channel[() -> Unit], _w : T) -> Int64 {
+    #|  let cb = fn() -> Unit { let _ : T = T::mk() }
+    #|  unsafe { ch.send_via(c_fn_ptr(q_send), 1L, move cb) }
+    #|}
+    #|pub fn f(ch : Channel[() -> Unit]) -> Int64 { put(ch, 1) }
+  let (_, j_t, d_t) = check_one(via_trait)
+  assert_true(mg_test_has_not_send(d_t), "send_via must follow T::mk to the global: " + j_t)
+}

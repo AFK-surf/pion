@@ -4647,7 +4647,10 @@ pub fn xpkg_pub_syms_from_pkg(pkg : Package) -> XpkgPubSyms {
             mi = mi + 1
           }
         }
-        DExternFn(ed) => if !ed.has_body && ed.vararg_from < 0 && qbe_relaxed_map_op(ed.c_symbol) != "" { xpkg_callees.set(ed.name, true) }
+        DExternFn(ed) => {
+          if !ed.has_body && ed.vararg_from < 0 && qbe_relaxed_map_op(ed.c_symbol) != "" { xpkg_callees.set(ed.name, true) }
+          if ed.vararg_from < 0 { xpkg_callees.set("cfn:" + ed.name, false) }
+        }
         DConst(cd) => {
           if xpkg_table_decl(cd) { tables.set(cd.name, true) }
           if cd.is_pub {
@@ -5060,6 +5063,31 @@ fn xpkg_pat_link_safe(
 }
 
 ///|
+fn xpkg_is_cfn_ptr_call(view : XpkgSymView, callee : Expr, args : Array[Expr]) -> Bool {
+  if !(callee is EIdent("c_fn_ptr", _)) || args.length() != 1 { return false }
+  match view.tc {
+    Some(tc) => if tc.fns.contains("c_fn_ptr") { return false }
+    None => ()
+  }
+  match args[0] {
+    EIdent(en, _) =>
+      match view.pkg_syms {
+        Some(s) => !s.pub_fns.contains("c_fn_ptr") && s.xpkg_callees.contains("cfn:" + en)
+        None => match view.tc { Some(tc) => match tc.extern_fns.get(en) { Some(e) => e.decl.vararg_from < 0; None => false }; None => false }
+      }
+    EPath(q, m, _) =>
+      match view.tc {
+        Some(tc) => match resolve_alias_pkg(tc, q) {
+          Some(ipkg) => match ipkg.tc.extern_fns.get(m) { Some(e) => e.decl.is_pub && e.decl.vararg_from < 0; None => false }
+          None => false
+        }
+        None => false
+      }
+    _ => false
+  }
+}
+
+///|
 fn xpkg_expr_link_safe_ex(
   view : XpkgSymView,
   e : Expr,
@@ -5129,6 +5157,7 @@ fn xpkg_expr_link_safe_ex(
       true
     }
     ECall(callee, args, _) => {
+      if xpkg_is_cfn_ptr_call(view, callee, args) { return true }
       let callee_ok = match callee {
         EIdent(cn, _) =>
           xpkg_is_builtin_fn(cn) ||

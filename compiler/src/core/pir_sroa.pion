@@ -217,7 +217,16 @@ fn pir_emit_block_returning(pe : PirEmit, blk : LBlock, is_top~ : Bool = false) 
   if tail_kind != 0 {
     let flat_cleanup : Array[String] = []
     let eph_cleanup : Array[String] = []
-    let _ = pir_emit_stmts_seq(pe, blk.stmts, blk.tail, flat_cleanup, eph_cleanup, emit_limit=n - 1)
+    let rvia_ret = pe.is_sret && tail_kind == 3 && n >= 2 && qbe_recv_via_match_parts(g, blk.stmts[n - 2], blk.stmts[n - 1], mut_vars=Some(pe.mut_vars)) is Some(_)
+    let _ = pir_emit_stmts_seq(pe, blk.stmts, blk.tail, flat_cleanup, eph_cleanup, emit_limit=if rvia_ret { n - 2 } else { n - 1 })
+    if !g.block_term && rvia_ret {
+      if !qbe_try_emit_chan_recv_via_match_into(pe, blk.stmts[n - 2], blk.stmts[n - 1], true, blk.stmts, n, blk.tail, []) {
+        panic("pir internal error: rvia_ret fusion failed")
+      }
+      pir_end_block_borrows(pe, None, flat_cleanup, eph_cleanup, false)
+      pir_tl_trunc(g, tl_mark)
+      return
+    }
     if !g.block_term {
       match blk.stmts[n - 1] {
         LSCall(_, _, CItem(key, targs, dicts), args, _, _, sp) => {
@@ -489,6 +498,7 @@ fn pir_try_emit_pop_opt_stack_agg(
 ) -> Bool {
   let g = pe.g
   let bname = match callee { CBuiltin(n) => n; _ => return false }
+  if qbe_try_emit_chan_recv_via_stack_agg(pe, bname, args, dest, ty) { return true }
   if (bname == "Pion.Channel.try_recv" && args.length() == 1) ||
     (bname == "Pion.Channel.recv_timeout" && args.length() == 2) {
     if !pe.noescape_local_aggs.get(dest).unwrap_or(false) || pe.rc_scopes.length() == 0 ||
@@ -996,6 +1006,7 @@ fn pir_collect_agg_cands_pass1(
             CBuiltin(bname) if (args.length() == 1 && (pir_parse_opt_builtin(bname, ty) ||
               ((bname == "Pion.Array.pop" || bname == "Pion.Channel.recv") &&
                 qbe_sret_result_tys(g, subst_ty(ty, g.cur_type_subst)) is Some(_)))) ||
+              (bname == "Pion.Channel.recv_via" && args.length() == 3 && qbe_sret_result_tys(g, subst_ty(ty, g.cur_type_subst)) is Some(_)) ||
               ((bname == "Pion.Array.get" ||
                 bname == "Pion.FixedArray.get" ||
                 bname == "Pion.ImmArray.get") &&
@@ -1046,7 +1057,7 @@ fn pir_collect_agg_cands_pass1(
       }
       LSMatch(_, sty, arms, mdest, mty) => {
         if mdest.length() > 0 && !mut_vars.contains(mdest) && !cand_set.contains(mdest) {
-          if qbe_wide_branch_arms_ok(g, mty, arms, mut_vars) {
+          if qbe_wide_branch_arms_ok(g, mty, arms, mut_vars) || qbe_chan_recv_via_match_cand_ok(g, lg, blk.stmts, i, mut_vars) {
             cand_set.set(mdest, false); cand_order.push(mdest)
           } else if qbe_sret_val_struct_pod(g, mty) is Some(_) || qbe_stack_sum_arms_ok(g, mty, arms, mut_vars) {
             cand_set.set(mdest, true); cand_order.push(mdest)

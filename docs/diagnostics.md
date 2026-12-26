@@ -1533,7 +1533,7 @@ pub fn run_steps() -> Int {
 
 A `let _ = <call>` or `<expr> |> ignore` explicitly discards a non-must-check value that a bare statement already drops.
 
-Only must-check values must be discarded explicitly (`Result`, required by `E_UNHANDLED_RESULT`, and `Channel::send`, required by `L_IGNORED_MUST_CHECK`). `pionc lint --fix` deletes the `let _ = ` prefix or the ` |> ignore` suffix. `let _ = <ident>` / `<ident> |> ignore`, annotated `let _ : T = ...` (static type assertions), must-check values (`Result`, `Channel::send`), values whose type is unknown or diverging, dead values `L_UNUSED_RESULT` would report as bare statements (a pure call such as `let _ = xs.length()` keeps its discard), initializers that do not start with a plain name (literals, `(...)`, `if`, `match`, blocks), a locally bound `ignore` (including `if x is Some(ignore)`), and tail statements of blocks other than loop and `test` bodies (including `-> Unit` fn bodies, whose tail is checked against `Unit`) are never reported.
+Only must-check values must be discarded explicitly (`Result`, required by `E_UNHANDLED_RESULT`, and `Channel::send` / `Channel::send_via`, required by `L_IGNORED_MUST_CHECK`). `pionc lint --fix` deletes the `let _ = ` prefix or the ` |> ignore` suffix. `let _ = <ident>` / `<ident> |> ignore`, annotated `let _ : T = ...` (static type assertions), must-check values (`Result`, `Channel::send`, `Channel::send_via`), values whose type is unknown or diverging, dead values `L_UNUSED_RESULT` would report as bare statements (a pure call such as `let _ = xs.length()` keeps its discard), initializers that do not start with a plain name (literals, `(...)`, `if`, `match`, blocks), a locally bound `ignore` (including `if x is Some(ignore)`), and tail statements of blocks other than loop and `test` bodies (including `-> Unit` fn bodies, whose tail is checked against `Unit`) are never reported.
 
 ```pion before
 fn tick(log : Array[Int], n : Int) -> Int {
@@ -1655,9 +1655,9 @@ pub fn adopt(sp : Strong[Parent]) -> Int {
 
 ### L_IGNORED_MUST_CHECK
 
-An expression statement drops a must-check value (`Channel::send`'s `Bool` or an uncovered `Result`).
+An expression statement drops a must-check value (`Channel::send`'s `Bool`, `Channel::send_via`'s `Int64` or an uncovered `Result`).
 
-`Channel::send` returns `false` when the channel was closed and the value was never delivered, and some `Result` positions are not covered by the checker's `E_UNHANDLED_RESULT`. Check it, or discard it explicitly with `let _ = ...` / `... |> ignore` when the outcome really does not matter. The same predicate exempts those explicit discards from `L_REDUNDANT_DISCARD`, so the two rules never disagree on one statement.
+`Channel::send` returns `false` when the channel was closed and the value was never delivered, `Channel::send_via` returns the C callee's non-zero code when it did not take the value, and some `Result` positions are not covered by the checker's `E_UNHANDLED_RESULT`. Check it, or discard it explicitly with `let _ = ...` / `... |> ignore` when the outcome really does not matter. The same predicate exempts those explicit discards from `L_REDUNDANT_DISCARD`, so the two rules never disagree on one statement.
 
 ```pion before
 pub fn produce(ch : Channel[Int], n : Int) -> Unit {

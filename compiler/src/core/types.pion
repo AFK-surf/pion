@@ -10081,22 +10081,29 @@ fn check_method_call(
     TChannel(known) => {
       let elem = if known is TError { TInt } else { known }
       if known is TError && method_name != "close" && method_name != "try_drain" { tc_default_channel(tc, env, obj) }
-      if method_name == "send" || method_name == "try_send" {
+      if method_name == "send" || method_name == "try_send" || method_name == "send_via" {
+        let is_via = method_name == "send_via"
+        let want_n = if is_via { 3 } else { 1 }
+        if is_via {
+          tc_require_unsafe(tc, env, sp, "pointer", "Channel::send_via")
+        }
         mg_mark_expr_boundary(tc, sp, 0L, 1)
-        if args.length() != tc_method_params1(params, elem) {
-          tc_check_arg_values(tc, env, args, 1)
+        if args.length() != (if is_via { want_n } else { tc_method_params1(params, elem) }) {
+          tc_check_arg_values(tc, env, args, if is_via { 0 } else { 1 })
           tc_err(
             tc,
             sp,
             "E_ARITY_MISMATCH",
-            "`Channel::" + method_name + "` expects 1 argument, got " + args.length().to_string(),
-            "1 argument",
+            "`Channel::" + method_name + "` expects " + want_n.to_string() + (if is_via { " arguments, got " } else { " argument, got " }) + args.length().to_string(),
+            want_n.to_string() + (if is_via { " arguments" } else { " argument" }),
             args.length().to_string() + " arguments",
-            "pass the value to send, e.g. `ch." + method_name + "(v)`",
+            if is_via { "pass `(c_fn_ptr(ext_fn), ctx, v)`" } else { "pass the value to send, e.g. `ch." + method_name + "(v)`" },
           )
+        } else if is_via {
+          tc_check_chan_via_head(tc, env, method_name, args[0], args[1], true)
         }
-        if args.length() >= 1 {
-          let arg = args[0]
+        if args.length() >= want_n {
+          let arg = if is_via { args[2] } else { args[0] }
           let move_ident_name = match arg {
             EMove(EIdent(mn, _), _) => mn
             _ => ""
@@ -10167,7 +10174,25 @@ fn check_method_call(
             }
           }
         }
-        return if method_name == "try_send" { TResult(TBool, TUnit) } else { TBool }
+        return if method_name == "try_send" { TResult(TBool, TUnit) } else if method_name == "send_via" { TInt64 } else { TBool }
+      }
+      if method_name == "recv_via" {
+        tc_require_unsafe(tc, env, sp, "pointer", "Channel::recv_via")
+        if args.length() != 2 {
+          tc_check_arg_values(tc, env, args, 0)
+          tc_err(
+            tc,
+            sp,
+            "E_ARITY_MISMATCH",
+            "`Channel::recv_via` expects 2 arguments, got " + args.length().to_string(),
+            "2 arguments",
+            args.length().to_string() + " arguments",
+            "pass `(c_fn_ptr(ext_fn), ctx)`",
+          )
+        } else {
+          tc_check_chan_via_head(tc, env, method_name, args[0], args[1], false)
+        }
+        return TResult(elem, TInt64)
       }
       if method_name == "recv" {
         check_no_args(tc, env, method_name, args, sp)
@@ -11566,12 +11591,80 @@ fn tc_builtin_method_names(recv_ty : Ty) -> Array[String] {
     TMap(_, _) => ["clear", "contains", "copy", "get", "is_empty", "keys", "length", "remove", "set"]
     TOption(_) => ["is_none", "is_some", "unwrap_or"]
     TResult(_, _) => ["is_err", "is_ok", "unwrap_or"]
-    TChannel(_) => ["close", "recv", "recv_timeout", "send", "try_drain", "try_recv", "try_send"]
+    TChannel(_) => ["close", "recv", "recv_timeout", "recv_via", "send", "send_via", "try_drain", "try_recv", "try_send"]
     TMutex(_) => ["lock", "replace", "replace_with", "set", "unlock", "update", "with_lock"]
     TAtomicInt => ["fetch_add", "load", "store"]
     TStrong(_) => ["downgrade", "get"]
     TWeak(_) => ["is_alive", "upgrade"]
     _ => []
+  }
+}
+
+///| Resolves the single argument of `c_fn_ptr(...)` to an `ExternFnInfo`, emitting diagnostics on error.
+fn tc_resolve_c_fn_ptr(tc : TypeChecker, env : Env, target : Expr) -> Option[ExternFnInfo] {
+  match target {
+    EIdent(tname, tsp) =>
+      match tc.extern_fns.get(tname) {
+        Some(ei) => {
+          tc_record_fn_ref(tc, tsp, tc_qualify_local_name(tc, tname))
+          Some(ei)
+        }
+        None => {
+          tc_err(tc, tsp, "E_TYPE_MISMATCH", "`c_fn_ptr` target `" + tname + "` is not an `extern \"C\" fn`", "extern \"C\" fn", tname, "c_fn_ptr requires an extern \"C\" fn")
+          None
+        }
+      }
+    EPath(alias_name, mem, psp) =>
+      match resolve_pkg_for_lookup(tc, alias_name, env.in_default_arg) {
+        Some(ipkg) =>
+          match ipkg.tc.extern_fns.get(mem) {
+            Some(ei) =>
+              if !ei.decl.is_pub && !env.in_default_arg {
+                tc_err(tc, psp, "E_PRIVATE_SYMBOL", "extern function `" + alias_name + "::" + mem + "` is private", "pub extern \"C\" fn", "private extern \"C\" fn", "mark `" + mem + "` as `pub extern \"C\" fn`")
+                None
+              } else {
+                tc_record_fn_ref(tc, psp, ipkg.name + "::" + mem)
+                Some(qualify_extern_fn_info(ipkg, ei))
+              }
+            None => {
+              tc_err(tc, psp, "E_TYPE_MISMATCH", "`c_fn_ptr` target `" + alias_name + "::" + mem + "` is not an `extern \"C\" fn`", "extern \"C\" fn", alias_name + "::" + mem, "c_fn_ptr requires an extern \"C\" fn")
+              None
+            }
+          }
+        None => {
+          tc_err(tc, psp, "E_TYPE_MISMATCH", "`c_fn_ptr` target `" + alias_name + "::" + mem + "` is not an `extern \"C\" fn`", "extern \"C\" fn", alias_name + "::" + mem, "c_fn_ptr requires an extern \"C\" fn")
+          None
+        }
+      }
+    _ => {
+      tc_err(tc, expr_span(target), "E_TYPE_MISMATCH", "`c_fn_ptr` target must be an `extern \"C\" fn` name", "extern \"C\" fn", "expression", "c_fn_ptr requires an extern \"C\" fn")
+      None
+    }
+  }
+}
+
+///| Validates the `(c_fn_ptr(ext_fn), ctx)` head arguments of `Channel::send_via` / `Channel::recv_via`.
+fn tc_check_chan_via_head(tc : TypeChecker, env : Env, mname : String, fn_arg : Expr, ctx_arg : Expr, is_send : Bool) -> Unit {
+  let want_sig = if is_send { "extern \"C\" fn(Int64, Ptr, Int64) -> Int64" } else { "extern \"C\" fn(Int64, Ptr, Ptr) -> Int64" }
+  match fn_arg {
+    ECall(EIdent("c_fn_ptr", _), cargs, _) if !tc.fns.contains("c_fn_ptr") && env_lookup(env, "c_fn_ptr") is None && cargs.length() == 1 =>
+      match tc_resolve_c_fn_ptr(tc, env, cargs[0]) {
+        Some(ei) => {
+          let arg2_ok = if is_send { ei.param_tys.length() == 3 && ei.param_tys[2] is TInt64 } else { ei.param_tys.length() == 3 && ei.param_tys[2] is TPtr }
+          if ei.decl.vararg_from >= 0 || ei.param_tys.length() != 3 || !(ei.param_tys[0] is TInt64) || !(ei.param_tys[1] is TPtr) || !arg2_ok || !(ei.ret_ty is TInt64) {
+            tc_err(tc, expr_span(fn_arg), "E_TYPE_MISMATCH", "`Channel::" + mname + "` requires a non-variadic `" + want_sig + "`", want_sig, ei.decl.name, "declare a non-variadic `" + want_sig + "` and pass it via `c_fn_ptr(...)`")
+          }
+        }
+        None => ()
+      }
+    _ => {
+      let _ = check_expr(tc, env, fn_arg, Some(TPtr))
+      tc_err(tc, expr_span(fn_arg), "E_TYPE_MISMATCH", "`Channel::" + mname + "` first argument must be `c_fn_ptr(ext_fn)`", "c_fn_ptr(ext_fn)", "expression", "pass `c_fn_ptr(ext_fn)` where `ext_fn` is a non-variadic `" + want_sig + "`")
+    }
+  }
+  let cty = check_expr(tc, env, ctx_arg, Some(TInt64))
+  if !ty_compat(TInt64, cty) {
+    tc_err(tc, expr_span(ctx_arg), "E_TYPE_MISMATCH", "`Channel::" + mname + "` context argument type mismatch", "Int64", ty_to_string(cty), "pass an `Int64` context value")
   }
 }
 
