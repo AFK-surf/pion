@@ -763,7 +763,7 @@ test "reverse and deferred type checking preserves uniqueness ordering" {
     "FPc: tri2 leading eager alias + reassign before deferred closure",
     hdr + "pub fn f() -> Unit { let keep : Array[Box] = []; let mut b = Box::{ n: 1 }; tri2(alias_int(keep, b), { b = Box::{ n: 2 }; 1 }, fn(x) { ignore(x) }, 1); ignore(Mutex::new(move b)) }\n",
   )
-  // 9. [R4 UniqSnap stale-reference fixes] infer_refine_binding replaces env.sc.binds[slot];
+  // 9. [R4 UniqSnap stale-reference fixes] infer_refine_binding previously replaced env.sc.binds[slot];
   // UniqSnap must read/write env.sc.binds[slot] directly instead of caching VarBinding refs.
   cf_expect_only(
     "R4 P0-a: bin == Ok(xs.push) vs rd(closure captures xs.length) then Mutex::new(move xs)",
@@ -786,6 +786,82 @@ test "reverse and deferred type checking preserves uniqueness ordering" {
   cf_expect_only(
     "R4 P2-1: if branch captures xs.length while else refines xs via push",
     hdr + "pub fn f(q : Bool, hold : Array[() -> Int]) -> Unit { let xs = []; if q { hold.push(fn() { xs.length() }) } else { xs.push(1) }; ignore(Mutex::new(move xs)) }\n",
+    "E_NOT_SEND",
+  )
+  // 10. [In-place VarBinding.ty & match guard persistence]
+  cf_expect_only(
+    "SAssign pending binding refined in rhs keeps live uniqueness",
+    hdr + "pub fn f() -> Unit { let keep : Array[Array[Int]] = [[0]]; let mut xs = []; xs = { xs.push(1); keep[0] }; ignore(Mutex::new(move xs)) }\n",
+    "E_NOT_SEND",
+  )
+  cf_expect_only(
+    "SAssign pending binding refined in rhs checks live type",
+    hdr + "pub fn f() -> Unit { let mut xs = []; xs = { xs.push(1); [\"str\"] } }\n",
+    "E_TYPE_MISMATCH",
+  )
+  cf_expect_ok(
+    "SAssign pending binding refined in rhs accepts fresh same-type value",
+    hdr + "pub fn f() -> Unit { let mut xs = []; xs = { xs.push(1); [2] }; ignore(Mutex::new(move xs)) }\n",
+  )
+  cf_expect_only(
+    "match guard alias persists to later arm",
+    hdr + "pub fn f(q : Int) -> Unit { let keep : Array[Box] = []; let out : Array[Mutex[Box]] = []; let b = Box::{ n: 1 }; match q { 0 if alias_int(keep, b) == 1 => (); _ => ignore(move_int(out, move b)) } }\n",
+    "E_NOT_SEND",
+  )
+  cf_expect_only(
+    "match guard direct push invalidation persists to later arm",
+    hdr + "pub fn f(q : Int) -> Unit { let keep : Array[Box] = []; let out : Array[Mutex[Box]] = []; let b = Box::{ n: 1 }; match q { 0 if { keep.push(b); true } => (); _ => ignore(move_int(out, move b)) } }\n",
+    "E_NOT_SEND",
+  )
+  cf_expect_only(
+    "match guard closure capture persists to later arm",
+    hdr + "pub fn f(q : Int) -> Unit { let hold : Array[() -> Int] = []; let out : Array[Mutex[Box]] = []; let b = Box::{ n: 1 }; match q { 0 if { hold.push(fn() { b.n }); true } => (); _ => ignore(move_int(out, move b)) } }\n",
+    "E_NOT_SEND",
+  )
+  cf_expect_only(
+    "match guard forward-declared ask persists to later arm",
+    hdr + "pub fn f(q : Int) -> Unit { let keep : Array[Box] = []; let out : Array[Mutex[Box]] = []; let b = Box::{ n: 1 }; match q { 0 if fwd_alias(keep, b) == 1 => (); _ => ignore(move_int(out, move b)) } }\nfn fwd_alias(keep : Array[Box], b : Box) -> Int { keep.push(b); 1 }\n",
+    "E_NOT_SEND",
+  )
+  cf_expect_ok(
+    "match guard pure field read keeps uniqueness for later arm",
+    hdr + "pub fn f(q : Int) -> Unit { let out : Array[Mutex[Box]] = []; let b = Box::{ n: 1 }; match q { 0 if b.n == 1 => (); _ => ignore(move_int(out, move b)) } }\n",
+  )
+  let (em_ds, em_js) = cf_check(
+    "pub fn f() -> Unit { let xs = []; let ys = xs; ignore(ys) }\n",
+  )
+  assert_true(
+    em_ds.length() == 1 &&
+      em_ds[0].code == "E_MISSING_TYPE" &&
+      em_ds[0].found == "Array[<error>]",
+    "E_MISSING_TYPE preserves Array[<error>] found type: " + em_js,
+  )
+  cf_expect_only(
+    "match guard invalidation survives reassign in arm 0 body",
+    hdr + "pub fn f(q : Int) -> Unit { let keep : Array[Box] = []; let out : Array[Mutex[Box]] = []; let mut b = Box::{ n: 1 }; match q { 0 if { keep.push(b); false } => b = Box::{ n: 2 }; _ => ignore(move_int(out, move b)) } }\n",
+    "E_NOT_SEND",
+  )
+  let fwd_pair =
+    "\nfn fwd_alias1(keep : Array[Box], b : Box) -> Int { keep.push(b); 1 }\n" +
+    "fn fwd_alias2(keep : Array[Box], b : Box) -> Int { keep.push(b); 1 }\n" +
+    "fn fwd_noop(keep : Array[Box], b : Box) -> Int { ignore(keep); b.n }\n"
+  cf_expect_ok(
+    "match 3-arm interleave: arm 0 body ask X does not leak to arm 2",
+    hdr + "pub fn f(q : Int) -> Unit { let keep : Array[Box] = []; let out : Array[Mutex[Box]] = []; let b = Box::{ n: 1 }; match q { 0 => ignore(fwd_alias1(keep, b)); 1 if fwd_noop(keep, b) == 1 => (); _ => ignore(move_int(out, move b)) } }" + fwd_pair,
+  )
+  cf_expect_only(
+    "match 3-arm interleave: arm 0 body ask X survives arm 1 guard ask Y after match",
+    hdr + "pub fn f(q : Int) -> Unit { let keep : Array[Box] = []; let out : Array[Mutex[Box]] = []; let b = Box::{ n: 1 }; match q { 0 => ignore(fwd_alias1(keep, b)); 1 if fwd_noop(keep, b) == 1 => (); _ => () }; ignore(move_int(out, move b)) }" + fwd_pair,
+    "E_NOT_SEND",
+  )
+  cf_expect_only(
+    "match 3-arm interleave: arm 1 guard ask Y persists to arm 2 after arm 0 body ask X",
+    hdr + "pub fn f(q : Int) -> Unit { let keep : Array[Box] = []; let out : Array[Mutex[Box]] = []; let b = Box::{ n: 1 }; match q { 0 => ignore(fwd_noop(keep, b)); 1 if fwd_alias2(keep, b) == 1 => (); _ => ignore(move_int(out, move b)) } }" + fwd_pair,
+    "E_NOT_SEND",
+  )
+  cf_expect_only(
+    "match 3-arm interleave: arm 1 guard ask Y persists after match after arm 0 body ask X",
+    hdr + "pub fn f(q : Int) -> Unit { let keep : Array[Box] = []; let out : Array[Mutex[Box]] = []; let b = Box::{ n: 1 }; match q { 0 => ignore(fwd_noop(keep, b)); 1 if fwd_alias2(keep, b) == 1 => (); _ => () }; ignore(move_int(out, move b)) }" + fwd_pair,
     "E_NOT_SEND",
   )
 }
