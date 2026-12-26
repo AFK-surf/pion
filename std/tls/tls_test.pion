@@ -1,0 +1,338 @@
+///| std/tls tests (pure: platform backend linkage, version, host classification
+///| and the server's argument / certificate error paths). Real loopback
+///| handshakes run in `std/tls/e2e/run_e2e.sh` (client + `tls_wrap_fd`) and
+///| `run_server_e2e.sh` (server).
+
+import "http"
+
+test "linked TLS backend reports its version" {
+  let v = tls_version()
+  assert(
+    v.starts_with("OpenSSL ") ||
+    v.starts_with("LibreSSL ") ||
+    v.starts_with("Apple Network.framework") ||
+    v.starts_with("Windows Schannel"),
+    "tls_version: " + v,
+  )
+  assert(v.length() > 9, "version text: " + v)
+}
+
+test "IPv4 literals are told apart from host names" {
+  assert(is_ipv4_literal("127.0.0.1"), "loopback")
+  assert(is_ipv4_literal("255.255.255.255"), "broadcast")
+  assert(!is_ipv4_literal("256.0.0.1"), "octet too large")
+  assert(!is_ipv4_literal("localhost"), "host name")
+  assert(!is_ipv4_literal("1.2.3"), "three parts")
+  assert(!is_ipv4_literal("1.2.3.4.5"), "five parts")
+  assert(!is_ipv4_literal("1..3.4"), "empty part")
+  assert(!is_ipv4_literal("example.com"), "dns name")
+  assert(!is_ipv4_literal(""), "empty")
+}
+
+test "listen arguments are validated before anything is allocated" {
+  match check_listen_args(0, "cert.pem", "key.pem") {
+    Ok(_) => ()
+    Err(e) => assert(false, "valid args rejected: " + e)
+  }
+  match check_listen_args(65535, "c", "k") {
+    Ok(_) => ()
+    Err(e) => assert(false, "port 65535 rejected: " + e)
+  }
+  match check_listen_args(-1, "c", "k") {
+    Ok(_) => assert(false, "negative port accepted")
+    Err(e) => assert(e.contains("invalid port -1"), e)
+  }
+  match check_listen_args(65536, "c", "k") {
+    Ok(_) => assert(false, "port 65536 accepted")
+    Err(e) => assert(e.contains("invalid port 65536"), e)
+  }
+  match check_listen_args(443, "", "k") {
+    Ok(_) => assert(false, "empty certificate path accepted")
+    Err(e) => assert(e.contains("certificate"), e)
+  }
+  match check_listen_args(443, "c", "") {
+    Ok(_) => assert(false, "empty key path accepted")
+    Err(e) => assert(e.contains("private key"), e)
+  }
+}
+
+test "a missing certificate file is an Err with a clear reason" {
+  let out_fd = unsafe { ptr_alloc(8L) }
+  let out_port = unsafe { ptr_alloc(8L) }
+  let err_buf = unsafe { ptr_alloc(512L) }
+  unsafe { ptr_write_i32(err_buf, 0L, 0) }
+  let cert = "/nonexistent/pion-tls/cert.pem"
+  let key = "/nonexistent/pion-tls/key.pem"
+  let lh = unsafe { c_tls_listen("127.0.0.1".as_cstr(), 0, cert.as_cstr(), key.as_cstr(), out_fd, out_port, err_buf, 512) }
+  let e = unsafe { cstr_to_str(err_buf) }
+  unsafe { ptr_free(out_fd) }
+  unsafe { ptr_free(out_port) }
+  unsafe { ptr_free(err_buf) }
+  assert(lh == 0L, "listener built from a missing certificate")
+  if tls_version().starts_with("Windows Schannel") {
+    assert(e.contains("not supported on Windows Schannel"), e)
+  } else {
+    assert(e.starts_with("loading certificate chain `/nonexistent/pion-tls/cert.pem` failed: "), e)
+    assert(e.length() > 65, "reason attached: " + e)
+  }
+}
+
+test "a file that is not PEM is rejected as a certificate" {
+  let out_fd = unsafe { ptr_alloc(8L) }
+  let out_port = unsafe { ptr_alloc(8L) }
+  let err_buf = unsafe { ptr_alloc(512L) }
+  unsafe { ptr_write_i32(err_buf, 0L, 0) }
+  let lh = unsafe { c_tls_listen("127.0.0.1".as_cstr(), 0, "/dev/null".as_cstr(), "/dev/null".as_cstr(), out_fd, out_port, err_buf, 512) }
+  let e = unsafe { cstr_to_str(err_buf) }
+  unsafe { ptr_free(out_fd) }
+  unsafe { ptr_free(out_port) }
+  unsafe { ptr_free(err_buf) }
+  assert(lh == 0L, "listener built from /dev/null")
+  if tls_version().starts_with("Windows Schannel") {
+    assert(e.contains("not supported on Windows Schannel"), e)
+  } else {
+    assert(e.starts_with("loading certificate chain `/dev/null` failed"), e)
+  }
+}
+
+test "TlsConfig default and ALPN validation" {
+  let cfg = tls_config_default()
+  assert(cfg.verify_cert, "default verifies cert")
+  assert(cfg.connect_timeout_ms == 0 && cfg.read_timeout_ms == 0 && cfg.write_timeout_ms == 0, "default no timeouts")
+  assert(cfg.alpn.length() == 0, "default no alpn")
+  match encode_alpn_csv([]) {
+    Ok(s) => assert(s == "", "empty alpn")
+    Err(e) => assert(false, e)
+  }
+  match encode_alpn_csv(["h2", "http/1.1"]) {
+    Ok(s) => assert(s == "h2,http/1.1", "encoded: " + s)
+    Err(e) => assert(false, e)
+  }
+  match encode_alpn_csv([""]) {
+    Ok(_) => assert(false, "empty proto accepted")
+    Err(_) => ()
+  }
+  match encode_alpn_csv(["h2,http/1.1"]) {
+    Ok(_) => assert(false, "comma in proto accepted")
+    Err(_) => ()
+  }
+  match encode_alpn_csv(["a\x00b"]) {
+    Ok(_) => assert(false, "NUL in proto accepted")
+    Err(_) => ()
+  }
+  match encode_alpn_csv(["h2\u{00e9}"]) {
+    Ok(_) => assert(false, "non-ASCII proto accepted")
+    Err(_) => ()
+  }
+  let sb = StringBuilder()
+  let mut i = 0
+  while i < 256 {
+    sb.write_string("a")
+    i = i + 1
+  }
+  match encode_alpn_csv([sb.to_string()]) {
+    Ok(_) => assert(false, "256-byte proto accepted")
+    Err(_) => ()
+  }
+  // Exact RFC 7301 wire-length boundary: 255 * (1 + 255) + (1 + 254) = 65535 OK,
+  // 256 * (1 + 255) = 65536 rejected both in Pion and in the C ABI.
+  let p255_sb = StringBuilder()
+  let mut k = 0
+  while k < 255 {
+    p255_sb.write_string("a")
+    k = k + 1
+  }
+  let p255 = p255_sb.to_string()
+  let p254 = p255.slice(0, 254)
+  let ok_list : Array[String] = []
+  let mut m = 0
+  while m < 255 {
+    ok_list.push(p255)
+    m = m + 1
+  }
+  ok_list.push(p254)
+  match encode_alpn_csv(ok_list) {
+    Ok(csv) => assert(csv.length() == 255 * 256 + 254, "exact 65535 wire ALPN csv len")
+    Err(e) => assert(false, "exact 65535 wire ALPN rejected: " + e)
+  }
+  let bad_list : Array[String] = []
+  m = 0
+  while m < 256 {
+    bad_list.push(p255)
+    m = m + 1
+  }
+  match encode_alpn_csv(bad_list) {
+    Ok(_) => assert(false, "65536-byte wire ALPN accepted")
+    Err(e) => assert(e.contains("65535"), "65536 err: " + e)
+  }
+  // Direct C ABI check: oversized > 65535-byte ALPN CSV must fail before any socket/DNS work.
+  let big_csv_sb = StringBuilder()
+  m = 0
+  while m < 256 {
+    if m > 0 {
+      big_csv_sb.write_string(",")
+    }
+    big_csv_sb.write_string(p255)
+    m = m + 1
+  }
+  let big_csv = big_csv_sb.to_string()
+  let out_fd = unsafe { ptr_alloc(8L) }
+  let err_buf = unsafe { ptr_alloc(512L) }
+  unsafe { ptr_write_i32(err_buf, 0L, 0) }
+  let bad_h = unsafe { c_tls_connect_ex("127.0.0.1".as_cstr(), 443, 1, 1000, big_csv.as_cstr(), out_fd, err_buf, 512) }
+  let c_err = unsafe { cstr_to_str(err_buf) }
+  unsafe { ptr_free(out_fd) }
+  unsafe { ptr_free(err_buf) }
+  assert(ptr_is_null(bad_h), "C ABI accepted 65536-byte ALPN list")
+  assert(c_err.contains("65535"), "C ABI 65536 err: " + c_err)
+}
+
+test "TlsReadResult variants and HTTP framing via HttpFramer" {
+  assert(TlsReadResult::Eof != TlsReadResult::Timeout, "eof != timeout")
+  assert(TlsReadResult::Woken != TlsReadResult::Timeout, "woken != timeout")
+  assert(TlsReadResult::Woken != TlsReadResult::Eof, "woken != eof")
+  assert(TlsReadResult::Error("a") == TlsReadResult::Error("a"), "error eq")
+  assert(TlsTextReadResult::Data("hi") == TlsTextReadResult::Data("hi"), "text data eq")
+  assert(TlsTextReadResult::Timeout != TlsTextReadResult::Eof, "text timeout != eof")
+  assert(TlsTextReadResult::Woken != TlsTextReadResult::Timeout, "text woken != timeout")
+
+  // Content-Length response framed incrementally across chunks.
+  let cl_f = http::http_framer_new(false)
+  let cl_head = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n"
+  assert(http::http_framer_feed(cl_f, cl_head) == http::HttpFrameStep::NeedMore, "cl head needs body")
+  assert(
+    http::http_framer_feed(cl_f, "helloEXTRA") == http::HttpFrameStep::Complete(cl_head + "hello", "EXTRA"),
+    "cl completes with exact tail",
+  )
+
+  // Unframed response completes on EOF.
+  let eof_f = http::http_framer_new(false)
+  let eof_raw = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nbody"
+  assert(http::http_framer_feed(eof_f, eof_raw) == http::HttpFrameStep::NeedMore, "eof framing waits")
+  assert(http::http_framer_finish_eof(eof_f) == http::HttpEof::Complete(eof_raw), "eof finishes unframed")
+
+  // Bare-LF Content-Length response.
+  let lf_f = http::http_framer_new(false)
+  let lf_raw = "HTTP/1.1 200 OK\ncontent-length: 7\n\n1234567"
+  assert(http::http_framer_feed(lf_f, lf_raw) == http::HttpFrameStep::Complete(lf_raw, ""), "lf framing")
+}
+
+test "HttpFramer streaming chunked response" {
+  // Body containing blank lines (\r\n\r\n) must NOT prematurely terminate.
+  let head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked\r\n\r\n"
+  let wire = "a;ext=1\r\n12\r\n\r\n7890\r\n4\r\nab\n\n\r\n0\r\nX-Tr: 1\r\n\r\n"
+  let full = head + wire
+  let st = http::http_framer_new(false)
+  let mut i = 0
+  let mut finished_at = -1
+  let mut got = ""
+  while i < full.length() {
+    match http::http_framer_feed(st, full.slice(i, i + 1)) {
+      http::HttpFrameStep::NeedMore => ()
+      http::HttpFrameStep::Complete(raw, tail) => {
+        finished_at = i
+        got = raw
+        assert(tail == "", "1-byte feed has empty tail")
+        break
+      }
+      http::HttpFrameStep::Error(e) => assert(false, "unexpected error at byte " + i.to_string() + ": " + e)
+    }
+    i = i + 1
+  }
+  assert(finished_at == full.length() - 1, "must finish on final LF, got " + finished_at.to_string())
+  assert(got == full, "consumed exact wire length")
+
+  // LF-only chunked body.
+  let st_lf = http::http_framer_new(false)
+  let lf_msg = "HTTP/1.1 200 OK\nTransfer-Encoding: chunked\n\n3\nabc\n0\n\n"
+  assert(http::http_framer_feed(st_lf, lf_msg) == http::HttpFrameStep::Complete(lf_msg, ""), "lf-only chunked")
+
+  // Malformed chunk size fails immediately with Error.
+  let st_bad = http::http_framer_new(false)
+  match http::http_framer_feed(st_bad, head + "zz\r\n") {
+    http::HttpFrameStep::Error(e) => assert(e.contains("invalid chunk size"), "malformed chunk err: " + e)
+    _ => assert(false, "malformed chunk size must error")
+  }
+}
+
+test "closed TLS handles report closed and guard queries" (w : World) {
+  let c = TlsConn::{
+    handle: ptr_null(),
+    fd: -1,
+    host: "",
+    closed: AtomicInt::new(0),
+    write_timeout_ms: AtomicInt::new(0),
+    wake_token: 0L,
+  }
+  assert(tls_is_closed(c), "null handle is closed")
+  let io = tls_last_io_error(w, c, "closed")
+  if io is Some(_) {
+    panic("closed handles have no transport cause")
+  }
+  assert(tls_protocol(c) == "" && tls_cipher(c) == "" && tls_alpn(c) == "", "closed queries empty")
+  let waker = tls_waker(c)
+  // Compile-time and runtime check that `TlsWaker` is `Send` (`Channel[T]` requires `T : Send`).
+  let ch : Channel[TlsWaker] = Channel::new(1)
+  let sent = ch.send(waker)
+  assert(sent, "Channel::send(TlsWaker)")
+  match ch.try_recv() {
+    Ok(Some(w2)) => {
+      assert(w2 == waker && w2.token == 0L, "closed waker token must be 0")
+      assert(unsafe { c_tls_wake_token(w2.token) } == -1, "wake on token 0 must fail")
+    }
+    _ => assert(false, "missing TlsWaker from Channel")
+  }
+  let l = TlsListener::{ id: 0L, fd: -1, port: 0, closed: AtomicInt::new(0) }
+  assert(tls_listener_is_closed(l), "null listener is closed")
+}
+
+test "host names are checked before any connection" {
+  // Refused: (host, allow_empty, start of the message).
+  let refused = [
+    ("", false, "empty host name"), ("a\u{0}b", true, "host name contains a NUL"),
+    ("local host", true, "host name contains a NUL"), ("x\ty", true, "host name contains a NUL"),
+    ("127.1", true, "ambiguous numeric host name"), ("0177.0.0.1", true, "ambiguous numeric host name"),
+    ("127.000.000.001", true, "ambiguous numeric host name"), ("127.0.0.01", true, "ambiguous numeric host name"),
+    ("2130706433", true, "ambiguous numeric host name"), ("0x7f.0.0.1", true, "ambiguous numeric host name"),
+    ("0x7F000001", true, "ambiguous numeric host name"), ("127.0.0.1.", true, "ambiguous numeric host name"),
+    ("1.2.3.4.5", true, "ambiguous numeric host name"), ("256.0.0.1", true, "ambiguous numeric host name"),
+    ("0", true, "ambiguous numeric host name"), ("0x", true, "ambiguous numeric host name"),
+    ("fe80::1%lo", true, "unsupported IPv6 host"), ("[::1]", true, "unsupported IPv6 host"),
+    ("::1%1", true, "unsupported IPv6 host"), ("::ffff:127.1", true, "unsupported IPv6 host"),
+    ("localhost:443", true, "unsupported IPv6 host"), ("1:2:3:4:5:6:7:8:9", true, "unsupported IPv6 host"),
+    ("1::2::3", true, "unsupported IPv6 host"), (":1", true, "unsupported IPv6 host"), ("1:", true, "unsupported IPv6 host"),
+    ("12345::", true, "unsupported IPv6 host"), ("::ffff:127.0.0.01", true, "unsupported IPv6 host"),
+    ("127.+0.0.1", true, "host name contains `+`"), ("+127.0.0.1", true, "host name contains `+`"),
+    ("127.-0.0.1", true, "ambiguous numeric host name"), ("-1.2.3.4", true, "ambiguous numeric host name"),
+    ("1.-2.3.4", true, "ambiguous numeric host name"), ("a/b", true, "host name contains `/`"),
+    ("user@host", true, "host name contains `@`"), ("a%b", true, "host name contains `%`"),
+    ("a\\b", true, "host name contains `\\`"),
+  ]
+  let mut i = 0
+  while i < refused.length() {
+    let (h, allow, want) = refused[i]
+    match check_host(h, allow) {
+      Ok(_) => assert(false, "accepted `" + h + "`")
+      Err(e) => assert(e.starts_with(want), "`" + h + "`: " + e)
+    }
+    i = i + 1
+  }
+  let accepted = [
+    "127.0.0.1", "0.0.0.0", "255.255.255.255", "10.0.0.10", "localhost", "localhost.", "example.com", "cache.42",
+    "0x7f.example", "a.1.2.3", "1x.example", "::1", "::", "fe80::1", "::ffff:127.0.0.1", "1:2:3:4:5:6:7:8",
+    "1:2:3:4:5:6:1.2.3.4", "2001:db8::", "ABCD:ef01::1", "my-host.internal", "_dmarc.example.com",
+    "1.2.3.4-", "xn--bcher-kva.example", "b\u{fc}cher.example",
+  ]
+  let mut j = 0
+  while j < accepted.length() {
+    match check_host(accepted[j], false) {
+      Ok(_) => ()
+      Err(e) => assert(false, "refused `" + accepted[j] + "`: " + e)
+    }
+    j = j + 1
+  }
+  assert(check_host("", true) is Ok(_), "empty allowed without verification")
+  assert(check_listen_strings("", "c.pem", "k.pem") is Ok(_), "listen strings ok")
+  assert(check_listen_strings("127.0.0.1\u{0}x", "c", "k") is Err(_), "NUL in listen host")
+  assert(check_listen_strings("", "c\u{0}.pem", "k") is Err(_), "NUL in cert path")
+}

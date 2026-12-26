@@ -1,0 +1,2191 @@
+///| std/fs: filesystem APIs for CLIs beyond the `World` built-ins — streaming
+///| file handles (`File`) with `Int64` offsets, a buffered line reader,
+///| structured `stat`/`lstat`, single-level and recursive directory removal
+///| (symlinks never followed), sorted typed directory listings, a lazy
+///| recursive walker, file copy, temporary files/directories, path
+///| canonicalization and inter-process file locks. `libpionrt.a` `+0 B`: the C
+///| glue in `csrc/` is linked only into programs that import `fs`. Every API
+///| that touches the filesystem takes `World`. Every failure is an
+///| `ioerr::IoError`: branch on its `kind` (`ioerr::is_not_found(e)`, ...),
+///| show its `message`; inside a function returning `Result[_, String]`,
+///| postfix `?` converts it to the message.
+
+import "ioerr"
+
+extern "C" fn c_fs_is_windows() -> Int = "pion_fs_std_is_windows"
+
+extern "C" fn c_fs_open(path : Ptr, len : Int, flags : Int, mode : Int, err_buf : Ptr, err_cap : Int) -> Int64 = "pion_fs_std_open"
+
+extern "C" fn c_fs_io_at(h : Int64, offset : Int64, buf : Ptr, len : Int, writing : Int, err_buf : Ptr, err_cap : Int) -> Int = "pion_fs_std_io_at"
+
+extern "C" fn c_fs_hard_link(src : Ptr, slen : Int, dst : Ptr, dlen : Int, err_buf : Ptr, err_cap : Int) -> Int = "pion_fs_std_hard_link"
+
+extern "C" fn c_fs_utimes_nofollow_now(path : Ptr, len : Int, err_buf : Ptr, err_cap : Int) -> Int = "pion_fs_std_utimes_nofollow_now"
+
+extern "C" fn c_fs_read(h : Int64, buf : Ptr, max_bytes : Int, err_buf : Ptr, err_cap : Int) -> Int = "pion_fs_std_read"
+
+extern "C" fn c_fs_write_all(h : Int64, buf : Ptr, len : Int64, err_buf : Ptr, err_cap : Int) -> Int = "pion_fs_std_write_all"
+
+extern "C" fn c_fs_seek(h : Int64, off : Int64, whence : Int, err_buf : Ptr, err_cap : Int) -> Int64 = "pion_fs_std_seek"
+
+extern "C" fn c_fs_fchmod(h : Int64, mode : Int, err_buf : Ptr, err_cap : Int) -> Int = "pion_fs_std_fchmod"
+
+extern "C" fn c_fs_sync_dir(path : Ptr, len : Int, err_buf : Ptr, err_cap : Int) -> Int = "pion_fs_std_sync_dir"
+
+extern "C" fn c_fs_sync(h : Int64, err_buf : Ptr, err_cap : Int) -> Int = "pion_fs_std_sync"
+
+extern "C" fn c_fs_sync_full(h : Int64, err_buf : Ptr, err_cap : Int) -> Int = "pion_fs_std_sync_full"
+
+extern "C" fn c_fs_close(h : Int64, ranges : Int, err_buf : Ptr, err_cap : Int) -> Int = "pion_fs_std_close"
+
+extern "C" fn c_fs_set_len(h : Int64, size : Int64, err_buf : Ptr, err_cap : Int) -> Int = "pion_fs_std_set_len"
+
+extern "C" fn c_fs_stat(path : Ptr, len : Int, follow : Int, out : Ptr, err_buf : Ptr, err_cap : Int) -> Int = "pion_fs_std_stat"
+
+extern "C" fn c_fs_fstat(h : Int64, out : Ptr, err_buf : Ptr, err_cap : Int) -> Int = "pion_fs_std_fstat"
+
+extern "C" fn c_fs_mkdir(path : Ptr, len : Int, mode : Int, err_buf : Ptr, err_cap : Int) -> Int = "pion_fs_std_mkdir"
+
+extern "C" fn c_fs_mkdir_mode(path : Ptr, len : Int, mode : Int, err_buf : Ptr, err_cap : Int) -> Int = "pion_fs_std_mkdir_mode"
+
+extern "C" fn c_fs_set_times(
+  path : Ptr,
+  len : Int,
+  nofollow : Int,
+  atime_ms : Int64,
+  mtime_ms : Int64,
+  err_buf : Ptr,
+  err_cap : Int,
+) -> Int = "pion_fs_std_set_times"
+
+extern "C" fn c_fs_disk_free(path : Ptr, len : Int, out : Ptr, err_buf : Ptr, err_cap : Int) -> Int = "pion_fs_std_disk_free"
+
+extern "C" fn c_fs_rmdir(path : Ptr, len : Int, err_buf : Ptr, err_cap : Int) -> Int = "pion_fs_std_rmdir"
+
+extern "C" fn c_fs_unlink(path : Ptr, len : Int, err_buf : Ptr, err_cap : Int) -> Int = "pion_fs_std_unlink"
+
+extern "C" fn c_fs_remove_all(path : Ptr, len : Int, err_buf : Ptr, err_cap : Int) -> Int = "pion_fs_std_remove_all"
+
+extern "C" fn c_fs_read_dir(path : Ptr, len : Int, format : Int, len_out : Ptr, err_buf : Ptr, err_cap : Int) -> Ptr = "pion_fs_std_read_dir"
+
+extern "C" fn c_fs_copy_file(
+  src : Ptr,
+  src_len : Int,
+  dst : Ptr,
+  dst_len : Int,
+  exclusive : Int,
+  err_buf : Ptr,
+  err_cap : Int,
+) -> Int64 = "pion_fs_std_copy_file"
+
+extern "C" fn c_fs_temp_dir() -> Ptr = "pion_fs_std_temp_dir"
+
+extern "C" fn c_fs_random() -> Int64 = "pion_fs_std_random"
+
+extern "C" fn c_fs_canonicalize(path : Ptr, len : Int, err_buf : Ptr, err_cap : Int) -> Ptr = "pion_fs_std_canonicalize"
+
+extern "C" fn c_fs_rename(
+  from : Ptr,
+  from_len : Int,
+  to : Ptr,
+  to_len : Int,
+  err_buf : Ptr,
+  err_cap : Int,
+) -> Int = "pion_fs_std_rename"
+
+extern "C" fn c_fs_rename_exchange(
+  a : Ptr,
+  a_len : Int,
+  b : Ptr,
+  b_len : Int,
+  err_buf : Ptr,
+  err_cap : Int,
+) -> Int = "pion_fs_std_rename_exchange"
+
+extern "C" fn c_fs_rename_noreplace(
+  from : Ptr,
+  from_len : Int,
+  to : Ptr,
+  to_len : Int,
+  err_buf : Ptr,
+  err_cap : Int,
+) -> Int = "pion_fs_std_rename_noreplace"
+
+extern "C" fn c_fs_symlink(
+  target : Ptr,
+  target_len : Int,
+  link : Ptr,
+  link_len : Int,
+  kind : Int,
+  err_buf : Ptr,
+  err_cap : Int,
+) -> Int = "pion_fs_std_symlink"
+
+extern "C" fn c_fs_lock(h : Int64, ranges : Int, shared : Int, nonblock : Int, err_buf : Ptr, err_cap : Int) -> Int = "pion_fs_std_lock"
+
+extern "C" fn c_fs_unlock(h : Int64, ranges : Int, err_buf : Ptr, err_cap : Int) -> Int = "pion_fs_std_unlock"
+
+extern "C" fn c_fs_mark_lock_owner(h : Int64, err_buf : Ptr, err_cap : Int) -> Int = "pion_fs_std_mark_lock_owner"
+
+extern "C" fn c_fs_lock_owner(h : Int64, out_pid : Ptr, err_buf : Ptr, err_cap : Int) -> Int = "pion_fs_std_lock_owner"
+
+extern "C" fn c_fs_lock_range(
+  h : Int64,
+  offset : Int64,
+  len : Int64,
+  shared : Int,
+  nonblock : Int,
+  err_buf : Ptr,
+  err_cap : Int,
+) -> Int = "pion_fs_std_lock_range"
+
+extern "C" fn c_fs_unlock_range(h : Int64, offset : Int64, len : Int64, err_buf : Ptr, err_cap : Int) -> Int = "pion_fs_std_unlock_range"
+
+extern "C" fn c_fs_lock_owner_range(
+  h : Int64,
+  offset : Int64,
+  len : Int64,
+  shared : Int,
+  out_pid : Ptr,
+  err_buf : Ptr,
+  err_cap : Int,
+) -> Int = "pion_fs_std_lock_owner_range"
+
+extern "C" fn c_fs_chmod(path : Ptr, len : Int, mode : Int, err_buf : Ptr, err_cap : Int) -> Int = "pion_fs_std_chmod"
+
+extern "C" fn c_fs_check_owner_only(path : Ptr, len : Int, err_buf : Ptr, err_cap : Int) -> Int = "pion_fs_std_check_owner_only"
+
+extern "C" fn c_fs_fcheck_owner_only(h : Int64, err_buf : Ptr, err_cap : Int) -> Int = "pion_fs_std_fcheck_owner_only"
+
+extern "C" fn c_fs_readlink(path : Ptr, len : Int, err_buf : Ptr, err_cap : Int) -> Ptr = "pion_fs_std_readlink"
+
+extern "C" fn c_fs_atomic_create(
+  path : Ptr,
+  len : Int,
+  tmp_name : Ptr,
+  tmp_len : Int,
+  fd_out : Ptr,
+  dir_out : Ptr,
+  mode_out : Ptr,
+  err_buf : Ptr,
+  err_cap : Int,
+) -> Ptr = "pion_fs_std_atomic_create"
+
+extern "C" fn c_fs_atomic_commit(
+  fd : Int64,
+  dir : Int64,
+  tmp : Ptr,
+  tmp_len : Int,
+  path : Ptr,
+  path_len : Int,
+  keep_mode : Int64,
+  err_buf : Ptr,
+  err_cap : Int,
+) -> Int = "pion_fs_std_atomic_commit"
+
+extern "C" fn c_fs_atomic_abort(fd : Int64, dir : Int64, tmp : Ptr, tmp_len : Int, err_buf : Ptr, err_cap : Int) -> Int = "pion_fs_std_atomic_abort"
+
+extern "C" fn c_fs_copy_into(src : Ptr, src_len : Int, out : Int64, mode_out : Ptr, err_buf : Ptr, err_cap : Int) -> Int64 = "pion_fs_std_copy_into"
+
+extern "C" fn c_fs_copy_all(
+  src : Ptr,
+  src_len : Int,
+  dst : Ptr,
+  dst_len : Int,
+  err_buf : Ptr,
+  err_cap : Int,
+) -> Int = "pion_fs_std_copy_all"
+
+let ERR_BUF_CAP : Int = ioerr::RECORD_CAP
+
+let O_READ : Int = 1
+
+let O_WRITE : Int = 2
+
+let O_APPEND : Int = 4
+
+let O_TRUNC : Int = 8
+
+let O_CREATE : Int = 16
+
+let O_CREATE_NEW : Int = 32
+
+let O_NOFOLLOW : Int = 64
+
+let O_NONBLOCK : Int = 128
+
+let O_REJECT_ALL_REPARSE : Int = 256
+
+/// Default permission bits of new files (`0o666`, narrowed by the umask).
+pub let MODE_FILE : Int = 438
+
+/// Default permission bits of new directories (`0o777`, narrowed by the umask).
+pub let MODE_DIR : Int = 511
+
+/// Size of the chunks `LineReader` and `copy`-style loops read (64 KiB).
+pub let CHUNK : Int = 65536
+
+/// What a path names, without following a final symbolic link for `lstat`,
+/// `read_dir` and the walker.
+pub enum FileKind {
+  File
+  Dir
+  Symlink
+  Other
+}
+
+/// Structured metadata (`stat` / `lstat` / `file_metadata`).
+/// `mode` holds the POSIX permission bits (`& 0o7777`); Windows synthesizes
+/// `0o444` (read-only) / `0o666`, plus `0o111` for directories.
+/// `readonly`: no write bit at all (POSIX) / `FILE_ATTRIBUTE_READONLY`.
+/// `is_exec`: a regular file with an execute bit (POSIX) or a `.exe` / `.com`
+/// / `.bat` / `.cmd` name (Windows). `dev` / `ino` identify the file
+/// (`st_dev` / `st_ino`; Windows volume serial number / file index).
+/// `nlink` is the hard link count (`st_nlink`; Windows `nNumberOfLinks`).
+/// On Windows `dev`, `ino` and `nlink` are `0` when only directory data was
+/// available or the handle is a character device or pipe.
+/// `uid` and full `raw_mode` are POSIX-only (-1 and 0 on Windows).
+/// Each time has epoch milliseconds and nanoseconds within its second.
+/// `ctime` is status change time, zero when unavailable on Windows.
+/// Windows `is_dir_entry` includes directory links, even for kind Symlink.
+pub struct Metadata {
+  pub kind : FileKind
+  pub size : Int64
+  pub mode : Int
+  pub mtime_ms : Int64
+  pub readonly : Bool
+  pub is_exec : Bool
+  pub dev : Int64
+  pub ino : Int64
+  pub nlink : Int64
+  pub uid : Int
+  pub raw_mode : Int
+  pub mtime_nsec : Int
+  pub ctime_ms : Int64
+  pub ctime_nsec : Int
+  pub atime_ms : Int64
+  pub atime_nsec : Int
+  pub reparse_tag : Int
+  pub is_dir_entry : Bool
+}
+
+/// Whether this Windows reparse tag redirects a name (includes junctions).
+pub fn is_name_surrogate(m : Metadata) -> Bool {
+  (m.reparse_tag & 0x20000000) != 0
+}
+
+/// How `open` opens a file (Rust `OpenOptions`). Fields are immutable (so
+/// options are `Send`): build them from `open_options()` (read-only) with
+/// struct update syntax, `fs::OpenOptions::{ ..fs::open_options(), write:
+/// true, create: true }`. `append` writes always go to the end;
+/// `create` / `truncate` / `create_new` need `write` or `append`;
+/// `create_new` fails when anything exists at the path (`O_EXCL` /
+/// `CREATE_NEW`, symlinks included); `mode` applies only when a file is
+/// created (POSIX permission bits under the umask; on Windows a mode without
+/// `0o200` creates a read-only file).
+/// `nofollow` refuses final symlinks (Windows name surrogates).
+/// `nonblock` requests POSIX O_NONBLOCK, ignored on Windows.
+pub struct OpenOptions {
+  pub read : Bool
+  pub write : Bool
+  pub append : Bool
+  pub truncate : Bool
+  pub create : Bool
+  pub create_new : Bool
+  pub mode : Int
+  pub nofollow : Bool
+  pub nonblock : Bool
+}
+
+/// Read-only options, `mode = MODE_FILE`. `read` stays `true` when only
+/// `write` is added: to open for writing only, say `read: false` too,
+/// `fs::OpenOptions::{ ..fs::open_options(), read: false, write: true }`.
+/// Where read access matters it is refused: on Windows, the server of an
+/// inbound named pipe (`\\.\pipe\<name>`) rejects a client that asks to
+/// read with `PermissionDenied` (`ERROR_ACCESS_DENIED`).
+pub fn open_options() -> OpenOptions {
+  OpenOptions::{
+    read: true,
+    write: false,
+    append: false,
+    truncate: false,
+    create: false,
+    create_new: false,
+    mode: MODE_FILE,
+    nofollow: false,
+    nonblock: false,
+  }
+}
+
+/// An open file (POSIX descriptor / Windows `HANDLE`, close-on-exec / not
+/// inheritable). Copies of a `File` share the one handle; `close` is
+/// idempotent across all of them. `path` is the path it was opened with.
+/// A `File` is `Send`: threads may use and close one handle at the same time
+/// (see `close`). They share one cursor, so use `read_at` / `write_at` for
+/// independent transfers.
+pub struct File {
+  handle : Int64
+  append : Bool
+  // Operations using the handle now, plus HANDLE_CLOSED once closed.
+  users : AtomicInt
+  // Windows lock ranges held by this handle (byte zero 1, whole file 2), plus
+  // HANDLE_RELEASED. `close` takes it, so it is never held across a system call.
+  gate : Mutex[Int]
+  // Windows only: held by the positioned transfer in progress.
+  turn : Option[Mutex[Int]]
+  pub path : String
+}
+
+/// One `read` result: data, or end of file (an empty `Data` never occurs).
+pub enum ReadChunk {
+  Data(Bytes)
+  Eof
+}
+
+/// A conflicting POSIX record lock, with a PID when the kernel supplies one.
+pub enum LockOwner {
+  Unlocked
+  Locked(Int)
+  LockedUnknownPid
+}
+
+/// Origin of a `seek`.
+pub enum Whence {
+  Start
+  Current
+  End
+}
+
+/// One `read_dir` entry: its name and its kind without following a symlink.
+pub struct DirEntry {
+  pub name : String
+  pub kind : FileKind
+}
+
+/// Filesystem capacity and free space reported by `disk_free` (saturated at
+/// `Int64::max_value()`). `available_bytes` is the space available to
+/// unprivileged callers (POSIX `f_bavail * f_frsize`, Windows
+/// `GetDiskFreeSpaceExW` caller-available bytes), `free_bytes` is total free
+/// space (`f_bfree * f_frsize`), and `total_bytes` is total capacity
+/// (`f_blocks * f_frsize`).
+pub struct DiskSpace {
+  pub available_bytes : Int64
+  pub free_bytes : Int64
+  pub total_bytes : Int64
+}
+
+unsafe fn ok_unit(rc : Int, err_buf : Ptr) -> Result[Unit, ioerr::IoError] {
+  if rc == 0 {
+    free_err_buf(err_buf)
+    Ok(())
+  } else {
+    Err(take_err(err_buf))
+  }
+}
+
+// Scratch pointers never escape the calling thread or go to ptr_free.
+extern "C" fn c_fs_err_acquire() -> Ptr = "pion_fs_err_acquire"
+
+extern "C" fn c_fs_err_release(p : Ptr, clear_hdr : Int) -> Unit = "pion_fs_err_release"
+
+extern "C" fn new_meta_buf() -> Ptr = "pion_fs_meta_acquire"
+
+extern "C" fn free_meta_buf(p : Ptr) -> Unit = "pion_fs_meta_release"
+
+unsafe fn take_err(err_buf : Ptr) -> ioerr::IoError {
+  let e = unsafe { ioerr::record_read(err_buf) }
+  unsafe { c_fs_err_release(err_buf, 1) }
+  e
+}
+
+fn new_err_buf() -> Ptr {
+  unsafe { c_fs_err_acquire() }
+}
+
+unsafe fn free_err_buf(err_buf : Ptr) -> Unit {
+  unsafe { c_fs_err_release(err_buf, 0) }
+}
+
+/// An `InvalidInput` error raised by this package itself (code 0).
+fn invalid(msg : String) -> ioerr::IoError {
+  ioerr::new(ioerr::ErrorKind::InvalidInput, msg)
+}
+
+/// `e` with `suffix` (the path(s) involved) appended to its message.
+fn ctx(e : ioerr::IoError, suffix : String) -> ioerr::IoError {
+  ioerr::with_context(e, suffix)
+}
+
+/// `true` when compiled for Windows.
+pub fn is_windows() -> Bool {
+  unsafe { c_fs_is_windows() } != 0
+}
+
+// ---- path naming ----------------------------------------------------------
+
+fn is_sep(c : Int) -> Bool {
+  c == 47 || (is_windows() && c == 92)
+}
+
+/// Length of the root prefix of `p`, its trailing separator included; `0`
+/// for a relative path. The one definition of "root" that `entry_path`,
+/// `is_root_path` and `parent_path` share. POSIX: `/` (any run of leading
+/// separators counts as one). Windows (`\` and `/` both separate): `X:` /
+/// `X:\`; `\\?\X:` / `\\?\X:\` (and `\\.\`); `\\server\share` /
+/// `\\server\share\`; `\\?\UNC\server\share` / `...\`; else a
+/// leading separator.
+fn root_len(p : String) -> Int {
+  let b = p.to_bytes()
+  let n = b.length()
+  if n == 0 {
+    return 0
+  }
+  if !is_windows() {
+    return if b[0].to_int() == 47 { 1 } else { 0 }
+  }
+  let letter = fn(i : Int) -> Bool {
+    if i >= n {
+      return false
+    }
+    let c = b[i].to_int()
+    (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+  }
+  let sep_at = fn(i : Int) -> Bool { i < n && is_sep(b[i].to_int()) }
+  // `X:` and `X:\`.
+  if letter(0) && n >= 2 && b[1].to_int() == 58 {
+    return if sep_at(2) { 3 } else { 2 }
+  }
+  if !sep_at(0) {
+    return 0
+  }
+  if !sep_at(1) {
+    return 1
+  }
+  // `\\?\` or `\\.\` prefixes.
+  if n >= 4 && (b[2].to_int() == 63 || b[2].to_int() == 46) && sep_at(3) {
+    if letter(4) && n >= 6 && b[5].to_int() == 58 {
+      return if sep_at(6) { 7 } else { 6 }
+    }
+    let up = if n >= 8 { lower_ascii(b.view(4, 7).to_string()) } else { "" }
+    if up == "unc" && sep_at(7) {
+      return unc_root_end(b, 8)
+    }
+    return 4
+  }
+  // `\\server\share`.
+  unc_root_end(b, 2)
+}
+
+/// End of `server\share[\]` starting at `start` (both names non-empty), or
+/// just the separators before `start` when they are not there.
+fn unc_root_end(b : Bytes, start : Int) -> Int {
+  let n = b.length()
+  let mut i = start
+  while i < n && !is_sep(b[i].to_int()) {
+    i = i + 1
+  }
+  if i == start || i >= n {
+    return if i == start { start } else { n }
+  }
+  let share = i + 1
+  let mut j = share
+  while j < n && !is_sep(b[j].to_int()) {
+    j = j + 1
+  }
+  if j == share {
+    return share
+  }
+  if j < n {
+    j + 1
+  } else {
+    j
+  }
+}
+
+/// The path that names the entry itself: trailing separators removed (a
+/// trailing `/` would make the OS resolve a final symlink and act on its
+/// target), roots kept (`root_len`). Every API that acts on a name without
+/// following it goes through here.
+fn entry_path(path : String) -> String {
+  let n = path.length()
+  if n <= 1 || !is_sep(path.code_unit_at(n - 1)) {
+    return path
+  }
+  let b = path.to_bytes()
+  let r = root_len(path)
+  let mut end = b.length()
+  while end > r && end > 1 && is_sep(b[end - 1].to_int()) {
+    end = end - 1
+  }
+  if end == b.length() {
+    return path
+  }
+  b.view(0, end).to_string()
+}
+
+/// Whether `p` (already `entry_path`) is a filesystem root (`root_len`).
+fn is_root_path(p : String) -> Bool {
+  let r = root_len(p)
+  r > 0 && r >= p.length()
+}
+
+/// The last component of `p` (already `entry_path`); `\` separates only on
+/// Windows, so a POSIX name like `foo\.` is one ordinary component.
+fn last_component(p : String) -> String {
+  let b = p.to_bytes()
+  let mut start = b.length()
+  while start > 0 && !is_sep(b[start - 1].to_int()) {
+    start = start - 1
+  }
+  b.view(start, b.length()).to_string()
+}
+
+// ---- handle lifetime ------------------------------------------------------
+//
+// The OS reuses the number of a closed handle at once, so a handle must not be
+// closed while another thread is in a call on it. Every call therefore runs in
+// `with_file` / `with_dir`, which counts it in `users`. Closing adds
+// HANDLE_CLOSED, which turns later calls away. Whoever then brings the count to
+// zero closes the handle: the closing thread, or the last call to return.
+// Calls turned away stay out of the count, or a stream of them could keep a
+// closed handle open for ever.
+
+let HANDLE_CLOSED : Int = 1 << 30
+
+let HANDLE_RELEASED : Int = 4
+
+let LOCK_RANGES : Int = 3
+
+/// Marks a handle closed. `true`: nothing uses it and the caller must release
+/// it now; `false`: already closed, or the last call in flight releases it.
+fn retire(users : AtomicInt, gate : Mutex[Int]) -> Bool {
+  gate.replace_with(fn(v) {
+    if users.load() >= HANDLE_CLOSED {
+      (v, false)
+    } else if users.fetch_add(HANDLE_CLOSED) == 0 {
+      (v | HANDLE_RELEASED, true)
+    } else {
+      (v, false)
+    }
+  })
+}
+
+/// After the last call on a closed handle returned: `true` for the one caller
+/// that must release it. A call that `admit_file` takes back can drain the
+/// count a second time.
+fn claim_release(gate : Mutex[Int]) -> Bool {
+  gate.replace_with(fn(v) { (v | HANDLE_RELEASED, (v & HANDLE_RELEASED) == 0) })
+}
+
+/// Runs `op` on the handle of `f`, or on `-1` when `f` is closed. The handle
+/// stays open until `op` returns.
+fn with_file[T](f : File, op : (Int64) -> T) -> T {
+  let h = enter_file(f)
+  let r = op(h)
+  leave_file(f, h)
+  r
+}
+
+/// The two halves of `with_file`; only `io_at`, the hottest call, pairs them
+/// itself (its closure would be too large for the stack). `leave_file` takes
+/// what `enter_file` returned: a call that got `-1` was never counted.
+fn enter_file(f : File) -> Int64 {
+  if is_closed(f) {
+    -1L
+  } else {
+    admit_file(f)
+  }
+}
+
+/// Counts a call in, or takes it back when a close came after the check in
+/// `enter_file`.
+fn admit_file(f : File) -> Int64 {
+  if f.users.fetch_add(1) < HANDLE_CLOSED {
+    return f.handle
+  }
+  leave_file(f, f.handle)
+  -1L
+}
+
+fn leave_file(f : File, h : Int64) -> Unit {
+  if h >= 0L && f.users.fetch_add(-1) == HANDLE_CLOSED + 1 {
+    file_drained(f)
+  }
+}
+
+/// The deferred close has nobody to report an error to.
+fn file_drained(f : File) -> Unit {
+  if claim_release(f.gate) {
+    let _ = release_file(f)
+  }
+}
+
+fn release_file(f : File) -> Result[Unit, ioerr::IoError] {
+  let ranges = take_ranges(f)
+  let err_buf = new_err_buf()
+  unsafe { ok_unit(unsafe { c_fs_close(f.handle, ranges, err_buf, ERR_BUF_CAP) }, err_buf) }
+}
+
+/// Records a lock range `f` acquired. Only Windows has to name what it unlocks.
+fn note_range(f : File, span : Int) -> Unit {
+  if is_windows() {
+    f.gate.update(fn(v) { v | span })
+  }
+}
+
+/// The recorded lock ranges, forgotten.
+fn take_ranges(f : File) -> Int {
+  if is_windows() {
+    f.gate.replace_with(fn(v) { (v & HANDLE_RELEASED, v & LOCK_RANGES) })
+  } else {
+    0
+  }
+}
+
+/// Closes `f` but leaves its handle to the caller, who must release it; `-1`
+/// when `f` is already closed or another thread is still using it.
+fn detach_handle(f : File) -> Int64 {
+  if retire(f.users, f.gate) {
+    f.handle
+  } else {
+    -1L
+  }
+}
+
+fn new_file(handle : Int64, append : Bool, path : String) -> File {
+  let turn : Option[Mutex[Int]] = if is_windows() { Some(Mutex::new(0)) } else { None }
+  File::{ handle, append, users: AtomicInt::new(0), gate: Mutex::new(0), turn, path }
+}
+
+// ---- file handles ---------------------------------------------------------
+
+/// Opens `path` as `opts` says. `Err` for an empty path, an embedded NUL,
+/// invalid option combinations (`truncate`, `create` or `create_new` without
+/// `write`/`append`; `truncate` with `append`; neither `read`, `write` nor
+/// `append`) and OS failures (the message carries the OS text).
+pub fn open(w : World, path : String, opts : OpenOptions) -> Result[File, ioerr::IoError] {
+  let _ = w
+  open_impl(path, opts)
+}
+
+fn open_flags(opts : OpenOptions) -> Result[Int, ioerr::IoError] {
+  let writes = opts.write || opts.append
+  if !opts.read && !writes {
+    return Err(invalid("open: one of read, write or append is required"))
+  }
+  if (opts.truncate || opts.create || opts.create_new) && !writes {
+    return Err(invalid("open: truncate, create and create_new need write or append"))
+  }
+  if opts.truncate && opts.append {
+    return Err(invalid("open: truncate and append cannot be combined"))
+  }
+  let mut f = 0
+  if opts.read {
+    f = f | O_READ
+  }
+  if opts.write {
+    f = f | O_WRITE
+  }
+  if opts.append {
+    f = f | O_APPEND
+  }
+  if opts.truncate {
+    f = f | O_TRUNC
+  }
+  if opts.create {
+    f = f | O_CREATE
+  }
+  if opts.create_new {
+    f = f | O_CREATE_NEW
+  }
+  if opts.nofollow {
+    f = f | O_NOFOLLOW
+  }
+  if opts.nonblock {
+    f = f | O_NONBLOCK
+  }
+  Ok(f)
+}
+
+fn open_impl(path : String, opts : OpenOptions) -> Result[File, ioerr::IoError] {
+  match open_flags(opts) {
+    Ok(flags) => open_raw(path, flags, opts.mode)
+    Err(e) => Err(e)
+  }
+}
+
+/// Handle >= 0, or `Err`; `-2` (exists) folds into `Err` here.
+fn open_raw(path : String, flags : Int, mode : Int) -> Result[File, ioerr::IoError] {
+  let err_buf = new_err_buf()
+  let p = if (flags & O_NOFOLLOW) != 0 { entry_path(path) } else { path }
+  let h = unsafe { c_fs_open(p.as_cstr(), p.length(), flags, mode, err_buf, ERR_BUF_CAP) }
+  if h < 0L {
+    return Err(ctx(unsafe { take_err(err_buf) }, ": " + path))
+  }
+  unsafe { free_err_buf(err_buf) }
+  Ok(new_file(h, (flags & O_APPEND) != 0, path))
+}
+
+/// Opens an existing file for reading.
+pub fn open_read(w : World, path : String) -> Result[File, ioerr::IoError] {
+  let _ = w
+  open_raw(path, O_READ, MODE_FILE)
+}
+
+/// Opens an existing entry read-only, rejecting a final symlink (Windows:
+/// any reparse point) with `FilesystemLoop`. Parent links are followed.
+/// Check kind and permissions with `file_metadata` on this same handle
+/// before reading: directories and POSIX FIFOs (opened nonblocking) can
+/// succeed too.
+pub fn open_read_nofollow(w : World, path : String) -> Result[File, ioerr::IoError] {
+  let _ = w
+  open_raw(path, O_READ | O_NOFOLLOW | O_NONBLOCK | O_REJECT_ALL_REPARSE, MODE_FILE)
+}
+
+/// Creates or truncates `path` for writing (Go `os.Create`, mode `MODE_FILE`).
+pub fn create(w : World, path : String) -> Result[File, ioerr::IoError] {
+  let _ = w
+  open_raw(path, O_WRITE | O_CREATE | O_TRUNC, MODE_FILE)
+}
+
+/// Creates `path` for writing only if nothing exists there (Rust
+/// `File::create_new`, mode `MODE_FILE`): `O_CREAT | O_EXCL` / `CREATE_NEW`,
+/// so it never opens an existing file or follows a symlink; anything at the
+/// path, a dangling symlink included, is `AlreadyExists`.
+pub fn create_new(w : World, path : String) -> Result[File, ioerr::IoError] {
+  let _ = w
+  open_raw(path, O_WRITE | O_CREATE_NEW, MODE_FILE)
+}
+
+/// Opens `path` for appending, creating it if missing (logs): every write
+/// lands at the current end of file (`O_APPEND` / `FILE_APPEND_DATA`), even
+/// with other writers.
+pub fn open_append(w : World, path : String) -> Result[File, ioerr::IoError] {
+  let _ = w
+  open_raw(path, O_APPEND | O_CREATE, MODE_FILE)
+}
+
+/// Reads into `buf` at an absolute byte offset without changing the cursor.
+/// Returns the number read (possibly short, zero at EOF or for an empty buffer).
+pub fn read_at(w : World, f : File, offset : Int64, buf : Bytes) -> Result[Int, ioerr::IoError] {
+  let _ = w
+  // Check that the destination is writable just as in read_into.
+  buf.copy_from_string(0, "", 0, 0)
+  io_at(f, offset, buf, false)
+}
+
+/// Writes at an absolute byte offset without changing the cursor. Returns the
+/// number written (possibly short). Append handles reject positioned writes.
+pub fn write_at(w : World, f : File, offset : Int64, data : Bytes) -> Result[Int, ioerr::IoError] {
+  let _ = w
+  if f.append {
+    return Err(invalid("write_at: file opened for append"))
+  }
+  io_at(f, offset, data, true)
+}
+
+unsafe fn io_at_raw(h : Int64, offset : Int64, buf : Bytes, writing : Bool, err_buf : Ptr) -> Int {
+  unsafe { c_fs_io_at(h, offset, bytes_data_ptr(buf), buf.length(), if writing { 1 } else { 0 }, err_buf, ERR_BUF_CAP) }
+}
+
+/// Windows moves the shared cursor and puts it back: one transfer at a time.
+fn in_file_turn[T](f : File, op : () -> T) -> T {
+  match f.turn {
+    Some(m) => in_turn(m, op)
+    None => op()
+  }
+}
+
+fn in_turn[T](turn : Mutex[Int], op : () -> T) -> T {
+  turn.lock()
+  let r = op()
+  turn.unlock()
+  r
+}
+
+fn io_at(f : File, offset : Int64, buf : Bytes, writing : Bool) -> Result[Int, ioerr::IoError] {
+  let empty = buf.length() == 0
+  if offset < 0L || (empty && is_closed(f)) {
+    return io_at_refused()
+  }
+  if empty {
+    return Ok(0)
+  }
+  let err_buf = new_err_buf()
+  let h = enter_file(f)
+  let n = if h < 0L {
+    -2
+  } else if is_windows() {
+    in_file_turn(f, fn() { unsafe { io_at_raw(h, offset, buf, writing, err_buf) } })
+  } else {
+    unsafe { io_at_raw(h, offset, buf, writing, err_buf) }
+  }
+  leave_file(f, h)
+  if n >= 0 {
+    unsafe { free_err_buf(err_buf) }
+    Ok(n)
+  } else if n == -2 {
+    unsafe { free_err_buf(err_buf) }
+    io_at_refused()
+  } else {
+    Err(ctx(unsafe { take_err(err_buf) }, ": " + f.path))
+  }
+}
+
+fn io_at_refused() -> Result[Int, ioerr::IoError] {
+  Err(invalid("positioned I/O: negative offset or closed file"))
+}
+
+/// Reads up to `max_bytes` (> 0) bytes at the current offset: `Data` with
+/// 1..`max_bytes` bytes, or `Eof` (a pipe whose writer closed is also `Eof`).
+pub fn read(w : World, f : File, max_bytes : Int) -> Result[ReadChunk, ioerr::IoError] {
+  let _ = w
+  read_impl(f, max_bytes)
+}
+
+fn read_impl(f : File, max_bytes : Int) -> Result[ReadChunk, ioerr::IoError] {
+  if max_bytes <= 0 {
+    return Err(invalid("read: max_bytes must be > 0"))
+  }
+  // Read straight into the result's buffer: a full read is returned as is;
+  // a short one is cut to `n` with one copy (`Bytes` cannot shrink in place).
+  let buf = Bytes::new(max_bytes)
+  let err_buf = new_err_buf()
+  let n = with_file(f, fn(h) { unsafe { c_fs_read(h, bytes_data_ptr(buf), max_bytes, err_buf, ERR_BUF_CAP) } })
+  if n < 0 {
+    return Err(unsafe { take_err(err_buf) })
+  }
+  unsafe { free_err_buf(err_buf) }
+  if n == 0 {
+    Ok(ReadChunk::Eof)
+  } else if n == max_bytes {
+    Ok(ReadChunk::Data(buf))
+  } else {
+    Ok(ReadChunk::Data(buf.slice(0, n)))
+  }
+}
+
+/// Reads up to `max_bytes` bytes at the current offset straight into
+/// `buf[off .. off + max_bytes)` and returns how many it read: 1..`max_bytes`,
+/// or 0 at end of file (and for `max_bytes == 0`, which reads nothing; a
+/// closed handle is still `Err`). It
+/// allocates nothing, so a loop can reuse one buffer for a whole file. A range
+/// outside `buf` (`off < 0`, `max_bytes < 0` or `off + max_bytes >
+/// buf.length()`) is `InvalidInput`, reported before anything is read. A
+/// read-only `fs_mmap_ro` buffer traps with "cannot mutate read-only mmap
+/// Bytes" before the read, like every other write to such a `Bytes`.
+pub fn read_into(w : World, f : File, buf : Bytes, off : Int, max_bytes : Int) -> Result[Int, ioerr::IoError] {
+  let _ = w
+  read_into_impl(f, buf, off, max_bytes)
+}
+
+fn read_into_impl(f : File, buf : Bytes, off : Int, max_bytes : Int) -> Result[Int, ioerr::IoError] {
+  let len = buf.length()
+  if off < 0 || max_bytes < 0 || off > len - max_bytes {
+    return Err(
+      invalid(
+        "read_into: range " + off.to_string() + " + " + max_bytes.to_string() + " outside a buffer of " +
+        len.to_string() + " bytes",
+      ),
+    )
+  }
+  // A zero-length write: traps on a read-only mapping, touches nothing else.
+  buf.copy_from_string(off, "", 0, 0)
+  if max_bytes == 0 {
+    if is_closed(f) {
+      return Err(invalid("read_into: file is closed"))
+    }
+    return Ok(0)
+  }
+  let err_buf = new_err_buf()
+  let n = with_file(f, fn(h) { unsafe { c_fs_read(h, ptr_offset(bytes_data_ptr(buf), off.to_int64()), max_bytes, err_buf, ERR_BUF_CAP) } })
+  if n < 0 {
+    return Err(unsafe { take_err(err_buf) })
+  }
+  unsafe { free_err_buf(err_buf) }
+  Ok(n)
+}
+
+/// Writes all of `data` (looping over short writes; one that cannot progress
+/// is `Err`).
+pub fn write_all(w : World, f : File, data : Bytes) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  write_all_impl(f, data)
+}
+
+fn write_all_impl(f : File, data : Bytes) -> Result[Unit, ioerr::IoError] {
+  let len = data.length()
+  if len == 0 {
+    if is_closed(f) {
+      return Err(invalid("write: file is closed"))
+    }
+    return Ok(())
+  }
+  let err_buf = new_err_buf()
+  unsafe { ok_unit(with_file(f, fn(h) { unsafe { c_fs_write_all(h, bytes_data_ptr(data), len.to_int64(), err_buf, ERR_BUF_CAP) } }), err_buf) }
+}
+
+/// Writes the UTF-8 bytes of `s` (see `write_all`).
+pub fn write_str(w : World, f : File, s : String) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  write_str_impl(f, s)
+}
+
+fn write_str_impl(f : File, s : String) -> Result[Unit, ioerr::IoError] {
+  let len = s.length()
+  if len == 0 {
+    if is_closed(f) {
+      return Err(invalid("write: file is closed"))
+    }
+    return Ok(())
+  }
+  let err_buf = new_err_buf()
+  unsafe { ok_unit(with_file(f, fn(h) { unsafe { c_fs_write_all(h, s.as_cstr(), len.to_int64(), err_buf, ERR_BUF_CAP) } }), err_buf) }
+}
+
+fn whence_code(wh : Whence) -> Int {
+  match wh {
+    Start => 0
+    Current => 1
+    End => 2
+  }
+}
+
+/// Moves the offset (`lseek` / `SetFilePointerEx`, full `Int64` range, so
+/// offsets past 4 GiB work) and returns the new absolute offset. Seeking past
+/// the end is allowed (a later write leaves a hole); a negative result is `Err`.
+pub fn seek(w : World, f : File, offset : Int64, whence : Whence) -> Result[Int64, ioerr::IoError] {
+  let _ = w
+  seek_impl(f, offset, whence)
+}
+
+fn seek_impl(f : File, offset : Int64, whence : Whence) -> Result[Int64, ioerr::IoError] {
+  let err_buf = new_err_buf()
+  let r = with_file(f, fn(h) { unsafe { c_fs_seek(h, offset, whence_code(whence), err_buf, ERR_BUF_CAP) } })
+  if r < 0L {
+    return Err(unsafe { take_err(err_buf) })
+  }
+  unsafe { free_err_buf(err_buf) }
+  Ok(r)
+}
+
+/// The current offset (`seek(w, f, 0L, Current)`).
+pub fn tell(w : World, f : File) -> Result[Int64, ioerr::IoError] {
+  let _ = w
+  seek_impl(f, 0L, Whence::Current)
+}
+
+/// Truncates or extends the file to `size` bytes (`ftruncate` /
+/// `SetFileInformationByHandle(FileEndOfFileInfo)`); the offset is unchanged.
+pub fn set_len(w : World, f : File, size : Int64) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  set_len_impl(f, size)
+}
+
+fn set_len_impl(f : File, size : Int64) -> Result[Unit, ioerr::IoError] {
+  if size < 0L {
+    return Err(invalid("set_len: size must be >= 0"))
+  }
+  let err_buf = new_err_buf()
+  unsafe { ok_unit(with_file(f, fn(h) { unsafe { c_fs_set_len(h, size, err_buf, ERR_BUF_CAP) } }), err_buf) }
+}
+
+/// Sets the low 12 mode bits on the open handle. Windows validates only
+/// that it is open and leaves attributes unchanged.
+pub fn file_set_permissions(w : World, f : File, mode : Int) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  let err_buf = new_err_buf()
+  unsafe { ok_unit(with_file(f, fn(h) { unsafe { c_fs_fchmod(h, mode, err_buf, ERR_BUF_CAP) } }), err_buf) }
+}
+
+/// Checks that `path` (without following a final symlink or junction) is
+/// accessible only to the current user (POSIX: owned by `geteuid()` and
+/// `(mode & 0o077) == 0`; Windows: owned by the current user or token owner,
+/// protected non-NULL DACL granting access only to the current user and
+/// LocalSystem). Returns `PermissionDenied` when access is wider.
+pub fn check_owner_only(w : World, path : String) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  let err_buf = new_err_buf()
+  match (unsafe { ok_unit((unsafe { c_fs_check_owner_only(path.as_cstr(), path.length(), err_buf, ERR_BUF_CAP) }), err_buf) }) {
+    Ok(_) => Ok(())
+    Err(e) => Err(ctx(e, ": " + path))
+  }
+}
+
+/// Checks that the open handle `f` is accessible only to the current user
+/// (same rules as `check_owner_only`, without re-opening the path).
+pub fn file_check_owner_only(w : World, f : File) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  let err_buf = new_err_buf()
+  unsafe { ok_unit(with_file(f, fn(h) { unsafe { c_fs_fcheck_owner_only(h, err_buf, ERR_BUF_CAP) } }), err_buf) }
+}
+
+/// Syncs a directory on POSIX. Windows only checks that it is a directory.
+pub fn sync_dir(w : World, path : String) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  let err_buf = new_err_buf()
+  match (unsafe { ok_unit((unsafe { c_fs_sync_dir(path.as_cstr(), path.length(), err_buf, ERR_BUF_CAP) }), err_buf) }) {
+    Ok(_) => Ok(())
+    Err(e) => Err(ctx(e, ": " + path))
+  }
+}
+
+/// Flushes the file's data and metadata to the device (`fsync` /
+/// `FlushFileBuffers`).
+pub fn sync(w : World, f : File) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  sync_impl(f)
+}
+
+fn sync_impl(f : File) -> Result[Unit, ioerr::IoError] {
+  let err_buf = new_err_buf()
+  unsafe { ok_unit(with_file(f, fn(h) { unsafe { c_fs_sync(h, err_buf, ERR_BUF_CAP) } }), err_buf) }
+}
+
+/// Requests a device-cache flush on macOS / iOS (`F_FULLFSYNC`).
+/// Falls back to `fsync` there on `ENOTSUP`, `EINVAL`, `ENODEV` or `ENOTTY`.
+/// Other platforms use the same operation as `sync`.
+pub fn sync_full(w : World, f : File) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  let err_buf = new_err_buf()
+  unsafe { ok_unit(with_file(f, fn(h) { unsafe { c_fs_sync_full(h, err_buf, ERR_BUF_CAP) } }), err_buf) }
+}
+
+/// Closes the handle (and so releases its locks). Idempotent: closing a
+/// closed `File` (or a copy of one) is `Ok`. Later calls on it are `Err`.
+///
+/// While other threads are still in calls on this handle, `close` does not
+/// wait for them or wake them: it returns `Ok`, later calls are `Err`, and the
+/// last of those calls to return closes the handle, and only that releases its
+/// locks; a close error is dropped. A lock call that was waiting and acquires
+/// its lock after `close` returns `InvalidInput`.
+pub fn close(w : World, f : File) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  close_impl(f)
+}
+
+fn close_impl(f : File) -> Result[Unit, ioerr::IoError] {
+  if retire(f.users, f.gate) {
+    release_file(f)
+  } else {
+    Ok(())
+  }
+}
+
+/// Whether `close` has been called on this `File` (or a copy).
+pub fn is_closed(f : File) -> Bool {
+  f.users.load() >= HANDLE_CLOSED
+}
+
+// ---- metadata -------------------------------------------------------------
+
+fn kind_of(code : Int) -> FileKind {
+  if code == 0 {
+    FileKind::File
+  } else if code == 1 {
+    FileKind::Dir
+  } else if code == 2 {
+    FileKind::Symlink
+  } else {
+    FileKind::Other
+  }
+}
+
+fn lower_ascii(s : String) -> String {
+  let b = s.to_bytes()
+  let mut i = 0
+  while i < b.length() {
+    let c = b[i].to_int()
+    if c >= 65 && c <= 90 {
+      b[i] = (c + 32).to_byte()
+    }
+    i = i + 1
+  }
+  b.to_string()
+}
+
+fn win_exec_name(path : String) -> Bool {
+  let p = lower_ascii(path)
+  p.ends_with(".exe") || p.ends_with(".com") || p.ends_with(".bat") || p.ends_with(".cmd")
+}
+
+unsafe fn meta_from(out : Ptr, path : String) -> Metadata {
+  let kind = kind_of(unsafe { ptr_read_i64(out, 0L) }.to_int())
+  let mode = unsafe { ptr_read_i64(out, 16L) }.to_int()
+  let is_file = match kind {
+    File => true
+    _ => false
+  }
+  let exec = if is_windows() { is_file && win_exec_name(path) } else { is_file && (mode & 73) != 0 }
+  Metadata::{
+    kind,
+    size: unsafe { ptr_read_i64(out, 8L) },
+    mode,
+    mtime_ms: unsafe { ptr_read_i64(out, 24L) },
+    readonly: (mode & 146) == 0,
+    is_exec: exec,
+    dev: unsafe { ptr_read_i64(out, 32L) },
+    ino: unsafe { ptr_read_i64(out, 40L) },
+    nlink: unsafe { ptr_read_i64(out, 48L) },
+    uid: unsafe { ptr_read_i64(out, 56L) }.to_int(),
+    raw_mode: unsafe { ptr_read_i64(out, 64L) }.to_int(),
+    mtime_nsec: unsafe { ptr_read_i64(out, 72L) }.to_int(),
+    ctime_ms: unsafe { ptr_read_i64(out, 80L) },
+    ctime_nsec: unsafe { ptr_read_i64(out, 88L) }.to_int(),
+    atime_ms: unsafe { ptr_read_i64(out, 96L) },
+    atime_nsec: unsafe { ptr_read_i64(out, 104L) }.to_int(),
+    reparse_tag: unsafe { ptr_read_i64(out, 112L) }.to_int(),
+    is_dir_entry: unsafe { ptr_read_i64(out, 120L) } != 0L,
+  }
+}
+
+/// 0 ok, 1 missing, -1 error (with the message in `Err`).
+fn stat_raw(path : String, follow : Bool) -> (Int, Result[Metadata, ioerr::IoError]) {
+  let out = unsafe { new_meta_buf() }
+  let err_buf = new_err_buf()
+  // `lstat` describes the name itself, so a trailing separator must not
+  // turn it into the link's target.
+  let p = if follow { path } else { entry_path(path) }
+  let rc = unsafe { c_fs_stat(p.as_cstr(), p.length(), if follow { 1 } else { 0 }, out, err_buf, ERR_BUF_CAP) }
+  if rc != 0 {
+    unsafe { free_meta_buf(out) }
+    return (rc, Err(ctx(unsafe { take_err(err_buf) }, ": " + path)))
+  }
+  let m = unsafe { meta_from(out, path) }
+  unsafe { free_meta_buf(out) }
+  unsafe { free_err_buf(err_buf) }
+  (0, Ok(m))
+}
+
+/// `pion_fs_std_stat` modes: follow a final link; answer `STAT_MISSING` for a
+/// missing path, without an error text (mirror csrc/fs_{posix,win}.c).
+let STAT_FOLLOW : Int = 1
+
+let STAT_TRY : Int = 2
+
+let STAT_MISSING : Int = 2
+
+/// The error of a query that failed with one written, or `Ok(missing)` when
+/// that is `NotFound` after all; `suffix` as in `ctx`.
+unsafe fn try_failed[T](err_buf : Ptr, missing : T, suffix : String) -> Result[T, ioerr::IoError] {
+  let e = unsafe { take_err(err_buf) }
+  if ioerr::is_not_found(e) {
+    Ok(missing)
+  } else {
+    Err(ctx(e, suffix))
+  }
+}
+
+/// `stat_raw` with `Ok(None)` for `NotFound`.
+fn try_stat_raw(path : String, follow : Bool) -> Result[Option[Metadata], ioerr::IoError] {
+  let out = unsafe { new_meta_buf() }
+  let err_buf = new_err_buf()
+  let p = if follow { path } else { entry_path(path) }
+  let mode = if follow { STAT_FOLLOW | STAT_TRY } else { STAT_TRY }
+  let rc = unsafe { c_fs_stat(p.as_cstr(), p.length(), mode, out, err_buf, ERR_BUF_CAP) }
+  if rc != 0 {
+    unsafe { free_meta_buf(out) }
+    if rc == STAT_MISSING {
+      unsafe { free_err_buf(err_buf) }
+      return Ok(None)
+    }
+    return unsafe { try_failed(err_buf, None, ": " + path) }
+  }
+  let m = unsafe { meta_from(out, path) }
+  unsafe { free_meta_buf(out) }
+  unsafe { free_err_buf(err_buf) }
+  Ok(Some(m))
+}
+
+/// Metadata of `path`, following symbolic links (`stat` / `CreateFileW` +
+/// `GetFileInformationByHandle`). Existence and kind checks that must not
+/// follow links use `lstat`.
+pub fn stat(w : World, path : String) -> Result[Metadata, ioerr::IoError] {
+  let _ = w
+  stat_raw(path, true).1
+}
+
+/// Metadata of `path` itself: a symbolic link (Windows: a symlink or
+/// junction) reports `Symlink` and the link's own size.
+pub fn lstat(w : World, path : String) -> Result[Metadata, ioerr::IoError] {
+  let _ = w
+  stat_raw(path, false).1
+}
+
+/// `stat`, with `Ok(None)` when `path` does not exist (`NotFound`, a dangling
+/// link included): one system call for "is it there, and what is it", and no
+/// error text for the answer no. Every other failure is `Err`, as for `stat`.
+pub fn try_stat(w : World, path : String) -> Result[Option[Metadata], ioerr::IoError] {
+  let _ = w
+  try_stat_raw(path, true)
+}
+
+/// `lstat`, with `Ok(None)` when nothing is at `path` (`NotFound`); a dangling
+/// link is `Some`. Every other failure is `Err`, as for `lstat`.
+pub fn try_lstat(w : World, path : String) -> Result[Option[Metadata], ioerr::IoError] {
+  let _ = w
+  try_stat_raw(path, false)
+}
+
+/// Metadata of an open file (`fstat` / `GetFileInformationByHandle`).
+pub fn file_metadata(w : World, f : File) -> Result[Metadata, ioerr::IoError] {
+  let _ = w
+  file_metadata_impl(f)
+}
+
+fn file_metadata_impl(f : File) -> Result[Metadata, ioerr::IoError] {
+  let out = unsafe { new_meta_buf() }
+  let err_buf = new_err_buf()
+  if with_file(f, fn(h) { unsafe { c_fs_fstat(h, out, err_buf, ERR_BUF_CAP) } }) != 0 {
+    unsafe { free_meta_buf(out) }
+    return Err(unsafe { take_err(err_buf) })
+  }
+  let m = unsafe { meta_from(out, f.path) }
+  unsafe { free_meta_buf(out) }
+  unsafe { free_err_buf(err_buf) }
+  Ok(m)
+}
+
+// ---- directories ----------------------------------------------------------
+
+/// Creates the single directory `path` (parents must exist; `fs_mkdir_p`
+/// creates parents): `Ok(true)` when this call created it, `Ok(false)` when
+/// something (directory, file or link) already exists there, `Err` for any
+/// other failure. Mode `MODE_DIR` under the umask.
+pub fn create_dir(w : World, path : String) -> Result[Bool, ioerr::IoError] {
+  let _ = w
+  create_dir_impl(path, MODE_DIR)
+}
+
+fn create_dir_impl(path : String, mode : Int) -> Result[Bool, ioerr::IoError] {
+  let err_buf = new_err_buf()
+  let rc = unsafe { c_fs_mkdir(path.as_cstr(), path.length(), mode, err_buf, ERR_BUF_CAP) }
+  if rc == 0 {
+    unsafe { free_err_buf(err_buf) }
+    Ok(true)
+  } else if rc == 1 {
+    unsafe { c_fs_err_release(err_buf, 1) } // mkdir records AlreadyExists even for Ok(false).
+    Ok(false)
+  } else {
+    Err(ctx(unsafe { take_err(err_buf) }, ": " + path))
+  }
+}
+
+/// Creates the single directory `path` with explicit POSIX permission bits
+/// `mode` (`0..=0o7777`, narrowed by the umask; `InvalidInput` outside that
+/// range) in a single `mkdir(path, mode)` call (no post-create `chmod` race).
+/// Returns `Ok(true)` when created, `Ok(false)` when a directory already
+/// exists at `path`, and `AlreadyExists` when a non-directory (file or
+/// dangling link) occupies `path`. On Windows, validates `mode` and creates
+/// the directory with `CreateDirectoryW`; when `(mode & 0o077) == 0`, sets a
+/// protected inheritable owner-only DACL at creation time.
+pub fn create_dir_mode(w : World, path : String, mode : Int) -> Result[Bool, ioerr::IoError] {
+  let _ = w
+  create_dir_mode_impl(path, mode)
+}
+
+fn create_dir_mode_impl(path : String, mode : Int) -> Result[Bool, ioerr::IoError] {
+  let err_buf = new_err_buf()
+  let rc = unsafe { c_fs_mkdir_mode(path.as_cstr(), path.length(), mode, err_buf, ERR_BUF_CAP) }
+  if rc == 0 {
+    unsafe { free_err_buf(err_buf) }
+    Ok(true)
+  } else if rc == 1 {
+    unsafe { free_err_buf(err_buf) }
+    Ok(false)
+  } else {
+    Err(ctx(unsafe { take_err(err_buf) }, ": " + path))
+  }
+}
+
+/// Sets the access and modification timestamps of `path` (`atime_ms`,
+/// `mtime_ms` in Unix epoch milliseconds, matching `Metadata.mtime_ms`;
+/// negative timestamps before 1970 are supported). Follows a final symbolic
+/// link (POSIX `utimensat(AT_FDCWD, path, ts, 0)`, Windows `CreateFileW` +
+/// `SetFileTime` for both files and directories). A trailing separator
+/// requires a directory (`NotADirectory` otherwise).
+pub fn set_times(w : World, path : String, atime_ms : Int64, mtime_ms : Int64) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  set_times_impl(path, atime_ms, mtime_ms)
+}
+
+fn set_times_impl(path : String, atime_ms : Int64, mtime_ms : Int64) -> Result[Unit, ioerr::IoError] {
+  match check_dir_suffix(path, false) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
+  let err_buf = new_err_buf()
+  match (unsafe { ok_unit((unsafe { c_fs_set_times(path.as_cstr(), path.length(), 0, atime_ms, mtime_ms, err_buf, ERR_BUF_CAP) }), err_buf) }) {
+    Ok(_) => Ok(())
+    Err(e) => Err(ctx(e, ": " + path))
+  }
+}
+
+/// Set epoch milliseconds on the entry itself, including a dangling link.
+pub fn set_times_nofollow(w : World, path : String, atime_ms : Int64, mtime_ms : Int64) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  let entry = entry_path(path)
+  let err = new_err_buf()
+  unsafe { ok_unit(unsafe { c_fs_set_times(entry.as_cstr(), entry.length(), 1, atime_ms, mtime_ms, err, ERR_BUF_CAP) }, err) }
+}
+
+extern "C" fn c_file_set_times(handle : Int64, atime_ms : Int64, mtime_ms : Int64, err : Ptr, cap : Int) -> Int = "pion_fs_file_set_times"
+
+/// Set epoch milliseconds on an open file. Windows requires write attributes.
+pub fn file_set_times(w : World, f : File, atime_ms : Int64, mtime_ms : Int64) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  with_file(f, fn(h) {
+    if h < 0L {
+      return Err(invalid("file_set_times: closed file"))
+    }
+    let err = new_err_buf()
+    unsafe { ok_unit(unsafe { c_file_set_times(h, atime_ms, mtime_ms, err, ERR_BUF_CAP) }, err) }
+  })
+}
+
+extern "C" fn c_set_times_ns(path : Ptr, len : Int, nofollow : Int, atime_sec : Int64, atime_nsec : Int, mtime_sec : Int64, mtime_nsec : Int, err : Ptr, cap : Int) -> Int = "pion_fs_std_set_times_ns"
+
+extern "C" fn c_file_set_times_ns(handle : Int64, atime_sec : Int64, atime_nsec : Int, mtime_sec : Int64, mtime_nsec : Int, err : Ptr, cap : Int) -> Int = "pion_fs_file_set_times_ns"
+
+/// Set Unix seconds and nanosecond fractions, following a final link.
+pub fn set_times_ns(w : World, path : String, atime_sec : Int64, atime_nsec : Int, mtime_sec : Int64, mtime_nsec : Int) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  let err = new_err_buf()
+  unsafe { ok_unit(unsafe { c_set_times_ns(path.as_cstr(), path.length(), 0, atime_sec, atime_nsec, mtime_sec, mtime_nsec, err, ERR_BUF_CAP) }, err) }
+}
+
+/// Set Unix seconds and nanosecond fractions on the entry itself.
+pub fn set_times_nofollow_ns(w : World, path : String, atime_sec : Int64, atime_nsec : Int, mtime_sec : Int64, mtime_nsec : Int) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  let entry = entry_path(path)
+  let err = new_err_buf()
+  unsafe { ok_unit(unsafe { c_set_times_ns(entry.as_cstr(), entry.length(), 1, atime_sec, atime_nsec, mtime_sec, mtime_nsec, err, ERR_BUF_CAP) }, err) }
+}
+
+/// Set Unix seconds and nanosecond fractions through an open file.
+pub fn file_set_times_ns(w : World, f : File, atime_sec : Int64, atime_nsec : Int, mtime_sec : Int64, mtime_nsec : Int) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  with_file(f, fn(h) {
+    if h < 0L {
+      return Err(invalid("file_set_times_ns: closed file"))
+    }
+    let err = new_err_buf()
+    unsafe { ok_unit(unsafe { c_file_set_times_ns(h, atime_sec, atime_nsec, mtime_sec, mtime_nsec, err, ERR_BUF_CAP) }, err) }
+  })
+}
+
+extern "C" fn c_reflink(src : Ptr, slen : Int, dst : Ptr, dlen : Int, err : Ptr, cap : Int) -> Int = "pion_fs_std_reflink"
+
+/// Exclusively clone an entry without following final links or falling back to a byte copy.
+pub fn reflink(w : World, src : String, dst : String) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  let source = entry_path(src)
+  let target = entry_path(dst)
+  let err = new_err_buf()
+  unsafe { ok_unit(unsafe { c_reflink(source.as_cstr(), source.length(), target.as_cstr(), target.length(), err, ERR_BUF_CAP) }, err) }
+}
+
+extern "C" fn c_file_reflink(dst : Int64, src : Int64, err : Ptr, cap : Int) -> Int = "pion_fs_file_reflink"
+
+/// Clone extents into an open destination with Linux FICLONE.
+pub fn file_reflink(w : World, dst : File, src : File) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  with_file(dst, fn(to) {
+    with_file(src, fn(from) {
+      if to < 0L || from < 0L {
+        return Err(invalid("file_reflink: closed file"))
+      }
+      let err = new_err_buf()
+      unsafe { ok_unit(unsafe { c_file_reflink(to, from, err, ERR_BUF_CAP) }, err) }
+    })
+  })
+}
+
+extern "C" fn c_file_has_extra_metadata(handle : Int64, err : Ptr, cap : Int) -> Int = "pion_fs_file_has_extra_metadata"
+
+/// Check special mode bits, visible xattrs, Apple flags and macOS extended ACLs.
+pub fn file_has_extra_metadata(w : World, f : File) -> Result[Bool, ioerr::IoError] {
+  let _ = w
+  with_file(f, fn(h) {
+    if h < 0L {
+      return Err(invalid("file_has_extra_metadata: closed file"))
+    }
+    let err = new_err_buf()
+    let rc = unsafe { c_file_has_extra_metadata(h, err, ERR_BUF_CAP) }
+    if rc < 0 {
+      return Err(unsafe { take_err(err) })
+    }
+    unsafe { free_err_buf(err) }
+    Ok(rc != 0)
+  })
+}
+
+/// Returns capacity and free space for the filesystem containing `path`
+/// (POSIX `statvfs`, Windows `GetDiskFreeSpaceExW`), with byte counts
+/// saturated at `Int64::max_value()`.
+pub fn disk_free(w : World, path : String) -> Result[DiskSpace, ioerr::IoError] {
+  let _ = w
+  disk_free_impl(path)
+}
+
+fn disk_free_impl(path : String) -> Result[DiskSpace, ioerr::IoError] {
+  match check_dir_suffix(path, false) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
+  let out = unsafe { ptr_alloc(24L) }
+  let err_buf = new_err_buf()
+  let rc = unsafe { c_fs_disk_free(path.as_cstr(), path.length(), out, err_buf, ERR_BUF_CAP) }
+  if rc != 0 {
+    unsafe { ptr_free(out) }
+    return Err(ctx(unsafe { take_err(err_buf) }, ": " + path))
+  }
+  let ds = DiskSpace::{
+    available_bytes: unsafe { ptr_read_i64(out, 0L) },
+    free_bytes: unsafe { ptr_read_i64(out, 8L) },
+    total_bytes: unsafe { ptr_read_i64(out, 16L) },
+  }
+  unsafe { ptr_free(out) }
+  unsafe { free_err_buf(err_buf) }
+  Ok(ds)
+}
+
+/// Removes the empty directory `path` (`rmdir`; Windows also when it is
+/// read-only). `Err` when it is not empty, missing or not a directory.
+pub fn remove_dir(w : World, path : String) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  remove_dir_impl(path)
+}
+
+fn remove_dir_impl(path : String) -> Result[Unit, ioerr::IoError] {
+  let p = entry_path(path)
+  let err_buf = new_err_buf()
+  match (unsafe { ok_unit((unsafe { c_fs_rmdir(p.as_cstr(), p.length(), err_buf, ERR_BUF_CAP) }), err_buf) }) {
+    Ok(_) => Ok(())
+    Err(e) => Err(ctx(e, ": " + path))
+  }
+}
+
+/// Removes the file or symbolic link `path` (never its target), with the OS
+/// error text on failure. Windows deletes read-only files too (POSIX
+/// semantics: the name disappears at once even while others hold it open)
+/// and removes directory symlinks / junctions. A directory is `Err`.
+pub fn remove_file(w : World, path : String) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  remove_file_impl(path)
+}
+
+fn remove_file_impl(path : String) -> Result[Unit, ioerr::IoError] {
+  let p = entry_path(path)
+  let err_buf = new_err_buf()
+  match (unsafe { ok_unit((unsafe { c_fs_unlink(p.as_cstr(), p.length(), err_buf, ERR_BUF_CAP) }), err_buf) }) {
+    Ok(_) => Ok(())
+    Err(e) => Err(ctx(e, ": " + path))
+  }
+}
+
+/// `rm -rf path`: removes `path` and, for a directory, everything below it.
+/// A missing `path` is `Ok`. Symbolic links (Windows: also junctions) are
+/// removed, never followed, so nothing outside the tree is touched even if
+/// the tree is changed concurrently: POSIX walks with `openat(O_NOFOLLOW |
+/// O_DIRECTORY)` / `unlinkat` relative to the parent's descriptor (the
+/// CVE-2022-21658 fix); Windows holds every directory it is emptying open
+/// without `FILE_SHARE_DELETE` (it cannot be renamed or replaced meanwhile)
+/// and deletes read-only entries. `path` ending in `.` or `..` is `Err`.
+pub fn remove_all(w : World, path : String) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  remove_all_impl(path)
+}
+
+fn remove_all_impl(path : String) -> Result[Unit, ioerr::IoError] {
+  let p = entry_path(path)
+  if is_root_path(p) {
+    return Err(invalid("remove_all: refusing to remove a filesystem root: " + path))
+  }
+  let last = last_component(p)
+  if last == "." || last == ".." {
+    return Err(invalid("remove_all: refusing to remove a path ending in . or ..: " + path))
+  }
+  let err_buf = new_err_buf()
+  match (unsafe { ok_unit((unsafe { c_fs_remove_all(p.as_cstr(), p.length(), err_buf, ERR_BUF_CAP) }), err_buf) }) {
+    Ok(_) => Ok(())
+    Err(e) => Err(ctx(e, ": " + path))
+  }
+}
+
+/// The entries of directory `path` (without `.` / `..`), sorted by name
+/// byte-wise (deterministic across runs and platforms), each with its kind
+/// without following symlinks. `fs_list_dir` is the built-in for bare names.
+pub fn read_dir(w : World, path : String) -> Result[Array[DirEntry], ioerr::IoError] {
+  let _ = w
+  read_dir_impl(path)
+}
+
+/// Like `read_dir`, in native enumeration order (unspecified and unstable).
+pub fn read_dir_unsorted(w : World, path : String) -> Result[Array[DirEntry], ioerr::IoError] {
+  let _ = w
+  list_entries(path, false)
+}
+
+/// List names in native order without probing entry types. Omits dot entries.
+pub fn read_dir_names_unsorted(w : World, path : String) -> Result[Array[String], ioerr::IoError] {
+  let _ = w
+  let len = unsafe { ptr_alloc(8L) }
+  let err = new_err_buf()
+  // LIST_NAMES in fs_list.h: consecutive NUL-terminated names.
+  let buf = unsafe { c_fs_read_dir(path.as_cstr(), path.length(), 2, len, err, ERR_BUF_CAP) }
+  let n = unsafe { list_length(buf, len, err, path) }?
+  let out : Array[String] = []
+  let mut i = 0L
+  while i < n {
+    let name = unsafe { cstr_to_str(ptr_offset(buf, i)) }
+    i = i + name.length().to_int64() + 1L
+    out.push(name)
+  }
+  unsafe { ptr_free(buf) }
+  Ok(out)
+}
+
+fn read_dir_impl(path : String) -> Result[Array[DirEntry], ioerr::IoError] {
+  list_entries(path, true)
+}
+
+fn list_entries(path : String, sorted : Bool) -> Result[Array[DirEntry], ioerr::IoError] {
+  let len_out = unsafe { ptr_alloc(8L) }
+  let err_buf = new_err_buf()
+  let buf = unsafe { c_fs_read_dir(path.as_cstr(), path.length(), if sorted { 1 } else { 0 }, len_out, err_buf, ERR_BUF_CAP) }
+  unsafe { unpack_entries(buf, len_out, err_buf, path) }
+}
+
+unsafe fn list_length(buf : Ptr, len_out : Ptr, err_buf : Ptr, path : String) -> Result[Int64, ioerr::IoError] {
+  if ptr_is_null(buf) {
+    unsafe { ptr_free(len_out) }
+    return Err(ctx(take_err(err_buf), ": " + path))
+  }
+  let n = unsafe { ptr_read_i64(len_out, 0L) }
+  unsafe { ptr_free(len_out) }
+  free_err_buf(err_buf)
+  Ok(n)
+}
+
+unsafe fn unpack_entries(buf : Ptr, len_out : Ptr, err_buf : Ptr, path : String) -> Result[Array[DirEntry], ioerr::IoError] {
+  let n = list_length(buf, len_out, err_buf, path)?
+  let out : Array[DirEntry] = []
+  let mut i = 0L
+  while i < n {
+    let kind = kind_of(unsafe { ptr_read_u8(buf, i) } - 48)
+    let name = unsafe { cstr_to_str(ptr_offset(buf, i + 1L)) }
+    i = i + name.length().to_int64() + 2L
+    out.push(DirEntry::{ name, kind })
+  }
+  unsafe { ptr_free(buf) }
+  Ok(out)
+}
+
+/// Joins a directory and a name with the platform separator (`/`; Windows
+/// `\`), without doubling a trailing one.
+pub fn join(dir : String, name : String) -> String {
+  if dir == "" {
+    return name
+  }
+  let sep = if is_windows() { "\\" } else { "/" }
+  if dir.ends_with("/") || (is_windows() && dir.ends_with("\\")) {
+    dir + name
+  } else {
+    dir + sep + name
+  }
+}
+
+// ---- copy -----------------------------------------------------------------
+
+/// Copies regular file `src` to `dst` (created or truncated), keeping the
+/// permission bits, and returns the bytes copied. macOS clones on APFS
+/// (`fclonefileat`, only when `dst` does not exist yet) else `fcopyfile`;
+/// Linux `copy_file_range` (falls back to read/write across filesystems);
+/// Windows `CopyFileW` (also copies the read-only attribute). `Err` when
+/// `src` is not a regular file or both name the same file.
+pub fn copy_file(w : World, src : String, dst : String) -> Result[Int64, ioerr::IoError] {
+  let _ = w
+  copy_file_impl(src, dst)
+}
+
+/// Copy a regular file into a new destination, refusing final links
+/// and returning AlreadyExists if the destination is occupied.
+pub fn copy_file_exclusive(w : World, src : String, dst : String) -> Result[Int64, ioerr::IoError] {
+  let _ = w
+  copy_file_mode(entry_path(src), entry_path(dst), 1)
+}
+
+fn copy_file_impl(src : String, dst : String) -> Result[Int64, ioerr::IoError] {
+  copy_file_mode(src, dst, 0)
+}
+
+fn copy_file_mode(src : String, dst : String, exclusive : Int) -> Result[Int64, ioerr::IoError] {
+  let err_buf = new_err_buf()
+  let n = unsafe { c_fs_copy_file(src.as_cstr(), src.length(), dst.as_cstr(), dst.length(), exclusive, err_buf, ERR_BUF_CAP) }
+  if n < 0L {
+    return Err(ctx(unsafe { take_err(err_buf) }, ": " + src + " -> " + dst))
+  }
+  unsafe { free_err_buf(err_buf) }
+  Ok(n)
+}
+
+// ---- temporary files, canonical paths --------------------------------------
+
+/// The directory for temporary files: `$TMPDIR` or `/tmp` (Android
+/// `/data/local/tmp`); Windows `GetTempPath2W` (falling back to
+/// `GetTempPathW`). No trailing separator. Not checked for existence.
+pub fn temp_dir(w : World) -> String {
+  let _ = w
+  temp_dir_impl()
+}
+
+fn temp_dir_impl() -> String {
+  let p = unsafe { c_fs_temp_dir() }
+  if ptr_is_null(p) {
+    return if is_windows() { "C:\\Windows\\Temp" } else { "/tmp" }
+  }
+  let s = unsafe { cstr_to_str(p) }
+  unsafe { ptr_free(p) }
+  s
+}
+
+fn random_token() -> String {
+  let mut v = unsafe { c_fs_random() }
+  if v < 0L {
+    v = v & 9223372036854775807L
+  }
+  v.to_string()
+}
+
+/// `(prefix, suffix)` around the last `*` of `pattern` (no `*`: all prefix).
+fn split_pattern(pattern : String) -> Result[(String, String), ioerr::IoError] {
+  if pattern.contains("/") || pattern.contains("\\") {
+    return Err(invalid("temp pattern must not contain a path separator: " + pattern))
+  }
+  let b = pattern.to_bytes()
+  let mut star = -1
+  let mut i = 0
+  while i < b.length() {
+    if b[i].to_int() == 42 {
+      star = i
+    }
+    i = i + 1
+  }
+  if star < 0 {
+    return Ok((pattern, ""))
+  }
+  Ok((b.view(0, star).to_string(), b.view(star + 1, b.length()).to_string()))
+}
+
+fn temp_name(dir : String, pattern : String) -> Result[String, ioerr::IoError] {
+  match split_pattern(pattern) {
+    Ok(parts) => {
+      let base = if dir == "" { temp_dir_impl() } else { dir }
+      Ok(join(base, parts.0 + random_token() + parts.1))
+    }
+    Err(e) => Err(e)
+  }
+}
+
+/// Creates a new file in `dir` (`""` = `temp_dir`) named by `pattern` with
+/// its last `*` replaced by a random string (appended when there is no `*`;
+/// Go `os.CreateTemp`), opened read-write with exclusive creation and mode
+/// `0o600`. The path is `f.path`. The caller removes it.
+pub fn create_temp(w : World, dir : String, pattern : String) -> Result[File, ioerr::IoError] {
+  let _ = w
+  create_temp_impl(dir, pattern)
+}
+
+fn create_temp_impl(dir : String, pattern : String) -> Result[File, ioerr::IoError] {
+  let mut tries = 0
+  while tries < 10000 {
+    let path = match temp_name(dir, pattern) {
+      Ok(p) => p
+      Err(e) => return Err(e)
+    }
+    let err_buf = new_err_buf()
+    let h = unsafe { c_fs_open(path.as_cstr(), path.length(), O_READ | O_WRITE | O_CREATE_NEW, 384, err_buf, ERR_BUF_CAP) }
+    if h >= 0L {
+      unsafe { free_err_buf(err_buf) }
+      return Ok(new_file(h, false, path))
+    }
+    if h != -2L {
+      return Err(ctx(unsafe { take_err(err_buf) }, ": " + path))
+    }
+    unsafe { c_fs_err_release(err_buf, 1) } // Discard the collision error before retrying.
+    tries = tries + 1
+  }
+  Err(ioerr::new(ioerr::ErrorKind::AlreadyExists, "create_temp: too many name collisions in " + dir))
+}
+
+/// Creates a new directory (mode `0o700`) like `create_temp` and returns its
+/// path. The caller removes it (`remove_all`).
+pub fn create_temp_dir(w : World, dir : String, pattern : String) -> Result[String, ioerr::IoError] {
+  let _ = w
+  create_temp_dir_impl(dir, pattern)
+}
+
+fn create_temp_dir_impl(dir : String, pattern : String) -> Result[String, ioerr::IoError] {
+  let mut tries = 0
+  while tries < 10000 {
+    let path = match temp_name(dir, pattern) {
+      Ok(p) => p
+      Err(e) => return Err(e)
+    }
+    match create_dir_impl(path, 448) {
+      Ok(true) => return Ok(path)
+      Ok(false) => tries = tries + 1
+      Err(e) => return Err(e)
+    }
+  }
+  Err(ioerr::new(ioerr::ErrorKind::AlreadyExists, "create_temp_dir: too many name collisions in " + dir))
+}
+
+/// The absolute path with every symbolic link resolved and `.` / `..`
+/// folded (`realpath` / `GetFinalPathNameByHandleW` without the `\\?\`
+/// prefix). A path whose tail does not exist yet resolves its longest
+/// existing prefix and appends the rest (folded); a symlink loop or (Windows)
+/// a dangling reparse point is `Err`.
+pub fn canonicalize(w : World, path : String) -> Result[String, ioerr::IoError] {
+  let _ = w
+  canonicalize_impl(path)
+}
+
+extern "C" fn c_fs_canonicalize_existing(path : Ptr, len : Int, err_buf : Ptr, err_cap : Int) -> Ptr = "pion_fs_std_canonicalize_existing"
+
+/// Resolve an existing path, following links. Missing components are errors.
+pub fn canonicalize_existing(w : World, path : String) -> Result[String, ioerr::IoError] {
+  let _ = w
+  let err = new_err_buf()
+  let p = unsafe { c_fs_canonicalize_existing(path.as_cstr(), path.length(), err, ERR_BUF_CAP) }
+  unsafe { take_canonical_path(p, err, path) }
+}
+
+fn canonicalize_impl(path : String) -> Result[String, ioerr::IoError] {
+  let err_buf = new_err_buf()
+  let p = unsafe { c_fs_canonicalize(path.as_cstr(), path.length(), err_buf, ERR_BUF_CAP) }
+  unsafe { take_canonical_path(p, err_buf, path) }
+}
+
+unsafe fn take_canonical_path(p : Ptr, err_buf : Ptr, path : String) -> Result[String, ioerr::IoError] {
+  if ptr_is_null(p) {
+    return Err(ctx(take_err(err_buf), ": " + path))
+  }
+  let s = unsafe { cstr_to_str(p) }
+  unsafe { ptr_free(p) }
+  free_err_buf(err_buf)
+  Ok(s)
+}
+
+// ---- atomic exchange, symlinks ---------------------------------------------
+
+/// Renames `from` to `to` (Go `os.Rename`, Rust `fs::rename`): POSIX
+/// `rename(2)`; Windows, as Rust, renames the opened entry with
+/// `FileRenameInfoEx` (POSIX semantics: a read-only target, or one others
+/// hold open with delete sharing, is replaced too), falling back to
+/// `MoveFileExW(MOVEFILE_REPLACE_EXISTING)` where that is unsupported. An
+/// existing file at `to` is replaced atomically (write a temporary file,
+/// then `rename` it over the target). Acts on the names: trailing separators
+/// are dropped and a final symlink is renamed, not followed. Never copies:
+/// another filesystem / volume is `CrossesDevices`. A file onto a directory
+/// is `IsADirectory`, a directory onto a file `NotADirectory`, onto a
+/// non-empty directory `DirectoryNotEmpty`; a directory replaces an empty
+/// directory (on Windows only through `FileRenameInfoEx`; the fallback says
+/// `AlreadyExists`). A directory into its own subtree is `InvalidInput`.
+/// Windows: a source or target another process holds open without delete
+/// sharing is `ResourceBusy` / `PermissionDenied`.
+pub fn rename(w : World, from : String, to : String) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  rename_impl(from, to)
+}
+
+fn rename_impl(from : String, to : String) -> Result[Unit, ioerr::IoError] {
+  let pf = entry_path(from)
+  let pt = entry_path(to)
+  let err_buf = new_err_buf()
+  let rc = unsafe { c_fs_rename(pf.as_cstr(), pf.length(), pt.as_cstr(), pt.length(), err_buf, ERR_BUF_CAP) }
+  if rc == 0 {
+    unsafe { free_err_buf(err_buf) }
+    return Ok(())
+  }
+  Err(ctx(unsafe { take_err(err_buf) }, ": " + from + " -> " + to))
+}
+
+/// Renames `from` to `to` without ever replacing another file, directory or
+/// link: the check and the rename are one step of the kernel, so no other
+/// process can put an entry there in between (publishing a prepared directory under a
+/// name that must be new). Linux `renameat2(RENAME_NOREPLACE)` (kernel
+/// 3.15+), macOS / iOS `renamex_np(RENAME_EXCL)`, Windows the `rename` handle
+/// rename with none of its flags (`MoveFileExW` without
+/// `MOVEFILE_REPLACE_EXISTING` where that is missing). When `to` is taken by
+/// another file, directory (empty or not) or link (dangling or not), it is
+/// `AlreadyExists` and neither side changes; a failure for another reason is that reason, also when `to`
+/// exists (a missing `from` is `NotFound`; on Windows any failure but a name
+/// collision has the system's code and its generic kind, which can be coarser
+/// than what `rename` reports for the same input). When `to` names the file
+/// `from` names (the same path, a name the filesystem takes as the same,
+/// another hard link of it), the result is the platform's (do not rely on it;
+/// a case-only rename is `rename`'s job): the same path is `AlreadyExists` on
+/// Linux and changes nothing on macOS and Windows; another hard link is
+/// `AlreadyExists` on Linux and macOS, while Windows succeeds, removing the
+/// name `from` and leaving the file under `to`; a case variant on a
+/// case-insensitive volume (macOS, Windows NTFS) renames the entry to it. No
+/// other file is replaced in any case. Where the kernel or
+/// filesystem cannot do it (`ENOSYS`, `ENOTSUP`, `EINVAL` — on POSIX
+/// `EINVAL` also covers a directory into its own subtree) it is `Unsupported`
+/// (`ioerr::is_unsupported`): there is no fallback that checks first, since
+/// that leaves the window this function closes. Acts on the names as
+/// `rename` does; never copies (`CrossesDevices`).
+pub fn rename_noreplace(w : World, from : String, to : String) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  rename_noreplace_impl(from, to)
+}
+
+fn rename_noreplace_impl(from : String, to : String) -> Result[Unit, ioerr::IoError] {
+  let pf = entry_path(from)
+  let pt = entry_path(to)
+  let err_buf = new_err_buf()
+  let rc = unsafe { c_fs_rename_noreplace(pf.as_cstr(), pf.length(), pt.as_cstr(), pt.length(), err_buf, ERR_BUF_CAP) }
+  if rc == 0 {
+    unsafe { free_err_buf(err_buf) }
+    return Ok(())
+  }
+  Err(ctx(unsafe { take_err(err_buf) }, ": " + from + " -> " + to))
+}
+
+/// Atomically swaps the two existing entries `a` and `b` (files, directories
+/// or links; each keeps its inode under the other's name): Linux
+/// `renameat2(RENAME_EXCHANGE)` (kernel 3.15+), macOS / iOS
+/// `renamex_np(RENAME_SWAP)`. `Err` of kind `Unsupported`
+/// (`ioerr::is_unsupported`) on Windows (no such primitive) and where the
+/// kernel or filesystem rejects it (`ENOSYS`, `ENOTSUP`, `EINVAL` — `EINVAL`
+/// also covers swapping a directory into its own subtree); `CrossesDevices`
+/// when `a` and `b` are on different filesystems. Fallback for callers: `fs_rename(a, a.bak)`,
+/// `fs_rename(b, a)`, `fs_rename(a.bak, b)` — not atomic, so a crash can
+/// leave `a.bak` behind. A missing side is `NotFound` and nothing moves.
+pub fn rename_exchange(w : World, a : String, b : String) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  rename_exchange_impl(a, b)
+}
+
+fn rename_exchange_impl(a : String, b : String) -> Result[Unit, ioerr::IoError] {
+  let pa = entry_path(a)
+  let pb = entry_path(b)
+  let err_buf = new_err_buf()
+  let rc = unsafe { c_fs_rename_exchange(pa.as_cstr(), pa.length(), pb.as_cstr(), pb.length(), err_buf, ERR_BUF_CAP) }
+  if rc == 0 {
+    unsafe { free_err_buf(err_buf) }
+    return Ok(())
+  }
+  Err(ctx(unsafe { take_err(err_buf) }, ": " + a + " <-> " + b))
+}
+
+/// Creates a symbolic link `link` pointing at `target` (stored verbatim;
+/// relative targets resolve against the link's directory). POSIX `symlink`;
+/// Windows `CreateSymbolicLinkW` with `/` turned into `\`, a directory link
+/// when the target is an existing directory (else a file link, as Go
+/// `os.Symlink`), and unprivileged creation requested — without Developer
+/// Mode or the symlink privilege the OS error is returned as is.
+pub fn symlink(w : World, target : String, link : String) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  symlink_impl(target, link)
+}
+
+/// Create a file link, even when the target does not yet exist.
+pub fn symlink_file(w : World, target : String, link : String) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  symlink_kind(target, link, 1)
+}
+
+/// Create a directory link, even when the target does not yet exist.
+pub fn symlink_dir(w : World, target : String, link : String) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  symlink_kind(target, link, 2)
+}
+
+fn symlink_impl(target : String, link : String) -> Result[Unit, ioerr::IoError] {
+  symlink_kind(target, link, 0)
+}
+
+fn symlink_kind(target : String, link : String, kind : Int) -> Result[Unit, ioerr::IoError] {
+  let l = entry_path(link)
+  let err_buf = new_err_buf()
+  match (unsafe { ok_unit((unsafe { c_fs_symlink(target.as_cstr(), target.length(), l.as_cstr(), l.length(), kind, err_buf, ERR_BUF_CAP) }), err_buf) }) {
+    Ok(_) => Ok(())
+    Err(e) => Err(ctx(e, ": " + link + " -> " + target))
+  }
+}
+
+/// Adds a name for the existing file `src`, without replacing `dst`.
+pub fn hard_link(w : World, src : String, dst : String) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  let err_buf = new_err_buf()
+  let rc = unsafe { c_fs_hard_link(src.as_cstr(), src.length(), dst.as_cstr(), dst.length(), err_buf, ERR_BUF_CAP) }
+  match (unsafe { ok_unit(rc, err_buf) }) {
+    Ok(_) => Ok(())
+    Err(e) => Err(ctx(e, ": " + src + " -> " + dst))
+  }
+}
+
+/// Sets access and modification times to now on the entry itself, even for
+/// a dangling symlink.
+pub fn utimes_nofollow_now(w : World, path : String) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  let p = entry_path(path)
+  let err_buf = new_err_buf()
+  match (unsafe { ok_unit((unsafe { c_fs_utimes_nofollow_now(p.as_cstr(), p.length(), err_buf, ERR_BUF_CAP) }), err_buf) }) {
+    Ok(_) => Ok(())
+    Err(e) => Err(ctx(e, ": " + path))
+  }
+}
+
+// ---- locks ----------------------------------------------------------------
+
+fn lock_impl(f : File, shared : Bool, nonblock : Bool) -> Result[Bool, ioerr::IoError] {
+  lock_file_impl(f, shared, nonblock, 1)
+}
+
+/// `how` of a lock request: LOCK_IS_SHARED | LOCK_IS_TRY.
+fn lock_mode(shared : Bool, nonblock : Bool) -> Int {
+  (if shared { LOCK_IS_SHARED } else { 0 }) | (if nonblock { LOCK_IS_TRY } else { 0 })
+}
+
+let LOCK_IS_SHARED : Int = 1
+
+let LOCK_IS_TRY : Int = 2
+
+unsafe fn lock_raw(h : Int64, span : Int, how : Int, err_buf : Ptr) -> Int {
+  unsafe { c_fs_lock(h, span, how & LOCK_IS_SHARED, how & LOCK_IS_TRY, err_buf, ERR_BUF_CAP) }
+}
+
+unsafe fn lock_range_raw(h : Int64, offset : Int64, len : Int64, how : Int, err_buf : Ptr) -> Int {
+  unsafe { c_fs_lock_range(h, offset, len, how & LOCK_IS_SHARED, how & LOCK_IS_TRY, err_buf, ERR_BUF_CAP) }
+}
+
+fn lock_file_impl(f : File, shared : Bool, nonblock : Bool, span : Int) -> Result[Bool, ioerr::IoError] {
+  let err_buf = new_err_buf()
+  let how = lock_mode(shared, nonblock)
+  let mut rc = with_file(f, fn(h) {
+    let got = unsafe { lock_raw(h, span, how, err_buf) }
+    if got == 0 {
+      note_range(f, span)
+    }
+    got
+  })
+  // Closed while waiting: the lock goes with the handle, so report the close.
+  if rc == 0 && is_closed(f) {
+    rc = unsafe { lock_raw(-1L, span, how, err_buf) }
+  }
+  if rc == 0 {
+    unsafe { free_err_buf(err_buf) }
+    Ok(true)
+  } else if rc == 1 {
+    unsafe { free_err_buf(err_buf) }
+    Ok(false)
+  } else {
+    Err(ctx(unsafe { take_err(err_buf) }, ": " + f.path))
+  }
+}
+
+/// Takes an exclusive whole-file lock. On Windows other handles cannot
+/// read or write anywhere in the file. Release with `unlock` or `close`.
+pub fn lock_whole(w : World, f : File) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  match lock_file_impl(f, false, false, 2) {
+    Ok(_) => Ok(())
+    Err(e) => Err(e)
+  }
+}
+
+/// Non-blocking `lock_whole`: returns false on contention.
+pub fn try_lock_whole(w : World, f : File) -> Result[Bool, ioerr::IoError] {
+  let _ = w
+  lock_file_impl(f, false, true, 2)
+}
+
+/// Try a shared whole-file lock, returning false on contention.
+pub fn try_lock_shared_whole(w : World, f : File) -> Result[Bool, ioerr::IoError] {
+  let _ = w
+  lock_file_impl(f, true, true, 2)
+}
+
+/// Takes an exclusive lock on `f`, waiting while another handle holds any
+/// lock on the file (POSIX `flock`, Windows `LockFileEx` on byte 0). The lock
+/// belongs to this handle: `unlock`, `close` or the process ending (even when
+/// killed) releases it. Advisory on POSIX; on Windows byte 0 is also
+/// unreadable/unwritable through other handles while locked.
+pub fn lock(w : World, f : File) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  match lock_impl(f, false, false) {
+    Ok(_) => Ok(())
+    Err(e) => Err(e)
+  }
+}
+
+/// Takes a shared lock on `f` (many shared holders, no exclusive one),
+/// waiting while an exclusive lock is held.
+pub fn lock_shared(w : World, f : File) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  match lock_impl(f, true, false) {
+    Ok(_) => Ok(())
+    Err(e) => Err(e)
+  }
+}
+
+/// Non-blocking `lock`: `Ok(true)` acquired, `Ok(false)` another handle
+/// holds a conflicting lock.
+pub fn try_lock(w : World, f : File) -> Result[Bool, ioerr::IoError] {
+  let _ = w
+  lock_impl(f, false, true)
+}
+
+/// Non-blocking `lock_shared`: `Ok(true)` acquired, `Ok(false)` an
+/// exclusive lock is held elsewhere.
+pub fn try_lock_shared(w : World, f : File) -> Result[Bool, ioerr::IoError] {
+  let _ = w
+  lock_impl(f, true, true)
+}
+
+/// Releases locks acquired by the `lock` and `lock_whole` families.
+/// Range locks are released with `unlock_range` or `close`.
+pub fn unlock(w : World, f : File) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  unlock_impl(f)
+}
+
+/// Takes a whole-file POSIX record write lock (`F_SETLK`) on a writable
+/// handle without waiting. A conflicting record lock returns `WouldBlock`.
+/// It can coexist with `flock` on the same handle on Linux local filesystems.
+/// On Darwin, an exclusive `flock` can conflict even on the same handle.
+/// The record lock belongs to the process. Closing any descriptor for the
+/// same inode in that process, or the process exiting, releases it.
+/// Returns `Unsupported` on Windows.
+pub fn mark_lock_owner(w : World, f : File) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  let err_buf = new_err_buf()
+  let mut rc = with_file(f, fn(h) { unsafe { c_fs_mark_lock_owner(h, err_buf, ERR_BUF_CAP) } })
+  // Closed during the call: the lock goes with the handle, so report the close.
+  if rc == 0 && is_closed(f) {
+    rc = unsafe { c_fs_mark_lock_owner(-1L, err_buf, ERR_BUF_CAP) }
+  }
+  match (unsafe { ok_unit(rc, err_buf) }) {
+    Ok(_) => Ok(())
+    Err(e) => Err(ctx(e, ": " + f.path))
+  }
+}
+
+/// Queries a conflicting POSIX record lock (`F_GETLK`) without acquiring a
+/// lock or waiting for one. A read-only handle suffices. When the caller's
+/// own record lock is the only lock, the query returns `Unlocked`.
+/// On Darwin a conflicting `flock` can appear as `LockedUnknownPid`.
+/// Returns `Unsupported` on Windows.
+pub fn lock_owner(w : World, f : File) -> Result[LockOwner, ioerr::IoError] {
+  let _ = w
+  let err_buf = new_err_buf()
+  let out = unsafe { new_meta_buf() }
+  let rc = with_file(f, fn(h) { unsafe { c_fs_lock_owner(h, out, err_buf, ERR_BUF_CAP) } })
+  unsafe { take_lock_owner(rc, out, err_buf, f.path) }
+}
+
+unsafe fn take_lock_owner(rc : Int, out : Ptr, err_buf : Ptr, path : String) -> Result[LockOwner, ioerr::IoError] {
+  let pid = if rc == 1 { unsafe { ptr_read_i64(out, 0L) }.to_int() } else { 0 }
+  unsafe { free_meta_buf(out) }
+  if rc < 0 {
+    return Err(ctx(take_err(err_buf), ": " + path))
+  }
+  free_err_buf(err_buf)
+  match rc {
+    0 => Ok(LockOwner::Unlocked)
+    1 => Ok(LockOwner::Locked(pid))
+    _ => Ok(LockOwner::LockedUnknownPid)
+  }
+}
+
+fn lock_range_impl(f : File, offset : Int64, len : Int64, shared : Bool, nonblock : Bool) -> Result[Bool, ioerr::IoError] {
+  let err_buf = new_err_buf()
+  let how = lock_mode(shared, nonblock)
+  let mut rc = with_file(f, fn(h) { unsafe { lock_range_raw(h, offset, len, how, err_buf) } })
+  // Closed while waiting: the lock goes with the handle, so report the close.
+  if rc == 0 && is_closed(f) {
+    rc = unsafe { lock_range_raw(-1L, offset, len, how, err_buf) }
+  }
+  if rc < 0 {
+    return Err(ctx(unsafe { take_err(err_buf) }, ": " + f.path))
+  }
+  unsafe { free_err_buf(err_buf) }
+  Ok(rc == 0)
+}
+
+/// Takes an exclusive byte-range lock, waiting if needed. A zero length
+/// extends through EOF and future growth. A negative length selects the
+/// bytes immediately preceding `offset`. POSIX record locks are owned by
+/// the process. Closing any descriptor for that inode releases them.
+pub fn lock_range(w : World, f : File, offset : Int64, len : Int64) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  match lock_range_impl(f, offset, len, false, false) {
+    Ok(_) => Ok(())
+    Err(e) => Err(e)
+  }
+}
+
+/// Takes a shared byte-range lock, waiting if needed. Range and lifetime
+/// rules are the same as for `lock_range`.
+pub fn lock_range_shared(w : World, f : File, offset : Int64, len : Int64) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  match lock_range_impl(f, offset, len, true, false) {
+    Ok(_) => Ok(())
+    Err(e) => Err(e)
+  }
+}
+
+/// Attempts an exclusive byte-range lock without waiting.
+/// Returns `Ok(false)` on contention.
+pub fn try_lock_range(w : World, f : File, offset : Int64, len : Int64) -> Result[Bool, ioerr::IoError] {
+  let _ = w
+  lock_range_impl(f, offset, len, false, true)
+}
+
+/// Attempts a shared byte-range lock without waiting.
+/// Returns `Ok(false)` on contention.
+pub fn try_lock_range_shared(w : World, f : File, offset : Int64, len : Int64) -> Result[Bool, ioerr::IoError] {
+  let _ = w
+  lock_range_impl(f, offset, len, true, true)
+}
+
+/// Releases record locks in the given range on POSIX. On Windows the
+/// normalized range must match one acquired through this handle exactly.
+pub fn unlock_range(w : World, f : File, offset : Int64, len : Int64) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  let err_buf = new_err_buf()
+  match (unsafe { ok_unit(with_file(f, fn(h) { unsafe { c_fs_unlock_range(h, offset, len, err_buf, ERR_BUF_CAP) } }), err_buf) }) {
+    Ok(_) => Ok(())
+    Err(e) => Err(ctx(e, ": " + f.path))
+  }
+}
+
+/// Reports a conflict with a hypothetical shared or exclusive byte-range
+/// lock, without taking one. Same ownership rules as `lock_owner`.
+/// Returns `Unsupported` on Windows.
+pub fn lock_owner_range(w : World, f : File, offset : Int64, len : Int64, shared : Bool) -> Result[LockOwner, ioerr::IoError] {
+  let _ = w
+  let err_buf = new_err_buf()
+  let out = unsafe { new_meta_buf() }
+  let rc = with_file(f, fn(h) { unsafe { c_fs_lock_owner_range(h, offset, len, if shared { 1 } else { 0 }, out, err_buf, ERR_BUF_CAP) } })
+  unsafe { take_lock_owner(rc, out, err_buf, f.path) }
+}
+
+fn unlock_impl(f : File) -> Result[Unit, ioerr::IoError] {
+  let err_buf = new_err_buf()
+  let rc = with_file(f, fn(h) {
+    // Forget the ranges first: a lock taken right after the release must stay
+    // recorded.
+    let held = if h < 0L { 0 } else { take_ranges(f) }
+    let rc = unsafe { c_fs_unlock(h, held, err_buf, ERR_BUF_CAP) }
+    if rc != 0 {
+      note_range(f, held)
+    }
+    rc
+  })
+  unsafe { ok_unit(rc, err_buf) }
+}

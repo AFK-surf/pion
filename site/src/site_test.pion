@@ -1,0 +1,151 @@
+fn inputs() -> PageInputs {
+  PageInputs::{
+    style: "p { color: red; }",
+    showcase: "[{\"name\":\"A & B\",\"href\":\"https://a.example\",\"en\":\"Does a thing.\",\"zh\":\"做一件事。\",\"platforms_en\":\"Web\",\"platforms_zh\":\"网页\",\"alt\":\"A at work\",\"mock\":\"a\"},{\"name\":\"C\",\"zh_name\":\"丙\",\"href\":\"https://c.example\",\"en\":\"Plays.\",\"zh\":\"播放。\",\"platforms_en\":\"iOS\",\"platforms_zh\":\"iOS\",\"alt\":\"C\",\"mock\":\"c2\"}]",
+    mocks: ["<i>a</i>", "<i>c</i>"],
+    builds: "{\"race\":{\"50k-incr\":[[\"Pion\",\"p\",74.6],[\"Go\",\"g\",169.3],[\"Rust\",\"r\",556.9]],\"50k\":[[\"Pion\",\"p\",355.5],[\"Go\",\"g\",264.0],[\"Rust\",\"r\",899.9]],\"50k-five\":[[\"Pion\",\"p\",500.0],[\"Go\",\"g\",1500.0],[\"Rust\",\"r\",4000.0]]}}",
+    packages: "{\"catalog\":{\"package_count\":2,\"packages\":[{\"name\":\"a\"},{\"name\":\"b\"}]}}",
+    sizes: "{\"binary_sizes\":[" + sizes_of("pion", 61440) + "," + sizes_of("go", 2097152) + "," + sizes_of("rust", 307200) + "]}",
+    classic: "{\"execution\":[{\"bench\":\"hello_startup\",\"lang\":\"pion\",\"min_ms\":0.75},{\"bench\":\"hello_startup\",\"lang\":\"go\",\"min_ms\":1.24},{\"bench\":\"hello_startup\",\"lang\":\"rust\",\"min_ms\":0.82}]}",
+    codes: [("match.pion", "enum A { B }"), ("errors.pion", "x"), ("threads.pion", "x"), ("json.pion", "x"), ("race.pion", "x"), ("race.json", "x"), ("clamp.pion", "x"), ("clamp.lean", "x")],
+    ci_loop: "{\"per_library\":{\"pairs\":[" + pair_of("toml_go", "go", 8.09, 79700000) + "," + pair_of("toml_rs", "rust", 15.8, 802700000) + "]}}",
+  }
+}
+
+fn sizes_of(lang : String, bytes : Int) -> String {
+  let one = "{\"lang\":\"" + lang + "\",\"stripped_bytes\":" + bytes.to_string() + "}"
+  one + "," + one + "," + one
+}
+
+fn pair_of(id : String, lang : String, s : Double, bytes : Int) -> String {
+  let side = fn(t : Double, b : Int) -> String { "{\"build_only_cold\":{\"median_s\":" + t.to_string() + "},\"build_bytes_cold\":" + b.to_string() + "}" }
+  "{\"id\":\"" + id + "\",\"package\":\"toml\",\"language\":\"" + lang + "\",\"pion\":" + side(0.27, 1400000) + ",\"other\":" + side(s, bytes) + "}"
+}
+
+fn home(template : String) -> Result[String, String] {
+  render_page(template, "https://invar.style/", "cafe1234", inputs())
+}
+
+fn says(r : Result[String, String], want : String) -> Unit {
+  match r {
+    Ok(s) => assert(s.contains(want), "want " + want + " in " + s)
+    Err(e) => assert(false, e)
+  }
+}
+
+fn refuses(r : Result[String, String], why : String) -> Unit {
+  match r {
+    Ok(_) => assert(false, "must refuse: " + why)
+    Err(e) => assert(e.contains(why), "want " + why + ", got " + e)
+  }
+}
+
+test "arguments" {
+  match parse_site_args(["pion_site"]) {
+    Ok(a) => assert(a.out_dir == "site_dist" && a.invar_url == "https://invar.style/" && a.src_dir == "site", "defaults")
+    Err(e) => assert(false, e)
+  }
+  match parse_site_args(["pion_site", "out/web", "--invar-url", "https://example.org/invar/", "--src", "here"]) {
+    Ok(a) => assert(a.out_dir == "out/web" && a.invar_url == "https://example.org/invar/" && a.src_dir == "here", "each one given")
+    Err(e) => assert(false, e)
+  }
+  for bad in [["pion_site", "--unknown"], ["pion_site", "--src"], ["pion_site", "--invar-url", "--src"]] {
+    match parse_site_args(bad) {
+      Ok(_) => assert(false, "must refuse " + bad[1])
+      Err(_) => ()
+    }
+  }
+}
+
+test "a page is filled, or refused" {
+  says(home("<a href=\"__INVAR_URL__\">"), "<a href=\"https://invar.style/\">")
+  says(home("__HEAD__"), "<style>\np { color: red; }</style>")
+  says(home("__HEAD__"), "site.mjs?v=cafe1234")
+  says(home("__HEAD__"), "sizes=\"180x180\" href=\"./assets/pion-icon.png\"")
+  says(home("__PACKAGE_COUNT__ of them"), "2 of them")
+  refuses(home("<p>__NEW_PART__</p>"), "__NEW_PART__")
+  refuses(home("<p>a · b</p>"), "middot")
+  for bad in ["http://127.0.0.1:8080/", "//evil.example/x", "/invar/", "https://example.org/invar", "https://", "https://example.org/?a=/", "https://example.org/\" onclick=\"alert(1)"] {
+    refuses(render_page("", bad, "cafe1234", inputs()), "safe public https://")
+  }
+}
+
+test "placeholders" {
+  assert(find_placeholder("<p>__NEW_PART__</p>") == "__NEW_PART__", "found")
+  assert(find_placeholder("a __init__ b_c __ __x") == "", "ordinary underscores are not placeholders")
+}
+
+test "the race is told by its slowest" {
+  says(home("__RACE_JSON__"), "[500.0,1500.0,4000.0]")
+  says(home("__RACE_ROWS__"), "--at:0.1250\"><span>Pion</span><b>500 ms</b>")
+  says(home("__RACE_ROWS__"), "--at:0.3750\"><span>Go</span><b>1.50 s</b>")
+  says(home("__RACE_ROWS__"), "--at:1\"><span>Rust</span><b>4.00 s</b>")
+  let i = inputs()
+  let slow_go = PageInputs::{ ..i, builds: i.builds.replace("[\"Go\",\"g\",1500.0]", "[\"Go\",\"g\",8000.0]") }
+  let r = render_page("__RACE_ROWS__", "https://invar.style/", "cafe1234", slow_go)
+  says(r, "--at:1\"><span>Go</span>")
+  says(r, "--at:0.5000\"><span>Rust</span>")
+  let no_time = PageInputs::{ ..i, builds: i.builds.replace("[\"Go\",\"g\",1500.0]", "[\"Go\",\"g\",0.0]") }
+  refuses(render_page("", "https://invar.style/", "cafe1234", no_time), "not positive")
+}
+
+test "the table reads every result" {
+  let t = home("__FIGURE_ROWS__")
+  says(t, "<td>74.6 ms</td><td>169.3 ms</td><td>556.9 ms</td>")
+  says(t, "<td>355.5 ms</td><td>264.0 ms</td><td>899.9 ms</td>")
+  says(t, "<td>270 ms</td><td>8.1 s</td><td>15.8 s</td>")
+  says(t, "<td>1.34 MB</td><td>76.0 MB</td><td>766 MB</td>")
+  says(t, "<td>60 KB</td><td>2.0 MB</td><td>300 KB</td>")
+  says(t, "<td>0.75 ms</td><td>1.24 ms</td><td>0.82 ms</td>")
+}
+
+test "a result that lacks a figure stops the build" {
+  let i = inputs()
+  let no_rust = PageInputs::{ ..i, builds: i.builds.replace("[\"Rust\",\"r\",4000.0]", "[\"Zig\",\"z\",1.0]") }
+  refuses(render_page("", "https://invar.style/", "cafe1234", no_rust), "50k-five has no Rust")
+  let two_runs = PageInputs::{ ..i, ci_loop: i.ci_loop.replace("\"language\":\"rust\",\"pion\":{\"build_only_cold\":{\"median_s\":0.27", "\"language\":\"rust\",\"pion\":{\"build_only_cold\":{\"median_s\":0.3") }
+  refuses(render_page("", "https://invar.style/", "cafe1234", two_runs), "need one Pion run")
+}
+
+test "products" {
+  let tabs = home("__WORK_TABS__")
+  says(tabs, "aria-selected=\"true\" data-what=\"Does a thing.\" data-zh-what=\"做一件事。\"")
+  says(tabs, ">A &amp; B</button>")
+  says(tabs, "aria-selected=\"false\" tabindex=\"-1\" data-what=\"Plays.\"")
+  says(tabs, "data-zh=\"丙\">C</button>")
+  let stage = home("__WORK_STAGE__")
+  says(stage, "<div class=\"mock\" role=\"img\" aria-label=\"A at work\"><i>a</i></div>")
+  says(stage, "<div class=\"mock\" role=\"img\" aria-label=\"C\" hidden><i>c</i></div>")
+  let i = inputs()
+  refuses(render_page("", "https://invar.style/", "cafe1234", PageInputs::{ ..i, mocks: ["<i>a</i>"] }), "2 products and 1 mocks")
+  let named = named_assets("<div data-zh=\"&lt;img src=&quot;./assets/b.webp&quot;&gt;\"><img src=\"./assets/a.webp\"></div>")
+  assert(named.length() == 2 && named[0] == "b.webp" && named[1] == "a.webp", "both languages' pictures are shipped")
+  for change in [("https://a.example", "http://a.example"), ("\"mock\":\"a\"", "\"mock\":\"../a\""), (",\"mock\":\"c2\"", "")] {
+    match parse_showcase(i.showcase.replace(change.0, change.1)) {
+      Ok(_) => assert(false, "must refuse " + change.1)
+      Err(_) => ()
+    }
+  }
+}
+
+test "code" {
+  assert(code_html("#verify\npub fn f(a : Int) { \"if \\\" <\" }") == "<i>#verify</i>\n<b>pub</b> <b>fn</b> f(a : Int) { <q>&quot;if \\&quot; &lt;&quot;</q> }", code_html("#verify\npub fn f(a : Int) { \"if \\\" <\" }"))
+  says(home("__CODE_STAGE__"), "<b>enum</b> A { B }")
+  refuses(render_page("", "https://invar.style/", "cafe1234", PageInputs::{ ..inputs(), codes: [] }), "match.pion is missing")
+}
+
+test "headers and redirects" {
+  let h = render_headers()
+  assert(h.contains("/*.mjs\n  Cache-Control: public, max-age=31536000, immutable\n"), "the script is kept for good")
+  assert(h.contains("\n/\n  Cache-Control: no-cache\n") && !h.contains("/invar"), "the page is asked for again")
+  assert(!h.contains("/index.html"), "/index.html is redirected, so a rule for it never applies")
+  let r = render_redirects("https://invar.style/")
+  assert(r == "/index.html / 301\n/invar https://invar.style/ 301\n/invar/* https://invar.style/ 301\n", r)
+}
+
+test "the version follows every file" {
+  let v = fn(a : String, b : String) -> String { assets_version([a.to_bytes(), b.to_bytes()]) }
+  assert(v("css", "js") == v("css", "js") && v("css", "js").length() == 8, "8 hex digits, the same every time")
+  assert(v("css", "js") != v("css!", "js") && v("css", "js") != v("css", "js!"), "a changed file moves it")
+  assert(assets_version([]) == "811c9dc5", "FNV-1a offset basis")
+}

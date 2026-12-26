@@ -1,0 +1,83 @@
+// Why a git dependency was checked out whole: the reason, the file next to the
+// checkout that keeps it, and how `pionc fetch` shows it.
+
+///|
+/// The first thing that made a plan take the whole commit: the package that has
+/// it (its directory in the repository), the file and line, each `""` or 0 when
+/// there is none to name, and what is written there.
+struct DrvGitFullWhy {
+  pkg : String
+  file : String
+  line : Int
+  form : String
+}
+
+///|
+/// The first line of a manifest, comments aside, that has `needle`; 0 if none.
+fn drv_git_toml_line_of(text : String, needle : String) -> Int {
+  let lines = drv_split_char(text, 10)
+  let mut i = 0
+  while i < lines.length() {
+    if !drv_starts_with(drv_trim_ws(lines[i]), "#") && drv_find_substr(lines[i], needle, 0) >= 0 {
+      return i + 1
+    }
+    i = i + 1
+  }
+  0
+}
+
+///|
+/// `checkouts/<rev>.why`: a header, the four fields, one a line, and an end line
+/// that shows the file is complete.
+fn drv_git_why_text(why : DrvGitFullWhy) -> String {
+  let field = fn(s : String) -> String {
+    let sb = StringBuilder()
+    for part in drv_split_char(s, 10) {
+      sb.write_string(if sb.length() > 0 { " " } else { "" })
+      sb.write_string(part)
+    }
+    sb.to_string()
+  }
+  "pion full checkout 1\n" + field(why.pkg) + "\n" + field(why.file) + "\n" + why.line.to_string() + "\n" +
+    field(why.form) + "\nend\n"
+}
+
+///|
+/// Why `checkouts/<rev>` was taken whole. `None` when that is unknown: the file
+/// is missing (an older `pionc` made the checkout), unreadable or damaged.
+fn drv_git_read_why(world : World, git_root : String, rev : String) -> Option[DrvGitFullWhy] {
+  let path = git_root + "/checkouts/" + rev + ".why"
+  if drv_lstat_kind(path) != 1 || fs_size(world, path) > 65536L {
+    return None
+  }
+  match fs_read(world, path) {
+    Ok(text) => drv_git_parse_why(text)
+    Err(_) => None
+  }
+}
+
+///|
+/// `{"package","file","line","form"}`, the fields that have no value left out.
+fn drv_git_why_json(why : Option[DrvGitFullWhy]) -> String {
+  match why {
+    None => "{\"form\":\"unknown\"}"
+    Some(w) =>
+      "{" + (if w.pkg.length() > 0 { "\"package\":" + json_quote(w.pkg) + "," } else { "" }) +
+      (if w.file.length() > 0 { "\"file\":" + json_quote(w.file) + "," } else { "" }) +
+      (if w.line > 0 { "\"line\":" + w.line.to_string() + "," } else { "" }) +
+      "\"form\":" + json_quote(w.form) + "}"
+  }
+}
+
+///|
+fn drv_git_parse_why(text : String) -> Option[DrvGitFullWhy] {
+  let l = drv_split_char(text, 10)
+  if l.length() != 7 || l[0] != "pion full checkout 1" || l[4].length() == 0 || l[5] != "end" || l[6].length() != 0 {
+    return None
+  }
+  let line = drv_parse_nonneg_int64(l[3], -1L)
+  if line < 0L || line > 8388609L {
+    return None
+  }
+  Some(DrvGitFullWhy::{ pkg: l[1], file: l[2], line: line.to_int(), form: l[4] })
+}

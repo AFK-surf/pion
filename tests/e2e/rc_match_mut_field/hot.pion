@@ -1,0 +1,78 @@
+// Hot shapes of `PacketKeys::mask_ok`: each mode must run its loop with zero RC
+// increments under `--profile=rc`, and its function's SSA holds no
+// `pion_rc_inc` / `pion_rc_dec`:
+//   m: `match self.eng` over a `mut` enum field of a non-`mut` `self`, the arm
+//      handing its binding to a callee beside a plain `mut` local buffer;
+//   f: a `mut` field passed beside a plain `mut` local (`fill(self.mf, mut buf, ..)`);
+//   w: the arm also writes another `mut` field of `self` (`self.n`).
+// Mode l is `mask_ok` itself: its `let mut mask = self.mask` keeps its one
+// retain, and the binding / `self.mf` arguments beside `mut mask` take none
+// (at most one increment per iteration).
+
+enum Eng {
+  Wiped
+  Key(String)
+  Alt(String)
+}
+
+struct Keys {
+  mut eng : Eng
+  mut mf : String
+  mut n : Int
+  mut mask : Bytes
+}
+
+// Recursion keeps the callee out of line in `--release`.
+fn fill(k : String, mut buf : Bytes, i : Int) -> Int {
+  if i < 0 { return fill(k, mut buf, 0 - i) }
+  buf[i & 7] = ((k.length() + i) & 0xFF).to_byte()
+  buf[i & 7].to_int() & 1
+}
+
+fn hot_m(self : Keys, mut buf : Bytes, i : Int) -> Int {
+  match self.eng {
+    Eng::Key(k) => fill(k, mut buf, i)
+    Eng::Alt(k) => fill(k, mut buf, i + 1) + 1
+    Eng::Wiped => 0
+  }
+}
+
+fn hot_f(self : Keys, mut buf : Bytes, i : Int) -> Int {
+  fill(self.mf, mut buf, i)
+}
+
+fn hot_w(self : Keys, mut buf : Bytes, i : Int) -> Int {
+  match self.eng {
+    Eng::Key(k) => {
+      self.n = self.n + 1
+      fill(k, mut buf, i)
+    }
+    _ => 0
+  }
+}
+
+fn hot_l(self : Keys, i : Int) -> Int {
+  match self.eng {
+    Eng::Key(k) => {
+      let mut mask = self.mask
+      fill(k, mut mask, i) + fill(self.mf, mut mask, i + 1)
+    }
+    _ => 0
+  }
+}
+
+pub fn main(world : World) -> Int {
+  let args = world_args(world)
+  let n = if args.length() > 2 { args[2].to_int().unwrap_or(0) } else { 0 }
+  let m = if args.length() > 1 { args[1] } else { "" }
+  let ks = Keys::{ eng: Eng::Key("key-" + n.to_string()), mf: "mf-" + n.to_string(), n: 0, mask: Bytes::new(8) }
+  let mut buf = Bytes::new(8)
+  let mut acc = 0
+  let mut i = 0
+  while i < n {
+    acc = acc + (if m == "m" { hot_m(ks, mut buf, i) } else if m == "f" { hot_f(ks, mut buf, i) } else if m == "l" { hot_l(ks, i) } else { hot_w(ks, mut buf, i) })
+    i = i + 1
+  }
+  io_println(world, "acc=" + (acc + ks.n + buf[3].to_int() + ks.mask[3].to_int()).to_string())
+  0
+}

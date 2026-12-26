@@ -1,0 +1,1461 @@
+///|
+test "fork events distinguish timeout, data and worker death" {
+  if (unsafe { c_cli_is_windows() }) == 0 {
+    let events = unsafe { c_cli_pipe(0) }
+    let live = unsafe { c_cli_pipe(0) }
+    if events < 0L || live < 0L {
+      panic("pipe creation failed")
+    }
+    let rd = events >> 32
+    let wr = events & 4294967295L
+    unsafe { c_cli_fork_live_clear() }
+    unsafe { c_cli_fork_live_add(live >> 32) }
+    let idle = unsafe { c_cli_pipe_get_watched_timeout(rd, 20) }
+    let put = unsafe { c_cli_pipe_put(wr, WS_FORK_STUB_READY_TAG + 7) }
+    unsafe { c_cli_fd_close(live & 4294967295L) }
+    // Queued events take priority over the simultaneous hangup.
+    let event = unsafe { c_cli_pipe_get_watched_timeout(rd, 20) }
+    let closed = unsafe { c_cli_pipe_get_watched_timeout(rd, 20) }
+    unsafe { c_cli_fork_live_clear() }
+    unsafe { c_cli_fd_close(live >> 32) }
+    unsafe { c_cli_fd_close(rd) }
+    unsafe { c_cli_fd_close(wr) }
+    if idle != -3 || put != 0 || event != WS_FORK_STUB_READY_TAG + 7 || closed != -2 {
+      panic("wrong fork event order")
+    }
+  }
+}
+
+///|
+fn ws_fixture_write(w : World, path : String, text : String) -> Unit {
+  if fs_write(w, path, text) is Err(e) {
+    panic(e)
+  }
+}
+
+///|
+/// The compiler these tests run: the one under test, which `scripts/core-test.sh`
+/// names. They unset `PION_RT_LIB`, the compiler's own runtime under that script,
+/// so that it links the user runtime beside it.
+fn ws_test_pionc(w : World) -> String {
+  let real = drv_env_str(w, "PION_TEST_REAL_PIONC")
+  if real != "" { real } else { "out/pionc2" }
+}
+
+///|
+test "fork pool compiles cold include_str once and invalidates changed data" (w : World) {
+  if (unsafe { c_cli_is_windows() }) != 0 || (unsafe { c_cli_cpu_count() }) < 2 {
+    return
+  }
+  let pionc = ws_test_pionc(w)
+  let d = cas_batch_test_dir(w)
+  let pkg = fn(name : String, deps : Array[String], src : String) -> Unit {
+    let dir = d + "/" + name
+    let _ = fs_mkdir_p(w, dir + "/src")
+    let mut manifest = "[package]\nname = \"" + name + "\"\nversion = \"0.1.0\"\n[dependencies]\n"
+    for dep in deps {
+      manifest = manifest + dep + " = { path = \"../" + dep + "\" }\n"
+    }
+    ws_fixture_write(w, dir + "/pion.toml", manifest)
+    ws_fixture_write(w, dir + "/src/main.pion", src)
+  }
+  // Two independent leaves and at least 2 KiB of source start the pool.
+  let mut pad = "//"
+  while pad.length() < 2048 {
+    pad = pad + pad
+  }
+  pkg("banner", [], pad + "\nlet TEXT : String = include_str(\"text.txt\")\npub fn value() -> String { TEXT }\n")
+  pkg("suffix", [], "pub fn value() -> String { \"!\" }\n")
+  pkg("middle", ["banner"], "import \"banner\" as b\npub fn value() -> String { b::value() }\n")
+  pkg("app", ["middle", "suffix"],
+    "import \"middle\" as b\nimport \"suffix\" as s\nlet PREFIX : String = include_str(\"prefix.txt\")\npub fn main(w : World) -> Int { io_println(w, PREFIX + b::value() + s::value())\n 0 }\n")
+  let build = fn(jobs : String, expected : String) -> Unit {
+    let env = drv_nul_blob([
+      "PION_CACHE_DIR=" + d + "/cas" + jobs, "PION_SCALE_METRICS_OUT=" + d + "/metrics" + jobs,
+      "PION_RT_LIB", "PION_NO_FORK_EMIT", "PION_WS_PAR_MIN_PKG_BYTES",
+      "PION_WS_PAR_MAX_ANC_BYTES",
+    ])
+    let (rc, msg) = drv_exec_env([pionc, "build", "--release", "--jobs", jobs, "-o", d + "/bin", d + "/app"], env, 2)
+    if rc != 0 {
+      panic("workspace build: " + msg)
+    }
+    let (status, text) = drv_exec_env([d + "/bin"], "", 2)
+    if status != 0 || text != expected {
+      panic("unexpected embedded text: " + text)
+    }
+  }
+  ws_fixture_write(w, d + "/app/src/prefix.txt", "msg=")
+  let data = d + "/banner/src/text.txt"
+  ws_fixture_write(w, data, "old")
+  build("1", "msg=old!\n")
+  build("4", "msg=old!\n")
+  let metrics = match fs_read(w, d + "/metrics4") {
+    Ok(t) => t
+    Err(e) => panic(e)
+  }
+  if !metrics.contains("\"dag_miss_pkgs\":4,\"dag_worker_dispatched\":4,\"dag_parent_compiled\":0,") {
+    panic(metrics)
+  }
+  ws_fixture_write(w, data, "changed")
+  build("4", "msg=changed!\n")
+  drv_rm_rf(w, d)
+}
+
+///|
+test "fork pool unlocks chain before upstream emit and preserves first diagnostic" (w : World) {
+  if (unsafe { c_cli_is_windows() }) != 0 || (unsafe { c_cli_cpu_count() }) < 4 || drv_env_str(w, "PION_NO_FORK_EMIT") == "1" {
+    return
+  }
+  // A finite chain passes type checking but exceeds specialization depth at emit.
+  let mut src = ""
+  let mut i = 0
+  while i < 66 {
+    src = src + "fn grow" + i.to_string() + "[T](x : T) -> Int { grow" + (i + 1).to_string() + "(Some(x)) }\n"
+    i = i + 1
+  }
+  src = src + "fn grow66[T](x : T) -> Int { 1 }\npub fn value() -> Int { grow0(1) }\n"
+  let nodes = [
+    pkg_node_input_new("a", ".", [], ["a.pion"], [src]),
+    pkg_node_input_new("b", ".", ["a"], ["b.pion"], ["import \"a\" as a\npub fn read() -> Int { a::missing() }"]),
+    pkg_node_input_new("side", ".", [], ["side.pion"], ["pub fn value() -> Int { 2 }"]),
+    pkg_node_input_new("c", ".", ["b", "side"], ["c.pion"], ["pub fn main() -> Int { 0 }"]),
+  ]
+  let order = [0, 1, 2, 3]
+  let run = fn(jobs : Int) -> String {
+    let d = cas_batch_test_dir(w)
+    let _ = fs_mkdir_p(w, d + "/sig")
+    let _ = fs_mkdir_p(w, d + "/ssa")
+    let pin = drv_cas_pin_open(w, d)
+    let diag = DrvWsDiagState::{
+      t_start: [0L, 0L, 0L, 0L], t_ssa: [0L, 0L, 0L, 0L], t_obj: [0L, 0L, 0L, 0L],
+      mode: "ws_serial", emitters: 0, workers: 1,
+    }
+    let result = drv_ws_run_dag_ex(w, nodes, order, drv_trans_deps(nodes, order), d, true, true, true,
+      "wasm32", "", false, "test", jobs, false, pin, "", false, false, None, offline=true, diag_ws=Some(diag))
+    drv_cas_pin_close(w, pin)
+    drv_rm_rf(w, d)
+    // A never finishes SSA. Only its early stub can have dispatched B.
+    if jobs == 4 && (diag.mode != "ws_fork_pool" || diag.t_start[1] == 0L || diag.t_ssa[0] != 0L) {
+      panic("expected downstream dispatch before upstream failure")
+    }
+    match result {
+      Err(e) => e
+      Ok(_) => panic("expected specialization error")
+    }
+  }
+  let serial = run(1)
+  let parallel = run(4)
+  if !serial.contains("E_MONO_LIMIT") || serial != parallel {
+    panic(serial + "\n" + parallel)
+  }
+}
+
+///|
+test "workspace grouping depends only on package and output options" {
+  if !drv_ws_pkg_grouped(false, true, false, "fp", 17) || drv_ws_pkg_grouped(false, true, false, "fp", 16) ||
+    drv_ws_pkg_grouped(true, true, false, "fp", 52) || drv_ws_pkg_grouped(false, false, false, "fp", 52) ||
+    drv_ws_pkg_grouped(false, true, true, "fp", 52) || drv_ws_pkg_grouped(false, true, false, "", 52) {
+    panic("wrong workspace grouping")
+  }
+}
+
+///|
+test "workspace units are taken heaviest first" {
+  if drv_ws_heaviest_first([5, 1, 9, 5, 0]) != [2, 0, 3, 1, 4] || drv_ws_heaviest_first([]).length() != 0 {
+    panic("wrong order")
+  }
+}
+
+///|
+test "workspace slice syms merge separates non-empty slices with #unit and dedups #site" {
+  if drv_ws_merge_slice_syms(["", "", ""]) != "" {
+    panic("empty slices must merge to empty string")
+  }
+  let merged = drv_ws_merge_slice_syms([
+    "",
+    "#site:11\tpion_fn_a\talloc:str\tapp\ta.pion\t10\npion_clo_0\tclosure#0\tclosure\tapp\ta.pion\t12\n",
+    "",
+    "#site:11\tpion_fn_a\talloc:str\tapp\ta.pion\t10\n#site:22\tpion_fn_b\trc:inc\tapp\tb.pion\t20\npion_clo_0\tclosure#0\tclosure\tapp\tb.pion\t22\n",
+  ])
+  let expected = "#site:11\tpion_fn_a\talloc:str\tapp\ta.pion\t10\npion_clo_0\tclosure#0\tclosure\tapp\ta.pion\t12\n#unit\n#site:22\tpion_fn_b\trc:inc\tapp\tb.pion\t20\npion_clo_0\tclosure#0\tclosure\tapp\tb.pion\t22\n"
+  if merged != expected {
+    panic("unexpected merged slice syms:\n" + merged)
+  }
+  let parsed = prof_parse_sidecar_syms(merged)
+  if !parsed.contains(prof_ambig_key("pion_clo_0")) {
+    panic("distinct closure rows across slices must be marked ambiguous")
+  }
+  let s0 = parsed.get(prof_unit_sym("pion_clo_0", "app#0"))
+  let s1 = parsed.get(prof_unit_sym("pion_clo_0", "app#1"))
+  match (s0, s1) {
+    (Some(a), Some(b)) =>
+      if a.file != "a.pion" || a.line != 12 || b.file != "b.pion" || b.line != 22 {
+        panic("wrong per-slice closure locations")
+      }
+    _ => panic("missing per-slice closure unit entries")
+  }
+  let dup_only = drv_ws_merge_slice_syms([
+    "#site:11\tpion_fn_a\talloc:str\tapp\ta.pion\t10\npion_fn_a\ta\tfn\tapp\ta.pion\t9\n",
+    "#site:11\tpion_fn_a\talloc:str\tapp\ta.pion\t10\n",
+  ])
+  if dup_only.contains("#unit\n") {
+    panic("slice with only duplicate #site rows must not emit empty #unit:\n" + dup_only)
+  }
+}
+
+///|
+test "workspace slice syms collect allows empty slice, fails closed on missing, and cleans up" (w : World) {
+  let root = cas_batch_test_dir(w)
+  let p = root + "/sl_"
+  ws_fixture_write(w, p + "s0.syms", "")
+  ws_fixture_write(w, p + "s1.syms", "pion_fn_x\tx\tfn\tapp\tx.pion\t3\n")
+  match drv_ws_collect_slice_syms(w, p, 2) {
+    Some(parts) =>
+      if parts.length() != 2 || parts[0] != "" || parts[1] != "pion_fn_x\tx\tfn\tapp\tx.pion\t3\n" {
+        panic("unexpected collected slice syms")
+      }
+    None => panic("empty slice syms file must succeed")
+  }
+  if fs_exists(w, p + "s0.syms") || fs_exists(w, p + "s1.syms") {
+    panic("staged slice syms must be cleaned up on success")
+  }
+  ws_fixture_write(w, p + "s0.syms", "pion_fn_a\ta\tfn\tapp\ta.pion\t1\n")
+  ws_fixture_write(w, p + "s2.syms", "pion_fn_c\tc\tfn\tapp\tc.pion\t3\n")
+  if drv_ws_collect_slice_syms(w, p, 3) is Some(_) {
+    panic("missing slice syms must fail closed")
+  }
+  if fs_exists(w, p + "s0.syms") || fs_exists(w, p + "s2.syms") {
+    panic("staged slice syms must be cleaned up on failure")
+  }
+  drv_rm_rf(w, root)
+}
+
+///|
+fn ws_three_packages(w : World) -> (String, String) {
+  let pionc = ws_test_pionc(w)
+  let d = cas_batch_test_dir(w)
+  for name in ["stripe", "side", "app"] {
+    let _ = fs_mkdir_p(w, d + "/" + name + "/src")
+    let deps = if name == "app" {
+      "[dependencies]\nstripe = { path = \"../stripe\" }\nside = { path = \"../side\" }\n"
+    } else { "" }
+    ws_fixture_write(w, d + "/" + name + "/pion.toml", "[package]\nname = \"" + name + "\"\nversion = \"0.1.0\"\n" + deps)
+  }
+  ws_fixture_write(w, d + "/side/src/main.pion", "pub fn suffix() -> String { \"!\" }\n")
+  ws_fixture_write(w, d + "/app/src/main.pion",
+    "import \"stripe\" as s\nimport \"side\" as t\npub fn main(w : World) -> Int { io_println(w, s::value() + t::suffix())\n 0 }\n")
+  (d, pionc)
+}
+
+///|
+fn ws_slice_fixture(w : World) -> (String, String) {
+  let (d, pionc) = ws_three_packages(w)
+  let src = d + "/stripe/src/"
+  ws_fixture_write(w, src + "word.txt", "answer")
+  ws_fixture_write(w, src + "f100.pion",
+    "let S : String = \"=\"\nlet R : Array[Int] = [2]\nlet WORD : String = include_str(\"word.txt\")\npub fn value() -> String { format() }\n")
+  ws_fixture_write(w, src + "f101.pion",
+    "fn format() -> String { WORD + S + (R[0] + step102()).to_string() }\n")
+  let mut i = 102
+  while i < 152 {
+    let rhs = if i == 151 { "1" } else { "1 + step" + (i + 1).to_string() + "()" }
+    ws_fixture_write(w, src + "f" + i.to_string() + ".pion", "fn step" + i.to_string() + "() -> Int { " + rhs + " }\n")
+    i = i + 1
+  }
+  (d, pionc)
+}
+
+///|
+fn ws_slice_build(d : String, pionc : String, jobs : String, spawn_worker : Bool) -> (Int, String) {
+  let mode = if spawn_worker { "spawn" } else { jobs }
+  let env = drv_nul_blob([
+    "PION_CACHE_DIR=" + d + "/cas" + mode, "PION_SCALE_METRICS_OUT=" + d + "/metrics" + mode,
+    "PION_RT_LIB", "PION_KEEP_NATIVE_SSA", "PION_VERIFY_MONO_CANON",
+    if spawn_worker { "PION_NO_FORK_EMIT=1" } else { "PION_NO_FORK_EMIT" },
+    if spawn_worker { "PION_WS_PAR_MIN_PKG_BYTES=0" } else { "PION_WS_PAR_MIN_PKG_BYTES" },
+    "PION_WS_PAR_MAX_ANC_BYTES",
+  ])
+  drv_exec_env([pionc, "build", "--release", "--jobs", jobs, "-o", d + "/bin", d + "/app"], env, 2)
+}
+
+///|
+fn ws_check_slice_modes(w : World, d : String, pionc : String, modes : Array[String]) -> Unit {
+  let mut digest = ""
+  let mut manifest = ""
+  let files : Array[String] = []
+  for i in 100..<152 { files.push("f" + i.to_string() + ".pion") }
+  let groups = pkg_group_files(files).length()
+  let units = groups + pkg_group_shards(groups) * 2 + 2
+  for mode in modes {
+    let jobs = if mode == "spawn" { "2" } else { mode }
+    let (rc, msg) = ws_slice_build(d, pionc, jobs, mode == "spawn")
+    if rc != 0 { panic(msg) }
+    let (status, text) = drv_exec_env([d + "/bin"], "", 2)
+    if status != 0 || text != "answer=52!\n" { panic(text) }
+    let hash = match drv_cas_sha256_file_uncached(d + "/bin") {
+      Some(h) => h
+      None => panic("missing executable")
+    }
+    let cache = d + "/cas" + mode
+    let mut found = ""
+    for name in drv_cas_list_bucket_nofollow(cache, "obj") {
+      if drv_ends_with(name, ".objs") {
+        let key = slice_str(name, 0, name.length() - 5)
+        if drv_read_unit_manifest(w, cache, key) is Some(man) {
+          // Each unit is below the normal chunk threshold.
+          if man.keys.length() == units {
+            found = match fs_read(w, cache + "/obj/" + name) { Ok(t) => t; Err(e) => panic(e) }
+          }
+        }
+      }
+    }
+    if found == "" || (jobs != "1" && (digest != hash || manifest != found)) {
+      panic("slice manifest or binary mismatch for mode " + mode + ": " + found)
+    }
+    digest = hash
+    manifest = found
+  }
+}
+
+///|
+test "workspace slices stage both independent leaves in spawned workers" (w : World) {
+  if (unsafe { c_cli_is_windows() }) != 0 || (unsafe { c_cli_cpu_count() }) < 2 { return }
+  let (d, pionc) = ws_slice_fixture(w)
+  // A cold embed would redirect the package back to the parent before emit.
+  ws_fixture_write(w, d + "/stripe/src/f100.pion",
+    "let S : String = \"=\"\nlet R : Array[Int] = [2]\nlet WORD : String = \"answer\"\npub fn value() -> String { format() }\n")
+  ws_check_slice_modes(w, d, pionc, ["1", "spawn"])
+  let spawned = match fs_read(w, d + "/metricsspawn") { Ok(t) => t; Err(e) => panic(e) }
+  if !spawned.contains("\"dag_worker_dispatched\":2,\"dag_parent_compiled\":1,") { panic(spawned) }
+  drv_rm_rf(w, d)
+}
+
+///|
+test "workspace slices preserve cold manifests and executable across worker modes" (w : World) {
+  if (unsafe { c_cli_is_windows() }) != 0 || (unsafe { c_cli_cpu_count() }) < 2 { return }
+  let (d, pionc) = ws_slice_fixture(w)
+  ws_check_slice_modes(w, d, pionc, ["1", "2", "4", "8"])
+  let metrics = match fs_read(w, d + "/metrics4") { Ok(t) => t; Err(e) => panic(e) }
+  if !metrics.contains("\"dag_worker_dispatched\":3,\"dag_parent_compiled\":0,") { panic(metrics) }
+  ws_fixture_write(w, d + "/stripe/src/f151.pion", "fn step151() -> Int { 9 }\n")
+  let (rc, msg) = ws_slice_build(d, pionc, "4", false)
+  if rc != 0 { panic(msg) }
+  let (status, text) = drv_exec_env([d + "/bin"], "", 2)
+  if status != 0 || text != "answer=60!\n" { panic(text) }
+  drv_rm_rf(w, d)
+}
+
+///|
+test "workspace slices report the lowest failing stripe" (w : World) {
+  if (unsafe { c_cli_is_windows() }) != 0 || (unsafe { c_cli_cpu_count() }) < 2 { return }
+  let (d, pionc) = ws_slice_fixture(w)
+  for suffix in ["2", "3"] {
+    let prefix = "grow" + suffix + "x"
+    let mut src = ""
+    let mut i = 0
+    while i < 66 {
+      src = src + "fn " + prefix + i.to_string() + "[T](x : T) -> Int { " + prefix + (i + 1).to_string() + "(Some(x)) }\n"
+      i = i + 1
+    }
+    src = src + "fn " + prefix + "66[T](x : T) -> Int { 1 }\nfn step10" + suffix + "() -> Int { " + prefix + "0(1) }\n"
+    ws_fixture_write(w, d + "/stripe/src/f10" + suffix + ".pion", src)
+  }
+  let (a, serial) = ws_slice_build(d, pionc, "1", false)
+  let (b, parallel) = ws_slice_build(d, pionc, "4", false)
+  if a == 0 || b == 0 || !serial.contains("E_MONO_LIMIT") || !serial.contains("grow2x") || serial != parallel {
+    panic(serial + "\n" + parallel)
+  }
+  drv_rm_rf(w, d)
+}
+
+///|
+/// Three waves of three units and a last one, made by `n` processes. In wave `at`
+/// one of the others does `how` with the first unit it gets: `exit0`, `exit7` or `err`.
+/// With `kill` it is killed after that wave, before the next has units, and with
+/// `blind` none ever learns anything. Each process holds its first unit of a wave
+/// until all have one, so all of them always work. The result, the process ids of
+/// the others in each wave they came to, and the waves joined.
+fn ws_slice_waves(w : World, n : Int, how : String, at : Int) -> (String, Array[Array[Int]], Array[Int]) {
+  let d = match drv_mktemp_dir_near(w, drv_temp_dir(w) + "/slice-waves") {
+    Ok(p) => p
+    Err(e) => panic(e)
+  }
+  let me = unsafe { c_cli_getpid() }
+  let tell = unsafe { c_cli_pipe(0) }
+  let back = unsafe { c_cli_pipe(0) }
+  let known : Array[Int] = []
+  let seen : Array[Array[Int]] = []
+  let joined : Array[Int] = []
+  let here : Array[Int] = []
+  let has = fn(si : Int) -> Bool { fs_read(w, drv_ws_requests_path(d + "/", si)) is Ok(_) }
+  let zeros = "000000000000000000000000000000000000000000000000000000000000000"
+  let write_requests = fn(si : Int) -> Bool { drv_write_text_atomic(w, drv_ws_requests_path(d + "/", si), "0") }
+  let res = drv_ws_run_slices(
+    w, [[1, 1, 1], [1, 1, 1], [1, 1, 1]], n, d, d, d + "/", unsafe { c_cli_getppid() }, -1L, -1L, -1, 0, "", [],
+    fn(lo, hi, keep) {
+      joined.push(lo)
+      if how == "nojoin" && lo == 3 * at { return false }
+      if how == "kill" && lo == 3 * at {
+        let kpid = seen[at][0]
+        assert_true(kpid > 0, "worker pid must be positive")
+        assert_eq(drv_exec_env(["sh", "-c", "kill -9 " + kpid.to_string()], "", 2).0, 0)
+      }
+      // Units of a wave whose maker died left no requests.
+      for si in lo..<hi { if has(si) { known.push(si) } }
+      keep == (lo < 6)
+    },
+    fn(lo, hi) {
+      if how == "blind" {
+        let _ = unsafe { c_cli_pipe_put(tell & 4294967295L, 0) }
+        return false
+      }
+      for si in lo..<hi { if !has(si) { return false }; known.push(si) }
+      true
+    },
+    fn(_) { None }, fn(_, _, _) { () },
+    fn(si, _) {
+      let wave = si / 3
+      let pid = unsafe { c_cli_getpid() }
+      if si < 9 && here.length() <= wave && !(how == "kill" && wave > at) {
+        here.push(si)
+        if pid != me {
+          let _ = unsafe { c_cli_pipe_put(tell & 4294967295L, pid.to_int()) }
+          let chosen = (unsafe { c_cli_pipe_get(back >> 32) }) == 1
+          if chosen && wave == at && how == "exit0" { unsafe { c_cli_exit_worker(0) } }
+          if chosen && wave == at && how == "exit7" { unsafe { c_cli_exit_worker(7) } }
+          if chosen && wave == at && how == "err" { return Err("ERR\nunit " + wave.to_string()) }
+        } else {
+          let others : Array[Int] = []
+          for _ in 1..<n { others.push(unsafe { c_cli_pipe_get(tell >> 32) }) }
+          for i in 1..<n { let _ = unsafe { c_cli_pipe_put(back & 4294967295L, i) } }
+          others.sort()
+          seen.push(others)
+        }
+      }
+      // Whoever makes a unit knows of every unit of the waves before.
+      if known.length() < 3 * wave { return Err("ERR\nunit " + si.to_string() + " knows " + known.length().to_string()) }
+      if si < 9 && !write_requests(si) { return Err("ERR\nwrite") }
+      Ok((DrvUnitChunks::{ ..drv_ws_empty_chunks(), keys: [zeros + si.to_string()] }, false))
+    },
+  )
+  unsafe { c_cli_unwatch_parent() }
+  for fds in [tell, back] {
+    unsafe { c_cli_fd_close(fds & 4294967295L) }
+    unsafe { c_cli_fd_close(fds >> 32) }
+  }
+  let left : Array[Int] = []
+  for si in 0..<9 { if has(si) { left.push(si) } }
+  drv_rm_rf(w, d)
+  let units = fn(st : DrvUnitChunks) -> String { st.keys.join("").replace(zeros, "") }
+  (match res { Ok((st, _)) => units(st); Err(e) => e } + (if left.length() > 0 { " left files" } else { "" }), seen, joined)
+}
+
+///|
+/// The numbers the next twelve pipes get: other ones when some were left open.
+fn ws_free_fds() -> Array[Int64] {
+  let pipes : Array[Int64] = []
+  for _ in 0..<12 { pipes.push(unsafe { c_cli_pipe(0) }) }
+  for p in pipes {
+    unsafe { c_cli_fd_close(p >> 32) }
+    unsafe { c_cli_fd_close(p & 4294967295L) }
+  }
+  pipes
+}
+
+///|
+test "workspace slices: a process makes units of every wave, and its death ends the build" (w : World) {
+  if (unsafe { c_cli_is_windows() }) != 0 { return }
+  let fds = ws_free_fds()
+  // With three, one of the others lives on and has to end by itself.
+  for n in 2..<4 {
+    let gone = fn(pids : Array[Array[Int]]) -> Unit {
+      for pid in pids[0] { assert_eq(unsafe { c_cli_wait_worker(pid.to_int64()) }, -1) }
+    }
+    let (res, pids, joined) = ws_slice_waves(w, n, "", 0)
+    assert_eq(res, "0123456789")
+    assert_eq(joined, [0, 3, 6])
+    assert_eq(pids[0].length(), n - 1)
+    assert_eq(pids, [pids[0], pids[0], pids[0]])
+    gone(pids)
+    for at in 0..<3 {
+      for how in ["exit0", "exit7", "err", "nojoin", "kill"] {
+        // After the last wave the others have nothing left to do.
+        if how == "kill" && at == 2 { continue }
+        let (res, pids, joined) = ws_slice_waves(w, n, how, at)
+        assert_eq(how + " " + res, how + " ERR\n" + (if how == "err" { "unit " + at.to_string() } else if how == "nojoin" { "missing instance requests" } else { "slice worker failed" }))
+        // No wave after the one that shows it began, and no process is left.
+        assert_eq(joined, [[0], [0, 3], [0, 3, 6]][if how == "kill" { at + 1 } else { at }])
+        assert_eq(pids.length(), at + 1)
+        gone(pids)
+      }
+    }
+    assert_eq(ws_slice_waves(w, n, "blind", 0).0, "ERR\nslice worker failed")
+  }
+  assert_eq(ws_free_fds(), fds)
+}
+
+///|
+fn ws_post_p3_compare(w : World, extra : String, codes : Array[String]) -> Unit {
+  if (unsafe { c_cli_is_windows() }) != 0 || (unsafe { c_cli_cpu_count() }) < 2 { return }
+  let (d, pionc) = ws_three_packages(w)
+  ws_fixture_write(w, d + "/stripe/src/a.pion",
+    "pub let STATE : Array[Int] = [NEXT + 1]\npub fn value() -> String { STATE[0].to_string() }\n" + extra)
+  ws_fixture_write(w, d + "/stripe/src/b.pion", "let NEXT : Int = seed() + 1\nfn seed() -> Int { 40 }\n")
+  let mut serial = ""
+  let mut digest = ""
+  let artifacts : Map[String, String] = Map([])
+  for jobs in ["1", "4"] {
+    let cache = d + "/cas" + jobs
+    let env = drv_nul_blob([
+      "PION_CACHE_DIR=" + cache, "PION_RT_LIB",
+      "PION_TEST_FORCE_POST_P3_FORK=1", "PION_NO_FORK_EMIT", "PION_STRICT_STUB",
+      "PION_WS_PAR_MIN_PKG_BYTES", "PION_WS_PAR_MAX_ANC_BYTES",
+    ])
+    let (rc, msg) = drv_exec_env([pionc, "build", "--jobs", jobs, "-o", d + "/bin", d + "/app"], env, 2)
+    let (status, leftovers) = drv_exec_env(["find", cache, "-name", "postp3_*"], "", 2)
+    if status != 0 || leftovers != "" { panic("post-Pass-3 files: " + leftovers) }
+    if codes.length() > 0 {
+      if rc == 0 { panic("expected diagnostics") }
+      for code in codes { if !msg.contains(code) { panic(msg) } }
+      if jobs == "4" && msg != serial { panic(serial + "\n" + msg) }
+      serial = msg
+      continue
+    }
+    if rc != 0 { panic(msg) }
+    let (exit_code, output) = drv_exec_env([d + "/bin"], "", 2)
+    if exit_code != 0 || output != "42!\n" { panic(output) }
+    let hash = drv_cas_sha256_file_uncached(d + "/bin").unwrap_or("")
+    if hash == "" || (jobs == "4" && hash != digest) { panic("binary mismatch") }
+    digest = hash
+    let mut count = 0
+    let mut marked_stub = false
+    let mut marked_sig = false
+    for name in drv_cas_list_bucket_nofollow(cache, "sig") {
+      if !drv_ends_with(name, ".pionstub") && !drv_ends_with(name, ".pionsig") { continue }
+      let body = match fs_read(w, cache + "/sig/" + name) { Ok(t) => t; Err(e) => panic(e) }
+      if body.contains("// @pion-mut-global ") {
+        if drv_ends_with(name, ".pionstub") { marked_stub = true } else { marked_sig = true }
+      }
+      if jobs == "1" { artifacts.set(name, body) } else if artifacts.get(name) != Some(body) { panic(name) }
+      count = count + 1
+    }
+    if count != artifacts.length() || !marked_sig || !marked_stub { panic("missing signature or mutable-global marks") }
+  }
+  drv_rm_rf(w, d)
+}
+
+///|
+test "post-Pass-3 fork preserves cross-file order, global exports and binary" (w : World) {
+  ws_post_p3_compare(w, "", [])
+}
+
+///|
+test "post-Pass-3 fork reports constant cycles like serial" (w : World) {
+  ws_post_p3_compare(w, "let X : Int = Y\nlet Y : Int = X\n", ["E_CONST_CYCLE"])
+}
+
+///|
+test "post-Pass-3 fork reports spawned global writes like serial" (w : World) {
+  ws_post_p3_compare(w,
+    "fn bad(w : World) -> Unit { scope(w, fn(s : Scope) -> Unit { spawn(s, fn() -> Unit { STATE.push(1) }) }) }\n",
+    ["E_NOT_SEND"])
+}
+
+///|
+test "post-Pass-3 fork preserves type errors alongside constant cycles" (w : World) {
+  ws_post_p3_compare(w,
+    "fn bad() -> Int { let x : Int = true\n x }\n" +
+    "fn late() -> Int { let m = Mutex::new([])\n m.with_lock(fn(v) { v.length() }) }\n" +
+    "let X : Int = Y\nlet Y : Int = X\n",
+    ["E_TYPE_MISMATCH", "E_CONST_CYCLE", "E_MISSING_TYPE"])
+}
+
+///|
+test "post-Pass-3 fork opt-out overrides forced and large packages" (w : World) {
+  let force = "PION_TEST_FORCE_POST_P3_FORK"
+  let saved = env_get(w, force)
+  drv_setenv(force, "1")
+  let mut enabled = false
+  for key in ["PION_NO_FORK_EMIT", "PION_SIG_TRACE_DEMAND", "PION_STRICT_STUB"] {
+    let old = env_get(w, key)
+    drv_setenv(key, "1")
+    if drv_ws_want_post_p3_fork(w, 1, 4) || drv_ws_want_post_p3_fork(w, 32, 4) { enabled = true }
+    match old { Some(v) => drv_setenv(key, v); None => drv_unsetenv(key) }
+  }
+  match saved { Some(v) => drv_setenv(force, v); None => drv_unsetenv(force) }
+  if enabled { panic("post-Pass-3 fork ignored opt-out") }
+}
+
+///|
+test "ws_dag affinity weighs transitive dependencies and breaks ties by worker id" {
+  let states = [0, 0, 1, 2]
+  let loaded = [[true, true, false], [false, false, true], [true, true, true], [true, true, true]]
+  let deps = [0, 1, 2]
+  let pick = fn(bytes : Array[Int64]) -> Int { drv_ws_pick_idle_worker(deps, states, loaded, bytes) }
+  if pick([2L, 3L, 7L]) != 1 || pick([2L, 3L, 6L]) != 0 { panic("wrong dependency score") }
+  states[1] = 1
+  if pick([2L, 3L, 100L]) != 0 { panic("busy worker selected") }
+  states[0] = 2
+  if pick([2L, 3L, 100L]) != -1 { panic("no idle workers") }
+}
+
+///|
+test "ws_dag prewarm acknowledges a missing file and a transitive stub before EOF" (w : World) {
+  if (unsafe { c_cli_is_windows() }) != 0 { return }
+  let dir = cas_batch_test_dir(w)
+  let tasks = unsafe { c_cli_pipe(0) }
+  let events = unsafe { c_cli_pipe(0) }
+  if tasks < 0L || events < 0L { panic("pipe creation failed") }
+  let wr = tasks & 4294967295L
+  let er = events >> 32
+  let ew = events & 4294967295L
+  let a = dir + "/a.pionstub"
+  let b = dir + "/b.pionstub"
+  ws_fixture_write(w, a, "pub fn value() -> Int { 1 }\n")
+  ws_fixture_write(w, b, "import \"a\" as a\npub fn read() -> Int { a::value() }\n")
+  ws_fixture_write(w, dir + "/fork_prewarm_1.txt", "DEP\t0\t1\t" + drv_ws_spec_escape(a) +
+    "\nDEP\t1\t1\t" + drv_ws_spec_escape(b) + "\n")
+  let nodes = [pkg_node_input_new("a", dir, [], [], []), pkg_node_input_new("b", dir, ["a"], [], [])]
+  let paths = ["", ""]
+  let hits = [false, false]
+  let texts : Array[Option[String]] = [None, None]
+  let loaded : Array[Option[ImportedPkg]] = [None, None]
+  let apply = fn(id : String, path : String) -> Int {
+    drv_ws_apply_fork_dep_parts(["DEP", id, "0", path], paths, texts, hits, loaded)
+  }
+  if apply("2", "bad") != -1 || apply("-1", "bad") != -1 { panic("invalid DEP index") }
+  texts[0] = Some("old")
+  if apply("0", "new") != 0 || texts[0] is Some(_) { panic("stale stub text") }
+  if (unsafe { c_cli_pipe_put(wr, WS_FORK_PREWARM_TAG) }) != 0 || (unsafe { c_cli_pipe_put(wr, WS_FORK_PREWARM_TAG + 1) }) != 0 {
+    panic("could not enqueue prewarm")
+  }
+  unsafe { c_cli_fd_close(wr) }
+  let rc = drv_ws_fork_worker_loop(3, w, 0L, tasks >> 32, ew, dir, nodes, [0, 1], [[], [0]], [[], ["a"]],
+    paths, texts, hits, loaded, dir, dir, "", "", true, [true, false], false, false, false, "", "", false,
+    "", 0, false, false, "", false, false, false, 1, 2, "", false)
+  drv_ws_close_fd_list([tasks >> 32, ew])
+  let first = unsafe { c_cli_pipe_get(er) }
+  let second = unsafe { c_cli_pipe_get(er) }
+  unsafe { c_cli_fd_close(er) }
+  drv_rm_rf(w, dir)
+  if rc != 0 || first != WS_FORK_PREWARM_DONE_TAG + 3 || second != first { panic("missing completion") }
+  if loaded[0] is None || loaded[1] is None { panic("missing transitive import") }
+  if apply("1", "wrong") != -1 || paths[1] != b || !hits[1] { panic("loaded import overwritten") }
+}
+
+///|
+test "ws_dag parallel, strict and no-fork builds match serial bytes" (w : World) {
+  if (unsafe { c_cli_is_windows() }) != 0 || (unsafe { c_cli_cpu_count() }) < 2 { return }
+  let (d, pionc) = ws_three_packages(w)
+  let mut pad = "//"
+  while pad.length() < 4096 { pad = pad + pad }
+  ws_fixture_write(w, d + "/stripe/src/main.pion", pad + "\npub fn value() -> String { \"ok\" }\n")
+  let mut reference = ""
+  for mode in ["serial", "parallel", "strict", "spawn"] {
+    let jobs = if mode == "serial" { "1" } else { "4" }
+    let env = drv_nul_blob([
+      "PION_CACHE_DIR=" + d + "/cas-" + mode, "PION_RT_LIB",
+      if mode == "spawn" { "PION_NO_FORK_EMIT=1" } else { "PION_NO_FORK_EMIT" },
+      if mode == "strict" { "PION_STRICT_STUB=1" } else { "PION_STRICT_STUB" },
+      "PION_WS_PAR_MIN_PKG_BYTES", "PION_WS_PAR_MAX_ANC_BYTES",
+    ])
+    let bin = d + "/bin"
+    let _ = fs_remove(w, bin)
+    let (rc, msg) = drv_exec_env([pionc, "build", "--jobs", jobs, "-o", bin, d + "/app"], env, 2)
+    if rc != 0 { panic(mode + msg) }
+    let digest = drv_cas_sha256_file_uncached(bin).unwrap_or("")
+    if digest == "" || (mode != "serial" && digest != reference) { panic(mode + " binary mismatch") }
+    reference = digest
+  }
+  drv_rm_rf(w, d)
+}
+
+///|
+test "ws_dag prefers matching preparse and protects other pending parses" {
+  let pick = fn(counts : Array[Int], owner : Int) -> Int {
+    drv_ws_pick_idle_worker([0], [0, 0, 1], [[true], [false], [true]], [4096L],
+      preparse_cnt=counts, preparsed_wi=owner, self_bytes=524288L)
+  }
+  if pick([0, 1, 0], 1) != 1 { panic("lost preparse affinity") }
+  if pick([1, 0, 0], -1) != 1 { panic("displaced pending parse") }
+  let wi = pick([1, 1, 0], -1)
+  if wi != 0 && wi != 1 { panic("no idle fallback with negative scores") }
+}
+
+///|
+test "ws_dag preparse matches direct checking across files and parse errors" (w : World) {
+  let paths = ["a.pion", "b.pion"]
+  for bad in [false, true] {
+    let sources = ["fn value() -> Int { 42 }\n",
+      if bad { "pub fn read( -> Int { value() }\n" } else { "pub fn read() -> Int { value() }\n" }]
+    let (direct, _) = drv_tc(w, None, None, fn() {
+      check_source_files_with_imports_mapped("lib", paths, sources, [], [], [], true, false)
+    })
+    let parsed = parse_package_sources("lib", paths, sources)
+    let (_, ds) = parsed
+    if (ds.length() > 0) != bad { panic("unexpected parser result") }
+    let (cached, _) = drv_tc(w, None, None, fn() {
+      check_source_files_with_imports_mapped("lib", paths, sources, [], [], [], true, false,
+        pre_parsed=Some(parsed))
+    })
+    if (direct.diagnostics.length() > 0) != bad ||
+      diagnostics_array_to_json(direct.diagnostics) != diagnostics_array_to_json(cached.diagnostics) {
+      panic("preparse changed diagnostics")
+    }
+    if !bad {
+      let sig = emit_pionsig_tc(direct.pkg, direct.tc)
+      if sig == "" || sig != emit_pionsig_tc(cached.pkg, cached.tc) { panic("preparse changed signature") }
+    }
+  }
+}
+
+///|
+test "ws_dag worker acknowledges duplicate and invalid preparses and compiles both packages" (w : World) {
+  if (unsafe { c_cli_is_windows() }) != 0 { return }
+  let root = cas_batch_test_dir(w)
+  let nodes = [
+    pkg_node_input_new("broken", root, [], ["bad.pion"], ["pub fn bad( -> Int { 0 }\n"]),
+    pkg_node_input_new("good", root, [], ["good.pion"], ["pub fn value() -> Int { 42 }\n"]),
+  ]
+  let read = fn(path : String) -> String {
+    match fs_read(w, path) { Ok(s) => s; Err(e) => panic(e) }
+  }
+  let run = fn(dir : String, requests : Array[Int]) -> Unit {
+    let _ = fs_mkdir_p(w, dir + "/sig")
+    let tasks = unsafe { c_cli_pipe(0) }
+    let events = unsafe { c_cli_pipe(0) }
+    if tasks < 0L || events < 0L { panic("pipe creation failed") }
+    let wr = tasks & 4294967295L
+    let er = events >> 32
+    let ew = events & 4294967295L
+    for ti in requests {
+      if (unsafe { c_cli_pipe_put(wr, WS_FORK_PREPARSE_TAG + ti) }) != 0 { panic("preparse enqueue failed") }
+    }
+    for ti in [0, 1] {
+      let key = "pkg" + ti.to_string()
+      ws_fixture_write(w, dir + "/fork_task_" + ti.to_string() + ".txt",
+        "KEY\t" + key + "\nSSA\t" + drv_ws_spec_escape(dir + "/" + key + ".ssa") +
+        "\nSIG\t" + drv_ws_spec_escape(dir + "/sig/" + key + ".pionsig") + "\n")
+      if (unsafe { c_cli_pipe_put(wr, ti) }) != 0 { panic("compile enqueue failed") }
+    }
+    unsafe { c_cli_fd_close(wr) }
+    let rc = drv_ws_fork_worker_loop(3, w, 0L, tasks >> 32, ew, dir, nodes, [1, 0], [[], []], [[], []],
+      ["", ""], [None, None], [false, false], [None, None], root, dir, "", "", false, [false, false],
+      true, false, true, "wasm32", "", true, "", 0, false, false, "", false, false, false, 1, 2, "", false)
+    drv_ws_close_fd_list([tasks >> 32, ew])
+    for ti in requests {
+      if (unsafe { c_cli_pipe_get(er) }) != WS_FORK_PREWARM_DONE_TAG + 3 { panic("missing ack for " + ti.to_string()) }
+    }
+    if rc != 0 || (unsafe { c_cli_pipe_get(er) }) != 0 || (unsafe { c_cli_pipe_get(er) }) != 1 || (unsafe { c_cli_pipe_get(er) }) >= 0 {
+      panic("wrong worker completion sequence")
+    }
+    unsafe { c_cli_fd_close(er) }
+  }
+  run(root + "/cold", [])
+  run(root + "/warm", [0, 0, 2, 1, 1])
+  for file in ["/fork_res_0.txt", "/fork_res_1.txt", "/pkg0.ssa", "/sig/pkg0.pionsig", "/sig/pkg0.pionstub"] {
+    let expected = read(root + "/cold" + file)
+    if expected == "" || expected != read(root + "/warm" + file) { panic("preparse mismatch " + file) }
+    if file == "/fork_res_0.txt" && !drv_starts_with(expected, "OK\n") { panic(expected) }
+    if file == "/fork_res_1.txt" && !drv_starts_with(expected, "DIAG\n") { panic(expected) }
+  }
+  drv_rm_rf(w, root)
+}
+
+///|
+test "ws_dag read_slice parses SIMD flag fail-closed" {
+  let ck = sha256_hex("slice-chunk-0")
+  let tail = "\nCHUNK_SPLIT\t1\t0\nCHUNK_KEYS\t" + ck + "\n"
+  let m = [0L]
+  match drv_ws_read_slice("OK\t7\nSIMD\t0" + tail, "/tmp/stage/", "/tmp/cas", m) {
+    Ok((st, used)) => {
+      if used || m[0] != 7L || st.keys.length() != 1 || st.keys[0] != ck {
+        panic("SIMD\\t0 parsed wrong slice payload")
+      }
+    }
+    Err(e) => panic("expected Ok for SIMD\\t0: " + e)
+  }
+  match drv_ws_read_slice("OK\t9\nSIMD\t1" + tail, "/tmp/stage/", "/tmp/cas", m) {
+    Ok((st, used)) => {
+      if !used || m[0] != 9L || st.keys.length() != 1 || st.keys[0] != ck {
+        panic("SIMD\\t1 parsed wrong slice payload")
+      }
+    }
+    Err(e) => panic("expected Ok for SIMD\\t1: " + e)
+  }
+  for bad in [
+    "OK\t1" + tail,
+    "OK\t1\nSIMD\t2" + tail,
+    "OK\t1\nSIMD\ttrue" + tail,
+    "OK\t1\nCHUNK_SPLIT\t1\t0\nCHUNK_KEYS\t" + ck + "\n",
+  ] {
+    if drv_ws_read_slice(bad, "/tmp/stage/", "/tmp/cas", m) is Ok(_) {
+      panic("invalid slice result must fail closed: " + bad)
+    }
+  }
+}
+
+///|
+test "ws_load extsimd key and fp helpers preserve portability and separate modes" {
+  let sem_fp = cas_portable_tag() + sha256_hex("sem")
+  let host_fp = sha256_hex("host")
+  let base = cas_portable_tag() + sha256_hex("base")
+  let k_scalar = drv_extsimd_key(sem_fp, base, false)
+  let k_ext = drv_extsimd_key(sem_fp, base, true)
+  if k_scalar == k_ext || k_scalar == base || k_ext == base {
+    panic("extsimd keys must be distinct from each other and base")
+  }
+  if k_scalar != drv_extsimd_key(sem_fp, base, false) || k_ext != drv_extsimd_key(sem_fp, base, true) {
+    panic("extsimd keys must be deterministic")
+  }
+  if !drv_starts_with(k_scalar, cas_portable_tag()) || !drv_starts_with(k_ext, cas_portable_tag()) {
+    panic("semantic fp must keep portable tag on extsimd keys")
+  }
+  if drv_starts_with(drv_extsimd_key(host_fp, "hbase", true), cas_portable_tag()) {
+    panic("non-semantic fp must not gain portable tag")
+  }
+  if drv_starts_with(drv_extsimd_key(cas_portable_tag() + "abc123", base, true), cas_portable_tag()) {
+    panic("malformed p-prefixed fp must not gain portable tag")
+  }
+  if drv_fp_with_extsimd(sem_fp, false) != sem_fp {
+    panic("use_ext_simd=false must keep fp unchanged")
+  }
+  let fp_ext = drv_fp_with_extsimd(sem_fp, true)
+  if fp_ext == sem_fp || fp_ext != drv_fp_with_extsimd(sem_fp, true) || !drv_starts_with(fp_ext, cas_portable_tag()) {
+    panic("invalid fp_with_extsimd for semantic fp")
+  }
+  if drv_starts_with(drv_fp_with_extsimd(host_fp, true), cas_portable_tag()) {
+    panic("fp_with_extsimd must not add portable tag to host fp")
+  }
+}
+
+///|
+fn ws_test_restore_env(name : String, saved : Option[String]) -> Unit {
+  match saved {
+    Some(v) => drv_setenv(name, v)
+    None => drv_unsetenv(name)
+  }
+}
+
+///|
+fn ws_test_list_wsk0(w : World, cache_dir : String) -> Array[String] {
+  let out : Array[String] = []
+  for name in fs_list_dir(w, cache_dir + "/hstat") {
+    if drv_starts_with(name, "wsk0-") && drv_ends_with(name, ".tsv") {
+      out.push(cache_dir + "/hstat/" + name)
+    }
+  }
+  drv_sort_strings(out)
+  out
+}
+
+///|
+fn ws_test_make_diamond(w : World, root : String, lazy : Bool) -> Array[PkgNodeInput] {
+  let make = fn(name : String, deps : Array[String], src : String) -> PkgNodeInput {
+    let dir = root + "/" + name
+    let _ = fs_mkdir_p(w, dir + "/src")
+    let fpath = dir + "/src/main.pion"
+    if !fs_exists(w, fpath) {
+      ws_fixture_write(w, fpath, src)
+    }
+    pkg_node_input_new(name, dir, deps, [fpath], if lazy { [] } else { [src] })
+  }
+  // `mid1` + `mid2` exceed `leaf`, making `leaf` eligible for upstream monos in `app`.
+  let leaf_src = "pub fn base() -> Int { 1 }\n"
+  let mid1_src = "import \"leaf\" as l\npub fn a() -> Int { l::base() + 10 }\n"
+  let mid2_src = "import \"leaf\" as l\npub fn b() -> Int { l::base() + 20 }\n"
+  let app_src = "import \"mid1\" as m1\nimport \"mid2\" as m2\npub fn main() -> Int { m1::a() + m2::b() - 32 }\n"
+  [
+    make("leaf", [], leaf_src),
+    make("mid1", ["leaf"], mid1_src),
+    make("mid2", ["leaf"], mid2_src),
+    make("app", ["mid1", "mid2"], app_src),
+  ]
+}
+
+///|
+fn ws_test_run_dag(
+  w : World,
+  nodes : Array[PkgNodeInput],
+  cache_dir : String,
+  is_wasm : Bool,
+  qbe_target : String,
+  release : Bool,
+  compiler_fp : String,
+  diag : Option[DrvCompileDiag],
+) -> Result[DrvWsDagOut, String] {
+  let order : Array[Int] = []
+  for i in 0..<nodes.length() {
+    order.push(i)
+  }
+  let _ = fs_mkdir_p(w, cache_dir + "/sig")
+  let _ = fs_mkdir_p(w, cache_dir + "/ssa")
+  let _ = fs_mkdir_p(w, cache_dir + "/obj")
+  let pin = drv_cas_pin_open(w, cache_dir)
+  let res = drv_ws_run_dag_ex(
+    w, nodes, order, drv_trans_deps(nodes, order), cache_dir, is_wasm, release, true,
+    qbe_target, "", false, compiler_fp, 1, false, pin, "", false, false, None,
+    offline=true, diag=diag,
+  )
+  drv_cas_pin_close(w, pin)
+  res
+}
+
+///|
+test "ws_dag wsk0 warm hit matches non-lazy k0 without reading sources" (w : World) {
+  let saved_racy = env_get(w, "PION_TEST_STAT_RACY_MS")
+  let saved_mono = env_get(w, "PION_VERIFY_MONO_CANON")
+  drv_setenv("PION_TEST_STAT_RACY_MS", "0")
+  drv_unsetenv("PION_VERIFY_MONO_CANON")
+  let root = cas_batch_test_dir(w)
+  let fp = cas_portable_tag() + sha256_hex("wsk0-warm-hit-fp")
+  let order = [0, 1, 2, 3]
+
+  // Native diamond: verify `use_up_monos` eligibility and `pkg_k0` parity.
+  let nat_eager = ws_test_make_diamond(w, root + "/nat", false)
+  let nat_lazy = ws_test_make_diamond(w, root + "/nat", true)
+  let trans = drv_trans_deps(nat_eager, order)
+  let ref_elig = drv_monos_eligible(nat_eager, order, trans.topo[3], 3)
+  let nat_bytes : Array[Int64] = []
+  for nd in nat_eager { nat_bytes.push(drv_ws_pkg_source_bytes(nd)) }
+  let lazy_elig = drv_monos_eligible(nat_lazy, order, trans.topo[3], 3, pkg_bytes=nat_bytes)
+  assert_eq(ref_elig, [0])
+  assert_eq(lazy_elig, ref_elig)
+  let nat_out_e = match ws_test_run_dag(w, nat_eager, root + "/cas_ne", false, "amd64_sysv", true, fp, None) {
+    Ok(v) => v
+    Err(e) => panic("native eager failed: " + e)
+  }
+  let nat_out_l = match ws_test_run_dag(w, nat_lazy, root + "/cas_nl", false, "amd64_sysv", true, fp, None) {
+    Ok(v) => v
+    Err(e) => panic("native lazy failed: " + e)
+  }
+  assert_eq(nat_out_l.pkg_k0, nat_out_e.pkg_k0)
+  let has_stat_fp = drv_cli_stat_fp(w, root + "/nat/leaf/src/main.pion") is Some(_)
+  assert_eq(ws_test_list_wsk0(w, root + "/cas_nl").length(), if has_stat_fp { 4 } else { 0 })
+  assert_eq(ws_test_list_wsk0(w, root + "/cas_ne").length(), 0)
+
+  // Wasm32 diamond: run eager -> lazy cold -> lazy warm, plus corrupt wsk0 recovery.
+  let wasm_eager = ws_test_make_diamond(w, root + "/wasm", false)
+  let out_e = match ws_test_run_dag(w, wasm_eager, root + "/cas_we", true, "wasm32", true, fp, None) {
+    Ok(v) => v
+    Err(e) => panic("wasm eager failed: " + e)
+  }
+  let wasm_lazy1 = ws_test_make_diamond(w, root + "/wasm", true)
+  let out_l1 = match ws_test_run_dag(w, wasm_lazy1, root + "/cas_wl", true, "wasm32", true, fp, None) {
+    Ok(v) => v
+    Err(e) => panic("wasm lazy1 failed: " + e)
+  }
+  assert_eq(out_l1.pkg_k0, out_e.pkg_k0)
+  let wsk0_files = ws_test_list_wsk0(w, root + "/cas_wl")
+  assert_eq(wsk0_files.length(), if has_stat_fp { 4 } else { 0 })
+
+  let wasm_lazy2 = ws_test_make_diamond(w, root + "/wasm", true)
+  let d2 = drv_diag_compile_new(w, "diag")
+  let out_l2 = match ws_test_run_dag(w, wasm_lazy2, root + "/cas_wl", true, "wasm32", true, fp, d2) {
+    Ok(v) => v
+    Err(e) => panic("wasm lazy2 failed: " + e)
+  }
+  assert_eq(out_l2.pkg_k0, out_e.pkg_k0)
+  assert_eq(out_l2.pkg_was_miss, [false, false, false, false])
+  if has_stat_fp {
+    for nd in wasm_lazy2 {
+      assert_eq(nd.sources.length(), 0)
+    }
+    match d2 {
+      Some(d) => assert_eq(d.racy_stat_reads, 0)
+      None => panic("expected diag")
+    }
+    // Corrupted wsk0 row is treated as miss and overwritten with valid 4-column k0.
+    let bad_rows = [
+      "corrupt\n",
+      "a\tb\n",
+      "0000\tnothex\t10\t0000000000000000\n",
+      "0000\t" + sha256_hex("missing-p-prefix") + "\t10\t0000000000000000\n",
+      "0000\t" + cas_portable_tag() + sha256_hex("neg-sz") + "\t-1\t0000000000000000\n",
+    ]
+    for bad in bad_rows {
+      ws_fixture_write(w, wsk0_files[0], bad)
+      let wasm_fix = ws_test_make_diamond(w, root + "/wasm", true)
+      let out_fix = match ws_test_run_dag(w, wasm_fix, root + "/cas_wl", true, "wasm32", true, fp, None) {
+        Ok(v) => v
+        Err(e) => panic("wasm corrupt recovery failed: " + e)
+      }
+      assert_eq(out_fix.pkg_k0, out_e.pkg_k0)
+      let repaired = match fs_read(w, wsk0_files[0]) { Ok(t) => t; Err(e) => panic(e) }
+      if repaired == bad || !repaired.contains("\t" + cas_portable_tag()) {
+        panic("expected repaired wsk0 row, got: " + repaired)
+      }
+    }
+  }
+  ws_test_restore_env("PION_TEST_STAT_RACY_MS", saved_racy)
+  ws_test_restore_env("PION_VERIFY_MONO_CANON", saved_mono)
+  drv_rm_rf(w, root)
+}
+
+///|
+test "ws_dag wsk0 invalidates on content, flags, upstream, release, and target" (w : World) {
+  let saved_racy = env_get(w, "PION_TEST_STAT_RACY_MS")
+  drv_setenv("PION_TEST_STAT_RACY_MS", "0")
+  let root = cas_batch_test_dir(w)
+  let cache = root + "/cas"
+  let dir = root + "/pkg"
+  let _ = fs_mkdir_p(w, dir + "/src")
+  let _ = fs_mkdir_p(w, cache + "/hstat")
+  let fpath = dir + "/src/main.pion"
+  let src1 = "pub fn answer() -> Int { 42 }\n"
+  ws_fixture_write(w, fpath, src1)
+  let fp = cas_portable_tag() + sha256_hex("wsk0-inv-fp")
+  let base_node = pkg_node_input_new("pkg", dir, [], [fpath], [])
+  let rel = drv_cas_rel_paths(base_node)
+  let has_stat_fp = drv_cli_stat_fp(w, fpath) is Some(_)
+  let up1 = ["sig-v1"]
+  let k1 = cas_compute_key_with(base_node.name, rel, [src1], up1, "wasm32", true, fp, drv_sha256_str)
+  let src1_bytes = src1.length().to_int64()
+  let wp = drv_ws_wsk0_path(cache, base_node, rel, "wasm32", true)
+  if has_stat_fp {
+    let sfps1 = match drv_ws_stat_all_stable(w, base_node.paths) {
+      Some(v) => v
+      None => panic("expected stable stat_fp")
+    }
+    let sk1 = drv_ws_wsk0_stat_key(base_node, rel, sfps1, up1, "wasm32", true, fp)
+    let total1 = src1_bytes.to_string()
+    let mac1 = drv_ws_wsk0_row_mac(sk1, k1, total1)
+    ws_fixture_write(w, wp, sk1 + "\t" + k1 + "\t" + total1 + "\t" + mac1 + "\n")
+
+    // Baseline hit.
+    assert_eq(drv_ws_wsk0_lookup(w, cache, base_node, rel, sfps1, up1, "wasm32", true, fp, src1_bytes), Some(k1))
+    // Tampered k0 (valid 65-char hex with intact sk) and tampered byte count must miss.
+    let fake_k0 = cas_portable_tag() + sha256_hex("tampered-k0")
+    ws_fixture_write(w, wp, sk1 + "\t" + fake_k0 + "\t" + total1 + "\t" + mac1 + "\n")
+    assert_eq(drv_ws_wsk0_lookup(w, cache, base_node, rel, sfps1, up1, "wasm32", true, fp, src1_bytes), None)
+    ws_fixture_write(w, wp, sk1 + "\t" + k1 + "\t999\t" + mac1 + "\n")
+    assert_eq(drv_ws_wsk0_lookup(w, cache, base_node, rel, sfps1, up1, "wasm32", true, fp, src1_bytes), None)
+    // Valid 4-column row with mismatched expected_bytes must miss.
+    let bad_total = "999"
+    ws_fixture_write(w, wp, sk1 + "\t" + k1 + "\t" + bad_total + "\t" + drv_ws_wsk0_row_mac(sk1, k1, bad_total) + "\n")
+    assert_eq(drv_ws_wsk0_lookup(w, cache, base_node, rel, sfps1, up1, "wasm32", true, fp, src1_bytes), None)
+    // Restore valid row and check misses across flags, upstream, release, target, and compiler fp.
+    ws_fixture_write(w, wp, sk1 + "\t" + k1 + "\t" + total1 + "\t" + mac1 + "\n")
+    let v_node = PkgNodeInput::{ ..base_node, verify_enabled: true }
+    let io_node = PkgNodeInput::{ ..base_node, no_io_enabled: true }
+    let allow_node = PkgNodeInput::{ ..base_node, unsafe_policy: UnsafePolicy::{ check: UnsafeAllow, forbid: false, forbid_tests: false } }
+    let forbid_node = PkgNodeInput::{ ..base_node, unsafe_policy: UnsafePolicy::{ check: UnsafeDeny, forbid: true, forbid_tests: false } }
+    assert_eq(drv_ws_wsk0_lookup(w, cache, v_node, rel, sfps1, up1, "wasm32", true, fp, src1_bytes), None)
+    assert_eq(drv_ws_wsk0_lookup(w, cache, io_node, rel, sfps1, up1, "wasm32", true, fp, src1_bytes), None)
+    assert_eq(drv_ws_wsk0_lookup(w, cache, allow_node, rel, sfps1, up1, "wasm32", true, fp, src1_bytes), None)
+    assert_eq(drv_ws_wsk0_lookup(w, cache, forbid_node, rel, sfps1, up1, "wasm32", true, fp, src1_bytes), None)
+    assert_eq(drv_ws_wsk0_lookup(w, cache, base_node, rel, sfps1, ["sig-v2"], "wasm32", true, fp, src1_bytes), None)
+    assert_eq(drv_ws_wsk0_lookup(w, cache, base_node, rel, sfps1, up1, "wasm32", false, fp, src1_bytes), None)
+    assert_eq(drv_ws_wsk0_lookup(w, cache, base_node, rel, sfps1, up1, "amd64_sysv", true, fp, src1_bytes), None)
+    assert_eq(drv_ws_wsk0_lookup(w, cache, base_node, rel, sfps1, up1, "wasm32", true, "non-sem-fp", src1_bytes), None)
+  }
+
+  // File content change (different length so deterministic even on coarse FS clocks).
+  let src2 = "pub fn answer() -> Int { 4200 }\n"
+  ws_fixture_write(w, fpath, src2)
+  if has_stat_fp {
+    let sfps2 = match drv_ws_stat_all_stable(w, base_node.paths) {
+      Some(v) => v
+      None => panic("expected stable stat_fp after write")
+    }
+    assert_eq(drv_ws_wsk0_lookup(w, cache, base_node, rel, sfps2, up1, "wasm32", true, fp, src2.length().to_int64()), None)
+  }
+
+  // End-to-end DAG invalidation after tampering k0 row and after modifying source.
+  let cas_e2e = root + "/cas_e2e"
+  let eager1 = [pkg_node_input_new("pkg", dir, [], [fpath], [src2])]
+  let lazy1 = [pkg_node_input_new("pkg", dir, [], [fpath], [])]
+  let out1 = match ws_test_run_dag(w, lazy1, cas_e2e, true, "wasm32", true, fp, None) {
+    Ok(v) => v
+    Err(e) => panic("lazy1 failed: " + e)
+  }
+  let out_e1 = match ws_test_run_dag(w, eager1, root + "/cas_e1", true, "wasm32", true, fp, None) {
+    Ok(v) => v
+    Err(e) => panic("eager1 failed: " + e)
+  }
+  assert_eq(out1.pkg_k0, out_e1.pkg_k0)
+  if has_stat_fp {
+    let e2e_files = ws_test_list_wsk0(w, cas_e2e)
+    assert_eq(e2e_files.length(), 1)
+    let wp_e2e = e2e_files[0]
+    let raw_row = match fs_read(w, wp_e2e) { Ok(t) => t; Err(e) => panic(e) }
+    let cols = drv_ws_split_tab(drv_split_lines(raw_row)[0])
+    assert_eq(cols.length(), 4)
+    let fake_k0 = cas_portable_tag() + sha256_hex("e2e-tampered-k0")
+    ws_fixture_write(w, wp_e2e, cols[0] + "\t" + fake_k0 + "\t" + cols[2] + "\t" + cols[3] + "\n")
+    let lazy_tamper = [pkg_node_input_new("pkg", dir, [], [fpath], [])]
+    let out_t = match ws_test_run_dag(w, lazy_tamper, cas_e2e, true, "wasm32", true, fp, None) {
+      Ok(v) => v
+      Err(e) => panic("tamper recovery failed: " + e)
+    }
+    assert_eq(out_t.pkg_k0, out_e1.pkg_k0)
+    assert_eq(lazy_tamper[0].sources.length(), 1)
+    let repaired = match fs_read(w, wp_e2e) { Ok(t) => t; Err(e) => panic(e) }
+    assert_eq(drv_ws_split_tab(drv_split_lines(repaired)[0])[1], out_e1.pkg_k0[0])
+  }
+  let src3 = "pub fn answer() -> Int { 420000 }\n"
+  ws_fixture_write(w, fpath, src3)
+  let lazy2 = [pkg_node_input_new("pkg", dir, [], [fpath], [])]
+  let out2 = match ws_test_run_dag(w, lazy2, cas_e2e, true, "wasm32", true, fp, None) {
+    Ok(v) => v
+    Err(e) => panic("lazy2 failed: " + e)
+  }
+  let out_e2 = match ws_test_run_dag(w, [pkg_node_input_new("pkg", dir, [], [fpath], [src3])], root + "/cas_e2", true, "wasm32", true, fp, None) {
+    Ok(v) => v
+    Err(e) => panic("eager2 failed: " + e)
+  }
+  assert_eq(out2.pkg_k0, out_e2.pkg_k0)
+  if out2.pkg_k0[0] == out1.pkg_k0[0] { panic("expected new k0 after source edit") }
+  assert_eq(lazy2[0].sources.length(), 1)
+  ws_test_restore_env("PION_TEST_STAT_RACY_MS", saved_racy)
+  drv_rm_rf(w, root)
+}
+
+///|
+test "ws_dag wsk0 hit recovers after CAS eviction" (w : World) {
+  let saved_racy = env_get(w, "PION_TEST_STAT_RACY_MS")
+  drv_setenv("PION_TEST_STAT_RACY_MS", "0")
+  let root = cas_batch_test_dir(w)
+  let cache = root + "/cas"
+  let fp = cas_portable_tag() + sha256_hex("wsk0-evict-fp")
+  let nodes1 = ws_test_make_diamond(w, root + "/ws", true)
+  let has_stat_fp = drv_cli_stat_fp(w, root + "/ws/leaf/src/main.pion") is Some(_)
+  let out1 = match ws_test_run_dag(w, nodes1, cache, true, "wasm32", true, fp, None) {
+    Ok(v) => v
+    Err(e) => panic("cold lazy failed: " + e)
+  }
+  assert_eq(ws_test_list_wsk0(w, cache).length(), if has_stat_fp { 4 } else { 0 })
+  // Evict CAS artifacts while preserving `hstat/wsk0-*.tsv`.
+  drv_rm_rf(w, cache + "/obj")
+  drv_rm_rf(w, cache + "/sig")
+  drv_rm_rf(w, cache + "/ssa")
+  let nodes2 = ws_test_make_diamond(w, root + "/ws", true)
+  let out2 = match ws_test_run_dag(w, nodes2, cache, true, "wasm32", true, fp, None) {
+    Ok(v) => v
+    Err(e) => panic("eviction recovery failed: " + e)
+  }
+  assert_eq(out2.pkg_k0, out1.pkg_k0)
+  assert_eq(out2.pkg_was_miss, [true, true, true, true])
+  for nd in nodes2 {
+    assert_eq(nd.sources.length(), nd.paths.length())
+  }
+  ws_test_restore_env("PION_TEST_STAT_RACY_MS", saved_racy)
+  drv_rm_rf(w, root)
+}
+
+///|
+test "ws_dag wsk0 skips cache for racy files and errors on unreadable files" (w : World) {
+  let saved_racy = env_get(w, "PION_TEST_STAT_RACY_MS")
+  let root = cas_batch_test_dir(w)
+  let dir = root + "/pkg"
+  let _ = fs_mkdir_p(w, dir + "/src")
+  let fpath = dir + "/src/main.pion"
+  let src = "pub fn main() -> Int { 0 }\n"
+  ws_fixture_write(w, fpath, src)
+  drv_setenv("PION_TEST_STAT_RACY_MS", "0")
+  let has_stat_fp = drv_cli_stat_fp(w, fpath) is Some(_)
+  drv_setenv("PION_TEST_STAT_RACY_MS", "60000")
+  let fp = cas_portable_tag() + sha256_hex("wsk0-racy-fp")
+  let lazy = [pkg_node_input_new("pkg", dir, [], [fpath], [])]
+  let d = drv_diag_compile_new(w, "diag")
+  let out_l = match ws_test_run_dag(w, lazy, root + "/cas_l", true, "wasm32", true, fp, d) {
+    Ok(v) => v
+    Err(e) => panic("racy lazy failed: " + e)
+  }
+  let out_e = match ws_test_run_dag(w, [pkg_node_input_new("pkg", dir, [], [fpath], [src])], root + "/cas_e", true, "wasm32", true, fp, None) {
+    Ok(v) => v
+    Err(e) => panic("racy eager failed: " + e)
+  }
+  assert_eq(out_l.pkg_k0, out_e.pkg_k0)
+  assert_eq(lazy[0].sources.length(), 1)
+  assert_eq(ws_test_list_wsk0(w, root + "/cas_l").length(), 0)
+  if has_stat_fp {
+    match d {
+      Some(dd) => if dd.racy_stat_reads < 1 { panic("expected racy_stat_reads >= 1") }
+      None => panic("expected diag")
+    }
+  }
+  // Missing/unreadable file must return Err, never empty source.
+  let missing_node = pkg_node_input_new("gone", root + "/gone", [], [root + "/gone/src/main.pion"], [])
+  match ws_test_run_dag(w, [missing_node], root + "/cas_m", true, "wasm32", true, fp, None) {
+    Ok(_) => panic("expected Err for unreadable lazy file")
+    Err(e) => if !e.contains("failed to read") { panic("unexpected error: " + e) }
+  }
+  ws_test_restore_env("PION_TEST_STAT_RACY_MS", saved_racy)
+  drv_rm_rf(w, root)
+}
+
+///|
+test "ws_load lazy_sources skips reads and enforces extc native gate" (w : World) {
+  let saved_racy = env_get(w, "PION_TEST_STAT_RACY_MS")
+  let saved_cache = env_get(w, "PION_CACHE_DIR")
+  let base = drv_canon_dir(w, cas_batch_test_dir(w))
+  drv_setenv("PION_TEST_STAT_RACY_MS", "0")
+  drv_setenv("PION_CACHE_DIR", base + "/cache")
+  let app_dir = drv_join_path(base, "app")
+  let _ = fs_mkdir_p(w, drv_join_path(app_dir, "src"))
+  ws_fixture_write(w, drv_join_path(app_dir, "pion.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\n")
+  ws_fixture_write(w, drv_join_path(app_dir, "src/main.pion"), "pub fn main() -> Int { 0 }\n")
+  let ws = match drv_load_workspace_roots_target(w, app_dir, [], false, true, "", "wasm32", 0, lazy_sources=true) {
+    Ok(v) => v
+    Err(e) => panic("lazy ws_load failed: " + e)
+  }
+  assert_eq(ws.nodes.length(), 1)
+  assert_eq(ws.nodes[0].paths.length(), 1)
+  assert_eq(ws.nodes[0].sources.length(), 0)
+
+  let git_root = drv_join_path(base, "cache/git")
+  let rev_a = "5555555555555555555555555555555555555555"
+  let rev_b = "6666666666666666666666666666666666666666"
+  let bad_dir = drv_join_path(git_root, "checkouts/" + rev_a)
+  let ok_dir = drv_join_path(git_root, "checkouts/" + rev_b)
+  let _ = fs_mkdir_p(w, drv_join_path(bad_dir, "src"))
+  let _ = fs_mkdir_p(w, drv_join_path(ok_dir, "src"))
+  let bad_p = drv_join_path(bad_dir, "src/lib.pion")
+  let ok_p = drv_join_path(ok_dir, "src/lib.pion")
+  ws_fixture_write(w, bad_p, "extern \"C\" fn c_abs(x : Int) -> Int = \"abs\"\n")
+  ws_fixture_write(w, ok_p, "pub fn clean() -> Int { 1 }\n")
+  let has_stat_fp = drv_cli_stat_fp(w, ok_p) is Some(_)
+  let auth_mf = match parse_pion_toml("[package]\nname = \"app\"\nversion = \"0.1.0\"\n") {
+    Ok(m) => m
+    Err(e) => panic(e)
+  }
+  let ctx = ws_load_test_git_ctx(git_root, app_dir)
+  let bad_node = PkgNodeInput::{
+    ..pkg_node_input_new("bad_ext", bad_dir, [], [bad_p], []),
+    declared_name: "bad_ext",
+    source_id: pkg_source_id_git("file:///repo", rev_a, "", "bad_ext"),
+  }
+  let ok_node = PkgNodeInput::{
+    ..pkg_node_input_new("ok_ext", ok_dir, [], [ok_p], []),
+    declared_name: "ok_ext",
+    source_id: pkg_source_id_git("file:///repo", rev_b, "", "ok_ext"),
+  }
+  let f_bad = drv_collect_unapproved_native_deps(w, ctx, auth_mf, app_dir, [bad_node], [], Map([]), false)
+  assert_eq(f_bad.length(), 1)
+  if !drv_format_native_denied_error(f_bad).contains("E_EXTERNAL_NATIVE_DENIED") {
+    panic("expected E_EXTERNAL_NATIVE_DENIED")
+  }
+  let errs_ok : Array[String] = []
+  assert_eq(drv_collect_unapproved_native_deps(w, ctx, auth_mf, app_dir, [ok_node], [], Map([]), false, lazy_err_out=Some(errs_ok)).length(), 0)
+  assert_eq(errs_ok.length(), 0)
+  if drv_self_compiler_id().length() > 0 {
+    let mut extc = 0
+    for name in fs_list_dir(w, base + "/cache/hstat") {
+      if drv_starts_with(name, "extc-") && drv_ends_with(name, ".tsv") { extc = extc + 1 }
+    }
+    assert_eq(extc, if has_stat_fp { 1 } else { 0 })
+    assert_eq(drv_collect_unapproved_native_deps(w, ctx, auth_mf, app_dir, [ok_node], [], Map([]), false, lazy_err_out=Some(errs_ok)).length(), 0)
+    assert_eq(errs_ok.length(), 0)
+  }
+  let gone_node = PkgNodeInput::{
+    ..pkg_node_input_new("gone_ext", ok_dir, [], [drv_join_path(ok_dir, "src/missing.pion")], []),
+    declared_name: "gone_ext",
+    source_id: pkg_source_id_git("file:///repo", rev_b, "", "gone_ext"),
+  }
+  let errs_gone : Array[String] = []
+  let _ = drv_collect_unapproved_native_deps(w, ctx, auth_mf, app_dir, [gone_node], [], Map([]), false, lazy_err_out=Some(errs_gone))
+  assert_eq(errs_gone.length(), 1)
+  if !errs_gone[0].contains("failed to read") { panic("unexpected extc error: " + errs_gone[0]) }
+  // Empty PION_CACHE_DIR skips reading/writing hstat/extc-*.tsv while preserving enforcement.
+  drv_setenv("PION_CACHE_DIR", "")
+  let errs_nocache : Array[String] = []
+  assert_eq(drv_collect_unapproved_native_deps(w, ctx, auth_mf, app_dir, [ok_node], [], Map([]), false, lazy_err_out=Some(errs_nocache)).length(), 0)
+  assert_eq(errs_nocache.length(), 0)
+  assert_eq(drv_collect_unapproved_native_deps(w, ctx, auth_mf, app_dir, [bad_node], [], Map([]), false).length(), 1)
+  ws_test_restore_env("PION_TEST_STAT_RACY_MS", saved_racy)
+  ws_test_restore_env("PION_CACHE_DIR", saved_cache)
+  drv_rm_rf(w, base)
+}
+
+///|
+test "ws_dag wsk0 empty-stub upstream hashes sources and invalidates downstream" (w : World) {
+  let saved_racy = env_get(w, "PION_TEST_STAT_RACY_MS")
+  let saved_mono = env_get(w, "PION_VERIFY_MONO_CANON")
+  drv_setenv("PION_TEST_STAT_RACY_MS", "0")
+  drv_unsetenv("PION_VERIFY_MONO_CANON")
+  let root = cas_batch_test_dir(w)
+  let up_dir = root + "/empty_up"
+  let dn_dir = root + "/down"
+  let _ = fs_mkdir_p(w, up_dir + "/src")
+  let _ = fs_mkdir_p(w, dn_dir + "/src")
+  let up_p = up_dir + "/src/main.pion"
+  let dn_p = dn_dir + "/src/main.pion"
+  // Tiny generic-only package (< 4 non-generic fns) emits an empty `.pionstub`.
+  let up_src1 = "pub fn id[T](x : T) -> T { x }\nfn secret() -> Int { 1 }\n"
+  let dn_src = "import \"empty_up\" as u\npub fn main() -> Int { u::id(0) }\n"
+  ws_fixture_write(w, up_p, up_src1)
+  ws_fixture_write(w, dn_p, dn_src)
+  let has_stat_fp = drv_cli_stat_fp(w, up_p) is Some(_)
+  let fp = cas_portable_tag() + sha256_hex("wsk0-empty-stub-fp")
+  let make_pair = fn(lazy : Bool, us : String) -> Array[PkgNodeInput] {
+    [
+      pkg_node_input_new("empty_up", up_dir, [], [up_p], if lazy { [] } else { [us] }),
+      pkg_node_input_new("down", dn_dir, ["empty_up"], [dn_p], if lazy { [] } else { [dn_src] }),
+    ]
+  }
+  let cas_l = root + "/cas_l"
+  let out_e1 = match ws_test_run_dag(w, make_pair(false, up_src1), root + "/cas_e1", true, "wasm32", true, fp, None) {
+    Ok(v) => v
+    Err(e) => panic("eager1 failed: " + e)
+  }
+  let out_l1 = match ws_test_run_dag(w, make_pair(true, up_src1), cas_l, true, "wasm32", true, fp, None) {
+    Ok(v) => v
+    Err(e) => panic("lazy1 failed: " + e)
+  }
+  if out_l1.pkg_k0 != out_e1.pkg_k0 { panic("l1 != e1 k0") }
+  // Confirm the upstream really produced an empty `.pionstub`.
+  let stub_txt = match fs_read(w, cas_l + "/sig/" + out_l1.pkg_k0[0] + ".pionstub") {
+    Ok(t) => t
+    Err(e) => panic("missing empty stub: " + e)
+  }
+  if stub_txt != "" { panic("expected empty stub, got: [" + stub_txt + "]") }
+
+  // Warm build: both hit CAS (`miss=0`), upstream loads sources for `drv_stub_hash`, downstream stays lazy.
+  let warm = make_pair(true, up_src1)
+  let out_l2 = match ws_test_run_dag(w, warm, cas_l, true, "wasm32", true, fp, None) {
+    Ok(v) => v
+    Err(e) => panic("lazy2 failed: " + e)
+  }
+  if out_l2.pkg_k0 != out_e1.pkg_k0 { panic("l2 != e1 k0") }
+  if out_l2.pkg_was_miss != [false, false] { panic("expected l2 hit") }
+  if warm[0].sources.length() != 1 { panic("expected warm[0] sources=1, got " + warm[0].sources.length().to_string()) }
+  if has_stat_fp && warm[1].sources.length() != 0 {
+    panic("expected warm[1] sources=0, got " + warm[1].sources.length().to_string())
+  }
+
+  // Modify private function in empty-stub upstream: downstream key MUST change (zero dirty hit).
+  let up_src2 = "pub fn id[T](x : T) -> T { x }\nfn secret() -> Int { 12345 }\n"
+  ws_fixture_write(w, up_p, up_src2)
+  let out_e2 = match ws_test_run_dag(w, make_pair(false, up_src2), root + "/cas_e2", true, "wasm32", true, fp, None) {
+    Ok(v) => v
+    Err(e) => panic("eager2 failed: " + e)
+  }
+  let out_l3 = match ws_test_run_dag(w, make_pair(true, up_src2), cas_l, true, "wasm32", true, fp, None) {
+    Ok(v) => v
+    Err(e) => panic("lazy3 failed: " + e)
+  }
+  if out_l3.pkg_k0 != out_e2.pkg_k0 { panic("l3 != e2 k0") }
+  if out_l3.pkg_was_miss != [true, true] { panic("expected l3 miss [true,true]") }
+  if out_l3.pkg_k0[0] == out_l1.pkg_k0[0] || out_l3.pkg_k0[1] == out_l1.pkg_k0[1] {
+    panic("expected both empty_up and down k0 to change after private edit")
+  }
+  ws_test_restore_env("PION_TEST_STAT_RACY_MS", saved_racy)
+  ws_test_restore_env("PION_VERIFY_MONO_CANON", saved_mono)
+  drv_rm_rf(w, root)
+}
+
+///|
+test "ws_dag lazy 3-tier C->B->A keeps B stub on corrupt A stub and propagates A read error" (w : World) {
+  let saved_racy = env_get(w, "PION_TEST_STAT_RACY_MS")
+  drv_setenv("PION_TEST_STAT_RACY_MS", "0")
+  let root = cas_batch_test_dir(w)
+  let a_dir = root + "/a"
+  let b_dir = root + "/b"
+  let c_dir = root + "/c"
+  let _ = fs_mkdir_p(w, a_dir + "/src")
+  let _ = fs_mkdir_p(w, b_dir + "/src")
+  let _ = fs_mkdir_p(w, c_dir + "/src")
+  let a_p = a_dir + "/src/main.pion"
+  let b_p = b_dir + "/src/main.pion"
+  let c_p = c_dir + "/src/main.pion"
+  // Ensure >= 4 non-generic fns so both A and B emit non-empty `.pionstub` files.
+  let a_src = "pub struct Tok { v : Int }\npub fn make() -> Tok { Tok::{ v: 7 } }\nfn h1() -> Int { 1 }\nfn h2() -> Int { 2 }\nfn h3() -> Int { 3 }\n"
+  let b_src = "import \"a\" as a\npub fn read(t : a::Tok) -> Int { t.v }\nfn g1() -> Int { 1 }\nfn g2() -> Int { 2 }\nfn g3() -> Int { 3 }\n"
+  let c_src = "import \"b\" as b\nimport \"a\" as a\npub fn main() -> Int { b::read(a::make()) }\n"
+  ws_fixture_write(w, a_p, a_src)
+  ws_fixture_write(w, b_p, b_src)
+  ws_fixture_write(w, c_p, c_src)
+  let fp = cas_portable_tag() + sha256_hex("wsk0-3tier-fp")
+  let cache = root + "/cas"
+  let cold = [
+    pkg_node_input_new("a", a_dir, [], [a_p], [a_src]),
+    pkg_node_input_new("b", b_dir, ["a"], [b_p], [b_src]),
+    pkg_node_input_new("c", c_dir, ["b", "a"], [c_p], [c_src]),
+  ]
+  let out = match ws_test_run_dag(w, cold, cache, true, "wasm32", true, fp, None) {
+    Ok(v) => v
+    Err(e) => panic("cold 3-tier build failed: " + e)
+  }
+  let bad_a_stub = root + "/bad_a.pionstub"
+  ws_fixture_write(w, bad_a_stub, "pub fn broken( -> Int\n")
+  let real_b_stub = cache + "/sig/" + out.pkg_k0[1] + ".pionstub"
+  let b_stub_txt = match fs_read(w, real_b_stub) { Ok(t) => t; Err(e) => panic(e) }
+  if b_stub_txt.length() == 0 { panic("expected non-empty B stub") }
+
+  let make_lazy = fn() -> Array[PkgNodeInput] {
+    [
+      pkg_node_input_new("a", a_dir, [], [a_p], []),
+      pkg_node_input_new("b", b_dir, ["a"], [b_p], []),
+      pkg_node_input_new("c", c_dir, ["b", "a"], [c_p], []),
+    ]
+  }
+  // Corrupt A stub: A falls back to real sources, B MUST stay on its stub without cascade.
+  let lazy1 = make_lazy()
+  let stub_paths1 = [bad_a_stub, real_b_stub, ""]
+  let stub_texts1 : Array[Option[String]] = [None, None, None]
+  let loaded1 : Array[Option[ImportedPkg]] = [None, None, None]
+  let errs1 : Array[String] = []
+  let k_imports = drv_ensure_ws_imports_mode_ex(
+    w, lazy1, [0, 1, 2], [[], [0], [0, 1]], stub_paths1, stub_texts1,
+    [true, true, false], loaded1, 2, c_dir, None, None, read_err_out=Some(errs1),
+  )
+  assert_eq(errs1.length(), 0)
+  assert_eq(k_imports.length(), 2)
+  assert_eq(stub_paths1[0], "")
+  assert_eq(lazy1[0].sources.length(), 1)
+  if stub_paths1[1] != real_b_stub { panic("B stub was cleared by A stub failure") }
+  assert_eq(lazy1[1].sources.length(), 0)
+  let (c_cr, _) = drv_tc(w, None, None, fn() {
+    check_source_files_with_imports_mapped("c", [c_p], [c_src], k_imports, ["b", "a"], ["b", "a"], true, false)
+  })
+  assert_eq(c_cr.diagnostics.length(), 0)
+
+  // Unreadable A source with corrupt A stub: return error immediately without polluting B.
+  let _ = fs_remove(w, a_p)
+  let lazy2 = make_lazy()
+  let stub_paths2 = [bad_a_stub, real_b_stub, ""]
+  let stub_texts2 : Array[Option[String]] = [None, None, None]
+  let loaded2 : Array[Option[ImportedPkg]] = [None, None, None]
+  let errs2 : Array[String] = []
+  let _ = drv_ensure_ws_imports_mode_ex(
+    w, lazy2, [0, 1, 2], [[], [0], [0, 1]], stub_paths2, stub_texts2,
+    [true, true, false], loaded2, 2, c_dir, None, None, read_err_out=Some(errs2),
+  )
+  assert_eq(errs2.length(), 1)
+  if !errs2[0].contains("failed to read") { panic("expected failed to read error, got: " + errs2[0]) }
+  if loaded2[0] is Some(_) || loaded2[1] is Some(_) { panic("expected A and B unloaded after A read error") }
+  if stub_paths2[1] != real_b_stub { panic("B stub must remain intact on A read error") }
+  assert_eq(lazy2[1].sources.length(), 0)
+  ws_test_restore_env("PION_TEST_STAT_RACY_MS", saved_racy)
+  drv_rm_rf(w, root)
+}
+
+///|
+test "drv_inline_rc_ssa expands slot_set-only >1MB module identically across jobs 1/2/4/8" (w : World) {
+  let sb = StringBuilder()
+  sb.write_string("export function w $ss_hot(l %p0, w %n) {\n@entry\n    jmp @hdr\n@hdr\n    %i =w phi @entry 0, @body %i1\n    %lt =w csltw %i, %n\n    jnz %lt, @body, @exit\n@body\n    %im =l add $pion_str_0_hdr, 24\n    call $pion_rc_slot_set(l %p0, l 160, l %im)\n    %i1 =w add %i, 1\n    jmp @hdr\n@exit\n    ret 0\n}\n")
+  let chunk = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  let mut k = 0
+  while k < 1100 {
+    sb.write_string("data $pad_" + k.to_string() + " = { b \"")
+    let mut j = 0
+    while j < 10 {
+      sb.write_string(chunk)
+      j = j + 1
+    }
+    sb.write_string("\" }\n")
+    k = k + 1
+  }
+  let raw = sb.to_string()
+  assert_true(raw.length() > 1048576, "fixture must exceed 1 MiB")
+  assert_true(!raw.contains("$pion_rc_inc") && !raw.contains("$pion_rc_dec"), "fixture must contain no inc/dec")
+  let out1 = drv_inline_rc_ssa(w, raw, 0, 1)
+  assert_true(out1.contains("@_ss_do_0"), "expected @_ss_do_0 expansion in jobs=1 output")
+  assert_true(!out1.contains("call $pion_rc_slot_set(l %p0, l 160,"), "hot slot_set call must be replaced")
+  assert_true(!out1.contains("%_rc_tid") && !out1.contains("$pion_rc_key"), "slot_set-only module must not insert an RC prologue")
+  for jobs in [2, 4, 8] {
+    let outj = drv_inline_rc_ssa(w, raw, 0, jobs)
+    assert_true(outj == out1, "drv_inline_rc_ssa parity mismatch for jobs=" + jobs.to_string())
+  }
+}

@@ -1,0 +1,365 @@
+///| std/json numbers: the single JSON number scanner of the package (used by
+///| `parse` and by the streaming `Reader`) and `Double` formatting. Text ->
+///| `Double` conversion is the builtin `String::to_double` (see `rd_double_at`).
+
+/// Result of scanning one JSON number at `src[start..end)`; one per `Reader`,
+/// refilled in place by `num_scan` (no allocation per number).
+struct NumScan {
+  /// `""` when the text is a valid JSON number, otherwise the reason.
+  mut err : String
+  mut end : Int
+  mut neg : Bool
+  /// No fraction and no exponent.
+  mut is_int : Bool
+  /// Integer magnitude when `is_int` (valid only when `!mag_overflow`); with a
+  /// fraction, the digits without the point while they stay `<= 2^53`
+  /// (`mag_overflow` past that), for `num_fast_double`.
+  mut mag : UInt64
+  mut mag_overflow : Bool
+  /// Where the digits start, where the integer digits end (the `.`, if any),
+  /// where the fraction ends, and the exponent, saturated above `Int` max
+  /// length + `Double` exponent range (`+/-10^12`).
+  mut digits : Int
+  mut dot : Int
+  mut mend : Int
+  mut exp : Int64
+}
+
+fn num_scan_new() -> NumScan {
+  NumScan::{ err: "", end: 0, neg: false, is_int: false, mag: 0UL, mag_overflow: false, digits: 0, dot: -1, mend: 0, exp: 0L }
+}
+
+fn num_fail(ns : NumScan, err : String, end : Int) -> Unit {
+  ns.err = err
+  ns.end = end
+  ns.is_int = false
+}
+
+fn num_is_digit(c : Int) -> Bool {
+  (c - 48).to_uint() <= 9U
+}
+
+fn num_code(src : String, i : Int, n : Int) -> Int {
+  if i < n {
+    src.code_unit_at(i)
+  } else {
+    -1
+  }
+}
+
+/// Scans `-? (0 | [1-9][0-9]*) (. [0-9]+)? ([eE] [+-]? [0-9]+)?` at `start`
+/// into `ns`. O(length); never allocates. One pass also gathers what
+/// Clinger's fast path needs: `mag` keeps accumulating the fraction digits
+/// (the digits as written, without the point) until the value would pass
+/// `2^53`, where `mag_overflow` is set instead (that only happens with a
+/// fraction, so `is_int` numbers keep their exact `UInt64` magnitude).
+fn num_scan(ns : NumScan, src : String, start : Int) -> Unit {
+  let n = src.length()
+  let mut i = start
+  let mut c = num_code(src, i, n)
+  let neg = c == 45
+  if neg {
+    i = i + 1
+    c = num_code(src, i, n)
+  }
+  ns.neg = neg
+  if !num_is_digit(c) {
+    return num_fail(ns, "expected digit", i)
+  }
+  let mut mag = 0UL
+  let mut ovf = false
+  let mut exp = 0L
+  if c == 48 {
+    i = i + 1
+    c = num_code(src, i, n)
+    if num_is_digit(c) {
+      return num_fail(ns, "leading zero in number", i)
+    }
+  } else {
+    // The first digit is already loaded. Another 18 always fit in UInt64.
+    mag = (c - 48).to_int64().to_uint64()
+    i = i + 1
+    let fast_lim = if n - i > 18 { i + 18 } else { n }
+    while i < fast_lim {
+      c = src.code_unit_at(i)
+      let d = c - 48
+      if d.to_uint() > 9U {
+        break
+      }
+      mag = mag * 10UL + d.to_int64().to_uint64()
+      i = i + 1
+    }
+    if i == fast_lim {
+      c = num_code(src, i, n)
+      while num_is_digit(c) {
+        let d = (c - 48).to_int64().to_uint64()
+        if mag > 1844674407370955161UL || (mag == 1844674407370955161UL && d > 5UL) {
+          ovf = true
+        } else if !ovf {
+          mag = mag * 10UL + d
+        }
+        i = i + 1
+        c = num_code(src, i, n)
+      }
+    }
+  }
+  let dot = i
+  if c == 46 {
+    i = i + 1
+    let d0 = num_code(src, i, n) - 48
+    if d0.to_uint() > 9U {
+      return num_fail(ns, "expected digit after decimal point", i)
+    }
+    // With mag <= 2^53, even the first rejected multiply-add fits in UInt64.
+    if !ovf && mag <= 9007199254740992UL {
+      let mut d = d0
+      while true {
+        let next = mag * 10UL + d.to_int64().to_uint64()
+        i = i + 1
+        c = num_code(src, i, n)
+        if next > 9007199254740992UL {
+          ovf = true
+          break
+        }
+        mag = next
+        d = c - 48
+        if d.to_uint() > 9U {
+          break
+        }
+      }
+    } else {
+      ovf = true
+      i = i + 1
+      c = num_code(src, i, n)
+    }
+    if ovf {
+      while num_is_digit(c) {
+        i = i + 1
+        c = num_code(src, i, n)
+      }
+    }
+  }
+  let mend = i
+  if (c | 32) == 101 {
+    i = i + 1
+    let sgn = num_code(src, i, n)
+    if sgn == 43 || sgn == 45 {
+      i = i + 1
+    }
+    if !num_is_digit(num_code(src, i, n)) {
+      return num_fail(ns, "expected digit in exponent", i)
+    }
+    while true {
+      let c = num_code(src, i, n)
+      if !num_is_digit(c) {
+        break
+      }
+      if exp < 1000000000000L {
+        exp = exp * 10L + (c - 48).to_int64()
+      }
+      i = i + 1
+    }
+    if sgn == 45 {
+      exp = 0L - exp
+    }
+  }
+  ns.digits = if neg { start + 1 } else { start }
+  ns.mend = mend
+  ns.dot = dot
+  ns.exp = exp
+  if ns.err.length() != 0 {
+    ns.err = ""
+  }
+  ns.end = i
+  ns.is_int = i == dot
+  ns.mag = mag
+  ns.mag_overflow = ovf
+}
+
+/// The number `num_scan` just scanned into `ns`, rewritten without changing
+/// its value as `-?0.<digits>e<p>`: the significant digits as written, from the
+/// first to the last non-zero one (no rounding), with the decimal exponent
+/// folded in and `p` clamped to +/-400 (beyond that the value is 0 or Infinity
+/// whatever the digits). Every platform's `strtod` then reads the plainest
+/// form of the number.
+fn num_plain(ns : NumScan, src : String) -> String {
+  let dot = ns.dot
+  let mut f = -1
+  let mut l = 0
+  let mut i = ns.digits
+  while i < ns.mend {
+    if src.code_unit_at(i) > 48 {
+      if f < 0 {
+        f = i
+      }
+      l = i
+    }
+    i = i + 1
+  }
+  if f < 0 {
+    // all zeros: `0.0e<p>`, keeping the sign
+    f = ns.digits
+    l = f
+  }
+  // decimal point position relative to the first significant digit
+  let mut p = ns.exp + (if f > dot { dot - f + 1 } else { dot - f }).to_int64()
+  p = if p > 400L { 400L } else if p < -400L { -400L } else { p }
+  let sb = StringBuilder()
+  sb.write_string(if ns.neg { "-0." } else { "0." })
+  let split = dot > f && dot < l
+  sb.write_substring(src, f, if split { dot } else { l + 1 })
+  if split {
+    sb.write_substring(src, dot + 1, l + 1)
+  }
+  sb.write_char('e')
+  sb.write_string(p.to_int().to_string())
+  sb.to_string()
+}
+
+/// `10^0 .. 10^22`: the powers of ten that are exact `Double`s.
+let num_pow10 : ImmArray[Double] = [
+  1.0, 10.0, 100.0, 1000.0, 10000.0, 100000.0, 1000000.0, 10000000.0, 100000000.0, 1000000000.0, 10000000000.0,
+  100000000000.0, 1000000000000.0, 10000000000000.0, 100000000000000.0, 1000000000000000.0, 10000000000000000.0,
+  100000000000000000.0, 1000000000000000000.0, 10000000000000000000.0, 100000000000000000000.0,
+  1000000000000000000000.0, 10000000000000000000000.0,
+]
+
+/// Clinger's fast path for the number `num_scan` just scanned into `ns`. When
+/// the digits as written, without the point, form an integer `w <= 2^53`
+/// (`ns.mag`, gathered by `num_scan`) and the decimal exponent `q` of the last
+/// digit is in `-22..22`, both `w` and `10^|q|` are exact `Double`s, so the one
+/// IEEE multiply (or divide) `w * 10^q` is the correctly rounded value.
+/// Otherwise NaN (never a JSON value), and the caller takes the general path.
+/// O(1); never allocates.
+fn num_fast_double(ns : NumScan) -> Double {
+  if ns.mag_overflow || ns.mag > 9007199254740992UL {
+    return 0.0 / 0.0
+  }
+  let q = ns.exp - (if ns.mend > ns.dot { ns.mend - ns.dot - 1 } else { 0 }).to_int64()
+  if q < -22L || q > 22L {
+    return 0.0 / 0.0
+  }
+  let w = ns.mag.reinterpret_as_int64().to_double()
+  let qi = q.to_int()
+  let d = if qi >= 0 { w * num_pow10[qi] } else { w / num_pow10[0 - qi] }
+  if ns.neg { -d } else { d }
+}
+
+fn num_is_finite(d : Double) -> Bool {
+  d == d && d - d == 0.0
+}
+
+/// Writes `d` using shortest round-trip IEEE-754 decimal formatting
+/// (`StringBuilder::write_double`), plus `.0` when the text is an integral
+/// fixed-point value (neither `.` nor `e`), so the value reads back as a float.
+/// NaN and +/-Infinity have no JSON form: `null`.
+pub fn write_json_double(sb : StringBuilder, d : Double) -> Unit {
+  let ab = d.to_bits() & 0x7FFFFFFFFFFFFFFFL
+  if ab >= 0x7FF0000000000000L {
+    sb.write_string("null")
+    return
+  }
+  sb.write_double(d)
+  // Fixed-point integers stop at 1e16. From 1 to 2^52, isolate the
+  // fractional bits by shifting out 12 + the unbiased exponent (12..63).
+  if ab == 0L || (ab >= 0x3FF0000000000000L && ab < 0x4341C37937E08000L &&
+    (ab >= 0x4330000000000000L || (ab.to_uint64() << ((ab >> 52).to_int() - 1011)) == 0UL)) {
+    sb.write_string(".0")
+  }
+}
+
+/// Normalized 128-bit powers of five, rounded up, for q = -22..22.
+/// The low half is zero for nonnegative q. Only read_double needs these.
+let num_pow5_hi : ImmArray[UInt64] = [
+  0xf1c90080baf72cb1UL, 0x971da05074da7beeUL, 0xbce5086492111aeaUL, 0xec1e4a7db69561a5UL,
+  0x9392ee8e921d5d07UL, 0xb877aa3236a4b449UL, 0xe69594bec44de15bUL, 0x901d7cf73ab0acd9UL,
+  0xb424dc35095cd80fUL, 0xe12e13424bb40e13UL, 0x8cbccc096f5088cbUL, 0xafebff0bcb24aafeUL,
+  0xdbe6fecebdedd5beUL, 0x89705f4136b4a597UL, 0xabcc77118461cefcUL, 0xd6bf94d5e57a42bcUL,
+  0x8637bd05af6c69b5UL, 0xa7c5ac471b478423UL, 0xd1b71758e219652bUL, 0x83126e978d4fdf3bUL,
+  0xa3d70a3d70a3d70aUL, 0xccccccccccccccccUL, 0x8000000000000000UL, 0xa000000000000000UL,
+  0xc800000000000000UL, 0xfa00000000000000UL, 0x9c40000000000000UL, 0xc350000000000000UL,
+  0xf424000000000000UL, 0x9896800000000000UL, 0xbebc200000000000UL, 0xee6b280000000000UL,
+  0x9502f90000000000UL, 0xba43b74000000000UL, 0xe8d4a51000000000UL, 0x9184e72a00000000UL,
+  0xb5e620f480000000UL, 0xe35fa931a0000000UL, 0x8e1bc9bf04000000UL, 0xb1a2bc2ec5000000UL,
+  0xde0b6b3a76400000UL, 0x8ac7230489e80000UL, 0xad78ebc5ac620000UL, 0xd8d726b7177a8000UL,
+  0x878678326eac9000UL,
+]
+
+let num_pow5_lo_neg : ImmArray[UInt64] = [
+  0x5324c68b12dd6339UL, 0xd3f6fc16ebca5e04UL, 0x88f4bb1ca6bcf585UL, 0x2b31e9e3d06c32e6UL,
+  0x3aff322e62439fd0UL, 0x09befeb9fad487c3UL, 0x4c2ebe687989a9b4UL, 0x0f9d37014bf60a11UL,
+  0x538484c19ef38c95UL, 0x2865a5f206b06fbaUL, 0xf93f87b7442e45d4UL, 0xf78f69a51539d749UL,
+  0xb573440e5a884d1cUL, 0x31680a88f8953031UL, 0xfdc20d2b36ba7c3eUL, 0x3d32907604691b4dUL,
+  0xa63f9a49c2c1b110UL, 0x0fcf80dc33721d54UL, 0xd3c36113404ea4a9UL, 0x645a1cac083126eaUL,
+  0x3d70a3d70a3d70a4UL, 0xcccccccccccccccdUL,
+]
+
+/// Full unsigned product, high word first. Each cross product plus
+/// the previous carry fits in one word.
+fn num_umul128(a : UInt64, b : UInt64) -> (UInt64, UInt64) {
+  let mask = 0xffffffffUL
+  let ah = a >> 32
+  let bh = b >> 32
+  let al = a & mask
+  let bl = b & mask
+  let p = al * bl
+  let t = ah * bl + (p >> 32)
+  let u = al * bh + (t & mask)
+  (ah * bh + (t >> 32) + (u >> 32), (u << 32) | (p & mask))
+}
+
+/// Eisel-Lemire for short decimals. NaN asks the caller to use the
+/// general conversion when the product cannot determine rounding.
+fn num_eisel_lemire(w0 : UInt64, q : Int, neg : Bool) -> Double {
+  if w0 == 0UL {
+    return if neg { -0.0 } else { 0.0 }
+  }
+  if q < -22 || q > 22 {
+    return 0.0 / 0.0
+  }
+  let lz = w0.reinterpret_as_int64().leading_zeros()
+  let w = w0 << lz
+  let idx = q + 22
+  let b = num_pow5_hi[idx]
+  let mask = 0xffffffffUL
+  let ah = w >> 32
+  let bh = b >> 32
+  let al = w & mask
+  let bl = b & mask
+  let p = al * bl
+  let t = ah * bl + (p >> 32)
+  let u = al * bh + (t & mask)
+  let mut upper = ah * bh + (t >> 32) + (u >> 32)
+  // Only a carry across all nine discarded bits can change the guard bit.
+  if (upper & 511UL) == 511UL && q < 0 {
+    let lo = (u << 32) | (p & mask)
+    let (extra, _) = num_umul128(w, num_pow5_lo_neg[idx])
+    let lower = lo + extra
+    if lower < lo {
+      upper = upper + 1UL
+    }
+    if (upper & 511UL) == 511UL && lower + 1UL == 0UL {
+      return 0.0 / 0.0
+    }
+  }
+  let upperbit = (upper >> 63).to_int()
+  let shift = upperbit + 9
+  let mut sig = upper >> shift
+  // Exact ties and upper bounds just across a midpoint need more precision.
+  if (sig & 1UL) == 1UL && (upper & ((1UL << shift) - 1UL)) == 0UL {
+    return 0.0 / 0.0
+  }
+  sig = (sig + 1UL) >> 1
+  // floor(log2(10^q)) is exact with this multiplier over the table range.
+  let mut exp2 = ((217706 * q) >> 16) + 63 - lz + upperbit + 1023
+  if sig >= 9007199254740992UL {
+    sig = 4503599627370496UL
+    exp2 = exp2 + 1
+  }
+  if exp2 <= 0 || exp2 >= 2047 {
+    return 0.0 / 0.0
+  }
+  let sign = if neg { 1UL << 63 } else { 0UL }
+  let bits = sign | (exp2.to_int64().to_uint64() << 52) | (sig - 4503599627370496UL)
+  Double::from_bits(bits.reinterpret_as_int64())
+}

@@ -1,0 +1,154 @@
+// The parts a C host drives (start before anything else ran, a failed start,
+// exits with threads running) are in e2e/run_e2e.sh.
+
+fn must_start(move f : () -> Unit) -> Thread {
+  match start(f) {
+    Ok(t) => t
+    Err(e) => panic("start: " + e.message)
+  }
+}
+
+test "join returns after the closure has run" {
+  let n = AtomicInt::new(0)
+  let t = must_start(fn() { n.store(7) })
+  t.join()
+  assert(n.load() == 7, "n.load() == 7")
+}
+
+test "join waits for a thread that is still running" {
+  let go : Channel[Int] = Channel::new(1)
+  let n = AtomicInt::new(0)
+  let t = must_start(fn() {
+    match go.recv() {
+      Some(v) => n.store(v)
+      None => ()
+    }
+  })
+  assert(go.send(5), "send")
+  t.join()
+  assert(n.load() == 5, "n.load() == 5")
+}
+
+test "a thread outlives the function that started it, and a copy of its handle joins it" {
+  let q : Channel[Int] = Channel::new(8)
+  let sum = AtomicInt::new(0)
+  let kept : Mutex[Option[Thread]] = Mutex::new(None)
+  keep_worker(kept, q, sum)
+  for i in 1..101 {
+    assert(q.send(i), "send")
+  }
+  assert(q.send(0), "send")
+  match kept.with_lock(fn(t) { t }) {
+    Some(t) => t.join()
+    None => panic("no thread")
+  }
+  assert(sum.load() == 5050, "sum.load() == 5050")
+}
+
+fn keep_worker(kept : Mutex[Option[Thread]], q : Channel[Int], sum : AtomicInt) -> Unit {
+  kept.set(Some(must_start(fn() { drain(q, sum) })))
+}
+
+/// Adds what arrives to `sum` until a 0 does.
+fn drain(q : Channel[Int], sum : AtomicInt) -> Unit {
+  while true {
+    match q.recv() {
+      Some(0) => break
+      Some(v) => {
+        let _ = sum.fetch_add(v)
+      }
+      None => break
+    }
+  }
+}
+
+test "every join, repeated or from several threads, returns after the end" (w : World) {
+  let go : Channel[Int] = Channel::new(1)
+  let ended = AtomicInt::new(0)
+  let late = AtomicInt::new(0)
+  let t = must_start(fn() {
+    go.recv()
+    ended.store(1)
+  })
+  scope(w, fn(s : Scope) -> Unit {
+    for _i in 0..4 {
+      spawn(s, fn() -> Unit {
+        t.join()
+        if ended.load() == 0 {
+          let _ = late.fetch_add(1)
+        }
+      })
+    }
+    assert(go.send(1), "send")
+  })
+  t.join()
+  assert(late.load() == 0, "late.load() == 0")
+}
+
+test "detach: the thread runs on, may detach itself, and detach is harmless when repeated" {
+  let go : Channel[Int] = Channel::new(1)
+  let done : Channel[Int] = Channel::new(1)
+  let own : Channel[Thread] = Channel::new(1)
+  let t = must_start(fn() {
+    match own.recv() {
+      Some(me) => me.detach()
+      None => ()
+    }
+    let v = go.recv().unwrap_or(-1)
+    let _ = done.send(v + 1)
+  })
+  assert(own.send(t), "send")
+  assert(go.send(41), "send")
+  assert(done.recv().unwrap_or(0) == 42, "done.recv().unwrap_or(0) == 42")
+  t.detach()
+  t.detach()
+}
+
+test "detach while another thread joins, and after a join, changes nothing" (w : World) {
+  let go : Channel[Int] = Channel::new(1)
+  let ended = AtomicInt::new(0)
+  let t = must_start(fn() {
+    go.recv()
+    ended.store(1)
+  })
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      t.join()
+      assert(ended.load() == 1, "ended.load() == 1")
+    })
+    // Wait until the other thread has the handle and is in the system's join.
+    while t.sys.with_lock(fn(h) { h }) != JOINED {
+      let _ = 0
+    }
+    t.detach()
+    assert(go.send(1), "send")
+  })
+  t.detach()
+  t.join()
+  assert(ended.load() == 1, "ended.load() == 1")
+}
+
+test "many short threads, joined and detached" {
+  let n = AtomicInt::new(0)
+  let done : Channel[Int] = Channel::new(1)
+  for i in 0..400 {
+    let t = must_start(fn() {
+      n.fetch_add(1)
+      let _ = done.send(1)
+    })
+    done.recv()
+    if i % 2 == 0 { t.join() } else { t.detach() }
+  }
+  assert(n.load() == 400, "n.load() == 400")
+}
+
+test "deep recursion fits the stack" {
+  let r = AtomicInt::new(0)
+  let t = must_start(fn() { r.store(depth(40000)) })
+  t.join()
+  assert(r.load() == 40000, "r.load() == 40000")
+}
+
+fn depth(n : Int) -> Int {
+  if n == 0 { 0 } else { 1 + depth(n - 1) }
+}

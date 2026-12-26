@@ -1,0 +1,254 @@
+///| std/http over real 127.0.0.1 TCP (Linux gate): an in-process request/response
+///| exchange, then `http_request` against the server whose port is `args[1]`.
+
+import "http"
+import "json"
+
+fn read_all(world : World, fd : Int) -> String {
+  let sb = StringBuilder()
+  while true {
+    let chunk = tcp_read(world, fd, 4096)
+    if chunk.length() == 0 {
+      break
+    }
+    sb.write_string(chunk)
+  }
+  sb.to_string()
+}
+
+fn in_process(world : World) -> Int {
+  let lfd = tcp_listen(world, "127.0.0.1", 0)
+  if lfd < 0 {
+    return 1
+  }
+  let port = tcp_local_port(world, lfd)
+  let cfd = tcp_connect(world, "127.0.0.1", port)
+  if cfd < 0 {
+    return 2
+  }
+  let req = http::format_request("POST", "127.0.0.1", port, "/echo?n=1&tag=a%2Bb", "{\"n\":1}")
+  if tcp_write(world, cfd, req) != req.length() {
+    return 3
+  }
+  let sfd = tcp_accept(world, lfd)
+  if sfd < 0 {
+    return 4
+  }
+  match http::read_http_request(world, sfd) {
+    Ok(r) => {
+      let q = http::query_params(r.query)
+      let tag = match q.get("tag") {
+        Some(t) => t
+        None => ""
+      }
+      if r.method != "POST" || r.path != "/echo" || tag != "a+b" {
+        return 5
+      }
+      let n = match json::parse(r.body) {
+        Ok(v) =>
+        match json::obj_get(v, "n") {
+          Some(nv) =>
+          match json::as_int(nv) {
+            Some(x) => x
+            None => -1L
+          }
+          None => -1L
+        }
+        Err(_) => -1L
+      }
+      let out = json::JObj([json::field("echo", json::JInt(n + 1L))])
+      if !http::write_http_response(world, sfd, http::ok_json(json::stringify(out))) {
+        return 6
+      }
+    }
+    Err(e) => {
+      io_eprintln(world, "read_http_request: " + e)
+      return 7
+    }
+  }
+  tcp_close(world, sfd)
+  let raw = read_all(world, cfd)
+  tcp_close(world, cfd)
+  tcp_close(world, lfd)
+  match http::parse_response(raw) {
+    Ok(resp) =>
+    if resp.status != 200 || resp.body != "{\"echo\":2}" {
+      io_eprintln(world, "unexpected response: " + raw)
+      return 8
+    }
+    Err(e) => {
+      io_eprintln(world, "parse_response: " + e)
+      return 9
+    }
+  }
+  let s_rc = streaming_loopback(world)
+  if s_rc != 0 {
+    return s_rc
+  }
+  io_println(world, "http in-process ok")
+  0
+}
+
+fn streaming_loopback(world : World) -> Int {
+  let lfd = tcp_listen(world, "127.0.0.1", 0)
+  if lfd < 0 {
+    io_eprintln(world, "streaming_loopback listen failed")
+    return 20
+  }
+  let port = tcp_local_port(world, lfd)
+  let ok_cnt = AtomicInt::new(0)
+  let sb_piece = StringBuilder()
+  let mut pi = 0
+  while pi < 4096 {
+    sb_piece.write_byte((65 + (pi % 26)).to_byte())
+    pi = pi + 1
+  }
+  let piece = sb_piece.to_string()
+  scope(world, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      // 1. Pipelined burst with leading blank lines + CL + no-body + chunked.
+      let c1 = tcp_connect(world, "127.0.0.1", port)
+      if c1 >= 0 {
+        let burst = "\r\n\r\nPUT /a HTTP/1.1\r\nContent-Length: 5\r\n\r\nhello" +
+        "GET /b HTTP/1.1\r\n\r\n" +
+        "\r\nPOST /c HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n"
+        tcp_write(world, c1, burst)
+        tcp_close(world, c1)
+      }
+      // 2. Oversized Content-Length rejected upfront with 0 body bytes sent.
+      // Half-close write side after sending so a regression fails immediately instead of hanging.
+      let c2 = tcp_connect(world, "127.0.0.1", port)
+      if c2 >= 0 {
+        tcp_write(world, c2, "POST /huge HTTP/1.1\r\nContent-Length: 9000000\r\n\r\n")
+        tcp_shutdown_write(world, c2)
+        if tcp_read(world, c2, 64) == "TOO_LARGE" {
+          let _ = ok_cnt.fetch_add(1)
+        }
+        tcp_close(world, c2)
+      }
+      // 3. Malformed chunk rejected immediately without waiting for EOF.
+      let c3 = tcp_connect(world, "127.0.0.1", port)
+      if c3 >= 0 {
+        tcp_write(world, c3, "POST /bad HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n")
+        tcp_shutdown_write(world, c3)
+        if tcp_read(world, c3, 64) == "BAD_CHUNK" {
+          let _ = ok_cnt.fetch_add(1)
+        }
+        tcp_close(world, c3)
+      }
+      // 4. Multi-segment 512 KiB chunked upload (128 x 4 KiB chunks).
+      let c4 = tcp_connect(world, "127.0.0.1", port)
+      if c4 >= 0 {
+        tcp_write(world, c4, "POST /big HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n")
+        let mut k = 0
+        while k < 128 {
+          tcp_write(world, c4, "1000\r\n" + piece + "\r\n")
+          k = k + 1
+        }
+        tcp_write(world, c4, "0\r\n\r\n")
+        if tcp_read(world, c4, 64) == "BIG_524288" {
+          let _ = ok_cnt.fetch_add(1)
+        }
+        tcp_close(world, c4)
+      }
+    })
+
+    let fd1 = tcp_accept(world, lfd)
+    if fd1 >= 0 {
+      let hc1 = http::new_conn(fd1)
+      let r1 = http::conn_read_request(world, hc1)
+      let r2 = http::conn_read_request(world, hc1)
+      let r3 = http::conn_read_request(world, hc1)
+      let r4 = http::conn_read_request(world, hc1)
+      match (r1, r2, r3, r4) {
+        (Ok(Some(a)), Ok(Some(b)), Ok(Some(c)), Ok(None)) =>
+        if a.body == "hello" && b.path == "/b" && c.body == "abc" && http::conn_buffered(hc1) == 0 {
+          let _ = ok_cnt.fetch_add(1)
+        }
+        _ => ()
+      }
+      tcp_close(world, fd1)
+    }
+
+    let fd2 = tcp_accept(world, lfd)
+    if fd2 >= 0 {
+      let hc2 = http::new_conn(fd2)
+      match http::conn_read_request(world, hc2) {
+        Err(e) if e == "request too large" => {
+          let _ = tcp_write(world, fd2, "TOO_LARGE")
+        }
+        _ => ()
+      }
+      tcp_close(world, fd2)
+    }
+
+    let fd3 = tcp_accept(world, lfd)
+    if fd3 >= 0 {
+      let hc3 = http::new_conn(fd3)
+      match http::conn_read_request(world, hc3) {
+        Err(e) if e.contains("invalid chunk size") => {
+          let _ = tcp_write(world, fd3, "BAD_CHUNK")
+        }
+        _ => ()
+      }
+      tcp_close(world, fd3)
+    }
+
+    let fd4 = tcp_accept(world, lfd)
+    if fd4 >= 0 {
+      let hc4 = http::new_conn(fd4)
+      match http::conn_read_request(world, hc4) {
+        Ok(Some(req4)) => {
+          let _ = tcp_write(world, fd4, "BIG_" + req4.body.length().to_string())
+        }
+        _ => ()
+      }
+      tcp_close(world, fd4)
+    }
+  })
+  tcp_close(world, lfd)
+  if ok_cnt.load() != 4 {
+    io_eprintln(world, "streaming_loopback failed: ok_cnt=" + ok_cnt.load().to_string())
+    return 21
+  }
+  0
+}
+
+fn parse_port(s : String) -> Int {
+  let mut v = 0
+  let mut i = 0
+  while i < s.length() {
+    let c = s.code_unit_at(i)
+    if c < 48 || c > 57 {
+      return 0
+    }
+    v = v * 10 + (c - 48)
+    i = i + 1
+  }
+  v
+}
+
+pub fn main(world : World) -> Int {
+  let rc = in_process(world)
+  if rc != 0 {
+    return rc
+  }
+  let args = world_args(world)
+  if args.length() > 1 {
+    let port = parse_port(args[1])
+    match http::http_request(world, "127.0.0.1", port, "GET", "/hello", "") {
+      Ok(resp) => {
+        if resp.status != 200 || resp.body != "hello from server" {
+          io_eprintln(world, "http_request got status " + resp.status.to_string() + " body " + resp.body)
+          return 10
+        }
+        io_println(world, "http_request ok: " + resp.status.to_string() + " " + resp.content_type)
+      }
+      Err(e) => {
+        io_eprintln(world, "http_request: " + e)
+        return 11
+      }
+    }
+  }
+  0
+}

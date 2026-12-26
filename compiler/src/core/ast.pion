@@ -1,0 +1,575 @@
+///|
+pub struct Program {
+  packages : Array[Package]
+}
+
+///|
+pub fn program_new(packages : Array[Package]) -> Program {
+  Program::{ packages: packages }
+}
+
+///|
+pub struct Package {
+  name : String
+  files : Array[SourceFile]
+}
+
+///|
+pub struct ImportDecl {
+  path : String
+  alias_name : String
+  span : Span
+}
+
+///|
+/// `pub use <alias>::<sym> [as <export_name>]`: explicit single-symbol
+/// re-export of a `pub` top-level declaration of a directly imported package.
+pub struct UseDecl {
+  alias_name : String
+  sym : String
+  export_name : String
+  span : Span
+}
+
+///|
+pub struct StubLoc {
+  file : String
+  line : Int
+}
+
+///|
+pub fn stub_loc_key(line : Int, col : Int) -> Int64 {
+  (line.to_int64() << 32) | (col.to_int64() & 4294967295L)
+}
+
+///|
+pub enum UnsafeCheck {
+  UnsafeAllow
+  UnsafeWarn
+  UnsafeDeny
+}
+
+///|
+pub struct SourceFile {
+  path : String
+  imports : Array[ImportDecl]
+  /// `pub use` re-exports declared in this file (source order).
+  uses : Array[UseDecl]
+  decls : Array[Decl]
+  stub_locs : Map[Int64, StubLoc]
+  unsafe_blocks : Map[Int64, Bool]
+  unsafe_check : UnsafeCheck
+  forbid_unsafe : Bool
+  /// `#![renamed("old", "new")]` rows and where each is written (`renamed.pion`).
+  renames : Array[(String, String, Span)]
+  /// Pre-rewrite `decls` when type checking redirected references to imported
+  /// `pub use` re-exports onto their canonical `@canon:` targets (empty when
+  /// nothing was rewritten); `source_view_pkg` restores them for source-facing
+  /// consumers (stubs, `.pionsig`, lint).
+  src_decls : Array[Decl]
+  /// Built-in handle names the file writes as `Name[...]` or `Name::...`
+  /// (bit 0 `Strong`, bit 1 `Weak`).
+  handle_mask : Int
+  /// Cross-package resolved `#feff` lines parsed from `.pionstub` header comments.
+  stub_feff_lines : Array[String]
+  /// Exported symbols referencing mutable top-level `!Send` globals (`.pionstub`).
+  stub_mut_globals : Array[String]
+  /// `// @pion-pure <fn key>|<flags>` purity summaries (`.pionstub` only).
+  stub_pure_marks : Array[String]
+  /// `// @pion-fresh <fn key>` functions returning a fresh value (`.pionstub` only).
+  stub_fresh_fns : Array[String]
+  /// `// @pion-no-runtime-init` (`.pionstub` only): the package initializes no
+  /// constant of its own at run time (`init_elide.pion`).
+  stub_no_runtime_init : Bool
+  /// `// @pion-derive-imports <Type>|<alias>,...` lines (`.pionstub` only): the
+  /// imports of the file a derived type was declared in, when the merged
+  /// single-file stub of a multi-file package has more.
+  stub_derive_imports : Array[String]
+  /// Private declarations by name (`stub_head.pion`, `.pionstub` only): those that
+  /// can hide another name, and those only a diagnostic tells.
+  stub_names : Array[String]
+  stub_hidden : Array[String]
+  /// True when parsed from a unit `.stub` (`emit_file_stub` carrying `// @pion-unit-stub`).
+  is_unit_stub : Bool
+  /// Sparse `(dot_span, ident_span)` pairs for `. <ws> ident` member accesses
+  /// where the member identifier does not start immediately at `dot_span.col + 1`,
+  /// and what else an edit of a name must know of its place: `(dot, ident)` of a
+  /// `.Variant` pattern, `(<, name)` of `</pkg::Tag>`, `(impl, type)` of `impl T
+  /// for pkg::Type`, and `(column 0 of the line, -)` of a path with spaces in it.
+  /// An identifier `b` with a string right after it (`b"..."`) stands as its own pair.
+  member_spans : Array[(Span, Span)]
+  /// True when the file may contain an expression that needs ownership checks.
+  has_move_or_spawn : Bool
+  /// True when the file writes `Mutex[...]`, `Mutex::...` or a `move` parameter.
+  has_owner_decl : Bool
+  /// Where the bodies of its functions and methods are, in order.
+  bodies : Array[BodyAt]
+  /// The bodies not parsed yet, if it was read that way.
+  skipped : Option[SkipFile]
+  /// Number of types with `#derive(Json | Show | FromTree)` the parser saw; `0`
+  /// means `tc_expand_derives` returns at once (no declaration walk).
+  derive_count : Int
+  /// Length of `decls` before derive expansion appended synthesized
+  /// declarations (`-1` until expanded). Re-checking truncates back to it and
+  /// `source_view_pkg` hides everything after it.
+  mut user_decls : Int
+  /// Line a new `import` line is inserted at (column 1): the line after the
+  /// last token of the file's last `import`, or, with none, of a line-1
+  /// shebang and the file-level `#![...]` attributes before the first
+  /// declaration (`1` when there are neither). `0` when another token follows
+  /// that token on its line, or its line is the file's last: no clean place.
+  import_line : Int
+  /// The file's line ending (`"\r\n"` or `"\n"`), for text inserted on a
+  /// line of its own.
+  import_eol : String
+}
+
+///|
+pub enum TypeExpr {
+  TyName(String, Array[TypeExpr], Span)
+  TyFn(Array[TypeExpr], TypeExpr, Span)
+  TyTuple(Array[TypeExpr], Span)
+  TyDynTrait(String, Span)
+  TyMissing(Span)
+}
+
+///|
+pub struct FieldDecl {
+  name : String
+  is_priv : Bool
+  is_mut : Bool
+  ty : TypeExpr
+  span : Span
+  /// `#json(...)` written above the field (only meaningful with `#derive(Json)`
+  /// or `#derive(FromTree)`).
+  json : Option[JsonAttr]
+}
+
+///|
+pub struct VariantDecl {
+  name : String
+  fields : Array[TypeExpr]
+  span : Span
+  /// `#json(...)` written above the variant (only `rename` applies).
+  json : Option[JsonAttr]
+}
+
+///|
+/// `#json(rename = "...", default = <expr>, skip, omit_default)` on a field or
+/// variant (`rename` only).
+pub struct JsonAttr {
+  rename : Option[String]
+  default_expr : Option[Expr]
+  skip : Bool
+  omit_default : Bool
+  span : Span
+}
+
+///|
+/// Container-level `#json(rename_all = "...", tag = "...", content = "...",
+/// omit_default, entry)` on a `#derive(Json)` struct (`rename_all`,
+/// `omit_default`) or enum (the first three), and on a `#derive(FromTree)`
+/// struct (`rename_all`, `entry`); `""` = not given.
+pub struct JsonContainerAttr {
+  rename_all : String
+  tag : String
+  content : String
+  omit_default : Bool
+  entry : Bool
+  span : Span
+}
+
+///|
+pub struct Param {
+  name : String
+  /// `mut name : T` — second-class in-out parameter (callee may rebind it;
+  /// the caller passes `mut <place>`).
+  is_mut : Bool
+  /// `into name : T` — opt-in single-hop call-site `#into` conversion.
+  is_into : Bool
+  /// `move name : T` — ownership-transfer parameter: a non-`Send` argument must be
+  /// uniquely owned (fresh or `move`d), so the callee may hand it to another thread.
+  is_move : Bool
+  ty : TypeExpr
+  label_kind : Int
+  default_expr : Option[Expr]
+  span : Span
+}
+
+///|
+pub struct StructDecl {
+  is_pub : Bool
+  is_val : Bool
+  derive_eq : Bool
+  /// `#derive(Json)` / `#derive(Show)`: expanded into ordinary impls before
+  /// type checking (`derive.pion`); `derive_span` is the attribute's `#`.
+  derive_json : Bool
+  derive_show : Bool
+  /// `#derive(FromTree)`, expanded the same way.
+  derive_tree : Bool
+  derive_span : Span
+  /// Container-level `#json(...)` (with `#derive(Json)` or `#derive(FromTree)`).
+  json : Option[JsonContainerAttr]
+  name : String
+  type_params : Array[String]
+  fields : Array[FieldDecl]
+  span : Span
+  end_span : Span
+}
+
+///|
+pub struct EnumDecl {
+  is_pub : Bool
+  derive_eq : Bool
+  /// `#derive(Json)` / `#derive(Show)`: expanded into ordinary impls before
+  /// type checking (`derive.pion`); `derive_span` is the attribute's `#`.
+  derive_json : Bool
+  derive_show : Bool
+  derive_span : Span
+  /// Container-level `#json(...)` (only with `#derive(Json)`).
+  json : Option[JsonContainerAttr]
+  name : String
+  type_params : Array[String]
+  variants : Array[VariantDecl]
+  span : Span
+  end_span : Span
+}
+
+///|
+pub struct TypeBound {
+  param : String
+  traits : Array[String]
+}
+
+///|
+pub struct FnDecl {
+  is_unsafe : Bool
+  is_pub : Bool
+  /// `#no_io` / `#render_thread` (or inherited from the file-level `#![no_io]` /
+  /// `#![render_thread]`, the lowering of `[no_io] enabled = true`).
+  mut no_io : Bool
+  /// `#into` / `#[into]` call-site converter function or method.
+  is_into : Bool
+  /// `#verify` (or inherited from `#verify impl` / `[verify] enabled = true`).
+  mut is_verify : Bool
+  /// `#verify_opaque`: trusted boundary, body is not checked by `#verify` rules.
+  is_verify_opaque : Bool
+  receiver_type : String
+  name : String
+  type_params : Array[String]
+  type_bounds : Array[TypeBound]
+  params : Array[Param]
+  ret_ty : TypeExpr
+  body : Array[Stmt]
+  span : Span
+  lparen_span : Span
+}
+
+///|
+pub struct ExternFnDecl {
+  is_unsafe : Bool
+  is_pub : Bool
+  abi : String
+  name : String
+  c_symbol : String
+  wasm_import_mod : String
+  wasm_import_name : String
+  params : Array[Param]
+  vararg_from : Int
+  ret_ty : TypeExpr
+  has_body : Bool
+  body : Array[Stmt]
+  span : Span
+  /// `#no_io` on a bodied `extern "C" fn`, or the file-level `#![no_io]`.
+  mut no_io : Bool
+  /// `#any_thread` / `#[any_thread]` on a bodied `extern "C" fn`.
+  any_thread : Bool
+}
+
+///|
+pub struct TraitMethodDecl {
+  is_unsafe : Bool
+  name : String
+  params : Array[Param]
+  ret_ty : TypeExpr
+  span : Span
+}
+
+///|
+pub struct TraitDecl {
+  is_pub : Bool
+  name : String
+  methods : Array[TraitMethodDecl]
+  span : Span
+}
+
+///|
+pub struct ImplDecl {
+  is_pub : Bool
+  /// `#verify impl ...`: every method is `#verify` unless marked `#verify_opaque`.
+  is_verify : Bool
+  type_params : Array[String]
+  type_bounds : Array[TypeBound]
+  trait_name : String
+  target_type : String
+  target_type_args : Array[TypeExpr]
+  methods : Array[FnDecl]
+  span : Span
+}
+
+///|
+pub struct ConstDecl {
+  is_pub : Bool
+  name : String
+  ty : TypeExpr
+  value : Expr
+  span : Span
+  /// Set by `#thread_local`: per-thread lazily initialized binding (no startup
+  /// immortalization; dropped on thread exit; static global on Wasm32).
+  is_thread_local : Bool
+  /// Set by the file-level `#![no_io]`: the initializer (and its closures)
+  /// is checked as `#no_io`.
+  mut no_io : Bool
+}
+
+///|
+pub struct TestDecl {
+  name : String
+  body : Array[Stmt]
+  span : Span
+  is_bench : Bool
+  /// `test "n" (w : World) { ... }`: an explicit parameter list was written
+  /// (`params_span` is its `(`, `params_end_span` the token after its `)`).
+  /// Well-formed lists hold exactly one `World`.
+  has_params : Bool
+  params : Array[Param]
+  params_span : Span
+  params_end_span : Span
+  /// Set by the file-level `#![no_io]` / `#![render_thread]`.
+  mut no_io : Bool
+}
+
+///|
+/// Name of the `World` parameter of a well-formed `test`/`bench` parameter
+/// list, or `""` when the block takes no `World`.
+pub fn test_decl_world_name(td : TestDecl) -> String {
+  if td.params.length() == 1 {
+    match td.params[0].ty {
+      TyName(n, args, _) => if n == "World" && args.length() == 0 { td.params[0].name } else { "" }
+      _ => ""
+    }
+  } else {
+    ""
+  }
+}
+
+///|
+pub enum Decl {
+  DStruct(StructDecl)
+  DEnum(EnumDecl)
+  DFn(FnDecl)
+  DExternFn(ExternFnDecl)
+  DTrait(TraitDecl)
+  DImpl(ImplDecl)
+  DConst(ConstDecl)
+  DTest(TestDecl)
+}
+
+///|
+pub enum Pattern {
+  PWild(Span)
+  PIdent(String, Span)
+  PBool(Bool, Span)
+  PInt(String, Span)
+  PString(String, Span)
+  PChar(String, Span)
+  PVariant(String, String, Array[Pattern], Bool, Span)
+  PTuple(Array[Pattern], Span)
+}
+
+///|
+pub struct MatchArm {
+  pat : Pattern
+  guard_expr : Option[Expr]
+  body : Expr
+  span : Span
+  or_group : Int
+}
+
+///|
+pub struct FieldInit {
+  name : String
+  value : Expr
+  span : Span
+}
+
+///|
+pub enum Stmt {
+  SLet(String, Bool, TypeExpr, Expr, Span)
+  SLetTuple(Array[String], TypeExpr, Expr, Span)
+  SAssign(Expr, Expr, Span)
+  SCompoundAssign(String, Expr, Expr, Span)
+  SGuard(Expr, Array[Stmt], Span)
+  SWhile(Expr, Array[Stmt], Span)
+  SBenchLoop(Array[Stmt], Span)
+  SFor(Stmt, Expr, Stmt, Array[Stmt], Span)
+  SForRange(String, Expr, Expr, Bool, Array[Stmt], Span)
+  SForIn(String, String, Expr, Array[Stmt], Span)
+  SReturn(Option[Expr], Span)
+  SBreak(Span)
+  SContinue(Span)
+  SDebugAssert(Expr, Expr, Span)
+  SExpr(Expr, Span)
+  /// The whole body of a function not parsed yet (`body_skip.pion`).
+  SSkipped(SkippedBody)
+}
+
+///|
+pub enum Expr {
+  EInt(String, Span)
+  EInt64(String, Span)
+  EUInt(String, Span)
+  EUInt64(String, Span)
+  EDouble(String, Span)
+  EFloat(String, Span)
+  EBool(Bool, Span)
+  EByte(String, Span)
+  EChar(String, Span)
+  EString(String, Span)
+  EIdent(String, Span)
+  EPath(String, String, Span)
+  EDotVariant(String, Array[Expr], Span)
+  EUnary(String, Expr, Span)
+  EBinary(String, Expr, Expr, Span)
+  ECall(Expr, Array[Expr], Span)
+  EField(Expr, String, Span)
+  EMethodCall(Expr, String, Array[Expr], Span)
+  EIndex(Expr, Expr, Span)
+  EArrayLit(Array[Expr], Span)
+  EStructLit(String, Option[Expr], Array[FieldInit], Span)
+  ETuple(Array[Expr], Span)
+  EBlock(Array[Stmt], Span)
+  EIf(Expr, Array[Stmt], Option[Expr], Span)
+  EMatch(Expr, Array[MatchArm], Span)
+  EIs(Expr, Pattern, Span)
+  EClosure(Array[Param], TypeExpr, Array[Stmt], Span)
+  EScope(Expr, Expr, Span)
+  ESpawn(Expr, Expr, Span)
+  EMove(Expr, Span)
+  EAs(Expr, TypeExpr, Span)
+  ETry(Expr, Span)
+  EInterp(Array[Expr], Span)
+  ENamedArg(String, Bool, Expr, Span)
+  /// `mut <place>` in a call-argument position (second-class in-out argument).
+  EMutArg(Expr, Span)
+  EUnit(Span)
+}
+
+///|
+pub fn expr_span(e : Expr) -> Span {
+  match e {
+    EInt(_, sp) => sp
+    EInt64(_, sp) => sp
+    EUInt(_, sp) => sp
+    EUInt64(_, sp) => sp
+    EDouble(_, sp) => sp
+    EFloat(_, sp) => sp
+    EBool(_, sp) => sp
+    EByte(_, sp) => sp
+    EChar(_, sp) => sp
+    EString(_, sp) => sp
+    EIdent(_, sp) => sp
+    EPath(_, _, sp) => sp
+    EDotVariant(_, _, sp) => sp
+    EUnary(_, _, sp) => sp
+    EBinary(_, _, _, sp) => sp
+    ECall(_, _, sp) => sp
+    EField(_, _, sp) => sp
+    EMethodCall(_, _, _, sp) => sp
+    EIndex(_, _, sp) => sp
+    EArrayLit(_, sp) => sp
+    EStructLit(_, _, _, sp) => sp
+    ETuple(_, sp) => sp
+    EBlock(_, sp) => sp
+    EIf(_, _, _, sp) => sp
+    EMatch(_, _, sp) => sp
+    EIs(_, _, sp) => sp
+    EClosure(_, _, _, sp) => sp
+    EScope(_, _, sp) => sp
+    ESpawn(_, _, sp) => sp
+    EMove(_, sp) => sp
+    EAs(_, _, sp) => sp
+    ETry(_, sp) => sp
+    EInterp(_, sp) => sp
+    ENamedArg(_, _, _, sp) => sp
+    EMutArg(_, sp) => sp
+    EUnit(sp) => sp
+  }
+}
+
+///|
+pub fn type_expr_span(t : TypeExpr) -> Span {
+  match t {
+    TyName(_, _, sp) => sp
+    TyFn(_, _, sp) => sp
+    TyTuple(_, sp) => sp
+    TyDynTrait(_, sp) => sp
+    TyMissing(sp) => sp
+  }
+}
+
+///|
+pub fn type_expr_to_string(t : TypeExpr) -> String {
+  match t {
+    TyName(name, args, _) => {
+      if args.length() == 0 {
+        name
+      } else {
+        let sb = StringBuilder()
+        sb.write_string(name)
+        sb.write_string("[")
+        let mut i = 0
+        while i < args.length() {
+          if i > 0 {
+            sb.write_string(", ")
+          }
+          sb.write_string(type_expr_to_string(args[i]))
+          i = i + 1
+        }
+        sb.write_string("]")
+        sb.to_string()
+      }
+    }
+    TyFn(params, ret, _) => {
+      let sb = StringBuilder()
+      sb.write_string("(")
+      let mut i = 0
+      while i < params.length() {
+        if i > 0 {
+          sb.write_string(", ")
+        }
+        sb.write_string(type_expr_to_string(params[i]))
+        i = i + 1
+      }
+      sb.write_string(") -> ")
+      sb.write_string(type_expr_to_string(ret))
+      sb.to_string()
+    }
+    TyTuple(elems, _) => {
+      let sb = StringBuilder()
+      sb.write_string("(")
+      let mut i = 0
+      while i < elems.length() {
+        if i > 0 {
+          sb.write_string(", ")
+        }
+        sb.write_string(type_expr_to_string(elems[i]))
+        i = i + 1
+      }
+      sb.write_string(")")
+      sb.to_string()
+    }
+    TyDynTrait(name, _) => "dyn " + name
+    TyMissing(_) => "<missing>"
+  }
+}

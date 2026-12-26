@@ -1,0 +1,1637 @@
+///| Streaming decoder robustness: every input below must come back as `Ok` or
+///| a `DecodeError` (never a panic, never a hang), errors carry a sane offset.
+
+fn st_value(text : String) -> Result[JsonValue, DecodeError] {
+  from_str(text)
+}
+
+fn st_check_err(label : String, text : String) -> Unit {
+  match st_value(text) {
+    Ok(_) => ()
+    Err(e) => assert(e.offset >= 0 && e.offset <= text.length(), label + ": offset " + e.offset.to_string())
+  }
+}
+
+struct Rng {
+  mut s : UInt64
+}
+
+fn rng_next(r : Rng) -> Int {
+  r.s = r.s ^ (r.s << 13UL)
+  r.s = r.s ^ (r.s >> 7UL)
+  r.s = r.s ^ (r.s << 17UL)
+  (r.s >> 33UL).to_int()
+}
+
+let ST_DOC : String = "{\"a\":[1,-2.5e3,true,false,null,\"x\\u00e9\\ud83d\\ude00\\n\"],\"b\":{\"c\":{}},\"d\":[[],[{}]],\"e\":\"\u{4e2d}\",\"f\":12345678901234567890}"
+
+test "every prefix of a valid document is Ok or an error" {
+  let n = ST_DOC.length()
+  let mut i = 0
+  while i <= n {
+    let pre = ST_DOC.slice(0, i)
+    let r = st_value(pre)
+    if i < n {
+      assert(r.is_err(), "prefix " + i.to_string() + " decoded")
+    } else {
+      assert(r.is_ok(), "full document")
+    }
+    st_check_err("prefix", pre)
+    i = i + 1
+  }
+}
+
+test "random byte mutations never panic" {
+  let rng = Rng::{ s: 0x9E3779B97F4A7C15UL }
+  let alphabet = "{}[]\",:\\u0123456789abcdefABCDEF-+.eE tnrfl\xff\xc0\xed\xa0\x80\x00\n"
+  let mut round = 0
+  while round < 3000 {
+    let sb = StringBuilder()
+    let n = ST_DOC.length()
+    let cut = rng_next(rng) % (n + 1)
+    let mut i = 0
+    while i < cut {
+      let r = rng_next(rng) % 16
+      if r == 0 {
+        let k = rng_next(rng) % alphabet.length()
+        sb.write_substring(alphabet, k, k + 1)
+      } else if r != 1 {
+        sb.write_substring(ST_DOC, i, i + 1)
+      }
+      i = i + 1
+    }
+    st_check_err("mutation " + round.to_string(), sb.to_string())
+    round = round + 1
+  }
+}
+
+test "nesting limit is exact and enforced for every container" {
+  let mut depth = 126
+  while depth <= 131 {
+    let sb = StringBuilder()
+    let mut i = 0
+    while i < depth {
+      sb.write_string(if i % 2 == 0 { "[" } else { "{\"k\":" })
+      i = i + 1
+    }
+    sb.write_char('0')
+    i = depth - 1
+    while i >= 0 {
+      sb.write_string(if i % 2 == 0 { "]" } else { "}" })
+      i = i - 1
+    }
+    match st_value(sb.to_string()) {
+      Ok(_) => assert(depth <= 128, "depth " + depth.to_string() + " accepted")
+      Err(e) => assert(depth > 128 && e.kind is Depth, "depth " + depth.to_string() + ": " + e.to_string())
+    }
+    depth = depth + 1
+  }
+  // 100k unclosed brackets: stops at the limit, no stack growth.
+  let sb = StringBuilder()
+  let mut i = 0
+  while i < 100000 {
+    sb.write_char('[')
+    i = i + 1
+  }
+  match st_value(sb.to_string()) {
+    Ok(_) => assert(false, "unclosed accepted")
+    Err(e) => assert(e.kind is Depth && e.offset == 128, e.to_string())
+  }
+}
+
+test "many keys, one key repeated, long numbers, long strings" {
+  let sb = StringBuilder()
+  sb.write_char('{')
+  let mut i = 0
+  while i < 20000 {
+    if i > 0 {
+      sb.write_char(',')
+    }
+    sb.write_string("\"k" + i.to_string() + "\":" + i.to_string())
+    i = i + 1
+  }
+  sb.write_char('}')
+  let big = sb.to_string()
+  match st_value(big) {
+    Ok(JObj(fs)) => assert(fs.length() == 20000, "keys")
+    _ => assert(false, "many keys")
+  }
+  let r = reader(big)
+  let m : Result[Map[String, Int], DecodeError] = finish(r, read_map(r))
+  assert(m.is_ok(), "map of many keys")
+  let dup = StringBuilder()
+  dup.write_char('{')
+  i = 0
+  while i < 20000 {
+    if i > 0 {
+      dup.write_char(',')
+    }
+    dup.write_string("\"same\":1")
+    i = i + 1
+  }
+  dup.write_char('}')
+  let r2 = reader(dup.to_string())
+  let m2 : Result[Map[String, Int], DecodeError] = finish(r2, read_map(r2))
+  match m2 {
+    Ok(_) => assert(false, "duplicate keys accepted")
+    Err(e) => assert(e.kind is Duplicate && e.offset == 17, e.to_string())
+  }
+  let digits = StringBuilder()
+  digits.write_string("1")
+  i = 0
+  while i < 100000 {
+    digits.write_char('7')
+    i = i + 1
+  }
+  let dv : Result[Double, DecodeError] = from_str(digits.to_string())
+  assert(dv.is_err() && dv.unwrap_or(0.0) == 0.0, "100001-digit integer is out of range for Double")
+  let iv : Result[Int64, DecodeError] = from_str(digits.to_string())
+  match iv {
+    Err(e) => assert(e.kind is Range, e.to_string())
+    Ok(_) => assert(false, "huge Int64")
+  }
+  let frac : Result[Double, DecodeError] = from_str("0." + digits.to_string() + "e-5")
+  assert(frac.is_ok(), "long fraction")
+  let exp : Result[Double, DecodeError] = from_str("1e" + digits.to_string())
+  assert(exp.is_err(), "huge exponent overflows")
+  let nexp : Result[Double, DecodeError] = from_str("1e-" + digits.to_string())
+  assert(nexp.unwrap_or(1.0) == 0.0, "huge negative exponent underflows")
+  let s = StringBuilder()
+  s.write_char('"')
+  i = 0
+  while i < 50000 {
+    s.write_string("\\u00e9")
+    i = i + 1
+  }
+  s.write_char('"')
+  let sv : Result[String, DecodeError] = from_str(s.to_string())
+  assert(sv.unwrap_or("").length() == 100000, "long escaped string")
+}
+
+test "broken \\u escapes" {
+  let bad = [
+    "\"\\u\"", "\"\\u1\"", "\"\\u12\"", "\"\\u123\"", "\"\\u12g4\"", "\"\\uD800\"", "\"\\uD800\\\"",
+    "\"\\uD800\\u\"", "\"\\uD800\\u12\"", "\"\\uD800\\uD800\"", "\"\\uDC00\"", "\"\\uD800x\"", "\"\\u", "\"\\",
+    "\"\\uDFFF\\uD800\"", "\"\\uD83D\\uDE0\"",
+  ]
+  for t in bad {
+    match st_value(t) {
+      Ok(_) => assert(false, "accepted " + t)
+      Err(e) => assert(e.offset <= t.length(), t)
+    }
+  }
+  match st_value("\"\\uD83D\\uDE00\\u0000\\uFFFF\"") {
+    Ok(JStr(s)) => assert(s.length() == 4 + 1 + 3, "valid escapes")
+    _ => assert(false, "valid escapes")
+  }
+}
+
+test "number text is Double::to_string, plus .0 on integral text" {
+  let cases : Array[(Double, String)] = [
+    (0.0, "0.0"), (-0.0, "-0.0"), (1.0, "1.0"), (0.1, "0.1"), (100.0, "100.0"), (1.0e14, "100000000000000.0"),
+    (-1.0, "-1.0"), (0.5, "0.5"), (-0.5, "-0.5"), (4503599627370495.0, "4503599627370495.0"),
+    (4503599627370495.5, "4503599627370495.5"), (4503599627370496.0, "4503599627370496.0"),
+    (9999999999999998.0, "9999999999999998.0"), (-1.0e16, "-1e+16"),
+    (0.0 / 0.0, "null"), (1.0 / 0.0, "null"), (-1.0 / 0.0, "null"),
+    (1.0e15, "1000000000000000.0"), (1.0e16, "1e+16"), (1.0e-5, "0.00001"), (1.0e-7, "1e-7"), (5.0e-324, "5e-324"),
+    (1.7976931348623157e308, "1.7976931348623157e+308"), (-1.5e-300, "-1.5e-300"), (123.456, "123.456"),
+  ]
+  for c in cases {
+    let (d, want) = c
+    assert(to_string(d) == want, to_string(d) + " != " + want)
+  }
+  assert(stringify(JFloat(1.0e21)) == "1e+21", "stringify uses the same layout")
+  // Every value reads back to the same bits (powers of two, subnormals, edges).
+  let vals : Array[Double] = [5.0e-324, 4.9e-322, 1.0e-310, -2.2250738585072e-308, 2.2250738585072014e-308, 0.1, 1.0 / 3.0]
+  let mut p = 1.0
+  let mut k = 0
+  while k < 1023 {
+    vals.push(p)
+    vals.push(1.0 / p)
+    p = p * 2.0
+    k = k + 1
+  }
+  for d in vals {
+    let back : Result[Double, DecodeError] = from_str(to_string(d))
+    assert(back.unwrap_or(0.0).to_bits() == d.to_bits(), "round trip " + to_string(d))
+  }
+}
+
+test "any sequence of Reader calls on any text returns, never panics" {
+  let rng = Rng::{ s: 0x2545F4914F6CDD1DUL }
+  let texts = [
+    "", "1", "-", "[", "]", "{", "}", "\"", "{\"a\":", "[1,", "{\"a\":1,\"b\":[true,null,\"x\"]}", "[[[]]]",
+    "\"\\u", "nul", "1e400", "{\"k\":{\"k\":{}}}", ST_DOC,
+  ]
+  let mut round = 0
+  while round < 4000 {
+    let base = texts[rng_next(rng) % texts.length()]
+    // sometimes cut the text short
+    let cut = if base.length() > 0 && rng_next(rng) % 3 == 0 { rng_next(rng) % base.length() } else { base.length() }
+    let r = reader_with_depth(base.slice(0, cut), 1 + rng_next(rng) % 4)
+    let mut k = 0
+    while k < 24 {
+      let op = rng_next(rng) % 24
+      if op == 23 {
+        let _ = r.peek()
+      } else if op == 22 {
+        let _ = r.peek_object_tag("a")
+      } else if op == 0 {
+        let _ = r.begin_object()
+      } else if op == 1 {
+        let _ = r.next_key()
+      } else if op == 2 {
+        let _ = r.key_is("a")
+      } else if op == 3 {
+        let _ = r.key()
+      } else if op == 4 {
+        let _ = r.begin_array()
+      } else if op == 5 {
+        let _ = r.next_element()
+      } else if op == 6 {
+        let _ = r.end_array(rng_next(rng) % 3)
+      } else if op == 7 {
+        let _ = r.peek_string()
+      } else if op == 8 {
+        let _ = r.string_is("x")
+      } else if op == 9 {
+        let _ = r.take_null()
+      } else if op == 10 {
+        let _ = r.expect_null()
+      } else if op == 11 {
+        let _ = r.skip_value()
+      } else if op == 12 {
+        let _ = r.read_string()
+      } else if op == 13 {
+        let _ = r.read_bool()
+      } else if op == 14 {
+        let _ = r.read_double()
+      } else if op == 15 {
+        let _ = r.read_int_in(-5L, 5L, "Small")
+      } else if op == 16 {
+        let _ = r.read_uint64()
+      } else if op == 17 {
+        r.duplicate_key().to_string()
+        let _ = r.missing_key("m").path()
+      } else if op == 18 {
+        r.unknown_variant("A, B").to_string()
+        let _ = r.unknown_variant_named("z", "A").to_string()
+      } else if op == 19 {
+        r.expected_variant("A").to_string()
+        r.extra_variant_key().to_string()
+        r.short_array(1, 2).to_string()
+        let _ = r.type_error("thing").to_string()
+      } else if op == 20 {
+        let v : Result[JsonValue, DecodeError] = JsonValue::read_json(r)
+        let _ = v
+      } else {
+        let fin : Result[Int, DecodeError] = finish(r, Ok(1))
+        let _ = fin
+      }
+      k = k + 1
+    }
+    round = round + 1
+  }
+}
+
+test "every path from text to Double checks overflow and keeps exponents exact" {
+  // parse / JsonValue go through the same checked entry as read_double.
+  let p = parse("1e400")
+  assert(p.is_err() && p.unwrap_or(JNull) is JNull, "parse 1e400 is an error")
+  match parse("[1e400]") {
+    Err(e) => assert(e.contains("out of range for Double"), e)
+    Ok(_) => assert(false, "parse [1e400] accepted")
+  }
+  let v : Result[JsonValue, DecodeError] = from_str("{\"a\":-1e400}")
+  match v {
+    Err(e) => assert(e.kind is Range, e.to_string())
+    Ok(_) => assert(false, "JsonValue -1e400 accepted")
+  }
+  // Extreme texts: every case runs, failures are reported together with the
+  // expected and actual bits.
+  let z6 = st_repeat("0", 1000000)
+  let cases : Array[(String, String, Double)] = [
+    ("0.<10^6 zeros>1e1000001", "0." + z6 + "1e1000001", 1.0),
+    ("1<10^6 zeros>e-1000300", "1" + z6 + "e-1000300", 1.0e-300),
+    ("-0.<10^6 zeros>25e1000001", "-0." + z6 + "25e1000001", -2.5),
+    ("1.<10^6 zeros>e5", "1." + z6 + "e5", 1.0e5),
+    ("<10^6 digit 1s>e-999990", st_repeat("1", 1000000) + "e-999990", 1111111111.1111111),
+    ("0.0e99999999999999999999999", "0.0e99999999999999999999999", 0.0),
+    ("-0.0", "-0.0", -0.0),
+    ("1e-99999999999999999999999", "1e-99999999999999999999999", 0.0),
+    ("0.<10^6 zeros>1e-5", "0." + z6 + "1e-5", 0.0),
+  ]
+  let failed = StringBuilder()
+  for c in cases {
+    let (name, text, want) = c
+    let got : Result[Double, DecodeError] = from_str(text)
+    match got {
+      Ok(d) => if d.to_bits() != want.to_bits() {
+        failed.write_string("\n  " + name + ": want " + st_bits(want) + " got " + st_bits(d))
+      }
+      Err(e) => failed.write_string("\n  " + name + ": want " + st_bits(want) + " got Err " + e.to_string())
+    }
+  }
+  for t in ["1e99999999999999999999999", "1" + z6 + "e999990", "-0." + z6 + "1e1000400"] {
+    let r : Result[Double, DecodeError] = from_str(t)
+    match r {
+      Err(e) => if !(e.kind is Range) {
+        failed.write_string("\n  overflow of " + t.slice(0, 12) + "...: " + e.to_string())
+      }
+      Ok(d) => failed.write_string("\n  overflow of " + t.slice(0, 12) + "... accepted as " + st_bits(d))
+    }
+  }
+  assert(failed.to_string() == "", "extreme numbers:" + failed.to_string())
+}
+
+fn st_repeat(s : String, n : Int) -> String {
+  let sb = StringBuilder()
+  let mut i = 0
+  while i < n {
+    sb.write_string(s)
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+fn st_bits(d : Double) -> String {
+  d.to_string() + " (0x" + d.reinterpret_as_uint64().to_string(radix=16) + ")"
+}
+
+test "the plain form handed to to_double keeps every value" {
+  // A short number `d.ddd...e<x>` (which every strtod reads) against the same
+  // value written with long leading zeros, trailing zeros or a shifted
+  // exponent; and the plain form against the raw text where the raw text is
+  // short enough for any strtod.
+  let rng = Rng::{ s: 0x9E3779B97F4A7C15UL }
+  let failed = StringBuilder()
+  let mut nfail = 0
+  let mut round = 0
+  while round < 3000 {
+    let nd = if rng_next(rng) % 8 == 0 { 1 + rng_next(rng) % 900 } else { 1 + rng_next(rng) % 20 }
+    let m = StringBuilder()
+    let d0 = rng_next(rng) % 9
+    m.write_substring("123456789", d0, d0 + 1)
+    let mut k = 1
+    while k < nd {
+      let dk = rng_next(rng) % 10
+      m.write_substring("0123456789", dk, dk + 1)
+      k = k + 1
+    }
+    let ms = m.to_string()
+    let x = rng_next(rng) % 700 - 350
+    let sign = if rng_next(rng) % 2 == 0 { "" } else { "-" }
+    let short = sign + ms.slice(0, 1) + "." + ms.slice(1, nd) + "0e" + x.to_string()
+    let want = short.to_double().unwrap_or(0.0)
+    let pad = rng_next(rng) % 3000
+    let zs = st_repeat("0", pad)
+    let variants = [
+      short,
+      sign + "0." + zs + ms + "e" + (x + 1 + pad).to_string(),
+      sign + ms + zs + "e" + (x - (nd - 1) - pad).to_string(),
+      sign + ms.slice(0, 1) + "." + ms.slice(1, nd) + zs + (if x >= 0 { "E+" } else { "E" }) + x.to_string(),
+      sign + ms + "." + zs + "e" + (x - (nd - 1)).to_string(),
+    ]
+    for v in variants {
+      let got : Result[Double, DecodeError] = from_str(v)
+      let ok = match got {
+        Ok(d) => d.to_bits() == want.to_bits() || (!num_is_finite(want))
+        Err(e) => !num_is_finite(want) && e.kind is Range
+      }
+      let ns = num_scan_new()
+      num_scan(ns, v, 0)
+      let raw_ok = v.length() > 64 || num_plain(ns, v).to_double().unwrap_or(0.0).to_bits() == v.to_double().unwrap_or(0.0).to_bits()
+      if !ok || !raw_ok {
+        nfail = nfail + 1
+        if nfail <= 5 {
+          failed.write_string("\n  " + v.slice(0, if v.length() < 80 { v.length() } else { 80 }) + " want " + st_bits(want))
+        }
+      }
+    }
+    round = round + 1
+  }
+  assert(nfail == 0, nfail.to_string() + " plain-form mismatches:" + failed.to_string())
+}
+
+test "map_to_string / map_from_str: symmetric with the array pair" {
+  // String values, keys written in byte order whatever the insertion order.
+  let m : Map[String, String] = Map([])
+  m.set("b", "2")
+  m.set("a", "1 \"quoted\"")
+  let text = map_to_string(m)
+  assert(text == "{\"a\":\"1 \\\"quoted\\\"\",\"b\":\"2\"}", text)
+  let back : Result[Map[String, String], DecodeError] = map_from_str(text)
+  match back {
+    Ok(b) => assert(b.length() == 2 && b.get("a") == Some("1 \"quoted\"") && b.get("b") == Some("2"), "round trip")
+    Err(e) => assert(false, e.to_string())
+  }
+  // Values other than strings: integers; nesting through `JsonValue` values
+  // (a value type needs the traits itself: `Array[Int]` or another `Map`
+  // as `V` has no impl yet, as for `array_from_str`).
+  let ints : Result[Map[String, Int], DecodeError] = map_from_str(" {\"x\": 1, \"y\": -2} ")
+  match ints {
+    Ok(n) => assert(n.get("x") == Some(1) && n.get("y") == Some(-2), "ints")
+    Err(e) => assert(false, e.to_string())
+  }
+  let deep : Result[Map[String, JsonValue], DecodeError] = map_from_str("{\"o\":{\"t\":[true,null]},\"n\":1.5}")
+  match deep {
+    Ok(d) => assert(map_to_string(d) == "{\"n\":1.5,\"o\":{\"t\":[true,null]}}", map_to_string(d))
+    Err(e) => assert(false, e.to_string())
+  }
+  // Errors: a repeated key (as `read_map`), a value of the wrong type with
+  // its path, a document that is not an object, trailing text.
+  let dup : Result[Map[String, String], DecodeError] = map_from_str("{\"k\":\"1\",\"k\":\"2\"}")
+  match dup {
+    Ok(_) => assert(false, "repeated key accepted")
+    Err(e) => assert(e.kind is Duplicate, e.to_string())
+  }
+  let wrong : Result[Map[String, Int], DecodeError] = map_from_str("{\"a\":1,\"b\":\"x\"}")
+  match wrong {
+    Ok(_) => assert(false, "string accepted as Int")
+    Err(e) => assert(e.path() == "$.b" && e.to_string().contains("expected"), e.to_string())
+  }
+  let arr : Result[Map[String, Int], DecodeError] = map_from_str("[1]")
+  assert(arr is Err(_), "an array accepted as an object")
+  let tail : Result[Map[String, Int], DecodeError] = map_from_str("{} x")
+  match tail {
+    Ok(_) => assert(false, "trailing text accepted")
+    Err(e) => assert(e.to_string().contains("trailing"), e.to_string())
+  }
+}
+
+fn st_fast_slow(text : String) -> (Double, Double) {
+  let ns = num_scan_new()
+  num_scan(ns, text, 0)
+  assert(ns.err == "" && ns.end == text.length(), "not a JSON number: " + text)
+  (num_fast_double(ns), num_plain(ns, text).to_double().unwrap_or(0.0))
+}
+
+struct FastTally {
+  failed : StringBuilder
+  mut nfail : Int
+  mut nfast : Int
+  mut ntotal : Int
+}
+
+fn st_fast_check(t : FastTally, text : String) -> Unit {
+  let (fast, slow) = st_fast_slow(text)
+  t.ntotal = t.ntotal + 1
+  if fast == fast {
+    t.nfast = t.nfast + 1
+    if fast.to_bits() != slow.to_bits() {
+      t.nfail = t.nfail + 1
+      if t.nfail <= 5 {
+        t.failed.write_string("\n  " + text + ": fast " + st_bits(fast) + " general " + st_bits(slow))
+      }
+    }
+  }
+}
+
+test "Clinger fast path: bit-identical to the general path, and only where exact" {
+  let t = FastTally::{ failed: StringBuilder(), nfail: 0, nfast: 0, ntotal: 0 }
+  // Boundaries: 2^53 and around it, 10^22 / 10^23, signed zeros, subnormals,
+  // long fractions, exponent overflow, leading and trailing zeros.
+  let edges = [
+    "0", "-0", "0.0", "-0.0", "0e5", "-0e-400", "0.000", "1", "-1", "9007199254740991", "9007199254740992",
+    "9007199254740993", "-9007199254740992", "900719925474099.2", "9007199254740992e22", "9007199254740992e-22",
+    "9007199254740993e-22", "90071992547409920", "1e22", "1e23", "-1e22", "1e-22", "1e-23", "1.7976931348623157e308",
+    "1e400", "4.9e-324", "2.2250738585072014e-308", "5e-324", "1e-400", "0.1", "0.2", "0.3", "123.456",
+    "3.141592653589793", "2.718281828459045", "0.30000000000000004", "1.00000000000000000000000000001",
+    "0.000000000000000000001", "0.0000000000000000000001", "0.00000000000000000000001", "1234567890123456789",
+    "12345678901234567890e-10", "100000000000000000000000", "1.5e300", "-2.5E+3", "7E-0", "1e0",
+  ]
+  for s in edges {
+    st_fast_check(t, s)
+  }
+  for s in ["9007199254740992", "1e22", "-0.0", "0.1", "1e-22", "900719925474099.2", "9007199254740992e22"] {
+    let (fast, _) = st_fast_slow(s)
+    assert(fast == fast, s + " should take the fast path")
+  }
+  for s in ["9007199254740993", "1e23", "1e-23", "4.9e-324", "1e400", "1.00000000000000000000000000001", "0.00000000000000000000001"] {
+    let (fast, _) = st_fast_slow(s)
+    assert(fast != fast, s + " must take the general path")
+  }
+  let (negz, _) = st_fast_slow("-0.0")
+  assert(negz.to_bits() == (-0.0).to_bits(), "-0.0 keeps its sign")
+  // Random numbers clustered at the edges of the fast path: 1..17 digits, the
+  // point anywhere, exponents around +/-22 and mantissas around 2^53.
+  let rng = Rng::{ s: 0x243F6A8885A308D3UL }
+  let mut round = 0
+  while round < 20000 {
+    let nd = 1 + rng_next(rng) % 17
+    let m = StringBuilder()
+    if round % 4 == 0 {
+      let base = 9007199254740992L + (rng_next(rng) % 21 - 10).to_int64()
+      m.write_string(base.to_string())
+    } else {
+      let d0 = rng_next(rng) % 9
+      m.write_substring("123456789", d0, d0 + 1)
+      let mut k = 1
+      while k < nd {
+        let dk = rng_next(rng) % 10
+        m.write_substring("0123456789", dk, dk + 1)
+        k = k + 1
+      }
+    }
+    let ms = m.to_string()
+    let cut = rng_next(rng) % (ms.length() + 1)
+    let body = if cut == 0 || cut == ms.length() { ms } else { ms.slice(0, cut) + "." + ms.slice(cut, ms.length()) }
+    let x = rng_next(rng) % 61 - 30
+    let sign = if rng_next(rng) % 2 == 0 { "" } else { "-" }
+    st_fast_check(t, sign + body + (if x == 0 { "" } else { "e" + x.to_string() }))
+    round = round + 1
+  }
+  assert(t.nfail == 0, t.nfail.to_string() + " fast/general mismatches:" + t.failed.to_string())
+  assert(t.nfast * 4 > t.ntotal, "fast path taken " + t.nfast.to_string() + " of " + t.ntotal.to_string())
+}
+
+test "num_scan exponent Int64 saturation does not cancel with long fractions" {
+  // 1. 1e1000000000 keeps exact Int64 exponent; huge exponent saturates >= 10^12.
+  let ns1 = num_scan_new()
+  num_scan(ns1, "1e1000000000", 0)
+  assert(ns1.err == "" && ns1.exp == 1000000000L, "1e1000000000 exp=" + ns1.exp.to_string())
+  let ns2 = num_scan_new()
+  num_scan(ns2, "1e99999999999999999999", 0)
+  assert(ns2.err == "" && ns2.exp >= 1000000000000L, "huge exp=" + ns2.exp.to_string())
+  let ns3 = num_scan_new()
+  num_scan(ns3, "1e-99999999999999999999", 0)
+  assert(ns3.err == "" && ns3.exp <= -1000000000000L, "huge neg exp=" + ns3.exp.to_string())
+  // 2. Small positive control: 0.<100 zeros>1e101 cancels cleanly to 1.0.
+  let sb = StringBuilder()
+  sb.write_string("0.")
+  let mut k = 0
+  while k < 100 {
+    sb.write_char('0')
+    k = k + 1
+  }
+  sb.write_string("1e101")
+  let small_one = sb.to_string()
+  let r_one = reader(small_one).read_double()
+  match r_one {
+    Ok(d) => assert(d == 1.0, "expected 1.0, got " + d.to_string())
+    Err(e) => assert(false, "unexpected error: " + e.to_string())
+  }
+  // 3. Synthetic huge-exponent cancellation guard: fast path returns NaN,
+  //    general path clamps to e400 and reports Range (never Ok(1.0)).
+  let syn = "0.0000000001e1000000000"
+  let nss = num_scan_new()
+  num_scan(nss, syn, 0)
+  let fd = num_fast_double(nss)
+  assert(fd != fd, "huge exp must bypass fast path")
+  assert(num_plain(nss, syn) == "0.1e400", "num_plain=" + num_plain(nss, syn))
+  match reader(syn).read_double() {
+    Ok(d) => assert(false, "expected Range error, got " + d.to_string())
+    Err(e) => assert(e.kind == Range, "expected Range, got " + e.to_string())
+  }
+}
+
+fn st_tag(text : String, key : String) -> String {
+  let r = reader(text)
+  match r.peek_object_tag(key) {
+    Ok(t) => {
+      // The reader is back at `{`: the whole object still reads.
+      let v : Result[JsonValue, DecodeError] = finish(r, JsonValue::read_json(r))
+      match v {
+        Ok(j) => "ok " + t + " " + to_string(j)
+        Err(e) => "reread " + e.to_string()
+      }
+    }
+    Err(e) => "err " + e.to_string()
+  }
+}
+
+test "peek_object_tag finds the tag anywhere and rewinds" {
+  assert(st_tag("{\"t\":\"A\",\"x\":1}", "t") == "ok A {\"t\":\"A\",\"x\":1}", st_tag("{\"t\":\"A\",\"x\":1}", "t"))
+  let late = st_tag(" { \"x\" : [1,{\"t\":2}] , \"t\" : \"B\\u0021\" } ", "t")
+  assert(late == "ok B! {\"x\":[1,{\"t\":2}],\"t\":\"B!\"}", late)
+  let cases = [
+    ("{\"x\":1}", "err $: missing key `t` (byte 7)"),
+    ("{\"t\":\"A\",\"t\":\"B\"}", "err $: duplicate key `t` (byte 13)"),
+    ("{\"t\":1}", "err $.t: expected string, found number (byte 5)"),
+    ("[1]", "err $: expected object, found array (byte 0)"),
+    ("{\"t\":\"A\",\"x\":[1,}", "err $: unexpected character '}' (byte 16)"),
+    ("{\"t\":\"A\"", "err $: expected ',' or '}' in object (byte 8)"),
+  ]
+  for c in cases {
+    let (text, want) = c
+    let got = st_tag(text, "t")
+    assert(got == want, text + " -> " + got)
+  }
+  // Inside an array and an outer object: the container stack is untouched.
+  let r = reader("[{\"a\":1,\"k\":\"v\"},{\"k\":\"w\"}]")
+  let began = r.begin_array()
+  assert(began.is_ok(), "begin_array")
+  let mut got = ""
+  while r.next_element().unwrap_or(false) {
+    match r.peek_object_tag("k") {
+      Ok(t) => got = got + t
+      Err(e) => got = got + e.to_string()
+    }
+    let skipped = r.skip_value()
+    assert(skipped.is_ok(), "skip")
+  }
+  assert(got == "vw", got)
+  // An error leaves the outer containers as they were (depth limit included).
+  let r2 = reader_with_depth("[{\"x\":[[1]],\"k\":\"v\"},2]", 3)
+  let began2 = r2.begin_array()
+  assert(began2.is_ok(), "begin_array")
+  let has_elem2 = r2.next_element().unwrap_or(false)
+  assert(has_elem2, "elem")
+  match r2.peek_object_tag("k") {
+    Ok(_) => assert(false, "depth")
+    Err(e) => assert(e.kind is Depth, e.to_string())
+  }
+}
+
+test "write_tagged_object splices the tag into an object" {
+  let w = fn(body : String) -> String {
+    let sb = StringBuilder()
+    write_tagged_object(sb, "{\"t\":\"A\"", body)
+    sb.to_string()
+  }
+  assert(w("{\"x\":1}") == "{\"t\":\"A\",\"x\":1}", w("{\"x\":1}"))
+  assert(w("{}") == "{\"t\":\"A\"}", w("{}"))
+  assert(w(" { \n } ") == "{\"t\":\"A\"}", w(" { \n } "))
+  assert(w("\n{ \"x\" : 1 }\t") == "{\"t\":\"A\",\"x\" : 1 }", w("\n{ \"x\" : 1 }\t"))
+}
+
+test "peek_object_tag keeps the enclosing object's current key" {
+  for outer in ["{\"ev\":{\"x\":1,\"t\":\"A\"}}", "{\"e\\u0076\":{\"x\\u0031\":1,\"t\":\"A\"}}"] {
+    let r = reader(outer)
+    let began = r.begin_object()
+    assert(began.is_ok(), "begin")
+    let has_key = r.next_key().unwrap_or(false)
+    assert(has_key, "key")
+    assert(r.key() == "ev" && r.key_is("ev"), outer)
+    let tag = r.peek_object_tag("t").unwrap_or("")
+    assert(tag == "A", outer)
+    assert(r.key() == "ev" && r.key_is("ev"), outer + " -> " + r.key())
+    assert(r.duplicate_key().reason == "duplicate key `ev`", outer)
+    // and after an error
+    let r2 = reader(outer)
+    let _ = r2.begin_object()
+    let _ = r2.next_key()
+    let tag_err = r2.peek_object_tag("zz")
+    assert(tag_err.is_err(), outer)
+    assert(r2.key() == "ev", outer + " (err) -> " + r2.key())
+  }
+}
+
+test "write_tagged_object takes one object only" {
+  for ok in ["{}", " { } ", "{\"a\":{\"b\":[1,{}]},\"s\":\"}{\\\"\"}", "{\"x\":\"]\"}"] {
+    assert(json_one_object(ok.trim(), 0, ok.trim().length()), ok)
+  }
+  for bad in ["{\"a\":1}{\"b\":2}", "{}{}", "{\"a\":\"}", "{\"a\":{}", "{\"a\":1}}"] {
+    assert(!json_one_object(bad, 0, bad.length()), bad)
+  }
+}
+
+fn st_kind(k : ValueKind) -> String {
+  match k {
+    Null => "null"
+    Bool => "bool"
+    Number => "number"
+    String => "string"
+    Array => "array"
+    Object => "object"
+  }
+}
+
+fn st_peek(text : String) -> String {
+  let r = reader(text)
+  match r.peek() {
+    Ok(k) => st_kind(k)
+    Err(e) => "err " + e.to_string()
+  }
+}
+
+/// Rebuilds a value through `peek` alone deciding what to read next.
+fn st_walk(r : Reader, sb : StringBuilder) -> Result[Unit, DecodeError] {
+  match r.peek()? {
+    Null => {
+      r.expect_null()?
+      sb.write_string("null")
+    }
+    Bool => sb.write_string(if r.read_bool()? { "true" } else { "false" })
+    Number => {
+      let d = r.read_double()?
+      sb.write_string(d.to_string())
+    }
+    String => write_json_string(sb, r.read_string()?)
+    Array => {
+      r.begin_array()?
+      sb.write_char('[')
+      let mut first = true
+      while r.next_element()? {
+        if !first {
+          sb.write_char(',')
+        }
+        first = false
+        st_walk(r, sb)?
+      }
+      sb.write_char(']')
+    }
+    Object => {
+      r.begin_object()?
+      sb.write_char('{')
+      let mut first = true
+      while r.next_key()? {
+        if !first {
+          sb.write_char(',')
+        }
+        first = false
+        write_json_string(sb, r.key())
+        sb.write_char(':')
+        st_walk(r, sb)?
+      }
+      sb.write_char('}')
+    }
+  }
+  Ok(())
+}
+
+fn st_walk_str(text : String) -> String {
+  let r = reader(text)
+  let sb = StringBuilder()
+  match finish(r, st_walk(r, sb)) {
+    Ok(_) => sb.to_string()
+    Err(e) => "err " + e.to_string()
+  }
+}
+
+test "peek tells the six kinds without consuming" {
+  let cases = [
+    ("null", "null"), ("true", "bool"), ("false", "bool"), ("0", "number"), ("-1.5e3", "number"), ("7", "number"),
+    ("\"s\"", "string"), ("[]", "array"), ("{}", "object"), (" \t\r\n {\"a\":1}", "object"), ("\n\n[1]", "array"),
+    // Only the first byte is looked at: a malformed value is the next read's error.
+    ("nul", "null"), ("tru", "bool"), ("-", "number"), ("\"open", "string"),
+  ]
+  for c in cases {
+    let (text, want) = c
+    let got = st_peek(text)
+    assert(got == want, text + " -> " + got)
+  }
+  // Idempotent and non-consuming: the value is still there to read.
+  let r = reader("   \"hi\"  ")
+  let peek1 = st_kind(r.peek().unwrap_or(Null))
+  assert(peek1 == "string", "first peek")
+  let peek2 = st_kind(r.peek().unwrap_or(Null))
+  assert(peek2 == "string", "second peek")
+  let read_hi = r.read_string().unwrap_or("")
+  assert(read_hi == "hi", "read after peek")
+  let r2 = reader(" 42 ")
+  let peek_a = r2.peek()
+  let peek_b = r2.peek()
+  assert(peek_a.is_ok() && peek_b.is_ok(), "peek twice")
+  let read_42 = finish(r2, r2.read_int_in(0L, 100L, "Int")).unwrap_or(0L)
+  assert(read_42 == 42L, "int after peek")
+}
+
+test "peek errors: end of input and bytes no value starts with" {
+  let cases = [
+    ("", "err $: unexpected end of input (byte 0)"),
+    ("   ", "err $: unexpected end of input (byte 3)"),
+    ("  }", "err $: unexpected character '}' (byte 2)"),
+    ("]", "err $: unexpected character ']' (byte 0)"),
+    (",1", "err $: unexpected character ',' (byte 0)"),
+    ("+1", "err $: unexpected character '+' (byte 0)"),
+    (" x", "err $: unexpected character 'x' (byte 1)"),
+    ("\xff", "err $: unexpected byte 255 (byte 0)"),
+  ]
+  for c in cases {
+    let (text, want) = c
+    let got = st_peek(text)
+    assert(got == want, text + " -> " + got)
+  }
+  match reader("  ").peek() {
+    Err(e) => assert(e.kind is Syntax, "kind")
+    Ok(_) => assert(false, "peek at end")
+  }
+  // At the end of a container the next byte is the closer: an error, not a kind.
+  let r = reader("[1]")
+  let began = r.begin_array()
+  let has_elem = r.next_element().unwrap_or(false)
+  assert(began.is_ok() && has_elem, "elem")
+  let one = r.read_double().unwrap_or(0.0)
+  assert(one == 1.0, "1")
+  match r.peek() {
+    Err(e) => assert(e.offset == 2, e.to_string())
+    Ok(_) => assert(false, "peek at ]")
+  }
+  let more = r.next_element().unwrap_or(true)
+  assert(!more, "array still closes")
+}
+
+test "peek drives a decode inside objects and arrays" {
+  let doc = " { \"a\" : [ 1 , -2.5 , true , false , null , \"x\\u00e9\" , [ ] , { } ] , \"b\\n\" : { \"c\" : { \"d\" : [ [ null ] ] } } } "
+  let got = st_walk_str(doc)
+  let want = "{\"a\":[1,-2.5,true,false,null,\"x\u{e9}\",[],{}],\"b\\n\":{\"c\":{\"d\":[[null]]}}}"
+  assert(got == want, got)
+  assert(st_walk_str(ST_DOC).length() > 0 && !st_walk_str(ST_DOC).starts_with("err"), st_walk_str(ST_DOC))
+  assert(st_walk_str("[1,]") == "err $: trailing comma in array (byte 3)", st_walk_str("[1,]"))
+  assert(st_walk_str("{\"a\":}") == "err $: unexpected character '}' (byte 5)", st_walk_str("{\"a\":}"))
+}
+
+/// `ok <content>` or `err <kind> <offset>` for the string literal `text`.
+fn st_str(text : String) -> String {
+  let r = reader(text)
+  match finish(r, r.read_string()) {
+    Ok(s) => "ok " + s
+    Err(e) => "err " + (if e.kind is Utf8 { "utf8" } else if e.kind is Syntax { "syntax" } else { "other" }) + " " + e.offset.to_string()
+  }
+}
+
+fn st_run(n : Int) -> String {
+  let sb = StringBuilder()
+  let mut i = 0
+  while i < n {
+    sb.write_char((97 + i % 26).unsafe_to_char())
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+test "string scanner: every position of every special byte across block boundaries" {
+  let mut len = 0
+  while len < 80 {
+    let body = st_run(len)
+    assert(st_str("\"" + body + "\"") == "ok " + body, "plain " + len.to_string())
+    assert(st_str("\"" + body) == "err syntax " + (len + 1).to_string(), "unterminated " + len.to_string())
+    let mut k = 0
+    while k <= len {
+      let a = body.slice(0, k)
+      let b = body.slice(k, len)
+      let at = (k + 1).to_string()
+      assert(st_str("\"" + a + "\x01" + b + "\"") == "err syntax " + at, "ctrl " + len.to_string() + "/" + k.to_string())
+      assert(st_str("\"" + a + "\x1f" + b + "\"") == "err syntax " + at, "0x1f " + len.to_string() + "/" + k.to_string())
+      assert(st_str("\"" + a + "\xff" + b + "\"") == "err utf8 " + at, "0xff " + len.to_string() + "/" + k.to_string())
+      assert(st_str("\"" + a + "\xc3" + b + "\"") == "err utf8 " + at, "trunc " + len.to_string() + "/" + k.to_string())
+      assert(st_str("\"" + a + "\xed\xa0\x80" + b + "\"") == "err utf8 " + at, "surrogate " + len.to_string() + "/" + k.to_string())
+      assert(st_str("\"" + a + "\\q" + b + "\"") == "err syntax " + (k + 2).to_string(), "esc " + len.to_string() + "/" + k.to_string())
+      assert(st_str("\"" + a + "\\n" + b + "\"") == "ok " + a + "\n" + b, "\\n " + len.to_string() + "/" + k.to_string())
+      assert(st_str("\"" + a + "\\\"" + b + "\"") == "ok " + a + "\"" + b, "\\\" " + len.to_string() + "/" + k.to_string())
+      assert(st_str("\"" + a + "\u{e9}\u{4e2d}\u{1f600}" + b + "\"") == "ok " + a + "\u{e9}\u{4e2d}\u{1f600}" + b, "utf8 " + len.to_string() + "/" + k.to_string())
+      assert(st_str("\"" + a + "\x7f" + b + "\"") == "ok " + a + "\x7f" + b, "DEL " + len.to_string() + "/" + k.to_string())
+      assert(st_str("\"" + a + "\x00" + b + "\"") == "err syntax " + at, "NUL " + len.to_string() + "/" + k.to_string())
+      assert(st_str("\"" + a + "\\u0000" + b + "\"") == "ok " + a + "\x00" + b, "\\u0000 " + len.to_string() + "/" + k.to_string())
+      k = k + 1
+    }
+    len = len + 1
+  }
+  // Non-ASCII runs: valid up to the end of the input, then cut in the middle.
+  assert(st_str("\"\u{4e2d}\u{6587}\u{5b57}\"") == "ok \u{4e2d}\u{6587}\u{5b57}", "cjk run")
+  assert(st_str("\"\u{4e2d}\u{6587}") == "err syntax 7", "cjk run, unterminated")
+  assert(st_str("\"\u{4e2d}\xe6\x96") == "err utf8 4", "cjk run, cut sequence")
+  assert(st_str("\"\u{4e2d}\x80\"") == "err utf8 4", "stray continuation after a run")
+  assert(st_str("\"\u{e9}\x01\"") == "err syntax 3", "control after a run")
+  assert(st_str("\"\\") == "err syntax 2", "lone backslash at the end")
+  assert(st_str("\"\\u00e9\\") == "err syntax 8", "backslash at the end after an escape")
+  // A long string with escapes spread through it decodes like the plain one.
+  let sb = StringBuilder()
+  let want = StringBuilder()
+  sb.write_char('"')
+  let mut i = 0
+  while i < 3000 {
+    sb.write_string(st_run(i % 41))
+    want.write_string(st_run(i % 41))
+    if i % 5 == 0 {
+      sb.write_string("\\t\\u00e9")
+      want.write_string("\t\u{e9}")
+    } else if i % 5 == 1 {
+      sb.write_string("\u{4e2d}")
+      want.write_string("\u{4e2d}")
+    }
+    i = i + 1
+  }
+  sb.write_char('"')
+  assert(st_str(sb.to_string()) == "ok " + want.to_string(), "long mixed string")
+}
+
+test "integer digits around the 19-digit no-overflow-check limit" {
+  let ok_u : Array[(String, UInt64)] = [
+    ("9999999999999999999", 9999999999999999999UL), ("10000000000000000000", 10000000000000000000UL),
+    ("18446744073709551609", 18446744073709551609UL), ("18446744073709551615", 18446744073709551615UL),
+    ("1844674407370955161", 1844674407370955161UL), ("0", 0UL),
+  ]
+  for c in ok_u {
+    let (text, want) = c
+    let got : Result[UInt64, DecodeError] = from_str(text)
+    assert(got.unwrap_or(1UL) == want, text)
+  }
+  for text in [
+    "18446744073709551616", "18446744073709551620", "99999999999999999999", "184467440737095516150",
+    // 21 digits: the overflow stays set; 20 digits with bit 63 set compared unsigned.
+    "184467440737095516160", "99999999999999999990",
+  ] {
+    let got : Result[UInt64, DecodeError] = from_str(text)
+    match got {
+      Err(e) => assert(e.kind is Range, text + ": " + e.to_string())
+      Ok(_) => assert(false, text)
+    }
+  }
+  let i_min : Result[Int64, DecodeError] = from_str("-9223372036854775808")
+  assert(i_min.unwrap_or(0L) == -9223372036854775807L - 1L, "Int64 min")
+  let i_big : Result[Int64, DecodeError] = from_str("9223372036854775808")
+  assert(i_big.is_err(), "Int64 max + 1")
+  let i_19 : Result[Int64, DecodeError] = from_str("9999999999999999999")
+  match i_19 {
+    Err(e) => assert(e.kind is Range, e.to_string())
+    Ok(_) => assert(false, "19 nines fit no Int64")
+  }
+  match parse("[-9223372036854775808,9223372036854775807,9223372036854775808,18446744073709551616]") {
+    Ok(JArr(xs)) => {
+      assert(xs.length() == 4, "four numbers")
+      assert(json_equal(xs[0], JInt(-9223372036854775807L - 1L)) && json_equal(xs[1], JInt(9223372036854775807L)), "ints")
+      assert(json_equal(xs[2], JFloat(9223372036854775808.0)) && json_equal(xs[3], JFloat(18446744073709551616.0)), "floats")
+    }
+    _ => assert(false, "parse")
+  }
+}
+
+fn assert_true(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic(msg)
+  }
+}
+
+test "escaped keys, string lookahead and plain keys share a reader" {
+  let r = reader("{\"\\u0061\":\"plain\",\"ab\":\"\\n\",\"\":-7}")
+  let opened = r.begin_object()
+  let first = r.next_key()
+  let plain = r.string_is("plain")
+  assert_true(!opened.is_err() && first.unwrap_or(false) && plain && r.key_is("a"), "escaped key")
+  let value = r.read_string()
+  let second = r.next_key()
+  let escaped = r.read_string()
+  assert_true(value.unwrap_or("") == "plain" && second.unwrap_or(false) && escaped.unwrap_or("") == "\n", "values")
+  assert_true(r.key_is("ab") && !r.key_is("a") && r.key() == "ab", "plain key")
+  let third = r.next_key()
+  let number = Int::read_json(r)
+  assert_true(third.unwrap_or(false) && r.key_is("") && number.unwrap_or(0) == -7, "empty key")
+}
+
+test "bounded integer errors retain their kind, offset and text" {
+  let cases : Array[(String, DecodeErrorKind, Int, String)] = [
+    (" 01", Syntax, 2, "leading zero in number"),
+    (" -1.", Syntax, 4, "expected digit after decimal point"),
+    (" 2E+", Syntax, 4, "expected digit in exponent"),
+    (" -1e0", Type, 1, "expected integer (Int8), found number `-1e0`"),
+    (" 128", Range, 1, "number `128` is out of range for Int8"),
+  ]
+  for item in cases {
+    let (text, kind, offset, reason) = item
+    let got : Result[Int8, DecodeError] = from_str(text)
+    match got {
+      Ok(_) => panic(text)
+      Err(e) => assert_true(e.kind == kind && e.offset == offset && e.reason == reason, text)
+    }
+  }
+}
+
+/// A document nested `depth` levels deep, objects and arrays alternating
+/// (object at odd levels), each level holding values before and after its
+/// child: leaving a level must bring back the parent's kind and its
+/// "after the first entry" state, or the `,` that follows fails.
+fn st_nested(depth : Int, level : Int) -> String {
+  if level > depth {
+    return "7"
+  }
+  let inner = st_nested(depth, level + 1)
+  if level % 2 == 1 {
+    "{\"a\":" + level.to_string() + ",\"k\":" + inner + ",\"z\":[]}"
+  } else {
+    "[" + level.to_string() + "," + inner + ",{}]"
+  }
+}
+
+test "container state across the packed / spilled stack boundary" {
+  for depth in [1, 2, 20, 21, 22, 25, 64, 127] {
+    let doc = st_nested(depth, 1)
+    // Walked through `peek` / `next_key` / `next_element` alone.
+    let walked = st_walk_str(doc)
+    assert_true(!walked.starts_with("err"), depth.to_string() + ": " + walked)
+    let v : Result[JsonValue, DecodeError] = from_str(doc)
+    match v {
+      Ok(j) => assert_true(to_string(j) == doc, depth.to_string() + ": round trip")
+      Err(e) => assert_true(false, depth.to_string() + ": " + e.to_string())
+    }
+    // The same with whitespace everywhere a token may be followed by it.
+    let sb = StringBuilder()
+    let mut i = 0
+    while i < doc.length() {
+      sb.write_substring(doc, i, i + 1)
+      let c = doc.code_unit_at(i)
+      if c == 123 || c == 91 || c == 44 || c == 58 {
+        sb.write_string("\n\t \r")
+      }
+      i = i + 1
+    }
+    let spaced = st_walk_str(" " + sb.to_string() + " \n")
+    assert_true(spaced == walked, depth.to_string() + ": spaced " + spaced)
+  }
+  // Each level's `[]` / `{}` sits one deeper: 127 levels reach the limit of
+  // 128 exactly, 128 levels pass it.
+  let over = st_nested(128, 1)
+  match st_value(over) {
+    Ok(_) => assert_true(false, "128 levels accepted")
+    Err(e) => assert_true(e.kind is Depth, e.to_string())
+  }
+  // Walk down by hand and check every level's state on the way in and out.
+  let depth = 64
+  let r = reader(st_nested(depth, 1))
+  let mut level = 1
+  while level <= depth {
+    if level % 2 == 1 {
+      assert_true(r.begin_object().is_ok() && r.next_key().unwrap_or(false) && r.key_is("a"), "open " + level.to_string())
+      assert_true(r.state == 4 && r.depth == level, "obj state " + level.to_string())
+      let _ = r.skip_value()
+      assert_true(r.next_key().unwrap_or(false) && r.key_is("k"), "k " + level.to_string())
+    } else {
+      assert_true(r.begin_array().is_ok() && r.state == 1, "arr first " + level.to_string())
+      assert_true(r.next_element().unwrap_or(false) && r.state == 2, "arr rest " + level.to_string())
+      let _ = r.skip_value()
+      assert_true(r.next_element().unwrap_or(false), "child " + level.to_string())
+    }
+    assert_true(r.stack_hi.length() == (if level > 21 { level - 21 } else { 0 }), "spill " + level.to_string())
+    level = level + 1
+  }
+  assert_true(Int::read_json(r).unwrap_or(0) == 7, "leaf")
+  level = depth
+  while level >= 1 {
+    if level % 2 == 1 {
+      assert_true(r.state == 4 && r.next_key().unwrap_or(false) && r.key_is("z"), "z " + level.to_string())
+      // `unknown_variant` names the current key after one has been read.
+      assert_true(r.unknown_variant("`q`").reason.contains("unknown variant `z`"), "variant " + level.to_string())
+      let _ = r.skip_value()
+      assert_true(!r.next_key().unwrap_or(true), "close obj " + level.to_string())
+    } else {
+      assert_true(r.state == 2 && r.next_element().unwrap_or(false), "last " + level.to_string())
+      let _ = r.skip_value()
+      assert_true(!r.next_element().unwrap_or(true), "close arr " + level.to_string())
+    }
+    assert_true(r.depth == level - 1, "depth " + level.to_string())
+    level = level - 1
+  }
+  assert_true(r.state == 0 && r.stack_lo == 0UL && r.stack_hi.length() == 0, "back at the top")
+  assert_true(finish(r, Ok(())).is_ok(), "nothing left")
+  // Out-of-order calls are still refused.
+  let r2 = reader("{\"a\":[]}")
+  assert_true(r2.next_key().is_err() && r2.next_element().is_err(), "top level")
+  assert_true(r2.begin_object().is_ok() && r2.next_element().is_err(), "next_element in an object")
+  let r3 = reader("[{}]")
+  assert_true(r3.begin_array().is_ok() && r3.next_key().is_err(), "next_key in an array")
+}
+
+test "peek_object_tag error rollback below the packed stack" {
+  for depth in [20, 21, 22, 23, 30] {
+    let sb = StringBuilder()
+    let mut i = 0
+    while i < depth {
+      sb.write_string(if i % 2 == 0 { "[0," } else { "{\"p\":0,\"q\":" })
+      i = i + 1
+    }
+    // The tagged object opens 3 more levels before the error.
+    sb.write_string("{\"x\":{\"y\":[1,}]},\"t\":\"A\"}")
+    let r = reader(sb.to_string())
+    i = 0
+    while i < depth {
+      if i % 2 == 0 {
+        assert_true(r.begin_array().is_ok() && r.next_element().unwrap_or(false), "arr")
+        let _ = r.skip_value()
+        assert_true(r.next_element().unwrap_or(false), "arr 2")
+      } else {
+        assert_true(r.begin_object().is_ok() && r.next_key().unwrap_or(false), "obj")
+        let _ = r.skip_value()
+        assert_true(r.next_key().unwrap_or(false) && r.key_is("q"), "obj 2")
+      }
+      i = i + 1
+    }
+    let st = r.state
+    let lo = r.stack_lo
+    let hi = r.stack_hi.length()
+    let key_q = r.key_is("q")
+    match r.peek_object_tag("t") {
+      Ok(_) => assert_true(false, "malformed object accepted")
+      Err(e) => assert_true(e.kind is Syntax && e.reason.contains("'}'"), e.to_string())
+    }
+    let d = depth.to_string()
+    assert_true(r.depth == depth && r.state == st && r.stack_lo == lo && r.stack_hi.length() == hi, "rollback " + d)
+    assert_true(r.stack_hi.length() == (if depth > 21 { depth - 21 } else { 0 }), "spill " + d)
+    assert_true(r.key_is("q") == key_q, "key " + d)
+  }
+}
+
+test "single-pass Clinger scan: the 2^53 edge, zeros and reuse" {
+  let ns = num_scan_new()
+  // 9007199254740992 = 2^53 is the largest exact `w`; one more digit unit is not.
+  num_scan(ns, "900719925474099.2", 0)
+  assert_true(!ns.mag_overflow && ns.mag == 9007199254740992UL && !ns.is_int, "2^53 kept")
+  let (f1, s1) = st_fast_slow("900719925474099.2")
+  assert_true(f1.to_bits() == s1.to_bits(), "2^53 fast " + st_bits(f1) + " slow " + st_bits(s1))
+  num_scan(ns, "900719925474099.3", 0)
+  assert_true(ns.mag_overflow, "2^53 + 1 overflows")
+  let f2 = num_fast_double(ns)
+  assert_true(f2 != f2, "2^53 + 1 takes the general path")
+  let cases = [
+    "900719925474099.2", "900719925474099.3", "9007199254740992", "9007199254740993", "0.000000000123",
+    "0.0000000000000000000001", "0.00000000000000000000001", "0.500000000000000000000", "-0.0", "0.0", "-0",
+    "1234567890123456789.5", "12345678901234567890.25", "184467440737095516150.5", "1.7976931348623157e308",
+    "4.9e-324", "123456789012345.678e-3", "0.1e22", "0.1e23", "1e-22", "-2.5e-23", "99999999999999999",
+  ]
+  for text in cases {
+    let general = text.to_double().unwrap_or(0.0)
+    let (fast, slow) = st_fast_slow(text)
+    assert_true(slow.to_bits() == general.to_bits(), text + ": plain form")
+    assert_true(fast != fast || fast.to_bits() == general.to_bits(), text + ": fast " + st_bits(fast))
+    match reader(" " + text + " ").read_double() {
+      Ok(d) => assert_true(d.to_bits() == general.to_bits(), text + ": read_double " + st_bits(d))
+      Err(e) => assert_true(false, text + ": " + e.to_string())
+    }
+    match parse("[" + text + "]") {
+      Ok(JArr(xs)) => {
+        let want = if text.contains(".") || text.contains("e") { JFloat(general) } else { xs[0] }
+        assert_true(json_equal(xs[0], want), text + ": parse")
+      }
+      _ => assert_true(false, text + ": parse")
+    }
+  }
+  num_scan(ns, "-0.0", 0)
+  assert_true(num_fast_double(ns).to_bits() == -9223372036854775807L - 1L, "-0.0 keeps its sign")
+  num_scan(ns, "0.500000000000000000000", 0)
+  let tzf = num_fast_double(ns)
+  assert_true(ns.mag_overflow && tzf != tzf, "trailing zeros past 2^53 take the general path")
+  num_scan(ns, "1234567890123456789.5", 0)
+  assert_true(ns.mag_overflow && !ns.is_int, "19 integer digits then a fraction")
+  num_scan(ns, "1234567890123456789", 0)
+  assert_true(ns.is_int && !ns.mag_overflow && ns.mag == 1234567890123456789UL, "19 digits exact")
+  // A failed scan, then a good one on the same scratch: the error is cleared.
+  num_scan(ns, "1.", 0)
+  assert_true(ns.err.length() != 0, "1. fails")
+  num_scan(ns, "2.5", 0)
+  assert_true(ns.err == "" && num_fast_double(ns) == 2.5, "reuse after an error")
+  let r = reader("1. 2.5 -7")
+  match r.read_double() {
+    Ok(_) => assert_true(false, "1. accepted")
+    Err(e) => assert_true(e.kind is Syntax && e.offset == 2, e.to_string())
+  }
+  assert_true(r.read_double().unwrap_or(0.0) == 2.5 && r.ns.err == "", "reader reuse")
+  assert_true(Int::read_json(r).unwrap_or(0) == -7, "then an integer")
+}
+
+fn st_key(text : String) -> String {
+  let r = reader(text)
+  match r.begin_object() {
+    Err(e) => return "err " + e.to_string()
+    Ok(_) => ()
+  }
+  match r.next_key() {
+    Ok(true) => {
+      let k = r.key()
+      let v = Int::read_json(r)
+      let closed = r.next_key()
+      match finish(r, v) {
+        Ok(x) => if closed is Ok(false) { "ok " + k + "=" + x.to_string() } else { "err close" }
+        Err(e) => "err value " + e.to_string()
+      }
+    }
+    Ok(false) => "empty"
+    Err(e) => "err " + (if e.kind is Utf8 { "utf8" } else if e.kind is Syntax { "syntax" } else { "other" }) + " " + e.offset.to_string()
+  }
+}
+
+test "short-key and short-string fast paths: errors at the 16 / 24 byte edges" {
+  for len in [0, 1, 15, 16, 17, 23, 24, 25, 26, 40] {
+    let body = st_run(len)
+    let l = len.to_string()
+    assert_true(st_key("{\"" + body + "\":1}") == "ok " + body + "=1", "plain key " + l)
+    assert_true(st_key("{ \"" + body + "\" :\n2 }") == "ok " + body + "=2", "spaced key " + l)
+    assert_true(st_key("{\"" + body) == "err syntax " + (len + 2).to_string(), "unterminated key " + l)
+    assert_true(st_key("{\"" + body + "\"") == "err syntax " + (len + 3).to_string(), "key at the end " + l)
+    assert_true(st_key("{\"" + body + "\" 1}") == "err syntax " + (len + 4).to_string(), "no colon " + l)
+    assert_true(st_str(" \"" + body + "\" ") == "ok " + body, "spaced string " + l)
+    let mut k = 0
+    while k <= len {
+      let a = body.slice(0, k)
+      let b = body.slice(k, len)
+      let at = (k + 2).to_string()
+      let lk = l + "/" + k.to_string()
+      assert_true(st_key("{\"" + a + "\x01" + b + "\":1}") == "err syntax " + at, "ctrl key " + lk)
+      assert_true(st_key("{\"" + a + "\xff" + b + "\":1}") == "err utf8 " + at, "0xff key " + lk)
+      assert_true(st_key("{\"" + a + "\xed\xa0\x80" + b + "\":1}") == "err utf8 " + at, "surrogate key " + lk)
+      assert_true(st_key("{\"" + a + "\\q" + b + "\":1}") == "err syntax " + (k + 3).to_string(), "bad esc key " + lk)
+      assert_true(st_key("{\"" + a + "\\n" + b + "\":1}") == "ok " + a + "\n" + b + "=1", "esc key " + lk)
+      assert_true(st_key("{\"" + a + "\u{e9}" + b + "\":1}") == "ok " + a + "\u{e9}" + b + "=1", "utf8 key " + lk)
+      assert_true(st_key("{\"" + a + "\x7f" + b + "\":1}") == "ok " + a + "\x7f" + b + "=1", "DEL key " + lk)
+      assert_true(st_key("{\"" + a + "\"" + b + "\":1}") == "err syntax " + (k + 3).to_string(), "quote key " + lk)
+      assert_true(st_str("[\"" + a + "\x01" + b + "\"]").starts_with("err"), "array guard " + lk)
+      k = k + 1
+    }
+  }
+  // Strings inside containers, with and without whitespace, decode the same.
+  let compact = "{\"name\":\"item-12\",\"tags\":[\"red\",\"t12\",\"x\",\"0123456789abcdefghijklmnopqrstuvwxyz\",\"\\u00e9\"],\"n\":[1,2.5,-3e2,{\"k\":null}]}"
+  let pretty = "{\n  \"name\" : \"item-12\",\n\t\"tags\" :\r\n [ \"red\" , \"t12\", \"x\" ,\n \"0123456789abcdefghijklmnopqrstuvwxyz\", \"\\u00e9\" ] ,\n  \"n\": [ 1 , 2.5 ,\t-3e2 , { \"k\" : null } ]\n}\n"
+  assert_true(st_walk_str(pretty) == st_walk_str(compact), st_walk_str(pretty))
+  match (parse(pretty), parse(compact)) {
+    (Ok(a), Ok(b)) => assert_true(json_equal(a, b), "parse")
+    _ => assert_true(false, "parse")
+  }
+  let a1 : Result[Array[String], DecodeError] = array_from_str(" [ \"x\" ,\n\t\"yy\" , \"\" ] ")
+  let a2 : Result[Array[String], DecodeError] = array_from_str("[\"x\",\"yy\",\"\"]")
+  assert_true(array_to_string(a1.unwrap_or([])) == array_to_string(a2.unwrap_or(["?"])) && a2.unwrap_or([]).length() == 3, "arrays")
+  let m1 : Result[Map[String, Double], DecodeError] = map_from_str("{ \"a\" : 1.5 ,\r\n \"bb\" :-2 }")
+  let m2 : Result[Map[String, Double], DecodeError] = map_from_str("{\"a\":1.5,\"bb\":-2}")
+  match (m1, m2) {
+    (Ok(x), Ok(y)) => assert_true(map_to_string(x) == map_to_string(y), "maps")
+    _ => assert_true(false, "maps")
+  }
+}
+
+test "E185: short string encode/decode boundaries, commas, array_to_string, 16-20 digit doubles" {
+  // 1) write_json_string + rd_scan_string boundaries: len 0, 1, 15, 16, 17, 23, 24, 25
+  for len in [0, 1, 15, 16, 17, 23, 24, 25] {
+    let body = st_run(len)
+    let enc = to_string(body)
+    assert_true(enc == "\"" + body + "\"", "plain encode " + len.to_string())
+    let dec : Result[String, DecodeError] = from_str(enc)
+    assert_true(dec.unwrap_or("!") == body, "plain decode " + len.to_string())
+  }
+  // Special bytes at positions 0, 15, 16, 23, 24 (escapes, ctrl, valid/invalid UTF-8)
+  let base25 = st_run(25)
+  for pos in [0, 15, 16, 23, 24] {
+    let pre = base25.slice(0, pos)
+    let suf_short = if pos < 23 { base25.slice(pos + 1, 23) } else { "" }
+    let suf_long = base25.slice(pos + 1, 25)
+    for suf in [suf_short, suf_long] {
+      let tag = pos.to_string() + "/" + suf.length().to_string()
+      // Backslash and quote
+      let s_bs = pre + "\\" + suf
+      let enc_bs = to_string(s_bs)
+      assert_true(enc_bs == "\"" + pre + "\\\\" + suf + "\"", "bs enc " + tag)
+      let dec_bs : Result[String, DecodeError] = from_str(enc_bs)
+      assert_true(dec_bs.unwrap_or("!") == s_bs, "bs dec " + tag)
+      // Raw unescaped quote inside rd_scan_string must split/fail at exact pos
+      let bad_raw = "\"" + pre + "\"" + suf + "\""
+      assert_true(st_str(bad_raw).starts_with("err"), "raw quote " + tag)
+      // Backslash escape inside rd_scan_string short loop
+      let esc_in = "\"" + pre + "\\\"" + suf + "\""
+      assert_true(st_str(esc_in) == "ok " + pre + "\"" + suf, "esc quote dec " + tag)
+      // Control char
+      let s_ctrl = pre + "\x01" + suf
+      let enc_ctrl = to_string(s_ctrl)
+      assert_true(enc_ctrl == "\"" + pre + "\\u0001" + suf + "\"", "ctrl enc " + tag)
+      let dec_ctrl : Result[String, DecodeError] = from_str(enc_ctrl)
+      assert_true(dec_ctrl.unwrap_or("!") == s_ctrl, "ctrl dec " + tag)
+      assert_true(st_str("\"" + s_ctrl + "\"").starts_with("err syntax "), "raw ctrl dec " + tag)
+      // Valid multi-byte UTF-8
+      let s_utf8 = pre + "\u{e9}" + suf
+      let enc_utf8 = to_string(s_utf8)
+      assert_true(enc_utf8 == "\"" + s_utf8 + "\"", "utf8 enc " + tag)
+      let dec_utf8 : Result[String, DecodeError] = from_str(enc_utf8)
+      assert_true(dec_utf8.unwrap_or("!") == s_utf8, "utf8 dec " + tag)
+      // Invalid UTF-8: write_json_string replaces with U+FFFD, rd_scan_string rejects
+      let s_bad_utf8 = pre + "\xff" + suf
+      assert_true(to_string(s_bad_utf8) == "\"" + pre + "\u{fffd}" + suf + "\"", "bad utf8 enc " + tag)
+      assert_true(st_str("\"" + s_bad_utf8 + "\"").starts_with("err utf8 "), "bad utf8 dec " + tag)
+    }
+  }
+
+  // 2) next_key / next_element: compact comma vs comma+whitespace vs trailing comma
+  let o_compact : Result[Map[String, Int], DecodeError] = map_from_str("{\"a\":1,\"b\":2,\"c\":3}")
+  let o_spaced : Result[Map[String, Int], DecodeError] = map_from_str("{\"a\":1,  \n\t\"b\":2,\r\n \"c\":3}")
+  assert_true(o_compact is Ok(_) && o_spaced is Ok(_), "next_key comma")
+  assert_true(map_to_string(o_compact.unwrap_or(Map::new())) == map_to_string(o_spaced.unwrap_or(Map::new())), "next_key eq")
+  let o_trail1 : Result[Map[String, Int], DecodeError] = map_from_str("{\"a\":1,}")
+  let o_trail2 : Result[Map[String, Int], DecodeError] = map_from_str("{\"a\":1, \n }")
+  assert_true(o_trail1 is Err(_) && o_trail2 is Err(_), "next_key trailing comma")
+
+  let a_compact : Result[Array[Int], DecodeError] = array_from_str("[1,2,3]")
+  let a_spaced : Result[Array[Int], DecodeError] = array_from_str("[1, \t\n2, \r\n3]")
+  assert_true(a_compact is Ok(_) && a_spaced is Ok(_), "next_element comma")
+  assert_true(array_to_string(a_compact.unwrap_or([])) == "[1,2,3]", "array_to_string compact")
+  assert_true(array_to_string(a_spaced.unwrap_or([])) == "[1,2,3]", "array_to_string spaced")
+  let a_trail1 : Result[Array[Int], DecodeError] = array_from_str("[1,]")
+  let a_trail2 : Result[Array[Int], DecodeError] = array_from_str("[1, \n ]")
+  assert_true(a_trail1 is Err(_) && a_trail2 is Err(_), "next_element trailing comma")
+
+  // 3) array_to_string: empty, single, multi
+  let empty_ints : Array[Int] = []
+  assert_true(array_to_string(empty_ints) == "[]", "array_to_string empty")
+  assert_true(array_to_string([42]) == "[42]", "array_to_string single")
+  assert_true(array_to_string([1, -2, 300, 0]) == "[1,-2,300,0]", "array_to_string multi")
+
+  // 4) 16-20 digit Double read_double round-trip (exercises num_scan overflow split + rd_double_slow)
+  let nums = [
+    "0.1234567890123456",
+    "0.12345678901234567",
+    "0.123456789012345678",
+    "0.1234567890123456789",
+    "0.12345678901234567895",
+    "12345678901234567.5",
+    "123456789012345678.5",
+    "1234567890123456789.5",
+    "12345678901234567895.25",
+    "137000.00100000002",
+    "9007199254740992.5",
+    "9007199254740993.0",
+    "1.7976931348623157e+308",
+    "2.2250738585072014e-308",
+    "5e-324",
+  ]
+  for s in nums {
+    let r = reader(s)
+    let d1 = match r.read_double() {
+      Ok(v) => v
+      Err(e) => {
+        assert_true(false, "read_double " + s + ": " + e.to_string())
+        0.0
+      }
+    }
+    let enc = to_string(d1)
+    let r2 = reader(enc)
+    let d2 = r2.read_double().unwrap_or(0.0 / 0.0)
+    assert_true(d1.reinterpret_as_int64() == d2.reinterpret_as_int64(), "roundtrip " + s + " -> " + enc)
+    let via_parse = parse(s)
+    match via_parse {
+      Ok(JFloat(dp)) => assert_true(dp.reinterpret_as_int64() == d1.reinterpret_as_int64(), "parse parity " + s)
+      Ok(JInt(ip)) => assert_true(ip.to_double().reinterpret_as_int64() == d1.reinterpret_as_int64(), "parse int parity " + s)
+      _ => assert_true(false, "parse failed " + s)
+    }
+  }
+}
+
+test "E186 scanner boundaries and short escaped runs" {
+  let ns = num_scan_new()
+  for pair in [
+    ("123456789012345678", 123456789012345678UL),
+    ("1234567890123456789", 1234567890123456789UL),
+    ("18446744073709551615", 18446744073709551615UL),
+    ("9007199254740992", 9007199254740992UL),
+    ("9007199254740993", 9007199254740993UL),
+  ] {
+    for suffix in ["", ","] {
+      num_scan(ns, pair.0 + suffix, 0)
+      assert_true(ns.err == "" && ns.end == pair.0.length() && ns.is_int && !ns.mag_overflow && ns.mag == pair.1, pair.0)
+    }
+  }
+  for text in ["18446744073709551616", "900719925474099.3", "9007199254740992.0", "18446744073709551615.1"] {
+    num_scan(ns, text, 0)
+    assert_true(ns.err == "" && ns.end == text.length() && ns.mag_overflow, text)
+  }
+  assert_true(to_string("a\"b\\c\x01") == "\"a\\\"b\\\\c\\u0001\"", "short escapes")
+  assert_true(to_string("\n\r\t\x08\x0c") == "\"\\n\\r\\t\\b\\f\"", "control bytes")
+  assert_true(to_string("é\xff\"中") == "\"é\u{fffd}\\\"中\"", "mixed UTF-8")
+}
+
+struct SampleRow { id : Int, label : String }
+
+impl WriteJson for SampleRow {
+  fn write_json(self : SampleRow, sb : StringBuilder) -> Unit {
+    sb.write_string("{\"id\":")
+    self.id.write_json(sb)
+    sb.write_string(",\"label\":")
+    self.label.write_json(sb)
+    sb.write_byte(b'}')
+  }
+}
+
+test "E186 sampled array capacity" {
+  for n in [0, 1, 4, 5, 50] {
+    let ints : Array[Int] = []
+    let rows : Array[SampleRow] = []
+    let expected = StringBuilder()
+    let ids = StringBuilder()
+    let mut i = 0
+    while i < n {
+      let label = st_repeat("x", if i == 0 { 256 } else { 20 })
+      ints.push(i)
+      rows.push(SampleRow::{ id: i, label: label })
+      if i > 0 {
+        ids.write_byte(b',')
+        expected.write_byte(b',')
+      }
+      ids.write_string(i.to_string())
+      expected.write_string("{\"id\":" + i.to_string() + ",\"label\":\"" + label + "\"}")
+      i = i + 1
+    }
+    assert_true(array_to_string(ints) == "[" + ids.to_string() + "]", "ids " + n.to_string())
+    assert_true(array_to_string(rows) == "[" + expected.to_string() + "]", "rows " + n.to_string())
+  }
+}
+
+test "escaped keys, lookahead and consecutive values share scratch storage" {
+  for len in [0, 15, 16, 17, 23, 24, 25] {
+    let a = st_run(len)
+    let r = reader("{\"" + a + "\\t\":[\"\\n" + a + "\\r\",\"" + a + "\\u0062\"],\"x\" :\"\\t\\n\"}")
+    assert_true(r.begin_object().is_ok() && r.next_key().unwrap_or(false), "object")
+    let key = r.key()
+    assert_true(key == a + "\t" && r.begin_array().is_ok(), "escaped key")
+    assert_true(r.next_element().unwrap_or(false) && r.string_is("\n" + a + "\r"), "first peek")
+    let first = r.read_string().unwrap_or("")
+    assert_true(r.next_element().unwrap_or(false) && !r.string_is(first) && r.string_is(a + "b"), "second peek")
+    assert_true(r.read_string().unwrap_or("") == a + "b" && !r.next_element().unwrap_or(true), "second value")
+    assert_true(r.key_is(key) && r.next_key().unwrap_or(false) && r.key_is("x"), "plain key")
+    assert_true(r.read_string().unwrap_or("") == "\t\n" && !r.next_key().unwrap_or(true), "adjacent escapes")
+    assert_true(first == "\n" + a + "\r" && key == a + "\t", "previous strings unchanged")
+  }
+}
+
+test "opening arrays and objects respects the exact depth limit with and without whitespace" {
+  for depth in [0, 20, 21, 22] {
+    for ws in ["", " \n"] {
+      for leaf in ["{}", "[]"] {
+        let prefix = st_repeat("[", depth) + ws
+        let doc = prefix + leaf + st_repeat("]", depth)
+        let r = reader_with_depth(doc, depth + 1)
+        assert_true(finish(r, r.skip_value()).is_ok() && r.depth == 0, doc)
+        let limited = reader_with_depth(doc, depth)
+        let mut i = 0
+        while i < depth {
+          assert_true(limited.begin_array().is_ok() && limited.next_element().unwrap_or(false), doc)
+          i = i + 1
+        }
+        let opened = if leaf == "{}" { limited.begin_object() } else { limited.begin_array() }
+        match opened {
+          Ok(_) => panic(doc)
+          Err(e) => assert_true(e.kind is Depth && e.offset == prefix.length() && limited.depth == depth, doc)
+        }
+      }
+    }
+  }
+}
+
+test "take_null consumes just the literal or leaves a mismatch in place" {
+  for text in ["null", "nul", "nullx", "  null", "nope"] {
+    let r = reader(text)
+    let want = text == "null" || text == "nullx" || text == "  null"
+    assert_true(r.take_null() == want, text)
+    let end = if text == "  null" { 6 } else if want { 4 } else { 0 }
+    assert_true(r.pos == end, text)
+  }
+}
+
+fn st_integer_error[T](res : Result[T, DecodeError], kind : DecodeErrorKind, offset : Int, reason : String) -> Unit {
+  match res {
+    Ok(_) => panic(reason)
+    Err(e) => assert_true(e.kind == kind && e.offset == offset && e.reason == reason, e.to_string())
+  }
+}
+
+test "integer tokens at the 18 digit limit and fractional suffixes" {
+  let mut v = 1L
+  let mut digits = 1
+  while digits <= 18 {
+    for x in [v, 0L - v] {
+      let text = x.to_string()
+      for suffix in ["", " "] {
+        let got : Result[Int64, DecodeError] = from_str(text + suffix)
+        assert_true(got.unwrap_or(0L) == x, text)
+      }
+    }
+    v = v * 10L + 1L
+    digits = digits + 1
+  }
+  for x in [0L, 999999999999999999L, 9223372036854775807L, -9223372036854775807L - 1L] {
+    let got : Result[Int64, DecodeError] = from_str(x.to_string())
+    assert_true(got.unwrap_or(1L) == x, x.to_string())
+  }
+  let negative_zero : Result[Int64, DecodeError] = from_str("-0")
+  assert_true(negative_zero.unwrap_or(1L) == 0L, "-0")
+  for text in ["0.5", "1.5", "-12E3", "123456789012345678.5", "123456789012345678e1"] {
+    let got : Result[Int64, DecodeError] = from_str(text)
+    st_integer_error(got, Type, 0, "expected integer (Int64), found number `" + text + "`")
+  }
+  for text in ["01", "-01"] {
+    let got : Result[Int64, DecodeError] = from_str(text)
+    st_integer_error(got, Syntax, text.length() - 1, "leading zero in number")
+  }
+  let minus : Result[Int64, DecodeError] = from_str("-")
+  st_integer_error(minus, Syntax, 1, "expected digit")
+  let tail : Result[Int64, DecodeError] = from_str("123abc")
+  st_integer_error(tail, Syntax, 3, "trailing characters after JSON value")
+}
+
+test "integer range errors retain the full token and starting offset" {
+  for text in ["9223372036854775808", "-9223372036854775809"] {
+    let got : Result[Int64, DecodeError] = from_str(" " + text)
+    st_integer_error(got, Range, 1, "number `" + text + "` is out of range for Int64")
+  }
+  st_integer_error(Int::read_json(reader(" 2147483648")), Range, 1, "number `2147483648` is out of range for Int")
+  st_integer_error(Int8::read_json(reader(" -129")), Range, 1, "number `-129` is out of range for Int8")
+  st_integer_error(Byte::read_json(reader(" 256")), Range, 1, "number `256` is out of range for Byte")
+  st_integer_error(UInt::read_json(reader(" -1")), Range, 1, "number `-1` is out of range for UInt")
+  st_integer_error(reader("0").read_int_in(1L, 2L, "Small"), Range, 0, "number `0` is out of range for Small")
+}
+
+fn st_check_decimal(text : String) -> Unit {
+  let ns = num_scan_new()
+  num_scan(ns, text, 0)
+  let expected = num_plain(ns, text).to_double().unwrap_or(0.0 / 0.0)
+  let r = reader(" " + text + ",")
+  match r.read_double() {
+    Ok(d) => {
+      assert_true(d.to_bits() == expected.to_bits(), "bits " + text)
+      assert_true(r.pos == text.length() + 1, "position " + text)
+    }
+    Err(e) => assert_true(false, text + e.to_string())
+  }
+}
+
+test "read_double decimal midpoints, table bounds and fallback" {
+  for text in [
+    "0", "-0", "0.0", "0.000000123456789", "1e5", "1.5e-20",
+    "1.234567890123456789", "-1.2345678901234567890", "9999999999999999999.1",
+    "9007199254740992.5", "9007199254740993.5", "-9007199254740992.5", "-0.0", "0.000000000000000000000001",
+    "12345678901234567890", "1.23456789012345678901", "9999999999999999999", "1e-12", "-2.5E+17",
+  ] {
+    st_check_decimal(text)
+  }
+  // (2^52 + k + 0.5) * 2^e for k = 0, 1 and e = 0..-9.
+  // Append the final digit of each midpoint or one decimal unit either side.
+  for prefix in [
+    "4503599627370496.", "4503599627370497.",
+    "2251799813685248.2", "2251799813685248.7",
+    "1125899906842624.12", "1125899906842624.37",
+    "562949953421312.062", "562949953421312.187",
+    "281474976710656.0312", "281474976710656.0937",
+    "140737488355328.01562", "140737488355328.04687",
+    "70368744177664.007812", "70368744177664.023437",
+    "35184372088832.0039062", "35184372088832.0117187",
+    "17592186044416.00195312", "17592186044416.00585937",
+    "8796093022208.000976562", "8796093022208.002929687",
+  ] {
+    for digit in ["4", "5", "6"] {
+      st_check_decimal(prefix + digit)
+      st_check_decimal("-" + prefix + digit)
+    }
+  }
+  for digits in ["9999999999999999", "12345678901234567", "999999999999999999", "9234567890123456789"] {
+    let padded = "00000000000000000000000" + digits
+    let mut frac = 0
+    while frac <= 22 {
+      let dot = padded.length() - frac
+      let first = if dot <= 23 { dot - 1 } else { 23 }
+      let text = if frac == 0 { digits } else { padded.slice(first, dot) + "." + padded.slice(dot, padded.length()) }
+      st_check_decimal(text)
+      st_check_decimal("-" + text)
+      frac = frac + 1
+    }
+  }
+  for text in ["01", "1.", "-.5", "1.e2", "00.5", "00.1", "-", "-x", "1e", "1E+"] {
+    let ns = num_scan_new()
+    num_scan(ns, text, 0)
+    let r = reader(text)
+    match r.read_double() {
+      Err(e) => assert_true(e.kind is Syntax && e.offset == ns.end && r.pos == ns.end, text)
+      Ok(_) => assert_true(false, text)
+    }
+  }
+  let r = reader("1e400")
+  match r.read_double() {
+    Err(e) => assert_true(e.kind is Range && r.pos == 0, "overflow")
+    Ok(_) => assert_true(false, "overflow accepted")
+  }
+}
+
+test "write_json_string SIMD and scalar tails through 33 bytes" {
+  let mut n = 0
+  while n <= 33 {
+    let body = st_run(n)
+    assert_true(to_string(body) == "\"" + body + "\"", "plain")
+    for pos in [0, 15, 16, 17, n - 1] {
+      for pair in [("\"", "\\\""), ("\\", "\\\\"), ("\n", "\\n"), ("\u{e9}", "\u{e9}"), ("\xff", "\u{fffd}")] {
+        let end = pos + pair.0.length()
+        if pos >= 0 && end <= n {
+          let pre = body.slice(0, pos)
+          let suf = body.slice(end, n)
+          let expected = "\"" + pre + pair.1 + suf + "\""
+          assert_true(to_string(pre + pair.0 + suf) == expected, n.to_string() + "/" + pos.to_string())
+        }
+      }
+    }
+    n = n + 1
+  }
+}
+
+test "read_array compact separators and error paths" {
+  for text in ["[]", "[1]", "[1,2,3]", "[1, 2, 3]"] {
+    let result : Result[Array[Int], DecodeError] = array_from_str(text)
+    let want = if text == "[1, 2, 3]" { "[1,2,3]" } else { text }
+    assert_true(result.is_ok() && array_to_string(result.unwrap_or([])) == want, text)
+  }
+  let nested = "[[1,2],[3,4]]"
+  let rows : Result[Array[JsonValue], DecodeError] = array_from_str(nested)
+  assert_true(array_to_string(rows.unwrap_or([])) == nested, nested)
+  for text in ["[1,]", "[1, ]", "[1,", "[1,x]"] {
+    let result : Result[Array[Int], DecodeError] = array_from_str(text)
+    match result {
+      Ok(_) => assert_true(false, text)
+      Err(e) => if text == "[1,x]" {
+        assert_true(e.path() == "$[1]" && e.offset == 3, e.to_string())
+      } else if text != "[1," {
+        assert_true(e.kind is Syntax && e.reason == "trailing comma in array", e.to_string())
+      } else {
+        assert_true(e.offset == text.length(), e.to_string())
+      }
+    }
+  }
+}

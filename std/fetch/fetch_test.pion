@@ -1,0 +1,638 @@
+///| std/fetch pure tests: URLs, redirects targets, headers, proxy selection,
+///| request heads, body framing and error kinds. Sockets, TLS, proxies and
+///| timeouts run in `e2e/run_e2e.sh`.
+
+import "ioerr"
+
+fn url_of(s : String) -> Url {
+  match parse_url(s) {
+    Ok(u) => u
+    Err(e) => panic("parse_url " + s + ": " + e)
+  }
+}
+
+test "parse_url hosts, ports, targets and userinfo" {
+  let a = url_of("HTTPS://Example.COM/a/b?x=1#frag")
+  assert(a.scheme == "https" && a.host == "example.com" && a.port == 443, "https default port")
+  assert(a.target == "/a/b?x=1", "target without fragment: " + a.target)
+  let b = url_of("http://127.0.0.1:8080")
+  assert(b.host == "127.0.0.1" && b.port == 8080 && b.target == "/", "ipv4 + port, empty path")
+  let c = url_of("http://[::1]:9000/p")
+  assert(c.host == "::1" && c.port == 9000 && c.target == "/p", "ipv6 literal")
+  assert(url_host_header(c) == "[::1]:9000", "ipv6 host header " + url_host_header(c))
+  let d = url_of("http://[2001:db8::1]/")
+  assert(url_to_string(d) == "http://[2001:db8::1]/", "ipv6 default port")
+  let e = url_of("http://us%3Aer:p%40ss@h.example:81?q")
+  assert(e.has_userinfo && e.username == "us:er" && e.password == "p@ss", "userinfo decoded")
+  assert(e.target == "/?q" && url_to_string(e) == "http://h.example:81/?q", "query-only target, no userinfo")
+  let f = url_of("http://h/caf\u{e9}")
+  assert(f.target == "/caf%C3%A9", "non-ascii encoded: " + f.target)
+}
+
+test "parse_url rejects" {
+  let bad = [
+    "ftp://h/", "h/path", "http:///p", "http://h:0/", "http://h:65536/", "http://h:8x/",
+    "http://[::1/", "http://[zz::1]/", "http://h/a\r\nX: y", "http://h/\u{0}", "http://ex ample/",
+    "http://u%zz@h/", "http://h:/x/../",
+  ]
+  let mut i = 0
+  while i < bad.length() {
+    match parse_url(bad[i]) {
+      Ok(u) => assert(bad[i] == "http://h:/x/../" && u.port == 80, "accepted " + bad[i])
+      Err(e) => assert(e.length() > 0 && !e.contains("u%zz"), "message for " + bad[i] + ": " + e)
+    }
+    i = i + 1
+  }
+}
+
+test "resolve_url follows RFC 3986" {
+  let base = url_of("http://a.example:8080/b/c/d;p?q")
+  let cases = [
+    ("g", "http://a.example:8080/b/c/g"), ("./g", "http://a.example:8080/b/c/g"),
+    ("g/", "http://a.example:8080/b/c/g/"), ("/g", "http://a.example:8080/g"),
+    ("?y", "http://a.example:8080/b/c/d;p?y"), ("g?y", "http://a.example:8080/b/c/g?y"),
+    ("..", "http://a.example:8080/b/"), ("../g", "http://a.example:8080/b/g"),
+    ("../../../g", "http://a.example:8080/g"), ("/./g/../h", "http://a.example:8080/h"),
+    ("//other.example/x", "http://other.example/x"), ("https://s.example/z#f", "https://s.example/z"),
+    ("", "http://a.example:8080/b/c/d;p?q"), ("/sp ace", "http://a.example:8080/sp%20ace"),
+  ]
+  let mut i = 0
+  while i < cases.length() {
+    let (loc, want) = cases[i]
+    match resolve_url(base, loc) {
+      Ok(u) => assert(url_to_string(u) == want, loc + " -> " + url_to_string(u) + " want " + want)
+      Err(e) => assert(false, loc + ": " + e)
+    }
+    i = i + 1
+  }
+  assert(resolve_url(base, "ftp://x/") is Err(_), "ftp redirect refused")
+  assert(resolve_url(base, "/a\r\nSet-Cookie: x") is Err(_), "CRLF in Location refused")
+  let cred = url_of("http://u:p@a.example/x")
+  match resolve_url(cred, "/y") {
+    Ok(u) => assert(!u.has_userinfo && u.username == "", "userinfo not carried")
+    Err(e) => assert(false, e)
+  }
+  assert(same_origin(url_of("http://a/x"), url_of("http://A:80/y")), "same origin")
+  assert(!same_origin(url_of("http://a/x"), url_of("https://a/x")), "scheme differs")
+  assert(!same_origin(url_of("http://a/x"), url_of("http://a:81/x")), "port differs")
+}
+
+test "headers keep order, case and repeated values" {
+  let h = headers_new()
+  let add1 = headers_add(h, "X-Multi", "one")
+  assert(add1 is Ok(_), "add")
+  let add2 = headers_add(h, "Content-Type", " text/plain\t")
+  assert(add2 is Ok(_), "add trimmed")
+  let add3 = headers_add(h, "x-multi", "two")
+  assert(add3 is Ok(_), "add again")
+  assert(headers_get(h, "CONTENT-type") == Some("text/plain"), "case-insensitive get, trimmed")
+  let all = headers_get_all(h, "X-MULTI")
+  assert(all.length() == 2 && all[0] == "one" && all[1] == "two", "multi values in order")
+  assert(headers_name_at(h, 2) == "x-multi", "original case kept")
+  let set1 = headers_set(h, "X-Multi", "three")
+  assert(set1 is Ok(_), "set")
+  assert(headers_get_all(h, "x-multi").length() == 1 && headers_len(h) == 2, "set replaces all")
+  headers_remove(h, "content-type")
+  assert(!headers_has(h, "Content-Type") && headers_len(h) == 1, "remove")
+  let bad = [("X-A", "v\r\nX-Injected: 1"), ("X-A", "v\nx"), ("X-A", "v\u{0}"), ("X A", "v"), ("", "v"), ("X:A", "v"), ("X-A", "a\u{1}b")]
+  let mut i = 0
+  while i < bad.length() {
+    let (n, v) = bad[i]
+    match headers_add(h, n, v) {
+      Ok(_) => assert(false, "accepted header " + n)
+      Err(e) => assert(e.contains(n) || n.length() == 0 || e.contains("name"), e)
+    }
+    i = i + 1
+  }
+  assert(headers_len(h) == 1, "rejected headers not added")
+  let c = headers_clone(h)
+  let add_clone = headers_add(c, "X-New", "1")
+  assert(add_clone is Ok(_) && headers_len(h) == 1, "clone independent")
+}
+
+test "request heads" {
+  let u = url_of("http://h.example:8080/p?q=1")
+  let h = headers_new()
+  let _ = headers_add(h, "Authorization", "Bearer t")
+  let _ = headers_add(h, "X-Rep", "a")
+  let _ = headers_add(h, "X-Rep", "b")
+  let head = format_request_head_impl("POST", u, h, 5, false, "")
+  let want = "POST /p?q=1 HTTP/1.1\r\nHost: h.example:8080\r\nAuthorization: Bearer t\r\nX-Rep: a\r\nX-Rep: b\r\n" +
+  "User-Agent: pion-fetch/0.1\r\nAccept: */*\r\nContent-Length: 5\r\nConnection: close\r\n\r\n"
+  assert(head == want, "head:\n" + head)
+  let g = format_request_head_impl("GET", url_of("http://h/x"), headers_new(), 0, true, "Basic eA==")
+  let want_g = "GET http://h/x HTTP/1.1\r\nHost: h\r\nUser-Agent: pion-fetch/0.1\r\nAccept: */*\r\n" +
+  "Proxy-Authorization: Basic eA==\r\nConnection: close\r\n\r\n"
+  assert(g == want_g, "absolute form:\n" + g)
+  let r = request("GET", "http://h/")
+  let set_cl = set_header(r, "Content-Length", "3")
+  assert(set_cl is Ok(_), "stored")
+  match validate(r) {
+    Ok(_) => assert(false, "managed header accepted")
+    Err(e) => assert(e.kind == ErrorKind::InvalidHeader && e.message.contains("Content-Length"), e.to_string())
+  }
+  let r2 = request("GE T", "http://h/")
+  assert(validate(r2) is Err(_), "bad method")
+  assert(base64("".to_bytes()) == "" && base64("f".to_bytes()) == "Zg==", "b64 1")
+  assert(base64("fo".to_bytes()) == "Zm8=" && base64("foobar".to_bytes()) == "Zm9vYmFy", "b64 2")
+  assert(base64("foo".to_bytes()) == "Zm9v" && base64("foob".to_bytes()) == "Zm9vYg==" && base64("fooba".to_bytes()) == "Zm9vYmE=", "b64 RFC 4648 vectors")
+  let hb = Bytes::new(3)
+  hb[0] = 255.to_byte()
+  hb[1] = 254.to_byte()
+  assert(base64(hb) == "//4A", "b64 high bytes")
+  assert(basic_value("Aladdin", "open sesame") == "Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ==", "basic")
+  let r3 = request("POST", "http://h/")
+  let set_tok = set_bearer(r3, "tok")
+  assert(set_tok is Ok(_) && headers_get(r3.headers, "authorization") == Some("Bearer tok"), "bearer")
+  let set_basic = set_basic_auth(r3, "a", "b")
+  assert(set_basic is Ok(_) && headers_get_all(r3.headers, "Authorization").length() == 1, "basic replaces")
+}
+
+fn env_of(pairs : Array[(String, String)]) -> (String) -> Option[String] {
+  fn(k : String) -> Option[String] {
+    let mut i = 0
+    while i < pairs.length() {
+      let (n, v) = pairs[i]
+      if n == k {
+        return Some(v)
+      }
+      i = i + 1
+    }
+    None
+  }
+}
+
+fn proxy_of(u : String, env : Array[(String, String)]) -> String {
+  match proxy_from_env_impl(url_of(u), env_of(env)) {
+    Ok(Some(p)) => url_to_string(p) + (if p.has_userinfo { " as " + p.username } else { "" })
+    Ok(None) => "direct"
+    Err(e) => e
+  }
+}
+
+fn assert_true(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic(msg)
+  }
+}
+
+test "proxy environment follows curl" {
+  assert(proxy_of("http://a/", []) == "direct", "nothing set")
+  assert(proxy_of("http://a/", [("http_proxy", "p:3128")]) == "http://p:3128/", "scheme added")
+  assert(proxy_of("http://a/", [("http_proxy", "http://p")]) == "http://p:1080/", "curl default port 1080")
+  assert(proxy_of("http://a/", [("HTTP_PROXY", "p:1")]) == "http://p:1/", "uppercase http")
+  assert(proxy_of("http://a/", [("HTTP_PROXY", "p:1"), ("REQUEST_METHOD", "GET")]) == "direct", "httpoxy guard")
+  assert(proxy_of("http://a/", [("http_proxy", "l:1"), ("HTTP_PROXY", "u:2")]) == "http://l:1/", "lowercase wins")
+  assert(proxy_of("https://a/", [("http_proxy", "p:1")]) == "direct", "http_proxy not for https")
+  assert(proxy_of("https://a/", [("HTTPS_PROXY", "s:2")]) == "http://s:2/", "https proxy")
+  assert(proxy_of("https://a/", [("all_proxy", "x:3")]) == "http://x:3/", "all_proxy fallback")
+  assert(proxy_of("http://a/", [("ALL_PROXY", "x:3"), ("http_proxy", "y:4")]) == "http://y:4/", "specific first")
+  assert(proxy_of("http://a/", [("http_proxy", "http://us%40r:pw@p:8")]) == "http://p:8/ as us@r", "proxy creds")
+  assert_true(proxy_of("http://a/", [("http_proxy", "socks5://p:1")]) == "socks5://p:1/", "SOCKS proxy from environment")
+  let np = [("http_proxy", "p:1"), ("NO_PROXY", "example.com, .corp.net,10.0.0.0/8,[::1],fd00::/8")]
+  assert(proxy_of("http://example.com/", np) == "direct", "exact")
+  assert(proxy_of("http://www.Example.com/", np) == "direct", "subdomain")
+  assert(proxy_of("http://badexample.com/", np) == "http://p:1/", "suffix needs a dot")
+  assert(proxy_of("http://corp.net/", np) == "direct", "leading dot")
+  assert(proxy_of("http://10.2.3.4/", np) == "direct", "cidr v4")
+  assert(proxy_of("http://11.2.3.4/", np) == "http://p:1/", "cidr v4 miss")
+  assert(proxy_of("http://[::1]/", np) == "direct", "v6 literal")
+  assert(proxy_of("http://[fd12::5]/", np) == "direct", "cidr v6")
+  assert(proxy_of("http://[fe80::1]/", np) == "http://p:1/", "cidr v6 miss")
+  assert(proxy_of("http://any/", [("http_proxy", "p:1"), ("no_proxy", "*")]) == "direct", "star")
+}
+
+fn fr_of(method : String, status : Int, pairs : Array[(String, String)]) -> String {
+  let h = headers_new()
+  let mut i = 0
+  while i < pairs.length() {
+    let (n, v) = pairs[i]
+    let _ = headers_add(h, n, v)
+    i = i + 1
+  }
+  match body_framing(method, status, h) {
+    Ok(Framing::NoBody) => "none"
+    Ok(Framing::Length(n)) => "len " + n.to_string()
+    Ok(Framing::Chunked) => "chunked"
+    Ok(Framing::UntilClose) => "close"
+    Err(e) => e.message
+  }
+}
+
+test "body framing" {
+  assert(fr_of("GET", 200, [("Content-Length", "12")]) == "len 12", "cl")
+  assert(fr_of("GET", 200, [("Content-Length", "5000000000")]) == "len 5000000000", "cl > 4 GiB")
+  assert(fr_of("HEAD", 200, [("Content-Length", "12")]) == "none", "head")
+  assert(fr_of("GET", 204, []) == "none" && fr_of("GET", 304, []) == "none", "204/304")
+  assert(fr_of("GET", 200, []) == "close", "until close")
+  assert(fr_of("GET", 200, [("Transfer-Encoding", "gzip, Chunked"), ("Content-Length", "3")]) == "chunked", "te wins")
+  assert(fr_of("GET", 200, [("Transfer-Encoding", "gzip")]) == "close", "te not chunked")
+  assert(fr_of("GET", 200, [("Content-Length", "3"), ("content-length", "3")]) == "len 3", "same duplicate")
+  assert(fr_of("GET", 200, [("Content-Length", "3, 3")]) == "len 3", "same list")
+  assert(fr_of("GET", 200, [("Content-Length", "3"), ("Content-Length", "4")]).contains("conflicting"), "conflict")
+  assert(fr_of("GET", 200, [("Content-Length", "-1")]).contains("invalid"), "negative")
+  assert(fr_of("GET", 200, [("Content-Length", "0x10")]).contains("invalid"), "hex")
+}
+
+test "errors, deadlines and head ends" {
+  let e = ferr(ErrorKind::ReadTimeout, "no response bytes for 5 ms")
+  assert(e.to_string() == "fetch read_timeout: no response bytes for 5 ms", e.to_string())
+  assert(is_timeout(e) && is_timeout(ferr(ErrorKind::ConnectTimeout, "")) && is_timeout(ferr(ErrorKind::Timeout, "")), "timeouts")
+  assert(!is_timeout(ferr(ErrorKind::Io, "")), "io is not a timeout")
+  assert(kind_name(ErrorKind::TooManyRedirects) == "too_many_redirects", "kind name")
+  // A system cause: kind kept, `to_string` unchanged (the cause's text is in `message` once).
+  let io = ioerr::with_code(ioerr::ErrorKind::ConnectionRefused, 61, "connect to h:1 failed: Connection refused")
+  let c = ferr_io(ErrorKind::Connect, io.message, io)
+  assert(c.to_string() == "fetch connect: connect to h:1 failed: Connection refused", c.to_string())
+  assert(cause_kind(c) == Some(ioerr::ErrorKind::ConnectionRefused), "cause kind")
+  assert(cause_kind(ferr(ErrorKind::Tls, "handshake")) is None, "TLS failures have no cause")
+  let p = parse_url("http://user:hunter2@h/x")
+  assert(p is Ok(_), "userinfo parses")
+  match parse_url("http://user:hun%zzter2@h/x") {
+    Ok(_) => assert(false, "bad escape accepted")
+    Err(m) => assert(!m.contains("hun"), "password not echoed: " + m)
+  }
+  match parse_proxy_url("ftp://user:hunter2@p:1") {
+    Ok(_) => assert(false, "ftp proxy accepted")
+    Err(m) => assert(!m.contains("hunter2"), "proxy password not echoed: " + m)
+  }
+  let d = deadline_new(0, 0, None)
+  assert(remaining_ms(d) == -1, "no total")
+  match read_budget(deadline_new(0, 250, None)) {
+    Ok((ms, idle)) => assert(ms == 250 && idle, "idle budget")
+    Err(e) => assert(false, e.to_string())
+  }
+  match read_budget(deadline_new(100000, 0, None)) {
+    Ok((ms, idle)) => assert(ms > 99000 && !idle, "total budget")
+    Err(e) => assert(false, e.to_string())
+  }
+  let mut i = 0
+  let probe = find_head_end("HTTP/1.1 200 OK\r\nA: b\r\n\r\nbody", 0)
+  assert(probe.0 == 22 && probe.1 == 3, "head end crlf")
+  let probe2 = find_head_end("HTTP/1.1 200 OK\nA: b\n\nbody", 0)
+  assert(probe2.0 == 20 && probe2.1 == 2, "head end lf")
+  i = i + 1
+}
+
+test "review: Location refuses leading and trailing CR / LF" {
+  let base = url_of("http://example.com/a")
+  assert(resolve_url(base, "/x\r\n") is Err(_), "trailing CR LF in Location")
+  assert(resolve_url(base, "\n/x") is Err(_), "leading LF in Location")
+  match resolve_url(base, " /x\t") {
+    Ok(u) => assert(url_to_string(u) == "http://example.com/x", "OWS trimmed: " + url_to_string(u))
+    Err(e) => assert(false, e)
+  }
+}
+
+test "review: proxy default port ignores `]` and `:` in the password" {
+  match parse_proxy_url("http://u:p]:x@proxy") {
+    Ok(p) => assert(p.port == 1080 && p.host == "proxy" && p.password == "p]:x", "port " + p.port.to_string())
+    Err(e) => assert(false, e)
+  }
+  match parse_proxy_url("http://u:p@[::1]") {
+    Ok(p) => assert(p.port == 1080 && p.host == "::1", "v6 default port")
+    Err(e) => assert(false, e)
+  }
+}
+
+test "proxy URLs default ports and decode userinfo by scheme" {
+  let cases = [
+    ("proxy", "http", 1080, false),
+    ("http://proxy:8080", "http", 8080, false),
+    ("https://u:p%40@proxy", "https", 443, true),
+    ("socks5://u:p%40@proxy", "socks5", 1080, true),
+    ("socks5h://proxy", "socks5h", 1080, false),
+    ("SOCKS5H://u:p%40@proxy:9000", "socks5h", 9000, true),
+  ]
+  for item in cases {
+    let (url, scheme, port, auth) = item
+    match parse_proxy_url(url) {
+      Ok(p) => {
+        assert_true(p.scheme == scheme && p.host == "proxy" && p.port == port, url)
+        assert_true(p.has_userinfo == auth, url)
+        if auth {
+          assert_true(p.username == "u" && p.password == "p@", url)
+        }
+      }
+      Err(e) => assert_true(false, e)
+    }
+  }
+  for scheme in ["ftp", "socks4"] {
+    match parse_proxy_url(scheme + "://proxy") {
+      Ok(_) => assert_true(false, "accepted " + scheme),
+      Err(e) => assert_true(e.contains("unsupported proxy scheme"), e),
+    }
+  }
+}
+
+test "review: one Host at most, no caller Proxy-Authorization" {
+  let r = request("GET", "http://h/")
+  let set_host1 = set_header(r, "Host", "a.com")
+  let set_host2 = set_header(r, "host", "b.com")
+  assert(set_host1 is Ok(_) && set_host2 is Ok(_), "stored")
+  match validate(r) {
+    Ok(_) => assert(false, "duplicate Host accepted")
+    Err(e) => assert(e.kind == ErrorKind::InvalidHeader && e.message.contains("Host"), e.to_string())
+  }
+  let one = request("GET", "http://h/")
+  let set_one = set_header(one, "Host", "a.com")
+  assert(set_one is Ok(_) && validate(one) is Ok(_), "one Host is fine")
+  let pa = request("GET", "http://h/")
+  let set_pa = set_header(pa, "Proxy-Authorization", "Basic eA==")
+  assert(set_pa is Ok(_), "stored")
+  match validate(pa) {
+    Ok(_) => assert(false, "caller Proxy-Authorization accepted")
+    Err(e) => assert(e.kind == ErrorKind::InvalidHeader, e.to_string())
+  }
+}
+
+test "review: an empty proxy variable disables that proxy" {
+  // An empty variable disables that proxy (curl): no fallback to the other case or all_proxy.
+  assert(proxy_of("http://a/", [("http_proxy", ""), ("HTTP_PROXY", "p:1")]) == "direct", "empty lower http")
+  assert(proxy_of("https://a/", [("https_proxy", ""), ("HTTPS_PROXY", "p:1")]) == "direct", "empty lower https")
+  assert(proxy_of("http://a/", [("http_proxy", ""), ("all_proxy", "p:1")]) == "direct", "empty blocks all_proxy")
+  assert(proxy_of("https://a/", [("HTTPS_PROXY", ""), ("all_proxy", "p:1")]) == "direct", "empty upper https")
+  assert(proxy_of("http://a/", [("all_proxy", "")]) == "direct", "empty all_proxy")
+  assert(proxy_of("http://a/", [("NO_PROXY", ""), ("http_proxy", "p:1")]) == "http://p:1/", "empty NO_PROXY")
+}
+
+test "review: connect failures of every TLS backend are Connect" {
+  // Connect failures of every TLS backend are Connect, not Tls.
+  let connect_msgs = [
+    "connect to h:1 failed: Connection refused", "connect to h:443 failed: Name or service not known",
+    "connect to h:443 failed: getaddrinfo 11001", "connect to h:1 failed: WSA error 10061",
+    "cannot connect to h:1", "cannot resolve h", "TLS handshake with h:1 failed: domain=1 code=61",
+    "TLS handshake with h:443 failed: domain=2 code=-65554", "TLS handshake with h:1 failed: connection waiting/refused",
+  ]
+  let mut i = 0
+  while i < connect_msgs.length() {
+    assert(tls_connect_error_kind(connect_msgs[i]) == ErrorKind::Connect, connect_msgs[i])
+    i = i + 1
+  }
+  assert(tls_connect_error_kind("TLS handshake with h:443 failed: domain=3 code=-9808") == ErrorKind::Tls, "macOS TLS domain")
+  assert(tls_connect_error_kind("TLS handshake with h:443 failed (certificate verify error: x)") == ErrorKind::Tls, "verify")
+}
+
+test "nw_connect_cause: Apple POSIX and DNS error codes map to the std/dial kinds" {
+  let pre = "TLS handshake with h:443 failed: "
+  let cases = [
+    ("domain=2 code=-65554", ioerr::ErrorKind::HostNotFound, -65554),
+    ("domain=2 code=-65538", ioerr::ErrorKind::HostNotFound, -65538),
+    ("domain=2 code=-65568", ioerr::ErrorKind::HostLookupTemporary, -65568),
+    ("domain=2 code=-65563", ioerr::ErrorKind::HostLookupTemporary, -65563),
+    ("domain=2 code=-65553", ioerr::ErrorKind::HostLookupTemporary, -65553),
+    ("domain=2 code=-65570", ioerr::ErrorKind::PermissionDenied, -65570),
+    ("domain=1 code=61", ioerr::ErrorKind::ConnectionRefused, 61),
+    ("domain=1 code=60", ioerr::ErrorKind::TimedOut, 60),
+    ("domain=1 code=51", ioerr::ErrorKind::NetworkUnreachable, 51),
+    ("domain=1 code=50", ioerr::ErrorKind::NetworkUnreachable, 50),
+    ("domain=1 code=65", ioerr::ErrorKind::HostUnreachable, 65),
+    ("domain=1 code=64", ioerr::ErrorKind::HostUnreachable, 64),
+    ("domain=1 code=54", ioerr::ErrorKind::ConnectionReset, 54),
+    ("domain=1 code=53", ioerr::ErrorKind::ConnectionAborted, 53),
+    ("domain=1 code=49", ioerr::ErrorKind::AddrNotAvailable, 49),
+    ("domain=1 code=13", ioerr::ErrorKind::PermissionDenied, 13),
+    ("domain=1 code=5", ioerr::ErrorKind::Other, 5),
+  ]
+  let mut i = 0
+  while i < cases.length() {
+    let (tail, kind, code) = cases[i]
+    match nw_connect_cause(pre + tail) {
+      Some(c) => assert(c.kind == kind && c.code == code && c.message == pre + tail, tail)
+      None => assert(false, "no cause: " + tail)
+    }
+    i = i + 1
+  }
+  let none = [
+    pre + "domain=3 code=-9808", pre + "connection waiting/refused", pre + "domain=0 code=1",
+    "connect to h:1 failed: Connection refused", "TLS handshake with h:443 failed (certificate verify error: x)",
+    pre + "domain=1", pre + "domain=12 code=1", "x failed: domain=", "failed: domain=1", "failed: domain=2 code",
+    pre + "domain=1 code=", pre + "domain=2 code=-", pre + "domain=1 code=61x", pre + "domain=1 code=61 ",
+    pre + "domain=1 code= 61", pre + "domain=1 code=4294967357", pre + "domain=2 code=-99999999", pre + "domain=1 code=+61",
+  ]
+  let mut j = 0
+  while j < none.length() {
+    assert(nw_connect_cause(none[j]) is None, "no cause expected: " + none[j])
+    j = j + 1
+  }
+}
+
+fn lift_str(e : FetchError) -> Result[Unit, String] {
+  let r : Result[Unit, FetchError] = Err(e)
+  r?
+  Ok(())
+}
+
+fn lift_io(e : FetchError) -> Result[Unit, ioerr::IoError] {
+  let r : Result[Unit, FetchError] = Err(e)
+  r?
+  Ok(())
+}
+
+test "FetchError converts with ? into String and into IoError" {
+  let refused = ioerr::IoError::{ kind: ioerr::ErrorKind::ConnectionRefused, code: 61, message: "connect to h:1 failed: refused" }
+  let cases = [
+    (ferr_io(ErrorKind::Connect, "connect to h:1 failed: refused", refused), ioerr::ErrorKind::ConnectionRefused, 61),
+    (ferr(ErrorKind::ReadTimeout, "no data for 100 ms"), ioerr::ErrorKind::TimedOut, 0),
+    (ferr(ErrorKind::ConnectTimeout, "h:1 not connected within 5 ms"), ioerr::ErrorKind::TimedOut, 0),
+    (ferr(ErrorKind::Timeout, "total"), ioerr::ErrorKind::TimedOut, 0),
+    (ferr(ErrorKind::Protocol, "bad status line"), ioerr::ErrorKind::Other, 0),
+    (ferr(ErrorKind::InvalidUrl, "bad"), ioerr::ErrorKind::Other, 0),
+  ]
+  let mut i = 0
+  while i < cases.length() {
+    let (e, k, code) = cases[i]
+    match lift_str(e) {
+      Ok(_) => assert(false, "String ? must fail")
+      Err(s) => assert(s == e.to_string(), "String: " + s)
+    }
+    match lift_io(e) {
+      Ok(_) => assert(false, "IoError ? must fail")
+      Err(io) =>
+      assert(
+        io.kind == k && io.code == code && io.message == e.to_string(),
+        "IoError " + e.to_string() + ": " + ioerr::kind_name(io.kind) + " " + io.code.to_string(),
+      )
+    }
+    i = i + 1
+  }
+}
+
+test "minimal() starts with the least, request() with everything; the setters switch paths" {
+  let r = minimal("GET", "https://example.com/")
+  assert(r.redirect is None && r.max_redirects == 0, "no redirects by default")
+  assert(r.proxy is None, "no proxy by default (the environment is not read)")
+  assert(r.plain is None, "https only by default")
+  allow_http(r)
+  follow_redirects(r, 4)
+  use_env_proxy(r)
+  assert(r.plain is Some(_) && r.redirect is Some(_) && r.max_redirects == 4 && r.proxy is Some(_), "turned on")
+  no_proxy(r)
+  assert(r.proxy is None, "no_proxy")
+  let f = request("GET", "http://example.com/")
+  assert(f.plain is Some(_) && f.redirect is Some(_) && f.max_redirects == DEFAULT_MAX_REDIRECTS && f.proxy is Some(_), "request() / get / post_json: everything on")
+  no_redirects(f)
+  assert(f.redirect is None && f.max_redirects == 0, "no_redirects")
+  assert(kind_name(ErrorKind::HttpNotAllowed) == "http_not_allowed", "kind name")
+}
+
+test "redirect_step: method rewrite, cross-origin stripping, limit and loop" {
+  let h = headers_new()
+  let _ = headers_add(h, "Authorization", "Bearer x")
+  let _ = headers_add(h, "Content-Type", "text/plain")
+  let u = url_of("https://a.example/start")
+  let hop = Hop::{ u: u, method: "POST", body: "b".to_bytes(), h: h, visited: [], hops: 0, max: 2 }
+  match redirect_step(hop, 302, "https://b.example/next") {
+    Ok(_) => ()
+    Err(e) => panic(e.to_string())
+  }
+  assert(hop.method == "GET" && hop.body.length() == 0 && !headers_has(hop.h, "Content-Type"), "302 turns POST into a bodiless GET")
+  assert(!headers_has(hop.h, "Authorization"), "credentials dropped across origins")
+  assert(url_to_string(hop.u) == "https://b.example/next" && hop.hops == 1, "moved")
+  match redirect_step(hop, 307, "/next") {
+    Ok(_) => panic("loop accepted")
+    Err(e) => assert(e.kind == ErrorKind::RedirectLoop, e.to_string())
+  }
+  hop.hops = 2
+  match redirect_step(hop, 307, "/other") {
+    Ok(_) => panic("limit not enforced")
+    Err(e) => assert(e.kind == ErrorKind::TooManyRedirects && e.message.contains("after 2 redirects"), e.to_string())
+  }
+}
+
+/// A check that also holds in `--release` test builds (unlike `debug_assert`).
+fn head_check(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic(msg)
+  }
+}
+
+/// A connection answering `pieces` one read at a time (then end of file),
+/// counting the reads.
+fn fake_conn(pieces : Array[String], reads : AtomicInt) -> Conn {
+  Conn::{
+    fd: -1,
+    read: fn(d : Deadline) -> Result[Chunk, FetchError] {
+      let _ = d
+      let i = reads.fetch_add(1)
+      if i < pieces.length() { Ok(Chunk::Data(pieces[i])) } else { Ok(Chunk::Eof) }
+    },
+    write: fn(head : String, body : Bytes, d : Deadline) -> Result[Unit, FetchError] {
+      let _ = head
+      let _ = body
+      let _ = d
+      Ok(())
+    },
+    close: fn() -> Unit {},
+  }
+}
+
+/// One `one_hop` of `req` over `fake_conn(pieces)` with `send_stream_head`'s
+/// hook: `(outcome, events, reads, last head)`. `events` holds `H` for the
+/// head and `C<n>` for each body piece in call order; `outcome` is
+/// `ok <received> <body>`, `redirect` or `err <kind>: <message>`.
+fn head_run(req : Request, pieces : Array[String], answer : String) -> (String, String, Int, ResponseHead) {
+  let log = StringBuilder()
+  let body = StringBuilder()
+  let reads = AtomicInt::new(0)
+  let seen : Array[ResponseHead] = []
+  req.coded = Some(head_hook(req.abort, req.coded, fn(h : ResponseHead) -> Result[Unit, String] {
+    log.write_string("H")
+    seen.push(h)
+    if answer.length() > 0 { Err(answer) } else { Ok(()) }
+  }))
+  let hop = Hop::{ u: url_of("https://a.example/x"), method: "GET", body: Bytes::new(0), h: headers_new(), visited: [], hops: 0, max: req.max_redirects }
+  let route = Route::{ conn: fake_conn(pieces, reads), absolute: false, pauth: "" }
+  let open_sink = fn(status : Int, total : Int64) -> Result[Sink, FetchError] {
+    let _ = status
+    let _ = total
+    Ok(Sink::{
+      put: fn(data : String, received : Int64, t : Int64) -> Result[Unit, FetchError] {
+        let _ = received
+        let _ = t
+        log.write_string("C" + data.length().to_string())
+        body.write_string(data)
+        Ok(())
+      },
+      finish: fn() -> Result[Unit, FetchError] { Ok(()) },
+      fail: fn() -> Unit {},
+      body: fn() -> Bytes { Bytes::new(0) },
+      limit: -1L,
+    })
+  }
+  let outcome = match one_hop(req, hop, route, deadline_new(0, 0, req.abort), open_sink) {
+    Ok(Some(r)) => "ok " + r.received.to_string() + " " + body.to_string()
+    Ok(None) => "redirect"
+    Err(e) => "err " + e.to_string()
+  }
+  let last = if seen.length() > 0 {
+    seen[seen.length() - 1]
+  } else {
+    ResponseHead::{ status: 0, status_text: "", headers: headers_new(), url: "", redirects: -1, content_length: -2L }
+  }
+  (outcome, log.to_string(), reads.load(), last)
+}
+
+test "send_stream_head: the head before the first piece, 206 resume fields" {
+  let head = "HTTP/1.1 206 Partial Content\r\nETag: \"v1\"\r\nContent-Range: bytes 100-109/200\r\nContent-Length: 10\r\n\r\n"
+  let (out, ev, reads, h) = head_run(minimal("GET", "https://a.example/x"), [head + "0123", "456", "789"], "")
+  head_check(out == "ok 10 0123456789", out)
+  head_check(ev == "HC4C3C3", "head first, once: " + ev)
+  head_check(reads == 3, "reads " + reads.to_string())
+  head_check(h.status == 206 && h.status_text == "Partial Content" && h.content_length == 10L, "status / length")
+  head_check(headers_get(h.headers, "etag") == Some("\"v1\"") && headers_get(h.headers, "Content-Range") == Some("bytes 100-109/200"), "resume headers")
+  head_check(h.url == "https://a.example/x" && h.redirects == 0, "url " + h.url)
+}
+
+test "send_stream_head: an Err from on_head stops before the body" {
+  let (out, ev, reads, h) = head_run(minimal("GET", "https://a.example/x"), ["HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\n", "abcdef"], "mismatch")
+  head_check(out == "err fetch aborted: mismatch", out)
+  head_check(ev == "H" && reads == 1 && h.status == 200, "no piece, no body read: " + ev + " " + reads.to_string())
+}
+
+test "send_stream_head: a truncated body fails after the head was seen" {
+  let head = "HTTP/1.1 200 OK\r\nETag: W/\"e\"\r\nContent-Length: 10\r\n\r\n"
+  let (out, ev, _, h) = head_run(minimal("GET", "https://a.example/x"), [head + "abc"], "")
+  head_check(out.starts_with("err fetch protocol: connection closed after 3 of 10"), out)
+  head_check(ev == "HC3" && h.status == 200 && h.content_length == 10L && headers_get(h.headers, "ETag") == Some("W/\"e\""), ev)
+}
+
+test "send_stream_head: lengths of bodiless, chunked and error responses" {
+  let (o1, e1, _, h1) = head_run(minimal("GET", "https://a.example/x"), ["HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\n\r\n"], "")
+  head_check(o1 == "ok 0 " && e1 == "H" && h1.status == 304 && h1.content_length == 0L, o1)
+  let (o2, e2, _, h2) = head_run(minimal("GET", "https://a.example/x"), ["HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n"], "")
+  head_check(o2 == "ok 3 abc" && e2 == "HC3" && h2.content_length == -1L, o2)
+  let (o3, _, _, h3) = head_run(minimal("GET", "https://a.example/x"), ["HTTP/1.1 200 OK\r\n\r\nuntil-close"], "")
+  head_check(o3 == "ok 11 until-close" && h3.content_length == -1L, o3)
+  let r416 = "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */200\r\nRetry-After: 7\r\nContent-Length: 0\r\n\r\n"
+  let (o4, _, _, h4) = head_run(minimal("GET", "https://a.example/x"), [r416], "")
+  head_check(o4 == "ok 0 " && h4.status == 416 && h4.content_length == 0L, o4)
+  head_check(headers_get(h4.headers, "Retry-After") == Some("7") && headers_get(h4.headers, "Content-Range") == Some("bytes */200"), "416 headers")
+}
+
+test "send_stream_head: no head for a redirect that is followed, nor for a cancelled request" {
+  let rq = minimal("GET", "https://a.example/x")
+  follow_redirects(rq, 4)
+  let (o1, e1, _, _) = head_run(rq, ["HTTP/1.1 302 Found\r\nLocation: /y\r\nContent-Length: 0\r\n\r\n"], "")
+  head_check(o1 == "redirect" && e1 == "", o1 + " " + e1)
+  // Not followed: the 3xx is the final response and gets its head.
+  let (o2, e2, _, h2) = head_run(minimal("GET", "https://a.example/x"), ["HTTP/1.1 302 Found\r\nLocation: /y\r\nContent-Length: 0\r\n\r\n"], "")
+  head_check(o2 == "ok 0 " && e2 == "H" && h2.status == 302, o2)
+  let a = abort_new()
+  let rc = minimal("GET", "https://a.example/x")
+  set_abort(rc, a)
+  a.cancelled.store(1)
+  let (o3, e3, _, _) = head_run(rc, ["HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx"], "")
+  head_check(o3.starts_with("err fetch aborted") && e3 == "", o3 + " " + e3)
+}
+
+test "send_stream_head: the content coding still applies after the head" {
+  let coded = "HTTP/1.1 200 OK\r\nContent-Encoding: br\r\nContent-Length: 3\r\n\r\nabc"
+  // request() refuses a coded body it did not ask for: at its first byte,
+  // after the head, no piece handed over.
+  let (o1, e1, _, h1) = head_run(request("GET", "https://a.example/x"), [coded], "")
+  head_check(o1.starts_with("err fetch protocol: encoded response body") && e1 == "H" && h1.content_length == 3L, o1 + " " + e1)
+  // minimal() hands it over as it came.
+  let (o2, e2, _, _) = head_run(minimal("GET", "https://a.example/x"), [coded], "")
+  head_check(o2 == "ok 3 abc" && e2 == "HC3", o2 + " " + e2)
+}

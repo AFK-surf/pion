@@ -1,0 +1,182 @@
+///| Cross-platform (Linux, macOS, Windows) E2E test for UTF-8 process exec /
+///| capture / capture_bytes round-tripping through non-ASCII paths and args.
+
+fn bytes_eq_str(b : Bytes, s : String) -> Bool {
+  let want = s.to_bytes()
+  if b.length() != want.length() {
+    return false
+  }
+  let mut i = 0
+  while i < want.length() {
+    if b[i] != want[i] {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+fn join_with_sep(parts : Array[String], start : Int) -> String {
+  let mut out = ""
+  let mut i = start
+  while i < parts.length() {
+    if i > start {
+      out = out + "<SEP>"
+    }
+    out = out + parts[i]
+    i = i + 1
+  }
+  out
+}
+
+fn run_echo_child(world : World, args : Array[String]) -> Int {
+  if args.length() < 4 {
+    return 90
+  }
+  let out_path = args[2]
+  let mode = args[3]
+  if mode == "write" {
+    let payload = args[0] + "<SEP>" + join_with_sep(args, 4)
+    match fs_write(world, out_path, payload) {
+      Ok(_) => 0
+      Err(_) => 91
+    }
+  } else if mode == "print" {
+    io_print(world, join_with_sep(args, 4))
+    0
+  } else if mode == "print-err" {
+    io_eprintln(world, "noisy-stderr-雪🌌")
+    io_print(world, join_with_sep(args, 4))
+    0
+  } else if mode == "exit7" {
+    io_print(world, join_with_sep(args, 4))
+    7
+  } else {
+    92
+  }
+}
+
+pub fn main(world : World) -> Int {
+  let args = world_args(world)
+  if args.length() > 1 && args[1] == "--echo" {
+    return run_echo_child(world, args)
+  }
+
+  let base = match env_get(world, "PION_PROC_UTF8_DIR") {
+    Some(d) => d
+    None =>
+    match env_get(world, "TMPDIR") {
+      Some(d) => d
+      None =>
+      match env_get(world, "TEMP") {
+        Some(d) => d
+        None => "/tmp"
+      }
+    }
+  }
+  let ts = clock_now_ms(world)
+  let dir = base + "/pion_proc_u8_\{ts}/雪🌌 目录"
+  if !fs_mkdir_p(world, dir) {
+    return 1
+  }
+  let self_exe = world_argv(world, 0)
+  let is_win = match env_get(world, "OS") {
+    Some(v) => v == "Windows_NT"
+    None => self_exe.ends_with(".exe") || self_exe.ends_with(".EXE")
+  }
+  let utf8_exe = if is_win {
+    dir + "/子程序 雪.exe"
+  } else {
+    dir + "/子程序 雪"
+  }
+  let out_path = dir + "/输出 雪.txt"
+  let missing_exe = dir + "/不存在_雪🌌"
+
+  match fs_read_bytes(world, self_exe) {
+    Ok(bin) =>
+    match fs_write_bytes(world, utf8_exe, bin) {
+      Ok(_) => ()
+      Err(_) => return 2
+    }
+    Err(_) => return 3
+  }
+  if !is_win && !fs_chmod(world, utf8_exe, 493) {
+    return 4
+  }
+
+  let arg_emoji = "雪🌌"
+  let arg_quote = "中文 \"引号\" 空格 雪🌌 \\"
+  let arg_empty = ""
+  let mut long_arg = ""
+  let mut k = 0
+  while k < 200 {
+    long_arg = long_arg + "雪🌌 "
+    k = k + 1
+  }
+  let want = arg_emoji + "<SEP>" + arg_quote + "<SEP>" + arg_empty + "<SEP>" + long_arg
+  let want_write = utf8_exe + "<SEP>" + want
+
+  // 1-4. proc_exec: non-ASCII exe path with space, CJK+emoji, quotes+spaces+bs, empty arg, long arg, UTF-8 file output.
+  let _ = fs_remove(world, out_path)
+  let rc = proc_exec(world, [utf8_exe, "--echo", out_path, "write", arg_emoji, arg_quote, arg_empty, long_arg])
+  if rc != 0 {
+    return 10
+  }
+  match fs_read(world, out_path) {
+    Ok(got) => if got != want_write { return 11 }
+    Err(_) => return 12
+  }
+  let _ = fs_remove(world, out_path)
+
+  // 5. proc_exec_capture and proc_exec_capture_bytes: byte-for-byte parity and silenced stderr.
+  let cap_s = match proc_exec_capture(world, [utf8_exe, "--echo", out_path, "print", arg_emoji, arg_quote, arg_empty, long_arg]) {
+    Ok(s) => {
+      if s != want {
+        return 20
+      }
+      s
+    }
+    Err(_) => return 21
+  }
+  match proc_exec_capture_bytes(world, [utf8_exe, "--echo", out_path, "print-err", arg_emoji, arg_quote, arg_empty, long_arg]) {
+    Ok(raw) => if !bytes_eq_str(raw, cap_s) { return 22 }
+    Err(_) => return 23
+  }
+
+  // 6. Failure boundaries: non-zero exit with UTF-8 stdout, empty argv, missing non-ASCII executable.
+  match proc_exec_capture(world, [utf8_exe, "--echo", out_path, "exit7", arg_emoji]) {
+    Ok(_) => return 30
+    Err(e) => if e != "exit 7: " + arg_emoji { return 31 }
+  }
+  match proc_exec_capture_bytes(world, [utf8_exe, "--echo", out_path, "exit7", arg_emoji]) {
+    Ok(_) => return 32
+    Err(e) => if e != "exit 7" { return 33 }
+  }
+  let empty_argv : Array[String] = []
+  if proc_exec(world, empty_argv) != -1 {
+    return 34
+  }
+  match proc_exec_capture(world, empty_argv) {
+    Ok(_) => return 35
+    Err(e) => if e != "exit -1: " { return 36 }
+  }
+  match proc_exec_capture_bytes(world, empty_argv) {
+    Ok(_) => return 37
+    Err(e) => if e != "exit -1" { return 38 }
+  }
+  if proc_exec(world, [missing_exe]) != 127 {
+    return 39
+  }
+  match proc_exec_capture(world, [missing_exe]) {
+    Ok(_) => return 40
+    Err(e) => if e != "exit 127: " { return 41 }
+  }
+  match proc_exec_capture_bytes(world, [missing_exe]) {
+    Ok(_) => return 42
+    Err(e) => if e != "exit 127" { return 43 }
+  }
+
+  let _ = fs_remove(world, utf8_exe)
+  io_println(world, "proc_utf8_io ok")
+  0
+}

@@ -1,0 +1,333 @@
+///|
+fn out_canon_oracle_overlap(
+  world : World,
+  out_bin_arg : String,
+  active_target : String,
+  protected_inputs : Array[String],
+  inputs_incomplete : Bool,
+) -> Bool {
+  if out_bin_arg.length() == 0 {
+    return false
+  }
+  let dst = if drv_target_is_wasm(active_target) {
+    out_bin_arg
+  } else {
+    drv_linked_exe_path(active_target, out_bin_arg)
+  }
+  let out_arg_canon = match drv_canon_out_path(world, out_bin_arg) {
+    Ok(v) => v
+    Err(_) => return true
+  }
+  let out_dst_canon = match drv_canon_out_path(world, dst) {
+    Ok(v) => v
+    Err(_) => return true
+  }
+  let mut i = 0
+  while i < protected_inputs.length() {
+    let inp = protected_inputs[i]
+    if inp.length() > 0 {
+      match drv_canon_out_path(world, inp) {
+        Ok(inp_canon) =>
+        if drv_canon_path_eq(inp_canon, out_arg_canon) ||
+        drv_canon_path_eq(inp_canon, out_dst_canon) {
+          return true
+        }
+        Err(_) => ()
+      }
+    }
+    i = i + 1
+  }
+  inputs_incomplete && (drv_lstat_kind(dst) != 0 || drv_lstat_kind(out_bin_arg) != 0)
+}
+
+///|
+fn out_canon_oracle_web_rt(
+  world : World,
+  web_rt_dst : String,
+  paths : Array[String],
+) -> Int {
+  if web_rt_dst.length() == 0 {
+    return 0
+  }
+  let dst_canon = match drv_canon_out_path(world, web_rt_dst) {
+    Ok(v) => v
+    Err(_) => return 2
+  }
+  let dst_key = drv_ascii_lower(dst_canon)
+  let mut i = 0
+  while i < paths.length() {
+    let p_canon = match drv_canon_out_path(world, paths[i]) {
+      Ok(v) => v
+      Err(_) => return 2
+    }
+    if drv_ascii_lower(p_canon) == dst_key {
+      return 1
+    }
+    i = i + 1
+  }
+  0
+}
+
+///|
+test "drv_canon_split_leaf and parent_dir handle POSIX and Windows edge paths" {
+  // Windows path shapes (tested unconditionally on every host OS).
+  let win_fallback = [
+    "",
+    "C:\\",
+    "C:/",
+    "C:\\dir\\",
+    "C:foo.pion",
+    "C:\\dir\\LONGFI~1.PIO",
+    "C:\\dir\\foo.",
+    "C:\\dir\\foo ",
+    "C:\\dir\\foo:stream",
+    "\\\\?\\C:\\dir\\foo.pion",
+    "\\\\.\\pipe\\test",
+    "\\\\server\\foo.pion",
+    "C:\\dir\\.",
+    "C:\\dir\\..",
+    "C:\\dir\\é.pion",
+    "C:\\dir\\bad\tname",
+    "CON",
+    "C:\\dir\\prn",
+    "C:\\dir\\AUX",
+    "C:\\dir\\NUL",
+    "C:\\dir\\NUL.txt",
+    "C:\\dir\\con.pion",
+    "C:\\dir\\COM1",
+    "C:\\dir\\com9.a.b",
+    "C:\\dir\\LPT1",
+    "C:\\dir\\Lpt9.txt",
+    "C:\\dir\\CON .txt",
+  ]
+  for p in win_fallback {
+    assert(drv_canon_split_leaf(p, true) == -2, "win fallback expected: " + p)
+  }
+  for p in ["C:\\dir\\COM0.pion", "C:\\dir\\LPT0.pion", "C:\\dir\\CONSOLE.pion", "C:\\dir\\null.pion", "C:\\dir\\com10.pion"] {
+    assert(drv_canon_split_leaf(p, true) >= 0, "win non-reserved expected fast path: " + p)
+  }
+  assert(drv_canon_split_leaf("dir/nul.txt", false) >= 0, "posix allows nul.txt")
+  assert(drv_canon_split_leaf("dir/CON", false) >= 0, "posix allows CON")
+  assert(drv_canon_split_leaf("foo.pion", true) == -1, "win bare")
+  assert(drv_canon_parent_dir("foo.pion", -1, true) == ".", "win bare dir")
+  let ws_root = drv_canon_split_leaf("C:\\foo.pion", true)
+  assert(ws_root == 2 && drv_canon_parent_dir("C:\\foo.pion", ws_root, true) == "C:\\", "win root")
+  let ws_slash = drv_canon_split_leaf("C:/foo.pion", true)
+  assert(ws_slash == 2 && drv_canon_parent_dir("C:/foo.pion", ws_slash, true) == "C:/", "win root /")
+  let ws_dup = drv_canon_split_leaf("C:\\dir\\\\foo.pion", true)
+  assert(ws_dup >= 0 && drv_canon_parent_dir("C:\\dir\\\\foo.pion", ws_dup, true) == "C:\\dir", "win dup sep")
+  let ws_unc = drv_canon_split_leaf("\\\\server\\share\\foo.pion", true)
+  assert(ws_unc >= 0 && drv_canon_parent_dir("\\\\server\\share\\foo.pion", ws_unc, true) == "\\\\server\\share", "win unc")
+  let ws_dot = drv_canon_split_leaf("C:\\dir\\.pionignore", true)
+  assert(ws_dot >= 0 && drv_canon_parent_dir("C:\\dir\\.pionignore", ws_dot, true) == "C:\\dir", "win dotfile")
+
+  // POSIX path shapes.
+  for p in ["", "/", "/dir/", "//foo.pion", "dir/.", "dir/..", "dir/é.pion", "dir/a\nb"] {
+    assert(drv_canon_split_leaf(p, false) == -2, "posix fallback expected: " + p)
+  }
+  let ps_bs = drv_canon_split_leaf("dir/a\\b.pion", false)
+  assert(ps_bs == 3 && drv_canon_parent_dir("dir/a\\b.pion", ps_bs, false) == "dir", "posix backslash in name")
+  let ps_root = drv_canon_split_leaf("/foo.pion", false)
+  assert(ps_root == 0 && drv_canon_parent_dir("/foo.pion", ps_root, false) == "/", "posix root")
+  let ps_dup = drv_canon_split_leaf("/a/b//foo.pion", false)
+  assert(ps_dup == 5 && drv_canon_parent_dir("/a/b//foo.pion", ps_dup, false) == "/a/b", "posix dup sep")
+  let ps_dotdot = drv_canon_split_leaf("a/../b/foo.pion", false)
+  assert(ps_dotdot == 6 && drv_canon_parent_dir("a/../b/foo.pion", ps_dotdot, false) == "a/../b", "posix preserves ..")
+  assert(drv_canon_split_leaf("foo.pion", false) == -1, "posix bare")
+  assert(drv_canon_parent_dir("foo.pion", -1, false) == ".", "posix bare dir")
+  assert(drv_canon_split_leaf("dir/foo~1.pion", false) >= 0, "posix allows ~")
+  assert(drv_canon_split_leaf("dir/foo:1.pion", false) >= 0, "posix allows :")
+}
+
+///|
+test "drv_check_test_norun_out_overlap matches oracle across adversarial cases" (w : World) {
+  let is_win = (unsafe { c_cli_is_windows() }) != 0
+  let base = drv_canon_dir(w, cas_batch_test_dir(w))
+  let dir_a = base + "/dir_a"
+  let dir_b = base + "/dir_b"
+  let deep = dir_b + "/deep"
+  let _ = fs_mkdir_p(w, dir_a)
+  let _ = fs_mkdir_p(w, deep)
+  let f_src = dir_a + "/src.pion"
+  let f_other = dir_a + "/other.pion"
+  let f_same_b = dir_b + "/src.pion"
+  let f_uni = dir_a + "/café.pion"
+  let f_lock_missing = dir_a + "/pion.lock"
+  let f_exe = dir_a + "/tool.exe"
+  let _ = fs_write(w, f_src, "a")
+  let _ = fs_write(w, f_other, "b")
+  let _ = fs_write(w, f_same_b, "c")
+  let _ = fs_write(w, f_uni, "d")
+  let _ = fs_write(w, f_exe, "e")
+
+  let mut inputs : Array[String] = [
+    f_src,
+    f_other,
+    f_same_b,
+    f_uni,
+    f_lock_missing,
+    f_exe,
+    dir_a + "/./other.pion",
+    dir_a + "/../dir_a/src.pion",
+    dir_a + "/../dir_b/src.pion",
+  ]
+  let mut outs : Array[String] = [
+    dir_a + "/new_bin",
+    dir_a + "/src.pion",
+    dir_a + "/SRC.PION",
+    dir_b + "/src.pion",
+    dir_a + "/café.pion",
+    dir_a + "/CAFÉ.PION",
+    f_lock_missing,
+    dir_a + "/tool",
+    dir_a + "/../dir_a/src.pion",
+    dir_a + "/./other.pion",
+    dir_a + "/existing_unlisted",
+    "nonexistent_rel_probe_918273.pion",
+  ]
+  let _ = fs_write(w, dir_a + "/existing_unlisted", "x")
+  if !is_win {
+    let sym_to_src = dir_a + "/alias_other_name.bin"
+    let sym_to_new = dir_a + "/src_sym.pion"
+    let sym_dir = dir_a + "/sub"
+    let _ = fs_symlink(w, f_src, sym_to_src)
+    let _ = fs_symlink(w, dir_a + "/absent_target.bin", sym_to_new)
+    let _ = fs_symlink(w, deep, sym_dir)
+    // Backslash inside a POSIX filename must not confuse parent/leaf splitting.
+    let f_bs = dir_a + "/a\\src.pion"
+    let _ = fs_write(w, f_bs, "bs")
+    inputs.push(sym_to_src)
+    inputs.push(sym_to_new)
+    inputs.push(sym_dir + "/../src.pion")
+    inputs.push(f_bs)
+    outs.push(sym_to_src)
+    outs.push(dir_a + "/absent_target.bin")
+    outs.push(sym_dir + "/../src.pion")
+    outs.push(dir_a + "/sub/../../dir_b/src.pion")
+    outs.push(f_bs)
+    outs.push(dir_a + "/src.pion")
+  }
+  let targets = ["amd64_sysv", "amd64_win", "wasm32"]
+  for tgt in targets {
+    for inc in [false, true] {
+      for out in outs {
+        let got_err = match drv_check_test_norun_out_overlap(w, out, tgt, inputs, inc) {
+          Ok(_) => false
+          Err(_) => true
+        }
+        let want_err = out_canon_oracle_overlap(w, out, tgt, inputs, inc)
+        assert(got_err == want_err, "overlap mismatch target=" + tgt + " out=" + out)
+      }
+      // Single-input parity checks so every individual alias shape is verified directly.
+      for inp in inputs {
+        for out in outs {
+          let got_err = match drv_check_test_norun_out_overlap(w, out, tgt, [inp], inc) {
+            Ok(_) => false
+            Err(_) => true
+          }
+          let want_err = out_canon_oracle_overlap(w, out, tgt, [inp], inc)
+          assert(got_err == want_err, "pair mismatch target=" + tgt + " inp=" + inp + " out=" + out)
+        }
+      }
+    }
+  }
+  // Explicit sanity checks on key adversarial invariants.
+  assert(drv_check_test_norun_out_overlap(w, dir_a + "/new_bin", "wasm32", inputs, false) is Ok(_), "non-colliding")
+  assert(drv_check_test_norun_out_overlap(w, f_src, "wasm32", inputs, false) is Err(_), "direct overlap")
+  assert(drv_check_test_norun_out_overlap(w, f_lock_missing, "wasm32", inputs, false) is Err(_), "missing input overlap")
+  assert(drv_check_test_norun_out_overlap(w, dir_a + "/existing_unlisted", "wasm32", inputs, true) is Err(_), "inputs_incomplete existing")
+  assert(drv_check_test_norun_out_overlap(w, dir_a + "/brand_new_out", "wasm32", inputs, true) is Ok(_), "inputs_incomplete new")
+  assert(drv_check_test_norun_out_overlap(w, dir_a + "/tool", "amd64_win", [f_exe], false) is Err(_), "win .exe dst overlap")
+  if !is_win {
+    // Symlink with different basename pointing to input file must collide.
+    assert(drv_check_test_norun_out_overlap(w, dir_a + "/alias_other_name.bin", "wasm32", [f_src], false) is Err(_), "out symlink -> input")
+    assert(drv_check_test_norun_out_overlap(w, f_src, "wasm32", [dir_a + "/alias_other_name.bin"], false) is Err(_), "input symlink -> out")
+    // Directory symlink + `..` traversal resolves to dir_b/src.pion, not dir_a/src.pion.
+    assert(drv_check_test_norun_out_overlap(w, dir_a + "/sub/../src.pion", "wasm32", [f_same_b], false) is Err(_), "dir symlink .. overlap")
+    assert(drv_check_test_norun_out_overlap(w, dir_a + "/sub/../src.pion", "wasm32", [f_src], false) is Ok(_), "dir symlink .. non-overlap")
+  }
+  drv_rm_rf(w, base)
+}
+
+///|
+test "drv_check_web_rt_loaded_paths matches oracle across adversarial cases" (w : World) {
+  let is_win = (unsafe { c_cli_is_windows() }) != 0
+  let base = drv_canon_dir(w, cas_batch_test_dir(w))
+  let dir_a = base + "/wa"
+  let dir_b = base + "/wb"
+  let _ = fs_mkdir_p(w, dir_a)
+  let _ = fs_mkdir_p(w, dir_b)
+  let f_mjs = dir_a + "/rt.mjs"
+  let f_other = dir_a + "/app.pion"
+  let f_b_mjs = dir_b + "/rt.mjs"
+  let f_uni = dir_a + "/模块.mjs"
+  let _ = fs_write(w, f_mjs, "1")
+  let _ = fs_write(w, f_other, "2")
+  let _ = fs_write(w, f_b_mjs, "3")
+  let _ = fs_write(w, f_uni, "4")
+  let mut paths : Array[String] = [f_other, f_b_mjs, f_uni]
+  if !is_win {
+    let sym = dir_a + "/link_rt.pion"
+    let _ = fs_symlink(w, f_mjs, sym)
+    paths.push(sym)
+  }
+  let mut dsts : Array[String] = [
+    dir_a + "/new.mjs",
+    f_mjs,
+    dir_a + "/RT.MJS",
+    f_b_mjs,
+    f_uni,
+  ]
+  for dst in dsts {
+    let got = match drv_check_web_rt_loaded_paths(w, dst, paths) {
+      Ok(_) => 0
+      Err(e) => if drv_find_substr(e, "collides", 0) >= 0 { 1 } else { 2 }
+    }
+    let want = out_canon_oracle_web_rt(w, dst, paths)
+    assert(got == want, "web_rt mismatch dst=" + dst)
+    for p in paths {
+      let gp = match drv_check_web_rt_loaded_paths(w, dst, [p]) {
+        Ok(_) => 0
+        Err(e) => if drv_find_substr(e, "collides", 0) >= 0 { 1 } else { 2 }
+      }
+      let wp = out_canon_oracle_web_rt(w, dst, [p])
+      assert(gp == wp, "web_rt pair mismatch dst=" + dst + " p=" + p)
+    }
+  }
+  // Empty path error must still propagate identically.
+  let got_empty = match drv_check_web_rt_loaded_paths(w, dir_a + "/new.mjs", [f_other, ""]) {
+    Ok(_) => 0
+    Err(e) => if drv_find_substr(e, "collides", 0) >= 0 { 1 } else { 2 }
+  }
+  assert(got_empty == 2, "empty loaded path error lost")
+  // Explicit checks that basename matches always fall back (`true`) regardless of parent dir.
+  let dst_a = f_mjs
+  let sep_a = drv_canon_split_leaf(dst_a, is_win)
+  let dst_b = dir_a + "/tool.exe"
+  let sep_b = drv_canon_split_leaf(dst_b, is_win)
+  let cache : Map[String, String] = Map([])
+  assert(drv_canon_may_collide(w, f_b_mjs, is_win, true, dst_a, sep_a, false, "", -2, cache, false), "same base different dir must fall back")
+  assert(drv_canon_may_collide(w, dir_b + "/RT.MJS", is_win, true, dst_a, sep_a, false, "", -2, cache, false), "case-variant base different dir must fall back")
+  assert(drv_canon_may_collide(w, dir_b + "/tool.exe", is_win, true, dst_a, sep_a, true, dst_b, sep_b, cache, false), "dst_b base match must fall back")
+  assert(!drv_canon_may_collide(w, f_other, is_win, true, dst_a, sep_a, true, dst_b, sep_b, cache, false), "non-matching regular file must fast-skip")
+  if !is_win {
+    // Symlink loop (ELOOP) must still fail with cannot-resolve error on the exact input path.
+    let cyc_a = dir_a + "/cyc_a"
+    let cyc_b = dir_a + "/cyc_b"
+    let _ = fs_symlink(w, cyc_b, cyc_a)
+    let _ = fs_symlink(w, cyc_a, cyc_b)
+    let cyc_child = cyc_a + "/other.pion"
+    assert(drv_canon_may_collide(w, cyc_child, is_win, true, dst_a, sep_a, false, "", -2, cache, true), "strict_err ELOOP parent must fall back")
+    let cyc_err = match drv_check_web_rt_loaded_paths(w, dir_a + "/new.mjs", [cyc_child]) {
+      Err(e) => e
+      Ok(_) => panic("expected ELOOP error for cyc_child")
+    }
+    assert(drv_find_substr(cyc_err, cyc_child, 0) >= 0, "strict_err must report exact input path: " + cyc_err)
+    let got_cyc = match drv_check_web_rt_loaded_paths(w, dir_a + "/new.mjs", [cyc_a]) {
+      Ok(_) => 0
+      Err(e) => if drv_find_substr(e, "collides", 0) >= 0 { 1 } else { 2 }
+    }
+    assert(got_cyc == 2, "ELOOP loaded path error lost")
+  }
+  drv_rm_rf(w, base)
+}

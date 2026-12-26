@@ -1,0 +1,2545 @@
+///|
+pub fn parse_package(
+  pkg_name : String,
+  paths : Array[String],
+  sources : Array[String],
+) -> Package {
+  let (pkg, _) = parse_package_with_diagnostics(pkg_name, paths, sources)
+  pkg
+}
+
+///|
+/// Parses all files of a package once, returning both the parsed `Package`
+/// and any parse diagnostics in input order.
+pub fn parse_package_with_diagnostics(
+  pkg_name : String,
+  paths : Array[String],
+  sources : Array[String],
+) -> (Package, Array[Diagnostic]) {
+  let files : Array[SourceFile] = []
+  let diags : Array[Diagnostic] = []
+  let mut i = 0
+  while i < paths.length() && i < sources.length() {
+    let pr = parse_source(paths[i], sources[i])
+    files.push(pr.file)
+    let mut di = 0
+    while di < pr.diagnostics.length() {
+      diags.push(pr.diagnostics[di])
+      di = di + 1
+    }
+    i = i + 1
+  }
+  (Package::{ name: pkg_name, files: files }, diags)
+}
+
+///|
+pub fn query_defs_json(pkg : Package) -> String {
+  let sb = StringBuilder()
+  sb.write_string("{\"defs\":[")
+  let _ = query_defs_write(pkg, sb, 0)
+  sb.write_string("]}")
+  sb.to_string()
+}
+
+///|
+/// Writes `pkg`'s definition objects (comma-separated, after `count` earlier
+/// items) and returns the new item count.
+fn query_defs_write(checked_pkg : Package, sb : StringBuilder, count0 : Int) -> Int {
+  let pkg = source_view_pkg(checked_pkg)
+  let mut count = count0
+  let mut fi = 0
+  while fi < pkg.files.length() {
+    let f = pkg.files[fi]
+    let mut ui = 0
+    while ui < f.uses.length() {
+      let u = f.uses[ui]
+      if count > 0 {
+        sb.write_string(",")
+      }
+      count = count + 1
+      sb.write_string("{\"pkg\":")
+      sb.write_string(json_quote(pkg.name))
+      sb.write_string(",\"name\":")
+      sb.write_string(json_quote(u.export_name))
+      sb.write_string(",\"kind\":\"use\",\"pub\":true,\"file\":")
+      sb.write_string(json_quote(u.span.file))
+      sb.write_string(",\"line\":")
+      sb.write_string(u.span.line.to_string())
+      sb.write_string(",\"sig\":")
+      sb.write_string(json_quote("pub " + format_use_sig(u)))
+      sb.write_string("}")
+      ui = ui + 1
+    }
+    let mut di = 0
+    while di < f.decls.length() {
+      if count > 0 {
+        sb.write_string(",")
+      }
+      count = count + 1
+      match f.decls[di] {
+        DStruct(sd) => {
+          sb.write_string("{\"pkg\":")
+          sb.write_string(json_quote(pkg.name))
+          sb.write_string(",\"name\":")
+          sb.write_string(json_quote(sd.name))
+          sb.write_string(",\"kind\":\"struct\",\"pub\":")
+          sb.write_string(if sd.is_pub { "true" } else { "false" })
+          sb.write_string(",\"file\":")
+          sb.write_string(json_quote(sd.span.file))
+          sb.write_string(",\"line\":")
+          sb.write_string(sd.span.line.to_string())
+          sb.write_string(",\"sig\":")
+          sb.write_string(json_quote(format_struct_sig(sd)))
+          sb.write_string("}")
+        }
+        DEnum(ed) => {
+          sb.write_string("{\"pkg\":")
+          sb.write_string(json_quote(pkg.name))
+          sb.write_string(",\"name\":")
+          sb.write_string(json_quote(ed.name))
+          sb.write_string(",\"kind\":\"enum\",\"pub\":")
+          sb.write_string(if ed.is_pub { "true" } else { "false" })
+          sb.write_string(",\"file\":")
+          sb.write_string(json_quote(ed.span.file))
+          sb.write_string(",\"line\":")
+          sb.write_string(ed.span.line.to_string())
+          sb.write_string(",\"sig\":")
+          sb.write_string(json_quote(format_enum_sig(ed)))
+          sb.write_string("}")
+        }
+        DFn(fd) => {
+          let full_name = if fd.receiver_type != "" {
+            fd.receiver_type + "::" + fd.name
+          } else {
+            fd.name
+          }
+          sb.write_string("{\"pkg\":")
+          sb.write_string(json_quote(pkg.name))
+          sb.write_string(",\"name\":")
+          sb.write_string(json_quote(full_name))
+          sb.write_string(",\"kind\":\"fn\",\"pub\":")
+          sb.write_string(if fd.is_pub { "true" } else { "false" })
+          sb.write_string(",\"file\":")
+          sb.write_string(json_quote(fd.span.file))
+          sb.write_string(",\"line\":")
+          sb.write_string(fd.span.line.to_string())
+          sb.write_string(",\"sig\":")
+          sb.write_string(json_quote(format_fn_sig(fd)))
+          sb.write_string("}")
+        }
+        DExternFn(ed) => {
+          sb.write_string("{\"pkg\":")
+          sb.write_string(json_quote(pkg.name))
+          sb.write_string(",\"name\":")
+          sb.write_string(json_quote(ed.name))
+          sb.write_string(",\"kind\":\"extern_fn\",\"pub\":")
+          sb.write_string(if ed.is_pub { "true" } else { "false" })
+          sb.write_string(",\"file\":")
+          sb.write_string(json_quote(ed.span.file))
+          sb.write_string(",\"line\":")
+          sb.write_string(ed.span.line.to_string())
+          sb.write_string(",\"sig\":")
+          sb.write_string(json_quote(format_extern_fn_sig(ed)))
+          sb.write_string("}")
+        }
+        DTrait(td) => {
+          sb.write_string("{\"pkg\":")
+          sb.write_string(json_quote(pkg.name))
+          sb.write_string(",\"name\":")
+          sb.write_string(json_quote(td.name))
+          sb.write_string(",\"kind\":\"trait\",\"pub\":")
+          sb.write_string(if td.is_pub { "true" } else { "false" })
+          sb.write_string(",\"file\":")
+          sb.write_string(json_quote(td.span.file))
+          sb.write_string(",\"line\":")
+          sb.write_string(td.span.line.to_string())
+          sb.write_string(",\"sig\":")
+          sb.write_string(json_quote(format_trait_sig(td)))
+          sb.write_string("}")
+        }
+        DImpl(id) => {
+          sb.write_string("{\"pkg\":")
+          sb.write_string(json_quote(pkg.name))
+          sb.write_string(",\"name\":")
+          sb.write_string(json_quote(id.trait_name + "::" + id.target_type))
+          sb.write_string(",\"kind\":\"impl\",\"pub\":true,\"file\":")
+          sb.write_string(json_quote(id.span.file))
+          sb.write_string(",\"line\":")
+          sb.write_string(id.span.line.to_string())
+          sb.write_string(",\"sig\":")
+          sb.write_string(json_quote(format_impl_sig(id)))
+          sb.write_string("}")
+        }
+        DConst(cd) => {
+          sb.write_string("{\"pkg\":")
+          sb.write_string(json_quote(pkg.name))
+          sb.write_string(",\"name\":")
+          sb.write_string(json_quote(cd.name))
+          sb.write_string(",\"kind\":\"const\",\"pub\":")
+          sb.write_string(if cd.is_pub { "true" } else { "false" })
+          sb.write_string(",\"file\":")
+          sb.write_string(json_quote(cd.span.file))
+          sb.write_string(",\"line\":")
+          sb.write_string(cd.span.line.to_string())
+          sb.write_string(",\"sig\":")
+          sb.write_string(json_quote(format_const_sig(cd)))
+          sb.write_string("}")
+        }
+        DTest(td) => {
+          let dk = if td.is_bench { "bench" } else { "test" }
+          sb.write_string("{\"pkg\":")
+          sb.write_string(json_quote(pkg.name))
+          sb.write_string(",\"name\":")
+          sb.write_string(json_quote(td.name))
+          sb.write_string(",\"kind\":\"")
+          sb.write_string(dk)
+          sb.write_string("\",\"pub\":false,\"file\":")
+          sb.write_string(json_quote(td.span.file))
+          sb.write_string(",\"line\":")
+          sb.write_string(td.span.line.to_string())
+          sb.write_string(",\"sig\":")
+          let wn = test_decl_world_name(td)
+          sb.write_string(json_quote(dk + " \"" + td.name + "\"" + (if wn != "" { " (" + wn + " : World)" } else { "" })))
+          if wn != "" { sb.write_string(",\"world\":true") }
+          sb.write_string("}")
+        }
+      }
+      di = di + 1
+    }
+    fi = fi + 1
+  }
+  count
+}
+
+///|
+pub fn query_sig_json(pkg : Package) -> String {
+  package_sig_to_json(extract_package_sig(pkg))
+}
+
+///|
+fn push_unique(arr : Array[String], item : String) -> Unit {
+  if !str_arr_contains(arr, item) {
+    arr.push(item)
+  }
+}
+
+///|
+fn collect_stmt_calls(stmts : Array[Stmt], out : Array[String]) -> Unit {
+  let mut i = 0
+  while i < stmts.length() {
+    match stmts[i] {
+      SSkipped(_) => panic(BODY_LEFT_OUT)
+      SLet(_, _, _, init, _) => collect_expr_calls(init, out)
+      SLetTuple(_, _, init, _) => collect_expr_calls(init, out)
+      SAssign(lhs, rhs, _) | SCompoundAssign(_, lhs, rhs, _) => {
+        collect_expr_calls(lhs, out)
+        collect_expr_calls(rhs, out)
+      }
+      SGuard(cond, else_body, _) => {
+        collect_expr_calls(cond, out)
+        collect_stmt_calls(else_body, out)
+      }
+      SWhile(cond, body, _) => {
+        collect_expr_calls(cond, out)
+        collect_stmt_calls(body, out)
+      }
+      SBenchLoop(body, _) => collect_stmt_calls(body, out)
+      SFor(init_s, cond, step_s, body, _) => {
+        collect_stmt_calls([init_s], out)
+        collect_expr_calls(cond, out)
+        collect_stmt_calls([step_s], out)
+        collect_stmt_calls(body, out)
+      }
+      SForRange(_, start_e, end_e, _, body, _) => {
+        collect_expr_calls(start_e, out)
+        collect_expr_calls(end_e, out)
+        collect_stmt_calls(body, out)
+      }
+      SForIn(_, _, iter_e, body, _) => {
+        collect_expr_calls(iter_e, out)
+        collect_stmt_calls(body, out)
+      }
+      SReturn(opt, _) =>
+        match opt {
+          Some(e) => collect_expr_calls(e, out)
+          None => ()
+        }
+      SBreak(_) | SContinue(_) => ()
+      SDebugAssert(c, m, _) => {
+        push_unique(out, "debug_assert")
+        collect_expr_calls(c, out)
+        collect_expr_calls(m, out)
+      }
+      SExpr(e, _) => collect_expr_calls(e, out)
+    }
+    i = i + 1
+  }
+}
+
+///|
+fn collect_expr_calls(e : Expr, out : Array[String]) -> Unit {
+  match e {
+    EInt(_, _) | EInt64(_, _) | EUInt(_, _) | EUInt64(_, _) | EDouble(_, _) | EFloat(_, _) | EBool(_, _) => ()
+    EByte(_, _) | EChar(_, _) | EString(_, _) | EUnit(_) => ()
+    EIdent(_, _) | EPath(_, _, _) => ()
+    EUnary(_, inner, _) | EMove(inner, _) | EAs(inner, _, _) | ETry(inner, _) | ENamedArg(_, _, inner, _) | EMutArg(inner, _) =>
+      collect_expr_calls(inner, out)
+    EInterp(parts, _) | EDotVariant(_, parts, _) => {
+      let mut i = 0
+      while i < parts.length() {
+        collect_expr_calls(parts[i], out)
+        i = i + 1
+      }
+    }
+    EBinary(_, l, r, _) => {
+      collect_expr_calls(l, out)
+      collect_expr_calls(r, out)
+    }
+    ECall(callee, args, _) => {
+      match callee {
+        EIdent(name, _) => push_unique(out, name)
+        EPath(qual, mem, _) => push_unique(out, qual + "::" + mem)
+        _ => collect_expr_calls(callee, out)
+      }
+      let mut i = 0
+      while i < args.length() {
+        collect_expr_calls(args[i], out)
+        i = i + 1
+      }
+    }
+    EField(obj, _, _) => collect_expr_calls(obj, out)
+    EMethodCall(obj, method_name, args, _) => {
+      push_unique(out, "." + method_name)
+      collect_expr_calls(obj, out)
+      let mut i = 0
+      while i < args.length() {
+        collect_expr_calls(args[i], out)
+        i = i + 1
+      }
+    }
+    EIndex(obj, idx, _) => {
+      collect_expr_calls(obj, out)
+      collect_expr_calls(idx, out)
+    }
+    EArrayLit(elems, _) | ETuple(elems, _) => {
+      let mut i = 0
+      while i < elems.length() {
+        collect_expr_calls(elems[i], out)
+        i = i + 1
+      }
+    }
+    EStructLit(_, spread_opt, fields, _) => {
+      match spread_opt {
+        Some(base) => collect_expr_calls(base, out)
+        None => ()
+      }
+      let mut i = 0
+      while i < fields.length() {
+        collect_expr_calls(fields[i].value, out)
+        i = i + 1
+      }
+    }
+    EBlock(stmts, _) => collect_stmt_calls(stmts, out)
+    EIf(cond, then_s, else_opt, _) => {
+      collect_expr_calls(cond, out)
+      collect_stmt_calls(then_s, out)
+      match else_opt {
+        Some(el) => collect_expr_calls(el, out)
+        None => ()
+      }
+    }
+    EMatch(scrut, arms, _) => {
+      collect_expr_calls(scrut, out)
+      let mut i = 0
+      while i < arms.length() {
+        match arms[i].guard_expr {
+          Some(ge) => collect_expr_calls(ge, out)
+          None => ()
+        }
+        collect_expr_calls(arms[i].body, out)
+        i = i + 1
+      }
+    }
+    EIs(scrut, _, _) => collect_expr_calls(scrut, out)
+    EClosure(_, _, body, _) => collect_stmt_calls(body, out)
+    EScope(w, f, _) => {
+      push_unique(out, "scope")
+      collect_expr_calls(w, out)
+      collect_expr_calls(f, out)
+    }
+    ESpawn(s, f, _) => {
+      push_unique(out, "spawn")
+      collect_expr_calls(s, out)
+      collect_expr_calls(f, out)
+    }
+  }
+}
+
+///|
+pub fn query_callers_json(pkg : Package) -> String {
+  let sb = StringBuilder()
+  sb.write_string("{\"callers\":[")
+  let _ = query_callers_write(pkg, false, sb, 0)
+  sb.write_string("]}")
+  sb.to_string()
+}
+
+///|
+/// Writes `pkg`'s caller objects (with a leading `"pkg"` key when `with_pkg`)
+/// and returns the new item count.
+fn query_callers_write(
+  pkg : Package,
+  with_pkg : Bool,
+  sb : StringBuilder,
+  count0 : Int,
+) -> Int {
+  let mut count = count0
+  let mut fi = 0
+  while fi < pkg.files.length() {
+    let f = pkg.files[fi]
+    let mut di = 0
+    while di < f.decls.length() {
+      match f.decls[di] {
+        DFn(fd) => {
+          if count > 0 {
+            sb.write_string(",")
+          }
+          count = count + 1
+          let full_name = if fd.receiver_type != "" {
+            fd.receiver_type + "::" + fd.name
+          } else {
+            fd.name
+          }
+          let calls : Array[String] = []
+          collect_stmt_calls(fd.body, calls)
+          if with_pkg {
+            sb.write_string("{\"pkg\":")
+            sb.write_string(json_quote(pkg.name))
+            sb.write_string(",\"fn\":")
+          } else {
+            sb.write_string("{\"fn\":")
+          }
+          sb.write_string(json_quote(full_name))
+          sb.write_string(",\"calls\":[")
+          let mut ci = 0
+          while ci < calls.length() {
+            if ci > 0 {
+              sb.write_string(",")
+            }
+            sb.write_string(json_quote(calls[ci]))
+            ci = ci + 1
+          }
+          sb.write_string("]}")
+        }
+        _ => ()
+      }
+      di = di + 1
+    }
+    fi = fi + 1
+  }
+  count
+}
+
+///|
+/// `pionc query defs|sig|callers` over every package of a workspace
+/// (dependencies first): one `defs`/`callers` table whose items carry their
+/// `pkg`, or one exported-signature table per package for `sig`.
+pub fn query_workspace_json(
+  kind : String,
+  pkgs : Array[Package],
+) -> Result[String, String] {
+  let sb = StringBuilder()
+  if kind == "defs" {
+    sb.write_string("{\"defs\":[")
+    let mut count = 0
+    let mut i = 0
+    while i < pkgs.length() {
+      count = query_defs_write(pkgs[i], sb, count)
+      i = i + 1
+    }
+    sb.write_string("]}")
+  } else if kind == "callers" {
+    sb.write_string("{\"callers\":[")
+    let mut count = 0
+    let mut i = 0
+    while i < pkgs.length() {
+      count = query_callers_write(pkgs[i], true, sb, count)
+      i = i + 1
+    }
+    sb.write_string("]}")
+  } else if kind == "sig" {
+    sb.write_string("{\"packages\":[")
+    let mut i = 0
+    while i < pkgs.length() {
+      if i > 0 {
+        sb.write_string(",")
+      }
+      sb.write_string("{\"name\":")
+      sb.write_string(json_quote(pkgs[i].name))
+      sb.write_string(",\"sig\":")
+      sb.write_string(query_sig_json(pkgs[i]))
+      sb.write_string("}")
+      i = i + 1
+    }
+    sb.write_string("]}")
+  } else {
+    return Err(
+      "unknown workspace query kind `" + kind + "` (expected defs|sig|callers|deps)",
+    )
+  }
+  Ok(sb.to_string())
+}
+
+///|
+pub fn query_deps_json(pkg : Package) -> String {
+  let sig_text = emit_pionsig(pkg)
+  let hash = sig_hash_hex(sig_text)
+  let deps : Array[String] = []
+  let local_types : Map[String, Bool] = Map([])
+  let mut fi = 0
+  while fi < pkg.files.length() {
+    let f = pkg.files[fi]
+    let mut di = 0
+    while di < f.decls.length() {
+      match f.decls[di] {
+        DStruct(sd) => local_types.set(sd.name, true)
+        DEnum(ed) => local_types.set(ed.name, true)
+        _ => ()
+      }
+      di = di + 1
+    }
+    fi = fi + 1
+  }
+  // Collect builtin/runtime capability dependencies used by this package
+  fi = 0
+  while fi < pkg.files.length() {
+    let f = pkg.files[fi]
+    let mut di = 0
+    while di < f.decls.length() {
+      match f.decls[di] {
+        DFn(fd) => {
+          let calls : Array[String] = []
+          collect_stmt_calls(fd.body, calls)
+          let mut ci = 0
+          while ci < calls.length() {
+            let c = calls[ci]
+            if c == "scope" || c == "spawn" || starts_with_str(c, "Channel::") || starts_with_str(c, "Mutex::") || starts_with_str(c, "AtomicInt::") {
+              push_unique(deps, "pion/runtime/concurrency")
+            } else if is_world_builtin(c) || is_world_rt_prim(c) {
+              push_unique(deps, "pion/runtime/world")
+            }
+            ci = ci + 1
+          }
+        }
+        DExternFn(ed) =>
+          if ed.has_body {
+            let calls : Array[String] = []
+            collect_stmt_calls(ed.body, calls)
+            let mut ci = 0
+            while ci < calls.length() {
+              let c = calls[ci]
+              if c == "scope" || c == "spawn" || starts_with_str(c, "Channel::") || starts_with_str(c, "Mutex::") || starts_with_str(c, "AtomicInt::") {
+                push_unique(deps, "pion/runtime/concurrency")
+              } else if is_world_builtin(c) || is_world_rt_prim(c) {
+                push_unique(deps, "pion/runtime/world")
+              }
+              ci = ci + 1
+            }
+          }
+        _ => ()
+      }
+      di = di + 1
+    }
+    fi = fi + 1
+  }
+  let sb = StringBuilder()
+  sb.write_string("{\"packages\":[{\"name\":")
+  sb.write_string(json_quote(pkg.name))
+  sb.write_string(",\"deps\":[")
+  let mut i = 0
+  while i < deps.length() {
+    if i > 0 {
+      sb.write_string(",")
+    }
+    sb.write_string(json_quote(deps[i]))
+    i = i + 1
+  }
+  sb.write_string("],\"sig_hash\":")
+  sb.write_string(json_quote(hash))
+  sb.write_string("}]}")
+  sb.to_string()
+}
+
+///|
+pub fn cli_check_json(
+  pkg_name : String,
+  paths : Array[String],
+  sources : Array[String],
+) -> (Bool, String) {
+  let cr = check_source_files(pkg_name, paths, sources)
+  let ok = cr.diagnostics.length() == 0
+  (ok, check_result_to_json(cr.diagnostics))
+}
+
+///|
+pub fn cli_query_json(
+  kind : String,
+  pkg_name : String,
+  paths : Array[String],
+  sources : Array[String],
+) -> Result[String, String] {
+  let pkg = parse_package(pkg_name, paths, sources)
+  if kind == "defs" {
+    Ok(query_defs_json(pkg))
+  } else if kind == "sig" {
+    Ok(query_sig_json(pkg))
+  } else if kind == "callers" {
+    Ok(query_callers_json(pkg))
+  } else if kind == "deps" {
+    Ok(query_deps_json(pkg))
+  } else if kind == "analyze" {
+    let cr = check_source_files_with_imports_ex(
+      pkg_name,
+      paths,
+      sources,
+      [],
+      false,
+      true,
+    )
+    Ok(query_analyze_packages_json([cr], cr.diagnostics))
+  } else {
+    Err("unknown query kind `" + kind + "` (expected defs|sig|callers|deps|analyze)")
+  }
+}
+
+///|
+pub fn cli_emit_sig(
+  pkg_name : String,
+  paths : Array[String],
+  sources : Array[String],
+) -> String {
+  let pkg = parse_package(pkg_name, paths, sources)
+  emit_pionsig(pkg)
+}
+
+///|
+pub struct DocItem {
+  kind : String
+  name : String
+  sig : String
+  file : String
+  line : Int
+  doc : String
+  target_sig : String
+}
+
+///|
+fn doc_ascii_lower(s : String) -> String {
+  let sb = StringBuilder()
+  let mut seg = 0
+  let mut i = 0
+  while i < s.length() {
+    let c = s.code_unit_at(i)
+    if c >= 65 && c <= 90 {
+      if i > seg {
+        sb.write_string(s.slice(seg, i))
+      }
+      sb.write_char((c + 32).unsafe_to_char())
+      seg = i + 1
+    }
+    i = i + 1
+  }
+  if seg == 0 {
+    return s
+  }
+  if seg < s.length() {
+    sb.write_string(s.slice(seg, s.length()))
+  }
+  sb.to_string()
+}
+
+///|
+fn doc_extract_first_comment(lines : Array[String], decl_line : Int) -> String {
+  if decl_line < 2 || lines.length() == 0 {
+    return ""
+  }
+  let mut idx = decl_line - 2
+  while idx >= 0 {
+    let t = lines[idx].trim()
+    if t.starts_with("#") {
+      idx = idx - 1
+    } else {
+      break
+    }
+  }
+  if idx >= 1 && lines[idx].trim() == "" && lines[idx - 1].trim().starts_with("///") {
+    idx = idx - 1
+  }
+  let mut first = ""
+  while idx >= 0 {
+    let t = lines[idx].trim()
+    if !t.starts_with("///") {
+      break
+    }
+    if t == "///|" {
+      break
+    }
+    let body = t.slice(3, t.length()).trim()
+    if body != "" {
+      first = body
+    }
+    idx = idx - 1
+  }
+  first
+}
+
+///|
+fn doc_item_for_file(
+  file_lines : Map[String, Array[String]],
+  file_sources : Map[String, String],
+  file : String,
+  line : Int,
+) -> String {
+  if file_sources.length() == 0 {
+    return ""
+  }
+  match file_lines.get(file) {
+    Some(ls) => doc_extract_first_comment(ls, line)
+    None =>
+      match file_sources.get(file) {
+        Some(src) => {
+          let ls = src.split("\n")
+          file_lines.set(file, ls)
+          doc_extract_first_comment(ls, line)
+        }
+        None => ""
+      }
+  }
+}
+
+///|
+fn doc_package_items_resolved(
+  checked_pkg : Package,
+  file_lines : Map[String, Array[String]],
+  file_sources : Map[String, String],
+  dep_alias_to_idx : Map[String, Int],
+  resolved_maps : Array[Map[String, DocItem]],
+) -> Array[DocItem] {
+  let pkg = source_view_pkg(checked_pkg)
+  let out : Array[DocItem] = []
+  let mut fi = 0
+  while fi < pkg.files.length() {
+    let f = pkg.files[fi]
+    let mut ui = 0
+    while ui < f.uses.length() {
+      let u = f.uses[ui]
+      let own_doc = doc_item_for_file(file_lines, file_sources, u.span.file, u.span.line)
+      let mut tsig = ""
+      let mut fdoc = own_doc
+      let imp_path = use_import_path(f, u.alias_name)
+      match dep_alias_to_idx.get(imp_path) {
+        Some(didx) =>
+          if didx >= 0 && didx < resolved_maps.length() {
+            match resolved_maps[didx].get(u.sym) {
+              Some(tgt) => {
+                tsig = if tgt.target_sig != "" { tgt.target_sig } else { tgt.sig }
+                if fdoc == "" {
+                  fdoc = tgt.doc
+                }
+              }
+              None => ()
+            }
+          }
+        None => ()
+      }
+      out.push(DocItem::{
+        kind: "use",
+        name: u.export_name,
+        sig: "pub " + format_use_sig(u),
+        file: u.span.file,
+        line: u.span.line,
+        doc: fdoc,
+        target_sig: tsig,
+      })
+      ui = ui + 1
+    }
+    let mut di = 0
+    while di < f.decls.length() {
+      match f.decls[di] {
+        DStruct(sd) =>
+          if sd.is_pub {
+            out.push(DocItem::{
+              kind: "struct",
+              name: sd.name,
+              sig: format_struct_sig(sd),
+              file: sd.span.file,
+              line: sd.span.line,
+              doc: doc_item_for_file(file_lines, file_sources, sd.span.file, sd.span.line),
+              target_sig: "",
+            })
+          }
+        DEnum(ed) =>
+          if ed.is_pub {
+            out.push(DocItem::{
+              kind: "enum",
+              name: ed.name,
+              sig: format_enum_sig(ed),
+              file: ed.span.file,
+              line: ed.span.line,
+              doc: doc_item_for_file(file_lines, file_sources, ed.span.file, ed.span.line),
+              target_sig: "",
+            })
+          }
+        DTrait(td) =>
+          if td.is_pub {
+            out.push(DocItem::{
+              kind: "trait",
+              name: td.name,
+              sig: format_trait_sig(td),
+              file: td.span.file,
+              line: td.span.line,
+              doc: doc_item_for_file(file_lines, file_sources, td.span.file, td.span.line),
+              target_sig: "",
+            })
+          }
+        DImpl(id) =>
+          out.push(DocItem::{
+            kind: "impl",
+            name: id.trait_name + " for " + id.target_type,
+            sig: format_impl_sig(id),
+            file: id.span.file,
+            line: id.span.line,
+            doc: doc_item_for_file(file_lines, file_sources, id.span.file, id.span.line),
+            target_sig: "",
+          })
+        DExternFn(ed) =>
+          if ed.is_pub {
+            out.push(DocItem::{
+              kind: "extern_fn",
+              name: ed.name,
+              sig: format_extern_fn_sig(ed),
+              file: ed.span.file,
+              line: ed.span.line,
+              doc: doc_item_for_file(file_lines, file_sources, ed.span.file, ed.span.line),
+              target_sig: "",
+            })
+          }
+        DFn(fd) =>
+          if fd.is_pub {
+            let full_name = if fd.receiver_type != "" {
+              fd.receiver_type + "::" + fd.name
+            } else {
+              fd.name
+            }
+            out.push(DocItem::{
+              kind: "fn",
+              name: full_name,
+              sig: format_fn_sig(fd),
+              file: fd.span.file,
+              line: fd.span.line,
+              doc: doc_item_for_file(file_lines, file_sources, fd.span.file, fd.span.line),
+              target_sig: "",
+            })
+          }
+        DConst(cd) =>
+          if cd.is_pub {
+            out.push(DocItem::{
+              kind: "const",
+              name: cd.name,
+              sig: format_const_sig(cd),
+              file: cd.span.file,
+              line: cd.span.line,
+              doc: doc_item_for_file(file_lines, file_sources, cd.span.file, cd.span.line),
+              target_sig: "",
+            })
+          }
+        DTest(_) => ()
+      }
+      di = di + 1
+    }
+    fi = fi + 1
+  }
+  out
+}
+
+///|
+/// Public API surface of a package: every `pub use` re-export, `pub`
+/// struct/enum/trait/extern fn/fn/const and every `impl`, in declaration order.
+pub fn doc_package_items(checked_pkg : Package) -> Array[DocItem] {
+  doc_package_items_resolved(checked_pkg, Map::new(), Map::new(), Map::new(), [])
+}
+
+///|
+fn doc_write_item_json(sb : StringBuilder, it : DocItem) -> Unit {
+  sb.write_string("{\"kind\":")
+  sb.write_string(json_quote(it.kind))
+  sb.write_string(",\"name\":")
+  sb.write_string(json_quote(it.name))
+  sb.write_string(",\"sig\":")
+  sb.write_string(json_quote(it.sig))
+  sb.write_string(",\"file\":")
+  sb.write_string(json_quote(it.file))
+  sb.write_string(",\"line\":")
+  sb.write_string(it.line.to_string())
+  if it.target_sig != "" {
+    sb.write_string(",\"target_sig\":")
+    sb.write_string(json_quote(it.target_sig))
+  }
+  if it.doc != "" {
+    sb.write_string(",\"doc\":")
+    sb.write_string(json_quote(it.doc))
+  }
+  sb.write_string("}")
+}
+
+///|
+fn doc_write_item_text(sb : StringBuilder, it : DocItem) -> Unit {
+  sb.write_string("  ")
+  sb.write_string(it.sig)
+  if it.target_sig != "" && it.doc != "" {
+    sb.write_string("  // -> ")
+    sb.write_string(it.target_sig)
+    sb.write_string(" | ")
+    sb.write_string(it.doc)
+  } else if it.target_sig != "" {
+    sb.write_string("  // -> ")
+    sb.write_string(it.target_sig)
+  } else if it.doc != "" {
+    sb.write_string("  // ")
+    sb.write_string(it.doc)
+  }
+  sb.write_string("\n")
+}
+
+///|
+/// `{"name":"pkg","items":[{"kind":..,"name":..,"sig":..,"file":..,"line":..}]}`
+pub fn doc_package_json(pkg : Package) -> String {
+  let items = doc_package_items(pkg)
+  let sb = StringBuilder()
+  sb.write_string("{\"name\":")
+  sb.write_string(json_quote(pkg.name))
+  sb.write_string(",\"items\":[")
+  let mut i = 0
+  while i < items.length() {
+    if i > 0 {
+      sb.write_string(",")
+    }
+    doc_write_item_json(sb, items[i])
+    i = i + 1
+  }
+  sb.write_string("]}")
+  sb.to_string()
+}
+
+///|
+/// One line per public item under a `package <name>` header.
+pub fn doc_package_text(pkg : Package) -> String {
+  let items = doc_package_items(pkg)
+  let sb = StringBuilder()
+  sb.write_string("package ")
+  sb.write_string(pkg.name)
+  sb.write_string("\n")
+  let mut i = 0
+  while i < items.length() {
+    doc_write_item_text(sb, items[i])
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+///|
+/// Workspace summary: `{"packages":[<doc_package_json>...]}`.
+pub fn doc_packages_json(pkgs : Array[Package]) -> String {
+  let sb = StringBuilder()
+  sb.write_string("{\"packages\":[")
+  let mut i = 0
+  while i < pkgs.length() {
+    if i > 0 {
+      sb.write_string(",")
+    }
+    sb.write_string(doc_package_json(pkgs[i]))
+    i = i + 1
+  }
+  sb.write_string("]}")
+  sb.to_string()
+}
+
+///|
+pub fn doc_packages_text(pkgs : Array[Package]) -> String {
+  let sb = StringBuilder()
+  let mut i = 0
+  while i < pkgs.length() {
+    sb.write_string(doc_package_text(pkgs[i]))
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+///|
+/// Renders `pionc doc` output across `pkgs` (dependencies first) with resolved
+/// `pub use` target signatures, first-line `///` doc comments, optional package
+/// filters (`-p`/`--pkg`/`--package`), and case-insensitive symbol/signature
+/// substring filtering (`--filter`).
+pub fn doc_packages_render(
+  pkgs : Array[Package],
+  pkg_ids : Array[String],
+  pkg_dep_aliases : Array[Array[String]],
+  pkg_dep_targets : Array[Array[String]],
+  file_sources : Map[String, String],
+  selected : Array[Bool],
+  sym_filter : String,
+  as_json : Bool,
+) -> String {
+  let id_to_idx : Map[String, Int] = Map::new()
+  let mut i = 0
+  while i < pkgs.length() {
+    if i < pkg_ids.length() && pkg_ids[i] != "" {
+      id_to_idx.set(pkg_ids[i], i)
+    }
+    i = i + 1
+  }
+  let file_lines : Map[String, Array[String]] = Map::new()
+  let all_items : Array[Array[DocItem]] = []
+  let resolved_maps : Array[Map[String, DocItem]] = []
+  i = 0
+  while i < pkgs.length() {
+    let dep_alias_to_idx : Map[String, Int] = Map::new()
+    if i < pkg_dep_aliases.length() && i < pkg_dep_targets.length() {
+      let als = pkg_dep_aliases[i]
+      let tgs = pkg_dep_targets[i]
+      let mut di = 0
+      while di < als.length() && di < tgs.length() {
+        match id_to_idx.get(tgs[di]) {
+          Some(tidx) => dep_alias_to_idx.set(als[di], tidx)
+          None => ()
+        }
+        di = di + 1
+      }
+    }
+    let items = doc_package_items_resolved(
+      pkgs[i],
+      file_lines,
+      file_sources,
+      dep_alias_to_idx,
+      resolved_maps,
+    )
+    let rmap : Map[String, DocItem] = Map::new()
+    let mut ii = 0
+    while ii < items.length() {
+      let it = items[ii]
+      if it.kind != "impl" {
+        rmap.set(it.name, it)
+      }
+      ii = ii + 1
+    }
+    all_items.push(items)
+    resolved_maps.push(rmap)
+    i = i + 1
+  }
+  let needle = doc_ascii_lower(sym_filter)
+  let sb = StringBuilder()
+  if as_json {
+    sb.write_string("{\"packages\":[")
+  }
+  let mut emitted_pkgs = 0
+  i = 0
+  while i < pkgs.length() {
+    let is_sel = selected.length() == 0 || (i < selected.length() && selected[i])
+    if is_sel {
+      let src_items = all_items[i]
+      let filtered : Array[DocItem] = []
+      if needle == "" {
+        let mut ii = 0
+        while ii < src_items.length() {
+          filtered.push(src_items[ii])
+          ii = ii + 1
+        }
+      } else {
+        let mut ii = 0
+        while ii < src_items.length() {
+          let it = src_items[ii]
+          if doc_ascii_lower(it.name).contains(needle) ||
+            doc_ascii_lower(it.sig).contains(needle) ||
+            (it.target_sig != "" && doc_ascii_lower(it.target_sig).contains(needle)) ||
+            (it.doc != "" && doc_ascii_lower(it.doc).contains(needle)) {
+            filtered.push(it)
+          }
+          ii = ii + 1
+        }
+      }
+      if needle == "" || filtered.length() > 0 {
+        if as_json {
+          if emitted_pkgs > 0 {
+            sb.write_string(",")
+          }
+          sb.write_string("{\"name\":")
+          sb.write_string(json_quote(pkgs[i].name))
+          sb.write_string(",\"items\":[")
+          let mut ii = 0
+          while ii < filtered.length() {
+            if ii > 0 {
+              sb.write_string(",")
+            }
+            doc_write_item_json(sb, filtered[ii])
+            ii = ii + 1
+          }
+          sb.write_string("]}")
+        } else {
+          sb.write_string("package ")
+          sb.write_string(pkgs[i].name)
+          sb.write_string("\n")
+          let mut ii = 0
+          while ii < filtered.length() {
+            doc_write_item_text(sb, filtered[ii])
+            ii = ii + 1
+          }
+        }
+        emitted_pkgs = emitted_pkgs + 1
+      }
+    }
+    i = i + 1
+  }
+  if as_json {
+    sb.write_string("]}")
+  }
+  sb.to_string()
+}
+
+///|
+/// Parse diagnostics of a package, empty when every file parsed cleanly.
+pub fn parse_package_diagnostics(
+  paths : Array[String],
+  sources : Array[String],
+) -> Array[Diagnostic] {
+  let out : Array[Diagnostic] = []
+  let mut i = 0
+  while i < paths.length() && i < sources.length() {
+    let pr = parse_source(paths[i], sources[i])
+    let mut di = 0
+    while di < pr.diagnostics.length() {
+      out.push(pr.diagnostics[di])
+      di = di + 1
+    }
+    i = i + 1
+  }
+  out
+}
+
+///|
+struct AnalyzeCallSite {
+  target : String
+  /// The fn is used as a value here (`fn_refs`), not called (`calls`).
+  is_ref : Bool
+  line : Int
+  col : Int
+}
+
+///|
+struct AnalyzeCaptureUse {
+  name : String
+  methods : Array[String]
+  field_gets : Array[String]
+  mut escaped : Bool
+}
+
+///|
+struct AnalyzeClosureRec {
+  pkg : String
+  enclosing_fn : String
+  file : String
+  line : Int
+  col : Int
+  context_callee : String
+  context_arg : String
+  captures : Array[AnalyzeCapture]
+  calls : Array[AnalyzeCallSite]
+  capture_uses : Array[AnalyzeCaptureUse]
+}
+
+///|
+fn analyze_format_named_ty(
+  tc : TypeChecker,
+  name : String,
+  args : Array[Ty],
+) -> String {
+  let qname = tc_qualify_local_name(tc, name)
+  if args.length() == 0 {
+    return qname
+  }
+  let sb = StringBuilder()
+  sb.write_string(qname)
+  sb.write_string("[")
+  let mut i = 0
+  while i < args.length() {
+    if i > 0 {
+      sb.write_string(", ")
+    }
+    sb.write_string(analyze_ty_to_string(tc, args[i]))
+    i = i + 1
+  }
+  sb.write_string("]")
+  sb.to_string()
+}
+
+///|
+fn analyze_ty_to_string(tc : TypeChecker, t : Ty) -> String {
+  match t {
+    TInt => "Int"
+    TInt64 => "Int64"
+    TUInt => "UInt"
+    TUInt64 => "UInt64"
+    TDouble => "Double"
+    TFloat => "Float"
+    TBool => "Bool"
+    TByte => "Byte"
+    TInt8 => "Int8"
+    TChar => "Char"
+    TString => "String"
+    TUnit => "Unit"
+    TPtr => "Ptr"
+    TStringBuilder => "StringBuilder"
+    TBytes => "Bytes"
+    TImmBytes => "ImmBytes"
+    TStrView => "StrView"
+    TBytesView => "BytesView"
+    TImmBytesView => "ImmBytesView"
+    TWorld => "World"
+    TScope => "Scope"
+    TAtomicInt => "AtomicInt"
+    TArray(e) => "Array[" + analyze_ty_to_string(tc, e) + "]"
+    TFixedArray(e) => "FixedArray[" + analyze_ty_to_string(tc, e) + "]"
+    TImmArray(e) => "ImmArray[" + analyze_ty_to_string(tc, e) + "]"
+    TOption(e) => "Option[" + analyze_ty_to_string(tc, e) + "]"
+    TResult(ok, err) =>
+      "Result[" +
+      analyze_ty_to_string(tc, ok) +
+      ", " +
+      analyze_ty_to_string(tc, err) +
+      "]"
+    TMap(k, v) =>
+      "Map[" +
+      analyze_ty_to_string(tc, k) +
+      ", " +
+      analyze_ty_to_string(tc, v) +
+      "]"
+    TChannel(e) => "Channel[" + analyze_ty_to_string(tc, e) + "]"
+    TMutex(e) => "Mutex[" + analyze_ty_to_string(tc, e) + "]"
+    TStrong(e) => "Strong[" + analyze_ty_to_string(tc, e) + "]"
+    TWeak(e) => "Weak[" + analyze_ty_to_string(tc, e) + "]"
+    TStruct(name, args) => analyze_format_named_ty(tc, name, args)
+    TEnum(name, args) => analyze_format_named_ty(tc, name, args)
+    TFn(params, ret) => {
+      let sb = StringBuilder()
+      sb.write_string("(")
+      let mut i = 0
+      while i < params.length() {
+        if i > 0 {
+          sb.write_string(", ")
+        }
+        sb.write_string(analyze_ty_to_string(tc, params[i]))
+        i = i + 1
+      }
+      sb.write_string(") -> ")
+      sb.write_string(analyze_ty_to_string(tc, ret))
+      sb.to_string()
+    }
+    TTuple(elems) => {
+      let sb = StringBuilder()
+      sb.write_string("(")
+      let mut i = 0
+      while i < elems.length() {
+        if i > 0 {
+          sb.write_string(", ")
+        }
+        sb.write_string(analyze_ty_to_string(tc, elems[i]))
+        i = i + 1
+      }
+      sb.write_string(")")
+      sb.to_string()
+    }
+    TDynTrait(n) => "dyn " + tc_qualify_local_name(tc, n)
+    TParam(n) => n
+    TNever => "Never"
+    TError => "<error>"
+  }
+}
+
+///|
+fn analyze_lookup_enum_info(tc : TypeChecker, ename : String) -> Option[EnumInfo] {
+  match tc.enums.get(ename) {
+    Some(ei) => Some(ei)
+    None => {
+      let qp = split_qual_name(ename)
+      if qp.prefix.length() > 0 {
+        match lookup_imported_pkg_transitive(tc, qp.prefix) {
+          Some(ipkg) =>
+            match ipkg.tc.enums.get(qp.name) {
+              Some(ei) => {
+                let qvs : Array[VariantInfo] = []
+                let mut vi = 0
+                while vi < ei.variants.length() {
+                  let v = ei.variants[vi]
+                  let qftys : Array[Ty] = []
+                  let mut fi = 0
+                  while fi < v.field_tys.length() {
+                    qftys.push(qualify_imported_ty(ipkg.name, v.field_tys[fi]))
+                    fi = fi + 1
+                  }
+                  qvs.push(VariantInfo::{ name: v.name, field_tys: qftys })
+                  vi = vi + 1
+                }
+                Some(EnumInfo::{ decl: ei.decl, variants: qvs })
+              }
+              None => None
+            }
+          None => None
+        }
+      } else {
+        None
+      }
+    }
+  }
+}
+
+///|
+fn analyze_struct_has_mut_fields(
+  tc : TypeChecker,
+  sname : String,
+  sargs : Array[Ty],
+  visited : Map[String, Bool],
+) -> Bool {
+  let key = "struct:" + tc_qualify_local_name(tc, sname)
+  if visited.contains(key) {
+    return false
+  }
+  visited.set(key, true)
+  match tc_lookup_struct_info(tc, sname) {
+    None => false
+    Some(si) => {
+      let subst = make_subst(si.decl.type_params, sargs)
+      let mut i = 0
+      while i < si.field_tys.length() {
+        if i < si.field_muts.length() && si.field_muts[i] {
+          return true
+        }
+        let fty = subst_ty(si.field_tys[i], subst)
+        if analyze_ty_is_mutable(tc, fty, visited) {
+          return true
+        }
+        i = i + 1
+      }
+      false
+    }
+  }
+}
+
+///|
+fn analyze_enum_has_mut_fields(
+  tc : TypeChecker,
+  ename : String,
+  eargs : Array[Ty],
+  visited : Map[String, Bool],
+) -> Bool {
+  let key = "enum:" + tc_qualify_local_name(tc, ename)
+  if visited.contains(key) {
+    return false
+  }
+  visited.set(key, true)
+  match analyze_lookup_enum_info(tc, ename) {
+    None => false
+    Some(ei) => {
+      let subst = make_subst(ei.decl.type_params, eargs)
+      let mut vi = 0
+      while vi < ei.variants.length() {
+        let v = ei.variants[vi]
+        let mut fi = 0
+        while fi < v.field_tys.length() {
+          let fty = subst_ty(v.field_tys[fi], subst)
+          if analyze_ty_is_mutable(tc, fty, visited) {
+            return true
+          }
+          fi = fi + 1
+        }
+        vi = vi + 1
+      }
+      false
+    }
+  }
+}
+
+///|
+fn analyze_ty_is_mutable(
+  tc : TypeChecker,
+  t : Ty,
+  visited : Map[String, Bool],
+) -> Bool {
+  match t {
+    TArray(_) | TFixedArray(_) | TMap(_, _) | TBytes | TStringBuilder => true
+    TImmArray(inner) => analyze_ty_is_mutable(tc, inner, visited)
+    TOption(inner) => analyze_ty_is_mutable(tc, inner, visited)
+    TResult(ok, err) =>
+      analyze_ty_is_mutable(tc, ok, visited) ||
+      analyze_ty_is_mutable(tc, err, visited)
+    TTuple(elems) => {
+      let mut i = 0
+      while i < elems.length() {
+        if analyze_ty_is_mutable(tc, elems[i], visited) {
+          return true
+        }
+        i = i + 1
+      }
+      false
+    }
+    TStruct(sname, sargs) =>
+      analyze_struct_has_mut_fields(tc, sname, sargs, visited)
+    TEnum(ename, eargs) =>
+      analyze_enum_has_mut_fields(tc, ename, eargs, visited)
+    _ => false
+  }
+}
+
+///|
+fn analyze_is_val_struct(tc : TypeChecker, t : Ty) -> Bool {
+  match t {
+    TStruct(sname, _) =>
+      match tc_lookup_struct_info(tc, sname) {
+        Some(si) => si.decl.is_val
+        None => false
+      }
+    _ => false
+  }
+}
+
+///|
+fn analyze_ty_struct_has_mut_fields(tc : TypeChecker, t : Ty) -> Bool {
+  match t {
+    TStruct(sname, sargs) =>
+      analyze_struct_has_mut_fields(tc, sname, sargs, Map([]))
+    _ => false
+  }
+}
+
+///|
+fn analyze_push_unique(arr : Array[String], item : String) -> Unit {
+  let mut i = 0
+  while i < arr.length() {
+    if arr[i] == item {
+      return
+    }
+    i = i + 1
+  }
+  arr.push(item)
+}
+
+///|
+fn analyze_walk_cond_capture_uses(
+  cond : Expr,
+  shadowed : Map[String, Bool],
+  use_map : Map[String, AnalyzeCaptureUse],
+  in_nested_closure : Bool,
+) -> Unit {
+  match cond {
+    EIs(scrut, pat, _) => {
+      analyze_walk_expr_capture_uses(scrut, shadowed, use_map, in_nested_closure)
+      collect_pat_bindings(pat, shadowed)
+    }
+    EBinary("&&", lhs, rhs, _) => {
+      analyze_walk_cond_capture_uses(lhs, shadowed, use_map, in_nested_closure)
+      analyze_walk_cond_capture_uses(rhs, shadowed, use_map, in_nested_closure)
+    }
+    _ => analyze_walk_expr_capture_uses(cond, shadowed, use_map, in_nested_closure)
+  }
+}
+
+///|
+fn analyze_walk_stmts_capture_uses(
+  stmts : Array[Stmt],
+  shadowed : Map[String, Bool],
+  use_map : Map[String, AnalyzeCaptureUse],
+  in_nested_closure : Bool,
+) -> Unit {
+  let mut i = 0
+  while i < stmts.length() {
+    match stmts[i] {
+      SSkipped(_) => panic(BODY_LEFT_OUT)
+      SLet(name, _, _, init, _) => {
+        analyze_walk_expr_capture_uses(init, shadowed, use_map, in_nested_closure)
+        if name != "_" {
+          shadowed.set(name, true)
+        }
+      }
+      SLetTuple(names, _, init, _) => {
+        analyze_walk_expr_capture_uses(init, shadowed, use_map, in_nested_closure)
+        let mut ni = 0
+        while ni < names.length() {
+          if names[ni] != "_" {
+            shadowed.set(names[ni], true)
+          }
+          ni = ni + 1
+        }
+      }
+      SAssign(lhs, rhs, _) | SCompoundAssign(_, lhs, rhs, _) => {
+        analyze_walk_expr_capture_uses(lhs, shadowed, use_map, in_nested_closure)
+        analyze_walk_expr_capture_uses(rhs, shadowed, use_map, in_nested_closure)
+      }
+      SGuard(cond, else_body, _) => {
+        let cond_sh = shadowed.copy()
+        analyze_walk_cond_capture_uses(cond, cond_sh, use_map, in_nested_closure)
+        let else_sh = shadowed.copy()
+        analyze_walk_stmts_capture_uses(else_body, else_sh, use_map, in_nested_closure)
+        collect_cond_is_locals(cond, shadowed)
+      }
+      SWhile(cond, body, _) => {
+        let body_sh = shadowed.copy()
+        analyze_walk_cond_capture_uses(cond, body_sh, use_map, in_nested_closure)
+        analyze_walk_stmts_capture_uses(body, body_sh, use_map, in_nested_closure)
+      }
+      SBenchLoop(body, _) => {
+        let blk_sh = shadowed.copy()
+        analyze_walk_stmts_capture_uses(body, blk_sh, use_map, in_nested_closure)
+      }
+      SFor(init_s, cond, step_s, body, _) => {
+        let for_sh = shadowed.copy()
+        analyze_walk_stmts_capture_uses([init_s], for_sh, use_map, in_nested_closure)
+        analyze_walk_expr_capture_uses(cond, for_sh, use_map, in_nested_closure)
+        analyze_walk_stmts_capture_uses([step_s], for_sh, use_map, in_nested_closure)
+        let body_sh = for_sh.copy()
+        analyze_walk_stmts_capture_uses(body, body_sh, use_map, in_nested_closure)
+      }
+      SForRange(var_name, start_e, end_e, _, body, _) => {
+        analyze_walk_expr_capture_uses(start_e, shadowed, use_map, in_nested_closure)
+        analyze_walk_expr_capture_uses(end_e, shadowed, use_map, in_nested_closure)
+        let body_sh = shadowed.copy()
+        if var_name != "_" {
+          body_sh.set(var_name, true)
+        }
+        analyze_walk_stmts_capture_uses(body, body_sh, use_map, in_nested_closure)
+      }
+      SForIn(k_name, v_name, iter_e, body, _) => {
+        analyze_walk_expr_capture_uses(iter_e, shadowed, use_map, in_nested_closure)
+        let body_sh = shadowed.copy()
+        if k_name != "" && k_name != "_" {
+          body_sh.set(k_name, true)
+        }
+        if v_name != "" && v_name != "_" {
+          body_sh.set(v_name, true)
+        }
+        analyze_walk_stmts_capture_uses(body, body_sh, use_map, in_nested_closure)
+      }
+      SReturn(opt, _) =>
+        match opt {
+          Some(e) => analyze_walk_expr_capture_uses(e, shadowed, use_map, in_nested_closure)
+          None => ()
+        }
+      SBreak(_) | SContinue(_) => ()
+      SDebugAssert(c, m, _) => {
+        analyze_walk_expr_capture_uses(c, shadowed, use_map, in_nested_closure)
+        analyze_walk_expr_capture_uses(m, shadowed, use_map, in_nested_closure)
+      }
+      SExpr(e, _) => analyze_walk_expr_capture_uses(e, shadowed, use_map, in_nested_closure)
+    }
+    i = i + 1
+  }
+}
+
+///|
+fn analyze_walk_expr_capture_uses(
+  e : Expr,
+  shadowed : Map[String, Bool],
+  use_map : Map[String, AnalyzeCaptureUse],
+  in_nested_closure : Bool,
+) -> Unit {
+  match e {
+    EInt(_, _) | EInt64(_, _) | EUInt(_, _) | EUInt64(_, _) | EDouble(_, _) | EFloat(_, _) | EBool(_, _) => ()
+    EByte(_, _) | EChar(_, _) | EString(_, _) | EUnit(_) | EPath(_, _, _) => ()
+    EIdent(name, _) =>
+      if !shadowed.contains(name) {
+        match use_map.get(name) {
+          Some(u) => u.escaped = true
+          None => ()
+        }
+      }
+    EUnary(_, inner, _) | EMove(inner, _) | EAs(inner, _, _) | ETry(inner, _) | ENamedArg(_, _, inner, _) | EMutArg(inner, _) =>
+      analyze_walk_expr_capture_uses(inner, shadowed, use_map, in_nested_closure)
+    EInterp(parts, _) => {
+      let mut i = 0
+      while i < parts.length() {
+        analyze_walk_expr_capture_uses(parts[i], shadowed, use_map, in_nested_closure)
+        i = i + 1
+      }
+    }
+    EDotVariant(_, args, _) => {
+      let mut i = 0
+      while i < args.length() {
+        analyze_walk_expr_capture_uses(args[i], shadowed, use_map, in_nested_closure)
+        i = i + 1
+      }
+    }
+    EBinary(op, l, r, _) =>
+      if op == "&&" && expr_has_is(l) {
+        let and_sh = shadowed.copy()
+        analyze_walk_cond_capture_uses(l, and_sh, use_map, in_nested_closure)
+        analyze_walk_expr_capture_uses(r, and_sh, use_map, in_nested_closure)
+      } else {
+        analyze_walk_expr_capture_uses(l, shadowed, use_map, in_nested_closure)
+        analyze_walk_expr_capture_uses(r, shadowed, use_map, in_nested_closure)
+      }
+    ECall(callee, args, _) => {
+      analyze_walk_expr_capture_uses(callee, shadowed, use_map, in_nested_closure)
+      let mut i = 0
+      while i < args.length() {
+        analyze_walk_expr_capture_uses(args[i], shadowed, use_map, in_nested_closure)
+        i = i + 1
+      }
+    }
+    EField(obj, _, _) => analyze_walk_expr_capture_uses(obj, shadowed, use_map, in_nested_closure)
+    EMethodCall(obj, method_name, args, _) => {
+      if !in_nested_closure {
+        if method_name == "get" && args.length() == 0 {
+          match obj {
+            EField(EIdent(cap, _), field_name, _) =>
+              if !shadowed.contains(cap) {
+                match use_map.get(cap) {
+                  Some(u) => {
+                    analyze_push_unique(u.field_gets, field_name)
+                    return
+                  }
+                  None => ()
+                }
+              }
+            _ => ()
+          }
+        }
+        match obj {
+          EIdent(cap, _) =>
+            if !shadowed.contains(cap) {
+              match use_map.get(cap) {
+                Some(u) => {
+                  analyze_push_unique(u.methods, method_name)
+                  let mut i = 0
+                  while i < args.length() {
+                    analyze_walk_expr_capture_uses(args[i], shadowed, use_map, in_nested_closure)
+                    i = i + 1
+                  }
+                  return
+                }
+                None => ()
+              }
+            }
+          _ => ()
+        }
+      }
+      analyze_walk_expr_capture_uses(obj, shadowed, use_map, in_nested_closure)
+      let mut i = 0
+      while i < args.length() {
+        analyze_walk_expr_capture_uses(args[i], shadowed, use_map, in_nested_closure)
+        i = i + 1
+      }
+    }
+    EIndex(obj, idx, _) => {
+      analyze_walk_expr_capture_uses(obj, shadowed, use_map, in_nested_closure)
+      analyze_walk_expr_capture_uses(idx, shadowed, use_map, in_nested_closure)
+    }
+    EArrayLit(elems, _) | ETuple(elems, _) => {
+      let mut i = 0
+      while i < elems.length() {
+        analyze_walk_expr_capture_uses(elems[i], shadowed, use_map, in_nested_closure)
+        i = i + 1
+      }
+    }
+    EStructLit(_, spread_opt, fields, _) => {
+      match spread_opt {
+        Some(base) => analyze_walk_expr_capture_uses(base, shadowed, use_map, in_nested_closure)
+        None => ()
+      }
+      let mut i = 0
+      while i < fields.length() {
+        analyze_walk_expr_capture_uses(fields[i].value, shadowed, use_map, in_nested_closure)
+        i = i + 1
+      }
+    }
+    EBlock(stmts, _) => {
+      let blk_sh = shadowed.copy()
+      analyze_walk_stmts_capture_uses(stmts, blk_sh, use_map, in_nested_closure)
+    }
+    EIf(cond, then_s, else_opt, _) => {
+      let then_sh = shadowed.copy()
+      analyze_walk_cond_capture_uses(cond, then_sh, use_map, in_nested_closure)
+      analyze_walk_stmts_capture_uses(then_s, then_sh, use_map, in_nested_closure)
+      match else_opt {
+        Some(el) => analyze_walk_expr_capture_uses(el, shadowed.copy(), use_map, in_nested_closure)
+        None => ()
+      }
+    }
+    EMatch(scrut, arms, _) => {
+      analyze_walk_expr_capture_uses(scrut, shadowed, use_map, in_nested_closure)
+      let mut i = 0
+      while i < arms.length() {
+        let arm_sh = shadowed.copy()
+        collect_pat_bindings(arms[i].pat, arm_sh)
+        match arms[i].guard_expr {
+          Some(ge) => analyze_walk_cond_capture_uses(ge, arm_sh, use_map, in_nested_closure)
+          None => ()
+        }
+        analyze_walk_expr_capture_uses(arms[i].body, arm_sh, use_map, in_nested_closure)
+        i = i + 1
+      }
+    }
+    EIs(scrut, _, _) => analyze_walk_expr_capture_uses(scrut, shadowed, use_map, in_nested_closure)
+    EClosure(inner_params, _, inner_body, _) => {
+      let inner_sh = shadowed.copy()
+      let mut i = 0
+      while i < inner_params.length() {
+        if inner_params[i].name != "_" {
+          inner_sh.set(inner_params[i].name, true)
+        }
+        i = i + 1
+      }
+      analyze_walk_stmts_capture_uses(inner_body, inner_sh, use_map, true)
+    }
+    EScope(w, f, _) => {
+      analyze_walk_expr_capture_uses(w, shadowed, use_map, in_nested_closure)
+      analyze_walk_expr_capture_uses(f, shadowed, use_map, in_nested_closure)
+    }
+    ESpawn(s, f, _) => {
+      analyze_walk_expr_capture_uses(s, shadowed, use_map, in_nested_closure)
+      analyze_walk_expr_capture_uses(f, shadowed, use_map, in_nested_closure)
+    }
+  }
+}
+
+///|
+fn analyze_emit_closure(
+  tc : TypeChecker,
+  enclosing_fn : String,
+  cparams : Array[Param],
+  cbody : Array[Stmt],
+  csp : Span,
+  context_callee : String,
+  context_arg : String,
+  closures : Array[AnalyzeClosureRec],
+) -> Unit {
+  let caps = match tc.analyze_closure_captures.get(span_key(csp)) {
+    Some(cs) => cs
+    None => []
+  }
+  let capture_uses : Array[AnalyzeCaptureUse] = []
+  if caps.length() > 0 {
+    let use_map : Map[String, AnalyzeCaptureUse] = Map([])
+    let mut ci = 0
+    while ci < caps.length() {
+      let rec = AnalyzeCaptureUse::{
+        name: caps[ci].name,
+        methods: [],
+        field_gets: [],
+        escaped: false,
+      }
+      capture_uses.push(rec)
+      use_map.set(caps[ci].name, rec)
+      ci = ci + 1
+    }
+    let shadowed : Map[String, Bool] = Map([])
+    let mut pi = 0
+    while pi < cparams.length() {
+      if cparams[pi].name != "_" {
+        shadowed.set(cparams[pi].name, true)
+      }
+      pi = pi + 1
+    }
+    analyze_walk_stmts_capture_uses(cbody, shadowed, use_map, false)
+    let mut ui = 0
+    while ui < capture_uses.length() {
+      capture_uses[ui].methods.sort()
+      capture_uses[ui].field_gets.sort()
+      ui = ui + 1
+    }
+  }
+  let clo_calls : Array[AnalyzeCallSite] = []
+  closures.push(AnalyzeClosureRec::{
+    pkg: tc.pkg_name,
+    enclosing_fn: enclosing_fn,
+    file: csp.file,
+    line: csp.line,
+    col: csp.col,
+    context_callee: context_callee,
+    context_arg: context_arg,
+    captures: caps,
+    calls: clo_calls,
+    capture_uses: capture_uses,
+  })
+  analyze_walk_stmts(tc, enclosing_fn, cbody, clo_calls, closures)
+}
+
+///|
+fn analyze_walk_call_args(
+  tc : TypeChecker,
+  enclosing_fn : String,
+  call_sp : Span,
+  args : Array[Expr],
+  callee_target : String,
+  calls : Array[AnalyzeCallSite],
+  closures : Array[AnalyzeClosureRec],
+) -> Unit {
+  let has_into = tc.call_into_convs.length() > 0
+  let prefix = if has_into { span_key(call_sp) + "#" } else { "" }
+  let mut i = 0
+  while i < args.length() {
+    let into_callee = if has_into {
+      match tc.call_into_convs.get(prefix + i.to_string()) {
+        Some(conv) =>
+          if conv.kind == 1 {
+            tc_qualify_local_name(tc, conv.qual) + "::" + conv.name
+          } else {
+            ""
+          }
+        None => ""
+      }
+    } else {
+      ""
+    }
+    match args[i] {
+      ENamedArg(label, _, inner, _) =>
+        match inner {
+          EClosure(cparams, _, cbody, csp) => {
+            let eff_callee = if into_callee != "" { into_callee } else { callee_target }
+            let eff_arg = if into_callee != "" { "0" } else { label }
+            analyze_emit_closure(
+              tc,
+              enclosing_fn,
+              cparams,
+              cbody,
+              csp,
+              eff_callee,
+              eff_arg,
+              closures,
+            )
+          }
+          _ => analyze_walk_expr(tc, enclosing_fn, inner, calls, closures)
+        }
+      EClosure(cparams, _, cbody, csp) => {
+        let eff_callee = if into_callee != "" { into_callee } else { callee_target }
+        let eff_arg = if into_callee != "" { "0" } else { i.to_string() }
+        analyze_emit_closure(
+          tc,
+          enclosing_fn,
+          cparams,
+          cbody,
+          csp,
+          eff_callee,
+          eff_arg,
+          closures,
+        )
+      }
+      _ => analyze_walk_expr(tc, enclosing_fn, args[i], calls, closures)
+    }
+    i = i + 1
+  }
+}
+
+///|
+fn analyze_walk_stmts(
+  tc : TypeChecker,
+  enclosing_fn : String,
+  stmts : Array[Stmt],
+  calls : Array[AnalyzeCallSite],
+  closures : Array[AnalyzeClosureRec],
+) -> Unit {
+  let mut i = 0
+  while i < stmts.length() {
+    match stmts[i] {
+      SSkipped(_) => panic(BODY_LEFT_OUT)
+      SLet(_, _, _, init, _) =>
+        analyze_walk_expr(tc, enclosing_fn, init, calls, closures)
+      SLetTuple(_, _, init, _) =>
+        analyze_walk_expr(tc, enclosing_fn, init, calls, closures)
+      SAssign(lhs, rhs, _) | SCompoundAssign(_, lhs, rhs, _) => {
+        analyze_walk_expr(tc, enclosing_fn, lhs, calls, closures)
+        analyze_walk_expr(tc, enclosing_fn, rhs, calls, closures)
+      }
+      SGuard(cond, else_body, _) => {
+        analyze_walk_expr(tc, enclosing_fn, cond, calls, closures)
+        analyze_walk_stmts(tc, enclosing_fn, else_body, calls, closures)
+      }
+      SWhile(cond, body, _) => {
+        analyze_walk_expr(tc, enclosing_fn, cond, calls, closures)
+        analyze_walk_stmts(tc, enclosing_fn, body, calls, closures)
+      }
+      SBenchLoop(body, _) => analyze_walk_stmts(tc, enclosing_fn, body, calls, closures)
+      SFor(init_s, cond, step_s, body, _) => {
+        analyze_walk_stmts(tc, enclosing_fn, [init_s], calls, closures)
+        analyze_walk_expr(tc, enclosing_fn, cond, calls, closures)
+        analyze_walk_stmts(tc, enclosing_fn, [step_s], calls, closures)
+        analyze_walk_stmts(tc, enclosing_fn, body, calls, closures)
+      }
+      SForRange(_, start_e, end_e, _, body, _) => {
+        analyze_walk_expr(tc, enclosing_fn, start_e, calls, closures)
+        analyze_walk_expr(tc, enclosing_fn, end_e, calls, closures)
+        analyze_walk_stmts(tc, enclosing_fn, body, calls, closures)
+      }
+      SForIn(_, _, iter_e, body, _) => {
+        analyze_walk_expr(tc, enclosing_fn, iter_e, calls, closures)
+        analyze_walk_stmts(tc, enclosing_fn, body, calls, closures)
+      }
+      SReturn(opt, _) =>
+        match opt {
+          Some(e) => analyze_walk_expr(tc, enclosing_fn, e, calls, closures)
+          None => ()
+        }
+      SBreak(_) | SContinue(_) => ()
+      SDebugAssert(c, m, _) => {
+        analyze_walk_expr(tc, enclosing_fn, c, calls, closures)
+        analyze_walk_expr(tc, enclosing_fn, m, calls, closures)
+      }
+      SExpr(e, _) => analyze_walk_expr(tc, enclosing_fn, e, calls, closures)
+    }
+    i = i + 1
+  }
+}
+
+///|
+fn analyze_walk_expr(
+  tc : TypeChecker,
+  enclosing_fn : String,
+  e : Expr,
+  calls : Array[AnalyzeCallSite],
+  closures : Array[AnalyzeClosureRec],
+) -> Unit {
+  match e {
+    EInt(_, _) | EInt64(_, _) | EUInt(_, _) | EUInt64(_, _) | EDouble(_, _) | EFloat(_, _) | EBool(_, _) => ()
+    EByte(_, _) | EChar(_, _) | EString(_, _) | EUnit(_) => ()
+    EIdent(_, sp) | EPath(_, _, sp) =>
+      match tc_analyze_fn_ref_get(tc, sp) {
+        Some(t) => calls.push(AnalyzeCallSite::{ target: t, is_ref: true, line: sp.line, col: sp.col })
+        None => ()
+      }
+    EUnary(_, inner, _) | EMove(inner, _) | EAs(inner, _, _) | ETry(inner, _) | ENamedArg(_, _, inner, _) | EMutArg(inner, _) =>
+      analyze_walk_expr(tc, enclosing_fn, inner, calls, closures)
+    EInterp(parts, _) => {
+      let mut i = 0
+      while i < parts.length() {
+        analyze_walk_expr(tc, enclosing_fn, parts[i], calls, closures)
+        i = i + 1
+      }
+    }
+    EDotVariant(_, args, sp) => {
+      let target = match tc_call_target_get(tc, sp) {
+        Some(t) => t
+        None => ""
+      }
+      if target != "" && args.length() > 0 {
+        calls.push(AnalyzeCallSite::{ target: target, is_ref: false, line: sp.line, col: sp.col })
+      }
+      analyze_walk_call_args(tc, enclosing_fn, sp, args, target, calls, closures)
+    }
+    EBinary(_, l, r, _) => {
+      analyze_walk_expr(tc, enclosing_fn, l, calls, closures)
+      analyze_walk_expr(tc, enclosing_fn, r, calls, closures)
+    }
+    ECall(callee, args, sp) => {
+      let target = match tc_call_target_get(tc, sp) {
+        Some(t) => t
+        None => ""
+      }
+      match callee {
+        EIdent(_, _) | EPath(_, _, _) => ()
+        _ => analyze_walk_expr(tc, enclosing_fn, callee, calls, closures)
+      }
+      if target != "" {
+        calls.push(AnalyzeCallSite::{ target: target, is_ref: false, line: sp.line, col: sp.col })
+      }
+      analyze_walk_call_args(tc, enclosing_fn, sp, args, target, calls, closures)
+    }
+    EField(obj, _, _) =>
+      analyze_walk_expr(tc, enclosing_fn, obj, calls, closures)
+    EMethodCall(obj, _, args, sp) => {
+      analyze_walk_expr(tc, enclosing_fn, obj, calls, closures)
+      let target = match tc_call_target_get(tc, sp) {
+        Some(t) => t
+        None => ""
+      }
+      if target != "" {
+        calls.push(AnalyzeCallSite::{ target: target, is_ref: false, line: sp.line, col: sp.col })
+      }
+      analyze_walk_call_args(tc, enclosing_fn, sp, args, target, calls, closures)
+    }
+    EIndex(obj, idx, _) => {
+      analyze_walk_expr(tc, enclosing_fn, obj, calls, closures)
+      analyze_walk_expr(tc, enclosing_fn, idx, calls, closures)
+    }
+    EArrayLit(elems, _) | ETuple(elems, _) => {
+      let mut i = 0
+      while i < elems.length() {
+        analyze_walk_expr(tc, enclosing_fn, elems[i], calls, closures)
+        i = i + 1
+      }
+    }
+    EStructLit(_, spread_opt, fields, _) => {
+      match spread_opt {
+        Some(base) => analyze_walk_expr(tc, enclosing_fn, base, calls, closures)
+        None => ()
+      }
+      let mut i = 0
+      while i < fields.length() {
+        analyze_walk_expr(tc, enclosing_fn, fields[i].value, calls, closures)
+        i = i + 1
+      }
+    }
+    EBlock(stmts, _) =>
+      analyze_walk_stmts(tc, enclosing_fn, stmts, calls, closures)
+    EIf(cond, then_s, else_opt, _) => {
+      analyze_walk_expr(tc, enclosing_fn, cond, calls, closures)
+      analyze_walk_stmts(tc, enclosing_fn, then_s, calls, closures)
+      match else_opt {
+        Some(el) => analyze_walk_expr(tc, enclosing_fn, el, calls, closures)
+        None => ()
+      }
+    }
+    EMatch(scrut, arms, _) => {
+      analyze_walk_expr(tc, enclosing_fn, scrut, calls, closures)
+      let mut i = 0
+      while i < arms.length() {
+        match arms[i].guard_expr {
+          Some(ge) => analyze_walk_expr(tc, enclosing_fn, ge, calls, closures)
+          None => ()
+        }
+        analyze_walk_expr(tc, enclosing_fn, arms[i].body, calls, closures)
+        i = i + 1
+      }
+    }
+    EIs(scrut, _, _) =>
+      analyze_walk_expr(tc, enclosing_fn, scrut, calls, closures)
+    EClosure(cparams, _, cbody, csp) =>
+      analyze_emit_closure(tc, enclosing_fn, cparams, cbody, csp, "", "", closures)
+    EScope(w, f, sp) => {
+      calls.push(AnalyzeCallSite::{ target: "builtin::scope", is_ref: false, line: sp.line, col: sp.col })
+      analyze_walk_expr(tc, enclosing_fn, w, calls, closures)
+      match f {
+        EClosure(cparams, _, cbody, csp) =>
+          analyze_emit_closure(tc, enclosing_fn, cparams, cbody, csp, "builtin::scope", "1", closures)
+        _ => analyze_walk_expr(tc, enclosing_fn, f, calls, closures)
+      }
+    }
+    ESpawn(s, f, sp) => {
+      calls.push(AnalyzeCallSite::{ target: "builtin::spawn", is_ref: false, line: sp.line, col: sp.col })
+      analyze_walk_expr(tc, enclosing_fn, s, calls, closures)
+      match f {
+        EClosure(cparams, _, cbody, csp) =>
+          analyze_emit_closure(tc, enclosing_fn, cparams, cbody, csp, "builtin::spawn", "1", closures)
+        _ => analyze_walk_expr(tc, enclosing_fn, f, calls, closures)
+      }
+    }
+  }
+}
+
+///|
+fn analyze_write_string_array_json(sb : StringBuilder, items : Array[String]) -> Unit {
+  sb.write_string("[")
+  let mut i = 0
+  while i < items.length() {
+    if i > 0 {
+      sb.write_string(",")
+    }
+    sb.write_string(json_quote(items[i]))
+    i = i + 1
+  }
+  sb.write_string("]")
+}
+
+///|
+fn analyze_write_capture_uses_json(
+  sb : StringBuilder,
+  uses : Array[AnalyzeCaptureUse],
+) -> Unit {
+  sb.write_string("[")
+  let mut i = 0
+  while i < uses.length() {
+    if i > 0 {
+      sb.write_string(",")
+    }
+    let u = uses[i]
+    sb.write_string("{\"name\":")
+    sb.write_string(json_quote(u.name))
+    sb.write_string(",\"methods\":")
+    analyze_write_string_array_json(sb, u.methods)
+    sb.write_string(",\"field_gets\":")
+    analyze_write_string_array_json(sb, u.field_gets)
+    sb.write_string(",\"escaped\":")
+    sb.write_string(if u.escaped { "true" } else { "false" })
+    sb.write_string("}")
+    i = i + 1
+  }
+  sb.write_string("]")
+}
+
+///|
+/// Writes the `calls` array of a record, then its `fn_refs`: the fns it uses as
+/// values, which are kept apart because nothing says when or whether they run.
+fn analyze_write_calls_json(sb : StringBuilder, calls : Array[AnalyzeCallSite]) -> Unit {
+  analyze_write_sites_json(sb, calls, false)
+  sb.write_string(",\"fn_refs\":")
+  analyze_write_sites_json(sb, calls, true)
+}
+
+///|
+fn analyze_write_sites_json(sb : StringBuilder, calls : Array[AnalyzeCallSite], refs : Bool) -> Unit {
+  sb.write_string("[")
+  let mut first = true
+  let mut i = 0
+  while i < calls.length() {
+    if calls[i].is_ref == refs {
+      if !first {
+        sb.write_string(",")
+      }
+      first = false
+      sb.write_string("{\"target\":")
+      // Internal `@canon:` markers (`pub use` redirection) never reach the output;
+      // user strings (test names, link names, paths) are written as they are.
+      sb.write_string(json_quote(strip_canon_prefix(calls[i].target)))
+      sb.write_string(",\"line\":")
+      sb.write_string(calls[i].line.to_string())
+      sb.write_string(",\"col\":")
+      sb.write_string(calls[i].col.to_string())
+      sb.write_string("}")
+    }
+    i = i + 1
+  }
+  sb.write_string("]")
+}
+
+///|
+struct AnalyzeExternRec {
+  pkg : String
+  decl : ExternFnDecl
+}
+
+///|
+struct AnalyzeTestRec {
+  pkg : String
+  decl : TestDecl
+  calls : Array[AnalyzeCallSite]
+}
+
+///|
+struct AnalyzeConstRec {
+  pkg : String
+  decl : ConstDecl
+  calls : Array[AnalyzeCallSite]
+}
+
+///|
+/// Adds the fns that the default arguments of `params` use as values: a caller
+/// that omits the argument hands them over.
+fn analyze_default_arg_refs(
+  tc : TypeChecker,
+  enclosing_fn : String,
+  params : Array[Param],
+  calls : Array[AnalyzeCallSite],
+) -> Unit {
+  let sites : Array[AnalyzeCallSite] = []
+  let closures : Array[AnalyzeClosureRec] = []
+  let mut i = 0
+  while i < params.length() {
+    match params[i].default_expr {
+      Some(e) => analyze_walk_expr(tc, enclosing_fn, e, sites, closures)
+      None => ()
+    }
+    i = i + 1
+  }
+  i = 0
+  while i < closures.length() {
+    let mut j = 0
+    while j < closures[i].calls.length() {
+      sites.push(closures[i].calls[j])
+      j = j + 1
+    }
+    i = i + 1
+  }
+  i = 0
+  while i < sites.length() {
+    if sites[i].is_ref {
+      calls.push(sites[i])
+    }
+    i = i + 1
+  }
+}
+
+///|
+pub fn query_analyze_packages_json(
+  checked_pkgs : Array[CheckedPackage],
+  diags : Array[Diagnostic],
+) -> String {
+  let sb = StringBuilder()
+  sb.write_string("{\"ok\":")
+  sb.write_string(if diags.length() == 0 { "true" } else { "false" })
+  if diags.length() > 0 {
+    sb.write_string(",\"diagnostics\":[")
+    let mut di = 0
+    while di < diags.length() {
+      if di > 0 {
+        sb.write_string(",")
+      }
+      sb.write_string(diagnostic_to_json(diags[di]))
+      di = di + 1
+    }
+    sb.write_string("]")
+  }
+  // 1. types
+  sb.write_string(",\"types\":[")
+  let mut tcount = 0
+  let mut pi = 0
+  while pi < checked_pkgs.length() {
+    let cp = checked_pkgs[pi]
+    let pkg = source_view_pkg(cp.pkg)
+    let tc = cp.tc
+    let mut fi = 0
+    while fi < pkg.files.length() {
+      let f = pkg.files[fi]
+      let mut di = 0
+      while di < f.decls.length() {
+        match f.decls[di] {
+          DStruct(sd) => {
+            if tcount > 0 {
+              sb.write_string(",")
+            }
+            tcount = tcount + 1
+            let has_mut = analyze_struct_has_mut_fields(tc, sd.name, [], Map([]))
+            sb.write_string("{\"pkg\":")
+            sb.write_string(json_quote(strip_canon_prefix(pkg.name)))
+            sb.write_string(",\"name\":")
+            sb.write_string(json_quote(strip_canon_prefix(sd.name)))
+            sb.write_string(",\"kind\":\"struct\",\"is_val\":")
+            sb.write_string(if sd.is_val { "true" } else { "false" })
+            sb.write_string(",\"has_mut_fields\":")
+            sb.write_string(if has_mut { "true" } else { "false" })
+            sb.write_string(",\"file\":")
+            sb.write_string(json_quote(sd.span.file))
+            sb.write_string(",\"line\":")
+            sb.write_string(sd.span.line.to_string())
+            sb.write_string("}")
+          }
+          DEnum(ed) => {
+            if tcount > 0 {
+              sb.write_string(",")
+            }
+            tcount = tcount + 1
+            let has_mut = analyze_enum_has_mut_fields(tc, ed.name, [], Map([]))
+            sb.write_string("{\"pkg\":")
+            sb.write_string(json_quote(strip_canon_prefix(pkg.name)))
+            sb.write_string(",\"name\":")
+            sb.write_string(json_quote(strip_canon_prefix(ed.name)))
+            sb.write_string(",\"kind\":\"enum\",\"is_val\":false,\"has_mut_fields\":")
+            sb.write_string(if has_mut { "true" } else { "false" })
+            sb.write_string(",\"file\":")
+            sb.write_string(json_quote(ed.span.file))
+            sb.write_string(",\"line\":")
+            sb.write_string(ed.span.line.to_string())
+            sb.write_string("}")
+          }
+          _ => ()
+        }
+        di = di + 1
+      }
+      fi = fi + 1
+    }
+    pi = pi + 1
+  }
+  sb.write_string("]")
+
+  // 2. fns (and collect closures, externs, tests, consts in deterministic order)
+  let all_closures : Array[AnalyzeClosureRec] = []
+  let closure_tcs : Array[TypeChecker] = []
+  let all_externs : Array[AnalyzeExternRec] = []
+  let all_tests : Array[AnalyzeTestRec] = []
+  let all_consts : Array[AnalyzeConstRec] = []
+  sb.write_string(",\"fns\":[")
+  let mut fcount = 0
+  pi = 0
+  while pi < checked_pkgs.length() {
+    let cp = checked_pkgs[pi]
+    let pkg = source_view_pkg(cp.pkg)
+    let tc = cp.tc
+    let mut fi = 0
+    while fi < pkg.files.length() {
+      let f = pkg.files[fi]
+      let mut di = 0
+      while di < f.decls.length() {
+        let before_cl = all_closures.length()
+        match f.decls[di] {
+          DFn(fd) => {
+            let short_name = if fd.receiver_type != "" {
+              fd.receiver_type + "::" + fd.name
+            } else {
+              fd.name
+            }
+            let enc = strip_canon_prefix(pkg.name + "::" + short_name)
+            let calls : Array[AnalyzeCallSite] = []
+            analyze_default_arg_refs(tc, enc, fd.params, calls)
+            analyze_walk_stmts(tc, enc, fd.body, calls, all_closures)
+            if fcount > 0 {
+              sb.write_string(",")
+            }
+            fcount = fcount + 1
+            sb.write_string("{\"pkg\":")
+            sb.write_string(json_quote(strip_canon_prefix(pkg.name)))
+            sb.write_string(",\"name\":")
+            sb.write_string(json_quote(strip_canon_prefix(short_name)))
+            sb.write_string(",\"file\":")
+            sb.write_string(json_quote(fd.span.file))
+            sb.write_string(",\"line\":")
+            sb.write_string(fd.span.line.to_string())
+            sb.write_string(",\"no_io\":")
+            sb.write_string(if fd.no_io { "true" } else { "false" })
+            sb.write_string(",\"calls\":")
+            analyze_write_calls_json(sb, calls)
+            sb.write_string("}")
+          }
+          DImpl(id) => {
+            // Name the impl as written (`facade::Area`), not by its `pub use`
+            // redirection target (`@canon:<pkg>::Area`).
+            let (w_trait, w_target) = if di < f.src_decls.length() {
+              match f.src_decls[di] {
+                DImpl(sid) => (sid.trait_name, sid.target_type)
+                _ => (id.trait_name, id.target_type)
+              }
+            } else {
+              (id.trait_name, id.target_type)
+            }
+            let mut mi = 0
+            while mi < id.methods.length() {
+              let md = id.methods[mi]
+              let short_name = w_trait + "::" + w_target + "::" + md.name
+              let enc = strip_canon_prefix(pkg.name + "::" + short_name)
+              let calls : Array[AnalyzeCallSite] = []
+              analyze_default_arg_refs(tc, enc, md.params, calls)
+              analyze_walk_stmts(tc, enc, md.body, calls, all_closures)
+              if fcount > 0 {
+                sb.write_string(",")
+              }
+              fcount = fcount + 1
+              sb.write_string("{\"pkg\":")
+              sb.write_string(json_quote(strip_canon_prefix(pkg.name)))
+              sb.write_string(",\"name\":")
+              sb.write_string(json_quote(strip_canon_prefix(short_name)))
+              sb.write_string(",\"file\":")
+              sb.write_string(json_quote(md.span.file))
+              sb.write_string(",\"line\":")
+              sb.write_string(md.span.line.to_string())
+              sb.write_string(",\"no_io\":")
+              sb.write_string(if md.no_io { "true" } else { "false" })
+              sb.write_string(",\"calls\":")
+              analyze_write_calls_json(sb, calls)
+              sb.write_string("}")
+              mi = mi + 1
+            }
+          }
+          DExternFn(ed) => {
+            all_externs.push(AnalyzeExternRec::{ pkg: strip_canon_prefix(pkg.name), decl: ed })
+            if ed.has_body {
+              let enc = strip_canon_prefix(pkg.name + "::" + ed.name)
+              let calls : Array[AnalyzeCallSite] = []
+              analyze_walk_stmts(tc, enc, ed.body, calls, all_closures)
+              if fcount > 0 {
+                sb.write_string(",")
+              }
+              fcount = fcount + 1
+              sb.write_string("{\"pkg\":")
+              sb.write_string(json_quote(strip_canon_prefix(pkg.name)))
+              sb.write_string(",\"name\":")
+              sb.write_string(json_quote(strip_canon_prefix(ed.name)))
+              sb.write_string(",\"file\":")
+              sb.write_string(json_quote(ed.span.file))
+              sb.write_string(",\"line\":")
+              sb.write_string(ed.span.line.to_string())
+              sb.write_string(",\"no_io\":")
+              sb.write_string(if ed.no_io { "true" } else { "false" })
+              sb.write_string(",\"calls\":")
+              analyze_write_calls_json(sb, calls)
+              sb.write_string("}")
+            }
+          }
+          DConst(cd) => {
+            let enc = strip_canon_prefix(pkg.name + "::" + cd.name)
+            let calls : Array[AnalyzeCallSite] = []
+            analyze_walk_expr(tc, enc, cd.value, calls, all_closures)
+            all_consts.push(AnalyzeConstRec::{ pkg: strip_canon_prefix(pkg.name), decl: cd, calls: calls })
+          }
+          DTest(td) => {
+            // The test name is the user's string, kept as written.
+            let enc = strip_canon_prefix(pkg.name) + (if td.is_bench { "::bench::" } else { "::test::" }) + td.name
+            let calls : Array[AnalyzeCallSite] = []
+            analyze_walk_stmts(tc, enc, td.body, calls, all_closures)
+            all_tests.push(AnalyzeTestRec::{ pkg: strip_canon_prefix(pkg.name), decl: td, calls: calls })
+          }
+          _ => ()
+        }
+        let mut ci = before_cl
+        while ci < all_closures.length() {
+          closure_tcs.push(tc)
+          ci = ci + 1
+        }
+        di = di + 1
+      }
+      fi = fi + 1
+    }
+    pi = pi + 1
+  }
+  sb.write_string("]")
+
+  // 3. closures
+  sb.write_string(",\"closures\":[")
+  let mut ci = 0
+  while ci < all_closures.length() {
+    if ci > 0 {
+      sb.write_string(",")
+    }
+    let cl = all_closures[ci]
+    let tc = closure_tcs[ci]
+    sb.write_string("{\"pkg\":")
+    sb.write_string(json_quote(strip_canon_prefix(cl.pkg)))
+    sb.write_string(",\"enclosing_fn\":")
+    sb.write_string(json_quote(cl.enclosing_fn))
+    sb.write_string(",\"file\":")
+    sb.write_string(json_quote(cl.file))
+    sb.write_string(",\"line\":")
+    sb.write_string(cl.line.to_string())
+    sb.write_string(",\"col\":")
+    sb.write_string(cl.col.to_string())
+    sb.write_string(",\"context_callee\":")
+    sb.write_string(json_quote(strip_canon_prefix(cl.context_callee)))
+    sb.write_string(",\"context_arg\":")
+    sb.write_string(json_quote(cl.context_arg))
+    sb.write_string(",\"captures\":[")
+    let mut k = 0
+    while k < cl.captures.length() {
+      if k > 0 {
+        sb.write_string(",")
+      }
+      let cap = cl.captures[k]
+      let is_val = analyze_is_val_struct(tc, cap.ty)
+      let has_mut = analyze_ty_struct_has_mut_fields(tc, cap.ty)
+      let is_mut_ty = analyze_ty_is_mutable(tc, cap.ty, Map([]))
+      sb.write_string("{\"name\":")
+      sb.write_string(json_quote(cap.name))
+      sb.write_string(",\"is_mut\":")
+      sb.write_string(if cap.is_mut { "true" } else { "false" })
+      sb.write_string(",\"ty\":")
+      sb.write_string(json_quote(strip_canon_prefix(analyze_ty_to_string(tc, cap.ty))))
+      sb.write_string(",\"is_val_struct\":")
+      sb.write_string(if is_val { "true" } else { "false" })
+      sb.write_string(",\"has_mut_fields\":")
+      sb.write_string(if has_mut { "true" } else { "false" })
+      sb.write_string(",\"is_mutable_ty\":")
+      sb.write_string(if is_mut_ty { "true" } else { "false" })
+      sb.write_string(",\"decl_line\":")
+      sb.write_string(cap.decl_line.to_string())
+      sb.write_string("}")
+      k = k + 1
+    }
+    sb.write_string("],\"calls\":")
+    analyze_write_sites_json(sb, cl.calls, false)
+    sb.write_string(",\"capture_uses\":")
+    analyze_write_capture_uses_json(sb, cl.capture_uses)
+    sb.write_string(",\"fn_refs\":")
+    analyze_write_sites_json(sb, cl.calls, true)
+    sb.write_string("}")
+    ci = ci + 1
+  }
+  sb.write_string("]")
+
+  // 4. externs
+  sb.write_string(",\"externs\":[")
+  let mut ei = 0
+  while ei < all_externs.length() {
+    if ei > 0 {
+      sb.write_string(",")
+    }
+    let er = all_externs[ei]
+    let ed = er.decl
+    sb.write_string("{\"pkg\":")
+    sb.write_string(json_quote(er.pkg))
+    sb.write_string(",\"name\":")
+    sb.write_string(json_quote(strip_canon_prefix(ed.name)))
+    sb.write_string(",\"abi\":")
+    sb.write_string(json_quote(ed.abi))
+    sb.write_string(",\"c_symbol\":")
+    sb.write_string(json_quote(ed.c_symbol))
+    sb.write_string(",\"wasm_import_mod\":")
+    sb.write_string(json_quote(ed.wasm_import_mod))
+    sb.write_string(",\"wasm_import_name\":")
+    sb.write_string(json_quote(ed.wasm_import_name))
+    sb.write_string(",\"has_body\":")
+    sb.write_string(if ed.has_body { "true" } else { "false" })
+    sb.write_string(",\"is_pub\":")
+    sb.write_string(if ed.is_pub { "true" } else { "false" })
+    sb.write_string(",\"no_io\":")
+    sb.write_string(if ed.no_io { "true" } else { "false" })
+    sb.write_string(",\"file\":")
+    sb.write_string(json_quote(ed.span.file))
+    sb.write_string(",\"line\":")
+    sb.write_string(ed.span.line.to_string())
+    sb.write_string("}")
+    ei = ei + 1
+  }
+  sb.write_string("]")
+
+  // 5. tests
+  sb.write_string(",\"tests\":[")
+  let mut ti = 0
+  while ti < all_tests.length() {
+    if ti > 0 {
+      sb.write_string(",")
+    }
+    let tr = all_tests[ti]
+    let td = tr.decl
+    sb.write_string("{\"pkg\":")
+    sb.write_string(json_quote(tr.pkg))
+    sb.write_string(",\"name\":")
+    sb.write_string(json_quote(td.name))
+    sb.write_string(",\"kind\":")
+    sb.write_string(if td.is_bench { "\"bench\"" } else { "\"test\"" })
+    sb.write_string(",\"has_world\":")
+    sb.write_string(if test_decl_world_name(td) != "" { "true" } else { "false" })
+    sb.write_string(",\"no_io\":")
+    sb.write_string(if td.no_io { "true" } else { "false" })
+    sb.write_string(",\"file\":")
+    sb.write_string(json_quote(td.span.file))
+    sb.write_string(",\"line\":")
+    sb.write_string(td.span.line.to_string())
+    sb.write_string(",\"calls\":")
+    analyze_write_calls_json(sb, tr.calls)
+    sb.write_string("}")
+    ti = ti + 1
+  }
+  sb.write_string("]")
+
+  // 6. consts
+  sb.write_string(",\"consts\":[")
+  let mut ki = 0
+  while ki < all_consts.length() {
+    if ki > 0 {
+      sb.write_string(",")
+    }
+    let cr = all_consts[ki]
+    let cd = cr.decl
+    sb.write_string("{\"pkg\":")
+    sb.write_string(json_quote(cr.pkg))
+    sb.write_string(",\"name\":")
+    sb.write_string(json_quote(strip_canon_prefix(cd.name)))
+    sb.write_string(",\"is_pub\":")
+    sb.write_string(if cd.is_pub { "true" } else { "false" })
+    sb.write_string(",\"is_thread_local\":")
+    sb.write_string(if cd.is_thread_local { "true" } else { "false" })
+    sb.write_string(",\"no_io\":")
+    sb.write_string(if cd.no_io { "true" } else { "false" })
+    sb.write_string(",\"file\":")
+    sb.write_string(json_quote(cd.span.file))
+    sb.write_string(",\"line\":")
+    sb.write_string(cd.span.line.to_string())
+    sb.write_string(",\"calls\":")
+    analyze_write_calls_json(sb, cr.calls)
+    sb.write_string("}")
+    ki = ki + 1
+  }
+  sb.write_string("]}")
+  sb.to_string()
+}

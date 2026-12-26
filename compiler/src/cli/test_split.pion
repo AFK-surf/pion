@@ -1,0 +1,255 @@
+// Slow test batches share their waiting tests with idle run workers.
+//
+// A batch process of a parallel run starts a test only for a record it reads
+// from its claim pipe, one per test, written before it starts. A worker that
+// finds no unit left takes the records still in the pipe of a batch running
+// for `drv_split_after_ms`: those tests have not started and no longer will in
+// that process, so it runs them as a batch of its own, which may be split again.
+// Each process keeps at least one test, started or not, so no piece is empty.
+// The pieces are judged in test order as the one batch that was planned.
+
+///|
+/// One running batch process: tests `start..<start + count` of unit `unit`.
+struct DrvSplitRun {
+  unit : Int
+  claims : Int64
+  since : Int64
+  start : Int
+  mut count : Int
+}
+
+///|
+struct DrvSplitPiece {
+  start : Int
+  count : Int
+  tok : String
+  code : Int
+  raw : String
+}
+
+///|
+struct DrvSplitUnit {
+  mut bin : String
+  mut args : String
+  mut env : String
+  job : String
+  unit : String
+  since : Int64
+  res_ch : Channel[String]
+  mut open : Int
+  pieces : Array[DrvSplitPiece]
+}
+
+///|
+struct DrvSplitState {
+  units : Array[DrvSplitUnit]
+  runs : Array[DrvSplitRun]
+  mut idle : Int
+}
+
+///|
+/// The batches running in a pool of `workers`; `over` closes once all of them
+/// are idle.
+struct DrvTestSplit {
+  workers : Int
+  state : Mutex[DrvSplitState]
+  over : Channel[Bool]
+}
+
+///|
+let drv_split_after_ms : Int64 = 500L
+
+///|
+fn drv_split_new(workers : Int) -> DrvTestSplit {
+  DrvTestSplit::{ workers: workers, state: Mutex::new(DrvSplitState::{ units: [], runs: [], idle: 0 }), over: Channel::new(1) }
+}
+
+///|
+/// The read end of a pipe that holds one record per test, or -1. Never one of
+/// the three standard descriptors: the child has its own there.
+fn drv_claim_pipe(count : Int) -> Int64 {
+  let p = unsafe { c_cli_pipe(1) }
+  if p < 0L {
+    return -1L
+  }
+  let (rd, wr) = (p >> 32, p & 4294967295L)
+  let mut left = count
+  while left > 0 && rd > 2L {
+    let rc = unsafe { c_cli_pipe_put(wr, 0) }
+    if rc != 0 { break }
+    left = left - 1
+  }
+  unsafe { c_cli_fd_close(wr) }
+  if left > 0 {
+    unsafe { c_cli_fd_close(rd) }
+    return -1L
+  }
+  rd
+}
+
+///|
+/// Runs one planned unit and sends its result to `res_ch`; a batch's comes from
+/// whichever worker ends its last piece.
+fn drv_split_unit(
+  world : World, split : DrvTestSplit, bin : String, args : String, batch : Bool, as_json : Bool, env : String,
+  events : Option[DrvTestEvents], job : String, unit : String, history : Option[DrvTestHistory], timings : Bool,
+  res_ch : Channel[String],
+) -> Unit {
+  let n = drv_split_char(args, 31).length()
+  if !batch || n < 2 || split.workers < 2 || events is Some(_) {
+    let (rc, out, dcsv) = drv_scheduled_unit(world, bin, args, batch, as_json, env, events, job, unit, history, timings)
+    let _ = res_ch.send(job + "\t" + unit + "\t" + (if batch { "1" } else { "0" }) + "\t" + rc.to_string() + "\t" + dcsv + "\t" + out)
+    return
+  }
+  let now = clock_now_ms(world)
+  let ix = split.state.with_lock(fn(s : DrvSplitState) -> Int {
+    s.units.push(DrvSplitUnit::{ bin: bin, args: args, env: env, job: job, unit: unit, since: now, res_ch: res_ch, open: 1, pieces: [] })
+    s.units.length() - 1
+  })
+  drv_split_piece(world, split, ix, 0, n, as_json, timings, history)
+}
+
+///|
+fn drv_split_piece(
+  world : World, split : DrvTestSplit, ix : Int, start : Int, count : Int, as_json : Bool, timings : Bool,
+  history : Option[DrvTestHistory],
+) -> Unit {
+  let claims = drv_claim_pipe(count)
+  let now = clock_now_ms(world)
+  let (bin, all, env) = split.state.with_lock(fn(s : DrvSplitState) -> (String, String, String) {
+    if claims >= 0L {
+      s.runs.push(DrvSplitRun::{ unit: ix, claims: claims, since: now, start: start, count: count })
+    }
+    (s.units[ix].bin, s.units[ix].args, s.units[ix].env)
+  })
+  let tests = drv_split_char(all, 31)
+  let mine : Array[String] = []
+  for i in start..<start + count {
+    mine.push(tests[i])
+  }
+  // Timed, so that the last token differs from a test's: it may have come too early.
+  let (tok, code, raw) = drv_run_test_batch(world, bin, drv_join_char(mine, drv_unit_sep()), env, claims, true)
+  let ended = split.state.with_lock(fn(s : DrvSplitState) -> Option[(String, String, Int64, Channel[String], ImmArray[DrvSplitPiece])] {
+    let mut ran = count
+    for i in 0..<s.runs.length() {
+      if s.runs[i].claims == claims {
+        ran = s.runs[i].count
+        s.runs[i] = s.runs[s.runs.length() - 1]
+        let _ = s.runs.pop()
+        unsafe { c_cli_fd_close(claims) }
+        break
+      }
+    }
+    let su = s.units[ix]
+    su.pieces.push(DrvSplitPiece::{ start: start, count: ran, tok: tok, code: code, raw: raw })
+    su.open = su.open - 1
+    if su.open > 0 { return None }
+    su.bin = ""
+    su.args = ""
+    su.env = ""
+    Some((su.job, su.unit, su.since, su.res_ch, su.pieces.take_imm()))
+  })
+  if ended is Some((job, unit, since, res_ch, pieces)) {
+    let (rc, dcsv, err) = drv_split_judge(world, pieces, as_json, timings)
+    if rc == 0 {
+      drv_history_put(history, job, unit, clock_now_ms(world) - since)
+    }
+    let _ = res_ch.send(job + "\t" + unit + "\t1\t" + rc.to_string() + "\t" + dcsv + "\t" + err)
+  }
+}
+
+///|
+/// The result of the planned batch. What its passed tests printed is shown only
+/// if they stay passed: after 1 (nothing certain) or a failure at exit, all
+/// tests run again, and print then.
+fn drv_split_judge(world : World, pieces : ImmArray[DrvSplitPiece], as_json : Bool, timings : Bool) -> (Int, String, String) {
+  let mut total = 0
+  for p in pieces {
+    total = total + p.count
+  }
+  let judged = drv_split_read(world, pieces, total, true)
+  if !as_json && judged.0 != 1 && judged.0 != 2 + 2 * total {
+    let _ = drv_split_read(world, pieces, total, false)
+  }
+  if timings { judged } else { (judged.0, "", judged.2) }
+}
+
+///|
+/// Reads the pieces in test order. After a failure the later ones are not
+/// looked at: like the tests of a batch that stopped there, theirs run again.
+fn drv_split_read(world : World, pieces : ImmArray[DrvSplitPiece], total : Int, quiet : Bool) -> (Int, String, String) {
+  let mut at = 0
+  let durs : Array[String] = []
+  while at < total {
+    let mut next = at
+    for p in pieces {
+      if p.count > 0 && p.start == at {
+        let (rc, csv, err) = drv_judge_test_batch(world, p.tok, p.code, p.raw, p.count, quiet, true)
+        if csv.length() > 0 {
+          durs.push(csv)
+        }
+        if rc == 1 {
+          return (1, "", "")
+        }
+        if rc != 0 {
+          // Every test ran, then the process failed: so for the whole batch.
+          let end = (rc - 2) / 2 == p.count
+          return (if end { 2 + 2 * total } else { rc + 2 * at }, drv_join_char(durs, ","), err)
+        }
+        next = at + p.count
+        break
+      }
+    }
+    if next == at {
+      return (1, "", "")
+    }
+    at = next
+  }
+  (0, drv_join_char(durs, ","), "")
+}
+
+///|
+/// What a worker without units does until every worker of the pool is one.
+fn drv_split_help(world : World, split : DrvTestSplit, as_json : Bool, timings : Bool, history : Option[DrvTestHistory]) -> Unit {
+  let _ = split.state.with_lock(fn(s : DrvSplitState) { s.idle = s.idle + 1 })
+  while true {
+    let now = clock_now_ms(world)
+    // (unit, start, count) of the tests taken; else how long to wait, or -1.
+    let (ix, start, count, wait) = split.state.with_lock(fn(s : DrvSplitState) -> (Int, Int, Int, Int64) {
+      if s.idle >= split.workers {
+        return (-1, 0, 0, -1L)
+      }
+      let mut wait = drv_split_after_ms
+      for r in s.runs {
+        let due = r.since + drv_split_after_ms - now
+        if due > 0L {
+          wait = if due < wait { due } else { wait }
+        } else {
+          // All but one: the process may not have started its first test yet.
+          let mut n = 0
+          while n < r.count - 1 {
+            let v = unsafe { c_cli_pipe_get(r.claims) }
+            if v < 0 { break }
+            n = n + 1
+          }
+          if n > 0 {
+            r.count = r.count - n
+            s.units[r.unit].open = s.units[r.unit].open + 1
+            s.idle = s.idle - 1
+            return (r.unit, r.start + r.count, n, 0L)
+          }
+        }
+      }
+      (-1, 0, 0, wait)
+    })
+    if count > 0 {
+      drv_split_piece(world, split, ix, start, count, as_json, timings, history)
+      let _ = split.state.with_lock(fn(s : DrvSplitState) { s.idle = s.idle + 1 })
+    } else if wait < 0L {
+      split.over.close()
+      return
+    } else if split.over.recv_timeout(wait) is Ok(_) {
+      return
+    }
+  }
+}

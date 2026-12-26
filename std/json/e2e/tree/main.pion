@@ -1,0 +1,731 @@
+///| `#derive(FromTree)` end to end (SPEC.md §3.2, §7): what each bad value reads
+///| as, what is shared with the last value, and random changes against a read
+///| from nothing. Prints one line per section; any failure panics.
+import "json"
+import "fmt"
+
+fn fallback() -> Int {
+  FALLBACKS.push(1)
+  7
+}
+
+#thread_local
+let FALLBACKS : Array[Int] = []
+
+#derive(FromTree, Show)
+struct Leaf {
+  name : String
+  size : Int
+}
+
+#derive(FromTree, Show)
+#json(entry)
+struct Word {
+  key : String
+  value : String
+}
+
+#derive(FromTree, Show)
+#json(entry)
+struct Score {
+  key : String
+  value : Option[Int]
+}
+
+#derive(FromTree, Show)
+#json(entry)
+struct Level {
+  key : String
+  #json(default = -1)
+  value : Int
+}
+
+#derive(FromTree, Show)
+#json(entry)
+struct Named {
+  id : String
+  leaf : Leaf
+}
+
+#derive(FromTree, Show)
+#json(entry)
+struct Bag {
+  key : String
+  leaves : ImmArray[Leaf]
+}
+
+#derive(FromTree, Show)
+#json(rename_all = "camelCase")
+struct Doc {
+  text : String
+  yes_no : Bool
+  small : Int
+  big : Int64
+  real : Double
+  opt_text : Option[String]
+  opt_small : Option[Int]
+  #json(default = fallback())
+  with_default : Int
+  #json(default = Some(5))
+  opt_default : Option[Int]
+  #json(skip, default = 9)
+  local : Int
+  #json(rename = "in")
+  inner : Leaf
+  opt_inner : Option[Leaf]
+  words : ImmArray[String]
+  numbers : ImmArray[Int]
+  opt_words : Option[ImmArray[String]]
+  leaves : ImmArray[Leaf]
+  opt_leaves : Option[ImmArray[Leaf]]
+  kids : ImmArray[Doc]
+  dict : ImmArray[Word]
+  scores : ImmArray[Score]
+  levels : ImmArray[Level]
+  named : ImmArray[Named]
+  bags : ImmArray[Bag]
+}
+
+#derive(FromTree, Show)
+struct Mid {
+  leaf : Leaf
+}
+
+#derive(FromTree, Show)
+struct Outer {
+  mid : Mid
+}
+
+/// Read by both derives.
+#derive(Json, FromTree, Show)
+#json(rename_all = "camelCase", omit_default)
+struct Both {
+  text_a : String
+  num_b : Int
+  wide_c : Int64
+  real_d : Double
+  flag_e : Bool
+  #json(default = 3)
+  dflt_f : Int
+  #json(default = Some("x"))
+  opt_g : Option[String]
+  items_h : ImmArray[Int]
+  kids_i : ImmArray[Both]
+  kid_j : Option[Both]
+}
+
+fn parsed(text : String) -> json::JsonValue {
+  match json::parse(text) {
+    Ok(v) => v
+    Err(e) => panic(e + " in " + text)
+  }
+}
+
+fn node(text : String) -> Node {
+  of_json(parsed(text), fn(i) { i % 3 == 1 })
+}
+
+fn eq(label : String, got : String, want : String) -> Unit {
+  assert(got == want, label + ": got " + got + ", want " + want)
+}
+
+fn yes(label : String, ok : Bool) -> Unit {
+  assert(ok, label)
+}
+
+fn un[T](o : Option[T]) -> T {
+  match o {
+    Some(x) => x
+    None => panic("None")
+  }
+}
+
+fn each[T](xs : ImmArray[T], text : (T) -> String) -> String {
+  let out : Array[String] = []
+  for x in xs {
+    out.push(text(x))
+  }
+  out.join(" ")
+}
+
+fn doc_of(text : String) -> Doc {
+  let a = Doc::read_tree(Some(parsed(text)), None)
+  let b = Doc::read_tree(Some(node(text)), None)
+  eq("two trees, " + text, fmt::show(a), fmt::show(b))
+  a
+}
+
+// ---- 1) what a value reads as ------------------------------------------------
+
+fn values(w : World) -> Unit {
+  let none : Option[Node] = None
+  let empty = fmt::show(Doc::read_tree(none, None))
+  // No node, and one that is no object: every field missing.
+  for t in ["null", "[]", "[{\"text\":\"a\"}]", "3", "\"text\"", "true", "{}", "{\"other\":1,\"yes_no\":true,\"local\":3}"] {
+    eq("nothing to read in " + t, fmt::show(doc_of(t)), empty)
+  }
+  let d = doc_of("{}")
+  eq("zeros", d.text + "|" + fmt::show(d.yes_no) + fmt::show(d.small) + fmt::show(d.big) + fmt::show(d.real), "|false000.0")
+  yes("no option", d.opt_text is None && d.opt_small is None && d.opt_inner is None && d.opt_words is None && d.opt_leaves is None)
+  eq("defaults", fmt::show_array([d.with_default, un(d.opt_default), d.local]), "[7, 5, 9]")
+  eq("a struct with nothing to read", fmt::show(d.inner), "Leaf { name: \"\", size: 0 }")
+  // `null` and a value of the wrong type read like a missing key, except that
+  // `None` is what an `Option[_]` with a `default` reads from them.
+  for bad in ["null", "[]", "{}", "\"x\"", "1.5", "true"] {
+    let one = fn(key : String) { doc_of("{\"" + key + "\":" + bad + "}") }
+    if bad != "\"x\"" {
+      eq("text " + bad, one("text").text, "")
+      yes("optText " + bad, one("optText").opt_text is None)
+    }
+    if bad != "true" {
+      yes("yesNo " + bad, !one("yesNo").yes_no)
+    }
+    if bad != "1.5" {
+      eq("small " + bad, one("small").small.to_string(), "0")
+      yes("optSmall " + bad, one("optSmall").opt_small is None)
+      eq("big " + bad, one("big").big.to_string(), "0")
+      eq("real " + bad, fmt::show(one("real").real), "0.0")
+      eq("withDefault " + bad, one("withDefault").with_default.to_string(), "7")
+      yes("optDefault " + bad, one("optDefault").opt_default is None)
+    }
+    if bad != "{}" {
+      eq("in " + bad, fmt::show(one("in").inner), fmt::show(d.inner))
+      yes("optInner " + bad, one("optInner").opt_inner is None)
+      eq("dict " + bad, one("dict").dict.length().to_string(), "0")
+    }
+    if bad != "[]" {
+      eq("words " + bad, one("words").words.length().to_string(), "0")
+      yes("optWords " + bad, one("optWords").opt_words is None)
+      eq("leaves " + bad, one("leaves").leaves.length().to_string(), "0")
+      yes("optLeaves " + bad, one("optLeaves").opt_leaves is None)
+    }
+  }
+  yes("an empty list is there", doc_of("{\"optWords\":[],\"optLeaves\":[]}").opt_words is Some(_))
+  // Numbers.
+  for c in [
+    ("1.5", "1"),
+    ("-1.5", "-1"),
+    ("1e3", "1000"),
+    ("-0.0", "0"),
+    ("2147483647", "2147483647"),
+    ("2147483647.9", "2147483647"),
+    ("2147483648", "0"),
+    ("-2147483648", "-2147483648"),
+    ("-2147483649", "0"),
+    ("1e300", "0"),
+    ("\"12\"", "0"),
+  ] {
+    eq("Int " + c.0, doc_of("{\"small\":" + c.0 + "}").small.to_string(), c.1)
+  }
+  for c in [("2147483648", "2147483648"), ("-1.9", "-1"), ("1e18", "1000000000000000000"), ("1e19", "0"), ("-1e19", "0")] {
+    eq("Int64 " + c.0, doc_of("{\"big\":" + c.0 + "}").big.to_string(), c.1)
+  }
+  // `JsonValue` keeps an integer as one, a tree of `Double`s cannot.
+  eq("Int64 max", Doc::read_tree(Some(parsed("{\"big\":9223372036854775807}")), None).big.to_string(), "9223372036854775807")
+  // An array of scalars leaves out what it cannot read, an array of structs
+  // keeps a row for every element.
+  let l = doc_of("{\"words\":[\"a\",1,null,\"b\",[]],\"numbers\":[1,\"2\",3.7,null,1e300],\"leaves\":[{\"name\":\"a\"},null,3,[],{\"size\":2}]}")
+  eq("words", each(l.words, fn(x) { x }), "a b")
+  eq("numbers", each(l.numbers, fn(x) { x.to_string() }), "1 3")
+  eq("leaves", each(l.leaves, fn(x) { x.name + ":" + x.size.to_string() }), "a:0 :0 :0 :0 :2")
+  // Rows of an object: a value that cannot be read leaves its key out, unless it
+  // is an `Option[_]` or has a `default`.
+  let bad = "{\"a\":\"x\",\"b\":4,\"c\":null,\"d\":{\"name\":\"n\"},\"e\":[{\"size\":1},7]}"
+  let m = doc_of("{\"dict\":" + bad + ",\"scores\":" + bad + ",\"levels\":" + bad + ",\"named\":" + bad + ",\"bags\":" + bad + "}")
+  eq("dict", each(m.dict, fn(x) { x.key + "=" + x.value }), "a=x")
+  eq("scores", each(m.scores, fn(x) { x.key + "=" + (match x.value { Some(n) => n.to_string(); None => "None" }) }), "a=None b=4 c=None d=None e=None")
+  eq("levels", each(m.levels, fn(x) { x.key + "=" + x.value.to_string() }), "a=-1 b=4 c=-1 d=-1 e=-1")
+  eq("named", each(m.named, fn(x) { x.id + "=" + x.leaf.name }), "d=n")
+  eq("bags", each(m.bags, fn(x) { x.key + "=" + x.leaves.length().to_string() }), "e=2")
+  // A key given twice (`JsonValue` keeps both): the last counts, also a bad one.
+  let twice = json::JObj([
+    json::field("small", json::JInt(1L)),
+    json::field("text", json::JStr("a")),
+    json::field("small", json::JInt(2L)),
+    json::field("text", json::JInt(0L)),
+  ])
+  let t = Doc::read_tree(Some(twice), None)
+  eq("twice", t.small.to_string() + t.text, "2")
+  // Rows of an object with such a key: one row, with the last value, and none
+  // when that cannot be read.
+  let again = fn(last : json::JsonValue) {
+    json::JObj([json::field("k", json::JStr("old")), json::field("a", json::JStr("b")), json::field("k", last)])
+  }
+  let rows = fn(last : json::JsonValue) {
+    let r = Doc::read_tree(Some(json::JObj([json::field("dict", again(last)), json::field("scores", again(last))])), None)
+    each(r.dict, fn(x) { x.key + "=" + x.value }) + "|" +
+    each(r.scores, fn(x) { x.key + "=" + (match x.value { Some(n) => n.to_string(); None => "None" }) })
+  }
+  eq("a row twice, a text last", rows(json::JStr("new")), "a=b k=new|a=None k=None")
+  eq("a row twice, a number last", rows(json::JInt(123L)), "a=b|a=None k=123")
+  eq("a row twice, null last", rows(json::JNull), "a=b|a=None k=None")
+  // A `default` is evaluated only for a field that needs it.
+  FALLBACKS.clear()
+  Doc::read_tree(Some(parsed("{\"withDefault\":1}")), None)
+  eq("default not needed", FALLBACKS.length().to_string(), "0")
+  io_println(w, "values ok")
+}
+
+// ---- 2) both derives ---------------------------------------------------------
+
+fn both(w : World) -> Unit {
+  let texts = [
+    "{\"textA\":\"a\",\"numB\":-3,\"wideC\":9007199254740993,\"realD\":1.5,\"flagE\":true,\"itemsH\":[1,2],\"kidsI\":[]}",
+    "{\"textA\":\"\",\"numB\":0,\"wideC\":0,\"realD\":3,\"flagE\":false,\"dfltF\":4,\"optG\":null,\"itemsH\":[],\"kidsI\":[{\"textA\":\"k\",\"numB\":1,\"wideC\":2,\"realD\":-0.0,\"flagE\":true,\"optG\":\"y\",\"itemsH\":[],\"kidsI\":[]}],\"kidJ\":null,\"more\":[{}]}",
+  ]
+  for t in texts {
+    let read : Result[Both, json::DecodeError] = json::from_str(t)
+    let want = match read {
+      Ok(v) => v
+      Err(e) => panic(e.to_string())
+    }
+    eq("both derives", fmt::show(Both::read_tree(Some(parsed(t)), None)), fmt::show(want))
+    eq("written and read", fmt::show(Both::read_tree(Some(parsed(json::to_string(want))), None)), fmt::show(want))
+  }
+  io_println(w, "both derives ok")
+}
+
+// ---- 3) what is shared -------------------------------------------------------
+
+/// `o` with `v` under `key` (in its place, or a new last one).
+fn with_key(o : Node, key : String, v : Node) -> Node {
+  match o {
+    Node::Obj(es) => {
+      let out : Array[Option[(String, Node)]] = []
+      let mut found = false
+      for e in es {
+        match e {
+          Some(kv) if kv.0 == key => {
+            found = true
+            out.push(Some((key, v)))
+          }
+          _ => out.push(e)
+        }
+      }
+      if !found {
+        out.push(Some((key, v)))
+      }
+      Node::Obj(out.take_imm())
+    }
+    _ => o
+  }
+}
+
+fn rows_of(n : Node) -> Array[Node] {
+  match n {
+    Node::List(xs) => xs.to_array()
+    _ => []
+  }
+}
+
+fn list(xs : Array[Node]) -> Node {
+  Node::List(xs.copy().take_imm())
+}
+
+let SHARED : String = "{\"text\":\"t\",\"in\":{\"name\":\"i\"},\"optInner\":{\"name\":\"o\"},\"words\":[\"w\"],\"leaves\":[{\"name\":\"0\"},{\"name\":\"1\"},{\"name\":\"2\"}],\"kids\":[{\"text\":\"k0\",\"leaves\":[{\"name\":\"kl\"}]},{\"text\":\"k1\",\"in\":{\"name\":\"ki\"}}],\"named\":{\"a\":{\"name\":\"na\"},\"b\":{\"name\":\"nb\"}},\"dict\":{\"x\":\"y\"}}"
+
+fn shared(w : World) -> Unit {
+  let t0 = node(SHARED)
+  let d0 = Doc::read_tree(Some(t0), None)
+  yes("nothing changed: the same value", physical_equal(Doc::read_tree(Some(t0), Some((t0, d0))), d0))
+  // One scalar at the top: every part is the last one's.
+  let d1 = Doc::read_tree(Some(with_key(t0, "text", Node::Str("u"))), Some((t0, d0)))
+  eq("the change", d1.text, "u")
+  yes(
+    "a top scalar",
+    !physical_equal(d1, d0) && physical_equal(d1.inner, d0.inner) && physical_equal(un(d1.opt_inner), un(d0.opt_inner)) &&
+    physical_equal(d1.words, d0.words) && physical_equal(d1.leaves, d0.leaves) && physical_equal(d1.kids, d0.kids) &&
+    physical_equal(d1.named, d0.named) && physical_equal(d1.dict, d0.dict),
+  )
+  // One leaf two lists down: only what holds it is new.
+  let kids = rows_of(un(t0.child("kids")))
+  let k1 = with_key(kids[1], "in", node("{\"name\":\"kj\"}"))
+  let t2 = with_key(t0, "kids", list([kids[0], k1]))
+  let d2 = Doc::read_tree(Some(t2), Some((t0, d0)))
+  eq("the deep change", d2.kids[1].inner.name, "kj")
+  yes("its way up is new", !physical_equal(d2.kids, d0.kids) && !physical_equal(d2.kids[1], d0.kids[1]) && !physical_equal(d2.kids[1].inner, d0.kids[1].inner))
+  yes(
+    "the rest is not",
+    physical_equal(d2.kids[0], d0.kids[0]) && physical_equal(d2.kids[1].leaves, d0.kids[1].leaves) && physical_equal(d2.leaves, d0.leaves) &&
+    physical_equal(d2.inner, d0.inner) && physical_equal(d2.named, d0.named),
+  )
+  // One row of an object, and a key taken away and one put in front.
+  let named = un(t0.child("named"))
+  let d3 = Doc::read_tree(Some(with_key(t0, "named", with_key(named, "b", node("{\"name\":\"nc\"}")))), Some((t0, d0)))
+  yes("an object's row", physical_equal(d3.named[0], d0.named[0]) && d3.named[1].leaf.name == "nc")
+  let t4 = with_key(t0, "named", Node::Obj([Some(("z", node("{}"))), Some(("b", un(named.child("b"))))].take_imm()))
+  let d4 = Doc::read_tree(Some(t4), Some((t0, d0)))
+  yes("an object's row that moved", d4.named.length() == 2 && d4.named[0].id == "z" && physical_equal(d4.named[1], d0.named[1]))
+  // The same nodes under each other's keys, at the places they had.
+  let (na, nb) = (un(named.child("a")), un(named.child("b")))
+  let d5 = Doc::read_tree(Some(with_key(t0, "named", Node::Obj([Some(("b", na)), Some(("a", nb))].take_imm()))), Some((t0, d0)))
+  eq("rows with swapped keys", each(d5.named, fn(x) { x.id + "=" + x.leaf.name }), "b=na a=nb")
+  let t6 = Node::Obj([Some(("in", na)), Some(("optInner", nb))].take_imm())
+  let d6 = Doc::read_tree(Some(t6), None)
+  let d7 = Doc::read_tree(Some(Node::Obj([Some(("optInner", na)), Some(("in", nb))].take_imm())), Some((t6, d6)))
+  eq("fields with swapped keys", d7.inner.name + un(d7.opt_inner).name, "nbna")
+  // A key that was missing and still is keeps the value made for it.
+  let t8 = node("{\"text\":\"a\"}")
+  let d8 = Doc::read_tree(Some(t8), None)
+  let d9 = Doc::read_tree(Some(with_key(t8, "text", Node::Str("b"))), Some((t8, d8)))
+  yes("a missing struct and list", d9.text == "b" && physical_equal(d9.inner, d8.inner) && physical_equal(d9.leaves, d8.leaves))
+  // An array where an object comes, and back: no array is asked for a key.
+  let (as_list, as_object) = (node("{\"mid\":[1,2]}"), node("{\"mid\":{\"leaf\":{\"name\":\"ok\"}}}"))
+  for c in [(as_list, as_object), (as_object, as_list), (as_list, node("{\"mid\":{}}"))] {
+    let d = Outer::read_tree(Some(c.1), Some((c.0, Outer::read_tree(Some(c.0), None))))
+    eq("an array and an object", fmt::show(d), fmt::show(Outer::read_tree(Some(c.1), None)))
+  }
+  io_println(w, "shared ok")
+}
+
+/// Reads a list of `n` rows, then the list `change` makes of it. Returns how
+/// many of the new rows are old ones, and how often two nodes were compared.
+fn moved(n : Int, change : (Array[Node]) -> Array[Node]) -> (Int, Int) {
+  let rows : Array[Node] = []
+  for i in 0..<n {
+    rows.push(node("{\"name\":\"" + i.to_string() + "\"}"))
+  }
+  let calls = [0, 0]
+  let probe = fn(x : Node) { Probe::{ node: x, calls, lie: false, twice: false } }
+  let a = probe(list(rows))
+  let b = probe(list(change(rows.copy())))
+  let was = un(Leaf::read_tree_list(Some(a), None))
+  let now = un(Leaf::read_tree_list(Some(b), Some((a, was))))
+  let fresh = un(Leaf::read_tree_list(Some(b), None))
+  eq("moved rows", each(now, fn(x) { x.name + ":" + x.size.to_string() }), each(fresh, fn(x) { x.name + ":" + x.size.to_string() }))
+  let mut kept = 0
+  for r in now {
+    for o in was {
+      if physical_equal(r, o) {
+        kept += 1
+      }
+    }
+  }
+  (kept, calls[0])
+}
+
+fn lists(w : World) -> Unit {
+  let new_row = fn(i : Int) { node("{\"name\":\"new" + i.to_string() + "\"}") }
+  let n = 1000
+  let show = fn(label : String, change : (Array[Node]) -> Array[Node]) {
+    let (kept, calls) = moved(n, change)
+    io_println(w, "list " + label + ": " + kept.to_string() + " of " + n.to_string() + " old rows used again, " + calls.to_string() + " comparisons")
+  }
+  show("as it was, new array", fn(r) { r })
+  show("one row added at the end", fn(r) { r.push(new_row(0)); r })
+  show("one row put in front", fn(r) { r.insert(0, new_row(0)); r })
+  show("first row taken away", fn(r) { r.remove(0); r })
+  show("row 500 changed", fn(r) { r[500] = new_row(0); r })
+  show("row 700 moved to the front", fn(r) { let x = r.remove(700); r.insert(0, x); r })
+  show("reversed", fn(r) { let out : Array[Node] = []; for i in 0..<r.length() { out.push(r[r.length() - 1 - i]) }; out })
+  show("every row new", fn(r) { let out : Array[Node] = []; for i in 0..<r.length() { out.push(new_row(i)) }; out })
+}
+
+/// Reads an object of `n` keys, one with the same keys the other way round and
+/// each there twice, that one again as a new node, and the first again. Every key is asked for a few times, however many there
+/// are.
+fn many_keys(w : World) -> Unit {
+  for n in [16, 17, 20000] {
+    let one : Array[Option[(String, Node)]] = []
+    for i in 0..<n {
+      one.push(Some(("k" + i.to_string(), Node::Str("old"))))
+    }
+    let two : Array[Option[(String, Node)]] = []
+    for t in ["hidden", "new"] {
+      for i in 0..<n {
+        two.push(Some(("k" + (n - 1 - i).to_string(), Node::Str(t))))
+      }
+    }
+    let calls = [0, 0]
+    let probe = fn(es : Array[Option[(String, Node)]]) { Probe::{ node: Node::Obj(es.copy().take_imm()), calls, lie: false, twice: true } }
+    let (a, b) = (probe(one), probe(two))
+    let old = un(Word::read_tree_list(Some(a), None))
+    let new = un(Word::read_tree_list(Some(b), Some((a, old))))
+    let c = probe(two)
+    let kept = un(Word::read_tree_list(Some(c), Some((b, new))))
+    let back = un(Word::read_tree_list(Some(a), Some((c, kept))))
+    eq("rows of many keys", fmt::show_array([old.length(), new.length(), kept.length(), back.length()]), fmt::show_array([n, n, n, n]))
+    for i in 0..<n {
+      let k = "k" + (n - 1 - i).to_string()
+      yes("a row of many keys", new[i].key == k && new[i].value == "new" && physical_equal(kept[i], new[i]) && back[n - 1 - i].key == k && back[n - 1 - i].value == "old")
+    }
+    if n > 17 {
+      yes("keys asked for: " + calls[1].to_string(), calls[1] <= 30 * n)
+    }
+  }
+  io_println(w, "many keys ok")
+}
+
+// ---- 4) a tree that changes in place -----------------------------------------
+
+fn in_place(w : World) -> Unit {
+  let v = parsed(SHARED)
+  let d0 = Doc::read_tree(Some(v), None)
+  match json::obj_get(v, "leaves") {
+    Some(json::JArr(xs)) => {
+      xs[1] = json::JObj([json::field("name", json::JStr("changed"))])
+      let _ = xs.pop()
+    }
+    _ => panic("no leaves")
+  }
+  let d1 = Doc::read_tree(Some(v), Some((v, d0)))
+  eq("a changed JsonValue", d1.leaves[1].name, "changed")
+  eq("a changed JsonValue, all of it", fmt::show(d1), fmt::show(Doc::read_tree(Some(v), None)))
+  // The last tree gave the key twice: what was read is of the one that counted.
+  let mid = fn(fs : Array[json::JsonField]) { json::field("mid", json::JObj(fs)) }
+  let was = json::JObj([mid([]), mid([json::field("leaf", json::JObj([json::field("name", json::JStr("old"))]))])])
+  let now = json::JObj([mid([])])
+  let b0 = Outer::read_tree(Some(was), None)
+  eq("the last of two", b0.mid.leaf.name, "old")
+  eq("a key twice, then once", fmt::show(Outer::read_tree(Some(now), Some((was, b0)))), fmt::show(Outer::read_tree(Some(now), None)))
+  io_println(w, "in place ok")
+}
+
+// ---- 5) random changes -------------------------------------------------------
+
+struct Rng {
+  mut s : UInt64
+}
+
+fn Rng::below(self : Rng, n : Int) -> Int {
+  self.s = self.s ^ (self.s << 13UL)
+  self.s = self.s ^ (self.s >> 7UL)
+  self.s = self.s ^ (self.s << 17UL)
+  (self.s >> 33UL).to_int() % n
+}
+
+let KEYS : Array[String] = [
+  "text", "yesNo", "small", "big", "real", "optText", "optSmall", "withDefault", "optDefault", "local", "in", "optInner", "words", "numbers",
+  "optWords", "leaves", "optLeaves", "kids", "dict", "scores", "levels", "named", "bags", "name", "size", "value", "other",
+]
+
+fn any_node(r : Rng, depth : Int) -> Node {
+  let k = r.below(if depth > 0 { 10 } else { 6 })
+  if k == 0 {
+    Node::Null
+  } else if k == 1 {
+    Node::Flag(r.below(2) == 0)
+  } else if k == 2 {
+    Node::Num(r.below(9).to_double() / 2.0)
+  } else if k < 6 {
+    Node::Str("s" + r.below(9).to_string())
+  } else if k == 6 {
+    let xs : Array[Node] = []
+    for _ in 0..<r.below(5) {
+      xs.push(any_node(r, depth - 1))
+    }
+    list(xs)
+  } else {
+    any_object(r, depth - 1)
+  }
+}
+
+fn any_object(r : Rng, depth : Int) -> Node {
+  let mut o = Node::Obj(ImmArray::new())
+  for _ in 0..<(1 + r.below(12)) {
+    let key = KEYS[r.below(KEYS.length())]
+    o = with_key(o, key, fit(r, key, depth))
+  }
+  o
+}
+
+/// A value that mostly suits `key`.
+fn fit(r : Rng, key : String, depth : Int) -> Node {
+  if depth <= 0 || r.below(8) == 0 {
+    return any_node(r, depth)
+  }
+  if key == "in" || key == "optInner" {
+    return any_object(r, 0)
+  }
+  if ["leaves", "optLeaves", "kids", "words", "numbers", "optWords"].contains(key) {
+    let xs : Array[Node] = []
+    for _ in 0..<r.below(6) {
+      xs.push(if key == "kids" || key == "leaves" || key == "optLeaves" { any_object(r, depth - 1) } else { any_node(r, 0) })
+    }
+    return list(xs)
+  }
+  if ["dict", "scores", "levels", "named", "bags"].contains(key) {
+    return any_object(r, depth - 1)
+  }
+  any_node(r, 0)
+}
+
+/// `n` with one thing changed somewhere in it; all else is the same nodes.
+fn changed(r : Rng, n : Node, depth : Int) -> Node {
+  match n {
+    Node::Obj(es) => {
+      let k = r.below(8)
+      let i = if es.length() > 0 { r.below(es.length()) } else { 0 }
+      let out = es.to_array()
+      if out.length() == 0 || k == 0 {
+        let key = KEYS[r.below(KEYS.length())]
+        return with_key(n, key, fit(r, key, depth))
+      }
+      if k == 1 {
+        out[i] = None
+      } else if k == 2 {
+        let e = out.remove(i)
+        out.insert(r.below(out.length() + 1), e)
+      } else {
+        match out[i] {
+          Some(kv) => out[i] = Some((kv.0, if r.below(4) == 0 { fit(r, kv.0, depth) } else { changed(r, kv.1, depth - 1) }))
+          None => out.insert(i, None)
+        }
+      }
+      Node::Obj(out.take_imm())
+    }
+    Node::List(xs) => {
+      let out = xs.to_array()
+      let k = r.below(6)
+      if out.length() == 0 || k == 0 {
+        out.insert(r.below(out.length() + 1), any_node(r, depth))
+      } else if k == 1 {
+        out.remove(r.below(out.length()))
+      } else if k == 2 {
+        let x = out.remove(r.below(out.length()))
+        out.insert(r.below(out.length() + 1), x)
+      } else {
+        let i = r.below(out.length())
+        out[i] = changed(r, out[i], depth - 1)
+      }
+      list(out)
+    }
+    _ => any_node(r, depth)
+  }
+}
+
+/// `n` with some keys of its objects there again, before or after, with another
+/// value.
+fn doubled(r : Rng, n : Node, depth : Int) -> Node {
+  match n {
+    Node::Obj(es) => {
+      let out = es.to_array()
+      for _ in 0..<(if out.length() > 0 { r.below(8) } else { 0 }) {
+        match out[r.below(out.length())] {
+          Some(kv) => out.insert(r.below(out.length() + 1), Some((kv.0, fit(r, kv.0, depth))))
+          None => ()
+        }
+      }
+      if out.length() > 0 {
+        let i = r.below(out.length())
+        match out[i] {
+          Some(kv) => out[i] = Some((kv.0, doubled(r, kv.1, depth - 1)))
+          None => ()
+        }
+      }
+      Node::Obj(out.take_imm())
+    }
+    _ => n
+  }
+}
+
+/// `n` with a gap for each key that is there again further on.
+fn singled(n : Node) -> Node {
+  match n {
+    Node::Obj(es) => {
+      let seen : Map[String, Bool] = Map()
+      let out : Array[Option[(String, Node)]] = Array::make(es.length(), None)
+      let mut i = es.length()
+      while i > 0 {
+        i = i - 1
+        match es[i] {
+          Some(kv) => if !seen.contains(kv.0) {
+            seen[kv.0] = true
+            out[i] = Some((kv.0, singled(kv.1)))
+          }
+          None => ()
+        }
+      }
+      Node::Obj(out.take_imm())
+    }
+    Node::List(xs) => {
+      let out : Array[Node] = []
+      for x in xs {
+        out.push(singled(x))
+      }
+      list(out)
+    }
+    _ => n
+  }
+}
+
+/// `steps` random changes that also give keys twice, each read beside the last
+/// value; every read is what the tree without the hidden keys gives. Returns the
+/// most places an object of rows had.
+fn walk_twice(seed : UInt64, steps : Int) -> Int {
+  let r = Rng::{ s: seed }
+  let calls = [0, 0]
+  let mut most = 0
+  let mut tree = any_object(r, 4)
+  let mut was = Probe::{ node: tree, calls, lie: false, twice: true }
+  let mut value = Doc::read_tree(Some(was), None)
+  for step in 0..<steps {
+    // Objects grow with each key given twice: start again now and then.
+    tree = if step % 10 == 9 { any_object(r, 4) } else { doubled(r, changed(r, tree, 4), 4) }
+    let now = Probe::{ node: tree, calls, lie: false, twice: true }
+    value = Doc::read_tree(Some(now), Some((was, value)))
+    was = now
+    let want = fmt::show(Doc::read_tree(Some(singled(tree)), None))
+    eq("keys given twice", fmt::show(value), want)
+    eq("keys given twice, from nothing", fmt::show(Doc::read_tree(Some(now), None)), want)
+    match now.child("dict") {
+      Some(d) => most = most.max(d.places())
+      None => ()
+    }
+  }
+  most
+}
+
+/// `steps` random changes, each read beside the last value; returns how often
+/// that was not what a read from nothing gives.
+fn walk(seed : UInt64, steps : Int, lie : Bool) -> Int {
+  let r = Rng::{ s: seed }
+  let calls = [0, 0]
+  let mut wrong = 0
+  let mut tree = any_object(r, 4)
+  let mut was = Probe::{ node: tree, calls, lie, twice: false }
+  let mut value = Doc::read_tree(Some(was), None)
+  for _ in 0..<steps {
+    for _ in 0..<(1 + r.below(3)) {
+      tree = changed(r, tree, 4)
+    }
+    let now = Probe::{ node: tree, calls, lie, twice: false }
+    value = Doc::read_tree(Some(now), Some((was, value)))
+    was = now
+    let fresh = Doc::read_tree(Some(tree), None)
+    if fmt::show(value) != fmt::show(fresh) {
+      wrong += 1
+      value = Doc::read_tree(Some(now), None)
+    }
+  }
+  wrong
+}
+
+fn random(w : World) -> Unit {
+  let mut wrong = 0
+  let mut lied = 0
+  for seed in 1..<21 {
+    wrong += walk(seed.to_int64().to_uint64() * 7919UL, 100, false)
+    lied += walk(seed.to_int64().to_uint64() * 7919UL, 100, true)
+  }
+  eq("random changes, wrong", wrong.to_string(), "0")
+  // The same changes with an `is_same` that is wrong: the comparison sees it.
+  yes("a wrong is_same goes unseen", lied > 100)
+  let mut most = 0
+  for seed in 1..<21 {
+    most = most.max(walk_twice(seed.to_int64().to_uint64() * 7919UL, 100))
+  }
+  yes("no object of rows is large", most > 16)
+  io_println(w, "random ok")
+}
+
+pub fn main(w : World) -> Int {
+  values(w)
+  both(w)
+  shared(w)
+  lists(w)
+  many_keys(w)
+  in_place(w)
+  random(w)
+  0
+}

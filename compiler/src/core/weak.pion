@@ -1,0 +1,3395 @@
+///|
+// =============================================================================
+// `Strong[T]` / `Weak[T]` — deterministic single-threaded weak references
+// (SPEC.md §4.1.2). Zero bytes in `libpionrt.a`: everything below is type
+// checking plus a handful of inline QBE instructions shared by Native and Wasm32.
+//
+// Runtime layout (both `PION_TAG_STRUCT`):
+//   control block `cb` = the value of a `Weak[T]` (16 B, `drop_fn = 0`):
+//     +0  alive : l   (1 while a `Strong[T]` exists, 0 afterwards)
+//     +8  val   : l   (`qbe_as_l` encoding of `T`; 0 once dead)
+//   strong cell = the value of a `Strong[T]` (8 B, `drop_fn = $pion_drop_strong_*`):
+//     +0  cb : l      (owns one reference to `cb`)
+// Cloning a `Strong[T]` retains the strong cell, so its refcount is the strong
+// count; `cb`'s refcount is the weak count plus one. `cb` never drops `val`: the
+// strong cell's destructor does, after marking `cb` dead.
+// =============================================================================
+
+///|
+/// `Strong` / `Weak` name the built-in handles unless the package declares a
+/// struct or enum, or imports a package, under that name. Default arguments of an
+/// imported function keep their own package's meaning.
+fn tc_is_weak_builtin_name(tc : TypeChecker, name : String) -> Bool {
+  (name == "Strong" || name == "Weak") &&
+  (tc.in_imported_default_arg ||
+  (!tc.structs.contains(name) &&
+  !tc.enums.contains(name) &&
+  !tc.import_aliases.contains(name)))
+}
+
+///|
+/// Parser hook: remembers that the file writes `Strong` / `Weak` / `Mutex` as a type or path.
+fn p_note_handle_name(p : Parser, name : String) -> Unit {
+  if name == "Strong" {
+    p.handle_mask = p.handle_mask | 1
+  } else if name == "Weak" {
+    p.handle_mask = p.handle_mask | 2
+  } else if name == "Mutex" {
+    p.has_owner_decl = true
+  }
+}
+
+///|
+/// Built-in handle names `pkg` uses (bit 0 `Strong`, bit 1 `Weak`), minus those it
+/// declares or imports itself. Purely syntactic, so it does not depend on which
+/// files were type-checked or on whether bodies were loaded.
+fn pkg_handle_mask(pkg : Package) -> Int {
+  let mut mask = 0
+  let mut i = 0
+  while i < pkg.files.length() {
+    mask = mask | pkg.files[i].handle_mask
+    i = i + 1
+  }
+  if mask == 0 {
+    return 0
+  }
+  i = 0
+  while i < pkg.files.length() {
+    let f = pkg.files[i]
+    let mut k = 0
+    while k < f.imports.length() {
+      mask = drop_handle_name(mask, f.imports[k].alias_name)
+      k = k + 1
+    }
+    k = 0
+    while k < f.decls.length() {
+      match f.decls[k] {
+        DStruct(sd) => mask = drop_handle_name(mask, sd.name)
+        DEnum(ed) => mask = drop_handle_name(mask, ed.name)
+        _ => ()
+      }
+      k = k + 1
+    }
+    i = i + 1
+  }
+  mask
+}
+
+///|
+/// Compiler-only comment recording `mask` in generated signature and stub texts,
+/// which lose the bodies: dependents' release points and `Send` checks, and those of
+/// the package's other files, depend on it.
+let HANDLE_MARK : String = "// @pion-uses-handles "
+
+///|
+fn handle_mark_line(mask : Int) -> String {
+  if mask == 0 { "" } else { HANDLE_MARK + mask.to_string() + "\n" }
+}
+
+///|
+/// The mask of a marker at offset `at` of `text`, or 0.
+fn handle_mark_at(text : String, at : Int) -> Int {
+  let d = at + HANDLE_MARK.length()
+  if d < text.length() && lex_eq_at(text, at, HANDLE_MARK) {
+    (text.code_unit_at(d) - 48) & 3
+  } else {
+    0
+  }
+}
+
+///|
+/// Package mask of merged per-file signatures (`pkg_handle_mask` without imports,
+/// which that path does not have).
+fn sig_entries_handle_mask(raw : Int, entries : Array[SigEntry]) -> Int {
+  let mut mask = raw
+  let mut i = 0
+  while i < entries.length() && mask != 0 {
+    let e = entries[i]
+    if e.kind == "struct" || e.kind == "enum" {
+      mask = drop_handle_name(mask, e.name)
+    }
+    i = i + 1
+  }
+  mask
+}
+
+///|
+fn drop_handle_name(mask : Int, name : String) -> Int {
+  if name == "Strong" {
+    mask & 2
+  } else if name == "Weak" {
+    mask & 1
+  } else {
+    mask
+  }
+}
+
+///|
+/// Whether this package or anything it imports uses the handles.
+fn tc_graph_uses_handles(tc : TypeChecker) -> Bool {
+  if tc.uses_handles {
+    return true
+  }
+  let mut i = 0
+  while i < tc.all_imported_pkg_names.length() {
+    match tc.all_imported_pkgs.get(tc.all_imported_pkg_names[i]) {
+      Some(ip) => if ip.tc.uses_handles { return true }
+      None => ()
+    }
+    i = i + 1
+  }
+  false
+}
+
+///|
+/// The built-in static paths of this module.
+fn is_weak_static_path(qual : String, mem : String) -> Bool {
+  (qual == "Strong" && mem == "new") || (qual == "Weak" && mem == "empty")
+}
+
+///|
+/// Resolves `Strong[T]` / `Weak[T]` in type position.
+fn resolve_weak_type(
+  tc : TypeChecker,
+  name : String,
+  args : Array[Ty],
+  sp : Span,
+) -> Ty {
+  if args.length() != 1 {
+    tc_err(
+      tc,
+      sp,
+      "E_ARITY_MISMATCH",
+      "`" + name + "` expects 1 type argument, found " + args.length().to_string(),
+      "1 type arg",
+      args.length().to_string() + " type args",
+      "write `" + name + "[T]` with 1 type argument",
+    )
+    return TError
+  }
+  if name == "Strong" { TStrong(args[0]) } else { TWeak(args[0]) }
+}
+
+///|
+/// How a value relates to the single-threaded handles: it cannot hold one, its type
+/// hides what it holds (closure, `dyn Trait`, type parameter), or it holds one.
+let CROSS_PLAIN : Int = 0
+
+///|
+let CROSS_OPAQUE : Int = 1
+
+///|
+let CROSS_HANDLE : Int = 2
+
+///|
+/// A parameter needed at a boundary. Under a Channel or Mutex, only visible
+/// handles matter because insertion already checked hidden handles.
+pub struct CrossParam {
+  name : String
+  opaque : Bool
+}
+
+///|
+/// Classifies `t`, written in package `pkg` (`""`: names as `tc` sees them). Type
+/// arguments are scanned where they are written and each declaration's fields once
+/// by name (its type parameters do not count there), so recursive generics that grow
+/// their argument terminate. Declarations of imported packages are read in their own
+/// package, private ones included. An element type that inference has not filled in
+/// yet may still become a handle.
+fn ty_cross_class(
+  tc : TypeChecker,
+  t : Ty,
+  in_decl : Bool,
+  seen : Map[String, Bool],
+  pkg~ : String = "",
+  params~ : Option[Array[CrossParam]] = None,
+  opaque~ : Bool = true,
+) -> Int {
+  match t {
+    TStrong(_) | TWeak(_) | TScope => CROSS_HANDLE
+    TFn(_, _) | TDynTrait(_) => CROSS_OPAQUE
+    TParam(name) => if in_decl || str_arr_contains(tc.cur_send_tparams, name) {
+      CROSS_PLAIN
+    } else {
+      match params {
+        Some(ps) => {
+          ps.push(CrossParam::{ name: name, opaque: opaque })
+          CROSS_PLAIN
+        }
+        None => CROSS_OPAQUE
+      }
+    }
+    TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) =>
+      tys_cross_class(tc, [e], in_decl, seen, pkg, params, opaque)
+    // Whatever is inside was checked on its way in.
+    TChannel(e) | TMutex(e) =>
+      if ty_cross_class(tc, e, in_decl, seen.copy(), pkg=pkg, params=params, opaque=false) == CROSS_HANDLE { CROSS_HANDLE } else { CROSS_PLAIN }
+    TResult(a, b) | TMap(a, b) => tys_cross_class(tc, [a, b], in_decl, seen, pkg, params, opaque)
+    TTuple(es) => tys_cross_class(tc, es, in_decl, seen, pkg, params, opaque)
+    TStruct(name, args) | TEnum(name, args) => {
+      let mut c = tys_cross_class(tc, args, in_decl, seen, pkg, params, opaque)
+      let qname = if pkg == "" || has_qual_sep(name) { name } else { pkg + "::" + name }
+      if c == CROSS_HANDLE || seen.contains(qname) {
+        return c
+      }
+      if tc.in_pass3 && tc.decl_cross.get(qname) is Some(k) { return int_max(c, k) }
+      let first = seen.length() == 0
+      let mut d = CROSS_PLAIN
+      seen.set(qname, true)
+      let qp = split_qual_name(qname)
+      let (dtc, dname, dpkg) = if qp.prefix == "" || qp.prefix == tc.pkg_name {
+        (tc, qp.name, "")
+      } else {
+        match resolve_decl_pkg(tc, qp.prefix) {
+          Some(ip) => (ip.tc, qp.name, ip.name)
+          None => (tc, qname, "")
+        }
+      }
+      match dtc.structs.get(dname) {
+        Some(si) => d = tys_cross_class(tc, si.field_tys, true, seen, dpkg, None, opaque)
+        None => ()
+      }
+      match dtc.enums.get(dname) {
+        Some(ei) => {
+          let mut vi = 0
+          while vi < ei.variants.length() && d != CROSS_HANDLE {
+            d = int_max(d, tys_cross_class(tc, ei.variants[vi].field_tys, true, seen, dpkg, None, opaque))
+            vi = vi + 1
+          }
+        }
+        None => ()
+      }
+      // Nothing was passed over as seen before: this is the class of the declaration.
+      if first && tc.in_pass3 { tc.decl_cross.set(qname, d) }
+      int_max(c, d)
+    }
+    _ => CROSS_PLAIN
+  }
+}
+
+///|
+/// The package a canonical (or `@canon:`) type prefix names.
+fn resolve_decl_pkg(tc : TypeChecker, prefix : String) -> Option[ImportedPkg] {
+  if starts_with_str(prefix, "@canon:") {
+    resolve_alias_pkg(tc, prefix)
+  } else {
+    lookup_imported_pkg_transitive(tc, prefix)
+  }
+}
+
+///|
+fn int_max(a : Int, b : Int) -> Int {
+  if a > b { a } else { b }
+}
+
+///|
+/// Worst class of the component types `tys`; an open one counts as opaque.
+fn tys_cross_class(
+  tc : TypeChecker,
+  tys : Array[Ty],
+  in_decl : Bool,
+  seen : Map[String, Bool],
+  pkg : String,
+  params : Option[Array[CrossParam]],
+  opaque : Bool,
+) -> Int {
+  let mut c = CROSS_PLAIN
+  let mut i = 0
+  while i < tys.length() && c != CROSS_HANDLE {
+    let ci = match tys[i] {
+      TError => CROSS_OPAQUE
+      t => ty_cross_class(tc, t, in_decl, seen, pkg=pkg, params=params, opaque=opaque)
+    }
+    c = int_max(c, ci)
+    i = i + 1
+  }
+  c
+}
+
+///|
+fn cross_params_add(tc : TypeChecker, fn_key : String, params : Array[CrossParam]) -> Bool {
+  if fn_key == "" || params.length() == 0 { return false }
+  let known = match tc.cross_params.get(fn_key) {
+    Some(ps) => ps
+    None => {
+      let ps : Array[CrossParam] = []
+      tc.cross_params.set(fn_key, ps)
+      tc.cross_param_keys.push(fn_key)
+      ps
+    }
+  }
+  let mut changed = false
+  for param in params {
+    let mut i = 0
+    while i < known.length() && known[i].name != param.name { i = i + 1 }
+    if i == known.length() {
+      known.push(param)
+      changed = true
+    } else if param.opaque && !known[i].opaque {
+      known[i] = param
+      changed = true
+    }
+  }
+  changed
+}
+
+///|
+/// At a boundary, defer the part of the check that depends on the current
+/// generic function's parameters. Fixed handles and opaque values still count.
+fn boundary_ty_cross_class(tc : TypeChecker, t : Ty, opaque~ : Bool = true) -> Int {
+  if tc.cur_fn_key == "" || !ty_has_tparam(t) {
+    return ty_cross_class(tc, t, false, Map([]))
+  }
+  let ps : Array[CrossParam] = []
+  let c = ty_cross_class(tc, t, false, Map([]), params=Some(ps), opaque=opaque)
+  let _ = cross_params_add(tc, tc.cur_fn_key, ps)
+  c
+}
+
+///|
+fn cross_param_at_call(tc : TypeChecker, u : EqUse) -> Option[CrossParam] {
+  match tc.cross_params.get(u.callee_key) {
+    Some(ps) => {
+      for p in ps {
+        if p.name == u.tparam { return Some(p) }
+      }
+    }
+    None => ()
+  }
+  None
+}
+
+///|
+fn tc_record_custom_eq_cross_uses(tc : TypeChecker, caller_key : String, t : Ty, sp : Span) -> Unit {
+  if ty_has_nominal(t) && !ty_has_unresolved(t) && !eq_has_expansive_cycle(tc, t, true) {
+    tc_push_custom_eq_cross_uses(tc, caller_key, t, sp, Map([]))
+  }
+}
+
+///|
+fn tc_push_custom_eq_cross_uses(tc : TypeChecker, caller_key : String, t : Ty, sp : Span, visited : Map[String, Bool]) -> Unit {
+  match t {
+    TOption(e) | TArray(e) | TFixedArray(e) | TImmArray(e) =>
+      tc_push_custom_eq_cross_uses(tc, caller_key, e, sp, visited)
+    TResult(a, b) => {
+      tc_push_custom_eq_cross_uses(tc, caller_key, a, sp, visited)
+      tc_push_custom_eq_cross_uses(tc, caller_key, b, sp, visited)
+    }
+    TTuple(es) => {
+      for e in es { tc_push_custom_eq_cross_uses(tc, caller_key, e, sp, visited) }
+    }
+    TStruct(name, args) | TEnum(name, args) => {
+      let key = tc_eq_ty_key(t)
+      if visited.contains(key) { return }
+      visited.set(key, true)
+      match tc_lookup_builtin_eq_impl(tc, name) {
+        Some(ii) => {
+          match ii.methods.get("equal") {
+            Some(fi) => {
+              let callee_key = span_key(fi.decl.span)
+              for i, tp in ii.target_param_names {
+                if i < args.length() {
+                  tc.eq_uses.push(EqUse::{
+                    caller_key: caller_key, callee_key: callee_key,
+                    callee_name: name + "::equal", tparam: tp, concrete: args[i],
+                    caller_is_verify: false, callee_is_verify_opaque: fi.decl.is_verify_opaque, span: sp,
+                  })
+                  if (i < ii.target_param_bounds.length() && str_arr_contains(ii.target_param_bounds[i], "@builtin:Eq")) ||
+                    eq_tparams_has(tc, callee_key, tp) {
+                    tc_push_custom_eq_cross_uses(tc, caller_key, args[i], sp, visited)
+                  }
+                }
+              }
+            }
+            None => ()
+          }
+          return
+        }
+        None => ()
+      }
+      match tc_lookup_struct_info(tc, name) {
+        Some(si) if si.decl.derive_eq => {
+          let subst = make_subst(si.decl.type_params, args)
+          for field in si.field_tys {
+            tc_push_custom_eq_cross_uses(tc, caller_key, subst_ty(field, subst), sp, visited)
+          }
+        }
+        _ => ()
+      }
+      match tc_lookup_enum_info_qualified(tc, name) {
+        Some(ei) if ei.decl.derive_eq => {
+          let subst = make_subst(ei.decl.type_params, args)
+          for variant in ei.variants {
+            for field in variant.field_tys {
+              tc_push_custom_eq_cross_uses(tc, caller_key, subst_ty(field, subst), sp, visited)
+            }
+          }
+        }
+        _ => ()
+      }
+    }
+    _ => ()
+  }
+}
+
+///|
+/// Whether no `Channel`/`Mutex` is written in the fields of the declared type
+/// `name` or of any type they name. Type arguments are left to
+/// `ty_has_no_shared_container`.
+fn decl_has_no_shared_container(tc : TypeChecker, name : String) -> Bool {
+  if !tc.in_pass3 { return false }
+  if tc.no_shared_container_cache.get(name) is Some(r) { return r }
+  let names = [name]
+  let seen : Map[String, Bool] = Map([(name, true)])
+  let mut i = 0
+  let mut none = true
+  while none && i < names.length() {
+    let tys : Array[Ty] = []
+    if tc_lookup_struct_info(tc, names[i]) is Some(si) { for x in si.field_tys { tys.push(x) } }
+    if tc_lookup_enum_info_qualified(tc, names[i]) is Some(ei) {
+      for v in ei.variants { for x in v.field_tys { tys.push(x) } }
+    }
+    while none && tys.length() > 0 {
+      match tys.pop() {
+        Some(TChannel(_)) | Some(TMutex(_)) => none = false
+        Some(TArray(e)) | Some(TFixedArray(e)) | Some(TImmArray(e)) | Some(TOption(e)) | Some(TStrong(e)) | Some(TWeak(e)) => tys.push(e)
+        Some(TMap(a, b)) | Some(TResult(a, b)) => { tys.push(a); tys.push(b) }
+        Some(TFn(ps, ret)) => { for x in ps { tys.push(x) }; tys.push(ret) }
+        Some(TTuple(es)) => { for x in es { tys.push(x) } }
+        Some(TStruct(n, args)) | Some(TEnum(n, args)) => {
+          for x in args { tys.push(x) }
+          if tc.no_shared_container_cache.get(n) is Some(r) {
+            none = r
+          } else if !seen.contains(n) {
+            seen.set(n, true)
+            names.push(n)
+          }
+        }
+        _ => ()
+      }
+    }
+    i = i + 1
+  }
+  // Every type reached is as clean as `name`; only `name` is known to hold one.
+  if none { for n in names { tc.no_shared_container_cache.set(n, true) } } else { tc.no_shared_container_cache.set(name, false) }
+  none
+}
+
+///|
+/// Whether no `Channel`/`Mutex` can be reached from `t`: none in it, in its type
+/// arguments, or in the fields of any declared type either names.
+fn ty_has_no_shared_container(tc : TypeChecker, t : Ty) -> Bool {
+  match t {
+    TChannel(_) | TMutex(_) => false
+    TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) | TStrong(e) | TWeak(e) => ty_has_no_shared_container(tc, e)
+    TMap(a, b) | TResult(a, b) => ty_has_no_shared_container(tc, a) && ty_has_no_shared_container(tc, b)
+    TFn(ps, ret) => {
+      for p in ps { if !ty_has_no_shared_container(tc, p) { return false } }
+      ty_has_no_shared_container(tc, ret)
+    }
+    TTuple(es) => {
+      for e in es { if !ty_has_no_shared_container(tc, e) { return false } }
+      true
+    }
+    TStruct(name, args) | TEnum(name, args) => {
+      if !decl_has_no_shared_container(tc, name) { return false }
+      for a in args { if !ty_has_no_shared_container(tc, a) { return false } }
+      true
+    }
+    _ => true
+  }
+}
+
+///|
+/// Check shared containers even when an annotation or a constructor did not
+/// supply their final element type at the point where it was first checked.
+fn check_shared_containers_in_ty(tc : TypeChecker, t : Ty, sp : Span, seen : Map[String, Bool], active~ : Map[String, Bool] = Map([])) -> Unit {
+  match t {
+    TChannel(e) | TMutex(e) => {
+      let _ = check_weak_stays_local(tc, e, sp, "shared container cannot hold this type")
+    }
+    TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) | TStrong(e) | TWeak(e) =>
+      check_shared_containers_in_ty(tc, e, sp, seen, active=active)
+    TMap(a, b) | TResult(a, b) => {
+      check_shared_containers_in_ty(tc, a, sp, seen, active=active)
+      check_shared_containers_in_ty(tc, b, sp, seen, active=active)
+    }
+    TFn(ps, ret) => {
+      for p in ps { check_shared_containers_in_ty(tc, p, sp, seen, active=active) }
+      check_shared_containers_in_ty(tc, ret, sp, seen, active=active)
+    }
+    TTuple(es) => {
+      for e in es { check_shared_containers_in_ty(tc, e, sp, seen, active=active) }
+    }
+    TStruct(name, args) | TEnum(name, args) => {
+      // Nothing below such a type can report or record anything, so leaving it
+      // out of `seen` cannot change the walk of a type that does. A clean
+      // declaration with an unclean argument is walked in full: what it puts in
+      // `seen`, and when, decides where the `active` cut below falls.
+      if ty_has_no_shared_container(tc, t) { return }
+      let key = tc_eq_ty_key(t)
+      if seen.contains(key) { return }
+      for arg in args { check_shared_containers_in_ty(tc, arg, sp, seen, active=active) }
+      // A recursive generic can grow its arguments on each field expansion.
+      // Stop at a repeated declaration on this path after scanning its arguments.
+      if active.contains(name) { return }
+      seen.set(key, true)
+      active.set(name, true)
+      match tc_lookup_struct_info(tc, name) {
+        Some(si) => {
+          let subst = make_subst(si.decl.type_params, args)
+          for f in si.field_tys { check_shared_containers_in_ty(tc, subst_ty(f, subst), sp, seen, active=active) }
+        }
+        None => ()
+      }
+      match tc_lookup_enum_info_qualified(tc, name) {
+        Some(ei) => {
+          let subst = make_subst(ei.decl.type_params, args)
+          for variant in ei.variants {
+            for f in variant.field_tys { check_shared_containers_in_ty(tc, subst_ty(f, subst), sp, seen, active=active) }
+          }
+        }
+        None => ()
+      }
+      active.remove(name)
+    }
+    _ => ()
+  }
+}
+
+///|
+fn check_generic_shared_signature(tc : TypeChecker, fi : FnInfo) -> Unit {
+  for i, t in fi.param_tys {
+    if ty_has_tparam(t) { check_shared_containers_in_ty(tc, t, fi.decl.params[i].span, Map([])) }
+  }
+  if ty_has_tparam(fi.ret_ty) {
+    check_shared_containers_in_ty(tc, fi.ret_ty, type_expr_span(fi.decl.ret_ty), Map([]))
+  }
+}
+
+///|
+/// Class of the local `name`: that of the closure literal it is bound to, if any.
+fn binding_cross_class(tc : TypeChecker, b : VarBinding, params : Option[Array[CrossParam]]) -> Int {
+  let k = span_idx_lookup_base(tc.span_idx, b.decl_span)
+  if !b.is_mut && k >= 0L {
+    match tc.closure_cross.get(k) {
+      Some((c, ps)) => {
+        match params {
+          Some(out) => {
+            for p in ps { out.push(p) }
+          }
+          None => ()
+        }
+        return c
+      }
+      None => ()
+    }
+  }
+  ty_cross_class(tc, b.ty, false, Map([]), params=params)
+}
+
+///|
+/// Class of a closure literal: the worst of its captures.
+fn closure_cross_class(tc : TypeChecker, env : Env, params : Array[Param], body : Array[Stmt], cross_params : Option[Array[CrossParam]]) -> Int {
+  let locals : Map[String, Bool] = Map([])
+  let mut i = 0
+  while i < params.length() {
+    locals.set(params[i].name, true)
+    i = i + 1
+  }
+  let caps : Array[CaptureInfo] = []
+  collect_stmts_captures(body, locals, caps)
+  let mut c = CROSS_PLAIN
+  i = 0
+  while i < caps.length() && c != CROSS_HANDLE {
+    match env_lookup(env, caps[i].name) {
+      // A captured `Scope` is refused on its own (`tc_check_scope_captures`).
+      Some(b) => if !ty_holds_scope(b.ty) { c = int_max(c, binding_cross_class(tc, b, cross_params)) }
+      None => ()
+    }
+    i = i + 1
+  }
+  c
+}
+
+///|
+/// `let name = fn(...) { ... }`: remembers what the closure captures.
+fn note_closure_let(tc : TypeChecker, env : Env, init : Expr, is_mut : Bool, sp : Span) -> Unit {
+  match init {
+    EClosure(params, _, body, _) if !is_mut && (tc.cur_fn_key != "" || tc_graph_uses_handles(tc)) => {
+      let ps : Array[CrossParam] = []
+      let c = closure_cross_class(tc, env, params, body, if tc.cur_fn_key == "" { None } else { Some(ps) })
+      tc.closure_cross.set(span_idx_intern_base(tc.span_idx, sp), (c, ps))
+    }
+    _ => ()
+  }
+}
+
+///|
+/// Class of the expression `e` of type `t` handed to another thread. A function
+/// value is known when it is a closure literal, an immutable local bound to one, or
+/// a named function; everything else is judged by type.
+fn expr_cross_class(tc : TypeChecker, env : Env, e : Expr, t : Ty) -> Int {
+  let ps : Array[CrossParam] = []
+  let params = if tc.cur_fn_key == "" { None } else { Some(ps) }
+  let c = expr_cross_class_rec(tc, env, e, t, params)
+  let _ = cross_params_add(tc, tc.cur_fn_key, ps)
+  c
+}
+
+///|
+fn expr_cross_class_rec(tc : TypeChecker, env : Env, e : Expr, t : Ty, params : Option[Array[CrossParam]]) -> Int {
+  match e {
+    EMove(inner, _) => expr_cross_class_rec(tc, env, inner, t, params)
+    EClosure(ps, _, body, _) => closure_cross_class(tc, env, ps, body, params)
+    EIdent(name, _) =>
+      match env_lookup(env, name) {
+        Some(b) => binding_cross_class(tc, b, params)
+        None =>
+          if tc_is_named_thread_fn(tc, name) {
+            CROSS_PLAIN
+          } else {
+            ty_cross_class(tc, t, false, Map([]), params=params)
+          }
+      }
+    EPath(q, m, _) => {
+      if expr_is_named_thread_fn(tc, q, m) { CROSS_PLAIN } else { ty_cross_class(tc, t, false, Map([]), params=params) }
+    }
+    _ => ty_cross_class(tc, t, false, Map([]), params=params)
+  }
+}
+
+///|
+fn tc_is_named_thread_fn(tc : TypeChecker, name : String) -> Bool {
+  tc.fns.contains(name) || tc.extern_fns.contains(name) || tc.static_clo_consts.contains(name)
+}
+
+///|
+fn expr_is_named_thread_fn(tc : TypeChecker, q : String, m : String) -> Bool {
+  match resolve_alias_pkg(tc, q) {
+    Some(ip) => tc_is_named_thread_fn(ip.tc, m)
+    None => {
+      if tc.methods.contains(q + "::" + m) { return true }
+      let (p1, ty_part) = mg_split_first_qual(q)
+      if p1.length() > 0 && ty_part.length() > 0 && resolve_alias_pkg(tc, p1) is Some(ip) {
+        return ip.tc.methods.contains(ty_part + "::" + m)
+      }
+      false
+    }
+  }
+}
+
+///|
+/// Reports `E_NOT_SEND` and returns true when a value of class `c` must not reach
+/// another thread: it holds a handle, or it may hide one and the package graph uses
+/// handles. `what` describes the attempt.
+fn check_cross_class(tc : TypeChecker, c : Int, t : Ty, sp : Span, what : String) -> Bool {
+  if c == CROSS_PLAIN || (c == CROSS_OPAQUE && !tc_graph_uses_handles(tc)) {
+    return false
+  }
+  if c == CROSS_HANDLE && ty_holds_scope(t) {
+    if !tc_scope_escape_reported(tc, sp) { tc_err_scope_escape(tc, sp, what, ty_to_string(t), SCOPE_ESCAPE_CARRY_FIX) }
+  } else if c == CROSS_HANDLE {
+    tc_err(
+      tc,
+      sp,
+      "E_NOT_SEND",
+      what + ": `Strong` / `Weak` handles belong to one thread, even with `move`",
+      "Send",
+      ty_to_string(t),
+      tc_not_send_hint(
+        tc,
+        t,
+        "keep `Strong` / `Weak` on the thread that created them and share plain `Send` data (e.g. an id) instead",
+        handles=true,
+      ),
+    )
+  } else {
+    tc_err(
+      tc,
+      sp,
+      "E_NOT_SEND",
+      what + ": its type may hide a `Strong` / `Weak` handle, which belongs to one thread",
+      "Send",
+      ty_to_string(t),
+      "pass a closure literal (or an immutable local bound to one) or a named function, or share plain `Send` data instead",
+    )
+  }
+  true
+}
+
+///|
+/// `check_cross_class` for types that visibly contain a handle only.
+fn check_weak_stays_local(tc : TypeChecker, t : Ty, sp : Span, what : String) -> Bool {
+  boundary_ty_cross_class(tc, t, opaque=false) == CROSS_HANDLE &&
+  check_cross_class(tc, CROSS_HANDLE, t, sp, what)
+}
+
+///|
+/// Checks a new `Channel` / `Mutex` of type `t`. An element type that stays open
+/// (`Mutex::new([])` without an annotation) would accept a handle later on, so where
+/// handles exist it must be written out.
+fn check_shared_new(tc : TypeChecker, t : Ty, sp : Span, what : String) -> Unit {
+  if !check_weak_stays_local(tc, t, sp, "`" + what + "` cannot hold this value") &&
+    ty_has_unresolved(t) &&
+    tc_graph_uses_handles(tc) {
+    tc_err(
+      tc,
+      sp,
+      "E_MISSING_TYPE",
+      "cannot infer the element type of this `" + what + "`, which must not hold `Strong` / `Weak`",
+      what + "[T]",
+      what + "[?]",
+      "annotate the binding, e.g. `let x : " + what + "[T] = " + what + "::new(...)`",
+    )
+  }
+}
+
+///|
+let MUTEX_CALL_DIAG : String = "this call may store this non-Send value in one guarded by a `Mutex`"
+
+///|
+let MUTEX_ALIAS_DIAG : String = "cannot put this non-Send value in a `Mutex`: value may be aliased"
+
+///|
+/// Checks the value put into a `Mutex`: every way into one ends here. Only a plain function value
+/// can be vouched for by its literal: anything else may be changed in place later. `same_guard`:
+/// inside a callback, all that `e` can be or hold belongs to the value it is stored in.
+/// `by_call`: it is a function given `e` that may put it there.
+fn check_mutex_value(
+  tc : TypeChecker, env : Env, e : Expr, t : Ty, same_guard~ : Bool = false, by_call~ : Bool = false,
+) -> Bool {
+  let c = match t {
+    TFn(_, _) => expr_cross_class(tc, env, e, t)
+    _ => boundary_ty_cross_class(tc, t)
+  }
+  if !ty_has_unresolved(t) && check_cross_class(tc, c, t, expr_span(e), if by_call { MUTEX_CALL_DIAG } else { "cannot put this value in a `Mutex`" }) {
+    return true
+  }
+  if same_guard { return false }
+  if !(t is TError) && !is_send_ty(tc, t, []) &&
+    !(env.track_unique && (uc_settle_expr(tc, env) || env.last_expr_send_clo)) {
+    tc_err(
+      tc,
+      expr_span(e),
+      "E_NOT_SEND",
+      if by_call { MUTEX_CALL_DIAG + ", but the value may be aliased" } else { MUTEX_ALIAS_DIAG },
+      "uniquely owned value or Send",
+      ty_to_string(t),
+      if by_call {
+        "do not give this call a part of the guarded value together with it, pass a freshly created value, or do the work in the callback itself"
+      } else {
+        "pass a freshly created value or transfer an unaliased local with `move`"
+      },
+    )
+    if !by_call { tc_note_missing_move(tc, env, e) }
+    return true
+  }
+  false
+}
+
+///|
+/// `lock` / `with_lock` hand out the guarded value itself. A `Mutex` made by a package
+/// without handles may guard something a handle could be hidden in from here.
+fn check_mutex_access(tc : TypeChecker, elem : Ty, sp : Span) -> Bool {
+  if ty_has_unresolved(elem) {
+    // Reported where the `Mutex` was made.
+    return false
+  }
+  let c = boundary_ty_cross_class(tc, elem)
+  check_cross_class(tc, c, elem, sp, "cannot access the value of this `Mutex`")
+}
+
+///|
+/// Reports a `Mutex` method called with the wrong number of arguments (`lock()`,
+/// `unlock()` / `unlock(v)`, `set(v)`, `update(f)`, `replace(v)`,
+/// `replace_with(f)`, `with_lock(f)`).
+fn check_mutex_arity(tc : TypeChecker, env : Env, m : String, args : Array[Expr], sp : Span) -> Unit {
+  tc_check_arg_values(tc, env, args, 0)
+  let want = if m == "lock" { "0" } else if m == "unlock" { "0 or 1" } else { "1" }
+  tc_err(
+    tc,
+    sp,
+    "E_ARITY_MISMATCH",
+    "`Mutex::" + m + "` expects " + want + " argument(s), found " + args.length().to_string(),
+    want + " args",
+    args.length().to_string() + " args",
+    "call `m.lock()`, `m.unlock()` / `m.unlock(v)`, `m.set(v)`, `m.update(f)`, `m.replace(v)`, `m.replace_with(f)` or `m.with_lock(f)`",
+  )
+}
+
+let TY_NONSEND_MAX_PARTS : Int = 64
+let TY_NONSEND_MAX_DISP : Int = 120
+
+///|
+/// Hash-consed shallow type node for `ty_nonsend_parts`: children are integer
+/// IDs so DAG-shared generic expansions (`Grow[(T, T)]` or finite 4-tuple chains)
+/// stay O(DAG size) with zero tree flattening and exact constructor-tagged
+/// structural identity (e.g. `ITParam("Bytes")` never collides with `ITLeaf("b")`).
+enum InternTy {
+  ITLeaf(String, String)
+  ITParam(String)
+  ITDyn(String)
+  ITUnary(String, Int)
+  ITBinary(String, Int, Int)
+  ITTuple(Array[Int])
+  ITFn(Array[Int], Int)
+  ITStruct(String, Array[Int])
+  ITEnum(String, Array[Int])
+}
+
+///|
+struct TyIntern {
+  key_to_id : Map[String, Int]
+  nodes : Array[InternTy]
+  quots : Array[Ty]
+  send_st : SendState
+}
+
+///|
+fn ty_intern_new() -> TyIntern {
+  TyIntern::{
+    key_to_id: Map([]),
+    nodes: [],
+    quots: [],
+    send_st: send_state_new(),
+  }
+}
+
+///|
+fn ty_intern_add(
+  intern : TyIntern,
+  key : String,
+  node : InternTy,
+  quot : Ty,
+) -> Int {
+  match intern.key_to_id.get(key) {
+    Some(id) => id
+    None => {
+      let id = intern.nodes.length()
+      intern.key_to_id.set(key, id)
+      intern.nodes.push(node)
+      intern.quots.push(quot)
+      id
+    }
+  }
+}
+
+///|
+fn ty_intern_ids_key(prefix : String, ids : Array[Int]) -> String {
+  let sb = StringBuilder()
+  sb.write_string(prefix)
+  sb.write_string(ids.length().to_string())
+  let mut i = 0
+  while i < ids.length() {
+    sb.write_string(",")
+    sb.write_string(ids[i].to_string())
+    i = i + 1
+  }
+  sb.write_string(")")
+  sb.to_string()
+}
+
+///|
+fn ty_intern_quots(intern : TyIntern, ids : Array[Int]) -> Array[Ty] {
+  let out : Array[Ty] = Array::with_capacity(ids.length())
+  let mut i = 0
+  while i < ids.length() {
+    out.push(intern.quots[ids[i]])
+    i = i + 1
+  }
+  out
+}
+
+///|
+fn ty_intern_leaf(
+  tc : TypeChecker,
+  intern : TyIntern,
+  key : String,
+  disp : String,
+  t : Ty,
+) -> Int {
+  match intern.key_to_id.get(key) {
+    Some(id) => id
+    None => {
+      let q = send_abstract_arg_with_state(tc, t, intern.send_st)
+      ty_intern_add(intern, key, ITLeaf(key, disp), q)
+    }
+  }
+}
+
+///|
+fn ty_intern_ty(
+  tc : TypeChecker,
+  intern : TyIntern,
+  t : Ty,
+  subst : Map[String, Int],
+) -> Int {
+  match t {
+    TInt => ty_intern_leaf(tc, intern, "i", "Int", t)
+    TInt64 => ty_intern_leaf(tc, intern, "i64", "Int64", t)
+    TUInt => ty_intern_leaf(tc, intern, "u", "UInt", t)
+    TUInt64 => ty_intern_leaf(tc, intern, "u64", "UInt64", t)
+    TDouble => ty_intern_leaf(tc, intern, "f64", "Double", t)
+    TFloat => ty_intern_leaf(tc, intern, "f32", "Float", t)
+    TBool => ty_intern_leaf(tc, intern, "bl", "Bool", t)
+    TByte => ty_intern_leaf(tc, intern, "u8", "Byte", t)
+    TInt8 => ty_intern_leaf(tc, intern, "i8", "Int8", t)
+    TChar => ty_intern_leaf(tc, intern, "c", "Char", t)
+    TString => ty_intern_leaf(tc, intern, "str", "String", t)
+    TUnit => ty_intern_leaf(tc, intern, "unit", "Unit", t)
+    TPtr => ty_intern_leaf(tc, intern, "ptr", "Ptr", t)
+    TStringBuilder => ty_intern_leaf(tc, intern, "sb", "StringBuilder", t)
+    TBytes => ty_intern_leaf(tc, intern, "b", "Bytes", t)
+    TImmBytes => ty_intern_leaf(tc, intern, "ib", "ImmBytes", t)
+    TStrView => ty_intern_leaf(tc, intern, "sv", "StrView", t)
+    TBytesView => ty_intern_leaf(tc, intern, "bv", "BytesView", t)
+    TImmBytesView => ty_intern_leaf(tc, intern, "ibv", "ImmBytesView", t)
+    TWorld => ty_intern_leaf(tc, intern, "w", "World", t)
+    TScope => ty_intern_leaf(tc, intern, "sc", "Scope", t)
+    TAtomicInt => ty_intern_leaf(tc, intern, "ai", "AtomicInt", t)
+    TNever => ty_intern_leaf(tc, intern, "nev", "Never", t)
+    TError => ty_intern_leaf(tc, intern, "err", "<error>", t)
+    TParam(name) =>
+      match subst.get(name) {
+        Some(id) => id
+        None => {
+          let key = "p(" + name.length().to_string() + ":" + name + ")"
+          ty_intern_add(intern, key, ITParam(name), TPtr)
+        }
+      }
+    TDynTrait(name) => {
+      let key = "dyn(" + name.length().to_string() + ":" + name + ")"
+      ty_intern_add(intern, key, ITDyn(name), TPtr)
+    }
+    TArray(e) => {
+      let eid = ty_intern_ty(tc, intern, e, subst)
+      let key = "a(" + eid.to_string() + ")"
+      match intern.key_to_id.get(key) {
+        Some(id) => id
+        None => {
+          let q = send_abstract_arg_with_state(tc, TArray(intern.quots[eid]), intern.send_st)
+          ty_intern_add(intern, key, ITUnary("Array", eid), q)
+        }
+      }
+    }
+    TFixedArray(e) => {
+      let eid = ty_intern_ty(tc, intern, e, subst)
+      let key = "fa(" + eid.to_string() + ")"
+      match intern.key_to_id.get(key) {
+        Some(id) => id
+        None => {
+          let q = send_abstract_arg_with_state(tc, TFixedArray(intern.quots[eid]), intern.send_st)
+          ty_intern_add(intern, key, ITUnary("FixedArray", eid), q)
+        }
+      }
+    }
+    TImmArray(e) => {
+      let eid = ty_intern_ty(tc, intern, e, subst)
+      let key = "ia(" + eid.to_string() + ")"
+      match intern.key_to_id.get(key) {
+        Some(id) => id
+        None => {
+          let q = send_abstract_arg_with_state(tc, TImmArray(intern.quots[eid]), intern.send_st)
+          ty_intern_add(intern, key, ITUnary("ImmArray", eid), q)
+        }
+      }
+    }
+    TOption(e) => {
+      let eid = ty_intern_ty(tc, intern, e, subst)
+      let key = "o(" + eid.to_string() + ")"
+      match intern.key_to_id.get(key) {
+        Some(id) => id
+        None => {
+          let q = send_abstract_arg_with_state(tc, TOption(intern.quots[eid]), intern.send_st)
+          ty_intern_add(intern, key, ITUnary("Option", eid), q)
+        }
+      }
+    }
+    TChannel(e) => {
+      let eid = ty_intern_ty(tc, intern, e, subst)
+      let key = "ch(" + eid.to_string() + ")"
+      match intern.key_to_id.get(key) {
+        Some(id) => id
+        None => {
+          let q = send_abstract_arg_with_state(tc, TChannel(intern.quots[eid]), intern.send_st)
+          ty_intern_add(intern, key, ITUnary("Channel", eid), q)
+        }
+      }
+    }
+    TMutex(e) => {
+      let eid = ty_intern_ty(tc, intern, e, subst)
+      let key = "mx(" + eid.to_string() + ")"
+      match intern.key_to_id.get(key) {
+        Some(id) => id
+        None => {
+          let q = send_abstract_arg_with_state(tc, TMutex(intern.quots[eid]), intern.send_st)
+          ty_intern_add(intern, key, ITUnary("Mutex", eid), q)
+        }
+      }
+    }
+    TStrong(e) => {
+      let eid = ty_intern_ty(tc, intern, e, subst)
+      let key = "st(" + eid.to_string() + ")"
+      ty_intern_add(intern, key, ITUnary("Strong", eid), TPtr)
+    }
+    TWeak(e) => {
+      let eid = ty_intern_ty(tc, intern, e, subst)
+      let key = "wk(" + eid.to_string() + ")"
+      ty_intern_add(intern, key, ITUnary("Weak", eid), TPtr)
+    }
+    TResult(a, b) => {
+      let aid = ty_intern_ty(tc, intern, a, subst)
+      let bid = ty_intern_ty(tc, intern, b, subst)
+      let key = "r(" + aid.to_string() + "," + bid.to_string() + ")"
+      match intern.key_to_id.get(key) {
+        Some(id) => id
+        None => {
+          let q = send_abstract_arg_with_state(
+            tc,
+            TResult(intern.quots[aid], intern.quots[bid]),
+            intern.send_st,
+          )
+          ty_intern_add(intern, key, ITBinary("Result", aid, bid), q)
+        }
+      }
+    }
+    TMap(a, b) => {
+      let aid = ty_intern_ty(tc, intern, a, subst)
+      let bid = ty_intern_ty(tc, intern, b, subst)
+      let key = "m(" + aid.to_string() + "," + bid.to_string() + ")"
+      match intern.key_to_id.get(key) {
+        Some(id) => id
+        None => {
+          let q = send_abstract_arg_with_state(
+            tc,
+            TMap(intern.quots[aid], intern.quots[bid]),
+            intern.send_st,
+          )
+          ty_intern_add(intern, key, ITBinary("Map", aid, bid), q)
+        }
+      }
+    }
+    TTuple(es) => {
+      let eids : Array[Int] = Array::with_capacity(es.length())
+      let mut i = 0
+      while i < es.length() {
+        eids.push(ty_intern_ty(tc, intern, es[i], subst))
+        i = i + 1
+      }
+      let key = ty_intern_ids_key("tu(", eids)
+      match intern.key_to_id.get(key) {
+        Some(id) => id
+        None => {
+          let q = send_abstract_arg_with_state(
+            tc,
+            TTuple(ty_intern_quots(intern, eids)),
+            intern.send_st,
+          )
+          ty_intern_add(intern, key, ITTuple(eids), q)
+        }
+      }
+    }
+    TFn(ps, r) => {
+      let pids : Array[Int] = Array::with_capacity(ps.length())
+      let mut i = 0
+      while i < ps.length() {
+        pids.push(ty_intern_ty(tc, intern, ps[i], subst))
+        i = i + 1
+      }
+      let rid = ty_intern_ty(tc, intern, r, subst)
+      let key = ty_intern_ids_key("fn(" + rid.to_string() + ";", pids)
+      ty_intern_add(intern, key, ITFn(pids, rid), TPtr)
+    }
+    TStruct(name, args) => {
+      let canon = eq_canonical_nominal_name(tc, true, name)
+      let aids : Array[Int] = Array::with_capacity(args.length())
+      let mut i = 0
+      while i < args.length() {
+        aids.push(ty_intern_ty(tc, intern, args[i], subst))
+        i = i + 1
+      }
+      let prefix = "s(" + canon.length().to_string() + ":" + canon + ";"
+      let key = ty_intern_ids_key(prefix, aids)
+      match intern.key_to_id.get(key) {
+        Some(id) => id
+        None => {
+          let q = send_abstract_arg_with_state(
+            tc,
+            TStruct(canon, ty_intern_quots(intern, aids)),
+            intern.send_st,
+          )
+          ty_intern_add(intern, key, ITStruct(canon, aids), q)
+        }
+      }
+    }
+    TEnum(name, args) => {
+      let canon = eq_canonical_nominal_name(tc, false, name)
+      let aids : Array[Int] = Array::with_capacity(args.length())
+      let mut i = 0
+      while i < args.length() {
+        aids.push(ty_intern_ty(tc, intern, args[i], subst))
+        i = i + 1
+      }
+      let prefix = "e(" + canon.length().to_string() + ":" + canon + ";"
+      let key = ty_intern_ids_key(prefix, aids)
+      match intern.key_to_id.get(key) {
+        Some(id) => id
+        None => {
+          let q = send_abstract_arg_with_state(
+            tc,
+            TEnum(canon, ty_intern_quots(intern, aids)),
+            intern.send_st,
+          )
+          ty_intern_add(intern, key, ITEnum(canon, aids), q)
+        }
+      }
+    }
+  }
+}
+
+///|
+fn ty_intern_is_send(intern : TyIntern, id : Int) -> Bool {
+  match intern.quots[id] {
+    TInt | TString | TChannel(_) => true
+    _ => false
+  }
+}
+
+///|
+fn make_subst_ids(tparams : Array[String], aids : Array[Int]) -> Map[String, Int] {
+  let out : Map[String, Int] = Map([])
+  let mut i = 0
+  while i < tparams.length() && i < aids.length() {
+    out.set(tparams[i], aids[i])
+    i = i + 1
+  }
+  out
+}
+
+///|
+fn ty_intern_write_capped(sb : StringBuilder, s : String, mut rem : Int) -> Unit {
+  if rem <= 0 {
+    return
+  }
+  if s.length() > rem {
+    sb.write_string("...")
+    rem = -1
+  } else {
+    sb.write_string(s)
+    rem = rem - s.length()
+  }
+}
+
+///|
+fn ty_intern_disp_buf(intern : TyIntern, id : Int, sb : StringBuilder, mut rem : Int) -> Unit {
+  if rem <= 0 {
+    if rem == 0 {
+      sb.write_string("...")
+      rem = -1
+    }
+    return
+  }
+  match intern.nodes[id] {
+    ITLeaf(_, disp) => ty_intern_write_capped(sb, disp, mut rem)
+    ITParam(name) => ty_intern_write_capped(sb, name, mut rem)
+    ITDyn(name) => ty_intern_write_capped(sb, "dyn " + name, mut rem)
+    ITUnary(cname, eid) => {
+      ty_intern_write_capped(sb, cname + "[", mut rem)
+      ty_intern_disp_buf(intern, eid, sb, mut rem)
+      ty_intern_write_capped(sb, "]", mut rem)
+    }
+    ITBinary(cname, aid, bid) => {
+      ty_intern_write_capped(sb, cname + "[", mut rem)
+      ty_intern_disp_buf(intern, aid, sb, mut rem)
+      ty_intern_write_capped(sb, ", ", mut rem)
+      ty_intern_disp_buf(intern, bid, sb, mut rem)
+      ty_intern_write_capped(sb, "]", mut rem)
+    }
+    ITTuple(eids) => {
+      ty_intern_write_capped(sb, "(", mut rem)
+      let mut i = 0
+      while i < eids.length() && rem > 0 {
+        if i > 0 {
+          ty_intern_write_capped(sb, ", ", mut rem)
+        }
+        ty_intern_disp_buf(intern, eids[i], sb, mut rem)
+        i = i + 1
+      }
+      ty_intern_write_capped(sb, ")", mut rem)
+    }
+    ITFn(pids, rid) => {
+      ty_intern_write_capped(sb, "(", mut rem)
+      let mut i = 0
+      while i < pids.length() && rem > 0 {
+        if i > 0 {
+          ty_intern_write_capped(sb, ", ", mut rem)
+        }
+        ty_intern_disp_buf(intern, pids[i], sb, mut rem)
+        i = i + 1
+      }
+      ty_intern_write_capped(sb, ") -> ", mut rem)
+      ty_intern_disp_buf(intern, rid, sb, mut rem)
+    }
+    ITStruct(name, aids) | ITEnum(name, aids) => {
+      ty_intern_write_capped(sb, name, mut rem)
+      if aids.length() > 0 {
+        ty_intern_write_capped(sb, "[", mut rem)
+        let mut i = 0
+        while i < aids.length() && rem > 0 {
+          if i > 0 {
+            ty_intern_write_capped(sb, ", ", mut rem)
+          }
+          ty_intern_disp_buf(intern, aids[i], sb, mut rem)
+          i = i + 1
+        }
+        ty_intern_write_capped(sb, "]", mut rem)
+      }
+    }
+  }
+}
+
+///|
+fn ty_intern_display(intern : TyIntern, id : Int) -> String {
+  let sb = StringBuilder()
+  let mut rem = TY_NONSEND_MAX_DISP
+  ty_intern_disp_buf(intern, id, sb, mut rem)
+  sb.to_string()
+}
+
+///|
+/// Collects into `out` (keyed by hash-consed `TyIntern` ID) the non-`Send` types
+/// `id` is built from (itself included), following containers, tuples, `Option` /
+/// `Result` and struct / enum fields without flattening DAG-shared type arguments.
+/// Returns true when one of them is opaque: a function, `dyn Trait`, type
+/// parameter, `Ptr` or handle, which may reach anything.
+fn ty_nonsend_parts_id(
+  tc : TypeChecker,
+  intern : TyIntern,
+  id : Int,
+  out : Map[Int, Bool],
+) -> Bool {
+  if ty_intern_is_send(intern, id) {
+    return false
+  }
+  match intern.nodes[id] {
+    ITFn(_, _) | ITDyn(_) | ITParam(_) | ITLeaf("ptr", _) | ITUnary("Strong", _) | ITUnary("Weak", _) =>
+      return true
+    _ => ()
+  }
+  if out.contains(id) {
+    return false
+  }
+  if out.length() > TY_NONSEND_MAX_PARTS {
+    // Too wide or deep to follow: assume it may reach anything (fail closed).
+    return true
+  }
+  out.set(id, true)
+  match intern.nodes[id] {
+    ITLeaf("bv", _) => {
+      let bid = ty_intern_ty(tc, intern, TBytes, Map([]))
+      out.set(bid, true)
+      false
+    }
+    ITUnary(_, eid) => ty_nonsend_parts_id(tc, intern, eid, out)
+    ITBinary(_, aid, bid) =>
+      ty_nonsend_parts_id(tc, intern, aid, out) || ty_nonsend_parts_id(tc, intern, bid, out)
+    ITTuple(eids) => {
+      for eid in eids {
+        if ty_nonsend_parts_id(tc, intern, eid, out) {
+          return true
+        }
+      }
+      false
+    }
+    ITStruct(canon, aids) =>
+      match tc_lookup_struct_info(tc, canon) {
+        Some(si) => {
+          let subst = make_subst_ids(si.decl.type_params, aids)
+          for f in si.field_tys {
+            let fid = ty_intern_ty(tc, intern, f, subst)
+            if ty_nonsend_parts_id(tc, intern, fid, out) {
+              return true
+            }
+          }
+          false
+        }
+        None => true
+      }
+    ITEnum(canon, aids) =>
+      match tc_lookup_enum_info_qualified(tc, canon) {
+        Some(ei) => {
+          let subst = make_subst_ids(ei.decl.type_params, aids)
+          for v in ei.variants {
+            for f in v.field_tys {
+              let fid = ty_intern_ty(tc, intern, f, subst)
+              if ty_nonsend_parts_id(tc, intern, fid, out) {
+                return true
+              }
+            }
+          }
+          false
+        }
+        None => true
+      }
+    // A `Scope` keeps only what is spawned in it, which is checked there.
+    ITLeaf(k, _) => k != "sc" && !reg_leaf_known(k)
+    ITParam(_) | ITDyn(_) | ITFn(_, _) => true
+  }
+}
+
+///|
+/// Which lock callback stores what it returns: none (`with_lock`), its whole result
+/// (`update`), or the first item of the pair it returns (`replace_with`).
+enum MutexStore {
+  MsNone
+  MsUpdate
+  MsReplace
+}
+
+///|
+fn mutex_store_name(store : MutexStore) -> String {
+  match store {
+    MsNone => "with_lock"
+    MsUpdate => "update"
+    MsReplace => "replace_with"
+  }
+}
+
+///|
+/// What a return leaf of an `update` / `replace_with` callback is.
+enum MutexLeaf {
+  /// The value stored in the mutex.
+  MlValue
+  /// Such a value that is the guarded parameter itself.
+  MlParam
+  /// The pair literal of `replace_with`.
+  MlPair
+  /// A `replace_with` result that is not a pair literal.
+  MlOpaque
+}
+
+///|
+/// Return leaves (by span key) of the storing callback being checked, whose guarded
+/// parameter is `param` in scope `depth`.
+struct MutexReturns {
+  param : String
+  depth : Int
+  store : MutexStore
+  leaves : Map[String, MutexLeaf]
+  /// Every result so far is the old value itself, taken out, or a new one.
+  mut takes : Bool
+  /// Region node of the guarded parameter for `update` return-leaf checks (`-1` if none).
+  root : Int
+}
+
+///|
+fn check_mutex_callback(
+  tc : TypeChecker, env : Env, e : Expr, elem : Ty, want : Ty, store~ : MutexStore = MsNone,
+) -> Ty {
+  let needs_check = !is_send_ty(tc, elem, []) || (ty_has_unresolved(elem) && !(elem is TError))
+  let is_lit = e is EClosure(_, _, _, _)
+  match env.region_st {
+    Some(st) => st.last_ret = None
+    None => ()
+  }
+  env.next_mutex_callback = is_lit && needs_check
+  env.next_mutex_store = if env.next_mutex_callback { store } else { MsNone }
+  env.next_clo_once = is_lit
+  env.next_clo_immediate = is_lit
+  let ty = check_expr(tc, env, e, Some(want))
+  env.next_clo_immediate = false
+  env.next_clo_once = false
+  env.next_mutex_callback = false
+  env.next_mutex_store = MsNone
+  if !is_lit {
+    let elem = match ty {
+      TFn(ps, _) if ps.length() == 1 && ty_has_unresolved(elem) && !(ps[0] is TError) && !ty_contains_never(ps[0]) && ty_compat(elem, ps[0]) =>
+        ty_fill_unresolved(elem, ps[0])
+      _ => elem
+    }
+    if !is_send_ty(tc, elem, []) || (ty_has_unresolved(elem) && !(elem is TError)) {
+      tc_err(
+        tc, expr_span(e), "E_NOT_SEND",
+        "`Mutex::" + mutex_store_name(store) + "` on a non-Send payload requires a closure literal",
+        "a closure literal, checked against the guarded value", ty_to_string(elem),
+        match store {
+          MsNone => "write the callback in place, `fn(v) { ... }`, and call a named function from it if needed"
+          MsUpdate => "return the guarded parameter or a fresh or uniquely moved value from a closure literal"
+          MsReplace =>
+            "return `(new_value, result)` from a closure literal, where `new_value` is the guarded parameter or a fresh or uniquely moved value"
+        },
+      )
+    }
+  }
+  ty
+}
+
+///|
+fn mutex_tail_expr(stmts : Array[Stmt]) -> Option[Expr] {
+  if stmts.length() == 0 { return None }
+  match stmts[stmts.length() - 1] {
+    SExpr(e, _) => Some(e)
+    _ => None
+  }
+}
+
+///|
+/// Return leaves of `e`: the tails of its `if` / `match` branches and blocks.
+fn mutex_each_leaf(e : Expr, f : (Expr) -> Unit) -> Unit {
+  match e {
+    EIf(_, body, Some(other), _) => {
+      match mutex_tail_expr(body) {
+        Some(tail) => mutex_each_leaf(tail, f)
+        None => ()
+      }
+      mutex_each_leaf(other, f)
+    }
+    EBlock(body, _) =>
+      match mutex_tail_expr(body) {
+        Some(tail) => mutex_each_leaf(tail, f)
+        None => ()
+      }
+    EMatch(_, arms, _) => {
+      for arm in arms { mutex_each_leaf(arm.body, f) }
+    }
+    _ => f(e)
+  }
+}
+
+///|
+fn mutex_mark_store_returns(e : Expr, rets : MutexReturns) -> Unit {
+  let mark = fn(leaf : Expr, kind : MutexLeaf) -> Unit { rets.leaves.set(span_key(expr_span(leaf)), kind) }
+  let replace = rets.store is MsReplace
+  mutex_each_leaf(e, fn(leaf : Expr) -> Unit {
+    match leaf {
+      ETuple(es, _) if replace && es.length() == 2 => {
+        mark(leaf, MlPair)
+        mutex_each_leaf(es[0], fn(v : Expr) -> Unit { mark(v, MlValue) })
+      }
+      _ => mark(leaf, if replace { MlOpaque } else { MlValue })
+    }
+  })
+}
+
+///|
+/// Checks a return leaf right after its own check, while the freshness of the last
+/// expression still describes it. Only `replace_with` evaluates more after the stored
+/// value (its result), so there the guarded parameter's escape is judged at the pair.
+fn check_mutex_store_result(tc : TypeChecker, env : Env, e : Expr, ty : Ty, rets : MutexReturns) -> Unit {
+  let key = span_key(expr_span(e))
+  let kind = match rets.leaves.get(key) {
+    Some(k) => k
+    None => return
+  }
+  match kind {
+    MlValue | MlParam => {
+      if !is_send_ty(tc, ty, []) { mg_mark_store_return(tc, expr_span(e), rets.store) }
+      if e is EIdent(name, _) && name == rets.param && env_lookup_depth(env, name) == rets.depth {
+        if rets.store is MsReplace {
+          rets.leaves.set(key, MlParam)
+          return
+        }
+        if !mutex_param_escaped(env, name) { return }
+      }
+      if rets.store is MsUpdate && rets.root >= 0 {
+        if env.region_st is Some(st) && !reg_is_send(tc, st, ty) {
+          let from = reg_held(st, reg_of(tc, env, st, e))
+          if reg_shares(st, from, st.active_locks) || !(env.track_unique && (env.last_expr_fresh || env.last_expr_send_clo)) {
+            let _ = region_link_store(tc, env, st, rets.root, from, e, ty, keep_move=true)
+            return
+          }
+        }
+      }
+      let _ = check_mutex_value(tc, env, e, ty)
+    }
+    MlPair =>
+      match e {
+        ETuple(es, _) => {
+          let escaped = mutex_param_escaped(env, rets.param)
+          let mut keeps = false
+          mutex_each_leaf(es[0], fn(v : Expr) -> Unit {
+            if !(rets.leaves.get(span_key(expr_span(v))) is Some(MlParam)) { return }
+            keeps = true
+            if escaped {
+              tc_err(
+                tc,
+                expr_span(v),
+                "E_NOT_SEND",
+                MUTEX_ALIAS_DIAG,
+                "uniquely owned value or Send",
+                "guarded value captured by a closure",
+                "do not capture the guarded value in a closure that can outlive the callback, or return a fresh value",
+              )
+            }
+          })
+          match env.region_st {
+            Some(st) if !(escaped && keeps) => {
+              let r = reg_of(tc, env, st, es[1])
+              let old = !keeps && !escaped && es[1] is EIdent(name, _) && name == rets.param &&
+                env_lookup_depth(env, name) == rets.depth
+              let taken = match r { Some(x) => (x & REG_FRESH) != 0 && !reg_shares(st, x, -1); None => true }
+              if !(old || taken) { rets.takes = false }
+              region_check_replace(tc, env, st, es, keeps)
+            }
+            _ => ()
+          }
+        }
+        _ => ()
+      }
+    MlOpaque =>
+      match ty {
+        TTuple(ts) if ts.length() == 2 =>
+          tc_err(
+            tc,
+            expr_span(e),
+            "E_NOT_SEND",
+            "`Mutex::replace_with` on a non-Send payload must return a pair literal",
+            "`(new_value, result)`",
+            ty_to_string(ty),
+            "write the pair where it is returned, so that its new value can be checked for unique ownership",
+          )
+        _ => ()
+      }
+  }
+}
+
+///|
+/// Whether the guarded value may have been kept by a closure. Only a tracked body notes
+/// captures, so elsewhere nothing vouches for it.
+fn mutex_param_escaped(env : Env, name : String) -> Bool {
+  if !env.track_unique { return true }
+  match env_lookup(env, name) {
+    Some(b) => !b.is_param || b.is_escaped
+    None => true
+  }
+}
+
+// =============================================================================
+// Regions: what the values inside a non-`Send` `Mutex` callback may share
+// =============================================================================
+//
+// `with_lock` / `update` / `replace_with` lend their callback the guarded value. Inside
+// the callback every non-`Send` value belongs to a node; an edge `container -> element`
+// says the first may hold (or be) the second. Edges are directed: joining two values in a
+// branch does not make one hold the other. Facts flow along the edges until they settle,
+// so the order of two stores does not matter. `Send` values have no node.
+//
+// What is not known counts as the worst: an expression that nothing was recorded of is an
+// object that code outside the lock can reach, and a type that is not settled is any type.
+//
+// The parameters of a nested closure are whatever its caller passes, so a type says nothing
+// about where they come from. `param_mask` follows what the closure stores into them, and an
+// object that is also part of a lock's value (`owner_mask`) becomes a debt of that closure
+// (`RegDebt`): it is only paid by calls whose other values all come from that lock, or are
+// new and held by nobody outside (`region_feed`).
+
+/// `escaped_below_depth` of a value no outer place holds.
+let REG_INF : Int = 1000000
+/// A value is referred to as `node * 8 + flags`. Nothing else owns it:
+let REG_FRESH : Int = 1
+/// it is some part of the node, reached by a projection:
+let REG_VIEW : Int = 2
+/// it is a local of the innermost callback that nothing aliased before this use.
+let REG_LOCAL : Int = 4
+
+///|
+struct RegNode {
+  /// Locks (`1 << k`) whose guarded value it is, or may hold a part of.
+  mut borrow_lock_mask : Int
+  /// Locks whose guarded value it may hold a part of in a function that a closure is given: no
+  /// type tells what that captured. It can be called and passed on, but not leave the lock.
+  mut given_lock_mask : Int
+  /// Locks whose guarded value changes when it is changed in place.
+  mut in_lock_mask : Int
+  /// Shallowest scope of a binding that may hold it: `-1` for top-level state.
+  mut escaped_below_depth : Int
+  /// It may hold a non-`Send` value that comes from outside the lock.
+  mut has_external_nonsend : Bool
+  /// A binding slot, a join or a call result: a write goes to what it may refer to,
+  /// or, with `part`, to any part of that.
+  link : Bool
+  mut part : Bool
+  /// A copy whose elements are all `Send`: it shares nothing with what it was copied from.
+  detached : Bool
+  /// For a closure literal, the locks its parameters were checked against; else `-1`.
+  mut clo_locks : Int
+  /// It is a parameter of a closure, and a function.
+  mut fn_param : Bool
+  /// Locks whose guarded value it is really part of; `in_lock_mask` also has those that the
+  /// parameter of a closure may only be part of, by its type.
+  mut owner_mask : Int
+  /// Closures (`1 << i` of `RegionState.clos`) that keep it in what a parameter refers to.
+  mut param_mask : Int64
+  /// For a closure, or what holds one: locks (`1 << k`) for which some call of it may pass
+  /// a value from elsewhere, and `REG_FED_NEW`.
+  mut fed : Int
+  /// Index in `RegionState.clos` of the closure literal it is, `REG_CLO_UNKNOWN`, or `-1`.
+  mut clo : Int
+  /// Its type, interned. While that is not settled, it may be of any.
+  mut ty : Option[Int]
+  /// `REG_WHOLE`, `REG_LITERAL`, or `REG_FILLED`.
+  mut filled : Int
+  children : Array[Int]
+  parents : Array[Int]
+}
+
+/// `fed`: some call may pass a value from outside every lock.
+let REG_FED_OUTSIDE : Int = 0x3FFF_FFFF
+/// `fed`: some call passed a new object, which got what the closure had stored until then.
+let REG_FED_NEW : Int = 0x4000_0000
+/// Closures with a bit of their own in `param_mask`. The rest share the next one.
+let REG_CLO_BITS : Int = 62
+
+///|
+/// A guarded value that a closure leaves in one of its parameters.
+struct RegDebt {
+  lock : Int
+  at : Span
+  mut reported : Bool
+}
+
+///|
+/// A closure literal written inside a lock callback.
+struct RegClo {
+  /// Nodes, types and positions of its parameters that may not be `Send`.
+  params : Array[Int]
+  param_tys : Array[Ty]
+  param_at : Array[Int]
+  debts : Array[RegDebt]
+  /// What it passes to a function that one of its parameters is or holds.
+  given : Array[RegGiven]
+  /// Where its results go, and whether they can hold what it captures.
+  ret : Int
+  mut ret_holds : Bool
+  /// Its node, once its body is checked.
+  mut node : Int
+  /// The call that may pass it a value from elsewhere, for the report.
+  mut call : String
+  /// Its events in `RegionState.log`.
+  from : Int
+  mut to : Int
+}
+
+///|
+struct RegGiven {
+  reg : Int
+  ty : Ty
+  value : Expr
+}
+
+///|
+struct RegParts {
+  ids : Map[Int, Bool]
+  opaque : Bool
+}
+
+///|
+/// A value that may not be `Send`: its region and its type.
+struct RegVal {
+  at : Int
+  ty : Ty
+}
+
+///|
+/// What is recorded of an expression, once it is checked.
+enum RegExpr {
+  /// It is `Send`, so it has no region.
+  ReSend
+  ReVal(RegVal)
+}
+
+///|
+struct RegionState {
+  nodes : Array[RegNode]
+  /// Scope depth of the guarded parameter of each held lock, outermost first.
+  lock_depths : Array[Int]
+  lock_parts : Array[RegParts]
+  /// The guarded parameter of each, for reports.
+  lock_names : Array[String]
+  /// Indices of currently held locks, outermost first, and their bitmask.
+  lock_stack : Array[Int]
+  mut active_locks : Int
+  clos : Array[RegClo]
+  /// Calls of named functions and `dyn` methods, for `region_ask_calls`.
+  calls : Array[RegCall]
+  /// The closure whose body was checked last.
+  mut last_clo : Int
+  /// Found by `reg_settle` for `region_debts`: closures that left a part of a lock's value in
+  /// a parameter, and closure nodes that got a new `fed`.
+  shared : Array[(Int64, Int)]
+  refed : Array[Int]
+  mut feeding : Bool
+  /// Stores and calls so far. While one is checked again (`region_repeat`): its index; else `-1`.
+  log : Array[RegEvent]
+  mut now : Int
+  /// The first event of each body being checked again, outermost first.
+  running : Array[Int]
+  /// Depth of enclosing loops and closures currently open on the first pass.
+  mut in_repeat : Int
+  /// The stores being checked are part of a call in the log.
+  mut quiet : Bool
+  /// Grows with each new fact. `ran`: its value when a block was last checked again.
+  mut ver : Int
+  ran : Map[Int64, Int]
+  /// Checking something again gave an error.
+  mut stopped : Bool
+  /// Each checked expression, by span base.
+  exprs : Map[Int64, RegExpr]
+  /// Region of each binding that may not be `Send`, by `name#depth`, once there is one.
+  var_reg : Map[String, Int]
+  intern : TyIntern
+  /// `reg_parts_of` and `reg_own_slots`, once computed.
+  parts_of : Map[Int, RegParts]
+  slots_of : Map[Int, RegParts]
+  /// Reports made before the callback.
+  errors : Int
+  /// Some node has a type that is not settled.
+  mut untyped : Bool
+  /// The identifier just checked was uniquely owned until this use.
+  mut ident_unique : Bool
+  /// Where the current callback's results go, and those of the lock callback checked last.
+  mut ret : Option[Int]
+  mut last_ret : Option[Int]
+}
+
+///|
+fn reg_new(st : RegionState, link~ : Bool = false, ext~ : Bool = false, detached~ : Bool = false, clo_locks~ : Int = -1) -> Int {
+  st.nodes.push(RegNode::{
+    borrow_lock_mask: 0,
+    given_lock_mask: 0,
+    in_lock_mask: 0,
+    escaped_below_depth: REG_INF,
+    has_external_nonsend: ext,
+    link: link,
+    part: false,
+    detached: detached,
+    clo_locks: clo_locks,
+    fn_param: false,
+    owner_mask: 0,
+    param_mask: 0L,
+    fed: 0,
+    clo: -1,
+    ty: None,
+    filled: REG_WHOLE,
+    children: [],
+    parents: [],
+  })
+  (st.nodes.length() - 1) * 8
+}
+
+///|
+/// Carries facts from the nodes in `work` along their edges: what a node may hold goes up
+/// to its containers, where it may end up goes down to its parts. Returns false when a
+/// value borrowed from a lock is reachable from outside its callback.
+fn reg_settle(st : RegionState, work : Array[Int]) -> Bool {
+  let mut ok = true
+  while work.pop() is Some(id) {
+    let n = st.nodes[id]
+    n.borrow_lock_mask = n.borrow_lock_mask | n.in_lock_mask
+    let mut k = 0
+    while k < st.lock_depths.length() {
+      if (st.active_locks & (1 << k)) != 0 && reg_link_store(
+        false, false, n.escaped_below_depth < st.lock_depths[k], (reg_holds(st, id) & (1 << k)) != 0,
+        false, false, false,
+      ) != 0 { ok = false }
+      k = k + 1
+    }
+    let owners = n.owner_mask & st.active_locks
+    if n.param_mask != 0L && owners != 0 { st.shared.push((n.param_mask, owners)) }
+    // Calling a closure calls none of those it captures, unless it returns one.
+    let fed = if n.clo >= 0 && !st.clos[n.clo].ret_holds { 0 } else { n.fed }
+    for c in (if n.detached { [] } else { n.children }) {
+      let cn = st.nodes[c]
+      if n.escaped_below_depth < cn.escaped_below_depth || (n.in_lock_mask & cn.in_lock_mask.lnot()) != 0 ||
+        (n.owner_mask & cn.owner_mask.lnot()) != 0 || (n.param_mask & cn.param_mask) != n.param_mask ||
+        (fed & cn.fed.lnot()) != 0 {
+        cn.escaped_below_depth = reg_min(cn.escaped_below_depth, n.escaped_below_depth)
+        cn.in_lock_mask = cn.in_lock_mask | n.in_lock_mask
+        cn.owner_mask = cn.owner_mask | n.owner_mask
+        cn.param_mask = cn.param_mask | n.param_mask
+        if (fed & cn.fed.lnot()) != 0 {
+          cn.fed = cn.fed | fed
+          if cn.clo >= 0 { st.refed.push(c) }
+        }
+        st.ver = st.ver + 1
+        work.push(c)
+      }
+    }
+    for p in n.parents {
+      let pn = st.nodes[p]
+      if (n.borrow_lock_mask & pn.borrow_lock_mask.lnot()) != 0 || (n.given_lock_mask & pn.given_lock_mask.lnot()) != 0 ||
+        (n.has_external_nonsend && !pn.has_external_nonsend) {
+        pn.borrow_lock_mask = pn.borrow_lock_mask | n.borrow_lock_mask
+        pn.given_lock_mask = pn.given_lock_mask | n.given_lock_mask
+        pn.has_external_nonsend = pn.has_external_nonsend || n.has_external_nonsend
+        st.ver = st.ver + 1
+        work.push(p)
+      }
+    }
+  }
+  ok
+}
+
+///|
+fn reg_min(a : Int, b : Int) -> Int {
+  if a < b { a } else { b }
+}
+
+///|
+fn reg_edge(st : RegionState, from : Int, to : Int) -> Bool {
+  let f = from / 8
+  let t = to / 8
+  let n = st.nodes[f]
+  if (to & REG_VIEW) != 0 && !n.part {
+    n.part = true
+    st.ver = st.ver + 1
+  }
+  if f == t { return true }
+  if !n.children.contains(t) {
+    n.children.push(t)
+    st.nodes[t].parents.push(f)
+    st.ver = st.ver + 1
+  }
+  reg_settle(st, [f, t])
+}
+
+///|
+/// A new node that holds (or, with `link`, may be) each of `refs`.
+fn reg_group(st : RegionState, refs : Array[Int], link~ : Bool = false, detached~ : Bool = false, clo_locks~ : Int = -1) -> Int {
+  let r = reg_new(st, link=link, detached=detached, clo_locks=clo_locks)
+  for x in refs { let _ = reg_edge(st, r, x) }
+  r
+}
+
+///|
+/// A new value made of `refs`. It is as unaliased as they are.
+fn reg_build(st : RegionState, refs : Array[Int]) -> Int {
+  let r = reg_group(st, refs)
+  for x in refs { if (x & (REG_FRESH | REG_LOCAL)) == 0 { return r } }
+  r | REG_LOCAL
+}
+
+///|
+/// Visits the nodes a write through `r` may change, or with `all` everything `r` may hold.
+fn reg_each(st : RegionState, r : Int, all : Bool, f : (Int) -> Unit) -> Unit {
+  let seen : Map[Int, Bool] = Map([])
+  let work = [reg_strip(r)]
+  while work.pop() is Some(x) {
+    if seen.contains(x) { continue }
+    seen.set(x, true)
+    let id = x / 8
+    let n = st.nodes[id]
+    let part = (x & REG_VIEW) != 0 || (n.link && n.part)
+    if !n.link || all { f(id) }
+    if !n.detached && (n.link || part || all) {
+      let view = if part { REG_VIEW } else { 0 }
+      for c in n.children { work.push(c * 8 + view) }
+    }
+  }
+}
+
+///|
+/// Locks (`1 << k`) the value of `e` may hold a part of.
+fn region_expr_locks(tc : TypeChecker, env : Env, st : RegionState, e : Expr) -> Int {
+  match reg_of(tc, env, st, e) { Some(r) => reg_holds(st, r / 8) & st.active_locks; None => 0 }
+}
+
+///|
+/// Whether `r` holds an object of a value guarded by one of `locks`, rather than a detached copy.
+fn reg_shares(st : RegionState, r : Int, locks : Int) -> Bool {
+  let n = st.nodes[r / 8]
+  if n.detached || (n.borrow_lock_mask & locks) == 0 { return (n.in_lock_mask & locks) != 0 }
+  if (n.in_lock_mask & locks) != 0 { return true }
+  let seen : Map[Int, Bool] = Map([])
+  let work = [r / 8]
+  while work.pop() is Some(id) {
+    if seen.contains(id) { continue }
+    seen.set(id, true)
+    let m = st.nodes[id]
+    if (m.in_lock_mask & locks) != 0 { return true }
+    if !m.detached { for c in m.children { work.push(c) } }
+  }
+  false
+}
+
+///|
+/// Whether a value of type `t` can hold nothing that must stay in its lock. One whose type is
+/// not settled yet, such as `None`, may turn out to.
+fn reg_is_send(tc : TypeChecker, st : RegionState, t : Ty) -> Bool {
+  // An expression in error has no type either, but nothing in there is accepted.
+  is_send_ty(tc, t, []) && (!ty_has_unresolved(t) || (t is TError && tc.diagnostics.length() > st.errors))
+}
+
+///|
+/// A type of which nothing is known: that of a type parameter that no code can name.
+fn reg_any_ty() -> Ty {
+  TParam("?")
+}
+
+///|
+/// `t` interned. What is not settled may be of any type.
+fn reg_ty_id(tc : TypeChecker, st : RegionState, t : Ty) -> Int {
+  ty_intern_ty(tc, st.intern, if ty_has_unresolved(t) { reg_any_ty() } else { t }, Map([]))
+}
+
+///|
+/// The non-`Send` types a value of type `t` can hand over: for a function, what it returns.
+fn reg_parts(tc : TypeChecker, st : RegionState, t : Ty) -> RegParts {
+  reg_parts_of(tc, st, reg_ty_id(tc, st, t))
+}
+
+///|
+/// Whether a value of type `t` may be or hold a function value.
+fn reg_holds_fn(tc : TypeChecker, st : RegionState, t : Ty) -> Bool {
+  t is TFn(_, _) || reg_parts(tc, st, t).opaque
+}
+
+///|
+/// Collects the types that can be stored into a value of type `id` in place: elements of
+/// its containers and its `mut` fields. Returns true when something in it is opaque.
+fn reg_slots_id(tc : TypeChecker, intern : TyIntern, id : Int, out : Map[Int, Bool], seen : Map[Int, Bool]) -> Bool {
+  if ty_intern_is_send(intern, id) || seen.contains(id) { return false }
+  if seen.length() > TY_NONSEND_MAX_PARTS { return true }
+  seen.set(id, true)
+  match intern.nodes[id] {
+    ITUnary("Array", e) | ITUnary("FixedArray", e) => ty_nonsend_parts_id(tc, intern, e, out)
+    ITBinary("Map", a, b) => ty_nonsend_parts_id(tc, intern, a, out) || ty_nonsend_parts_id(tc, intern, b, out)
+    ITUnary("ImmArray", e) | ITUnary("Option", e) => reg_slots_id(tc, intern, e, out, seen)
+    ITBinary(_, a, b) => reg_slots_id(tc, intern, a, out, seen) || reg_slots_id(tc, intern, b, out, seen)
+    ITTuple(es) => {
+      for e in es { if reg_slots_id(tc, intern, e, out, seen) { return true } }
+      false
+    }
+    ITStruct(name, aids) =>
+      match tc_lookup_struct_info(tc, name) {
+        Some(si) => {
+          let subst = make_subst_ids(si.decl.type_params, aids)
+          let mut i = 0
+          while i < si.field_tys.length() {
+            let fid = ty_intern_ty(tc, intern, si.field_tys[i], subst)
+            if (if si.field_muts[i] { ty_nonsend_parts_id(tc, intern, fid, out) } else { reg_slots_id(tc, intern, fid, out, seen) }) {
+              return true
+            }
+            i = i + 1
+          }
+          false
+        }
+        None => true
+      }
+    ITEnum(name, aids) =>
+      match tc_lookup_enum_info_qualified(tc, name) {
+        Some(ei) => {
+          let subst = make_subst_ids(ei.decl.type_params, aids)
+          for v in ei.variants {
+            for t in v.field_tys {
+              if reg_slots_id(tc, intern, ty_intern_ty(tc, intern, t, subst), out, seen) { return true }
+            }
+          }
+          false
+        }
+        None => true
+      }
+    ITLeaf(k, _) => !reg_leaf_known(k)
+    _ => true
+  }
+}
+
+///|
+/// Whether a value of the basic type with this key holds nothing but scalars, so that there is
+/// nothing to store in it. A type that is not listed may hold anything.
+fn reg_leaf_known(key : String) -> Bool {
+  match key {
+    "sb" | "b" | "bv" => true
+    _ => false
+  }
+}
+
+///|
+fn reg_parts_meet(a : RegParts, b : RegParts) -> Bool {
+  if a.opaque || b.opaque { return a.opaque && b.opaque || a.ids.length() > 0 || b.ids.length() > 0 }
+  for id in a.ids.keys() { if b.ids.contains(id) { return true } }
+  false
+}
+
+///|
+/// Whether code that is given `dst` can leave a `src` (or a part of it) in it. `whole`:
+/// `dst` is passed as `mut`, so it can be replaced itself.
+fn reg_may_hold(tc : TypeChecker, st : RegionState, dst : Ty, src : Ty, whole : Bool) -> Bool {
+  let slots = if whole { reg_parts(tc, st, dst) } else { reg_slots(tc, st, dst) }
+  (slots.opaque || slots.ids.length() > 0) && reg_parts_meet(slots, reg_parts(tc, st, src))
+}
+
+///|
+/// The non-`Send` types that can be stored into a value of type `t` in place.
+fn reg_slots(tc : TypeChecker, st : RegionState, t : Ty) -> RegParts {
+  let ids : Map[Int, Bool] = Map([])
+  let opaque = reg_slots_id(tc, st.intern, reg_ty_id(tc, st, t), ids, Map([]))
+  RegParts::{ ids, opaque }
+}
+
+///|
+fn region_state_new(tc : TypeChecker) -> RegionState {
+  RegionState::{
+    nodes: [],
+    lock_depths: [],
+    lock_parts: [],
+    lock_names: [],
+    lock_stack: [],
+    active_locks: 0,
+    clos: [],
+    calls: [],
+    last_clo: -1,
+    shared: [],
+    refed: [],
+    feeding: false,
+    log: [],
+    now: -1,
+    running: [],
+    in_repeat: 0,
+    quiet: false,
+    ver: 0,
+    ran: Map([]),
+    stopped: false,
+    exprs: Map([]),
+    var_reg: Map([]),
+    intern: ty_intern_new(),
+    parts_of: Map([]),
+    slots_of: Map([]),
+    errors: tc.diagnostics.length(),
+    untyped: false,
+    ident_unique: false,
+    ret: None,
+    last_ret: None,
+  }
+}
+
+///|
+/// Enters the callback of a lock on a non-`Send` value: `name` is the guarded parameter.
+fn region_enter_lock(tc : TypeChecker, env : Env, name : String, t : Ty, sp~ : Span = EMPTY_SPAN) -> Unit {
+  let st = match env.region_st {
+    Some(s) => s
+    None => {
+      let s = region_state_new(tc)
+      env.region_st = Some(s)
+      s
+    }
+  }
+  let k = st.lock_depths.length()
+  if k >= 30 {
+    tc_err(tc, sp, "E_NOT_SEND", "too many nested or repeated `Mutex` callbacks in one lock", "at most 30", "more than 30", "move some `Mutex` callbacks into separate functions")
+    st.stopped = true
+    st.lock_stack.push(-1)
+    return
+  }
+  st.lock_depths.push(env_depth(env) - 1)
+  st.lock_parts.push(reg_parts(tc, st, t))
+  st.lock_names.push(name)
+  st.lock_stack.push(k)
+  st.active_locks = st.active_locks | (1 << k)
+  if st.in_repeat > 0 { reg_log(st, EvLock(k, true)) }
+  st.ver = st.ver + 1
+  let r = reg_new(st)
+  reg_typed(tc, st, r, t)
+  st.nodes[r / 8].in_lock_mask = 1 << k
+  st.nodes[r / 8].owner_mask = 1 << k
+  region_bind(tc, env, st, name, Some(r), false)
+  st.ret = Some(reg_new(st, link=true))
+}
+
+///|
+/// Leaves it: the lock is released, so nothing borrows from it any more.
+fn region_leave_lock(tc : TypeChecker, env : Env, st : RegionState) -> Unit {
+  let k = match st.lock_stack.pop() { Some(k) => k; None => -1 }
+  if k < 0 { return }
+  let bit = 1 << k
+  region_ask_calls(tc, st, bit)
+  st.active_locks = st.active_locks & bit.lnot()
+  if st.lock_stack.length() == 0 {
+    env.region_st = None
+    return
+  }
+  if st.in_repeat > 0 || k != st.lock_depths.length() - 1 {
+    reg_log(st, EvLock(k, false))
+    return
+  }
+  let _ = st.lock_parts.pop()
+  let _ = st.lock_names.pop()
+  let _ = st.lock_depths.pop()
+  for n in st.nodes {
+    n.borrow_lock_mask = n.borrow_lock_mask & bit.lnot()
+    n.given_lock_mask = n.given_lock_mask & bit.lnot()
+    if n.clo_locks > 0 { n.clo_locks = n.clo_locks & bit.lnot() }
+    n.in_lock_mask = n.in_lock_mask & bit.lnot()
+    n.owner_mask = n.owner_mask & bit.lnot()
+  }
+}
+
+///|
+/// A nested closure may be given any part of a guarded value its parameters can be, a function
+/// that captured one, and anything from outside. Returns its index in `st.clos`; its results go
+/// to `st.ret`.
+fn region_enter_closure(tc : TypeChecker, env : Env, st : RegionState, params : Array[Param], tys : Array[Ty]) -> Int {
+  st.log.push(EvBlock(0))
+  let from = st.log.length()
+  st.in_repeat = st.in_repeat + 1
+  let ret = reg_new(st, link=true)
+  st.ret = Some(ret)
+  let clo = st.clos.length()
+  st.clos.push(RegClo::{
+    params: [], param_tys: [], param_at: [], debts: [], given: [], ret, ret_holds: false, node: -1, call: "",
+    from, to: 0,
+  })
+  let mut i = 0
+  while i < params.length() {
+    if !reg_is_send(tc, st, tys[i]) {
+      let r = reg_new(st, ext=true)
+      reg_typed(tc, st, r, tys[i])
+      let parts = reg_parts(tc, st, tys[i])
+      let mut k = 0
+      while k < st.lock_parts.length() {
+        if (st.active_locks & (1 << k)) != 0 && reg_parts_meet(parts, st.lock_parts[k]) {
+          st.nodes[r / 8].in_lock_mask = st.nodes[r / 8].in_lock_mask | (1 << k)
+        }
+        k = k + 1
+      }
+      let n = st.nodes[r / 8]
+      n.param_mask = 1L << reg_min(clo, REG_CLO_BITS)
+      if tys[i] is TFn(_, _) {
+        n.fn_param = true
+        n.given_lock_mask = st.active_locks
+      }
+      st.clos[clo].params.push(r / 8)
+      st.clos[clo].param_tys.push(tys[i])
+      st.clos[clo].param_at.push(i)
+      region_bind(tc, env, st, params[i].name, Some(r), false)
+    }
+    i = i + 1
+  }
+  clo
+}
+
+///|
+/// Binds the innermost `name`, just defined, to `r`. A `mut` one is a slot of its own.
+fn region_bind(tc : TypeChecker, env : Env, st : RegionState, name : String, r : Option[Int], is_mut : Bool) -> Unit {
+  let b = match env_lookup(env, name) {
+    Some(b) => b
+    None => return
+  }
+  let depth = env_lookup_depth(env, name)
+  let key = name + "#" + depth.to_string()
+  if reg_is_send(tc, st, b.ty) {
+    st.var_reg.remove(key)
+    return
+  }
+  let held = reg_held(st, r)
+  let v = if is_mut { reg_group(st, [held], link=true) } else { reg_strip(held) }
+  st.var_reg.set(key, v)
+  let n = st.nodes[v / 8]
+  n.escaped_below_depth = reg_min(n.escaped_below_depth, depth)
+  let _ = reg_settle(st, [v / 8])
+}
+
+///|
+fn region_bind_expr(tc : TypeChecker, env : Env, name : String, init : Expr, is_mut~ : Bool = false, part~ : Bool = false) -> Unit {
+  match env.region_st {
+    Some(st) => {
+      let r = reg_of(tc, env, st, init)
+      region_bind(tc, env, st, name, if part { match r { Some(x) => Some(x | REG_VIEW); None => None } } else { r }, is_mut)
+    }
+    None => ()
+  }
+}
+
+///|
+fn region_bind_pattern(tc : TypeChecker, env : Env, p : Pattern, scrut : Expr) -> Unit {
+  if env.region_st is None { return }
+  let names : Array[String] = []
+  mg_pat_collect_names(p, names)
+  for name in names { region_bind_expr(tc, env, name, scrut, part=true) }
+}
+
+///|
+/// Region of a binding or a top-level constant; `None` if it is `Send`. A binding made before
+/// the callback gets its node at its first use.
+fn reg_var(tc : TypeChecker, env : Env, st : RegionState, name : String) -> Option[Int] {
+  match env_lookup(env, name) {
+    Some(b) => {
+      if reg_is_send(tc, st, b.ty) { return None }
+      let depth = env_lookup_depth(env, name)
+      let key = name + "#" + depth.to_string()
+      match st.var_reg.get(key) {
+        Some(r) => {
+          reg_learn(tc, st, r, b.ty)
+          Some(r)
+        }
+        None => {
+          let r = reg_new(st, ext=true)
+          reg_typed(tc, st, r, b.ty)
+          st.nodes[r / 8].escaped_below_depth = depth
+          st.var_reg.set(key, r)
+          Some(r)
+        }
+      }
+    }
+    None =>
+      match tc.consts.get(name) {
+        Some(t) if reg_is_send(tc, st, t) => None
+        _ => Some(reg_top_level(st, name))
+      }
+  }
+}
+
+///|
+/// The type of a binding whose value is `r` may have settled since that was made. Gives it to
+/// the containers written out here that had none, such as `None` and `[]`, and to their elements.
+fn reg_learn(tc : TypeChecker, st : RegionState, r : Int, t : Ty) -> Unit {
+  if !st.untyped || (r & REG_VIEW) != 0 || ty_has_unresolved(t) { return }
+  let seen : Map[Int, Bool] = Map([])
+  let work = [(r / 8, t)]
+  while work.pop() is Some((id, ty)) {
+    if seen.contains(id) { continue }
+    seen.set(id, true)
+    let n = st.nodes[id]
+    if n.link {
+      if !n.part { for c in n.children { work.push((c, ty)) } }
+      continue
+    }
+    if n.ty is Some(_) || n.clo != -1 { continue }
+    n.ty = Some(reg_ty_id(tc, st, ty))
+    match ty {
+      TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) =>
+        if n.filled == REG_LITERAL { for c in n.children { work.push((c, e)) } }
+      _ => ()
+    }
+  }
+}
+
+///|
+fn reg_top_level(st : RegionState, name : String) -> Int {
+  let key = "@" + name
+  match st.var_reg.get(key) {
+    Some(r) => r
+    None => {
+      let r = reg_new(st, ext=true)
+      st.nodes[r / 8].escaped_below_depth = -1
+      st.var_reg.set(key, r)
+      r
+    }
+  }
+}
+
+///|
+/// `r` without what is known of its owners.
+fn reg_strip(r : Int) -> Int {
+  r & (REG_FRESH | REG_LOCAL).lnot()
+}
+
+///|
+fn reg_part(r : Int) -> Int {
+  reg_strip(r) | REG_VIEW
+}
+
+///|
+/// The region of a value that is stored somewhere. One that is `Send`, but may be something
+/// else to its new holder (a `dyn`), is a new object there.
+fn reg_held(st : RegionState, r : Option[Int]) -> Int {
+  match r { Some(x) => x; None => reg_new(st) }
+}
+
+///|
+/// Region and type of an expression already checked, or of a place that is only assigned to.
+/// `None`: it is `Send`. One that nothing was recorded of may be anything.
+fn reg_val(tc : TypeChecker, env : Env, st : RegionState, e : Expr) -> Option[RegVal] {
+  match st.exprs.get(span_idx_intern_base(tc.span_idx, expr_span(e))) {
+    Some(ReSend) => None
+    Some(ReVal(v)) => Some(if ty_has_unresolved(v.ty) { RegVal::{ ..v, ty: reg_ty_now(env, e) } } else { v })
+    None =>
+      match e {
+        EIdent(name, _) =>
+          match reg_var(tc, env, st, name) {
+            Some(r) => Some(RegVal::{ at: r, ty: reg_ty_now(env, e) })
+            None => None
+          }
+        EField(obj, _, _) | EIndex(obj, _, _) =>
+          match reg_val(tc, env, st, obj) {
+            Some(v) => Some(RegVal::{ at: reg_part(v.at), ty: reg_any_ty() })
+            None => None
+          }
+        EMutArg(x, _) | ENamedArg(_, _, x, _) | EMove(x, _) => reg_val(tc, env, st, x)
+        // An operator has a `Send` result. In a chain of them only the outermost is recorded.
+        EBinary(_, _, _, _) => None
+        _ => Some(RegVal::{ at: reg_outside(st), ty: reg_any_ty() })
+      }
+  }
+}
+
+///|
+/// The type that the variable `e` has by now. Of anything else, or while it is not settled,
+/// any type.
+fn reg_ty_now(env : Env, e : Expr) -> Ty {
+  match e {
+    EIdent(name, _) =>
+      match env_lookup(env, name) {
+        Some(b) if !ty_has_unresolved(b.ty) => b.ty
+        _ => reg_any_ty()
+      }
+    EMutArg(x, _) | ENamedArg(_, _, x, _) | EMove(x, _) => reg_ty_now(env, x)
+    _ => reg_any_ty()
+  }
+}
+
+///|
+/// `reg_val` without the type.
+fn reg_of(tc : TypeChecker, env : Env, st : RegionState, e : Expr) -> Option[Int] {
+  match reg_val(tc, env, st, e) { Some(v) => Some(v.at); None => None }
+}
+
+///|
+/// The regions of those of `es` that may not be `Send`.
+fn reg_refs(tc : TypeChecker, env : Env, st : RegionState, es : Array[Expr]) -> Array[Int] {
+  let refs : Array[Int] = []
+  for e in es { match reg_of(tc, env, st, e) { Some(r) => refs.push(r); None => () } }
+  refs
+}
+
+///|
+/// The region of what a block evaluates to; `None` too when it never does.
+fn reg_tail(tc : TypeChecker, env : Env, st : RegionState, body : Array[Stmt]) -> Option[Int] {
+  match mutex_tail_expr(body) {
+    Some(tail) => reg_of(tc, env, st, tail)
+    None => None
+  }
+}
+
+///|
+/// The callback or closure being checked may return `r`.
+fn region_returns(st : RegionState, r : Option[Int]) -> Unit {
+  match (st.ret, r) {
+    (Some(ret), Some(x)) => { let _ = reg_edge(st, ret, x) }
+    _ => ()
+  }
+}
+
+///|
+/// Records the region of `e`, right after its check.
+fn region_record(tc : TypeChecker, env : Env, st : RegionState, e : Expr, t : Ty) -> Unit {
+  let key = span_idx_intern_base(tc.span_idx, expr_span(e))
+  let from = st.nodes.length()
+  let unique = st.ident_unique
+  st.ident_unique = false
+  match e {
+    // The error of `x?` is a result of the closure too.
+    ETry(x, _) =>
+      match reg_val(tc, env, st, x) {
+        Some(v) =>
+          if (match v.ty { TOption(_) => false; TResult(_, err) => !reg_is_send(tc, st, err); _ => true }) {
+            region_returns(st, Some(reg_part(v.at)))
+          }
+        _ => ()
+      }
+    _ => ()
+  }
+  if reg_is_send(tc, st, t) {
+    match e {
+      EMethodCall(obj, m, args, sp) => { let _ = region_method(tc, env, st, obj, m, args, sp, e, t, true) }
+      ECall(callee, args, sp) => { let _ = region_call(tc, env, st, callee, args, sp, e, t, true) }
+      _ => ()
+    }
+    st.exprs.set(key, ReSend)
+    return
+  }
+  let fresh = env.track_unique && (uc_settle_expr(tc, env) || env.last_expr_send_clo)
+  let of = fn(x : Expr) -> Int { reg_held(st, reg_of(tc, env, st, x)) }
+  let mut r = match e {
+    EIdent(name, _) =>
+      if env_lookup(env, name) is Some(_) {
+        let v = reg_held(st, reg_var(tc, env, st, name))
+        let top = st.lock_stack[st.lock_stack.length() - 1]
+        if unique && top >= 0 && env_lookup_depth(env, name) >= st.lock_depths[top] { v | REG_LOCAL } else { v }
+      } else if tc.consts.contains(name) {
+        reg_top_level(st, name)
+      } else if t is TFn(_, _) {
+        reg_unknown_fn(st)
+      } else if uniq_is_nullary_variant(tc, env, e, t) {
+        reg_new(st)
+      } else {
+        reg_outside(st)
+      }
+    EPath(q, m, sp) =>
+      if rm_contains(tc.resolved_method_calls, sp, RM_TAG_CTOR) {
+        reg_new(st)
+      } else if t is TFn(_, _) && expr_is_named_thread_fn(tc, q, m) {
+        reg_unknown_fn(st)
+      } else {
+        reg_top_level(st, q + "::" + m)
+      }
+    // A moved value nobody else holds leaves its binding.
+    EMove(x, _) if fresh && (st.nodes[of(x) / 8].borrow_lock_mask & st.active_locks) == 0 => reg_new(st)
+    EMove(x, _) | EAs(x, _, _) | ENamedArg(_, _, x, _) | EMutArg(x, _) => reg_strip(of(x))
+    ETry(x, _) | EField(x, _, _) | EIndex(x, _, _) =>
+      match reg_of(tc, env, st, x) { Some(v) => reg_part(v); None => reg_outside(st) }
+    ETuple(es, _) | EArrayLit(es, _) | EDotVariant(_, es, _) => reg_build(st, reg_refs(tc, env, st, es))
+    EStructLit(_, spread, fields, _) => {
+      let es : Array[Expr] = []
+      for f in fields { es.push(f.value) }
+      match spread {
+        Some(base) => es.push(base)
+        None => ()
+      }
+      reg_build(st, reg_refs(tc, env, st, es))
+    }
+    EBlock(body, _) => reg_either(st, [reg_tail(tc, env, st, body)])
+    EIf(_, body, Some(other), _) => reg_either(st, [reg_tail(tc, env, st, body), reg_of(tc, env, st, other)])
+    EMatch(_, arms, _) => {
+      let refs : Array[Option[Int]] = []
+      for a in arms { refs.push(reg_of(tc, env, st, a.body)) }
+      reg_either(st, refs)
+    }
+    EClosure(params, _, body, sp) => {
+      let refs : Array[Int] = []
+      for name in closure_cached_capture_names(tc, sp, params, body) {
+        if env_lookup(env, name) is Some(_) {
+          match reg_var(tc, env, st, name) { Some(x) => refs.push(x); None => () }
+        }
+      }
+      let c = reg_group(st, refs, clo_locks=st.active_locks)
+      let n = st.nodes[c / 8]
+      for x in refs { n.borrow_lock_mask = n.borrow_lock_mask | st.nodes[x / 8].in_lock_mask }
+      if st.last_clo >= 0 {
+        n.clo = st.last_clo
+        let clo = st.clos[n.clo]
+        clo.node = c / 8
+        clo.ret_holds = match t { TFn(_, ret) => !reg_is_send(tc, st, ret); _ => true }
+        // The body may have settled what a parameter is.
+        match t {
+          TFn(ps, _) => {
+            for i in 0..<clo.param_at.length() { if clo.param_at[i] < ps.length() { clo.param_tys[i] = ps[clo.param_at[i]] } }
+          }
+          _ => ()
+        }
+        st.last_clo = -1
+      } else {
+        n.clo = REG_CLO_UNKNOWN
+      }
+      c
+    }
+    EMethodCall(obj, m, args, sp) => reg_held(st, region_method(tc, env, st, obj, m, args, sp, e, t, fresh))
+    ECall(callee, args, sp) => reg_held(st, region_call(tc, env, st, callee, args, sp, e, t, fresh))
+    // Every other expression is `Send`, or not known here.
+    _ => reg_outside(st)
+  }
+  region_debts(tc, st, expr_span(e))
+  if r / 8 >= from { reg_typed(tc, st, r, t) } else if e is EIdent(_, _) || e is EPath(_, _, _) { reg_learn(tc, st, r, t) }
+  if fresh { r = r | REG_FRESH }
+  st.exprs.set(key, ReVal(RegVal::{ at: r, ty: t }))
+  if tc.track_mg_tys && !(e is EClosure(_, _, _, _)) && reg_holds_fn(tc, st, t) { tc.mg_fn_vals.set(key, true) }
+}
+
+///|
+/// One of `refs`, the values of the branches that have one that may not be `Send`.
+fn reg_either(st : RegionState, refs : Array[Option[Int]]) -> Int {
+  let some : Array[Int] = []
+  for r in refs { match r { Some(x) => some.push(x); None => () } }
+  if some.length() == 0 { reg_outside(st) } else if refs.length() == 1 { some[0] } else { reg_group(st, some, link=true) }
+}
+
+///|
+/// `dst` may hold `rhs` (the value of `value`) from now on. Reports `E_NOT_SEND` and returns
+/// false when that would let a guarded value out of its lock, or put a value that someone
+/// else can still reach into one. `slot`: `dst` is a binding being assigned, not changed.
+/// `into`: the objects that may change, when `dst` is given to a function (`reg_given`).
+fn region_link_store(
+  tc : TypeChecker, env : Env, st : RegionState, dst : Int, rhs : Int, value : Expr, t : Ty, slot~ : Bool = false,
+  into~ : Option[Array[Int]] = None, keep_move~ : Bool = false,
+) -> Bool {
+  if !slot { reg_log(st, EvStore(dst, rhs, value, t, env.last_expr_fresh, env.last_expr_send_clo)) }
+  let targets = match into { Some(ids) => ids; None => [] }
+  if into is None { if slot { targets.push(dst / 8) } else { reg_each(st, dst, false, fn(id) { targets.push(id) }) } }
+  let mut locks = 0
+  if !slot {
+    for id in targets {
+      // One that got this value before was checked then; by now it holds the value itself.
+      if st.now >= 0 && (id == rhs / 8 || st.nodes[id].children.contains(rhs / 8)) { continue }
+      locks = locks | (st.nodes[id].in_lock_mask & st.active_locks)
+    }
+  }
+  if locks != 0 && !region_check_inward(tc, env, st, locks, rhs, value, t, into is Some(_), keep_move=keep_move) { return false }
+  let borrow = reg_holds(st, rhs / 8)
+  let mut ok = true
+  for id in targets {
+    let mut k = 0
+    while k < st.lock_depths.length() {
+      if (st.active_locks & (1 << k)) != 0 && reg_link_store(
+        false, false, st.nodes[id].escaped_below_depth < st.lock_depths[k], (borrow & (1 << k)) != 0,
+        false, false, false,
+      ) != 0 { ok = false }
+      k = k + 1
+    }
+  }
+  if ok { for id in targets { ok = reg_edge(st, id * 8, rhs) && ok } }
+  region_debts(tc, st, expr_span(value))
+  if !ok { region_out_err(tc, st, expr_span(value), rhs / 8, ty_to_string(t)) }
+  ok
+}
+
+///|
+/// A value put into a guarded one must come from that same value, or be owned by nobody else.
+fn region_check_inward(
+  tc : TypeChecker, env : Env, st : RegionState, locks : Int, rhs : Int, value : Expr, t : Ty, by_call : Bool,
+  keep_move~ : Bool = false,
+) -> Bool {
+  mg_mark_expr_boundary(tc, expr_span(match value { ENamedArg(_, _, x, _) => x; _ => value }), MG_INWARD_LOCK_TAG, 7)
+  let fresh = env.last_expr_fresh
+  let send_clo = env.last_expr_send_clo
+  let move_ok = env.last_ident_move_ok
+  let n = st.nodes[rhs / 8]
+  let same_guard = (locks & (locks - 1)) == 0 && (n.borrow_lock_mask & st.active_locks) == locks && !n.has_external_nonsend && (!keep_move || uniq_ty_no_ptr_or_opaque(tc, t, [], allow_fn=true))
+  let reg_fresh = !reg_shares(st, rhs, st.active_locks) && ((rhs & REG_FRESH) != 0 || ((rhs & REG_LOCAL) != 0 && (n.borrow_lock_mask & st.active_locks) == 0))
+  env.last_expr_fresh = reg_fresh || (keep_move && fresh && !reg_shares(st, rhs, st.active_locks))
+  if !keep_move {
+    env.last_expr_send_clo = false
+    env.last_ident_move_ok = false
+  }
+  let bad = check_mutex_value(tc, env, value, t, same_guard=same_guard, by_call=by_call)
+  env.last_expr_fresh = fresh
+  env.last_expr_send_clo = send_clo
+  env.last_ident_move_ok = move_ok
+  reg_link_store(false, false, false, false, true, same_guard, !bad) == 0
+}
+
+///|
+/// Checks a store of `value` into `dst`, whose method is called or, with `assign`, which is
+/// the assigned place itself.
+fn check_mutex_store(tc : TypeChecker, env : Env, dst : Expr, value : Expr, t : Ty, assign~ : Bool = false) -> Unit {
+  let st = match env.region_st {
+    Some(st) => st
+    None => return
+  }
+  if reg_is_send(tc, st, t) { return }
+  let d = match dst {
+    EIdent(name, _) if assign => reg_var(tc, env, st, name)
+    EField(obj, _, _) | EIndex(obj, _, _) if assign => reg_of(tc, env, st, obj)
+    _ => reg_of(tc, env, st, dst)
+  }
+  // The type of the place says that it holds no such value: nothing is known of it, then.
+  let to = match d { Some(r) => r; None => reg_outside(st) }
+  let from = reg_held(st, reg_of(tc, env, st, value))
+  let _ = region_link_store(tc, env, st, to, from, value, t, slot=assign && dst is EIdent(_, _))
+}
+
+///|
+/// Checks the pair `(new_value, result)` a `replace_with` callback returns. The old value
+/// may leave the lock, but only when nothing of it stays: either the guarded value is kept
+/// and the result holds no part of it, or the new value holds no part of it.
+fn region_check_replace(tc : TypeChecker, env : Env, st : RegionState, es : Array[Expr], keeps : Bool) -> Unit {
+  let top = st.lock_stack[st.lock_stack.length() - 1]
+  if top < 0 { return }
+  let lock = 1 << top
+  let r = match reg_of(tc, env, st, es[1]) { Some(r) => r; None => return }
+  let mut bad = false
+  if keeps {
+    let ret_shares = (region_expr_locks(tc, env, st, es[1]) & lock) != 0
+    bad = reg_check_replace_with_leaf(true, true, false, ret_shares) != 0
+  } else {
+    let new_shares = match reg_of(tc, env, st, es[0]) { Some(v) => reg_shares(st, v, lock); None => false }
+    // The stored leaf's freshness was checked when it was visited.
+    if reg_check_replace_with_leaf(false, new_shares, true, false) != 0 &&
+      !tc_has_diag_at_span_since(tc, 0, expr_span(es[0])) {
+      tc_err(
+        tc,
+        expr_span(es[0]),
+        "E_NOT_SEND",
+        MUTEX_ALIAS_DIAG,
+        "uniquely owned value or Send",
+        "part of the guarded value",
+        "return a fresh value, or keep the guarded parameter itself as the new value",
+      )
+    }
+    reg_each(st, r, true, fn(id) {
+      let n = st.nodes[id]
+      if (n.clo_locks >= 0 && (n.borrow_lock_mask & lock) != 0) || (n.given_lock_mask & lock) != 0 { bad = true }
+    })
+  }
+  if bad {
+    mutex_ret_err(
+      tc, expr_span(es[1]), "replace_with", "", !keeps,
+      match reg_val(tc, env, st, es[1]) { Some(v) => ty_to_string(v.ty); None => "non-Send" },
+    )
+    return
+  }
+  region_returns(st, Some(r))
+}
+
+///|
+/// `with_lock` / `replace_with` release the lock when their callback returns, so the
+/// result they hand out must not reach the guarded value. A non-`Send` result is
+/// rejected when it is opaque (a closure, `dyn Trait`, type parameter or `Ptr` may
+/// capture anything) or when one of its mutable parts has a type that also occurs
+/// inside the guarded value.
+fn check_with_lock_ret(
+  tc : TypeChecker, elem : Ty, ret : Ty, sp : Span, method_name : String, fresh_copy~ : Bool = false,
+) -> Unit {
+  match ret {
+    TError => return
+    _ => ()
+  }
+  if is_send_ty(tc, ret, []) ||
+    check_weak_stays_local(tc, ret, sp, "`Mutex::" + method_name + "` cannot return this value") {
+    return
+  }
+  let intern = ty_intern_new()
+  let empty : Map[String, Int] = Map([])
+  let ret_id = ty_intern_ty(tc, intern, ret, empty)
+  let elem_id = ty_intern_ty(tc, intern, elem, empty)
+  let rp : Map[Int, Bool] = Map([])
+  let ep : Map[Int, Bool] = Map([])
+  let opaque = ty_nonsend_parts_id(tc, intern, ret_id, rp)
+  // An opaque guarded value (type parameter, closure, ...) may reach any type.
+  let elem_opaque = ty_nonsend_parts_id(tc, intern, elem_id, ep)
+  let mut shared = ""
+  for id in rp.keys() {
+    if ep.contains(id) {
+      let cand = ty_intern_display(intern, id)
+      if shared == "" || cand < shared {
+        shared = cand
+      }
+    }
+  }
+  if opaque || elem_opaque || (shared != "" && !fresh_copy) {
+    mutex_ret_err(tc, sp, method_name, shared, opaque || elem_opaque, ty_intern_display(intern, ret_id))
+  }
+}
+
+///|
+fn mutex_ret_err(tc : TypeChecker, sp : Span, method_name : String, shared : String, captures : Bool, found : String) -> Unit {
+  tc_err(
+    tc,
+    sp,
+    "E_NOT_SEND",
+    "`Mutex::" + method_name + "` returns a non-`Send` value that may be " +
+    (if captures { "or capture " } else { "" }) +
+    "part of the locked value" +
+    (if shared != "" { " (`" + shared + "`)" } else { "" }) +
+    ", which would escape the lock",
+    "Send",
+    found,
+    "return only `Send` data from `" + method_name + "`: a scalar or `Send` field (e.g. `v.length()`), or an immutable snapshot such as `v.to_imm()`; a `.copy()` keeps the container's type and is rejected too" +
+    (if method_name == "replace_with" { "; to take the whole value out, put a new one in its place: `(new_value, v)`" } else { "" }),
+  )
+}
+
+///|
+/// Checks `Strong::new(v)` / `Weak::empty()`.
+fn check_weak_static(
+  tc : TypeChecker,
+  env : Env,
+  qual : String,
+  mem : String,
+  args : Array[Expr],
+  expected : Option[Ty],
+  sp : Span,
+) -> Ty {
+  let path = qual + "::" + mem
+  let is_strong = qual == "Strong"
+  let want = if is_strong { 1 } else { 0 }
+  let exp_inner : Option[Ty] = match expected {
+    Some(TStrong(e)) if is_strong => Some(e)
+    Some(TWeak(e)) if !is_strong => Some(e)
+    _ => None
+  }
+  let had_named = check_builtin_no_named_args(tc, env, args, path)
+  let mut inner = exp_inner.unwrap_or(TError)
+  if args.length() != want {
+    let want_s = if is_strong { "1 argument" } else { "0 arguments" }
+    tc_err(
+      tc,
+      sp,
+      "E_ARITY_MISMATCH",
+      "`" + path + "` expects " + want_s + ", found " + args.length().to_string(),
+      if is_strong { "1 arg" } else { "0 args" },
+      args.length().to_string() + " args",
+      if is_strong {
+        "call `Strong::new(value)` with 1 argument"
+      } else {
+        "call `Weak::empty()` with no arguments"
+      },
+    )
+    if !had_named {
+      let mut i = 0
+      while i < args.length() {
+        let _ = check_expr(tc, env, args[i], None)
+        i = i + 1
+      }
+    }
+  } else if is_strong && !had_named {
+    let vty = check_expr(tc, env, args[0], exp_inner)
+    inner = match exp_inner {
+      Some(e) if ty_has_unresolved(vty) && !ty_has_unresolved(e) && ty_compat(e, vty) => e
+      _ => vty
+    }
+  }
+  if is_strong { TStrong(inner) } else { TWeak(inner) }
+}
+
+///|
+/// Whether `mname` is a built-in (0-argument) method of the handle type `recv`.
+fn is_weak_method(recv : Ty, mname : String) -> Bool {
+  match recv {
+    TStrong(_) => mname == "get" || mname == "downgrade"
+    TWeak(_) => mname == "upgrade" || mname == "is_alive"
+    _ => false
+  }
+}
+
+///|
+/// PIR lowering of the static paths. `LSCall` rather than `LPure`: every call
+/// allocates a distinct control block.
+fn lb_weak_static(b : LB, q : String, vs : Array[LExpr], ty : Ty, sp : Span) -> LExpr {
+  let n = lb_temp(b, ty)
+  let args : Array[LArg] = if q == "Strong" {
+    [AVal(lb_refine_empty_init(vs[0], l_elem_ty(ty)))]
+  } else {
+    []
+  }
+  let bname = if q == "Strong" { "Pion.Strong.new" } else { "Pion.Weak.empty" }
+  lb_emit(b, LSCall(n, ty, CBuiltin(bname), args, [], false, sp))
+  LVar(n, ty)
+}
+
+///|
+/// `CBuiltin` name of a `Strong` / `Weak` method, or `""`.
+fn lb_weak_method_bname(recv : Ty, m : String, nargs : Int) -> String {
+  if nargs != 0 || !is_weak_method(recv, m) {
+    return ""
+  }
+  match recv {
+    TStrong(_) => "Pion.Strong." + m
+    _ => "Pion.Weak." + m
+  }
+}
+
+///|
+fn pir_is_weak_builtin(name : String) -> Bool {
+  starts_with_str(name, "Pion.Strong.") || starts_with_str(name, "Pion.Weak.")
+}
+
+///|
+/// Emits (once per unit, module-local) the strong cell destructor. `cb` is
+/// marked dead and emptied before `val` is released, so a `Weak[T]` reached from
+/// `val`'s own destructor sees a dead but still allocated `cb`: the strong cell
+/// keeps its reference to `cb` until the very end.
+fn qbe_ensure_strong_drop_fn(g : QbeGen, val_is_rc : Bool) -> String {
+  let sym = if val_is_rc { "$pion_drop_strong_rc" } else { "$pion_drop_strong_val" }
+  if g.eq_fn_seen.contains(sym) {
+    return sym
+  }
+  g.eq_fn_seen.set(sym, true)
+  qbe_record_sym(g, sym, if val_is_rc { "drop(Strong[rc])" } else { "drop(Strong[val])" }, "drop", "", 0)
+  let release = if val_is_rc {
+    "    %v =l loadl %vp\n    storel 0, %vp\n    %nz =w cnel %v, 0\n    jnz %nz, @dec, @done\n@dec\n    call $pion_rc_dec(l %v)\n@done\n"
+  } else {
+    "    storel 0, %vp\n"
+  }
+  g.extra_fns.push(
+    "function " +
+    sym +
+    "(l %p) {\n@start\n    %cb =l loadl %p\n    storel 0, %cb\n    %vp =l add %cb, 8\n" +
+    release +
+    "    call $pion_rc_dec(l %cb)\n    ret\n}\n\n",
+  )
+  sym
+}
+
+///|
+/// Destructor for a strong cell holding `elem`; in an erased generic body the
+/// choice depends on the type parameter's runtime `%tp_*` flag.
+fn qbe_strong_drop_val(g : QbeGen, elem : Ty) -> String {
+  match subst_ty(elem, g.cur_type_subst) {
+    TParam(tn) if qbe_tp_live(g, tn) => {
+      let rc_sym = qbe_ensure_strong_drop_fn(g, true)
+      let val_sym = qbe_ensure_strong_drop_fn(g, false)
+      let slot = qbe_alloc_slot(g)
+      let l_rc = qbe_lbl(g, "strong_rc")
+      let l_val = qbe_lbl(g, "strong_val")
+      let l_end = qbe_lbl(g, "strong_end")
+      qbe_emit_jnz_l(g, "%tp_" + tn, l_rc, l_val)
+      qbe_emit_lbl(g, l_rc)
+      qbe_emit(g, "storel " + rc_sym + ", " + slot)
+      qbe_emit_term(g, "jmp " + l_end)
+      qbe_emit_lbl(g, l_val)
+      qbe_emit(g, "storel " + val_sym + ", " + slot)
+      qbe_emit_term(g, "jmp " + l_end)
+      qbe_emit_lbl(g, l_end)
+      let r = qbe_tmp(g)
+      qbe_emit(g, r + " =l loadl " + slot)
+      r
+    }
+    t => qbe_ensure_strong_drop_fn(g, qbe_is_obj_ty(g, t))
+  }
+}
+
+///|
+fn qbe_emit_weak_cb(g : QbeGen, alive : String, val_l : String) -> String {
+  let cb = qbe_tmp(g)
+  let vp = qbe_tmp(g)
+  qbe_emit(
+    g,
+    cb + " =l call $pion_alloc_uninit(w 16, w 4, l 0)" + qbe_prof_site_suffix(g, "alloc:struct"),
+  )
+  qbe_emit(g, "storel " + alive + ", " + cb)
+  qbe_emit(g, vp + " =l add " + cb + ", 8")
+  qbe_emit(g, "storel " + val_l + ", " + vp)
+  cb
+}
+
+///|
+/// Emits every `Pion.Strong.*` / `Pion.Weak.*` builtin. All results are owned
+/// (`+1`); all of them invalidate cached loads like other runtime calls.
+fn pir_emit_weak_builtin(
+  pe : PirEmit,
+  bname : String,
+  args : Array[LArg],
+  ret_ty : Ty,
+) -> QbeVal {
+  let g = pe.g
+  let temps : Array[(String, Ty)] = []
+  let rv = if bname == "Pion.Weak.empty" {
+    qval(qbe_emit_weak_cb(g, "0", "0"), ret_ty)
+  } else {
+    let e0 = match args[0] {
+      AVal(e) | AMut(e) => e
+    }
+    if bname == "Pion.Strong.new" {
+      let elem = pir_unqual_local_ty(g, l_elem_ty(ret_ty))
+      let v = pir_emit_expr_owned(pe, e0)
+      let val_l = qbe_as_l(g, qval(qbe_coerce_val(g, v, elem), elem))
+      let drop_v = qbe_strong_drop_val(g, elem)
+      let cb = qbe_emit_weak_cb(g, "1", val_l)
+      let s = qbe_tmp(g)
+      qbe_emit(
+        g,
+        s +
+        " =l call $pion_alloc_uninit(w 8, w 4, l " +
+        drop_v +
+        ")" +
+        qbe_prof_site_suffix(g, "alloc:struct"),
+      )
+      qbe_emit(g, "storel " + cb + ", " + s)
+      qval(s, ret_ty)
+    } else {
+      let obj = pir_emit_expr_borrowed(pe, e0, temps)
+      let raw_elem = l_elem_ty(obj.ty)
+      let elem = pir_unqual_local_ty(g, raw_elem)
+      // `Strong[T]` -> `cb`, or the `alive` flag of a `Weak[T]`.
+      let w0 = qbe_tmp(g)
+      qbe_emit(g, w0 + " =l loadl " + obj.reg)
+      if bname == "Pion.Strong.downgrade" {
+        qbe_rc_inc(g, w0, TWeak(elem))
+        qval(w0, TWeak(raw_elem))
+      } else if bname == "Pion.Strong.get" {
+        let v = qbe_emit_weak_load_val(g, w0, elem)
+        qval(qbe_from_l(g, v, elem), raw_elem)
+      } else if bname == "Pion.Weak.is_alive" {
+        qval(w0, TBool)
+      } else {
+        let slot = qbe_alloc_slot(g)
+        let l_some = qbe_lbl(g, "weak_some")
+        let l_none = qbe_lbl(g, "weak_none")
+        let l_end = qbe_lbl(g, "weak_end")
+        qbe_emit_jnz_l(g, w0, l_some, l_none)
+        qbe_emit_lbl(g, l_some)
+        let some_v = qbe_emit_some(g, qbe_emit_weak_load_val(g, obj.reg, elem), elem)
+        qbe_emit(g, "storel " + some_v + ", " + slot)
+        qbe_emit_term(g, "jmp " + l_end)
+        qbe_emit_lbl(g, l_none)
+        let none_v = qbe_emit_none(g, elem)
+        qbe_emit(g, "storel " + none_v + ", " + slot)
+        qbe_emit_term(g, "jmp " + l_end)
+        qbe_emit_lbl(g, l_end)
+        let r = qbe_tmp(g)
+        qbe_emit(g, r + " =l loadl " + slot)
+        qval(r, TOption(raw_elem))
+      }
+    }
+  }
+  pir_drop_temps(pe, temps)
+  pir_clear_oob_cache(pe)
+  rv
+}
+
+///|
+/// Loads and retains `cb->val` (as `l`).
+fn qbe_emit_weak_load_val(g : QbeGen, cb : String, elem : Ty) -> String {
+  let vp = qbe_tmp(g)
+  let v = qbe_tmp(g)
+  qbe_emit(g, vp + " =l add " + cb + ", 8")
+  qbe_emit(g, v + " =l loadl " + vp)
+  qbe_rc_inc(g, v, elem)
+  v
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic release of values that keep a `Strong[T]` alive.
+//
+// `Weak::is_alive` makes the moment of release observable, so it must not depend
+// on how an expression was flattened or on the optimization level:
+//   - a temporary (or `_` binding) dies at the end of its statement (a plain `if` / `while` /
+//     `guard` condition: before the branch runs). Lowering names temporaries in
+//     the enclosing block's RC scope, so those that may hold a `Strong` are cleared
+//     explicitly: assigning null makes them ordinary `mut` locals, which no later
+//     pass borrows from, stack-allocates or forwards;
+//   - a named local dies at the end of its block. `{ ... }` expressions are
+//     flattened into the enclosing block, so one that may bind a `Strong` becomes
+//     `if true { ... }`, which has its own RC scope;
+//   - functions and closures that bind a `Strong` are never spliced into a
+//     caller, nor turned into a loop by tail-call elimination.
+// ---------------------------------------------------------------------------
+
+///|
+/// `tc_graph_uses_handles` of the package being compiled; if false, the release
+/// points below cost one lookup per statement.
+fn lg_uses_handles(g : LG) -> Bool {
+  let tc = g.inputs[0].tc
+  match tc.holds_strong.get("") {
+    Some(r) => r
+    None => {
+      let r = tc_graph_uses_handles(tc)
+      tc.holds_strong.set("", r)
+      r
+    }
+  }
+}
+
+///|
+/// Scans `t` (as written in package `pkg`) for something that may keep a `Strong`
+/// alive: a `Strong`, or a closure, `dyn Trait` or type parameter that may hide one.
+/// Collects the structs and enums `t` mentions. Inside a declaration type parameters
+/// do not count: the arguments are scanned where they are written. A `Weak` keeps
+/// nothing alive.
+fn l_ty_scan_strong(t : Ty, pkg : String, in_decl : Bool, decls : Array[String]) -> Bool {
+  match t {
+    TStrong(_) | TFn(_, _) | TDynTrait(_) => true
+    TParam(_) => !in_decl
+    TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) | TChannel(e) | TMutex(e) =>
+      l_ty_scan_strong(e, pkg, in_decl, decls)
+    TResult(a, b) | TMap(a, b) =>
+      l_ty_scan_strong(a, pkg, in_decl, decls) || l_ty_scan_strong(b, pkg, in_decl, decls)
+    TTuple(es) => l_tys_scan_strong(es, pkg, in_decl, decls)
+    TStruct(name, args) | TEnum(name, args) => {
+      decls.push(if has_qual_sep(name) || pkg == "" { name } else { pkg + "::" + name })
+      l_tys_scan_strong(args, pkg, in_decl, decls)
+    }
+    _ => false
+  }
+}
+
+///|
+fn l_tys_scan_strong(
+  ts : Array[Ty],
+  pkg : String,
+  in_decl : Bool,
+  decls : Array[String],
+) -> Bool {
+  let mut i = 0
+  while i < ts.length() {
+    if l_ty_scan_strong(ts[i], pkg, in_decl, decls) {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+///|
+/// Whether some declaration reachable from `gname` has such a field; memoized
+/// per package. Type arguments are judged where they are written.
+fn lg_decl_holds_strong(g : LG, gname : String) -> Bool {
+  let seen : Map[String, Bool] = Map([])
+  let order : Array[String] = []
+  let work : Array[String] = [gname]
+  let mut found = false
+  while !found {
+    let n = match work.pop() {
+      Some(n) => n
+      None => break
+    }
+    if seen.contains(n) {
+      continue
+    }
+    seen.set(n, true)
+    let qp = split_qual_name(n)
+    match lg_tc(g, qp.prefix) {
+      Some(tc) =>
+        match tc.holds_strong.get(qp.name) {
+          Some(r) => found = r
+          None => {
+            order.push(n)
+            match tc.structs.get(qp.name) {
+              Some(si) => found = l_tys_scan_strong(si.field_tys, qp.prefix, true, work)
+              None => ()
+            }
+            match tc.enums.get(qp.name) {
+              Some(ei) => {
+                let mut i = 0
+                while i < ei.variants.length() && !found {
+                  found = l_tys_scan_strong(ei.variants[i].field_tys, qp.prefix, true, work)
+                  i = i + 1
+                }
+              }
+              None => ()
+            }
+          }
+        }
+      None => ()
+    }
+  }
+  // Nothing reachable holds one: that also settles every declaration visited.
+  let settled = if found { 1 } else { order.length() }
+  let mut i = 0
+  while i < settled && i < order.length() {
+    let qp = split_qual_name(order[i])
+    match lg_tc(g, qp.prefix) {
+      Some(tc) => tc.holds_strong.set(qp.name, found)
+      None => ()
+    }
+    i = i + 1
+  }
+  found
+}
+
+///|
+/// Whether a value of type `t` may keep a `Strong` alive.
+fn lg_ty_holds_strong(g : LG, t : Ty) -> Bool {
+  match t {
+    TStruct(_, _) | TEnum(_, _) | TTuple(_) | TOption(_) | TResult(_, _) | TArray(_) | TFixedArray(_) | TImmArray(_) | TMap(_, _) | TChannel(_) | TMutex(_) => {
+      let decls : Array[String] = []
+      if l_ty_scan_strong(t, "", false, decls) {
+        return true
+      }
+      let mut i = 0
+      while i < decls.length() {
+        if lg_decl_holds_strong(g, decls[i]) {
+          return true
+        }
+        i = i + 1
+      }
+      false
+    }
+    TStrong(_) | TFn(_, _) | TDynTrait(_) | TParam(_) => true
+    _ => false
+  }
+}
+
+///|
+/// The variables `s` binds to values that may keep a `Strong` alive.
+fn lg_strong_bindings(g : LG, s : LStmt, temps : Option[Map[String, Bool]]) -> Array[(String, Ty)] {
+  let out : Array[(String, Ty)] = []
+  match s {
+    LSLet(n, t, _) | LSIf(_, _, _, n, t) | LSMatch(_, _, _, n, t) =>
+      if n.length() > 0 && lg_ty_holds_strong(g, t) { out.push((n, t)) }
+    LSCall(n, t, _, args, outs, is_assign, _) => {
+      if !is_assign && n.length() > 0 && lg_ty_holds_strong(g, t) { out.push((n, t)) }
+      let mut mi = 0
+      for a in args { if a is AMut(ae) {
+        if mi < outs.length() && (match temps { Some(ts) => ts.contains(outs[mi]); None => true }) && lg_ty_holds_strong(g, l_expr_ty(ae)) { out.push((outs[mi], l_expr_ty(ae))) }
+        mi = mi + 1
+      } }
+    }
+    LSLetTuple(ns, ts, _) => {
+      let mut i = 0
+      while i < ns.length() && i < ts.length() {
+        if lg_ty_holds_strong(g, ts[i]) { out.push((ns[i], ts[i])) }
+        i = i + 1
+      }
+    }
+    _ => ()
+  }
+  out
+}
+
+///|
+/// Temporaries (and `_` bindings) bound since `mark` that may keep a `Strong` alive.
+fn lb_strong_temps(b : LB, mark : Int) -> Array[(String, Ty)] {
+  let out : Array[(String, Ty)] = []
+  if !b.g.pir_mode || !lg_uses_handles(b.g) {
+    return out
+  }
+  let cur = lb_cur(b)
+  let mut i = mark
+  while i < cur.length() {
+    for x in lg_strong_bindings(b.g, cur[i], Some(b.temps)) { if b.temps.contains(x.0) { out.push(x) } }
+    i = i + 1
+  }
+  out
+}
+
+///|
+fn lb_emit_releases(b : LB, rel : Array[(String, Ty)]) -> Unit {
+  let mut i = 0
+  while i < rel.length() {
+    lb_emit(b, LSAssign(rel[i].0, LLit("null", "0", rel[i].1)))
+    i = i + 1
+  }
+}
+
+///|
+/// Drops the temporaries bound since `mark` that may keep a `Strong` alive.
+fn lb_release_temps(b : LB, mark : Int) -> Unit {
+  if lb_diverged(b) {
+    return
+  }
+  let rel = lb_strong_temps(b, mark)
+  lb_emit_releases(b, rel)
+  let mut i = 0
+  while i < rel.length() {
+    b.temps.remove(rel[i].0)
+    i = i + 1
+  }
+}
+
+///|
+/// Lowers a branch condition whose temporaries die before the branch runs.
+fn lb_cond_expr(b : LB, cond : Expr) -> LExpr {
+  let mark = lb_cur(b).length()
+  let c = lb_expr(b, cond)
+  if lb_strong_temps(b, mark).length() == 0 {
+    return c
+  }
+  let v = lb_atom(b, c)
+  lb_release_temps(b, mark)
+  v
+}
+
+///|
+/// `e is P`: the temporaries of `e` (lowered since `mark`) that the failing branch
+/// must drop first, since it binds nothing from them.
+fn lb_else_releases(b : LB, mark : Int) -> Array[(String, Ty)] {
+  lb_strong_temps(b, mark)
+}
+
+///|
+fn l_else_releasing(code : LCode, rel : Array[(String, Ty)], depth : Int) -> LCode {
+  match code {
+    LCEmpty | LCBreak => code
+    LCRelease(rel0, depth0, inner) => {
+      let all = rel0.copy()
+      all.extend(rel)
+      LCRelease(all, if depth < depth0 { depth } else { depth0 }, inner)
+    }
+    _ => LCRelease(rel, depth, code)
+  }
+}
+
+///|
+/// The rest of an `&&` chain runs inside the success branch of `e is P`, but when it
+/// fails the variables `P` bound (scopes from `depth` on) are out of scope too.
+fn l_then_releasing(b : LB, code : LCode, rel : Array[(String, Ty)], depth : Int) -> LCode {
+  match code {
+    LCCond(c, t, e) if b.g.pir_mode && lg_uses_handles(b.g) =>
+      LCCond(c, l_then_releasing(b, t, rel, depth), l_else_releasing(e, rel, depth))
+    _ => code
+  }
+}
+
+///|
+fn lb_released_code(
+  b : LB,
+  rel : Array[(String, Ty)],
+  depth : Int,
+  inner : LCode,
+  ty : Ty,
+) -> Option[LExpr] {
+  lb_emit_releases(b, rel)
+  if b.g.pir_mode && lg_uses_handles(b.g) {
+    let mut d = depth
+    while d < b.scopes.length() {
+      let names = b.scopes[d].keys()
+      sig_sort_strs_fast(names)
+      let mut i = 0
+      while i < names.length() {
+        match b.scopes[d].get(names[i]) {
+          Some(n) => {
+            let t = lb_var_ty(b, n)
+            if lg_ty_holds_strong(b.g, t) {
+              lb_emit(b, LSAssign(n, LLit("null", "0", t)))
+            }
+          }
+          None => ()
+        }
+        i = i + 1
+      }
+      d = d + 1
+    }
+  }
+  let left = lb_leave_scopes(b, depth)
+  let blk = lb_code_block(b, inner, ty)
+  lb_reenter_scopes(b, left)
+  let mut i = 0
+  while i < blk.stmts.length() {
+    lb_emit(b, blk.stmts[i])
+    i = i + 1
+  }
+  blk.tail
+}
+
+///|
+/// Lowers `{ stmts }` in expression position.
+fn lb_block_expr(b : LB, stmts : Array[Stmt], ty : Ty) -> Option[LExpr] {
+  let mark = lb_cur(b).length()
+  lb_push_scope(b)
+  let tail = lb_stmts(b, stmts, 0, l_wants_value(ty))
+  lb_pop_scope(b)
+  lb_scoped(b, mark, tail, ty)
+}
+
+///|
+/// Ends the scope of the statements lowered into the current block since `mark`
+/// (a `{ ... }` or the arms of a `match`), whose value is `tail`. If they bind
+/// something that may keep a `Strong` alive they move into an `if true { ... }`,
+/// which has its own RC scope; otherwise they stay flattened.
+fn lb_scoped(b : LB, mark : Int, tail : Option[LExpr], ty : Ty) -> Option[LExpr] {
+  if !b.g.pir_mode || b.aborted || !lg_uses_handles(b.g) || lb_diverged(b) {
+    return tail
+  }
+  let tail_var = match tail {
+    Some(LVar(n, _)) => n
+    _ => ""
+  }
+  let cur = lb_cur(b)
+  let mut scoped = false
+  let mut i = mark
+  while i < cur.length() && !scoped {
+    let bs = lg_strong_bindings(b.g, cur[i], Some(b.temps))
+    let mut j = 0
+    while j < bs.length() && !scoped {
+      // The value itself may stay: from here on it is a temporary of the outer
+      // statement, provided nothing after its definition touches it.
+      scoped = bs[j].0 != tail_var ||
+        b.mut_locals.contains(tail_var) ||
+        !l_is_single_def(cur[i]) ||
+        l_stmts_touch(cur, i + 1, tail_var)
+      j = j + 1
+    }
+    i = i + 1
+  }
+  if !scoped {
+    if tail_var.length() > 0 {
+      i = mark
+      while i < cur.length() {
+        if lg_strong_bindings(b.g, cur[i], Some(b.temps)).length() > 0 {
+          b.temps.set(tail_var, true)
+        }
+        i = i + 1
+      }
+    }
+    return tail
+  }
+  let moved : Array[LStmt] = []
+  i = mark
+  while i < cur.length() {
+    moved.push(cur[i])
+    i = i + 1
+  }
+  while cur.length() > mark {
+    let _ = cur.pop()
+  }
+  let want = l_wants_value(ty)
+  let dest = if want { lb_temp(b, ty) } else { "" }
+  let body = LBlock::{
+    stmts: moved,
+    tail: match tail {
+      Some(v) => Some(lb_refine_empty_init(v, ty))
+      None => None
+    },
+  }
+  let dead = LBlock::{ stmts: [LSPanic("unreachable", EMPTY_SPAN)], tail: None }
+  lb_emit(b, LSIf(l_bool(true), body, dead, dest, ty))
+  if want { Some(LVar(dest, ty)) } else { None }
+}
+
+///|
+fn l_is_single_def(s : LStmt) -> Bool {
+  match s {
+    LSLetTuple(_, _, _) => false
+    _ => true
+  }
+}
+
+///|
+/// Whether `stmts[from..]` read, write or rebind `n`.
+fn l_stmts_touch(stmts : Array[LStmt], from : Int, n : String) -> Bool {
+  pir_block_mentions_from(stmts, from, None, n) || {
+    let rest : Array[LStmt] = []
+    let mut i = from
+    while i < stmts.length() {
+      rest.push(stmts[i])
+      i = i + 1
+    }
+    pir_count_var_defs_block(LBlock::{ stmts: rest, tail: None }, n) != 0
+  }
+}
+
+///|
+/// Whether `blk` (at any depth) binds a value that keeps a `Strong` alive.
+fn lg_block_binds_strong(g : LG, blk : LBlock) -> Bool {
+  let mut i = 0
+  while i < blk.stmts.length() {
+    let s = blk.stmts[i]
+    if lg_strong_bindings(g, s, None).length() > 0 {
+      return true
+    }
+    let nested = match s {
+      LSIf(_, tb, eb, _, _) => lg_block_binds_strong(g, tb) || lg_block_binds_strong(g, eb)
+      LSLoop(body) => lg_block_binds_strong(g, body)
+      LSMatch(_, st, arms, _, _) => {
+        // Pattern variables take their types from the scrutinee.
+        let mut hit = lg_ty_holds_strong(g, st)
+        let mut j = 0
+        while j < arms.length() && !hit {
+          hit = lg_block_binds_strong(g, arms[j].body)
+          j = j + 1
+        }
+        hit
+      }
+      _ => false
+    }
+    if nested {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+///|
+fn lg_fn_binds_strong(g : LG, f : LFnDef) -> Bool {
+  if !lg_uses_handles(g) {
+    return false
+  }
+  let mut i = 0
+  while i < f.params.length() {
+    if lg_ty_holds_strong(g, f.params[i].ty) {
+      return true
+    }
+    i = i + 1
+  }
+  lg_block_binds_strong(g, f.body)
+}
+
+///|
+fn lg_closure_binds_strong(g : LG, clo : LExpr) -> Bool {
+  match clo {
+    LClosure(params, _, _, body, _, _) if lg_uses_handles(g) => {
+      let mut i = 0
+      while i < params.length() {
+        if lg_ty_holds_strong(g, params[i].1) {
+          return true
+        }
+        i = i + 1
+      }
+      lg_block_binds_strong(g, body)
+    }
+    _ => false
+  }
+}

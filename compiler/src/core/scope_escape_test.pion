@@ -1,0 +1,1221 @@
+///|
+/// `move` parameters (SPEC §3.4) and `Scope` escapes (SPEC §3.3): each source is checked
+/// as its own package and must be clean (`want == ""`) or report `want`.
+
+///|
+struct SeCase {
+  name : String
+  want : String
+  src : String
+}
+
+///|
+fn se_check(cases : Array[SeCase]) -> Unit {
+  for c in cases {
+    let cr = check_source_files("testpkg", ["test.pion"], [c.src])
+    let json = check_result_to_json(cr.diagnostics)
+    if c.want == "" {
+      assert_true(cr.diagnostics.length() == 0, c.name + " must be clean: " + json)
+    } else {
+      let mut hit = false
+      for d in cr.diagnostics {
+        if d.code == c.want { hit = true }
+      }
+      assert_true(hit, c.name + " must report " + c.want + ": " + json)
+    }
+  }
+}
+
+///|
+test "move parameter: call sites" {
+  let cases : Array[SeCase] = []
+  let m_fresh =
+    #|fn mk(move v : Array[Int]) -> Mutex[Array[Int]] { Mutex::new(move v) }
+    #|fn main(world : World) -> Unit {
+    #|let m = mk([1,2])
+    #| m.with_lock(fn(v) { v.push(3) })
+    #| io_println(world, m.with_lock(fn(v) { v.length() }).to_string())
+    #|}
+  cases.push(SeCase::{ name: "m_fresh", want: "", src: m_fresh })
+  let m_struct =
+    #|struct State { mut n : Int, xs : Array[Int] }
+    #|fn nw(move st : State) -> Mutex[State] { Mutex::new(move st) }
+    #|fn main(world : World) -> Unit {
+    #|let m = nw(State::{ n: 1, xs: [1] })
+    #| m.with_lock(fn(s) { s.n = 2 })
+    #|}
+  cases.push(SeCase::{ name: "m_struct", want: "", src: m_struct })
+  let m_moveident =
+    #|fn mk(move v : Array[Int]) -> Mutex[Array[Int]] { Mutex::new(move v) }
+    #|fn main(world : World) -> Unit {
+    #|let a = [1]
+    #| a.push(2)
+    #| let _ = mk(move a)
+    #|}
+  cases.push(SeCase::{ name: "m_moveident", want: "", src: m_moveident })
+  let m_ident =
+    #|fn mk(move v : Array[Int]) -> Mutex[Array[Int]] { Mutex::new(move v) }
+    #|fn main(world : World) -> Unit {
+    #|let a = [1]
+    #| let _ = mk(a)
+    #| a.push(2)
+    #|}
+  cases.push(SeCase::{ name: "m_ident", want: "E_NOT_SEND", src: m_ident })
+  let m_alias =
+    #|fn mk(move v : Array[Int]) -> Mutex[Array[Int]] { Mutex::new(move v) }
+    #|fn main(world : World) -> Unit {
+    #|let a = [1]
+    #| let b = a
+    #| let _ = mk(move a)
+    #| b.push(2)
+    #|}
+  cases.push(SeCase::{ name: "m_alias", want: "E_NOT_SEND", src: m_alias })
+  let m_useafter =
+    #|fn mk(move v : Array[Int]) -> Mutex[Array[Int]] { Mutex::new(move v) }
+    #|fn main(world : World) -> Unit {
+    #|let a = [1]
+    #| let _ = mk(move a)
+    #| a.push(2)
+    #|}
+  cases.push(SeCase::{ name: "m_useafter", want: "E_USE_AFTER_MOVE", src: m_useafter })
+  let m_value =
+    #|fn mk(move v : Array[Int]) -> Mutex[Array[Int]] { Mutex::new(move v) }
+    #|fn main(world : World) -> Unit {
+    #|let f = mk
+    #| let a = [1]
+    #| let _ = f(a)
+    #|}
+  cases.push(SeCase::{ name: "m_value", want: "E_TYPE_MISMATCH", src: m_value })
+  let m_pipe =
+    #|fn mk(move v : Array[Int]) -> Mutex[Array[Int]] { Mutex::new(move v) }
+    #|fn main(world : World) -> Unit {
+    #|let a = [1]
+    #| let _ = a |> mk
+    #| a.push(1)
+    #|}
+  cases.push(SeCase::{ name: "m_pipe", want: "E_NOT_SEND", src: m_pipe })
+  let m_field =
+    #|struct State { mut n : Int, xs : Array[Int] }
+    #|fn mk(move v : Array[Int]) -> Mutex[Array[Int]] { Mutex::new(move v) }
+    #|fn main(world : World) -> Unit {
+    #|let s = State::{ n: 1, xs: [1] }
+    #| let _ = mk(s.xs)
+    #| s.xs.push(1)
+    #|}
+  cases.push(SeCase::{ name: "m_field", want: "E_NOT_SEND", src: m_field })
+  let m_two =
+    #|fn g(b : Array[Int], move v : Array[Int]) -> Mutex[Array[Int]] { b.push(1)
+    #| Mutex::new(move v) }
+    #|fn main(world : World) -> Unit {
+    #|let a = [1]
+    #| let _ = g(a, move a)
+    #|}
+  cases.push(SeCase::{ name: "m_two", want: "E_NOT_SEND", src: m_two })
+  let m_two2 =
+    #|fn g(move v : Array[Int], b : Array[Int]) -> Mutex[Array[Int]] { b.push(1)
+    #| Mutex::new(move v) }
+    #|fn main(world : World) -> Unit {
+    #|let a = [1]
+    #| let _ = g(move a, a)
+    #|}
+  cases.push(SeCase::{ name: "m_two2", want: "E_USE_AFTER_MOVE", src: m_two2 })
+  let m_defalias =
+    #|fn g(move v : Array[Int], b : Array[Int] = v) -> Mutex[Array[Int]] { b.push(1)
+    #| Mutex::new(move v) }
+    #|fn main(world : World) -> Unit {
+    #|let a = [1]
+    #| let _ = g(move a)
+    #|}
+  cases.push(SeCase::{ name: "m_defalias", want: "E_NOT_SEND", src: m_defalias })
+  let m_bodyalias =
+    #|fn g(move v : Array[Int]) -> Mutex[Array[Int]] { let b = v
+    #| b.push(1)
+    #| Mutex::new(move v) }
+    #|fn main(world : World) -> Unit { io_println(world, "x") }
+  cases.push(SeCase::{ name: "m_bodyalias", want: "E_NOT_SEND", src: m_bodyalias })
+  let m_tls =
+    #|#thread_local
+    #|let tls : Array[Int] = [1]
+    #|fn get_tls() -> Array[Int] { tls }
+    #|fn mk(move v : Array[Int]) -> Mutex[Array[Int]] { Mutex::new(move v) }
+    #|fn main(world : World) -> Unit {
+    #|let m = mk(get_tls())
+    #| let _ = m
+    #|}
+  cases.push(SeCase::{ name: "m_tls", want: "E_NOT_SEND", src: m_tls })
+  let m_tls_gen =
+    #|#thread_local
+    #|let tls : Array[Int] = [1]
+    #|fn get_tls() -> Array[Int] { tls }
+    #|fn wrap[T](move v : T) -> Mutex[T] { Mutex::new(move v) }
+    #|fn main(world : World) -> Unit {
+    #|let m = wrap(get_tls())
+    #| let _ = m
+    #|}
+  cases.push(SeCase::{ name: "m_tls_gen", want: "E_NOT_SEND", src: m_tls_gen })
+  let m_tls_let =
+    #|#thread_local
+    #|let tls : Array[Int] = [1]
+    #|fn get_tls() -> Array[Int] { tls }
+    #|fn mk(move v : Array[Int]) -> Mutex[Array[Int]] { Mutex::new(move v) }
+    #|fn main(world : World) -> Unit {
+    #|let t = get_tls()
+    #| let m = mk(move t)
+    #| let _ = m
+    #|}
+  cases.push(SeCase::{ name: "m_tls_let", want: "E_NOT_SEND", src: m_tls_let })
+  let m_tls_opt =
+    #|#thread_local
+    #|let tls : Array[Int] = [1]
+    #|fn get_tls() -> Array[Int] { tls }
+    #|fn mo(move v? : Array[Int]) -> Mutex[Option[Array[Int]]] { Mutex::new(move v) }
+    #|fn main(world : World) -> Unit {
+    #|let m = mo(v=get_tls())
+    #| let _ = m
+    #|}
+  cases.push(SeCase::{ name: "m_tls_opt", want: "E_NOT_SEND", src: m_tls_opt })
+  let m_opt =
+    #|fn mo(move v? : Array[Int]) -> Mutex[Option[Array[Int]]] { Mutex::new(move v) }
+    #|fn main(world : World) -> Unit {
+    #|let m = mo(v=[1])
+    #| let _ = m
+    #| let _ = mo()
+    #|}
+  cases.push(SeCase::{ name: "m_opt", want: "", src: m_opt })
+  let m_glob =
+    #|let glob : Array[Int] = [1]
+    #|fn touch() -> Unit { glob.push(1) }
+    #|fn getg() -> Array[Int] { glob }
+    #|fn mk(move v : Array[Int]) -> Mutex[Array[Int]] { Mutex::new(move v) }
+    #|fn main(world : World) -> Unit {
+    #|touch()
+    #| let m = mk(getg())
+    #| let _ = m
+    #|}
+  cases.push(SeCase::{ name: "m_glob", want: "E_NOT_SEND", src: m_glob })
+  let m_glob_clo =
+    #|let glob : Array[Int] = [1]
+    #|fn touch() -> Unit { glob.push(1) }
+    #|fn getg() -> Array[Int] { glob }
+    #|fn go(s : Scope, move f : () -> Unit) -> Unit { spawn(s, f)
+    #| spawn(s, f) }
+    #|fn main(world : World) -> Unit {
+    #|scope(world, fn(s) { go(s, fn() { glob.push(2) }) })
+    #|}
+  cases.push(SeCase::{ name: "m_glob_clo", want: "E_NOT_SEND", src: m_glob_clo })
+  let m_glob_fn =
+    #|let glob : Array[Int] = [1]
+    #|fn touch() -> Unit { glob.push(1) }
+    #|fn getg() -> Array[Int] { glob }
+    #|fn go(s : Scope, move f : () -> Unit) -> Unit { spawn(s, f)
+    #| spawn(s, f) }
+    #|fn main(world : World) -> Unit {
+    #|scope(world, fn(s) { go(s, touch) })
+    #|}
+  cases.push(SeCase::{ name: "m_glob_fn", want: "E_NOT_SEND", src: m_glob_fn })
+  let m_clo =
+    #|fn go(s : Scope, move f : () -> Unit) -> Unit { spawn(s, f)
+    #| spawn(s, f) }
+    #|fn main(world : World) -> Unit {
+    #|let n = AtomicInt::new(0)
+    #| scope(world, fn(s) { go(s, fn() { let _ = n.fetch_add(1) }) })
+    #| io_println(world, n.load().to_string())
+    #|}
+  cases.push(SeCase::{ name: "m_clo", want: "", src: m_clo })
+  let m_clo_owned =
+    #|fn go(s : Scope, move f : () -> Unit) -> Unit { spawn(s, f)
+    #| spawn(s, f) }
+    #|fn main(world : World) -> Unit {
+    #|let a = [1]
+    #| scope(world, fn(s) { let b = [2]
+    #| go(s, fn() { let c = move b
+    #| c.push(1) }) })
+    #| let _ = a
+    #|}
+  cases.push(SeCase::{ name: "m_clo_owned", want: "E_NOT_SEND", src: m_clo_owned })
+  let m_clo_cap =
+    #|fn go(s : Scope, move f : () -> Unit) -> Unit { spawn(s, f)
+    #| spawn(s, f) }
+    #|fn main(world : World) -> Unit {
+    #|let a = [1]
+    #| scope(world, fn(s) { go(s, fn() { a.push(1) }) })
+    #|}
+  cases.push(SeCase::{ name: "m_clo_cap", want: "E_NOT_SEND", src: m_clo_cap })
+  let m_method =
+    #|struct State { mut n : Int, xs : Array[Int] }
+    #|struct Srv { m : Mutex[State], q : Channel[Array[Int]] }
+    #|fn Srv::new(move st : State) -> Srv { Srv::{ m: Mutex::new(move st), q: Channel::new(4) } }
+    #|fn Srv::add(self : Srv, move v : Array[Int]) -> Unit { let _ = self.q.send(move v) }
+    #|fn main(world : World) -> Unit {
+    #|let s = Srv::new(State::{ n: 1, xs: [] })
+    #| s.add([1])
+    #|}
+  cases.push(SeCase::{ name: "m_method", want: "", src: m_method })
+  let m_spawn =
+    #|fn go(s : Scope, move v : Array[Int], n : AtomicInt) -> Unit { spawn(s, fn() { let w = move v
+    #| w.push(1)
+    #| let _ = n.fetch_add(w.length()) }) }
+    #|fn main(world : World) -> Unit {
+    #|scope(world, fn(s) { go(s, [1, 2], AtomicInt::new(0)) })
+    #|}
+  cases.push(SeCase::{ name: "m_spawn", want: "", src: m_spawn })
+  let m_loop =
+    #|fn g(move v : Array[Int]) -> Unit { for i in 0..2 { let _ = i
+    #| let _ = Mutex::new(move v) } }
+    #|fn main(world : World) -> Unit { io_println(world, "x") }
+  cases.push(SeCase::{ name: "m_loop", want: "E_USE_AFTER_MOVE", src: m_loop })
+  let m_lockborrow =
+    #|fn mk(move v : Array[Int]) -> Mutex[Array[Int]] { Mutex::new(move v) }
+    #|fn main(world : World) -> Unit {
+    #|let a = Mutex::new([1])
+    #| a.with_lock(fn(v) { let _ = mk(v) })
+    #|}
+  cases.push(SeCase::{ name: "m_lockborrow", want: "E_NOT_SEND", src: m_lockborrow })
+  let m_lockborrow2 =
+    #|fn mk(move v : Array[Int]) -> Mutex[Array[Int]] { Mutex::new(move v) }
+    #|fn main(world : World) -> Unit {
+    #|let a = Mutex::new([1])
+    #| a.with_lock(fn(v) { let _ = mk(move v) })
+    #|}
+  cases.push(SeCase::{ name: "m_lockborrow2", want: "E_NOT_SEND", src: m_lockborrow2 })
+  let m_recv =
+    #|struct State { mut n : Int, xs : Array[Int] }
+    #|fn State::sw(self : State, move o : State) -> Mutex[State] { Mutex::new(move o) }
+    #|fn main(world : World) -> Unit {
+    #|let s = State::{ n: 1, xs: [] }
+    #| let _ = s.sw(move s)
+    #|}
+  cases.push(SeCase::{ name: "m_recv", want: "E_NOT_SEND", src: m_recv })
+  se_check(cases)
+}
+
+///|
+test "move parameter: generics" {
+  let cases : Array[SeCase] = []
+  let g_fresh =
+    #|fn wrap[T](move v : T) -> Mutex[T] { Mutex::new(move v) }
+    #|fn main(world : World) -> Unit {
+    #|let m = wrap([1])
+    #| m.with_lock(fn(v) { v.push(2) })
+    #| let k = wrap(3)
+    #| io_println(world, k.lock().to_string())
+    #| k.unlock()
+    #|}
+  cases.push(SeCase::{ name: "g_fresh", want: "", src: g_fresh })
+  let g_alias =
+    #|fn wrap[T](move v : T) -> Mutex[T] { Mutex::new(move v) }
+    #|fn main(world : World) -> Unit {
+    #|let a = [1]
+    #| let m = wrap(a)
+    #| a.push(1)
+    #| let _ = m
+    #|}
+  cases.push(SeCase::{ name: "g_alias", want: "E_NOT_SEND", src: g_alias })
+  let g_fwd =
+    #|fn wrap[T](move v : T) -> Mutex[T] { Mutex::new(move v) }
+    #|fn w2[T](move v : T) -> Mutex[T] { wrap(move v) }
+    #|fn main(world : World) -> Unit {
+    #|let m = w2([1])
+    #| let _ = m
+    #|}
+  cases.push(SeCase::{ name: "g_fwd", want: "", src: g_fwd })
+  let g_fwd_plain =
+    #|fn wrap[T](move v : T) -> Mutex[T] { Mutex::new(move v) }
+    #|fn w2[T](v : T) -> Mutex[T] { wrap(v) }
+    #|fn main(world : World) -> Unit { io_println(world, "x") }
+  cases.push(SeCase::{ name: "g_fwd_plain", want: "E_NOT_SEND", src: g_fwd_plain })
+  let g_strong =
+    #|fn wrap[T](move v : T) -> Mutex[T] { Mutex::new(move v) }
+    #|fn main(world : World) -> Unit {
+    #|let m = wrap(Strong::new(1))
+    #| let _ = m
+    #|}
+  cases.push(SeCase::{ name: "g_strong", want: "E_NOT_SEND", src: g_strong })
+  let g_tls_trait =
+    #|#thread_local
+    #|let tls : Array[Int] = [1]
+    #|fn get_tls() -> Array[Int] { tls }
+    #|trait Mk { fn make() -> Self }
+    #|struct Box { mut v : Array[Int] }
+    #|fn wrap[T](move v : T) -> Mutex[T] { Mutex::new(move v) }
+    #|impl Mk for Box { fn make() -> Box { Box::{ v: tls } } }
+    #|fn pick[T : Mk](x : T) -> Mutex[T] { let _ = x
+    #| mm2(x) }
+    #|fn mm2[T : Mk](x : T) -> Mutex[T] { let _ = x
+    #| wrap(T::make()) }
+    #|fn main(world : World) -> Unit {
+    #|let m = pick(Box::{ v: [] })
+    #| let _ = m
+    #|}
+  cases.push(SeCase::{ name: "g_tls_trait", want: "E_NOT_SEND", src: g_tls_trait })
+  let g_ok_trait =
+    #|trait Mk { fn make() -> Self }
+    #|struct Box { mut v : Array[Int] }
+    #|fn wrap[T](move v : T) -> Mutex[T] { Mutex::new(move v) }
+    #|impl Mk for Box { fn make() -> Box { Box::{ v: [1] } } }
+    #|fn mm2[T : Mk](x : T) -> Mutex[T] { let _ = x
+    #| wrap(T::make()) }
+    #|fn main(world : World) -> Unit {
+    #|let m = mm2(Box::{ v: [] })
+    #| let _ = m
+    #|}
+  cases.push(SeCase::{ name: "g_ok_trait", want: "", src: g_ok_trait })
+  let n_nullary =
+    #|enum E { A(Array[Int])
+    #| B }
+    #|fn g(move e : E, move o : Option[Array[Int]]) -> Mutex[E] { let _ = o
+    #| Mutex::new(move e) }
+    #|fn main(world : World) -> Unit {
+    #| let m = g(B, None)
+    #| let k = g(E::B, Option::None)
+    #| let _ = m
+    #| let _ = k
+    #|}
+  cases.push(SeCase::{ name: "n_nullary", want: "", src: n_nullary })
+  let n_strong =
+    #|fn take(move s : Strong[Int]) -> Unit { let _ = s }
+    #|fn main(world : World) -> Unit { take(Strong::new(1)) }
+  cases.push(SeCase::{ name: "n_strong", want: "E_NOT_SEND", src: n_strong })
+  let n_weak_in_struct =
+    #|struct Node { up : Option[Weak[Int]], xs : Array[Int] }
+    #|fn take(move n : Node) -> Unit { let _ = n }
+    #|fn main(world : World) -> Unit { take(Node::{ up: None, xs: [1] }) }
+  cases.push(SeCase::{ name: "n_weak_in_struct", want: "E_NOT_SEND", src: n_weak_in_struct })
+  se_check(cases)
+}
+
+///|
+test "move parameter: traits" {
+  let cases : Array[SeCase] = []
+  let t_ok =
+    #|trait Sink { fn put(self : Self, move v : Array[Int]) -> Mutex[Array[Int]] }
+    #|struct A { n : Int }
+    #|impl Sink for A { fn put(self : A, move v : Array[Int]) -> Mutex[Array[Int]] { Mutex::new(move v) } }
+    #|fn u[S : Sink](s : S) -> Mutex[Array[Int]] { s.put([1]) }
+    #|fn main(world : World) -> Unit {
+    #|let a = A::{ n: 1 }
+    #| let _ = a.put([1])
+    #| let _ = u(a)
+    #|}
+  cases.push(SeCase::{ name: "t_ok", want: "", src: t_ok })
+  let t_mism =
+    #|trait Sink { fn put(self : Self, move v : Array[Int]) -> Mutex[Array[Int]] }
+    #|struct A { n : Int }
+    #|impl Sink for A { fn put(self : A, v : Array[Int]) -> Mutex[Array[Int]] { Mutex::new(v.to_imm().to_array()) } }
+    #|fn main(world : World) -> Unit { io_println(world, "x") }
+  cases.push(SeCase::{ name: "t_mism", want: "E_TRAIT_METHOD_SIGNATURE", src: t_mism })
+  let t_mism2 =
+    #|trait S2 { fn put(self : Self, v : Array[Int]) -> Unit }
+    #|struct A { n : Int }
+    #|impl S2 for A { fn put(self : A, move v : Array[Int]) -> Unit { let _ = v } }
+    #|fn main(world : World) -> Unit { io_println(world, "x") }
+  cases.push(SeCase::{ name: "t_mism2", want: "E_TRAIT_METHOD_SIGNATURE", src: t_mism2 })
+  let t_dyn =
+    #|trait Sink { fn put(self : Self, move v : Array[Int]) -> Mutex[Array[Int]] }
+    #|struct A { n : Int }
+    #|fn d(x : dyn Sink) -> Unit { let _ = x }
+    #|fn main(world : World) -> Unit { io_println(world, "x") }
+  cases.push(SeCase::{ name: "t_dyn", want: "E_TYPE_MISMATCH", src: t_dyn })
+  let t_alias =
+    #|trait Sink { fn put(self : Self, move v : Array[Int]) -> Mutex[Array[Int]] }
+    #|struct A { n : Int }
+    #|impl Sink for A { fn put(self : A, move v : Array[Int]) -> Mutex[Array[Int]] { Mutex::new(move v) } }
+    #|fn main(world : World) -> Unit {
+    #|let a = A::{ n: 1 }
+    #| let q = [1]
+    #| let _ = a.put(q)
+    #| q.push(1)
+    #|}
+  cases.push(SeCase::{ name: "t_alias", want: "E_NOT_SEND", src: t_alias })
+  let t_bound_alias =
+    #|trait Sink { fn put(self : Self, move v : Array[Int]) -> Mutex[Array[Int]] }
+    #|struct A { n : Int }
+    #|fn u[S : Sink](s : S, q : Array[Int]) -> Mutex[Array[Int]] { s.put(q) }
+    #|fn main(world : World) -> Unit { io_println(world, "x") }
+  cases.push(SeCase::{ name: "t_bound_alias", want: "E_NOT_SEND", src: t_bound_alias })
+  let t_eq =
+    #|struct A { n : Int }
+    #|impl Eq for A { fn equal(self : A, move o : A) -> Bool { self.n == o.n } }
+    #|fn main(world : World) -> Unit { io_println(world, "x") }
+  cases.push(SeCase::{ name: "t_eq", want: "E_TRAIT_METHOD_SIGNATURE", src: t_eq })
+  se_check(cases)
+}
+
+///|
+test "move parameter: rejected forms" {
+  let cases : Array[SeCase] = []
+  let p_mut =
+    #|fn f(move mut x : Array[Int]) -> Unit { }
+    #|fn main(world : World) -> Unit { io_println(world, "x") }
+  cases.push(SeCase::{ name: "p_mut", want: "E_PARSE", src: p_mut })
+  let p_mut2 =
+    #|fn f(mut move x : Array[Int]) -> Unit { }
+    #|fn main(world : World) -> Unit { io_println(world, "x") }
+  cases.push(SeCase::{ name: "p_mut2", want: "E_PARSE", src: p_mut2 })
+  let p_into =
+    #|struct A { n : Int }
+    #|#into fn A::from_i(move n : Int) -> A { A::{ n: n } }
+    #|fn main(world : World) -> Unit { io_println(world, "x") }
+  cases.push(SeCase::{ name: "p_into", want: "E_INVALID_INTO", src: p_into })
+  let p_into2 =
+    #|fn f(into move x : Array[Int]) -> Unit { }
+    #|fn main(world : World) -> Unit { io_println(world, "x") }
+  cases.push(SeCase::{ name: "p_into2", want: "E_PARSE", src: p_into2 })
+  let p_defv =
+    #|fn f(move x : Array[Int] = [1]) -> Unit { }
+    #|fn main(world : World) -> Unit { io_println(world, "x") }
+  cases.push(SeCase::{ name: "p_defv", want: "E_PARSE", src: p_defv })
+  let p_self =
+    #|struct A { n : Int }
+    #|fn A::f(move self : A) -> Unit { }
+    #|fn main(world : World) -> Unit { io_println(world, "x") }
+  cases.push(SeCase::{ name: "p_self", want: "E_PARSE", src: p_self })
+  let p_clo =
+    #|fn main(world : World) -> Unit {
+    #|let f = fn(move x : Array[Int]) { }
+    #| let _ = f
+    #|}
+  cases.push(SeCase::{ name: "p_clo", want: "E_PARSE", src: p_clo })
+  let p_ext =
+    #|extern "C" fn f(move x : Int) -> Int
+    #|fn main(world : World) -> Unit { io_println(world, "x") }
+  cases.push(SeCase::{ name: "p_ext", want: "E_PARSE", src: p_ext })
+  let p_test =
+    #|test "a" (move w : World) { }
+    #|fn main(world : World) -> Unit { io_println(world, "x") }
+  cases.push(SeCase::{ name: "p_test", want: "E_TEST_PARAMS", src: p_test })
+  se_check(cases)
+}
+
+///|
+test "Scope: passed down, never stored, returned or captured" {
+  let cases : Array[SeCase] = []
+  let s_opt =
+    #|fn f(o : Option[Scope]) -> Unit { match o { Some(s) => spawn(s, fn() { }), None => () } }
+    #|fn main(world : World) -> Unit {
+    #|scope(world, fn(s) {
+    #|f(Some(s))
+    #| f(None)
+    #| let o = Some(s)
+    #| f(o)
+    #|})
+    #|}
+  cases.push(SeCase::{ name: "s_opt", want: "", src: s_opt })
+  let s_opt_unwrap =
+    #|fn f(d : Scope, o : Option[Scope]) -> Unit { if o.is_some() { let s = o.unwrap_or(d)
+    #| spawn(s, fn() { }) } }
+    #|fn main(world : World) -> Unit {
+    #|scope(world, fn(s) {
+    #|f(s, Some(s))
+    #|})
+    #|}
+  cases.push(SeCase::{ name: "s_opt_unwrap", want: "", src: s_opt_unwrap })
+  let s_tuple =
+    #|fn f(o : Option[(World, Scope, Int)]) -> Unit { if o is Some(t) { let (_, s, n) = t
+    #| spawn(s, fn() { let _ = n }) } }
+    #|fn main(world : World) -> Unit {
+    #|scope(world, fn(s) {
+    #|f(Some((world, s, 1)))
+    #|})
+    #|}
+  cases.push(SeCase::{ name: "s_tuple", want: "", src: s_tuple })
+  let s_cb =
+    #|fn f(s : Scope, o : Option[(Scope, Int) -> Unit]) -> Unit { match o { Some(g) => g(s, 1), None => () } }
+    #|fn main(world : World) -> Unit {
+    #|scope(world, fn(s) {
+    #|f(s, Some(fn(q : Scope, n : Int) { spawn(q, fn() { let _ = n }) }))
+    #|})
+    #|}
+  cases.push(SeCase::{ name: "s_cb", want: "", src: s_cb })
+  let s_nested =
+    #|fn main(world : World) -> Unit {
+    #|scope(world, fn(s) {
+    #|scope(world, fn(s2) { spawn(s, fn() { })
+    #| spawn(s2, fn() { }) })
+    #|})
+    #|}
+  cases.push(SeCase::{ name: "s_nested", want: "", src: s_nested })
+  let s_named =
+    #|fn run(s : Scope) -> Unit { spawn(s, fn() { }) }
+    #|fn main(world : World) -> Unit {
+    #|scope(world, run)
+    #|}
+  cases.push(SeCase::{ name: "s_named", want: "", src: s_named })
+  let s_label =
+    #|fn f(s? : Scope) -> Unit { if s is Some(q) { spawn(q, fn() { }) } }
+    #|fn main(world : World) -> Unit {
+    #|scope(world, fn(s) {
+    #|f(s=s)
+    #| f()
+    #|})
+    #|}
+  cases.push(SeCase::{ name: "s_label", want: "", src: s_label })
+  let s_struct =
+    #|struct H { s : Scope }
+    #|fn main(world : World) -> Unit { io_println(world, "x") }
+  cases.push(SeCase::{ name: "s_struct", want: "E_SCOPE_ESCAPE", src: s_struct })
+  let s_struct_opt =
+    #|struct H { s : Option[Scope] }
+    #|fn main(world : World) -> Unit { io_println(world, "x") }
+  cases.push(SeCase::{ name: "s_struct_opt", want: "E_SCOPE_ESCAPE", src: s_struct_opt })
+  let s_enum =
+    #|enum H { A(Scope)
+    #| B }
+    #|fn main(world : World) -> Unit { io_println(world, "x") }
+  cases.push(SeCase::{ name: "s_enum", want: "E_SCOPE_ESCAPE", src: s_enum })
+  let s_const =
+    #|let k : Option[Scope] = None
+    #|fn main(world : World) -> Unit { io_println(world, "x") }
+  cases.push(SeCase::{ name: "s_const", want: "E_SCOPE_ESCAPE", src: s_const })
+  let s_arr =
+    #|fn main(world : World) -> Unit {
+    #|scope(world, fn(s) {
+    #|let a = [s]
+    #| let _ = a.length()
+    #|})
+    #|}
+  cases.push(SeCase::{ name: "s_arr", want: "E_SCOPE_ESCAPE", src: s_arr })
+  let s_arr_ann =
+    #|fn f(a : Array[Scope]) -> Unit { let _ = a.length() }
+    #|fn main(world : World) -> Unit { io_println(world, "x") }
+  cases.push(SeCase::{ name: "s_arr_ann", want: "E_SCOPE_ESCAPE", src: s_arr_ann })
+  let s_push =
+    #|fn main(world : World) -> Unit {
+    #|scope(world, fn(s) {
+    #|let a = []
+    #| a.push(s)
+    #|})
+    #|}
+  cases.push(SeCase::{ name: "s_push", want: "E_SCOPE_ESCAPE", src: s_push })
+  let s_mapset =
+    #|fn main(world : World) -> Unit {
+    #|scope(world, fn(s) {
+    #|let a = Map([])
+    #| a.set(1, s)
+    #|})
+    #|}
+  cases.push(SeCase::{ name: "s_mapset", want: "E_SCOPE_ESCAPE", src: s_mapset })
+  let s_box =
+    #|struct Bx[T] { v : T }
+    #|fn main(world : World) -> Unit {
+    #|scope(world, fn(s) {
+    #|let b = Bx::{ v: s }
+    #| let _ = b.v
+    #|})
+    #|}
+  cases.push(SeCase::{ name: "s_box", want: "E_SCOPE_ESCAPE", src: s_box })
+  let s_boxe =
+    #|enum Bx[T] { A(T)
+    #| B }
+    #|fn main(world : World) -> Unit {
+    #|scope(world, fn(s) {
+    #|let b = Bx::A(s)
+    #| let _ = b
+    #|})
+    #|}
+  cases.push(SeCase::{ name: "s_boxe", want: "E_SCOPE_ESCAPE", src: s_boxe })
+  let s_id =
+    #|fn id[T](x : T) -> T { x }
+    #|fn main(world : World) -> Unit {
+    #|scope(world, fn(s) {
+    #|let q = id(s)
+    #| spawn(q, fn() { })
+    #|})
+    #|}
+  cases.push(SeCase::{ name: "s_id", want: "E_SCOPE_ESCAPE", src: s_id })
+  let s_id_opt =
+    #|fn ig[T](x : T) -> Unit { let _ = x }
+    #|fn main(world : World) -> Unit {
+    #|scope(world, fn(s) {
+    #|ig(Some(s))
+    #|})
+    #|}
+  cases.push(SeCase::{ name: "s_id_opt", want: "E_SCOPE_ESCAPE", src: s_id_opt })
+  let s_mutex =
+    #|fn main(world : World) -> Unit {
+    #|scope(world, fn(s) {
+    #|let q = Mutex::new(s)
+    #| let _ = q
+    #|})
+    #|}
+  cases.push(SeCase::{ name: "s_mutex", want: "E_SCOPE_ESCAPE", src: s_mutex })
+  let s_mutex_mv =
+    #|fn main(world : World) -> Unit {
+    #|scope(world, fn(s) {
+    #|let q = Mutex::new(move s)
+    #| let _ = q
+    #|})
+    #|}
+  cases.push(SeCase::{ name: "s_mutex_mv", want: "E_SCOPE_ESCAPE", src: s_mutex_mv })
+  let s_strong =
+    #|fn main(world : World) -> Unit {
+    #|scope(world, fn(s) {
+    #|let q = Strong::new(s)
+    #| let _ = q
+    #|})
+    #|}
+  cases.push(SeCase::{ name: "s_strong", want: "E_SCOPE_ESCAPE", src: s_strong })
+  let s_chan =
+    #|fn main(world : World) -> Unit {
+    #|scope(world, fn(s) {
+    #|let q = Channel::new(1)
+    #| let _ = q.send(s)
+    #|})
+    #|}
+  cases.push(SeCase::{ name: "s_chan", want: "E_SCOPE_ESCAPE", src: s_chan })
+  let s_ok =
+    #|fn main(world : World) -> Unit {
+    #|scope(world, fn(s) {
+    #|let q : Result[Scope, Int] = Ok(s)
+    #| let _ = q
+    #|})
+    #|}
+  cases.push(SeCase::{ name: "s_ok", want: "E_SCOPE_ESCAPE", src: s_ok })
+  let s_ok2 =
+    #|fn main(world : World) -> Unit {
+    #|scope(world, fn(s) {
+    #|match Ok(s) { Ok(q) => spawn(q, fn() { }), Err(_) => () }
+    #|})
+    #|}
+  cases.push(SeCase::{ name: "s_ok2", want: "E_SCOPE_ESCAPE", src: s_ok2 })
+  let s_letmut =
+    #|fn main(world : World) -> Unit {
+    #|scope(world, fn(s) {
+    #|let mut q = s
+    #| q = s
+    #| spawn(q, fn() { })
+    #|})
+    #|}
+  cases.push(SeCase::{ name: "s_letmut", want: "E_SCOPE_ESCAPE", src: s_letmut })
+  let s_escape =
+    #|fn main(world : World) -> Unit {
+    #|let mut out = None
+    #| scope(world, fn(s) { out = Some(s) })
+    #| if out is Some(s) { spawn(s, fn() { }) }
+    #|}
+  cases.push(SeCase::{ name: "s_escape", want: "E_SCOPE_ESCAPE", src: s_escape })
+  let s_escape_ann =
+    #|fn main(world : World) -> Unit {
+    #|let mut out : Option[Scope] = None
+    #| scope(world, fn(s) { out = Some(s) })
+    #| if out is Some(s) { spawn(s, fn() { }) }
+    #|}
+  cases.push(SeCase::{ name: "s_escape_ann", want: "E_SCOPE_ESCAPE", src: s_escape_ann })
+  let s_ret =
+    #|fn f(s : Scope) -> Scope { s }
+    #|fn main(world : World) -> Unit { io_println(world, "x") }
+  cases.push(SeCase::{ name: "s_ret", want: "E_SCOPE_ESCAPE", src: s_ret })
+  let s_ret_opt =
+    #|fn f(s : Scope) -> Option[Scope] { Some(s) }
+    #|fn main(world : World) -> Unit { io_println(world, "x") }
+  cases.push(SeCase::{ name: "s_ret_opt", want: "E_SCOPE_ESCAPE", src: s_ret_opt })
+  let s_ret_clo =
+    #|fn main(world : World) -> Unit {
+    #|scope(world, fn(s) {
+    #|let g = fn(q : Scope) { q }
+    #| spawn(g(s), fn() { })
+    #|})
+    #|}
+  cases.push(SeCase::{ name: "s_ret_clo", want: "E_SCOPE_ESCAPE", src: s_ret_clo })
+  let s_ret_tail =
+    #|fn main(world : World) -> Unit {
+    #|scope(world, fn(s) { s })
+    #|}
+  cases.push(SeCase::{ name: "s_ret_tail", want: "", src: s_ret_tail })
+  let s_mutparam =
+    #|fn f(mut s : Scope) -> Unit { let _ = s }
+    #|fn main(world : World) -> Unit { io_println(world, "x") }
+  cases.push(SeCase::{ name: "s_mutparam", want: "E_SCOPE_ESCAPE", src: s_mutparam })
+  let s_moveparam =
+    #|fn f(move s : Scope) -> Unit { let _ = s }
+    #|fn main(world : World) -> Unit { io_println(world, "x") }
+  cases.push(SeCase::{ name: "s_moveparam", want: "E_SCOPE_ESCAPE", src: s_moveparam })
+  let s_cap_let =
+    #|fn main(world : World) -> Unit {
+    #|scope(world, fn(s) {
+    #|let g = fn() { spawn(s, fn() { }) }
+    #| g()
+    #|})
+    #|}
+  cases.push(SeCase::{ name: "s_cap_let", want: "E_SCOPE_ESCAPE", src: s_cap_let })
+  let s_cap_spawn =
+    #|fn main(world : World) -> Unit {
+    #|scope(world, fn(s) {
+    #|spawn(s, fn() { spawn(s, fn() { }) })
+    #|})
+    #|}
+  cases.push(SeCase::{ name: "s_cap_spawn", want: "", src: s_cap_spawn })
+  let s_cap_spawn_inner_clo =
+    #|fn main(world : World) -> Unit {
+    #|scope(world, fn(s) {
+    #|spawn(s, fn() { let f = fn() { spawn(s, fn() { }) }
+    #| f() })
+    #|})
+    #|}
+  cases.push(SeCase::{ name: "s_cap_spawn_inner_clo", want: "E_SCOPE_ESCAPE", src: s_cap_spawn_inner_clo })
+  let s_cap_spawn_other =
+    #|fn main(world : World) -> Unit {
+    #|scope(world, fn(s1) { scope(world, fn(s2) { spawn(s2, fn() { spawn(s1, fn() { }) }) }) })
+    #|}
+  cases.push(SeCase::{ name: "s_cap_spawn_other", want: "E_SCOPE_ESCAPE", src: s_cap_spawn_other })
+  let s_cap_spawn_opt =
+    #|fn main(world : World) -> Unit {
+    #|scope(world, fn(s) {
+    #|let o = Some(s)
+    #| spawn(s, fn() { let _ = o })
+    #|})
+    #|}
+  cases.push(SeCase::{ name: "s_cap_spawn_opt", want: "E_SCOPE_ESCAPE", src: s_cap_spawn_opt })
+  let s_cap_spawn_named =
+    #|fn main(world : World) -> Unit {
+    #|scope(world, fn(s) {
+    #|let f = fn() { spawn(s, fn() { }) }
+    #| spawn(s, f)
+    #|})
+    #|}
+  cases.push(SeCase::{ name: "s_cap_spawn_named", want: "E_SCOPE_ESCAPE", src: s_cap_spawn_named })
+  let s_live_local =
+    #|fn f() -> Int { let o : Option[Scope] = None
+    #| [o].length() }
+    #|fn main(world : World) -> Unit { let _ = f() }
+  cases.push(SeCase::{ name: "s_live_local", want: "E_SCOPE_ESCAPE", src: s_live_local })
+  let s_live_local_cap =
+    #|fn f() -> () -> Bool { let o : Option[Scope] = None
+    #| fn() { o.is_some() } }
+    #|fn main(world : World) -> Unit { let _ = f() }
+  cases.push(SeCase::{ name: "s_live_local_cap", want: "E_SCOPE_ESCAPE", src: s_live_local_cap })
+  let s_live_infer =
+    #|fn g(o : Option[Scope]) -> Unit { let _ = o }
+    #|fn f() -> Int { let o = None
+    #| g(o)
+    #| [o].length() }
+    #|fn main(world : World) -> Unit { let _ = f() }
+  cases.push(SeCase::{ name: "s_live_infer", want: "E_SCOPE_ESCAPE", src: s_live_infer })
+  let s_live_infer_cap =
+    #|fn g(o : Option[Scope]) -> Unit { let _ = o }
+    #|fn f() -> () -> Bool { let o = None
+    #| g(o)
+    #| fn() { o.is_some() } }
+    #|fn main(world : World) -> Unit { let _ = f() }
+  cases.push(SeCase::{ name: "s_live_infer_cap", want: "E_SCOPE_ESCAPE", src: s_live_infer_cap })
+  let s_live_test =
+    #|test "t" { let o : Option[Scope] = None
+    #| let _ = [o].length() }
+  cases.push(SeCase::{ name: "s_live_test", want: "E_SCOPE_ESCAPE", src: s_live_test })
+  let s_live_after_clo =
+    #|fn f() -> Int { let h = fn(o : Option[Scope]) { let _ = o }
+    #| h(None)
+    #| let p : Option[Scope] = None
+    #| [p].length() }
+    #|fn main(world : World) -> Unit { let _ = f() }
+  cases.push(SeCase::{ name: "s_live_after_clo", want: "E_SCOPE_ESCAPE", src: s_live_after_clo })
+  let s_live_const =
+    #|let n : Int = { let o : Option[Scope] = None
+    #| [o].length() }
+    #|fn main(world : World) -> Unit { let _ = n }
+  cases.push(SeCase::{ name: "s_live_const", want: "E_SCOPE_ESCAPE", src: s_live_const })
+  let s_live_ok =
+    #|fn f() -> Bool { let o : Option[Scope] = None
+    #| o.is_some() }
+    #|fn g() -> Int { let a = [1]
+    #| let h = fn() { a.length() }
+    #| h() }
+    #|fn main(world : World) -> Unit { let _ = (f(), g()) }
+  cases.push(SeCase::{ name: "s_live_ok", want: "", src: s_live_ok })
+  let s_cap_hof =
+    #|fn each(a : Array[Int], f : (Int) -> Unit) -> Unit { for x in a { f(x) } }
+    #|fn main(world : World) -> Unit {
+    #|scope(world, fn(s) {
+    #|each([1], fn(x) { spawn(s, fn() { let _ = x }) })
+    #|})
+    #|}
+  cases.push(SeCase::{ name: "s_cap_hof", want: "E_SCOPE_ESCAPE", src: s_cap_hof })
+  let s_cap_opt =
+    #|fn f(o : Option[Scope]) -> () -> Unit { fn() { if o is Some(s) { spawn(s, fn() { }) } } }
+    #|fn main(world : World) -> Unit { io_println(world, "x") }
+  cases.push(SeCase::{ name: "s_cap_opt", want: "E_SCOPE_ESCAPE", src: s_cap_opt })
+  let s_cap_nested =
+    #|fn main(world : World) -> Unit {
+    #|scope(world, fn(s) {
+    #|scope(world, fn(s2) { spawn(s2, fn() { spawn(s, fn() { }) }) })
+    #|})
+    #|}
+  cases.push(SeCase::{ name: "s_cap_nested", want: "E_SCOPE_ESCAPE", src: s_cap_nested })
+  let s_trait_t =
+    #|trait Tr { fn a(self : Self) -> Unit }
+    #|impl Tr for Scope { fn a(self : Scope) -> Unit { } }
+    #|fn ig[T : Tr](x : T) -> Unit { x.a() }
+    #|fn main(world : World) -> Unit {
+    #|scope(world, fn(s) {
+    #|ig(s)
+    #|})
+    #|}
+  cases.push(SeCase::{ name: "s_trait_t", want: "E_SCOPE_ESCAPE", src: s_trait_t })
+  let s_struct_fnret =
+    #|struct H { f : () -> Scope }
+    #|fn main(world : World) -> Unit { io_println(world, "x") }
+  cases.push(SeCase::{ name: "s_struct_fnret", want: "E_SCOPE_ESCAPE", src: s_struct_fnret })
+  let s_targ =
+    #|fn f() -> Unit { let a : Array[Option[Scope]] = []
+    #| let _ = a.length() }
+    #|fn main(world : World) -> Unit { io_println(world, "x") }
+  cases.push(SeCase::{ name: "s_targ", want: "E_SCOPE_ESCAPE", src: s_targ })
+  let s_dyn =
+    #|trait Tr { fn a(self : Self) -> Unit }
+    #|impl Tr for Scope { fn a(self : Scope) -> Unit { } }
+    #|fn main(world : World) -> Unit {
+    #|scope(world, fn(s) {
+    #|let d : dyn Tr = s
+    #| d.a()
+    #|})
+    #|}
+  cases.push(SeCase::{ name: "s_dyn", want: "E_SCOPE_ESCAPE", src: s_dyn })
+  let s_arrlit_fnret =
+    #|fn main(world : World) -> Unit {
+    #|scope(world, fn(s) { let t = (s, [s])
+    #| let _ = t.1.length() })
+    #|}
+  cases.push(SeCase::{ name: "s_arrlit_fnret", want: "E_SCOPE_ESCAPE", src: s_arrlit_fnret })
+  let s_struct_cb =
+    #|struct H { f : (Scope) -> Unit }
+    #|fn main(world : World) -> Unit {
+    #|scope(world, fn(s) {
+    #|let h = H::{ f: fn(q : Scope) { spawn(q, fn() { }) } }
+    #| (h.f)(s)
+    #|})
+    #|}
+  cases.push(SeCase::{ name: "s_struct_cb", want: "", src: s_struct_cb })
+  let s_match_tuple =
+    #|fn main(world : World) -> Unit {
+    #|scope(world, fn(s) {
+    #|match (Some(s), 1) { (Some(q), _) => spawn(q, fn() { }), _ => () }
+    #|})
+    #|}
+  cases.push(SeCase::{ name: "s_match_tuple", want: "", src: s_match_tuple })
+  let s_fresh =
+    #|fn mk2(s : Scope) -> Array[Int] { spawn(s, fn() { })
+    #| [1] }
+    #|fn main(world : World) -> Unit {
+    #|scope(world, fn(s) {
+    #|let a = mk2(s)
+    #| let m = Mutex::new(move a)
+    #| let _ = m
+    #|})
+    #|}
+  cases.push(SeCase::{ name: "s_fresh", want: "", src: s_fresh })
+  let s_if =
+    #|fn world_ok() -> Bool { true }
+    #|fn main(world : World) -> Unit {
+    #|scope(world, fn(s) {
+    #|let q = if world_ok() { Some(s) } else { None }
+    #| if q is Some(z) { spawn(z, fn() { }) }
+    #|})
+    #|}
+  cases.push(SeCase::{ name: "s_if", want: "", src: s_if })
+  se_check(cases)
+}
+
+///|
+test "Scope: inference, generics, closures and callbacks" {
+  let cases : Array[SeCase] = []
+  let x_fnval =
+    #|fn keep[T](x : T) -> Unit { let a = [x]
+    #| let _ = a.length() }
+    #|fn main(world : World) -> Unit {
+    #| let f : (Scope) -> Unit = keep
+    #| scope(world, f)
+    #|}
+  cases.push(SeCase::{ name: "x_fnval", want: "E_SCOPE_ESCAPE", src: x_fnval })
+  let x_fnval2 =
+    #|fn keep[T](x : T) -> Unit { let _ = [x] }
+    #|fn main(world : World) -> Unit {
+    #| scope(world, keep)
+    #|}
+  cases.push(SeCase::{ name: "x_fnval2", want: "E_SCOPE_ESCAPE", src: x_fnval2 })
+  let x_apply =
+    #|fn apply[T](g : ((T) -> Unit) -> Unit) -> Unit { let a : Array[T] = []
+    #| g(fn(x : T) { a.push(x) }) }
+    #|fn main(world : World) -> Unit {
+    #| apply(fn(k) { scope(world, k) })
+    #|}
+  cases.push(SeCase::{ name: "x_apply", want: "E_SCOPE_ESCAPE", src: x_apply })
+  let x_apply2 =
+    #|fn apply[T](g : ((T) -> Unit) -> Unit) -> Unit { let a : Array[T] = []
+    #| g(fn(x : T) { a.push(x) }) }
+    #|fn ws(k : (Scope) -> Unit) -> Unit { () }
+    #|fn main(world : World) -> Unit {
+    #| apply(ws)
+    #|}
+  cases.push(SeCase::{ name: "x_apply2", want: "E_SCOPE_ESCAPE", src: x_apply2 })
+  let x_ext =
+    #|fn mk() -> Option[Scope] { None }
+    #|fn main(world : World) -> Unit {
+    #| let _ = mk()
+    #|}
+  cases.push(SeCase::{ name: "x_ext", want: "E_SCOPE_ESCAPE", src: x_ext })
+  let x_trret =
+    #|trait D { fn dup(self : Self) -> Self }
+    #|impl D for Scope { fn dup(self : Scope) -> Scope { self } }
+    #|fn main(world : World) -> Unit {
+    #| ()
+    #|}
+  cases.push(SeCase::{ name: "x_trret", want: "E_SCOPE_ESCAPE", src: x_trret })
+  let x_trret2 =
+    #|trait D { fn q() -> Option[Scope] }
+    #|fn main(world : World) -> Unit {
+    #| ()
+    #|}
+  cases.push(SeCase::{ name: "x_trret2", want: "E_SCOPE_ESCAPE", src: x_trret2 })
+  let x_cloann =
+    #|fn main(world : World) -> Unit {
+    #| scope(world, fn(s) { let g = fn(q : Scope) -> Scope { q }
+    #| spawn(g(s), fn() { }) })
+    #|}
+  cases.push(SeCase::{ name: "x_cloann", want: "E_SCOPE_ESCAPE", src: x_cloann })
+  let x_clocb =
+    #|fn main(world : World) -> Unit {
+    #| let g = fn() -> Option[Scope] { None }
+    #| let _ = g()
+    #|}
+  cases.push(SeCase::{ name: "x_clocb", want: "E_SCOPE_ESCAPE", src: x_clocb })
+  let x_arrcb =
+    #|fn a(s : Scope) -> Unit { spawn(s, fn() { }) }
+    #|struct Box[T] { v : T }
+    #|fn pick(n : Int) -> (Scope) -> Unit { if n > 0 { a } else { fn(s : Scope) { spawn(s, fn() { }) } } }
+    #|fn main(world : World) -> Unit {
+    #| let hs : Array[(Scope) -> Unit] = [a, fn(s : Scope) { spawn(s, fn() { }) }]
+    #| let b = Box::{ v: a }
+    #| let mut cur = pick(1)
+    #| cur = pick(0)
+    #| scope(world, fn(s) { for h in hs { h(s) }
+    #| (b.v)(s)
+    #| cur(s) })
+    #|}
+  cases.push(SeCase::{ name: "x_arrcb", want: "", src: x_arrcb })
+  let x_pend =
+    #|fn main(world : World) -> Unit {
+    #| let a = []
+    #| scope(world, fn(s) { a.push(s) })
+    #| let _ = a.length()
+    #|}
+  cases.push(SeCase::{ name: "x_pend", want: "E_SCOPE_ESCAPE", src: x_pend })
+  let x_pendmap =
+    #|fn main(world : World) -> Unit {
+    #| let a = Map::new()
+    #| scope(world, fn(s) { a.set("k", s) })
+    #|}
+  cases.push(SeCase::{ name: "x_pendmap", want: "E_SCOPE_ESCAPE", src: x_pendmap })
+  let x_pendmut =
+    #|fn g(o : Option[Scope]) -> Unit { let _ = o }
+    #|fn main(world : World) -> Unit {
+    #| let mut o = None
+    #| scope(world, fn(s) { o = Some(s)
+    #| () })
+    #| g(o)
+    #|}
+  cases.push(SeCase::{ name: "x_pendmut", want: "E_SCOPE_ESCAPE", src: x_pendmut })
+  let x_pendopt =
+    #|fn g(o : Option[Scope]) -> Unit { let _ = o }
+    #|fn main(world : World) -> Unit {
+    #| let o = None
+    #| g(o)
+    #|}
+  cases.push(SeCase::{ name: "x_pendopt", want: "", src: x_pendopt })
+  let x_tupcap =
+    #|fn main(world : World) -> Unit {
+    #| scope(world, fn(s) { let t = (world, s, 1)
+    #| let f = fn() { spawn(t.1, fn() { }) }
+    #| f() })
+    #|}
+  cases.push(SeCase::{ name: "x_tupcap", want: "E_SCOPE_ESCAPE", src: x_tupcap })
+  let x_innercap =
+    #|fn main(world : World) -> Unit {
+    #| scope(world, fn(s) { let f = fn() { scope(world, fn(s2) { spawn(s, fn() { })
+    #| spawn(s2, fn() { }) }) }
+    #| f() })
+    #|}
+  cases.push(SeCase::{ name: "x_innercap", want: "E_SCOPE_ESCAPE", src: x_innercap })
+  let x_innerown =
+    #|fn main(world : World) -> Unit {
+    #| scope(world, fn(s) { spawn(s, fn() { scope(world, fn(s2) { spawn(s2, fn() { }) }) }) })
+    #|}
+  cases.push(SeCase::{ name: "x_innerown", want: "", src: x_innerown })
+  let x_freshcall =
+    #|fn mk(s : Scope, n : Int) -> Array[Int] { let _ = s
+    #| [n] }
+    #|fn use_(s : Scope, a : Array[Int]) -> Int { let _ = s
+    #| a.length() }
+    #|fn main(world : World) -> Unit {
+    #| scope(world, fn(s) { let m = Mutex::new(mk(s, 1))
+    #| let a = mk(s, 2)
+    #| let k = Mutex::new(move a)
+    #| spawn(s, fn() { let _ = k.with_lock(fn(v) { v.length() })
+    #| let _ = m.with_lock(fn(v) { v.length() }) }) })
+    #|}
+  cases.push(SeCase::{ name: "x_freshcall", want: "", src: x_freshcall })
+  let x_optcall =
+    #|fn mk(o : Option[(World, Scope, Int)]) -> Array[Int] { match o { Some((_, s, n)) => { spawn(s, fn() { })
+    #| [n] }
+    #| None => [] } }
+    #|fn main(world : World) -> Unit {
+    #| scope(world, fn(s) { let k = Mutex::new(mk(Some((world, s, 3))))
+    #| let a = mk(None)
+    #| let q = Mutex::new(move a)
+    #| let _ = k.with_lock(fn(v) { v.length() })
+    #| let _ = q.with_lock(fn(v) { v.length() }) })
+    #|}
+  cases.push(SeCase::{ name: "x_optcall", want: "", src: x_optcall })
+  let x_for =
+    #|fn main(world : World) -> Unit {
+    #| scope(world, fn(s) { for x in [1, 2] { spawn(s, fn() { let _ = x }) } })
+    #|}
+  cases.push(SeCase::{ name: "x_for", want: "", src: x_for })
+  let x_boxlit =
+    #|struct Box[T] { v : T }
+    #|fn main(world : World) -> Unit {
+    #| scope(world, fn(s) { let b = Box::{ v: Some(s) }
+    #| let _ = b })
+    #|}
+  cases.push(SeCase::{ name: "x_boxlit", want: "E_SCOPE_ESCAPE", src: x_boxlit })
+  let x_dynopt =
+    #|trait D { fn d(self : Self) -> Int }
+    #|impl D for Scope { fn d(self : Scope) -> Int { 1 } }
+    #|let reg : Array[dyn D] = []
+    #|fn main(world : World) -> Unit {
+    #| scope(world, fn(s) { reg.push(s) })
+    #|}
+  cases.push(SeCase::{ name: "x_dynopt", want: "E_SCOPE_ESCAPE", src: x_dynopt })
+  let x_implok =
+    #|trait D { fn d(self : Self) -> Int }
+    #|impl D for Scope { fn d(self : Scope) -> Int { 1 } }
+    #|fn main(world : World) -> Unit {
+    #| scope(world, fn(s) { let _ = s.d() })
+    #|}
+  cases.push(SeCase::{ name: "x_implok", want: "", src: x_implok })
+  let x_typearr =
+    #|fn f(a : Array[Scope]) -> Unit { let _ = a }
+    #|fn main(world : World) -> Unit {
+    #| ()
+    #|}
+  cases.push(SeCase::{ name: "x_typearr", want: "E_SCOPE_ESCAPE", src: x_typearr })
+  let x_typecb =
+    #|fn f(a : (Array[Option[Scope]]) -> Unit) -> Unit { let _ = a }
+    #|fn main(world : World) -> Unit {
+    #| ()
+    #|}
+  cases.push(SeCase::{ name: "x_typecb", want: "E_SCOPE_ESCAPE", src: x_typecb })
+  let x_res =
+    #|fn f(a : Result[Scope, Int]) -> Unit { let _ = a }
+    #|fn main(world : World) -> Unit {
+    #| ()
+    #|}
+  cases.push(SeCase::{ name: "x_res", want: "E_SCOPE_ESCAPE", src: x_res })
+  let x_imm =
+    #|fn f(a : ImmArray[Scope]) -> Unit { let _ = a }
+    #|fn main(world : World) -> Unit {
+    #| ()
+    #|}
+  cases.push(SeCase::{ name: "x_imm", want: "E_SCOPE_ESCAPE", src: x_imm })
+  let x_generic_method =
+    #|struct B { n : Int }
+    #|fn B::keep[T](self : B, x : T) -> Unit { let _ = [x] }
+    #|fn main(world : World) -> Unit {
+    #| scope(world, fn(s) { B::{ n: 1 }.keep(s) })
+    #|}
+  cases.push(SeCase::{ name: "x_generic_method", want: "E_SCOPE_ESCAPE", src: x_generic_method })
+  let x_ret_if =
+    #|fn f(o : Option[Scope], d : Scope) -> Unit { let s = match o { Some(x) => x
+    #| None => d }
+    #| let t = if o.is_some() { (s, 1) } else { (d, 2) }
+    #| spawn(t.0, fn() { }) }
+    #|fn main(world : World) -> Unit {
+    #| scope(world, fn(s) { f(None, s) })
+    #|}
+  cases.push(SeCase::{ name: "x_ret_if", want: "", src: x_ret_if })
+  let x_optparam =
+    #|fn f(w : World, s? : Scope) -> Unit { match s { Some(x) => spawn(x, fn() { })
+    #| None => () } }
+    #|fn main(world : World) -> Unit {
+    #| f(world)
+    #| scope(world, fn(s) { f(world, s=s) })
+    #|}
+  cases.push(SeCase::{ name: "x_optparam", want: "", src: x_optparam })
+  let x_shadow =
+    #|fn main(world : World) -> Unit {
+    #| scope(world, fn(s) { let f = fn(s : Int) -> Int { s }
+    #| let _ = f(1)
+    #| spawn(s, fn() { let s = 3
+    #| let _ = s }) })
+    #|}
+  cases.push(SeCase::{ name: "x_shadow", want: "", src: x_shadow })
+  let x_tuplet =
+    #|fn main(world : World) -> Unit {
+    #| scope(world, fn(s) { let (a, b) = ([s], 1)
+    #| let _ = b
+    #| let _ = a })
+    #|}
+  cases.push(SeCase::{ name: "x_tuplet", want: "E_SCOPE_ESCAPE", src: x_tuplet })
+  let x_moveclo =
+    #|fn go(move f : () -> Unit) -> Unit { f() }
+    #|fn main(world : World) -> Unit {
+    #| scope(world, fn(s) { go(fn() { spawn(s, fn() { }) }) })
+    #|}
+  cases.push(SeCase::{ name: "x_moveclo", want: "E_SCOPE_ESCAPE", src: x_moveclo })
+  let x_spawnmove =
+    #|fn main(world : World) -> Unit {
+    #| scope(world, fn(s) { scope(world, fn(s2) { let q = s
+    #| spawn(s2, fn() { let z = move q
+    #| spawn(z, fn() { }) }) }) })
+    #|}
+  cases.push(SeCase::{ name: "x_spawnmove", want: "E_SCOPE_ESCAPE", src: x_spawnmove })
+  let x_strong =
+    #|fn main(world : World) -> Unit {
+    #| scope(world, fn(s) { let q = Strong::new(Some(s))
+    #| let _ = q })
+    #|}
+  cases.push(SeCase::{ name: "x_strong", want: "E_SCOPE_ESCAPE", src: x_strong })
+  se_check(cases)
+}
+
+///|
+test "Scope: a refused field reports one error, not one per reader" {
+  let src =
+    #|struct Tools { sc : Option[Scope], s : Scope }
+    #|fn work(t : Tools) -> Unit {
+    #|  let s = match t.sc {
+    #|    Some(v) => v
+    #|    None => return
+    #|  }
+    #|  spawn(s, fn() { () })
+    #|  spawn(t.s, fn() { () })
+    #|}
+  let cr = check_source_files("testpkg", ["test.pion"], [src])
+  let json = check_result_to_json(cr.diagnostics)
+  assert_true(cr.diagnostics.length() == 2, json)
+  for d in cr.diagnostics {
+    assert_true(d.code == "E_SCOPE_ESCAPE" && d.line == 1, json)
+  }
+}
+
+///|
+test "move parameter: a payload-less variant of an imported enum is fresh" {
+  let lib =
+    #|pub enum Box { Full(Array[Int])
+    #| Empty }
+    #|pub enum Two { Many(Array[Int])
+    #| Zero }
+    #|pub let shared : Two = Many([1])
+  let lib_cr = check_source_files_with_imports("lib", ["lib.pion"], [lib], [], true)
+  assert_true(lib_cr.diagnostics.length() == 0, check_result_to_json(lib_cr.diagnostics))
+  let imp = imported_pkg_new("lib", lib_cr.tc)
+  let app = fn(arg : String) -> CheckedPackage {
+    let src = "import \"lib\" as l\nfn main(world : World) -> Unit { let m = Mutex::new(" + arg + ")\n let _ = m }\n"
+    check_source_files_with_imports("app", ["app.pion"], [src], [imp], true)
+  }
+  for arg in ["l::Empty", "l::Box::Empty", "l::Full([1])"] {
+    let cr = app(arg)
+    assert_true(cr.diagnostics.length() == 0, arg + ": " + check_result_to_json(cr.diagnostics))
+  }
+  let json = check_result_to_json(app("l::shared").diagnostics)
+  assert_true(json.contains("E_NOT_SEND"), json)
+}

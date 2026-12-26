@@ -1,0 +1,81 @@
+// Hot paths of `QuicConnection::make_packet`'s shape: each mode must run with
+// zero RC increments under `--profile=rc` (A: plain `let mut` argument before an
+// argument with unknown heap effects; B: `mut` field handed to a callee that never writes it;
+// C: `if is` / `match` over a `let mut` local the arms never reassign).
+
+struct Space {
+  mut hist : String
+  mut pn : Int
+}
+
+// Callees recurse once so `--release` keeps the calls (and their argument
+// pins / snapshots) instead of inlining them away.
+fn pn_len(h : String, pn : Int) -> Int {
+  if pn < 0 { return pn_len(h, 0 - pn) }
+  h.length() + (pn & 3)
+}
+
+fn push_n(sink : Array[Int], v : Int) -> Int {
+  if v < 0 { return push_n(sink, 0 - v) }
+  sink.push(v)
+  v & 1
+}
+
+fn seal(a : String, b : String, c : Int) -> Int {
+  if c < 0 { return seal(b, a, 0 - c) }
+  a.length() + b.length() + c
+}
+
+fn mode_a(sp : Space, tick : (Int) -> Int, n : Int) -> Int {
+  let mut acc = 0
+  let mut body = sp.hist
+  let mut i = 0
+  while i < n {
+    acc = acc + seal(body, body, tick(i))
+    i = i + 1
+  }
+  body = ""
+  acc + body.length()
+}
+
+fn mode_b(sp : Space, n : Int) -> Int {
+  let mut acc = 0
+  let mut i = 0
+  while i < n {
+    acc = acc + pn_len(sp.hist, sp.pn)
+    sp.pn = sp.pn + 1
+    i = i + 1
+  }
+  acc
+}
+
+fn mode_c(sp : Space, tick : (Int) -> Int, n : Int) -> Int {
+  let mut peeked : Option[String] = Some(sp.hist)
+  let mut acc = 0
+  let mut i = 0
+  while i < n {
+    if peeked is Some(item) {
+      acc = acc + seal(item, item, tick(i))
+    }
+    match peeked {
+      Some(item) => acc = acc + seal(item, item, tick(i + 1))
+      None => ()
+    }
+    i = i + 1
+  }
+  peeked = None
+  acc
+}
+
+pub fn main(world : World) -> Int {
+  let args = world_args(world)
+  let n = if args.length() > 2 { args[2].to_int().unwrap_or(0) } else { 0 }
+  let m = if args.length() > 1 { args[1] } else { "" }
+  let sp = Space::{ hist: "history-" + n.to_string(), pn: 0 }
+  let sink : Array[Int] = Array::with_capacity(n + 1)
+  // An indirect call: its effects are unknown, so nothing may stay borrowed across it by summary.
+  let tick = fn(i : Int) -> Int { push_n(sink, i) }
+  let acc = if m == "a" { mode_a(sp, tick, n) } else if m == "b" { mode_b(sp, n) } else { mode_c(sp, tick, n) }
+  io_println(world, "acc=" + acc.to_string())
+  0
+}

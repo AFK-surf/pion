@@ -1,0 +1,1212 @@
+///| Unit tests for CAS key validation, batch pinning, post-run eviction,
+///  depfile parsing (incl. UTF-8 & fail-closed), MSVC /sourceDependencies,
+///  MSVC /showIncludes, and raw-bytes SHA-256.
+
+///|
+test "cas_is_safe_key_whitelist_and_index_filtering" {
+  assert_true(cas_is_safe_key("abc123_def-0.o"), "normal key")
+  assert_true(cas_is_safe_key("testbin:deadbeef.exe"), "testbin key")
+  assert_true(cas_is_safe_key("testmeta:0123456789abcdef.tsv"), "testmeta key")
+  assert_true(cas_is_safe_key("wasmbin:0123456789abcdef"), "wasmbin key")
+  assert_true(cas_is_safe_key("nativebin:app_0123456789abcdef"), "nativebin key")
+  assert_true(cas_is_safe_key("nativebin:app_0123456789abcdef.exe"), "nativebin exe key")
+  assert_true(cas_is_safe_key("benchbin:bench_0123456789abcdef.wasm"), "benchbin key")
+  assert_true(cas_is_safe_key("usig:abcdef0123456789_deadbeef"), "usig key")
+  assert_true(!cas_is_safe_key(""), "empty rejected")
+  assert_true(!cas_is_safe_key("."), "dot rejected")
+  assert_true(!cas_is_safe_key(".."), "dotdot rejected")
+  assert_true(!cas_is_safe_key("a..b"), "embedded dotdot rejected")
+  assert_true(!cas_is_safe_key("../evil"), "slash traversal rejected")
+  assert_true(!cas_is_safe_key("testbin:../evil"), "prefixed traversal rejected")
+  assert_true(!cas_is_safe_key("testmeta:../evil"), "testmeta traversal rejected")
+  assert_true(!cas_is_safe_key("testmeta:"), "empty testmeta body rejected")
+  assert_true(!cas_is_safe_key("nativebin:../evil"), "nativebin traversal rejected")
+  assert_true(!cas_is_safe_key("nativebin:a/b"), "nativebin slash rejected")
+  assert_true(!cas_is_safe_key("nativebin:a\\b"), "nativebin backslash rejected")
+  assert_true(!cas_is_safe_key("nativebin:a..b"), "nativebin dotdot rejected")
+  assert_true(!cas_is_safe_key("nativebin:."), "nativebin dot rejected")
+  assert_true(!cas_is_safe_key("nativebin:"), "empty nativebin body rejected")
+  assert_true(!cas_is_safe_key("benchbin:../evil"), "benchbin traversal rejected")
+  assert_true(!cas_is_safe_key("benchbin:"), "empty benchbin body rejected")
+  assert_true(!cas_is_safe_key("usig:../evil"), "usig traversal rejected")
+  assert_true(!cas_is_safe_key("usig:"), "empty usig body rejected")
+  assert_true(!cas_is_safe_key("a\\b"), "backslash rejected")
+  assert_true(!cas_is_safe_key("testbin:"), "empty body after prefix rejected")
+  assert_true(!cas_is_safe_key("bad:key"), "unknown colon rejected")
+
+  // cas_parse_index drops unsafe keys silently
+  let parsed = cas_parse_index(
+    "good_key\t100\t10\n../escape\t200\t20\ntestbin:ok.exe\t300\t30\ntestbin:../x\t400\t40\ntestmeta:abcd.tsv\t450\t45\ntestmeta:../x\t460\t46\nnativebin:app_0123456789abcdef\t500\t50\nnativebin:../x\t600\t60\nbenchbin:b_01.exe\t550\t55\nbenchbin:../x\t560\t56\nusig:fp_hash\t650\t65\nusig:../x\t660\t66\n",
+  )
+  assert_eq(parsed.length(), 6)
+  assert_eq(parsed[0].key, "good_key")
+  assert_eq(parsed[1].key, "testbin:ok.exe")
+  assert_eq(parsed[2].key, "testmeta:abcd.tsv")
+  assert_eq(parsed[3].key, "nativebin:app_0123456789abcdef")
+  assert_eq(parsed[4].key, "benchbin:b_01.exe")
+  assert_eq(parsed[5].key, "usig:fp_hash")
+}
+
+///|
+test "cas_is_system_header_path_excludes_project_dirs_and_matches_toolchains" {
+  assert_true(!cas_is_system_header_path("/usr/src/app/include/sub/a.h"), "docker /usr/src/app is project")
+  assert_true(!cas_is_system_header_path("/Library/MyProject/a.h"), "/Library/MyProject is project")
+  assert_true(!cas_is_system_header_path("/Applications/MyApp/a.h"), "/Applications/MyApp is project")
+  assert_true(cas_is_system_header_path("/usr/include/stdint.h"), "/usr/include is system")
+  assert_true(cas_is_system_header_path("/usr/include"), "exact /usr/include is system")
+  assert_true(cas_is_system_header_path("/usr/local/include/foo.h"), "/usr/local/include is system")
+  assert_true(cas_is_system_header_path("/usr/lib/gcc/x86_64/include/stddef.h"), "/usr/lib is system")
+  assert_true(
+    cas_is_system_header_path("/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk/usr/include/stdio.h"),
+    "CLT SDK is system",
+  )
+  assert_true(
+    cas_is_system_header_path("/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/usr/include/stdio.h"),
+    "Xcode SDK is system",
+  )
+  assert_true(cas_is_system_header_path("/System/Library/Frameworks/CoreFoundation.framework/Headers/CFBase.h"), "/System is system")
+  assert_true(cas_is_system_header_path("C:/Program Files/Microsoft Visual Studio/include/stdio.h"), "Windows Program Files is system")
+}
+
+///|
+test "cas_is_toolchain_include_root_distinguishes_usr_local_subdirs" {
+  assert_true(!cas_is_toolchain_include_root("/usr/local/include/pr122rv/v1"), "explicit /usr/local/include subdir is not toolchain root")
+  assert_true(!cas_is_toolchain_include_root("/usr/src/app/include"), "docker /usr/src/app/include is not toolchain root")
+  assert_true(cas_is_toolchain_include_root("/usr/local/include"), "exact /usr/local/include is toolchain root")
+  assert_true(cas_is_toolchain_include_root("/usr/include"), "/usr/include is toolchain root")
+  assert_true(cas_is_toolchain_include_root("/usr/include/gtk-4.0"), "pkg-config /usr/include/gtk-4.0 is toolchain root")
+  assert_true(
+    cas_is_toolchain_include_root("/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk/usr/include"),
+    "CLT SDK include is toolchain root",
+  )
+}
+
+///|
+test "cas_is_immutable_sys_header_path_whitelist_and_fail_closed" {
+  // Positive: versioned compiler builtins, macOS/Xcode SDK, Windows MSVC/Kits/LLVM
+  assert_true(
+    cas_is_immutable_sys_header_path("/usr/lib/gcc/x86_64-linux-gnu/14/include/stddef.h", "C:"),
+    "/usr/lib/gcc versioned compiler header",
+  )
+  assert_true(
+    cas_is_immutable_sys_header_path("/usr/lib/clang/18/include/stdint.h", "C:"),
+    "/usr/lib/clang versioned compiler header",
+  )
+  assert_true(
+    cas_is_immutable_sys_header_path("/usr/lib/llvm-18/lib/clang/18/include/stddef.h", "C:"),
+    "/usr/lib/llvm-18 versioned compiler header",
+  )
+  assert_true(
+    cas_is_immutable_sys_header_path("/System/Library/Frameworks/CoreFoundation.framework/Headers/CFBase.h", "C:"),
+    "/System/Library framework header",
+  )
+  assert_true(
+    cas_is_immutable_sys_header_path("/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk/usr/include/stdio.h", "C:"),
+    "macOS CLT SDK header",
+  )
+  assert_true(
+    cas_is_immutable_sys_header_path("/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/usr/include/stdio.h", "C:"),
+    "macOS Xcode.app SDK header",
+  )
+  assert_true(
+    cas_is_immutable_sys_header_path("/Applications/Xcode_16.2.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/clang/16/include/stddef.h", "C:"),
+    "versioned Xcode_16.2.app header",
+  )
+  assert_true(
+    cas_is_immutable_sys_header_path("C:\\Program Files (x86)\\Windows Kits\\10\\Include\\10.0.22621.0\\um\\windows.h", "C:"),
+    "Windows Kits header",
+  )
+  assert_true(
+    cas_is_immutable_sys_header_path("c:/program files/microsoft visual studio/2022/enterprise/vc/tools/msvc/14.42.34433/include/vector", "C:"),
+    "MSVC STL header",
+  )
+  assert_true(
+    cas_is_immutable_sys_header_path("C:/Program Files/LLVM/lib/clang/20/include/stdint.h", "C:"),
+    "LLVM builtin header",
+  )
+  // Negative (fail-closed): package-manager mutable roots (/usr/include, MSYS2),
+  // user-mutable roots, project dirs, traversal, wrong drive, quotes
+  assert_true(
+    !cas_is_immutable_sys_header_path("/usr/include/stdint.h", "C:"),
+    "/usr/include is mutated in-place by apt/dnf",
+  )
+  assert_true(
+    !cas_is_immutable_sys_header_path("/usr/lib/x86_64-linux-gnu/glib-2.0/include/glibconfig.h", "C:"),
+    "unversioned /usr/lib package header stays hashed",
+  )
+  assert_true(
+    !cas_is_immutable_sys_header_path("/usr/lib/llvm-18/include/llvm-c/Core.h", "C:"),
+    "llvm-dev library header stays hashed",
+  )
+  assert_true(
+    !cas_is_immutable_sys_header_path("C:/msys64/ucrt64/include/stdint.h", "C:"),
+    "MSYS2 UCRT64 mutated in-place by pacman",
+  )
+  assert_true(
+    !cas_is_immutable_sys_header_path("/ucrt64/include/stdint.h", "C:"),
+    "MSYS2 POSIX /ucrt64/include mutated in-place by pacman",
+  )
+  assert_true(
+    !cas_is_immutable_sys_header_path("/usr/local/include/foo.h", "C:"),
+    "/usr/local/include is user-mutable",
+  )
+  assert_true(
+    !cas_is_immutable_sys_header_path("/opt/homebrew/include/foo.h", "C:"),
+    "/opt/homebrew is user-mutable",
+  )
+  assert_true(
+    !cas_is_immutable_sys_header_path("/usr/src/app/include/a.h", "C:"),
+    "/usr/src/app is project dir",
+  )
+  assert_true(
+    !cas_is_immutable_sys_header_path("/tmp/ws_l2/ext_sdk/include/ext_sys.h", "C:"),
+    "user -isystem dir must stay tracked",
+  )
+  assert_true(
+    !cas_is_immutable_sys_header_path("/Applications/XcodeProject/foo.app/Contents/Developer/a.h", "C:"),
+    "XcodeProject is not Xcode*.app",
+  )
+  assert_true(
+    !cas_is_immutable_sys_header_path("/Applications/Xcode.app/Contents/Other/a.h", "C:"),
+    "Xcode outside Contents/Developer rejected",
+  )
+  assert_true(
+    !cas_is_immutable_sys_header_path("/usr/include/../../tmp/evil.h", "C:"),
+    "POSIX .. traversal rejected",
+  )
+  assert_true(
+    !cas_is_immutable_sys_header_path("D:/Program Files (x86)/Windows Kits/10/Include/10.0.22621.0/um/windows.h", "C:"),
+    "non-system drive rejected",
+  )
+  assert_true(
+    !cas_is_immutable_sys_header_path("C:/Program Files (x86)/Windows Kits/10/Include/../../evil.h", "C:"),
+    "Windows .. traversal rejected",
+  )
+  assert_true(
+    !cas_is_immutable_sys_header_path("C:/Program Files/CustomApp/include/a.h", "C:"),
+    "broad Program Files subdir rejected",
+  )
+  assert_true(
+    !cas_is_immutable_sys_header_path("C:/msys64/home/user/proj/a.h", "C:"),
+    "MSYS2 home dir rejected",
+  )
+  assert_true(
+    !cas_is_immutable_sys_header_path("C:/Program Files/LLVM/lib/clang/20/include/stdint.h", ""),
+    "empty sys_drive fails closed",
+  )
+  assert_true(
+    !cas_is_immutable_sys_header_path("/usr/include/\"bad.h", "C:"),
+    "quote rejected",
+  )
+  assert_true(
+    !cas_is_immutable_sys_header_path("relative/include/a.h", "C:"),
+    "relative path rejected",
+  )
+}
+
+///|
+test "cas_is_windows_system_lib_dir_whitelist_and_fail_closed" {
+  // Positive: VS 2022/18, Windows Kits, Microsoft SDKs, LLVM on system drive
+  assert_true(
+    cas_is_windows_system_lib_dir("C:\\Program Files\\Microsoft Visual Studio\\2022\\Enterprise\\VC\\Tools\\MSVC\\14.42\\lib\\x64", "C:"),
+    "VS 2022 MSVC lib",
+  )
+  assert_true(
+    cas_is_windows_system_lib_dir("C:\\Program Files\\Microsoft Visual Studio\\18\\Enterprise\\VC\\Tools\\MSVC\\14.50\\lib\\x64", "C:"),
+    "VS 18 MSVC lib",
+  )
+  assert_true(
+    cas_is_windows_system_lib_dir("C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Tools\\MSVC\\14.40\\lib\\x64", "c:"),
+    "VS x86 BuildTools lib (lowercase sys_drive)",
+  )
+  assert_true(
+    cas_is_windows_system_lib_dir("C:\\Program Files (x86)\\Windows Kits\\10\\Lib\\10.0.26100.0\\um\\x64", "C:"),
+    "Windows Kits x86",
+  )
+  assert_true(
+    cas_is_windows_system_lib_dir("C:/Program Files/Windows Kits/10/Lib/10.0.26100.0/ucrt/x64", "c:"),
+    "Windows Kits",
+  )
+  assert_true(
+    cas_is_windows_system_lib_dir("C:\\Program Files (x86)\\Microsoft SDKs\\Windows\\v10.0A\\Lib", "C:"),
+    "Microsoft SDKs x86",
+  )
+  assert_true(
+    cas_is_windows_system_lib_dir("C:\\Program Files\\Microsoft SDKs\\Windows\\v10.0A\\Lib", "C:"),
+    "Microsoft SDKs",
+  )
+  assert_true(
+    cas_is_windows_system_lib_dir("C:\\Program Files\\LLVM\\lib", "C:"),
+    "LLVM lib",
+  )
+  // Negative: non-system drive, mutable Windows/MSYS2 dirs, user dirs, traversal, relative, UNC, quotes, invalid sys_drive
+  assert_true(!cas_is_windows_system_lib_dir("", "C:"), "empty rejected")
+  assert_true(!cas_is_windows_system_lib_dir("D:\\extlib", "C:"), "user drive dir rejected")
+  assert_true(!cas_is_windows_system_lib_dir("D:\\Program Files\\LLVM\\lib", "C:"), "non-system drive LLVM rejected")
+  assert_true(!cas_is_windows_system_lib_dir("C:\\Windows\\Temp", "C:"), "Windows Temp rejected")
+  assert_true(!cas_is_windows_system_lib_dir("C:\\Windows\\System32", "C:"), "Windows System32 rejected")
+  assert_true(!cas_is_windows_system_lib_dir("C:\\msys64\\ucrt64\\lib", "C:"), "MSYS2 ucrt64 rejected")
+  assert_true(!cas_is_windows_system_lib_dir("C:\\Program Files\\MyCustomLib", "C:"), "Program Files custom dir rejected")
+  assert_true(!cas_is_windows_system_lib_dir("C:\\Program Files\\LLVM\\..\\Users\\evil", "C:"), "dotdot traversal rejected")
+  assert_true(!cas_is_windows_system_lib_dir(".\\lib", "C:"), "relative dot rejected")
+  assert_true(!cas_is_windows_system_lib_dir("C:rel", "C:"), "drive-relative rejected")
+  assert_true(!cas_is_windows_system_lib_dir("\\\\server\\share", "C:"), "UNC share rejected")
+  assert_true(!cas_is_windows_system_lib_dir("\"C:\\Program Files\\LLVM\\lib\"", "C:"), "embedded quotes rejected")
+  assert_true(!cas_is_windows_system_lib_dir("C:\\Program Files\\LLVM\\lib", ""), "empty sys_drive rejected")
+  assert_true(!cas_is_windows_system_lib_dir("C:\\Program Files\\LLVM\\lib", "CD"), "invalid sys_drive rejected")
+}
+
+///|
+test "cas_touch_batch_and_evict_preserves_batch_and_pinned_hits" {
+  let entries = cas_parse_index("k_old1\t400\t10\nk_old2\t400\t20\nk_hit\t300\t30\n")
+  let res = cas_touch_batch_and_evict(
+    entries,
+    ["k_new1", "k_new2"],
+    [500L, 500L],
+    500L,
+    1000L,
+    ["k_hit"],
+  )
+  assert_eq(res.evicted.length(), 2)
+  assert_eq(res.evicted[0], "k_old1")
+  assert_eq(res.evicted[1], "k_old2")
+  assert_eq(res.kept.length(), 3)
+  let mut saw_hit = false
+  let mut saw_new1 = false
+  let mut saw_new2 = false
+  let mut i = 0
+  while i < res.kept.length() {
+    let e = res.kept[i]
+    if e.key == "k_hit" {
+      saw_hit = true
+      assert_eq(e.bytes, 300L)
+      assert_eq(e.last_access_ms, 500L)
+    } else if e.key == "k_new1" {
+      saw_new1 = true
+      assert_eq(e.bytes, 500L)
+      assert_eq(e.last_access_ms, 500L)
+    } else if e.key == "k_new2" {
+      saw_new2 = true
+      assert_eq(e.bytes, 500L)
+      assert_eq(e.last_access_ms, 500L)
+    }
+    i = i + 1
+  }
+  assert_true(saw_hit, "k_hit kept")
+  assert_true(saw_new1, "k_new1 kept")
+  assert_true(saw_new2, "k_new2 kept")
+}
+
+///|
+test "cas_touch_batch_and_evict_duplicate_key_takes_last_size_and_80pct_watermark" {
+  let entries = cas_parse_index("a\t300\t10\nb\t300\t20\nc\t300\t30\n")
+  let res = cas_touch_batch_and_evict(
+    entries,
+    ["d", "d"],
+    [200L, 350L],
+    100L,
+    1000L,
+    [],
+  )
+  assert_eq(res.evicted.length(), 2)
+  assert_eq(res.evicted[0], "a")
+  assert_eq(res.evicted[1], "b")
+  assert_eq(res.kept.length(), 2)
+  let mut saw_c = false
+  let mut saw_d = false
+  let mut i = 0
+  while i < res.kept.length() {
+    if res.kept[i].key == "c" {
+      saw_c = true
+    } else if res.kept[i].key == "d" {
+      saw_d = true
+      assert_eq(res.kept[i].bytes, 350L)
+    }
+    i = i + 1
+  }
+  assert_true(saw_c, "c kept")
+  assert_true(saw_d, "d kept")
+}
+
+///|
+test "cas_evict_post_run_refreshes_lru_and_protects_peer_and_keep_keys" {
+  let entries = cas_parse_index(
+    "old_k\t400\t500\nmy_k1\t400\t600\npeer_k\t500\t100\nkeep_k\t300\t200\n",
+  )
+  // Total = 1600 > max_bytes=1000 (watermark=800).
+  // `peer_k` (active peer pin) and `keep_k` (returned output) are protected.
+  // `my_k1` is in run_keys so its timestamp refreshes to 2000L, while `old_k` stays 500L.
+  // Evict old_k -> 1200; evict my_k1 -> 800 <= 800 -> stops; peer_k & keep_k kept with ts=2000L!
+  let res = cas_evict_post_run(
+    entries,
+    2000L,
+    1000L,
+    ["my_k1"],
+    ["peer_k", "keep_k"],
+  )
+  assert_eq(res.evicted.length(), 2)
+  assert_eq(res.evicted[0], "old_k")
+  assert_eq(res.evicted[1], "my_k1")
+  assert_eq(res.kept.length(), 2)
+  let mut i = 0
+  while i < res.kept.length() {
+    assert_eq(res.kept[i].last_access_ms, 2000L)
+    i = i + 1
+  }
+}
+
+///|
+test "cas_evict_budget_global_lru_tiebreak_and_pins" {
+  assert_true(cas_is_bin_entry_key("nativebin:app_1"), "nativebin is bin")
+  assert_true(cas_is_bin_entry_key("wasmbin:abcd"), "wasmbin is bin")
+  assert_true(cas_is_bin_entry_key("testbin:tb_1"), "testbin is bin")
+  assert_true(cas_is_bin_entry_key("benchbin:bb_1"), "benchbin is bin")
+  assert_true(!cas_is_bin_entry_key("testbin:tb_1.o"), "testbin .o is reusable obj")
+  assert_true(!cas_is_bin_entry_key("testbin:tb_1.reach"), "testbin .reach is reusable sidecar")
+  assert_true(!cas_is_bin_entry_key("benchbin:bb_1.o"), "benchbin .o is reusable obj")
+  assert_true(!cas_is_bin_entry_key("obj_hash"), "obj hash is not bin")
+  assert_true(!cas_is_bin_entry_key("usig:fp_h"), "usig is not bin")
+  assert_true(!cas_is_bin_entry_key("testmeta:m.tsv"), "testmeta is not bin")
+
+  // 1. Under budget (total = 800 <= 1000) with bin_total = 450 (> 30%):
+  //    MUST evict 0 entries.
+  let under = cas_parse_index(
+    "obj_old\t350\t1\nnativebin:b1\t150\t10\ntestbin:b2\t150\t20\nbenchbin:b3\t150\t30\n",
+  )
+  let res_under = cas_evict_post_run(under, 100L, 1000L, [], [])
+  assert_eq(res_under.evicted.length(), 0)
+  assert_eq(res_under.kept.length(), 4)
+
+  // 2. Over budget (total = 1200 > 1000, watermark = 800) with old dead `.o`
+  //    (ts=10, ts=20) and hot current-run `testbin:` (ts=100):
+  //    Global LRU MUST evict old `.o` first and preserve the hot `testbin:`.
+  let mixed = cas_parse_index(
+    "obj_dead1\t250\t10\nobj_dead2\t250\t20\ntestbin:hot1\t350\t100\ntestbin:hot2\t350\t100\n",
+  )
+  let res_mixed = cas_evict_post_run(mixed, 100L, 1000L, ["testbin:hot1", "testbin:hot2"], [])
+  assert_eq(res_mixed.evicted.length(), 2)
+  assert_eq(res_mixed.evicted[0], "obj_dead1")
+  assert_eq(res_mixed.evicted[1], "obj_dead2")
+  assert_eq(res_mixed.kept.length(), 2)
+  assert_eq(res_mixed.kept[0].key, "testbin:hot1")
+  assert_eq(res_mixed.kept[1].key, "testbin:hot2")
+
+  // 3. Over budget (total = 1200 > 1000, watermark = 800) with same-timestamp
+  //    entries (all ts=50): tie-breaker MUST evict final-linked binaries
+  //    (`testbin:`, `wasmbin:`) before reusable `.o` / `testbin:*.o` /
+  //    `testbin:*.reach` / `testmeta:`.
+  let tied = cas_parse_index(
+    "aaa_obj\t250\t50\ntestbin:t1.o\t150\t50\ntestbin:t1.reach\t100\t50\ntestmeta:m1.tsv\t200\t50\ntestbin:tb1\t250\t50\nwasmbin:wb1\t250\t50\n",
+  )
+  let res_tied = cas_evict_post_run(tied, 50L, 1000L, [], [])
+  assert_eq(res_tied.evicted.length(), 2)
+  assert_eq(res_tied.evicted[0], "testbin:tb1")
+  assert_eq(res_tied.evicted[1], "wasmbin:wb1")
+  assert_eq(res_tied.kept.length(), 4)
+  assert_eq(res_tied.kept[0].key, "aaa_obj")
+  assert_eq(res_tied.kept[1].key, "testbin:t1.o")
+  assert_eq(res_tied.kept[2].key, "testbin:t1.reach")
+  assert_eq(res_tied.kept[3].key, "testmeta:m1.tsv")
+
+  // 4. Protected / pinned keys are NEVER evicted even when oldest or binary.
+  let pinned = cas_parse_index(
+    "obj_oldest_pin\t400\t1\nnativebin:pin_bin\t400\t2\nobj_unpinned\t400\t3\n",
+  )
+  let res_pin = cas_evict_post_run(pinned, 100L, 1000L, [], ["obj_oldest_pin", "nativebin:pin_bin"])
+  assert_eq(res_pin.evicted.length(), 1)
+  assert_eq(res_pin.evicted[0], "obj_unpinned")
+  assert_eq(res_pin.kept.length(), 2)
+}
+
+///|
+test "cas_evict_watermark_overflow_and_retry_to_watermark" {
+  // Exact 80% watermark without Int64 overflow near Int64::MAX.
+  assert_eq(cas_evict_watermark_bytes(0L), 0L)
+  assert_eq(cas_evict_watermark_bytes(-10L), 0L)
+  assert_eq(cas_evict_watermark_bytes(4L), 3L)
+  assert_eq(cas_evict_watermark_bytes(102400L), 81920L)
+  assert_eq(
+    cas_evict_watermark_bytes(9223372036854775807L),
+    7378697629483820645L,
+  )
+
+  // Exact double-word byte total near/above Int64::MAX must neither wrap nor
+  // truncate:
+  // (a) 2 x 5e18 = 10e18 > budget 6e18 (watermark 4.8e18): evicting 1 leaves
+  //     5e18 > 4.8e18, so BOTH must be evicted.
+  let huge_6e18 : Array[CasEntry] = [
+    CasEntry::{ key: "huge_old", bytes: 5000000000000000000L, last_access_ms: 10L },
+    CasEntry::{ key: "huge_new", bytes: 5000000000000000000L, last_access_ms: 20L },
+  ]
+  let res_6e18 = cas_evict_post_run(huge_6e18, 100L, 6000000000000000000L, [], [])
+  assert_eq(res_6e18.evicted.length(), 2)
+  assert_eq(res_6e18.evicted[0], "huge_old")
+  assert_eq(res_6e18.evicted[1], "huge_new")
+  assert_eq(res_6e18.kept.length(), 0)
+
+  // (b) 2 x 5e18 = 10e18 > budget Int64::MAX (9223372036854775807L, watermark
+  //     7378697629483820645L): must trigger eviction and evict 1 (leaving 5e18).
+  let huge_max : Array[CasEntry] = [
+    CasEntry::{ key: "huge_old", bytes: 5000000000000000000L, last_access_ms: 10L },
+    CasEntry::{ key: "huge_new", bytes: 5000000000000000000L, last_access_ms: 20L },
+  ]
+  let res_max = cas_evict_post_run(huge_max, 100L, 9223372036854775807L, [], [])
+  assert_eq(res_max.evicted.length(), 1)
+  assert_eq(res_max.evicted[0], "huge_old")
+  assert_eq(res_max.kept.length(), 1)
+  assert_eq(res_max.kept[0].key, "huge_new")
+
+  // Failed-eviction retry: budget 100 KiB (watermark 80 KiB = 81920 B).
+  // After round 0 failed on `stuck_10k` (10 KiB) and removed a 25 KiB entry,
+  // 85 KiB remains (`stuck_10k` + `rem_75k`, between 80 KiB and 100 KiB).
+  // `cas_evict_retry_to_watermark` must continue evicting `rem_75k` down to <= 80 KiB.
+  let after_r0 = cas_parse_index("stuck_10k\t10240\t100\nrem_75k\t76800\t300\n")
+  let res_retry = cas_evict_retry_to_watermark(after_r0, 102400L, ["stuck_10k"])
+  assert_eq(res_retry.evicted.length(), 1)
+  assert_eq(res_retry.evicted[0], "rem_75k")
+  assert_eq(res_retry.kept.length(), 1)
+  assert_eq(res_retry.kept[0].key, "stuck_10k")
+}
+
+///|
+test "cas_parse_depfile_unix_utf8_crlf_continuations_escapes_and_fail_closed" {
+  // 1. Unix multiline with \\\n, escaped space, \#, $$, UTF-8 Chinese path, duplicates
+  let d1 = "/tmp/obj_0.o: /src/a.c \\\n  /inc/中文目录/foo\\#1.h \\\n  /inc/my\\ dir/cost$$2.h /inc/a.h /inc/a.h\n"
+  match cas_parse_depfile(d1) {
+    Some((targets, deps)) => {
+      assert_eq(targets.length(), 1)
+      assert_eq(targets[0], "/tmp/obj_0.o")
+      assert_eq(deps.length(), 4)
+      assert_eq(deps[0], "/inc/a.h")
+      assert_eq(deps[1], "/inc/my dir/cost$2.h")
+      assert_eq(deps[2], "/inc/中文目录/foo#1.h")
+      assert_eq(deps[3], "/src/a.c")
+    }
+    None => assert_true(false, "expected Some for Unix UTF-8 depfile")
+  }
+
+  // 2. Windows CRLF + drive colons (both C:\ and C:/)
+  let d2 = "C:\\cache\\obj_0.o: C:\\proj\\src\\main.c \\\r\n  C:/sdk/include/win\\ compat.h C:\\proj\\inc\\sub.h\r\n"
+  match cas_parse_depfile(d2) {
+    Some((targets, deps)) => {
+      assert_eq(targets.length(), 1)
+      assert_eq(targets[0], "C:\\cache\\obj_0.o")
+      assert_eq(deps.length(), 3)
+      assert_eq(deps[0], "C:/sdk/include/win compat.h")
+      assert_eq(deps[1], "C:\\proj\\inc\\sub.h")
+      assert_eq(deps[2], "C:\\proj\\src\\main.c")
+    }
+    None => assert_true(false, "expected Some for Windows depfile")
+  }
+
+  // 3. Malformed inputs fail closed -> None
+  match cas_parse_depfile("") {
+    None => ()
+    Some(_) => assert_true(false, "expected None for empty depfile")
+  }
+  match cas_parse_depfile("no_colon_here /inc/a.h\n") {
+    None => ()
+    Some(_) => assert_true(false, "expected None for depfile without colon")
+  }
+  match cas_parse_depfile("   : /inc/a.h\n") {
+    None => ()
+    Some(_) => assert_true(false, "expected None for depfile with empty target")
+  }
+  match cas_parse_depfile("/tmp/obj_0.o:\n") {
+    None => ()
+    Some(_) => assert_true(false, "expected None for empty prerequisite list")
+  }
+  match cas_parse_depfile("/tmp/obj_0.o: /src/a.c\nextra_rule.o: /src/b.c\n") {
+    None => ()
+    Some(_) => assert_true(false, "expected None for extra unparsed rule line")
+  }
+}
+
+///|
+test "cas_parse_msvc_source_deps_json_and_fail_closed" {
+  let j = "{\"Version\":\"1.2\",\"Data\":{\"Source\":\"C:\\\\proj\\\\a.c\",\"ProvidedModule\":\"\",\"Includes\":[\"C:\\\\proj\\\\b.h\",\"C:\\\\proj\\\\\\u0061.h\",\"C:\\\\proj\\\\b.h\"],\"ImportedModules\":[],\"ImportedHeaderUnits\":[]}}"
+  match cas_parse_msvc_source_deps(j) {
+    Some((src, deps)) => {
+      assert_eq(src, "C:\\proj\\a.c")
+      assert_eq(deps.length(), 2)
+      assert_eq(deps[0], "C:\\proj\\a.h")
+      assert_eq(deps[1], "C:\\proj\\b.h")
+    }
+    None => assert_true(false, "expected Some for valid /sourceDependencies JSON")
+  }
+  // Valid empty Includes allowed when JSON is valid and Source is present
+  match cas_parse_msvc_source_deps("{\"Version\":\"1.2\",\"Data\":{\"Source\":\"a.c\",\"Includes\":[]}}") {
+    Some((src, deps)) => {
+      assert_eq(src, "a.c")
+      assert_eq(deps.length(), 0)
+    }
+    None => assert_true(false, "expected Some for valid empty Includes")
+  }
+  // Missing Includes -> None
+  match cas_parse_msvc_source_deps("{\"Version\":\"1.2\",\"Data\":{\"Source\":\"a.c\"}}") {
+    None => ()
+    Some(_) => assert_true(false, "expected None when Includes missing")
+  }
+  // Missing Source -> None
+  match cas_parse_msvc_source_deps("{\"Version\":\"1.2\",\"Data\":{\"Includes\":[\"a.h\"]}}") {
+    None => ()
+    Some(_) => assert_true(false, "expected None when Source missing")
+  }
+  // Trailing garbage -> None
+  match cas_parse_msvc_source_deps("{\"Version\":\"1.2\",\"Data\":{\"Source\":\"a.c\",\"Includes\":[]}} trailing") {
+    None => ()
+    Some(_) => assert_true(false, "expected None for trailing garbage")
+  }
+  // Invalid escape -> None
+  match cas_parse_msvc_source_deps("{\"Data\":{\"Source\":\"a.c\",\"Includes\":[\"\\x\"]}}") {
+    None => ()
+    Some(_) => assert_true(false, "expected None for invalid escape")
+  }
+  // Non-string element in Includes -> None
+  match cas_parse_msvc_source_deps("{\"Data\":{\"Source\":\"a.c\",\"Includes\":[123]}}") {
+    None => ()
+    Some(_) => assert_true(false, "expected None for non-string include")
+  }
+}
+
+///|
+test "cas_parse_msvc_show_includes_parses_trims_dedups_and_sorts" {
+  let out = "stub.c\r\nNote: including file: C:\\proj\\b.h\r\nNote: including file:   C:\\proj\\a.h  \r\nNote: including file: C:\\proj\\b.h\r\nwarning C4996: ignored\r\n"
+  let deps = cas_parse_msvc_show_includes(out)
+  assert_eq(deps.length(), 2)
+  assert_eq(deps[0], "C:\\proj\\a.h")
+  assert_eq(deps[1], "C:\\proj\\b.h")
+}
+
+///|
+test "cas_sha256_bytes_empty_ascii_and_non_utf8" {
+  assert_eq(
+    cas_sha256_bytes(Bytes::new(0)),
+    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  )
+  let abc = Bytes::new(3)
+  abc[0] = (97).to_byte()
+  abc[1] = (98).to_byte()
+  abc[2] = (99).to_byte()
+  assert_eq(
+    cas_sha256_bytes(abc),
+    "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+  )
+  let raw = Bytes::new(128)
+  let mut i = 0
+  while i < 128 {
+    raw[i] = (128 + i).to_byte()
+    i = i + 1
+  }
+  let h1 = cas_sha256_bytes(raw)
+  assert_eq(h1.length(), 64)
+  raw[64] = (0x00).to_byte()
+  let h2 = cas_sha256_bytes(raw)
+  assert_true(h1 != h2, "mutated byte changes sha256")
+}
+
+///|
+test "cas_sha256_hex hashes the exact string bytes (raw \\xHH bytes, U+E080..U+E0FF)" {
+  let samples = [
+    "",
+    "abc",
+    "export function w $f(l %x) {\n@start\n  ret 0\n}\n",
+    "caf\u{00E9} \u{4E2D}\u{6587} \u{1F600}",
+    "pua:\u{E000}\u{E07F}\u{E080}\u{E0AB}\u{E0FF}\u{E100}",
+    "raw:\x80\xA9\xFF\xEE\x82\xC2\xE0\x80\x80\xF0\x80\x80\x80",
+  ]
+  let mut i = 0
+  while i < samples.length() {
+    let s = samples[i]
+    assert_eq(cas_sha256_hex(s), cas_sha256_ints(str_to_utf8_ints(s)))
+    i = i + 1
+  }
+  if host_str_is_utf8() {
+    // A `U+E080..U+E0FF` scalar is its 3 UTF-8 bytes, never a raw `\xHH` byte.
+    assert_eq(str_to_utf8_ints("\u{E080}"), [0xEE, 0x82, 0x80])
+    assert_eq(str_to_utf8_ints("\u{E0A9}"), [0xEE, 0x82, 0xA9])
+    assert_eq(str_to_utf8_ints("\u{E0FF}"), [0xEE, 0x83, 0xBF])
+    assert_eq(cas_sha256_hex("\u{E080}"), cas_sha256_ints([0xEE, 0x82, 0x80]))
+    assert_true(cas_sha256_hex("\u{E080}") != cas_sha256_hex("\x80"), "U+E080 != \\x80")
+    // Raw and malformed bytes are kept verbatim (no U+FFFD, no overlong folding).
+    assert_eq(
+      str_to_utf8_ints("\u{E0A9}\xA9\u{E080}\x80\u{E0FF}\xFF"),
+      [0xEE, 0x82, 0xA9, 0xA9, 0xEE, 0x82, 0x80, 0x80, 0xEE, 0x83, 0xBF, 0xFF],
+    )
+    assert_eq(str_to_utf8_ints("\x00\x7F\xC2\xE0\x80\x80"), [0x00, 0x7F, 0xC2, 0xE0, 0x80, 0x80])
+    assert_eq(cas_sha256_hex("\xFF"), cas_sha256_ints([0xFF]))
+    assert_eq(cas_sha256_hex("\xF0\x80\x80\x80"), cas_sha256_ints([0xF0, 0x80, 0x80, 0x80]))
+  }
+}
+
+///|
+test "utf8_valid_scalar_len / str_is_valid_utf8 follow Unicode Table 3-7" {
+  assert_eq(utf8_valid_scalar_len("a", 0), 1)
+  assert_eq(utf8_valid_scalar_len("\u{E080}", 0), 3)
+  assert_eq(utf8_valid_scalar_len("\u{E0A9}", 0), 3)
+  assert_eq(utf8_valid_scalar_len("\u{10FFFF}", 0), 4)
+  assert_eq(utf8_valid_scalar_len("\u{07FF}", 0), 2)
+  let bad = [
+    "\x80", "\xA9", "\xFF", "\xC0\x80", "\xC1\xBF", "\xC2", "\xE0\x80\x80", "\xE0\x9F\xBF",
+    "\xED\xA0\x80", "\xEE\x82", "\xEE\x82\x41", "\xF0\x80\x80\x80", "\xF4\x90\x80\x80", "\xF5\x80\x80\x80",
+  ]
+  let mut i = 0
+  while i < bad.length() {
+    assert_eq(utf8_valid_scalar_len(bad[i], 0), 0)
+    assert_eq(str_is_valid_utf8(bad[i]), false)
+    i = i + 1
+  }
+  assert_eq(str_is_valid_utf8(""), true)
+  assert_eq(str_is_valid_utf8("a\u{E080}\u{E0A9}\u{E0FF}\u{4E2D}\u{1F600}"), true)
+  assert_eq(str_is_valid_utf8("\xEE\x82\xA9"), true)
+  assert_eq(str_is_valid_utf8("\u{E0A9}\xA9"), false)
+}
+
+///|
+test "cas_adoptable_external_obj_key classifies cross-toolchain cstub and rc artifacts" {
+  let h64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  let h64_upper = "0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef"
+  let h63 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde"
+  assert_eq(cas_adoptable_external_obj_key("obj", "cstub_" + h64 + ".o"), Some("cstub_" + h64))
+  assert_eq(cas_adoptable_external_obj_key("obj", "cstub_dep_" + h64 + ".deps"), Some("cstub_dep_" + h64))
+  assert_eq(cas_adoptable_external_obj_key("obj", "rc_" + h64 + ".res"), Some("rc_" + h64))
+
+  // Wrong bucket, suffix, casing, or hash length must be rejected.
+  assert_eq(cas_adoptable_external_obj_key("sig", "cstub_" + h64 + ".o"), None)
+  assert_eq(cas_adoptable_external_obj_key("bin", "cstub_" + h64 + ".o"), None)
+  assert_eq(cas_adoptable_external_obj_key("obj", "cstub_" + h64_upper + ".o"), None)
+  assert_eq(cas_adoptable_external_obj_key("obj", "cstub_" + h63 + ".o"), None)
+  assert_eq(cas_adoptable_external_obj_key("obj", "cstub_" + h64 + ".d"), None)
+  assert_eq(cas_adoptable_external_obj_key("obj", "cstub_" + h64 + ".deps"), None)
+  assert_eq(cas_adoptable_external_obj_key("obj", "cstub_dep_" + h64 + ".o"), None)
+  assert_eq(cas_adoptable_external_obj_key("obj", "rc_" + h64 + ".o"), None)
+  assert_eq(cas_adoptable_external_obj_key("obj", h64 + ".o"), None)
+  assert_eq(cas_adoptable_external_obj_key("obj", "auto_stale_orphan.o"), None)
+}
+
+///|
+test "cas_tag_key: only a verified semantic fingerprint tags a key" {
+  let h = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  let front = "p" + h
+  assert_true(cas_fp_is_semantic(front), "front")
+  assert_true(cas_fp_is_semantic(front + "|amd64_sysv||obj"), "front + chunk policy")
+  assert_true(cas_tag_key(front, "x") == "px", "tagged")
+  assert_true(!cas_fp_is_semantic("pionc-v0.42"), "ABI fallback starts with p")
+  assert_true(!cas_fp_is_semantic(h), "image-bound")
+  assert_true(!cas_fp_is_semantic("p" + "0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef"), "upper hex")
+  assert_true(!cas_fp_is_semantic(front + "x"), "longer hex run")
+  assert_true(!cas_fp_is_semantic(""), "empty")
+  // An empty compiler fingerprint falls back to the ABI revision for hashing only.
+  let k0 = cas_compute_key("pkg", [], [], [], "amd64_sysv", false, "")
+  assert_true(k0.length() == 64, "untagged fallback key " + k0)
+  let u0 = cas_compute_unit_key("pkg", 0, "a.pion", h, h, "amd64_sysv", false, "")
+  assert_true(u0.length() == 64, "untagged fallback unit key " + u0)
+  let k1 = cas_compute_key("pkg", [], [], [], "amd64_sysv", false, front)
+  assert_true(k1.length() == 65 && k1.code_unit_at(0) == 112, "tagged key " + k1)
+}
+
+///|
+test "cas_adoptable_key maps every bucket's artifact names back to their index key" {
+  let h = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  assert_eq(cas_adoptable_key("obj", h + ".o"), Some(h))
+  assert_eq(cas_adoptable_key("obj", h + ".objs"), Some(h))
+  assert_eq(cas_adoptable_key("obj", h + ".osha"), Some(h))
+  assert_eq(cas_adoptable_key("obj", h + ".cmeta"), Some(h))
+  assert_eq(cas_adoptable_key("obj", "cstub_" + h + ".o"), Some("cstub_" + h))
+  assert_eq(cas_adoptable_key("sig", h + ".pionsig"), Some(h))
+  assert_eq(cas_adoptable_key("sig", h + ".pionstub"), Some(h))
+  assert_eq(cas_adoptable_key("ssa", h + ".syms"), Some(h))
+  assert_eq(cas_adoptable_key("ssa", h + ".reach"), Some(h))
+  assert_eq(cas_adoptable_key("ssa", "p" + h + ".12.pack"), Some("pack:p" + h + ".12"))
+  assert_eq(cas_adoptable_key("rt", h + ".a"), Some(h))
+  assert_eq(cas_adoptable_key("usig", h + ".rec"), Some("usig:" + h))
+  assert_eq(cas_adoptable_key("usig", "ab_" + h + ".sig"), Some("usig:ab_" + h))
+  assert_eq(cas_adoptable_key("usig", "ab_" + h + ".fsigh"), Some("usig:ab_" + h))
+  assert_eq(cas_adoptable_key("usig", "ab_" + h + ".peff"), Some("usig:ab_" + h))
+  assert_eq(cas_adoptable_key("usig", h + ".fsum"), Some("fsum:" + h))
+  assert_eq(cas_adoptable_key("testmeta", h + ".tsv"), Some("testmeta:" + h + ".tsv"))
+  assert_eq(cas_adoptable_key("testbin", h + ".o"), Some("testbin:" + h + ".o"))
+  assert_eq(cas_adoptable_key("testbin", h + ".reach"), Some("testbin:" + h + ".reach"))
+  assert_eq(cas_adoptable_key("testbin", h), Some("testbin:" + h))
+  assert_eq(cas_adoptable_key("bin", "app_0123456789abcdef"), Some("nativebin:app_0123456789abcdef"))
+  assert_eq(cas_adoptable_key("bin", "app_0123456789abcdef.syms"), Some("nativebin:app_0123456789abcdef"))
+  assert_eq(cas_adoptable_key("bin", "wasm_" + h + ".wasm"), Some("wasmbin:" + h))
+  assert_eq(cas_adoptable_key("benchbin", "b_0123456789abcdef.root.syms"), Some("benchbin:b_0123456789abcdef"))
+  assert_eq(cas_adoptable_key("lean", h + ".lcache"), Some("lean:" + h))
+  // Portable-tagged keys (`cas_tag_key`: `p<64 hex>`) map back the same way.
+  let ph = "p" + h
+  assert_eq(cas_adoptable_key("obj", ph + ".o"), Some(ph))
+  assert_eq(cas_adoptable_key("obj", ph + ".osha"), Some(ph))
+  assert_eq(cas_adoptable_key("ssa", ph + ".syms"), Some(ph))
+  assert_eq(cas_adoptable_key("ssa", ph + ".reach"), Some(ph))
+  assert_eq(cas_adoptable_key("testbin", ph + ".o"), Some("testbin:" + ph + ".o"))
+  assert_eq(cas_adoptable_key("testbin", ph + ".reach"), Some("testbin:" + ph + ".reach"))
+  assert_eq(cas_adoptable_key("testbin", ph), Some("testbin:" + ph))
+  assert_eq(cas_adoptable_key("bin", "wasm_" + ph + ".wasm"), Some("wasmbin:" + ph))
+  assert_eq(cas_adoptable_key("bin", "app_" + ph), Some("nativebin:app_" + ph))
+  // Not owned by any key: never adopted.
+  assert_eq(cas_adoptable_key("testmeta", h + ".txt"), None)
+  assert_eq(cas_adoptable_key("lean", h + ".txt"), None)
+  assert_eq(cas_adoptable_key("obj", ".o"), None)
+  assert_eq(cas_adoptable_key("obj", h + ".unknown"), None)
+  assert_eq(cas_adoptable_key("nope", h + ".o"), None)
+  assert_eq(cas_adoptable_key("obj", "bad name.o"), None)
+}
+
+///|
+fn cas_test_owns(k : String, b : String, n : String) -> Bool {
+  for f in cas_key_files(k) {
+    let (fb, fname) = f
+    if fb == b && fname == n {
+      return true
+    }
+  }
+  false
+}
+
+///|
+test "cas_adoptable_key names a key cas_key_files gives the file to, for every key shape" {
+  let h = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  let keys = [
+    h, "p" + h, "cstub_" + h, "nativebin:app_" + h, "nativebin:app_0123456789abcdef.exe",
+    "provbin:prov_" + h + ".wasm",
+    "wasmbin:" + h, "nativebin:wasm_" + h + ".wasm", "nativebin:wasm_0123456789abcdef.wasm", "testbin:" + h, "testbin:" + h + ".o", "testbin:" + h + ".reach", "testbin:uc_" + h, "testmeta:" + h + ".tsv", "testres:" + h, "reachfp:" + h,
+    "usig:ab_" + h, "fsum:" + h, "pack:p" + h + ".3", "benchbin:b_0123456789abcdef", "lean:" + h,
+  ]
+  // Files whose adoption key is another key that owns the same file (the
+  // index may hold either): a bare key's `bin/` files are `nativebin:` /
+  // `wasmbin:` names too.
+  let shared = [
+    "bin/" + h, "bin/wasm_" + h + ".wasm", "bin/wasm_" + h + ".wasm.syms", "bin/wasm_" + h + ".wasm.rawsha",
+    "bin/p" + h, "bin/wasm_p" + h + ".wasm", "bin/wasm_p" + h + ".wasm.syms", "bin/wasm_p" + h + ".wasm.rawsha",
+    "bin/cstub_" + h, "bin/wasm_cstub_" + h + ".wasm", "bin/wasm_cstub_" + h + ".wasm.syms", "bin/wasm_cstub_" + h + ".wasm.rawsha",
+  ]
+  for k in keys {
+    // `cas_key_buckets` names exactly the buckets of `cas_key_files`.
+    let bs : Array[String] = []
+    for f in cas_key_files(k) {
+      let (b, _) = f
+      if !bs.contains(b) {
+        bs.push(b)
+      }
+    }
+    let kb = cas_key_buckets(k)
+    assert_true(kb.length() == bs.length(), k + ": bucket count")
+    for b in bs {
+      assert_true(kb.contains(b), k + ": bucket " + b + " missing")
+    }
+    for f in cas_key_files(k) {
+      let (b, n) = f
+      // Ownership is exact both ways: `k` is among the file's owner keys, and
+      // every owner key owns the file.
+      let owners = cas_file_owner_keys(b, n)
+      assert_true(owners.contains(k), b + "/" + n + " of " + k + " not among its owners")
+      for o in owners {
+        assert_true(cas_test_owns(o, b, n), b + "/" + n + " listed owner " + o + " does not own it")
+      }
+      match cas_adoptable_key(b, n) {
+        Some(a) => {
+          assert_true(cas_test_owns(a, b, n), b + "/" + n + " adopted as " + a + ", which does not own it")
+          if a != k {
+            assert_true(shared.contains(b + "/" + n), b + "/" + n + " of " + k + " adopted as " + a)
+          }
+        }
+        None => assert_true(false, b + "/" + n + " of " + k + " is not adoptable")
+      }
+    }
+  }
+  // Only `wasm_<CAS key>.wasm` is a workspace Wasm32 binary.
+  assert_eq(cas_adoptable_key("bin", "wasm_tools_" + h + ".wasm"), Some("nativebin:wasm_tools_" + h + ".wasm"))
+  assert_eq(cas_adoptable_key("bin", "wasm_p" + h + ".wasm"), Some("wasmbin:p" + h))
+  // A one-run private test link is swept, never adopted.
+  assert_eq(cas_adoptable_key("testbin", "uctmp_" + h), None)
+  assert_eq(cas_adoptable_key("testbin", "uc_" + h), Some("testbin:uc_" + h))
+}
+
+///|
+test "cas_artifact_may_be_empty: text formats that may be empty, never objects or binaries" {
+  let h = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  assert_true(cas_artifact_may_be_empty("sig", h + ".pionsig"), "pionsig")
+  assert_true(cas_artifact_may_be_empty("sig", "p" + h + ".pionstub"), "pionstub")
+  assert_true(cas_artifact_may_be_empty("usig", "ab_" + h + ".sig"), "usig sig")
+  assert_true(cas_artifact_may_be_empty("usig", "ab_" + h + ".stub"), "usig stub")
+  assert_true(cas_artifact_may_be_empty("ssa", h + ".syms"), "syms")
+  assert_true(!cas_artifact_may_be_empty("obj", h + ".o"), "o")
+  assert_true(!cas_artifact_may_be_empty("ssa", h + ".ssa"), "ssa")
+  assert_true(!cas_artifact_may_be_empty("testbin", h), "testbin")
+  assert_true(!cas_artifact_may_be_empty("testmeta", h + ".tsv"), "testmeta")
+  assert_true(!cas_artifact_may_be_empty("usig", h + ".rec"), "rec")
+  assert_true(!cas_artifact_may_be_empty("usig", "ab_" + h + ".sigh"), "sigh")
+  assert_true(!cas_artifact_may_be_empty("usig", "ab_" + h + ".peff"), "peff")
+}
+
+///|
+test "cas_is_transient_name: exact temporary shapes only; doctor's probe directory never" {
+  let tag = "1796000000000_0123456789ab"
+  for n in [
+    "x.o.tmp." + tag, "index.tsv.tmp." + tag, "a.o.tmp." + tag + "_3", "m.tmp." + tag + ".7",
+    "o.objs.tmp." + tag + ".filelist", "o.objs.tmp." + tag + ".rsp", "wasm_a.wasm.tmp." + tag + ".syms",
+    "b.o.tmp." + tag + ".s", ".pion_ld.123.4", ".pion_ws.1.2", ".reaping.5", ".reaping.1.2.3",
+    ".pion_uc." + tag, "k.o.s." + tag + "_1", "k.ssa." + tag, "w.wasm.raw." + tag,
+  ] {
+    assert_true(cas_is_transient_name(n), n)
+  }
+  for n in [
+    "report.tmp.old_0123456789abcdef", "a.s.b_0123456789abcdef", "x.ssa.y_0123456789abcdef",
+    "p.tmp.1700000000000_0123456789ab_0123456789abcdef", "abc.o.tmp.99999", ".pion_ld.x.1", ".pion_ld.1",
+    "user_note.txt", "index.tsv", "index.tsv.lock",
+  ] {
+    assert_true(!cas_is_transient_name(n), n)
+  }
+  // The very name `pionc doctor` probes in, for any pid and sequence number.
+  for pid in ["1", "4242", "99999999"] {
+    for seq in ["0", "7", "123456"] {
+      let d = cas_doctor_probe_dir_name(pid, seq)
+      assert_true(!cas_is_transient_name(d), d)
+    }
+  }
+}
+
+///|
+/// The slicing recogniser `cas_is_transient_name` replaced (kept verbatim as
+/// the oracle of the zero-allocation one below).
+fn ref_transient_digits(s : String) -> Bool {
+  if s.length() == 0 {
+    return false
+  }
+  let mut i = 0
+  while i < s.length() {
+    let c = s.code_unit_at(i)
+    if c < 48 || c > 57 {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+///|
+fn ref_transient_starts(s : String, pref : String) -> Bool {
+  s.length() >= pref.length() && slice_str(s, 0, pref.length()) == pref
+}
+
+///|
+fn ref_transient_dotted(name : String, prefix : String, groups : Int) -> Bool {
+  if !ref_transient_starts(name, prefix) {
+    return false
+  }
+  let rest = slice_str(name, prefix.length(), name.length())
+  let mut n = 0
+  let mut start = 0
+  let mut i = 0
+  while i <= rest.length() {
+    if i == rest.length() || rest.code_unit_at(i) == 46 {
+      if !ref_transient_digits(slice_str(rest, start, i)) {
+        return false
+      }
+      n = n + 1
+      start = i + 1
+    }
+    i = i + 1
+  }
+  groups == 0 || n == groups
+}
+
+///|
+fn ref_transient_tail(t : String) -> Bool {
+  let mut us = -1
+  let mut i = 0
+  while i < t.length() && us < 0 {
+    if t.code_unit_at(i) == 95 {
+      us = i
+    }
+    i = i + 1
+  }
+  if us < 1 || us > 16 || !ref_transient_digits(slice_str(t, 0, us)) {
+    return false
+  }
+  let h = us + 1
+  if t.length() < h + 12 {
+    return false
+  }
+  let mut j = h
+  while j < h + 12 {
+    let c = t.code_unit_at(j)
+    if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102)) {
+      return false
+    }
+    j = j + 1
+  }
+  let rest = slice_str(t, h + 12, t.length())
+  if rest.length() == 0 || rest == ".filelist" || rest == ".rsp" || rest == ".syms" || rest == ".s" {
+    return true
+  }
+  let c0 = rest.code_unit_at(0)
+  (c0 == 95 || c0 == 46) && rest.length() >= 2 && rest.length() <= 7 && ref_transient_digits(slice_str(rest, 1, rest.length()))
+}
+
+///|
+fn ref_transient_with(name : String, mid : String) -> Bool {
+  let m = mid.length()
+  let mut at = name.length() - m
+  while at > 0 {
+    if slice_str(name, at, at + m) == mid {
+      return ref_transient_tail(slice_str(name, at + m, name.length()))
+    }
+    at = at - 1
+  }
+  false
+}
+
+///|
+fn ref_transient_name(name : String) -> Bool {
+  ref_transient_dotted(name, ".pion_ld.", 2) ||
+  ref_transient_dotted(name, ".pion_ws.", 2) ||
+  ref_transient_dotted(name, ".reaping.", 0) ||
+  (ref_transient_starts(name, ".pion_uc.") && ref_transient_tail(slice_str(name, 9, name.length()))) ||
+  ref_transient_with(name, ".tmp.") ||
+  ref_transient_with(name, ".s.") ||
+  ref_transient_with(name, ".ssa.") ||
+  ref_transient_with(name, ".raw.")
+}
+
+///|
+test "cas_is_transient_name: zero-allocation scan agrees with the slicing oracle" {
+  let heads = ["", "x", "a.b", ".pion_uc.", ".pion_ld.", ".pion_ws.", ".reaping.", "1.2", "k.o"]
+  let mids = [".tmp.", ".s.", ".ssa.", ".raw.", ".", "_", "", ".tmp", "tmp."]
+  let tags = [
+    "1796000000000_0123456789ab", "1_abcdef012345", "12345678901234567_0123456789ab",
+    "1234567890123456_0123456789ab", "_0123456789ab", "1_0123456789aB", "1_0123456789a",
+    "17x_0123456789ab", "", "12", "3.4", "1_0123456789ab_", "12_0123456789abc",
+  ]
+  let tails = [
+    "", "_3", ".7", "_1234567", ".123456", ".1234567", ".filelist", ".rsp", ".syms", ".s", ".x",
+    "_", ".", ".s.", ".filelistx", "1.2", ".3.4", ".tmp.1_0123456789ab", ".ssa.",
+  ]
+  let mut n = 0
+  let mut hits = 0
+  for h in heads {
+    for m in mids {
+      for t in tags {
+        for s in tails {
+          let name = h + m + t + s
+          let want = ref_transient_name(name)
+          assert_true(cas_is_transient_name(name) == want, name)
+          if want {
+            hits = hits + 1
+          }
+          n = n + 1
+        }
+      }
+    }
+  }
+  assert_eq(n, 9 * 9 * 13 * 19)
+  assert_true(hits > 100, "oracle accepts a real share of the corpus: " + hits.to_string())
+}
+
+///|
+/// A minimal 64-bit Mach-O object: header, one `LC_SEGMENT_64`-sized filler
+/// command, `LC_BUILD_VERSION` (platform 1, `minos`, `sdk`, 0 tools), then
+/// "code" bytes.
+fn link_id_test_macho(minos : Int, sdk : Int, code : Int) -> String {
+  let sb = StringBuilder()
+  let u32 = fn(v : Int) {
+    sb.write_byte((v & 0xff).to_byte())
+    sb.write_byte(((v >> 8) & 0xff).to_byte())
+    sb.write_byte(((v >> 16) & 0xff).to_byte())
+    sb.write_byte(((v >> 24) & 0xff).to_byte())
+  }
+  u32(0xfeedfacf)
+  u32(0x0100000c) // CPU_TYPE_ARM64
+  u32(0)
+  u32(1) // MH_OBJECT
+  u32(2) // ncmds
+  u32(16 + 24)
+  u32(0)
+  u32(0)
+  u32(0x19) // a 16-byte command standing in for LC_SEGMENT_64
+  u32(16)
+  u32(0)
+  u32(0)
+  u32(0x32) // LC_BUILD_VERSION
+  u32(24)
+  u32(1)
+  u32(minos)
+  u32(sdk)
+  u32(0)
+  u32(code)
+  u32(0xd65f03c0) // ret
+  sb.to_string()
+}
+
+///|
+test "cas_link_id_obj_digest_ignores_only_the_macho_deployment_target" {
+  let v15_8 = (15 << 16) | (8 << 8)
+  let v27 = 27 << 16
+  let a = link_id_test_macho(v15_8, v15_8, 0x52800000)
+  let b = link_id_test_macho(v27, v27, 0x52800000)
+  let c = link_id_test_macho(v27, v27, 0x52800020)
+  assert_eq(cas_macho_build_version_off(a), 32 + 16 + 12)
+  assert_true(a != b, "the objects differ in minos/sdk")
+  assert_eq(cas_link_id_obj_digest(a, cas_sha256_hex), cas_link_id_obj_digest(b, cas_sha256_hex))
+  assert_true(
+    cas_link_id_obj_digest(b, cas_sha256_hex) != cas_link_id_obj_digest(c, cas_sha256_hex),
+    "a code byte still changes the digest",
+  )
+  // Not Mach-O (ELF, COFF, truncated): the plain SHA-256 of the bytes.
+  let elf = "\u{7f}ELF" + "rest"
+  assert_eq(cas_macho_build_version_off(elf), -1)
+  assert_eq(cas_link_id_obj_digest(elf, cas_sha256_hex), cas_sha256_hex(elf))
+  assert_eq(cas_macho_build_version_off(slice_str(a, 0, 50)), -1)
+}
+
+///|
+test "cas_cstub_base_key_flag_boundaries" {
+  let joined = ["-DA=1\n-DB=1"]
+  let split = ["-DA=1", "-DB=1"]
+  assert_true(cas_pack_str_list(joined) != cas_pack_str_list(split), "newline flag vs two flags")
+  assert_true(cas_pack_str_list(["ab", "c"]) != cas_pack_str_list(["a", "bc"]), "boundary shift")
+  assert_true(cas_pack_str_list([]) != cas_pack_str_list([""]), "empty vs one empty flag")
+  assert_true(cas_pack_str_list(split) == "2:5:-DA=15:-DB=1", "pack format")
+  let k1 = cas_cstub_base_key("amd64_sysv", "dep", "cc", "v", "e", joined, "/rt", "/s.c", "h")
+  let k2 = cas_cstub_base_key("amd64_sysv", "dep", "cc", "v", "e", split, "/rt", "/s.c", "h")
+  let k3 = cas_cstub_base_key("amd64_sysv", "dep", "cc", "v", "e", ["-DA=1", "-DB=1"], "/rt", "/s.c", "h")
+  assert_true(k1 != k2, "base keys differ across the flag boundary")
+  assert_true(k2 == k3, "same flags, same key")
+  assert_true(k1.length() == 64, "sha256 hex key")
+}
+
+///|
+test "cas testres: safe keys, traversal rejection, adoption, buckets and eviction priority" {
+  let h = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  assert_true(cas_is_safe_key("testres:" + h), "testres key")
+  assert_true(!cas_is_safe_key("testres:"), "empty testres body")
+  assert_true(!cas_is_safe_key("testres:."), "dot testres body")
+  assert_true(!cas_is_safe_key("testres:../" + h), "testres traversal")
+  assert_true(!cas_is_safe_key("testres:a/b"), "testres separator")
+  assert_true(!cas_is_safe_key("testres:a\\b"), "testres backslash")
+  assert_true(!cas_is_safe_key("testres:a b"), "testres whitespace")
+  let files = cas_key_files("testres:" + h)
+  assert_eq(files.length(), 1)
+  assert_eq(files[0].0, "testres")
+  assert_eq(files[0].1, h)
+  assert_eq(cas_key_buckets("testres:" + h), ["testres"])
+  assert_eq(cas_key_files("testres:../x").length(), 0)
+  // Adoption: exactly a 64 lowercase-hex name; anything else is never adopted.
+  assert_eq(cas_adoptable_key("testres", h), Some("testres:" + h))
+  assert_eq(cas_adoptable_key("testres", h + ".tmp.1"), None)
+  assert_eq(cas_adoptable_key("testres", "0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef"), None)
+  assert_eq(cas_adoptable_key("testres", "abc"), None)
+  assert_eq(cas_adoptable_key("testres", "../" + h), None)
+  assert_eq(cas_file_owner_keys("testres", h), ["testres:" + h])
+  // A recorded pass is never empty and never a final-linked executable.
+  assert_true(!cas_artifact_may_be_empty("testres", h), "testres is never empty")
+  assert_true(!cas_is_bin_entry_key("testres:" + h), "testres is not bin")
+  let idx = cas_parse_index("testres:" + h + "\t8\t50\ntestres:../x\t8\t50\n")
+  assert_eq(idx.length(), 1)
+  assert_eq(idx[0].key, "testres:" + h)
+  // Same-timestamp tie: final-linked binaries go before reusable testres rows.
+  let tied = cas_parse_index(
+    "testres:" + h + "\t200\t50\ntestbin:tb1\t250\t50\nwasmbin:wb1\t250\t50\naaa_obj\t250\t50\n",
+  )
+  let res_tied = cas_evict_post_run(tied, 50L, 600L, [], [])
+  assert_eq(res_tied.evicted.length(), 2)
+  assert_eq(res_tied.evicted[0], "testbin:tb1")
+  assert_eq(res_tied.evicted[1], "wasmbin:wb1")
+  assert_true(res_tied.kept.length() == 2 && res_tied.kept[1].key == "testres:" + h, "testres kept")
+  // An older testres row is still evicted by plain LRU, and a pinned one never.
+  let lru = cas_parse_index("testres:" + h + "\t400\t1\naaa_new\t400\t9\n")
+  let res_lru = cas_evict_post_run(lru, 9L, 500L, [], [])
+  assert_eq(res_lru.evicted, ["testres:" + h])
+  let res_pin = cas_evict_post_run(lru, 9L, 500L, [], ["testres:" + h])
+  assert_eq(res_pin.evicted, ["aaa_new"])
+}
+
+///|
+test "cas reachfp: safe keys, traversal rejection, adoption, buckets and eviction priority" {
+  let h = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  assert_true(cas_is_safe_key("reachfp:" + h), "reachfp key")
+  assert_true(!cas_is_safe_key("reachfp:"), "empty reachfp body")
+  assert_true(!cas_is_safe_key("reachfp:."), "dot reachfp body")
+  assert_true(!cas_is_safe_key("reachfp:../" + h), "reachfp traversal")
+  assert_true(!cas_is_safe_key("reachfp:a/b"), "reachfp separator")
+  assert_true(!cas_is_safe_key("reachfp:a\\b"), "reachfp backslash")
+  assert_true(!cas_is_safe_key("reachfp:a b"), "reachfp whitespace")
+  let files = cas_key_files("reachfp:" + h)
+  assert_eq(files.length(), 1)
+  assert_eq(files[0].0, "reachfp")
+  assert_eq(files[0].1, h)
+  assert_eq(cas_key_buckets("reachfp:" + h), ["reachfp"])
+  assert_eq(cas_key_files("reachfp:../x").length(), 0)
+  // Adoption: exactly a 64 lowercase-hex name; anything else is never adopted.
+  assert_eq(cas_adoptable_key("reachfp", h), Some("reachfp:" + h))
+  assert_eq(cas_adoptable_key("reachfp", h + ".tmp.1"), None)
+  assert_eq(cas_adoptable_key("reachfp", "0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef"), None)
+  assert_eq(cas_adoptable_key("reachfp", "abc"), None)
+  assert_eq(cas_adoptable_key("reachfp", "../" + h), None)
+  assert_eq(cas_file_owner_keys("reachfp", h), ["reachfp:" + h])
+  assert_true(!cas_artifact_may_be_empty("reachfp", h), "reachfp is never empty")
+  assert_true(!cas_is_bin_entry_key("reachfp:" + h), "reachfp is not bin")
+  let idx = cas_parse_index("reachfp:" + h + "\t8\t50\nreachfp:../x\t8\t50\n")
+  assert_eq(idx.length(), 1)
+  assert_eq(idx[0].key, "reachfp:" + h)
+  // Same-timestamp tie: final-linked binaries go before reusable reachfp rows.
+  let tied = cas_parse_index(
+    "reachfp:" + h + "\t200\t50\ntestbin:tb1\t250\t50\nwasmbin:wb1\t250\t50\naaa_obj\t250\t50\n",
+  )
+  let res_tied = cas_evict_post_run(tied, 50L, 600L, [], [])
+  assert_eq(res_tied.evicted.length(), 2)
+  assert_eq(res_tied.evicted[0], "testbin:tb1")
+  assert_eq(res_tied.evicted[1], "wasmbin:wb1")
+  assert_true(res_tied.kept.length() == 2 && res_tied.kept[1].key == "reachfp:" + h, "reachfp kept")
+  // An older reachfp row is still evicted by plain LRU, and a pinned one never.
+  let lru = cas_parse_index("reachfp:" + h + "\t400\t1\naaa_new\t400\t9\n")
+  let res_lru = cas_evict_post_run(lru, 9L, 500L, [], [])
+  assert_eq(res_lru.evicted, ["reachfp:" + h])
+  let res_pin = cas_evict_post_run(lru, 9L, 500L, [], ["reachfp:" + h])
+  assert_eq(res_pin.evicted, ["aaa_new"])
+}
+
+///|
+test "cas ABI rev pionc-v0.51 isolates empty compiler_fp pkg and unit keys" {
+  assert_eq(pion_compiler_abi_rev(), "pionc-v0.51")
+  let pkg_empty = cas_compute_key("p", ["a.pion"], ["fn f() -> Int { 0 }"], [], "amd64_sysv", true, "")
+  let pkg_v51 = cas_compute_key("p", ["a.pion"], ["fn f() -> Int { 0 }"], [], "amd64_sysv", true, "pionc-v0.51")
+  let pkg_v50 = cas_compute_key("p", ["a.pion"], ["fn f() -> Int { 0 }"], [], "amd64_sysv", true, "pionc-v0.50")
+  assert_eq(pkg_empty, pkg_v51)
+  assert_true(pkg_empty != pkg_v50, "empty compiler_fp pkg key must differ from pionc-v0.50")
+  let unit_empty = cas_compute_unit_key("p", 0, "a.pion", "deadbeef", "cafebabe", "amd64_sysv", true, "")
+  let unit_v51 = cas_compute_unit_key("p", 0, "a.pion", "deadbeef", "cafebabe", "amd64_sysv", true, "pionc-v0.51")
+  let unit_v50 = cas_compute_unit_key("p", 0, "a.pion", "deadbeef", "cafebabe", "amd64_sysv", true, "pionc-v0.50")
+  assert_eq(unit_empty, unit_v51)
+  assert_true(unit_empty != unit_v50, "empty compiler_fp unit key must differ from pionc-v0.50")
+}
+
+///|
+test "cas_compute_key_with matches cas_compute_key and invokes custom hash_fn" {
+  let paths = ["src/a.pion", "src/b.pion"]
+  let sources = ["pub fn a() -> Int { 1 }", "pub fn b() -> Int { 2 }"]
+  let sigs = ["dep:abc"]
+  let via_default = cas_compute_key("p", paths, sources, sigs, "amd64_sysv", true, "pionc-v0.51")
+  let via_with = cas_compute_key_with("p", paths, sources, sigs, "amd64_sysv", true, "pionc-v0.51", cas_sha256_hex)
+  assert_eq(via_with, via_default)
+  let mut called = 0
+  let mut seen_len = 0
+  let custom = cas_compute_key_with(
+    "p",
+    paths,
+    sources,
+    sigs,
+    "amd64_sysv",
+    true,
+    "pionc-v0.51",
+    fn(s : String) -> String {
+      called = called + 1
+      seen_len = s.length()
+      "custom:" + cas_sha256_hex(s)
+    },
+  )
+  assert_eq(called, 1)
+  assert_true(seen_len > 0, "hash_fn receives non-empty payload")
+  assert_eq(custom, "custom:" + via_default)
+}

@@ -1,0 +1,664 @@
+///| std/http tests
+
+fn req_ok(raw : String) -> HttpRequest {
+  match parse_request(raw) {
+    Ok(r) => r
+    Err(e) => {
+      assert(false, "unexpected request parse error: " + e)
+      HttpRequest::{ method: "", path: "", query: "", headers: Map::new(), body: "" }
+    }
+  }
+}
+
+fn resp_ok(raw : String) -> HttpResponse {
+  match parse_response(raw) {
+    Ok(r) => r
+    Err(e) => {
+      assert(false, "unexpected response parse error: " + e)
+      HttpResponse::{ status: 0, status_text: "", content_type: "", body: "" }
+    }
+  }
+}
+
+fn req_err(raw : String) -> String {
+  match parse_request(raw) {
+    Ok(_) => ""
+    Err(e) => e
+  }
+}
+
+fn resp_err(raw : String) -> String {
+  match parse_response(raw) {
+    Ok(_) => ""
+    Err(e) => e
+  }
+}
+
+fn opt_is(o : Option[String], want : String) -> Bool {
+  match o {
+    Some(s) => s == want
+    None => false
+  }
+}
+
+test "parse request line, query and body" {
+  let r = req_ok(
+    "POST /api/items?id=42&name=a%20b HTTP/1.1\r\nHost: localhost:8080\r\nContent-Length: 11\r\n\r\n{\"x\":true}\n"
+  )
+  assert(r.method == "POST", "method")
+  assert(r.path == "/api/items", "path")
+  assert(r.query == "id=42&name=a%20b", "query")
+  assert(r.body == "{\"x\":true}\n", "body")
+  let q = query_params(r.query)
+  assert(opt_is(q.get("id"), "42"), "query id")
+  assert(opt_is(q.get("name"), "a b"), "query name decoded")
+  assert(q.length() == 2, "query param count")
+}
+
+test "query params splitting and decoding" {
+  let q = query_params("a=1&b=&c&d=x+y%2Fz&a=2&%zz=bad%2")
+  assert(opt_is(q.get("a"), "2"), "later duplicate wins")
+  assert(opt_is(q.get("b"), ""), "empty value")
+  assert(opt_is(q.get("c"), ""), "bare key")
+  assert(opt_is(q.get("d"), "x y/z"), "plus and percent")
+  assert(opt_is(q.get("%zz"), "bad%2"), "malformed escapes kept")
+  assert(query_params("").length() == 0, "empty query")
+  assert(url_decode("%41%62c") == "Abc", "url_decode")
+}
+
+test "headers are case-insensitive" {
+  let r = req_ok(
+    "GET / HTTP/1.0\nX-Trace-ID: abc\nCONTENT-TYPE:  text/plain \ncontent-length: 0\n\n"
+  )
+  assert(r.method == "GET" && r.path == "/" && r.query == "", "request line")
+  assert(opt_is(header(r, "x-trace-id"), "abc"), "lowercase lookup")
+  assert(opt_is(header(r, "Content-Type"), "text/plain"), "mixed-case lookup, trimmed")
+  assert(opt_is(r.headers.get("content-type"), "text/plain"), "stored lowercase")
+  assert(r.body == "", "empty body")
+  match header(r, "missing") {
+    Some(_) => {
+      assert(false, "missing header found")
+    }
+    None => ()
+  }
+  assert(ascii_lower("AbC-xY9") == "abc-xy9", "ascii_lower")
+}
+
+test "body without content-length runs to the end" {
+  let r = req_ok("PUT /k HTTP/1.1\r\n\r\nraw body")
+  assert(r.body == "raw body", "body")
+  let cut = req_ok("PUT /k HTTP/1.1\r\nContent-Length: 3\r\n\r\nabcdef")
+  assert(cut.body == "abc", "content-length cuts the body")
+}
+
+test "parse and format responses" {
+  let resp = resp_ok(
+    "HTTP/1.1 404 Not Found\r\ncontent-type: application/json\r\nContent-Length: 17\r\n\r\n{\"error\":\"nope\"}\n"
+  )
+  assert(resp.status == 404, "status")
+  assert(resp.status_text == "Not Found", "status text")
+  assert(resp.content_type == "application/json", "content type")
+  assert(resp.body == "{\"error\":\"nope\"}\n", "body")
+
+  let ok = ok_json("{\"a\":1}")
+  let text = format_response(ok)
+  assert(
+    text ==
+    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 7\r\nConnection: close\r\n\r\n{\"a\":1}",
+    "format_response: " + text
+  )
+  let back = resp_ok(text)
+  assert(back.status == 200 && back.status_text == "OK", "roundtrip status")
+  assert(back.content_type == "application/json" && back.body == "{\"a\":1}", "roundtrip body")
+
+  let e = err_json(400, "bad \"input\"")
+  assert(e.status == 400 && e.status_text == "Bad Request", "err_json status")
+  assert(e.body == "{\"error\":\"bad \\\"input\\\"\"}", "err_json body: " + e.body)
+  let e_empty = err_json(404, "")
+  assert(e_empty.body == "{\"error\":\"\"}", "err_json empty: " + e_empty.body)
+  let e_ctrl = err_json(500, "a\\b\nc\rd\te\u{0008}f\u{000c}g\u{0000}\u{001f}中文🚀")
+  assert(
+    e_ctrl.body == "{\"error\":\"a\\\\b\\nc\\rd\\te\\bf\\fg\\u0000\\u001f中文🚀\"}",
+    "err_json escapes: " + e_ctrl.body,
+  )
+  assert(status_text_for(500) == "Internal Server Error", "status_text_for")
+  assert(status_text_for(799) == "Unknown", "unknown status")
+
+  let req = format_request("POST", "127.0.0.1", 8080, "/x", "hi")
+  let pr = req_ok(req)
+  assert(pr.method == "POST" && pr.path == "/x" && pr.body == "hi", "format_request roundtrip")
+  assert(opt_is(header(pr, "host"), "127.0.0.1:8080"), "host header")
+}
+
+test "error handling" {
+  assert(req_err("") == "incomplete request head", "empty request")
+  assert(req_err("GET / HTTP/1.1\r\nHost: x\r\n") == "incomplete request head", "no blank line")
+  assert(req_err("GET /\r\n\r\n") == "malformed request line `GET /`", "short request line")
+  assert(req_err("GET / SPDY/3\r\n\r\n") == "unsupported protocol `SPDY/3`", "protocol")
+  assert(
+    req_err("GET / HTTP/1.1\r\nbroken\r\n\r\n") == "malformed header line 1: `broken`",
+    "malformed header"
+  )
+  assert(
+    req_err("POST / HTTP/1.1\r\nContent-Length: 10\r\n\r\nabc") ==
+    "incomplete body: expected 10 bytes, got 3",
+    "incomplete body"
+  )
+  assert(
+    req_err("POST / HTTP/1.1\r\nContent-Length: ten\r\n\r\n") == "invalid content-length `ten`",
+    "bad content-length"
+  )
+  assert(resp_err("") == "incomplete response head", "empty response")
+  assert(resp_err("FTP 200 OK\r\n\r\n") == "malformed status line `FTP 200 OK`", "status line")
+  assert(resp_err("HTTP/1.1 20x OK\r\n\r\n") == "invalid status code `20x`", "status code")
+  assert(resp_err("HTTP/1.1 2000 OK\r\n\r\n") == "invalid status code `2000`", "status width")
+}
+
+test "parse_query decodes percent escapes and plus" {
+  let q = parse_query("name=Ada+Lovelace&city=S%C3%A3o%20Paulo&empty=&flag&a%26b=c%3Dd&x=1&x=2")
+  assert(opt_is(q.get("name"), "Ada Lovelace"), "plus is a space")
+  assert(opt_is(q.get("city"), "São Paulo"), "UTF-8 percent escapes")
+  assert(opt_is(q.get("empty"), "") && opt_is(q.get("flag"), ""), "empty and bare keys")
+  assert(opt_is(q.get("a&b"), "c=d"), "escaped separators")
+  assert(opt_is(q.get("x"), "2"), "later duplicate wins")
+  assert(q.length() == 6, "pair count")
+  assert(parse_query("").length() == 0, "empty query")
+  assert(url_decode("100%25+sure%") == "100% sure%", "url_decode: " + url_decode("100%25+sure%"))
+  let r = req_ok("GET /search?q=pion+lang&page=2 HTTP/1.1\r\n\r\n")
+  assert(opt_is(parse_query(r.query).get("q"), "pion lang"), "query of a parsed request")
+}
+
+test "chunked transfer-encoding responses" {
+  let raw = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n" +
+  "5\r\nHello\r\n7;ext=1\r\n, world\r\n1A\r\n -- abcdefghijklmnopqrstu!\r\n0\r\nX-Trailer: t\r\n\r\n"
+  let resp = resp_ok(raw)
+  assert(resp.status == 200 && resp.content_type == "text/plain", "head")
+  assert(resp.body == "Hello, world -- abcdefghijklmnopqrstu!", "dechunked body: " + resp.body)
+  assert(response_len(raw) == raw.length(), "complete length")
+  assert(response_len(raw + "HTTP/1.1 204") == raw.length(), "trailing bytes are the next message")
+  assert(response_len(raw.slice(0, raw.length() - 2)) == -1, "trailer incomplete")
+  assert(response_len(raw.slice(0, 80)) == -1, "chunk incomplete")
+  let lf = resp_ok("HTTP/1.1 200 OK\ntransfer-encoding: CHUNKED\n\n3\nabc\n0\n\n")
+  assert(lf.body == "abc", "bare LF and upper-case coding")
+  assert(resp_err("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\nabc\r\n0\r\n\r\n") ==
+    "invalid chunk size `zz`", "bad chunk size")
+  assert(resp_err("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc") ==
+    "incomplete chunked body", "truncated chunk")
+  assert(resp_err("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabcX\r\n0\r\n\r\n") ==
+    "missing CRLF after chunk data", "chunk overrun")
+  assert(decode_chunked("zz") == Err("incomplete chunked body"), "unterminated invalid size")
+  assert(decode_chunked("3\r\nabc\r\nzz") == Err("incomplete chunked body"), "unterminated second size")
+  assert(decode_chunked("5\r\nhello\r\n\r\n") == Err("invalid chunk size ``"), "empty chunk size line")
+  assert(decode_chunked("\r\r\n") == Err("invalid chunk size `\r`"), "double-CR size line")
+  assert(decode_chunked("10000005\r\n") == Err("invalid chunk size `10000005`"), "8 sig hex digits msg")
+  assert(decode_chunked("1\r\nX\r\n800001\r\n") == Err("chunked body too large"), "oversized chunked body")
+  assert(decode_chunked("3\r\nabc\rX") == Err("missing CRLF after chunk data"), "bad CR terminator")
+  match decode_chunked("4\r\nWiki\r\n0\r\n\r\nREST") {
+    Ok(r) => { assert(r.0 == "Wiki" && r.1 == 14, "decode_chunked consumed " + r.1.to_string()) }
+    Err(e) => { assert(false, e) }
+  }
+  let req = req_ok("POST /up HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\n\r\n")
+  assert(req.body == "hi", "chunked request body")
+}
+
+test "keep-alive decisions and formatting" {
+  assert(should_keep_alive(req_ok("GET / HTTP/1.1\r\nHost: x\r\n\r\n")), "HTTP/1.1 default")
+  assert(!should_keep_alive(req_ok("GET / HTTP/1.1\r\nConnection: close\r\n\r\n")), "close")
+  assert(!should_keep_alive(req_ok("GET / HTTP/1.1\r\nconnection: Close\r\n\r\n")), "case-insensitive close")
+  assert(should_keep_alive(req_ok("GET / HTTP/1.1\r\nConnection: keep-alive\r\n\r\n")), "explicit keep-alive")
+  assert(!should_keep_alive(req_ok("GET / HTTP/1.0\r\n\r\n")), "HTTP/1.0 default closes")
+  assert(should_keep_alive(req_ok("GET / HTTP/1.0\r\nConnection: Keep-Alive\r\n\r\n")), "HTTP/1.0 keep-alive")
+  let text = format_response_ka(ok_json("{}"), true)
+  assert(
+    text == "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\n{}",
+    "format_response_ka: " + text
+  )
+  assert(format_response_ka(ok_json("{}"), false) == format_response(ok_json("{}")), "close variant")
+  let kreq = format_request_ka("PUT", "h", 1, "/k", "v", true)
+  assert(should_keep_alive(req_ok(kreq)) && req_ok(kreq).body == "v", "format_request_ka keep-alive")
+  assert(!should_keep_alive(req_ok(format_request_ka("GET", "h", 1, "/", "", false))), "format_request_ka close")
+}
+
+test "pipelined requests split without losing bytes" {
+  let r1 = "PUT /items/a HTTP/1.1\r\nContent-Length: 5\r\n\r\nhello"
+  let r2 = "GET /items/a?x=1 HTTP/1.1\r\nHost: h\r\n\r\n"
+  let r3 = "POST /c HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n"
+  let partial = "DELETE /items/a HTTP/1.1\r\nContent-Le"
+  let mut buf = r1 + r2 + "\r\n" + r3 + partial
+  let got : Array[HttpRequest] = []
+  while true {
+    let n = request_len(buf)
+    if n < 0 {
+      break
+    }
+    got.push(req_ok(buf.slice(skip_blank_lines(buf), n)))
+    buf = buf.slice(n, buf.length())
+  }
+  assert(got.length() == 3, "three complete requests: " + got.length().to_string())
+  assert(got[0].method == "PUT" && got[0].body == "hello", "first body")
+  assert(got[1].method == "GET" && got[1].query == "x=1" && got[1].body == "", "second, no body")
+  assert(got[2].method == "POST" && got[2].body == "abc", "third, chunked")
+  assert(buf == partial, "partial fourth request kept: " + buf)
+  assert(request_len(buf + "ngth: 0\r\n\r\n") == partial.length() + 11, "completed fourth")
+  assert(request_len("") == -1 && request_len("\r\n") == -1, "nothing yet")
+  assert(request_len("POST / HTTP/1.1\r\nContent-Length: 4\r\n\r\nab") == -1, "body incomplete")
+  let two = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nokHTTP/1.1 204 No Content\r\n\r\n"
+  let first = response_len(two)
+  assert(first == 40, "response length " + first.to_string())
+  assert(resp_ok(two.slice(0, first)).body == "ok", "first response body")
+  assert(response_len(two.slice(first, two.length())) == two.length() - first, "204 has no body")
+  assert(response_len("HTTP/1.1 200 OK\r\n\r\nstreaming") == -1, "unframed response runs to close")
+}
+
+test "HttpFramer streaming, pipelined stop, EOF modes, and bounds" {
+  // 1-byte-at-a-time chunked feed stops at exact end of trailer CRLF, preserving pipelined next request.
+  let head = "POST /up HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n"
+  let wire = "a;ext=1\r\n12\r\n\r\n7890\r\n4\r\nab\n\n\r\n0\r\nX-Tr: 1\r\n\r\n"
+  let next_req = "GET /next HTTP/1.1\r\n\r\n"
+  let full = head + wire + next_req
+  let f = http_framer_new(true)
+  let mut i = 0
+  let mut got_raw = ""
+  let mut got_tail = ""
+  let mut completed_at = -1
+  while i < full.length() {
+    match http_framer_feed(f, full.slice(i, i + 1)) {
+      HttpFrameStep::NeedMore => ()
+      HttpFrameStep::Complete(raw, tail) => {
+        got_raw = raw
+        got_tail = tail
+        completed_at = i
+        break
+      }
+      HttpFrameStep::Error(e) => assert(false, "unexpected framer error: " + e)
+    }
+    i = i + 1
+  }
+  assert(completed_at == head.length() + wire.length() - 1, "must complete on final trailer LF")
+  assert(got_raw == head + wire, "complete raw excludes pipelined bytes")
+  assert(got_tail == "", "1-byte feed stops before next request")
+  // Reuse after Complete fails closed.
+  match http_framer_feed(f, "GET / HTTP/1.1\r\n\r\n") {
+    HttpFrameStep::Error(_) => ()
+    _ => assert(false, "reuse after Complete must error")
+  }
+
+  // Single-chunk feed with leading blank lines + pipelined next request returns exact tail.
+  let f2 = http_framer_new(true)
+  match http_framer_feed(f2, "\r\n\r\n" + full) {
+    HttpFrameStep::Complete(raw, tail) => {
+      assert(raw == head + wire, "leading blank lines stripped")
+      assert(tail == next_req, "pipelined tail preserved")
+    }
+    _ => assert(false, "single-chunk complete expected")
+  }
+
+  // Upfront Content-Length > MAX_MESSAGE_BYTES rejection with 0 body bytes.
+  let f_big = http_framer_new(true)
+  let step_big = http_framer_feed(f_big, "POST /x HTTP/1.1\r\nContent-Length: 9000000\r\n\r\n")
+  assert(step_big == HttpFrameStep::Error("request too large"), "oversized CL rejected upfront")
+
+  // Malformed header & invalid Content-Length return Error immediately.
+  let f_bad_h = http_framer_new(true)
+  match http_framer_feed(f_bad_h, "GET / HTTP/1.1\r\nbroken\r\n\r\n") {
+    HttpFrameStep::Error(e) => assert(e.contains("malformed header"), "bad header err: " + e)
+    _ => assert(false, "malformed header must error")
+  }
+  let f_bad_cl = http_framer_new(true)
+  match http_framer_feed(f_bad_cl, "POST / HTTP/1.1\r\nContent-Length: nope\r\n\r\n") {
+    HttpFrameStep::Error(e) => assert(e.contains("invalid content-length"), "bad CL err: " + e)
+    _ => assert(false, "invalid CL must error")
+  }
+
+  // 204 No Content response completes immediately without waiting for EOF.
+  let r204 = "HTTP/1.1 204 No Content\r\n\r\n"
+  let f_204 = http_framer_new(false)
+  let step_204 = http_framer_feed(f_204, r204)
+  assert(step_204 == HttpFrameStep::Complete(r204, ""), "204 immediate")
+
+  // Unframed response completes on EOF; truncated request reports Truncated; blank-only reports Empty.
+  let f_unframed = http_framer_new(false)
+  let raw_eof = "HTTP/1.1 200 OK\r\n\r\nstream"
+  let step_unframed = http_framer_feed(f_unframed, raw_eof)
+  assert(step_unframed == HttpFrameStep::NeedMore, "unframed waits")
+  assert(http_framer_finish_eof(f_unframed) == HttpEof::Complete(raw_eof), "unframed EOF complete")
+
+  let f_blank = http_framer_new(true)
+  let step_blank = http_framer_feed(f_blank, "\r\n\r\n")
+  assert(step_blank == HttpFrameStep::NeedMore, "blank waits")
+  assert(http_framer_finish_eof(f_blank) == HttpEof::Empty, "blank-only EOF empty")
+
+  let f_trunc = http_framer_new(true)
+  let partial = "POST / HTTP/1.1\r\nContent-Length: 5\r\n\r\nhi"
+  let step_trunc = http_framer_feed(f_trunc, partial)
+  assert(step_trunc == HttpFrameStep::NeedMore, "partial waits")
+  assert(http_framer_finish_eof(f_trunc) == HttpEof::Truncated(partial), "partial EOF truncated")
+
+  // Rejects >7 significant hex digits, oversized chunked body, and leading/stray CR in chunk-size line;
+  // leading zeros are digits of the size, not counted against the limit (Google writes `00000001`).
+  let st_long = chunked_framing_new()
+  let fed_long = chunked_framing_feed(st_long, "10000005\r\n", 0)
+  assert(fed_long == -1, "8 significant hex digits rejected")
+  let st_zeros = chunked_framing_new()
+  let fed_zeros = chunked_framing_feed(st_zeros, "00000005\r\nhello\r\n000000000\r\n\r\n", 0)
+  assert(fed_zeros == 1, "leading zeros accepted")
+  assert(decode_chunked("00000005\r\nhello\r\n0000\r\n\r\n") == Ok(("hello", 25)), "decode_chunked: leading zeros")
+  match decode_chunked("10000005\r\nhello\r\n0\r\n\r\n") {
+    Ok(_) => assert(false, "decode_chunked: 8 significant digits accepted")
+    Err(_) => ()
+  }
+  let st_big = chunked_framing_new()
+  let fed_big = chunked_framing_feed(st_big, "800001\r\n", 0)
+  assert(fed_big == -1, "body > MAX_MESSAGE_BYTES rejected")
+
+  // Regression: leading CR on chunk-size line MUST be rejected by both decode_chunked and HttpFramer
+  // so pipelined requests after a malformed chunk can never be silently swallowed.
+  let smuggle = "POST /a HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n\r3\r\nabc\r\n0\r\n\r\n" +
+  next_req
+  assert(req_err(smuggle).contains("invalid chunk size"), "parse_request rejects leading CR chunk")
+  let f_smug = http_framer_new(true)
+  match http_framer_feed(f_smug, smuggle) {
+    HttpFrameStep::Error(e) => assert(e.contains("invalid chunk size"), "framer rejects leading CR: " + e)
+    _ => assert(false, "framer must reject leading CR chunk, never Complete")
+  }
+  let f_smug_1b = http_framer_new(true)
+  let mut smug_errored = false
+  let mut si = 0
+  while si < smuggle.length() {
+    match http_framer_feed(f_smug_1b, smuggle.slice(si, si + 1)) {
+      HttpFrameStep::NeedMore => ()
+      HttpFrameStep::Error(_) => {
+        smug_errored = true
+        break
+      }
+      HttpFrameStep::Complete(_, _) => assert(false, "1-byte framer must never Complete leading CR chunk")
+    }
+    si = si + 1
+  }
+  assert(smug_errored, "1-byte framer must error on leading CR chunk")
+
+  // Multi-chunk framer error classification matches decode_chunked across calls.
+  let f_mc_sz = http_framer_new(true)
+  assert(
+    http_framer_feed(f_mc_sz, "POST /a HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n") ==
+    HttpFrameStep::NeedMore,
+    "multi-chunk prefix waits",
+  )
+  assert(
+    http_framer_feed(f_mc_sz, "zz\r\n") == HttpFrameStep::Error("invalid chunk size `zz`"),
+    "multi-chunk bad size error",
+  )
+  let f_mc_inc = http_framer_new(true)
+  assert(
+    http_framer_feed(f_mc_inc, "POST /a HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nzz") ==
+    HttpFrameStep::Error("invalid chunked framing"),
+    "unterminated bad size in framer",
+  )
+  let f_mc_crlf = http_framer_new(true)
+  assert(
+    http_framer_feed(f_mc_crlf, "POST /a HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc") ==
+    HttpFrameStep::NeedMore,
+    "multi-chunk data waits",
+  )
+  assert(
+    http_framer_feed(f_mc_crlf, "\rX") == HttpFrameStep::Error("missing CRLF after chunk data"),
+    "multi-chunk bad terminator",
+  )
+  let f_mc_big = http_framer_new(true)
+  assert(
+    http_framer_feed(f_mc_big, "POST /a HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n800001\r\n") ==
+    HttpFrameStep::Error("chunked body too large"),
+    "framer oversized chunked body",
+  )
+
+  // Double-CR trailer line `\r\r\n` is NOT an empty trailer line (matches decode_chunked line_at).
+  let st_cr = chunked_framing_new()
+  let fed_cr1 = chunked_framing_feed(st_cr, "0\r\n\r\r\n", 0)
+  assert(fed_cr1 == 0, "double-CR trailer stays incomplete")
+  let fed_cr2 = chunked_framing_feed(st_cr, "\r\n", 0)
+  assert(fed_cr2 == 1, "following CRLF completes trailer")
+  assert(st_cr.consumed == 8, "consumed all 8 trailer bytes")
+}
+
+test "ChunkedFraming differential equivalence with decode_chunked" {
+  let tokens : Array[String] = [
+    "0", "1", "2", "3", "a", "0000001", "00000001", " ", "\t", ";ext=1", ";e\r",
+    "\r", "\n", "\r\n", "\r\r\n", "x", "abc", "X-T: 1\r\n", "z",
+  ]
+  let mut rng = 123456789
+  let mut iter = 0
+  while iter < 4000 {
+    rng = (rng * 1103515245 + 12345) & 2147483647
+    let k = 2 + (rng % 8)
+    let sb = StringBuilder()
+    let mut t = 0
+    while t < k {
+      rng = (rng * 1103515245 + 12345) & 2147483647
+      sb.write_string(tokens[rng % tokens.length()])
+      t = t + 1
+    }
+    let s = sb.to_string()
+    let st_whole = chunked_framing_new()
+    let r_whole = chunked_framing_feed(st_whole, s, 0)
+    // Verify 2-piece split produces identical verdict & consumed length.
+    rng = (rng * 1103515245 + 12345) & 2147483647
+    let cut = if s.length() > 0 { rng % s.length() } else { 0 }
+    let st_split = chunked_framing_new()
+    let r1 = chunked_framing_feed(st_split, s.slice(0, cut), 0)
+    let r_split = if r1 == 0 { chunked_framing_feed(st_split, s.slice(cut, s.length()), 0) } else { r1 }
+    assert(r_whole == r_split, "split verdict mismatch on iter " + iter.to_string())
+    if r_whole == 1 {
+      assert(st_whole.consumed == st_split.consumed, "split consumed mismatch")
+    }
+    // Verify exact agreement with decode_chunked.
+    match decode_chunked(s) {
+      Ok(pair) => {
+        assert(r_whole == 1, "decode_chunked Ok but framing returned " + r_whole.to_string())
+        assert(st_whole.consumed == pair.1, "consumed mismatch vs decode_chunked")
+      }
+      Err(e) => {
+        assert(r_whole != 1, "decode_chunked Err(" + e + ") but framing returned Complete")
+        if e != "incomplete chunked body" {
+          assert(r_whole == -1, "decode_chunked malformed(" + e + ") but framing returned " + r_whole.to_string())
+        }
+      }
+    }
+    iter = iter + 1
+  }
+}
+
+test "ChunkedDecoder streams data byte by byte and past MAX_MESSAGE_BYTES" {
+  let wire = "5\r\nhello\r\n1;ext=1\r\n-\r\n7\r\nchunked\r\n0\r\nX-Trailer: t\r\n\r\nNEXT"
+  // Whole input at once.
+  let d = chunked_decoder_new()
+  let out = StringBuilder()
+  let (st, used) = chunked_decoder_feed(d, wire, 0, out)
+  assert(st == 1 && out.to_string() == "hello-chunked", "whole: " + out.to_string())
+  assert(wire.slice(used, wire.length()) == "NEXT", "stops after the trailer")
+  // One byte at a time gives the same data and stop point.
+  let d2 = chunked_decoder_new()
+  let o2 = StringBuilder()
+  let mut j = 0
+  let mut stop = -1
+  while j < wire.length() && stop < 0 {
+    let (s, _) = chunked_decoder_feed(d2, wire.slice(j, j + 1), 0, o2)
+    if s == 1 {
+      stop = j + 1
+    }
+    assert(s >= 0, "byte-wise feed rejected")
+    j = j + 1
+  }
+  assert(o2.to_string() == "hello-chunked" && stop == wire.length() - 4, "byte-wise " + o2.to_string())
+  // Malformed sizes are sticky errors.
+  let bad = chunked_decoder_new()
+  let ob = StringBuilder()
+  let (sb1, _) = chunked_decoder_feed(bad, "zz\r\n", 0, ob)
+  let (sb2, _) = chunked_decoder_feed(bad, "0\r\n\r\n", 0, ob)
+  assert(sb1 == -1 && sb2 == -1, "malformed chunk size")
+  // A body larger than MAX_MESSAGE_BYTES is accepted (the caller bounds memory).
+  let big = chunked_decoder_new()
+  let ok_sb = StringBuilder()
+  let xs = StringBuilder()
+  xs.write_string("fffff\r\n")
+  let mut r = 0
+  while r < 1048575 {
+    xs.write_byte(b'x')
+    r = r + 1
+  }
+  xs.write_string("\r\n")
+  let piece = xs.to_string()
+  let mut k = 0
+  let mut total = 0
+  while k < 9 {
+    let (s, _) = chunked_decoder_feed(big, piece, 0, ok_sb)
+    assert(s == 0, "big chunk " + k.to_string())
+    total = total + ok_sb.length()
+    ok_sb.reset()
+    k = k + 1
+  }
+  let (sz, _) = chunked_decoder_feed(big, "0\r\n\r\n", 0, ok_sb)
+  assert(sz == 1 && total == 9 * 1048575 && total > MAX_MESSAGE_BYTES, "uncapped")
+}
+
+test "parse_response_head keeps order, case and repeats" {
+  match parse_response_head("HTTP/1.1 200 OK\r\nX-Multi: a\r\nx-multi:  b \r\nSet-Cookie: c=1\nEmpty:") {
+    Ok(h) => {
+      assert(h.version == "HTTP/1.1" && h.status == 200 && h.status_text == "OK", "status line")
+      assert(h.names.length() == 4 && h.names[1] == "x-multi" && h.values[1] == "b", "values trimmed, case kept")
+      assert(h.names[3] == "Empty" && h.values[3] == "", "empty value")
+    }
+    Err(e) => assert(false, e)
+  }
+  match parse_response_head("HTTP/1.0 404") {
+    Ok(h) => assert(h.status == 404 && h.status_text == "" && h.names.length() == 0, "no reason phrase")
+    Err(e) => assert(false, e)
+  }
+  let bad = [
+    "HTTP/2 200 OK", "HTTP/1.1 20 OK", "HTTP/1.1 2000 OK", "HTTP/1.1 099 X", "garbage",
+    "HTTP/1.1 200 OK\r\nX-A : v", "HTTP/1.1 200 OK\r\nNoColon", "HTTP/1.1 200 OK\r\nX-A: a\r\n b",
+    "HTTP/1.1 200 OK\r\nX(A): v", "HTTP/1.1 200 OK\r\nX-A: a\rb", "HTTP/1.1 200 OK\r\nX-A: a\u{0}",
+  ]
+  let mut i = 0
+  while i < bad.length() {
+    assert(parse_response_head(bad[i]) is Err(_), "accepted " + bad[i])
+    i = i + 1
+  }
+  // control bytes other than HTAB: refused, and the message repeats none
+  let esc = "\u{1b}]0;owned\u{7}"
+  let long = StringBuilder()
+  let mut r = 0
+  while r < 300 {
+    long.write_string("x")
+    r = r + 1
+  }
+  let ctl = [
+    "HTTP/1.1 200 OK\r\nContent-Encoding: gzip" + esc,
+    "HTTP/1.1 200 OK\r\nLocation: /x\u{7f}",
+    "HTTP/1.1 200 OK" + esc,
+    "HTTP/1.1 2" + esc + " OK",
+    esc + "HTTP/1.1 200 OK",
+    "HTTP/1.1 200 OK\r\nX" + esc + ": v",
+    "HTTP/1.1 200 OK\r\n" + esc + "no colon at all, and long " + long.to_string(),
+  ]
+  for h in ctl {
+    match parse_response_head(h) {
+      Ok(_) => assert(false, "accepted a control byte")
+      Err(e) => {
+        let mut k = 0
+        while k < e.length() {
+          let c = e.code_unit_at(k)
+          assert(c >= 32 && c != 127, "control byte in the message: " + e)
+          k = k + 1
+        }
+        assert(e.length() < 64, "the message repeats the peer's line: " + e)
+      }
+    }
+  }
+  match parse_response_head("HTTP/1.1 200 O\tK\r\nX-A: a\tb") {
+    Ok(h) => assert(h.status_text == "O\tK" && h.values[0] == "a\tb", "HTAB kept")
+    Err(e) => assert(false, "HTAB refused: " + e)
+  }
+  assert(is_token("X-Request-Id") && !is_token("") && !is_token("a b") && !is_token("a:b"), "is_token")
+}
+
+test "ChunkedDecoder caps chunk extensions and trailers" {
+  let ext = StringBuilder()
+  ext.write_string("1;x=")
+  let mut i = 0
+  while i < CHUNK_META_MAX {
+    ext.write_byte(b'a')
+    i = i + 1
+  }
+  let d = chunked_decoder_new()
+  let out = StringBuilder()
+  let (st, _) = chunked_decoder_feed(d, ext.to_string(), 0, out)
+  assert(st == -1, "endless chunk extension accepted")
+  let ok_ext = chunked_decoder_new()
+  let (st_ok, _) = chunked_decoder_feed(ok_ext, "1;x=" + "y\r\nZ\r\n0\r\n\r\n", 0, out)
+  assert(st_ok == 1, "short extension")
+  let tr = StringBuilder()
+  tr.write_string("0\r\n")
+  let mut k = 0
+  while k < 2000 {
+    tr.write_string("X-Trailer-Padding: 0123456789012345678901234567890123456789\r\n")
+    k = k + 1
+  }
+  let t = chunked_decoder_new()
+  let (st_t, _) = chunked_decoder_feed(t, tr.to_string(), 0, out)
+  assert(st_t == -1, "endless trailer section accepted")
+  // The capped framer (HttpFramer / decode_chunked grammar) is unchanged.
+  let f = chunked_framing_new()
+  let fed_ext = chunked_framing_feed(f, ext.to_string() + "\r\nZ\r\n0\r\n\r\n", 0)
+  assert(fed_ext == 1, "framer keeps long extensions")
+}
+
+test "conn_read_request_timeout ends a request that never does" (w : World) {
+  let l = tcp_listen(w, "127.0.0.1", 0)
+  let c = tcp_connect(w, "127.0.0.1", tcp_local_port(w, l))
+  let conn = new_conn(tcp_accept(w, l))
+  // Two requests in one piece: the second one is there without a read.
+  let _ = tcp_write(w, c, "GET /a HTTP/1.1\r\nHost: h\r\n\r\nGET /b HTTP/1.1\r\nHost: h\r\n\r\n")
+  let mut i = 0
+  while i < 2 {
+    match conn_read_request_timeout(w, conn, 60000) {
+      Ok(Some(r)) => assert(r.path == (if i == 0 { "/a" } else { "/b" }), r.path)
+      Ok(None) => assert(false, "no request")
+      Err(e) => assert(false, e)
+    }
+    i = i + 1
+  }
+  // Nothing at all, then half a request.
+  while i < 4 {
+    match conn_read_request_timeout(w, conn, 20) {
+      Ok(_) => assert(false, "a request out of nothing")
+      Err(e) => assert(e.contains("timed out"), e)
+    }
+    let _ = tcp_write(w, c, "GET /c HTTP/1.1\r\n")
+    i = i + 1
+  }
+  tcp_close(w, conn.fd)
+  tcp_close(w, c)
+  tcp_close(w, l)
+}
+
+test "conn_read_request_timeout counts from the start, not from the last byte" (w : World) {
+  let l = tcp_listen(w, "127.0.0.1", 0)
+  let port = tcp_local_port(w, l)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let c = tcp_connect(w, "127.0.0.1", port)
+      let _ = tcp_write(w, c, "POST /d HTTP/1.1\r\nHost: h\r\nContent-Length: 8000000\r\n\r\n")
+      // A byte at a time, so that one is nearly always there, until the reader is gone.
+      while tcp_write(w, c, "x") == 1 {
+      }
+      tcp_close(w, c)
+    })
+    let conn = new_conn(tcp_accept(w, l))
+    match conn_read_request_timeout(w, conn, 50) {
+      Ok(_) => assert(false, "the request was never sent whole")
+      Err(e) => assert(e.contains("timed out"), e)
+    }
+    tcp_close(w, conn.fd)
+  })
+  tcp_close(w, l)
+}

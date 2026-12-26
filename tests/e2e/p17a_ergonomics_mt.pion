@@ -1,0 +1,358 @@
+///| P17-A end to end: `Mutex[Array[T]]` / `Mutex[Map[String, Array[String]]]`
+///| shared by 8 workers, String parsing, Option/Result helpers, generic `==`
+///| monomorphized per instantiation, and `debug_assert` in expression position.
+
+pub val struct Rec {
+  id : Int
+  tag : String
+}
+
+enum Level {
+  Low
+  High
+}
+
+fn same[T](a : T, b : T) -> Bool {
+  a == b
+}
+
+fn count_same[T](xs : Array[T], x : T) -> Int {
+  let mut n = 0
+  for y in xs {
+    if same(x, y) {
+      n = n + 1
+    }
+  }
+  n
+}
+
+fn half(n : Int) -> Result[Int, String] {
+  if n % 2 == 0 {
+    Ok(n / 2)
+  } else {
+    Err("odd")
+  }
+}
+
+fn parse_sum(parts : Array[String]) -> Int {
+  let mut s = 0
+  for p in parts {
+    s = s + p.to_int().unwrap_or(0)
+  }
+  s
+}
+
+fn check_parsing() -> Int {
+  let mut bad = 0
+  if parse_sum("10,20,x,-5, 7,2147483648".split(",")) != 25 {
+    bad = bad + 1
+  }
+  match "9000000000".to_int64() {
+    Some(v) => debug_assert(v == 9000000000L, "int64")
+    None => bad = bad + 2
+  }
+  if "9000000000".to_int().is_some() || "".to_int().is_some() {
+    bad = bad + 4
+  }
+  let d = "2.5".to_double().unwrap_or(0.0) + "x1".to_double().unwrap_or(0.25)
+  if d != 2.75 {
+    bad = bad + 8
+  }
+  if !half(4).is_ok() || !half(3).is_err() || half(3).unwrap_or(-1) != -1 {
+    bad = bad + 16
+  }
+  let none_name : Option[String] = None
+  if none_name.unwrap_or("anon") != "anon" || !none_name.is_none() {
+    bad = bad + 32
+  }
+  bad
+}
+
+fn check_generic_eq() -> Int {
+  let mut bad = 0
+  // Fresh heap strings: equal bytes, distinct pointers.
+  let k1 = "ab" + "c"
+  let k2 = "a" + "bc"
+  if !same(k1, k2) || same(k1, "abd") {
+    bad = bad + 128
+  }
+  if count_same(["x" + "1", "x1", "y"], "x" + "1") != 2 {
+    bad = bad + 256
+  }
+  if !same(High, High) || same(Low, High) || count_same([Low, High, Low], Low) != 2 {
+    bad = bad + 512
+  }
+  if !same(7, 7) || same(1.5, 2.5) {
+    bad = bad + 1024
+  }
+  bad
+}
+
+fn try_recv_generic[T](ch : Channel[T]) -> Result[Option[T], Unit] {
+  ch.try_recv()
+}
+
+fn check_station_rt_prims(world : World) -> Int {
+  let mut bad = 0
+  // 1. Channel::try_recv & Channel::recv_timeout (Int, String, generic T, timeout, send/close wakeup)
+  let ich : Channel[Int] = Channel::new(4)
+  match ich.try_recv() {
+    Err(_) => ()
+    Ok(_) => bad = bad + 2048
+  }
+  let _ = ich.send(99)
+  match try_recv_generic(ich) {
+    Ok(Some(v)) => if v != 99 { bad = bad + 4096 }
+    _ => bad = bad + 4096
+  }
+  match ich.recv_timeout(15L) {
+    Err(_) => ()
+    Ok(_) => bad = bad + 8192
+  }
+  ich.close()
+  match ich.try_recv() {
+    Ok(None) => ()
+    _ => bad = bad + 16384
+  }
+
+  // Cross-thread send + close wakeup with String payload
+  let sch : Channel[String] = Channel::new(2)
+  let gate : Channel[Int] = Channel::new(1)
+  scope(world, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let _ = gate.recv()
+      let _ = sch.send("hello-" + "timeout")
+      let _ = gate.recv()
+      sch.close()
+    })
+    let _ = gate.send(1)
+    match sch.recv_timeout(5000L) {
+      Ok(Some(msg)) => if msg != "hello-timeout" { bad = bad + 32768 }
+      _ => bad = bad + 32768
+    }
+    let _ = gate.send(2)
+    match sch.recv_timeout(5000L) {
+      Ok(None) => ()
+      _ => bad = bad + 65536
+    }
+  })
+
+  // 2. Scope auto-reaping of finished sequential threads
+  let rch : Channel[Int] = Channel::new(4)
+  scope(world, fn(s : Scope) -> Unit {
+    let mut k = 0
+    while k < 64 {
+      spawn(s, fn() -> Unit {
+        let _ = rch.send(1)
+      })
+      match rch.recv() {
+        Some(v) => if v != 1 { bad = bad + 131072 }
+        None => bad = bad + 131072
+      }
+      k = k + 1
+    }
+  })
+
+  // 3. Poller wakeup bridge + TCP write half-close (FIN)
+  let pfd = poll_create(world)
+  let packed = poll_wakeup_open(world)
+  if pfd < 0 || packed < 0L {
+    bad = bad + 262144
+  } else {
+    let rfd = ((packed >> 32L) & 0x7FFFFFFFL).to_int()
+    let wfd = (packed & 0x7FFFFFFFL).to_int()
+    if !poll_ctl(world, pfd, 1, rfd, 1) {
+      bad = bad + 262144
+    } else {
+      let fds : Array[Int] = []
+      let evs : Array[Int] = []
+      let wgate : Channel[Int] = Channel::new(1)
+      scope(world, fn(s : Scope) -> Unit {
+        spawn(s, fn() -> Unit {
+          let _ = wgate.recv()
+          let _ = poll_wakeup_signal(world, wfd)
+        })
+        let _ = wgate.send(1)
+        let n = poll_wait(world, pfd, fds, evs, 16, 5000)
+        if n != 1 || fds[0] != rfd || (evs[0] & 1) == 0 {
+          bad = bad + 262144
+        }
+      })
+      if poll_wakeup_drain(world, rfd) < 1 || poll_wakeup_drain(world, rfd) != 0 {
+        bad = bad + 262144
+      }
+      let _ = poll_ctl(world, pfd, 3, rfd, 0)
+    }
+    poll_wakeup_close(world, rfd, wfd)
+    poll_close(world, pfd)
+  }
+
+  let lfd = tcp_listen(world, "127.0.0.1", 0)
+  let port = tcp_local_port(world, lfd)
+  if lfd < 0 || port <= 0 {
+    bad = bad + 524288
+  } else {
+    scope(world, fn(s : Scope) -> Unit {
+      spawn(s, fn() -> Unit {
+        let sfd = tcp_accept(world, lfd)
+        let sb = StringBuilder()
+        while true {
+          let chunk = tcp_read(world, sfd, 64)
+          if chunk.length() == 0 {
+            break
+          }
+          sb.write_string(chunk)
+        }
+        if sb.to_string() == "req-fin" {
+          let _ = tcp_write(world, sfd, "resp-ok")
+        }
+        tcp_close(world, sfd)
+      })
+      let cfd = tcp_connect(world, "127.0.0.1", port)
+      let _ = tcp_write(world, cfd, "req-fin")
+      if tcp_shutdown_write(world, cfd) != 0 {
+        bad = bad + 524288
+      }
+      let rsb = StringBuilder()
+      while true {
+        let chunk = tcp_read(world, cfd, 64)
+        if chunk.length() == 0 {
+          break
+        }
+        rsb.write_string(chunk)
+      }
+      if rsb.to_string() != "resp-ok" {
+        bad = bad + 524288
+      }
+      tcp_close(world, cfd)
+    })
+    tcp_close(world, lfd)
+  }
+  bad
+}
+
+pub fn main(world : World) -> Int {
+  let workers = 8
+  let per = 400
+  let log : Mutex[Array[String]] = Mutex::new(["seed"])
+  let recs : Mutex[Array[Rec]] = Mutex::new([])
+  let index : Mutex[Map[String, Array[String]]] = Mutex::new(Map::new())
+  let next_id = AtomicInt::new(0)
+  let popped = AtomicInt::new(0)
+  let pop_len = AtomicInt::new(0)
+
+  scope(world, fn(s : Scope) -> Unit {
+    let mut w = 0
+    while w < workers {
+      spawn(s, fn() -> Unit {
+        let wid = next_id.fetch_add(1)
+        let mut i = 0
+        while i < per {
+          let item = "w" + wid.to_string() + ":" + i.to_string()
+          log.with_lock(fn(l : Array[String]) -> Unit {
+            l.push(item)
+            if i % 4 == 3 {
+              // Releases a string some other worker may have created.
+              match l.pop() {
+                Some(prev) => {
+                  let _ = popped.fetch_add(1)
+                  let _ = pop_len.fetch_add(prev.length())
+                }
+                None => ()
+              }
+            }
+          })
+          recs.with_lock(fn(r : Array[Rec]) -> Unit {
+            r.push(Rec::{ id: wid * per + i, tag: "t" + i.to_string() })
+            if i % 8 == 7 {
+              r[0] = Rec::{ id: -1, tag: "replaced-" + wid.to_string() }
+            }
+          })
+          let key = "k" + (i % 16).to_string()
+          index.with_lock(fn(m : Map[String, Array[String]]) -> Unit {
+            match m.get(key) {
+              Some(bucket) => bucket.push(item)
+              None => m.set(key, [item])
+            }
+          })
+          i = i + 1
+        }
+      })
+      w = w + 1
+    }
+  })
+
+  let (log_len, log_sum) = log.with_lock(fn(l : Array[String]) -> (Int, Int) {
+    let mut sum = 0
+    for e in l {
+      sum = sum + e.length()
+    }
+    (l.length(), sum)
+  })
+  let (recs_len, tag_ok) = recs.with_lock(fn(r : Array[Rec]) -> (Int, Int) {
+    let mut ok_n = 0
+    for rec in r {
+      if rec.tag.starts_with("t") || rec.tag.starts_with("replaced-") {
+        ok_n = ok_n + 1
+      }
+    }
+    (r.length(), ok_n)
+  })
+  let (idx_total, keys_len) = index.with_lock(fn(m : Map[String, Array[String]]) -> (Int, Int) {
+    let mut sum = 0
+    let ks = m.keys()
+    for k in ks {
+      match m.get(k) {
+        Some(bucket) => sum = sum + bucket.length()
+        None => ()
+      }
+    }
+    (sum, ks.length())
+  })
+
+  let total = workers * per
+  let pops = popped.load()
+  let bad = check_parsing() + check_generic_eq() + check_station_rt_prims(world)
+  let ok = pops == total / 4 &&
+  log_len == 1 + total - pops &&
+  recs_len == total &&
+  tag_ok == total &&
+  idx_total == total &&
+  keys_len == 16 &&
+  bad == 0
+  if ok {
+    io_println(
+      world,
+      "p17a_ok log=" +
+      log_len.to_string() +
+      " recs=" +
+      recs_len.to_string() +
+      " index=" +
+      idx_total.to_string() +
+      " keys=" +
+      keys_len.to_string(),
+    )
+    0
+  } else {
+    io_eprintln(
+      world,
+      "p17a_fail pops=" +
+      pops.to_string() +
+      " log=" +
+      log_len.to_string() +
+      " sum=" +
+      log_sum.to_string() +
+      " poplen=" +
+      pop_len.load().to_string() +
+      " recs=" +
+      recs_len.to_string() +
+      " tags=" +
+      tag_ok.to_string() +
+      " index=" +
+      idx_total.to_string() +
+      " bad=" +
+      bad.to_string(),
+    )
+    1
+  }
+}

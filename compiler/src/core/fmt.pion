@@ -1,0 +1,647 @@
+///| Canonical, comment-preserving deterministic formatter for Pion / MoonBit (pure Pion ∩ MoonBit)
+
+///|
+fn fmt_is_hspace(c : Int) -> Bool {
+  c == 32 || c == 9
+}
+
+///|
+fn fmt_is_opener(c : Int) -> Bool {
+  c == 123 || c == 40 || c == 91
+}
+
+///|
+fn fmt_is_closer(c : Int) -> Bool {
+  c == 125 || c == 41 || c == 93
+}
+
+///|
+fn fmt_is_ascii_ident_start(c : Int) -> Bool {
+  (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+}
+
+///|
+fn fmt_is_ascii_ident_part(c : Int) -> Bool {
+  fmt_is_ascii_ident_start(c) || (c >= 48 && c <= 57)
+}
+
+///|
+fn fmt_prev_allows_jsx(body : String, lt_pos : Int, last_sig_char : Int, last_sig_pos : Int) -> Bool {
+  if last_sig_char == 0 {
+    return true
+  }
+  // Never treat `..<n`, `a < b`, `0 < x`, `f() < b`, `a[0] < b`, `"a" < b`, `'a' < b`, `x? < b` as JSX.
+  if last_sig_char == 46 ||
+    last_sig_char == 41 ||
+    last_sig_char == 93 ||
+    last_sig_char == 34 ||
+    last_sig_char == 39 ||
+    last_sig_char == 63 {
+    return false
+  }
+  if fmt_is_ascii_ident_part(last_sig_char) {
+    // Allow JSX immediately after `return` or `else` keyword (e.g. `return <Box />`).
+    let mut start = last_sig_pos
+    while start > 0 && fmt_is_ascii_ident_part(str_code_at(body, start - 1)) {
+      start = start - 1
+    }
+    let word = slice_str(body, start, last_sig_pos + 1)
+    return word == "return" || word == "else"
+  }
+  let _ = lt_pos
+  true
+}
+
+///|
+fn fmt_skip_jsx_close_tag(body : String, blen : Int, start : Int) -> Int {
+  // `start` points to `<` of `</...>`
+  let mut j = start + 2
+  while j < blen {
+    if str_code_at(body, j) == 62 {
+      return j + 1
+    }
+    j = j + 1
+  }
+  blen
+}
+
+///|
+fn fmt_write_indent(sb : StringBuilder, level : Int) -> Unit {
+  let mut i = 0
+  while i < level {
+    sb.write_string("  ")
+    i = i + 1
+  }
+}
+
+///|
+/// Normalize intra-line horizontal whitespace outside lexer-identified literal/interpolation
+/// spans and line comments (`//`), collapsing runs of spaces/tabs to a single space while
+/// preserving comments, literals (`StringLit`, `InterpStart`/`Mid`/`End`, `CharLit`, `ByteLit`),
+/// and `#|` raw multiline spans verbatim.
+/// Populates `body_lit_starts`/`body_lit_ends` with the literal spans mapped into the returned
+/// body string, and returns `(normalized_body, body_raw_pos)`.
+fn fmt_normalize_line_body(
+  line : String,
+  start : Int,
+  end : Int,
+  raw_ml_pos : Int,
+  lit_starts : Array[Int],
+  lit_ends : Array[Int],
+  lit_lo : Int,
+  lit_hi : Int,
+  body_lit_starts : Array[Int],
+  body_lit_ends : Array[Int],
+) -> (String, Int) {
+  let sb = StringBuilder()
+  let utf8 = host_str_is_utf8()
+  let has_raw = raw_ml_pos >= start && raw_ml_pos < end
+  let norm_end = if has_raw { raw_ml_pos } else { end }
+  let mut i = start
+  let mut lk = lit_lo
+  let mut in_space = false
+  while i < norm_end {
+    while lk < lit_hi && lit_ends[lk] <= i {
+      lk = lk + 1
+    }
+    if lk < lit_hi && lit_starts[lk] <= i && i < lit_ends[lk] {
+      if in_space {
+        sb.write_char(' ')
+        in_space = false
+      }
+      let seg_end = if lit_ends[lk] < norm_end { lit_ends[lk] } else { norm_end }
+      let bs = sb.length()
+      sb_write_range(sb, line, i, seg_end)
+      let be = sb.length()
+      body_lit_starts.push(bs)
+      body_lit_ends.push(be)
+      i = seg_end
+      continue
+    }
+    let c = str_code_at(line, i)
+    // Line comment: copy rest of trimmed line verbatim
+    if c == 47 && i + 1 < norm_end && str_code_at(line, i + 1) == 47 {
+      if in_space {
+        sb.write_char(' ')
+        in_space = false
+      }
+      sb_write_range(sb, line, i, norm_end)
+      break
+    }
+    // Fallback for malformed/unterminated quote literals outside lexed spans
+    if c == 34 || c == 39 {
+      if in_space {
+        sb.write_char(' ')
+        in_space = false
+      }
+      let lit_start = i
+      i = i + 1
+      while i < norm_end {
+        let sc = str_code_at(line, i)
+        i = i + 1
+        if sc == 92 && i < norm_end {
+          i = i + 1
+        } else if sc == c {
+          break
+        }
+      }
+      sb_write_range(sb, line, lit_start, i)
+      continue
+    }
+    if fmt_is_hspace(c) {
+      in_space = true
+      i = i + 1
+      continue
+    }
+    if in_space {
+      sb.write_char(' ')
+      in_space = false
+    }
+    if c < 0x80 {
+      sb.write_char(c.unsafe_to_char())
+      i = i + 1
+    } else {
+      sb.write_char(str_scalar_at(line, i, utf8).unsafe_to_char())
+      i = i + str_scalar_len(line, i, utf8)
+    }
+  }
+  if has_raw {
+    if in_space {
+      sb.write_char(' ')
+    }
+    let body_raw_pos = sb.length()
+    sb_write_range(sb, line, raw_ml_pos, end)
+    (sb.to_string(), body_raw_pos)
+  } else {
+    (sb.to_string(), -1)
+  }
+}
+
+///|
+/// Format Pion / MoonBit source code deterministically:
+/// - 2-space indentation aligned by `{`/`}`, `(`/`)`, `[`/`]` nesting
+/// - strips trailing horizontal whitespace and normalizes CRLF to LF
+/// - collapses consecutive blank lines to at most 1 (and strips leading/trailing blanks)
+/// - preserves all comments (`//`, `///|`) and string/char/byte literals verbatim
+/// - ensures non-empty files end with exactly one trailing newline
+/// - strictly idempotent: `format_source(format_source(s)) == format_source(s)`
+pub fn format_source(source : String) -> String {
+  format_source_ex(source, false)
+}
+
+///|
+/// Preserve CRLF only when every newline in the file uses it.
+pub fn format_source_preserving_eol(source : String) -> String {
+  format_source_ex(source, fmt_is_pure_crlf(source))
+}
+
+///|
+fn fmt_is_pure_crlf(source : String) -> Bool {
+  let mut found = false
+  let mut i = 0
+  while i < source.length() {
+    if str_code_at(source, i) == 10 {
+      if i == 0 || str_code_at(source, i - 1) != 13 {
+        return false
+      }
+      found = true
+    }
+    i = i + 1
+  }
+  found
+}
+
+///|
+fn format_source_ex(source : String, use_crlf : Bool) -> String {
+  let eol = if use_crlf { "\r\n" } else { "\n" }
+  let len = source.length()
+  // Single source of truth for ALL literal, interpolation, and `#|` raw multiline spans:
+  // reuse lexer.pion directly so `StringLit`, `InterpStart`/`Mid`/`End`, `CharLit`, `ByteLit`,
+  // inline `#|`, and multi-line interpolated strings match lexer semantics 100%.
+  let ls = lex_with_spans("<fmt>", source)
+  let raw_starts : Array[Int] = []
+  let raw_ends : Array[Int] = []
+  let lit_starts : Array[Int] = []
+  let lit_ends : Array[Int] = []
+  let lit_is_interp_cont : Array[Bool] = []
+  let mut ti = 0
+  let tlen = ls.tokens.length()
+  while ti < tlen {
+    let tok = ls.tokens[ti]
+    match tok.kind {
+      StringLit(_) => {
+        lit_starts.push(ls.starts[ti])
+        lit_ends.push(ls.ends[ti])
+        lit_is_interp_cont.push(false)
+        if tok.raw.length() >= 2 &&
+          str_code_at(tok.raw, 0) == 35 &&
+          str_code_at(tok.raw, 1) == 124 {
+          raw_starts.push(ls.starts[ti])
+          raw_ends.push(ls.ends[ti])
+        }
+      }
+      InterpStart(_) => {
+        lit_starts.push(ls.starts[ti])
+        lit_ends.push(ls.ends[ti])
+        lit_is_interp_cont.push(false)
+      }
+      InterpMid(_) => {
+        lit_starts.push(ls.starts[ti])
+        lit_ends.push(ls.ends[ti])
+        lit_is_interp_cont.push(true)
+      }
+      InterpEnd(_) => {
+        lit_starts.push(ls.starts[ti])
+        lit_ends.push(ls.ends[ti])
+        lit_is_interp_cont.push(true)
+      }
+      CharLit(_) => {
+        lit_starts.push(ls.starts[ti])
+        lit_ends.push(ls.ends[ti])
+        lit_is_interp_cont.push(false)
+      }
+      ByteLit(_) => {
+        lit_starts.push(ls.starts[ti])
+        lit_ends.push(ls.ends[ti])
+        lit_is_interp_cont.push(false)
+      }
+      _ => ()
+    }
+    ti = ti + 1
+  }
+  let mut raw_idx = 0
+  let raw_count = raw_starts.length()
+  let mut lit_idx = 0
+  let lit_count = lit_starts.length()
+
+  let out = StringBuilder()
+  let opener_indents : Array[Int] = []
+  // 0 = delimiter `{`/`(`/`[`, 1 = JSX opening tag header `<Tag`, 2 = JSX element body `>...</Tag>`
+  let opener_kinds : Array[Int] = []
+  let mut cur_indent = 0
+  let mut pending_blank = false
+  let mut wrote_any = false
+
+  let mut pos = 0
+  // Preserve line-1 Unix shebang (`#!` at byte 0, not `#![...]`) verbatim at column 0.
+  if len >= 2 &&
+    str_code_at(source, 0) == 35 &&
+    str_code_at(source, 1) == 33 &&
+    !(len >= 3 && str_code_at(source, 2) == 91) {
+    while pos < len && str_code_at(source, pos) != 10 {
+      pos = pos + 1
+    }
+    let mut sb_end = pos
+    if sb_end > 0 && str_code_at(source, sb_end - 1) == 13 {
+      sb_end = sb_end - 1
+    }
+    out.write_string(slice_str(source, 0, sb_end))
+    out.write_string(eol)
+    wrote_any = true
+    if pos < len && str_code_at(source, pos) == 10 {
+      pos = pos + 1
+    }
+  }
+  while pos < len {
+    let line_start = pos
+    while pos < len && str_code_at(source, pos) != 10 {
+      pos = pos + 1
+    }
+    let mut line_end = pos
+    if pos < len && str_code_at(source, pos) == 10 {
+      pos = pos + 1
+    }
+    // Strip leading spaces / tabs
+    let mut trim_start = line_start
+    while trim_start < line_end && fmt_is_hspace(str_code_at(source, trim_start)) {
+      trim_start = trim_start + 1
+    }
+    while raw_idx < raw_count && raw_ends[raw_idx] < line_start {
+      raw_idx = raw_idx + 1
+    }
+    let raw_ml_pos = if raw_idx < raw_count {
+      let ts = raw_starts[raw_idx]
+      let te = raw_ends[raw_idx]
+      if ts >= line_start && ts < line_end {
+        ts
+      } else if ts < line_start && te >= line_start {
+        trim_start
+      } else {
+        -1
+      }
+    } else {
+      -1
+    }
+    if raw_ml_pos < 0 {
+      // Strip trailing CR / spaces / tabs on non-`#|` lines
+      while line_end > trim_start {
+        let tc = str_code_at(source, line_end - 1)
+        if tc == 13 || fmt_is_hspace(tc) {
+          line_end = line_end - 1
+        } else {
+          break
+        }
+      }
+    } else if line_end > raw_ml_pos + 2 && str_code_at(source, line_end - 1) == 13 {
+      // CRLF output restores the last CR. With LF output keep it as a guard
+      // when the payload ends in CR, or the lexer would consume payload data.
+      if use_crlf || !(line_end > raw_ml_pos + 3 && str_code_at(source, line_end - 2) == 13) {
+        line_end = line_end - 1
+      }
+    }
+    if trim_start >= line_end {
+      if wrote_any {
+        pending_blank = true
+      }
+      continue
+    }
+
+    if pending_blank {
+      out.write_string(eol)
+      pending_blank = false
+    }
+
+    while lit_idx < lit_count && lit_ends[lit_idx] <= line_start {
+      lit_idx = lit_idx + 1
+    }
+    let mut lit_hi = lit_idx
+    while lit_hi < lit_count && lit_starts[lit_hi] < line_end {
+      lit_hi = lit_hi + 1
+    }
+    let is_interp_cont = lit_idx < lit_hi &&
+      lit_is_interp_cont[lit_idx] &&
+      lit_starts[lit_idx] == trim_start
+    let body_lit_starts : Array[Int] = []
+    let body_lit_ends : Array[Int] = []
+    let (body, body_raw_pos) = fmt_normalize_line_body(
+      source,
+      trim_start,
+      line_end,
+      raw_ml_pos,
+      lit_starts,
+      lit_ends,
+      lit_idx,
+      lit_hi,
+      body_lit_starts,
+      body_lit_ends,
+    )
+    let blen = body.length()
+    let scan_end = if body_raw_pos >= 0 { body_raw_pos } else { blen }
+
+    // Consume leading closing delimiters (`}`, `)`, `]`, `</...>`, or multi-line JSX `>` / `/>`)
+    let mut line_indent = cur_indent
+    let mut i = 0
+    let mut opened_unclosed = 0
+    if !is_interp_cont {
+      if opener_kinds.length() > 0 && opener_kinds[opener_kinds.length() - 1] == 1 {
+        if i + 1 < blen && str_code_at(body, i) == 47 && str_code_at(body, i + 1) == 62 {
+          match opener_indents.pop() {
+            Some(prev_indent) => line_indent = prev_indent
+            None => line_indent = 0
+          }
+          let _ = opener_kinds.pop()
+          i = i + 2
+        } else if i < blen && str_code_at(body, i) == 62 {
+          match opener_indents.pop() {
+            Some(prev_indent) => line_indent = prev_indent
+            None => line_indent = 0
+          }
+          let _ = opener_kinds.pop()
+          opener_indents.push(line_indent)
+          opener_kinds.push(2)
+          opened_unclosed = opened_unclosed + 1
+          i = i + 1
+        }
+      }
+      while i < blen && fmt_is_closer(str_code_at(body, i)) {
+        match opener_indents.pop() {
+          Some(prev_indent) => line_indent = prev_indent
+          None => line_indent = 0
+        }
+        let _ = opener_kinds.pop()
+        i = i + 1
+      }
+      let in_hdr_after_closers = opener_kinds.length() > 0 &&
+        opener_kinds[opener_kinds.length() - 1] == 1
+      if !in_hdr_after_closers &&
+        i + 1 < blen &&
+        str_code_at(body, i) == 60 &&
+        str_code_at(body, i + 1) == 47 {
+        match opener_indents.pop() {
+          Some(prev_indent) => line_indent = prev_indent
+          None => line_indent = 0
+        }
+        let _ = opener_kinds.pop()
+        i = fmt_skip_jsx_close_tag(body, blen, i)
+      }
+    }
+
+    fmt_write_indent(out, line_indent)
+    out.write_string(body)
+    out.write_string(eol)
+    wrote_any = true
+
+    // Scan remaining characters on this line outside literals/comments to update indent stack
+    let mut cur_base = line_indent
+    let mut last_sig_char = if i > 0 { str_code_at(body, i - 1) } else { 0 }
+    let mut last_sig_pos = if i > 0 { i - 1 } else { -1 }
+    let mut blk = 0
+    let bl_cnt = body_lit_starts.length()
+    while i < scan_end {
+      while blk < bl_cnt && body_lit_ends[blk] <= i {
+        blk = blk + 1
+      }
+      if blk < bl_cnt && body_lit_starts[blk] <= i && i < body_lit_ends[blk] {
+        let seg_end = if body_lit_ends[blk] < scan_end { body_lit_ends[blk] } else { scan_end }
+        last_sig_char = 34
+        last_sig_pos = if seg_end > i { seg_end - 1 } else { i }
+        i = seg_end
+        continue
+      }
+      let c = str_code_at(body, i)
+      // Line comment: ignore rest of line for delimiter tracking
+      if c == 47 && i + 1 < scan_end && str_code_at(body, i + 1) == 47 {
+        break
+      }
+      // String literal
+      if c == 34 {
+        let start_q = i
+        i = i + 1
+        while i < scan_end {
+          let sc = str_code_at(body, i)
+          i = i + 1
+          if sc == 92 && i < scan_end {
+            i = i + 1
+          } else if sc == 34 {
+            break
+          }
+        }
+        last_sig_char = 34
+        last_sig_pos = if i > start_q { i - 1 } else { start_q }
+        continue
+      }
+      // Char / byte literal
+      if c == 39 {
+        let start_q = i
+        i = i + 1
+        while i < scan_end {
+          let cc = str_code_at(body, i)
+          i = i + 1
+          if cc == 92 && i < scan_end {
+            i = i + 1
+          } else if cc == 39 {
+            break
+          }
+        }
+        last_sig_char = 39
+        last_sig_pos = if i > start_q { i - 1 } else { start_q }
+        continue
+      }
+      let in_jsx_hdr = opener_kinds.length() > 0 &&
+        opener_kinds[opener_kinds.length() - 1] == 1
+      if in_jsx_hdr {
+        if fmt_is_opener(c) {
+          opener_indents.push(cur_base)
+          opener_kinds.push(0)
+          opened_unclosed = opened_unclosed + 1
+          last_sig_char = c
+          last_sig_pos = i
+          i = i + 1
+          continue
+        } else if fmt_is_closer(c) {
+          if opened_unclosed > 0 {
+            opened_unclosed = opened_unclosed - 1
+            let _ = opener_indents.pop()
+            let _ = opener_kinds.pop()
+          } else {
+            match opener_indents.pop() {
+              Some(prev_indent) => cur_base = prev_indent
+              None => cur_base = 0
+            }
+            let _ = opener_kinds.pop()
+          }
+          last_sig_char = c
+          last_sig_pos = i
+          i = i + 1
+          continue
+        } else if c == 47 && i + 1 < blen && str_code_at(body, i + 1) == 62 {
+          if opened_unclosed > 0 {
+            opened_unclosed = opened_unclosed - 1
+            let _ = opener_indents.pop()
+            let _ = opener_kinds.pop()
+          } else {
+            match opener_indents.pop() {
+              Some(prev_indent) => cur_base = prev_indent
+              None => cur_base = 0
+            }
+            let _ = opener_kinds.pop()
+          }
+          last_sig_char = 62
+          last_sig_pos = i + 1
+          i = i + 2
+          continue
+        } else if c == 62 {
+          let prev_c = if i > 0 { str_code_at(body, i - 1) } else { 0 }
+          if prev_c != 61 && prev_c != 45 && prev_c != 124 {
+            let _ = opener_kinds.pop()
+            opener_kinds.push(2)
+          }
+          last_sig_char = 62
+          last_sig_pos = i
+          i = i + 1
+          continue
+        }
+      } else {
+        if c == 60 {
+          if i + 1 < blen && str_code_at(body, i + 1) == 47 {
+            if opened_unclosed > 0 {
+              opened_unclosed = opened_unclosed - 1
+              let _ = opener_indents.pop()
+              let _ = opener_kinds.pop()
+            } else {
+              match opener_indents.pop() {
+                Some(prev_indent) => cur_base = prev_indent
+                None => cur_base = 0
+              }
+              let _ = opener_kinds.pop()
+            }
+            i = fmt_skip_jsx_close_tag(body, blen, i)
+            last_sig_char = 62
+            last_sig_pos = if i > 0 { i - 1 } else { 0 }
+            continue
+          }
+          let nc = if i + 1 < blen { str_code_at(body, i + 1) } else { 0 }
+          if (nc == 62 || fmt_is_ascii_ident_start(nc)) &&
+            fmt_prev_allows_jsx(body, i, last_sig_char, last_sig_pos) {
+            opener_indents.push(cur_base)
+            opened_unclosed = opened_unclosed + 1
+            if nc == 62 {
+              opener_kinds.push(2)
+              last_sig_char = 62
+              last_sig_pos = i + 1
+              i = i + 2
+            } else {
+              opener_kinds.push(1)
+              last_sig_char = 60
+              last_sig_pos = i
+              i = i + 1
+            }
+            continue
+          }
+        }
+        if fmt_is_opener(c) {
+          opener_indents.push(cur_base)
+          opener_kinds.push(0)
+          opened_unclosed = opened_unclosed + 1
+        } else if fmt_is_closer(c) {
+          if opened_unclosed > 0 {
+            opened_unclosed = opened_unclosed - 1
+            let _ = opener_indents.pop()
+            let _ = opener_kinds.pop()
+          } else {
+            match opener_indents.pop() {
+              Some(prev_indent) => cur_base = prev_indent
+              None => cur_base = 0
+            }
+            let _ = opener_kinds.pop()
+          }
+        }
+      }
+      if !fmt_is_hspace(c) {
+        last_sig_char = c
+        last_sig_pos = i
+      }
+      i = i + 1
+    }
+    if opened_unclosed > 0 {
+      cur_indent = cur_base + 1
+    } else {
+      cur_indent = cur_base
+    }
+  }
+
+  out.to_string()
+}
+
+///|
+/// Format `pionc fmt --check --json` output: `{"ok":bool,"unformatted":[...]}`
+pub fn fmt_check_result_to_json(unformatted : Array[String]) -> String {
+  let sb = StringBuilder()
+  sb.write_string("{\"ok\":")
+  if unformatted.length() == 0 {
+    sb.write_string("true")
+  } else {
+    sb.write_string("false")
+  }
+  sb.write_string(",\"unformatted\":[")
+  let mut i = 0
+  while i < unformatted.length() {
+    if i > 0 {
+      sb.write_string(",")
+    }
+    sb.write_string(json_quote(unformatted[i]))
+    i = i + 1
+  }
+  sb.write_string("]}")
+  sb.to_string()
+}

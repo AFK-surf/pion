@@ -1,0 +1,1099 @@
+///| Tests for `closure_analysis.pion` and PR #784 closure capture / generic stack closure optimizations.
+
+///|
+fn ca_test_fn_ssa(ssa : String, sym_substr : String) -> String {
+  let mut s = p18_find_from(ssa, "function ", 0)
+  while s >= 0 {
+    let nx = p18_find_from(ssa, "function ", s + 9)
+    let e = if nx < 0 { ssa.length() } else { nx }
+    let hdr_end = p18_find_from(ssa, "{", s)
+    let hit = p18_find_from(ssa, sym_substr, s)
+    if hit >= 0 && hit < hdr_end {
+      return slice_str(ssa, s, e)
+    }
+    s = nx
+  }
+  ""
+}
+
+///|
+fn ca_test_compile_ssa(src : String, wasm : Bool) -> String {
+  let cr = check_source_files_with_imports("catest", ["main.pion"], [src], [], false)
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  if wasm {
+    emit_qbe_package_with_tc_target(cr.pkg, cr.tc, false, "wasm32").ssa
+  } else {
+    emit_qbe_package_multi(cr.pkg, cr.tc, false, false, []).ssa
+  }
+}
+
+///|
+test "ca_unit_collect_used_tparams_boundary" {
+  assert_eq(ca_collect_used_tparams("  %t1 =l copy %tp_T\n", []).length(), 0)
+  let r1 = ca_collect_used_tparams("  %t1 =l copy %tp_T2\n  %t2 =l copy %tp_U", ["T", "T2", "U"])
+  assert_eq(r1.length(), 2)
+  assert_eq(r1[0], "T2")
+  assert_eq(r1[1], "U")
+  let r2 = ca_collect_used_tparams("  %t1 =l copy %tp_T2\n  call $f(l %tp_T)\n", ["T", "T2"])
+  assert_eq(r2.length(), 2)
+  assert_eq(r2[0], "T")
+  assert_eq(r2[1], "T2")
+  let r3 = ca_collect_used_tparams("  %t1 =l copy %tp_T_sub\n", ["T"])
+  assert_eq(r3.length(), 0)
+}
+
+///|
+fn ca_rt_apply_noesc[T](v : T, f : (T) -> Int) -> Int {
+  f(v)
+}
+
+///|
+fn ca_rt_bump_mut(mut x : Int) -> Unit {
+  x = x + 10
+}
+
+///|
+fn ca_rt_noesc_mut_and_cb(mut x : Int, f : () -> Int) -> Int {
+  x = x + 5
+  f()
+}
+
+///|
+fn ca_rt_call_noesc_0(f : () -> Int) -> Int {
+  f()
+}
+
+///|
+test "ca_cold_branch_mut_no_box_ssa_and_rt" {
+  let src =
+  #|fn call_it(f : () -> Int) -> Int { f() }
+  #|fn cold_branch(flag : Bool, a : Int) -> Int {
+  #|  let mut x = a
+  #|  if flag {
+  #|    x = x + 10
+  #|    return x
+  #|  } else {
+  #|    return call_it(fn() -> Int { x + 1 })
+  #|  }
+  #|}
+  #|fn write_before_cap(a : Int) -> () -> Int {
+  #|  let mut x = a
+  #|  x = x * 2
+  #|  fn() -> Int { x + 3 }
+  #|}
+  #|fn main() -> Unit {
+  #|  let _ = cold_branch(false, 5)
+  #|  let f = write_before_cap(7)
+  #|  let _ = f()
+  #|}
+  let ssa = ca_test_compile_ssa(src, false)
+  let fn_cold = ca_test_fn_ssa(ssa, "cold_branch(")
+  assert_true(fn_cold.length() > 0, "missing cold_branch")
+  assert_true(!fn_cold.contains("$pion_alloc_uninit") && !(fn_cold.contains("$pion_box") || fn_cold.contains("$__pion_rtw2_box")), "cold_branch should not box or heap-alloc closure:\n" + fn_cold)
+  // write_before_cap allocates the escaping closure env (1 alloc), NOT a box cell (no 2nd alloc).
+  let fn_wbc = ca_test_fn_ssa(ssa, "write_before_cap(")
+  let n_alloc = fn_wbc.split("$pion_alloc_uninit").length() + fn_wbc.split("$pion_box").length() - 2
+  assert_true(n_alloc >= 1, "escaping closure must alloc env")
+  assert_true(n_alloc == 1, "write_before_cap should not allocate a box cell:\n" + fn_wbc)
+
+  // Runtime check in this binary itself
+  let mut x = 10
+  let r1 = if false {
+    x = x + 100
+    x
+  } else {
+    ca_rt_call_noesc_0(fn() -> Int { x + 1 })
+  }
+  assert_eq(r1, 11)
+  let mut y = 7
+  y = y * 2
+  let f = fn() -> Int { y + 3 }
+  assert_eq(f(), 17)
+}
+
+///|
+test "ca_loop_noesc_generic_hof_no_box_no_clo_alloc_ssa_and_rt" {
+  let src =
+  #|fn apply_gen[T](v : T, f : (T) -> Int) -> Int { f(v) }
+  #|fn sum_loop(n : Int) -> Int {
+  #|  let mut acc = 0
+  #|  let mut k = 0
+  #|  while k < n {
+  #|    acc = acc + apply_gen(k, fn(v : Int) -> Int { v + k })
+  #|    k = k + 1
+  #|  }
+  #|  acc
+  #|}
+  #|fn main() -> Unit { let _ = sum_loop(5) }
+  let ssa = ca_test_compile_ssa(src, false)
+  let fn_sum = ca_test_fn_ssa(ssa, "sum_loop(")
+  assert_true(fn_sum.length() > 0, "missing sum_loop")
+  assert_true(!fn_sum.contains("$pion_alloc_uninit") && !(fn_sum.contains("$pion_box") || fn_sum.contains("$__pion_rtw2_box")), "sum_loop should have 0 heap allocs:\n" + fn_sum)
+
+  let mut acc = 0
+  let mut k = 0
+  while k < 6 {
+    acc = acc + ca_rt_apply_noesc(k, fn(v : Int) -> Int { v + k })
+    k = k + 1
+  }
+  assert_eq(acc, 30)
+}
+
+///|
+test "ca_adv_closure_writes_mut_still_boxed" {
+  // Direct closure write
+  let mut x = 1
+  let inc = fn() -> Unit { x = x + 41 }
+  inc()
+  assert_eq(x, 42)
+  // Nested closure write
+  let mut y = 10
+  let outer = fn() -> () -> Unit {
+    fn() -> Unit { y = y + 89 }
+  }
+  let inner = outer()
+  inner()
+  assert_eq(y, 99)
+}
+
+///|
+test "ca_adv_write_after_capture_seq_if_loop_mutarg_still_boxed" {
+  // 1. Sequential write after capture
+  let mut a = 1
+  let fa = fn() -> Int { a }
+  a = 2
+  assert_eq(fa(), 2)
+
+  // 2. Loop back-edge write after capture
+  let fns : Array[() -> Int] = []
+  let mut b = 0
+  let mut i = 0
+  while i < 3 {
+    b = b + 1
+    fns.push(fn() -> Int { b })
+    i = i + 1
+  }
+  assert_eq((fns[0])(), 3)
+  assert_eq((fns[1])(), 3)
+  assert_eq((fns[2])(), 3)
+
+  // 3. Write after if-branch capture
+  let mut c = 1
+  let fc = if true {
+    fn() -> Int { c }
+  } else {
+    fn() -> Int { 0 }
+  }
+  c = 7
+  assert_eq(fc(), 7)
+
+  // 4. AMut (&mut) write after capture
+  let mut d = 5
+  let fd = fn() -> Int { d }
+  ca_rt_bump_mut(mut d)
+  assert_eq(fd(), 15)
+}
+
+///|
+test "ca_adv_local_noesc_binding_write_before_call_still_boxed" {
+  let mut x = 1
+  let f = fn() -> Int { x }
+  x = 2
+  assert_eq(ca_rt_call_noesc_0(f), 2)
+}
+
+///|
+test "ca_adv_noesc_nested_escaping_closure_still_boxed" {
+  let escaped : Array[() -> Int] = []
+  let mut x = 1
+  let _ = ca_rt_call_noesc_0(fn() -> Int {
+    escaped.push(fn() -> Int { x })
+    0
+  })
+  x = 2
+  assert_eq((escaped[0])(), 2)
+}
+
+///|
+test "ca_adv_noesc_same_call_mutarg_and_closure_still_boxed" {
+  let src =
+  #|fn noesc_mut_cb(mut x : Int, f : () -> Int) -> Int {
+  #|  x = x + 5
+  #|  f()
+  #|}
+  #|fn caller() -> Int {
+  #|  let mut x = 10
+  #|  noesc_mut_cb(mut x, fn() -> Int { x }) + x
+  #|}
+  #|fn main() -> Unit { let _ = caller() }
+  let ssa = ca_test_compile_ssa(src, false)
+  let fn_caller = ca_test_fn_ssa(ssa, "caller(")
+  assert_true((fn_caller.contains("$pion_alloc_uninit") || (fn_caller.contains("$pion_box") || fn_caller.contains("$__pion_rtw2_box"))), "mutarg + noesc closure on same var must box:\n" + fn_caller)
+
+  let mut x = 10
+  let got = ca_rt_noesc_mut_and_cb(mut x, fn() -> Int { x })
+  assert_eq(got, 10)
+  assert_eq(x, 15)
+}
+
+///|
+test "ca_rc_string_no_box_escape_and_stack_loop" {
+  // Escaping closure capturing unboxed mut String (modified only before capture)
+  let mut s = "hel"
+  s = s + "lo"
+  let esc = fn() -> String { s + "!" }
+  assert_eq(esc(), "hello!")
+
+  // Loop reusing stack closure over mut String
+  let mut cur = "a"
+  let mut total = 0
+  let mut i = 0
+  while i < 4 {
+    cur = cur + "b"
+    total = total + ca_rt_call_noesc_0(fn() -> Int { cur.length() })
+    i = i + 1
+  }
+  assert_eq(total, 2 + 3 + 4 + 5)
+}
+
+///|
+test "ca_generic_zero_cap_unused_tparam_static_rodata" {
+  let src =
+  #|fn make_inc[T](_x : T) -> (Int) -> Int {
+  #|  fn(n : Int) -> Int { n + 1 }
+  #|}
+  #|fn main() -> Unit {
+  #|  let f1 = make_inc(1)
+  #|  let f2 = make_inc("hi")
+  #|  let _ = f1(2) + f2(3)
+  #|}
+  let nat_ssa = ca_test_compile_ssa(src, false)
+  assert_true(!p27c1b_has_undefined_tp(nat_ssa, "T"), "undefined %tp_T in native:\n" + nat_ssa)
+  assert_true(nat_ssa.contains("$__pion_clo_env_"), "expected .rodata static closure env")
+  let fn_nat = ca_test_fn_ssa(nat_ssa, "make_inc(")
+  assert_true(fn_nat.length() > 0, "missing polymorphic make_inc")
+  assert_true(!fn_nat.contains("$pion_alloc_uninit") && !(fn_nat.contains("$pion_box") || fn_nat.contains("$__pion_rtw2_box")), "unused T zero-cap closure must not heap-alloc:\n" + fn_nat)
+
+  let wasm_ssa = ca_test_compile_ssa(src, true)
+  assert_true(!p27c1b_has_undefined_tp(wasm_ssa, "T"), "undefined %tp_T in wasm:\n" + wasm_ssa)
+  let fn_wasm = ca_test_fn_ssa(wasm_ssa, "make_inc(")
+  assert_true(!fn_wasm.contains("$pion_alloc_uninit") && !(fn_wasm.contains("$pion_box") || fn_wasm.contains("$__pion_rtw2_box")), "unused T zero-cap closure must not heap-alloc on wasm:\n" + fn_wasm)
+  let _ = emit_wasm_from_ssa(wasm_ssa)
+}
+
+///|
+test "ca_generic_partial_tparam_capture" {
+  let src =
+  #|fn pick_b[A, B](_a : A, b : B) -> () -> Option[B] {
+  #|  fn() -> Option[B] { Some(b) }
+  #|}
+  #|fn main() -> Unit {
+  #|  let f = pick_b(1, "ok")
+  #|  let g = pick_b("x", 42)
+  #|  let _ = f()
+  #|  let _ = g()
+  #|}
+  let ssa = ca_test_compile_ssa(src, false)
+  assert_true(!p27c1b_has_undefined_tp(ssa, "A"), "undefined %tp_A:\n" + ssa)
+  assert_true(!p27c1b_has_undefined_tp(ssa, "B"), "undefined %tp_B:\n" + ssa)
+  let fn_pb = ca_test_fn_ssa(ssa, "pick_b(")
+  assert_true(fn_pb.length() > 0, "missing pick_b")
+  assert_true(!fn_pb.contains("storel %tp_A"), "pick_b closure should not capture unused %tp_A:\n" + fn_pb)
+}
+
+///|
+fn ca_rt_generic_hof[T](f : () -> Option[T]) -> Option[T] {
+  f()
+}
+
+///|
+fn ca_rt_generic_use_t[T](x : T) -> Bool {
+  let o1 = ca_rt_generic_hof(fn() -> Option[T] { None })
+  let o2 = ca_rt_generic_hof(fn() -> Option[T] { Some(x) })
+  let ok1 = match o1 { None => true; Some(_) => false }
+  let ok2 = match o2 { Some(_) => true; None => false }
+  ok1 && ok2
+}
+
+///|
+test "ca_generic_noesc_stack_closure_uses_tparam" {
+  let src =
+  #|fn run_hof[T](f : () -> Option[T]) -> Option[T] { f() }
+  #|fn use_t[T](x : T) -> Option[T] {
+  #|  let _ = run_hof(fn() -> Option[T] { None })
+  #|  run_hof(fn() -> Option[T] { Some(x) })
+  #|}
+  #|fn main() -> Unit {
+  #|  let _ = use_t(1)
+  #|  let _ = use_t("hello")
+  #|}
+  let nat_ssa = ca_test_compile_ssa(src, false)
+  assert_true(!p27c1b_has_undefined_tp(nat_ssa, "T"), "undefined %tp_T native:\n" + nat_ssa)
+  let fn_nat = ca_test_fn_ssa(nat_ssa, "use_t(")
+  assert_true(fn_nat.length() > 0, "missing use_t native")
+  assert_true(!fn_nat.contains("$pion_alloc_uninit") && !(fn_nat.contains("$pion_box") || fn_nat.contains("$__pion_rtw2_box")), "generic noescape stack closure must not heap-alloc:\n" + fn_nat)
+
+  let wasm_ssa = ca_test_compile_ssa(src, true)
+  assert_true(!p27c1b_has_undefined_tp(wasm_ssa, "T"), "undefined %tp_T wasm:\n" + wasm_ssa)
+  let fn_wasm = ca_test_fn_ssa(wasm_ssa, "use_t(")
+  assert_true(!fn_wasm.contains("$pion_alloc_uninit") && !(fn_wasm.contains("$pion_box") || fn_wasm.contains("$__pion_rtw2_box")), "generic noescape stack closure must not heap-alloc wasm:\n" + fn_wasm)
+  let _ = emit_wasm_from_ssa(wasm_ssa)
+
+  // Runtime check for both scalar and RC types
+  assert_true(ca_rt_generic_use_t(42), "generic stack closure Int")
+  assert_true(ca_rt_generic_use_t("abc" + "def"), "generic stack closure String")
+}
+
+///|
+fn ca_rt_nested_generic_noesc[T](x : T) -> Bool {
+  let res = ca_rt_generic_hof(fn() -> Option[T] {
+    ca_rt_generic_hof(fn() -> Option[T] { Some(x) })
+  })
+  match res {
+    Some(_) => true
+    None => false
+  }
+}
+
+///|
+test "ca_generic_nested_noesc_stack_closure_tp_propagates" {
+  let src =
+  #|fn run_hof[T](f : () -> Option[T]) -> Option[T] { f() }
+  #|fn nested_t[T](x : T) -> Option[T] {
+  #|  run_hof(fn() -> Option[T] {
+  #|    run_hof(fn() -> Option[T] { Some(x) })
+  #|  })
+  #|}
+  #|fn main() -> Unit {
+  #|  let _ = nested_t(1)
+  #|  let _ = nested_t("s")
+  #|}
+  let nat_ssa = ca_test_compile_ssa(src, false)
+  assert_true(!p27c1b_has_undefined_tp(nat_ssa, "T"), "undefined %tp_T nested native:\n" + nat_ssa)
+  let fn_nat = ca_test_fn_ssa(nat_ssa, "nested_t(")
+  assert_true(!fn_nat.contains("$pion_alloc_uninit") && !(fn_nat.contains("$pion_box") || fn_nat.contains("$__pion_rtw2_box")), "nested generic noesc must not heap-alloc:\n" + fn_nat)
+
+  let wasm_ssa = ca_test_compile_ssa(src, true)
+  assert_true(!p27c1b_has_undefined_tp(wasm_ssa, "T"), "undefined %tp_T nested wasm:\n" + wasm_ssa)
+  let fn_wasm = ca_test_fn_ssa(wasm_ssa, "nested_t(")
+  assert_true(!fn_wasm.contains("$pion_alloc_uninit") && !(fn_wasm.contains("$pion_box") || fn_wasm.contains("$__pion_rtw2_box")), "nested generic noesc must not heap-alloc wasm:\n" + fn_wasm)
+  let _ = emit_wasm_from_ssa(wasm_ssa)
+
+  assert_true(ca_rt_nested_generic_noesc(7), "nested generic Int")
+  assert_true(ca_rt_nested_generic_noesc("xy" + "z"), "nested generic String")
+}
+
+///|
+fn ca_rt_makei_gen[T](n : Int, v : T) -> FixedArray[T] {
+  FixedArray::makei(n, fn(_i : Int) -> T { v })
+}
+
+///|
+test "ca_fixedarray_makei_generic_noesc_zero_clo_alloc" {
+  let src =
+  #|fn mk[T](n : Int, v : T) -> FixedArray[T] {
+  #|  FixedArray::makei(n, fn(_i : Int) -> T { v })
+  #|}
+  #|fn main() -> Unit {
+  #|  let _ = mk(3, 1)
+  #|  let _ = mk(2, "a")
+  #|}
+  let nat_ssa = ca_test_compile_ssa(src, false)
+  assert_true(!p27c1b_has_undefined_tp(nat_ssa, "T"), "undefined %tp_T makei native:\n" + nat_ssa)
+  let fn_nat = ca_test_fn_ssa(nat_ssa, "mk(")
+  assert_true(!fn_nat.contains("$pion_alloc_uninit") && !(fn_nat.contains("$pion_box") || fn_nat.contains("$__pion_rtw2_box")), "makei generic noesc closure must not heap-alloc:\n" + fn_nat)
+
+  let wasm_ssa = ca_test_compile_ssa(src, true)
+  assert_true(!p27c1b_has_undefined_tp(wasm_ssa, "T"), "undefined %tp_T makei wasm:\n" + wasm_ssa)
+  let _ = emit_wasm_from_ssa(wasm_ssa)
+
+  let a1 = ca_rt_makei_gen(3, 9)
+  assert_eq(a1.length(), 3)
+  assert_eq(a1[2], 9)
+  let a2 = ca_rt_makei_gen(2, "hi")
+  assert_eq(a2[1], "hi")
+}
+
+///|
+test "ca_wasm_escaping_generic_tparam_no_w_clo_ssa" {
+  let src =
+  #|fn defer_apply[T](x : T, g : (T) -> Int) -> () -> Int {
+  #|  fn() -> Int { g(x) }
+  #|}
+  #|fn defer_apply3[A, B, C](a : A, b : B, c : C, g : (A, B, C) -> Int) -> () -> Int {
+  #|  fn() -> Int { g(a, b, c) }
+  #|}
+  #|fn main() -> Unit {
+  #|  let f1 = defer_apply(2147483647L, fn(_v : Int64) -> Int { 1 })
+  #|  let f2 = defer_apply("ok", fn(s : String) -> Int { s.length() })
+  #|  let g1 = defer_apply3(1000000000L, 2000000000L, 3000000000L, fn(_a : Int64, _b : Int64, _c : Int64) -> Int { 3 })
+  #|  let g2 = defer_apply3("a", "bb", "ccc", fn(a : String, b : String, c : String) -> Int { a.length() + b.length() + c.length() })
+  #|  let _ = f1() + f2() + g1() + g2()
+  #|}
+  let wasm_ssa = ca_test_compile_ssa(src, true)
+  let fn1 = ca_test_fn_ssa(wasm_ssa, "defer_apply(")
+  assert_true(fn1.length() > 0, "missing polymorphic defer_apply")
+  assert_true(!fn1.contains("w_clo"), "defer_apply capturing TParam must not enter w_clo:\n" + fn1)
+  assert_true(fn1.contains("cnel %tp_T, 0"), "defer_apply must guard TParam rc_inc/drop:\n" + fn1)
+  let fn3 = ca_test_fn_ssa(wasm_ssa, "defer_apply3(")
+  assert_true(fn3.length() > 0, "missing polymorphic defer_apply3")
+  assert_true(!fn3.contains("w_clo"), "defer_apply3 capturing 3 TParams must not enter w_clo:\n" + fn3)
+  assert_true(fn3.contains("cnel %tp_A, 0") && fn3.contains("cnel %tp_B, 0") && fn3.contains("cnel %tp_C, 0"), "defer_apply3 must guard all 3 TParams:\n" + fn3)
+  assert_true(!p27c1b_has_undefined_tp(wasm_ssa, "T"), "undefined %tp_T")
+  assert_true(!p27c1b_has_undefined_tp(wasm_ssa, "A"), "undefined %tp_A")
+  assert_true(!p27c1b_has_undefined_tp(wasm_ssa, "B"), "undefined %tp_B")
+  assert_true(!p27c1b_has_undefined_tp(wasm_ssa, "C"), "undefined %tp_C")
+  let _ = emit_wasm_from_ssa(wasm_ssa)
+}
+
+///|
+test "ca_nested_loops_linear_no_exponential_blowup" {
+  let sb = StringBuilder()
+  sb.write_string("fn deep_loops(flag : Bool) -> Int {\n")
+  sb.write_string("  let mut x = 1\n")
+  sb.write_string("  let f = fn() -> Int { x }\n")
+  sb.write_string("  x = 2\n")
+  let mut d = 0
+  while d < 22 {
+    sb.write_string("  while flag {\n")
+    d = d + 1
+  }
+  sb.write_string("    break\n")
+  d = 0
+  while d < 22 {
+    sb.write_string("  }\n")
+    d = d + 1
+  }
+  sb.write_string("  f()\n")
+  sb.write_string("}\n")
+  sb.write_string("fn main() -> Unit { let _ = deep_loops(false) }\n")
+  let ssa = ca_test_compile_ssa(sb.to_string(), false)
+  let fn_dl = ca_test_fn_ssa(ssa, "deep_loops(")
+  assert_true(fn_dl.length() > 0, "missing deep_loops")
+  assert_true((fn_dl.contains("$pion_alloc_uninit") || (fn_dl.contains("$pion_box") || fn_dl.contains("$__pion_rtw2_box"))), "x written after capture must still be boxed")
+}
+
+///|
+test "ca_cold_branch_stack_closure_zero_start_header_storel" {
+  let src =
+  #|fn apply(f : (Int) -> Int, v : Int) -> Int { f(v) }
+  #|fn fast_or_cold(flag : Bool, base : Int, x : Int) -> Int {
+  #|  if !flag {
+  #|    return x + 1
+  #|  }
+  #|  apply(fn(v : Int) -> Int { v + base }, x)
+  #|}
+  #|fn main() -> Unit { let _ = fast_or_cold(false, 10, 5) }
+  let ssa = ca_test_compile_ssa(src, false)
+  let fn_fc = ca_test_fn_ssa(ssa, "fast_or_cold(")
+  assert_true(fn_fc.length() > 0, "missing fast_or_cold")
+  assert_true(fn_fc.contains("alloc8 "), "expected stack closure alloc8:\n" + fn_fc)
+  assert_true(!fn_fc.contains("$pion_alloc_uninit") && !(fn_fc.contains("$pion_box") || fn_fc.contains("$__pion_rtw2_box")), "stack closure must not heap-allocate:\n" + fn_fc)
+  let start_idx = p18_find_from(fn_fc, "@start\n", 0)
+  assert_true(start_idx >= 0, "missing @start:\n" + fn_fc)
+  let after_start = slice_str(fn_fc, start_idx + 7, fn_fc.length())
+  let next_blk = p18_find_from(after_start, "\n@", 0)
+  let start_blk = if next_blk >= 0 { slice_str(after_start, 0, next_blk) } else { after_start }
+  assert_true(!start_blk.contains("storel "), "@start must have 0 header storel for cold-branch stack closure:\n" + fn_fc)
+}
+
+///|
+test "closure_analysis: CA_RT_SYMS holds every constant-meta box entry, sorted" {
+  let entries = [
+    "pion_box2_m0004", "pion_box2_m0005", "pion_box2_m0006", "pion_box2_m0014", "pion_box2_m0025",
+    "pion_box2_m0034", "pion_box2_m0426", "pion_box3_m0045", "pion_box3_m0065", "pion_box3_m0074",
+    "pion_box3_m0c66", "pion_box4_m0004", "pion_box4_m00e5", "pion_box4_m1ce6", "pion_box5_m01e5",
+    "pion_box5_m3de6",
+  ]
+  for e in entries {
+    assert_true(ca_is_rt_sym(e, 0, e.length()), e + " must be a runtime symbol")
+    // The compiler's table and CA_RT_SYMS name the same entries.
+    let n = e.code_unit_at(8) - 48
+    let mut meta = 0
+    let mut i = 11
+    while i < 15 {
+      let c = e.code_unit_at(i)
+      meta = meta * 16 + (if c >= 97 { c - 87 } else { c - 48 })
+      i = i + 1
+    }
+    assert_eq(qbe_box_spec_sym(n, meta), e)
+  }
+  assert_true(!ca_is_rt_sym("pion_box2_m0007", 0, 15), "not an entry")
+  // The meta-last entries the compiler calls for 2..5 slots without a constant-meta entry.
+  for e in ["pion_box2_r", "pion_box3_r", "pion_box4_r", "pion_box5_r"] {
+    assert_true(ca_is_rt_sym(e, 0, e.length()), e + " must be a runtime symbol")
+  }
+  let mut i = 1
+  while i < CA_RT_SYMS.length() {
+    let prev = CA_RT_SYMS[i - 1]
+    assert_true(ca_cmp_slice(prev, 0, prev.length(), CA_RT_SYMS[i]) < 0, "CA_RT_SYMS sorted at " + CA_RT_SYMS[i])
+    i = i + 1
+  }
+}
+
+///|
+fn ca_has_indirect_call(fn_ssa : String) -> Bool {
+  let lines = fn_ssa.split("\n")
+  let mut i = 0
+  while i < lines.length() {
+    let l = lines[i]
+    if l.contains("=l call %") || l.contains("=w call %") || l.contains(" call %") {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+///|
+fn ca_has_direct_clo_call(fn_ssa : String) -> Bool {
+  fn_ssa.contains("call $pion_clo_")
+}
+
+///|
+test "ca_local_closure_devirt_ssa_wasm_and_rt" {
+  let src =
+  #|pub fn rank_sum(n : Int) -> Int {
+  #|  let rank = fn(a : Int, b : Int) -> Int {
+  #|    let d = a - b
+  #|    let c0 = if d > 10 { 3 } else if d > 5 { 2 } else if d > 0 { 1 } else { 0 }
+  #|    let c1 = if a % 3 == 0 { 4 } else if a % 3 == 1 { 2 } else { 1 }
+  #|    let c2 = if b % 2 == 0 { 5 } else { 3 }
+  #|    let c3 = if (a + b) > 7 { 6 } else if (a + b) > 3 { 4 } else { 2 }
+  #|    c0 + c1 * 2 + c2 * 3 + c3 * 4
+  #|  }
+  #|  let mut acc = 0
+  #|  let mut i = 0
+  #|  while i < n {
+  #|    acc = acc + rank(i, n - i) + rank(i + 1, n)
+  #|    i = i + 1
+  #|  }
+  #|  acc
+  #|}
+  #|pub fn deco_mut_cap(n : Int) -> Int {
+  #|  let mut acc = 0
+  #|  let mut bonus = 1
+  #|  let draw_deco = fn(x : Int, flag : Bool) -> Unit {
+  #|    let base = if flag { x * 3 + bonus } else { x * 2 + bonus }
+  #|    let adj = if base > 20 { base - 5 } else if base > 10 { base + 2 } else { base + 1 }
+  #|    acc = acc + adj
+  #|    bonus = bonus + 1
+  #|  }
+  #|  let mut i = 0
+  #|  while i < n {
+  #|    draw_deco(i, i % 2 == 0)
+  #|    draw_deco(i + 2, i % 3 == 0)
+  #|    i = i + 1
+  #|  }
+  #|  acc + bonus
+  #|}
+  #|pub fn nested_and_cap_escape(n : Int) -> (Int, () -> Int) {
+  #|  let mut total = 0
+  #|  let outer = fn(x : Int) -> Int {
+  #|    let inner = fn(y : Int) -> Int {
+  #|      let v0 = if y > 5 { y * 2 } else { y + 3 }
+  #|      let v1 = if x > 3 { v0 + 7 } else { v0 + 1 }
+  #|      let v2 = if (x + y) % 2 == 0 { v1 + 11 } else { v1 + 5 }
+  #|      total = total + 1
+  #|      v2
+  #|    }
+  #|    inner(x) + inner(x + 2)
+  #|  }
+  #|  let cap_caller = fn() -> Int {
+  #|    outer(n)
+  #|  }
+  #|  let mut s = 0
+  #|  let mut i = 0
+  #|  while i < n {
+  #|    s = s + outer(i) + outer(i + 1)
+  #|    i = i + 1
+  #|  }
+  #|  (s + cap_caller() + total, cap_caller)
+  #|}
+  #|pub fn escaping_local_clo(n : Int) -> (Int, (Int) -> Int) {
+  #|  let f = fn(x : Int) -> Int {
+  #|    let a = if x > 10 { x * 2 } else { x + 5 }
+  #|    let b = if x % 2 == 0 { a + 3 } else { a + 1 }
+  #|    let c = if b > 20 { b - 4 } else { b + 7 }
+  #|    c + n
+  #|  }
+  #|  let s = f(n) + f(n + 1) + f(n + 2)
+  #|  (s, f)
+  #|}
+  #|pub fn str_ret_local_clo(n : Int) -> String {
+  #|  let mut tag = 0
+  #|  let fmt = fn(x : Int) -> String {
+  #|    tag = tag + 1
+  #|    if x % 2 == 0 { "even:" + x.to_string() + ":" + tag.to_string() } else { "odd:" + x.to_string() + ":" + tag.to_string() }
+  #|  }
+  #|  fmt(n) + "|" + fmt(n + 1)
+  #|}
+  #|pub fn gen_local_clo[T](x : T, y : T, flag : Bool) -> T {
+  #|  let mut flip_n = 0
+  #|  let pick = fn(a : T, b : T, f : Bool) -> T {
+  #|    flip_n = flip_n + 1
+  #|    let r0 = if f { a } else { b }
+  #|    let r1 = if !f { x } else { r0 }
+  #|    let r2 = if flip_n > 1 { r1 } else { b }
+  #|    if f { r2 } else { y }
+  #|  }
+  #|  let _ = pick(x, y, flag)
+  #|  pick(y, x, !flag)
+  #|}
+  #|pub fn mut_rebind_neg(n : Int, flip : Bool) -> Int {
+  #|  let mut f = fn(x : Int) -> Int {
+  #|    let a = if x > 5 { x + 1 } else { x + 2 }
+  #|    let b = if x % 2 == 0 { a + 3 } else { a + 4 }
+  #|    let c = if a > 10 { b + 5 } else { b + 6 }
+  #|    c
+  #|  }
+  #|  let s0 = f(n)
+  #|  if flip {
+  #|    f = fn(x : Int) -> Int { x * 10 + 7 }
+  #|  }
+  #|  s0 + f(n + 1)
+  #|}
+  #|pub fn param_shadow_neg(flag : Bool, f : (Int) -> Int) -> Int {
+  #|  let mut s = 0
+  #|  if flag {
+  #|    let f = fn(x : Int) -> Int {
+  #|      let a = if x > 5 { x + 1 } else { x + 2 }
+  #|      let b = if x % 2 == 0 { a + 3 } else { a + 4 }
+  #|      let c = if a > 10 { b + 5 } else { b + 6 }
+  #|      c
+  #|    }
+  #|    s = f(1) + f(2)
+  #|  }
+  #|  s + f(3)
+  #|}
+  #|pub fn main() -> Unit {
+  #|  let _ = rank_sum(5)
+  #|  let _ = deco_mut_cap(4)
+  #|  let (ns, nf) = nested_and_cap_escape(4)
+  #|  let _ = ns + nf()
+  #|  let (es, ef) = escaping_local_clo(3)
+  #|  let _ = es + ef(4)
+  #|  let _ = str_ret_local_clo(2)
+  #|  let _ = gen_local_clo(1, 2, true)
+  #|  let _ = mut_rebind_neg(3, true)
+  #|  let _ = param_shadow_neg(true, fn(x) { x * 100 })
+  #|}
+  let cr = check_source_files_with_imports("cadevirt", ["main.pion"], [src], [], false)
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let nat_ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "").ssa
+  let wasm_ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32").ssa
+  for pair in [("native", nat_ssa), ("wasm32", wasm_ssa)] {
+    let label = pair.0
+    let ssa = pair.1
+    for fname in ["rank_sum(", "deco_mut_cap(", "nested_and_cap_escape(", "escaping_local_clo(", "str_ret_local_clo(", "gen_local_clo("] {
+      let body = ca_test_fn_ssa(ssa, fname)
+      assert_true(body.length() > 0, label + " missing " + fname)
+      assert_true(ca_has_direct_clo_call(body), label + " " + fname + " expected direct call $pion_clo_:\n" + body)
+      assert_true(!ca_has_indirect_call(body), label + " " + fname + " must not have indirect closure call:\n" + body)
+    }
+    let mr = ca_test_fn_ssa(ssa, "mut_rebind_neg(")
+    assert_true(mr.length() > 0, label + " missing mut_rebind_neg")
+    assert_true(mr.contains("=l loadl ") && ca_has_indirect_call(mr), label + " mut_rebind_neg must stay indirect:\n" + mr)
+    let ps = ca_test_fn_ssa(ssa, "param_shadow_neg(")
+    assert_true(ps.length() > 0, label + " missing param_shadow_neg")
+    assert_true(ps.contains("=l loadl ") && ca_has_indirect_call(ps), label + " param_shadow_neg must keep outer param call indirect:\n" + ps)
+    // Verify `cap_caller` (which captures `outer` from parent fn) does NOT inherit parent's `local_clos`.
+    let nbody = ca_test_fn_ssa(ssa, "nested_and_cap_escape(")
+    let mut found_cap_caller = false
+    let mut found_inner_devirt = false
+    let mut pos = p18_find_from(ssa, "function l $pion_clo_", 0)
+    while pos >= 0 {
+      let nx = p18_find_from(ssa, "function ", pos + 10)
+      let e = if nx < 0 { ssa.length() } else { nx }
+      let cfn = slice_str(ssa, pos, e)
+      if nbody.contains(slice_str(ssa, pos + 11, p18_find_from(ssa, "(", pos))) {
+        if ca_has_direct_clo_call(cfn) { found_inner_devirt = true }
+        if ca_has_indirect_call(cfn) { found_cap_caller = true }
+      }
+      pos = p18_find_from(ssa, "function l $pion_clo_", pos + 10)
+    }
+    assert_true(found_inner_devirt, label + " expected outer's inner() call devirtualized")
+    assert_true(found_cap_caller, label + " expected cap_caller's captured outer() call to stay indirect")
+  }
+  // Direct IIFE with mut capture (non-release keeps CClosure(LClosure(...)) unreduced).
+  let iife_src =
+  #|pub fn iife_mut(x : Int) -> Int {
+  #|  let mut a = x
+  #|  let r = (fn(v : Int) -> Int { a = a + v; a })(5)
+  #|  r + a
+  #|}
+  #|pub fn main() -> Unit { let _ = iife_mut(3) }
+  let iife_cr = check_source_files_with_imports("caiife", ["main.pion"], [iife_src], [], false)
+  assert_true(iife_cr.diagnostics.length() == 0, check_result_to_json(iife_cr.diagnostics))
+  let iife_ssa = emit_qbe_package_with_tc_target(iife_cr.pkg, iife_cr.tc, false, "").ssa
+  let iife_body = ca_test_fn_ssa(iife_ssa, "iife_mut(")
+  assert_true(ca_has_direct_clo_call(iife_body), "iife_mut expected direct call:\n" + iife_body)
+  assert_true(!ca_has_indirect_call(iife_body), "iife_mut must not emit indirect call:\n" + iife_body)
+  // Valid Wasm32 encoding.
+  let _ = emit_wasm_from_ssa(wasm_ssa)
+  // Unit check: `pir_collect_local_clos` rejects duplicate / outer-param names while keeping unique (even escaping) defs.
+  let lg = lg_new([])
+  let g_u = qbe_new(cr.tc, false, false)
+  let clo_e = LClosure([], TInt, [], LBlock::{ stmts: [], tail: Some(LLit("int", "1", TInt)) }, EMPTY_SPAN, TFn([], TInt))
+  let blk = LBlock::{
+    stmts: [
+      LSLet("dup", TFn([], TInt), clo_e),
+      LSLet("dup", TInt, LLit("int", "2", TInt)),
+      LSLet("param", TFn([], TInt), clo_e),
+      LSLet("uniq", TFn([], TInt), clo_e),
+    ],
+    tail: Some(LVar("uniq", TFn([], TInt))),
+  }
+  let clos = pir_collect_local_clos(g_u, lg, blk, Map([]), ["param"])
+  assert_true(!clos.contains("dup"), "dup must not be eligible for devirt")
+  assert_true(!clos.contains("param"), "shadowed param must not be eligible for devirt")
+  assert_true(clos.contains("uniq"), "unique escaping closure must be eligible for devirt")
+  assert_true(clos.get("uniq").unwrap_or((0L, "")).0 == 0L, "escaping closure must not be marked noescape")
+  // Runtime correctness checks in this binary.
+  let rank = fn(a : Int, b : Int) -> Int {
+    let d = a - b
+    let c0 = if d > 10 { 3 } else if d > 5 { 2 } else if d > 0 { 1 } else { 0 }
+    let c1 = if a % 3 == 0 { 4 } else if a % 3 == 1 { 2 } else { 1 }
+    let c2 = if b % 2 == 0 { 5 } else { 3 }
+    let c3 = if (a + b) > 7 { 6 } else if (a + b) > 3 { 4 } else { 2 }
+    c0 + c1 * 2 + c2 * 3 + c3 * 4
+  }
+  let mut rsum = 0
+  let mut ri = 0
+  while ri < 5 {
+    rsum = rsum + rank(ri, 5 - ri) + rank(ri + 1, 5)
+    ri = ri + 1
+  }
+  assert_eq(rsum, 334)
+  let mut acc = 0
+  let mut bonus = 1
+  let draw_deco = fn(x : Int, flag : Bool) -> Unit {
+    let base = if flag { x * 3 + bonus } else { x * 2 + bonus }
+    let adj = if base > 20 { base - 5 } else if base > 10 { base + 2 } else { base + 1 }
+    acc = acc + adj
+    bonus = bonus + 1
+  }
+  let mut di = 0
+  while di < 4 {
+    draw_deco(di, di % 2 == 0)
+    draw_deco(di + 2, di % 3 == 0)
+    di = di + 1
+  }
+  assert_eq(acc + bonus, 99)
+  let mut mf = fn(x : Int) -> Int { x + 1 }
+  let m0 = mf(3)
+  mf = fn(x : Int) -> Int { x * 10 + 7 }
+  assert_eq(m0 + mf(4), 51)
+  let mut ia = 3
+  let ir = (fn(v : Int) -> Int { ia = ia + v; ia })(5)
+  assert_eq(ir + ia, 16)
+}
+
+///|
+struct CaNullRelBox {
+  n : Int
+}
+
+///|
+trait CaNullRelVal {
+  fn get_val(self : Self) -> Int
+}
+
+///|
+impl CaNullRelVal for CaNullRelBox {
+  fn get_val(self : Self) -> Int { self.n }
+}
+
+///|
+fn ca_nr_mk(n : Int) -> Option[Strong[CaNullRelBox]] {
+  Some(Strong::new(CaNullRelBox::{ n: n }))
+}
+
+///|
+fn ca_nr_put(q : Array[() -> Int], f : () -> Int) -> Bool {
+  q.push(f)
+  false
+}
+
+///|
+fn ca_nr_put_at(q : Array[() -> Int], f : () -> Int, ret : Bool) -> Bool {
+  q.push(f)
+  ret
+}
+
+///|
+fn ca_nr_put_gen[T](q : Array[() -> T], f : () -> T) -> Bool {
+  q.push(f)
+  false
+}
+
+///|
+fn ca_nr_guard(q : Array[() -> Int]) -> Int {
+  guard ca_nr_mk(7) is Some(s) && ca_nr_put(q, fn() -> Int { s.get().n }) else {
+    return 2
+  }
+  1
+}
+
+///|
+fn ca_nr_match(q : Array[() -> Int]) -> Int {
+  match ca_nr_mk(9) {
+    Some(s) if ca_nr_put(q, fn() -> Int { s.get().n }) => 1
+    _ => 2
+  }
+}
+
+///|
+fn ca_nr_match_is_and(q : Array[() -> Int]) -> Int {
+  match 1 {
+    _ if ca_nr_mk(11) is Some(s) && ca_nr_put(q, fn() -> Int { s.get().n }) => 1
+    _ => 2
+  }
+}
+
+///|
+fn ca_nr_guard_drop() -> Bool {
+  let ws : Array[Weak[CaNullRelBox]] = []
+  let keep = fn(s : Strong[CaNullRelBox]) -> Bool {
+    ws.push(s.downgrade())
+    false
+  }
+  guard ca_nr_mk(1) is Some(s) && keep(s) else {
+    return !ws[0].is_alive()
+  }
+  false
+}
+
+///|
+fn ca_nr_gen_cap[T](o : Option[T], q : Array[() -> T]) -> Int {
+  if o is Some(x) && ca_nr_put_gen(q, fn() -> T { x }) { 1 } else { 2 }
+}
+
+///|
+test "ca_is_and_closure_null_release" {
+  // 1. Unit checks for `ca_is_null_release` and `ca_build_boxed_mut_vars`.
+  assert_true(ca_is_null_release(LLit("null", "0", TString)), "null literal is release")
+  assert_true(!ca_is_null_release(LLit("int", "0", TInt)), "int 0 is not release")
+  let src =
+  #|struct Boxed { n : Int }
+  #|trait Val { fn get_val(self : Self) -> Int }
+  #|struct DynBox { n : Int }
+  #|impl Val for DynBox { fn get_val(self : Self) -> Int { self.n } }
+  #|fn mk_strong(n : Int) -> Option[Strong[Boxed]] { Some(Strong::new(Boxed::{ n: n })) }
+  #|fn put_clo(q : Array[() -> Int], f : () -> Int) -> Bool { q.push(f); false }
+  #|fn put_clo_at(q : Array[() -> Int], f : () -> Int, ret : Bool) -> Bool { q.push(f); ret }
+  #|fn put_gen[T](q : Array[() -> T], f : () -> T) -> Bool { q.push(f); false }
+  #|fn f_guard(q : Array[() -> Int]) -> Int {
+  #|  guard mk_strong(7) is Some(s) && put_clo(q, fn() -> Int { s.get().n }) else { return 2 }
+  #|  1
+  #|}
+  #|fn f_match(q : Array[() -> Int]) -> Int {
+  #|  match mk_strong(9) {
+  #|    Some(s) if put_clo(q, fn() -> Int { s.get().n }) => 1
+  #|    _ => 2
+  #|  }
+  #|}
+  #|fn f_match_is_and(q : Array[() -> Int]) -> Int {
+  #|  match 1 {
+  #|    _ if mk_strong(11) is Some(s) && put_clo(q, fn() -> Int { s.get().n }) => 1
+  #|    _ => 2
+  #|  }
+  #|}
+  #|fn gen_cap[T](o : Option[T], q : Array[() -> T]) -> Int {
+  #|  if o is Some(x) && put_gen(q, fn() -> T { x }) { 1 } else { 2 }
+  #|}
+  #|fn main() -> Unit {
+  #|  let q : Array[() -> Int] = []
+  #|  let _ = if mk_strong(5) is Some(s) && put_clo(q, fn() -> Int { s.get().n }) { 1 } else { 2 }
+  #|  let mut idx = 0
+  #|  while mk_strong(10 + idx) is Some(s) && put_clo_at(q, fn() -> Int { s.get().n }, idx < 2) { idx = idx + 1 }
+  #|  let _ = f_guard(q)
+  #|  let _ = f_match(q)
+  #|  let _ = f_match_is_and(q)
+  #|  let outer = fn() -> Int {
+  #|    let qn : Array[() -> Int] = []
+  #|    let r = if mk_strong(15) is Some(s) && put_clo(qn, fn() -> Int { s.get().n }) { 1 } else { 2 }
+  #|    r + (qn[0])()
+  #|  }
+  #|  let _ = outer()
+  #|  let fo : Option[() -> Int] = Some(fn() -> Int { 42 })
+  #|  let _ = if fo is Some(f) && put_clo(q, fn() -> Int { f() }) { 1 } else { 2 }
+  #|  let dy : Option[dyn Val] = Some(DynBox::{ n: 21 } as dyn Val)
+  #|  let _ = if dy is Some(d) && put_clo(q, fn() -> Int { d.get_val() }) { 1 } else { 2 }
+  #|  let qs : Array[() -> Strong[Boxed]] = []
+  #|  let _ = gen_cap(mk_strong(31), qs)
+  #|  let qstr : Array[() -> String] = []
+  #|  let _ = gen_cap(Some("ok"), qstr)
+  #|  let qdbl : Array[() -> Double] = []
+  #|  let _ = gen_cap(Some(3.5), qdbl)
+  #|  let qflt : Array[() -> Float] = []
+  #|  let _ = gen_cap(Some(2.5 as Float), qflt)
+  #|}
+  let cr = check_source_files_with_imports("canr", ["main.pion"], [src], [], false)
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let lg = lg_new([])
+  let g_ca = qbe_new(cr.tc, false, false)
+  let esc_s = LClosure([], TUnit, [("s", TString)], LBlock::{ stmts: [], tail: None }, EMPTY_SPAN, TFn([], TUnit))
+  let null_rel_blk = LBlock::{
+    stmts: [
+      LSLet("s", TString, LLit("string", "a", TString)),
+      LSLet("m", TString, LLit("string", "b", TString)),
+      LSCall("sink", TUnit, CBuiltin("sink"), [AVal(esc_s)], [], false, EMPTY_SPAN),
+      LSAssign("s", LLit("null", "0", TString)),
+      LSLoop(LBlock::{
+        stmts: [
+          LSCall("sink", TUnit, CBuiltin("sink"), [AVal(esc_s)], [], false, EMPTY_SPAN),
+          LSAssign("s", LLit("null", "0", TString)),
+        ],
+        tail: None,
+      }),
+      LSLet(
+        "nested",
+        TFn([], TUnit),
+        LClosure(
+          [],
+          TUnit,
+          [("s", TString), ("m", TString)],
+          LBlock::{
+            stmts: [
+              LSAssign("s", LLit("null", "0", TString)),
+              LSAssign("m", LVar("s", TString)),
+            ],
+            tail: None,
+          },
+          EMPTY_SPAN,
+          TFn([], TUnit),
+        ),
+      ),
+    ],
+    tail: None,
+  }
+  let mv : Map[String, Bool] = Map([("s", true), ("m", true)])
+  let cc : Map[String, Bool] = Map([("s", true), ("m", true)])
+  let boxed = ca_build_boxed_mut_vars(g_ca, lg, null_rel_blk, Map([]), mv, cc)
+  assert_true(!boxed.contains("s"), "synthetic null release must not box captured var s")
+  assert_true(boxed.contains("m"), "real closure write must still box captured var m")
+
+  // 2. Direct PIR checks for `LLit("null", _, TDouble/TFloat)` and `LSAssign` defense-in-depth.
+  let g_p = qbe_new(cr.tc, false, false)
+  g_p.boxed_mut_vars = Map([("bs", true)])
+  let lfn = LFnDef::{
+    key: "nr", pkg: "canr", lean_name: "nr", type_params: [], bounds: [], eq_tparams: [],
+    params: [], ret_ty: TUnit, body: LBlock::{ stmts: [], tail: None },
+    var_tys: Map([("d", TDouble), ("f", TFloat), ("bs", TString)]),
+    var_spans: Map([]), callees: [], has_debug_assert: false,
+  }
+  let pe = pir_new_emit(g_p, lg, lfn, false, false, Map([]), Map([]), Map([]), Map([("d", true), ("f", true), ("bs", true)]), Map([]), EMPTY_SPAN, [])
+  qbe_emit_lbl(g_p, "@start")
+  let vd = pir_emit_expr_borrowed(pe, LLit("null", "0", TDouble), [])
+  let vf = pir_emit_expr_borrowed(pe, LLit("null", "0", TFloat), [])
+  assert_eq(vd.reg, "d_0.0")
+  assert_eq(vf.reg, "s_0.0")
+  let before_len = g_p.fn_body.to_string().length()
+  pir_emit_stmt(pe, LSAssign("d", LLit("null", "0", TDouble)))
+  pir_emit_stmt(pe, LSAssign("f", LLit("null", "0", TFloat)))
+  pir_emit_stmt(pe, LSAssign("bs", LLit("null", "0", TString)))
+  let emitted = slice_str(g_p.fn_body.to_string(), before_len, g_p.fn_body.to_string().length())
+  assert_true(!emitted.contains("stored") && !emitted.contains("stores"), "non-RC null release must be no-op:\n" + emitted)
+  assert_true(!emitted.contains("$pion_rc_slot_set") && !emitted.contains("storel 0"), "boxed null release must not overwrite cell:\n" + emitted)
+
+  // 3. SSA hygiene across Native dev, Native release, and Wasm32 (plus valid Wasm encoding).
+  let dev_ssa = emit_qbe_package_multi(cr.pkg, cr.tc, false, false, []).ssa
+  let rel_ssa = emit_qbe_package_multi(cr.pkg, cr.tc, true, false, []).ssa
+  let wasm_ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, false, "wasm32").ssa
+  for pair in [("dev", dev_ssa), ("rel", rel_ssa), ("wasm", wasm_ssa)] {
+    let (label, ssa) = pair
+    assert_true(!ssa.contains("$pion_rc_slot_set"), label + " must not write null into boxed cell:\n" + ssa)
+    assert_true(!ssa.contains("w 4100"), label + " must not allocate boxed cell for immutable pattern var:\n" + ssa)
+    assert_true(!ssa.contains("stored 0,") && !ssa.contains("stores 0,"), label + " must not emit invalid float/double zero store:\n" + ssa)
+  }
+  let _ = emit_wasm_from_ssa(wasm_ssa)
+
+  // 4. Runtime checks in this binary itself.
+  let q1 : Array[() -> Int] = []
+  let r1 = if ca_nr_mk(5) is Some(s) && ca_nr_put(q1, fn() -> Int { s.get().n }) { 1 } else { 2 }
+  assert_eq(r1, 2)
+  assert_eq((q1[0])(), 5)
+
+  let qw : Array[() -> Int] = []
+  let mut idx = 0
+  while ca_nr_mk(10 + idx) is Some(s) && ca_nr_put_at(qw, fn() -> Int { s.get().n }, idx < 2) {
+    idx = idx + 1
+  }
+  assert_eq(idx, 2)
+  assert_eq(qw.length(), 3)
+  assert_eq((qw[0])() + (qw[1])() + (qw[2])(), 33)
+
+  let qg : Array[() -> Int] = []
+  assert_eq(ca_nr_guard(qg), 2)
+  assert_eq((qg[0])(), 7)
+
+  let qm : Array[() -> Int] = []
+  assert_eq(ca_nr_match(qm), 2)
+  assert_eq((qm[0])(), 9)
+  assert_eq(ca_nr_match_is_and(qm), 2)
+  assert_eq((qm[1])(), 11)
+
+  let qc : Array[() -> Int] = []
+  let rc = if ca_nr_mk(3) is Some(a) && ca_nr_mk(4) is Some(b) && ca_nr_put(qc, fn() -> Int { a.get().n + b.get().n }) { 1 } else { 2 }
+  assert_eq(rc, 2)
+  assert_eq((qc[0])(), 7)
+
+  let outer = fn() -> Int {
+    let qn : Array[() -> Int] = []
+    let rn = if ca_nr_mk(15) is Some(s) && ca_nr_put(qn, fn() -> Int { s.get().n }) { 1 } else { 2 }
+    let rni = if ca_nr_mk(20) is Some(s2) && ca_nr_put(qn, fn() -> Int { (fn() -> Int { s2.get().n })() }) { 1 } else { 2 }
+    rn + rni + (qn[0])() + (qn[1])()
+  }
+  assert_eq(outer(), 39)
+
+  let qf : Array[() -> Int] = []
+  let fo : Option[() -> Int] = Some(fn() -> Int { 42 })
+  let rf = if fo is Some(f) && ca_nr_put(qf, fn() -> Int { f() }) { 1 } else { 2 }
+  assert_eq(rf, 2)
+  assert_eq((qf[0])(), 42)
+
+  let qd : Array[() -> Int] = []
+  let dy : Option[dyn CaNullRelVal] = Some(CaNullRelBox::{ n: 21 } as dyn CaNullRelVal)
+  let rd = if dy is Some(d) && ca_nr_put(qd, fn() -> Int { d.get_val() }) { 1 } else { 2 }
+  assert_eq(rd, 2)
+  assert_eq((qd[0])(), 21)
+
+  let qs : Array[() -> Strong[CaNullRelBox]] = []
+  assert_eq(ca_nr_gen_cap(ca_nr_mk(31), qs), 2)
+  assert_eq((qs[0])().get().n, 31)
+  let qstr : Array[() -> String] = []
+  assert_eq(ca_nr_gen_cap(Some("ok"), qstr), 2)
+  assert_eq((qstr[0])(), "ok")
+  let qdbl : Array[() -> Double] = []
+  assert_eq(ca_nr_gen_cap(Some(3.5), qdbl), 2)
+  assert_eq((qdbl[0])(), 3.5)
+  let qflt : Array[() -> Float] = []
+  assert_eq(ca_nr_gen_cap(Some(2.5 as Float), qflt), 2)
+  assert_eq((qflt[0])(), 2.5 as Float)
+
+  // Deterministic release (`SPEC.md §4.1.2`) when not captured by escaping closure.
+  let ws_if : Array[Weak[CaNullRelBox]] = []
+  let track_if = fn(s : Strong[CaNullRelBox]) -> Bool { ws_if.push(s.downgrade()); false }
+  let dead_if = if ca_nr_mk(1) is Some(s) && track_if(s) { false } else { !ws_if[0].is_alive() }
+  assert_true(dead_if, "if else must release pattern binding")
+
+  let ws_w : Array[Weak[CaNullRelBox]] = []
+  let mut wi = 0
+  let track_w = fn(s : Strong[CaNullRelBox]) -> Bool { ws_w.push(s.downgrade()); wi < 2 }
+  while ca_nr_mk(100 + wi) is Some(s) && track_w(s) {
+    wi = wi + 1
+  }
+  assert_eq(ws_w.length(), 3)
+  assert_true(!ws_w[0].is_alive() && !ws_w[1].is_alive() && !ws_w[2].is_alive(), "while else must release pattern bindings")
+
+  assert_true(ca_nr_guard_drop(), "guard else must release pattern binding")
+
+  let ws_m : Array[Weak[CaNullRelBox]] = []
+  let track_m = fn(s : Strong[CaNullRelBox]) -> Bool { ws_m.push(s.downgrade()); false }
+  let dead_m = match 1 {
+    _ if ca_nr_mk(1) is Some(s) && track_m(s) => false
+    _ => !ws_m[0].is_alive()
+  }
+  assert_true(dead_m, "match guard is+&& else must release pattern binding")
+}

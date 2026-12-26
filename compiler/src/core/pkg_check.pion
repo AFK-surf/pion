@@ -1,0 +1,202 @@
+///|
+/// Checking a package again after some of its files changed, from rows kept by
+/// file: of the others only the declarations, initializers and generic bodies are checked.
+/// The rows of a file are `#embed` if it calls a compile-time builtin, `body_row`, those of
+/// `mg_file_edges_new`, then those of `collect_pkg_mg_peff_per_file`. They hold for its text and the declarations of
+/// the package and its imports, and are only kept from a check without diagnostics.
+
+///|
+/// The rows of the files `checked` selects (all if it is empty), `kept` for the others.
+pub fn pkg_check_rows(
+  pkg : Package, tc : TypeChecker, checked : Array[Bool], kept : Array[Array[String]], edges : Map[Int, Array[String]],
+) -> Array[Array[String]] {
+  let out = collect_pkg_mg_peff_per_file(pkg, tc, checked, cached=kept)
+  let embeds : Map[String, Bool] = Map([])
+  for r in tc.embed_reqs { embeds.set(r.span.file, true) }
+  for fi in 0..out.length() {
+    if fi < checked.length() && !checked[fi] { out[fi] = kept[fi]; continue }
+    let rows = if embeds.contains(pkg.files[fi].path) { ["#embed"] } else { [] }
+    if body_row(pkg.files[fi]) is Some(l) { rows.push(l) }
+    for l in edges.get(fi).unwrap_or([]) { rows.push(l) }
+    for l in out[fi] { rows.push(l) }
+    out[fi] = rows
+  }
+  out
+}
+
+///|
+/// The files whose bodies a check has to look at: those `changed`, those with a
+/// thread boundary, which another file can make illegal, and those with calls of
+/// compile-time builtins, all of which are resolved at once.
+pub fn pkg_check_files(changed : Array[Bool], kept : Array[Array[String]]) -> Array[Bool] {
+  let out : Array[Bool] = []
+  for fi in 0..changed.length() {
+    out.push(changed[fi] || str_arr_contains(kept[fi], "#embed") || str_arr_contains(kept[fi], "#mg B") || str_arr_contains(kept[fi], "#mg BD"))
+  }
+  out
+}
+
+///|
+/// By file the row to parse it with (`body_skip.pion`), "" where its bodies are needed.
+pub fn pkg_body_rows(changed : Array[Bool], kept : Array[Array[String]]) -> Array[String] {
+  let out : Array[String] = []
+  for fi, all in pkg_check_files(changed, kept) {
+    let mut row = ""
+    if !all { for l in kept[fi] { if starts_with_str(l, BODY_ROW) { row = l } } }
+    out.push(row)
+  }
+  out
+}
+
+///|
+/// Checks `files`, of which only those `changed` differ from the ones `kept` tells of.
+/// No rows when that does not settle it: a diagnostic, which only a check of every
+/// file words and orders right, or an answer that is not there or no longer holds.
+pub fn pkg_check_again(
+  name : String, files : Array[SourceFile], imported : Array[ImportedPkg], dep_aliases : Array[String],
+  dep_targets : Array[String], changed : Array[Bool], kept : Array[Array[String]], stub~ : Option[String] = None,
+) -> (CheckedPackage, Option[Array[Array[String]]]) {
+  let checked = pkg_check_files(changed, kept)
+  let edges = mg_rows_new(old=match stub { Some(s) => Some((s, changed)); None => None })
+  let cr = check_parsed_files_with_imports_selective(
+    name, files, imported, dep_aliases, dep_targets, true, checked, kept, mg_edges=Some(edges),
+  )
+  if cr.diagnostics.length() > 0 || !skipped_ok(files) || !fn_facts_selective_ok(cr.pkg, cr.tc, checked, kept) {
+    return (cr, None)
+  }
+  let rows = pkg_check_rows(cr.pkg, cr.tc, checked, kept, edges.by_file)
+  (cr, Some(rows))
+}
+
+///|
+/// What the bodies of the generic functions of a checked package ask of their type
+/// arguments. A call of one is judged by it wherever it stands, in a file not checked
+/// now too.
+pub fn pkg_generics_row(cr : CheckedPackage, hash : (String) -> String) -> String {
+  let tc = cr.tc
+  let sb = StringBuilder()
+  let put = fn(fd : FnDecl) -> Unit {
+    let key = span_key(fd.span)
+    sb.write_char('\n')
+    for asked in [tc.eq_tparams, tc.verify_eq_tparams, tc.op_tparams] {
+      sb.write_char('|')
+      if asked.get(key) is Some(ns) { let l = ns.copy(); l.sort(); sb.write_string(l.join(" ")) }
+    }
+    let rows : Array[String] = []
+    for t in tc.map_key_obligations.get(key).unwrap_or([]) { rows.push(ty_to_string(t)) }
+    for o in tc.eq_trait_obligations.get(key).unwrap_or([]) { rows.push(o.trait_name + " " + ty_to_string(o.target_ty)) }
+    for c in tc.cross_params.get(key).unwrap_or([]) { rows.push(c.name + (if c.opaque { "?" } else { "!" })) }
+    rows.sort()
+    sb.write_string(rows.join("|"))
+  }
+  for f in cr.pkg.files {
+    for d in f.decls {
+      match d {
+        DFn(fd) if fd.type_params.length() > 0 => put(fd)
+        DImpl(id) if impl_decl_is_generic(id) => { for md in id.methods { put(md) } }
+        _ => ()
+      }
+    }
+  }
+  hash(sb.to_string())
+}
+
+///|
+/// The files of a package from `pkg_check_again` whose bodies are still unchecked.
+/// They are checked when code is generated from them.
+pub struct PkgRest {
+  cr : CheckedPackage
+  have : Array[Bool]
+  index : Map[String, Int]
+  /// Functions checked before the rest of their file.
+  done : Map[String, Bool]
+  /// The one function to check now, and whether it was met.
+  mut only : Option[Span]
+  mut met : Bool
+  /// `false` once a body is not as the rows of the earlier check vouched for: the
+  /// package then takes a check of every file.
+  mut ok : Bool
+}
+
+///|
+pub fn pkg_rest_new(cr : CheckedPackage, checked : Array[Bool]) -> PkgRest {
+  let index : Map[String, Int] = Map([])
+  for i, f in cr.pkg.files { index.set(f.path, i) }
+  PkgRest::{ cr, have: checked.copy(), index, done: Map([]), only: None, met: false, ok: true }
+}
+
+///|
+pub fn pkg_rest_ok(r : PkgRest) -> Bool { r.ok && skipped_ok(r.cr.pkg.files) }
+
+///|
+/// Whether `d` is not to be checked now. Generic declarations and initializers
+/// have been, in every file.
+fn pkg_rest_skips(r : PkgRest, d : Decl) -> Bool {
+  match d {
+    DFn(fd) => pkg_rest_skips_fn(r, fd)
+    DImpl(id) => impl_decl_is_generic(id)
+    DConst(_) => true
+    DTrait(_) => true
+    _ => r.only is Some(_)
+  }
+}
+
+///|
+fn pkg_rest_skips_fn(r : PkgRest, fd : FnDecl) -> Bool {
+  if fd.type_params.length() > 0 { return true }
+  match r.only {
+    Some(sp) if sp.line == fd.span.line && sp.col == fd.span.col => { r.met = true; false }
+    Some(_) => true
+    None => r.done.length() > 0 && r.done.contains(span_key(fd.span))
+  }
+}
+
+///|
+/// Every body of the files `paths` is needed.
+fn pkg_rest_need(r : PkgRest, paths : Array[String]) -> Unit {
+  let now = Array::make(r.have.length(), false)
+  let mut some = false
+  for path in paths {
+    match r.index.get(path) {
+      Some(i) if !r.have[i] => {
+        r.have[i] = true
+        now[i] = true
+        some = true
+      }
+      _ => ()
+    }
+  }
+  if some { pkg_rest_check(r, now) }
+}
+
+///|
+/// The body of `fd` is needed.
+fn pkg_rest_need_fn(r : PkgRest, fd : FnDecl) -> Unit {
+  if fd.type_params.length() > 0 { return }
+  match r.index.get(fd.span.file) {
+    Some(i) if !r.have[i] => {
+      let key = span_key(fd.span)
+      if r.done.contains(key) { return }
+      r.done.set(key, true)
+      let now = Array::make(r.have.length(), false)
+      now[i] = true
+      r.only = Some(fd.span)
+      r.met = false
+      pkg_rest_check(r, now)
+      r.only = None
+      if !r.met { pkg_rest_need(r, [fd.span.file]) }
+    }
+    _ => ()
+  }
+}
+
+///|
+fn pkg_rest_check(r : PkgRest, now : Array[Bool]) -> Unit {
+  let tc = r.cr.tc
+  let embeds = tc.embed_reqs.length()
+  // Every generic body has been checked: what the uses so far ask for is settled.
+  tc.eq_uses.truncate(0)
+  tc.generic_call_sites.truncate(0)
+  let _ = tc_check_pass3_and_finish(r.cr.pkg, tc, now, false, false, None, Map([]), [], false, true, rest=Some(r))
+  if tc.diagnostics.length() > 0 || tc.fn_facts.missing || tc.embed_reqs.length() != embeds { r.ok = false }
+}

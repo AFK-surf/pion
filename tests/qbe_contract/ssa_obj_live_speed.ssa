@@ -1,0 +1,435 @@
+# E184 contract tests:
+#   - ssa.c single_def_dominates_uses / philive / phiins boundaries
+#   - arm64 me_compute_gpr_out reverse-RPO liveness over nested loops / back-edges
+#   - live.c contiguous BSet pool with >64 temps (bnt >= 2) across blocks
+
+# (a) Same-block use-before-def after promote():
+# %s has ndef == 1 (only storew in @loop) and nuse == 1 (loadw in @loop BEFORE storew).
+# single_def_dominates_uses MUST return 0 (u->u.ins < v->def) so phiins inserts a phi at @loop.
+export function w $e184_ssa_sameblk_ubd(w %n) {
+@start
+	%s =l alloc4 4
+	%i0 =w copy 0
+	%sum0 =w copy 0
+	jmp @loop
+@loop
+	%i =w phi @start %i0, @cont %i1
+	%sum =w phi @start %sum0, @cont %sum1
+	%old =w loadw %s
+	%nv =w add %i, 7
+	storew %nv, %s
+	%nz =w cnew %i, 0
+	jnz %nz, @use, @skip
+@use
+	%sum_u =w add %sum, %old
+	jmp @cont
+@skip
+	jmp @cont
+@cont
+	%sum1 =w phi @use %sum_u, @skip %sum
+	%i1 =w add %i, 1
+	%c =w csltw %i1, %n
+	jnz %c, @loop, @exit
+@exit
+	ret %sum1
+}
+
+# (b) Same-block self-reference in a loop: %x =w add %x, 1 (ndef == 1, u->u.ins == v->def).
+# %x is upward-exposed and live across the back-edge; single_def_dominates_uses MUST return 0
+# (u->u.ins <= v->def) so phiins inserts a phi at @loop and renblk renames the self-use.
+export function w $e184_ssa_self_ref(w %n) {
+@start
+	%i0 =w copy 0
+	jmp @loop
+@loop
+	%i =w phi @start %i0, @loop %i1
+	%x =w add %x, 1
+	%i1 =w add %i, 1
+	%c =w csltw %i1, %n
+	jnz %c, @loop, @exit
+@exit
+	ret 42
+}
+
+# (c) Cross-block non-dominating single-def after promote():
+# %s is defined only in @then and used in @merge (!dom(@then, @merge)).
+# single_def_dominates_uses MUST return 0 so phiins inserts a phi at @merge.
+export function w $e184_ssa_crossblk_nondom(w %cond, w %v) {
+@start
+	%s =l alloc4 4
+	jnz %cond, @then, @else
+@then
+	%v1 =w add %v, 100
+	storew %v1, %s
+	jmp @merge
+@else
+	jmp @merge
+@merge
+	%loaded =w loadw %s
+	jnz %cond, @ret_loaded, @ret_default
+@ret_loaded
+	ret %loaded
+@ret_default
+	ret 99
+}
+
+# (d) Valid self-loop phi edge (p->blk[a] == db):
+# %next is defined in @loop and feeds @loop's own phi along back-edge @loop -> @loop.
+# Valid SSA: must pass ssacheck and compute exact loop sum without extra renaming.
+export function w $e184_ssa_selfloop_phi(w %n, w %init) {
+@start
+	%i0 =w copy 0
+	jmp @loop
+@loop
+	%i =w phi @start %i0, @loop %i1
+	%acc =w phi @start %init, @loop %next
+	%next =w add %acc, %i
+	%i1 =w add %i, 1
+	%c =w csltw %i1, %n
+	jnz %c, @loop, @exit
+@exit
+	ret %next
+}
+
+# (e) Mixed promote() multi-def (ndef > 1) and dominating single-def SSA temps:
+# %slot has 3 defs across @start, @even, @odd while %k0..%k7 are valid dominating single-defs.
+# Exercises the reduced philive slots path and mixed phi insertion.
+export function w $e184_ssa_mixed_promote(w %n, w %base) {
+@start
+	%slot =l alloc4 4
+	%k0 =w add %base, 1
+	%k1 =w add %base, 2
+	%k2 =w add %base, 3
+	%k3 =w add %base, 5
+	storew %k0, %slot
+	%i0 =w copy 0
+	jmp @hdr
+@hdr
+	%i =w phi @start %i0, @latch %i1
+	%c =w csltw %i, %n
+	jnz %c, @body, @done
+@body
+	%cur =w loadw %slot
+	%bit =w and %i, 1
+	jnz %bit, @odd, @even
+@even
+	%e1 =w add %cur, %k1
+	%e2 =w add %e1, %k2
+	storew %e2, %slot
+	jmp @latch
+@odd
+	%o1 =w add %cur, %k3
+	storew %o1, %slot
+	jmp @latch
+@latch
+	%i1 =w add %i, 1
+	jmp @hdr
+@done
+	%res =w loadw %slot
+	%fin =w add %res, %k0
+	ret %fin
+}
+
+# (f) Multi-level nested CFG / loop back-edges for arm64 me_compute_gpr_out reverse-RPO fixpoint:
+# Live GPRs span outer loop, inner loop, conditional diamond, and external call.
+export function l $e184_arm64_rpo_liveness(l %outer_n, l %inner_n, l %a, l %b, l %c) {
+@start
+	%acc0 =l copy 0
+	%oi0 =l copy 0
+	jmp @outer_hdr
+@outer_hdr
+	%oi =l phi @start %oi0, @outer_latch %oi1
+	%acc =l phi @start %acc0, @outer_latch %acc_out
+	%oc =w csltl %oi, %outer_n
+	jnz %oc, @outer_body, @exit
+@outer_body
+	%ii0 =l copy 0
+	%sub0 =l copy %acc
+	jmp @inner_hdr
+@inner_hdr
+	%ii =l phi @outer_body %ii0, @inner_latch %ii1
+	%sub =l phi @outer_body %sub0, @inner_latch %sub_next
+	%ic =w csltl %ii, %inner_n
+	jnz %ic, @inner_body, @outer_after_inner
+@inner_body
+	%parity =l and %ii, 1
+	%p0 =w ceql %parity, 0
+	jnz %p0, @branch_a, @branch_b
+@branch_a
+	%t1 =l add %sub, %a
+	%t2 =l add %t1, %oi
+	jmp @inner_latch
+@branch_b
+	%t3 =l call $e184_helper(l %sub, l %b)
+	%t4 =l xor %t3, %c
+	jmp @inner_latch
+@inner_latch
+	%sub_next =l phi @branch_a %t2, @branch_b %t4
+	%ii1 =l add %ii, 1
+	jmp @inner_hdr
+@outer_after_inner
+	%acc_out =l add %sub, %c
+	jmp @outer_latch
+@outer_latch
+	%oi1 =l add %oi, 1
+	jmp @outer_hdr
+@exit
+	ret %acc
+}
+
+# (g) >64 live temps (bnt >= 2) across blocks and loop back-edge for live.c contiguous BSet pool:
+# Loads 70 values before a loop/branch and consumes all 70 across subsequent blocks.
+export function l $e184_live_pool_gt64(l %arr, w %cond) {
+@start
+	%p0 =l add %arr, 0
+	%v0 =l loadl %p0
+	%p1 =l add %arr, 8
+	%v1 =l loadl %p1
+	%p2 =l add %arr, 16
+	%v2 =l loadl %p2
+	%p3 =l add %arr, 24
+	%v3 =l loadl %p3
+	%p4 =l add %arr, 32
+	%v4 =l loadl %p4
+	%p5 =l add %arr, 40
+	%v5 =l loadl %p5
+	%p6 =l add %arr, 48
+	%v6 =l loadl %p6
+	%p7 =l add %arr, 56
+	%v7 =l loadl %p7
+	%p8 =l add %arr, 64
+	%v8 =l loadl %p8
+	%p9 =l add %arr, 72
+	%v9 =l loadl %p9
+	%p10 =l add %arr, 80
+	%v10 =l loadl %p10
+	%p11 =l add %arr, 88
+	%v11 =l loadl %p11
+	%p12 =l add %arr, 96
+	%v12 =l loadl %p12
+	%p13 =l add %arr, 104
+	%v13 =l loadl %p13
+	%p14 =l add %arr, 112
+	%v14 =l loadl %p14
+	%p15 =l add %arr, 120
+	%v15 =l loadl %p15
+	%p16 =l add %arr, 128
+	%v16 =l loadl %p16
+	%p17 =l add %arr, 136
+	%v17 =l loadl %p17
+	%p18 =l add %arr, 144
+	%v18 =l loadl %p18
+	%p19 =l add %arr, 152
+	%v19 =l loadl %p19
+	%p20 =l add %arr, 160
+	%v20 =l loadl %p20
+	%p21 =l add %arr, 168
+	%v21 =l loadl %p21
+	%p22 =l add %arr, 176
+	%v22 =l loadl %p22
+	%p23 =l add %arr, 184
+	%v23 =l loadl %p23
+	%p24 =l add %arr, 192
+	%v24 =l loadl %p24
+	%p25 =l add %arr, 200
+	%v25 =l loadl %p25
+	%p26 =l add %arr, 208
+	%v26 =l loadl %p26
+	%p27 =l add %arr, 216
+	%v27 =l loadl %p27
+	%p28 =l add %arr, 224
+	%v28 =l loadl %p28
+	%p29 =l add %arr, 232
+	%v29 =l loadl %p29
+	%p30 =l add %arr, 240
+	%v30 =l loadl %p30
+	%p31 =l add %arr, 248
+	%v31 =l loadl %p31
+	%p32 =l add %arr, 256
+	%v32 =l loadl %p32
+	%p33 =l add %arr, 264
+	%v33 =l loadl %p33
+	%p34 =l add %arr, 272
+	%v34 =l loadl %p34
+	%p35 =l add %arr, 280
+	%v35 =l loadl %p35
+	%p36 =l add %arr, 288
+	%v36 =l loadl %p36
+	%p37 =l add %arr, 296
+	%v37 =l loadl %p37
+	%p38 =l add %arr, 304
+	%v38 =l loadl %p38
+	%p39 =l add %arr, 312
+	%v39 =l loadl %p39
+	%p40 =l add %arr, 320
+	%v40 =l loadl %p40
+	%p41 =l add %arr, 328
+	%v41 =l loadl %p41
+	%p42 =l add %arr, 336
+	%v42 =l loadl %p42
+	%p43 =l add %arr, 344
+	%v43 =l loadl %p43
+	%p44 =l add %arr, 352
+	%v44 =l loadl %p44
+	%p45 =l add %arr, 360
+	%v45 =l loadl %p45
+	%p46 =l add %arr, 368
+	%v46 =l loadl %p46
+	%p47 =l add %arr, 376
+	%v47 =l loadl %p47
+	%p48 =l add %arr, 384
+	%v48 =l loadl %p48
+	%p49 =l add %arr, 392
+	%v49 =l loadl %p49
+	%p50 =l add %arr, 400
+	%v50 =l loadl %p50
+	%p51 =l add %arr, 408
+	%v51 =l loadl %p51
+	%p52 =l add %arr, 416
+	%v52 =l loadl %p52
+	%p53 =l add %arr, 424
+	%v53 =l loadl %p53
+	%p54 =l add %arr, 432
+	%v54 =l loadl %p54
+	%p55 =l add %arr, 440
+	%v55 =l loadl %p55
+	%p56 =l add %arr, 448
+	%v56 =l loadl %p56
+	%p57 =l add %arr, 456
+	%v57 =l loadl %p57
+	%p58 =l add %arr, 464
+	%v58 =l loadl %p58
+	%p59 =l add %arr, 472
+	%v59 =l loadl %p59
+	%p60 =l add %arr, 480
+	%v60 =l loadl %p60
+	%p61 =l add %arr, 488
+	%v61 =l loadl %p61
+	%p62 =l add %arr, 496
+	%v62 =l loadl %p62
+	%p63 =l add %arr, 504
+	%v63 =l loadl %p63
+	%p64 =l add %arr, 512
+	%v64 =l loadl %p64
+	%p65 =l add %arr, 520
+	%v65 =l loadl %p65
+	%p66 =l add %arr, 528
+	%v66 =l loadl %p66
+	%p67 =l add %arr, 536
+	%v67 =l loadl %p67
+	%p68 =l add %arr, 544
+	%v68 =l loadl %p68
+	%p69 =l add %arr, 552
+	%v69 =l loadl %p69
+	jnz %cond, @left, @right
+@left
+	%a0 =l add %v0, %v1
+	%a1 =l add %a0, %v2
+	%a2 =l add %a1, %v3
+	%a3 =l add %a2, %v4
+	%a4 =l add %a3, %v5
+	%a5 =l add %a4, %v6
+	%a6 =l add %a5, %v7
+	%a7 =l add %a6, %v8
+	%a8 =l add %a7, %v9
+	%a9 =l add %a8, %v10
+	%a10 =l add %a9, %v11
+	%a11 =l add %a10, %v12
+	%a12 =l add %a11, %v13
+	%a13 =l add %a12, %v14
+	%a14 =l add %a13, %v15
+	%a15 =l add %a14, %v16
+	%a16 =l add %a15, %v17
+	%a17 =l add %a16, %v18
+	%a18 =l add %a17, %v19
+	%a19 =l add %a18, %v20
+	%a20 =l add %a19, %v21
+	%a21 =l add %a20, %v22
+	%a22 =l add %a21, %v23
+	%a23 =l add %a22, %v24
+	%a24 =l add %a23, %v25
+	%a25 =l add %a24, %v26
+	%a26 =l add %a25, %v27
+	%a27 =l add %a26, %v28
+	%a28 =l add %a27, %v29
+	%a29 =l add %a28, %v30
+	%a30 =l add %a29, %v31
+	%a31 =l add %a30, %v32
+	%a32 =l add %a31, %v33
+	%a33 =l add %a32, %v34
+	jmp @merge
+@right
+	%b0 =l sub %v0, %v1
+	%b1 =l add %b0, %v2
+	%b2 =l add %b1, %v3
+	%b3 =l add %b2, %v4
+	%b4 =l add %b3, %v5
+	%b5 =l add %b4, %v6
+	%b6 =l add %b5, %v7
+	%b7 =l add %b6, %v8
+	%b8 =l add %b7, %v9
+	%b9 =l add %b8, %v10
+	%b10 =l add %b9, %v11
+	%b11 =l add %b10, %v12
+	%b12 =l add %b11, %v13
+	%b13 =l add %b12, %v14
+	%b14 =l add %b13, %v15
+	%b15 =l add %b14, %v16
+	%b16 =l add %b15, %v17
+	%b17 =l add %b16, %v18
+	%b18 =l add %b17, %v19
+	%b19 =l add %b18, %v20
+	%b20 =l add %b19, %v21
+	%b21 =l add %b20, %v22
+	%b22 =l add %b21, %v23
+	%b23 =l add %b22, %v24
+	%b24 =l add %b23, %v25
+	%b25 =l add %b24, %v26
+	%b26 =l add %b25, %v27
+	%b27 =l add %b26, %v28
+	%b28 =l add %b27, %v29
+	%b29 =l add %b28, %v30
+	%b30 =l add %b29, %v31
+	%b31 =l add %b30, %v32
+	%b32 =l add %b31, %v33
+	%b33 =l add %b32, %v34
+	jmp @merge
+@merge
+	%m0 =l phi @left %a33, @right %b33
+	%c0 =l add %m0, %v35
+	%c1 =l add %c0, %v36
+	%c2 =l add %c1, %v37
+	%c3 =l add %c2, %v38
+	%c4 =l add %c3, %v39
+	%c5 =l add %c4, %v40
+	%c6 =l add %c5, %v41
+	%c7 =l add %c6, %v42
+	%c8 =l add %c7, %v43
+	%c9 =l add %c8, %v44
+	%c10 =l add %c9, %v45
+	%c11 =l add %c10, %v46
+	%c12 =l add %c11, %v47
+	%c13 =l add %c12, %v48
+	%c14 =l add %c13, %v49
+	%c15 =l add %c14, %v50
+	%c16 =l add %c15, %v51
+	%c17 =l add %c16, %v52
+	%c18 =l add %c17, %v53
+	%c19 =l add %c18, %v54
+	%c20 =l add %c19, %v55
+	%c21 =l add %c20, %v56
+	%c22 =l add %c21, %v57
+	%c23 =l add %c22, %v58
+	%c24 =l add %c23, %v59
+	%c25 =l add %c24, %v60
+	%c26 =l add %c25, %v61
+	%c27 =l add %c26, %v62
+	%c28 =l add %c27, %v63
+	%c29 =l add %c28, %v64
+	%c30 =l add %c29, %v65
+	%c31 =l add %c30, %v66
+	%c32 =l add %c31, %v67
+	%c33 =l add %c32, %v68
+	%c34 =l add %c33, %v69
+	ret %c34
+}

@@ -1,0 +1,470 @@
+// Adversarial E2E suite for `match obj.mut_field` anchored at an immutable root
+// and for `mut`-field call arguments beside plain `mut` locals:
+//   P. sound elisions (no arm / callee touches the field) keep exact results;
+//   M. every arm that may release the scrutinee field keeps the pin: direct and
+//      aliasing writes, `mut` / shared callees, closures, trait methods,
+//      container releases, `let mut` roots, a >62-arm match, or-patterns,
+//      `__` names and a two-level `mut` chain;
+//   K. `call(obj.mut_field, mut local)` keeps the pin when the callee overwrites
+//      that field, the field itself goes `mut`, or the argument hangs off the
+//      `mut` local.
+// Every negative case overwrites the field (its only owner) and then reads the
+// old binding through a runtime string concatenation, so an unsound elision is
+// a heap-use-after-free under ASan.
+
+enum Eng {
+  Wiped
+  Key(String)
+  Alt(String)
+}
+
+struct Keys {
+  mut eng : Eng
+  mut mf : String
+  mut n : Int
+}
+
+struct Outer {
+  mut inner : Keys
+}
+
+trait Wiper {
+  fn wipe(self : Self, k : Keys) -> Int
+}
+
+struct HardWipe {
+  tag : Int
+}
+
+impl Wiper for HardWipe {
+  fn wipe(self : HardWipe, k : Keys) -> Int {
+    k.eng = Eng::Wiped
+    self.tag
+  }
+}
+
+fn mk(tag : String, i : Int) -> String {
+  tag + "-" + i.to_string() + "-payload-0123456789abcdefghijklmnop"
+}
+
+fn rd(s : String) -> Int {
+  let t = s + "!"
+  t.length()
+}
+
+fn keys(i : Int) -> Keys {
+  if i < 0 { return keys(0 - i) }
+  Keys::{ eng: Eng::Key(mk("eng", i)), mf: mk("mf", i), n: i }
+}
+
+fn fill(k : String, mut buf : Bytes, i : Int) -> Int {
+  if i < 0 { return fill(k, mut buf, 0 - i) }
+  buf[i & 7] = ((k.length() + i) & 0xFF).to_byte()
+  rd(k) + (buf[i & 7].to_int() & 1)
+}
+
+// --- P: sound elisions ------------------------------------------------------
+
+fn p1(ks : Keys, mut buf : Bytes, i : Int) -> Int {
+  match ks.eng {
+    Eng::Key(k) => fill(k, mut buf, i)
+    Eng::Alt(k) => rd(k)
+    Eng::Wiped => 0
+  }
+}
+
+fn p2(ks : Keys, mut buf : Bytes, i : Int) -> Int {
+  fill(ks.mf, mut buf, i) + rd(ks.mf)
+}
+
+fn p3(ks : Keys, i : Int) -> Int {
+  match ks.eng {
+    Eng::Key(k) => {
+      ks.n = ks.n + i
+      ks.mf = mk("p3", i)
+      rd(k) + ks.n
+    }
+    _ => 0
+  }
+}
+
+// --- M: arms that may release the scrutinee field ---------------------------
+
+fn m1(ks : Keys, i : Int) -> Int {
+  match ks.eng {
+    Eng::Key(k) => {
+      ks.eng = Eng::Alt(mk("m1", i))
+      rd(k) * 3
+    }
+    _ => 0
+  }
+}
+
+fn m1_alias(ks : Keys, alias : Keys, i : Int) -> Int {
+  match ks.eng {
+    Eng::Key(k) => {
+      alias.eng = Eng::Wiped
+      rd(k) * 5 + i
+    }
+    _ => 0
+  }
+}
+
+fn wipe_shared(k : Keys, i : Int) -> Int {
+  if i < 0 { return wipe_shared(k, 0 - i) }
+  k.eng = Eng::Alt(mk("wipe_shared", i))
+  i
+}
+
+fn wipe_mut(mut k : Keys, i : Int) -> Int {
+  if i < 0 { return wipe_mut(mut k, 0 - i) }
+  k.eng = Eng::Wiped
+  i
+}
+
+fn m2(ks : Keys, i : Int) -> Int {
+  match ks.eng {
+    Eng::Key(k) => {
+      let w = wipe_shared(ks, i)
+      rd(k) * 7 + w
+    }
+    _ => 0
+  }
+}
+
+fn m2_mut(ks : Keys, i : Int) -> Int {
+  let mut alias = ks
+  match ks.eng {
+    Eng::Key(k) => {
+      let w = wipe_mut(mut alias, i)
+      rd(k) * 11 + w
+    }
+    _ => 0
+  }
+}
+
+fn m3_closure(ks : Keys, i : Int) -> Int {
+  let f = fn() -> Int {
+    ks.eng = Eng::Wiped
+    i
+  }
+  match ks.eng {
+    Eng::Key(k) => {
+      let w = f()
+      rd(k) * 13 + w
+    }
+    _ => 0
+  }
+}
+
+fn m3_trait[W : Wiper](ks : Keys, w : W) -> Int {
+  match ks.eng {
+    Eng::Key(k) => {
+      let t = w.wipe(ks)
+      rd(k) * 17 + t
+    }
+    _ => 0
+  }
+}
+
+fn m4_pop(arr : Array[Keys], i : Int) -> Int {
+  let ks = arr[arr.length() - 1]
+  match ks.eng {
+    Eng::Key(k) => {
+      let _ = arr.pop()
+      rd(k) * 19 + i
+    }
+    _ => 0
+  }
+}
+
+fn m4_remove(m : Map[Int, Keys], i : Int) -> Int {
+  match m.get(i) {
+    Some(ks) =>
+    match ks.eng {
+      Eng::Key(k) => {
+        let _ = m.remove(i)
+        rd(k) * 23
+      }
+      _ => 0
+    }
+    None => 0
+  }
+}
+
+fn m5_let_mut(i : Int) -> Int {
+  let mut ks = keys(i)
+  match ks.eng {
+    Eng::Key(k) => {
+      ks = keys(i + 1)
+      rd(k) * 29 + ks.n
+    }
+    _ => 0
+  }
+}
+
+fn m6_dest(ks : Keys, i : Int) -> Int {
+  let mut out = mk("m6", i)
+  out = match ks.eng {
+    Eng::Key(k) => {
+      ks.eng = Eng::Wiped
+      k + "+" + out
+    }
+    _ => out
+  }
+  rd(out)
+}
+
+fn m7_or(ks : Keys, i : Int) -> Int {
+  match ks.eng {
+    Eng::Key(k) | Eng::Alt(k) => {
+      ks.eng = Eng::Wiped
+      rd(k) * 31 + i
+    }
+    Eng::Wiped => 0
+  }
+}
+
+fn m8_dunder(__ks : Keys, i : Int) -> Int {
+  match __ks.eng {
+    Eng::Key(k) => {
+      __ks.eng = Eng::Wiped
+      rd(k) * 37 + i
+    }
+    _ => 0
+  }
+}
+
+fn m9_two_level(o : Outer, i : Int) -> Int {
+  match o.inner.eng {
+    Eng::Key(k) => {
+      o.inner = keys(i + 100)
+      rd(k) * 41
+    }
+    _ => 0
+  }
+}
+
+// --- K: `mut`-field arguments beside plain `mut` locals ---------------------
+
+fn swap_mf(s : String, mut buf : Bytes, other : Keys, i : Int) -> Int {
+  if i < 0 { return swap_mf(s, mut buf, other, 0 - i) }
+  other.mf = mk("swap", i)
+  buf[0] = (1).to_byte()
+  rd(s) * 43 + rd(other.mf)
+}
+
+fn swap_via_mut(s : String, mut k : Keys, i : Int) -> Int {
+  if i < 0 { return swap_via_mut(s, mut k, 0 - i) }
+  k.mf = mk("swapmut", i)
+  rd(s) * 47 + rd(k.mf)
+}
+
+fn rebind_str(s : String, mut t : String, i : Int) -> Int {
+  if i < 0 { return rebind_str(s, mut t, 0 - i) }
+  t = mk("rebind", i)
+  rd(s) * 53 + rd(t)
+}
+
+fn rebind_keys(s : String, mut k : Keys, i : Int) -> Int {
+  if i < 0 { return rebind_keys(s, mut k, 0 - i) }
+  k = keys(i + 7)
+  rd(s) * 59 + k.n
+}
+
+fn k1(ks : Keys, mut buf : Bytes, i : Int) -> Int {
+  swap_mf(ks.mf, mut buf, ks, i)
+}
+
+fn k2(ks : Keys, i : Int) -> Int {
+  let mut alias = ks
+  swap_via_mut(ks.mf, mut alias, i)
+}
+
+// The same field object passed `mut` through an alias of the root: the callee
+// rebinds it, releasing the value the first argument borrowed.
+fn k3(ks : Keys, i : Int) -> Int {
+  let mut lk = ks
+  rebind_str(ks.mf, mut lk.mf, i) + rd(ks.mf)
+}
+
+// The argument hangs off a borrowed copy of the `mut` local the callee rebinds
+// (`r.mf` beside `mut r` itself is rejected by E_VERIFY_ALIASING).
+fn k4(i : Int) -> Int {
+  let mut r = keys(i)
+  let v = r
+  rebind_keys(v.mf, mut r, i) + rd(v.mf) + r.n
+}
+
+// A `let mut` buffer (not a parameter) beside the `mut` field, as in `mask_ok`.
+fn k5(ks : Keys, i : Int) -> Int {
+  let mut buf = Bytes::new(8)
+  fill(ks.mf, mut buf, i) + buf[i & 7].to_int()
+}
+
+// A >62-arm match over the `mut` field (generated below), one arm overwriting it.
+enum Big {
+  V0(String)
+  V1(String)
+  V2(String)
+  V3(String)
+  V4(String)
+  V5(String)
+  V6(String)
+  V7(String)
+  V8(String)
+  V9(String)
+  V10(String)
+  V11(String)
+  V12(String)
+  V13(String)
+  V14(String)
+  V15(String)
+  V16(String)
+  V17(String)
+  V18(String)
+  V19(String)
+  V20(String)
+  V21(String)
+  V22(String)
+  V23(String)
+  V24(String)
+  V25(String)
+  V26(String)
+  V27(String)
+  V28(String)
+  V29(String)
+  V30(String)
+  V31(String)
+  V32(String)
+  V33(String)
+  V34(String)
+  V35(String)
+  V36(String)
+  V37(String)
+  V38(String)
+  V39(String)
+  V40(String)
+  V41(String)
+  V42(String)
+  V43(String)
+  V44(String)
+  V45(String)
+  V46(String)
+  V47(String)
+  V48(String)
+  V49(String)
+  V50(String)
+  V51(String)
+  V52(String)
+  V53(String)
+  V54(String)
+  V55(String)
+  V56(String)
+  V57(String)
+  V58(String)
+  V59(String)
+  V60(String)
+  V61(String)
+  V62(String)
+  V63(String)
+}
+
+struct BigBox {
+  mut big : Big
+}
+
+fn m10_big(bb : BigBox, i : Int) -> Int {
+  let r = match bb.big {
+    Big::V0(s) => rd(s) + 0
+    Big::V1(s) => rd(s) + 1
+    Big::V2(s) => rd(s) + 2
+    Big::V3(s) => rd(s) + 3
+    Big::V4(s) => rd(s) + 4
+    Big::V5(s) => rd(s) + 5
+    Big::V6(s) => rd(s) + 6
+    Big::V7(s) => rd(s) + 7
+    Big::V8(s) => rd(s) + 8
+    Big::V9(s) => rd(s) + 9
+    Big::V10(s) => rd(s) + 10
+    Big::V11(s) => rd(s) + 11
+    Big::V12(s) => rd(s) + 12
+    Big::V13(s) => rd(s) + 13
+    Big::V14(s) => rd(s) + 14
+    Big::V15(s) => rd(s) + 15
+    Big::V16(s) => rd(s) + 16
+    Big::V17(s) => rd(s) + 17
+    Big::V18(s) => rd(s) + 18
+    Big::V19(s) => rd(s) + 19
+    Big::V20(s) => rd(s) + 20
+    Big::V21(s) => rd(s) + 21
+    Big::V22(s) => rd(s) + 22
+    Big::V23(s) => rd(s) + 23
+    Big::V24(s) => rd(s) + 24
+    Big::V25(s) => rd(s) + 25
+    Big::V26(s) => rd(s) + 26
+    Big::V27(s) => rd(s) + 27
+    Big::V28(s) => rd(s) + 28
+    Big::V29(s) => rd(s) + 29
+    Big::V30(s) => rd(s) + 30
+    Big::V31(s) => rd(s) + 31
+    Big::V32(s) => rd(s) + 32
+    Big::V33(s) => rd(s) + 33
+    Big::V34(s) => rd(s) + 34
+    Big::V35(s) => rd(s) + 35
+    Big::V36(s) => rd(s) + 36
+    Big::V37(s) => rd(s) + 37
+    Big::V38(s) => rd(s) + 38
+    Big::V39(s) => rd(s) + 39
+    Big::V40(s) => rd(s) + 40
+    Big::V41(s) => rd(s) + 41
+    Big::V42(s) => rd(s) + 42
+    Big::V43(s) => rd(s) + 43
+    Big::V44(s) => rd(s) + 44
+    Big::V45(s) => rd(s) + 45
+    Big::V46(s) => rd(s) + 46
+    Big::V47(s) => rd(s) + 47
+    Big::V48(s) => rd(s) + 48
+    Big::V49(s) => rd(s) + 49
+    Big::V50(s) => rd(s) + 50
+    Big::V51(s) => rd(s) + 51
+    Big::V52(s) => rd(s) + 52
+    Big::V53(s) => rd(s) + 53
+    Big::V54(s) => rd(s) + 54
+    Big::V55(s) => rd(s) + 55
+    Big::V56(s) => rd(s) + 56
+    Big::V57(s) => rd(s) + 57
+    Big::V58(s) => rd(s) + 58
+    Big::V59(s) => rd(s) + 59
+    Big::V60(s) => rd(s) + 60
+    Big::V61(s) => rd(s) + 61
+    Big::V62(s) => rd(s) + 62
+    Big::V63(s) => {
+      bb.big = Big::V0(mk("big", i))
+      rd(s) * 61
+    }
+  }
+  r + i
+}
+
+pub fn main(world : World) -> Int {
+  let mut acc = 0
+  let mut buf = Bytes::new(8)
+  let mut i = 0
+  while i < 4 {
+    let ks = keys(i)
+    acc = acc + p1(ks, mut buf, i) + p2(ks, mut buf, i) + p3(ks, i)
+    acc = acc + m1(keys(i), i) + m1_alias(ks, ks, i) + m2(keys(i), i) + m2_mut(keys(i), i)
+    acc = acc + m3_closure(keys(i), i) + m3_trait(keys(i), HardWipe::{ tag: i })
+    acc = acc + m4_pop([keys(i), keys(i + 1)], i)
+    let mp : Map[Int, Keys] = Map([])
+    mp.set(i, keys(i))
+    acc = acc + m4_remove(mp, i) + m5_let_mut(i) + m6_dest(keys(i), i) + m7_or(keys(i), i)
+    acc = acc + m8_dunder(keys(i), i) + m9_two_level(Outer::{ inner: keys(i) }, i)
+    acc = acc + k1(keys(i), mut buf, i) + k2(keys(i), i) + k3(keys(i), i) + k4(i) + k5(keys(i), i)
+    acc = acc + m10_big(BigBox::{ big: Big::V63(mk("v63", i)) }, i) + m10_big(BigBox::{ big: Big::V5(mk("v5", i)) }, i)
+    i = i + 1
+  }
+  io_println(world, "rc_match_mut_field ok:" + (acc + buf[0].to_int()).to_string())
+  0
+}

@@ -1,0 +1,310 @@
+// Adversarial E2E suite for non-flat RC array-element borrowing (`borrow_oi.pion`).
+// Every negative case forces the borrowed element's backing string to be read via
+// runtime string concatenation AFTER the array slot is overwritten/cleared/dropped,
+// so any unsound borrow triggers heap-use-after-free under ASan.
+
+struct Node {
+  v : Int
+  s : String
+}
+
+struct Tree {
+  mut kids : Array[Node]
+}
+
+struct Wrap {
+  v : Node
+}
+
+fn mk_node(i : Int) -> Node {
+  Node::{ v: i, s: "node-" + i.to_string() + "-payload-0123456789abcdef" }
+}
+
+fn mk_tree(n : Int) -> Tree {
+  let xs : Array[Node] = []
+  let mut i = 0
+  while i < n {
+    xs.push(mk_node(i + 1))
+    i = i + 1
+  }
+  Tree::{ kids: xs }
+}
+
+fn read_str(n : Node) -> Int {
+  let t = n.s + "!"
+  t.length() + n.v
+}
+
+// --- Positive cases (borrowed without RC) ---
+
+fn pos_push_growth() -> Int {
+  let t = mk_tree(4)
+  let mut acc = 0
+  let mut i = 0
+  while i < 4 {
+    let c = t.kids[i]
+    t.kids.push(mk_node(100 + i))
+    t.kids.push(mk_node(200 + i))
+    acc = acc + read_str(c)
+    i = i + 1
+  }
+  acc + t.kids.length()
+}
+
+fn pos_swap_reverse_sort() -> Int {
+  let t = mk_tree(5)
+  let ss = ["zeta", "alpha", "mid", "beta"]
+  let nums = [10, 20, 30, 40, 50]
+  let mut acc = 0
+  for c in t.kids {
+    t.kids.swap(0, 4)
+    t.kids.reverse()
+    ss.sort()
+    let _ = nums.pop()
+    acc = acc + read_str(c)
+  }
+  acc + ss[0].length()
+}
+
+fn pos_escape_return_and_store() -> Int {
+  let t = mk_tree(4)
+  let out : Array[Wrap] = []
+  let mut found : Option[Node] = None
+  for c in t.kids {
+    out.push(Wrap::{ v: c })
+    if c.v == 3 {
+      found = Some(c)
+    }
+  }
+  t.kids.clear()
+  let mut acc = 0
+  for w in out {
+    acc = acc + read_str(w.v)
+  }
+  match found {
+    Some(n) => acc + read_str(n)
+    None => acc
+  }
+}
+
+fn pos_map_int() -> Int {
+  let t = mk_tree(4)
+  let m : Map[Int, Int] = Map([(1, 10), (2, 20), (3, 30), (4, 40)])
+  let mut acc = 0
+  for c in t.kids {
+    acc = acc + m.get(c.v).unwrap_or(0) + read_str(c)
+  }
+  acc
+}
+
+// --- Adversarial negative cases (must retain; UAF under ASan if borrowed) ---
+
+fn neg_set_overwrite() -> Int {
+  let t = mk_tree(3)
+  let mut acc = 0
+  for c in t.kids {
+    t.kids[0] = mk_node(99)
+    acc = acc + read_str(c)
+  }
+  acc
+}
+
+fn neg_pop_remove() -> Int {
+  let t = mk_tree(4)
+  let mut acc = 0
+  let c = t.kids[3]
+  let _ = t.kids.pop()
+  acc = acc + read_str(c)
+  let c2 = t.kids[0]
+  let _ = t.kids.remove(0)
+  acc + read_str(c2)
+}
+
+fn helper_clear(t : Tree) -> Unit {
+  t.kids.clear()
+}
+
+fn neg_clear_callee() -> Int {
+  let t = mk_tree(3)
+  let c = t.kids[0]
+  helper_clear(t)
+  read_str(c)
+}
+
+fn mrec_a(t : Tree, n : Int) -> Unit {
+  if n > 0 { mrec_b(t, n - 1) }
+}
+
+fn mrec_b(t : Tree, n : Int) -> Unit {
+  if n == 0 { t.kids.clear() } else { mrec_a(t, n - 1) }
+}
+
+fn neg_mutual_rec() -> Int {
+  let t = mk_tree(3)
+  let c = t.kids[1]
+  mrec_a(t, 3)
+  debug_assert(t.kids.length() == 0, "mrec_a(t, 3) must clear t.kids")
+  read_str(c)
+}
+
+fn neg_field_replace() -> Int {
+  let t = mk_tree(3)
+  let c = t.kids[0]
+  t.kids = []
+  read_str(c)
+}
+
+fn clear_any[T](xs : Array[T]) -> Unit {
+  xs.clear()
+}
+
+fn neg_generic_clear() -> Int {
+  let t = mk_tree(3)
+  let c = t.kids[0]
+  clear_any(t.kids)
+  read_str(c)
+}
+
+enum EvilTag {
+  TagA
+  TagB
+}
+
+let EVIL_EQ_BOX : TlState = TlState::{ t: Tree::{ kids: [] } }
+
+impl Eq for EvilTag {
+  fn equal(self : EvilTag, other : EvilTag) -> Bool {
+    EVIL_EQ_BOX.t.kids.clear()
+    match (self, other) {
+      (TagA, TagA) | (TagB, TagB) => true
+      _ => false
+    }
+  }
+}
+
+let WANT_TAG : EvilTag = EvilTag::TagA
+
+fn neg_match_const_custom_eq() -> Int {
+  EVIL_EQ_BOX.t = mk_tree(3)
+  let tag = EvilTag::TagA
+  let c = EVIL_EQ_BOX.t.kids[0]
+  let hit = match tag {
+    WANT_TAG => 1
+    _ => 0
+  }
+  hit + read_str(c)
+}
+
+fn helper_take_inner(xs : Array[Int]) -> Int {
+  let im = xs.take_imm()
+  im.length()
+}
+
+fn neg_take_imm_helper() -> Int {
+  let outer : Array[Array[Int]] = [[1, 2, 3], [4, 5]]
+  let mut acc = 0
+  for inner in outer {
+    acc = acc + helper_take_inner(inner) + inner.length()
+  }
+  acc
+}
+
+struct TlState {
+  mut t : Tree
+}
+
+let TL_BOX : TlState = TlState::{ t: Tree::{ kids: [] } }
+
+fn init_tl() -> Int {
+  TL_BOX.t.kids.clear()
+  13
+}
+
+#thread_local let TL_SIDE : Int = init_tl()
+
+fn helper_tl() -> Int {
+  TL_SIDE
+}
+
+fn neg_thread_local_lazy() -> Int {
+  TL_BOX.t = mk_tree(3)
+  let c = TL_BOX.t.kids[0]
+  let v = helper_tl()
+  v + read_str(c)
+}
+
+trait Ping {
+  fn ping(self : Self) -> Int
+}
+
+struct Pong {
+  v : Int
+}
+
+impl Ping for Pong {
+  fn ping(self : Pong) -> Int {
+    self.v
+  }
+}
+
+struct DynBox[T] {
+  mut kids : Array[Node]
+  extra : T
+}
+
+fn neg_dyn_box_mut_field() -> Int {
+  let b : DynBox[dyn Ping] = DynBox::{ kids: mk_tree(3).kids, extra: Pong::{ v: 7 } }
+  let mut acc = b.extra.ping()
+  for c in b.kids {
+    b.kids = []
+    acc = acc + read_str(c)
+    break
+  }
+  acc
+}
+
+struct Outer {
+  mut groups : Array[Tree]
+}
+
+fn neg_nested_ephemeral_same_block() -> Int {
+  let outer = Outer::{ groups: [mk_tree(3), mk_tree(2)] }
+  let g = outer.groups[0]
+  let c = g.kids[0]
+  outer.groups.clear()
+  read_str(c)
+}
+
+fn neg_nested_ephemeral_loop() -> Int {
+  let outer = Outer::{ groups: [mk_tree(3), mk_tree(2)] }
+  let mut acc = 0
+  for g in outer.groups {
+    for c in g.kids {
+      outer.groups.clear()
+      acc = acc + read_str(c)
+    }
+    break
+  }
+  acc
+}
+
+pub fn main(w : World) -> Unit {
+  let mut h = 0
+  h = h * 31 + pos_push_growth()
+  h = h * 31 + pos_swap_reverse_sort()
+  h = h * 31 + pos_escape_return_and_store()
+  h = h * 31 + pos_map_int()
+  h = h * 31 + neg_set_overwrite()
+  h = h * 31 + neg_pop_remove()
+  h = h * 31 + neg_clear_callee()
+  h = h * 31 + neg_mutual_rec()
+  h = h * 31 + neg_field_replace()
+  h = h * 31 + neg_generic_clear()
+  h = h * 31 + neg_match_const_custom_eq()
+  h = h * 31 + neg_take_imm_helper()
+  h = h * 31 + neg_thread_local_lazy()
+  h = h * 31 + neg_dyn_box_mut_field()
+  h = h * 31 + neg_nested_ephemeral_same_block()
+  h = h * 31 + neg_nested_ephemeral_loop()
+  io_println(w, "borrow_oi_nonflat ok:" + h.to_string())
+}

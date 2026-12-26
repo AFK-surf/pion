@@ -1,0 +1,2729 @@
+///| Pure Pion ∩ MoonBit SHA-256 + Global Content-Addressed Cache (CAS) & LRU manager
+
+///|
+fn ushr32(x : Int, n : Int) -> Int {
+  if n <= 0 {
+    x
+  } else {
+    ((x >> 1) & 0x7FFFFFFF) >> (n - 1)
+  }
+}
+
+///|
+fn rotr32(x : Int, n : Int) -> Int {
+  ushr32(x, n) | (x << (32 - n))
+}
+
+///|
+fn sha256_k_table() -> Array[Int] {
+  [
+    0x428a2f98L.to_int(),
+    0x71374491L.to_int(),
+    0xb5c0fbcfL.to_int(),
+    0xe9b5dba5L.to_int(),
+    0x3956c25bL.to_int(),
+    0x59f111f1L.to_int(),
+    0x923f82a4L.to_int(),
+    0xab1c5ed5L.to_int(),
+    0xd807aa98L.to_int(),
+    0x12835b01L.to_int(),
+    0x243185beL.to_int(),
+    0x550c7dc3L.to_int(),
+    0x72be5d74L.to_int(),
+    0x80deb1feL.to_int(),
+    0x9bdc06a7L.to_int(),
+    0xc19bf174L.to_int(),
+    0xe49b69c1L.to_int(),
+    0xefbe4786L.to_int(),
+    0x0fc19dc6L.to_int(),
+    0x240ca1ccL.to_int(),
+    0x2de92c6fL.to_int(),
+    0x4a7484aaL.to_int(),
+    0x5cb0a9dcL.to_int(),
+    0x76f988daL.to_int(),
+    0x983e5152L.to_int(),
+    0xa831c66dL.to_int(),
+    0xb00327c8L.to_int(),
+    0xbf597fc7L.to_int(),
+    0xc6e00bf3L.to_int(),
+    0xd5a79147L.to_int(),
+    0x06ca6351L.to_int(),
+    0x14292967L.to_int(),
+    0x27b70a85L.to_int(),
+    0x2e1b2138L.to_int(),
+    0x4d2c6dfcL.to_int(),
+    0x53380d13L.to_int(),
+    0x650a7354L.to_int(),
+    0x766a0abbL.to_int(),
+    0x81c2c92eL.to_int(),
+    0x92722c85L.to_int(),
+    0xa2bfe8a1L.to_int(),
+    0xa81a664bL.to_int(),
+    0xc24b8b70L.to_int(),
+    0xc76c51a3L.to_int(),
+    0xd192e819L.to_int(),
+    0xd6990624L.to_int(),
+    0xf40e3585L.to_int(),
+    0x106aa070L.to_int(),
+    0x19a4c116L.to_int(),
+    0x1e376c08L.to_int(),
+    0x2748774cL.to_int(),
+    0x34b0bcb5L.to_int(),
+    0x391c0cb3L.to_int(),
+    0x4ed8aa4aL.to_int(),
+    0x5b9cca4fL.to_int(),
+    0x682e6ff3L.to_int(),
+    0x748f82eeL.to_int(),
+    0x78a5636fL.to_int(),
+    0x84c87814L.to_int(),
+    0x8cc70208L.to_int(),
+    0x90befffaL.to_int(),
+    0xa4506cebL.to_int(),
+    0xbef9a3f7L.to_int(),
+    0xc67178f2L.to_int(),
+  ]
+}
+
+///|
+/// The bytes of `s` as the compiled program sees them. On a UTF-8 host this is
+/// exactly the code units of `s`, including raw `\x80`..`\xFF` escape bytes the
+/// lexer stored verbatim (so a literal `U+E080`..`U+E0FF` scalar can never be
+/// mistaken for one); a UTF-16 host re-encodes each scalar as UTF-8.
+fn str_to_utf8_ints(s : String) -> Array[Int] {
+  let len = s.length()
+  let out : Array[Int] = Array::with_capacity(len)
+  let mut mode = 0
+  let mut i = 0
+  while i < len {
+    let c = s.code_unit_at(i)
+    if c < 0x80 {
+      out.push(c)
+      i = i + 1
+      continue
+    }
+    if mode == 0 {
+      mode = if host_str_is_utf8() { 1 } else { 2 }
+    }
+    if mode == 1 {
+      out.push(c)
+      i = i + 1
+      continue
+    }
+    let cp = str_scalar_at(s, i, false)
+    i = i + str_scalar_len(s, i, false)
+    if cp < 0x800 {
+      out.push(0xC0 | (cp >> 6))
+      out.push(0x80 | (cp & 0x3F))
+    } else if cp < 0x10000 {
+      out.push(0xE0 | (cp >> 12))
+      out.push(0x80 | ((cp >> 6) & 0x3F))
+      out.push(0x80 | (cp & 0x3F))
+    } else {
+      out.push(0xF0 | (cp >> 18))
+      out.push(0x80 | ((cp >> 12) & 0x3F))
+      out.push(0x80 | ((cp >> 6) & 0x3F))
+      out.push(0x80 | (cp & 0x3F))
+    }
+  }
+  out
+}
+
+///|
+/// The file a C compiler driver produces for `-o path`: GCC/Clang drivers
+/// targeting Windows append `.exe` when the basename (after the last `/` or
+/// `\\`) has no `.`; other targets keep `path`. `pionc` uses it both for the
+/// linked binary and for a Windows test binary's CAS index key, so the key
+/// names the real file.
+pub fn cas_linked_exe_name(windows : Bool, path : String) -> String {
+  if !windows {
+    return path
+  }
+  let mut i = path.length() - 1
+  while i >= 0 {
+    let ch = path.code_unit_at(i)
+    if ch == 46 {
+      return path
+    }
+    if ch == 47 || ch == 92 {
+      break
+    }
+    i = i - 1
+  }
+  path + ".exe"
+}
+
+///|
+fn cas_sha256_ints(bytes : Array[Int]) -> String {
+  let msg_len = bytes.length()
+  let bit_len = msg_len.to_int64() * 8L
+  bytes.push(0x80)
+  while bytes.length() % 64 != 56 {
+    bytes.push(0)
+  }
+  let mut bi = 56
+  while bi >= 0 {
+    bytes.push(((bit_len >> bi) & 255L).to_int())
+    bi = bi - 8
+  }
+
+  let k = sha256_k_table()
+  let st : Array[Int] = [
+    0x6a09e667L.to_int(),
+    0xbb67ae85L.to_int(),
+    0x3c6ef372L.to_int(),
+    0xa54ff53aL.to_int(),
+    0x510e527fL.to_int(),
+    0x9b05688cL.to_int(),
+    0x1f83d9abL.to_int(),
+    0x5be0cd19L.to_int(),
+  ]
+  let w : Array[Int] = []
+  let mut wi = 0
+  while wi < 64 {
+    w.push(0)
+    wi = wi + 1
+  }
+
+  let mut off = 0
+  let total = bytes.length()
+  while off < total {
+    let mut i = 0
+    while i < 16 {
+      let b0 = bytes[off + i * 4]
+      let b1 = bytes[off + i * 4 + 1]
+      let b2 = bytes[off + i * 4 + 2]
+      let b3 = bytes[off + i * 4 + 3]
+      w[i] = (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+      i = i + 1
+    }
+    while i < 64 {
+      let w15 = w[i - 15]
+      let w2 = w[i - 2]
+      let s0 = rotr32(w15, 7) ^ rotr32(w15, 18) ^ ushr32(w15, 3)
+      let s1 = rotr32(w2, 17) ^ rotr32(w2, 19) ^ ushr32(w2, 10)
+      w[i] = w[i - 16] + s0 + w[i - 7] + s1
+      i = i + 1
+    }
+
+    let mut a = st[0]
+    let mut b = st[1]
+    let mut c = st[2]
+    let mut d = st[3]
+    let mut e = st[4]
+    let mut f = st[5]
+    let mut g = st[6]
+    let mut h = st[7]
+
+    i = 0
+    while i < 64 {
+      let big_s1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25)
+      let not_e = e ^ -1
+      let ch = (e & f) ^ (not_e & g)
+      let t1 = h + big_s1 + ch + k[i] + w[i]
+      let big_s0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22)
+      let maj = (a & b) ^ (a & c) ^ (b & c)
+      let t2 = big_s0 + maj
+      h = g
+      g = f
+      f = e
+      e = d + t1
+      d = c
+      c = b
+      b = a
+      a = t1 + t2
+      i = i + 1
+    }
+
+    st[0] = st[0] + a
+    st[1] = st[1] + b
+    st[2] = st[2] + c
+    st[3] = st[3] + d
+    st[4] = st[4] + e
+    st[5] = st[5] + f
+    st[6] = st[6] + g
+    st[7] = st[7] + h
+    off = off + 64
+  }
+
+  let sb = StringBuilder()
+  let mut si = 0
+  while si < 8 {
+    let word = st[si]
+    let mut shift = 28
+    while shift >= 0 {
+      let nib = ushr32(word, shift) & 15
+      sb.write_char(hex_digit(nib))
+      shift = shift - 4
+    }
+    si = si + 1
+  }
+  sb.to_string()
+}
+
+///|
+pub fn cas_sha256_hex(s : String) -> String {
+  if host_str_is_utf8() {
+    let h = sha256_hex(s)
+    if h.length() == 64 {
+      return h
+    }
+  }
+  cas_sha256_ints(str_to_utf8_ints(s))
+}
+
+///|
+/// Length-prefixed serialization of a string array (`<count>:` then
+/// `<len>:<item>` per item): no item content, newlines included, can shift a
+/// boundary, so two different arrays never serialize alike.
+pub fn cas_pack_str_list(items : Array[String]) -> String {
+  let sb = StringBuilder()
+  sb.write_string(items.length().to_string())
+  sb.write_string(":")
+  let mut i = 0
+  while i < items.length() {
+    sb.write_string(items[i].length().to_string())
+    sb.write_string(":")
+    sb.write_string(items[i])
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+///|
+/// `cstub-v6` base key of one `c_source` object: the effective compiler
+/// flags enter length-prefixed (`cas_pack_str_list`), so a flag holding a
+/// newline never collides with two flags.
+pub fn cas_cstub_base_key(
+  qbe_target : String,
+  pkg_name : String,
+  compiler : String,
+  cc_ver_fp : String,
+  sys_env_fp : String,
+  eff_cc_flags : Array[String],
+  rt_inc_dirs_joined : String,
+  norm_src : String,
+  src_hash : String,
+) -> String {
+  sha256_hex(
+    "cstub-v6|" +
+    qbe_target +
+    "|" +
+    pkg_name +
+    "|" +
+    compiler +
+    "|" +
+    cc_ver_fp +
+    "|" +
+    sys_env_fp +
+    "|" +
+    cas_pack_str_list(eff_cc_flags) +
+    "|" +
+    rt_inc_dirs_joined +
+    "|" +
+    norm_src +
+    "|" +
+    src_hash,
+  )
+}
+
+///|
+pub fn cas_sha256_bytes(data : Bytes) -> String {
+  let n = data.length()
+  let bytes : Array[Int] = Array::with_capacity(n)
+  let mut i = 0
+  while i < n {
+    bytes.push(data[i].to_int() & 0xFF)
+    i = i + 1
+  }
+  cas_sha256_ints(bytes)
+}
+
+///|
+pub struct CasEntry {
+  key : String
+  bytes : Int64
+  last_access_ms : Int64
+}
+
+///|
+/// First unit of batch `batch` when `n` CAS units are split into `nw`
+/// contiguous batches: `batch * n / nw`, in `Int64` so that `n * nw` beyond
+/// `Int` (`i32`) cannot wrap.
+pub fn drv_batch_start(batch : Int, n : Int, nw : Int) -> Int {
+  (batch.to_int64() * n.to_int64() / nw.to_int64()).to_int()
+}
+
+///|
+/// The last batch (of `nw`) whose first unit is at or before `unit`, i.e. the
+/// batch holding `unit` when every batch is non-empty (`nw <= n`).
+pub fn drv_find_batch_for(unit : Int, n : Int, nw : Int) -> Int {
+  let mut b = 0
+  while b + 1 < nw && drv_batch_start(b + 1, n, nw) <= unit {
+    b = b + 1
+  }
+  b
+}
+
+///|
+pub fn pion_compiler_abi_rev() -> String {
+  "pionc-v0.51"
+}
+
+///|
+pub fn cas_compiler_fp(
+  qbe_size : Int64,
+  rt_size : Int64,
+  salt : String,
+) -> String {
+  let sb = StringBuilder()
+  sb.write_string(pion_compiler_abi_rev())
+  sb.write_string("|qbe:")
+  sb.write_string(qbe_size.to_string())
+  sb.write_string("|rt:")
+  sb.write_string(rt_size.to_string())
+  if salt.length() > 0 {
+    sb.write_string("|salt:")
+    sb.write_string(salt)
+  }
+  cas_sha256_hex(sb.to_string())
+}
+
+///|
+/// The front-class tag (SPEC.md §6 "Compiler Fingerprint"): a semantic `front`
+/// fingerprint starts with it, and every CAS key derived from such a
+/// fingerprint carries it as its first character (`p<64 hex>`), so an entry's
+/// class (keyed on the compiler's semantic identity alone, or on the host
+/// toolchain) is decided where its key is derived and readable from its file
+/// names. Plain 64-hex keys (image-bound fingerprints, external assemblers, any
+/// older `pionc`) are host-class.
+pub fn cas_portable_tag() -> String {
+  "p"
+}
+
+///|
+/// Whether `fp` is (or extends with `|...`) a semantic fingerprint: the tag
+/// followed by exactly 64 lowercase hex digits, as `front` is built. Anything
+/// else (an ABI fallback such as `pionc-v0.41`, an image-bound fingerprint) is
+/// not, whatever its first character.
+pub fn cas_fp_is_semantic(fp : String) -> Bool {
+  if fp.length() < 65 || fp.code_unit_at(0) != 112 {
+    return false
+  }
+  if fp.length() > 65 && fp.code_unit_at(65) != 124 {
+    return false
+  }
+  let mut i = 1
+  while i < 65 {
+    let c = fp.code_unit_at(i)
+    if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102)) {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+///|
+/// `hash` tagged portable when `fp` (the fingerprint it was derived from) is a
+/// semantic one (`cas_fp_is_semantic`).
+pub fn cas_tag_key(fp : String, hash : String) -> String {
+  if cas_fp_is_semantic(fp) {
+    cas_portable_tag() + hash
+  } else {
+    hash
+  }
+}
+
+///|
+fn cas_compute_key_payload(
+  pkg_name : String,
+  paths : Array[String],
+  sources : Array[String],
+  upstream_sigs : Array[String],
+  target : String,
+  release : Bool,
+  fp : String,
+) -> String {
+  let mut cap = 64 + fp.length() + pkg_name.length() + target.length()
+  let mut ci = 0
+  while ci < upstream_sigs.length() {
+    cap = cap + 16 + upstream_sigs[ci].length()
+    ci = ci + 1
+  }
+  let mut cj = 0
+  while cj < paths.length() && cj < sources.length() {
+    cap = cap + 20 + paths[cj].length() + sources[cj].length()
+    cj = cj + 1
+  }
+  let sb = StringBuilder::with_capacity(cap)
+  sb.write_string("pion-cas-v2\n")
+  sb.write_string("fp:")
+  sb.write_string(fp)
+  sb.write_string("\npkg:")
+  sb.write_string(pkg_name)
+  sb.write_string("\ntarget:")
+  sb.write_string(target)
+  sb.write_string("\nrelease:")
+  sb.write_string(if release { "1" } else { "0" })
+  sb.write_string("\n")
+  let mut i = 0
+  while i < upstream_sigs.length() {
+    sb.write_string("sig:")
+    sb.write_string(upstream_sigs[i].length().to_string())
+    sb.write_string(":")
+    sb.write_string(upstream_sigs[i])
+    sb.write_string("\n")
+    i = i + 1
+  }
+  let mut j = 0
+  while j < paths.length() && j < sources.length() {
+    sb.write_string("src:")
+    sb.write_string(paths[j])
+    sb.write_string(":")
+    sb.write_string(sources[j].length().to_string())
+    sb.write_string(":")
+    sb.write_string(sources[j])
+    sb.write_string("\n")
+    j = j + 1
+  }
+  sb.to_string()
+}
+
+///|
+pub fn cas_compute_key_with(
+  pkg_name : String,
+  paths : Array[String],
+  sources : Array[String],
+  upstream_sigs : Array[String],
+  target : String,
+  release : Bool,
+  compiler_fp : String,
+  hash_fn : (String) -> String,
+) -> String {
+  let fp = if compiler_fp.length() > 0 {
+    compiler_fp
+  } else {
+    pion_compiler_abi_rev()
+  }
+  // The class comes from the caller's fingerprint, never from the ABI fallback.
+  cas_tag_key(
+    compiler_fp,
+    hash_fn(cas_compute_key_payload(pkg_name, paths, sources, upstream_sigs, target, release, fp)),
+  )
+}
+
+///|
+pub fn cas_compute_key(
+  pkg_name : String,
+  paths : Array[String],
+  sources : Array[String],
+  upstream_sigs : Array[String],
+  target : String,
+  release : Bool,
+  compiler_fp : String,
+) -> String {
+  let fp = if compiler_fp.length() > 0 {
+    compiler_fp
+  } else {
+    pion_compiler_abi_rev()
+  }
+  // The class comes from the caller's fingerprint, never from the ABI fallback.
+  cas_tag_key(
+    compiler_fp,
+    cas_sha256_hex(cas_compute_key_payload(pkg_name, paths, sources, upstream_sigs, target, release, fp)),
+  )
+}
+
+///|
+pub fn cas_compute_unit_key(
+  pkg_name : String,
+  unit_idx : Int,
+  unit_path : String,
+  unit_src_hash : String,
+  sigs_hash : String,
+  target : String,
+  release : Bool,
+  compiler_fp : String,
+) -> String {
+  let fp = if compiler_fp.length() > 0 {
+    compiler_fp
+  } else {
+    pion_compiler_abi_rev()
+  }
+  let sb = StringBuilder()
+  sb.write_string("pion-unit-cas-v2\n")
+  sb.write_string("fp:")
+  sb.write_string(fp)
+  sb.write_string("\npkg:")
+  sb.write_string(pkg_name)
+  sb.write_string("\nidx:")
+  sb.write_string(unit_idx.to_string())
+  sb.write_string("\npath:")
+  sb.write_string(unit_path)
+  sb.write_string("\nsigs:")
+  sb.write_string(sigs_hash)
+  sb.write_string("\ntarget:")
+  sb.write_string(target)
+  sb.write_string("\nrelease:")
+  sb.write_string(if release { "1" } else { "0" })
+  sb.write_string("\nsrc:")
+  sb.write_string(unit_src_hash)
+  sb.write_string("\n")
+  cas_tag_key(compiler_fp, cas_sha256_hex(sb.to_string()))
+}
+
+///|
+fn parse_int64_dec(s : String) -> Int64 {
+  let len = s.length()
+  if len == 0 {
+    return 0L
+  }
+  let mut i = 0
+  let mut neg = false
+  if s.code_unit_at(0) == 45 {
+    neg = true
+    i = 1
+  }
+  let mut acc = 0L
+  while i < len {
+    let ch = s.code_unit_at(i)
+    if ch >= 48 && ch <= 57 {
+      acc = acc * 10L + (ch - 48).to_int64()
+    }
+    i = i + 1
+  }
+  if neg {
+    -acc
+  } else {
+    acc
+  }
+}
+
+///|
+/// Whitelist validation for CAS index keys: rejects empty strings, `..`,
+/// path separators (`/`, `\`), NUL, control characters, and whitespace.
+/// After stripping an optional `nativebin:`, `testmeta:`, `benchbin:`,
+/// `testbin:`, `testres:`, `reachfp:`, `provbin:`, `wasmbin:`, `usig:`, `fsum:`, or `lean:` prefix, every byte must be in
+/// `[A-Za-z0-9_.-]`.
+pub fn cas_is_safe_key(ek : String) -> Bool {
+  let n = ek.length()
+  if n == 0 {
+    return false
+  }
+  let start = if n >= 10 && slice_str(ek, 0, 10) == "nativebin:" {
+    10
+  } else if n >= 9 &&
+  (slice_str(ek, 0, 9) == "testmeta:" || slice_str(ek, 0, 9) == "benchbin:") {
+    9
+  } else if n >= 8 &&
+  (slice_str(ek, 0, 8) == "testbin:" ||
+  slice_str(ek, 0, 8) == "testres:" ||
+  slice_str(ek, 0, 8) == "reachfp:" ||
+  slice_str(ek, 0, 8) == "provbin:" ||
+  slice_str(ek, 0, 8) == "wasmbin:") {
+    8
+  } else if n >= 5 &&
+  (slice_str(ek, 0, 5) == "usig:" ||
+  slice_str(ek, 0, 5) == "fsum:" ||
+  slice_str(ek, 0, 5) == "pack:" ||
+  slice_str(ek, 0, 5) == "lean:") {
+    5
+  } else {
+    0
+  }
+  let body_len = n - start
+  if body_len == 0 {
+    return false
+  }
+  if body_len == 1 && ek.code_unit_at(start) == 46 {
+    return false
+  }
+  let mut i = start
+  while i < n {
+    let c = ek.code_unit_at(i)
+    let ok = (c >= 48 && c <= 57) ||
+      (c >= 65 && c <= 90) ||
+      (c >= 97 && c <= 122) ||
+      c == 95 ||
+      c == 46 ||
+      c == 45
+    if !ok {
+      return false
+    }
+    if c == 46 && i + 1 < n && ek.code_unit_at(i + 1) == 46 {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+///|
+fn cas_starts_with(s : String, pref : String) -> Bool {
+  cas_region_eq(s, 0, pref)
+}
+
+///|
+/// `s[at, at + lit.length())` equals `lit`, compared code unit by code unit
+/// without slicing (false when the range runs past either end of `s`).
+fn cas_region_eq(s : String, at : Int, lit : String) -> Bool {
+  let m = lit.length()
+  if at < 0 || at + m > s.length() {
+    return false
+  }
+  let mut i = 0
+  while i < m {
+    if s.code_unit_at(at + i) != lit.code_unit_at(i) {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+///|
+/// `s[at, s.length())` equals `lit` (no slicing).
+fn cas_tail_is(s : String, at : Int, lit : String) -> Bool {
+  s.length() - at == lit.length() && cas_region_eq(s, at, lit)
+}
+
+///|
+/// `s[start, end)` is non-empty and all ASCII digits (no slicing).
+fn cas_is_ascii_digit_range(s : String, start : Int, end : Int) -> Bool {
+  if start < 0 || end > s.length() || end <= start {
+    return false
+  }
+  let mut i = start
+  while i < end {
+    let c = s.code_unit_at(i)
+    if c < 48 || c > 57 {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+///|
+fn cas_is_lower_hex_slice(s : String, start : Int, end : Int) -> Bool {
+  if start < 0 || end > s.length() || end <= start {
+    return false
+  }
+  let mut i = start
+  while i < end {
+    let c = s.code_unit_at(i)
+    if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102)) {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+///|
+fn cas_ends_with(s : String, suf : String) -> Bool {
+  cas_region_eq(s, s.length() - suf.length(), suf)
+}
+
+///|
+/// `name` without the first of `sufs` it ends with (`None`: none matches or only
+/// the suffix is left).
+fn cas_strip_suffix_of(name : String, sufs : Array[String]) -> Option[String] {
+  for suf in sufs {
+    if name.length() > suf.length() && cas_ends_with(name, suf) {
+      return Some(slice_str(name, 0, name.length() - suf.length()))
+    }
+  }
+  None
+}
+
+///|
+/// Single source of truth mapping a safe CAS index key `ek` to all on-disk
+/// `(bucket, filename)` pairs it owns. Shared by disk-byte accounting,
+/// eviction, the orphan sweeper's live set and adoption (whose inverse,
+/// `cas_adoptable_key`, must name a key this map gives the file to).
+pub fn cas_key_files(ek : String) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  if !cas_is_safe_key(ek) {
+    return out
+  }
+  if cas_starts_with(ek, "provbin:") {
+    let name = slice_str(ek, 8, ek.length())
+    out.push(("prov", name))
+    out.push(("prov", name + ".syms"))
+    return out
+  }
+  if cas_starts_with(ek, "nativebin:") {
+    let bname = slice_str(ek, 10, ek.length())
+    out.push(("bin", bname))
+    out.push(("bin", bname + ".syms"))
+    if cas_ends_with(bname, ".wasm") { out.push(("bin", bname + ".rawsha")) }
+    return out
+  }
+  if cas_starts_with(ek, "testbin:") {
+    out.push(("testbin", slice_str(ek, 8, ek.length())))
+    return out
+  }
+  if cas_starts_with(ek, "testmeta:") {
+    out.push(("testmeta", slice_str(ek, 9, ek.length())))
+    return out
+  }
+  if cas_starts_with(ek, "testres:") {
+    out.push(("testres", slice_str(ek, 8, ek.length())))
+    return out
+  }
+  if cas_starts_with(ek, "reachfp:") {
+    out.push(("reachfp", slice_str(ek, 8, ek.length())))
+    return out
+  }
+  if cas_starts_with(ek, "wasmbin:") {
+    let wname = "wasm_" + slice_str(ek, 8, ek.length()) + ".wasm"
+    out.push(("bin", wname))
+    out.push(("bin", wname + ".syms"))
+    out.push(("bin", wname + ".rawsha"))
+    return out
+  }
+  if cas_starts_with(ek, "usig:") {
+    let uname = slice_str(ek, 5, ek.length())
+    out.push(("usig", uname + ".rec"))
+    // Written by older compilers sharing the cache.
+    out.push(("usig", uname + ".sig"))
+    out.push(("usig", uname + ".stub"))
+    out.push(("usig", uname + ".sigh"))
+    out.push(("usig", uname + ".fsig"))
+    out.push(("usig", uname + ".fsigh"))
+    out.push(("usig", uname + ".peff"))
+    return out
+  }
+  if cas_starts_with(ek, "fsum:") {
+    out.push(("usig", slice_str(ek, 5, ek.length()) + ".fsum"))
+    return out
+  }
+  if cas_starts_with(ek, "pack:") {
+    out.push(("ssa", slice_str(ek, 5, ek.length()) + ".pack"))
+    return out
+  }
+  if cas_starts_with(ek, "lean:") {
+    out.push(("lean", slice_str(ek, 5, ek.length()) + ".lcache"))
+    return out
+  }
+  if cas_starts_with(ek, "benchbin:") {
+    let bname = slice_str(ek, 9, ek.length())
+    out.push(("benchbin", bname))
+    out.push(("benchbin", bname + ".syms"))
+    out.push(("benchbin", bname + ".root.syms"))
+    return out
+  }
+  out.push(("sig", ek + ".pionsig"))
+  out.push(("sig", ek + ".pionstub"))
+  out.push(("sig", ek + ".monos"))
+  out.push(("ssa", ek + ".ssa"))
+  out.push(("ssa", ek + ".syms"))
+  out.push(("ssa", ek + ".reach"))
+  out.push(("obj", ek + ".o"))
+  out.push(("obj", ek + ".pionscan"))
+  out.push(("obj", ek + ".d"))
+  out.push(("obj", ek + ".a"))
+  out.push(("obj", ek + ".res"))
+  out.push(("obj", ek + ".deps"))
+  out.push(("obj", ek + ".objs"))
+  out.push(("obj", ek + ".osha"))
+  out.push(("obj", ek + ".cmeta"))
+  out.push(("obj", ek + ".emb"))
+  out.push(("rt", ek + ".a"))
+  out.push(("bin", ek))
+  out.push(("bin", "wasm_" + ek + ".wasm"))
+  out.push(("bin", "wasm_" + ek + ".wasm.syms"))
+  out.push(("bin", "wasm_" + ek + ".wasm.rawsha"))
+  out
+}
+
+///|
+/// The buckets `cas_key_files(ek)` can name, without building the file list:
+/// whether a row may hold a file is decided only once every one of them was
+/// enumerated (a bare key spans `sig/`, `ssa/`, `obj/`, `rt/` and `bin/`).
+pub fn cas_key_buckets(ek : String) -> Array[String] {
+  if !cas_is_safe_key(ek) {
+    return []
+  }
+  if cas_starts_with(ek, "provbin:") { return ["prov"] }
+  if cas_starts_with(ek, "nativebin:") || cas_starts_with(ek, "wasmbin:") {
+    return ["bin"]
+  }
+  if cas_starts_with(ek, "testbin:") {
+    return ["testbin"]
+  }
+  if cas_starts_with(ek, "testmeta:") {
+    return ["testmeta"]
+  }
+  if cas_starts_with(ek, "testres:") {
+    return ["testres"]
+  }
+  if cas_starts_with(ek, "reachfp:") {
+    return ["reachfp"]
+  }
+  if cas_starts_with(ek, "usig:") || cas_starts_with(ek, "fsum:") {
+    return ["usig"]
+  }
+  if cas_starts_with(ek, "pack:") {
+    return ["ssa"]
+  }
+  if cas_starts_with(ek, "lean:") {
+    return ["lean"]
+  }
+  if cas_starts_with(ek, "benchbin:") {
+    return ["benchbin"]
+  }
+  ["sig", "ssa", "obj", "rt", "bin"]
+}
+
+///|
+/// The one recogniser of transient names in the CAS root or a bucket, shared by
+/// `pionc cache pack-ci`, `pionc cache prune` and the end-of-run sweep. It
+/// accepts only the exact shapes the compiler writes, never a substring, so a
+/// finished artifact whose name merely contains `.tmp.` (a package
+/// `report.tmp.old` gives `bin/report.tmp.old_<16 hex>`) is never taken for
+/// one: `<final>.tmp.<tag>` (`drv_tmp_path`, `<tag>` a `drv_tmp_tag` with its
+/// optional suffix, `cas_is_tmp_tag_tail_from`), the staging directories
+/// `.pion_ld.<pid>.<seq>` / `.pion_ws.<pid>.<seq>` / `.reaping.<n>[.<n>...]`,
+/// and the names older compilers wrote before every temporary went through
+/// `drv_tmp_path` (`<x>.s.<tag>`, `<x>.ssa.<tag>`, `<x>.raw.<tag>`,
+/// `.pion_uc.<tag>`), still found in restored caches. Artifact names end in a
+/// key or `_<16 hex>` (plus an extension), which no tag tail matches.
+pub fn cas_is_transient_name(name : String) -> Bool {
+  cas_is_dotted_digits_after(name, ".pion_ld.", 2) ||
+  cas_is_dotted_digits_after(name, ".pion_ws.", 2) ||
+  cas_is_dotted_digits_after(name, ".reaping.", 0) ||
+  (cas_starts_with(name, ".pion_uc.") && cas_is_tmp_tag_tail_from(name, 9)) ||
+  cas_is_tmp_name_with(name, ".tmp.") ||
+  cas_is_tmp_name_with(name, ".s.") ||
+  cas_is_tmp_name_with(name, ".ssa.") ||
+  cas_is_tmp_name_with(name, ".raw.")
+}
+
+///|
+/// The directory `pionc doctor` probes the C compiler in (under the system
+/// temporary directory): `pionc-doctor-<pid>-<seq>`. No transient shape
+/// (`cas_is_transient_name`) matches it, so even with `TMPDIR` set to the CAS
+/// root no sweep or `pack-ci` removes it while a probe runs.
+pub fn cas_doctor_probe_dir_name(pid : String, seq : String) -> String {
+  "pionc-doctor-" + pid + "-" + seq
+}
+
+///|
+fn cas_is_ascii_digits(s : String) -> Bool {
+  if s.length() == 0 {
+    return false
+  }
+  let mut i = 0
+  while i < s.length() {
+    let c = s.code_unit_at(i)
+    if c < 48 || c > 57 {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+///|
+/// `name` is `<prefix><n>.<n>...` (non-empty digit groups; exactly `groups` of
+/// them when `groups > 0`, at least one otherwise).
+fn cas_is_dotted_digits_after(name : String, prefix : String, groups : Int) -> Bool {
+  if !cas_starts_with(name, prefix) {
+    return false
+  }
+  let len = name.length()
+  let mut n = 0
+  let mut start = prefix.length()
+  let mut i = start
+  while i <= len {
+    if i == len || name.code_unit_at(i) == 46 {
+      if !cas_is_ascii_digit_range(name, start, i) {
+        return false
+      }
+      n = n + 1
+      start = i + 1
+    }
+    i = i + 1
+  }
+  groups == 0 || n == groups
+}
+
+///|
+/// `name` is `<x><mid><tag tail>` for its last `mid` (`x` non-empty). Every
+/// `mid` starts with `.`, so a position is compared in full only at a dot;
+/// nothing is sliced (the end-of-run sweep runs this on every orphan candidate).
+fn cas_is_tmp_name_with(name : String, mid : String) -> Bool {
+  let m = mid.length()
+  let c0 = mid.code_unit_at(0)
+  let mut at = name.length() - m
+  while at > 0 {
+    if name.code_unit_at(at) == c0 && cas_region_eq(name, at, mid) {
+      return cas_is_tmp_tag_tail_from(name, at + m)
+    }
+    at = at - 1
+  }
+  false
+}
+
+///|
+/// A `drv_tmp_tag` (`<1..16 digits>_<12 lowercase hex>`) with at most one
+/// suffix the compiler appends to a temporary name: `_<1..6 digits>`,
+/// `.<1..6 digits>`, `.filelist`, `.rsp`, or a derived sidecar `.syms` (a
+/// profiled Wasm32 link's symbols) / `.o` (provenance) / `.s` (an embedded blob's assembly).
+/// Checks `t[b, t.length())` in place.
+fn cas_is_tmp_tag_tail_from(t : String, b : Int) -> Bool {
+  let n = t.length()
+  // `<1..16 digits>_`: stop at the first `_`, a non-digit or a 17th digit.
+  let mut us = -1
+  let mut i = b
+  while i < n && us < 0 {
+    let c = t.code_unit_at(i)
+    if c == 95 {
+      us = i
+    } else if c < 48 || c > 57 || i - b >= 16 {
+      return false
+    }
+    i = i + 1
+  }
+  if us <= b {
+    return false
+  }
+  let h = us + 1
+  if n < h + 12 || !cas_is_lower_hex_slice(t, h, h + 12) {
+    return false
+  }
+  let r = h + 12
+  let rl = n - r
+  if rl == 0 {
+    return true
+  }
+  if cas_tail_is(t, r, ".filelist") || cas_tail_is(t, r, ".rsp") || cas_tail_is(t, r, ".syms") || cas_tail_is(t, r, ".o") || cas_tail_is(t, r, ".s") {
+    return true
+  }
+  let c0 = t.code_unit_at(r)
+  (c0 == 95 || c0 == 46) && rl >= 2 && rl <= 7 && cas_is_ascii_digit_range(t, r + 1, n)
+}
+
+///|
+/// Whether a finished artifact `<bucket>/<name>` may legitimately hold 0 bytes:
+/// the text formats whose writer publishes empty content as a valid result
+/// (`drv_write_cas_text_atomic`): a package signature or stub with nothing
+/// public (`sig/*.pionsig`, `sig/*.pionstub`), a source file's unit signature,
+/// stub or function signatures with no declarations (`usig/*.sig`, `*.stub`,
+/// `*.fsig`) and a symbol sidecar of a unit with no symbols (`*.syms`). Objects,
+/// archives, binaries, hashes and metadata are never empty.
+pub fn cas_artifact_may_be_empty(bucket : String, name : String) -> Bool {
+  if bucket == "sig" {
+    return cas_ends_with(name, ".pionsig") || cas_ends_with(name, ".pionstub")
+  }
+  if bucket == "usig" {
+    return cas_ends_with(name, ".sig") || cas_ends_with(name, ".stub") || cas_ends_with(name, ".fsig")
+  }
+  if bucket == "ssa" || bucket == "prov" || bucket == "bin" || bucket == "benchbin" {
+    return cas_ends_with(name, ".syms")
+  }
+  false
+}
+
+///|
+/// The `index.tsv` key that owns a finished artifact file `<bucket>/<name>`, for
+/// adopting files published without an index row (an interrupted run, a cache
+/// restored without its index): the inverse of the driver's key-to-files map
+/// (`cas_key_files`), which the caller checks the result against. `None`
+/// for names no key owns. Keys follow the bucket's prefix: `testbin:`,
+/// `testmeta:`, `testres:`, `reachfp:`, `benchbin:`, `nativebin:` / `wasmbin:` (`bin/`), `usig:` /
+/// `fsum:` (`usig/`) or a bare key (`obj/`, `sig/`, `ssa/`, `rt/`).
+pub fn cas_adoptable_key(bucket : String, name : String) -> Option[String] {
+  match cas_adoptable_external_obj_key(bucket, name) {
+    Some(k) => return Some(k)
+    None => ()
+  }
+  let key = if bucket == "obj" {
+    cas_strip_suffix_of(name, [".objs", ".osha", ".cmeta", ".deps", ".res", ".emb", ".pionscan", ".o", ".d", ".a"])
+  } else if bucket == "sig" {
+    cas_strip_suffix_of(name, [".pionsig", ".pionstub", ".monos"])
+  } else if bucket == "ssa" {
+    match cas_strip_suffix_of(name, [".pack"]) {
+      Some(b) => Some("pack:" + b)
+      None => cas_strip_suffix_of(name, [".ssa", ".syms", ".reach"])
+    }
+  } else if bucket == "rt" {
+    cas_strip_suffix_of(name, [".a"])
+  } else if bucket == "usig" {
+    match cas_strip_suffix_of(name, [".fsum"]) {
+      Some(b) => Some("fsum:" + b)
+      None =>
+        match cas_strip_suffix_of(name, [".rec", ".peff", ".fsigh", ".fsig", ".sigh", ".sig", ".stub"]) {
+          Some(b) => Some("usig:" + b)
+          None => None
+        }
+    }
+  } else if bucket == "testmeta" {
+    if cas_ends_with(name, ".tsv") { Some("testmeta:" + name) } else { None }
+  } else if bucket == "testres" {
+    // A cached pure-test pass: exactly a 64-hex `testres_key`.
+    if name.length() == 64 && cas_is_lower_hex_slice(name, 0, 64) { Some("testres:" + name) } else { None }
+  } else if bucket == "reachfp" {
+    // A cached per-package reachability fingerprint entry: exactly a 64-hex key.
+    if name.length() == 64 && cas_is_lower_hex_slice(name, 0, 64) { Some("reachfp:" + name) } else { None }
+  } else if bucket == "testbin" {
+    // `uctmp_<64 hex>`: a one-run private link of a deduplicated test binary
+    // (`tmp_uc_tag`), never hit by a later run: swept, not adopted.
+    if cas_starts_with(name, "uctmp_") { None } else { Some("testbin:" + name) }
+  } else if bucket == "bin" {
+    let stem = match cas_strip_suffix_of(name, [".syms", ".rawsha"]) {
+      Some(b) => b
+      None => name
+    }
+    // `wasm_<CAS key>.wasm` (a full 64-hex key) is a workspace Wasm32 binary
+    // (`wasmbin:`); any other name is `nativebin:<name>`, a single-file Wasm32
+    // build's `<stem>_<16 hex>.wasm` included (stem `wasm` too).
+    let mid = if cas_starts_with(stem, "wasm_") && cas_ends_with(stem, ".wasm") && stem.length() > 10 {
+      slice_str(stem, 5, stem.length() - 5)
+    } else {
+      ""
+    }
+    if (mid.length() == 65 && cas_fp_is_semantic(mid)) || (mid.length() == 64 && cas_is_lower_hex_slice(mid, 0, 64)) {
+      Some("wasmbin:" + mid)
+    } else {
+      Some("nativebin:" + stem)
+    }
+  } else if bucket == "prov" {
+    match cas_strip_suffix_of(name, [".syms"]) {
+      Some(b) => Some("provbin:" + b)
+      None => Some("provbin:" + name)
+    }
+  } else if bucket == "benchbin" {
+    match cas_strip_suffix_of(name, [".root.syms", ".syms"]) {
+      Some(b) => Some("benchbin:" + b)
+      None => Some("benchbin:" + name)
+    }
+  } else if bucket == "lean" {
+    match cas_strip_suffix_of(name, [".lcache"]) {
+      Some(b) => Some("lean:" + b)
+      None => None
+    }
+  } else {
+    None
+  }
+  match key {
+    Some(k) => if cas_is_safe_key(k) { Some(k) } else { None }
+    None => None
+  }
+}
+
+///|
+/// Every key whose `cas_key_files` hold `<bucket>/<name>`, the adoption key
+/// (`cas_adoptable_key`) first: the per-file ownership test of adoption, which
+/// looks these few keys up in the index instead of expanding every row's file
+/// list. A name has more than one only in `bin/`, where a bare key also owns
+/// `<key>` and `wasm_<key>.wasm[.syms]`, and `nativebin:wasm_<key>.wasm` the
+/// same file as `wasmbin:<key>`.
+pub fn cas_file_owner_keys(bucket : String, name : String) -> Array[String] {
+  let out : Array[String] = []
+  let add = fn(k : String) {
+    if cas_is_safe_key(k) && !out.contains(k) {
+      out.push(k)
+    }
+  }
+  match cas_adoptable_key(bucket, name) {
+    Some(k) => add(k)
+    None => ()
+  }
+  if bucket == "bin" {
+    add(name)
+    let stem = match cas_strip_suffix_of(name, [".syms", ".rawsha"]) {
+      Some(b) => b
+      None => name
+    }
+    add("nativebin:" + stem)
+    if cas_starts_with(stem, "wasm_") && cas_ends_with(stem, ".wasm") && stem.length() > 10 {
+      let mid = slice_str(stem, 5, stem.length() - 5)
+      add(mid)
+      add("wasmbin:" + mid)
+    }
+  }
+  out
+}
+
+///|
+/// Returns the CAS index key for a cross-toolchain reusable external artifact in
+/// `obj/` (`cstub_<64hex>.o`, `cstub_dep_<64hex>.deps`, `rc_<64hex>.res`), or
+/// `None` for any other bucket/filename. Used by automatic post-run orphan
+/// sweeps to adopt externally restored CI caches into `index.tsv` under normal
+/// LRU accounting rather than deleting them on the first unrelated `pionc` run.
+pub fn cas_adoptable_external_obj_key(bucket : String, name : String) -> Option[String] {
+  if bucket != "obj" {
+    return None
+  }
+  let n = name.length()
+  if n == 72 &&
+    cas_starts_with(name, "cstub_") &&
+    slice_str(name, 70, 72) == ".o" &&
+    cas_is_lower_hex_slice(name, 6, 70) {
+    return Some(slice_str(name, 0, 70))
+  }
+  if n == 79 &&
+    cas_starts_with(name, "cstub_") &&
+    slice_str(name, 70, 79) == ".pionscan" &&
+    cas_is_lower_hex_slice(name, 6, 70) {
+    return Some(slice_str(name, 0, 70))
+  }
+  if n == 79 &&
+    cas_starts_with(name, "cstub_dep_") &&
+    slice_str(name, 74, 79) == ".deps" &&
+    cas_is_lower_hex_slice(name, 10, 74) {
+    return Some(slice_str(name, 0, 74))
+  }
+  if n == 71 &&
+    cas_starts_with(name, "rc_") &&
+    slice_str(name, 67, 71) == ".res" &&
+    cas_is_lower_hex_slice(name, 3, 67) {
+    return Some(slice_str(name, 0, 67))
+  }
+  None
+}
+
+///|
+fn cas_ascii_lower(s : String) -> String {
+  let sb = StringBuilder()
+  let n = s.length()
+  let mut i = 0
+  while i < n {
+    let c = s.code_unit_at(i)
+    if c >= 65 && c <= 90 {
+      sb.write_char((c + 32).unsafe_to_char())
+    } else {
+      sb.write_string(slice_str(s, i, i + 1))
+    }
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+///|
+fn cas_is_drive_abs(p : String) -> Bool {
+  if p.length() < 3 {
+    return false
+  }
+  let c0 = p.code_unit_at(0)
+  let c1 = p.code_unit_at(1)
+  let c2 = p.code_unit_at(2)
+  ((c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122)) &&
+  c1 == 58 &&
+  (c2 == 47 || c2 == 92)
+}
+
+///|
+/// Returns true only for known OS/toolchain system header directories (never
+/// broad roots like `/usr/`, `/Library/`, or `/Applications/` that may hold
+/// user project workspaces such as Docker `/usr/src/app`).
+pub fn cas_is_system_header_path(h : String) -> Bool {
+  if h == "/usr/include" ||
+    cas_starts_with(h, "/usr/include/") ||
+    h == "/usr/local/include" ||
+    cas_starts_with(h, "/usr/local/include/") ||
+    cas_starts_with(h, "/usr/lib/") ||
+    cas_starts_with(h, "/usr/lib64/") ||
+    cas_starts_with(h, "/usr/libexec/") ||
+    cas_starts_with(h, "/usr/share/") ||
+    cas_starts_with(h, "/System/") ||
+    cas_starts_with(h, "/Library/Developer/") ||
+    cas_starts_with(h, "/Applications/Xcode") {
+    return true
+  }
+  let lh = cas_ascii_lower(h)
+  if cas_starts_with(lh, "/ucrt64/") ||
+    cas_starts_with(lh, "/mingw64/") ||
+    cas_starts_with(lh, "/clang64/") {
+    return true
+  }
+  if cas_is_drive_abs(lh) && lh.length() >= 3 {
+    let rest = slice_str(lh, 2, lh.length())
+    if cas_starts_with(rest, "/program files/") ||
+      cas_starts_with(rest, "/program files (x86)/") ||
+      cas_starts_with(rest, "/windows/") ||
+      cas_starts_with(rest, "/msys64/usr/") ||
+      cas_starts_with(rest, "/msys64/ucrt64/") ||
+      cas_starts_with(rest, "/msys64/mingw64/") ||
+      cas_starts_with(rest, "/msys64/clang64/") {
+      return true
+    }
+  }
+  false
+}
+
+///|
+/// Returns true for OS/toolchain include root directories passed via `-I` that
+/// should never inflate `proj_hdr_dirs` (e.g. `-I/usr/include/gtk-4.0` from
+/// `pkg-config`). Exact `/usr/local/include` matches, while explicit project
+/// subdirectories like `/usr/local/include/myproj/v1` return false so sibling
+/// headers under user-specified `-I` trees remain tracked.
+pub fn cas_is_toolchain_include_root(dir : String) -> Bool {
+  if dir == "/usr/include" ||
+    cas_starts_with(dir, "/usr/include/") ||
+    dir == "/usr/local/include" ||
+    cas_starts_with(dir, "/usr/lib/") ||
+    cas_starts_with(dir, "/usr/lib64/") ||
+    cas_starts_with(dir, "/usr/libexec/") ||
+    cas_starts_with(dir, "/usr/share/") ||
+    cas_starts_with(dir, "/System/") ||
+    cas_starts_with(dir, "/Library/Developer/") ||
+    cas_starts_with(dir, "/Applications/Xcode") {
+    return true
+  }
+  let ld = cas_ascii_lower(dir)
+  if cas_starts_with(ld, "/ucrt64/") ||
+    cas_starts_with(ld, "/mingw64/") ||
+    cas_starts_with(ld, "/clang64/") {
+    return true
+  }
+  if cas_is_drive_abs(ld) && ld.length() >= 3 {
+    let rest = slice_str(ld, 2, ld.length())
+    if cas_starts_with(rest, "/program files/") ||
+      cas_starts_with(rest, "/program files (x86)/") ||
+      cas_starts_with(rest, "/windows/") ||
+      cas_starts_with(rest, "/msys64/") {
+      return true
+    }
+  }
+  false
+}
+
+///|
+/// Fail-closed whitelist for immutable Windows toolchain/SDK directories in
+/// `LIB` (e.g. set by `vcvars64.bat`). Requires `sys_drive` to be `[A-Za-z]:`
+/// and `dir` to reside on that exact drive (case-insensitive) under an
+/// administrator-protected MSVC / Windows Kits / Microsoft SDKs / LLVM root.
+/// Rejects empty paths, quotes, relative or UNC paths, `..` traversal segments,
+/// non-system drives, mutable roots such as `C:\Windows\` / `C:\msys64\`, and
+/// broad `C:\Program Files\` subdirectories.
+pub fn cas_is_windows_system_lib_dir(dir : String, sys_drive : String) -> Bool {
+  if sys_drive.length() != 2 || sys_drive.code_unit_at(1) != 58 {
+    return false
+  }
+  let sd0 = sys_drive.code_unit_at(0)
+  let sd_low = if sd0 >= 65 && sd0 <= 90 {
+    sd0 + 32
+  } else if sd0 >= 97 && sd0 <= 122 {
+    sd0
+  } else {
+    return false
+  }
+  let n = dir.length()
+  if n == 0 || !cas_is_drive_abs(dir) {
+    return false
+  }
+  let d0 = dir.code_unit_at(0)
+  let d_low = if d0 >= 65 && d0 <= 90 { d0 + 32 } else { d0 }
+  if d_low != sd_low {
+    return false
+  }
+  let sb = StringBuilder()
+  let mut i = 0
+  while i < n {
+    let c = dir.code_unit_at(i)
+    if c == 34 {
+      return false
+    } else if c == 92 {
+      sb.write_char('/')
+    } else if c >= 65 && c <= 90 {
+      sb.write_char((c + 32).unsafe_to_char())
+    } else {
+      sb.write_string(slice_str(dir, i, i + 1))
+    }
+    i = i + 1
+  }
+  let norm = sb.to_string()
+  let rest = slice_str(norm, 2, norm.length())
+  let rn = rest.length()
+  let mut seg_start = 0
+  let mut ri = 0
+  while ri <= rn {
+    if ri == rn || rest.code_unit_at(ri) == 47 {
+      if ri - seg_start == 2 &&
+        rest.code_unit_at(seg_start) == 46 &&
+        rest.code_unit_at(seg_start + 1) == 46 {
+        return false
+      }
+      seg_start = ri + 1
+    }
+    ri = ri + 1
+  }
+  let rest_slash = if rn > 0 && rest.code_unit_at(rn - 1) == 47 {
+    rest
+  } else {
+    rest + "/"
+  }
+  cas_starts_with(rest_slash, "/program files/microsoft visual studio/") ||
+  cas_starts_with(rest_slash, "/program files (x86)/microsoft visual studio/") ||
+  cas_starts_with(rest_slash, "/program files (x86)/windows kits/") ||
+  cas_starts_with(rest_slash, "/program files/windows kits/") ||
+  cas_starts_with(rest_slash, "/program files (x86)/microsoft sdks/") ||
+  cas_starts_with(rest_slash, "/program files/microsoft sdks/") ||
+  cas_starts_with(rest_slash, "/program files/llvm/")
+}
+
+///|
+/// Fail-closed whitelist for versioned immutable OS/SDK/compiler-toolchain
+/// system headers that `cstub-v6` omits from per-file `.deps` content hashing
+/// (recording their canonical parent dirs in `sysdirs:` and relying on
+/// `cc_ver_fp` + `sys_env_fp` instead, while `PION_CSTUB_HASH_SYS_HDRS=1`
+/// restores full hashing). Rejects quotes, `..` traversal segments, in-place
+/// package-manager-mutated roots (`/usr/include`, unversioned `/usr/lib`,
+/// `/usr/local/`, `/opt/`, `C:/msys64/`, `/ucrt64/`), `/usr/src/`, non-system
+/// Windows drives, and broad `Program Files/` directories.
+pub fn cas_is_immutable_sys_header_path(
+  path : String,
+  sys_drive : String,
+) -> Bool {
+  let n = path.length()
+  if n == 0 {
+    return false
+  }
+  if cas_is_drive_abs(path) {
+    if sys_drive.length() != 2 || sys_drive.code_unit_at(1) != 58 {
+      return false
+    }
+    let sd0 = sys_drive.code_unit_at(0)
+    let sd_low = if sd0 >= 65 && sd0 <= 90 {
+      sd0 + 32
+    } else if sd0 >= 97 && sd0 <= 122 {
+      sd0
+    } else {
+      return false
+    }
+    let d0 = path.code_unit_at(0)
+    let d_low = if d0 >= 65 && d0 <= 90 { d0 + 32 } else { d0 }
+    if d_low != sd_low {
+      return false
+    }
+    let sb = StringBuilder()
+    let mut i = 0
+    while i < n {
+      let c = path.code_unit_at(i)
+      if c == 34 {
+        return false
+      } else if c == 92 {
+        sb.write_char('/')
+      } else if c >= 65 && c <= 90 {
+        sb.write_char((c + 32).unsafe_to_char())
+      } else {
+        sb.write_string(slice_str(path, i, i + 1))
+      }
+      i = i + 1
+    }
+    let norm = sb.to_string()
+    let rest = slice_str(norm, 2, norm.length())
+    let rn = rest.length()
+    let mut seg_start = 0
+    let mut ri = 0
+    while ri <= rn {
+      if ri == rn || rest.code_unit_at(ri) == 47 {
+        if ri - seg_start == 2 &&
+          rest.code_unit_at(seg_start) == 46 &&
+          rest.code_unit_at(seg_start + 1) == 46 {
+          return false
+        }
+        seg_start = ri + 1
+      }
+      ri = ri + 1
+    }
+    let rest_slash = if rn > 0 && rest.code_unit_at(rn - 1) == 47 {
+      rest
+    } else {
+      rest + "/"
+    }
+    return cas_starts_with(rest_slash, "/program files/microsoft visual studio/") ||
+      cas_starts_with(rest_slash, "/program files (x86)/microsoft visual studio/") ||
+      cas_starts_with(rest_slash, "/program files (x86)/windows kits/") ||
+      cas_starts_with(rest_slash, "/program files/windows kits/") ||
+      cas_starts_with(rest_slash, "/program files (x86)/microsoft sdks/") ||
+      cas_starts_with(rest_slash, "/program files/microsoft sdks/") ||
+      cas_starts_with(rest_slash, "/program files/llvm/")
+  }
+  if path.code_unit_at(0) != 47 {
+    return false
+  }
+  let mut seg_start = 1
+  let mut pi = 1
+  while pi <= n {
+    let ch = if pi < n { path.code_unit_at(pi) } else { 47 }
+    if ch == 34 {
+      return false
+    }
+    if ch == 47 {
+      if pi - seg_start == 2 &&
+        path.code_unit_at(seg_start) == 46 &&
+        path.code_unit_at(seg_start + 1) == 46 {
+        return false
+      }
+      seg_start = pi + 1
+    }
+    pi = pi + 1
+  }
+  if cas_starts_with(path, "/usr/lib/gcc/") ||
+    cas_starts_with(path, "/usr/lib/clang/") ||
+    cas_starts_with(path, "/usr/lib64/gcc/") ||
+    cas_starts_with(path, "/usr/lib64/clang/") ||
+    cas_starts_with(path, "/System/Library/") ||
+    cas_starts_with(path, "/Library/Developer/CommandLineTools/") {
+    return true
+  }
+  // Match `/usr/lib{,64}/llvm-<ver>/lib/clang/...` (compiler-builtin headers only,
+  // excluding apt-mutable `/usr/lib/llvm-<ver>/include/llvm-c/...` dev headers).
+  let llvm_pref_len = if cas_starts_with(path, "/usr/lib/llvm-") {
+    14
+  } else if cas_starts_with(path, "/usr/lib64/llvm-") {
+    16
+  } else {
+    0
+  }
+  if llvm_pref_len > 0 {
+    let mut sl = llvm_pref_len
+    while sl < n && path.code_unit_at(sl) != 47 {
+      sl = sl + 1
+    }
+    if sl > llvm_pref_len &&
+      sl < n &&
+      cas_starts_with(slice_str(path, sl, n), "/lib/clang/") {
+      return true
+    }
+  }
+  if cas_starts_with(path, "/Applications/Xcode") {
+    let mut sl = 19
+    while sl < n && path.code_unit_at(sl) != 47 {
+      sl = sl + 1
+    }
+    if sl >= 23 &&
+      sl < n &&
+      slice_str(path, sl - 4, sl) == ".app" &&
+      cas_starts_with(slice_str(path, sl, n), "/Contents/Developer/") {
+      return true
+    }
+  }
+  false
+}
+
+///|
+pub fn cas_parse_index(text : String) -> Array[CasEntry] {
+  let out : Array[CasEntry] = []
+  let lines = split_lines(text)
+  let mut i = 0
+  while i < lines.length() {
+    let line = lines[i]
+    if line.length() == 0 {
+      i = i + 1
+      continue
+    }
+    let mut tab1 = -1
+    let mut tab2 = -1
+    let mut j = 0
+    while j < line.length() {
+      if line.code_unit_at(j) == 9 {
+        if tab1 < 0 {
+          tab1 = j
+        } else if tab2 < 0 {
+          tab2 = j
+          break
+        }
+      }
+      j = j + 1
+    }
+    if tab1 > 0 && tab2 > tab1 {
+      let key = slice_str(line, 0, tab1)
+      if cas_is_safe_key(key) {
+        let bytes_s = slice_str(line, tab1 + 1, tab2)
+        let ts_s = slice_str(line, tab2 + 1, line.length())
+        out.push(CasEntry::{
+          key: key,
+          bytes: parse_int64_dec(bytes_s),
+          last_access_ms: parse_int64_dec(ts_s),
+        })
+      }
+    }
+    i = i + 1
+  }
+  out
+}
+
+///|
+pub fn cas_format_index(entries : Array[CasEntry]) -> String {
+  let sb = StringBuilder()
+  let mut i = 0
+  while i < entries.length() {
+    let e = entries[i]
+    sb.write_string(e.key)
+    sb.write_string("\t")
+    sb.write_string(e.bytes.to_string())
+    sb.write_string("\t")
+    sb.write_string(e.last_access_ms.to_string())
+    sb.write_string("\n")
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+///|
+fn cas_entry_older(a : CasEntry, b : CasEntry) -> Bool {
+  if a.last_access_ms != b.last_access_ms {
+    a.last_access_ms < b.last_access_ms
+  } else {
+    let a_bin = cas_is_bin_entry_key(a.key)
+    let b_bin = cas_is_bin_entry_key(b.key)
+    if a_bin != b_bin {
+      a_bin
+    } else {
+      a.key < b.key
+    }
+  }
+}
+
+///|
+fn sort_cas_entries_lru(entries : Array[CasEntry]) -> Unit {
+  let n = entries.length()
+  let mut i = 1
+  while i < n {
+    let cur = entries[i]
+    let mut j = i - 1
+    while j >= 0 && cas_entry_older(cur, entries[j]) {
+      entries[j + 1] = entries[j]
+      j = j - 1
+    }
+    entries[j + 1] = cur
+    i = i + 1
+  }
+}
+
+///|
+pub struct CasEvictResult {
+  kept : Array[CasEntry]
+  evicted : Array[String]
+}
+
+///|
+/// Returns true when `ek` belongs to the final-linked executable tier (`bin/`,
+/// `testbin/` executables, `benchbin/` executables), excluding intermediate
+/// reusable `testbin:<k>.o`, `testbin:<k>.reach`, and `benchbin:<k>.o`
+/// artifacts. On a same-timestamp tie during over-budget LRU eviction,
+/// final-linked executables are evicted before reusable `sig/`, `obj/`,
+/// `testbin:*.o`, `testbin:*.reach`, `testmeta:`, `testres:` and `reachfp:` artifacts
+/// (`testres:` and `reachfp:` are small reusable metadata, never executables).
+pub fn cas_is_bin_entry_key(ek : String) -> Bool {
+  if ek.ends_with(".o") || ek.ends_with(".reach") {
+    return false
+  }
+  cas_starts_with(ek, "nativebin:") ||
+  cas_starts_with(ek, "provbin:") ||
+  cas_starts_with(ek, "wasmbin:") ||
+  cas_starts_with(ek, "testbin:") ||
+  cas_starts_with(ek, "benchbin:")
+}
+
+///|
+/// Exact non-negative double-word `(hi, lo)` arithmetic in base `10^18` so
+/// summing and subtracting `Int64` byte sizes never overflows or truncates
+/// (exact up to ~`9 * 10^36` bytes).
+fn cas_u128_add(hi : Int64, lo : Int64, x : Int64) -> (Int64, Int64) {
+  if x <= 0L {
+    return (hi, lo)
+  }
+  let base = 1000000000000000000L
+  let nl = lo + x % base
+  let nh = hi + x / base
+  if nl >= base {
+    (nh + 1L, nl - base)
+  } else {
+    (nh, nl)
+  }
+}
+
+///|
+fn cas_u128_sub(hi : Int64, lo : Int64, x : Int64) -> (Int64, Int64) {
+  if x <= 0L {
+    return (hi, lo)
+  }
+  let base = 1000000000000000000L
+  let nl = lo - x % base
+  let nh = hi - x / base
+  if nl < 0L {
+    (nh - 1L, nl + base)
+  } else {
+    (nh, nl)
+  }
+}
+
+///|
+fn cas_u128_gt_i64(hi : Int64, lo : Int64, lim : Int64) -> Bool {
+  let base = 1000000000000000000L
+  let lh = lim / base
+  let ll = lim % base
+  hi > lh || (hi == lh && lo > ll)
+}
+
+///|
+/// Exact 80% eviction watermark (`floor(max_bytes * 4 / 5)`) without `Int64`
+/// multiplication overflow even near `Int64::MAX`.
+pub fn cas_evict_watermark_bytes(max_bytes : Int64) -> Int64 {
+  if max_bytes <= 0L {
+    0L
+  } else {
+    (max_bytes / 5L) * 4L + ((max_bytes % 5L) * 4L) / 5L
+  }
+}
+
+///|
+/// Global LRU budget enforcement with explicit trigger and target watermarks:
+/// - If `trigger_bytes < 0L || total <= trigger_bytes`, returns immediately
+///   with 0 evictions.
+/// - Otherwise sorts entries by global LRU (`sort_cas_entries_lru`, breaking
+///   same-timestamp ties by evicting final-linked executables before reusable
+///   `.o`/`sig`/`testmeta` artifacts) and evicts the oldest unprotected
+///   entries down to `target_bytes`.
+fn cas_evict_budget_to(
+  entries : Array[CasEntry],
+  trigger_bytes : Int64,
+  target_bytes : Int64,
+  protected : Map[String, Bool],
+) -> CasEvictResult {
+  let mut tot_hi = 0L
+  let mut tot_lo = 0L
+  let mut i = 0
+  while i < entries.length() {
+    let (nh, nl) = cas_u128_add(tot_hi, tot_lo, entries[i].bytes)
+    tot_hi = nh
+    tot_lo = nl
+    i = i + 1
+  }
+
+  let evicted : Array[String] = []
+  if trigger_bytes < 0L || !cas_u128_gt_i64(tot_hi, tot_lo, trigger_bytes) {
+    return CasEvictResult::{ kept: entries, evicted: evicted }
+  }
+
+  sort_cas_entries_lru(entries)
+  let kept : Array[CasEntry] = []
+  i = 0
+  while i < entries.length() {
+    let e = entries[i]
+    if cas_u128_gt_i64(tot_hi, tot_lo, target_bytes) && !protected.contains(e.key) {
+      let (nh, nl) = cas_u128_sub(tot_hi, tot_lo, e.bytes)
+      tot_hi = nh
+      tot_lo = nl
+      evicted.push(e.key)
+    } else {
+      kept.push(e)
+    }
+    i = i + 1
+  }
+  CasEvictResult::{ kept: kept, evicted: evicted }
+}
+
+///|
+/// Global LRU budget enforcement:
+/// - If `max_bytes <= 0L || total <= max_bytes`, returns immediately with 0
+///   evictions.
+/// - If `total > max_bytes`, evicts the oldest unprotected entries down to the
+///   80% total watermark (`cas_evict_watermark_bytes(max_bytes)`).
+fn cas_evict_budget(
+  entries : Array[CasEntry],
+  max_bytes : Int64,
+  protected : Map[String, Bool],
+) -> CasEvictResult {
+  if max_bytes <= 0L {
+    return CasEvictResult::{ kept: entries, evicted: [] }
+  }
+  cas_evict_budget_to(
+    entries,
+    max_bytes,
+    cas_evict_watermark_bytes(max_bytes),
+    protected,
+  )
+}
+
+///|
+/// Retry round of global LRU budget enforcement after an initial round
+/// triggered eviction (`total > max_bytes`) and encountered one or more failed
+/// unlinks: continues evicting unprotected entries until `total <= watermark`
+/// (`cas_evict_watermark_bytes(max_bytes)`), without stopping early when
+/// `watermark < total <= max_bytes`.
+pub fn cas_evict_retry_to_watermark(
+  entries : Array[CasEntry],
+  max_bytes : Int64,
+  skip_protected : Array[String],
+) -> CasEvictResult {
+  if max_bytes <= 0L {
+    return CasEvictResult::{ kept: entries, evicted: [] }
+  }
+  let prot : Map[String, Bool] = Map([])
+  let mut i = 0
+  while i < skip_protected.length() {
+    prot.set(skip_protected[i], true)
+    i = i + 1
+  }
+  let wm = cas_evict_watermark_bytes(max_bytes)
+  cas_evict_budget_to(entries, wm, wm, prot)
+}
+
+///|
+pub fn cas_touch_and_evict(
+  entries : Array[CasEntry],
+  key : String,
+  bytes : Int64,
+  now_ms : Int64,
+  max_bytes : Int64,
+) -> CasEvictResult {
+  let updated : Array[CasEntry] = []
+  let mut found = false
+  let mut i = 0
+  while i < entries.length() {
+    let e = entries[i]
+    if e.key == key {
+      updated.push(CasEntry::{
+        key: key,
+        bytes: bytes,
+        last_access_ms: now_ms,
+      })
+      found = true
+    } else {
+      updated.push(e)
+    }
+    i = i + 1
+  }
+  if !found {
+    updated.push(CasEntry::{
+      key: key,
+      bytes: bytes,
+      last_access_ms: now_ms,
+    })
+  }
+  let prot : Map[String, Bool] = Map([])
+  prot.set(key, true)
+  cas_evict_budget(updated, max_bytes, prot)
+}
+
+///|
+pub fn cas_touch_batch_and_evict(
+  entries : Array[CasEntry],
+  keys : Array[String],
+  sizes : Array[Int64],
+  now_ms : Int64,
+  max_bytes : Int64,
+  pinned_keys : Array[String],
+) -> CasEvictResult {
+  let pinned : Map[String, Bool] = Map([])
+  let mut i = 0
+  while i < pinned_keys.length() {
+    pinned.set(pinned_keys[i], true)
+    i = i + 1
+  }
+  let key_sizes : Map[String, Int64] = Map([])
+  let key_order : Array[String] = []
+  let nk = if keys.length() < sizes.length() {
+    keys.length()
+  } else {
+    sizes.length()
+  }
+  i = 0
+  while i < nk {
+    let k = keys[i]
+    pinned.set(k, true)
+    if !key_sizes.contains(k) {
+      key_order.push(k)
+    }
+    key_sizes.set(k, sizes[i])
+    i = i + 1
+  }
+
+  let updated : Array[CasEntry] = []
+  let seen : Map[String, Bool] = Map([])
+  i = 0
+  while i < entries.length() {
+    let e = entries[i]
+    if seen.contains(e.key) {
+      i = i + 1
+      continue
+    }
+    seen.set(e.key, true)
+    match key_sizes.get(e.key) {
+      Some(sz) =>
+        updated.push(CasEntry::{
+          key: e.key,
+          bytes: sz,
+          last_access_ms: now_ms,
+        })
+      None =>
+        if pinned.contains(e.key) {
+          updated.push(CasEntry::{
+            key: e.key,
+            bytes: e.bytes,
+            last_access_ms: now_ms,
+          })
+        } else {
+          updated.push(e)
+        }
+    }
+    i = i + 1
+  }
+  i = 0
+  while i < key_order.length() {
+    let k = key_order[i]
+    if !seen.contains(k) {
+      let sz = match key_sizes.get(k) {
+        Some(v) => v
+        None => 0L
+      }
+      updated.push(CasEntry::{
+        key: k,
+        bytes: sz,
+        last_access_ms: now_ms,
+      })
+    }
+    i = i + 1
+  }
+
+  cas_evict_budget(updated, max_bytes, pinned)
+}
+
+///|
+pub fn cas_touch_and_evict_pinned(
+  entries : Array[CasEntry],
+  key : String,
+  bytes : Int64,
+  now_ms : Int64,
+  max_bytes : Int64,
+  pinned_keys : Array[String],
+) -> CasEvictResult {
+  cas_touch_batch_and_evict(
+    entries,
+    [key],
+    [bytes],
+    now_ms,
+    max_bytes,
+    pinned_keys,
+  )
+}
+
+///|
+/// Post-run CAS budget trim: refreshes `last_access_ms = now_ms` on all entries
+/// in `run_keys ∪ protected_keys`, then enforces the total budget via global
+/// LRU down to the 80% watermark (breaking same-timestamp ties by evicting
+/// final-linked executables before reusable `.o`/`sig`/`testmeta` artifacts)
+/// while never evicting `protected_keys` (active peer process pins plus
+/// returned output `keep_keys`).
+pub fn cas_evict_post_run(
+  entries : Array[CasEntry],
+  now_ms : Int64,
+  max_bytes : Int64,
+  run_keys : Array[String],
+  protected_keys : Array[String],
+) -> CasEvictResult {
+  let touch_set : Map[String, Bool] = Map([])
+  let prot_set : Map[String, Bool] = Map([])
+  let mut i = 0
+  while i < run_keys.length() {
+    touch_set.set(run_keys[i], true)
+    i = i + 1
+  }
+  i = 0
+  while i < protected_keys.length() {
+    let k = protected_keys[i]
+    touch_set.set(k, true)
+    prot_set.set(k, true)
+    i = i + 1
+  }
+  let updated : Array[CasEntry] = []
+  i = 0
+  while i < entries.length() {
+    let e = entries[i]
+    let updated_e = if touch_set.contains(e.key) {
+      CasEntry::{
+        key: e.key,
+        bytes: e.bytes,
+        last_access_ms: now_ms,
+      }
+    } else {
+      e
+    }
+    updated.push(updated_e)
+    i = i + 1
+  }
+  cas_evict_budget(updated, max_bytes, prot_set)
+}
+
+///|
+fn cas_sort_strings(arr : Array[String]) -> Unit {
+  let n = arr.length()
+  let mut i = 1
+  while i < n {
+    let cur = arr[i]
+    let mut j = i - 1
+    while j >= 0 && cur < arr[j] {
+      arr[j + 1] = arr[j]
+      j = j - 1
+    }
+    arr[j + 1] = cur
+    i = i + 1
+  }
+}
+
+///|
+/// Parses a slice `[start, end)` of a normalized Makefile depfile line into
+/// unescaped tokens (handling `\ `, `\#`, `\t`, `\:`, `$$` with contiguous
+/// slice copies so UTF-8 paths stay intact).
+fn cas_parse_depfile_tokens(
+  norm : String,
+  start : Int,
+  end : Int,
+) -> Array[String] {
+  let out : Array[String] = []
+  let seen : Map[String, Bool] = Map([])
+  let mut i = start
+  while i < end {
+    let ch0 = norm.code_unit_at(i)
+    if ch0 == 32 || ch0 == 9 || ch0 == 10 {
+      i = i + 1
+      continue
+    }
+    let tok = StringBuilder()
+    let mut seg_start = i
+    while i < end {
+      let ch = norm.code_unit_at(i)
+      if ch == 32 || ch == 9 || ch == 10 {
+        break
+      }
+      if ch == 92 && i + 1 < end {
+        let nxt = norm.code_unit_at(i + 1)
+        if nxt == 32 || nxt == 35 || nxt == 9 || nxt == 58 {
+          if i > seg_start {
+            tok.write_string(slice_str(norm, seg_start, i))
+          }
+          if nxt == 32 {
+            tok.write_char(' ')
+          } else if nxt == 35 {
+            tok.write_char('#')
+          } else if nxt == 9 {
+            tok.write_char('\t')
+          } else {
+            tok.write_char(':')
+          }
+          i = i + 2
+          seg_start = i
+          continue
+        }
+      }
+      if ch == 36 && i + 1 < end && norm.code_unit_at(i + 1) == 36 {
+        if i > seg_start {
+          tok.write_string(slice_str(norm, seg_start, i))
+        }
+        tok.write_char('$')
+        i = i + 2
+        seg_start = i
+        continue
+      }
+      i = i + 1
+    }
+    if i > seg_start {
+      tok.write_string(slice_str(norm, seg_start, i))
+    }
+    let dep = tok.to_string()
+    if dep.length() > 0 && !seen.contains(dep) {
+      seen.set(dep, true)
+      out.push(dep)
+    }
+  }
+  out
+}
+
+///|
+/// Parses a GCC/Clang Makefile depfile (`-MD -MF`) into `(targets, deps)` where
+/// both lists are deduplicated (and `deps` sorted). Uses contiguous slices to
+/// preserve multi-byte UTF-8 paths intact. Fails closed (`None`) on missing
+/// target/separator, empty target or prerequisite list, or unexpected extra
+/// non-comment lines after the rule.
+pub fn cas_parse_depfile(txt : String) -> Option[(Array[String], Array[String])] {
+  // 1. Normalize CRLF -> LF using contiguous slice copies (UTF-8 safe).
+  let crlf_sb = StringBuilder()
+  let raw_n = txt.length()
+  let mut run_start = 0
+  let mut ri = 0
+  while ri < raw_n {
+    if txt.code_unit_at(ri) == 13 &&
+      ri + 1 < raw_n &&
+      txt.code_unit_at(ri + 1) == 10 {
+      if ri > run_start {
+        crlf_sb.write_string(slice_str(txt, run_start, ri))
+      }
+      crlf_sb.write_char('\n')
+      ri = ri + 2
+      run_start = ri
+    } else {
+      ri = ri + 1
+    }
+  }
+  if raw_n > run_start {
+    crlf_sb.write_string(slice_str(txt, run_start, raw_n))
+  }
+  let lf_txt = crlf_sb.to_string()
+
+  // 2. Collapse backslash-newline continuations into a single space.
+  let cont_sb = StringBuilder()
+  let lf_n = lf_txt.length()
+  run_start = 0
+  let mut ci = 0
+  while ci < lf_n {
+    if lf_txt.code_unit_at(ci) == 92 &&
+      ci + 1 < lf_n &&
+      lf_txt.code_unit_at(ci + 1) == 10 {
+      if ci > run_start {
+        cont_sb.write_string(slice_str(lf_txt, run_start, ci))
+      }
+      cont_sb.write_char(' ')
+      ci = ci + 2
+      run_start = ci
+    } else {
+      ci = ci + 1
+    }
+  }
+  if lf_n > run_start {
+    cont_sb.write_string(slice_str(lf_txt, run_start, lf_n))
+  }
+  let norm = cont_sb.to_string()
+  let n = norm.length()
+
+  // 3. Locate the rule line start and true `:` target separator (skipping `\:`
+  //    and Windows drive colons like `C:\` / `C:/`).
+  let mut rule_start = 0
+  let mut colon_pos = -1
+  let mut has_target = false
+  let mut i = 0
+  while i < n {
+    let ch = norm.code_unit_at(i)
+    if ch == 10 {
+      if has_target {
+        return None
+      }
+      i = i + 1
+      rule_start = i
+      continue
+    }
+    if !has_target && ch == 35 {
+      // Skip leading comment line
+      while i < n && norm.code_unit_at(i) != 10 {
+        i = i + 1
+      }
+      continue
+    }
+    if ch == 92 && i + 1 < n {
+      let nxt = norm.code_unit_at(i + 1)
+      if nxt == 58 || nxt == 32 || nxt == 9 || nxt == 35 {
+        has_target = true
+        i = i + 2
+        continue
+      }
+    }
+    if ch == 58 {
+      let at_sep = i + 1 == n ||
+        norm.code_unit_at(i + 1) == 32 ||
+        norm.code_unit_at(i + 1) == 9 ||
+        norm.code_unit_at(i + 1) == 10
+      if at_sep {
+        colon_pos = i
+        break
+      }
+      has_target = true
+      i = i + 1
+      continue
+    }
+    if ch != 32 && ch != 9 {
+      has_target = true
+    }
+    i = i + 1
+  }
+  if colon_pos < 0 || !has_target {
+    return None
+  }
+
+  let targets = cas_parse_depfile_tokens(norm, rule_start, colon_pos)
+  if targets.length() == 0 {
+    return None
+  }
+
+  // 4. Find end of rule line and parse prerequisite paths.
+  let mut line_end = colon_pos + 1
+  while line_end < n && norm.code_unit_at(line_end) != 10 {
+    line_end = line_end + 1
+  }
+  let deps = cas_parse_depfile_tokens(norm, colon_pos + 1, line_end)
+  if deps.length() == 0 {
+    return None
+  }
+
+  // 5. Reject any unparsed non-blank, non-comment lines after the rule (fail-closed).
+  i = if line_end < n { line_end + 1 } else { n }
+  while i < n {
+    let ch = norm.code_unit_at(i)
+    if ch == 32 || ch == 9 || ch == 10 {
+      i = i + 1
+      continue
+    }
+    if ch == 35 {
+      while i < n && norm.code_unit_at(i) != 10 {
+        i = i + 1
+      }
+      continue
+    }
+    return None
+  }
+
+  cas_sort_strings(deps)
+  Some((targets, deps))
+}
+
+///|
+fn cas_json_skip_ws(txt : String, pos : Array[Int], n : Int) -> Unit {
+  let mut p = pos[0]
+  while p < n {
+    let c = txt.code_unit_at(p)
+    if c == 32 || c == 9 || c == 10 || c == 13 {
+      p = p + 1
+    } else {
+      break
+    }
+  }
+  pos[0] = p
+}
+
+///|
+fn cas_json_hex_val(c : Int) -> Int {
+  if c >= 48 && c <= 57 {
+    c - 48
+  } else if c >= 65 && c <= 70 {
+    c - 55
+  } else if c >= 97 && c <= 102 {
+    c - 87
+  } else {
+    -1
+  }
+}
+
+///|
+fn cas_json_parse_hex4(txt : String, start : Int, n : Int) -> Int {
+  if start + 4 > n {
+    return -1
+  }
+  let h0 = cas_json_hex_val(txt.code_unit_at(start))
+  let h1 = cas_json_hex_val(txt.code_unit_at(start + 1))
+  let h2 = cas_json_hex_val(txt.code_unit_at(start + 2))
+  let h3 = cas_json_hex_val(txt.code_unit_at(start + 3))
+  if h0 < 0 || h1 < 0 || h2 < 0 || h3 < 0 {
+    return -1
+  }
+  (h0 << 12) | (h1 << 8) | (h2 << 4) | h3
+}
+
+///|
+fn cas_json_write_utf8_cp(sb : StringBuilder, cp : Int) -> Unit {
+  if cp < 0x80 {
+    sb.write_byte(cp.to_byte())
+  } else if cp < 0x800 {
+    sb.write_byte((0xC0 | (cp >> 6)).to_byte())
+    sb.write_byte((0x80 | (cp & 0x3F)).to_byte())
+  } else if cp < 0x10000 {
+    sb.write_byte((0xE0 | (cp >> 12)).to_byte())
+    sb.write_byte((0x80 | ((cp >> 6) & 0x3F)).to_byte())
+    sb.write_byte((0x80 | (cp & 0x3F)).to_byte())
+  } else {
+    sb.write_byte((0xF0 | (cp >> 18)).to_byte())
+    sb.write_byte((0x80 | ((cp >> 12) & 0x3F)).to_byte())
+    sb.write_byte((0x80 | ((cp >> 6) & 0x3F)).to_byte())
+    sb.write_byte((0x80 | (cp & 0x3F)).to_byte())
+  }
+}
+
+///|
+fn cas_json_parse_string(txt : String, pos : Array[Int], n : Int) -> Option[String] {
+  let mut p = pos[0]
+  if p >= n || txt.code_unit_at(p) != 34 {
+    return None
+  }
+  p = p + 1
+  let sb = StringBuilder()
+  let mut seg = p
+  while p < n {
+    let c = txt.code_unit_at(p)
+    if c == 34 {
+      if p > seg {
+        sb.write_string(slice_str(txt, seg, p))
+      }
+      pos[0] = p + 1
+      return Some(sb.to_string())
+    }
+    if c < 32 {
+      return None
+    }
+    if c == 92 {
+      if p > seg {
+        sb.write_string(slice_str(txt, seg, p))
+      }
+      if p + 1 >= n {
+        return None
+      }
+      let esc = txt.code_unit_at(p + 1)
+      if esc == 34 {
+        sb.write_char('"')
+        p = p + 2
+      } else if esc == 92 {
+        sb.write_char('\\')
+        p = p + 2
+      } else if esc == 47 {
+        sb.write_char('/')
+        p = p + 2
+      } else if esc == 98 {
+        sb.write_byte((8).to_byte())
+        p = p + 2
+      } else if esc == 102 {
+        sb.write_byte((12).to_byte())
+        p = p + 2
+      } else if esc == 110 {
+        sb.write_char('\n')
+        p = p + 2
+      } else if esc == 114 {
+        sb.write_char('\r')
+        p = p + 2
+      } else if esc == 116 {
+        sb.write_char('\t')
+        p = p + 2
+      } else if esc == 117 {
+        let u1 = cas_json_parse_hex4(txt, p + 2, n)
+        if u1 < 0 {
+          return None
+        }
+        p = p + 6
+        if u1 >= 0xD800 && u1 <= 0xDBFF {
+          if p + 6 > n ||
+            txt.code_unit_at(p) != 92 ||
+            txt.code_unit_at(p + 1) != 117 {
+            return None
+          }
+          let u2 = cas_json_parse_hex4(txt, p + 2, n)
+          if u2 < 0xDC00 || u2 > 0xDFFF {
+            return None
+          }
+          p = p + 6
+          let cp = 0x10000 + ((u1 - 0xD800) << 10) + (u2 - 0xDC00)
+          cas_json_write_utf8_cp(sb, cp)
+        } else if u1 >= 0xDC00 && u1 <= 0xDFFF {
+          return None
+        } else {
+          cas_json_write_utf8_cp(sb, u1)
+        }
+      } else {
+        return None
+      }
+      seg = p
+      continue
+    }
+    p = p + 1
+  }
+  None
+}
+
+///|
+fn cas_json_skip_value(txt : String, pos : Array[Int], n : Int, depth : Int) -> Bool {
+  if depth > 64 {
+    return false
+  }
+  cas_json_skip_ws(txt, pos, n)
+  let p = pos[0]
+  if p >= n {
+    return false
+  }
+  let c = txt.code_unit_at(p)
+  if c == 34 {
+    match cas_json_parse_string(txt, pos, n) {
+      Some(_) => true
+      None => false
+    }
+  } else if c == 123 {
+    pos[0] = p + 1
+    cas_json_skip_ws(txt, pos, n)
+    if pos[0] < n && txt.code_unit_at(pos[0]) == 125 {
+      pos[0] = pos[0] + 1
+      return true
+    }
+    while true {
+      cas_json_skip_ws(txt, pos, n)
+      match cas_json_parse_string(txt, pos, n) {
+        Some(_) => ()
+        None => return false
+      }
+      cas_json_skip_ws(txt, pos, n)
+      if pos[0] >= n || txt.code_unit_at(pos[0]) != 58 {
+        return false
+      }
+      pos[0] = pos[0] + 1
+      if !cas_json_skip_value(txt, pos, n, depth + 1) {
+        return false
+      }
+      cas_json_skip_ws(txt, pos, n)
+      if pos[0] >= n {
+        return false
+      }
+      let sep = txt.code_unit_at(pos[0])
+      if sep == 125 {
+        pos[0] = pos[0] + 1
+        return true
+      } else if sep == 44 {
+        pos[0] = pos[0] + 1
+      } else {
+        return false
+      }
+    }
+    false
+  } else if c == 91 {
+    pos[0] = p + 1
+    cas_json_skip_ws(txt, pos, n)
+    if pos[0] < n && txt.code_unit_at(pos[0]) == 93 {
+      pos[0] = pos[0] + 1
+      return true
+    }
+    while true {
+      if !cas_json_skip_value(txt, pos, n, depth + 1) {
+        return false
+      }
+      cas_json_skip_ws(txt, pos, n)
+      if pos[0] >= n {
+        return false
+      }
+      let sep = txt.code_unit_at(pos[0])
+      if sep == 93 {
+        pos[0] = pos[0] + 1
+        return true
+      } else if sep == 44 {
+        pos[0] = pos[0] + 1
+      } else {
+        return false
+      }
+    }
+    false
+  } else if c == 116 {
+    if p + 4 <= n && slice_str(txt, p, p + 4) == "true" {
+      pos[0] = p + 4
+      true
+    } else {
+      false
+    }
+  } else if c == 102 {
+    if p + 5 <= n && slice_str(txt, p, p + 5) == "false" {
+      pos[0] = p + 5
+      true
+    } else {
+      false
+    }
+  } else if c == 110 {
+    if p + 4 <= n && slice_str(txt, p, p + 4) == "null" {
+      pos[0] = p + 4
+      true
+    } else {
+      false
+    }
+  } else if c == 45 || (c >= 48 && c <= 57) {
+    let mut q = p
+    if txt.code_unit_at(q) == 45 {
+      q = q + 1
+      if q >= n {
+        return false
+      }
+    }
+    let d0 = txt.code_unit_at(q)
+    if d0 == 48 {
+      q = q + 1
+    } else if d0 >= 49 && d0 <= 57 {
+      q = q + 1
+      while q < n && txt.code_unit_at(q) >= 48 && txt.code_unit_at(q) <= 57 {
+        q = q + 1
+      }
+    } else {
+      return false
+    }
+    if q < n && txt.code_unit_at(q) == 46 {
+      q = q + 1
+      if q >= n || txt.code_unit_at(q) < 48 || txt.code_unit_at(q) > 57 {
+        return false
+      }
+      while q < n && txt.code_unit_at(q) >= 48 && txt.code_unit_at(q) <= 57 {
+        q = q + 1
+      }
+    }
+    if q < n && (txt.code_unit_at(q) == 101 || txt.code_unit_at(q) == 69) {
+      q = q + 1
+      if q < n && (txt.code_unit_at(q) == 43 || txt.code_unit_at(q) == 45) {
+        q = q + 1
+      }
+      if q >= n || txt.code_unit_at(q) < 48 || txt.code_unit_at(q) > 57 {
+        return false
+      }
+      while q < n && txt.code_unit_at(q) >= 48 && txt.code_unit_at(q) <= 57 {
+        q = q + 1
+      }
+    }
+    pos[0] = q
+    true
+  } else {
+    false
+  }
+}
+
+///|
+/// Parses MSVC `/sourceDependencies <file>` JSON output with a full strict
+/// recursive-descent JSON parser to EOF, extracting `(Data.Source, Data.Includes)`
+/// (deduplicated and sorted). Fails closed (`None`) on invalid JSON, trailing
+/// tokens, missing/empty `Data.Source`, or missing/non-string `Data.Includes`.
+pub fn cas_parse_msvc_source_deps(
+  txt : String,
+) -> Option[(String, Array[String])] {
+  let n = txt.length()
+  let pos : Array[Int] = [0]
+  cas_json_skip_ws(txt, pos, n)
+  if pos[0] >= n || txt.code_unit_at(pos[0]) != 123 {
+    return None
+  }
+  pos[0] = pos[0] + 1
+  cas_json_skip_ws(txt, pos, n)
+  let mut saw_data = false
+  let mut source = ""
+  let mut saw_includes = false
+  let includes : Array[String] = []
+  let seen : Map[String, Bool] = Map([])
+  if pos[0] < n && txt.code_unit_at(pos[0]) == 125 {
+    return None
+  }
+  while true {
+    cas_json_skip_ws(txt, pos, n)
+    let key = match cas_json_parse_string(txt, pos, n) {
+      Some(k) => k
+      None => return None
+    }
+    cas_json_skip_ws(txt, pos, n)
+    if pos[0] >= n || txt.code_unit_at(pos[0]) != 58 {
+      return None
+    }
+    pos[0] = pos[0] + 1
+    if key == "Data" {
+      if saw_data {
+        return None
+      }
+      saw_data = true
+      cas_json_skip_ws(txt, pos, n)
+      if pos[0] >= n || txt.code_unit_at(pos[0]) != 123 {
+        return None
+      }
+      pos[0] = pos[0] + 1
+      cas_json_skip_ws(txt, pos, n)
+      if pos[0] < n && txt.code_unit_at(pos[0]) == 125 {
+        pos[0] = pos[0] + 1
+      } else {
+        while true {
+          cas_json_skip_ws(txt, pos, n)
+          let dkey = match cas_json_parse_string(txt, pos, n) {
+            Some(k) => k
+            None => return None
+          }
+          cas_json_skip_ws(txt, pos, n)
+          if pos[0] >= n || txt.code_unit_at(pos[0]) != 58 {
+            return None
+          }
+          pos[0] = pos[0] + 1
+          if dkey == "Source" {
+            cas_json_skip_ws(txt, pos, n)
+            match cas_json_parse_string(txt, pos, n) {
+              Some(sv) => source = sv
+              None => return None
+            }
+          } else if dkey == "Includes" {
+            if saw_includes {
+              return None
+            }
+            saw_includes = true
+            cas_json_skip_ws(txt, pos, n)
+            if pos[0] >= n || txt.code_unit_at(pos[0]) != 91 {
+              return None
+            }
+            pos[0] = pos[0] + 1
+            cas_json_skip_ws(txt, pos, n)
+            if pos[0] < n && txt.code_unit_at(pos[0]) == 93 {
+              pos[0] = pos[0] + 1
+            } else {
+              while true {
+                cas_json_skip_ws(txt, pos, n)
+                let inc = match cas_json_parse_string(txt, pos, n) {
+                  Some(v) => v
+                  None => return None
+                }
+                if inc.length() > 0 && !seen.contains(inc) {
+                  seen.set(inc, true)
+                  includes.push(inc)
+                }
+                cas_json_skip_ws(txt, pos, n)
+                if pos[0] >= n {
+                  return None
+                }
+                let asep = txt.code_unit_at(pos[0])
+                if asep == 93 {
+                  pos[0] = pos[0] + 1
+                  break
+                } else if asep == 44 {
+                  pos[0] = pos[0] + 1
+                } else {
+                  return None
+                }
+              }
+            }
+          } else if !cas_json_skip_value(txt, pos, n, 1) {
+            return None
+          }
+          cas_json_skip_ws(txt, pos, n)
+          if pos[0] >= n {
+            return None
+          }
+          let dsep = txt.code_unit_at(pos[0])
+          if dsep == 125 {
+            pos[0] = pos[0] + 1
+            break
+          } else if dsep == 44 {
+            pos[0] = pos[0] + 1
+          } else {
+            return None
+          }
+        }
+      }
+    } else if !cas_json_skip_value(txt, pos, n, 1) {
+      return None
+    }
+    cas_json_skip_ws(txt, pos, n)
+    if pos[0] >= n {
+      return None
+    }
+    let sep = txt.code_unit_at(pos[0])
+    if sep == 125 {
+      pos[0] = pos[0] + 1
+      break
+    } else if sep == 44 {
+      pos[0] = pos[0] + 1
+    } else {
+      return None
+    }
+  }
+  cas_json_skip_ws(txt, pos, n)
+  if pos[0] != n {
+    return None
+  }
+  if !saw_data || source.length() == 0 || !saw_includes {
+    return None
+  }
+  cas_sort_strings(includes)
+  Some((source, includes))
+}
+
+///|
+pub fn cas_parse_msvc_show_includes(txt : String) -> Array[String] {
+  let prefix = "Note: including file:"
+  let plen = prefix.length()
+  let lines = split_lines(txt)
+  let out : Array[String] = []
+  let seen : Map[String, Bool] = Map([])
+  let mut i = 0
+  while i < lines.length() {
+    let mut line = lines[i]
+    let ln = line.length()
+    if ln > 0 && line.code_unit_at(ln - 1) == 13 {
+      line = slice_str(line, 0, ln - 1)
+    }
+    if line.length() >= plen && slice_str(line, 0, plen) == prefix {
+      let mut s = plen
+      let mut e = line.length()
+      while s < e && (line.code_unit_at(s) == 32 || line.code_unit_at(s) == 9) {
+        s = s + 1
+      }
+      while e > s && (line.code_unit_at(e - 1) == 32 || line.code_unit_at(e - 1) == 9) {
+        e = e - 1
+      }
+      if e > s {
+        let path = slice_str(line, s, e)
+        if !seen.contains(path) {
+          seen.set(path, true)
+          out.push(path)
+        }
+      }
+    }
+    i = i + 1
+  }
+  cas_sort_strings(out)
+  out
+}
+
+///|
+/// Byte offset of the `minos` field of a 64-bit little-endian Mach-O object's
+/// `LC_BUILD_VERSION` (`minos` then `sdk`, 8 bytes), or `-1` when `obj` is not
+/// such an object or has no such command. These 8 bytes are the deployment
+/// target of the host that built the object (`--macos-ver`): platform metadata,
+/// not code.
+pub fn cas_macho_build_version_off(obj : String) -> Int {
+  let n = obj.length()
+  let u32 = fn(off : Int) -> Int {
+    str_code_at(obj, off) |
+    (str_code_at(obj, off + 1) << 8) |
+    (str_code_at(obj, off + 2) << 16) |
+    (str_code_at(obj, off + 3) << 24)
+  }
+  // MH_MAGIC_64 0xfeedfacf, little-endian on disk; mach_header_64 is 32 bytes.
+  if n < 32 ||
+    str_code_at(obj, 0) != 0xcf ||
+    str_code_at(obj, 1) != 0xfa ||
+    str_code_at(obj, 2) != 0xed ||
+    str_code_at(obj, 3) != 0xfe {
+    return -1
+  }
+  let ncmds = u32(16)
+  let mut off = 32
+  let mut i = 0
+  while i < ncmds {
+    if off + 8 > n {
+      return -1
+    }
+    let cmd = u32(off)
+    let size = u32(off + 4)
+    // LC_BUILD_VERSION: cmd, cmdsize, platform, minos, sdk, ntools.
+    if cmd == 0x32 {
+      return if size >= 24 && off + 24 <= n { off + 12 } else { -1 }
+    }
+    if size < 8 {
+      return -1
+    }
+    off = off + size
+    i = i + 1
+  }
+  -1
+}
+
+///|
+/// The digest one linked object contributes to a `pionc`'s link id (§6
+/// "Compiler Fingerprint"): `sha(obj)` of its bytes, except that a Mach-O
+/// object's `LC_BUILD_VERSION` `minos` / `sdk` (the building host's deployment
+/// target) are left out, so the same compiler sources linked on any macOS
+/// version give the same id. `sha` hashes raw bytes to 64 hex.
+pub fn cas_link_id_obj_digest(obj : String, sha : (String) -> String) -> String {
+  let off = cas_macho_build_version_off(obj)
+  if off < 0 {
+    return sha(obj)
+  }
+  "macho-bv:" +
+  off.to_string() +
+  ":" +
+  sha(slice_str(obj, 0, off)) +
+  ":" +
+  sha(slice_str(obj, off + 8, obj.length()))
+}

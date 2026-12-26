@@ -1,0 +1,199 @@
+///| The trees `main.pion` reads from.
+import "json"
+
+/// An immutable JSON tree whose objects have gaps, like a hash map's slots.
+pub enum Node {
+  Null
+  Flag(Bool)
+  Num(Double)
+  Str(String)
+  List(ImmArray[Node])
+  Obj(ImmArray[Option[(String, Node)]])
+}
+
+impl json::TreeNode for Node {
+  fn is_object(self : Node) -> Bool {
+    self is Obj(_)
+  }
+  fn is_array(self : Node) -> Bool {
+    self is List(_)
+  }
+  fn places(self : Node) -> Int {
+    match self {
+      Obj(es) => es.length()
+      List(xs) => xs.length()
+      _ => 0
+    }
+  }
+  fn keys_unique(self : Node) -> Bool {
+    yes_object(self, "keys_unique")
+  }
+  fn has_place(self : Node, i : Int) -> Bool {
+    match self {
+      Obj(es) => es[i] is Some(_)
+      _ => panic("has_place of no object")
+    }
+  }
+  fn key_at(self : Node, i : Int) -> String {
+    match self {
+      Obj(es) => un(es[i]).0
+      _ => panic("key_at of no object")
+    }
+  }
+  fn node_at(self : Node, i : Int) -> Node {
+    match self {
+      Obj(es) => un(es[i]).1
+      List(xs) => xs[i]
+      _ => panic("node_at of a scalar")
+    }
+  }
+  fn child(self : Node, key : String) -> Option[Node] {
+    match self {
+      Obj(es) => {
+        for e in es {
+          match e {
+            Some(kv) => if kv.0 == key {
+              return Some(kv.1)
+            }
+            None => ()
+          }
+        }
+        None
+      }
+      _ => panic("child of no object")
+    }
+  }
+  fn as_string(self : Node) -> Option[String] {
+    match self {
+      Str(s) => Some(s)
+      _ => None
+    }
+  }
+  fn as_bool(self : Node) -> Option[Bool] {
+    match self {
+      Flag(b) => Some(b)
+      _ => None
+    }
+  }
+  fn as_int64(self : Node) -> Option[Int64] {
+    match self {
+      Num(d) => json::tree_int64_of(d)
+      _ => None
+    }
+  }
+  fn as_double(self : Node) -> Option[Double] {
+    match self {
+      Num(d) => Some(d)
+      _ => None
+    }
+  }
+  fn is_same(self : Node, other : Node) -> Bool {
+    physical_equal(self, other)
+  }
+}
+
+fn yes_object(n : Node, what : String) -> Bool {
+  assert(n is Obj(_), what + " of no object")
+  true
+}
+
+/// `v` as a `Node`; `gap(i)` says whether a gap stands before place `i`.
+pub fn of_json(v : json::JsonValue, gap : (Int) -> Bool) -> Node {
+  match v {
+    json::JNull => Null
+    json::JBool(b) => Flag(b)
+    json::JInt(n) => Num(n.to_double())
+    json::JFloat(d) => Num(d)
+    json::JStr(s) => Str(s)
+    json::JArr(xs) => {
+      let out : Array[Node] = []
+      for x in xs {
+        out.push(of_json(x, gap))
+      }
+      List(out.take_imm())
+    }
+    json::JObj(fs) => {
+      let out : Array[Option[(String, Node)]] = []
+      for i, f in fs {
+        if gap(i) {
+          out.push(None)
+        }
+        out.push(Some((f.key, of_json(f.value, gap))))
+      }
+      Obj(out.take_imm())
+    }
+  }
+}
+
+/// A `Node` that counts the `is_same` calls (`calls[0]`) and the keys asked for
+/// (`calls[1]`), and that can lie: `lie` answers true for two objects or arrays
+/// of one length, changed or not. With `twice` its objects may hold a key twice.
+pub struct Probe {
+  node : Node
+  calls : Array[Int]
+  lie : Bool
+  twice : Bool
+}
+
+fn Probe::of(self : Probe, node : Node) -> Probe {
+  Probe::{ ..self, node }
+}
+
+impl json::TreeNode for Probe {
+  fn is_object(self : Probe) -> Bool {
+    self.node.is_object()
+  }
+  fn is_array(self : Probe) -> Bool {
+    self.node.is_array()
+  }
+  fn places(self : Probe) -> Int {
+    self.node.places()
+  }
+  fn keys_unique(self : Probe) -> Bool {
+    self.node.keys_unique() && !self.twice
+  }
+  fn has_place(self : Probe, i : Int) -> Bool {
+    self.node.has_place(i)
+  }
+  fn key_at(self : Probe, i : Int) -> String {
+    self.calls[1] = self.calls[1] + 1
+    self.node.key_at(i)
+  }
+  fn node_at(self : Probe, i : Int) -> Probe {
+    self.of(self.node.node_at(i))
+  }
+  fn child(self : Probe, key : String) -> Option[Probe] {
+    if self.twice {
+      let mut i = self.places()
+      while i > 0 {
+        i = i - 1
+        if self.has_place(i) && self.key_at(i) == key {
+          return Some(self.node_at(i))
+        }
+      }
+      return None
+    }
+    match self.node.child(key) {
+      Some(n) => Some(self.of(n))
+      None => None
+    }
+  }
+  fn as_string(self : Probe) -> Option[String] {
+    self.node.as_string()
+  }
+  fn as_bool(self : Probe) -> Option[Bool] {
+    self.node.as_bool()
+  }
+  fn as_int64(self : Probe) -> Option[Int64] {
+    self.node.as_int64()
+  }
+  fn as_double(self : Probe) -> Option[Double] {
+    self.node.as_double()
+  }
+  fn is_same(self : Probe, other : Probe) -> Bool {
+    self.calls[0] = self.calls[0] + 1
+    let (a, b) = (self.node, other.node)
+    self.lie && (a.is_object() && b.is_object() || a.is_array() && b.is_array()) && a.places() == b.places() ||
+    a.is_same(b)
+  }
+}

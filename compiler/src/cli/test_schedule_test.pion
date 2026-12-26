@@ -1,0 +1,52 @@
+///|
+test "batch history orders whole units and ignores incomplete observations" {
+  let u : Array[DrvTestUnit] = []
+  for i in [0, 1, 2, 3] {
+    u.push(DrvTestUnit::{ args_usep: i.to_string(), gis: [i, i + 4], is_batch: true })
+  }
+  let (ranked, ms) = drv_test_order_units(u, "5,7,5,90")
+  assert(ms == [90L, 7L, 5L, 5L], "weights follow their units")
+  let expected = [3, 1, 0, 2]
+  let mut i = 0
+  while i < u.length() {
+    let n = expected[i]
+    assert(ranked[i].gis[0] == n && ranked[i].gis[1] == n + 4 && ranked[i].args_usep == n.to_string(), "batch changed")
+    i = i + 1
+  }
+  for bad in ["", "0,8", "1,2,3,4,5", "3,0,-1,7", "x,9,3,0"] {
+    let (kept, none) = drv_test_order_units(u, bad)
+    assert(physical_equal(kept, u) && none.length() == 0, "invalid history changed plan")
+  }
+}
+
+///|
+test "a failed test binary build always says which binary and why" {
+  let one = drv_test_bin_err_text(["package `a`"], "linker failed with exit code 3")
+  assert(one == "building the test binary of package `a`: linker failed with exit code 3", one)
+  let empty = drv_test_bin_err_text(["package `a`"], "")
+  assert(empty == "building the test binary of package `a`: a compile or link step failed without a message", empty)
+  let many = drv_test_bin_err_text(["`a`", "`b`", "`c`", "`d`", "`e`"], "qbe failed")
+  assert(many == "building the test binary of `a`, `b`, `c`, `d`, ... (+1 more): qbe failed", many)
+  let coded = drv_test_bin_err_text(["package `a`"], "E_X_Y: no")
+  assert(coded == "E_X_Y: building the test binary of package `a`: no", coded)
+  for names in [[], [""]] {
+    let none = drv_test_bin_err_text(names, "x")
+    assert(none == "building the test binary: x", none)
+  }
+}
+
+///|
+test "a batch error is the sanitizer summary, else the last line" {
+  let asan = "==7==ERROR: AddressSanitizer: heap-use-after-free on address 0x1\n" +
+  "SUMMARY: AddressSanitizer: heap-use-after-free x.c:9 in f\r\nShadow bytes:\n==7==ABORTING\n"
+  let summary = "SUMMARY: AddressSanitizer: heap-use-after-free x.c:9 in f"
+  assert(drv_batch_error(asan, 134, false) == summary, drv_batch_error(asan, 134, false))
+  assert(drv_batch_error(asan, 0, true) == "exited 0 without returning: " + summary, "early exit")
+  let panic_line = "pion panic at a.pion:3: no"
+  assert(drv_batch_error(asan + panic_line + "\n", 134, false) == panic_line, "a later panic wins")
+  let going_on = "a.c:3:5: runtime error: signed integer overflow\nSUMMARY: UndefinedBehaviorSanitizer: undefined-behavior a.c:3:5\n"
+  assert(drv_batch_error(going_on + "assertion failed\n", 1, false) == "assertion failed", "a sanitizer that went on")
+  assert(drv_batch_error(going_on + "==ABORTING\n", 1, false) == "==ABORTING", "needs a pid")
+  assert(drv_batch_error(going_on + "==abc==ABORTING\n", 1, false) == "==abc==ABORTING", "numeric pid")
+  assert(drv_batch_error("SUMMARY: 3 of 4\n==7==ABORTING\n", 1, false) == "==7==ABORTING", "only a sanitizer's")
+}

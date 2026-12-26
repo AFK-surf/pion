@@ -1,0 +1,2586 @@
+///| std/fetch end to end over loopback, every server in this process:
+///| `all <cert.pem> <key.pem> <tmp_dir>` runs an origin server, a second
+///| origin (another port, for cross-origin redirects), a forward proxy
+///| (absolute-form requests and `CONNECT` tunnels), a TLS origin (where the
+///| platform TLS backend has a server side) and a silent socket for handshake
+///| timeouts, then drives every client feature against them. `big <dir> <n>`
+///| downloads `n` bytes through `fetch::download` from an in-process server so
+///| the driver script can measure peak RSS.
+import "fetch"
+import "ioerr"
+import "http"
+import "tls"
+import "os"
+import "dial"
+import "fs"
+
+/// `FETCH_E2E_KEEP_GOING=1` records failed checks and reports them all at the
+/// end instead of stopping at the first (to see every regression at once).
+let KEEP_GOING : AtomicInt = AtomicInt::new(0)
+
+let FAILURES : Mutex[String] = Mutex::new("")
+
+/// Requests a server is holding open right now or held so far (`/stall`,
+/// `/stall-body`, TLS `/stall`), counted only for `?count=1`: the abort
+/// cases that wait for it ask for it, so a request no one waits for (a
+/// timeout, a cancel from the progress callback) cannot move it late and
+/// trigger a later case's cancel before that case even connects.
+let STALLS : AtomicInt = AtomicInt::new(0)
+
+fn check(cond : Bool, what : String) -> Unit {
+  if !cond {
+    if KEEP_GOING.load() == 0 {
+      panic("fetch e2e FAIL: " + what)
+    }
+    FAILURES.update(fn(v : String) -> String { v + "fetch e2e FAIL: " + what + "\n" })
+  }
+}
+
+fn no_response() -> fetch::Response {
+  fetch::Response::{
+    status: 0,
+    status_text: "",
+    headers: fetch::headers_new(),
+    body: Bytes::new(0),
+    url: "",
+    redirects: 0,
+    received: 0L,
+  }
+}
+
+fn ok(r : Result[fetch::Response, fetch::FetchError], what : String) -> fetch::Response {
+  match r {
+    Ok(resp) => resp
+    Err(e) => {
+      check(false, what + ": " + e.to_string())
+      no_response()
+    }
+  }
+}
+
+/// `r` failed with `kind` and the system cause `cause` (`None`: no cause).
+fn fails_cause(
+  r : Result[fetch::Response, fetch::FetchError],
+  kind : fetch::ErrorKind,
+  cause : Option[ioerr::ErrorKind],
+  what : String,
+) -> String {
+  match r {
+    Ok(resp) => {
+      check(false, what + ": expected an error, got " + resp.status.to_string())
+      ""
+    }
+    Err(e) => {
+      check(e.kind == kind, what + ": wrong error kind: " + e.to_string())
+      match (e.cause, cause) {
+        (Some(c), Some(k)) => check(ioerr::is_kind(c, k), what + ": cause " + ioerr::kind_name(c.kind) + ", want " + ioerr::kind_name(k))
+        (None, None) => ()
+        (Some(c), None) => check(false, what + ": unexpected cause " + ioerr::kind_name(c.kind))
+        (None, Some(k)) => check(false, what + ": no cause, want " + ioerr::kind_name(k))
+      }
+      // to_string prints the message once; the cause is not repeated in it.
+      check(e.to_string() == "fetch " + fetch::kind_name(e.kind) + ": " + e.message, what + ": to_string format")
+      e.to_string()
+    }
+  }
+}
+
+fn fails(r : Result[fetch::Response, fetch::FetchError], kind : fetch::ErrorKind, what : String) -> String {
+  match r {
+    Ok(resp) => {
+      check(false, what + ": expected an error, got " + resp.status.to_string() + " " + fetch::text(resp))
+      ""
+    }
+    Err(e) => {
+      check(e.kind == kind, what + ": wrong error kind: " + e.to_string())
+      e.to_string()
+    }
+  }
+}
+
+// ---------------------------------------------------------------- servers
+
+fn http_resp(status : String, headers : String, body : String) -> String {
+  "HTTP/1.1 " + status + "\r\n" + headers + "Content-Length: " + body.length().to_string() +
+  "\r\nConnection: close\r\n\r\n" + body
+}
+
+/// Reads until the peer closes (a client that gave up on a stalled reply).
+fn wait_eof(w : World, fd : Int) -> Unit {
+  while tcp_read(w, fd, 65536).length() > 0 {
+  }
+}
+
+/// The connections of one test server: how many it accepted, how many it closed.
+/// Only the server moves them, so a check never has to know how many a client
+/// was able to make.
+struct Conns {
+  accepted : AtomicInt
+  closed : AtomicInt
+}
+
+fn conns_new() -> Conns {
+  Conns::{ accepted: AtomicInt::new(0), closed: AtomicInt::new(0) }
+}
+
+fn conn_accept(w : World, lfd : Int, conns : Conns) -> Int {
+  let fd = tcp_accept(w, lfd)
+  if fd >= 0 {
+    let _ = conns.accepted.fetch_add(1)
+  }
+  fd
+}
+
+fn conn_close(w : World, fd : Int, conns : Conns) -> Unit {
+  tcp_close(w, fd)
+  let _ = conns.closed.fetch_add(1)
+}
+
+/// `n` repetitions of every byte value 0..255 (NUL, invalid UTF-8, 0x80..0xFF).
+fn all_bytes(n : Int) -> Bytes {
+  let b = Bytes::new(256 * n)
+  let mut i = 0
+  while i < 256 * n {
+    b[i] = (i % 256).to_byte()
+    i = i + 1
+  }
+  b
+}
+
+fn filler(n : Int) -> String {
+  let sb = StringBuilder()
+  let mut i = 0
+  while i < n {
+    sb.write_byte((97 + i % 26).to_byte())
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+fn send_big(w : World, fd : Int, n : Int64, chunked : Bool, piece : String) -> Unit {
+  if chunked {
+    let _ = tcp_write(w, fd, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
+  } else {
+    let _ = tcp_write(w, fd, "HTTP/1.1 200 OK\r\nContent-Length: " + n.to_string() + "\r\nConnection: close\r\n\r\n")
+  }
+  let mut left = n
+  while left > 0L {
+    let take = if left < piece.length().to_int64() { left.to_int() } else { piece.length() }
+    let part = if take == piece.length() { piece } else { piece.slice(0, take) }
+    let frame = if chunked { take.to_string(radix=16) + "\r\n" + part + "\r\n" } else { part }
+    if tcp_write(w, fd, frame) != frame.length() {
+      return
+    }
+    left = left - take.to_int64()
+  }
+  if chunked {
+    let _ = tcp_write(w, fd, "0\r\n\r\n")
+  }
+}
+
+fn q(req : http::HttpRequest, k : String) -> String {
+  match http::query_params(req.query).get(k) {
+    Some(v) => v
+    None => ""
+  }
+}
+
+fn hdr(req : http::HttpRequest, k : String) -> String {
+  match req.headers.get(k) {
+    Some(v) => v
+    None => ""
+  }
+}
+
+fn parse_i64(s : String) -> Int64 {
+  let mut v = 0L
+  let mut i = 0
+  while i < s.length() {
+    v = v * 10L + (s.code_unit_at(i) - 48).to_int64()
+    i = i + 1
+  }
+  v
+}
+
+/// One origin connection; `false` after `/quit`.
+fn handle_origin(w : World, fd : Int, piece : String, s : Scope, conns : Conns) -> Bool {
+  let req = match http::read_http_request(w, fd) {
+    Ok(r) => r
+    Err(_) => {
+      conn_close(w, fd, conns)
+      return true
+    }
+  }
+  let p = req.path
+  let mut out = ""
+  if p == "/quit" {
+    let _ = tcp_write(w, fd, http_resp("200 OK", "", "bye"))
+    conn_close(w, fd, conns)
+    return false
+  } else if p == "/cl" {
+    out = http_resp("200 OK", "Content-Type: text/plain\r\n", "hello-cl")
+  } else if p == "/chunked" {
+    out = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n1;ext=1\r\n-\r\n7\r\nchunked\r\n0\r\nX-Trailer: t\r\n\r\n"
+  } else if p == "/close" {
+    out = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nuntil-close-body"
+  } else if p == "/headers" {
+    out = "HTTP/1.1 200 OK\r\nX-Multi: a\r\nx-multi: b\r\nSet-Cookie: c=1\r\nSet-Cookie: d=2\r\nX-CASE: Up\r\nContent-Length: 0\r\n\r\n"
+  } else if p == "/continue" {
+    out = "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: </x>\r\n\r\n" + http_resp("200 OK", "", "after-1xx")
+  } else if p == "/echo" {
+    let body = req.method + "|" + hdr(req, "authorization") + "|" + hdr(req, "content-type") + "|" +
+    hdr(req, "cookie") + "|" + req.body + "|" + hdr(req, "host")
+    out = http_resp("200 OK", "", body)
+  } else if p == "/r" {
+    out = http_resp(q(req, "code") + " Redirect", "Location: " + q(req, "to") + "\r\n", "")
+  } else if p == "/loop/a" {
+    out = http_resp("302 Found", "Location: /loop/b\r\n", "")
+  } else if p == "/loop/b" {
+    out = http_resp("302 Found", "Location: /loop/a\r\n", "")
+  } else if p.starts_with("/many/") {
+    let n = parse_i64(p.slice(6, p.length()))
+    out = http_resp("302 Found", "Location: /many/" + (n + 1L).to_string() + "\r\n", "")
+  } else if p == "/stall" {
+    let counted = q(req, "count") == "1"
+    spawn(s, fn() -> Unit {
+      if counted {
+        let _ = STALLS.fetch_add(1)
+      }
+      wait_eof(w, fd)
+      conn_close(w, fd, conns)
+    })
+    return true
+  } else if p == "/stall-body" {
+    let counted = q(req, "count") == "1"
+    spawn(s, fn() -> Unit {
+      let _ = tcp_write(w, fd, "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n0123456789")
+      if counted {
+        let _ = STALLS.fetch_add(1)
+      }
+      wait_eof(w, fd)
+      conn_close(w, fd, conns)
+    })
+    return true
+  } else if p == "/big" || p == "/bigchunked" {
+    send_big(w, fd, parse_i64(q(req, "n")), p == "/bigchunked", piece)
+    conn_close(w, fd, conns)
+    return true
+  } else if p == "/allbytes" || p == "/allbytes-chunked" {
+    let body = all_bytes(parse_i64(q(req, "n")).to_int()).to_string()
+    if p == "/allbytes" {
+      out = http_resp("200 OK", "", body)
+    } else {
+      out = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" + body.length().to_string(radix=16) + "\r\n" + body + "\r\n0\r\n\r\n"
+    }
+  } else if p == "/te-gzip" {
+    out = "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\nContent-Length: 3\r\n\r\nnot-chunked-until-close"
+  } else if p.starts_with("/gz/") {
+    out = gz_route(p, req)
+  } else if p == "/range" {
+    // the second half of a 2n-byte file (send_stream_head)
+    let n = parse_i64(q(req, "n"))
+    let range = "Content-Range: bytes " + n.to_string() + "-" + (2L * n - 1L).to_string() + "/" + (2L * n).to_string() + "\r\n"
+    out = http_resp("206 Partial Content", "ETag: \"r1\"\r\n" + range, filler(n.to_int()))
+  } else if p == "/short-etag" {
+    out = "HTTP/1.1 200 OK\r\nETag: \"t1\"\r\nContent-Length: 10\r\n\r\nabc"
+  } else if p == "/416" {
+    out = http_resp("416 Range Not Satisfiable", "Content-Range: bytes */100\r\nRetry-After: 5\r\n", "")
+  } else if p == "/304" {
+    out = "HTTP/1.1 304 Not Modified\r\nETag: \"r1\"\r\n\r\n"
+  } else if p == "/404" {
+    out = http_resp("404 Not Found", "", "nope")
+  } else if p.starts_with("/ctl/") {
+    // control bytes from the peer (an OSC sequence that would retitle a
+    // terminal, DEL): refused, and never repeated in the error message
+    let esc = "\u{1b}]0;owned\u{7}"
+    out = if p == "/ctl/value" {
+      http_resp("200 OK", "Content-Encoding: gzip" + esc + "\r\n", "x")
+    } else if p == "/ctl/del" {
+      http_resp("200 OK", "X-A: a\u{7f}\r\n", "x")
+    } else if p == "/ctl/reason" {
+      http_resp("200 OK" + esc, "", "x")
+    } else if p == "/ctl/cr-last" {
+      // a stray CR at the end of the last header line, then the CRLF
+      "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nX-A: v\r\r\n\r\nx"
+    } else if p == "/ctl/cr-status" {
+      "HTTP/1.1 204 No Content\r\r\n\r\n"
+    } else if p == "/ctl/location" {
+      http_resp("302 Found", "Location: /cl" + esc + "\r\n", "")
+    } else {
+      "HTTP/1.1 200 OK\r\n" + esc + filler(300) + "\r\nContent-Length: 1\r\n\r\nx"
+    }
+  } else if p == "/bad/status" {
+    out = "HTTP/1.1 2x0 OK\r\n\r\n"
+  } else if req.method == "CONNECT" && p.starts_with("garbage.") {
+    // Used as a proxy: a CONNECT answer that is not HTTP.
+    out = "garbage\r\n\r\n"
+  } else if p == "/bad/garbage" {
+    out = "garbage\r\n\r\n"
+  } else if p == "/bad/chunk" {
+    out = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n"
+  } else if p == "/bad/short" {
+    out = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc"
+  } else if p == "/bad/chunk-eof" {
+    out = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhel"
+  } else if p == "/bad/conflict" {
+    out = "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nContent-Length: 4\r\n\r\nabcd"
+  } else if p == "/bad/fold" {
+    out = "HTTP/1.1 200 OK\r\nX-A: a\r\n b\r\nContent-Length: 0\r\n\r\n"
+  } else if p == "/bad/empty" {
+    out = ""
+  } else if p == "/bad/head-eof" {
+    out = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n"
+  } else if p == "/bad/huge-head" {
+    out = "HTTP/1.1 200 OK\r\nX-Big: " + filler(300000) + "\r\n\r\n"
+  } else if p == "/bad/head-270k" {
+    // One write: the blank line arrives in the same read that crosses 256 KiB.
+    out = "HTTP/1.1 200 OK\r\nX-Big: " + filler(262144 + 200) + "\r\nContent-Length: 2\r\n\r\nok"
+  } else if p == "/bad/1xx-flood" {
+    let sb = StringBuilder()
+    let mut k = 0
+    while k < 20 {
+      sb.write_string("HTTP/1.1 100 Continue\r\n\r\n")
+      k = k + 1
+    }
+    out = sb.to_string() + http_resp("200 OK", "", "late")
+  } else if p == "/bad/101" {
+    out = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: x\r\n\r\n"
+  } else if p == "/bad/location" {
+    out = http_resp("302 Found", "Location: ftp://x/\r\n", "")
+  } else {
+    out = http_resp("404 Not Found", "", "no route " + p)
+  }
+  if out.length() > 0 {
+    let _ = tcp_write(w, fd, out)
+  }
+  conn_close(w, fd, conns)
+  true
+}
+
+fn serve_origin(w : World, lfd : Int, piece : String, conns : Conns) -> Unit {
+  scope(w, fn(s : Scope) -> Unit {
+    while true {
+      let fd = conn_accept(w, lfd, conns)
+      if fd < 0 {
+        return
+      }
+      if !handle_origin(w, fd, piece, s, conns) {
+        return
+      }
+    }
+  })
+}
+
+fn relay(w : World, from : Int, to : Int) -> Unit {
+  while true {
+    let b = tcp_read(w, from, 65536)
+    if b.length() == 0 || tcp_write(w, to, b) != b.length() {
+      break
+    }
+  }
+  let _ = tcp_shutdown_write(w, to)
+}
+
+/// Forward proxy: answers absolute-form requests itself (echoing the request
+/// line and `Proxy-Authorization`) and tunnels `CONNECT` to `localhost`
+/// when it carries `Basic dTpw` (`u:p`), else answers 407.
+fn serve_proxy(w : World, lfd : Int, hits : AtomicInt, conns : Conns) -> Unit {
+  scope(w, fn(s : Scope) -> Unit {
+    while true {
+      let fd = conn_accept(w, lfd, conns)
+      if fd < 0 {
+        return
+      }
+      match http::read_http_request(w, fd) {
+        Ok(req) =>
+        if req.path == "/quit" {
+          let _ = tcp_write(w, fd, http_resp("200 OK", "", "bye"))
+          conn_close(w, fd, conns)
+          return
+        } else {
+          let _ = hits.fetch_add(1)
+          let auth = hdr(req, "proxy-authorization")
+          if req.method == "CONNECT" {
+            if req.path == "stall.invalid:443" {
+              spawn(s, fn() -> Unit {
+                wait_eof(w, fd)
+                conn_close(w, fd, conns)
+              })
+              continue
+            } else if auth != "Basic dTpw" && auth != "Basic dTI6cA==" {
+              let _ = tcp_write(w, fd, http_resp("407 Proxy Authentication Required", "", ""))
+            } else {
+              let colon = req.path.index_of(":")
+              let port = parse_i64(req.path.slice(colon + 1, req.path.length())).to_int()
+              let up = tcp_connect(w, req.path.slice(0, colon), port)
+              if up < 0 {
+                let _ = tcp_write(w, fd, http_resp("502 Bad Gateway", "", ""))
+              } else {
+                if auth == "Basic dTI6cA==" {
+                  // `u2:p` gets an interim answer first, as some proxies send.
+                  let _ = tcp_write(w, fd, "HTTP/1.1 100 Continue\r\n\r\n")
+                }
+                let _ = tcp_write(w, fd, "HTTP/1.1 200 Connection established\r\n\r\n")
+                scope(w, fn(rs : Scope) -> Unit {
+                  spawn(rs, fn() -> Unit {
+                    relay(w, fd, up)
+                  })
+                  relay(w, up, fd)
+                })
+                tcp_close(w, up)
+              }
+            }
+          } else {
+            let target = if req.query.length() > 0 { req.path + "?" + req.query } else { req.path }
+            let _ = tcp_write(w, fd, http_resp("200 OK", "", "proxied " + req.method + " " + target + " auth=" + auth))
+          }
+        }
+        Err(_) => ()
+      }
+      conn_close(w, fd, conns)
+    }
+  })
+}
+
+/// Reads one complete SOCKS fixture field, even across short reads.
+fn proxy_read(w : World, fd : Int, len : Int) -> String {
+  let b = StringBuilder()
+  let mut left = len
+  while left > 0 {
+    let part = tcp_read(w, fd, left)
+    if part.length() == 0 {
+      break
+    }
+    b.write_string(part)
+    left = left - part.length()
+  }
+  b.to_string()
+}
+
+/// A SOCKS server relaying only to the test's loopback origins. Each case
+/// specifies the expected wire address and verifies it before connecting.
+fn serve_socks_case(w : World, fd : Int, endpoint : String, port : Int, auth : String, bound : String) -> Unit {
+  let greet = proxy_read(w, fd, 2)
+  if greet == "\x05\x02" {
+    check(proxy_read(w, fd, 2) == "\x02\x00", "SOCKS offered password and anonymous methods")
+    let _ = tcp_write(w, fd, "\x05\x02")
+    let pass = proxy_read(w, fd, 5)
+    check(pass == auth, "SOCKS password message")
+    if pass != "\x01\x01u\x01p" {
+      let _ = tcp_write(w, fd, "\x01\x01")
+      wait_eof(w, fd)
+      return
+    }
+    let _ = tcp_write(w, fd, "\x01\x00")
+  } else if greet == "\x05\x01" {
+    check(proxy_read(w, fd, 1) == "\x00", "SOCKS offered anonymous method")
+    let _ = tcp_write(w, fd, "\x05\x00")
+  } else {
+    check(greet == "QU", "SOCKS greeting")
+    return
+  }
+  let addr = proxy_read(w, fd, 3 + endpoint.length() + 2)
+  check(addr.length() == 3 + endpoint.length() + 2, "complete SOCKS CONNECT")
+  if addr.length() != 3 + endpoint.length() + 2 {
+    return
+  }
+  check(addr.slice(0, 3 + endpoint.length()) == "\x05\x01\x00" + endpoint, "SOCKS CONNECT destination bytes")
+  check(addr.code_unit_at(addr.length() - 2) * 256 + addr.code_unit_at(addr.length() - 1) == port, "SOCKS CONNECT destination port")
+  let up = tcp_connect(w, "127.0.0.1", port)
+  check(up >= 0, "SOCKS upstream")
+  if up < 0 {
+    let _ = tcp_write(w, fd, "\x05\x01\x00\x01\x00\x00\x00\x00\x00\x00")
+    return
+  }
+  let _ = tcp_write(w, fd, "\x05\x00\x00")
+  let _ = tcp_write(w, fd, bound + "\xc0\xa8")
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit { relay(w, fd, up) })
+    relay(w, up, fd)
+  })
+  tcp_close(w, up)
+}
+
+/// Accepts connections and never answers (TLS handshake timeouts) until a
+/// connection sends `QUIT`. Spawns stalled connections after the first read so
+/// independent handshake-timeout checks overlap without blocking `QUIT`.
+fn serve_silent(w : World, lfd : Int, conns : Conns) -> Unit {
+  scope(w, fn(s : Scope) -> Unit {
+    while true {
+      let fd = conn_accept(w, lfd, conns)
+      if fd < 0 {
+        return
+      }
+      let first = tcp_read(w, fd, 65536)
+      if first.length() == 0 {
+        conn_close(w, fd, conns)
+        continue
+      }
+      if first.contains("QUIT") {
+        conn_close(w, fd, conns)
+        return
+      }
+      spawn(s, fn() -> Unit {
+        let mut b = first
+        while true {
+          // A client whose handshake timed out checks its socket still works.
+          if b.contains("PING") {
+            let _ = tcp_write(w, fd, "PONG")
+          }
+          b = tcp_read(w, fd, 65536)
+          if b.length() == 0 || b.contains("QUIT") {
+            break
+          }
+        }
+        conn_close(w, fd, conns)
+      })
+    }
+  })
+}
+
+/// Answers whatever arrives first (a ClientHello) with a plain HTTP error and
+/// waits for the client to close. Stop on `QUIT`.
+fn serve_garbage(w : World, lfd : Int, conns : Conns) -> Unit {
+  scope(w, fn(s : Scope) -> Unit {
+    while true {
+      let fd = conn_accept(w, lfd, conns)
+      if fd < 0 {
+        return
+      }
+      let b = tcp_read(w, fd, 65536)
+      if b.contains("QUIT") {
+        conn_close(w, fd, conns)
+        return
+      }
+      // A connection the client leaks must not hold up the ones after it.
+      spawn(s, fn() -> Unit {
+        let _ = tcp_write(w, fd, "HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+        // Drain any remaining ClientHello bytes or TLS alert. Closing with unread
+        // data can reset the connection before the client sees the HTTP response.
+        wait_eof(w, fd)
+        conn_close(w, fd, conns)
+      })
+    }
+  })
+}
+
+/// localhost may reach another test's [::1] listener before our IPv4 one.
+fn v6_port_busy(w : World, port : Int) -> Bool {
+  match dial::tcp_connect_timeout(w, "::1", port, 100) {
+    Ok(fd) => {
+      tcp_close(w, fd)
+      true
+    }
+    Err(_) => false
+  }
+}
+
+/// Hold rejected listeners so the kernel cannot immediately reissue a port.
+/// Keep the first working listener if we run out of attempts.
+fn listen_ipv4_free_v6(w : World) -> Int {
+  let listeners : Array[Int] = []
+  let mut keep = 0
+  while listeners.length() < 16 {
+    let fd = tcp_listen(w, "127.0.0.1", 0)
+    if fd < 0 {
+      if listeners.length() == 0 {
+        return fd
+      }
+      break
+    }
+    listeners.push(fd)
+    if !v6_port_busy(w, tcp_local_port(w, fd)) {
+      keep = listeners.length() - 1
+      break
+    }
+  }
+  for i in 0..listeners.length() {
+    if i != keep {
+      tcp_close(w, listeners[i])
+    }
+  }
+  listeners[keep]
+}
+
+fn tls_listen_ipv4_free_v6(w : World, cert : String, key : String) -> Result[tls::TlsListener, String] {
+  let listeners : Array[tls::TlsListener] = []
+  let mut keep = 0
+  while listeners.length() < 16 {
+    let l = match tls::tls_listen_with_alpn(w, "127.0.0.1", 0, cert, key, ["http/1.1"]) {
+      Ok(l) => l
+      Err(e) => {
+        if listeners.length() == 0 {
+          return Err(e)
+        }
+        break
+      }
+    }
+    listeners.push(l)
+    if !v6_port_busy(w, l.port) {
+      keep = listeners.length() - 1
+      break
+    }
+  }
+  for i in 0..listeners.length() {
+    if i != keep {
+      tls::tls_listener_close(w, listeners[i])
+    }
+  }
+  Ok(listeners[keep])
+}
+
+fn serve_tls(w : World, cert : String, key : String, ready : Channel[Int], piece : String, conns : Conns) -> Unit {
+  let l = match tls_listen_ipv4_free_v6(w, cert, key) {
+    Ok(l) => l
+    Err(e) => {
+      io_eprintln(w, "fetch e2e: no TLS server on this platform (" + e + "), HTTPS cases skipped")
+      let _ = ready.send(-1)
+      return
+    }
+  }
+  let _ = ready.send(l.port)
+  while true {
+    let c = match tls::tls_accept(w, l) {
+      Ok(c) => c
+      Err(_) => continue
+    }
+    let _ = conns.accepted.fetch_add(1)
+    let mut more = true
+    match tls::tls_read_http_request(w, c) {
+      Ok(req) =>
+      if req.path == "/quit" {
+        more = false
+        let _ = tls::tls_write(w, c, http_resp("200 OK", "", "bye"))
+      } else if req.path == "/stall" {
+        // Half a body, then nothing until the client hangs up.
+        let _ = tls::tls_write(w, c, "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n0123456789")
+        if q(req, "count") == "1" {
+          let _ = STALLS.fetch_add(1)
+        }
+        while tls::tls_read(w, c, 4096).length() > 0 {
+        }
+      } else if req.path.starts_with("http://") {
+        let body = req.method + " " + req.path + " auth=" + hdr(req, "proxy-authorization")
+        let _ = tls::tls_write(w, c, http_resp("200 OK", "", body))
+      } else if req.path == "/hello" {
+        let _ = tls::tls_write(w, c, http_resp("200 OK", "", "hello-tls " + hdr(req, "host")))
+      } else if req.path == "/down" {
+        let _ = tls::tls_write(w, c, http_resp("302 Found", "Location: " + q(req, "to") + "\r\n", ""))
+      } else if req.path == "/big" {
+        let n = parse_i64(q(req, "n"))
+        let _ = tls::tls_write(w, c, "HTTP/1.1 200 OK\r\nContent-Length: " + n.to_string() + "\r\nConnection: close\r\n\r\n")
+        let mut left = n
+        while left > 0L {
+          let take = if left < piece.length().to_int64() { left.to_int() } else { piece.length() }
+          match tls::tls_write(w, c, if take == piece.length() { piece } else { piece.slice(0, take) }) {
+            Ok(_) => left = left - take.to_int64()
+            Err(_) => left = 0L
+          }
+        }
+      } else {
+        let _ = tls::tls_write(w, c, http_resp("404 Not Found", "", ""))
+      }
+      Err(_) => ()
+    }
+    tls::tls_close(w, c)
+    let _ = conns.closed.fetch_add(1)
+    if !more {
+      break
+    }
+  }
+  tls::tls_listener_close(w, l)
+}
+
+// ---------------------------------------------------------------- examples
+
+/// Acceptance example 1: POST a body with an `Authorization` header and read
+/// the status and the body (6 lines; the test server speaks plain HTTP).
+fn example_post(w : World, url : String, token : String) -> Result[(Int, String), String] {
+  let req = fetch::request("POST", url)
+  fetch::allow_http(req)
+  fetch::set_bearer(req, token)?
+  fetch::set_body_string(req, "{\"op\":\"ping\"}")
+  let resp = fetch::send(w, req)?
+  Ok((resp.status, fetch::text(resp)))
+}
+
+/// Acceptance example 2: download a large file over HTTPS to disk and check
+/// its length afterwards (10 lines).
+fn example_download(w : World, url : String, path : String) -> Result[Int64, String] {
+  let resp = fetch::download(w, fetch::request("GET", url), path, fn(got : Int64, total : Int64) -> Unit {})?
+  if resp.status != 200 {
+    return Err("HTTP " + resp.status.to_string())
+  }
+  let want = fetch::content_length(resp)
+  let got = fs_size(w, path)
+  if got != want {
+    return Err("short download: " + got.to_string() + " of " + want.to_string())
+  }
+  Ok(got)
+}
+
+// ---------------------------------------------------------------- client cases
+
+fn port_of(base : String) -> Int {
+  parse_i64(base.slice(base.index_of("127.0.0.1:") + 10, base.length())).to_int()
+}
+
+fn env_port(w : World, name : String) -> Int {
+  match env_get(w, name) {
+    Some(v) => if v.length() > 0 { parse_i64(v).to_int() } else { 0 }
+    None => 0
+  }
+}
+
+/// A request to the test servers: everything on (`request`) but no proxy,
+/// whatever the environment says.
+// ---------------------------------------------------------------- gzip
+
+/// The bytes written in hex by `s`.
+fn unhex(s : String) -> String {
+  let b = Bytes::new(s.length() / 2)
+  let mut i = 0
+  while i < b.length() {
+    let hi = s.code_unit_at(2 * i)
+    let lo = s.code_unit_at(2 * i + 1)
+    let v = fn(c : Int) -> Int { if c >= 97 { c - 87 } else { c - 48 } }
+    b[i] = (v(hi) * 16 + v(lo)).to_byte()
+    i = i + 1
+  }
+  b.to_string()
+}
+
+/// `hello gzip\n` gzipped (Python `gzip.compress(..., mtime=0)`).
+fn gz_hello() -> String {
+  unhex("1f8b08000000000002ffcb48cdc9c95748afca2ce00200397c63560b000000")
+}
+
+/// Two members, `first ` and `second`.
+fn gz_two() -> String {
+  unhex("1f8b08000000000002ff4bcb2c2a2e510000fc7af11c060000001f8b08000000000002ff2b4e4dcecf4b010069111fb606000000")
+}
+
+/// 2 MiB of zeros in 2,067 bytes.
+fn gz_bomb() -> String {
+  unhex("1f8b08000000000002ffedc13101000000c2a0f54f6d0c1fa000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000be067e87898d00002000")
+}
+
+/// The `/gz/` routes: gzip bodies with every framing, damaged ones, other
+/// codings, statuses without a body, and an echo of `Accept-Encoding`.
+fn gz_route(p : String, req : http::HttpRequest) -> String {
+  let g = gz_hello()
+  let ce = "Content-Encoding: gzip\r\n"
+  if p == "/gz/hello" {
+    http_resp("200 OK", ce, g)
+  } else if p == "/gz/hello-x" {
+    http_resp("200 OK", "Content-Encoding: x-gzip\r\n", g)
+  } else if p == "/gz/hello-upper" {
+    http_resp("200 OK", "Content-Encoding:  GZip \r\n", g)
+  } else if p == "/gz/chunked" {
+    // in pieces of 3 bytes
+    let sb = StringBuilder()
+    sb.write_string("HTTP/1.1 200 OK\r\n" + ce + "Transfer-Encoding: chunked\r\n\r\n")
+    let mut i = 0
+    while i < g.length() {
+      let n = if g.length() - i < 3 { g.length() - i } else { 3 }
+      sb.write_string(n.to_string() + "\r\n" + g.slice(i, i + n) + "\r\n")
+      i = i + n
+    }
+    sb.write_string("0\r\n\r\n")
+    sb.to_string()
+  } else if p == "/gz/close" {
+    "HTTP/1.1 200 OK\r\n" + ce + "\r\n" + g
+  } else if p == "/gz/two" {
+    http_resp("200 OK", ce, gz_two())
+  } else if p == "/gz/bomb" {
+    http_resp("200 OK", ce, gz_bomb())
+  } else if p == "/gz/close-25" {
+    "HTTP/1.1 200 OK\r\n" + ce + "\r\n" + g.slice(0, 25)
+  } else if p == "/gz/chunked-25" {
+    "HTTP/1.1 200 OK\r\n" + ce + "Transfer-Encoding: chunked\r\n\r\n19\r\n" + g.slice(0, 25) + "\r\n0\r\n\r\n"
+  } else if p == "/gz/bomb-chunked" {
+    let b = gz_bomb()
+    "HTTP/1.1 200 OK\r\n" + ce + "Transfer-Encoding: chunked\r\n\r\n" + b.length().to_string(radix=16) + "\r\n" + b + "\r\n0\r\n\r\n"
+  } else if p == "/gz/ce-empty1" {
+    http_resp("200 OK", "Content-Encoding: \r\n", "plain")
+  } else if p == "/gz/ce-empty2" {
+    http_resp("200 OK", "Content-Encoding: \r\nContent-Encoding:\r\n", "plain")
+  } else if p == "/gz/ce-gzip-empty" {
+    http_resp("200 OK", ce + "Content-Encoding: \r\n", g)
+  } else if p == "/gz/bad-crc" {
+    let at = g.length() - 8
+    let flipped = (g.code_unit_at(at) ^ 90).to_byte()
+    let b = Bytes::new(1)
+    b[0] = flipped
+    http_resp("200 OK", ce, g.slice(0, at) + b.to_string() + g.slice(at + 1, g.length()))
+  } else if p == "/gz/cut" {
+    http_resp("200 OK", ce, g.slice(0, g.length() - 1))
+  } else if p == "/gz/short" {
+    // Content-Length promises the whole stream; the connection closes 5 bytes early.
+    "HTTP/1.1 200 OK\r\n" + ce + "Content-Length: " + g.length().to_string() + "\r\n\r\n" + g.slice(0, g.length() - 5)
+  } else if p == "/gz/trailing" {
+    http_resp("200 OK", ce, g + "XYZ")
+  } else if p == "/gz/br" {
+    http_resp("200 OK", "Content-Encoding: br\r\n", "brotli")
+  } else if p == "/gz/double" {
+    http_resp("200 OK", "Content-Encoding: gzip, gzip\r\n", g)
+  } else if p == "/gz/gzip-br" {
+    http_resp("200 OK", "Content-Encoding: gzip, br\r\n", g)
+  } else if p == "/gz/two-fields" {
+    http_resp("200 OK", ce + ce, g)
+  } else if p == "/gz/identity" {
+    http_resp("200 OK", "Content-Encoding: identity\r\n", "plain")
+  } else if p == "/gz/404" {
+    http_resp("404 Not Found", ce, g)
+  } else if p == "/gz/204" {
+    "HTTP/1.1 204 No Content\r\n" + ce + "\r\n"
+  } else if p == "/gz/205" {
+    http_resp("205 Reset Content", ce, "")
+  } else if p == "/gz/chunked-empty" {
+    "HTTP/1.1 200 OK\r\n" + ce + "Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+  } else if p == "/gz/close-empty" {
+    "HTTP/1.1 200 OK\r\n" + ce + "\r\n"
+  } else if p == "/gz/range" {
+    http_resp("206 Partial Content", ce + "Content-Range: bytes 0-" + (g.length() - 1).to_string() + "/" + g.length().to_string() + "\r\n", g)
+  } else if p == "/gz/long-fname" || p == "/gz/empty-blocks" || p == "/gz/empty-members" {
+    // about 100 KB that decode to nothing (or nothing yet)
+    let sb = StringBuilder()
+    if p == "/gz/empty-members" {
+      let m = unhex("1f8b08000000000002ff03000000000000000000")
+      let mut i = 0
+      while i < 5000 {
+        sb.write_string(m)
+        i = i + 1
+      }
+    } else {
+      sb.write_string(unhex(if p == "/gz/long-fname" { "1f8b08080000000002ff" } else { "1f8b08000000000002ff" }))
+      let piece = if p == "/gz/long-fname" { "nnnnn" } else { unhex("000000ffff") }
+      let mut i = 0
+      while i < 20000 {
+        sb.write_string(piece)
+        i = i + 1
+      }
+    }
+    let body = sb.to_string()
+    if p == "/gz/empty-blocks" {
+      "HTTP/1.1 200 OK\r\n" + ce + "\r\n" + body
+    } else {
+      "HTTP/1.1 200 OK\r\n" + ce + "Transfer-Encoding: chunked\r\n\r\n" + body.length().to_string(radix=16) + "\r\n" + body + "\r\n0\r\n\r\n"
+    }
+  } else if p == "/gz/echo" {
+    http_resp("200 OK", "", "ae=" + hdr(req, "accept-encoding"))
+  } else if p == "/gz/r302" {
+    // A hop of a redirect chain: it must have been asked for gzip too; its
+    // own body, labelled gzip, is not gzip and must not be decoded.
+    if hdr(req, "accept-encoding") != "gzip" {
+      http_resp("400 Bad Request", "", "no Accept-Encoding on the redirect hop")
+    } else {
+      http_resp("302 Found", ce + "Location: " + q(req, "to") + "\r\n", "not gzip at all")
+    }
+  } else {
+    http_resp("404 Not Found", "", "no such gzip route")
+  }
+}
+
+fn direct(method : String, url : String) -> fetch::Request {
+  let r = fetch::request(method, url)
+  fetch::no_proxy(r)
+  r
+}
+
+fn get(w : World, url : String) -> Result[fetch::Response, fetch::FetchError] {
+  fetch::send(w, direct("GET", url))
+}
+
+fn bodies_and_headers(w : World, base : String) -> Unit {
+  let a = ok(get(w, base + "/cl"), "content-length body")
+  check(a.status == 200 && fetch::text(a) == "hello-cl" && a.received == 8L, "cl body " + fetch::text(a))
+  check(fetch::content_length(a) == 8L && fetch::header(a, "content-type") == Some("text/plain"), "cl headers")
+  let b = ok(get(w, base + "/chunked"), "chunked body")
+  check(fetch::text(b) == "hello-chunked" && fetch::content_length(b) == -1L, "chunked " + fetch::text(b))
+  let c = ok(get(w, base + "/close"), "read-until-close body")
+  check(fetch::text(c) == "until-close-body", "close " + fetch::text(c))
+  let h = ok(get(w, base + "/headers"), "headers")
+  let multi = fetch::headers_get_all(h.headers, "X-MULTI")
+  check(multi.length() == 2 && multi[0] == "a" && multi[1] == "b", "multi-value header in order")
+  check(fetch::headers_get_all(h.headers, "set-cookie").length() == 2, "two Set-Cookie")
+  check(fetch::header(h, "x-case") == Some("Up") && fetch::headers_name_at(h.headers, 4) == "X-CASE", "wire case kept")
+  let i = ok(get(w, base + "/continue"), "1xx skipped")
+  check(i.status == 200 && fetch::text(i) == "after-1xx", "1xx " + fetch::text(i))
+  let hd = ok(fetch::send(w, direct("HEAD", base + "/cl")), "HEAD")
+  check(hd.status == 200 && hd.body.length() == 0 && fetch::content_length(hd) == 8L, "HEAD has no body")
+  let lh = ok(get(w, base.replace("127.0.0.1", "localhost") + "/cl"), "localhost resolves (IPv6 then IPv4)")
+  check(fetch::text(lh) == "hello-cl", "localhost body: status=" + lh.status.to_string() + " body=" + fetch::text(lh))
+  refused_cases(w)
+  match get(w, "http://no-such-host.invalid/") {
+    Ok(_) => check(false, "unresolvable host resolved")
+    Err(e) => {
+      check(e.kind == fetch::ErrorKind::Connect, "unresolvable host: " + e.to_string())
+      let ck = fetch::cause_kind(e)
+      check(ck == Some(ioerr::ErrorKind::HostNotFound) || ck == Some(ioerr::ErrorKind::HostLookupTemporary), "unresolvable host cause: " + e.to_string())
+    }
+  }
+  let v6 = env_port(w, "FETCH_E2E_V6_PORT")
+  if v6 > 0 {
+    let r6 = ok(get(w, "http://[::1]:" + v6.to_string() + "/x"), "IPv6 literal")
+    check(fetch::text(r6) == "ipv6-ok [::1]:" + v6.to_string(), "IPv6 Host header: " + fetch::text(r6))
+    check(v6_port_busy(w, v6), "v6_port_busy detects active [::1] listener")
+    check(!v6_port_busy(w, port_of(base)), "origin port free on [::1]")
+  }
+  let n = ok(get(w, base + "/404"), "404 is a response")
+  check(n.status == 404 && n.status_text == "Not Found" && fetch::text(n) == "nope", "404")
+  match example_post(w, base + "/echo", "tok") {
+    Ok((st, body)) => check(st == 200 && body.starts_with("POST|Bearer tok|||{\"op\":\"ping\"}|"), "example_post " + body)
+    Err(e) => check(false, "example_post: " + e)
+  }
+  let pr = ok(fetch::post_json(w, base + "/echo", "{}"), "post_json")
+  check(fetch::text(pr).starts_with("POST||application/json||{}|127.0.0.1:"), "post_json " + fetch::text(pr))
+  let b2 = fetch::request("PUT", base + "/echo")
+  fetch::allow_http(b2)
+  fetch::set_body(b2, "raw".to_bytes())
+  check(fetch::text(ok(fetch::send(w, b2), "set_body")).starts_with("PUT||||raw|"), "set_body")
+}
+
+fn redirects(w : World, base : String, base2 : String) -> Unit {
+  let codes = [301, 302, 303, 307, 308]
+  let mut i = 0
+  while i < codes.length() {
+    let code = codes[i]
+    let r = direct("POST", base + "/r?code=" + code.to_string() + "&to=/echo")
+    fetch::set_body_string(r, "data")
+    check(fetch::headers_add(r.headers, "Content-Type", "text/x") is Ok(_), "ctype")
+    let resp = ok(fetch::send(w, r), "redirect " + code.to_string())
+    let body = fetch::text(resp)
+    let want = if code == 307 || code == 308 { "POST||text/x||data|" } else { "GET|||||" }
+    check(body.starts_with(want), code.to_string() + " body " + body)
+    check(resp.redirects == 1 && resp.url == base + "/echo", code.to_string() + " final url " + resp.url)
+    i = i + 1
+  }
+  // Credentials: kept on the same origin, dropped across origins (port differs).
+  let same = direct("GET", base + "/r?code=302&to=/echo")
+  check(fetch::set_bearer(same, "s3cret") is Ok(_), "bearer")
+  check(fetch::headers_add(same.headers, "Cookie", "k=v") is Ok(_), "cookie")
+  check(fetch::text(ok(fetch::send(w, same), "same-origin")).starts_with("GET|Bearer s3cret||k=v||"), "same origin keeps auth")
+  let cross = direct("GET", base + "/r?code=307&to=" + base2 + "/echo")
+  check(fetch::set_bearer(cross, "s3cret") is Ok(_), "bearer")
+  check(fetch::headers_add(cross.headers, "Cookie", "k=v") is Ok(_), "cookie")
+  let cr = ok(fetch::send(w, cross), "cross-origin")
+  check(fetch::text(cr).starts_with("GET|||||") && cr.url == base2 + "/echo", "cross origin drops auth: " + fetch::text(cr))
+  let ui = ok(get(w, base.replace("http://", "http://u:p@") + "/echo"), "userinfo")
+  check(fetch::text(ui).starts_with("GET|Basic dTpw|"), "userinfo becomes Basic: " + fetch::text(ui))
+  let ui2 = ok(get(w, base.replace("http://", "http://u:p@") + "/r?code=302&to=" + base2 + "/echo"), "userinfo cross")
+  check(fetch::text(ui2).starts_with("GET||"), "userinfo dropped across origins: " + fetch::text(ui2))
+  // Loops, limits, disabled following.
+  let _ = fails(get(w, base + "/loop/a"), fetch::ErrorKind::RedirectLoop, "redirect loop")
+  let e = fails(get(w, base + "/many/0"), fetch::ErrorKind::TooManyRedirects, "default limit")
+  check(e.contains("after 10 redirects"), e)
+  let lim = direct("GET", base + "/many/0")
+  fetch::follow_redirects(lim, 3)
+  let e3 = fails(fetch::send(w, lim), fetch::ErrorKind::TooManyRedirects, "limit 3")
+  check(e3.contains("after 3 redirects"), e3)
+  // minimal() does not follow: the 3xx is the response; neither does a
+  // request() after no_redirects.
+  let off = fetch::minimal("GET", base + "/many/0")
+  fetch::allow_http(off)
+  let off2 = direct("GET", base + "/many/0")
+  fetch::no_redirects(off2)
+  let o2 = ok(fetch::send(w, off2), "no_redirects")
+  check(o2.status == 302 && o2.redirects == 0, "no_redirects returns the 3xx")
+  let o = ok(fetch::send(w, off), "no follow")
+  check(o.status == 302 && fetch::header(o, "location") == Some("/many/1") && o.redirects == 0, "redirect not followed")
+  // minimal() without allow_http refuses a plain URL before any connection,
+  // also when redirects are on.
+  let hx = fetch::minimal("GET", base + "/many/0")
+  fetch::follow_redirects(hx, 3)
+  let he = fails_cause(fetch::send(w, hx), fetch::ErrorKind::HttpNotAllowed, None, "plain URL without allow_http")
+  check(he.contains("fetch::allow_http(req)") && he.contains(base + "/many/0"), he)
+  let _ = fails(get(w, base + "/bad/location"), fetch::ErrorKind::Protocol, "unsupported Location scheme")
+}
+
+/// Fails at once, also with `FETCH_E2E_KEEP_GOING`: a server that waits for a
+/// connection to end would keep this process from ending.
+fn stuck(what : String) -> Unit {
+  panic(FAILURES.with_lock(fn(v : String) -> String { v }) + "fetch e2e FAIL: " + what)
+}
+
+/// Waits until the server has closed every connection it accepted.
+fn wait_closed(w : World, conns : Conns, what : String) -> Unit {
+  let deadline = clock_monotonic_us() + 5000000L
+  while conns.closed.load() < conns.accepted.load() && clock_monotonic_us() < deadline {
+    sleep_ms(w, 1)
+  }
+  let closed = conns.closed.load()
+  let accepted = conns.accepted.load()
+  if closed != accepted {
+    stuck(what + ": server closed " + closed.to_string() + " of " + accepted.to_string() + " accepted")
+  }
+}
+
+/// Waits until the server has no connection left, once its clients are done.
+/// A client that gave up can leave a connection the server has yet to accept.
+/// Connections are accepted in order, so one more is made first: when the
+/// server hangs up on it, everything before it has been accepted and counted.
+fn wait_drained(w : World, port : Int, conns : Conns, what : String) -> Unit {
+  let fd = match dial::tcp_connect_timeout(w, "127.0.0.1", port, 5000) {
+    Ok(fd) => fd
+    Err(e) => {
+      check(false, what + ": last connection: " + e.message)
+      return
+    }
+  }
+  let _ = tcp_shutdown_write(w, fd)
+  let _ = tcp_set_nonblock(w, fd, true)
+  let deadline = clock_monotonic_us() + 5000000L
+  let sb = StringBuilder()
+  let mut n = tcp_read_nb(w, fd, sb, 4096)
+  // -2: nothing yet; 0 or -1: the server hung up
+  while (n > 0 || n == -2) && clock_monotonic_us() < deadline {
+    if n == -2 {
+      sleep_ms(w, 1)
+    }
+    n = tcp_read_nb(w, fd, sb, 4096)
+  }
+  tcp_close(w, fd)
+  if n != 0 && n != -1 {
+    stuck(what + ": the server did not get to the last connection")
+  }
+  wait_closed(w, conns, what)
+}
+
+fn timeouts(
+  w : World,
+  base : String,
+  dir : String,
+  proxy_port : Int,
+  silent_port : Int,
+  garbage_port : Int,
+  origin_conns : Conns,
+  proxy_conns : Conns,
+  silent_conns : Conns,
+  garbage_conns : Conns,
+) -> Unit {
+  let full = env_port(w, "FETCH_E2E_FULL_PORT")
+  let purl = "http://127.0.0.1:" + proxy_port.to_string()
+  // Overlap all independent pure-timer waits (origin stalls, proxy CONNECT
+  // stalls, SYN-dropping full listener, silent TLS handshakes, credential
+  // read timeout, io_mixed step 3, and standalone blocked write) while keeping
+  // env mutations, STALLS counters, and the garbage FD-leak baseline isolated.
+  scope(w, fn(sc : Scope) -> Unit {
+    spawn(sc, fn() -> Unit {
+      let r = direct("GET", base + "/stall")
+      r.read_timeout_ms = 200
+      let t0 = clock_monotonic_us()
+      let _ = fails(fetch::send(w, r), fetch::ErrorKind::ReadTimeout, "read idle timeout")
+      let dt = (clock_monotonic_us() - t0) / 1000L
+      check(dt >= 150L && dt < 5000L, "read timeout took " + dt.to_string() + " ms")
+      match dial::tcp_connect_timeout(w, "localhost", port_of(base), 3000) {
+        Ok(fd) => {
+          check(tcp_write(w, fd, "GET /cl HTTP/1.1\r\nHost: x\r\n\r\n") > 0, "write on a dialed socket")
+          let dialed = tcp_read(w, fd, 4096)
+          check(dialed.contains("hello-cl"), "read on a dialed socket: " + dialed)
+          tcp_close(w, fd)
+        }
+        Err(e) => check(false, "dial localhost: " + e.message)
+      }
+    })
+    spawn(sc, fn() -> Unit {
+      let t = direct("GET", base + "/stall-body")
+      t.timeout_ms = 300
+      t.read_timeout_ms = 10000
+      let _ = fails(fetch::send(w, t), fetch::ErrorKind::Timeout, "total timeout mid-body")
+    })
+    spawn(sc, fn() -> Unit {
+      let s = direct("GET", base + "/stall-body")
+      fetch::set_body_string(s, "")
+      s.read_timeout_ms = 250
+      let _ = fails(fetch::send_stream(w, s, fn(b : Bytes) -> Result[Unit, String] { Ok(()) }), fetch::ErrorKind::ReadTimeout, "read timeout mid-body")
+    })
+    spawn(sc, fn() -> Unit {
+      match dial::tcp_connect_timeout(w, "no-such-host.invalid", 80, 2000) {
+        Ok(_) => check(false, "dial unresolvable succeeded")
+        Err(e) => check(e.kind == ioerr::ErrorKind::HostNotFound || e.kind == ioerr::ErrorKind::HostLookupTemporary, "dial unresolvable: " + ioerr::kind_name(e.kind))
+      }
+      match dial::tcp_connect_timeout(w, "", 80, 0) {
+        Ok(_) => check(false, "dial empty host succeeded")
+        Err(e) => check(e.kind == ioerr::ErrorKind::InvalidInput, "dial empty host: " + ioerr::kind_name(e.kind))
+      }
+      // A host std/tls refuses is an invalid URL, refused before any connection
+      // (`127.1` would resolve to 127.0.0.1 but be verified as a DNS name).
+      let t0 = clock_monotonic_us()
+      let he = fails_cause(get(w, "https://127.1/"), fetch::ErrorKind::InvalidUrl, None, "ambiguous numeric HTTPS host")
+      check(he.contains("ambiguous numeric host name `127.1`"), he)
+      check((clock_monotonic_us() - t0) / 1000L < 1000L, "refused without connecting")
+      match get(w, "https://no-such-host.invalid/") {
+        Ok(_) => check(false, "HTTPS unresolvable host resolved")
+        Err(e) => {
+          check(e.kind == fetch::ErrorKind::Connect, "HTTPS unresolvable: " + e.to_string())
+          let ck = fetch::cause_kind(e)
+          check(
+            ck == Some(ioerr::ErrorKind::HostNotFound) || ck == Some(ioerr::ErrorKind::HostLookupTemporary),
+            "HTTPS unresolvable cause: " + e.to_string(),
+          )
+        }
+      }
+    })
+    if full > 0 {
+      spawn(sc, fn() -> Unit {
+        match dial::tcp_connect_timeout(w, "127.0.0.1", full, 200) {
+          Ok(_) => check(false, "dial to a full listener succeeded")
+          Err(e) => check(e.kind == ioerr::ErrorKind::TimedOut && e.message.contains("timed out after 200 ms"), "dial timeout: " + e.message)
+        }
+      })
+      spawn(sc, fn() -> Unit {
+        let pc = direct("GET", "http://127.0.0.1:" + full.to_string() + "/")
+        pc.connect_timeout_ms = 300
+        let pe = fails_cause(fetch::send(w, pc), fetch::ErrorKind::ConnectTimeout, Some(ioerr::ErrorKind::TimedOut), "plain TCP connect timeout")
+        check(pe.contains("not connected within 300 ms"), pe)
+      })
+      spawn(sc, fn() -> Unit {
+        let pt = direct("GET", "http://127.0.0.1:" + full.to_string() + "/")
+        pt.timeout_ms = 300
+        let _ = fails_cause(fetch::send(w, pt), fetch::ErrorKind::Timeout, Some(ioerr::ErrorKind::TimedOut), "total timeout during TCP connect")
+      })
+      spawn(sc, fn() -> Unit {
+        let pp = fetch::request("GET", "http://example.invalid/")
+        fetch::allow_http(pp)
+        fetch::set_proxy(pp, "http://127.0.0.1:" + full.to_string())
+        pp.connect_timeout_ms = 300
+        let _ = fails_cause(fetch::send(w, pp), fetch::ErrorKind::ConnectTimeout, Some(ioerr::ErrorKind::TimedOut), "proxy connect timeout")
+      })
+      spawn(sc, fn() -> Unit {
+        // HTTPS through a proxy: the TCP connect to the proxy is part of the
+        // CONNECT budget, and the rebuilt ConnectTimeout keeps the dial cause.
+        let tp = fetch::request("GET", "https://example.invalid/")
+        fetch::set_proxy(tp, "http://127.0.0.1:" + full.to_string())
+        tp.connect_timeout_ms = 300
+        let te = fails_cause(fetch::send(w, tp), fetch::ErrorKind::ConnectTimeout, Some(ioerr::ErrorKind::TimedOut), "HTTPS proxy connect timeout")
+        check(te.contains("proxy 127.0.0.1:" + full.to_string() + " not connected within 300 ms (CONNECT)"), te)
+      })
+      spawn(sc, fn() -> Unit {
+        let tt = fetch::request("GET", "https://example.invalid/")
+        fetch::set_proxy(tt, "http://127.0.0.1:" + full.to_string())
+        tt.timeout_ms = 300
+        let _ = fails_cause(fetch::send(w, tt), fetch::ErrorKind::Timeout, Some(ioerr::ErrorKind::TimedOut), "HTTPS proxy connect under the total timeout")
+      })
+    }
+    spawn(sc, fn() -> Unit {
+      let c = direct("GET", "https://localhost:" + silent_port.to_string() + "/")
+      c.connect_timeout_ms = 300
+      let ce = fails(fetch::send(w, c), fetch::ErrorKind::ConnectTimeout, "TLS handshake connect timeout")
+      check(ce.contains("300 ms"), ce)
+    })
+    spawn(sc, fn() -> Unit {
+      // A TLS handshake past the connect budget has no cause.
+      let c3 = direct("GET", "https://localhost:" + silent_port.to_string() + "/")
+      c3.connect_timeout_ms = 300
+      let _ = fails_cause(fetch::send(w, c3), fetch::ErrorKind::ConnectTimeout, None, "handshake timeout has no cause")
+    })
+    spawn(sc, fn() -> Unit {
+      wrap_silent_case(w, silent_port)
+    })
+    spawn(sc, fn() -> Unit {
+      let c2 = direct("GET", "https://localhost:" + silent_port.to_string() + "/")
+      c2.timeout_ms = 300
+      let _ = fails(fetch::send(w, c2), fetch::ErrorKind::Timeout, "total timeout during handshake")
+    })
+    spawn(sc, fn() -> Unit {
+      // A proxy that accepts the TCP connection but never answers CONNECT is
+      // bounded by connect_timeout_ms alone.
+      let stall = fetch::request("GET", "https://stall.invalid/")
+      fetch::set_proxy(stall, purl)
+      stall.connect_timeout_ms = 250
+      stall.read_timeout_ms = 3000
+      let t0 = clock_monotonic_us()
+      // A CONNECT that times out on the socket read has no system error: no cause.
+      let se = fails_cause(fetch::send(w, stall), fetch::ErrorKind::ConnectTimeout, None, "CONNECT stall")
+      let dt = (clock_monotonic_us() - t0) / 1000L
+      check(dt < 3000L && se.contains("250 ms"), "CONNECT stall took " + dt.to_string() + " ms: " + se)
+    })
+    spawn(sc, fn() -> Unit {
+      let stall2 = fetch::request("GET", "https://stall.invalid/")
+      fetch::set_proxy(stall2, purl)
+      stall2.timeout_ms = 250
+      let _ = fails(fetch::send(w, stall2), fetch::ErrorKind::Timeout, "CONNECT stall under the total timeout")
+    })
+    spawn(sc, fn() -> Unit {
+      secret_timeout_case(w, base)
+    })
+    spawn(sc, fn() -> Unit {
+      io_mixed(w, dir, base)
+    })
+    spawn(sc, fn() -> Unit {
+      abort_blocked_write(w)
+    })
+  })
+  // Every server must be done with the connections above before the descriptors
+  // are counted. How many there were is not known here: a request whose timeout
+  // ends early (a busy machine, a slow `localhost` lookup) never connects.
+  wait_drained(w, silent_port, silent_conns, "silent server before fd baseline")
+  wait_drained(w, port_of(base), origin_conns, "origin before fd baseline")
+  wait_drained(w, proxy_port, proxy_conns, "proxy before fd baseline")
+  // A plain HTTP server answering the ClientHello with garbage: Tls, and the
+  // socket is closed every time (no descriptor leak, POSIX).
+  let plain = "https://127.0.0.1:" + garbage_port.to_string() + "/"
+  let fds0 = open_fds(w)
+  let mut k = 0
+  while k < 20 {
+    let _ = fails_cause(fetch::send(w, direct("GET", plain)), fetch::ErrorKind::Tls, None, "HTTPS to a plain HTTP server")
+    k = k + 1
+  }
+  wait_drained(w, garbage_port, garbage_conns, "garbage server after failed handshakes")
+  let fds1 = open_fds(w)
+  if fds0 >= 0 {
+    // Other connections may close meanwhile; 20 leaked sockets cannot hide.
+    check(fds1 <= fds0, "no descriptor leaked by failed handshakes: " + fds0.to_string() + " -> " + fds1.to_string())
+  } else {
+    io_eprintln(w, "fetch e2e: descriptor count unavailable here (Windows), leak check SKIPPED")
+  }
+  wrap_garbage_case(w, garbage_port)
+}
+
+/// Open descriptors of this process (POSIX `/dev/fd`), `-1` where unknown.
+fn open_fds(w : World) -> Int {
+  if os::is_windows() {
+    return -1
+  }
+  // fs_list_dir is empty for a missing directory.
+  let names = fs_list_dir(w, "/dev/fd")
+  if names.length() == 0 { -1 } else { names.length() }
+}
+
+/// `tls_wrap_fd_with` directly: a handshake past its deadline, after which the
+/// socket is still the caller's and blocking (it answers PING with PONG on a
+/// blocking read), and a peer answering with garbage.
+fn wrap_silent_case(w : World, silent_port : Int) -> Unit {
+  let cfg = tls::TlsConfig::{ verify_cert: true, connect_timeout_ms: 300, read_timeout_ms: 0, write_timeout_ms: 0, alpn: [] }
+  let fd = match dial::tcp_connect_timeout(w, "127.0.0.1", silent_port, 3000) {
+    Ok(fd) => fd
+    Err(e) => panic("dial silent: " + e.message)
+  }
+  let t0 = clock_monotonic_us()
+  match tls::tls_wrap_fd_with(w, fd, "localhost", silent_port, cfg) {
+    Ok(_) => check(false, "handshake with a silent peer succeeded")
+    Err(e) => check(e.contains("timed out"), "wrap timeout: " + e)
+  }
+  let dt = (clock_monotonic_us() - t0) / 1000L
+  check(dt >= 250L && dt < 5000L, "wrap handshake timeout took " + dt.to_string() + " ms")
+  check(tcp_write(w, fd, "PING") == 4, "write after a failed handshake")
+  let mut got = ""
+  while !got.contains("PONG") {
+    let r = tcp_read(w, fd, 64)
+    if r.length() == 0 {
+      break
+    }
+    got = got + r
+  }
+  check(got.contains("PONG"), "the socket is blocking again after the failed handshake: '" + got + "'")
+  tcp_close(w, fd)
+}
+
+fn wrap_garbage_case(w : World, garbage_port : Int) -> Unit {
+  let cfg = tls::TlsConfig::{ verify_cert: true, connect_timeout_ms: 300, read_timeout_ms: 0, write_timeout_ms: 0, alpn: [] }
+  let port = garbage_port
+  let fd2 = match dial::tcp_connect_timeout(w, "127.0.0.1", port, 3000) {
+    Ok(fd) => fd
+    Err(e) => panic("dial plain: " + e.message)
+  }
+  match tls::tls_wrap_fd_with(w, fd2, "localhost", port, cfg) {
+    Ok(_) => check(false, "handshake with a plain HTTP server succeeded")
+    Err(e) => check(!e.contains("timed out"), "garbage is a handshake error, not a timeout: " + e)
+  }
+  tcp_close(w, fd2)
+}
+
+fn proxies(w : World, base : String, proxy_port : Int, tls_port : Int, hits : AtomicInt) -> Unit {
+  let purl = "http://127.0.0.1:" + proxy_port.to_string()
+  let v = fetch::request("GET", "http://example.invalid/x?y=1")
+  fetch::allow_http(v)
+  fetch::set_proxy(v, purl)
+  let vr = ok(fetch::send(w, v), "explicit proxy")
+  check(fetch::text(vr) == "proxied GET http://example.invalid/x?y=1 auth=", "absolute form: " + fetch::text(vr))
+  let va = fetch::request("GET", "http://example.invalid/a")
+  fetch::allow_http(va)
+  fetch::set_proxy(va, "http://u:p@127.0.0.1:" + proxy_port.to_string())
+  check(fetch::text(ok(fetch::send(w, va), "proxy auth")).ends_with("auth=Basic dTpw"), "Proxy-Authorization")
+  // Environment: http_proxy used, NO_PROXY exempts, Direct ignores it.
+  check(os::env_set(w, "http_proxy", purl) is Ok(_), "env_set")
+  let before = hits.load()
+  let e1 = ok(fetch::get(w, base + "/cl"), "env proxy")
+  check(fetch::text(e1).starts_with("proxied GET " + base + "/cl") && hits.load() == before + 1, "env proxy used: " + fetch::text(e1))
+  // The calls written against the previous release behave as they did:
+  // request() + send reads the proxy environment, allows http:// and follows
+  // redirects (Go's 10); minimal() does none of that.
+  let old_style = ok(fetch::send(w, fetch::request("GET", base + "/cl")), "request() through the env proxy")
+  check(fetch::text(old_style).starts_with("proxied GET " + base + "/cl") && hits.load() == before + 2, "request() reads the proxy environment: " + fetch::text(old_style))
+  let lean = fetch::minimal("GET", base + "/cl")
+  fetch::allow_http(lean)
+  check(fetch::text(ok(fetch::send(w, lean), "minimal()")) == "hello-cl" && hits.load() == before + 2, "minimal() ignores the proxy environment")
+  check(os::env_unset(w, "http_proxy") is Ok(_), "env_unset")
+  check(fetch::text(ok(fetch::send(w, fetch::request("GET", base + "/cl")), "request() on http://")) == "hello-cl" && hits.load() == before + 2, "request() allows http:// and connects directly without a proxy variable")
+  let old_redirect = fails(fetch::send(w, fetch::request("GET", base + "/many/0")), fetch::ErrorKind::TooManyRedirects, "request() follows redirects")
+  check(old_redirect.contains("after 10 redirects"), old_redirect)
+  check(os::env_set(w, "http_proxy", purl) is Ok(_), "env_set")
+  check(os::env_set(w, "NO_PROXY", "localhost,127.0.0.1") is Ok(_), "env_set")
+  let e2 = ok(fetch::get(w, base + "/cl"), "NO_PROXY")
+  check(fetch::text(e2) == "hello-cl" && hits.load() == before + 2, "NO_PROXY bypasses the proxy")
+  check(os::env_unset(w, "NO_PROXY") is Ok(_), "env_unset")
+  check(fetch::text(ok(get(w, base + "/cl"), "Direct")) == "hello-cl" && hits.load() == before + 2, "no_proxy ignores env")
+  check(os::env_unset(w, "http_proxy") is Ok(_), "env_unset")
+  let bad = fetch::request("GET", base + "/cl")
+  fetch::allow_http(bad)
+  fetch::set_proxy(bad, "socks4://127.0.0.1:1")
+  let _ = fails(fetch::send(w, bad), fetch::ErrorKind::Proxy, "unsupported proxy scheme")
+  // A proxy whose CONNECT answer is not HTTP: Protocol rebuilt as Proxy, with
+  // the (absent) cause of the protocol error carried over.
+  let gp = fetch::request("GET", "https://garbage.example/")
+  fetch::set_proxy(gp, base)
+  let ge = fails_cause(fetch::send(w, gp), fetch::ErrorKind::Proxy, None, "garbage CONNECT answer")
+  check(ge.contains("CONNECT: "), ge)
+  if tls_port > 0 {
+    let tun = fetch::request("GET", "https://localhost:" + tls_port.to_string() + "/hello")
+    fetch::set_proxy(tun, "http://u:p@127.0.0.1:" + proxy_port.to_string())
+    let tr = ok(fetch::send(w, tun), "CONNECT tunnel")
+    check(fetch::text(tr) == "hello-tls localhost:" + tls_port.to_string(), "tunnel body " + fetch::text(tr))
+    let deny = fetch::request("GET", "https://localhost:" + tls_port.to_string() + "/hello")
+    fetch::set_proxy(deny, purl)
+    let de = fails(fetch::send(w, deny), fetch::ErrorKind::Proxy, "CONNECT refused")
+    check(de.contains("407"), de)
+    check(os::env_set(w, "HTTPS_PROXY", "http://u:p@127.0.0.1:" + proxy_port.to_string()) is Ok(_), "env_set")
+    let h0 = hits.load()
+    let te = ok(fetch::get(w, "https://localhost:" + tls_port.to_string() + "/hello"), "HTTPS_PROXY env")
+    check(fetch::text(te).starts_with("hello-tls") && hits.load() == h0 + 1, "HTTPS_PROXY tunnel")
+    check(os::env_unset(w, "HTTPS_PROXY") is Ok(_), "env_unset")
+    let interim = fetch::request("GET", "https://localhost:" + tls_port.to_string() + "/hello")
+    fetch::set_proxy(interim, "http://u2:p@127.0.0.1:" + proxy_port.to_string())
+    check(fetch::text(ok(fetch::send(w, interim), "CONNECT after 100 Continue")).starts_with("hello-tls"), "1xx before CONNECT 200")
+  }
+}
+
+fn injection_and_malformed(w : World, base : String) -> Unit {
+  let r = direct("GET", base + "/echo")
+  let inj = [("X-A", "v\r\nX-Injected: 1"), ("X-A\r\nX-B", "v"), ("X-A", "v\u{0}"), ("X-A", "v\nX: y")]
+  let mut k = 0
+  while k < inj.length() {
+    let (n, v) = inj[k]
+    match fetch::set_header(r, n, v) {
+      Ok(_) => check(false, "header injection accepted: " + n)
+      Err(e) => check(e.kind == fetch::ErrorKind::InvalidHeader, "injection kind " + e.to_string())
+    }
+    k = k + 1
+  }
+  check(fetch::headers_len(r.headers) == 0, "rejected headers not stored")
+  let _ = fails(fetch::send(w, direct("GET /x HTTP/1.1\r\nX-I: 1\r\nY", base + "/echo")), fetch::ErrorKind::InvalidRequest, "CRLF in method")
+  let _ = fails(get(w, base + "/echo\r\nX-I: 1"), fetch::ErrorKind::InvalidUrl, "CRLF in URL")
+  let _ = fails(get(w, "http://127.0.0.1\r\n:1/"), fetch::ErrorKind::InvalidUrl, "CRLF in host")
+  let bads = [
+    "status", "garbage", "chunk", "short", "chunk-eof", "conflict", "fold", "empty", "head-eof", "huge-head", "head-270k",
+    "101", "1xx-flood",
+  ]
+  let mut i = 0
+  while i < bads.length() {
+    let _ = fails(get(w, base + "/bad/" + bads[i]), fetch::ErrorKind::Protocol, "malformed " + bads[i])
+    i = i + 1
+  }
+  for c in ["value", "del", "reason", "location", "long-line", "cr-last", "cr-status"] {
+    let m = fails(get(w, base + "/ctl/" + c), fetch::ErrorKind::Protocol, "control byte in " + c)
+    let mut k = 0
+    while k < m.length() {
+      let b = m.code_unit_at(k)
+      check(b >= 32 && b != 127, c + ": a control byte in the message")
+      k = k + 1
+    }
+    check(m.length() < 200, c + ": the message repeats the line (" + m.length().to_string() + " bytes)")
+  }
+  // RFC 9112 §6.3 (4): a response whose last transfer coding is not chunked
+  // runs until the server closes; its Content-Length is ignored.
+  let te = ok(get(w, base + "/te-gzip"), "non-chunked Transfer-Encoding")
+  check(fetch::text(te) == "not-chunked-until-close", "TE gzip read until close: " + fetch::text(te))
+  let cap = direct("GET", base + "/big?n=1000")
+  cap.max_body_bytes = 100L
+  let _ = fails(fetch::send(w, cap), fetch::ErrorKind::BodyTooLarge, "Content-Length over cap")
+  let capc = direct("GET", base + "/bigchunked?n=300000")
+  capc.max_body_bytes = 200000L
+  let _ = fails(fetch::send(w, capc), fetch::ErrorKind::BodyTooLarge, "chunked over cap")
+}
+
+/// `request()` refuses a 2xx body with a `Content-Encoding` it did not ask
+/// for (at the first body byte); `accept_gzip` asks for gzip and decodes it;
+/// an `Accept-Encoding` of the caller's own takes the bytes as they came.
+fn encodings(w : World, base : String, base2 : String, dir : String) -> Unit {
+  let g = gz_hello()
+  let hello = "hello gzip\n"
+  // ---- request(): refused, with the way out in the message
+  let msg = fails(get(w, base + "/gz/hello"), fetch::ErrorKind::Protocol, "gzip not asked for")
+  check(msg.contains("Content-Encoding: gzip") && msg.contains("accept_gzip") && msg.contains("Accept-Encoding"), "message: " + msg)
+  let _ = fails(get(w, base + "/gz/br"), fetch::ErrorKind::Protocol, "br not asked for")
+  // `identity` is refused too (RFC 9110: not to be used in Content-Encoding)
+  let _ = fails(get(w, base + "/gz/identity"), fetch::ErrorKind::Protocol, "Content-Encoding: identity")
+  check(fetch::text(ok(get(w, base + "/gz/echo"), "no Accept-Encoding sent")) == "ae=", "request() sends no Accept-Encoding")
+  // the status stays the answer; no body byte, nothing to refuse
+  let nf = ok(get(w, base + "/gz/404"), "404 with gzip")
+  check(nf.status == 404 && fetch::text(nf) == g, "404 passed as it came")
+  for p in ["/gz/204", "/gz/205", "/gz/chunked-empty", "/gz/close-empty"] {
+    let r = ok(get(w, base + p), "empty body " + p)
+    check(r.body.length() == 0, p + " empty")
+  }
+  check(ok(fetch::send(w, direct("HEAD", base + "/gz/hello")), "HEAD").body.length() == 0, "HEAD")
+  let pieces = AtomicInt::new(0)
+  let _ = fails(fetch::send_stream(w, direct("GET", base + "/gz/hello"), fn(b : Bytes) -> Result[Unit, String] {
+    let _ = pieces.fetch_add(b.length())
+    Ok(())
+  }), fetch::ErrorKind::Protocol, "send_stream gzip not asked for")
+  check(pieces.load() == 0, "send_stream handed over encoded bytes")
+  let target = dir + "/gz-refused.bin"
+  let _ = fails(fetch::download(w, direct("GET", base + "/gz/hello"), target, fn(_g : Int64, _t : Int64) -> Unit { () }), fetch::ErrorKind::Protocol, "download gzip not asked for")
+  check(!fs_exists(w, target), "a refused download left a file")
+  // an Accept-Encoding of the caller's own, and minimal(): the bytes as they came
+  let own = direct("GET", base + "/gz/hello")
+  check(fetch::set_header(own, "Accept-Encoding", "gzip") is Ok(_), "set Accept-Encoding")
+  let raw = ok(fetch::send(w, own), "own Accept-Encoding")
+  check(fetch::text(raw) == g && fetch::header(raw, "content-encoding") == Some("gzip"), "raw bytes")
+  let lean = fetch::minimal("GET", base + "/gz/hello")
+  fetch::allow_http(lean)
+  check(fetch::text(ok(fetch::send(w, lean), "minimal()")) == g, "minimal() hands the bytes over as they came")
+  // ---- accept_gzip
+  for p in ["/gz/hello", "/gz/hello-x", "/gz/hello-upper", "/gz/chunked", "/gz/close"] {
+    let r = ok(fetch::send(w, gzr("GET", base + p, 1048576L)), "accept_gzip " + p)
+    check(fetch::text(r) == hello, p + ": decoded " + fetch::text(r))
+    // the headers stay as they came: they describe the bytes on the connection
+    check(fetch::header(r, "content-encoding") is Some(_), p + ": Content-Encoding kept")
+    check(p == "/gz/chunked" || p == "/gz/close" || fetch::content_length(r) == g.length().to_int64(), p + ": Content-Length kept")
+    // `received` counts the bytes as they came over the connection
+    check(r.received == g.length().to_int64(), p + ": received " + r.received.to_string())
+  }
+  check(fetch::text(ok(fetch::send(w, gzr("GET", base + "/gz/two", 1048576L)), "two members")) == "first second", "two members joined")
+  check(fetch::text(ok(fetch::send(w, gzr("GET", base + "/gz/echo", 1048576L)), "echo")) == "ae=gzip", "accept_gzip sends Accept-Encoding: gzip")
+  let nf2 = ok(fetch::send(w, gzr("GET", base + "/gz/404", 1048576L)), "accept_gzip 404")
+  check(nf2.status == 404 && fetch::text(nf2) == hello, "a 404's gzip body is decoded")
+  for p in ["/gz/204", "/gz/205", "/gz/chunked-empty", "/gz/close-empty"] {
+    check(ok(fetch::send(w, gzr("GET", base + p, 1048576L)), "accept_gzip empty " + p).body.length() == 0, p + " empty")
+  }
+  let head = ok(fetch::send(w, gzr("HEAD", base + "/gz/hello", 1048576L)), "accept_gzip HEAD")
+  check(head.body.length() == 0 && fetch::header(head, "content-encoding") == Some("gzip"), "HEAD keeps its headers")
+  // refused: damaged, cut (Content-Length met, the gzip trailer missing),
+  // cut by the connection (Content-Length not met), data after the end
+  check(fails(fetch::send(w, gzr("GET", base + "/gz/bad-crc", 1048576L)), fetch::ErrorKind::Protocol, "bad CRC").contains("gzip"), "bad CRC names gzip")
+  check(fails(fetch::send(w, gzr("GET", base + "/gz/cut", 1048576L)), fetch::ErrorKind::Protocol, "cut gzip").contains("truncated"), "cut gzip: truncated")
+  check(fails(fetch::send(w, gzr("GET", base + "/gz/short", 1048576L)), fetch::ErrorKind::Protocol, "short body").contains("connection closed after"), "short body: the length check")
+  check(fails(fetch::send(w, gzr("GET", base + "/gz/trailing", 1048576L)), fetch::ErrorKind::Protocol, "trailing data").contains("data after the end"), "trailing data")
+  for p in ["/gz/br", "/gz/double", "/gz/gzip-br", "/gz/two-fields", "/gz/identity"] {
+    let _ = fails(fetch::send(w, gzr("GET", base + p, 1048576L)), fetch::ErrorKind::Protocol, "accept_gzip refuses " + p)
+  }
+  // the limit: a 2 MiB bomb stops at 1 MiB, in memory and streamed
+  check(fails(fetch::send(w, gzr("GET", base + "/gz/bomb", 1048576L)), fetch::ErrorKind::BodyTooLarge, "bomb").contains("accept_gzip"), "the limit is named")
+  let streamed = AtomicInt::new(0)
+  let _ = fails(fetch::send_stream(w, gzr("GET", base + "/gz/bomb", 1048576L), fn(b : Bytes) -> Result[Unit, String] {
+    let _ = streamed.fetch_add(b.length())
+    Ok(())
+  }), fetch::ErrorKind::BodyTooLarge, "streamed bomb")
+  check(streamed.load() <= 1048576, "streamed past the limit: " + streamed.load().to_string())
+  check(ok(fetch::send(w, gzr("GET", base + "/gz/bomb", 2097152L)), "bomb within its limit").body.length() == 2097152, "2 MiB within a 2 MiB limit")
+  // Range set first: refused at the call (a byte range cannot be decoded)
+  let rg = direct("GET", base + "/gz/range")
+  check(fetch::set_header(rg, "Range", "bytes=0-") is Ok(_), "set Range")
+  check(gz_err_kind(fetch::accept_gzip(rg, 1048576L)) == "invalid_request", "accept_gzip after Range")
+  // HEAD asks too (so a second call is seen), and a method changed to GET
+  // afterwards decodes
+  let hd = gzr("HEAD", base + "/gz/hello", 1048576L)
+  check(gz_err_kind(fetch::accept_gzip(hd, 2L)) == "invalid_request", "accept_gzip twice on HEAD")
+  hd.method = "GET"
+  check(fetch::text(ok(fetch::send(w, hd), "HEAD turned GET")) == hello, "HEAD turned GET decodes")
+  let he = gzr("HEAD", base + "/gz/echo", 1048576L)
+  he.method = "GET"
+  check(fetch::text(ok(fetch::send(w, he), "HEAD turned GET echo")) == "ae=gzip", "HEAD asks for gzip")
+  // max_body_bytes = 0 and an unknown length: the coding is the reason given
+  for p in ["/gz/close-25", "/gz/chunked-25"] {
+    let z = direct("GET", base + p)
+    z.max_body_bytes = 0L
+    let m = fails(fetch::send(w, z), fetch::ErrorKind::Protocol, "max_body_bytes = 0 " + p)
+    check(m.contains("accept_gzip"), p + ": the message gives the way out: " + m)
+  }
+  // Content-Encoding fields with no coding name: not encoded
+  for p in ["/gz/ce-empty1", "/gz/ce-empty2"] {
+    check(fetch::text(ok(get(w, base + p), "empty Content-Encoding " + p)) == "plain", p + ": passed")
+  }
+  let _ = fails(get(w, base + "/gz/ce-gzip-empty"), fetch::ErrorKind::Protocol, "gzip plus an empty field, request()")
+  let _ = fails(fetch::send(w, gzr("GET", base + "/gz/ce-gzip-empty", 1048576L)), fetch::ErrorKind::Protocol, "gzip plus an empty field, accept_gzip")
+  // the header decides only whether a call is refused: removed, a new call
+  // replaces the decoder (its max); removed and not called again, the
+  // decoder stays and a gzip answer is still decoded
+  let again = gzr("GET", base + "/gz/hello", 1L)
+  fetch::headers_remove(again.headers, "Accept-Encoding")
+  check(fetch::accept_gzip(again, 1048576L) is Ok(_), "a call after the header was removed")
+  check(fetch::text(ok(fetch::send(w, again), "the new max")) == hello, "the second call's max holds")
+  let bare = gzr("GET", base + "/gz/echo", 1048576L)
+  fetch::headers_remove(bare.headers, "Accept-Encoding")
+  check(fetch::text(ok(fetch::send(w, bare), "header removed")) == "ae=", "no Accept-Encoding sent")
+  let bare2 = gzr("GET", base + "/gz/hello", 1048576L)
+  fetch::headers_remove(bare2.headers, "Accept-Encoding")
+  check(fetch::text(ok(fetch::send(w, bare2), "header removed, gzip answer")) == hello, "still decoded")
+  // send_stream hands over the decoded bytes: every piece non-empty and at
+  // most 64 KiB, together equal to the plain text
+  for p in ["/gz/hello", "/gz/chunked", "/gz/bomb", "/gz/bomb-chunked"] {
+    let want = if p.starts_with("/gz/bomb") { 2097152 } else { hello.length() }
+    let total = AtomicInt::new(0)
+    let bad_piece = AtomicInt::new(0)
+    let mismatch = AtomicInt::new(0)
+    let r = ok(fetch::send_stream(w, gzr("GET", base + p, 4194304L), fn(b : Bytes) -> Result[Unit, String] {
+      if b.length() == 0 || b.length() > 65536 {
+        let _ = bad_piece.fetch_add(1)
+      }
+      let at = total.load()
+      let mut k = 0
+      while k < b.length() {
+        let want_byte = if want == 2097152 { 0 } else { hello.code_unit_at(at + k) }
+        if b[k].to_int() != want_byte {
+          let _ = mismatch.fetch_add(1)
+        }
+        k = k + 1
+      }
+      let _ = total.fetch_add(b.length())
+      Ok(())
+    }), "send_stream " + p)
+    check(total.load() == want && bad_piece.load() == 0 && mismatch.load() == 0 && r.status == 200, "send_stream " + p + ": " + total.load().to_string() + " bytes, " + bad_piece.load().to_string() + " bad pieces, " + mismatch.load().to_string() + " wrong bytes")
+  }
+  // the bytes received count against max_body_bytes even when nothing
+  // decodes yet: a long FNAME (chunked), empty stored blocks (until close),
+  // empty members (chunked)
+  for p in ["/gz/long-fname", "/gz/empty-blocks", "/gz/empty-members"] {
+    let r = gzr("GET", base + p, 1048576L)
+    r.max_body_bytes = 1024L
+    let _ = fails(fetch::send(w, r), fetch::ErrorKind::BodyTooLarge, "no output, still limited: " + p)
+  }
+  // call orders: each ends in the right body or a loud error
+  let pre = direct("GET", base + "/gz/hello")
+  check(fetch::set_header(pre, "Accept-Encoding", "br") is Ok(_), "set Accept-Encoding")
+  check(gz_err_kind(fetch::accept_gzip(pre, 1048576L)) == "invalid_request", "accept_gzip after an Accept-Encoding header")
+  check(gz_err_kind(fetch::accept_gzip(direct("GET", base + "/gz/hello"), -1L)) == "invalid_request", "negative max")
+  let after = gzr("GET", base + "/gz/br", 1048576L)
+  check(fetch::set_header(after, "Accept-Encoding", "br") is Ok(_), "Accept-Encoding after accept_gzip")
+  let _ = fails(fetch::send(w, after), fetch::ErrorKind::Protocol, "br after accept_gzip then Accept-Encoding: br")
+  let late_range = gzr("GET", base + "/gz/range", 1048576L)
+  check(fetch::set_header(late_range, "Range", "bytes=0-") is Ok(_), "Range after accept_gzip")
+  let _ = fails(fetch::send(w, late_range), fetch::ErrorKind::Protocol, "gzip 206 after a late Range")
+  let twice = gzr("GET", base + "/gz/hello", 1048576L)
+  check(gz_err_kind(fetch::accept_gzip(twice, 1048576L)) == "invalid_request", "accept_gzip twice")
+  check(fetch::text(ok(fetch::send(w, twice), "after a second accept_gzip")) == hello, "the first accept_gzip still holds")
+  check(fetch::text(ok(fetch::send(w, twice), "the same request again")) == hello, "a request sent twice decodes twice")
+  // a redirect to another origin: every hop asks for gzip; only the final
+  // response is decoded (the 302's body, labelled gzip, is not gzip)
+  let rd = ok(fetch::send(w, gzr("GET", base + "/gz/r302?to=" + base2 + "/gz/echo", 1048576L)), "cross-origin redirect")
+  check(rd.status == 200 && rd.redirects == 1 && fetch::text(rd) == "ae=gzip", "redirect: " + rd.status.to_string() + " " + fetch::text(rd))
+  // send_stream: a damaged stream may have handed over some of what decoded
+  // before the error (here the error comes in the same read, so nothing)
+  let early = AtomicInt::new(0)
+  let _ = fails(fetch::send_stream(w, gzr("GET", base + "/gz/bad-crc", 1048576L), fn(b : Bytes) -> Result[Unit, String] {
+    let _ = early.fetch_add(b.length())
+    Ok(())
+  }), fetch::ErrorKind::Protocol, "streamed bad CRC")
+  check(early.load() <= hello.length(), "pieces handed over before the error: " + early.load().to_string())
+  // download: the decoded file; progress in bytes as they came, total unknown
+  let bomb_file = dir + "/gz-bomb.bin"
+  let last = AtomicInt::new(0)
+  let back = AtomicInt::new(0)
+  let wire = gz_bomb().length()
+  let bd = ok(fetch::download(w, gzr("GET", base + "/gz/bomb", 4194304L), bomb_file, fn(got : Int64, t : Int64) -> Unit {
+    if got <= 0L || got.to_int() < last.load() || got.to_int() > wire || t != -1L {
+      let _ = back.fetch_add(1)
+    }
+    last.store(got.to_int())
+  }), "download a 2 MiB gzip body")
+  check(back.load() == 0 && bd.received == wire.to_int64() && fs_size(w, bomb_file) == 2097152L, "decoded download: progress in order, " + fs_size(w, bomb_file).to_string() + " bytes")
+  let file = dir + "/gz-ok.txt"
+  let totals = AtomicInt::new(0)
+  let dl = ok(fetch::download(w, gzr("GET", base + "/gz/hello", 1048576L), file, fn(got : Int64, t : Int64) -> Unit {
+    check(t == -1L && got <= g.length().to_int64(), "progress " + got.to_string() + "/" + t.to_string())
+    let _ = totals.fetch_add(1)
+  }), "download decoded")
+  check(fs_read(w, file) == Ok(hello) && dl.received == g.length().to_int64() && totals.load() >= 1, "downloaded file")
+  let bad = dir + "/gz-bad.txt"
+  let _ = fails(fetch::download(w, gzr("GET", base + "/gz/bad-crc", 1048576L), bad, fn(_g : Int64, _t : Int64) -> Unit { () }), fetch::ErrorKind::Protocol, "download bad CRC")
+  check(!fs_exists(w, bad), "a failed download left its target")
+  let left = fs_list_dir(w, dir)
+  let mut i = 0
+  while i < left.length() {
+    check(!left[i].ends_with(".part"), "temporary file left behind: " + left[i])
+    i = i + 1
+  }
+}
+
+/// A request through `direct` with `accept_gzip(req, max)`.
+fn gzr(method : String, url : String, max : Int64) -> fetch::Request {
+  let r = direct(method, url)
+  check(fetch::accept_gzip(r, max) is Ok(_), "accept_gzip on " + url)
+  r
+}
+
+/// The kind name of an `accept_gzip` result (`ok` for `Ok`).
+fn gz_err_kind(r : Result[Unit, fetch::FetchError]) -> String {
+  match r {
+    Ok(_) => "ok"
+    Err(e) => fetch::kind_name(e.kind)
+  }
+}
+
+fn streaming(w : World, base : String, dir : String) -> Unit {
+  let got = AtomicInt::new(0)
+  let pieces = AtomicInt::new(0)
+  let sr = ok(fetch::send_stream(w, direct("GET", base + "/bigchunked?n=300000"), fn(b : Bytes) -> Result[Unit, String] {
+    let _ = got.fetch_add(b.length())
+    let _ = pieces.fetch_add(1)
+    Ok(())
+  }), "send_stream")
+  check(got.load() == 300000 && sr.received == 300000L && sr.body.length() == 0 && pieces.load() >= 2, "stream bytes " + got.load().to_string())
+  let ab = fetch::send_stream(w, direct("GET", base + "/big?n=300000"), fn(b : Bytes) -> Result[Unit, String] {
+    Err("stop after " + b.length().to_string())
+  })
+  check(fails(ab, fetch::ErrorKind::Aborted, "callback abort").contains("stop after"), "abort message")
+  let path = dir + "/dl.bin"
+  let last = AtomicInt::new(0)
+  let dl = ok(fetch::download(w, direct("GET", base + "/big?n=5000000"), path, fn(g : Int64, t : Int64) -> Unit {
+    if t == 5000000L {
+      last.store(g.to_int())
+    }
+  }), "download")
+  check(dl.status == 200 && dl.received == 5000000L && fs_size(w, path) == 5000000L && last.load() == 5000000, "download size")
+  let cpath = dir + "/dlc.bin"
+  let dc = ok(fetch::download(w, direct("GET", base + "/bigchunked?n=2500000"), cpath, fn(g : Int64, t : Int64) -> Unit {
+    check(t == -1L, "chunked total unknown")
+  }), "chunked download")
+  check(dc.received == 2500000L && fs_size(w, cpath) == 2500000L, "chunked download size")
+  // Errors and non-2xx leave the target untouched and no temporary file behind.
+  check(fs_write(w, path, "old") is Ok(_), "seed")
+  let _ = fails(fetch::download(w, direct("GET", base + "/bad/short"), path, fn(g : Int64, t : Int64) -> Unit {}), fetch::ErrorKind::Protocol, "truncated download")
+  check(fs_read(w, path) == Ok("old"), "target untouched after a failed download")
+  let nf = ok(fetch::download(w, direct("GET", base + "/404"), path, fn(g : Int64, t : Int64) -> Unit {}), "404 download")
+  check(nf.status == 404 && fetch::text(nf) == "nope" && fs_read(w, path) == Ok("old"), "404 not written")
+  // Nothing touches the target directory before a valid request got a 2xx head.
+  let gone = dir + "/no-such-dir/out.bin"
+  let _ = fails(fetch::download(w, direct("GET", "ftp://bad/"), gone, fn(g : Int64, t : Int64) -> Unit {}), fetch::ErrorKind::InvalidUrl, "download invalid URL")
+  let nf2 = ok(fetch::download(w, direct("GET", base + "/404"), gone, fn(g : Int64, t : Int64) -> Unit {}), "download 404 into a missing directory")
+  check(nf2.status == 404 && fetch::text(nf2) == "nope", "404 without creating anything")
+  let _ = fails_cause(fetch::download(w, direct("GET", base + "/cl"), gone, fn(g : Int64, t : Int64) -> Unit {}), fetch::ErrorKind::Io, Some(ioerr::ErrorKind::NotFound), "2xx into a missing directory")
+  // Below a file: the download file cannot be created (NotADirectory).
+  let _ = fails_cause(fetch::download(w, direct("GET", base + "/cl"), path + "/x.bin", fn(g : Int64, t : Int64) -> Unit {}), fetch::ErrorKind::Io, Some(ioerr::ErrorKind::NotADirectory), "2xx below a file")
+  // A directory as the target: the final rename fails (Io; the runtime
+  // rename reports no system error, so no cause), the directory untouched,
+  // no temporary left.
+  let tdir = dir + "/dl-target-dir"
+  check(fs::create_dir(w, tdir) is Ok(_) && fs_write(w, tdir + "/keep", "x") is Ok(_), "target directory")
+  match fetch::download(w, direct("GET", base + "/cl"), tdir, fn(g : Int64, t : Int64) -> Unit {}) {
+    Ok(r) => check(false, "download over a directory succeeded: " + r.status.to_string())
+    Err(e) => {
+      check(e.kind == fetch::ErrorKind::Io && e.message == "replace " + tdir + ": rename failed", "a directory as the target: " + e.to_string())
+      check(fs_read(w, tdir + "/keep") == Ok("x"), "target directory untouched")
+    }
+  }
+  let left = fs_list_dir(w, dir)
+  let mut i = 0
+  while i < left.length() {
+    check(!left[i].ends_with(".part"), "temporary file left behind: " + left[i])
+    i = i + 1
+  }
+}
+
+/// Bodies holding every byte value arrive byte for byte in memory, through
+/// the stream callback and on disk (Content-Length and chunked framing).
+/// `send_stream_head(req)`: `(response or error, heads seen, pieces, bytes,
+/// the last head)`, `answer` being what `on_head` returns (`""`: `Ok`).
+fn head_stream(w : World, req : fetch::Request, answer : String) -> (Result[fetch::Response, fetch::FetchError], Int, Int, Int, fetch::ResponseHead) {
+  let heads = AtomicInt::new(0)
+  let pieces = AtomicInt::new(0)
+  let bytes = AtomicInt::new(0)
+  let early = AtomicInt::new(0)
+  let seen : Array[fetch::ResponseHead] = []
+  let r = fetch::send_stream_head(w, req, fn(h : fetch::ResponseHead) -> Result[Unit, String] {
+    let _ = heads.fetch_add(1)
+    if pieces.load() > 0 {
+      early.store(1)
+    }
+    seen.push(h)
+    if answer.length() > 0 { Err(answer) } else { Ok(()) }
+  }, fn(b : Bytes) -> Result[Unit, String] {
+    let _ = pieces.fetch_add(1)
+    let _ = bytes.fetch_add(b.length())
+    Ok(())
+  })
+  check(early.load() == 0, "send_stream_head: a piece before the head")
+  let last = if seen.length() > 0 {
+    seen[seen.length() - 1]
+  } else {
+    fetch::ResponseHead::{ status: 0, status_text: "", headers: fetch::headers_new(), url: "", redirects: -1, content_length: -2L }
+  }
+  (r, heads.load(), pieces.load(), bytes.load(), last)
+}
+
+fn stream_head(w : World, base : String) -> Unit {
+  // A resumed download: the 206 head (ETag, Content-Range, length) before
+  // the first piece, then the whole range.
+  let (r1, h1, p1, b1, hd1) = head_stream(w, direct("GET", base + "/range?n=300000"), "")
+  let resp1 = ok(r1, "send_stream_head 206")
+  check(h1 == 1 && p1 >= 2 && b1 == 300000 && resp1.received == 300000L && resp1.body.length() == 0 && resp1.status == 206, "206 stream: heads " + h1.to_string() + ", pieces " + p1.to_string() + ", bytes " + b1.to_string())
+  check(hd1.status == 206 && hd1.status_text == "Partial Content" && hd1.content_length == 300000L && hd1.redirects == 0 && hd1.url == base + "/range?n=300000", "206 head: " + hd1.status.to_string() + " " + hd1.content_length.to_string() + " " + hd1.url)
+  check(fetch::headers_get(hd1.headers, "etag") == Some("\"r1\"") && fetch::headers_get(hd1.headers, "Content-Range") == Some("bytes 300000-599999/600000"), "206 head: ETag / Content-Range")
+  // The head does not match: Aborted with its message, no piece, and the
+  // connection closed every time (5 MB not read).
+  let fds0 = open_fds(w)
+  let mut k = 0
+  while k < 20 {
+    let (r2, h2, p2, _, _) = head_stream(w, direct("GET", base + "/big?n=5000000"), "mismatch")
+    check(fails(r2, fetch::ErrorKind::Aborted, "on_head Err") == "fetch aborted: mismatch" && h2 == 1 && p2 == 0, "on_head Err: heads " + h2.to_string() + ", pieces " + p2.to_string())
+    k = k + 1
+  }
+  let fds1 = open_fds(w)
+  if fds0 >= 0 {
+    // (the in-process server may still hold the last socket)
+    check(fds1 <= fds0 + 1, "no descriptor leaked by an on_head stop: " + fds0.to_string() + " -> " + fds1.to_string())
+  }
+  // A redirect: one head, the final one.
+  let (r3, h3, _, b3, hd3) = head_stream(w, direct("GET", base + "/r?code=302&to=" + base + "/cl"), "")
+  let resp3 = ok(r3, "send_stream_head redirect")
+  check(h3 == 1 && b3 == 8 && hd3.status == 200 && hd3.redirects == 1 && hd3.url == base + "/cl" && resp3.redirects == 1 && hd3.content_length == 8L, "redirect head: " + h3.to_string() + " " + hd3.url)
+  // A body cut short: the error, but the head was seen.
+  let (r4, h4, _, b4, hd4) = head_stream(w, direct("GET", base + "/short-etag"), "")
+  let _ = fails(r4, fetch::ErrorKind::Protocol, "truncated after the head")
+  check(h4 == 1 && b4 == 3 && hd4.status == 200 && hd4.content_length == 10L && fetch::headers_get(hd4.headers, "ETag") == Some("\"t1\""), "truncated: head seen")
+  // Non-2xx answers are heads too.
+  let (r5, h5, p5, _, hd5) = head_stream(w, direct("GET", base + "/416"), "")
+  check(ok(r5, "416").status == 416 && h5 == 1 && p5 == 0 && hd5.content_length == 0L && fetch::headers_get(hd5.headers, "Retry-After") == Some("5") && fetch::headers_get(hd5.headers, "Content-Range") == Some("bytes */100"), "416 head")
+  let (r6, h6, p6, _, hd6) = head_stream(w, direct("GET", base + "/304"), "")
+  check(ok(r6, "304").status == 304 && h6 == 1 && p6 == 0 && hd6.content_length == 0L && fetch::headers_get(hd6.headers, "ETag") == Some("\"r1\""), "304 head")
+  let (r7, _, _, _, hd7) = head_stream(w, direct("GET", base + "/chunked"), "")
+  check(ok(r7, "chunked").received == 13L && hd7.content_length == -1L, "chunked head: unknown length")
+  // Cancelled before: Aborted, no head. Cancelled from on_head: no piece.
+  let a = fetch::abort_new()
+  fetch::abort_cancel(w, a)
+  let pre = direct("GET", base + "/cl")
+  fetch::set_abort(pre, a)
+  let (r8, h8, _, _, _) = head_stream(w, pre, "")
+  check(fails(r8, fetch::ErrorKind::Aborted, "pre-cancelled send_stream_head") == "fetch aborted: request aborted" && h8 == 0, "pre-cancelled: no head")
+  let b = fetch::abort_new()
+  let mid = direct("GET", base + "/big?n=300000")
+  fetch::set_abort(mid, b)
+  let pieces = AtomicInt::new(0)
+  let r9 = fetch::send_stream_head(w, mid, fn(h : fetch::ResponseHead) -> Result[Unit, String] {
+    let _ = h
+    fetch::abort_cancel(w, b)
+    Ok(())
+  }, fn(c : Bytes) -> Result[Unit, String] {
+    let _ = pieces.fetch_add(c.length())
+    Ok(())
+  })
+  let _ = fails(r9, fetch::ErrorKind::Aborted, "cancelled from on_head")
+  check(pieces.load() == 0, "cancelled from on_head: no piece")
+  // accept_gzip: the encoded length in the head, decoded pieces.
+  let gz = direct("GET", base + "/gz/hello")
+  check(fetch::accept_gzip(gz, 1048576L) is Ok(_), "accept_gzip")
+  let (r10, h10, _, b10, hd10) = head_stream(w, gz, "")
+  let resp10 = ok(r10, "send_stream_head gzip")
+  check(h10 == 1 && b10 == 11 && hd10.content_length == gz_hello().length().to_int64() && resp10.received == hd10.content_length, "gzip head: encoded length " + hd10.content_length.to_string() + ", decoded " + b10.to_string())
+  // request() without accept_gzip: the head, then Protocol at the first byte.
+  let (r11, h11, p11, _, _) = head_stream(w, direct("GET", base + "/gz/hello"), "")
+  let _ = fails(r11, fetch::ErrorKind::Protocol, "send_stream_head gzip not asked for")
+  check(h11 == 1 && p11 == 0, "coded body refused after the head")
+}
+
+fn binary_bodies(w : World, base : String, dir : String) -> Unit {
+  let want = all_bytes(300)
+  let routes = ["/allbytes", "/allbytes-chunked"]
+  let mut i = 0
+  while i < routes.length() {
+    let url = base + routes[i] + "?n=300"
+    let m = ok(get(w, url), "binary memory")
+    check(m.body == want, routes[i] + ": memory body differs (" + m.body.length().to_string() + " bytes)")
+    let got = StringBuilder()
+    let _ = ok(fetch::send_stream(w, direct("GET", url), fn(b : Bytes) -> Result[Unit, String] {
+      let mut k = 0
+      while k < b.length() {
+        got.write_byte(b[k])
+        k = k + 1
+      }
+      Ok(())
+    }), "binary stream")
+    check(got.to_bytes() == want, routes[i] + ": streamed body differs")
+    let path = dir + "/allbytes.bin"
+    let _ = ok(fetch::download(w, direct("GET", url), path, fn(g : Int64, t : Int64) -> Unit {}), "binary download")
+    match fs_read_bytes(w, path) {
+      Ok(onfile) => check(onfile == want, routes[i] + ": downloaded file differs")
+      Err(e) => check(false, "read download: " + e)
+    }
+    i = i + 1
+  }
+}
+
+fn secret_timeout_case(w : World, base : String) -> Unit {
+  let cred = base.replace("http://", "http://user:secret@")
+  let t = direct("GET", cred + "/stall")
+  t.read_timeout_ms = 150
+  check(fetch::set_bearer(t, "tok-secret") is Ok(_), "bearer")
+  let text = fails(fetch::send(w, t), fetch::ErrorKind::ReadTimeout, "timeout with credentials")
+  check(!text.contains("secret") && !text.contains("dXNlcjpzZWNyZXQ") && !text.contains("tok-secret"), "timeout error leaks a credential: " + text)
+}
+
+/// No URL password or `Authorization` value in what a request returns.
+fn secrets_stay_hidden(w : World, base : String) -> Unit {
+  let cred = base.replace("http://", "http://user:secret@")
+  let hidden = fn(text : String, what : String) -> Unit {
+    check(!text.contains("secret") && !text.contains("dXNlcjpzZWNyZXQ") && !text.contains("tok-secret"), what + " leaks a credential: " + text)
+  }
+  let r = ok(get(w, cred + "/r?code=302&to=/echo"), "userinfo request")
+  hidden(r.url, "Response.url")
+  check(fetch::text(r).starts_with("GET|Basic dXNlcjpzZWNyZXQ=|"), "userinfo sent as Basic: " + fetch::text(r))
+  let l = direct("GET", cred + "/loop/a")
+  check(fetch::set_bearer(l, "tok-secret") is Ok(_), "bearer")
+  hidden(fails(fetch::send(w, l), fetch::ErrorKind::RedirectLoop, "loop with credentials"), "redirect-loop error")
+  hidden(fails(get(w, cred + "/many/0"), fetch::ErrorKind::TooManyRedirects, "limit with credentials"), "too-many-redirects error")
+  hidden(fails(get(w, "http://user:secret@no-such-host.invalid/"), fetch::ErrorKind::Connect, "unresolvable with credentials"), "connect error")
+  hidden(fails(get(w, "http://user:sec%zzret@127.0.0.1/"), fetch::ErrorKind::InvalidUrl, "bad URL with credentials"), "invalid-url error")
+}
+
+fn https_resume_after_drop(w : World, port : Int) -> Unit {
+  let base = "https://localhost:" + port.to_string()
+  let req = direct("GET", base + "/object")
+  let body = StringBuilder()
+  let heads = AtomicInt::new(0)
+  let tag = StringBuilder()
+  let r = fetch::send_stream_head(w, req, fn(h : fetch::ResponseHead) -> Result[Unit, String] {
+    check(h.status == 200 && h.content_length == 22L, "interrupted HTTPS response head")
+    match fetch::headers_get(h.headers, "ETag") {
+      Some(t) => tag.write_string(t)
+      None => return Err("missing ETag")
+    }
+    heads.store(1)
+    Ok(())
+  }, fn(b : Bytes) -> Result[Unit, String] {
+    check(heads.load() == 1, "interrupted HTTPS body arrived before the head")
+    body.write_string(b.to_string())
+    if body.length() == 11 {
+      let release = ok(fetch::send(w, direct("GET", base + "/release")), "release interrupted TLS connection")
+      check(release.status == 204, "interrupt trigger")
+    }
+    Ok(())
+  })
+  match r {
+    Ok(_) => check(false, "truncated HTTPS body succeeded")
+    Err(e) => {
+      let cause = fetch::cause_kind(e)
+      check(e.kind == fetch::ErrorKind::Io && (cause == Some(ioerr::ErrorKind::UnexpectedEof) || cause == Some(ioerr::ErrorKind::ConnectionReset)), "HTTPS interruption cause: " + e.to_string())
+    }
+  }
+  check(heads.load() == 1 && body.to_string() == "first-half:", "received prefix before HTTPS interruption")
+  let resume = direct("GET", base + "/object")
+  check(fetch::set_header(resume, "Range", "bytes=" + body.length().to_string() + "-") is Ok(_), "HTTPS resume Range")
+  check(fetch::set_header(resume, "If-Range", tag.to_string()) is Ok(_), "HTTPS resume If-Range")
+  let resumed = fetch::send_stream_head(w, resume, fn(h : fetch::ResponseHead) -> Result[Unit, String] {
+    check(h.status == 206 && h.content_length == 11L, "HTTPS range response head")
+    check(fetch::headers_get(h.headers, "Content-Range") == Some("bytes 11-21/22"), "HTTPS resume Content-Range")
+    Ok(())
+  }, fn(b : Bytes) -> Result[Unit, String] {
+    body.write_string(b.to_string())
+    Ok(())
+  })
+  check(ok(resumed, "HTTPS resume after interrupted TLS").received == 11L, "HTTPS resumed byte count")
+  check(body.length() == 22 && body.to_string() == "first-half:second-half", "HTTPS reassembled body")
+  let mismatch = direct("GET", "https://127.0.0.1:" + port.to_string() + "/object")
+  let _ = fails_cause(fetch::send(w, mismatch), fetch::ErrorKind::Tls, None, "certificate name mismatch has no cause")
+  io_eprintln(w, "HTTPS transport cause and Range / If-Range resume ok")
+}
+
+fn https_cases(w : World, tls_port : Int, dir : String, plain : String) -> Unit {
+  let base = "https://localhost:" + tls_port.to_string()
+  // https -> http redirect: request() follows it, as on the previous release
+  // (no downgrade check); minimal() + follow_redirects refuses the plain hop.
+  let down = ok(fetch::send(w, direct("GET", base + "/down?to=" + plain + "/cl")), "https -> http redirect")
+  check(fetch::text(down) == "hello-cl" && down.url == plain + "/cl" && down.redirects == 1, "request() follows https -> http: " + down.url)
+  let strict = fetch::minimal("GET", base + "/down?to=" + plain + "/cl")
+  fetch::follow_redirects(strict, fetch::DEFAULT_MAX_REDIRECTS)
+  let _ = fails(fetch::send(w, strict), fetch::ErrorKind::HttpNotAllowed, "minimal() refuses an https -> http redirect")
+  let h = ok(fetch::send(w, direct("GET", base + "/hello")), "https GET")
+  check(fetch::text(h) == "hello-tls localhost:" + tls_port.to_string(), "https body " + fetch::text(h))
+  match example_download(w, base + "/big?n=8388608", dir + "/tls.bin") {
+    Ok(n) => check(n == 8388608L, "https download size " + n.to_string())
+    Err(e) => check(false, "example_download: " + e)
+  }
+  let ip = direct("GET", "https://127.0.0.1:" + tls_port.to_string() + "/hello")
+  let _ = fails(fetch::send(w, ip), fetch::ErrorKind::Tls, "certificate name mismatch is refused")
+  let nv = direct("GET", "https://127.0.0.1:" + tls_port.to_string() + "/hello")
+  nv.tls = tls::TlsConfig::{ verify_cert: false, connect_timeout_ms: 0, read_timeout_ms: 0, write_timeout_ms: 0, alpn: [] }
+  if !os::is_windows() {
+    check(fetch::text(ok(fetch::send(w, nv), "verify off")).starts_with("hello-tls"), "verify_cert = false")
+  }
+  // tls_wrap_fd_with offers ALPN and verifies like tls_connect_with.
+  let fd = match dial::tcp_connect_timeout(w, "localhost", tls_port, 3000) {
+    Ok(fd) => fd
+    Err(e) => panic("dial tls: " + e.message)
+  }
+  let cfg = tls::TlsConfig::{ verify_cert: true, connect_timeout_ms: 5000, read_timeout_ms: 5000, write_timeout_ms: 0, alpn: ["http/1.1"] }
+  match tls::tls_wrap_fd_with(w, fd, "localhost", tls_port, cfg) {
+    Ok(t) => {
+      check(tls::tls_alpn(t) == "http/1.1", "ALPN over tls_wrap_fd_with: '" + tls::tls_alpn(t) + "'")
+      let _ = tls::tls_write(w, t, "GET /hello HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+      let mut body = ""
+      while true {
+        let r = tls::tls_read(w, t, 4096)
+        if r.length() == 0 {
+          break
+        }
+        body = body + r
+      }
+      check(body.contains("hello-tls"), "request over tls_wrap_fd_with: " + body)
+      tls::tls_close(w, t)
+    }
+    Err(e) => {
+      tcp_close(w, fd)
+      check(false, "tls_wrap_fd_with: " + e)
+    }
+  }
+}
+
+fn quit_plain(w : World, port : Int) -> Unit {
+  let fd = tcp_connect(w, "127.0.0.1", port)
+  if fd >= 0 {
+    let _ = tcp_write(w, fd, "GET /quit HTTP/1.1\r\nHost: x\r\n\r\n")
+    wait_eof(w, fd)
+    tcp_close(w, fd)
+  }
+}
+
+/// The connects to a closed port, run at the same time: Windows retries a
+/// refused connect for about 2 s, so one at a time they cost 2 s each.
+fn refused_cases(w : World) -> Unit {
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let refused = fails_cause(get(w, "http://127.0.0.1:1/"), fetch::ErrorKind::Connect, Some(ioerr::ErrorKind::ConnectionRefused), "refused connect")
+      check(refused.contains("127.0.0.1:1"), refused)
+    })
+    spawn(s, fn() -> Unit {
+      match dial::tcp_connect_timeout(w, "127.0.0.1", 1, 5000) {
+        Ok(_) => check(false, "dial to a closed port succeeded")
+        Err(e) => check(e.kind == ioerr::ErrorKind::ConnectionRefused && e.message.contains("127.0.0.1:1 failed"), "dial refused: " + e.message)
+      }
+    })
+    spawn(s, fn() -> Unit {
+      // Direct HTTPS: TCP through std/dial carries the cause; where the TLS
+      // backend connects natively (Apple) it comes from the
+      // Network.framework error code.
+      let _ = fails_cause(
+        get(w, "https://127.0.0.1:1/"),
+        fetch::ErrorKind::Connect,
+        Some(ioerr::ErrorKind::ConnectionRefused),
+        "HTTPS connection refused",
+      )
+    })
+  })
+}
+
+/// One step of a CLI that returns `ioerr::IoError` and mixes `?` over
+/// `std/fs`, `std/os` and `std/fetch` (FetchError's second `#into`).
+fn io_step(w : World, step : Int, dir : String, base : String) -> Result[String, ioerr::IoError] {
+  if step == 0 {
+    let _ = fs::open_read(w, dir + "/no-such-file")?
+  } else if step == 1 {
+    os::chdir(w, dir + "/no-such-dir")?
+  } else if step == 2 {
+    let _ = fetch::get(w, "http://no-such-host.invalid/")?
+  } else if step == 3 {
+    let r = fetch::request("GET", base + "/stall")
+    fetch::allow_http(r)
+    r.read_timeout_ms = 100
+    let _ = fetch::send(w, r)?
+  } else if step == 4 {
+    let _ = fetch::get(w, "ftp://example.com/")?
+  } else {
+    let resp = fetch::get(w, base + "/cl")?
+    return Ok(fetch::text(resp))
+  }
+  Ok("")
+}
+
+fn io_mixed(w : World, dir : String, base : String) -> Unit {
+  let want = [
+    ioerr::ErrorKind::NotFound,
+    ioerr::ErrorKind::NotFound,
+    ioerr::ErrorKind::HostNotFound,
+    ioerr::ErrorKind::TimedOut,
+    ioerr::ErrorKind::Other,
+  ]
+  let what = ["fs open", "os chdir", "fetch unresolvable (cause)", "fetch read timeout (no cause)", "fetch invalid URL"]
+  let mut i = 0
+  while i < want.length() {
+    match io_step(w, i, dir, base) {
+      Ok(_) => check(false, "io_step " + what[i] + " succeeded")
+      Err(e) => {
+        // Offline resolvers answer "try again" instead of "no such host".
+        let kind_ok = e.kind == want[i] || (i == 2 && e.kind == ioerr::ErrorKind::HostLookupTemporary)
+        check(kind_ok, "io_step " + what[i] + ": " + ioerr::kind_name(e.kind) + " (" + e.message + ")")
+        if i >= 2 {
+          check(e.message.starts_with("fetch "), "the fetch text is kept whole: " + e.message)
+        }
+        if i == 2 {
+          check(e.code != 0, "the cause's OS code: " + e.code.to_string())
+        }
+      }
+    }
+    i = i + 1
+  }
+  match io_step(w, 5, dir, base) {
+    Ok(t) => check(t == "hello-cl", "io_step ok: " + t)
+    Err(e) => check(false, "io_step ok: " + e.message)
+  }
+}
+
+// ---------------------------------------------------------------- abort
+
+/// Once `held` moved beyond `seen` (a server holds the request), cancels `a`.
+fn cancel_when(w : World, a : fetch::Abort, held : AtomicInt, seen : Int) -> Unit {
+  let deadline = clock_monotonic_us() + 10000000L
+  while held.load() <= seen && clock_monotonic_us() < deadline {
+    sleep_ms(w, 1)
+  }
+  check(held.load() > seen, "the server never held the request")
+  fetch::abort_cancel(w, a)
+}
+
+/// Once a server holds a `?count=1` request beyond `seen` (`STALLS`), cancels `a`.
+fn cancel_when_stalled(w : World, a : fetch::Abort, seen : Int) -> Unit {
+  cancel_when(w, a, STALLS, seen)
+}
+
+/// `send(req)` with `a` set, cancelled from another thread once the server
+/// holds it: `Aborted` well before the 30 s read timeout.
+fn abort_blocked(w : World, req : fetch::Request, what : String) -> Unit {
+  let a = fetch::abort_new()
+  fetch::set_abort(req, a)
+  req.read_timeout_ms = 30000
+  let seen = STALLS.load()
+  let t0 = clock_monotonic_us()
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      cancel_when_stalled(w, a, seen)
+    })
+    let e = fails(fetch::send(w, req), fetch::ErrorKind::Aborted, what)
+    check(e == "fetch aborted: request aborted", what + ": " + e)
+  })
+  let dt = (clock_monotonic_us() - t0) / 1000L
+  check(dt < 5000L, what + ": took " + dt.to_string() + " ms")
+  check(fetch::abort_is_cancelled(a), what + ": flag set")
+}
+
+/// No download temporary left in `dir`.
+fn no_part(w : World, dir : String, what : String) -> Unit {
+  let names = fs_list_dir(w, dir)
+  let mut i = 0
+  while i < names.length() {
+    check(!names[i].ends_with(".part"), what + ": temporary left behind: " + names[i])
+    i = i + 1
+  }
+}
+
+/// A write blocked on a peer that never reads (a listener that never accepts):
+/// the poll for writability is woken too.
+fn abort_blocked_write(w : World) -> Unit {
+  let lw = tcp_listen(w, "127.0.0.1", 0)
+  let wa = fetch::abort_new()
+  let wr = direct("POST", "http://127.0.0.1:" + tcp_local_port(w, lw).to_string() + "/")
+  fetch::set_body(wr, Bytes::new(64 * 1048576))
+  fetch::set_abort(wr, wa)
+  let t0 = clock_monotonic_us()
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      // (whether it is cancelled in the wait or before a write, it is Aborted)
+      sleep_ms(w, 300)
+      fetch::abort_cancel(w, wa)
+    })
+    let _ = fails(fetch::send(w, wr), fetch::ErrorKind::Aborted, "abort a blocked write")
+  })
+  check((clock_monotonic_us() - t0) / 1000L < 5000L, "blocked write aborted promptly")
+  tcp_close(w, lw)
+}
+
+fn abort_cases(w : World, base : String, base2 : String, tls_port : Int, dir : String, cert : String, key : String) -> Unit {
+  let fds0 = open_fds(w)
+  let a0 = fetch::abort_new()
+  check(!fetch::abort_is_cancelled(a0), "a new handle is not cancelled")
+  // Not cancelled: no effect; clear_abort detaches a cancelled one.
+  let r0 = direct("GET", base + "/cl")
+  fetch::set_abort(r0, a0)
+  check(fetch::text(ok(fetch::send(w, r0), "send with a live abort")) == "hello-cl", "live abort body")
+  // A blocked plain read (no response head yet), a blocked read mid-body.
+  abort_blocked(w, direct("GET", base + "/stall?count=1"), "abort a plain read waiting for the head")
+  abort_blocked(w, direct("GET", base + "/stall-body?count=1"), "abort a plain read mid-body")
+  if tls_port > 0 {
+    abort_blocked(w, direct("GET", "https://localhost:" + tls_port.to_string() + "/stall?count=1"), "abort a blocked TLS read")
+  }
+  // Cancelled before the request: Aborted before any connection (port 1
+  // would be Connect), also for a handle reused from a finished request.
+  fetch::abort_cancel(w, a0)
+  fetch::abort_cancel(w, a0)
+  let pre = direct("GET", "http://127.0.0.1:1/")
+  fetch::set_abort(pre, a0)
+  let _ = fails(fetch::send(w, pre), fetch::ErrorKind::Aborted, "pre-cancelled request")
+  let pre_tls = fetch::minimal("GET", "https://127.0.0.1:1/")
+  fetch::set_abort(pre_tls, a0)
+  let _ = fails(fetch::send(w, pre_tls), fetch::ErrorKind::Aborted, "pre-cancelled minimal() request")
+  fetch::clear_abort(r0)
+  check(fetch::text(ok(fetch::send(w, r0), "clear_abort")) == "hello-cl", "clear_abort detaches the handle")
+  // A download stopped mid-body: Aborted, the target untouched, no temporary.
+  let path = dir + "/abort.bin"
+  check(fs_write(w, path, "old") is Ok(_), "seed abort target")
+  let da = fetch::abort_new()
+  let dr = direct("GET", base + "/stall-body?count=1")
+  dr.read_timeout_ms = 30000
+  fetch::set_abort(dr, da)
+  let seen = STALLS.load()
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      cancel_when_stalled(w, da, seen)
+    })
+    let _ = fails(fetch::download(w, dr, path, fn(g : Int64, t : Int64) -> Unit {}), fetch::ErrorKind::Aborted, "abort a download")
+  })
+  check(fs_read(w, path) == Ok("old"), "target untouched after an aborted download")
+  no_part(w, dir, "download aborted while blocked")
+  // Cancelled once the temporary holds the first bytes (from the progress
+  // callback): neither a new target nor an old one is written, the
+  // temporary is removed.
+  for target in [dir + "/abort-new.bin", path] {
+    let pa = fetch::abort_new()
+    let pr = direct("GET", base + "/stall-body")
+    pr.read_timeout_ms = 30000
+    fetch::set_abort(pr, pa)
+    let saw_part = AtomicInt::new(0)
+    let _ = fails(fetch::download(w, pr, target, fn(g : Int64, t : Int64) -> Unit {
+      let names = fs_list_dir(w, dir)
+      let mut i = 0
+      while i < names.length() {
+        if names[i].ends_with(".part") {
+          let _ = saw_part.fetch_add(1)
+        }
+        i = i + 1
+      }
+      fetch::abort_cancel(w, pa)
+    }), fetch::ErrorKind::Aborted, "abort a download from its progress callback")
+    check(saw_part.load() > 0, "the temporary existed when the cancel came")
+    no_part(w, dir, "download aborted from its progress callback")
+  }
+  check(fs_read(w, path) == Ok("old"), "old target untouched by a cancelled download")
+  check(fs_read(w, dir + "/abort-new.bin") is Err(_), "no new target from a cancelled download")
+  // Cancelled while the TLS handshake is under way (the server got the
+  // ClientHello and hangs up only after the cancel): Aborted, not Tls, and
+  // no cause. Its own counters: `hheld` moves only once this server holds
+  // the ClientHello; `hdone` and a short connection wake an accept the
+  // client never reached (it failed before connecting).
+  let lh = listen_ipv4_free_v6(w)
+  let hport = tcp_local_port(w, lh)
+  let ha = fetch::abort_new()
+  let hheld = AtomicInt::new(0)
+  let haccepted = AtomicInt::new(0)
+  let hdone = AtomicInt::new(0)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let fd = tcp_accept(w, lh)
+      let _ = haccepted.fetch_add(1)
+      if fd >= 0 && hdone.load() != 0 {
+        tcp_close(w, fd)
+      } else if fd >= 0 {
+        let _ = tcp_read(w, fd, 65536)
+        let _ = hheld.fetch_add(1)
+        let deadline = clock_monotonic_us() + 10000000L
+        while !fetch::abort_is_cancelled(ha) && hdone.load() == 0 && clock_monotonic_us() < deadline {
+          sleep_ms(w, 1)
+        }
+        tcp_close(w, fd)
+      }
+    })
+    spawn(s, fn() -> Unit {
+      cancel_when(w, ha, hheld, 0)
+    })
+    let hr = direct("GET", "https://localhost:" + hport.to_string() + "/")
+    hr.connect_timeout_ms = 30000
+    fetch::set_abort(hr, ha)
+    let hres = fetch::send(w, hr)
+    hdone.store(1)
+    if haccepted.load() == 0 {
+      let wake = tcp_connect(w, "127.0.0.1", hport)
+      if wake >= 0 {
+        tcp_close(w, wake)
+      }
+    }
+    let he = fails_cause(hres, fetch::ErrorKind::Aborted, None, "cancel during a TLS handshake")
+    check(he == "fetch aborted: request aborted", "handshake cancel: " + he)
+  })
+  tcp_close(w, lh)
+  // Cancelled while an 8 MiB HTTPS body is being written to a server that
+  // finished the handshake but reads nothing (it hangs up after the
+  // cancel): Aborted without a cause, and no rest of the body is sent
+  // after the cancel (the large body is checked before and after).
+  if tls_port > 0 {
+    let wa2 = fetch::abort_new()
+    let wheld = AtomicInt::new(0)
+    let waccepted = AtomicInt::new(0)
+    let wdone = AtomicInt::new(0)
+    let ready : Channel[Int] = Channel::new(1)
+    scope(w, fn(s : Scope) -> Unit {
+      spawn(s, fn() -> Unit {
+        let tl = match tls_listen_ipv4_free_v6(w, cert, key) {
+          Ok(tl) => tl
+          Err(_) => {
+            let _ = ready.send(-1)
+            return
+          }
+        }
+        let _ = ready.send(tl.port)
+        // (a wake-up connection is no TLS client: its handshake fails)
+        match tls::tls_accept(w, tl) {
+          Ok(c) => {
+            let _ = waccepted.fetch_add(1)
+            let _ = wheld.fetch_add(1)
+            let deadline = clock_monotonic_us() + 10000000L
+            while !fetch::abort_is_cancelled(wa2) && wdone.load() == 0 && clock_monotonic_us() < deadline {
+              sleep_ms(w, 1)
+            }
+            tls::tls_close(w, c)
+          }
+          Err(_) => {
+            let _ = waccepted.fetch_add(1)
+          }
+        }
+        tls::tls_listener_close(w, tl)
+      })
+      let lport = match ready.recv() {
+        Some(p) => p
+        None => -1
+      }
+      check(lport > 0, "TLS listener for the large-body cancel")
+      if lport > 0 {
+        spawn(s, fn() -> Unit {
+          // (the head is written by then and the body fills the buffers; a
+          // cancel before either is Aborted too)
+          cancel_when(w, wa2, wheld, 0)
+        })
+        let pr = direct("POST", "https://localhost:" + lport.to_string() + "/")
+        fetch::set_body(pr, Bytes::new(8 * 1048576))
+        pr.timeout_ms = 30000
+        fetch::set_abort(pr, wa2)
+        let t0 = clock_monotonic_us()
+        let pres = fetch::send(w, pr)
+        wdone.store(1)
+        if waccepted.load() == 0 {
+          let wake = tcp_connect(w, "127.0.0.1", lport)
+          if wake >= 0 {
+            tcp_close(w, wake)
+          }
+        }
+        let pe = fails_cause(pres, fetch::ErrorKind::Aborted, None, "cancel a large HTTPS body write")
+        check(pe == "fetch aborted: request aborted", "large TLS write cancel: " + pe)
+        check((clock_monotonic_us() - t0) / 1000L < 15000L, "large TLS write cancel took too long")
+      }
+    })
+  }
+  // Cancelled inside the body callback: the request ends right after it.
+  let sa = fetch::abort_new()
+  let sr = direct("GET", base + "/big?n=3000000")
+  fetch::set_abort(sr, sa)
+  let calls = AtomicInt::new(0)
+  let _ = fails(fetch::send_stream(w, sr, fn(b : Bytes) -> Result[Unit, String] {
+    let _ = calls.fetch_add(1)
+    fetch::abort_cancel(w, sa)
+    Ok(())
+  }), fetch::ErrorKind::Aborted, "abort from the body callback")
+  check(calls.load() == 1, "no piece after the cancel: " + calls.load().to_string())
+  // Eight threads cancel one handle at once while two requests wait on it.
+  let ma = fetch::abort_new()
+  let seen2 = STALLS.load()
+  let done = AtomicInt::new(0)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let q = direct("GET", base + "/stall?count=1")
+      q.read_timeout_ms = 30000
+      fetch::set_abort(q, ma)
+      let _ = fails(fetch::send(w, q), fetch::ErrorKind::Aborted, "shared handle, request 1")
+      let _ = done.fetch_add(1)
+    })
+    spawn(s, fn() -> Unit {
+      let q = direct("GET", base2 + "/stall-body?count=1")
+      q.read_timeout_ms = 30000
+      fetch::set_abort(q, ma)
+      let _ = fails(fetch::send_stream(w, q, fn(b : Bytes) -> Result[Unit, String] { Ok(()) }), fetch::ErrorKind::Aborted, "shared handle, request 2")
+      let _ = done.fetch_add(1)
+    })
+    // (two origins, so both requests are held at once)
+    let deadline = clock_monotonic_us() + 10000000L
+    while STALLS.load() < seen2 + 2 && clock_monotonic_us() < deadline {
+      sleep_ms(w, 1)
+    }
+    check(STALLS.load() >= seen2 + 2, "both shared-handle requests held at once")
+    let mut k = 0
+    while k < 8 {
+      spawn(s, fn() -> Unit {
+        fetch::abort_cancel(w, ma)
+      })
+      k = k + 1
+    }
+  })
+  check(done.load() == 2, "both requests on the shared handle ended")
+  // Every aborted connection was closed (POSIX descriptor count).
+  if fds0 >= 0 {
+    let deadline = clock_monotonic_us() + 5000000L
+    while open_fds(w) > fds0 && clock_monotonic_us() < deadline {
+      sleep_ms(w, 1)
+    }
+    check(open_fds(w) <= fds0, "no descriptor leaked by aborted requests: " + fds0.to_string() + " -> " + open_fds(w).to_string())
+  }
+}
+
+/// Uses one listener per wire fixture and waits for both ends to close
+/// before checking descriptor counts.
+fn socks_case(
+  w : World, target : String, proxy : String, endpoint : String, port : Int, auth : String, bound : String,
+  expected : Option[String],
+) -> Unit {
+  let l = tcp_listen(w, "127.0.0.1", 0)
+  check(l >= 0, "SOCKS fixture listen")
+  let p = tcp_local_port(w, l)
+  let request = direct("GET", target)
+  fetch::set_proxy(request, proxy + "127.0.0.1:" + p.to_string())
+  request.timeout_ms = 3000
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let fd = tcp_accept(w, l)
+      if fd >= 0 {
+        serve_socks_case(w, fd, endpoint, port, auth, bound)
+        tcp_close(w, fd)
+      }
+    })
+    let r = fetch::send(w, request)
+    // Wake the accept if the client failed before making a connection.
+    let wake = tcp_connect(w, "127.0.0.1", p)
+    if wake >= 0 {
+      let _ = tcp_write(w, wake, "QUIT")
+      tcp_close(w, wake)
+    }
+    match expected {
+      Some(body) => check(fetch::text(ok(r, "SOCKS " + target)) == body, "SOCKS body for " + target)
+      None => {
+        let err = fails(r, fetch::ErrorKind::Proxy, "SOCKS refused authentication")
+        check(err.contains("authentication failed"), "SOCKS authentication diagnostic")
+      }
+    }
+  })
+  tcp_close(w, l)
+}
+
+fn additional_proxy_cases(w : World, base : String, port : Int, tls_port : Int, tls_conns : Conns) -> Unit {
+  let before = open_fds(w)
+  let ipv4 = "\x01\x7f\x00\x00\x01"
+  let ipv6 = "\x04\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01"
+  let dns = "\x03\x0cproxy.tested"
+  socks_case(w, base + "/cl", "socks5://", ipv4, port, "", ipv4, Some("hello-cl"))
+  socks_case(w, "http://[::1]:" + port.to_string() + "/cl", "socks5://", ipv6, port, "", ipv6, Some("hello-cl"))
+  socks_case(w, "http://proxy.tested:" + port.to_string() + "/cl", "socks5h://u:p@", dns, port, "\x01\x01u\x01p", dns, Some("hello-cl"))
+  socks_case(w, base + "/cl", "socks5://u:x@", ipv4, port, "\x01\x01u\x01x", ipv4, None)
+  if tls_port > 0 {
+    let target = "https://localhost:" + tls_port.to_string() + "/hello"
+    socks_case(w, target, "socks5h://", "\x03\x09localhost", tls_port, "", dns, Some("hello-tls localhost:" + tls_port.to_string()))
+    let https_proxy = "https://u:p@localhost:" + tls_port.to_string()
+    let forward = direct("GET", "http://http-origin.invalid/probe")
+    fetch::set_proxy(forward, https_proxy)
+    check(
+      fetch::text(ok(fetch::send(w, forward), "HTTPS forward proxy")) == "GET http://http-origin.invalid/probe auth=Basic dTpw",
+      "HTTPS proxy receives the absolute request target and credentials over TLS",
+    )
+    let nested = direct("GET", target)
+    fetch::set_proxy(nested, https_proxy)
+    let err = fails(fetch::send(w, nested), fetch::ErrorKind::Proxy, "HTTPS origin through HTTPS proxy")
+    check(err.contains("nested TLS"), "nested TLS diagnostic")
+    // (both requests were answered, so both connections are counted already)
+    wait_closed(w, tls_conns, "tls server after proxy cases")
+  }
+  if before >= 0 {
+    // Network.framework can release its descriptors after tls_close returns.
+    let deadline = clock_monotonic_us() + 5000000L
+    while open_fds(w) > before && clock_monotonic_us() < deadline {
+      sleep_ms(w, 1)
+    }
+    let after = open_fds(w)
+    check(after <= before, "proxy descriptors " + before.to_string() + " -> " + after.to_string())
+  }
+}
+
+// ---------------------------------------------------------------- system proxy
+
+fn proxy_resolution(w : World, url : String) -> String {
+  match fetch::resolve_system_proxy(w, url) {
+    Ok(Some(u)) => u.scheme + "://" + u.host + ":" + u.port.to_string()
+    Ok(None) => "direct"
+    Err(e) => "error " + fetch::kind_name(e.kind)
+  }
+}
+
+/// `use_system_proxy`: the environment decides when it speaks for the URL;
+/// on Linux there is no system setting, so without the variables it connects
+/// directly.
+fn system_proxy_cases(w : World, base : String, proxy_port : Int, hits : AtomicInt) -> Unit {
+  let target = "http://sysproxy.example/x"
+  check(os::env_set(w, "http_proxy", "http://127.0.0.1:" + proxy_port.to_string()) is Ok(_), "set http_proxy")
+  check(proxy_resolution(w, target) == "http://127.0.0.1:" + proxy_port.to_string(), "resolve_system_proxy http_proxy")
+  check(os::env_set(w, "https_proxy", "https://secure-proxy.test") is Ok(_), "set https_proxy")
+  check(os::env_set(w, "all_proxy", "socks5h://fallback.test") is Ok(_), "set all_proxy")
+  check(proxy_resolution(w, "https://sysproxy.example/x") == "https://secure-proxy.test:443", "resolve_system_proxy https_proxy")
+  check(os::env_unset(w, "https_proxy") is Ok(_), "unset https_proxy")
+  check(proxy_resolution(w, "https://sysproxy.example/x") == "socks5h://fallback.test:1080", "resolve_system_proxy all_proxy")
+  check(os::env_set(w, "no_proxy", "sysproxy.example") is Ok(_), "set no_proxy")
+  check(proxy_resolution(w, target) == "direct", "resolve_system_proxy no_proxy")
+  check(proxy_resolution(w, "invalid") == "error invalid_url", "resolve_system_proxy invalid URL")
+  check(os::env_unset(w, "no_proxy") is Ok(_), "unset no_proxy")
+  check(os::env_unset(w, "all_proxy") is Ok(_), "unset all_proxy")
+  let before = hits.load()
+  let r = fetch::request("GET", target)
+  fetch::use_system_proxy(r)
+  let resp = ok(fetch::send(w, r), "use_system_proxy with http_proxy set")
+  check(hits.load() == before + 1 && fetch::text(resp).contains("GET " + target), "through the environment's proxy: " + fetch::text(resp))
+  check(os::env_set(w, "http_proxy", "") is Ok(_), "empty http_proxy")
+  let d = fetch::request("GET", base + "/cl")
+  fetch::use_system_proxy(d)
+  check(fetch::text(ok(fetch::send(w, d), "use_system_proxy with an empty http_proxy")) == "hello-cl", "empty variable: direct")
+  check(os::env_unset(w, "http_proxy") is Ok(_), "unset http_proxy")
+  if !os::is_windows() && !tls::tls_prefers_native_connect() {
+    // Linux / Android have no system setting: direct.
+    let n = fetch::request("GET", base + "/cl")
+    fetch::use_system_proxy(n)
+    check(fetch::text(ok(fetch::send(w, n), "use_system_proxy without settings")) == "hello-cl", "no system proxy: direct")
+  }
+}
+
+fn run_all(w : World, cert : String, key : String, dir : String) -> Unit {
+  let piece = filler(65536)
+  let l1 = listen_ipv4_free_v6(w)
+  let l2 = tcp_listen(w, "127.0.0.1", 0)
+  let lp = tcp_listen(w, "127.0.0.1", 0)
+  let ls = listen_ipv4_free_v6(w)
+  let lg = tcp_listen(w, "127.0.0.1", 0)
+  check(l1 >= 0 && l2 >= 0 && lp >= 0 && ls >= 0 && lg >= 0, "listen")
+  let pg = tcp_local_port(w, lg)
+  let p1 = tcp_local_port(w, l1)
+  let p2 = tcp_local_port(w, l2)
+  let pp = tcp_local_port(w, lp)
+  let ps = tcp_local_port(w, ls)
+  let hits = AtomicInt::new(0)
+  let origin_conns = conns_new()
+  let origin2_conns = conns_new()
+  let proxy_conns = conns_new()
+  let silent_conns = conns_new()
+  let garbage_conns = conns_new()
+  let tls_ready : Channel[Int] = Channel::new(1)
+  let tls_conns = conns_new()
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      serve_origin(w, l1, piece, origin_conns)
+    })
+    spawn(s, fn() -> Unit {
+      serve_origin(w, l2, piece, origin2_conns)
+    })
+    spawn(s, fn() -> Unit {
+      serve_proxy(w, lp, hits, proxy_conns)
+    })
+    spawn(s, fn() -> Unit {
+      serve_silent(w, ls, silent_conns)
+    })
+    spawn(s, fn() -> Unit {
+      serve_garbage(w, lg, garbage_conns)
+    })
+    spawn(s, fn() -> Unit {
+      serve_tls(w, cert, key, tls_ready, piece, tls_conns)
+    })
+    let tls_port = match tls_ready.recv() {
+      Some(p) => p
+      None => -1
+    }
+    let base = "http://127.0.0.1:" + p1.to_string()
+    let base2 = "http://127.0.0.1:" + p2.to_string()
+    bodies_and_headers(w, base)
+    redirects(w, base, base2)
+    timeouts(w, base, dir, pp, ps, pg, origin_conns, proxy_conns, silent_conns, garbage_conns)
+    proxies(w, base, pp, tls_port, hits)
+    additional_proxy_cases(w, base, p1, tls_port, tls_conns)
+    injection_and_malformed(w, base)
+    streaming(w, base, dir)
+    stream_head(w, base)
+    encodings(w, base, base2, dir)
+    binary_bodies(w, base, dir)
+    secrets_stay_hidden(w, base)
+    abort_cases(w, base, base2, tls_port, dir, cert, key)
+    system_proxy_cases(w, base, pp, hits)
+    let drop_tls_port = env_port(w, "FETCH_E2E_DROP_TLS_PORT")
+    if drop_tls_port > 0 {
+      https_resume_after_drop(w, drop_tls_port)
+    }
+    if tls_port > 0 {
+      https_cases(w, tls_port, dir, base)
+      let _ = fetch::send(w, direct("GET", "https://localhost:" + tls_port.to_string() + "/quit"))
+    }
+    quit_plain(w, p1)
+    quit_plain(w, p2)
+    quit_plain(w, pp)
+    let sfd = tcp_connect(w, "127.0.0.1", ps)
+    if sfd >= 0 {
+      let _ = tcp_write(w, sfd, "QUIT")
+      tcp_close(w, sfd)
+    }
+    let gfd = tcp_connect(w, "127.0.0.1", pg)
+    if gfd >= 0 {
+      let _ = tcp_write(w, gfd, "QUIT")
+      tcp_close(w, gfd)
+    }
+  })
+  tcp_close(w, l1)
+  tcp_close(w, l2)
+  tcp_close(w, lp)
+  tcp_close(w, ls)
+  tcp_close(w, lg)
+}
+
+/// Downloads `n` bytes from an in-process server; prints the elapsed time.
+fn run_big(w : World, dir : String, n : Int64, chunked : Bool) -> Unit {
+  let piece = filler(65536)
+  let l = tcp_listen(w, "127.0.0.1", 0)
+  check(l >= 0, "listen")
+  let port = tcp_local_port(w, l)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      serve_origin(w, l, piece, conns_new())
+    })
+    let path = dir + "/big.bin"
+    let route = if chunked { "/bigchunked" } else { "/big" }
+    let t0 = clock_monotonic_us()
+    let r = ok(fetch::download(w, direct("GET", "http://127.0.0.1:" + port.to_string() + route + "?n=" + n.to_string()), path, fn(g : Int64, t : Int64) -> Unit {}), "big download")
+    let ms = (clock_monotonic_us() - t0) / 1000L
+    check(r.received == n && fs_size(w, path) == n, "big size " + fs_size(w, path).to_string())
+    io_println(w, "big ok " + n.to_string() + " bytes in " + ms.to_string() + " ms")
+    let _ = fs_remove(w, path)
+    quit_plain(w, port)
+  })
+  tcp_close(w, l)
+}
+
+pub fn main(w : World) -> Int {
+  let args = world_args(w)
+  if args.length() >= 5 && args[1] == "all" {
+    if env_get(w, "FETCH_E2E_KEEP_GOING") == Some("1") {
+      KEEP_GOING.store(1)
+    }
+    run_all(w, args[2], args[3], args[4])
+    let failed = FAILURES.with_lock(fn(v : String) -> String { v })
+    if failed.length() > 0 {
+      io_eprintln(w, failed)
+      return 1
+    }
+    io_println(w, "std_fetch_e2e ok")
+    return 0
+  }
+  if args.length() >= 5 && args[1] == "big" {
+    run_big(w, args[2], parse_i64(args[3]), args[4] == "chunked")
+    return 0
+  }
+  io_eprintln(w, "usage: fetch_e2e all <cert.pem> <key.pem> <tmp_dir> | big <dir> <bytes> <cl|chunked>")
+  2
+}

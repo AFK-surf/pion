@@ -1,0 +1,128 @@
+///| What the commands print: sizes, the `ls` table and its JSON, and the
+///| JSON results of the other commands. Text that came from outside (file
+///| names) goes through `ansi::sanitize` before it reaches a terminal.
+import "json"
+import "slices"
+import "strs"
+import "time"
+import "ansi"
+import "table"
+import "progress"
+
+/// `1536` -> `1.50 KiB` (indicatif's `HumanBytes`).
+pub fn human_bytes(n : Int64) -> String {
+  progress::format_bytes(n)
+}
+
+// ------------------------------------------------------------------ ls
+
+/// One `ls` row (the shell fills it from `std/fs` metadata).
+pub struct LsRow {
+  pub path : String
+  pub kind : String
+  pub size : Int64
+  pub mode : Int
+  pub mtime_ms : Int64
+  /// Local UTC offset at `mtime_ms`, seconds east (text output only).
+  pub offset_secs : Int
+  pub depth : Int
+}
+
+/// `0o755` -> `0755`.
+pub fn mode_octal(mode : Int) -> String {
+  strs::pad_start((mode & 4095).to_string(radix=8), 4, '0')
+}
+
+/// A duration for messages: whole seconds as `N s`, anything else as
+/// `N ms`, so a sub-second timeout never reads `0 s`.
+pub fn human_ms(ms : Int64) -> String {
+  if ms >= 1000L && ms % 1000L == 0L { (ms / 1000L).to_string() + " s" } else { ms.to_string() + " ms" }
+}
+
+/// Milliseconds since the epoch as RFC 3339 UTC to the second.
+pub fn utc_time(ms : Int64) -> String {
+  local_time(ms, 0)
+}
+
+/// Milliseconds since the epoch as RFC 3339 at `offset_secs` east of UTC
+/// (`os::utc_offset` for local time), to the second.
+pub fn local_time(ms : Int64, offset_secs : Int) -> String {
+  let secs = if ms >= 0L { ms / 1000L } else { (ms - 999L) / 1000L }
+  match (time::Timestamp::from_second(secs), time::Offset::from_seconds(offset_secs)) {
+    (Ok(ts), Ok(off)) =>
+    if offset_secs == 0 {
+      ts.to_rfc3339()
+    } else {
+      time::FixedDateTime::{ datetime: ts.to_datetime(off), offset: off }.to_rfc3339()
+    }
+    _ => "-"
+  }
+}
+
+/// Rows as a `kubectl get`-style table (columns three spaces apart, sizes
+/// right aligned, no trailing blanks), file names sanitized, directories
+/// painted blue and the header bold when `level` allows color.
+pub fn ls_table(rows : Array[LsRow], level : ansi::ColorLevel) -> String {
+  let dir = ansi::Style::new().fg(ansi::Color::Ansi(4))
+  let mut t = table::Table::new([
+    table::Column::new("KIND"),
+    table::Column::new("MODE"),
+    table::Column::new("SIZE").align(table::Align::Right),
+    table::Column::new("MODIFIED"),
+    table::Column::new("PATH"),
+  ])
+  .border(table::Border::plain())
+  .header_style(ansi::Style::new().bold())
+  for r in rows {
+    // (plain text in, painted by the table: `Cell::style` only takes effect
+    // when `level` allows color, and the text stays measurable)
+    t = t.add_cells([
+      table::Cell::new(r.kind),
+      table::Cell::new(mode_octal(r.mode)),
+      table::Cell::new(if r.kind == "dir" { "-" } else { r.size.to_string() }),
+      table::Cell::new(local_time(r.mtime_ms, r.offset_secs)),
+      if r.kind == "dir" { table::Cell::new(r.path).style(dir) } else { table::Cell::new(r.path) },
+    ])
+  }
+  let out = t.render(level)
+  if out.ends_with("\n") { out } else { out + "\n" }
+}
+
+/// One `ls` row as `--json` prints it: the mode in octal, the time in UTC.
+#derive(Json)
+struct LsJson {
+  path : String
+  kind : String
+  size : Int64
+  mode : String
+  mtime : String
+  depth : Int
+}
+
+/// Rows as one JSON array.
+pub fn ls_json(rows : Array[LsRow]) -> String {
+  json::array_to_string(
+    slices::map(rows, fn(r : LsRow) -> LsJson {
+      LsJson::{ path: r.path, kind: r.kind, size: r.size, mode: mode_octal(r.mode), mtime: utc_time(r.mtime_ms), depth: r.depth }
+    }),
+  )
+}
+
+// ------------------------------------------------------------------ results
+
+/// A flat JSON object of string fields, in the given order.
+pub fn json_object(fields : Array[(String, String)]) -> String {
+  json::stringify(json::JsonValue::JObj(slices::map(fields, fn(kv : (String, String)) -> json::JsonField { json::field(kv.0, json::JsonValue::JStr(kv.1)) })))
+}
+
+/// A failure as `--json` reports it.
+#derive(Json)
+struct JsonError {
+  error : String
+  kind : String
+}
+
+/// A failure as `{"error": ..., "kind": ...}` for `--json`.
+pub fn json_error(kind : String, message : String) -> String {
+  json::to_string(JsonError::{ error: message, kind: kind })
+}

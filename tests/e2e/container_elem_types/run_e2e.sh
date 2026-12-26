@@ -1,0 +1,205 @@
+#!/bin/sh
+# The element type of a container that is created without one (`[]`, `[None]`,
+# `Map([])`, `Channel::new(4)`) reaches it through every way of using it at once:
+# a method, field, index, `match`, generic call, block, `if`, closure, ... (SPEC.md §3.2).
+#   1. Each shape in cases / parts / late / handles.pion.in is built for each
+#      element type, grown and read back, on one thread and across two: native dev and
+#      `--release`, Wasm32, and ASan + LSan.
+#   2. Where nothing decides the type, or two uses disagree, the program is rejected, never built.
+#   3. A container whose elements nothing reads still builds.
+set -eu
+. "$(dirname -- "$0")/../lib.sh"
+
+PIONC="${1:?usage: run_e2e.sh <pionc>}"
+case "$PIONC" in
+  /*) ;;
+  *) PIONC="$(pwd)/$PIONC" ;;
+esac
+ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
+DIR="$ROOT_DIR/tests/e2e/container_elem_types"
+TMP_DIR=$(mktemp -d)
+trap 'rm -rf "$TMP_DIR"' EXIT
+export PION_CACHE_DIR="$TMP_DIR/cas"
+mkdir -p "$PION_CACHE_DIR" "$TMP_DIR/shapes" "$TMP_DIR/handles"
+
+fail() {
+  echo "FAIL: container_elem_types $*" >&2
+  exit 1
+}
+
+# 1. `ELEM` is the element type, `_EL` the suffix of the functions made for it.
+cp "$DIR/main.pion" "$DIR/tally.pion" "$DIR/elems.pion" "$DIR/generic.pion" "$DIR/values.pion" "$TMP_DIR/shapes/"
+cp "$DIR/tally.pion" "$DIR/elems.pion" "$DIR/generic.pion" "$TMP_DIR/handles/"
+cp "$DIR/main_handles.pion" "$TMP_DIR/handles/main.pion"
+while read -r tag ty; do
+  for f in kit cases parts late; do
+    sed "s/_EL/_$tag/g; s/ELEM/$ty/g" "$DIR/$f.pion.in" > "$TMP_DIR/shapes/${f}_$tag.pion"
+  done
+  for f in kit handles; do
+    sed "s/_EL/_$tag/g; s/ELEM/$ty/g" "$DIR/$f.pion.in" > "$TMP_DIR/handles/${f}_$tag.pion"
+  done
+done <<'EOF'
+str String
+rgb Rgb
+tag Tag
+byte Byte
+dbl Double
+int Int
+nest ImmArray[Int]
+EOF
+
+check() {
+  case "$(tail -n 1 "$2")" in
+    *" checked, 0 wrong") echo "container_elem_types $1: $(tail -n 1 "$2")" ;;
+    *) tail -n 20 "$2" >&2; fail "$1" ;;
+  esac
+}
+
+CC_BIN="${CC:-cc}"
+ASAN_LIB="${PION_RT_ASAN_LIB:-${PION_ASAN_RT_LIB:-$TMP_DIR/libpionrt_asan.a}}"
+ASAN=1
+if [ ! -s "$ASAN_LIB" ] && ! CC="$CC_BIN" sh "$ROOT_DIR/scripts/san-rt.sh" address "$ASAN_LIB"; then
+  [ "${PION_REQUIRE_SANITIZERS:-0}" != 1 ] || fail "PION_REQUIRE_SANITIZERS=1 but cc -fsanitize=address is unavailable"
+  echo "NOTE: cc -fsanitize=address unavailable; skipping container_elem_types ASan"
+  ASAN=0
+fi
+LEAKS=1
+[ "$(uname -s)" != Darwin ] || LEAKS=0  # no LeakSanitizer there
+for P in shapes handles; do
+  for MODE in "" --release; do
+    "$PIONC" build $MODE -o "$TMP_DIR/app" "$TMP_DIR/$P"
+    "$TMP_DIR/app" > "$TMP_DIR/out" 2>&1 || :
+    check "$P native ${MODE:-dev}" "$TMP_DIR/out"
+  done
+  if command -v node >/dev/null 2>&1; then
+    "$PIONC" build --release --target wasm32 -o "$TMP_DIR/app.wasm" "$TMP_DIR/$P"
+    node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$TMP_DIR/app.wasm" > "$TMP_DIR/out" 2>&1 || :
+    check "$P wasm32" "$TMP_DIR/out"
+  fi
+  if [ "$ASAN" = 1 ]; then
+    "$PIONC" build --emit-obj "$TMP_DIR/app.o" "$TMP_DIR/$P"
+    "$CC_BIN" -fsanitize=address "$TMP_DIR/app.o" "$ASAN_LIB" -lm -lpthread -o "$TMP_DIR/app_asan"
+    ASAN_OPTIONS=detect_leaks=$LEAKS "$TMP_DIR/app_asan" > "$TMP_DIR/out" 2>&1 || :
+    check "$P ASan" "$TMP_DIR/out"
+  fi
+done
+
+# 2. One rejected use per function; its name starts with the code it must get, once.
+wf > "$TMP_DIR/reject.pion" <<'EOF'
+struct Bx[X] { mut v : X }
+fn ints(a : Array[Int]) -> Int { a.length() }
+fn strs(a : Array[String]) -> Int { a.length() }
+fn oi(o : Option[Int]) -> Int { 0 }
+fn os(o : Option[String]) -> Int { 0 }
+fn put(c : Channel[String]) -> Unit { c.close() }
+fn missing_let() -> Array[Int] { let x = []
+  (Bx::{ v: x }).v }
+fn missing_method() -> ImmArray[Int] { let x = []
+  let y = x.to_imm()
+  y }
+fn missing_none() -> Int { let x = [None]
+  x.length() }
+fn missing_map() -> Map[String, Option[Int]] { let m = Map([("k", None)])
+  m.copy() }
+fn missing_payload() -> Bool { let o = Some([])
+  o.is_some() }
+fn missing_alias() -> Int { let x = []
+  let y = x
+  y.push("a")
+  strs(x) }
+fn missing_operand() -> Int { let x = [].copy()
+  let y = x[0] + x[1]
+  1 }
+fn missing_field() -> Int { for x in [[]] { let y = x[0].s }
+  1 }
+fn mismatch_twice() -> Int { let x = []
+  ints(x) + strs(x) }
+fn mismatch_for() -> Int { for x in [[]] { x.push(1)
+    let n = strs(x) }
+  1 }
+fn mismatch_match() -> Int { match Some([]) { Some(x) => { let f = fn() { x.push(1) }
+    f()
+    strs(x) }
+  None => 0 } }
+fn mismatch_store() -> Unit { let x = [None].copy()
+  x[0] = "s" }
+fn mismatch_part() -> Unit { let x = [(1, None)]
+  x[0] = ("s", Some(1)) }
+fn mismatch_key() -> Unit { let m = Map([(1, None)]).copy()
+  m["a"] = Some(2) }
+fn missing_send() -> Bool { let c = Channel::new(1)
+  c.send("s") }
+fn missing_recv() -> Int { let p = (1, Channel::new(1))
+  p.1.recv().unwrap_or("s").length() }
+fn missing_drain() -> Int { let c = Channel::new(1)
+  let x = []
+  let _ = c.try_drain(x, 1)
+  strs(x) }
+fn mismatch_chan() -> Unit { let c = Channel::new(1)
+  let _ = c.recv()
+  put(c) }
+fn missing_ret() -> Int { let f = fn(c : Bool) { let x = []
+    if c { return x }
+    ["a"] }
+  f(true).length() }
+fn missing_mutex() -> Unit { let m = Mutex::new([])
+  let f = fn() { m }
+  f().set(["a"]) }
+fn mismatch_mutex() -> Unit { let m = Mutex::new(None)
+  m.set(Some(1))
+  m.set(Some("s")) }
+fn mismatch_callbacks() -> Int { let m = Mutex::new(None)
+  m.with_lock(oi) + m.with_lock(os) }
+fn mismatch_update() -> Unit { Mutex::new(None).update(fn(o : Option[Int]) { Some("s") }) }
+fn mapkey_set() -> Unit { let m = Map([]).copy()
+  m.set([1], 1) }
+fn mapkey_contains() -> Bool { Map([]).contains([1]) }
+fn main(world : World) -> Int { 0 }
+EOF
+"$PIONC" check --json "$TMP_DIR/reject.pion" > "$TMP_DIR/reject.json" && fail "accepted reject.pion"
+python3 - "$TMP_DIR/reject.pion" "$TMP_DIR/reject.json" <<'PY'
+import json, re, sys
+lines = open(sys.argv[1]).read().split("\n")
+fns, cur = [], ""
+for l in lines:
+    m = re.match(r"fn (\w+)", l)
+    cur = m.group(1) if m else cur
+    fns.append(cur)
+diags = json.load(open(sys.argv[2]))["diagnostics"]
+got = sorted((fns[d["line"] - 1], d["code"]) for d in diags)
+codes = {"missing": "E_MISSING_TYPE", "mismatch": "E_TYPE_MISMATCH", "mapkey": "E_MAP_KEY_TYPE"}
+want = sorted((f, codes[f.split("_")[0]]) for f in set(fns) if f.split("_")[0] in codes)
+assert got == want, "want %s, got %s" % (want, got)
+print("container_elem_types: %d undecided or conflicting uses rejected" % len(want))
+PY
+
+# 3. Nothing reads the elements.
+wf > "$TMP_DIR/unread.pion" <<'EOF'
+fn count(t : Bool) -> Int {
+  let mut n = [].length() + [None].length() + Map([]).length() + [[]].copy().length()
+  n = n + (if t { [] } else { [None] }).to_imm().length() + Map([]).keys().length()
+  for x in [] {
+    let _ = x
+    n = n + 100
+  }
+  if [].is_empty() && [].pop().is_none() && [] == [] && [None] != [] && ![].contains("a") {
+    n = n + 10
+  }
+  let _ = []
+  let _ = Map([])
+  let _ = Channel::new(1)
+  let _ = Mutex::new([])
+  [].clear()
+  n
+}
+
+fn main(world : World) -> Int {
+  io_println(world, count(true).to_string() + " " + count(false).to_string())
+  0
+}
+EOF
+for MODE in "" --release; do
+  [ "$("$PIONC" run $MODE "$TMP_DIR/unread.pion")" = "12 13" ] || fail "unread containers ${MODE:-dev}"
+done
+
+echo "[PASS] container_elem_types"

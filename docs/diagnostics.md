@@ -1,0 +1,1934 @@
+# Pion Diagnostics Reference
+
+Every diagnostic emitted by `pionc check --json` carries a stable `code`, a concise `fixit`, and (when a source patch is known) an `edits` array where each edit carries `"applicability": "machine"` (deterministic, safe to apply blindly) or `"applicability": "maybe"` (contains placeholders, needs follow-up edits, or settles what only the author can). `pionc check --fix` applies the first kind alone.
+
+The before/after pairs below are **executable tests**.
+`compiler/src/core/diagnostics_doc_test.pion` verifies that every `pion before` block triggers its section's code and every `pion after` block checks with 0 diagnostics.
+
+---
+
+## Core Diagnostics
+
+### E_TYPE_MISMATCH
+
+A value's type does not match the expected type; fix the expression or update the declared type.
+
+Common causes include a function body returning a different type than its declared return type, assigning to an immutable `let`, or passing the wrong argument type.
+
+`E_TYPE_MISMATCH` is also emitted for non-regular polymorphic recursion whose type arguments grow unboundedly inside a recursive generic call cycle (for example, passing `Array[T]` or `Option[T]` for `T` along a cycle). There is no automatic edit for this case; break the growth cycle by keeping type parameters unchanged or permuted across recursive calls, erasing/boxing the recursive representation with a non-growing type, or converting the recursion to an explicit loop.
+
+`E_TYPE_MISMATCH` is also emitted when the function passed to `scope`, `spawn`, `Mutex::with_lock` or `FixedArray::makei` does not have the parameters or the result the built-in calls it with. There is no automatic edit, because a removed parameter may be used in the body. Write instead:
+
+- `spawn(s, fn(w2 : World) -> Unit { ... })`: remove the parameter and use the `World` from outside (`fn() -> Unit { io_println(w, ...) }`); a task receives nothing from `spawn`.
+- `spawn(s, f)` where `f` takes arguments or returns a value: wrap the call, `fn() -> Unit { let _ = f(x) }`, and send a result back through a `Channel` or `Mutex`.
+- `scope(w, fn() { ... })`: take the scope, `fn(s : Scope) -> Unit { ... }` (`_s` when unused).
+- `m.with_lock(fn() { ... })`: take the guarded value, `fn(v : T) { ... }` (`_v` when unused).
+- `FixedArray::makei(n, fn() { ... })`: take the index, `fn(i : Int) -> T { ... }` (`_i` when unused).
+
+`E_TYPE_MISMATCH` is also emitted when `Array::contains`, `Array::index_of`, `FixedArray::contains`, `FixedArray::index_of`, `ImmArray::contains`, or `ImmArray::index_of` is called on a non-`Eq` element type (such as a struct or payload enum without `#derive(Eq)` / `impl Eq`, a function type, or a `Map`). There is no automatic edit because value equality semantics are user-defined; add `#derive(Eq)` or `impl Eq` on your type, or write an explicit loop comparing the desired fields or matching variants.
+
+```pion before
+pub fn add(a : Int, b : Int) -> String {
+  a + b
+}
+```
+
+```pion after
+pub fn add(a : Int, b : Int) -> Int {
+  a + b
+}
+```
+
+### E_ARITY_MISMATCH
+
+The number of arguments or type arguments does not match the declaration.
+
+Built-in constructors follow `SPEC.md`: some take no argument (`Array::new()`, `Map::new()`, `StringBuilder::new()`), some take one optional argument (`Bytes::new([len])`, `Channel::new([cap])`), and some require one (`Mutex::new(v)`, `AtomicInt::new(v)`, `Array::with_capacity(cap)`).
+A built-in generic type takes its declared number of type arguments, such as one for `Array[T]` and two for `Map[K, V]`.
+
+For a built-in method, count only the arguments inside the parentheses. Supply missing values in the declared order. If an argument is extra, decide which expression belongs in the call and preserve any required side effects in a separate statement. The compiler cannot infer that intent and supplies no automatic edit.
+
+- Use `xs.length()`, `xs.pop()`, `xs.clear()` or `xs.sort()` with no argument. To remove a particular element by index use `xs.remove(i)`.
+- Use `xs.push(value)` for one element, `xs.extend(other)` for an array, `xs.swap(i, j)` for two indices and `fixed.fill(value)` for a fixed array.
+- Use `m.set(key, value)` to store a value, and `m.get(key)`, `m.contains(key)` or `m.remove(key)` for a single key.
+- Supply both bounds to `s.slice(start, end)`, `s.view(start, end)` and `v.subview(start, end)`. To view the whole string or byte buffer use `.as_view()`. Use `s.trim()` or `s.trim(chars=chars)` for trimming.
+- Pass one value to a builder's `write_string`, `write_char`, `write_byte`, `write_bytes` or `write_builder`. Use `sb.write_substring(s, start, end)` for a range.
+- Use `n.to_string()` for decimal or `n.to_string(radix=16)` for hexadecimal. Use `m.unlock()` to release a mutex or `m.unlock(value)` to store and release. For an atomic integer use `a.load()`, `a.store(value)` or `a.fetch_add(delta)`.
+
+```pion before
+pub fn first(s : String) -> Int {
+  s.index_of()
+}
+```
+
+```pion after
+pub fn first(s : String) -> Int {
+  s.index_of(",")
+}
+```
+
+### E_NON_EXHAUSTIVE
+
+A `match` expression does not cover every variant of an `enum` or `Option`/`Result`. Add the missing arms or a wildcard `_ => ...` arm.
+
+```pion before
+enum Color {
+  Red
+  Green
+}
+
+pub fn code(c : Color) -> Int {
+  match c {
+    Red => 1
+  }
+}
+```
+
+```pion after
+enum Color {
+  Red
+  Green
+}
+
+pub fn code(c : Color) -> Int {
+  match c {
+    Red => 1
+    Green => 2
+  }
+}
+```
+
+### E_PRIVATE_SYMBOL
+
+A declaration in another package is private and cannot be referenced across package boundaries. Mark the target declaration `pub`.
+
+```pion before
+// @pkg dep
+fn secret() -> Int {
+  42
+}
+
+// @pkg app
+import "dep"
+
+pub fn main() -> Int {
+  dep::secret()
+}
+```
+
+```pion after
+// @pkg dep
+pub fn secret() -> Int {
+  42
+}
+
+// @pkg app
+import "dep"
+
+pub fn main() -> Int {
+  dep::secret()
+}
+```
+
+### E_TRAIT_NOT_IMPLEMENTED
+
+A type is used where a trait bound (`[T: Trait]`) or `dyn Trait` is required, but it does not implement that trait. Add an `impl Trait for Type { ... }` block.
+
+```pion before
+trait Show {
+  fn show(self : Self) -> String
+}
+
+struct Item {
+  id : Int
+}
+
+fn render[T: Show](x : T) -> String {
+  x.show()
+}
+
+pub fn main() -> String {
+  render(Item::{ id: 1 })
+}
+```
+
+```pion after
+trait Show {
+  fn show(self : Self) -> String
+}
+
+struct Item {
+  id : Int
+}
+
+impl Show for Item {
+  fn show(self : Item) -> String {
+    self.id.to_string()
+  }
+}
+
+fn render[T: Show](x : T) -> String {
+  x.show()
+}
+
+pub fn main() -> String {
+  render(Item::{ id: 1 })
+}
+```
+
+### E_INT_LITERAL_RANGE
+
+An integer literal does not fit its type's range or bit width; use a wider type or an in-range value.
+
+A decimal literal must lie within the type's range (`Int` is `-2147483648..2147483647`; a unary `-` on the literal makes it negative, and an unsigned literal cannot be negative unless it is zero), a hex one under a `-` too (`-0x80000000` is the `Int` minimum, `-0x1U` is refused), and a hex one without a `-` is a bit pattern whose digits must fit the type's width (32 bits for `Int`). Use a wider type (`9999999999L` is an `Int64`) or a value in range; a decimal `Int` written up to `4294967295` stands for its 32-bit pattern, which the machine edit writes as hex.
+
+```pion before
+pub fn hash_seed() -> Int {
+  2166136261
+}
+```
+
+```pion after
+pub fn hash_seed() -> Int {
+  0x811C9DC5
+}
+```
+
+### E_TRAIT_METHOD_SIGNATURE
+
+A trait method or its `impl` breaks signature rules (parameter types, `mut`, labels, names, defaults, or receiver).
+
+The receiver is a plain first parameter `self` of type `Self` (in an impl, the target type), and the trait decides which methods have one: an impl names its first parameter `self` exactly when the trait does. An optional value is a later `p? : T` parameter, not `self : Option[Self]`. The fix is by hand (`check --fix` applies no edit for it): rename the impl's first parameter and its uses in the body.
+
+```pion before
+trait Take {
+  fn take(self : Self, n : Int) -> Int
+}
+
+struct S {
+  v : Int
+}
+
+impl Take for S {
+  fn take(value : S, n : Int) -> Int {
+    value.v + n
+  }
+}
+```
+
+```pion after
+trait Take {
+  fn take(self : Self, n : Int) -> Int
+}
+
+struct S {
+  v : Int
+}
+
+impl Take for S {
+  fn take(self : S, n : Int) -> Int {
+    self.v + n
+  }
+}
+```
+
+### E_AMBIGUOUS_TRAIT_METHOD
+
+A static trait method call `T::m(...)` or `Type::m(...)` matches `m` in more than one trait bound or `impl`.
+
+For a type parameter `T`, `T::m(...)` matches a static method `m` declared by more than one trait bound of `T` (or, for `Type::m(...)`, by more than one `impl Trait for Type`), so the callee is ambiguous. Rename one of the methods, or call it from a helper generic over a single bound.
+
+```pion before
+trait Zero {
+  fn make() -> Self
+}
+
+trait One {
+  fn make() -> Self
+}
+
+fn pick[T: Zero + One]() -> T {
+  T::make()
+}
+```
+
+```pion after
+trait Zero {
+  fn zero() -> Self
+}
+
+trait One {
+  fn one() -> Self
+}
+
+fn pick[T: Zero + One]() -> T {
+  T::zero()
+}
+```
+
+### E_NOT_SEND
+
+A thread boundary such as `spawn` or `#any_thread` cannot share mutable `!Send` state, and a mutex must keep `!Send` values inside the lock.
+
+`spawn`: the closure captures a mutable or `!Send` local, or reaches a mutable `!Send` top-level `let` through the fns it calls (plain wrappers and local bodied `extern "C" fn`s included). Share through `Mutex::new(...)` / `AtomicInt::new(...)`; `move` transfers an owned value but does not make shared state safe. A private `let` of another package is only `E_PRIVATE_SYMBOL`, whatever it holds.
+
+Mutex: a bare `m.lock()` on a `Mutex[T]` whose `T` is `!Send` (a mutable reference would escape past `unlock()`), or a callback of `with_lock` / `update` / `replace_with` that lets a `!Send` part of the guarded payload out, or puts a `!Send` value in that something outside still holds. Access the payload through `m.with_lock(fn(v) { ... })` / `m.update(fn(v) { ... })`.
+
+- For a computed `spawn` target, pass a named function or a closure whose captures the compiler can check.
+- For `Mutex::new`, `set` or `unlock(v)`, construct the payload at the call site or use `move` on a uniquely owned local.
+  Create an independent payload when the original thread still needs a mutable copy.
+- When the message ends in "`x` may be reachable elsewhere: ...", the rest names the call after which `x` is no longer known to have one owner, and why (`SPEC.md` §1, unique ownership after a call):
+  - *it returns a `Stmt`, which can hold a pointer made from it*: C may have made a second pointer into the same object. Keep both on one thread, or put both behind one lock: `Mutex::new((move db, move stmt))`. If the function does not need to hand out a pointer, return the data instead.
+  - *a pointer made from it can be stored through parameter `out : Array[Stmt]`*: the same through an argument. Pass a container that cannot hold a `Ptr`, or make the call after the value reached its lock.
+  - *can store a pointer made from it: `f` can write to the top-level `POOL`*: keep handles out of top-level `let`s, or make the shared one a `Mutex`.
+  - *stores it in ...*, *returns it, or a part of it*, *puts a value into it that may be shared*: the function keeps, hands back or fills `x`. Give it a copy, or let it make a new value.
+  - *passes its address to parameter `dst` of the C function `c_read`*: a C declaration does not say that C lets go of the address. Make the value that crosses the thread after the call, from `Send` data or a copy (`buf.slice(0, buf.length())`).
+  - *which is in another package ...*: bodies of other packages are not inspected for unique ownership (only signature rules, `// @pion-fresh`, and the package-level `// @pion-fact * g` header for packages with no top-level `Ptr` state apply). Move the handle or value into a `Mutex` before calling it, pass a copy, or wrap the operation in the same package.
+  - *it is the result of `f` ...*: return a value built in `f`, not a field of an argument; copy the field if both are needed.
+  - *has it as a parameter that holds function values*: pass the fields the function needs instead of the whole value, or make the call after the value reached its lock.
+  - *passes it to the function value ...*, *a value whose type is not clear*: call a named function, or annotate the type of the local.
+  - A bare `Ptr` that is wrapped after it was used is moved into its handle: `Db::{ p: move p }`, or `wrap(move p)`.
+- For stores out of a lock callback, directly, through a local that is stored outside, or through a function that receives both, store a `Send` field, scalar or immutable snapshot with `Send` elements.
+- For a function that a closure in the callback is given and keeps (`let h = fn(k : () -> Unit) { q.push(k) }`): the type of `k` does not say whether it captured part of the guarded value, so it may not leave the lock.
+  Call `k` in the closure, store the function where it is made (`q.push(fn() { show(n) })` with a `Send` `n`), or write `h` before the lock is taken.
+- For a closure from the callback of an outer lock that is given part of an inner lock's value (`outer.with_lock(fn(v) { let h = fn(b) { ... }; inner.with_lock(fn(w) { app(w, h) }) })`), write it in the inner callback.
+- For a store into a parameter of a closure (`o.with(fn(b) { b.m = v })`), the report points at the stored value, and names the lock and the call that may pass an object from outside it.
+  Store `Send` data there (`b.count = v.length()`, `b.names = v.to_imm()`, or entry by entry when the elements are `Send`), or take the value out of the lock first (`let old = m.replace(Map::new()); o.with(fn(b) { b.m = old })`).
+  If the closure is meant for parts of the guarded value, pass the call only parts of it and new objects: move an unrelated outside argument, such as a counter array, into the closure as a capture, and give a call without any argument the guarded object it works on.
+  If the function also iterates over a mutable top-level `let`, use one that does not.
+  If another closure given to the same call returns a top-level object, let it return part of the guarded value or a new object.
+  For a value that holds the closure and the object it runs on (`let r = Run::{ b: v.b, f: fn(b) { b.m = v.a.m } }; r.go()`), give the object to the call (`v.b.with(fn(b) { b.m = v.a.m })`).
+- For a store into what a function returns (`let b = cached(); b.m = v`), where that function reaches a mutable top-level `let` or `#thread_local` that can hold such an object, make a new object in the callback (`let b = Bag::{ m: v }`), or store only `Send` data in the result.
+- For a store into what a function value returns (`let make = new_bag; make().m = v`), call the function by its name, or use a closure written in the callback (`let make = fn() { new_bag() }`).
+- For "this call may store this non-Send value in one guarded by a `Mutex`", the reported argument comes from outside the lock, and the call could leave it in the part of the guarded value that it is also given.
+  When the argument is a function value or holds one (`apply(v.a, make_sink(o))`, `v.a.with(hook)`), pass a closure written in the callback that does the work with `Send` data (`v.a.with(fn(b) { b.count = n })`), or call the named function in one (`v.a.with(fn(b) { show(b) })`).
+  To keep a function in the guarded value, assign it in the callback itself (`v.hook = fn(b) { ... }`), not through a helper that also gets `v`.
+- For a guarded value passed along with a function value, a `dyn Trait` value or a struct that holds one, keep that value outside the call: call the function on what the callback returns, or take the payload out with `replace` first.
+- For a comparison (`v.a == o`, `v.xs.contains(o)`) of a type that has an `Eq::equal` of your own somewhere inside: that function gets both sides and could keep one in the other, so compare `Send` parts (`v.a.id == o.id`), derive `Eq` instead of writing it, or compare with a new object made in the callback.
+- For a report that ends in "when this code runs again", the place (`c`, `t.f`, `xs[i]`) refers to another object by the next round of the loop or the next call of the closure (`for .. { c.m = v; c = o }`).
+  Give the place only new objects or parts of the guarded value (`for .. { let c = Bag::new(); c.m = v }`), or use one variable for the object made in the callback and another for the outside one.
+  A repeating body (loop or closure) is checked without relying on statement order inside the body, so reusing the same variable for both a guarded value and an outside object in one loop or closure (`for .. { let mut c = Bag::new(); c.m = v; c = o }`, or `let k = fn() { c.m = v; c = o }; k()`) is reported: use a separate variable for each, or write a single-use body in place.
+- For a function kept in the guarded value (`m.with_lock(fn(v) { (v.hook)(o) })`), pass it part of the same guarded value, `Send` data or a new object, or keep the function outside the payload and call it off the lock.
+- To work on the whole payload off the lock, take it out: `let old = m.replace([])`, or `m.replace_with(fn(v) { ([], v) })` when the decision needs the payload.
+- For stores into the guarded value, build the new element inside the callback, or `move` a uniquely owned local made before it (`m.with_lock(fn(v) { v.set(k, move xs) })`: the callback runs once). A plain function parameter is never known to be uniquely owned, since the caller may keep it: declare it `move xs : T`, which every caller then has to satisfy, or store `xs.copy()` when its elements are `Send` and immutable, or a new value built from its `Send` parts. An element of another mutex's payload must be taken out of that mutex first, or copied by building a new value from its `Send` parts.
+- For a value that stays shared outside, such as a file handle with `mut` fields kept both by its owner and inside the guarded value, keep one owner: guard the handle itself and let everyone go through the mutex, or open a second one for the guarded side.
+- For a generic function that stores its type parameter (`fn emit[T](self : Queue[T], v : T) { self.q.with_lock(fn(q) { q.push(v) }) }`), declare `move v : T` and store `move v`, or do the store in a function where `T` is a concrete `Send` type: a type parameter by itself proves neither `Send` nor sole ownership, as for `Channel::send`. Taking values out can stay generic (`self.q.replace([])`).
+- For `helper(v, other)` where `other` could end up inside `v` (or `v` inside `other`) by type, pass only the `Send` data the helper needs, or let it return a `Send` result and store that yourself.
+  The same goes for one argument that holds both (`helper((v, other))`, `helper(Pair::{ a: v, b: other })`), also when the helper only reads it.
+- For a store into an object that an earlier call was given (`keep(t); t.m = v`, `link(t, other); t.m = v`), where that call may have kept the object or put it in one from outside, make the object after the call, store before the call only `Send` data in it, or let the call have an object of its own.
+- For a function parameter `f` called with the guarded value (`m.with_lock(fn(v) { f(v) })`), or passed as the callback itself (`m.with_lock(f)`), call a named function in a closure literal (`m.with_lock(fn(v) { helper(v) })`), or use a trait-bounded type parameter instead of a function value or `dyn Trait`. `m.with_lock(f)` stays legal when the payload is `Send`.
+- For a trait method or `==` that keeps its argument in a mutable top-level `let`, reported where a generic function that locks is used with that type, keep a `Send` snapshot there instead.
+- For a function that keeps its argument in a mutable top-level `let`, keep a `Send` snapshot there instead.
+- For a generic channel sender or mutex writer, perform the transfer where the payload type is known to be `Send` or use a payload that is independently proven to be uniquely owned. If the type argument contains a `Strong` or `Weak`, keep it on its original thread and pass plain data such as an ID to the generic call.
+- For a value derived from a mutable `#thread_local` binding, compute `Send` data before the transfer or read the binding on the receiving thread.
+
+`pionc check --fix` can migrate a nonempty same-block pair on a stable path, with the `let v = m.lock()` and `m.unlock(...)` statements each on its own line.
+It keeps the body and trailing comments, uses `update` for `unlock(value)`, and can return one simple `Send` binding through `with_lock` for `unlock()`.
+Use `--include-tests` for test files. Nested pairs are eligible inside out.
+
+When no edit is offered, keep early exits in the caller by returning a decision or a `Result` from the callback.
+Copy an in-out parameter to a local before capturing it, and write back a returned value after the call.
+For several outputs, return a tuple of `Send` values. For mutable data, finish using it under the lock or return an immutable snapshot such as `v.to_imm()`.
+Annotate bindings that rely on later uses for inference (e.g. `let x : Option[Int] = None`), and separate interleaved locks by hand after checking their acquisition order.
+Resolve syntax errors and other machine edits in the file first.
+Keep each mutable payload under its own lock. Avoid returning another lock's payload from `update` or passing it to `unlock`.
+Other errors and `"maybe"` suggestions can coexist with a fix if the entire package retains the same unrelated diagnostics, including their counts.
+When only edited files fail the preview, the checker restores them and rechecks the remaining edits once.
+Changes to diagnostics in unedited files or without a file, or a failed recheck, cancel the batch.
+
+`#any_thread` `extern "C" fn`: its parameters and return value must be `Send`, and it must not reach a mutable `!Send` top-level `let`, directly or through any fn or export it calls (unmarked ones included). Keep such state in `Mutex` / `AtomicInt` / `#thread_local`; `move` does not apply. An unmarked bodied `extern "C" fn` has no static entry check of its own (its host must follow the runtime threading contract), but its body is still traced whenever a `spawn` or an `#any_thread` fn reaches it. The one runtime hazard is a second thread entering Pion concurrently while the runtime is still in single-threaded mode, regardless of global types (even if every global uses `Mutex`). Use one of three patterns: `pion_scope_spawn` (`scope`/`spawn`); mark the exported function that spawns the thread with `#any_thread` (marking only the worker entry is not enough and still aborts); or call `pion_enter_mt()` on the thread currently running Pion before spawning the thread. Switching is one-way: the process remains in multi-threaded mode permanently, and any other thread that subsequently touches an unlocked mutable `!Send` global aborts.
+
+`move` parameter: `fn commit(m : Mutex[Bytes], move v : Bytes)` takes a `Send` value, a freshly constructed one, or `move x` of a uniquely owned local, like `Mutex::new`. Build the value in the call, or stop using other names for it before `move x`. A value holding a `Strong` / `Weak` is refused even when fresh. For a `move f : () -> R` parameter, capture only `Send` values.
+
+`Strong[T]` / `Weak[T]` belong to one thread: rejected in `spawn`, `Channel`, `Mutex`, and top-level `let` (`move` or not), and in packages using them so are closures, `dyn Trait`, and generic values unless a literal closure captures none.
+
+```pion before
+pub fn run(world : World) -> Unit {
+  let mut count = 0
+  scope(world, fn(s) {
+    spawn(s, fn() {
+      let _ = count
+    })
+  })
+}
+```
+
+```pion after
+pub fn run(world : World) -> Unit {
+  let count = Mutex::new(0)
+  scope(world, fn(s) {
+    spawn(s, fn() {
+      let _ = count.with_lock(fn(v) { v })
+    })
+  })
+}
+```
+
+### E_SCOPE_ESCAPE
+
+A `Scope` is only valid until its `scope(world, fn(s) { ... })` callback returns, so it can be passed down but not stored, returned, or captured by a closure that may run later.
+
+Parameters, immutable locals, `Option[Scope]`, tuples and callbacks such as `(Scope, Int) -> Unit` are fine. What to write instead:
+
+- A field, `enum` payload, top-level `let`, container (`Array[Scope]`, `Mutex[Scope]`, `Result[Scope, E]`) or generic argument (`Box[Scope]`, `id(s)`): pass the `Scope` as a parameter to the functions that spawn. To let a long-lived object start work, give it a `Channel` that a loop inside the `scope` callback reads and spawns from.
+- A function or closure returning a `Scope`: take the work as a callback `(Scope) -> Unit`, or spawn before returning.
+- `let mut s2 = s`: use `let`, and choose between scopes with an `if` / `match` expression. A `mut` or `move` parameter: drop the modifier.
+- A spawned closure capturing a `Scope` other than the one it is spawned on: spawn it on that `Scope`, or open a new `scope(world, fn(s2) { ... })` inside it. Capturing its own (`spawn(s, fn() { while true { ...; spawn(s, ...) } })`, an accept loop) is fine.
+- Another closure capturing a `Scope` (`let start = fn() { spawn(s, ...) }`, a callback argument): make it a named function or a closure that takes `s : Scope` and pass `s` at the call, or use a `for` loop. The callback literal of a nested `scope(...)` may use the outer `Scope`.
+
+```pion before
+pub fn run(world : World) -> Unit {
+  scope(world, fn(s) {
+    let start = fn(n : Int) { spawn(s, fn() { let _ = n }) }
+    start(1)
+    start(2)
+  })
+}
+```
+
+```pion after
+pub fn run(world : World) -> Unit {
+  scope(world, fn(s) {
+    let start = fn(s : Scope, n : Int) { spawn(s, fn() { let _ = n }) }
+    start(s, 1)
+    start(s, 2)
+  })
+}
+```
+
+### E_UNHANDLED_RESULT
+
+A `Result[T, E]` value is silently discarded as a statement. Handle it with `match` or `?`, or explicitly discard it with `let _ = ...`. `--fix` leaves it alone: inserting `let _ = ` would hide an error that nobody has looked at.
+
+```pion before
+fn parse(s : String) -> Result[Int, String] {
+  Ok(s.length())
+}
+
+pub fn main() -> Int {
+  parse("ok")
+  0
+}
+```
+
+```pion after
+fn parse(s : String) -> Result[Int, String] {
+  Ok(s.length())
+}
+
+pub fn main() -> Int {
+  let _ = parse("ok")
+  0
+}
+```
+
+### E_CAPABILITY_MISSING
+
+Calling an IO builtin or `World`-gated function without a `World` capability in scope. Add `world : World` to the enclosing function's parameters and pass it explicitly.
+
+```pion before
+pub fn greet() -> Unit {
+  io_println("hello")
+}
+```
+
+```pion after
+pub fn greet(world : World) -> Unit {
+  io_println(world, "hello")
+}
+```
+
+### E_PREBUILT_SELECT
+
+No such `[prebuilt.*]` here.
+
+The library has none of that name, or none for this target (the message lists what it has as `<name>.<target>`; `default` is chosen when the program says nothing); `[link.dep.<pkg>]` names a package the program does not use; packages tested in one run choose differently; the archive has a dynamic library for iOS; two binaries bring different files of one name; another program in the output directory uses another version of a file; or a library has the name of the output, which needs another one.
+
+Pick a name the library lists, or turn it off for the one target, with the lines the message ends in, and link the system's library there. Only the `pion.toml` of the program decides. Two targets or programs whose files differ need a directory each (`-o`, `--out-dir`).
+
+```toml before
+[link.dep.sqlite]
+prebuilt = "ful"
+```
+
+```toml after
+[link.dep.sqlite]
+prebuilt = "full"
+
+[link.dep.sqlite.rv64]
+prebuilt = "none"
+```
+
+### E_PREBUILT_FETCH
+
+Prebuilt not downloaded or verified.
+
+The message says which step: `curl` or `tar` missing, the network or the address, `--offline` without a cached copy, a SHA-256 that differs (the real one is printed), an archive over the size limit (`PION_PREBUILT_MAX_MB`, 512 by default) or with a path or link that leaves it, an `objects` entry the archive does not have (its files are listed), a dynamic library without a plain SONAME or an `@rpath/` install name, which would run on this machine only, or a file beside the output that `pionc` did not put there (or that was changed since, when the library is now another): move or remove it.
+
+A download that breaks off goes on by itself, and once it is given up, with the next build. Where the address cannot be reached at all, or only slowly, load from a mirror: `PION_PREBUILT_MIRROR` stands in place of the `https://` of every address, and the SHA-256 is compared all the same.
+
+```sh
+export PION_PREBUILT_MIRROR=https://files.example/                # asks https://files.example/github.com/...
+export PION_PREBUILT_MIRROR=https://proxy.example/https://        # asks https://proxy.example/https://github.com/...
+export PION_PREBUILT_MIRROR=file:///srv/mirror/                   # reads /srv/mirror/github.com/...
+```
+
+After any other failure nothing is kept, so building again retries. On a different SHA-256, find out why the file changed before you update `sha256`.
+
+### E_EXTERNAL_NATIVE_DENIED
+
+An external (`git` or registry) dependency has native settings or an `extern "C" fn`, and the root `pion.toml` `[native] allow_deps` does not list it.
+
+Native settings are `[link*]`, `[link.dep.*]`, `[prebuilt.*]`, and `[link.test*]` in test/lint/fetch/add loads. Only the root package (or root workspace) manifest may grant native dependency authorization; `[native] allow_deps` entries inside transitive dependencies or workspace member manifests are ignored, and wildcards (`*`) are rejected. Review the dependency's native code and add its exact canonical `[package].name` to `[native] allow_deps` in root `pion.toml`, whose path the message ends with (`std/*`, workspace members, and non-external local `path` dependencies are allowed without listing).
+
+```toml before
+[dependencies]
+ext_c = { git = "https://example.com/ext_c.git", rev = "0123456789abcdef0123456789abcdef01234567" }
+```
+
+```toml after
+[dependencies]
+ext_c = { git = "https://example.com/ext_c.git", rev = "0123456789abcdef0123456789abcdef01234567" }
+
+[native]
+allow_deps = ["ext_c"]
+```
+
+### E_UNSAFE_REQUIRED
+
+The operation requires an unsafe context under the default `"deny"` policy.
+Check its preconditions, then place the operation in an explicit `unsafe { ... }` block.
+A bare `Ptr` parameter requires an `unsafe fn` declaration and guarded callers, or a nominal wrapper that encapsulates the pointer. For a closure with a bare pointer parameter, use a nominal wrapper or an unsafe named function.
+Warn mode reports `W_UNSAFE_REQUIRED` for the same cases.
+
+### E_UNSAFE_FORBIDDEN
+
+The file prohibits unsafe declarations and operations with `#![forbid_unsafe]` or the package's `[unsafe]` policy.
+Call a safe API that establishes the operation's preconditions.
+
+### E_UNSAFE_FN_VALUE
+
+The function's unsafe call contract cannot be represented by an ordinary function type.
+Call it directly within an unsafe context, or provide a closure that establishes the preconditions and explicitly wraps the call.
+
+### E_NO_IO_VIOLATION
+
+A `#no_io` / `#render_thread` function or closure inside it accepts `World` or calls a `World`-gated or filesystem IO operation.
+
+Every function, method and `impl` method of a `#![no_io]` / `#![render_thread]` file or of a `[no_io] enabled = true` package counts as one, and forbidden operations include `fs_mmap_ro` and `fs_write_atomic_bytes`. Keep render-thread functions pure and offload IO to a worker thread via `Channel`.
+
+```pion before
+#no_io
+pub fn draw(world : World) -> Unit {
+  io_println(world, "frame")
+}
+```
+
+```pion after
+#no_io
+pub fn draw(width : Int) -> Int {
+  width * 2
+}
+```
+
+### E_RESERVED_RUNTIME_SYM
+
+An `extern "C" fn` or `#wasm_import("pion_rt", ...)` binds or exports a reserved `libpionrt.a` runtime symbol.
+
+Reserved symbols cover World/OS I/O, clock, RC, managed allocation, concurrency, TLS, and raw string helpers (`pion_world_*`, `pion_tcp_*`, `pion_poll_*`, `pion_rc_*`, `pion_alloc`, `pion_alloc_uninit`, `pion_str_from_cstr`, ...). Use `World` builtins, `std/*`, `ptr_alloc`/`ptr_free`, `cstr_to_str(ptr)` (for NUL-terminated C strings) or `bytes_from_ptr(ptr, len).to_string()` (for length-delimited buffers), or native concurrency instead (`pion_rt_trim`, `pion_ptr_alloc`, and `pion_ptr_free` stay allowed).
+
+Reserved symbols include `pion_world_*`, `pion_tcp_*`, `pion_poll_*`, `pion_sleep_ms`, `pion_fs_mmap_ro`, `pion_fs_write_atomic_bytes`, `pion_clock_monotonic_us`, `pion_rc_*`, `pion_destroy_obj`, `pion_alloc`, `pion_alloc_uninit`, `pion_str_from_cstr`, `pion_tl_*`, `pion_enter_mt`, `pion_once_call`, `pion_cur_tid`, `pion_mt_flag`, `pion_scope_*`, `pion_spawn*`, `pion_mutex_*`, `pion_chan_*`, `pion_vmap_*`, `__pion_wide_enum_rc_ptr`, `__pion_wide_box_enum_*`, `__pion_opt8_box`, `pion_enum_u_*`, and `pion_enum_b_*`. Migration for the compiler-synthesized wide-enum helper and enum header symbols: rename custom `extern "C"` exports/bindings together with their matching C host symbols, or use normal Pion enum construction/matching instead of referencing internal helpers (`--entry-symbol` likewise rejects `__pion_wide_enum_rc_ptr`, `__pion_opt8_box`, `__pion_wide_box_enum_*`, `pion_enum_u_*`, `pion_enum_b_*`, and `pion_vmap_*`; choose a non-reserved C identifier). Public runtime contracts (`pion_rt_trim`, `pion_ptr_alloc`, `pion_ptr_free`) and package C stub namespaces (`pion_cli_*`, `pion_fs_std_*`, `pion_os_*`, `pion_proc_*`, `pion_tls_*`, `pion_term_*`, `pion_dial_*`, `pion_udp_*`, `pion_ioerr_*`, `pion_fs_cpath`) remain allowed. Custom `#wasm_import("<host_mod>", ...)` namespaces outside `"pion_rt"` also remain allowed.
+
+```pion before
+extern "C" fn bypass(w : Ptr, s : Ptr) -> Unit = "pion_world_println"
+
+pub fn main() -> Unit {
+  bypass(ptr_null(), "hi".as_cstr())
+}
+```
+
+```pion after
+pub fn main(w : World) -> Unit {
+  io_println(w, "hi")
+}
+```
+
+### E_TEST_PARAMS
+
+A `test` or `bench` block's parameter list is something other than exactly one `World` parameter (for example `()`, two parameters, or a non-`World` type). Drop the list, or take the test binary's `World` with `(w : World)`; the `"maybe"` edit rewrites the list to that form.
+
+```pion before
+test "reads input" (path : String) {
+  debug_assert(path.length() > 0)
+}
+```
+
+```pion after
+test "reads input" (w : World) {
+  io_println(w, "ok")
+}
+```
+
+### E_MISSING_TYPE
+
+A top-level function omits its return type annotation `-> T` (or an empty collection cannot have its element type inferred). Add the explicit type annotation.
+
+```pion before
+fn double(x : Int) {
+  x * 2
+}
+
+pub fn main() -> Int {
+  double(21)
+}
+```
+
+```pion after
+fn double(x : Int) -> Int {
+  x * 2
+}
+
+pub fn main() -> Int {
+  double(21)
+}
+```
+
+It is also reported where a value is used at a known type but a container inside it (`[]`, `[None]`, `Map([])`) was created without a known element type. The storage is already laid out by then, so give the container its type where it is created and use that binding:
+
+```pion before
+fn names() -> Array[String] {
+  let make = fn() { [] }
+  make()
+}
+```
+
+```pion after
+fn names() -> Array[String] {
+  let make = fn() {
+    let empty : Array[String] = []
+    empty
+  }
+  make()
+}
+```
+
+An operation on an element (`xs[0] + xs[1]`, `xs[0].name`, `xs[0].to_string()`) needs the element type at that point, so it is reported there when only a later line would show it: annotate the container.
+
+### E_VERIFY_UNSUPPORTED
+
+A `#verify` function uses a type or construct outside the verified subset (such as `World`, `Ptr`, `AtomicInt`, `Float`, or `dyn Trait`). Restrict `#verify` functions to verified value types (`Int`, `Bool`, `String`, structs, enums, arrays).
+
+```pion before
+#verify
+pub fn bad(p : Ptr) -> Int {
+  0
+}
+```
+
+```pion after
+#verify
+pub fn ok(x : Int) -> Int {
+  x + 1
+}
+```
+
+### E_VERIFY_MOVE
+
+A `#verify` function reads a `Unique` binding (such as an `Array`) after ownership was moved to another binding. Use `copy()` or avoid reading the moved binding.
+
+```pion before
+#verify
+pub fn bad() -> Int {
+  let a = [1, 2]
+  let b = a
+  let _ = b
+  a.length()
+}
+```
+
+```pion after
+#verify
+pub fn ok() -> Int {
+  let a = [1, 2]
+  let b = a
+  b.length()
+}
+```
+
+### E_VERIFY_BORROW_ESCAPE
+
+A `#verify` function returns or stores a read-only borrowed `Unique` parameter (such as `Array[Int]`), letting the borrow escape. Return a scalar/copy value or construct a fresh owned value instead.
+
+```pion before
+#verify
+pub fn bad(a : Array[Int]) -> Array[Int] {
+  a
+}
+```
+
+```pion after
+#verify
+pub fn ok(a : Array[Int]) -> Int {
+  a.length()
+}
+```
+
+### E_VERIFY_MUT_ESCAPE
+
+A `#verify` function returns or stores a `mut` parameter of a `Unique` type, letting a second-class mutable borrow escape. Mutate the parameter in place and return `Unit` or a copied value.
+
+```pion before
+#verify
+pub fn bad(mut a : Array[Int]) -> Array[Int] {
+  a
+}
+```
+
+```pion after
+#verify
+pub fn ok(mut a : Array[Int]) -> Unit {
+  a.push(1)
+}
+```
+
+### E_VERIFY_ALIASING
+
+A `mut` argument overlaps another argument in the same call, or a write
+targets a binding pinned by a live borrowed view. Pass distinct places, such as
+disjoint fields, or take a separate copy before the call where that preserves
+the intended behavior. This check also applies to ordinary callers of
+`#verify` functions. Copy parameters of those functions receive a value and may
+overlap a `mut` argument.
+
+Values built in the call, or by a function that builds everything it returns,
+are distinct. A static method of an enum is a function like any other: when it
+returns a stored value, the call is reported although it reads like a
+constructor. The same holds for a function that passes a value to a closure
+named like a package function (`let size = size(b)` calls the function and is
+fine), for `T::make()` where `T` is a type parameter named like a type of the
+package, for a call of a top-level `let` named like an enum variant, and for a
+trait method you gave the name of a built-in copy (`copy` of `Bytes`,
+`to_bytes` of `StrView`). Return a copy (`b.slice(0, b.length())`), rename the
+closure or the type parameter, build the variant with its enum's name
+(`E::V(..)`), or call the built-in method the type has.
+
+```pion before
+#verify
+pub fn swap(mut a : Int, mut b : Int) -> Unit {
+  let t = a
+  a = b
+  b = t
+}
+
+#verify
+pub fn bad() -> Int {
+  let mut x = 1
+  swap(mut x, mut x)
+  x
+}
+```
+
+```pion after
+#verify
+pub fn swap(mut a : Int, mut b : Int) -> Unit {
+  let t = a
+  a = b
+  b = t
+}
+
+#verify
+pub fn ok() -> Int {
+  let mut x = 1
+  let mut y = 2
+  swap(mut x, mut y)
+  x
+}
+```
+
+### E_VERIFY_CLOSURE_CAPTURE
+
+A closure inside a `#verify` function captures a `let mut`, `mut` parameter, or `Unique` binding. Capture only immutable `Copy` values.
+
+```pion before
+#verify
+pub fn bad() -> Int {
+  let mut x = 1
+  let f = fn() -> Int { x }
+  f()
+}
+```
+
+```pion after
+#verify
+pub fn ok() -> Int {
+  let x = 1
+  let f = fn() -> Int { x }
+  f()
+}
+```
+
+### E_VERIFY_UNVERIFIED_CALLEE
+
+A `#verify` function calls a function that is neither `#verify` nor `#verify_opaque`. Mark the callee `#verify` (or `#verify_opaque` if it is a trusted boundary).
+
+```pion before
+fn plain(x : Int) -> Int {
+  x + 1
+}
+
+#verify
+pub fn bad(x : Int) -> Int {
+  plain(x)
+}
+```
+
+```pion after
+#verify
+fn verified(x : Int) -> Int {
+  x + 1
+}
+
+#verify
+pub fn ok(x : Int) -> Int {
+  verified(x)
+}
+```
+
+---
+
+## Derive Diagnostics (`#derive(Json)`, `#derive(Show)`, `#derive(FromTree)`, `#json`)
+
+### E_DERIVE_UNKNOWN
+
+`#derive(...)` names an unsupported derive (not `Eq`, `Json`, `Show`, `FromTree`) or targets a non-`struct`/`enum`.
+
+A near miss carries a did-you-mean hint, and `#derive(Json)` / `#derive(Show)` only apply to `struct` or `enum` (`#derive(FromTree)` to `struct` alone). Unknown derive names used to be ignored; they are errors now so a typo never compiles silently. `Clone`, `Copy` and `Debug`, and a name for a derive the list already has, are to be removed: the compiler ignored them before, so the program behaves as it did. Their fix-it says so and they carry no edit (in some layouts a removal glues the tokens around it, `true#derive(Clone)pub struct` becoming `truepub struct`). `Debug` is written out of habit and nothing reads it; to format the type, write `Show` (and import `fmt`). A name that most likely means one derive (a near miss such as `Jsn`, or `PartialEq` / `Display` / `Serialize`) carries a `"maybe"` edit writing it: the guess can be wrong (`Neq`, `Lt`), and the derive can fail to compile where the name was ignored (`#derive(Eq)` on a type with a field without `Eq`, or with a hand-written `impl Eq`). Other names (`Hash` below) carry none, and that edit is given only for an attribute written on one line with nothing but names, commas and blanks between its parentheses (none for one across lines, with a comment, or unclosed).
+
+```pion before
+#derive(Eq, Hash)
+pub struct Point {
+  x : Int
+}
+```
+
+```pion after
+#derive(Eq)
+pub struct Point {
+  x : Int
+}
+```
+
+### E_DERIVE_NO_PROVIDER
+
+`#derive(Json | FromTree | Show)` needs an import of the package with its traits (`json`, `fmt`) in the same file.
+
+`#derive(Json)` needs an import of a package exporting `pub trait WriteJson` and `pub trait FromJson` (the standard library's `json`), `#derive(FromTree)` one exporting `pub trait TreeNode` (`json` too), and `#derive(Show)` one exporting `pub trait Show` (`fmt`), in the same file. Add `json = { std = true }` / `fmt = { std = true }` under `[dependencies]` in `pion.toml` and the `import`. The diagnostic's edit inserts the `import` on a line of its own after the file's last `import`, or with none after its shebang and file-level `#![...]` attributes, unless something else follows them on their line (`"machine"` when a dependency already in `pion.toml` provides the traits, `"maybe"` when the `pion.toml` line is still to add).
+
+```pion before
+#derive(Show)
+pub struct Empty {}
+```
+
+```pion after
+// @pkg fmt
+pub trait Show {
+  show(self : Self, sb : StringBuilder) -> Unit
+}
+// @pkg app
+import "fmt"
+
+#derive(Show)
+pub struct Empty {}
+```
+
+### E_DERIVE_AMBIGUOUS_PROVIDER
+
+Two imports of the file both provide the traits a derive needs (for example `fmt` and a registry package with the same `Show`). Remove one of the imports from this file.
+
+```pion before
+// @pkg fmt
+pub trait Show {
+  show(self : Self, sb : StringBuilder) -> Unit
+}
+// @pkg fmt2
+pub trait Show {
+  show(self : Self, sb : StringBuilder) -> Unit
+}
+// @pkg app
+import "fmt"
+import "fmt2"
+
+#derive(Show)
+pub struct Empty {}
+```
+
+```pion after
+// @pkg fmt
+pub trait Show {
+  show(self : Self, sb : StringBuilder) -> Unit
+}
+// @pkg app
+import "fmt"
+
+#derive(Show)
+pub struct Empty {}
+```
+
+### E_DERIVE_ATTR
+
+A `#json(...)` on a type, struct field or enum variant is invalid or does not fit the type's derives.
+
+On a struct field or enum variant this covers an unknown key (`rename`, `default`, `skip` and `omit_default` are the only ones; a variant takes only `rename`), a repeated key, a missing `= value`, `skip` without a `default` on a non-`Option` field, two members serialized under the same JSON key, any other attribute on a member, or `#json` on a type without `#derive(Json)` or `#derive(FromTree)`.
+Two members whose keys meet after the type's `rename_all` are the same error, and so is the container attribute above the type, `#json(rename_all = "...", tag = "...", content = "...", omit_default)`: an unknown key or `rename_all` case (did-you-mean among serde's eight), a repeated key or a second `#json(...)`, an empty or non-literal value, `tag` / `content` on a struct, `omit_default` on an enum, `content` without `tag`, `tag` equal to `content`, `#json(...)` above a function, `let`, `trait`, `impl` or method, and an internally tagged enum (`tag` without `content`) with a variant of two or more payloads (give it one struct payload, or add `content`).
+`omit_default` needs a value a missing key decodes to: on a field that is neither `Option[_]` nor has a `default`, add `default = <expr>`; next to `skip`, remove it (the field is never written).
+It is also this error on a field whose type has an `Option[Option[_]]` in it and whose `default` is compared as JSON: `None` and `Some(None)` are both `null` there, so a key left out could read back as another value (use one `Option[_]`, or remove `omit_default`; if it is on the struct, write it on the other fields instead).
+With `#derive(FromTree)` it also covers `omit_default` on a struct without `#derive(Json)` (that derive only reads: remove it) and `#json(entry)`, which makes a list of the struct an object of rows: it takes a struct of exactly two fields, a `String` key with no `#json(...)` and a value whose only key is `default` (none on an `Option[_]`), and not together with `rename_all`, which has no field name to change there, or with `#derive(Json)`, which writes such a list as an array.
+A key longer than 16383 bytes is this error too: use a shorter one.
+
+```pion before
+// @pkg fmt
+pub trait Show {
+  show(self : Self, sb : StringBuilder) -> Unit
+}
+impl Show for Int {
+  fn show(self : Int, sb : StringBuilder) -> Unit {
+    sb.write_string(self.to_string())
+  }
+}
+// @pkg app
+import "fmt"
+
+#derive(Show)
+pub struct Point {
+  #json(rename = "px")
+  x : Int
+}
+```
+
+```pion after
+// @pkg fmt
+pub trait Show {
+  show(self : Self, sb : StringBuilder) -> Unit
+}
+impl Show for Int {
+  fn show(self : Int, sb : StringBuilder) -> Unit {
+    sb.write_string(self.to_string())
+  }
+}
+// @pkg app
+import "fmt"
+
+#derive(Show)
+pub struct Point {
+  x : Int
+}
+```
+
+### E_DERIVE_UNSUPPORTED
+
+`#derive(Json | FromTree)` cannot represent a field or payload type (`Float`, `Bytes`, a `Map` with non-`String` keys, ...).
+
+Unsupported types include `Float` (store a `Double`), `Bytes` and its views (store an `Array[Int]` or a base64 `String`), `FixedArray` (use `Array[T]` or `ImmArray[T]`), a `Map` with non-`String` keys (JSON keys are strings), a function or a `dyn` value.
+Under `#json(tag = "...")` without `content` (internally tagged), the single payload of a variant must encode as a JSON object the tag goes into: a primitive, `String`, `Option[_]`, an array or a tuple is rejected (wrap it in a `#derive(Json)` struct or a `Map[String, V]`, or add `content = "..."` for adjacent tagging).
+`#derive(FromTree)` takes non-generic structs only (an enum: read a `String` and turn it into the enum where it is used). Its values share what did not change with the next ones, so it takes no `mut` field and no `Array`, `FixedArray` or `Map` (use `ImmArray[_]`, for a `Map` a list of `#json(entry)` structs), and as numbers only `Int`, `Int64` and `Double`; the message says what to write for each other type.
+
+```pion before
+// @pkg json
+pub struct DecodeError {
+  reason : String
+}
+pub struct Reader {
+  text : String
+}
+pub fn Reader::begin_object(self : Reader) -> Result[Unit, DecodeError] {
+  Ok(())
+}
+pub fn Reader::next_key(self : Reader) -> Result[Bool, DecodeError] {
+  Ok(false)
+}
+pub fn Reader::skip_value(self : Reader) -> Result[Unit, DecodeError] {
+  Ok(())
+}
+pub trait WriteJson {
+  write_json(self : Self, sb : StringBuilder) -> Unit
+}
+pub trait FromJson {
+  fn read_json(r : Reader) -> Result[Self, DecodeError]
+}
+// @pkg app
+import "json"
+
+#derive(Json)
+pub struct Sample {
+  level : Float
+}
+```
+
+```pion after
+// @pkg json
+pub struct DecodeError {
+  reason : String
+}
+pub struct Reader {
+  text : String
+}
+pub fn Reader::begin_object(self : Reader) -> Result[Unit, DecodeError] {
+  Ok(())
+}
+pub fn Reader::next_key(self : Reader) -> Result[Bool, DecodeError] {
+  Ok(false)
+}
+pub fn Reader::skip_value(self : Reader) -> Result[Unit, DecodeError] {
+  Ok(())
+}
+pub trait WriteJson {
+  write_json(self : Self, sb : StringBuilder) -> Unit
+}
+pub trait FromJson {
+  fn read_json(r : Reader) -> Result[Self, DecodeError]
+}
+// @pkg app
+import "json"
+
+#derive(Json)
+pub struct Sample {}
+```
+
+## Cross-Language Agent Habit Diagnostics
+
+### E_HABIT_ANGLE_GENERICS
+
+Pion uses square brackets `[T]` (not angle brackets `<T>`) for generic type parameters and generic type arguments. Replace `<...>` with `[...]`.
+
+```pion before
+struct Pair<T> {
+  first : T
+  second : Option<T>
+}
+
+pub fn id<T>(x : T) -> T {
+  x
+}
+```
+
+```pion after
+struct Pair[T] {
+  first : T
+  second : Option[T]
+}
+
+pub fn id[T](x : T) -> T {
+  x
+}
+```
+
+### E_HABIT_RUST_REF
+
+Pion has no Rust-style `&T` / `&mut T` reference types or `&x` / `&mut x` borrow expressions. Pass values directly, or use `mut x` for in-out parameters and arguments.
+
+```pion before
+fn inc(mut x : Int) -> Unit {
+  x = x + 1
+}
+
+pub fn main() -> Int {
+  let mut n = 1
+  inc(&mut n)
+  n
+}
+```
+
+```pion after
+fn inc(mut x : Int) -> Unit {
+  x = x + 1
+}
+
+pub fn main() -> Int {
+  let mut n = 1
+  inc(mut n)
+  n
+}
+```
+
+### E_HABIT_RUST_ATTR
+
+Unsupported Rust-style `#[...]` attribute; use Pion's `#...` / `#![...]` attributes or `test "name" { ... }`.
+
+Pion only supports `#derive(Eq)`, `#no_io`, `#render_thread`, `#any_thread`, `#into`, `#verify`, `#verify_opaque`, `#wasm_import(...)`, and `#thread_local` (plus the file-level `#![no_io]`, `#![render_thread]`, `#![verify]` and `#![renamed("old", "new")]`, and `test "name" { ... }` for tests). Unsupported Rust-style `#[...]` attributes are rejected with a clear hint; an unknown attribute without brackets (`#foo`, `#foo(...)`, `#!foo`) is `E_PARSE`, so no attribute is ever silently ignored.
+
+```pion before
+#[inline]
+pub fn add(a : Int, b : Int) -> Int {
+  a + b
+}
+```
+
+```pion after
+pub fn add(a : Int, b : Int) -> Int {
+  a + b
+}
+```
+
+### E_HABIT_JS_CONST
+
+Pion uses `let` (not `const`) for both immutable local bindings and top-level constants. Replace `const` with `let`.
+
+```pion before
+const BASE : Int = 10
+
+pub fn main() -> Int {
+  const x = BASE + 1
+  x
+}
+```
+
+```pion after
+let BASE : Int = 10
+
+pub fn main() -> Int {
+  let x = BASE + 1
+  x
+}
+```
+
+### E_HABIT_JS_FUNCTION
+
+Pion uses `fn` (not `function`) to declare functions and closures. Replace `function` with `fn`.
+
+```pion before
+pub function add(a : Int, b : Int) -> Int {
+  a + b
+}
+```
+
+```pion after
+pub fn add(a : Int, b : Int) -> Int {
+  a + b
+}
+```
+
+### E_HABIT_STRICT_EQ
+
+Pion uses `==` and `!=` (not JavaScript `===` and `!==`) for value equality and inequality. Replace `===` with `==` and `!==` with `!=`.
+
+```pion before
+pub fn same(a : Int, b : Int) -> Bool {
+  a === b && a !== 0
+}
+```
+
+```pion after
+pub fn same(a : Int, b : Int) -> Bool {
+  a == b && a != 0
+}
+```
+
+### E_HABIT_ARROW_FN
+
+Pion uses `fn(...) { ... }` (not JavaScript `(...) => { ... }`) for closures. Replace arrow functions with `fn(...) { ... }`.
+
+```pion before
+pub fn apply(x : Int) -> Int {
+  let f = (v : Int) => { v + 1 }
+  f(x)
+}
+```
+
+```pion after
+pub fn apply(x : Int) -> Int {
+  let f = fn(v : Int) { v + 1 }
+  f(x)
+}
+```
+
+### E_HABIT_MOONBIT_PKG
+
+Pion uses `pkg::name` (not MoonBit `@pkg.name`) for cross-package symbol references. Replace `@pkg.name` with `pkg::name`.
+
+```pion before
+// @pkg dep
+pub fn add(a : Int, b : Int) -> Int {
+  a + b
+}
+
+// @pkg app
+import "dep"
+
+pub fn main() -> Int {
+  @dep.add(1, 2)
+}
+```
+
+```pion after
+// @pkg dep
+pub fn add(a : Int, b : Int) -> Int {
+  a + b
+}
+
+// @pkg app
+import "dep"
+
+pub fn main() -> Int {
+  dep::add(1, 2)
+}
+```
+
+### E_GUARD_ELSE_NOT_DIVERGE
+
+The `else` block of `guard cond else { ... }` must diverge on every reachable path.
+
+Diverging forms are `return`, enclosing-loop `break`/`continue`, `panic`/`abort`, or an infinite `while true` without a reachable `break`.
+
+```pion before
+pub fn unwrap_pos(x : Int) -> Int {
+  guard x > 0 else {
+    let _ = 0
+  }
+  x
+}
+```
+
+```pion after
+pub fn unwrap_pos(x : Int) -> Int {
+  guard x > 0 else {
+    return 0
+  }
+  x
+}
+```
+
+### E_CONST_CYCLE
+
+Top-level `let` bindings in a package cannot form a cyclic initialization dependency (directly or through same-package direct function calls).
+
+```pion before
+let A : Int = get_b()
+let B : Int = A + 1
+
+fn get_b() -> Int {
+  B
+}
+
+pub fn main() -> Int {
+  A
+}
+```
+
+```pion after
+let B : Int = 41
+let A : Int = get_b()
+
+fn get_b() -> Int {
+  B + 1
+}
+
+pub fn main() -> Int {
+  A
+}
+```
+
+### Missing delimiter at end of file (`E_PARSE`)
+
+Close a block or declaration body with `}`, a call or tuple with `)`, and an array or type argument list with `]`.
+Keep the closing delimiter after a trailing semicolon or comma.
+For example, if a function ends in `{ f(`, finish the arguments and add `)` before closing the body with `}`.
+The diagnostic points to the end of the file and names the innermost missing delimiter.
+There is no automatic edit because more arguments, elements or statements may be missing too.
+
+### Unknown escape in a string (`E_PARSE`)
+
+A backslash before an ASCII character that no escape has used to be dropped: `"\d+"` was `d+`, and `"Hello \(name)"` printed `Hello (name)`.
+
+- For a value in the text, write `\{name}`. The attached edit does this for a plain name. It is `"maybe"` because the text could be meant as it stands.
+- For a backslash in the text, write `\\`: `"\\d+"`.
+- For the text as it was, leave the backslash out: `"d+"`, `"Hello (name)"`.
+
+### Reserved keyword used as a name (`E_PARSE`)
+
+`scope`, `type`, `match`, `guard`, `val` and the other keywords of `SPEC.md` §3.1 cannot name a parameter, a local, a loop variable or a field.
+The diagnostic points at the declaration and says to choose another name; rename the uses with it.
+Uses of a parameter, a `let` or tuple binding, a loop variable or a closure parameter are not reported again:
+
+```pion
+fn width(scope : Rect) -> Int { // E_PARSE: expected parameter name, found `scope`
+  scope.right - scope.left      // no further diagnostic
+}
+```
+
+Every declaration that reuses the name is reported, and so are other syntax errors in the same function.
+A use that could also be the keyword's own syntax is read as that syntax and may report again, for example a call `scope(x)` or `match - 1`.
+There is no automatic edit because the new name is a choice.
+
+### Variable named `unsafe` before a body (`E_PARSE`)
+
+`unsafe {` on one line always starts an unsafe block, also in an `if`, `while`, `match` or `for` head.
+After `if unsafe { a } else { b }` the head has no body left, and the diagnostic points at `unsafe`.
+
+- For a variable of that name, write `if (unsafe) { a } else { b }`. The attached edit does this. It is `"maybe"` because the body could be missing instead.
+- For an unsafe block as the condition, add the body: `if unsafe { ready(p) } { a } else { b }`.
+
+### Array type written `T[]` (`E_PARSE`)
+
+`Int[]` used to be read as `Int`, so `fn first(xs : Int[]) -> Int { xs }` compiled and took one number.
+Write `Array[Int]`, as the attached edit does, or `Int` where one value was meant.
+The edit is `"maybe"` because it changes the type of what compiled before.
+
+### E_PARSE: nesting budget
+
+The parser would recurse deeper than 256 units in one file (`SPEC.md` §3.3).
+Call arguments, collection and struct literal elements, prefix operators (`-`, `!`, `move`, `&`), blocks, JSX elements, type arguments and sub-patterns each open one unit while they are being parsed.
+The parser reads chains in a loop, so the length of `a + b + ...`, `1 + (1 + (...))`, `a |> f |> ...`, `a.f().g()...` or `if .. else if ..` needs no extra budget.
+The diagnostic points at the token that would open unit 257 and carries no edit, since where to cut is a choice.
+Parsing of that file stops there, and the file publishes no declaration and reports nothing after this diagnostic.
+The other files of the package report as usual, so a use of something the file declares shows up there as unresolved until this is fixed.
+
+Fix it by naming the inner part, case by case:
+
+- A deeply nested call or literal (`f(g(h(...)))`, `[[[...]]]`): bind the innermost levels to `let` locals and pass the locals.
+- Deeply nested blocks or closures: move the inner part into a helper function.
+- A deeply nested type or pattern: name the inner type with a `struct` or `enum`, or match in two steps.
+- Generated code: have the generator emit `let` temporaries every few levels.
+
+---
+
+## Code generation limits
+
+### E_MONO_LIMIT
+
+Specialization exceeded a code generation limit.
+
+The diagnostic points to the function declaration for the first request over the limit.
+It reports requests and type argument nodes charged so far, then lists up to ten generic symbols by number of queued specializations.
+Start with the most frequent symbols when looking for work to move into a shared helper.
+The rejected request is excluded from both counts.
+A package or file can type-check successfully and reach the limit when building, running tests or compiling benchmarks.
+
+- If a single request exceeds 1,024 type argument nodes or 64 levels after substitution, simplify its arguments.
+  For example, give a nested tuple a concrete struct type so the generic function takes that type as one argument.
+- If a generator exceeds 4,096 distinct requests or 65,536 nodes in total, reuse the same concrete types across calls or move common work into a non-generic helper.
+  Optional checks of concrete instances against a shared implementation count toward the same limits.
+
+There is no automatic edit because these changes depend on the intended types and interfaces.
+
+## Built-in Linter Diagnostics (`pionc lint`)
+
+The 20 mandatory `L_*` codes below are checked by `pionc lint` (and verified by `compiler/src/core/diagnostics_doc_test.pion`).
+
+### L_IMPLICIT_IMPORT
+
+A file references an external package alias (`dep::...`) without declaring `import "dep"` in that file, relying on an `import` written in another file of the same package.
+
+```pion before
+// @pkg dep
+pub fn add(a : Int, b : Int) -> Int {
+  a + b
+}
+
+// @pkg app
+// @file a.pion
+import "dep"
+
+pub fn fa() -> Int {
+  dep::add(1, 2)
+}
+
+// @file b.pion
+pub fn fb() -> Int {
+  dep::add(3, 4)
+}
+```
+
+```pion after
+// @pkg dep
+pub fn add(a : Int, b : Int) -> Int {
+  a + b
+}
+
+// @pkg app
+// @file a.pion
+import "dep"
+
+pub fn fa() -> Int {
+  dep::add(1, 2)
+}
+
+// @file b.pion
+import "dep"
+
+pub fn fb() -> Int {
+  dep::add(3, 4)
+}
+```
+
+### L_UNUSED_IMPORT
+
+A file declares an `import` whose alias is never referenced in that file (or duplicates an existing `import` in the same file).
+
+```pion before
+// @pkg dep
+pub fn add(a : Int, b : Int) -> Int {
+  a + b
+}
+
+// @pkg app
+import "dep"
+
+pub fn main() -> Int {
+  42
+}
+```
+
+```pion after
+// @pkg dep
+pub fn add(a : Int, b : Int) -> Int {
+  a + b
+}
+
+// @pkg app
+pub fn main() -> Int {
+  42
+}
+```
+
+### L_UNUSED_LOCAL
+
+A local binding (`let`, tuple destructuring, loop variable, or `match`/`is` pattern binding) is never referenced in its scope. Prefix intentionally unused bindings with `_`.
+
+```pion before
+pub fn compute(x : Int) -> Int {
+  let unused = x + 1
+  x * 2
+}
+```
+
+```pion after
+pub fn compute(x : Int) -> Int {
+  let _unused = x + 1
+  x * 2
+}
+```
+
+### L_WRAP_UNSAFE
+
+With `pionc lint --fix --wrap-unsafe`, the machine edit wraps an unguarded call or expression in a lexical unsafe block.
+That command applies only these edits, wraps what it can when other errors remain, and lists those errors in `diagnostics` with exit code `1`.
+Left to fix by hand: `Ptr` parameters of safe functions, functions used as values, `#![forbid_unsafe]` files and `#verify` bodies.
+
+### L_UNUSED_UNSAFE
+
+The block contains no operation that needs its unsafe context.
+The machine edit removes the `unsafe` prefix.
+
+### L_UNUSED_MUT
+
+A local `let mut` binding is never reassigned, passed as `mut <place>`, or used as the receiver of a `mut self` method.
+
+```pion before
+pub fn double(x : Int) -> Int {
+  let mut y = x * 2
+  y
+}
+```
+
+```pion after
+pub fn double(x : Int) -> Int {
+  let y = x * 2
+  y
+}
+```
+
+### L_UNREACHABLE_CODE
+
+A statement appears after a statically diverging statement (`return`, `break`, `continue`, `panic`, or diverging block).
+
+Any `Never`-returning call such as `panic`/`abort`, or an all-diverging `if`/`match`/block, also makes subsequent statements unreachable.
+So does a pattern that matches every value: a small-letter name in a pattern is new, whatever else has that name, so in `match tab { home => ... search => ... }` only the first arm runs, and in `if let x = user { ... } else { ... }` the `else` never does. Write `_ if tab == home => ...` and `if let Some(x) = user`.
+
+```pion before
+pub fn f(x : Int) -> Int {
+  return x + 1
+  0
+}
+```
+
+```pion after
+pub fn f(x : Int) -> Int {
+  return x + 1
+}
+```
+
+### L_SELF_ASSIGN
+
+A plain assignment `lhs = rhs` assigns a pure variable or field chain to itself (`x = x`, `self.pos = self.pos`).
+
+```pion before
+pub fn keep(n : Int) -> Int {
+  let mut x = n
+  x = x
+  x
+}
+```
+
+```pion after
+pub fn keep(n : Int) -> Int {
+  let x = n
+  x
+}
+```
+
+### L_FILE_TOO_LONG
+
+A single `.pion` source file exceeds `10000` physical lines. Split it into multiple `.pion` files in the same package (same-package files share all symbols automatically).
+
+```pion before
+// @pad_lines 10000
+pub fn ok() -> Int {
+  1
+}
+```
+
+```pion after
+pub fn ok() -> Int {
+  1
+}
+```
+
+### L_RC_CLOSURE_CYCLE
+
+A closure capturing a lexical binding is stored back into that same binding, container, or cell, forming an RC cycle.
+
+This covers direct capture or transitive capture through another local closure, stored into the same binding, built-in container (`Array::push`/`extend`, `FixedArray::fill`, `Map::set`, `Mutex::set`, `cell[i] = ...`), or single-cell / `Ref[T]` box (`cell.v = ...`). Because Pion uses acyclic reference counting with no cycle collector, the cycle keeps the closure and everything it captures alive until explicitly cleared (this check is conservative and flow-insensitive, so later-drained queues and self-clearing one-shot closures are also flagged — prefer a named helper, pass state explicitly, or own the state in a `Strong[T]` and capture its `Weak[T]`).
+
+```pion before
+pub fn run_steps() -> Int {
+  let step : Array[(Int) -> Int] = []
+  step.push(fn(n : Int) -> Int {
+    if n <= 0 {
+      0
+    } else {
+      (step[0])(n - 1) + 1
+    }
+  })
+  (step[0])(3)
+}
+```
+
+```pion after
+fn run_step(n : Int) -> Int {
+  if n <= 0 {
+    0
+  } else {
+    run_step(n - 1) + 1
+  }
+}
+
+pub fn run_steps() -> Int {
+  run_step(3)
+}
+```
+
+### L_REDUNDANT_DISCARD
+
+A `let _ = <call>` or `<expr> |> ignore` explicitly discards a non-must-check value that a bare statement already drops.
+
+Only must-check values must be discarded explicitly (`Result`, required by `E_UNHANDLED_RESULT`, and `Channel::send`, required by `L_IGNORED_MUST_CHECK`). `pionc lint --fix` deletes the `let _ = ` prefix or the ` |> ignore` suffix. `let _ = <ident>` / `<ident> |> ignore`, annotated `let _ : T = ...` (static type assertions), must-check values (`Result`, `Channel::send`), values whose type is unknown or diverging, dead values `L_UNUSED_RESULT` would report as bare statements (a pure call such as `let _ = xs.length()` keeps its discard), initializers that do not start with a plain name (literals, `(...)`, `if`, `match`, blocks), a locally bound `ignore` (including `if x is Some(ignore)`), and tail statements of blocks other than loop and `test` bodies (including `-> Unit` fn bodies, whose tail is checked against `Unit`) are never reported.
+
+```pion before
+fn tick(log : Array[Int], n : Int) -> Int {
+  log.push(n)
+  log.length()
+}
+
+pub fn run(log : Array[Int], n : Int) -> Int {
+  let _ = tick(log, n)
+  tick(log, n + 1) |> ignore
+  n
+}
+```
+
+```pion after
+fn tick(log : Array[Int], n : Int) -> Int {
+  log.push(n)
+  log.length()
+}
+
+pub fn run(log : Array[Int], n : Int) -> Int {
+  tick(log, n)
+  tick(log, n + 1)
+  n
+}
+```
+
+### L_MUTEX_LOCK_UNBALANCED
+
+A bare `m.lock()` is not matched by `m.unlock()` / `m.unlock(v)` on every path, is re-locked while held, or is unlocked without holding `m`.
+
+Bare `m.lock()` is allowed on `Mutex[T]` when `T` is `Send` (non-`Send` payloads are rejected at typecheck with `E_NOT_SEND`). This lint triggers when a `return`, `?`, `continue` or the end of the body is reached while the lock is held, when `m` is locked again while already held on that path (including through `m.with_lock(...)` / `m.update(...)` / `m.replace(...)` / `m.replace_with(...)` or inside their callback — `Mutex` is not reentrant, so this deadlocks), or when `m.unlock()` / `m.unlock(v)` is called without holding `m` via a bare `m.lock()` (including inside `m.with_lock(...)` / `m.update(...)` / `m.replace_with(...)`). Prefer `m.with_lock(fn(v) { ... })` or `m.update(fn(v) { ... })`, which release the lock on every path.
+
+```pion before
+pub fn peek_nonzero(m : Mutex[Int]) -> Int {
+  let v = m.lock()
+  if v == 0 {
+    return 0
+  }
+  m.unlock()
+  v
+}
+```
+
+```pion after
+pub fn peek_nonzero(m : Mutex[Int]) -> Int {
+  m.with_lock(fn(v : Int) -> Int {
+    if v == 0 {
+      return 0
+    }
+    v
+  })
+}
+```
+
+### L_STRING_CONCAT_IN_LOOP
+
+A `String` local declared outside a loop is grown with `s = s + e`, `s = e + s` or `s += e` inside it. Every such assignment allocates a new string and copies the whole accumulated text, so the loop costs O(N^2) in the final length. Build the text with one `StringBuilder` (`write_string`, then `to_string()` after the loop). Locals declared inside the loop body, an assignment followed in its block by an unconditional `return` (runs at most once) or `break` (then only an outer loop can repeat it), loops with a constant trip count (`for i in 0..<4`), loops whose condition reads `s.length()` / `s.is_empty()` (padding to a width: `while s.length() < w { s = "0" + s }`), statements after an unconditional top-level `s = <expr not reading s>` in the loop body (the string restarts every iteration), closures, and non-`String` `+` are never reported. Each (loop, variable) pair is reported once, at its first such assignment.
+
+```pion before
+pub fn join(xs : Array[String]) -> String {
+  let mut s = ""
+  for x in xs {
+    s = s + x + ","
+  }
+  s
+}
+```
+
+```pion after
+pub fn join(xs : Array[String]) -> String {
+  let sb = StringBuilder()
+  for x in xs {
+    sb.write_string(x)
+    sb.write_string(",")
+  }
+  sb.to_string()
+}
+```
+
+### L_RC_STRUCT_CYCLE
+
+A write closes a cycle of strong references between heap objects named in one body, so reference counting never frees them (Pion has no cycle collector). The check never looks at type definitions alone (trees, lists and DOMs are fine); it follows only the strong edges the body itself creates: `let u = S::{ f: v }` (also `Some(v)`, `[v]`), `u.f = v`, `u.f = Some(v)`, `u.xs[i] = v`, `u.push(v)`, `u.set(k, v)`, `u.xs.push(v)`, `u.m.set(k, v)`, where `u` and `v` are locals or parameters of a non-`val` struct, `Array`, `FixedArray` or `Map` type. It reports the write that stores `v` into `u` when `v` already reaches `u` (or is `u`): `a.next = Some(a)`, `a.next = Some(b); b.prev = Some(a)`, `let c = Child::{ parent: p }; p.kids.push(c)`. Only edges that certainly still exist count: overwriting or clearing a field, container removals, any call that can run other code, rebinding a name, branches that disagree and loops drop them. Stores through a field of another object (`t.rt.ready.push(t)`, a run queue or registry) and `Weak[T]` / `Strong[T]` values are not tracked. Make the back edge a `Weak[T]` (`Strong::new(v)` owns the value, `s.downgrade()` goes in the back field). A cycle built across functions (`let xs = items_of(root); xs.push(root)`) is not reported: assert `os::check_live_growth(w, fn() { ... })` in a test, and put the values in a new array instead of pushing into one taken from `root`.
+
+```pion before
+struct Parent {
+  name : String
+  kids : Array[Child]
+}
+
+struct Child {
+  parent : Parent
+}
+
+pub fn adopt(p : Parent) -> Int {
+  let c = Child::{ parent: p }
+  p.kids.push(c)
+  p.kids.length()
+}
+```
+
+```pion after
+struct Parent {
+  name : String
+  kids : Array[Child]
+}
+
+struct Child {
+  parent : Weak[Parent]
+}
+
+pub fn adopt(sp : Strong[Parent]) -> Int {
+  let p = sp.get()
+  let c = Child::{ parent: sp.downgrade() }
+  p.kids.push(c)
+  p.kids.length()
+}
+```
+
+### L_IGNORED_MUST_CHECK
+
+An expression statement drops a must-check value (`Channel::send`'s `Bool` or an uncovered `Result`).
+
+`Channel::send` returns `false` when the channel was closed and the value was never delivered, and some `Result` positions are not covered by the checker's `E_UNHANDLED_RESULT`. Check it, or discard it explicitly with `let _ = ...` / `... |> ignore` when the outcome really does not matter. The same predicate exempts those explicit discards from `L_REDUNDANT_DISCARD`, so the two rules never disagree on one statement.
+
+```pion before
+pub fn produce(ch : Channel[Int], n : Int) -> Unit {
+  for i in 0..<n {
+    ch.send(i)
+  }
+  ch.close()
+}
+```
+
+```pion after
+pub fn produce(ch : Channel[Int], n : Int) -> Int {
+  let mut sent = 0
+  for i in 0..<n {
+    if !ch.send(i) {
+      break
+    }
+    sent = sent + 1
+  }
+  ch.close()
+  sent
+}
+```
+
+### L_DEBUG_ASSERT_SIDE_EFFECT
+
+`--release` drops a write or IO inside `debug_assert`. Bind the result first.
+
+Neither the condition nor the message runs in a release build.
+Move changes to outer state and effectful `World` operations such as `fs_write` before the assertion.
+Read-only queries such as `clock_now_ms`, `fs_exists` and `proc::pid_alive` are fine.
+The lint follows function bodies, in this package and in path, git and workspace dependencies: `debug_assert(store.save(w, id).is_ok())` is reported when `save` ends in a file write two packages away. A `World` parameter alone does not trigger it.
+For the standard library it trusts `mut` parameters and a fixed list of writes that take `World` first (`fs::write_all`, `fs::remove_file`, `fs::rename`, `fs::close`, `os::env_set`, `proc::start`, `term::make_raw`, ...).
+A dependency's function that opens a file, reads it and closes it counts as a read; in the linted package's own code `fs::read` and `fs::close` always count.
+A dependency's write to memory is reported only when the assertion calls the function directly, the write changes an argument, and nothing but success comes back (`Unit` or `Result[Unit, E]`), so a regex or a parser that fills its own cache stays quiet.
+A trait method on a built-in type (`x.m()`, `Int::m(..)`) named like a built-in mutating method (`push`, `clear`, ...) counts as a write by that name alone, even if its `impl` only reads; what the body of the `impl` writes counts as well.
+It can still miss effects behind `extern "C"` functions, `dyn` or type-parameter methods, callbacks, chains of more than 16 calls, a dependency's private globals, and a dependency's method that changes its receiver and returns a value (`store.next_id()`).
+
+```pion before
+pub fn consume(xs : Array[Int]) -> Unit {
+  debug_assert(xs.pop().is_some())
+}
+```
+
+```pion after
+pub fn consume(xs : Array[Int]) -> Unit {
+  let item = xs.pop()
+  debug_assert(item.is_some())
+}
+```
+
+### L_UNUSED_RESULT
+
+An expression statement or dropped tail computes a pure value with no side effect, so the statement does nothing.
+
+The value is not `Unit`, `Never` or must-check, and evaluating it is observationally pure (literals, locals, field reads, operators other than `/` and `%`, struct / array / variant literals, read-only built-in methods such as `length` or `copy`, and calls of functions that write nothing but objects they create themselves). The usual cause is a value-semantics builder whose result was meant to be kept: `cmd.with_about("x")` returns a new `Cmd` and leaves `cmd` unchanged. Assign the value, or discard it explicitly with `let _ = ...` when the statement is really meant to do nothing. A function that is named but not called (`on_press=fn() { save }`) does nothing either: call it, `save()`, or pass `save` itself. Setters that write their receiver, `xs.pop()`, calls with IO or that may panic, and indexing (a bounds check) are never reported. There is no automatic fix: inserting `let _ = ` would hide the bug.
+
+```pion before
+struct Cmd {
+  name : String
+  about : String
+}
+
+fn Cmd::with_about(self : Cmd, a : String) -> Cmd {
+  Cmd::{ ..self, about: a }
+}
+
+pub fn describe(cmd : Cmd) -> String {
+  cmd.with_about("Copies files")
+  cmd.about
+}
+```
+
+```pion after
+struct Cmd {
+  name : String
+  about : String
+}
+
+fn Cmd::with_about(self : Cmd, a : String) -> Cmd {
+  Cmd::{ ..self, about: a }
+}
+
+pub fn describe(cmd : Cmd) -> String {
+  let described = cmd.with_about("Copies files")
+  described.about
+}
+```
+
+### L_MAP_KEYS_LENGTH
+
+Replace built-in `m.keys().length()` with `m.length()` to count Map entries in O(1) without allocating a key array. `--fix` drops `.keys()` only on a direct chain without intervening comments.
+
+```pion before
+pub fn count(m : Map[String, Int]) -> Int {
+  m.keys().length()
+}
+```
+
+```pion after
+pub fn count(m : Map[String, Int]) -> Int {
+  m.length()
+}
+```
+
+### L_BUILTIN_METHOD_SHADOW
+
+A `trait` implementation for a built-in type defines a method whose name collides with a built-in method on that type.
+
+Applies to built-in types (`Int`, `Float`, `Double`, `String`, `Bytes`, etc.) and built-in method names such as `min`, `max`, `clamp`, `compare`, `abs`, `to_string`, or `length`. Because built-in methods always take precedence on direct calls (`x.compare(y)`) while generic `[T : Trait]` calls dispatch to the trait `impl`, the two call forms can silently diverge or fail with unexpected arity/type errors. Pure single-expression forwarding impls (`self.<m>(params...)` in parameter order, or `self` for `String::to_string`) are exempt. Rename non-forwarding trait methods to avoid colliding with the built-in method name.
+
+```pion before
+trait CustomOrd {
+  fn compare(self : Self, other : Self) -> Int
+}
+
+impl CustomOrd for Int {
+  fn compare(self : Int, other : Int) -> Int {
+    other - self
+  }
+}
+```
+
+```pion after
+trait CustomOrd {
+  fn custom_cmp(self : Self, other : Self) -> Int
+}
+
+impl CustomOrd for Int {
+  fn custom_cmp(self : Int, other : Int) -> Int {
+    other - self
+  }
+}
+```
+
+### L_REMOVE_FRONT_IN_LOOP
+
+Calling `xs.remove(0)` (literal `0`) inside a non-fixed loop on an `Array[T]` declared outside that loop shifts every remaining element on each iteration, costing O(N^2) in total. Drain from the back with `xs.pop()`, iterate with an index cursor, or use a ring buffer. Constant trip-count loops, paths followed in the same block by an unconditional `return` or `break`, non-zero or dynamic indices, and arrays declared inside the loop body are never reported. Each `(loop, variable)` pair is reported once.
+
+```pion before
+pub fn drain_front(xs : Array[Int]) -> Int {
+  let mut sum = 0
+  while xs.length() > 0 {
+    sum += xs.remove(0)
+  }
+  sum
+}
+```
+
+```pion after
+pub fn drain_front(xs : Array[Int]) -> Int {
+  let mut sum = 0
+  let mut i = 0
+  while i < xs.length() {
+    sum += xs[i]
+    i += 1
+  }
+  sum
+}
+```
+
+### L_LOOP_TRANSIENT_BUFFER
+
+A `StringBuilder`, `Array`, or `Map` created empty inside a non-fixed loop body is written and read only inside that iteration without escaping the loop. Hoist the buffer above the loop and clear it at the start of each iteration (`sb.reset()` for `StringBuilder`, `xs.clear()` for `Array`, `m.clear()` for `Map`) to avoid reallocating on every iteration. `Bytes` has no `clear`/`reset` method and is never reported. Constant trip-count loops, escaping or captured buffers, `return`/`break` paths, and write-only or read-only buffers are never reported.
+
+```pion before
+pub fn format_all(xs : Array[String]) -> Int {
+  let mut total = 0
+  for x in xs {
+    let sb = StringBuilder()
+    sb.write_string(x)
+    total += sb.to_string().length()
+  }
+  total
+}
+```
+
+```pion after
+pub fn format_all(xs : Array[String]) -> Int {
+  let mut total = 0
+  let sb = StringBuilder()
+  for x in xs {
+    sb.reset()
+    sb.write_string(x)
+    total += sb.to_string().length()
+  }
+  total
+}
+```
+
+### L_SILENT_TRY_DISCARD
+
+A `match` on a `Result` has two or more unguarded arms whose patterns discard the payload (`_`, `_*`, `Ok(_)`, `Err(_)`) and whose bodies are all empty (`()` or `{}`). This silently swallows errors while bypassing `L_IGNORED_MUST_CHECK`. Handle `Err(e)` explicitly, or write `let _ = <expr>` when discarding the result is intentional. Explicit `let _ = r` and `r |> ignore` remain accepted and are never reported by this rule.
+
+```pion before
+pub fn ignore_err(r : Result[Int, String]) -> Unit {
+  match r {
+    Ok(_) => ()
+    Err(_) => ()
+  }
+}
+```
+
+```pion after
+pub fn ignore_err(r : Result[Int, String]) -> Unit {
+  let _ = r
+}
+```
+
+### L_DEBUG_ASSERT_IN_TEST
+
+Opt-in (`--rule L_DEBUG_ASSERT_IN_TEST`): `debug_assert` in a test block or `*_test.pion` helper is silently stripped in `--release`. Replace it with `assert` so checks run in both dev and release builds.
+
+This rule is disabled by default and runs only when explicitly passed via `pionc lint --rule L_DEBUG_ASSERT_IN_TEST`. Ordinary production functions outside `*_test.pion` and `bench` blocks are not reported. Nested `debug_assert` calls inside `cond` or `msg` are reported as well. Because switching from `debug_assert` to `assert` intentionally changes `--release` execution and switches message evaluation from eager to lazy, this rule is diagnostic-only and never emits `"machine"` edits; `pionc lint --fix --rule L_DEBUG_ASSERT_IN_TEST` leaves `debug_assert` sites untouched (while still applying `"machine"` edits from mandatory rules) so a person or agent can confirm `assert` is unshadowed and the behavior change is intended.
+
+```pion before
+test "checks sum" {
+  debug_assert(1 + 2 == 3, "sum")
+}
+```
+
+```pion after
+test "checks sum" {
+  assert(1 + 2 == 3, "sum")
+}
+```
+
+---
+
+## Parse Migration Notes
+
+### Invalid `extern "C"` link names (`E_PARSE`)
+
+Every `extern "C" fn` declaration (imported or exported, explicit `= "..."` or defaulted to the Pion function name) emits its link name verbatim as an unquoted QBE link symbol and therefore must match `[A-Za-z._][A-Za-z0-9_.$]*`. Invalid explicit `= "..."` strings (such as empty strings, names starting with a digit or `$`, or names containing hyphens or spaces) are rejected at declaration time with `E_PARSE` and carry no automatic `"machine"` edit because link names must match the actual external ABI symbol.
+
+Migration strategy by case:
+- **Native C import/export**: set `= "..."` to match the actual imported/exported link symbol using `[A-Za-z._][A-Za-z0-9_.$]*` (note that `.` and `$` are QBE/assembler symbol characters rather than portable C identifier characters). If a foreign symbol cannot be represented as an unquoted QBE link symbol, expose a small C wrapper function with a valid C symbol name and bind to that wrapper.
+- **Wasm32 `#wasm_import`**: keep a valid unquoted QBE link symbol (`[A-Za-z._][A-Za-z0-9_.$]*`) for `= "..."` (or omit `= "..."` to default to the Pion function name) and place arbitrary non-empty UTF-8 Wasm module/field names (such as hyphenated or digit-leading names) in `#wasm_import("mod", "name")`.
+
+Before:
+```pion
+extern "C" fn host_size() -> Int = "host-size"
+#wasm_import("host-mod", "log-i32")
+extern "C" fn host_log(x : Int) -> Unit = "log-i32"
+```
+
+After:
+```pion
+// Match the actual C symbol (or a C wrapper with a valid C symbol name):
+extern "C" fn host_size() -> Int = "host_size_wrap"
+// Keep arbitrary Wasm names in #wasm_import("mod", "name"):
+#wasm_import("host-mod", "log-i32")
+extern "C" fn host_log(x : Int) -> Unit = "c_log_i32"
+```
+
+### Test function symbol colliding with `extern "C"` (`E_DUP_DEF`)
+
+Each `test` block is emitted under the content-stable symbol `$pion_test_fn_h<16hex>` (first 16 lowercase hex digits of `SHA-256("pion_test_fn_v1\0" + name + "\0" + occ)`, with `_1`, `_2`, ... appended on hash collisions). When any emitted test symbol matches an `extern "C"` binding or export symbol from the same package or an imported package (or `--entry-symbol` / `--init-symbol`), test code generation fails with `E_DUP_DEF` instead of emitting duplicate QBE definitions.
+
+This diagnostic carries no automatic `"machine"` edit because renaming either side changes external behavior: changing the `test "..."` display name changes `--filter` selectors and test output names, while changing the `extern "C"` link symbol changes the C ABI contract.
+
+Migration strategy:
+- **Fixed C ABI**: keep the `extern "C"` symbol unchanged, rename the colliding `test "..."` display name, and update any `--filter` selectors that reference it.
+- **Both sides controlled**: rename the `extern "C"` symbol (and its corresponding C binding or export) together so it no longer matches the generated `pion_test_fn_h<16hex>` symbol.
+
+Before:
+```pion
+extern "C" fn ext_clash() -> Int = "pion_test_fn_h6afccdc98adf1108"
+test "x" { assert(true) }
+```
+
+After:
+```pion
+extern "C" fn ext_clash() -> Int = "pion_test_fn_h6afccdc98adf1108"
+test "x_renamed" { assert(true) }
+```

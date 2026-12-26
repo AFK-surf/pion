@@ -1,0 +1,211 @@
+// Borrowed `#thread_local` reads and reuse of a dominating read (SPEC.md §3.2):
+// lazy init on untaken paths, ownership transfers (return, containers, `mut`
+// rebinding, closure capture, values leaving a thread that then exits).
+struct Box {
+  id : Int
+  mut hits : Int
+  mut items : Array[Int]
+  tag : String
+}
+
+struct Holder {
+  b : Box
+  s : String
+}
+
+let INITS : AtomicInt = AtomicInt::new(0)
+let NAME_INITS : AtomicInt = AtomicInt::new(0)
+
+#thread_local
+let B : Box = Box::{ id: INITS.fetch_add(1), hits: 0, items: [], tag: "box-" + INITS.load().to_string() }
+
+// A heap (non-literal) Send value.
+#thread_local
+let NAME : String = "name-" + NAME_INITS.fetch_add(1).to_string()
+
+#thread_local
+let LAZY : Box = Box::{ id: 1000 + INITS.fetch_add(1), hits: 0, items: [], tag: "lazy" }
+
+#thread_local
+let LAZY2 : Box = Box::{ id: 2000 + NAME_INITS.fetch_add(100), hits: 0, items: [], tag: "lazy2" }
+
+fn only_if(cond : Bool) -> Int {
+  if cond { LAZY2.id } else { 0 }
+}
+
+fn only_loop(n : Int) -> Int {
+  let mut i = 0
+  let mut acc = 0
+  while i < n {
+    acc = acc + LAZY2.hits
+    i = i + 1
+  }
+  acc
+}
+
+#thread_local
+let ARR : Array[Int] = [1, 2, 3]
+
+fn grab_name() -> String {
+  NAME
+}
+
+fn grab_box() -> Box {
+  B
+}
+
+fn make_reader() -> () -> Int {
+  let b = B
+  fn() -> Int { b.id * 100 + b.hits }
+}
+
+fn holder() -> Holder {
+  Holder::{ b: B, s: NAME }
+}
+
+// Reads in a branch only: the later read must not reuse a getter result from
+// the untaken path (lazy init stays on demand).
+fn maybe(cond : Bool) -> Int {
+  let mut r = 0
+  if cond {
+    r = LAZY.id + LAZY.hits
+  }
+  r + LAZY.items.length()
+}
+
+fn in_loop(n : Int) -> Int {
+  let mut i = 0
+  let mut acc = 0
+  while i < n {
+    acc = acc + LAZY.id
+    LAZY.hits = LAZY.hits + 1
+    i = i + 1
+  }
+  acc
+}
+
+fn in_match(k : Int) -> Int {
+  match k {
+    0 => B.id
+    1 => {
+      B.hits = B.hits + 1
+      B.hits
+    }
+    _ => B.items.length() + B.tag.length()
+  }
+}
+
+fn rec(n : Int) -> Int {
+  if n == 0 {
+    return B.hits
+  }
+  B.hits = B.hits + 1
+  let r = rec(n - 1)
+  r + B.items.length()
+}
+
+fn reassign(n : Int) -> Int {
+  let mut x = NAME
+  let mut total = x.length()
+  let mut i = 0
+  while i < n {
+    x = "tmp-" + i.to_string()
+    total = total + x.length() + NAME.length()
+    x = NAME
+    i = i + 1
+  }
+  total + x.length()
+}
+
+fn push_into(dst : Array[String]) -> Unit {
+  dst.push(NAME)
+  dst.push(B.tag)
+}
+
+fn bump(a : Array[Int]) -> Unit {
+  a.push(a.length())
+}
+
+fn arr_mut() -> Int {
+  bump(ARR)
+  ARR.push(9)
+  ARR.length()
+}
+
+fn store_map() -> Map[String, String] {
+  let m : Map[String, String] = Map([])
+  m.set("n", NAME)
+  m.set("t", B.tag)
+  m
+}
+
+pub fn main(world : World) -> Int {
+  // 1. Lazy: untaken branch / zero-trip loop never initializes `LAZY2`.
+  let n0 = NAME_INITS.load()
+  let u = only_if(false) + only_loop(0)
+  let n1 = NAME_INITS.load()
+  let v = only_if(true)
+  io_println(world, "untaken: u=" + u.to_string() + " inits=" + (n1 - n0).to_string() + " then v=" + v.to_string() + " inits=" + (NAME_INITS.load() - n1).to_string())
+  let i0 = INITS.load()
+  let a = maybe(false)
+  let i1 = INITS.load()
+  let z = in_loop(0)
+  let i2 = INITS.load()
+  io_println(world, "after untaken if: a=" + a.to_string() + " z=" + z.to_string() + " inits=" + (i1 - i0).to_string() + "," + (i2 - i1).to_string())
+  let c = maybe(true)
+  let d = in_loop(3)
+  io_println(world, "lazy taken: c=" + c.to_string() + " d=" + d.to_string() + " hits=" + LAZY.hits.to_string())
+  // 2. match / recursion / reassignment / mut arg / containers.
+  io_println(world, "match: " + in_match(0).to_string() + " " + in_match(1).to_string() + " " + in_match(2).to_string())
+  io_println(world, "rec: " + rec(5).to_string() + " hits=" + B.hits.to_string())
+  io_println(world, "reassign: " + reassign(50).to_string() + " name=" + NAME)
+  io_println(world, "arr_mut: " + arr_mut().to_string() + " " + arr_mut().to_string())
+  let sink : Array[String] = []
+  push_into(sink)
+  push_into(sink)
+  let m = store_map()
+  io_println(world, "sink: " + sink.length().to_string() + " " + sink[0] + " " + sink[3] + " map=" + m.get("n").unwrap_or("?"))
+  // 3. Values that leave a worker thread outlive its exit (its slots released).
+  let ch : Channel[String] = Channel::new(16)
+  let got_ids = AtomicInt::new(0)
+  let readers_sum = AtomicInt::new(0)
+  let main_id = B.id
+  scope(world, fn(s : Scope) -> Unit {
+    let mut t = 0
+    while t < 4 {
+      spawn(s, fn() -> Unit {
+        let n = grab_name()
+        let _ = ch.send(n)
+        let _ = ch.send(B.tag)
+        let h = holder()
+        let bx = grab_box()
+        bx.hits = bx.hits + 7
+        let rd = make_reader()
+        let _ = readers_sum.fetch_add(rd() + h.b.hits + h.s.length())
+        // A closure reading the binding itself sees this thread's value.
+        let own = fn() -> Int { B.id }
+        if own() != main_id { let _ = got_ids.fetch_add(1) }
+      })
+      t = t + 1
+    }
+  })
+  ch.close()
+  let mut names : Array[String] = []
+  while true {
+    match ch.recv() {
+      Some(v) => names.push(v)
+      None => break
+    }
+  }
+  let mut tot = 0
+  let mut k = 0
+  while k < names.length() {
+    tot = tot + names[k].length()
+    k = k + 1
+  }
+  io_println(world, "threads: names=" + names.length().to_string() + " len=" + tot.to_string() + " own_ids=" + got_ids.load().to_string() + " readers>0=" + (readers_sum.load() > 0).to_string())
+  // 4. The main thread's value is still intact and distinct per binding.
+  let h = holder()
+  io_println(world, "main: id=" + B.id.to_string() + " hits=" + B.hits.to_string() + " " + h.s + " " + h.b.tag)
+  0
+}

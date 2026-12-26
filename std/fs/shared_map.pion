@@ -1,0 +1,525 @@
+///| Writable shared file mappings: memory that other processes mapping the same
+///| file read and write at the same time, like the wal-index (`-shm`) of
+///| SQLite, and memory of this process alone behind the same type. Nothing here
+///| hands out the memory as `Bytes`: the compiler may assume that only the
+///| program changes those.
+
+import "ioerr"
+
+extern "C" fn c_fs_map_shared(h : Int64, offset : Int64, len : Int, err_buf : Ptr, err_cap : Int) -> Int64 = "pion_fs_std_map_shared"
+
+extern "C" fn c_fs_map_anonymous(len : Int, err_buf : Ptr, err_cap : Int) -> Int64 = "pion_fs_std_map_anonymous"
+
+extern "C" fn c_fs_map_count_in(room : Ptr) -> Int64 = "pion_fs_std_map_count_in"
+
+extern "C" fn c_fs_map_count_add(at : Int64, d : Int) -> Int = "pion_fs_std_map_count_add"
+
+extern "C" fn c_fs_map_count_or(at : Int64, bits : Int) -> Int = "pion_fs_std_map_count_or"
+
+extern "C" fn c_fs_map_ctrl_new() -> Int64 = "pion_fs_std_map_ctrl_new"
+
+extern "C" fn c_fs_map_ctrl_free(ctrl : Int64) -> Unit = "pion_fs_std_map_ctrl_free"
+
+extern "C" fn c_fs_unmap(at : Int64, len : Int, err_buf : Ptr, err_cap : Int) -> Int = "pion_fs_std_unmap"
+
+extern "C" fn c_fs_map_load_u32(at : Int64) -> UInt = "pion_fs_std_map_load_u32"
+
+extern "C" fn c_fs_map_store_u32(at : Int64, v : UInt) -> Unit = "pion_fs_std_map_store_u32"
+
+extern "C" fn c_fs_map_load_u16(at : Int64) -> Int = "pion_fs_std_map_load_u16"
+
+extern "C" fn c_fs_map_store_u16(at : Int64, v : Int) -> Unit = "pion_fs_std_map_store_u16"
+
+extern "C" fn c_fs_map_load_u32_sc(users : Int64, at : Int64) -> Int64 = "pion_fs_std_map_load_u32_sc"
+
+extern "C" fn c_fs_map_store_u32_sc(users : Int64, at : Int64, v : UInt) -> Int = "pion_fs_std_map_store_u32_sc"
+
+extern "C" fn c_fs_map_load_u16_sc(users : Int64, at : Int64) -> Int = "pion_fs_std_map_load_u16_sc"
+
+extern "C" fn c_fs_map_store_u16_sc(users : Int64, at : Int64, v : Int) -> Int = "pion_fs_std_map_store_u16_sc"
+
+extern "C" fn c_fs_map_load_u32_relaxed(at : Int64) -> UInt = "pion_fs_std_map_load_u32_relaxed"
+
+extern "C" fn c_fs_map_store_u32_relaxed(at : Int64, v : UInt) -> Unit = "pion_fs_std_map_store_u32_relaxed"
+
+extern "C" fn c_fs_map_load_u16_relaxed(at : Int64) -> Int = "pion_fs_std_map_load_u16_relaxed"
+
+extern "C" fn c_fs_map_store_u16_relaxed(at : Int64, v : Int) -> Unit = "pion_fs_std_map_store_u16_relaxed"
+
+extern "C" fn c_fs_map_barrier() -> Unit = "pion_fs_std_map_barrier"
+
+extern "C" fn c_fs_map_read(at : Int64, dst : Ptr, len : Int) -> Unit = "pion_fs_std_map_read"
+
+extern "C" fn c_fs_map_write(at : Int64, src : Ptr, len : Int) -> Unit = "pion_fs_std_map_write"
+
+/// A handle to memory mapped by `map_shared` or `map_anonymous`. A copy is the
+/// same handle: `unmap` ends it for all of them. `share_map` makes another
+/// handle to the same memory. `Send`: threads may use and unmap one handle at
+/// the same time, as with `File`. Threads that access it all the time do so
+/// faster through a handle each, since every access counts itself in and out.
+///
+/// An access outside the range, not aligned to its width or after `unmap`
+/// panics.
+///
+/// The memory of `map_shared` is the file: when another process truncates the
+/// file, or the disk is full and a hole is written, an access is a fault the
+/// system ends the process with (`SIGBUS`; on Windows a truncation is refused
+/// while a mapping exists). Processes that share a file must agree, by a lock, not to
+/// truncate it while it is mapped, and grow it by writing rather than
+/// `set_len` where a full disk must be an `Err`.
+///
+/// After a `fork` the child must not use it (nor a `File`).
+pub struct SharedMap {
+  // Of the first byte of the range, which need not start a page.
+  priv addr : Int64
+  priv len : Int
+  // The address of the use count, which is what `users` is in File, but on a
+  // cache line of its own inside `room`. Nothing else touches `room`.
+  priv users : Int64
+  priv room : Mutex[Bytes]
+  // Handles to the memory that are not released yet, one count for all.
+  priv handles : AtomicInt
+  // Heap atomic refcount shared by the live `SharedMap` set (counted as 1) and
+  // each live `MapView` (1 each), freed by the last `unmap`/`unpin_map`.
+  priv ctrl : Int64
+}
+
+/// Maps bytes `[offset, offset + len)` of `f` for reading and writing, shared
+/// with every process that maps them. Both must be multiples of 4, at any
+/// place in the file; `f` must be a regular file open for reading and writing
+/// (`InvalidInput` for an append handle, `PermissionDenied` when it lacks one
+/// of the two).
+///
+/// A file that ends before the range is `UnexpectedEof` and stays as it is:
+/// grow it, then map. That also works while other ranges are mapped, whose
+/// extent does not change. A range may be mapped any number of times;
+/// `OutOfMemory` when the process has no room for another mapping.
+///
+/// The mapping and `f` are independent: it opens, copies and closes no handle
+/// (so POSIX record locks stay), and either may be closed first. While it
+/// lasts, closing `f` need not release a lock taken by `lock`: unlock it.
+pub fn map_shared(w : World, f : File, offset : Int64, len : Int) -> Result[SharedMap, ioerr::IoError] {
+  let _ = w
+  if f.append {
+    return Err(invalid("map_shared: file opened for append"))
+  }
+  let err_buf = new_err_buf()
+  let addr = with_file(f, fn(h) { unsafe { c_fs_map_shared(h, offset, len, err_buf, ERR_BUF_CAP) } })
+  if addr == 0L {
+    return Err(ctx(unsafe { take_err(err_buf) }, ": " + f.path))
+  }
+  unsafe { free_err_buf(err_buf) }
+  new_map(addr, len)
+}
+
+/// Maps `len` zero bytes (a positive multiple of 4, else `InvalidInput`) that
+/// belong to no file and that no other process sees, for code that works on a
+/// `SharedMap` either way. Everything else is as with `map_shared`.
+/// `OutOfMemory` when there is no room.
+pub fn map_anonymous(w : World, len : Int) -> Result[SharedMap, ioerr::IoError] {
+  let _ = w
+  let err_buf = new_err_buf()
+  let addr = unsafe { c_fs_map_anonymous(len, err_buf, ERR_BUF_CAP) }
+  if addr == 0L {
+    return Err(unsafe { take_err(err_buf) })
+  }
+  unsafe { free_err_buf(err_buf) }
+  new_map(addr, len)
+}
+
+/// Another handle to the memory of `m`, for example for another thread. All
+/// handles are equal: each is ended by its own `unmap`, in any order, and the
+/// last one to end unmaps the memory. Takes no system call and no further
+/// mapping. Panics when `m` is unmapped. A plain copy is not another handle:
+/// see `unmap`.
+pub fn share_map(w : World, m : SharedMap) -> SharedMap {
+  let _ = w
+  // Counted in, `m` is not released, so the memory stays while it is counted.
+  let _ = enter_map(m, 0, 0, 1)
+  let other = new_handle(m.addr, m.len, m.handles, m.ctrl)
+  leave_map(m)
+  other
+}
+
+fn new_map(addr : Int64, len : Int) -> Result[SharedMap, ioerr::IoError] {
+  let ctrl = unsafe { c_fs_map_ctrl_new() }
+  if ctrl == 0L {
+    let err_buf = new_err_buf()
+    let _ = unsafe { c_fs_unmap(addr, len, err_buf, ERR_BUF_CAP) }
+    unsafe { free_err_buf(err_buf) }
+    return Err(ioerr::new(ioerr::ErrorKind::OutOfMemory, "map: out of memory"))
+  }
+  Ok(new_handle(addr, len, AtomicInt::new(0), ctrl))
+}
+
+fn new_handle(addr : Int64, len : Int, handles : AtomicInt, ctrl : Int64) -> SharedMap {
+  let _ = handles.fetch_add(1)
+  let room = Mutex::new(Bytes::new(248))
+  let users = room.with_lock(fn(b : Bytes) -> Int64 { unsafe { c_fs_map_count_in(bytes_data_ptr(b)) } })
+  SharedMap::{ addr, len, users, room, handles, ctrl }
+}
+
+/// Ends this handle and its copies (`let b = a`), not those `share_map` made;
+/// idempotent. The memory is unmapped when the last handle and every active
+/// `MapView` pinned from it (`pin_map` / `unpin_map`) have ended: with no
+/// access or `MapView` in progress, when `unmap` of the last handle returns.
+/// Active `MapView` values defer the actual unmap until `unpin_map` releases
+/// the last one (`MapView` word loads and stores use relaxed atomic ordering,
+/// so cross-thread or cross-process synchronization needs `memory_barrier()`,
+/// a file lock, or a `Mutex`). A second call, also one at the same time on
+/// another thread, returns `Ok` at once, possibly before that: only the
+/// return of the call that does the unmapping shows that it is done.
+///
+/// ```pion
+/// let same = m                    // a copy: the same handle
+/// let other = fs::share_map(w, m) // another handle
+/// let _ = fs::unmap(w, m)         // ends `m` and `same`, not `other`
+/// let _ = fs::unmap(w, other)     // the last one: the memory is unmapped
+/// ```
+///
+/// Like `close`, it does not wait for accesses in progress on other threads:
+/// the last of them unmaps, and an error of that is dropped. So before giving
+/// up a lock that keeps others from truncating the file, unmap every handle
+/// and make sure no thread is still in an access.
+pub fn unmap(w : World, m : SharedMap) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  // Whoever finds the handle closed and unused releases it: this call, or the
+  // last access to return. An access that comes too late panics, so unlike the
+  // calls on a File it never drains the count a second time.
+  if unsafe { c_fs_map_count_or(m.users, HANDLE_CLOSED) } == 0 {
+    release_map(m)
+  } else {
+    Ok(())
+  }
+}
+
+/// Once for each handle, when nothing uses it any more.
+fn release_map(m : SharedMap) -> Result[Unit, ioerr::IoError] {
+  if m.handles.fetch_add(-1) > 1 {
+    return Ok(())
+  }
+  unmap_ctrl(m.addr, m.len, m.ctrl)
+}
+
+fn unmap_ctrl(addr : Int64, len : Int, ctrl : Int64) -> Result[Unit, ioerr::IoError] {
+  if unsafe { c_fs_map_count_add(ctrl, -1) } > 1 {
+    return Ok(())
+  }
+  unsafe { c_fs_map_ctrl_free(ctrl) }
+  let err_buf = new_err_buf()
+  unsafe { ok_unit(unsafe { c_fs_unmap(addr, len, err_buf, ERR_BUF_CAP) }, err_buf) }
+}
+
+/// A pinned, non-`Send` view of a `SharedMap`'s memory. While pinned, the
+/// underlying mapping remains alive even if another thread calls `unmap` on the
+/// original `SharedMap`; `unpin_map` releases this pin (and unmaps the memory
+/// if it was the last handle).
+///
+/// Because `MapView` is `!Send` (it carries a `mut` field), word accesses skip
+/// per-access atomic reference counting and validate bounds and liveness in a
+/// single comparison: `unpin_map` sets `len` to `0`, so any access after
+/// `unpin_map` or after `with_map` returns panics deterministically even if the
+/// view escaped.
+///
+/// Word loads and stores on `MapView` use relaxed atomic ordering — matching
+/// `map_read` and `map_write` — rather than sequential consistency. Insert
+/// `memory_barrier()` between accesses that other threads or processes must
+/// observe in order, or synchronize through a file lock or `Mutex`.
+pub struct MapView {
+  priv addr : Int64
+  // `!Send` (mutable field); set to 0 non-atomically by `unpin_map`, so one
+  // bounds check catches both out-of-range offsets and post-unpin accesses.
+  priv mut len : Int
+  // Original mapping length passed to `c_fs_unmap` by the last handle or view.
+  priv orig_len : Int
+  // Opaque address of the shared atomic refcount created with the mapping.
+  priv ctrl : Int64
+}
+
+/// Pins `m` into a `!Send` `MapView` for fast single-threaded (or
+/// externally synchronized) access without per-word atomic handle reference
+/// counting. Panics when `m` is already unmapped.
+///
+/// Each `pin_map` holds its own reference on the underlying mapping until
+/// `unpin_map` is called, so calling `unmap` on `m` (even from another thread)
+/// leaves the view usable until `unpin_map`.
+pub fn pin_map(w : World, m : SharedMap) -> MapView {
+  let _ = w
+  let _ = enter_map(m, 0, 0, 1)
+  let prev = unsafe { c_fs_map_count_add(m.ctrl, 1) }
+  if prev < 0 || prev >= 0x40000000 {
+    let _ = unsafe { c_fs_map_count_add(m.ctrl, -1) }
+    leave_map(m)
+    panic("std/fs: pin_map: too many active MapView pins")
+  }
+  leave_map(m)
+  MapView::{ addr: m.addr, len: m.len, orig_len: m.len, ctrl: m.ctrl }
+}
+
+/// Ends this `MapView` and its copies (`let v2 = v`); idempotent. Sets `len` to
+/// `0` so any later access panics deterministically, and unmaps the underlying
+/// memory if this was the last handle or view referencing it.
+pub fn unpin_map(w : World, v : MapView) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  if v.len == 0 {
+    return Ok(())
+  }
+  v.len = 0
+  unmap_ctrl(v.addr, v.orig_len, v.ctrl)
+}
+
+/// Pins `m`, invokes `op` with the resulting `!Send` `MapView`, then unpins it
+/// before returning `op`'s result. Even if `op` copies or escapes the view,
+/// `len` is zeroed when `with_map` returns so subsequent accesses panic
+/// deterministically without use-after-free.
+pub fn with_map[T](w : World, m : SharedMap, op : (MapView) -> T) -> T {
+  let v = pin_map(w, m)
+  let r = op(v)
+  let _ = unpin_map(w, v)
+  r
+}
+
+fn panic_map_bounds(len : Int, off : Int, width : Int, align : Int) -> Never {
+  panic(
+    "std/fs: access to " + width.to_string() + " bytes at " + off.to_string() + " is outside the SharedMap of " +
+    len.to_string() + " bytes or not aligned to " + align.to_string(),
+  )
+}
+
+fn panic_map_closed(len : Int, off : Int, width : Int) -> Never {
+  panic(
+    "std/fs: access to " + width.to_string() + " bytes at " + off.to_string() + " of a SharedMap of " +
+    len.to_string() + " bytes after unmap",
+  )
+}
+
+fn panic_map_view_unpinned(orig_len : Int, off : Int, width : Int) -> Never {
+  panic(
+    "std/fs: access to " + width.to_string() + " bytes at " + off.to_string() + " of a MapView of " +
+    orig_len.to_string() + " bytes after unpin",
+  )
+}
+
+fn panic_map_view_u16(v : Int) -> Never {
+  panic("std/fs: MapView::store_u16 of " + v.to_string() + ", which is not a 16-bit value")
+}
+
+fn panic_map_view_bounds(v : MapView, off : Int, width : Int, align : Int) -> Never {
+  if v.len == 0 {
+    panic_map_view_unpinned(v.orig_len, off, width)
+  }
+  panic(
+    "std/fs: access to " + width.to_string() + " bytes at " + off.to_string() + " is outside the MapView of " +
+    v.len.to_string() + " bytes or not aligned to " + align.to_string(),
+  )
+}
+
+/// The address of `width` bytes at `off`, counted in until `leave_map`.
+/// `align` must be a power of 2 (1, 2 or 4).
+fn enter_map(m : SharedMap, off : Int, width : Int, align : Int) -> Int64 {
+  if off < 0 || width < 0 || off > m.len - width || (off & (align - 1)) != 0 {
+    panic_map_bounds(m.len, off, width, align)
+  }
+  if unsafe { c_fs_map_count_add(m.users, 1) } >= HANDLE_CLOSED {
+    panic_map_closed(m.len, off, width)
+  }
+  m.addr + off.to_int64()
+}
+
+fn leave_map(m : SharedMap) -> Unit {
+  if unsafe { c_fs_map_count_add(m.users, -1) } == HANDLE_CLOSED + 1 {
+    let _ = release_map(m)
+  }
+}
+
+/// Atomically reads the 32-bit word at `off` (a multiple of 4), in the
+/// machine's byte order. Sequentially consistent: later accesses, copies
+/// included, are not moved before it.
+pub fn map_load_u32(w : World, m : SharedMap, off : Int) -> UInt {
+  let _ = w
+  if off < 0 || off > m.len - 4 || (off & 3) != 0 {
+    panic_map_bounds(m.len, off, 4, 4)
+  }
+  let r = unsafe { c_fs_map_load_u32_sc(m.users, m.addr + off.to_int64()) }
+  if r.reinterpret_as_uint64() > 0xFFFFFFFFUL {
+    if r < 0L {
+      panic_map_closed(m.len, off, 4)
+    }
+    let _ = release_map(m)
+  }
+  r.reinterpret_as_uint64().to_uint()
+}
+
+/// Atomically writes the 32-bit word at `off` (a multiple of 4), in the
+/// machine's byte order. Sequentially consistent: earlier accesses, copies
+/// included, are not moved after it.
+pub fn map_store_u32(w : World, m : SharedMap, off : Int, v : UInt) -> Unit {
+  let _ = w
+  if off < 0 || off > m.len - 4 || (off & 3) != 0 {
+    panic_map_bounds(m.len, off, 4, 4)
+  }
+  let st = unsafe { c_fs_map_store_u32_sc(m.users, m.addr + off.to_int64(), v) }
+  if st != 0 {
+    if st < 0 {
+      panic_map_closed(m.len, off, 4)
+    }
+    let _ = release_map(m)
+  }
+}
+
+/// `map_load_u32` for the 16-bit value at `off` (a multiple of 2).
+pub fn map_load_u16(w : World, m : SharedMap, off : Int) -> Int {
+  let _ = w
+  if off < 0 || off > m.len - 2 || (off & 1) != 0 {
+    panic_map_bounds(m.len, off, 2, 2)
+  }
+  let r = unsafe { c_fs_map_load_u16_sc(m.users, m.addr + off.to_int64()) }
+  if r.reinterpret_as_uint() > 65535U {
+    if r < 0 {
+      panic_map_closed(m.len, off, 2)
+    }
+    let _ = release_map(m)
+    return r & 0xFFFF
+  }
+  r
+}
+
+/// `map_store_u32` for the 16-bit value at `off` (a multiple of 2), leaving
+/// its neighbours alone. A `v` outside `0..=65535` panics.
+pub fn map_store_u16(w : World, m : SharedMap, off : Int, v : Int) -> Unit {
+  let _ = w
+  if v < 0 || v > 65535 {
+    panic("std/fs: map_store_u16 of " + v.to_string() + ", which is not a 16-bit value")
+  }
+  if off < 0 || off > m.len - 2 || (off & 1) != 0 {
+    panic_map_bounds(m.len, off, 2, 2)
+  }
+  let st = unsafe { c_fs_map_store_u16_sc(m.users, m.addr + off.to_int64(), v) }
+  if st != 0 {
+    if st < 0 {
+      panic_map_closed(m.len, off, 2)
+    }
+    let _ = release_map(m)
+  }
+}
+
+/// The length of this view in bytes; returns `0` after `unpin_map`.
+pub fn MapView::length(self : MapView) -> Int {
+  self.len
+}
+
+/// Reads the 16-bit value at `off` (a multiple of 2) with relaxed atomic
+/// ordering, in the machine's byte order. Order against other threads or
+/// processes with `memory_barrier()`, a file lock or a `Mutex`.
+pub fn MapView::load_u16(self : MapView, off : Int) -> Int {
+  if off < 0 || off > self.len - 2 || (off & 1) != 0 {
+    panic_map_view_bounds(self, off, 2, 2)
+  }
+  unsafe { c_fs_map_load_u16_relaxed(self.addr + off.to_int64()) }
+}
+
+/// Reads the 32-bit word at `off` (a multiple of 4) with relaxed atomic
+/// ordering, in the machine's byte order. Order against other threads or
+/// processes with `memory_barrier()`, a file lock or a `Mutex`.
+pub fn MapView::load_u32(self : MapView, off : Int) -> UInt {
+  if off < 0 || off > self.len - 4 || (off & 3) != 0 {
+    panic_map_view_bounds(self, off, 4, 4)
+  }
+  unsafe { c_fs_map_load_u32_relaxed(self.addr + off.to_int64()) }
+}
+
+/// Writes the 16-bit value at `off` (a multiple of 2) with relaxed atomic
+/// ordering, leaving its neighbours alone. A `v` outside `0..=65535` panics.
+pub fn MapView::store_u16(self : MapView, off : Int, v : Int) -> Unit {
+  if v < 0 || v > 65535 {
+    panic_map_view_u16(v)
+  }
+  if off < 0 || off > self.len - 2 || (off & 1) != 0 {
+    panic_map_view_bounds(self, off, 2, 2)
+  }
+  unsafe { c_fs_map_store_u16_relaxed(self.addr + off.to_int64(), v) }
+}
+
+/// Writes the 32-bit word at `off` (a multiple of 4) with relaxed atomic
+/// ordering, in the machine's byte order.
+pub fn MapView::store_u32(self : MapView, off : Int, v : UInt) -> Unit {
+  if off < 0 || off > self.len - 4 || (off & 3) != 0 {
+    panic_map_view_bounds(self, off, 4, 4)
+  }
+  unsafe { c_fs_map_store_u32_relaxed(self.addr + off.to_int64(), v) }
+}
+
+/// Copies `len` bytes at `off` into `dst` at `dst_off`, with the per-word
+/// atomicity and relaxed ordering guarantees of `map_read`. Panics after
+/// `unpin_map`, including when `len == 0`.
+pub fn MapView::read(self : MapView, off : Int, dst : Bytes, dst_off : Int, len : Int) -> Unit {
+  check_copy(dst, dst_off, len)
+  // A zero-length write: traps on a read-only mapping, touches nothing else.
+  dst.copy_from_string(dst_off, "", 0, 0)
+  if self.len == 0 {
+    panic_map_view_unpinned(self.orig_len, off, len)
+  }
+  if off < 0 || len < 0 || off > self.len - len {
+    panic_map_view_bounds(self, off, len, 1)
+  }
+  unsafe { c_fs_map_read(self.addr + off.to_int64(), ptr_offset(bytes_data_ptr(dst), dst_off.to_int64()), len) }
+}
+
+/// Copies `len` bytes of `src` at `src_off` to `off`, with the per-word
+/// atomicity and relaxed ordering guarantees of `map_write`. Panics after
+/// `unpin_map`, including when `len == 0`.
+pub fn MapView::write(self : MapView, off : Int, src : Bytes, src_off : Int, len : Int) -> Unit {
+  check_copy(src, src_off, len)
+  if self.len == 0 {
+    panic_map_view_unpinned(self.orig_len, off, len)
+  }
+  if off < 0 || len < 0 || off > self.len - len {
+    panic_map_view_bounds(self, off, len, 1)
+  }
+  unsafe { c_fs_map_write(self.addr + off.to_int64(), ptr_offset(bytes_data_ptr(src), src_off.to_int64()), len) }
+}
+
+/// Copies `len` bytes at `off` into `dst` at `dst_off`. Not atomic as a whole:
+/// it may mix bytes from before and after another process's write. Only each
+/// aligned 4-byte word of the mapping (and each single byte before the first
+/// and after the last one) is read once and whole. The words are read in no
+/// particular order, nor in order with an atomic read that follows or an
+/// atomic write that precedes: put a `memory_barrier` between. File locks
+/// order copies as a mutex does: what was written before a lock was released is
+/// there for whoever takes it next. A range outside `dst` or a read-only `dst`
+/// panics.
+pub fn map_read(w : World, m : SharedMap, off : Int, dst : Bytes, dst_off : Int, len : Int) -> Unit {
+  let _ = w
+  check_copy(dst, dst_off, len)
+  // A zero-length write: traps on a read-only mapping, touches nothing else.
+  dst.copy_from_string(dst_off, "", 0, 0)
+  let at = enter_map(m, off, len, 1)
+  unsafe { c_fs_map_read(at, ptr_offset(bytes_data_ptr(dst), dst_off.to_int64()), len) }
+  leave_map(m)
+}
+
+/// Copies `len` bytes of `src` at `src_off` to `off`, with the guarantees of
+/// `map_read` for each word written.
+pub fn map_write(w : World, m : SharedMap, off : Int, src : Bytes, src_off : Int, len : Int) -> Unit {
+  let _ = w
+  check_copy(src, src_off, len)
+  let at = enter_map(m, off, len, 1)
+  unsafe { c_fs_map_write(at, ptr_offset(bytes_data_ptr(src), src_off.to_int64()), len) }
+  leave_map(m)
+}
+
+fn check_copy(b : Bytes, off : Int, len : Int) -> Unit {
+  if off < 0 || len < 0 || off > b.length() - len {
+    panic(
+      "std/fs: copy of " + len.to_string() + " bytes at " + off.to_string() + " of a buffer of " +
+      b.length().to_string() + " bytes",
+    )
+  }
+}
+
+/// A full memory barrier: every access to a `SharedMap` before it, copies
+/// included, comes before every one after it, as other threads and processes
+/// see them (SQLite's `xShmBarrier`).
+pub fn memory_barrier() -> Unit {
+  unsafe { c_fs_map_barrier() }
+}

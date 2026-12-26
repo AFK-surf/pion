@@ -1,0 +1,113 @@
+///|
+/// Callbacks of the built-ins: `scope`, `spawn`, `Mutex::with_lock` / `update` / `replace_with`
+/// and `FixedArray::makei` call the function they are given with a fixed signature, so a function
+/// of another one (it would read registers nobody set) must be rejected at the callback.
+
+///|
+/// Checks `stmt` (its `@` replaced by each of `cbs`) in a `main` with a few functions around it.
+/// Returns the callbacks judged wrongly: `reject` wants an error at the callback, else no error at all.
+fn cbs_wrong(stmt : String, cbs : Array[String], reject : Bool) -> Array[String] {
+  let wrong : Array[String] = []
+  let at = stmt.index_of("@")
+  for cb in cbs {
+    let src =
+    "fn unit0() -> Unit { () }\n" +
+    "fn int0() -> Int { 1 }\n" +
+    "fn takes_world(w : World) -> Unit { io_println(w, \"x\") }\n" +
+    "fn takes_scope(_s : Scope) -> Unit { () }\n" +
+    "fn takes_int(x : Int) -> Int { x }\n" +
+    "fn id[T](x : T) -> T { x }\n" +
+    "fn main(w : World) -> Unit {\n" +
+    "let m : Mutex[Int] = Mutex::new(1); let a : Mutex[Array[Int]] = Mutex::new([1]); let _ = (m, a)\n" +
+    stmt.slice(0, at) + cb + stmt.slice(at + 1, stmt.length()) + "\n}\n"
+    let (ok, json, ds) = check_one(src)
+    if reject {
+      let mut found = false
+      for d in ds {
+        // The span of a call is its `(`.
+        if d.code == "E_TYPE_MISMATCH" && d.line == 9 && d.col > at && d.message.contains(" expects a function ") {
+          found = true
+        }
+      }
+      if !found { wrong.push(cb + " => " + json) }
+    } else if !ok {
+      wrong.push(cb + " => " + json)
+    }
+  }
+  wrong
+}
+
+///|
+test "callbacks: spawn takes () -> Unit only" {
+  let s = "scope(w, fn(s : Scope) -> Unit { spawn(s, @) })"
+  let bad = [
+    "fn(w2 : World) -> Unit { io_println(w2, \"x\") }", "fn(a : Int, b : Int) -> Unit { () }", "fn(x) { () }",
+    "fn() -> Int { 1 }", "takes_world", "int0", "42", "\"x\"", "unit0()",
+  ]
+  assert_eq(cbs_wrong(s, bad, true), [])
+  let good = [
+    "fn() -> Unit { () }", "fn() { io_println(w, \"x\") }", "unit0", "fn() { panic(\"x\") }",
+    // The tail value of a closure without a declared result is discarded.
+    "fn() { 1 }",
+  ]
+  assert_eq(cbs_wrong(s, good, false), [])
+  // A local function value, borrowed or moved.
+  let l = "let f = @; scope(w, fn(s : Scope) -> Unit { spawn(s, f) })"
+  let mv = "let f = @; scope(w, fn(s : Scope) -> Unit { spawn(s, move f) })"
+  for st in [l, mv] {
+    assert_eq(cbs_wrong(st, ["fn(_x : Int) -> Unit { () }", "fn() -> Int { 1 }", "takes_world"], true), [])
+    assert_eq(cbs_wrong(st, ["fn() -> Unit { () }"], false), [])
+  }
+}
+
+///|
+test "callbacks: scope takes (Scope) -> Unit only" {
+  let bad = [
+    "fn() -> Unit { () }", "fn() { () }", "fn(x : String) -> Unit { () }", "fn(a : Scope, b : Int) -> Unit { () }",
+    "fn(s : Scope) -> Int { 1 }", "unit0", "int0", "takes_world", "42",
+  ]
+  assert_eq(cbs_wrong("scope(w, @)", bad, true), [])
+  assert_eq(cbs_wrong("scope(w, @)", ["fn(s : Scope) -> Unit { () }", "fn(s) { () }", "takes_scope", "fn(_s) { panic(\"x\") }"], false), [])
+}
+
+///|
+test "callbacks: Mutex::with_lock takes one parameter of the guarded type" {
+  let bad = [
+    "fn() -> Unit { () }", "fn() { 1 }", "fn(a : Int, b : Int) -> Int { 1 }", "fn(a : String) -> Int { 1 }",
+    "unit0", "takes_world", "42", "\"x\"", "Some(1)",
+  ]
+  let good = ["fn(v : Int) -> Int { v }", "fn(v) { v }", "takes_int", "id", "fn(_v) { panic(\"x\") }"]
+  // As a statement, with an inferred result and with an expected one.
+  for st in ["m.with_lock(@)", "let _ = m.with_lock(@)", "let r : Int = m.with_lock(@); let _ = r"] {
+    assert_eq(cbs_wrong(st, bad, true), [])
+    if st.contains("let r") {
+      assert_eq(cbs_wrong(st, good, false), [])
+    }
+  }
+  // A payload that is not `Send`.
+  assert_eq(cbs_wrong("let _ = a.with_lock(@)", ["fn() { 1 }", "fn(v : Int) { v }", "fn(v : Array[Int], b : Int) { 1 }", "42"], true), [])
+  assert_eq(cbs_wrong("let _ = a.with_lock(@)", ["fn(v) { v.length() }", "fn(v : Array[Int]) -> Int { v[0] }"], false), [])
+  // The callback's result is still compared with what the call expects, once.
+  let (_, json, ds) = check_one("fn f(m : Mutex[Int]) -> Int {\n  m.with_lock(fn(v) { v.to_string() })\n}")
+  assert(ds.length() == 1 && ds[0].code == "E_TYPE_MISMATCH", json)
+  // `update` and `replace_with` already compared the whole signature.
+  for st in ["m.update(@)", "let r : Int = m.replace_with(@); let _ = r"] {
+    assert_eq(cbs_wrong(st, bad, true), [])
+  }
+}
+
+///|
+test "callbacks: FixedArray::makei takes (Int) -> T and two arguments" {
+  let bad = [
+    "fn() { 1 }", "fn() -> Int { 1 }", "fn(a : String) -> Int { 1 }", "fn(a : Int, b : Int) -> Int { 1 }", "int0", "takes_scope",
+    "42", "\"x\"",
+  ]
+  for st in ["let r : FixedArray[Int] = FixedArray::makei(3, @); let _ = r", "let r = FixedArray::makei(3, @); let _ = r"] {
+    assert_eq(cbs_wrong(st, bad, true), [])
+    assert_eq(cbs_wrong(st, ["fn(i : Int) -> Int { i }", "takes_int", "fn(i : Int) { i + 1 }"], false), [])
+  }
+  for args in ["", "3", "3, takes_int, 4"] {
+    let (_, json, ds) = check_one("fn takes_int(x : Int) -> Int { x }\nfn f() -> FixedArray[Int] { FixedArray::makei(" + args + ") }")
+    assert(ds.length() == 1 && ds[0].code == "E_ARITY_MISMATCH", args + " => " + json)
+  }
+}

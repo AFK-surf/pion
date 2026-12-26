@@ -1,0 +1,102 @@
+# Regression fixture for post-rega forward-CFG constant/symbol register reuse
+# (vendor/qbe/spill.c reuse_const_regs).
+
+export data $g_tag = align 8 { l 1161981756646125696 }
+export data $g_alt = align 8 { l 72623859790382856 }
+
+# Positive control 1: repeated global symbol address in the same block.
+# Passing $g_tag as 4 arguments + storing it to 2 fields must emit only 1
+# lea/adrp for g_tag; the remaining uses reuse the live register via mov.
+export function l $cr_pos_sym_multi(l %out) {
+@start
+	storel $g_tag, %out
+	%p1 =l add %out, 8
+	storel $g_tag, %p1
+	%r =l call $sink4(l $g_tag, l $g_tag, l $g_tag, l $g_tag)
+	ret %r
+}
+
+# Positive control 2: global symbol loaded in @start and propagated across
+# forward CFG edges into distinct single-predecessor successors @then/@else.
+# Must emit only 1 lea/adrp for g_tag across the whole function.
+export function l $cr_pos_cfg_fwd(w %cond, l %out) {
+@start
+	storel $g_tag, %out
+	jnz %cond, @then, @else
+@then
+	%p1 =l add %out, 8
+	storel $g_tag, %p1
+	%r1 =l call $sink2(l $g_tag, l %out)
+	ret %r1
+@else
+	%p2 =l add %out, 16
+	storel $g_tag, %p2
+	%r2 =l call $sink3(l $g_tag, l %out, l %out)
+	ret %r2
+}
+
+# Positive control 3: repeated 64-bit immediate 0x1122334455667788
+# (1234605616436508552) in the same block.
+# Must materialize the 64-bit constant once (1 movabs on amd64; 1 mov+3 movk
+# sequence on arm64) and reuse the live register for the other arguments.
+export function l $cr_pos_imm64(l %out) {
+@start
+	storel 1234605616436508552, %out
+	%r =l call $sink4(l 1234605616436508552, l 1234605616436508552, l 1234605616436508552, l 1234605616436508552)
+	ret %r
+}
+
+# Negative control 1: loop back-edge must NOT propagate pre-header constant
+# state into the loop header when the loop body mutates values.
+export function l $cr_neg_loop_backedge(w %n, l %out) {
+@start
+	%a0 =l call $sink2(l $g_tag, l $g_alt)
+	jmp @loop
+@loop
+	%i =w phi @start 0, @body %i1
+	%acc =l phi @start %a0, @body %acc2
+	%cur =l phi @start $g_tag, @body %nxt
+	%cmp =w csltw %i, %n
+	jnz %cmp, @body, @done
+@body
+	%off =l extsw %i
+	%off8 =l shl %off, 3
+	%dst =l add %out, %off8
+	storel %cur, %dst
+	%acc1 =l call $sink2(l %cur, l $g_tag)
+	%acc2 =l add %acc, %acc1
+	%nxt =l copy $g_alt
+	%i1 =w add %i, 1
+	jmp @loop
+@done
+	ret %acc
+}
+
+# Negative control 2: caller-saved register holding $g_tag before a call must
+# be invalidated by Ocall and reloaded afterwards (not reused stale).
+export function l $cr_neg_call_clobber(l %out) {
+@start
+	%r1 =l call $sink1(l $g_tag)
+	call $clobber()
+	%r2 =l call $sink1(l $g_tag)
+	storel %r1, %out
+	%p1 =l add %out, 8
+	storel %r2, %p1
+	%sum =l add %r1, %r2
+	ret %sum
+}
+
+# Negative control 3: 64-bit constant loaded into a register and then
+# overwritten by a 32-bit load/truncation must be rematerialized as a full
+# 64-bit constant afterwards (2 imm64 loads, not 1).
+export function l $cr_neg_trunc32_imm64(l %out, l %in) {
+@start
+	storel 1234605616436508552, %out
+	%w =w loaduw %in
+	%z =l extuw %w
+	%p1 =l add %out, 8
+	storel %z, %p1
+	%p2 =l add %in, 16
+	storel 1234605616436508552, %p2
+	ret 1234605616436508552
+}

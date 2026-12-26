@@ -1,0 +1,988 @@
+///|
+fn ws_load_test_git_ctx(git_root_canon : String, anchor_root : String) -> DrvGitCtx {
+  DrvGitCtx::{
+    lock_path: "",
+    load_chain: [],
+    git_root: git_root_canon,
+    git_root_canon: git_root_canon,
+    git_root_source: "default",
+    old_lock: [],
+    new_lock: [],
+    new_lock_dirs: [],
+    fetched: Map([]),
+    ws_root: None,
+    ws_member_canon: Map([]),
+    ws_cache: Map([]),
+    anchor_root: anchor_root,
+    tier1_pins: Map([]),
+    tier2_pins: Map([]),
+    tier3_pins: Map([]),
+    root_pin_resolved: Map([]),
+    locked: false,
+    offline: false,
+    active_target: "",
+    dev_mode: 0,
+    dev_roots: Map([]),
+    dev_skipped: false,
+    has_default_members: false,
+    dev_pending: [],
+    canon_memo: Map([]),
+    co_seal_memo: Map([]),
+    pin_fd: -1L,
+    pin_data_path: "",
+    pin_revs: [],
+    pin_seen: Map([]),
+    touched_co: Map([]),
+    git_memo: Map([]),
+    std_root: "",
+    std_root_probed: false,
+  }
+}
+
+///|
+fn ws_load_test_native_node(
+  name : String,
+  dir : String,
+  source_id : String,
+) -> PkgNodeInput {
+  let src_path = drv_join_path(dir, "src/lib.pion")
+  let src = "extern \"C\" fn c_abs(x : Int) -> Int = \"abs\"\npub fn val() -> Int { c_abs(-1) }\n"
+  let node = pkg_node_input_new(name, dir, [], [src_path], [src])
+  PkgNodeInput::{ ..node, declared_name: name, source_id: source_id }
+}
+
+///|
+test "drv_pion_git_checkout_root matches valid 40/64-hex checkouts and sparse trees" {
+  let ng = "/cache/git"
+  let rev40 = "0123456789abcdef0123456789abcdef01234567"
+  let rev64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  let co40 = ng + "/checkouts/" + rev40 + "/"
+  let sp64 = ng + "/sparse/" + rev64 + "/"
+  assert_eq(drv_pion_git_checkout_root(ng, co40), co40)
+  assert_eq(drv_pion_git_checkout_root(ng, co40 + "packages/worker/"), co40)
+  assert_eq(drv_pion_git_checkout_root(ng, sp64), sp64)
+  assert_eq(drv_pion_git_checkout_root(ng, sp64 + "pkg/"), sp64)
+  assert_eq(drv_pion_git_checkout_root(ng, ng + "/checkouts/"), "")
+  assert_eq(drv_pion_git_checkout_root(ng, ng + "/checkouts/nothex/pkg/"), "")
+  assert_eq(drv_pion_git_checkout_root(ng, ng + "/checkouts/" + rev40 + "a/pkg/"), "")
+  assert_eq(drv_pion_git_checkout_root(ng, ng + "/other/" + rev40 + "/pkg/"), "")
+  assert_eq(drv_pion_git_checkout_root(ng, "/elsewhere/checkouts/" + rev40 + "/"), "")
+  assert_eq(drv_is_pion_git_checkout_path(ng, co40 + "packages/worker/"), true)
+  assert_eq(drv_is_pion_git_checkout_path(ng, ng + "/checkouts/nothex/pkg/"), false)
+}
+
+///|
+test "drv_collect_unapproved_native_deps trusts checkout root and same-rev path deps only" (w : World) {
+  let base = drv_canon_dir(w, cas_batch_test_dir(w))
+  let git_root = drv_join_path(base, "cache/git")
+  let rev_a = "1111111111111111111111111111111111111111"
+  let rev_b = "2222222222222222222222222222222222222222"
+  let worker_dir = drv_join_path(git_root, "checkouts/" + rev_a + "/packages/worker")
+  let same_sub_dir = drv_join_path(git_root, "checkouts/" + rev_a + "/packages/sub")
+  let same_git_dir = drv_join_path(git_root, "checkouts/" + rev_a + "/packages/git_same")
+  let same_dev_git_dir = drv_join_path(git_root, "checkouts/" + rev_a + "/packages/dev_git_same")
+  let other_rev_dir = drv_join_path(git_root, "checkouts/" + rev_b + "/packages/other")
+  let _ = fs_mkdir_p(w, drv_join_path(worker_dir, "src"))
+  let _ = fs_mkdir_p(w, drv_join_path(same_sub_dir, "src"))
+  let _ = fs_mkdir_p(w, drv_join_path(same_git_dir, "src"))
+  let _ = fs_mkdir_p(w, drv_join_path(same_dev_git_dir, "src"))
+  let _ = fs_mkdir_p(w, drv_join_path(other_rev_dir, "src"))
+  let auth_mf = match parse_pion_toml("[package]\nname = \"worker\"\nversion = \"0.1.0\"\n") {
+    Ok(m) => m
+    Err(e) => panic("parse_pion_toml failed: " + e)
+  }
+  let ctx = ws_load_test_git_ctx(git_root, worker_dir)
+  let nodes = [
+    ws_load_test_native_node("worker", worker_dir, pkg_source_id_path(".", "worker")),
+    ws_load_test_native_node("sub", same_sub_dir, pkg_source_id_path("../sub", "sub")),
+    ws_load_test_native_node(
+      "git_same",
+      same_git_dir,
+      pkg_source_id_git("file:///repo", rev_a, "packages/git_same", "git_same"),
+    ),
+    ws_load_test_native_node(
+      "dev_git_same",
+      same_dev_git_dir,
+      "dev|" + pkg_source_id_git("file:///repo", rev_a, "packages/dev_git_same", "dev_git_same"),
+    ),
+    ws_load_test_native_node(
+      "other",
+      other_rev_dir,
+      pkg_source_id_path("../../../" + rev_b + "/packages/other", "other"),
+    ),
+  ]
+  let findings = drv_collect_unapproved_native_deps(
+    w,
+    ctx,
+    auth_mf,
+    worker_dir,
+    nodes,
+    [],
+    Map([]),
+    false,
+  )
+  assert_eq(findings.length(), 3)
+  assert_eq(findings[0].pkg_name, "dev_git_same")
+  assert_eq(findings[1].pkg_name, "git_same")
+  assert_eq(findings[2].pkg_name, "other")
+}
+
+///|
+test "drv_src_may_have_extern_c rejects non-ABI and non-keyword occurrences" {
+  assert_eq(drv_src_may_have_extern_c(""), false)
+  assert_eq(drv_src_may_have_extern_c("pub fn foo() -> Int { 1 }"), false)
+  assert_eq(drv_src_may_have_extern_c("external"), false)
+  assert_eq(drv_src_may_have_extern_c("const s = \"external\""), false)
+  assert_eq(drv_src_may_have_extern_c("fn my_extern() {}"), false)
+  assert_eq(drv_src_may_have_extern_c("fn extern_fn() {}"), false)
+  assert_eq(drv_src_may_have_extern_c("fn extern0() {}"), false)
+  assert_eq(drv_src_may_have_extern_c("fn _extern() {}"), false)
+  assert_eq(drv_src_may_have_extern_c("extern \"wasm\" fn foo()"), false)
+  assert_eq(drv_src_may_have_extern_c("extern \"\" fn foo()"), false)
+  assert_eq(drv_src_may_have_extern_c("extern \"CC\" fn foo()"), false)
+  assert_eq(drv_src_may_have_extern_c("extern \"c\" fn foo()"), false)
+  assert_eq(drv_src_may_have_extern_c("extern fn foo()"), false)
+  assert_eq(drv_src_may_have_extern_c("pub fn f() -> String { \"extern\" }"), false)
+  assert_eq(drv_src_may_have_extern_c("pub fn f() -> String { \"extern \\\"C\\\" fn fake()\" }"), false)
+  assert_eq(drv_src_may_have_extern_c("extern"), false)
+  assert_eq(drv_src_may_have_extern_c("extern   \t\r\n  "), false)
+  assert_eq(drv_src_may_have_extern_c("extern \""), false)
+  assert_eq(drv_src_may_have_extern_c("extern \"C"), false)
+  assert_eq(drv_first_extern_c_in_source("a.pion", "pub fn f() -> String { \"extern \\\"C\\\" fn fake()\" }"), None)
+}
+
+///|
+test "drv_src_may_have_extern_c and drv_first_extern_c_in_source handle edge cases" {
+  let c1 = "extern \"C\" fn foo()"
+  assert_eq(drv_src_may_have_extern_c(c1), true)
+  assert_eq(drv_first_extern_c_in_source("a.pion", c1), Some((1, "foo")))
+
+  let c2 = "extern\n  \"C\" fn foo()"
+  assert_eq(drv_src_may_have_extern_c(c2), true)
+  assert_eq(drv_first_extern_c_in_source("a.pion", c2), Some((1, "foo")))
+
+  let c3 = "extern\r\n\t\"C\" fn bar()"
+  assert_eq(drv_src_may_have_extern_c(c3), true)
+  assert_eq(drv_first_extern_c_in_source("a.pion", c3), Some((1, "bar")))
+
+  let c4 = "extern\"C\" fn baz()"
+  assert_eq(drv_src_may_have_extern_c(c4), true)
+  assert_eq(drv_first_extern_c_in_source("a.pion", c4), Some((1, "baz")))
+
+  let c5 = "extern /* abi */ \"C\" fn foo()"
+  assert_eq(drv_src_may_have_extern_c(c5), true)
+  assert_eq(drv_first_extern_c_in_source("a.pion", c5), None)
+  let c5s = "extern /*@loc 1*/ \"C\" fn foo()"
+  assert_eq(drv_src_may_have_extern_c(c5s), true)
+  assert_eq(drv_first_extern_c_in_source("a.pionstub", c5s), Some((1, "foo")))
+
+  let c6 = "extern // comment\n \"C\" fn foo()"
+  assert_eq(drv_src_may_have_extern_c(c6), true)
+  assert_eq(drv_first_extern_c_in_source("a.pion", c6), Some((1, "foo")))
+
+  let c7 = "extern \"\\x43\" fn foo()"
+  assert_eq(drv_src_may_have_extern_c(c7), true)
+  assert_eq(drv_first_extern_c_in_source("a.pion", c7), Some((1, "foo")))
+
+  let c8 = "extern \"\\u{43}\" fn foo()"
+  assert_eq(drv_src_may_have_extern_c(c8), true)
+  assert_eq(drv_first_extern_c_in_source("a.pion", c8), Some((1, "foo")))
+
+  let c9 = "extern #|C\n fn foo()"
+  assert_eq(drv_src_may_have_extern_c(c9), true)
+  assert_eq(drv_first_extern_c_in_source("a.pion", c9), Some((1, "foo")))
+
+  let c10 = "extern \"wasm\" fn w()\nextern \"C\" fn real()"
+  assert_eq(drv_src_may_have_extern_c(c10), true)
+  assert_eq(drv_first_extern_c_in_source("a.pion", c10), Some((2, "real")))
+
+  let c11 = "extern_extern\nextern \"C\" fn after_ident()"
+  assert_eq(drv_src_may_have_extern_c(c11), true)
+  assert_eq(drv_first_extern_c_in_source("a.pion", c11), Some((2, "after_ident")))
+
+  let c12 = "中文extern \"C\" fn utf8_prev()"
+  assert_eq(drv_src_may_have_extern_c(c12), true)
+  assert_eq(drv_first_extern_c_in_source("a.pion", c12), Some((1, "utf8_prev")))
+
+  let fake_comment = "// extern \"C\" fn fake()\n"
+  assert_eq(drv_src_may_have_extern_c(fake_comment), true)
+  assert_eq(drv_first_extern_c_in_source("a.pion", fake_comment), None)
+
+  let fake_raw_str = "let s = #|extern \"C\" fn fake()\n"
+  assert_eq(drv_src_may_have_extern_c(fake_raw_str), true)
+  assert_eq(drv_first_extern_c_in_source("a.pion", fake_raw_str), None)
+
+  // R2: doc comments mentioning `extern "C"` without following `fn` skip lex().
+  assert_eq(drv_src_may_have_extern_c("///| Zero `extern \"C\"`, zero World\n"), false)
+  assert_eq(drv_src_may_have_extern_c("extern \"C\" fn_not_kw()"), false)
+  assert_eq(drv_first_extern_c_in_source("a.pion", "extern \"C\" fn_not_kw()"), None)
+
+  // R2: numeric literals glued immediately before `extern` (no left word boundary).
+  let g1 = "let X : Int = 1extern \"C\" fn f() -> Int"
+  assert_eq(drv_src_may_have_extern_c(g1), true)
+  assert_eq(drv_first_extern_c_in_source("a.pion", g1), Some((1, "f")))
+  let g2 = "let X : Double = 1.5extern \"C\" fn f() -> Int"
+  assert_eq(drv_src_may_have_extern_c(g2), true)
+  assert_eq(drv_first_extern_c_in_source("a.pion", g2), Some((1, "f")))
+  let g3 = "let X : Int64 = 1Lextern \"C\" fn f() -> Int"
+  assert_eq(drv_src_may_have_extern_c(g3), true)
+  assert_eq(drv_first_extern_c_in_source("a.pion", g3), Some((1, "f")))
+  let g4 = "let X : Int = 1_extern \"C\" fn f() -> Int"
+  assert_eq(drv_src_may_have_extern_c(g4), true)
+  assert_eq(drv_first_extern_c_in_source("a.pion", g4), Some((1, "f")))
+  let g5 = "let X : UInt = 0x1Uextern \"C\" fn f() -> Int"
+  assert_eq(drv_src_may_have_extern_c(g5), true)
+  assert_eq(drv_first_extern_c_in_source("a.pion", g5), Some((1, "f")))
+  assert_eq(drv_src_may_have_extern_c("my_extern \"C\" fn foo()"), true)
+  assert_eq(drv_first_extern_c_in_source("a.pion", "my_extern \"C\" fn foo()"), None)
+
+  // R2: post-"C" lookahead edge cases.
+  let p1 = "extern \"C\"fn glued()"
+  assert_eq(drv_src_may_have_extern_c(p1), true)
+  assert_eq(drv_first_extern_c_in_source("a.pion", p1), Some((1, "glued")))
+  let p2 = "extern \"C\" // comment\n fn after_c()"
+  assert_eq(drv_src_may_have_extern_c(p2), true)
+  assert_eq(drv_first_extern_c_in_source("a.pion", p2), Some((1, "after_c")))
+  let p3 = "extern \"C\" /*@loc 1*/ fn stub_c()"
+  assert_eq(drv_src_may_have_extern_c(p3), true)
+  assert_eq(drv_first_extern_c_in_source("a.pionstub", p3), Some((1, "stub_c")))
+  let p4 = "extern \"C\"extern \"C\" fn second()"
+  assert_eq(drv_src_may_have_extern_c(p4), true)
+  assert_eq(drv_first_extern_c_in_source("a.pion", p4), Some((1, "second")))
+  let p5 = "extern extern \"C\" fn second()"
+  assert_eq(drv_src_may_have_extern_c(p5), true)
+  assert_eq(drv_first_extern_c_in_source("a.pion", p5), Some((1, "second")))
+}
+
+///|
+test "drv_collect_unapproved_native_deps formats named and unnamed extern C findings" (w : World) {
+  let base = drv_canon_dir(w, cas_batch_test_dir(w))
+  let git_root = drv_join_path(base, "cache/git")
+  let root_dir = drv_join_path(base, "app")
+  let rev_a = "3333333333333333333333333333333333333333"
+  let rev_b = "4444444444444444444444444444444444444444"
+  let named_dir = drv_join_path(git_root, "checkouts/" + rev_a)
+  let anon_dir = drv_join_path(git_root, "checkouts/" + rev_b)
+  let _ = fs_mkdir_p(w, drv_join_path(root_dir, "src"))
+  let _ = fs_mkdir_p(w, drv_join_path(named_dir, "src"))
+  let _ = fs_mkdir_p(w, drv_join_path(anon_dir, "src"))
+  let auth_mf = match parse_pion_toml("[package]\nname = \"app\"\nversion = \"0.1.0\"\n") {
+    Ok(m) => m
+    Err(e) => panic("parse_pion_toml failed: " + e)
+  }
+  let ctx = ws_load_test_git_ctx(git_root, root_dir)
+  let auth_mf_path = drv_join_path(root_dir, "pion.toml")
+  let named_sid = pkg_source_id_git("file:///repo", rev_a, "", "named_ext")
+  let anon_sid = pkg_source_id_git("file:///repo", rev_b, "", "anon_ext")
+  let named_src = "extern \"C\" fn c_abs(x : Int) -> Int = \"abs\"\n"
+  let anon_src = "extern \"C\" fn ()\n"
+  let named_node = PkgNodeInput::{
+    ..pkg_node_input_new("named_ext", named_dir, [], [drv_join_path(named_dir, "src/lib.pion")], [named_src]),
+    declared_name: "named_ext",
+    source_id: named_sid,
+  }
+  let anon_node = PkgNodeInput::{
+    ..pkg_node_input_new("anon_ext", anon_dir, [], [drv_join_path(anon_dir, "src/lib.pion")], [anon_src]),
+    declared_name: "anon_ext",
+    source_id: anon_sid,
+  }
+  let findings = drv_collect_unapproved_native_deps(w, ctx, auth_mf, root_dir, [named_node, anon_node], [], Map([]), false)
+  assert_eq(findings.length(), 2)
+  assert_eq(findings[0].pkg_name, "anon_ext")
+  assert_eq(findings[0].reasons.length(), 1)
+  assert_eq(findings[0].reasons[0], "extern \"C\" fn at src/lib.pion:1")
+  assert_eq(findings[1].pkg_name, "named_ext")
+  assert_eq(findings[1].reasons.length(), 1)
+  assert_eq(findings[1].reasons[0], "extern \"C\" fn c_abs at src/lib.pion:1")
+  let e_anon = "external dependency `anon_ext` (" + drv_format_source_id_human(anon_sid) + ") requires native code authorization (extern \"C\" fn at src/lib.pion:1); add \"anon_ext\" to [native] allow_deps in root pion.toml (" + auth_mf_path + ")"
+  let e_named = "external dependency `named_ext` (" + drv_format_source_id_human(named_sid) + ") requires native code authorization (extern \"C\" fn c_abs at src/lib.pion:1); add \"named_ext\" to [native] allow_deps in root pion.toml (" + auth_mf_path + ")"
+  assert_eq(drv_format_native_denied_error(findings), "E_EXTERNAL_NATIVE_DENIED: " + e_anon + "; " + e_named)
+}
+
+///|
+fn ws_load_test_git_node(
+  declared_name : String,
+  source_id : String,
+  deps : Array[String],
+  dev_deps : Array[String],
+  test_only : Bool,
+) -> PkgNodeInput {
+  let cid = pkg_canon_id(declared_name, source_id, false)
+  let node = pkg_node_input_new(cid, "/virtual/" + declared_name, deps, [], [])
+  PkgNodeInput::{ ..node, declared_name, source_id, dev_deps, test_only }
+}
+
+///|
+test "pkg_source_id_git_revless parses only 5-part rev-bearing git source_ids" {
+  let rev = "1111111111111111111111111111111111111111"
+  assert_eq(
+    pkg_source_id_git_revless("git|https://example.com/repo|" + rev + "|packages/a|pkg_a"),
+    Some("git|https://example.com/repo||packages/a|pkg_a"),
+  )
+  assert_eq(
+    pkg_source_id_git_revless("git|file:///repo|" + rev + "||root_pkg"),
+    Some("git|file:///repo|||root_pkg"),
+  )
+  assert_eq(pkg_source_id_git_revless("git|https://example.com/repo||packages/a|pkg_a"), None)
+  assert_eq(pkg_source_id_git_revless("git|https://example.com/repo|" + rev + "|pkg_a"), None)
+  assert_eq(pkg_source_id_git_revless("git|https://example.com/repo|" + rev + "|a|b|extra"), None)
+  assert_eq(pkg_source_id_git_revless("path|../a|pkg_a"), None)
+  assert_eq(pkg_source_id_git_revless("std|os"), None)
+  assert_eq(pkg_source_id_git_revless("dev|git|file:///repo|" + rev + "|a|pkg_a"), None)
+}
+
+///|
+test "drv_normalize_external_path_nodes upgrades single-rev git canon_id while preserving source_id" (w : World) {
+  let rev1 = "1111111111111111111111111111111111111111"
+  let rev2 = "2222222222222222222222222222222222222222"
+  let sid_a = pkg_source_id_git("file:///repo", rev1, "packages/a", "pkg_a")
+  let sid_b1 = pkg_source_id_git("file:///repo", rev1, "packages/b", "pkg_b")
+  let sid_b2 = pkg_source_id_git("file:///repo", rev2, "packages/b", "pkg_b")
+  let revless_a = "git|file:///repo||packages/a|pkg_a"
+  let revless_b = "git|file:///repo||packages/b|pkg_b"
+  let raw_a = pkg_canon_id("pkg_a", sid_a, false)
+  let raw_b1 = pkg_canon_id("pkg_b", sid_b1, false)
+  let raw_b2 = pkg_canon_id("pkg_b", sid_b2, false)
+  let rl_a = pkg_canon_id("pkg_a", revless_a, false)
+  let rl_b = pkg_canon_id("pkg_b", revless_b, false)
+  let ctx = ws_load_test_git_ctx("/virtual/git", "/virtual/app")
+
+  // Single-rev upgrade remaps deps/dev_deps, keeps source_id + visited_declared untouched.
+  let app1 = PkgNodeInput::{
+    ..pkg_node_input_new("app", "/virtual/app", [raw_a], [], []),
+    declared_name: "app",
+    source_id: pkg_source_id_path(".", "app"),
+    dev_deps: [raw_b1],
+  }
+  let nodes1 = [
+    app1,
+    ws_load_test_git_node("pkg_a", sid_a, [raw_b1], [], false),
+    ws_load_test_git_node("pkg_b", sid_b1, [], [], false),
+  ]
+  let vis1 : Map[String, (String, Array[String])] = Map([])
+  vis1.set(pkg_source_id_path(".", "app"), ("app", []))
+  vis1.set(sid_a, ("pkg_a", ["app"]))
+  vis1.set(sid_b1, ("pkg_b", ["app", "pkg_a"]))
+  drv_normalize_external_path_nodes(w, ctx, nodes1, vis1, [], Map([]))
+  assert_eq(nodes1[0].name, "app")
+  assert_eq(nodes1[0].deps, [rl_a])
+  assert_eq(nodes1[0].dev_deps, [rl_b])
+  assert_eq(nodes1[1].name, rl_a)
+  assert_eq(nodes1[1].source_id, sid_a)
+  assert_eq(nodes1[1].deps, [rl_b])
+  assert_eq(nodes1[2].name, rl_b)
+  assert_eq(nodes1[2].source_id, sid_b1)
+  assert_eq(vis1.contains(revless_a), false)
+  assert_eq(vis1.contains(revless_b), false)
+  assert_eq(vis1.contains(sid_a), true)
+  assert_eq(drv_check_dup_canon_ids(nodes1, vis1), Ok(()))
+
+  // Bumping pkg_b to rev2 yields identical canon_id while retaining rev2 in source_id.
+  let nodes2 = [ws_load_test_git_node("pkg_b", sid_b2, [], [], false)]
+  let vis2 : Map[String, (String, Array[String])] = Map([])
+  vis2.set(sid_b2, ("pkg_b", ["app"]))
+  drv_normalize_external_path_nodes(w, ctx, nodes2, vis2, [], Map([]))
+  assert_eq(nodes2[0].name, rl_b)
+  assert_eq(nodes2[0].source_id, sid_b2)
+  assert_eq(vis2.contains(revless_b), false)
+  assert_eq(drv_check_dup_canon_ids(nodes2, vis2), Ok(()))
+
+  // Root package name colliding with revless canon_id forces symmetric fallback.
+  let nodes_col = [
+    PkgNodeInput::{
+      ..pkg_node_input_new(rl_b, "/virtual/app", [raw_b1], [], []),
+      declared_name: rl_b,
+      source_id: pkg_source_id_path(".", rl_b),
+    },
+    ws_load_test_git_node("pkg_b", sid_b1, [], [], false),
+  ]
+  let vis_col : Map[String, (String, Array[String])] = Map([])
+  vis_col.set(pkg_source_id_path(".", rl_b), (rl_b, []))
+  vis_col.set(sid_b1, ("pkg_b", [rl_b]))
+  drv_normalize_external_path_nodes(w, ctx, nodes_col, vis_col, [], Map([]))
+  assert_eq(nodes_col[1].name, raw_b1)
+  assert_eq(nodes_col[1].source_id, sid_b1)
+  assert_eq(drv_check_dup_canon_ids(nodes_col, vis_col), Ok(()))
+}
+
+///|
+test "drv_normalize_external_path_nodes handles diamond git revs and dev isolation" (w : World) {
+  let rev1 = "1111111111111111111111111111111111111111"
+  let rev2 = "2222222222222222222222222222222222222222"
+  let rev3 = "3333333333333333333333333333333333333333"
+  let sid1 = pkg_source_id_git("file:///repo", rev1, "packages/b", "pkg_b")
+  let sid2 = pkg_source_id_git("file:///repo", rev2, "packages/b", "pkg_b")
+  let sid3 = pkg_source_id_git("file:///repo", rev3, "packages/b", "pkg_b")
+  let raw1 = pkg_canon_id("pkg_b", sid1, false)
+  let raw2 = pkg_canon_id("pkg_b", sid2, false)
+  let raw3 = pkg_canon_id("pkg_b", sid3, false)
+  let rl_b = pkg_canon_id("pkg_b", "git|file:///repo||packages/b|pkg_b", false)
+  let ctx = ws_load_test_git_ctx("/virtual/git", "/virtual/app")
+
+  // Diamond multi-rev in prod: symmetric fallback in both orders.
+  let d_ab = [
+    ws_load_test_git_node("pkg_b", sid1, [], [], false),
+    ws_load_test_git_node("pkg_b", sid2, [], [], false),
+  ]
+  drv_normalize_external_path_nodes(w, ctx, d_ab, Map([]), [], Map([]))
+  assert_eq(d_ab[0].name, raw1)
+  assert_eq(d_ab[1].name, raw2)
+
+  let d_ba = [
+    ws_load_test_git_node("pkg_b", sid2, [], [], false),
+    ws_load_test_git_node("pkg_b", sid1, [], [], false),
+  ]
+  drv_normalize_external_path_nodes(w, ctx, d_ba, Map([]), [], Map([]))
+  assert_eq(d_ba[0].name, raw2)
+  assert_eq(d_ba[1].name, raw1)
+
+  // Prod rev1 + dev rev2: prod keeps revless canon_id, dev stays at raw2.
+  let pd = [
+    ws_load_test_git_node("pkg_b", sid1, [], [], false),
+    ws_load_test_git_node("pkg_b", sid2, [], [], true),
+  ]
+  drv_normalize_external_path_nodes(w, ctx, pd, Map([]), [], Map([]))
+  assert_eq(pd[0].name, rl_b)
+  assert_eq(pd[0].source_id, sid1)
+  assert_eq(pd[1].name, raw2)
+  assert_eq(pd[1].source_id, sid2)
+
+  // Prod diamond (rev1 + rev2) + dev rev3: dev does not claim revless slot.
+  let pdd = [
+    ws_load_test_git_node("pkg_b", sid1, [], [], false),
+    ws_load_test_git_node("pkg_b", sid2, [], [], false),
+    ws_load_test_git_node("pkg_b", sid3, [], [], true),
+  ]
+  drv_normalize_external_path_nodes(w, ctx, pdd, Map([]), [], Map([]))
+  assert_eq(pdd[0].name, raw1)
+  assert_eq(pdd[1].name, raw2)
+  assert_eq(pdd[2].name, raw3)
+
+  // Dev-only single rev upgrades; dev-only diamond falls back symmetrically.
+  let dev1 = [ws_load_test_git_node("pkg_b", sid1, [], [], true)]
+  drv_normalize_external_path_nodes(w, ctx, dev1, Map([]), [], Map([]))
+  assert_eq(dev1[0].name, rl_b)
+  assert_eq(dev1[0].source_id, sid1)
+  let dev2 = [
+    ws_load_test_git_node("pkg_b", sid1, [], [], true),
+    ws_load_test_git_node("pkg_b", sid2, [], [], true),
+  ]
+  drv_normalize_external_path_nodes(w, ctx, dev2, Map([]), [], Map([]))
+  assert_eq(dev2[0].name, raw1)
+  assert_eq(dev2[1].name, raw2)
+}
+
+///|
+test "drv_normalize_external_path_nodes Phase 2b preserves git source_id with and without pipe" (w : World) {
+  let rev1 = "1111111111111111111111111111111111111111"
+  let rev2 = "2222222222222222222222222222222222222222"
+  let sid_prod = pkg_source_id_git("file:///repo", rev1, "packages/a", "pkg_a")
+  let sid_dev = pkg_source_id_git("file:///repo", rev2, "packages/a", "pkg_a")
+  let sid_pipe = pkg_source_id_git("file:///repo", rev2, "packages/a|b", "pkg_a")
+  assert_eq(pkg_source_id_git_revless(sid_pipe), None)
+  let raw_prod = pkg_canon_id("pkg_a", sid_prod, false)
+  let rl_prod = pkg_canon_id("pkg_a", "git|file:///repo||packages/a|pkg_a", false)
+  let exp_dev = pkg_canon_id("pkg_a", "dev|" + sid_dev, false)
+  let exp_pipe = pkg_canon_id("pkg_a", "dev|" + sid_pipe, false)
+  let ctx = ws_load_test_git_ctx("/virtual/git", "/virtual/app")
+
+  // Run both regular 5-part git and `|`-containing subdir cases.
+  let cases = [(sid_dev, exp_dev), (sid_pipe, exp_pipe)]
+  for pair in cases {
+    let (dev_sid, exp_canon) = pair
+    let app = PkgNodeInput::{
+      ..pkg_node_input_new("app", "/virtual/app", [raw_prod], [], []),
+      declared_name: "app",
+      source_id: pkg_source_id_path(".", "app"),
+      dev_deps: [rl_prod],
+    }
+    let prod = ws_load_test_git_node("pkg_a", sid_prod, [], [], false)
+    let dev = PkgNodeInput::{
+      ..pkg_node_input_new(rl_prod, "/virtual/dev_a", [], [], []),
+      declared_name: "pkg_a",
+      source_id: dev_sid,
+      test_only: true,
+    }
+    let nodes = [app, prod, dev]
+    let vis : Map[String, (String, Array[String])] = Map([])
+    vis.set(pkg_source_id_path(".", "app"), ("app", []))
+    vis.set(sid_prod, ("pkg_a", ["app"]))
+    vis.set(dev_sid, ("pkg_a", ["app"]))
+    assert_eq(drv_check_dup_canon_ids(nodes, vis), Ok(()))
+    drv_normalize_external_path_nodes(w, ctx, nodes, vis, [], Map([]))
+    assert_eq(nodes[0].deps, [rl_prod])
+    assert_eq(nodes[0].dev_deps, [exp_canon])
+    assert_eq(nodes[1].name, rl_prod)
+    assert_eq(nodes[1].source_id, sid_prod)
+    assert_eq(nodes[2].name, exp_canon)
+    assert_eq(nodes[2].source_id, dev_sid)
+    assert_eq(drv_is_git_source_id(nodes[2].source_id), true)
+    assert_eq(vis.contains("dev|" + dev_sid), false)
+    assert_eq(drv_check_dup_canon_ids(nodes, vis), Ok(()))
+  }
+}
+
+///|
+test "drv_abs_path: a leading backslash is a file name outside Windows" (w : World) {
+  let cwd = drv_cwd(w)
+  if (unsafe { c_cli_is_windows() }) == 0 {
+    assert_eq(drv_abs_path(w, "\\ws"), drv_join_path(cwd, "\\ws"))
+  }
+  assert_eq(drv_abs_path(w, "ws"), drv_join_path(cwd, "ws"))
+}
+
+///|
+fn ws_load_test_member(w : World, dir : String) -> Unit {
+  let _ = fs_mkdir_p(w, dir)
+  let name = drv_basename_pkg(dir)
+  let _ = fs_write(w, dir + "/pion.toml", "[package]\nname = \"" + name + "\"\nversion = \"0.1.0\"\n")
+}
+
+///|
+fn ws_load_test_ws_entry(w : World, root : String) -> DrvWsWalkEntry {
+  let mf_path = drv_join_path(root, "pion.toml")
+  drv_ws_walk_entry(w, root, mf_path, fs_read(w, mf_path).unwrap_or(""))
+}
+
+///|
+test "drv_ws_has_member agrees with the expanded member set and expands only on a miss" (w : World) {
+  let is_win = unsafe { c_cli_is_windows() } != 0
+  let base = drv_canon_dir(w, cas_batch_test_dir(w))
+  let ws = base + "/ws"
+  for d in [
+    "packages/a", "packages/b/inner", "packages/.hidden", "packages/vendor", "deep/x/leaf",
+    "deep/target/leaf", "deep/x/other", "named/lib-one", "named/app", "tools/solo", "tools/_build",
+    "nested", "nested/packages/n", "loose",
+  ] {
+    ws_load_test_member(w, ws + "/" + d)
+  }
+  let _ = fs_mkdir_p(w, ws + "/packages/no_manifest")
+  ws_load_test_member(w, base + "/sibling")
+  ws_load_test_member(w, base + "/linked")
+  ws_load_test_member(w, base + "/unlinked")
+  let _ = fs_write(
+    w,
+    ws + "/pion.toml",
+    "[workspace]\nmembers = [\"packages/*\", \"./deep/*/leaf/\", \"named/lib-*\", \"tools/solo\", \"tools/_build\", \"../sibling\", \"missing\"]\n",
+  )
+  let _ = fs_write(
+    w,
+    ws + "/nested/pion.toml",
+    "[package]\nname = \"nested\"\nversion = \"0.1.0\"\n\n[workspace]\nmembers = [\"packages/*\"]\n",
+  )
+  if !is_win && !fs_symlink(w, "../../linked", ws + "/packages/link") {
+    panic("cannot create member symlink")
+  }
+  // (directory, is a member, answered without listing the members)
+  let cases = [
+    (ws, true, true),
+    (ws + "/packages/a", true, true),
+    (ws + "/deep/x/leaf", true, true),
+    (ws + "/named/lib-one", true, true),
+    (ws + "/tools/solo", true, true),
+    (ws + "/tools/_build", true, true),
+    (base + "/sibling", true, true),
+    (ws + "/tools/../packages/a", true, true),
+    (ws + "/packages", false, false),
+    (ws + "/packages/b", false, false),
+    (ws + "/packages/b/inner", false, false),
+    (ws + "/packages/.hidden", false, false),
+    (ws + "/packages/vendor", false, false),
+    (ws + "/packages/no_manifest", false, false),
+    (ws + "/deep/target/leaf", false, false),
+    (ws + "/deep/x/other", false, false),
+    (ws + "/named/app", false, false),
+    (ws + "/nested", false, false),
+    (ws + "/nested/packages/n", false, false),
+    (ws + "/loose", false, false),
+    (base, false, false),
+    (base + "/unlinked", false, false),
+    (base + "/linked", !is_win, false),
+    (ws + "/packages/link", !is_win, false),
+  ]
+  let all = ws_load_test_ws_entry(w, ws)
+  match all.ws {
+    Some(found) => drv_ws_add_member_canons(w, found, all.ws_canon, all.members)
+    None => panic("fixture is not a workspace")
+  }
+  for c in cases {
+    let (dir, want, by_path) = c
+    if is_win && dir == ws + "/packages/link" {
+      continue
+    }
+    let target = drv_canon_dir(w, dir)
+    let e = ws_load_test_ws_entry(w, ws)
+    assert_eq((dir, all.members.contains(target)), (dir, want))
+    assert_eq((dir, drv_ws_has_member(w, e, target)), (dir, want))
+    assert_eq((dir, e.members.length() == 0), (dir, by_path))
+    // Once listed, the set answers for every later directory.
+    assert_eq((dir, drv_ws_has_member(w, e, ws + "/packages/a")), (dir, true))
+    assert_eq((dir, e.members.length() == 0), (dir, by_path))
+  }
+  // Another spelling of a member's case names it exactly where the file system says so.
+  if fs_exists(w, ws + "/PACKAGES/A/pion.toml") {
+    let target = drv_canon_dir(w, ws + "/PACKAGES/A")
+    let e = ws_load_test_ws_entry(w, ws)
+    assert_eq(drv_ws_has_member(w, e, target), all.members.contains(target))
+  }
+  // The nested workspace answers for its own members.
+  let nested = ws_load_test_ws_entry(w, ws + "/nested")
+  assert_eq(drv_ws_has_member(w, nested, ws + "/nested/packages/n"), true)
+  assert_eq(nested.members.length(), 0)
+  assert_eq(drv_ws_has_member(w, nested, ws + "/packages/a"), false)
+}
+
+///|
+test "drv_ws_glob_rel yields only paths a member glob can reach" {
+  assert_eq(drv_ws_glob_rel("/ws", "/ws/packages/a"), "packages/a")
+  assert_eq(drv_ws_glob_rel("/", "/packages/a"), "packages/a")
+  assert_eq(drv_ws_glob_rel("/ws", "/ws2/a"), "")
+  assert_eq(drv_ws_glob_rel("/ws", "/a"), "")
+  assert_eq(drv_ws_glob_rel("/ws", "/ws/.git/a"), "")
+  assert_eq(drv_ws_glob_rel("/ws", "/ws/a/out"), "")
+  assert_eq(drv_ws_glob_rel("C:/ws", "C:/ws/packages/a"), "packages/a")
+  assert_eq(drv_ws_glob_rel("C:/", "C:/packages/a"), "packages/a")
+  assert_eq(drv_ws_glob_rel("C:/ws", "D:/ws/packages/a"), "")
+  assert_eq(drv_ws_glob_rel("C:/ws", "C:/WS/packages/a"), "")
+}
+
+///|
+test "drv_parent_dir keeps the root of a Windows drive and ends there" {
+  for c in [
+    ("X:/a", "X:/"), ("X:\\a", "X:\\"), ("X:/a/b", "X:/a"), ("X:/", ""), ("X:\\", ""), ("X:", ""), ("X:a", ""),
+    ("/a/b", "/a"), ("/a", ""), ("/", ""), ("a/b", "a"), ("a", ""), ("", ""), ("xy/a", "xy"),
+  ] {
+    let (path, want) = c
+    assert_eq((path, drv_parent_dir(path)), (path, want))
+  }
+}
+
+///|
+test "drv_file_dir is never empty: a root is not the working directory" (w : World) {
+  let win = unsafe { c_cli_is_windows() } != 0
+  for c in [
+    ("pion.toml", "."), ("a/pion.toml", "a"), ("/a/pion.toml", "/a"), ("/pion.toml", "/"), ("X:/pion.toml", "X:/"),
+    ("X:/a/pion.toml", "X:/a"), ("a\\b/pion.toml", "a\\b"),
+    // A backslash is part of the name except on Windows.
+    ("\\pion.toml", if win { "\\" } else { "." }), ("X:\\pion.toml", if win { "X:\\" } else { "." }),
+    ("a\\pion.toml", if win { "a" } else { "." }),
+  ] {
+    let (path, want) = c
+    assert_eq((path, drv_file_dir(w, path)), (path, want))
+    let named = win || drv_find_substr(path, "\\pion", 0) < 0
+    assert_eq((path, drv_detect_manifest_dir(w, path)), (path, if named { Some(want) } else { None }))
+  }
+}
+
+///|
+test "a workspace at `/` or at a Windows drive root is found by both walks and in their cache" (w : World) {
+  let txt = "[workspace]\nmembers = [\"a\"]\n"
+  for dir in ["X:", "X:/", "X:\\"] {
+    match drv_ws_walk_entry(w, dir, "X:/pion.toml", txt).ws {
+      Some(ws) => assert_eq((dir, ws.root_dir), (dir, "X:/"))
+      None => panic("fixture is not a workspace")
+    }
+  }
+  // Both walks find the one entry of a root, whatever drive `X:` is here.
+  let cache : Map[String, DrvWsWalkEntry] = Map([])
+  let mf = match parse_pion_toml(txt) {
+    Ok(mf) => mf
+    Err(_) => panic("fixture does not parse")
+  }
+  for root in ["X:/", "/"] {
+    let ws = DrvEnclosingWs::{ root_dir: root, manifest: mf, manifest_text: txt }
+    let members : Map[String, Bool] = Map([(root, true), (root + "a", true)])
+    cache.set(root, DrvWsWalkEntry::{ ws: Some(ws), ws_canon: root, members, mf_path: root + "pion.toml", mf_text: txt })
+  }
+  for c in [
+    ("X:/a", true), ("X:/unlisted", false), ("X:/unlisted/a", false),
+    ("/a", true), ("/unlisted", false), ("/unlisted/a", false),
+  ] {
+    let (dir, want) = c
+    assert_eq((dir, drv_walk_enclosing_workspace(w, dir, dir, cache) is Some(_)), (dir, want))
+    assert_eq((dir, drv_walk_enclosing_ws_cached(w, [], Map([]), Map([]), cache, dir) is Some(_)), (dir, want))
+  }
+  assert_eq(cache.length(), 2)
+}
+
+///|
+test "enclosing workspace lookups of member directories never list the members" (w : World) {
+  let base = drv_canon_dir(w, cas_batch_test_dir(w))
+  let ws = base + "/ws"
+  let dirs : Array[String] = []
+  for name in ["a", "b", "c"] {
+    ws_load_test_member(w, ws + "/packages/" + name)
+    dirs.push(ws + "/packages/" + name)
+  }
+  ws_load_test_member(w, base + "/outside")
+  let _ = fs_write(w, ws + "/pion.toml", "[workspace]\nmembers = [\"packages/*\"]\n")
+
+  // The load's walk from a path dependency to its own workspace.
+  let hit : Map[String, DrvWsWalkEntry] = Map([])
+  for dir in dirs {
+    match drv_walk_enclosing_ws_cached(w, [], Map([]), Map([]), hit, dir) {
+      Some((found, canon)) => assert_eq((found.root_dir, canon), (ws, ws))
+      None => panic("no enclosing workspace for " + dir)
+    }
+  }
+  match hit.get(ws) {
+    Some(e) => assert_eq(e.members.length(), 0)
+    None => panic("workspace not cached")
+  }
+
+  // The grouping of `pionc test <dir>...`.
+  let cache : Map[String, DrvWsWalkEntry] = Map([])
+  let groups = drv_group_test_manifest_dirs(w, dirs, true, ws_cache=cache)
+  assert_eq(groups.length(), 1)
+  assert_eq((groups[0].root_dir, groups[0].explicit_member_dirs), (ws, dirs))
+  match cache.get(ws) {
+    Some(e) => assert_eq(e.members.length(), 0)
+    None => panic("workspace not cached")
+  }
+  dirs.push(base + "/outside")
+  let split = drv_group_test_manifest_dirs(w, dirs, true)
+  assert_eq(split.length(), 2)
+  assert_eq((split[1].root_canon, split[1].all_members), (base + "/outside", true))
+}
+
+///|
+test "one load lists the members of an enclosing workspace at most once" (w : World) {
+  let base = drv_canon_dir(w, cas_batch_test_dir(w))
+  let ws = base + "/ws"
+  for d in ["packages/a", "packages/b", "extra/x", "extra/y"] {
+    ws_load_test_member(w, ws + "/" + d)
+  }
+  let _ = fs_write(w, ws + "/pion.toml", "[workspace]\nmembers = [\"packages/*\"]\n")
+  let ctx = ws_load_test_git_ctx(base + "/git", base + "/app")
+  let listed = fn() -> Int {
+    match ctx.ws_cache.get(ws) {
+      Some(e) => e.members.length()
+      None => -1
+    }
+  }
+  assert_eq(drv_same_pin_workspace(w, ctx, ws + "/packages/a", ws + "/packages/a"), false)
+  assert_eq(listed(), 0)
+  assert_eq(drv_same_pin_workspace(w, ctx, ws + "/extra/x", ws + "/extra/x"), true)
+  assert_eq(listed(), 3)
+  // A member that appears now would show up in a second listing.
+  ws_load_test_member(w, ws + "/packages/c")
+  assert_eq(drv_same_pin_workspace(w, ctx, ws + "/extra/y", ws + "/extra/y"), true)
+  let found = drv_walk_enclosing_ws_cached(w, [], Map([]), Map([]), ctx.ws_cache, ws + "/extra/y")
+  assert_eq(found is None, true)
+  assert_eq(listed(), 3)
+}
+
+///|
+test "a damaged full-checkout reason is unknown" {
+  let why = DrvGitFullWhy::{ pkg: "p", file: "p/a\nb.c", line: 12, form: "`#embed`" }
+  let text = drv_git_why_text(why)
+  assert_eq(
+    drv_git_why_json(drv_git_parse_why(text)),
+    "{\"package\":\"p\",\"file\":\"p/a b.c\",\"line\":12,\"form\":\"`#embed`\"}",
+  )
+  let mut cut = 0
+  while cut < text.length() {
+    assert_eq(drv_git_why_json(drv_git_parse_why(slice_str(text, 0, cut))), "{\"form\":\"unknown\"}")
+    cut = cut + 1
+  }
+  assert_eq(drv_git_why_json(drv_git_parse_why(text + "x")), "{\"form\":\"unknown\"}")
+}
+
+///|
+test "a sparse seal keeps the rules version of every package" {
+  let now = "scan" + DRV_GIT_SPARSE_RULES.to_string() + ":"
+  let older = "sub:a\nsub:b:c\r\n"
+  assert_eq(drv_git_seal_rules(older, "a"), 0)
+  assert_eq(drv_git_seal_rules(older, "b:c"), 0)
+  assert_eq(drv_git_seal_rules(older, "b"), -1)
+  assert_eq(drv_git_seal_covers(older, "a"), false)
+  assert_eq(drv_git_seal_rules("1\n", ""), -1)
+  assert_eq(drv_git_seal_rules("scan:a\nscanx:a\nscan2\nscan2:\n:a\n", "a"), -1)
+  match drv_git_seal_add(older, ["a", "d"]) {
+    Ok(t) => {
+      assert_eq(t, now + "a\n" + now + "d\nsub:a\nsub:b:c\nsub:d\n")
+      assert_eq(drv_git_seal_covers(t, "a"), true)
+      assert_eq(drv_git_seal_covers(t, "b:c"), false)
+      assert_eq(drv_git_seal_add(t, []) is Ok(same) && same == t, true)
+    }
+    Err(e) => assert_eq(e, "")
+  }
+  // A newer compiler's version covers the package here too, and stays.
+  let newer = "scan9999:a\nsub:a\n"
+  assert_eq(drv_git_seal_covers(newer, "a"), true)
+  assert_eq(drv_git_seal_add(newer, ["a"]) is Ok(same) && same == newer, true)
+  assert_eq(drv_git_seal_add("", []) is Err(_), true)
+}
+
+///|
+test "the host of a git URL" {
+  assert_eq(drv_git_url_host("https://git.example.com:8443/a/b.git"), "https://git.example.com:8443")
+  assert_eq(drv_git_url_host("ssh://git@example.com/a.git"), "ssh://git@example.com")
+  assert_eq(drv_git_url_host("git@example.com:a/b.git"), "git@example.com")
+  assert_eq(drv_git_url_host("https://example.com"), "https://example.com")
+  assert_eq(drv_git_url_host("/srv/a.git"), "/srv/a.git")
+  assert_eq(drv_git_url_host("file:///srv/a.git"), "file://")
+}
+
+///|
+test "drv_locked_update_hint covers dev_mode and default-members combinations" {
+  let plain_dep = " (re-run without --locked to update "
+  let plain_ws = " (run without --locked to update "
+  let dev_hint =
+    " (run `pionc fetch` or `pionc check --include-tests` without --locked to lock dev-dependencies and update "
+  let dm_hint =
+    " (run `pionc fetch` or re-run with `--workspace` without --locked to update "
+  let dm_dev_hint =
+    " (run `pionc fetch` or `pionc check --include-tests --workspace` without --locked to lock all workspace members and dev-dependencies and update "
+  assert_eq(drv_locked_update_hint(0, false, plain_dep), plain_dep)
+  assert_eq(drv_locked_update_hint(0, false, plain_ws), plain_ws)
+  assert_eq(drv_locked_update_hint(1, false, plain_dep), dev_hint)
+  assert_eq(drv_locked_update_hint(2, false, plain_ws), dev_hint)
+  assert_eq(drv_locked_update_hint(0, true, plain_dep), dm_hint)
+  assert_eq(drv_locked_update_hint(0, true, plain_ws), dm_hint)
+  assert_eq(drv_locked_update_hint(1, true, plain_dep), dm_dev_hint)
+  assert_eq(drv_locked_update_hint(2, true, plain_ws), dm_dev_hint)
+}
+
+///|
+test "posix exec spawn failure reports command and reason across stderr capture modes" (w : World) {
+  if (unsafe { c_cli_is_windows() }) != 0 {
+    return
+  }
+  let missing = "__pion_missing_cmd_for_spawn_err_test__"
+  let (c1, out1) = drv_exec_env_timeout([missing], "", 1, 5000L)
+  assert_eq(c1, 127)
+  assert_eq(out1, "")
+  let (c3, out3) = drv_exec_env_timeout([missing], "", 3, 5000L)
+  assert_eq(c3, 127)
+  assert_eq(out3, "")
+  let (c2, out2) = drv_exec_env_timeout([missing], "", 2, 5000L)
+  assert_eq(c2, 127)
+  assert(drv_starts_with(out2, missing + ": ") && drv_trim_ws(out2).length() > missing.length() + 2, out2)
+  let (c7, out7) = drv_exec_env_timeout([missing], "", 7, 5000L)
+  assert_eq(c7, 127)
+  assert(drv_starts_with(out7, missing + ": ") && drv_trim_ws(out7).length() > missing.length() + 2, out7)
+  let (c4, raw4) = drv_exec_env_timeout([missing], "", 4, 5000L)
+  assert_eq(c4, 127)
+  assert(drv_starts_with(raw4, "F" + missing + ": ") && drv_trim_ws(raw4).length() > missing.length() + 3, raw4)
+  let (c5, raw5) = drv_exec_env_timeout([missing], "", 5, 5000L)
+  assert_eq(c5, 127)
+  let (out5, tail5) = drv_split_err_tail(raw5)
+  assert_eq(out5, "")
+  assert(raw5.length() > 4 && drv_starts_with(tail5, missing + ": ") && drv_trim_ws(tail5).length() > missing.length() + 2, raw5)
+
+  // Mode 5 caps long command names cleanly while preserving the ": <reason>\n" suffix.
+  let sb = StringBuilder()
+  let mut i = 0
+  while i < 5000 {
+    sb.write_char('a')
+    i = i + 1
+  }
+  let long_missing = sb.to_string()
+  let (cl, rawl) = drv_exec_env_timeout([long_missing], "", 5, 5000L)
+  assert_eq(cl, 127)
+  let (outl, taill) = drv_split_err_tail(rawl)
+  assert_eq(outl, "")
+  assert(taill.length() <= 4096 && drv_find_substr(taill, ": ", 0) > 0 && drv_ends_with(taill, "\n"), rawl)
+  let trimmed_tail = drv_trim_ws(taill)
+  assert(!drv_ends_with(trimmed_tail, ":"), taill)
+
+  // Batch mode 5 spawn failure stays anomalous (rc == 1) rather than blaming test 0 (rc == 2).
+  let (brc, _, berr) = drv_exec_test_batch(w, "/__pion_missing_batch_bin__", "0", false, "")
+  assert_eq(brc, 1)
+  assert_eq(berr, "")
+
+  // End-to-end `drv_git_raw_timeout` path with missing `git` (warm bare cache, sh-only PATH).
+  let pionc = ws_test_pionc(w)
+  let tmp = cas_batch_test_dir(w)
+  let repo = drv_join_path(tmp, "src")
+  let app = drv_join_path(tmp, "app")
+  let cache = drv_join_path(tmp, "cache")
+  let sh_only = drv_join_path(tmp, "sh_only")
+  let _ = fs_mkdir_p(w, drv_join_path(repo, "src"))
+  let _ = fs_mkdir_p(w, drv_join_path(app, "src"))
+  let _ = fs_mkdir_p(w, cache)
+  let _ = fs_mkdir_p(w, sh_only)
+  ws_fixture_write(w, drv_join_path(repo, "pion.toml"), "[package]\nname = \"mylib\"\nversion = \"0.1.0\"\n")
+  ws_fixture_write(w, drv_join_path(repo, "src/lib.pion"), "pub fn x() -> Int { 1 }\n")
+  ws_fixture_write(w, drv_join_path(app, "pion.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\n")
+  ws_fixture_write(w, drv_join_path(app, "src/lib.pion"), "pub fn f() -> Int { 1 }\n")
+  let (rg1, og1) = drv_exec_env(["git", "-C", repo, "init", "-q"], "", 2)
+  assert(rg1 == 0, og1)
+  let (rg2, og2) = drv_exec_env(["git", "-C", repo, "config", "user.name", "t"], "", 2)
+  assert(rg2 == 0, og2)
+  let (rg3, og3) = drv_exec_env(["git", "-C", repo, "config", "user.email", "t@example.com"], "", 2)
+  assert(rg3 == 0, og3)
+  let (rg4, og4) = drv_exec_env(["git", "-C", repo, "add", "."], "", 2)
+  assert(rg4 == 0, og4)
+  let (rg5, og5) = drv_exec_env(["git", "-C", repo, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "init"], "", 2)
+  assert(rg5 == 0, og5)
+  let base_edits : Array[String] = [
+    "PION_CACHE_DIR=" + cache,
+    "PION_REGISTRY=off",
+    "PION_GIT_RETRY_BACKOFF_MS=0",
+  ]
+  let base_env = drv_nul_blob(base_edits)
+  let (radd, oadd) = drv_exec_env([pionc, "add", "--json", "mylib", "--git", "file://" + repo, app], base_env, 2)
+  assert(radd == 0, oadd)
+  let (rln, oln) = drv_exec_env(["ln", "-s", "/bin/sh", drv_join_path(sh_only, "sh")], "", 2)
+  assert(rln == 0, oln)
+  base_edits.push("PATH=" + sh_only)
+  let nogit_env = drv_nul_blob(base_edits)
+  let (rupd, oupd) = drv_exec_env([pionc, "update", "--json", app], nogit_env, 2)
+  assert(rupd != 0, oupd)
+  assert(oupd.contains("exit 127: git: "), oupd)
+  assert(!oupd.contains("exit 127: [stage="), oupd)
+  drv_rm_rf(w, tmp)
+}
+
+///|
+// A child that exits right after its last write, with the pipe full and a
+// process left behind that keeps it open: every byte arrives, and nothing waits
+// for that process, which ends only when the FIFO is opened for writing.
+test "posix exec reads all output of an exited child and does not wait for what it left" (w : World) {
+  if (unsafe { c_cli_is_windows() }) != 0 {
+    return
+  }
+  let (dc, dir) = drv_exec_env_timeout(["mktemp", "-d"], "", 1, 0L)
+  assert_eq(dc, 0)
+  let hold = drv_trim_ws(dir) + "/hold"
+  assert_eq(drv_exec_env_timeout(["mkfifo", hold], "", 1, 0L).0, 0)
+  let leave = "(read x < '" + hold + "') & "
+  for size in [65536, 300001] {
+    let fill = "exec head -c " + size.to_string() + " /dev/zero"
+    for timeout in [0L, 60000L] {
+      for mode in [1, 2, 5, 7] {
+        for to_stderr in [false, true] {
+          if to_stderr && mode == 1 { continue }
+          let (rc, raw) = drv_exec_env_timeout(["sh", "-c", leave + fill + (if to_stderr { " >&2" } else { "" })], "", mode, timeout)
+          // Before any check: a failed one must not leave the reader behind.
+          let (freed, _) = drv_exec_env_timeout(["sh", "-c", ": > '" + hold + "'"], "", 1, 10000L)
+          let got = if mode != 5 {
+            raw.length()
+          } else {
+            let (out, tail) = drv_split_err_tail(raw)
+            if to_stderr { tail.length() } else { out.length() }
+          }
+          let cap = if mode == 2 { 8193 } else if mode == 5 && to_stderr { 4096 } else { size }
+          let want = if size < cap { size } else { cap }
+          assert(rc == 0 && got == want && freed == 0, "mode \{mode} size \{size} stderr \{to_stderr}: rc \{rc}, \{got} bytes, \{freed}")
+        }
+      }
+    }
+  }
+  let _ = drv_exec_env_timeout(["rm", "-r", drv_trim_ws(dir)], "", 1, 0L)
+}
+
+///|
+// The process left behind never stops writing, so the pipe is never quiet. It
+// ends by itself, with the pipe closed. Mode 2 keeps a bounded part.
+test "posix exec ends with its child while what it left keeps writing" (w : World) {
+  if (unsafe { c_cli_is_windows() }) != 0 {
+    return
+  }
+  for timeout in [0L, 60000L] {
+    let (rc, raw) = drv_exec_env_timeout(["sh", "-c", "yes & exit 3"], "", 2, timeout)
+    assert(rc == 3 && raw.length() <= 8193, "rc \{rc}, \{raw.length()} bytes")
+  }
+}

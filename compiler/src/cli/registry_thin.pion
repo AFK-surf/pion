@@ -1,0 +1,162 @@
+///|
+/// A registry that has to be fetched is kept thin: of its newest commit alone,
+/// the trees and the files that `add`, `update` and `search` read
+/// (`catalog.json` and `index/`). Its history, and the sources of the packages
+/// that lie beside the index, stay on the server.
+fn drv_registry_is_thin(repo : String) -> Bool {
+  drv_ends_with(repo, ".thin.git")
+}
+
+///|
+/// What thin mirror `repo` lacks of commit `oid`: the ids of `catalog.json` and
+/// of what lies in `index/`, or `None` when the commit itself is not there.
+/// `--missing=print` keeps every version of git from fetching what it misses.
+fn drv_registry_lacks(world : World, repo : String, oid : String) -> Option[Array[String]] {
+  let out = match drv_git(
+    world,
+    [
+      "--git-dir", repo, "rev-list", "--objects", "--missing=print", "--max-count=1", oid, "--", "catalog.json",
+      "index/",
+    ],
+  ) {
+    Err(_) => return None
+    Ok(o) => o
+  }
+  let ids : Array[String] = []
+  let lines = drv_split_char(out, 10)
+  let mut i = 0
+  while i < lines.length() {
+    if drv_starts_with(lines[i], "?") {
+      let id = drv_trim_ws(slice_str(lines[i], 1, lines[i].length()))
+      if id == oid {
+        return None
+      }
+      ids.push(id)
+    }
+    i = i + 1
+  }
+  Some(ids)
+}
+
+///|
+/// One `git fetch` from the mirror's `origin`. Its `gc` ends before it does, so
+/// that within the lock nobody else holds `shallow.lock`: one that is there
+/// was left by a git that was killed, as each attempt over its time is. The
+/// `gc` is asked for by name: what git 2.56 does by itself never joins the
+/// packs of a partial clone, and there were 261 after 130 refreshes.
+fn drv_registry_fetch(
+  world : World,
+  repo : String,
+  options : Array[String],
+  wants : Array[String],
+) -> Result[String, String] {
+  let argv : Array[String] = [
+    "--git-dir", repo, "-c", "gc.autoDetach=false", "-c", "maintenance.autoDetach=false", "-c", "maintenance.strategy=gc",
+  ]
+  let mut i = 0
+  while i < options.length() {
+    argv.push(options[i])
+    i = i + 1
+  }
+  argv.push("--")
+  argv.push("origin")
+  i = 0
+  while i < wants.length() {
+    argv.push(wants[i])
+    i = i + 1
+  }
+  let left = repo + "/shallow.lock"
+  let _ = fs_remove_if_exists(world, left)
+  drv_git_remote_ex(world, argv, Some(left), "git fetch failed")
+}
+
+///|
+/// Brings into `repo`, which nobody else writes to meanwhile, what it lacks of
+/// upstream's commit `oid`: the commit with its trees, then the files, by their
+/// ids and at most 500 at a time (a command line has a limit).
+fn drv_registry_fill_alone(world : World, repo : String, oid : String) -> Result[Unit, String] {
+  if drv_registry_lacks(world, repo, oid) is None {
+    match drv_registry_fetch(
+      world,
+      repo,
+      ["fetch", "--quiet", "--depth=1", "--no-tags", "--filter=blob:none"],
+      ["+" + oid + ":refs/pion/head"],
+    ) {
+      Err(e) => return Err(e)
+      Ok(_) => ()
+    }
+  }
+  let ids = match drv_registry_lacks(world, repo, oid) {
+    None => return Err("upstream HEAD commit " + oid + " is not available")
+    Some(l) => l
+  }
+  let mut i = 0
+  while i < ids.length() {
+    let some : Array[String] = []
+    while i < ids.length() && some.length() < 500 {
+      some.push(ids[i])
+      i = i + 1
+    }
+    // Without `noop` git tells the server which commit it has, and the server
+    // then takes the files of that commit for known.
+    match drv_registry_fetch(
+      world,
+      repo,
+      ["-c", "fetch.negotiationAlgorithm=noop", "fetch", "--quiet", "--no-tags", "--filter=blob:none"],
+      some,
+    ) {
+      Err(e) => return Err(e)
+      Ok(_) => ()
+    }
+  }
+  match drv_registry_lacks(world, repo, oid) {
+    Some(l) =>
+      if l.length() == 0 {
+        return Ok(())
+      }
+    None => ()
+  }
+  Err("upstream sent only part of commit " + oid)
+}
+
+///|
+/// `drv_registry_fill_alone` for a mirror in use. git lets only one fetch at a
+/// time cut the history off and fails the others, so they wait for each other
+/// here, and whoever comes second finds the commit there. Reading and
+/// publishing take no lock.
+fn drv_registry_fill(world : World, repo : String, oid : String) -> Result[Unit, String] {
+  match drv_registry_lacks(world, repo, oid) {
+    Some(l) =>
+      if l.length() == 0 {
+        return Ok(())
+      }
+    None => ()
+  }
+  let lk = drv_git_repo_lock(world, drv_registry_cache_root(world), repo)
+  let r = drv_registry_fill_alone(world, repo, oid)
+  if lk >= 0L {
+    unsafe { c_fs_unlock(lk) }
+  }
+  r
+}
+
+///|
+/// Clones registry `url` into the new directory `dir` as a thin mirror. A
+/// server without partial clones sends all files of the commit, which serves
+/// as well.
+fn drv_registry_clone_thin(world : World, url : String, dir : String) -> Result[Unit, String] {
+  match drv_git_remote_clone(
+    world,
+    ["clone", "--quiet", "--bare", "--depth=1", "--no-tags", "--filter=blob:none", "--", url, dir],
+    dir,
+  ) {
+    Err(e) => return Err(e)
+    Ok(_) => ()
+  }
+  let oid = drv_registry_mirror_oid(world, dir)
+  if oid.length() == 0 {
+    Ok(())
+  } else {
+    drv_registry_fill_alone(world, dir, oid)
+  }
+}

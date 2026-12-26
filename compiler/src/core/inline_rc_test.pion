@@ -1,0 +1,2964 @@
+///|
+fn irct_count(s : String, needle : String) -> Int {
+  let mut c = 0
+  let mut i = 0
+  while i + needle.length() <= s.length() {
+    if slice_str(s, i, i + needle.length()) == needle {
+      c = c + 1
+      i = i + needle.length()
+    } else {
+      i = i + 1
+    }
+  }
+  c
+}
+
+///|
+test "p101_silent_rc_null_phi_copy" {
+  let ssa =
+    #|export function l $f(l %x, w %c) {
+    #|@start
+    #|    %z =l copy 0
+    #|    %z2 =l copy %z
+    #|    call $pion_rc_dec(l 0)
+    #|    call $pion_rc_dec(l %z2)
+    #|    %lit =l add $pion_str_0_hdr, 24
+    #|    jnz %c, @a, @b
+    #|@a
+    #|    jmp @m
+    #|@b
+    #|    jmp @m
+    #|@m
+    #|    %p =l phi @a %lit, @b 0
+    #|    %q =l phi @a %lit, @b %x
+    #|    %r =w phi @a 0, @b 0
+    #|    call $pion_rc_inc(l %p)
+    #|    call $pion_rc_dec(l %q)
+    #|    jmp @l
+    #|@l
+    #|    %i =l phi @m 0, @l %j
+    #|    %j =l copy %i
+    #|    call $pion_rc_dec(l %j)
+    #|    jnz %c, @l, @e
+    #|@e
+    #|    ret %p
+    #|}
+  let (h, c) = irctv_code(ssa)
+  irctv_expect(irc_tv_check_static_dels(h, c, [irctv_index(c, "call $pion_rc_dec(l %z2)")]), "")
+  for arg in ["%q", "%j"] {
+    let k = irctv_index(c, "call $pion_rc_dec(l " + arg + ")")
+    irctv_expect(irc_tv_check_static_dels(h, c, [k]), "TV_UNPROVEN_IMMORTAL")
+  }
+  let out = cleanup_native_rc_ssa(ssa)
+  assert_eq(out.contains("rc_dec(l 0)"), false)
+  assert_eq(out.contains("(l %z2)"), false)
+  assert_eq(out.contains("rc_inc(l %p)"), false)
+  // One unproven phi input, or a cycle that would have to prove itself: kept.
+  assert_eq(out.contains("rc_dec(l %q)"), true)
+  assert_eq(out.contains("rc_dec(l %j)"), true)
+}
+
+///|
+test "p101_silent_rc_private_slots" {
+  let ssa =
+    #|export function l $f(l %x, w %c) {
+    #|@start
+    #|    %ok =l alloc8 8
+    #|    storel 0, %ok
+    #|    %mix =l alloc8 8
+    #|    storel 0, %mix
+    #|    %esc =l alloc8 8
+    #|    storel 0, %esc
+    #|    %nar =l alloc8 8
+    #|    storel 0, %nar
+    #|    %leak =l alloc8 8
+    #|    storel 0, %leak
+    #|    storel %leak, %x
+    #|    %noinit =l alloc8 8
+    #|    %big =l alloc8 16
+    #|    storel 0, %big
+    #|    %lit =l add $pion_enum_0_hdr, 24
+    #|    call $use(l %esc)
+    #|    jnz %c, @a, @b
+    #|@a
+    #|    storel %lit, %ok
+    #|    storel %x, %mix
+    #|    %m0 =l loadl %mix
+    #|    call $pion_rc_dec(l %m0)
+    #|    storel 0, %mix
+    #|    call $g()
+    #|    %m1 =l loadl %mix
+    #|    call $pion_rc_dec(l %m1)
+    #|    storel 0, %noinit
+    #|    storeb 1, %nar
+    #|    jmp @b
+    #|@b
+    #|    %o1 =l loadl %ok
+    #|    call $pion_rc_dec(l %o1)
+    #|    %m2 =l loadl %mix
+    #|    call $pion_rc_dec(l %m2)
+    #|    %e1 =l loadl %esc
+    #|    call $pion_rc_dec(l %e1)
+    #|    %n1 =l loadl %nar
+    #|    call $pion_rc_dec(l %n1)
+    #|    %l1 =l loadl %leak
+    #|    call $pion_rc_dec(l %l1)
+    #|    %u1 =l loadl %noinit
+    #|    call $pion_rc_dec(l %u1)
+    #|    %b1 =l loadl %big
+    #|    call $pion_rc_dec(l %b1)
+    #|    ret 0
+    #|}
+  let (h, c) = irctv_code(ssa)
+  irctv_expect(irc_tv_check_static_dels(h, c, [irctv_index(c, "call $pion_rc_dec(l %m1)"), irctv_index(c, "call $pion_rc_dec(l %o1)")]), "")
+  for arg in ["%m0", "%m2", "%e1", "%n1", "%l1", "%u1", "%b1"] {
+    let k = irctv_index(c, "call $pion_rc_dec(l " + arg + ")")
+    irctv_expect(irc_tv_check_static_dels(h, c, [k]), "TV_UNPROVEN_IMMORTAL")
+  }
+  let out = cleanup_native_rc_ssa(ssa)
+  assert_eq(out.contains("rc_dec(l %o1)"), false)
+  // Latest store of the same block wins over the slot-wide facts.
+  assert_eq(out.contains("rc_dec(l %m1)"), false)
+  assert_eq(out.contains("rc_dec(l %m0)"), true)
+  assert_eq(out.contains("rc_dec(l %m2)"), true)
+  assert_eq(out.contains("rc_dec(l %e1)"), true)
+  assert_eq(out.contains("rc_dec(l %n1)"), true)
+  assert_eq(out.contains("rc_dec(l %l1)"), true)
+  assert_eq(out.contains("rc_dec(l %u1)"), true)
+  assert_eq(out.contains("rc_dec(l %b1)"), true)
+}
+
+///|
+test "p101_silent_rc_entry_and_multi_def" {
+  // The entry block loads before it stores; a multiply defined temporary or slot
+  // and a slot allocated outside the entry block prove nothing.
+  let ssa =
+    #|export function l $f(l %x, w %c) {
+    #|@start
+    #|    %s =l alloc8 8
+    #|    %early =l loadl %s
+    #|    call $pion_rc_dec(l %early)
+    #|    storel 0, %s
+    #|    %late =l loadl %s
+    #|    call $pion_rc_dec(l %late)
+    #|    %d =l copy 0
+    #|    %d =l copy %x
+    #|    call $pion_rc_dec(l %d)
+    #|    %dd =l copy %d
+    #|    call $pion_rc_dec(l %dd)
+    #|    jmp @l
+    #|@l
+    #|    %t =l alloc8 8
+    #|    storel 0, %t
+    #|    jmp @n
+    #|@n
+    #|    %t1 =l loadl %t
+    #|    call $pion_rc_dec(l %t1)
+    #|    ret 0
+    #|}
+  let (h, c) = irctv_code(ssa)
+  irctv_expect(irc_tv_check_static_dels(h, c, [irctv_index(c, "call $pion_rc_dec(l %late)")]), "")
+  for arg in ["%early", "%d", "%dd", "%t1"] {
+    let k = irctv_index(c, "call $pion_rc_dec(l " + arg + ")")
+    irctv_expect(irc_tv_check_static_dels(h, c, [k]), "TV_UNPROVEN_IMMORTAL")
+  }
+  let out = cleanup_native_rc_ssa(ssa)
+  assert_eq(out.contains("(l %early)"), true)
+  assert_eq(out.contains("(l %late)"), false)
+  assert_eq(out.contains("(l %d)"), true)
+  assert_eq(out.contains("(l %dd)"), true)
+  assert_eq(out.contains("(l %t1)"), true)
+  assert_eq(irct_count(out, "call $pion_rc_dec"), 4)
+  // A jump back to the entry label breaks entry initialization of other blocks.
+  let back =
+    #|export function l $g(w %c) {
+    #|@start
+    #|    %s =l alloc8 8
+    #|    storel 0, %s
+    #|    jmp @b
+    #|@b
+    #|    %v =l loadl %s
+    #|    call $pion_rc_dec(l %v)
+    #|    jnz %c, @start, @e
+    #|@e
+    #|    ret 0
+    #|}
+  assert_eq(cleanup_native_rc_ssa(back).contains("(l %v)"), true)
+}
+
+///|
+test "irc_scan_fast_path_boundaries" {
+  // ASCII ranges slice bytes; any non-ASCII range keeps scalar decoding.
+  assert_eq(irc_slice("abcdef", 1, 4), "bcd")
+  assert_eq(irc_slice("abc", 0, 3), "abc")
+  assert_eq(irc_slice("abc", 2, 2), "")
+  assert_eq(irc_slice("abc", 3, 1), "")
+  let u = "a\u{4E2D}b"
+  assert_eq(irc_slice(u, 0, u.length()), u)
+  assert_eq(irc_slice(u, 1, u.length() - 1), "\u{4E2D}")
+  assert_eq(irc_slice(u, u.length() - 1, u.length()), "b")
+  // Comments: the `#`-free shortcut and quote-aware stripping agree.
+  assert_eq(irc_strip_comment("  call $f() \t"), "call $f()")
+  assert_eq(irc_strip_comment("  ret %x # done"), "ret %x")
+  assert_eq(irc_strip_comment("b \"a#b\" # c"), "b \"a#b\"")
+  assert_eq(irc_strip_comment("# only"), "")
+  // A lone `}` may carry whitespace and a trailing comment, nothing else.
+  let lines = ["}", "  }\t\r", "} # end", "}#x", "}x", "} %x", "  ", "", "# }", "x }", "} \"#\""]
+  let want = [true, true, true, true, false, false, false, false, false, false, false]
+  let mut i = 0
+  while i < lines.length() {
+    let l = lines[i]
+    assert_eq(irc_is_close_brace_range(l, 0, l.length()), want[i])
+    i = i + 1
+  }
+  // Function boundaries: braces and `#` inside data strings, comment lines in a
+  // body and a commented closing brace do not hide or merge functions.
+  let ssa =
+    #|data $s = { b "}{#\"", b 0 }
+    #|export function l $f(l %x) {
+    #|@start
+    #|    # a comment with } and "
+    #|    call $pion_rc_dec(l 0)
+    #|    ret %x
+    #|} # end of $f
+    #|export function l $g(l %x) {
+    #|@start
+    #|    call $pion_rc_dec(l 0)
+    #|    ret %x
+    #|}
+  let out = cleanup_native_rc_ssa(ssa)
+  assert_eq(out.contains("data $s = { b \"}{#\\\"\", b 0 }\n"), true)
+  assert_eq(out.contains("function l $f(l %x) {"), true)
+  assert_eq(out.contains("function l $g(l %x) {"), true)
+  assert_eq(irct_count(out, "call $pion_rc_dec"), 0)
+}
+
+///|
+fn irct_lines(s : String) -> Array[String] {
+  let out : Array[String] = []
+  let mut start = 0
+  let mut i = 0
+  while i < s.length() {
+    if str_code_at(s, i) == 10 {
+      out.push(slice_str(s, start, i))
+      start = i + 1
+    }
+    i = i + 1
+  }
+  if start < s.length() {
+    out.push(slice_str(s, start, s.length()))
+  }
+  out
+}
+
+///|
+fn irct_same(a : Array[String], b : Array[String]) -> Bool {
+  if a.length() != b.length() {
+    return false
+  }
+  let mut i = 0
+  while i < a.length() {
+    if a[i] != b[i] {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+///|
+test "irc_cancel_skips_blocks_without_window_or_inc" {
+  // Prefix gate: leading blanks are skipped, comments and decs never count,
+  // and only lines inside [start, end) are examined.
+  let probe = [
+    "\t  call $pion_rc_inc(l %a) # c", "    # call $pion_rc_inc(l %a)", "    call $pion_rc_dec(l %a)",
+    "    call $pion_rc_inc_n(l %a)",
+  ]
+  assert_eq(irc_block_has_inc(probe, 0, 1), true)
+  assert_eq(irc_block_has_inc(probe, 1, 4), false)
+  assert_eq(irc_block_has_inc(probe, 0, 0), false)
+  // A function without any inc is returned untouched, decs included.
+  let no_inc_src =
+    #|@start
+    #|    %a =l copy %x
+    #|    call $pion_rc_dec(l %a)
+    #|    call $pion_rc_dec(l %a)
+    #|    jnz %c, @oob, @ok
+    #|@oob
+    #|    call $pion_panic(l 0)
+    #|    hlt
+    #|@ok
+    #|    call $pion_rc_dec(l %a)
+    #|    ret %a
+  let no_inc = irct_lines(no_inc_src)
+  assert_eq(irct_same(irc_cancel_same_block_rc("function l $f(l %x, w %c) {", no_inc, 0), no_inc), true)
+  // A window opened in @start passes the trap branch into @ok, which has no inc
+  // of its own: its dec still cancels. @tail is reached by a plain jump, has
+  // neither an incoming window nor an inc, so its dec stays.
+  let pass_src =
+    #|@start
+    #|    call $pion_rc_inc(l %x)
+    #|    jnz %c, @oob, @ok
+    #|@oob
+    #|    call $pion_panic(l 0)
+    #|    hlt
+    #|@ok
+    #|    call $pion_rc_dec(l %x)
+    #|    jmp @tail
+    #|@tail
+    #|    call $pion_rc_dec(l %x)
+    #|    ret %x
+  let pass = irct_lines(pass_src)
+  let got = irc_cancel_same_block_rc("function l $f(l %x, w %c) {", pass, 0)
+  assert_eq(got.length(), pass.length() - 2)
+  let mut joined = ""
+  let mut gi = 0
+  while gi < got.length() {
+    joined = joined + got[gi] + "\n"
+    gi = gi + 1
+  }
+  assert_eq(irct_count(joined, "call $pion_rc_inc"), 0)
+  assert_eq(irct_count(joined, "call $pion_rc_dec(l %x)"), 1)
+  assert_eq(joined.contains("@tail\n    call $pion_rc_dec(l %x)"), true)
+  // Same CFG with trap penetration disabled (mask 8): nothing crosses blocks.
+  let off = irc_cancel_same_block_rc("function l $f(l %x, w %c) {", pass, 8)
+  assert_eq(irct_same(off, pass), true)
+}
+
+///|
+fn irct_pair(s : String) -> Bool {
+  irc_has_candidate_pair(irct_lines(s))
+}
+
+///|
+test "irc_candidate_pair_is_ordered_and_per_tmp" {
+  let hdr = "function l $f(l %x, l %y, w %c) {"
+  // Only incs, only decs, different temporaries, and a lone dec before an inc:
+  // no candidate, and the pass returns the function untouched.
+  let no_pair = [
+    "@start\n    call $pion_rc_inc(l %x)\n    ret %x",
+    "@start\n    call $pion_rc_dec(l %x)\n    ret 0",
+    "@start\n    call $pion_rc_inc(l %x)\n    call $pion_rc_dec(l %y)\n    ret %x",
+    "@start\n    call $pion_rc_dec(l %x)\n    call $pion_rc_inc(l %x)\n    ret %x",
+    // `%x` is not a prefix match of `%x1`; comments and non-tmp args never count.
+    "@start\n    call $pion_rc_inc(l %x)\n    call $pion_rc_dec(l %x1)\n    ret %x",
+    "@start\n    # call $pion_rc_inc(l %x)\n    call $pion_rc_dec(l %x)\n    ret 0",
+    "@start\n    call $pion_rc_inc(l 0)\n    call $pion_rc_dec(l 0)\n    ret 0",
+    "@start\n    call $pion_rc_inc(l $g)\n    call $pion_rc_dec(l $g)\n    ret 0",
+    "",
+  ]
+  let mut i = 0
+  while i < no_pair.length() {
+    let lines = irct_lines(no_pair[i])
+    assert_eq(irc_has_candidate_pair(lines), false)
+    assert_eq(irct_same(irc_cancel_same_block_rc(hdr, lines, 0), lines), true)
+    i = i + 1
+  }
+  // A legal pair, with blanks and comments around the calls, is found and cancelled.
+  let legal = "@start\n\t  call $pion_rc_inc(l  %x ) # a\n    %n =l add %y, 1\n    call $pion_rc_dec(l %x) # b\n    ret %n"
+  assert_eq(irct_pair(legal), true)
+  let cancelled = irc_cancel_same_block_rc(hdr, irct_lines(legal), 0)
+  assert_eq(irct_same(cancelled, irct_lines("@start\n    %n =l add %y, 1\n    ret %n")), true)
+  // dec, inc, dec of one temporary: the trailing pair still counts.
+  let trailing = "@start\n    call $pion_rc_dec(l %x)\n    call $pion_rc_inc(l %x)\n    call $pion_rc_dec(l %x)\n    ret 0"
+  assert_eq(irct_pair(trailing), true)
+  let kept_dec = irc_cancel_same_block_rc(hdr, irct_lines(trailing), 0)
+  assert_eq(irct_same(kept_dec, irct_lines("@start\n    call $pion_rc_dec(l %x)\n    ret 0")), true)
+}
+
+///|
+test "irc_candidate_pair_across_blocks" {
+  let hdr = "function l $f(l %x, w %c) {"
+  // inc and dec in different blocks joined by a plain jump: a candidate, but the
+  // full checks keep both.
+  let plain = irct_lines("@start\n    call $pion_rc_inc(l %x)\n    jmp @next\n@next\n    call $pion_rc_dec(l %x)\n    ret %x")
+  assert_eq(irc_has_candidate_pair(plain), true)
+  assert_eq(irct_same(irc_cancel_same_block_rc(hdr, plain, 0), plain), true)
+  // Forward trap successor, either branch polarity: the window crosses and cancels.
+  let forward = irct_lines("@start\n    call $pion_rc_inc(l %x)\n    jnz %c, @ok, @oob\n@oob\n    call $pion_panic(l 0)\n    hlt\n@ok\n    call $pion_rc_dec(l %x)\n    ret %x")
+  assert_eq(irc_has_candidate_pair(forward), true)
+  assert_eq(irc_cancel_same_block_rc(hdr, forward, 0).length(), forward.length() - 2)
+  // The single-predecessor trap successor laid out BEFORE its branching block,
+  // either polarity: windows never propagate backward, so skipping the function
+  // because the dec comes first changes nothing.
+  let jumps = ["jnz %c, @oob, @ok", "jnz %c, @ok, @oob"]
+  let mut i = 0
+  while i < jumps.length() {
+    let dec_first = "@start\n    jmp @chk\n@ok\n    call $pion_rc_dec(l %x)\n    ret %x\n@chk\n    call $pion_rc_inc(l %x)\n    " + jumps[i] + "\n@oob\n    call $pion_panic(l 0)\n    hlt"
+    let back = irct_lines(dec_first)
+    assert_eq(irc_has_candidate_pair(back), false)
+    assert_eq(irct_same(irc_cancel_same_block_rc(hdr, back, 0), back), true)
+    // Force the full pass with an unrelated legal pair: still nothing crosses
+    // backward, only that pair disappears.
+    let forced = irct_lines(dec_first + "\n@un\n    call $pion_rc_inc(l %c)\n    call $pion_rc_dec(l %c)\n    ret 0")
+    assert_eq(irc_has_candidate_pair(forced), true)
+    let forced_want = irct_lines(dec_first + "\n@un\n    ret 0")
+    assert_eq(irct_same(irc_cancel_same_block_rc(hdr, forced, 0), forced_want), true)
+    i = i + 1
+  }
+}
+
+///|
+fn irct_ends(hdr : String, body : String) -> Array[Int] {
+  irc_unique_lhs_ends(irct_lines(body), hdr)
+}
+
+///|
+test "irc_unique_lhs_ends_accepts_canonical_names" {
+  let hdr = "function l $f(l %x, w %c) {"
+  // The end offset of every defined name, 0 elsewhere (labels, calls, `%` operands).
+  let ok = irct_ends(hdr, "@start\n%t0 =l copy 0\n%t10 =w ceqw %c, 0\ncall $g(l %t0)\n%t123456789 =l copy %t0\nret %t0\n\n")
+  let want = [0, 3, 4, 0, 11, 0, 0]
+  assert_eq(ok.length(), want.length())
+  let mut i = 0
+  while i < want.length() {
+    assert_eq(ok[i], want[i])
+    i = i + 1
+  }
+  // No definition at all: trivially unique. No line at all: fallback.
+  assert_eq(irct_ends(hdr, "@start\nret 0").length(), 2)
+  assert_eq(irct_ends(hdr, "").length(), 0)
+  // Shortest definition the census takes, and a `%t` in a header comment.
+  assert_eq(irct_ends(hdr, "%t1 =").length(), 1)
+  assert_eq(irct_ends(hdr + " # %t1", "%t1 =l copy 0").length(), 1)
+}
+
+///|
+test "irc_unique_lhs_ends_falls_back" {
+  let hdr = "function l $f(l %x, w %c) {"
+  // A parameter named like a definition, or merely starting with `%t`.
+  assert_eq(irct_ends("function l $f(l %t0) {", "%t0 =l copy 0\nret 0").length(), 0)
+  assert_eq(irct_ends("function l $f(l %tag) {", "%t0 =l copy 0\nret 0").length(), 0)
+  let bad = [
+    // Repeated names, next to each other or far apart.
+    "%t1 =l copy 0\n%t1 =l copy 1\nret 0",
+    "%t1 =l copy 0\n@a\n%t2 =l copy 0\n@b\n%t1 =l copy 1",
+    // Different names in one bucket: equal values, or equal modulo the line count.
+    "%t01 =l copy 0\n%t1 =l copy 1\nret 0",
+    "%t0 =l copy 0\n%t000000000 =l copy 1\nret 0",
+    "%t1 =l copy 0\n%t4 =l copy 1\nret 0",
+    // Ten digits.
+    "%t1234567890 =l copy 0",
+    "%t0000000001 =l copy 0",
+    // Names of another shape.
+    "%foo =l copy 0",
+    "%t =l copy 0",
+    "%tx1 =l copy 0",
+    "%t1x =l copy 0",
+    "%t1.2 =l copy 0",
+    "%u1 =l copy 0",
+    "%t1\u{4E2D} =l copy 0",
+    "%\u{4E2D}1 =l copy 0",
+    // Anything but exactly one blank before `=`.
+    "%t1=l copy 0",
+    "%t1  =l copy 0",
+    "%t1\t=l copy 0",
+    "%t1 \t=l copy 0",
+    "%t1 l copy 0",
+    "%t1 ",
+    "%t1",
+    "%t",
+    "%",
+    // One bad line spoils the function.
+    "%t1 =l copy 0\n%t2 =l copy 0\n%v =l copy 0",
+  ]
+  let mut i = 0
+  while i < bad.length() {
+    assert_eq(irct_ends(hdr, bad[i]).length(), 0)
+    i = i + 1
+  }
+}
+
+///|
+fn irc_may_define_safe(t : String) -> Bool {
+  irc_may_define_safe_at(t, irc_lhs_end(t))
+}
+
+///|
+fn irc_unique_lhs_seen(code : Array[String], hdr : String) -> Array[Int] {
+  irc_lhs_names(code, hdr).ids
+}
+
+///|
+test "irc_may_define_safe_opcodes" {
+  let yes = [
+    "%t1 =l alloc4 4",
+    "%t1 =l alloc8 8",
+    "%t1 =l alloc16 16",
+    "%t1 =l copy %x",
+    "%t1 =l add %x, 24",
+    "%foo =l add %x, 24",
+    "%t1 =l  \t copy %x",
+    "%\u{4E2D} =l copy %x",
+    // Conservative: a shared prefix or a non-ASCII opcode byte goes to the parser.
+    "%t1 =l alloc32 32",
+    "%t1 =l addx %x, 1",
+    "%t1 =l \u{4E2D}",
+    "%t1 =l a\u{4E2D}",
+    "%t1 =l c\u{4E2D}",
+  ]
+  let no = [
+    "%t1 =w copy %x",
+    "%t1 =w add %x, 1",
+    "%t1 =d copy %x",
+    "%t1 =l loadl %x",
+    "%t1 =l phi @a %x, @b %y",
+    "%t1 =l and %x, 7",
+    "%t1 =l sub %x, 24",
+    "%t1 =l extsw %x",
+    "%t1 =l cugel %x, %y",
+    "%t1 =l call $f(l %x)",
+    "%t1 =l a",
+    "%t1 =l c",
+    "%t1 =l ",
+    "%t1 =l",
+    "%t1=l copy %x",
+    "%t1\t=l copy %x",
+    "%t1  =l copy %x",
+    "%t1",
+    "%",
+  ]
+  let mut i = 0
+  while i < yes.length() {
+    assert_eq(irc_may_define_safe(yes[i]), true)
+    i = i + 1
+  }
+  i = 0
+  while i < no.length() {
+    assert_eq(irc_may_define_safe(no[i]), false)
+    i = i + 1
+  }
+  // The tables the prefilter guards are complete.
+  let lines = irct_lines(
+    "@start\n    call $pion_rc_inc(l %x)\n    %a4 =l alloc4 4\n    %a8 =l alloc8 8\n    %a16 =l alloc16 16 # c\n    %c =l copy %x\n    %d =l add %c, 24\n    %e =l  add %x, 16\n    %o =l add %x, 8\n    %w =w copy %x\n    %s =l sub %x, 24\n    %l =l loadl %d\n    ret 0",
+  )
+  let info = irc_collect_safe_load_info("function l $f(l %x) {", lines)
+  let safe = ["%x", "%a4", "%a8", "%a16", "%c", "%d", "%e", "%o"]
+  i = 0
+  while i < safe.length() {
+    assert_eq(info.safe_addrs.contains(safe[i]), true)
+    i = i + 1
+  }
+  assert_eq(info.safe_addrs.length(), safe.length())
+  assert_eq(info.valid_rc_objs.length(), 2)
+}
+
+///|
+test "irc_line_has_phi_prefilter" {
+  let yes = [
+    "    %t1 =l phi @a %x, @b 0",
+    "%t1 =w phi @a 1, @b 0 # phi",
+    "\t%phi =d  phi @a d_0, @b d_1",
+    "%t1 =:pt phi @a %x, @b %y",
+    "%t1=l phi@a %x",
+  ]
+  let no = [
+    "    %phi =l copy %x",
+    "    %t1 =l copy %phi",
+    "    %t1 =l call $phi(l %x)",
+    "    %t1 =l phix %x",
+    "    %t1 =l copy %x # %t2 =l phi @a 0",
+    "    # %t1 =l phi @a %x, @b 0",
+    "    call $\"x =l phi @a\"(l %x)",
+    "    data $\"=l phi\" = { b \"=l phi @a 0\" }",
+    "    %t1 =l add %x, 1",
+    "    jmp @phi",
+    "ph",
+    "",
+  ]
+  let mut i = 0
+  while i < yes.length() {
+    assert_eq(irc_line_has_phi(yes[i]), true)
+    i = i + 1
+  }
+  i = 0
+  while i < no.length() {
+    assert_eq(irc_line_has_phi(no[i]), false)
+    i = i + 1
+  }
+}
+
+///|
+fn irct_code(body : String) -> Array[String] {
+  let out : Array[String] = []
+  let raw = irct_lines(body)
+  let mut i = 0
+  while i < raw.length() {
+    out.push(irc_strip_comment(raw[i]))
+    i = i + 1
+  }
+  out
+}
+
+///|
+test "irc_census_and_map_paths_agree" {
+  let body =
+    #|@start
+    #|    %t1 =l alloc8 8
+    #|    storel 0, %t1
+    #|    %t2 =l alloc8 8
+    #|    storel 0, %t2
+    #|    %t3 =l alloc8 8
+    #|    storel 0, %t3
+    #|    call $use(l %t3)
+    #|    %t4 =l add $pion_str_0_hdr, 24
+    #|    %t5 =l copy %t4
+    #|    call $pion_rc_inc(l %t5)
+    #|    call $pion_rc_inc(l %x)
+    #|    %t6 =l add %x, 24
+    #|    %t7 =l loadl %t6
+    #|    call $pion_rc_dec(l %x)
+    #|    jnz %c, @a, @b
+    #|@a
+    #|    storel %t4, %t1
+    #|    storel %x, %t2
+    #|    %t8 =l loadl %t2
+    #|    call $pion_rc_dec(l %t8)
+    #|    storel 0, %t2
+    #|    %t9 =l  loadl %t2 # two blanks
+    #|    call $pion_rc_dec(l %t9)
+    #|    jmp @b
+    #|@b
+    #|    %t10 =l phi @start 0, @a %t4
+    #|    %t11 =l phi @start 0, @a %x
+    #|    call $pion_rc_dec(l %t10)
+    #|    call $pion_rc_dec(l %t11)
+    #|    %t12 =l loadl %t1
+    #|    call $pion_rc_dec(l %t12)
+    #|    %t13 =l loadl %t2
+    #|    call $pion_rc_dec(l %t13)
+    #|    %t14 =l loadl %t3
+    #|    call $pion_rc_dec(l %t14)
+    #|    %t15 =w loadw %t1
+    #|    ret 0
+  let hdr = "export function l $f(l %x, w %c) {"
+  let code = irct_code(body)
+  let mut i = 0
+  assert_eq(irc_unique_lhs_ends(code, hdr).length(), code.length())
+  let ssa = hdr + "\n" + body + "\n}\n"
+  // Renaming all temporaries, or a parameter, moves the function to the Map path.
+  let prefixes = ["%foo", "%v.", "%t0123456789"]
+  let masks = [0, 4, 8, 12]
+  let mut k = 0
+  while k < masks.length() {
+    let fast_c = cleanup_native_rc_ssa_opts(ssa, masks[k])
+    let fast_i = inline_native_rc_ssa_opts(ssa, masks[k])
+    let mut p = 0
+    while p < prefixes.length() {
+      let renamed = ssa.replace("%t", prefixes[p])
+      assert_eq(irc_unique_lhs_ends(irct_code(body.replace("%t", prefixes[p])), hdr).length(), 0)
+      assert_eq(cleanup_native_rc_ssa_opts(renamed, masks[k]), fast_c.replace("%t", prefixes[p]))
+      assert_eq(inline_native_rc_ssa_opts(renamed, masks[k]), fast_i.replace("%t", prefixes[p]))
+      p = p + 1
+    }
+    let par = ssa.replace("%x", "%tx")
+    assert_eq(irc_unique_lhs_ends(code, "export function l $f(l %tx, w %c) {").length(), 0)
+    assert_eq(cleanup_native_rc_ssa_opts(par, masks[k]), fast_c.replace("%x", "%tx"))
+    assert_eq(inline_native_rc_ssa_opts(par, masks[k]), fast_i.replace("%x", "%tx"))
+    k = k + 1
+  }
+  // The proven calls are gone, the unproven ones stay.
+  let out = cleanup_native_rc_ssa(ssa)
+  let gone = ["(l %t5)", "(l %t9)", "(l %t10)"]
+  let kept = ["rc_dec(l %t8)", "rc_dec(l %t11)", "rc_dec(l %t12)", "rc_dec(l %t13)", "rc_dec(l %t14)"]
+  i = 0
+  while i < gone.length() {
+    assert_eq(out.contains(gone[i]), false)
+    i = i + 1
+  }
+  i = 0
+  while i < kept.length() {
+    assert_eq(out.contains(kept[i]), true)
+    i = i + 1
+  }
+  // Without the narrow read `%t1` is private and its cross-block load is proven.
+  let private_ssa = ssa.replace("    %t15 =w loadw %t1\n", "")
+  assert_eq(cleanup_native_rc_ssa(private_ssa).contains("(l %t12)"), false)
+}
+
+///|
+test "irc_census_fallback_keeps_multi_defs_unproven" {
+  // The same shapes on canonical `%tN` names: a second definition or a shadowed
+  // parameter proves nothing, with or without a colliding spelling next to it.
+  let lines = [
+    "export function l $f(l %x) {\n@start\n    %t1 =l copy 0\n    %t1 =l copy %x\n    call $pion_rc_dec(l %t1)\n    ret 0\n}\n",
+    "export function l $f(l %t1) {\n@start\n    %t1 =l copy 0\n    call $pion_rc_dec(l %t1)\n    ret 0\n}\n",
+    "export function l $f(l %x) {\n@start\n    %t01 =l copy 0\n    %t1 =l copy 0\n    %t1 =l copy %x\n    call $pion_rc_dec(l %t1)\n    ret 0\n}\n",
+    "export function l $f(l %x) {\n@start\n    %t1 =l alloc8 8\n    %t1 =l alloc8 8\n    storel 0, %t1\n    %t2 =l loadl %t1\n    call $pion_rc_dec(l %t2)\n    ret 0\n}\n",
+  ]
+  let mut i = 0
+  while i < lines.length() {
+    assert_eq(cleanup_native_rc_ssa(lines[i]), lines[i])
+    i = i + 1
+  }
+  // A collision of distinct names falls back without losing the proof.
+  let coll = "export function l $f(l %x) {\n@start\n    %t01 =l copy 0\n    %t1 =l copy %t01\n    call $pion_rc_dec(l %t1)\n    ret 0\n}\n"
+  assert_eq(cleanup_native_rc_ssa(coll).contains("rc_dec"), false)
+}
+
+///|
+test "irc_trim_slice_cases" {
+  // Empty and reversed ranges.
+  assert_eq(irc_trim_slice("", 0, 0), "")
+  assert_eq(irc_trim_slice("abc", 0, 0), "")
+  assert_eq(irc_trim_slice("abc", 3, 3), "")
+  assert_eq(irc_trim_slice("abc", 2, 1), "")
+  assert_eq(irc_trim_slice("abc", 20, 2), "")
+  // Blank ranges: only space, tab and CR are trimmed.
+  assert_eq(irc_trim_slice(" \t\r ", 0, 4), "")
+  assert_eq(irc_trim_slice("a \t\r b", 1, 5), "")
+  assert_eq(irc_trim_slice(" \n ", 0, 3), "\n")
+  // The whole string, kept or trimmed.
+  assert_eq(irc_trim_slice("%t1", 0, 3), "%t1")
+  assert_eq(irc_trim_slice("a b", 0, 3), "a b")
+  assert_eq(irc_trim_slice("  %t1\t\r", 0, 7), "%t1")
+  // ASCII operands inside a line; DEL is the last ASCII byte.
+  let line = "    %t1 =l add  %x , 24 # tail"
+  assert_eq(irc_trim_slice(line, 14, 19), "%x")
+  assert_eq(irc_trim_slice(line, 20, 24), "24")
+  assert_eq(irc_trim_slice(line, 16, 18), "%x")
+  assert_eq(irc_trim_slice("ab\u{4E2D}cd", 0, 2), "ab")
+  assert_eq(irc_trim_slice(" \u{7F} ", 0, 3), "\u{7F}")
+  // Multi-byte scalars take the decoding path.
+  let wide = " \t%\u{4E2D}\u{E9}\u{1F600} \r"
+  assert_eq(irc_trim_slice(wide, 0, wide.length()), "%\u{4E2D}\u{E9}\u{1F600}")
+  assert_eq(irc_trim_slice("\u{80}", 0, "\u{80}".length()), "\u{80}")
+  // Unicode spaces are not blanks here.
+  let nbsp = " \u{A0} \u{3000} "
+  assert_eq(irc_trim_slice(nbsp, 0, nbsp.length()), "\u{A0} \u{3000}")
+}
+
+///|
+test "irc_trim_slice_matches_slice_then_trim" {
+  let srcs = [
+    "",
+    "   ",
+    " \t\r",
+    "%t1",
+    "  a\tb \r",
+    "x , y,\t24 ",
+    " \u{4E2D} ",
+    "a\u{E9} b\u{4E2D}\t",
+    "\u{1F600} x \u{80}\r",
+    "\tq\n\u{A0} ",
+  ]
+  let mut k = 0
+  while k < srcs.length() {
+    let s = srcs[k]
+    let n = s.length()
+    let mut lo = 0
+    while lo <= n {
+      let mut hi = 0
+      while hi <= n {
+        assert_eq(irc_trim_slice(s, lo, hi), irc_trim(irc_slice(s, lo, hi)))
+        hi = hi + 1
+      }
+      lo = lo + 1
+    }
+    k = k + 1
+  }
+}
+
+///|
+fn irct_join(lines : Array[String]) -> String {
+  let sb = StringBuilder()
+  let mut i = 0
+  while i < lines.length() {
+    sb.write_string("[")
+    sb.write_string(lines[i])
+    sb.write_string("]")
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+///|
+fn irct_split(s : String) -> String {
+  irct_join(irc_split_lines_range(s, 0, s.length()))
+}
+
+///|
+test "irc_split_lines_range_cases" {
+  // ASCII lines; a final newline does not add an empty line.
+  assert_eq(irct_split(""), "")
+  assert_eq(irct_split("\n"), "[]")
+  assert_eq(irct_split("a"), "[a]")
+  assert_eq(irct_split("a\n"), "[a]")
+  assert_eq(irct_split("@start\n    ret 0"), "[@start][    ret 0]")
+  assert_eq(irct_split("@start\n    ret 0\n"), "[@start][    ret 0]")
+  assert_eq(irct_split("a\n\n\r\nb\n\n"), "[a][][\r][b][]")
+  // Lines with multi-byte scalars.
+  assert_eq(irct_split("\u{4E2D}"), "[\u{4E2D}]")
+  assert_eq(irct_split("\u{4E2D}\u{E9}\n\u{1F600}\n"), "[\u{4E2D}\u{E9}][\u{1F600}]")
+  // The flag restarts on every line.
+  assert_eq(
+    irct_split("ascii\nx\u{4E2D}y\nascii2\n\n\u{E9}\ntail"),
+    "[ascii][x\u{4E2D}y][ascii2][][\u{E9}][tail]",
+  )
+  assert_eq(irct_split("\u{E9}\na\n\u{4E2D}"), "[\u{E9}][a][\u{4E2D}]")
+}
+
+///|
+test "irc_split_lines_range_subranges" {
+  let s = "ab\n\u{4E2D}c\n\nd\u{E9}\u{1F600}\nef\n"
+  let n = s.length()
+  let mut lo = 0
+  while lo <= n {
+    let mut hi = lo
+    while hi <= n {
+      let want : Array[String] = []
+      let mut cur = lo
+      let mut i = lo
+      while i < hi {
+        if str_code_at(s, i) == 10 {
+          want.push(irc_slice(s, cur, i))
+          cur = i + 1
+        }
+        i = i + 1
+      }
+      if cur < hi {
+        want.push(irc_slice(s, cur, hi))
+      }
+      let got = irc_split_lines_range(s, lo, hi)
+      assert_eq(got.length(), want.length())
+      assert_eq(irct_join(got), irct_join(want))
+      hi = hi + 1
+    }
+    lo = lo + 1
+  }
+}
+
+///|
+fn irct_ascii(s : String) -> Bool {
+  let mut i = 0
+  while i < s.length() {
+    if s.code_unit_at(i) >= 128 {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+///|
+test "z1_irc_body_lines_matches_split_lines_range" {
+  // Batch `split("\n")` must give the exact lines of `irc_split_lines_range`
+  // for both ASCII and multi-byte UTF-8 bodies.
+  let cases : Array[String] = [
+    "", "\n", "\n\n", "a", "a\n", "a\n\n\r\nb\n\n", "@start\n    ret 0",
+    "@start\n    ret 0\n", "    call $f()\n@b\n", "x\u{4E2D}y\nascii\n",
+    "\u{E9}\n\n", "a\n\u{1F600}",
+  ]
+  let mut k = 0
+  while k < cases.length() {
+    let s = cases[k]
+    let got = irc_body_lines(s)
+    assert_eq(irct_join(got), irct_split(s))
+    assert_eq(got.length(), irc_split_lines_range(s, 0, s.length()).length())
+    k = k + 1
+  }
+}
+
+///|
+test "z1_irc_body_has_call_cases" {
+  assert_eq(irc_body_has_call(""), false)
+  assert_eq(irc_body_has_call("    call $f()\n"), true)
+  assert_eq(irc_body_has_call("call\n"), true)
+  // A bare `call` at the very end of the body has no separator: not a call
+  // (as in the old scanner, which needed one more byte).
+  assert_eq(irc_body_has_call("    %x =l copy 0\ncall"), false)
+  // Identifier suffixes (letters, digits, `_`, `.`, `$`) are not calls.
+  assert_eq(irc_body_has_call("    %callfoo =l copy 1\n    %call_ =l copy 2\n"), false)
+  assert_eq(irc_body_has_call("    %call9 =l copy %call.x\n    %call$ =l copy 0\n"), false)
+  // The first `call` literal is an identifier, a later one is a real call.
+  assert_eq(irc_body_has_call("    %callx =l copy 1\n    call $g(l %callx)\n"), true)
+  // Only the suffix is checked (as in the old scanner): `%xcall ` matches.
+  assert_eq(irc_body_has_call("    %xcall =l copy 1\n"), true)
+  assert_eq(irc_body_has_call("    %v =l copy \"\u{4E2D}\"\n    call $h()\n"), true)
+}
+
+///|
+fn irct_swap(s : String, from : String, to : String) -> String {
+  let sb = StringBuilder()
+  let mut i = 0
+  while i < s.length() {
+    if i + from.length() <= s.length() &&
+      slice_str(s, i, i + from.length()) == from {
+      sb.write_string(to)
+      i = i + from.length()
+    } else {
+      sb.write_string(slice_str(s, i, i + 1))
+      i = i + 1
+    }
+  }
+  sb.to_string()
+}
+
+///|
+test "z1_irc_non_ascii_body_matches_ascii_body" {
+  // A function body with a non-ASCII byte takes the `irc_split_lines_range`
+  // fallback; apart from that byte sequence it must be processed exactly like
+  // the same body with an ASCII placeholder, in dev cleanup and release inlining.
+  let ssa =
+    #|export function l $f(l %x, w %c) {
+    #|@start
+    #|    # MARK
+    #|    %z =l copy 0
+    #|    call $pion_rc_dec(l 0)
+    #|    %s =l call $pion_str_concat(l %x, l %x)
+    #|    jnz %c, @a, @b
+    #|@a
+    #|    call $pion_rc_inc(l %s)
+    #|    call $pion_rc_dec(l %s)
+    #|    jmp @b
+    #|@b
+    #|    ret %s
+    #|}
+    #|function w $g(w %a) {
+    #|@start
+    #|    # MARK
+    #|    %r =w call $h(w %a)
+    #|    ret %r
+    #|}
+  let ascii = irct_swap(ssa, "MARK", "zz")
+  let wide = irct_swap(ssa, "MARK", "\u{4E2D}\u{E9}")
+  assert_eq(irct_ascii(ascii), true)
+  assert_eq(irct_ascii(wide), false)
+  assert_eq(irct_swap(cleanup_native_rc_ssa(wide), "\u{4E2D}\u{E9}", "zz"), cleanup_native_rc_ssa(ascii))
+  assert_eq(irct_swap(inline_native_rc_ssa(wide), "\u{4E2D}\u{E9}", "zz"), inline_native_rc_ssa(ascii))
+  assert_eq(cleanup_native_rc_ssa(ascii).contains("rc_dec(l 0)"), false)
+}
+
+///|
+test "w1a_cleanup_rc_eliminates_static_closure_env" {
+  let ssa =
+    #|data $__pion_clo_env_0_hdr = align 8 { w 0, w 0, w 1, h 6, h 3, l 0, l $pion_clo_0 }
+    #|export function l $f(w %c) {
+    #|@start
+    #|    %env =l add $__pion_clo_env_0_hdr, 24
+    #|    %cp =l copy %env
+    #|    call $pion_rc_inc(l %env)
+    #|    call $pion_rc_dec(l %cp)
+    #|    ret %cp
+    #|}
+  let cleaned = cleanup_native_rc_ssa(ssa)
+  assert_eq(cleaned.contains("pion_rc_inc"), false)
+  assert_eq(cleaned.contains("pion_rc_dec"), false)
+}
+
+///|
+test "p137_xblock_pure_read_rc_cancellation" {
+  // 1. Positive: diamond pure-read CFG with single-store private alloc8 8 slot
+  //    spill/reload cancels inc + dec cleanly.
+  let ssa_diamond =
+    #|export function w $f_diam(l %x, w %c) {
+    #|@start
+    #|    %slot =l alloc8 8
+    #|    %res =l alloc8 8
+    #|    call $pion_rc_inc(l %x)
+    #|    storel %x, %slot
+    #|    jnz %c, @then, @else
+    #|@then
+    #|    %fp =l add %x, 8
+    #|    %v =w loadw %fp
+    #|    storel 1, %res
+    #|    jmp @join
+    #|@else
+    #|    storel 0, %res
+    #|    jmp @join
+    #|@join
+    #|    %r =l loadl %slot
+    #|    call $pion_rc_dec(l %r)
+    #|    %out =l loadl %res
+    #|    %ow =w copy %out
+    #|    ret %ow
+    #|}
+    #|
+  let out_diam = cleanup_native_rc_ssa(ssa_diamond)
+  assert_eq(out_diam.contains("pion_rc_inc"), false)
+  assert_eq(out_diam.contains("pion_rc_dec"), false)
+  // Bit 128 disables cross-block pure-read cancellation.
+  let out_diam_off = cleanup_native_rc_ssa_opts(ssa_diamond, 128)
+  assert_eq(out_diam_off.contains("pion_rc_inc"), true)
+  assert_eq(out_diam_off.contains("pion_rc_dec"), true)
+
+  // 2. Negative: external predecessor jumping into @join must NOT cancel.
+  let ssa_ext_pred =
+    #|export function w $f_ext(l %x, w %c) {
+    #|@start
+    #|    jnz %c, @do_inc, @join
+    #|@do_inc
+    #|    call $pion_rc_inc(l %x)
+    #|    jmp @join
+    #|@join
+    #|    call $pion_rc_dec(l %x)
+    #|    ret 0
+    #|}
+    #|
+  let out_ext = cleanup_native_rc_ssa(ssa_ext_pred)
+  assert_eq(out_ext.contains("pion_rc_inc"), true)
+  assert_eq(out_ext.contains("pion_rc_dec"), true)
+
+  // 3. Negative: back-edge loop before dec must NOT cancel.
+  let ssa_loop =
+    #|export function w $f_loop(l %x, w %c) {
+    #|@start
+    #|    call $pion_rc_inc(l %x)
+    #|    jmp @hdr
+    #|@hdr
+    #|    jnz %c, @hdr, @done
+    #|@done
+    #|    call $pion_rc_dec(l %x)
+    #|    ret 0
+    #|}
+    #|
+  let out_loop = cleanup_native_rc_ssa(ssa_loop)
+  assert_eq(out_loop.contains("pion_rc_inc"), true)
+  assert_eq(out_loop.contains("pion_rc_dec"), true)
+
+  // 4. Negative: private slot written twice must NOT be treated as %x alias.
+  let ssa_two_stores =
+    #|export function w $f_two(l %x, l %y, w %c) {
+    #|@start
+    #|    %slot =l alloc8 8
+    #|    call $pion_rc_inc(l %x)
+    #|    storel %x, %slot
+    #|    jnz %c, @ov, @join
+    #|@ov
+    #|    storel %y, %slot
+    #|    jmp @join
+    #|@join
+    #|    %r =l loadl %slot
+    #|    call $pion_rc_dec(l %r)
+    #|    ret 0
+    #|}
+    #|
+  let out_two = cleanup_native_rc_ssa(ssa_two_stores)
+  assert_eq(out_two.contains("pion_rc_inc"), true)
+  assert_eq(out_two.contains("pion_rc_dec"), true)
+
+  // 5. Negative: side-effecting call between inc and dec must NOT cancel.
+  let ssa_call =
+    #|export function w $f_call(l %x, w %c) {
+    #|@start
+    #|    call $pion_rc_inc(l %x)
+    #|    jnz %c, @then, @else
+    #|@then
+    #|    call $external_mut(l %x)
+    #|    call $pion_rc_dec(l %x)
+    #|    ret 1
+    #|@else
+    #|    call $pion_rc_dec(l %x)
+    #|    ret 0
+    #|}
+    #|
+  let out_call = cleanup_native_rc_ssa(ssa_call)
+  assert_eq(out_call.contains("pion_rc_inc"), true)
+  assert_eq(out_call.contains("pion_rc_dec"), true)
+}
+
+///|
+test "irc_is_load_tmp_line_and_immortal_seed_fast_path" {
+  // All 10 QBE load opcodes with a valid %tmp address match; non-loads and
+  // non-tmp addresses must not match.
+  assert_eq(irc_is_load_tmp_line("%t1 =l loadl %s0"), true)
+  assert_eq(irc_is_load_tmp_line("%t1 =w loadw %s0"), true)
+  assert_eq(irc_is_load_tmp_line("%t1 =w loadsw %s0"), true)
+  assert_eq(irc_is_load_tmp_line("%t1 =w loaduw %s0"), true)
+  assert_eq(irc_is_load_tmp_line("%t1 =w loadsh %s0"), true)
+  assert_eq(irc_is_load_tmp_line("%t1 =w loaduh %s0"), true)
+  assert_eq(irc_is_load_tmp_line("%t1 =w loadsb %s0"), true)
+  assert_eq(irc_is_load_tmp_line("%t1 =w loadub %s0"), true)
+  assert_eq(irc_is_load_tmp_line("%t1 =s loads %s0"), true)
+  assert_eq(irc_is_load_tmp_line("%t1 =d loadd %s0"), true)
+  assert_eq(irc_is_load_tmp_line("%t1 =l loadl $glob"), false)
+  assert_eq(irc_is_load_tmp_line("%t1 =l loadl %s0, extra"), false)
+  assert_eq(irc_is_load_tmp_line("%t1 =l add %s0, 8"), false)
+  assert_eq(irc_is_load_tmp_line("%t1 =l loadx %s0"), false)
+  assert_eq(irc_is_load_tmp_line("storel %x, %s0"), false)
+
+  // Early-exit `has_seed` in `irc_collect_immortal_regs` must recognize each
+  // seed class in isolation: `storel 0, %slot`, `phi @a 0, @b 0`, and `add $..._hdr, 24`.
+  let ssa_store0 =
+    #|export function w $f_store0() {
+    #|@start
+    #|    %slot =l alloc8 8
+    #|    storel 0, %slot
+    #|    %v =l loadl %slot
+    #|    call $pion_rc_dec(l %v)
+    #|    ret 0
+    #|}
+    #|
+  let out_store0 = cleanup_native_rc_ssa(ssa_store0)
+  assert_eq(out_store0.contains("pion_rc_dec"), false)
+
+  let ssa_phi0 =
+    #|export function w $f_phi0(w %c) {
+    #|@start
+    #|    jnz %c, @a, @b
+    #|@a
+    #|    jmp @m
+    #|@b
+    #|    jmp @m
+    #|@m
+    #|    %p =l phi @a 0, @b 0
+    #|    call $pion_rc_dec(l %p)
+    #|    ret 1
+    #|}
+    #|
+  let out_phi0 = cleanup_native_rc_ssa(ssa_phi0)
+  assert_eq(out_phi0.contains("pion_rc_dec"), false)
+
+  let ssa_hdr =
+    #|export function w $f_hdr() {
+    #|@start
+    #|    %h =l add $pion_none_hdr, 24
+    #|    call $pion_rc_dec(l %h)
+    #|    ret 1
+    #|}
+    #|
+  let out_hdr = cleanup_native_rc_ssa(ssa_hdr)
+  assert_eq(out_hdr.contains("pion_rc_dec"), false)
+
+  // Tightened `irc_has_immortal_seed`: accepts all true seeds and rejects common
+  // non-seed instructions ending in `0` or using `storew`/`phi` without `0`.
+  assert_eq(irc_has_immortal_seed(["%a =l copy 0"]), true)
+  assert_eq(irc_has_immortal_seed(["%a =l copy  0"]), true)
+  assert_eq(irc_has_immortal_seed(["%p =l phi @a 0, @b 0"]), true)
+  assert_eq(irc_has_immortal_seed(["%h =l add $pion_str_1_hdr, 24"]), true)
+  assert_eq(irc_has_immortal_seed(["storel 0, %s0"]), true)
+  assert_eq(irc_has_immortal_seed(["storel  0 , %s0"]), true)
+  assert_eq(irc_has_immortal_seed(["%a =l alloc8 80", "%b =l add %p, 40", "%c =w cnel %x, 0", "%d =w copy 0", "storew 0, %s0", "%e =l phi @a %x, @b %y"]), false)
+
+  // `irc_is_fn_hdr_range` O(1) first-byte prefilter.
+  assert_eq(irc_is_fn_hdr_range("data $s = { b \"a\" }", 0, 19), false)
+  assert_eq(irc_is_fn_hdr_range("type :t = { l }", 0, 15), false)
+  assert_eq(irc_is_fn_hdr_range("  # function w $f() {", 0, 21), false)
+  assert_eq(irc_is_fn_hdr_range("  export function w $f() { # ok", 0, 31), true)
+  assert_eq(irc_is_fn_hdr_range("function $g() {", 0, 15), true)
+
+  // Commented `call $pion_rc_dec(l 0) # c` is preserved while uncommented is
+  // deleted (with and without `#` inside string literals in the same body).
+  let ssa_cmt_zero =
+    #|export function w $f_cmt() {
+    #|@start
+    #|    call $pion_rc_dec(l 0) # keep
+    #|    call $pion_rc_dec(l 0)
+    #|    ret 0
+    #|}
+    #|
+  let out_cmt_zero = cleanup_native_rc_ssa(ssa_cmt_zero)
+  assert_eq(out_cmt_zero.contains("call $pion_rc_dec(l 0) # keep"), true)
+  assert_eq(out_cmt_zero.contains("    call $pion_rc_dec(l 0)\n"), false)
+
+  let ssa_hash_str =
+    #|export function w $f_hash_str() {
+    #|@start
+    #|    %s =l copy $"a#b"
+    #|    call $pion_rc_dec(l 0)
+    #|    ret 0
+    #|}
+    #|
+  let out_hash_str = cleanup_native_rc_ssa(ssa_hash_str)
+  assert_eq(out_hash_str.contains("pion_rc_dec"), false)
+}
+
+///|
+test "irc_unique_lhs_seen_and_safe_def_is_unique_parity" {
+  // 1. Canonical `%t<id>` parser: accepts `%t0` and up to 9 digits without leading zeros.
+  assert_eq(irc_parse_t_id("%t0"), 0)
+  assert_eq(irc_parse_t_id("%t42"), 42)
+  assert_eq(irc_parse_t_id("%t999999999"), 999999999)
+  assert_eq(irc_parse_t_id("%t01"), -1)
+  assert_eq(irc_parse_t_id("%t"), -1)
+  assert_eq(irc_parse_t_id("%t1000000000"), -1)
+  assert_eq(irc_parse_t_id("%x1"), -1)
+  assert_eq(irc_parse_t_id("%t1a"), -1)
+
+  // 2. Fast-path census succeeds for canonical unique `%tN` bodies and reports
+  //    exact membership for defined temporaries, undefined temporaries, and params.
+  let hdr = "export function w $f(l %p0, l %p1) {"
+  let code_fast = [
+    "@start",
+    "%t0 =l alloc8 8",
+    "%t1 =l copy %p0",
+    "call $pion_rc_inc(l %t1)",
+    "%t2 =l add %t1, 16",
+    "ret 0",
+  ]
+  let seen_fast = irc_unique_lhs_seen(code_fast, hdr)
+  assert_eq(seen_fast.length(), code_fast.length())
+  let info_fast = irc_collect_safe_load_info_code(hdr, code_fast)
+  assert_eq(info_fast.names.ids.length(), code_fast.length())
+  let classified = irc_classify_lhs(code_fast, info_fast.names)
+  assert_eq(classified.buckets[0], -1)
+  assert_eq(classified.buckets[1], 0)
+  assert_eq(classified.buckets[4], 2)
+  assert_eq(classified.ops[1], 5)
+  assert_eq(classified.ops[2], 2)
+  assert_eq(classified.ops[4], 0)
+  assert_eq(irc_safe_def_is_unique(info_fast, "%t0"), true)
+  assert_eq(irc_safe_def_is_unique(info_fast, "%t1"), true)
+  assert_eq(irc_safe_def_is_unique(info_fast, "%t2"), true)
+  assert_eq(irc_safe_def_is_unique(info_fast, "%t3"), false)
+  assert_eq(irc_safe_def_is_unique(info_fast, "%t6"), false)
+  assert_eq(irc_safe_def_is_unique(info_fast, "%p0"), true)
+  assert_eq(irc_safe_def_is_unique(info_fast, "%p1"), true)
+  assert_eq(irc_safe_def_is_unique(info_fast, "%p2"), false)
+  assert_eq(info_fast.safe_addrs.contains("%t0"), true)
+  assert_eq(info_fast.safe_addrs.contains("%t1"), true)
+  assert_eq(info_fast.safe_addrs.contains("%t2"), true)
+  assert_eq(info_fast.valid_rc_objs.contains("%t1"), true)
+
+  // 3. Fallback triggers on leading zero (`%t01`), duplicate def, bucket collision,
+  //    non-`%t` temporary, and `%t` parameter — preserving exact semantics.
+  assert_eq(irc_unique_lhs_seen(["@s", "%t01 =l alloc8 8"], hdr).length(), 0)
+  assert_eq(irc_unique_lhs_seen(["@s", "%t1 =l alloc8 8", "%t1 =l copy %p0"], hdr).length(), 0)
+  assert_eq(irc_unique_lhs_seen(["@s", "%t1 =l alloc8 8", "%t4 =l copy %p0"], hdr).length(), 0)
+  assert_eq(irc_unique_lhs_seen(["@s", "%x =l alloc8 8"], hdr).length(), 0)
+  assert_eq(irc_unique_lhs_seen(code_fast, "export function w $f(l %t9) {").length(), 0)
+
+  // 4. Duplicate definition fallback properly marks `%t1` non-unique and keeps `%t0` unique.
+  let code_dup = [
+    "@start",
+    "%t0 =l alloc8 8",
+    "%t1 =l copy %p0",
+    "%t1 =l copy %p1",
+    "call $pion_rc_inc(l %t1)",
+    "ret 0",
+  ]
+  let info_dup = irc_collect_safe_load_info_code(hdr, code_dup)
+  assert_eq(info_dup.names.ids.length(), 0)
+  assert_eq(irc_safe_def_is_unique(info_dup, "%t0"), true)
+  assert_eq(irc_safe_def_is_unique(info_dup, "%t1"), false)
+  assert_eq(irc_safe_def_is_unique(info_dup, "%p0"), true)
+  assert_eq(info_dup.safe_addrs.contains("%t0"), true)
+  assert_eq(info_dup.valid_rc_objs.contains("%t1"), false)
+}
+
+///|
+test "irc_bloom_and_zero_alloc_helpers_parity" {
+  // 1. `irc_is_static_immortal_hdr_slice` matches `irc_is_static_immortal_hdr` across all forms.
+  let hdr_cases = [
+    "$pion_none_hdr",
+    "$pion_str_42_hdr",
+    "$pion_enum_Foo_hdr",
+    "$__pion_clo_env_fn_bar_hdr",
+    "$pion_str_42",
+    "$other_hdr",
+    "%t0",
+    "short",
+    "",
+  ]
+  for c in hdr_cases {
+    let wrapped = "  " + c + "  "
+    assert_eq(
+      irc_is_static_immortal_hdr_slice(wrapped, 2, 2 + c.length()),
+      irc_is_static_immortal_hdr(c),
+    )
+  }
+
+  // 2. `irc_store_comma_if_valid` matches `irc_parse_storel` and `irc_parse_store_private`.
+  let store_cases = [
+    "storel %t1, %t0",
+    "storew %t1, %t0",
+    "storeb 0, %t2",
+    "storel 0, $global",
+    "storel , %t0",
+    "storel %t1",
+    "loadl %t0",
+  ]
+  for line in store_cases {
+    let c_l = irc_store_comma_if_valid(line, false)
+    let p_l = match irc_parse_storel(line) {
+      Some(_) => true
+      None => false
+    }
+    assert_eq(c_l >= 0, p_l)
+    let c_p = irc_store_comma_if_valid(line, true)
+    let p_p = match irc_parse_store_private(line) {
+      Some(_) => true
+      None => false
+    }
+    assert_eq(c_p >= 0, p_p)
+  }
+
+  // 3. `IrcSlotBloom` has zero false negatives in both scalar (<= 24) and 4096-bit (> 24) modes.
+  let small_slots : Map[String, Bool] = Map::new()
+  let mut si = 0
+  while si < 16 {
+    small_slots.set("%t" + si.to_string(), true)
+    si = si + 1
+  }
+  let bf_small = irc_bloom_build(small_slots)
+  assert_eq(bf_small.big.length(), 0)
+  for k in small_slots.keys() {
+    assert_eq(irc_bloom_may_contain(bf_small, k, 0, k.length()), true)
+  }
+  let big_slots : Map[String, Bool] = Map::new()
+  let mut bi = 0
+  while bi < 120 {
+    big_slots.set("%t" + bi.to_string(), true)
+    bi = bi + 1
+  }
+  let bf_big = irc_bloom_build(big_slots)
+  assert_eq(bf_big.big.length(), 64)
+  for k in big_slots.keys() {
+    assert_eq(irc_bloom_may_contain(bf_big, k, 0, k.length()), true)
+  }
+
+  // 4. `irc_small_set_has` / `irc_small_set_add` preserve membership without duplicates.
+  let extra : Array[String] = []
+  let mut s0 = ""
+  s0 = irc_small_set_add(s0, extra, "%t1")
+  assert_eq(s0, "%t1")
+  assert_eq(extra.length(), 0)
+  s0 = irc_small_set_add(s0, extra, "%t1")
+  assert_eq(extra.length(), 0)
+  s0 = irc_small_set_add(s0, extra, "%t2")
+  s0 = irc_small_set_add(s0, extra, "%t2")
+  assert_eq(extra.length(), 1)
+  assert_eq(irc_small_set_has(s0, extra, "%t1"), true)
+  assert_eq(irc_small_set_has(s0, extra, "%t2"), true)
+  assert_eq(irc_small_set_has(s0, extra, "%t3"), false)
+}
+
+///|
+test "irc_w5_span_stream_at_label_and_inner_csr_parity" {
+  // 1. `irc_line_has_at_label` matches `str_arr_contains(irc_collect_at_labels(t), want)`
+  //    across exact labels, prefix collisions, quoted strings, and jtbl.
+  let lbl_cases : Array[(String, String, Bool)] = [
+    ("jmp @start", "@start", true),
+    ("jmp @start_2", "@start", false),
+    ("jnz %c, @start_2, @start", "@start", true),
+    ("jnz %c, @a, @b", "@start", false),
+    ("jtbl %i, @d, @t0, @start", "@start", true),
+    ("call $f(l \"@start\")", "@start", false),
+    ("call $f(l \"\\\"\") @start", "@start", true),
+  ]
+  for pair in lbl_cases {
+    let (line, want, expect) = pair
+    assert_eq(irc_line_has_at_label(line, want), expect)
+    assert_eq(str_arr_contains(irc_collect_at_labels(line), want), expect)
+  }
+
+  // 2. Span-based cleanup + streaming RC expansion matches legacy line-based expansion
+  //    byte-for-byte, including `#` comments on phi lines and immortal-slot reuse across blocks.
+  let ssa =
+    "export function l $f(l %p, w %c) {\n" +
+    "@start\n" +
+    "    %s =l alloc8 8\n" +
+    "    storel 0, %s\n" +
+    "    %z =l loadl %s\n" +
+    "    call $pion_rc_inc(l %z)\n" +
+    "    call $pion_rc_inc(l %z) # keep commented\n" +
+    "    jnz %c, @loop, @exit\n" +
+    "@loop\n" +
+    "    %v =l phi @start %p, @loop %v # keep comment\n" +
+    "    call $pion_rc_inc(l %v)\n" +
+    "    call $pion_rc_dec(l %v)\n" +
+    "    call $pion_rc_inc(l %p)\n" +
+    "    call $ext(l %v)\n" +
+    "    call $pion_rc_dec(l %p)\n" +
+    "    storel %p, %s\n" +
+    "    %live =l loadl %s\n" +
+    "    call $pion_rc_dec(l %live)\n" +
+    "    jnz %c, @loop, @exit\n" +
+    "@exit\n" +
+    "    %r =l phi @start %p, @loop %v # remap @loop\n" +
+    "    ret %r\n" +
+    "}\n"
+  let out_rel = inline_native_rc_ssa(ssa)
+  assert_true(!out_rel.contains("call $pion_rc_inc(l %z)\n"), "uncommented immortal RC must be deleted")
+  assert_true(out_rel.contains("# keep commented"), "commented RC line must be preserved like baseline")
+  assert_true(out_rel.contains("call $pion_rc_dec(l %live)"), "post-overwrite slot load must stay live")
+  assert_true(out_rel.contains("# remap @loop"), "trailing comment on rewritten phi must be preserved")
+  assert_true(out_rel.contains("@_rcd_end_"), "loop RC must be expanded via span streaming")
+
+  // Verify direct byte-for-byte parity between `irc_expand_fn_body_mask_spans` and `irc_expand_fn_body_mask_code`.
+  let bstart = ssa.index_of("@start")
+  let bend = ssa.index_of("}\n")
+  let (raw_s, raw_e, code) = irc_split_body_spans_and_code(ssa, bstart, bend, true)
+  let (lines, code2) = irc_split_body_and_code_range(ssa, bstart, bend, true)
+  assert_eq(code.length(), code2.length())
+  let mask = Array::make(code.length(), false)
+  let mut mi = 0
+  while mi < code.length() {
+    if irc_match_rc_call(code[mi]) != 0 {
+      mask[mi] = true
+    }
+    mi = mi + 1
+  }
+  let sb_span = StringBuilder()
+  irc_expand_fn_body_mask_spans(ssa, raw_s, raw_e, code, mask, sb_span)
+  let sb_line = StringBuilder()
+  irc_expand_fn_body_mask_code(lines, code2, mask, sb_line)
+  assert_eq(sb_span.to_string(), sb_line.to_string())
+
+  // 4. Flat CSR `IrcInnerScratch` inside a branched giant SCC (> 12 blocks)
+  //    must mark the compact inner loop (@inner -> @inner_b -> @inner) hot
+  //    while leaving outer non-compact blocks unexpanded.
+  let gs = StringBuilder()
+  gs.write_string("@b0\n  jnz %c, @b1, @b14\n")
+  let mut bi = 1
+  while bi <= 11 {
+    gs.write_string("@b" + bi.to_string() + "\n  %t" + bi.to_string() + " =w add %c, 1\n  jmp @b" + (bi + 1).to_string() + "\n")
+    bi = bi + 1
+  }
+  gs.write_string("@b12\n  %t12 =w add %c, 1\n  jnz %c, @b13, @b0\n")
+  gs.write_string("@b13\n  %t13 =w add %c, 1\n  jnz %c, @b12, @b0\n")
+  gs.write_string("@b14\n  ret 0\n")
+  let gcode = irc_split_stripped_lines_range(gs.to_string(), 0, gs.to_string().length(), false)
+  let gcfg = irc_build_cfg_code(gcode)
+  let gloops = irc_compute_hot_loops_code(gcode, gcfg, 12, 8, 40)
+  assert_eq(gloops.in_loop[12], true)
+  assert_eq(gloops.in_loop[13], true)
+  assert_eq(gloops.in_loop[1], false)
+  assert_eq(gloops.in_loop[14], false)
+}
+
+///|
+test "irc_w7_cfg_open_table_immortal_pools_and_safe_bloom" {
+  // 1. Open-addressed CFG label hash table: growth > 16 blocks, jmp/jnz/jtbl, duplicate/malformed/missing labels.
+  let sb = StringBuilder()
+  sb.write_string("@start\n  jtbl %i, @b0, @b1, @b19\n")
+  let mut k = 0
+  while k < 20 {
+    if k == 19 {
+      sb.write_string("@b19\n  ret 0\n")
+    } else if k % 2 == 0 {
+      sb.write_string("@b" + k.to_string() + "\n  jnz %c, @b" + (k + 1).to_string() + ", @b19\n")
+    } else {
+      sb.write_string("@b" + k.to_string() + "\n  jmp @b" + (k + 1).to_string() + "\n")
+    }
+    k = k + 1
+  }
+  let s1 = sb.to_string()
+  let c1 = irc_split_stripped_lines_range(s1, 0, s1.length(), false)
+  let cfg1 = irc_build_cfg_code(c1)
+  assert_eq(cfg1.disable_cfg, false)
+  assert_eq(cfg1.blk_starts.length(), 21)
+  assert_eq(cfg1.term_kind[0], 3)
+  assert_eq(cfg1.term_kind[1], 2)
+  assert_eq(cfg1.term_cond[1], "%c")
+  assert_eq(cfg1.term_b1[1], 2)
+  assert_eq(cfg1.term_b2[1], 20)
+  assert_eq(cfg1.term_kind[2], 1)
+  assert_eq(cfg1.term_b1[2], 3)
+
+  let dup_s = "@a\n  jmp @a\n@a\n  ret 0\n"
+  let cfg_dup = irc_build_cfg_code(irc_split_stripped_lines_range(dup_s, 0, dup_s.length(), false))
+  assert_eq(cfg_dup.disable_cfg, true)
+
+  let bad_jtbl_s = "@a\n  jtbl %i, @b, not_a_label\n@b\n  ret 0\n"
+  let cfg_bad_jtbl = irc_build_cfg_code(irc_split_stripped_lines_range(bad_jtbl_s, 0, bad_jtbl_s.length(), false))
+  assert_eq(cfg_bad_jtbl.disable_cfg, true)
+  assert_eq(cfg_bad_jtbl.succ_dst.length(), 0)
+
+  // 2. Immortal flat linked-list pools: fan-out users + multi-store private slots (clean vs contaminated).
+  let imm_hdr = "export function l $f(l %p, w %c) {"
+  let imm_body =
+    "@start\n" +
+    "  %s_ok =l alloc8 8\n" +
+    "  %s_bad =l alloc8 8\n" +
+    "  %h0 =l add $pion_str_a_hdr, 24\n" +
+    "  %a =l copy %h0\n" +
+    "  %b =l copy %a\n" +
+    "  %c0 =l copy %a\n" +
+    "  storel 0, %s_ok\n" +
+    "  storel %b, %s_ok\n" +
+    "  storel 0, %s_bad\n" +
+    "  storel %p, %s_bad\n" +
+    "  jnz %c, @next, @exit\n" +
+    "@next\n" +
+    "  %ok_v =l loadl %s_ok\n" +
+    "  %bad_v =l loadl %s_bad\n" +
+    "  jmp @exit\n" +
+    "@exit\n" +
+    "  ret %c0\n"
+  let imm_code = irc_split_stripped_lines_range(imm_body, 0, imm_body.length(), false)
+  let imm = irc_collect_immortal_regs_code(imm_hdr, imm_code)
+  assert_eq(imm.contains("%h0"), true)
+  assert_eq(imm.contains("%a"), true)
+  assert_eq(imm.contains("%b"), true)
+  assert_eq(imm.contains("%c0"), true)
+  assert_eq(imm.contains("%ok_v"), true)
+  assert_eq(imm.contains("%bad_v"), false)
+
+  // 3. Safe-load Bloom-filtered copy/add chain (constant offsets only).
+  let safe_hdr = "export function l $g(l %t0) {"
+  let safe_body =
+    "@start\n" +
+    "  call $pion_rc_inc(l %t0)\n" +
+    "  %t1 =l copy %t0\n" +
+    "  %t2 =l copy %t1\n" +
+    "  %t3 =l add %t2, 24\n" +
+    "  %t4 =l add %t2, 16\n" +
+    "  %t5 =l add %t2, 8\n" +
+    "  %t6 =l add %t2, %t1\n" +
+    "  ret 0\n"
+  let safe_code = irc_split_stripped_lines_range(safe_body, 0, safe_body.length(), false)
+  let sinfo = irc_collect_safe_load_info_code(safe_hdr, safe_code)
+  assert_eq(sinfo.valid_rc_objs.contains("%t2"), true)
+  assert_eq(sinfo.safe_addrs.contains("%t3"), true)
+  assert_eq(sinfo.safe_addrs.contains("%t4"), true)
+  assert_eq(sinfo.safe_addrs.contains("%t5"), true)
+  assert_eq(sinfo.safe_addrs.contains("%t6"), false)
+}
+
+///|
+test "wave10_immortal_and_xblock_fast_path_parity" {
+  // 1. Leading-zero `%t01` must fall back (never alias `%t1`).
+  assert_eq(irct_ends("function l $f(l %p) {", "@start\n%t01 =l copy 0\nret 0").length(), 0)
+
+  // 2. Canonical `%tN` immortal fast path vs Map fallback parity:
+  //    covers clean cross-block slot, poisoned slot with same-block `0` override,
+  //    escaped slot, duplicate-operand `phi`, and colliding undefined `%t<id+n>`.
+  let hdr_fast = "export function l $f(l %p, w %c) {"
+  let hdr_slow = "export function l $f(l %p, w %c, l %t_force_slow) {"
+  let body =
+    "@start\n" +
+    "  %t0 =l alloc8 8\n" +
+    "  %t1 =l alloc8 8\n" +
+    "  %t2 =l alloc8 8\n" +
+    "  %t3 =l add $pion_str_a_hdr, 24\n" +
+    "  %t4 =l copy %t3\n" +
+    "  %t5 =l copy %t4\n" +
+    "  storel 0, %t0\n" +
+    "  storel %t5, %t0\n" +
+    "  storel %p, %t1\n" +
+    "  storel 0, %t2\n" +
+    "  call $escape(l %t2)\n" +
+    "  jnz %c, @b1, @b2\n" +
+    "@b1\n" +
+    "  %t6 =l loadl %t0\n" +
+    "  %t7 =l loadl %t1\n" +
+    "  storel 0, %t1\n" +
+    "  %t8 =l loadl %t1\n" +
+    "  %t9 =l loadl %t2\n" +
+    "  %t10 =l copy %t35\n" +
+    "  jmp @exit\n" +
+    "@b2\n" +
+    "  %t11 =l copy 0\n" +
+    "  jmp @exit\n" +
+    "@exit\n" +
+    "  %t12 =l phi @b1 %t6, @b2 %t11\n" +
+    "  %t13 =l phi @b1 %t4, @b2 %t4\n" +
+    "  %t14 =l phi @b1 %t7, @b2 0\n" +
+    "  %t15 =l phi@b1 0, @b2 0\n" +
+    "  call $pion_rc_dec(l %t15)\n" +
+    "  ret %t12\n"
+  let code = irc_split_stripped_lines_range(body, 0, body.length(), false)
+  // Verify `%t35` collides modulo `code.length()` with `%t3` (or another bucket) without false-matching.
+  let info = irc_unique_lhs_info(code, hdr_fast)
+  assert_eq(info.ends.length(), code.length())
+  assert_eq(irc_unique_lhs_info(code, hdr_slow).ends.length(), 0)
+  let fast_m = irc_collect_immortal_regs_code(hdr_fast, code)
+  let slow_m = irc_collect_immortal_regs_code(hdr_slow, code)
+  assert_eq(fast_m.length(), slow_m.length())
+  for k in slow_m.keys() {
+    assert_eq(fast_m.contains(k), true)
+  }
+  assert_eq(fast_m.contains("%t3"), true)
+  assert_eq(fast_m.contains("%t6"), true)
+  assert_eq(fast_m.contains("%t7"), false)
+  assert_eq(fast_m.contains("%t8"), true)
+  assert_eq(fast_m.contains("%t9"), false)
+  assert_eq(fast_m.contains("%t10"), false)
+  assert_eq(fast_m.contains("%t12"), true)
+  assert_eq(fast_m.contains("%t13"), true)
+  assert_eq(fast_m.contains("%t14"), false)
+  assert_eq(fast_m.contains("%t15"), true)
+  // Full pass parity on compact `phi@b1 0, @b2 0` (no space between `phi` and `@`).
+  let fast_ssa = cleanup_native_rc_ssa(hdr_fast + "\n" + body + "}\n")
+  let slow_ssa = cleanup_native_rc_ssa(hdr_slow + "\n" + body + "}\n")
+  assert_eq(fast_ssa.contains("call $pion_rc_dec(l %t15)"), false)
+  assert_eq(slow_ssa.contains("call $pion_rc_dec(l %t15)"), false)
+
+  // 3. Cross-block RC cancellation fast-slot path vs fallback parity.
+  let xb_body =
+    "@start\n" +
+    "  %t0 =l alloc8 8\n" +
+    "  %t1 =l alloc4 4\n" +
+    "  call $pion_rc_inc(l %p)\n" +
+    "  storel %p, %t0\n" +
+    "  storew 1, %t1\n" +
+    "  jnz %c, @left, @right\n" +
+    "@left\n" +
+    "  %t2 =l loadl %t0\n" +
+    "  call $pion_rc_dec(l %t2)\n" +
+    "  ret 1\n" +
+    "@right\n" +
+    "  call $pion_rc_dec(l %p)\n" +
+    "  ret 0\n"
+  let xb_code = irc_split_stripped_lines_range(xb_body, 0, xb_body.length(), false)
+  let xb_cfg = irc_build_cfg_code(xb_code)
+  let s_fast = irc_collect_safe_load_info_code(hdr_fast, xb_code)
+  let s_slow = irc_collect_safe_load_info_code(hdr_slow, xb_code)
+  assert_eq(s_fast.names.ids.length(), xb_code.length())
+  assert_eq(s_slow.names.ids.length(), 0)
+  let del_fast = irc_cancel_xblock_rc_dels(xb_code, 0, s_fast, xb_cfg)
+  let del_slow = irc_cancel_xblock_rc_dels(xb_code, 0, s_slow, xb_cfg)
+  assert_eq(del_fast.length(), del_slow.length())
+  let mut di = 0
+  let mut fast_cnt = 0
+  while di < del_fast.length() {
+    assert_eq(del_fast[di], del_slow[di])
+    if del_fast[di] {
+      fast_cnt = fast_cnt + 1
+    }
+    di = di + 1
+  }
+  assert_eq(fast_cnt, 3)
+}
+
+///|
+test "cleanup_wasm32_rc_ssa_opts treats panic/trap branches as RC barriers" {
+  // 1. Same-block forward trap branch: native cancels (process abort), Wasm32 MUST keep.
+  let same_trap =
+    "function l $f_same_trap(l %x, w %c) {\n" +
+    "@start\n" +
+    "    call $pion_rc_inc(l %x)\n" +
+    "    jnz %c, @ok, @oob\n" +
+    "@oob\n" +
+    "    call $pion_panic(l 0)\n" +
+    "    hlt\n" +
+    "@ok\n" +
+    "    call $pion_rc_dec(l %x)\n" +
+    "    ret %x\n" +
+    "}\n"
+  let nat_same = cleanup_native_rc_ssa_opts(same_trap, 0)
+  let w32_same = cleanup_wasm32_rc_ssa_opts(same_trap, 0)
+  assert_eq(nat_same.contains("call $pion_rc_inc(l %x)"), false)
+  assert_eq(nat_same.contains("call $pion_rc_dec(l %x)"), false)
+  assert_eq(w32_same.contains("call $pion_rc_inc(l %x)"), true)
+  assert_eq(w32_same.contains("call $pion_rc_dec(l %x)"), true)
+
+  // 2. Cross-block diamond with trap branch: native cancels, Wasm32 (and mask=8 / 3b) MUST keep.
+  let xb_trap =
+    "function l $f_xb_trap(l %x, w %c, w %d) {\n" +
+    "@start\n" +
+    "    call $pion_rc_inc(l %x)\n" +
+    "    jnz %c, @left, @right\n" +
+    "@left\n" +
+    "    jnz %d, @oob, @ok\n" +
+    "@oob\n" +
+    "    call $pion_panic_oob(l 0, l 0)\n" +
+    "    hlt\n" +
+    "@ok\n" +
+    "    call $pion_rc_dec(l %x)\n" +
+    "    ret 1\n" +
+    "@right\n" +
+    "    call $pion_rc_dec(l %x)\n" +
+    "    ret 0\n" +
+    "}\n"
+  let nat_xb = cleanup_native_rc_ssa_opts(xb_trap, 0)
+  let nat_xb_3b = cleanup_native_rc_ssa_opts(xb_trap, 8)
+  let w32_xb = cleanup_wasm32_rc_ssa_opts(xb_trap, 0)
+  assert_eq(nat_xb.contains("call $pion_rc_inc(l %x)"), false)
+  assert_eq(nat_xb.contains("call $pion_rc_dec(l %x)"), false)
+  assert_eq(nat_xb_3b.contains("call $pion_rc_inc(l %x)"), true)
+  assert_eq(nat_xb_3b.contains("call $pion_rc_dec(l %x)"), true)
+  assert_eq(w32_xb.contains("call $pion_rc_inc(l %x)"), true)
+  assert_eq(w32_xb.contains("call $pion_rc_dec(l %x)"), true)
+
+  // 3. Safe non-trap optimizations still run on Wasm32: adjacent same-block pair,
+  // non-trap cross-block diamond (all paths release), and immortal RC elimination.
+  let safe_ssa =
+    "function l $f_safe(l %x, w %c) {\n" +
+    "@start\n" +
+    "    %h =l add $pion_str_1_hdr, 24\n" +
+    "    call $pion_rc_inc(l %h)\n" +
+    "    call $pion_rc_dec(l %h)\n" +
+    "    call $pion_rc_inc(l %x)\n" +
+    "    call $pion_rc_dec(l %x)\n" +
+    "    call $pion_rc_inc(l %x)\n" +
+    "    jnz %c, @left, @right\n" +
+    "@left\n" +
+    "    call $pion_rc_dec(l %x)\n" +
+    "    ret 1\n" +
+    "@right\n" +
+    "    call $pion_rc_dec(l %x)\n" +
+    "    ret 0\n" +
+    "}\n"
+  let w32_safe = cleanup_wasm32_rc_ssa_opts(safe_ssa, 0)
+  assert_eq(w32_safe.contains("call $pion_rc_inc("), false)
+  assert_eq(w32_safe.contains("call $pion_rc_dec("), false)
+
+  // 4. Trapping integer div/udiv/rem/urem MUST act as RC barriers on Wasm32
+  // (both same-block and cross-block), while non-trapping float `=d div` still cancels.
+  let ops = ["=w div 20, %n", "=w udiv 20, %n", "=w rem 20, %n", "=w urem 20, %n", "=l div 20, %nl", "=l rem 20, %nl"]
+  let mut oi = 0
+  while oi < ops.length() {
+    let same_div =
+      "function l $f_div(l %x, w %n, l %nl) {\n" +
+      "@start\n" +
+      "    call $pion_rc_inc(l %x)\n" +
+      "    %q " + ops[oi] + "\n" +
+      "    call $pion_rc_dec(l %x)\n" +
+      "    ret %x\n" +
+      "}\n"
+    let w32_div = cleanup_wasm32_rc_ssa_opts(same_div, 0)
+    assert_eq(w32_div.contains("call $pion_rc_inc(l %x)"), true)
+    assert_eq(w32_div.contains("call $pion_rc_dec(l %x)"), true)
+    let xb_div =
+      "function l $f_xb_div(l %x, w %c, w %n, l %nl) {\n" +
+      "@start\n" +
+      "    call $pion_rc_inc(l %x)\n" +
+      "    jnz %c, @left, @right\n" +
+      "@left\n" +
+      "    %q " + ops[oi] + "\n" +
+      "    call $pion_rc_dec(l %x)\n" +
+      "    ret 1\n" +
+      "@right\n" +
+      "    call $pion_rc_dec(l %x)\n" +
+      "    ret 0\n" +
+      "}\n"
+    let w32_xb_div = cleanup_wasm32_rc_ssa_opts(xb_div, 0)
+    assert_eq(w32_xb_div.contains("call $pion_rc_inc(l %x)"), true)
+    assert_eq(w32_xb_div.contains("call $pion_rc_dec(l %x)"), true)
+    oi = oi + 1
+  }
+  let fp_div =
+    "function l $f_fdiv(l %x, d %a, d %b) {\n" +
+    "@start\n" +
+    "    call $pion_rc_inc(l %x)\n" +
+    "    %q =d div %a, %b\n" +
+    "    call $pion_rc_dec(l %x)\n" +
+    "    ret %x\n" +
+    "}\n"
+  let w32_fp = cleanup_wasm32_rc_ssa_opts(fp_div, 0)
+  assert_eq(w32_fp.contains("call $pion_rc_inc(l %x)"), false)
+  assert_eq(w32_fp.contains("call $pion_rc_dec(l %x)"), false)
+}
+
+///|
+test "inline_rc: prof_rewrite_ssa_sites rewrites surviving #ps sites after cleanup" {
+  let plain =
+    "function l $f_plain(l %x) {\n" +
+    "@start\n" +
+    "    %p =l call $pion_alloc_uninit(w 16, w 4, l 0)\n" +
+    "    call $pion_rc_inc(l %x)\n" +
+    "    call $pion_rc_dec(l %x)\n" +
+    "    ret %p\n" +
+    "}\n"
+  assert_eq(prof_rewrite_ssa_sites(plain), plain)
+
+  let tagged =
+    "function l $f_prof(l %x) {\n" +
+    "@start\n" +
+    "    %a =l call $pion_alloc_uninit(w 16, w 4, l 0) #ps:101\n" +
+    "    %b =l call $pion_alloc(w 8, w 6, l 0) #ps:9223372036854775000\n" +
+    "    %imm =l add $pion_str_1_hdr, 24\n" +
+    "    call $pion_rc_inc(l %imm) #ps:301\n" +
+    "    call $pion_rc_dec(l %imm) #ps:302\n" +
+    "    call $pion_rc_dec(l 0) #ps:303\n" +
+    "    call $pion_rc_dec(l 0) # keep\n" +
+    "    call $pion_rc_inc(l %x) #ps:201\n" +
+    "    call $pion_rc_dec(l %x) #ps:202\n" +
+    "    call $ext_side_effect(l %a)\n" +
+    "    call $pion_rc_inc(l %x) #ps:203\n" +
+    "    call $ext_side_effect(l %b)\n" +
+    "    call $pion_rc_dec(l %x) #ps:204\n" +
+    "    ret %a\n" +
+    "}\n"
+  let cleaned = cleanup_native_rc_ssa_opts(tagged, 0)
+  let rewritten = prof_rewrite_ssa_sites(cleaned)
+  assert_eq(rewritten.contains(" #ps:"), false)
+  assert_eq(rewritten.contains("%a =l call $pion_prof_alloc_uninit_site(w 16, w 4, l 0, l 101)"), true)
+  assert_eq(rewritten.contains("%b =l call $pion_prof_alloc_site(w 8, w 6, l 0, l 9223372036854775000)"), true)
+  // Static immortal & NULL RC calls (#ps:301 / #ps:302 / #ps:303) must still be
+  // eliminated identically to non-profiled builds, while ordinary `# keep` stays.
+  assert_eq(rewritten.contains(", l 301)"), false)
+  assert_eq(rewritten.contains(", l 302)"), false)
+  assert_eq(rewritten.contains(", l 303)"), false)
+  assert_eq(rewritten.contains("call $pion_rc_dec(l 0) # keep"), true)
+  // Canceled redundant pair (#ps:201 / #ps:202) must stay eliminated
+  assert_eq(rewritten.contains(", l 201)"), false)
+  assert_eq(rewritten.contains(", l 202)"), false)
+  // Surviving RC calls (#ps:203 / #ps:204) must be rewritten to 64-bit site wrappers
+  assert_eq(rewritten.contains("call $pion_prof_rc_inc_site(l %x, l 203)"), true)
+  assert_eq(rewritten.contains("call $pion_prof_rc_dec_site(l %x, l 204)"), true)
+}
+
+///|
+test "inline_rc: Step 2 W2 in-place CFG compaction, zero-alloc helpers, and fast immortal dels parity" {
+  // 1. Zero-alloc header/def/val helpers must match reference helpers 1:1.
+  let hdrs = [
+    "export function l $f(l %a, w %b) {",
+    "function $g() { # comment (l %ignored)",
+    "function l $h(l %\"quoted)still\", l %c) { # tail",
+    "function l $bad_unclosed(\"abc",
+    "function l $no_parens {",
+  ]
+  let mut hi = 0
+  while hi < hdrs.length() {
+    let m : Map[String, Int] = Map::new()
+    assert_eq(irc_count_fn_params(hdrs[hi]), irc_scan_fn_params(hdrs[hi], m))
+    hi = hi + 1
+  }
+  let def_lines = ["%t0 =l copy %a", "%x=w add 1, 2", "%t1  =l 0", "%bad", "call $f()", "@start", ""]
+  let mut di = 0
+  while di < def_lines.length() {
+    assert_eq(irc_has_def_lhs(def_lines[di]), irc_extract_def_lhs(def_lines[di]).is_some())
+    di = di + 1
+  }
+  assert_eq(irc_rc_arg_is_zero("call $pion_rc_dec(l 0)"), true)
+  assert_eq(irc_rc_arg_is_zero("call $pion_rc_inc(l  0 )"), true)
+  assert_eq(irc_rc_arg_is_zero("call $pion_rc_dec(l %t0)"), false)
+  assert_eq(irc_is_valid_qbe_val_range("call $pion_rc_inc(l  %t12 )", 20, 26), true)
+  assert_eq(irc_is_valid_qbe_val_range("call $pion_rc_inc(l 0)", 20, 21), false)
+  // 2. Zero-alloc range call/jump scanners respect identifier boundaries.
+  let body_no = "@start\n    %call_x =w copy 1\n    %jmp_y =w add %call_x, 1\n    %jnz_z =w copy %jmp_y\n    %jtbl_w =w copy %jnz_z\n    ret %jtbl_w\n"
+  assert_eq(irc_range_has_call(body_no, 0, body_no.length()), false)
+  assert_eq(irc_range_has_jump(body_no, 0, body_no.length()), false)
+  let body_yes = "@start\n    %r =l call $foo()\n    jmp @done\n@done\n    ret %r\n"
+  assert_eq(irc_range_has_call(body_yes, 0, body_yes.length()), true)
+  assert_eq(irc_range_has_jump(body_yes, 0, body_yes.length()), true)
+  // 3. In-place compaction preserves CFG indices on mid-block deletion and invalidates
+  //    when a fallthrough block's terminator (`term_idx`) is itself a deleted RC call.
+  let ssa_mid =
+    "@start\n" +
+    "    call $pion_rc_inc(l %p)\n" +
+    "    call $pion_rc_dec(l %p)\n" +
+    "    jnz %c, @b1, @b2\n" +
+    "@b1\n" +
+    "    call $pion_rc_dec(l 0)\n" +
+    "    ret %p\n" +
+    "@b2\n" +
+    "    ret 0\n"
+  let (rs1, re1, c1) = irc_split_body_spans_and_code_cap(ssa_mid, 0, ssa_mid.length(), false, 9)
+  let cfg1 = irc_build_cfg_code(c1)
+  let del1 = Array::make(c1.length(), false)
+  del1[1] = true
+  del1[2] = true
+  let ok1 = irc_compact_spans_mask_in_place(rs1, re1, c1, del1, true, cfg1)
+  assert_eq(ok1, true)
+  let fresh1 = irc_build_cfg_code(c1)
+  assert_eq(cfg1.blk_starts.length(), fresh1.blk_starts.length())
+  let mut bi = 0
+  while bi < fresh1.blk_starts.length() {
+    assert_eq(cfg1.blk_starts[bi], fresh1.blk_starts[bi])
+    assert_eq(cfg1.blk_ends[bi], fresh1.blk_ends[bi])
+    assert_eq(cfg1.term_idx[bi], fresh1.term_idx[bi])
+    bi = bi + 1
+  }
+  let ssa_fall =
+    "@start\n" +
+    "    call $pion_rc_dec(l 0)\n" +
+    "@next\n" +
+    "    ret 0\n"
+  let (rs2, re2, c2) = irc_split_body_spans_and_code_cap(ssa_fall, 0, ssa_fall.length(), false, 4)
+  let cfg2 = irc_build_cfg_code(c2)
+  assert_eq(cfg2.term_idx[0], 1)
+  let ok2 = irc_compact_spans_idxs_in_place(rs2, re2, c2, [1], true, cfg2)
+  assert_eq(ok2, false)
+  assert_eq(c2.length(), 3)
+  // 4. `irc_cleanup_fn_body_spans` fast immortal deletion parity:
+  //    (a) `!has_seed && has_rc_zero` deletes NULL RC call with 0 seeds;
+  //    (b) canonical `%tN` slot + phi + copy + NULL + non-silent escape matches slow Map path.
+  let ssa_z =
+    "function l $f_zero(l %p) {\n" +
+    "@start\n" +
+    "    call $pion_rc_dec(l 0)\n" +
+    "    call $pion_rc_inc(l %p)\n" +
+    "    ret %p\n" +
+    "}\n"
+  let clean_z = cleanup_native_rc_ssa_opts(ssa_z, 0)
+  assert_eq(clean_z.contains("call $pion_rc_dec(l 0)"), false)
+  assert_eq(clean_z.contains("call $pion_rc_inc(l %p)"), true)
+  let ssa_imm_fast =
+    "function l $f_imm(l %p, w %c) {\n" +
+    "@start\n" +
+    "    %t0 =l alloc8 8\n" +
+    "    %t1 =l add $pion_str_1_hdr, 24\n" +
+    "    storel %t1, %t0\n" +
+    "    jnz %c, @b1, @b2\n" +
+    "@b1\n" +
+    "    %t2 =l loadl %t0\n" +
+    "    call $pion_rc_inc(l %t2)\n" +
+    "    call $pion_rc_dec(l 0)\n" +
+    "    jmp @exit\n" +
+    "@b2\n" +
+    "    call $pion_rc_inc(l %p)\n" +
+    "    jmp @exit\n" +
+    "@exit\n" +
+    "    ret %p\n" +
+    "}\n"
+  let clean_fast = cleanup_native_rc_ssa_opts(ssa_imm_fast, 0)
+  assert_eq(clean_fast.contains("call $pion_rc_inc(l %t2)"), false)
+  assert_eq(clean_fast.contains("call $pion_rc_dec(l 0)"), false)
+  assert_eq(clean_fast.contains("call $pion_rc_inc(l %p)"), true)
+  let ssa_imm_slow = ssa_imm_fast.replace("%t", "%v")
+  let clean_slow = cleanup_native_rc_ssa_opts(ssa_imm_slow, 0)
+  assert_eq(clean_fast.replace("%t", "%v"), clean_slow)
+}
+
+///|
+test "inline_rc: unchanged spans, cleanup-only functions and final newline" {
+  let a = "function $a(l %x) {\r\n@a\r\n  call $pion_rc_inc(l %x)\r\n  ret\r\n}\r\n"
+  let b = "function $b() {\n@b\n  call $pion_rc_dec(l 0)\n  ret\n}\n"
+  let c = "function $c(l %x) {\n@c\n  call $pion_rc_dec(l %x)\n  ret\n}"
+  let expected = a + b.replace("  call $pion_rc_dec(l 0)\n", "") + c + "\n"
+  let metrics = [0L, 0L]
+  assert_eq(irc_process_ssa_metrics(a + b + c, false, 0, metrics), expected)
+  assert_eq(metrics[1], 9L)
+  assert_eq(irc_process_ssa_metrics(a + b + c, true, 0, metrics), expected)
+  assert_eq(metrics[1], 18L)
+}
+
+///|
+test "inline_rc: no-RC forward summary and loop fallback" {
+  let src = "function $f() {\n@a\n  call $g()\n  jmp @b\n@b\n  ret\n}\n"
+  let metrics = [0L, 0L]
+  let fwd = irc_release_pass1(src, 0, src.length(), 0, metrics, 0)
+  assert_eq(fwd.eff_vals[0], 3)
+  assert_eq(fwd.loop_callees.length(), 0)
+  assert_eq(metrics[1], 5L)
+  let loop_src = src.replace("jmp @b", "jmp @a")
+  let back = irc_release_pass1(loop_src, 0, loop_src.length(), 0, metrics, 0)
+  assert_eq(back.eff_vals[0], 3)
+  assert_eq(back.loop_callees.length(), 1)
+  assert_eq(metrics[1], 10L)
+}
+
+///|
+test "inline_rc: weak function RC cleanup and inlining" {
+  let ssa =
+    #|weak function l $pion_pkg_lib_fn_id__mono_String(l %x) {
+    #|@start
+    #|    %lit =l add $pion_str_0_hdr, 24
+    #|    call $pion_rc_inc(l %lit)
+    #|    call $pion_rc_dec(l 0)
+    #|    call $pion_rc_inc(l %x)
+    #|    ret %x
+    #|}
+    #|
+  let dev_out = cleanup_native_rc_ssa(ssa)
+  assert_true(dev_out.starts_with("weak function l $pion_pkg_lib_fn_id__mono_String("), dev_out)
+  assert_eq(dev_out.contains("call $pion_rc_inc(l %lit)"), false)
+  assert_eq(dev_out.contains("call $pion_rc_dec(l 0)"), false)
+  assert_eq(dev_out.contains("call $pion_rc_inc(l %x)"), true)
+  let metrics = [0L, 0L]
+  let rel_out = irc_process_ssa_metrics(ssa, true, 0, metrics)
+  assert_true(rel_out.starts_with("weak function l $pion_pkg_lib_fn_id__mono_String("), rel_out)
+  assert_eq(rel_out.contains("call $pion_rc_inc(l %lit)"), false)
+  assert_eq(rel_out.contains("call $pion_rc_dec(l 0)"), false)
+  let (fn_cnt, max_blks, _lines) = scale_scan_ssa_stats(
+    "weak function w $w0(w %x) {\n@a\n  jmp @b\n@b\n  ret %x\n}\nexport function w $e0() {\n@s\n  ret 0\n}\n",
+  )
+  assert_eq(fn_cnt, 2)
+  assert_eq(max_blks, 2)
+}
+
+///|
+test "inline_rc: plain function bodies jump to their closing line" {
+  let hdr = "function $f(l %x) {\n"
+  let body = "@s\n    call $pion_rc_inc(l %x)\n    ret\n"
+  let src = hdr + body + "}\nfunction $g() {\n}\n"
+  let start = hdr.length()
+  let close = start + body.length()
+  assert_eq(irc_plain_body_close(src, start, src.length()), close)
+  // An empty body closes on its first line; a body at the end of the text has no close.
+  let g_start = close + "}\nfunction $g() {\n".length()
+  assert_eq(irc_plain_body_close(src, g_start, src.length()), g_start)
+  assert_eq(irc_plain_body_close(src, src.length(), src.length()), -1)
+  // A comment after the brace and no final newline keep the jump.
+  let tail = hdr + body + "  } # end \" {"
+  assert_eq(irc_plain_body_close(tail, start, tail.length()), close)
+  // A string, a brace or a comment before the closing line, or a first `}`
+  // that is not alone on its line, leave the body to the line-by-line lexer.
+  let lines = [
+    "    %s =l copy \"a}b\"\n", "    {\n", "    # note \" { }\n", "    ret }\n", "\t# c\n",
+  ]
+  let mut i = 0
+  while i < lines.length() {
+    let s = hdr + body + lines[i] + "}\n"
+    assert_eq(irc_plain_body_close(s, start, s.length()), -1)
+    i = i + 1
+  }
+  // RC markers: `$` hops, the marker may end the text, a prefix is not one.
+  assert_eq(irc_range_has_pion_rc(src, start, close), true)
+  assert_eq(irc_range_has_pion_rc(src, close, src.length()), false)
+  assert_eq(irc_range_has_pion_rc("$$pion_rc_", 0, 10), true)
+  assert_eq(irc_range_has_pion_rc("$pion_rc$pion_r", 0, 15), false)
+  assert_eq(irc_range_has_pion_rc("$pion_rc_inc", 1, 12), false)
+  let ends : Array[Int] = []
+  irc_push_line_ends(src, start, close, ends)
+  assert_eq(ends, [start + 2, start + 30, start + 38])
+  assert_eq(irc_range_has_byte(tail, close, tail.length(), b'#'), true)
+  assert_eq(irc_range_has_byte(src, start, close, b'#'), false)
+  assert_eq(irc_range_has_byte(src, 3, 3, b'f'), false)
+}
+
+///|
+test "inline_rc: strings, comments, cut points and no final newline around plain bodies" {
+  let pair = "    call $pion_rc_inc(l %x)\n    call $pion_rc_dec(l %x)\n"
+  let data = "data $s = { b \"x} {# \\\" \\\\ $pion_rc_inc\", b 0 }\n"
+  let f = "function $f(l %x) {\n@start\n"
+  let src0 = data + f + pair + "    ret\n} # end"
+  let exp0 = data + f + "    ret\n} # end\n"
+  let g = "function $g(l %x) {\n@start\n    # keep \" { } $pion_rc_inc(l %x)\n"
+  let e = "function $e() {\n}\n"
+  let src1 = g + pair + "    ret\n}\n" + e
+  let exp1 = g + "    ret\n}\n" + e
+  let h = "function $h(l %x) {\n@start\n    %s =l copy \"a}b\\\"c\\\\\"\n"
+  let src2 = h + pair + "    ret\n}\n"
+  let exp2 = h + "    ret\n}\n"
+  let srcs = [src0, src1, src2]
+  let exps = [exp0, exp1, exp2]
+  let lines = [4L, 5L, 5L]
+  let cuts = [[0, 48, 146], [0, 129, 147], [0, 119]]
+  let mut i = 0
+  while i < srcs.length() {
+    assert_eq(cleanup_native_rc_ssa_opts(srcs[i], 0), exps[i])
+    let metrics = [0L, 0L]
+    assert_eq(irc_process_ssa_metrics(srcs[i], true, 0, metrics), exps[i])
+    assert_eq(metrics[1], lines[i])
+    assert_eq(irc_release_cuts(srcs[i], 0, 3), cuts[i])
+    i = i + 1
+  }
+}
+
+///|
+test "irc dense slot references respect token and scan boundaries" {
+  let ids = [0, 1, 2]
+  let state = [4, 4, 4]
+  let bad = "%t01 %t1a %t2. %t0_ %t2$ %t3 %t1000000000 %t %"
+  assert_eq(irc_drop_slot_refs(bad, 0, bad.length(), ids, state, true), 0)
+  let mixed = "call $long_function_name_for_slot_scan(l %t0, l %%t1, l %t1, l %t2)"
+  assert_eq(irc_drop_slot_refs(mixed, 0, mixed.length() - 4, ids, state, true), 2)
+  assert_eq(state[0], 1)
+  assert_eq(state[1], 1)
+  assert_eq(state[2], 4)
+  let _ = irc_drop_slot_refs("%t0%t2", 3, 6, ids, state, false)
+  assert_eq(state[0], 1)
+  assert_eq(state[2], 0)
+}
+
+///|
+test "irc dense slot scan skips an empty census" {
+  assert_eq(irc_drop_slot_refs("%t0", 0, 3, [], [], true), 0)
+}
+
+///|
+fn irct_checked_read(tag : String, body : String) -> String {
+  let ssa =
+  #|export function l $read(l %arr, l %idx, l %keep) {
+  #|@start
+  #|    call $pion_rc_inc(l %arr)
+  #|    %len =l loadl %arr
+  #|    %bad =w cugel %idx, %len
+  #|    jnz %bad, @trap, @ok
+  #|@trap
+  #|    call $pion_panic_oob(l %idx, l %len)
+  #|    hlt
+  #|@ok
+  #|    BODY
+  #|    call $pion_rc_dec(l %arr)
+  #|    ret 0
+  #|}
+  ssa.replace("@trap", tag).replace("BODY", body)
+}
+
+///|
+fn irct_string_read() -> String {
+  irct_checked_read("@str_oob_0", "%base =l add %arr, 8\n    %ptr =l add %base, %idx\n    %v =w loadub %ptr")
+}
+
+///|
+fn irct_flat_read(stride : Int, offset : Int) -> String {
+  let scale = if stride == 16 { "shl %idx, 4" } else { "mul %idx, 24" }
+  let load = if offset == 0 { "%v =l loadl %ep" } else {
+    "%ptr =l add %ep, " + offset.to_string() + "\n    %v =l loadl %ptr"
+  }
+  let body =
+  #|%slot =l add %arr, 24
+  #|    %data =l loadl %slot
+  #|    %off =l SCALE
+  #|    %ep =l add %data, %off
+  #|    LOAD
+  irct_checked_read("@farr_oob_s" + stride.to_string() + "_0", body.replace("SCALE", scale).replace("LOAD", load))
+}
+
+///|
+test "typed_oob same-block trap penetration and cross-block cancellation" {
+  for ssa in [irct_string_read(), irct_flat_read(16, 0), irct_flat_read(24, 0), irct_flat_read(24, 8), irct_flat_read(24, 16)] {
+    irctv_accepts(ssa, 0, 0, 2)
+    let cross = ssa.replace("%len =", "call $pion_rc_inc(l %keep)\n    jmp @check\n@check\n    %len =")
+    let (hdr, code) = irctv_code(cross)
+    let mask = irctv_x_mask(hdr, code, 0)
+    assert_true(irc_tv_mask_count(mask) == 2 && !mask[irctv_index(code, "call $pion_rc_inc(l %keep)")], cross)
+    irctv_accepts(cross, 0, 1, 2)
+    for dm in [4, 8] {
+      assert_eq(irc_tv_mask_count(irctv_x_mask(hdr, code, dm)), 0)
+      assert_true(cleanup_native_rc_ssa_opts(ssa, dm).contains("call $pion_rc_dec(l %arr)"), ssa)
+    }
+  }
+}
+
+///|
+test "typed_oob cross-block bytes, scalar widths and late field windows" {
+  let bytes = irct_checked_read("@bytes_oob_7",
+    "%slot =l add %arr, 16\n    %data =l loadl %slot\n    %ptr =l add %data, %idx\n    %v =w loadub %ptr")
+  let arr = bytes.replace("@bytes_oob_7", "@arr_oob_w1_7").replace("%arr, 16", "%arr, 24")
+  for read in [bytes, bytes.replace("oob_7", "oob7"), arr,
+    arr.replace("w1_", "w4_").replace("%ptr =", "%off =l shl %idx, 2\n    %ptr =").replace("%data, %idx", "%data, %off").replace("loadub", "loadsw")] {
+    let cross = read.replace("%len =", "jmp @read\n@read\n    %len =")
+    irctv_accepts(cross, 0, 1, 2)
+  }
+  let inc = "call $pion_rc_inc(l %arr)"
+  let late = irct_flat_read(24, 8).replace(inc + "\n", "").replace("%ptr =", inc + "\n    %ptr =")
+  irctv_accepts(late, 0, 0, 2)
+  let tail = late.replace("call $pion_rc_dec", "jmp @done\n@done\n    call $pion_rc_dec")
+  irctv_accepts(tail, 0, 1, 2)
+  for dm in [4, 8] {
+    for ssa in [late, tail] { assert_true(cleanup_native_rc_ssa_opts(ssa, dm).contains(inc), ssa) }
+  }
+}
+
+///|
+test "typed_oob repeated element load cannot invalidate unrelated same-block deletions" {
+  let ssa =
+  #|export function l $two(l %xs, l %ys, l %t1) {
+  #|@start
+  #|    call $pion_rc_inc(l %ys)
+  #|    %n =l loadl %ys
+  #|    call $pion_rc_dec(l %ys)
+  #|    call $pion_rc_inc(l %xs)
+  #|    %len =l loadl %xs
+  #|    %bad =w cugel %t1, %len
+  #|    jnz %bad, @arr_oob_w8_0, @ok
+  #|@arr_oob_w8_0
+  #|    call $pion_panic_oob(l %t1, l %len)
+  #|    hlt
+  #|@ok
+  #|    %slot =l add %xs, 24
+  #|    %data =l loadl %slot
+  #|    %off =l shl %t1, 3
+  #|    %ep =l add %data, %off
+  #|    %a =l loadl %ep
+  #|    %off2 =l shl %t1, 3
+  #|    %ep2 =l add %data, %off2
+  #|    %b =l loadl %ep2
+  #|    call $pion_rc_dec(l %xs)
+  #|    %sum =l add %a, %b
+  #|    %r =l add %sum, %n
+  #|    ret %r
+  #|}
+  let m : Array[Int64] = Array::make(irc_tv_metrics_len, 0L)
+  let clean = irc_process_ssa_metrics(ssa, false, 0, m)
+  assert_true(m[3] == 0L && m[4] == 2L && m[7] == 0L, irctv_stats(m))
+  for op in ["inc", "dec"] {
+    let call = "call $pion_rc_" + op + "(l "
+    assert_true(!clean.contains(call + "%ys)") && clean.contains(call + "%xs)"), clean)
+  }
+}
+
+///|
+test "typed_oob rejects invalid widths, scales and non-temporary retained increments" {
+  let word = irct_checked_read("@arr_oob_w4_0",
+    "%slot =l add %arr, 24\n    %dp =l loadl %slot\n    %off =l shl %idx, 2\n    %ep =l add %dp, %off\n    %v =w loadsw %ep")
+  let bytes = irct_checked_read("@bytes_oob_0",
+    "%slot =l add %arr, 16\n    %dp =l loadl %slot\n    %ep =l add %dp, %idx\n    %v =w loadsw %ep")
+  for bad in [word.replace("=w loadsw", "=l loadl"), word.replace("shl %idx, 2", "shl %idx, 3"), bytes] {
+    irctv_checked_pair(bad, false)
+  }
+  for arg in ["$global", "0"] {
+    let call = "call $pion_rc_inc(l " + arg + ")\n    "
+    let jump = "jmp @check\n@check\n    "
+    for prefix in [call + jump, jump + call] {
+      let cross = word.replace("%len =", prefix + "%len =")
+      let (hdr, code) = irctv_code(cross)
+      assert_eq(irc_tv_mask_count(irctv_x_mask(hdr, code, 0)), 0)
+      assert_true(cleanup_native_rc_ssa(cross).contains("call $pion_rc_dec(l %arr)"), cross)
+    }
+  }
+}
+
+///|
+fn irct_make_large_flat_fn(name : String, n_flat : Int, pad_insts : Int, extra_call : String) -> String {
+  let sb = StringBuilder()
+  sb.write_string("function l " + name + "(l %a, l %b, l %cold, l %flag) {\n@entry\n")
+  let mut p = 0
+  while p < pad_insts {
+    sb.write_string("    %p" + p.to_string() + " =w add " + p.to_string() + ", 1\n")
+    p = p + 1
+  }
+  sb.write_string("    jnz %flag, @cold_blk, @unreach_flat\n")
+  sb.write_string("@cold_blk\n")
+  sb.write_string("    call $pion_rc_inc(l %cold)\n")
+  if extra_call.length() > 0 {
+    sb.write_string("    call " + extra_call + "(l %a, l %b, l %cold, l %flag)\n")
+  }
+  sb.write_string("    call $pion_rc_dec(l %cold)\n")
+  sb.write_string("    jmp @after_cold\n")
+  sb.write_string("@unreach_flat\n")
+  sb.write_string("    jmp @after_cold\n")
+  sb.write_string("@flat_i_do_999\n")
+  sb.write_string("    call $pion_rc_inc(l %b)\n")
+  sb.write_string("    jmp @after_cold\n")
+  sb.write_string("@cln_0\n")
+  sb.write_string("    call $pion_rc_inc(l %b)\n")
+  sb.write_string("    jmp @after_cold\n")
+  sb.write_string("@after_cold\n")
+  sb.write_string("    jnz %flag, @flat_i_do_custom, @flat_i_ok_custom\n")
+  sb.write_string("@flat_i_do_custom\n")
+  sb.write_string("    call $pion_rc_inc(l %b)\n")
+  sb.write_string("    jmp @flat_i_ok_custom\n")
+  sb.write_string("@flat_i_ok_custom\n")
+  sb.write_string("    jnz %flag, @flat_i_ok_0, @flat_i_do_0\n")
+  let mut i = 0
+  while i < n_flat {
+    let is_inc = (i % 2) == 0
+    let lbl = if is_inc { "@flat_i_do_" + i.to_string() } else { "@flat_d_do_" + i.to_string() }
+    let ok = if is_inc { "@flat_i_ok_" + i.to_string() } else { "@flat_d_ok_" + i.to_string() }
+    let op = if is_inc { "call $pion_rc_inc(l %a)" } else { "call $pion_rc_dec(l %a)" }
+    if i > 0 {
+      sb.write_string("    jnz %flag, " + ok + ", " + lbl + "\n")
+    }
+    sb.write_string(lbl + "\n    " + op + "\n    jmp " + ok + "\n")
+    sb.write_string(ok + "\n")
+    i = i + 1
+  }
+  sb.write_string("    jmp @done\n@done\n    ret %a\n}\n")
+  sb.to_string()
+}
+
+///|
+fn irct_count_sub(s : String, needle : String) -> Int {
+  let mut cnt = 0
+  let mut pos = 0
+  let n = s.length()
+  let m = needle.length()
+  while pos + m <= n {
+    let idx = s.slice(pos, n).index_of(needle)
+    if idx < 0 {
+      break
+    }
+    cnt = cnt + 1
+    pos = pos + idx + m
+  }
+  cnt
+}
+
+///|
+fn irct_fn_body(ssa : String, sig : String) -> String {
+  let at = ssa.index_of(sig)
+  assert_true(at >= 0, "missing " + sig + " in:\n" + ssa)
+  let tail = ssa.slice(at, ssa.length())
+  let end = tail.index_of("\n}\n")
+  if end < 0 { tail } else { tail.slice(0, end + 3) }
+}
+
+///|
+fn irct_blk_body(fn_ssa : String, lbl : String) -> String {
+  let at = fn_ssa.index_of("\n" + lbl + "\n")
+  assert_true(at >= 0, "missing " + lbl + " in:\n" + fn_ssa)
+  let tail = fn_ssa.slice(at + 1, fn_ssa.length())
+  let after_lbl = tail.slice(lbl.length() + 1, tail.length())
+  let end = after_lbl.index_of("\n@")
+  if end < 0 { after_lbl } else { after_lbl.slice(0, end + 1) }
+}
+
+///|
+test "inline_rc: loop callee flat RC expands only reachable non-cln flat_i_do/flat_d_do blocks" {
+  let driver =
+    #|export function l $driver(l %a, l %b, l %c, l %f, w %n) {
+    #|@entry
+    #|    jmp @hdr
+    #|@hdr
+    #|    %i =w phi @entry 0, @body %i1
+    #|    %lt =w csltw %i, %n
+    #|    jnz %lt, @body, @exit
+    #|@body
+    #|    %r =l call $put_1hop(l %a, l %b, l %c, l %f)
+    #|    %i1 =w add %i, 1
+    #|    jmp @hdr
+    #|@exit
+    #|    ret %a
+    #|}
+    #|
+  // Include a clean cold call so %cold calls stay alive after cleanup.
+  let put_1 = irct_make_large_flat_fn("$put_1hop", 4, 60, "$side_effect")
+  let put_cold = irct_make_large_flat_fn("$put_cold", 4, 60, "$side_effect")
+  let put_dead = irct_make_large_flat_fn("$put_unreach", 4, 60, "$side_effect")
+  let cold_caller =
+    #|export function l $cold_caller(l %a, l %b, l %c, l %f) {
+    #|@entry
+    #|    %r =l call $put_cold(l %a, l %b, l %c, l %f)
+    #|    ret %r
+    #|}
+    #|
+  let ssa = driver + put_1 + put_cold + put_dead + cold_caller
+  let rel = irc_release_ssa(ssa, 0)
+  let b1 = irct_fn_body(rel, "function l $put_1hop(")
+  assert_eq(irct_count_sub(b1, "\n@_rci_fast_"), 2)
+  assert_eq(irct_count_sub(b1, "\n@_rcd_fast_"), 2)
+  // Cold block RC calls (inc+dec), dead @flat_i_do_999, @flat_i_do_custom, and @cln_0 remain unexpanded.
+  let cold_b = irct_blk_body(b1, "@cold_blk")
+  assert_true(cold_b.contains("call $pion_rc_inc(l %cold)"), cold_b)
+  assert_true(cold_b.contains("call $pion_rc_dec(l %cold)"), cold_b)
+  assert_true(!cold_b.contains("@_rci_fast_") && !cold_b.contains("@_rcd_fast_"), cold_b)
+  assert_true(!irct_blk_body(b1, "@cln_0").contains("@_rci_nn_"), b1)
+  assert_true(!irct_blk_body(b1, "@flat_i_do_999").contains("@_rci_nn_"), b1)
+  let custom_b = irct_blk_body(b1, "@flat_i_do_custom")
+  assert_true(custom_b.contains("call $pion_rc_inc(l %b)") && !custom_b.contains("@_rci_nn_"), custom_b)
+  // Non-loop callee and uncalled function stay completely unexpanded.
+  let bc = irct_fn_body(rel, "function l $put_cold(")
+  assert_eq(irct_count_sub(bc, "\n@_rci_fast_"), 0)
+  assert_eq(irct_count_sub(bc, "\n@_rcd_fast_"), 0)
+  let bd = irct_fn_body(rel, "function l $put_unreach(")
+  assert_eq(irct_count_sub(bd, "\n@_rci_fast_"), 0)
+  assert_eq(irct_count_sub(bd, "\n@_rcd_fast_"), 0)
+  // Cleanup-only (--profile=rc) never expands @flat_* blocks.
+  let dev = cleanup_native_rc_ssa(ssa)
+  assert_eq(irct_count_sub(dev, "\n@_rci_fast_"), 0)
+  assert_eq(irct_count_sub(dev, "\n@_rcd_fast_"), 0)
+  // Also make sure a @cln_ block with flat prefix is never expanded.
+  let cln_flat = put_1.replace("@flat_i_do_0", "@cln_flat_i_do_0")
+  let cln_rel = irc_release_ssa(driver + cln_flat, 0)
+  let cb = irct_fn_body(cln_rel, "function l $put_1hop(")
+  assert_eq(irct_count_sub(cb, "\n@_rci_fast_"), 1)
+  assert_eq(irct_count_sub(cb, "\n@_rcd_fast_"), 2)
+}
+
+///|
+test "inline_rc: bounded transitive loop-callee flat RC hits hop 3, rejects hop 4, caps at 12, and matches cuts" {
+  let driver =
+    #|export function l $feed(l %a, l %b, l %c, l %f, w %n) {
+    #|@entry
+    #|    jmp @hdr
+    #|@hdr
+    #|    %i =w phi @entry 0, @body %i1
+    #|    %lt =w csltw %i, %n
+    #|    jnz %lt, @body, @exit
+    #|@body
+    #|    %r =l call $byte(l %a, l %b, l %c, l %f)
+    #|    %i1 =w add %i, 1
+    #|    jmp @hdr
+    #|@exit
+    #|    ret %a
+    #|}
+    #|
+  // Straight-line no-RC no-jump wrapper -> hop 2 with jump -> hop 3 flat callee -> hop 4 flat callee.
+  let byte_fn =
+    #|function l $byte(l %a, l %b, l %c, l %f) {
+    #|@entry
+    #|    %r =l call $"ground:a>b"(l %a, l %b, l %c, l %f)
+    #|    ret %r
+    #|}
+    #|
+  let ground_fn =
+    #|function l $"ground:a>b"(l %a, l %b, l %c, l %f) {
+    #|@entry
+    #|    jnz %f, @t, @e
+    #|@t
+    #|    %r =l call $put_h3(l %a, l %b, l %c, l %f)
+    #|    ret %r
+    #|@e
+    #|    ret %a
+    #|}
+    #|
+  let put_h3 = irct_make_large_flat_fn("$put_h3", 14, 60, "$put_h4")
+  let put_h4 = irct_make_large_flat_fn("$put_h4", 4, 60, "$side_effect")
+  let ssa = driver + byte_fn + ground_fn + put_h3 + put_h4
+  let whole = irc_release_ssa(ssa, 0)
+  let b3 = irct_fn_body(whole, "function l $put_h3(")
+  // 14 reachable @flat_*_do_ sites capped at IRC_MAX_HOT_CALLEE_FLAT_SITES (12).
+  assert_eq(irct_count_sub(b3, "\n@_rci_fast_") + irct_count_sub(b3, "\n@_rcd_fast_"), 12)
+  assert_eq(irct_count_sub(b3, "\n@_rci_fast_"), 6)
+  assert_eq(irct_count_sub(b3, "\n@_rcd_fast_"), 6)
+  // Hop 4 stays completely unexpanded.
+  let b4 = irct_fn_body(whole, "function l $put_h4(")
+  assert_eq(irct_count_sub(b4, "\n@_rci_fast_"), 0)
+  assert_eq(irct_count_sub(b4, "\n@_rcd_fast_"), 0)
+  // Multi-range cuts join byte-for-byte identically to one-pass emission.
+  let cuts = irc_release_cuts(ssa, 0, 5)
+  let states : Array[IrcRangeState] = []
+  let names : Array[String] = []
+  let vals : Array[Int] = []
+  let callees : Array[String] = []
+  let edge_callers : Array[String] = []
+  let edge_callees : Array[String] = []
+  let mut r = 0
+  while r + 1 < cuts.length() {
+    let st = irc_release_range(ssa, cuts[r], cuts[r + 1], 0)
+    states.push(st)
+    for i in 0..<st.eff_names.length() {
+      names.push(st.eff_names[i])
+      vals.push(st.eff_vals[i])
+    }
+    for c in st.loop_callees {
+      callees.push(c)
+    }
+    for i in 0..<st.edge_callers.length() {
+      edge_callers.push(st.edge_callers[i])
+      edge_callees.push(st.edge_callees[i])
+    }
+    r = r + 1
+  }
+  let hot = irc_hot_callee_plan(names, vals, callees, edge_callers, edge_callees)
+  let joined = StringBuilder()
+  for st in states {
+    joined.write_string(irc_release_emit_range(ssa, st, hot))
+  }
+  assert_eq(joined.to_string(), whole)
+}
+
+///|
+test "inline_rc: cross-range 3-shard transitive flat RC matches one-pass byte for byte" {
+  let driver =
+    #|export function l $xr_driver(l %a, l %b, l %c, l %f, w %n) {
+    #|@entry
+    #|    jmp @hdr
+    #|@hdr
+    #|    %i =w phi @entry 0, @body %i1
+    #|    %lt =w csltw %i, %n
+    #|    jnz %lt, @body, @exit
+    #|@body
+    #|    %r =l call $xr_mid(l %a, l %b, l %c, l %f)
+    #|    %i1 =w add %i, 1
+    #|    jmp @hdr
+    #|@exit
+    #|    ret %a
+    #|}
+    #|
+  let mid_fn =
+    #|function l $xr_mid(l %a, l %b, l %c, l %f) {
+    #|@entry
+    #|    jnz %f, @t, @e
+    #|@t
+    #|    %r =l call $xr_target(l %a, l %b, l %c, l %f)
+    #|    ret %r
+    #|@e
+    #|    ret %a
+    #|}
+    #|
+  let target_fn = irct_make_large_flat_fn("$xr_target", 4, 60, "$side_effect")
+  let make_pad = fn(prefix : String, count : Int) -> String {
+    let sb = StringBuilder()
+    let mut i = 0
+    while i < count {
+      sb.write_string("# comment } { with \"quote\"\n")
+      sb.write_string("data $" + prefix + "_d" + i.to_string() + " = { b \"str } { #\", b 0 }\n")
+      sb.write_string("function l $" + prefix + "_" + i.to_string() + "(l %x) {\n@entry\n    call $ext_" + prefix + "_" + i.to_string() + "(l %x)\n    ret %x\n}\n")
+      i = i + 1
+    }
+    sb.to_string()
+  }
+  let ssa = driver + make_pad("p0", 24) + mid_fn + make_pad("p1", 24) + target_fn + make_pad("p2", 4)
+  let whole = irc_release_ssa(ssa, 0)
+  let cuts = irc_release_cuts(ssa, 0, 3)
+  assert_eq(cuts.length(), 4)
+  let pos_driver = ssa.index_of("export function l $xr_driver(")
+  let pos_mid = ssa.index_of("function l $xr_mid(")
+  let pos_target = ssa.index_of("function l $xr_target(")
+  // Loop caller in range 0, intermediate hop in range 1, target large function in range 2.
+  assert_true(cuts[0] <= pos_driver && pos_driver < cuts[1], "driver must land in range 0")
+  assert_true(cuts[1] <= pos_mid && pos_mid < cuts[2], "mid hop must land in range 1")
+  assert_true(cuts[2] <= pos_target && pos_target < cuts[3], "target must land in range 2")
+  let states : Array[IrcRangeState] = []
+  let names : Array[String] = []
+  let vals : Array[Int] = []
+  let callees : Array[String] = []
+  let edge_callers : Array[String] = []
+  let edge_callees : Array[String] = []
+  let mut r = 0
+  while r + 1 < cuts.length() {
+    let st = irc_release_range(ssa, cuts[r], cuts[r + 1], 0)
+    states.push(st)
+    for i in 0..<st.eff_names.length() {
+      names.push(st.eff_names[i])
+      vals.push(st.eff_vals[i])
+    }
+    for c in st.loop_callees {
+      callees.push(c)
+    }
+    for i in 0..<st.edge_callers.length() {
+      edge_callers.push(st.edge_callers[i])
+      edge_callees.push(st.edge_callees[i])
+    }
+    r = r + 1
+  }
+  let hot = irc_hot_callee_plan(names, vals, callees, edge_callers, edge_callees)
+  let mut saw_mid_hot = false
+  let mut saw_target_hot = false
+  for h in hot.hot {
+    if h == "$xr_mid" {
+      saw_mid_hot = true
+    } else if h == "$xr_target" {
+      saw_target_hot = true
+    }
+  }
+  let mut saw_mid_flat = false
+  let mut saw_target_flat = false
+  for f in hot.flat {
+    if f == "$xr_mid" {
+      saw_mid_flat = true
+    } else if f == "$xr_target" {
+      saw_target_flat = true
+    }
+  }
+  assert_true(saw_mid_hot && !saw_target_hot, "plan.hot must hold compact loop callee $xr_mid only")
+  assert_true(saw_target_flat && !saw_mid_flat, "plan.flat must hold transitive large callee $xr_target only")
+  let joined = StringBuilder()
+  let per_range = StringBuilder()
+  for st in states {
+    joined.write_string(irc_release_emit_range(ssa, st, hot))
+    let local_hot = irc_hot_callee_plan(
+      st.eff_names,
+      st.eff_vals,
+      st.loop_callees,
+      st.edge_callers,
+      st.edge_callees,
+    )
+    per_range.write_string(irc_release_emit_range(ssa, st, local_hot))
+  }
+  let joined_str = joined.to_string()
+  assert_eq(joined_str, whole)
+  let tgt_body = irct_fn_body(joined_str, "function l $xr_target(")
+  assert_eq(irct_count_sub(tgt_body, "\n@_rci_fast_"), 2)
+  assert_eq(irct_count_sub(tgt_body, "\n@_rcd_fast_"), 2)
+  assert_true(per_range.to_string() != whole, "per-range plans must miss cross-range flat edges")
+}
+
+///|
+test "inline_rc: loop-internal @flat_i_do_ site is not starved by pre-loop flat_site_cap" {
+  let driver =
+    #|export function l $driver_flat_loop(l %a, l %b, l %c, l %f, w %n) {
+    #|@entry
+    #|    jmp @hdr
+    #|@hdr
+    #|    %i =w phi @entry 0, @body %i1
+    #|    %lt =w csltw %i, %n
+    #|    jnz %lt, @body, @exit
+    #|@body
+    #|    %r =l call $put_flat_loop(l %a, l %b, l %c, l %f, w %n)
+    #|    %i1 =w add %i, 1
+    #|    jmp @hdr
+    #|@exit
+    #|    ret %a
+    #|}
+    #|
+  let sb = StringBuilder()
+  sb.write_string("function l $put_flat_loop(l %a, l %b, l %c, l %f, w %n) {\n@entry\n")
+  // Pad > 128 instructions so `need_cap` is active and tight-loop uncapped selection is exercised.
+  let mut p = 0
+  while p < 140 {
+    sb.write_string("    %p" + p.to_string() + " =w add " + p.to_string() + ", 1\n")
+    p = p + 1
+  }
+  // 14 reachable numeric non-loop @flat_i_do_ sites before the loop (> IRC_MAX_HOT_CALLEE_FLAT_SITES = 12).
+  let mut i = 0
+  while i < 14 {
+    let lbl = "@flat_i_do_" + i.to_string()
+    let ok = "@flat_i_ok_" + i.to_string()
+    sb.write_string("    jnz %f, " + ok + ", " + lbl + "\n")
+    sb.write_string(lbl + "\n    call $pion_rc_inc(l %a)\n    jmp " + ok + "\n")
+    sb.write_string(ok + "\n")
+    i = i + 1
+  }
+  // Tight inner loop containing a numeric @flat_i_do_ site; must expand unconditionally.
+  sb.write_string("    jmp @loop_hdr\n")
+  sb.write_string("@loop_hdr\n")
+  sb.write_string("    %li =w phi @flat_i_ok_13 0, @flat_i_ok_100 %li1\n")
+  sb.write_string("    %lc =w csltw %li, %n\n")
+  sb.write_string("    jnz %lc, @loop_body, @done\n")
+  sb.write_string("@loop_body\n")
+  sb.write_string("    jnz %f, @flat_i_ok_100, @flat_i_do_100\n")
+  sb.write_string("@flat_i_do_100\n")
+  sb.write_string("    call $pion_rc_inc(l %a)\n")
+  sb.write_string("    jmp @flat_i_ok_100\n")
+  sb.write_string("@flat_i_ok_100\n")
+  sb.write_string("    %li1 =w add %li, 1\n")
+  sb.write_string("    jmp @loop_hdr\n")
+  sb.write_string("@done\n")
+  sb.write_string("    ret %a\n}\n")
+  let rel = irc_release_ssa(driver + sb.to_string(), 0)
+  let fn_ssa = irct_fn_body(rel, "function l $put_flat_loop(")
+  // Pre-loop flat sites capped at 12; 12 and 13 stay out-of-line.
+  let pre_12 = irct_blk_body(fn_ssa, "@flat_i_do_12")
+  let pre_13 = irct_blk_body(fn_ssa, "@flat_i_do_13")
+  assert_true(pre_12.contains("call $pion_rc_inc(l %a)") && !pre_12.contains("@_rci_nn_"), pre_12)
+  assert_true(pre_13.contains("call $pion_rc_inc(l %a)") && !pre_13.contains("@_rci_nn_"), pre_13)
+  // Loop-internal @flat_i_do_100 must NOT be starved by flat_site_cap.
+  let loop_flat_blk = irct_blk_body(fn_ssa, "@flat_i_do_100")
+  assert_true(!loop_flat_blk.contains("call $pion_rc_inc(l %a)") && loop_flat_blk.contains("@_rci_nn_"), loop_flat_blk)
+  assert_eq(irct_count_sub(fn_ssa, "\n@_rci_fast_"), 13)
+}
+
+///|
+test "inline_rc: dead blocks in forward no-RC functions never propagate call edges" {
+  let driver =
+    #|export function l $fwd_driver(l %a, l %b, l %c, l %f, w %n) {
+    #|@entry
+    #|    jmp @hdr
+    #|@hdr
+    #|    %i =w phi @entry 0, @body %i1
+    #|    %lt =w csltw %i, %n
+    #|    jnz %lt, @body, @exit
+    #|@body
+    #|    %r1 =l call $mid_dead_lbl(l %a, l %b, l %c, l %f)
+    #|    %r2 =l call $mid_dead_after_ret(l %a, l %b, l %c, l %f)
+    #|    %r3 =l call $mid_live_single(l %a, l %b, l %c, l %f)
+    #|    %i1 =w add %i, 1
+    #|    jmp @hdr
+    #|@exit
+    #|    ret %a
+    #|}
+    #|
+  // Forward-only with unreachable @dead block skipped by jmp @done.
+  let mid_dead_lbl =
+    #|function l $mid_dead_lbl(l %a, l %b, l %c, l %f) {
+    #|@entry
+    #|    jmp @done
+    #|@dead
+    #|    %x =l call $big_dead_lbl(l %a, l %b, l %c, l %f)
+    #|    ret %x
+    #|@done
+    #|    ret %a
+    #|}
+    #|
+  // Single-block forward function with dead call placed after ret.
+  let mid_dead_after_ret =
+    #|function l $mid_dead_after_ret(l %a, l %b, l %c, l %f) {
+    #|@entry
+    #|    ret %a
+    #|    %x =l call $big_dead_ret(l %a, l %b, l %c, l %f)
+    #|    ret %x
+    #|}
+    #|
+  // Unquoted single-block fast-path wrapper must still propagate live edge.
+  let mid_live_single =
+    #|function l $mid_live_single(l %a, l %b, l %c, l %f) {
+    #|@entry
+    #|    %x =l call $big_live_single(l %a, l %b, l %c, l %f)
+    #|    ret %x
+    #|}
+    #|
+  let big_dead_lbl = irct_make_large_flat_fn("$big_dead_lbl", 2, 60, "$side_effect")
+  let big_dead_ret = irct_make_large_flat_fn("$big_dead_ret", 2, 60, "$side_effect")
+  let big_live_single = irct_make_large_flat_fn("$big_live_single", 2, 60, "$side_effect")
+  let rel = irc_release_ssa(
+    driver + mid_dead_lbl + mid_dead_after_ret + mid_live_single + big_dead_lbl + big_dead_ret + big_live_single,
+    0,
+  )
+  let b_dl = irct_fn_body(rel, "function l $big_dead_lbl(")
+  assert_eq(irct_count_sub(b_dl, "\n@_rci_fast_") + irct_count_sub(b_dl, "\n@_rcd_fast_"), 0)
+  let b_dr = irct_fn_body(rel, "function l $big_dead_ret(")
+  assert_eq(irct_count_sub(b_dr, "\n@_rci_fast_") + irct_count_sub(b_dr, "\n@_rcd_fast_"), 0)
+  let b_lv = irct_fn_body(rel, "function l $big_live_single(")
+  assert_eq(irct_count_sub(b_lv, "\n@_rci_fast_"), 1)
+  assert_eq(irct_count_sub(b_lv, "\n@_rcd_fast_"), 1)
+}
+
+///|
+test "inline_rc: large 14-block SCC suppresses @flat_i_do_1 inside cycle" {
+  let driver =
+    #|export function l $scc_driver(l %a, l %b, l %f, w %n) {
+    #|@entry
+    #|    jmp @hdr
+    #|@hdr
+    #|    %i =w phi @entry 0, @body %i1
+    #|    %lt =w csltw %i, %n
+    #|    jnz %lt, @body, @exit
+    #|@body
+    #|    %r =l call $big_scc(l %a, l %b, l %f)
+    #|    %i1 =w add %i, 1
+    #|    jmp @hdr
+    #|@exit
+    #|    ret %a
+    #|}
+    #|
+  // 14-block SCC (> max_small_scc_blocks = 12, branched so not giant linear cycle)
+  // containing @flat_i_do_1 inside the cycle plus a reachable outside-cycle @flat_i_do_2.
+  let sb = StringBuilder()
+  sb.write_string("function l $big_scc(l %a, l %b, l %f) {\n@entry\n")
+  let mut p = 0
+  while p < 60 {
+    sb.write_string("    %p" + p.to_string() + " =w add " + p.to_string() + ", 1\n")
+    p = p + 1
+  }
+  sb.write_string("    jnz %f, @flat_i_do_2, @s0\n")
+  sb.write_string("@flat_i_do_2\n    call $pion_rc_inc(l %a)\n    jmp @s0\n")
+  sb.write_string("@s0\n    jnz %f, @flat_i_do_1, @s2\n")
+  sb.write_string("@flat_i_do_1\n    call $pion_rc_inc(l %a)\n    jmp @s2\n")
+  let mut k = 2
+  while k < 13 {
+    sb.write_string("@s" + k.to_string() + "\n    jnz %f, @s" + (k + 1).to_string() + ", @s0\n")
+    k = k + 1
+  }
+  sb.write_string("@s13\n    jnz %f, @s0, @done\n@done\n    ret %a\n}\n")
+  let rel = irc_release_ssa(driver + sb.to_string(), 0)
+  let fn_ssa = irct_fn_body(rel, "function l $big_scc(")
+  let in_scc = irct_blk_body(fn_ssa, "@flat_i_do_1")
+  assert_true(in_scc.contains("call $pion_rc_inc(l %a)") && !in_scc.contains("@_rci_nn_"), in_scc)
+  let out_scc = irct_blk_body(fn_ssa, "@flat_i_do_2")
+  assert_true(!out_scc.contains("call $pion_rc_inc(l %a)") && out_scc.contains("@_rci_nn_"), out_scc)
+}
+
+///|
+test "inline_rc: irc_hot_callee_plan applies 48/49 threshold on every hop while preserving 3-hop walk" {
+  let names = ["$h1", "$h2_48", "$h2_49", "$h3_48", "$h3_49"]
+  let vals = [10, 48, 49, 48, 49]
+  let callees = ["$h1"]
+  let edge_callers = ["$h1", "$h1", "$h2_48", "$h2_48"]
+  let edge_callees = ["$h2_48", "$h2_49", "$h3_48", "$h3_49"]
+  let plan = irc_hot_callee_plan(names, vals, callees, edge_callers, edge_callees)
+  assert_eq(plan.hot.length(), 1)
+  assert_eq(plan.hot[0], "$h1")
+  let mut saw_h2_48 = false
+  let mut saw_h2_49 = false
+  let mut saw_h3_48 = false
+  let mut saw_h3_49 = false
+  for f in plan.flat {
+    if f == "$h2_48" {
+      saw_h2_48 = true
+    } else if f == "$h2_49" {
+      saw_h2_49 = true
+    } else if f == "$h3_48" {
+      saw_h3_48 = true
+    } else if f == "$h3_49" {
+      saw_h3_49 = true
+    }
+  }
+  assert_true(!saw_h2_48, "$h2_48 must not enter flat")
+  assert_true(saw_h2_49, "$h2_49 must enter flat")
+  assert_true(!saw_h3_48, "$h3_48 must not enter flat")
+  assert_true(saw_h3_49, "$h3_49 must enter flat through $h2_48")
+}
+
+///|
+test "inline_rc: flat RC budget overflow falls back to base loop expansion mask" {
+  let driver =
+    #|export function w $budget_driver(l %x, l %p, w %n) {
+    #|@entry
+    #|    jmp @hdr
+    #|@hdr
+    #|    %i =w phi @entry 0, @body %i1
+    #|    %lt =w csltw %i, %n
+    #|    jnz %lt, @body, @exit
+    #|@body
+    #|    %r =w call $budget_flat(l %x, l %p)
+    #|    %i1 =w add %i, 1
+    #|    jmp @hdr
+    #|@exit
+    #|    ret 0
+    #|}
+    #|
+  // With K=1057 loop blocks (1 inc + storel + 1 dec each), 2 params, @start, @done,
+  // plus outside-loop @flat_i_do_0 and @flat_i_ok_0 (1 inc):
+  //   base only: 1061 + 3 + 11*1057 = 12691, 2 + 3 + 20*1057 = 21145 -> 268,351,195 <= 2^28
+  //   with flat: 12696 * 21155 = 268,583,880 > 2^28 (must fall back to base only!)
+  let sb = StringBuilder()
+  sb.write_string("function w $budget_flat(l %x, l %p) {\n@start\n")
+  sb.write_string("    jnz %x, @flat_i_ok_0, @flat_i_do_0\n")
+  sb.write_string("@flat_i_do_0\n    call $pion_rc_inc(l %x)\n    jmp @flat_i_ok_0\n")
+  sb.write_string("@flat_i_ok_0\n")
+  let mut bi = 0
+  while bi < 1057 {
+    sb.write_string("@b" + bi.to_string() + "\n    call $pion_rc_inc(l %x)\n    storel %x, %p\n    call $pion_rc_dec(l %x)\n")
+    bi = bi + 1
+  }
+  sb.write_string("    jnz %x, @b0, @done\n@done\n    ret 0\n}\n")
+  let rel = irc_release_ssa(driver + sb.to_string(), 0)
+  let fn_ssa = irct_fn_body(rel, "function w $budget_flat(")
+  let flat_b = irct_blk_body(fn_ssa, "@flat_i_do_0")
+  assert_true(flat_b.contains("call $pion_rc_inc(l %x)") && !flat_b.contains("@_rci_nn_"), flat_b)
+  assert_eq(irct_count_sub(fn_ssa, "\n@_rci_fast_"), 1057)
+  assert_eq(irct_count_sub(fn_ssa, "\n@_rcd_fast_"), 1057)
+}
+
+///|
+test "inline_rc: inline_rc_tv remains green with flat RC labels present" {
+  let ssa =
+    #|export function l $tv_flat(l %a, l %b, l %f) {
+    #|@entry
+    #|    call $pion_rc_inc(l %a)
+    #|    jnz %f, @flat_i_ok_0, @flat_i_do_0
+    #|@flat_i_do_0
+    #|    call $pion_rc_dec(l %a)
+    #|    jmp @flat_i_ok_0
+    #|@flat_i_ok_0
+    #|    ret %b
+    #|}
+    #|
+  irctv_accepts(ssa, 0, 0, 0)
+}
+
+///|
+fn irct_make_padded_ss_fn(name : String, pad_insts : Int, extra_body : String, next_call : String) -> String {
+  let sb = StringBuilder()
+  sb.write_string("export function w " + name + "(l %p0, l %dyn) {\n@start\n")
+  sb.write_string("    %imm =l add $pion_str_1_hdr, 24\n")
+  let mut p = 0
+  while p < pad_insts {
+    sb.write_string("    %q" + p.to_string() + " =w add " + p.to_string() + ", 1\n")
+    p = p + 1
+  }
+  sb.write_string(extra_body)
+  if next_call.length() > 0 {
+    sb.write_string("    %nc =w call " + next_call + "(l %p0, l %dyn)\n")
+  }
+  sb.write_string("    ret 0\n}\n")
+  sb.to_string()
+}
+
+///|
+test "inline_rc: static-immortal pion_rc_slot_set expands in hot loop and 1-3 hop loop callees" {
+  let ssa =
+    #|export function w $driver(l %p0, l %dyn, w %n) {
+    #|@entry
+    #|    jmp @hdr
+    #|@hdr
+    #|    %i =w phi @entry 0, @body %i1
+    #|    %lt =w csltw %i, %n
+    #|    jnz %lt, @body, @exit
+    #|@body
+    #|    %im0 =l add $pion_str_0_hdr, 24
+    #|    call $pion_rc_slot_set(l %p0, l 160, l %im0)
+    #|    call $pion_rc_slot_set(l %p0, l 168, l 0)
+    #|    call $pion_rc_slot_set(l %p0, l 176, l %dyn)
+    #|    %r1 =w call $ss_h1(l %p0, l %dyn)
+    #|    %i1 =w add %i, 1
+    #|    jmp @hdr
+    #|@exit
+    #|    ret 0
+    #|}
+    #|export function w $ss_h1(l %p0, l %dyn) {
+    #|@start
+    #|    %im =l add $pion_none_hdr, 24
+    #|    call $pion_rc_slot_set(l %p0, l 8, l %im)
+    #|    call $pion_rc_slot_set(l %p0, l 16, l %dyn)
+    #|    %r2 =w call $ss_h2(l %p0, l %dyn)
+    #|    ret %r2
+    #|}
+    #|
+  let h2 = irct_make_padded_ss_fn(
+    "$ss_h2",
+    50,
+    "    call $pion_rc_slot_set(l %p0, l 24, l %imm)\n    call $pion_rc_slot_set(l %p0, l 32, l %dyn)\n",
+    "$ss_h3",
+  )
+  let h3 = irct_make_padded_ss_fn(
+    "$ss_h3",
+    50,
+    "    jnz %p0, @ok, @cln_0\n@cln_0\n    call $pion_rc_slot_set(l %p0, l 40, l %imm)\n    ret 0\n@ok\n    call $pion_rc_slot_set(l %p0, l 48, l %imm)\n",
+    "",
+  )
+  let cold =
+    #|export function w $ss_cold(l %p0, l %dyn) {
+    #|@start
+    #|    %imm =l add $pion_str_2_hdr, 24
+    #|    call $pion_rc_slot_set(l %p0, l 8, l %imm)
+    #|    call $pion_rc_slot_set(l %p0, l 16, l 0)
+    #|    ret 0
+    #|}
+    #|
+  let all = ssa + h2 + h3 + cold
+  // Phase 1 cleanup must leave pion_rc_slot_set completely untouched.
+  let clean = cleanup_native_rc_ssa(all)
+  assert_true(clean == all, "cleanup_native_rc_ssa must not modify pion_rc_slot_set")
+  let rel = irc_release_ssa(all, 0)
+  // Driver loop: "" and 0 expand to compact 2-block form (no %_rc_tid needed), %dyn stays call.
+  let f_drv = irct_fn_body(rel, "export function w $driver(")
+  assert_true(!f_drv.contains("%_rc_tid"), f_drv)
+  assert_true(f_drv.contains("@_ss_do_0") && f_drv.contains("%_ss_eq_0 =w ceql %_ss_o_0, %im0") && f_drv.contains("storel %im0, %_ss_p_0") && f_drv.contains("call $pion_rc_dec(l %_ss_o_0)"), f_drv)
+  assert_true(f_drv.contains("@_ss_do_1") && f_drv.contains("%_ss_eq_1 =w ceql %_ss_o_1, 0") && f_drv.contains("storel 0, %_ss_p_1") && f_drv.contains("call $pion_rc_dec(l %_ss_o_1)") && !f_drv.contains("@_rcd_fast_"), f_drv)
+  assert_true(f_drv.contains("call $pion_rc_slot_set(l %p0, l 176, l %dyn)"), f_drv)
+  assert_true(!f_drv.contains("call $pion_rc_slot_set(l %p0, l 160,"), f_drv)
+  // 1-hop hot callee ($ss_h1, 0 direct inc/dec): expands compactly without %_rc_tid, keeps %dyn.
+  let f_h1 = irct_fn_body(rel, "export function w $ss_h1(")
+  assert_true(!f_h1.contains("%_rc_tid") && f_h1.contains("@_ss_do_0") && f_h1.contains("%_ss_eq_0 =w ceql %_ss_o_0, %im") && f_h1.contains("call $pion_rc_dec(l %_ss_o_0)"), f_h1)
+  assert_true(f_h1.contains("call $pion_rc_slot_set(l %p0, l 16, l %dyn)"), f_h1)
+  // 2-hop & 3-hop flat callees (0 direct inc/dec): expand compactly without %_rc_tid, keep %dyn and @cln_0.
+  let f_h2 = irct_fn_body(rel, "export function w $ss_h2(")
+  assert_true(!f_h2.contains("%_rc_tid") && f_h2.contains("@_ss_do_0") && f_h2.contains("call $pion_rc_dec(l %_ss_o_0)"), f_h2)
+  assert_true(f_h2.contains("call $pion_rc_slot_set(l %p0, l 32, l %dyn)"), f_h2)
+  let f_h3 = irct_fn_body(rel, "export function w $ss_h3(")
+  assert_true(!f_h3.contains("%_rc_tid") && f_h3.contains("@_ss_do_0") && f_h3.contains("call $pion_rc_dec(l %_ss_o_0)"), f_h3)
+  let f_h3_cln = irct_blk_body(f_h3, "@cln_0")
+  assert_true(f_h3_cln.contains("call $pion_rc_slot_set(l %p0, l 40, l %imm)"), f_h3_cln)
+  // A cold function stays untouched.
+  let f_cold = irct_fn_body(rel, "export function w $ss_cold(")
+  assert_true(!f_cold.contains("@_ss_do_") && f_cold.contains("call $pion_rc_slot_set(l %p0, l 8, l %imm)"), f_cold)
+  // Standalone SSA with only pion_rc_slot_set and zero inc/dec stays unchanged when cold.
+  let solo = "export function w $solo(l %p0) {\n@s\n    call $pion_rc_slot_set(l %p0, l 8, l 0)\n    ret 0\n}\n"
+  assert_eq(irc_release_ssa(solo, 0), solo)
+}
+
+///|
+test "inline_rc: static-immortal pion_rc_slot_set enforces 6-site cap and budget fallback" {
+  let sb = StringBuilder()
+  sb.write_string("export function w $ss_cap(l %p0) {\n@entry\n    jmp @lp\n@lp\n    %im =l add $pion_str_0_hdr, 24\n")
+  let mut k = 0
+  while k < 8 {
+    sb.write_string("    call $pion_rc_slot_set(l %p0, l " + (k * 8).to_string() + ", l %im)\n")
+    k = k + 1
+  }
+  sb.write_string("    jnz %p0, @lp, @done\n@done\n    ret 0\n}\n")
+  let rel_cap = irc_release_ssa(sb.to_string(), 0)
+  assert_eq(irct_count_sub(rel_cap, "\n@_ss_do_"), 6)
+  assert_eq(irct_count_sub(rel_cap, "call $pion_rc_slot_set("), 2)
+
+  // Budget overflow fallback: 1057 loop blocks (12691 * 21145 <= 2^28) plus
+  // 2 slot_set sites (+4 blks, +6 tmps -> 12695 * 21151 > 2^28) keeps base RC expanded.
+  let bs = StringBuilder()
+  bs.write_string("function w $ss_budget(l %x, l %p) {\n@start\n")
+  bs.write_string("    jnz %x, @flat_i_ok_0, @flat_i_do_0\n")
+  bs.write_string("@flat_i_do_0\n    call $pion_rc_inc(l %x)\n    jmp @flat_i_ok_0\n")
+  bs.write_string("@flat_i_ok_0\n")
+  let mut bi = 0
+  while bi < 1057 {
+    bs.write_string("@b" + bi.to_string() + "\n    call $pion_rc_inc(l %x)\n    storel %x, %p\n    call $pion_rc_dec(l %x)\n")
+    if bi == 0 {
+      bs.write_string("    call $pion_rc_slot_set(l %p, l 8, l 0)\n")
+      bs.write_string("    call $pion_rc_slot_set(l %p, l 16, l 0)\n")
+    }
+    bi = bi + 1
+  }
+  bs.write_string("    jnz %x, @b0, @done\n@done\n    ret 0\n}\n")
+  let rel_b = irc_release_ssa(bs.to_string(), 0)
+  assert_true(rel_b.contains("call $pion_rc_slot_set(l %p, l 8, l 0)") && rel_b.contains("call $pion_rc_slot_set(l %p, l 16, l 0)") && !rel_b.contains("@_ss_do_"), rel_b)
+  assert_eq(irct_count_sub(rel_b, "\n@_rci_fast_"), 1057)
+  assert_eq(irct_count_sub(rel_b, "\n@_rcd_fast_"), 1057)
+}
+
+///|
+test "inline_rc: spans and line expanders match byte-for-byte for pion_rc_slot_set" {
+  let ssa =
+    #|export function w $ss_par(l %p0) {
+    #|@entry
+    #|    jnz %p0, @start, @alt
+    #|@start
+    #|    call $pion_rc_slot_set(l %p0, l 8, l 0)
+    #|    jmp @join
+    #|@alt
+    #|    jmp @join
+    #|@join
+    #|    %v =l phi @start 1, @alt 2
+    #|    ret %v
+    #|}
+    #|
+  let bstart = ssa.index_of("@entry")
+  let bend = ssa.index_of("}\n")
+  let (raw_s, raw_e, code) = irc_split_body_spans_and_code(ssa, bstart, bend, true)
+  let (lines, code2) = irc_split_body_and_code_range(ssa, bstart, bend, true)
+  let mask = Array::make(code.length(), false)
+  let mut i = 0
+  while i < code.length() {
+    if irc_parse_slot_set_call(code[i]) is Some(_) {
+      mask[i] = true
+    }
+    i = i + 1
+  }
+  let sb_span = StringBuilder()
+  irc_expand_fn_body_mask_spans(ssa, raw_s, raw_e, code, mask, sb_span)
+  let sb_line = StringBuilder()
+  irc_expand_fn_body_mask_code(lines, code2, mask, sb_line)
+  let out_s = sb_span.to_string()
+  assert_eq(out_s, sb_line.to_string())
+  assert_true(!out_s.contains("%_rc_tid"), out_s)
+  assert_true(out_s.contains("phi @_ss_end_0 1, @alt 2"), out_s)
+}

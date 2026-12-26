@@ -1,0 +1,320 @@
+///|
+/// Files whose slices need the same helpers: boxed enums, equality of types of
+/// one shape and of types that contain each other, functions taken as values.
+fn pkg_pack_test_texts() -> Array[String] {
+  let out = [
+    #|pub enum Paint { Flat(Int); Image(String); Clear }
+    #|pub enum Node { Leaf(Int); Text(String); Empty }
+    #|pub struct Words { a : Int; b : Int; c : Int; d : Double; e : Double }
+    #|#derive(Eq)
+    #|pub struct Left { a : Int; name : String }
+    #|#derive(Eq)
+    #|pub struct Right { b : Int; text : String }
+    #|#derive(Eq)
+    #|pub struct Holds { left : Option[Left]; right : Option[Right]; all : Array[Left] }
+    #|#derive(Eq)
+    #|pub struct Tagged { right : Right; n : Int; m : Int }
+    #|#derive(Eq)
+    #|pub enum Tree { End(Int); Fork(Branch, Branch) }
+    #|#derive(Eq)
+    #|pub struct Branch { to : Tree; back : Option[Tree]; n : Int }
+    #|pub struct Coin { mut n : Int; tag : Array[Int] }
+    #|pub impl Eq for Coin { fn equal(self : Coin, o : Coin) -> Bool { let mut i = self.n; while i > o.n { i = i - 3 }; i == o.n && self.tag.length() == o.tag.length() } }
+    #|pub fn coin(n : Int) -> Coin { let mut i = n; while i > 9 { i = i / 3 }; Coin::{ n: i, tag: [n] } }
+    #|let PAINTS : Array[Paint] = []
+    #|let NODES : Array[Node] = []
+    #|let WORDS : Array[Words] = []
+    #|pub fn paint(n : Int) -> Option[Paint] { let mut i = n; while i > 9 { i = i / 3 }; if i > 3 { Some(Image(n.to_string())) } else if i > 1 { Some(Flat(i)) } else { None } }
+    #|pub fn node(n : Int) -> Option[Node] { let mut i = n; while i > 9 { i = i / 3 }; if i > 3 { Some(Text(n.to_string())) } else if i > 1 { Some(Leaf(i)) } else { None } }
+    #|pub fn words(n : Int, m : Int) -> Words { let mut i = n; while i > 9 { i = i / 3 }; Words::{ a: i, b: m, c: n, d: 1.0, e: 2.0 } }
+    #|pub fn sums(n : Int, m : Int) -> (Int, Int, Int) { let mut i = n; while i > 9 { i = i / 3 }; (i, m, n) }
+    #|pub fn sums_of(f : (Int, Int) -> (Int, Int, Int), n : Int) -> Int { let mut i = n; while i > 9 { i = i / 3 }; let (a, b, c) = f(i, n); a + b + c }
+    #|pub fn through(f : (Int, Int) -> Words, n : Int) -> Int { let mut i = n; while i > 9 { i = i / 3 }; WORDS.push(f(i, n)); i }
+    ,
+  ]
+  // Each file asks for them in an order and among functions of its own.
+  let uses = [
+    "if Some(coin(n)) == Some(coin(s)) { s = s + 1 }", "if [coin(s)] == [coin(n)] { s = s + 1 }",
+    "match paint(n) { Some(p) => PAINTS.push(p); None => () }", "match node(n) { Some(p) => NODES.push(p); None => () }",
+    "s = s + through(words, n)", "s = s + sums_of(sums, n)",
+    "if Tagged::{ right: Right::{ b: n, text: \"z\" }, n, m: s } == Tagged::{ right: Right::{ b: s, text: \"y\" }, n: s, m: n } { s = s + 1 }", "if Some(Left::{ a: n, name: \"x\" }) == l { s = s + 1 }", "if Some(Right::{ b: n, text: \"y\" }) == r { s = s + 1 }",
+    "if Holds::{ left: l, right: r, all: [] } == h { s = s + 1 }", "if End(n) == t { s = s + 1 }", "if Some(End(n)) == b.back { s = s + 1 }", "if Branch::{ to: t, back: Some(t), n } == b { s = s + 1 }",
+  ]
+  for i in 0..<19 {
+    let sb = StringBuilder()
+    for k in 0..<3 {
+      sb.write_string("pub fn f" + i.to_string() + "_" + k.to_string() + "(n : Int, l : Option[Left], r : Option[Right], h : Holds, t : Tree, b : Branch) -> Int {\n  let mut s = n\n")
+      for q in 0..<(i + k) % 4 { sb.write_string("  s = s + (if n > " + q.to_string() + " { " + i.to_string() + " } else { s * 2 })\n") }
+      // Some ask in a loop.
+      for q in 0..<4 {
+        let use = uses[(i * 3 + k * 5 + q * (1 + i % 3 * 2)) % uses.length()]
+        sb.write_string(if (i + k) % 3 == 0 { "  for _ in 0..<n { " + use + " }\n" } else { "  " + use + "\n" })
+      }
+      sb.write_string("  s\n}\n")
+    }
+    out.push(sb.to_string())
+  }
+  out
+}
+
+///|
+struct PkgPackTest {
+  cr : CheckedPackage
+  units : PkgUnits
+  node : PkgNodeInput
+}
+
+///|
+fn pkg_pack_test_open(w : World, cache : String, texts : Array[String], deps~ : Array[ImportedPkg] = []) -> PkgPackTest {
+  let paths : Array[String] = []
+  for i in 0..<texts.length() { paths.push("f" + i.to_string() + ".pion") }
+  let (cr, _) = drv_tc(w, None, None, fn() { check_source_files_with_imports("p", paths, texts, deps, true) })
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let node = pkg_node_input_new("p", "", [], paths, texts)
+  let groups = qbe_pkg_groups(cr.pkg, cr.tc, true, "amd64_sysv", embed_table_empty(), hash=drv_sha256_str)
+  // As if an earlier build had left a record.
+  let units = PkgUnits::{ ..pkg_units_new(w, cache, "fp", "env", node, cr, groups, embed_table_empty(), None), old: ["-"] }
+  PkgPackTest::{ cr, units, node }
+}
+
+///|
+fn pkg_pack_test_make(t : PkgPackTest, unit : Int, slice : PkgSlice) -> QbeEmitResult {
+  let res = emit_qbe_package_multi_entry_target_opts_syms(
+    t.cr.pkg, t.cr.tc, true, false, [], false, "amd64_sysv", "", true, 0, false, groups=Some(t.units.groups), unit=unit, slice=Some(slice),
+  )
+  assert_eq(res.error_json, "")
+  res
+}
+
+///|
+fn pkg_pack_test_finish(ssa : String) -> String { inline_pion_native_rc_ssa_opts_metrics(ssa, 0, [], slice=true) }
+
+///|
+/// Without the blank lines, which a merge may drop.
+fn pkg_pack_test_lines(text : String) -> String {
+  let sb = StringBuilder()
+  for line in text.split("\n") { if line != "" { sb.write_string(line + "\n") } }
+  sb.to_string()
+}
+
+///|
+test "package slices: a helper that several slices define has one text, wherever they are cut" (w : World) {
+  let t = pkg_pack_test_open(w, "none", pkg_pack_test_texts())
+  let mut shared = 0
+  for size in [2, 12, 40] {
+    let all : Array[PkgSliceOut] = []
+    for unit in 0..<t.units.groups.files.length() {
+      let slices = qbe_pkg_slices(t.units.groups, unit, sizes=PkgSliceSizes::{ min: size, max: size * 3, unit: 0 })
+      assert_true(slices.length() > 1, "cut")
+      let parts : Array[PkgSliceOut] = []
+      for slice in slices {
+        let ssa = pkg_pack_test_finish(pkg_pack_test_make(t, unit, slice).ssa)
+        let part = PkgSliceOut::{ key: "", lines: "", simd: false, asks: [], sent: [], text: ssa, runs: [0, ssa.length()] }
+        parts.push(part)
+        all.push(part)
+      }
+      let made = pkg_slices_merge(parts)
+      for k, part in parts {
+        // Its own SSA is found again in the merged text and what was left out.
+        let sb = StringBuilder()
+        let runs = made.runs[k]
+        for i in 0..<runs.length() / 2 {
+          let (a, b) = (runs[2 * i], runs[2 * i + 1])
+          sb.write_string(if a < 0 { slice_str(made.extra, -1 - a, -1 - b) } else { slice_str(made.text, a, b) })
+        }
+        assert_eq(pkg_pack_test_lines(sb.to_string()), pkg_pack_test_lines(part.text))
+      }
+    }
+    // Also between the slices of different units.
+    let clash : Array[String] = []
+    shared = shared + pkg_slices_merge(all, clash=Some(clash)).extra.length()
+    assert_true(clash.length() == 0, "size " + size.to_string() + ": " + clash.join("\n====\n"))
+  }
+  assert_true(shared > 10000, "helpers are shared")
+}
+
+///|
+test "package slices: a loop around the call of a shared helper leaves its text alone" {
+  let helper =
+    #|function l $pion_shared(l %x) {
+    #|@start
+    #|    %n =l loadl %x
+    #|    jnz %n, @some, @none
+    #|@some
+    #|    call $pion_rc_inc(l %n)
+    #|    ret %n
+    #|@none
+    #|    ret 0
+    #|}
+    #|
+  let once = "export function l $once(l %x) {\n@start\n    %r =l call $pion_shared(l %x)\n    ret %r\n}\n"
+  let often = "export function l $often(l %x) {\n@start\n    jmp @loop\n@loop\n    %r =l call $pion_shared(l %x)\n    jnz %r, @loop, @end\n@end\n    ret %r\n}\n"
+  let part = fn(ssa : String) -> PkgSliceOut {
+    PkgSliceOut::{ key: "", lines: "", simd: false, asks: [], sent: [], text: ssa, runs: [0, ssa.length()] }
+  }
+  let clash : Array[String] = []
+  let _ = pkg_slices_merge([part(pkg_pack_test_finish(helper + once)), part(pkg_pack_test_finish(often + helper))], clash=Some(clash))
+  assert_true(clash.length() == 0, clash.join("\n"))
+  // Of lines that define nothing, each different one stays.
+  let bare = pkg_slices_merge([part("one\ntwo\n"), part("two\nthree\n")])
+  assert_eq((bare.text, bare.extra), ("one\ntwo\nthree\n", "two\n"))
+  // A whole unit has one text of it, and expands it.
+  let whole = part(inline_pion_native_rc_ssa_opts_metrics(often + helper, 0, []))
+  let _ = pkg_slices_merge([part(pkg_pack_test_finish(helper + once)), whole], clash=Some(clash))
+  assert_eq(clash.length(), 1)
+}
+
+///|
+/// The slices of file 0 by the functions in them, with their keys.
+fn pkg_pack_test_keys(w : World, text : String, max : Int) -> (Array[String], Array[String]) {
+  let show = "pub trait Show {\n  show(self : Self, sb : StringBuilder) -> Unit\n}\npub fn show[T : Show](v : T) -> String {\n  let sb = StringBuilder()\n  v.show(sb)\n  sb.to_string()\n}\n"
+  let fmt = drv_tc(w, None, None, fn() { check_source_files_with_imports("fmt", ["fmt.pion"], [show], [], true) }).0
+  let t = pkg_pack_test_open(w, "none", [text], deps=[ImportedPkg::{ name: "fmt", tc: fmt.tc }])
+  assert_true(!text.contains("#derive") || t.cr.pkg.files[0].decls.length() > t.cr.pkg.files[0].user_decls + 130, "derived")
+  let slices = qbe_pkg_slices(t.units.groups, 0, sizes=PkgSliceSizes::{ min: max, max, unit: 0 })
+  let names : Array[String] = []
+  for s in slices {
+    let sb = StringBuilder()
+    for seg in s.segs {
+      for di in seg.lo..<seg.hi { if t.cr.pkg.files[0].decls[di] is DFn(fd) { sb.write_string(" " + fd.name + " ") } }
+    }
+    names.push(sb.to_string())
+  }
+  let keys : Array[String] = []
+  for made in qbe_pkg_slice_inputs(t.units.groups, slices, [text]) { keys.push(made.0) }
+  (names, keys)
+}
+
+///|
+test "package slices: an edit changes the key of the slice it is in, however the source is laid out" (w : World) {
+  let sb = StringBuilder()
+  for i in 0..<70 { sb.write_string("#derive(Show)\npub enum D" + i.to_string() + " { X" + i.to_string() + "; Y" + i.to_string() + " }\n") }
+  let derived = sb.to_string()
+  let texts = [
+    // Several on a line.
+    "fn f1() -> Int { let _ = \"\u{e9}\u{e9}\u{e9}\u{e9}\"; 1 }; fn f2() -> Int { 2 }; fn f3() -> Int { 3 }\nfn f4() -> Int { 4 }\n",
+    // Attributes on the line, above it and apart.
+    "fn f1() -> Int { 1 }\n#no_io fn f2() -> Int { 2 }\n#no_io fn f3() -> Int { 3 }\n#no_io\n\n  // of f4\nfn f4() -> Int { 4 }\n",
+    // The end of one on the line of the next.
+    "fn f1() -> Int {\n  1 }; fn f2() -> Int {\n  2 }; #no_io fn f3() -> Int {\n  3 }\npub\nfn f4() -> Int { 4 }",
+    // More derived ones than any look back.
+    "import \"fmt\"\nfn f1() -> Int { 1 }\n" + derived + "fn f2() -> Int { 2 }\nfn f3() -> Int { 3 }\n" + derived.replace(" D", " E") + "fn f4() -> Int { 4 }\n",
+  ]
+  for i, text in texts {
+    for max in [1, 3] {
+      let (names, keys) = pkg_pack_test_keys(w, text, max)
+      assert_true(names.length() > 1, "cut")
+      for k in 1..<5 {
+        let n = k.to_string()
+        // The body, and what stands before the name.
+        for change in [(" " + n + " }", " 7 }"), ("\n  " + n + "\n", "\n  7\n"), ("  " + n + " }", "  7 }"), ("fn f" + n + "(", "fn  f" + n + "(")] {
+          let (find, put) = change
+          if !text.contains(find) { continue }
+          let (_, now) = pkg_pack_test_keys(w, text.replace(find, put), max)
+          assert_eq(now.length(), keys.length())
+          for q, name in names {
+            let at = "text " + i.to_string() + ", " + max.to_string() + " a slice, f" + n + ", slice" + name
+            if name.contains(" f" + n + " ") { assert_true(now[q] != keys[q], at) }
+            // At most the one after it too, or those of the same line, never those of what is derived.
+            else if (q == 0 || !names[q - 1].contains(" f" + n + " ")) && (i > 0 || name.contains(" f4 ")) { assert_true(now[q] == keys[q], at) }
+          }
+        }
+      }
+    }
+  }
+}
+
+///|
+test "package slices: a slice over several files notes the lines it writes of any of them" (w : World) {
+  let texts = ["pub fn at(n : Int, or~ : Int = panic(\"none\")) -> Int { let mut i = n; while i > 9 { i = i / 3 }; i + or }\n", "pub fn use(n : Int) -> Int { at(n) }\n"]
+  let t = pkg_pack_test_open(w, "none", texts)
+  let read = fn(segs : Array[PkgSliceSeg]) -> Bool {
+    let slice = PkgSlice::{ segs, reads_lines: [false] }
+    let _ = pkg_pack_test_make(t, 0, slice)
+    slice.reads_lines[0]
+  }
+  let a = PkgSliceSeg::{ file: 0, lo: 0, hi: 1 }
+  let b = PkgSliceSeg::{ file: 1, lo: 0, hi: 1 }
+  assert_eq(read([a]), false)
+  assert_eq(read([a, b]), true)
+}
+
+///|
+test "package pack: spares the slices an edit does not reach, and nothing when a byte of it is wrong" (w : World) {
+  let d = unit_recs_test_dir(w)
+  let _ = fs_mkdir_p(w, d + "/ssa")
+  let texts = pkg_pack_test_texts()
+  let sizes = PkgSliceSizes::{ min: 12, max: 36, unit: 0 }
+  // The unit's SSA and how many slices were made for it.
+  let build = fn(t : PkgPackTest) -> (String, Int) {
+    let made = AtomicInt::new(0)
+    let got = pkg_emit_sliced(w, t.units, 0, d, t.node.sources, fn(slice) {
+      let _ = made.fetch_add(1)
+      Ok(pkg_pack_test_make(t, 0, slice))
+    }, pkg_pack_test_finish, sizes=sizes)
+    match got { Ok(Some(res)) => (res.ssa, made.load()); _ => panic("not cut") }
+  }
+  let count = qbe_pkg_slices(pkg_pack_test_open(w, d, texts).units.groups, 0, sizes=sizes).length()
+  let (cold, first) = build(pkg_pack_test_open(w, d, texts))
+  assert_eq(first, count)
+  assert_eq(build(pkg_pack_test_open(w, d, texts)), (cold, 0))
+  let t = pkg_pack_test_open(w, d, texts)
+  let path = pkg_pack_file(d, t.units.recs_key, 0)
+  let whole = match fs_read(w, path) { Ok(s) => s; Err(e) => panic(e) }
+  assert_true(pkg_pack_parse(whole, t.units) is Some(_), "whole")
+  // One changed body: the slice with it, and those that ask about it.
+  let edited = texts.copy()
+  edited[2] = edited[2].replace("let mut s = n\n", "let mut s = n + 1\n")
+  let (warm, some) = build(pkg_pack_test_open(w, d, edited))
+  assert_true(some > 0 && some < count / 2, some.to_string() + " of " + count.to_string())
+  let _ = fs_remove(w, path)
+  assert_eq(build(pkg_pack_test_open(w, d, edited)), (warm, count))
+  // Every kind of damage to the pack of `texts`.
+  let n = whole.length()
+  let places = [0, 1, n / 3, n / 2, n - PKG_PACK_END - 1, n - PKG_PACK_END, n - PKG_PACK_END + 5, n - PKG_PACK_END + 15, n - 100, n - 40, n - 2]
+  for i in 0..<60 { places.push(n / 60 * i) }
+  for at in places {
+    let was = slice_str(whole, at, at + 1)
+    let bad = slice_str(whole, 0, at) + (if was == "1" { "2" } else { "1" }) + slice_str(whole, at + 1, n)
+    assert_true(pkg_pack_parse(bad, t.units) is None, "byte " + at.to_string())
+    if at > 0 { assert_true(pkg_pack_parse(slice_str(whole, 0, at), t.units) is None, "cut at " + at.to_string()) }
+  }
+  assert_true(pkg_pack_parse("", t.units) is None && pkg_pack_parse(whole + "\n", t.units) is None, "other lengths")
+  // A table that is not as written, under sums that fit it.
+  let ends = slice_str(whole, n - PKG_PACK_END, n)
+  let body = slice_str(ends, 1, 11).trim().to_int().unwrap_or(0)
+  let (ssa, table) = (slice_str(ends, 11, 21).trim().to_int().unwrap_or(0), slice_str(whole, body, n - PKG_PACK_END))
+  let signed = fn(find : String, put : String) -> Bool {
+    assert_true(table.contains(find), find)
+    let rest = slice_str(whole, ssa, body) + table.replace(find, put)
+    let text = slice_str(whole, 0, ssa) + rest + slice_str(ends, 0, 21) + drv_sha256_str(slice_str(whole, 0, ssa)) + drv_sha256_str(rest) + "\n"
+    pkg_pack_parse(text, t.units) is Some(_)
+  }
+  assert_true(signed("\nK", "\nK"), "signed")
+  assert_true(!signed("\nK" + t.units.keys.all, ""), "no `K` line")
+  assert_true(!signed("\t0\t 0 ", "\t0\t 0 0 "), "an odd number of ends")
+  assert_true(!signed("\t0\t 0 ", "\t0\t 9 0 0 "), "an end before its start")
+  // A damaged one is replaced.
+  let _ = fs_write(w, path, slice_str(whole, 0, n / 2) + "x" + slice_str(whole, n / 2 + 1, n))
+  assert_eq(build(pkg_pack_test_open(w, d, texts)), (cold, count))
+  assert_eq(build(pkg_pack_test_open(w, d, texts)), (cold, 0))
+  drv_rm_rf(w, d)
+}
+
+///|
+test "package pack: indexed with the package's record" (w : World) {
+  let d = unit_recs_test_dir(w)
+  let _ = fs_mkdir_p(w, d + "/new/ssa")
+  let pin = drv_cas_pin_open(w, d + "/new")
+  let key = "p" + sha256_hex("pkg")
+  for i in [0, 2] { let _ = fs_write(w, pkg_pack_file(d + "/new", key, i), "pack") }
+  let keys : Array[String] = []
+  let sizes : Array[Int64] = []
+  pkg_rec_save(w, d + "/new", pin, key + "  3\n" + PKG_REC_MAGIC, "k1", keys, sizes)
+  assert_eq(keys, ["usig:" + key, "pack:" + key + ".0", "pack:" + key + ".2"])
+  assert_eq(sizes[1], 4L)
+  for ek in keys { assert_true(pin.seen.contains(ek), ek) }
+  assert_true(drv_cas_is_sweepable_orphan_name("ssa", key + ".0.pack"), "sweepable")
+  drv_cas_pin_close(w, pin)
+  drv_rm_rf(w, d)
+}

@@ -1,0 +1,360 @@
+// Adversarial E2E suite for forwarded `mut` parameters and borrowed lets passed
+// beside them: each case rebinds or overwrites the `mut` side (or the field a
+// borrow reads), then reads the other argument through a runtime string
+// concatenation, so an unsound elision is a heap-use-after-free under ASan.
+// (`f(mut x, x)` itself is E_VERIFY_ALIASING, so aliases go through a `let`.)
+
+struct K {
+  mut f : String
+  mut g : String
+  imm : String
+}
+
+struct Box2 {
+  mut mask : String
+  key : String
+}
+
+fn mk(tag : String, i : Int) -> String {
+  tag + "-" + i.to_string() + "-payload-0123456789abcdefghijklmnop"
+}
+
+fn rd(s : String) -> Int {
+  let t = s + "!"
+  t.length()
+}
+
+// 1. let a = buf; f(mut buf, a); f forwards g(mut x, y); g rebinds x.
+fn a1_g(mut x : String, y : String) -> Int {
+  x = mk("a1g", 1)
+  rd(y) * 3 + rd(x)
+}
+
+fn a1_f(mut x : String, y : String) -> Int {
+  a1_g(mut x, y) + rd(y)
+}
+
+// 2. f(mut x, y) passes `let a = x` beside `mut x` to g; g rebinds then reads a.
+fn a2_g(mut x : String, a : String) -> Int {
+  x = mk("a2g", 2)
+  rd(a) * 5 + rd(x)
+}
+
+fn a2_f(mut x : String, y : String) -> Int {
+  let a = x
+  a2_g(mut x, a) + rd(a) + rd(y)
+}
+
+// 3. Borrowed lets of the forwarded parameter itself (whole, view, field).
+fn a3_g(mut x : String, i : Int) -> Int {
+  x = mk("a3g", i)
+  rd(x)
+}
+
+fn a3_f(mut x : String) -> Int {
+  let sv = x.as_view()
+  let w = x
+  let r = a3_g(mut x, 3)
+  r + sv.length() + rd(w) + rd(x)
+}
+
+fn a3_k(mut k : K, mut x : String) -> Int {
+  let a = k.f
+  let r = a3_g(mut x, 31) + rd(a)
+  k = K::{ f: mk("a3k", 32), g: k.g, imm: k.imm }
+  r + rd(a) + rd(k.f)
+}
+
+// 4. Recursive forwarding, rebinding half way down, reading after return.
+fn rec(mut x : String, n : Int) -> Int {
+  if n == 0 { return rd(x) }
+  if n == 3 { x = mk("rec", n) }
+  let r = rec(mut x, n - 1)
+  r + rd(x)
+}
+
+// 5. Borrowed `mut`-field lets beside `mut` arguments whose callee overwrites
+//    that very field (through another variable naming the same object), drops
+//    it, or rebinds the `mut` slot.
+fn set_f(mut x : String, k2 : K, i : Int) -> Int {
+  k2.f = mk("setf", i)
+  x = mk("setx", i)
+  rd(x)
+}
+
+fn b5(k : K, mut x : String) -> Int {
+  let a = k.f
+  let r = set_f(mut x, k, 5)
+  r + rd(a) + rd(k.f)
+}
+
+fn use_a(mut x : String, a : String, k2 : K) -> Int {
+  k2.f = mk("usea", 6)
+  x = x + "|"
+  rd(a) + rd(x)
+}
+
+fn b6(k : K, mut x : String) -> Int {
+  let a = k.f
+  use_a(mut x, a, k)
+}
+
+fn rebind_only(mut x : String, a : String) -> Int {
+  x = mk("rb", 7)
+  rd(a) + rd(x)
+}
+
+fn b7(k : K, mut x : String) -> Int {
+  let a = k.g
+  rebind_only(mut x, a)
+}
+
+// 5b. The same with the `mut` argument a field place or a closure-captured local.
+fn b8(mut k : K) -> Int {
+  let a = k.f
+  rebind_only(mut k.f, a) + rd(a) + rd(k.f)
+}
+
+fn b9(k : K, s : String) -> Int {
+  let mut c = s + "c"
+  let bump = fn() { c = c + "d" }
+  bump()
+  let a = k.g
+  let r = rebind_only(mut c, a)
+  bump()
+  r + rd(c) + rd(a)
+}
+
+// 5c. Array element borrowed beside a `mut` alias of the same array.
+fn arr_set(mut other : Array[String], a : String, i : Int) -> Int {
+  other[0] = mk("arr", i)
+  rd(a) + other.length()
+}
+
+fn arr_clear(mut other : Array[String], a : String) -> Int {
+  other.clear()
+  other = [mk("arrc", 9)]
+  rd(a) + rd(other[0])
+}
+
+fn b10(arr : Array[String]) -> Int {
+  let mut other = arr
+  let x = arr[0]
+  let r = arr_set(mut other, x, 10)
+  let y = arr[0]
+  r + arr_clear(mut other, y) + rd(x) + rd(y) + arr.length()
+}
+
+// 5d. Match bindings beside `mut` arguments whose callee overwrites the matched
+//     field or rebinds the scrutinee's root.
+enum E {
+  V(String)
+  N
+}
+
+struct M {
+  mut e : E
+}
+
+fn m_set(mut x : String, m2 : M, p : String, i : Int) -> Int {
+  m2.e = E::N
+  x = mk("mset", i)
+  rd(p) + rd(x)
+}
+
+fn d1(m : M, mut x : String) -> Int {
+  match m.e {
+    E::V(p) => m_set(mut x, m, p, 1) + rd(p)
+    E::N => 0
+  }
+}
+
+fn m_rebind(mut m : M, p : String) -> Int {
+  m = M::{ e: E::N }
+  rd(p) + (if m.e is E::N { 1 } else { 0 })
+}
+
+fn d2(mut m : M) -> Int {
+  match m.e {
+    E::V(p) => m_rebind(mut m, p) + rd(p)
+    E::N => 0
+  }
+}
+
+// 5e. Array element borrowed beside a `mut` alias the callee only rebinds.
+fn arr_rebind(mut other : Array[String], a : String, i : Int) -> Int {
+  other = [mk("arrr", i)]
+  rd(a) + rd(other[0])
+}
+
+fn b11(arr : Array[String]) -> Int {
+  let mut other = arr
+  let x = arr[1]
+  arr_rebind(mut other, x, 11) + rd(x) + arr.length()
+}
+
+// 6. `let mut tmp = self.mask`, `mut self.mask` beside `self.key`.
+fn mask_into(key : String, mut dst : String, i : Int) -> Int {
+  dst = key + "-" + i.to_string()
+  rd(dst)
+}
+
+fn c1(b : Box2) -> Int {
+  let mut tmp = b.mask
+  let r = mask_into(b.key, mut tmp, 1)
+  r + rd(tmp) + rd(b.mask)
+}
+
+fn c2(mut b : Box2) -> Int {
+  let m = b.mask
+  let r = mask_into(b.key, mut b.mask, 2)
+  r + rd(m) + rd(b.mask)
+}
+
+// 7. `mut` Option / Result / generic / Array / struct parameters forwarded.
+fn o_leaf(mut o : Option[String], i : Int) -> Int {
+  match o {
+    Some(s) => {
+      let n = rd(s)
+      o = if i % 2 == 0 { None } else { Some(mk("o", i)) }
+      n
+    }
+    None => {
+      o = Some(mk("o0", i))
+      1
+    }
+  }
+}
+
+fn o_fwd(mut o : Option[String], i : Int) -> Int {
+  o_leaf(mut o, i)
+}
+
+fn r_leaf(mut r : Result[String, String], i : Int) -> Int {
+  let n = match r {
+    Ok(s) => rd(s)
+    Err(e) => rd(e) * 2
+  }
+  r = if i % 3 == 0 { Err(mk("err", i)) } else { Ok(mk("ok", i)) }
+  n
+}
+
+fn r_fwd(mut r : Result[String, String], i : Int) -> Int {
+  r_leaf(mut r, i)
+}
+
+fn g_leaf[T](mut x : T, y : T) -> Unit {
+  x = y
+}
+
+fn g_fwd[T](mut x : T, y : T) -> Unit {
+  g_leaf(mut x, y)
+}
+
+fn arr_leaf(mut a : Array[String], i : Int) -> Int {
+  a.push(mk("al", i))
+  if a.length() > 3 { a = [mk("ar", i)] }
+  a.length()
+}
+
+fn arr_fwd(mut a : Array[String], i : Int) -> Int {
+  let first = a[0]
+  arr_leaf(mut a, i) + rd(first)
+}
+
+struct Holder {
+  mut items : Array[String]
+  mut k : K
+}
+
+fn h_leaf(mut h : Holder, i : Int) -> Int {
+  let old = h.k.f
+  h.k = K::{ f: mk("hk", i), g: h.k.g, imm: h.k.imm }
+  h.items.push(mk("hi", i))
+  rd(old) + h.items.length()
+}
+
+fn h_fwd(mut h : Holder, i : Int) -> Int {
+  let f0 = h.k.f
+  h_leaf(mut h, i) + rd(f0)
+}
+
+pub fn main(world : World) -> Int {
+  let mut acc = 0
+
+  let mut buf = mk("a1buf", 1)
+  let a1 = buf
+  acc = acc + a1_f(mut buf, a1)
+  acc = acc + rd(a1) + rd(buf)
+
+  let mut x2 = mk("a2x", 2)
+  acc = acc + a2_f(mut x2, mk("a2y", 2)) + rd(x2)
+
+  let mut x3 = mk("a3x", 3)
+  acc = acc + a3_f(mut x3) + rd(x3)
+  let mut k3 = K::{ f: mk("k3f", 3), g: mk("k3g", 3), imm: mk("k3i", 3) }
+  acc = acc + a3_k(mut k3, mut x3) + rd(k3.f) + rd(x3)
+
+  let mut x4 = mk("rec0", 4)
+  acc = acc + rec(mut x4, 6) + rd(x4)
+
+  let k5 = K::{ f: mk("k5f", 5), g: mk("k5g", 5), imm: mk("k5i", 5) }
+  let mut x5 = mk("x5", 5)
+  for _ in 0..<3 {
+    acc = acc + b5(k5, mut x5)
+    acc = acc + b6(k5, mut x5)
+    acc = acc + b7(k5, mut x5)
+    let mut k8 = k5
+    acc = acc + b8(mut k8) + rd(k8.f)
+    acc = acc + b9(k5, x5)
+  }
+  acc = acc + rd(x5) + rd(k5.f) + rd(k5.g)
+
+  let arr = [mk("e0", 10), mk("e1", 11)]
+  acc = acc + b10(arr) + arr.length()
+  let arr11 = [mk("f0", 19), mk("f1", 19)]
+  acc = acc + b11(arr11) + rd(arr11[1])
+
+  let m1 = M::{ e: E::V(mk("m1", 17)) }
+  let mut x6 = mk("x6", 17)
+  acc = acc + d1(m1, mut x6) + d1(m1, mut x6) + rd(x6)
+  let mut m2 = M::{ e: E::V(mk("m2", 18)) }
+  acc = acc + d2(mut m2) + d2(mut m2)
+
+  let mut b = Box2::{ mask: mk("mask", 12), key: mk("key", 12) }
+  acc = acc + c1(b)
+  acc = acc + c2(mut b)
+  acc = acc + c1(b) + rd(b.mask)
+
+  let mut o : Option[String] = Some(mk("o", 13))
+  let mut r : Result[String, String] = Ok(mk("r", 13))
+  for i in 0..<6 {
+    acc = acc + o_fwd(mut o, i) + r_fwd(mut r, i)
+  }
+  match o {
+    Some(s) => acc = acc + rd(s)
+    None => acc = acc + 1
+  }
+
+  let mut gs = mk("gs", 14)
+  let gy = mk("gy", 14)
+  g_fwd(mut gs, gy)
+  let mut gi = 3
+  g_fwd(mut gi, 9)
+  acc = acc + rd(gs) + rd(gy) + gi
+
+  let mut av = [mk("av", 15)]
+  for i in 0..<5 {
+    acc = acc + arr_fwd(mut av, i)
+  }
+  acc = acc + rd(av[0])
+
+  let mut h = Holder::{ items: [], k: K::{ f: mk("h0", 16), g: mk("hg", 16), imm: mk("hi0", 16) } }
+  for i in 0..<3 {
+    acc = acc + h_fwd(mut h, i)
+  }
+  acc = acc + rd(h.k.f) + h.items.length()
+
+  io_println(world, "rc_mut_param_forward ok:" + acc.to_string())
+  0
+}

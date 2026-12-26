@@ -1,0 +1,402 @@
+// Adversarial E2E suite for the `mut`-local / `mut`-field RC elisions:
+//   A. a plain `let mut` local is not snapshotted before a later heap-writing
+//      argument, while one a closure captures (and may rewrite) still is;
+//   B. a `mut` field read as a call argument is retained only when the callee
+//      may write that field (aliasing parameter, closure, unknown callee);
+//   C. a `let mut` local the arms never reassign anchors `match` / `if is`
+//      bindings without a retain, and stops anchoring once an arm rebinds it;
+//   B'. a later argument of the same call that runs a custom `Eq` keeps the pin;
+//   A'. a later string interpolation that writes keeps the snapshot.
+// Every case rebinds the source and then reads the old value through a runtime
+// string concatenation, so an unsound elision is a heap-use-after-free under ASan.
+
+struct Box {
+  mut mf : String
+  f : String
+  mut n : Int
+}
+
+struct Node {
+  v : String
+  mut next : Option[Node]
+}
+
+fn mk(tag : String, i : Int) -> String {
+  tag + "-" + i.to_string() + "-payload-0123456789abcdefghijklmnop"
+}
+
+fn rd(s : String) -> Int {
+  let t = s + "!"
+  t.length()
+}
+
+fn two(a : String, b : Int) -> Int {
+  rd(a) * 3 + b
+}
+
+fn grow(arr : Array[String], i : Int) -> Int {
+  arr.push(mk("grow", i))
+  arr.length()
+}
+
+// --- A: evaluation-order snapshots of `let mut` locals ---------------------
+
+// A1. A closure captures `x` and rewrites it inside a later argument: `two`
+//     must still see the old `x`, alive.
+fn a1(n : Int) -> Int {
+  let mut x = mk("a1", n)
+  let bump = fn() -> Int {
+    x = mk("a1new", n)
+    7
+  }
+  let r = two(x, bump())
+  r * 2 + rd(x)
+}
+
+// A2. Plain `let mut` local before a heap-writing argument: no snapshot needed.
+fn a2(arr : Array[String], n : Int) -> Int {
+  let mut x = mk("a2", n)
+  let r = two(x, grow(arr, n))
+  x = x + "|"
+  r + rd(x)
+}
+
+// A3. The later argument rebinds `x` through a block.
+fn a3(n : Int) -> Int {
+  let mut x = mk("a3", n)
+  let r = two(x, { x = mk("a3new", n); rd(x) })
+  r + rd(x)
+}
+
+fn reb(mut s : String, n : Int) -> Int {
+  s = mk("reb", n)
+  rd(s)
+}
+
+// A4. The later argument passes `x` as `mut` and the callee rebinds it.
+fn a4(n : Int) -> Int {
+  let mut x = mk("a4", n)
+  let r = two(x, reb(mut x, n))
+  r + rd(x)
+}
+
+fn set_mf(b : Box, n : Int) -> Int {
+  b.mf = mk("set_mf", n)
+  b.n = b.n + 1
+  b.n
+}
+
+// A5. A `mut` field of a `let mut` local, then a later argument overwrites it.
+fn a5(n : Int) -> Int {
+  let mut b = Box::{ mf: mk("a5", n), f: mk("a5f", n), n: 0 }
+  let r = two(b.mf, set_mf(b, n))
+  b.n = b.n + 1
+  r + rd(b.mf) + b.n
+}
+
+// --- B: call-time pins of `mut` fields -------------------------------------
+
+fn pure_len(s : String, k : Int) -> Int {
+  rd(s) + k
+}
+
+// B1. Callee never writes `Box.mf`: no pin.
+fn b1(b : Box) -> Int {
+  pure_len(b.mf, b.n)
+}
+
+// B2. Callee overwrites `Box.mf` through an aliasing parameter and then reads
+//     the old field value it was handed.
+fn clobber(s : String, other : Box, n : Int) -> Int {
+  other.mf = mk("clobber", n)
+  rd(s) * 5 + rd(other.mf)
+}
+
+fn b2(b : Box, n : Int) -> Int {
+  clobber(b.mf, b, n)
+}
+
+// B3. Callee releases the field through a nested call.
+fn clobber_deep(s : String, other : Box, n : Int) -> Int {
+  let _ = set_mf(other, n)
+  rd(s) * 7 + rd(other.mf)
+}
+
+fn b3(b : Box, n : Int) -> Int {
+  clobber_deep(b.mf, b, n)
+}
+
+// B4. Indirect call through a closure that overwrites the field.
+fn b4(b : Box, n : Int) -> Int {
+  let f = fn(s : String) -> Int {
+    b.mf = mk("b4clo", n)
+    rd(s) * 11
+  }
+  f(b.mf) + rd(b.mf)
+}
+
+// B5. Callee writes another field only: the pinned value stays alive anyway.
+fn bump_n(s : String, other : Box) -> Int {
+  other.n = other.n + 1
+  rd(s) + other.n
+}
+
+fn b5(b : Box) -> Int {
+  bump_n(b.mf, b)
+}
+
+// B6. Callee replaces a `mut` node link the argument hangs off.
+fn cut(v : Option[Node], head : Node) -> Int {
+  head.next = None
+  match v {
+    Some(nd) => rd(nd.v) * 13
+    None => 1
+  }
+}
+
+fn b6(n : Int) -> Int {
+  let tail = Node::{ v: mk("b6tail", n), next: None }
+  let head = Node::{ v: mk("b6head", n), next: Some(tail) }
+  cut(head.next, head)
+}
+
+// --- C: `let mut` locals as match / `if is` anchors -------------------------
+
+// C1. Arms never rebind `opt`: bindings borrow its payload.
+fn c1(n : Int) -> Int {
+  let mut opt : Option[String] = Some(mk("c1", n))
+  let mut acc = 0
+  if opt is Some(x) {
+    acc = acc + rd(x)
+  }
+  match opt {
+    Some(x) => acc = acc + rd(x) * 2
+    None => ()
+  }
+  opt = None
+  acc + (if opt is None { 1 } else { 0 })
+}
+
+// C2. The arm rebinds `opt` before reading the binding.
+fn c2(n : Int) -> Int {
+  let mut opt : Option[String] = Some(mk("c2", n))
+  if opt is Some(x) {
+    opt = None
+    return rd(x) * 3
+  }
+  0
+}
+
+fn clear(mut o : Option[String]) -> Unit {
+  o = None
+}
+
+// C3. The arm hands `opt` to a `mut` parameter that clears it.
+fn c3(n : Int) -> Int {
+  let mut opt : Option[String] = Some(mk("c3", n))
+  match opt {
+    Some(x) => {
+      clear(mut opt)
+      rd(x) * 5
+    }
+    None => 0
+  }
+}
+
+// C4. List walk rebinding the scrutinee inside the arm, with a nested match
+//     that does not.
+fn c4(n : Int) -> Int {
+  let mut head : Option[Node] = None
+  let mut i = 0
+  while i < n {
+    head = Some(Node::{ v: mk("c4", i), next: head })
+    i = i + 1
+  }
+  let mut cur = head
+  head = None
+  let mut acc = 0
+  while true {
+    match cur {
+      Some(nd) => {
+        match nd.next {
+          Some(nx) => acc = acc + rd(nx.v)
+          None => acc = acc + 1
+        }
+        cur = nd.next
+        acc = acc + rd(nd.v)
+      }
+      None => break
+    }
+  }
+  acc
+}
+
+// C5. The match writes its value back into the scrutinee.
+fn c5(n : Int) -> Int {
+  let mut opt : Option[String] = Some(mk("c5", n))
+  opt = match opt {
+    Some(x) => Some(x + "+c5")
+    None => None
+  }
+  match opt {
+    Some(x) => rd(x)
+    None => 0
+  }
+}
+
+// C6. Rebinding in a loop around a non-rebinding arm, with an early return.
+fn c6(n : Int) -> Int {
+  let mut opt : Option[String] = None
+  let mut acc = 0
+  let mut i = 0
+  while i < n {
+    opt = Some(mk("c6", i))
+    if opt is Some(x) {
+      if i == n - 1 {
+        return acc + rd(x)
+      }
+      acc = acc + rd(x)
+    }
+    i = i + 1
+  }
+  acc
+}
+
+// C7. Result scrutinee, the error arm rebinds it.
+fn c7(n : Int) -> Int {
+  let mut r : Result[String, String] = if n % 2 == 0 { Ok(mk("c7ok", n)) } else { Err(mk("c7err", n)) }
+  match r {
+    Ok(v) => rd(v)
+    Err(e) => {
+      r = Ok(mk("c7fix", n))
+      rd(e) * 2
+    }
+  }
+}
+
+// --- B': later arguments of the same call run user code --------------------
+
+// `equal` overwrites `target.mf` while the earlier argument `b.mf` is read but
+// not yet passed: its pin must survive although the callee itself is pure.
+struct Probe {
+  id : Int
+  target : Box
+}
+
+impl Eq for Probe {
+  fn equal(self : Probe, other : Probe) -> Bool {
+    self.target.mf = mk("probe", self.id)
+    self.id == other.id
+  }
+}
+
+// Recursion keeps the calls out of line (and `mk_box` returns a fresh box whose
+// `mf` it alone owns, RC 1).
+fn mk_box(i : Int) -> Box {
+  if i < 0 { return mk_box(0 - i) }
+  Box::{ mf: mk("mkbox", i), f: mk("mkboxf", i), n: i }
+}
+
+fn pure_eqf(s : String, eq : Bool) -> Int {
+  if s.length() < 0 { return pure_eqf(s, !eq) }
+  rd(s) * 17 + (if eq { 1 } else { 2 })
+}
+
+fn pure_pair(s : String, eq : Bool) -> (Int, String) {
+  if s.length() < 0 { return pure_pair(s, !eq) }
+  (rd(s), s + (if eq { "=" } else { "!" }))
+}
+
+fn pure_opt(o : Option[String], eq : Bool) -> Int {
+  if eq && false { return pure_opt(None, eq) }
+  match o {
+    Some(s) => rd(s) * 19 + (if eq { 1 } else { 2 })
+    None => 0
+  }
+}
+
+fn e1(i : Int) -> Int {
+  let b = mk_box(i)
+  let p1 = Probe::{ id: 1, target: b }
+  let p2 = Probe::{ id: 1, target: b }
+  pure_eqf(b.mf, p1 == p2) + rd(b.mf)
+}
+
+fn e2(i : Int) -> Int {
+  let b = mk_box(i)
+  let p1 = Probe::{ id: 2, target: b }
+  let p2 = Probe::{ id: 3, target: b }
+  pure_eqf(b.mf, Some(p1) == Some(p2)) + rd(b.mf)
+}
+
+fn e3(i : Int) -> Int {
+  let b = mk_box(i)
+  let a1 = [Probe::{ id: 4, target: b }]
+  let a2 = [Probe::{ id: 4, target: b }]
+  pure_eqf(b.mf, a1 == a2) + rd(b.mf)
+}
+
+fn e4(i : Int) -> Int {
+  let b = mk_box(i)
+  let p1 = Probe::{ id: 5, target: b }
+  let p2 = Probe::{ id: 5, target: b }
+  let (x, y) = pure_pair(b.mf, p1 == p2)
+  x + rd(y) + rd(b.mf)
+}
+
+fn e5(i : Int) -> Int {
+  let b = mk_box(i)
+  let p1 = Probe::{ id: 6, target: b }
+  let p2 = Probe::{ id: 7, target: b }
+  pure_opt(Some(b.mf), p1 == p2) + rd(b.mf)
+}
+
+fn e6(i : Int) -> Int {
+  let b = mk_box(i)
+  let p1 = Probe::{ id: 8, target: b }
+  let p2 = Probe::{ id: 8, target: b }
+  pure_eqf(b.mf, true && (p1 == p2)) + rd(b.mf)
+}
+
+// --- A': string interpolation in a later argument --------------------------
+
+fn pair(a : String, b : String) -> Int {
+  if a.length() < 0 { return pair(b, a) }
+  rd(a) * 7 + rd(b)
+}
+
+fn i1(n : Int) -> Int {
+  let mut x = mk("i1", n)
+  let r = pair(x, "interp-\{{ x = mk("i1new", n); 1 }}")
+  r + rd(x)
+}
+
+fn i2(n : Int) -> Int {
+  let mut y = mk("i2", n)
+  let bump = fn() -> Int {
+    y = mk("i2new", n)
+    2
+  }
+  let r = pair(y, "interp-\{bump()}")
+  r + rd(y)
+}
+
+fn i3(n : Int) -> Int {
+  let bx = mk_box(n)
+  let r = pair(bx.mf, "interp-\{set_mf(bx, n)}")
+  r + rd(bx.mf)
+}
+
+pub fn main(world : World) -> Int {
+  let mut acc = 0
+  let arr : Array[String] = []
+  acc = acc + a1(1) + a2(arr, 2) + a3(3) + a4(4) + a5(5)
+  let b = Box::{ mf: mk("box", 0), f: mk("boxf", 0), n: 0 }
+  acc = acc + b1(b) + b2(b, 1) + b3(b, 2) + b4(b, 3) + b5(b) + b6(4) + b1(b)
+  acc = acc + c1(1) + c2(2) + c3(3) + c4(5) + c5(5) + c6(4) + c7(2) + c7(3)
+  acc = acc + e1(1) + e2(2) + e3(3) + e4(4) + e5(5) + e6(6)
+  acc = acc + i1(1) + i2(2) + i3(3)
+  acc = acc + rd(b.mf) + b.n + arr.length()
+  io_println(world, "rc_mut_borrow_elision ok:" + acc.to_string())
+  0
+}

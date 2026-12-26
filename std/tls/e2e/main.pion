@@ -1,0 +1,1628 @@
+///| std/tls end-to-end client: real TLS handshakes against the local HTTPS
+///| server started by `run_e2e.sh` (self-signed `localhost` certificate trusted
+///| through `SSL_CERT_FILE`).
+///|
+///|   tls_e2e <port> <expected protocol, e.g. TLSv1.3>
+///|
+///| Exactly six connections, in order:
+///|   1. https_request POST /echo (verified, SNI `localhost`): 200, same JSON body
+///|   2. tls_connect + tls_write/tls_read GET /info (verified): protocol, SNI
+///|   3. tls_connect to `127.0.0.1` with verification: must fail (the
+///|      certificate names only `localhost`)
+///|   4. https_request GET /info to `127.0.0.1` without verification: 200
+///|   5. tcp_connect + tls_wrap_fd (proxy tunnel upgrade) + tls_write_bytes /
+///|      tls_read_bytes POST /echo + protocol/SNI verification
+///|   6. tcp_connect + tls_wrap_fd to `127.0.0.1` with verification: must fail
+///|      and leave `fd` open for caller to close cleanly
+
+import "tls"
+import "ioerr"
+import "http"
+import "json"
+
+fn str_field(body : String, key : String) -> String {
+  match json::parse(body) {
+    Ok(v) =>
+    match json::obj_get(v, key) {
+      Some(x) =>
+      match json::as_str(x) {
+        Some(s) => s
+        None => ""
+      }
+      None => ""
+    }
+    Err(_) => ""
+  }
+}
+
+fn parse_port(s : String) -> Int {
+  if s.length() == 0 || s.length() > 5 {
+    return 0
+  }
+  let mut v = 0
+  let mut i = 0
+  while i < s.length() {
+    let c = s.code_unit_at(i)
+    if c < 48 || c > 57 {
+      return 0
+    }
+    v = v * 10 + (c - 48)
+    i = i + 1
+  }
+  v
+}
+
+fn check_stalled_write_timeout(
+  world : World,
+  stall_port : Int,
+  mode : String,
+  payload_str : String,
+  payload_b : Bytes,
+  payload_ib : ImmBytes,
+) -> Result[Unit, String] {
+  let c = tls::tls_connect(world, "localhost", stall_port, true)?
+  let _ = tls::tls_set_timeout(world, c, 5000, 120)?
+  let t0 = clock_monotonic_us()
+  let res = if mode == "string" {
+    tls::tls_write(world, c, payload_str)
+  } else if mode == "bytes" {
+    tls::tls_write_bytes(world, c, payload_b)
+  } else if mode == "imm_bytes" {
+    tls::tls_write_imm_bytes(world, c, payload_ib)
+  } else if mode == "bytes_view" {
+    tls::tls_write_bytes_view(world, c, payload_b.view(0, payload_b.length()))
+  } else {
+    tls::tls_write_imm_bytes_view(world, c, payload_ib.view(0, payload_ib.length()))
+  }
+  let dt_ms = (clock_monotonic_us() - t0) / 1000L
+  tls::tls_close(world, c)
+  match res {
+    Ok(n) =>
+    Err(
+      "stalled write[" +
+      mode +
+      "] unexpectedly succeeded (" +
+      n.to_string() +
+      " B in " +
+      dt_ms.to_string() +
+      " ms)",
+    )
+    Err(e) => {
+      if !e.contains("timed out") || dt_ms >= 1000L {
+        return Err("stalled write[" + mode + "] wrong err/timing (" + dt_ms.to_string() + " ms): " + e)
+      }
+      io_println(world, "shared write_timeout[" + mode + "] = " + dt_ms.to_string() + " ms")
+      Ok(())
+    }
+  }
+}
+
+fn run(world : World, port : Int, want_proto : String, stall_port : Int) -> Result[Unit, String] {
+  unsafe { tls::tls_android_set_jvm(ptr_null()) }
+  io_println(world, "linked: " + tls::tls_version())
+
+  // 1. POST JSON through https_request with full verification.
+  let payload = "{\"msg\":\"hello over TLS\",\"n\":42,\"utf8\":\"值 🚀\"}"
+  let r1 = tls::https_request(world, "localhost", port, "POST", "/echo", payload, true)?
+  if r1.status != 200 || r1.body != payload || r1.content_type != "application/json" {
+    return Err("echo mismatch: " + r1.status.to_string() + " " + r1.content_type + " " + r1.body)
+  }
+  io_println(world, "https_request POST /echo: 200, " + r1.body.length().to_string() + " bytes echoed exactly")
+
+  // 2. Low-level API, reading the response in small pieces. The server listens
+  //    on 127.0.0.1 only: `localhost` must not wait on a refused ::1 (Windows
+  //    retries a refused connect for ~2 s; std/dial's Happy Eyeballs starts
+  //    127.0.0.1 after 250 ms at the latest).
+  let t2 = clock_monotonic_us()
+  let conn = tls::tls_connect(world, "localhost", port, true)?
+  let ms2 = (clock_monotonic_us() - t2) / 1000L
+  if ms2 >= 1500L {
+    return Err("tls_connect localhost (IPv4-only server) took " + ms2.to_string() + " ms")
+  }
+  let proto = tls::tls_protocol(conn)
+  let cipher = tls::tls_cipher(conn)
+  let req = http::format_request("GET", "localhost", port, "/info", "")
+  let wrote = tls::tls_write(world, conn, req)?
+  let sb = StringBuilder()
+  while true {
+    let part = tls::tls_read(world, conn, 7)
+    if part.length() == 0 {
+      break
+    }
+    sb.write_string(part)
+  }
+  tls::tls_close(world, conn)
+  let info = http::parse_response(sb.to_string())?
+  let server_proto = str_field(info.body, "version")
+  let sni = str_field(info.body, "sni")
+  if proto != want_proto || server_proto != want_proto || sni != "localhost" || wrote != req.length() {
+    return Err("info mismatch: client=" + proto + " server=" + server_proto + " sni=" + sni)
+  }
+  io_println(world, "tls_connect: " + proto + " " + cipher + ", server saw " + server_proto + " sni=" + sni)
+
+  // 3. Verification must reject a host the certificate does not name.
+  match tls::tls_connect(world, "127.0.0.1", port, true) {
+    Ok(c) => {
+      tls::tls_close(world, c)
+      return Err("verification accepted 127.0.0.1 for a localhost-only certificate")
+    }
+    Err(e) => io_println(world, "verify rejects 127.0.0.1: " + e)
+  }
+
+  // 4. Without verification the same address works (no SNI for IP literals).
+  let r4 = tls::https_request(world, "127.0.0.1", port, "GET", "/info", "", false)?
+  if r4.status != 200 || str_field(r4.body, "version") != want_proto || str_field(r4.body, "sni") != "" {
+    return Err("unverified request mismatch: " + r4.body)
+  }
+  io_println(world, "https_request 127.0.0.1 (verify off): 200 " + r4.body)
+
+  // 5. Proxy-upgrade scenario: pre-connected TCP fd upgraded in place via tls_wrap_fd + Bytes I/O.
+  let raw_fd = tcp_connect(world, "127.0.0.1", port)
+  if raw_fd < 0 {
+    return Err("tcp_connect failed before tls_wrap_fd")
+  }
+  let wconn = match tls::tls_wrap_fd(world, raw_fd, "localhost", true) {
+    Ok(c) => c
+    Err(e) => {
+      tcp_close(world, raw_fd)
+      return Err("tls_wrap_fd failed: " + e)
+    }
+  }
+  let wproto = tls::tls_protocol(wconn)
+  let wreq = http::format_request("GET", "localhost", port, "/info", "")
+  let wreq_bytes = wreq.to_bytes()
+  let wwrote = tls::tls_write_bytes(world, wconn, wreq_bytes)?
+  let wsb = StringBuilder()
+  while true {
+    let chunk = tls::tls_read_bytes(world, wconn, 32)
+    if chunk.length() == 0 {
+      break
+    }
+    wsb.write_string(chunk.to_string())
+  }
+  tls::tls_close(world, wconn)
+  let winfo = http::parse_response(wsb.to_string())?
+  let wserver_proto = str_field(winfo.body, "version")
+  let wsni = str_field(winfo.body, "sni")
+  if wproto != want_proto || wserver_proto != want_proto || wsni != "localhost" || wwrote != wreq_bytes.length() {
+    return Err("tls_wrap_fd mismatch: client=" + wproto + " server=" + wserver_proto + " sni=" + wsni)
+  }
+  io_println(world, "tls_wrap_fd: " + wproto + ", server saw " + wserver_proto + " sni=" + wsni)
+
+  // 6. tls_wrap_fd verification failure must leave fd open for caller to close cleanly.
+  let bad_fd = tcp_connect(world, "127.0.0.1", port)
+  if bad_fd < 0 {
+    return Err("tcp_connect failed before failing tls_wrap_fd")
+  }
+  match tls::tls_wrap_fd(world, bad_fd, "127.0.0.1", true) {
+    Ok(c) => {
+      tls::tls_close(world, c)
+      return Err("tls_wrap_fd verification accepted 127.0.0.1 for a localhost-only certificate")
+    }
+    Err(e) => {
+      tcp_close(world, bad_fd)
+      io_println(world, "tls_wrap_fd rejects 127.0.0.1 (caller closed fd): " + e)
+    }
+  }
+
+  // 7. tls_connect_with (ALPN + connect/read timeouts), ImmBytes/BytesView/ImmBytesView writes,
+  //    TlsTextReadResult (Data + Eof), and idempotent double tls_close + post-close error checks.
+  let cfg7 = tls::TlsConfig::{
+    verify_cert: true,
+    connect_timeout_ms: 5000,
+    read_timeout_ms: 5000,
+    write_timeout_ms: 5000,
+    alpn: ["h2", "http/1.1"],
+  }
+  let c7 = tls::tls_connect_with(world, "localhost", port, cfg7)?
+  let alpn7 = tls::tls_alpn(c7)
+  let req7 = http::format_request("GET", "localhost", port, "/info", "")
+  let r7b = req7.to_bytes()
+  let r7ib = ImmBytes::from_bytes(r7b)
+  let split1 = 10
+  let split2 = 24
+  let _ = tls::tls_write_imm_bytes_view(world, c7, r7ib.view(0, split1))?
+  let _ = tls::tls_write_bytes_view(world, c7, r7b.view(split1, split2))?
+  let tail_ib = ImmBytes::from_bytes(r7b.slice(split2, r7b.length()))
+  let _ = tls::tls_write_imm_bytes(world, c7, tail_ib)?
+  let sb7 = StringBuilder()
+  let mut saw_eof7 = false
+  while true {
+    match tls::tls_read_result(world, c7, 1024, 0) {
+      tls::TlsTextReadResult::Data(s) => {
+        if tls::tls_last_io_error(world, c7, "") is Some(_) {
+          tls::tls_close(world, c7)
+          return Err("successful TLS read reported a transport error")
+        }
+        sb7.write_string(s)
+      }
+      tls::TlsTextReadResult::Eof => {
+        saw_eof7 = true
+        break
+      }
+      tls::TlsTextReadResult::Timeout => {
+        tls::tls_close(world, c7)
+        return Err("unexpected timeout on conn 7")
+      }
+      tls::TlsTextReadResult::Woken => {
+        tls::tls_close(world, c7)
+        return Err("unexpected wake on conn 7")
+      }
+      tls::TlsTextReadResult::Error(e) => {
+        tls::tls_close(world, c7)
+        return Err("unexpected error on conn 7: " + e)
+      }
+    }
+  }
+  tls::tls_close(world, c7)
+  tls::tls_close(world, c7)
+  if !tls::tls_is_closed(c7) {
+    return Err("tls_is_closed false after close")
+  }
+  match tls::tls_read_bytes_result(world, c7, 16, 100) {
+    tls::TlsReadResult::Error(_) => ()
+    _ => return Err("post-close tls_read_bytes_result did not return Error")
+  }
+  match tls::tls_write(world, c7, "x") {
+    Err(_) => ()
+    Ok(_) => return Err("post-close tls_write succeeded")
+  }
+  let info7 = http::parse_response(sb7.to_string())?
+  let srv_alpn7 = str_field(info7.body, "alpn")
+  if !saw_eof7 || alpn7 != "http/1.1" || srv_alpn7 != "http/1.1" {
+    return Err("conn 7 ALPN/EOF mismatch: client_alpn=" + alpn7 + " server_alpn=" + srv_alpn7)
+  }
+  io_println(world, "tls_connect_with ALPN=" + alpn7 + ", views/ImmBytes writes, double-close ok")
+
+  // 8. Deterministic gated read timeout (zero sleep race), default timeout override with
+  //    timeout_ms = -1, reusable connection after Timeout, and sticky close_notify Eof.
+  let c8 = tls::tls_connect(world, "localhost", port, true)?
+  let _ = tls::tls_set_timeout(world, c8, 25, 5000)?
+  let req8 = http::format_request("GET", "localhost", port, "/gate", "")
+  let _ = tls::tls_write(world, c8, req8)?
+  match tls::tls_read_bytes_result(world, c8, 4096, 0) {
+    tls::TlsReadResult::Timeout => ()
+    tls::TlsReadResult::Data(_) => {
+      tls::tls_close(world, c8)
+      return Err("expected Timeout on /gate, got immediate Data")
+    }
+    tls::TlsReadResult::Eof => {
+      tls::tls_close(world, c8)
+      return Err("expected Timeout on /gate, got Eof")
+    }
+    tls::TlsReadResult::Woken => {
+      tls::tls_close(world, c8)
+      return Err("expected Timeout on /gate, got Woken")
+    }
+    tls::TlsReadResult::Error(e) => {
+      tls::tls_close(world, c8)
+      return Err("expected Timeout on /gate, got Error: " + e)
+    }
+  }
+  // Release the server gate on the same connection after Timeout.
+  let _ = tls::tls_write(world, c8, "GO\n")?
+  let sb8 = StringBuilder()
+  while true {
+    // Explicit timeout_ms = -1 overrides the 25 ms default read timeout.
+    match tls::tls_read_result(world, c8, 4096, -1) {
+      tls::TlsTextReadResult::Data(s) => sb8.write_string(s)
+      tls::TlsTextReadResult::Eof => break
+      tls::TlsTextReadResult::Timeout => {
+        tls::tls_close(world, c8)
+        return Err("post-gate read timed out under timeout_ms=-1")
+      }
+      tls::TlsTextReadResult::Woken => {
+        tls::tls_close(world, c8)
+        return Err("post-gate read unexpectedly woken")
+      }
+      tls::TlsTextReadResult::Error(e) => {
+        tls::tls_close(world, c8)
+        return Err("post-gate read error: " + e)
+      }
+    }
+  }
+  // Second read after close_notify (with TCP still open) must return sticky Eof, not Timeout.
+  match tls::tls_read_bytes_result(world, c8, 64, 120) {
+    tls::TlsReadResult::Eof => ()
+    tls::TlsReadResult::Timeout => {
+      tls::tls_close(world, c8)
+      return Err("second read after close_notify returned Timeout instead of sticky Eof")
+    }
+    tls::TlsReadResult::Data(_) => {
+      tls::tls_close(world, c8)
+      return Err("second read after close_notify returned Data")
+    }
+    tls::TlsReadResult::Woken => {
+      tls::tls_close(world, c8)
+      return Err("second read after close_notify returned Woken")
+    }
+    tls::TlsReadResult::Error(e) => {
+      tls::tls_close(world, c8)
+      return Err("second read after close_notify returned Error: " + e)
+    }
+  }
+  tls::tls_close(world, c8)
+  let r8 = http::parse_response(sb8.to_string())?
+  if r8.status != 200 || r8.body != "gated-ok" {
+    return Err("post-timeout response mismatch: " + r8.body)
+  }
+  // The stream ends with the peer's last byte: its close_notify is no data.
+  if !sb8.to_string().ends_with("\r\n\r\ngated-ok") {
+    return Err("bytes after the response: " + sb8.length().to_string() + " in all")
+  }
+  io_println(world, "deterministic gated Timeout + reuse + timeout_ms=-1 + sticky Eof ok")
+
+  // 9. Large 128 KiB POST /echo through https_request (O(N) framing + bounded 64 KiB write scratch).
+  let big_sb = StringBuilder()
+  let mut bi = 0
+  while bi < 4096 {
+    big_sb.write_string("0123456789abcdef0123456789ABCDEF")
+    bi = bi + 1
+  }
+  let big_body = big_sb.to_string()
+  let r9 = tls::https_request(world, "localhost", port, "POST", "/echo", big_body, true)?
+  if r9.status != 200 || r9.body.length() != big_body.length() || r9.body != big_body {
+    return Err("128 KiB echo mismatch: len=" + r9.body.length().to_string())
+  }
+  io_println(world, "https_request 128 KiB POST /echo ok")
+
+  // 10. Full-length 255-byte RFC 7301 ALPN round-trip (must not truncate at 128 B).
+  let alpn_sb = StringBuilder()
+  alpn_sb.write_string("p")
+  let mut ai = 0
+  while ai < 254 {
+    alpn_sb.write_string("a")
+    ai = ai + 1
+  }
+  let long_alpn = alpn_sb.to_string()
+  let cfg10 = tls::TlsConfig::{
+    verify_cert: true,
+    connect_timeout_ms: 5000,
+    read_timeout_ms: 5000,
+    write_timeout_ms: 5000,
+    alpn: [long_alpn],
+  }
+  let c10 = tls::tls_connect_with(world, "localhost", port, cfg10)?
+  let got_alpn10 = tls::tls_alpn(c10)
+  let _ = tls::tls_write(world, c10, http::format_request("GET", "localhost", port, "/info", ""))?
+  let sb10 = StringBuilder()
+  while true {
+    match tls::tls_read_result(world, c10, 4096, 5000) {
+      tls::TlsTextReadResult::Data(s) => sb10.write_string(s)
+      tls::TlsTextReadResult::Eof => break
+      tls::TlsTextReadResult::Timeout => {
+        tls::tls_close(world, c10)
+        return Err("conn 10 timed out")
+      }
+      tls::TlsTextReadResult::Woken => {
+        tls::tls_close(world, c10)
+        return Err("conn 10 unexpectedly woken")
+      }
+      tls::TlsTextReadResult::Error(e) => {
+        tls::tls_close(world, c10)
+        return Err("conn 10 error: " + e)
+      }
+    }
+  }
+  tls::tls_close(world, c10)
+  let info10 = http::parse_response(sb10.to_string())?
+  let srv_alpn10 = str_field(info10.body, "alpn")
+  let is_apple = tls::tls_version().contains("Apple")
+  let want_client_alpn10 = if is_apple { long_alpn.slice(0, 127) } else { long_alpn }
+  if got_alpn10 != want_client_alpn10 || srv_alpn10 != long_alpn {
+    return Err(
+      "255-byte ALPN mismatch: client_len=" +
+      got_alpn10.length().to_string() +
+      " want_client_len=" +
+      want_client_alpn10.length().to_string() +
+      " server_len=" +
+      srv_alpn10.length().to_string(),
+    )
+  }
+  io_println(world, "255-byte RFC 7301 ALPN wire round-trip ok (client_len=" + got_alpn10.length().to_string() + ")")
+
+  // 11. Streaming O(N) chunked response with blank lines inside every chunk + trailer.
+  let r11 = tls::https_request(world, "localhost", port, "GET", "/chunked", "", true)?
+  if r11.status != 200 || r11.body.length() != 32768 || !r11.body.starts_with("abcd\r\n\r\nabcd") {
+    return Err("chunked response mismatch: status=" + r11.status.to_string() + " len=" + r11.body.length().to_string())
+  }
+  io_println(world, "https_request 32 KiB chunked with blank lines ok")
+
+  // 12. Truncated mid-record TLS EOF must report Error on OpenSSL/Schannel/Android
+  //     (Apple Network.framework's nw_connection_receive reports abrupt mid-record FIN as Eof).
+  let c12 = tls::tls_connect(world, "localhost", port, true)?
+  let _ = tls::tls_write(world, c12, http::format_request("GET", "localhost", port, "/trunc", ""))?
+  match tls::tls_read_bytes_result(world, c12, 4096, 5000) {
+    tls::TlsReadResult::Error(e) => {
+      let cause = tls::tls_last_io_error(world, c12, e)
+      match cause {
+        Some(io) if io.kind == ioerr::ErrorKind::UnexpectedEof && io.code == 0 => ()
+        _ => {
+          tls::tls_close(world, c12)
+          return Err("truncated TLS record lost its transport cause: " + e)
+        }
+      }
+    }
+    tls::TlsReadResult::Eof =>
+    if !is_apple {
+      tls::tls_close(world, c12)
+      return Err("truncated mid-record EOF reported as clean Eof")
+    }
+    tls::TlsReadResult::Timeout => {
+      tls::tls_close(world, c12)
+      return Err("truncated mid-record EOF timed out")
+    }
+    tls::TlsReadResult::Data(_) => {
+      tls::tls_close(world, c12)
+      return Err("truncated mid-record EOF returned Data")
+    }
+    tls::TlsReadResult::Woken => {
+      tls::tls_close(world, c12)
+      return Err("truncated mid-record EOF returned Woken")
+    }
+  }
+  tls::tls_close(world, c12)
+  io_println(world, "truncated mid-record TLS EOF check ok")
+
+  // 13. Shared write_timeout_ms deadline across all 5 write APIs on the exact same 4 MiB payload
+  //     against the slowly draining peer in `run_e2e.sh` (fast enough that a per-chunk 120 ms reset
+  //     completes all 4 MiB and fails the test, slow enough that a shared 120 ms deadline times out).
+  if stall_port > 0 {
+    let wsb = StringBuilder()
+    let mut wi = 0
+    while wi < 131072 {
+      wsb.write_string("0123456789abcdef0123456789ABCDEF")
+      wi = wi + 1
+    }
+    let wstr = wsb.to_string()
+    let wb = wstr.to_bytes()
+    let wib = ImmBytes::from_bytes(wb)
+    check_stalled_write_timeout(world, stall_port, "string", wstr, wb, wib)?
+    check_stalled_write_timeout(world, stall_port, "bytes", wstr, wb, wib)?
+    check_stalled_write_timeout(world, stall_port, "imm_bytes", wstr, wb, wib)?
+    check_stalled_write_timeout(world, stall_port, "bytes_view", wstr, wb, wib)?
+    check_stalled_write_timeout(world, stall_port, "imm_bytes_view", wstr, wb, wib)?
+  }
+
+  // 14. Malformed chunked response on a keep-alive server (4 s hold) must fail immediately
+  //     without waiting for EOF. Connect via 127.0.0.1 to avoid Windows IPv6 ::1 fallback delay.
+  let t_bad = clock_monotonic_us()
+  match tls::https_request(world, "127.0.0.1", port, "GET", "/badchunk", "", false) {
+    Ok(_) => return Err("malformed chunked /badchunk unexpectedly succeeded")
+    Err(e) => {
+      let dt_bad = (clock_monotonic_us() - t_bad) / 1000L
+      if !e.contains("invalid chunk size") || dt_bad >= 1500L {
+        return Err("/badchunk wrong err or waited for EOF (" + dt_bad.to_string() + " ms): " + e)
+      }
+      io_println(world, "malformed chunked /badchunk failed immediately (" + dt_bad.to_string() + " ms)")
+    }
+  }
+
+  // 15. Cross-thread TlsWaker: pre-armed & coalesced wake, blocked infinite read
+  //     woken by another thread, session reuse after Woken, and concurrent
+  //     tls_waker_wake vs tls_close UAF/ASan stress.
+  let c15 = tls::tls_connect(world, "localhost", port, true)?
+  let _ = tls::tls_write(world, c15, http::format_request("GET", "localhost", port, "/gate", ""))?
+  let waker15 = tls::tls_waker(c15)
+  // 15a. Pre-armed coalesced wake (called twice before read): 1st read returns Woken immediately.
+  if !tls::tls_waker_wake(world, waker15) || !tls::tls_wake(world, c15) {
+    tls::tls_close(world, c15)
+    return Err("pre-armed tls_waker_wake returned false on open connection")
+  }
+  let t_pre = clock_monotonic_us()
+  match tls::tls_read_bytes_result(world, c15, 4096, -1) {
+    tls::TlsReadResult::Woken => ()
+    tls::TlsReadResult::Data(_) => {
+      tls::tls_close(world, c15)
+      return Err("pre-armed wake unexpectedly got Data")
+    }
+    tls::TlsReadResult::Eof => {
+      tls::tls_close(world, c15)
+      return Err("pre-armed wake unexpectedly got Eof")
+    }
+    tls::TlsReadResult::Timeout => {
+      tls::tls_close(world, c15)
+      return Err("pre-armed wake unexpectedly got Timeout")
+    }
+    tls::TlsReadResult::Error(e) => {
+      tls::tls_close(world, c15)
+      return Err("pre-armed wake got Error: " + e)
+    }
+  }
+  let dt_pre = (clock_monotonic_us() - t_pre) / 1000L
+  if dt_pre >= 500L {
+    tls::tls_close(world, c15)
+    return Err("pre-armed wake blocked too long: " + dt_pre.to_string() + " ms")
+  }
+  // 15b. Blocked infinite read (timeout_ms=-1) woken by another thread after 60 ms.
+  //      Also proves 15a drained BOTH coalesced wakes cleanly (dt_15b >= 30 ms).
+  let woke_ok = AtomicInt::new(0)
+  let wake_sent = AtomicInt::new(0)
+  let got_woken = AtomicInt::new(0)
+  let got_err : Mutex[String] = Mutex::new("")
+  let t_15b = clock_monotonic_us()
+  scope(world, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      sleep_ms(world, 60)
+      let _ = wake_sent.fetch_add(1)
+      if tls::tls_waker_wake(world, waker15) {
+        let _ = woke_ok.fetch_add(1)
+      }
+    })
+    match tls::tls_read_result(world, c15, 4096, -1) {
+      tls::TlsTextReadResult::Woken => {
+        let _ = got_woken.fetch_add(1)
+      }
+      tls::TlsTextReadResult::Data(d) => {
+        let _ = got_err.lock()
+        got_err.set("blocked wake got Data len=" + d.length().to_string())
+        got_err.unlock()
+      }
+      tls::TlsTextReadResult::Eof => {
+        let _ = got_err.lock()
+        got_err.set("blocked wake got Eof")
+        got_err.unlock()
+      }
+      tls::TlsTextReadResult::Timeout => {
+        let _ = got_err.lock()
+        got_err.set("blocked wake got Timeout")
+        got_err.unlock()
+      }
+      tls::TlsTextReadResult::Error(e) => {
+        let _ = got_err.lock()
+        got_err.set("blocked wake got Error: " + e)
+        got_err.unlock()
+      }
+    }
+  })
+  let dt_15b = (clock_monotonic_us() - t_15b) / 1000L
+  let err15 = got_err.lock()
+  got_err.unlock()
+  if got_woken.load() != 1 || woke_ok.load() != 1 || wake_sent.load() != 1 || dt_15b < 30L {
+    tls::tls_close(world, c15)
+    return Err(
+      "blocked cross-thread wake failed: " +
+      err15 +
+      " woke_ok=" +
+      woke_ok.load().to_string() +
+      " dt=" +
+      dt_15b.to_string() +
+      "ms",
+    )
+  }
+  // 15c. Connection remains intact & reusable after Woken: release /gate and read full response.
+  let _ = tls::tls_write(world, c15, "GO\n")?
+  let sb15 = StringBuilder()
+  while true {
+    match tls::tls_read_result(world, c15, 4096, -1) {
+      tls::TlsTextReadResult::Data(s) => sb15.write_string(s)
+      tls::TlsTextReadResult::Eof => break
+      tls::TlsTextReadResult::Timeout => {
+        tls::tls_close(world, c15)
+        return Err("post-wake read timed out")
+      }
+      tls::TlsTextReadResult::Woken => {
+        tls::tls_close(world, c15)
+        return Err("spurious Woken on post-wake read")
+      }
+      tls::TlsTextReadResult::Error(e) => {
+        tls::tls_close(world, c15)
+        return Err("post-wake read error: " + e)
+      }
+    }
+  }
+  let r15 = http::parse_response(sb15.to_string())?
+  if r15.status != 200 || r15.body != "gated-ok" {
+    tls::tls_close(world, c15)
+    return Err("post-wake response mismatch: " + r15.body)
+  }
+  // 15d. Concurrent tls_waker_wake racing with tls_close must not UAF or leak.
+  scope(world, fn(s : Scope) -> Unit {
+    let mut wi = 0
+    while wi < 2 {
+      spawn(s, fn() -> Unit {
+        let mut j = 0
+        while j < 200 {
+          let _ = tls::tls_waker_wake(world, waker15)
+          j = j + 1
+        }
+      })
+      wi = wi + 1
+    }
+    sleep_ms(world, 2)
+    tls::tls_close(world, c15)
+  })
+  if tls::tls_waker_wake(world, waker15) || tls::tls_wake(world, c15) {
+    return Err("post-close tls_waker_wake unexpectedly returned true")
+  }
+
+  // 15e. Unique-ownership preservation: `let w = tls_waker(conn)` keeps `conn`
+  //      uniquely owned so `move conn` into `spawn` compiles & runs (worker
+  //      owns `conn` while supervisor wakes it via `w`).
+  let worker_ok = AtomicInt::new(0)
+  let worker_err : Mutex[String] = Mutex::new("")
+  let waker16_box : Mutex[tls::TlsWaker] = Mutex::new(tls::tls_waker(c15))
+  let req16 = http::format_request("GET", "localhost", port, "/gate", "")
+  scope(world, fn(s : Scope) -> Unit {
+    match tls::tls_connect(world, "localhost", port, true) {
+      Ok(c16) => {
+        match tls::tls_write(world, c16, req16) {
+          Ok(_) => {
+            let waker16 = tls::tls_waker(c16)
+            let _ = waker16_box.lock()
+            waker16_box.set(waker16)
+            waker16_box.unlock()
+            spawn(s, fn() -> Unit {
+              let own = move c16
+              match tls::tls_read_result(world, own, 4096, -1) {
+                tls::TlsTextReadResult::Woken => {
+                  match tls::tls_write(world, own, "GO\n") {
+                    Ok(_) => {
+                      let sb16 = StringBuilder()
+                      let mut ok16 = true
+                      while true {
+                        match tls::tls_read_result(world, own, 4096, -1) {
+                          tls::TlsTextReadResult::Data(part) => sb16.write_string(part)
+                          tls::TlsTextReadResult::Eof => break
+                          _ => {
+                            ok16 = false
+                            break
+                          }
+                        }
+                      }
+                      if ok16 && sb16.to_string().contains("gated-ok") {
+                        let _ = worker_ok.fetch_add(1)
+                      } else {
+                        let _ = worker_err.lock()
+                        worker_err.set("worker post-wake read mismatch")
+                        worker_err.unlock()
+                      }
+                    }
+                    Err(e) => {
+                      let _ = worker_err.lock()
+                      worker_err.set("worker GO write failed: " + e)
+                      worker_err.unlock()
+                    }
+                  }
+                }
+                _ => {
+                  let _ = worker_err.lock()
+                  worker_err.set("worker did not receive Woken")
+                  worker_err.unlock()
+                }
+              }
+              tls::tls_close(world, own)
+            })
+            sleep_ms(world, 60)
+            let _ = tls::tls_waker_wake(world, waker16)
+          }
+          Err(e) => {
+            tls::tls_close(world, c16)
+            let _ = worker_err.lock()
+            worker_err.set("c16 write failed: " + e)
+            worker_err.unlock()
+          }
+        }
+      }
+      Err(e) => {
+        let _ = worker_err.lock()
+        worker_err.set("c16 connect failed: " + e)
+        worker_err.unlock()
+      }
+    }
+  })
+  let werr16 = worker_err.lock()
+  worker_err.unlock()
+  if worker_ok.load() != 1 {
+    return Err("move-conn + TlsWaker failed: " + werr16)
+  }
+  let stale_waker16 = waker16_box.lock()
+  waker16_box.unlock()
+  if tls::tls_waker_wake(world, stale_waker16) {
+    return Err("stale waker16 returned true after worker closed conn")
+  }
+
+  // 15f. Continuous inbound stream anti-starvation: while the server is
+  //      actively streaming 512 KiB, arming TlsWaker must wake the VERY NEXT
+  //      tls_read_bytes_result immediately (no starvation) and lose 0 bytes.
+  let c17 = tls::tls_connect(world, "localhost", port, true)?
+  let _ = tls::tls_write(world, c17, http::format_request("GET", "localhost", port, "/stream", ""))?
+  let waker17 = tls::tls_waker(c17)
+  let sb17 = StringBuilder()
+  // Read the first chunk so the stream is actively flowing into kernel/TLS buffers.
+  match tls::tls_read_bytes_result(world, c17, 4096, 5000) {
+    tls::TlsReadResult::Data(b) => sb17.write_string(b.to_string())
+    _ => {
+      tls::tls_close(world, c17)
+      return Err("/stream first read did not return Data")
+    }
+  }
+  if !tls::tls_waker_wake(world, waker17) {
+    tls::tls_close(world, c17)
+    return Err("/stream tls_waker_wake returned false")
+  }
+  // Very next read MUST return Woken immediately (not starved by buffered/incoming stream bytes).
+  match tls::tls_read_bytes_result(world, c17, 4096, 5000) {
+    tls::TlsReadResult::Woken => ()
+    tls::TlsReadResult::Data(b) => {
+      tls::tls_close(world, c17)
+      return Err("/stream wake starved: got Data(" + b.length().to_string() + " B) instead of Woken")
+    }
+    tls::TlsReadResult::Eof => {
+      tls::tls_close(world, c17)
+      return Err("/stream wake got unexpected Eof")
+    }
+    tls::TlsReadResult::Timeout => {
+      tls::tls_close(world, c17)
+      return Err("/stream wake got unexpected Timeout")
+    }
+    tls::TlsReadResult::Error(e) => {
+      tls::tls_close(world, c17)
+      return Err("/stream wake got Error: " + e)
+    }
+  }
+  // Drain the rest of the 512 KiB stream and verify exact byte integrity (0 bytes lost).
+  while true {
+    match tls::tls_read_bytes_result(world, c17, 16384, 5000) {
+      tls::TlsReadResult::Data(b) => sb17.write_string(b.to_string())
+      tls::TlsReadResult::Eof => break
+      tls::TlsReadResult::Woken => {
+        tls::tls_close(world, c17)
+        return Err("/stream spurious second Woken")
+      }
+      tls::TlsReadResult::Timeout => {
+        tls::tls_close(world, c17)
+        return Err("/stream timed out draining remainder")
+      }
+      tls::TlsReadResult::Error(e) => {
+        tls::tls_close(world, c17)
+        return Err("/stream drain error: " + e)
+      }
+    }
+  }
+  tls::tls_close(world, c17)
+  let r17 = http::parse_response(sb17.to_string())?
+  if r17.status != 200 || r17.body.length() != 524288 ||
+  !r17.body.starts_with("0123456789abcdef0123456789abcdef") ||
+  !r17.body.ends_with("0123456789abcdef") {
+    return Err("/stream integrity mismatch: status=" + r17.status.to_string() + " len=" + r17.body.length().to_string())
+  }
+  io_println(world, "cross-thread TlsWaker (pre-armed, blocked, reuse, close-race, move-conn, stream-anti-starve) ok")
+  Ok(())
+}
+
+/// macOS: after the test hook `pion_tls_test_fail_load(<symbol>)` the backend cannot
+/// complete its framework table. Every entry point fails with the same error
+/// naming the symbol, before any connection, and nothing leaks.
+fn load_failure(world : World, sym : String) -> Result[Unit, String] {
+  let want = "TLS unavailable: symbol " + sym + " not found"
+  let fds0 = fs_list_dir(world, "/dev/fd").length()
+  let cfg = tls::tls_config_default()
+  let mut i = 0
+  while i < 2 {
+    match tls::tls_connect_with(world, "localhost", 1, cfg) {
+      Ok(c) => {
+        tls::tls_close(world, c)
+        return Err("connect succeeded without the framework table")
+      }
+      Err(e) => if !e.contains(want) { return Err("connect #" + i.to_string() + ": " + e) }
+    }
+    i = i + 1
+  }
+  let l = tcp_listen(world, "127.0.0.1", 0)
+  match tls::tls_wrap_fd(world, l, "localhost", true) {
+    Ok(c) => {
+      tls::tls_close(world, c)
+      return Err("wrap_fd succeeded without the framework table")
+    }
+    Err(e) => if !e.contains(want) { return Err("wrap_fd: " + e) }
+  }
+  // On Err the fd is still the caller's.
+  tcp_close(world, l)
+  match tls::tls_listen(world, "127.0.0.1", 0, "/nonexistent/cert.pem", "/nonexistent/key.pem") {
+    Ok(lh) => {
+      tls::tls_listener_close(world, lh)
+      return Err("listen succeeded without the framework table")
+    }
+    Err(e) => if !e.contains(want) { return Err("listen: " + e) }
+  }
+  let fds1 = fs_list_dir(world, "/dev/fd").length()
+  if fds1 != fds0 {
+    return Err("descriptors " + fds0.to_string() + " -> " + fds1.to_string())
+  }
+  Ok(())
+}
+
+/// Every public entry point that takes a peer host name refuses the same bad
+/// names with the same error as `tls_check_host`, before it touches the fd or
+/// the network (fd -1 and port 1 would fail differently). `run_e2e.sh` checks
+/// that this table names every `pub fn` of std/tls with a `host` parameter.
+/// (`tls_listen*` take a bind address, not a peer name: their own check.)
+fn bad_hosts(world : World) -> Result[Unit, String] {
+  let bad = ["", "a\u{0}b", "a\tb", "a b", "127.1", "0x7f.0.0.1", "[::1]", "fe80::1%lo", "localhost:443"]
+  let cfg = tls::tls_config_default()
+  let entries = ["tls_connect_with", "tls_connect", "tls_wrap_fd", "tls_wrap_fd_with", "https_request", "tls_preflight"]
+  let mut i = 0
+  while i < bad.length() {
+    let h = bad[i]
+    let want = match tls::tls_check_host(h) {
+      Ok(_) => return Err("tls_check_host accepted `" + h + "`")
+      Err(e) => e
+    }
+    let mut k = 0
+    while k < entries.length() {
+      let got = if k == 0 {
+        match tls::tls_connect_with(world, h, 1, cfg) {
+          Ok(_) => "accepted"
+          Err(e) => e
+        }
+      } else if k == 1 {
+        match tls::tls_connect(world, h, 1, true) {
+          Ok(_) => "accepted"
+          Err(e) => e
+        }
+      } else if k == 2 {
+        match tls::tls_wrap_fd(world, -1, h, true) {
+          Ok(_) => "accepted"
+          Err(e) => e
+        }
+      } else if k == 3 {
+        match tls::tls_wrap_fd_with(world, -1, h, 1, cfg) {
+          Ok(_) => "accepted"
+          Err(e) => e
+        }
+      } else if k == 4 {
+        match tls::https_request(world, h, 1, "GET", "/", "", true) {
+          Ok(_) => "accepted"
+          Err(e) => e
+        }
+      } else {
+        match tls::tls_preflight(h, cfg) {
+          Ok(_) => "accepted"
+          Err(tls::TlsPreflightError::Host(e)) => e
+          Err(e) => "not a host error: " + e.message()
+        }
+      }
+      if got != want {
+        return Err(entries[k] + "(`" + h + "`): `" + got + "`, want `" + want + "`")
+      }
+      k = k + 1
+    }
+    i = i + 1
+  }
+  io_println(world, "bad hosts refused by every entry point: " + entries.join(","))
+  c_level_fail_closed(world)
+}
+
+extern "C" fn c_tls_wrap_fd_ex(
+  fd : Int,
+  host : Ptr,
+  port : Int,
+  verify_cert : Int,
+  timeout_ms : Int,
+  alpn_csv : Ptr,
+  err_buf : Ptr,
+  err_cap : Int,
+) -> Ptr = "pion_tls_wrap_fd_ex"
+
+/// The C backend refuses to verify without a host name by itself, whoever
+/// calls it (the Pion checks above are bypassed here): a connected socket and
+/// an empty host with verification on fail at once with that reason, and the
+/// socket stays the caller's.
+fn c_level_fail_closed(world : World) -> Result[Unit, String] {
+  let l = tcp_listen(world, "127.0.0.1", 0)
+  let port = tcp_local_port(world, l)
+  let c = tcp_connect(world, "127.0.0.1", port)
+  if l < 0 || c < 0 {
+    return Err("listen / connect failed")
+  }
+  let err_buf = unsafe { ptr_alloc(512L) }
+  unsafe { ptr_write_i32(err_buf, 0L, 0) }
+  let t0 = clock_monotonic_us()
+  let h = unsafe { c_tls_wrap_fd_ex(c, "".as_cstr(), port, 1, 3000, "".as_cstr(), err_buf, 512) }
+  let ms = (clock_monotonic_us() - t0) / 1000L
+  let msg = unsafe { cstr_to_str(err_buf) }
+  unsafe { ptr_free(err_buf) }
+  let usable = tcp_write(world, c, "x") == 1
+  tcp_close(world, c)
+  tcp_close(world, l)
+  if !ptr_is_null(h) {
+    return Err("C wrap accepted an empty host with verification on")
+  }
+  if !msg.starts_with("empty host name") || ms > 1000L {
+    return Err("C wrap with an empty host: `" + msg + "` after " + ms.to_string() + " ms")
+  }
+  if !usable {
+    return Err("C wrap with an empty host broke the caller's socket")
+  }
+  io_println(world, "C backend refuses an empty host itself: " + msg)
+  Ok(())
+}
+
+extern "C" fn c_fd_flags(fd : Int) -> Int = "tls_e2e_fd_flags"
+
+extern "C" fn c_close_limit(ms : Int) -> Int = "tls_e2e_close_limit"
+
+/// A failed wrap hands the socket back as it came: a blocking and a
+/// non-blocking socket whose peer never answers time out, keep their file
+/// status flags (POSIX; Windows has none to read, Schannel hands the socket
+/// back blocking) and can still be written to.
+fn fd_state(world : World) -> Result[Unit, String] {
+  let cfg = tls::TlsConfig::{ ..tls::tls_config_default(), connect_timeout_ms: 300 }
+  let mut nb = 0
+  while nb < 2 {
+    let l = tcp_listen(world, "127.0.0.1", 0)
+    let port = tcp_local_port(world, l)
+    let c = tcp_connect(world, "127.0.0.1", port)
+    if l < 0 || c < 0 {
+      return Err("listen / connect failed")
+    }
+    let _ = tcp_set_nonblock(world, c, nb == 1)
+    let before = unsafe { c_fd_flags(c) }
+    let r = tls::tls_wrap_fd_with(world, c, "localhost", port, cfg)
+    let after = unsafe { c_fd_flags(c) }
+    let sent = if nb == 1 { tcp_write_nb(world, c, "a", 0) } else { tcp_write(world, c, "a") }
+    tcp_close(world, c)
+    tcp_close(world, l)
+    let mode = if nb == 1 { "non-blocking" } else { "blocking" }
+    match r {
+      Ok(_) => return Err(mode + ": the handshake succeeded against a silent peer")
+      Err(e) => if !e.contains("timed out") { return Err(mode + ": " + e) }
+    }
+    if before != after {
+      return Err(mode + ": flags " + before.to_string() + " before the wrap, " + after.to_string() + " after")
+    }
+    if sent != 1 {
+      return Err(mode + ": the socket cannot be written after the failed wrap (" + sent.to_string() + ")")
+    }
+    io_println(world, "failed wrap keeps a " + mode + " socket as it came (flags " + before.to_string() + ")")
+    nb = nb + 1
+  }
+  Ok(())
+}
+
+/// A wrap whose handshake cannot even be sent: the peer never reads, the
+/// socket's send buffer is already full. The handshake deadline must still
+/// end the call (macOS: the relay thread's sends wait together with its stop
+/// request), the fd stays the caller's, nothing leaks.
+fn full_send_buffer_once(world : World, _fds0 : Int) -> Result[Int, String] {
+  let l = tcp_listen(world, "127.0.0.1", 0)
+  let port = tcp_local_port(world, l)
+  let c = tcp_connect(world, "127.0.0.1", port)
+  if l < 0 || c < 0 {
+    return Err("listen / connect failed")
+  }
+  let pb = StringBuilder()
+  let mut k = 0
+  while k < 65536 {
+    pb.write_string("x")
+    k = k + 1
+  }
+  let piece = pb.to_string()
+  let _ = tcp_set_nonblock(world, c, true)
+  let mut filled = 0
+  while filled < 1024 {
+    if tcp_write_nb(world, c, piece, 0) < 0 {
+      break
+    }
+    filled = filled + 1
+  }
+  // Then byte by byte, so not even a small ClientHello fits.
+  let mut bytes = 0
+  while bytes < 1048576 {
+    if tcp_write_nb(world, c, "x", 0) < 0 {
+      break
+    }
+    bytes = bytes + 1
+  }
+  let _ = tcp_set_nonblock(world, c, false)
+  let cfg = tls::TlsConfig::{ ..tls::tls_config_default(), connect_timeout_ms: 500 }
+  let t0 = clock_monotonic_us()
+  let r = tls::tls_wrap_fd_with(world, c, "localhost", port, cfg)
+  let ms = (clock_monotonic_us() - t0) / 1000L
+  match r {
+    Ok(conn) => {
+      tls::tls_close(world, conn)
+      return Err("handshake succeeded against a peer that never reads")
+    }
+    Err(e) => {
+      if !e.contains("timed out") {
+        return Err("not a timeout: " + e)
+      }
+    }
+  }
+  if ms >= 3000L {
+    return Err("the wrap took " + ms.to_string() + " ms for a 500 ms handshake deadline")
+  }
+  tcp_close(world, c)
+  tcp_close(world, l)
+  let fds1 = fs_list_dir(world, "/dev/fd").length()
+  io_println(world, "full send buffer: wrap timed out in " + ms.to_string() + " ms (" + filled.to_string() + " x 64 KiB queued), fd still the caller's")
+  Ok(fds1)
+}
+
+/// macOS framework queues can move the process count either way (5 <-> 6).
+/// Keep the first count as the ceiling's reference even if a later count dips.
+fn fd_growth_is_leak(counts : Array[Int]) -> Bool {
+  let mut i = 1
+  while i < counts.length() {
+    if counts[i] > counts[0] + 1 {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+fn full_send_buffer(world : World) -> Result[Unit, String] {
+  if fd_growth_is_leak([5, 5]) || fd_growth_is_leak([6, 5]) || fd_growth_is_leak([5, 6, 6, 5]) {
+    return Err("stable descriptor counts reported as a leak")
+  }
+  if !fd_growth_is_leak([5, 7]) || !fd_growth_is_leak([5, 6, 7]) || !fd_growth_is_leak([5, 6, 6, 7]) {
+    return Err("descriptor growth went undetected")
+  }
+  // The first wrap also initializes the backend. Only a rise of one needs
+  // two more samples: a per-wrap leak will cross the ceiling on the next wrap.
+  let fds0 = full_send_buffer_once(world, -1)?
+  let fds1 = full_send_buffer_once(world, -1)?
+  if fds1 <= fds0 {
+    return Ok(())
+  }
+  let counts = [fds0, fds1]
+  let mut trace = "descriptors " + fds0.to_string() + " -> " + fds1.to_string()
+  while !fd_growth_is_leak(counts) {
+    if counts.length() == 4 {
+      return Ok(())
+    }
+    let next = full_send_buffer_once(world, -1)?
+    counts.push(next)
+    trace = trace + " -> " + next.to_string()
+  }
+  Err(trace)
+}
+
+/// A refused port: outside Apple the connect is std/dial's, and so is the
+/// error text. Its own mode, run once: Windows retries a refused connect ~2 s.
+fn refused(world : World) -> Result[Unit, String] {
+  match tls::tls_connect(world, "127.0.0.1", 1, true) {
+    Ok(c) => {
+      tls::tls_close(world, c)
+      Err("127.0.0.1:1 accepted a connection")
+    }
+    Err(e) => {
+      if !tls::tls_prefers_native_connect() && !e.starts_with("connect to 127.0.0.1:1 failed: ") {
+        return Err("refused connect is not std/dial's error: " + e)
+      }
+      io_println(world, "refused connect: " + e)
+      Ok(())
+    }
+  }
+}
+
+/// Server-side immediate `tls_close` after writing 8 MiB must deliver every
+/// byte to the peer without truncating queued TLS records, and closing against
+/// a silent peer that never closes must remain bounded (no hang).
+fn server_close(world : World, cert : String, key : String, count : Int) -> Result[Unit, String] {
+  let lh = match tls::tls_listen(world, "127.0.0.1", 0, cert, key) {
+    Ok(l) => l
+    Err(e) => {
+      if e.contains("unsupported:") || e.contains("not supported") {
+        io_println(world, "-1")
+        return Ok(())
+      }
+      return Err("tls_listen: " + e)
+    }
+  }
+  io_println(world, lh.port.to_string())
+  let pb = StringBuilder()
+  let mut k = 0
+  while k < 65536 {
+    pb.write_string("A")
+    k = k + 1
+  }
+  let piece = pb.to_string()
+  let mut i = 0
+  while i < count {
+    let c = tls::tls_accept(world, lh)?
+    let _ = tls::tls_read(world, c, 64)
+    let mut left = 8388608
+    while left > 0 {
+      let take = if left < piece.length() { left } else { piece.length() }
+      let chunk = if take == piece.length() { piece } else { piece.slice(0, take) }
+      let wrote = tls::tls_write(world, c, chunk)?
+      if wrote != take {
+        tls::tls_close(world, c)
+        tls::tls_listener_close(world, lh)
+        return Err("short server write: " + wrote.to_string() + " of " + take.to_string())
+      }
+      left = left - take
+    }
+    tls::tls_close(world, c)
+    i = i + 1
+  }
+  // Fast-close check: 16 small 16-byte responses must not stall on a close timer.
+  let t_small = clock_monotonic_us()
+  let mut j = 0
+  while j < 16 {
+    let sc0 = tls::tls_accept(world, lh)?
+    let _ = tls::tls_read(world, sc0, 64)
+    let wrote0 = tls::tls_write(world, sc0, "0123456789abcdef")?
+    if wrote0 != 16 {
+      tls::tls_close(world, sc0)
+      tls::tls_listener_close(world, lh)
+      return Err("short small server write: " + wrote0.to_string())
+    }
+    tls::tls_close(world, sc0)
+    j = j + 1
+  }
+  let small_ms = (clock_monotonic_us() - t_small) / 1000L
+  if small_ms >= 2000L {
+    tls::tls_listener_close(world, lh)
+    return Err("16 small server closes took " + small_ms.to_string() + " ms (expected no stall)")
+  }
+  // Silent peer: completes handshake and sends a request, then stops reading
+  // and never closes. Server close must still return promptly.
+  let sc = tls::tls_accept(world, lh)?
+  let _ = tls::tls_read(world, sc, 64)
+  let _ = tls::tls_write(world, sc, "hi")
+  let t0 = clock_monotonic_us()
+  tls::tls_close(world, sc)
+  let ms = (clock_monotonic_us() - t0) / 1000L
+  tls::tls_listener_close(world, lh)
+  if ms >= 2000L {
+    return Err("server tls_close against silent peer took " + ms.to_string() + " ms")
+  }
+  Ok(())
+}
+
+/// One piece of the streams of `duplex`; its odd length keeps a lost or
+/// repeated buffer from lining up with the pattern.
+fn duplex_piece() -> Bytes {
+  let b = Bytes::new(65521)
+  let mut i = 0
+  while i < b.length() {
+    b[i] = ((i * 31 + i / 251) % 256).to_byte()
+    i = i + 1
+  }
+  b
+}
+
+/// Reads `pieces` pieces and compares every byte.
+fn duplex_read(world : World, c : tls::TlsConn, piece : Bytes, pieces : Int) -> Result[Unit, String] {
+  let n = piece.length()
+  let want = pieces * n
+  let mut got = 0
+  while got < want {
+    match tls::tls_read_bytes_result(world, c, 65536, 10000) {
+      tls::TlsReadResult::Data(b) => {
+        let mut off = 0
+        while off < b.length() {
+          let at = (got + off) % n
+          let take = if b.length() - off < n - at { b.length() - off } else { n - at }
+          if b.view(off, off + take) != piece.view(at, at + take) {
+            return Err("wrong bytes received near offset " + (got + off).to_string())
+          }
+          off = off + take
+        }
+        got = got + b.length()
+      }
+      tls::TlsReadResult::Eof => return Err("end of stream after " + got.to_string() + " of " + want.to_string() + " bytes")
+      tls::TlsReadResult::Timeout => return Err("no data for 10 s after " + got.to_string() + " of " + want.to_string() + " bytes")
+      tls::TlsReadResult::Woken => return Err("read unexpectedly woken")
+      tls::TlsReadResult::Error(e) => return Err("read after " + got.to_string() + " of " + want.to_string() + " bytes: " + e)
+    }
+  }
+  if got != want {
+    return Err("received " + got.to_string() + " bytes, expected " + want.to_string())
+  }
+  Ok(())
+}
+
+fn duplex_write(world : World, c : tls::TlsConn, piece : Bytes, pieces : Int) -> Result[Unit, String] {
+  let mut i = 0
+  while i < pieces {
+    match tls::tls_write_bytes(world, c, piece) {
+      Ok(_) => ()
+      Err(e) => return Err("write " + i.to_string() + " of " + pieces.to_string() + ": " + e)
+    }
+    i = i + 1
+  }
+  Ok(())
+}
+
+/// Wrapped sockets under load, one connection per mode:
+///   both   each side sends all of its data at once, and this side reads none
+///          before all of its own is written: what the peer sends meanwhile
+///          must not keep the writes from it.
+///   slow   the peer packs the inbound buffers (or finishes and closes) before
+///          sending a line on stdin; only then does this side read all bytes.
+///   half   the peer sends one piece and ends its side, then reads on: what
+///          this side writes after that end still arrives. This side closes
+///          once a line on stdin says so.
+///   close  the peer sends, then closes: every byte arrives, then the end.
+///   early  the peer answers with 3 pieces and closes while this side is
+///          still sending: a write fails, and the answer can still be read
+///          up to its clean end.
+///   late   as `early`, read only when the reset has long arrived.
+///   cut    as `early`, without close_notify: the end must not look clean.
+///   torn   as `cut`, with only half of the answer.
+extern "C" fn c_diag_enable() -> Unit = "tls_e2e_diag_enable"
+extern "C" fn c_diag_dump(code : Int) -> Unit = "tls_e2e_diag_dump"
+
+fn duplex(world : World, port : Int, mode : String, pieces : Int) -> Result[Unit, String] {
+  unsafe { c_diag_enable() }
+  let cfg = tls::TlsConfig::{ ..tls::tls_config_default(), connect_timeout_ms: 10000, write_timeout_ms: 10000 }
+  let fd = tcp_connect(world, "127.0.0.1", port)
+  if fd < 0 {
+    return Err("connect failed")
+  }
+  let c = tls::tls_wrap_fd_with(world, fd, "localhost", port, cfg)?
+  let piece = duplex_piece()
+  let t0 = clock_monotonic_us()
+  let early = mode == "early" || mode == "late" || mode == "cut" || mode == "torn"
+  if mode == "both" {
+    match duplex_write(world, c, piece, pieces) {
+      Ok(_) => ()
+      Err(e) => {
+        unsafe { c_diag_dump(0) }
+        return Err(e)
+      }
+    }
+  }
+  if early {
+    duplex_write(world, c, piece, 1)?
+    let _ = io_read_line(world)
+    match duplex_write(world, c, piece, pieces) {
+      Ok(_) => return Err(mode + ": the peer is gone and no write failed")
+      Err(e) => if e.contains("timed out") {
+        return Err(e)
+      }
+    }
+  }
+  if mode == "slow" {
+    let _ = io_read_line(world)
+  }
+  if mode == "late" {
+    sleep_ms(world, 50)
+  }
+  if mode == "torn" {
+    let mut got = 0
+    let mut more = true
+    while more {
+      match tls::tls_read_bytes_result(world, c, 65536, 10000) {
+        tls::TlsReadResult::Data(b) => got = got + b.length()
+        tls::TlsReadResult::Error(_) => more = false
+        _ => return Err("torn: no error after " + got.to_string() + " bytes")
+      }
+    }
+    if got < piece.length() {
+      return Err("torn: only " + got.to_string() + " bytes read")
+    }
+  } else {
+    match duplex_read(world, c, piece, if early { 3 } else if mode == "half" { 1 } else { pieces }) {
+      Ok(_) => ()
+      Err(e) => {
+        unsafe { c_diag_dump(1) }
+        return Err(e)
+      }
+    }
+  }
+  match tls::tls_read_bytes_result(world, c, 64, 10000) {
+    tls::TlsReadResult::Eof => if mode == "cut" || mode == "torn" {
+      unsafe { c_diag_dump(2) }
+      return Err(mode + ": clean end of stream after a reset")
+    }
+    tls::TlsReadResult::Error(e) => if mode != "cut" && mode != "torn" {
+      unsafe { c_diag_dump(3) }
+      return Err(mode + ": no clean end of stream: " + e)
+    }
+    tls::TlsReadResult::Data(b) => {
+      unsafe { c_diag_dump(4) }
+      return Err(mode + ": " + b.length().to_string() + " bytes after the last one")
+    }
+    tls::TlsReadResult::Timeout => {
+      unsafe { c_diag_dump(5) }
+      return Err(mode + ": no end of stream for 10 s after the last byte")
+    }
+    tls::TlsReadResult::Woken => {
+      unsafe { c_diag_dump(6) }
+      return Err(mode + ": read unexpectedly woken")
+    }
+  }
+  if mode == "half" {
+    duplex_write(world, c, piece, pieces)?
+    // The peer has no way left to say here that it has everything.
+    let _ = io_read_line(world)
+  }
+  tls::tls_close(world, c)
+  let ms = (clock_monotonic_us() - t0) / 1000L
+  io_println(world, "duplex " + mode + ": " + (pieces * piece.length()).to_string() + " bytes ok in " + ms.to_string() + " ms")
+  Ok(())
+}
+
+/// Connects, writes `pieces` pieces (16 bytes for 0) and closes at once,
+/// `count` times. The peer compares what arrives, and is told which closes
+/// reached the limit: 500 ms, but on macOS 5 s for a peer that reads. A close
+/// asks the system several times there, which can take 500 ms on a busy machine;
+/// only one that waits for what never comes takes 5 s. No close may take 1.5 s
+/// longer than the limit. `native` connects through `tls_connect_with`, `wrap`
+/// hands a connected socket over. With a `count` of 1 the peer may not read: a
+/// write that blocks is given up after 1 s, and the close still has to return.
+/// With `unread` the peer sends first, says so with a line on stdin, and none of
+/// it is read before the close.
+/// With `refuse` the peer answers and resets the connection: a write may fail,
+/// the answer `no` is read to its end, and a line on stdin says that the reset came.
+/// With `tell` the client says on stderr when a connection's writes are done.
+fn send_close(world : World, port : Int, way : String, pieces : Int, count : Int, peer : String) -> Result[Unit, String] {
+  let cfg = tls::TlsConfig::{ ..tls::tls_config_default(), connect_timeout_ms: 10000, write_timeout_ms: if count == 1 { 1000 } else { 20000 } }
+  let piece = if pieces == 0 { duplex_piece().slice(0, 16) } else { duplex_piece() }
+  let limit = unsafe { c_close_limit(if count > 1 { 5000 } else { 0 }) }.to_int64() * 1000L
+  let mut slow = 0
+  let mut sum = 0L
+  let mut longest = 0L
+  let late = StringBuilder()
+  let mut i = 0
+  while i < count {
+    let c = if way == "native" {
+      tls::tls_connect_with(world, "localhost", port, cfg)?
+    } else {
+      let fd = tcp_connect(world, "127.0.0.1", port)
+      if fd < 0 {
+        return Err("connect failed")
+      }
+      tls::tls_wrap_fd_with(world, fd, "localhost", port, cfg)?
+    }
+    if peer == "unread" {
+      let _ = io_read_line(world)
+    }
+    match duplex_write(world, c, piece, if pieces == 0 { 1 } else { pieces }) {
+      Ok(_) => ()
+      Err(e) => if peer != "refuse" && (count > 1 || !e.contains("timed out")) {
+        return Err(e)
+      }
+    }
+    if peer == "tell" {
+      io_eprintln(world, "written")
+    }
+    if peer == "refuse" {
+      let answer = StringBuilder()
+      let mut part = tls::tls_read(world, c, 4096)
+      while part != "" {
+        answer.write_string(part)
+        part = tls::tls_read(world, c, 4096)
+      }
+      if answer.to_string() != "no" {
+        return Err("refuse: read `" + answer.to_string() + "`, not `no`")
+      }
+      let _ = io_read_line(world)
+    }
+    let t0 = clock_monotonic_us()
+    tls::tls_close(world, c)
+    let us = clock_monotonic_us() - t0
+    if us >= limit + 1500000L {
+      return Err("tls_close took " + (us / 1000L).to_string() + " ms")
+    }
+    if us >= 499000L {
+      slow = slow + 1
+    }
+    // The limit is kept in whole milliseconds.
+    if us >= limit - 1000L {
+      late.write_string(" " + i.to_string())
+    }
+    sum = sum + us
+    if us > longest {
+      longest = us
+    }
+    i = i + 1
+  }
+  io_println(world, "close: mean " + (sum / count.to_int64()).to_string() + " us, longest " + longest.to_string() + " us, " + slow.to_string() + " over 500 ms, at the limit:" + late.to_string())
+  Ok(())
+}
+
+/// `send_close` on `threads` threads at once, each with `count` connections.
+fn send_close_at_once(world : World, port : Int, way : String, pieces : Int, count : Int, peer : String, threads : Int) -> Result[Unit, String] {
+  if threads == 1 {
+    return send_close(world, port, way, pieces, count, peer)
+  }
+  let failed : Mutex[String] = Mutex::new("")
+  scope(world, fn(s : Scope) -> Unit {
+    let mut i = 0
+    while i < threads {
+      spawn(s, fn() -> Unit {
+        match send_close(world, port, way, pieces, count, peer) {
+          Ok(_) => ()
+          Err(e) => {
+            let _ = failed.lock()
+            failed.set(e)
+            failed.unlock()
+          }
+        }
+      })
+      i = i + 1
+    }
+  })
+  let e = failed.lock()
+  failed.unlock()
+  if e == "" {
+    Ok(())
+  } else {
+    Err(e)
+  }
+}
+
+extern "C" fn c_close_limits(stall_ms : Int, max_waiting : Int, answer_ms : Int) -> Unit = "tls_e2e_close_limits"
+
+/// Connection `i` of `late_close`: writes `i % 8 + 3` pieces to a peer that reads
+/// nothing until the close has returned, and prints `i`, whether all writes
+/// succeeded, and the time of the close.
+fn late_close_one(world : World, way : String, where_ : String, i : Int) -> Result[Unit, String] {
+  let cfg = tls::TlsConfig::{ ..tls::tls_config_default(), connect_timeout_ms: 10000 }
+  let c = if way == "server" {
+    let files = where_.split(":")
+    let lh = tls::tls_listen(world, "127.0.0.1", 0, files[0], files[1])?
+    io_println(world, i.to_string() + " port " + lh.port.to_string())
+    let c = tls::tls_accept(world, lh)?
+    tls::tls_listener_close(world, lh)
+    c
+  } else {
+    let port = parse_port(where_.split(",")[i])
+    if way == "native" {
+      tls::tls_connect_with(world, "localhost", port, cfg)?
+    } else {
+      let fd = tcp_connect(world, "127.0.0.1", port)
+      if fd < 0 {
+        return Err("connect failed")
+      }
+      tls::tls_wrap_fd_with(world, fd, "localhost", port, cfg)?
+    }
+  }
+  tls::tls_set_timeout(world, c, 10000, 1000)?
+  let wrote = match duplex_write(world, c, duplex_piece(), i % 8 + 3) {
+    Ok(_) => "all"
+    Err(e) => if e.contains("timed out") {
+      "part"
+    } else {
+      return Err(e)
+    }
+  }
+  let t0 = clock_monotonic_us()
+  tls::tls_close(world, c)
+  io_println(world, i.to_string() + " " + wrote + " " + ((clock_monotonic_us() - t0) / 1000L).to_string())
+  Ok(())
+}
+
+/// `count` connections at once that close with data still to go. `way`: `native`
+/// and `wrap` as in `send_close` (`where_`: a port for each), or `server`
+/// (`where_`: `cert.pem:key.pem`; prints a port for each). With `stall_ms` > 0,
+/// it and `max_waiting` replace the limits of the background delivery, and the
+/// system tells `answer_ms` late what TCP has sent. Then the process waits for a
+/// line on stdin (`stay`), panics (`panic`) or exits.
+fn late_close(world : World, way : String, where_ : String, stall_ms : Int, max_waiting : Int, answer_ms : Int, then : String, count : Int) -> Unit {
+  if stall_ms > 0 {
+    unsafe { c_close_limits(stall_ms, max_waiting, answer_ms) }
+  }
+  scope(world, fn(s : Scope) -> Unit {
+    let mut n = 0
+    while n < count {
+      let i = n
+      spawn(s, fn() -> Unit {
+        match late_close_one(world, way, where_, i) {
+          Ok(_) => ()
+          Err(e) => io_println(world, i.to_string() + " error " + e)
+        }
+      })
+      n = n + 1
+    }
+  })
+  if then == "stay" {
+    let _ = io_read_line(world)
+  }
+  if then == "panic" {
+    panic("as asked")
+  }
+}
+
+extern "C" fn c_tls_test_fail_load(sym : Ptr) -> Int = "pion_tls_test_fail_load"
+
+pub fn main(world : World) -> Int {
+  let args = world_args(world)
+  if args.length() == 2 && args[1] == "badhosts" {
+    match bad_hosts(world) {
+      Ok(_) => return 0
+      Err(e) => {
+        io_eprintln(world, "tls badhosts FAILED: " + e)
+        return 1
+      }
+    }
+  }
+  if args.length() == 2 && args[1] == "fullbuf" {
+    match full_send_buffer(world) {
+      Ok(_) => return 0
+      Err(e) => {
+        io_eprintln(world, "tls fullbuf FAILED: " + e)
+        return 1
+      }
+    }
+  }
+  if args.length() == 2 && args[1] == "fdstate" {
+    match fd_state(world) {
+      Ok(_) => return 0
+      Err(e) => {
+        io_eprintln(world, "tls fdstate FAILED: " + e)
+        return 1
+      }
+    }
+  }
+  if args.length() == 2 && args[1] == "refused" {
+    match refused(world) {
+      Ok(_) => return 0
+      Err(e) => {
+        io_eprintln(world, "tls refused FAILED: " + e)
+        return 1
+      }
+    }
+  }
+  if args.length() == 3 && args[1] == "loadfail" {
+    if (unsafe { c_tls_test_fail_load(args[2].as_cstr()) }) != 0 {
+      io_eprintln(world, "tls loadfail FAILED: the hook was not armed (not macOS, or TLS already used)")
+      return 1
+    }
+    match load_failure(world, args[2]) {
+      Ok(_) => {
+        io_println(world, "tls loadfail ok")
+        return 0
+      }
+      Err(e) => {
+        io_eprintln(world, "tls loadfail FAILED: " + e)
+        return 1
+      }
+    }
+  }
+  if args.length() == 5 && args[1] == "duplex" {
+    match duplex(world, parse_port(args[2]), args[3], parse_port(args[4])) {
+      Ok(_) => return 0
+      Err(e) => {
+        io_eprintln(world, "tls duplex FAILED: " + e)
+        return 1
+      }
+    }
+  }
+  if args.length() == 8 && args[1] == "sendclose" {
+    match send_close_at_once(world, parse_port(args[2]), args[3], parse_port(args[4]), parse_port(args[5]), args[6], parse_port(args[7])) {
+      Ok(_) => return 0
+      Err(e) => {
+        io_eprintln(world, "tls sendclose FAILED: " + e)
+        return 1
+      }
+    }
+  }
+  if args.length() == 9 && args[1] == "lateclose" {
+    late_close(world, args[2], args[3], parse_port(args[4]), parse_port(args[5]), parse_port(args[6]), args[7], parse_port(args[8]))
+    return 0
+  }
+  if args.length() == 5 && args[1] == "serverclose" {
+    match server_close(world, args[2], args[3], parse_port(args[4])) {
+      Ok(_) => return 0
+      Err(e) => {
+        io_eprintln(world, "tls serverclose FAILED: " + e)
+        return 1
+      }
+    }
+  }
+  if args.length() != 3 && args.length() != 4 {
+    io_eprintln(world, "usage: tls_e2e <port> <expected protocol> [stall_port]")
+    return 2
+  }
+  let port = parse_port(args[1])
+  let stall_port = if args.length() == 4 { parse_port(args[3]) } else { 0 }
+  match run(world, port, args[2], stall_port) {
+    Ok(_) => {
+      io_println(world, "tls e2e ok")
+      0
+    }
+    Err(e) => {
+      io_eprintln(world, "tls e2e FAILED: " + e)
+      1
+    }
+  }
+}

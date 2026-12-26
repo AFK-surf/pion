@@ -1,0 +1,594 @@
+///|
+fn cas_batch_test_dir(w : World) -> String {
+  match drv_mktemp_dir_near(w, drv_temp_dir(w) + "/cas-batch") {
+    Ok(d) => d
+    Err(e) => panic(e)
+  }
+}
+
+///|
+test "CAS batch sizes match individual no-follow queries" (w : World) {
+  let d = cas_batch_test_dir(w)
+  let keys = ["abc", "usig:def", "../abc", "absent", "abc", "testbin:missing"]
+  for key in ["abc", "usig:def"] {
+    for file in drv_cas_key_files(key) {
+      let (bucket, name) = file
+      let dir = d + "/" + bucket
+      let _ = fs_mkdir_p(w, dir)
+      if fs_write(w, dir + "/" + name, name) is Err(_) {
+        panic("cannot write CAS fixture")
+      }
+    }
+  }
+  if (unsafe { c_cli_is_windows() }) == 0 && !fs_symlink(w, "abc.o", d + "/obj/absent.o") {
+    panic("cannot create CAS symlink")
+  }
+  let sizes = drv_cas_keys_disk_bytes_batch(w, d, keys)
+  let mut i = 0
+  for key in keys {
+    let mut expected = 0L
+    for file in drv_cas_key_files(key) {
+      let (bucket, name) = file
+      let n = unsafe { c_cli_cas_file_size_nofollow(drv_cpath(d), drv_cpath(bucket), drv_cpath(name)) }
+      if n > 0L {
+        expected = expected + n
+      }
+    }
+    if sizes[i] != expected || drv_cas_key_disk_bytes(w, d, key) != expected {
+      panic("wrong CAS size for " + key)
+    }
+    i = i + 1
+  }
+  if sizes[0] == 0L || sizes[1] == 0L || sizes[2] + sizes[3] + sizes[5] != 0L {
+    panic("unexpected missing or unsafe CAS accounting")
+  }
+  drv_rm_rf(w, d)
+}
+
+///|
+test "drv_format_chunk_meta matches drv_write_chunk_meta_at" (w : World) {
+  let d = cas_batch_test_dir(w)
+  let _ = fs_mkdir_p(w, d + "/obj")
+  let ck = sha256_hex("chunk-key-fixture")
+  let sha = sha256_hex("chunk-obj-fixture")
+  if drv_format_chunk_meta("bad-key", 128L, sha) is Some(_) {
+    panic("invalid chunk key must be rejected")
+  }
+  if drv_format_chunk_meta(ck, 63L, sha) is Some(_) {
+    panic("undersized object must be rejected")
+  }
+  if drv_format_chunk_meta(ck, 128L, "not-a-sha") is Some(_) {
+    panic("invalid sha must be rejected")
+  }
+  let formatted = match drv_format_chunk_meta(ck, 128L, sha) {
+    Some(s) => s
+    None => panic("valid chunk meta must format")
+  }
+  let cmeta_path = drv_chunk_meta_path(d, ck)
+  if !drv_write_chunk_meta_at(w, cmeta_path, ck, 128L, sha) {
+    panic("drv_write_chunk_meta_at failed")
+  }
+  match fs_read(w, cmeta_path) {
+    Ok(written) =>
+      if written != formatted {
+        panic("drv_write_chunk_meta_at output diverged from drv_format_chunk_meta")
+      }
+    Err(e) => panic("failed to read cmeta: " + e)
+  }
+  match drv_read_chunk_meta(w, d, ck) {
+    Some((sz, h)) =>
+      if sz != 128L || h != sha {
+        panic("drv_read_chunk_meta returned wrong values")
+      }
+    None => panic("drv_read_chunk_meta failed to verify written cmeta")
+  }
+  drv_rm_rf(w, d)
+}
+
+///|
+test "drv_link_objects_with_bg propagates bg_post errors and link errors" (w : World) {
+  if (unsafe { c_cli_is_windows() }) != 0 {
+    return
+  }
+  let true_bin = if fs_exists(w, "/bin/true") {
+    "/bin/true"
+  } else if fs_exists(w, "/usr/bin/true") {
+    "/usr/bin/true"
+  } else {
+    return
+  }
+  let d = cas_batch_test_dir(w)
+  let ok_tools = AppleTools::{
+    ok: true,
+    clang_bin: "",
+    ld_bin: true_bin,
+    sdk_path: d,
+    macos_ver: "15.0",
+  }
+  let opts = drv_link_opts_empty()
+  let ran_ok : Array[Bool] = [false]
+  match
+    drv_link_objects_with_bg(
+      w,
+      "arm64_apple",
+      ok_tools,
+      "15.0",
+      "",
+      [],
+      "",
+      opts,
+      "",
+      d + "/out-ok",
+      true,
+      bg_post=Some(fn() -> Result[Unit, String] {
+        ran_ok[0] = true
+        Ok(())
+      }),
+    )
+  {
+    Ok(_) =>
+      if !ran_ok[0] {
+        panic("bg_post did not run on Ok path")
+      }
+    Err(e) => panic("unexpected error on Ok path: " + e)
+  }
+  match
+    drv_link_objects_with_bg(
+      w,
+      "arm64_apple",
+      ok_tools,
+      "15.0",
+      "",
+      [],
+      "",
+      opts,
+      "",
+      d + "/out-bg-err",
+      true,
+      bg_post=Some(fn() -> Result[Unit, String] { Err("bg post sentinel") }),
+    )
+  {
+    Ok(_) => panic("bg_post error must propagate when link succeeds")
+    Err(e) =>
+      if e != "bg post sentinel" {
+        panic("unexpected bg_post error: " + e)
+      }
+  }
+  let bad_tools = AppleTools::{
+    ok: true,
+    clang_bin: "",
+    ld_bin: d + "/no-such-linker",
+    sdk_path: d,
+    macos_ver: "15.0",
+  }
+  let ran_err : Array[Bool] = [false]
+  match
+    drv_link_objects_with_bg(
+      w,
+      "arm64_apple",
+      bad_tools,
+      "15.0",
+      "",
+      [],
+      "",
+      opts,
+      "",
+      d + "/out-link-err",
+      true,
+      bg_post=Some(fn() -> Result[Unit, String] {
+        ran_err[0] = true
+        Err("bg post sentinel")
+      }),
+    )
+  {
+    Ok(_) => panic("link error must fail drv_link_objects_with_bg")
+    Err(e) =>
+      if !ran_err[0] || e == "bg post sentinel" {
+        panic("link error must take precedence after bg_post joins: " + e)
+      }
+  }
+  drv_rm_rf(w, d)
+}
+
+///|
+fn cas_test_check_publish(w : World, tmp : String, dst : String, expected : String) -> Unit {
+  if drv_lstat_kind(tmp) != 0 {
+    panic("leaked staged file " + tmp)
+  }
+  match fs_read(w, dst) {
+    Ok(content) =>
+      if content != expected {
+        panic("unexpected published content at " + dst)
+      }
+    Err(e) => panic(e)
+  }
+}
+
+///|
+fn cas_test_identity(path : String) -> String {
+  match drv_cli_lpath_identity(path) {
+    Some(id) => id
+    None => panic("missing identity for " + path)
+  }
+}
+
+///|
+test "cas binary publication preserves identical peers and repairs damaged files" (w : World) {
+  let d = cas_batch_test_dir(w)
+  let pin = drv_cas_pin_open(w, d)
+  let tmp = d + "/stage"
+  let dst = d + "/entry"
+  for pinned in [true, false] {
+    for old in ["ours", "peer", ""] {
+      if fs_write(w, dst, old) is Err(e) {
+        panic(e)
+      }
+      if fs_write(w, tmp, "ours") is Err(e) {
+        panic(e)
+      }
+      let before = cas_test_identity(dst)
+      let ok = if pinned {
+        drv_cas_publish_file_pinned(w, d, pin, ["entry"], tmp, dst)
+      } else {
+        drv_publish_tmp(w, tmp, dst, true)
+      }
+      if !ok {
+        panic("failed to publish shared file")
+      }
+      cas_test_check_publish(w, tmp, dst, "ours")
+      if old == "ours" && cas_test_identity(dst) != before {
+        panic("replaced an identical peer")
+      }
+    }
+  }
+  drv_cas_pin_close(w, pin)
+  drv_rm_rf(w, d)
+}
+
+///|
+test "cas mutable indexes and private outputs replace even identical files" (w : World) {
+  let d = cas_batch_test_dir(w)
+  let pin = drv_cas_pin_open(w, d)
+  let tmp = d + "/stage"
+  let dst = d + "/entry"
+  for pinned in [true, false] {
+    if fs_write(w, dst, "ours") is Err(e) {
+      panic(e)
+    }
+    if fs_write(w, tmp, "ours") is Err(e) {
+      panic(e)
+    }
+    let staged = cas_test_identity(tmp)
+    let ok = if pinned {
+      drv_cas_publish_file_pinned(w, d, pin, ["entry"], tmp, dst, replace=true)
+    } else {
+      drv_publish_tmp(w, tmp, dst, false)
+    }
+    if !ok || cas_test_identity(dst) != staged {
+      panic("failed to replace destination")
+    }
+    cas_test_check_publish(w, tmp, dst, "ours")
+  }
+  drv_cas_pin_close(w, pin)
+  drv_rm_rf(w, d)
+}
+
+///|
+test "cas pinned publication leaves staged file intact on directory conflict" (w : World) {
+  let d = cas_batch_test_dir(w)
+  let pin = drv_cas_pin_open(w, d)
+  let tmp = d + "/stage"
+  let dst = d + "/entry"
+  let _ = fs_mkdir_p(w, dst)
+  if fs_write(w, tmp, "ours") is Err(e) {
+    panic(e)
+  }
+  let status = drv_cas_publish_file_pinned_status(w, d, pin, ["entry"], tmp, dst)
+  if status != -1 || drv_lstat_kind(dst) != 2 {
+    panic("unexpected directory conflict status")
+  }
+  match fs_read(w, tmp) {
+    Ok(content) =>
+      if content != "ours" {
+        panic("staged content changed")
+      }
+    Err(e) => panic(e)
+  }
+  drv_cas_pin_close(w, pin)
+  drv_rm_rf(w, d)
+}
+
+///|
+test "cas pinned publication allow_empty accepts empty files only when requested and stays fail-closed" (w : World) {
+  let d = cas_batch_test_dir(w)
+  let pin = drv_cas_pin_open(w, d)
+  let tmp = d + "/stage"
+  // 1. Default allow_empty=false rejects 0-byte staged file.
+  let dst_reject = d + "/entry_reject"
+  if fs_write(w, tmp, "") is Err(e) {
+    panic(e)
+  }
+  if drv_cas_publish_file_pinned_status(w, d, pin, ["entry_reject"], tmp, dst_reject) != -1 {
+    panic("expected default publish to reject 0-byte file")
+  }
+  if fs_exists(w, dst_reject) {
+    panic("rejected 0-byte publish created destination")
+  }
+  // 2. allow_empty=true accepts 0-byte staged file as a regular 0-byte entry.
+  let dst_ok = d + "/entry_ok"
+  if fs_write(w, tmp, "") is Err(e) {
+    panic(e)
+  }
+  if drv_cas_publish_file_pinned_status(w, d, pin, ["entry_ok"], tmp, dst_ok, allow_empty=true) != 1 {
+    panic("expected allow_empty publish to accept 0-byte file")
+  }
+  match drv_lstat_regular_size_allow_empty(w, dst_ok) {
+    Some(0L) => ()
+    _ => panic("expected published 0-byte regular file")
+  }
+  // 3. allow_empty=true racing against an existing 0-byte regular file succeeds.
+  if fs_write(w, tmp, "") is Err(e) {
+    panic(e)
+  }
+  if drv_cas_publish_file_pinned_status(w, d, pin, ["entry_ok"], tmp, dst_ok, allow_empty=true) != 1 {
+    panic("expected allow_empty race against existing 0-byte file to succeed")
+  }
+  // 4. allow_empty=true still fails closed on directory conflict.
+  let dst_dir = d + "/entry_dir"
+  let _ = fs_mkdir_p(w, dst_dir)
+  if fs_write(w, tmp, "") is Err(e) {
+    panic(e)
+  }
+  if drv_cas_publish_file_pinned_status(w, d, pin, ["entry_dir"], tmp, dst_dir, allow_empty=true) != -1 ||
+    drv_lstat_kind(dst_dir) != 2 {
+    panic("expected allow_empty directory conflict to fail closed")
+  }
+  if !fs_exists(w, tmp) {
+    panic("staged file removed on allow_empty directory conflict")
+  }
+  // 5. allow_empty=true still fails closed when staged source is a symlink.
+  if (unsafe { c_cli_is_windows() }) == 0 {
+    let target = d + "/empty_target"
+    let link_src = d + "/stage_link"
+    let dst_link = d + "/entry_link"
+    if fs_write(w, target, "") is Err(e) {
+      panic(e)
+    }
+    if !fs_symlink(w, target, link_src) {
+      panic("cannot create symlink source")
+    }
+    if drv_cas_publish_file_pinned_status(w, d, pin, ["entry_link"], link_src, dst_link, allow_empty=true) != -1 {
+      panic("expected allow_empty symlink source to fail closed")
+    }
+    if fs_exists(w, dst_link) {
+      panic("symlink source created destination")
+    }
+  }
+  drv_cas_pin_close(w, pin)
+  drv_rm_rf(w, d)
+}
+
+///|
+test "drv_ssa_chunk preserves quoted and commented symbols and standalone braces" {
+  // Force the first function into chunk 1 with one large comment.
+  let mut pad = "aaaaaaaaaaaaaaaa"
+  while pad.length() < drv_chunk_min_bytes() { pad = pad + pad }
+  let ty = "type :pair = { l, l }\n"
+  let data = "data $local = { b \"$local\", l $local } # $local\n"
+  let body = "function $slow() {\n@start\n  # $local \" }\n  call $local()\n  ret\n}\n"
+  let plain = "export function $plain() {\n@start\n  call $slow()\n  call $local()\n  call $other()\n  ret\n}"
+  let ssa = ty + data + "#" + pad + "\n" + body + plain
+  let plan = drv_ssa_chunk_plan(ssa)
+  if plan.n_chunks != 2 || plan.chunk_items[1].length() != 2 {
+    panic("a brace inside the comment must not terminate the function")
+  }
+  let first = drv_ssa_chunk_text(ssa, plan, 0, "u_")
+  if first != ty + "export data $u_local = { b \"$local\", l $u_local } # $local\n#" + pad + "\n" {
+    panic("quoted and commented references must stay literal")
+  }
+  let second = drv_ssa_chunk_text(ssa, plan, 1, "u_")
+  let want = ty + "export function $u_slow() {\n@start\n  # $local \" }\n  call $u_local()\n  ret\n}\n" +
+    "export function $plain() {\n@start\n  call $u_slow()\n  call $u_local()\n  call $other()\n  ret\n}"
+  if second != want { panic("unexpected chunk symbol rewrite") }
+}
+
+///|
+test "drv_ssa_chunk defines the shared string literals each chunk names" {
+  let mut pad = "aaaaaaaaaaaaaaaa"
+  while pad.length() < drv_chunk_min_bytes() { pad = pad + pad }
+  let lit = fn(c : String) -> String {
+    let mut key = c
+    while key.length() < 32 { key = key + c }
+    "$pion_str_h" + key + "_hdr"
+  }
+  let def = fn(c : String) -> String { "weak section \".rodata\" data " + lit(c) + " = align 8 { w 0, b \"" + c + "\", b 0 }\n" }
+  let table = "export data $tab = align 8 { l " + lit("b") + " + 24 }\n"
+  let cstr = "weak section \".rodata\" data $pion_cstr_ha = { b \"a\", b 0 }\n"
+  let body = "export function l $f() {\n@start\n  # " + lit("d") + "\n  %a =l add " + lit("c") + ", 24\n  %b =l add " +
+  lit("b") + ", 24\n  %c =l add " + lit("c") + ", 24\n  ret $pion_cstr_ha\n}\n"
+  let ssa = def("a") + def("b") + def("c") + def("d") + table + cstr + "#" + pad + "\n" + body
+  let plan = drv_ssa_chunk_plan(ssa)
+  assert(plan.n_chunks == 2)
+  // No chunk names `a`, and `d` only in a comment: neither is emitted.
+  assert(drv_ssa_chunk_text(ssa, plan, 0, "u_") == table + cstr + "#" + pad + "\n" + def("b"))
+  assert(drv_ssa_chunk_text(ssa, plan, 1, "u_") == body + def("c") + def("b"))
+}
+
+///|
+test "drv_ssa_chunk preserves unchanged test chunks when inserting 2 tests at top" {
+  // Build a multi-chunk test SSA with >= 64 KiB of non-function data so
+  // `drv_ssa_chunk_plan` places functions starting in chunk 1 and cuts on
+  // content-defined `(fnv1a(name) & 63) == 0` anchors across ~4+ fn chunks.
+  let mk_ssa = fn(names : Array[String]) -> String {
+    let syms = reach_test_fn_syms(names)
+    let sb = StringBuilder()
+    let mut pad = "0123456789abcdef"
+    while pad.length() < 1024 { pad = pad + pad }
+    let mut pi = 0
+    while pi < 72 {
+      sb.write_string("data $pad_")
+      sb.write_string(pi.to_string())
+      sb.write_string(" = { b \"")
+      sb.write_string(pad)
+      sb.write_string("\" }\n")
+      pi = pi + 1
+    }
+    let mut fn_body_pad = "    %v =l add %v, 1\n"
+    while fn_body_pad.length() < 20480 { fn_body_pad = fn_body_pad + fn_body_pad }
+    let mut ti = 0
+    while ti < names.length() {
+      sb.write_string("function $")
+      sb.write_string(syms[ti])
+      sb.write_string("() {\n@start\n    %v =l copy 0\n")
+      sb.write_string(fn_body_pad)
+      sb.write_string("    ret\n}\n")
+      ti = ti + 1
+    }
+    sb.write_string("data $__pion_test_fns = align 8 {\n")
+    ti = 0
+    while ti < syms.length() {
+      sb.write_string("    l $")
+      sb.write_string(syms[ti])
+      if ti + 1 < syms.length() { sb.write_string(",\n") } else { sb.write_string("\n") }
+      ti = ti + 1
+    }
+    sb.write_string("}\nexport function w $main(w %argc, l %argv) {\n@start\n    ret 0\n}\n")
+    sb.to_string()
+  }
+  let base_names : Array[String] = []
+  let ins_names : Array[String] = ["new_top_0", "new_top_1"]
+  let mut i = 0
+  while i < 400 {
+    let nm = "case_" + i.to_string()
+    base_names.push(nm)
+    ins_names.push(nm)
+    i = i + 1
+  }
+  let ssa0 = mk_ssa(base_names)
+  let ssa1 = mk_ssa(ins_names)
+  let plan0 = drv_ssa_chunk_plan(ssa0)
+  let plan1 = drv_ssa_chunk_plan(ssa1)
+  assert(plan0.n_chunks >= 4)
+  assert(plan0.n_chunks == plan1.n_chunks)
+  let h0 : Map[String, Bool] = Map::new()
+  let mut c = 1
+  while c < plan0.n_chunks {
+    h0.set(cas_sha256_hex(drv_ssa_chunk_text(ssa0, plan0, c, "u_")), true)
+    c = c + 1
+  }
+  let mut unchanged_fn = 0
+  c = 1
+  while c < plan1.n_chunks {
+    let hc = cas_sha256_hex(drv_ssa_chunk_text(ssa1, plan1, c, "u_"))
+    if h0.contains(hc) { unchanged_fn = unchanged_fn + 1 }
+    c = c + 1
+  }
+  let total_fn = plan1.n_chunks - 1
+  assert(unchanged_fn >= total_fn - 2)
+  assert(unchanged_fn > 0)
+
+  // Verify chunk 0's $__pion_test_fns table references match 1-to-1 with the
+  // rewritten local test function definitions (u_pion_test_fn_h...) in chunks 1+.
+  let check_table_matches_defs = fn(ssa : String, plan : DrvSsaChunkPlan, want_n : Int) {
+    let c0 = drv_ssa_chunk_text(ssa, plan, 0, "u_")
+    let tbl_tag = "export data $u___pion_test_fns = align 8 {\n"
+    let tag_pos = drv_find_substr(c0, tbl_tag, 0)
+    assert(tag_pos >= 0)
+    let tbl_pos = tag_pos + tbl_tag.length()
+    let tbl_end = drv_find_substr(c0, "}", tbl_pos)
+    assert(tbl_end >= 0)
+    let tbl_refs : Map[String, Bool] = Map::new()
+    let tbl_list : Array[String] = []
+    let mut rp = tbl_pos
+    while rp < tbl_end {
+      let nl = c0.view(rp, tbl_end).index_of_byte(b'\n')
+      let line_end = if nl < 0 { tbl_end } else { rp + nl }
+      let mut lo = rp
+      let mut hi = line_end
+      while lo < hi && (c0.code_unit_at(lo) == 32 || c0.code_unit_at(lo) == 9) {
+        lo = lo + 1
+      }
+      while hi > lo && (c0.code_unit_at(hi - 1) == 32 || c0.code_unit_at(hi - 1) == 9) {
+        hi = hi - 1
+      }
+      if hi > lo {
+        let ln = c0.slice(lo, hi)
+        let entry = if drv_ends_with(ln, ",") { ln.slice(0, ln.length() - 1) } else { ln }
+        assert(drv_starts_with(entry, "l $u_pion_test_fn_h"))
+        let sym = entry.slice(3, entry.length())
+        assert(!tbl_refs.contains(sym))
+        tbl_refs.set(sym, true)
+        tbl_list.push(sym)
+      }
+      rp = if line_end < tbl_end { line_end + 1 } else { tbl_end }
+    }
+    let def_syms : Map[String, Bool] = Map::new()
+    let mut ci = 1
+    while ci < plan.n_chunks {
+      let ct = drv_ssa_chunk_text(ssa, plan, ci, "u_")
+      let mut dp = 0
+      while dp < ct.length() {
+        let nl = ct.view(dp, ct.length()).index_of_byte(b'\n')
+        let line_end = if nl < 0 { ct.length() } else { dp + nl }
+        let ln = ct.slice(dp, line_end)
+        if drv_starts_with(ln, "export function $u_pion_test_fn_h") {
+          let lp = ln.view(0, ln.length()).index_of_byte(b'(')
+          assert(lp >= 0)
+          let sym = ln.slice(17, lp)
+          assert(!def_syms.contains(sym))
+          def_syms.set(sym, true)
+        }
+        dp = if line_end < ct.length() { line_end + 1 } else { ct.length() }
+      }
+      ci = ci + 1
+    }
+    assert(tbl_refs.length() == want_n)
+    assert(def_syms.length() == want_n)
+    let mut k = 0
+    while k < tbl_list.length() {
+      assert(def_syms.contains(tbl_list[k]))
+      k = k + 1
+    }
+  }
+  check_table_matches_defs(ssa0, plan0, base_names.length())
+  check_table_matches_defs(ssa1, plan1, ins_names.length())
+}
+
+///|
+test "a testmeta entry keeps each test's file and rejects damaged entries" {
+  // Duplicate names in two files, a name that looks like a group line.
+  let names = ["a", "2 b", "tab\there", "a"]
+  let files = ["src/lib.pion", "x y_test.pion", "x y_test.pion", "z_test.pion"]
+  let body = "testmeta-v2 abc\n1 src/lib.pion\na\n2 x y_test.pion\n2 b\ntab\\there\n1 z_test.pion\na\n"
+  let sealed = fn(b : String) -> String { b + drv_testmeta_digest("k1", b) + "\n" }
+  let txt = drv_testmeta_format("k1", "abc", names, files)
+  assert_eq(txt, sealed(body))
+  match drv_testmeta_parse("k1", txt) {
+    Some(m) => {
+      assert_eq(m.okey, "abc")
+      assert_eq(m.names, names)
+      assert_eq(m.files, files)
+    }
+    None => panic("entry not read back")
+  }
+  let none = drv_testmeta_format("k1", "NONE", [], [])
+  assert(drv_testmeta_parse("k1", none) is Some(_), "NONE entry not read back")
+  assert(drv_testmeta_parse("k2", txt) is None && drv_testmeta_parse("k2", none) is None, "entry of another key accepted")
+  // The first line as compilers before `testmeta-v2` read it: an object key.
+  assert(!cas_is_safe_key("testbin:testmeta-v2 abc.o"), "an old compiler would accept the entry")
+  let digest = slice_str(txt, body.length(), txt.length())
+  let head = "testmeta-v2 abc\n1 src/lib.pion\na\n"
+  // Cut at a group boundary, a larger count, an absolute path: each with the
+  // digest of the whole entry and without one. Then cuts at every byte.
+  for b in [head, body.replace("1 src/lib.pion", "3 src/lib.pion"), body.replace("src/lib.pion", "/tmp/x.pion"), "testmeta-v2 NONE\n"] {
+    assert(b != body, "case not built: " + b)
+    assert(drv_testmeta_parse("k1", b) is None && drv_testmeta_parse("k1", b + digest) is None, "accepted: " + b)
+  }
+  for i in 0..<txt.length() {
+    assert(drv_testmeta_parse("k1", slice_str(txt, 0, i)) is None, "accepted a cut at " + i.to_string())
+  }
+  // Malformed under a matching digest, and the old format.
+  for b in ["", "NONE\n", "abc\na\n", "testmeta-v2 abc\n", "testmeta-v2 abc\n2 f\na\n", "testmeta-v2 abc\n0 f\na\n", "testmeta-v2 abc\n01 f\na\n", "testmeta-v2 abc\n1x f\na\n", "testmeta-v2 abc\n+1 f\na\n", "testmeta-v2 abc\nf\na\n", "testmeta-v2 ../x\n1 f\na\n", "testmeta-v2 NONE\n1 f\na\n"] {
+    assert(drv_testmeta_parse("k1", b) is None && drv_testmeta_parse("k1", sealed(b)) is None, "accepted: " + b)
+  }
+}

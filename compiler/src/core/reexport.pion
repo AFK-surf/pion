@@ -1,0 +1,1024 @@
+///|
+// =============================================================================
+// `pub use <alias>::<Symbol> [as <ExportName>]` — explicit single-symbol
+// re-exports (SPEC.md §3.2 "Re-exports").
+//
+// A re-export is resolved once, while checking the re-exporting package, to
+// its canonical target (defining package + original name + kind) and stored in
+// `TypeChecker.reexports`; chains collapse because a re-export of a re-export
+// copies the already-canonical target. Downstream packages never see the
+// re-export as a symbol of its own: before type checking, every reference
+// `alias::ExportName` whose package re-exports `ExportName` is rewritten to
+// the reserved canonical form `@canon:<pkg>::<Name>` (types, struct literals,
+// patterns, trait bounds, impls) or `EPath("@canon:<pkg>", <name>)` (functions,
+// constants). All type-checking and codegen paths already resolve `@canon:`
+// transitively, so `b::Bar` is nominally identical to `a::Foo`, needs no
+// `import "a"`, and compiles to the very same symbol (no wrapper, no runtime
+// cost). The pre-rewrite declarations are kept in `SourceFile.src_decls` so
+// source-facing consumers (stubs, `.pionsig`, lint) still see what was written.
+// =============================================================================
+
+///|
+struct RxCtx {
+  tc : Option[TypeChecker]
+  /// File import alias -> imported package that declares re-exports.
+  pkgs : Map[String, ImportedPkg]
+  /// File import alias -> imported package shadowed by a sibling file's import
+  /// of the same alias (`file_import_aliases[f.path][al] != import_aliases[al]`).
+  alias_pkgs : Map[String, ImportedPkg]
+  /// Pure alias rename map (`old_alias -> new_alias`) used when emitting a
+  /// single-file `.pionstub` for a package with colliding file-local aliases.
+  rename_aliases : Map[String, String]
+  mut hits : Int
+}
+
+///|
+fn rx_kind_of_target(
+  ip : ImportedPkg,
+  sym : String,
+) -> (String, Bool, Span) {
+  // (kind, is_pub, decl span); kind "" = unknown.
+  match ip.tc.structs.get(sym) {
+    Some(si) => return ("struct", si.decl.is_pub, si.decl.span)
+    None => ()
+  }
+  match ip.tc.enums.get(sym) {
+    Some(ei) => return ("enum", ei.decl.is_pub, ei.decl.span)
+    None => ()
+  }
+  match ip.tc.traits.get(sym) {
+    Some(ti) => return ("trait", ti.decl.is_pub, ti.decl.span)
+    None => ()
+  }
+  match ip.tc.fns.get(sym) {
+    Some(fi) => return ("fn", fi.decl.is_pub, fi.decl.span)
+    None => ()
+  }
+  match ip.tc.extern_fns.get(sym) {
+    Some(ef) => return ("fn", ef.decl.is_pub, ef.decl.span)
+    None => ()
+  }
+  if ip.tc.consts.contains(sym) {
+    let is_pub = match ip.tc.const_pub.get(sym) {
+      Some(b) => b
+      None => false
+    }
+    return ("const", is_pub, span_new("", 0, 0))
+  }
+  ("", false, span_new("", 0, 0))
+}
+
+///|
+/// Top-level names a package declares itself (re-export names must not clash).
+fn rx_own_top_level_names(pkg : Package) -> Map[String, Bool] {
+  let out : Map[String, Bool] = Map([])
+  let mut fi = 0
+  while fi < pkg.files.length() {
+    let decls = pkg.files[fi].decls
+    let mut di = 0
+    while di < decls.length() {
+      match decls[di] {
+        DStruct(sd) => out.set(sd.name, true)
+        DEnum(ed) => out.set(ed.name, true)
+        DFn(fd) => if fd.receiver_type == "" { out.set(fd.name, true) }
+        DExternFn(ef) => out.set(ef.name, true)
+        DTrait(td) => out.set(td.name, true)
+        DConst(cd) => out.set(cd.name, true)
+        _ => ()
+      }
+      di = di + 1
+    }
+    fi = fi + 1
+  }
+  out
+}
+
+///|
+/// Validates this package's `pub use` declarations and records their canonical
+/// targets in `tc.reexports` (must run after file import aliases are registered).
+fn tc_register_reexports(tc : TypeChecker, pkg : Package) -> Unit {
+  let mut any = false
+  let mut fi = 0
+  while fi < pkg.files.length() {
+    if pkg.files[fi].uses.length() > 0 {
+      any = true
+    }
+    fi = fi + 1
+  }
+  if !any {
+    return
+  }
+  let own = rx_own_top_level_names(pkg)
+  fi = 0
+  while fi < pkg.files.length() {
+    let f = pkg.files[fi]
+    let f_al = match tc.file_import_aliases.get(f.path) {
+      Some(m) => m
+      None => Map([])
+    }
+    let mut ui = 0
+    while ui < f.uses.length() {
+      let u = f.uses[ui]
+      ui = ui + 1
+      let shown = "pub use " + u.alias_name + "::" + u.sym
+      let ip_opt = match f_al.get(u.alias_name) {
+        Some(canon) => tc.imported_pkgs.get(canon)
+        None => None
+      }
+      let ip = match ip_opt {
+        Some(p) => p
+        None => {
+          tc_err(
+            tc,
+            u.span,
+            "E_UNKNOWN_PACKAGE",
+            "`" + shown + "`: `" + u.alias_name + "` is not a package imported by `" + f.path + "`",
+            "package alias imported by this file",
+            u.alias_name,
+            "add `import \"" + u.alias_name + "\"` to this file (re-exports only reach directly imported packages)",
+          )
+          continue
+        }
+      }
+      let target = match ip.tc.reexports.get(u.sym) {
+        Some(t) => t
+        None => {
+          let (kind, is_pub, decl_sp) = rx_kind_of_target(ip, u.sym)
+          if kind == "" {
+            tc_err(
+              tc,
+              u.span,
+              "E_TYPE_MISMATCH",
+              "`" + shown + "`: package `" + ip.name + "` has no top-level symbol `" + u.sym + "`",
+              "pub fn, struct, enum, trait, or top-level `let` of `" + ip.name + "`",
+              u.sym,
+              match ip.tc.renames.get(u.sym) {
+                Some(n) if !has_qual_sep(n) =>
+                  "`" + u.sym + "` is called `" + n + "` now: `pub use " + u.alias_name + "::" + n + " as " + u.export_name + "` keeps the name here"
+                Some(n) => "`" + u.sym + "` is called `" + n + "` now"
+                None => "re-export an existing `pub` symbol of `" + u.alias_name + "` or check its spelling"
+              },
+            )
+            continue
+          }
+          if !is_pub {
+            emit_private_err_at(tc, u.span, kind, ip.name, u.sym, decl_sp, ip.tc.from_stub)
+            continue
+          }
+          ReexportTarget::{ pkg: ip.name, name: u.sym, kind: kind }
+        }
+      }
+      if own.contains(u.export_name) || tc.reexports.contains(u.export_name) {
+        tc_err(
+          tc,
+          u.span,
+          "E_DUP_DEF",
+          "`" + shown + "` re-exports `" + u.export_name + "`, which is already defined in package `" + pkg.name + "`",
+          "unique top-level name",
+          u.export_name,
+          "rename the re-export with `" + shown + " as <OtherName>`",
+        )
+        continue
+      }
+      tc.reexports.set(u.export_name, target)
+      tc.reexport_names.push(u.export_name)
+    }
+    fi = fi + 1
+  }
+}
+
+///|
+/// Rewrites references to imported re-exports and colliding file-local import
+/// aliases onto their canonical targets (see the file header). Files with no
+/// re-exporting imports and no sibling-shadowed import aliases are untouched.
+fn tc_rewrite_reexport_refs(tc : TypeChecker, pkg : Package) -> Unit {
+  let mut any_rx = false
+  let mut ii = 0
+  while ii < tc.imported_pkg_names.length() {
+    match tc.imported_pkgs.get(tc.imported_pkg_names[ii]) {
+      Some(ip) => if ip.tc.reexport_names.length() > 0 { any_rx = true }
+      None => ()
+    }
+    ii = ii + 1
+  }
+  let mut any_shadow = false
+  let mut fi = 0
+  while fi < pkg.files.length() && !any_shadow {
+    let f = pkg.files[fi]
+    match tc.file_import_aliases.get(f.path) {
+      Some(f_al) => {
+        let mut k = 0
+        while k < f.imports.length() {
+          let al = f.imports[k].alias_name
+          match (f_al.get(al), tc.import_aliases.get(al)) {
+            (Some(canon), Some(pkg_canon)) =>
+              if canon != pkg_canon {
+                any_shadow = true
+                break
+              }
+            _ => ()
+          }
+          k = k + 1
+        }
+      }
+      None => ()
+    }
+    fi = fi + 1
+  }
+  fi = 0
+  while fi < pkg.files.length() {
+    let f = pkg.files[fi]
+    fi = fi + 1
+    if !any_rx && !any_shadow {
+      rx_restore_src_decls(f)
+      continue
+    }
+    let pkgs : Map[String, ImportedPkg] = Map([])
+    let alias_pkgs : Map[String, ImportedPkg] = Map([])
+    let seen_file : Map[String, Bool] = Map([])
+    let mut k = 0
+    while k < f.imports.length() {
+      seen_file.set(f.imports[k].alias_name, true)
+      k = k + 1
+    }
+    let mut n = 0
+    match tc.file_import_aliases.get(f.path) {
+      Some(f_al) => {
+        k = 0
+        while k < f.imports.length() {
+          let al = f.imports[k].alias_name
+          k = k + 1
+          match f_al.get(al) {
+            Some(canon) =>
+              match tc.imported_pkgs.get(canon) {
+                Some(ip) => {
+                  if ip.tc.reexport_names.length() > 0 && !pkgs.contains(al) {
+                    pkgs.set(al, ip)
+                    n = n + 1
+                  }
+                  match tc.import_aliases.get(al) {
+                    Some(pkg_canon) =>
+                      if pkg_canon != canon && !alias_pkgs.contains(al) {
+                        alias_pkgs.set(al, ip)
+                        n = n + 1
+                      }
+                    None => ()
+                  }
+                }
+                None => ()
+              }
+            None => ()
+          }
+        }
+      }
+      None => ()
+    }
+    // Also honor package-level import aliases from sibling files (matching
+    // `resolve_alias_pkg`), unless declared by an import alias in this file.
+    if any_rx {
+      let pkg_als = tc.import_aliases.keys()
+      let mut pk = 0
+      while pk < pkg_als.length() {
+        let al = pkg_als[pk]
+        pk = pk + 1
+        if !seen_file.contains(al) {
+          match tc.import_aliases.get(al) {
+            Some(canon) =>
+              match tc.imported_pkgs.get(canon) {
+                Some(ip) =>
+                  if ip.tc.reexport_names.length() > 0 {
+                    pkgs.set(al, ip)
+                    n = n + 1
+                  }
+                None => ()
+              }
+            None => ()
+          }
+        }
+      }
+    }
+    if n == 0 {
+      rx_restore_src_decls(f)
+      continue
+    }
+    let base = if f.src_decls.length() > 0 { f.src_decls } else { f.decls }
+    let ctx = RxCtx::{ tc: Some(tc), pkgs: pkgs, alias_pkgs: alias_pkgs, rename_aliases: Map([]), hits: 0 }
+    let out : Array[Decl] = []
+    let mut di = 0
+    while di < base.length() {
+      out.push(rx_decl(ctx, base[di]))
+      di = di + 1
+    }
+    if ctx.hits == 0 {
+      rx_restore_src_decls(f)
+      continue
+    }
+    if f.src_decls.length() == 0 {
+      di = 0
+      while di < f.decls.length() {
+        f.src_decls.push(f.decls[di])
+        di = di + 1
+      }
+    }
+    di = 0
+    while di < out.length() && di < f.decls.length() {
+      f.decls[di] = out[di]
+      di = di + 1
+    }
+  }
+}
+
+///|
+/// Undoes an earlier check's rewrite when the same `SourceFile` is checked
+/// again against imports that no longer redirect anything.
+fn rx_restore_src_decls(f : SourceFile) -> Unit {
+  if f.src_decls.length() == 0 {
+    return
+  }
+  let mut di = 0
+  while di < f.src_decls.length() && di < f.decls.length() {
+    f.decls[di] = f.src_decls[di]
+    di = di + 1
+  }
+  f.src_decls.clear()
+}
+
+///|
+/// `pkg` as written: files whose references were rewritten by
+/// `tc_rewrite_reexport_refs` get their original declarations back.
+pub fn source_view_pkg(pkg : Package) -> Package {
+  let mut changed = false
+  let mut fi = 0
+  while fi < pkg.files.length() {
+    if pkg.files[fi].src_decls.length() > 0 || pkg.files[fi].user_decls >= 0 {
+      changed = true
+    }
+    fi = fi + 1
+  }
+  if !changed {
+    return pkg
+  }
+  let files : Array[SourceFile] = []
+  fi = 0
+  while fi < pkg.files.length() {
+    let f = pkg.files[fi]
+    let base = if f.src_decls.length() > 0 { f.src_decls } else { f.decls }
+    if f.user_decls >= 0 && base.length() > f.user_decls {
+      // Hide `#derive` expansions: source-facing consumers see what was written.
+      let user : Array[Decl] = []
+      let mut di = 0
+      while di < f.user_decls {
+        user.push(base[di])
+        di = di + 1
+      }
+      files.push(SourceFile::{ ..f, decls: user, src_decls: [], user_decls: -1 })
+    } else if f.src_decls.length() > 0 {
+      files.push(SourceFile::{ ..f, decls: f.src_decls, src_decls: [] })
+    } else {
+      files.push(f)
+    }
+    fi = fi + 1
+  }
+  Package::{ name: pkg.name, files: files }
+}
+
+/// Rewrites file-local import alias prefixes in `f.decls` according to `renames`
+/// (`old_alias -> new_alias`) without mutating `f` in place. Used by
+/// `emit_pion_stub_checked_impl` so sibling files binding the same alias to
+/// different packages never collide inside a single-file `.pionstub`.
+fn rx_rewrite_file_aliases(f : SourceFile, renames : Map[String, String]) -> SourceFile {
+  if renames.length() == 0 {
+    return f
+  }
+  let ctx = RxCtx::{ tc: None, pkgs: Map([]), alias_pkgs: Map([]), rename_aliases: renames, hits: 0 }
+  let out : Array[Decl] = []
+  let mut di = 0
+  while di < f.decls.length() {
+    out.push(rx_decl(ctx, f.decls[di]))
+    di = di + 1
+  }
+  if ctx.hits == 0 {
+    return f
+  }
+  SourceFile::{ ..f, decls: out }
+}
+
+///|
+fn rx_lookup(ctx : RxCtx, alias_name : String, sym : String) -> Option[ReexportTarget] {
+  match ctx.pkgs.get(alias_name) {
+    Some(ip) => ip.tc.reexports.get(sym)
+    None => None
+  }
+}
+
+///|
+/// `alias::Name` naming a re-exported or file-shadowed type/trait ->
+/// `@canon:<pkg>::<Name>`. When `check_priv` is true and the rewrite comes
+/// from a colliding file-local alias (not a validated `pub use`), enforces
+/// `is_pub` up front because `@canon:` bypasses type/trait privacy checks
+/// used for default-arg expansion.
+fn rx_type_name(ctx : RxCtx, name : String, sp : Span, check_priv : Bool) -> String {
+  if !has_qual_sep(name) || starts_with_str(name, "@canon:") {
+    return name
+  }
+  let qp = split_qual_name(name)
+  if has_qual_sep(qp.name) {
+    return name
+  }
+  match rx_lookup(ctx, qp.prefix, qp.name) {
+    Some(t) =>
+      if t.kind == "struct" || t.kind == "enum" || t.kind == "trait" {
+        ctx.hits = ctx.hits + 1
+        return "@canon:" + t.pkg + "::" + t.name
+      }
+    None => ()
+  }
+  match ctx.rename_aliases.get(qp.prefix) {
+    Some(new_al) => {
+      ctx.hits = ctx.hits + 1
+      return new_al + "::" + qp.name
+    }
+    None => ()
+  }
+  match ctx.alias_pkgs.get(qp.prefix) {
+    Some(ip) => {
+      if check_priv {
+        match ctx.tc {
+          Some(tc) => {
+            let (kind, is_pub, decl_sp) = rx_kind_of_target(ip, qp.name)
+            if (kind == "struct" || kind == "enum" || kind == "trait") && !is_pub {
+              emit_private_err_at(tc, sp, kind, ip.name, qp.name, decl_sp, ip.tc.from_stub)
+            }
+          }
+          None => ()
+        }
+      }
+      ctx.hits = ctx.hits + 1
+      "@canon:" + ip.name + "::" + qp.name
+    }
+    None => name
+  }
+}
+
+///|
+fn rx_names(ctx : RxCtx, names : Array[String], sp : Span) -> Array[String] {
+  let out : Array[String] = []
+  let mut i = 0
+  while i < names.length() {
+    out.push(rx_type_name(ctx, names[i], sp, true))
+    i = i + 1
+  }
+  out
+}
+
+///|
+fn rx_ty(ctx : RxCtx, te : TypeExpr) -> TypeExpr {
+  let h0 = ctx.hits
+  match te {
+    TyName(name, args, sp) => {
+      let nn = rx_type_name(ctx, name, sp, true)
+      let na = rx_tys(ctx, args)
+      if ctx.hits == h0 { te } else { TyName(nn, na, sp) }
+    }
+    TyFn(params, ret, sp) => {
+      let np = rx_tys(ctx, params)
+      let nr = rx_ty(ctx, ret)
+      if ctx.hits == h0 { te } else { TyFn(np, nr, sp) }
+    }
+    TyTuple(elems, sp) => {
+      let ne = rx_tys(ctx, elems)
+      if ctx.hits == h0 { te } else { TyTuple(ne, sp) }
+    }
+    TyDynTrait(name, sp) => {
+      let nn = rx_type_name(ctx, name, sp, true)
+      if ctx.hits == h0 { te } else { TyDynTrait(nn, sp) }
+    }
+    TyMissing(_) => te
+  }
+}
+
+///|
+fn rx_tys(ctx : RxCtx, tys : Array[TypeExpr]) -> Array[TypeExpr] {
+  let n = tys.length()
+  let mut i = 0
+  while i < n {
+    let hi = ctx.hits
+    let nt = rx_ty(ctx, tys[i])
+    if ctx.hits != hi {
+      let out : Array[TypeExpr] = Array::with_capacity(n)
+      let mut j = 0
+      while j < i { out.push(tys[j]); j = j + 1 }
+      out.push(nt)
+      i = i + 1
+      while i < n { out.push(rx_ty(ctx, tys[i])); i = i + 1 }
+      return out
+    }
+    i = i + 1
+  }
+  tys
+}
+
+///|
+fn rx_bounds(ctx : RxCtx, bounds : Array[TypeBound], sp : Span) -> Array[TypeBound] {
+  let out : Array[TypeBound] = []
+  let mut i = 0
+  while i < bounds.length() {
+    out.push(TypeBound::{ param: bounds[i].param, traits: rx_names(ctx, bounds[i].traits, sp) })
+    i = i + 1
+  }
+  out
+}
+
+///|
+fn rx_params(ctx : RxCtx, ps : Array[Param]) -> Array[Param] {
+  let out : Array[Param] = []
+  let mut i = 0
+  while i < ps.length() {
+    let p = ps[i]
+    let de = match p.default_expr {
+      Some(e) => Some(rx_expr(ctx, e))
+      None => None
+    }
+    out.push(Param::{ ..p, ty: rx_ty(ctx, p.ty), default_expr: de })
+    i = i + 1
+  }
+  out
+}
+
+///|
+fn rx_fn(ctx : RxCtx, fd : FnDecl) -> FnDecl {
+  FnDecl::{
+    ..fd,
+    type_bounds: rx_bounds(ctx, fd.type_bounds, fd.span),
+    params: rx_params(ctx, fd.params),
+    ret_ty: rx_ty(ctx, fd.ret_ty),
+    body: rx_stmts(ctx, fd.body),
+  }
+}
+
+///|
+fn rx_decl(ctx : RxCtx, d : Decl) -> Decl {
+  match d {
+    DStruct(sd) => {
+      let fs : Array[FieldDecl] = []
+      let mut i = 0
+      while i < sd.fields.length() {
+        let fd = sd.fields[i]
+        // `#json(default = <expr>)` is code of this file too (`#derive(Json)`
+        // evaluates it in `Name::d__default_<f>`): same alias rewrites.
+        let js = match fd.json {
+          Some(a) =>
+            match a.default_expr {
+              Some(e) => Some(JsonAttr::{ ..a, default_expr: Some(rx_expr(ctx, e)) })
+              None => fd.json
+            }
+          None => None
+        }
+        fs.push(FieldDecl::{ ..fd, ty: rx_ty(ctx, fd.ty), json: js })
+        i = i + 1
+      }
+      DStruct(StructDecl::{ ..sd, fields: fs })
+    }
+    DEnum(ed) => {
+      let vs : Array[VariantDecl] = []
+      let mut i = 0
+      while i < ed.variants.length() {
+        vs.push(VariantDecl::{ ..ed.variants[i], fields: rx_tys(ctx, ed.variants[i].fields) })
+        i = i + 1
+      }
+      DEnum(EnumDecl::{ ..ed, variants: vs })
+    }
+    DFn(fd) => DFn(rx_fn(ctx, fd))
+    DExternFn(ef) =>
+      DExternFn(ExternFnDecl::{
+        ..ef,
+        params: rx_params(ctx, ef.params),
+        ret_ty: rx_ty(ctx, ef.ret_ty),
+        body: rx_stmts(ctx, ef.body),
+      })
+    DTrait(td) => {
+      let ms : Array[TraitMethodDecl] = []
+      let mut i = 0
+      while i < td.methods.length() {
+        let m = td.methods[i]
+        ms.push(TraitMethodDecl::{ ..m, params: rx_params(ctx, m.params), ret_ty: rx_ty(ctx, m.ret_ty) })
+        i = i + 1
+      }
+      DTrait(TraitDecl::{ ..td, methods: ms })
+    }
+    DImpl(id) => {
+      let ms : Array[FnDecl] = []
+      let mut i = 0
+      while i < id.methods.length() {
+        ms.push(rx_fn(ctx, id.methods[i]))
+        i = i + 1
+      }
+      DImpl(ImplDecl::{
+        ..id,
+        type_bounds: rx_bounds(ctx, id.type_bounds, id.span),
+        trait_name: rx_type_name(ctx, id.trait_name, id.span, true),
+        target_type: rx_type_name(ctx, id.target_type, id.span, true),
+        target_type_args: rx_tys(ctx, id.target_type_args),
+        methods: ms,
+      })
+    }
+    DConst(cd) => DConst(ConstDecl::{ ..cd, ty: rx_ty(ctx, cd.ty), value: rx_expr(ctx, cd.value) })
+    DTest(td) => DTest(TestDecl::{ ..td, body: rx_stmts(ctx, td.body) })
+  }
+}
+
+///|
+fn rx_stmts(ctx : RxCtx, ss : Array[Stmt]) -> Array[Stmt] {
+  let n = ss.length()
+  let mut i = 0
+  while i < n {
+    let hi = ctx.hits
+    let ns = rx_stmt(ctx, ss[i])
+    if ctx.hits != hi {
+      let out : Array[Stmt] = Array::with_capacity(n)
+      let mut j = 0
+      while j < i { out.push(ss[j]); j = j + 1 }
+      out.push(ns)
+      i = i + 1
+      while i < n { out.push(rx_stmt(ctx, ss[i])); i = i + 1 }
+      return out
+    }
+    i = i + 1
+  }
+  ss
+}
+
+///|
+fn rx_stmt(ctx : RxCtx, s : Stmt) -> Stmt {
+  let h0 = ctx.hits
+  match s {
+    SLet(n, m, ty, e, sp) => {
+      let nt = rx_ty(ctx, ty)
+      let ne = rx_expr(ctx, e)
+      if ctx.hits == h0 { s } else { SLet(n, m, nt, ne, sp) }
+    }
+    SLetTuple(ns, ty, e, sp) => {
+      let nt = rx_ty(ctx, ty)
+      let ne = rx_expr(ctx, e)
+      if ctx.hits == h0 { s } else { SLetTuple(ns, nt, ne, sp) }
+    }
+    SAssign(l, r, sp) => {
+      let nl = rx_expr(ctx, l)
+      let nr = rx_expr(ctx, r)
+      if ctx.hits == h0 { s } else { SAssign(nl, nr, sp) }
+    }
+    SCompoundAssign(op, l, r, sp) => {
+      let nl = rx_expr(ctx, l)
+      let nr = rx_expr(ctx, r)
+      if ctx.hits == h0 { s } else { SCompoundAssign(op, nl, nr, sp) }
+    }
+    SGuard(c, els, sp) => {
+      let nc = rx_expr(ctx, c)
+      let ne = rx_stmts(ctx, els)
+      if ctx.hits == h0 { s } else { SGuard(nc, ne, sp) }
+    }
+    SWhile(c, body, sp) => {
+      let nc = rx_expr(ctx, c)
+      let nb = rx_stmts(ctx, body)
+      if ctx.hits == h0 { s } else { SWhile(nc, nb, sp) }
+    }
+    SBenchLoop(body, sp) => {
+      let nb = rx_stmts(ctx, body)
+      if ctx.hits == h0 { s } else { SBenchLoop(nb, sp) }
+    }
+    SFor(init, c, step, body, sp) => {
+      let ni = rx_stmt(ctx, init)
+      let nc = rx_expr(ctx, c)
+      let nst = rx_stmt(ctx, step)
+      let nb = rx_stmts(ctx, body)
+      if ctx.hits == h0 { s } else { SFor(ni, nc, nst, nb, sp) }
+    }
+    SForRange(n, lo, hi, incl, body, sp) => {
+      let nlo = rx_expr(ctx, lo)
+      let nhi = rx_expr(ctx, hi)
+      let nb = rx_stmts(ctx, body)
+      if ctx.hits == h0 { s } else { SForRange(n, nlo, nhi, incl, nb, sp) }
+    }
+    SForIn(k, v, it, body, sp) => {
+      let nit = rx_expr(ctx, it)
+      let nb = rx_stmts(ctx, body)
+      if ctx.hits == h0 { s } else { SForIn(k, v, nit, nb, sp) }
+    }
+    SReturn(Some(e), sp) => {
+      let ne = rx_expr(ctx, e)
+      if ctx.hits == h0 { s } else { SReturn(Some(ne), sp) }
+    }
+    SDebugAssert(c, m, sp) => {
+      let nc = rx_expr(ctx, c)
+      let nm = rx_expr(ctx, m)
+      if ctx.hits == h0 { s } else { SDebugAssert(nc, nm, sp) }
+    }
+    SExpr(e, sp) => {
+      let ne = rx_expr(ctx, e)
+      if ctx.hits == h0 { s } else { SExpr(ne, sp) }
+    }
+    SSkipped(b) => { ctx.hits = ctx.hits + 1; SSkipped(SkippedBody::{ ..b, rx: Some(ctx) }) }
+    _ => s
+  }
+}
+
+///|
+fn rx_exprs(ctx : RxCtx, es : Array[Expr]) -> Array[Expr] {
+  let n = es.length()
+  let mut i = 0
+  while i < n {
+    let hi = ctx.hits
+    let ne = rx_expr(ctx, es[i])
+    if ctx.hits != hi {
+      let out : Array[Expr] = Array::with_capacity(n)
+      let mut j = 0
+      while j < i { out.push(es[j]); j = j + 1 }
+      out.push(ne)
+      i = i + 1
+      while i < n { out.push(rx_expr(ctx, es[i])); i = i + 1 }
+      return out
+    }
+    i = i + 1
+  }
+  es
+}
+
+///|
+fn rx_pat(ctx : RxCtx, p : Pattern) -> Pattern {
+  match p {
+    PVariant(en, vn, subs, explicit_ctor, sp) => {
+      let qs : Array[Pattern] = []
+      let mut i = 0
+      while i < subs.length() {
+        qs.push(rx_pat(ctx, subs[i]))
+        i = i + 1
+      }
+      // `alias::CONST` constant pattern (`match x { facade::MAX => .. }`).
+      if !explicit_ctor && subs.length() == 0 && en != "" && !has_qual_sep(en) && !starts_with_str(en, "@canon:") {
+        match rx_lookup(ctx, en, vn) {
+          Some(t) =>
+            if t.kind == "const" {
+              ctx.hits = ctx.hits + 1
+              return PVariant("@canon:" + t.pkg, t.name, qs, false, sp)
+            }
+          None => ()
+        }
+        match ctx.rename_aliases.get(en) {
+          Some(new_al) => {
+            ctx.hits = ctx.hits + 1
+            return PVariant(new_al, vn, qs, false, sp)
+          }
+          None => ()
+        }
+        match ctx.alias_pkgs.get(en) {
+          Some(ip) => {
+            match ctx.tc {
+              Some(tc) => {
+                let (kind, is_pub, decl_sp) = rx_kind_of_target(ip, vn)
+                if kind == "const" && !is_pub {
+                  emit_private_err_at(tc, sp, "let", ip.name, vn, decl_sp, ip.tc.from_stub)
+                }
+              }
+              None => ()
+            }
+            ctx.hits = ctx.hits + 1
+            return PVariant("@canon:" + ip.name, vn, qs, false, sp)
+          }
+          None => ()
+        }
+      }
+      PVariant(rx_type_name(ctx, en, sp, false), vn, qs, explicit_ctor, sp)
+    }
+    PTuple(subs, sp) => {
+      let qs : Array[Pattern] = []
+      let mut i = 0
+      while i < subs.length() {
+        qs.push(rx_pat(ctx, subs[i]))
+        i = i + 1
+      }
+      PTuple(qs, sp)
+    }
+    _ => p
+  }
+}
+
+///|
+fn rx_path(ctx : RxCtx, qual : String, mem : String, sp : Span) -> Expr {
+  if starts_with_str(qual, "@canon:") {
+    return EPath(qual, mem, sp)
+  }
+  if has_qual_sep(qual) {
+    // `alias::Type::member` (static method, variant, associated fn).
+    return EPath(rx_type_name(ctx, qual, sp, false), mem, sp)
+  }
+  match rx_lookup(ctx, qual, mem) {
+    Some(t) =>
+      if t.kind == "fn" || t.kind == "const" {
+        ctx.hits = ctx.hits + 1
+        return EPath("@canon:" + t.pkg, t.name, sp)
+      }
+    None => ()
+  }
+  match ctx.rename_aliases.get(qual) {
+    Some(new_al) => {
+      ctx.hits = ctx.hits + 1
+      return EPath(new_al, mem, sp)
+    }
+    None => ()
+  }
+  match ctx.alias_pkgs.get(qual) {
+    Some(ip) => {
+      ctx.hits = ctx.hits + 1
+      EPath("@canon:" + ip.name, mem, sp)
+    }
+    None => EPath(qual, mem, sp)
+  }
+}
+
+///|
+fn rx_expr(ctx : RxCtx, e : Expr) -> Expr {
+  let h0 = ctx.hits
+  match e {
+    EPath(qual, mem, sp) => {
+      let np = rx_path(ctx, qual, mem, sp)
+      if ctx.hits == h0 { e } else { np }
+    }
+    EDotVariant(vn, args, sp) => {
+      let na = rx_exprs(ctx, args)
+      if ctx.hits == h0 { e } else { EDotVariant(vn, na, sp) }
+    }
+    EUnary(op, inner, sp) => {
+      let ni = rx_expr(ctx, inner)
+      if ctx.hits == h0 { e } else { EUnary(op, ni, sp) }
+    }
+    EBinary(op, l, r, sp) => {
+      let nl = rx_expr(ctx, l)
+      let nr = rx_expr(ctx, r)
+      if ctx.hits == h0 { e } else { EBinary(op, nl, nr, sp) }
+    }
+    ECall(callee, args, sp) => {
+      let nc = rx_expr(ctx, callee)
+      let na = rx_exprs(ctx, args)
+      if ctx.hits == h0 { e } else { ECall(nc, na, sp) }
+    }
+    EField(obj, fname, sp) => {
+      let no = rx_expr(ctx, obj)
+      if ctx.hits == h0 { e } else { EField(no, fname, sp) }
+    }
+    EMethodCall(obj, mname, args, sp) => {
+      let no = rx_expr(ctx, obj)
+      let na = rx_exprs(ctx, args)
+      if ctx.hits == h0 { e } else { EMethodCall(no, mname, na, sp) }
+    }
+    EIndex(obj, idx, sp) => {
+      let no = rx_expr(ctx, obj)
+      let ni = rx_expr(ctx, idx)
+      if ctx.hits == h0 { e } else { EIndex(no, ni, sp) }
+    }
+    EArrayLit(elems, sp) => {
+      let ne = rx_exprs(ctx, elems)
+      if ctx.hits == h0 { e } else { EArrayLit(ne, sp) }
+    }
+    EStructLit(sname, spread, fields, sp) => {
+      let qspread = match spread {
+        Some(se) => {
+          let hs = ctx.hits
+          let nse = rx_expr(ctx, se)
+          if ctx.hits == hs { spread } else { Some(nse) }
+        }
+        None => None
+      }
+      let fn_len = fields.length()
+      let mut qf = fields
+      let mut i = 0
+      while i < fn_len {
+        let hf = ctx.hits
+        let nv = rx_expr(ctx, fields[i].value)
+        if ctx.hits != hf {
+          let out : Array[FieldInit] = Array::with_capacity(fn_len)
+          let mut j = 0
+          while j < i { out.push(fields[j]); j = j + 1 }
+          out.push(FieldInit::{ ..fields[i], value: nv })
+          i = i + 1
+          while i < fn_len {
+            out.push(FieldInit::{ ..fields[i], value: rx_expr(ctx, fields[i].value) })
+            i = i + 1
+          }
+          qf = out
+          break
+        }
+        i = i + 1
+      }
+      let qname = rx_type_name(ctx, sname, sp, true)
+      if ctx.hits == h0 { e } else { EStructLit(qname, qspread, qf, sp) }
+    }
+    ETuple(elems, sp) => {
+      let ne = rx_exprs(ctx, elems)
+      if ctx.hits == h0 { e } else { ETuple(ne, sp) }
+    }
+    EBlock(ss, sp) => {
+      let ns = rx_stmts(ctx, ss)
+      if ctx.hits == h0 { e } else { EBlock(ns, sp) }
+    }
+    EIf(c, then_s, else_opt, sp) => {
+      let qe = match else_opt {
+        Some(ee) => {
+          let he = ctx.hits
+          let nee = rx_expr(ctx, ee)
+          if ctx.hits == he { else_opt } else { Some(nee) }
+        }
+        None => None
+      }
+      let nc = rx_expr(ctx, c)
+      let nt = rx_stmts(ctx, then_s)
+      if ctx.hits == h0 { e } else { EIf(nc, nt, qe, sp) }
+    }
+    EMatch(scrut, arms, sp) => {
+      let an = arms.length()
+      let mut qa = arms
+      let mut i = 0
+      while i < an {
+        let ha = ctx.hits
+        let a = arms[i]
+        let qg = match a.guard_expr {
+          Some(g) => {
+            let hg = ctx.hits
+            let ng = rx_expr(ctx, g)
+            if ctx.hits == hg { a.guard_expr } else { Some(ng) }
+          }
+          None => None
+        }
+        let qp = rx_pat(ctx, a.pat)
+        let qb = rx_expr(ctx, a.body)
+        if ctx.hits != ha {
+          let out : Array[MatchArm] = Array::with_capacity(an)
+          let mut j = 0
+          while j < i { out.push(arms[j]); j = j + 1 }
+          out.push(MatchArm::{ ..a, pat: qp, guard_expr: qg, body: qb })
+          i = i + 1
+          while i < an {
+            let aa = arms[i]
+            let qg2 = match aa.guard_expr {
+              Some(g2) => Some(rx_expr(ctx, g2))
+              None => None
+            }
+            out.push(MatchArm::{ ..aa, pat: rx_pat(ctx, aa.pat), guard_expr: qg2, body: rx_expr(ctx, aa.body) })
+            i = i + 1
+          }
+          qa = out
+          break
+        }
+        i = i + 1
+      }
+      let nsc = rx_expr(ctx, scrut)
+      if ctx.hits == h0 { e } else { EMatch(nsc, qa, sp) }
+    }
+    EIs(scrut, pat, sp) => {
+      let ns = rx_expr(ctx, scrut)
+      let np = rx_pat(ctx, pat)
+      if ctx.hits == h0 { e } else { EIs(ns, np, sp) }
+    }
+    EClosure(ps, rty, body, sp) => {
+      let np = rx_params(ctx, ps)
+      let nr = rx_ty(ctx, rty)
+      let nb = rx_stmts(ctx, body)
+      if ctx.hits == h0 { e } else { EClosure(np, nr, nb, sp) }
+    }
+    EScope(w, f, sp) => {
+      let nw = rx_expr(ctx, w)
+      let nf = rx_expr(ctx, f)
+      if ctx.hits == h0 { e } else { EScope(nw, nf, sp) }
+    }
+    ESpawn(s, f, sp) => {
+      let ns = rx_expr(ctx, s)
+      let nf = rx_expr(ctx, f)
+      if ctx.hits == h0 { e } else { ESpawn(ns, nf, sp) }
+    }
+    EMove(inner, sp) => {
+      let ni = rx_expr(ctx, inner)
+      if ctx.hits == h0 { e } else { EMove(ni, sp) }
+    }
+    EAs(inner, ty, sp) => {
+      let ni = rx_expr(ctx, inner)
+      let nt = rx_ty(ctx, ty)
+      if ctx.hits == h0 { e } else { EAs(ni, nt, sp) }
+    }
+    ETry(inner, sp) => {
+      let ni = rx_expr(ctx, inner)
+      if ctx.hits == h0 { e } else { ETry(ni, sp) }
+    }
+    EInterp(elems, sp) => {
+      let ne = rx_exprs(ctx, elems)
+      if ctx.hits == h0 { e } else { EInterp(ne, sp) }
+    }
+    ENamedArg(n, pun, inner, sp) => {
+      let ni = rx_expr(ctx, inner)
+      if ctx.hits == h0 { e } else { ENamedArg(n, pun, ni, sp) }
+    }
+    EMutArg(inner, sp) => {
+      let ni = rx_expr(ctx, inner)
+      if ctx.hits == h0 { e } else { EMutArg(ni, sp) }
+    }
+    _ => e
+  }
+}

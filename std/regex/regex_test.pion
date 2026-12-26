@@ -1,0 +1,365 @@
+///| std/regex tests
+
+fn re(pattern : String) -> Regex {
+  match compile(pattern) {
+    Ok(r) => r
+    Err(e) => {
+      assert(false, "unexpected compile error: " + e)
+      re("")
+    }
+  }
+}
+
+fn compile_err(pattern : String) -> String {
+  match compile(pattern) {
+    Ok(_) => ""
+    Err(e) => e
+  }
+}
+
+/// `start..end:text` of the first match, or `none`.
+fn first(pattern : String, text : String) -> String {
+  match find(re(pattern), text) {
+    Some(m) => m.start.to_string() + ".." + m.end.to_string() + ":" + m.text
+    None => "none"
+  }
+}
+
+/// Every match text joined by `|`.
+fn all(pattern : String, text : String) -> String {
+  let ms = find_all(re(pattern), text)
+  let parts : Array[String] = []
+  let mut i = 0
+  while i < ms.length() {
+    parts.push(ms[i].text)
+    i = i + 1
+  }
+  parts.join("|")
+}
+
+fn repeat_str(s : String, n : Int) -> String {
+  let sb = StringBuilder()
+  let mut i = 0
+  while i < n {
+    sb.write_string(s)
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+test "literals, dot and anchors" {
+  assert(is_match(re("abc"), "xxabcxx"), "substring")
+  assert(!is_match(re("abd"), "xxabcxx"), "no match")
+  assert(first("b.d", "abcd bxd") == "1..4:bcd", "dot: " + first("b.d", "abcd bxd"))
+  assert(first("a.c", "a\nc") == "none", "dot skips newline")
+  assert(first("^ab", "abab") == "0..2:ab", "^ at start")
+  assert(first("^b", "abab") == "none", "^ only at start")
+  assert(first("ab$", "abab") == "2..4:ab", "$ at end")
+  assert(first("^$", "") == "0..0:", "empty text")
+  assert(is_match(re(""), "anything"), "empty pattern")
+  assert(first("x*", "abc") == "0..0:", "empty match at 0")
+}
+
+test "escapes and Perl classes" {
+  assert(first("\\d+", "order #4521 ok") == "7..11:4521", "\\d+")
+  assert(first("\\D+", "12ab34") == "2..4:ab", "\\D+")
+  assert(first("\\w+", "  hello_42! ") == "2..10:hello_42", "\\w+")
+  assert(first("\\W+", "ab, cd") == "2..4:, ", "\\W+")
+  assert(first("\\s+", "a \t\nb") == "1..4: \t\n", "\\s+")
+  assert(first("\\S+", "  xy  ") == "2..4:xy", "\\S+")
+  assert(first("a\\.b", "axb a.b") == "4..7:a.b", "escaped dot")
+  assert(first("\\\\", "a\\b") == "1..2:\\", "escaped backslash")
+  assert(first("\\(\\d\\)", "f(7)") == "1..4:(7)", "escaped parens")
+  assert(first("\\t", "a\tb") == "1..2:\t", "\\t")
+}
+
+test "character classes" {
+  assert(all("[a-c0-9_]+", "xxab1_zz c9") == "ab1_|c9", "ranges: " + all("[a-c0-9_]+", "xxab1_zz c9"))
+  assert(all("[^a-z ]+", "ab12 CD!e") == "12|CD!", "negated: " + all("[^a-z ]+", "ab12 CD!e"))
+  assert(first("[]a]+", "x]a]y") == "1..4:]a]", "leading ]")
+  assert(first("[a-]+", "x-a-y") == "1..4:-a-", "trailing -")
+  assert(first("[\\d.]+", "v1.25b") == "1..5:1.25", "escape in class")
+  assert(first("[\\s,]+", "a, \tb") == "1..4:, \t", "\\s in class")
+  assert(first("[^,]+", "é,b") == "0..2:é", "negated class keeps UTF-8 whole")
+  assert(first("[éa]+", "xaéay") == "1..5:aéa", "non-ASCII class member")
+}
+
+test "groups, alternation and quantifiers" {
+  assert(first("(ab)+", "xababab") == "1..7:ababab", "group +")
+  assert(first("(?:ab)+c", "ababc") == "0..5:ababc", "non-capturing group")
+  assert(all("cat|dog|bird", "dog cat fish bird") == "dog|cat|bird", "alternation")
+  assert(first("gr(a|e)y", "grey gray") == "0..4:grey", "alternation in group")
+  assert(first("colou?r", "color colour") == "0..5:color", "?")
+  assert(first("ab*", "abbbc") == "0..4:abbb", "greedy *")
+  assert(first("ab*?", "abbbc") == "0..1:a", "lazy *?")
+  assert(first("a.+?c", "abcabc") == "0..3:abc", "lazy +?")
+  assert(first("a.+c", "abcabc") == "0..6:abcabc", "greedy +")
+  assert(first("a{3}", "aaaaa") == "0..3:aaa", "{n}")
+  assert(first("a{2,}", "aaaaa") == "0..5:aaaaa", "{n,}")
+  assert(first("a{2,3}", "aaaaa") == "0..3:aaa", "{n,m}")
+  assert(first("a{2,3}?", "aaaaa") == "0..2:aa", "lazy {n,m}?")
+  assert(first("x{a", "x{a") == "0..3:x{a", "non-quantifier brace is literal")
+  assert(first("a|", "b") == "0..0:", "empty alternative")
+  assert(first("(a|ab)(c|bcd)", "abcd") == "0..4:abcd", "leftmost-first alternation")
+}
+
+test "UTF-8 text" {
+  assert(first("值.", "键值对") == "3..9:值对", "multi-byte literal and dot")
+  assert(first("é+", "caféé!") == "3..7:éé", "quantifier applies to whole character")
+  assert(all("\\w+", "naïve café") == "na|ve|caf", "\\w is ASCII")
+  assert(all("[^ ]+", "日本 語") == "日本|語", "negated class over CJK")
+  assert(all(".", "a🚀") == "a|🚀", "dot takes 4-byte characters")
+}
+
+test "find_all and replace_all" {
+  assert(all("\\d+", "a1b22c333") == "1|22|333", "find_all digits")
+  assert(find_all(re("z"), "abc").length() == 0, "no matches")
+  let empties = find_all(re("a*"), "baaac")
+  assert(empties.length() == 3, "empty matches: " + empties.length().to_string())
+  assert(empties[0].start == 0 && empties[0].end == 0, "empty at 0")
+  assert(empties[1].text == "aaa" && empties[2].start == 5, "aaa then empty at end")
+  let ms = find_all(re("[a-z]+@[a-z]+\\.com"), "mail ann@x.com, bob@yz.com.")
+  assert(ms.length() == 2 && ms[1].start == 16 && ms[1].end == 26, "match offsets")
+  assert(replace_all(re("\\s+"), "a  b\t\nc", " ") == "a b c", "collapse spaces")
+  assert(replace_all(re("\\d"), "a1b2", "#") == "a#b#", "replace digits")
+  assert(replace_all(re("x"), "abc", "y") == "abc", "nothing replaced")
+  assert(replace_all(re(""), "ab", "-") == "-a-b-", "empty pattern")
+  assert(replace_all(re("é"), "été", "e") == "ete", "UTF-8 replace")
+  assert(escape("a.b*c") == "a\\.b\\*c", "escape")
+  assert(is_match(re(escape("1+1=2?")), "is 1+1=2?"), "escaped literal")
+}
+
+test "invalid patterns are errors" {
+  assert(compile_err("(ab").starts_with("missing closing `)` at offset 0"), compile_err("(ab"))
+  assert(compile_err("ab)").starts_with("unmatched `)` at offset 2"), compile_err("ab)"))
+  assert(compile_err("[a-z").starts_with("missing closing `]` for character class at offset 0"), compile_err("[a-z"))
+  assert(compile_err("[z-a]").starts_with("invalid character class range"), compile_err("[z-a]"))
+  assert(compile_err("*a").starts_with("missing argument to repetition operator"), compile_err("*a"))
+  assert(compile_err("a|+").starts_with("missing argument to repetition operator"), compile_err("a|+"))
+  assert(compile_err("ab\\").starts_with("trailing backslash"), compile_err("ab\\"))
+  assert(compile_err("\\q").starts_with("unknown escape `\\q`"), compile_err("\\q"))
+  assert(compile_err("a{3,2}").starts_with("invalid repetition range"), compile_err("a{3,2}"))
+  assert(compile_err("a{1001}").starts_with("repetition count above 1000"), compile_err("a{1001}"))
+  assert(compile_err("(?i)a").starts_with("unsupported group flag"), compile_err("(?i)a"))
+  assert(compile_err("[^é]").starts_with("non-ASCII character in negated class"), compile_err("[^é]"))
+}
+
+test "ReDoS: (a?){n}a{n} is linear" {
+  // A backtracking engine needs 2^n steps here; the Pike VM needs O(n^2).
+  let a25 = repeat_str("a", 25)
+  let r25 = re("(a?){25}a{25}")
+  assert(is_match(r25, a25), "(a?){25}a{25} on a^25")
+  assert(first("(a?){25}a{25}", a25) == "0..25:" + a25, "full match")
+  let a100 = repeat_str("a", 100)
+  assert(is_match(re("(a?){100}a{100}"), a100), "(a?){100}a{100} on a^100")
+  assert(!is_match(re("(a?){100}a{100}"), repeat_str("a", 99)), "a^99 fails fast")
+}
+
+test "ReDoS: nested quantifiers on long input" {
+  let long_a = repeat_str("a", 20000)
+  assert(!is_match(re("(a*)*b"), long_a), "(a*)*b")
+  assert(!is_match(re("(a|aa)+$"), long_a + "!"), "(a|aa)+$")
+  assert(!is_match(re("^(\\w+\\s?)*$"), repeat_str("word ", 4000) + "!"), "^(\\w+\\s?)*$")
+  assert(!is_match(re("(x+x+)+y"), repeat_str("x", 5000)), "(x+x+)+y")
+  match find(re("(a+)+$"), long_a) {
+    Some(m) => { assert(m.start == 0 && m.end == 20000, "(a+)+$ full span") }
+    None => { assert(false, "(a+)+$ should match") }
+  }
+  assert(program_size(re("(a?){25}a{25}")) < 200, "program stays small")
+}
+
+/// `re` with its literal prefilter switched off: the plain Pike VM.
+fn plain(r : Regex) -> Regex {
+  Regex::{
+    pattern: r.pattern,
+    ops: r.ops,
+    xs: r.xs,
+    ys: r.ys,
+    bits: r.bits,
+    anchored: r.anchored,
+    lit_s: "",
+    lit_b: ImmBytes::new(),
+    exact: false,
+    rest_empty: false,
+  }
+}
+
+fn span_str(o : Option[Match]) -> String {
+  match o {
+    Some(m) => m.start.to_string() + ".." + m.end.to_string()
+    None => "none"
+  }
+}
+
+fn span_pair(o : Option[(Int, Int)], shift : Int) -> String {
+  match o {
+    Some(p) => (p.0 - shift).to_string() + ".." + (p.1 - shift).to_string()
+    None => "none"
+  }
+}
+
+fn all_spans(r : Regex, text : String) -> String {
+  let ms = find_all(r, text)
+  let parts : Array[String] = []
+  let mut i = 0
+  while i < ms.length() {
+    parts.push(ms[i].start.to_string() + ".." + ms[i].end.to_string())
+    i = i + 1
+  }
+  parts.join(",")
+}
+
+test "literal prefilter: what compile extracts" {
+  let a = re("fn[ ]+")
+  assert(a.lit_s == "fn " && !a.exact && a.rest_empty, "fn[ ]+ -> `fn ` + nullable rest")
+  let b = re("to_string\\(\\)")
+  assert(b.lit_s == "to_string()" && b.exact, "escaped literal is exact")
+  let c = re("x{3}")
+  assert(c.lit_s == "xxx" && c.exact, "x{3} is exact")
+  let d = re("a+b")
+  assert(d.lit_s == "a" && !d.exact && !d.rest_empty, "a+b: prefix a, rest not nullable")
+  assert(re("a|b").lit_s == "" && re("^fn").lit_s == "" && re("").lit_s == "", "no literal")
+  assert(re("let").exact && re("   ").exact, "plain literals")
+  let e = re("fn[ ]+\\w+")
+  assert(e.lit_s == "fn " && !e.rest_empty, "fn[ ]+\\w+")
+  assert(re("ab(c|d)").lit_s == "ab" && !re("ab(c|d)").rest_empty, "alternation stops the prefix")
+  assert(re("ab(c|)").rest_empty, "nullable alternation after the prefix")
+  assert(re("é+").lit_s == "é" && re("é+").rest_empty, "UTF-8 literal")
+  assert(re("ab$").lit_s == "ab" && !re("ab$").rest_empty, "$ is not empty")
+}
+
+test "literal prefilter, Bytes ranges and Matcher agree with the plain VM" {
+  let pats = [
+    "fn ", "let", "   ", "to_string\\(\\)", "fn[ ]+", "fn[ ]+\\w+", "a+b", "(ab)+c", "x{3}", "[ ]{2,}",
+    "ab|cd", "^ab", "ab$", "aa*", "a*", "", "b.d", "\\d+", "ab(c|)", "é", "é+x", "a{2,3}?", "ba+?",
+  ]
+  let alpha = ["a", "b", "c", "d", " ", "f", "n", "x", "é", "1", "\n"]
+  let mut seed = 12345
+  let mut round = 0
+  while round < 400 {
+    let sb = StringBuilder()
+    let len = seed % 40
+    let mut k = 0
+    while k < len {
+      seed = (seed * 75 + 74) % 65537
+      sb.write_string(alpha[seed % alpha.length()])
+      k = k + 1
+    }
+    let text = sb.to_string()
+    let tb = (text).to_bytes()
+    let mut pi = 0
+    while pi < pats.length() {
+      let r = re(pats[pi])
+      let p = plain(r)
+      let m = new_matcher(r)
+      let what = "`" + pats[pi] + "` on `" + text + "`"
+      assert(is_match(r, text) == is_match(p, text), "is_match " + what)
+      let m_is = m.is_match(text)
+      assert(m_is == is_match(p, text), "Matcher::is_match " + what)
+      assert(span_str(find(r, text)) == span_str(find(p, text)), "find " + what)
+      assert(all_spans(r, text) == all_spans(p, text), "find_all " + what)
+      let from = if text.length() > 0 { seed % (text.length() + 1) } else { 0 }
+      let m_found = m.find_at(text, from)
+      assert(span_str(m_found) == span_str(find_at(p, text, from)), "Matcher::find_at " + what)
+      // Bytes ranges against the plain VM on the same slice (byte offsets).
+      let n = tb.length()
+      let s0 = if n > 0 { (seed / 7) % (n + 1) } else { 0 }
+      let e0 = s0 + (if n - s0 > 0 { (seed / 13) % (n - s0 + 1) } else { 0 })
+      let sub = tb.slice(s0, e0).to_string()
+      if (sub).to_bytes().length() == e0 - s0 {
+        let want = is_match(p, sub)
+        assert(is_match_bytes(r, tb, s0, e0) == want, "is_match_bytes " + what)
+        let m_is_b = m.is_match_bytes(tb, s0, e0)
+        assert(m_is_b == want, "Matcher::is_match_bytes " + what)
+        assert(span_pair(find_bytes_span(r, tb, s0, e0), s0) == span_str(find(p, sub)), "find_bytes_span " + what)
+        let m_span = m.find_bytes_span(tb, s0, e0)
+        assert(span_pair(m_span, s0) == span_str(find(p, sub)), "Matcher::find_bytes_span " + what)
+      }
+      pi = pi + 1
+    }
+    round = round + 1
+  }
+}
+
+test "ReDoS: literal prefixes stay linear on long periodic input" {
+  let long_a = repeat_str("a", 200000)
+  // Every position is a candidate for the literal; the VM still runs once.
+  assert(!is_match(re("a{20}b"), long_a), "a{20}b")
+  assert(!is_match(re(repeat_str("a", 200) + "b"), long_a), "a^200 b exact literal")
+  assert(!is_match(re("aaaa(a|b)*c"), long_a), "aaaa(a|b)*c")
+  let b = (long_a + "b").to_bytes()
+  assert(is_match_bytes(re("a{20}b"), b, 0, b.length()), "a{20}b at the end")
+  match find_bytes_span(re(repeat_str("a", 200) + "b"), b, 0, b.length()) {
+    Some(p) => assert(p.0 == 200000 - 200 && p.1 == 200001, "exact span at the end")
+    None => assert(false, "a^200 b must match")
+  }
+  let m = new_matcher(re("x+y"))
+  let xs = (repeat_str("x", 100000)).to_bytes()
+  let xy = m.is_match_bytes(xs, 0, xs.length())
+  assert(!xy, "x+y on x^n")
+}
+
+test "Matcher reused past the Int range of its VM generation keeps matching" {
+  let pats = ["b+c", "x{3}", "(ab)+$", "a|bc", "[0-9]+z", "^ab"]
+  let texts = ["aabbbcx", "xxxx", "zzabab", "bcbc", "12z", "abc", "", "a"]
+  let mut pi = 0
+  while pi < pats.length() {
+    let r = re(pats[pi])
+    let m = new_matcher(r)
+    // Near the top of `Int`: every scan below must reset instead of wrapping.
+    m.vm.gen = 2147483640
+    let mut round = 0
+    while round < 4 {
+      let mut ti = 0
+      while ti < texts.length() {
+        let t = texts[ti]
+        let what = "`" + pats[pi] + "` on `" + t + "` round " + round.to_string()
+        let m_is = m.is_match(t)
+        assert(m_is == is_match(plain(r), t), "is_match " + what)
+        let m_found = m.find_at(t, 0)
+        assert(span_str(m_found) == span_str(find(plain(r), t)), "find_at " + what)
+        let b = t.to_bytes()
+        let m_is_b = m.is_match_bytes(b, 0, b.length())
+        assert(m_is_b == is_match(plain(r), t), "is_match_bytes " + what)
+        assert(m.vm.gen >= 0, "gen never wraps negative: " + what)
+        ti = ti + 1
+      }
+      m.vm.gen = 2147483640 + round
+      round = round + 1
+    }
+    pi = pi + 1
+  }
+}
+
+let TOP_WORD_RE : Regex = re("[a-z]+-[0-9]+")
+
+test "top-level Regex global stays pure without mutable-global load" {
+  let matched = is_match(TOP_WORD_RE, "id=abc-42")
+  assert(matched, "TOP_WORD_RE must match abc-42")
+  let found = span_str(find(TOP_WORD_RE, "id=abc-42"))
+  assert(found == "3..9", "TOP_WORD_RE span")
+  let missed = !is_match(TOP_WORD_RE, "123-abc")
+  assert(missed, "TOP_WORD_RE must not match 123-abc")
+}
+
+test "Regex is Send across scope and spawn" (w : World) {
+  let local_re = re("foo[0-9]+")
+  let ok_count = AtomicInt::new(0)
+  scope(w, fn(s : Scope) -> Unit {
+    let mut t = 0
+    while t < 4 {
+      let tag = t.to_string()
+      spawn(s, fn() -> Unit {
+        let top_hit = is_match(TOP_WORD_RE, "k=" + tag + " abc-" + tag)
+        let loc_hit = is_match(local_re, "bar foo" + tag + " baz")
+        let loc_miss = !is_match(local_re, "bar foo baz")
+        if top_hit && loc_hit && loc_miss {
+          let _ = ok_count.fetch_add(1)
+        }
+      })
+      t = t + 1
+    }
+  })
+  let total = ok_count.load()
+  assert(total == 4, "all spawned threads must match both global and local Regex")
+}

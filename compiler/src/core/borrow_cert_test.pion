@@ -1,0 +1,1777 @@
+///| Unit & production-SSA tests for `borrow_cert_core.pion` and `borrow_cert_bridge.pion`.
+
+///|
+fn borrow_cert_test_step(pt : Int, effs : Array[BorrowCertEffect]) -> BorrowCertStep {
+  BorrowCertStep::{
+    point: pt,
+    coverage: Complete,
+    borrow_rebind: false,
+    borrow_mut_use: false,
+    root_early_drop: false,
+    escape: NoEscape,
+    effects: effs,
+  }
+}
+
+///|
+fn borrow_cert_test_base_query(steps : Array[BorrowCertStep]) -> BorrowCertQuery {
+  BorrowCertQuery::{
+    stmts_len: 3,
+    has_tail: true,
+    limit_excl: 4,
+    borrow_idx: 0,
+    start_idx: 1,
+    end_excl: 4,
+    actual_last_use: 3,
+    kind: ArrElemObj(1),
+    root: LocalOwned(10, 4),
+    watched_fields: [20],
+    watched_fields_overflow: false,
+    watched_roots: [10],
+    watched_roots_overflow: false,
+    max_sub_borrows: 1,
+    max_steps: 256,
+    max_effs_per_step: 64,
+    max_watched: 64,
+    steps,
+  }
+}
+
+///|
+test "borrow_cert_core_positives_g_vs_a_tail_and_derived_alias" {
+  // 1. ArrElemObj survives SlotMove (G:1), disjoint ObjRelease (A:2), MapMut, and tail use (point 3).
+  let q_ok = borrow_cert_test_base_query([
+    borrow_cert_test_step(1, [SlotMove(1), ObjRelease(2), MapMut(3)]),
+    borrow_cert_test_step(2, [Pure, FieldWrite(21), RootWrite(11)]),
+    borrow_cert_test_step(3, [Pure]),
+  ])
+  assert_true(borrow_cert_check(q_ok) == Approve, "ArrElemObj must approve across SlotMove(G), disjoint A, and tail")
+  assert_true(borrow_cert_approves(q_ok), "borrow_cert_approves must return true")
+
+  // 2. ArrElemObj with DerivedAlias(1, 3) whose last use is covered by [1, 4).
+  let q_alias = borrow_cert_test_base_query([
+    BorrowCertStep::{
+      point: 1,
+      coverage: Complete,
+      borrow_rebind: false,
+      borrow_mut_use: false,
+      root_early_drop: false,
+      escape: DerivedAlias(1, 3),
+      effects: [Pure],
+    },
+    borrow_cert_test_step(2, [SlotMove(1)]),
+    borrow_cert_test_step(3, [Pure]),
+  ])
+  assert_true(borrow_cert_check(q_alias) == Approve, "DerivedAlias covered up to end_excl must approve")
+
+  // 3. FieldOrLocal ignores ObjRelease/SlotMove and approves across disjoint FieldWrite.
+  let q_fld = BorrowCertQuery::{
+    stmts_len: 3,
+    has_tail: true,
+    limit_excl: 4,
+    borrow_idx: 0,
+    start_idx: 1,
+    end_excl: 4,
+    actual_last_use: 3,
+    kind: FieldOrLocal,
+    root: OuterOwned(10),
+    watched_fields: [20],
+    watched_fields_overflow: false,
+    watched_roots: [],
+    watched_roots_overflow: false,
+    max_sub_borrows: 1,
+    max_steps: 256,
+    max_effs_per_step: 64,
+    max_watched: 64,
+    steps: [
+      borrow_cert_test_step(1, [ObjRelease(1), SlotMove(1)]),
+      borrow_cert_test_step(2, [FieldWrite(21)]),
+      borrow_cert_test_step(3, [Pure]),
+    ],
+  }
+  assert_true(borrow_cert_check(q_fld) == Approve, "FieldOrLocal must approve across ObjRelease/disjoint FieldWrite")
+
+  // 4. Dead borrow (actual_last_use == -1) with empty interval [1, 1) and live root.
+  let q_dead = BorrowCertQuery::{
+    stmts_len: 2,
+    has_tail: false,
+    limit_excl: 2,
+    borrow_idx: 0,
+    start_idx: 1,
+    end_excl: 1,
+    actual_last_use: -1,
+    kind: ArrElemObj(1),
+    root: Immortal,
+    watched_fields: [],
+    watched_fields_overflow: false,
+    watched_roots: [],
+    watched_roots_overflow: false,
+    max_sub_borrows: 1,
+    max_steps: 256,
+    max_effs_per_step: 64,
+    max_watched: 64,
+    steps: [],
+  }
+  assert_true(borrow_cert_check(q_dead) == Approve, "Dead borrow with Immortal root must approve")
+}
+
+///|
+test "borrow_cert_core_negatives_all_reject_reasons" {
+  // 1. CoverageGap: missing step (2 steps for [1, 4)).
+  let q_gap_len = borrow_cert_test_base_query([
+    borrow_cert_test_step(1, [Pure]),
+    borrow_cert_test_step(2, [Pure]),
+  ])
+  assert_true(borrow_cert_check(q_gap_len) == Reject(CoverageGap), "missing step must reject with CoverageGap")
+
+  // 2. CoverageGap: non-contiguous point index.
+  let q_gap_pt = borrow_cert_test_base_query([
+    borrow_cert_test_step(1, [Pure]),
+    borrow_cert_test_step(3, [Pure]),
+    borrow_cert_test_step(3, [Pure]),
+  ])
+  assert_true(borrow_cert_check(q_gap_pt) == Reject(CoverageGap), "wrong step point must reject with CoverageGap")
+
+  // 3. CoverageGap: Incomplete step coverage.
+  let q_incomp = borrow_cert_test_base_query([
+    borrow_cert_test_step(1, [Pure]),
+    BorrowCertStep::{
+      point: 2,
+      coverage: Incomplete,
+      borrow_rebind: false,
+      borrow_mut_use: false,
+      root_early_drop: false,
+      escape: NoEscape,
+      effects: [Pure],
+    },
+    borrow_cert_test_step(3, [Pure]),
+  ])
+  assert_true(borrow_cert_check(q_incomp) == Reject(CoverageGap), "Incomplete step must reject with CoverageGap")
+
+  // 4. LastUseUncovered: tail expression (point 3) not covered by [1, 3).
+  let q_tail_uncov = BorrowCertQuery::{
+    stmts_len: 3,
+    has_tail: true,
+    limit_excl: 4,
+    borrow_idx: 0,
+    start_idx: 1,
+    end_excl: 3,
+    actual_last_use: 3,
+    kind: ArrElemObj(1),
+    root: LocalOwned(10, 4),
+    watched_fields: [],
+    watched_fields_overflow: false,
+    watched_roots: [],
+    watched_roots_overflow: false,
+    max_sub_borrows: 1,
+    max_steps: 256,
+    max_effs_per_step: 64,
+    max_watched: 64,
+    steps: [borrow_cert_test_step(1, [Pure]), borrow_cert_test_step(2, [Pure])],
+  }
+  assert_true(borrow_cert_check(q_tail_uncov) == Reject(LastUseUncovered), "uncovered tail must reject with LastUseUncovered")
+
+  // 5. MissingRoot & RootNotLive (pin ends before end_excl, and root_early_drop).
+  let q_miss_root = BorrowCertQuery::{
+    stmts_len: 3, has_tail: true, limit_excl: 4, borrow_idx: 0, start_idx: 1, end_excl: 4, actual_last_use: 3,
+    kind: ArrElemObj(1), root: Missing,
+    watched_fields: [], watched_fields_overflow: false, watched_roots: [], watched_roots_overflow: false,
+    max_sub_borrows: 1, max_steps: 256, max_effs_per_step: 64, max_watched: 64,
+    steps: [borrow_cert_test_step(1, [Pure]), borrow_cert_test_step(2, [Pure]), borrow_cert_test_step(3, [Pure])],
+  }
+  assert_true(borrow_cert_check(q_miss_root) == Reject(MissingRoot), "Missing root must reject with MissingRoot")
+
+  let q_short_pin = BorrowCertQuery::{
+    stmts_len: 3, has_tail: true, limit_excl: 4, borrow_idx: 0, start_idx: 1, end_excl: 4, actual_last_use: 3,
+    kind: ArrElemObj(1), root: LocalOwned(10, 3),
+    watched_fields: [], watched_fields_overflow: false, watched_roots: [], watched_roots_overflow: false,
+    max_sub_borrows: 1, max_steps: 256, max_effs_per_step: 64, max_watched: 64,
+    steps: [borrow_cert_test_step(1, [Pure]), borrow_cert_test_step(2, [Pure]), borrow_cert_test_step(3, [Pure])],
+  }
+  assert_true(borrow_cert_check(q_short_pin) == Reject(RootNotLive), "pin shorter than end_excl must reject with RootNotLive")
+
+  let q_early_drop = borrow_cert_test_base_query([
+    borrow_cert_test_step(1, [Pure]),
+    BorrowCertStep::{
+      point: 2, coverage: Complete, borrow_rebind: false, borrow_mut_use: false,
+      root_early_drop: true, escape: NoEscape, effects: [Pure],
+    },
+    borrow_cert_test_step(3, [Pure]),
+  ])
+  assert_true(borrow_cert_check(q_early_drop) == Reject(RootNotLive), "root_early_drop must reject with RootNotLive")
+
+  // 6. G vs A: ArrSlotPtr rejects SlotMove(1), ArrElemObj rejects ObjRelease(1).
+  let q_slot_move = BorrowCertQuery::{
+    stmts_len: 3, has_tail: true, limit_excl: 4, borrow_idx: 0, start_idx: 1, end_excl: 4, actual_last_use: 3,
+    kind: ArrSlotPtr(1), root: OuterOwned(10),
+    watched_fields: [], watched_fields_overflow: false, watched_roots: [], watched_roots_overflow: false,
+    max_sub_borrows: 1, max_steps: 256, max_effs_per_step: 64, max_watched: 64,
+    steps: [borrow_cert_test_step(1, [SlotMove(1)]), borrow_cert_test_step(2, [Pure]), borrow_cert_test_step(3, [Pure])],
+  }
+  assert_true(borrow_cert_check(q_slot_move) == Reject(InvalidatedBySlotMove), "ArrSlotPtr must reject SlotMove")
+
+  let q_obj_rel = borrow_cert_test_base_query([
+    borrow_cert_test_step(1, [Pure]),
+    borrow_cert_test_step(2, [ObjRelease(1)]),
+    borrow_cert_test_step(3, [Pure]),
+  ])
+  assert_true(borrow_cert_check(q_obj_rel) == Reject(InvalidatedByObjRelease), "ArrElemObj must reject matching ObjRelease")
+
+  // 7. UnknownEffect & FieldWrite & RootWrite (even when watched_roots is empty!).
+  let q_unk = borrow_cert_test_base_query([
+    borrow_cert_test_step(1, [Pure]),
+    borrow_cert_test_step(2, [Unknown]),
+    borrow_cert_test_step(3, [Pure]),
+  ])
+  assert_true(borrow_cert_check(q_unk) == Reject(UnknownEffect), "Unknown effect must reject with UnknownEffect")
+
+  let q_fw = borrow_cert_test_base_query([
+    borrow_cert_test_step(1, [FieldWrite(20)]),
+    borrow_cert_test_step(2, [Pure]),
+    borrow_cert_test_step(3, [Pure]),
+  ])
+  assert_true(borrow_cert_check(q_fw) == Reject(InvalidatedByFieldWrite), "matching FieldWrite must reject")
+
+  let q_rw_unlisted = BorrowCertQuery::{
+    stmts_len: 3, has_tail: true, limit_excl: 4, borrow_idx: 0, start_idx: 1, end_excl: 4, actual_last_use: 3,
+    kind: ArrElemObj(1), root: LocalOwned(10, 4),
+    watched_fields: [], watched_fields_overflow: false,
+    watched_roots: [], watched_roots_overflow: false,
+    max_sub_borrows: 1, max_steps: 256, max_effs_per_step: 64, max_watched: 64,
+    steps: [borrow_cert_test_step(1, [RootWrite(10)]), borrow_cert_test_step(2, [Pure]), borrow_cert_test_step(3, [Pure])],
+  }
+  assert_true(
+    borrow_cert_check(q_rw_unlisted) == Reject(InvalidatedByRootWrite),
+    "RootWrite matching LocalOwned root ID must reject even when watched_roots is empty",
+  )
+
+  // 8. Rebind, Unretained escape, DerivedAlias past end_excl, and I32 overflow guard.
+  let q_rebind = borrow_cert_test_base_query([
+    BorrowCertStep::{
+      point: 1, coverage: Complete, borrow_rebind: true, borrow_mut_use: false,
+      root_early_drop: false, escape: NoEscape, effects: [Pure],
+    },
+    borrow_cert_test_step(2, [Pure]),
+    borrow_cert_test_step(3, [Pure]),
+  ])
+  assert_true(borrow_cert_check(q_rebind) == Reject(BorrowRebound), "borrow_rebind must reject with BorrowRebound")
+
+  let q_esc = borrow_cert_test_base_query([
+    BorrowCertStep::{
+      point: 1, coverage: Complete, borrow_rebind: false, borrow_mut_use: false,
+      root_early_drop: false, escape: Unretained, effects: [Pure],
+    },
+    borrow_cert_test_step(2, [Pure]),
+    borrow_cert_test_step(3, [Pure]),
+  ])
+  assert_true(borrow_cert_check(q_esc) == Reject(UnretainedEscape), "Unretained escape must reject")
+
+  let q_alias_past = BorrowCertQuery::{
+    stmts_len: 4, has_tail: false, limit_excl: 4, borrow_idx: 0, start_idx: 1, end_excl: 3, actual_last_use: 2,
+    kind: ArrElemObj(1), root: OuterOwned(10),
+    watched_fields: [], watched_fields_overflow: false, watched_roots: [], watched_roots_overflow: false,
+    max_sub_borrows: 1, max_steps: 256, max_effs_per_step: 64, max_watched: 64,
+    steps: [
+      BorrowCertStep::{
+        point: 1, coverage: Complete, borrow_rebind: false, borrow_mut_use: false,
+        root_early_drop: false, escape: DerivedAlias(1, 3), effects: [Pure],
+      },
+      borrow_cert_test_step(2, [Pure]),
+    ],
+  }
+  assert_true(
+    borrow_cert_check(q_alias_past) == Reject(LastUseUncovered),
+    "DerivedAlias with last_use >= end_excl must reject with LastUseUncovered",
+  )
+
+  let q_alias_ovf = borrow_cert_test_base_query([
+    BorrowCertStep::{
+      point: 1, coverage: Complete, borrow_rebind: false, borrow_mut_use: false,
+      root_early_drop: false, escape: DerivedAlias(2147483647, 2), effects: [Pure],
+    },
+    borrow_cert_test_step(2, [Pure]),
+    borrow_cert_test_step(3, [Pure]),
+  ])
+  assert_true(borrow_cert_check(q_alias_ovf) == Reject(UnretainedEscape), "huge DerivedAlias count must not wrap I32")
+
+  // 9. BudgetExceeded: watched_fields_overflow.
+  let q_ovf = BorrowCertQuery::{
+    stmts_len: 2, has_tail: false, limit_excl: 2, borrow_idx: 0, start_idx: 1, end_excl: 2, actual_last_use: 1,
+    kind: ArrElemObj(1), root: OuterOwned(10),
+    watched_fields: [], watched_fields_overflow: true, watched_roots: [], watched_roots_overflow: false,
+    max_sub_borrows: 1, max_steps: 256, max_effs_per_step: 64, max_watched: 64,
+    steps: [borrow_cert_test_step(1, [Pure])],
+  }
+  assert_true(borrow_cert_check(q_ovf) == Reject(BudgetExceeded), "watched_fields_overflow must reject with BudgetExceeded")
+}
+
+///|
+test "borrow_cert_bridge_wildcard_effect_projection" {
+  let ids = borrow_cert_ids_new()
+  let wf_names : Map[String, Bool] = Map([("data", true)])
+  let proj = borrow_cert_proj_effs(["G:*", "A:*", "F:*.data", "F:*.other"], ids, wf_names)
+  assert_true(proj.length() == 4, "expected 4 projected effects")
+  assert_true(proj[0] == SlotMove(0), "G:* must project to SlotMove(0)")
+  assert_true(proj[1] == ObjRelease(0), "A:* must project to ObjRelease(0)")
+  assert_true(proj[2] == FieldWrite(0), "F:*.data matching watched field name must project to wildcard FieldWrite(0)")
+  assert_true(proj[3] != FieldWrite(0), "F:*.other not in watched_field_names must stay non-wildcard")
+}
+
+///|
+test "borrow_cert_prod_ssa_positives_and_negatives" {
+  let src =
+  #|pub struct Item {
+  #|  pub v : Int
+  #|  pub s : String
+  #|}
+  #|pub struct Holder {
+  #|  pub mut items : Array[Item]
+  #|  pub mut tag : String
+  #|}
+  #|fn generic_clear[T](xs : Array[T]) -> Unit {
+  #|  xs.clear()
+  #|}
+  #|pub fn cert_pos_arr_slot_move_tail(xs : Array[Item], extra : Item) -> Int {
+  #|  let t = xs[0]
+  #|  xs.push(extra)
+  #|  xs.reverse()
+  #|  t.v + t.s.length()
+  #|}
+  #|pub fn cert_pos_field_disjoint_tail(h : Holder) -> Int {
+  #|  let xs = h.items
+  #|  h.tag = "updated"
+  #|  xs.length()
+  #|}
+  #|pub fn cert_neg_release_before_tail(xs : Array[Item]) -> Int {
+  #|  let t = xs[0]
+  #|  xs.clear()
+  #|  t.v + t.s.length()
+  #|}
+  #|pub fn cert_neg_derived_alias_across_clear(xs : Array[Item]) -> Int {
+  #|  let t = xs[0]
+  #|  let alias_s = t.s
+  #|  xs.clear()
+  #|  alias_s.length()
+  #|}
+  #|pub fn cert_neg_unknown_before_tail(xs : Array[Item]) -> Int {
+  #|  let t = xs[0]
+  #|  generic_clear(xs)
+  #|  t.v + t.s.length()
+  #|}
+  #|pub fn cert_neg_mut_root_rebind(a : Array[Item], b : Array[Item]) -> Int {
+  #|  let mut cur = a
+  #|  let t = cur[0]
+  #|  cur = b
+  #|  t.v + t.s.length() + cur.length()
+  #|}
+  #|pub fn cert_neg_closure_escape(xs : Array[Item]) -> Int {
+  #|  let t = xs[0]
+  #|  let f = fn() -> Int { t.v + t.s.length() }
+  #|  xs.clear()
+  #|  f()
+  #|}
+  let cr = check_source_files_full("bcert_prod", ["p.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "amd64_sysv").ssa
+  let pos_arr = borrow_oi_test_fn_ssa(ssa, "cert_pos_arr_slot_move_tail")
+  assert_true(
+    borrow_oi_test_count(pos_arr, "$pion_rc_dec(") == 0 &&
+    borrow_oi_test_count(pos_arr, "$pion_rc_inc(") == 1,
+    "cert_pos_arr_slot_move_tail must elide element RC across SlotMove+tail (only 1 rc_inc for pushed extra, 0 rc_dec):\n" + pos_arr,
+  )
+  let pos_fld = borrow_oi_test_fn_ssa(ssa, "cert_pos_field_disjoint_tail")
+  assert_true(
+    borrow_oi_test_count(pos_fld, "$pion_rc_inc(") == 0 &&
+    !pos_fld.contains("$pion_rc_dec(l %t0)"),
+    "cert_pos_field_disjoint_tail must elide borrowed field RC across disjoint field write+tail:\n" + pos_fld,
+  )
+  let negs = [
+    "cert_neg_release_before_tail",
+    "cert_neg_derived_alias_across_clear",
+    "cert_neg_unknown_before_tail",
+    "cert_neg_mut_root_rebind",
+    "cert_neg_closure_escape",
+  ]
+  for nm in negs {
+    let fn_ssa = borrow_oi_test_fn_ssa(ssa, nm)
+    assert_true(
+      borrow_oi_test_count(fn_ssa, "$pion_rc_inc(") >= 1,
+      nm + " must retain conservative RC:\n" + fn_ssa,
+    )
+  }
+}
+
+///|
+/// Finds the first statement of `stmts` that `pick` selects, or `-1`.
+fn borrow_cert_test_find(stmts : Array[LStmt], pick : (LStmt) -> Bool) -> Int {
+  let mut k = 0
+  while k < stmts.length() {
+    if pick(stmts[k]) {
+      return k
+    }
+    k = k + 1
+  }
+  -1
+}
+
+///|
+/// Lowers `name` of `cr` to real PIR and builds a fresh `PirEmit` for it.
+fn borrow_cert_test_pe(cr : CheckedPackage, name : String) -> PirEmit {
+  let g = qbe_new(cr.tc, true, false)
+  let lg = pir_get_lg(g)
+  let fi = match cr.tc.fns.get(name) {
+    Some(fi) => fi
+    None => panic()
+  }
+  let lfn = match pir_lower_fn(lg, cr.tc, fi.decl, fi) {
+    Some(l) => l
+    None => panic()
+  }
+  pir_new_emit(
+    g, lg, lfn, false, false, Map([]), Map([]), Map([]), Map([]), Map([]),
+    EMPTY_SPAN, [],
+  )
+}
+
+///|
+fn borrow_cert_test_verdict(v : BorrowCertVerdict) -> String {
+  match v {
+    Approve => "Approve"
+    Reject(r) => "Reject(" + borrow_cert_test_reason(r) + ")"
+  }
+}
+
+///|
+fn borrow_cert_test_reason(r : BorrowCertReject) -> String {
+  match r {
+    InvalidBounds => "InvalidBounds"
+    BudgetExceeded => "BudgetExceeded"
+    CoverageGap => "CoverageGap"
+    LastUseUncovered => "LastUseUncovered"
+    MissingRoot => "MissingRoot"
+    RootNotLive => "RootNotLive"
+    BorrowRebound => "BorrowRebound"
+    UnretainedEscape => "UnretainedEscape"
+    UnknownEffect => "UnknownEffect"
+    InvalidatedByObjRelease => "InvalidatedByObjRelease"
+    InvalidatedBySlotMove => "InvalidatedBySlotMove"
+    InvalidatedByFieldWrite => "InvalidatedByFieldWrite"
+    InvalidatedByRootWrite => "InvalidatedByRootWrite"
+  }
+}
+
+///|
+test "borrow_cert_bridge_pin_txn_missing_pin_and_last_use_overrun" {
+  let src =
+  #|pub struct Item {
+  #|  pub v : Int
+  #|  pub s : String
+  #|}
+  #|pub struct Holder {
+  #|  pub mut items : Array[Item]
+  #|  pub mut tag : String
+  #|}
+  #|pub fn mk(n : Int) -> Array[Item] {
+  #|  [Item::{ v: n, s: "x" }]
+  #|}
+  #|pub fn mkh(n : Int) -> Holder {
+  #|  Holder::{ items: mk(n), tag: "t" }
+  #|}
+  #|pub fn txn_arr(n : Int) -> Int {
+  #|  let xs = mk(n)
+  #|  let t = xs[0]
+  #|  let a = t.v
+  #|  let b = t.s.length()
+  #|  a + b
+  #|}
+  #|pub fn txn_fld(n : Int) -> Int {
+  #|  let h = mkh(n)
+  #|  let d = h.items
+  #|  let a = d.length()
+  #|  let b = d.length()
+  #|  a + b
+  #|}
+  let cr = check_source_files_full("bcert_txn", ["p.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+
+  // Fusion 3: a real `Pion.Array.get` of a local owner `xs` whose own last mention
+  // is the borrow itself, so only a real pin keeps it alive past the borrow.
+  let pe = borrow_cert_test_pe(cr, "txn_arr")
+  let stmts = pe.lfn.body.stmts
+  let tail = pe.lfn.body.tail
+  let gi = borrow_cert_test_find(stmts, fn(s) {
+    match s {
+      LSCall(_, _, CBuiltin(b), _, _, false, _) => b == "Pion.Array.get"
+      _ => false
+    }
+  })
+  assert_true(gi >= 0, "txn_arr must lower to a Pion.Array.get")
+  let (tmp, ae, ety) = match stmts[gi] {
+    LSCall(t, _, _, args, _, _, _) =>
+    match args[0] {
+      AVal(a) =>
+      match l_expr_ty(a) {
+        TArray(e) => (t, a, e)
+        _ => panic()
+      }
+      _ => panic()
+    }
+    _ => panic()
+  }
+  let owner = borrow_cert_pin_owner(pe, ae)
+  assert_true(owner.length() > 0, "txn_arr borrow must have a real owner to pin")
+  let last = pir_block_last_mention_cached(stmts, gi + 1, tail, tmp, [])
+  assert_true(last >= gi + 2, "txn_arr borrow must be used past the next statement")
+
+  // 1. Missing pin: the check alone never presumes the pin.
+  let v_nopin = borrow_cert_check_current(
+    pe, stmts, gi, -1, tail, tmp, ae, ArrElemObj(0), Some(ety), [], [], [],
+  )
+  assert_true(
+    v_nopin == Reject(RootNotLive),
+    "unpinned local owner must reject with RootNotLive, got " + borrow_cert_test_verdict(v_nopin),
+  )
+  assert_true(!pe.pinned_borrow_anchors.contains(owner), "check alone must not pin")
+
+  // 2. Transaction commit: installs the real pin, approves, records its cleanup.
+  let eph : Array[String] = []
+  let v_ok = borrow_cert_pin_and_verify(
+    pe, stmts, gi, -1, tail, tmp, ae, ArrElemObj(0), Some(ety), [], [], [], eph,
+  )
+  assert_true(v_ok == Approve, "pinned borrow must approve, got " + borrow_cert_test_verdict(v_ok))
+  assert_true(pe.pinned_borrow_anchors.contains(owner), "commit must keep the installed pin")
+  assert_true(eph.length() == 1 && eph[0] == "__pin:" + owner, "commit must record its own pin cleanup")
+  pir_clear_ephemeral_borrows(pe, eph)
+  assert_true(!pe.pinned_borrow_anchors.contains(owner), "cleanup must drop the committed pin")
+
+  // 3. Last use beyond the emitted range: rejected, and the pin added here is withdrawn.
+  let eph2 : Array[String] = []
+  let v_over = borrow_cert_pin_and_verify(
+    pe, stmts, gi, gi + 2, tail, tmp, ae, ArrElemObj(0), Some(ety), [], [], [], eph2,
+  )
+  assert_true(
+    v_over == Reject(LastUseUncovered),
+    "last use past emit limit must reject with LastUseUncovered, got " + borrow_cert_test_verdict(v_over),
+  )
+  assert_true(!pe.pinned_borrow_anchors.contains(owner), "rejection must withdraw the pin it added")
+  assert_true(eph2.length() == 0, "rejection must not record a cleanup")
+
+  // 4. A pin that was already there survives a rejection and gets no second cleanup.
+  pe.pinned_borrow_anchors.set(owner, true)
+  let eph3 : Array[String] = []
+  let v_pre = borrow_cert_pin_and_verify(
+    pe, stmts, gi, gi + 2, tail, tmp, ae, ArrElemObj(0), Some(ety), [], [], [], eph3,
+  )
+  assert_true(v_pre == Reject(LastUseUncovered), "pre-pinned overrun must still reject")
+  assert_true(pe.pinned_borrow_anchors.contains(owner), "rejection must not withdraw a pre-existing pin")
+  assert_true(eph3.length() == 0, "pre-existing pin must not be recorded for cleanup")
+  let v_pre_ok = borrow_cert_pin_and_verify(
+    pe, stmts, gi, -1, tail, tmp, ae, ArrElemObj(0), Some(ety), [], [], [], eph3,
+  )
+  assert_true(v_pre_ok == Approve && eph3.length() == 0, "approval over a pre-existing pin must not record a cleanup")
+  assert_true(pe.pinned_borrow_anchors.contains(owner), "approval must keep the pre-existing pin")
+
+  // Fusion 4: `let d = h.items` on a local owner `h`.
+  let pf = borrow_cert_test_pe(cr, "txn_fld")
+  let fstmts = pf.lfn.body.stmts
+  let ftail = pf.lfn.body.tail
+  let fi = borrow_cert_test_find(fstmts, fn(s) {
+    match s {
+      LSLet(_, _, LField(LVar(_, _), "items", _, _)) => true
+      _ => false
+    }
+  })
+  assert_true(fi >= 0, "txn_fld must lower to `let d = h.items`")
+  let (ftmp, fe) = match fstmts[fi] {
+    LSLet(t, _, e) => (t, e)
+    _ => panic()
+  }
+  let fowner = borrow_cert_pin_owner(pf, fe)
+  assert_true(fowner.length() > 0, "txn_fld borrow must have a real owner to pin")
+  let fv_nopin = borrow_cert_check_current(pf, fstmts, fi, -1, ftail, ftmp, fe, FieldOrLocal, None, [], [], [])
+  assert_true(
+    fv_nopin == Reject(RootNotLive),
+    "unpinned field owner must reject with RootNotLive, got " + borrow_cert_test_verdict(fv_nopin),
+  )
+  let feph : Array[String] = []
+  let fv_over = borrow_cert_pin_and_verify(pf, fstmts, fi, fi + 2, ftail, ftmp, fe, FieldOrLocal, None, [], [], [], feph)
+  assert_true(
+    fv_over == Reject(LastUseUncovered),
+    "field last use past emit limit must reject with LastUseUncovered, got " + borrow_cert_test_verdict(fv_over),
+  )
+  assert_true(!pf.pinned_borrow_anchors.contains(fowner) && feph.length() == 0, "field rejection must withdraw its pin")
+  let fv_ok = borrow_cert_pin_and_verify(pf, fstmts, fi, -1, ftail, ftmp, fe, FieldOrLocal, None, [], [], [], feph)
+  assert_true(fv_ok == Approve, "pinned field borrow must approve, got " + borrow_cert_test_verdict(fv_ok))
+  assert_true(feph.length() == 1 && feph[0] == "__pin:" + fowner, "field commit must record its own pin cleanup")
+}
+
+///|
+/// The `(index, tmp, array path, element type)` of the first `Pion.Array.get` in `stmts`.
+fn borrow_cert_test_arr_get(stmts : Array[LStmt]) -> (Int, String, LExpr, Ty) {
+  let gi = borrow_cert_test_find(stmts, fn(s) {
+    match s {
+      LSCall(_, _, CBuiltin(b), _, _, false, _) => b == "Pion.Array.get"
+      _ => false
+    }
+  })
+  if gi < 0 {
+    panic()
+  }
+  match stmts[gi] {
+    LSCall(t, _, _, args, _, _, _) =>
+    match args[0] {
+      AVal(a) =>
+      match l_expr_ty(a) {
+        TArray(e) => (gi, t, a, e)
+        _ => panic()
+      }
+      _ => panic()
+    }
+    _ => panic()
+  }
+}
+
+///|
+test "borrow_cert_bridge_flat_slot_ptr_projection_pin_and_slot_move" {
+  let src =
+  #|pub val struct P {
+  #|  pub a : Int
+  #|  pub b : Int
+  #|}
+  #|pub fn mkp(n : Int) -> Array[P] {
+  #|  [P::{ a: n, b: n + 1 }]
+  #|}
+  #|pub fn slot_next(xs : Array[P], i : Int) -> Int {
+  #|  let p = xs[i]
+  #|  let r = p.a + p.b
+  #|  r
+  #|}
+  #|pub fn slot_tail(xs : Array[P], i : Int) -> Int {
+  #|  let p = xs[i]
+  #|  p.a + p.b
+  #|}
+  #|pub fn slot_local(n : Int) -> Int {
+  #|  let xs = mkp(n)
+  #|  let p = xs[0]
+  #|  let r = p.a
+  #|  let s = r + 1
+  #|  s
+  #|}
+  #|pub fn slot_local_live(n : Int) -> Int {
+  #|  let xs = mkp(n)
+  #|  let p = xs[0]
+  #|  let r = p.a
+  #|  r + xs.length()
+  #|}
+  #|pub fn slot_outer(n : Int, c : Bool) -> Int {
+  #|  let xs = mkp(n)
+  #|  if c {
+  #|    let p = xs[0]
+  #|    let r = p.a
+  #|    r + 1
+  #|  } else {
+  #|    0
+  #|  }
+  #|}
+  #|pub struct It {
+  #|  pub v : Int
+  #|  pub s : String
+  #|}
+  #|pub fn mki(n : Int) -> Array[It] {
+  #|  [It::{ v: n, s: "x" }]
+  #|}
+  #|pub fn outer_clear(n : Int, c : Bool) -> Int {
+  #|  let xs = mki(n)
+  #|  if c {
+  #|    let t = xs[0]
+  #|    xs.clear()
+  #|    t.v + t.s.length()
+  #|  } else {
+  #|    0
+  #|  }
+  #|}
+  #|pub val struct Label { s : String }
+  #|pub fn labels(n : Int) -> Array[Label] {
+  #|  [Label::{ s: n.to_string() }]
+  #|}
+  #|pub fn slot_alias_stmt(n : Int) -> Int {
+  #|  let xs = labels(n)
+  #|  let p = xs[0]
+  #|  let s = p.s
+  #|  let size = s.length()
+  #|  size + 1
+  #|}
+  #|pub fn slot_alias_tail(n : Int) -> String {
+  #|  let xs = labels(n)
+  #|  let p = xs[0]
+  #|  let s = p.s
+  #|  s
+  #|}
+  #|pub fn slot_grow(xs : Array[P], q : P) -> Int {
+  #|  let p = xs[0]
+  #|  xs.push(q)
+  #|  p.a
+  #|}
+  let cr = check_source_files_full("bcert_slot", ["p.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+
+  // Real adjacent projection: the slot pointer is certified on the parameter array.
+  let pn = borrow_cert_test_pe(cr, "slot_next")
+  let (ni, nt, na, ne) = borrow_cert_test_arr_get(pn.lfn.body.stmts)
+  let n_last = pir_block_last_mention_cached(pn.lfn.body.stmts, ni + 1, pn.lfn.body.tail, nt, [])
+  assert_eq(n_last, ni + 1)
+  let npins : Array[String] = []
+  let nv = borrow_cert_slot_ptr(
+    pn, pn.lfn.body.stmts, ni, pn.lfn.body.stmts.length(), pn.lfn.body.tail, nt, AVal(na), ne, [], [], [], npins,
+  )
+  assert_true(nv == Approve, "adjacent projection of a parameter array slot must be certified")
+  assert_true(npins.length() == 0, "a parameter root needs no pin")
+  assert_true(borrow_cert_slot_ptr(
+    pn, pn.lfn.body.stmts, ni, pn.lfn.body.stmts.length(), pn.lfn.body.tail, nt, AMut(na), ne, [], [], [], npins,
+  ) == Reject(UnknownEffect), "a `mut` array argument must not be certified")
+
+  // Real tail projection: the use is the tail point.
+  let pt = borrow_cert_test_pe(cr, "slot_tail")
+  let (ti, tt, ta, te) = borrow_cert_test_arr_get(pt.lfn.body.stmts)
+  assert_eq(pir_block_last_mention_cached(pt.lfn.body.stmts, ti + 1, pt.lfn.body.tail, tt, []), pt.lfn.body.stmts.length())
+  assert_eq(ti + 1, pt.lfn.body.stmts.length())
+  let tv = borrow_cert_slot_ptr(
+    pt, pt.lfn.body.stmts, ti, pt.lfn.body.stmts.length(), pt.lfn.body.tail, tt, AVal(ta), te, [], [], [], [],
+  )
+  assert_true(tv == Approve, "tail projection must be certified, got " + borrow_cert_test_verdict(tv))
+
+  // The projection is adjacent, but its RC alias outlives the slot pin.
+  for name in ["slot_alias_stmt", "slot_alias_tail"] {
+    let pa = borrow_cert_test_pe(cr, name)
+    let body = pa.lfn.body
+    let (ai, at, aa, ae) = borrow_cert_test_arr_get(body.stmts)
+    let owner = borrow_cert_pin_owner(pa, aa)
+    assert_true(owner.length() > 0 && !pa.pinned_borrow_anchors.contains(owner), name + ": expected unpinned local")
+    let alias = match body.stmts[ai + 1] {
+      LSLet(n, _, LField(LVar(v, _), "s", _, _)) if v == at => n
+      _ => panic()
+    }
+    let last = pir_block_last_mention_cached(body.stmts, ai + 2, body.tail, alias, [])
+    assert_eq(last, ai + 2)
+    assert_true((last == body.stmts.length()) == (name == "slot_alias_tail"), name + ": wrong alias boundary")
+    let aq = borrow_cert_build_query(pa, body.stmts, ai, body.stmts.length(), body.tail, at, aa, ArrSlotPtr(0), Some(ae), [], [], [])
+    assert_eq(aq.limit_excl, ai + 2)
+    assert_true(borrow_cert_check(aq) == Reject(RootNotLive), name + ": must retry with a real pin")
+    let pins : Array[String] = []
+    let av = borrow_cert_slot_ptr(pa, body.stmts, ai, body.stmts.length(), body.tail, at, AVal(aa), ae, [], [], [], pins)
+    assert_true(av == Reject(UnretainedEscape), name + ": " + borrow_cert_test_verdict(av))
+    assert_true(pins.length() == 0 && !pa.pinned_borrow_anchors.contains(owner), name + ": leaked slot pin")
+  }
+
+  // Local array owner: missing pin rejects, the transaction pins, overrun withdraws.
+  let pl = borrow_cert_test_pe(cr, "slot_local")
+  let ls = pl.lfn.body.stmts
+  let (li, lt, la, le) = borrow_cert_test_arr_get(ls)
+  let lowner = borrow_cert_pin_owner(pl, la)
+  assert_true(lowner.length() > 0, "slot_local must have a real local owner")
+  let lv0 = borrow_cert_check_current(pl, ls, li, -1, pl.lfn.body.tail, lt, la, ArrSlotPtr(0), Some(le), [], [], [])
+  assert_true(lv0 == Reject(RootNotLive), "unpinned local slot owner must reject, got " + borrow_cert_test_verdict(lv0))
+  let lpins : Array[String] = []
+  assert_true(
+    borrow_cert_slot_ptr(pl, ls, li, -1, pl.lfn.body.tail, lt, AVal(la), le, [], [], [], lpins) == Approve,
+    "pinned local slot owner must be certified",
+  )
+  assert_true(lpins.length() == 1 && lpins[0] == "__pin:" + lowner, "the slot pin must be recorded for the caller")
+  pir_clear_ephemeral_borrows(pl, lpins)
+  assert_true(!pl.pinned_borrow_anchors.contains(lowner), "slot pin released after the projection")
+  let lpins2 : Array[String] = []
+  assert_true(
+    borrow_cert_slot_ptr(pl, ls, li, li + 1, pl.lfn.body.tail, lt, AVal(la), le, [], [], [], lpins2) != Approve,
+    "a projection past the emit limit must be rejected",
+  )
+  assert_true(lpins2.length() == 0 && !pl.pinned_borrow_anchors.contains(lowner), "rejection withdraws the slot pin")
+
+  // The owner's last mention is exactly one point past the projection.
+  let live = borrow_cert_test_pe(cr, "slot_local_live")
+  let body = live.lfn.body
+  let (idx, tmp, arr, elem) = borrow_cert_test_arr_get(body.stmts)
+  let owner = borrow_cert_pin_owner(live, arr)
+  assert_true(owner.length() > 0 && !live.pinned_borrow_anchors.contains(owner), "expected an unpinned local owner")
+  assert_eq(pir_block_last_mention_cached(body.stmts, idx + 1, body.tail, tmp, []), idx + 1)
+  assert_eq(pir_block_last_mention_cached(body.stmts, idx + 1, body.tail, owner, []), idx + 2)
+  let q = borrow_cert_build_query(live, body.stmts, idx, -1, body.tail, tmp, arr, ArrSlotPtr(0), Some(elem), [], [], [])
+  assert_eq(q.end_excl, idx + 2)
+  let alive_end = match q.root {
+    LocalOwned(_, last) => last
+    _ => panic()
+  }
+  assert_eq(alive_end, q.end_excl)
+  assert_true(borrow_cert_check(q) == Approve, "the local owner covers the projection without a pin")
+  let slot_pins : Array[String] = []
+  let verdict = borrow_cert_slot_ptr(live, body.stmts, idx, -1, body.tail, tmp, AVal(arr), elem, [], [], [], slot_pins)
+  assert_true(verdict == Approve, "live local slot owner must be certified, got " + borrow_cert_test_verdict(verdict))
+  assert_true(slot_pins.length() == 0 && !live.pinned_borrow_anchors.contains(owner), "a live local owner needs no pin")
+
+  // A local of an enclosing block is not live through the inner block by default:
+  // without a real pin it is rejected, with the on-demand pin it is certified.
+  let po = borrow_cert_test_pe(cr, "slot_outer")
+  let ob = borrow_cert_test_find_block_with_get(po.lfn.body)
+  let (oi, ot, oa, oe) = borrow_cert_test_arr_get(ob.stmts)
+  let oowner = borrow_cert_pin_owner(po, oa)
+  let ov0 = borrow_cert_check_current(po, ob.stmts, oi, -1, ob.tail, ot, oa, ArrSlotPtr(0), Some(oe), [], [], [])
+  assert_true(ov0 == Reject(RootNotLive), "unpinned outer local must not be treated as live, got " + borrow_cert_test_verdict(ov0))
+  let opins : Array[String] = []
+  let ov1 = borrow_cert_slot_ptr(po, ob.stmts, oi, -1, ob.tail, ot, AVal(oa), oe, [], [], [], opins)
+  assert_true(ov1 == Approve && opins.length() == 1 && opins[0] == "__pin:" + oowner, "outer local must be certified with its own pin")
+  pir_clear_ephemeral_borrows(po, opins)
+  // A still-registered ephemeral root of an enclosing block (approved there, not bound
+  // in this block) is covered by its own certificate: certified without any pin.
+  po.ephemeral_borrows.set(oowner, true)
+  let epins : Array[String] = []
+  let ev = borrow_cert_slot_ptr(po, ob.stmts, oi, -1, ob.tail, ot, AVal(oa), oe, [], [], [], epins)
+  assert_true(ev == Approve, "outer ephemeral root must be certified, got " + borrow_cert_test_verdict(ev))
+  assert_true(epins.length() == 0 && !po.pinned_borrow_anchors.contains(oowner), "an ephemeral root is never pinned")
+  let ev3 = borrow_cert_pin_and_verify(po, ob.stmts, oi, -1, ob.tail, ot, oa, ArrElemObj(0), Some(oe), [], [], [], epins)
+  assert_true(ev3 == Approve && epins.length() == 0, "pin-first transaction must not pin an ephemeral root either")
+  po.ephemeral_borrows.remove(oowner)
+  // An ephemeral root of this block lives only to its last mention: even a real pin
+  // does not extend it.
+  pl.ephemeral_borrows.set(lowner, true)
+  pl.pinned_borrow_anchors.set(lowner, true)
+  let lv_eph = borrow_cert_check_current(pl, ls, li, -1, pl.lfn.body.tail, lt, la, ArrSlotPtr(0), Some(le), [], [], [])
+  assert_true(lv_eph == Reject(RootNotLive), "a pin must not extend a current-block ephemeral root, got " + borrow_cert_test_verdict(lv_eph))
+  pl.pinned_borrow_anchors.remove(lowner)
+  pl.ephemeral_borrows.remove(lowner)
+  // An outer ephemeral root still does not survive an element release in this block.
+  let pc = borrow_cert_test_pe(cr, "outer_clear")
+  let cb = borrow_cert_test_find_block_with_get(pc.lfn.body)
+  let (ci, ct, ca, ce) = borrow_cert_test_arr_get(cb.stmts)
+  let cowner = borrow_cert_pin_owner(pc, ca)
+  pc.ephemeral_borrows.set(cowner, true)
+  let cv = borrow_cert_check_current(pc, cb.stmts, ci, -1, cb.tail, ct, ca, ArrElemObj(0), Some(ce), [], [], [])
+  assert_true(cv == Reject(InvalidatedByObjRelease), "clear must invalidate a borrow of an outer ephemeral root, got " + borrow_cert_test_verdict(cv))
+
+  // Slot move (`push`) invalidates the slot pointer but not an element object pointer.
+  let pg = borrow_cert_test_pe(cr, "slot_grow")
+  let (gi, gt, ga, ge) = borrow_cert_test_arr_get(pg.lfn.body.stmts)
+  let gq = borrow_cert_build_query(
+    pg, pg.lfn.body.stmts, gi, -1, pg.lfn.body.tail, gt, ga, ArrSlotPtr(0), Some(ge), [], [], [],
+  )
+  assert_true(borrow_cert_check(gq) == Reject(LastUseUncovered), "the use after push exceeds the slot lifetime")
+  assert_eq(gq.steps.length(), 1)
+  assert_eq(gq.steps[0].point, gi + 1)
+  let mut saw_move = false
+  for effect in gq.steps[0].effects {
+    if effect is SlotMove(_) {
+      let gv_slot = borrow_cert_check_effect(gq.kind, gq.root, gq.watched_fields, gq.watched_roots, effect)
+      assert_true(gv_slot == Reject(InvalidatedBySlotMove), "push must invalidate the slot pointer, got " + borrow_cert_test_verdict(gv_slot))
+      saw_move = true
+    }
+  }
+  assert_true(saw_move, "the lowered push must contribute a matching slot move")
+  let gv_obj = borrow_cert_check_current(
+    pg, pg.lfn.body.stmts, gi, -1, pg.lfn.body.tail, gt, ga, ArrElemObj(0), Some(ge), [], [], [],
+  )
+  assert_true(gv_obj == Approve, "push must not invalidate an element object pointer, got " + borrow_cert_test_verdict(gv_obj))
+
+  // Emitted SSA: the certified adjacent and tail projections read the slot in place.
+  let ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "amd64_sysv").ssa
+  for nm in ["slot_next", "slot_tail"] {
+    let f = borrow_oi_test_fn_ssa(ssa, nm)
+    assert_true(f.length() > 0 && borrow_oi_test_rc_ops(f) == 0 && !f.contains("flat_unbox"), nm + " must read the slot in place:\n" + f)
+  }
+}
+
+///|
+/// The first block (depth-first) whose own statements contain a `Pion.Array.get`.
+fn borrow_cert_test_find_block_with_get(b : LBlock) -> LBlock {
+  match borrow_cert_test_find_block_opt(b) {
+    Some(x) => x
+    None => panic()
+  }
+}
+
+///|
+fn borrow_cert_test_find_block_opt(b : LBlock) -> Option[LBlock] {
+  for s in b.stmts {
+    match s {
+      LSCall(_, _, CBuiltin(n), _, _, false, _) if n == "Pion.Array.get" => return Some(b)
+      _ => ()
+    }
+  }
+  for s in b.stmts {
+    let sub = match s {
+      LSIf(_, tb, eb, _, _) =>
+      match borrow_cert_test_find_block_opt(tb) {
+        Some(x) => Some(x)
+        None => borrow_cert_test_find_block_opt(eb)
+      }
+      LSLoop(lb) => borrow_cert_test_find_block_opt(lb)
+      _ => None
+    }
+    match sub {
+      Some(x) => return Some(x)
+      None => ()
+    }
+  }
+  None
+}
+
+///|
+test "borrow_cert_derived_alias_tag_and_scalar_match" {
+  let src =
+  #|pub enum MyEnum {
+  #|  Opt(String)
+  #|  Num(Int)
+  #|  Wrap(String)
+  #|  AltWrap(String)
+  #|  Pair(MyEnum, Int)
+  #|  Empty
+  #|}
+  #|pub struct Field {
+  #|  pub name : String
+  #|  pub ty : MyEnum
+  #|  pub pair : (MyEnum, Int)
+  #|}
+  #|pub struct InnerBox {
+  #|  pub inner : MyEnum
+  #|}
+  #|pub struct FieldBox {
+  #|  pub box : InnerBox
+  #|  pub flag : Int
+  #|}
+  #|pub fn cert_pos_is_tag(xs : Array[Field], i : Int) -> Int {
+  #|  let tmp = xs[i]
+  #|  let r = if tmp.ty is MyEnum::Opt(_) { 1 } else { 0 }
+  #|  r + tmp.name.length()
+  #|}
+  #|pub fn cert_pos_match_tag(xs : Array[Field], i : Int) -> Int {
+  #|  let tmp = xs[i]
+  #|  let r = match tmp.ty {
+  #|    MyEnum::Opt(_) => 1
+  #|    _ => 0
+  #|  }
+  #|  r + tmp.name.length()
+  #|}
+  #|pub fn cert_pos_match_scalar(xs : Array[Field], i : Int) -> Int {
+  #|  let tmp = xs[i]
+  #|  let r = match tmp.ty {
+  #|    MyEnum::Num(n) => n
+  #|    _ => 0
+  #|  }
+  #|  r + tmp.name.length()
+  #|}
+  #|pub fn cert_neg_match_rc_payload(xs : Array[Field], i : Int) -> Int {
+  #|  let tmp = xs[i]
+  #|  let r = match tmp.ty {
+  #|    MyEnum::Wrap(s) => s.length()
+  #|    _ => 0
+  #|  }
+  #|  r + tmp.name.length()
+  #|}
+  #|pub fn cert_neg_match_nested_rc(xs : Array[Field], i : Int) -> Int {
+  #|  let tmp = xs[i]
+  #|  let r = match tmp.ty {
+  #|    MyEnum::Pair(MyEnum::Wrap(s), _) => s.length()
+  #|    _ => 0
+  #|  }
+  #|  r + tmp.name.length()
+  #|}
+  #|pub fn cert_neg_match_lfield_rc(xs : Array[FieldBox], i : Int) -> Int {
+  #|  let tmp = xs[i]
+  #|  let b = tmp.box
+  #|  let r = match b.inner {
+  #|    MyEnum::Wrap(s) => s.length()
+  #|    _ => 0
+  #|  }
+  #|  r + tmp.flag
+  #|}
+  #|pub fn cert_neg_match_tuple_rc(xs : Array[Field], i : Int) -> Int {
+  #|  let tmp = xs[i]
+  #|  let r = match tmp.pair {
+  #|    (MyEnum::Wrap(s), _) => s.length()
+  #|    _ => 0
+  #|  }
+  #|  r + tmp.name.length()
+  #|}
+  #|pub fn cert_neg_match_or_rc(xs : Array[Field], i : Int) -> Int {
+  #|  let tmp = xs[i]
+  #|  let r = match tmp.ty {
+  #|    MyEnum::Wrap(s) | MyEnum::AltWrap(s) => s.length()
+  #|    _ => 0
+  #|  }
+  #|  r + tmp.name.length()
+  #|}
+  #|pub fn cert_neg_tag_match_closure_escape(xs : Array[Field], i : Int) -> Int {
+  #|  let tmp = xs[i]
+  #|  let ty = tmp.ty
+  #|  let f = match ty {
+  #|    MyEnum::Opt(_) => fn() -> Int {
+  #|      if ty is MyEnum::Opt(_) { 1 } else { 0 }
+  #|    }
+  #|    _ => fn() -> Int { 0 }
+  #|  }
+  #|  f() + tmp.name.length()
+  #|}
+  let cr = check_source_files_full("bcert_tag_match", ["p.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+
+  // Unit-check `borrow_cert_pat_binds_rc` across all `LPat` shapes.
+  let g = qbe_new(cr.tc, true, false)
+  assert_true(!borrow_cert_pat_binds_rc(g, LPWild), "LPWild does not bind RC")
+  assert_true(!borrow_cert_pat_binds_rc(g, LPBool(true)), "LPBool does not bind RC")
+  assert_true(!borrow_cert_pat_binds_rc(g, LPVar("n", TInt)), "Int LPVar does not bind RC")
+  assert_true(borrow_cert_pat_binds_rc(g, LPVar("s", TString)), "String LPVar binds RC")
+  assert_true(
+    !borrow_cert_pat_binds_rc(g, LPCtor("bcert_tag_match::MyEnum", "Num", [LPVar("n", TInt)])),
+    "scalar ctor payload does not bind RC",
+  )
+  assert_true(
+    borrow_cert_pat_binds_rc(g, LPCtor("bcert_tag_match::MyEnum", "Pair", [
+      LPCtor("bcert_tag_match::MyEnum", "Wrap", [LPVar("s", TString)]),
+      LPWild,
+    ])),
+    "nested ctor RC payload binds RC",
+  )
+  assert_true(
+    borrow_cert_pat_binds_rc(g, LPTuple([LPWild, LPVar("s", TString)])),
+    "tuple RC payload binds RC",
+  )
+  assert_true(
+    borrow_cert_pat_binds_rc(g, LPOr([
+      LPCtor("bcert_tag_match::MyEnum", "Num", [LPVar("n", TInt)]),
+      LPCtor("bcert_tag_match::MyEnum", "Wrap", [LPVar("s", TString)]),
+    ])),
+    "or-pattern RC payload binds RC",
+  )
+
+  // Check `borrow_cert_check_current` directly on the lowered `Pion.Array.get` (`tmp = xs[i]`),
+  // and verify emitted SSA elides RC on `tmp` (`%t7`) for pure tag/scalar matches while
+  // retaining RC on `tmp` for all RC-payload-binding or escaping negative cases.
+  let ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "amd64_sysv").ssa
+  for nm in ["cert_pos_is_tag", "cert_pos_match_tag", "cert_pos_match_scalar"] {
+    let pe = borrow_cert_test_pe(cr, nm)
+    let (ai, at, aa, ae) = borrow_cert_test_arr_get(pe.lfn.body.stmts)
+    let v = borrow_cert_check_current(
+      pe, pe.lfn.body.stmts, ai, -1, pe.lfn.body.tail, at, aa, ArrElemObj(0), Some(ae), [], [], [],
+    )
+    assert_true(v == Approve, nm + " must approve `tmp = xs[i]`, got " + borrow_cert_test_verdict(v))
+    let fn_ssa = borrow_oi_test_fn_ssa(ssa, nm)
+    assert_true(
+      fn_ssa.length() > 0 &&
+      !fn_ssa.contains("$pion_rc_inc(l %t7)") &&
+      !fn_ssa.contains("$pion_rc_dec(l %t7)"),
+      nm + " must elide RC on `tmp` (%t7) for pure tag/scalar match on derived alias:\n" + fn_ssa,
+    )
+  }
+  // `match tmp.ty` over an `enum` field reaches PIR as the projection itself (no
+  // derived alias local): `tmp` stays borrowed and the arm retains the RC payload
+  // it binds, since an ephemeral borrow never anchors match bindings.
+  for nm in ["cert_neg_match_rc_payload", "cert_neg_match_nested_rc", "cert_neg_match_or_rc"] {
+    let pe = borrow_cert_test_pe(cr, nm)
+    let (ai, at, aa, ae) = borrow_cert_test_arr_get(pe.lfn.body.stmts)
+    let v = borrow_cert_check_current(
+      pe, pe.lfn.body.stmts, ai, -1, pe.lfn.body.tail, at, aa, ArrElemObj(0), Some(ae), [], [], [],
+    )
+    assert_true(v == Approve, nm + " must approve `tmp = xs[i]` (direct scrutinee), got " + borrow_cert_test_verdict(v))
+    let fn_ssa = borrow_oi_test_fn_ssa(ssa, nm)
+    assert_true(
+      fn_ssa.length() > 0 &&
+      !fn_ssa.contains("$pion_rc_inc(l %t7)") &&
+      !fn_ssa.contains("$pion_rc_dec(l %t7)") &&
+      fn_ssa.contains("$pion_rc_inc(") &&
+      fn_ssa.contains("$pion_rc_dec("),
+      nm + " must borrow `tmp` (%t7) and retain the RC payload binding:\n" + fn_ssa,
+    )
+  }
+  for nm in [
+    "cert_neg_match_lfield_rc",
+    "cert_neg_match_tuple_rc",
+    "cert_neg_tag_match_closure_escape",
+  ] {
+    let pe = borrow_cert_test_pe(cr, nm)
+    let (ai, at, aa, ae) = borrow_cert_test_arr_get(pe.lfn.body.stmts)
+    let v = borrow_cert_check_current(
+      pe, pe.lfn.body.stmts, ai, -1, pe.lfn.body.tail, at, aa, ArrElemObj(0), Some(ae), [], [], [],
+    )
+    assert_true(
+      v == Reject(UnretainedEscape),
+      nm + " must reject `tmp = xs[i]` with UnretainedEscape, got " + borrow_cert_test_verdict(v),
+    )
+    let fn_ssa = borrow_oi_test_fn_ssa(ssa, nm)
+    assert_true(
+      fn_ssa.length() > 0 &&
+      fn_ssa.contains("$pion_rc_inc(l %t7)") &&
+      fn_ssa.contains("$pion_rc_dec(l %t7)"),
+      nm + " must retain conservative RC on `tmp` (%t7):\n" + fn_ssa,
+    )
+  }
+}
+
+///|
+fn borrow_cert_test_phi_reg(fn_ssa : String) -> String {
+  let idx = pir_test_find_from(fn_ssa, " =l phi ", 0)
+  assert_true(idx > 0, "missing `=l phi` in SSA:\n" + fn_ssa)
+  let mut st = idx
+  while st > 0 && fn_ssa.slice(st - 1, st) != "\n" && fn_ssa.slice(st - 1, st) != " " && fn_ssa.slice(st - 1, st) != "\t" {
+    st = st - 1
+  }
+  fn_ssa.slice(st, idx)
+}
+
+///|
+fn borrow_cert_test_find_lite_let(stmts : Array[LStmt]) -> (Int, String, LExpr) {
+  let idx = borrow_cert_test_find(stmts, fn(s) {
+    match s {
+      LSLet(_, _, LIte(_, _, _, _)) => true
+      _ => false
+    }
+  })
+  assert_true(idx >= 0, "must lower to LSLet with LIte")
+  match stmts[idx] {
+    LSLet(tmp, _, e) => (idx, tmp, e)
+    _ => panic()
+  }
+}
+
+///|
+fn borrow_cert_test_lite_pe(cr : CheckedPackage, name : String, stmt_idx : Int) -> PirEmit {
+  let pe = borrow_cert_test_pe(cr, name)
+  for p in pe.lfn.params {
+    pe.ssa_vals.set(p.name, "%p_" + p.name)
+  }
+  let mut k = 0
+  while k < stmt_idx && k < pe.lfn.body.stmts.length() {
+    match pe.lfn.body.stmts[k] {
+      LSLet(n, _, _) => pe.ssa_vals.set(n, "%v_" + n)
+      LSCall(n, _, _, _, _, _, _) if n.length() > 0 => pe.ssa_vals.set(n, "%v_" + n)
+      _ => ()
+    }
+    k = k + 1
+  }
+  k = 0
+  while k < pe.lfn.body.stmts.length() {
+    match pe.lfn.body.stmts[k] {
+      LSAssign(n, _) => {
+        pe.mut_vars.set(n, true)
+        pe.ssa_vals.remove(n)
+        pe.slots.set(n, "%s_" + n)
+      }
+      LSCall(n, _, _, _, _, true, _) if n.length() > 0 => {
+        pe.mut_vars.set(n, true)
+        pe.ssa_vals.remove(n)
+        pe.slots.set(n, "%s_" + n)
+      }
+      _ => ()
+    }
+    k = k + 1
+  }
+  pe
+}
+
+///|
+test "borrow_cert_lite_branch_selecting_borrows" {
+  let src =
+  #|pub struct LiteTerm {
+  #|  pub alt : Bool
+  #|  pub mut a : String
+  #|  pub mut b : String
+  #|  pub n : Int
+  #|}
+  #|pub struct LiteBox {
+  #|  pub mut label : String
+  #|  pub n : Int
+  #|}
+  #|pub struct LitePair {
+  #|  pub mut x : String
+  #|  pub n : Int
+  #|}
+  #|pub struct LiteArrs {
+  #|  pub mut a : Array[String]
+  #|  pub mut b : Array[String]
+  #|}
+  #|fn mk_pair(n : Int, pfx : String) -> LitePair {
+  #|  LitePair::{ x: pfx + n.to_string(), n }
+  #|}
+  #|fn use_s(s : String) -> Int {
+  #|  s.length()
+  #|}
+  #|pub fn pos_same_root_mut(t : LiteTerm) -> Int {
+  #|  let s = if t.alt { t.b } else { t.a }
+  #|  let r = use_s(s)
+  #|  r + t.n
+  #|}
+  #|pub fn neg_write_then_field(t : LiteTerm) -> Int {
+  #|  let s = if t.alt { t.b } else { t.a }
+  #|  t.b = "overwrite_then"
+  #|  let r = use_s(s)
+  #|  r + t.n
+  #|}
+  #|pub fn neg_write_else_field(t : LiteTerm) -> Int {
+  #|  let s = if t.alt { t.b } else { t.a }
+  #|  t.a = "overwrite_else"
+  #|  let r = use_s(s)
+  #|  r + t.n
+  #|}
+  #|pub fn pos_mut_field_and_lit(bx : LiteBox, flag : Bool) -> Int {
+  #|  let s = if flag { bx.label } else { "fallback" }
+  #|  let r = use_s(s)
+  #|  r + bx.n
+  #|}
+  #|pub fn neg_distinct_local_early_death(n : Int, c : Bool) -> Int {
+  #|  let a = mk_pair(n, "alpha")
+  #|  let b = mk_pair(n, "beta")
+  #|  let s = if c { a.x } else { b.x }
+  #|  let r = use_s(s)
+  #|  r + a.n
+  #|}
+  #|pub fn neg_distinct_mut_local_write(n : Int, c : Bool) -> Int {
+  #|  let mut a = mk_pair(n, "alpha")
+  #|  let mut b = mk_pair(n, "beta")
+  #|  let s = if c { a.x } else { b.x }
+  #|  b = mk_pair(n + 1, "gamma")
+  #|  let r = use_s(s)
+  #|  r + a.n + b.n
+  #|}
+  #|pub fn neg_escape_closure(t : LiteTerm) -> Int {
+  #|  let s = if t.alt { t.b } else { t.a }
+  #|  let f = fn() -> Int { s.length() }
+  #|  t.a = "mutated_a"
+  #|  t.b = "mutated_b"
+  #|  f()
+  #|}
+  #|pub fn pos_distinct_locals_live(n : Int, c : Bool) -> Int {
+  #|  let a = mk_pair(n, "alpha")
+  #|  let b = mk_pair(n, "beta")
+  #|  let s = if c { a.x } else { b.x }
+  #|  let r = use_s(s)
+  #|  r + a.n + b.n
+  #|}
+  #|pub fn pos_arr_lite_base(t : LiteArrs, c : Bool, idx : Int) -> Int {
+  #|  let x = (if c { t.a } else { t.b })[idx]
+  #|  use_s(x)
+  #|}
+  #|pub fn neg_arr_lite_write_then(t : LiteArrs, c : Bool, idx : Int) -> Int {
+  #|  let x = (if c { t.a } else { t.b })[idx]
+  #|  t.a = ["replaced_a"]
+  #|  use_s(x)
+  #|}
+  #|pub fn neg_arr_lite_write_else(t : LiteArrs, c : Bool, idx : Int) -> Int {
+  #|  let x = (if c { t.a } else { t.b })[idx]
+  #|  t.b = ["replaced_b"]
+  #|  use_s(x)
+  #|}
+  #|pub fn neg_arr_lite_write_elem(t : LiteArrs, c : Bool, idx : Int) -> Int {
+  #|  let x = (if c { t.a } else { t.b })[idx]
+  #|  t.a[0] = "replaced_elem"
+  #|  use_s(x)
+  #|}
+  let cr = check_source_files_full("bcert_lite", ["p.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "amd64_sysv").ssa
+
+  // Cases 1, 4, 8: Fusion 4 LIte approvals — 0 RC on the joined phi register.
+  for nm in ["pos_same_root_mut", "pos_mut_field_and_lit", "pos_distinct_locals_live"] {
+    let pe0 = borrow_cert_test_pe(cr, nm)
+    let (li, ltmp, le) = borrow_cert_test_find_lite_let(pe0.lfn.body.stmts)
+    let pe = borrow_cert_test_lite_pe(cr, nm, li)
+    let eph : Array[String] = []
+    let v = borrow_cert_pin_and_verify(
+      pe, pe.lfn.body.stmts, li, -1, pe.lfn.body.tail, ltmp, le, FieldOrLocal, None, [], [], [], eph,
+    )
+    assert_true(v == Approve, nm + " must approve, got " + borrow_cert_test_verdict(v))
+    let fn_ssa = borrow_oi_test_fn_ssa(ssa, nm)
+    let phi = borrow_cert_test_phi_reg(fn_ssa)
+    assert_true(
+      !fn_ssa.contains("$pion_rc_inc(l " + phi + ")") &&
+      !fn_ssa.contains("$pion_rc_dec(l " + phi + ")"),
+      nm + " must elide RC on phi " + phi + ":\n" + fn_ssa,
+    )
+  }
+
+  // Cases 2, 3, 5, 6, 7: Fusion 4 LIte rejections with exact verdicts & conservative RC.
+  let negs : Array[(String, BorrowCertVerdict)] = [
+    ("neg_write_then_field", Reject(InvalidatedByFieldWrite)),
+    ("neg_write_else_field", Reject(InvalidatedByFieldWrite)),
+    ("neg_distinct_local_early_death", Reject(RootNotLive)),
+    ("neg_distinct_mut_local_write", Reject(InvalidatedByRootWrite)),
+    ("neg_escape_closure", Reject(UnretainedEscape)),
+  ]
+  for pair in negs {
+    let (nm, want) = pair
+    let pe0 = borrow_cert_test_pe(cr, nm)
+    let (li, ltmp, le) = borrow_cert_test_find_lite_let(pe0.lfn.body.stmts)
+    let pe = borrow_cert_test_lite_pe(cr, nm, li)
+    let eph : Array[String] = []
+    let v = borrow_cert_pin_and_verify(
+      pe, pe.lfn.body.stmts, li, -1, pe.lfn.body.tail, ltmp, le, FieldOrLocal, None, [], [], [], eph,
+    )
+    assert_true(
+      v == want,
+      nm + " must return " + borrow_cert_test_verdict(want) + ", got " + borrow_cert_test_verdict(v),
+    )
+    let fn_ssa = borrow_oi_test_fn_ssa(ssa, nm)
+    let phi = borrow_cert_test_phi_reg(fn_ssa)
+    assert_true(
+      fn_ssa.contains("$pion_rc_inc(l " + phi + ")"),
+      nm + " must retain conservative RC inc on phi " + phi + ":\n" + fn_ssa,
+    )
+  }
+
+  // Case 9: Fusion 3 array indexing whose base is LIte.
+  let arr_cases : Array[(String, BorrowCertVerdict)] = [
+    ("pos_arr_lite_base", Approve),
+    ("neg_arr_lite_write_then", Reject(InvalidatedByFieldWrite)),
+    ("neg_arr_lite_write_else", Reject(InvalidatedByFieldWrite)),
+    ("neg_arr_lite_write_elem", Reject(InvalidatedByObjRelease)),
+  ]
+  for pair in arr_cases {
+    let (nm, want) = pair
+    let pe0 = borrow_cert_test_pe(cr, nm)
+    let (ai, at, aa, ae) = borrow_cert_test_arr_get(pe0.lfn.body.stmts)
+    let pe = borrow_cert_test_lite_pe(cr, nm, ai)
+    let eph : Array[String] = []
+    let v = borrow_cert_pin_and_verify(
+      pe, pe.lfn.body.stmts, ai, -1, pe.lfn.body.tail, at, aa, ArrElemObj(0), Some(ae), [], [], [], eph,
+    )
+    assert_true(
+      v == want,
+      nm + " must return " + borrow_cert_test_verdict(want) + ", got " + borrow_cert_test_verdict(v),
+    )
+    let fn_ssa = borrow_oi_test_fn_ssa(ssa, nm)
+    if want == Approve {
+      assert_true(borrow_oi_test_rc_ops(fn_ssa) == 0, nm + " must emit 0 RC ops:\n" + fn_ssa)
+    } else {
+      assert_true(borrow_oi_test_count(fn_ssa, "$pion_rc_inc(") >= 1, nm + " must retain conservative RC:\n" + fn_ssa)
+    }
+  }
+}
+
+///|
+test "borrow_cert_lite_lconstref_nested_owned_and_overflow" {
+  let src =
+  #|pub struct LiteBox {
+  #|  pub mut label : String
+  #|  pub n : Int
+  #|}
+  #|pub struct LitePair {
+  #|  pub mut x : String
+  #|  pub n : Int
+  #|}
+  #|fn mk_str(pfx : String, n : Int) -> String {
+  #|  pfx + "_" + n.to_string()
+  #|}
+  #|fn mk_pair(n : Int, pfx : String) -> LitePair {
+  #|  LitePair::{ x: mk_str(pfx, n), n }
+  #|}
+  #|fn use_s(s : String) -> Int {
+  #|  s.length()
+  #|}
+  #|let FALLBACK_CONST : String = mk_str("global_fallback", 7)
+  #|pub fn pos_mut_field_and_const_ref(bx : LiteBox, flag : Bool) -> Int {
+  #|  let s = if flag { bx.label } else { FALLBACK_CONST }
+  #|  let r = use_s(s)
+  #|  r + bx.n
+  #|}
+  #|pub fn neg_mut_field_and_const_ref_write(bx : LiteBox, flag : Bool) -> Int {
+  #|  let s = if flag { bx.label } else { FALLBACK_CONST }
+  #|  bx.label = "overwritten"
+  #|  let r = use_s(s)
+  #|  r + bx.n
+  #|}
+  #|pub fn neg_nested_3owners_a_dies(n : Int, c1 : Bool, c2 : Bool) -> Int {
+  #|  let a = mk_pair(n, "alpha")
+  #|  let b = mk_pair(n, "beta")
+  #|  let c = mk_pair(n, "gamma")
+  #|  let s = if c1 { if c2 { a.x } else { b.x } } else { c.x }
+  #|  let r = use_s(s)
+  #|  r + b.n + c.n
+  #|}
+  #|pub fn neg_nested_3owners_b_dies(n : Int, c1 : Bool, c2 : Bool) -> Int {
+  #|  let a = mk_pair(n, "alpha")
+  #|  let b = mk_pair(n, "beta")
+  #|  let c = mk_pair(n, "gamma")
+  #|  let s = if c1 { if c2 { a.x } else { b.x } } else { c.x }
+  #|  let r = use_s(s)
+  #|  r + a.n + c.n
+  #|}
+  #|pub fn neg_single_arm_owned_temp(bx : LiteBox, flag : Bool) -> Int {
+  #|  let s = if flag { bx.label } else { bx.label + "_owned" }
+  #|  let r = use_s(s)
+  #|  r + bx.n
+  #|}
+  let cr = check_source_files_full("bcert_lite_ext", ["p.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "amd64_sysv").ssa
+
+  // P1: real non-folded LConstRef combined with a mut field in LIte.
+  let pos_pe0 = borrow_cert_test_pe(cr, "pos_mut_field_and_const_ref")
+  let (pos_i, pos_tmp, pos_e) = borrow_cert_test_find_lite_let(pos_pe0.lfn.body.stmts)
+  let borrow_arm = match pos_e {
+    LIte(_, t, el, _) => {
+      assert_true(el is LConstRef(_, _), "else arm must lower to real LConstRef (not folded LLit)")
+      t
+    }
+    _ => panic()
+  }
+  let pos_pe = borrow_cert_test_lite_pe(cr, "pos_mut_field_and_const_ref", pos_i)
+  assert_true(
+    pir_expr_can_defer_rc_inc(pos_pe, pos_e, TString, LPWild),
+    "pir_expr_can_defer_rc_inc must accept LIte with LConstRef arm",
+  )
+  let pos_eph : Array[String] = []
+  let pos_v = borrow_cert_pin_and_verify(
+    pos_pe, pos_pe.lfn.body.stmts, pos_i, -1, pos_pe.lfn.body.tail, pos_tmp, pos_e, FieldOrLocal, None, [], [], [], pos_eph,
+  )
+  assert_true(pos_v == Approve, "pos_mut_field_and_const_ref must approve, got " + borrow_cert_test_verdict(pos_v))
+  let pos_ssa = borrow_oi_test_fn_ssa(ssa, "pos_mut_field_and_const_ref")
+  let pos_phi = borrow_cert_test_phi_reg(pos_ssa)
+  assert_true(
+    !pos_ssa.contains("$pion_rc_inc(l " + pos_phi + ")") &&
+    !pos_ssa.contains("$pion_rc_dec(l " + pos_phi + ")"),
+    "pos_mut_field_and_const_ref must elide RC on phi " + pos_phi + ":\n" + pos_ssa,
+  )
+
+  let negc_pe0 = borrow_cert_test_pe(cr, "neg_mut_field_and_const_ref_write")
+  let (negc_i, negc_tmp, negc_e) = borrow_cert_test_find_lite_let(negc_pe0.lfn.body.stmts)
+  match negc_e {
+    LIte(_, _, el, _) => assert_true(el is LConstRef(_, _), "write-neg else arm must stay LConstRef")
+    _ => panic()
+  }
+  let negc_pe = borrow_cert_test_lite_pe(cr, "neg_mut_field_and_const_ref_write", negc_i)
+  let negc_eph : Array[String] = []
+  let negc_v = borrow_cert_pin_and_verify(
+    negc_pe, negc_pe.lfn.body.stmts, negc_i, -1, negc_pe.lfn.body.tail, negc_tmp, negc_e, FieldOrLocal, None, [], [], [], negc_eph,
+  )
+  assert_true(
+    negc_v == Reject(InvalidatedByFieldWrite),
+    "neg_mut_field_and_const_ref_write must reject InvalidatedByFieldWrite, got " + borrow_cert_test_verdict(negc_v),
+  )
+  let negc_ssa = borrow_oi_test_fn_ssa(ssa, "neg_mut_field_and_const_ref_write")
+  let negc_phi = borrow_cert_test_phi_reg(negc_ssa)
+  assert_true(
+    negc_ssa.contains("$pion_rc_inc(l " + negc_phi + ")"),
+    "neg_mut_field_and_const_ref_write must retain RC inc on phi " + negc_phi + ":\n" + negc_ssa,
+  )
+
+  // P2: nested LIte with 3 distinct local owners (a, b inner; c outer).
+  for nm in ["neg_nested_3owners_a_dies", "neg_nested_3owners_b_dies"] {
+    let pe0 = borrow_cert_test_pe(cr, nm)
+    let (li, ltmp, le) = borrow_cert_test_find_lite_let(pe0.lfn.body.stmts)
+    let pe = borrow_cert_test_lite_pe(cr, nm, li)
+    assert_eq(borrow_cert_pin_owner(pe, le), "c")
+    pe.pinned_borrow_anchors.set("__pre_existing", true)
+    assert_true(!pe.pinned_borrow_anchors.contains("c"), nm + " must start with c unpinned")
+    let eph : Array[String] = []
+    let v = borrow_cert_pin_and_verify(
+      pe, pe.lfn.body.stmts, li, -1, pe.lfn.body.tail, ltmp, le, FieldOrLocal, None, [], [], [], eph,
+    )
+    assert_true(
+      v == Reject(RootNotLive),
+      nm + " must reject RootNotLive, got " + borrow_cert_test_verdict(v),
+    )
+    assert_true(
+      !pe.pinned_borrow_anchors.contains("c") &&
+      !pe.pinned_borrow_anchors.contains("a") &&
+      !pe.pinned_borrow_anchors.contains("b"),
+      nm + " must roll back the temporary pin added for c",
+    )
+    assert_true(
+      pe.pinned_borrow_anchors.contains("__pre_existing") &&
+      pe.pinned_borrow_anchors.length() == 1 &&
+      eph.length() == 0,
+      nm + " must preserve pre-existing pins and emit no pin cleanup",
+    )
+  }
+
+  // P2: single-arm owned temporary expression falls back cleanly in borrow_oi and borrow_cert.
+  let ow_chk_pe = borrow_cert_test_lite_pe(cr, "pos_mut_field_and_const_ref", pos_i)
+  let owned_lite = LIte(
+    LVar("flag", TBool),
+    borrow_arm,
+    LBin("+", borrow_arm, LLit("string", "_owned", TString), TString),
+    TString,
+  )
+  assert_true(
+    !pir_expr_can_defer_rc_inc(ow_chk_pe, owned_lite, TString, LPWild),
+    "pir_expr_can_defer_rc_inc must reject LIte with an owned-temp arm",
+  )
+  let oi_out : Array[String] = []
+  assert_true(
+    !borrow_oi_ptr_path(
+      ow_chk_pe, owned_lite, ow_chk_pe.lfn.body.stmts, pos_i, ow_chk_pe.lfn.body.stmts.length(),
+      ow_chk_pe.lfn.body.tail, [], [], oi_out,
+    ),
+    "borrow_oi_ptr_path must reject LIte with an owned-temp arm",
+  )
+  let ow_eph : Array[String] = []
+  let ow_v = borrow_cert_pin_and_verify(
+    ow_chk_pe, ow_chk_pe.lfn.body.stmts, pos_i, -1, ow_chk_pe.lfn.body.tail, pos_tmp, owned_lite, FieldOrLocal, None, [], [], [], ow_eph,
+  )
+  assert_true(
+    ow_v == Reject(MissingRoot),
+    "borrow_cert_pin_and_verify must reject LIte with an owned-temp arm, got " + borrow_cert_test_verdict(ow_v),
+  )
+  assert_true(ow_eph.length() == 0 && !ow_chk_pe.pinned_borrow_anchors.contains("bx"), "rejected owned-temp LIte must roll back pins")
+  let ow_pe0 = borrow_cert_test_pe(cr, "neg_single_arm_owned_temp")
+  let (ow_li, ow_tmp, ow_le) = borrow_cert_test_find_lite_let(ow_pe0.lfn.body.stmts)
+  let ow_ssa = borrow_oi_test_fn_ssa(ssa, "neg_single_arm_owned_temp")
+  let ow_phi = borrow_cert_test_phi_reg(ow_ssa)
+  match ow_le {
+    LIte(_, _, el, _) if !(el is LVar(_, _)) && !(el is LField(_, _, _, _)) && !(el is LConstRef(_, _)) => {
+      let ow_pe = borrow_cert_test_lite_pe(cr, "neg_single_arm_owned_temp", ow_li)
+      let ow_out2 : Array[String] = []
+      assert_true(
+        !borrow_oi_ptr_path(ow_pe, ow_le, ow_pe.lfn.body.stmts, ow_li, ow_pe.lfn.body.stmts.length(), ow_pe.lfn.body.tail, [], [], ow_out2),
+        "lowered single-arm owned-temp LIte must be rejected by borrow_oi_ptr_path",
+      )
+      assert_true(
+        borrow_cert_pin_and_verify(ow_pe, ow_pe.lfn.body.stmts, ow_li, -1, ow_pe.lfn.body.tail, ow_tmp, ow_le, FieldOrLocal, None, [], [], [], []) == Reject(MissingRoot),
+        "lowered single-arm owned-temp LIte must be rejected by borrow_cert_pin_and_verify",
+      )
+      assert_true(
+        ow_ssa.contains("call $pion_rc_inc(") && ow_ssa.contains("call $pion_rc_dec(l " + ow_phi + ")"),
+        "lowered single-arm owned-temp LIte must retain conservative RC inc on the borrowable arm and dec on phi:\n" + ow_ssa,
+      )
+    }
+    _ => assert_true(ow_ssa.length() > 0 && ow_phi.length() > 0, "neg_single_arm_owned_temp emitted valid SSA")
+  }
+
+  // P2: shared watched-ID accumulator 64/65 unique ID overflow boundary (fields and roots).
+  let wf : Array[Int] = []
+  let wf_ovf : Array[Bool] = [false]
+  let mut id = 1
+  while id <= 64 {
+    borrow_cert_push_watched(wf, wf_ovf, id)
+    id = id + 1
+  }
+  borrow_cert_push_watched(wf, wf_ovf, 1)
+  borrow_cert_push_watched(wf, wf_ovf, 32)
+  borrow_cert_push_watched(wf, wf_ovf, 64)
+  assert_true(wf.length() == 64 && !wf_ovf[0], "64 unique watched fields plus duplicates must not overflow")
+  let q_wf_ok = BorrowCertQuery::{
+    stmts_len: 3, has_tail: true, limit_excl: 4, borrow_idx: 0, start_idx: 1, end_excl: 4, actual_last_use: 3,
+    kind: FieldOrLocal, root: OuterOwned(10), watched_fields: wf, watched_fields_overflow: wf_ovf[0],
+    watched_roots: [], watched_roots_overflow: false, max_sub_borrows: 1, max_steps: 256, max_effs_per_step: 64, max_watched: 64,
+    steps: [borrow_cert_test_step(1, [Pure]), borrow_cert_test_step(2, [FieldWrite(99)]), borrow_cert_test_step(3, [Pure])],
+  }
+  assert_true(borrow_cert_check(q_wf_ok) == Approve, "64 unique watched fields must approve")
+  borrow_cert_push_watched(wf, wf_ovf, 65)
+  assert_true(wf.length() == 64 && wf_ovf[0], "65th unique watched field must set wf_ovf")
+  let q_wf_ovf = BorrowCertQuery::{
+    stmts_len: 3, has_tail: true, limit_excl: 4, borrow_idx: 0, start_idx: 1, end_excl: 4, actual_last_use: 3,
+    kind: FieldOrLocal, root: OuterOwned(10), watched_fields: wf, watched_fields_overflow: wf_ovf[0],
+    watched_roots: [], watched_roots_overflow: false, max_sub_borrows: 1, max_steps: 256, max_effs_per_step: 64, max_watched: 64,
+    steps: [borrow_cert_test_step(1, [Pure]), borrow_cert_test_step(2, [Pure]), borrow_cert_test_step(3, [Pure])],
+  }
+  assert_true(borrow_cert_check(q_wf_ovf) == Reject(BudgetExceeded), "watched_fields overflow must reject BudgetExceeded")
+
+  let wr : Array[Int] = []
+  let wr_ovf : Array[Bool] = [false]
+  id = 1
+  while id <= 64 {
+    borrow_cert_push_watched(wr, wr_ovf, id)
+    id = id + 1
+  }
+  borrow_cert_push_watched(wr, wr_ovf, 1)
+  borrow_cert_push_watched(wr, wr_ovf, 32)
+  borrow_cert_push_watched(wr, wr_ovf, 64)
+  assert_true(wr.length() == 64 && !wr_ovf[0], "64 unique watched roots plus duplicates must not overflow")
+  let q_wr_ok = BorrowCertQuery::{
+    stmts_len: 3, has_tail: true, limit_excl: 4, borrow_idx: 0, start_idx: 1, end_excl: 4, actual_last_use: 3,
+    kind: FieldOrLocal, root: OuterOwned(10), watched_fields: [], watched_fields_overflow: false,
+    watched_roots: wr, watched_roots_overflow: wr_ovf[0], max_sub_borrows: 1, max_steps: 256, max_effs_per_step: 64, max_watched: 64,
+    steps: [borrow_cert_test_step(1, [Pure]), borrow_cert_test_step(2, [RootWrite(99)]), borrow_cert_test_step(3, [Pure])],
+  }
+  assert_true(borrow_cert_check(q_wr_ok) == Approve, "64 unique watched roots must approve")
+  borrow_cert_push_watched(wr, wr_ovf, 65)
+  assert_true(wr.length() == 64 && wr_ovf[0], "65th unique watched root must set wr_ovf")
+  let q_wr_ovf = BorrowCertQuery::{
+    stmts_len: 3, has_tail: true, limit_excl: 4, borrow_idx: 0, start_idx: 1, end_excl: 4, actual_last_use: 3,
+    kind: FieldOrLocal, root: OuterOwned(10), watched_fields: [], watched_fields_overflow: false,
+    watched_roots: wr, watched_roots_overflow: wr_ovf[0], max_sub_borrows: 1, max_steps: 256, max_effs_per_step: 64, max_watched: 64,
+    steps: [borrow_cert_test_step(1, [Pure]), borrow_cert_test_step(2, [Pure]), borrow_cert_test_step(3, [Pure])],
+  }
+  assert_true(borrow_cert_check(q_wr_ovf) == Reject(BudgetExceeded), "watched_roots overflow must reject BudgetExceeded")
+}
+
+///|
+test "borrow_cert_root_early_drop_noescape_dual_roots_and_pinned_tail" {
+  let src =
+  #|pub struct NoEscBox {
+  #|  pub f : String
+  #|  pub n : Int
+  #|}
+  #|pub struct EarlyBox {
+  #|  pub mut f : String
+  #|  pub n : Int
+  #|}
+  #|pub struct BytesBox {
+  #|  pub mut f : String
+  #|  pub raw : Bytes
+  #|  pub n : Int
+  #|}
+  #|fn mk_early(n : Int, pfx : String) -> EarlyBox {
+  #|  EarlyBox::{ f: pfx + n.to_string(), n }
+  #|}
+  #|fn use_s(s : String) -> Int {
+  #|  let mut acc = s.length()
+  #|  let mut i = 0
+  #|  while i < 2 {
+  #|    acc = acc + i
+  #|    i = i + 1
+  #|  }
+  #|  acc
+  #|}
+  #|fn use_b(b : Bytes) -> Int {
+  #|  let mut acc = b.length()
+  #|  let mut i = 0
+  #|  while i < 2 {
+  #|    acc = acc + i
+  #|    i = i + 1
+  #|  }
+  #|  acc
+  #|}
+  #|pub fn neg_noescape_agg_early_drop(s0 : String, n : Int, c : Bool) -> Int {
+  #|  let bx = NoEscBox::{ f: s0 + "!", n }
+  #|  let s = if c { bx.f } else { "fallback" }
+  #|  let r = use_s(s)
+  #|  r + 1
+  #|}
+  #|pub fn neg_dual_root_nested_return(n : Int, c : Bool, early : Bool) -> EarlyBox {
+  #|  let a = mk_early(n, "a")
+  #|  let b = mk_early(n, "b")
+  #|  let s = if c { a.f } else { b.f }
+  #|  if early {
+  #|    return a
+  #|  }
+  #|  let r = use_s(s)
+  #|  EarlyBox::{ f: s, n: r + a.n + b.n }
+  #|}
+  #|pub fn neg_dual_root_rebind_base(n : Int, c : Bool) -> Int {
+  #|  let a = mk_early(n, "a")
+  #|  let b = mk_early(n, "b")
+  #|  let s = if c { a.f } else { b.f }
+  #|  let r = use_s(s)
+  #|  r + a.n + b.n
+  #|}
+  #|pub fn neg_dual_root_take_imm(c : Bool) -> Int {
+  #|  let a = Bytes::new(4)
+  #|  let b = Bytes::new(4)
+  #|  let s = if c { a } else { b }
+  #|  let _ = a.take_imm()
+  #|  let r = use_b(s)
+  #|  r + a.length() + b.length()
+  #|}
+  #|pub fn pos_pinned_single_root_to_tail(n : Int) -> Int {
+  #|  let a = mk_early(n, "pinned")
+  #|  let s = a.f
+  #|  let k = n + 1
+  #|  s.length() + k
+  #|}
+  let cr = check_source_files_full("bcert_early_drop", ["p.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "amd64_sysv").ssa
+
+  // (1) noescape_local_aggs root unmentioned after borrow_idx with subsequent call:
+  // steps[0].root_early_drop == true, Reject(RootNotLive), emitted SSA retains call $pion_rc_inc.
+  let ne_pe0 = borrow_cert_test_pe(cr, "neg_noescape_agg_early_drop")
+  let (ne_i, ne_tmp, ne_expr) = borrow_cert_test_find_lite_let(ne_pe0.lfn.body.stmts)
+  let ne_pe = borrow_cert_test_lite_pe(cr, "neg_noescape_agg_early_drop", ne_i)
+  ne_pe.noescape_local_aggs = pir_collect_noescape_local_aggs(ne_pe.g, ne_pe.lg, ne_pe.lfn.body, ne_pe.mut_vars, false)
+  assert_true(ne_pe.noescape_local_aggs.contains("bx"), "bx must be classified in noescape_local_aggs")
+  let ne_q = borrow_cert_build_query(
+    ne_pe, ne_pe.lfn.body.stmts, ne_i, -1, ne_pe.lfn.body.tail, ne_tmp, ne_expr, FieldOrLocal, None, [], [], [],
+  )
+  assert_true(ne_q.steps.length() >= 1 && ne_q.steps[0].root_early_drop, "noescape agg must set steps[0].root_early_drop")
+  let ne_eph : Array[String] = []
+  let ne_v = borrow_cert_pin_and_verify(
+    ne_pe, ne_pe.lfn.body.stmts, ne_i, -1, ne_pe.lfn.body.tail, ne_tmp, ne_expr, FieldOrLocal, None, [], [], [], ne_eph,
+  )
+  assert_true(ne_v == Reject(RootNotLive), "noescape agg early drop must reject RootNotLive, got " + borrow_cert_test_verdict(ne_v))
+  assert_true(ne_eph.length() == 0 && !ne_pe.pinned_borrow_anchors.contains("bx"), "rejected noescape agg must roll back pin")
+  let ne_ssa = borrow_oi_test_fn_ssa(ssa, "neg_noescape_agg_early_drop")
+  assert_true(ne_ssa.contains("call $pion_rc_inc("), "neg_noescape_agg_early_drop must retain call $pion_rc_inc:\n" + ne_ssa)
+
+  // (2a) Dual local roots `if c { a.f } else { b.f }`: embedded `return a` moves one arm's root.
+  let ret_pe0 = borrow_cert_test_pe(cr, "neg_dual_root_nested_return")
+  let (ret_i, ret_tmp, ret_e) = borrow_cert_test_find_lite_let(ret_pe0.lfn.body.stmts)
+  let ret_pe = borrow_cert_test_lite_pe(cr, "neg_dual_root_nested_return", ret_i)
+  let ret_q = borrow_cert_build_query(
+    ret_pe, ret_pe.lfn.body.stmts, ret_i, -1, ret_pe.lfn.body.tail, ret_tmp, ret_e, FieldOrLocal, None, [], [], [],
+  )
+  assert_true(ret_q.steps.length() >= 1 && ret_q.steps[0].root_early_drop, "embedded return of arm root must set root_early_drop")
+  let ret_v = borrow_cert_pin_and_verify(
+    ret_pe, ret_pe.lfn.body.stmts, ret_i, -1, ret_pe.lfn.body.tail, ret_tmp, ret_e, FieldOrLocal, None, [], [], [], [],
+  )
+  assert_true(ret_v == Reject(RootNotLive), "embedded return of arm root must reject RootNotLive, got " + borrow_cert_test_verdict(ret_v))
+
+  // (2b) Dual local roots: lexical `LSLet` rebinding of arm root `a` before `use_s(s)`.
+  let rb_pe0 = borrow_cert_test_pe(cr, "neg_dual_root_rebind_base")
+  let (rb_i, rb_tmp, rb_e) = borrow_cert_test_find_lite_let(rb_pe0.lfn.body.stmts)
+  let rb_pe = borrow_cert_test_lite_pe(cr, "neg_dual_root_rebind_base", rb_i)
+  let rb_stmts : Array[LStmt] = []
+  let mut si = 0
+  while si < rb_pe.lfn.body.stmts.length() {
+    rb_stmts.push(rb_pe.lfn.body.stmts[si])
+    if si == rb_i {
+      rb_stmts.push(LSLet("a", TInt, LLit("int", "0", TInt)))
+    }
+    si = si + 1
+  }
+  let rb_q = borrow_cert_build_query(
+    rb_pe, rb_stmts, rb_i, -1, rb_pe.lfn.body.tail, rb_tmp, rb_e, FieldOrLocal, None, [], [], [],
+  )
+  assert_true(rb_q.steps.length() >= 1 && rb_q.steps[0].root_early_drop, "LSLet rebind of arm root must set root_early_drop")
+  let rb_v = borrow_cert_pin_and_verify(
+    rb_pe, rb_stmts, rb_i, -1, rb_pe.lfn.body.tail, rb_tmp, rb_e, FieldOrLocal, None, [], [], [], [],
+  )
+  assert_true(rb_v == Reject(RootNotLive), "LSLet rebind of arm root must reject RootNotLive, got " + borrow_cert_test_verdict(rb_v))
+
+  // (2c) Dual local roots: destructive `Bytes::take_imm` consumption of arm root `a`.
+  let tk_pe0 = borrow_cert_test_pe(cr, "neg_dual_root_take_imm")
+  let (tk_i, tk_tmp, tk_e) = borrow_cert_test_find_lite_let(tk_pe0.lfn.body.stmts)
+  let tk_pe = borrow_cert_test_lite_pe(cr, "neg_dual_root_take_imm", tk_i)
+  let tk_q = borrow_cert_build_query(
+    tk_pe, tk_pe.lfn.body.stmts, tk_i, -1, tk_pe.lfn.body.tail, tk_tmp, tk_e, FieldOrLocal, None, [], [], [],
+  )
+  assert_true(tk_q.steps.length() >= 1 && tk_q.steps[0].root_early_drop, "Bytes::take_imm on arm root must set root_early_drop")
+  let tk_v = borrow_cert_pin_and_verify(
+    tk_pe, tk_pe.lfn.body.stmts, tk_i, -1, tk_pe.lfn.body.tail, tk_tmp, tk_e, FieldOrLocal, None, [], [], [], [],
+  )
+  assert_true(tk_v == Reject(RootNotLive), "Bytes::take_imm on arm root must reject RootNotLive, got " + borrow_cert_test_verdict(tk_v))
+
+  // (3) Pinned single root crossing ordinary statement to `tail`:
+  // every step has root_early_drop == false and borrow_cert_pin_and_verify approves.
+  let pin_pe = borrow_cert_test_pe(cr, "pos_pinned_single_root_to_tail")
+  pin_pe.noescape_local_aggs = pir_collect_noescape_local_aggs(pin_pe.g, pin_pe.lg, pin_pe.lfn.body, pin_pe.mut_vars, false)
+  assert_true(!pin_pe.noescape_local_aggs.contains("a"), "a returned from mk_early must not be in noescape_local_aggs")
+  let mut pin_i = -1
+  let mut pin_tmp = ""
+  let mut pin_expr = LLit("unit", "", TUnit)
+  let mut idx = 0
+  while idx < pin_pe.lfn.body.stmts.length() {
+    match pin_pe.lfn.body.stmts[idx] {
+      LSLet(n, _, e) if e is LField(_, _, _, _) => {
+        pin_i = idx
+        pin_tmp = n
+        pin_expr = e
+        break
+      }
+      _ => ()
+    }
+    idx = idx + 1
+  }
+  assert_true(pin_i >= 0, "pos_pinned_single_root_to_tail must have field borrow LSLet")
+  let pin_eph : Array[String] = []
+  let pin_v = borrow_cert_pin_and_verify(
+    pin_pe, pin_pe.lfn.body.stmts, pin_i, -1, pin_pe.lfn.body.tail, pin_tmp, pin_expr, FieldOrLocal, None, [], [], [], pin_eph,
+  )
+  assert_true(pin_v == Approve, "pinned single root to tail must approve, got " + borrow_cert_test_verdict(pin_v))
+  assert_true(pin_eph.length() == 1 && pin_eph[0] == "__pin:a", "pinned single root must record __pin:a")
+  let pin_q = borrow_cert_build_query(
+    pin_pe, pin_pe.lfn.body.stmts, pin_i, -1, pin_pe.lfn.body.tail, pin_tmp, pin_expr, FieldOrLocal, None, [], [], [],
+  )
+  assert_true(pin_q.steps.length() >= 2, "pinned single root query must cover stmt and tail")
+  let mut st_i = 0
+  while st_i < pin_q.steps.length() {
+    assert_true(!pin_q.steps[st_i].root_early_drop, "pinned single root must keep root_early_drop == false across all steps")
+    st_i = st_i + 1
+  }
+  pir_clear_ephemeral_borrows(pin_pe, pin_eph)
+}

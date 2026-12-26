@@ -1,0 +1,79 @@
+// A boxed `Err` / `None` copied into a wide `%__sret` buffer reads no word past its own
+// variant: the `Err` below sits at the end of a page followed by a `PROT_NONE` page.
+extern "C" fn wide_install_guarded_err(arr_data : Ptr) -> Unit
+extern "C" fn wide_free_guarded_err(arr_data : Ptr) -> Unit
+extern "C" fn wide_install_guarded_none(arr_data : Ptr) -> Unit
+extern "C" fn wide_free_guarded_none(arr_data : Ptr) -> Unit
+
+fn wrap(arr : Array[Option[UInt64]], i : Int) -> Result[Option[UInt64], Int64] {
+  Ok(arr[i])
+}
+fn wrap_if(arr : Array[Option[UInt64]], i : Int) -> Result[Option[UInt64], Int64] {
+  if i >= 0 { Ok(arr[i]) } else { Err(-1L) }
+}
+fn wrap_match(arr : Array[Option[UInt64]], i : Int) -> Result[Option[UInt64], Int64] {
+  match arr[i] {
+    Some(v) => Ok(Some(v))
+    None => Ok(None)
+  }
+}
+fn boxed(arr : Array[Option[UInt64]], i : Int) -> Result[Option[UInt64], Int64] {
+  let r : Result[Option[UInt64], Int64] = Ok(arr[i])
+  r
+}
+fn hold(arr : Array[Option[UInt64]], i : Int) -> Result[Option[UInt64], Int64] {
+  let o = arr[i]
+  Ok(o)
+}
+fn tup(arr : Array[Option[UInt64]], i : Int) -> Result[Option[UInt64], Int64] {
+  let t = (arr[i], i)
+  Ok(t.0)
+}
+
+fn pass(arr : Array[Result[(Int64, Int64), Int64]], i : Int) -> Result[(Int64, Int64), Int64] {
+  arr[i]
+}
+
+fn pass_match(arr : Array[Result[(Int64, Int64), Int64]], i : Int) -> Result[(Int64, Int64), Int64] {
+  match arr[i] {
+    Ok(t) => Ok(t)
+    e => e
+  }
+}
+
+fn total(r : Result[(Int64, Int64), Int64]) -> Int64 {
+  match r { Ok((a, b)) => a + b; Err(e) => e }
+}
+
+pub fn main(world : World) -> Int {
+  let arr : Array[Result[(Int64, Int64), Int64]] = [Ok((1L, 2L)), Ok((30L, 40L))]
+  unsafe { wide_install_guarded_err(array_data_ptr(arr)) }
+  let a = total(pass(arr, 0)) + total(pass_match(arr, 0)) * 10L
+  let b = match pass(arr, 1) { Ok((x, y)) => x * y; Err(_) => -1L }
+  unsafe { wide_free_guarded_err(array_data_ptr(arr)) }
+  let oarr : Array[Option[UInt64]] = [Some(5UL)]
+  unsafe { wide_install_guarded_none(array_data_ptr(oarr)) }
+  let fs : Array[(Array[Option[UInt64]], Int) -> Result[Option[UInt64], Int64]] = [
+    wrap, wrap_if, wrap_match, boxed, hold, tup,
+  ]
+  let mut none_ok = 0
+  for f in fs {
+    if (match f(oarr, 0) { Ok(None) => 1; _ => 0 }) == 1 {
+      none_ok = none_ok + 1
+    }
+    let kept = f(oarr, 0)
+    let again = [kept, f(oarr, 0)]
+    if again.length() == 2 &&
+      (match again[0] { Ok(None) => true; _ => false }) &&
+      (match again[1] { Ok(None) => true; _ => false }) {
+      none_ok = none_ok + 1
+    }
+  }
+  unsafe { wide_free_guarded_none(array_data_ptr(oarr)) }
+  if a != 77L || b != 1200L || none_ok != 12 {
+    io_println(world, "FAIL guard a=" + a.to_string() + " b=" + b.to_string() + " none_ok=" + none_ok.to_string())
+    return 1
+  }
+  io_println(world, "wide guard ok a=77 b=1200")
+  0
+}

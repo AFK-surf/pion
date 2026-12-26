@@ -1,0 +1,220 @@
+///| Declaration / file attributes fail closed (SPEC.md §3.2): an attribute the
+///| compiler would not apply is an error, never silently ignored.
+
+///|
+fn attr_diags(src : String) -> Array[Diagnostic] {
+  check_source_files("attr", ["attr.pion"], [src]).diagnostics
+}
+
+///|
+fn attr_expect(label : String, src : String, code : String, needle : String) -> Unit {
+  let ds = attr_diags(src)
+  let js = check_result_to_json(ds)
+  assert_true(ds.length() == 1 && ds[0].code == code, label + ": " + js)
+  assert_true(str_contains(js, needle), label + " lacks `" + needle + "`: " + js)
+}
+
+///|
+fn attr_ok(label : String, src : String) -> Unit {
+  let ds = attr_diags(src)
+  assert_true(ds.length() == 0, label + ": " + check_result_to_json(ds))
+}
+
+///|
+test "attrs: unknown, empty and argument-bearing attributes are E_PARSE" {
+  let f = "pub fn f() -> Int { 1 }\n"
+  attr_expect("unknown", "#foo\n" + f, "E_PARSE", "unknown attribute `#foo`")
+  attr_expect("unknown lists", "#foo\n" + f, "E_PARSE", "`#thread_local`, and the file-level `#![no_io]`")
+  attr_expect(
+    "misspelt",
+    "#thread_locl\nlet A : Int = 1\n" + f,
+    "E_PARSE",
+    "did you mean `#thread_local`?",
+  )
+  attr_expect("unknown args", "#foo(1, (2), \"x\")\n" + f, "E_PARSE", "unknown attribute `#foo`")
+  attr_expect("unknown inner", "\n#!foo\n" + f, "E_PARSE", "unknown attribute `#!foo`")
+  attr_expect("unknown inner args", "\n#!foo(a, b)\n" + f, "E_PARSE", "unknown attribute `#!foo`")
+  attr_expect("empty", "#\n" + f, "E_PARSE", "expected an attribute name after `#`")
+  attr_expect("empty inner", "\n#!\n" + f, "E_PARSE", "expected an attribute name after `#!`")
+  attr_expect("empty parens", "#(x)\n" + f, "E_PARSE", "expected an attribute name after `#`")
+  attr_expect("eof", f + "#foo\n", "E_PARSE", "unknown attribute `#foo`")
+  attr_expect("verify args", "#verify(x)\n" + f, "E_PARSE", "`#verify` does not take arguments")
+  attr_expect("no_io args", "#no_io()\n" + f, "E_PARSE", "`#no_io` does not take arguments")
+  attr_expect("bracket args", "#[verify_opaque(1)]\n" + f, "E_PARSE", "`#verify_opaque` does not take arguments")
+  attr_expect("inner verify args", "\n#!verify(1)\n" + f, "E_PARSE", "`#!verify` does not take arguments")
+  attr_expect("bare derive", "#derive\nstruct S { x : Int }\n", "E_PARSE", "`#derive` requires a parenthesized trait list")
+  // Methods of an `impl` block and attributes in front of `impl` go through the same path.
+  let tr = "struct S { x : Int }\ntrait T {\n  f(self : Self) -> Int\n}\n"
+  attr_expect(
+    "impl method",
+    tr + "impl T for S {\n  #inlin\n  fn f(self : S) -> Int { self.x }\n}\n",
+    "E_PARSE",
+    "unknown attribute `#inlin`",
+  )
+  attr_expect(
+    "impl",
+    tr + "#verif\nimpl T for S {\n  fn f(self : S) -> Int { self.x }\n}\n",
+    "E_PARSE",
+    "did you mean `#verify`?",
+  )
+}
+
+///|
+test "attrs: declaration-only attributes reject the inner form" {
+  let f = "pub fn f() -> Int { 1 }\n"
+  attr_expect("into", "\n#!into\n" + f, "E_PARSE", "inner attribute `#!into` is not supported")
+  attr_expect("derive", "\n#!derive(Eq)\nstruct S { x : Int }\n", "E_PARSE", "inner attribute `#!derive` is not supported")
+  attr_expect("verify_opaque", "\n#!verify_opaque\n" + f, "E_PARSE", "inner attribute `#!verify_opaque` is not supported")
+  attr_expect("bracket into", "#![into]\n" + f, "E_PARSE", "inner attribute `#!into` is not supported")
+  attr_expect("bracket derive", "#![derive(Eq)]\nstruct S { x : Int }\n", "E_PARSE", "inner attribute `#!derive` is not supported")
+}
+
+///|
+test "attrs: Rust-style #[unknown] keeps E_HABIT_RUST_ATTR; supported forms stay clean" {
+  let f = "pub fn f() -> Int { 1 }\n"
+  attr_expect("rust", "#[foo]\n" + f, "E_HABIT_RUST_ATTR", "unsupported Rust-style attribute `#[foo]`")
+  attr_expect("rust args", "#[inline(always)]\n" + f, "E_HABIT_RUST_ATTR", "`#[inline]`")
+  attr_expect("rust inner", "#![foo]\n" + f, "E_HABIT_RUST_ATTR", "`#[foo]`")
+  attr_expect("rust test", "#[test]\n" + f, "E_HABIT_RUST_ATTR", "use `test \\\"name\\\" { ... }`")
+  attr_ok(
+    "supported",
+    "#derive(Eq)\nstruct S { x : Int }\n" +
+    "#[derive(Eq)]\nstruct T { x : Int }\n" +
+    "#derive(Eq)\nstruct U { x : Int }\n" +
+    "#verify\npub fn a() -> Int { 1 }\n" +
+    "#[verify]\npub fn b() -> Int { 1 }\n" +
+    "#verify_opaque\npub fn c() -> Int { 1 }\n" +
+    "#no_io\npub fn d() -> Int { 1 }\n" +
+    "#[render_thread]\npub fn e() -> Int { 1 }\n" +
+    "#thread_local\nlet A : Int = 1\n" +
+    "#![verify]\n#![no_io]\n#!render_thread\n#!verify\n",
+  )
+  attr_ok("shebang", "#!/usr/bin/env pionc run\n" + f)
+}
+
+///|
+test "attrs: unknown derive names fail closed with E_DERIVE_UNKNOWN" {
+  attr_expect("unknown derive", "#derive(Eq, Hash)\nstruct S { x : Int }\n", "E_DERIVE_UNKNOWN", "unknown derive `Hash`")
+  attr_expect("did you mean", "#derive(Jsn)\nstruct S { x : Int }\n", "E_DERIVE_UNKNOWN", "did you mean `Json`?")
+  attr_expect("rust form", "#[derive(Debug)]\nstruct S { x : Int }\n", "E_DERIVE_UNKNOWN", "unknown derive `Debug`")
+  attr_expect("on fn", "#derive(Json)\npub fn f() -> Int { 1 }\n", "E_DERIVE_UNKNOWN", "only applies to a `struct` or `enum`")
+  attr_expect("Eq on fn", "#derive(Eq)\npub fn f() -> Int { 1 }\n", "E_DERIVE_UNKNOWN", "only applies to a `struct` or `enum`")
+  attr_expect("Eq on let", "#derive(Eq)\nlet A : Int = 1\n", "E_DERIVE_UNKNOWN", "only applies to a `struct` or `enum`")
+  attr_expect("no provider", "#derive(Show)\nstruct S { x : Int }\n", "E_DERIVE_NO_PROVIDER", "`import \\\"fmt\\\"`")
+}
+
+///|
+/// The source `src` after applying every edit of its diagnostics, and a
+/// `name:applicability` list of the edited diagnostics (`-` for none).
+fn attr_fixed(src : String) -> (String, String) {
+  let ds = attr_diags(src)
+  let marks : Array[String] = []
+  for d in ds {
+    if d.code == "E_DERIVE_UNKNOWN" {
+      marks.push(if d.edits.length() > 0 { d.edits[0].applicability } else { "-" })
+    }
+  }
+  (apply_edits(src, "attr.pion", all_edits(ds)), marks.join(","))
+}
+
+///|
+test "attrs: an unknown derive name with one certain meaning carries its edit" {
+  let st = "struct S { x : Int }\n"
+  // A near miss of one derive name, or a habit name with one Pion meaning:
+  // `"maybe"`, a guess (and `Json` / `Show` may still need their provider).
+  assert_eq(attr_fixed("#derive(Eqq)\n" + st), ("#derive(Eq)\n" + st, "maybe"))
+  assert_eq(attr_fixed("#derive(PartialEq)\n" + st), ("#derive(Eq)\n" + st, "maybe"))
+  assert_eq(attr_fixed("#derive(Jsn)\n" + st), ("#derive(Json)\n" + st, "maybe"))
+  assert_eq(attr_fixed("#[derive(Display)]\n" + st), ("#[derive(Show)]\n" + st, "maybe"))
+  assert_eq(attr_fixed("#derive(Serialize)\n" + st), ("#derive(Json)\n" + st, "maybe"))
+  // Within edit distance 2 of `Eq` but meaning something else: never
+  // `"machine"`.
+  assert_eq(attr_fixed("#derive(Neq)\n" + st), ("#derive(Eq)\n" + st, "maybe"))
+  assert_eq(attr_fixed("#derive(Lt)\n" + st), ("#derive(Eq)\n" + st, "maybe"))
+  attr_expect("near miss", "#derive(Neq)\n" + st, "E_DERIVE_UNKNOWN", "did you mean `Eq`? otherwise remove `Neq`")
+  // `PartialEq` -> `Eq` is not certain to compile where the old compiler
+  // ignored `PartialEq`: a field type without `Eq`, a hand-written `impl Eq`.
+  let no_eq = "struct T { x : Int }\n\n#derive(PartialEq)\nstruct S { t : T }\n"
+  let (no_eq_fixed, _) = attr_fixed(no_eq)
+  assert_true(str_contains(check_result_to_json(attr_diags(no_eq_fixed)), "non-Eq type `T`"), no_eq_fixed)
+  let by_hand = "#derive(PartialEq)\n" + st + "\nimpl Eq for S {\n  fn equal(self : S, o : S) -> Bool {\n    self.x == o.x\n  }\n}\n"
+  let (by_hand_fixed, _) = attr_fixed(by_hand)
+  assert_true(str_contains(check_result_to_json(attr_diags(by_hand_fixed)), "E_DUP_DEF"), by_hand_fixed)
+  // No likely meaning: no edit, the fix-it names the derives there are.
+  assert_eq(attr_fixed("#derive(Eq, Hash)\n" + st), ("#derive(Eq, Hash)\n" + st, "-"))
+  attr_expect("no meaning", "#derive(Ord)\n" + st, "E_DERIVE_UNKNOWN", "Pion derives only `Eq`, `Json`, `Show` and `FromTree`")
+  // The fixed sources check clean.
+  for src in ["#derive(Eqq)\n", "#derive(PartialEq)\n", "#[derive(Eqq)]\n"] {
+    let (fixed, _) = attr_fixed(src + st)
+    attr_ok("fixed " + src, fixed)
+  }
+}
+
+///|
+/// A name that adds nothing (`Clone` / `Copy` / `Debug`), or one meaning a
+/// derive the list already has, is reported with a fix-it saying to remove
+/// it and no edit: a removal glues the tokens around it in some layouts
+/// (`true#derive(Clone)pub struct` -> `truepub struct`).
+test "attrs: a derive name to remove carries a fix-it and no edit" {
+  let st = "struct S { x : Int }\n"
+  for c in [
+    ("#derive(Clone)\n" + st, "remove `Clone`: Pion copies and shares values itself"),
+    ("#[derive(Copy)]\n" + st, "remove `Copy`: Pion copies and shares values itself"),
+    ("#derive(Clone, Copy)\n" + st, "remove `Copy`"),
+    ("#derive(Eq, Clone)\n" + st, "remove `Clone`"),
+    ("#derive(Hash, Clone)\n" + st, "remove `Clone`"),
+    ("#[derive(Debug)]\n" + st, "nothing reads it unless you format this type; to format it, write `Show`"),
+    ("#derive(Eq, Debug)\n" + st, "remove `Debug`"),
+    ("#derive(Eq, PartialEq)\n" + st, "remove `PartialEq`: it means `Eq`, which this `#derive(...)` already has"),
+    ("#derive(Copy) " + st, "remove `Copy`"),
+    ("let a : Bool = true#derive(Clone)pub struct S { x : Int }\n", "remove `Clone`"),
+  ] {
+    let (src, hint) = c
+    let js = check_result_to_json(attr_diags(src))
+    assert_true(str_contains(js, "E_DERIVE_UNKNOWN") && str_contains(js, hint), src + ": " + js)
+    assert_true(!str_contains(js, "\"edits\""), src + " has an edit: " + js)
+  }
+  // Beside a name with a likely meaning, only that name's `"maybe"` rename.
+  assert_eq(attr_fixed("#derive(PartialEq, Eqq)\n" + st), ("#derive(Eq, Eqq)\n" + st, "maybe,-"))
+  // (`Show` with no provider here: that diagnostic's edit imports `fmt`.)
+  assert_eq(attr_fixed("#derive(Eq, Clone, Show)\n" + st), ("import \"fmt\"\n\n#derive(Eq, Clone, Show)\n" + st, "-"))
+}
+
+///|
+/// A rename edit of an unknown derive name is given only for the canonical
+/// one-line form of the attribute; any other layout (across lines, with a
+/// comment, unclosed, recovered from) keeps the diagnostic with no edit.
+/// Applied, a source is unchanged or checks clean, never broken.
+test "attrs: a derive edit is exact or absent, whatever the layout" {
+  let st = "struct S { x : Int }\n"
+  let fn_answer = "pub fn answer() -> Int { 42 }\n"
+  for c in [
+    // The canonical form: the name, in place.
+    ("#[derive(Eqq)  ]\n" + st, "#[derive(Eq)  ]\n" + st),
+    ("#[derive(Eqq)] " + st, "#[derive(Eq)] " + st),
+    ("#derive(Eqq) // keep\n" + st, "#derive(Eq) // keep\n" + st),
+    ("  #derive(Eqq,)\n" + st, "  #derive(Eq,)\n" + st),
+    ("#derive(Eqq)\r\nstruct S { x : Int }\r\n", "#derive(Eq)\r\nstruct S { x : Int }\r\n"),
+    // Not canonical: no edit, the source stays.
+    ("#[derive(Eqq)\n]\n" + st, "#[derive(Eqq)\n]\n" + st),
+    ("#derive(Hash,\n  Eqq)\n" + st, "#derive(Hash,\n  Eqq)\n" + st),
+    ("#derive(Eqq, // why\n Hash)\n" + st, "#derive(Eqq, // why\n Hash)\n" + st),
+    // A missing `]`: recovery reads up to the next `]`, lines below.
+    ("#[derive(Eqq)\n" + fn_answer + "#[derive(Eq)]\npub " + st, "#[derive(Eqq)\n" + fn_answer + "#[derive(Eq)]\npub " + st),
+    ("#[derive(Clone)\n" + fn_answer + "#[derive(Eq)]\npub " + st, "#[derive(Clone)\n" + fn_answer + "#[derive(Eq)]\npub " + st),
+    ("#[derive(Clone)\n" + fn_answer + "\n" + "pub fn other() -> Int { 7 }\n" + "]\n" + st, "#[derive(Clone)\n" + fn_answer + "\n" + "pub fn other() -> Int { 7 }\n" + "]\n" + st),
+    // A missing `)` (the next line's names are read as derive names: `S`
+    // would be "renamed" to `Eq`), and stray closers after the attribute.
+    ("#derive(Clone\n" + st, "#derive(Clone\n" + st),
+    ("#derive(Eqq\n" + st, "#derive(Eqq\n" + st),
+    ("#[derive(Eqq)] ]\n" + st, "#[derive(Eqq)] ]\n" + st),
+    ("#derive(Eqq))\n" + st, "#derive(Eqq))\n" + st),
+  ] {
+    let (src, want) = c
+    let (fixed, _) = attr_fixed(src)
+    assert_eq(fixed, want)
+    if fixed != src {
+      attr_ok("fixed " + src, fixed)
+    }
+  }
+}

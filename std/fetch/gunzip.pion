@@ -1,0 +1,606 @@
+///| std/fetch's gzip (RFC 1952) / DEFLATE (RFC 1951) decoder, used only by
+///| `accept_gzip`: nothing else refers to it, so a program that never calls
+///| `accept_gzip` links none of it. Not a public API (`flate` in the registry
+///| is the general one); written for size, not speed (one decoding path in the
+///| manner of zlib's `puff.c`: canonical Huffman codes decoded a bit at a time
+///| from `count` / `symbol` tables, the fixed codes built by the same code as
+///| the dynamic ones, no tables at top level).
+///|
+///| Push form: input is fed in pieces of any size and output comes out in
+///| pieces of at most `GZ_PIECE` bytes; memory is the 32 KiB window, the
+///| pending output and the input of the step not finished yet. The decoder
+///| moves one step at a time (a fixed part of the member header, a byte of
+///| its optional fields, a block header, a literal or length-distance pair, a
+///| run of a stored block, the trailer). A step that runs out of input is
+///| undone and redone when more arrives; a step writes output only after it
+///| has read all its input, so undoing one never takes output back. The only
+///| step that can need many bytes is a dynamic block header (at most about
+///| 400), so input arriving a byte at a time costs a bounded factor, not
+///| O(N^2).
+
+/// Largest piece of output handed on at once.
+let GZ_PIECE : Int = 65536
+
+/// The decoder's state. Phases: 0 the 10 fixed bytes of a member header,
+/// 1 FEXTRA's length, 2 FEXTRA's data (`left` bytes), 3 FNAME, 4 FCOMMENT
+/// (each up to its zero byte), 5 FHCRC, 6 a block header, 7 a stored block
+/// (`left` bytes), 8 coded data, 9 the member trailer.
+struct Gz {
+  mut inp : Bytes
+  mut pos : Int
+  mut bitbuf : Int
+  mut bitcnt : Int
+  /// The last 32 KiB of output, written at `wpos & 32767`. `wpos` counts
+  /// the member's bytes up to 65,535, then stays within 32,768..65,535 (see
+  /// `gz_put`); `size` is the member's length.
+  win : Bytes
+  mut wpos : Int
+  /// Bytes of output so far, of all members, against `max`.
+  mut all : Int64
+  max : Int64
+  /// CRC-32 and length (mod 2^32) of the member's output.
+  mut crc : UInt
+  mut size : UInt
+  mut phase : Int
+  mut flags : Int
+  mut last : Int
+  mut left : Int
+  /// True once a member has ended (its trailer checked).
+  mut ended : Bool
+  /// True once any input arrived.
+  mut fed : Bool
+  /// Set when a read found no more input: the step is then undone.
+  mut short : Bool
+  lc : Huff
+  dc : Huff
+  mut pend : Bytes
+  mut plen : Int
+}
+
+struct Huff {
+  count : FixedArray[Int]
+  symbol : FixedArray[Int]
+}
+
+fn gz_huff(n : Int) -> Huff {
+  Huff::{ count: FixedArray::make(16, 0), symbol: FixedArray::make(n, 0) }
+}
+
+/// A decoder whose output (of all members together) may not grow past `max`
+/// bytes.
+fn gz_new(max : Int64) -> Gz {
+  Gz::{
+    inp: Bytes::new(0),
+    pos: 0,
+    bitbuf: 0,
+    bitcnt: 0,
+    win: Bytes::new(32768),
+    wpos: 0,
+    all: 0L,
+    max: max,
+    crc: 0U,
+    size: 0U,
+    phase: 0,
+    flags: 0,
+    last: 0,
+    left: 0,
+    ended: false,
+    fed: false,
+    short: false,
+    lc: gz_huff(288),
+    dc: gz_huff(30),
+    pend: Bytes::new(0),
+    plen: 0,
+  }
+}
+
+/// The error of a step that ran out of input (it is undone and redone with
+/// more); the other errors are the codes of `gz_err`.
+let GZ_MORE : Int = 0
+
+/// `need` bits (0..16), least significant first. Out of input it sets
+/// `short` and returns 0: the step goes on with zeros, writes nothing (see
+/// `gz_put`) and is undone, so the reads need no error path of their own.
+fn gz_bits(z : Gz, need : Int) -> Int {
+  while z.bitcnt < need {
+    if z.pos >= z.inp.length() {
+      z.short = true
+      return 0
+    }
+    z.bitbuf = z.bitbuf | (z.inp[z.pos].to_int() << z.bitcnt)
+    z.pos = z.pos + 1
+    z.bitcnt = z.bitcnt + 8
+  }
+  let v = z.bitbuf & ((1 << need) - 1)
+  z.bitbuf = z.bitbuf >> need
+  z.bitcnt = z.bitcnt - need
+  v
+}
+
+/// The next byte (0 and `short` without input).
+fn gz_byte(z : Gz) -> Int {
+  if z.pos >= z.inp.length() {
+    z.short = true
+    return 0
+  }
+  z.pos = z.pos + 1
+  z.inp[z.pos - 1].to_int()
+}
+
+/// One byte of output; refused in a step that ran out of input.
+fn gz_put(z : Gz, b : Int) -> Result[Unit, Int] {
+  if z.short {
+    return Err(GZ_MORE)
+  }
+  if z.all >= z.max {
+    return Err(1)
+  }
+  z.win[z.wpos & 32767] = b.to_byte()
+  // (kept within [32768, 65536) once past it, so it never overflows and a
+  // distance up to 32768 stays checkable against it)
+  z.wpos = if z.wpos >= 65535 { z.wpos - 32767 } else { z.wpos + 1 }
+  z.all = z.all + 1L
+  z.size = z.size + 1U
+  z.crc = gz_crc(z.crc, b)
+  if z.plen >= z.pend.length() {
+    let n = Bytes::new(if z.pend.length() < 1024 { 1024 } else { z.pend.length() * 2 })
+    z.pend.blit_to(n, 0, 0, z.plen)
+    z.pend = n
+  }
+  z.pend[z.plen] = b.to_byte()
+  z.plen = z.plen + 1
+  Ok(())
+}
+
+/// CRC-32 (IEEE) `c` (not yet inverted) continued with the byte `b`, a bit
+/// at a time.
+fn gz_crc(c0 : UInt, b : Int) -> UInt {
+  let mut c = c0 ^ b.to_uint()
+  let mut k = 0
+  while k < 8 {
+    c = if (c & 1U) != 0U { (c >> 1) ^ 0xEDB88320U } else { c >> 1 }
+    k = k + 1
+  }
+  c
+}
+
+/// The header bytes `inp[from..pos)` added to the header's CRC (`crc`, for
+/// FHCRC).
+fn gz_hdr(z : Gz, from : Int) -> Unit {
+  let mut i = from
+  while i < z.pos {
+    z.crc = gz_crc(z.crc, z.inp[i].to_int())
+    i = i + 1
+  }
+}
+
+/// Builds `h` from the code lengths `lens[at..at+n)`. `Err` when they
+/// over-subscribe the code space. As in zlib, leaving part of the code space
+/// unused is also an `Err` for the code length code (`check` 1) whatever
+/// its lengths, and for a dynamic block's literal / length and distance
+/// codes (`check` 2) unless every code used is 1 bit long (so one distance
+/// code, or none, is a legal tree). The fixed codes (`check` 0) are not
+/// checked: their distance code is incomplete by definition.
+fn gz_construct(h : Huff, lens : FixedArray[Int], at : Int, n : Int, check : Int) -> Result[Unit, Int] {
+  let mut i = 0
+  while i < 16 {
+    h.count[i] = 0
+    i = i + 1
+  }
+  i = 0
+  while i < n {
+    h.count[lens[at + i]] = h.count[lens[at + i]] + 1
+    i = i + 1
+  }
+  let mut left = 1
+  let mut len = 1
+  while len < 16 {
+    left = (left << 1) - h.count[len]
+    if left < 0 {
+      return Err(2)
+    }
+    len = len + 1
+  }
+  if left > 0 && check > 0 && (check == 1 || n - h.count[0] != h.count[1]) {
+    return Err(2)
+  }
+  let offs : FixedArray[Int] = FixedArray::make(16, 0)
+  len = 1
+  while len < 15 {
+    offs[len + 1] = offs[len] + h.count[len]
+    len = len + 1
+  }
+  i = 0
+  while i < n {
+    let l = lens[at + i]
+    if l != 0 {
+      h.symbol[offs[l]] = i
+      offs[l] = offs[l] + 1
+    }
+    i = i + 1
+  }
+  Ok(())
+}
+
+fn gz_decode(z : Gz, h : Huff) -> Result[Int, Int] {
+  let mut code = 0
+  let mut first = 0
+  let mut index = 0
+  let mut len = 1
+  while len < 16 {
+    code = code | gz_bits(z, 1)
+    let count = h.count[len]
+    if code - count < first {
+      return Ok(h.symbol[index + (code - first)])
+    }
+    index = index + count
+    first = (first + count) << 1
+    code = code << 1
+    len = len + 1
+  }
+  Err(2)
+}
+
+/// Extra bits and base of length symbol `sym` (0..28) and of distance symbol
+/// `sym` (0..29): computed, not looked up.
+fn gz_len_extra(sym : Int) -> Int {
+  if sym < 8 || sym == 28 { 0 } else { (sym - 4) >> 2 }
+}
+
+fn gz_len_base(sym : Int) -> Int {
+  if sym < 8 { sym + 3 } else if sym == 28 { 258 } else { ((4 + (sym & 3)) << gz_len_extra(sym)) + 3 }
+}
+
+fn gz_dist_extra(sym : Int) -> Int {
+  if sym < 4 { 0 } else { (sym - 2) >> 1 }
+}
+
+fn gz_dist_base(sym : Int) -> Int {
+  if sym < 4 { sym + 1 } else { ((2 + (sym & 1)) << gz_dist_extra(sym)) + 1 }
+}
+
+/// A block header; for a dynamic block its code tables too.
+fn gz_block_header(z : Gz) -> Result[Unit, Int] {
+  let last = gz_bits(z, 1)
+  let typ = gz_bits(z, 2)
+  if typ == 0 {
+    z.bitbuf = 0
+    z.bitcnt = 0
+    let len = gz_byte(z) | (gz_byte(z) << 8)
+    let nlen = gz_byte(z) | (gz_byte(z) << 8)
+    if z.short {
+      return Ok(())
+    }
+    if len != (nlen ^ 65535) {
+      return Err(3)
+    }
+    z.last = last
+    z.left = len
+    z.phase = 7
+    return Ok(())
+  }
+  let lens : FixedArray[Int] = FixedArray::make(320, 0)
+  let mut nlen = 288
+  let mut ndist = 30
+  if typ == 1 {
+    let mut i = 0
+    while i < 318 {
+      lens[i] = if i < 144 { 8 } else if i < 256 { 9 } else if i < 280 { 7 } else if i < 288 { 8 } else { 5 }
+      i = i + 1
+    }
+  } else if typ == 2 {
+    nlen = gz_bits(z, 5) + 257
+    ndist = gz_bits(z, 5) + 1
+    let ncode = gz_bits(z, 4) + 4
+    if nlen > 286 || ndist > 30 {
+      return Err(4)
+    }
+    // (the order the code length code lengths come in, RFC 1951 3.2.7)
+    let order = "\x10\x11\x12\x00\x08\x07\x09\x06\x0a\x05\x0b\x04\x0c\x03\x0d\x02\x0e\x01\x0f"
+    let mut i = 0
+    while i < ncode {
+      lens[order.code_unit_at(i)] = gz_bits(z, 3)
+      i = i + 1
+    }
+    let cl = gz_huff(19)
+    gz_construct(cl, lens, 0, 19, 1)?
+    i = 0
+    while i < 19 {
+      lens[i] = 0
+      i = i + 1
+    }
+    i = 0
+    while i < nlen + ndist {
+      let sym = gz_decode(z, cl)?
+      if sym < 16 {
+        lens[i] = sym
+        i = i + 1
+      } else {
+        let mut len = 0
+        let mut rep = 0
+        if sym == 16 {
+          if i == 0 {
+            return Err(4)
+          }
+          len = lens[i - 1]
+          rep = 3 + gz_bits(z, 2)
+        } else if sym == 17 {
+          rep = 3 + gz_bits(z, 3)
+        } else {
+          rep = 11 + gz_bits(z, 7)
+        }
+        if i + rep > nlen + ndist {
+          return Err(4)
+        }
+        while rep > 0 {
+          lens[i] = len
+          i = i + 1
+          rep = rep - 1
+        }
+      }
+    }
+    if lens[256] == 0 {
+      return Err(4)
+    }
+  } else {
+    return Err(5)
+  }
+  if z.short {
+    return Ok(())
+  }
+  z.last = last
+  gz_construct(z.lc, lens, 0, nlen, typ * 2 - 2)?
+  gz_construct(z.dc, lens, nlen, ndist, typ * 2 - 2)?
+  z.phase = 8
+  Ok(())
+}
+
+fn gz_block_done(z : Gz) -> Unit {
+  if z.last == 1 {
+    // (the rest of the last byte is padding; the trailer starts at `pos`)
+    z.bitbuf = 0
+    z.bitcnt = 0
+    z.phase = 9
+  } else {
+    z.phase = 6
+  }
+}
+
+/// The phase after the optional header field `from` (2 FEXTRA, 3 FNAME,
+/// 4 FCOMMENT, 5 FHCRC), skipping the fields the flags leave out.
+fn gz_next_field(z : Gz, from : Int) -> Unit {
+  let mut p = from
+  while p <= 5 && (z.flags & (if p == 2 { 4 } else if p == 3 { 8 } else if p == 4 { 16 } else { 2 })) == 0 {
+    p = p + 1
+  }
+  z.phase = if p == 2 { 1 } else if p > 5 { 6 } else { p }
+  if p > 5 {
+    // (the header is over: `crc` now runs over the member's data)
+    z.crc = 0xFFFFFFFFU
+  }
+}
+
+/// One step; `Ok(false)` when there is nothing to do without more input.
+fn gz_step(z : Gz) -> Result[Bool, Int] {
+  // (the phases that consume input as it comes stop here without it; the
+  // others ask for more with `GZ_MORE` and are undone)
+  if z.pos >= z.inp.length() && (z.phase == 2 || z.phase == 3 || z.phase == 4 || (z.phase == 7 && z.left > 0)) {
+    return Ok(false)
+  }
+  if z.phase == 0 {
+    let a = gz_byte(z)
+    let b = gz_byte(z)
+    let m = gz_byte(z)
+    let flg = gz_byte(z)
+    let mut k = 0
+    while k < 6 {
+      let _ = gz_byte(z)
+      k = k + 1
+    }
+    if z.short {
+      return Ok(false)
+    }
+    if a != 31 || b != 139 {
+      return Err(if z.ended { 12 } else { 11 })
+    }
+    if m != 8 || (flg & 224) != 0 {
+      return Err(6)
+    }
+    z.flags = flg
+    z.size = 0U
+    z.crc = 0xFFFFFFFFU
+    gz_hdr(z, z.pos - 10)
+    z.wpos = 0
+    gz_next_field(z, 2)
+  } else if z.phase == 1 {
+    let n = gz_byte(z) | (gz_byte(z) << 8)
+    if z.short {
+      return Ok(false)
+    }
+    gz_hdr(z, z.pos - 2)
+    z.left = n
+    z.phase = 2
+  } else if z.phase == 2 {
+    // FEXTRA: skipped as it arrives
+    let from = z.pos
+    while z.left > 0 && z.pos < z.inp.length() {
+      z.pos = z.pos + 1
+      z.left = z.left - 1
+    }
+    gz_hdr(z, from)
+    if z.left == 0 {
+      gz_next_field(z, 3)
+    }
+  } else if z.phase == 3 || z.phase == 4 {
+    // FNAME / FCOMMENT: skipped up to the zero byte, as they arrive
+    let from = z.pos
+    let mut done = false
+    while !done && z.pos < z.inp.length() {
+      z.pos = z.pos + 1
+      done = z.inp[z.pos - 1].to_int() == 0
+    }
+    gz_hdr(z, from)
+    if done {
+      gz_next_field(z, z.phase + 1)
+    }
+  } else if z.phase == 5 {
+    // FHCRC: the low 16 bits of the header's CRC-32
+    let h = gz_byte(z) | (gz_byte(z) << 8)
+    if z.short {
+      return Ok(false)
+    }
+    if h.to_uint() != ((z.crc ^ 0xFFFFFFFFU) & 65535U) {
+      return Err(10)
+    }
+    gz_next_field(z, 6)
+  } else if z.phase == 6 {
+    gz_block_header(z)?
+  } else if z.phase == 7 {
+    if z.left == 0 {
+      gz_block_done(z)
+      return Ok(true)
+    }
+    while z.left > 0 && z.pos < z.inp.length() && z.plen < GZ_PIECE {
+      gz_put(z, z.inp[z.pos].to_int())?
+      z.pos = z.pos + 1
+      z.left = z.left - 1
+    }
+  } else if z.phase == 8 {
+    let sym = gz_decode(z, z.lc)?
+    if sym < 256 {
+      gz_put(z, sym)?
+    } else if sym == 256 {
+      if z.short {
+        return Ok(false)
+      }
+      gz_block_done(z)
+    } else {
+      let ls = sym - 257
+      if ls >= 29 {
+        return Err(7)
+      }
+      let len = gz_len_base(ls) + gz_bits(z, gz_len_extra(ls))
+      let ds = gz_decode(z, z.dc)?
+      if ds >= 30 {
+        return Err(8)
+      }
+      let dist = gz_dist_base(ds) + gz_bits(z, gz_dist_extra(ds))
+      if z.short {
+        return Ok(false)
+      }
+      if dist > z.wpos || dist > 32768 {
+        return Err(9)
+      }
+      let mut k = 0
+      while k < len {
+        gz_put(z, z.win[(z.wpos - dist) & 32767].to_int())?
+        k = k + 1
+      }
+    }
+  } else {
+    let mut want : UInt = 0U
+    let mut isize : UInt = 0U
+    let mut k = 0
+    while k < 8 {
+      let v = gz_byte(z).to_uint() << ((k & 3) * 8)
+      if k < 4 {
+        want = want | v
+      } else {
+        isize = isize | v
+      }
+      k = k + 1
+    }
+    if z.short {
+      return Ok(false)
+    }
+    if (z.crc ^ 0xFFFFFFFFU) != want || z.size != isize {
+      return Err(10)
+    }
+    z.ended = true
+    z.phase = 0
+  }
+  Ok(true)
+}
+
+/// Feeds `chunk`; what it decodes to is handed to `out` in pieces of at most
+/// `GZ_PIECE` bytes. An `Err` is the reason the stream is refused, or the
+/// error `out` returned.
+fn gz_feed(z : Gz, chunk : String, out : (String) -> Result[Unit, FetchError]) -> Result[Unit, FetchError] {
+  z.fed = true
+  let rest = z.inp.length() - z.pos
+  let n = Bytes::new(rest + chunk.length())
+  z.inp.blit_to(n, z.pos, 0, rest)
+  n.copy_from_string(rest, chunk, 0, chunk.length())
+  z.inp = n
+  z.pos = 0
+  while true {
+    // (a step writes at most 258 bytes, a length / distance pair, so a
+    // piece stays within GZ_PIECE; a stored block's step stops at GZ_PIECE
+    // by itself)
+    if z.plen > GZ_PIECE - 258 {
+      gz_emit(z, out)?
+    }
+    let (p, bb, bc) = (z.pos, z.bitbuf, z.bitcnt)
+    z.short = false
+    let r = gz_step(z)
+    if z.short {
+      // (out of input: undone, redone when more arrives)
+      z.pos = p
+      z.bitbuf = bb
+      z.bitcnt = bc
+      break
+    }
+    match r {
+      Ok(true) => ()
+      Ok(false) => break
+      Err(e) => return Err(gz_err(z, e))
+    }
+  }
+  if z.plen > 0 {
+    gz_emit(z, out)?
+  }
+  Ok(())
+}
+
+/// The error of reason `code` (see `GZ_MORE`).
+fn gz_err(z : Gz, code : Int) -> FetchError {
+  if code == 1 {
+    return ferr(ErrorKind::BodyTooLarge, "decoded body larger than " + z.max.to_string() + " bytes (accept_gzip max)")
+  }
+  ferr(
+    ErrorKind::Protocol,
+    "gzip body: " +
+    (if code == 11 {
+      "not a gzip stream"
+    } else if code == 12 {
+      "data after the end of the gzip stream"
+    } else if code == 13 {
+      "truncated"
+    } else {
+      "invalid data"
+    }),
+  )
+}
+
+fn gz_emit(z : Gz, out : (String) -> Result[Unit, FetchError]) -> Result[Unit, FetchError] {
+  let piece = Bytes::new(z.plen)
+  z.pend.blit_to(piece, 0, 0, z.plen)
+  z.plen = 0
+  out(piece.to_string())
+}
+
+/// After the last piece of input: `Err` unless whole members, and nothing
+/// else, were fed (or nothing at all: an empty body is not a gzip stream to
+/// check).
+fn gz_finish(z : Gz) -> Result[Unit, FetchError] {
+  if !z.fed {
+    return Ok(())
+  }
+  if z.phase == 0 && z.ended && z.pos < z.inp.length() {
+    return Err(gz_err(z, 12))
+  }
+  if z.phase != 0 || !z.ended {
+    return Err(gz_err(z, 13))
+  }
+  Ok(())
+}

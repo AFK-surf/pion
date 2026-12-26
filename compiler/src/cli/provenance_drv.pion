@@ -1,0 +1,1389 @@
+///| Build provenance IO. No subprocesses or tool version probes.
+fn drv_prov_git(world : World, root : String) -> (String, String) {
+  prov_git_checkout(root, fn(path : String) -> String {
+    if drv_lstat_kind(path) != 1 { return "" }
+    match fs_read(world, path) {
+      Ok(s) => s
+      Err(_) => ""
+    }
+  })
+}
+
+///| The loader must apply this to the original std search result before
+///| resolving any std edge. Never infer an override's revision from pionc.
+fn drv_prov_std_root(world : World, builtin : String) -> String {
+  prov_std_root(drv_env_str(world, "PION_STD_DIR"), drv_env_str(world, "PION_SRC"), builtin, fn(dir : String) -> String {
+    if drv_is_std_root(world, dir) { drv_normalize_path(drv_abs_path(world, dir)) } else { "" }
+  })
+}
+
+struct DrvProvNode {
+  declared_name : String
+  source_id : String
+  dir : String
+}
+
+struct DrvProvResult {
+  idx : Int
+  res : Result[ProvPackage, String]
+}
+
+fn drv_prov_source(
+  world : World,
+  node : DrvProvNode,
+  root : String,
+  builtin_std : String,
+  compiler_rev : String,
+) -> ProvSource {
+  let dir = drv_canon_dir(world, node.dir)
+  let parts = drv_split_char(node.source_id, 124)
+  if parts.length() == 2 && parts[0] == "std" {
+    let std = drv_parent_dir_norm(dir)
+    let builtin = builtin_std != "" && drv_canon_dir(world, builtin_std) == std
+    let checkout = if builtin { ("", "") } else { drv_prov_git(world, std) }
+    return prov_std_source(parts[1], builtin, compiler_rev, checkout)
+  }
+  if parts.length() == 5 && parts[0] == "git" {
+    let url = prov_git_url(parts[1])
+    if url != "" && url == parts[1] && lock_is_hex_oid(parts[2]) && prov_subdir_ok(parts[3]) {
+      return ProvSource::{ kind: "git", url, rev: parts[2], subdir: parts[3] }
+    }
+    return prov_local_source("")
+  }
+  let base = drv_canon_dir(world, root)
+  if !drv_path_within(dir, base) { return prov_local_source("") }
+  let mut repo = dir
+  while repo != "" {
+    if drv_lstat_kind(drv_join_path(repo, ".git")) != 0 {
+      let (url, rev) = drv_prov_git(world, repo)
+      if url != "" && rev != "" {
+        let subdir = pkg_normalize_subdir(pkg_rebase_rel_path(repo, dir))
+        return ProvSource::{ kind: "git", url, rev, subdir }
+      }
+      break
+    }
+    repo = drv_parent_dir(repo)
+  }
+  prov_local_source(pkg_rebase_rel_path(base, dir))
+}
+
+///| The package tree is independent of the active target. Test-only
+///| sources and host paths never participate in its link input set.
+fn drv_prov_c_sources(m : PackageManifest, sources : Map[String, Bool]) -> Bool {
+  let specs = [m.link_common, m.link_macos, m.link_linux, m.link_ios, m.link_android, m.link_windows, m.link_wasm]
+  for key in m.link_targets.keys() {
+    if m.link_targets.get(key) is Some(spec) { specs.push(spec) }
+  }
+  let mut headers = false
+  for spec in specs {
+    for paths in [spec.c_sources, spec.rc_sources] {
+      for path in paths {
+        headers = true
+        let rel = pkg_normalize_subdir(path)
+        if prov_subdir_ok(rel) { sources.set(rel, true) }
+      }
+    }
+  }
+  headers
+}
+
+fn prov_is_ident_part(c : Int) -> Bool {
+  (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95
+}
+
+fn prov_match_embed_ident(data : String, start : Int, len : Int) -> Bool {
+  if len == 11 {
+    return data.code_unit_at(start) == 105 &&
+      data.code_unit_at(start + 1) == 110 &&
+      data.code_unit_at(start + 2) == 99 &&
+      data.code_unit_at(start + 3) == 108 &&
+      data.code_unit_at(start + 4) == 117 &&
+      data.code_unit_at(start + 5) == 100 &&
+      data.code_unit_at(start + 6) == 101 &&
+      data.code_unit_at(start + 7) == 95 &&
+      data.code_unit_at(start + 8) == 115 &&
+      data.code_unit_at(start + 9) == 116 &&
+      data.code_unit_at(start + 10) == 114
+  }
+  if len == 13 {
+    return data.code_unit_at(start) == 105 &&
+      data.code_unit_at(start + 1) == 110 &&
+      data.code_unit_at(start + 2) == 99 &&
+      data.code_unit_at(start + 3) == 108 &&
+      data.code_unit_at(start + 4) == 117 &&
+      data.code_unit_at(start + 5) == 100 &&
+      data.code_unit_at(start + 6) == 101 &&
+      data.code_unit_at(start + 7) == 95 &&
+      data.code_unit_at(start + 8) == 98 &&
+      data.code_unit_at(start + 9) == 121 &&
+      data.code_unit_at(start + 10) == 116 &&
+      data.code_unit_at(start + 11) == 101 &&
+      data.code_unit_at(start + 12) == 115
+  }
+  false
+}
+
+///| Zero-allocation top-level lexer prescan for `include_str` / `include_bytes`.
+///| Follows `lexer.pion` comments, `#|` raw strings, char/byte/string literals,
+///| and `\{...}` interpolation nesting. Conservative on any unterminated
+///| literal, unexpected nesting, or deep interpolation (returns `true`).
+fn prov_may_have_top_embed(data : String) -> Bool {
+  let n = data.length()
+  let mut i = 0
+  if n >= 2 && data.code_unit_at(0) == 35 && data.code_unit_at(1) == 33 &&
+  !(n >= 3 && data.code_unit_at(2) == 91) {
+    i = 2
+    while i < n && data.code_unit_at(i) != 10 {
+      i = i + 1
+    }
+  }
+  let mut brace_depth = 0
+  // Packed stack of up to 7 nested string-interpolation brace counts (8 bits each;
+  // stays within positive Int64 bits 0..55).
+  let mut interp_stack = 0L
+  let mut interp_level = 0
+  let mut in_string = false
+  while i < n {
+    let c = data.code_unit_at(i)
+    if in_string {
+      if c == 10 { return true }
+      if c == 34 {
+        in_string = false
+        i = i + 1
+        continue
+      }
+      if c == 92 {
+        if i + 1 >= n { return true }
+        let nc = data.code_unit_at(i + 1)
+        if nc == 10 { return true }
+        if nc == 123 {
+          if interp_level >= 7 { return true }
+          interp_stack = interp_stack << 8
+          interp_level = interp_level + 1
+          brace_depth = brace_depth + 1
+          in_string = false
+          i = i + 2
+          continue
+        }
+        i = i + 2
+        continue
+      }
+      i = i + 1
+      continue
+    }
+    if c == 47 && i + 1 < n && data.code_unit_at(i + 1) == 47 {
+      i = i + 2
+      while i < n && data.code_unit_at(i) != 10 {
+        i = i + 1
+      }
+      continue
+    }
+    if c == 35 && i + 1 < n && data.code_unit_at(i + 1) == 124 {
+      while true {
+        i = i + 2
+        while i < n && data.code_unit_at(i) != 10 {
+          i = i + 1
+        }
+        if i < n && data.code_unit_at(i) == 10 {
+          let mut p = i + 1
+          while p < n && (data.code_unit_at(p) == 32 || data.code_unit_at(p) == 9) {
+            p = p + 1
+          }
+          if p + 1 < n && data.code_unit_at(p) == 35 && data.code_unit_at(p + 1) == 124 {
+            i = p
+            continue
+          }
+        }
+        break
+      }
+      continue
+    }
+    if c == 39 || (c == 98 && i + 1 < n && data.code_unit_at(i + 1) == 39) {
+      i = i + (if c == 39 { 1 } else { 2 })
+      let mut closed = false
+      while i < n {
+        let cc = data.code_unit_at(i)
+        if cc == 10 { return true }
+        if cc == 39 {
+          i = i + 1
+          closed = true
+          break
+        }
+        if cc == 92 {
+          if i + 1 >= n || data.code_unit_at(i + 1) == 10 { return true }
+          i = i + 2
+        } else {
+          i = i + 1
+        }
+      }
+      if !closed { return true }
+      continue
+    }
+    if c == 34 {
+      in_string = true
+      i = i + 1
+      continue
+    }
+    if c == 123 {
+      if interp_level > 0 {
+        let top = (interp_stack & 255L).to_int()
+        if top >= 255 { return true }
+        interp_stack = interp_stack + 1L
+      }
+      brace_depth = brace_depth + 1
+      i = i + 1
+      continue
+    }
+    if c == 125 {
+      if interp_level > 0 {
+        let top = (interp_stack & 255L).to_int()
+        if top == 0 {
+          interp_stack = interp_stack >> 8
+          interp_level = interp_level - 1
+          if brace_depth <= 0 { return true }
+          brace_depth = brace_depth - 1
+          in_string = true
+          i = i + 1
+          continue
+        }
+        interp_stack = interp_stack - 1L
+      }
+      if brace_depth <= 0 { return true }
+      brace_depth = brace_depth - 1
+      i = i + 1
+      continue
+    }
+    if prov_is_ident_part(c) {
+      let start = i
+      i = i + 1
+      while i < n && prov_is_ident_part(data.code_unit_at(i)) {
+        i = i + 1
+      }
+      if brace_depth == 0 {
+        let id_len = i - start
+        if (id_len == 11 || id_len == 13) && prov_match_embed_ident(data, start, id_len) {
+          return true
+        }
+      }
+      continue
+    }
+    i = i + 1
+  }
+  in_string || interp_level != 0 || brace_depth != 0
+}
+
+unsafe fn drv_prov_sha_frame(ctx : Ptr, key : String, data : String) -> Result[Unit, String] {
+  if c_cli_sha256_update_frame(
+    ctx,
+    str_data_ptr(key),
+    key.length().to_int64(),
+    str_data_ptr(data),
+    data.length().to_int64(),
+  ) != 0 {
+    return Err("cannot hash provenance input")
+  }
+  Ok(())
+}
+
+///| Hashes the frame of one regular file straight from the buffer it was read
+///| into, and returns its fingerprint. `None`, with nothing hashed, for a file
+///| that needs a closer look (`drv_prov_read_source`): one that may embed
+///| another file, or that was not read whole and unchanged from exactly `path`.
+unsafe fn drv_prov_frame_plain(ctx : Ptr, root : String, rel : String, path : String, racy_ms : Int64) -> Option[String] {
+  // No fingerprint is taken there.
+  if (unsafe { c_cli_is_windows() }) != 0 { return None }
+  let blk = unsafe { c_cli_embed_read_with_fp(drv_cpath(path), drv_cpath(root), 2147483647L, racy_ms) }
+  if ptr_is_null(blk) { return None }
+  let n = unsafe { ptr_read_i64(blk, 0L) }
+  let meta_len = if n < 0L { 0L } else { unsafe { ptr_read_i64(blk, 8L) } }
+  let mut out : Option[String] = None
+  if meta_len > 0L {
+    let data = unsafe { ptr_offset(blk, 16L) }
+    let meta = unsafe { bytes_from_ptr(ptr_offset(data, n), meta_len.to_int()) }.to_string()
+    let nl = drv_find_substr(meta, "\n", 0)
+    let may_embed = drv_ends_with(rel, ".pion") && (unsafe { c_cli_mem_contains(data, n, drv_cpath("include_")) }) != 0
+    if nl > 0 && !may_embed && drv_prov_fd_fp([slice_str(meta, 0, nl), slice_str(meta, nl + 1, meta.length())], path) is Some(fp) {
+      if (unsafe { c_cli_sha256_update_frame(ctx, str_data_ptr(rel), rel.length().to_int64(), data, n) }) == 0 { out = Some(fp) }
+    }
+  }
+  unsafe { ptr_free(blk) }
+  out
+}
+
+///| Parse only potential embed sites. The same AST shape as the type
+///| checker avoids matching comments, strings and ordinary method calls.
+fn drv_prov_embeds(
+  world : World,
+  root : String,
+  path : String,
+  data : String,
+  embeds : Map[String, String],
+  embed_fps~ : Option[Map[String, String]] = None,
+  embed_cacheable~ : Array[Bool] = [],
+) -> Result[Unit, String] {
+  if !data.contains("include_str") && !data.contains("include_bytes") { return Ok(()) }
+  if !prov_may_have_top_embed(data) { return Ok(()) }
+  let parsed = parse_source(path, data)
+  let env = drv_embed_env(root, root, None, Map([]), false)
+  for decl in parsed.file.decls {
+    match decl {
+      DConst(cd) =>
+      match cd.value {
+        ECall(EIdent(name, at), args, span) => {
+          let kind = embed_builtin_kind(name)
+          if (kind == EMBED_KIND_STR || kind == EMBED_KIND_BYTES) && args.length() == 1 {
+            match args[0] {
+              EString(arg, _) => {
+                let track_fp = embed_fps is Some(_) && embed_cacheable.length() > 0 && embed_cacheable[0]
+                let epath_pre = if track_fp {
+                  drv_normalize_path(drv_join_path(drv_file_dir(world, path), arg))
+                } else {
+                  ""
+                }
+                let emb_fp_buf : Array[String] = []
+                let req = EmbedReq::{ kind, arg, span, at }
+                let read_res = drv_embed_read_file(
+                  world,
+                  env,
+                  root,
+                  req,
+                  embed_resolved_empty(),
+                  fp_out=if track_fp { Some(emb_fp_buf) } else { None },
+                )
+                match read_res {
+                  Some((real, content)) => {
+                    let rel = pkg_rebase_rel_path(root, real)
+                    if !prov_subdir_ok(rel) || prov_tree_excluded(rel) { return Err("invalid provenance embed path") }
+                    embeds.set(rel, content)
+                    if track_fp && embed_fps is Some(fps) {
+                      let canon_rel_path = drv_join_path(root, rel)
+                      if !rel.contains("\t") && !rel.contains("\n") && !rel.contains("\r") &&
+                      epath_pre == canon_rel_path &&
+                      drv_normalize_path(real) == canon_rel_path &&
+                      drv_lstat_kind(canon_rel_path) == 1 {
+                        match drv_prov_fd_fp(emb_fp_buf, canon_rel_path) {
+                          Some(a) =>
+                          match fps.get(rel) {
+                            Some(prev) => if prev != a { embed_cacheable[0] = false }
+                            None => fps.set(rel, a)
+                          }
+                          None => embed_cacheable[0] = false
+                        }
+                      } else {
+                        embed_cacheable[0] = false
+                      }
+                    }
+                  }
+                  None => return Err("cannot resolve provenance embed in " + path)
+                }
+              }
+              _ => ()
+            }
+          }
+        }
+        _ => ()
+      }
+      _ => ()
+    }
+  }
+  Ok(())
+}
+
+// Bump ptree-v2 / pl1-v2 whenever tree walk, embed parsing, exclusion, or
+// framing rules change without changing drv_prov_cache_compiler_id().
+fn drv_prov_cache_compiler_id() -> String {
+  let cid = drv_self_compiler_id()
+  if cid != "" { cid } else { drv_self_image_id() }
+}
+
+///| Extract the body of a stable `s:<dev>:<ino>:<size>:<mtime_ns>:<ctime_ns>` fingerprint.
+fn drv_prov_stable_fp_body(fp : Option[String]) -> Option[String] {
+  match fp {
+    Some(s) =>
+    if s.length() > 2 && str_code_at(s, 0) == 115 && str_code_at(s, 1) == 58 {
+      let body = slice_str(s, 2, s.length())
+      if !body.contains("\t") && !body.contains("\n") { Some(body) } else { None }
+    } else {
+      None
+    }
+    None => None
+  }
+}
+
+///| Validate an fd-bound `[fp, fd_real_path]` pair returned by `drv_embed_read_opened`.
+fn drv_prov_fd_fp(fp_out : Array[String], expected_path : String) -> Option[String] {
+  if fp_out.length() != 2 { return None }
+  if drv_normalize_path(fp_out[1]) != expected_path { return None }
+  drv_prov_stable_fp_body(Some(fp_out[0]))
+}
+
+fn drv_prov_parse_nonneg_int(s : String) -> Option[Int] {
+  if s.length() == 0 { return None }
+  let mut v = 0
+  for i in 0..<s.length() {
+    let c = str_code_at(s, i)
+    if c < 48 || c > 57 { return None }
+    let d = c - 48
+    if v > (2147483647 - d) / 10 { return None }
+    v = v * 10 + d
+  }
+  Some(v)
+}
+
+///| Check lstat regular-file kind before opening so a POSIX FIFO never blocks.
+fn drv_prov_read_hstat(world : World, cache_path : String) -> Option[Array[String]] {
+  if drv_lstat_kind(cache_path) != 1 { return None }
+  let txt = match fs_read_if_exists(world, cache_path) {
+    Ok(Some(s)) => s
+    _ => return None
+  }
+  if txt.length() == 0 || str_code_at(txt, txt.length() - 1) != 10 { return None }
+  let lines = drv_split_lines(txt)
+  if lines.length() == 0 { return None }
+  Some(lines)
+}
+
+fn drv_prov_write_hstat(world : World, cache_dir : String, cache_path : String, content : String) -> Unit {
+  if cache_dir == "" { return }
+  let lk = drv_cas_index_lock(world, cache_dir)
+  if lk < 0L { return }
+  let idx_kind = drv_lstat_kind(cache_dir + "/index.tsv")
+  if idx_kind != 0 && idx_kind != 1 {
+    unsafe { c_fs_unlock(lk) }
+    return
+  }
+  fs_mkdir_p(world, cache_dir + "/hstat")
+  drv_write_text_atomic(world, cache_path, content)
+  unsafe { c_fs_unlock(lk) }
+}
+
+fn drv_prov_tree_cache_hit(
+  world : World,
+  root : String,
+  compiler_id : String,
+  root_hash : String,
+  cache_path : String,
+) -> Option[String] {
+  let lines = match drv_prov_read_hstat(world, cache_path) {
+    Some(v) => v
+    None => return None
+  }
+  let hdr = drv_split_char(lines[0], 9)
+  if hdr.length() != 8 || hdr[0] != "ptree-v2" || hdr[1] != compiler_id || hdr[2] != root_hash {
+    return None
+  }
+  let tree_hash = hdr[3]
+  if !drv_is_obj_sha256_hex(tree_hash) { return None }
+  let cached_headers = if hdr[4] == "1" {
+    true
+  } else if hdr[4] == "0" {
+    false
+  } else {
+    return None
+  }
+  let n_sources = match drv_prov_parse_nonneg_int(hdr[5]) { Some(v) => v None => return None }
+  let n_files = match drv_prov_parse_nonneg_int(hdr[6]) { Some(v) => v None => return None }
+  let n_embeds = match drv_prov_parse_nonneg_int(hdr[7]) { Some(v) => v None => return None }
+  let body_lines = lines.length() - 1
+  if n_sources > body_lines || n_files > body_lines - n_sources || n_embeds != body_lines - n_sources - n_files {
+    return None
+  }
+  let mut li = 1
+  let cached_sources : Map[String, Bool] = Map([])
+  let mut has_prev = false
+  let mut prev = ""
+  for _ in 0..<n_sources {
+    let cols = drv_split_char(lines[li], 9)
+    li = li + 1
+    if cols.length() != 2 || cols[0] != "s" || !prov_subdir_ok(cols[1]) || cols[1].contains("\n") || cols[1].contains("\r") {
+      return None
+    }
+    if has_prev && cols[1] <= prev { return None }
+    has_prev = true
+    prev = cols[1]
+    cached_sources.set(cols[1], true)
+  }
+  let cached_files : Array[(String, String)] = []
+  let mut mf_fp : Option[String] = None
+  has_prev = false
+  prev = ""
+  for _ in 0..<n_files {
+    let cols = drv_split_char(lines[li], 9)
+    li = li + 1
+    if cols.length() != 3 || cols[0] != "f" || cols[1] == "" || cols[2] == "" ||
+    !prov_subdir_ok(cols[1]) || prov_tree_excluded(cols[1]) ||
+    cols[1].contains("\n") || cols[1].contains("\r") || cols[2].contains("\n") || cols[2].contains("\r") {
+      return None
+    }
+    if has_prev && cols[1] <= prev { return None }
+    has_prev = true
+    prev = cols[1]
+    if cols[1] == "pion.toml" { mf_fp = Some(cols[2]) }
+    cached_files.push((cols[1], cols[2]))
+  }
+  let cached_embeds : Array[(String, String)] = []
+  has_prev = false
+  prev = ""
+  for _ in 0..<n_embeds {
+    let cols = drv_split_char(lines[li], 9)
+    li = li + 1
+    if cols.length() != 3 || cols[0] != "e" || cols[1] == "" || cols[2] == "" ||
+    !prov_subdir_ok(cols[1]) || prov_tree_excluded(cols[1]) ||
+    cols[1].contains("\n") || cols[1].contains("\r") || cols[2].contains("\n") || cols[2].contains("\r") {
+      return None
+    }
+    if has_prev && cols[1] <= prev { return None }
+    has_prev = true
+    prev = cols[1]
+    cached_embeds.push((cols[1], cols[2]))
+  }
+  let mf = drv_join_path(root, "pion.toml")
+  match mf_fp {
+    Some(expected_fp) => {
+      if drv_lstat_kind(mf) != 1 { return None }
+      match drv_prov_stable_fp_body(drv_cli_stat_fp(world, mf)) {
+        Some(cur) => if cur != expected_fp { return None }
+        None => return None
+      }
+    }
+    None => if drv_lstat_kind(mf) != 0 { return None }
+  }
+  let todo = [""]
+  // `<rel>\t<fp body>` a file, like `cached_files` joined.
+  let walk_files : Array[String] = []
+  let mut i = 0
+  while i < todo.length() {
+    let parent = todo[i]
+    i = i + 1
+    let entries = match drv_list_dir_stat(world, if parent == "" { root } else { drv_join_path(root, parent) }) {
+      Some(v) => v
+      None => return None
+    }
+    for entry in entries {
+      let (name, kind, fp) = entry
+      if prov_tree_excluded(name) { continue }
+      let rel = if parent == "" { name } else { parent + "/" + name }
+      if kind <= 0 { return None }
+      if kind == 2 {
+        todo.push(rel)
+      } else if prov_tree_file(name, cached_headers) || cached_sources.contains(rel) {
+        if kind != 1 { return None }
+        match drv_prov_stable_fp_body(Some(fp)) {
+          Some(body) => walk_files.push(rel + "\t" + body)
+          None => return None
+        }
+      }
+    }
+  }
+  walk_files.sort()
+  if walk_files.length() != cached_files.length() { return None }
+  for idx in 0..<walk_files.length() {
+    let (c_rel, c_fp) = cached_files[idx]
+    if walk_files[idx] != c_rel + "\t" + c_fp { return None }
+  }
+  for entry in cached_embeds {
+    let (rel, c_fp) = entry
+    let epath = drv_join_path(root, rel)
+    if drv_lstat_kind(epath) != 1 { return None }
+    match drv_canon_out_path(world, epath) {
+      Ok(real) => if drv_normalize_path(real) != epath { return None }
+      Err(_) => return None
+    }
+    match drv_prov_stable_fp_body(drv_cli_stat_fp(world, epath)) {
+      Some(cur) => if cur != c_fp { return None }
+      None => return None
+    }
+  }
+  Some(tree_hash)
+}
+
+///| None denotes an existing external file link. Only metadata is
+///| consulted outside the package. Recheck containment on the opened file.
+fn drv_prov_read_source(
+  world : World,
+  root : String,
+  path : String,
+  fp_out~ : Option[Array[String]] = None,
+) -> Result[Option[String], String] {
+  let real = drv_normalize_path(drv_canon_out_path(world, path)?)
+  if drv_lstat_kind(real) != 1 { return Err("expected a regular provenance input: " + path) }
+  if !drv_path_within(real, root) {
+    if drv_lstat_kind(path) == 3 { return Ok(None) }
+    return Err("provenance input outside package: " + path)
+  }
+  if prov_tree_excluded(pkg_rebase_rel_path(root, real)) { return Err("excluded provenance input: " + path) }
+  let racy_ms = match fp_out {
+    Some(_) => drv_cli_stat_racy_ms(world)
+    None => -1L
+  }
+  match drv_embed_read_opened(real, root, 2147483647, racy_ms=racy_ms, fp_out=fp_out) {
+    Ok(data) => Ok(Some(data))
+    Err(-3) => Err("provenance input outside package: " + path)
+    Err(_) => Err("cannot read provenance input: " + path)
+  }
+}
+
+fn drv_prov_tree_sha256(
+  world : World,
+  dir : String,
+  cache_dir~ : String = "",
+) -> Result[String, String] {
+  let root = drv_canon_dir(world, dir)
+  let compiler_id = if cache_dir != "" { drv_prov_cache_compiler_id() } else { "" }
+  let want_cache = cache_dir != "" && compiler_id != "" &&
+  !compiler_id.contains("\t") && !compiler_id.contains("\n") && !compiler_id.contains("\r") &&
+  !root.contains("\t") && !root.contains("\n") && !root.contains("\r")
+  let root_hash = if want_cache { drv_sha256_str(root) } else { "" }
+  let cache_path = if want_cache {
+    cache_dir + "/hstat/ptree-" + drv_prefix16(drv_sha256_str("ptree-v2\n" + root)) + ".tsv"
+  } else {
+    ""
+  }
+  if want_cache {
+    if drv_prov_tree_cache_hit(world, root, compiler_id, root_hash, cache_path) is Some(hit) {
+      return Ok(hit)
+    }
+  }
+  let mf = drv_join_path(root, "pion.toml")
+  let sources : Map[String, Bool] = Map([])
+  let mut headers = false
+  let mut manifest : Option[String] = None
+  let mut cacheable = want_cache
+  let mut mf_fp = ""
+  let mf_kind = drv_lstat_kind(mf)
+  if mf_kind != 0 {
+    let mf_fp_buf : Array[String] = []
+    let mf_res = drv_prov_read_source(
+      world,
+      root,
+      mf,
+      fp_out=if cacheable && mf_kind == 1 { Some(mf_fp_buf) } else { None },
+    )
+    manifest = mf_res?
+    if cacheable {
+      if mf_kind == 1 && manifest is Some(_) {
+        match drv_prov_fd_fp(mf_fp_buf, mf) {
+          Some(fp) => mf_fp = fp
+          None => cacheable = false
+        }
+      } else {
+        cacheable = false
+      }
+    }
+    if manifest is Some(text) {
+      headers = drv_prov_c_sources(parse_pion_toml(text)?, sources)
+    }
+  }
+  let todo = [""]
+  let files : Array[String] = []
+  let regular : Map[String, Bool] = Map([])
+  let mut i = 0
+  while i < todo.length() {
+    let parent = todo[i]
+    i = i + 1
+    let entries = match drv_list_dir_stat(world, if parent == "" { root } else { drv_join_path(root, parent) }) {
+      Some(v) => v
+      None => return Err("cannot list provenance source directory")
+    }
+    for entry in entries {
+      let (name, kind, _) = entry
+      if prov_tree_excluded(name) { continue }
+      let rel = if parent == "" { name } else { parent + "/" + name }
+      if kind <= 0 { return Err("cannot stat provenance source") }
+      if kind == 2 {
+        todo.push(rel)
+      } else if prov_tree_file(name, headers) || sources.contains(rel) {
+        if cacheable && (kind != 1 || !prov_subdir_ok(rel) || rel.contains("\t") || rel.contains("\n") || rel.contains("\r")) {
+          cacheable = false
+        }
+        if kind == 3 && drv_lstat_kind(drv_canon_out_path(world, drv_join_path(root, rel))?) == 2 { continue }
+        if kind == 1 { regular.set(rel, true) }
+        files.push(rel)
+      }
+    }
+  }
+  files.sort()
+  let ctx = unsafe { c_cli_sha256_new() }
+  if ptr_is_null(ctx) { return Err("cannot allocate provenance hasher") }
+  let embeds : Map[String, String] = Map([])
+  let file_fps : Array[(String, String)] = []
+  let embed_fps : Map[String, String] = Map([])
+  let embed_cacheable : Array[Bool] = [cacheable]
+  let mut saw_manifest = false
+  let racy_ms = drv_cli_stat_racy_ms(world)
+  for rel in files {
+    let path = drv_join_path(root, rel)
+    if rel != "pion.toml" && regular.contains(rel) {
+      let plain = unsafe { drv_prov_frame_plain(ctx, root, rel, path, racy_ms) }
+      match plain {
+        Some(fp) => {
+          if cacheable { file_fps.push((rel, fp)) }
+          continue
+        }
+        None => ()
+      }
+    }
+    let src_fp_buf : Array[String] = []
+    let input = if rel == "pion.toml" {
+      manifest
+    } else {
+      match drv_prov_read_source(
+        world,
+        root,
+        path,
+        fp_out=if cacheable { Some(src_fp_buf) } else { None },
+      ) {
+        Ok(v) => v
+        Err(e) => {
+          unsafe { c_cli_sha256_free(ctx) }
+          return Err(e)
+        }
+      }
+    }
+    let data = match input {
+      Some(bytes) => bytes
+      None => {
+        if rel == "pion.toml" { cacheable = false }
+        if (unsafe { drv_prov_sha_frame(ctx, "external-link\u{0}" + rel, "") }) is Err(e) {
+          unsafe { c_cli_sha256_free(ctx) }
+          return Err(e)
+        }
+        continue
+      }
+    }
+    if rel == "pion.toml" {
+      saw_manifest = true
+      if cacheable {
+        if mf_fp == "" {
+          cacheable = false
+        } else {
+          file_fps.push((rel, mf_fp))
+        }
+      }
+    } else if cacheable {
+      match drv_prov_fd_fp(src_fp_buf, path) {
+        Some(fp) => file_fps.push((rel, fp))
+        None => cacheable = false
+      }
+    }
+    if !cacheable { embed_cacheable[0] = false }
+    if (unsafe { drv_prov_sha_frame(ctx, rel, data) }) is Err(e) {
+      unsafe { c_cli_sha256_free(ctx) }
+      return Err(e)
+    }
+    if drv_ends_with(rel, ".pion") {
+      match drv_prov_embeds(
+        world,
+        root,
+        path,
+        data,
+        embeds,
+        embed_fps=if cacheable { Some(embed_fps) } else { None },
+        embed_cacheable=embed_cacheable,
+      ) {
+        Err(e) => {
+          unsafe { c_cli_sha256_free(ctx) }
+          return Err(e)
+        }
+        Ok(_) => ()
+      }
+    }
+  }
+  if mf_fp != "" && !saw_manifest { cacheable = false }
+  let tree_hash = unsafe { drv_prov_finish_tree(ctx, embeds) }?
+  if want_cache && cacheable && embed_cacheable[0] &&
+  file_fps.length() == files.length() &&
+  drv_is_obj_sha256_hex(tree_hash) {
+    let src_keys = sources.keys()
+    src_keys.sort()
+    let emb_keys = embed_fps.keys()
+    emb_keys.sort()
+    if emb_keys.length() == embeds.length() {
+      let tsv = StringBuilder()
+      tsv.write_string("ptree-v2\t" + compiler_id + "\t" + root_hash + "\t" + tree_hash + "\t" +
+        (if headers { "1" } else { "0" }) + "\t" +
+        src_keys.length().to_string() + "\t" +
+        file_fps.length().to_string() + "\t" +
+        emb_keys.length().to_string() + "\n")
+      let mut ok_tsv = true
+      for srel in src_keys {
+        if !prov_subdir_ok(srel) || srel.contains("\t") || srel.contains("\n") || srel.contains("\r") {
+          ok_tsv = false
+          break
+        }
+        tsv.write_string("s\t" + srel + "\n")
+      }
+      if ok_tsv {
+        for pair in file_fps {
+          let (frel, ffp) = pair
+          tsv.write_string("f\t" + frel + "\t" + ffp + "\n")
+        }
+        for erel in emb_keys {
+          match embed_fps.get(erel) {
+            Some(efp) => tsv.write_string("e\t" + erel + "\t" + efp + "\n")
+            None => ok_tsv = false
+          }
+        }
+      }
+      if ok_tsv {
+        drv_prov_write_hstat(world, cache_dir, cache_path, tsv.to_string())
+      }
+    }
+  }
+  Ok(tree_hash)
+}
+
+unsafe fn drv_prov_finish_tree(ctx : Ptr, embeds : Map[String, String]) -> Result[String, String] {
+  let keys = embeds.keys()
+  keys.sort()
+  for rel in keys {
+    match embeds.get(rel) {
+      Some(data) =>
+      if drv_prov_sha_frame(ctx, "embed\u{0}" + rel, data) is Err(e) {
+        c_cli_sha256_free(ctx)
+        return Err(e)
+      }
+      None => {
+        c_cli_sha256_free(ctx)
+        return Err("missing provenance embed")
+      }
+    }
+  }
+  let ptr = c_cli_sha256_finish_free(ctx)
+  if ptr_is_null(ptr) { return Err("cannot finalize provenance hash") }
+  let hex = cstr_to_str(ptr)
+  ptr_free(ptr)
+  if hex.length() != 64 { return Err("cannot finalize provenance hash") }
+  Ok(hex)
+}
+
+///| Pass active production nodes only. Even an unversioned or overridden
+///| std package gets its own content digest.
+fn drv_prov_package(
+  world : World,
+  node : DrvProvNode,
+  root : String,
+  builtin_std : String,
+  compiler_rev : String,
+  is_root : Bool,
+  cache_dir~ : String = "",
+) -> Result[ProvPackage, String] {
+  let source = drv_prov_source(world, node, root, builtin_std, compiler_rev)
+  let role = if is_root { "root" } else if source.kind == "std" { "std" } else { "dep" }
+  match drv_prov_tree_sha256(world, node.dir, cache_dir=cache_dir) {
+    Ok(tree_sha256) => Ok(ProvPackage::{ name: node.declared_name, role, source, tree_sha256 })
+    Err(e) => Err(e)
+  }
+}
+
+fn drv_prov_options(world : World, toml : String, no_provenance : Bool) -> Result[(Bool, String), String] {
+  match prov_enabled(toml, no_provenance, drv_env_str(world, "PION_NO_PROVENANCE")) {
+    Err(e) => Err(e)
+    Ok(false) => Ok((false, ""))
+    Ok(true) => {
+      let image = drv_env_str(world, "PION_TOOLCHAIN_IMAGE")
+      if image != "" && !prov_image_ok(image) { return Err("PION_TOOLCHAIN_IMAGE requires a pinned @sha256 digest") }
+      Ok((true, image))
+    }
+  }
+}
+
+/// Keep CLI overrides local to this invocation. A program started by
+/// `pionc run` must inherit only the caller's environment.
+let DRV_NO_PROVENANCE : AtomicInt = AtomicInt::new(0)
+
+fn drv_prov_no_flag(arg : String) -> Bool {
+  arg == "--no-provenance"
+}
+
+///| Shared by final link and early native bin lookups (including profiles).
+///| Never hide this salt in the fallback input key. Wasm caches the bare
+///| module and appends on every delivery, including both warm return paths.
+fn drv_prov_bin_key(key : String, text : Option[String], sign_id : String) -> String {
+  drv_sha256_str(cas_pack_str_list([key, prov_bin_salt(text, sign_id)]))
+}
+
+///| Full argv, including argv[0]. Both commands accept an option terminator.
+fn drv_run_prov_cmd(world : World, args : Array[String]) -> Int {
+  let tree = args.length() > 1 && args[1] == "tree-hash"
+  if drv_group_help(args) { return drv_command_help(world, args[1], "", args.contains("--json")) }
+  let mut options = true
+  let mut json = false
+  let mut path = ""
+  for i in 2..<args.length() {
+    let arg = args[i]
+    if options && arg == "--" {
+      options = false
+    } else if options && !tree && arg == "--json" {
+      json = true
+    } else if path != "" || arg == "" || (options && drv_starts_with(arg, "-")) {
+      return drv_cmd_fail(world, json, "expected one input path")
+    } else {
+      path = arg
+    }
+  }
+  if path == "" { return drv_cmd_fail(world, json, "missing input path") }
+  if tree {
+    match drv_prov_tree_sha256(world, path) {
+      Ok(hash) => io_println(world, hash)
+      Err(e) => return drv_cmd_fail(world, false, e)
+    }
+  } else {
+    let data = match fs_read(world, path) {
+      Ok(s) => s
+      Err(_) => return drv_cmd_fail(world, json, "cannot read input binary")
+    }
+    match prov_extract(data) {
+      Some(text) => {
+        if prov_parse(text) is None { return drv_cmd_fail(world, json, "invalid pion-prov-v1 manifest") }
+        io_println(world, text)
+      }
+      None => return drv_cmd_fail(world, json, "missing or malformed provenance section")
+    }
+  }
+  0
+}
+
+///| A loose source build has no package directory to walk. Frame just the
+///| inputs the loader consumed (including stdin), never unrelated siblings.
+fn drv_prov_loose(world : World, loaded : DrvLoaded, targets : Array[String]) -> Result[ProvPackage, String] {
+  let ctx = unsafe { c_cli_sha256_new() }
+  if ptr_is_null(ctx) { return Err("cannot allocate provenance hasher") }
+  let embeds : Map[String, String] = Map([])
+  let env = drv_embed_env_manifestless(world, targets, false, Map([]), false)
+  let root = drv_canon_dir(world, env.root)
+  for i in 0..<loaded.paths.length() {
+    let path = loaded.paths[i]
+    let data = loaded.sources[i]
+    if (unsafe { drv_prov_sha_frame(ctx, drv_path_basename(path), data) }) is Err(e) {
+      unsafe { c_cli_sha256_free(ctx) }
+      return Err(e)
+    }
+    if drv_prov_embeds(world, root, path, data, embeds) is Err(e) {
+      unsafe { c_cli_sha256_free(ctx) }
+      return Err(e)
+    }
+  }
+  let tree_sha256 = unsafe { drv_prov_finish_tree(ctx, embeds) }?
+  let name = if manifest_valid_dep_name(loaded.pkg_name) { loaded.pkg_name } else { "main" }
+  Ok(ProvPackage::{ name, role: "root", source: prov_local_source(""), tree_sha256 })
+}
+
+struct DrvProv {
+  compiler : ProvCompiler
+  build : ProvBuild
+  packages : Array[ProvPackage]
+  image : String
+}
+
+///| Use the same topological entry as the linker, ignoring test-only nodes.
+fn drv_prov_nodes(nodes : Array[PkgNodeInput], order : Array[Int]) -> Array[PkgNodeInput] {
+  let active : Array[PkgNodeInput] = []
+  for idx in order {
+    if !nodes[idx].test_only { active.push(nodes[idx]) }
+  }
+  active
+}
+
+fn drv_prov_inputs(
+  world : World,
+  target : String,
+  release : Bool,
+  defines : Map[String, String],
+  nodes : Array[PkgNodeInput],
+  loaded : Option[DrvLoaded],
+  targets : Array[String],
+  wasm_names~ : Bool = false,
+  wasm_opt~ : String = "disabled",
+  no_direct~ : Bool = false,
+  jobs~ : Int = 1,
+) -> Result[Option[DrvProv], String] {
+  if DRV_NO_PROVENANCE.load() != 0 || drv_env_str(world, "PION_NO_PROVENANCE") == "1" { return Ok(None) }
+  if loaded is None && nodes.length() == 0 { return Err("no production package") }
+  let root = if nodes.length() == 0 { "" } else { nodes[nodes.length() - 1].dir }
+  let toml = if root == "" { "" } else { fs_read(world, drv_join_path(root, "pion.toml"))? }
+  let (enabled, image) = drv_prov_options(world, toml, false)?
+  if !enabled { return Ok(None) }
+  let rev = unsafe { cstr_to_str(c_cli_git_rev()) }
+  let compiler = ProvCompiler::{ id: drv_self_compiler_id(), qbe_src_id: drv_qbe_src_id(drv_resolve_qbe_bin(world)), git_rev: rev }
+  let packages : Array[ProvPackage] = []
+  if loaded is Some(src) {
+    packages.push(drv_prov_loose(world, src, targets)?)
+  } else {
+    let n = nodes.length()
+    let builtin = drv_builtin_std_root(world)
+    let cache_dir = drv_resolve_cache_dir(world)
+    // Different external paths may project to the same public source and
+    // tree. Emit that identity once. Layer 1 still includes both object sets.
+    let seen : Map[String, Bool] = Map([])
+    let items : Array[DrvProvNode] = []
+    for i in 0..<n {
+      items.push(DrvProvNode::{
+        declared_name: nodes[i].declared_name,
+        source_id: nodes[i].source_id,
+        dir: nodes[i].dir,
+      })
+    }
+    if jobs > 1 && n >= 4 {
+      let results : Array[Option[Result[ProvPackage, String]]] = []
+      for _ in 0..<n { results.push(None) }
+      let items_imm = items.to_imm()
+      let workers = if jobs < n { jobs } else { n }
+      let next = AtomicInt::new(0)
+      let ch : Channel[DrvProvResult] = Channel::new(n + 1)
+      let last = n - 1
+      scope(world, fn(s : Scope) -> Unit {
+        let mut wi = 0
+        while wi < workers {
+          spawn(s, fn() -> Unit {
+            while true {
+              let idx = next.fetch_add(1)
+              if idx >= n { break }
+              let res = drv_prov_package(world, items_imm[idx], root, builtin, rev, idx == last, cache_dir=cache_dir)
+              let _ = ch.send(DrvProvResult::{ idx, res })
+            }
+          })
+          wi = wi + 1
+        }
+      })
+      ch.close()
+      while true {
+        match ch.recv() {
+          Some(item) =>
+          if item.idx >= 0 && item.idx < n {
+            results[item.idx] = Some(item.res)
+          }
+          None => break
+        }
+      }
+      for i in 0..<n {
+        let p = match results[i] {
+          Some(Ok(v)) => v
+          Some(Err(e)) => return Err(e)
+          None => return Err("missing provenance package result")
+        }
+        let id = prov_identity(p)
+        if p.role == "dep" && p.source.kind == "local" && seen.contains(id) { continue }
+        seen.set(id, true)
+        packages.push(p)
+      }
+    } else {
+      for i in 0..<n {
+        let p = drv_prov_package(world, items[i], root, builtin, rev, i == n - 1, cache_dir=cache_dir)?
+        let id = prov_identity(p)
+        if p.role == "dep" && p.source.kind == "local" && seen.contains(id) { continue }
+        seen.set(id, true)
+        packages.push(p)
+      }
+    }
+  }
+  let name = packages[packages.length() - 1].name
+  let os = drv_target_os(target)
+  let build = ProvBuild::{
+    profile: if release { "release" } else { "dev" },
+    release, strip: drv_link_strip(world), wasm_names, wasm_opt, wasm_opt_ver: "", defines,
+    no_direct_obj: no_direct,
+    mver: if os == "macos" { drv_qbe_apple_ver(world, target, drv_probe_apple_tools(world, target)) } else { "" },
+    iosver: if os == "ios" { drv_resolve_ios_ver(world) } else { "" },
+    sign_id: prov_sign_id(name, drv_env_str(world, "PION_LINK_SIGN_ID")),
+  }
+  Ok(Some(DrvProv::{ compiler, build, packages, image }))
+}
+
+fn drv_prov_manifest(p : DrvProv, target : String, kind : String, rt : String, layer : String) -> Result[String, String] {
+  let link = ProvLink::{ linker_kind: kind, rt_sha256: rt, env_image: p.image }
+  match prov_encode(ProvManifest::{ target, compiler: p.compiler, build: p.build, link, layer1_sha256: layer, packages: p.packages }) {
+    Some(text) => Ok(text)
+    None => Err("cannot encode pion-prov-v1: invalid build inputs or manifest too large")
+  }
+}
+
+fn drv_prov_layer1_cache_hit(
+  world : World,
+  paths : Array[String],
+  compiler_id : String,
+  spec_hash : String,
+  cache_path : String,
+) -> Option[String] {
+  let lines = match drv_prov_read_hstat(world, cache_path) {
+    Some(v) => v
+    None => return None
+  }
+  let hdr = drv_split_char(lines[0], 9)
+  if hdr.length() != 5 || hdr[0] != "pl1-v2" || hdr[1] != compiler_id ||
+  hdr[2] != spec_hash || !drv_is_obj_sha256_hex(hdr[3]) {
+    return None
+  }
+  match drv_prov_parse_nonneg_int(hdr[4]) {
+    Some(n) => if n != paths.length() { return None }
+    None => return None
+  }
+  if lines.length() != 1 + paths.length() { return None }
+  for i in 0..<paths.length() {
+    let want_fp = lines[1 + i]
+    if want_fp == "" || want_fp.contains("\t") || want_fp.contains("\n") { return None }
+    let path = paths[i]
+    if drv_lstat_kind(path) != 1 { return None }
+    match drv_prov_stable_fp_body(drv_cli_stat_fp(world, path)) {
+      Some(cur) => if cur != want_fp { return None }
+      None => return None
+    }
+  }
+  Some(hdr[3])
+}
+
+///| Stream Layer-1 provenance directly from object files via native SHA-256.
+fn drv_prov_layer1_files(
+  world : World,
+  objects : Array[String],
+  groups : Array[(String, Int)],
+  cache_dir~ : String = "",
+) -> Result[String, String] {
+  let by_key : Map[String, String] = Map([])
+  let mut pos = 0
+  for group in groups {
+    let (pkg_id, count) = group
+    if count < 0 || count > objects.length() - pos || pkg_id == "" || pkg_id.contains("\u{0}") {
+      return Err("invalid Pion object list")
+    }
+    for i in 0..<count {
+      let unit_name = i.to_string()
+      if unit_name.contains("\u{0}") { return Err("invalid Pion object list") }
+      let key = pkg_id + "\u{0}" + unit_name
+      if by_key.contains(key) { return Err("invalid Pion object list") }
+      let path = objects[pos]
+      if path == "" || path.contains("\u{0}") { return Err("cannot hash Pion object list") }
+      by_key.set(key, path)
+      pos = pos + 1
+    }
+  }
+  let keys = by_key.keys()
+  keys.sort()
+  let sb = StringBuilder()
+  let slot_sb = StringBuilder()
+  slot_sb.write_string("pl1-v2\n")
+  let paths : Array[String] = []
+  for key in keys {
+    let path = match by_key.get(key) {
+      Some(p) => p
+      None => return Err("cannot hash Pion object list")
+    }
+    paths.push(path)
+    slot_sb.write_string(key.length().to_string())
+    slot_sb.write_string(":")
+    slot_sb.write_string(key)
+    sb.write_string(key.length().to_string())
+    sb.write_string(":")
+    sb.write_string(key)
+    sb.write_string(path.length().to_string())
+    sb.write_string(":")
+    sb.write_string(path)
+  }
+  let spec = sb.to_string()
+  let compiler_id = if cache_dir != "" { drv_prov_cache_compiler_id() } else { "" }
+  let want_cache = cache_dir != "" && paths.length() > 0 && compiler_id != "" &&
+  !compiler_id.contains("\t") && !compiler_id.contains("\n") && !compiler_id.contains("\r")
+  let spec_hash = if want_cache { drv_sha256_str(spec) } else { "" }
+  let cache_path = if want_cache {
+    cache_dir + "/hstat/pl1-" + drv_prefix16(drv_sha256_str(slot_sb.to_string())) + ".tsv"
+  } else {
+    ""
+  }
+  if want_cache {
+    if drv_prov_layer1_cache_hit(world, paths, compiler_id, spec_hash, cache_path) is Some(hit) {
+      return Ok(hit)
+    }
+  }
+  let ptr = if want_cache {
+    unsafe { c_cli_sha256_framed_files_with_fp(str_data_ptr(spec), spec.length().to_int64(), drv_cli_stat_racy_ms(world)) }
+  } else {
+    unsafe { c_cli_sha256_framed_files(str_data_ptr(spec), spec.length().to_int64()) }
+  }
+  if ptr_is_null(ptr) {
+    for key in keys {
+      let path = match by_key.get(key) {
+        Some(p) => p
+        None => return Err("cannot hash Pion object list")
+      }
+      let one = key.length().to_string() + ":" + key + path.length().to_string() + ":" + path
+      let p2 = unsafe { c_cli_sha256_framed_files(str_data_ptr(one), one.length().to_int64()) }
+      if ptr_is_null(p2) {
+        return Err("cannot hash Pion object: " + path + " (unreadable, non-regular, >2GiB, or modified during read)")
+      }
+      unsafe { ptr_free(p2) }
+    }
+    return Err("cannot hash Pion object list (file modified during read)")
+  }
+  let raw = unsafe { cstr_to_str(ptr) }
+  unsafe { ptr_free(ptr) }
+  let lines = drv_split_char(raw, 10)
+  let hex = if lines.length() > 0 { lines[0] } else { raw }
+  if hex.length() != 64 { return Err("cannot hash Pion object list") }
+  if want_cache && drv_is_obj_sha256_hex(hex) && lines.length() == 1 + paths.length() {
+    let tsv = StringBuilder()
+    tsv.write_string("pl1-v2\t" + compiler_id + "\t" + spec_hash + "\t" + hex + "\t" + paths.length().to_string() + "\n")
+    let mut all_ok = true
+    for i in 0..<paths.length() {
+      match drv_prov_stable_fp_body(Some(lines[1 + i])) {
+        Some(body) => tsv.write_string(body + "\n")
+        None => {
+          all_ok = false
+          break
+        }
+      }
+    }
+    if all_ok {
+      drv_prov_write_hstat(world, cache_dir, cache_path, tsv.to_string())
+    }
+  }
+  Ok(hex)
+}
+
+///| Object ranges come directly from the Pion emitter, before embed,
+///| profiler, C and resource objects are added. Never key on a CAS filename.
+fn drv_prov_native(
+  world : World,
+  inputs : Option[DrvProv],
+  target : String,
+  sysroot : String,
+  rt : String,
+  opts : DrvLinkOpts,
+  cc : Map[String, String],
+  memo : Map[String, String],
+  objects : Array[String],
+  groups : Array[(String, Int)],
+) -> Result[Unit, String] {
+  let p = match inputs { Some(v) => v None => return Ok(()) }
+  let cache_dir = drv_resolve_cache_dir(world)
+  let mut layer = ""
+  if prov_has_layer1(target, p.build.no_direct_obj) {
+    layer = drv_prov_layer1_files(world, objects, groups, cache_dir=cache_dir)?
+  }
+  let hash = match drv_sha256_file(rt, memo) { Some(d) => d None => return Err("cannot hash runtime") }
+  let driver = drv_resolve_cc_driver(world, target, opts.has_cxx)
+  let (fast, _) = drv_probe_linux_fast_ld(world, cache_dir, target, sysroot, driver, opts, cc)
+  let kind = drv_linker_kind(target, drv_is_windows_msvc_cc(world, target, driver), drv_is_zig_cc(world, driver), fast, opts.flags)
+  opts.provenance = Some(drv_prov_manifest(p, target, kind, hash, layer)?)
+  Ok(())
+}
+
+///| Called after the compiler link id is fixed. Mach-O's linker creates
+///| the segment before laying out the ad-hoc signature.
+fn drv_prov_link_input(world : World, target : String, opts : DrvLinkOpts, msvc : Bool, output~ : String = "") -> Result[String, String] {
+  let text = match opts.provenance { Some(t) => t None => return Ok("") }
+  let data = if drv_target_is_apple(target) {
+    Some(text)
+  } else if drv_target_is_windows(target) {
+    prov_coff_object(text, if target == "arm64_win" { 0xaa64 } else { 0x8664 }, PROV_COFF_READ, exclude_drectve=!msvc)
+  } else {
+    let machine = if target == "rv64" { 243 } else if target == "arm64" || target == "android_arm64" { 183 } else { 62 }
+    prov_elf_object(text, machine)
+  }
+  let bytes = match data { Some(b) => b None => return Err("cannot encode provenance object") }
+  let path = if output != "" {
+    output
+  } else {
+    drv_tmp_path(drv_resolve_cache_dir(world) + "/obj/prov", drv_tmp_tag(world, "prov") + ".o")
+  }
+  drv_ensure_parent_dir(world, path)
+  if !drv_write_text_atomic(world, path, bytes) { return Err("cannot write provenance object") }
+  Ok(path)
+}
+
+///| One link input per final binary, never an archive member.
+fn drv_emit_static_with_prov(
+  world : World,
+  target : String,
+  objects : Array[String],
+  archive : String,
+  opts : DrvLinkOpts,
+  output : String,
+  simd_rt~ : String = "",
+) -> Result[String, String] {
+  if opts.provenance is None { return Err("--emit-provenance-input requires provenance enabled in pion.toml") }
+  let driver = drv_resolve_cc_driver(world, target, opts.has_cxx)
+  let msvc = drv_is_windows_msvc_cc(world, target, driver)
+  let path = drv_emit_static_lib(world, target, objects, archive, simd_rt=simd_rt)?
+  let _ = drv_prov_link_input(world, target, opts, msvc, output=output)?
+  Ok(path)
+}
+
+fn drv_prov_link_args(argv : Array[String], target : String, path : String, direct : Bool, msvc : Bool) -> Unit {
+  if path == "" { return }
+  if drv_target_is_apple(target) {
+    for arg in ["-sectcreate", "__DATA_CONST", "__pion_prov", path] {
+      if !direct { argv.push("-Xlinker") }
+      argv.push(arg)
+    }
+  } else {
+    argv.push(path)
+    if !msvc {
+      argv.push("-Wl,-u,pion_prov_anchor")
+    }
+  }
+}
+
+///| Only optimized modules need a companion digest. An incomplete cache
+///| entry cannot supply layer 1, so regenerate it instead of guessing.
+fn drv_prov_raw_hash(world : World, path : String) -> String {
+  match fs_read(world, path + ".rawsha") {
+    Ok(s) => if drv_is_obj_sha256_hex(s) { s } else { "" }
+    Err(_) => ""
+  }
+}
+
+///| The reusable cache entry is always a bare module. With no explicit
+///| destination, publish the delivered bytes separately and pin them for run.
+fn drv_prov_wasm_output(
+  world : World,
+  inputs : Option[DrvProv],
+  bare : String,
+  raw_hash : String,
+  output : String,
+  syms : Bool,
+  cache : String,
+  pin : DrvCasPinSession,
+  keep : Array[String],
+) -> Result[String, String] {
+  let mut dest = output
+  if inputs is Some(p) {
+    let module = fs_read(world, bare)?
+    let layer = if raw_hash == "" { drv_sha256_str(module) } else { raw_hash }
+    let text = drv_prov_manifest(p, "wasm32", "", "", layer)?
+    let bytes = match prov_wasm_append(module, text) {
+      Some(b) => b
+      None => return Err("invalid Wasm module for provenance")
+    }
+    if dest == "" {
+      let name = "prov_" + drv_sha256_str(bytes) + ".wasm"
+      let key = "provbin:" + name
+      fs_mkdir_p(world, cache + "/prov")
+      dest = cache + "/prov/" + name
+      let tmp = drv_tmp_path(dest, drv_tmp_tag(world, dest))
+      fs_write(world, tmp, bytes)?
+      let status = drv_cas_publish_file_pinned_status(world, cache, drv_cas_effective_exec_pin(pin), [key], tmp, dest)
+      if status == 1 {
+        keep.push(key)
+        drv_cas_record_and_evict_pinned(world, cache, key, fs_size(world, dest), pin)
+      } else if status == 0 && pin.handoff is Some(cp) {
+        cp.temp_files.push(tmp)
+        if syms { cp.temp_files.push(tmp + ".syms") }
+        dest = tmp
+      } else if status < 0 || !drv_publish_tmp(world, tmp, dest, true) {
+        fs_remove(world, tmp)
+        return Err("cannot publish Wasm module with provenance")
+      }
+    } else {
+      drv_ensure_parent_dir(world, dest)
+      if !drv_write_text_atomic(world, dest, bytes) { return Err("cannot write Wasm module with provenance") }
+    }
+  } else if dest == "" || dest == bare {
+    return Ok(bare)
+  } else {
+    let _ = drv_copy_file(world, bare, dest)?
+  }
+  if syms && dest != bare {
+    let _ = drv_copy_file(world, bare + ".syms", dest + ".syms")?
+  }
+  Ok(dest)
+}

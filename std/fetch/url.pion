@@ -1,0 +1,444 @@
+///| std/fetch URLs: absolute `http` / `https` URLs (RFC 3986 subset) and
+///| relative-reference resolution for `Location` headers.
+
+import "http"
+
+/// A parsed absolute `http` / `https` URL. `host` is lowercase and holds an
+/// IPv6 literal without its brackets; `port` is the effective port (80 / 443
+/// when the URL names none); `target` is the request target (path plus `?query`,
+/// at least `/`, bytes outside ASCII percent-encoded, fragment removed);
+/// `username` / `password` are the percent-decoded userinfo (`""` when absent).
+pub struct Url {
+  pub scheme : String
+  pub host : String
+  pub port : Int
+  pub target : String
+  pub username : String
+  pub password : String
+  pub has_userinfo : Bool
+}
+
+/// Offset of the last byte `c` in `s`, or -1.
+fn last_byte(s : String, c : Int) -> Int {
+  let mut i = s.length() - 1
+  while i >= 0 {
+    if s.code_unit_at(i) == c {
+      return i
+    }
+    i = i - 1
+  }
+  -1
+}
+
+fn url_err(msg : String) -> String {
+  msg
+}
+
+fn is_alpha(c : Int) -> Bool {
+  (c >= 97 && c <= 122) || (c >= 65 && c <= 90)
+}
+
+fn is_digit(c : Int) -> Bool {
+  c >= 48 && c <= 57
+}
+
+fn hex_val(c : Int) -> Int {
+  if c >= 48 && c <= 57 {
+    c - 48
+  } else if c >= 97 && c <= 102 {
+    c - 87
+  } else if c >= 65 && c <= 70 {
+    c - 55
+  } else {
+    -1
+  }
+}
+
+fn hex_upper(n : Int) -> Char {
+  if n < 10 {
+    (48 + n).unsafe_to_char()
+  } else {
+    (55 + n).unsafe_to_char()
+  }
+}
+
+/// `%XX`-decodes `s` (`+` stays `+`); a malformed escape is an error.
+fn percent_decode(s : String) -> Result[String, String] {
+  if !s.contains("%") {
+    return Ok(s)
+  }
+  let sb = StringBuilder()
+  let n = s.length()
+  let mut i = 0
+  while i < n {
+    let c = s.code_unit_at(i)
+    if c == 37 {
+      if i + 2 >= n || hex_val(s.code_unit_at(i + 1)) < 0 || hex_val(s.code_unit_at(i + 2)) < 0 {
+        return Err("malformed percent escape in userinfo")
+      }
+      let v = hex_val(s.code_unit_at(i + 1)) * 16 + hex_val(s.code_unit_at(i + 2))
+      if v == 0 {
+        return Err("NUL byte in userinfo")
+      }
+      sb.write_byte(v.to_byte())
+      i = i + 3
+    } else {
+      sb.write_byte(c.to_byte())
+      i = i + 1
+    }
+  }
+  Ok(sb.to_string())
+}
+
+/// Rejects control bytes (CR, LF, NUL, ...) and spaces anywhere in a URL.
+fn check_url_bytes(s : String) -> Result[Unit, String] {
+  let mut i = 0
+  while i < s.length() {
+    let c = s.code_unit_at(i)
+    if c <= 32 || c == 127 {
+      return Err(url_err("control byte or space at offset " + i.to_string()))
+    }
+    i = i + 1
+  }
+  Ok(())
+}
+
+/// Percent-encodes bytes outside printable ASCII and the characters a request
+/// target may not carry raw (`"`, `<`, `>`, `\`, `^`, backquote, `{`, `|`, `}`).
+fn encode_target(t : String) -> String {
+  let mut need = false
+  let mut i = 0
+  while i < t.length() {
+    let c = t.code_unit_at(i)
+    if c >= 127 || c <= 32 || c == 34 || c == 60 || c == 62 || c == 92 || c == 94 || c == 96 ||
+    c == 123 || c == 124 || c == 125 {
+      need = true
+      break
+    }
+    i = i + 1
+  }
+  if !need {
+    return t
+  }
+  let b = t.to_bytes()
+  let sb = StringBuilder()
+  let mut j = 0
+  while j < b.length() {
+    let c = b[j].to_int()
+    if c >= 127 || c <= 32 || c == 34 || c == 60 || c == 62 || c == 92 || c == 94 || c == 96 ||
+    c == 123 || c == 124 || c == 125 {
+      sb.write_char('%')
+      sb.write_char(hex_upper(c / 16))
+      sb.write_char(hex_upper(c % 16))
+    } else {
+      sb.write_byte(c.to_byte())
+    }
+    j = j + 1
+  }
+  sb.to_string()
+}
+
+fn valid_reg_name(h : String) -> Bool {
+  if h.length() == 0 || h.length() > 253 {
+    return false
+  }
+  let mut i = 0
+  while i < h.length() {
+    let c = h.code_unit_at(i)
+    if !(is_alpha(c) || is_digit(c) || c == 45 || c == 46 || c == 95) {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+fn valid_ipv6(h : String) -> Bool {
+  if h.length() < 2 || !h.contains(":") {
+    return false
+  }
+  let mut i = 0
+  while i < h.length() {
+    let c = h.code_unit_at(i)
+    if !(hex_val(c) >= 0 || c == 58 || c == 46) {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+fn parse_port(s : String) -> Result[Int, String] {
+  if s.length() == 0 || s.length() > 5 {
+    return Err(url_err("invalid port `" + s + "`"))
+  }
+  let mut v = 0
+  let mut i = 0
+  while i < s.length() {
+    let c = s.code_unit_at(i)
+    if !is_digit(c) {
+      return Err(url_err("invalid port `" + s + "`"))
+    }
+    v = v * 10 + (c - 48)
+    i = i + 1
+  }
+  if v < 1 || v > 65535 {
+    return Err(url_err("port out of range `" + s + "`"))
+  }
+  Ok(v)
+}
+
+/// Default port of `scheme` (80 for `http`, 443 for `https`).
+pub fn default_port(scheme : String) -> Int {
+  if scheme == "https" {
+    443
+  } else {
+    80
+  }
+}
+
+/// Splits `authority` (`[userinfo@]host[:port]`) into a `Url` with `target`.
+fn parse_authority(scheme : String, authority : String, target : String) -> Result[Url, String] {
+  let at = last_byte(authority, 64)
+  let userinfo = if at >= 0 { authority.slice(0, at) } else { "" }
+  let hostport = if at >= 0 { authority.slice(at + 1, authority.length()) } else { authority }
+  let mut user = ""
+  let mut pass = ""
+  if at >= 0 {
+    let colon = userinfo.index_of(":")
+    let u_raw = if colon >= 0 { userinfo.slice(0, colon) } else { userinfo }
+    let p_raw = if colon >= 0 { userinfo.slice(colon + 1, userinfo.length()) } else { "" }
+    user = match percent_decode(u_raw) {
+      Ok(v) => v
+      Err(e) => return Err(url_err(e))
+    }
+    pass = match percent_decode(p_raw) {
+      Ok(v) => v
+      Err(e) => return Err(url_err(e))
+    }
+  }
+  let mut host = ""
+  let mut port_s = ""
+  if hostport.starts_with("[") {
+    let close = hostport.index_of("]")
+    if close < 0 {
+      return Err(url_err("unterminated IPv6 literal in `" + hostport + "`"))
+    }
+    host = hostport.slice(1, close)
+    if !valid_ipv6(host) {
+      return Err(url_err("invalid IPv6 literal `" + host + "`"))
+    }
+    let rest = hostport.slice(close + 1, hostport.length())
+    if rest.length() > 0 {
+      if !rest.starts_with(":") {
+        return Err(url_err("unexpected `" + rest + "` after IPv6 literal"))
+      }
+      port_s = rest.slice(1, rest.length())
+    }
+  } else {
+    let colon = last_byte(hostport, 58)
+    if colon >= 0 {
+      host = hostport.slice(0, colon)
+      port_s = hostport.slice(colon + 1, hostport.length())
+    } else {
+      host = hostport
+    }
+    if !valid_reg_name(host) {
+      return Err(url_err("invalid host `" + host + "`"))
+    }
+  }
+  let port = if port_s.length() == 0 { default_port(scheme) } else { parse_port(port_s)? }
+  Ok(Url::{
+    scheme: scheme,
+    host: http::ascii_lower(host),
+    port: port,
+    target: target,
+    username: user,
+    password: pass,
+    has_userinfo: at >= 0,
+  })
+}
+
+/// Index of the first of `/`, `?` or `#` in `s` at or after `from`, or `s.length()`.
+fn authority_end(s : String, from : Int) -> Int {
+  let mut i = from
+  while i < s.length() {
+    let c = s.code_unit_at(i)
+    if c == 47 || c == 63 || c == 35 {
+      return i
+    }
+    i = i + 1
+  }
+  s.length()
+}
+
+fn strip_fragment(s : String) -> String {
+  let h = s.index_of("#")
+  if h >= 0 {
+    s.slice(0, h)
+  } else {
+    s
+  }
+}
+
+/// Parses an absolute `http://` or `https://` URL: host name, IPv4 or
+/// bracketed IPv6 literal, optional port, path and query; the fragment is
+/// dropped. Spaces and control bytes (CR, LF, NUL, ...) are rejected, as are
+/// other schemes and an empty host.
+pub fn parse_url(s : String) -> Result[Url, String] {
+  check_url_bytes(s)?
+  let sep = s.index_of("://")
+  if sep <= 0 {
+    return Err(url_err("not an absolute http:// or https:// URL"))
+  }
+  let scheme = http::ascii_lower(s.slice(0, sep))
+  if scheme != "http" && scheme != "https" {
+    return Err(url_err("unsupported scheme `" + scheme + "` (want http or https)"))
+  }
+  let a0 = sep + 3
+  let a1 = authority_end(s, a0)
+  let authority = s.slice(a0, a1)
+  let rest = strip_fragment(s.slice(a1, s.length()))
+  let target = if rest.length() == 0 {
+    "/"
+  } else if rest.starts_with("?") {
+    "/" + rest
+  } else {
+    rest
+  }
+  parse_authority(scheme, authority, encode_target(target))
+}
+
+/// `host` as it appears in a URL authority / `Host` header (IPv6 bracketed).
+pub fn url_host_literal(u : Url) -> String {
+  if u.host.contains(":") {
+    "[" + u.host + "]"
+  } else {
+    u.host
+  }
+}
+
+/// `host[:port]` for the `Host` header (the port only when not the default).
+pub fn url_host_header(u : Url) -> String {
+  if u.port == default_port(u.scheme) {
+    url_host_literal(u)
+  } else {
+    url_host_literal(u) + ":" + u.port.to_string()
+  }
+}
+
+/// `scheme://host[:port]` (no userinfo).
+pub fn url_origin(u : Url) -> String {
+  u.scheme + "://" + url_host_header(u)
+}
+
+/// The URL without its userinfo: `scheme://host[:port]target`.
+pub fn url_to_string(u : Url) -> String {
+  url_origin(u) + u.target
+}
+
+fn path_of(target : String) -> String {
+  let q = target.index_of("?")
+  if q >= 0 {
+    target.slice(0, q)
+  } else {
+    target
+  }
+}
+
+/// RFC 3986 §5.2.4 `remove_dot_segments` on an absolute path.
+fn remove_dot_segments(path : String) -> String {
+  let segs = path.split("/")
+  let out : Array[String] = []
+  let mut i = 1
+  while i < segs.length() {
+    let sg = segs[i]
+    let last = i == segs.length() - 1
+    if sg == "." || sg == ".." {
+      if sg == ".." && out.length() > 0 {
+        let _ = out.pop()
+      }
+      if last {
+        out.push("")
+      }
+    } else {
+      out.push(sg)
+    }
+    i = i + 1
+  }
+  "/" + out.join("/")
+}
+
+/// Resolves a `Location` value against `base` (RFC 3986 §5.2): absolute
+/// `http(s)` URLs, scheme-relative `//host/...`, absolute paths, queries and
+/// relative paths. The result keeps no userinfo from `base`.
+pub fn resolve_url(base : Url, location : String) -> Result[Url, String] {
+  // Control bytes are refused anywhere (also leading / trailing CR, LF);
+  // only spaces and tabs around the value are optional whitespace.
+  let mut k = 0
+  while k < location.length() {
+    let c = location.code_unit_at(k)
+    if (c < 32 && c != 9) || c == 127 {
+      return Err(url_err("control byte in Location at offset " + k.to_string()))
+    }
+    k = k + 1
+  }
+  let loc0 = trim_ows(location)
+  let loc = encode_target(strip_fragment(loc0))
+  // A scheme is ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ) ":" before any `/?#`.
+  let mut i = 0
+  let mut has_scheme = false
+  while i < loc.length() {
+    let c = loc.code_unit_at(i)
+    if c == 58 {
+      has_scheme = i > 0
+      break
+    }
+    if !(is_alpha(c) || (i > 0 && (is_digit(c) || c == 43 || c == 45 || c == 46))) {
+      break
+    }
+    i = i + 1
+  }
+  if has_scheme {
+    return parse_url(loc)
+  }
+  if loc.starts_with("//") {
+    return parse_url(base.scheme + ":" + loc)
+  }
+  let target = if loc.length() == 0 {
+    base.target
+  } else if loc.starts_with("/") {
+    let q = loc.index_of("?")
+    if q >= 0 {
+      remove_dot_segments(loc.slice(0, q)) + loc.slice(q, loc.length())
+    } else {
+      remove_dot_segments(loc)
+    }
+  } else if loc.starts_with("?") {
+    path_of(base.target) + loc
+  } else {
+    let bp = path_of(base.target)
+    let slash = last_byte(bp, 47)
+    let dir = if slash >= 0 { bp.slice(0, slash + 1) } else { "/" }
+    let q = loc.index_of("?")
+    if q >= 0 {
+      remove_dot_segments(dir + loc.slice(0, q)) + loc.slice(q, loc.length())
+    } else {
+      remove_dot_segments(dir + loc)
+    }
+  }
+  Ok(Url::{
+    scheme: base.scheme,
+    host: base.host,
+    port: base.port,
+    target: target,
+    username: "",
+    password: "",
+    has_userinfo: false,
+  })
+}
+
+/// True when `a` and `b` share scheme, host and port.
+pub fn same_origin(a : Url, b : Url) -> Bool {
+  a.scheme == b.scheme && a.host == b.host && a.port == b.port
+}

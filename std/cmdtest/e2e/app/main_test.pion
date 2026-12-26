@@ -1,0 +1,391 @@
+///| End-to-end tests of the `cmdtest_demo` CLI through `std/cmdtest`: the
+///| executable comes from `[test] build_bin = true` (`PION_TEST_BIN`).
+import "cmdtest"
+import "os"
+import "proc"
+
+test "--help prints usage and exits 0" (w : World) {
+  cmdtest::bin(w)
+  .arg("--help")
+  .output(w)
+  .assert_success()
+  .assert_stdout_eq("usage: cmdtest_demo <command> [args...]\ncommands: echo, env, cwd, cat, fail, spin, flood, time, blocks, noread, tree, serve\n")
+  .assert_stderr_eq("")
+}
+
+test "unknown subcommand exits 2 with a message" (w : World) {
+  cmdtest::bin(w)
+  .arg("frobnicate")
+  .output(w)
+  .assert_code(2)
+  .assert_failure()
+  .assert_stdout_eq("")
+  .assert_stderr_contains("unknown command `frobnicate`")
+}
+
+test "argv is passed verbatim" (w : World) {
+  cmdtest::bin(w)
+  .args(["echo", "two words", "", "-n", "参数 ✓", "a\"b\\c", "$HOME", "*"])
+  .output(w)
+  .assert_success()
+  .assert_stdout_eq("two words\n\n-n\n参数 ✓\na\"b\\c\n$HOME\n*\n")
+}
+
+test "environment set, removed and cleared" (w : World) {
+  cmdtest::bin(w).args(["env", "CMDTEST_X"]).env("CMDTEST_X", "环境 ✓ =").output(w)
+  .assert_stdout_eq("CMDTEST_X=环境 ✓ =\n")
+  cmdtest::bin(w).args(["env", "CMDTEST_X"]).env("CMDTEST_X", "1").env_remove("CMDTEST_X").output(w)
+  .assert_stdout_eq("CMDTEST_X unset\n")
+  cmdtest::bin(w).args(["env", "CMDTEST_X"]).env_remove("CMDTEST_X").env("CMDTEST_X", "back").output(w)
+  .assert_stdout_eq("CMDTEST_X=back\n")
+  cmdtest::bin(w).args(["env", "PATH"]).env_clear().output(w)
+  .assert_stdout_eq("PATH unset\n")
+  cmdtest::bin(w).args(["env", "ONLY"]).env_clear().env("ONLY", "kept").output(w)
+  .assert_stdout_eq("ONLY=kept\n")
+}
+
+test "cwd is set for the child only" (w : World) {
+  let d = cmdtest::temp_dir(w, "cwd")
+  let real = private_var(d.path)
+  let o = cmdtest::bin(w).arg("cwd").current_dir(d.path).output(w).assert_success()
+  assert(o.stdout_text() == real + "\n" || o.stdout_text() == d.path + "\n", o.stdout_text())
+  match cmdtest::bin(w).arg("cwd").current_dir(d.path + "/missing").run(w) {
+    Ok(o2) => assert(o2.code != 0, "a missing cwd ran the program: " + o2.stdout_text())
+    Err(e) => assert(e.message.contains("cannot start"), e.message)
+  }
+  d.close(w)
+  d.close(w)
+  assert(!fs_exists(w, d.path))
+}
+
+fn private_var(p : String) -> String {
+  // macOS temp dirs live behind the /var -> /private/var link.
+  if p.starts_with("/var/") { "/private" + p } else { p }
+}
+
+test "stdin bytes reach the child and stdin is closed" (w : World) {
+  cmdtest::bin(w).arg("cat").stdin_str("hello\nstdin ✓").output(w)
+  .assert_success()
+  .assert_stdout_eq("hello\nstdin ✓")
+  .assert_stderr_eq("read 15 bytes\n")
+  // Empty stdin: closed right away, `cat` sees EOF instead of hanging.
+  cmdtest::bin(w).arg("cat").timeout_ms(20000).output(w).assert_success().assert_stderr_eq("read 0 bytes\n")
+  // 256 KiB, more than a pipe buffer, while the child echoes it back.
+  let big = Bytes::new(262144)
+  let mut i = 0
+  while i < big.length() {
+    big[i] = (97 + i % 26).to_byte()
+    i = i + 1
+  }
+  let o = cmdtest::bin(w).arg("cat").stdin(big).output(w).assert_success()
+  assert(o.stdout.length() == 262144)
+  assert(o.stdout == big)
+}
+
+test "exit code and stderr of a failing command" (w : World) {
+  let o = cmdtest::bin(w).args(["fail", "7", "boom"]).output(w).assert_code(7).assert_stderr_eq("boom\n")
+  assert(o.code == 7 && o.signal == 0 && !o.timed_out)
+  cmdtest::bin(w).args(["fail", "0", "quiet"]).output(w).assert_success()
+}
+
+test "large interleaved stdout and stderr do not deadlock" (w : World) {
+  let o = cmdtest::bin(w).arg("flood").output(w).assert_success()
+  assert(o.stdout.length() == 2048 * 1024, o.stdout.length().to_string())
+  // `io_eprintln` ends lines with `\r\n` on Windows consoles and pipes.
+  let err = o.stderr_text()
+  assert(err.length() == 2048 * 1025, err.length().to_string())
+}
+
+test "a hung child is killed at the deadline" (w : World) {
+  let t0 = clock_now_ms(w)
+  let o = cmdtest::bin(w).arg("spin").timeout_ms(300).output(w)
+  assert(o.timed_out)
+  assert(o.code == -1)
+  assert(clock_now_ms(w) - t0 < 20000L)
+}
+
+test "a silent stderr costs nothing while stdout streams" (w : World) {
+  // 200 x 64 KiB on stdout with stderr open and silent: a reader that waited
+  // on stderr after every stdout chunk would take >= 2 s here.
+  let t0 = clock_now_ms(w)
+  let o = cmdtest::bin(w).args(["blocks", "200"]).output(w).assert_success().assert_stderr_eq("")
+  let ms = clock_now_ms(w) - t0
+  assert(o.stdout.length() == 200 * 65536, o.stdout.length().to_string())
+  assert(ms < 1500L, "took " + ms.to_string() + " ms")
+}
+
+test "1 MiB of stdin to a child that never reads it ends at the deadline" (w : World) {
+  let t0 = clock_now_ms(w)
+  let o = cmdtest::bin(w).arg("noread").stdin(Bytes::new(1048576)).timeout_ms(500).output(w)
+  assert(o.timed_out, "no timeout")
+  assert(o.code == -1)
+  // Whatever arrived before the deadline is kept (how much depends on the
+  // machine, so only its shape is checked).
+  assert(o.stdout.length() == 0 || o.stdout_text().starts_with("busy\n"), "garbled output")
+  assert(clock_now_ms(w) - t0 < 20000L, "the deadline did not bound the stdin write")
+}
+
+test "the deadline kills the whole process tree" (w : World) {
+  // 3 s: ample for the child to start its grandchild and print its pid on a
+  // loaded runner; the deadline then kills both.
+  let o = cmdtest::bin(w).arg("tree").timeout_ms(3000).output(w)
+  assert(o.timed_out, "no timeout")
+  // The grandchild's own "spinning" may come first: find the pid line.
+  let out = o.stdout_text()
+  let mut line = ""
+  for l in out.split("\n") {
+    if l.starts_with("grandchild ") {
+      line = l
+    }
+  }
+  assert(line.starts_with("grandchild "), out)
+  let pid = match line.view(11, line.length()).to_string().trim().to_int() {
+    Some(p) => p
+    None => panic("no pid in " + out)
+  }
+  assert(pid > 0)
+  match proc::pid_wait_exit(w, pid, 10000) {
+    Ok(gone) => assert(gone, "grandchild " + pid.to_string() + " survived the kill")
+    Err(e) => panic(e)
+  }
+}
+
+test "what a command leaves in its process group dies with it, unless kept" (w : World) {
+  if os::is_windows() {
+    io_println(w, "SKIPPED: leftover process group (the commands are POSIX shell)")
+    return
+  }
+  let script = "sleep 30 </dev/null >/dev/null 2>&1 & echo $!"
+  for keep in [false, true] {
+    let row = if keep { "kill_group_on_reap(false)" } else { "the default" }
+    let c = cmdtest::cmd("/bin/sh").args(["-c", script])
+    let o = (if keep { c.kill_group_on_reap(false) } else { c }).output(w).assert_code(0)
+    let pid = o.stdout_text().trim().to_int().unwrap_or(0)
+    assert(pid > 0, row + ": no pid in " + o.stdout_text())
+    let gone = match proc::pid_wait_exit(w, pid, if keep { 300 } else { 5000 }) {
+      Ok(g) => g
+      Err(e) => panic(e)
+    }
+    assert(gone != keep, row + ": the background sleep " + (if gone { "was killed" } else { "runs on" }))
+    if keep {
+      let _ = proc::pid_signal(w, pid, proc::SIGKILL)
+    }
+  }
+  // background(): started by proc::start, reaped by Running::wait.
+  let o = cmdtest::cmd("/bin/sh").args(["-c", script]).background(w).wait(w).assert_code(0)
+  let pid = o.stdout_text().trim().to_int().unwrap_or(0)
+  assert(pid > 0, "background: no pid in " + o.stdout_text())
+  match proc::pid_wait_exit(w, pid, 5000) {
+    Ok(gone) => assert(gone, "background: the sleep " + pid.to_string() + " runs on")
+    Err(e) => panic(e)
+  }
+}
+
+test "a grandchild holding stdout does not hold output() or wait() past the command's exit" (w : World) {
+  if os::is_windows() {
+    io_println(w, "SKIPPED: grandchild holding stdout (the commands are POSIX shell)")
+    return
+  }
+  // The grandchild (sleep) inherits stdout and keeps it open for 30 s.
+  let script = "sleep 30 & echo $!"
+  let check_gone = fn(row : String, out : String) -> Unit {
+    let pid = out.trim().to_int().unwrap_or(0)
+    assert(pid > 0, row + ": no pid in " + out)
+    match proc::pid_wait_exit(w, pid, 5000) {
+      Ok(gone) => assert(gone, row + ": the sleep " + pid.to_string() + " runs on")
+      Err(e) => panic(e)
+    }
+  }
+  let t0 = proc::monotonic_ms(w)
+  let o = cmdtest::cmd("/bin/sh").args(["-c", script]).timeout_ms(10000).output(w).assert_code(0)
+  let took = proc::monotonic_ms(w) - t0
+  assert(took < 3000L, "output: took " + took.to_string() + " ms")
+  check_gone("output", o.stdout_text())
+  let t1 = proc::monotonic_ms(w)
+  let o2 = cmdtest::cmd("/bin/sh").args(["-c", script]).timeout_ms(10000).background(w).wait(w).assert_code(0)
+  let took2 = proc::monotonic_ms(w) - t1
+  assert(took2 < 3000L, "background wait: took " + took2.to_string() + " ms")
+  check_gone("background wait", o2.stdout_text())
+  // Kept: the pipe stays open, so the run lasts until its deadline.
+  let t2 = proc::monotonic_ms(w)
+  let o3 = cmdtest::cmd("/bin/sh").args(["-c", script]).kill_group_on_reap(false).timeout_ms(1000).output(w)
+  let took3 = proc::monotonic_ms(w) - t2
+  assert(o3.timed_out && took3 >= 900L, "kept: timed_out " + o3.timed_out.to_string() + " after " + took3.to_string() + " ms")
+}
+
+test "a missing program is an Err, not a hang" (w : World) {
+  match cmdtest::cmd("/nonexistent/cmdtest-no-such-program").run(w) {
+    Ok(o) => assert(o.code != 0, "spawn of a missing program reported success")
+    Err(e) => assert(e.message.contains("cannot start"), e.message)
+  }
+}
+
+test "snapshot with redactions" (w : World) {
+  let o = cmdtest::bin(w).arg("time").output(w).assert_success()
+  let rules = [
+    cmdtest::Redaction::Pattern("cmdtest_demo-[0-9]+", "cmdtest_demo-[pid]"),
+    cmdtest::Redaction::Pattern("[0-9]+ ms", "[n] ms"),
+  ]
+  cmdtest::assert_snapshot(w, "time", o.stdout_text(), rules)
+  cmdtest::bin(w).arg("bogus").output(w).assert_snapshot(w, "unknown-command", [])
+}
+
+test "snapshot mismatch, missing file and update mode" (w : World) {
+  let d = cmdtest::temp_dir(w, "snap")
+  let p = d.join("s.snap")
+  match cmdtest::snapshot_check(w, p, "a\nb\n", [], false) {
+    Err(e) => assert(e.contains("does not exist") && e.contains("PION_UPDATE_SNAPSHOTS=1"), e)
+    Ok(_) => panic("missing snapshot accepted")
+  }
+  let updated = cmdtest::snapshot_check(w, p, "a\r\nb 12 ms\n", [cmdtest::Redaction::Pattern("[0-9]+ ms", "N ms")], true)
+  assert(updated is Ok(_))
+  assert(fs_read(w, p) is Ok("a\nb N ms\n"))
+  assert(cmdtest::snapshot_check(w, p, "a\nb 999 ms\n", [cmdtest::Redaction::Pattern("[0-9]+ ms", "N ms")], false) is Ok(_))
+  match cmdtest::snapshot_check(w, p, "a\nc\n", [], false) {
+    Err(e) => assert(e.contains("differs") && e.contains("-b N ms\n+c\n"), e)
+    Ok(_) => panic("mismatching snapshot accepted")
+  }
+  assert(cmdtest::snapshot_check(w, "", "x", [], false) is Err(_))
+  assert(!fs_exists(w, p + ".tmp"))
+  d.close(w)
+}
+
+test "concurrent snapshot updates never collide" (w : World) {
+  let d = cmdtest::temp_dir(w, "snap-race")
+  let p = d.join("race.snap")
+  let fails = AtomicInt::new(0)
+  scope(w, fn(s : Scope) -> Unit {
+    let mut t = 0
+    while t < 8 {
+      let tag = t.to_string()
+      spawn(s, fn() -> Unit {
+        let mut k = 0
+        while k < 25 {
+          match cmdtest::snapshot_check(w, p, "writer " + tag + "\n", [], true) {
+            Ok(_) => ()
+            Err(_) => {
+              let _ = fails.fetch_add(1)
+            }
+          }
+          k = k + 1
+        }
+      })
+      t = t + 1
+    }
+  })
+  assert(fails.load() == 0, fails.load().to_string() + " concurrent updates failed")
+  let got = match fs_read(w, p) {
+    Ok(t) => t
+    Err(e) => panic(e)
+  }
+  assert(got.starts_with("writer ") && got.ends_with("\n") && got.length() <= 10, got)
+  let names = fs_list_dir(w, d.path)
+  assert(names.length() == 1, "leftover temp files: " + names.length().to_string())
+  d.close(w)
+}
+
+test "package directories: own and by name" (w : World) {
+  let own = cmdtest::test_pkg_dir(w)
+  assert(own.ends_with("app"), own)
+  assert(cmdtest::test_pkg_dir_of(w, "cmdtest_demo") == own)
+  assert(cmdtest::test_bin_path_of(w, "cmdtest_demo") == cmdtest::test_bin_path(w))
+}
+
+test "line diff" {
+  assert(cmdtest::diff_lines("a\nb\n", "a\nb\n") == "")
+  let d = cmdtest::diff_lines("1\n2\n3\n4\n5\n6\n7\n8\n9\n", "1\n2\n3\n4\nX\n6\n7\n8\n9\n")
+  assert(d == "--- expected\n+++ actual\n@@ -2 +2 @@\n 2\n 3\n 4\n-5\n+X\n 6\n 7\n 8\n", d)
+  let t = cmdtest::diff_lines("x", "x\n")
+  assert(t.contains("trailing newline differs"), t)
+  let e = cmdtest::diff_lines("", "new\n")
+  assert(e == "--- expected\n+++ actual\n@@ -1 +1 @@\n+new\n", e)
+}
+
+test "line diff of large texts compares only the changed middle" {
+  let sa = StringBuilder()
+  let sb = StringBuilder()
+  let mut i = 0
+  while i < 20000 {
+    sa.write_string("line " + i.to_string() + "\n")
+    sb.write_string((if i == 12345 { "changed" } else { "line " + i.to_string() }) + "\n")
+    i = i + 1
+  }
+  let d = cmdtest::diff_lines(sa.to_string(), sb.to_string())
+  assert(d == "--- expected\n+++ actual\n@@ -12343 +12343 @@\n line 12342\n line 12343\n line 12344\n-line 12345\n+changed\n line 12346\n line 12347\n line 12348\n", d)
+  // Entirely different large texts fall back to a first-difference summary.
+  let big = cmdtest::diff_lines(sa.to_string(), sb.to_string().replace("line", "LINE"))
+  assert(big.contains("first difference at line 1:"), big)
+}
+
+test "redactions apply in order, empty literal is a no-op" {
+  let rules = [
+    cmdtest::Redaction::Literal("", "X"),
+    cmdtest::Redaction::Literal("/tmp/abc", "[tmp]"),
+    cmdtest::Redaction::Pattern("[0-9]+", "N"),
+  ]
+  assert(cmdtest::redact("/tmp/abc/f1 took 25 ms", rules) == "[tmp]/fN took N ms")
+}
+
+test "normalize_newlines" {
+  assert(cmdtest::normalize_newlines("a\r\nb\r\n\r") == "a\nb\n\r")
+}
+
+test "a background command: ready line, signal, wait" (w : World) {
+  let r = cmdtest::bin(w).arg("serve").timeout_ms(30000).background(w)
+  assert(r.pid > 0, "pid")
+  let ready = r.wait_for_line(w, "ready")
+  assert(ready == "ready pid=" + r.pid.to_string(), ready)
+  r.signal(w, proc::SIGTERM)
+  let o = r.wait(w)
+  if os::is_windows() {
+    // No signals: SIGTERM ends the process group's Job (128 + 15).
+    o.assert_code(143)
+  } else {
+    o.assert_success().assert_stdout_eq("booting\nready pid=" + r.pid.to_string() + "\nbye 15\n")
+  }
+}
+
+test "eight background commands at once, each with its own environment" (w : World) {
+  let rs : Array[cmdtest::Running] = []
+  let mut i = 0
+  while i < 8 {
+    rs.push(cmdtest::bin(w).arg("serve").env("CMDTEST_N", i.to_string()).timeout_ms(30000).background(w))
+    i = i + 1
+  }
+  for r in rs {
+    let _ = r.wait_for_line(w, "ready")
+  }
+  for r in rs {
+    r.signal(w, proc::SIGTERM)
+  }
+  for r in rs {
+    let o = r.wait(w)
+    assert(o.stdout_text().starts_with("booting\nready"), o.stdout_text())
+  }
+}
+
+test "wait_until a file a background command writes" (w : World) {
+  let dir = cmdtest::temp_dir(w, "bg")
+  let flag = dir.join("up.flag")
+  let r = cmdtest::bin(w).args(["serve", flag]).timeout_ms(30000).background(w)
+  let appeared = cmdtest::wait_until(w, 20000, fn() -> Bool { fs_exists(w, flag) })
+  assert(appeared, "flag file never appeared")
+  r.signal(w, proc::SIGTERM)
+  let _ = r.wait(w)
+  dir.close(w)
+}
+
+test "read_line reports the end of stdout, and the deadline kills a silent command" (w : World) {
+  let r = cmdtest::bin(w).args(["echo", "one", "two"]).background(w)
+  let first = r.read_line(w)
+  assert(first == Some("one"), "line 1")
+  let second = r.read_line(w)
+  assert(second == Some("two"), "line 2")
+  let end = r.read_line(w)
+  assert(end is None, "end of stdout")
+  r.wait(w).assert_success().assert_stdout_eq("one\ntwo\n")
+  let s = cmdtest::bin(w).arg("serve").timeout_ms(500).background(w)
+  let _ = s.wait_for_line(w, "ready")
+  let o = s.wait(w)
+  assert(o.timed_out, "the deadline ended it")
+}

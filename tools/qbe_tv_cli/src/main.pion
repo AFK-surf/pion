@@ -1,0 +1,442 @@
+///| `qbe-tv`: translation validation of QBE's SSA optimisations.
+///|
+///|   qbe-tv --trace <dump> [--strict]
+///|       `<dump>` is the stderr of `qbe -d MGK` (or `-d MG`). For every
+///|       function the snapshot `After load elimination` is validated
+///|       directly against `After GCM` with the strict checker `validate_fn`
+///|       (the whole GVN + `simplcfg` + GCM pipeline in one step), then, when
+///|       the dump has it (`-d K`), `After GCM` against `After rotate fusion`
+///|       (jump threading, if-conversion, `bitopt` and rotate fusion in one
+///|       step); refinement composes, so both together validate `After load
+///|       elimination` -> `After rotate fusion`. When slot coalescing killed
+///|       or fused slots, `Slot coalescing` -> `After GCM` is validated
+///|       instead and the function counts as skipped; so does a function
+///|       whose counted loops were expanded between two `After GCM`
+///|       snapshots (that step is not validated).
+///|   qbe-tv --pair <before.ssa> <after.ssa> [--strict]
+///|       Every function of `<before.ssa>` against the function of the same
+///|       name in `<after.ssa>`.
+///|
+///| Prints one line per function and `validated=N skipped=M rejected=K`;
+///| exits 1 when something is rejected, 2 under `--strict` when something is
+///| skipped, 0 otherwise.
+
+import "qbe_tv" as tv
+
+pub fn fail_str(e : tv::TvFail) -> String {
+  match e {
+    .BadSrc(c) => "malformed source (code " + c.to_string() + ")"
+    .BadTgt(c) => "malformed target (code " + c.to_string() + ")"
+    .SrcAvail(b) => "source initialisation certificate fails at block " + b.to_string()
+    .TgtAvail(b) => "target initialisation certificate fails at block " + b.to_string()
+    .SrcFacts(b) => "source branch facts fail at block " + b.to_string()
+    .EffectMismatch(s, t) => "side effects differ (src block " + s.to_string() + ", tgt block " + t.to_string() + ")"
+    .EffectConflict(t) => "target effect matched twice (tgt block " + t.to_string() + ")"
+    .TermMismatch(s, t) => "terminators differ (src block " + s.to_string() + ", tgt block " + t.to_string() + ")"
+    .CondMismatch(s, t) => "branch conditions differ (src block " + s.to_string() + ", tgt block " + t.to_string() + ")"
+    .RetMismatch(s, t) => "return values differ (src block " + s.to_string() + ", tgt block " + t.to_string() + ")"
+    .PhiUnmapped(b, d) => "target phi without source counterpart (tgt block " + b.to_string() + ", temp " + d.to_string() + ")"
+    .PhiConflict(d) => "target temp " + d.to_string() + " gets two values"
+    .PhiArmMismatch(b, d) => "phi argument differs (tgt block " + b.to_string() + ", temp " + d.to_string() + ")"
+    .PhiScope(b, d) => "phi value not stable over its block (tgt block " + b.to_string() + ", temp " + d.to_string() + ")"
+    .UnknownValue(d) => "no symbolic value for target temp " + d.to_string()
+    .WorkLimit(n) => "exploration limit reached (" + n.to_string() + ")"
+    .CertRejected(n) => "certificate rejected by verify_cert (check " + n.to_string() + ")"
+  }
+}
+
+///| Outcome of one pair: 0 validated, 1 skipped, 2 rejected, with a reason.
+pub struct PairResult {
+  status : Int
+  msg : String
+}
+
+fn temp_name(nm : Names, t : Int) -> String {
+  if t >= 0 && t < nm.temp_names.length() {
+    "%" + nm.temp_names[t]
+  } else {
+    "#" + t.to_string()
+  }
+}
+
+pub fn run_pair(
+  world : World,
+  sl : Array[String],
+  s0 : Int,
+  s1 : Int,
+  tl : Array[String],
+  t0 : Int,
+  t1 : Int,
+) -> PairResult {
+  run_pair_mode(world, sl, s0, s1, tl, t0, t1, false)
+}
+
+fn count_phis(f : tv::Func) -> Int {
+  let mut n = 0
+  for b in f.blocks {
+    n = n + b.phis.length()
+  }
+  n
+}
+
+fn count_loads(f : tv::Func) -> Int {
+  let mut n = 0
+  for b in f.blocks {
+    for i in b.insts {
+      match i {
+        .Load(_, _, _, _, _) => n = n + 1
+        _ => ()
+      }
+    }
+  }
+  n
+}
+
+///| `load` selects the load-elimination checker (`tv::validate_load_fn`,
+///| `After SSA construction` -> `After load elimination`): the source keeps
+///| as temporaries exactly the names it uses, every name only the target
+///| uses is target-only.
+pub fn run_pair_mode(
+  world : World,
+  sl : Array[String],
+  s0 : Int,
+  s1 : Int,
+  tl : Array[String],
+  t0 : Int,
+  t1 : Int,
+  load : Bool,
+) -> PairResult {
+  let nm = names_new()
+  let ps = match parse_fn(nm, sl, s0, s1) {
+    Ok(p) => p
+    Err(e) =>
+    return PairResult::{ status: if is_unsupported(e) { 1 } else { 2 }, msg: "source: " + e }
+  }
+  let nsrc = nm.temp_names.length()
+  let pt = match parse_fn(nm, tl, t0, t1) {
+    Ok(p) => p
+    Err(e) =>
+    return PairResult::{ status: if is_unsupported(e) { 1 } else { 2 }, msg: "target: " + e }
+  }
+  if load {
+    let src = tv::Func::{ nparams: ps.func.nparams, ntemps: nsrc, blocks: ps.func.blocks }
+    let tgt = finish(nm, pt.func)
+    // `load.c` inserts phis (and loads in their predecessors) when it
+    // forwards across a join: outside the checker, counted as skipped.
+    if count_phis(tgt) > count_phis(src) || count_loads(tgt) > count_loads(src) {
+      return PairResult::{ status: 1, msg: "phi insertion across a join (outside the load checker)" }
+    }
+    if tv::validate_load_fn(src, tgt) {
+      return PairResult::{ status: 0, msg: "ok" }
+    }
+    let c = tv::load_fail_code(src, tgt)
+    let msg = if c == 1 {
+      "malformed source"
+    } else if c == 2 {
+      "block counts differ"
+    } else if c < 65536 {
+      let r = c % 8
+      (if r == 3 { "terminators" } else { "phis" }) + " differ (block " + (c / 8).to_string() + ")"
+    } else {
+      "load forwarding not proved (block " + (c / 65536 / 8).to_string() + ", target instruction " + (c % 65536).to_string() + ")"
+    }
+    return PairResult::{ status: 2, msg: msg }
+  }
+  let src = finish(nm, ps.func)
+  let tgt = finish(nm, pt.func)
+  match env_get(world, "QBE_TV_DEBUG") {
+    Some(v) =>
+    if v == ps.name {
+      let tr = tv::debug_walk_trace(src, tgt)
+      let sb = StringBuilder()
+      for x in tr {
+        sb.write_string(" " + x.to_string())
+      }
+      io_eprintln(world, "trace " + ps.name + ":" + sb.to_string())
+    }
+    None => ()
+  }
+  match tv::validate_fn_diag(src, tgt) {
+    .Valid => PairResult::{ status: 0, msg: "ok" }
+    .Rejected(e) => {
+      let extra = match e {
+        .PhiUnmapped(_, d) => " " + temp_name(nm, d)
+        .PhiConflict(d) => " " + temp_name(nm, d)
+        .PhiArmMismatch(_, d) => " " + temp_name(nm, d)
+        .PhiScope(_, d) => " " + temp_name(nm, d)
+        .UnknownValue(d) => " " + temp_name(nm, d)
+        _ => ""
+      }
+      PairResult::{ status: 2, msg: fail_str(e) + extra }
+    }
+  }
+}
+
+///| One `function ... { ... }` snapshot of a `qbe -d MG` dump.
+struct Snap {
+  fname : String
+  title : String
+  start : Int
+  end : Int
+}
+
+fn find_snap(snaps : Array[Snap], fname : String, title : String) -> Int {
+  let mut i = 0
+  while i < snaps.length() {
+    if snaps[i].fname == fname && snaps[i].title == title {
+      return i
+    }
+    i = i + 1
+  }
+  -1
+}
+
+///| Index of the last snapshot `title` of `fname`, or -1.
+fn find_last_snap(snaps : Array[Snap], fname : String, title : String) -> Int {
+  let mut r = -1
+  let mut i = 0
+  while i < snaps.length() {
+    if snaps[i].fname == fname && snaps[i].title == title {
+      r = i
+    }
+    i = i + 1
+  }
+  r
+}
+
+///| `sums K/F/T`: slots killed or fused by coalescing.
+fn coalesce_changed(line : String) -> Bool {
+  let t = line.trim()
+  if !t.starts_with("sums ") {
+    return false
+  }
+  let body = t.slice(5, t.length())
+  let sp = body.index_of(" ")
+  let nums = if sp >= 0 { body.slice(0, sp) } else { body }
+  let parts = nums.split("/")
+  if parts.length() < 2 {
+    return true
+  }
+  parts[0] != "0" || parts[1] != "0"
+}
+
+struct Tally {
+  counts : Array[Int]
+}
+
+fn report(world : World, ty : Tally, name : String, status : Int, detail : String) -> Unit {
+  ty.counts[status] = ty.counts[status] + 1
+  let tag = if status == 0 {
+    "VALIDATED"
+  } else if status == 1 {
+    "SKIPPED"
+  } else {
+    "REJECTED"
+  }
+  io_println(world, tag + " " + name + (if detail.length() > 0 { ": " + detail } else { "" }))
+}
+
+fn run_trace(world : World, path : String, ty : Tally) -> Bool {
+  let text = match fs_read(world, path) {
+    Ok(t) => t
+    Err(e) => {
+      io_eprintln(world, "qbe-tv: cannot read " + path + ": " + e)
+      return false
+    }
+  }
+  let lines = text.split("\n")
+  let mut snaps : Array[Snap] = []
+  let mut fnames : Array[String] = []
+  let mut changed : Array[String] = []
+  let mut cur_fn = ""
+  let mut cur_title = ""
+  let mut i = 0
+  while i < lines.length() {
+    let l = lines[i]
+    if l.starts_with("**** Function ") && l.ends_with(" ****") {
+      cur_fn = l.slice(14, l.length() - 5)
+      fnames.push(cur_fn)
+      cur_title = ""
+    } else if l.starts_with("> ") {
+      cur_title = l.trim()
+    } else if cur_title == "> Slot coalescing:" && l.trim().starts_with("sums ") {
+      if coalesce_changed(l) {
+        changed.push(cur_fn)
+      }
+    } else if l.starts_with("function ") {
+      let e = find_fn_end(lines, i)
+      if e < 0 {
+        io_eprintln(world, "qbe-tv: unterminated function in " + cur_fn)
+        return false
+      }
+      snaps.push(Snap::{ fname: cur_fn, title: cur_title, start: i, end: e })
+      i = e
+    }
+    i = i + 1
+  }
+  for f in fnames {
+    let le = find_snap(snaps, f, "> After load elimination:")
+    let sc = find_snap(snaps, f, "> Slot coalescing:")
+    let gc = find_snap(snaps, f, "> After GCM:")
+    if le < 0 || gc < 0 {
+      report(world, ty, f, 1, "missing snapshots (run qbe -d MGK)")
+      continue
+    }
+    let mut changed_slots = false
+    for c in changed {
+      if c == f {
+        changed_slots = true
+      }
+    }
+    let mut worst = 0
+    let mut detail = ""
+    let mut src = le
+    if sc >= 0 && changed_slots {
+      // Slot coalescing is outside the validated subset: start after it.
+      src = sc
+      worst = 1
+      detail = "load->coalesce: skipped (slot coalescing killed or fused slots); "
+    }
+    // `-d N`: the window starts at `After SSA construction` (`load.c`).
+    let sa = find_snap(snaps, f, "> After SSA construction:")
+    if sa >= 0 {
+      let r0 = run_pair_mode(world, lines, snaps[sa].start, snaps[sa].end, lines, snaps[le].start, snaps[le].end, true)
+      if r0.status > worst {
+        worst = r0.status
+      }
+      detail = detail + "ssa->load: " + r0.msg + "; "
+    }
+    let r = run_pair(world, lines, snaps[src].start, snaps[src].end, lines, snaps[gc].start, snaps[gc].end)
+    if r.status > worst {
+      worst = r.status
+    }
+    detail = detail + "load->gcm: " + r.msg
+    let rf = find_snap(snaps, f, "> After rotate fusion:")
+    if rf >= 0 {
+      // `main.c`: counted loops may be expanded (then GVN / GCM run again)
+      // between the first and the last `After GCM`; that step is not
+      // validated, the rest of the window is.
+      let gl = find_last_snap(snaps, f, "> After GCM:")
+      if gl != gc && worst < 1 {
+        worst = 1
+        detail = detail + "; gcm->gcm: skipped (counted loops expanded)"
+      }
+      let r2 = run_pair(world, lines, snaps[gl].start, snaps[gl].end, lines, snaps[rf].start, snaps[rf].end)
+      if r2.status > worst {
+        worst = r2.status
+      }
+      detail = detail + "; gcm->rotate fusion: " + r2.msg
+    }
+    report(world, ty, f, worst, if worst == 0 { "" } else { detail })
+  }
+  true
+}
+
+///| (name, start, end) of every function of a `.ssa` file.
+fn ssa_functions(lines : Array[String]) -> Array[Snap] {
+  let mut out : Array[Snap] = []
+  let mut i = 0
+  while i < lines.length() {
+    let t = lines[i].trim()
+    let k = t.index_of("function ")
+    if k >= 0 && (k == 0 || t.starts_with("export ") || t.starts_with("weak ")) && t.ends_with("{") {
+      let e = find_fn_end(lines, i)
+      if e < 0 {
+        return out
+      }
+      let d = t.index_of("$")
+      let lp = t.index_of("(")
+      let name = if d >= 0 && lp > d { t.slice(d + 1, lp) } else { "?" }
+      out.push(Snap::{ fname: name, title: "", start: i, end: e })
+      i = e
+    }
+    i = i + 1
+  }
+  out
+}
+
+fn run_pairs(world : World, before : String, after : String, ty : Tally, load : Bool) -> Bool {
+  let bt = match fs_read(world, before) {
+    Ok(t) => t
+    Err(e) => {
+      io_eprintln(world, "qbe-tv: cannot read " + before + ": " + e)
+      return false
+    }
+  }
+  let at = match fs_read(world, after) {
+    Ok(t) => t
+    Err(e) => {
+      io_eprintln(world, "qbe-tv: cannot read " + after + ": " + e)
+      return false
+    }
+  }
+  let bl = bt.split("\n")
+  let al = at.split("\n")
+  let bf = ssa_functions(bl)
+  let af = ssa_functions(al)
+  for f in bf {
+    let mut j = -1
+    let mut k = 0
+    while k < af.length() {
+      if af[k].fname == f.fname {
+        j = k
+      }
+      k = k + 1
+    }
+    if j < 0 {
+      report(world, ty, f.fname, 2, "missing in " + after)
+      continue
+    }
+    let r = run_pair_mode(world, bl, f.start, f.end, al, af[j].start, af[j].end, load)
+    report(world, ty, f.fname, r.status, if r.status == 0 { "" } else { r.msg })
+  }
+  true
+}
+
+fn usage(world : World) -> Int {
+  io_eprintln(world, "usage: qbe-tv --trace <qbe -d NMGK dump> [--strict]\n       qbe-tv --pair <before.ssa> <after.ssa> [--strict] [--load]")
+  64
+}
+
+pub fn main(world : World) -> Int {
+  let args = world_args(world)
+  let mut strict = false
+  let mut load = false
+  let mut pos : Array[String] = []
+  let mut i = 1
+  while i < args.length() {
+    if args[i] == "--strict" {
+      strict = true
+    } else if args[i] == "--load" {
+      load = true
+    } else {
+      pos.push(args[i])
+    }
+    i = i + 1
+  }
+  if pos.length() < 2 {
+    return usage(world)
+  }
+  let ty = Tally::{ counts: [0, 0, 0] }
+  let ok = if pos[0] == "--trace" && pos.length() == 2 {
+    run_trace(world, pos[1], ty)
+  } else if pos[0] == "--pair" && pos.length() == 3 {
+    run_pairs(world, pos[1], pos[2], ty, load)
+  } else {
+    return usage(world)
+  }
+  if !ok {
+    return 3
+  }
+  io_println(
+    world,
+    "validated=" + ty.counts[0].to_string() + " skipped=" + ty.counts[1].to_string() + " rejected=" + ty.counts[2].to_string(),
+  )
+  if ty.counts[2] > 0 {
+    return 1
+  }
+  if strict && ty.counts[1] > 0 {
+    return 2
+  }
+  0
+}

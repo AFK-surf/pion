@@ -1,0 +1,400 @@
+// The figures the page shows, each read from the benchmark's own result file (or site/data/builds.json) as the site
+// is generated: a source that lacks one fails the build.
+
+import "json"
+
+fn need_num(v : json::JsonValue, key : String, who : String) -> Result[Double, String] {
+  match json::obj_get(v, key) {
+    Some(x) =>
+    match num_of(x) {
+      Some(d) => Ok(d)
+      None => Err(who + "." + key + " is not a number")
+    }
+    None => Err(who + "." + key + " is missing")
+  }
+}
+
+fn need_obj(v : json::JsonValue, key : String, who : String) -> Result[json::JsonValue, String] {
+  match json::obj_get(v, key) {
+    Some(json::JObj(f)) => Ok(json::JObj(f))
+    _ => Err(who + "." + key + " is not an object")
+  }
+}
+
+fn need_arr(v : json::JsonValue, key : String, who : String) -> Result[Array[json::JsonValue], String] {
+  match json::obj_get(v, key) {
+    Some(json::JArr(a)) => Ok(a)
+    _ => Err(who + "." + key + " is not a list")
+  }
+}
+
+fn min_ms(rows : Array[json::JsonValue], bench : String, lang : String) -> Result[Double, String] {
+  for r in rows {
+    if get_str(r, "bench") == bench && get_str(r, "lang") == lang {
+      match json::obj_get(r, "min_ms") {
+        Some(json::JFloat(d)) => return Ok(d)
+        Some(json::JInt(n)) => return Ok(n.to_double())
+        _ => ()
+      }
+    }
+  }
+  Err("benchmarks/results/classic.linux-x86_64.json: no min_ms for " + bench + " in " + lang)
+}
+
+// The toml library of the loop built from clean against Go's and Rust's: the Pion side is the
+// same run in both pairs.
+pub struct TomlTriplet {
+  pub pion_s : Double
+  pub go_s : Double
+  pub rust_s : Double
+  pub pion_bytes : Double
+  pub go_bytes : Double
+  pub rust_bytes : Double
+}
+
+fn one_pair(pairs : Array[json::JsonValue], id : String, language : String, who : String) -> Result[json::JsonValue, String] {
+  let mut found : Option[json::JsonValue] = None
+  let mut n = 0
+  for p in pairs {
+    if get_str(p, "id") == id {
+      found = Some(p)
+      n += 1
+    }
+  }
+  if n != 1 {
+    return Err(who + ": expected exactly one " + id + " pair, found " + n.to_string())
+  }
+  let pair = match found {
+    Some(p) => p
+    None => return Err(who + ": missing " + id)
+  }
+  if get_str(pair, "package") != "toml" {
+    return Err(who + ": " + id + " is package \"" + get_str(pair, "package") + "\", expected \"toml\"")
+  }
+  if get_str(pair, "language") != language {
+    return Err(who + ": " + id + " language is \"" + get_str(pair, "language") + "\", expected \"" + language + "\"")
+  }
+  Ok(pair)
+}
+
+fn build_s(side : json::JsonValue, who : String) -> Result[Double, String] {
+  need_num(need_obj(side, "build_only_cold", who)?, "median_s", who + ".build_only_cold")
+}
+
+pub fn toml_triplet_of(loop_text : String) -> Result[TomlTriplet, String] {
+  let who = "benchmarks/results/ci-loop.linux-x86_64.json per_library"
+  let r = match json::parse(loop_text) {
+    Ok(v) => v
+    Err(e) => return Err(who + " is not JSON: " + e)
+  }
+  let pairs = need_arr(need_obj(r, "per_library", "ci-loop")?, "pairs", "ci-loop.per_library")?
+  let g = one_pair(pairs, "toml_go", "go", who)?
+  let rs = one_pair(pairs, "toml_rs", "rust", who)?
+  let gp = need_obj(g, "pion", who + ".toml_go")?
+  let rp = need_obj(rs, "pion", who + ".toml_rs")?
+  let go_other = need_obj(g, "other", who + ".toml_go")?
+  let rust_other = need_obj(rs, "other", who + ".toml_rs")?
+  let pion_s = build_s(gp, who + ".toml_go.pion")?
+  let pion_bytes = need_num(gp, "build_bytes_cold", who + ".toml_go.pion")?
+  if build_s(rp, who + ".toml_rs.pion")? != pion_s || need_num(rp, "build_bytes_cold", who + ".toml_rs.pion")? != pion_bytes {
+    return Err(who + ": the Pion side of toml_go and toml_rs differs; the three bars need one Pion run")
+  }
+  let t = TomlTriplet::{
+    pion_s,
+    go_s: build_s(go_other, who + ".toml_go.other")?,
+    rust_s: build_s(rust_other, who + ".toml_rs.other")?,
+    pion_bytes,
+    go_bytes: need_num(go_other, "build_bytes_cold", who + ".toml_go.other")?,
+    rust_bytes: need_num(rust_other, "build_bytes_cold", who + ".toml_rs.other")?,
+  }
+  if t.pion_s <= 0.0 || t.go_s <= 0.0 || t.rust_s <= 0.0 || t.pion_bytes <= 0.0 || t.go_bytes <= 0.0 || t.rust_bytes <= 0.0 {
+    return Err(who + ": a toml build time or build size is not positive")
+  }
+  Ok(t)
+}
+
+pub struct RaceRow {
+  pub lang : String
+  pub tool : String
+  pub ms : Double
+}
+
+// Three stripped programs of one language, added up, in bytes.
+pub struct SizeRow {
+  pub lang : String
+  pub bytes : Double
+}
+
+pub struct BuildData {
+  // One-line edit and cold build, in the order the page lists them (fastest first).
+  pub incr : Array[RaceRow]
+  pub cold : Array[RaceRow]
+  // Five checkouts of the same project built at once.
+  pub five : Array[RaceRow]
+  // Three stripped programs per language, added up; listed smallest first.
+  pub sizes : Array[SizeRow]
+}
+
+fn num_of(v : json::JsonValue) -> Option[Double] {
+  match v {
+    json::JFloat(d) => Some(d)
+    json::JInt(i) => Some(i.to_double())
+    _ => None
+  }
+}
+
+fn race_rows(v : json::JsonValue, key : String) -> Result[Array[RaceRow], String] {
+  let arr = match json::obj_get(v, key) {
+    Some(json::JArr(a)) => a
+    _ => return Err("build data: race." + key + " is not a list")
+  }
+  let rows : Array[RaceRow] = []
+  for r in arr {
+    match r {
+      json::JArr(c) =>
+      if c.length() == 3 {
+        let lang = match json::as_str(c[0]) {
+          Some(s) => s
+          None => return Err("build data: race." + key + " has a row without a language")
+        }
+        let tool = match json::as_str(c[1]) {
+          Some(s) => s
+          None => ""
+        }
+        let ms = match num_of(c[2]) {
+          Some(d) => d
+          None => return Err("build data: race." + key + " " + lang + " has no time")
+        }
+        if ms <= 0.0 {
+          return Err("build data: race." + key + " " + lang + " has a time that is not positive")
+        }
+        rows.push(RaceRow::{ lang, tool, ms })
+      } else {
+        return Err("build data: race." + key + " rows are [language, tool, ms]")
+      }
+      _ => return Err("build data: race." + key + " rows are [language, tool, ms]")
+    }
+  }
+  for want in ["Pion", "Go", "Rust"] {
+    match race_ms(rows, want) {
+      Some(_) => ()
+      None => return Err("build data: race." + key + " has no " + want)
+    }
+  }
+  Ok(rows)
+}
+
+pub fn race_ms(rows : Array[RaceRow], lang : String) -> Option[Double] {
+  for r in rows {
+    if r.lang == lang {
+      return Some(r.ms)
+    }
+  }
+  None
+}
+
+// The benchmark's language keys, as the page names them.
+fn lang_label(key : String) -> String {
+  if key == "c" {
+    "C"
+  } else if key == "moonbit" {
+    "MoonBit"
+  } else if key == "zig" {
+    "Zig"
+  } else if key == "rust" {
+    "Rust"
+  } else if key == "go" {
+    "Go"
+  } else if key == "pion" {
+    "Pion"
+  } else {
+    key
+  }
+}
+
+pub fn build_data_of(text : String, sizes_text : String) -> Result[BuildData, String] {
+  let v = match json::parse(text) {
+    Ok(v) => v
+    Err(e) => return Err("build data is not JSON: " + e)
+  }
+  let race = match json::obj_get(v, "race") {
+    Some(r) => r
+    None => return Err("build data: no race")
+  }
+  let incr = race_rows(race, "50k-incr")?
+  let cold = race_rows(race, "50k")?
+  let five = race_rows(race, "50k-five")?
+  // Sizes: the measured bytes (benchmarks/results/v2-sizes.darwin-arm64.json), every program's stripped binary,
+  // added up per language.
+  let suite = match json::parse(sizes_text) {
+    Ok(x) => x
+    Err(e) => return Err("benchmarks/results/v2-sizes.darwin-arm64.json is not JSON: " + e)
+  }
+  let list = match json::obj_get(suite, "binary_sizes") {
+    Some(json::JArr(a)) => a
+    _ => return Err("build data: v2_sizes.binary_sizes is not a list")
+  }
+  let rows : Array[SizeRow] = []
+  let counts : Array[Int] = []
+  for e in list {
+    let lang = lang_label(get_str(e, "lang"))
+    let b = match json::obj_get(e, "stripped_bytes") {
+      Some(x) =>
+      match num_of(x) {
+        Some(d) => d
+        None => return Err("build data: " + lang + " stripped_bytes is not a number")
+      }
+      None => return Err("build data: " + lang + " has no stripped_bytes")
+    }
+    let mut found = false
+    let mut i = 0
+    while i < rows.length() {
+      if rows[i].lang == lang {
+        rows[i] = SizeRow::{ lang, bytes: rows[i].bytes + b }
+        counts[i] = counts[i] + 1
+        found = true
+      }
+      i += 1
+    }
+    if !found {
+      rows.push(SizeRow::{ lang, bytes: b })
+      counts.push(1)
+    }
+  }
+  let mut i = 0
+  while i < rows.length() {
+    if counts[i] != 3 {
+      return Err("build data: " + rows[i].lang + " has " + counts[i].to_string() + " programs, the page adds up three")
+    }
+    i += 1
+  }
+  // Smallest first.
+  let sizes : Array[SizeRow] = []
+  let taken : Array[Bool] = []
+  for _ in rows {
+    taken.push(false)
+  }
+  while sizes.length() < rows.length() {
+    let mut best = -1
+    let mut i = 0
+    while i < rows.length() {
+      if !taken[i] && (best < 0 || rows[i].bytes < rows[best].bytes) {
+        best = i
+      }
+      i += 1
+    }
+    taken[best] = true
+    sizes.push(rows[best])
+  }
+  for want in ["Pion", "Rust", "Go"] {
+    match size_of(sizes, want) {
+      Some(_) => ()
+      None => return Err("build data: no size for " + want)
+    }
+  }
+  Ok(BuildData::{ incr, cold, five, sizes })
+}
+
+pub fn size_of(sizes : Array[SizeRow], lang : String) -> Option[SizeRow] {
+  for s in sizes {
+    if s.lang == lang {
+      return Some(s)
+    }
+  }
+  None
+}
+
+pub fn fmt_2dp(x : Double) -> String {
+  let h = (x * 100.0).round().to_int()
+  let c = h % 100
+  (h / 100).to_string() + "." + (if c < 10 { "0" } else { "" }) + c.to_string()
+}
+
+// ── What the page says of them ──────────────────────────────────────────────
+
+fn ms_text(ms : Double) -> String {
+  if ms >= 1000.0 { fmt_2dp(ms / 1000.0) + " s" } else { fmt_1dp(ms) + " ms" }
+}
+
+fn race_text(ms : Double) -> String {
+  if ms >= 1000.0 { fmt_2dp(ms / 1000.0) + " s" } else { ms.round().to_int().to_string() + " ms" }
+}
+
+fn need_ms(rows : Array[RaceRow], lang : String) -> Result[Double, String] {
+  match race_ms(rows, lang) {
+    Some(ms) => Ok(ms)
+    None => Err("build data: no " + lang)
+  }
+}
+
+// The race's times in the order of its rows, in ms.
+pub fn race_json(b : BuildData) -> Result[String, String] {
+  Ok("[" + fmt_1dp(need_ms(b.five, "Pion")?) + "," + fmt_1dp(need_ms(b.five, "Go")?) + "," + fmt_1dp(need_ms(b.five, "Rust")?) + "]")
+}
+
+pub fn render_race(b : BuildData) -> Result[String, String] {
+  let mut longest = 0.0
+  for lang in ["Pion", "Go", "Rust"] {
+    let ms = need_ms(b.five, lang)?
+    if ms > longest {
+      longest = ms
+    }
+  }
+  let sb = StringBuilder()
+  for lang in ["Pion", "Go", "Rust"] {
+    let ms = need_ms(b.five, lang)?
+    let share = (ms / longest * 10000.0).round().to_int()
+    let frac = share % 10000
+    let digits = (10000 + frac).to_string()
+    sb.write_string("          <div class=\"lane\" style=\"--at:" + (if share >= 10000 { "1" } else { "0." + digits.slice(1, 5) }) + "\"><span>" + lang + "</span><b>" + race_text(ms) + "</b><i></i></div>\n")
+  }
+  Ok(sb.to_string())
+}
+
+// One measure: its name in English and Chinese, then Pion's, Go's and Rust's.
+pub struct Figure {
+  pub en : String
+  pub zh : String
+  pub pion : String
+  pub go : String
+  pub rust : String
+}
+
+pub fn figures_of(b : BuildData, t : TomlTriplet, classic : String) -> Result[Array[Figure], String] {
+  let run = match json::parse(classic) {
+    Ok(v) => need_arr(v, "execution", "classic.linux-x86_64.json")?
+    Err(e) => return Err("classic.linux-x86_64.json is not JSON: " + e)
+  }
+  let start = fn(lang : String) -> Result[String, String] { Ok(fmt_2dp(min_ms(run, "hello_startup", lang)?) + " ms") }
+  let size = fn(lang : String) -> Result[String, String] {
+    match size_of(b.sizes, lang) {
+      Some(s) => {
+        let kb = s.bytes / 3.0 / 1024.0
+        Ok(if kb >= 1024.0 { fmt_1dp(kb / 1024.0) + " MB" } else { kb.round().to_int().to_string() + " KB" })
+      }
+      None => Err("v2-sizes: no " + lang)
+    }
+  }
+  let s = fn(x : Double) -> String { if x < 1.0 { (x * 1000.0).round().to_int().to_string() + " ms" } else { fmt_1dp(x) + " s" } }
+  // Binary units, as in benchmarks/README.md, to three digits.
+  let mb = fn(x : Double) -> String {
+    let m = x / 1024.0 / 1024.0
+    (if m >= 100.0 { m.round().to_int().to_string() } else if m >= 10.0 { fmt_1dp(m) } else { fmt_2dp(m) }) + " MB"
+  }
+  Ok([
+    Figure::{ en: "Change one line in 50,000", zh: "5 万行里改一行", pion: ms_text(need_ms(b.incr, "Pion")?), go: ms_text(need_ms(b.incr, "Go")?), rust: ms_text(need_ms(b.incr, "Rust")?) },
+    Figure::{ en: "Build all 50,000 lines", zh: "完整构建 5 万行", pion: ms_text(need_ms(b.cold, "Pion")?), go: ms_text(need_ms(b.cold, "Go")?), rust: ms_text(need_ms(b.cold, "Rust")?) },
+    Figure::{ en: "Build a library in clean CI", zh: "CI 里从零构建一个库", pion: s(t.pion_s), go: s(t.go_s), rust: s(t.rust_s) },
+    Figure::{ en: "Cache that build leaves", zh: "这次构建留下的缓存", pion: mb(t.pion_bytes), go: mb(t.go_bytes), rust: mb(t.rust_bytes) },
+    Figure::{ en: "Size of a small program", zh: "小程序的体积", pion: size("Pion")?, go: size("Go")?, rust: size("Rust")? },
+    Figure::{ en: "Start of a process", zh: "进程启动", pion: start("pion")?, go: start("go")?, rust: start("rust")? },
+  ])
+}
+
+pub fn render_figures(rows : Array[Figure]) -> String {
+  let sb = StringBuilder()
+  for f in rows {
+    sb.write_string("            <tr><th scope=\"row\" data-zh=\"" + f.zh + "\">" + f.en + "</th><td>" + f.pion + "</td><td>" + f.go + "</td><td>" + f.rust + "</td></tr>\n")
+  }
+  sb.to_string()
+}

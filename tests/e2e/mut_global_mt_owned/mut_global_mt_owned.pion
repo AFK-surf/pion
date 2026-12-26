@@ -1,0 +1,127 @@
+// Mutable `!Send` top-level globals stay owned by the main thread (tid 1)
+// after `pion_enter_mt()`: `E_NOT_SEND` keeps them off every `spawn`, so their
+// roots are not deep-frozen and objects later stored in them keep non-atomic RC.
+// Send / closure / read-only lookup globals are still frozen and read by workers.
+struct Node {
+  mut kids : Array[Node]
+  mut label : String
+  mut n : Int
+}
+
+struct Ui {
+  mut nodes : Array[Node]
+  mut gen : Int
+}
+
+let NODES : Array[Node] = []
+let REG : Map[String, Node] = Map([])
+let UI : Ui = Ui::{ nodes: [], gen: 0 }
+let NAMES : Array[String] = []
+pub let PUB_LOG : Array[String] = ["log-" + 0.to_string(), "log-" + 1.to_string()]
+let LUT : Array[Int] = [3, 1, 4, 1, 5, 9, 2, 6]
+let SHARED : String = "shared-" + 7.to_string()
+pub let HOLD : Array[String] = [SHARED, SHARED + "!"]
+let TOTAL : Mutex[Int] = Mutex::new(0)
+let SCALE : () -> Int = fn() -> Int { LUT[0] + LUT.length() }
+
+fn mk(depth : Int, i : Int) -> Node {
+  let n = Node::{ kids: [], label: "n" + i.to_string(), n: i }
+  if depth > 0 {
+    let mut k = 0
+    while k < 4 {
+      n.kids.push(mk(depth - 1, i * 4 + k))
+      k = k + 1
+    }
+  }
+  n
+}
+
+fn sum(n : Node) -> Int {
+  let mut s = n.n + n.label.length()
+  for k in n.kids {
+    s = s + sum(k)
+  }
+  s
+}
+
+fn frame(f : Int) -> Int {
+  NODES.clear()
+  UI.nodes = []
+  UI.gen = UI.gen + 1
+  let mut i = 0
+  while i < 6 {
+    let n = mk(3, i + f)
+    NODES.push(n)
+    UI.nodes.push(n.kids[i % 4])
+    REG.set("k" + (i % 4).to_string(), n)
+    i = i + 1
+  }
+  NAMES.push("f" + f.to_string())
+  let mut s = UI.gen
+  for n in NODES {
+    s = s + sum(n)
+  }
+  for n in UI.nodes {
+    s = s + n.n
+  }
+  match REG.get("k1") {
+    Some(n) => s + n.kids.length()
+    None => s
+  }
+}
+
+fn lut_sum() -> Int {
+  let mut t = 0
+  for x in LUT {
+    t = t + x
+  }
+  t + SHARED.length() + SCALE()
+}
+
+pub fn main(w : World) -> Int {
+  let first = frame(0)
+  let picked = PUB_LOG[1]
+  let ch : Channel[String] = Channel::new(4)
+  let _ = ch.send(PUB_LOG[0])
+  let _ = ch.send(HOLD[1])
+  ch.close()
+  let seen = AtomicInt::new(0)
+  scope(w, fn(s : Scope) -> Unit {
+    let mut wi = 0
+    while wi < 4 {
+      spawn(s, fn() -> Unit {
+        let mut r = 0
+        while r < 200 {
+          let _ = seen.fetch_add(lut_sum())
+          r = r + 1
+        }
+        TOTAL.update(fn(v : Int) -> Int { v + picked.length() })
+      })
+      wi = wi + 1
+    }
+    spawn(s, fn() -> Unit {
+      while true {
+        match ch.recv() {
+          Some(m) => { let _ = seen.fetch_add(m.length()) }
+          None => break
+        }
+      }
+    })
+  })
+  PUB_LOG.clear()
+  HOLD.clear()
+  HOLD.push(SHARED)
+  let mut tot = first
+  let mut f = 1
+  while f < 40 {
+    tot = tot + frame(f)
+    f = f + 1
+  }
+  PUB_LOG.push("done")
+  io_println(
+    w,
+    "mut_global_mt_owned tot=" + tot.to_string() + " seen=" + seen.load().to_string() + " total=" +
+    TOTAL.lock().to_string() + " names=" + NAMES.length().to_string() + " hold=" + HOLD[0] + " log=" + PUB_LOG[0],
+  )
+  0
+}

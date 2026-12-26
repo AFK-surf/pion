@@ -1,0 +1,244 @@
+///|
+// Fix-its of names that name nothing: a function, a value, a type or a path.
+// Each says what is written instead (the names other languages use), which
+// import is missing, or the nearest name there is.
+
+///|
+/// The nearest of `names`, each after `qual`: one letter off in a name of three
+/// letters, two in a longer one, none in a shorter one. As many as five that
+/// are equally near are all named, `sp_4` and `sp_6` for `sp_64`.
+fn nh_did_you_mean(name : String, names : Array[String], qual : String) -> Option[String] {
+  let n = name.length()
+  if n < 3 {
+    return None
+  }
+  let mut nearest = if n == 3 { 1 } else { 2 }
+  let near : Array[String] = []
+  for cand in names {
+    let d = levenshtein_dist(name, cand)
+    if d < nearest {
+      nearest = d
+      near.clear()
+    }
+    let said = "`" + qual + cand + "`"
+    if d == nearest && !near.contains(said) { near.push(said) }
+  }
+  if near.length() == 0 || near.length() > 5 {
+    return None
+  }
+  let last = near[near.length() - 1]
+  near.truncate(near.length() - 1)
+  Some("did you mean " + if near.length() == 0 { last } else { near.join(", ") + " or " + last } + "?")
+}
+
+///|
+fn nh_is_lower(name : String) -> Bool {
+  if name.length() == 0 {
+    return false
+  }
+  let c = str_code_at(name, 0)
+  c >= 97 && c <= 122
+}
+
+///|
+/// A call of a function that is not defined.
+fn tc_unknown_fn_hint(tc : TypeChecker, env : Env, name : String) -> String {
+  match name {
+    "println" | "print" | "printf" | "puts" =>
+    return "write `io_println(world, \"...\")`: printing takes the `World` that `main` or `test \"...\" (world : World)` is given"
+    "eprintln" | "eprint" =>
+    return "write `io_eprintln(world, \"...\")`: printing takes the `World` that `main` or `test \"...\" (world : World)` is given"
+    "assert_eq" => return "write `assert(a == b, \"...\")`"
+    "assert_true" | "expect" => return "write `assert(cond, \"...\")`"
+    "parse_int" | "parseInt" | "atoi" => return "write `s.to_int()` (it returns `Option[Int]`)"
+    "parse_double" | "parse_float" | "parseFloat" => return "write `s.to_double()` (it returns `Option[Double]`)"
+    "len" => return "write `xs.length()`"
+    "str" => return "write `x.to_string()` or `\"\\{x}\"`"
+    _ => ()
+  }
+  if str_arr_contains(tc_builtin_method_names(TInt), name) || str_arr_contains(tc_builtin_method_names(TDouble), name) {
+    return "call it as a method of its first argument: `x." + name + "(...)`"
+  }
+  nh_did_you_mean(name, nh_value_names(tc, env), "").unwrap_or("define `fn " + name + "` before calling it")
+}
+
+///|
+/// What an identifier can name here: locals, functions and top-level `let`s.
+fn nh_value_names(tc : TypeChecker, env : Env) -> Array[String] {
+  let names = tc.fns.keys()
+  names.extend(tc.consts.keys())
+  for b in env.sc.binds {
+    if !names.contains(b.name) { names.push(b.name) }
+  }
+  names
+}
+
+///|
+/// `b"abc"`, as Rust and Python write bytes.
+fn bytes_literal_fixit() -> String {
+  "write `\"...\".to_bytes()` (`\\xHH` is one byte), or an array of `b'a'`"
+}
+
+///|
+/// An identifier that is not declared.
+fn tc_unknown_ident_hint(tc : TypeChecker, env : Env, name : String) -> String {
+  match name {
+    "null" | "nil" | "undefined" => return "write `None` (of an `Option`)"
+    "this" => return "write `self`, the first parameter of a method"
+    "True" | "TRUE" => return "write `true`"
+    "False" | "FALSE" => return "write `false`"
+    _ => ()
+  }
+  nh_did_you_mean(name, nh_value_names(tc, env), "").unwrap_or("declare `" + name + "` before use")
+}
+
+///|
+/// A type that is not declared; `name` may be a path.
+fn tc_unknown_type_hint(tc : TypeChecker, name : String) -> String {
+  if has_qual_sep(name) {
+    let (qual, member) = qual_pair(name)
+    return tc_unknown_path_hint(tc, qual, member)
+  }
+  let meant = match name {
+    "string" | "str" | "Str" => "String"
+    "int" | "integer" | "Integer" | "Int32" | "i32" | "usize" | "Number" | "number" => "Int"
+    "long" | "Long" | "i64" => "Int64"
+    "double" | "f64" => "Double"
+    "float" | "f32" => "Float"
+    "bool" | "boolean" | "Boolean" => "Bool"
+    "char" | "Character" => "Char"
+    "byte" | "u8" | "UInt8" => "Byte"
+    "void" | "Void" => "Unit"
+    "Vec" | "List" | "ArrayList" => "Array"
+    "HashMap" | "Dict" | "Dictionary" | "Record" => "Map"
+    "Optional" | "Maybe" => "Option"
+    _ => {
+      let names = tc.structs.keys()
+      names.extend(tc.enums.keys())
+      return nh_did_you_mean(name, names, "").unwrap_or("declare `" + name + "` or check its spelling")
+    }
+  }
+  "did you mean `" + meant + "`?"
+}
+
+///|
+/// A path `qual::name` that names nothing. Package names begin with a small
+/// letter, so one that is not imported lacks its `import`.
+fn tc_unknown_path_hint(tc : TypeChecker, qual : String, name : String) -> String {
+  let path = qual + "::" + name
+  let names : Array[String] = []
+  match resolve_alias_pkg(tc, qual) {
+    Some(ipkg) => {
+      for n in ipkg.tc.fns.keys() {
+        if ipkg.tc.fns.get(n) is Some(f) && f.decl.is_pub { names.push(n) }
+      }
+      for n in ipkg.tc.structs.keys() {
+        if ipkg.tc.structs.get(n) is Some(s) && s.decl.is_pub { names.push(n) }
+      }
+      for n in ipkg.tc.enums.keys() {
+        if ipkg.tc.enums.get(n) is Some(e) && e.decl.is_pub { names.push(n) }
+      }
+      for n in ipkg.tc.consts.keys() {
+        if ipkg.tc.const_pub.get(n) is Some(true) { names.push(n) }
+      }
+    }
+    None => {
+      if nh_is_lower(qual) && !has_qual_sep(qual) {
+        for d in tc.diagnostics {
+          if d.code == "E_UNKNOWN_PACKAGE" && d.found == qual {
+            return "`" + qual + "` could not be imported: see `E_UNKNOWN_PACKAGE`"
+          }
+        }
+        return "add `import \"" + qual + "\"`: no package `" + qual + "` is imported here"
+      }
+      for k in tc.methods.keys() {
+        let (q, m) = qual_pair(k)
+        if q == qual { names.push(m) }
+      }
+      if qual == "Array" { names.extend(["new", "make", "with_capacity"]) }
+    }
+  }
+  nh_did_you_mean(name, names, qual + "::").unwrap_or("check `" + path + "` spelling")
+}
+
+///|
+/// `let fact = fn(n) { ... fact(n - 1) ... }`: `fact` is in scope after the `let`.
+fn closure_self_hint(name : String) -> String {
+  "a closure cannot call itself: write `fn " + name + "` at the top level, with what it captures as parameters"
+}
+
+///|
+/// `expr` is an `if` without an `else`, or a local that was given one: it has no
+/// value, whatever its block ends in. `base` is the fix-it for all else.
+fn tc_no_else_hint(tc : TypeChecker, env : Env, expr : Expr, base : String) -> String {
+  match expr {
+    EIf(_, _, None, _) => "an `if` without an `else` has no value: add `else { ... }`"
+    EIdent(name, _) =>
+      match env_lookup(env, name) {
+        Some(b) if tc.no_else_lets.contains(span_idx_lookup_base(tc.span_idx, b.decl_span)) =>
+          "`" + name + "` has no value: the `if` on line " + b.init_span.line.to_string() +
+          " has no `else`; add `else { ... }`"
+        _ => base
+      }
+    _ => base
+  }
+}
+
+///|
+/// As `tc_no_else_hint`, for the last expression of a function's body.
+fn tc_tail_hint(tc : TypeChecker, env : Env, body : Array[Stmt], base : String) -> String {
+  if body.length() == 0 {
+    return base
+  }
+  match body[body.length() - 1] {
+    SExpr(e, _) => tc_no_else_hint(tc, env, e, base)
+    _ => base
+  }
+}
+
+///|
+/// An argument of the wrong type; `raw` is its place among the `args` written.
+fn tc_arg_hint(
+  tc : TypeChecker,
+  env : Env,
+  args : Array[Expr],
+  raw : Int,
+  value : Expr,
+  found : Ty,
+  want : Ty,
+  into_hint : String,
+) -> String {
+  if raw >= 0 && args[raw] is ENamedArg(name, true, _, _) && want is TOption(elem) && ty_compat(elem, found) {
+    return "write `" + name + "=...`: `" + name + "?=` hands on a value that is an `Option` already"
+  }
+  let base = "pass a value of type `" + ty_to_string(want) + "`" + into_hint
+  tc_no_else_hint(tc, env, value, tc_shadow_hint(env, value, want, base))
+}
+
+///|
+/// `flag.set` without a call, where `set` is a method.
+fn tc_method_value_hint(tc : TypeChecker, env : Env, ty : Ty, obj : Expr, name : String) -> Option[String] {
+  let recv = match obj {
+    EIdent(n, _) => n
+    _ => "x"
+  }
+  let call = "`" + name + "` is a method: call it, `" + recv + "." + name
+  match method_params_for(tc, env, ty, name) {
+    Some(params) if params.length() > 0 && params[0].name == "self" => {
+      let names : Array[String] = []
+      let values : Array[String] = []
+      for i in 1..<params.length() {
+        let p = params[i]
+        // What may be left out is left out; `v~` is passed by its name.
+        if p.label_kind != 2 && p.default_expr is None {
+          names.push(p.name)
+          values.push(if p.label_kind == 1 { p.name + "=" + p.name } else { p.name })
+        }
+      }
+      let list = values.join(", ")
+      Some(call + "(" + list + ")`, or pass on `fn(" + names.join(", ") + ") { " + recv + "." + name + "(" + list + ") }`")
+    }
+    Some(_) => None
+    None => if tc_builtin_method_names(ty).contains(name) { Some(call + "(...)`") } else { None }
+  }
+}

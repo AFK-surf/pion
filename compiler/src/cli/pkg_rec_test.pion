@@ -1,0 +1,169 @@
+///|
+test "package record: staged beside the result, then kept in the package's .rec" (w : World) {
+  let d = unit_recs_test_dir(w)
+  let pin = drv_cas_pin_open(w, d + "/new")
+  let key = sha256_hex("pkg")
+  let staged = key + "\n" + PKG_REC_MAGIC + "Fa.pion\nQI fn\td\t0\t\nU 0\n"
+  let path = d + "/res.rec"
+  pkg_rec_stage(w, path, [], staged)
+  assert_eq(pkg_rec_staged(w, path), staged)
+  assert_true(!fs_exists(w, path), "left behind")
+  assert_eq(pkg_rec_staged(w, path), "")
+  let out = ["old"]
+  pkg_rec_stage(w, "", out, staged)
+  assert_eq(out, [staged])
+  let keys : Array[String] = []
+  let sizes : Array[Int64] = []
+  // Nothing staged: nothing written.
+  pkg_rec_save(w, d + "/new", pin, "", "k1", keys, sizes)
+  assert_eq(keys.length(), 0)
+  pkg_rec_save(w, d + "/new", pin, staged, "k1", keys, sizes)
+  pkg_rec_save(w, d + "/new", pin, staged, "k2", keys, sizes)
+  assert_eq(keys, ["usig:" + key, "usig:" + key])
+  let r = unit_recs_open(w, d + "/new", pin, key)
+  for k in ["k1", "k2"] {
+    assert_eq(unit_recs_get(r, k + ".asks").unwrap_or(""), PKG_REC_MAGIC + "Fa.pion\nQI fn\td\t0\t\nU 0\n")
+  }
+  drv_cas_pin_close(w, pin)
+  drv_rm_rf(w, d)
+}
+
+///|
+test "package record: the one that edits go out from outlasts theirs" (w : World) {
+  let d = unit_recs_test_dir(w)
+  let pin = drv_cas_pin_open(w, d + "/new")
+  let key = sha256_hex("pkg")
+  let keys : Array[String] = []
+  let sizes : Array[Int64] = []
+  let pad = unit_recs_test_body(100000) + "\n"
+  pkg_rec_save(w, d + "/new", pin, key + " \n" + PKG_REC_MAGIC + pad, "base", keys, sizes)
+  for i in 0..<12 {
+    pkg_rec_save(w, d + "/new", pin, key + " base.asks\n" + PKG_REC_MAGIC + pad, "edit" + i.to_string(), keys, sizes)
+    let order = unit_recs_open(w, d + "/new", pin, key).order
+    assert_eq([order[0], order[1]], ["edit" + i.to_string() + ".asks", "base.asks"])
+    assert_true(order.length() <= 6, "older ones go: " + order.join(" "))
+  }
+  drv_cas_pin_close(w, pin)
+  drv_rm_rf(w, d)
+}
+
+///|
+test "package record: the one that spares most units, then files, then the oldest" (w : World) {
+  let d = unit_recs_test_dir(w)
+  let pin = drv_cas_pin_open(w, d + "/new")
+  let names = ["a.pion", "b.pion"]
+  let now = [sha256_hex("a"), sha256_hex("b")]
+  let record = fn(units : String, a : String, b : String) -> String {
+    let sb = StringBuilder()
+    sb.write_string(PKG_REC_MAGIC)
+    for u in units.split(" ") { sb.write_string("K" + u + " 0 c\n") }
+    sb.write_string("C-\nF" + sha256_hex(a) + " a.pion\nF" + sha256_hex(b) + " b.pion\nU\n")
+    sb.to_string()
+  }
+  let want = ["\nKk1 ", "\nKk2 ", "\nKk3 "]
+  // Records newest first, and the one to go by.
+  let pick = fn(records : Array[String]) -> Int {
+    let r = unit_recs_open(w, d + "/none", pin, "")
+    for i, text in records { unit_recs_put(r, i.to_string() + ".asks", text) }
+    let name = pkg_rec_pick(r, want, now, names)
+    if name == "" { -1 } else { slice_str(name, 0, name.length() - 5).to_int().unwrap_or(-2) }
+  }
+  assert_eq(pick([]), -1)
+  assert_eq(pick([record("x k2 y", "z", "z"), record("k1 k2 y", "z", "z"), record("k1 x y", "a", "b")]), 1)
+  assert_eq(pick([record("k1 k2 y", "z", "z"), record("k1 k2 x", "a", "b"), record("k1 k2 z", "z", "b")]), 1)
+  assert_eq(pick([record("k1 k2 y", "z", "b"), record("k1 k2 x", "a", "z"), record("k1 x y", "a", "b")]), 1)
+  assert_eq(pick([record("x y z", "a", "b")]), -1)
+  assert_eq(pick(["asks v0\nKk1 0 c\n"]), -1)
+  drv_cas_pin_close(w, pin)
+  drv_rm_rf(w, d)
+}
+
+///|
+fn pkg_rec_test_files() -> (Array[String], Array[String]) {
+  let paths : Array[String] = []
+  let texts : Array[String] = []
+  for i in 0..<20 {
+    paths.push("f" + i.to_string() + ".pion")
+    texts.push("let K" + i.to_string() + " : Int = " + i.to_string() + "\npub fn f" + i.to_string() + "(n : Int) -> Int { n + K" + ((i + 11) % 20).to_string() + " }")
+  }
+  (paths, texts)
+}
+
+///|
+test "package record: a build goes by the one with most of its files, and names no broken one" (w : World) {
+  let d = unit_recs_test_dir(w)
+  let pin = drv_cas_pin_open(w, d + "/new")
+  let (paths, texts) = pkg_rec_test_files()
+  // The units of the package with the bodies of the files `edited` changed.
+  let units = fn(edited : Array[Int]) -> (PkgUnits, PkgNodeInput) {
+    let now = texts.copy()
+    for i in edited { now[i] = now[i].replace("n + K", "n - K") }
+    let (cr, _) = drv_tc(w, None, None, fn() { check_source_files_with_imports("p", paths, now, [], true) })
+    let node = pkg_node_input_new("p", "", [], paths, now)
+    let groups = qbe_pkg_groups(cr.pkg, cr.tc, true, "amd64_sysv", embed_table_empty())
+    (pkg_units_new(w, d + "/new", "fp", "env", node, cr, groups, embed_table_empty(), None), node)
+  }
+  let save = fn(edited : Array[Int], name : String, whole : Bool) -> Unit {
+    let (u, node) = units(edited)
+    for unit in 0..<u.made.length() { pkg_unit_made(u, unit, ["c"], false) }
+    let text = pkg_rec_text("fp", node, u, pkg_kept_new())
+    let cut = if whole { text.length() } else { drv_find_substr(text, "\nU", 0) + 1 }
+    pkg_rec_save(w, d + "/new", pin, slice_str(text, 0, cut), name, [], [])
+  }
+  let files = units([]).0.groups.files
+  // In one unit: an older version of the package, then what this build edits.
+  let far = [files[0][0], files[0][1]]
+  save(far, "far", true)
+  save([], "near", true)
+  let u = units([files[0][2]]).0
+  assert_eq(u.from, "near.asks")
+  assert_true(u.old.length() > 0, "taken")
+  // A record cut short has nothing to give, so it is not the one to keep.
+  drv_rm_rf(w, d + "/new/usig")
+  save([], "cut", false)
+  let v = units([]).0
+  assert_eq(v.from, "")
+  assert_eq(v.old.length(), 0)
+  drv_cas_pin_close(w, pin)
+  drv_rm_rf(w, d)
+}
+
+///|
+test "package record: a unit is taken only from a whole and sound record" (w : World) {
+  let (paths, texts) = pkg_rec_test_files()
+  let (cr, _) = drv_tc(w, None, None, fn() { check_source_files_with_imports("p", paths, texts, [], true) })
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let groups = qbe_pkg_groups(cr.pkg, cr.tc, true, "amd64_sysv", embed_table_empty())
+  let sources : Array[String] = []
+  for t in texts { sources.push(sha256_hex(t)) }
+  let keys = qbe_pkg_unit_keys(cr.pkg, cr.tc, "env", qbe_pkg_digests(paths, cr.pkg.files, sources, cas_sha256_hex), embed_table_empty())
+  let count = qbe_pkg_unit_count(groups)
+  let now = PkgUnits::{
+    groups, keys, names: paths, made: Array::make(count, ""), old: [], old_ids: [], old_sent: [], asks: qbe_pkg_old_asks([], [], false), from: "", recs_key: "",
+  }
+  let chunk = sha256_hex("chunk")
+  // The first unit's line has `flag`; the last file's line may be missing.
+  let taken = fn(flag : String, question : String, files : Int) -> Bool {
+    let sb = StringBuilder()
+    for u in 0..<count { sb.write_string("K" + (if u == 0 { qbe_pkg_unit_key(groups, keys, 0) } else { "-" }) + " " + flag + " " + chunk + "\n") }
+    sb.write_string("C" + keys.consts + "\n")
+    for i in 0..<files { sb.write_string("F" + sources[i] + " " + paths[i] + "\n") }
+    sb.write_string("Q" + question + "\nU 0\n")
+    for _ in 1..<count { sb.write_string("U\n") }
+    let fresh = qbe_pkg_groups(cr.pkg, cr.tc, true, "amd64_sysv", embed_table_empty())
+    pkg_unit_reuse(pkg_units_read(PkgUnits::{ ..now, groups: fresh }, sb.to_string()), 0, fn(_) { true }) is Some(_)
+  }
+  let order = "P\t" + slice_str(sha256_hex(cr.tc.const_init_order.join(" ")), 0, 32) + "\t\t"
+  assert_true(taken("0", order, 20) && taken("1", order, 20), "a sound record")
+  for flag in ["", "2", "x", "01"] { assert_true(!taken(flag, order, 20), "flag " + flag) }
+  for q in ["P", "Px", "P\t\t", order + "\t", "Px" + slice_str(order, 1, order.length())] { assert_true(!taken("0", q, 20), q) }
+  assert_true(!taken("0", order, 19), "a file is missing")
+}
+
+///|
+test "workspace chunk hits: the reach list is checked with its object" {
+  let (keys, paths) = drv_ws_split_hit_chunks("c", ["a", "b"], ["c/obj/b.o"], true)
+  assert_eq(keys, ["a"])
+  assert_eq(paths, ["c/obj/a.o", "c/ssa/a.reach"])
+  assert_eq(drv_ws_split_hit_chunks("c", ["a", "b"], ["c/obj/b.o"], false).1, ["c/obj/a.o"])
+}

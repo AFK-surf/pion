@@ -1,0 +1,225 @@
+// Adversarial matrix for builtin calls reading `mut` RC fields: each case lets
+// the builtin (or a later argument) release the object the read borrowed, then
+// reads it through a runtime string concatenation, so an unsound pin elision is
+// a heap-use-after-free under ASan.
+
+struct Node {
+  mut s : String
+  mut next : Option[Node]
+}
+
+struct H {
+  mut nodes : Array[Node]
+  mut fnodes : FixedArray[Node]
+  mut m : Map[String, Node]
+  mut aad : Bytes
+  mut s : String
+  mut strs : Array[String]
+  mut inner : Inner
+}
+
+struct Inner {
+  mut deep : Bytes
+  mut t : String
+}
+
+fn mk(tag : String, i : Int) -> String {
+  tag + "-" + i.to_string() + "-payload-0123456789abcdefghijklmnop"
+}
+
+fn rd(s : String) -> Int {
+  let t = s + "!"
+  t.length()
+}
+
+fn node(tag : String, i : Int) -> Node {
+  Node::{ s: mk(tag, i), next: Some(Node::{ s: mk(tag + "n", i), next: None }) }
+}
+
+fn mkh(i : Int) -> H {
+  H::{
+    nodes: [node("a", i), node("b", i)],
+    fnodes: FixedArray::from_array([node("f", i), node("g", i)]),
+    m: Map([("k", node("m", i))]),
+    aad: Bytes::new(4),
+    s: mk("s", i),
+    strs: [mk("x", i), mk("y", i)],
+    inner: Inner::{ deep: Bytes::new(4), t: mk("t", i) },
+  }
+}
+
+fn node_of(o : Option[Node], d : Node) -> Node {
+  match o {
+    Some(n) => n
+    None => d
+  }
+}
+
+// 1. Element store replacing the slot whose node owns the value passed in.
+fn c1(h : H) -> Int {
+  h.nodes[0] = node_of(h.nodes[0].next, h.nodes[1])
+  rd(h.nodes[0].s) + rd(h.nodes[0].s + h.inner.t)
+}
+
+// 2. `Map.set` likewise through the map slot.
+fn c2(h : H) -> Int {
+  h.m.set("k", node_of(h.m.get("k").unwrap_or(h.nodes[1]).next, h.nodes[1]))
+  rd(h.m.get("k").unwrap_or(h.nodes[1]).s)
+}
+
+// 3. `Array.set` storing a `mut` field into the array that releases its owner.
+fn c3(h : H) -> Int {
+  h.strs[0] = h.s
+  h.s = mk("c3", 3)
+  rd(h.strs[0]) + rd(h.s)
+}
+
+// 4. `Array.clear` / `Map.remove` over containers whose elements hold the field read later.
+fn c4(h : H) -> Int {
+  let r = rd(h.nodes[1].s)
+  h.nodes.clear()
+  h.m.remove("k")
+  r + h.nodes.length() + h.m.length()
+}
+
+// 5. Later argument rebinding the same `mut` field: hoisted before the read.
+fn replace_aad(h : H) -> Int {
+  h.aad = Bytes::new(6)
+  0
+}
+
+fn c5(h : H, buf : Bytes) -> Int {
+  let old = h.aad
+  for i in 0..<buf.length() { buf[i] = (i + 11).to_byte() }
+  buf.blit_to(h.aad, 0, replace_aad(h), 4)
+  // Exactly one destination (the old buffer the read saw, or the new one) holds
+  // the source bytes and the other stays zero; reading either after the call is
+  // a use-after-free under ASan if the old buffer was released early.
+  let mut in_old = 0
+  let mut in_new = 0
+  for i in 0..<4 {
+    if old[i].to_int() == i + 11 { in_old = in_old + 1 } else if old[i].to_int() != 0 { panic("c5: old buffer corrupted") }
+    if h.aad[i].to_int() == i + 11 { in_new = in_new + 1 } else if h.aad[i].to_int() != 0 { panic("c5: new buffer corrupted") }
+  }
+  if in_old + in_new != 4 || (in_old != 0 && in_new != 0) { panic("c5: blit_to split across buffers") }
+  h.aad.length() + old.length() + in_old * 100 + in_new
+}
+
+// 6. Chained `mut` fields with the chain rebound by a later argument.
+fn replace_inner(h : H) -> Int {
+  h.inner = Inner::{ deep: Bytes::new(5), t: mk("ri", 6) }
+  1
+}
+
+fn c6(h : H) -> Int {
+  let n = h.inner.deep.length() + replace_inner(h)
+  n + rd(h.inner.t)
+}
+
+// 7. `FixedArray.blit_to` releasing destination slots holding the source's elements.
+fn c7(h : H) -> Int {
+  h.fnodes.blit_to(h.fnodes, len=1, src_offset=1, dst_offset=0)
+  rd(h.fnodes[0].s) + rd(h.fnodes[1].s)
+}
+
+// 8. `let mut` rebinding of the root between builtin reads.
+fn c8(i : Int) -> Int {
+  let mut h = mkh(i)
+  let a = h.s.length()
+  h = mkh(i + 1)
+  a + rd(h.s) + h.strs.length()
+}
+
+// 9. `match` with many arms over a builtin result, all-`Never` arms skipped.
+fn c9(h : H, k : Int) -> Int {
+  match h.strs.length() + k {
+    0 => panic("never")
+    1 => rd(h.s)
+    2 => rd(h.strs[0])
+    _ => rd(h.inner.t)
+  }
+}
+
+// 10. More than 62 arms, an or-pattern and a field-reading builtin in each.
+fn c10(h : H, k : Int) -> Int {
+  match k % 70 {
+    0 | 1 => h.aad.length() + rd(h.s)
+    2 => rd(h.strs[0]) + h.inner.deep.length()
+    3 => rd(h.strs[1]) + h.inner.deep.length()
+    4 => rd(h.strs[0]) + h.inner.deep.length()
+    5 => rd(h.strs[1]) + h.inner.deep.length()
+    6 => rd(h.strs[0]) + h.inner.deep.length()
+    7 => rd(h.strs[1]) + h.inner.deep.length()
+    8 => rd(h.strs[0]) + h.inner.deep.length()
+    9 => rd(h.strs[1]) + h.inner.deep.length()
+    10 => rd(h.strs[0]) + h.inner.deep.length()
+    11 => rd(h.strs[1]) + h.inner.deep.length()
+    12 => rd(h.strs[0]) + h.inner.deep.length()
+    13 => rd(h.strs[1]) + h.inner.deep.length()
+    14 => rd(h.strs[0]) + h.inner.deep.length()
+    15 => rd(h.strs[1]) + h.inner.deep.length()
+    16 => rd(h.strs[0]) + h.inner.deep.length()
+    17 => rd(h.strs[1]) + h.inner.deep.length()
+    18 => rd(h.strs[0]) + h.inner.deep.length()
+    19 => rd(h.strs[1]) + h.inner.deep.length()
+    20 => rd(h.strs[0]) + h.inner.deep.length()
+    21 => rd(h.strs[1]) + h.inner.deep.length()
+    22 => rd(h.strs[0]) + h.inner.deep.length()
+    23 => rd(h.strs[1]) + h.inner.deep.length()
+    24 => rd(h.strs[0]) + h.inner.deep.length()
+    25 => rd(h.strs[1]) + h.inner.deep.length()
+    26 => rd(h.strs[0]) + h.inner.deep.length()
+    27 => rd(h.strs[1]) + h.inner.deep.length()
+    28 => rd(h.strs[0]) + h.inner.deep.length()
+    29 => rd(h.strs[1]) + h.inner.deep.length()
+    30 => rd(h.strs[0]) + h.inner.deep.length()
+    31 => rd(h.strs[1]) + h.inner.deep.length()
+    32 => rd(h.strs[0]) + h.inner.deep.length()
+    33 => rd(h.strs[1]) + h.inner.deep.length()
+    34 => rd(h.strs[0]) + h.inner.deep.length()
+    35 => rd(h.strs[1]) + h.inner.deep.length()
+    36 => rd(h.strs[0]) + h.inner.deep.length()
+    37 => rd(h.strs[1]) + h.inner.deep.length()
+    38 => rd(h.strs[0]) + h.inner.deep.length()
+    39 => rd(h.strs[1]) + h.inner.deep.length()
+    40 => rd(h.strs[0]) + h.inner.deep.length()
+    41 => rd(h.strs[1]) + h.inner.deep.length()
+    42 => rd(h.strs[0]) + h.inner.deep.length()
+    43 => rd(h.strs[1]) + h.inner.deep.length()
+    44 => rd(h.strs[0]) + h.inner.deep.length()
+    45 => rd(h.strs[1]) + h.inner.deep.length()
+    46 => rd(h.strs[0]) + h.inner.deep.length()
+    47 => rd(h.strs[1]) + h.inner.deep.length()
+    48 => rd(h.strs[0]) + h.inner.deep.length()
+    49 => rd(h.strs[1]) + h.inner.deep.length()
+    50 => rd(h.strs[0]) + h.inner.deep.length()
+    51 => rd(h.strs[1]) + h.inner.deep.length()
+    52 => rd(h.strs[0]) + h.inner.deep.length()
+    53 => rd(h.strs[1]) + h.inner.deep.length()
+    54 => rd(h.strs[0]) + h.inner.deep.length()
+    55 => rd(h.strs[1]) + h.inner.deep.length()
+    56 => rd(h.strs[0]) + h.inner.deep.length()
+    57 => rd(h.strs[1]) + h.inner.deep.length()
+    58 => rd(h.strs[0]) + h.inner.deep.length()
+    59 => rd(h.strs[1]) + h.inner.deep.length()
+    60 => rd(h.strs[0]) + h.inner.deep.length()
+    61 => rd(h.strs[1]) + h.inner.deep.length()
+    62 => rd(h.strs[0]) + h.inner.deep.length()
+    63 => rd(h.strs[1]) + h.inner.deep.length()
+    64 => rd(h.strs[0]) + h.inner.deep.length()
+    65 => rd(h.strs[1]) + h.inner.deep.length()
+    _ => h.strs.length()
+  }
+}
+
+pub fn main(world : World) -> Int {
+  let mut acc = 0
+  for i in 0..<4 {
+    let h = mkh(i)
+    acc = acc + c1(h) + c2(h) + c3(h)
+    let buf = Bytes::new(8)
+    acc = acc + c5(h, buf) + c6(h) + c7(h) + c8(i) + c9(h, i) + c10(h, i * 17) + c10(h, i) + c4(h)
+  }
+  io_println(world, "rc_builtin_pin_eff ok:" + acc.to_string())
+  0
+}

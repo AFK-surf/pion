@@ -1,0 +1,735 @@
+///| Verified checker of QBE's load elimination (`vendor/qbe/load.c`,
+///| `loadopt`): the snapshot `After load elimination` against `After SSA
+///| construction` (`qbe -d NM`).
+///|
+///| `validate_load_fn(src, tgt)` accepts only when `tgt` is `src` with some loads
+///| replaced by scalar code that rebuilds, byte by byte, what memory holds:
+///| - `src` is well formed (`wf_code`); the temporaries below `src.ntemps`
+///|   are the source's, every other one is target-only;
+///| - both have the same blocks, phis and terminators;
+///| - each target block is its source block, instruction for instruction,
+///|   except that (a) pure, non-trapping `Un` / `Bin` instructions writing
+///|   target-only temporaries may be inserted anywhere, and (b) a source
+///|   `Load` may be replaced by a pure, non-trapping instruction writing the
+///|   same temporary whose value the checker proves equal to the load's.
+///|
+///| The proof is a table of facts (`LFact`) carried through each block:
+///| the bytes memory holds at `base + offset` (a temporary, a symbol or 0
+///| as base), the temporaries known to hold `base + offset`, and the bytes
+///| of target-only temporaries, all as symbolic bytes (`SByte`) over source
+///| temporaries. A store forgets every byte of another base and the bytes
+///| of its own range (fail-closed: two bases may alias); a call or an
+///| `alloc` forgets all of memory; defining a temporary forgets every fact
+///| that mentions it. A block with a single predecessor of lower index
+///| starts with that block's final facts (minus the phis it defines),
+///| every other block starts with none. A replaced load must equal, on all
+///| 8 bytes, the little-endian assembly of known bytes, zero- or
+///| sign-extended and masked to its class. Every step is linear in the
+///| facts kept (at most `facts_cap()`).
+
+///| A byte of a value, little endian (byte 0 holds bits 0-7).
+pub enum SByte {
+  /// The byte `k & 255`.
+  K(UInt64)
+  /// Byte `j` of source temporary `t`.
+  B(Int, Int)
+  /// 255 when bit 7 of byte `j` of source temporary `t` is set, else 0.
+  S(Int, Int)
+  /// Unknown.
+  U
+}
+
+///| A fact kept while walking a block.
+pub enum LFact {
+  /// `Mem(kind, id, off, b)`: memory at `base + off` holds byte `b`, where
+  /// `base` is source temporary `id` (`kind` 0), symbol `id` (1) or 0 (2).
+  Mem(Int, Int, UInt64, SByte)
+  /// `Adr(t, kind, id, off)`: source temporary `t` holds `base + off`.
+  Adr(Int, Int, Int, UInt64)
+  /// `Fr(t, j, b)`: byte `j` of target-only temporary `t` is `b`.
+  Fr(Int, Int, SByte)
+}
+
+///| An address: `base + off`.
+pub struct LKey {
+  kind : Int
+  id : Int
+  off : UInt64
+}
+
+///| At most this many facts are kept (more are dropped: always sound).
+pub fn load_facts_cap() -> Int {
+  4096
+}
+
+pub fn cls_bytes(c : Cls) -> Int {
+  match c {
+    W => 4
+    L => 8
+  }
+}
+
+pub fn width_bytes(w : MemWidth) -> Int {
+  match w {
+    B1 => 1
+    B2 => 2
+    B4 => 4
+    B8 => 8
+  }
+}
+
+///| The class a store of width `w` reads its value at (`storeCls`).
+pub fn store_read_cls(w : MemWidth) -> Cls {
+  match w {
+    B8 => L
+    _ => W
+  }
+}
+
+pub fn sb_mentions(b : SByte, d : Int) -> Bool {
+  match b {
+    B(t, _) => t == d
+    S(t, _) => t == d
+    _ => false
+  }
+}
+
+///| Both bytes known and equal.
+pub fn sb_same(a : SByte, b : SByte) -> Bool {
+  match a {
+    K(x) =>
+      match b {
+        K(y) => (x & 255UL) == (y & 255UL)
+        _ => false
+      }
+    B(t, j) =>
+      match b {
+        B(t2, j2) => t == t2 && j == j2
+        _ => false
+      }
+    S(t, j) =>
+      match b {
+        S(t2, j2) => t == t2 && j == j2
+        _ => false
+      }
+    U => false
+  }
+}
+
+///| The byte every bit of which is bit 7 of `b`.
+pub fn sb_fill(b : SByte) -> SByte {
+  match b {
+    K(x) => if (x & 128UL) != 0UL { K(255UL) } else { K(0UL) }
+    B(t, j) => S(t, j)
+    S(t, j) => S(t, j)
+    U => U
+  }
+}
+
+pub fn sb_and(a : SByte, b : SByte) -> SByte {
+  match a {
+    K(x) => {
+      let xa = x & 255UL
+      if xa == 0UL {
+        return K(0UL)
+      }
+      match b {
+        K(y) => K(xa & y & 255UL)
+        _ => if xa == 255UL { b } else { U }
+      }
+    }
+    _ =>
+      match b {
+        K(y) => {
+          let yb = y & 255UL
+          if yb == 0UL {
+            K(0UL)
+          } else if yb == 255UL {
+            a
+          } else {
+            U
+          }
+        }
+        _ => U
+      }
+  }
+}
+
+pub fn sb_or(a : SByte, b : SByte) -> SByte {
+  match a {
+    K(x) => {
+      let xa = x & 255UL
+      match b {
+        K(y) => K(xa | (y & 255UL))
+        _ => if xa == 0UL { b } else { U }
+      }
+    }
+    _ =>
+      match b {
+        K(y) => if (y & 255UL) == 0UL { a } else { U }
+        _ => U
+      }
+  }
+}
+
+///| `t` is a source temporary.
+pub fn is_src(k : Int, t : Int) -> Bool {
+  t >= 0 && t < k
+}
+
+///| The first `Fr(t, j, _)` fact, else `U`.
+pub fn find_fr(fs : Array[LFact], t : Int, j : Int) -> SByte {
+  for f in fs {
+    match f {
+      Fr(t2, j2, b) => if t2 == t && j2 == j {
+        return b
+      }
+      _ => ()
+    }
+  }
+  U
+}
+
+///| The first `Mem` fact at `base + off`, else `U`.
+pub fn find_mem(fs : Array[LFact], kind : Int, id : Int, off : UInt64) -> SByte {
+  for f in fs {
+    match f {
+      Mem(k2, i2, o2, b) => if k2 == kind && i2 == id && o2 == off {
+        return b
+      }
+      _ => ()
+    }
+  }
+  U
+}
+
+///| The address an atom (read as `l`) holds: through an `Adr` fact when one
+///| is kept, else the atom itself.
+pub fn resolve(fs : Array[LFact], a : Atom) -> LKey {
+  match a {
+    Temp(t) => {
+      for f in fs {
+        match f {
+          Adr(t2, kind, id, off) => if t2 == t {
+            return LKey::{ kind: kind, id: id, off: off }
+          }
+          _ => ()
+        }
+      }
+      LKey::{ kind: 0, id: t, off: 0UL }
+    }
+    Sym(s, off) => LKey::{ kind: 1, id: s, off: off }
+    Const(c) => LKey::{ kind: 2, id: 0, off: c }
+  }
+}
+
+///| Byte `j` of atom `a` read at class `c`.
+pub fn atom_byte(k : Int, fs : Array[LFact], c : Cls, a : Atom, j : Int) -> SByte {
+  if j < 0 || j >= cls_bytes(c) {
+    return K(0UL)
+  }
+  match a {
+    Temp(t) => if is_src(k, t) { B(t, j) } else { find_fr(fs, t, j) }
+    Const(x) => K((x >> (8 * j)) & 255UL)
+    Sym(_, _) => U
+  }
+}
+
+///| Byte `j` (below the class width) of `c op a`.
+pub fn un_byte(k : Int, fs : Array[LFact], c : Cls, op : UnOp, a : Atom, j : Int) -> SByte {
+  match op {
+    Copy => atom_byte(k, fs, c, a, j)
+    ExtUB => if j < 1 { atom_byte(k, fs, W, a, j) } else { K(0UL) }
+    ExtUH => if j < 2 { atom_byte(k, fs, W, a, j) } else { K(0UL) }
+    ExtUW => if j < 4 { atom_byte(k, fs, W, a, j) } else { K(0UL) }
+    ExtSB => if j < 1 { atom_byte(k, fs, W, a, j) } else { sb_fill(atom_byte(k, fs, W, a, 0)) }
+    ExtSH => if j < 2 { atom_byte(k, fs, W, a, j) } else { sb_fill(atom_byte(k, fs, W, a, 1)) }
+    ExtSW => if j < 4 { atom_byte(k, fs, W, a, j) } else { sb_fill(atom_byte(k, fs, W, a, 3)) }
+    _ => U
+  }
+}
+
+///| Byte `j` (below the class width) of `c op a, b`.
+pub fn bin_byte(k : Int, fs : Array[LFact], c : Cls, op : BinOp, a : Atom, b : Atom, j : Int) -> SByte {
+  match op {
+    And => sb_and(atom_byte(k, fs, c, a, j), atom_byte(k, fs, c, b, j))
+    Or => sb_or(atom_byte(k, fs, c, a, j), atom_byte(k, fs, c, b, j))
+    Shr =>
+      match b {
+        Const(n) => {
+          let s = shift_amount(c, n)
+          if s % 8 != 0 {
+            U
+          } else {
+            atom_byte(k, fs, c, a, j + s / 8)
+          }
+        }
+        _ => U
+      }
+    Shl =>
+      match b {
+        Const(n) => {
+          let s = shift_amount(c, n)
+          if s % 8 != 0 {
+            U
+          } else {
+            atom_byte(k, fs, c, a, j - s / 8)
+          }
+        }
+        _ => U
+      }
+    _ => U
+  }
+}
+
+///| Byte `j` of the value a pure instruction writes.
+pub fn inst_byte(k : Int, fs : Array[LFact], inst : Inst, j : Int) -> SByte {
+  match inst {
+    Un(_, c, op, a) => if j >= cls_bytes(c) { K(0UL) } else { un_byte(k, fs, c, op, a, j) }
+    Bin(_, c, op, a, b) => if j >= cls_bytes(c) { K(0UL) } else { bin_byte(k, fs, c, op, a, b, j) }
+    _ => U
+  }
+}
+
+///| Byte `j` of the value `Load(_, c, w, sg, _)` reads from `key` (known
+///| bytes only).
+pub fn load_byte(fs : Array[LFact], c : Cls, w : MemWidth, sg : Bool, key : LKey, j : Int) -> SByte {
+  let n = width_bytes(w)
+  if j >= cls_bytes(c) {
+    return K(0UL)
+  }
+  if j < n {
+    return find_mem(fs, key.kind, key.id, key.off + j.to_int64().to_uint64())
+  }
+  if !sg {
+    return K(0UL)
+  }
+  sb_fill(find_mem(fs, key.kind, key.id, key.off + (n - 1).to_int64().to_uint64()))
+}
+
+///| A pure, non-trapping `Un` / `Bin` writing temporary `d`.
+pub fn pure_def(inst : Inst, d : Int) -> Bool {
+  match inst {
+    Un(t, _, _, _) => t == d
+    Bin(t, _, op, _, _) => t == d && !is_trapping_binop(op)
+    _ => false
+  }
+}
+
+///| The temporary a pure `Un` / `Bin` writes, else -1.
+pub fn pure_dst(inst : Inst) -> Int {
+  match inst {
+    Un(t, _, _, _) => t
+    Bin(t, _, op, _, _) => if is_trapping_binop(op) { -1 } else { t }
+    _ => -1
+  }
+}
+
+///| Facts kept by a filter: `mode` 0 (`d` is redefined), 1 (a store of `n`
+///| bytes at `key`), 2 (the world changed: no memory fact), 3 (`d`, a
+///| target-only temporary, is redefined), 4 (a block is entered: no
+///| target-only fact), 5 (the `n` bytes at `key` are about to be re-read).
+pub fn keep_fact(f : LFact, mode : Int, d : Int, key : LKey, n : UInt64) -> Bool {
+  match f {
+    Mem(kind, id, off, b) =>
+      if mode == 0 {
+        !(kind == 0 && id == d) && !sb_mentions(b, d)
+      } else if mode == 1 {
+        kind == key.kind && id == key.id && off - key.off >= n
+      } else if mode == 2 {
+        false
+      } else if mode == 5 {
+        !(kind == key.kind && id == key.id && off - key.off < n)
+      } else {
+        true
+      }
+    Adr(t, kind, id, _) => if mode == 0 { t != d && !(kind == 0 && id == d) } else { true }
+    Fr(t, _, b) =>
+      if mode == 0 {
+        t != d && !sb_mentions(b, d)
+      } else if mode == 3 {
+        t != d
+      } else if mode == 4 {
+        false
+      } else {
+        true
+      }
+  }
+}
+
+pub fn filter_facts(fs : Array[LFact], mode : Int, d : Int, key : LKey, n : UInt64) -> Array[LFact] {
+  let mut out : Array[LFact] = []
+  for f in fs {
+    if keep_fact(f, mode, d, key, n) {
+      out.push(f)
+    }
+  }
+  out
+}
+
+fn no_key() -> LKey {
+  LKey::{ kind: 2, id: 0, off: 0UL }
+}
+
+///| `fs` with `f` added (dropped when the table is full).
+pub fn add_fact(mut fs : Array[LFact], f : LFact) -> Unit {
+  if fs.length() < load_facts_cap() {
+    fs.push(f)
+  }
+}
+
+///| Byte `j` of source atom `a` read at class `c` (source registers).
+pub fn src_atom_byte(c : Cls, a : Atom, j : Int) -> SByte {
+  if j < 0 || j >= cls_bytes(c) {
+    return K(0UL)
+  }
+  match a {
+    Temp(t) => B(t, j)
+    Const(x) => K((x >> (8 * j)) & 255UL)
+    Sym(_, _) => U
+  }
+}
+
+///| `Mem` facts for bytes `0..n` at `key`: byte `j` of `v` read at `c`.
+pub fn add_mem_atom(mut fs : Array[LFact], key : LKey, n : Int, c : Cls, v : Atom) -> Unit {
+  let mut j = 0
+  while j < n {
+    add_fact(mut fs, Mem(key.kind, key.id, key.off + j.to_int64().to_uint64(), src_atom_byte(c, v, j)))
+    j = j + 1
+  }
+}
+
+///| The facts after source instruction `inst` ran on both sides.
+pub fn step_src(k : Int, fs : Array[LFact], inst : Inst) -> Array[LFact] {
+  match inst {
+    Store(w, v, a) => {
+      let key = resolve(fs, a)
+      let n = width_bytes(w)
+      let mut out = filter_facts(fs, 1, -1, key, n.to_int64().to_uint64())
+      add_mem_atom(mut out, key, n, store_read_cls(w), v)
+      out
+    }
+    Load(d, c, w, _, a) => {
+      let key = resolve(fs, a)
+      let n = width_bytes(w)
+      let killed = filter_facts(fs, 0, d, no_key(), 0UL)
+      if n > cls_bytes(c) || (key.kind == 0 && key.id == d) {
+        return killed
+      }
+      let mut out = filter_facts(killed, 5, -1, key, n.to_int64().to_uint64())
+      add_mem_atom(mut out, key, n, c, Temp(d))
+      out
+    }
+    Call(d, _, h, _, _) => {
+      let none = filter_facts(fs, 2, -1, no_key(), 0UL)
+      if h {
+        filter_facts(none, 0, d, no_key(), 0UL)
+      } else {
+        none
+      }
+    }
+    Alloc(d, _, _) => filter_facts(filter_facts(fs, 2, -1, no_key(), 0UL), 0, d, no_key(), 0UL)
+    Bin(d, c, op, a, b) => {
+      let mut out = filter_facts(fs, 0, d, no_key(), 0UL)
+      if c == L && op == Add {
+        match b {
+          Const(x) => {
+            let key = resolve(fs, a)
+            if !(key.kind == 0 && key.id == d) {
+              add_fact(mut out, Adr(d, key.kind, key.id, key.off + x))
+            }
+          }
+          _ => ()
+        }
+      }
+      out
+    }
+    Un(d, c, op, a) => {
+      let mut out = filter_facts(fs, 0, d, no_key(), 0UL)
+      if c == L && op == Copy {
+        let key = resolve(fs, a)
+        if !(key.kind == 0 && key.id == d) {
+          add_fact(mut out, Adr(d, key.kind, key.id, key.off))
+        }
+      }
+      out
+    }
+    Par(d, _, _) => filter_facts(fs, 0, d, no_key(), 0UL)
+    Sel(d, _, _, _, _) => filter_facts(fs, 0, d, no_key(), 0UL)
+  }
+}
+
+///| The facts after target-only instruction `inst` (a pure def of `d`).
+pub fn step_fresh(k : Int, fs : Array[LFact], inst : Inst, d : Int) -> Array[LFact] {
+  let mut out = filter_facts(fs, 3, d, no_key(), 0UL)
+  let mut j = 0
+  while j < 8 {
+    add_fact(mut out, Fr(d, j, inst_byte(k, fs, inst, j)))
+    j = j + 1
+  }
+  out
+}
+
+///| `tinst` computes exactly what the source load `sinst` reads.
+pub fn load_replaced(k : Int, fs : Array[LFact], sinst : Inst, tinst : Inst) -> Bool {
+  match sinst {
+    Load(d, c, w, sg, a) => {
+      if !pure_def(tinst, d) {
+        return false
+      }
+      let key = resolve(fs, a)
+      let mut j = 0
+      while j < 8 {
+        if !sb_same(load_byte(fs, c, w, sg, key, j), inst_byte(k, fs, tinst, j)) {
+          return false
+        }
+        j = j + 1
+      }
+      true
+    }
+    _ => false
+  }
+}
+
+fn call_args_same(a : Array[CallArg], b : Array[CallArg]) -> Bool {
+  if a.length() != b.length() {
+    return false
+  }
+  let mut i = 0
+  while i < a.length() {
+    if a[i].cls != b[i].cls || a[i].arg != b[i].arg {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+///| Syntactic equality of instructions.
+pub fn inst_same(a : Inst, b : Inst) -> Bool {
+  match a {
+    Par(d, c, n) =>
+      match b {
+        Par(d2, c2, n2) => d == d2 && c == c2 && n == n2
+        _ => false
+      }
+    Un(d, c, op, x) =>
+      match b {
+        Un(d2, c2, op2, x2) => d == d2 && c == c2 && op == op2 && x == x2
+        _ => false
+      }
+    Bin(d, c, op, x, y) =>
+      match b {
+        Bin(d2, c2, op2, x2, y2) => d == d2 && c == c2 && op == op2 && x == x2 && y == y2
+        _ => false
+      }
+    Load(d, c, w, sg, x) =>
+      match b {
+        Load(d2, c2, w2, sg2, x2) => d == d2 && c == c2 && w == w2 && sg == sg2 && x == x2
+        _ => false
+      }
+    Store(w, v, x) =>
+      match b {
+        Store(w2, v2, x2) => w == w2 && v == v2 && x == x2
+        _ => false
+      }
+    Call(d, c, h, f, args) =>
+      match b {
+        Call(d2, c2, h2, f2, args2) => d == d2 && c == c2 && h == h2 && f == f2 && call_args_same(args, args2)
+        _ => false
+      }
+    Alloc(d, al, sz) =>
+      match b {
+        Alloc(d2, al2, sz2) => d == d2 && al == al2 && sz == sz2
+        _ => false
+      }
+    Sel(d, c, x, y, z) =>
+      match b {
+        Sel(d2, c2, x2, y2, z2) => d == d2 && c == c2 && x == x2 && y == y2 && z == z2
+        _ => false
+      }
+  }
+}
+
+pub fn term_same(a : Term, b : Term) -> Bool {
+  match a {
+    Jmp(s) =>
+      match b {
+        Jmp(s2) => s == s2
+        _ => false
+      }
+    Jnz(x, s1, s2) =>
+      match b {
+        Jnz(x2, t1, t2) => x == x2 && s1 == t1 && s2 == t2
+        _ => false
+      }
+    Ret(h, c, x) =>
+      match b {
+        Ret(h2, c2, x2) => h == h2 && c == c2 && x == x2
+        _ => false
+      }
+    Hlt =>
+      match b {
+        Hlt => true
+        _ => false
+      }
+  }
+}
+
+pub fn phis_same(a : Array[Phi], b : Array[Phi]) -> Bool {
+  if a.length() != b.length() {
+    return false
+  }
+  let mut i = 0
+  while i < a.length() {
+    if a[i].dst != b[i].dst || a[i].cls != b[i].cls || a[i].arms.length() != b[i].arms.length() {
+      return false
+    }
+    let mut j = 0
+    while j < a[i].arms.length() {
+      if a[i].arms[j].pred != b[i].arms[j].pred || a[i].arms[j].value != b[i].arms[j].value {
+        return false
+      }
+      j = j + 1
+    }
+    i = i + 1
+  }
+  true
+}
+
+///| Walks block `sb` / `tb` from facts `fs0`: the facts at its end, or the
+///| index of the first target instruction that does not fit.
+pub fn walk_block(k : Int, fs0 : Array[LFact], si : Array[Inst], ti : Array[Inst]) -> Result[Array[LFact], Int] {
+  let mut fs = fs0.copy()
+  let sn = si.length()
+  let tn = ti.length()
+  let mut i = 0
+  let mut j = 0
+  while j < tn {
+    if i < sn && inst_same(si[i], ti[j]) {
+      fs = step_src(k, fs, si[i])
+      i = i + 1
+    } else if i < sn && load_replaced(k, fs, si[i], ti[j]) {
+      fs = step_src(k, fs, si[i])
+      i = i + 1
+    } else {
+      let d = pure_dst(ti[j])
+      if is_src(k, d) || d < 0 {
+        return Err(j)
+      }
+      fs = step_fresh(k, fs, ti[j], d)
+    }
+    j = j + 1
+  }
+  if i != sn {
+    return Err(tn)
+  }
+  Ok(fs)
+}
+
+///| `up[b]`: the only block with an edge to `b`, -1 when none, -2 when
+///| several.
+pub fn unique_preds(f : Func) -> Array[Int] {
+  let nb = f.blocks.length()
+  let mut up = Array::make(nb, -1)
+  let mut b = 0
+  while b < nb {
+    match f.blocks[b].term {
+      Jmp(s) => add_pred(mut up, s, b)
+      Jnz(_, s1, s2) => {
+        add_pred(mut up, s1, b)
+        add_pred(mut up, s2, b)
+      }
+      _ => ()
+    }
+    b = b + 1
+  }
+  up
+}
+
+fn add_pred(mut up : Array[Int], s : Int, b : Int) -> Unit {
+  if s >= 0 && s < up.length() {
+    let c = up[s]
+    if c == -1 {
+      up[s] = b
+    } else if c != b {
+      up[s] = -2
+    }
+  }
+}
+
+///| The facts at the entry of a block with phis `phis`, from the facts `fs`
+///| at the end of its only predecessor.
+pub fn enter_facts(fs : Array[LFact], phis : Array[Phi]) -> Array[LFact] {
+  let mut out = filter_facts(fs, 4, -1, no_key(), 0UL)
+  for p in phis {
+    out = filter_facts(out, 0, p.dst, no_key(), 0UL)
+  }
+  out
+}
+
+///| `tgt` is `src` with loads eliminated as above (the kernel the soundness
+///| proof covers).
+pub fn validate_load_fn(src : Func, tgt : Func) -> Bool {
+  if wf_code(src) != 0 {
+    return false
+  }
+  let nb = src.blocks.length()
+  if tgt.blocks.length() != nb {
+    return false
+  }
+  let k = src.ntemps
+  let up = unique_preds(src)
+  let mut outs : Array[Array[LFact]] = []
+  let mut b = 0
+  while b < nb {
+    if !term_same(src.blocks[b].term, tgt.blocks[b].term) {
+      return false
+    }
+    if !phis_same(src.blocks[b].phis, tgt.blocks[b].phis) {
+      return false
+    }
+    let p = up[b]
+    let fs0 = if p >= 0 && p < b { enter_facts(outs[p], src.blocks[b].phis) } else { [] }
+    match walk_block(k, fs0, src.blocks[b].insts, tgt.blocks[b].insts) {
+      Ok(out) => outs.push(out)
+      Err(_) => return false
+    }
+    b = b + 1
+  }
+  true
+}
+
+///| Why `validate_load_fn` rejects (diagnostics only, not proved): 0 when
+///| it accepts, 1 malformed source, 2 block count, else `b * 8 + r` for
+///| block `b`: `r` = 3 terminators, 4 phis, 5 instructions (target
+///| instruction `load_fail_inst`).
+pub fn load_fail_code(src : Func, tgt : Func) -> Int {
+  if wf_code(src) != 0 {
+    return 1
+  }
+  let nb = src.blocks.length()
+  if tgt.blocks.length() != nb {
+    return 2
+  }
+  let k = src.ntemps
+  let up = unique_preds(src)
+  let mut outs : Array[Array[LFact]] = []
+  let mut b = 0
+  while b < nb {
+    if !term_same(src.blocks[b].term, tgt.blocks[b].term) {
+      return b * 8 + 3
+    }
+    if !phis_same(src.blocks[b].phis, tgt.blocks[b].phis) {
+      return b * 8 + 4
+    }
+    let p = up[b]
+    let fs0 = if p >= 0 && p < b { enter_facts(outs[p], src.blocks[b].phis) } else { [] }
+    match walk_block(k, fs0, src.blocks[b].insts, tgt.blocks[b].insts) {
+      Ok(out) => outs.push(out)
+      Err(j) => return (b * 8 + 5) * 65536 + j
+    }
+    b = b + 1
+  }
+  0
+}

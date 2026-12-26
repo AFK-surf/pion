@@ -1,0 +1,196 @@
+// Every big-endian `read_*_be` of `Bytes`, `BytesView` (a non-zero base and a
+// nested subview) and `ImmBytes` at every in-range offset, plus each
+// boundary offset of the bounds-check matrix (lengths 0, 1, 3, 7, 8, 16 x
+// offsets -1, -8, -9, INT_MIN, 0, len - w, len - w + 1, len, INT_MAX): an
+// in-range one must read, an out-of-range one is only counted here (the
+// e2e script runs it alone, `be_reads <case>`, and wants the exact panic).
+
+fn mix(acc : Int64, x : Int64) -> Int64 {
+  acc * 1000003L + x
+}
+
+fn all_be(b : Bytes) -> Int64 {
+  let n = b.length()
+  let mut acc = 0L
+  let mut i = 0
+  while i < n {
+    if i + 2 <= n {
+      acc = mix(acc, b.read_u16_be(i).to_int64())
+      acc = mix(acc, b.read_i16_be(i).to_int64())
+    }
+    if i + 4 <= n {
+      acc = mix(acc, b.read_u32_be(i).to_int64())
+      acc = mix(acc, b.read_i32_be(i).to_int64())
+      acc = mix(acc, b.read_f32_be(i).to_bits().to_int64())
+    }
+    if i + 8 <= n {
+      acc = mix(acc, b.read_u64_be(i).reinterpret_as_int64())
+      acc = mix(acc, b.read_i64_be(i))
+      acc = mix(acc, b.read_f64_be(i).to_bits())
+    }
+    i = i + 1
+  }
+  acc
+}
+
+fn all_be_view(v : BytesView) -> Int64 {
+  let n = v.length()
+  let mut acc = 0L
+  let mut i = 0
+  while i < n {
+    if i + 2 <= n {
+      acc = mix(acc, v.read_u16_be(i).to_int64())
+      acc = mix(acc, v.read_i16_be(i).to_int64())
+    }
+    if i + 4 <= n {
+      acc = mix(acc, v.read_u32_be(i).to_int64())
+      acc = mix(acc, v.read_i32_be(i).to_int64())
+      acc = mix(acc, v.read_f32_be(i).to_bits().to_int64())
+    }
+    if i + 8 <= n {
+      acc = mix(acc, v.read_u64_be(i).reinterpret_as_int64())
+      acc = mix(acc, v.read_i64_be(i))
+      acc = mix(acc, v.read_f64_be(i).to_bits())
+    }
+    i = i + 1
+  }
+  acc
+}
+
+fn all_be_imm(b : ImmBytes) -> Int64 {
+  let n = b.length()
+  let mut acc = 0L
+  let mut i = 0
+  while i < n {
+    if i + 2 <= n {
+      acc = mix(acc, b.read_u16_be(i).to_int64())
+      acc = mix(acc, b.read_i16_be(i).to_int64())
+    }
+    if i + 4 <= n {
+      acc = mix(acc, b.read_u32_be(i).to_int64())
+      acc = mix(acc, b.read_i32_be(i).to_int64())
+      acc = mix(acc, b.read_f32_be(i).to_bits().to_int64())
+    }
+    if i + 8 <= n {
+      acc = mix(acc, b.read_u64_be(i).reinterpret_as_int64())
+      acc = mix(acc, b.read_i64_be(i))
+      acc = mix(acc, b.read_f64_be(i).to_bits())
+    }
+    i = i + 1
+  }
+  acc
+}
+
+// Both byte orders of one offset live together, the source of the swap used
+// again after it.
+fn le_be_pairs(b : Bytes) -> Int64 {
+  let n = b.length()
+  let mut acc = 0L
+  let mut i = 0
+  while i + 8 <= n {
+    let le = b.read_u64_le(i)
+    let be = b.read_u64_be(i)
+    let lw = b.read_u32_le(i)
+    let bw = b.read_u32_be(i)
+    acc = mix(acc, (le ^ be).reinterpret_as_int64() + (lw ^ bw).to_int64() + le.reinterpret_as_int64())
+    i = i + 1
+  }
+  acc
+}
+
+fn widths() -> Array[Int] {
+  [2, 4, 8]
+}
+
+fn lens() -> Array[Int] {
+  [0, 1, 3, 7, 8, 16]
+}
+
+fn offsets(len : Int, w : Int) -> Array[Int] {
+  [-1, -8, -9, -2147483648, 0, len - w, len - w + 1, len, 2147483647]
+}
+
+///| Reads one `w`-byte value at `idx` (method `m` of 0..2 for its width: u / i / f).
+fn read_one(b : Bytes, view : Bool, w : Int, m : Int, idx : Int) -> Int64 {
+  if view {
+    let v = b.view(3, b.length())
+    if w == 2 {
+      if m == 0 { v.read_u16_be(idx).to_int64() } else { v.read_i16_be(idx).to_int64() }
+    } else if w == 4 {
+      if m == 0 { v.read_u32_be(idx).to_int64() } else if m == 1 { v.read_i32_be(idx).to_int64() } else { v.read_f32_be(idx).to_bits().to_int64() }
+    } else {
+      if m == 0 { v.read_u64_be(idx).reinterpret_as_int64() } else if m == 1 { v.read_i64_be(idx) } else { v.read_f64_be(idx).to_bits() }
+    }
+  } else if w == 2 {
+    if m == 0 { b.read_u16_be(idx).to_int64() } else { b.read_i16_be(idx).to_int64() }
+  } else if w == 4 {
+    if m == 0 { b.read_u32_be(idx).to_int64() } else if m == 1 { b.read_i32_be(idx).to_int64() } else { b.read_f32_be(idx).to_bits().to_int64() }
+  } else {
+    if m == 0 { b.read_u64_be(idx).reinterpret_as_int64() } else if m == 1 { b.read_i64_be(idx) } else { b.read_f64_be(idx).to_bits() }
+  }
+}
+
+fn filled(n : Int) -> Bytes {
+  let b = Bytes::new(n)
+  let mut s = 12345
+  let mut i = 0
+  while i < n {
+    s = s * 1103515245 + 12345
+    b[i] = ((s >> 16) & 255).to_byte()
+    i = i + 1
+  }
+  b
+}
+
+pub fn main(w : World) -> Int {
+  let args = args_get(w)
+  let want = if args.length() > 1 { args[1] } else { "" }
+  let big = filled(203)
+  // The 64-bit specials (all-ones, sign bit, a NaN payload) at fixed spots.
+  big[100] = 0xFF.to_byte(); big[101] = 0xF8.to_byte(); big[107] = 1.to_byte()
+  let mut k = 110
+  while k < 118 {
+    big[k] = 0xFF.to_byte()
+    k = k + 1
+  }
+  big[120] = 0x80.to_byte()
+  let r = [all_be(big), all_be_view(big.view(5, 203)), all_be_view(big.view(5, 203).subview(7, 150)), all_be_imm(big.to_imm()), all_be_imm(filled(7).to_imm()), le_be_pairs(big)]
+  // The bounds matrix: case numbers in a fixed order.
+  let mut case_no = 0
+  let mut in_range = 0
+  let mut out_range = 0
+  let mut macc = 0L
+  for view in [false, true] {
+    for len in lens() {
+      let b = filled(len + if view { 3 } else { 0 })
+      for wd in widths() {
+        let nm = if wd == 2 { 2 } else { 3 }
+        for idx in offsets(len, wd) {
+          let mut m = 0
+          while m < nm {
+            let ok = idx >= 0 && idx.to_int64() + wd.to_int64() <= len.to_int64()
+            if want == case_no.to_string() {
+              // Run this one case alone, whatever its range.
+              io_println(w, "case " + case_no.to_string() + " " + read_one(b, view, wd, m, idx).to_string())
+              return 0
+            }
+            if ok {
+              macc = mix(macc, read_one(b, view, wd, m, idx))
+              in_range = in_range + 1
+            } else {
+              out_range = out_range + 1
+            }
+            case_no = case_no + 1
+            m = m + 1
+          }
+        }
+      }
+    }
+  }
+  let mut out = ""
+  for x in r {
+    out = out + x.to_string() + " "
+  }
+  io_println(w, out + "| " + in_range.to_string() + " " + out_range.to_string() + " " + macc.to_string())
+  0
+}

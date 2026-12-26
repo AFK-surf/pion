@@ -1,0 +1,1383 @@
+///| std/os in-process tests (POSIX + Windows). Tests without `World` drive
+///| the `*_impl` / C layer; cross-process cases (Unicode argv and
+///| env round trips through `env_get` in a real child, binary stdin, console
+///| control events, tty under a PTY, `std/proc` inherit mode) run in
+///| `std/os/e2e/run_e2e.sh`. Errors of the APIs that return `ioerr::IoError`
+///| are asserted by kind.
+
+import "ioerr"
+
+extern "C" fn c_os_test_signal_self(sig : Int) -> Int = "pion_os_test_signal_self"
+
+extern "C" fn c_os_signal_handles(out : Ptr) -> Unit = "pion_os_signal_handles"
+
+extern "C" fn c_os_signal_take(sig : Int) -> Unit = "pion_os_signal_take"
+
+extern "C" fn c_os_test_stdout_closed_pipe(on : Int) -> Int = "pion_os_test_stdout_closed_pipe"
+
+extern "C" fn c_os_test_stdin_bytes(data : Ptr, len : Int) -> Int = "pion_os_test_stdin_bytes"
+
+extern "C" fn c_os_test_mkdir(path : Ptr, mode : Int) -> Int = "pion_os_test_mkdir"
+
+extern "C" fn c_os_test_chmod(path : Ptr, mode : Int) -> Int = "pion_os_test_chmod"
+
+extern "C" fn c_os_test_rmdir(path : Ptr) -> Int = "pion_os_test_rmdir"
+
+extern "C" fn c_os_test_perms_apply() -> Int = "pion_os_test_perms_apply"
+
+extern "C" fn c_os_test_note(line : Ptr) -> Int = "pion_os_test_note"
+
+extern "C" fn c_os_test_is_glibc() -> Int = "pion_os_test_is_glibc"
+
+fn note(line : String) -> Unit {
+  let _ = unsafe { c_os_test_note(line.as_cstr()) }
+}
+
+extern "C" fn c_os_test_utc_offset_fixed(
+  secs : Int64,
+  bias_minutes : Int,
+  off_out : Ptr,
+  err_buf : Ptr,
+  err_cap : Int,
+) -> Int = "pion_os_test_utc_offset_fixed"
+
+/// Windows: utc_offset in a fixed zone `bias_minutes` (UTC = local + bias).
+fn fixed_offset(secs : Int64, bias_minutes : Int) -> Result[Int, ioerr::IoError] {
+  let off = unsafe { ptr_alloc(4L) }
+  let err_buf = ioerr::record_new()
+  let rc = unsafe { c_os_test_utc_offset_fixed(secs, bias_minutes, off, err_buf, ioerr::RECORD_CAP) }
+  let r = if rc == 0 {
+    unsafe { ioerr::record_free(err_buf) }
+    Ok(unsafe { ptr_read_i32(off, 0L) })
+  } else {
+    Err(unsafe { ioerr::record_take(err_buf) })
+  }
+  unsafe { ptr_free(off) }
+  r
+}
+
+fn is_absolute(p : String) -> Bool {
+  if is_windows() {
+    p.contains(":\\") || p.starts_with("\\\\")
+  } else {
+    p.starts_with("/")
+  }
+}
+
+/// `r` failed with kind `k`.
+fn expect_kind[T](r : Result[T, ioerr::IoError], k : ioerr::ErrorKind, what : String) -> Unit {
+  match r {
+    Ok(_) => assert(false, what + " must fail")
+    Err(e) =>
+    assert(
+      ioerr::is_kind(e, k) && e.message.length() > 0,
+      what + ": " + ioerr::kind_name(e.kind) + ", want " + ioerr::kind_name(k) + " (" + e.message + ")",
+    )
+  }
+}
+
+fn expect_io_ok(r : Result[Unit, ioerr::IoError], what : String) -> Unit {
+  match r {
+    Ok(_) => ()
+    Err(e) => assert(false, what + " failed: " + e.message)
+  }
+}
+
+fn expect_stream_ok(r : Result[Unit, ioerr::IoError], what : String) -> Unit {
+  match r {
+    Ok(_) => ()
+    Err(e) => assert(false, what + " failed: " + e.message)
+  }
+}
+
+fn expect_ok(r : Result[Unit, ioerr::IoError], what : String) -> Unit {
+  match r {
+    Ok(_) => ()
+    Err(e) => assert(false, what + " failed: " + e.message)
+  }
+}
+
+test "POSIX user and process group IDs" (w : World) {
+  if is_windows() {
+    assert(getuid(w) == -1 && geteuid(w) == -1 && getpgrp(w) == -1, "Windows sentinel")
+  } else {
+    assert(getuid(w) != -1 && geteuid(w) != -1, "real and effective IDs")
+    assert(getpgrp(w) > 0, "process group")
+  }
+}
+
+test "pid, current_exe and cwd describe this process" {
+  assert(unsafe { c_os_pid() } > 0, "pid > 0")
+  match current_exe_impl() {
+    Ok(p) => assert(is_absolute(p) && !p.contains("\u{0}"), "current_exe absolute: " + p)
+    Err(e) => assert(false, "current_exe failed: " + e.message)
+  }
+  match cwd_impl() {
+    Ok(d) => assert(is_absolute(d), "cwd absolute: " + d)
+    Err(e) => assert(false, "cwd failed: " + e.message)
+  }
+}
+
+fn here_dir() -> String {
+  match cwd_impl() {
+    Ok(d) => d
+    Err(e) => panic("cwd failed: " + e.message)
+  }
+}
+
+test "chdir: InvalidInput, NotFound, NotADirectory, PermissionDenied, and a round trip" {
+  let here = here_dir()
+  expect_kind(chdir_impl(""), ioerr::ErrorKind::InvalidInput, "empty path")
+  expect_kind(chdir_impl("a\u{0}b"), ioerr::ErrorKind::InvalidInput, "embedded NUL")
+  expect_kind(chdir_impl(here + "/pion-os-missing-dir-xyz"), ioerr::ErrorKind::NotFound, "missing dir")
+  match current_exe_impl() {
+    Ok(exe) => expect_kind(chdir_impl(exe), ioerr::ErrorKind::NotADirectory, "a regular file")
+    Err(e) => panic("current_exe: " + e.message)
+  }
+  if (unsafe { c_os_test_perms_apply() }) != 0 {
+    // A directory without search permission (mode 000), POSIX non-root only.
+    let locked = "/tmp/pion-os-locked-" + unsafe { c_os_pid() }.to_string()
+    assert(unsafe { c_os_test_mkdir(locked.as_cstr(), 0) } == 0, "mkdir " + locked)
+    expect_kind(chdir_impl(locked), ioerr::ErrorKind::PermissionDenied, "mode 000 directory")
+    let _ = unsafe { c_os_test_chmod(locked.as_cstr(), 448) }
+    assert(unsafe { c_os_test_rmdir(locked.as_cstr()) } == 0, "rmdir " + locked)
+  } else {
+    note("std/os test: no permission checks here (Windows or root), chdir PermissionDenied case SKIPPED")
+  }
+  expect_ok(chdir_impl(here), "chdir(cwd)")
+  assert(here_dir() == here, "cwd unchanged")
+}
+
+test "cwd of a deleted directory is NotFound (POSIX)" {
+  if is_windows() {
+    // Windows refuses to delete a process's current directory.
+    note("std/os test: a current directory cannot be deleted on Windows, cwd NotFound case SKIPPED")
+    return
+  }
+  let here = here_dir()
+  let gone = "/tmp/pion-os-gone-" + unsafe { c_os_pid() }.to_string()
+  assert(unsafe { c_os_test_mkdir(gone.as_cstr(), 448) } == 0, "mkdir " + gone)
+  expect_ok(chdir_impl(gone), "chdir into it")
+  assert(unsafe { c_os_test_rmdir(gone.as_cstr()) } == 0, "rmdir the current directory")
+  let r = cwd_impl()
+  expect_ok(chdir_impl(here), "chdir back")
+  expect_kind(r, ioerr::ErrorKind::NotFound, "cwd after rmdir")
+}
+
+/// `stdin_read_all_impl(max)` over a stdin that holds `data` then EOF.
+fn read_all_from(data : String, max : Int64) -> Result[Bytes, ioerr::IoError] {
+  assert(unsafe { c_os_test_stdin_bytes(data.as_cstr(), data.length()) } == 0, "stdin pipe")
+  let r = stdin_read_all_impl(max)
+  assert(unsafe { c_os_test_stdin_bytes(ptr_null(), -1) } == 0, "stdin restored")
+  r
+}
+
+test "stdin_read_all_bytes: up to the limit, then FileTooLarge" {
+  match read_all_from("hello", 5L) {
+    Ok(b) => assert(b.to_string() == "hello", "exactly the limit: " + b.to_string())
+    Err(e) => panic("5 bytes, limit 5: " + e.message)
+  }
+  expect_kind(read_all_from("hello", 4L), ioerr::ErrorKind::FileTooLarge, "one byte over the limit")
+  match read_all_from("", 0L) {
+    Ok(b) => assert(b.length() == 0, "empty input")
+    Err(e) => panic("empty input: " + e.message)
+  }
+  expect_kind(read_all_from("x", 0L), ioerr::ErrorKind::FileTooLarge, "limit 0")
+  match read_all_from("x", 1073741824L) {
+    Ok(b) => assert(b.to_string() == "x", "default limit")
+    Err(e) => panic("default limit: " + e.message)
+  }
+}
+
+test "env_set / env_unset validate keys and values" {
+  let key = "PION_OS_TEST_" + unsafe { c_os_pid() }.to_string()
+  expect_ok(env_set_impl(key, "中文 ✓ value"), "env_set unicode")
+  expect_ok(env_set_impl(key, ""), "env_set empty value")
+  expect_ok(env_unset_impl(key), "env_unset")
+  expect_ok(env_unset_impl(key), "env_unset of a missing variable")
+  expect_kind(env_set_impl("", "x"), ioerr::ErrorKind::InvalidInput, "empty key")
+  expect_kind(env_set_impl("A=B", "x"), ioerr::ErrorKind::InvalidInput, "key with =")
+  expect_kind(env_set_impl("A\u{0}B", "x"), ioerr::ErrorKind::InvalidInput, "key with NUL")
+  expect_kind(env_set_impl(key, "a\u{0}b"), ioerr::ErrorKind::InvalidInput, "value with NUL")
+  expect_kind(env_unset_impl(""), ioerr::ErrorKind::InvalidInput, "unset empty key")
+  expect_kind(env_unset_impl("A=B"), ioerr::ErrorKind::InvalidInput, "unset key with =")
+}
+
+test "isatty rejects out-of-range fds and exit_code_for_signal follows 128 + sig" {
+  assert(unsafe { c_os_isatty(-1) } == 0, "fd -1")
+  assert(unsafe { c_os_isatty(3) } == 0, "fd 3")
+  assert(unsafe { c_os_isatty(1000) } == 0, "fd 1000")
+  assert(exit_code_for_signal(SIGINT) == 130, "SIGINT -> 130")
+  assert(exit_code_for_signal(SIGTERM) == 143, "SIGTERM -> 143")
+  assert(exit_code_for_signal(SIGHUP) == 129, "SIGHUP -> 129")
+}
+
+test "termination handler records the first signal and wakes wait_terminated" {
+  assert(unsafe { c_os_terminated_signal() } == 0, "no signal before install")
+  expect_ok(install_terminate_impl(), "install")
+  expect_ok(install_terminate_impl(), "idempotent install")
+  assert(unsafe { c_os_wait_terminated(0) } == 0, "poll before any signal")
+  assert(unsafe { c_os_wait_terminated(20) } == 0, "timeout before any signal")
+  // POSIX: raise(SIGTERM). Windows: the registered handler routine run with
+  // CTRL_BREAK_EVENT (real console events are covered by the e2e).
+  assert(unsafe { c_os_test_signal_self(SIGTERM) } == 0, "deliver SIGTERM to self")
+  let first = unsafe { c_os_wait_terminated(-1) }
+  let expect = if is_windows() { SIGINT } else { SIGTERM }
+  assert(first == expect, "wait wakes with " + expect.to_string() + ", got " + first.to_string())
+  assert(unsafe { c_os_test_signal_self(SIGHUP) } == 0, "deliver SIGHUP to self")
+  assert(unsafe { c_os_terminated_signal() } == expect, "first signal wins")
+  assert(unsafe { c_os_wait_terminated(-1) } == expect, "wait returns at once afterwards")
+}
+
+test "trim_memory is safe and idempotent after small, medium, and large bursts" {
+  let smalls : Array[String] = []
+  let mut i = 0
+  while i < 2000 {
+    smalls.push("trim-slab-item-" + i.to_string())
+    i = i + 1
+  }
+  let meds : Array[Bytes] = []
+  let mut j = 0
+  while j < 16 {
+    meds.push(Bytes::new(16384))
+    j = j + 1
+  }
+  let bigs : Array[Bytes] = []
+  let mut k = 0
+  while k < 4 {
+    let b = Bytes::new(524288)
+    b[0] = (k + 1).to_byte()
+    b[524287] = (k + 7).to_byte()
+    bigs.push(b)
+    k = k + 1
+  }
+  smalls.clear()
+  meds.clear()
+  bigs.clear()
+  // Idempotent phase-boundary trim after releasing slab, medium, and large-VM blocks
+  trim_memory_impl()
+  trim_memory_impl()
+  // Post-trim allocations across all three tiers must remain intact
+  let check_s = "post-trim-" + (123 + 456).to_string()
+  assert(check_s == "post-trim-579", "post-trim small alloc")
+  let check_b = Bytes::new(300000)
+  check_b[0] = 42.to_byte()
+  check_b[299999] = 99.to_byte()
+  assert(
+    check_b[0] == 42.to_byte() && check_b[299999] == 99.to_byte(),
+    "post-trim large alloc",
+  )
+}
+
+test "allocator_stats and trim_thread_memory snapshot and epoch invariants" {
+  trim_memory_impl()
+  let s0 = allocator_stats_impl()
+  if s0.slab_chunk_bytes == 65536L {
+    assert(s0.trim_epoch >= 1L, "trim_epoch advances after trim_memory")
+    assert(s0.med_cached_bytes == 0L, "med_cached_bytes == 0 right after trim_memory")
+    let meds : Array[Bytes] = []
+    let mut j = 0
+    while j < 4 {
+      meds.push(Bytes::new(16384))
+      j = j + 1
+    }
+    meds.clear()
+    let s1 = allocator_stats_impl()
+    assert(s1.med_cached_bytes >= 65536L, "med_cached_bytes reflects freed medium blocks")
+    trim_memory_impl()
+    let s2 = allocator_stats_impl()
+    assert(s2.trim_epoch == s1.trim_epoch + 1L, "trim_memory advances trim_epoch by 1")
+    assert(s2.med_cached_bytes == 0L, "med_cached_bytes drops to 0 after trim_memory")
+    // Calling trim_thread_memory when already up-to-date is a lock-free no-op
+    trim_thread_memory_impl()
+    trim_thread_memory_impl()
+    let s3 = allocator_stats_impl()
+    assert(s3.trim_epoch == s2.trim_epoch, "trim_thread_memory does not alter trim_epoch")
+    assert(s3.tls_thread_count >= 1L, "tls_thread_count tracks main thread")
+  } else {
+    // Non-slab (e.g. ASan): all fields zero, calls safe and idempotent.
+    trim_thread_memory_impl()
+    assert(s0.slab_mapped_pages == 0L && s0.med_cached_bytes == 0L, "non-slab stats zero")
+  }
+}
+
+// Per-class invariants of one snapshot, and live totals that match the
+// AllocatorStats read before it while no trim ran in between (mapped and
+// advised pages may move with the allocations these wrappers make; the exact
+// column sums are checked from C with preallocated buffers in test_rt).
+fn check_slab_class_sums(s : AllocatorStats, cs : Array[SlabClassStats], after : AllocatorStats) -> Unit {
+  assert(cs.length() == 18, "18 slab classes, got " + cs.length().to_string())
+  let mut mapped = 0L
+  let mut objs = 0L
+  let mut bytes = 0L
+  let mut i = 0
+  while i < cs.length() {
+    let c = cs[i]
+    if i > 0 {
+      assert(c.class_bytes > cs[i - 1].class_bytes, "classes ascend")
+    }
+    assert(c.live_bytes == c.live_objects * c.class_bytes, "live_bytes = objects * class_bytes")
+    assert(c.advised_bytes <= c.mapped_pages * s.slab_chunk_bytes, "advised within mapped")
+    mapped = mapped + c.mapped_pages
+    objs = objs + c.live_objects
+    bytes = bytes + c.live_bytes
+    i = i + 1
+  }
+  assert(cs[0].class_bytes == 32L && cs[17].class_bytes == 2048L, "class range 32..2048")
+  assert(mapped > 0L && bytes > 0L, "some slab pages and live bytes")
+  if s.trim_epoch > 0L && after.trim_epoch == s.trim_epoch {
+    assert(objs == s.slab_live_objects, "live_objects sum")
+    assert(bytes == s.slab_live_bytes, "live_bytes sum")
+  }
+}
+
+test "allocator_stats live and advised slab bytes match allocator_slab_class_stats" {
+  let s0 = allocator_stats_impl()
+  if s0.slab_chunk_bytes == 65536L {
+    let keep : Array[String] = []
+    let mut i = 0
+    while i < 1000 {
+      keep.push("live-slab-" + i.to_string())
+      i = i + 1
+    }
+    trim_memory_impl()
+    let s1 = allocator_stats_impl()
+    check_slab_class_sums(s1, allocator_slab_class_stats_impl(), allocator_stats_impl())
+    assert(s1.slab_live_objects >= 1000L, "1000 live strings counted after trim")
+    assert(s1.slab_live_bytes >= 32000L, "live bytes of 1000 strings")
+    keep.clear()
+    trim_memory_impl()
+    let s2 = allocator_stats_impl()
+    check_slab_class_sums(s2, allocator_slab_class_stats_impl(), allocator_stats_impl())
+    assert(
+      s2.slab_live_objects + 900L <= s1.slab_live_objects,
+      "freed strings leave the live count after trim",
+    )
+  } else {
+    assert(
+      s0.slab_advised_bytes == 0L && s0.slab_live_bytes == 0L && s0.slab_live_objects == 0L,
+      "non-slab live stats zero",
+    )
+    assert(allocator_slab_class_stats_impl().length() == 0, "non-slab class stats empty")
+  }
+}
+
+struct SlabSampleRec {
+  tag : Int
+  count : Int64
+  label : String
+  note : String
+}
+
+fn slab_sample_assert(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic(msg)
+  }
+}
+
+fn check_slab_sample_order(buckets : Array[SlabSampleBucket]) -> Unit {
+  let mut i = 1
+  while i < buckets.length() {
+    let a = buckets[i - 1]
+    let b = buckets[i]
+    let ok = if a.sample_count != b.sample_count {
+      a.sample_count > b.sample_count
+    } else if a.type_tag != b.type_tag {
+      a.type_tag < b.type_tag
+    } else if a.drop_kind != b.drop_kind {
+      a.drop_kind < b.drop_kind
+    } else if a.drop_key != b.drop_key {
+      a.drop_key < b.drop_key
+    } else {
+      a.closure_code_offset <= b.closure_code_offset
+    }
+    slab_sample_assert(ok, "slab sample buckets sorted")
+    i = i + 1
+  }
+}
+
+test "allocator_slab_sample distinguishes live types, handles bad args, and skips freed slots" {
+  let s0 = allocator_stats_impl()
+  let bad_neg = allocator_slab_sample_impl(-1, 1, 64)
+  let bad_oob = allocator_slab_sample_impl(99, 1, 64)
+  let bad_stride = allocator_slab_sample_impl(0, 0, 64)
+  let bad_stride_neg = allocator_slab_sample_impl(0, -2, 64)
+  let bad_max = allocator_slab_sample_impl(0, 1, 0)
+  slab_sample_assert(
+    bad_neg.buckets.length() == 0 && bad_neg.sampled_slots == 0L && bad_neg.live_slots == 0L &&
+    bad_neg.skipped_slots == 0L && bad_neg.class_bytes == 0L,
+    "negative class_index returns empty report",
+  )
+  slab_sample_assert(
+    bad_oob.buckets.length() == 0 && bad_oob.sampled_slots == 0L && bad_oob.class_bytes == 0L,
+    "out-of-range class_index returns empty report",
+  )
+  slab_sample_assert(
+    bad_stride.buckets.length() == 0 && bad_stride_neg.buckets.length() == 0 &&
+    bad_max.buckets.length() == 0,
+    "non-positive stride or max_slots returns empty report",
+  )
+  if s0.slab_chunk_bytes != 65536L {
+    slab_sample_assert(bad_neg.anchor_addr == 0L && bad_max.anchor_addr == 0L, "non-slab anchor is 0")
+    return
+  }
+  slab_sample_assert(bad_neg.anchor_addr != 0L, "slab anchor populated on bad class_index")
+  slab_sample_assert(bad_max.anchor_addr == bad_neg.anchor_addr, "anchor stable across calls")
+  slab_sample_assert(bad_max.class_bytes == 32L, "valid class keeps class_bytes on max_slots == 0")
+
+  let strs : Array[String] = []
+  let recs : Array[SlabSampleRec] = []
+  let clos : Array[() -> Int] = []
+  let arrs : Array[Array[Int]] = []
+  let fz_arr : Array[Mutex[Int]] = [Mutex::new(0)]
+  let mut i = 0
+  while i < 200 {
+    let lbl = "slab-sample-live-item-" + i.to_string()
+    let note_s = "note-" + i.to_string()
+    strs.push(lbl)
+    let rec = SlabSampleRec::{ tag: i, count: i.to_int64(), label: lbl, note: note_s }
+    recs.push(rec)
+    let arr = [i, i + 1, i + 2]
+    arrs.push(arr)
+    let clo : () -> Int = fn() { rec.tag + lbl.length() + arr.length() }
+    clos.push(clo)
+    i = i + 1
+  }
+
+  let mut total_live = 0L
+  let mut total_frozen = 0L
+  let mut saw_string = false
+  let mut saw_struct = false
+  let mut saw_struct_drop = false
+  let mut saw_closure_off = false
+  let mut saw_array = false
+  let mut best_cls = -1
+  let mut best_str_count = 0L
+  let mut cls = 0
+  while cls < 18 {
+    let r = allocator_slab_sample_impl(cls, 1, 4096)
+    slab_sample_assert(r.anchor_addr == bad_neg.anchor_addr, "anchor matches across classes")
+    slab_sample_assert(r.skipped_slots == r.sampled_slots - r.live_slots, "skipped = sampled - live")
+    check_slab_sample_order(r.buckets)
+    total_live = total_live + r.live_slots
+    let mut b = 0
+    while b < r.buckets.length() {
+      let bk = r.buckets[b]
+      total_frozen = total_frozen + bk.frozen_count
+      if bk.type_tag == 1 && bk.type_name == "String" {
+        saw_string = true
+        if bk.sample_count > best_str_count {
+          best_str_count = bk.sample_count
+          best_cls = cls
+        }
+      }
+      if bk.type_tag == 4 && bk.type_name == "Struct" {
+        saw_struct = true
+        if bk.drop_kind != 0 && bk.drop_key != 0L {
+          saw_struct_drop = true
+        }
+      }
+      if bk.type_tag == 6 && bk.type_name == "Closure" && bk.closure_code_offset != 0L {
+        saw_closure_off = true
+      }
+      if bk.type_tag == 3 && bk.type_name == "Array" {
+        saw_array = true
+      }
+      b = b + 1
+    }
+    cls = cls + 1
+  }
+  slab_sample_assert(total_live >= 400L, "sampled live objects across classes: " + total_live.to_string())
+  slab_sample_assert(total_frozen > 0L, "sampled frozen object (Mutex)")
+  slab_sample_assert(saw_string, "saw String bucket")
+  slab_sample_assert(saw_struct, "saw Struct bucket")
+  slab_sample_assert(saw_struct_drop, "saw Struct bucket with non-zero drop_kind and drop_key")
+  slab_sample_assert(saw_closure_off, "saw Closure bucket with non-zero closure_code_offset")
+  slab_sample_assert(saw_array, "saw Array bucket")
+  slab_sample_assert(best_cls >= 0, "found class containing live Strings")
+
+  // max_slots above 65536 is clamped cleanly.
+  let over_cap = allocator_slab_sample_impl(best_cls, 1, 100000)
+  slab_sample_assert(
+    over_cap.anchor_addr == bad_neg.anchor_addr && over_cap.sampled_slots <= 65536L &&
+    over_cap.skipped_slots == over_cap.sampled_slots - over_cap.live_slots,
+    "max_slots > 65536 clamped cleanly",
+  )
+
+  // Burst of strings in one class, then clear BEFORE trim (verifies freelist
+  // header filtering), and finally trim.
+  let burst : Array[String] = []
+  let mut j = 0
+  while j < 1500 {
+    burst.push("slab-sample-burst-payload-" + j.to_string())
+    j = j + 1
+  }
+  let mut burst_cls = best_cls
+  let mut burst_live = 0L
+  let mut burst_str = 0L
+  let mut c = 0
+  while c < 18 {
+    let rb = allocator_slab_sample_impl(c, 1, 8192)
+    let mut k = 0
+    let mut str_cnt = 0L
+    while k < rb.buckets.length() {
+      if rb.buckets[k].type_tag == 1 {
+        str_cnt = str_cnt + rb.buckets[k].sample_count
+      }
+      k = k + 1
+    }
+    if str_cnt >= 1000L {
+      burst_cls = c
+      burst_live = rb.live_slots
+      burst_str = str_cnt
+    }
+    c = c + 1
+  }
+  slab_sample_assert(burst_live >= 1000L, "burst live strings sampled: " + burst_live.to_string())
+  burst.clear()
+  let after_clear = allocator_slab_sample_impl(burst_cls, 1, 8192)
+  let mut after_clear_str = 0L
+  let mut ak = 0
+  while ak < after_clear.buckets.length() {
+    if after_clear.buckets[ak].type_tag == 1 {
+      after_clear_str = after_clear_str + after_clear.buckets[ak].sample_count
+    }
+    ak = ak + 1
+  }
+  slab_sample_assert(
+    after_clear_str + 900L <= burst_str,
+    "freelist slots excluded after clear before trim: before=" + burst_str.to_string() + " after=" +
+    after_clear_str.to_string(),
+  )
+  slab_sample_assert(
+    after_clear.skipped_slots > 0L,
+    "freelist slots counted in skipped_slots after clear before trim",
+  )
+  trim_memory_impl()
+  let after_trim = allocator_slab_sample_impl(burst_cls, 1, 8192)
+  slab_sample_assert(
+    after_trim.live_slots + 900L <= burst_live,
+    "freelist slots excluded after clear+trim: before=" + burst_live.to_string() + " after=" +
+    after_trim.live_slots.to_string(),
+  )
+  slab_sample_assert(
+    strs.length() == 200 && recs.length() == 200 && clos.length() == 200 && arrs.length() == 200 &&
+    fz_arr.length() == 1,
+    "keep roots live",
+  )
+}
+
+test "allocator_stats med_live_bytes and large live and cached bytes" {
+  trim_memory_impl()
+  let s0 = allocator_stats_impl()
+  if s0.slab_chunk_bytes == 65536L {
+    assert(s0.med_cached_bytes == 0L && s0.large_cached_bytes == 0L, "caches empty after trim_memory")
+    let held = 4L * (8192L + 65536L)
+    let meds : Array[Bytes] = Array::with_capacity(8)
+    let mut j = 0
+    while j < 4 {
+      meds.push(Bytes::new(8192))
+      meds.push(Bytes::new(65536))
+      j = j + 1
+    }
+    let s1 = allocator_stats_impl()
+    assert(s1.med_live_bytes >= s0.med_live_bytes + held, "held medium blocks count as live")
+    meds.clear()
+    let s2 = allocator_stats_impl()
+    assert(s2.med_live_bytes + held <= s1.med_live_bytes, "freed medium blocks leave med_live_bytes")
+    assert(s2.med_cached_bytes >= s1.med_cached_bytes + held, "freed medium blocks wait in the cache")
+    trim_memory_impl()
+    assert(allocator_stats_impl().med_cached_bytes == 0L, "trim_memory empties the medium cache")
+    if is_windows() {
+      assert(s1.large_live_bytes == 0L && s2.large_cached_bytes == 0L, "no large-VM on Windows")
+    } else {
+      let bigs : Array[Bytes] = Array::with_capacity(2)
+      bigs.push(Bytes::new(524288))
+      bigs.push(Bytes::new(2097152))
+      let s3 = allocator_stats_impl()
+      assert(s3.large_live_bytes >= s0.large_live_bytes + 524288L + 2097152L, "held large blocks are live")
+      assert(s3.large_cached_bytes == 0L, "nothing cached while held")
+      bigs.clear()
+      let s4 = allocator_stats_impl()
+      assert(s4.large_live_bytes == s0.large_live_bytes, "freed large blocks leave large_live_bytes")
+      assert(s4.large_cached_bytes == s3.large_live_bytes - s0.large_live_bytes, "freed large blocks are cached")
+      let again = Bytes::new(524288)
+      assert(again[524287] == 0.to_byte(), "a reused large block reads zero")
+      let s5 = allocator_stats_impl()
+      assert(s5.large_cached_bytes < s4.large_cached_bytes, "same-size allocation reuses a cached block")
+      assert(
+        s5.large_live_bytes - s0.large_live_bytes == s4.large_cached_bytes - s5.large_cached_bytes,
+        "the reused block moves from cached to live",
+      )
+      let huge : Array[Bytes] = Array::with_capacity(1)
+      huge.push(Bytes::new(20971520))
+      assert(allocator_stats_impl().large_live_bytes >= s5.large_live_bytes + 20971520L, "20 MiB block live")
+      huge.clear()
+      let s6 = allocator_stats_impl()
+      assert(s6.large_live_bytes == s5.large_live_bytes, "freed 20 MiB block leaves large_live_bytes")
+      assert(s6.large_cached_bytes == s5.large_cached_bytes, "a block over 16 MiB is unmapped, not cached")
+      assert(again.length() == 524288, "reused block still alive")
+      trim_memory_impl()
+      assert(allocator_stats_impl().large_cached_bytes == 0L, "trim_memory unmaps the large cache")
+    }
+  } else {
+    assert(s0.med_live_bytes == 0L && s0.large_live_bytes == 0L && s0.large_cached_bytes == 0L, "non-slab stats zero")
+  }
+}
+
+fn env_of(pairs : Array[(String, String)]) -> Map[String, String] {
+  let m : Map[String, String] = Map::new()
+  let mut i = 0
+  while i < pairs.length() {
+    let (k, v) = pairs[i]
+    m.set(k, v)
+    i = i + 1
+  }
+  m
+}
+
+fn expect_dir(r : Result[String, ioerr::IoError], want : String, what : String) -> Unit {
+  match r {
+    Ok(d) => assert(d == want, what + ": got " + d + ", want " + want)
+    Err(e) => assert(false, what + " failed: " + e.message)
+  }
+}
+
+/// A variable that is not set is `NotFound`; a relative XDG path `InvalidInput`.
+fn expect_dir_err(r : Result[String, ioerr::IoError], want : String, what : String) -> Unit {
+  match r {
+    Ok(d) => assert(false, what + " must fail, got " + d)
+    Err(e) => {
+      assert(e.message == want, what + ": error " + e.message)
+      let k = if want.contains("relative") { ioerr::ErrorKind::InvalidInput } else { ioerr::ErrorKind::NotFound }
+      assert(ioerr::is_kind(e, k), what + ": kind " + ioerr::kind_name(e.kind))
+    }
+  }
+}
+
+test "known directories follow XDG / macOS / Windows rules and never guess" {
+  let full = env_of([
+    ("HOME", "/home/u"),
+    ("XDG_CONFIG_HOME", "/x/cfg"),
+    ("XDG_CACHE_HOME", "/x/cache"),
+    ("XDG_DATA_HOME", "/x/data"),
+  ])
+  let home_only = env_of([("HOME", "/home/u")])
+  let none : Map[String, String] = Map::new()
+  let empty_home = env_of([("HOME", ""), ("XDG_CONFIG_HOME", "")])
+  // Linux / Android: XDG wins, else $HOME fallbacks.
+  expect_dir(known_dir_impl(0, "linux", full), "/home/u", "linux home")
+  expect_dir(known_dir_impl(1, "linux", full), "/x/cfg", "linux config XDG")
+  expect_dir(known_dir_impl(2, "linux", full), "/x/cache", "linux cache XDG")
+  expect_dir(known_dir_impl(3, "android", full), "/x/data", "android data XDG")
+  expect_dir(known_dir_impl(1, "linux", home_only), "/home/u/.config", "linux config fallback")
+  expect_dir(known_dir_impl(2, "linux", home_only), "/home/u/.cache", "linux cache fallback")
+  expect_dir(known_dir_impl(3, "linux", home_only), "/home/u/.local/share", "linux data fallback")
+  expect_dir_err(
+    known_dir_impl(1, "linux", env_of([("HOME", "/h"), ("XDG_CONFIG_HOME", "rel/cfg")])),
+    "path in $XDG_CONFIG_HOME is relative",
+    "relative XDG",
+  )
+  expect_dir_err(known_dir_impl(0, "linux", none), "$HOME is not defined", "linux home unset")
+  expect_dir_err(known_dir_impl(0, "linux", empty_home), "$HOME is not defined", "linux home empty")
+  expect_dir_err(
+    known_dir_impl(1, "linux", empty_home),
+    "neither $XDG_CONFIG_HOME nor $HOME are defined",
+    "linux config unset",
+  )
+  expect_dir(known_dir_impl(3, "linux", env_of([("XDG_DATA_HOME", "/d")])), "/d", "XDG without HOME")
+  expect_dir(known_dir_impl(1, "linux", env_of([("HOME", "/")])), "/.config", "HOME=/ is not //.config")
+  expect_dir(known_dir_impl(2, "macos", env_of([("HOME", "/Users/u/")])), "/Users/u/Library/Caches", "trailing / on HOME")
+  expect_dir(known_dir_impl(0, "linux", env_of([("HOME", "/home/u/")])), "/home/u/", "home_dir itself is returned as set")
+  // macOS / iOS: ~/Library, XDG ignored.
+  expect_dir(known_dir_impl(1, "macos", full), "/home/u/Library/Application Support", "macos config")
+  expect_dir(known_dir_impl(2, "macos", full), "/home/u/Library/Caches", "macos cache")
+  expect_dir(known_dir_impl(3, "ios", full), "/home/u/Library/Application Support", "ios data")
+  expect_dir_err(known_dir_impl(2, "macos", none), "$HOME is not defined", "macos cache unset")
+  // Windows: %USERPROFILE%, %AppData%, %LocalAppData%; HOME / XDG ignored.
+  let win = env_of([
+    ("HOME", "/ignored"),
+    ("USERPROFILE", "C:\\Users\\u"),
+    ("APPDATA", "C:\\Users\\u\\AppData\\Roaming"),
+    ("LOCALAPPDATA", "C:\\Users\\u\\AppData\\Local"),
+  ])
+  expect_dir(known_dir_impl(0, "windows", win), "C:\\Users\\u", "windows home")
+  expect_dir(known_dir_impl(1, "windows", win), "C:\\Users\\u\\AppData\\Roaming", "windows config")
+  expect_dir(known_dir_impl(2, "windows", win), "C:\\Users\\u\\AppData\\Local", "windows cache")
+  expect_dir(known_dir_impl(3, "windows", win), "C:\\Users\\u\\AppData\\Roaming", "windows data")
+  expect_dir_err(known_dir_impl(0, "windows", home_only), "%USERPROFILE% is not defined", "windows home unset")
+  expect_dir_err(known_dir_impl(1, "windows", none), "%AppData% is not defined", "windows config unset")
+  expect_dir_err(known_dir_impl(2, "windows", none), "%LocalAppData% is not defined", "windows cache unset")
+}
+
+test "os_name, arch, os_version, hostname and cpu_count describe this machine" (w : World) {
+  let name = os_name()
+  assert(
+    name == "linux" || name == "macos" || name == "windows" || name == "ios" || name == "android",
+    "os_name: " + name,
+  )
+  assert((name == "windows") == is_windows(), "os_name agrees with is_windows")
+  let a = arch()
+  assert(a == "x86_64" || a == "aarch64" || a == "riscv64", "arch: " + a)
+  match os_version_impl() {
+    Ok(v) => assert(v.length() > 0 && v.contains("."), "os_version: " + v)
+    Err(e) => assert(false, "os_version failed: " + e.message)
+  }
+  match hostname_impl() {
+    Ok(h) => assert(h.length() > 0, "hostname empty")
+    Err(e) => assert(false, "hostname failed: " + e.message)
+  }
+  assert(cpu_count(w) >= 1, "cpu_count >= 1")
+}
+
+test "cgroup v2 membership uses the unified line and rejects traversal" {
+  assert(cgroup_v2_path("0::/user.slice/foo\n") == Some("/user.slice/foo"))
+  assert(cgroup_v2_path("0::/\n") == Some("/"))
+  assert(cgroup_v2_path("2:cpu:/legacy\n0::/a:b\n1:name=systemd:/legacy\n") == Some("/a:b"))
+  assert(cgroup_v2_path("\r\n \t0:: /a b/crlf \t\r\n") == Some("/a b/crlf"))
+  assert(cgroup_v2_path("2:cpu:/legacy\n") == None)
+  assert(cgroup_v2_path("0::relative\n") == None)
+  assert(cgroup_v2_path("0::/a/../b\n") == None)
+  assert(cgroup_v2_path("0::/..\n") == None)
+  assert(cgroup_v2_path("0::/a..b\n") == Some("/a..b"))
+  assert(cgroup_v2_path("0::/a\0b\n") == None)
+}
+
+test "cgroup v2 cpu.max rounds positive quotas up in Int64" {
+  let cases : Array[(String, Option[Int64])] = [
+    ("max 100000", None),
+    ("50000 100000", Some(1L)),
+    ("100000 100000", Some(1L)),
+    ("100001 100000", Some(2L)),
+    ("250000 100000", Some(3L)),
+    ("400000 100000", Some(4L)),
+    (" \t250000 \t 100000\r\n", Some(3L)),
+    ("0 100000", None),
+    ("-1 100000", None),
+    ("100000 0", None),
+    ("100000 -1", None),
+    ("100000", None),
+    ("100000 100000 extra", None),
+    ("abc 100000", None),
+    ("", None),
+    ("9223372036854775808 100000", None),
+    ("9223372036854775807 1", Some(9223372036854775807L)),
+    ("9223372036854775807 9223372036854775806", Some(2L)),
+  ]
+  for pair in cases {
+    let (text, want) = pair
+    assert(cgroup_cpu_max(text) == want, "cpu.max: " + text)
+  }
+}
+
+test "cgroup v2 cpu.max considers every ancestor and preserves a tighter affinity mask" {
+  let paths = cgroup_cpu_max_paths("/parent/child")
+  assert(paths.length() == 3)
+  assert(paths[0] == "/sys/fs/cgroup/parent/child/cpu.max")
+  assert(paths[1] == "/sys/fs/cgroup/parent/cpu.max")
+  assert(paths[2] == "/sys/fs/cgroup/cpu.max")
+  let root = cgroup_cpu_max_paths("/")
+  assert(root.length() == 1 && root[0] == "/sys/fs/cgroup/cpu.max")
+
+  let unlimited = cgroup_cpu_max("max 100000")
+  let tight = cgroup_cpu_max("100001 100000")
+  let loose = cgroup_cpu_max("400000 100000")
+  assert(clamp_cpu_count(clamp_cpu_count(8, loose), tight) == 2, "parent quota wins")
+  assert(clamp_cpu_count(clamp_cpu_count(8, tight), loose) == 2, "child quota wins")
+  assert(clamp_cpu_count(clamp_cpu_count(2, loose), unlimited) == 2, "affinity wins")
+  assert(clamp_cpu_count(clamp_cpu_count(8, unlimited), unlimited) == 8, "unlimited")
+  assert(clamp_cpu_count(8, cgroup_cpu_max("9223372036854775807 1")) == 8, "narrow after clipping")
+}
+
+/// `want = None`: must be `Err`.
+fn expect_fixed(secs : Int64, bias_minutes : Int, want : Option[Int], what : String) -> Unit {
+  match fixed_offset(secs, bias_minutes) {
+    Ok(o) =>
+    match want {
+      Some(v) => assert(o == v, what + ": got " + o.to_string() + ", want " + v.to_string())
+      None => assert(false, what + ": want Err, got " + o.to_string())
+    }
+    Err(e) =>
+    match want {
+      Some(_) => assert(false, what + ": " + e.message)
+      None => ()
+    }
+  }
+}
+
+/// Either the exact offset or `Err`, never another number.
+fn expect_fixed_or_err(secs : Int64, bias_minutes : Int, want : Int, what : String) -> Unit {
+  match fixed_offset(secs, bias_minutes) {
+    Ok(o) => assert(o == want, what + ": got " + o.to_string() + ", want " + want.to_string())
+    Err(_) => ()
+  }
+}
+
+fn expect_offset(secs : Int64, want : Int, what : String) -> Unit {
+  match utc_offset_impl(secs) {
+    Ok(o) => assert(o == want, what + ": got " + o.to_string() + ", want " + want.to_string())
+    Err(e) => assert(false, what + " failed: " + e.message)
+  }
+}
+
+test "utc_offset follows TZ, including daylight saving" {
+  let jan = 1704067200L // 2024-01-01T00:00:00Z
+  let jul = 1719792000L // 2024-07-01T00:00:00Z
+  if is_windows() {
+    // Windows uses the system time zone and ignores TZ: only the range is portable.
+    match utc_offset_impl(jan) {
+      Ok(o) => assert(o >= -50400 && o <= 50400, "offset in range: " + o.to_string())
+      Err(e) => assert(false, "utc_offset failed: " + e.message)
+    }
+    // The same conversion in fixed zones, up to the last accepted instant
+    // (30827-12-30T00:00:00Z), where FILETIME ticks are within 1 s of
+    // INT64_MAX: east of UTC the local time passes it.
+    let last = 910692730085L - 172800L
+    expect_fixed(jan, -480, Some(28800), "UTC+8 in January")
+    expect_fixed(jan, 300, Some(-18000), "UTC-5 in January")
+    // Near the top of the range Windows itself may refuse the conversion
+    // (ERROR_INVALID_PARAMETER): a refusal is fine, a wrong number is not.
+    // Binary-search the latest instant it converts in UTC+8 and check the
+    // offset there, where the FILETIME ticks are largest.
+    let mut lo = jan
+    let mut hi = last
+    while hi - lo > 1L {
+      let mid = lo + (hi - lo) / 2L
+      match fixed_offset(mid, -480) {
+        Ok(_) => lo = mid
+        Err(_) => hi = mid
+      }
+    }
+    let top = match fixed_offset(hi, -480) {
+      Ok(_) => hi
+      Err(_) => lo
+    }
+    expect_fixed(top, -480, Some(28800), "UTC+8 at the latest convertible instant")
+    expect_fixed_or_err(last, -480, 28800, "UTC+8 at the upper bound")
+    expect_fixed_or_err(last, -840, 50400, "UTC+14 at the upper bound")
+    expect_fixed_or_err(last, 720, -43200, "UTC-12 at the upper bound")
+    expect_fixed(last + 1L, -480, None, "past the upper bound")
+    expect_kind(utc_offset_impl(910692730085L), ioerr::ErrorKind::InvalidInput, "old upper bound is out of range")
+    expect_fixed_or_err(-11644473600L, 0, 0, "1601-01-01 in UTC")
+    return
+  }
+  // An instant the C library cannot represent is InvalidInput.
+  expect_kind(utc_offset_impl(9223372036854775807L), ioerr::ErrorKind::InvalidInput, "Int64 max seconds")
+  expect_ok(env_set_impl("TZ", "UTC0"), "TZ=UTC0")
+  expect_offset(jan, 0, "UTC")
+  expect_ok(env_set_impl("TZ", "CST-8"), "TZ=CST-8")
+  expect_offset(jan, 28800, "UTC+8")
+  expect_ok(env_set_impl("TZ", "EST5EDT,M3.2.0,M11.1.0"), "TZ=EST5EDT")
+  expect_offset(jan, -18000, "EST in January")
+  expect_offset(jul, -14400, "EDT in July")
+  expect_ok(env_unset_impl("TZ"), "unset TZ")
+}
+
+test "signal numbers, notify validation, arrival order, merging and reset" {
+  let usr1 = sigusr1()
+  let usr2 = sigusr2()
+  let winch = sigwinch()
+  assert(usr1 != usr2 && usr1 > 0 && usr2 > 0 && winch > 0, "distinct signal numbers")
+  if os_name() == "linux" || os_name() == "android" {
+    assert(usr1 == 10 && usr2 == 12 && winch == 28, "linux numbers")
+  } else if os_name() == "macos" || os_name() == "ios" {
+    assert(usr1 == 30 && usr2 == 31 && winch == 28, "darwin numbers")
+  }
+  // Every signal number this API does not take is Unsupported.
+  let un = ioerr::ErrorKind::Unsupported
+  expect_kind(signal_notify_impl([0]), un, "signal 0")
+  expect_kind(signal_notify_impl([-1]), un, "signal -1")
+  expect_kind(signal_notify_impl([9]), un, "SIGKILL")
+  expect_kind(signal_reset_impl([1000]), un, "reset of an unknown signal")
+  if is_windows() {
+    expect_kind(signal_notify_impl([usr1]), un, "SIGUSR1 on Windows")
+    expect_kind(signal_notify_impl([SIGHUP]), un, "SIGHUP on Windows")
+    expect_kind(signal_notify_impl([winch]), un, "SIGWINCH on Windows")
+    expect_io_ok(signal_notify_impl([SIGINT]), "notify SIGINT")
+    assert(unsafe { c_os_signal_wait(0) } == 0, "nothing queued yet")
+    // The registered handler routine run as for Ctrl+Break, twice: merged.
+    assert(unsafe { c_os_test_signal_self(SIGINT) } == 0, "ctrl+break 1")
+    assert(unsafe { c_os_test_signal_self(SIGINT) } == 0, "ctrl+break 2")
+    assert(unsafe { c_os_signal_wait(-1) } == SIGINT, "SIGINT delivered")
+    assert(unsafe { c_os_signal_wait(0) } == 0, "repeat merged")
+    expect_io_ok(signal_reset_impl([SIGINT]), "reset SIGINT")
+    return
+  }
+  assert(unsafe { c_os_signal_wait(0) } == 0, "nothing before notify")
+  expect_io_ok(signal_notify_impl([usr1, usr2]), "notify USR1 + USR2")
+  expect_io_ok(signal_notify_impl([winch]), "notify WINCH (adds up)")
+  expect_io_ok(signal_notify_impl([usr1]), "notify twice is fine")
+  assert(unsafe { c_os_signal_wait(0) } == 0, "poll before any signal")
+  assert(unsafe { c_os_signal_wait(20) } == 0, "timeout before any signal")
+  assert(unsafe { c_os_test_signal_self(usr2) } == 0, "raise USR2")
+  assert(unsafe { c_os_test_signal_self(usr1) } == 0, "raise USR1")
+  assert(unsafe { c_os_test_signal_self(usr2) } == 0, "raise USR2 again")
+  assert(unsafe { c_os_test_signal_self(winch) } == 0, "raise WINCH")
+  assert(unsafe { c_os_signal_wait(-1) } == usr2, "USR2 first")
+  assert(unsafe { c_os_signal_wait(-1) } == usr1, "then USR1")
+  assert(unsafe { c_os_signal_wait(-1) } == winch, "repeat USR2 merged, then WINCH")
+  assert(unsafe { c_os_signal_wait(0) } == 0, "queue drained")
+  assert(unsafe { c_os_test_signal_self(usr1) } == 0, "raise USR1 after drain")
+  assert(unsafe { c_os_signal_wait(1000) } == usr1, "a new arrival after a take is queued again")
+  // Reset: a queued WINCH is dropped; afterwards WINCH has its default (ignore).
+  assert(unsafe { c_os_test_signal_self(winch) } == 0, "raise WINCH before reset")
+  expect_io_ok(signal_reset_impl([winch]), "reset WINCH")
+  expect_io_ok(signal_reset_impl([winch]), "reset twice")
+  assert(unsafe { c_os_test_signal_self(winch) } == 0, "raise WINCH after reset")
+  assert(unsafe { c_os_signal_wait(0) } == 0, "reset signal is not delivered")
+  // A queued arrival dropped by reset stays dropped after notify again, and a
+  // later arrival is delivered exactly once.
+  assert(unsafe { c_os_test_signal_self(usr1) } == 0, "raise USR1 before reset")
+  expect_io_ok(signal_reset_impl([usr1]), "reset USR1 with an arrival queued")
+  expect_io_ok(signal_notify_impl([usr1]), "notify USR1 again")
+  let ghost = unsafe { c_os_signal_wait(0) }
+  assert(ghost == 0, "dropped arrival must not come back, got " + ghost.to_string())
+  assert(unsafe { c_os_test_signal_self(usr1) } == 0, "raise USR1 after re-notify")
+  assert(unsafe { c_os_signal_wait(1000) } == usr1, "new arrival delivered")
+  let dup = unsafe { c_os_signal_wait(0) }
+  assert(dup == 0, "new arrival delivered once, got " + dup.to_string())
+}
+
+test "stream writes of nothing, stdin_read bounds and BufWriter buffering" {
+  expect_stream_ok(stream_write_bytes_impl(1, Bytes::new(0)), "empty stdout write")
+  expect_stream_ok(stream_write_str_impl(2, ""), "empty stderr write")
+  expect_kind(stdin_read_impl(0), ioerr::ErrorKind::InvalidInput, "stdin_read max 0")
+  expect_kind(stdin_read_impl(-5), ioerr::ErrorKind::InvalidInput, "stdin_read negative max")
+  // A full-capacity writer and an Int-max-sized write request never overflow.
+  let tiny = buf_writer_with_capacity(Stream::Stdout, 4)
+  expect_stream_ok(bw_write_str_impl(tiny, "abc"), "3 of 4")
+  expect_stream_ok(bw_write_impl(tiny, "d".to_bytes()), "exactly fills to capacity")
+  assert(bw_buffered(tiny) == 4, "full")
+  let bw = buf_writer_with_capacity(Stream::Stdout, 16)
+  assert(bw_buffered(bw) == 0, "starts empty")
+  expect_stream_ok(bw_write_impl(bw, "abc".to_bytes()), "write 3")
+  expect_stream_ok(bw_write_str_impl(bw, "\u{0}\r\n"), "write NUL CR LF")
+  expect_stream_ok(bw_writeln_impl(bw, "xyz"), "writeln")
+  assert(bw_buffered(bw) == 10, "10 bytes held: " + bw_buffered(bw).to_string())
+  let expect = "abc\u{0}\r\nxyz\n".to_bytes()
+  let mut i = 0
+  while i < 10 {
+    assert(bw.buf[i] == expect[i], "byte " + i.to_string())
+    i = i + 1
+  }
+  assert(bw_buffered(buf_writer(Stream::Stderr)) == 0, "default writer")
+  assert(buf_writer_with_capacity(Stream::Stdout, 0).buf.length() == BUF_WRITER_CAPACITY, "cap 0 -> default")
+  assert(buf_writer(Stream::Stdout).buf.length() == 65536, "64 KiB default")
+}
+
+test "stdout_write into a pipe whose reader is gone returns Err, without SIGPIPE" {
+  // fd 1 -> a pipe with its read end closed (EPIPE on POSIX, ERROR_NO_DATA on
+  // Windows); a SIGPIPE would kill this test process.
+  assert(unsafe { c_os_test_stdout_closed_pipe(1) } == 0, "redirect stdout")
+  let small = stream_write_str_impl(1, "x")
+  let big = stream_write_bytes_impl(1, Bytes::new(200000))
+  let empty = stream_write_str_impl(1, "")
+  assert(unsafe { c_os_test_stdout_closed_pipe(0) } == 0, "restore stdout")
+  match small {
+    Ok(_) => assert(false, "small write must fail")
+    Err(e) => {
+      assert(ioerr::is_broken_pipe(e) && e.code != 0, "small write kind: " + e.message)
+      assert(e.message.starts_with("write stdout failed"), "small write error: " + e.message)
+    }
+  }
+  match big {
+    Ok(_) => assert(false, "large write must fail")
+    Err(e) => assert(ioerr::is_broken_pipe(e) && e.code != 0, "large write kind: " + e.message)
+  }
+  assert(empty is Ok(_), "an empty write does not touch the pipe")
+}
+
+test "stdout_write with bytes left in the C stdout buffer and a closed reader returns Err" {
+  if is_windows() {
+    return // no SIGPIPE on Windows; the plain closed-pipe case above covers ERROR_NO_DATA
+  }
+  // fd 1 -> closed pipe, then bytes put into the C `stdout` buffer without a
+  // flush: the fflush stdout_write does first must not raise SIGPIPE either.
+  assert(unsafe { c_os_test_stdout_closed_pipe(2) } == 0, "redirect + buffer")
+  let r = stream_write_str_impl(1, "x")
+  assert(unsafe { c_os_test_stdout_closed_pipe(0) } == 0, "restore stdout")
+  match r {
+    Ok(_) => assert(false, "write must fail")
+    Err(e) => assert(ioerr::is_broken_pipe(e) && e.code != 0, "kind: " + e.message)
+  }
+}
+
+fn environ_value(env : Array[(String, String)], name : String) -> Option[String] {
+  let mut i = 0
+  while i < env.length() {
+    let (k, v) = env[i]
+    if k == name {
+      return Some(v)
+    }
+    i = i + 1
+  }
+  None
+}
+
+test "environ lists the live environment, set and unset included" {
+  let key = "PION_OS_ENVIRON_TEST"
+  expect_ok(env_set_impl(key, "a=b \u{e9}"), "env_set")
+  let env = environ_impl()
+  assert(env.length() > 0, "an environment")
+  assert(environ_value(env, key) == Some("a=b \u{e9}"), "set variable listed; the value keeps its '='")
+  let mut i = 0
+  while i < env.length() {
+    let (k, _) = env[i]
+    assert(k.length() > 0 && !k.contains("="), "name without '=': " + k)
+    i = i + 1
+  }
+  expect_ok(env_unset_impl(key), "env_unset")
+  assert(environ_value(environ_impl(), key) is None, "unset variable gone")
+}
+
+fn pairs_str(env : Array[(String, String)]) -> String {
+  let sb = StringBuilder()
+  let mut i = 0
+  while i < env.length() {
+    let (k, v) = env[i]
+    sb.write_string("[" + k + "|" + v + "]")
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+test "parse_environ: first occurrence wins, empty names skipped, Windows names fold case" {
+  let block = "A=1\u{0}B=x=y\u{0}A=2\u{0}noeq\u{0}=C:=C:\\\u{0}=FOO=bar\u{0}=\u{0}E=\u{0}path=p\u{0}PATH=P\u{0}".to_bytes()
+  // The whole result, in order: `noeq` (no '='), `=C:=C:\`, `=FOO=bar` and `=`
+  // (empty names) are skipped; `E=` keeps its empty value.
+  let posix = pairs_str(parse_environ(block, false))
+  assert(posix == "[A|1][B|x=y][E|][path|p][PATH|P]", "POSIX: " + posix)
+  let win = pairs_str(parse_environ(block, true))
+  assert(win == "[A|1][B|x=y][E|][path|p]", "Windows: " + win)
+  // Edge blocks: empty, one entry without a trailing NUL, only skipped entries.
+  assert(pairs_str(parse_environ("".to_bytes(), false)) == "", "empty block")
+  assert(pairs_str(parse_environ("K=v".to_bytes(), false)) == "[K|v]", "no trailing NUL")
+  assert(pairs_str(parse_environ("=\u{0}==\u{0}noeq\u{0}".to_bytes(), false)) == "", "nothing named")
+}
+
+/// The termination and signal_notify handles `std/proc`'s `child_wait_event`
+/// waits on (`pion_os_signal_handles`, not part of the Pion API).
+fn signal_handles() -> (Int64, Int64) {
+  let out = unsafe { ptr_alloc(16L) }
+  unsafe { c_os_signal_handles(out) }
+  let r = (unsafe { ptr_read_i64(out, 0L) }, unsafe { ptr_read_i64(out, 8L) })
+  unsafe { ptr_free(out) }
+  r
+}
+
+fn handle_valid(h : Int64) -> Bool {
+  if is_windows() { h != 0L } else { h >= 0L }
+}
+
+test "std/proc's wait handles are stable; signal_take drops a queued arrival" {
+  // The contract with std/proc (csrc/proc_*.c child_wait_event): once
+  // install_terminate_handler / signal_notify ran, the handles are valid and
+  // never change. (Before them they are -1 / 0: pinned by the std/proc e2e
+  // in a fresh process, since tests here share one process.)
+  expect_ok(install_terminate_impl(), "install")
+  let sub = if is_windows() { SIGINT } else { sigusr1() }
+  expect_ok(signal_notify_impl([sub]), "notify")
+  let a = signal_handles()
+  let b = signal_handles()
+  assert(handle_valid(a.0) && handle_valid(a.1), "valid handles after install + notify")
+  assert(a.0 == b.0 && a.1 == b.1, "stable across calls")
+  expect_ok(install_terminate_impl(), "install again")
+  expect_ok(signal_notify_impl([sub]), "notify again")
+  let c = signal_handles()
+  assert(c.0 == a.0 && c.1 == a.1, "stable across install / notify again")
+  // Drain anything earlier tests left queued.
+  while (unsafe { c_os_signal_wait(0) }) > 0 {}
+  // pion_os_signal_take (std/proc's child_wait_event): drops a queued
+  // arrival, keeps the subscription.
+  assert(unsafe { c_os_test_signal_self(sub) } == 0, "raise for take")
+  unsafe { c_os_signal_take(sub) }
+  assert(unsafe { c_os_signal_wait(0) } == 0, "taken arrival is gone")
+  unsafe { c_os_signal_take(sub) }
+  assert(unsafe { c_os_test_signal_self(sub) } == 0, "raise after take")
+  assert(unsafe { c_os_signal_wait(-1) } == sub, "still subscribed: a new arrival is delivered")
+  expect_ok(signal_reset_impl([sub]), "reset")
+}
+
+test "user_home_dir OS fallback returns a non-empty absolute path" {
+  match user_home_dir_os_impl() {
+    Ok(p) => {
+      assert(p.length() > 0, "user_home_dir_os_impl empty")
+      if is_windows() {
+        assert(
+          p.length() >= 3 && (p.slice(1, 3) == ":\\" || p.slice(1, 3) == ":/" || p.starts_with("\\\\")),
+          "windows user_home_dir not absolute: " + p,
+        )
+      } else {
+        assert(p.starts_with("/"), "posix user_home_dir not absolute: " + p)
+      }
+    }
+    Err(e) => assert(false, "user_home_dir_os_impl failed: " + e.message)
+  }
+}
+
+fn expect_memory(r : Result[ProcessMemory, ioerr::IoError], what : String) -> ProcessMemory {
+  match r {
+    Ok(m) => {
+      assert(m.rss_bytes > 0L, what + ": rss_bytes " + m.rss_bytes.to_string())
+      assert(m.footprint_bytes > 0L, what + ": footprint_bytes " + m.footprint_bytes.to_string())
+      assert(
+        m.peak_rss_bytes >= m.rss_bytes,
+        what + ": peak_rss_bytes " + m.peak_rss_bytes.to_string() + " < rss_bytes " + m.rss_bytes.to_string(),
+      )
+      m
+    }
+    Err(e) => {
+      assert(false, what + " failed: " + e.message)
+      ProcessMemory::{ rss_bytes: 0L, footprint_bytes: 0L, peak_rss_bytes: 0L }
+    }
+  }
+}
+
+test "process_memory: positive figures, peak never below rss, a touched 32 MiB block is resident" {
+  let m0 = expect_memory(process_memory_impl(), "process_memory")
+  let size = 33554432
+  let big = Bytes::new(size)
+  let mut i = 0
+  while i < size {
+    big[i] = 1.to_byte()
+    i = i + 4096
+  }
+  let m1 = expect_memory(process_memory_impl(), "process_memory with 32 MiB touched")
+  assert(m1.rss_bytes >= 16777216L, "32 MiB touched, rss_bytes " + m1.rss_bytes.to_string())
+  assert(m1.peak_rss_bytes >= m0.peak_rss_bytes, "peak_rss_bytes never decreases")
+  assert(big[size - 4096] == 1.to_byte(), "block still live")
+}
+
+fn status_str(r : Result[ProcessMemory, ioerr::IoError]) -> String {
+  match r {
+    Ok(m) => m.rss_bytes.to_string() + "/" + m.footprint_bytes.to_string() + "/" + m.peak_rss_bytes.to_string()
+    Err(e) => "err:" + ioerr::kind_name(e.kind)
+  }
+}
+
+test "process_memory_from_status: kB lines, fallbacks and malformed lines" {
+  let full = "Name:\tpion\nVmPeak:\t  9000 kB\nVmHWM:\t    3000 kB\nVmRSS:\t    2000 kB\nRssAnon:\t    1500 kB\nRssFile:\t 500 kB\n"
+  let got = status_str(process_memory_from_status(full.to_bytes()))
+  assert(got == "2048000/1536000/3072000", "full: " + got)
+  // No RssAnon (kernels before 4.5): footprint is rss. No VmHWM: peak is rss.
+  let old = status_str(process_memory_from_status("VmRSS: 10 kB".to_bytes()))
+  assert(old == "10240/10240/10240", "VmRSS only, no trailing newline: " + old)
+  // A peak below rss (sampled at different moments) is raised to rss.
+  let low = status_str(process_memory_from_status("VmHWM: 1 kB\nVmRSS: 4 kB\n".to_bytes()))
+  assert(low == "4096/4096/4096", "peak below rss: " + low)
+  // Malformed lines are skipped; the first well-formed line of a key wins.
+  let bad = "VmRSSX: 7 kB\nVmRSS: abc kB\nVmRSS: 8 MB\nVmRSS: 9\nVmRSS 5 kB\nVmRSS: 99999999999999999999 kB\nVmRSS: 3 kB\nVmRSS: 6 kB\n"
+  let first = status_str(process_memory_from_status(bad.to_bytes()))
+  assert(first == "3072/3072/3072", "first well-formed VmRSS: " + first)
+  let none = status_str(process_memory_from_status("Name: x\nRssAnon: 5 kB\n".to_bytes()))
+  assert(none == "err:other", "no VmRSS: " + none)
+  let empty = status_str(process_memory_from_status("".to_bytes()))
+  assert(empty == "err:other", "empty text: " + empty)
+}
+
+fn cpu_ns() -> Int64 {
+  match thread_cpu_ns_impl() {
+    Ok(v) => v
+    Err(e) => {
+      assert(false, "thread_cpu_ns failed: " + e.message)
+      0L
+    }
+  }
+}
+
+test "thread_cpu_ns never decreases and advances under CPU work" {
+  let t0 = cpu_ns()
+  let t1 = cpu_ns()
+  assert(t0 >= 0L && t1 >= t0, "monotonic: " + t0.to_string() + " then " + t1.to_string())
+  // Busy work in rounds until the clock moves (Windows counts in scheduler
+  // ticks of ~15.6 ms); bounded so a stuck clock fails instead of hanging.
+  let mut acc = 0L
+  let mut t2 = cpu_ns()
+  let mut rounds = 0
+  while t2 == t1 && rounds < 20000 {
+    let mut i = 0
+    while i < 100000 {
+      acc = acc * 6364136223846793005L + i.to_int64()
+      i = i + 1
+    }
+    t2 = cpu_ns()
+    rounds = rounds + 1
+  }
+  assert(t2 > t1, "advanced after " + rounds.to_string() + " rounds (acc " + acc.to_string() + ")")
+}
+
+fn tune_str(r : CAllocatorTuneResult) -> String {
+  (if r.arena_max_set { "A" } else { "-" }) + (if r.mmap_threshold_set { "M" } else { "-" }) +
+  (if r.trim_threshold_set { "T" } else { "-" })
+}
+
+test "tune_c_allocator: opt-in, glibc only, the environment wins and is never written" {
+  let zero = tune_str(tune_c_allocator_impl(0, 0, 0))
+  assert(zero == "---", "zero values change nothing, got " + zero)
+  let negative = tune_str(tune_c_allocator_impl(-1, -131072, 0))
+  assert(negative == "---", "negative values change nothing, got " + negative)
+  let env = environ_impl()
+  let preset = environ_value(env, "MALLOC_ARENA_MAX") is Some(_) ||
+  environ_value(env, "MALLOC_MMAP_THRESHOLD_") is Some(_) ||
+  environ_value(env, "MALLOC_TRIM_THRESHOLD_") is Some(_) ||
+  environ_value(env, "GLIBC_TUNABLES") is Some(_)
+  let glibc = unsafe { c_os_test_is_glibc() } != 0
+  let all = tune_str(tune_c_allocator_impl(2, 131072, 131072))
+  if !glibc {
+    assert(all == "---", "not glibc: nothing applied, got " + all)
+    let trimmed = trim_c_allocator_impl()
+    assert(!trimmed, "not glibc: trim_c_allocator is false")
+    return
+  }
+  if preset {
+    note("tune_c_allocator: MALLOC_* or GLIBC_TUNABLES preset, environment-free case skipped")
+  } else {
+    assert(all == "AMT", "glibc: every value applied, got " + all)
+  }
+  // The environment is never written (children inherit nothing).
+  let after = environ_impl()
+  assert(
+    environ_value(after, "MALLOC_ARENA_MAX") == environ_value(env, "MALLOC_ARENA_MAX") &&
+    environ_value(after, "MALLOC_MMAP_THRESHOLD_") == environ_value(env, "MALLOC_MMAP_THRESHOLD_") &&
+    environ_value(after, "MALLOC_TRIM_THRESHOLD_") == environ_value(env, "MALLOC_TRIM_THRESHOLD_"),
+    "environment unchanged",
+  )
+  if environ_value(env, "MALLOC_ARENA_MAX") is None && environ_value(env, "GLIBC_TUNABLES") is None {
+    // A non-empty MALLOC_ARENA_MAX is the operator's choice: arena_max is skipped.
+    expect_ok(env_set_impl("MALLOC_ARENA_MAX", "4"), "env_set MALLOC_ARENA_MAX")
+    let skipped = tune_str(tune_c_allocator_impl(2, 0, 0))
+    // An empty one is not a choice.
+    expect_ok(env_set_impl("MALLOC_ARENA_MAX", ""), "env_set MALLOC_ARENA_MAX empty")
+    let empty = tune_str(tune_c_allocator_impl(2, 0, 0))
+    // Match the complete key, including after another setting.
+    let other = "glibc.malloc.arena_max_extra=4"
+    expect_ok(env_set_impl("GLIBC_TUNABLES", other), "env_set longer key")
+    let longer = tune_str(tune_c_allocator_impl(2, 0, 0))
+    let choices = "glibc.malloc.trim_threshold=0:glibc.malloc.arena_max=4"
+    expect_ok(env_set_impl("GLIBC_TUNABLES", choices), "env_set GLIBC_TUNABLES")
+    let tunable = tune_str(tune_c_allocator_impl(2, 0, 0))
+    expect_ok(env_unset_impl("GLIBC_TUNABLES"), "env_unset GLIBC_TUNABLES")
+    expect_ok(env_unset_impl("MALLOC_ARENA_MAX"), "env_unset MALLOC_ARENA_MAX")
+    assert(skipped == "---", "MALLOC_ARENA_MAX=4 respected, got " + skipped)
+    assert(empty == "A--", "empty MALLOC_ARENA_MAX ignored, got " + empty)
+    assert(longer == "A--", "longer key ignored, got " + longer)
+    assert(tunable == "---", "GLIBC_TUNABLES arena_max respected, got " + tunable)
+  }
+  // malloc_trim answers either way; whether memory went back depends on the heap.
+  if trim_c_allocator_impl() {
+    note("trim_c_allocator: malloc_trim returned memory to the OS")
+  }
+}
+
+struct LiveNode {
+  kids : Array[LiveNode]
+}
+
+test "check_live_growth: passes on freed work and warm caches, fails on cycles and growing lists" (w : World) {
+  if allocator_slab_class_stats(w).length() == 0 {
+    match check_live_growth(w, fn() -> Unit { () }) {
+      Ok(_) => panic("expected Err where live objects are not counted")
+      Err(msg) => assert(msg == "live objects are not counted on this runtime", msg)
+    }
+    return
+  }
+  let cache : Map[Int, Array[Int]] = Map([])
+  let freed = check_live_growth(w, fn() -> Unit {
+    let n = LiveNode::{ kids: [] }
+    n.kids.push(LiveNode::{ kids: [] })
+    if !cache.contains(1) {
+      cache.set(1, [n.kids.length()])
+    }
+  })
+  assert(freed is Ok(_), "freed work and a warm cache pass")
+  // The array is taken out of the node before the node goes into it: no write
+  // in this body stores the array, so L_RC_STRUCT_CYCLE cannot see the cycle.
+  match check_live_growth(w, rounds=50, fn() -> Unit {
+    let n = LiveNode::{ kids: [] }
+    let xs = live_kids(n)
+    xs.push(n)
+  }) {
+    Ok(_) => panic("a cycle per round must fail")
+    Err(msg) => {
+      assert(msg.contains("after 50 rounds"), msg)
+      assert(msg.contains(" B class +"), msg)
+    }
+  }
+  let kept : Array[Bytes] = []
+  match check_live_growth(w, rounds=20, fn() -> Unit { kept.push(Bytes::new(8000)) }) {
+    Ok(_) => panic("a list growing by a medium block per round must fail")
+    Err(msg) => assert(msg.contains("larger blocks +20"), msg)
+  }
+  // Small, medium and large strings in turn: no size alone grows every round.
+  let sizes = [32, 3000, 300000]
+  let texts : Array[String] = []
+  match check_live_growth(w, rounds=30, fn() -> Unit { texts.push(Bytes::new(sizes[texts.length() % 3]).to_string()) }) {
+    Ok(_) => panic("a list growing by mixed sizes must fail")
+    Err(msg) => assert(msg.contains(" B class +") && msg.contains("larger blocks +20"), msg)
+  }
+  // A slot whose value is replaced each round holds one object whatever its size, and
+  // hides no list growing next to it.
+  let slot : Array[Bytes] = [Bytes::new(1)]
+  let mut turn = 0
+  let replace = fn() -> Unit {
+    turn = turn + 1
+    slot[0] = Bytes::new([4096, 65536, 131072, 300000][turn % 4])
+  }
+  for rounds in [20, 21, 22, 23] {
+    let r = check_live_growth(w, rounds=rounds, replace)
+    assert(r is Ok(_), "a replaced cache slot passes over " + rounds.to_string() + " rounds")
+    let r = check_live_growth(w, rounds=rounds, fn() -> Unit { replace(); texts.push(Bytes::new(32).to_string()) })
+    assert(r is Err(_), "a list growing next to the slot fails over " + rounds.to_string() + " rounds")
+  }
+}
+
+fn live_kids(n : LiveNode) -> Array[LiveNode] {
+  n.kids
+}
+
+test "budget_counters: plain test runtime reports unavailable and budget_delta computes diffs" (w : World) {
+  let c = budget_counters(w)
+  assert(!c.available, "plain test runtime must report available == false")
+  assert(
+    c.heap_allocs == 0L && c.heap_alloc_bytes == 0L &&
+    c.backing_allocs == 0L && c.backing_alloc_bytes == 0L &&
+    c.rc_inc == 0L && c.rc_dec == 0L && c.rc_destroy == 0L,
+    "plain test runtime must report zero counters",
+  )
+  match check_budget(w, max_heap_allocs=0L, max_rc_inc=0L, fn() -> Unit { () }) {
+    Ok(_) => panic("expected unavailable Err in plain test runtime")
+    Err(msg) => assert(
+      msg == "budget counters unavailable; run with pionc test --profile=alloc,rc",
+      "unexpected message: " + msg,
+    )
+  }
+  let a = BudgetCounters::{
+    available: true,
+    heap_allocs: 10L,
+    heap_alloc_bytes: 240L,
+    backing_allocs: 2L,
+    backing_alloc_bytes: 128L,
+    rc_inc: 5L,
+    rc_dec: 4L,
+    rc_destroy: 3L,
+  }
+  let b = BudgetCounters::{
+    available: true,
+    heap_allocs: 17L,
+    heap_alloc_bytes: 400L,
+    backing_allocs: 5L,
+    backing_alloc_bytes: 384L,
+    rc_inc: 11L,
+    rc_dec: 9L,
+    rc_destroy: 6L,
+  }
+  let d = budget_delta(a, b)
+  assert(
+    d.available && d.heap_allocs == 7L && d.heap_alloc_bytes == 160L &&
+    d.backing_allocs == 3L && d.backing_alloc_bytes == 256L &&
+    d.rc_inc == 6L && d.rc_dec == 5L && d.rc_destroy == 3L,
+    "budget_delta mismatch",
+  )
+  let mixed = budget_delta(c, b)
+  assert(!mixed.available, "delta must be unavailable if either snapshot is unavailable")
+}

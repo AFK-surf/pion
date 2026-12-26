@@ -1,0 +1,371 @@
+name: Formal proofs
+
+on:
+  pull_request:
+  merge_group:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/formal-proofs.yml'
+      - 'runtime/**'
+      - 'scripts/test-model-check.sh'
+      - 'tests/model_check/**'
+      - '.github/actions/setup-pion/**'
+      - 'bootstrap/pionc-seed.ssa.gz'
+      - 'compiler/src/**'
+      - 'lean/**'
+      - 'scripts/build-qbe.sh'
+      - 'scripts/build-runtime.sh'
+      - 'scripts/need-built.sh'
+      - 'scripts/lean-lock.sh'
+      - 'scripts/test-lean.sh'
+      - 'tests/e2e/p35a_verify_mut/vlib/**'
+      - 'tests/lean/**'
+      - 'tests/soundness/**'
+      - 'tools/qbe_tv/**'
+      - 'vendor/qbe/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: formal-proofs-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  c11-model-check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    env:
+      GENMC_REV: 29b03a66402c4453fc77901ef3be90bb55707cd4 # v0.17.0
+    steps:
+      - name: Record job start
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+
+      - name: Detect relevant changes
+        id: changes
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          run=true
+          base=""
+          case "$GITHUB_EVENT_NAME" in
+            pull_request|merge_group) base=$BASE_SHA ;;
+            push)
+              case "$BEFORE_SHA" in
+                ''|0000000000000000000000000000000000000000) ;;
+                *) base=$BEFORE_SHA ;;
+              esac
+              ;;
+          esac
+          # A queue batch or push range may be deeper than the checkout. If the
+          # base remains unavailable, run the full check.
+          if [ -n "$base" ]; then
+            git cat-file -e "$base^{commit}" 2>/dev/null ||
+              git fetch --no-tags --depth=1 origin "$base" || :
+            if changed=$(git diff --name-only "$base" HEAD -- \
+              .github/workflows/formal-proofs.yml runtime/ scripts/test-model-check.sh \
+              tests/model_check/); then
+              [ -n "$changed" ] || run=false
+            fi
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+
+      - name: Restore GenMC
+        if: steps.changes.outputs.run == 'true'
+        id: genmc
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/genmc-cache
+          key: genmc-noble-x64-llvm18-o1-${{ env.GENMC_REV }}
+
+      - name: Install GenMC dependencies
+        if: steps.changes.outputs.run == 'true'
+        env:
+          CACHE_HIT: ${{ steps.genmc.outputs.cache-hit }}
+        run: |
+          packages="clang-18 libllvm18"
+          if [ "$CACHE_HIT" != true ]; then
+            packages="$packages g++-14 llvm-18-dev libffi-dev libedit-dev ninja-build zlib1g-dev"
+          fi
+          missing=""
+          for pkg in $packages; do
+            [ "$(dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null)" = "install ok installed" ] || missing="$missing $pkg"
+          done
+          if [ -n "$missing" ]; then
+            sudo apt-get update -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 -o Acquire::Retries=2 -o DPkg::Lock::Timeout=30
+            sudo apt-get install -y --no-install-recommends -o DPkg::Lock::Timeout=30 $missing
+          fi
+
+      - name: Build pinned GenMC
+        if: steps.changes.outputs.run == 'true' && steps.genmc.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL "https://codeload.github.com/MPI-SWS/genmc/tar.gz/$GENMC_REV" -o "$RUNNER_TEMP/genmc.tar.gz"
+          mkdir "$RUNNER_TEMP/genmc-src"
+          tar -xzf "$RUNNER_TEMP/genmc.tar.gz" --strip-components=1 -C "$RUNNER_TEMP/genmc-src"
+          cmake -S "$RUNNER_TEMP/genmc-src" -B "$RUNNER_TEMP/genmc-build" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS_RELEASE='-O1 -g0 -DNDEBUG' \
+            -DCMAKE_CXX_SCAN_FOR_MODULES=OFF \
+            -DCMAKE_CXX_COMPILER=g++-14 -DCMAKE_PREFIX_PATH=/usr/lib/llvm-18 \
+            -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/genmc-cache" -DBUILD_TESTING=OFF
+          cmake --build "$RUNNER_TEMP/genmc-build" --target genmc --parallel "$(nproc)"
+          install -Dm755 "$RUNNER_TEMP/genmc-build/bin/genmc" "$RUNNER_TEMP/genmc-cache/bin/genmc"
+          mkdir -p "$RUNNER_TEMP/genmc-cache/include/genmc/runtime"
+          cp -R "$RUNNER_TEMP/genmc-src/lli/runtime-include/c/." "$RUNNER_TEMP/genmc-cache/include/genmc/runtime/"
+
+      - name: Check C11 runtime cases and negative mutations
+        if: steps.changes.outputs.run == 'true'
+        run: GENMC="$RUNNER_TEMP/genmc-cache/bin/genmc" sh scripts/test-model-check.sh --require-genmc
+
+      - name: Save GenMC
+        if: github.ref == 'refs/heads/main' && steps.changes.outputs.run == 'true' && steps.genmc.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/genmc-cache
+          key: genmc-noble-x64-llvm18-o1-${{ env.GENMC_REV }}
+
+      - name: Check 60s duration target
+        if: always()
+        run: |
+          elapsed=$(($(date +%s) - JOB_START_EPOCH))
+          if [ "$elapsed" -gt 60 ]; then
+            echo "::warning title=CI duration > 60s::c11-model-check took ${elapsed}s"
+          fi
+
+  lean-proofs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    env:
+      LEAN_LAKE_JOBS: "2"
+      AENEAS_REV: 1dc8ad31b1b062a77c50e29144a6c7bba955fa09
+      ELAN_VERSION: v4.4.0
+      LEAN_SEED_SHA256: 533635c6973eaf50de3766f60d22161e23bb1aa29cbac79efe6947aab8e7378a
+      LEAN_PROOFS_SEED_SHA256: 6f920abe7effa6263efd658b35a53dfb7ca1167ec1a4a55120594164aa3771eb
+    steps:
+      - name: Record job start
+        run: |
+          {
+            echo "JOB_START_EPOCH=$(date +%s)"
+            echo "ELAN_HOME=$RUNNER_TEMP/lean-seed/elan"
+            echo "LEAN_WORK=$RUNNER_TEMP/lean-work"
+          } >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+
+      - name: Detect relevant changes
+        id: changes
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+        run: |
+          run=true
+          case "$GITHUB_EVENT_NAME" in
+            pull_request|merge_group)
+              # A queue batch may be deeper than the checkout. If the base
+              # remains unavailable, run the full check.
+              if [ -n "$BASE_SHA" ]; then
+                git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null ||
+                  git fetch --no-tags --depth=1 origin "$BASE_SHA" || :
+                if changed=$(git diff --name-only "$BASE_SHA" HEAD -- \
+                  .github/workflows/formal-proofs.yml runtime/ .github/actions/setup-pion/ \
+                  bootstrap/pionc-seed.ssa.gz compiler/src/ lean/ \
+                  scripts/build-qbe.sh scripts/build-runtime.sh scripts/need-built.sh scripts/lean-lock.sh \
+                  scripts/test-lean.sh tests/e2e/p35a_verify_mut/vlib/ tests/lean/ \
+                  tests/soundness/ tools/qbe_tv/ vendor/qbe/); then
+                  [ -n "$changed" ] || run=false
+                fi
+              fi
+              ;;
+          esac
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+
+      - name: Fetch bootstrap Pion
+        if: steps.changes.outputs.run == 'true'
+        id: bootstrap
+        uses: ./.github/actions/setup-pion
+        with:
+          mode: fetch
+          pion-rev: c861011de0af8bd76ef424ba050803b212ed4bbb
+          toolchain-sha256: cec13005f351ce31707e31cdee9895dcf6e6d6fb9c872cd8ee163a4797a3cacd
+          self-test: version
+          add-to-path: false
+
+      - name: Compute Linux QBE cache key
+        if: steps.changes.outputs.run == 'true'
+        id: qbe_key
+        run: |
+          h="$(
+            {
+              uname -s -m
+              "${CC:-cc}" --version
+            } | sha256sum | cut -c1-16
+          )"
+          echo "h=$h" >> "$GITHUB_OUTPUT"
+
+      - name: Restore Linux x86_64 QBE cache
+        if: steps.changes.outputs.run == 'true'
+        id: qbecache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ${{ runner.temp }}/lean-pion/bin/qbe
+            ${{ runner.temp }}/lean-qbe-build
+          key: qbe-linux-x86_64-v1-${{ hashFiles('vendor/qbe/**', 'scripts/build-qbe.sh') }}-${{ steps.qbe_key.outputs.h }}
+
+      - name: Validate restored Linux QBE cache
+        if: steps.changes.outputs.run == 'true'
+        env:
+          CACHE_HIT: ${{ steps.qbecache.outputs.cache-hit }}
+        run: |
+          if [ "$CACHE_HIT" = true ] &&
+             [ -x "$RUNNER_TEMP/lean-pion/bin/qbe" ] &&
+             [ -s "$RUNNER_TEMP/lean-qbe-build/config.h" ] &&
+             [ -s "$RUNNER_TEMP/lean-qbe-build/main.o" ] &&
+             [ -s "$RUNNER_TEMP/lean-qbe-build/amd64/isel.o" ]; then
+            echo "QBE cache hit validated; skipping build-qbe.sh"
+            echo "PION_SKIP_QBE_BUILD=1" >> "$GITHUB_ENV"
+          else
+            if [ "$CACHE_HIT" = true ]; then
+              echo "::warning title=Invalid QBE cache::restored lean-pion/bin/qbe or lean-qbe-build incomplete; rebuilding"
+              rm -rf "$RUNNER_TEMP/lean-pion/bin/qbe" "$RUNNER_TEMP/lean-qbe-build"
+            fi
+            echo "PION_SKIP_QBE_BUILD=0" >> "$GITHUB_ENV"
+          fi
+
+      - name: Restore Lean toolchain and dependencies
+        if: steps.changes.outputs.run == 'true'
+        id: lean-seed
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/lean-seed
+          key: lean-proof-v3-${{ env.LEAN_SEED_SHA256 }}-${{ env.LEAN_PROOFS_SEED_SHA256 }}-${{ runner.os }}-${{ runner.arch }}-${{ env.ELAN_VERSION }}-${{ env.AENEAS_REV }}-${{ hashFiles('lean/lean-toolchain', 'lean/lake-manifest.json', 'lean/PionLean.lean', 'lean/PionLean/**') }}
+
+      - name: Restore Pion build cache
+        if: steps.changes.outputs.run == 'true'
+        id: pion-cas
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/lean-pion-cas
+          key: lean-pion-cas-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('bootstrap/pionc-seed.ssa.gz', 'vendor/qbe/**', 'runtime/**') }}-${{ hashFiles('compiler/src/**') }}
+          restore-keys: lean-pion-cas-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('bootstrap/pionc-seed.ssa.gz', 'vendor/qbe/**', 'runtime/**') }}-
+
+      - name: Build the candidate extractor and run the proofs
+        if: steps.changes.outputs.run == 'true'
+        env:
+          LEAN_SEED_CACHE_HIT: ${{ steps.lean-seed.outputs.cache-hit }}
+          BOOTSTRAP_PIONC: ${{ steps.bootstrap.outputs.pionc }}
+          PION_CACHE_DIR: ${{ runner.temp }}/lean-pion-cas
+        run: |
+          git status --porcelain --untracked-files=all --ignored > "$RUNNER_TEMP/lean-tree.before"
+          bin="$RUNNER_TEMP/lean-pion/bin"
+          lib="$RUNNER_TEMP/lean-pion/lib"
+          install_lean_seed() {
+            release=https://github.com/AFK-surf/pion/releases/download/lean-seed-v1
+            seed="$RUNNER_TEMP/lean-seed"
+            upstream=lean-aeneas-seed-linux-x86_64.tar.zst
+            baseline=lean-proofs-baseline-linux-x86_64.tar.zst
+            curl -fsSL --retry 1 "$release/$upstream" -o "$RUNNER_TEMP/$upstream"
+            echo "$LEAN_SEED_SHA256  $RUNNER_TEMP/$upstream" | sha256sum -c -
+            mkdir -p "$seed"
+            tar --zstd -xf "$RUNNER_TEMP/$upstream" -C "$seed"
+            curl -fsSL --retry 1 "$release/$baseline" -o "$RUNNER_TEMP/$baseline"
+            echo "$LEAN_PROOFS_SEED_SHA256  $RUNNER_TEMP/$baseline" | sha256sum -c -
+            tar --zstd -xf "$RUNNER_TEMP/$baseline" -C "$seed/build"
+          }
+
+          build_candidate() {
+            mkdir -p "$bin"
+            PION_QBE_BUILD_DIR="$RUNNER_TEMP/lean-qbe-build" sh scripts/build-qbe.sh "$bin/qbe"
+            sh scripts/build-runtime.sh --out-dir "$lib" --cli
+            . scripts/need-built.sh
+            need_built build-qbe.sh "$bin/qbe"
+            need_built build-runtime.sh "$lib/libpionrt.a" "$lib/libpionrt_cli.a" "$lib/libpionrt_simd.a"
+            export PION_QBE="$bin/qbe"
+            if [ -z "${BOOTSTRAP_PIONC:-}" ]; then
+              # Same Linux x86_64 Stage 0 seed and direct-object path as bootstrap.sh.
+              gzip -dc bootstrap/pionc-seed.ssa.gz > "$RUNNER_TEMP/pionc0.ssa"
+              "$PION_QBE" -t amd64_sysv --obj -o "$RUNNER_TEMP/pionc0.o" "$RUNNER_TEMP/pionc0.ssa"
+              "${CC:-cc}" "$RUNNER_TEMP/pionc0.o" "$lib/libpionrt_simd.a" "$lib/libpionrt_cli.a" \
+                -lm -lpthread -o "$RUNNER_TEMP/pionc0"
+              BOOTSTRAP_PIONC="$RUNNER_TEMP/pionc0"
+            fi
+            PION_RT_LIB="$lib/libpionrt_cli.a" PION_NO_PROVENANCE=1 \
+              "$BOOTSTRAP_PIONC" build -o "$bin/pionc" compiler/src/core compiler/src/cli
+          }
+
+          if [ "$LEAN_SEED_CACHE_HIT" != true ]; then
+            install_lean_seed &
+            seed_pid=$!
+            build_candidate &
+            build_pid=$!
+            seed_status=0
+            build_status=0
+            wait "$seed_pid" || seed_status=$?
+            wait "$build_pid" || build_status=$?
+            [ "$seed_status" -eq 0 ] || exit "$seed_status"
+            [ "$build_status" -eq 0 ] || exit "$build_status"
+          else
+            build_candidate
+          fi
+          export PION_QBE="$bin/qbe"
+          export PION_RT_LIB="$lib/libpionrt.a"
+          export PATH="$ELAN_HOME/bin:$PATH"
+          export AENEAS_DIR="$RUNNER_TEMP/lean-seed/aeneas/backends/lean"
+          sha256sum --quiet -c "$RUNNER_TEMP/lean-seed/inputs.sha256"
+          [ "$(cat "$RUNNER_TEMP/lean-seed/aeneas-rev")" = "$AENEAS_REV" ]
+          export LEAN_MOVE_SEED=1
+          export LEAN_PACKAGES_SEED="$RUNNER_TEMP/lean-seed/packages"
+          export LEAN_BUILD_SEED="$RUNNER_TEMP/lean-seed/build"
+          export LEAN_SEED_OVERRIDES="$RUNNER_TEMP/lean-seed/package-overrides.json"
+          # Aeneas disables precompiled meta modules when CI is set. The seed
+          # was built with those modules enabled.
+          env -u CI sh scripts/test-lean.sh "$bin/pionc"
+          sh scripts/lean-lock.sh "$bin/pionc" --check
+          git status --porcelain --untracked-files=all --ignored > "$RUNNER_TEMP/lean-tree.after"
+          cmp "$RUNNER_TEMP/lean-tree.before" "$RUNNER_TEMP/lean-tree.after"
+
+      - name: Save Linux x86_64 QBE cache
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.changes.outputs.run == 'true' && steps.qbecache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ${{ runner.temp }}/lean-pion/bin/qbe
+            ${{ runner.temp }}/lean-qbe-build
+          key: qbe-linux-x86_64-v1-${{ hashFiles('vendor/qbe/**', 'scripts/build-qbe.sh') }}-${{ steps.qbe_key.outputs.h }}
+
+      - name: Collect the warmed package cache
+        if: github.ref == 'refs/heads/main' && steps.changes.outputs.run == 'true' && steps.lean-seed.outputs.cache-hit != 'true'
+        run: |
+          mv "$LEAN_WORK/proj/.lake/packages" "$RUNNER_TEMP/lean-seed/packages"
+          mv "$LEAN_WORK/proj/.lake/build" "$RUNNER_TEMP/lean-seed/build"
+
+      - name: Save Lean toolchain and dependencies
+        if: github.ref == 'refs/heads/main' && steps.changes.outputs.run == 'true' && steps.lean-seed.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/lean-seed
+          key: ${{ steps.lean-seed.outputs.cache-primary-key }}
+
+      - name: Save Pion build cache
+        if: github.ref == 'refs/heads/main' && steps.changes.outputs.run == 'true' && steps.pion-cas.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/lean-pion-cas
+          key: ${{ steps.pion-cas.outputs.cache-primary-key }}
+
+      - name: Check 60s duration target
+        if: always()
+        run: |
+          elapsed=$(($(date +%s) - JOB_START_EPOCH))
+          if [ "$elapsed" -gt 60 ]; then
+            echo "::warning title=CI duration > 60s::lean-proofs took ${elapsed}s"
+          fi

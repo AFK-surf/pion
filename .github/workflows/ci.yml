@@ -1,0 +1,2510 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - 'README.md'
+      - 'BEST_PRACTICES.md'
+      - 'AGENTS.md'
+      - 'LICENSE'
+      - 'THIRD_PARTY_NOTICES.md'
+      - 'docs/ci-template.md'
+      - 'site/**'
+      - 'benchmarks/README.md'
+      - 'benchmarks/related_post_gen/**'
+      - 'benchmarks/agent_eval/**'
+      - 'benchmarks/v2/**'
+      - 'benchmarks/c/**'
+      - 'benchmarks/rust/**'
+      - 'benchmarks/zig/**'
+      - 'benchmarks/moonbit/**'
+      - 'benchmarks/go/**'
+      - 'benchmarks/http_service/**'
+      - 'benchmarks/results/**'
+      - 'benchmarks/tools/gen_compile_bench.c'
+  # No path filter on pull_request / merge_group: a required check of a run that
+  # never started stays pending (the PR could never be queued). The `changes`
+  # job applies scripts/ci-ignored-paths.txt instead (push keeps paths-ignore,
+  # checked equal to that file by scripts/ci-changes.py check-workflow).
+  pull_request:
+  merge_group:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  # Whether this run touches anything outside scripts/ci-ignored-paths.txt.
+  # Every heavy job needs it and skips on code_changed=false; `CI required`
+  # is red unless this job succeeded with exactly true/false (never "all
+  # skipped, so green" after a failure here).
+  changes:
+    name: Changed paths
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      contents: read
+      actions: read # main push: check default-branch caches and queue run artifacts
+      pull-requests: read # merge_group: the queued pull request's commit count
+    outputs:
+      code_changed: ${{ steps.decide.outputs.code_changed }}
+      # vendor/qbe/** changed (or unknown): the x86_64 bootstrap also runs K1 on arm64_apple.
+      qbe_changed: ${{ steps.decide.outputs.qbe_changed }}
+      win_sensitive: ${{ steps.decide.outputs.win_sensitive }}
+      arm64_sensitive: ${{ steps.decide.outputs.arm64_sensitive }}
+      stress_pkgs: ${{ steps.decide.outputs.stress_pkgs }}
+      # The qbe-windows-x86_64 line of PION_CACHE_PREFIXES, hashed here once: on Windows the same
+      # hashFiles() differs (CRLF checkout, case-insensitive file order), so that job must not hash it.
+      qbe_windows_x86_64_prefix: ${{ steps.decide.outputs.qbe_windows_x86_64_prefix }}
+      reuse_run_id: ${{ steps.decide.outputs.reuse_run_id }}
+      reuse_miss_caches: ${{ steps.decide.outputs.reuse_miss_caches }}
+      reuse_art_darwin_arm64: ${{ steps.decide.outputs.reuse_art_darwin_arm64 }}
+      reuse_art_linux_x86_64: ${{ steps.decide.outputs.reuse_art_linux_x86_64 }}
+      reuse_art_linux_arm64: ${{ steps.decide.outputs.reuse_art_linux_arm64 }}
+      reuse_art_windows_x86_64: ${{ steps.decide.outputs.reuse_art_windows_x86_64 }}
+      reuse_art_windows_arm64: ${{ steps.decide.outputs.reuse_art_windows_arm64 }}
+    steps:
+      - name: Record job start
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          filter: blob:none
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /scripts/
+            /.github/actions/setup-pion/setup-pion-ci.py
+            /compiler/src/cli/cross.pion
+            /compiler/src/cli/link_line.pion
+            /examples/wasm_plugin/hosts/rust_wasmi/Cargo.lock
+            /vendor/qbe/
+
+      # On PRs and merge groups, runs no code of the candidate tree: the commit-count rules are shell
+      # here, and the ignored-path / stress decision runs the BASE commit's
+      # scripts/ci-changes.py on the base's scripts/ci-ignored-paths.txt (a pull
+      # request that edits them is judged by the old ones; none on the base:
+      # everything runs, no stress loops). One commit per pull request (the
+      # queue rebases, each commit keeps its author): on the pull request in
+      # queue mode (early feedback), and always in the queue itself, so no green
+      # check from before the switch can carry a multi-commit pull request in.
+      - name: Decide code_changed and stress_pkgs (one commit per PR)
+        id: decide
+        timeout-minutes: 1
+        env:
+          EVENT: ${{ github.event_name }}
+          MERGE_QUEUE: ${{ vars.PION_MERGE_QUEUE }}
+          PR_COMMITS: ${{ github.event.pull_request.commits }}
+          QUEUE_REF: ${{ github.event.merge_group.head_ref }}
+          QUEUE_TOKEN: ${{ github.token }} # queue: PR commit count; main: read-only reuse discovery
+          PION_TOOLCHAIN_PUBLISH: ${{ vars.PION_TOOLCHAIN_PUBLISH }}
+          PION_CACHE_PREFIXES: |
+            cross-zig-0.17.1-linux-x64-e2e-v5-${{ hashFiles('scripts/ci-zig-libcache.py', 'scripts/ci-cross-zig.sh', 'compiler/src/cli/cross.pion', 'compiler/src/cli/link_line.pion') }}-
+            cross-zig-0.17.1-linux-arm64-prep-v5-${{ hashFiles('scripts/ci-zig-libcache.py', 'scripts/ci-cross-zig.sh', 'compiler/src/cli/cross.pion', 'compiler/src/cli/link_line.pion') }}-
+            wasm-plugin-wasmi-linux-x64-${{ hashFiles('examples/wasm_plugin/hosts/rust_wasmi/Cargo.lock') }}
+            msys2-ucrt64-v2-gcc
+            msys2-clangarm64-v2-clang
+            qbe-darwin-arm64-v1-${{ hashFiles('vendor/qbe/**', 'scripts/build-qbe.sh', 'scripts/build-qbe-san.sh', 'scripts/macos-version.sh') }}-
+            qbe-windows-x86_64-v1-${{ hashFiles('vendor/qbe/**', 'scripts/build-qbe.sh', 'scripts/win-arch.sh') }}-
+            qbe-san-linux-x86_64-v1-${{ hashFiles('vendor/qbe/**', 'scripts/build-qbe-san.sh') }}-
+            qbe-san-linux-arm64-v1-${{ hashFiles('vendor/qbe/**', 'scripts/build-qbe-san.sh') }}-
+          REPO: ${{ github.repository }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+          PR_LABEL_WIN: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:windows') && 'true' || 'false' }}
+          PR_LABEL_ARM64: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:arm64') && 'true' || 'false' }}
+        run: |
+          if ! WIN_QBE=$(printf '%s\n' "$PION_CACHE_PREFIXES" | grep -xE 'qbe-windows-x86_64-v[0-9]+-[0-9a-f]{64}-'); then
+            echo "::error title=Windows QBE cache key::PION_CACHE_PREFIXES has no hashed qbe-windows-x86_64 prefix"
+            exit 1
+          fi
+          echo "qbe_windows_x86_64_prefix=$WIN_QBE" >> "$GITHUB_OUTPUT"
+          no_reuse() {
+            printf '%s=\n' reuse_run_id reuse_miss_caches reuse_art_darwin_arm64 reuse_art_linux_x86_64 reuse_art_linux_arm64 \
+              reuse_art_windows_x86_64 reuse_art_windows_arm64 >> "$GITHUB_OUTPUT"
+          }
+          if [ "$EVENT" = push ]; then
+            # push already left out ignored-only changes (on.push.paths-ignore).
+            # With the merge queue on, the queue ran the vendor/qbe K1 cross-check
+            # on this commit already; direct pushes to main run it fail-safe.
+            if [ "$MERGE_QUEUE" = on ]; then
+              QBE_CHANGED=false
+              # Bound the whole lookup, including DNS and pagination. Even a failed
+              # Python startup must leave the normal main jobs enabled.
+              if ! GH_TOKEN="$QUEUE_TOKEN" PION_MERGE_QUEUE="$MERGE_QUEUE" timeout 15s python3 -I scripts/ci-toolchain.py discover-reuse; then
+                echo "Queue discovery failed or timed out; running main jobs"
+                no_reuse
+              fi
+            else
+              no_reuse
+              QBE_CHANGED=true
+            fi
+            printf 'code_changed=true\nstress_pkgs=\nqbe_changed=%s\nwin_sensitive=true\narm64_sensitive=true\n' "$QBE_CHANGED" | tee -a "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          no_reuse
+          if [ "$EVENT" = pull_request ] && [ "$MERGE_QUEUE" = on ] && [ "$PR_COMMITS" != 1 ]; then
+            echo "::error title=One commit per pull request::$PR_COMMITS commits: squash them into one (git reset --soft <base> && git commit) and force-push"
+            exit 1
+          fi
+          if [ "$EVENT" = merge_group ]; then
+            PR=$(printf '%s\n' "$QUEUE_REF" | sed -n 's#^\(refs/heads/\)\{0,1\}gh-readonly-queue/[^/]*/pr-\([0-9][0-9]*\)-[0-9a-f]*$#\2#p')
+            [ -n "$PR" ] || { echo "::error title=Merge queue ref::cannot read the pull request number from '$QUEUE_REF'"; exit 1; }
+            N=$(GH_TOKEN="$QUEUE_TOKEN" gh api "repos/$REPO/pulls/$PR" --jq .commits)
+            if [ "$N" != 1 ]; then
+              echo "::error title=One commit per pull request::#$PR has $N commits; squash them into one and queue it again"
+              exit 1
+            fi
+          fi
+          unset QUEUE_TOKEN
+          git fetch --no-tags --depth=1 --filter=blob:none origin "$BASE_SHA"
+          BASE_CI="$RUNNER_TEMP/base-ci"
+          mkdir -p "$BASE_CI"
+          DECIDE_OUT="$RUNNER_TEMP/decide.out"
+          : > "$DECIDE_OUT"
+          if git show "$BASE_SHA:scripts/ci-changes.py" > "$BASE_CI/ci-changes.py" 2>/dev/null &&
+             git show "$BASE_SHA:scripts/ci-ignored-paths.txt" > "$BASE_CI/ci-ignored-paths.txt" 2>/dev/null; then
+            GITHUB_OUTPUT="$DECIDE_OUT" python3 -I "$BASE_CI/ci-changes.py" decide --base "$BASE_SHA" --head HEAD --list "$BASE_CI/ci-ignored-paths.txt"
+          else
+            echo "The base commit has no scripts/ci-changes.py + ci-ignored-paths.txt: every job runs, no stress loops"
+            printf 'code_changed=true\nstress_pkgs=\nqbe_changed=true\nwin_sensitive=true\narm64_sensitive=true\n' | tee -a "$DECIDE_OUT"
+          fi
+          if [ "$PR_LABEL_WIN" = true ]; then
+            echo "label ci:windows -> win_sensitive=true"
+            grep -v '^win_sensitive=' "$DECIDE_OUT" > "$DECIDE_OUT.tmp" || true
+            mv "$DECIDE_OUT.tmp" "$DECIDE_OUT"
+            echo "win_sensitive=true" >> "$DECIDE_OUT"
+          fi
+          if [ "$PR_LABEL_ARM64" = true ]; then
+            echo "label ci:arm64 -> arm64_sensitive=true"
+            grep -v '^arm64_sensitive=' "$DECIDE_OUT" > "$DECIDE_OUT.tmp" || true
+            mv "$DECIDE_OUT.tmp" "$DECIDE_OUT"
+            echo "arm64_sensitive=true" >> "$DECIDE_OUT"
+          fi
+          cat "$DECIDE_OUT" >> "$GITHUB_OUTPUT"
+
+      - name: Check 60s duration target
+        if: always()
+        run: |
+          ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
+          echo "Job changes duration: ${ELAPSED}s"
+          if [ "$ELAPSED" -gt 60 ]; then
+            echo "::warning title=CI duration > 60s::changes took ${ELAPSED}s (target <= 60s, hard timeout 180s)"
+          fi
+
+  # macOS ARM64 bootstrap + 3 E2E shards (macos-lanes.yml). With the merge queue
+  # on (repository variable PION_MERGE_QUEUE=on): skipped on pull requests (the
+  # queue runs it; on demand: ci-macos.yml), and on a main push runs bootstrap
+  # only when reuse missed or its staged darwin-arm64 package is missing (the
+  # queue already ran E2E). Unset or `off`: pre-queue CI (rollback switch).
+  macos:
+    name: macOS ARM64
+    needs: [changes]
+    if: >-
+      needs.changes.outputs.code_changed == 'true' &&
+      ((needs.changes.outputs.reuse_run_id == '' && !(github.event_name == 'pull_request' && vars.PION_MERGE_QUEUE == 'on')) ||
+       (needs.changes.outputs.reuse_run_id != '' &&
+        (contains(format(',{0},', needs.changes.outputs.reuse_miss_caches), ',qbe-darwin-arm64,') ||
+         (vars.PION_TOOLCHAIN_PUBLISH != 'off' && needs.changes.outputs.reuse_art_darwin_arm64 == ''))))
+    uses: ./.github/workflows/macos-lanes.yml
+    with:
+      e2e: ${{ !(github.event_name == 'push' && vars.PION_MERGE_QUEUE == 'on') }}
+      stress_pkgs: ${{ needs.changes.outputs.stress_pkgs }}
+
+  stage-ssa-cross-host-parity:
+    name: Self-hosting SSA macOS ARM64 == Linux x86_64 (byte-for-byte)
+    runs-on: ubuntu-latest
+    needs: [changes, macos, linux-x86_64-bootstrap]
+    if: needs.changes.outputs.code_changed == 'true' && needs.changes.outputs.reuse_run_id == '' && !(github.event_name != 'merge_group' && vars.PION_MERGE_QUEUE == 'on')
+    timeout-minutes: 3
+    steps:
+      - name: Record job start
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
+      - name: Download macOS ARM64 fixed-point SSA
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: stage-ssa-macos-arm64
+          path: macos-ssa
+
+      - name: Download Linux x86_64 fixed-point SSA
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: stage-ssa-linux-x64
+          path: linux-ssa
+
+      - name: Enforce macOS ARM64 == Linux x86_64 fixed-point SSA parity
+        run: |
+          gzip -dc macos-ssa/stage2.ssa.gz > macos-ssa/stage2.ssa
+          sha256sum macos-ssa/stage2.ssa linux-ssa/linux_stage.ssa
+          cmp macos-ssa/stage2.ssa linux-ssa/linux_stage.ssa
+          echo "PASS: macOS ARM64 == Linux x86_64 self-hosting SSA (byte-for-byte)"
+
+      - name: Check 60s duration target
+        if: always()
+        run: |
+          ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
+          echo "Job stage-ssa-cross-host-parity duration: ${ELAPSED}s"
+          if [ "$ELAPSED" -gt 60 ]; then
+            echo "::warning title=CI duration > 60s::stage-ssa-cross-host-parity took ${ELAPSED}s (target <= 60s, hard timeout 180s)"
+          fi
+
+  linux-x86_64-bootstrap:
+    name: Linux x86_64 bootstrap (zero-as ELF64, Stage 3 == Stage 4, core tests)
+    runs-on: ubuntu-latest
+    needs: [changes]
+    if: >-
+      needs.changes.outputs.code_changed == 'true' &&
+      (needs.changes.outputs.reuse_run_id == '' ||
+       contains(format(',{0},', needs.changes.outputs.reuse_miss_caches), ',x64-e2e,') ||
+       contains(format(',{0},', needs.changes.outputs.reuse_miss_caches), ',wasmi,') ||
+       contains(format(',{0},', needs.changes.outputs.reuse_miss_caches), ',qbe-san-linux-x86_64,') ||
+       (vars.PION_TOOLCHAIN_PUBLISH != 'off' && needs.changes.outputs.reuse_art_linux_x86_64 == ''))
+    timeout-minutes: 3
+    outputs:
+      # toolchain-publish takes this platform's staged package by this ID only (empty: none).
+      toolchain-artifact-id: ${{ steps.hand_toolchain.outputs.artifact-id }}
+      # What became of its stage step (scripts/ci-toolchain.py `reason`, else the step's outcome),
+      # for toolchain-publish's summary of the five platforms.
+      toolchain-stage: ${{ steps.stage_toolchain.outputs.reason || steps.stage_toolchain.outcome }}
+    steps:
+      - name: Record job start
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
+      # The merge queue rebases (linear history, commit author kept): a pull
+      # request is exactly one commit (AGENTS.md, "Merging").
+      - name: Pull request is one commit (merge queue)
+        if: github.event_name == 'pull_request' && vars.PION_MERGE_QUEUE == 'on'
+        env:
+          PR_COMMITS: ${{ github.event.pull_request.commits }}
+        run: |
+          if [ "$PR_COMMITS" != 1 ]; then
+            echo "::error title=One commit per pull request::this pull request has $PR_COMMITS commits; squash them into one (git rebase -i / git reset --soft) and force-push"
+            exit 1
+          fi
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      # The ASan+UBSan QBE is some 15 CPU seconds of compiling. Its key holds the
+      # sources, the build script, the compiler, linker and libc versions and the
+      # system; build-qbe-san.sh checks the same again and rebuilds on any mismatch.
+      - name: Compute sanitized QBE cache key
+        id: qbe_san_key
+        run: |
+          h="$(sh scripts/build-qbe-san.sh --key)"
+          echo "h=$(printf '%s' "$h" | cut -c1-16)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore sanitized QBE
+        id: qbesancache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: out/qbe-san
+          key: qbe-san-linux-x86_64-v1-${{ hashFiles('vendor/qbe/**', 'scripts/build-qbe-san.sh') }}-${{ steps.qbe_san_key.outputs.h }}
+
+      - name: test-linux (--bootstrap-only)
+        env:
+          PION_EMBED_GIT_REV: ${{ (github.event_name == 'merge_group' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && '1' || '0' }}
+          PION_REQUIRE_SANITIZERS: "1"
+          # K1 (SPEC.md "QBE backend contract check"): every qbe run checks the
+          # backend contract; arm64_apple over the whole compiler when vendor/qbe
+          # changed (unknown counts as changed).
+          PION_QBE_CHECK: "1"
+          PION_QBE_CROSS_CHECK: ${{ needs.changes.outputs.qbe_changed != 'false' && '1' || '0' }}
+          # Source-only CI policy and helper checks (moved from x86_64 E2E shard 0)
+          # overlap the bootstrap build; skip them on cache-only main pushes.
+          RUN_SRC_CHECKS: ${{ (github.event_name != 'push' || vars.PION_MERGE_QUEUE != 'on') && '1' || '0' }}
+        run: |
+          if [ "$RUN_SRC_CHECKS" != "1" ]; then
+            exec sh scripts/test-linux.sh --bootstrap-only
+          fi
+          # Independent source-only checks (no dependency on out/). Run them
+          # alongside the bootstrap build and always report every failed group.
+          logs=$(mktemp -d)
+          trap 'wait; rm -rf "$logs"' EXIT
+          pids=()
+          labels=()
+          start_check() {
+            labels+=("$1")
+            "check_$1" > "$logs/$1" 2>&1 &
+            pids+=("$!")
+          }
+          check_toolchain() { PION_SETUP_TEST_ONLY=toolchain PION_SETUP_TEST_DEADLINE_S=100 sh scripts/test-setup-pion-ci.sh; }
+          check_setup() { PION_SETUP_TEST_SKIP=toolchain sh scripts/test-setup-pion-ci.sh; }
+          check_zig() { sh scripts/test-ci-zig-libcache.sh; }
+          check_csrc() { sh scripts/check-std-csrc-warnings.sh; }
+          check_policy_docs() { sh scripts/test-docs-index-merge.sh; }
+          check_policy_release() { python3 scripts/test-release-determinism.py; }
+          check_policy_repro_unit() { python3 -m unittest discover -s tools/pion-repro -v; }
+          check_policy_bg() { sh scripts/test-bg-tasks.sh && sh scripts/test-build-guard.sh; }
+          check_policy() {
+            sh scripts/check-ci-policy.sh \
+              --default-branch main --forbid-pr-cache-save \
+              --isolate-write-jobs ci.yml:toolchain-publish=ee31e9e3e5660fdc6daa17e041f9365ff0a5558ddcc7b2f274bb854004d6b151 \
+              --allow-legacy-shard macos-lanes.yml:macos-arm64-e2e=3 \
+              --allow-legacy-shard ci.yml:linux-x86_64-e2e=2
+            sh scripts/check-ci-policy.sh --self-test
+            python3 scripts/ci-changes.py check-workflow .github/workflows/ci.yml
+            python3 scripts/ci-changes.py self-test
+            python3 scripts/ci-required.py self-test
+            python3 scripts/ci-requeue-check.py self-test
+            python3 scripts/e2e-shards.py check
+            sh scripts/check-invariants.sh --self-test
+            python3 scripts/spec-linebreak.py --check
+            sh scripts/ci-pack-out.sh --self-test
+          }
+          for check in toolchain setup zig csrc policy_docs policy_release policy_repro_unit policy_bg policy; do
+            start_check "$check"
+          done
+          failed=0
+          if ! sh scripts/test-linux.sh --bootstrap-only; then
+            failed=1
+          fi
+          for i in "${!pids[@]}"; do
+            label=${labels[i]}
+            if ! wait "${pids[i]}"; then
+              echo "::error title=$label checks failed::see the log below"
+              failed=1
+            fi
+            cat "$logs/$label"
+          done
+          exit "$failed"
+
+      - name: Save sanitized QBE (main only)
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.qbesancache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: out/qbe-san
+          key: qbe-san-linux-x86_64-v1-${{ hashFiles('vendor/qbe/**', 'scripts/build-qbe-san.sh') }}-${{ steps.qbe_san_key.outputs.h }}
+
+      - name: Package prebuilt out/ for E2E shards
+        run: sh scripts/ci-pack-out.sh linux out-linux-x64.tar out
+
+      - name: Upload prebuilt Linux x86_64 out/
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: out-linux-x64
+          path: out-linux-x64.tar
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Upload Linux x86_64 fixed-point SSA for the cross-host parity check
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: stage-ssa-linux-x64
+          path: out/linux_stage.ssa
+          if-no-files-found: error
+          retention-days: 7
+
+      # This commit's prebuilt toolchain for downstream CI (`setup-pion` `mode: fetch`), built from
+      # the compiler bootstrapped above, packaged, checked (it runs the compiler it just built) and
+      # handed to `toolchain-publish` as a one-day artifact (scripts/ci-toolchain.py stage; this
+      # job stays read-only and holds no token). The queue stages for reuse by the main push;
+      # the push stages only on a miss. Keep both within the job budget:
+      # continue-on-error, a per-platform start gate and watchdog, and a hand-off only when the
+      # upload and the rest of the job fit by measured bounds (see handoff_by in the script).
+      # Repository variable PION_TOOLCHAIN_PUBLISH=off turns it off.
+      - name: Stage this commit's prebuilt toolchain (main or its queue, fail-open)
+        id: stage_toolchain
+        if: >-
+          vars.PION_TOOLCHAIN_PUBLISH != 'off' &&
+          ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+           (github.event_name == 'merge_group' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/')))
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          PION_TOOLCHAIN_PUBLISH: ${{ vars.PION_TOOLCHAIN_PUBLISH }}
+        run: python3 scripts/ci-toolchain.py stage --pionc out/pionc_linux
+
+      - name: Hand the staged toolchain to toolchain-publish
+        id: hand_toolchain
+        if: steps.stage_toolchain.outcome == 'success' && steps.stage_toolchain.outputs.handoff == 'true'
+        continue-on-error: true
+        timeout-minutes: 1 # a backstop only (whole minutes); `stage` hands off only when this upload fits by measured bounds
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: toolchain-linux-x86_64
+          path: ${{ runner.temp }}/pion-ci-toolchain/
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true # a re-run of this job replaces its earlier attempt's package
+
+      - name: Check 60s duration target
+        if: always()
+        run: |
+          ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
+          echo "Job linux-x86_64-bootstrap duration: ${ELAPSED}s"
+          if [ "$ELAPSED" -gt 60 ]; then
+            echo "::warning title=CI duration > 60s::linux-x86_64-bootstrap took ${ELAPSED}s (target <= 60s, hard timeout 180s)"
+          fi
+
+  linux-x86_64-e2e:
+    name: Linux x86_64 E2E (shard ${{ matrix.shard }}/2)
+    runs-on: ubuntu-latest
+    needs: [changes, linux-x86_64-bootstrap]
+    if: >-
+      needs.changes.outputs.code_changed == 'true' &&
+      (needs.changes.outputs.reuse_run_id == '' ||
+       contains(format(',{0},', needs.changes.outputs.reuse_miss_caches), ',x64-e2e,') ||
+       contains(format(',{0},', needs.changes.outputs.reuse_miss_caches), ',wasmi,'))
+    timeout-minutes: 3
+    env:
+      # Merge queue on, main push: the queue ran this E2E on this very commit;
+      # only the default-branch cache producers run: shard 1's Zig cross E2E
+      # (the x64-e2e Zig cache only this job writes) and shard 0's wasmi host
+      # cache + wasm plugin E2E (queue runs cannot save caches other refs read).
+      # When reusing a merge_group run, each shard skips its side E2E unless its
+      # cache group is listed in REUSE_MISS_CACHES.
+      PION_CI_CACHE_ONLY: ${{ github.event_name == 'push' && vars.PION_MERGE_QUEUE == 'on' && '1' || '0' }}
+      REUSE_RUN_ID: ${{ needs.changes.outputs.reuse_run_id }}
+      REUSE_MISS_CACHES: ${{ needs.changes.outputs.reuse_miss_caches }}
+      PION_E2E_STRESS_PKGS: ${{ needs.changes.outputs.stress_pkgs }}
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1]
+    steps:
+      - name: Record job start
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install E2E libraries
+        if: env.PION_CI_CACHE_ONLY != '1'
+        timeout-minutes: 1
+        run: |
+          MISSING=""
+          for pkg in libssl-dev libsqlite3-dev sqlite3 unzip; do
+            [ "$(dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null)" = "install ok installed" ] || MISSING="$MISSING $pkg"
+          done
+          if [ -n "$MISSING" ]; then
+            sudo apt-get update -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 -o Acquire::Retries=2 -o DPkg::Lock::Timeout=30
+            sudo apt-get install -y --no-install-recommends -o DPkg::Lock::Timeout=30 $MISSING
+          fi
+
+      - name: Download prebuilt Linux x86_64 out/
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: out-linux-x64
+
+      - name: Extract prebuilt out/
+        run: tar -xf out-linux-x64.tar
+
+      - name: Restore Rust wasmi host cache (shard 0)
+        if: >-
+          matrix.shard == 0 &&
+          (needs.changes.outputs.reuse_run_id == '' ||
+           contains(format(',{0},', needs.changes.outputs.reuse_miss_caches), ',wasmi,'))
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            /tmp/pion-wasmi-target
+          key: wasm-plugin-wasmi-linux-x64-${{ hashFiles('examples/wasm_plugin/hosts/rust_wasmi/Cargo.lock') }}
+
+      - name: Crashing test programs exit without a core dump helper
+        # The runner pipes core dumps to a helper (kernel.core_pattern = |...)
+        # that the kernel starts and waits for on every crash, even under
+        # RLIMIT_CORE=0. Many E2E suites crash programs on purpose (panics,
+        # traps, SIGABRT isolation), so each one paid that wait. A plain file
+        # pattern lets `ulimit -c 0` below skip the dump entirely.
+        run: |
+          echo "kernel.core_pattern was: $(cat /proc/sys/kernel/core_pattern)"
+          sudo sysctl -w kernel.core_pattern=core || echo "::warning title=core_pattern::could not set kernel.core_pattern"
+
+      # Zig distribution + the libraries Zig builds, as plain files
+      # (scripts/ci-zig-libcache.py): Zig's own cache keys them on inode
+      # numbers, so a restored copy of it would miss; these files do not.
+      - name: Restore pinned Zig and its libraries (e2e, shard 1)
+        if: >-
+          matrix.shard == 1 &&
+          (needs.changes.outputs.reuse_run_id == '' ||
+           contains(format(',{0},', needs.changes.outputs.reuse_miss_caches), ',x64-e2e,'))
+        id: zigcache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cache/pion-ci-zig
+            ~/.cache/pion-ci-zig-libs
+          key: cross-zig-0.17.1-linux-x64-e2e-v5-${{ hashFiles('scripts/ci-zig-libcache.py', 'scripts/ci-cross-zig.sh', 'compiler/src/cli/cross.pion', 'compiler/src/cli/link_line.pion') }}-restore
+          restore-keys: |
+            cross-zig-0.17.1-linux-x64-e2e-v5-${{ hashFiles('scripts/ci-zig-libcache.py', 'scripts/ci-cross-zig.sh', 'compiler/src/cli/cross.pion', 'compiler/src/cli/link_line.pion') }}-full-
+            cross-zig-0.17.1-linux-x64-e2e-v5-${{ hashFiles('scripts/ci-zig-libcache.py', 'scripts/ci-cross-zig.sh', 'compiler/src/cli/cross.pion', 'compiler/src/cli/link_line.pion') }}-
+            cross-zig-0.17.1-linux-x64-e2e-v5-
+
+      # Shard 1 also runs the Zig cross E2E (scripts/ci-cross-zig.sh) and shard 0
+      # the Wasm32 plugin non-JIT native host E2E (JS == Rust wasmi), each started
+      # first beside the E2E pool instead of after it: the Zig one used to add its
+      # whole 30-45 s, the wasmi one 11-30 s, serially to its shard. Both still run
+      # with PION_CI_CACHE_ONLY=1 (they are the default-branch cache producers).
+      - name: test-linux (--e2e-only --shard ${{ matrix.shard }}/2; shard 0 + wasmi/invariants/repro, shard 1 + Zig cross E2E alongside)
+        id: zige2e
+        env:
+          PION_REQUIRE_SANITIZERS: "1"
+          PION_QBE_CHECK: "1"
+          PION_SKIP_WASM_PLUGIN_JS_E2E: "1"
+        run: |
+          ulimit -c 0
+          SIDE_PID=""
+          SIDE_LOG=""
+          SIDE_NAME=""
+          INV_PID=""
+          REPRO_PID=""
+          LINT_LOGS=""
+          if [ "${{ matrix.shard }}" = 0 ] && [ "$PION_CI_CACHE_ONLY" != 1 ]; then
+            # Run read-only out/ invariants and isolated-tmp repro checks beside
+            # test-linux.sh instead of serially before it (fail-closed join below).
+            LINT_LOGS=$(mktemp -d)
+            trap 'for p in $SIDE_PID $INV_PID $REPRO_PID; do [ -z "$p" ] || wait "$p" 2>/dev/null || true; done; [ -z "$LINT_LOGS" ] || rm -rf "$LINT_LOGS"' EXIT
+            ( set -eu; T0=$(date +%s); sh scripts/check-invariants.sh --out-dir out; echo "[TIME] invariants $(( $(date +%s) - T0 ))s" ) > "$LINT_LOGS/invariants.log" 2>&1 &
+            INV_PID=$!
+            ( set -eu; T0=$(date +%s); sh tools/pion-repro/ci-repro-check.sh; echo "[TIME] repro $(( $(date +%s) - T0 ))s" ) > "$LINT_LOGS/repro.log" 2>&1 &
+            REPRO_PID=$!
+          fi
+          if [ "${{ matrix.shard }}" = 0 ]; then
+            NEED_SIDE=1
+            if [ "$PION_CI_CACHE_ONLY" = 1 ] && [ -n "$REUSE_RUN_ID" ]; then
+              case ",$REUSE_MISS_CACHES," in *,wasmi,*) ;; *) NEED_SIDE=0 ;; esac
+            fi
+            if [ "$NEED_SIDE" = 1 ]; then
+              SIDE_LOG=wasmi-e2e.log
+              SIDE_NAME="Wasm32 Plugin Non-JIT Native Host E2E (JS == Rust wasmi, shard 0)"
+              ( set -eu; unset PION_REQUIRE_SANITIZERS PION_QBE_CHECK PION_SKIP_WASM_PLUGIN_JS_E2E; T0=$(date +%s); PION_WASMI_TARGET_DIR=/tmp/pion-wasmi-target sh examples/wasm_plugin/run_e2e.sh --require-wasmi out/pionc_linux; echo "[TIME] wasmi host E2E $(( $(date +%s) - T0 ))s" ) > wasmi-e2e.log 2>&1 &
+              SIDE_PID=$!
+            else
+              echo "wasmi cache warm on main; shard 0 cache producer skipped"
+            fi
+          else
+            NEED_SIDE=1
+            if [ "$PION_CI_CACHE_ONLY" = 1 ] && [ -n "$REUSE_RUN_ID" ]; then
+              case ",$REUSE_MISS_CACHES," in *,x64-e2e,*) ;; *) NEED_SIDE=0 ;; esac
+            fi
+            if [ "$NEED_SIDE" = 1 ]; then
+              SIDE_LOG=zig-e2e.log  # scripts/ci-zig-cache-digest.sh reads it
+              SIDE_NAME="Zig cross E2E (shard 1)"
+              ( set -eu; T0=$(date +%s); PION_CI_ZIG_LIBCACHE="$HOME/.cache/pion-ci-zig-libs" PION_CI_ZIG_MISS="${{ github.event_name != 'push' && 'skip' || 'allow' }}" PION_CI_ZIG_DEADLINE="$((JOB_START_EPOCH + 150))" sh scripts/ci-cross-zig.sh out/pionc_linux; echo "[TIME] Zig cross E2E $(( $(date +%s) - T0 ))s" ) > zig-e2e.log 2>&1 &
+              SIDE_PID=$!
+            else
+              echo "x64-e2e Zig cache warm on main; shard 1 cache producer skipped"
+            fi
+          fi
+          rc=0
+          if [ "$PION_CI_CACHE_ONLY" = 1 ]; then
+            echo "Merge queue on, main push: test-linux E2E ran in the queue on this commit; cache producers only"
+          else
+            sh scripts/test-linux.sh --e2e-only --shard "${{ matrix.shard }}/2" || rc=1
+          fi
+          if [ -n "$SIDE_PID" ]; then
+            side_rc=0
+            wait "$SIDE_PID" || side_rc=$?
+            SIDE_PID=""
+            echo "::group::$SIDE_NAME"
+            cat "$SIDE_LOG"
+            echo "::endgroup::"
+            if [ "$side_rc" != 0 ]; then
+              echo "::error title=Side E2E failed::$SIDE_NAME exited $side_rc (its log is in the group above)"
+              rc=1
+            fi
+          fi
+          if [ -n "$REPRO_PID" ]; then
+            repro_rc=0
+            wait "$REPRO_PID" || repro_rc=$?
+            REPRO_PID=""
+            echo "::group::repro checks (shard 0)"
+            cat "$LINT_LOGS/repro.log"
+            echo "::endgroup::"
+            if [ "$repro_rc" != 0 ]; then
+              echo "::error title=repro checks failed::repro checks exited $repro_rc (see the log above)"
+              rc=1
+            fi
+          fi
+          if [ -n "$INV_PID" ]; then
+            inv_rc=0
+            wait "$INV_PID" || inv_rc=$?
+            INV_PID=""
+            echo "::group::invariants checks (shard 0)"
+            cat "$LINT_LOGS/invariants.log"
+            echo "::endgroup::"
+            if [ "$inv_rc" != 0 ]; then
+              echo "::error title=invariants checks failed::invariants checks exited $inv_rc (see the log above)"
+              rc=1
+            fi
+          fi
+          exit "$rc"
+
+      # The key names the entries it holds: a run that added entries (a cold
+      # cache fills over one or two runs) saves them under a new key, which
+      # the next run restores by prefix. Prefer full entries even over newer partial fills.
+      - name: Digest of the cached Zig libraries (x64-e2e)
+        id: zigdigest
+        if: ${{ always() && github.event_name == 'push' && github.ref == 'refs/heads/main' && matrix.shard == 1 && steps.zigcache.outcome == 'success' }}
+        run: sh scripts/ci-zig-cache-digest.sh x64-e2e "${{ steps.zige2e.outcome }}"
+
+      - name: Save pinned Zig and its libraries (x64-e2e, default branch, new entries only)
+        if: >-
+          ${{ always() && github.event_name == 'push' && github.ref == 'refs/heads/main' && matrix.shard == 1 &&
+              steps.zigcache.outcome == 'success' &&
+              steps.zigcache.outputs.cache-matched-key != format('cross-zig-0.17.1-linux-x64-e2e-v5-{0}-{1}', hashFiles('scripts/ci-zig-libcache.py', 'scripts/ci-cross-zig.sh', 'compiler/src/cli/cross.pion', 'compiler/src/cli/link_line.pion'), steps.zigdigest.outputs.d) &&
+              !(startsWith(steps.zigdigest.outputs.d, 'part-') &&
+                startsWith(steps.zigcache.outputs.cache-matched-key, format('cross-zig-0.17.1-linux-x64-e2e-v5-{0}-full-', hashFiles('scripts/ci-zig-libcache.py', 'scripts/ci-cross-zig.sh', 'compiler/src/cli/cross.pion', 'compiler/src/cli/link_line.pion')))) }}
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cache/pion-ci-zig
+            ~/.cache/pion-ci-zig-libs
+          key: cross-zig-0.17.1-linux-x64-e2e-v5-${{ hashFiles('scripts/ci-zig-libcache.py', 'scripts/ci-cross-zig.sh', 'compiler/src/cli/cross.pion', 'compiler/src/cli/link_line.pion') }}-${{ steps.zigdigest.outputs.d }}
+
+      - name: Check 60s duration target
+        if: always()
+        run: |
+          ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
+          echo "Job linux-x86_64-e2e (${{ matrix.shard }}/2) duration: ${ELAPSED}s"
+          if [ "$ELAPSED" -gt 60 ]; then
+            echo "::warning title=CI duration > 60s::linux-x86_64-e2e-${{ matrix.shard }} took ${ELAPSED}s (target <= 60s, hard timeout 180s)"
+          fi
+
+  linux-arm64-bootstrap:
+    name: Linux ARM64 bootstrap (aarch64 native, Stage 3 == Stage 4, core tests)
+    runs-on: ubuntu-24.04-arm
+    needs: [changes]
+    if: >-
+      needs.changes.outputs.code_changed == 'true' &&
+      ((needs.changes.outputs.reuse_run_id == '' &&
+        !(github.event_name == 'pull_request' && vars.PION_MERGE_QUEUE == 'on' && needs.changes.outputs.arm64_sensitive == 'false')) ||
+       (needs.changes.outputs.reuse_run_id != '' &&
+        (contains(format(',{0},', needs.changes.outputs.reuse_miss_caches), ',arm64-prep,') ||
+         contains(format(',{0},', needs.changes.outputs.reuse_miss_caches), ',qbe-san-linux-arm64,') ||
+         (vars.PION_TOOLCHAIN_PUBLISH != 'off' && needs.changes.outputs.reuse_art_linux_arm64 == ''))))
+    timeout-minutes: 3
+    outputs:
+      # toolchain-publish takes this platform's staged package by this ID only (empty: none).
+      toolchain-artifact-id: ${{ steps.hand_toolchain.outputs.artifact-id }}
+      # What became of its stage step (scripts/ci-toolchain.py `reason`, else the step's outcome),
+      # for toolchain-publish's summary of the five platforms.
+      toolchain-stage: ${{ steps.stage_toolchain.outputs.reason || steps.stage_toolchain.outcome }}
+    steps:
+      - name: Record job start
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      # Install lld alongside clang: pionc auto-selects ld.lld on Linux, avoiding
+      # GNU ld's 4,096 B page-offset-preserving Cortex-A53 Erratum 843419 holes
+      # that cause random +4 KB size-gate jitter on Ubuntu 24.04 ARM64.
+      - name: Install clang & lld
+        timeout-minutes: 1
+        run: |
+          MISSING=""
+          command -v clang >/dev/null 2>&1 || MISSING="$MISSING clang"
+          if ! ld.lld --version >/dev/null 2>&1; then
+            # The runner image ships a versioned lld-NN (/usr/bin/ld.lld-NN) without the
+            # unversioned links the 5 KB `lld` metapackage adds, and Rust's preinstalled
+            # rust-lld (whose libLLVM startup is >2x faster than Ubuntu's lld-18 on ARM64).
+            # Prefer rust-lld for ld.lld when usable, keeping lld-NN links for companion tools
+            # (lld, lld-link, wasm-ld) and as fallback. Anything unusable falls back to apt-get.
+            LLD_VER=""
+            for p in /usr/bin/ld.lld-*; do
+              v=${p##*/ld.lld-}
+              case "$v" in ''|*[!0-9]*) continue ;; esac
+              [ -f "$p" ] && [ -x "$p" ] || continue
+              if [ -z "$LLD_VER" ] || [ "$v" -gt "$LLD_VER" ]; then LLD_VER=$v; fi
+            done
+            RUST_LLD=""
+            if command -v rustc >/dev/null 2>&1; then
+              _rs=$(rustc --print sysroot 2>/dev/null || true)
+              if [ -n "$_rs" ]; then
+                for p in "$_rs"/lib/rustlib/*/bin/rust-lld; do
+                  [ -f "$p" ] && [ -x "$p" ] && { RUST_LLD=$p; break; }
+                done
+              fi
+            fi
+            if [ -z "$RUST_LLD" ]; then
+              for p in "${RUSTUP_HOME:-/nonexistent}"/toolchains/*/lib/rustlib/*/bin/rust-lld \
+                       /etc/skel/.rustup/toolchains/*/lib/rustlib/*/bin/rust-lld; do
+                [ -f "$p" ] && [ -x "$p" ] && { RUST_LLD=$p; break; }
+              done
+            fi
+            if [ -n "$LLD_VER" ] || [ -n "$RUST_LLD" ]; then
+              LLD_DIR="${RUNNER_TEMP:-/tmp}/pion-lld-bin"
+              mkdir -p "$LLD_DIR" || true
+              if [ -n "$LLD_VER" ]; then
+                for t in ld.lld lld lld-link wasm-ld; do
+                  if { [ "$t" = ld.lld ] || ! command -v "$t" >/dev/null 2>&1; } &&
+                     [ -f "/usr/bin/$t-$LLD_VER" ] && [ -x "/usr/bin/$t-$LLD_VER" ]; then
+                    ln -sf "/usr/bin/$t-$LLD_VER" "$LLD_DIR/$t" || true
+                  fi
+                done
+              fi
+              LLD_PICK=""
+              if [ -n "$RUST_LLD" ]; then
+                ln -sf "$RUST_LLD" "$LLD_DIR/ld.lld" || true
+                _lld_ver_out="$("$LLD_DIR/ld.lld" --version 2>/dev/null || true)"
+                case "$_lld_ver_out" in
+                  *'LLD '*)
+                    LLD_PICK="rust-lld ($RUST_LLD)"
+                    ;;
+                  *)
+                    if [ -n "$LLD_VER" ] && [ -f "/usr/bin/ld.lld-$LLD_VER" ] && [ -x "/usr/bin/ld.lld-$LLD_VER" ]; then
+                      ln -sf "/usr/bin/ld.lld-$LLD_VER" "$LLD_DIR/ld.lld" || true
+                    else
+                      rm -f "$LLD_DIR/ld.lld"
+                    fi
+                    ;;
+                esac
+              fi
+              if (PATH="$LLD_DIR:$PATH"; ld.lld --version) >/dev/null 2>&1; then
+                PATH="$LLD_DIR:$PATH"
+                echo "$LLD_DIR" >> "${GITHUB_PATH:-/dev/null}"
+                echo "Reusing preinstalled ${LLD_PICK:-lld-$LLD_VER} for ld.lld (skipping apt-get)"
+              else
+                rm -rf "$LLD_DIR"
+              fi
+            fi
+          fi
+          ld.lld --version >/dev/null 2>&1 || MISSING="$MISSING lld"
+          if [ -n "$MISSING" ]; then
+            sudo apt-get update -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 -o Acquire::Retries=2 -o DPkg::Lock::Timeout=30
+            sudo apt-get install -y --no-install-recommends -o DPkg::Lock::Timeout=30 $MISSING
+          fi
+
+      # The ASan+UBSan QBE is some 15 CPU seconds of compiling. Its key holds the
+      # sources, the build script, the compiler, linker and libc versions and the
+      # system; build-qbe-san.sh checks the same again and rebuilds on any mismatch.
+      - name: Compute sanitized QBE cache key
+        id: qbe_san_key
+        run: |
+          h="$(sh scripts/build-qbe-san.sh --key)"
+          echo "h=$(printf '%s' "$h" | cut -c1-16)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore sanitized QBE
+        id: qbesancache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: out/qbe-san
+          key: qbe-san-linux-arm64-v1-${{ hashFiles('vendor/qbe/**', 'scripts/build-qbe-san.sh') }}-${{ steps.qbe_san_key.outputs.h }}
+
+      - name: test-linux (aarch64 --bootstrap-only)
+        env:
+          PION_EMBED_GIT_REV: ${{ (github.event_name == 'merge_group' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && '1' || '0' }}
+          PION_REQUIRE_SANITIZERS: "1"
+          PION_QBE_CHECK: "1"
+        run: sh scripts/test-linux.sh --bootstrap-only
+
+      - name: Save sanitized QBE (main only)
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.qbesancache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: out/qbe-san
+          key: qbe-san-linux-arm64-v1-${{ hashFiles('vendor/qbe/**', 'scripts/build-qbe-san.sh') }}-${{ steps.qbe_san_key.outputs.h }}
+
+      - name: Package prebuilt out/ for E2E shards
+        run: sh scripts/ci-pack-out.sh linux out-linux-arm64.tar out
+
+      - name: Upload prebuilt Linux ARM64 out/
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: out-linux-arm64
+          path: out-linux-arm64.tar
+          if-no-files-found: error
+          retention-days: 1
+
+      # Zig distribution + the libraries Zig builds, as plain files
+      # (scripts/ci-zig-libcache.py): Zig's own cache keys them on inode
+      # numbers, so a restored copy of it would miss; these files do not.
+      - name: Restore pinned Zig and its libraries (prep)
+        id: zigcache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cache/pion-ci-zig
+            ~/.cache/pion-ci-zig-libs
+          key: cross-zig-0.17.1-linux-arm64-prep-v5-${{ hashFiles('scripts/ci-zig-libcache.py', 'scripts/ci-cross-zig.sh', 'compiler/src/cli/cross.pion', 'compiler/src/cli/link_line.pion') }}-restore
+          restore-keys: |
+            cross-zig-0.17.1-linux-arm64-prep-v5-${{ hashFiles('scripts/ci-zig-libcache.py', 'scripts/ci-cross-zig.sh', 'compiler/src/cli/cross.pion', 'compiler/src/cli/link_line.pion') }}-full-
+            cross-zig-0.17.1-linux-arm64-prep-v5-${{ hashFiles('scripts/ci-zig-libcache.py', 'scripts/ci-cross-zig.sh', 'compiler/src/cli/cross.pion', 'compiler/src/cli/link_line.pion') }}-
+            cross-zig-0.17.1-linux-arm64-prep-v5-
+
+      - name: Zig cross prep (arm64_win and amd64_win for the Windows jobs)
+        id: zigprep
+        timeout-minutes: 2
+        run: PION_CI_ZIG_LIBCACHE="$HOME/.cache/pion-ci-zig-libs" PION_CI_ZIG_MISS="${{ github.event_name != 'push' && 'skip' || 'allow' }}" PION_CI_ZIG_DEADLINE="$((JOB_START_EPOCH + 150))" sh scripts/ci-cross-zig.sh --prepare cross-prep out/pionc_linux
+
+      - name: Upload the Zig-cross-compiled Windows executables
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: cross-win
+          path: cross-prep/*
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Cross toolchain E2E with Zig (ARM64 glibc floor / musl run here)
+        id: zige2e
+        timeout-minutes: 2
+        env:
+          PION_TOOLCHAIN_PUBLISH: ${{ vars.PION_TOOLCHAIN_PUBLISH }}
+          STAGE_TOOLCHAIN: >-
+            ${{ vars.PION_TOOLCHAIN_PUBLISH != 'off' &&
+                ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+                 (github.event_name == 'merge_group' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/'))) }}
+        run: |
+          set -o pipefail
+          . scripts/ci-overlap-stage.sh
+          start_stage out/pionc_linux
+          rc=0
+          PION_CI_ZIG_LIBCACHE="$HOME/.cache/pion-ci-zig-libs" PION_CI_ZIG_MISS="${{ github.event_name != 'push' && 'skip' || 'allow' }}" PION_CI_ZIG_DEADLINE="$((JOB_START_EPOCH + 150))" sh scripts/ci-cross-zig.sh out/pionc_linux 2>&1 | tee zig-e2e.log || rc=$?
+          join_stage
+          exit "$rc"
+
+      # The key names the entries it holds: a run that added entries (a cold
+      # cache fills over one or two runs) saves them under a new key, which
+      # the next run restores by prefix. Prefer full entries even over newer partial fills.
+      - name: Digest of the cached Zig libraries (arm64-prep)
+        id: zigdigest
+        if: ${{ always() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        run: sh scripts/ci-zig-cache-digest.sh arm64-prep "${{ steps.zigprep.outcome }}" "${{ steps.zige2e.outcome }}"
+
+      - name: Save pinned Zig and its libraries (arm64-prep, default branch, new entries only)
+        if: >-
+          ${{ always() && github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+              steps.zigcache.outputs.cache-matched-key != format('cross-zig-0.17.1-linux-arm64-prep-v5-{0}-{1}', hashFiles('scripts/ci-zig-libcache.py', 'scripts/ci-cross-zig.sh', 'compiler/src/cli/cross.pion', 'compiler/src/cli/link_line.pion'), steps.zigdigest.outputs.d) &&
+              !(startsWith(steps.zigdigest.outputs.d, 'part-') &&
+                startsWith(steps.zigcache.outputs.cache-matched-key, format('cross-zig-0.17.1-linux-arm64-prep-v5-{0}-full-', hashFiles('scripts/ci-zig-libcache.py', 'scripts/ci-cross-zig.sh', 'compiler/src/cli/cross.pion', 'compiler/src/cli/link_line.pion')))) }}
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cache/pion-ci-zig
+            ~/.cache/pion-ci-zig-libs
+          key: cross-zig-0.17.1-linux-arm64-prep-v5-${{ hashFiles('scripts/ci-zig-libcache.py', 'scripts/ci-cross-zig.sh', 'compiler/src/cli/cross.pion', 'compiler/src/cli/link_line.pion') }}-${{ steps.zigdigest.outputs.d }}
+
+      # This commit's prebuilt toolchain for downstream CI (`setup-pion` `mode: fetch`), built from
+      # the compiler bootstrapped above, packaged, checked (it runs the compiler it just built) and
+      # handed to `toolchain-publish` as a one-day artifact (scripts/ci-toolchain.py stage; this
+      # job stays read-only and holds no token). The queue stages for reuse by the main push;
+      # the push stages only on a miss. Keep both within the job budget:
+      # continue-on-error, a per-platform start gate and watchdog, and a hand-off only when the
+      # upload and the rest of the job fit by measured bounds (see handoff_by in the script).
+      # Repository variable PION_TOOLCHAIN_PUBLISH=off turns it off.
+      - name: Recheck staged toolchain before upload (fail-open)
+        id: stage_toolchain
+        if: >-
+          vars.PION_TOOLCHAIN_PUBLISH != 'off' &&
+          ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+           (github.event_name == 'merge_group' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/')))
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          PION_TOOLCHAIN_PUBLISH: ${{ vars.PION_TOOLCHAIN_PUBLISH }}
+        run: python3 scripts/ci-stage-result.py
+
+      - name: Hand the staged toolchain to toolchain-publish
+        id: hand_toolchain
+        if: steps.stage_toolchain.outcome == 'success' && steps.stage_toolchain.outputs.handoff == 'true'
+        continue-on-error: true
+        timeout-minutes: 1 # a backstop only (whole minutes); `stage` hands off only when this upload fits by measured bounds
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: toolchain-linux-arm64
+          path: ${{ runner.temp }}/pion-ci-toolchain/
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true # a re-run of this job replaces its earlier attempt's package
+
+      - name: Check 60s duration target
+        if: always()
+        run: |
+          ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
+          echo "Job linux-arm64-bootstrap duration: ${ELAPSED}s"
+          if [ "$ELAPSED" -gt 60 ]; then
+            echo "::warning title=CI duration > 60s::linux-arm64-bootstrap took ${ELAPSED}s (target <= 60s, hard timeout 180s)"
+          fi
+
+  linux-arm64-e2e:
+    name: Linux ARM64 E2E
+    runs-on: ubuntu-24.04-arm
+    needs: [changes, linux-arm64-bootstrap]
+    # Merge queue on: a main push skips it (the queue ran it on this commit),
+    # and non-arm64-sensitive pull requests defer it to the queue.
+    if: >-
+      needs.changes.outputs.code_changed == 'true' &&
+      needs.changes.outputs.reuse_run_id == '' &&
+      !(github.event_name == 'push' && vars.PION_MERGE_QUEUE == 'on') &&
+      !(github.event_name == 'pull_request' && vars.PION_MERGE_QUEUE == 'on' && needs.changes.outputs.arm64_sensitive == 'false')
+    timeout-minutes: 3
+    env:
+      PION_E2E_STRESS_PKGS: ${{ needs.changes.outputs.stress_pkgs }}
+    steps:
+      - name: Record job start
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      # Install lld alongside clang so pionc auto-selects ld.lld and avoids GNU ld's
+      # 4,096 B Cortex-A53 Erratum 843419 alignment holes on Ubuntu 24.04 ARM64.
+      - name: Install E2E libraries, clang & lld
+        timeout-minutes: 1
+        run: |
+          MISSING=""
+          command -v clang >/dev/null 2>&1 || MISSING="$MISSING clang"
+          if ! ld.lld --version >/dev/null 2>&1; then
+            # The runner image ships a versioned lld-NN (/usr/bin/ld.lld-NN) without the
+            # unversioned links the 5 KB `lld` metapackage adds, and Rust's preinstalled
+            # rust-lld (whose libLLVM startup is >2x faster than Ubuntu's lld-18 on ARM64).
+            # Prefer rust-lld for ld.lld when usable, keeping lld-NN links for companion tools
+            # (lld, lld-link, wasm-ld) and as fallback. Anything unusable falls back to apt-get.
+            LLD_VER=""
+            for p in /usr/bin/ld.lld-*; do
+              v=${p##*/ld.lld-}
+              case "$v" in ''|*[!0-9]*) continue ;; esac
+              [ -f "$p" ] && [ -x "$p" ] || continue
+              if [ -z "$LLD_VER" ] || [ "$v" -gt "$LLD_VER" ]; then LLD_VER=$v; fi
+            done
+            RUST_LLD=""
+            if command -v rustc >/dev/null 2>&1; then
+              _rs=$(rustc --print sysroot 2>/dev/null || true)
+              if [ -n "$_rs" ]; then
+                for p in "$_rs"/lib/rustlib/*/bin/rust-lld; do
+                  [ -f "$p" ] && [ -x "$p" ] && { RUST_LLD=$p; break; }
+                done
+              fi
+            fi
+            if [ -z "$RUST_LLD" ]; then
+              for p in "${RUSTUP_HOME:-/nonexistent}"/toolchains/*/lib/rustlib/*/bin/rust-lld \
+                       /etc/skel/.rustup/toolchains/*/lib/rustlib/*/bin/rust-lld; do
+                [ -f "$p" ] && [ -x "$p" ] && { RUST_LLD=$p; break; }
+              done
+            fi
+            if [ -n "$LLD_VER" ] || [ -n "$RUST_LLD" ]; then
+              LLD_DIR="${RUNNER_TEMP:-/tmp}/pion-lld-bin"
+              mkdir -p "$LLD_DIR" || true
+              if [ -n "$LLD_VER" ]; then
+                for t in ld.lld lld lld-link wasm-ld; do
+                  if { [ "$t" = ld.lld ] || ! command -v "$t" >/dev/null 2>&1; } &&
+                     [ -f "/usr/bin/$t-$LLD_VER" ] && [ -x "/usr/bin/$t-$LLD_VER" ]; then
+                    ln -sf "/usr/bin/$t-$LLD_VER" "$LLD_DIR/$t" || true
+                  fi
+                done
+              fi
+              LLD_PICK=""
+              if [ -n "$RUST_LLD" ]; then
+                ln -sf "$RUST_LLD" "$LLD_DIR/ld.lld" || true
+                _lld_ver_out="$("$LLD_DIR/ld.lld" --version 2>/dev/null || true)"
+                case "$_lld_ver_out" in
+                  *'LLD '*)
+                    LLD_PICK="rust-lld ($RUST_LLD)"
+                    ;;
+                  *)
+                    if [ -n "$LLD_VER" ] && [ -f "/usr/bin/ld.lld-$LLD_VER" ] && [ -x "/usr/bin/ld.lld-$LLD_VER" ]; then
+                      ln -sf "/usr/bin/ld.lld-$LLD_VER" "$LLD_DIR/ld.lld" || true
+                    else
+                      rm -f "$LLD_DIR/ld.lld"
+                    fi
+                    ;;
+                esac
+              fi
+              if (PATH="$LLD_DIR:$PATH"; ld.lld --version) >/dev/null 2>&1; then
+                PATH="$LLD_DIR:$PATH"
+                echo "$LLD_DIR" >> "${GITHUB_PATH:-/dev/null}"
+                echo "Reusing preinstalled ${LLD_PICK:-lld-$LLD_VER} for ld.lld (skipping apt-get)"
+              else
+                rm -rf "$LLD_DIR"
+              fi
+            fi
+          fi
+          ld.lld --version >/dev/null 2>&1 || MISSING="$MISSING lld"
+          for pkg in libssl-dev libsqlite3-dev sqlite3; do
+            [ "$(dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null)" = "install ok installed" ] || MISSING="$MISSING $pkg"
+          done
+          if [ -n "$MISSING" ]; then
+            sudo apt-get update -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 -o Acquire::Retries=2 -o DPkg::Lock::Timeout=30
+            sudo apt-get install -y --no-install-recommends -o DPkg::Lock::Timeout=30 $MISSING
+          fi
+
+      - name: Download prebuilt Linux ARM64 out/
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: out-linux-arm64
+
+      - name: Extract prebuilt out/
+        run: tar -xf out-linux-arm64.tar
+
+      - name: Crashing test programs exit without a core dump helper
+        # The runner pipes core dumps to a helper (kernel.core_pattern = |...)
+        # that the kernel starts and waits for on every crash, even under
+        # RLIMIT_CORE=0. Many E2E suites crash programs on purpose (panics,
+        # traps, SIGABRT isolation), so each one paid that wait. A plain file
+        # pattern lets `ulimit -c 0` below skip the dump entirely.
+        run: |
+          echo "kernel.core_pattern was: $(cat /proc/sys/kernel/core_pattern)"
+          sudo sysctl -w kernel.core_pattern=core || echo "::warning title=core_pattern::could not set kernel.core_pattern"
+
+      - name: test-linux (aarch64 --e2e-only)
+        env:
+          PION_REQUIRE_SANITIZERS: "1"
+          PION_QBE_CHECK: "1"
+          # p124_arm64_win: skip the seed.ssa arm64_win cross-compile (~20 s). Linux
+          # x86_64 E2E already runs it on every PR/queue run and Windows ARM64
+          # bootstraps arm64_win natively; the fixtures and hello.pion still run here.
+          P124_SKIP_SEED: "1"
+        run: |
+          ulimit -c 0
+          sh scripts/test-linux.sh --e2e-only
+
+      - name: Check 60s duration target
+        if: always()
+        run: |
+          ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
+          echo "Job linux-arm64-e2e duration: ${ELAPSED}s"
+          if [ "$ELAPSED" -gt 60 ]; then
+            echo "::warning title=CI duration > 60s::linux-arm64-e2e took ${ELAPSED}s (target <= 60s, hard timeout 180s)"
+          fi
+
+  windows-x86_64-bootstrap:
+    name: Windows x86_64 bootstrap (amd64_win, Stage 3 == Stage 4)
+    runs-on: windows-latest
+    needs: [changes]
+    if: >-
+      needs.changes.outputs.code_changed == 'true' &&
+      ((needs.changes.outputs.reuse_run_id == '' &&
+        !(github.event_name == 'pull_request' && vars.PION_MERGE_QUEUE == 'on' && needs.changes.outputs.win_sensitive == 'false')) ||
+       (needs.changes.outputs.reuse_run_id != '' &&
+        (contains(format(',{0},', needs.changes.outputs.reuse_miss_caches), ',arm64-prep,') ||
+         contains(format(',{0},', needs.changes.outputs.reuse_miss_caches), ',msys2-ucrt64,') ||
+         contains(format(',{0},', needs.changes.outputs.reuse_miss_caches), ',qbe-windows-x86_64,') ||
+         (vars.PION_TOOLCHAIN_PUBLISH != 'off' && needs.changes.outputs.reuse_art_windows_x86_64 == ''))))
+    timeout-minutes: 3
+    defaults:
+      run:
+        shell: msys2 {0}
+    outputs:
+      # toolchain-publish takes this platform's staged package by this ID only (empty: none).
+      toolchain-artifact-id: ${{ steps.hand_toolchain.outputs.artifact-id }}
+      # What became of its stage step (scripts/ci-toolchain.py `reason`, else the step's outcome),
+      # for toolchain-publish's summary of the five platforms.
+      toolchain-stage: ${{ steps.stage_toolchain.outputs.reason || steps.stage_toolchain.outcome }}
+    steps:
+      - name: Record job start (Defender, Python)
+        shell: pwsh
+        run: |
+          $epoch = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+          "JOB_START_EPOCH=$epoch" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          $py = (Get-Command python.exe -ErrorAction Stop).Source
+          & $py --version
+          "PION_WIN_PYTHON=$py" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          # Throwaway runner: call native CimCmdlets directly to avoid loading the
+          # Defender CDXML/WinCompat module on pwsh, turn real-time monitoring off
+          # first, and only add path exclusions if it is still not disabled.
+          # Best effort, never fatal (0x800106ba: Defender service stopped).
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          $paths = [string[]](@(
+            $env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, $env:RUNNER_TOOL_CACHE,
+            (Join-Path $env:USERPROFILE '.cache'), $env:LOCALAPPDATA, 'C:\msys64',
+            'C:\Program Files\LLVM', 'C:\Program Files\Microsoft Visual Studio',
+            'C:\Program Files (x86)\Windows Kits'
+          ) | Where-Object { $_ })
+          # Keep the 12 s async runspace cap so a stuck CIM/WMI call cannot hang the job.
+          # On timeout only BeginStop: Stop() and Dispose() wait for the call to end.
+          $ps = [powershell]::Create()
+          [void]$ps.AddScript({
+            param([string[]]$paths)
+            $ns = 'root/Microsoft/Windows/Defender'
+            $tSet = [Diagnostics.Stopwatch]::StartNew()
+            $setVia = 'cim'
+            $rtp = $null
+            try {
+              $r = Invoke-CimMethod -Namespace $ns -ClassName MSFT_MpPreference -MethodName Set -Arguments @{ DisableRealtimeMonitoring = $true } -ErrorAction Stop
+              if ($null -ne $r -and $null -ne $r.ReturnValue -and $r.ReturnValue -ne 0) { throw "ReturnValue=$($r.ReturnValue)" }
+            } catch {
+              if ($_.Exception.Message -match '0x800106ba|800106ba') {
+                return "rtp=unavailable; excluded 0 dirs (set=unavailable/$($tSet.ElapsedMilliseconds)ms)"
+              }
+              $setVia = 'cmdlet'
+              try { Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction Stop } catch { $setVia = 'failed' }
+            }
+            $setMs = $tSet.ElapsedMilliseconds
+            $tStat = [Diagnostics.Stopwatch]::StartNew()
+            $statVia = 'cim'
+            $rtp = try {
+              $st = Get-CimInstance -Namespace $ns -ClassName MSFT_MpComputerStatus -ErrorAction Stop
+              if ($null -eq $st -or $null -eq $st.RealTimeProtectionEnabled) { throw 'missing RealTimeProtectionEnabled' }
+              if ($st.RealTimeProtectionEnabled) { 'enabled' } else { 'disabled' }
+            } catch {
+              $statVia = 'cmdlet'
+              try {
+                $st = Get-MpComputerStatus -ErrorAction Stop
+                if ($null -eq $st -or $null -eq $st.RealTimeProtectionEnabled) { throw 'missing RealTimeProtectionEnabled' }
+                if ($st.RealTimeProtectionEnabled) { 'enabled' } else { 'disabled' }
+              } catch {
+                $statVia = 'failed'
+                'unknown'
+              }
+            }
+            $statMs = $tStat.ElapsedMilliseconds
+            $excluded = 0
+            $addMs = 0
+            $addVia = 'skipped'
+            if ($rtp -ne 'disabled' -and $paths.Length -gt 0) {
+              $tAdd = [Diagnostics.Stopwatch]::StartNew()
+              $addVia = 'cim'
+              try {
+                $r = Invoke-CimMethod -Namespace $ns -ClassName MSFT_MpPreference -MethodName Add -Arguments @{ ExclusionPath = $paths } -ErrorAction Stop
+                if ($null -ne $r -and $null -ne $r.ReturnValue -and $r.ReturnValue -ne 0) { throw "ReturnValue=$($r.ReturnValue)" }
+                $excluded = $paths.Length
+              } catch {
+                $addVia = 'cmdlet'
+                try {
+                  Add-MpPreference -ExclusionPath $paths -ErrorAction Stop
+                  $excluded = $paths.Length
+                } catch {
+                  $addVia = 'failed'
+                }
+              }
+              $addMs = $tAdd.ElapsedMilliseconds
+            }
+            "rtp=$rtp; excluded $excluded dirs (set=$setVia/${setMs}ms status=$statVia/${statMs}ms add=$addVia/${addMs}ms)"
+          }).AddArgument($paths)
+          $ar = $ps.BeginInvoke()
+          if ($ar.AsyncWaitHandle.WaitOne(12000)) {
+            $out = try { $ps.EndInvoke($ar) -join '; ' } catch { "failed: $($_.Exception.Message)" }
+            $ps.Dispose()
+            "Defender: $out; configured in $($sw.ElapsedMilliseconds) ms"
+          } else {
+            [void]$ps.BeginStop($null, $null)
+            # Written straight to the console: Exit leaves before the pipeline would print it.
+            [Console]::Out.WriteLine("Defender: timed out after $($sw.ElapsedMilliseconds) ms; continuing (best effort)")
+            # The hung call must not hold pwsh open; everything the step needs is written already.
+            [Console]::Out.Flush(); [Environment]::Exit(0)
+          }
+
+      # AFK-surf/pion is public: fetch and check out in the background without auth setup
+      # or credential teardown, overlapping setup-msys2, cache restore and artifact downloads.
+      # Joined fail-closed (exit code + .git/HEAD == GITHUB_SHA) before test-windows.sh runs.
+      - name: Start background checkout
+        shell: pwsh
+        run: |
+          $t = $env:RUNNER_TEMP
+          $ps1 = Join-Path $t 'checkout-bg.ps1'
+          $code = @'
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $env:GIT_TERMINAL_PROMPT = '0'
+          $env:GCM_INTERACTIVE = 'never'
+          $t = $env:RUNNER_TEMP
+          $ws = $env:GITHUB_WORKSPACE
+          $sha = ($env:GITHUB_SHA).Trim().ToLowerInvariant()
+          $ref = ($env:GITHUB_REF).Trim()
+          $url = "https://github.com/$($env:GITHUB_REPOSITORY).git"
+          $git = 'C:\Program Files\Git\bin\git.exe'
+          if (-not (Test-Path $git)) { $git = (Get-Command git.exe -ErrorAction Stop).Source }
+          $rc = 0
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          try {
+            if ($sha -notmatch '^[0-9a-f]{40}$') { throw "invalid GITHUB_SHA: $sha" }
+            & $git init -q $ws
+            if ($LASTEXITCODE -ne 0) { throw "git init failed ($LASTEXITCODE)" }
+            & $git -C $ws config --local gc.auto 0
+            $remotes = @(& $git -C $ws remote)
+            if ($remotes -contains 'origin') {
+              & $git -C $ws remote set-url origin $url
+            } else {
+              & $git -C $ws remote add origin $url
+            }
+            if ($LASTEXITCODE -ne 0) { throw "git remote failed ($LASTEXITCODE)" }
+            $tFetch = $sw.ElapsedMilliseconds
+            $targets = @()
+            if ($ref -like 'refs/pull/*' -or $ref -like 'refs/heads/gh-readonly-queue/*') {
+              $targets += "+${ref}:refs/remotes/origin/ci-head"
+              $targets += $sha
+            } else {
+              $targets += $sha
+              if ($ref) { $targets += "+${ref}:refs/remotes/origin/ci-head" }
+            }
+            $fetched = ''
+            $lastErr = ''
+            for ($attempt = 1; $attempt -le 3; $attempt++) {
+              foreach ($tgt in $targets) {
+                & $git -c protocol.version=2 -C $ws fetch --no-tags --prune --no-recurse-submodules --depth=1 origin $tgt
+                if ($LASTEXITCODE -eq 0) {
+                  $cand = (& $git -C $ws rev-parse FETCH_HEAD).Trim().ToLowerInvariant()
+                  if ($LASTEXITCODE -eq 0 -and $cand -eq $sha) {
+                    $fetched = $cand
+                    break
+                  }
+                  $lastErr = "FETCH_HEAD $cand != GITHUB_SHA $sha ($tgt)"
+                } else {
+                  $lastErr = "git fetch $tgt failed ($LASTEXITCODE)"
+                }
+              }
+              if ($fetched -eq $sha) { break }
+              if ($attempt -lt 3) {
+                Write-Output "checkout-bg retry $attempt/3 after: $lastErr"
+                Start-Sleep -Seconds 2
+              }
+            }
+            if ($fetched -ne $sha) { throw "git fetch failed after 3 attempts: $lastErr" }
+            $tCo = $sw.ElapsedMilliseconds
+            & $git -C $ws checkout --detach --force $sha
+            if ($LASTEXITCODE -ne 0) { throw "git checkout failed ($LASTEXITCODE)" }
+            $head = (& $git -C $ws rev-parse HEAD).Trim().ToLowerInvariant()
+            if ($head -ne $sha) { throw "HEAD $head != GITHUB_SHA $sha" }
+            Write-Output "checkout-bg ok: head=$head init=$($tFetch)ms fetch=$($tCo - $tFetch)ms co=$($sw.ElapsedMilliseconds - $tCo)ms total=$($sw.ElapsedMilliseconds)ms"
+          } catch {
+            Write-Output "checkout-bg FAILED after $($sw.ElapsedMilliseconds)ms: $($_.Exception.Message)"
+            $rc = 1
+          } finally {
+            $rcTmp = Join-Path $t 'checkout.rc.tmp'
+            [IO.File]::WriteAllText($rcTmp, "$rc")
+            [IO.File]::Move($rcTmp, (Join-Path $t 'checkout.rc'), $true)
+          }
+          '@
+          [IO.File]::WriteAllText($ps1, ($code -replace "`r", '') + "`n")
+          $pwsh = (Get-Command pwsh.exe -ErrorAction Stop).Source
+          $log = Join-Path $t 'checkout.log'
+          Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $t 'checkout.rc'), (Join-Path $t 'checkout.rc.tmp'), $log
+          $env:RUNNER_TRACKING_ID = ''
+          # Launch via cmd.exe /d /c redirection (matching pacman-bg): PowerShell's
+          # -RedirectStandardOutput holds inherited runner pipes and can hit the 5s step-exit kill.
+          $p = Start-Process -FilePath $env:ComSpec -WindowStyle Hidden -PassThru `
+            -ArgumentList '/d', '/c', "`"`"$pwsh`" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$ps1`" > `"$log`" 2>&1`""
+          "$($p.Id)" | Set-Content -NoNewline -Encoding ascii (Join-Path $t 'checkout.pid')
+          "checkout started in the background (Windows PID $($p.Id))"
+
+      - uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2
+        with:
+          msystem: UCRT64
+          release: false # the image's own MSYS2 (C:\msys64): no installer to unpack (7 s)
+          update: false
+          # Its built-in cache stays off: setup-msys2 would save a cache per PR ref (and per
+          # rotated windows-11-arm image), evicting default-branch caches (--forbid-pr-cache-save).
+          # The packages come from the split restore/save below (~40 s of pacman otherwise).
+          cache: false
+
+      # Only the self-contained native tree C:\msys64\ucrt64 (gcc and its MinGW dependencies),
+      # never C:\msys64\usr: the image's msys-2.0.dll and MSYS tools stay the image's own.
+      # Saved by this job on main only (pruned before test-windows.sh and save); windows-x86_64-e2e
+      # reads the same key. restore-keys falls back to v1 during the v1 -> v2 rollout so PR/MQ
+      # runs prune v1 in place instead of paying a cold pacman install.
+      - name: Restore UCRT64 toolchain cache
+        id: msys2_ucrt64
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: C:\msys64\ucrt64
+          key: msys2-ucrt64-v2-gcc
+          restore-keys: |
+            msys2-ucrt64-v1-gcc
+
+      - name: Ensure UCRT64 toolchain (gcc, gzip, diffutils)
+        env:
+          CACHE_HIT: ${{ steps.msys2_ucrt64.outputs.cache-hit }}
+        run: |
+          # The cache holds only C:\msys64\ucrt64: the MSYS tools (/usr/bin) are checked one by
+          # one, so a missing diff or cmp does not reinstall the cached gcc too.
+          pkgs=""
+          if [ ! -x /ucrt64/bin/gcc.exe ] || [ ! -x /ucrt64/bin/g++.exe ] \
+            || [ ! -x /ucrt64/bin/windres.exe ] || [ ! -x /ucrt64/bin/size.exe ]; then
+            pkgs="mingw-w64-ucrt-x86_64-gcc"
+          fi
+          command -v gzip >/dev/null 2>&1 || pkgs="$pkgs gzip"
+          # Git for Windows (preinstalled on every Windows runner) ships diff and cmp with its own
+          # msys-2.0.dll beside them: reuse them through /usr/bin shims instead of a pacman -Sy for
+          # diffutils on every run. Git's runtime has its own mount table, so the shim hands it
+          # absolute POSIX arguments as C:/... paths. Fall back to diffutils when they are absent.
+          git_usr="/c/Program Files/Git/usr/bin"
+          for tool in diff cmp; do
+            if ! command -v "$tool" >/dev/null 2>&1 && [ -x "$git_usr/$tool.exe" ] \
+              && "$git_usr/$tool.exe" --version >/dev/null 2>&1; then
+              printf '%s\n' '#!/bin/sh' 'for a do' '  shift' \
+                '  case $a in /*) a="$(cygpath -m -- "$a")" ;; esac' '  set -- "$@" "$a"' 'done' \
+                "exec \"$git_usr/$tool.exe\" \"\$@\"" > "/usr/bin/$tool"
+              chmod +x "/usr/bin/$tool"
+            fi
+          done
+          { command -v diff >/dev/null 2>&1 && command -v cmp >/dev/null 2>&1; } || pkgs="$pkgs diffutils"
+          if [ -n "$pkgs" ]; then
+            # -y: the image's sync databases are stale (404s on every mirror without it).
+            pacman --noconfirm -Sy --needed --overwrite '*' $pkgs
+          fi
+          # Prune unused files before test-windows.sh and main-only cache/save (keeps gcc/g++,
+          # include/c++, libstdc++, all lib/*.a, bin/*.dll, windres, size, and hardlink targets).
+          if [ "$CACHE_HIT" != true ]; then
+            rm -rf \
+              /ucrt64/share/zoneinfo /ucrt64/share/locale /ucrt64/share/info \
+              /ucrt64/share/man /ucrt64/share/doc /ucrt64/share/licenses \
+              /ucrt64/lib/cmake /ucrt64/lib/pkgconfig
+            rm -f \
+              /ucrt64/include/*.idl \
+              /ucrt64/bin/gcov.exe /ucrt64/bin/gcov-tool.exe /ucrt64/bin/gcov-dump.exe \
+              /ucrt64/bin/dllwrap.exe /ucrt64/bin/elfedit.exe /ucrt64/bin/gprof.exe \
+              /ucrt64/bin/windmc.exe /ucrt64/bin/addr2line.exe /ucrt64/bin/c++filt.exe \
+              /ucrt64/lib/gcc/x86_64-w64-mingw32/*/g++-mapper-server.exe \
+              /ucrt64/lib/gcc/x86_64-w64-mingw32/*/install-tools/fixincl.exe \
+              /ucrt64/lib/gcc/x86_64-w64-mingw32/*/lto1.exe \
+              /ucrt64/lib/gcc/x86_64-w64-mingw32/*/lto-wrapper.exe
+          fi
+          # Fail closed whether or not the cache hit (run checks concurrently to cut MSYS2 forks).
+          ver_dir="$(mktemp -d)"
+          trap 'rm -rf "$ver_dir"' EXIT
+          ver_pids=""
+          for t in gcc g++ windres size gzip diff cmp; do
+            "$t" --version >"$ver_dir/$t.out" 2>&1 &
+            ver_pids="$ver_pids $t:$!"
+          done
+          ver_failed=0
+          for entry in $ver_pids; do
+            t="${entry%%:*}"
+            pid="${entry#*:}"
+            if ! wait "$pid"; then
+              [ -f "$ver_dir/$t.out" ] && cat "$ver_dir/$t.out"
+              echo "::error title=UCRT64 toolchain::$t is not runnable"
+              ver_failed=1
+            else
+              IFS= read -r first < "$ver_dir/$t.out" || first=""
+              printf '%s\n' "$first"
+            fi
+          done
+          [ "$ver_failed" -eq 0 ] || exit 1
+
+      - name: Join background checkout
+        shell: pwsh
+        run: |
+          $t = $env:RUNNER_TEMP
+          $rcFile = Join-Path $t 'checkout.rc'
+          $rcTmp = Join-Path $t 'checkout.rc.tmp'
+          $pidFile = Join-Path $t 'checkout.pid'
+          $log = Join-Path $t 'checkout.log'
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          $procId = if (Test-Path $pidFile) { [int](Get-Content -Raw $pidFile).Trim() } else { 0 }
+          while (-not (Test-Path $rcFile)) {
+            if ($sw.Elapsed.TotalSeconds -ge 90) {
+              if ($procId -gt 0) { Stop-Process -Id $procId -Force -ErrorAction SilentlyContinue }
+              if (Test-Path $log) { Get-Content $log }
+              throw "background checkout timed out after 90s"
+            }
+            if ($procId -gt 0 -and -not (Get-Process -Id $procId -ErrorAction SilentlyContinue)) {
+              Start-Sleep -Milliseconds 100
+              if (-not (Test-Path $rcFile)) {
+                if (Test-Path $log) { Get-Content $log }
+                throw "background checkout process exited without writing checkout.rc (rc_tmp=$(Test-Path $rcTmp))"
+              }
+              break
+            }
+            Start-Sleep -Milliseconds 100
+          }
+          if (Test-Path $log) { Get-Content $log }
+          $rc = (Get-Content -Raw $rcFile).Trim()
+          if ($rc -ne '0') { throw "background checkout failed (rc=$rc)" }
+          $headFile = Join-Path $env:GITHUB_WORKSPACE '.git\HEAD'
+          $head = if (Test-Path $headFile) { (Get-Content -Raw $headFile).Trim().ToLowerInvariant() } else { '' }
+          $want = ($env:GITHUB_SHA).Trim().ToLowerInvariant()
+          if ($head -ne $want) { throw "checkout HEAD mismatch: got '$head', want '$want'" }
+          "Join checkout waited $($sw.ElapsedMilliseconds)ms (HEAD=$head)"
+
+      - name: Compute Windows QBE cache key
+        id: qbe_key
+        run: |
+          h="$(
+            {
+              uname -s -m
+              printf 'MSYSTEM=%s\n' "${MSYSTEM:-}"
+              . ./scripts/win-arch.sh
+              printf 'WIN_ARCH=%s\n' "$(pion_win_arch "${CC:-gcc}")"
+              "${CC:-gcc}" --version
+            } | sha256sum | cut -c1-16
+          )"
+          echo "h=$h" >> "$GITHUB_OUTPUT"
+
+      - name: Restore Windows x86_64 QBE cache
+        id: qbecache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            out/qbe.exe
+            out/qbe-build
+          key: ${{ needs.changes.outputs.qbe_windows_x86_64_prefix }}${{ steps.qbe_key.outputs.h }}
+
+      - name: Validate restored Windows QBE cache
+        env:
+          CACHE_HIT: ${{ steps.qbecache.outputs.cache-hit }}
+        run: |
+          if [ "$CACHE_HIT" = true ] &&
+             [ -x out/qbe.exe ] &&
+             [ -s out/qbe-build/config.h ] &&
+             [ -s out/qbe-build/main.o ] &&
+             [ -s out/qbe-build/amd64/isel.o ] &&
+             [ -s out/qbe-build/amd64/winabi.o ]; then
+            echo "QBE cache hit validated; skipping build-qbe.sh"
+            echo "PION_SKIP_QBE_BUILD=1" >> "$GITHUB_ENV"
+          else
+            if [ "$CACHE_HIT" = true ]; then
+              echo "::warning title=Invalid QBE cache::restored out/qbe.exe or out/qbe-build incomplete; rebuilding"
+              rm -rf out/qbe.exe out/qbe-build
+            fi
+            echo "PION_SKIP_QBE_BUILD=0" >> "$GITHUB_ENV"
+          fi
+
+      - name: test-windows (x86_64 --bootstrap-only)
+        env:
+          PION_EMBED_GIT_REV: ${{ (github.event_name == 'merge_group' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && '1' || '0' }}
+          PION_TOOLCHAIN_PUBLISH: ${{ vars.PION_TOOLCHAIN_PUBLISH }}
+          STAGE_TOOLCHAIN: >-
+            ${{ vars.PION_TOOLCHAIN_PUBLISH != 'off' &&
+                ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+                 (github.event_name == 'merge_group' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/'))) }}
+          # A main push with the queue on skips test-windows --e2e-only.
+          PION_WIN_BOOTSTRAP_E2E: ${{ github.event_name == 'push' && vars.PION_MERGE_QUEUE == 'on' && '1' || '0' }}
+          PION_QBE_CHECK: "1"
+        run: |
+          PY_EXE="$(cygpath -u "$PION_WIN_PYTHON")"
+          export PATH="/c/Program Files/Git/cmd:$PATH:$(dirname "$PY_EXE")"
+          if ! command -v python3 >/dev/null 2>&1; then
+            PY_SHIM="$(mktemp -d)"
+            printf '#!/bin/sh\nexec "%s" "$@"\n' "$PY_EXE" > "$PY_SHIM/python3"
+            chmod +x "$PY_SHIM/python3"
+            export PATH="$PATH:$PY_SHIM"
+          fi
+          sh scripts/test-windows.sh --bootstrap-only -- sh scripts/ci-pack-out.sh windows out-win-x64.tar out
+
+      - name: Save UCRT64 toolchain cache (main only)
+        if: success() && github.ref == 'refs/heads/main' && steps.msys2_ucrt64.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: C:\msys64\ucrt64
+          key: msys2-ucrt64-v2-gcc
+
+      - name: Save Windows x86_64 QBE cache (main only)
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.qbecache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            out/qbe.exe
+            out/qbe-build
+          key: ${{ needs.changes.outputs.qbe_windows_x86_64_prefix }}${{ steps.qbe_key.outputs.h }}
+
+      - name: Upload prebuilt Windows x86_64 out/
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: out-win-x64
+          path: out-win-x64.tar
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Recheck staged toolchain before upload (fail-open)
+        id: stage_toolchain
+        if: >-
+          vars.PION_TOOLCHAIN_PUBLISH != 'off' &&
+          ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+           (github.event_name == 'merge_group' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/')))
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          PION_TOOLCHAIN_PUBLISH: ${{ vars.PION_TOOLCHAIN_PUBLISH }}
+        run: '"$(cygpath -u "$PION_WIN_PYTHON")" scripts/ci-stage-result.py'
+
+      - name: Hand the staged toolchain to toolchain-publish
+        id: hand_toolchain
+        if: steps.stage_toolchain.outcome == 'success' && steps.stage_toolchain.outputs.handoff == 'true'
+        continue-on-error: true
+        timeout-minutes: 1 # a backstop only (whole minutes); `stage` hands off only when this upload fits by measured bounds
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: toolchain-windows-x86_64
+          path: ${{ runner.temp }}/pion-ci-toolchain/
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true # a re-run of this job replaces its earlier attempt's package
+
+      - name: Check 60s duration target
+        if: always()
+        shell: pwsh
+        run: |
+          $elapsed = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - [int64]$env:JOB_START_EPOCH
+          Write-Host "Job windows-x86_64-bootstrap duration: ${elapsed}s"
+          if ($elapsed -gt 60) {
+            Write-Host "::warning title=CI duration > 60s::windows-x86_64-bootstrap took ${elapsed}s (target <= 60s, hard timeout 180s)"
+          }
+
+  windows-x86_64-e2e:
+    name: Windows x86_64 E2E (core, std, p98, p120, tls, benchmarks)
+    runs-on: windows-latest
+    needs: [changes, windows-x86_64-bootstrap, linux-arm64-bootstrap]
+    if: >-
+      !cancelled() &&
+      needs.changes.result == 'success' &&
+      needs.windows-x86_64-bootstrap.result == 'success' &&
+      (needs.linux-arm64-bootstrap.result == 'success' || needs.linux-arm64-bootstrap.result == 'skipped') &&
+      needs.changes.outputs.code_changed == 'true' &&
+      (needs.changes.outputs.reuse_run_id == '' ||
+       contains(format(',{0},', needs.changes.outputs.reuse_miss_caches), ',arm64-prep,')) &&
+      !(github.event_name == 'pull_request' && vars.PION_MERGE_QUEUE == 'on' && needs.changes.outputs.win_sensitive == 'false')
+    timeout-minutes: 3
+    defaults:
+      run:
+        shell: msys2 {0}
+    env:
+      # Merge queue on, main push: the queue ran test-windows on this commit.
+      # What still runs is the native x64 execution of the Zig-cross-compiled
+      # amd64_win executable: pull request and queue runs skip it on a Zig cache
+      # miss (SKIPPED marker), the main push builds it with `allow`, so this is
+      # where a cold cache still gets that assertion on a native x64 runner.
+      PION_CI_CACHE_ONLY: ${{ github.event_name == 'push' && vars.PION_MERGE_QUEUE == 'on' && '1' || '0' }}
+      PION_E2E_STRESS_PKGS: ${{ needs.changes.outputs.stress_pkgs }}
+    steps:
+      - name: Record job start (Defender, Python)
+        shell: pwsh
+        run: |
+          $epoch = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+          "JOB_START_EPOCH=$epoch" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          # The runner's Python (test-windows.sh's python3), in this pwsh rather than one of its own.
+          $py = (Get-Command python.exe -ErrorAction Stop).Source
+          "PION_WIN_PYTHON=$py" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          # Throwaway runner: call native CimCmdlets directly to avoid loading the
+          # Defender CDXML/WinCompat module on pwsh, turn real-time monitoring off
+          # first, and only add path exclusions if it is still not disabled.
+          # Best effort, never fatal (0x800106ba: Defender service stopped).
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          $paths = [string[]](@(
+            $env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, $env:RUNNER_TOOL_CACHE,
+            (Join-Path $env:USERPROFILE '.cache'), $env:LOCALAPPDATA, 'C:\msys64',
+            'C:\Program Files\LLVM', 'C:\Program Files\Microsoft Visual Studio',
+            'C:\Program Files (x86)\Windows Kits'
+          ) | Where-Object { $_ })
+          # Keep the 12 s async runspace cap so a stuck CIM/WMI call cannot hang the job.
+          # On timeout only BeginStop: Stop() and Dispose() wait for the call to end.
+          $ps = [powershell]::Create()
+          [void]$ps.AddScript({
+            param([string[]]$paths)
+            $ns = 'root/Microsoft/Windows/Defender'
+            $tSet = [Diagnostics.Stopwatch]::StartNew()
+            $setVia = 'cim'
+            $rtp = $null
+            try {
+              $r = Invoke-CimMethod -Namespace $ns -ClassName MSFT_MpPreference -MethodName Set -Arguments @{ DisableRealtimeMonitoring = $true } -ErrorAction Stop
+              if ($null -ne $r -and $null -ne $r.ReturnValue -and $r.ReturnValue -ne 0) { throw "ReturnValue=$($r.ReturnValue)" }
+            } catch {
+              if ($_.Exception.Message -match '0x800106ba|800106ba') {
+                return "rtp=unavailable; excluded 0 dirs (set=unavailable/$($tSet.ElapsedMilliseconds)ms)"
+              }
+              $setVia = 'cmdlet'
+              try { Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction Stop } catch { $setVia = 'failed' }
+            }
+            $setMs = $tSet.ElapsedMilliseconds
+            $tStat = [Diagnostics.Stopwatch]::StartNew()
+            $statVia = 'cim'
+            $rtp = try {
+              $st = Get-CimInstance -Namespace $ns -ClassName MSFT_MpComputerStatus -ErrorAction Stop
+              if ($null -eq $st -or $null -eq $st.RealTimeProtectionEnabled) { throw 'missing RealTimeProtectionEnabled' }
+              if ($st.RealTimeProtectionEnabled) { 'enabled' } else { 'disabled' }
+            } catch {
+              $statVia = 'cmdlet'
+              try {
+                $st = Get-MpComputerStatus -ErrorAction Stop
+                if ($null -eq $st -or $null -eq $st.RealTimeProtectionEnabled) { throw 'missing RealTimeProtectionEnabled' }
+                if ($st.RealTimeProtectionEnabled) { 'enabled' } else { 'disabled' }
+              } catch {
+                $statVia = 'failed'
+                'unknown'
+              }
+            }
+            $statMs = $tStat.ElapsedMilliseconds
+            $excluded = 0
+            $addMs = 0
+            $addVia = 'skipped'
+            if ($rtp -ne 'disabled' -and $paths.Length -gt 0) {
+              $tAdd = [Diagnostics.Stopwatch]::StartNew()
+              $addVia = 'cim'
+              try {
+                $r = Invoke-CimMethod -Namespace $ns -ClassName MSFT_MpPreference -MethodName Add -Arguments @{ ExclusionPath = $paths } -ErrorAction Stop
+                if ($null -ne $r -and $null -ne $r.ReturnValue -and $r.ReturnValue -ne 0) { throw "ReturnValue=$($r.ReturnValue)" }
+                $excluded = $paths.Length
+              } catch {
+                $addVia = 'cmdlet'
+                try {
+                  Add-MpPreference -ExclusionPath $paths -ErrorAction Stop
+                  $excluded = $paths.Length
+                } catch {
+                  $addVia = 'failed'
+                }
+              }
+              $addMs = $tAdd.ElapsedMilliseconds
+            }
+            "rtp=$rtp; excluded $excluded dirs (set=$setVia/${setMs}ms status=$statVia/${statMs}ms add=$addVia/${addMs}ms)"
+          }).AddArgument($paths)
+          $ar = $ps.BeginInvoke()
+          if ($ar.AsyncWaitHandle.WaitOne(12000)) {
+            $out = try { $ps.EndInvoke($ar) -join '; ' } catch { "failed: $($_.Exception.Message)" }
+            $ps.Dispose()
+            "Defender: $out; configured in $($sw.ElapsedMilliseconds) ms"
+          } else {
+            [void]$ps.BeginStop($null, $null)
+            # Written straight to the console: Exit leaves before the pipeline would print it.
+            [Console]::Out.WriteLine("Defender: timed out after $($sw.ElapsedMilliseconds) ms; continuing (best effort)")
+            # The hung call must not hold pwsh open; everything the step needs is written already.
+            [Console]::Out.Flush(); [Environment]::Exit(0)
+          }
+
+      # AFK-surf/pion is public: fetch and check out in the background without auth setup
+      # or credential teardown, overlapping setup-msys2, cache restore, background pacman and
+      # artifact downloads. Joined fail-closed before test-windows.sh runs.
+      - name: Start background checkout
+        shell: pwsh
+        run: |
+          $t = $env:RUNNER_TEMP
+          $ps1 = Join-Path $t 'checkout-bg.ps1'
+          $code = @'
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $env:GIT_TERMINAL_PROMPT = '0'
+          $env:GCM_INTERACTIVE = 'never'
+          $t = $env:RUNNER_TEMP
+          $ws = $env:GITHUB_WORKSPACE
+          $sha = ($env:GITHUB_SHA).Trim().ToLowerInvariant()
+          $ref = ($env:GITHUB_REF).Trim()
+          $url = "https://github.com/$($env:GITHUB_REPOSITORY).git"
+          $git = 'C:\Program Files\Git\bin\git.exe'
+          if (-not (Test-Path $git)) { $git = (Get-Command git.exe -ErrorAction Stop).Source }
+          $rc = 0
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          try {
+            if ($sha -notmatch '^[0-9a-f]{40}$') { throw "invalid GITHUB_SHA: $sha" }
+            & $git init -q $ws
+            if ($LASTEXITCODE -ne 0) { throw "git init failed ($LASTEXITCODE)" }
+            & $git -C $ws config --local gc.auto 0
+            $remotes = @(& $git -C $ws remote)
+            if ($remotes -contains 'origin') {
+              & $git -C $ws remote set-url origin $url
+            } else {
+              & $git -C $ws remote add origin $url
+            }
+            if ($LASTEXITCODE -ne 0) { throw "git remote failed ($LASTEXITCODE)" }
+            $tFetch = $sw.ElapsedMilliseconds
+            $targets = @()
+            if ($ref -like 'refs/pull/*' -or $ref -like 'refs/heads/gh-readonly-queue/*') {
+              $targets += "+${ref}:refs/remotes/origin/ci-head"
+              $targets += $sha
+            } else {
+              $targets += $sha
+              if ($ref) { $targets += "+${ref}:refs/remotes/origin/ci-head" }
+            }
+            $fetched = ''
+            $lastErr = ''
+            for ($attempt = 1; $attempt -le 3; $attempt++) {
+              foreach ($tgt in $targets) {
+                & $git -c protocol.version=2 -C $ws fetch --no-tags --prune --no-recurse-submodules --depth=1 origin $tgt
+                if ($LASTEXITCODE -eq 0) {
+                  $cand = (& $git -C $ws rev-parse FETCH_HEAD).Trim().ToLowerInvariant()
+                  if ($LASTEXITCODE -eq 0 -and $cand -eq $sha) {
+                    $fetched = $cand
+                    break
+                  }
+                  $lastErr = "FETCH_HEAD $cand != GITHUB_SHA $sha ($tgt)"
+                } else {
+                  $lastErr = "git fetch $tgt failed ($LASTEXITCODE)"
+                }
+              }
+              if ($fetched -eq $sha) { break }
+              if ($attempt -lt 3) {
+                Write-Output "checkout-bg retry $attempt/3 after: $lastErr"
+                Start-Sleep -Seconds 2
+              }
+            }
+            if ($fetched -ne $sha) { throw "git fetch failed after 3 attempts: $lastErr" }
+            $tCo = $sw.ElapsedMilliseconds
+            & $git -C $ws checkout --detach --force $sha
+            if ($LASTEXITCODE -ne 0) { throw "git checkout failed ($LASTEXITCODE)" }
+            $head = (& $git -C $ws rev-parse HEAD).Trim().ToLowerInvariant()
+            if ($head -ne $sha) { throw "HEAD $head != GITHUB_SHA $sha" }
+            Write-Output "checkout-bg ok: head=$head init=$($tFetch)ms fetch=$($tCo - $tFetch)ms co=$($sw.ElapsedMilliseconds - $tCo)ms total=$($sw.ElapsedMilliseconds)ms"
+          } catch {
+            Write-Output "checkout-bg FAILED after $($sw.ElapsedMilliseconds)ms: $($_.Exception.Message)"
+            $rc = 1
+          } finally {
+            $rcTmp = Join-Path $t 'checkout.rc.tmp'
+            [IO.File]::WriteAllText($rcTmp, "$rc")
+            [IO.File]::Move($rcTmp, (Join-Path $t 'checkout.rc'), $true)
+          }
+          '@
+          [IO.File]::WriteAllText($ps1, ($code -replace "`r", '') + "`n")
+          $pwsh = (Get-Command pwsh.exe -ErrorAction Stop).Source
+          $log = Join-Path $t 'checkout.log'
+          Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $t 'checkout.rc'), (Join-Path $t 'checkout.rc.tmp'), $log
+          $env:RUNNER_TRACKING_ID = ''
+          # Launch via cmd.exe /d /c redirection (matching pacman-bg): PowerShell's
+          # -RedirectStandardOutput holds inherited runner pipes and can hit the 5s step-exit kill.
+          $p = Start-Process -FilePath $env:ComSpec -WindowStyle Hidden -PassThru `
+            -ArgumentList '/d', '/c', "`"`"$pwsh`" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$ps1`" > `"$log`" 2>&1`""
+          "$($p.Id)" | Set-Content -NoNewline -Encoding ascii (Join-Path $t 'checkout.pid')
+          "checkout started in the background (Windows PID $($p.Id))"
+
+      # The image's MSYS2 and the `msys2 {0}` shell only (~1 s); the packages install in the
+      # background below, overlapping checkout and the artifact downloads.
+      - uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2
+        with:
+          msystem: UCRT64
+          release: false # the image's own MSYS2: see windows-x86_64-bootstrap
+          update: false
+          cache: false # no package cache: see windows-x86_64-bootstrap
+
+      # Read-only: windows-x86_64-bootstrap saves this key on main.
+      - name: Restore UCRT64 toolchain cache
+        id: msys2_ucrt64
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: C:\msys64\ucrt64
+          key: msys2-ucrt64-v2-gcc
+          restore-keys: |
+            msys2-ucrt64-v1-gcc
+
+      - name: Install MSYS2 packages in the background
+        shell: pwsh
+        env:
+          CACHE_HIT: ${{ steps.msys2_ucrt64.outputs.cache-hit }}
+        run: |
+          # Only the openssl CLI is needed (std/tls e2e test certificates; TLS on
+          # Windows is Schannel): the MSYS `openssl` package, not the MinGW library.
+          # Joined (exit code, log) by scripts/ci-join-pacman.sh in the test step, after test-windows.sh
+          # started the steps that need none of these packages; fails closed there.
+          $t = $env:RUNNER_TEMP
+          # Written into the script (not inherited through msys2.cmd), normalized to true/false.
+          $hit = if ($env:CACHE_HIT -eq 'true') { 'true' } else { 'false' }
+          $sh = "cache_hit=$hit`n" + @'
+          rc=0
+          # The cache holds only C:\msys64\ucrt64: the MSYS tools (/usr/bin) are checked one by
+          # one, so a missing diff, cmp or openssl does not reinstall the cached gcc too.
+          pkgs=""
+          if [ ! -x /ucrt64/bin/gcc.exe ] || [ ! -x /ucrt64/bin/g++.exe ] \
+            || [ ! -x /ucrt64/bin/windres.exe ] || [ ! -x /ucrt64/bin/size.exe ]; then
+            pkgs="mingw-w64-ucrt-x86_64-gcc"
+          fi
+          command -v openssl >/dev/null 2>&1 || pkgs="$pkgs openssl"
+          command -v gzip >/dev/null 2>&1 || pkgs="$pkgs gzip"
+          # Git for Windows (preinstalled on every Windows runner) ships diff and cmp with its own
+          # msys-2.0.dll beside them: reuse them through /usr/bin shims instead of a pacman -Sy for
+          # diffutils on every run. Git's runtime has its own mount table, so the shim hands it
+          # absolute POSIX arguments as C:/... paths. Fall back to diffutils when they are absent.
+          git_usr="/c/Program Files/Git/usr/bin"
+          for tool in diff cmp; do
+            if ! command -v "$tool" >/dev/null 2>&1 && [ -x "$git_usr/$tool.exe" ] \
+              && "$git_usr/$tool.exe" --version >/dev/null 2>&1; then
+              printf '%s\n' '#!/bin/sh' 'for a do' '  shift' \
+                '  case $a in /*) a="$(cygpath -m -- "$a")" ;; esac' '  set -- "$@" "$a"' 'done' \
+                "exec \"$git_usr/$tool.exe\" \"\$@\"" > "/usr/bin/$tool"
+              chmod +x "/usr/bin/$tool"
+            fi
+          done
+          { command -v diff >/dev/null 2>&1 && command -v cmp >/dev/null 2>&1; } || pkgs="$pkgs diffutils"
+          if [ -n "$pkgs" ]; then
+            # -y: the image's sync databases are stale (404s on every mirror without it).
+            pacman --noconfirm -Sy --needed --overwrite '*' $pkgs || rc=$?
+          fi
+          if [ "$rc" -eq 0 ] && [ "$cache_hit" != true ]; then
+            rm -rf \
+              /ucrt64/share/zoneinfo /ucrt64/share/locale /ucrt64/share/info \
+              /ucrt64/share/man /ucrt64/share/doc /ucrt64/share/licenses \
+              /ucrt64/lib/cmake /ucrt64/lib/pkgconfig
+            rm -f \
+              /ucrt64/include/*.idl \
+              /ucrt64/bin/gcov.exe /ucrt64/bin/gcov-tool.exe /ucrt64/bin/gcov-dump.exe \
+              /ucrt64/bin/dllwrap.exe /ucrt64/bin/elfedit.exe /ucrt64/bin/gprof.exe \
+              /ucrt64/bin/windmc.exe /ucrt64/bin/addr2line.exe /ucrt64/bin/c++filt.exe \
+              /ucrt64/lib/gcc/x86_64-w64-mingw32/*/g++-mapper-server.exe \
+              /ucrt64/lib/gcc/x86_64-w64-mingw32/*/install-tools/fixincl.exe \
+              /ucrt64/lib/gcc/x86_64-w64-mingw32/*/lto1.exe \
+              /ucrt64/lib/gcc/x86_64-w64-mingw32/*/lto-wrapper.exe
+          fi
+          t="$(cygpath -u "$RUNNER_TEMP")"
+          echo "$rc" > "$t/pacman.rc.tmp"
+          mv "$t/pacman.rc.tmp" "$t/pacman.rc"
+          '@
+          # LF only: MSYS2 bash reads a CR as part of the word.
+          [IO.File]::WriteAllText((Join-Path $t 'pacman-bg.sh'), ($sh -replace "`r", '') + "`n")
+          $cmd = Join-Path $t 'setup-msys2\msys2.cmd'
+          if (-not (Test-Path $cmd)) { throw "setup-msys2 wrapper missing: $cmd" }
+          # A blank tracking ID keeps the runner's step-end orphan cleanup off this process.
+          $env:RUNNER_TRACKING_ID = ''
+          $p = Start-Process -FilePath $env:ComSpec -WindowStyle Hidden -PassThru `
+            -ArgumentList '/d', '/c', "`"`"$cmd`" `"$t\pacman-bg.sh`" > `"$t\pacman.log`" 2>&1`""
+          "$($p.Id)" | Set-Content -NoNewline -Encoding ascii (Join-Path $t 'pacman.pid')
+          "pacman started in the background (Windows PID $($p.Id))"
+
+      - name: Download prebuilt Windows x86_64 out/
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: out-win-x64
+
+      - name: Download the Zig-cross-compiled amd64_win executable
+        if: needs.linux-arm64-bootstrap.result == 'success'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: cross-win
+          path: cross-win
+
+      - name: Join background checkout
+        shell: pwsh
+        run: |
+          $t = $env:RUNNER_TEMP
+          $rcFile = Join-Path $t 'checkout.rc'
+          $rcTmp = Join-Path $t 'checkout.rc.tmp'
+          $pidFile = Join-Path $t 'checkout.pid'
+          $log = Join-Path $t 'checkout.log'
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          $procId = if (Test-Path $pidFile) { [int](Get-Content -Raw $pidFile).Trim() } else { 0 }
+          while (-not (Test-Path $rcFile)) {
+            if ($sw.Elapsed.TotalSeconds -ge 90) {
+              if ($procId -gt 0) { Stop-Process -Id $procId -Force -ErrorAction SilentlyContinue }
+              if (Test-Path $log) { Get-Content $log }
+              throw "background checkout timed out after 90s"
+            }
+            if ($procId -gt 0 -and -not (Get-Process -Id $procId -ErrorAction SilentlyContinue)) {
+              Start-Sleep -Milliseconds 100
+              if (-not (Test-Path $rcFile)) {
+                if (Test-Path $log) { Get-Content $log }
+                throw "background checkout process exited without writing checkout.rc (rc_tmp=$(Test-Path $rcTmp))"
+              }
+              break
+            }
+            Start-Sleep -Milliseconds 100
+          }
+          if (Test-Path $log) { Get-Content $log }
+          $rc = (Get-Content -Raw $rcFile).Trim()
+          if ($rc -ne '0') { throw "background checkout failed (rc=$rc)" }
+          $headFile = Join-Path $env:GITHUB_WORKSPACE '.git\HEAD'
+          $head = if (Test-Path $headFile) { (Get-Content -Raw $headFile).Trim().ToLowerInvariant() } else { '' }
+          $want = ($env:GITHUB_SHA).Trim().ToLowerInvariant()
+          if ($head -ne $want) { throw "checkout HEAD mismatch: got '$head', want '$want'" }
+          "Join checkout waited $($sw.ElapsedMilliseconds)ms (HEAD=$head)"
+          $tar = 'C:\Windows\System32\tar.exe'
+          if (-not (Test-Path -LiteralPath 'out-win-x64.tar')) { throw "missing out-win-x64.tar" }
+          if (-not (Test-Path -LiteralPath $tar)) { throw "missing native tar: $tar" }
+          $tTar = [Diagnostics.Stopwatch]::StartNew()
+          & $tar -xf out-win-x64.tar
+          if ($LASTEXITCODE -ne 0) { throw "tar -xf out-win-x64.tar failed (exit $LASTEXITCODE)" }
+          "Extracted out-win-x64.tar in $($tTar.ElapsedMilliseconds)ms"
+
+      - name: test-windows (x86_64 --e2e-only)
+        run: |
+          win_to_msys() {
+            _msys=""
+            case "$1" in
+              [A-Za-z]:\\*|[A-Za-z]:/*)
+                _drv="${1%%:*}"
+                _rest="${1#?:}"
+                case "$_drv" in
+                  A) _drv=a ;; B) _drv=b ;; C) _drv=c ;; D) _drv=d ;; E) _drv=e ;; F) _drv=f ;;
+                  G) _drv=g ;; H) _drv=h ;; I) _drv=i ;; J) _drv=j ;; K) _drv=k ;; L) _drv=l ;;
+                  M) _drv=m ;; N) _drv=n ;; O) _drv=o ;; P) _drv=p ;; Q) _drv=q ;; R) _drv=r ;;
+                  S) _drv=s ;; T) _drv=t ;; U) _drv=u ;; V) _drv=v ;; W) _drv=w ;; X) _drv=x ;;
+                  Y) _drv=y ;; Z) _drv=z ;;
+                esac
+                _msys="/$_drv"
+                while [ -n "$_rest" ]; do
+                  case "$_rest" in
+                    *\\*)
+                      _seg="${_rest%%\\*}"
+                      _rest="${_rest#*\\}"
+                      ;;
+                    *)
+                      _seg="$_rest"
+                      _rest=""
+                      ;;
+                  esac
+                  _seg="${_seg#/}"
+                  if [ -n "$_seg" ]; then
+                    _msys="$_msys/$_seg"
+                  fi
+                done
+                if [ "$_msys" = "/$_drv" ]; then
+                  _msys="/$_drv/"
+                fi
+                ;;
+              /*)
+                _msys="$1"
+                ;;
+              *)
+                _msys="$(cygpath -u "$1")"
+                ;;
+            esac
+          }
+          win_to_msys "$RUNNER_TEMP"
+          RT="$_msys"
+          if [ "$PION_CI_CACHE_ONLY" = 1 ]; then
+            # The next step needs gcc: join the background pacman here (fails closed on a
+            # non-zero exit, a vanished process without an exit code, 120 s, or gcc/openssl missing).
+            sh scripts/ci-join-pacman.sh "$RT" "in this step"
+            echo "Merge queue on, main push: test-windows ran in the queue on this commit; cross-compiled executable check only"
+            exit 0
+          fi
+          win_to_msys "$PION_WIN_PYTHON"
+          PY_EXE="$_msys"
+          PY_DIR="${PY_EXE%/*}"
+          if [ "$PY_DIR" = "$PY_EXE" ]; then
+            PY_DIR="."
+          elif [ -z "$PY_DIR" ]; then
+            PY_DIR="/"
+          fi
+          export PATH="$PATH:$PY_DIR"
+          if ! command -v python3 >/dev/null 2>&1; then
+            PY_SHIM="$(mktemp -d)"
+            printf '#!/bin/sh\nexec "%s" "$@"\n' "$PY_EXE" > "$PY_SHIM/python3"
+            chmod +x "$PY_SHIM/python3"
+            export PATH="$PATH:$PY_SHIM"
+          fi
+          # test-windows.sh starts the steps that need none of the packages (Wave 0), then
+          # joins the background pacman (scripts/ci-join-pacman.sh, same fail-closed checks).
+          PION_WAIT_PACMAN_DIR="$RT" sh scripts/test-windows.sh --e2e-only
+
+      # Needs gcc (its native build of the same source), so it runs after the pacman join
+      # (in test-windows.sh, or the step above on a PION_CI_CACHE_ONLY run);
+      # still its own step, with its own 1-minute cap, in every mode (PION_CI_CACHE_ONLY too).
+      - name: Cross-compiled amd64_win executable runs (output == native build)
+        if: needs.linux-arm64-bootstrap.result == 'success'
+        timeout-minutes: 1
+        run: sh tests/e2e/cross_toolchain/run_windows_artifacts.sh out/pionc_win.exe cross-win xapp-amd64_win.exe
+
+      - name: Check 60s duration target
+        if: always()
+        shell: pwsh
+        run: |
+          $elapsed = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - [int64]$env:JOB_START_EPOCH
+          Write-Host "Job windows-x86_64-e2e duration: ${elapsed}s"
+          if ($elapsed -gt 60) {
+            Write-Host "::warning title=CI duration > 60s::windows-x86_64-e2e took ${elapsed}s (target <= 60s, hard timeout 180s)"
+          }
+
+  windows-arm64:
+    name: Windows ARM64 (arm64_win native bootstrap Stage 3 == Stage 4, p124 PE/COFF + unwind + execution)
+    runs-on: windows-11-arm
+    needs: [changes, linux-arm64-bootstrap]
+    if: >-
+      !cancelled() &&
+      needs.changes.result == 'success' &&
+      (needs.linux-arm64-bootstrap.result == 'success' || needs.linux-arm64-bootstrap.result == 'skipped') &&
+      needs.changes.outputs.code_changed == 'true' &&
+      ((needs.changes.outputs.reuse_run_id == '' &&
+        !(github.event_name == 'pull_request' && vars.PION_MERGE_QUEUE == 'on' && needs.changes.outputs.win_sensitive == 'false')) ||
+       (needs.changes.outputs.reuse_run_id != '' &&
+        (contains(format(',{0},', needs.changes.outputs.reuse_miss_caches), ',arm64-prep,') ||
+         contains(format(',{0},', needs.changes.outputs.reuse_miss_caches), ',msys2-clangarm64,') ||
+         (vars.PION_TOOLCHAIN_PUBLISH != 'off' && needs.changes.outputs.reuse_art_windows_arm64 == ''))))
+    timeout-minutes: 3
+    defaults:
+      run:
+        shell: msys2 {0}
+    outputs:
+      # toolchain-publish takes this platform's staged package by this ID only (empty: none).
+      toolchain-artifact-id: ${{ steps.hand_toolchain.outputs.artifact-id }}
+      # What became of its stage step (scripts/ci-toolchain.py `reason`, else the step's outcome),
+      # for toolchain-publish's summary of the five platforms.
+      toolchain-stage: ${{ steps.stage_toolchain.outputs.reason || steps.stage_toolchain.outcome }}
+    steps:
+      - name: Record job start
+        shell: pwsh
+        run: |
+          $epoch = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+          "JOB_START_EPOCH=$epoch" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          $py = (Get-Command python.exe -ErrorAction Stop).Source
+          & $py --version
+          "PION_WIN_PYTHON=$py" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          # No Defender changes here: windows-11-arm has Tamper Protection on, so the
+          # cmdlets cost ~37 s and real-time scanning stays enabled.
+
+      # AFK-surf/pion is public: fetch and check out in the background without auth setup
+      # or credential teardown, overlapping setup-msys2, cache restore and artifact downloads.
+      # Joined fail-closed before test-windows.sh runs.
+      - name: Start background checkout
+        shell: pwsh
+        run: |
+          $t = $env:RUNNER_TEMP
+          $ps1 = Join-Path $t 'checkout-bg.ps1'
+          $code = @'
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $env:GIT_TERMINAL_PROMPT = '0'
+          $env:GCM_INTERACTIVE = 'never'
+          $t = $env:RUNNER_TEMP
+          $ws = $env:GITHUB_WORKSPACE
+          $sha = ($env:GITHUB_SHA).Trim().ToLowerInvariant()
+          $ref = ($env:GITHUB_REF).Trim()
+          $url = "https://github.com/$($env:GITHUB_REPOSITORY).git"
+          $git = 'C:\Program Files\Git\bin\git.exe'
+          if (-not (Test-Path $git)) { $git = (Get-Command git.exe -ErrorAction Stop).Source }
+          $rc = 0
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          try {
+            if ($sha -notmatch '^[0-9a-f]{40}$') { throw "invalid GITHUB_SHA: $sha" }
+            & $git init -q $ws
+            if ($LASTEXITCODE -ne 0) { throw "git init failed ($LASTEXITCODE)" }
+            & $git -C $ws config --local gc.auto 0
+            $remotes = @(& $git -C $ws remote)
+            if ($remotes -contains 'origin') {
+              & $git -C $ws remote set-url origin $url
+            } else {
+              & $git -C $ws remote add origin $url
+            }
+            if ($LASTEXITCODE -ne 0) { throw "git remote failed ($LASTEXITCODE)" }
+            $tFetch = $sw.ElapsedMilliseconds
+            $targets = @()
+            if ($ref -like 'refs/pull/*' -or $ref -like 'refs/heads/gh-readonly-queue/*') {
+              $targets += "+${ref}:refs/remotes/origin/ci-head"
+              $targets += $sha
+            } else {
+              $targets += $sha
+              if ($ref) { $targets += "+${ref}:refs/remotes/origin/ci-head" }
+            }
+            $fetched = ''
+            $lastErr = ''
+            for ($attempt = 1; $attempt -le 3; $attempt++) {
+              foreach ($tgt in $targets) {
+                & $git -c protocol.version=2 -C $ws fetch --no-tags --prune --no-recurse-submodules --depth=1 origin $tgt
+                if ($LASTEXITCODE -eq 0) {
+                  $cand = (& $git -C $ws rev-parse FETCH_HEAD).Trim().ToLowerInvariant()
+                  if ($LASTEXITCODE -eq 0 -and $cand -eq $sha) {
+                    $fetched = $cand
+                    break
+                  }
+                  $lastErr = "FETCH_HEAD $cand != GITHUB_SHA $sha ($tgt)"
+                } else {
+                  $lastErr = "git fetch $tgt failed ($LASTEXITCODE)"
+                }
+              }
+              if ($fetched -eq $sha) { break }
+              if ($attempt -lt 3) {
+                Write-Output "checkout-bg retry $attempt/3 after: $lastErr"
+                Start-Sleep -Seconds 2
+              }
+            }
+            if ($fetched -ne $sha) { throw "git fetch failed after 3 attempts: $lastErr" }
+            $tCo = $sw.ElapsedMilliseconds
+            & $git -C $ws checkout --detach --force $sha
+            if ($LASTEXITCODE -ne 0) { throw "git checkout failed ($LASTEXITCODE)" }
+            $head = (& $git -C $ws rev-parse HEAD).Trim().ToLowerInvariant()
+            if ($head -ne $sha) { throw "HEAD $head != GITHUB_SHA $sha" }
+            Write-Output "checkout-bg ok: head=$head init=$($tFetch)ms fetch=$($tCo - $tFetch)ms co=$($sw.ElapsedMilliseconds - $tCo)ms total=$($sw.ElapsedMilliseconds)ms"
+          } catch {
+            Write-Output "checkout-bg FAILED after $($sw.ElapsedMilliseconds)ms: $($_.Exception.Message)"
+            $rc = 1
+          } finally {
+            $rcTmp = Join-Path $t 'checkout.rc.tmp'
+            [IO.File]::WriteAllText($rcTmp, "$rc")
+            [IO.File]::Move($rcTmp, (Join-Path $t 'checkout.rc'), $true)
+          }
+          '@
+          [IO.File]::WriteAllText($ps1, ($code -replace "`r", '') + "`n")
+          $pwsh = (Get-Command pwsh.exe -ErrorAction Stop).Source
+          $log = Join-Path $t 'checkout.log'
+          Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $t 'checkout.rc'), (Join-Path $t 'checkout.rc.tmp'), $log
+          $env:RUNNER_TRACKING_ID = ''
+          # Launch via cmd.exe /d /c redirection (matching pacman-bg): PowerShell's
+          # -RedirectStandardOutput holds inherited runner pipes and can hit the 5s step-exit kill.
+          $p = Start-Process -FilePath $env:ComSpec -WindowStyle Hidden -PassThru `
+            -ArgumentList '/d', '/c', "`"`"$pwsh`" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$ps1`" > `"$log`" 2>&1`""
+          "$($p.Id)" | Set-Content -NoNewline -Encoding ascii (Join-Path $t 'checkout.pid')
+          "checkout started in the background (Windows PID $($p.Id))"
+
+      # The MSYS2 shell runs emulated here, and the image's runtime can lose it. Since Cygwin 3.6.4 a
+      # signal (every child that ends sends one) is delivered by single-stepping the thread; when the
+      # step takes longer than 10 ms the shell dies without a word (0x80000004 or a fault) or hangs,
+      # and whoever started it may even read exit code 0 (git-for-windows/git#6595,
+      # git-for-windows/msys2-runtime#151). 3.6.3 is the last one without that, with the same API
+      # (0.357). On this runner 43 of 46 busy shells were lost with 3.6.12, each to a few hundred
+      # signals, and none of 72 with 3.6.3 to 761,264.
+      # It comes before every MSYS2 program, so nothing has the library open, and it fails open: the
+      # image's own stays. Remove it once the image has a runtime with the fix.
+      - name: Put in the last MSYS2 runtime that does not lose shells (3.6.3)
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          $dll = 'C:\msys64\usr\bin\msys-2.0.dll'
+          $file = 'msys2-runtime-3.6.3-6-x86_64.pkg.tar.zst'
+          $sha = '175db3ccb64040363825a3e6c756095f9d279df70d88a190402640a25a29ed4c'
+          $tmp = 'C:\msys64\tmp\runtime' # on the drive of $dll: Replace renames
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          try {
+            $was = (Get-Item $dll).VersionInfo.ProductVersion
+            if ($was -notlike '3.6.*') { throw "the image has $was now, which this step does not know" }
+            New-Item -ItemType Directory -Force $tmp | Out-Null
+            $ok = $false
+            foreach ($server in 'repo.msys2.org', 'mirror.msys2.org') {
+              C:\Windows\System32\curl.exe -fsSL --connect-timeout 5 --max-time 10 -o "$tmp\$file" "https://$server/msys/x86_64/$file"
+              $ok = $LASTEXITCODE -eq 0 -and (Get-FileHash "$tmp\$file").Hash -eq $sha
+              if ($ok) { break }
+            }
+            if (-not $ok) { throw "no server gave $file with its SHA-256" }
+            C:\Windows\System32\tar.exe -xf "$tmp\$file" -C $tmp usr/bin/msys-2.0.dll
+            if ($LASTEXITCODE -ne 0) { throw "tar failed ($LASTEXITCODE)" }
+            [IO.File]::Replace("$tmp\usr\bin\msys-2.0.dll", $dll, "$dll.image")
+            "MSYS2 runtime: $((Get-Item $dll).VersionInfo.ProductVersion) in place of $was ($($sw.ElapsedMilliseconds) ms)"
+          } catch {
+            "::warning title=MSYS2 runtime::The image's own stays, whose shells may die with 0x80000004: $($_.Exception.Message)"
+          }
+          exit 0 # else the step ends with what curl or tar returned
+
+      - uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2
+        with:
+          msystem: CLANGARM64
+          release: false
+          update: false
+          cache: false # no package cache: see windows-x86_64-bootstrap
+
+      # Only the self-contained native tree C:\msys64\clangarm64 (see windows-x86_64-bootstrap);
+      # saved by this job on main only (pruned before test-windows.sh and save). restore-keys
+      # falls back to v1 during the v1 -> v2 rollout so PR/MQ runs prune v1 in place instead of
+      # paying a cold pacman install.
+      - name: Restore CLANGARM64 toolchain cache
+        id: msys2_clangarm64
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: C:\msys64\clangarm64
+          key: msys2-clangarm64-v2-clang
+          restore-keys: |
+            msys2-clangarm64-v1-clang
+
+      # In native PowerShell, not `msys2 {0}`: with the image's own runtime (see above) that shell can
+      # die when many children end on a busy machine. None runs here, except inside pacman when a
+      # package is missing.
+      - name: Ensure CLANGARM64 toolchain (clang, lld, llvm-tools, gzip, diffutils)
+        shell: pwsh
+        env:
+          CACHE_HIT: ${{ steps.msys2_clangarm64.outputs.cache-hit }}
+        run: |
+          $msys = 'C:\msys64'
+          $tc = "$msys\clangarm64"
+          $usrBin = "$msys\usr\bin"
+          function Fail($msg) { Write-Output "::error title=CLANGARM64 toolchain::$msg"; exit 1 }
+          # The cache holds only C:\msys64\clangarm64: the MSYS tools (/usr/bin) are checked one
+          # by one, so a missing diff or cmp does not reinstall the cached toolchain too.
+          $pkgs = @()
+          foreach ($f in 'clang', 'clang++', 'lld', 'ld.lld', 'llvm-ar', 'llvm-rc', 'llvm-readobj', 'llvm-objdump', 'llvm-size') {
+            if (-not (Test-Path "$tc\bin\$f.exe")) {
+              $pkgs = 'clang', 'lld', 'llvm-tools' | ForEach-Object { "mingw-w64-clang-aarch64-$_" }
+              break
+            }
+          }
+          if (-not (Test-Path "$usrBin\gzip.exe")) { $pkgs += 'gzip' }
+          # Git for Windows (preinstalled on every Windows runner) ships diff and cmp with its own
+          # msys-2.0.dll beside them: reuse them through /usr/bin shims instead of a pacman -Sy for
+          # diffutils on every run. Git's runtime has its own mount table, so the shim hands it
+          # absolute POSIX arguments as C:/... paths. Fall back to diffutils when they are absent.
+          $gitUsr = 'C:\Program Files\Git\usr\bin'
+          $diffDir = $usrBin
+          if (-not ((Test-Path "$usrBin\diff.exe") -and (Test-Path "$usrBin\cmp.exe"))) {
+            if ((Test-Path "$gitUsr\diff.exe") -and (Test-Path "$gitUsr\cmp.exe")) {
+              $diffDir = $gitUsr
+              foreach ($tool in 'diff', 'cmp') {
+                $shim = '#!/bin/sh', 'for a do', '  shift',
+                  '  case $a in /*) a="$(cygpath -m -- "$a")" ;; esac', '  set -- "$@" "$a"', 'done',
+                  "exec `"/c/Program Files/Git/usr/bin/$tool.exe`" `"`$@`"", ''
+                [IO.File]::WriteAllText("$usrBin\$tool", $shim -join "`n")
+              }
+            } else {
+              $pkgs += 'diffutils'
+            }
+          }
+          if ($pkgs) {
+            # -y: the image's sync databases are stale (404s on every mirror without it).
+            # One word for --overwrite: pacman expands a bare * from a native parent itself.
+            $env:PATH = "$usrBin;$env:PATH"
+            & "$usrBin\pacman.exe" --noconfirm -Sy --needed '--overwrite=*' @pkgs
+            if ($LASTEXITCODE -ne 0) { Fail "pacman failed ($LASTEXITCODE)" }
+          }
+          # Prune unused LLVM/Clang static libs, embedding headers, unreachable DLLs and tools
+          # before test-windows.sh and main-only cache/save (keeps lib/clang/*/include builtins,
+          # include/c++, libc++, libLLVM-23.dll, libclang-cpp.dll and all required CLI tools).
+          if ($env:CACHE_HIT -ne 'true') {
+            $drop = 'include\clang', 'include\clang-c', 'include\lld', 'include\*.idl',
+              'share\doc', 'share\man', 'share\info', 'share\licenses', 'share\libc++', 'share\clang', 'share\opt-viewer',
+              'lib\cmake', 'lib\pkgconfig', 'lib\python*', 'lib\libclang*.a', 'lib\libLLVM*.a', 'lib\liblld*.a',
+              'bin\libclang.dll', 'bin\libLTO.dll', 'bin\libRemarks.dll' | ForEach-Object { "$tc\$_" }
+            Get-Item -Path $drop -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force
+            $keep = @('clang', 'clang++', 'clang-cl', 'clang-cpp',
+              'aarch64-w64-mingw32-clang', 'aarch64-w64-mingw32-clang++', 'aarch64-w64-mingw32-cc', 'aarch64-w64-mingw32-c++',
+              'lld', 'ld.lld', 'lld-link', 'ld',
+              'llvm-ar', 'llvm-ranlib', 'llvm-strip', 'llvm-objcopy', 'llvm-objdump', 'llvm-readobj', 'llvm-readelf',
+              'llvm-rc', 'llvm-windres', 'llvm-nm', 'llvm-dlltool', 'llvm-lib', 'llvm-mt', 'llvm-size', 'size',
+              'llvm-strings', 'strings', 'objdump', 'readelf', 'strip', 'objcopy', 'ar', 'ranlib', 'nm', 'windres')
+            Get-ChildItem "$tc\bin\*.exe" | Where-Object { $_.BaseName -notin $keep } | Remove-Item -Force
+          }
+          if (-not (Test-Path "$tc\bin\llvm-rc.exe")) { Fail 'llvm-rc.exe missing' }
+          # Fail closed whether or not the cache hit.
+          $tools = @('clang', 'clang++', 'ld.lld', 'llvm-ar', 'llvm-readobj', 'llvm-objdump', 'llvm-size' | ForEach-Object { "$tc\bin\$_.exe" })
+          $tools += "$usrBin\gzip.exe"
+          if (-not (Test-Path "$diffDir\diff.exe")) { $diffDir = $usrBin }
+          $tools += "$diffDir\diff.exe", "$diffDir\cmp.exe"
+          $running = foreach ($exe in $tools) {
+            $info = [Diagnostics.ProcessStartInfo]::new($exe, '--version')
+            $info.UseShellExecute = $false
+            $info.RedirectStandardOutput = $info.RedirectStandardError = $true
+            try { $proc = [Diagnostics.Process]::Start($info) } catch { Fail "$exe does not start: $($_.Exception.Message)" }
+            @{ exe = $exe; proc = $proc; out = $proc.StandardOutput.ReadToEndAsync(); err = $proc.StandardError.ReadToEndAsync() }
+          }
+          $bad = @()
+          foreach ($r in $running) {
+            $name = [IO.Path]::GetFileNameWithoutExtension($r.exe)
+            if (-not $r.proc.WaitForExit(30000)) { $r.proc.Kill($true); $bad += "$name (no exit in 30 s)"; continue }
+            $lines = ($r.out.Result + $r.err.Result) -split "`r?`n"
+            if ($r.proc.ExitCode -ne 0) { $lines; $bad += "$name (exit $($r.proc.ExitCode))"; continue }
+            "${name}: $(@($lines -match 'version')[0] ?? $lines[0])"
+          }
+          if ($bad) { Fail "not runnable: $($bad -join ', ')" }
+
+      - name: Download the Zig-cross-compiled Windows executables
+        if: (needs.changes.outputs.reuse_run_id == '' || contains(format(',{0},', needs.changes.outputs.reuse_miss_caches), ',arm64-prep,')) && needs.linux-arm64-bootstrap.result == 'success'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: cross-win
+          path: out/cross-win
+
+      - name: Join background checkout
+        shell: pwsh
+        run: |
+          $t = $env:RUNNER_TEMP
+          $rcFile = Join-Path $t 'checkout.rc'
+          $rcTmp = Join-Path $t 'checkout.rc.tmp'
+          $pidFile = Join-Path $t 'checkout.pid'
+          $log = Join-Path $t 'checkout.log'
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          $procId = if (Test-Path $pidFile) { [int](Get-Content -Raw $pidFile).Trim() } else { 0 }
+          while (-not (Test-Path $rcFile)) {
+            if ($sw.Elapsed.TotalSeconds -ge 90) {
+              if ($procId -gt 0) { Stop-Process -Id $procId -Force -ErrorAction SilentlyContinue }
+              if (Test-Path $log) { Get-Content $log }
+              throw "background checkout timed out after 90s"
+            }
+            if ($procId -gt 0 -and -not (Get-Process -Id $procId -ErrorAction SilentlyContinue)) {
+              Start-Sleep -Milliseconds 100
+              if (-not (Test-Path $rcFile)) {
+                if (Test-Path $log) { Get-Content $log }
+                throw "background checkout process exited without writing checkout.rc (rc_tmp=$(Test-Path $rcTmp))"
+              }
+              break
+            }
+            Start-Sleep -Milliseconds 100
+          }
+          if (Test-Path $log) { Get-Content $log }
+          $rc = (Get-Content -Raw $rcFile).Trim()
+          if ($rc -ne '0') { throw "background checkout failed (rc=$rc)" }
+          $headFile = Join-Path $env:GITHUB_WORKSPACE '.git\HEAD'
+          $head = if (Test-Path $headFile) { (Get-Content -Raw $headFile).Trim().ToLowerInvariant() } else { '' }
+          $want = ($env:GITHUB_SHA).Trim().ToLowerInvariant()
+          if ($head -ne $want) { throw "checkout HEAD mismatch: got '$head', want '$want'" }
+          "Join checkout waited $($sw.ElapsedMilliseconds)ms (HEAD=$head)"
+
+      - name: test-windows (ARM64 --bootstrap-only, incl. p124 arm64_win)
+        env:
+          PION_EMBED_GIT_REV: ${{ (github.event_name == 'merge_group' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && '1' || '0' }}
+          PION_TOOLCHAIN_PUBLISH: ${{ vars.PION_TOOLCHAIN_PUBLISH }}
+          STAGE_TOOLCHAIN: >-
+            ${{ vars.PION_TOOLCHAIN_PUBLISH != 'off' &&
+                ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+                 (github.event_name == 'merge_group' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/'))) }}
+          RUN_CROSS: ${{ (needs.changes.outputs.reuse_run_id == '' || contains(format(',{0},', needs.changes.outputs.reuse_miss_caches), ',arm64-prep,')) && needs.linux-arm64-bootstrap.result == 'success' }}
+          PION_QBE_CHECK: "1"
+        run: |
+          PY_EXE="$(cygpath -u "$PION_WIN_PYTHON")"
+          export PATH="/c/Program Files/Git/cmd:$PATH:$(dirname "$PY_EXE")"
+          if ! command -v python3 >/dev/null 2>&1; then
+            PY_SHIM="$(mktemp -d)"
+            printf '#!/bin/sh\nexec "%s" "$@"\n' "$PY_EXE" > "$PY_SHIM/python3"
+            chmod +x "$PY_SHIM/python3"
+            export PATH="$PATH:$PY_SHIM"
+          fi
+          uname -a
+          # --bootstrap-only on ARM64 also runs p124 (overlapped with Stage 4)
+          if [ "$RUN_CROSS" = true ]; then
+            sh scripts/test-windows.sh --bootstrap-only -- sh tests/e2e/cross_toolchain/run_windows_artifacts.sh out/pionc_win.exe out/cross-win xapp-arm64_win.exe xapp-amd64_win.exe
+          else
+            sh scripts/test-windows.sh --bootstrap-only
+          fi
+
+      - name: Save CLANGARM64 toolchain cache (main only)
+        if: success() && github.ref == 'refs/heads/main' && steps.msys2_clangarm64.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: C:\msys64\clangarm64
+          key: msys2-clangarm64-v2-clang
+
+      # This commit's prebuilt toolchain for downstream CI (`setup-pion` `mode: fetch`), built from
+      # the compiler bootstrapped above, packaged, checked (it runs the compiler it just built) and
+      # handed to `toolchain-publish` as a one-day artifact (scripts/ci-toolchain.py stage; this
+      # job stays read-only and holds no token). The queue stages for reuse by the main push;
+      # the push stages only on a miss. Keep both within the job budget:
+      # continue-on-error, a per-platform start gate and watchdog, and a hand-off only when the
+      # upload and the rest of the job fit by measured bounds (see handoff_by in the script).
+      # Repository variable PION_TOOLCHAIN_PUBLISH=off turns it off.
+      - name: Recheck staged toolchain before upload (fail-open)
+        id: stage_toolchain
+        if: >-
+          vars.PION_TOOLCHAIN_PUBLISH != 'off' &&
+          ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+           (github.event_name == 'merge_group' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/')))
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          PION_TOOLCHAIN_PUBLISH: ${{ vars.PION_TOOLCHAIN_PUBLISH }}
+        run: '"$(cygpath -u "$PION_WIN_PYTHON")" scripts/ci-stage-result.py'
+
+      - name: Hand the staged toolchain to toolchain-publish
+        id: hand_toolchain
+        if: steps.stage_toolchain.outcome == 'success' && steps.stage_toolchain.outputs.handoff == 'true'
+        continue-on-error: true
+        timeout-minutes: 1 # a backstop only (whole minutes); `stage` hands off only when this upload fits by measured bounds
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: toolchain-windows-arm64
+          path: ${{ runner.temp }}/pion-ci-toolchain/
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true # a re-run of this job replaces its earlier attempt's package
+
+      - name: Check 60s duration target
+        if: always()
+        shell: pwsh
+        run: |
+          $elapsed = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - [int64]$env:JOB_START_EPOCH
+          Write-Host "Job windows-arm64 duration: ${elapsed}s"
+          if ($elapsed -gt 60) {
+            Write-Host "::warning title=CI duration > 60s::windows-arm64 took ${elapsed}s (target <= 60s, hard timeout 180s)"
+          }
+
+  # The workflow's only job with write access (scripts/check-ci-policy.sh [write-isolation] keeps
+  # it so): main pushes only, after the five bootstrap jobs whatever their outcome, it publishes
+  # the packages staged here or by the same commit's successful merge_group run. It runs nothing
+  # but a sparse actions/checkout of its own script and scripts/ci-toolchain.py publish, which takes
+  # each package by ID, independently checks the source run (workflow, event, commit,
+  # queue branch and success), checks the artifact (run, exact name, server's digest of the bytes
+  # downloaded), reads the two expected entries of the ZIP in memory (writing no path the archive
+  # names), checks the package statically (named and labelled for this commit, size and unpack
+  # limits) and executes nothing from it. Fail-open: a failed or partial publish leaves `main`
+  # green with a warning and a per-platform table in the job summary (`status` shows what is
+  # published). Re-running only this job takes the same artifact IDs again (same commit; first write wins).
+  toolchain-publish:
+    name: Publish this commit's prebuilt toolchains (main push only, fail-open)
+    needs: [changes, macos, linux-x86_64-bootstrap, linux-arm64-bootstrap, windows-x86_64-bootstrap, windows-arm64]
+    if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.PION_TOOLCHAIN_PUBLISH != 'off' && needs.changes.result == 'success' && needs.changes.outputs.code_changed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      contents: write # uploads release assets of the ci-toolchains-* prereleases
+      actions: read # verifies the source run and reads its artifacts
+    steps:
+      - name: Record job start
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            scripts/ci-toolchain.py
+            .github/actions/setup-pion
+          sparse-checkout-cone-mode: false
+
+      - name: Publish this commit's staged toolchains (fail-open)
+        continue-on-error: true
+        timeout-minutes: 2
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PION_TOOLCHAIN_PUBLISH: ${{ vars.PION_TOOLCHAIN_PUBLISH }}
+          PION_TOOLCHAIN_SOURCE_RUN_ID: ${{ needs.changes.outputs.reuse_run_id }}
+          PION_TOOLCHAIN_ARTIFACT_DARWIN_ARM64: ${{ needs.macos.outputs.toolchain-artifact-id || needs.changes.outputs.reuse_art_darwin_arm64 }}
+          PION_TOOLCHAIN_ARTIFACT_LINUX_X86_64: ${{ needs.linux-x86_64-bootstrap.outputs.toolchain-artifact-id || needs.changes.outputs.reuse_art_linux_x86_64 }}
+          PION_TOOLCHAIN_ARTIFACT_LINUX_ARM64: ${{ needs.linux-arm64-bootstrap.outputs.toolchain-artifact-id || needs.changes.outputs.reuse_art_linux_arm64 }}
+          PION_TOOLCHAIN_ARTIFACT_WINDOWS_X86_64: ${{ needs.windows-x86_64-bootstrap.outputs.toolchain-artifact-id || needs.changes.outputs.reuse_art_windows_x86_64 }}
+          PION_TOOLCHAIN_ARTIFACT_WINDOWS_ARM64: ${{ needs.windows-arm64.outputs.toolchain-artifact-id || needs.changes.outputs.reuse_art_windows_arm64 }}
+          PION_TOOLCHAIN_STAGE_DARWIN_ARM64: >-
+            ${{ needs.macos.outputs.toolchain-stage ||
+                (needs.changes.outputs.reuse_art_darwin_arm64 != '' && format('handed off: reused from merge_group run {0}', needs.changes.outputs.reuse_run_id) || '') }}
+          PION_TOOLCHAIN_STAGE_LINUX_X86_64: >-
+            ${{ needs.linux-x86_64-bootstrap.outputs.toolchain-stage ||
+                (needs.changes.outputs.reuse_art_linux_x86_64 != '' && format('handed off: reused from merge_group run {0}', needs.changes.outputs.reuse_run_id) || '') }}
+          PION_TOOLCHAIN_STAGE_LINUX_ARM64: >-
+            ${{ needs.linux-arm64-bootstrap.outputs.toolchain-stage ||
+                (needs.changes.outputs.reuse_art_linux_arm64 != '' && format('handed off: reused from merge_group run {0}', needs.changes.outputs.reuse_run_id) || '') }}
+          PION_TOOLCHAIN_STAGE_WINDOWS_X86_64: >-
+            ${{ needs.windows-x86_64-bootstrap.outputs.toolchain-stage ||
+                (needs.changes.outputs.reuse_art_windows_x86_64 != '' && format('handed off: reused from merge_group run {0}', needs.changes.outputs.reuse_run_id) || '') }}
+          PION_TOOLCHAIN_STAGE_WINDOWS_ARM64: >-
+            ${{ needs.windows-arm64.outputs.toolchain-stage ||
+                (needs.changes.outputs.reuse_art_windows_arm64 != '' && format('handed off: reused from merge_group run {0}', needs.changes.outputs.reuse_run_id) || '') }}
+        run: python3 scripts/ci-toolchain.py publish
+
+
+      - name: Check 60s duration target
+        if: always()
+        run: |
+          ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
+          echo "Job toolchain-publish duration: ${ELAPSED}s"
+          if [ "$ELAPSED" -gt 60 ]; then
+            echo "::warning title=CI duration > 60s::toolchain-publish took ${ELAPSED}s (target <= 60s, hard timeout 180s)"
+          fi
+
+  # The one check the branch ruleset requires (pull_request and merge_group):
+  # scripts/ci-required.py holds the rules (what may be skipped when, the
+  # `changes` guard, no re-run of a queue run). Never add a job without adding
+  # it here and to JOBS in that script (an unknown job is red).
+  ci-required:
+    name: CI required
+    runs-on: ubuntu-latest
+    needs: [changes, macos, stage-ssa-cross-host-parity, linux-x86_64-bootstrap, linux-x86_64-e2e, linux-arm64-bootstrap, linux-arm64-e2e, windows-x86_64-bootstrap, windows-x86_64-e2e, windows-arm64, toolchain-publish]
+    if: always()
+    timeout-minutes: 3
+    steps:
+      - name: Record job start
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          # cone mode: also the files directly under the repository root and benchmarks/
+          # Include workload directories referenced by scripts/bench-tables.py so
+          # check_freshness() and --self-test can hash real sources here.
+          sparse-checkout: |
+            scripts
+            benchmarks
+            examples/http_event_server
+            examples/relman-min
+
+      - name: Verdict (changes guard, allowed skips, no queue re-run)
+        timeout-minutes: 1
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+          EVENT: ${{ github.event_name }}
+          MERGE_QUEUE: ${{ vars.PION_MERGE_QUEUE }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          REF: ${{ github.ref }}
+          TOOLCHAIN_PUBLISH: ${{ vars.PION_TOOLCHAIN_PUBLISH }}
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          CODE_CHANGED: ${{ needs.changes.outputs.code_changed }}
+          REUSE_RUN_ID: ${{ needs.changes.outputs.reuse_run_id }}
+          REUSE_MISS_CACHES: ${{ needs.changes.outputs.reuse_miss_caches }}
+        run: python3 scripts/ci-required.py verdict
+
+      # The one check of README.md / benchmarks/README.md / benchmarks/results/**, which
+      # skip every heavy job (scripts/ci-ignored-paths.txt): their tables agree (0.03 s). It runs
+      # only after the verdict (default `if: success()`), so this candidate-tree script cannot
+      # touch the verdict's files first (scripts/ci-changes.py check-workflow keeps the order).
+      - name: Benchmark tables agree (scripts/bench-tables.py --check, when present)
+        timeout-minutes: 1
+        run: |
+          if [ -f scripts/bench-tables.py ]; then
+            python3 scripts/bench-tables.py --check
+          else
+            echo "scripts/bench-tables.py not in this tree: nothing to check"
+          fi
+
+      - name: Check 60s duration target
+        if: always()
+        run: |
+          ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
+          echo "Job ci-required duration: ${ELAPSED}s"
+          if [ "$ELAPSED" -gt 60 ]; then
+            echo "::warning title=CI duration > 60s::ci-required took ${ELAPSED}s (target <= 60s, hard timeout 180s)"
+          fi

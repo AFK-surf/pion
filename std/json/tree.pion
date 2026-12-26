@@ -1,0 +1,559 @@
+///| Structs read from a JSON tree that is already in memory: what the code of
+///| `#derive(FromTree)` calls (SPEC.md §3.2 "Derives", §7 std/json).
+
+/// One node of a JSON tree: the program's own tree type implements this, and
+/// `#derive(FromTree)` structs read from it.
+///
+/// Objects and arrays are read by place, `0 ..< places()`. An array has a node
+/// at every place, in order. An object has a key and a node at each place where
+/// `has_place` is true, the other places are gaps. A tree that can hold a key
+/// twice in one object answers `false` to `keys_unique`: the last one then
+/// counts. `keys_unique`, `has_place`, `key_at` and `child` are asked of objects
+/// alone.
+pub trait TreeNode {
+  fn is_object(self : Self) -> Bool
+  fn is_array(self : Self) -> Bool
+  /// How many places an object or array has, `0` for any other node.
+  fn places(self : Self) -> Int
+  /// Whether no key is in this object twice. `false` is always right, and makes
+  /// the reader look for repeated keys, in linear time.
+  fn keys_unique(self : Self) -> Bool
+  /// Whether place `i` of an object holds a key.
+  fn has_place(self : Self, i : Int) -> Bool
+  /// The key at a place of an object that holds one.
+  fn key_at(self : Self, i : Int) -> String
+  /// The node at a place of an array, or at one of an object that holds a key.
+  fn node_at(self : Self, i : Int) -> Self
+  /// The node an object holds under `key`, the last one of several.
+  fn child(self : Self, key : String) -> Option[Self]
+  fn as_string(self : Self) -> Option[String]
+  fn as_bool(self : Self) -> Option[Bool]
+  /// A number without its fraction, `None` outside the range of `Int64`.
+  fn as_int64(self : Self) -> Option[Int64]
+  /// A finite number.
+  fn as_double(self : Self) -> Option[Double]
+  /// Whether `self` is `other`, unchanged since it was read: what was read from
+  /// `other` is then used again without looking at `self`. A tree that can
+  /// change in place answers `false`, always.
+  fn is_same(self : Self, other : Self) -> Bool
+}
+
+/// `JsonValue` holds mutable arrays: the same value may have changed since it
+/// was read, so nothing is used again (`is_same` is always `false`).
+impl TreeNode for JsonValue {
+  fn is_object(self : JsonValue) -> Bool {
+    self is JObj(_)
+  }
+  fn is_array(self : JsonValue) -> Bool {
+    self is JArr(_)
+  }
+  fn places(self : JsonValue) -> Int {
+    match self {
+      JObj(fields) => fields.length()
+      JArr(items) => items.length()
+      _ => 0
+    }
+  }
+  /// A `JObj` keeps every key it was given.
+  fn keys_unique(self : JsonValue) -> Bool {
+    false
+  }
+  fn has_place(self : JsonValue, i : Int) -> Bool {
+    match self {
+      JObj(fields) => i >= 0 && i < fields.length()
+      _ => false
+    }
+  }
+  fn key_at(self : JsonValue, i : Int) -> String {
+    match self {
+      JObj(fields) => fields[i].key
+      _ => ""
+    }
+  }
+  fn node_at(self : JsonValue, i : Int) -> JsonValue {
+    match self {
+      JObj(fields) => fields[i].value
+      JArr(items) => items[i]
+      _ => JNull
+    }
+  }
+  fn child(self : JsonValue, key : String) -> Option[JsonValue] {
+    match self {
+      JObj(fields) => {
+        let mut i = fields.length()
+        while i > 0 {
+          i = i - 1
+          if fields[i].key == key {
+            return Some(fields[i].value)
+          }
+        }
+        None
+      }
+      _ => None
+    }
+  }
+  fn as_string(self : JsonValue) -> Option[String] {
+    as_str(self)
+  }
+  fn as_bool(self : JsonValue) -> Option[Bool] {
+    match self {
+      JBool(b) => Some(b)
+      _ => None
+    }
+  }
+  fn as_int64(self : JsonValue) -> Option[Int64] {
+    match self {
+      JInt(n) => Some(n)
+      JFloat(d) => tree_int64_of(d)
+      _ => None
+    }
+  }
+  fn as_double(self : JsonValue) -> Option[Double] {
+    match self {
+      JInt(n) => Some(n.to_double())
+      JFloat(d) => if d - d == 0.0 {
+        Some(d)
+      } else {
+        None
+      }
+      _ => None
+    }
+  }
+  fn is_same(self : JsonValue, other : JsonValue) -> Bool {
+    false
+  }
+}
+
+/// `d` without its fraction, `None` for a NaN and outside the range of `Int64`:
+/// `TreeNode::as_int64` of a tree that keeps its numbers as `Double`.
+pub fn tree_int64_of(d : Double) -> Option[Int64] {
+  if d >= -9223372036854775808.0 && d < 9223372036854775808.0 {
+    Some(d.to_int64())
+  } else {
+    None
+  }
+}
+
+// ---- one struct ----------------------------------------------------------------
+
+/// Where the object `v` holds each of `n` keys, `-1` for a key it does not hold
+/// and everywhere when `v` is no object. A key that is there twice counts where
+/// it is last. `keys` holds the keys one after another, each behind two bytes
+/// with its length (`/ 128`, `% 128`).
+///
+/// A key is looked for from the one after the key found before: an object
+/// written in the order of the struct's fields costs one comparison a key.
+pub fn tree_places[N : TreeNode](v : Option[N], keys : String, n : Int) -> FixedArray[Int] {
+  let at = FixedArray::make(n, -1)
+  let o = match v {
+    Some(o) => o
+    None => return at
+  }
+  if n == 0 || !o.is_object() {
+    return at
+  }
+  let places = o.places()
+  // The next key: its number, and where it stands in `keys`.
+  let mut j = 0
+  let mut pos = 0
+  let mut i = 0
+  while i < places {
+    if o.has_place(i) {
+      let k = o.key_at(i)
+      let mut left = n
+      while left > 0 {
+        let len = tree_key_length(keys, pos)
+        let found = len == k.length() && tree_key_is(keys, pos + 2, k)
+        if found {
+          at[j] = i
+          left = 0
+        }
+        left = left - 1
+        j = j + 1
+        pos = pos + 2 + len
+        if j == n {
+          j = 0
+          pos = 0
+        }
+      }
+    }
+    i = i + 1
+  }
+  at
+}
+
+fn tree_key_length(keys : String, pos : Int) -> Int {
+  keys.code_unit_at(pos).to_int() * 128 + keys.code_unit_at(pos + 1).to_int()
+}
+
+fn tree_key_is(keys : String, pos : Int, k : String) -> Bool {
+  let n = k.length()
+  let mut i = 0
+  while i < n {
+    if keys.code_unit_at(pos + i) != k.code_unit_at(i) {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+/// The node of key `j`.
+pub fn tree_at[N : TreeNode](v : Option[N], at : FixedArray[Int], j : Int) -> Option[N] {
+  match v {
+    Some(o) => {
+      let i = at[j]
+      if i >= 0 {
+        Some(o.node_at(i))
+      } else {
+        None
+      }
+    }
+    None => None
+  }
+}
+
+/// `tree_at`, when that is an object.
+pub fn tree_object_at[N : TreeNode](v : Option[N], at : FixedArray[Int], j : Int) -> Option[N] {
+  match tree_at(v, at, j) {
+    Some(x) => if x.is_object() {
+      Some(x)
+    } else {
+      None
+    }
+    None => None
+  }
+}
+
+pub fn tree_string_at[N : TreeNode](v : Option[N], at : FixedArray[Int], j : Int) -> Option[String] {
+  match tree_at(v, at, j) {
+    Some(x) => x.as_string()
+    None => None
+  }
+}
+
+pub fn tree_bool_at[N : TreeNode](v : Option[N], at : FixedArray[Int], j : Int) -> Option[Bool] {
+  match tree_at(v, at, j) {
+    Some(x) => x.as_bool()
+    None => None
+  }
+}
+
+pub fn tree_int_at[N : TreeNode](v : Option[N], at : FixedArray[Int], j : Int) -> Option[Int] {
+  match tree_at(v, at, j) {
+    Some(x) => tree_int(x)
+    None => None
+  }
+}
+
+pub fn tree_int64_at[N : TreeNode](v : Option[N], at : FixedArray[Int], j : Int) -> Option[Int64] {
+  match tree_at(v, at, j) {
+    Some(x) => x.as_int64()
+    None => None
+  }
+}
+
+pub fn tree_double_at[N : TreeNode](v : Option[N], at : FixedArray[Int], j : Int) -> Option[Double] {
+  match tree_at(v, at, j) {
+    Some(x) => x.as_double()
+    None => None
+  }
+}
+
+/// An `Int`: `as_int64`, `None` outside the range of `Int`.
+pub fn tree_int[N : TreeNode](x : N) -> Option[Int] {
+  match x.as_int64() {
+    Some(n) => if n >= -2147483648L && n <= 2147483647L {
+      Some(n.to_int())
+    } else {
+      None
+    }
+    None => None
+  }
+}
+
+/// The node the last node `was` held under the key that `v` has at place `i`,
+/// looked for first at the same place, where a key counts if no other is like
+/// it; none when `was` is no object.
+fn tree_was_at[N : TreeNode](v : N, i : Int, was : N) -> Option[N] {
+  if !was.is_object() {
+    return None
+  }
+  let key = v.key_at(i)
+  if was.keys_unique() && i < was.places() && was.has_place(i) && was.key_at(i) == key {
+    Some(was.node_at(i))
+  } else {
+    was.child(key)
+  }
+}
+
+/// What the last object `was` held under key `j`, with what was read from it.
+pub fn tree_was[N : TreeNode, F](
+  v : Option[N],
+  at : FixedArray[Int],
+  j : Int,
+  was : Option[N],
+  old : Option[F],
+) -> Option[(N, F)] {
+  let f = match old {
+    Some(f) => f
+    None => return None
+  }
+  let w = match was {
+    Some(w) => w
+    None => return None
+  }
+  let i = at[j]
+  match v {
+    Some(o) => if i >= 0 {
+      match tree_was_at(o, i, w) {
+        Some(x) => Some((x, f))
+        None => None
+      }
+    } else {
+      None
+    }
+    None => None
+  }
+}
+
+/// Whether key `j` is not there and was not in the last object either: a field
+/// whose default was made for that one keeps it.
+pub fn tree_still_lacks[N : TreeNode](at : FixedArray[Int], j : Int, was : Option[N], key : String) -> Bool {
+  at[j] < 0 && (match was {
+    Some(w) => !w.is_object() || w.child(key) is None
+    None => false
+  })
+}
+
+/// A list that was read, else an empty one (the last one, when that is empty).
+pub fn tree_list[T](got : Option[ImmArray[T]], old : Option[ImmArray[T]]) -> ImmArray[T] {
+  match got {
+    Some(xs) => xs
+    None =>
+    match old {
+      Some(xs) if xs.length() == 0 => xs
+      _ => ImmArray::new()
+    }
+  }
+}
+
+// ---- lists -----------------------------------------------------------------------
+
+/// An array of scalars: `one` reads an element, those it cannot read are left
+/// out. `None` when `v` is no array.
+pub fn tree_items[N : TreeNode, T](
+  v : Option[N],
+  prev : Option[(N, ImmArray[T])],
+  one : (N) -> Option[T],
+) -> Option[ImmArray[T]] {
+  let x = match v {
+    Some(x) if x.is_array() => x
+    _ => return None
+  }
+  match prev {
+    Some(p) => if x.is_same(p.0) {
+      return Some(p.1)
+    }
+    None => ()
+  }
+  let n = x.places()
+  let out : Array[T] = Array::with_capacity(n)
+  let mut i = 0
+  while i < n {
+    match one(x.node_at(i)) {
+      Some(t) => out.push(t)
+      None => ()
+    }
+    i = i + 1
+  }
+  Some(out.take_imm())
+}
+
+/// Where a row of the new list was in the last one. `next` follows the row found
+/// before; a row that is at neither `next` nor `i` is looked for from the start,
+/// with at most `left` comparisons for the whole list, so a list with no old row
+/// in it costs time in proportion to its length.
+struct TreeFind {
+  mut next : Int
+  mut left : Int
+}
+
+fn tree_find(s : TreeFind, i : Int, n : Int, same : (Int) -> Bool) -> Int {
+  let mut at = -1
+  if s.next < n && same(s.next) {
+    at = s.next
+  } else if i != s.next && i < n && same(i) {
+    at = i
+  } else {
+    let mut k = 0
+    while at < 0 && k < n && s.left > 0 {
+      s.left = s.left - 1
+      if same(k) {
+        at = k
+      }
+      k = k + 1
+    }
+  }
+  at
+}
+
+/// An array of structs, a row for each element (`one` gives a row for any node).
+/// A row whose node is one of the last list's is that list's row, wherever it
+/// stood; another is read beside the last row where it is expected.
+pub fn tree_rows[N : TreeNode, T](
+  v : Option[N],
+  prev : Option[(N, ImmArray[T])],
+  one : (N, Option[(N, T)]) -> T,
+) -> Option[ImmArray[T]] {
+  let x = match v {
+    Some(x) if x.is_array() => x
+    _ => return None
+  }
+  let n = x.places()
+  let out : Array[T] = Array::with_capacity(n)
+  let mut i = 0
+  match prev {
+    Some(p) if p.0.is_array() && p.0.places() == p.1.length() => {
+      let (w, olds) = p
+      if x.is_same(w) {
+        return Some(olds)
+      }
+      let m = olds.length()
+      let s = TreeFind::{ next: 0, left: 8 * (n + m) }
+      while i < n {
+        let y = x.node_at(i)
+        let at = tree_find(s, i, m, fn(k) { y.is_same(w.node_at(k)) })
+        if at >= 0 {
+          out.push(olds[at])
+          s.next = at + 1
+        } else if s.next < m {
+          out.push(one(y, Some((w.node_at(s.next), olds[s.next]))))
+          s.next = s.next + 1
+        } else {
+          out.push(one(y, None))
+        }
+        i = i + 1
+      }
+    }
+    _ => {
+      while i < n {
+        out.push(one(x.node_at(i), None))
+        i = i + 1
+      }
+    }
+  }
+  Some(out.take_imm())
+}
+
+/// Up to this many places the later keys of an object are looked through for one
+/// that is there again, above it a map of them is made.
+let TREE_FEW_PLACES : Int = 16
+
+/// Where the object `x` holds each key last, when it can hold one twice and is
+/// not small.
+fn tree_lasts[N : TreeNode](x : N) -> Option[Map[String, Int]] {
+  let n = x.places()
+  if n <= TREE_FEW_PLACES || x.keys_unique() {
+    return None
+  }
+  let lasts : Map[String, Int] = Map()
+  let mut i = 0
+  while i < n {
+    if x.has_place(i) {
+      lasts[x.key_at(i)] = i
+    }
+    i = i + 1
+  }
+  Some(lasts)
+}
+
+/// Whether the object `x` holds `key`, which is at place `i`, further on too.
+fn tree_again[N : TreeNode](x : N, i : Int, key : String) -> Bool {
+  let n = x.places()
+  let mut j = i + 1
+  while j < n {
+    if x.has_place(j) && x.key_at(j) == key {
+      return true
+    }
+    j = j + 1
+  }
+  false
+}
+
+/// The rows of an object, one for each key (`#json(entry)`): `key` is a row's
+/// key, `one` reads a row and gives `None` for a value it cannot read, whose key
+/// is then left out.
+pub fn tree_entries[N : TreeNode, T](
+  v : Option[N],
+  prev : Option[(N, ImmArray[T])],
+  key : (T) -> String,
+  one : (String, N, Option[(N, T)]) -> Option[T],
+) -> Option[ImmArray[T]] {
+  let x = match v {
+    Some(x) if x.is_object() => x
+    _ => return None
+  }
+  let (was, olds) = match prev {
+    Some(p) => {
+      if x.is_same(p.0) {
+        return Some(p.1)
+      }
+      (Some(p.0), p.1)
+    }
+    None => (None, ImmArray::new())
+  }
+  let n = x.places()
+  let m = olds.length()
+  let out : Array[T] = Array::with_capacity(n)
+  let s = TreeFind::{ next: 0, left: 8 * (n + m) }
+  let unique = x.keys_unique()
+  let lasts = tree_lasts(x)
+  let was_lasts = match was {
+    Some(w) if m > 0 && w.is_object() => tree_lasts(w)
+    _ => None
+  }
+  let mut i = 0
+  while i < n {
+    let counts = x.has_place(i) && (unique || (match lasts {
+      Some(at) => at.get(x.key_at(i)) == Some(i)
+      None => !tree_again(x, i, x.key_at(i))
+    }))
+    if counts {
+      let k = x.key_at(i)
+      let y = x.node_at(i)
+      let at = if m == 0 { -1 } else { tree_find(s, i, m, fn(j) { key(olds[j]) == k }) }
+      let mut old : Option[(N, T)] = None
+      if at >= 0 {
+        s.next = at + 1
+        old = match was {
+          Some(w) => {
+            let node = match was_lasts {
+              Some(places) =>
+              match places.get(k) {
+                Some(p) => Some(w.node_at(p))
+                None => None
+              }
+              None => tree_was_at(x, i, w)
+            }
+            match node {
+              Some(o) => Some((o, olds[at]))
+              None => None
+            }
+          }
+          None => None
+        }
+      }
+      let row = match old {
+        Some(o) if y.is_same(o.0) => Some(o.1)
+        _ => one(k, y, old)
+      }
+      match row {
+        Some(t) => out.push(t)
+        None => ()
+      }
+    }
+    i = i + 1
+  }
+  Some(out.take_imm())
+}

@@ -1,0 +1,877 @@
+///| P5-3B PIR top-level declaration emitters (`DFn`, `DImpl`, `QbeMonoReq`,
+///| `DExternFn`, `DConst`, `DTest`, `DBench`), sharing a single buffer-emission
+///| core and `PirEmit` constructor so all six function-shaped emitters reuse one
+///| authoritative PIR pipeline while keeping `pir_qbe.pion` well below 10,000 LOC.
+
+///|
+/// Builds a lightweight per-package lowering context for PIR codegen (reusing
+/// `llbc.pion` as the single source of truth shared with Lean 4 extraction).
+fn pir_lg_new(tc : TypeChecker, pir_release : Bool) -> LG {
+  let empty_pkg = Package::{ name: tc.pkg_name, files: [] }
+  let inputs : Array[LlbcInput] = [
+    LlbcInput::{ name: tc.pkg_name, pkg: empty_pkg, tc: tc, seed: false },
+  ]
+  let pkg_idx : Map[String, Int] = Map([])
+  pkg_idx.set(tc.pkg_name, 0)
+  let mut i = 0
+  while i < tc.all_imported_pkg_names.length() {
+    let pname = tc.all_imported_pkg_names[i]
+    if !pkg_idx.contains(pname) {
+      match tc.all_imported_pkgs.get(pname) {
+        Some(ipkg) => {
+          pkg_idx.set(pname, inputs.length())
+          inputs.push(
+            LlbcInput::{
+              name: pname,
+              pkg: Package::{ name: pname, files: [] },
+              tc: ipkg.tc,
+              seed: false,
+            },
+          )
+        }
+        None => ()
+      }
+    }
+    i = i + 1
+  }
+  // Default closure identity depends on the original Span objects. Only
+  // copy the mutable containers: lowering can append sites in each LG.
+  let sites : Map[String, Array[(Span, String)]] = Map([])
+  if tc.stub_def_clo_sites.length() > 0 {
+    for k in tc.stub_def_clo_sites.keys() {
+      if tc.stub_def_clo_sites.get(k) is Some(xs) { sites.set(k, xs.copy()) }
+    }
+  }
+  LG::{
+    inputs: inputs,
+    pkg_idx: pkg_idx,
+    queued: Map([]),
+    work: [],
+    pkgs: [],
+    diags: [],
+    pir_mode: true,
+    pir_release: pir_release,
+    enum_by_global_name: if tc.stub_enum_by_global.length() > 0 { tc.stub_enum_by_global.copy() } else { Map([]) },
+    empty_mentions: [],
+    empty_targs: [],
+    empty_subst: Map([]),
+    pir_fn_cache: Map([]),
+    pir_fn_long: [],
+    pir_fn_gone: Map([]),
+    pir_inline_cand_cache: Map([]),
+    pir_noescape_cache: Map([]),
+    pir_agg_noescape_cache: Map([]),
+    agg_trace: None,
+    agg_long: Map([]),
+    citem_fns: Map([]),
+    def_clo_sites: sites,
+    asks: None,
+  }
+}
+
+///|
+/// Lowers a single non-generic function into PIR (`LFnDef`), returning `None`
+/// immediately on any construct outside the PIR lowering subset.
+fn pir_lower_fn(
+  g : LG,
+  tc : TypeChecker,
+  fd : FnDecl,
+  fi : FnInfo,
+) -> Option[LFnDef] {
+  pir_lower_fn_subst(g, tc, fd, fi, Map([]), "")
+}
+
+///|
+fn pir_get_lg(g : QbeGen) -> LG {
+  match g.pir_lg {
+    Some(existing) => existing
+    None => {
+      let created = pir_lg_new(g.tc, g.release)
+      g.pir_lg = Some(created)
+      created
+    }
+  }
+}
+
+///|
+fn pir_recycle_emit(g : QbeGen, pe : PirEmit) -> Unit {
+  if g.pe_pool.length() >= 4 || pe.pin_mut_fields {
+    return
+  }
+  if pe.ssa_vals.length() > 0 { pe.ssa_vals.clear() }
+  if pe.slots.length() > 0 { pe.slots.clear() }
+  if pe.slot_tys.length() > 0 { pe.slot_tys.clear() }
+  pe.rc_slot_zeros.reset()
+  if pe.rc_scopes.length() > 0 { pe.rc_scopes.clear() }
+  if pe.loops.length() > 0 { pe.loops.clear() }
+  if pe.rc_slot_registered.length() > 0 { pe.rc_slot_registered.clear() }
+  if pe.flat_elem_ptrs.length() > 0 { pe.flat_elem_ptrs.clear() }
+  if pe.flat_field_vals.length() > 0 { pe.flat_field_vals.clear() }
+  if pe.hoisted_arr_hdrs.length() > 0 { pe.hoisted_arr_hdrs.clear() }
+  if pe.checked_arr_oob.length() > 0 { pe.checked_arr_oob.clear() }
+  if pe.oob_lin_vars.length() > 0 { pe.oob_lin_vars.clear() }
+  if pe.borrow_anchors.length() > 0 { pe.borrow_anchors.clear() }
+  if pe.pinned_borrow_anchors.length() > 0 { pe.pinned_borrow_anchors.clear() }
+  if pe.data_ptr_pins.length() > 0 { pe.data_ptr_pins.clear() }
+  if pe.ephemeral_borrows.length() > 0 { pe.ephemeral_borrows.clear() }
+  if pe.bce_proven.length() > 0 { pe.bce_proven.clear() }
+  if pe.bce_lin_env.length() > 0 { pe.bce_lin_env.clear() }
+  pe.bce_iv = ""
+  pe.bce_fn_cost = 0
+  if pe.str_spans.length() > 0 { pe.str_spans.clear() }
+  pe.hot_loop_depth = 0
+  pe.ret_slot = ""
+  if pe.ret_epis.length() > 0 { pe.ret_epis.clear() }
+  if pe.var_aliases.length() > 0 { pe.var_aliases.clear() }
+  pe.local_clos = g.empty_str_clo
+  pe.noescape_local_aggs = g.empty_str_bool
+  pe.mut_vars = g.empty_str_bool
+  pe.borrowed_mut_vars = g.empty_str_bool
+  pe.mut_param_set = g.empty_str_bool
+  pe.mut_params = []
+  g.pe_pool.push(pe)
+}
+
+fn pir_new_emit(
+  g : QbeGen,
+  lg : LG,
+  lfn : LFnDef,
+  is_sret : Bool,
+  is_clo_ret : Bool,
+  local_clos : Map[String, (Int64, String)],
+  noesc_aggs : Map[String, Bool],
+  mut_vars : Map[String, Bool],
+  borrowed_mut_vars : Map[String, Bool],
+  mut_param_set : Map[String, Bool],
+  fn_span : Span,
+  mut_params : Array[PirMutParam],
+) -> PirEmit {
+  g.sret_res_pool = []
+  let pe = match g.pe_pool.pop() {
+    Some(p) => {
+      p.lg = lg
+      p.lfn = lfn
+      p.is_sret = is_sret
+      p.is_clo_ret = is_clo_ret
+      p.local_clos = local_clos
+      p.noescape_local_aggs = noesc_aggs
+      p.mut_vars = mut_vars
+      p.borrowed_mut_vars = borrowed_mut_vars
+      p.mut_param_set = mut_param_set
+      p.fn_span = fn_span
+      p.mut_params = mut_params
+      p
+    }
+    None =>
+      PirEmit::{
+        g: g, lg: lg, lfn: lfn, is_sret: is_sret, is_clo_ret: is_clo_ret,
+        local_clos: local_clos, noescape_local_aggs: noesc_aggs,
+        mut_vars: mut_vars, borrowed_mut_vars: borrowed_mut_vars,
+        ssa_vals: Map([]), slots: Map([]), slot_tys: Map([]),
+        rc_slot_zeros: StringBuilder(), rc_scopes: [], loops: [],
+        rc_slot_registered: Map([]), mut_param_set: mut_param_set,
+        flat_elem_ptrs: Map([]), flat_field_vals: Map([]), pin_mut_fields: false,
+        hoisted_arr_hdrs: Map([]), checked_arr_oob: Map([]), oob_lin_vars: Map([]),
+        borrow_anchors: Map([]), pinned_borrow_anchors: Map([]), data_ptr_pins: Map([]), ephemeral_borrows: Map([]),
+        bce_proven: Map([]), bce_lin_env: Map([]), bce_iv: "", bce_fn_cost: 0,
+        str_spans: Map([]),
+        hot_loop_depth: 0,
+        ret_slot: "", ret_epis: [], fn_span: fn_span, var_aliases: Map([]),
+        mut_params: mut_params,
+      }
+  }
+  g.cur_pe = Some(pe)
+  pe
+}
+
+///|
+fn pir_mk_lfn(
+  key : String,
+  pkg : String,
+  name : String,
+  params : Array[LParam],
+  ret : Ty,
+  b : LB,
+  tail : Option[LExpr],
+) -> Option[LFnDef] {
+  if b.aborted {
+    return None
+  }
+  let body = lb_close(b, tail)
+  Some(LFnDef::{
+    key: key, pkg: pkg, lean_name: name, type_params: [], bounds: [], eq_tparams: [],
+    params: params, ret_ty: ret, body: body,
+    var_tys: b.var_tys, var_spans: b.var_spans, callees: b.callees,
+    has_debug_assert: b.has_debug_assert,
+  })
+}
+
+///|
+fn pir_lower_fn_subst(
+  g : LG,
+  tc : TypeChecker,
+  fd : FnDecl,
+  fi : FnInfo,
+  type_subst : Map[String, Ty],
+  key_override : String,
+  eq_slots~ : Array[String] = [],
+) -> Option[LFnDef] {
+  if !pkg_body_read(g, tc, fd) { return None }
+  let b = lb_new(g, tc, fd.name, if type_subst.length() > 0 { [] } else { fd.type_params })
+  b.type_subst = type_subst
+  b.eq_slots = eq_slots
+  if fd.type_bounds.length() > 0 {
+    let _ = lg_bounds(g, tc, fd, b.bounds)
+  }
+  let params : Array[LParam] = []
+  let mut i = 0
+  while i < fd.params.length() {
+    let t = if i < fi.param_tys.length() { lb_ty_of(b, fi.param_tys[i]) } else { TError }
+    let n = lb_declare(b, fd.params[i].name, t)
+    if fd.params[i].is_mut { b.mut_locals.set(n, true) }
+    params.push(LParam::{ name: n, ty: t, is_mut: fd.params[i].is_mut })
+    i = i + 1
+  }
+  let ret = lb_ty_of(b, fi.ret_ty)
+  b.ret_ty = ret
+  let tail = match lb_stmts(b, body_at(fd), 0, l_wants_value(ret)) {
+    Some(v) => Some(lb_refine_empty_init(v, ret))
+    None => None
+  }
+  let key = if key_override.length() > 0 {
+    key_override
+  } else if fd.receiver_type.length() > 0 {
+    "fn:" + l_gq(tc.pkg_name, fd.receiver_type + "::" + fd.name)
+  } else {
+    "fn:" + l_gq(tc.pkg_name, fd.name)
+  }
+  pir_mk_lfn(key, tc.pkg_name, fd.name, params, ret, b, tail)
+}
+
+///|
+fn pir_lower_expr_fn(g : LG, tc : TypeChecker, name : String, expr : Expr, ret_ty : Ty) -> Option[LFnDef] {
+  let b = lb_new(g, tc, name, [])
+  let ret = lb_ty_of(b, ret_ty)
+  b.ret_ty = ret
+  let v = lb_refine_empty_init(lb_expr(b, expr), ret)
+  pir_mk_lfn("const:" + l_gq(tc.pkg_name, name), tc.pkg_name, name, [], ret, b, Some(v))
+}
+
+///|
+fn pir_lower_stmts_fn(
+  g : LG,
+  tc : TypeChecker,
+  name : String,
+  stmts : Array[Stmt],
+  param_names : Array[String],
+  param_tys : Array[Ty],
+  ret_ty : Ty,
+) -> Option[LFnDef] {
+  let b = lb_new(g, tc, name, [])
+  let params : Array[LParam] = []
+  let mut i = 0
+  while i < param_names.length() {
+    let t = lb_ty_of(b, param_tys[i])
+    let n = lb_declare(b, param_names[i], t)
+    params.push(LParam::{ name: n, ty: t, is_mut: false })
+    i = i + 1
+  }
+  let ret = lb_ty_of(b, ret_ty)
+  b.ret_ty = ret
+  lb_push_scope(b)
+  let tail = match lb_stmts(b, stmts, 0, l_wants_value(ret)) {
+    Some(v) => Some(lb_refine_empty_init(v, ret))
+    None => None
+  }
+  lb_pop_scope(b)
+  pir_mk_lfn("body:" + l_gq(tc.pkg_name, name), tc.pkg_name, name, params, ret, b, tail)
+}
+
+///|
+fn pir_emit_extern_init_prologue(
+  g : QbeGen,
+  ext_init_sym : String,
+  ext_init_guard : String,
+  ext_init_units : Array[String],
+  ext_init_unit_guard : String,
+) -> Unit {
+  if ext_init_sym != "" && ext_init_guard != "" {
+    if !g.target_wasm {
+      qbe_emit(g, "call " + ext_init_sym + "()")
+    } else {
+      let t_done = qbe_tmp(g)
+      let l_do = qbe_lbl(g, "ex_init")
+      let l_ok = qbe_lbl(g, "ex_ready")
+      qbe_emit(g, t_done + " =w loaduw " + ext_init_guard)
+      qbe_emit_term(g, "jnz " + t_done + ", " + l_ok + ", " + l_do)
+      qbe_emit_lbl(g, l_do)
+      qbe_emit(g, "call " + ext_init_sym + "()")
+      qbe_emit_term(g, "jmp " + l_ok)
+      qbe_emit_lbl(g, l_ok)
+    }
+  } else if ext_init_units.length() > 0 && (!g.target_wasm || ext_init_unit_guard != "") {
+    let mut l_ok = ""
+    if g.target_wasm {
+      let t_done = qbe_tmp(g)
+      let l_do = qbe_lbl(g, "ex_uinit")
+      l_ok = qbe_lbl(g, "ex_uready")
+      qbe_emit(g, t_done + " =w loaduw " + ext_init_unit_guard)
+      qbe_emit_term(g, "jnz " + t_done + ", " + l_ok + ", " + l_do)
+      qbe_emit_lbl(g, l_do)
+      qbe_emit(g, "storew 1, " + ext_init_unit_guard)
+    }
+    for u in ext_init_units { qbe_emit(g, "call " + u + "()") }
+    if g.target_wasm {
+      qbe_emit_term(g, "jmp " + l_ok)
+      qbe_emit_lbl(g, l_ok)
+    }
+  }
+}
+
+///|
+/// Shared PIR optimization & QBE emission core for all function-shaped
+/// declarations (`DFn`, `DImpl`, `QbeMonoReq`, `DExternFn`, `DTest`, `DBench`).
+fn pir_emit_lfn_into_buffers(
+  g : QbeGen,
+  lg : LG,
+  lfn : LFnDef,
+  self_key : String,
+  sym : String,
+  fn_span : Span,
+  is_verify : Bool,
+  is_sret : Bool,
+  is_void_ret : Bool,
+  ret_ty : Ty,
+  ret_abi_ty : Ty,
+  preserve_mono : Bool,
+  c_abi_ext : Bool,
+  ext_init_sym : String,
+  ext_init_guard : String,
+  ext_init_units : Array[String],
+  ext_init_unit_guard : String,
+  bench_mode : Int,
+  enter_mt~ : Bool = false,
+  sret_nullable~ : Bool = true,
+) -> StringBuilder {
+  g.sret_nullable = sret_nullable
+  g.fn_allocs.reset()
+  g.fn_body.reset()
+  qbe_begin_fn_counters(g, sym)
+  qbe_reset_fn_state_maps(g)
+  if !preserve_mono {
+    g.cur_tparams = []
+    g.live_tparams = []
+    if g.cur_type_subst.length() > 0 { g.cur_type_subst = Map([]) }
+    if g.lexical_type_subst.length() > 0 { g.lexical_type_subst = Map([]) }
+  }
+  let is_sret_val = is_sret && qbe_ty_is_sret_val_struct(g, ret_ty)
+  g.cur_ret_ty = ret_ty
+  g.cur_ret_abi_ty = ret_abi_ty
+  g.cur_fn_void = (is_sret && !is_sret_val) || is_void_ret
+  g.in_verify = is_verify
+  g.block_term = false
+  g.cur_lbl = "@start"
+
+  let pre_mut_vars : Map[String, Bool] = Map([])
+  let pre_if_writes = g.pir_pre_if_writes
+  if pre_if_writes.length() > 0 { pre_if_writes.clear() }
+  let pre_clo_caps = g.pir_pre_clo_caps
+  if pre_clo_caps.length() > 0 { pre_clo_caps.clear() }
+  let body_flags = g.pir_body_flags
+  body_flags[0] = false
+  body_flags[1] = false
+  body_flags[2] = false
+  pir_collect_mut_vars_block(lfn.body, pre_mut_vars, pre_if_writes, pre_clo_caps, body_flags=body_flags)
+  let mut_params : Array[PirMutParam] = []
+  let mut mut_param_set = g.empty_str_bool
+  let mut pi = 0
+  while pi < lfn.params.length() {
+    if lfn.params[pi].is_mut {
+      pre_mut_vars.set(lfn.params[pi].name, true)
+      if mut_params.length() == 0 {
+        mut_param_set = Map([])
+      }
+      mut_param_set.set(lfn.params[pi].name, true)
+      mut_params.push(PirMutParam::{ name: lfn.params[pi].name, preg: "%p" + pi.to_string(), ty: lfn.params[pi].ty })
+    }
+    pi = pi + 1
+  }
+  let mut did_inline_any = false
+  let inlined_body = if body_flags[0] && self_key.length() > 0 {
+    let inl_ctx = pir_new_inline_ctx_for_fn(g, lg, lfn, self_key)
+    let res = pir_opt_inline_block_in(inl_ctx, lfn.body, pre_mut_vars, 0, Map([]))
+    did_inline_any = inl_ctx.next_id > 0
+    res
+  } else {
+    lfn.body
+  }
+  let inlined_body = if pir_block_any_stmt(inlined_body, PIR_BLK_HAS_DISPATCH, "") { pir_early_returns(inlined_body, true) } else { inlined_body }
+  let clo_caps = pre_clo_caps
+  let mut_vars = if did_inline_any {
+    let mv : Map[String, Bool] = Map([])
+    if pre_if_writes.length() > 0 { pre_if_writes.clear() }
+    if pre_clo_caps.length() > 0 { pre_clo_caps.clear() }
+    pir_collect_mut_vars_block(inlined_body, mv, pre_if_writes, pre_clo_caps)
+    let mut k = 0
+    while k < mut_params.length() {
+      mv.set(mut_params[k].name, true)
+      k = k + 1
+    }
+    mv
+  } else {
+    pre_mut_vars
+  }
+  let rot_body = if !is_verify && (body_flags[1] || did_inline_any) {
+    pir_opt_rotate_block(inlined_body, mut_vars)
+  } else {
+    inlined_body
+  }
+  let tup_body = if !is_verify && (did_inline_any || body_flags[2]) {
+    let def_counts : Map[String, Int] = Map([])
+    for p in lfn.params { pir_bump_def_count(def_counts, g.empty_str_bool, p.name) }
+    pir_count_defs_block(rot_body, def_counts, g.empty_str_bool, false)
+    pir_fold_tuple_block(g, rot_body, mut_vars, def_counts, Map([]), Map([]))
+  } else {
+    rot_body
+  }
+  g.boxed_mut_vars = ca_build_boxed_mut_vars(g, lg, tup_body, g.empty_str_bool, mut_vars, clo_caps)
+  let mut borrowed_mut_vars = g.empty_str_bool
+  let opt_body = if !is_verify && g.live_tparams.length() == 0 && self_key.length() > 0 && mut_params.length() == 0 && g.boxed_mut_vars.length() == 0 && pir_block_any_stmt(tup_body, PIR_BLK_CALLS_KEY, self_key) && !(lg_uses_handles(lg) && lg_block_binds_strong(lg, lfn.body)) {
+    let bmv : Map[String, Bool] = Map([])
+    let tb = pir_opt_tco_block(g, lfn, self_key, tup_body, mut_vars, bmv).unwrap_or(tup_body)
+    if bmv.length() > 0 { borrowed_mut_vars = bmv }
+    tb
+  } else { tup_body }
+  let opt_body = if is_sret { qbe_sret_wide_mut_sroa(g, lfn, opt_body, mut_vars) } else { opt_body }
+  let outer_param_names : Array[String] = []
+  for p in lfn.params { outer_param_names.push(p.name) }
+  let local_clos = pir_collect_local_clos(g, lg, opt_body, mut_vars, outer_param_names)
+  let noesc_aggs = if g.live_tparams.length() == 0 {
+    pir_collect_noescape_local_aggs(g, lg, opt_body, mut_vars, is_sret && (qbe_sret_result_tys(g, lfn.ret_ty) is Some(_) || is_sret_val || qbe_sret_wide_payload_words(g, lfn.ret_ty) > 0 || (match subst_ty(lfn.ret_ty, g.cur_type_subst) { TStrView | TBytesView | TImmBytesView => true; _ => false })), ret_ty=lfn.ret_ty, excl_mut_pod=qbe_build_mut_pod_excl(mut_vars, outer_param_names, mut_param_set, borrowed_mut_vars), mut_var_tys=lfn.var_tys)
+  } else {
+    g.empty_str_bool
+  }
+  let pe = pir_new_emit(g, lg, lfn, is_sret, false, local_clos, noesc_aggs, mut_vars, borrowed_mut_vars, mut_param_set, fn_span, mut_params)
+
+  if enter_mt {
+    // Wait for the complete transition before checking borrowed handles,
+    // initializing package constants or executing any user code.
+    qbe_emit(g, "call $pion_enter_mt()")
+  }
+  pir_push_rc_scope(pe)
+  pi = 0
+  while pi < lfn.params.length() {
+    let p = lfn.params[pi]
+    let raw_p = if bench_mode > 0 {
+      if pi == 0 { "%iters" } else if pi == 1 { "%prof_win" } else { "%p2" }
+    } else {
+      "%p" + pi.to_string()
+    }
+    let preg = if c_abi_ext {
+      match p.ty {
+        TBool => qbe_bool_from_c(g, raw_p)
+        TChar => { let ext = qbe_tmp(g); qbe_emit(g, ext + " =l extuw " + raw_p); ext }
+        TByte => { let ext = qbe_tmp(g); qbe_emit(g, ext + " =l extub " + raw_p); ext }
+        TInt8 => { let ext = qbe_tmp(g); qbe_emit(g, ext + " =l extsb " + raw_p); ext }
+        _ => raw_p
+      }
+    } else {
+      raw_p
+    }
+    if c_abi_ext && !g.target_wasm && pir_cexport_param_is_obj(g, p.ty) {
+      qbe_emit3(g, "call $pion_rc_param_owner(l ", preg, ")")
+    }
+    if p.is_mut && (c_abi_ext || !pir_bind_mut_param_direct(pe, opt_body, p.name, p.ty, preg)) {
+      let init_v = qbe_load_heap_slot(g, preg, p.ty)
+      if pir_needs_rc(g, p.ty) { qbe_rc_inc(g, init_v, p.ty) }
+      pir_bind_var(pe, p.name, p.ty, init_v)
+    } else if !p.is_mut {
+      pir_bind_var(pe, p.name, p.ty, preg)
+    }
+    pi = pi + 1
+  }
+
+  pir_emit_extern_init_prologue(g, ext_init_sym, ext_init_guard, ext_init_units, ext_init_unit_guard)
+  g.bench_loop_mode = bench_mode
+  pir_emit_block_returning(pe, opt_body, is_top=true)
+  g.bench_loop_mode = 0
+  pir_emit_ret_epis(pe, (is_sret && !is_sret_val) || is_void_ret, ret_abi_ty)
+  let _ = pe.rc_scopes.pop()
+  g.boxed_mut_vars = g.empty_str_bool
+  g.in_verify = false
+  g.cur_fn_void = false
+  pe.rc_slot_zeros
+}
+
+///|
+fn pir_write_qbe_fn(
+  g : QbeGen,
+  out : StringBuilder,
+  is_export : Bool,
+  ret_abi : String,
+  sym : String,
+  params_sig : String,
+  rc_slot_zeros : StringBuilder,
+  is_weak~ : Bool = false,
+) -> Unit {
+  let prev_pe = g.cur_pe
+  g.cur_pe = None
+  if is_weak { out.write_string("weak ") } else if is_export { out.write_string("export ") }
+  out.write_string("function ")
+  if ret_abi.length() > 0 { out.write_string(ret_abi); out.write_string(" ") }
+  out.write_string(sym)
+  out.write_string("(")
+  out.write_string(params_sig)
+  out.write_string(") {\n@start\n")
+  out.write_builder(g.fn_allocs)
+  out.write_builder(rc_slot_zeros)
+  match prev_pe {
+    Some(pe) => pir_recycle_emit(g, pe)
+    None => ()
+  }
+  if g.target_wasm { out.write_string(qbe_wasm_fold_box_retains(g, g.fn_body.to_string())) } else { out.write_builder(g.fn_body) }
+  out.write_string("}\n\n")
+}
+
+///|
+fn pir_build_params_sig(
+  is_sret : Bool,
+  params : Array[Param],
+  param_tys : Array[Ty],
+  c_abi : Bool,
+  tparams~ : Array[String] = [],
+) -> String {
+  let sb = StringBuilder()
+  if is_sret { sb.write_string("l %__sret") }
+  let mut pi = 0
+  while pi < params.length() {
+    if is_sret || pi > 0 { sb.write_string(", ") }
+    let abi = if c_abi {
+      if pi < param_tys.length() { qbe_c_abi_ty(param_tys[pi]) } else { "l" }
+    } else {
+      qbe_param_abi(params, param_tys, pi)
+    }
+    sb.write_string(abi)
+    sb.write_string(" %p")
+    sb.write_string(pi.to_string())
+    pi = pi + 1
+  }
+  let mut tpi = 0
+  while tpi < tparams.length() {
+    if is_sret || params.length() > 0 || tpi > 0 { sb.write_string(", ") }
+    sb.write_string("l %tp_")
+    sb.write_string(tparams[tpi])
+    tpi = tpi + 1
+  }
+  sb.to_string()
+}
+
+///|
+/// Bodied `extern "C" fn` parameter whose native C-ABI `l` value is `0` or a
+/// borrowed managed-object handle with a `PionHeader` (exactly the types the
+/// backend retains/releases): `Ptr`, scalars, packed values, unit-only enums
+/// and their `Option` niches, and unresolved/error types are never objects.
+fn pir_cexport_param_is_obj(g : QbeGen, ty : Ty) -> Bool {
+  match ty {
+    TPtr | TParam(_) | TError | TNever => false
+    _ => pir_needs_rc(g, ty)
+  }
+}
+
+///|
+fn pir_lower_diag_msg(lg : LG) -> String {
+  if lg.diags.length() > 0 {
+    lg.diags[lg.diags.length() - 1].message
+  } else {
+    "aborted"
+  }
+}
+
+///|
+fn pir_fn_ret_abi(g : QbeGen, is_sret : Bool, ret_ty : Ty) -> String {
+  if is_sret && !qbe_ty_is_sret_val_struct(g, ret_ty) { "" } else { qbe_abi_ty(ret_ty) }
+}
+
+///|
+/// A body to emit. Without one in a unit that is given up there is nothing to emit.
+fn pir_lowered(lg : LG, lfn : Option[LFnDef], what : String, name : String) -> Option[LFnDef] {
+  if pkg_unit_void(lg) { return None }
+  if lfn is None { panic("ICE: PIR lower failed in " + what + name + ": " + pir_lower_diag_msg(lg)) }
+  lfn
+}
+
+///|
+fn pir_try_emit_fn_decl(g : QbeGen, fd : FnDecl, finfo : FnInfo, sym : String, out : StringBuilder) -> Bool {
+  let is_poly = fd.type_params.length() > 0
+  if is_poly {
+    if fd.type_bounds.length() != 0 { return false }
+    g.cur_tparams = fd.type_params
+    g.live_tparams = fd.type_params
+    if g.cur_type_subst.length() > 0 { g.cur_type_subst = Map([]) }
+    if g.lexical_type_subst.length() > 0 { g.lexical_type_subst = Map([]) }
+  }
+  if fd.params.length() != finfo.param_tys.length() {
+    panic("ICE: PIR param arity mismatch in " + sym)
+  }
+  let lg = pir_get_lg(g)
+  let self_item = if fd.receiver_type.length() > 0 { fd.receiver_type + "::" + fd.name } else { fd.name }
+  // As calls name it, those in its own body too (`l_gq` leaves `T::m` without the package).
+  let self_key = sig_feff_auth_key(g.tc, self_item)
+  let lfn_opt = if is_poly {
+    pir_lower_fn_subst(lg, g.tc, fd, finfo, Map([]), self_key)
+  } else if g.tc.stub_pir_fn_cache.get(self_key) is Some(cached) {
+    cached
+  } else if body_size(fd) <= PIR_LOWER_CACHE_MAX_AST_STMTS || lg.pir_fn_cache.contains(self_key) {
+    pir_lower_fn_cached(lg, g.tc, fd, finfo, self_key)
+  } else {
+    pir_lower_fn(lg, g.tc, fd, finfo)
+  }
+  let lfn = match pir_lowered(lg, lfn_opt, "", sym) { Some(f) => f; None => return true }
+  let is_sret = qbe_fn_uses_sret_ret(g, finfo)
+  let rc_zeros = pir_emit_lfn_into_buffers(
+    g, lg, lfn, self_key, sym, fd.span, fd.is_verify, is_sret, false,
+    finfo.ret_ty, finfo.ret_ty, is_poly, false, "", "", [], "", 0, sret_nullable=is_sret && fn_ret_may_pass(fd),
+  )
+  if is_poly { g.cur_tparams = []; g.live_tparams = [] }
+  qbe_record_sym(
+    g, sym,
+    if fd.receiver_type != "" { fd.receiver_type + "::" + fd.name } else { fd.name },
+    if fd.receiver_type != "" { "method" } else { "fn" },
+    fd.span.file, fd.span.line,
+  )
+  pir_write_qbe_fn(
+    g, out, fd.is_pub || g.unit_mode || g.export_internals ||
+      (g.release && fd.receiver_type == "" && g.tc.xpkg_helpers.contains(fd.name)),
+    pir_fn_ret_abi(g, is_sret, finfo.ret_ty),
+    sym, pir_build_params_sig(is_sret, fd.params, finfo.param_tys, false, tparams=fd.type_params), rc_zeros,
+  )
+  let _ = QBE_PIR_HITS.fetch_add(1)
+  true
+}
+
+///|
+fn pir_try_emit_impl_method(
+  g : QbeGen,
+  id : ImplDecl,
+  iinfo : ImplInfo,
+  md : FnDecl,
+  finfo : FnInfo,
+  sym : String,
+  c_target : String,
+  out : StringBuilder,
+) -> Bool {
+  if id.type_params.length() != 0 || md.type_params.length() != 0 || md.params.length() != finfo.param_tys.length() {
+    return false
+  }
+  let lg = pir_get_lg(g)
+  let self_key = "implfn:" + iinfo.pkg_name + "|" + l_gq(g.tc.pkg_name, iinfo.trait_name) + "|" + l_gq(g.tc.pkg_name, iinfo.target_type) + "|" + md.name
+  let lfn = match pir_lowered(lg, pir_lower_fn_subst(lg, g.tc, md, finfo, Map([]), self_key), "impl ", sym) { Some(f) => f; None => return true }
+  let is_sret = qbe_impl_method_uses_sret(g, iinfo, finfo)
+  let rc_zeros = pir_emit_lfn_into_buffers(
+    g, lg, lfn, self_key, sym, md.span, md.is_verify, is_sret, false,
+    finfo.ret_ty, finfo.ret_ty, false, false, "", "", [], "", 0, sret_nullable=is_sret && fn_ret_may_pass(md),
+  )
+  qbe_record_sym(g, sym, c_target + "::" + md.name, "impl", md.span.file, md.span.line)
+  pir_write_qbe_fn(
+    g, out, g.tc.multi_pkg || g.unit_mode,
+    pir_fn_ret_abi(g, is_sret, finfo.ret_ty),
+    sym, pir_build_params_sig(is_sret, md.params, finfo.param_tys, false), rc_zeros,
+  )
+  let _ = QBE_PIR_HITS.fetch_add(1)
+  true
+}
+
+///|
+fn pir_try_emit_mono_fn(g : QbeGen, req : QbeMonoReq, out : StringBuilder) -> Bool {
+  let fd = req.finfo.decl
+  if fd.params.length() != req.finfo.param_tys.length() { return false }
+  let lg = pir_get_lg(g)
+  let norm_pkg = qbe_norm_mono_pkg(g, req.pkg)
+  let mono_tc = match lg_tc(lg, if norm_pkg == "" { g.tc.pkg_name } else { norm_pkg }) {
+    Some(t) => t
+    None => return false
+  }
+  let concrete_ptys : Array[Ty] = []
+  for pt in req.finfo.param_tys { concrete_ptys.push(subst_ty(pt, req.subst)) }
+  let concrete_ret = subst_ty(req.finfo.ret_ty, req.subst)
+  let is_sret = qbe_mono_fn_uses_sret(g, req.finfo, req.subst, norm_pkg)
+  let qual_subst : Map[String, Ty] = Map([])
+  for sk in req.subst.keys() {
+    match req.subst.get(sk) { Some(ty) => qual_subst.set(sk, l_gq_ty(g.tc.pkg_name, ty)); None => () }
+  }
+  let slots = req.eq_slots
+  let lfn = match pir_lowered(lg, pir_lower_fn_subst(lg, mono_tc, fd, req.finfo, qual_subst, "", eq_slots=slots), "mono ", req.sym) { Some(f) => f; None => return true }
+  let saved_mono_pkg = g.mono_pkg
+  let saved_canon_sym = g.canon_mono_sym
+  let saved_canon_reps = g.canon_mono_rep_tys
+  g.mono_pkg = norm_pkg
+  g.cur_tparams = fd.type_params
+  g.live_tparams = slots
+  g.cur_type_subst = req.subst
+  g.lexical_type_subst = req.subst
+  g.canon_mono_sym = if req.canon_rep_tys.length() > 0 { req.sym } else { "" }
+  g.canon_mono_rep_tys = req.canon_rep_tys
+  let saved_mono_body = g.in_mono_body
+  g.in_mono_body = true
+  let rc_zeros = pir_emit_lfn_into_buffers(
+    g, lg, lfn, req.sym, req.sym, fd.span, fd.is_verify, is_sret, false,
+    concrete_ret, concrete_ret, true, false, "", "", [], "", 0, sret_nullable=is_sret && fn_ret_may_pass(fd),
+  )
+  g.in_mono_body = saved_mono_body
+  g.canon_mono_sym = saved_canon_sym
+  g.canon_mono_rep_tys = saved_canon_reps
+  g.cur_type_subst = Map([])
+  g.lexical_type_subst = Map([])
+  g.cur_tparams = []
+  g.live_tparams = []
+  qbe_record_sym_span(g, req.sym, if fd.receiver_type != "" { fd.receiver_type + "::" + fd.name } else { fd.name }, "mono", fd.span)
+  g.mono_pkg = saved_mono_pkg
+  pir_write_qbe_fn(
+    g, out, false,
+    pir_fn_ret_abi(g, is_sret, concrete_ret),
+    req.sym, pir_build_params_sig(is_sret, fd.params, concrete_ptys, false, tparams=slots),
+    rc_zeros, is_weak=!g.prof_sites && (g.tc.multi_pkg || g.unit_mode),
+  )
+  let _ = QBE_PIR_HITS.fetch_add(1)
+  true
+}
+
+///|
+fn pir_try_emit_extern_fn_decl(
+  g : QbeGen,
+  ed : ExternFnDecl,
+  einfo : ExternFnInfo,
+  ext_init_sym : String,
+  ext_init_guard : String,
+  ext_init_units : Array[String],
+  ext_init_unit_guard : String,
+  out : StringBuilder,
+) -> Bool {
+  if ed.params.length() != einfo.param_tys.length() {
+    return false
+  }
+  let pnames : Array[String] = []
+  for p in ed.params { pnames.push(p.name) }
+  let lg = pir_get_lg(g)
+  let lfn = match pir_lowered(lg, pir_lower_stmts_fn(lg, g.tc, ed.name, ed.body, pnames, einfo.param_tys, einfo.ret_ty), "extern ", ed.c_symbol) { Some(f) => f; None => return true }
+  let needs_init = qbe_lblock_needs_init_consts(g, lfn.body)
+  let eff_init_sym = if needs_init { ext_init_sym } else { "" }
+  let eff_init_guard = if needs_init { ext_init_guard } else { "" }
+  let eff_init_units = if needs_init { ext_init_units } else { [] }
+  let eff_init_unit_guard = if needs_init { ext_init_unit_guard } else { "" }
+  let is_unit = match einfo.ret_ty { TUnit => true; _ => false }
+  let c_ret_abi = qbe_c_abi_ty(einfo.ret_ty)
+  let ret_abi_ty = if c_ret_abi == "w" { TInt } else { einfo.ret_ty }
+  let sym = "$" + ed.c_symbol
+  let rc_zeros = pir_emit_lfn_into_buffers(
+    g, lg, lfn, "", sym, ed.span, false, false, is_unit,
+    einfo.ret_ty, ret_abi_ty, false, true,
+    eff_init_sym, eff_init_guard, eff_init_units, eff_init_unit_guard, 0,
+    enter_mt=ed.any_thread && !g.target_wasm,
+  )
+  qbe_record_sym(g, sym, ed.name, "extern", ed.span.file, ed.span.line)
+  pir_write_qbe_fn(g, out, true, if is_unit { "" } else { c_ret_abi }, sym, pir_build_params_sig(false, ed.params, einfo.param_tys, true), rc_zeros)
+  let _ = QBE_PIR_HITS.fetch_add(1)
+  true
+}
+
+///|
+fn pir_try_emit_const_init(g : QbeGen, tc : TypeChecker, cd : ConstDecl, cty : Ty, const_sym : String) -> Bool {
+  let lg = pir_get_lg(g)
+  let lfn = match pir_lowered(lg, pir_lower_expr_fn(lg, tc, cd.name, cd.value, cty), "const ", cd.name) { Some(f) => f; None => return true }
+  let mut_vars : Map[String, Bool] = Map([])
+  let iw : Map[String, Int] = Map([])
+  let clo_caps : Map[String, Bool] = Map([])
+  pir_collect_mut_vars_block(lfn.body, mut_vars, iw, clo_caps)
+  let saved_boxed = g.boxed_mut_vars
+  g.boxed_mut_vars = ca_build_boxed_mut_vars(g, lg, lfn.body, Map([]), mut_vars, clo_caps)
+  let local_clos = pir_collect_local_clos(g, lg, lfn.body, mut_vars, [])
+  let pe = pir_new_emit(
+    g, lg, lfn, false, false,
+    local_clos,
+    pir_collect_noescape_local_aggs(g, lg, lfn.body, mut_vars, false),
+    mut_vars, Map([]), Map([]), cd.span, [],
+  )
+  g.sret_res_pool = [("", -1, 0, 0)] // shared init fn: per-site stack sret Result headers, no pooling
+  let tl_mark = g.tl_regs.length()
+  g.tl_regs.push(("mg:", "")) // no `pion_rc_mg_load` reuse while initializing (`pir_emit_const_ref`)
+  let saved_body = g.fn_body
+  let cbody = StringBuilder()
+  g.fn_body = cbody
+  pir_push_rc_scope(pe)
+  let cv = match pir_emit_block(pe, lfn.body, "", cty, true) {
+    Some(v) => v
+    None => qval(qbe_zero_reg(cty), cty)
+  }
+  let cv_reg = qbe_coerce_val(g, cv, cty)
+  if const_sym.length() == 0 { // `#thread_local` init fn: return the owned value as `l` bits.
+    let abi = qbe_abi_ty(cty)
+    let bits = if abi == "l" { cv_reg } else { qbe_tmp(g) }
+    if abi == "w" || abi == "s" {
+      let w = if abi == "s" { qbe_tmp(g) } else { cv_reg }
+      if abi == "s" { qbe_emit(g, w + " =w cast " + cv_reg) }
+      qbe_emit(g, bits + " =l extuw " + w)
+    } else if abi == "d" {
+      qbe_emit(g, bits + " =l cast " + cv_reg)
+    }
+    pir_pop_rc_scope_skip(pe, [])
+    qbe_emit_term(g, "ret " + bits)
+  } else {
+    if tc.static_clo_consts.contains(cd.name) && !g.immortal_regs.contains(cv_reg) {
+      panic("ICE: closure `let " + cd.name + "` is not a static closure")
+    }
+    if qbe_is_obj_ty(g, cty) && cv_reg != "0" && !g.immortal_regs.contains(cv_reg) {
+      qbe_emit_const_root(g, mg_const_class(tc, cd, g.target_wasm) == 2, cv_reg, const_sym)
+    }
+    qbe_store_heap_slot(g, cv_reg, const_sym, cty)
+    pir_pop_rc_scope_skip(pe, [])
+  }
+  pir_tl_trunc(g, tl_mark)
+  g.boxed_mut_vars = saved_boxed
+  g.fn_body = saved_body
+  g.fn_body.write_builder(pe.rc_slot_zeros)
+  g.cur_pe = None
+  pir_recycle_emit(g, pe)
+  g.fn_body.write_builder(cbody)
+  let _ = QBE_PIR_HITS.fetch_add(1)
+  true
+}
+
+///|
+fn pir_try_emit_test_fn(g : QbeGen, td : TestDecl, tsym : String, world_sig : Bool, out : StringBuilder) -> Bool {
+  let lg = pir_get_lg(g)
+  let wn = test_decl_world_name(td)
+  let lfn = match pir_lowered(lg, pir_lower_stmts_fn(lg, g.tc, td.name, td.body, if wn != "" { [wn] } else { [] }, [TWorld], TUnit), "test ", td.name) { Some(f) => f; None => return true }
+  let rc_zeros = pir_emit_lfn_into_buffers(
+    g, lg, lfn, "", "$pion_test_fn:" + td.name, td.span, false, false, true,
+    TUnit, TUnit, false, false, "", "", [], "", 0,
+  )
+  pir_write_qbe_fn(g, out, false, "", "$" + tsym, if world_sig { "l %p0" } else { "" }, rc_zeros)
+  let _ = QBE_PIR_HITS.fetch_add(1)
+  true
+}
+
+///|
+fn pir_try_emit_bench_fn(g : QbeGen, td : TestDecl, bsym : String, prof_enabled : Bool, out : StringBuilder) -> Bool {
+  let mut found_bl = false
+  for st in td.body {
+    if st is SBenchLoop(_, _) {
+      found_bl = true
+      break
+    }
+  }
+  let eff : Array[Stmt] = if found_bl { td.body } else { [SBenchLoop(td.body, td.span)] }
+  let body_with_ret : Array[Stmt] = []
+  for st in eff { body_with_ret.push(st) }
+  body_with_ret.push(SExpr(EInt("0", td.span), td.span))
+  let lg = pir_get_lg(g)
+  let wn = test_decl_world_name(td)
+  let lfn = match pir_lowered(lg, pir_lower_stmts_fn(lg, g.tc, td.name, body_with_ret, if wn != "" { ["$bench_iters", "$bench_prof_win", wn] } else { ["$bench_iters", "$bench_prof_win"] }, [TInt64, TInt, TWorld], TInt), "bench ", td.name) { Some(f) => f; None => return true }
+  let rc_zeros = pir_emit_lfn_into_buffers(
+    g, lg, lfn, "", bsym, td.span, false, false, false,
+    TInt, TInt, false, false, "", "", [], "", if prof_enabled { 2 } else { 1 },
+  )
+  pir_write_qbe_fn(g, out, false, "w", bsym, if wn != "" { "l %iters, w %prof_win, l %p2" } else { "l %iters, w %prof_win" }, rc_zeros)
+  let _ = QBE_PIR_HITS.fetch_add(1)
+  true
+}

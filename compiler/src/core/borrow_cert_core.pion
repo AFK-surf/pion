@@ -1,0 +1,351 @@
+///| Standalone `#verify` borrow-interval checker kernel for Fusion 3 (incl. OI) & Fusion 4.
+///|
+///| Zero external dependencies so `pionc extract-lean --json --out <dir> compiler/src/core/borrow_cert_core.pion`
+///| extracts this kernel directly to Lean 4 without pulling in the rest of `compiler/src/core`.
+///|
+///| Model:
+///| - Program points in a statement sequence of length `stmts_len` are `0 .. stmts_len - 1`,
+///|   plus `stmts_len` when `has_tail` is true.
+///| - A borrow created at `borrow_idx` covers the half-open interval `[start_idx, end_excl)`
+///|   with `start_idx == borrow_idx + 1`.
+///| - When `actual_last_use >= 0`, it must lie inside `[start_idx, end_excl)` (tail included).
+///| - `steps` must contiguously and completely cover every point `start_idx + k` in `[start_idx, end_excl)`.
+///| - Slot movement (`SlotMove`, `G:E`) is distinguished from element release (`ObjRelease`, `A:E`):
+///|   `ArrElemObj` (object pointer loaded out of a non-flat RC array) survives `SlotMove` and is
+///|   invalidated only by matching/wildcard `ObjRelease`, whereas `ArrSlotPtr` (interior buffer
+///|   pointer) is invalidated by both.
+///| - Any missing fact, coverage gap, missing/dead root, rebind, unretained escape, unknown effect,
+///|   or budget overflow fails closed (`Reject(...)`), retaining conservative RC emission.
+
+///|
+#derive(Eq)
+pub enum BorrowCertKind {
+  /// Non-flat RC element object pointer loaded out of an array (`elem_ty_id`, `<= 0` = wildcard).
+  ArrElemObj(Int)
+  /// Interior slot pointer into an array buffer (`elem_ty_id`, `<= 0` = wildcard).
+  ArrSlotPtr(Int)
+  /// RC value read from a mutable struct field or mutable local (Fusion 4).
+  FieldOrLocal
+}
+
+///|
+#derive(Eq)
+pub enum BorrowCertRoot {
+  /// Immortal constant (never freed; no pin needed).
+  Immortal
+  /// Function parameter or outer-scope owned binding (`root_id > 0`).
+  OuterOwned(Int)
+  /// Same-block owned local (`root_id > 0`, `alive_end_excl` = exclusive point covered by pin/liveness).
+  LocalOwned(Int, Int)
+  /// Missing, ephemeral, boxed, or disqualified ownership root.
+  Missing
+}
+
+///|
+#derive(Eq)
+pub enum BorrowCertCoverage {
+  Complete
+  Incomplete
+}
+
+///|
+#derive(Eq)
+pub enum BorrowCertEscape {
+  /// No escape of the borrowed binding at this point.
+  NoEscape
+  /// Escape only into an independently RC-retained destination.
+  RetainedEscape
+  /// Unretained derived alias created at this point (`count >= 1`, `alias_last_use` = last program
+  /// point where any such derived alias is used, `-1` if unused). The core verifies that every
+  /// derived alias's `alias_last_use` is covered by `[point, end_excl)`.
+  DerivedAlias(Int, Int)
+  /// Unretained escape (e.g. closure capture or unretained alias).
+  Unretained
+}
+
+///|
+#derive(Eq)
+pub enum BorrowCertEffect {
+  /// No mutating/releasing effect.
+  Pure
+  /// Buffer growth or slot reorder (`G:E`, `elem_ty_id <= 0` = wildcard).
+  SlotMove(Int)
+  /// Array element overwrite or removal (`A:E`, `elem_ty_id <= 0` = wildcard).
+  ObjRelease(Int)
+  /// Mutable struct field write (`F:T.f`, `field_id <= 0` = wildcard).
+  FieldWrite(Int)
+  /// Local/root reassignment or mut-out (`R:v`, `root_id <= 0` = wildcard).
+  RootWrite(Int)
+  /// Map mutation (`M:T`, `map_ty_id <= 0` = wildcard).
+  MapMut(Int)
+  /// Unknown/opaque/cross-file/generic/custom-Eq/thread-local/take*/overflow effect (`!T`).
+  Unknown
+}
+
+///|
+pub struct BorrowCertStep {
+  point : Int
+  coverage : BorrowCertCoverage
+  borrow_rebind : Bool
+  borrow_mut_use : Bool
+  root_early_drop : Bool
+  escape : BorrowCertEscape
+  effects : Array[BorrowCertEffect]
+}
+
+///|
+pub struct BorrowCertQuery {
+  stmts_len : Int
+  has_tail : Bool
+  limit_excl : Int
+  borrow_idx : Int
+  start_idx : Int
+  end_excl : Int
+  actual_last_use : Int
+  kind : BorrowCertKind
+  root : BorrowCertRoot
+  watched_fields : Array[Int]
+  watched_fields_overflow : Bool
+  watched_roots : Array[Int]
+  watched_roots_overflow : Bool
+  max_sub_borrows : Int
+  max_steps : Int
+  max_effs_per_step : Int
+  max_watched : Int
+  steps : Array[BorrowCertStep]
+}
+
+///|
+#derive(Eq)
+pub enum BorrowCertReject {
+  InvalidBounds
+  BudgetExceeded
+  CoverageGap
+  LastUseUncovered
+  MissingRoot
+  RootNotLive
+  BorrowRebound
+  UnretainedEscape
+  UnknownEffect
+  InvalidatedByObjRelease
+  InvalidatedBySlotMove
+  InvalidatedByFieldWrite
+  InvalidatedByRootWrite
+}
+
+///|
+#derive(Eq)
+pub enum BorrowCertVerdict {
+  Approve
+  Reject(BorrowCertReject)
+}
+
+///|
+#verify
+pub fn borrow_cert_id_matches(a : Int, b : Int) -> Bool {
+  a <= 0 || b <= 0 || a == b
+}
+
+///|
+#verify
+pub fn borrow_cert_list_matches(watched : Array[Int], id : Int) -> Bool {
+  let mut i = 0
+  let n = watched.length()
+  while i < n {
+    if borrow_cert_id_matches(watched[i], id) {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+///|
+#verify
+pub fn borrow_cert_root_matches(root : BorrowCertRoot, rid : Int) -> Bool {
+  match root {
+    Immortal => false
+    Missing => true
+    OuterOwned(oid) | LocalOwned(oid, _) => borrow_cert_id_matches(oid, rid)
+  }
+}
+
+///|
+#verify
+pub fn borrow_cert_check_effect(
+  kind : BorrowCertKind,
+  root : BorrowCertRoot,
+  watched_fields : Array[Int],
+  watched_roots : Array[Int],
+  eff : BorrowCertEffect,
+) -> BorrowCertVerdict {
+  match eff {
+    Pure => Approve
+    MapMut(_) => Approve
+    Unknown => Reject(UnknownEffect)
+    SlotMove(eid) =>
+      match kind {
+        ArrSlotPtr(watch_eid) =>
+          if borrow_cert_id_matches(watch_eid, eid) {
+            Reject(InvalidatedBySlotMove)
+          } else {
+            Approve
+          }
+        ArrElemObj(_) | FieldOrLocal => Approve
+      }
+    ObjRelease(eid) =>
+      match kind {
+        ArrElemObj(watch_eid) | ArrSlotPtr(watch_eid) =>
+          if borrow_cert_id_matches(watch_eid, eid) {
+            Reject(InvalidatedByObjRelease)
+          } else {
+            Approve
+          }
+        FieldOrLocal => Approve
+      }
+    FieldWrite(fid) =>
+      if borrow_cert_list_matches(watched_fields, fid) {
+        Reject(InvalidatedByFieldWrite)
+      } else {
+        Approve
+      }
+    RootWrite(rid) =>
+      if borrow_cert_root_matches(root, rid) || borrow_cert_list_matches(watched_roots, rid) {
+        Reject(InvalidatedByRootWrite)
+      } else {
+        Approve
+      }
+  }
+}
+
+///|
+#verify
+pub fn borrow_cert_check_bounds(q : BorrowCertQuery) -> BorrowCertVerdict {
+  if q.stmts_len <= 0 || q.stmts_len >= 1073741823 {
+    return Reject(InvalidBounds)
+  }
+  let total_pts = if q.has_tail { q.stmts_len + 1 } else { q.stmts_len }
+  if q.limit_excl <= 0 || q.limit_excl > total_pts {
+    return Reject(InvalidBounds)
+  }
+  if q.borrow_idx < 0 || q.borrow_idx >= q.stmts_len || q.borrow_idx >= q.limit_excl {
+    return Reject(InvalidBounds)
+  }
+  if q.start_idx != q.borrow_idx + 1 {
+    return Reject(InvalidBounds)
+  }
+  if q.end_excl < q.start_idx || q.end_excl > q.limit_excl {
+    return Reject(InvalidBounds)
+  }
+  if q.max_sub_borrows < 0 || q.max_steps < 0 || q.max_effs_per_step < 0 || q.max_watched < 0 {
+    return Reject(BudgetExceeded)
+  }
+  if q.watched_fields_overflow || q.watched_roots_overflow {
+    return Reject(BudgetExceeded)
+  }
+  if q.watched_fields.length() > q.max_watched || q.watched_roots.length() > q.max_watched {
+    return Reject(BudgetExceeded)
+  }
+  if q.actual_last_use < -1 || q.actual_last_use >= total_pts {
+    return Reject(LastUseUncovered)
+  }
+  if q.actual_last_use >= 0 {
+    if q.actual_last_use < q.start_idx || q.actual_last_use >= q.end_excl {
+      return Reject(LastUseUncovered)
+    }
+  }
+  let span = q.end_excl - q.start_idx
+  if span > q.max_steps || q.steps.length() > q.max_steps {
+    return Reject(BudgetExceeded)
+  }
+  if q.steps.length() != span {
+    return Reject(CoverageGap)
+  }
+  Approve
+}
+
+///|
+#verify
+pub fn borrow_cert_check_root(q : BorrowCertQuery) -> BorrowCertVerdict {
+  match q.root {
+    Immortal => Approve
+    OuterOwned(rid) => if rid > 0 { Approve } else { Reject(MissingRoot) }
+    LocalOwned(rid, alive_end_excl) =>
+      if rid <= 0 {
+        Reject(MissingRoot)
+      } else if alive_end_excl < q.end_excl {
+        Reject(RootNotLive)
+      } else {
+        Approve
+      }
+    Missing => Reject(MissingRoot)
+  }
+}
+
+///|
+#verify
+pub fn borrow_cert_check(q : BorrowCertQuery) -> BorrowCertVerdict {
+  let b = borrow_cert_check_bounds(q)
+  if b != Approve {
+    return b
+  }
+  let r = borrow_cert_check_root(q)
+  if r != Approve {
+    return r
+  }
+  let total_pts = if q.has_tail { q.stmts_len + 1 } else { q.stmts_len }
+  let mut sub_borrows = 0
+  let mut k = 0
+  let n = q.steps.length()
+  while k < n {
+    let expected_pt = q.start_idx + k
+    if q.steps[k].point != expected_pt {
+      return Reject(CoverageGap)
+    }
+    if q.steps[k].coverage != Complete {
+      return Reject(CoverageGap)
+    }
+    if q.steps[k].root_early_drop {
+      return Reject(RootNotLive)
+    }
+    if q.steps[k].borrow_rebind || q.steps[k].borrow_mut_use {
+      return Reject(BorrowRebound)
+    }
+    match q.steps[k].escape {
+      NoEscape | RetainedEscape => ()
+      Unretained => return Reject(UnretainedEscape)
+      DerivedAlias(cnt, alias_last_use) => {
+        if cnt <= 0 || cnt > q.max_sub_borrows - sub_borrows {
+          return Reject(UnretainedEscape)
+        }
+        if alias_last_use < -1 || alias_last_use >= total_pts {
+          return Reject(LastUseUncovered)
+        }
+        if alias_last_use >= 0 && (alias_last_use < expected_pt || alias_last_use >= q.end_excl) {
+          return Reject(LastUseUncovered)
+        }
+        sub_borrows = sub_borrows + cnt
+      }
+    }
+    let en = q.steps[k].effects.length()
+    if en > q.max_effs_per_step {
+      return Reject(BudgetExceeded)
+    }
+    let mut ei = 0
+    while ei < en {
+      let ev = borrow_cert_check_effect(q.kind, q.root, q.watched_fields, q.watched_roots, q.steps[k].effects[ei])
+      if ev != Approve {
+        return ev
+      }
+      ei = ei + 1
+    }
+    k = k + 1
+  }
+  Approve
+}
+
+///|
+#verify
+pub fn borrow_cert_approves(q : BorrowCertQuery) -> Bool {
+  borrow_cert_check(q) == Approve
+}

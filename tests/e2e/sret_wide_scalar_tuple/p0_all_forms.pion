@@ -1,0 +1,100 @@
+// Regression test for P0 double-free/UAF in qbe_emit_wide_ctor_into:
+// pir_emit_expr_borrowed + qbe_coerce_val leaked ownership tracking for
+// unannotated closures, tuple fields, for-loop variables, Option[Result[Int, Int]],
+// Option[Option[Int]], and the pre-existing Option[(Int, Result[Int, Int])] tuple path.
+
+fn noise(n : Int) -> Int {
+  let mut s = "x"
+  let mut i = 0
+  while i < 4 {
+    s = s + "0123456789abcdef" + (n + i).to_string()
+    i = i + 1
+  }
+  s.length()
+}
+
+fn a1(n : Int) -> Result[Option[Result[Int, Int]], Int] {
+  let a = [Some(Ok(n))]
+  Ok(a[0])
+}
+fn a3(n : Int) -> Result[Option[Result[Int, Int]], String] {
+  for r in [Some(Ok(n)), None] {
+    return Ok(r)
+  }
+  Err("x")
+}
+fn a4(n : Int) -> Result[Option[Result[Int, Int]], Int] {
+  let t = (Some(Ok(n)), 1)
+  let _ = noise(n)
+  Ok(t.0)
+}
+fn a6(n : Int) -> Result[Option[Result[Int, Int]], Int] {
+  let f = fn() { Some(Ok(n)) }
+  Ok(f())
+}
+fn a7(n : Int) -> Result[Option[Result[Int, Int]], Int] {
+  let f = fn(b : Bool) { if b { Some(Ok(n)) } else { None } }
+  Ok(f(n % 2 == 0))
+}
+
+fn b1(n : Int) -> Result[Option[Option[Int]], Int] {
+  let a = [None, Some(None)]
+  Ok(a[n % 2])
+}
+fn b3(n : Int) -> Result[Option[Option[Int]], Int] {
+  let f = fn() { Some(None) }
+  Ok(f())
+}
+fn b4(n : Int) -> Result[Option[Option[Int]], Int] {
+  Ok({
+    let q = noise(n)
+    if q > 0 { Some(None) } else { None }
+  })
+}
+fn b5(n : Int) -> Result[Option[Option[Int]], Int] {
+  Ok(match n % 3 {
+    0 => Some(None)
+    1 => None
+    _ => Some(Some(n))
+  })
+}
+
+fn preexisting_tuple_double_free(n : Int) -> Option[(Int, Result[Int, Int])] {
+  let g = fn() { (n, Ok(n)) }
+  Some(g())
+}
+
+pub fn main(world : World) -> Int {
+  let mut bad = 0
+  let mut i = 0
+  while i < 64 {
+    let _ = noise(i)
+    if (match a1(i) { Ok(Some(Ok(v))) => v; _ => -1 }) != i { bad = bad + 1 }
+    if (match a3(i) { Ok(Some(Ok(v))) => v; _ => -1 }) != i { bad = bad + 2 }
+    if (match a4(i) { Ok(Some(Ok(v))) => v; _ => -1 }) != i { bad = bad + 4 }
+    if (match a6(i) { Ok(Some(Ok(v))) => v; _ => -1 }) != i { bad = bad + 8 }
+    let expect_a7 = if i % 2 == 0 { i } else { -2 }
+    let got_a7 = match a7(i) { Ok(Some(Ok(v))) => v; Ok(None) => -2; _ => -1 }
+    if got_a7 != expect_a7 { bad = bad + 16 }
+
+    let expect_b1 = if i % 2 == 0 { 0 } else { 1 }
+    let got_b1 = match b1(i) { Ok(None) => 0; Ok(Some(None)) => 1; _ => -1 }
+    if got_b1 != expect_b1 { bad = bad + 32 }
+    if (match b3(i) { Ok(Some(None)) => 1; _ => 0 }) != 1 { bad = bad + 64 }
+    if (match b4(i) { Ok(Some(None)) => 1; _ => 0 }) != 1 { bad = bad + 128 }
+    let expect_b5 = if i % 3 == 0 { -2 } else if i % 3 == 1 { -3 } else { i }
+    let got_b5 = match b5(i) { Ok(Some(None)) => -2; Ok(None) => -3; Ok(Some(Some(v))) => v; _ => -1 }
+    if got_b5 != expect_b5 { bad = bad + 256 }
+
+    let pt = preexisting_tuple_double_free(i)
+    let _ = noise(i + 100)
+    if (match pt { Some((a, Ok(b))) => a * 100 + b; _ => -1 }) != i * 101 { bad = bad + 512 }
+    i = i + 1
+  }
+  if bad != 0 {
+    io_println(world, "FAIL p0_all_forms bad=" + bad.to_string())
+    return 1
+  }
+  io_println(world, "p0_all_forms ok")
+  0
+}

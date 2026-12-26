@@ -1,0 +1,1524 @@
+///| std/tls: system-native TLS 1.2 / 1.3 client and server across Linux, macOS,
+///| iOS, Android, and Windows, with zero OpenSSL dependency on macOS, iOS,
+///| Android, and Windows.
+///|
+///| Platform backends (selected via `[link.linux]` / `[link.macos]` /
+///| `[link.ios]` / `[link.android]` / `[link.windows]` in `std/tls/pion.toml`,
+///| zero bytes added to `libpionrt.a`):
+///|   - macOS: Apple `Network.framework` + `Security.framework` +
+///|     `CoreFoundation` (TLS 1.2/1.3, system Keychain trust store, in-memory
+///|     `SecIdentityCreate` for server mode with zero Keychain writes).
+///|   - iOS (`ios_arm64`, `ios_sim_arm64`): the same `Network.framework`
+///|     client as macOS with the system trust store; the server side
+///|     (`tls_listen` / `tls_accept`) returns an explicit unsupported error.
+///|   - Android (`android_arm64`, `android_x64`): system `javax.net.ssl.SSLEngine`
+///|     (Conscrypt) over POSIX sockets via JNI, honouring the Android system
+///|     trust store (or `SSL_CERT_FILE`). Call `tls_android_set_jvm` once with
+///|     the process `JavaVM*` (or link a host exporting `invar_android_vm`).
+///|     Client-only (`tls_listen` / `tls_accept` and `verify_cert = false`
+///|     return explicit unsupported errors).
+///|   - Windows: Windows `Schannel` (`secur32` + `crypt32` + `ws2_32`, TLS
+///|     1.2/1.3, Windows root certificate store, `SSL_CERT_FILE` exclusive root
+///|     engine for tests/custom CAs).
+///|   - Linux: system OpenSSL 1.1.1 / 3.x / 4.x (TLS 1.2/1.3, default verify
+///|     paths honouring `SSL_CERT_FILE` / `SSL_CERT_DIR`), `dlopen`ed on the
+///|     first TLS call and never linked: building needs no OpenSSL headers or
+///|     libraries, and a host without it fails TLS calls with
+///|     `TLS unavailable: ...` while plain TCP / `http://` keep working.
+///|
+///| Certificate verification checks the host name (or IP address) against the
+///| certificate and enforces TLS 1.2 minimum. `tls_connect` supports full DNS
+///| resolution (IPv4/IPv6); `tls_wrap_fd` upgrades an already-connected TCP
+///| socket (e.g. after HTTP CONNECT or SOCKS5 proxy negotiation) in place.
+
+import "http"
+import "dial"
+import "ioerr"
+
+extern "C" fn c_tls_version() -> Ptr = "pion_tls_version"
+extern "C" fn c_tls_connect(
+  host : Ptr,
+  port : Int,
+  verify_cert : Int,
+  out_fd : Ptr,
+  err_buf : Ptr,
+  err_cap : Int,
+) -> Ptr = "pion_tls_connect"
+extern "C" fn c_tls_connect_ex(
+  host : Ptr,
+  port : Int,
+  verify_cert : Int,
+  connect_timeout_ms : Int,
+  alpn_csv : Ptr,
+  out_fd : Ptr,
+  err_buf : Ptr,
+  err_cap : Int,
+) -> Ptr = "pion_tls_connect_ex"
+extern "C" fn c_tls_wrap_fd(
+  fd : Int,
+  host : Ptr,
+  verify_cert : Int,
+  err_buf : Ptr,
+  err_cap : Int,
+) -> Ptr = "pion_tls_wrap_fd"
+extern "C" fn c_tls_wrap_fd_ex(
+  fd : Int,
+  host : Ptr,
+  port : Int,
+  verify_cert : Int,
+  timeout_ms : Int,
+  alpn_csv : Ptr,
+  err_buf : Ptr,
+  err_cap : Int,
+) -> Ptr = "pion_tls_wrap_fd_ex"
+
+extern "C" fn c_tls_native_connect() -> Int = "pion_tls_native_connect"
+
+extern "C" fn c_tls_client_ready(verify_cert : Int, err_buf : Ptr, err_cap : Int) -> Int = "pion_tls_client_ready"
+
+extern "C" fn c_tls_protocol(h : Ptr, buf : Ptr, cap : Int) -> Int = "pion_tls_protocol"
+extern "C" fn c_tls_cipher(h : Ptr, buf : Ptr, cap : Int) -> Int = "pion_tls_cipher"
+extern "C" fn c_tls_alpn(h : Ptr, buf : Ptr, cap : Int) -> Int = "pion_tls_alpn"
+extern "C" fn c_tls_set_timeout(h : Ptr, read_timeout_ms : Int, write_timeout_ms : Int) -> Int = "pion_tls_set_timeout"
+extern "C" fn c_tls_write(
+  h : Ptr,
+  data : Ptr,
+  len : Int,
+  err_buf : Ptr,
+  err_cap : Int,
+) -> Int = "pion_tls_write"
+extern "C" fn c_tls_write_ex(
+  h : Ptr,
+  data : Ptr,
+  len : Int,
+  timeout_ms : Int,
+  err_buf : Ptr,
+  err_cap : Int,
+) -> Int = "pion_tls_write_ex"
+extern "C" fn c_tls_read(h : Ptr, buf : Ptr, max_bytes : Int) -> Int = "pion_tls_read"
+extern "C" fn c_tls_read_ex(
+  h : Ptr,
+  buf : Ptr,
+  max_bytes : Int,
+  timeout_ms : Int,
+  err_buf : Ptr,
+  err_cap : Int,
+) -> Int = "pion_tls_read_ex"
+extern "C" fn c_tls_last_io_error(h : Ptr, out_code : Ptr) -> Int = "pion_tls_last_io_error"
+extern "C" fn c_tls_wake_token_of(h : Ptr) -> Int64 = "pion_tls_wake_token_of"
+extern "C" fn c_tls_wake_token(token : Int64) -> Int = "pion_tls_wake_token"
+extern "C" fn c_tls_close(h : Ptr) -> Unit = "pion_tls_close"
+extern "C" fn c_tls_listen(
+  host : Ptr,
+  port : Int,
+  cert_pem : Ptr,
+  key_pem : Ptr,
+  out_fd : Ptr,
+  out_port : Ptr,
+  err_buf : Ptr,
+  err_cap : Int,
+) -> Int64 = "pion_tls_listen"
+extern "C" fn c_tls_listen_ex(
+  host : Ptr,
+  port : Int,
+  cert_pem : Ptr,
+  key_pem : Ptr,
+  alpn_csv : Ptr,
+  out_fd : Ptr,
+  out_port : Ptr,
+  err_buf : Ptr,
+  err_cap : Int,
+) -> Int64 = "pion_tls_listen_ex"
+extern "C" fn c_tls_accept(
+  id : Int64,
+  out_fd : Ptr,
+  sni_buf : Ptr,
+  sni_cap : Int,
+  err_buf : Ptr,
+  err_cap : Int,
+) -> Ptr = "pion_tls_accept"
+extern "C" fn c_tls_listener_close(id : Int64) -> Unit = "pion_tls_listener_close"
+extern "C" fn c_tls_android_set_vm(vm : Ptr) -> Unit = "pion_tls_android_set_vm"
+
+/// Client TLS connection options: certificate verification, connect/read/write
+/// timeouts in milliseconds (`<= 0` = no timeout), and optional ALPN protocol
+/// preference list (e.g. `["h2", "http/1.1"]`).
+pub struct TlsConfig {
+  pub verify_cert : Bool
+  /// TCP connect + TLS handshake timeout in ms (<= 0 = no timeout).
+  /// The deadline runs from the call: name resolution cannot be interrupted
+  /// and may run past it, but the time it takes counts against it.
+  pub connect_timeout_ms : Int
+  pub read_timeout_ms : Int
+  pub write_timeout_ms : Int
+  pub alpn : Array[String]
+}
+
+/// Default client configuration: verify peer certificate, no timeouts, no ALPN.
+pub fn tls_config_default() -> TlsConfig {
+  TlsConfig::{
+    verify_cert: true,
+    connect_timeout_ms: 0,
+    read_timeout_ms: 0,
+    write_timeout_ms: 0,
+    alpn: [],
+  }
+}
+
+/// Outcome of a binary TLS read (`tls_read_bytes_result`).
+#derive(Eq)
+pub enum TlsReadResult {
+  /// Decrypted bytes (`length() > 0`).
+  Data(Bytes)
+  /// Clean peer EOF (`close_notify` or orderly transport close).
+  Eof
+  /// Read timed out (connection remains usable for subsequent reads).
+  Timeout
+  /// Read was woken by `tls_waker_wake` / `tls_wake` (connection remains usable).
+  Woken
+  /// TLS or transport error with diagnostic message.
+  Error(String)
+}
+
+/// Outcome of a text TLS read (`tls_read_result`).
+#derive(Eq)
+pub enum TlsTextReadResult {
+  /// Decrypted text chunk (`length() > 0`).
+  Data(String)
+  /// Clean peer EOF.
+  Eof
+  /// Read timed out (connection remains usable for subsequent reads).
+  Timeout
+  /// Read was woken by `tls_waker_wake` / `tls_wake` (connection remains usable).
+  Woken
+  /// TLS or transport error with diagnostic message.
+  Error(String)
+}
+
+/// An established TLS session over a TCP socket. `host` is the name a client
+/// connected to, or on the server side the SNI name the client sent (`""` when
+/// it sent none, e.g. for an IP literal).
+///
+/// Single-owner I/O contract: `TlsConn` is intentionally non-`Send` (its raw
+/// backend handle stays on one owner thread, or is uniquely transferred once
+/// via `move conn` into `spawn`). Do not call `tls_read*`, `tls_write*`,
+/// `tls_set_timeout`, or `tls_close` concurrently on the same connection. To
+/// unblock a pending `tls_read*` from another thread (e.g. for full-duplex
+/// writes or graceful shutdown), obtain a `Send` `TlsWaker` via
+/// `tls_waker(conn)` (which preserves `conn`'s unique ownership for `move`) and
+/// call `tls_waker_wake(w, waker)`. Closing via `tls_close` is idempotent and
+/// synchronizes with concurrent `tls_waker_wake`.
+pub struct TlsConn {
+  handle : Ptr
+  pub fd : Int
+  pub host : String
+  closed : AtomicInt
+  write_timeout_ms : AtomicInt
+  wake_token : Int64
+}
+
+/// Cross-thread (`Send`) wakeup handle for a `TlsConn`, backed by a
+/// generation-tagged token. Calling `tls_waker_wake` interrupts a blocked (or
+/// upcoming) `tls_read*` with `Woken` without closing or corrupting the TLS
+/// connection, and safely returns `false` once `tls_close` has begun (no manual
+/// close needed, UAF-free and ABA-free even when racing with `tls_close`).
+#derive(Eq)
+pub struct TlsWaker {
+  token : Int64
+}
+
+/// A listening TLS server socket. `port` is the bound port (the ephemeral one
+/// when `tls_listen` was given 0). It is `Send`: several threads may share it, each
+/// in its own `tls_accept`. Closing via `tls_listener_close` is idempotent.
+pub struct TlsListener {
+  id : Int64
+  pub fd : Int
+  pub port : Int
+  closed : AtomicInt
+}
+
+/// True after `tls_close` has been called on `conn`.
+pub fn tls_is_closed(conn : TlsConn) -> Bool {
+  conn.closed.load() != 0 || ptr_is_null(conn.handle)
+}
+
+/// True after `tls_listener_close` has been called on `listener`.
+pub fn tls_listener_is_closed(listener : TlsListener) -> Bool {
+  listener.closed.load() != 0 || listener.id == 0L
+}
+
+/// Validates and encodes an ALPN protocol list into the comma-separated C ABI
+/// wire string. Rejects empty names, names > 255 bytes, non-ASCII bytes,
+/// commas, NUL bytes, and lists whose RFC 7301 wire length (`sum(1 + len)`)
+/// exceeds 65,535 bytes so protocol IDs are identical across every platform
+/// TLS backend (OpenSSL, Apple Network.framework, Windows Schannel, Android).
+fn encode_alpn_csv(alpn : Array[String]) -> Result[String, String] {
+  if alpn.length() == 0 {
+    return Ok("")
+  }
+  let sb = StringBuilder()
+  let mut total_wire = 0
+  let mut i = 0
+  while i < alpn.length() {
+    let p = alpn[i]
+    let plen = p.length()
+    if plen == 0 || plen > 255 {
+      return Err("invalid ALPN protocol `" + p + "` (length must be 1..255)")
+    }
+    let mut j = 0
+    while j < plen {
+      let c = p.code_unit_at(j)
+      if c == 44 || c == 0 || c > 127 {
+        return Err("invalid ALPN protocol `" + p + "` (must be ASCII without `,` or NUL)")
+      }
+      j = j + 1
+    }
+    total_wire = total_wire + 1 + plen
+    if total_wire > 65535 {
+      return Err("invalid ALPN protocol list (total wire length exceeds 65535 bytes)")
+    }
+    if i > 0 {
+      sb.write_string(",")
+    }
+    sb.write_string(p)
+    i = i + 1
+  }
+  Ok(sb.to_string())
+}
+
+/// Version text of the active platform TLS backend.
+pub fn tls_version() -> String {
+  unsafe { cstr_to_str(c_tls_version()) }
+}
+
+/// Registers the process `JavaVM*` used by the Android `SSLEngine` backend.
+/// No-op on non-Android platforms. Optional when linked into an Invar Android
+/// host exporting `invar_android_vm()`.
+pub unsafe fn tls_android_set_jvm(vm : Ptr) -> Unit {
+  c_tls_android_set_vm(vm)
+}
+
+/// True for four dot-separated decimal numbers `0..255`, such as `127.0.0.1`
+/// (leading zeros are accepted here: `127.000.000.001` is true). Connections
+/// are stricter: `tls_connect*` / `tls_wrap_fd` verify a host as an IPv4
+/// address only in the canonical form without leading zeros and refuse the
+/// other numeric spellings as ambiguous.
+pub fn is_ipv4_literal(host : String) -> Bool {
+  if host.length() == 0 {
+    return false
+  }
+  let parts = host.split(".")
+  if parts.length() != 4 {
+    return false
+  }
+  let mut i = 0
+  while i < 4 {
+    let p = parts[i]
+    if p.length() == 0 || p.length() > 3 {
+      return false
+    }
+    let mut v = 0
+    let mut j = 0
+    while j < p.length() {
+      let c = p.code_unit_at(j)
+      if c < 48 || c > 57 {
+        return false
+      }
+      v = v * 10 + (c - 48)
+      j = j + 1
+    }
+    if v > 255 {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+/// The canonical dotted-quad IPv4 form of `h[start..end)` that every
+/// backend's `inet_pton` accepts: four decimal octets `0..255`, no leading
+/// zeros. Index loop, no allocation.
+fn is_canonical_ipv4_at(h : String, start : Int, end : Int) -> Bool {
+  let mut dots = 0
+  let mut octet = 0
+  let mut digits = 0
+  let mut i = start
+  while i < end {
+    let c = h.code_unit_at(i)
+    if c == 46 {
+      if digits == 0 {
+        return false
+      }
+      dots = dots + 1
+      octet = 0
+      digits = 0
+    } else if c >= 48 && c <= 57 {
+      if digits == 1 && octet == 0 {
+        return false
+      }
+      octet = octet * 10 + (c - 48)
+      digits = digits + 1
+      if octet > 255 {
+        return false
+      }
+    } else {
+      return false
+    }
+    i = i + 1
+  }
+  dots == 3 && digits > 0
+}
+
+fn is_hex_digit(c : Int) -> Bool {
+  (c >= 48 && c <= 57) || ((c | 32) >= 97 && (c | 32) <= 102)
+}
+
+/// A bare IPv6 address: up to eight groups of 1..4 hex digits separated by
+/// `:`, at most one `::`, optionally ending in a canonical dotted-quad IPv4
+/// address worth two groups. No brackets, zone id (`%...`) or port. A
+/// stricter syntax than `inet_pton(AF_INET6)` on glibc, Darwin and Bionic, so
+/// every backend reads what passes here as an IP address. Index loop, no
+/// allocation.
+fn is_ipv6_literal(h : String) -> Bool {
+  let n = h.length()
+  let mut i = 0
+  let mut groups = 0
+  let mut gap = false
+  if n >= 2 && h.code_unit_at(0) == 58 && h.code_unit_at(1) == 58 {
+    gap = true
+    i = 2
+    if n == 2 {
+      return true
+    }
+  }
+  while i < n {
+    let start = i
+    while i < n && is_hex_digit(h.code_unit_at(i)) {
+      i = i + 1
+    }
+    if i < n && h.code_unit_at(i) == 46 {
+      // Embedded IPv4: the rest of the string, worth two groups.
+      if !is_canonical_ipv4_at(h, start, n) {
+        return false
+      }
+      groups = groups + 2
+      i = n
+      break
+    }
+    let digits = i - start
+    if digits == 0 || digits > 4 {
+      return false
+    }
+    groups = groups + 1
+    if i == n {
+      break
+    }
+    if h.code_unit_at(i) != 58 {
+      return false
+    }
+    i = i + 1
+    if i < n && h.code_unit_at(i) == 58 {
+      if gap {
+        return false
+      }
+      gap = true
+      i = i + 1
+      if i == n {
+        break
+      }
+    } else if i == n {
+      return false
+    }
+  }
+  if gap {
+    groups <= 7
+  } else {
+    groups == 8
+  }
+}
+
+/// A numeric-address candidate: every label (ignoring one trailing dot) is,
+/// after one optional leading `-`, decimal digits or `0x` / `0X` followed by
+/// zero or more hex digits. A resolver (`getaddrinfo` / `inet_aton`) may
+/// connect such a name to an IP address (`127.1`, `2130706433`, `0x7f.1`,
+/// `0177.0.0.1`, Darwin's `0x.0.0.1`) while TLS would verify it as a DNS
+/// name. `cache.42` is not one: its first label is not numeric.
+fn is_numeric_host(h : String) -> Bool {
+  let mut end = h.length()
+  if end > 0 && h.code_unit_at(end - 1) == 46 {
+    end = end - 1
+  }
+  let mut start = 0
+  while start < end {
+    let mut i = start
+    let mut hex = false
+    if h.code_unit_at(i) == 45 {
+      i = i + 1
+    }
+    if end - i >= 2 && h.code_unit_at(i) == 48 && (h.code_unit_at(i + 1) | 32) == 120 {
+      hex = true
+      i = i + 2
+    } else if i < end && h.code_unit_at(i) == 46 {
+      return false
+    }
+    while i < end && h.code_unit_at(i) != 46 {
+      let c = h.code_unit_at(i)
+      if !(c >= 48 && c <= 57) && !(hex && is_hex_digit(c)) {
+        return false
+      }
+      i = i + 1
+    }
+    start = i + 1
+  }
+  end > 0
+}
+
+/// The reference identity TLS checks the peer against, validated once for
+/// every backend before any connection or handshake. Which kind of identity
+/// is checked is decided here and in the backends' `inet_pton`, never by the
+/// TLS library: only a string that passes the IP syntax below is verified
+/// against IP SANs (OpenSSL: `X509_VERIFY_PARAM_set1_ip_asc`); everything
+/// else is verified as a DNS name through a DNS-only interface (OpenSSL:
+/// `X509_VERIFY_PARAM_set1_host`; `SSL_set1_host`, which lets OpenSSL guess,
+/// is never called), so what an OpenSSL version's own address parser would
+/// accept does not matter. The rules:
+/// - empty: refused (allowed only for `tls_wrap_fd` without verification);
+/// - a NUL, control character, space or DEL: refused (the backends receive a
+///   C string, which would end at a NUL);
+/// - with `:`: must be a bare IPv6 address in a stricter syntax than any
+///   backend's `inet_pton` (so every backend reads what passes as an IP
+///   address); brackets, zone ids and ports are refused;
+/// - otherwise its ASCII characters must be letters, digits, `.`, `-` or `_`
+///   (bytes above 0x7f pass unchanged);
+/// - a numeric-address candidate (see `is_numeric_host`) must be canonical
+///   dotted-quad IPv4: anything else numeric may be connected to an IP
+///   address by the resolver while it would be verified as a DNS name;
+/// - what remains is verified as a DNS name (`localhost`, `cache.42`,
+///   `0x7f.example`, `my-host.internal`, `_dmarc.example.com`).
+fn check_host(host : String, allow_empty : Bool) -> Result[Unit, String] {
+  let n = host.length()
+  if n == 0 {
+    if allow_empty {
+      return Ok(())
+    }
+    return Err("empty host name: verifying the peer needs the name it should have")
+  }
+  let mut colon = false
+  let mut bad = -1
+  let mut i = 0
+  while i < n {
+    let c = host.code_unit_at(i)
+    if c <= 32 || c == 127 {
+      return Err("host name contains a NUL, control character or space")
+    }
+    if c == 58 {
+      colon = true
+    } else if bad < 0 && c < 128 && !(c >= 48 && c <= 57) && !((c | 32) >= 97 && (c | 32) <= 122) &&
+    c != 46 && c != 45 && c != 95 {
+      bad = i
+    }
+    i = i + 1
+  }
+  if colon {
+    if is_ipv6_literal(host) {
+      return Ok(())
+    }
+    return Err(
+      "unsupported IPv6 host `" + host + "`: give the bare address (no brackets, zone id or port)",
+    )
+  }
+  if bad >= 0 {
+    return Err(
+      "host name contains `" + host.slice(bad, bad + 1) +
+      "`: ASCII in a host name is limited to letters, digits, `.`, `-` and `_`",
+    )
+  }
+  if is_numeric_host(host) && !is_canonical_ipv4_at(host, 0, n) {
+    return Err(
+      "ambiguous numeric host name `" + host +
+      "`: use a canonical IPv4 address (four decimal octets, no leading zeros) or a DNS name",
+    )
+  }
+  Ok(())
+}
+
+/// The host check alone (see `check_host`), as `tls_preflight` applies it for
+/// a connection.
+pub fn tls_check_host(host : String) -> Result[Unit, String] {
+  check_host(host, false)
+}
+
+/// Why a TLS client connection cannot start, found before any DNS, socket or
+/// fd operation (`tls_preflight`).
+pub enum TlsPreflightError {
+  /// The peer host name is refused (`tls_check_host`'s rules).
+  Host(String)
+  /// The configuration is invalid (`alpn`).
+  Config(String)
+  /// The TLS backend cannot make a client connection now: OpenSSL could not be
+  /// loaded (Linux), the macOS frameworks could not be opened, the JVM is not
+  /// registered or `verify_cert = false` was asked for (Android).
+  Unavailable(String)
+}
+
+/// The text of the error (what every connecting entry point returns).
+pub fn TlsPreflightError::message(self : TlsPreflightError) -> String {
+  match self {
+    TlsPreflightError::Host(m) => m
+    TlsPreflightError::Config(m) => m
+    TlsPreflightError::Unavailable(m) => m
+  }
+}
+
+/// The checks every entry point that connects or handshakes (`tls_connect*`,
+/// `tls_wrap_fd*`, `https_request`) runs first, before it resolves a name,
+/// opens a socket or touches the caller's fd: the host name, the
+/// configuration and the backend's readiness, in that order. For a caller
+/// that connects the socket itself (`std/fetch` does: a request std/tls would
+/// refuse never costs a DNS lookup or a TCP connect).
+pub fn tls_preflight(host : String, cfg : TlsConfig) -> Result[Unit, TlsPreflightError] {
+  let _ = preflight(host, cfg, false)?
+  Ok(())
+}
+
+/// `tls_preflight` with `allow_empty` (an empty host is accepted only by
+/// `tls_wrap_fd*` without verification); the encoded ALPN list.
+fn preflight(host : String, cfg : TlsConfig, allow_empty : Bool) -> Result[String, TlsPreflightError] {
+  match check_host(host, allow_empty) {
+    Ok(_) => ()
+    Err(e) => return Err(TlsPreflightError::Host(e))
+  }
+  let alpn_csv = match encode_alpn_csv(cfg.alpn) {
+    Ok(a) => a
+    Err(e) => return Err(TlsPreflightError::Config(e))
+  }
+  let err_buf = unsafe { ptr_alloc(512L) }
+  unsafe { ptr_write_i32(err_buf, 0L, 0) }
+  let rc = unsafe { c_tls_client_ready(if cfg.verify_cert { 1 } else { 0 }, err_buf, 512) }
+  let msg = unsafe { cstr_to_str(err_buf) }
+  unsafe { ptr_free(err_buf) }
+  if rc != 0 {
+    return Err(TlsPreflightError::Unavailable(if msg.length() > 0 { msg } else { "TLS unavailable" }))
+  }
+  Ok(alpn_csv)
+}
+
+/// `preflight` with its error as text.
+fn preflight_text(host : String, cfg : TlsConfig, allow_empty : Bool) -> Result[String, String] {
+  match preflight(host, cfg, allow_empty) {
+    Ok(a) => Ok(a)
+    Err(e) => Err(e.message())
+  }
+}
+
+/// Sets a fresh connection's timeouts. Cannot fail: every backend's
+/// `pion_tls_set_timeout` fails only for a NULL handle, and a handle the
+/// caller just got is not NULL; so an entry point never has to close the
+/// caller's fd after a successful handshake.
+fn apply_timeouts(conn : TlsConn, cfg : TlsConfig) -> Unit {
+  if cfg.read_timeout_ms > 0 || cfg.write_timeout_ms > 0 {
+    let _ = unsafe { c_tls_set_timeout(conn.handle, cfg.read_timeout_ms, cfg.write_timeout_ms) }
+    conn.write_timeout_ms.store(if cfg.write_timeout_ms > 0 { cfg.write_timeout_ms } else { 0 })
+  }
+}
+
+/// True when `s` contains a NUL, which would end the C string a backend gets.
+fn has_nul(s : String) -> Bool {
+  let mut i = 0
+  while i < s.length() {
+    if s.code_unit_at(i) == 0 {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+/// Connects to `host:port` over TCP (full DNS + IPv4/IPv6 resolution) and
+/// completes a TLS 1.2/1.3 handshake with SNI, optional connect/read/write
+/// timeouts, and optional ALPN protocol negotiation (`cfg`).
+///
+/// The TCP connect is `std/dial`'s (`tcp_connect_timeout`: Happy Eyeballs
+/// over every resolved address) followed by `tls_wrap_fd_with` with what is
+/// left of `connect_timeout_ms`, so connect failures read like `dial`'s
+/// (`connect to <host>:<port> failed: ...`). Exception: where the backend
+/// connects through the platform itself (Apple Network.framework,
+/// `tls_prefers_native_connect()`), the whole connect stays there.
+pub fn tls_connect_with(
+  w : World,
+  host : String,
+  port : Int,
+  cfg : TlsConfig,
+) -> Result[TlsConn, String] {
+  // Host, configuration and backend first: a connection that cannot work
+  // never costs a DNS lookup or a TCP connect.
+  let alpn_csv = preflight_text(host, cfg, false)?
+  if !tls_prefers_native_connect() {
+    let t0 = clock_monotonic_us()
+    let fd = match dial::tcp_connect_timeout(w, host, port, cfg.connect_timeout_ms) {
+      Ok(fd) => fd
+      Err(e) => return Err(e.message)
+    }
+    // The handshake gets what the connect left of the budget (at least 1 ms,
+    // so an exhausted budget still ends in a `timed out` error, not no limit).
+    let mut left = cfg.connect_timeout_ms
+    if left > 0 {
+      let spent = ((clock_monotonic_us() - t0) / 1000L).to_int()
+      left = if left - spent > 0 { left - spent } else { 1 }
+    }
+    match tls_wrap_fd_with(w, fd, host, port, TlsConfig::{ ..cfg, connect_timeout_ms: left }) {
+      Ok(c) => return Ok(c)
+      Err(e) => {
+        tcp_close(w, fd)
+        return Err(e)
+      }
+    }
+  }
+  let out_fd = unsafe { ptr_alloc(8L) }
+  unsafe { ptr_write_i32(out_fd, 0L, -1) }
+  let err_buf = unsafe { ptr_alloc(512L) }
+  unsafe { ptr_write_i32(err_buf, 0L, 0) }
+  let vflag = if cfg.verify_cert { 1 } else { 0 }
+  let alpn_ptr = if alpn_csv.length() > 0 { unsafe { alpn_csv.as_cstr() } } else { ptr_null() }
+  let h = unsafe {
+    c_tls_connect_ex(
+      host.as_cstr(),
+      port,
+      vflag,
+      cfg.connect_timeout_ms,
+      alpn_ptr,
+      out_fd,
+      err_buf,
+      512,
+    )
+  }
+  let fd = unsafe { ptr_read_i32(out_fd, 0L) }
+  unsafe { ptr_free(out_fd) }
+  if ptr_is_null(h) {
+    let msg = unsafe { cstr_to_str(err_buf) }
+    unsafe { ptr_free(err_buf) }
+    return Err(
+      if msg.length() > 0 {
+        msg
+      } else {
+        "TLS handshake with " + host + ":" + port.to_string() + " failed"
+      },
+    )
+  }
+  unsafe { ptr_free(err_buf) }
+  let conn = TlsConn::{
+    handle: h,
+    fd: fd,
+    host: host,
+    closed: AtomicInt::new(0),
+    write_timeout_ms: AtomicInt::new(0),
+    wake_token: unsafe { c_tls_wake_token_of(h) },
+  }
+  apply_timeouts(conn, cfg)
+  Ok(conn)
+}
+
+/// Connects to `host:port` over TCP (full DNS + IPv4/IPv6 resolution) and
+/// completes a TLS 1.2/1.3 handshake with SNI. With `verify_cert` the peer
+/// chain must verify against the system CA store (or `SSL_CERT_FILE`) and match
+/// `host`; without it any certificate is accepted.
+pub fn tls_connect(
+  w : World,
+  host : String,
+  port : Int,
+  verify_cert : Bool,
+) -> Result[TlsConn, String] {
+  tls_connect_with(
+    w,
+    host,
+    port,
+    TlsConfig::{
+      verify_cert: verify_cert,
+      connect_timeout_ms: 0,
+      read_timeout_ms: 0,
+      write_timeout_ms: 0,
+      alpn: [],
+    },
+  )
+}
+
+/// Upgrades an already-connected TCP socket `fd` (for example after an HTTP
+/// `CONNECT` or `SOCKS5` proxy handshake) to client-side TLS 1.2/1.3 with SNI
+/// set to `host` and optional certificate/hostname verification.
+///
+/// Ownership contract:
+/// - On `Ok(conn)`, `TlsConn` takes ownership of `fd` and closes it in
+///   `tls_close(w, conn)`.
+/// - On `Err(msg)`, `fd` is NOT closed; the caller retains ownership and is
+///   responsible for closing it.
+pub fn tls_wrap_fd(
+  w : World,
+  fd : Int,
+  host : String,
+  verify_cert : Bool,
+) -> Result[TlsConn, String] {
+  let _ = w
+  let _ = preflight_text(host, TlsConfig::{ ..tls_config_default(), verify_cert: verify_cert }, !verify_cert)?
+  let err_buf = unsafe { ptr_alloc(512L) }
+  unsafe { ptr_write_i32(err_buf, 0L, 0) }
+  let vflag = if verify_cert { 1 } else { 0 }
+  let h = unsafe { c_tls_wrap_fd(fd, host.as_cstr(), vflag, err_buf, 512) }
+  if ptr_is_null(h) {
+    let msg = unsafe { cstr_to_str(err_buf) }
+    unsafe { ptr_free(err_buf) }
+    return Err(
+      if msg.length() > 0 {
+        msg
+      } else {
+        "TLS handshake with " + host + " failed"
+      },
+    )
+  }
+  unsafe { ptr_free(err_buf) }
+  Ok(TlsConn::{
+    handle: h,
+    fd: fd,
+    host: host,
+    closed: AtomicInt::new(0),
+    write_timeout_ms: AtomicInt::new(0),
+    wake_token: unsafe { c_tls_wake_token_of(h) },
+  })
+}
+
+/// `tls_wrap_fd` with a configuration: `cfg.connect_timeout_ms` (`> 0`)
+/// bounds the handshake, `cfg.alpn` is offered, `cfg.verify_cert` as in
+/// `tls_connect_with`, and `cfg.read_timeout_ms` / `write_timeout_ms` are set
+/// once connected. `port` (`<= 0`: unknown) is the peer's port: the session
+/// cache key on Android and part of error messages. Same `fd` ownership as
+/// `tls_wrap_fd`: the connection owns it on `Ok`; on `Err` it stays the
+/// caller's, in the state it was passed in (Schannel, which cannot read a
+/// socket's blocking mode, hands it back blocking once it has switched it), and the caller closes it. A handshake past the
+/// deadline is an `Err` containing `timed out`.
+pub fn tls_wrap_fd_with(
+  w : World,
+  fd : Int,
+  host : String,
+  port : Int,
+  cfg : TlsConfig,
+) -> Result[TlsConn, String] {
+  // Before the fd is touched (an empty host only without verification).
+  let alpn_csv = preflight_text(host, cfg, !cfg.verify_cert)?
+  let err_buf = unsafe { ptr_alloc(512L) }
+  unsafe { ptr_write_i32(err_buf, 0L, 0) }
+  let vflag = if cfg.verify_cert { 1 } else { 0 }
+  let alpn_ptr = if alpn_csv.length() > 0 { unsafe { alpn_csv.as_cstr() } } else { ptr_null() }
+  let h = unsafe { c_tls_wrap_fd_ex(fd, host.as_cstr(), port, vflag, cfg.connect_timeout_ms, alpn_ptr, err_buf, 512) }
+  if ptr_is_null(h) {
+    let msg = unsafe { cstr_to_str(err_buf) }
+    unsafe { ptr_free(err_buf) }
+    return Err(if msg.length() > 0 { msg } else { "TLS handshake with " + host + " failed" })
+  }
+  unsafe { ptr_free(err_buf) }
+  let conn = TlsConn::{
+    handle: h,
+    fd: fd,
+    host: host,
+    closed: AtomicInt::new(0),
+    write_timeout_ms: AtomicInt::new(0),
+    wake_token: unsafe { c_tls_wake_token_of(h) },
+  }
+  apply_timeouts(conn, cfg)
+  Ok(conn)
+}
+
+/// `true` when `tls_connect_with` connects through the platform's own
+/// connection establishment (Apple Network.framework: Happy Eyeballs, VPN and
+/// proxy routing) and `tls_wrap_fd*` relays the socket through a loopback
+/// thread; `false` when both run over a plain socket (OpenSSL, Schannel,
+/// Android `SSLEngine`). Callers that can choose prefer `tls_connect_with`
+/// when this is `true`.
+pub fn tls_prefers_native_connect() -> Bool {
+  unsafe { c_tls_native_connect() } != 0
+}
+
+/// Negotiated protocol, e.g. `TLSv1.3` or `TLSv1.2`.
+pub fn tls_protocol(conn : TlsConn) -> String {
+  if tls_is_closed(conn) {
+    return ""
+  }
+  let buf = unsafe { ptr_alloc(64L) }
+  unsafe { ptr_write_i32(buf, 0L, 0) }
+  let n = unsafe { c_tls_protocol(conn.handle, buf, 64) }
+  let s = if n > 0 { unsafe { cstr_to_str(buf) } } else { "" }
+  unsafe { ptr_free(buf) }
+  s
+}
+
+/// Negotiated cipher suite, e.g. `TLS_AES_256_GCM_SHA384`.
+pub fn tls_cipher(conn : TlsConn) -> String {
+  if tls_is_closed(conn) {
+    return ""
+  }
+  let buf = unsafe { ptr_alloc(128L) }
+  unsafe { ptr_write_i32(buf, 0L, 0) }
+  let n = unsafe { c_tls_cipher(conn.handle, buf, 128) }
+  let s = if n > 0 { unsafe { cstr_to_str(buf) } } else { "" }
+  unsafe { ptr_free(buf) }
+  s
+}
+
+/// Negotiated ALPN application protocol, e.g. `h2` or `http/1.1` (`""` if none).
+/// The CSV ALPN interface accepts 1..255-byte non-empty ASCII protocol IDs
+/// without `,` or NUL (portable across OpenSSL, Apple, Windows, and Android
+/// `SSLEngine`/JSSE). OpenSSL, Windows Schannel, and Android `SSLEngine`
+/// preserve all 1..255 bytes; Apple `Network.framework` truncates reported ALPN
+/// metadata at 127 bytes inside `sec_protocol_metadata`.
+pub fn tls_alpn(conn : TlsConn) -> String {
+  if tls_is_closed(conn) {
+    return ""
+  }
+  let buf = unsafe { ptr_alloc(256L) }
+  unsafe { ptr_write_i32(buf, 0L, 0) }
+  let n = unsafe { c_tls_alpn(conn.handle, buf, 256) }
+  let s = if n > 0 { unsafe { cstr_to_str(buf) } } else { "" }
+  unsafe { ptr_free(buf) }
+  s
+}
+
+/// Sets default read and write timeouts in milliseconds (`<= 0` disables timeout).
+pub fn tls_set_timeout(
+  w : World,
+  conn : TlsConn,
+  read_timeout_ms : Int,
+  write_timeout_ms : Int,
+) -> Result[Unit, String] {
+  let _ = w
+  if tls_is_closed(conn) {
+    return Err("TLS set_timeout on closed connection")
+  }
+  if (unsafe { c_tls_set_timeout(conn.handle, read_timeout_ms, write_timeout_ms) }) != 0 {
+    return Err("TLS set_timeout failed")
+  }
+  conn.write_timeout_ms.store(if write_timeout_ms > 0 { write_timeout_ms } else { 0 })
+  Ok(())
+}
+
+/// Computes the remaining millisecond budget for the next 64 KiB write chunk, or
+/// the next read of a request: returns `0` when no timeout is configured, `> 0` remaining ms, or `-1`
+/// when `deadline_us` has already expired.
+fn remaining_timeout_ms(wt : Int, deadline_us : Int64) -> Int {
+  if wt <= 0 {
+    return 0
+  }
+  let rem_us = deadline_us - clock_monotonic_us()
+  if rem_us <= 0L {
+    return -1
+  }
+  let rem_ms = (rem_us + 999L) / 1000L
+  if rem_ms > 2147483647L {
+    2147483647
+  } else {
+    rem_ms.to_int()
+  }
+}
+
+/// Sends every byte of `data`; returns the number of bytes written.
+pub fn tls_write(w : World, conn : TlsConn, data : String) -> Result[Int, String] {
+  let _ = w
+  if tls_is_closed(conn) {
+    return Err("TLS write on closed connection")
+  }
+  let n = data.length()
+  if n == 0 {
+    return Ok(0)
+  }
+  let err_buf = unsafe { ptr_alloc(512L) }
+  unsafe { ptr_write_i32(err_buf, 0L, 0) }
+  let rc = unsafe { c_tls_write(conn.handle, data.as_cstr(), n, err_buf, 512) }
+  if rc != n {
+    let msg = unsafe { cstr_to_str(err_buf) }
+    unsafe { ptr_free(err_buf) }
+    return Err(if msg.length() > 0 { msg } else { "TLS write failed" })
+  }
+  unsafe { ptr_free(err_buf) }
+  Ok(n)
+}
+
+/// Sends every byte of `data` (binary-safe, bounded 64 KiB scratch buffer);
+/// returns the number of bytes written.
+pub fn tls_write_bytes(w : World, conn : TlsConn, data : Bytes) -> Result[Int, String] {
+  let _ = w
+  if tls_is_closed(conn) {
+    return Err("TLS write on closed connection")
+  }
+  let n = data.length()
+  if n == 0 {
+    return Ok(0)
+  }
+  let wt = conn.write_timeout_ms.load()
+  let deadline_us = if wt > 0 { clock_monotonic_us() + wt.to_int64() * 1000L } else { 0L }
+  let chunk_cap = if n < 65536 { n } else { 65536 }
+  let buf = unsafe { ptr_alloc(chunk_cap.to_int64()) }
+  let err_buf = unsafe { ptr_alloc(512L) }
+  unsafe { ptr_write_i32(err_buf, 0L, 0) }
+  let mut off = 0
+  while off < n {
+    let chunk_tmo = remaining_timeout_ms(wt, deadline_us)
+    if chunk_tmo < 0 {
+      unsafe { ptr_free(buf) }
+      unsafe { ptr_free(err_buf) }
+      return Err("TLS write timed out")
+    }
+    let rem = n - off
+    let take = if rem < chunk_cap { rem } else { chunk_cap }
+    unsafe { bytes_copy_to_ptr(data, off, buf, take) }
+    let rc = unsafe { c_tls_write_ex(conn.handle, buf, take, chunk_tmo, err_buf, 512) }
+    if rc != take {
+      let msg = unsafe { cstr_to_str(err_buf) }
+      unsafe { ptr_free(buf) }
+      unsafe { ptr_free(err_buf) }
+      return Err(if msg.length() > 0 { msg } else { "TLS write failed" })
+    }
+    off = off + take
+  }
+  unsafe { ptr_free(buf) }
+  unsafe { ptr_free(err_buf) }
+  Ok(n)
+}
+
+/// Sends every byte of immutable `ImmBytes` (binary-safe, bounded 64 KiB scratch).
+pub fn tls_write_imm_bytes(w : World, conn : TlsConn, data : ImmBytes) -> Result[Int, String] {
+  let _ = w
+  if tls_is_closed(conn) {
+    return Err("TLS write on closed connection")
+  }
+  let n = data.length()
+  if n == 0 {
+    return Ok(0)
+  }
+  let wt = conn.write_timeout_ms.load()
+  let deadline_us = if wt > 0 { clock_monotonic_us() + wt.to_int64() * 1000L } else { 0L }
+  let chunk_cap = if n < 65536 { n } else { 65536 }
+  let buf = unsafe { ptr_alloc(chunk_cap.to_int64()) }
+  let err_buf = unsafe { ptr_alloc(512L) }
+  unsafe { ptr_write_i32(err_buf, 0L, 0) }
+  let mut off = 0
+  while off < n {
+    let chunk_tmo = remaining_timeout_ms(wt, deadline_us)
+    if chunk_tmo < 0 {
+      unsafe { ptr_free(buf) }
+      unsafe { ptr_free(err_buf) }
+      return Err("TLS write timed out")
+    }
+    let rem = n - off
+    let take = if rem < chunk_cap { rem } else { chunk_cap }
+    unsafe { bytes_copy_to_ptr(data, off, buf, take) }
+    let rc = unsafe { c_tls_write_ex(conn.handle, buf, take, chunk_tmo, err_buf, 512) }
+    if rc != take {
+      let msg = unsafe { cstr_to_str(err_buf) }
+      unsafe { ptr_free(buf) }
+      unsafe { ptr_free(err_buf) }
+      return Err(if msg.length() > 0 { msg } else { "TLS write failed" })
+    }
+    off = off + take
+  }
+  unsafe { ptr_free(buf) }
+  unsafe { ptr_free(err_buf) }
+  Ok(n)
+}
+
+/// Sends every byte of a `BytesView` slice (bounded 64 KiB scratch).
+pub fn tls_write_bytes_view(w : World, conn : TlsConn, data : BytesView) -> Result[Int, String] {
+  let _ = w
+  if tls_is_closed(conn) {
+    return Err("TLS write on closed connection")
+  }
+  let n = data.length()
+  if n == 0 {
+    return Ok(0)
+  }
+  let wt = conn.write_timeout_ms.load()
+  let deadline_us = if wt > 0 { clock_monotonic_us() + wt.to_int64() * 1000L } else { 0L }
+  let chunk_cap = if n < 65536 { n } else { 65536 }
+  let scratch = Bytes::new(chunk_cap)
+  let err_buf = unsafe { ptr_alloc(512L) }
+  unsafe { ptr_write_i32(err_buf, 0L, 0) }
+  let mut off = 0
+  while off < n {
+    let chunk_tmo = remaining_timeout_ms(wt, deadline_us)
+    if chunk_tmo < 0 {
+      unsafe { ptr_free(err_buf) }
+      return Err("TLS write timed out")
+    }
+    let rem = n - off
+    let take = if rem < chunk_cap { rem } else { chunk_cap }
+    data.blit_to(scratch, off, 0, take)
+    let rc = unsafe { c_tls_write_ex(conn.handle, bytes_data_ptr(scratch), take, chunk_tmo, err_buf, 512) }
+    if rc != take {
+      let msg = unsafe { cstr_to_str(err_buf) }
+      unsafe { ptr_free(err_buf) }
+      return Err(if msg.length() > 0 { msg } else { "TLS write failed" })
+    }
+    off = off + take
+  }
+  unsafe { ptr_free(err_buf) }
+  Ok(n)
+}
+
+/// Sends every byte of an `ImmBytesView` slice (bounded 64 KiB scratch).
+pub fn tls_write_imm_bytes_view(
+  w : World,
+  conn : TlsConn,
+  data : ImmBytesView,
+) -> Result[Int, String] {
+  let _ = w
+  if tls_is_closed(conn) {
+    return Err("TLS write on closed connection")
+  }
+  let n = data.length()
+  if n == 0 {
+    return Ok(0)
+  }
+  let wt = conn.write_timeout_ms.load()
+  let deadline_us = if wt > 0 { clock_monotonic_us() + wt.to_int64() * 1000L } else { 0L }
+  let chunk_cap = if n < 65536 { n } else { 65536 }
+  let scratch = Bytes::new(chunk_cap)
+  let err_buf = unsafe { ptr_alloc(512L) }
+  unsafe { ptr_write_i32(err_buf, 0L, 0) }
+  let mut off = 0
+  while off < n {
+    let chunk_tmo = remaining_timeout_ms(wt, deadline_us)
+    if chunk_tmo < 0 {
+      unsafe { ptr_free(err_buf) }
+      return Err("TLS write timed out")
+    }
+    let rem = n - off
+    let take = if rem < chunk_cap { rem } else { chunk_cap }
+    data.blit_to(scratch, off, 0, take)
+    let rc = unsafe { c_tls_write_ex(conn.handle, bytes_data_ptr(scratch), take, chunk_tmo, err_buf, 512) }
+    if rc != take {
+      let msg = unsafe { cstr_to_str(err_buf) }
+      unsafe { ptr_free(err_buf) }
+      return Err(if msg.length() > 0 { msg } else { "TLS write failed" })
+    }
+    off = off + take
+  }
+  unsafe { ptr_free(err_buf) }
+  Ok(n)
+}
+
+/// Returns the transport cause of the last backend read or write. Query it
+/// immediately after the operation fails, before another read or write.
+pub fn tls_last_io_error(w : World, conn : TlsConn, msg : String) -> Option[ioerr::IoError] {
+  let _ = w
+  if tls_is_closed(conn) {
+    return None
+  }
+  let out_code = unsafe { ptr_alloc(4L) }
+  let kind = unsafe { c_tls_last_io_error(conn.handle, out_code) }
+  let code = unsafe { ptr_read_i32(out_code, 0L) }
+  unsafe { ptr_free(out_code) }
+  if kind > 0 {
+    Some(ioerr::with_code(ioerr::kind_from_code(kind), code, msg))
+  } else {
+    None
+  }
+}
+
+/// Reads up to `max_bytes` decrypted bytes, distinguishing `Data`, `Eof`,
+/// `Timeout`, `Woken`, and `Error`. `timeout_ms`: `> 0` per-call ms, `0` uses
+/// the connection default read timeout, `< 0` blocks indefinitely.
+pub fn tls_read_bytes_result(
+  w : World,
+  conn : TlsConn,
+  max_bytes : Int,
+  timeout_ms : Int,
+) -> TlsReadResult {
+  let _ = w
+  if tls_is_closed(conn) {
+    return TlsReadResult::Error("TLS read on closed connection")
+  }
+  if max_bytes <= 0 {
+    return TlsReadResult::Error("TLS read invalid max_bytes " + max_bytes.to_string())
+  }
+  let buf = unsafe { ptr_alloc((max_bytes + 8).to_int64()) }
+  let err_buf = unsafe { ptr_alloc(512L) }
+  unsafe { ptr_write_i32(err_buf, 0L, 0) }
+  let n = unsafe { c_tls_read_ex(conn.handle, buf, max_bytes, timeout_ms, err_buf, 512) }
+  if n > 0 {
+    let out = unsafe { bytes_from_ptr(buf, n) }
+    unsafe { ptr_free(buf) }
+    unsafe { ptr_free(err_buf) }
+    return TlsReadResult::Data(out)
+  }
+  unsafe { ptr_free(buf) }
+  if n == 0 {
+    unsafe { ptr_free(err_buf) }
+    return TlsReadResult::Eof
+  }
+  if n == -2 {
+    unsafe { ptr_free(err_buf) }
+    return TlsReadResult::Timeout
+  }
+  if n == -3 {
+    unsafe { ptr_free(err_buf) }
+    return TlsReadResult::Woken
+  }
+  let msg = unsafe { cstr_to_str(err_buf) }
+  unsafe { ptr_free(err_buf) }
+  TlsReadResult::Error(if msg.length() > 0 { msg } else { "TLS read failed" })
+}
+
+/// Reads up to `max_bytes` decrypted bytes as a `String`, distinguishing
+/// `Data`, `Eof`, `Timeout`, `Woken`, and `Error`.
+pub fn tls_read_result(
+  w : World,
+  conn : TlsConn,
+  max_bytes : Int,
+  timeout_ms : Int,
+) -> TlsTextReadResult {
+  match tls_read_bytes_result(w, conn, max_bytes, timeout_ms) {
+    TlsReadResult::Data(b) => TlsTextReadResult::Data(b.to_string())
+    TlsReadResult::Eof => TlsTextReadResult::Eof
+    TlsReadResult::Timeout => TlsTextReadResult::Timeout
+    TlsReadResult::Woken => TlsTextReadResult::Woken
+    TlsReadResult::Error(e) => TlsTextReadResult::Error(e)
+  }
+}
+
+/// Returns a `Send` `TlsWaker` bound to `conn` so another thread can wake a
+/// blocked (or upcoming) `tls_read*` via `tls_waker_wake`. Preserves `conn`'s
+/// unique ownership so `conn` may still be moved into a worker thread via
+/// `spawn(..., move conn)`.
+pub fn tls_waker(conn : TlsConn) -> TlsWaker {
+  TlsWaker::{ token: conn.wake_token }
+}
+
+/// Wakes a blocked (or upcoming) `tls_read*` on the connection associated with
+/// `waker`, causing it to return `Woken` while leaving the TLS session intact
+/// and reusable. Safe to call from any thread and synchronized against
+/// `tls_close`. Returns `true` if signaled, `false` if already closed or on OS
+/// error. Does not interrupt `tls_write*`.
+pub fn tls_waker_wake(w : World, waker : TlsWaker) -> Bool {
+  let _ = w
+  if waker.token <= 0L {
+    return false
+  }
+  unsafe { c_tls_wake_token(waker.token) } == 0
+}
+
+/// Convenience wrapper for `tls_waker_wake(w, tls_waker(conn))`.
+pub fn tls_wake(w : World, conn : TlsConn) -> Bool {
+  tls_waker_wake(w, TlsWaker::{ token: conn.wake_token })
+}
+
+/// Reads up to `max_bytes` decrypted bytes; returns an empty `Bytes` on EOF, timeout, wake, or error.
+pub fn tls_read_bytes(w : World, conn : TlsConn, max_bytes : Int) -> Bytes {
+  if max_bytes <= 0 {
+    return Bytes::new(0)
+  }
+  match tls_read_bytes_result(w, conn, max_bytes, 0) {
+    TlsReadResult::Data(b) => b
+    _ => Bytes::new(0)
+  }
+}
+
+/// Reads up to `max_bytes` decrypted bytes as a `String`; `""` at end of stream, timeout, wake, or error.
+pub fn tls_read(w : World, conn : TlsConn, max_bytes : Int) -> String {
+  let b = tls_read_bytes(w, conn, max_bytes)
+  if b.length() == 0 {
+    ""
+  } else {
+    b.to_string()
+  }
+}
+
+/// Closes the TLS session and underlying socket (idempotent).
+/// It waits until the peer's system has acknowledged what was written, but only
+/// for about 500 ms. A Linux server waits only when it left data from the client
+/// unread, so that a slow client does not hold it up. The waits of several closes in
+/// one thread add up.
+///
+/// On Linux, Android and Windows a peer still receiving then loses the rest. On macOS
+/// and iOS the rest goes out in the background, and a process that exits waits for
+/// it. A peer whose system takes less than 16 KB in 60 s, or in 5 s once the
+/// process exits, gets a connection reset instead of the clean end. The system may
+/// take nothing for many seconds while the peer still reads what it holds, so a peer
+/// that reads slowly can lose the end of the stream too, above all when the process
+/// exits. Peers that do not read hold an exit up for 5 to 10 s, all together; while
+/// they do read there is no fixed limit. A panic or a signal that ends the process
+/// does not wait. The background holds 256 connections; one more resets the one whose
+/// peer has taken nothing for longest.
+///
+/// If the peer sends more after the close, it may lose the end of what was written
+/// (and some TLS libraries read nothing more once a write has failed, although their
+/// system has the rest). Two common cases:
+/// - a server answers before the whole request body has arrived;
+/// - the client sends while it receives: HTTP/2, WebSocket, or a next request that it
+///   did not wait to send.
+///
+/// To avoid it, read the request to its end before closing, or read until the peer
+/// closes. A client reads the response to its end.
+///
+/// Synchronizes with any concurrent `tls_waker_wake` before freeing the
+/// backend handle.
+pub fn tls_close(w : World, conn : TlsConn) -> Unit {
+  let _ = w
+  if conn.closed.fetch_add(1) == 0 && !ptr_is_null(conn.handle) {
+    unsafe { c_tls_close(conn.handle) }
+  }
+}
+
+/// Reads one HTTP message (request if `is_request`, else response) from `conn`
+/// in O(N) total copies via `http::HttpFramer`.
+fn tls_read_http_raw(w : World, conn : TlsConn, is_request : Bool, timeout_ms : Int) -> Result[String, String] {
+  let until = clock_monotonic_us() + timeout_ms.to_int64() * 1000L
+  let framer = http::http_framer_new(is_request)
+  while true {
+    let left = remaining_timeout_ms(timeout_ms, until)
+    if left < 0 {
+      return Err("TLS read timed out")
+    }
+    let chunk = match tls_read_result(w, conn, 65536, left) {
+      TlsTextReadResult::Data(s) => s
+      TlsTextReadResult::Eof => break
+      TlsTextReadResult::Timeout => return Err("TLS read timed out")
+      TlsTextReadResult::Woken => return Err("TLS read woken")
+      TlsTextReadResult::Error(e) => return Err(e)
+    }
+    match http::http_framer_feed(framer, chunk) {
+      http::HttpFrameStep::NeedMore => ()
+      http::HttpFrameStep::Complete(raw, _) => return Ok(raw)
+      http::HttpFrameStep::Error(e) => return Err(e)
+    }
+  }
+  match http::http_framer_finish_eof(framer) {
+    http::HttpEof::Empty =>
+    Err(
+      if is_request {
+        "connection closed before request"
+      } else {
+        "connection closed before response"
+      },
+    )
+    http::HttpEof::Complete(raw) => Ok(raw)
+    http::HttpEof::Truncated(raw) => Ok(raw)
+  }
+}
+
+/// Blocking HTTPS/1.1 call (`std/http` framing over `tls_connect`): send one
+/// request with `Connection: close`, read one response (content-length,
+/// chunked, or until the server closes), close.
+pub fn https_request(
+  w : World,
+  host : String,
+  port : Int,
+  method : String,
+  path : String,
+  body : String,
+  verify_cert : Bool,
+) -> Result[http::HttpResponse, String] {
+  let conn = tls_connect(w, host, port, verify_cert)?
+  let req = http::format_request(method, host, port, path, body)
+  match tls_write(w, conn, req) {
+    Ok(_) => ()
+    Err(e) => {
+      tls_close(w, conn)
+      return Err(e)
+    }
+  }
+  let raw = match tls_read_http_raw(w, conn, false, 0) {
+    Ok(r) => r
+    Err(e) => {
+      tls_close(w, conn)
+      return Err(e)
+    }
+  }
+  tls_close(w, conn)
+  http::parse_response(raw)
+}
+
+/// Checks `tls_listen` arguments before anything is allocated.
+fn check_listen_args(port : Int, cert_pem : String, key_pem : String) -> Result[Unit, String] {
+  if port < 0 || port > 65535 {
+    return Err("invalid port " + port.to_string() + " (want 0..65535)")
+  }
+  if cert_pem.length() == 0 {
+    return Err("missing certificate chain file (PEM)")
+  }
+  if key_pem.length() == 0 {
+    return Err("missing private key file (PEM)")
+  }
+  Ok(())
+}
+
+/// The backends get C strings: a NUL would cut the bind address or a path
+/// short, so it is refused before anything is allocated.
+fn check_listen_strings(host : String, cert_pem : String, key_pem : String) -> Result[Unit, String] {
+  if has_nul(host) || has_nul(cert_pem) || has_nul(key_pem) {
+    return Err("listen address or certificate / key path contains a NUL")
+  }
+  Ok(())
+}
+
+/// Listens on `host:port` (`""` = any address, port 0 = ephemeral) as a TLS
+/// 1.2/1.3 server presenting the PEM certificate chain `cert_pem` with the PEM
+/// private key `key_pem` and advertising optional ALPN protocols `alpn`.
+pub fn tls_listen_with_alpn(
+  w : World,
+  host : String,
+  port : Int,
+  cert_pem : String,
+  key_pem : String,
+  alpn : Array[String],
+) -> Result[TlsListener, String] {
+  let _ = w
+  check_listen_args(port, cert_pem, key_pem)?
+  check_listen_strings(host, cert_pem, key_pem)?
+  let alpn_csv = encode_alpn_csv(alpn)?
+  let out_fd = unsafe { ptr_alloc(8L) }
+  let out_port = unsafe { ptr_alloc(8L) }
+  unsafe { ptr_write_i32(out_fd, 0L, -1) }
+  unsafe { ptr_write_i32(out_port, 0L, 0) }
+  let err_buf = unsafe { ptr_alloc(512L) }
+  unsafe { ptr_write_i32(err_buf, 0L, 0) }
+  let alpn_ptr = if alpn_csv.length() > 0 { unsafe { alpn_csv.as_cstr() } } else { ptr_null() }
+  let lh = unsafe {
+    c_tls_listen_ex(
+      host.as_cstr(),
+      port,
+      cert_pem.as_cstr(),
+      key_pem.as_cstr(),
+      alpn_ptr,
+      out_fd,
+      out_port,
+      err_buf,
+      512,
+    )
+  }
+  let fd = unsafe { ptr_read_i32(out_fd, 0L) }
+  let bound_port = unsafe { ptr_read_i32(out_port, 0L) }
+  unsafe { ptr_free(out_fd) }
+  unsafe { ptr_free(out_port) }
+  if lh == 0L {
+    let msg = unsafe { cstr_to_str(err_buf) }
+    unsafe { ptr_free(err_buf) }
+    return Err(
+      if msg.length() > 0 {
+        msg
+      } else {
+        "listen on " + host + ":" + port.to_string() + " failed"
+      },
+    )
+  }
+  unsafe { ptr_free(err_buf) }
+  Ok(TlsListener::{ id: lh, fd: fd, port: bound_port, closed: AtomicInt::new(0) })
+}
+
+/// Listens on `host:port` (`""` = any address, port 0 = ephemeral) as a TLS
+/// 1.2/1.3 server presenting the PEM certificate chain `cert_pem` with the PEM
+/// private key `key_pem`.
+pub fn tls_listen(
+  w : World,
+  host : String,
+  port : Int,
+  cert_pem : String,
+  key_pem : String,
+) -> Result[TlsListener, String] {
+  tls_listen_with_alpn(w, host, port, cert_pem, key_pem, [])
+}
+
+/// Accepts the next TCP connection and completes its server-side TLS
+/// handshake, which has 10 s in all. A failed or late handshake (a client that
+/// rejected the certificate, a non-TLS peer, one that says nothing) closes that
+/// connection and returns `Err`; the listener stays usable. Only an `Err` about
+/// the listener itself, such as a closed one, starts its message with `accept`.
+/// A connection that is gone before it was accepted is skipped, and while the
+/// process is out of descriptors or memory the call tries again every 100 ms.
+///
+/// The calling thread does all of this, so one silent client holds it for 10 s.
+/// A server lets several threads share the listener, each accepting, serving
+/// and closing one connection after the other:
+///
+/// ```
+/// spawn(s, fn() -> Unit { serve(world, listener) })  // N times
+/// ```
+///
+/// N threads withstand N - 1 such clients. When all of them are busy, about
+/// 128 new connections wait (256 on macOS), and a client that keeps N silent connections open
+/// makes everyone else wait. Reads have no limit of their own: a public server
+/// uses `tls_read_http_request_timeout`, or `tls_set_timeout`, for each connection.
+pub fn tls_accept(w : World, listener : TlsListener) -> Result[TlsConn, String] {
+  let _ = w
+  if tls_listener_is_closed(listener) {
+    return Err("accept on closed listener")
+  }
+  let out_fd = unsafe { ptr_alloc(8L) }
+  unsafe { ptr_write_i32(out_fd, 0L, -1) }
+  let sni_buf = unsafe { ptr_alloc(256L) }
+  unsafe { ptr_write_i32(sni_buf, 0L, 0) }
+  let err_buf = unsafe { ptr_alloc(512L) }
+  unsafe { ptr_write_i32(err_buf, 0L, 0) }
+  let h = unsafe { c_tls_accept(listener.id, out_fd, sni_buf, 256, err_buf, 512) }
+  let fd = unsafe { ptr_read_i32(out_fd, 0L) }
+  unsafe { ptr_free(out_fd) }
+  if ptr_is_null(h) {
+    let msg = unsafe { cstr_to_str(err_buf) }
+    unsafe { ptr_free(sni_buf) }
+    unsafe { ptr_free(err_buf) }
+    return Err(if msg.length() > 0 { msg } else { "TLS server handshake failed" })
+  }
+  let host = unsafe { cstr_to_str(sni_buf) }
+  unsafe { ptr_free(sni_buf) }
+  unsafe { ptr_free(err_buf) }
+  Ok(TlsConn::{
+    handle: h,
+    fd: fd,
+    host: host,
+    closed: AtomicInt::new(0),
+    write_timeout_ms: AtomicInt::new(0),
+    wake_token: unsafe { c_tls_wake_token_of(h) },
+  })
+}
+
+/// Closes the TLS listener (idempotent), from any thread. It does not wait for
+/// the threads in `tls_accept`: each returns `Err` at once, also from the middle
+/// of a handshake. Connections that were accepted before are not touched.
+pub fn tls_listener_close(w : World, listener : TlsListener) -> Unit {
+  let _ = w
+  if listener.closed.fetch_add(1) == 0 {
+    unsafe { c_tls_listener_close(listener.id) }
+  }
+}
+
+/// Reads one HTTP/1.x request (head plus `content-length` or chunked body, at
+/// most `http::MAX_MESSAGE_BYTES`) from a TLS connection and parses it. It waits
+/// without a limit for a client that sends nothing, or a byte now and then:
+/// a public server uses `tls_read_http_request_timeout`.
+pub fn tls_read_http_request(w : World, conn : TlsConn) -> Result[http::HttpRequest, String] {
+  tls_read_http_request_timeout(w, conn, 0)
+}
+
+/// `tls_read_http_request` with `timeout_ms` (`<= 0`: no limit) for the whole
+/// request, however many pieces it arrives in. Past it the `Err` contains `timed
+/// out`; what was read is lost, so close the connection.
+pub fn tls_read_http_request_timeout(w : World, conn : TlsConn, timeout_ms : Int) -> Result[http::HttpRequest, String] {
+  let raw = tls_read_http_raw(w, conn, true, timeout_ms)?
+  http::parse_request(raw)
+}
+
+/// Writes one response with `Content-Length` and `Connection: close`; returns
+/// the number of bytes written.
+pub fn tls_write_http_response(
+  w : World,
+  conn : TlsConn,
+  status : Int,
+  content_type : String,
+  body : String,
+) -> Result[Int, String] {
+  if status < 100 || status > 599 {
+    return Err("invalid HTTP status " + status.to_string())
+  }
+  let resp = http::HttpResponse::{
+    status: status,
+    status_text: http::status_text_for(status),
+    content_type: content_type,
+    body: body,
+  }
+  tls_write(w, conn, http::format_response(resp))
+}

@@ -1,0 +1,2575 @@
+///| Caller-stack `sret` helpers for concrete non-packed `val struct`s (1..=16 fields).
+
+///| Signature-only sret predicate for concrete non-packed `val struct`s
+///| (> 8 B, 1..=16 fields, scalar or RC fields).
+fn qbe_sret_val_struct_info(g : QbeGen, ty : Ty) -> Option[StructInfo] {
+  let rt = subst_ty(ty, g.cur_type_subst)
+  match rt {
+    TStruct(sname, sargs) => {
+      if ty_has_unresolved(rt) || qbe_ty_has_param(rt) || qbe_is_packed_val_ty(g, rt) {
+        return None
+      }
+      match pir_lookup_struct_info_inst(g, sname, sargs) {
+        Some(si) => {
+          let n = si.field_names.length()
+          if !si.decl.is_val || n < 1 || n > 16 {
+            return None
+          }
+          let mut i = 0
+          while i < n {
+            if si.field_muts[i] {
+              return None
+            }
+            i = i + 1
+          }
+          Some(si)
+        }
+        None => None
+      }
+    }
+    _ => None
+  }
+}
+
+///|
+fn qbe_ty_is_sret_val_struct(g : QbeGen, ty : Ty) -> Bool {
+  match qbe_sret_val_struct_info(g, ty) {
+    Some(_) => true
+    None => false
+  }
+}
+
+///|
+fn qbe_sret_val_struct_pod(g : QbeGen, ty : Ty) -> Option[StructInfo] {
+  let si = match qbe_sret_val_struct_info(g, ty) {
+    Some(info) => info
+    None => return None
+  }
+  for ft in si.field_tys {
+    if ft is TUnit || pir_needs_rc(g, ft) { return None }
+  }
+  Some(si)
+}
+
+///| Only a direct payload variable is copied in full by the wide return path.
+fn qbe_wide_ok_ctor_var(g : QbeGen, e : LExpr) -> String {
+  match e {
+    LCtor(_, vn, args, cty) if args.length() == 1 &&
+      (((vn == "Ok" || vn == "Some") && qbe_sret_wide_tuple_elems(g, cty) is Some(_)) ||
+        (vn == "Ok" && qbe_sret_wide_opt_inner(g, cty) is Some(_))) =>
+      match args[0] { LVar(an, _) => an; _ => "" }
+    _ => ""
+  }
+}
+
+///| Return copy mode for callee parameter noescape:
+///|   0 = none, 1 = wide Result/Option[POD val struct], 2 = sret val struct.
+fn qbe_ret_copy_mode(g : QbeGen, key : String, ret_ty : Ty) -> Int {
+  if !starts_with_str(key, "fn:") { return 0 }
+  if qbe_sret_wide_tuple_elems(g, ret_ty) is Some(_) { return 1 }
+  if qbe_sret_val_struct_info(g, ret_ty) is Some(_) { return 2 }
+  0
+}
+
+///| Returns the variable name if `e` copies it into `%__sret` without escaping under `mode`.
+fn qbe_ret_copy_var(g : QbeGen, e : LExpr, mode : Int) -> String {
+  if mode == 1 { qbe_wide_ok_ctor_var(g, e) }
+  else if mode == 2 { match e { LVar(vn, _) => vn; _ => "" } }
+  else { "" }
+}
+
+///| Returns true iff `blk` contains a `return` statement copying a param in `pnames` via `ret_copy`.
+fn qbe_block_has_ret_copy_return(g : QbeGen, blk : LBlock, ret_copy : Int, pnames : Array[String]) -> Bool {
+  for st in blk.stmts {
+    match st {
+      LSReturn(e) =>
+        if str_arr_contains(pnames, qbe_ret_copy_var(g, e, ret_copy)) { return true }
+      LSIf(_, tb, eb, _, _) =>
+        if qbe_block_has_ret_copy_return(g, tb, ret_copy, pnames) ||
+          qbe_block_has_ret_copy_return(g, eb, ret_copy, pnames) { return true }
+      LSMatch(_, _, arms, _, _) => {
+        for arm in arms {
+          if qbe_block_has_ret_copy_return(g, arm.body, ret_copy, pnames) { return true }
+        }
+      }
+      LSLoop(body) =>
+        if qbe_block_has_ret_copy_return(g, body, ret_copy, pnames) { return true }
+      _ => ()
+    }
+  }
+  false
+}
+
+///| True iff `lfn` copies an immutable stack-aggregate param into `%__sret` via `ret_copy` (must not inline).
+fn qbe_lfn_uses_ret_copy_param(g : QbeGen, key : String, lfn : LFnDef) -> Bool {
+  let ret_copy = qbe_ret_copy_mode(g, key, lfn.ret_ty)
+  if ret_copy == 0 { return false }
+  let pnames : Array[String] = []
+  for p in lfn.params {
+    if !p.is_mut && p.name.length() > 0 && pir_ty_is_stack_agg_param(g, p.ty) { pnames.push(p.name) }
+  }
+  if pnames.length() == 0 { return false }
+  (match lfn.body.tail {
+    Some(te) => str_arr_contains(pnames, qbe_ret_copy_var(g, te, ret_copy))
+    None => false
+  }) || qbe_block_has_ret_copy_return(g, lfn.body, ret_copy, pnames)
+}
+
+///| True iff `vn` is an immutable parameter of a concrete non-generic fn returning an sret val struct.
+fn qbe_is_sret_val_copy_param(pe : PirEmit, vn : String) -> Bool {
+  if pe.g.in_mono_body || pe.g.cur_tparams.length() > 0 { return false }
+  for p in pe.lfn.params { if p.name == vn { return !p.is_mut } }
+  false
+}
+
+///|
+fn qbe_is_mut_pod_var(pe : PirEmit, name : String) -> Bool {
+  name.length() > 0 && pe.mut_vars.contains(name) && pe.noescape_local_aggs.contains(name)
+}
+
+///|
+fn qbe_build_mut_pod_excl(
+  mut_vars : Map[String, Bool],
+  outer_params : Array[String],
+  mut_param_set : Map[String, Bool],
+  borrowed_mut_vars : Map[String, Bool],
+) -> Map[String, Bool] {
+  let excl : Map[String, Bool] = Map([])
+  if mut_vars.length() > 0 {
+    for pn in outer_params { excl.set(pn, true) }
+    for k in mut_param_set.keys() { excl.set(k, true) }
+    for k in borrowed_mut_vars.keys() { excl.set(k, true) }
+  }
+  excl
+}
+
+///| Allocate (once, at function entry) the immortal stack slot for a non-escaping `mut` POD val struct.
+fn qbe_mut_pod_slot(pe : PirEmit, name : String, ty : Ty) -> (String, Int) {
+  let g = pe.g
+  let si = match qbe_sret_val_struct_pod(g, ty) { Some(s) => s; None => return ("", 0) }
+  let bytes = si.field_names.length() * 8
+  match pe.ssa_vals.get(name) {
+    Some(obj) => (obj, bytes)
+    None => {
+      let body = g.fn_body
+      g.fn_body = g.fn_allocs
+      let obj = pir_alloc_stack_immortal_obj(g, bytes, 4, 11)
+      g.fn_body = body
+      g.immortal_regs.set(obj, true)
+      pe.ssa_vals.set(name, obj)
+      pe.slot_tys.set(name, ty)
+      (obj, bytes)
+    }
+  }
+}
+
+///| Store an expression into a POD val struct stack slot (field-wise for `LStruct`, else `blit`).
+fn qbe_emit_pod_slot_store(pe : PirEmit, obj : String, bytes : Int, ty : Ty, e : LExpr) -> Unit {
+  let g = pe.g
+  match e {
+    LStruct(_, fvals, _) => {
+      let si = match qbe_sret_val_struct_pod(g, ty) { Some(s) => s; None => return }
+      if fvals.length() != si.field_tys.length() { return }
+      let temps : Array[(String, Ty)] = []
+      let regs : Array[String] = []
+      let mut i = 0
+      while i < fvals.length() {
+        regs.push(qbe_coerce_val(g, pir_emit_expr_borrowed(pe, fvals[i], temps), si.field_tys[i]))
+        i = i + 1
+      }
+      i = 0
+      while i < regs.length() {
+        qbe_store_heap_slot(g, regs[i], pir_off_ptr(g, obj, i * 8), si.field_tys[i])
+        i = i + 1
+      }
+      pir_drop_temps(pe, temps)
+    }
+    _ => {
+      let temps : Array[(String, Ty)] = []
+      let reg = qbe_coerce_val(g, pir_emit_expr_borrowed(pe, e, temps), ty)
+      if reg != obj { qbe_emit(g, "blit " + reg + ", " + obj + ", " + bytes.to_string()) }
+      pir_drop_temps(pe, temps)
+    }
+  }
+}
+
+///| Store an expression into a `mut` POD val struct stack slot.
+fn qbe_emit_mut_pod_store(pe : PirEmit, name : String, ty : Ty, e : LExpr) -> Unit {
+  let (obj, bytes) = qbe_mut_pod_slot(pe, name, ty)
+  if obj.length() == 0 { return }
+  match e {
+    LVar(vn, _) if vn == name => ()
+    _ => qbe_emit_pod_slot_store(pe, obj, bytes, ty, e)
+  }
+}
+
+///| Store a call result into a `mut` POD val struct stack slot (no-op when sret already wrote `obj`).
+fn qbe_store_mut_pod_val(pe : PirEmit, name : String, ty : Ty, res : QbeVal) -> Unit {
+  let (obj, bytes) = qbe_mut_pod_slot(pe, name, ty)
+  if obj.length() == 0 { return }
+  let g = pe.g
+  let reg = qbe_coerce_val(g, res, ty)
+  if reg != obj {
+    qbe_emit(g, "blit " + reg + ", " + obj + ", " + bytes.to_string())
+    if pir_needs_rc(g, res.ty) && !g.immortal_regs.contains(reg) { qbe_rc_dec(g, reg, res.ty) }
+  }
+}
+
+///|
+fn qbe_call_mentions_var(callee : LCallee, args : Array[LArg], name : String) -> Bool {
+  match callee { CClosure(ce) if l_expr_mentions(ce, name) => return true; _ => () }
+  for a in args {
+    match a { AVal(e) | AMut(e) if l_expr_mentions(e, name) => return true; _ => () }
+  }
+  false
+}
+
+///| Choose `%__sret` target for a val struct call; self-aliased `mut` POD writes to a temp slot then blits.
+fn qbe_prepare_sret_val_call(
+  pe : PirEmit,
+  is_assign : Bool,
+  dest : String,
+  ty : Ty,
+  si : StructInfo,
+  callee : LCallee,
+  args : Array[LArg],
+) -> (String, Bool, String, Int) {
+  let g = pe.g
+  if qbe_is_mut_pod_var(pe, dest) && pe.rc_scopes.length() > 0 {
+    let (mobj, mbytes) = qbe_mut_pod_slot(pe, dest, ty)
+    if qbe_call_mentions_var(callee, args, dest) {
+      let tmp = qbe_alloc_sret_agg_stack_slot(g, si.field_tys, pe.rc_scopes.length() - 1)
+      (tmp, true, mobj, mbytes)
+    } else {
+      (mobj, true, "", 0)
+    }
+  } else if !is_assign && dest.length() > 0 && pe.noescape_local_aggs.contains(dest) && pe.rc_scopes.length() > 0 {
+    (qbe_alloc_sret_agg_stack_slot(g, si.field_tys, pe.rc_scopes.length() - 1), true, "", 0)
+  } else if dest.length() == 0 {
+    (qbe_alloc_raw_stack_buf(g, si.field_names.length() * 8), false, "", 0)
+  } else if callee is CItem(key, _, _) && qbe_sret_callee_may_pass(g, pe.lg, key) {
+    ("0", false, "", 0)
+  } else {
+    (qbe_alloc_sret_val_struct_box(g, si), false, "", 0)
+  }
+}
+
+///|
+/// Whether the `val struct` function `item` of `pkg` takes a null result slot.
+/// Callers that miss its row pass a slot, which every such function accepts.
+fn qbe_sret_fn_may_pass(g : QbeGen, pkg : String, item : String, tc : TypeChecker, fd : FnDecl) -> Bool {
+  if pkg != g.tc.pkg_name { return sig_xpkg_ret_may_pass(tc, item) }
+  if pkg_asks_for(g, pir_get_lg(g), pkg, fd) is Some(a) {
+    return pkg_ask_may_pass(a, item, fd)
+  }
+  match g.unit_fn_effects.get(item) {
+    Some(eff) => eff.ret_pass
+    None => pir_same_file_allowed(g, pkg, item) && fn_ret_may_pass(fd)
+  }
+}
+
+///|
+fn qbe_sret_callee_may_pass(g : QbeGen, lg : LG, key : String) -> Bool {
+  match pir_lookup_citem_fn(g, lg, key) {
+    Some((pkg, item, tc, fi)) => qbe_sret_fn_may_pass(g, pkg, item, tc, fi.decl)
+    None => false
+  }
+}
+
+///|
+fn qbe_fn_value_may_pass(g : QbeGen, finfo : FnInfo, decl_pkg : String) -> Bool {
+  let pkg = if decl_pkg == "" { g.tc.pkg_name } else { decl_pkg }
+  match lg_tc(pir_get_lg(g), pkg) {
+    Some(tc) => qbe_sret_fn_may_pass(g, pkg, stub_fn_key(finfo.decl), tc, finfo.decl)
+    None => false
+  }
+}
+
+///|
+fn qbe_finish_sret_val_call_mut(
+  pe : PirEmit,
+  sret_val_stack : Bool,
+  dest : String,
+  sret_target : String,
+  r : String,
+  ret_ty : Ty,
+  sret_mut_copy : String,
+  sret_mut_bytes : Int,
+) -> QbeVal {
+  let sv = qbe_finish_sret_val_struct_call(pe, sret_val_stack, dest, sret_target, r, ret_ty)
+  if sret_mut_copy.length() > 0 {
+    let g = pe.g
+    qbe_emit(g, "blit " + sret_target + ", " + sret_mut_copy + ", " + sret_mut_bytes.to_string())
+    let pool = g.sret_res_pool
+    let mut i = 0
+    while i < pool.length() {
+      if pool[i].0 == sret_target { pool[i] = (pool[i].0, pool[i].1, pool[i].2, -1); break }
+      i = i + 1
+    }
+    qval(sret_mut_copy, ret_ty)
+  } else {
+    sv
+  }
+}
+
+///| Record an escape-propagation edge when a POD/wide-branch `LSIf`/`LSMatch` branch tail forwards `LVar(tv)` (or `Ok`/`Some(LVar(tv))`) into `mdest`.
+fn qbe_pod_branch_body(g : QbeGen, mdest : String, mty : Ty, br : LBlock, cands : Map[String, Bool]) -> LBlock {
+  if mdest.length() > 0 {
+    let is_pod_val = cands.get(mdest).unwrap_or(false) && qbe_sret_val_struct_pod(g, mty) is Some(_)
+    let is_wide_br = cands.get(mdest) == Some(false) && qbe_wide_branch_elems(g, mty) is Some(_)
+    if is_pod_val || is_wide_br {
+      match br.tail {
+        Some(LVar(tv, _)) => {
+          if tv != mdest { cands.set((if is_wide_br { "\t" } else { " " }) + mdest + " " + tv, true) }
+          return LBlock::{ stmts: br.stmts, tail: None }
+        }
+        Some(LCtor(_, vn, args, _)) if is_wide_br && (vn == "Ok" || vn == "Some") && args.length() == 1 =>
+          match args[0] {
+            LVar(tv, _) => {
+              if tv != mdest { cands.set("\t" + mdest + " " + tv, true) }
+              return LBlock::{ stmts: br.stmts, tail: None }
+            }
+            _ => ()
+          }
+        _ => ()
+      }
+    }
+  }
+  br
+}
+
+///| Collect non-escaping `mut` POD val struct local candidates (single decl, uniform POD type, no `&mut`/capture/shadow).
+fn qbe_collect_mut_pod_cands(
+  g : QbeGen,
+  blk : LBlock,
+  mut_vars : Map[String, Bool],
+  excl : Map[String, Bool],
+  var_tys : Map[String, Ty],
+  cand_order : Array[String],
+  raw_cands : Map[String, Bool],
+) -> Unit {
+  if mut_vars.length() == 0 || var_tys.length() == 0 { return }
+  let seen_ty : Map[String, String] = Map([])
+  let decl_cnt : Map[String, Int] = Map([])
+  let bad : Map[String, Bool] = Map([])
+  let work : Array[LBlock] = [blk]
+  let check_w = fn(n : String, ty : Ty, is_decl : Bool) -> Unit {
+    if n.length() == 0 || !mut_vars.contains(n) || bad.contains(n) { return }
+    if excl.contains(n) || g.boxed_mut_vars.contains(n) { bad.set(n, true); return }
+    match qbe_sret_val_struct_pod(g, ty) {
+      Some(_) => {
+        let ts = ty_to_string(subst_ty(ty, g.cur_type_subst))
+        match seen_ty.get(n) {
+          Some(prev) => if prev != ts { bad.set(n, true) }
+          None => seen_ty.set(n, ts)
+        }
+        if is_decl { decl_cnt.set(n, decl_cnt.get(n).unwrap_or(0) + 1) }
+      }
+      None => bad.set(n, true)
+    }
+  }
+  while work.length() > 0 {
+    match work.pop() {
+      Some(cur) => {
+        for st in cur.stmts {
+          match st {
+            LSLet(n, ty, e) =>
+              if qbe_needs_untyped_val_norm(g, l_expr_ty(e), ty) { bad.set(n, true) } else { check_w(n, ty, true) }
+            LSAssign(n, e) => {
+              let ty = var_tys.get(n).unwrap_or(l_expr_ty(e))
+              if qbe_needs_untyped_val_norm(g, l_expr_ty(e), ty) { bad.set(n, true) } else { check_w(n, ty, false) }
+            }
+            LSLetTuple(ns, _, _) => { for nm in ns { bad.set(nm, true) } }
+            LSSetField(root, _, _, _, _) => bad.set(root, true)
+            LSCall(dest, ty, _, args, mut_outs, is_assign, _) => {
+              for mo in mut_outs { bad.set(mo, true) }
+              for a in args { match a { AMut(LVar(an, _)) => bad.set(an, true); _ => () } }
+              check_w(dest, ty, !is_assign)
+            }
+            LSIf(_, tb, eb, dest, ty) => { check_w(dest, ty, false); work.push(eb); work.push(tb) }
+            LSMatch(_, _, arms, dest, ty) => {
+              check_w(dest, ty, false)
+              for arm in arms {
+                let pvars : Array[String] = []
+                pir_collect_pat_vars(arm.pat, pvars)
+                for pv in pvars { bad.set(pv, true) }
+                work.push(arm.body)
+              }
+            }
+            LSLoop(body) => work.push(body)
+            _ => ()
+          }
+        }
+      }
+      None => ()
+    }
+  }
+  for n in seen_ty.keys() {
+    if !bad.contains(n) && decl_cnt.get(n).unwrap_or(0) <= 1 && !raw_cands.contains(n) {
+      raw_cands.set(n, true)
+      cand_order.push(n)
+    }
+  }
+}
+
+///| Reserve in the enclosing scope, before entering the scrutinee and arm scopes.
+fn qbe_match_pod_stk_slot(pe : PirEmit, dest : String, ty : Ty, alloc : Bool) -> (String, Int) {
+  let g = pe.g
+  if dest.length() == 0 || g.boxed_mut_vars.contains(dest) ||
+    !pe.noescape_local_aggs.contains(dest) || pe.rc_scopes.length() == 0 {
+    return ("", 0)
+  }
+  if pe.mut_vars.contains(dest) {
+    return if alloc { qbe_mut_pod_slot(pe, dest, ty) } else if qbe_sret_val_struct_pod(g, ty) is Some(_) { ("1", 1) } else { ("", 0) }
+  }
+  match qbe_sret_val_struct_pod(g, ty) {
+    Some(si) => {
+      let dst = if alloc { qbe_alloc_sret_agg_stack_slot(g, si.field_tys, pe.rc_scopes.length() - 1) } else { "1" }
+      (dst, si.field_names.length() * 8)
+    }
+    None => ("", 0)
+  }
+}
+
+///|
+fn qbe_alloc_sret_val_struct_box(g : QbeGen, si : StructInfo) -> String {
+  let n_fields = si.field_names.length()
+  let (obj_slots, tp_names, tp_slots) = qbe_collect_slot_drops(g, si.field_tys, 0)
+  let payload_sz = if n_fields == 0 { 8 } else { n_fields * 8 }
+  let drop_arg = if !g.target_wasm || tp_names.length() > 0 {
+    qbe_dynamic_slot_drop_arg_wide(g, payload_sz, obj_slots, tp_names, tp_slots)
+  } else {
+    let d = qbe_slot_drop_arg(g, obj_slots)
+    QbeWideDropArg::{ tag_flags: d.tag_flags, drop_val: d.drop_val, tail_words: [] }
+  }
+  qbe_emit_alloc_uninit_tail(g, payload_sz, drop_arg, "alloc:val_struct")
+}
+
+///| `%__sret`, or a fresh box where the caller may have passed none.
+fn qbe_emit_sret_val_struct_dst(g : QbeGen, si : StructInfo) -> String {
+  if !g.sret_nullable { return "%__sret" }
+  let pred_lbl = g.cur_lbl
+  let is_null = qbe_tmp(g)
+  let l_alloc = qbe_lbl(g, "sret_vs_alloc")
+  let l_have = qbe_lbl(g, "sret_vs_have")
+  let dst = qbe_tmp(g)
+  qbe_emit(g, is_null + " =w ceql %__sret, 0")
+  qbe_emit_term_jnz(g, is_null, l_alloc, l_have)
+  qbe_emit_lbl(g, l_alloc)
+  let box_reg = qbe_alloc_sret_val_struct_box(g, si)
+  let alloc_pred = g.cur_lbl
+  qbe_emit_term2(g, "jmp ", l_have)
+  qbe_emit_lbl(g, l_have)
+  qbe_emit(g, dst + " =l phi " + pred_lbl + " %__sret, " + alloc_pred + " " + box_reg)
+  dst
+}
+
+///|
+fn qbe_emit_copy_sret_val_struct(
+  g : QbeGen,
+  v : QbeVal,
+  ret_ty : Ty,
+  si : StructInfo,
+  dst : String,
+) -> Unit {
+  let reg = qbe_coerce_val(g, v, ret_ty)
+  let n = si.field_names.length()
+  qbe_emit(g, "blit " + reg + ", " + dst + ", " + (n * 8).to_string())
+  let rc_slots : Array[Int] = []
+  let empty_vals : Array[String] = []
+  let mut i = 0
+  while i < n {
+    empty_vals.push("")
+    if qbe_is_obj_ty(g, si.field_tys[i]) {
+      rc_slots.push(i)
+    }
+    i = i + 1
+  }
+  if rc_slots.length() > 0 {
+    if g.prof_sites {
+      i = 0
+      while i < rc_slots.length() {
+        let s = rc_slots[i]
+        let fty = si.field_tys[s]
+        let fv = qbe_load_heap_slot(g, pir_off_ptr(g, dst, s * 8), fty)
+        qbe_rc_inc(g, fv, fty)
+        i = i + 1
+      }
+    } else {
+      qbe_emit_rc_inc_mask_for_slots(g, dst, rc_slots, empty_vals, si.field_tys)
+    }
+  }
+}
+
+///| Emits single-field `val struct` no-op update fast path (`is_sret` writes `%__sret` directly when non-null).
+fn pir_emit_val_struct_noop_update(
+  pe : PirEmit, sinfo : StructInfo, ty : Ty, ub_reg : String, diff_i : Int, new_reg : String,
+  is_sret : Bool, ub_temps : Array[(String, Ty)], bt : Array[(String, Ty)],
+) -> String {
+  let (g, n, dfty) = (pe.g, sinfo.field_names.length(), sinfo.field_tys[diff_i])
+  let (payload_sz, new_rc) = (n * 8, pir_needs_rc(g, dfty) && new_reg != "0" && !g.immortal_regs.contains(new_reg))
+  let fill = fn(dst : String) -> Unit {
+    let rc_slots : Array[Int] = []; let slot_vals : Array[String] = []
+    let mut k = 0
+    while k < n { slot_vals.push(""); k = k + 1 }
+    if n >= PIR_STRUCT_MEMCPY_MIN {
+      qbe_emit(g, if g.target_wasm { "blit " + ub_reg + ", " + dst + ", " + payload_sz.to_string() } else { "call $memcpy(l " + dst + ", l " + ub_reg + ", l " + payload_sz.to_string() + ")" })
+    } else {
+      k = 0
+      while k < n {
+        if k != diff_i {
+          let t = qbe_tmp(g)
+          qbe_emit3(g, t, " =l loadl ", pir_off_ptr(g, ub_reg, k * 8)); qbe_emit4(g, "storel ", t, ", ", pir_off_ptr(g, dst, k * 8)); slot_vals[k] = t
+        }
+        k = k + 1
+      }
+    }
+    qbe_store_heap_slot(g, new_reg, pir_off_ptr(g, dst, diff_i * 8), dfty)
+    if new_rc { slot_vals[diff_i] = new_reg }
+    k = 0
+    while k < n { if (if k == diff_i { new_rc } else { pir_needs_rc(g, sinfo.field_tys[k]) }) { rc_slots.push(k) }; k = k + 1 }
+    if g.prof_sites {
+      for s in rc_slots { let fty = sinfo.field_tys[s]; qbe_rc_inc(g, if slot_vals[s].length() > 0 { slot_vals[s] } else { qbe_load_heap_slot(g, pir_off_ptr(g, dst, s * 8), fty) }, fty) }
+    } else if rc_slots.length() > 0 { qbe_emit_rc_inc_mask_for_slots(g, dst, rc_slots, slot_vals, sinfo.field_tys) }
+  }
+  let (l_hit, l_alloc, l_done, tl_mark) = (qbe_lbl(g, "upd_hit"), qbe_lbl(g, "upd_alloc"), qbe_lbl(g, "upd_done"), g.tl_regs.length())
+  let preds : Array[String] = []; let pvals : Array[String] = []
+  if is_sret && !g.sret_nullable {
+    fill("%__sret"); pir_tl_trunc(g, tl_mark); pir_drop_temps(pe, bt); pir_drop_temps(pe, ub_temps)
+    return "%__sret"
+  }
+  if is_sret {
+    let (l_chk, l_sret, is_null) = (qbe_lbl(g, "upd_chk"), qbe_lbl(g, "upd_sret"), qbe_tmp(g))
+    qbe_emit(g, is_null + " =w ceql %__sret, 0"); qbe_emit_term_jnz(g, is_null, l_chk, l_sret)
+    qbe_emit_lbl(g, l_sret); pir_clear_oob_cache(pe); fill("%__sret"); pir_tl_trunc(g, tl_mark)
+    preds.push(g.cur_lbl); pvals.push("%__sret"); qbe_emit_term2(g, "jmp ", l_done)
+    qbe_emit_lbl(g, l_chk); pir_clear_oob_cache(pe)
+  }
+  let (off_ptr, eq) = (pir_off_ptr(g, ub_reg, diff_i * 8), qbe_tmp(g))
+  if qbe_is_double_ty(dfty) {
+    let old_l = qbe_tmp(g); qbe_emit3(g, old_l, " =l loadl ", off_ptr); qbe_emit(g, eq + " =w ceql " + old_l + ", " + qbe_as_l(g, qval(new_reg, TDouble)))
+  } else if qbe_is_float_ty(dfty) {
+    let (old_w, new_w) = (qbe_tmp(g), qbe_tmp(g))
+    let ft = if qbe_is_temp_reg(new_reg) { new_reg } else { let t = qbe_tmp(g); qbe_emit(g, t + " =s copy " + new_reg); t }
+    qbe_emit3(g, old_w, " =w loaduw ", off_ptr); qbe_emit3(g, new_w, " =w cast ", ft); qbe_emit(g, eq + " =w ceqw " + old_w + ", " + new_w)
+  } else if qbe_is_int32_ty(dfty) || qbe_is_uint32_ty(dfty) {
+    qbe_emit(g, eq + " =w ceqw " + qbe_load_heap_slot(g, off_ptr, dfty) + ", " + new_reg)
+  } else {
+    let old_l = qbe_tmp(g); qbe_emit3(g, old_l, " =l loadl ", off_ptr); qbe_emit(g, eq + " =w ceql " + old_l + ", " + new_reg)
+  }
+  qbe_emit_term_jnz(g, eq, l_hit, l_alloc)
+  qbe_emit_lbl(g, l_hit); pir_clear_oob_cache(pe); qbe_rc_inc(g, ub_reg, ty); pir_tl_trunc(g, tl_mark)
+  preds.push(g.cur_lbl); pvals.push(ub_reg); qbe_emit_term2(g, "jmp ", l_done)
+  qbe_emit_lbl(g, l_alloc); pir_clear_oob_cache(pe); let box_reg = qbe_alloc_sret_val_struct_box(g, sinfo)
+  fill(box_reg); pir_tl_trunc(g, tl_mark); preds.push(g.cur_lbl); pvals.push(box_reg); qbe_emit_term2(g, "jmp ", l_done)
+  qbe_emit_lbl(g, l_done); pir_clear_oob_cache(pe); let res = pir_emit_multi_phi(g, ty, preds, pvals)
+  pir_drop_temps(pe, bt); pir_drop_temps(pe, ub_temps); res
+}
+
+///|
+fn qbe_emit_sret_val_struct_pass_or_copy(
+  g : QbeGen,
+  reg : String,
+  ret_ty : Ty,
+  si : StructInfo,
+) -> String {
+  if !g.sret_nullable {
+    qbe_emit_copy_sret_val_struct(g, qval(reg, ret_ty), ret_ty, si, "%__sret")
+    return "%__sret"
+  }
+  let is_null = qbe_tmp(g)
+  let l_pass = qbe_lbl(g, "sret_vs_pass")
+  let l_copy = qbe_lbl(g, "sret_vs_copy")
+  let l_done = qbe_lbl(g, "sret_vs_done")
+  let dst = qbe_tmp(g)
+  qbe_emit(g, is_null + " =w ceql %__sret, 0")
+  qbe_emit_term_jnz(g, is_null, l_pass, l_copy)
+  qbe_emit_lbl(g, l_pass)
+  qbe_rc_inc(g, reg, ret_ty)
+  let pass_pred = g.cur_lbl
+  qbe_emit_term2(g, "jmp ", l_done)
+  qbe_emit_lbl(g, l_copy)
+  qbe_emit_copy_sret_val_struct(g, qval(reg, ret_ty), ret_ty, si, "%__sret")
+  let copy_pred = g.cur_lbl
+  qbe_emit_term2(g, "jmp ", l_done)
+  qbe_emit_lbl(g, l_done)
+  qbe_emit(g, dst + " =l phi " + pass_pred + " " + reg + ", " + copy_pred + " %__sret")
+  dst
+}
+
+///|
+fn qbe_store_sret_val_struct_fields(g : QbeGen, si : StructInfo, fregs : Array[String]) -> String {
+  let dst = qbe_emit_sret_val_struct_dst(g, si)
+  let mut i = 0
+  while i < fregs.length() {
+    qbe_store_heap_slot(g, fregs[i], pir_off_ptr(g, dst, i * 8), si.field_tys[i])
+    i = i + 1
+  }
+  dst
+}
+
+///|
+fn qbe_record_sret_pod_death(deaths : Map[Int, Array[Int]], rel_idx : Int, pi : Int) -> Unit {
+  match deaths.get(rel_idx) {
+    Some(arr) => arr.push(pi)
+    None => deaths.set(rel_idx, [pi])
+  }
+}
+
+///|
+fn qbe_release_sret_pod_deaths(g : QbeGen, deaths : Map[Int, Array[Int]], from_idx : Int, upto : Int) -> Unit {
+  let mut k = from_idx
+  while k <= upto {
+    match deaths.get(k) {
+      Some(arr) => {
+        let mut j = 0
+        while j < arr.length() {
+          let pi = arr[j]
+          let e = g.sret_res_pool[pi]
+          g.sret_res_pool[pi] = (e.0, e.1, e.2, -1)
+          j = j + 1
+        }
+        deaths.remove(k)
+      }
+      None => ()
+    }
+    k = k + 1
+  }
+}
+
+///|
+fn qbe_alloc_sret_agg_stack_slot(g : QbeGen, ftys : Array[Ty], scope_depth : Int) -> String {
+  let words = ftys.length()
+  let mut has_rc = false
+  let mut rci = 0
+  while rci < words {
+    if pir_needs_rc(g, ftys[rci]) { has_rc = true; break }
+    rci = rci + 1
+  }
+  let flags = if has_rc { 3 } else { 11 }
+  let pool_key = (4 << 8) | flags
+  let pool = g.sret_res_pool
+  let mut pi = 0
+  while pi < pool.length() && (pool[pi].3 >= 0 || pool[pi].1 != pool_key || pool[pi].2 != words) { pi = pi + 1 }
+  let sret_target = if pi < pool.length() {
+    pool[pi].0
+  } else {
+    let shared = pool.length() == 0 || pool[0].1 >= 0
+    let body = g.fn_body
+    if shared { g.fn_body = g.fn_allocs }
+    let r = pir_alloc_stack_immortal_obj(g, words * 8, 4, flags)
+    g.fn_body = body
+    g.immortal_regs.set(r, true)
+    if shared { pool.push((r, pool_key, words, -1)) }
+    r
+  }
+  if pi < pool.length() { pool[pi] = (sret_target, pool_key, words, scope_depth) }
+  sret_target
+}
+
+///|
+fn qbe_try_schedule_sret_pod_death(
+  pe : PirEmit,
+  stmts : Array[LStmt],
+  i : Int,
+  limit : Int,
+  tail : Option[LExpr],
+  mention_cache : Array[Map[String, Int]],
+  sret_pod_deaths : Option[Map[Int, Array[Int]]],
+) -> Option[Map[Int, Array[Int]]] {
+  match stmts[i] {
+    LSCall(dest, _, _, _, _, false, _) if dest.length() > 0 && pe.noescape_local_aggs.contains(dest) =>
+      match pe.ssa_vals.get(dest) {
+        Some(reg) => {
+          let pool = pe.g.sret_res_pool
+          let cur_d = pe.rc_scopes.length() - 1
+          let mut pi = 0
+          while pi < pool.length() {
+            if pool[pi].0 == reg && pool[pi].1 == ((4 << 8) | 11) && pool[pi].3 == cur_d {
+              let lu = pir_block_last_mention_cached(stmts, i + 1, tail, dest, mention_cache)
+              if lu < 0 {
+                pool[pi] = (pool[pi].0, pool[pi].1, pool[pi].2, -1)
+              } else if lu < limit {
+                match sret_pod_deaths {
+                  Some(ds) => qbe_record_sret_pod_death(ds, lu + 1, pi)
+                  None => {
+                    let ds : Map[Int, Array[Int]] = Map([])
+                    qbe_record_sret_pod_death(ds, lu + 1, pi)
+                    return Some(ds)
+                  }
+                }
+              }
+              break
+            }
+            pi = pi + 1
+          }
+        }
+        None => ()
+      }
+    _ => ()
+  }
+  sret_pod_deaths
+}
+
+///|
+fn qbe_finish_sret_agg_rc_fields(
+  pe : PirEmit,
+  sret_target : String,
+  ftys : Array[Ty],
+  is_stack : Bool,
+  dest : String,
+) -> Unit {
+  let g = pe.g
+  let tag = if dest.length() > 0 { "__sres:" + dest } else { "__sres" }
+  let mut ti = 0
+  while ti < ftys.length() {
+    if pir_needs_rc(g, ftys[ti]) {
+      let fp = pir_off_ptr(g, sret_target, ti * 8)
+      let v = qbe_tmp(g)
+      qbe_emit3(g, v, " =l loadl ", fp)
+      if is_stack {
+        pe.rc_scopes[pe.rc_scopes.length() - 1].push(PirRcVar::{ name: tag, ty: ftys[ti], is_slot: false, reg_or_slot: v })
+      } else {
+        qbe_rc_dec(g, v, ftys[ti])
+      }
+    }
+    ti = ti + 1
+  }
+}
+
+///|
+fn qbe_finish_sret_val_struct_call(
+  pe : PirEmit,
+  sret_val_stack : Bool,
+  dest : String,
+  sret_target : String,
+  r : String,
+  ret_ty : Ty,
+) -> QbeVal {
+  let g = pe.g
+  if sret_val_stack || dest.length() == 0 {
+    match qbe_sret_val_struct_info(g, ret_ty) {
+      Some(si) => qbe_finish_sret_agg_rc_fields(pe, sret_target, si.field_tys, sret_val_stack, dest)
+      None => ()
+    }
+  }
+  if sret_val_stack {
+    qval(sret_target, ret_ty)
+  } else if dest.length() == 0 {
+    qval("0", TUnit)
+  } else {
+    qval(r, ret_ty)
+  }
+}
+
+///|
+/// `Pion.Map.get`: `$pion_*map_try_get` fills `out_slot`; a hit boxes `Some(v)` on the heap, or with `stk`
+/// (a non-escaping local or call argument, `pir_can_stack_alloc_agg`) into a stack slot: 0 heap allocations.
+fn qbe_emit_map_get(
+  pe : PirEmit,
+  args : Array[LExpr],
+  ty : Ty,
+  stk : Bool,
+  call_temps : Array[(String, Ty)],
+  use_call_temps~ : Bool = false,
+  sret_dst~ : String = "",
+) -> QbeVal {
+  let g = pe.g
+  let temps : Array[(String, Ty)] = []
+  let ov = pir_emit_expr_borrowed(pe, args[0], temps)
+  let (kty_u, vty_u) = pir_map_kv_tys(g, ov.ty)
+  let exp_vty = match subst_ty(ty, g.cur_type_subst) { TOption(e) => e; _ => vty_u }
+  let out_slot = qbe_alloc_slot(g)
+  let hw = qbe_tmp(g)
+  if qbe_is_vmap_key_ty(g, kty_u) {
+    let m = qbe_ensure_vmap_fns(g, kty_u, vty_u)
+    let vka = pir_emit_vmap_key_args(pe, args[1], kty_u, temps)
+    qbe_emit(g, hw + " =w call $pion_vmap_try_get_" + m + "(l " + ov.reg + qbe_vmap_key_call_args(vka) + ", l " + out_slot + ")")
+  } else {
+    let kl = qbe_as_l(g, pir_emit_expr_borrowed(pe, args[1], temps))
+    qbe_emit(g, hw + " =w call $pion_map_try_get(l " + ov.reg + ", l " + kl + ", l " + out_slot + ")")
+    if (kty_u is TError) || qbe_ty_has_custom_eq_fast(g, pir_unqual_local_ty(g, kty_u), 0) { pir_clear_oob_cache(pe) }
+  }
+  let l_hit = qbe_lbl(g, "pir_mget_h")
+  let l_miss = qbe_lbl(g, "pir_mget_m")
+  let l_end = qbe_lbl(g, "pir_mget_e")
+  qbe_emit_term_jnz(g, hw, l_hit, l_miss)
+  qbe_emit_lbl(g, l_hit)
+  let mv_raw = qbe_tmp(g)
+  qbe_emit3(g, mv_raw, " =l loadl ", out_slot)
+  let (mv, coerced_owned) = if qbe_needs_untyped_val_norm(g, vty_u, exp_vty) { qbe_coerce_val_ex(g, qval(mv_raw, vty_u), exp_vty, false) } else { (mv_raw, false) }
+  if !coerced_owned { qbe_rc_inc(g, mv, exp_vty) }
+  let rc_val = pir_needs_rc(g, exp_vty)
+  if sret_dst.length() > 0 { // tail `m.get(k)` of a sret `Option` fn: `(1, +1 value)` or `(0, _)`
+    qbe_emit3(g, "storel 1, ", sret_dst, "")
+    qbe_emit4(g, "storel ", mv, ", ", pir_off_ptr(g, sret_dst, 8))
+    qbe_emit_term2(g, "jmp ", l_end)
+    qbe_emit_lbl(g, l_miss)
+    qbe_emit3(g, "storel 0, ", sret_dst, "")
+    qbe_emit_term2(g, "jmp ", l_end)
+    qbe_emit_lbl(g, l_end)
+    pir_drop_temps(pe, temps)
+    return qval("0", TUnit)
+  }
+  let res_slot = qbe_alloc_slot(g)
+  let some_obj = if stk {
+    qbe_emit_stack_enum_obj(g, 1, if rc_val { 3 } else { 11 }, [mv], [if rc_val { exp_vty } else { TInt64 }]) // raw `l` word
+  } else {
+    qbe_emit_some(g, mv, exp_vty)
+  }
+  qbe_emit4(g, "storel ", some_obj, ", ", res_slot)
+  let hit_pred = g.cur_lbl
+  qbe_emit_term2(g, "jmp ", l_end)
+  qbe_emit_lbl(g, l_miss)
+  let none_obj = qbe_emit_none(g, exp_vty)
+  qbe_emit4(g, "storel ", none_obj, ", ", res_slot)
+  let miss_pred = g.cur_lbl
+  qbe_emit_term2(g, "jmp ", l_end)
+  qbe_emit_lbl(g, l_end)
+  if stk && rc_val {
+    // The stack `Some` owns its +1 value: released at scope exit (`0` on a miss).
+    let rel = qbe_tmp(g)
+    pir_emit_phi(g, rel, "l", hit_pred, mv, miss_pred, "0")
+    if use_call_temps {
+      pir_push_temp(pe, call_temps, rel, exp_vty)
+    } else {
+      pe.rc_scopes[pe.rc_scopes.length() - 1].push(PirRcVar::{ name: "__ssum", ty: exp_vty, is_slot: false, reg_or_slot: rel })
+    }
+  }
+  pir_drop_temps(pe, temps)
+  let r = qbe_tmp(g)
+  qbe_emit3(g, r, " =l loadl ", res_slot)
+  if stk {
+    g.immortal_regs.set(r, true)
+  }
+  qval(r, ty)
+}
+
+///|
+/// After a branchy stack `Result` / `Option` (`LIte` / `LSIf`) merges into `obj`, its RC payload
+/// (moved in by the taken branch) is released by tag at scope exit, or with the call's temporaries.
+fn qbe_stack_sum_release(
+  pe : PirEmit,
+  obj : String,
+  ty : Ty,
+  use_call_temps : Bool,
+  call_temps : Array[(String, Ty)],
+) -> Unit {
+  if obj.length() == 0 || qbe_ty_is_stack_enum(pe.g, ty) {
+    return
+  }
+  match qbe_sret_result_tys(pe.g, ty) {
+    Some((ok_ty, err_ty)) =>
+      match pir_sret_result_rc_payload(pe.g, obj, ok_ty, err_ty) {
+        Some((pr, pt)) =>
+          if use_call_temps {
+            pir_push_temp(pe, call_temps, pr, pt)
+          } else {
+            pe.rc_scopes[pe.rc_scopes.length() - 1].push(PirRcVar::{ name: "__ssum", ty: pt, is_slot: false, reg_or_slot: pr })
+          }
+        None => ()
+      }
+    None => ()
+  }
+}
+
+///|
+/// Releases a branchy stack `Result` / `Option` / `Map::get` payload (`__ssum`), `0` whenever the
+/// active variant carries no RC value: the branch skips the runtime call on the common scalar path.
+fn qbe_rc_dec_nullable(g : QbeGen, reg : String, ty : Ty) -> Unit {
+  if reg == "0" || g.immortal_regs.contains(reg) {
+    return
+  }
+  let l_do = qbe_lbl(g, "sres_do")
+  let l_sk = qbe_lbl(g, "sres_sk")
+  qbe_emit_jnz_l(g, reg, l_do, l_sk)
+  qbe_emit_lbl(g, l_do)
+  qbe_rc_dec(g, reg, ty)
+  qbe_emit_term2(g, "jmp ", l_sk)
+  qbe_emit_lbl(g, l_sk)
+}
+
+///|
+/// The payload word of a `[tag, payload]` `Option` at `obj`, read only when `tag == 1` (`0`
+/// otherwise): a `None` (the 32 B `$pion_none_hdr` or a stack / `%__sret` slot) has no payload word.
+fn qbe_sret_option_payload(g : QbeGen, obj : String) -> String {
+  let tag = qbe_tmp(g)
+  let v = qbe_tmp(g)
+  let r = qbe_tmp(g)
+  let l_ld = qbe_lbl(g, "opt_pl")
+  let l_z = qbe_lbl(g, "opt_pz")
+  let l_j = qbe_lbl(g, "opt_pj")
+  qbe_emit3(g, tag, " =l loadl ", obj)
+  qbe_emit_jnz_l(g, tag, l_ld, l_z)
+  qbe_emit_lbl(g, l_ld)
+  qbe_emit3(g, v, " =l loadl ", pir_off_ptr(g, obj, 8))
+  let ld_pred = g.cur_lbl
+  qbe_emit_term2(g, "jmp ", l_j)
+  qbe_emit_lbl(g, l_z)
+  qbe_emit_term2(g, "jmp ", l_j)
+  qbe_emit_lbl(g, l_j)
+  pir_emit_phi(g, r, "l", ld_pred, v, l_z, "0")
+  r
+}
+
+///|
+/// Copies a boxed `Option` value `reg` into `(tag, payload)` at `dst` (+1 on an RC payload),
+/// touching `reg + 8` only for `Some`.
+fn qbe_copy_sret_option(g : QbeGen, reg : String, inner : Ty, dst : String) -> Unit {
+  let tag = qbe_tmp(g)
+  let l_pay = qbe_lbl(g, "opt_cp")
+  let l_done = qbe_lbl(g, "opt_cd")
+  qbe_emit3(g, tag, " =l loadl ", reg)
+  qbe_emit4(g, "storel ", tag, ", ", dst)
+  qbe_emit_jnz_l(g, tag, l_pay, l_done)
+  qbe_emit_lbl(g, l_pay)
+  let v = qbe_tmp(g)
+  qbe_emit3(g, v, " =l loadl ", pir_off_ptr(g, reg, 8))
+  if qbe_is_obj_ty(g, inner) {
+    qbe_emit3(g, "call $pion_rc_inc(l ", v, ")")
+  }
+  qbe_emit4(g, "storel ", v, ", ", pir_off_ptr(g, dst, 8))
+  qbe_emit_term2(g, "jmp ", l_done)
+  qbe_emit_lbl(g, l_done)
+}
+
+///|
+/// Boxes the inline `Option[8B]` field at `p` (`qbe_struct_payload_offs`) through one shared
+/// `$__pion_opt8_box(p, none)` per unit: such a read allocates anyway, so its code need not be
+/// repeated at every site. `none` comes from the caller, whose unit owns its `$pion_none_hdr`.
+fn qbe_box_inline_opt8(g : QbeGen, p : String, inner : Ty) -> String {
+  if g.prof_sites { return qbe_box_sret_option(g, p, inner) }
+  let sym = "$__pion_opt8_box"
+  if !g.eq_fn_seen.contains(sym) {
+    g.eq_fn_seen.set(sym, true)
+    let some = if g.target_wasm { "$__pion_rtw2_box2(w 5, l 1, l %v)" } else { "$pion_box2_m0005(l 1, l %v)" }
+    g.extra_fns.push(qbe_synth_fn_kw(g) + "l " + sym + "(l %p, l %none) {\n@start\n    %tag =l loadl %p\n    %c =w cnel %tag, 0\n    jnz %c, @some, @none\n@some\n    %vp =l add %p, 8\n    %v =l loadl %vp\n    %r =l call " + some + "\n    ret %r\n@none\n    ret %none\n}\n\n")
+  }
+  let none = qbe_emit_none(g, inner)
+  let r = qbe_tmp(g)
+  qbe_emit(g, r + " =l call " + sym + "(l " + p + ", l " + none + ")")
+  r
+}
+
+///|
+/// Boxes a `(tag, payload)` sret `Option` buffer: the shared `None`, or `Some` of the payload
+/// (read only on the `Some` path; a callee returning `None` leaves `+8` unwritten).
+fn qbe_box_sret_option(g : QbeGen, buf : String, inner : Ty) -> String {
+  let tag = qbe_tmp(g)
+  let slot = qbe_alloc_slot(g)
+  let l_some = qbe_lbl(g, "sret_osome")
+  let l_none = qbe_lbl(g, "sret_onone")
+  let l_end = qbe_lbl(g, "sret_oend")
+  qbe_emit3(g, tag, " =l loadl ", buf)
+  qbe_emit_jnz_l(g, tag, l_some, l_none)
+  qbe_emit_lbl(g, l_some)
+  let pay = qbe_tmp(g)
+  qbe_emit3(g, pay, " =l loadl ", pir_off_ptr(g, buf, 8))
+  qbe_emit4(g, "storel ", qbe_emit_some(g, pay, inner), ", ", slot)
+  qbe_emit_term2(g, "jmp ", l_end)
+  qbe_emit_lbl(g, l_none)
+  qbe_emit4(g, "storel ", qbe_emit_none(g, inner), ", ", slot)
+  qbe_emit_term2(g, "jmp ", l_end)
+  qbe_emit_lbl(g, l_end)
+  let r = qbe_tmp(g)
+  qbe_emit3(g, r, " =l loadl ", slot)
+  r
+}
+
+///| Wide `sret`: a concrete `Result[T, E]` or niche `Option[T]` with an unpacked scalar tuple
+///| (2..=3 words) or POD val struct (1..=4 words) returns through a `(1 + n)`-word `%__sret` buffer:
+///| `+0` the tag (`Ok` / `None` = 0, `Err` / `Some` = 1), `+8 + 8 * i` element `i` of `Ok` / `Some`,
+///| `+8` the payload of `Err` (`None` writes only the tag). A pure function of the signature.
+fn qbe_sret_wide_tuple_elems(g : QbeGen, ty : Ty) -> Option[Array[Ty]] {
+  let rt = subst_ty(ty, g.cur_type_subst)
+  if ty_has_unresolved(rt) || qbe_ty_has_param(rt) {
+    return None
+  }
+  let inner = match rt {
+    TResult(ok_ty, _) if qbe_sret_result_tys(g, rt) is Some(_) => ok_ty
+    TOption(it) => it
+    _ => return None
+  }
+  match inner {
+    TStruct(_, _) =>
+      match qbe_sret_val_struct_pod(g, inner) {
+        Some(si) if si.field_tys.length() <= 4 => Some(si.field_tys)
+        _ => None
+      }
+    TTuple(es) if es.length() >= 2 && es.length() <= 3 && !qbe_is_packed_val_ty(g, inner) => {
+      for e in es {
+        if e is TUnit || pir_needs_rc(g, e) {
+          return None
+        }
+      }
+      Some(es)
+    }
+    _ => None
+  }
+}
+
+///| Pure signature predicate for wide 3-word `sret` on concrete 1-payload-slot enums
+///| (`Result[Enum1, E]` / `Option[Enum1]` -> `[tag, enum_tag, pay0]`).
+///| Returns `Some((resolved_enum, einfo, has_pay_mask, rc_mask))` (`vi` in `0..=62`).
+fn qbe_sret_wide_enum_info(g : QbeGen, ty : Ty) -> Option[(String, EnumInfo, Int64, Int64)] {
+  if g.target_wasm { return None }
+  let rt = subst_ty(ty, g.cur_type_subst)
+  if ty_has_unresolved(rt) || qbe_ty_has_param(rt) { return None }
+  let en = match rt {
+    TResult(TEnum(n, ea), err_ty) if ea.length() == 0 && qbe_sret_result_tys(g, rt) is Some(_) => {
+      if pir_needs_rc(g, err_ty) && (err_ty is TStrView || err_ty is TBytesView || err_ty is TImmBytesView) { return None }
+      n
+    }
+    TOption(TEnum(n, ea)) if ea.length() == 0 => n
+    _ => return None
+  }
+  let ei = match pir_lookup_enum_info(g, en) { Some(x) => x; None => return None }
+  let nv = ei.variants.length()
+  if ei.decl.type_params.length() != 0 || nv < 1 || nv > 63 ||
+    qbe_enum_info_is_unit_only(ei) || qbe_is_niche_enum_decl(ei) || qbe_enum_has_inline_field(g, ei) { return None }
+  let mut hp = 0L; let mut rcm = 0L; let mut vi = 0
+  while vi < nv {
+    let fts = ei.variants[vi].field_tys
+    if fts.length() > 1 { return None }
+    if fts.length() == 1 {
+      let ft = fts[0]
+      if ty_has_unresolved(ft) || qbe_ty_has_param(ft) || ft is TUnit ||
+        ft is TStrView || ft is TBytesView || ft is TImmBytesView { return None }
+      let bit = 1L << vi.to_int64()
+      hp = hp | bit
+      if qbe_is_obj_ty(g, ft) { rcm = rcm | bit }
+    }
+    vi = vi + 1
+  }
+  if hp == 0L { None } else { Some((pir_strip_local_pkg_name(g, en), ei, hp, rcm)) }
+}
+
+///| Pure signature predicate for wide 3-word `sret` on `Result[Option[T], E]`
+///| where `Option[T]` is currently boxed 2-word and `T` is a non-RC non-unit scalar
+///| (`[res_tag (0=Ok, 1=Err), opt_tag (0=None, 1=Some), val]`, no `tag == 2`).
+fn qbe_sret_wide_opt_inner(g : QbeGen, ty : Ty) -> Option[Ty] {
+  let rt = subst_ty(ty, g.cur_type_subst)
+  if ty_has_unresolved(rt) || qbe_ty_has_param(rt) { return None }
+  match rt {
+    TResult(TOption(inner), err_ty) if qbe_sret_result_tys(g, rt) is Some(_) &&
+      qbe_sret_result_tys(g, TOption(inner)) is Some(_) &&
+      !pir_needs_rc(g, inner) && !(inner is TUnit) &&
+      !(inner is TStrView || inner is TBytesView || inner is TImmBytesView) &&
+      !(err_ty is TStrView || err_ty is TBytesView || err_ty is TImmBytesView) => Some(inner)
+    _ => None
+  }
+}
+
+///| Payload word count after `+0` tag for wide `sret` (`0` when not wide).
+fn qbe_sret_wide_payload_words(g : QbeGen, ty : Ty) -> Int {
+  match qbe_sret_wide_tuple_elems(g, ty) {
+    Some(es) => es.length()
+    None => if qbe_sret_wide_enum_info(g, ty) is Some(_) || qbe_sret_wide_opt_inner(g, ty) is Some(_) { 2 } else { 0 }
+  }
+}
+
+///| A wide buffer a non-escaping call site keeps (`qbe_sret_wide_call_buf`): `match` reads it in place.
+fn qbe_sret_wide_reg(g : QbeGen, reg : String) -> Bool {
+  for e in g.sret_res_pool {
+    if e.0 == reg && (e.1 >> 8) >= 6 {
+      return true
+    }
+  }
+  false
+}
+
+///| Guardrail-2 predicate for wide `LSIf`/`LSMatch` stack buffers: POD elements only (`!pir_needs_rc`).
+fn qbe_wide_branch_elems(g : QbeGen, ty : Ty) -> Option[Array[Ty]] {
+  match qbe_sret_wide_tuple_elems(g, ty) {
+    Some(es) => {
+      for e in es {
+        if e is TUnit || pir_needs_rc(g, e) { return None }
+      }
+      Some(es)
+    }
+    None => None
+  }
+}
+
+///| True iff `blk` produces a `ty` value directly writable into a shared wide stack buffer.
+fn qbe_wide_branch_blk_ok(g : QbeGen, ty : Ty, blk : LBlock, mut_vars : Map[String, Bool]) -> Bool {
+  let es = match qbe_wide_branch_elems(g, ty) {
+    Some(x) => x
+    None => return false
+  }
+  let want_m = qbe_mangle_ty(subst_ty(ty, g.cur_type_subst))
+  match blk.tail {
+    None => true
+    Some(LVar(vn, _)) if blk.stmts.length() > 0 =>
+      match blk.stmts[blk.stmts.length() - 1] {
+        LSIf(_, tb2, eb2, d2, ty2) if d2 == vn && !mut_vars.contains(d2) &&
+          qbe_mangle_ty(subst_ty(ty2, g.cur_type_subst)) == want_m =>
+          qbe_wide_branch_blk_ok(g, ty, tb2, mut_vars) && qbe_wide_branch_blk_ok(g, ty, eb2, mut_vars)
+        LSMatch(_, _, arms2, d2, ty2) if d2 == vn && !mut_vars.contains(d2) &&
+          qbe_mangle_ty(subst_ty(ty2, g.cur_type_subst)) == want_m =>
+          qbe_wide_branch_arms_ok(g, ty, arms2, mut_vars)
+        LSLet(d2, _, rhs) if d2 == vn && !mut_vars.contains(d2) =>
+          qbe_wide_branch_blk_ok(g, ty, LBlock::{ stmts: [], tail: Some(rhs) }, mut_vars)
+        _ => false
+      }
+    Some(LCtor(_, vname, args, cty)) if qbe_mangle_ty(subst_ty(cty, g.cur_type_subst)) == want_m =>
+      if (vname == "Ok" || vname == "Some") && args.length() == 1 {
+        match args[0] {
+          LTuple(xs, _) | LStruct(_, xs, _) => xs.length() == es.length()
+          LVar(_, _) => true
+          _ => false
+        }
+      } else if vname == "Err" && args.length() == 1 {
+        subst_ty(ty, g.cur_type_subst) is TResult(_, _)
+      } else if vname == "None" && args.length() == 0 {
+        subst_ty(ty, g.cur_type_subst) is TOption(_)
+      } else {
+        false
+      }
+    _ => false
+  }
+}
+
+///| True iff `arms.length() <= 62` and every arm of an `LSMatch` satisfies `qbe_wide_branch_blk_ok`.
+fn qbe_wide_branch_arms_ok(g : QbeGen, ty : Ty, arms : Array[LArm], mut_vars : Map[String, Bool]) -> Bool {
+  if arms.length() > 62 || qbe_wide_branch_elems(g, ty) is None { return false }
+  for a in arms {
+    if !qbe_wide_branch_blk_ok(g, ty, a.body, mut_vars) { return false }
+  }
+  true
+}
+
+///| True iff every arm of an `LSMatch` satisfies `pir_can_stack_alloc_agg(..., pod_only=true)`.
+fn qbe_stack_sum_arms_ok(g : QbeGen, ty : Ty, arms : Array[LArm], mut_vars : Map[String, Bool]) -> Bool {
+  if arms.length() > 62 || !qbe_ty_is_stack_sum(g, ty) { return false }
+  let probe = LVar("", ty)
+  for a in arms {
+    if !pir_can_stack_alloc_agg(g, probe, pod_only=true, blk_opt=Some(a.body), mut_vars_opt=Some(mut_vars)) {
+      return false
+    }
+  }
+  true
+}
+
+///| Acquires or reuses a scope-pooled `(pw + 1)`-word raw wide stack buffer at the current scope depth.
+fn qbe_alloc_wide_pool_buf(pe : PirEmit, pw : Int) -> String {
+  let g = pe.g
+  let n = pw + 1
+  let pool = g.sret_res_pool
+  let depth = pe.rc_scopes.length() - 1
+  let mut pi = 0
+  while pi < pool.length() && (pool[pi].3 >= 0 || pool[pi].1 != (6 << 8) || pool[pi].2 != n) {
+    pi = pi + 1
+  }
+  if pi < pool.length() {
+    pool[pi] = (pool[pi].0, (6 << 8), n, depth)
+    return pool[pi].0
+  }
+  let buf = qbe_alloc_raw_stack_buf(g, n * 8)
+  g.immortal_regs.set(buf, true)
+  // The shared init fn pools nothing (`7 << 8`: tracked, never reused).
+  pool.push((buf, if pool.length() == 0 || pool[0].1 >= 0 { 6 << 8 } else { 7 << 8 }, n, depth))
+  buf
+}
+
+///| Registers RC cleanup ONCE in the enclosing scope for an outermost stack `Result`/`Option` or wide buf.
+///| Wide POD `Result` buffers use `__ssum` (`qbe_rc_dec_nullable`) so the hot `Ok` path skips `pion_rc_dec`.
+fn qbe_register_stack_sum_release(pe : PirEmit, obj : String, ty : Ty) -> Unit {
+  if obj.length() == 0 || pe.rc_scopes.length() == 0 { return }
+  if qbe_sret_wide_reg(pe.g, obj) {
+    match subst_ty(ty, pe.g.cur_type_subst) {
+      TResult(_, err_ty) =>
+        match pir_sret_result_rc_payload(pe.g, obj, TUnit, err_ty) {
+          Some((pr, _)) =>
+            pe.rc_scopes[pe.rc_scopes.length() - 1].push(PirRcVar::{ name: "__ssum", ty: err_ty, is_slot: false, reg_or_slot: pr })
+          None => ()
+        }
+      _ => ()
+    }
+    return
+  }
+  qbe_stack_sum_release(pe, obj, ty, false, [])
+}
+
+///| The wide `%__sret` buffer of a call returning `ret_ty` (`""` when not wide): a non-escaping local
+///| gets a scope-pooled raw stack buffer read in place, anything else a per-site one boxed after the call.
+fn qbe_sret_wide_call_buf(pe : PirEmit, ret_ty : Ty, dest : String, is_assign : Bool) -> String {
+  let g = pe.g
+  let pw = qbe_sret_wide_payload_words(g, ret_ty)
+  if pw == 0 { return "" }
+  if is_assign || dest.length() == 0 || !pe.noescape_local_aggs.get(dest).unwrap_or(false) || pe.rc_scopes.length() == 0 {
+    return qbe_alloc_raw_stack_buf(g, (pw + 1) * 8)
+  }
+  qbe_alloc_wide_pool_buf(pe, pw)
+}
+
+///| Branch to `l_t` iff bit `etag` (0..=62) of non-negative `mask` is 1, else `l_f`.
+fn qbe_jnz_mask_bit(g : QbeGen, mask : Int64, etag : String, l_t : String, l_f : String) -> Unit {
+  let sh = qbe_tmp(g); let b = qbe_tmp(g)
+  qbe_emit5(g, sh, " =l shr ", mask.to_string(), ", ", etag)
+  qbe_emit4(g, b, " =l and ", sh, ", 1")
+  qbe_emit_jnz_l(g, b, l_t, l_f)
+}
+
+///| Emits `$__pion_wide_enum_rc_ptr(buf, mode, rcm)` once per unit (`weak` under `qbe_weak_synth`).
+///| `mode`: bit 0 = `is_opt`, bit 1 = `err_rc`.
+fn qbe_ensure_wide_enum_rc_ptr_fn(g : QbeGen) -> String {
+  let sym = "$__pion_wide_enum_rc_ptr"
+  if g.eq_fn_seen.contains(sym) { return sym }
+  g.eq_fn_seen.set(sym, true)
+  let sb = StringBuilder()
+  sb.write_string(qbe_synth_fn_kw(g) + "l " + sym + "(l %buf, w %mode, l %rcm) {\n@start\n")
+  sb.write_string("    %tag =l loadl %buf\n")
+  sb.write_string("    %c2 =w ceql %tag, 2\n")
+  sb.write_string("    jnz %c2, @bx, @ub\n")
+  sb.write_string("@bx\n    %bp_p =l add %buf, 8\n    %bp =l loadl %bp_p\n    ret %bp\n")
+  sb.write_string("@ub\n    %opt =w and %mode, 1\n    %nz =w cnel %tag, 0\n    %el =w ceqw %opt, %nz\n    jnz %el, @el, @ot\n")
+  sb.write_string("@el\n    %rz =w cnel %rcm, 0\n    jnz %rz, @chk, @z\n")
+  sb.write_string("@chk\n    %et_p =l add %buf, 8\n    %et =l loadl %et_p\n    %sh =l shr %rcm, %et\n    %b =l and %sh, 1\n    %bw =w cnel %b, 0\n    jnz %bw, @ld, @z\n")
+  sb.write_string("@ld\n    %p_p =l add %buf, 16\n    %p =l loadl %p_p\n    ret %p\n")
+  sb.write_string("@ot\n    %er =w and %mode, 2\n    jnz %er, @err, @z\n")
+  sb.write_string("@err\n    %ep_p =l add %buf, 8\n    %ep =l loadl %ep_p\n    ret %ep\n")
+  sb.write_string("@z\n    ret 0\n}\n\n")
+  g.extra_fns.push(sb.to_string())
+  sym
+}
+
+///| Nullable RC pointer of a 3-word wide enum buffer (`w0 == 2`: boxed `buf + 8`;
+///| unboxed `Ok`/`Some`: `buf + 16` iff `rcm[etag]`; `Err`: `buf + 8` iff `err_ty` needs RC; `None`: `0`).
+fn qbe_wide_enum_rc_ptr(g : QbeGen, buf : String, is_opt : Bool, err_ty : Ty, rcm : Int64) -> Option[String] {
+  let err_rc = !is_opt && pir_needs_rc(g, err_ty)
+  if !g.prof_sites {
+    let mode = (if is_opt { 1 } else { 0 }) | (if err_rc { 2 } else { 0 })
+    let r = qbe_tmp(g)
+    qbe_emit(g, r + " =l call " + qbe_ensure_wide_enum_rc_ptr_fn(g) + "(l " + buf + ", w " + mode.to_string() + ", l " + rcm.to_string() + ")")
+    return Some(r)
+  }
+  let tag = qbe_tmp(g); let c2 = qbe_tmp(g)
+  let l_bx = qbe_lbl(g, "wer_bx"); let l_ub = qbe_lbl(g, "wer_ub")
+  let l_el = qbe_lbl(g, "wer_el"); let l_ot = qbe_lbl(g, "wer_ot")
+  let l_z = qbe_lbl(g, "wer_z"); let l_end = qbe_lbl(g, "wer_end")
+  let preds : Array[String] = []; let regs : Array[String] = []
+  qbe_emit3(g, tag, " =l loadl ", buf)
+  qbe_emit4(g, c2, " =w ceql ", tag, ", 2")
+  qbe_emit_term_jnz(g, c2, l_bx, l_ub)
+  qbe_emit_lbl(g, l_bx)
+  let bp = qbe_tmp(g); qbe_emit3(g, bp, " =l loadl ", pir_off_ptr(g, buf, 8))
+  preds.push(g.cur_lbl); regs.push(bp); qbe_emit_term2(g, "jmp ", l_end)
+  qbe_emit_lbl(g, l_ub)
+  qbe_sret_wide_branch(g, tag, is_opt, l_el, l_ot)
+  if rcm != 0L {
+    let etag = qbe_tmp(g); let l_ld = qbe_lbl(g, "wer_ld")
+    qbe_emit3(g, etag, " =l loadl ", pir_off_ptr(g, buf, 8))
+    qbe_jnz_mask_bit(g, rcm, etag, l_ld, l_z); qbe_emit_lbl(g, l_ld)
+    let p = qbe_tmp(g); qbe_emit3(g, p, " =l loadl ", pir_off_ptr(g, buf, 16))
+    preds.push(g.cur_lbl); regs.push(p); qbe_emit_term2(g, "jmp ", l_end)
+  } else { qbe_emit_term2(g, "jmp ", l_z) }
+  qbe_emit_lbl(g, l_ot)
+  if err_rc {
+    let ep = qbe_tmp(g); qbe_emit3(g, ep, " =l loadl ", pir_off_ptr(g, buf, 8))
+    preds.push(g.cur_lbl); regs.push(ep); qbe_emit_term2(g, "jmp ", l_end)
+  } else { qbe_emit_term2(g, "jmp ", l_z) }
+  qbe_emit_lbl(g, l_z); preds.push(g.cur_lbl); regs.push("0"); qbe_emit_term2(g, "jmp ", l_end)
+  qbe_emit_lbl(g, l_end)
+  Some(pir_emit_multi_phi(g, TString, preds, regs))
+}
+
+///| Copies `pay0` from `src_ep + 8` to `dst_buf + 16` iff `hp[etag] == 1`; `rc_inc` iff `rcm[etag] == 1`.
+fn qbe_emit_wide_enum_copy_pay(
+  g : QbeGen, src_ep : String, dst_buf : String, etag : String, hp : Int64, rcm : Int64,
+) -> Unit {
+  let l_ld = qbe_lbl(g, "wep_ld"); let l_dn = qbe_lbl(g, "wep_dn")
+  qbe_jnz_mask_bit(g, hp, etag, l_ld, l_dn); qbe_emit_lbl(g, l_ld)
+  let pay = qbe_tmp(g); qbe_emit3(g, pay, " =l loadl ", pir_off_ptr(g, src_ep, 8))
+  if rcm == hp { qbe_rc_inc(g, pay, TString) } else if rcm != 0L {
+    let l_inc = qbe_lbl(g, "wep_inc"); let l_st = qbe_lbl(g, "wep_st")
+    qbe_jnz_mask_bit(g, rcm, etag, l_inc, l_st)
+    qbe_emit_lbl(g, l_inc); qbe_rc_inc(g, pay, TString); qbe_emit_term2(g, "jmp ", l_st)
+    qbe_emit_lbl(g, l_st)
+  }
+  qbe_emit4(g, "storel ", pay, ", ", pir_off_ptr(g, dst_buf, 16))
+  qbe_emit_term2(g, "jmp ", l_dn); qbe_emit_lbl(g, l_dn)
+}
+
+///| After a wide `sret` call: a kept buffer releases its RC payload at scope exit, a discarded
+///| result releases it now, and any other destination gets the boxed value.
+fn qbe_finish_sret_wide_call(pe : PirEmit, dest : String, buf : String, ret_ty : Ty) -> QbeVal {
+  let g = pe.g
+  let stack = qbe_sret_wide_reg(g, buf)
+  if !stack && dest.length() > 0 {
+    return match subst_ty(ret_ty, g.cur_type_subst) {
+      TResult(ok_ty, err_ty) if pe.noescape_local_aggs.contains(dest) && pe.rc_scopes.length() > 0 =>
+        qval(qbe_narrow_sret_wide(pe, dest, buf, ok_ty, err_ty), ret_ty)
+      _ => qval(qbe_box_sret_result(g, buf, ret_ty), ret_ty)
+    }
+  }
+  let rc_opt = match qbe_sret_wide_enum_info(g, ret_ty) {
+    Some((_, _, _, rcm)) =>
+      match subst_ty(ret_ty, g.cur_type_subst) {
+        TResult(_, err_ty) => qbe_wide_enum_rc_ptr(g, buf, false, err_ty, rcm)
+        TOption(_) => qbe_wide_enum_rc_ptr(g, buf, true, TUnit, rcm)
+        _ => None
+      }
+    None =>
+      match subst_ty(ret_ty, g.cur_type_subst) {
+        // `(TUnit, E)`: the `+8` word is read only when the tag is 1 (`Err`).
+        TResult(_, err_ty) =>
+          match pir_sret_result_rc_payload(g, buf, TUnit, err_ty) {
+            Some((pr, _)) => Some(pr)
+            None => None
+          }
+        _ => None
+      }
+  }
+  match rc_opt {
+    Some(pr) =>
+      if stack {
+        pe.rc_scopes[pe.rc_scopes.length() - 1].push(PirRcVar::{ name: if dest.length() > 0 { "__sres:" + dest } else { "__sres" }, ty: TString, is_slot: false, reg_or_slot: pr })
+      } else {
+        qbe_rc_dec_nullable(g, pr, TString)
+      }
+    None => ()
+  }
+  if stack { qval(buf, ret_ty) } else { qval("0", TUnit) }
+}
+
+///| A narrowed wide `Result`: the scope-pooled immortal stack `Result` (`[tag, payload]`) of a
+///| non-escaping local whose `Ok` payload is freshly boxed (released by tag at scope exit).
+fn qbe_narrow_sret_wide(pe : PirEmit, dest : String, buf : String, ok_ty : Ty, err_ty : Ty) -> String {
+  let g = pe.g
+  let pool = g.sret_res_pool
+  let pool_key = (5 << 8) | 3
+  let mut pi = 0
+  while pi < pool.length() && (pool[pi].3 >= 0 || pool[pi].1 != pool_key || pool[pi].2 != 2) {
+    pi = pi + 1
+  }
+  let depth = pe.rc_scopes.length() - 1
+  let obj = if pi < pool.length() {
+    pool[pi] = (pool[pi].0, pool_key, 2, depth)
+    pool[pi].0
+  } else {
+    let shared = pool.length() == 0 || pool[0].1 >= 0
+    let body = g.fn_body
+    if shared {
+      g.fn_body = g.fn_allocs // Wasm's header call dominates every reuse.
+    }
+    let o = pir_alloc_stack_immortal_obj(g, 16, 5, 3)
+    g.fn_body = body
+    g.immortal_regs.set(o, true)
+    if shared {
+      pool.push((o, pool_key, 2, depth))
+    }
+    o
+  }
+  let tag = qbe_tmp(g)
+  let l_el = qbe_lbl(g, "sret_wnel")
+  let l_ot = qbe_lbl(g, "sret_wnot")
+  let l_end = qbe_lbl(g, "sret_wnend")
+  let rty = TResult(ok_ty, err_ty)
+  let ei_opt = qbe_sret_wide_enum_info(g, rty)
+  qbe_emit3(g, tag, " =l loadl ", buf)
+  if ei_opt is Some(_) {
+    let c2 = qbe_tmp(g); let l_bx = qbe_lbl(g, "sret_wnbx"); let l_ub = qbe_lbl(g, "sret_wnub")
+    qbe_emit4(g, c2, " =w ceql ", tag, ", 2")
+    qbe_emit_term_jnz(g, c2, l_bx, l_ub)
+    qbe_emit_lbl(g, l_bx)
+    qbe_emit3(g, "storel 0, ", obj, "")
+    qbe_copy_words(g, pir_off_ptr(g, buf, 8), pir_off_ptr(g, obj, 8), 1)
+    qbe_emit_term2(g, "jmp ", l_end)
+    qbe_emit_lbl(g, l_ub)
+  }
+  qbe_emit4(g, "storel ", tag, ", ", obj)
+  qbe_sret_wide_branch(g, tag, false, l_el, l_ot)
+  let tup = match ei_opt {
+    Some((en, einfo, hp, rcm)) => qbe_box_wide_enum(g, buf, en, einfo, hp, rcm)
+    None => match qbe_sret_wide_opt_inner(g, rty) {
+      Some(inner) => qbe_box_inline_opt8(g, pir_off_ptr(g, buf, 8), inner)
+      None => qbe_box_wide_elems(g, buf, qbe_sret_wide_tuple_elems(g, rty).unwrap_or([]), ok_ty)
+    }
+  }
+  qbe_emit4(g, "storel ", tup, ", ", pir_off_ptr(g, obj, 8))
+  qbe_emit_term2(g, "jmp ", l_end)
+  qbe_emit_lbl(g, l_ot)
+  qbe_copy_words(g, pir_off_ptr(g, buf, 8), pir_off_ptr(g, obj, 8), 1)
+  qbe_emit_term2(g, "jmp ", l_end)
+  qbe_emit_lbl(g, l_end)
+  match pir_sret_result_rc_payload(g, obj, ok_ty, err_ty) {
+    Some((pr, pt)) => pe.rc_scopes[depth].push(PirRcVar::{ name: if dest.length() > 0 { "__sres:" + dest } else { "__sres" }, ty: pt, is_slot: false, reg_or_slot: pr })
+    None => ()
+  }
+  obj
+}
+
+///| Boxes `[enum_tag @ +0, pay0 @ +8]` at `ep`, preserving unit and `TBool` static singletons.
+fn qbe_emit_wide_enum_box_body(
+  g : QbeGen, ep : String, en : String, einfo : EnumInfo, hp : Int64, rcm : Int64,
+) -> String {
+  let etag = qbe_tmp(g); let l_end = qbe_lbl(g, "wbe_end"); let res_slot = qbe_alloc_slot(g)
+  qbe_emit3(g, etag, " =l loadl ", ep)
+  let emit_const = fn(sym : String) -> Unit {
+    let r = qbe_tmp(g); qbe_emit(g, r + " =l add " + sym + ", 24")
+    qbe_emit4(g, "storel ", r, ", ", res_slot); qbe_emit_term2(g, "jmp ", l_end)
+  }
+  let mut has_rc = false; let mut has_sc = false; let mut vi = 0
+  while vi < einfo.variants.length() {
+    let v = einfo.variants[vi]; let bit = 1L << vi.to_int64()
+    let is_u = (hp & bit) == 0L
+    if is_u || v.field_tys[0] is TBool {
+      let l_hit = qbe_lbl(g, "wbe_h"); let l_nx = qbe_lbl(g, "wbe_n"); let c = qbe_tmp(g)
+      qbe_emit(g, c + " =w ceql " + etag + ", " + vi.to_string())
+      qbe_emit_term_jnz(g, c, l_hit, l_nx)
+      qbe_emit_lbl(g, l_hit)
+      if is_u {
+        emit_const(qbe_register_enum_const(g, en, v.name, vi))
+      } else {
+        let pv = qbe_tmp(g); let l_t = qbe_lbl(g, "wbe_t"); let l_f = qbe_lbl(g, "wbe_f")
+        qbe_emit3(g, pv, " =l loadl ", pir_off_ptr(g, ep, 8))
+        qbe_emit_jnz_l(g, pv, l_t, l_f)
+        qbe_emit_lbl(g, l_t); emit_const(qbe_register_enum_bool_const(g, en, v.name, vi, 1, false))
+        qbe_emit_lbl(g, l_f); emit_const(qbe_register_enum_bool_const(g, en, v.name, vi, 0, false))
+      }
+      qbe_emit_lbl(g, l_nx)
+    } else if (rcm & bit) != 0L { has_rc = true } else { has_sc = true }
+    vi = vi + 1
+  }
+  let emit_box = fn(is_rc : Bool) -> Unit {
+    let pv = qbe_tmp(g); let obj = qbe_tmp(g)
+    qbe_emit3(g, pv, " =l loadl ", pir_off_ptr(g, ep, 8))
+    if !g.prof_sites {
+      qbe_emit_box_call(g, obj, if is_rc { 37 } else { 5 }, [etag, pv])
+    } else {
+      let da = if !is_rc { QbeWideDropArg::{ tag_flags: 0, drop_val: "0", tail_words: [] } }
+        else if !g.target_wasm { qbe_dynamic_slot_drop_arg_wide(g, 16, [1], [], []) }
+        else { QbeWideDropArg::{ tag_flags: 0, drop_val: qbe_register_slot_drop(g, [1]), tail_words: [] } }
+      pir_emit_alloc_uninit(g, obj, 16, 5, da, "alloc:enum")
+      qbe_emit4(g, "storel ", etag, ", ", obj)
+      qbe_emit4(g, "storel ", pv, ", ", pir_off_ptr(g, obj, 8))
+      qbe_emit_drop_tail_stores(g, obj, 16, da.tail_words)
+    }
+    qbe_emit4(g, "storel ", obj, ", ", res_slot); qbe_emit_term2(g, "jmp ", l_end)
+  }
+  if has_rc && has_sc {
+    let l_rc = qbe_lbl(g, "wbe_rc"); let l_sc = qbe_lbl(g, "wbe_sc")
+    qbe_jnz_mask_bit(g, rcm, etag, l_rc, l_sc)
+    qbe_emit_lbl(g, l_rc); emit_box(true)
+    qbe_emit_lbl(g, l_sc); emit_box(false)
+  } else if has_rc { emit_box(true) } else if has_sc { emit_box(false) } else { qbe_emit_term(g, "hlt") }
+  qbe_emit_lbl(g, l_end)
+  let out = qbe_tmp(g)
+  qbe_emit3(g, out, " =l loadl ", res_slot)
+  out
+}
+
+///| Boxes the enum half (`buf + 8`) of a wide enum buffer (helper unless `--profile`;
+///| `weak` under `qbe_weak_synth` with canonical qualified enum name and weak enum headers).
+fn qbe_box_wide_enum(
+  g : QbeGen, buf : String, en : String, einfo : EnumInfo, hp : Int64, rcm : Int64,
+) -> String {
+  let ep = pir_off_ptr(g, buf, 8)
+  if g.prof_sites { return qbe_emit_wide_enum_box_body(g, ep, en, einfo, hp, rcm) }
+  let weak = qbe_weak_synth(g)
+  let canon_en = if weak { qbe_qualify_nominal_name(g, en) } else { en }
+  let sym = "$__pion_wide_box_enum_" + (if weak { "" } else { g.pkg_prefix }) + qbe_mangle_qual_sym(canon_en)
+  if !g.eq_fn_seen.contains(sym) {
+    g.eq_fn_seen.set(sym, true)
+    let sb = g.fn_body; let sa = g.fn_allocs; let sl = g.cur_lbl; let st = g.block_term; let tmp = g.next_tmp; let lbl = g.next_lbl
+    // Its numbers start over: its text must not depend on the function that needs it first.
+    g.fn_body = StringBuilder(); g.fn_allocs = StringBuilder(); g.cur_lbl = "@start"; g.block_term = false; g.next_tmp = 0; g.next_lbl = 0
+    let res = qbe_emit_wide_enum_box_body(g, "%ep", canon_en, einfo, hp, rcm)
+    qbe_emit_term(g, "ret " + res)
+    let hsb = StringBuilder()
+    hsb.write_string(qbe_synth_fn_kw(g) + "l " + sym + "(l %ep) {\n@start\n")
+    hsb.write_builder(g.fn_allocs); hsb.write_builder(g.fn_body); hsb.write_string("}\n\n")
+    g.fn_body = sb; g.fn_allocs = sa; g.cur_lbl = sl; g.block_term = st; g.next_tmp = tmp; g.next_lbl = lbl
+    g.extra_fns.push(hsb.to_string())
+  }
+  let r = qbe_tmp(g)
+  qbe_emit4(g, r, " =l call ", sym, "(l " + ep + ")")
+  r
+}
+
+///| A fresh tuple or POD val struct of the elements of the wide buffer `buf` (its `Ok` / `Some` arm): inline under
+///| `--profile` (the allocation keeps its call site), else one call of the unit's shared helper.
+fn qbe_box_wide_elems(g : QbeGen, buf : String, es : Array[Ty], inner_ty : Ty) -> String {
+  if g.prof_sites {
+    let tup = match qbe_sret_val_struct_pod(g, inner_ty) {
+      Some(si) => qbe_alloc_sret_val_struct_box(g, si)
+      None => qbe_alloc_sret_tuple_box(g, es)
+    }
+    qbe_copy_words(g, pir_off_ptr(g, buf, 8), tup, es.length())
+    return tup
+  }
+  let r = qbe_tmp(g)
+  qbe_emit4(g, r, " =l call ", qbe_wide_box_fn(g, es.length(), false), "(l " + buf + ")")
+  r
+}
+
+///| The unit-local helper boxing a wide buffer `%b` of `n` elements: `$..wide_tup<n>` returns a fresh
+///| `n`-word scalar tuple of `+8..`, `$..wide_opt<n>` the niche `Option` (`0` for `None`, never reading
+///| past the tag then), so an escaping call site boxes with one call.
+fn qbe_wide_box_fn(g : QbeGen, n : Int, opt : Bool) -> String {
+  let sym = "$pion_" + g.pkg_prefix + (if opt { "wide_opt" } else { "wide_tup" }) + n.to_string()
+  if g.eq_fn_seen.contains(sym) {
+    return sym
+  }
+  g.eq_fn_seen.set(sym, true)
+  let sb = StringBuilder()
+  sb.write_string("function l " + sym + "(l %b) {\n@start\n")
+  if opt {
+    sb.write_string("    %t =l loadl %b\n    %c =w cnel %t, 0\n    jnz %c, @some, @none\n@some\n")
+  }
+  sb.write_string("    %o =l call $pion_alloc_uninit(w " + (n * 8).to_string() + ", w 4, l 0)\n")
+  let mut i = 0
+  while i < n {
+    let k = i.to_string()
+    sb.write_string("    %s" + k + " =l add %b, " + (8 + i * 8).to_string() + "\n    %v" + k + " =l loadl %s" + k + "\n")
+    sb.write_string("    %d" + k + " =l add %o, " + (i * 8).to_string() + "\n    storel %v" + k + ", %d" + k + "\n")
+    i = i + 1
+  }
+  sb.write_string("    ret %o\n")
+  if opt {
+    sb.write_string("@none\n    ret 0\n")
+  }
+  sb.write_string("}\n\n")
+  g.extra_fns.push(sb.to_string())
+  sym
+}
+
+///|
+fn qbe_copy_words(g : QbeGen, src : String, dst : String, n : Int) -> Unit {
+  let mut i = 0
+  while i < n {
+    let w = qbe_tmp(g)
+    qbe_emit3(g, w, " =l loadl ", pir_off_ptr(g, src, i * 8))
+    qbe_emit4(g, "storel ", w, ", ", pir_off_ptr(g, dst, i * 8))
+    i = i + 1
+  }
+}
+
+///| Branches on a wide tag: `Ok` / `Some` (the in-place elements) to `l_el`, else to `l_ot`.
+fn qbe_sret_wide_branch(g : QbeGen, tag : String, is_opt : Bool, l_el : String, l_ot : String) -> Unit {
+  if is_opt {
+    qbe_emit_jnz_l(g, tag, l_el, l_ot)
+  } else {
+    qbe_emit_jnz_l(g, tag, l_ot, l_el)
+  }
+  qbe_emit_lbl(g, l_el)
+}
+
+///| Boxes a wide `sret` buffer: `Ok` / `Some` box the tuple or 1-slot enum (a niche `Some` is
+///| that object), `Err` boxes `+8`, `None` is `0`; no word past the tag is read off its variant's path.
+fn qbe_box_sret_wide(g : QbeGen, buf : String, ret_ty : Ty, es : Array[Ty]) -> String {
+  let rt = subst_ty(ret_ty, g.cur_type_subst)
+  let ei_opt = qbe_sret_wide_enum_info(g, rt)
+  if rt is TOption(_) && !g.prof_sites && ei_opt is None {
+    let r = qbe_tmp(g)
+    qbe_emit4(g, r, " =l call ", qbe_wide_box_fn(g, es.length(), true), "(l " + buf + ")")
+    return r
+  }
+  let slot = qbe_alloc_slot(g)
+  let tag = qbe_tmp(g)
+  let l_el = qbe_lbl(g, "sret_wel")
+  let l_ot = qbe_lbl(g, "sret_wot")
+  let l_end = qbe_lbl(g, "sret_wend")
+  qbe_emit3(g, tag, " =l loadl ", buf)
+  if ei_opt is Some(_) {
+    let c2 = qbe_tmp(g); let l_bx = qbe_lbl(g, "sret_wbx"); let l_ub = qbe_lbl(g, "sret_wub")
+    qbe_emit4(g, c2, " =w ceql ", tag, ", 2")
+    qbe_emit_term_jnz(g, c2, l_bx, l_ub)
+    qbe_emit_lbl(g, l_bx)
+    let bp = qbe_tmp(g); qbe_emit3(g, bp, " =l loadl ", pir_off_ptr(g, buf, 8))
+    let bx = match rt { TResult(ok_ty, err_ty) => qbe_emit_result(g, 0, bp, ok_ty, err_ty); _ => bp }
+    qbe_emit4(g, "storel ", bx, ", ", slot); qbe_emit_term2(g, "jmp ", l_end)
+    qbe_emit_lbl(g, l_ub)
+  }
+  qbe_sret_wide_branch(g, tag, rt is TOption(_), l_el, l_ot)
+  let inner_ty = match rt {
+    TResult(ok_ty, _) => ok_ty
+    TOption(it) => it
+    _ => TUnit
+  }
+  let tup = match ei_opt {
+    Some((en, einfo, hp, rcm)) => qbe_box_wide_enum(g, buf, en, einfo, hp, rcm)
+    None => match qbe_sret_wide_opt_inner(g, rt) {
+      Some(inner) => qbe_box_inline_opt8(g, pir_off_ptr(g, buf, 8), inner)
+      None => qbe_box_wide_elems(g, buf, es, inner_ty)
+    }
+  }
+  let el = match rt {
+    TResult(ok_ty, err_ty) => qbe_emit_result(g, 0, tup, ok_ty, err_ty)
+    _ => tup
+  }
+  qbe_emit4(g, "storel ", el, ", ", slot)
+  qbe_emit_term2(g, "jmp ", l_end)
+  qbe_emit_lbl(g, l_ot)
+  let ot = match rt {
+    TResult(ok_ty, err_ty) => {
+      let pay = qbe_tmp(g)
+      qbe_emit3(g, pay, " =l loadl ", pir_off_ptr(g, buf, 8))
+      qbe_emit_result(g, 1, pay, ok_ty, err_ty)
+    }
+    _ => "0"
+  }
+  qbe_emit4(g, "storel ", ot, ", ", slot)
+  qbe_emit_term2(g, "jmp ", l_end)
+  qbe_emit_lbl(g, l_end)
+  let r = qbe_tmp(g)
+  qbe_emit3(g, r, " =l loadl ", slot)
+  r
+}
+
+///| Copies a 2-word non-RC scalar `Option` from `src` into `dst + 8..+16`,
+///| reading `src + 8` only when `opt_tag != 0` (`$pion_none_hdr` has no `+8` word).
+fn qbe_emit_copy_opt8_into(g : QbeGen, src : String, dst : String) -> Unit {
+  let otag = qbe_tmp(g)
+  let l_s = qbe_lbl(g, "wopt_s"); let l_n = qbe_lbl(g, "wopt_n"); let l_d = qbe_lbl(g, "wopt_d")
+  qbe_emit3(g, otag, " =l loadl ", src)
+  qbe_emit4(g, "storel ", otag, ", ", pir_off_ptr(g, dst, 8))
+  qbe_emit_jnz_l(g, otag, l_s, l_n)
+  qbe_emit_lbl(g, l_s)
+  qbe_copy_words(g, pir_off_ptr(g, src, 8), pir_off_ptr(g, dst, 16), 1)
+  qbe_emit_term2(g, "jmp ", l_d)
+  qbe_emit_lbl(g, l_n)
+  qbe_emit3(g, "storel 0, ", pir_off_ptr(g, dst, 16), "")
+  qbe_emit_term2(g, "jmp ", l_d)
+  qbe_emit_lbl(g, l_d)
+}
+
+///| Copies a wide-ABI value `reg` into the wide buffer `dst` (`+1` on an RC `Err` or enum payload):
+///| `reg` is a kept wide buffer, a boxed `Result` (`+8` holds the payload) or a niche `Option` (`0` = `None`).
+fn qbe_copy_sret_wide(g : QbeGen, reg : String, ret_ty : Ty, es : Array[Ty], dst : String) -> Unit {
+  let rt = subst_ty(ret_ty, g.cur_type_subst)
+  let wide = qbe_sret_wide_reg(g, reg)
+  let is_opt = rt is TOption(_)
+  let ei_opt = qbe_sret_wide_enum_info(g, rt)
+  let opt_in = qbe_sret_wide_opt_inner(g, rt)
+  let tag = qbe_tmp(g)
+  let l_el = qbe_lbl(g, "sret_wcel")
+  let l_ot = qbe_lbl(g, "sret_wcot")
+  let l_end = qbe_lbl(g, "sret_wcend")
+  let emit_boxed_enum = fn(ep : String) -> Unit {
+    qbe_rc_inc(g, ep, TString)
+    qbe_emit3(g, "storel 2, ", dst, "")
+    qbe_emit4(g, "storel ", ep, ", ", pir_off_ptr(g, dst, 8))
+    qbe_emit3(g, "storel 0, ", pir_off_ptr(g, dst, 16), "")
+    qbe_emit_term2(g, "jmp ", l_end)
+  }
+  if is_opt && !wide {
+    qbe_emit4(g, tag, " =l cnel ", reg, ", 0")
+  } else {
+    qbe_emit3(g, tag, " =l loadl ", reg)
+  }
+  if ei_opt is Some(_) && wide {
+    let c2 = qbe_tmp(g); let l_bx = qbe_lbl(g, "sret_wcbx"); let l_ub = qbe_lbl(g, "sret_wcub")
+    qbe_emit4(g, c2, " =w ceql ", tag, ", 2")
+    qbe_emit_term_jnz(g, c2, l_bx, l_ub)
+    qbe_emit_lbl(g, l_bx)
+    let bp = qbe_tmp(g); qbe_emit3(g, bp, " =l loadl ", pir_off_ptr(g, reg, 8))
+    emit_boxed_enum(bp)
+    qbe_emit_lbl(g, l_ub)
+  }
+  qbe_emit4(g, "storel ", tag, ", ", dst)
+  qbe_sret_wide_branch(g, tag, is_opt, l_el, l_ot)
+  let src = if wide {
+    pir_off_ptr(g, reg, 8)
+  } else if is_opt {
+    reg
+  } else {
+    let p = qbe_tmp(g)
+    qbe_emit3(g, p, " =l loadl ", pir_off_ptr(g, reg, 8))
+    p
+  }
+  match ei_opt {
+    Some((_, _, hp, rcm)) =>
+      if !wide {
+        emit_boxed_enum(src)
+      } else {
+        let etag = qbe_tmp(g)
+        qbe_emit3(g, etag, " =l loadl ", src)
+        qbe_emit4(g, "storel ", etag, ", ", pir_off_ptr(g, dst, 8))
+        qbe_emit_wide_enum_copy_pay(g, src, dst, etag, hp, rcm)
+        qbe_emit_term2(g, "jmp ", l_end)
+      }
+    None => {
+      if opt_in is Some(_) { qbe_emit_copy_opt8_into(g, src, dst) } else { qbe_copy_words(g, src, pir_off_ptr(g, dst, 8), es.length()) }
+      qbe_emit_term2(g, "jmp ", l_end)
+    }
+  }
+  qbe_emit_lbl(g, l_ot)
+  match rt {
+    TResult(_, err_ty) => {
+      let pay = qbe_tmp(g)
+      qbe_emit3(g, pay, " =l loadl ", pir_off_ptr(g, reg, 8))
+      qbe_rc_inc(g, pay, err_ty)
+      qbe_emit4(g, "storel ", pay, ", ", pir_off_ptr(g, dst, 8))
+      if ei_opt is Some(_) || opt_in is Some(_) { qbe_emit3(g, "storel 0, ", pir_off_ptr(g, dst, 16), "") }
+    }
+    _ => ()
+  }
+  qbe_emit_term2(g, "jmp ", l_end)
+  qbe_emit_lbl(g, l_end)
+}
+
+///| Emits `Ok(...)` / `Some(...)` / `Err(e)` / `None` straight into wide buffer `dst` (`%__sret` or pooled wide slot).
+fn qbe_emit_wide_ctor_into(pe : PirEmit, dst : String, dest_ty : Ty, ret_e : Option[LExpr], moved : Array[(Int, Int)]) -> Bool {
+  let g = pe.g
+  let is_ret = dst == "%__sret"
+  let move_depth = if is_ret { 0 } else { pe.rc_scopes.length() - 1 }
+  let ei_opt = if is_ret { qbe_sret_wide_enum_info(g, dest_ty) } else { None }
+  let opt_in = if is_ret { qbe_sret_wide_opt_inner(g, dest_ty) } else { None }
+  let es = match (if is_ret { qbe_sret_wide_tuple_elems(g, dest_ty) } else { qbe_wide_branch_elems(g, dest_ty) }) {
+    Some(x) => x
+    None => if ei_opt is Some(_) || opt_in is Some(_) { [] } else { return false }
+  }
+  let (vname, args) = match ret_e {
+    Some(LCtor(_, vn, a, _)) => (vn, a)
+    _ => return false
+  }
+  let mut tag = if vname == "Ok" || vname == "None" { "0" } else { "1" }
+  if (vname == "Ok" || vname == "Some") && args.length() == 1 {
+    match opt_in {
+      Some(inner) => {
+        if vname != "Ok" { return false }
+        match args[0] {
+          LCtor(_, "None", cargs, _) if cargs.length() == 0 => {
+            qbe_emit3(g, "storel 0, ", pir_off_ptr(g, dst, 8), "")
+            qbe_emit3(g, "storel 0, ", pir_off_ptr(g, dst, 16), "")
+          }
+          LCtor(_, "Some", cargs, _) if cargs.length() == 1 => {
+            let pv = qbe_coerce_val(g, pir_emit_expr_moving(pe, cargs[0], move_depth, moved), inner)
+            qbe_emit3(g, "storel 1, ", pir_off_ptr(g, dst, 8), "")
+            qbe_store_heap_slot(g, pv, pir_off_ptr(g, dst, 16), inner)
+          }
+          te => {
+            let temps : Array[(String, Ty)] = []
+            let oreg = pir_coerce_borrowed(pe, pir_emit_expr_borrowed(pe, te, temps), TOption(inner), temps)
+            qbe_emit_copy_opt8_into(g, oreg, dst)
+            pir_drop_temps(pe, temps)
+          }
+        }
+      }
+      None => match ei_opt {
+      Some((en, einfo, _, _)) =>
+        match args[0] {
+          LCtor(_, vn, cargs, _) if cargs.length() <= 1 => {
+            let mut etag = -1
+            let mut i = 0
+            while i < einfo.variants.length() {
+              if einfo.variants[i].name == vn { etag = i; break }
+              i = i + 1
+            }
+            if etag < 0 || cargs.length() != einfo.variants[etag].field_tys.length() { return false }
+            if cargs.length() == 1 {
+              let fty = einfo.variants[etag].field_tys[0]
+              let pv = qbe_coerce_val(g, pir_emit_expr_moving(pe, cargs[0], move_depth, moved), fty)
+              qbe_store_heap_slot(g, pv, pir_off_ptr(g, dst, 16), fty)
+            }
+            qbe_emit4(g, "storel ", etag.to_string(), ", ", pir_off_ptr(g, dst, 8))
+          }
+          te => {
+            let ev_reg = qbe_coerce_val(g, pir_emit_expr_moving(pe, te, move_depth, moved), TEnum(en, []))
+            qbe_emit4(g, "storel ", ev_reg, ", ", pir_off_ptr(g, dst, 8))
+            qbe_emit3(g, "storel 0, ", pir_off_ptr(g, dst, 16), "")
+            tag = "2"
+          }
+        }
+      None =>
+        match args[0] {
+          LTuple(xs, _) | LStruct(_, xs, _) if xs.length() == es.length() => {
+            let regs : Array[String] = []
+            let mut i = 0
+            while i < xs.length() {
+              regs.push(qbe_coerce_val(g, pir_emit_expr_moving(pe, xs[i], move_depth, moved), es[i]))
+              i = i + 1
+            }
+            i = 0
+            while i < regs.length() {
+              qbe_store_heap_slot(g, regs[i], pir_off_ptr(g, dst, 8 + i * 8), es[i])
+              i = i + 1
+            }
+          }
+          te => {
+            let inner_ty = match subst_ty(dest_ty, g.cur_type_subst) {
+              TResult(ot, _) => ot
+              TOption(it) => it
+              _ => TTuple(es)
+            }
+            let temps : Array[(String, Ty)] = []
+            let treg = pir_coerce_borrowed(pe, pir_emit_expr_borrowed(pe, te, temps), inner_ty, temps)
+            let dst_p = pir_off_ptr(g, dst, 8)
+            if !is_ret {
+              let cmp = qbe_tmp(g); let l_cp = qbe_lbl(g, "wbc_cp"); let l_sk = qbe_lbl(g, "wbc_sk")
+              qbe_emit5(g, cmp, " =w ceql ", treg, ", ", dst_p)
+              qbe_emit_term_jnz(g, cmp, l_sk, l_cp)
+              qbe_emit_lbl(g, l_cp)
+              qbe_copy_words(g, treg, dst_p, es.length())
+              qbe_emit_term2(g, "jmp ", l_sk)
+              qbe_emit_lbl(g, l_sk)
+            } else {
+              qbe_copy_words(g, treg, dst_p, es.length())
+            }
+            pir_drop_temps(pe, temps)
+          }
+        }
+    }
+    }
+  } else if vname == "Err" && args.length() == 1 {
+    let err_ty = match subst_ty(dest_ty, g.cur_type_subst) {
+      TResult(_, et) => et
+      _ => return false
+    }
+    let pv = pir_emit_expr_moving(pe, args[0], move_depth, moved)
+    let pl = qbe_as_l(g, qval(qbe_coerce_val(g, pv, err_ty), err_ty))
+    qbe_emit4(g, "storel ", pl, ", ", pir_off_ptr(g, dst, 8))
+    if ei_opt is Some(_) || opt_in is Some(_) { qbe_emit3(g, "storel 0, ", pir_off_ptr(g, dst, 16), "") }
+  } else if vname != "None" || args.length() != 0 {
+    return false
+  }
+  qbe_emit4(g, "storel ", tag, ", ", dst)
+  true
+}
+
+///| `return Ok(...)` / `Some(...)` / `Err(e)` / `None` of a wide-`sret` function: writes straight
+///| into `%__sret`, with no tuple or enum box.
+fn qbe_emit_sret_wide_ctor_ret(pe : PirEmit, ret_e : Option[LExpr], moved : Array[(Int, Int)]) -> Bool {
+  qbe_emit_wide_ctor_into(pe, "%__sret", pe.lfn.ret_ty, ret_e, moved)
+}
+
+///| The payload of a boxed `Result` / `Option` at `obj`; for a kept wide buffer's `Ok` / `Some` arm
+///| (`elems`) the address of its in-place elements, a borrowed headerless tuple.
+fn qbe_sret_sum_payload(g : QbeGen, obj : String, ty : Ty, elems : Bool) -> String {
+  let p1 = pir_off_ptr(g, obj, 8)
+  if elems && qbe_sret_wide_reg(g, obj) {
+    let res = if ty is TEnum(_, _) {
+      let tag = qbe_tmp(g); let c2 = qbe_tmp(g)
+      let l_bx = qbe_lbl(g, "ssp_bx"); let l_in = qbe_lbl(g, "ssp_in"); let l_end = qbe_lbl(g, "ssp_end")
+      qbe_emit3(g, tag, " =l loadl ", obj)
+      qbe_emit4(g, c2, " =w ceql ", tag, ", 2")
+      qbe_emit_term_jnz(g, c2, l_bx, l_in)
+      qbe_emit_lbl(g, l_bx)
+      let bp = qbe_tmp(g); qbe_emit3(g, bp, " =l loadl ", p1)
+      let pr_bx = g.cur_lbl; qbe_emit_term2(g, "jmp ", l_end)
+      qbe_emit_lbl(g, l_in)
+      let pr_in = g.cur_lbl; qbe_emit_term2(g, "jmp ", l_end)
+      qbe_emit_lbl(g, l_end)
+      pir_emit_multi_phi(g, ty, [pr_bx, pr_in], [bp, p1])
+    } else {
+      p1
+    }
+    g.immortal_regs.set(res, true)
+    return res
+  }
+  qbe_load_heap_slot(g, p1, ty)
+}
+
+///| Escape analysis (`pir_collect_noescape_local_aggs`) marks a wide-`sret` call destination `false` in
+///| `cands`: only `match` and `return` read a kept wide buffer, so any other non-escaping use (a call
+///| argument, `==` operand, `Option` builtin receiver, an escaping payload alias) narrows it (`" " + name`
+///| in `escaped`) to a stack `Result` holding a boxed tuple, or a boxed niche `Option`.
+fn qbe_wide_narrow(cands : Map[String, Bool], escaped : Map[String, Bool], es : Array[LExpr]) -> Unit {
+  for e in es {
+    match e {
+      LVar(n, _) if qbe_wide_cand(cands, e) => escaped.set(" " + n, true)
+      _ => ()
+    }
+  }
+}
+
+///|
+fn qbe_wide_cand(cands : Map[String, Bool], e : LExpr) -> Bool {
+  match e {
+    LVar(n, _) =>
+      match cands.get(n) {
+        Some(v) => !v
+        None => false
+      }
+    _ => false
+  }
+}
+
+///|
+fn qbe_wide_arm_falls(body : LBlock) -> Bool {
+  body.stmts.length() == 0 || !l_stmt_diverges(body.stmts[body.stmts.length() - 1])
+}
+
+///|
+fn qbe_wide_payload_vars(g : QbeGen, p : LPat, out : Array[String]) -> Unit {
+  match p {
+    LPCtor(_, vn, subs) if (vn == "Ok" || vn == "Some") && subs.length() == 1 =>
+      match subs[0] {
+        // Non-RC payloads (e.g. `UInt64` in `Some(v)` from a wide `Option` alias) are copied by value.
+        LPVar(x, xty) if pir_needs_rc(g, xty) || xty is TError || xty is TParam(_) => out.push(x)
+        _ => ()
+      }
+    _ => ()
+  }
+}
+
+///| A `match` on the wide candidate `sn`: an `Ok(t)` / `Some(t)` payload `t` points into `sn`'s buffer,
+///| so `t` joins `cands` as an alias whose escape escapes `sn`. `Ok(t) => t` with every other arm
+///| diverging (a `?`) makes the `match` destination that alias instead, when it joins by a `phi`
+///| (`<= 62` arms; a `mut` destination narrows `sn` in `qbe_wide_alias_escapes`). An or-pattern
+///| binding anything would merge the buffer pointer with another value: it narrows `sn`.
+fn qbe_wide_match_aliases(g : QbeGen, sn : String, arms : Array[LArm], dest : String, cands : Map[String, Bool], escaped : Map[String, Bool]) -> Unit {
+  if !qbe_wide_cand(cands, LVar(sn, TUnit)) {
+    return
+  }
+  for a in arms {
+    if a.pat is LPOr(_) {
+      let vs : Array[String] = []
+      pir_collect_pat_vars(a.pat, vs)
+      if vs.length() > 0 {
+        escaped.set(" " + sn, true)
+        return
+      }
+    }
+  }
+  let mut j = 0
+  while j < arms.length() {
+    let xs : Array[String] = []
+    qbe_wide_payload_vars(g, arms[j].pat, xs)
+    for x in xs {
+      let body = arms[j].body
+      let mut alias = x
+      if dest.length() > 0 && arms.length() <= 62 && body.stmts.length() == 0 && (match body.tail { Some(LVar(t, _)) => t == x; _ => false }) {
+        let mut others_fall = false
+        let mut k = 0
+        while k < arms.length() {
+          if k != j && qbe_wide_arm_falls(arms[k].body) {
+            others_fall = true
+          }
+          k = k + 1
+        }
+        if !others_fall && !cands.get(dest).unwrap_or(false) {
+          alias = dest
+        }
+      }
+      cands.set(alias, false)
+      cands.set(" " + alias + " " + sn, true)
+    }
+    j = j + 1
+  }
+}
+
+///| Propagate escape through match destinations to their sources. Payload aliases (`" "`) only narrow
+///| wide buffers; branch value forwards (`"\t"`) escape the source whenever the destination escapes or narrows.
+fn qbe_wide_alias_escapes(cands : Map[String, Bool], escaped : Map[String, Bool], mut_vars : Map[String, Bool]) -> Unit {
+  let keys = cands.keys()
+  let mut changed = true
+  while changed {
+    changed = false
+    for k in keys {
+      if k.length() <= 2 { continue }
+      let lead = k.code_unit_at(0)
+      if lead != 32 && lead != 9 { continue }
+      let mut sp = 1
+      while sp < k.length() && k.code_unit_at(sp) != 32 { sp = sp + 1 }
+      let alias = slice_str(k, 1, sp)
+      if escaped.contains(alias) || escaped.contains(" " + alias) || (mut_vars.contains(alias) && !cands.get(alias).unwrap_or(false)) {
+        let src = slice_str(k, sp + 1, k.length())
+        let mark = if lead == 9 || cands.get(src).unwrap_or(false) { src } else { " " + src }
+        if !escaped.contains(mark) {
+          escaped.set(mark, true)
+          changed = true
+        }
+      }
+    }
+  }
+}
+
+///| Names and types of a `mut` wide `Option` local split by `qbe_sret_wide_mut_sroa`.
+struct QbeWideMut {
+  name : String
+  ty : Ty
+  es : Array[Ty]
+  tag : String
+  elems : Array[String]
+  bad : Array[Bool]
+}
+
+///| `x`'s value rebuilt from its scalars (read anywhere but a `match` scrutinee).
+fn qbe_wm_value(w : QbeWideMut) -> LExpr {
+  let xs : Array[LExpr] = []
+  let mut i = 0
+  while i < w.es.length() {
+    xs.push(LVar(w.elems[i], w.es[i]))
+    i = i + 1
+  }
+  LIte(LVar(w.tag, TBool), LCtor("Option", "Some", [LTuple(xs, TTuple(w.es))], w.ty), LCtor("Option", "None", [], w.ty), w.ty)
+}
+
+///|
+fn qbe_wm_exprs(es : Array[LExpr], w : QbeWideMut) -> Array[LExpr] {
+  let out : Array[LExpr] = []
+  for e in es {
+    out.push(qbe_wm_expr(e, w))
+  }
+  out
+}
+
+///|
+fn qbe_wm_expr(e : LExpr, w : QbeWideMut) -> LExpr {
+  if !l_expr_mentions(e, w.name) {
+    return e
+  }
+  match e {
+    LVar(_, _) => qbe_wm_value(w)
+    LBin(op, a, b, t) => LBin(op, qbe_wm_expr(a, w), qbe_wm_expr(b, w), t)
+    LUn(op, a, t) => LUn(op, qbe_wm_expr(a, w), t)
+    LField(o, f, st, ft) => LField(qbe_wm_expr(o, w), f, st, ft)
+    LTupleGet(o, i, t) => LTupleGet(qbe_wm_expr(o, w), i, t)
+    LCtor(k, v, es, t) => LCtor(k, v, qbe_wm_exprs(es, w), t)
+    LStruct(k, es, t) => LStruct(k, qbe_wm_exprs(es, w), t)
+    LTuple(es, t) => LTuple(qbe_wm_exprs(es, w), t)
+    LArrayLit(es, t) => LArrayLit(qbe_wm_exprs(es, w), t)
+    LPure(f, es, t) => LPure(f, qbe_wm_exprs(es, w), t)
+    LIte(c, a, b, t) => LIte(qbe_wm_expr(c, w), qbe_wm_expr(a, w), qbe_wm_expr(b, w), t)
+    _ => {
+      w.bad[0] = true // a closure capturing `x`
+      e
+    }
+  }
+}
+
+///| `x := v` as scalar stores: `None`, `Some((a, b))`, or `Some(t)` of a tuple variable `t`.
+fn qbe_wm_store(v : LExpr, w : QbeWideMut, decl : Bool, out : Array[LStmt]) -> Unit {
+  let vals : Array[LExpr] = []
+  let some = match v {
+    LCtor(_, vn, args, _) if vn == "None" && args.length() == 0 => {
+      if decl {
+        for t in w.es {
+          vals.push(if t is TBool { l_bool(false) } else if t is TChar { LLit("char", "0", TChar) } else { l_int_lit(0, t) })
+        }
+      }
+      false
+    }
+    LCtor(_, vn, args, _) if vn == "Some" && args.length() == 1 =>
+      match args[0] {
+        LTuple(xs, _) if xs.length() == w.es.length() => {
+          for x in xs {
+            vals.push(x)
+          }
+          true
+        }
+        LVar(tv, tty) => {
+          let mut i = 0
+          while i < w.es.length() {
+            vals.push(LTupleGet(LVar(tv, tty), i, tty))
+            i = i + 1
+          }
+          true
+        }
+        _ => {
+          w.bad[0] = true
+          return
+        }
+      }
+    _ => {
+      w.bad[0] = true
+      return
+    }
+  }
+  for x in vals {
+    if l_expr_mentions(x, w.name) {
+      w.bad[0] = true
+      return
+    }
+  }
+  out.push(if decl { LSLet(w.tag, TBool, l_bool(some)) } else { LSAssign(w.tag, l_bool(some)) })
+  let mut i = 0
+  while i < vals.length() {
+    out.push(if decl { LSLet(w.elems[i], w.es[i], vals[i]) } else { LSAssign(w.elems[i], vals[i]) })
+    i = i + 1
+  }
+}
+
+///| `Some(p)` / `None` / `_` over `(tag, e0, e1[, e2])`, or `None` when a pattern binds the payload whole.
+fn qbe_wm_pat(p : LPat, n : Int) -> Option[LPat] {
+  let ps : Array[LPat] = []
+  match p {
+    LPWild => return Some(LPWild)
+    LPCtor(_, vn, subs) if vn == "None" && subs.length() == 0 => ps.push(LPBool(false))
+    LPCtor(_, vn, subs) if vn == "Some" && subs.length() == 1 => {
+      ps.push(LPBool(true))
+      match subs[0] {
+        LPWild => ()
+        LPTuple(es) if es.length() == n => {
+          for e in es {
+            ps.push(e)
+          }
+        }
+        _ => return None
+      }
+    }
+    _ => return None
+  }
+  while ps.length() < n + 1 {
+    ps.push(LPWild)
+  }
+  Some(LPTuple(ps))
+}
+
+///|
+fn qbe_wm_block(b : LBlock, w : QbeWideMut) -> LBlock {
+  let out : Array[LStmt] = []
+  for s in b.stmts {
+    if w.bad[0] {
+      return b
+    }
+    qbe_wm_stmt(s, w, out)
+  }
+  let tail = match b.tail {
+    Some(te) => Some(qbe_wm_expr(te, w))
+    None => None
+  }
+  LBlock::{ stmts: out, tail: tail }
+}
+
+///|
+fn qbe_wm_stmt(s : LStmt, w : QbeWideMut, out : Array[LStmt]) -> Unit {
+  let n = w.name
+  match s {
+    LSLet(x, _, v) if x == n => qbe_wm_store(v, w, true, out)
+    LSAssign(x, v) if x == n => qbe_wm_store(v, w, false, out)
+    LSLet(x, t, v) => out.push(LSLet(x, t, qbe_wm_expr(v, w)))
+    LSLetTuple(xs, ts, v) => {
+      if xs.contains(n) {
+        w.bad[0] = true
+      }
+      out.push(LSLetTuple(xs, ts, qbe_wm_expr(v, w)))
+    }
+    LSAssign(x, v) => out.push(LSAssign(x, qbe_wm_expr(v, w)))
+    LSSetField(r, rt, path, tys, v) => {
+      if r == n {
+        w.bad[0] = true
+      }
+      out.push(LSSetField(r, rt, path, tys, qbe_wm_expr(v, w)))
+    }
+    LSCall(d, t, callee, args, mo, asg, sp) => {
+      if d == n || mo.contains(n) {
+        w.bad[0] = true
+      }
+      let nargs : Array[LArg] = []
+      for a in args {
+        match a {
+          AVal(e) => nargs.push(AVal(qbe_wm_expr(e, w)))
+          AMut(e) => {
+            if l_expr_mentions(e, n) {
+              w.bad[0] = true
+            }
+            nargs.push(a)
+          }
+        }
+      }
+      let ncallee = match callee {
+        CClosure(ce) => CClosure(qbe_wm_expr(ce, w))
+        _ => callee
+      }
+      out.push(LSCall(d, t, ncallee, nargs, mo, asg, sp))
+    }
+    LSIf(c, tb, eb, d, t) if d != n => out.push(LSIf(qbe_wm_expr(c, w), qbe_wm_block(tb, w), qbe_wm_block(eb, w), d, t))
+    LSMatch(sc, st, arms, d, t) if d != n => {
+      for a in arms {
+        let vs : Array[String] = []
+        pir_collect_pat_vars(a.pat, vs)
+        if vs.contains(n) {
+          w.bad[0] = true
+        }
+      }
+      let pats : Array[LPat] = []
+      for a in arms {
+        match qbe_wm_pat(a.pat, w.es.length()) {
+          Some(p) => pats.push(p)
+          None => break
+        }
+      }
+      let direct = sc is LVar(_, _) && l_expr_mentions(sc, n) && pats.length() == arms.length()
+      let narms : Array[LArm] = []
+      let mut i = 0
+      while i < arms.length() {
+        narms.push(LArm::{ pat: if direct { pats[i] } else { arms[i].pat }, body: qbe_wm_block(arms[i].body, w) })
+        i = i + 1
+      }
+      if direct {
+        let xs : Array[LExpr] = [LVar(w.tag, TBool)]
+        let ets : Array[Ty] = [TBool]
+        i = 0
+        while i < w.es.length() {
+          xs.push(LVar(w.elems[i], w.es[i]))
+          ets.push(w.es[i])
+          i = i + 1
+        }
+        let tty = TTuple(ets)
+        out.push(LSMatch(LTuple(xs, tty), tty, narms, d, t))
+      } else {
+        out.push(LSMatch(qbe_wm_expr(sc, w), st, narms, d, t))
+      }
+    }
+    LSLoop(b) => out.push(LSLoop(qbe_wm_block(b, w)))
+    LSReturn(e) => out.push(LSReturn(qbe_wm_expr(e, w)))
+    LSAssert(e, m, sp) => out.push(LSAssert(qbe_wm_expr(e, w), m, sp))
+    LSBreak | LSContinue | LSPanic(_, _) => out.push(s)
+    _ => w.bad[0] = true // an `if` / `match` assigning `x` as its destination
+  }
+}
+
+///|
+fn qbe_wm_find(b : LBlock, g : QbeGen, mut_vars : Map[String, Bool], out : Array[(String, Ty)]) -> Unit {
+  for s in b.stmts {
+    match s {
+      LSLet(x, t, _) if mut_vars.contains(x) && !g.boxed_mut_vars.contains(x) &&
+        (match subst_ty(t, g.cur_type_subst) { TOption(TTuple(_)) => true; _ => false }) &&
+        qbe_sret_wide_tuple_elems(g, t) is Some(_) => out.push((x, t))
+      LSIf(_, tb, eb, _, _) => {
+        qbe_wm_find(tb, g, mut_vars, out)
+        qbe_wm_find(eb, g, mut_vars, out)
+      }
+      LSMatch(_, _, arms, _, _) => {
+        for a in arms {
+          qbe_wm_find(a.body, g, mut_vars, out)
+        }
+      }
+      LSLoop(lb) => qbe_wm_find(lb, g, mut_vars, out)
+      _ => ()
+    }
+  }
+}
+
+///|
+fn qbe_wm_fresh(base : String, used : Map[String, Bool]) -> String {
+  let mut name = base
+  let mut k = 1
+  while used.contains(name) {
+    name = base + "_" + k.to_string()
+    k = k + 1
+  }
+  used.set(name, true)
+  name
+}
+
+///| In a wide-`sret` `Option` function, a `let mut x : Option[(A, B[, C])]` (integer / `Bool` /
+///| `Char` elements) that is only set to `None` / `Some(..)` becomes a `Bool` tag plus one `mut`
+///| local per element: a `match x` with tuple / wildcard payload patterns matches the scalars, every
+///| other read (`return x` included) rebuilds the value, so reassignments box no tuple.
+fn qbe_sret_wide_mut_sroa(g : QbeGen, lfn : LFnDef, body : LBlock, mut_vars : Map[String, Bool]) -> LBlock {
+  let ret_ty = lfn.ret_ty
+  if mut_vars.length() == 0 || !(match subst_ty(ret_ty, g.cur_type_subst) { TOption(TTuple(_)) => true; _ => false }) ||
+    qbe_sret_wide_tuple_elems(g, ret_ty) is None {
+    return body
+  }
+  let cands : Array[(String, Ty)] = []
+  qbe_wm_find(body, g, mut_vars, cands)
+  if cands.length() == 0 {
+    return body
+  }
+  // The scalars' names avoid every name of the function (parameters, locals, pattern bindings).
+  let used : Map[String, Bool] = Map([])
+  pir_collect_all_names_block(body, used)
+  for p in lfn.params {
+    used.set(p.name, true)
+  }
+  let mut cur = body
+  for c in cands {
+    let es = qbe_sret_wide_tuple_elems(g, c.1).unwrap_or([])
+    let mut ok = true
+    let mut decls = 0
+    for d in cands {
+      if d.0 == c.0 {
+        decls = decls + 1
+      }
+    }
+    if decls > 1 {
+      ok = false // declared twice: not the function-unique shape this split relies on
+    }
+    for t in es {
+      if !(l_is_int_ty(t) || t is TBool || t is TChar) {
+        ok = false
+      }
+    }
+    if ok {
+      let elems : Array[String] = []
+      let mut i = 0
+      while i < es.length() {
+        elems.push(qbe_wm_fresh(c.0 + "__w" + i.to_string(), used))
+        i = i + 1
+      }
+      let w = QbeWideMut::{ name: c.0, ty: c.1, es: es, tag: qbe_wm_fresh(c.0 + "__wt", used), elems: elems, bad: [false] }
+      let nb = qbe_wm_block(cur, w)
+      if !w.bad[0] {
+        cur = nb
+        mut_vars.set(w.tag, true)
+        for e in elems {
+          mut_vars.set(e, true)
+        }
+      }
+    }
+  }
+  cur
+}
+
+///|
+/// Last-use moves for `mut` local lets, assignments, field stores, array pushes,
+/// flat array sets and aggregate lets (`LStruct` / `LCtor` / `LTuple` /
+/// `LArrayLit`, nested): an immutable RC local of the innermost scope stored
+/// exactly once in an owning slot, mentioned nowhere else in the statement and
+/// never again in the block, hands its reference to the destination (no
+/// `rc_inc` here, no `rc_dec` at scope exit). Every other entry of that scope
+/// is pre-blocked in the returned `moved`; `None` when nothing can move.
+fn qbe_let_move_plan(
+  pe : PirEmit,
+  s : LStmt,
+  stmts : Array[LStmt],
+  next_i : Int,
+  tail : Option[LExpr],
+  mc : Array[Map[String, Int]],
+) -> Option[(Int, Array[(Int, Int)], Int)] {
+  let d = pe.rc_scopes.length() - 1
+  if d < 0 || pe.rc_scopes[d].length() == 0 { return None }
+  let other : Array[LExpr] = []
+  let (e, check_target, target, allow_var) = match s {
+    LSLet(name, ty, rhs) => {
+      let is_mut = pe.mut_vars.contains(name) && !qbe_is_mut_pod_var(pe, name) && !pe.borrowed_mut_vars.contains(name)
+      (rhs, is_mut, ty, is_mut)
+    }
+    LSAssign(name, rhs) => {
+      if qbe_is_mut_pod_var(pe, name) || pe.borrowed_mut_vars.contains(name) { return None }
+      let ty = match pe.slot_tys.get(name) {
+        Some(t) => t
+        None => match pe.lfn.var_tys.get(name) {
+          Some(t) => t
+          None => l_expr_ty(rhs)
+        }
+      }
+      other.push(LVar(name, ty))
+      (rhs, true, ty, true)
+    }
+    LSSetField(root, rty, path, stys, rhs) => {
+      let last = path.length() - 1
+      if last < 0 || last >= stys.length() { return None }
+      let fty = match stys[last] {
+        TStruct(n, ta) => match pir_lookup_struct_field_inst(pe.g, n, ta, path[last]) {
+          Some((_, ty)) => ty
+          None => return None
+        }
+        _ => return None
+      }
+      other.push(LVar(root, rty))
+      (rhs, true, fty, true)
+    }
+    LSCall("", _, CBuiltin("Pion.Array.push"), args, outs, false, _) if outs.length() == 0 && args.length() == 2 => {
+      let arr = pir_arg_expr(args[0])
+      let rhs = pir_arg_expr(args[1])
+      let elem = match l_expr_ty(arr) { TArray(t) => t; _ => l_expr_ty(rhs) }
+      other.push(arr)
+      match qbe_flat_elem_field_tys(pe.g, elem) {
+        Some(ftys) => match rhs {
+          LStruct(_, fs, _) | LTuple(fs, _) if fs.length() == ftys.length() => {
+            let mut k = 0
+            while k < fs.length() {
+              if qbe_needs_untyped_val_norm(pe.g, l_expr_ty(fs[k]), ftys[k]) { return None }
+              k = k + 1
+            }
+            (rhs, true, elem, false)
+          }
+          _ => return None
+        }
+        None => (rhs, true, elem, true)
+      }
+    }
+    LSCall("", _, CBuiltin(bn), args, outs, false, _) if outs.length() == 0 && args.length() == 3 && (bn == "Pion.Array.set" || bn == "Pion.FixedArray.set") => {
+      let arr = pir_arg_expr(args[0])
+      let idx = pir_arg_expr(args[1])
+      let rhs = pir_arg_expr(args[2])
+      let elem = match l_expr_ty(arr) { TArray(t) | TFixedArray(t) => t; _ => l_expr_ty(rhs) }
+      match qbe_flat_elem_field_tys(pe.g, elem) {
+        Some(ftys) => match rhs {
+          LStruct(_, fs, _) | LTuple(fs, _) if fs.length() == ftys.length() => {
+            let mut k = 0
+            while k < fs.length() {
+              if qbe_needs_untyped_val_norm(pe.g, l_expr_ty(fs[k]), ftys[k]) { return None }
+              k = k + 1
+            }
+            other.push(arr)
+            other.push(idx)
+            (rhs, true, elem, false)
+          }
+          _ => return None
+        }
+        None => return None
+      }
+    }
+    _ => return None
+  }
+  match e {
+    LVar(_, _) if allow_var => ()
+    LStruct(_, _, _) | LCtor(_, _, _, _) | LTuple(_, _) | LArrayLit(_, _) => ()
+    _ => return None
+  }
+  if check_target {
+    if !pir_needs_rc(pe.g, target) || qbe_ty_has_untyped_option(target) ||
+      qbe_ty_has_untyped_result(target) || qbe_needs_untyped_val_norm(pe.g, l_expr_ty(e), target) { return None }
+  }
+  let direct : Map[String, Int] = Map([])
+  qbe_move_slots(e, direct, other)
+  if direct.length() == 0 { return None }
+  let anchors : Map[String, Bool] = Map([])
+  for k in pe.borrow_anchors.keys() { anchors.set(pe.borrow_anchors.get(k).unwrap_or(""), true) }
+  let moved : Array[(Int, Int)] = []
+  let mut any = false
+  for i, rv in pe.rc_scopes[d] {
+    let n = rv.name
+    let mut ok = !rv.is_slot && direct.get(n).unwrap_or(0) == 1 &&
+      pe.ssa_vals.get(n).unwrap_or("") == rv.reg_or_slot &&
+      !pe.mut_vars.contains(n) && !pe.mut_param_set.contains(n) && !pe.g.boxed_mut_vars.contains(n) &&
+      !pir_is_pinned_owner(pe, n) && !pe.ephemeral_borrows.contains(n) && !anchors.contains(n) &&
+      !qbe_ty_has_untyped_option(rv.ty) && !qbe_ty_has_untyped_result(rv.ty)
+    for x in other { if ok && l_expr_mentions(x, n) { ok = false } }
+    if ok && pir_block_last_mention_cached(stmts, next_i, tail, n, mc) < 0 { any = true } else { moved.push((d, i)) }
+  }
+  if any { Some((d, moved, moved.length())) } else { None }
+}
+
+///|
+/// Splits an aggregate into the variables in its owning slots (`direct`, with
+/// counts) and every other subexpression (`other`).
+fn qbe_move_slots(e : LExpr, direct : Map[String, Int], other : Array[LExpr]) -> Unit {
+  match e {
+    LVar(n, _) => direct.set(n, direct.get(n).unwrap_or(0) + 1)
+    LStruct(_, es, _) | LCtor(_, _, es, _) | LTuple(es, _) | LArrayLit(es, _) => {
+      for x in es { qbe_move_slots(x, direct, other) }
+    }
+    _ => other.push(e)
+  }
+}
+
+///|
+/// Drops the entries `qbe_let_move_plan`'s statement actually moved from their
+/// scope, so no later exit (scope end, `return`, `break`, `continue`) releases them.
+fn qbe_prune_moved(pe : PirEmit, mv : Option[(Int, Array[(Int, Int)], Int)]) -> Unit {
+  match mv {
+    Some((d, moved, pre)) if moved.length() > pre && d < pe.rc_scopes.length() => {
+      let keep : Array[PirRcVar] = []
+      for i, rv in pe.rc_scopes[d] {
+        let mut gone = false
+        let mut k = pre
+        while k < moved.length() { if moved[k].0 == d && moved[k].1 == i { gone = true }; k = k + 1 }
+        if !gone { keep.push(rv) }
+      }
+      pe.rc_scopes[d] = keep
+    }
+    _ => ()
+  }
+}
+
+///|
+/// Plans pre-unlock RC drops for dead bindings in the innermost scope mentioned
+/// by the value/callback argument (not the receiver) of a Mutex unlock-bearing call.
+fn qbe_mutex_pre_unlock_plan(
+  pe : PirEmit,
+  s : LStmt,
+  stmts : Array[LStmt],
+  next_i : Int,
+  tail : Option[LExpr],
+  mc : Array[Map[String, Int]],
+) -> Option[Array[String]] {
+  let d = pe.rc_scopes.length() - 1
+  if d < 0 || pe.rc_scopes[d].length() == 0 { return None }
+  match s {
+    LSCall(_, _, CBuiltin(bn), args, _, false, _) if args.length() == 2 && (
+      bn == "Pion.Mutex.replace" || bn == "Pion.Mutex.unlock" ||
+      bn == "Pion.Mutex.with_lock" || bn == "Pion.Mutex.update" ||
+      bn == "Pion.Mutex.replace_with"
+    ) => {
+      let drops : Array[String] = []
+      let e0 = pir_arg_expr(args[0])
+      let e1 = pir_arg_expr(args[1])
+      let anchors : Map[String, Bool] = Map([])
+      for k in pe.borrow_anchors.keys() { anchors.set(pe.borrow_anchors.get(k).unwrap_or(""), true) }
+      for rv in pe.rc_scopes[d] {
+        let n = rv.name
+        let reg_ok = if rv.is_slot {
+          pe.slots.get(n).unwrap_or("") == rv.reg_or_slot
+        } else {
+          pe.ssa_vals.get(n).unwrap_or("") == rv.reg_or_slot
+        }
+        if reg_ok &&
+          l_expr_mentions(e1, n) && !l_expr_mentions(e0, n) &&
+          !pe.mut_vars.contains(n) && !pe.mut_param_set.contains(n) &&
+          !pe.g.boxed_mut_vars.contains(n) &&
+          !pir_is_pinned_owner(pe, n) && !pe.ephemeral_borrows.contains(n) &&
+          !pe.str_spans.contains(n) && !anchors.contains(n) &&
+          pir_block_last_mention_cached(stmts, next_i, tail, n, mc) < 0 {
+          drops.push(n)
+        }
+      }
+      if drops.length() > 0 { Some(drops) } else { None }
+    }
+    _ => None
+  }
+}
+
+///|
+fn qbe_rc_var_matches_scrut(pe : PirEmit, rv : PirRcVar, sv : String, sres_name : String) -> Bool {
+  if rv.name == sres_name { return true }
+  if rv.name != sv { return false }
+  if rv.is_slot { pe.slots.get(sv).unwrap_or("") == rv.reg_or_slot } else { pe.ssa_vals.get(sv).unwrap_or("") == rv.reg_or_slot }
+}
+
+///|
+/// Drops a dead scrutinee (`sv` or `"__sres:" + sv`) in the innermost RC scope right after
+/// `LSMatch(LVar(sv, _), sty, _, dest, mty)` falls through; `sret_res_pool` recycles at scope exit.
+fn qbe_drop_dead_match_scrutinee(
+  pe : PirEmit, s : LStmt, stmts : Array[LStmt], next_i : Int, tail : Option[LExpr], mc : Array[Map[String, Int]],
+) -> Unit {
+  if pe.g.block_term { return }
+  let d = pe.rc_scopes.length() - 1
+  if d < 0 || pe.rc_scopes[d].length() == 0 { return }
+  let (sv, sty, dest, mty) = match s {
+    LSMatch(LVar(sv, _), sty, _, dest, mty) if sv.length() > 0 && sv != dest => (sv, sty, dest, mty)
+    _ => return
+  }
+  if pe.mut_vars.contains(sv) || pe.mut_param_set.contains(sv) || pe.g.boxed_mut_vars.contains(sv) ||
+    pir_is_pinned_owner(pe, sv) || pe.ephemeral_borrows.contains(sv) || pe.str_spans.contains(sv) {
+    return
+  }
+  let g = pe.g
+  // Kept wide sret buffers hand out borrowed in-place enum/tuple pointers via `qbe_sret_sum_payload`.
+  let sv_reg = pe.ssa_vals.get(sv).unwrap_or("")
+  if sv_reg.length() > 0 && qbe_sret_wide_reg(g, sv_reg) && dest.length() > 0 {
+    let dr = pe.ssa_vals.get(dest).unwrap_or("")
+    let dmty = subst_ty(mty, g.cur_type_subst)
+    if (dr.length() > 0 && g.immortal_regs.contains(dr)) || dmty is TEnum(_, _) || dmty is TTuple(_) {
+      return
+    }
+  }
+  let sres_name = "__sres:" + sv
+  let sc = pe.rc_scopes[d]
+  let mut any = false
+  for rv in sc { if qbe_rc_var_matches_scrut(pe, rv, sv, sres_name) { any = true; break } }
+  if !any || pir_block_last_mention_cached(stmts, next_i, tail, sv, mc) >= 0 { return }
+  if pe.borrow_anchors.length() > 0 {
+    for k in pe.borrow_anchors.keys() {
+      if pe.borrow_anchors.get(k).unwrap_or("") == sv { return }
+    }
+  }
+  let check_strong = lg_uses_handles(pe.lg)
+  if check_strong && lg_ty_holds_strong(pe.lg, l_gq_ty(g.tc.pkg_name, subst_ty(sty, g.cur_type_subst))) { return }
+  let drops : Array[PirRcVar] = []
+  let keep_rev : Array[PirRcVar] = []
+  let mut j = sc.length() - 1
+  while j >= 0 {
+    let rv = sc[j]
+    if qbe_rc_var_matches_scrut(pe, rv, sv, sres_name) {
+      if check_strong && lg_ty_holds_strong(pe.lg, l_gq_ty(g.tc.pkg_name, subst_ty(rv.ty, g.cur_type_subst))) { return }
+      drops.push(rv)
+    } else {
+      keep_rev.push(rv)
+    }
+    j = j - 1
+  }
+  for rv in drops { pir_emit_rc_drop_var(pe, rv, true) }
+  let keep : Array[PirRcVar] = []
+  let mut m = keep_rev.length() - 1
+  while m >= 0 { keep.push(keep_rev[m]); m = m - 1 }
+  pe.rc_scopes[d] = keep
+}

@@ -1,0 +1,265 @@
+// Adversarial E2E suite for in-place `mut` arguments (#811): a `mut` parameter
+// reuses the caller's slot, a plain `mut` local is passed by address, and a
+// borrowed argument is pinned only when the callee could release it. Every
+// case rebinds or mutates the `mut` side, then reads the other argument through
+// a runtime string concatenation, so an unsound elision is a heap-use-after-free
+// under ASan.
+
+struct Key {
+  sched : String
+  rounds : Int
+}
+
+struct S {
+  mut mf : String
+  f : String
+}
+
+fn mk(tag : String, i : Int) -> String {
+  tag + "-" + i.to_string() + "-payload-0123456789abcdefghijklmnop"
+}
+
+fn rd(s : String) -> Int {
+  let t = s + "!"
+  t.length()
+}
+
+// 1. let a = x; f(a, mut x): the callee rebinds `b` while `a` is the old object
+//    (`f(x, mut x)` itself is E_VERIFY_ALIASING).
+fn c1(a : String, mut b : String) -> Int {
+  b = mk("c1new", 1)
+  rd(a) * 3 + rd(b)
+}
+
+// 2. let s = k.sched; f(s, mut k) (`f(k.sched, mut k)` is E_VERIFY_ALIASING).
+fn c2(s : String, mut k : Key) -> Int {
+  k = Key::{ sched: mk("c2k", k.rounds), rounds: k.rounds + 1 }
+  rd(s) * 5 + rd(k.sched) + k.rounds
+}
+
+// 3. let mut dst = k.sched; f(k.sched, mut dst): both name one object.
+fn c3(s : String, mut dst : String) -> Int {
+  dst = mk("c3", 3)
+  rd(s) + rd(dst) * 7
+}
+
+// 4. f(s.mf, s, mut o): the callee overwrites the `mut` field it was given.
+fn c4(x : String, s : S, mut o : String) -> Int {
+  s.mf = mk("c4mf", 4)
+  o = mk("c4o", 4)
+  rd(x) * 11 + rd(o) + rd(s.mf)
+}
+
+// 5. f(arr[0], arr, mut o) / let x = arr[0]; f(x, mut arr): elements dropped in the callee.
+fn c5(x : String, arr : Array[String], mut o : String) -> Int {
+  arr.clear()
+  arr.push(mk("c5n", 5))
+  o = mk("c5o", 5)
+  rd(x) * 13 + rd(o) + arr.length()
+}
+
+fn c5b(x : String, mut arr : Array[String]) -> Int {
+  arr[0] = mk("c5b0", 6)
+  let n = rd(x)
+  arr = [mk("c5b1", 7)]
+  n * 17 + rd(x) + rd(arr[0])
+}
+
+// 6. Evaluation order: f(mut x, g(x)), f(mut x, { x = ...; ... }).
+fn g6(x : String) -> String {
+  x + "+g6"
+}
+
+fn c6(mut x : String, y : String) -> Int {
+  x = x + "|" + y
+  rd(x)
+}
+
+// 7. Nested forwarding, conditional rebinding, early return, closure capture.
+fn c7_leaf(mut a : String, mut b : String, cond : Bool) -> Int {
+  if cond {
+    a = mk("c7a", 7)
+    return rd(a) + rd(b)
+  }
+  b = b + "x"
+  rd(a) + rd(b) * 2
+}
+
+fn c7_mid(mut a : String, mut b : String, cond : Bool) -> Int {
+  let r = c7_leaf(mut a, mut b, cond)
+  if !cond {
+    b = mk("c7mid", 8)
+  }
+  r + rd(a) + rd(b) * 3
+}
+
+fn c7_top(mut a : String, mut b : String, cond : Bool) -> Int {
+  c7_mid(mut a, mut b, cond) + rd(a)
+}
+
+fn c7_clo(mut a : String, n : Int) -> Int {
+  let mut b = a
+  let bump = fn() { b = b + "c" }
+  let mut i = 0
+  while i < n {
+    bump()
+    i = i + 1
+  }
+  a = b
+  rd(a)
+}
+
+fn c7_boxed(mut a : String, n : Int) -> Int {
+  let mut b = a + "b"
+  let bump = fn() { b = b + "d" }
+  let mut i = 0
+  while i < n {
+    bump()
+    i = i + 1
+  }
+  c7_leaf(mut a, mut b, n > 2) + rd(b)
+}
+
+// 8. Generic forwarding instantiated with a heap type and a scalar.
+fn fwd[T](x : T, mut y : T, z : T) -> T {
+  y = z
+  x
+}
+
+// 9. `mut` field / element places next to a copy of the same place.
+fn c9(x : String, mut d : String) -> Int {
+  d = mk("c9", 9)
+  rd(x) * 19 + rd(d)
+}
+
+// 10. sret tuple destructuring with a `mut` argument and a borrowed one.
+fn c10(x : String, mut d : String) -> (Int, String) {
+  d = mk("c10", 10)
+  (rd(x), x + d)
+}
+
+// 11. Read-only `mut` parameter (bound once) forwarded through two layers.
+fn c11_leaf(mut d : String, i : Int) -> Int {
+  rd(d) + i
+}
+
+fn c11(k : Key, mut d : String, i : Int) -> Int {
+  c11_leaf(mut d, i) + rd(k.sched)
+}
+
+// 12. Pattern / loop bindings borrowed from the variable passed `mut`.
+fn c12(x : String, mut o : Option[String]) -> Int {
+  o = None
+  rd(x) * 23
+}
+
+fn c13(x : String, mut arr : Array[String]) -> Int {
+  arr = [mk("c13n", 130)]
+  rd(x) * 29 + rd(arr[0])
+}
+
+pub fn main(world : World) -> Int {
+  let mut acc = 0
+
+  let mut x1 = mk("c1old", 1)
+  let a1 = x1
+  acc = acc + c1(a1, mut x1)
+  acc = acc + rd(x1) + rd(a1)
+
+  let mut k2 = Key::{ sched: mk("c2s", 2), rounds: 2 }
+  let s1 = k2.sched
+  acc = acc + c2(s1, mut k2)
+  acc = acc + rd(s1)
+  let s2 = k2.sched
+  acc = acc + c2(s2, mut k2)
+  acc = acc + rd(s2) + rd(k2.sched) + k2.rounds
+
+  let k3 = Key::{ sched: mk("c3s", 3), rounds: 3 }
+  let mut dst3 = k3.sched
+  acc = acc + c3(k3.sched, mut dst3)
+  acc = acc + rd(k3.sched) + rd(dst3)
+
+  let s4 = S::{ mf: mk("c4s", 4), f: mk("c4f", 4) }
+  let mut o4 = mk("c4o0", 4)
+  acc = acc + c4(s4.mf, s4, mut o4)
+  let x4 = s4.mf
+  acc = acc + c4(x4, s4, mut o4)
+  acc = acc + rd(x4) + rd(o4) + rd(s4.mf)
+
+  let arr5 = [mk("c5a", 50), mk("c5a", 51)]
+  let mut o5 = mk("c5o0", 5)
+  acc = acc + c5(arr5[0], arr5, mut o5)
+  arr5.push(mk("c5c", 52))
+  let x5 = arr5[0]
+  acc = acc + c5(x5, arr5, mut o5)
+  acc = acc + rd(x5) + rd(o5)
+  let mut arr5b = [mk("c5d", 53), mk("c5d", 54)]
+  let x5b = arr5b[0]
+  acc = acc + c5b(x5b, mut arr5b)
+  acc = acc + rd(x5b)
+  acc = acc + rd(arr5b[0]) + arr5b.length()
+
+  let mut x6 = mk("c6", 6)
+  acc = acc + c6(mut x6, g6(x6))
+  acc = acc + rd(x6)
+  acc = acc + c6(mut x6, { x6 = mk("c6new", 60); x6 + "?" })
+  acc = acc + rd(x6)
+
+  let mut a7 = mk("c7a0", 70)
+  let mut b7 = mk("c7b0", 71)
+  acc = acc + c7_top(mut a7, mut b7, false)
+  acc = acc + c7_top(mut a7, mut b7, true)
+  acc = acc + rd(a7) + rd(b7)
+  acc = acc + c7_clo(mut a7, 3) + rd(a7)
+  acc = acc + c7_boxed(mut a7, 3) + rd(a7)
+  acc = acc + c7_boxed(mut a7, 1) + rd(a7)
+
+  let mut y8 = mk("c8y", 80)
+  let x8 = mk("c8x", 81)
+  let r8 = fwd(x8, mut y8, mk("c8z", 82))
+  acc = acc + rd(r8) + rd(y8) + rd(x8)
+  let mut yi = 5
+  acc = acc + fwd(7, mut yi, 9) + yi
+  let y8c = y8
+  let r8b = fwd(y8c, mut y8, x8)
+  acc = acc + rd(r8b) + rd(y8) + rd(y8c)
+
+  let mut s9 = S::{ mf: mk("c9mf", 90), f: mk("c9f", 91) }
+  let x9 = s9.mf
+  acc = acc + c9(x9, mut s9.mf)
+  acc = acc + c9(s9.f, mut s9.mf)
+  acc = acc + rd(s9.mf) + rd(x9)
+  let mut arr9 = [mk("c9a", 92), mk("c9a", 93)]
+  let y9 = arr9[0]
+  acc = acc + c9(y9, mut arr9[0])
+  acc = acc + rd(arr9[0]) + rd(arr9[1]) + rd(y9)
+
+  let mut a10 = mk("c10a", 100)
+  let b10 = a10
+  let (n10, t10) = c10(b10, mut a10)
+  acc = acc + n10 + rd(t10) + rd(a10) + rd(b10)
+
+  let k11 = Key::{ sched: mk("c11k", 110), rounds: 11 }
+  let mut d11 = mk("c11d", 111)
+  let mut i = 0
+  while i < 4 {
+    acc = acc + c11(k11, mut d11, i)
+    i = i + 1
+  }
+  acc = acc + rd(d11)
+
+  let mut o12 : Option[String] = Some(mk("c12", 120))
+  match o12 {
+    Some(y) => acc = acc + c12(y, mut o12)
+    None => ()
+  }
+  acc = acc + (if o12 is None { 1 } else { 2 })
+  let mut arr13 = [mk("c13a", 131), mk("c13b", 132)]
+  for y in arr13 {
+    acc = acc + c13(y, mut arr13)
+  }
+  acc = acc + rd(arr13[0])
+
+  io_println(world, "rc_mut_arg_inplace ok:" + acc.to_string())
+  0
+}

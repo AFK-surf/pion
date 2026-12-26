@@ -1,0 +1,219 @@
+///|
+/// `src` with every `@` replaced by `inner`, `levels` times over, starting
+/// from `leaf`: `pnt_wrap("f(@)", "x", 3)` is `f(f(f(x)))`.
+fn pnt_wrap(shape : String, leaf : String, levels : Int) -> String {
+  let mut s = leaf
+  let mut i = 0
+  while i < levels {
+    let sb = StringBuilder()
+    let mut k = 0
+    while k < shape.length() {
+      let c = str_code_at(shape, k)
+      if c == 64 {
+        sb.write_string(s)
+      } else {
+        sb.write_string(t_str_slice(shape, k, k + 1))
+      }
+      k = k + 1
+    }
+    s = sb.to_string()
+    i = i + 1
+  }
+  s
+}
+
+///|
+/// The smallest nesting budget under which `src` parses (searched up to `cap`), or -1.
+fn pnt_min_budget(src : String, cap : Int) -> Int {
+  let mut lim = 1
+  while lim <= cap {
+    let pr = parse_source_nest_limit("pnt.pion", src, lim)
+    if pr.diagnostics.length() == 0 {
+      return lim
+    }
+    lim = lim + 1
+  }
+  -1
+}
+
+///|
+fn pnt_fn(body : String) -> String {
+  "pub fn g(x : Int, f : (Int) -> Int) -> Int {\n  " + body + "\n}\n"
+}
+
+///|
+test "parse nesting budget: every recursive form spends one unit per level" {
+  // Each shape nests its `@` one level deeper. The budget a file needs grows
+  // by exactly one unit per level, so no recursive form is left unbounded.
+  // `pre` + nested shape + `post` is the function body.
+  let shapes = [
+    "f(@)", // call argument
+    "- @", // prefix minus
+    "! @", // prefix not
+    "[@][0]", // array literal element
+    "{ @ }", // block expression (a block and its tail expression)
+    "<a>{@}</a>", // JSX child expression
+    "Array[@]", // type argument
+    "Some(@)", // pattern argument
+  ]
+  let leaves = ["x", "x", "x", "x", "x", "x", "Int", "v"]
+  let pres = ["", "", "", "", "", "", "let y : ", "match x {\n    "]
+  let posts = ["", "", "", "", "", "", " = []\n  0", " => 0\n    _ => 1\n  }"]
+  let per_level = [1, 1, 1, 1, 2, 2, 1, 1]
+  let mut i = 0
+  while i < shapes.length() {
+    let mut prev = -1
+    let mut lv = 1
+    while lv <= 4 {
+      let src = pnt_fn(pres[i] + pnt_wrap(shapes[i], leaves[i], lv) + posts[i])
+      let need = pnt_min_budget(src, 64)
+      assert_true(need > 0, "never parses: " + src)
+      if prev > 0 {
+        assert_true(
+          need - prev == per_level[i],
+          "`" + shapes[i] + "` level " + lv.to_string() + " needs " + need.to_string() +
+          " units after " + prev.to_string() + ":\n" + src,
+        )
+      }
+      prev = need
+      lv = lv + 1
+    }
+    i = i + 1
+  }
+}
+
+///|
+test "parse nesting budget: loops do not count, long chains parse under a tiny budget" {
+  // `a + b + ...`, `1 + (1 + (...))`, `a |> f |> ...`, `a.f().f()...` and
+  // `if .. else if ..` are loops in the parser: they cost no nesting however
+  // long they are.
+  let plus = StringBuilder()
+  let pipe = StringBuilder()
+  let meth = StringBuilder()
+  let elif = StringBuilder()
+  let paren = StringBuilder()
+  plus.write_string("x")
+  pipe.write_string("x")
+  meth.write_string("x")
+  let mut i = 0
+  while i < 2000 {
+    plus.write_string(" + 1")
+    pipe.write_string(" |> f")
+    meth.write_string(".abs()")
+    paren.write_string("1 + (")
+    elif.write_string("if x == " + i.to_string() + " { " + i.to_string() + " } else ")
+    i = i + 1
+  }
+  elif.write_string("{ 0 }")
+  paren.write_string("x")
+  i = 0
+  while i < 2000 {
+    paren.write_string(")")
+    i = i + 1
+  }
+  let srcs = [
+    plus.to_string(),
+    paren.to_string(),
+    pipe.to_string(),
+    meth.to_string(),
+    elif.to_string(),
+  ]
+  let mut k = 0
+  while k < srcs.length() {
+    let pr = parse_source_nest_limit("pnt.pion", pnt_fn(srcs[k]), 4)
+    assert_true(
+      pr.diagnostics.length() == 0 && pr.file.decls.length() == 1,
+      check_result_to_json(pr.diagnostics),
+    )
+    k = k + 1
+  }
+}
+
+///|
+test "parse nesting budget: one past it is a single E_PARSE and the file publishes nothing" {
+  let src =
+    "import \"a\"\n" +
+    "pub use a::item\n" +
+    "pub fn before() -> Int { 1 }\n" +
+    pnt_fn(pnt_wrap("f(@)", "x", 6)) +
+    "pub fn after() -> Int { (((1 + ) }\n"
+  let need = pnt_min_budget(src, 64)
+  // `after` is broken too, so the minimum is never reached: find it on the
+  // file without it.
+  assert_eq(need, -1)
+  let clean =
+    "import \"a\"\npub use a::item\npub fn before() -> Int { 1 }\n" +
+    pnt_fn(pnt_wrap("f(@)", "x", 6))
+  let fits = pnt_min_budget(clean, 64)
+  assert_true(fits > 0, "clean file must parse")
+  let ok = parse_source_nest_limit("pnt.pion", clean, fits)
+  assert_eq(ok.file.decls.length(), 2)
+  assert_eq(ok.file.imports.length(), 1)
+  assert_eq(ok.file.uses.length(), 1)
+
+  let pr = parse_source_nest_limit("pnt.pion", src, fits - 1)
+  assert_true(pr.diagnostics.length() == 1, check_result_to_json(pr.diagnostics))
+  let d = pr.diagnostics[0]
+  assert_eq(d.code, "E_PARSE")
+  assert_eq(d.fixit, PARSE_NEST_FIXIT)
+  assert_eq(d.edits.length(), 0)
+  assert_true(str_contains(d.message, (fits - 1).to_string() + " levels"), d.message)
+  // The innermost `f(` that does not fit: line 5, at the `x` that would be
+  // its argument's operand.
+  assert_eq(d.line, 5)
+  assert_eq(d.col, 3 + 6 * 2)
+  assert_eq(pr.file.decls.length(), 0)
+  assert_eq(pr.file.imports.length(), 0)
+  assert_eq(pr.file.uses.length(), 0)
+}
+
+///|
+test "parse nesting budget: an exhausted budget unwinds every parser stack" {
+  let src = pnt_wrap("(1 + f(-(1 + (@))))", "x", 8)
+  let lex_res = lex_raw("pnt.pion", src)
+  let diags : Array[Diagnostic] = []
+  let p = parser_new("pnt.pion", src, lex_res.tokens, diags, 5)
+  let _ = p_parse_expr(p)
+  assert_eq(diags.length(), 1)
+  assert_eq(diags[0].fixit, PARSE_NEST_FIXIT)
+  assert_eq(p.nest_depth, 0)
+  assert_eq(p.bin_is_paren.length(), 0)
+  assert_eq(p.bin_lhs.length(), 0)
+  assert_eq(p.bin_min_prec.length(), 0)
+  assert_true(p_is_eof(p), "the parser stops at the end of the file")
+}
+
+///|
+test "parse nesting budget: other files of the package keep their own diagnostics" {
+  let src = pnt_fn(pnt_wrap("f(@)", "x", 4))
+  let pr = parse_source_nest_limit("pnt.pion", src, 2)
+  assert_eq(pr.diagnostics.length(), 1)
+  // `user.pion` has an error of its own (`missing`), reported as usual. The
+  // over-budget file has nothing to check and reports only its `E_PARSE`.
+  let other = parse_source("user.pion", "pub fn user() -> Int { missing }\n")
+  let pkg = Package::{ name: "pnt", files: [pr.file, other.file] }
+  let all : Array[Diagnostic] = [pr.diagnostics[0]]
+  let cr = check_package(pkg)
+  tc_append_non_parse_diags(pkg, all, cr.diagnostics)
+  let mut in_pnt = 0
+  let mut in_user = 0
+  let mut k = 0
+  while k < all.length() {
+    if all[k].file == "pnt.pion" {
+      in_pnt = in_pnt + 1
+    } else if all[k].file == "user.pion" {
+      in_user = in_user + 1
+    }
+    k = k + 1
+  }
+  assert_true(in_pnt == 1 && in_user >= 1, check_result_to_json(all))
+}
+
+///|
+test "parse nesting budget: the default is 256 and ordinary nesting checks cleanly" {
+  assert_eq(PARSE_NEST_LIMIT, 256)
+  // A legal program 64 calls deep parses and checks under the default.
+  let src = pnt_fn(pnt_wrap("f(@)", "x", 64))
+  let cr = check_source_files("pnt", ["pnt.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+}

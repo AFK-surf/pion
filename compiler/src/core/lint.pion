@@ -1,0 +1,4644 @@
+///|
+/// Built-in independent linter module for `pionc lint`.
+/// Enforces mandatory, zero-configuration rules (`L_*`) strictly read-only
+/// on top of `CheckedPackage` (`pkg`, `tc`) and original on-disk source texts.
+
+///|
+fn lint_starts_with_underscore(name : String) -> Bool {
+  name.length() > 0 && str_code_at(name, 0) == 95
+}
+
+///|
+fn lint_is_ident_char(c : Int) -> Bool {
+  (c >= 97 && c <= 122) ||
+  (c >= 65 && c <= 90) ||
+  (c >= 48 && c <= 57) ||
+  c == 95
+}
+
+///|
+struct LintFileIndex {
+  src : String
+  starts : Array[Int]
+}
+
+///|
+fn lint_get_file_index(
+  raw_sources : Map[String, String],
+  cache : Map[String, LintFileIndex],
+  file : String,
+) -> Option[LintFileIndex] {
+  match cache.get(file) {
+    Some(idx) => Some(idx)
+    None =>
+      match raw_sources.get(file) {
+        Some(src) => {
+          let idx = LintFileIndex::{ src: src, starts: lint_line_starts(src) }
+          cache.set(file, idx)
+          Some(idx)
+        }
+        None => None
+      }
+  }
+}
+
+///|
+fn lint_line_starts(src : String) -> Array[Int] {
+  let starts : Array[Int] = [0]
+  let mut i = 0
+  while i < src.length() {
+    if str_code_at(src, i) == 10 {
+      starts.push(i + 1)
+    }
+    i = i + 1
+  }
+  starts
+}
+
+///|
+fn lint_line_col_to_offset(
+  src : String,
+  starts : Array[Int],
+  line : Int,
+  col : Int,
+) -> Int {
+  if line < 1 || col < 1 || line > starts.length() {
+    return -1
+  }
+  let ls = starts[line - 1]
+  let off = ls + (col - 1)
+  if off < ls || off > src.length() {
+    return -1
+  }
+  off
+}
+
+///|
+fn lint_line_is_blank(src : String, starts : Array[Int], line : Int) -> Bool {
+  if line < 1 || line > starts.length() {
+    return false
+  }
+  let ls = starts[line - 1]
+  let le = if line < starts.length() { starts[line] } else { src.length() }
+  let mut i = ls
+  while i < le {
+    let c = str_code_at(src, i)
+    if c != 32 && c != 9 && c != 13 && c != 10 {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+///|
+struct LintPos {
+  line : Int
+  col : Int
+}
+
+///|
+fn lint_offset_to_line_col(starts : Array[Int], off : Int) -> LintPos {
+  let mut lo = 0
+  let mut hi = starts.length() - 1
+  while lo < hi {
+    let mid = (lo + hi + 1) / 2
+    if starts[mid] <= off {
+      lo = mid
+    } else {
+      hi = mid - 1
+    }
+  }
+  LintPos::{ line: lo + 1, col: off - starts[lo] + 1 }
+}
+
+///|
+/// Counts physical lines in `src`: `\r\n` counts as 1 line, a trailing `\n`
+/// does not add an extra line, and a non-empty file without trailing `\n`
+/// counts its final line.
+pub fn lint_count_lines(src : String) -> Int {
+  let len = src.length()
+  if len == 0 {
+    return 0
+  }
+  let mut nl = 0
+  let mut i = 0
+  while i < len {
+    if str_code_at(src, i) == 10 {
+      nl = nl + 1
+    }
+    i = i + 1
+  }
+  if str_code_at(src, len - 1) == 10 {
+    nl
+  } else {
+    nl + 1
+  }
+}
+
+///|
+fn lint_detect_eol(src : String) -> String {
+  let mut i = 0
+  while i < src.length() {
+    if str_code_at(src, i) == 10 {
+      if i > 0 && str_code_at(src, i - 1) == 13 {
+        return "\r\n"
+      }
+      return "\n"
+    }
+    i = i + 1
+  }
+  "\n"
+}
+
+///|
+fn lint_skip_ws_and_comments(src : String, start : Int) -> Int {
+  let len = src.length()
+  let mut i = start
+  while i < len {
+    let c = str_code_at(src, i)
+    if c == 32 || c == 9 || c == 13 || c == 10 {
+      i = i + 1
+    } else if c == 47 && i + 1 < len && str_code_at(src, i + 1) == 47 {
+      i = i + 2
+      while i < len && str_code_at(src, i) != 10 {
+        i = i + 1
+      }
+    } else if c == 47 && i + 1 < len && str_code_at(src, i + 1) == 42 {
+      i = i + 2
+      while i + 1 < len && !(str_code_at(src, i) == 42 && str_code_at(src, i + 1) == 47) {
+        i = i + 1
+      }
+      if i + 1 < len {
+        i = i + 2
+      } else {
+        i = len
+      }
+    } else {
+      break
+    }
+  }
+  i
+}
+
+///|
+fn lint_match_keyword_at(src : String, pos : Int, kw : String) -> Bool {
+  let len = src.length()
+  let klen = kw.length()
+  if pos < 0 || pos + klen > len {
+    return false
+  }
+  let mut i = 0
+  while i < klen {
+    if str_code_at(src, pos + i) != str_code_at(kw, i) {
+      return false
+    }
+    i = i + 1
+  }
+  if pos > 0 && lint_is_ident_char(str_code_at(src, pos - 1)) {
+    return false
+  }
+  if pos + klen < len && lint_is_ident_char(str_code_at(src, pos + klen)) {
+    return false
+  }
+  true
+}
+
+///|
+fn lint_diag_with_edit(
+  sp : Span,
+  code : String,
+  message : String,
+  expected : String,
+  found : String,
+  fixit : String,
+  edit_opt : Option[TextEdit],
+) -> Diagnostic {
+  let edits : Array[TextEdit] = []
+  match edit_opt {
+    Some(e) => edits.push(e)
+    None => ()
+  }
+  Diagnostic::{
+    file: sp.file,
+    line: sp.line,
+    col: sp.col,
+    code: code,
+    message: message,
+    expected: expected,
+    found: found,
+    fixit: fixit,
+    edits: edits,
+  }
+}
+
+///|
+fn lint_str_cmp(a : String, b : String) -> Int {
+  let al = a.length()
+  let bl = b.length()
+  let min_l = if al < bl { al } else { bl }
+  let mut i = 0
+  while i < min_l {
+    let ca = str_code_at(a, i)
+    let cb = str_code_at(b, i)
+    if ca < cb {
+      return -1
+    }
+    if ca > cb {
+      return 1
+    }
+    i = i + 1
+  }
+  if al < bl {
+    -1
+  } else if al > bl {
+    1
+  } else {
+    0
+  }
+}
+
+///|
+fn lint_diag_cmp(a : Diagnostic, b : Diagnostic) -> Int {
+  let fc = lint_str_cmp(a.file, b.file)
+  if fc != 0 {
+    return fc
+  }
+  if a.line < b.line {
+    return -1
+  }
+  if a.line > b.line {
+    return 1
+  }
+  if a.col < b.col {
+    return -1
+  }
+  if a.col > b.col {
+    return 1
+  }
+  let cc = lint_str_cmp(a.code, b.code)
+  if cc != 0 {
+    return cc
+  }
+  lint_str_cmp(a.message, b.message)
+}
+
+///|
+pub fn lint_sort_and_dedup_diags(diags : Array[Diagnostic]) -> Array[Diagnostic] {
+  let n = diags.length()
+  let sorted : Array[Diagnostic] = []
+  let mut i = 0
+  while i < n {
+    sorted.push(diags[i])
+    i = i + 1
+  }
+  // Insertion sort (deterministic, stable).
+  i = 1
+  while i < n {
+    let cur = sorted[i]
+    let mut j = i - 1
+    while j >= 0 && lint_diag_cmp(sorted[j], cur) > 0 {
+      sorted[j + 1] = sorted[j]
+      j = j - 1
+    }
+    sorted[j + 1] = cur
+    i = i + 1
+  }
+  let out : Array[Diagnostic] = []
+  i = 0
+  while i < sorted.length() {
+    let d = sorted[i]
+    if out.length() == 0 || lint_diag_cmp(out[out.length() - 1], d) != 0 {
+      out.push(d)
+    }
+    i = i + 1
+  }
+  out
+}
+
+///|
+fn lint_stmt_span(s : Stmt) -> Span {
+  match s {
+    SSkipped(_) => panic(BODY_LEFT_OUT)
+    SLet(_, _, _, _, sp) => sp
+    SLetTuple(_, _, _, sp) => sp
+    SAssign(_, _, sp) => sp
+    SCompoundAssign(_, _, _, sp) => sp
+    SGuard(_, _, sp) => sp
+    SWhile(_, _, sp) => sp
+    SBenchLoop(_, sp) => sp
+    SFor(_, _, _, _, sp) => sp
+    SForRange(_, _, _, _, _, sp) => sp
+    SForIn(_, _, _, _, sp) => sp
+    SReturn(_, sp) => sp
+    SBreak(sp) => sp
+    SContinue(sp) => sp
+    SDebugAssert(_, _, sp) => sp
+    SExpr(_, sp) => sp
+  }
+}
+
+///|
+// =============================================================================
+// Rules 1 & 2: L_IMPLICIT_IMPORT and L_UNUSED_IMPORT
+// =============================================================================
+
+///|
+struct LintImportUsage {
+  used_order : Array[String]
+  first_span : Map[String, Span]
+}
+
+///|
+fn lint_record_alias_use(
+  valid_aliases : Map[String, String],
+  usage : LintImportUsage,
+  alias_name : String,
+  sp : Span,
+) -> Unit {
+  if alias_name.length() == 0 {
+    return
+  }
+  if !valid_aliases.contains(alias_name) {
+    return
+  }
+  if !usage.first_span.contains(alias_name) {
+    usage.used_order.push(alias_name)
+    usage.first_span.set(alias_name, sp)
+  }
+}
+
+///|
+fn lint_record_qual_name_use(
+  valid_aliases : Map[String, String],
+  usage : LintImportUsage,
+  name : String,
+  sp : Span,
+) -> Unit {
+  if has_qual_sep(name) {
+    let qp = split_qual_name(name)
+    lint_record_alias_use(valid_aliases, usage, qp.prefix, sp)
+  }
+}
+
+///|
+fn lint_scan_imports_type(
+  valid_aliases : Map[String, String],
+  usage : LintImportUsage,
+  t : TypeExpr,
+) -> Unit {
+  match t {
+    TyName(name, args, sp) => {
+      lint_record_qual_name_use(valid_aliases, usage, name, sp)
+      let mut i = 0
+      while i < args.length() {
+        lint_scan_imports_type(valid_aliases, usage, args[i])
+        i = i + 1
+      }
+    }
+    TyFn(ps, ret, _) => {
+      let mut i = 0
+      while i < ps.length() {
+        lint_scan_imports_type(valid_aliases, usage, ps[i])
+        i = i + 1
+      }
+      lint_scan_imports_type(valid_aliases, usage, ret)
+    }
+    TyTuple(ts, _) => {
+      let mut i = 0
+      while i < ts.length() {
+        lint_scan_imports_type(valid_aliases, usage, ts[i])
+        i = i + 1
+      }
+    }
+    TyDynTrait(name, sp) => lint_record_qual_name_use(valid_aliases, usage, name, sp)
+    TyMissing(_) => ()
+  }
+}
+
+///|
+fn lint_scan_imports_pat(
+  valid_aliases : Map[String, String],
+  usage : LintImportUsage,
+  p : Pattern,
+) -> Unit {
+  match p {
+    PWild(_) => ()
+    PIdent(_, _) => ()
+    PBool(_, _) => ()
+    PInt(_, _) => ()
+    PString(_, _) => ()
+    PChar(_, _) => ()
+    PVariant(qual, _, pats, _, sp) => {
+      if qual.length() > 0 {
+        let prefix = if has_qual_sep(qual) { split_qual_name(qual).prefix } else { qual }
+        lint_record_alias_use(valid_aliases, usage, prefix, sp)
+      }
+      let mut i = 0
+      while i < pats.length() {
+        lint_scan_imports_pat(valid_aliases, usage, pats[i])
+        i = i + 1
+      }
+    }
+    PTuple(pats, _) => {
+      let mut i = 0
+      while i < pats.length() {
+        lint_scan_imports_pat(valid_aliases, usage, pats[i])
+        i = i + 1
+      }
+    }
+  }
+}
+
+///|
+fn lint_scan_imports_params(
+  valid_aliases : Map[String, String],
+  usage : LintImportUsage,
+  params : Array[Param],
+) -> Unit {
+  let mut i = 0
+  while i < params.length() {
+    lint_scan_imports_type(valid_aliases, usage, params[i].ty)
+    match params[i].default_expr {
+      Some(de) => lint_scan_imports_expr(valid_aliases, usage, de)
+      None => ()
+    }
+    i = i + 1
+  }
+}
+
+///|
+fn lint_scan_imports_bounds(
+  valid_aliases : Map[String, String],
+  usage : LintImportUsage,
+  bounds : Array[TypeBound],
+  sp : Span,
+) -> Unit {
+  let mut i = 0
+  while i < bounds.length() {
+    let ts = bounds[i].traits
+    let mut j = 0
+    while j < ts.length() {
+      lint_record_qual_name_use(valid_aliases, usage, ts[j], sp)
+      j = j + 1
+    }
+    i = i + 1
+  }
+}
+
+///|
+fn lint_scan_imports_stmts(
+  valid_aliases : Map[String, String],
+  usage : LintImportUsage,
+  stmts : Array[Stmt],
+) -> Unit {
+  let mut i = 0
+  while i < stmts.length() {
+    lint_scan_imports_stmt(valid_aliases, usage, stmts[i])
+    i = i + 1
+  }
+}
+
+///|
+fn lint_scan_imports_stmt(
+  valid_aliases : Map[String, String],
+  usage : LintImportUsage,
+  s : Stmt,
+) -> Unit {
+  match s {
+    SSkipped(_) => panic(BODY_LEFT_OUT)
+    SLet(_, _, ty, init, _) => {
+      lint_scan_imports_type(valid_aliases, usage, ty)
+      lint_scan_imports_expr(valid_aliases, usage, init)
+    }
+    SLetTuple(_, ty, init, _) => {
+      lint_scan_imports_type(valid_aliases, usage, ty)
+      lint_scan_imports_expr(valid_aliases, usage, init)
+    }
+    SAssign(lhs, rhs, _) => {
+      lint_scan_imports_expr(valid_aliases, usage, lhs)
+      lint_scan_imports_expr(valid_aliases, usage, rhs)
+    }
+    SCompoundAssign(_, lhs, rhs, _) => {
+      lint_scan_imports_expr(valid_aliases, usage, lhs)
+      lint_scan_imports_expr(valid_aliases, usage, rhs)
+    }
+    SGuard(cond, else_b, _) => {
+      lint_scan_imports_expr(valid_aliases, usage, cond)
+      lint_scan_imports_stmts(valid_aliases, usage, else_b)
+    }
+    SWhile(cond, body, _) => {
+      lint_scan_imports_expr(valid_aliases, usage, cond)
+      lint_scan_imports_stmts(valid_aliases, usage, body)
+    }
+    SBenchLoop(body, _) => lint_scan_imports_stmts(valid_aliases, usage, body)
+    SFor(init_s, cond, step_s, body, _) => {
+      lint_scan_imports_stmt(valid_aliases, usage, init_s)
+      lint_scan_imports_expr(valid_aliases, usage, cond)
+      lint_scan_imports_stmt(valid_aliases, usage, step_s)
+      lint_scan_imports_stmts(valid_aliases, usage, body)
+    }
+    SForRange(_, start_e, end_e, _, body, _) => {
+      lint_scan_imports_expr(valid_aliases, usage, start_e)
+      lint_scan_imports_expr(valid_aliases, usage, end_e)
+      lint_scan_imports_stmts(valid_aliases, usage, body)
+    }
+    SForIn(_, _, iter_e, body, _) => {
+      lint_scan_imports_expr(valid_aliases, usage, iter_e)
+      lint_scan_imports_stmts(valid_aliases, usage, body)
+    }
+    SReturn(opt_e, _) =>
+      match opt_e {
+        Some(e) => lint_scan_imports_expr(valid_aliases, usage, e)
+        None => ()
+      }
+    SBreak(_) => ()
+    SContinue(_) => ()
+    SDebugAssert(cond, msg, _) => {
+      lint_scan_imports_expr(valid_aliases, usage, cond)
+      lint_scan_imports_expr(valid_aliases, usage, msg)
+    }
+    SExpr(e, _) => lint_scan_imports_expr(valid_aliases, usage, e)
+  }
+}
+
+///|
+fn lint_scan_imports_exprs(
+  valid_aliases : Map[String, String],
+  usage : LintImportUsage,
+  es : Array[Expr],
+) -> Unit {
+  let mut i = 0
+  while i < es.length() {
+    lint_scan_imports_expr(valid_aliases, usage, es[i])
+    i = i + 1
+  }
+}
+
+///|
+fn lint_scan_imports_expr(
+  valid_aliases : Map[String, String],
+  usage : LintImportUsage,
+  e : Expr,
+) -> Unit {
+  match e {
+    EInt(_, _) => ()
+    EInt64(_, _) => ()
+    EUInt(_, _) => ()
+    EUInt64(_, _) => ()
+    EDouble(_, _) => ()
+    EFloat(_, _) => ()
+    EBool(_, _) => ()
+    EByte(_, _) => ()
+    EChar(_, _) => ()
+    EString(_, _) => ()
+    EIdent(_, _) => ()
+    EPath(qual, _, sp) => {
+      let prefix = if has_qual_sep(qual) { split_qual_name(qual).prefix } else { qual }
+      lint_record_alias_use(valid_aliases, usage, prefix, sp)
+    }
+    EDotVariant(_, args, _) => lint_scan_imports_exprs(valid_aliases, usage, args)
+    EUnary(_, inner, _) => lint_scan_imports_expr(valid_aliases, usage, inner)
+    EBinary(_, lhs, rhs, _) => {
+      lint_scan_imports_expr(valid_aliases, usage, lhs)
+      lint_scan_imports_expr(valid_aliases, usage, rhs)
+    }
+    ECall(callee, args, _) => {
+      lint_scan_imports_expr(valid_aliases, usage, callee)
+      lint_scan_imports_exprs(valid_aliases, usage, args)
+    }
+    EField(obj, _, _) => lint_scan_imports_expr(valid_aliases, usage, obj)
+    EMethodCall(obj, _, args, _) => {
+      lint_scan_imports_expr(valid_aliases, usage, obj)
+      lint_scan_imports_exprs(valid_aliases, usage, args)
+    }
+    EIndex(obj, idx, _) => {
+      lint_scan_imports_expr(valid_aliases, usage, obj)
+      lint_scan_imports_expr(valid_aliases, usage, idx)
+    }
+    EArrayLit(es, _) => lint_scan_imports_exprs(valid_aliases, usage, es)
+    EStructLit(sname, base, fields, sp) => {
+      lint_record_qual_name_use(valid_aliases, usage, sname, sp)
+      match base {
+        Some(be) => lint_scan_imports_expr(valid_aliases, usage, be)
+        None => ()
+      }
+      let mut i = 0
+      while i < fields.length() {
+        lint_scan_imports_expr(valid_aliases, usage, fields[i].value)
+        i = i + 1
+      }
+    }
+    ETuple(es, _) => lint_scan_imports_exprs(valid_aliases, usage, es)
+    EBlock(stmts, _) => lint_scan_imports_stmts(valid_aliases, usage, stmts)
+    EIf(cond, then_s, else_opt, _) => {
+      lint_scan_imports_expr(valid_aliases, usage, cond)
+      lint_scan_imports_stmts(valid_aliases, usage, then_s)
+      match else_opt {
+        Some(ee) => lint_scan_imports_expr(valid_aliases, usage, ee)
+        None => ()
+      }
+    }
+    EMatch(scrut, arms, _) => {
+      lint_scan_imports_expr(valid_aliases, usage, scrut)
+      let mut i = 0
+      while i < arms.length() {
+        lint_scan_imports_pat(valid_aliases, usage, arms[i].pat)
+        match arms[i].guard_expr {
+          Some(ge) => lint_scan_imports_expr(valid_aliases, usage, ge)
+          None => ()
+        }
+        lint_scan_imports_expr(valid_aliases, usage, arms[i].body)
+        i = i + 1
+      }
+    }
+    EIs(scrut, pat, _) => {
+      lint_scan_imports_expr(valid_aliases, usage, scrut)
+      lint_scan_imports_pat(valid_aliases, usage, pat)
+    }
+    EClosure(params, ret_ty, body, _) => {
+      lint_scan_imports_params(valid_aliases, usage, params)
+      lint_scan_imports_type(valid_aliases, usage, ret_ty)
+      lint_scan_imports_stmts(valid_aliases, usage, body)
+    }
+    EScope(w, f, _) => {
+      lint_scan_imports_expr(valid_aliases, usage, w)
+      lint_scan_imports_expr(valid_aliases, usage, f)
+    }
+    ESpawn(s, f, _) => {
+      lint_scan_imports_expr(valid_aliases, usage, s)
+      lint_scan_imports_expr(valid_aliases, usage, f)
+    }
+    EMove(inner, _) => lint_scan_imports_expr(valid_aliases, usage, inner)
+    EAs(inner, ty, _) => {
+      lint_scan_imports_expr(valid_aliases, usage, inner)
+      lint_scan_imports_type(valid_aliases, usage, ty)
+    }
+    ETry(inner, _) => lint_scan_imports_expr(valid_aliases, usage, inner)
+    EInterp(parts, _) => lint_scan_imports_exprs(valid_aliases, usage, parts)
+    ENamedArg(_, _, arg_e, _) => lint_scan_imports_expr(valid_aliases, usage, arg_e)
+    EMutArg(place, _) => lint_scan_imports_expr(valid_aliases, usage, place)
+    EUnit(_) => ()
+  }
+}
+
+///|
+fn lint_scan_imports_fn(
+  valid_aliases : Map[String, String],
+  usage : LintImportUsage,
+  fd : FnDecl,
+) -> Unit {
+  if fd.receiver_type.length() > 0 {
+    lint_record_qual_name_use(valid_aliases, usage, fd.receiver_type, fd.span)
+  }
+  lint_scan_imports_bounds(valid_aliases, usage, fd.type_bounds, fd.span)
+  lint_scan_imports_params(valid_aliases, usage, fd.params)
+  lint_scan_imports_type(valid_aliases, usage, fd.ret_ty)
+  lint_scan_imports_stmts(valid_aliases, usage, fd.body)
+}
+
+///|
+fn lint_scan_imports_file(
+  valid_aliases : Map[String, String],
+  f : SourceFile,
+) -> LintImportUsage {
+  let usage = LintImportUsage::{ used_order: [], first_span: Map([]) }
+  let mut i = 0
+  while i < f.uses.length() {
+    // `pub use alias::Sym` uses the import even with no other reference.
+    lint_record_alias_use(valid_aliases, usage, f.uses[i].alias_name, f.uses[i].span)
+    i = i + 1
+  }
+  i = 0
+  while i < f.decls.length() {
+    match f.decls[i] {
+      DStruct(sd) => {
+        let mut fi = 0
+        while fi < sd.fields.length() {
+          lint_scan_imports_type(valid_aliases, usage, sd.fields[fi].ty)
+          fi = fi + 1
+        }
+      }
+      DEnum(ed) => {
+        let mut vi = 0
+        while vi < ed.variants.length() {
+          let fs = ed.variants[vi].fields
+          let mut fi = 0
+          while fi < fs.length() {
+            lint_scan_imports_type(valid_aliases, usage, fs[fi])
+            fi = fi + 1
+          }
+          vi = vi + 1
+        }
+      }
+      DFn(fd) => lint_scan_imports_fn(valid_aliases, usage, fd)
+      DExternFn(ef) => {
+        lint_scan_imports_params(valid_aliases, usage, ef.params)
+        lint_scan_imports_type(valid_aliases, usage, ef.ret_ty)
+        if ef.has_body {
+          lint_scan_imports_stmts(valid_aliases, usage, ef.body)
+        }
+      }
+      DTrait(td) => {
+        let mut mi = 0
+        while mi < td.methods.length() {
+          lint_scan_imports_params(valid_aliases, usage, td.methods[mi].params)
+          lint_scan_imports_type(valid_aliases, usage, td.methods[mi].ret_ty)
+          mi = mi + 1
+        }
+      }
+      DImpl(id) => {
+        if id.trait_name.length() > 0 {
+          lint_record_qual_name_use(valid_aliases, usage, id.trait_name, id.span)
+        }
+        if id.target_type.length() > 0 {
+          lint_record_qual_name_use(valid_aliases, usage, id.target_type, id.span)
+        }
+        let mut ai = 0
+        while ai < id.target_type_args.length() {
+          lint_scan_imports_type(valid_aliases, usage, id.target_type_args[ai])
+          ai = ai + 1
+        }
+        lint_scan_imports_bounds(valid_aliases, usage, id.type_bounds, id.span)
+        let mut mi = 0
+        while mi < id.methods.length() {
+          lint_scan_imports_fn(valid_aliases, usage, id.methods[mi])
+          mi = mi + 1
+        }
+      }
+      DConst(cd) => {
+        lint_scan_imports_type(valid_aliases, usage, cd.ty)
+        lint_scan_imports_expr(valid_aliases, usage, cd.value)
+      }
+      DTest(td) => lint_scan_imports_stmts(valid_aliases, usage, td.body)
+    }
+    i = i + 1
+  }
+  usage
+}
+
+///|
+fn lint_format_import_line(path : String, alias_name : String) -> String {
+  if default_import_alias(path) == alias_name {
+    "import " + json_quote(path)
+  } else {
+    "import " + json_quote(path) + " as " + alias_name
+  }
+}
+
+///|
+struct LintImportTokSpan {
+  start_line : Int
+  end_line : Int
+  clean_single_line : Bool
+  end_line_clean : Bool
+}
+
+///|
+struct LintFileImportTokens {
+  ok : Bool
+  spans : Array[LintImportTokSpan]
+}
+
+///|
+fn lint_tok_is_hash(k : TokenKind) -> Bool {
+  match k {
+    Hash => true
+    _ => false
+  }
+}
+
+///|
+fn lint_tok_is_ident(k : TokenKind) -> Bool {
+  match k {
+    Ident(_) => true
+    _ => false
+  }
+}
+
+///|
+fn lint_tok_is_bang(k : TokenKind) -> Bool {
+  match k {
+    Bang => true
+    _ => false
+  }
+}
+
+///|
+/// True when `toks[ti]` is immediately preceded by a declaration attribute
+/// (`#attr`, `#attr(...)`, `#[...]`, or `#![...]`). Deleting that `import` line
+/// would silently re-attach the attribute to the following declaration.
+fn lint_tok_preceded_by_attr(toks : Array[Token], ti : Int) -> Bool {
+  if ti <= 0 {
+    return false
+  }
+  let prev = toks[ti - 1].kind
+  // Case 1: `#ident`
+  if lint_tok_is_ident(prev) && ti >= 2 && lint_tok_is_hash(toks[ti - 2].kind) {
+    return true
+  }
+  // Case 2: `#[...]` or `#![...]`
+  let is_rb = match prev {
+    RBracket => true
+    _ => false
+  }
+  if is_rb {
+    let mut depth = 1
+    let mut k = ti - 2
+    while k >= 0 && depth > 0 {
+      match toks[k].kind {
+        RBracket => depth = depth + 1
+        LBracket => depth = depth - 1
+        _ => ()
+      }
+      if depth == 0 {
+        break
+      }
+      k = k - 1
+    }
+    if depth == 0 {
+      if k >= 1 && lint_tok_is_hash(toks[k - 1].kind) {
+        return true
+      }
+      if k >= 2 && lint_tok_is_bang(toks[k - 1].kind) && lint_tok_is_hash(toks[k - 2].kind) {
+        return true
+      }
+    }
+  }
+  // Case 3: `#ident(...)`
+  let is_rp = match prev {
+    RParen => true
+    _ => false
+  }
+  if is_rp {
+    let mut depth = 1
+    let mut k = ti - 2
+    while k >= 0 && depth > 0 {
+      match toks[k].kind {
+        RParen => depth = depth + 1
+        LParen => depth = depth - 1
+        _ => ()
+      }
+      if depth == 0 {
+        break
+      }
+      k = k - 1
+    }
+    if depth == 0 && k >= 2 && lint_tok_is_ident(toks[k - 1].kind) && lint_tok_is_hash(toks[k - 2].kind) {
+      return true
+    }
+  }
+  false
+}
+
+///|
+/// Lexes `src` and extracts exact `[start_line, end_line]` token spans for every
+/// top-level `import "..." [as ident]` declaration. Marks `clean_single_line`
+/// only when all tokens of that declaration live on one physical line, no other
+/// token shares that line, the raw line contains no comments or trailing junk,
+/// and no declaration attribute (`#verify`, `#[...]`, ...) precedes it.
+/// Marks `end_line_clean` only when no token follows this import on `end_line`.
+fn lint_scan_import_tokens(
+  file : String,
+  src : String,
+  starts : Array[Int],
+) -> LintFileImportTokens {
+  let lr = lex(file, src)
+  if lr.diagnostics.length() > 0 {
+    return LintFileImportTokens::{ ok: false, spans: [] }
+  }
+  let toks = lr.tokens
+  let line_tok_count : Map[Int, Int] = Map([])
+  let mut ti = 0
+  while ti < toks.length() {
+    let is_eof = match toks[ti].kind {
+      Eof => true
+      _ => false
+    }
+    if !is_eof {
+      let ln = toks[ti].span.line
+      let prev = match line_tok_count.get(ln) {
+        Some(n) => n
+        None => 0
+      }
+      line_tok_count.set(ln, prev + 1)
+    }
+    ti = ti + 1
+  }
+  let spans : Array[LintImportTokSpan] = []
+  ti = 0
+  while ti < toks.length() {
+    let is_imp = match toks[ti].kind {
+      KwImport => true
+      _ => false
+    }
+    if is_imp {
+      let start_line = toks[ti].span.line
+      let mut end_line = start_line
+      let mut tok_cnt = 1
+      let mut j = ti + 1
+      let has_str = if j < toks.length() {
+        match toks[j].kind {
+          StringLit(_) => true
+          _ => false
+        }
+      } else {
+        false
+      }
+      if has_str {
+        end_line = toks[j].span.line
+        tok_cnt = tok_cnt + 1
+        j = j + 1
+        let has_as = if j < toks.length() {
+          match toks[j].kind {
+            KwAs => true
+            _ => false
+          }
+        } else {
+          false
+        }
+        if has_as {
+          end_line = toks[j].span.line
+          tok_cnt = tok_cnt + 1
+          j = j + 1
+          let has_id = if j < toks.length() {
+            match toks[j].kind {
+              Ident(_) => true
+              _ => false
+            }
+          } else {
+            false
+          }
+          if has_id {
+            end_line = toks[j].span.line
+            tok_cnt = tok_cnt + 1
+            j = j + 1
+          }
+        }
+      }
+      let line_total = match line_tok_count.get(start_line) {
+        Some(n) => n
+        None => 0
+      }
+      let next_on_end_line = if j < toks.length() {
+        let next_is_eof = match toks[j].kind {
+          Eof => true
+          _ => false
+        }
+        !next_is_eof && toks[j].span.line == end_line
+      } else {
+        false
+      }
+      let end_line_clean = !next_on_end_line
+      let preceded_by_attr = lint_tok_preceded_by_attr(toks, ti)
+      let clean_single = start_line == end_line &&
+        line_total == tok_cnt &&
+        !preceded_by_attr &&
+        lint_is_clean_single_import_line(src, starts, start_line)
+      spans.push(LintImportTokSpan::{
+        start_line: start_line,
+        end_line: end_line,
+        clean_single_line: clean_single,
+        end_line_clean: end_line_clean,
+      })
+      ti = j
+    } else {
+      ti = ti + 1
+    }
+  }
+  LintFileImportTokens::{ ok: true, spans: spans }
+}
+
+///|
+/// Verifies that physical line `line` (1-based) in `src` contains ONLY a single
+/// `import "..." [as ident]` with no comments or other characters.
+fn lint_is_clean_single_import_line(
+  src : String,
+  starts : Array[Int],
+  line : Int,
+) -> Bool {
+  if line < 1 || line > starts.length() {
+    return false
+  }
+  let ls = starts[line - 1]
+  let le = if line < starts.length() { starts[line] } else { src.length() }
+  let mut content_end = le
+  if content_end > ls && str_code_at(src, content_end - 1) == 10 {
+    content_end = content_end - 1
+  }
+  if content_end > ls && str_code_at(src, content_end - 1) == 13 {
+    content_end = content_end - 1
+  }
+  let mut i = ls
+  while i < content_end && (str_code_at(src, i) == 32 || str_code_at(src, i) == 9) {
+    i = i + 1
+  }
+  if !lint_match_keyword_at(src, i, "import") {
+    return false
+  }
+  i = i + 6
+  let ws1_start = i
+  while i < content_end && (str_code_at(src, i) == 32 || str_code_at(src, i) == 9) {
+    i = i + 1
+  }
+  if i == ws1_start || i >= content_end || str_code_at(src, i) != 34 {
+    return false
+  }
+  i = i + 1
+  while i < content_end && str_code_at(src, i) != 34 {
+    if str_code_at(src, i) == 92 {
+      i = i + 2
+    } else {
+      i = i + 1
+    }
+  }
+  if i >= content_end || str_code_at(src, i) != 34 {
+    return false
+  }
+  i = i + 1
+  while i < content_end && (str_code_at(src, i) == 32 || str_code_at(src, i) == 9) {
+    i = i + 1
+  }
+  if i < content_end {
+    if !lint_match_keyword_at(src, i, "as") {
+      return false
+    }
+    i = i + 2
+    let ws2_start = i
+    while i < content_end && (str_code_at(src, i) == 32 || str_code_at(src, i) == 9) {
+      i = i + 1
+    }
+    if i == ws2_start || i >= content_end || !lint_is_ident_char(str_code_at(src, i)) {
+      return false
+    }
+    while i < content_end && lint_is_ident_char(str_code_at(src, i)) {
+      i = i + 1
+    }
+    while i < content_end && (str_code_at(src, i) == 32 || str_code_at(src, i) == 9) {
+      i = i + 1
+    }
+    if i != content_end {
+      return false
+    }
+  }
+  true
+}
+
+///|
+/// Creates a `"machine"` TextEdit deleting clean single-line import `line`,
+/// collapsing any leading blank line or consecutive double blank line left
+/// behind so the result stays `pionc fmt --check` clean.
+fn lint_make_delete_import_edit(
+  file : String,
+  src : String,
+  starts : Array[Int],
+  line : Int,
+  del_lines : Map[Int, Bool],
+) -> Option[TextEdit] {
+  if line < 1 || line > starts.length() {
+    return None
+  }
+  let ls = starts[line - 1]
+  let le = if line < starts.length() { starts[line] } else { src.length() }
+  if line >= starts.length() {
+    return Some(text_edit_replace(file, line, 1, line, le - ls + 1, "", "machine"))
+  }
+  // Find the nearest surviving line before `line`.
+  let mut prev = line - 1
+  while prev >= 1 && del_lines.contains(prev) {
+    prev = prev - 1
+  }
+  let mut end_line = line + 1
+  if !del_lines.contains(end_line) && end_line <= starts.length() {
+    let at_file_start = prev < 1
+    let prev_is_blank = prev >= 1 && lint_line_is_blank(src, starts, prev)
+    if at_file_start {
+      // Consume leading blank lines so file never starts with a blank line.
+      while end_line < starts.length() &&
+        !del_lines.contains(end_line) &&
+        lint_line_is_blank(src, starts, end_line) {
+        end_line = end_line + 1
+      }
+    } else if prev_is_blank && lint_line_is_blank(src, starts, end_line) {
+      // Collapse consecutive blank lines into one.
+      end_line = end_line + 1
+    }
+  }
+  if end_line <= starts.length() {
+    Some(text_edit_replace(file, line, 1, end_line, 1, "", "machine"))
+  } else {
+    Some(text_edit_replace(file, line, 1, starts.length(), src.length() - starts[starts.length() - 1] + 1, "", "machine"))
+  }
+}
+
+///|
+fn lint_make_insert_import_edit(
+  f : SourceFile,
+  src : String,
+  starts : Array[Int],
+  imp_toks : LintFileImportTokens,
+  imp_path : String,
+  alias_name : String,
+) -> Option[TextEdit] {
+  let eol = lint_detect_eol(src)
+  let stmt = lint_format_import_line(imp_path, alias_name)
+  if f.imports.length() == 0 {
+    return Some(text_edit_replace(f.path, 1, 1, 1, 1, stmt + eol, "machine"))
+  }
+  if !imp_toks.ok || imp_toks.spans.length() != f.imports.length() {
+    return None
+  }
+  let last_span = imp_toks.spans[imp_toks.spans.length() - 1]
+  if !last_span.end_line_clean {
+    return None
+  }
+  let last_end_line = last_span.end_line
+  if last_end_line >= 1 && last_end_line < starts.length() {
+    Some(text_edit_replace(f.path, last_end_line + 1, 1, last_end_line + 1, 1, stmt + eol, "machine"))
+  } else if last_end_line >= 1 && last_end_line == starts.length() {
+    let ls = starts[last_end_line - 1]
+    let end_col = src.length() - ls + 1
+    Some(text_edit_replace(f.path, last_end_line, end_col, last_end_line, end_col, eol + stmt + eol, "machine"))
+  } else {
+    None
+  }
+}
+
+///|
+fn lint_derive_target_guarded(
+  tc : TypeChecker,
+  file_path : String,
+  file_has_derive : Bool,
+  dep_target_derive_pkgs : Map[String, Bool],
+  al : String,
+) -> Bool {
+  if !file_has_derive || dep_target_derive_pkgs.length() == 0 {
+    return false
+  }
+  let canon = match tc.file_import_aliases.get(file_path) {
+    Some(fm) =>
+      match fm.get(al) {
+        Some(c) => c
+        None =>
+          match tc.import_aliases.get(al) {
+            Some(c) => c
+            None => ""
+          }
+      }
+    None =>
+      match tc.import_aliases.get(al) {
+        Some(c) => c
+        None => ""
+      }
+  }
+  canon.length() > 0 && dep_target_derive_pkgs.contains(canon)
+}
+
+///|
+fn lint_check_imports(
+  pkg : Package,
+  tc : TypeChecker,
+  raw_sources : Map[String, String],
+  idx_cache : Map[String, LintFileIndex],
+  active_extra_files : Array[SourceFile],
+  inactive_target_files : Array[SourceFile],
+  file_target_preds : Map[String, String],
+  has_target_rules : Bool,
+  dep_target_derive_pkgs : Map[String, Bool],
+  extra_files_incomplete : Bool,
+  out : Array[Diagnostic],
+) -> Unit {
+  let active_files : Array[SourceFile] = []
+  let mut fi = 0
+  while fi < pkg.files.length() {
+    active_files.push(pkg.files[fi])
+    fi = fi + 1
+  }
+  fi = 0
+  while fi < active_extra_files.length() {
+    active_files.push(active_extra_files[fi])
+    fi = fi + 1
+  }
+
+  // 1. Build active-target alias -> path map, conflict flags, and declaring
+  //    `[targets]` predicate sets. Inactive `[targets]` files do NOT pollute
+  //    active-target `alias_conflict` (mutually exclusive targets may bind the
+  //    same alias to different packages).
+  let alias_path : Map[String, String] = Map([])
+  let alias_conflict : Map[String, Bool] = Map([])
+  let known_aliases : Map[String, String] = Map([])
+  let alias_has_uncond_decl : Map[String, Bool] = Map([])
+  let alias_decl_preds : Map[String, Bool] = Map([])
+  fi = 0
+  while fi < active_files.length() {
+    let f = active_files[fi]
+    let f_pred = match file_target_preds.get(f.path) {
+      Some(p) => p
+      None => "*"
+    }
+    let mut ii = 0
+    while ii < f.imports.length() {
+      let imp = f.imports[ii]
+      if tc.import_aliases.contains(imp.alias_name) {
+        known_aliases.set(imp.alias_name, imp.path)
+      }
+      if f_pred == "*" {
+        alias_has_uncond_decl.set(imp.alias_name, true)
+      }
+      alias_decl_preds.set(imp.alias_name + "\n" + f_pred, true)
+      match alias_path.get(imp.alias_name) {
+        Some(prev_path) =>
+          if prev_path != imp.path {
+            alias_conflict.set(imp.alias_name, true)
+          }
+        None => alias_path.set(imp.alias_name, imp.path)
+      }
+      ii = ii + 1
+    }
+    fi = fi + 1
+  }
+
+  // 2. Scan active files AND inactive `[targets]` files for external alias usage.
+  //    Active extra files (e.g. `*_test.pion`) protect imports without being
+  //    mislabeled as inactive target files; inactive `[targets]` files ONLY
+  //    protect active unused imports from deletion.
+  let usages : Array[LintImportUsage] = []
+  let pkg_has_implicit_user : Map[String, Bool] = Map([])
+  let inactive_implicit_user : Map[String, String] = Map([])
+  let declared_alias : Map[String, Bool] = Map([])
+  fi = 0
+  while fi < active_files.length() {
+    let f = active_files[fi]
+    let u = lint_scan_imports_file(tc.import_aliases, f)
+    // `#derive(Json | Show | FromTree)` use their provider's import.
+    for imp in dv_used_provider_imports(tc, f) {
+      lint_record_alias_use(tc.import_aliases, u, imp.alias_name, imp.span)
+    }
+    usages.push(u)
+    declared_alias.clear()
+    let mut ii = 0
+    while ii < f.imports.length() {
+      declared_alias.set(f.imports[ii].alias_name, true)
+      ii = ii + 1
+    }
+    let mut ui = 0
+    while ui < u.used_order.length() {
+      let al = u.used_order[ui]
+      if !declared_alias.contains(al) {
+        pkg_has_implicit_user.set(al, true)
+      }
+      ui = ui + 1
+    }
+    fi = fi + 1
+  }
+  fi = 0
+  while fi < inactive_target_files.length() {
+    let f = inactive_target_files[fi]
+    let u = lint_scan_imports_file(tc.import_aliases, f)
+    declared_alias.clear()
+    let mut ii = 0
+    while ii < f.imports.length() {
+      declared_alias.set(f.imports[ii].alias_name, true)
+      ii = ii + 1
+    }
+    let mut ui = 0
+    while ui < u.used_order.length() {
+      let al = u.used_order[ui]
+      if !declared_alias.contains(al) {
+        pkg_has_implicit_user.set(al, true)
+        if !inactive_implicit_user.contains(al) {
+          inactive_implicit_user.set(al, f.path)
+        }
+      }
+      ui = ui + 1
+    }
+    fi = fi + 1
+  }
+
+  let has_inactive_targets = inactive_target_files.length() > 0
+
+  // 3. Emit L_UNUSED_IMPORT & L_IMPLICIT_IMPORT ONLY for active `pkg.files`.
+  //    When `dep_target_derive_pkgs` is non-empty, files containing `#derive(...)`
+  //    also suppress non-duplicate import deletion and insertion machine edits for
+  //    dependencies whose inactive `[targets]` files may conditionally supply a
+  //    derive provider trait (`Show` / `WriteJson` / `FromJson`) on another target.
+  let declared_imp : Map[String, String] = Map([])
+  let seen_pre : Map[String, String] = Map([])
+  fi = 0
+  while fi < pkg.files.length() {
+    let f = pkg.files[fi]
+    let file_has_derive = f.derive_count > 0
+    let u = usages[fi]
+    let f_pred = match file_target_preds.get(f.path) {
+      Some(p) => p
+      None => "*"
+    }
+    let fidx_opt = lint_get_file_index(raw_sources, idx_cache, f.path)
+    let has_src = match fidx_opt {
+      Some(_) => true
+      None => false
+    }
+    let raw_src = match fidx_opt {
+      Some(idx) => idx.src
+      None => ""
+    }
+    let starts = match fidx_opt {
+      Some(idx) => idx.starts
+      None => []
+    }
+    let imp_toks = if has_src && f.imports.length() > 0 {
+      lint_scan_import_tokens(f.path, raw_src, starts)
+    } else {
+      LintFileImportTokens::{ ok: true, spans: [] }
+    }
+    let toks_aligned = imp_toks.ok && imp_toks.spans.length() == f.imports.length()
+
+    declared_imp.clear()
+    let del_lines : Map[Int, Bool] = Map([])
+    seen_pre.clear()
+    let mut ii = 0
+    while ii < f.imports.length() {
+      let imp = f.imports[ii]
+      let is_conflicted = alias_conflict.contains(imp.alias_name)
+      let can_del_line = has_src &&
+        toks_aligned &&
+        imp_toks.spans[ii].clean_single_line &&
+        !is_conflicted &&
+        !has_target_rules &&
+        !extra_files_incomplete
+      match seen_pre.get(imp.alias_name) {
+        Some(prev_path) =>
+          if can_del_line && prev_path == imp.path {
+            del_lines.set(imp_toks.spans[ii].start_line, true)
+          }
+        None => {
+          seen_pre.set(imp.alias_name, imp.path)
+          if !u.first_span.contains(imp.alias_name) &&
+            can_del_line &&
+            !pkg_has_implicit_user.contains(imp.alias_name) &&
+            !lint_derive_target_guarded(tc, f.path, file_has_derive, dep_target_derive_pkgs, imp.alias_name) {
+            del_lines.set(imp_toks.spans[ii].start_line, true)
+          }
+        }
+      }
+      ii = ii + 1
+    }
+
+    ii = 0
+    while ii < f.imports.length() {
+      let imp = f.imports[ii]
+      let is_conflicted = alias_conflict.contains(imp.alias_name)
+      let line_clean = has_src && toks_aligned && imp_toks.spans[ii].clean_single_line
+      match declared_imp.get(imp.alias_name) {
+        Some(prev_path) => {
+          let edit_opt = if prev_path == imp.path &&
+            !is_conflicted &&
+            !has_target_rules &&
+            !extra_files_incomplete &&
+            line_clean {
+            lint_make_delete_import_edit(
+              f.path,
+              raw_src,
+              starts,
+              imp_toks.spans[ii].start_line,
+              del_lines,
+            )
+          } else {
+            None
+          }
+          out.push(
+            lint_diag_with_edit(
+              imp.span,
+              "L_UNUSED_IMPORT",
+              "duplicate import `" + imp.alias_name + "` in `" + f.path + "`",
+              "at most one import per alias in a file",
+              "duplicate `import " + json_quote(imp.path) + "`",
+              "remove the duplicate `import` declaration",
+              edit_opt,
+            ),
+          )
+        }
+        None => {
+          declared_imp.set(imp.alias_name, imp.path)
+          if !u.first_span.contains(imp.alias_name) {
+            let edit_opt = if !pkg_has_implicit_user.contains(imp.alias_name) &&
+              !is_conflicted &&
+              !has_target_rules &&
+              !extra_files_incomplete &&
+              !lint_derive_target_guarded(tc, f.path, file_has_derive, dep_target_derive_pkgs, imp.alias_name) &&
+              line_clean {
+              lint_make_delete_import_edit(
+                f.path,
+                raw_src,
+                starts,
+                imp_toks.spans[ii].start_line,
+                del_lines,
+              )
+            } else {
+              None
+            }
+            let fix_msg = match inactive_implicit_user.get(imp.alias_name) {
+              Some(inact_file) =>
+                "not auto-removed because inactive target file `" +
+                inact_file +
+                "` references `" +
+                imp.alias_name +
+                "::`; run `pionc lint --target <target>` to fix that target first"
+              None => "remove the unused `import` declaration"
+            }
+            out.push(
+              lint_diag_with_edit(
+                imp.span,
+                "L_UNUSED_IMPORT",
+                "unused import `" + imp.alias_name + "`",
+                "imported package alias referenced in this file",
+                "unused `import " + json_quote(imp.path) + "`",
+                fix_msg,
+                edit_opt,
+              ),
+            )
+          }
+        }
+      }
+      ii = ii + 1
+    }
+
+    let mut ui = 0
+    while ui < u.used_order.length() {
+      let al = u.used_order[ui]
+      if !declared_imp.contains(al) && known_aliases.contains(al) {
+        let sp = match u.first_span.get(al) {
+          Some(s) => s
+          None => span_new(f.path, 1, 1)
+        }
+        // Cross-target safety: suppress machine import edits when the linted
+        // package itself declares `[targets]` rules, or in a `#derive(...)` file
+        // when the dependency may conditionally export a derive provider trait
+        // from an inactive `[targets]` file on another target.
+        let pred_safe = !has_target_rules &&
+          !lint_derive_target_guarded(tc, f.path, file_has_derive, dep_target_derive_pkgs, al) &&
+          (!has_inactive_targets ||
+          alias_has_uncond_decl.contains(al) ||
+          alias_decl_preds.contains(al + "\n" + f_pred))
+        let edit_opt = if !alias_conflict.contains(al) &&
+          !extra_files_incomplete &&
+          pred_safe &&
+          has_src {
+          match alias_path.get(al) {
+            Some(p) => lint_make_insert_import_edit(f, raw_src, starts, imp_toks, p, al)
+            None => None
+          }
+        } else {
+          None
+        }
+        let fix_hint = match alias_path.get(al) {
+          Some(p) =>
+            if !alias_conflict.contains(al) && pred_safe {
+              "add `" + lint_format_import_line(p, al) + "` at the top of `" + f.path + "`"
+            } else {
+              "add an explicit `import` for `" + al + "` at the top of `" + f.path + "`"
+            }
+          None => "add an explicit `import` for `" + al + "` at the top of `" + f.path + "`"
+        }
+        out.push(
+          lint_diag_with_edit(
+            sp,
+            "L_IMPLICIT_IMPORT",
+            "implicit cross-file import `" + al + "::` used without declaring `import` in this file",
+            "explicit `import` declaration in `" + f.path + "`",
+            "implicit package alias `" + al + "`",
+            fix_hint,
+            edit_opt,
+          ),
+        )
+      }
+      ui = ui + 1
+    }
+    fi = fi + 1
+  }
+}
+
+///|
+// =============================================================================
+// Rules 3, 4, 5, 6, 8: L_UNUSED_LOCAL, L_UNUSED_MUT, L_UNREACHABLE_CODE,
+//                      L_SELF_ASSIGN, L_RC_CLOSURE_CYCLE
+// (the same walk also collects Rule 9 L_REDUNDANT_DISCARD candidates; see the
+// Rule 9 section below)
+// =============================================================================
+
+///|
+struct LintLocal {
+  name : String
+  is_mut : Bool
+  is_slet : Bool
+  /// Bound by a pattern of `match` or `is`.
+  mut in_pattern : Bool
+  exempt_unused : Bool
+  decl_span : Span
+  mut used : Bool
+  mut mut_needed : Bool
+}
+
+///|
+struct LintDeclCtx {
+  /// Shared empty capture set for this declaration.
+  no_caps : Array[Int]
+  tc : TypeChecker
+  has_target_rules : Bool
+  check_debug_assert_in_test : Bool
+  locals : Array[LintLocal]
+  scopes : Array[Map[String, Int]]
+  /// Conservative `EIs` bindings tracked until the end of the enclosing top-level decl.
+  is_bindings : Map[String, Array[Int]]
+  /// All identifier names appearing anywhere inside the enclosing top-level decl.
+  decl_idents : Map[String, Bool]
+  /// Local ID -> local IDs transitively captured by closures retained in this binding.
+  mut retained_caps : Map[Int, Array[Int]]
+  /// Immutable local alias `let b = a` -> canonical local ID of `a` (when `a` is non-mut).
+  alias_of : Map[Int, Int]
+  /// Single-pass active closure capture accumulators and enclosing-local ID ceilings.
+  closure_cap_stack : Array[Array[Int]]
+  closure_min_local_id : Array[Int]
+  /// Rule 9 candidates (`L_REDUNDANT_DISCARD`), turned into diagnostics with
+  /// source-checked edits by `lint_finalize_decl_locals`.
+  discards : Array[LintDiscard]
+  map_lengths : Array[(Span, Span)]
+  out : Array[Diagnostic]
+}
+
+///|
+fn lint_collect_idents_pat(idents : Map[String, Bool], p : Pattern) -> Unit {
+  match p {
+    PWild(_) => ()
+    PIdent(name, _) => idents.set(name, true)
+    PBool(_, _) => ()
+    PInt(_, _) => ()
+    PString(_, _) => ()
+    PChar(_, _) => ()
+    PVariant(qual, vname, pats, _, _) => {
+      if qual.length() > 0 {
+        idents.set(qual, true)
+        if has_qual_sep(qual) {
+          let qp = split_qual_name(qual)
+          idents.set(qp.prefix, true)
+          idents.set(qp.name, true)
+        }
+      }
+      idents.set(vname, true)
+      let mut i = 0
+      while i < pats.length() {
+        lint_collect_idents_pat(idents, pats[i])
+        i = i + 1
+      }
+    }
+    PTuple(pats, _) => {
+      let mut i = 0
+      while i < pats.length() {
+        lint_collect_idents_pat(idents, pats[i])
+        i = i + 1
+      }
+    }
+  }
+}
+
+///|
+fn lint_collect_idents_name(idents : Map[String, Bool], name : String) -> Unit {
+  if name.length() == 0 {
+    return
+  }
+  idents.set(name, true)
+  if has_qual_sep(name) {
+    let qp = split_qual_name(name)
+    idents.set(qp.prefix, true)
+    idents.set(qp.name, true)
+  }
+}
+
+///|
+fn lint_collect_idents_type(idents : Map[String, Bool], t : TypeExpr) -> Unit {
+  match t {
+    TyName(name, args, _) => {
+      lint_collect_idents_name(idents, name)
+      let mut i = 0
+      while i < args.length() {
+        lint_collect_idents_type(idents, args[i])
+        i = i + 1
+      }
+    }
+    TyFn(ps, ret, _) => {
+      let mut i = 0
+      while i < ps.length() {
+        lint_collect_idents_type(idents, ps[i])
+        i = i + 1
+      }
+      lint_collect_idents_type(idents, ret)
+    }
+    TyTuple(ts, _) => {
+      let mut i = 0
+      while i < ts.length() {
+        lint_collect_idents_type(idents, ts[i])
+        i = i + 1
+      }
+    }
+    TyDynTrait(name, _) => lint_collect_idents_name(idents, name)
+    TyMissing(_) => ()
+  }
+}
+
+///|
+fn lint_collect_idents_bounds(idents : Map[String, Bool], bounds : Array[TypeBound]) -> Unit {
+  let mut i = 0
+  while i < bounds.length() {
+    idents.set(bounds[i].param, true)
+    let mut j = 0
+    while j < bounds[i].traits.length() {
+      lint_collect_idents_name(idents, bounds[i].traits[j])
+      j = j + 1
+    }
+    i = i + 1
+  }
+}
+
+///|
+fn lint_collect_idents_params(idents : Map[String, Bool], params : Array[Param]) -> Unit {
+  let mut i = 0
+  while i < params.length() {
+    idents.set(params[i].name, true)
+    lint_collect_idents_type(idents, params[i].ty)
+    match params[i].default_expr {
+      Some(de) => lint_collect_idents_expr(idents, de)
+      None => ()
+    }
+    i = i + 1
+  }
+}
+
+///|
+fn lint_collect_idents_stmts(idents : Map[String, Bool], stmts : Array[Stmt]) -> Unit {
+  let mut i = 0
+  while i < stmts.length() {
+    lint_collect_idents_stmt(idents, stmts[i])
+    i = i + 1
+  }
+}
+
+///|
+fn lint_collect_idents_stmt(idents : Map[String, Bool], s : Stmt) -> Unit {
+  match s {
+    SSkipped(_) => panic(BODY_LEFT_OUT)
+    SLet(name, _, ty, init, _) => {
+      idents.set(name, true)
+      lint_collect_idents_type(idents, ty)
+      lint_collect_idents_expr(idents, init)
+    }
+    SLetTuple(names, ty, init, _) => {
+      let mut i = 0
+      while i < names.length() {
+        idents.set(names[i], true)
+        i = i + 1
+      }
+      lint_collect_idents_type(idents, ty)
+      lint_collect_idents_expr(idents, init)
+    }
+    SAssign(lhs, rhs, _) => {
+      lint_collect_idents_expr(idents, lhs)
+      lint_collect_idents_expr(idents, rhs)
+    }
+    SCompoundAssign(_, lhs, rhs, _) => {
+      lint_collect_idents_expr(idents, lhs)
+      lint_collect_idents_expr(idents, rhs)
+    }
+    SGuard(cond, else_b, _) => {
+      lint_collect_idents_expr(idents, cond)
+      lint_collect_idents_stmts(idents, else_b)
+    }
+    SWhile(cond, body, _) => {
+      lint_collect_idents_expr(idents, cond)
+      lint_collect_idents_stmts(idents, body)
+    }
+    SBenchLoop(body, _) => lint_collect_idents_stmts(idents, body)
+    SFor(init_s, cond, step_s, body, _) => {
+      lint_collect_idents_stmt(idents, init_s)
+      lint_collect_idents_expr(idents, cond)
+      lint_collect_idents_stmt(idents, step_s)
+      lint_collect_idents_stmts(idents, body)
+    }
+    SForRange(vname, start_e, end_e, _, body, _) => {
+      idents.set(vname, true)
+      lint_collect_idents_expr(idents, start_e)
+      lint_collect_idents_expr(idents, end_e)
+      lint_collect_idents_stmts(idents, body)
+    }
+    SForIn(kname, vname, iter_e, body, _) => {
+      if kname.length() > 0 {
+        idents.set(kname, true)
+      }
+      if vname.length() > 0 {
+        idents.set(vname, true)
+      }
+      lint_collect_idents_expr(idents, iter_e)
+      lint_collect_idents_stmts(idents, body)
+    }
+    SReturn(opt_e, _) =>
+      match opt_e {
+        Some(e) => lint_collect_idents_expr(idents, e)
+        None => ()
+      }
+    SBreak(_) => ()
+    SContinue(_) => ()
+    SDebugAssert(cond, msg, _) => {
+      lint_collect_idents_expr(idents, cond)
+      lint_collect_idents_expr(idents, msg)
+    }
+    SExpr(e, _) => lint_collect_idents_expr(idents, e)
+  }
+}
+
+///|
+fn lint_collect_idents_exprs(idents : Map[String, Bool], es : Array[Expr]) -> Unit {
+  let mut i = 0
+  while i < es.length() {
+    lint_collect_idents_expr(idents, es[i])
+    i = i + 1
+  }
+}
+
+///|
+fn lint_collect_idents_expr(idents : Map[String, Bool], e : Expr) -> Unit {
+  match e {
+    EInt(_, _) => ()
+    EInt64(_, _) => ()
+    EUInt(_, _) => ()
+    EUInt64(_, _) => ()
+    EDouble(_, _) => ()
+    EFloat(_, _) => ()
+    EBool(_, _) => ()
+    EByte(_, _) => ()
+    EChar(_, _) => ()
+    EString(_, _) => ()
+    EIdent(name, _) => idents.set(name, true)
+    EPath(qual, mem, _) => {
+      idents.set(qual, true)
+      if has_qual_sep(qual) {
+        let qp = split_qual_name(qual)
+        idents.set(qp.prefix, true)
+        idents.set(qp.name, true)
+      }
+      idents.set(mem, true)
+    }
+    EDotVariant(vname, args, _) => {
+      idents.set(vname, true)
+      lint_collect_idents_exprs(idents, args)
+    }
+    EUnary(_, inner, _) => lint_collect_idents_expr(idents, inner)
+    EBinary(_, lhs, rhs, _) => {
+      lint_collect_idents_expr(idents, lhs)
+      lint_collect_idents_expr(idents, rhs)
+    }
+    ECall(callee, args, _) => {
+      lint_collect_idents_expr(idents, callee)
+      lint_collect_idents_exprs(idents, args)
+    }
+    EField(obj, fname, _) => {
+      idents.set(fname, true)
+      lint_collect_idents_expr(idents, obj)
+    }
+    EMethodCall(obj, mname, args, _) => {
+      idents.set(mname, true)
+      lint_collect_idents_expr(idents, obj)
+      lint_collect_idents_exprs(idents, args)
+    }
+    EIndex(obj, idx, _) => {
+      lint_collect_idents_expr(idents, obj)
+      lint_collect_idents_expr(idents, idx)
+    }
+    EArrayLit(es, _) => lint_collect_idents_exprs(idents, es)
+    EStructLit(sname, base, fields, _) => {
+      idents.set(sname, true)
+      if has_qual_sep(sname) {
+        let qp = split_qual_name(sname)
+        idents.set(qp.prefix, true)
+        idents.set(qp.name, true)
+      }
+      match base {
+        Some(be) => lint_collect_idents_expr(idents, be)
+        None => ()
+      }
+      let mut i = 0
+      while i < fields.length() {
+        idents.set(fields[i].name, true)
+        lint_collect_idents_expr(idents, fields[i].value)
+        i = i + 1
+      }
+    }
+    ETuple(es, _) => lint_collect_idents_exprs(idents, es)
+    EBlock(stmts, _) => lint_collect_idents_stmts(idents, stmts)
+    EIf(cond, then_s, else_opt, _) => {
+      lint_collect_idents_expr(idents, cond)
+      lint_collect_idents_stmts(idents, then_s)
+      match else_opt {
+        Some(ee) => lint_collect_idents_expr(idents, ee)
+        None => ()
+      }
+    }
+    EMatch(scrut, arms, _) => {
+      lint_collect_idents_expr(idents, scrut)
+      let mut i = 0
+      while i < arms.length() {
+        lint_collect_idents_pat(idents, arms[i].pat)
+        match arms[i].guard_expr {
+          Some(ge) => lint_collect_idents_expr(idents, ge)
+          None => ()
+        }
+        lint_collect_idents_expr(idents, arms[i].body)
+        i = i + 1
+      }
+    }
+    EIs(scrut, pat, _) => {
+      lint_collect_idents_expr(idents, scrut)
+      lint_collect_idents_pat(idents, pat)
+    }
+    EClosure(params, ret_ty, body, _) => {
+      lint_collect_idents_params(idents, params)
+      lint_collect_idents_type(idents, ret_ty)
+      lint_collect_idents_stmts(idents, body)
+    }
+    EScope(w, f, _) => {
+      lint_collect_idents_expr(idents, w)
+      lint_collect_idents_expr(idents, f)
+    }
+    ESpawn(s, f, _) => {
+      lint_collect_idents_expr(idents, s)
+      lint_collect_idents_expr(idents, f)
+    }
+    EMove(inner, _) => lint_collect_idents_expr(idents, inner)
+    EAs(inner, ty, _) => {
+      lint_collect_idents_expr(idents, inner)
+      lint_collect_idents_type(idents, ty)
+    }
+    ETry(inner, _) => lint_collect_idents_expr(idents, inner)
+    EInterp(parts, _) => lint_collect_idents_exprs(idents, parts)
+    ENamedArg(aname, _, arg_e, _) => {
+      idents.set(aname, true)
+      lint_collect_idents_expr(idents, arg_e)
+    }
+    EMutArg(place, _) => lint_collect_idents_expr(idents, place)
+    EUnit(_) => ()
+  }
+}
+
+///|
+fn lint_push_scope(ctx : LintDeclCtx) -> Unit {
+  ctx.scopes.push(Map([]))
+}
+
+///|
+fn lint_pop_scope(ctx : LintDeclCtx) -> Unit {
+  if ctx.scopes.length() > 0 {
+    let _ = ctx.scopes.pop()
+  }
+}
+
+///|
+fn lint_bind_exempt(ctx : LintDeclCtx, name : String) -> Unit {
+  if name.length() > 0 && ctx.scopes.length() > 0 {
+    ctx.scopes[ctx.scopes.length() - 1].set(name, -1)
+  }
+}
+
+///|
+fn lint_bind_local_id_ex(
+  ctx : LintDeclCtx,
+  name : String,
+  is_mut : Bool,
+  is_slet : Bool,
+  exempt_unused : Bool,
+  sp : Span,
+) -> Int {
+  if name.length() == 0 || name == "_" {
+    return -1
+  }
+  let id = ctx.locals.length()
+  ctx.locals.push(LintLocal::{
+    name: name,
+    is_mut: is_mut,
+    is_slet: is_slet,
+    in_pattern: false,
+    exempt_unused: exempt_unused,
+    decl_span: sp,
+    used: false,
+    mut_needed: false,
+  })
+  if ctx.scopes.length() > 0 {
+    ctx.scopes[ctx.scopes.length() - 1].set(name, id)
+  }
+  id
+}
+
+///|
+fn lint_bind_local_id(
+  ctx : LintDeclCtx,
+  name : String,
+  is_mut : Bool,
+  is_slet : Bool,
+  sp : Span,
+) -> Int {
+  lint_bind_local_id_ex(ctx, name, is_mut, is_slet, lint_starts_with_underscore(name), sp)
+}
+
+///|
+fn lint_bind_local(
+  ctx : LintDeclCtx,
+  name : String,
+  is_mut : Bool,
+  is_slet : Bool,
+  sp : Span,
+) -> Unit {
+  lint_bind_local_id(ctx, name, is_mut, is_slet, sp)
+}
+
+///|
+fn lint_bind_is_pat(ctx : LintDeclCtx, p : Pattern) -> Unit {
+  match p {
+    PWild(_) => ()
+    PIdent(name, sp) =>
+      if name.length() > 0 && !lint_starts_with_underscore(name) {
+        let id = ctx.locals.length()
+        ctx.locals.push(LintLocal::{
+          name: name,
+          is_mut: false,
+          is_slet: false,
+          in_pattern: true,
+          exempt_unused: false,
+          decl_span: sp,
+          used: false,
+          mut_needed: false,
+        })
+        match ctx.is_bindings.get(name) {
+          Some(arr) => arr.push(id)
+          None => ctx.is_bindings.set(name, [id])
+        }
+      }
+    PBool(_, _) => ()
+    PInt(_, _) => ()
+    PString(_, _) => ()
+    PChar(_, _) => ()
+    PVariant(_, _, pats, _, _) => {
+      let mut i = 0
+      while i < pats.length() {
+        lint_bind_is_pat(ctx, pats[i])
+        i = i + 1
+      }
+    }
+    PTuple(pats, _) => {
+      let mut i = 0
+      while i < pats.length() {
+        lint_bind_is_pat(ctx, pats[i])
+        i = i + 1
+      }
+    }
+  }
+}
+
+///|
+fn lint_bind_match_pat(ctx : LintDeclCtx, p : Pattern) -> Unit {
+  match p {
+    PWild(_) => ()
+    PIdent(name, sp) => {
+      let id = lint_bind_local_id(ctx, name, false, false, sp)
+      if id >= 0 { ctx.locals[id].in_pattern = true }
+    }
+    PBool(_, _) => ()
+    PInt(_, _) => ()
+    PString(_, _) => ()
+    PChar(_, _) => ()
+    PVariant(_, _, pats, _, _) => {
+      let mut i = 0
+      while i < pats.length() {
+        lint_bind_match_pat(ctx, pats[i])
+        i = i + 1
+      }
+    }
+    PTuple(pats, _) => {
+      let mut i = 0
+      while i < pats.length() {
+        lint_bind_match_pat(ctx, pats[i])
+        i = i + 1
+      }
+    }
+  }
+}
+
+///|
+/// Scope lookup for `L_UNUSED_LOCAL` / `L_UNUSED_MUT`.
+/// Skips `-2` (`is`-pattern RC-only shadow sentinels) so `L_UNUSED_LOCAL` and
+/// `L_UNUSED_MUT` preserve their exact semantics on `if`/`while`/`guard` `is` bindings.
+fn lint_lookup_scope(ctx : LintDeclCtx, name : String) -> Option[Int] {
+  let mut i = ctx.scopes.length() - 1
+  while i >= 0 {
+    match ctx.scopes[i].get(name) {
+      Some(id) =>
+        if id != -2 {
+          return Some(id)
+        }
+      None => ()
+    }
+    i = i - 1
+  }
+  None
+}
+
+///|
+/// Scope lookup for `L_RC_CLOSURE_CYCLE`: honors `-2` (`is`-pattern shadows) and
+/// `-1` (closure params / exempt bindings) as lexical shadows of outer locals.
+fn lint_lookup_scope_rc(ctx : LintDeclCtx, name : String) -> Int {
+  let mut i = ctx.scopes.length() - 1
+  while i >= 0 {
+    match ctx.scopes[i].get(name) {
+      Some(id) => return if id >= 0 { id } else { -1 }
+      None => ()
+    }
+    i = i - 1
+  }
+  -1
+}
+
+///|
+fn lint_record_closure_cap_id(ctx : LintDeclCtx, id : Int) -> Unit {
+  if id < 0 || ctx.closure_cap_stack.length() == 0 {
+    return
+  }
+  let mut ci = ctx.closure_cap_stack.length() - 1
+  while ci >= 0 {
+    if id < ctx.closure_min_local_id[ci] {
+      lint_int_arr_push_unique(ctx.closure_cap_stack[ci], id)
+    } else {
+      break
+    }
+    ci = ci - 1
+  }
+}
+
+///|
+fn lint_record_closure_cap_name(ctx : LintDeclCtx, name : String) -> Unit {
+  if ctx.closure_cap_stack.length() == 0 {
+    return
+  }
+  let id = lint_lookup_scope_rc(ctx, name)
+  if id >= 0 {
+    lint_record_closure_cap_id(ctx, id)
+  }
+}
+
+///|
+/// Single-pass `EIdent` handler: marks `L_UNUSED_LOCAL` usage (skipping `-2`
+/// sentinels), records outer captures for any enclosing closures, and returns
+/// the lexical RC local ID (or `-1` if shadowed / non-local).
+fn lint_visit_ident_and_lookup_rc(ctx : LintDeclCtx, name : String) -> Int {
+  let mut rc_id = -1
+  let mut rc_done = false
+  let mut used_done = false
+  let mut i = ctx.scopes.length() - 1
+  while i >= 0 {
+    match ctx.scopes[i].get(name) {
+      Some(id) => {
+        if !rc_done {
+          rc_done = true
+          if id >= 0 {
+            rc_id = id
+          }
+        }
+        if id != -2 {
+          if id >= 0 {
+            ctx.locals[id].used = true
+          }
+          used_done = true
+          break
+        }
+      }
+      None => ()
+    }
+    i = i - 1
+  }
+  let _ = used_done
+  // Conservatively mark any `EIs` binding of this name in the enclosing decl as used.
+  match ctx.is_bindings.get(name) {
+    Some(arr) => {
+      let mut bi = 0
+      while bi < arr.length() {
+        ctx.locals[arr[bi]].used = true
+        bi = bi + 1
+      }
+    }
+    None => ()
+  }
+  if rc_id >= 0 && ctx.closure_cap_stack.length() > 0 {
+    lint_record_closure_cap_id(ctx, rc_id)
+  }
+  rc_id
+}
+
+///|
+fn lint_mark_all_active_mut_needed(ctx : LintDeclCtx) -> Unit {
+  let mut i = 0
+  while i < ctx.scopes.length() {
+    let mut li = 0
+    while li < ctx.locals.length() {
+      let loc = ctx.locals[li]
+      if loc.is_mut {
+        match ctx.scopes[i].get(loc.name) {
+          Some(id) =>
+            if id == li {
+              loc.mut_needed = true
+            }
+          None => ()
+        }
+      }
+      li = li + 1
+    }
+    i = i + 1
+  }
+}
+
+///|
+fn lint_mark_mut_needed(ctx : LintDeclCtx, name : String) -> Unit {
+  let mut i = ctx.scopes.length() - 1
+  while i >= 0 {
+    match ctx.scopes[i].get(name) {
+      Some(id) =>
+        if id != -2 {
+          if id >= 0 {
+            ctx.locals[id].used = true
+            ctx.locals[id].mut_needed = true
+          }
+          return
+        }
+      None => ()
+    }
+    i = i - 1
+  }
+}
+
+///|
+fn lint_place_root_ident(e : Expr) -> Option[String] {
+  match e {
+    EIdent(name, _) => Some(name)
+    EField(obj, _, _) => lint_place_root_ident(obj)
+    EIndex(obj, _, _) => lint_place_root_ident(obj)
+    EInt(_, _) => None
+    EInt64(_, _) => None
+    EUInt(_, _) => None
+    EUInt64(_, _) => None
+    EDouble(_, _) => None
+    EFloat(_, _) => None
+    EBool(_, _) => None
+    EByte(_, _) => None
+    EChar(_, _) => None
+    EString(_, _) => None
+    EPath(_, _, _) => None
+    EDotVariant(_, _, _) => None
+    EUnary(_, _, _) => None
+    EBinary(_, _, _, _) => None
+    ECall(_, _, _) => None
+    EMethodCall(_, _, _, _) => None
+    EArrayLit(_, _) => None
+    EStructLit(_, _, _, _) => None
+    ETuple(_, _) => None
+    EBlock(_, _) => None
+    EIf(_, _, _, _) => None
+    EMatch(_, _, _) => None
+    EIs(_, _, _) => None
+    EClosure(_, _, _, _) => None
+    EScope(_, _, _) => None
+    ESpawn(_, _, _) => None
+    EMove(_, _) => None
+    EAs(_, _, _) => None
+    ETry(_, _) => None
+    EInterp(_, _) => None
+    ENamedArg(_, _, _, _) => None
+    EMutArg(_, _) => None
+    EUnit(_) => None
+  }
+}
+
+///|
+/// Returns the dotted path for pure `EIdent` / `EField` chains (`x`, `self.pos`),
+/// and `None` for any expression containing indexing, calls, or operators.
+fn lint_pure_place_path(e : Expr) -> Option[String] {
+  match e {
+    EIdent(name, _) => Some(name)
+    EField(obj, fname, _) =>
+      match lint_pure_place_path(obj) {
+        Some(p) => Some(p + "." + fname)
+        None => None
+      }
+    EInt(_, _) => None
+    EInt64(_, _) => None
+    EUInt(_, _) => None
+    EUInt64(_, _) => None
+    EDouble(_, _) => None
+    EFloat(_, _) => None
+    EBool(_, _) => None
+    EByte(_, _) => None
+    EChar(_, _) => None
+    EString(_, _) => None
+    EPath(_, _, _) => None
+    EDotVariant(_, _, _) => None
+    EUnary(_, _, _) => None
+    EBinary(_, _, _, _) => None
+    ECall(_, _, _) => None
+    EMethodCall(_, _, _, _) => None
+    EIndex(_, _, _) => None
+    EArrayLit(_, _) => None
+    EStructLit(_, _, _, _) => None
+    ETuple(_, _) => None
+    EBlock(_, _) => None
+    EIf(_, _, _, _) => None
+    EMatch(_, _, _) => None
+    EIs(_, _, _) => None
+    EClosure(_, _, _, _) => None
+    EScope(_, _, _) => None
+    ESpawn(_, _, _) => None
+    EMove(_, _) => None
+    EAs(_, _, _) => None
+    ETry(_, _) => None
+    EInterp(_, _) => None
+    ENamedArg(_, _, _, _) => None
+    EMutArg(_, _) => None
+    EUnit(_) => None
+  }
+}
+
+///|
+fn lint_ty_is_never(ty : Ty) -> Bool {
+  match ty {
+    TNever => true
+    _ => false
+  }
+}
+
+///|
+fn lint_expr_diverges(tc : TypeChecker, e : Expr) -> Bool {
+  let esp = expr_span(e)
+  if tc_is_never_call(tc, esp) {
+    return true
+  }
+  if tc.expr_tys.length() > 0 {
+    match tc_expr_ty_get(tc, esp) {
+      Some(ty) =>
+        if lint_ty_is_never(ty) {
+          return true
+        }
+      None => ()
+    }
+  }
+  match e {
+    EIf(_, then_s, else_opt, _) =>
+      match else_opt {
+        Some(ee) => lint_stmts_diverge(tc, then_s) && lint_expr_diverges(tc, ee)
+        None => false
+      }
+    EMatch(_, arms, _) => {
+      if arms.length() == 0 {
+        return false
+      }
+      let mut i = 0
+      while i < arms.length() {
+        if !lint_expr_diverges(tc, arms[i].body) {
+          return false
+        }
+        i = i + 1
+      }
+      true
+    }
+    EBlock(stmts, _) => lint_stmts_diverge(tc, stmts)
+    EInt(_, _) => false
+    EInt64(_, _) => false
+    EUInt(_, _) => false
+    EUInt64(_, _) => false
+    EDouble(_, _) => false
+    EFloat(_, _) => false
+    EBool(_, _) => false
+    EByte(_, _) => false
+    EChar(_, _) => false
+    EString(_, _) => false
+    EIdent(_, _) => false
+    EPath(_, _, _) => false
+    EDotVariant(_, _, _) => false
+    EUnary(_, _, _) => false
+    EBinary(_, _, _, _) => false
+    ECall(_, _, _) => false
+    EField(_, _, _) => false
+    EMethodCall(_, _, _, _) => false
+    EIndex(_, _, _) => false
+    EArrayLit(_, _) => false
+    EStructLit(_, _, _, _) => false
+    ETuple(_, _) => false
+    EIs(_, _, _) => false
+    EClosure(_, _, _, _) => false
+    EScope(_, _, _) => false
+    ESpawn(_, _, _) => false
+    EMove(_, _) => false
+    EAs(_, _, _) => false
+    ETry(_, _) => false
+    EInterp(_, _) => false
+    ENamedArg(_, _, _, _) => false
+    EMutArg(_, _) => false
+    EUnit(_) => false
+  }
+}
+
+///|
+fn lint_stmt_diverges(tc : TypeChecker, s : Stmt) -> Bool {
+  match s {
+    SSkipped(_) => panic(BODY_LEFT_OUT)
+    SReturn(_, _) => true
+    SBreak(_) => true
+    SContinue(_) => true
+    SExpr(e, _) => lint_expr_diverges(tc, e)
+    SLet(_, _, _, _, _) => false
+    SLetTuple(_, _, _, _) => false
+    SAssign(_, _, _) => false
+    SCompoundAssign(_, _, _, _) => false
+    SGuard(_, _, _) => false
+    SWhile(_, _, _) => false
+    SBenchLoop(_, _) => false
+    SFor(_, _, _, _, _) => false
+    SForRange(_, _, _, _, _, _) => false
+    SForIn(_, _, _, _, _) => false
+    SDebugAssert(_, _, _) => false
+  }
+}
+
+///|
+fn lint_stmts_diverge(tc : TypeChecker, stmts : Array[Stmt]) -> Bool {
+  let mut i = 0
+  while i < stmts.length() {
+    if lint_stmt_diverges(tc, stmts[i]) {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+///|
+// =============================================================================
+// Rule 8: L_RC_CLOSURE_CYCLE (exact lexical capture & retained-closure analysis)
+// =============================================================================
+
+///|
+fn lint_int_arr_contains(arr : Array[Int], v : Int) -> Bool {
+  let mut i = 0
+  while i < arr.length() {
+    if arr[i] == v {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+///|
+fn lint_int_arr_push_unique(arr : Array[Int], v : Int) -> Unit {
+  if !lint_int_arr_contains(arr, v) {
+    arr.push(v)
+  }
+}
+
+///|
+fn lint_caps_union(a : Array[Int], b : Array[Int]) -> Array[Int] {
+  if a.length() == 0 {
+    return b
+  }
+  if b.length() == 0 {
+    return a
+  }
+  let out : Array[Int] = []
+  let mut i = 0
+  while i < a.length() {
+    out.push(a[i])
+    i = i + 1
+  }
+  i = 0
+  while i < b.length() {
+    lint_int_arr_push_unique(out, b[i])
+    i = i + 1
+  }
+  out
+}
+
+///|
+fn lint_clone_caps_map(m : Map[Int, Array[Int]]) -> Map[Int, Array[Int]] {
+  let out : Map[Int, Array[Int]] = Map([])
+  if m.length() == 0 {
+    return out
+  }
+  let ks = m.keys()
+  let mut i = 0
+  while i < ks.length() {
+    let k = ks[i]
+    match m.get(k) {
+      Some(arr) => {
+        let cp : Array[Int] = []
+        let mut j = 0
+        while j < arr.length() {
+          cp.push(arr[j])
+          j = j + 1
+        }
+        out.set(k, cp)
+      }
+      None => ()
+    }
+    i = i + 1
+  }
+  out
+}
+
+///|
+fn lint_merge_caps_map(
+  dst : Map[Int, Array[Int]],
+  src : Map[Int, Array[Int]],
+) -> Unit {
+  if src.length() == 0 {
+    return
+  }
+  let ks = src.keys()
+  let mut i = 0
+  while i < ks.length() {
+    let k = ks[i]
+    match src.get(k) {
+      Some(sarr) =>
+        match dst.get(k) {
+          Some(darr) => dst.set(k, lint_caps_union(darr, sarr))
+          None => dst.set(k, sarr)
+        }
+      None => ()
+    }
+    i = i + 1
+  }
+}
+
+///|
+fn lint_canonical_local_id(ctx : LintDeclCtx, id : Int) -> Int {
+  let mut cur = id
+  let mut steps = 0
+  let limit = ctx.locals.length() + 1
+  while steps < limit {
+    match ctx.alias_of.get(cur) {
+      Some(next_id) =>
+        if next_id == cur || next_id < 0 {
+          return cur
+        } else {
+          cur = next_id
+        }
+      None => return cur
+    }
+    steps = steps + 1
+  }
+  cur
+}
+
+///|
+fn lint_unwrap_transparent(e : Expr) -> Expr {
+  match e {
+    EMove(inner, _) => lint_unwrap_transparent(inner)
+    EAs(inner, _, _) => lint_unwrap_transparent(inner)
+    ETry(inner, _) => lint_unwrap_transparent(inner)
+    _ => e
+  }
+}
+
+///|
+fn lint_immutable_alias_root(ctx : LintDeclCtx, e : Expr) -> Int {
+  match lint_unwrap_transparent(e) {
+    EIdent(name, _) => {
+      let id = lint_lookup_scope_rc(ctx, name)
+      if id >= 0 && !ctx.locals[id].is_mut {
+        lint_canonical_local_id(ctx, id)
+      } else {
+        -1
+      }
+    }
+    _ => -1
+  }
+}
+
+///|
+fn lint_expand_retained_from_ids(
+  ctx : LintDeclCtx,
+  seeds : Array[Int],
+  include_seeds : Bool,
+) -> Array[Int] {
+  if seeds.length() == 0 {
+    return ctx.no_caps
+  }
+  let out : Array[Int] = []
+  let queued : Map[Int, Bool] = Map([])
+  let queue : Array[Int] = []
+  let mut i = 0
+  while i < seeds.length() {
+    let sid = seeds[i]
+    let cid = lint_canonical_local_id(ctx, sid)
+    if include_seeds {
+      lint_int_arr_push_unique(out, sid)
+      lint_int_arr_push_unique(out, cid)
+    }
+    if !queued.contains(sid) {
+      queued.set(sid, true)
+      queue.push(sid)
+    }
+    if !queued.contains(cid) {
+      queued.set(cid, true)
+      queue.push(cid)
+    }
+    i = i + 1
+  }
+  let mut qi = 0
+  while qi < queue.length() {
+    let cur = queue[qi]
+    qi = qi + 1
+    match ctx.retained_caps.get(cur) {
+      Some(caps) => {
+        let mut ci = 0
+        while ci < caps.length() {
+          let tid = caps[ci]
+          let tcid = lint_canonical_local_id(ctx, tid)
+          lint_int_arr_push_unique(out, tid)
+          lint_int_arr_push_unique(out, tcid)
+          if !queued.contains(tid) {
+            queued.set(tid, true)
+            queue.push(tid)
+          }
+          if !queued.contains(tcid) {
+            queued.set(tcid, true)
+            queue.push(tcid)
+          }
+          ci = ci + 1
+        }
+      }
+      None => ()
+    }
+  }
+  if out.length() == 0 {
+    ctx.no_caps
+  } else {
+    out
+  }
+}
+
+///|
+fn lint_enum_has_variant(ei : EnumInfo, mem : String) -> Bool {
+  let mut i = 0
+  while i < ei.variants.length() {
+    if ei.variants[i].name == mem {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+///|
+fn lint_is_enum_variant_ctor(ctx : LintDeclCtx, callee : Expr) -> Bool {
+  match callee {
+    EIdent(name, _) => {
+      if lint_lookup_scope_rc(ctx, name) >= 0 {
+        return false
+      }
+      name == "Some" ||
+      name == "Ok" ||
+      name == "Err" ||
+      (ctx.tc.variant_to_enum.contains(name) &&
+        !ctx.tc.fns.contains(name) &&
+        !ctx.tc.extern_fns.contains(name))
+    }
+    EPath(qual, mem, _) => {
+      if (qual == "Option" && mem == "Some") ||
+        (qual == "Result" && (mem == "Ok" || mem == "Err")) {
+        return true
+      }
+      match tc_lookup_enum_info_qualified(ctx.tc, qual) {
+        Some(ei) => return lint_enum_has_variant(ei, mem)
+        None => ()
+      }
+      match ctx.tc.imported_pkgs.get(qual) {
+        Some(ipkg) =>
+          ipkg.tc.variant_to_enum.contains(mem) &&
+          !ipkg.tc.fns.contains(mem) &&
+          !ipkg.tc.extern_fns.contains(mem)
+        None => false
+      }
+    }
+    _ => false
+  }
+}
+
+///|
+fn lint_ty_is_primitive(t : Ty) -> Bool {
+  match t {
+    TInt | TInt64 | TUInt | TUInt64 | TDouble | TFloat | TBool | TByte | TChar | TUnit => true
+    _ => false
+  }
+}
+
+///|
+fn lint_ty_is_mut_container(t : Ty) -> Bool {
+  match t {
+    TArray(_) | TFixedArray(_) | TMap(_, _) => true
+    _ => false
+  }
+}
+
+///|
+fn lint_ty_is_generic_cell_payload(t : Ty) -> Bool {
+  match t {
+    TParam(_) => true
+    TOption(inner) =>
+      match inner {
+        TParam(_) => true
+        _ => false
+      }
+    _ => false
+  }
+}
+
+///|
+fn lint_is_cell_box_struct(ctx : LintDeclCtx, base : Expr, fname : String) -> Bool {
+  match tc_expr_ty_get(ctx.tc, expr_span(base)) {
+    Some(TStruct(sname, _)) =>
+      match tc_lookup_struct_info(ctx.tc, sname) {
+        Some(si) => {
+          let n = si.decl.fields.length()
+          if n == 1 && si.decl.fields[0].name == fname {
+            return si.decl.fields[0].is_mut ||
+              (si.field_tys.length() == 1 && lint_ty_is_mut_container(si.field_tys[0]))
+          }
+          if si.decl.type_params.length() == 0 || n != si.field_tys.length() {
+            return false
+          }
+          let mut mut_count = 0
+          let mut matched_target = false
+          let mut i = 0
+          while i < n {
+            let f = si.decl.fields[i]
+            if f.is_mut {
+              mut_count = mut_count + 1
+              if f.name == fname && lint_ty_is_generic_cell_payload(si.field_tys[i]) {
+                matched_target = true
+              } else {
+                return false
+              }
+            } else if !lint_ty_is_primitive(si.field_tys[i]) {
+              return false
+            }
+            i = i + 1
+          }
+          mut_count == 1 && matched_target
+        }
+        None => false
+      }
+    _ => false
+  }
+}
+
+///|
+/// Unified write-target root for `L_RC_CLOSURE_CYCLE`:
+/// - Direct local (`x`), container index (`x[i]`, `x[i][j]`), and single-cell /
+///   generic `Ref[T]` box chains (`cell.v`, `run.next[0]`, `run.next.push(...)`)
+///   resolve to their root local binding.
+/// - Multi-field non-cell structs (`owner.cb = ...`, `owner.waiters.push(...)`,
+///   `owner.reopen[0] = ...`) return `None` uniformly.
+fn lint_rc_write_target_root(ctx : LintDeclCtx, place : Expr) -> Option[String] {
+  match place {
+    EIdent(name, _) => Some(name)
+    EIndex(base, _, _) => lint_rc_write_target_root(ctx, base)
+    EField(base, fname, _) =>
+      if lint_is_cell_box_struct(ctx, base, fname) {
+        lint_rc_write_target_root(ctx, base)
+      } else {
+        None
+      }
+    _ => None
+  }
+}
+
+///|
+/// Returns the argument index stored into a built-in container receiver
+/// (`Array::push`/`extend` -> 0, `FixedArray::fill` -> 0, `Map::set` -> 1,
+/// `Mutex::set` -> 0), or `-1` for any other receiver type or method.
+fn lint_container_store_arg_idx(
+  ctx : LintDeclCtx,
+  obj : Expr,
+  mname : String,
+  argc : Int,
+) -> Int {
+  match tc_expr_ty_get(ctx.tc, expr_span(obj)) {
+    Some(TArray(_)) =>
+      if (mname == "push" || mname == "extend") && argc == 1 {
+        0
+      } else {
+        -1
+      }
+    Some(TFixedArray(_)) =>
+      if mname == "fill" && argc == 1 {
+        0
+      } else {
+        -1
+      }
+    Some(TMap(_, _)) =>
+      if mname == "set" && argc == 2 {
+        1
+      } else {
+        -1
+      }
+    Some(TMutex(_)) =>
+      if mname == "set" && argc == 1 {
+        0
+      } else {
+        -1
+      }
+    _ => -1
+  }
+}
+
+///|
+fn lint_check_rc_cycle_write(
+  ctx : LintDeclCtx,
+  target_name : String,
+  rhs_caps : Array[Int],
+  replace_binding : Bool,
+  sp : Span,
+) -> Unit {
+  let raw_id = lint_lookup_scope_rc(ctx, target_name)
+  if raw_id >= 0 {
+    let canon_id = lint_canonical_local_id(ctx, raw_id)
+    if rhs_caps.length() > 0 &&
+      (lint_int_arr_contains(rhs_caps, raw_id) ||
+        lint_int_arr_contains(rhs_caps, canon_id)) {
+      let cycle_name = ctx.locals[canon_id].name
+      ctx.out.push(
+        diag_new(
+          sp,
+          "L_RC_CLOSURE_CYCLE",
+          "storing a closure that captures `" +
+          cycle_name +
+          "` back into `" +
+          target_name +
+          "` forms an RC reference cycle until explicitly cleared",
+          "acyclic closure capture (do not store a closure inside a binding it captures)",
+          "RC closure cycle via `" + cycle_name + "`",
+          "break the cycle by moving shared state into a struct, passing the next step explicitly, capturing a `Weak[T]`, or using a non-capturing helper instead of capturing `" +
+          cycle_name +
+          "`",
+        ),
+      )
+    }
+    if replace_binding {
+      if rhs_caps.length() > 0 {
+        ctx.retained_caps.set(raw_id, rhs_caps)
+      } else {
+        ctx.retained_caps.remove(raw_id)
+      }
+    } else if rhs_caps.length() > 0 {
+      match ctx.retained_caps.get(canon_id) {
+        Some(prev) => ctx.retained_caps.set(canon_id, lint_caps_union(prev, rhs_caps))
+        None => ctx.retained_caps.set(canon_id, rhs_caps)
+      }
+      if raw_id != canon_id {
+        match ctx.retained_caps.get(raw_id) {
+          Some(prev) => ctx.retained_caps.set(raw_id, lint_caps_union(prev, rhs_caps))
+          None => ctx.retained_caps.set(raw_id, rhs_caps)
+        }
+      }
+    }
+  }
+}
+
+///|
+fn lint_expr_has_is(e : Expr) -> Bool {
+  match e {
+    EIs(_, _, _) => true
+    EBinary(op, lhs, rhs, _) =>
+      op == "&&" && (lint_expr_has_is(lhs) || lint_expr_has_is(rhs))
+    _ => false
+  }
+}
+
+///|
+fn lint_bind_is_shadow_pat(ctx : LintDeclCtx, p : Pattern) -> Unit {
+  match p {
+    PWild(_) => ()
+    PIdent(name, _) =>
+      if name.length() > 0 && name != "_" && ctx.scopes.length() > 0 {
+        ctx.scopes[ctx.scopes.length() - 1].set(name, -2)
+      }
+    PBool(_, _) => ()
+    PInt(_, _) => ()
+    PString(_, _) => ()
+    PChar(_, _) => ()
+    PVariant(_, _, pats, _, _) => {
+      let mut i = 0
+      while i < pats.length() {
+        lint_bind_is_shadow_pat(ctx, pats[i])
+        i = i + 1
+      }
+    }
+    PTuple(pats, _) => {
+      let mut i = 0
+      while i < pats.length() {
+        lint_bind_is_shadow_pat(ctx, pats[i])
+        i = i + 1
+      }
+    }
+  }
+}
+
+///|
+fn lint_bind_cond_is_shadows(ctx : LintDeclCtx, e : Expr) -> Unit {
+  match e {
+    EIs(_, pat, _) => lint_bind_is_shadow_pat(ctx, pat)
+    EBinary(op, lhs, rhs, _) =>
+      if op == "&&" {
+        lint_bind_cond_is_shadows(ctx, lhs)
+        lint_bind_cond_is_shadows(ctx, rhs)
+      }
+    _ => ()
+  }
+}
+
+///|
+fn lint_walk_block(ctx : LintDeclCtx, stmts : Array[Stmt]) -> Array[Int] {
+  lint_walk_block_ex(ctx, stmts, false)
+}
+
+///|
+/// `tail_discarded` is true only for blocks the checker checks with no
+/// expected type and a dropped tail (loop, `bench_loop` and `test` bodies),
+/// where Rule 9 may also rewrite the tail statement. `-> Unit` fn bodies are
+/// excluded: their tail is checked against `Unit`, which can re-bind a generic
+/// call's return type (`let _ = id(42)` -> `id(42)` would not type-check).
+fn lint_walk_block_ex(ctx : LintDeclCtx, stmts : Array[Stmt], tail_discarded : Bool) -> Array[Int] {
+  lint_push_scope(ctx)
+  let mut diverged = false
+  let mut reported_unreachable = false
+  let mut tail_caps = ctx.no_caps
+  let mut i = 0
+  while i < stmts.length() {
+    let s = stmts[i]
+    if diverged && !reported_unreachable {
+      reported_unreachable = true
+      ctx.out.push(
+        diag_new(
+          lint_stmt_span(s),
+          "L_UNREACHABLE_CODE",
+          "unreachable statement following diverging statement",
+          "reachable statement",
+          "unreachable statement",
+          "remove the unreachable code or fix the preceding control flow",
+        ),
+      )
+    }
+    if i + 1 < stmts.length() || tail_discarded {
+      lint_note_redundant_discard(ctx, s)
+    }
+    let scaps = lint_walk_stmt(ctx, s)
+    if i + 1 == stmts.length() {
+      tail_caps = scaps
+    }
+    if !diverged && lint_stmt_diverges(ctx.tc, s) {
+      diverged = true
+    }
+    i = i + 1
+  }
+  lint_pop_scope(ctx)
+  tail_caps
+}
+
+///|
+fn lint_expr_ident_name(e : Expr) -> Option[String] {
+  match e {
+    EIdent(name, _) => Some(name)
+    EInt(_, _) => None
+    EInt64(_, _) => None
+    EUInt(_, _) => None
+    EUInt64(_, _) => None
+    EDouble(_, _) => None
+    EFloat(_, _) => None
+    EBool(_, _) => None
+    EByte(_, _) => None
+    EChar(_, _) => None
+    EString(_, _) => None
+    EPath(_, _, _) => None
+    EDotVariant(_, _, _) => None
+    EUnary(_, _, _) => None
+    EBinary(_, _, _, _) => None
+    ECall(_, _, _) => None
+    EField(_, _, _) => None
+    EMethodCall(_, _, _, _) => None
+    EIndex(_, _, _) => None
+    EArrayLit(_, _) => None
+    EStructLit(_, _, _, _) => None
+    ETuple(_, _) => None
+    EBlock(_, _) => None
+    EIf(_, _, _, _) => None
+    EMatch(_, _, _) => None
+    EIs(_, _, _) => None
+    EClosure(_, _, _, _) => None
+    EScope(_, _, _) => None
+    ESpawn(_, _, _) => None
+    EMove(_, _) => None
+    EAs(_, _, _) => None
+    ETry(_, _) => None
+    EInterp(_, _) => None
+    ENamedArg(_, _, _, _) => None
+    EMutArg(_, _) => None
+    EUnit(_) => None
+  }
+}
+
+///|
+fn lint_walk_stmt(ctx : LintDeclCtx, s : Stmt) -> Array[Int] {
+  match s {
+    SSkipped(_) => panic(BODY_LEFT_OUT)
+    SLet(name, is_mut, _, init, sp) => {
+      let alias_src = if !is_mut { lint_immutable_alias_root(ctx, init) } else { -1 }
+      let init_caps = lint_walk_expr(ctx, init)
+      let id = lint_bind_local_id(ctx, name, is_mut, true, sp)
+      if id >= 0 {
+        if init_caps.length() > 0 {
+          ctx.retained_caps.set(id, init_caps)
+        }
+        if alias_src >= 0 {
+          ctx.alias_of.set(id, alias_src)
+        }
+      }
+      ctx.no_caps
+    }
+    SLetTuple(names, _, init, sp) => {
+      match lint_unwrap_transparent(init) {
+        ETuple(elems, _) =>
+          if elems.length() == names.length() {
+            let elem_caps : Array[Array[Int]] = []
+            let elem_aliases : Array[Int] = []
+            let mut ei = 0
+            while ei < elems.length() {
+              elem_aliases.push(lint_immutable_alias_root(ctx, elems[ei]))
+              elem_caps.push(lint_walk_expr(ctx, elems[ei]))
+              ei = ei + 1
+            }
+            let mut i = 0
+            while i < names.length() {
+              let id = lint_bind_local_id(ctx, names[i], false, false, sp)
+              if id >= 0 {
+                if elem_caps[i].length() > 0 {
+                  ctx.retained_caps.set(id, elem_caps[i])
+                }
+                if elem_aliases[i] >= 0 {
+                  ctx.alias_of.set(id, elem_aliases[i])
+                }
+              }
+              i = i + 1
+            }
+          } else {
+            let init_caps = lint_walk_expr(ctx, init)
+            let mut i = 0
+            while i < names.length() {
+              let id = lint_bind_local_id(ctx, names[i], false, false, sp)
+              if id >= 0 && init_caps.length() > 0 {
+                ctx.retained_caps.set(id, init_caps)
+              }
+              i = i + 1
+            }
+          }
+        _ => {
+          let init_caps = lint_walk_expr(ctx, init)
+          let mut i = 0
+          while i < names.length() {
+            let id = lint_bind_local_id(ctx, names[i], false, false, sp)
+            if id >= 0 && init_caps.length() > 0 {
+              ctx.retained_caps.set(id, init_caps)
+            }
+            i = i + 1
+          }
+        }
+      }
+      ctx.no_caps
+    }
+    SAssign(lhs, rhs, sp) => {
+      // Rule 6: L_SELF_ASSIGN on pure EIdent / EField chains.
+      match lint_pure_place_path(lhs) {
+        Some(lp) =>
+          match lint_pure_place_path(rhs) {
+            Some(rp) =>
+              if lp == rp {
+                ctx.out.push(
+                  diag_new(
+                    sp,
+                    "L_SELF_ASSIGN",
+                    "self-assignment `" + lp + " = " + rp + "` has no effect",
+                    "distinct source and target",
+                    lp + " = " + rp,
+                    "remove the redundant self-assignment or assign the intended value",
+                  ),
+                )
+              }
+            None => ()
+          }
+        None => ()
+      }
+      let rhs_caps = lint_walk_expr(ctx, rhs)
+      match lint_expr_ident_name(lhs) {
+        Some(name) => {
+          lint_mark_mut_needed(ctx, name)
+          lint_record_closure_cap_name(ctx, name)
+          lint_check_rc_cycle_write(ctx, name, rhs_caps, true, sp)
+        }
+        None => {
+          lint_walk_expr(ctx, lhs)
+          if rhs_caps.length() > 0 {
+            match lint_rc_write_target_root(ctx, lhs) {
+              Some(root_name) =>
+                lint_check_rc_cycle_write(ctx, root_name, rhs_caps, false, sp)
+              None => ()
+            }
+          }
+        }
+      }
+      ctx.no_caps
+    }
+    SCompoundAssign(_, lhs, rhs, _) => {
+      lint_walk_expr(ctx, rhs)
+      match lint_expr_ident_name(lhs) {
+        Some(name) => {
+          lint_mark_mut_needed(ctx, name)
+          lint_record_closure_cap_name(ctx, name)
+        }
+        None => {
+          let _ = lint_walk_expr(ctx, lhs)
+        }
+      }
+      ctx.no_caps
+    }
+    SGuard(cond, else_b, _) => {
+      lint_walk_expr(ctx, cond)
+      lint_walk_block(ctx, else_b)
+      if lint_expr_has_is(cond) {
+        lint_bind_cond_is_shadows(ctx, cond)
+      }
+      ctx.no_caps
+    }
+    SWhile(cond, body, _) => {
+      lint_walk_expr(ctx, cond)
+      if lint_expr_has_is(cond) {
+        lint_push_scope(ctx)
+        lint_bind_cond_is_shadows(ctx, cond)
+        lint_walk_block_ex(ctx, body, true)
+        lint_pop_scope(ctx)
+      } else {
+        let _ = lint_walk_block_ex(ctx, body, true)
+      }
+      ctx.no_caps
+    }
+    SBenchLoop(body, _) => {
+      lint_walk_block_ex(ctx, body, true)
+      ctx.no_caps
+    }
+    SFor(init_s, cond, step_s, body, _) => {
+      lint_push_scope(ctx)
+      lint_walk_stmt(ctx, init_s)
+      lint_walk_expr(ctx, cond)
+      lint_walk_block_ex(ctx, body, true)
+      lint_walk_stmt(ctx, step_s)
+      lint_pop_scope(ctx)
+      ctx.no_caps
+    }
+    SForRange(vname, start_e, end_e, _, body, sp) => {
+      lint_walk_expr(ctx, start_e)
+      lint_walk_expr(ctx, end_e)
+      lint_push_scope(ctx)
+      lint_bind_local(ctx, vname, false, false, sp)
+      lint_walk_block_ex(ctx, body, true)
+      lint_pop_scope(ctx)
+      ctx.no_caps
+    }
+    SForIn(kname, vname, iter_e, body, sp) => {
+      lint_walk_expr(ctx, iter_e)
+      lint_push_scope(ctx)
+      if kname.length() > 0 {
+        lint_bind_local(ctx, kname, false, false, sp)
+      }
+      if vname.length() > 0 {
+        lint_bind_local(ctx, vname, false, false, sp)
+      }
+      lint_walk_block_ex(ctx, body, true)
+      lint_pop_scope(ctx)
+      ctx.no_caps
+    }
+    SReturn(opt_e, _) => {
+      match opt_e {
+        Some(e) => {
+          let _ = lint_walk_expr(ctx, e)
+        }
+        None => ()
+      }
+      ctx.no_caps
+    }
+    SBreak(_) => ctx.no_caps
+    SContinue(_) => ctx.no_caps
+    SDebugAssert(cond, msg, sp) => {
+      if ctx.check_debug_assert_in_test && sp.col < DERIVE_COL_BASE {
+        ctx.out.push(
+          diag_new(
+            sp,
+            "L_DEBUG_ASSERT_IN_TEST",
+            "`debug_assert` in test is silently stripped in `--release`; consider replacing it with `assert` so checks run in both dev and release builds",
+            "assert(cond[, msg])",
+            "debug_assert(...)",
+            "verify `assert` is unshadowed and `msg` evaluation / `--release` behavior is intended, then replace `debug_assert` with `assert`",
+          ),
+        )
+      }
+      lint_walk_expr(ctx, cond)
+      lint_walk_expr(ctx, msg)
+      ctx.no_caps
+    }
+    SExpr(e, _) => lint_walk_expr(ctx, e)
+  }
+}
+
+///|
+fn lint_walk_exprs_union(ctx : LintDeclCtx, es : Array[Expr]) -> Array[Int] {
+  let mut acc = ctx.no_caps
+  let mut i = 0
+  while i < es.length() {
+    let ec = lint_walk_expr(ctx, es[i])
+    acc = lint_caps_union(acc, ec)
+    i = i + 1
+  }
+  acc
+}
+
+///|
+fn lint_walk_exprs(ctx : LintDeclCtx, es : Array[Expr]) -> Unit {
+  let mut i = 0
+  while i < es.length() {
+    lint_walk_expr(ctx, es[i])
+    i = i + 1
+  }
+}
+
+///|
+/// `_`, a small-letter name (it is new here, whatever it is called) and a tuple
+/// of these match every value.
+fn lint_pat_always_matches(p : Pattern) -> Bool {
+  match p {
+    PWild(_) => true
+    PIdent(n, _) => !is_upper_start(n)
+    PTuple(ps, _) => {
+      for x in ps {
+        if !lint_pat_always_matches(x) { return false }
+      }
+      true
+    }
+    _ => false
+  }
+}
+
+///|
+/// Rule 5 for what stands after a pattern that always matches, at `sp`: `what`,
+/// the arm below it or the `else`.
+fn lint_note_never_reached(ctx : LintDeclCtx, p : Pattern, what : String, sp : Span, fixit : String) -> Unit {
+  let name = match p {
+    PWild(_) => "_"
+    PIdent(n, _) => n
+    _ => "(...)"
+  }
+  ctx.out.push(
+    diag_new(
+      sp,
+      "L_UNREACHABLE_CODE",
+      "this " + what + " never runs: `" + name + "` before it matches every value",
+      "reachable " + what,
+      "unreachable " + what,
+      if name == "_" { "put the `_` arm last" } else { fixit },
+    ),
+  )
+}
+
+///|
+fn lint_walk_expr(ctx : LintDeclCtx, e : Expr) -> Array[Int] {
+  match e {
+    EInt(_, _) => ctx.no_caps
+    EInt64(_, _) => ctx.no_caps
+    EUInt(_, _) => ctx.no_caps
+    EUInt64(_, _) => ctx.no_caps
+    EDouble(_, _) => ctx.no_caps
+    EFloat(_, _) => ctx.no_caps
+    EBool(_, _) => ctx.no_caps
+    EByte(_, _) => ctx.no_caps
+    EChar(_, _) => ctx.no_caps
+    EString(_, _) => ctx.no_caps
+    EIdent(name, _) => {
+      let rc_id = lint_visit_ident_and_lookup_rc(ctx, name)
+      if rc_id >= 0 && ctx.retained_caps.length() > 0 {
+        let cid = lint_canonical_local_id(ctx, rc_id)
+        if ctx.retained_caps.contains(rc_id) || ctx.retained_caps.contains(cid) {
+          lint_expand_retained_from_ids(ctx, [rc_id], false)
+        } else {
+          ctx.no_caps
+        }
+      } else {
+        ctx.no_caps
+      }
+    }
+    EPath(_, _, _) => ctx.no_caps
+    EDotVariant(_, args, _) => lint_walk_exprs_union(ctx, args)
+    EUnary(_, inner, _) => {
+      lint_walk_expr(ctx, inner)
+      ctx.no_caps
+    }
+    EBinary(op, lhs, rhs, _) => {
+      lint_walk_expr(ctx, lhs)
+      if op == "&&" && lint_expr_has_is(lhs) {
+        lint_push_scope(ctx)
+        lint_bind_cond_is_shadows(ctx, lhs)
+        lint_walk_expr(ctx, rhs)
+        lint_pop_scope(ctx)
+      } else {
+        let _ = lint_walk_expr(ctx, rhs)
+      }
+      ctx.no_caps
+    }
+    ECall(callee, args, _) => {
+      lint_walk_expr(ctx, callee)
+      if lint_is_enum_variant_ctor(ctx, callee) {
+        lint_walk_exprs_union(ctx, args)
+      } else {
+        lint_walk_exprs(ctx, args)
+        ctx.no_caps
+      }
+    }
+    EField(obj, _, _) => {
+      lint_walk_expr(ctx, obj)
+      ctx.no_caps
+    }
+    EMethodCall(obj, mname, args, sp) => {
+      lint_walk_expr(ctx, obj)
+      if mname == "length" && args.length() == 0 {
+        lint_note_map_keys_length(ctx, obj, sp)
+      }
+      let mut arg0_caps = ctx.no_caps
+      let mut arg1_caps = ctx.no_caps
+      let mut ai = 0
+      while ai < args.length() {
+        let ac = lint_walk_expr(ctx, args[ai])
+        if ai == 0 {
+          arg0_caps = ac
+        } else if ai == 1 {
+          arg1_caps = ac
+        }
+        ai = ai + 1
+      }
+      let known_mut = tc_mut_recv_contains(ctx.tc, sp)
+      if known_mut || ctx.has_target_rules {
+        match lint_place_root_ident(obj) {
+          Some(root_name) => lint_mark_mut_needed(ctx, root_name)
+          None =>
+            if known_mut {
+              lint_mark_all_active_mut_needed(ctx)
+            }
+        }
+      }
+      let store_idx = lint_container_store_arg_idx(ctx, obj, mname, args.length())
+      if store_idx >= 0 {
+        let scaps = if store_idx == 0 { arg0_caps } else { arg1_caps }
+        if scaps.length() > 0 {
+          match lint_rc_write_target_root(ctx, obj) {
+            Some(root_name) =>
+              lint_check_rc_cycle_write(ctx, root_name, scaps, false, sp)
+            None => ()
+          }
+        }
+      }
+      ctx.no_caps
+    }
+    EIndex(obj, idx, _) => {
+      lint_walk_expr(ctx, obj)
+      lint_walk_expr(ctx, idx)
+      ctx.no_caps
+    }
+    EArrayLit(es, _) => lint_walk_exprs_union(ctx, es)
+    EStructLit(_, base, fields, _) => {
+      let mut acc = match base {
+        Some(be) => lint_walk_expr(ctx, be)
+        None => ctx.no_caps
+      }
+      let mut i = 0
+      while i < fields.length() {
+        let fc = lint_walk_expr(ctx, fields[i].value)
+        acc = lint_caps_union(acc, fc)
+        i = i + 1
+      }
+      acc
+    }
+    ETuple(es, _) => lint_walk_exprs_union(ctx, es)
+    EBlock(stmts, _) => lint_walk_block(ctx, stmts)
+    EIf(cond, then_s, else_opt, _) => {
+      match cond {
+        EIs(_, pat, _) =>
+          if lint_pat_always_matches(pat) && else_opt is Some(ee) {
+            lint_note_never_reached(
+              ctx,
+              pat,
+              "`else`",
+              expr_span(ee),
+              "write `if let Some(x) = ...` to test an `Option`; a small-letter name alone matches every value",
+            )
+          }
+        _ => ()
+      }
+      lint_walk_expr(ctx, cond)
+      let pre_had = ctx.retained_caps.length() > 0
+      let pre_map = if pre_had {
+        lint_clone_caps_map(ctx.retained_caps)
+      } else {
+        ctx.retained_caps
+      }
+      let then_caps = if lint_expr_has_is(cond) {
+        lint_push_scope(ctx)
+        lint_bind_cond_is_shadows(ctx, cond)
+        let tc_res = lint_walk_block(ctx, then_s)
+        lint_pop_scope(ctx)
+        tc_res
+      } else {
+        lint_walk_block(ctx, then_s)
+      }
+      if !pre_had && ctx.retained_caps.length() == 0 {
+        let else_caps = match else_opt {
+          Some(ee) => lint_walk_expr(ctx, ee)
+          None => ctx.no_caps
+        }
+        lint_caps_union(then_caps, else_caps)
+      } else {
+        let then_map = ctx.retained_caps
+        ctx.retained_caps = if pre_had {
+          lint_clone_caps_map(pre_map)
+        } else {
+          Map([])
+        }
+        let else_caps = match else_opt {
+          Some(ee) => lint_walk_expr(ctx, ee)
+          None => ctx.no_caps
+        }
+        lint_merge_caps_map(ctx.retained_caps, then_map)
+        lint_caps_union(then_caps, else_caps)
+      }
+    }
+    EMatch(scrut, arms, _) => {
+      for k, arm in arms {
+        if k + 1 < arms.length() &&
+          arm.guard_expr is None &&
+          (arm.or_group == 0 || arm.or_group != arms[k + 1].or_group) &&
+          lint_pat_always_matches(arm.pat) {
+          lint_note_never_reached(
+            ctx,
+            arm.pat,
+            "arm",
+            arms[k + 1].span,
+            "a small-letter name in a pattern is new and matches every value: name the case, or compare in a guard, `_ if x == name => ...`",
+          )
+          break
+        }
+      }
+      lint_walk_expr(ctx, scrut)
+      let pre_had = ctx.retained_caps.length() > 0
+      let pre_map = if pre_had {
+        lint_clone_caps_map(ctx.retained_caps)
+      } else {
+        ctx.retained_caps
+      }
+      let mut merged_opt : Option[Map[Int, Array[Int]]] = None
+      let mut acc = ctx.no_caps
+      let mut i = 0
+      while i < arms.length() {
+        if pre_had {
+          ctx.retained_caps = lint_clone_caps_map(pre_map)
+        } else if ctx.retained_caps.length() > 0 {
+          ctx.retained_caps = Map([])
+        }
+        lint_push_scope(ctx)
+        lint_bind_match_pat(ctx, arms[i].pat)
+        match arms[i].guard_expr {
+          Some(ge) => {
+            lint_walk_expr(ctx, ge)
+            if lint_expr_has_is(ge) {
+              lint_bind_cond_is_shadows(ctx, ge)
+            }
+          }
+          None => ()
+        }
+        let ac = lint_walk_expr(ctx, arms[i].body)
+        acc = lint_caps_union(acc, ac)
+        if pre_had || ctx.retained_caps.length() > 0 {
+          match merged_opt {
+            Some(mm) => lint_merge_caps_map(mm, ctx.retained_caps)
+            None => {
+              let mm = if pre_had { lint_clone_caps_map(pre_map) } else { Map([]) }
+              lint_merge_caps_map(mm, ctx.retained_caps)
+              merged_opt = Some(mm)
+            }
+          }
+        }
+        lint_pop_scope(ctx)
+        i = i + 1
+      }
+      match merged_opt {
+        Some(mm) => ctx.retained_caps = mm
+        None => ()
+      }
+      acc
+    }
+    EIs(scrut, pat, _) => {
+      lint_walk_expr(ctx, scrut)
+      lint_bind_is_pat(ctx, pat)
+      ctx.no_caps
+    }
+    EClosure(params, _, body, _) => {
+      let outer_limit = ctx.locals.length()
+      let cap_acc : Array[Int] = []
+      ctx.closure_cap_stack.push(cap_acc)
+      ctx.closure_min_local_id.push(outer_limit)
+      let pre_had = ctx.retained_caps.length() > 0
+      let pre_map = if pre_had {
+        lint_clone_caps_map(ctx.retained_caps)
+      } else {
+        ctx.retained_caps
+      }
+      lint_push_scope(ctx)
+      let mut i = 0
+      while i < params.length() {
+        match params[i].default_expr {
+          Some(de) => {
+            let _ = lint_walk_expr(ctx, de)
+          }
+          None => ()
+        }
+        lint_bind_exempt(ctx, params[i].name)
+        i = i + 1
+      }
+      lint_walk_block(ctx, body)
+      lint_pop_scope(ctx)
+      if pre_had {
+        ctx.retained_caps = pre_map
+      } else if ctx.retained_caps.length() > 0 {
+        ctx.retained_caps = Map([])
+      }
+      ctx.closure_min_local_id.pop()
+      ctx.closure_cap_stack.pop()
+      lint_expand_retained_from_ids(ctx, cap_acc, true)
+    }
+    EScope(w, f, _) => {
+      lint_walk_expr(ctx, w)
+      lint_walk_expr(ctx, f)
+      ctx.no_caps
+    }
+    ESpawn(s, f, _) => {
+      lint_walk_expr(ctx, s)
+      lint_walk_expr(ctx, f)
+      ctx.no_caps
+    }
+    EMove(inner, _) => lint_walk_expr(ctx, inner)
+    EAs(inner, _, _) => lint_walk_expr(ctx, inner)
+    ETry(inner, _) => lint_walk_expr(ctx, inner)
+    EInterp(parts, _) => {
+      lint_walk_exprs(ctx, parts)
+      ctx.no_caps
+    }
+    ENamedArg(_, _, arg_e, _) => lint_walk_expr(ctx, arg_e)
+    EMutArg(place, _) => {
+      lint_walk_expr(ctx, place)
+      match lint_place_root_ident(place) {
+        Some(root_name) => lint_mark_mut_needed(ctx, root_name)
+        None => lint_mark_all_active_mut_needed(ctx)
+      }
+      ctx.no_caps
+    }
+    EUnit(_) => ctx.no_caps
+  }
+}
+
+///|
+/// Keep both dot positions from the checked tree. A user-defined keys()
+/// returning an Array also resolves the outer call to the builtin.
+fn lint_note_map_keys_length(ctx : LintDeclCtx, obj : Expr, length : Span) -> Unit {
+  match obj {
+    EMethodCall(recv, name, args, keys) if name == "keys" && args.length() == 0 => {
+      let sp = expr_span(recv)
+      if keys.file != length.file || keys.file != sp.file ||
+        sp.col >= DERIVE_COL_BASE || keys.col >= DERIVE_COL_BASE || length.col >= DERIVE_COL_BASE {
+        return
+      }
+      let rm = ctx.tc.resolved_method_calls
+      match tc_expr_ty_get(ctx.tc, sp) {
+        Some(TMap(_, _)) =>
+          if rm_get(rm, keys, RM_TAG_BARE) == Some("__builtin__::keys") &&
+            rm_get(rm, length, RM_TAG_BARE) == Some("__builtin__::length") {
+            ctx.map_lengths.push((keys, length))
+          }
+        _ => ()
+      }
+    }
+    _ => ()
+  }
+}
+
+///|
+/// Tokenize once per matching file. The parser erases grouping parentheses
+/// and the lexer skips comments. Check all eight tokens and every gap,
+/// including the one after the receiver, before deleting just .keys().
+fn lint_emit_map_keys_lengths(
+  ft : QtFileTokens,
+  sites : Array[(Span, Span)],
+  out : Array[Diagnostic],
+) -> Unit {
+  let chain = [".", "keys", "(", ")", ".", "length", "(", ")"]
+  for site in sites {
+    let (keys, length) = site
+    let k = qt_tok_at_span(ft, keys)
+    let n = qt_tok_at_span(ft, length)
+    if keys.file != ft.path || k < 1 || n <= k ||
+      ft.tokens[k].raw != "." || ft.tokens[n].raw != "." {
+      continue
+    }
+    let mut edit : Option[TextEdit] = None
+    if n == k + 4 && k + chain.length() <= ft.tokens.length() {
+      let mut j = 0
+      while j < chain.length() {
+        let t = k + j
+        if ft.tokens[t].raw != chain[j] || lint_skip_ws(ft.source, ft.ends[t - 1]) != ft.starts[t] {
+          break
+        }
+        j = j + 1
+      }
+      if j == chain.length() {
+        let end = lint_offset_to_line_col(ft.line_offsets, ft.ends[k + 3])
+        edit = Some(text_edit_replace(keys.file, keys.line, keys.col, end.line, end.col, "", "machine"))
+      }
+    }
+    out.push(
+      lint_diag_with_edit(
+        keys,
+        "L_MAP_KEYS_LENGTH",
+        "counting Map entries via keys() allocates a temporary array",
+        "map.length()",
+        "map.keys().length()",
+        "call length() directly on the Map to count entries in constant time",
+        edit,
+      ),
+    )
+  }
+}
+
+///|
+/// Locates the identifier `name` inside `let [mut] <name>` starting at `sp`
+/// (which points to `let`) in `src` and returns a `"machine"` edit renaming it
+/// to `_<name>`.
+fn lint_make_prefix_unused_edit(
+  src : String,
+  starts : Array[Int],
+  sp : Span,
+  name : String,
+) -> Option[TextEdit] {
+  let off0 = lint_line_col_to_offset(src, starts, sp.line, sp.col)
+  if off0 < 0 || !lint_match_keyword_at(src, off0, "let") {
+    return None
+  }
+  let mut p = lint_skip_ws_and_comments(src, off0 + 3)
+  if lint_match_keyword_at(src, p, "mut") {
+    p = lint_skip_ws_and_comments(src, p + 3)
+  }
+  if !lint_match_keyword_at(src, p, name) {
+    return None
+  }
+  let pos = lint_offset_to_line_col(starts, p)
+  Some(
+    text_edit_replace(
+      sp.file,
+      pos.line,
+      pos.col,
+      pos.line,
+      pos.col + name.length(),
+      "_" + name,
+      "machine",
+    ),
+  )
+}
+
+///|
+/// Locates `mut` + trailing horizontal ASCII space(s) inside `let mut <name>`
+/// starting at `sp` (which points to `let`) in `src` and returns a `"machine"`
+/// edit deleting them so `let mut  x` becomes `let x` (`pionc fmt` clean).
+fn lint_make_remove_mut_edit(
+  src : String,
+  starts : Array[Int],
+  sp : Span,
+) -> Option[TextEdit] {
+  let off0 = lint_line_col_to_offset(src, starts, sp.line, sp.col)
+  if off0 < 0 || !lint_match_keyword_at(src, off0, "let") {
+    return None
+  }
+  let p = lint_skip_ws_and_comments(src, off0 + 3)
+  if !lint_match_keyword_at(src, p, "mut") {
+    return None
+  }
+  // Require at least one horizontal ASCII space after `mut` (conservatively
+  // skip tabs/newlines) and consume all consecutive spaces so no double space remains.
+  let mut end_p = p + 3
+  while end_p < src.length() && str_code_at(src, end_p) == 32 {
+    end_p = end_p + 1
+  }
+  if end_p == p + 3 {
+    return None
+  }
+  let pos = lint_offset_to_line_col(starts, p)
+  let end_pos = lint_offset_to_line_col(starts, end_p)
+  if end_pos.line != pos.line {
+    return None
+  }
+  Some(
+    text_edit_replace(
+      sp.file,
+      pos.line,
+      pos.col,
+      end_pos.line,
+      end_pos.col,
+      "",
+      "machine",
+    ),
+  )
+}
+
+///|
+// =============================================================================
+// Rule 9: L_REDUNDANT_DISCARD
+// =============================================================================
+
+///|
+/// A Rule 9 candidate: `kind == 0` is `let _ = <call>` at the `let` span,
+/// `kind == 1` is a statement `<expr> |> ignore` at the `|>` span.
+struct LintDiscard {
+  kind : Int
+  sp : Span
+  ty : Ty
+}
+
+///|
+/// Static type of a discarded value when dropping the discard is provably a
+/// no-op: known (recorded by the checker), not must-check (`Result`, which
+/// `E_UNHANDLED_RESULT` requires to be discarded explicitly, and
+/// `Channel::send`, which `L_IGNORED_MUST_CHECK` does: shared
+/// `lint_is_must_check_expr`), not a dead value `L_UNUSED_RESULT` asks to
+/// keep discarding explicitly (shared `lint_is_dead_value`), not `Never`, and
+/// fully resolved. Anything else fails open (`None`).
+fn lint_discard_ty(tc : TypeChecker, scopes : Array[Map[String, Int]], e : Expr) -> Option[Ty] {
+  if lint_is_must_check_expr(tc, e) || lint_is_dead_value(tc, scopes, e) {
+    return None
+  }
+  match tc_expr_ty_get(tc, expr_span(e)) {
+    Some(ty) =>
+      match ty {
+        TResult(_, _) | TError | TNever => None
+        _ => if ty_has_unresolved(ty) { None } else { Some(ty) }
+      }
+    None => None
+  }
+}
+
+///|
+/// True when `ignore` resolves to the builtin (no local, const, fn or extern
+/// fn named `ignore` shadows it).
+fn lint_ignore_is_builtin(ctx : LintDeclCtx) -> Bool {
+  // Any binding named `ignore` in scope (including `-1` exempt params and `-2`
+  // `is`-pattern shadows, which `lint_lookup_scope` skips) is a user call.
+  let mut i = 0
+  while i < ctx.scopes.length() {
+    if ctx.scopes[i].contains("ignore") {
+      return false
+    }
+    i = i + 1
+  }
+  !ctx.is_bindings.contains("ignore") &&
+  !ctx.tc.fns.contains("ignore") &&
+  !ctx.tc.extern_fns.contains("ignore") &&
+  !ctx.tc.consts.contains("ignore")
+}
+
+///|
+/// Records `let _ = <call>` (no annotation) and `<expr> |> ignore` statements
+/// whose discard is redundant: Pion already drops the value of any non-`Result`
+/// expression statement. `let _ = <ident>` / `<ident> |> ignore`, annotated
+/// `let _ : T = ...` (static type assertions) and `Result` values are kept.
+fn lint_note_redundant_discard(ctx : LintDeclCtx, s : Stmt) -> Unit {
+  match s {
+    SLet(name, is_mut, TyMissing(_), init, sp) =>
+      if name == "_" && !is_mut {
+        match init {
+          ECall(_, _, _) | EMethodCall(_, _, _, _) =>
+            match lint_discard_ty(ctx.tc, ctx.scopes, init) {
+              Some(ty) => ctx.discards.push(LintDiscard::{ kind: 0, sp: sp, ty: ty })
+              None => ()
+            }
+          _ => ()
+        }
+      }
+    SExpr(ECall(EIdent(callee, _), args, csp), _) =>
+      if callee == "ignore" && args.length() == 1 && lint_ignore_is_builtin(ctx) {
+        match args[0] {
+          EIdent(_, _)
+          | EBlock(_, _)
+          | EIf(_, _, _, _)
+          | EMatch(_, _, _)
+          | EScope(_, _, _)
+          | ESpawn(_, _, _)
+          | EClosure(_, _, _, _) => ()
+          arg =>
+            match lint_discard_ty(ctx.tc, ctx.scopes, arg) {
+              Some(ty) => ctx.discards.push(LintDiscard::{ kind: 1, sp: csp, ty: ty })
+              None => ()
+            }
+        }
+      }
+    _ => ()
+  }
+}
+
+///|
+fn lint_is_ident_start(c : Int) -> Bool {
+  (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c == 95
+}
+
+///|
+fn lint_skip_ws(src : String, start : Int) -> Int {
+  let mut i = start
+  while i < src.length() {
+    let c = str_code_at(src, i)
+    if c == 32 || c == 9 || c == 13 || c == 10 {
+      i = i + 1
+    } else {
+      break
+    }
+  }
+  i
+}
+
+///|
+/// Keywords that would change how a statement starting with them parses.
+fn lint_is_stmt_keyword_at(src : String, pos : Int) -> Bool {
+  let kws = [
+    "if", "match", "fn", "scope", "spawn", "move", "guard", "while", "for", "let",
+    "return", "break", "continue", "bench", "bench_loop", "debug_assert", "loop",
+  ]
+  let mut i = 0
+  while i < kws.length() {
+    if lint_match_keyword_at(src, pos, kws[i]) {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+///|
+/// `"machine"` edit deleting `let _ = ` (whitespace only between tokens) when
+/// the initializer then starts the statement with a plain identifier/path.
+fn lint_make_drop_let_discard_edit(
+  src : String,
+  starts : Array[Int],
+  sp : Span,
+) -> Option[TextEdit] {
+  let off0 = lint_line_col_to_offset(src, starts, sp.line, sp.col)
+  if off0 < 0 || !lint_match_keyword_at(src, off0, "let") {
+    return None
+  }
+  let p = lint_skip_ws(src, off0 + 3)
+  if !lint_match_keyword_at(src, p, "_") {
+    return None
+  }
+  let q = lint_skip_ws(src, p + 1)
+  if q >= src.length() || str_code_at(src, q) != 61 {
+    return None
+  }
+  if q + 1 < src.length() && str_code_at(src, q + 1) == 61 {
+    return None
+  }
+  let init_off = lint_skip_ws(src, q + 1)
+  if init_off >= src.length() ||
+    !lint_is_ident_start(str_code_at(src, init_off)) ||
+    lint_is_stmt_keyword_at(src, init_off) {
+    return None
+  }
+  let pos = lint_offset_to_line_col(starts, off0)
+  let end_pos = lint_offset_to_line_col(starts, init_off)
+  Some(text_edit_replace(sp.file, pos.line, pos.col, end_pos.line, end_pos.col, "", "machine"))
+}
+
+///|
+/// `"machine"` edit deleting a statement's trailing `|> ignore`:
+/// - `|>` after code on its line: delete the horizontal whitespace before
+///   `|>` through `ignore` (`f() |> ignore; g()` -> `f(); g()`);
+/// - `|>` first on its line: delete that whole line, only when nothing but
+///   whitespace follows `ignore` on it (never crosses into the previous line,
+///   which may end in a `//` comment, and never strands `; g()` or `}`).
+/// Anything else gets no edit (and therefore no diagnostic).
+fn lint_make_drop_pipe_ignore_edit(
+  src : String,
+  starts : Array[Int],
+  sp : Span,
+) -> Option[TextEdit] {
+  let off0 = lint_line_col_to_offset(src, starts, sp.line, sp.col)
+  if off0 < 1 ||
+    off0 + 1 >= src.length() ||
+    str_code_at(src, off0) != 124 ||
+    str_code_at(src, off0 + 1) != 62 {
+    return None
+  }
+  let mut p = off0 + 2
+  while p < src.length() && (str_code_at(src, p) == 32 || str_code_at(src, p) == 9) {
+    p = p + 1
+  }
+  if !lint_match_keyword_at(src, p, "ignore") {
+    return None
+  }
+  let end_ig = p + 6
+  let mut b = off0
+  while b > 0 && (str_code_at(src, b - 1) == 32 || str_code_at(src, b - 1) == 9) {
+    b = b - 1
+  }
+  if b == 0 {
+    return None
+  }
+  let prev = str_code_at(src, b - 1)
+  if prev != 10 && prev != 13 {
+    let pos = lint_offset_to_line_col(starts, b)
+    let end_pos = lint_offset_to_line_col(starts, end_ig)
+    return Some(text_edit_replace(sp.file, pos.line, pos.col, end_pos.line, end_pos.col, "", "machine"))
+  }
+  // `|>` starts its line: the rest of the line after `ignore` must be blank.
+  let mut q = end_ig
+  while q < src.length() && (str_code_at(src, q) == 32 || str_code_at(src, q) == 9 || str_code_at(src, q) == 13) {
+    q = q + 1
+  }
+  if q < src.length() && str_code_at(src, q) != 10 {
+    return None
+  }
+  let line_end = if q < src.length() { q + 1 } else { q }
+  let pos = lint_offset_to_line_col(starts, b)
+  let end_pos = lint_offset_to_line_col(starts, line_end)
+  Some(text_edit_replace(sp.file, pos.line, pos.col, end_pos.line, end_pos.col, "", "machine"))
+}
+
+///|
+/// Emits `L_REDUNDANT_DISCARD` only where the source-checked `"machine"` edit
+/// exists, so every diagnostic is fixable by `pionc lint --fix`.
+fn lint_finalize_discards(
+  ctx : LintDeclCtx,
+  raw_sources : Map[String, String],
+  idx_cache : Map[String, LintFileIndex],
+) -> Unit {
+  let mut i = 0
+  while i < ctx.discards.length() {
+    let d = ctx.discards[i]
+    match lint_get_file_index(raw_sources, idx_cache, d.sp.file) {
+      Some(fidx) => {
+        let tys = ty_to_string(d.ty)
+        if d.kind == 0 {
+          match lint_make_drop_let_discard_edit(fidx.src, fidx.starts, d.sp) {
+            Some(e) =>
+              ctx.out.push(
+                lint_diag_with_edit(
+                  d.sp,
+                  "L_REDUNDANT_DISCARD",
+                  "redundant `let _ =`: a `" + tys + "` expression statement already drops its value",
+                  "bare expression statement",
+                  "let _ = <" + tys + ">",
+                  "remove `let _ = ` and keep the call as a statement",
+                  Some(e),
+                ),
+              )
+            None => ()
+          }
+        } else {
+          match lint_make_drop_pipe_ignore_edit(fidx.src, fidx.starts, d.sp) {
+            Some(e) =>
+              ctx.out.push(
+                lint_diag_with_edit(
+                  d.sp,
+                  "L_REDUNDANT_DISCARD",
+                  "redundant `|> ignore`: a `" + tys + "` expression statement already drops its value",
+                  "bare expression statement",
+                  "<" + tys + "> |> ignore",
+                  "remove `|> ignore` and keep the expression as a statement",
+                  Some(e),
+                ),
+              )
+            None => ()
+          }
+        }
+      }
+      None => ()
+    }
+    i = i + 1
+  }
+}
+
+///|
+fn lint_finalize_decl_locals(
+  ctx : LintDeclCtx,
+  raw_sources : Map[String, String],
+  idx_cache : Map[String, LintFileIndex],
+) -> Unit {
+  let mut i = 0
+  while i < ctx.locals.length() {
+    let loc = ctx.locals[i]
+    let fidx_opt = lint_get_file_index(raw_sources, idx_cache, loc.decl_span.file)
+    if !loc.exempt_unused && !loc.used {
+      let cand = "_" + loc.name
+      let edit_opt = if loc.is_slet &&
+        !ctx.decl_idents.contains(cand) &&
+        !ctx.tc.consts.contains(cand) &&
+        !ctx.tc.fns.contains(cand) {
+        match fidx_opt {
+          Some(fidx) =>
+            lint_make_prefix_unused_edit(fidx.src, fidx.starts, loc.decl_span, loc.name)
+          None => None
+        }
+      } else {
+        None
+      }
+      ctx.out.push(
+        lint_diag_with_edit(
+          loc.decl_span,
+          "L_UNUSED_LOCAL",
+          "unused local variable `" + loc.name + "`",
+          "used local binding or `_`-prefixed name",
+          "unused `" + loc.name + "`",
+          if loc.in_pattern && ctx.tc.consts.contains(loc.name) {
+            "`" + loc.name + "` is a new name here, which any value matches, not the top-level `" + loc.name +
+            "`: compare with `== " + loc.name + "`, or prefix the name with `_`"
+          } else {
+            "prefix with `_` (`_" + loc.name + "`) or remove the unused binding"
+          },
+          edit_opt,
+        ),
+      )
+    }
+    if loc.is_slet && loc.is_mut && !loc.mut_needed {
+      let has_let_kw = match fidx_opt {
+        Some(fidx) => {
+          let off0 = lint_line_col_to_offset(
+            fidx.src,
+            fidx.starts,
+            loc.decl_span.line,
+            loc.decl_span.col,
+          )
+          off0 >= 0 && lint_match_keyword_at(fidx.src, off0, "let")
+        }
+        None => true
+      }
+      if has_let_kw {
+        let edit_opt = match fidx_opt {
+          Some(fidx) => lint_make_remove_mut_edit(fidx.src, fidx.starts, loc.decl_span)
+          None => None
+        }
+        ctx.out.push(
+          lint_diag_with_edit(
+            loc.decl_span,
+            "L_UNUSED_MUT",
+            "variable `" + loc.name + "` does not need to be mutable",
+            "immutable `let " + loc.name + "`",
+            "unnecessary `let mut " + loc.name + "`",
+            "remove `mut` from `let mut " + loc.name + "`",
+            edit_opt,
+          ),
+        )
+      }
+    }
+    i = i + 1
+  }
+  lint_finalize_discards(ctx, raw_sources, idx_cache)
+}
+
+///|
+fn lint_check_fn_decl(
+  tc : TypeChecker,
+  da : DaShared,
+  has_target_rules : Bool,
+  check_debug_assert_in_test : Bool,
+  fd : FnDecl,
+  raw_sources : Map[String, String],
+  idx_cache : Map[String, LintFileIndex],
+  map_lengths : Array[(Span, Span)],
+  out : Array[Diagnostic],
+) -> Unit {
+  let idents : Map[String, Bool] = Map([])
+  idents.set(fd.name, true)
+  let mut tpi = 0
+  while tpi < fd.type_params.length() {
+    idents.set(fd.type_params[tpi], true)
+    tpi = tpi + 1
+  }
+  lint_collect_idents_name(idents, fd.receiver_type)
+  lint_collect_idents_bounds(idents, fd.type_bounds)
+  lint_collect_idents_params(idents, fd.params)
+  lint_collect_idents_type(idents, fd.ret_ty)
+  lint_collect_idents_stmts(idents, fd.body)
+  let ctx = LintDeclCtx::{
+    no_caps: [],
+    tc: tc,
+    has_target_rules: has_target_rules,
+    check_debug_assert_in_test: check_debug_assert_in_test,
+    locals: [],
+    scopes: [],
+    is_bindings: Map([]),
+    decl_idents: idents,
+    retained_caps: Map([]),
+    alias_of: Map([]),
+    closure_cap_stack: [],
+    closure_min_local_id: [],
+    discards: [],
+    map_lengths: map_lengths,
+    out: out,
+  }
+  lint_push_scope(ctx)
+  let mut i = 0
+  while i < fd.params.length() {
+    match fd.params[i].default_expr {
+      Some(de) => {
+        let _ = lint_walk_expr(ctx, de)
+      }
+      None => ()
+    }
+    lint_bind_local_id_ex(ctx, fd.params[i].name, fd.params[i].is_mut, false, true, fd.params[i].span)
+    i = i + 1
+  }
+  lint_walk_block(ctx, fd.body)
+  lint_pop_scope(ctx)
+  lint_finalize_decl_locals(ctx, raw_sources, idx_cache)
+  lint_check_mutex_balance(tc, fd.params, fd.body, out)
+  lint_check_antifootguns(tc, da, fd.params, fd.ret_ty, fd.body, out)
+}
+
+///|
+fn lint_check_extern_fn_decl(
+  tc : TypeChecker,
+  da : DaShared,
+  has_target_rules : Bool,
+  check_debug_assert_in_test : Bool,
+  ef : ExternFnDecl,
+  raw_sources : Map[String, String],
+  idx_cache : Map[String, LintFileIndex],
+  map_lengths : Array[(Span, Span)],
+  out : Array[Diagnostic],
+) -> Unit {
+  if !ef.has_body {
+    return
+  }
+  let idents : Map[String, Bool] = Map([])
+  idents.set(ef.name, true)
+  lint_collect_idents_params(idents, ef.params)
+  lint_collect_idents_type(idents, ef.ret_ty)
+  lint_collect_idents_stmts(idents, ef.body)
+  let ctx = LintDeclCtx::{
+    no_caps: [],
+    tc: tc,
+    has_target_rules: has_target_rules,
+    check_debug_assert_in_test: check_debug_assert_in_test,
+    locals: [],
+    scopes: [],
+    is_bindings: Map([]),
+    decl_idents: idents,
+    retained_caps: Map([]),
+    alias_of: Map([]),
+    closure_cap_stack: [],
+    closure_min_local_id: [],
+    discards: [],
+    map_lengths: map_lengths,
+    out: out,
+  }
+  lint_push_scope(ctx)
+  let mut i = 0
+  while i < ef.params.length() {
+    match ef.params[i].default_expr {
+      Some(de) => {
+        let _ = lint_walk_expr(ctx, de)
+      }
+      None => ()
+    }
+    lint_bind_local_id_ex(ctx, ef.params[i].name, ef.params[i].is_mut, false, true, ef.params[i].span)
+    i = i + 1
+  }
+  lint_walk_block(ctx, ef.body)
+  lint_pop_scope(ctx)
+  lint_finalize_decl_locals(ctx, raw_sources, idx_cache)
+  lint_check_mutex_balance(tc, ef.params, ef.body, out)
+  lint_check_antifootguns(tc, da, ef.params, ef.ret_ty, ef.body, out)
+}
+
+///|
+fn lint_check_const_decl(
+  tc : TypeChecker,
+  has_target_rules : Bool,
+  check_debug_assert_in_test : Bool,
+  cd : ConstDecl,
+  raw_sources : Map[String, String],
+  idx_cache : Map[String, LintFileIndex],
+  map_lengths : Array[(Span, Span)],
+  out : Array[Diagnostic],
+) -> Unit {
+  let idents : Map[String, Bool] = Map([])
+  idents.set(cd.name, true)
+  lint_collect_idents_type(idents, cd.ty)
+  lint_collect_idents_expr(idents, cd.value)
+  let ctx = LintDeclCtx::{
+    no_caps: [],
+    tc: tc,
+    has_target_rules: has_target_rules,
+    check_debug_assert_in_test: check_debug_assert_in_test,
+    locals: [],
+    scopes: [],
+    is_bindings: Map([]),
+    decl_idents: idents,
+    retained_caps: Map([]),
+    alias_of: Map([]),
+    closure_cap_stack: [],
+    closure_min_local_id: [],
+    discards: [],
+    map_lengths: map_lengths,
+    out: out,
+  }
+  lint_push_scope(ctx)
+  lint_walk_expr(ctx, cd.value)
+  lint_pop_scope(ctx)
+  lint_finalize_decl_locals(ctx, raw_sources, idx_cache)
+}
+
+///|
+fn lint_check_test_decl(
+  tc : TypeChecker,
+  da : DaShared,
+  has_target_rules : Bool,
+  check_debug_assert_in_test : Bool,
+  td : TestDecl,
+  raw_sources : Map[String, String],
+  idx_cache : Map[String, LintFileIndex],
+  map_lengths : Array[(Span, Span)],
+  out : Array[Diagnostic],
+) -> Unit {
+  let idents : Map[String, Bool] = Map([])
+  lint_collect_idents_stmts(idents, td.body)
+  lint_collect_idents_params(idents, td.params)
+  let ctx = LintDeclCtx::{
+    no_caps: [],
+    tc: tc,
+    has_target_rules: has_target_rules,
+    check_debug_assert_in_test: check_debug_assert_in_test,
+    locals: [],
+    scopes: [],
+    is_bindings: Map([]),
+    decl_idents: idents,
+    retained_caps: Map([]),
+    alias_of: Map([]),
+    closure_cap_stack: [],
+    closure_min_local_id: [],
+    discards: [],
+    map_lengths: map_lengths,
+    out: out,
+  }
+  lint_push_scope(ctx)
+  for tp in td.params { lint_bind_local_id_ex(ctx, tp.name, false, false, true, tp.span) }
+  lint_walk_block_ex(ctx, td.body, true)
+  lint_pop_scope(ctx)
+  lint_finalize_decl_locals(ctx, raw_sources, idx_cache)
+  lint_check_mutex_balance(tc, td.params, td.body, out)
+  lint_check_antifootguns(tc, da, td.params, TyMissing(EMPTY_SPAN), td.body, out)
+}
+
+///|
+// =============================================================================
+// Rule 7: L_FILE_TOO_LONG
+// =============================================================================
+
+///|
+fn lint_check_file_lengths_list(
+  files : Array[SourceFile],
+  raw_sources : Map[String, String],
+  out : Array[Diagnostic],
+) -> Unit {
+  let mut fi = 0
+  while fi < files.length() {
+    let f = files[fi]
+    match raw_sources.get(f.path) {
+      Some(raw_src) => {
+        let lines = lint_count_lines(raw_src)
+        if lines > 10000 {
+          out.push(
+            diag_new(
+              span_new(f.path, 10001, 1),
+              "L_FILE_TOO_LONG",
+              "file `" +
+              f.path +
+              "` has " +
+              lines.to_string() +
+              " lines (maximum allowed is 10000)",
+              "<= 10000 lines",
+              lines.to_string() + " lines",
+              "split `" +
+              f.path +
+              "` into multiple `.pion` files in the same package (same-package files share all symbols automatically)",
+            ),
+          )
+        }
+      }
+      None => ()
+    }
+    fi = fi + 1
+  }
+}
+
+///|
+// =============================================================================
+// Rule 14: L_BUILTIN_METHOD_SHADOW
+// =============================================================================
+
+///|
+/// Returns true when a trait `impl` method on a built-in type is a pure
+/// identity-preserving forward to the built-in method of the same name
+/// (`self.<name>(p1, ...)` in exact parameter order, or `self` for
+/// `String::to_string`), so direct and generic calls are equivalent by
+/// construction.
+fn lint_is_pure_builtin_forward(target_type : String, md : FnDecl) -> Bool {
+  if md.body.length() != 1 || md.params.length() < 1 {
+    return false
+  }
+  let expr_opt : Option[Expr] = match md.body[0] {
+    SExpr(e, _) => Some(e)
+    SReturn(Some(e), _) => Some(e)
+    _ => None
+  }
+  match expr_opt {
+    None => false
+    Some(e) => {
+      let self_name = md.params[0].name
+      match e {
+        EIdent(v, _) =>
+          target_type == "String" &&
+          md.name == "to_string" &&
+          md.params.length() == 1 &&
+          v == self_name
+        EMethodCall(EIdent(recv_name, _), mname, args, _) => {
+          if recv_name != self_name || mname != md.name || args.length() != md.params.length() - 1 {
+            return false
+          }
+          let mut i = 0
+          while i < args.length() {
+            match args[i] {
+              EIdent(aname, _) =>
+                if aname != md.params[i + 1].name {
+                  return false
+                }
+              _ => return false
+            }
+            i = i + 1
+          }
+          true
+        }
+        _ => false
+      }
+    }
+  }
+}
+
+///|
+fn lint_check_impl_builtin_shadow(
+  tc : TypeChecker,
+  id : ImplDecl,
+  out : Array[Diagnostic],
+) -> Unit {
+  if canon_trait_name(tc, id.trait_name) == "@builtin:Eq" {
+    return
+  }
+  match tc_builtin_ty_by_name(id.target_type) {
+    Some(target_ty) => {
+      let builtins = tc_builtin_method_names(target_ty)
+      let mut mi = 0
+      while mi < id.methods.length() {
+        let md = id.methods[mi]
+        if str_arr_contains(builtins, md.name) && !lint_is_pure_builtin_forward(id.target_type, md) {
+          out.push(
+            diag_new(
+              md.span,
+              "L_BUILTIN_METHOD_SHADOW",
+              "trait `impl " +
+              id.trait_name +
+              " for " +
+              id.target_type +
+              "` method `" +
+              md.name +
+              "` is shadowed by built-in `" +
+              id.target_type +
+              "::" +
+              md.name +
+              "` on direct calls",
+              "trait method name not colliding with built-in `" + id.target_type + "` methods",
+              id.target_type + "::" + md.name,
+              "rename trait method `" +
+              md.name +
+              "` so direct calls on `" +
+              id.target_type +
+              "` and generic `[T : " +
+              id.trait_name +
+              "]` calls resolve consistently",
+            ),
+          )
+        }
+        mi = mi + 1
+      }
+    }
+    None => ()
+  }
+}
+
+///|
+// =============================================================================
+// Public Entry Points
+// =============================================================================
+
+///|
+/// Returns true for opt-in lint rules accepted by `pionc lint --rule <CODE>`.
+/// Default `pionc lint` never enables opt-in rules.
+pub fn lint_is_opt_in_rule(code : String) -> Bool {
+  code == "L_DEBUG_ASSERT_IN_TEST"
+}
+
+///|
+fn lint_unused_unsafe(sp : Span) -> Diagnostic {
+  diag_new(sp, "L_UNUSED_UNSAFE", "this block contains no unsafe operation",
+    "ordinary block", "unsafe block", "remove the `unsafe` prefix")
+}
+
+///|
+fn lint_add_unused_unsafe_edit(d : Diagnostic, idx : LintFileIndex) -> Diagnostic {
+  let start = lint_line_col_to_offset(idx.src, idx.starts, d.line, d.col)
+  if start < 0 || !lint_match_keyword_at(idx.src, start, "unsafe") {
+    return d
+  }
+  let mut stop = start + 6
+  while stop < idx.src.length() && (str_code_at(idx.src, stop) == 32 || str_code_at(idx.src, stop) == 9) {
+    stop = stop + 1
+  }
+  if stop >= idx.src.length() || str_code_at(idx.src, stop) != 123 {
+    return d
+  }
+  Diagnostic::{ ..d, edits: [text_edit_replace(d.file, d.line, d.col, d.line, d.col + stop - start, "", "machine")] }
+}
+
+///|
+/// Runs all mandatory lint rules (`L_*`) on a type-checked package (`pkg`, `tc`).
+/// `raw_sources` maps each file path to its original on-disk source (without any
+/// injected `#![verify]` suffix). `extra_import_files` holds parsed `SourceFile`s
+/// for any additional `.pion` files in the same package (e.g. inactive `[targets]`
+/// files) so cross-file import usage is never underestimated. When
+/// `extra_files_incomplete` is true (e.g. an extra file failed to read/parse),
+/// all import deletion edits in the package are conservatively suppressed.
+/// `dep_tc` gives a dependency (canonical name) checked from its own source with
+/// recorded expression types; see `DaShared`.
+pub fn lint_package_full(
+  checked_pkg : Package,
+  tc : TypeChecker,
+  raw_sources : Map[String, String],
+  active_extra_files : Array[SourceFile],
+  inactive_target_files : Array[SourceFile],
+  file_target_preds : Map[String, String],
+  own_has_target_rules : Bool,
+  has_target_rules : Bool,
+  dep_target_derive_pkgs : Map[String, Bool],
+  extra_files_incomplete : Bool,
+  enabled_rules~ : Array[String] = [],
+  dep_tc~ : Option[(String) -> Option[TypeChecker]] = None,
+  std_names~ : Map[String, String] = Map([]),
+) -> Array[Diagnostic] {
+  let da = da_shared_new(tc, dep_tc, std_names)
+  // Lint what was written, not the `pub use`-resolved check view.
+  let pkg = source_view_pkg(checked_pkg)
+  let out : Array[Diagnostic] = []
+  let idx_cache : Map[String, LintFileIndex] = Map([])
+  for d in tc.unsafe_lints {
+    if d.code == "L_UNUSED_UNSAFE" {
+      out.push(match lint_get_file_index(raw_sources, idx_cache, d.file) {
+        Some(idx) => lint_add_unused_unsafe_edit(d, idx)
+        None => d
+      })
+    }
+  }
+  let mut_has_target_rules = own_has_target_rules || has_target_rules
+  let rule_da_in_test = enabled_rules.contains("L_DEBUG_ASSERT_IN_TEST")
+  lint_check_imports(
+    pkg,
+    tc,
+    raw_sources,
+    idx_cache,
+    active_extra_files,
+    inactive_target_files,
+    file_target_preds,
+    own_has_target_rules,
+    dep_target_derive_pkgs,
+    extra_files_incomplete,
+    out,
+  )
+  lint_check_file_lengths_list(pkg.files, raw_sources, out)
+  lint_check_file_lengths_list(inactive_target_files, raw_sources, out)
+  let mut fi = 0
+  while fi < pkg.files.length() {
+    let f = pkg.files[fi]
+    let map_lengths : Array[(Span, Span)] = []
+    let in_test_file = rule_da_in_test && irc_ends_with(f.path, "_test.pion")
+    let mut di = 0
+    while di < f.decls.length() {
+      match f.decls[di] {
+        DStruct(_) => ()
+        DEnum(_) => ()
+        DFn(fd) => lint_check_fn_decl(tc, da, mut_has_target_rules, in_test_file, fd, raw_sources, idx_cache, map_lengths, out)
+        DExternFn(ef) => lint_check_extern_fn_decl(tc, da, mut_has_target_rules, in_test_file, ef, raw_sources, idx_cache, map_lengths, out)
+        DTrait(_) => ()
+        DImpl(id) => {
+          lint_check_impl_builtin_shadow(tc, id, out)
+          let mut mi = 0
+          while mi < id.methods.length() {
+            lint_check_fn_decl(tc, da, mut_has_target_rules, in_test_file, id.methods[mi], raw_sources, idx_cache, map_lengths, out)
+            mi = mi + 1
+          }
+        }
+        DConst(cd) => lint_check_const_decl(tc, mut_has_target_rules, in_test_file, cd, raw_sources, idx_cache, map_lengths, out)
+        DTest(td) => lint_check_test_decl(tc, da, mut_has_target_rules, rule_da_in_test && !td.is_bench, td, raw_sources, idx_cache, map_lengths, out)
+      }
+      di = di + 1
+    }
+    if map_lengths.length() > 0 {
+      match raw_sources.get(f.path) {
+        Some(src) => lint_emit_map_keys_lengths(qt_build_file_tokens(f.path, src), map_lengths, out)
+        None => ()
+      }
+    }
+    fi = fi + 1
+  }
+  lint_sort_and_dedup_diags(out)
+}
+
+///|
+pub fn lint_package_opts(
+  pkg : Package,
+  tc : TypeChecker,
+  raw_sources : Map[String, String],
+  extra_import_files : Array[SourceFile],
+  extra_files_incomplete : Bool,
+) -> Array[Diagnostic] {
+  lint_package_full(
+    pkg,
+    tc,
+    raw_sources,
+    [],
+    extra_import_files,
+    Map([]),
+    false,
+    false,
+    Map([]),
+    extra_files_incomplete,
+  )
+}
+
+///|
+pub fn lint_package(
+  pkg : Package,
+  tc : TypeChecker,
+  raw_sources : Map[String, String],
+  extra_import_files : Array[SourceFile],
+) -> Array[Diagnostic] {
+  lint_package_opts(pkg, tc, raw_sources, extra_import_files, false)
+}
+
+///|
+/// Convenience entry point for tests and single-package callers: type-checks
+/// with `record_analyze=true`, returns any `E_*` diagnostics immediately if
+/// checking fails, and otherwise returns `lint_package(...)`.
+pub fn lint_source_files_with_imports(
+  pkg_name : String,
+  paths : Array[String],
+  sources : Array[String],
+  imported : Array[ImportedPkg],
+  multi_pkg : Bool,
+  enabled_rules~ : Array[String] = [],
+  dep_tc~ : Option[(String) -> Option[TypeChecker]] = None,
+  std_names~ : Map[String, String] = Map([]),
+) -> Array[Diagnostic] {
+  let cr = check_source_files_with_imports_mapped(
+    pkg_name,
+    paths,
+    sources,
+    imported,
+    [],
+    [],
+    multi_pkg,
+    true,
+  )
+  if cr.diagnostics.length() > 0 {
+    return cr.diagnostics
+  }
+  let raw_sources : Map[String, String] = Map([])
+  let mut i = 0
+  while i < paths.length() && i < sources.length() {
+    raw_sources.set(paths[i], sources[i])
+    i = i + 1
+  }
+  lint_package_full(
+    cr.pkg,
+    cr.tc,
+    raw_sources,
+    [],
+    [],
+    Map([]),
+    false,
+    false,
+    Map([]),
+    false,
+    enabled_rules=enabled_rules,
+    dep_tc=dep_tc,
+    std_names=std_names,
+  )
+}
+
+///|
+/// `#![forbid_unsafe]` files and `#verify` bodies reject an unsafe block too, so
+/// their operations are left to be moved out by hand. Each diagnostic is at the
+/// operation the checker reported; its edit may start on an earlier line.
+pub fn lint_wrap_unsafe(pkg : Package, tc : TypeChecker, sources : Map[String, String]) -> (Array[Diagnostic], Int) {
+  let forbid : Map[String, Bool] = Map([])
+  for f in pkg.files {
+    if f.forbid_unsafe { forbid.set(f.path, true) }
+  }
+  let by_file : Map[String, Map[Int64, Span]] = Map([])
+  for op in tc.unsafe_sites {
+    let sp = op.span
+    if op.in_verify || forbid.contains(sp.file) { continue }
+    if !op.covered && op.kind != "function_value" && op.kind != "pointer_param" && sources.contains(sp.file) {
+      let wanted = match by_file.get(sp.file) {
+        Some(wanted) => wanted
+        None => {
+          let wanted : Map[Int64, Span] = Map([])
+          by_file.set(sp.file, wanted)
+          wanted
+        }
+      }
+      wanted.set(stub_loc_key(sp.line, sp.col), sp)
+    }
+  }
+  let out : Array[Diagnostic] = []
+  let emitted : Map[Int, Bool] = Map([])
+  let mut sites = 0
+  for file in by_file.keys() {
+    guard by_file.get(file) is Some(wanted) else { continue }
+    guard sources.get(file) is Some(src) else { continue }
+    let trace = ParseEditRanges::{ wanted: wanted, ranges: Map([]), bin_starts: [] }
+    let parsed = parse_source_nest_limit(file, src, PARSE_NEST_LIMIT, edit_ranges=Some(trace))
+    if parsed.diagnostics.length() > 0 { continue }
+    let ranges = trace.ranges.keys()
+    sites = sites + ranges.length()
+    let starts = lint_line_starts(src)
+    emitted.clear()
+    for key in ranges {
+      guard trace.ranges.get(key) is Some(r) else { continue }
+      let mut contained = false
+      for other in ranges {
+        if trace.ranges.get(other) is Some(outer) &&
+          outer.start <= r.start && r.end <= outer.end &&
+          (outer.start < r.start || r.end < outer.end) {
+          contained = true
+          break
+        }
+      }
+      if contained || emitted.contains(r.start) { continue }
+      emitted.set(r.start, true)
+      let lo = lint_offset_to_line_col(starts, r.start)
+      let hi = lint_offset_to_line_col(starts, r.end)
+      let body = "unsafe { " + slice_str(src, r.start, r.end) + " }"
+      let replacement = if r.braces { "{ " + body + " }" } else if r.parenthesize { "(" + body + ")" } else { body }
+      let edit = text_edit_replace(file, lo.line, lo.col, hi.line, hi.col, replacement, "machine")
+      out.push(lint_diag_with_edit(
+        wanted.get(key).unwrap_or(span_new(file, lo.line, lo.col)), "L_WRAP_UNSAFE",
+        "operation requires a lexical unsafe context", "unsafe context", "unguarded operation",
+        "wrap the expression in an unsafe block", Some(edit),
+      ))
+    }
+  }
+  (lint_sort_and_dedup_diags(out), sites)
+}

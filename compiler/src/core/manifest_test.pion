@@ -1,0 +1,2381 @@
+///| P17-B: git dependencies, pion.lock, workspace test report, `pionc init` templates
+
+///|
+fn mf_check(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    abort("ASSERTION FAILED: " + msg)
+  }
+}
+
+///|
+fn mf_has(haystack : String, needle : String) -> Bool {
+  let hlen = haystack.length()
+  let nlen = needle.length()
+  let mut i = 0
+  while i + nlen <= hlen {
+    let mut j = 0
+    while j < nlen &&
+      str_code_at(haystack, i + j) == str_code_at(needle, j) {
+      j = j + 1
+    }
+    if j == nlen {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+///|
+test "p17b: pion.toml path and git dependencies" {
+  let toml =
+    "[package]\n" +
+    "name = \"app\"\n" +
+    "[dependencies]\n" +
+    "local_dep = { path = \"./deps/local_dep\" }\n" +
+    "legacy = \"../legacy\"\n" +
+    "remote_lib = { git = \"https://github.com/org/repo.git\", tag = \"v0.1.0\" }\n" +
+    "pinned = { git = \"file:///tmp/r.git\", rev = \"0123abc\", subdir = \"pkgs/sub\" }\n" +
+    "tracking = { git = \"file:///tmp/r.git\", branch = \"main\" }\n" +
+    "head = { git = \"file:///tmp/r.git\" }\n"
+  match parse_pion_toml(toml) {
+    Ok(m) => {
+      mf_check(m.deps.length() == 6, "6 deps")
+      let d0 = m.deps[0]
+      mf_check(d0.path == "./deps/local_dep" && !manifest_dep_is_git(d0), "path dep")
+      mf_check(m.deps[1].path == "../legacy" && m.deps[1].git == "", "bare string path dep")
+      let d2 = m.deps[2]
+      mf_check(manifest_dep_is_git(d2), "git dep")
+      mf_check(d2.git == "https://github.com/org/repo.git" && d2.tag == "v0.1.0", "git url + tag")
+      mf_check(d2.path == "" && d2.subdir == "", "git dep has no path/subdir")
+      mf_check(manifest_dep_ref(d2) == "tag:v0.1.0", "tag ref")
+      let d3 = m.deps[3]
+      mf_check(d3.rev == "0123abc" && d3.subdir == "pkgs/sub", "rev + subdir")
+      mf_check(manifest_dep_ref(d3) == "rev:0123abc", "rev ref")
+      mf_check(manifest_dep_ref(m.deps[4]) == "branch:main", "branch ref")
+      mf_check(manifest_dep_ref(m.deps[5]) == "HEAD", "default HEAD ref")
+    }
+    Err(e) => abort("parse_pion_toml failed: " + e)
+  }
+  let bad : Array[String] = [
+    "x = { git = \"u\", path = \"p\" }", "x = { git = \"u\", tag = \"a\", rev = \"b\" }",
+    "x = { path = \"p\", tag = \"a\" }", "x = { path = \"p\", subdir = \"s\" }", "x = { version = \"1\" }",
+  ]
+  let mut i = 0
+  while i < bad.length() {
+    match parse_pion_toml("[package]\nname = \"a\"\n[dependencies]\n" + bad[i] + "\n") {
+      Ok(_) => abort("expected an error for " + bad[i])
+      Err(e) => mf_check(mf_has(e, "pion.toml line 4"), "error names the line: " + e)
+    }
+    i = i + 1
+  }
+}
+
+///|
+test "p17b: pion.lock format is deterministic and round-trips" {
+  let a = lock_entry_new(
+    "zeta", "file:///tmp/z.git", "tag:v1", "ffff000000000000000000000000000000000000",
+    "",
+  )
+  let b = lock_entry_new(
+    "alpha", "file:///tmp/mono.git", "rev:abc", "abc0000000000000000000000000000000000000",
+    "pkgs/sub",
+  )
+  let t1 = format_pion_lock([a, b])
+  let t2 = format_pion_lock([b, a])
+  mf_check(t1 == t2, "order-independent output")
+  mf_check(mf_has(t1, "[[package]]\nname = \"alpha\""), "alpha table")
+  mf_check(mf_has(t1, "subdir = \"pkgs/sub\""), "subdir written")
+  mf_check(mf_has(t1, "subdir = \"\""), "empty subdir written")
+  mf_check(
+    mf_has(t1, "rev = \"ffff000000000000000000000000000000000000\""),
+    "rev written",
+  )
+  match parse_pion_lock(t1) {
+    Ok(es) => {
+      mf_check(es.length() == 2, "2 entries")
+      mf_check(es[0].name == "alpha" && es[1].name == "zeta", "sorted by name")
+      mf_check(es[0].git == "file:///tmp/mono.git" && es[0].subdir == "pkgs/sub", "alpha fields")
+      mf_check(es[0].reference == "rev:abc", "alpha ref")
+      mf_check(es[1].rev == "ffff000000000000000000000000000000000000", "zeta rev")
+      mf_check(format_pion_lock(es) == t1, "format(parse(x)) == x")
+    }
+    Err(e) => abort("parse_pion_lock failed: " + e)
+  }
+  match parse_pion_lock("") {
+    Ok(es) => mf_check(es.length() == 0, "empty lock")
+    Err(e) => abort("empty lock failed: " + e)
+  }
+  match parse_pion_lock("version = 1\n[[package]]\nname = \"x\"\n") {
+    Ok(_) => abort("entry without git/rev must fail")
+    Err(e) => mf_check(mf_has(e, "needs `name`, `git` and `rev`"), "missing fields: " + e)
+  }
+  match parse_pion_lock("[package]\nname = \"x\"\n") {
+    Ok(_) => abort("unknown table must fail")
+    Err(e) => mf_check(mf_has(e, "unexpected table"), "unexpected table: " + e)
+  }
+}
+
+///|
+test "p17b: lock_find matches name, url, subdir and requested ref" {
+  match parse_pion_toml(
+    "[package]\nname = \"a\"\n[dependencies]\nlib = { git = \"file:///r.git\", tag = \"v1\", subdir = \"s\" }\n",
+  ) {
+    Ok(m) => {
+      let dep = m.deps[0]
+      let hit = lock_entry_new("lib", "file:///r.git", "tag:v1", "1111", "s")
+      let other_tag = lock_entry_new("lib", "file:///r.git", "tag:v2", "2222", "s")
+      let other_sub = lock_entry_new("lib", "file:///r.git", "tag:v1", "3333", "")
+      match lock_find([other_tag, other_sub, hit], dep) {
+        Some(e) => mf_check(e.rev == "1111", "matching entry")
+        None => abort("lock_find missed the matching entry")
+      }
+      match lock_find([other_tag, other_sub], dep) {
+        Some(_) => abort("stale lock entries must not match")
+        None => ()
+      }
+      let acc : Array[LockEntry] = []
+      mf_check(lock_add(acc, hit) is Ok(_), "first add")
+      mf_check(lock_add(acc, hit) is Ok(_), "same pin again")
+      mf_check(acc.length() == 1, "deduplicated")
+      let conflict = lock_entry_new("lib", "file:///r.git", "tag:v1", "9999", "s")
+      match lock_add(acc, conflict) {
+        Ok(_) => abort("conflicting revs must fail")
+        Err(e) => mf_check(mf_has(e, "required as both"), "conflict message: " + e)
+      }
+    }
+    Err(e) => abort("parse_pion_toml failed: " + e)
+  }
+}
+
+///|
+test "p17b: merged workspace test report" {
+  let ok_json = format_workspace_test_report_json(
+    ["json", "app"],
+    ["json", "app"],
+    ["parse", "main"],
+    [true, true],
+    0,
+  )
+  mf_check(
+    ok_json ==
+    "{\"ok\":true,\"total\":2,\"passed\":2,\"failed\":0,\"deps_skipped\":0,\"packages\":[\"json\",\"app\"],\"tests\":[{\"pkg\":\"json\",\"name\":\"parse\",\"ok\":true},{\"pkg\":\"app\",\"name\":\"main\",\"ok\":true}]}",
+    "ok report: " + ok_json,
+  )
+  let skipped_json = format_workspace_test_report_json(["app"], ["app"], ["main"], [true], 2)
+  mf_check(mf_has(skipped_json, "\"deps_skipped\":2"), "deps_skipped report")
+  let bad_json = format_workspace_test_report_json(["a"], ["a"], ["t"], [false], 0)
+  mf_check(mf_has(bad_json, "{\"ok\":false,\"total\":1,\"passed\":0,\"failed\":1"), "failed report")
+  let bad_out = format_workspace_test_report_json_with_outputs(
+    ["a"],
+    ["a", "a"],
+    ["ok_t", "fail_t"],
+    [true, false],
+    0,
+    ["ignored", "boom\n"],
+  )
+  mf_check(
+    bad_out ==
+    "{\"ok\":false,\"total\":2,\"passed\":1,\"failed\":1,\"deps_skipped\":0,\"packages\":[\"a\"],\"tests\":[{\"pkg\":\"a\",\"name\":\"ok_t\",\"ok\":true},{\"pkg\":\"a\",\"name\":\"fail_t\",\"ok\":false,\"output\":\"boom\\n\"}]}",
+    "failed output report: " + bad_out,
+  )
+  let empty = format_workspace_test_report_json([], [], [], [], 0)
+  mf_check(mf_has(empty, "\"ok\":true") && mf_has(empty, "\"failed\":0"), "empty report")
+  let timed = format_workspace_test_report_json_with_outputs_timings(
+    ["a", "empty", "b"],
+    ["a", "a", "b"],
+    ["t1", "t2", "t3"],
+    [true, false, true],
+    1,
+    ["", "boom\n", ""],
+    [500L, 2500L, 40000L],
+    15L,
+    45L,
+  )
+  let timed_noncontig = format_workspace_test_report_json_with_outputs_timings(
+    ["a", "b"],
+    ["a", "b", "a"],
+    ["t1", "t2", "t3"],
+    [true, true, true],
+    0,
+    ["", "", ""],
+    [1000L, 2000L, 3000L],
+    5L,
+    10L,
+  )
+  mf_check(
+    mf_has(timed_noncontig, "\"packages\":[{\"package\":\"a\",\"tests\":2,\"tests_us\":4000},{\"package\":\"b\",\"tests\":1,\"tests_us\":2000}]"),
+    "non-contiguous package aggregation: " + timed_noncontig,
+  )
+  mf_check(
+    timed ==
+    "{\"ok\":false,\"total\":3,\"passed\":2,\"failed\":1,\"deps_skipped\":1,\"packages\":[\"a\",\"empty\",\"b\"],\"tests\":[{\"pkg\":\"a\",\"name\":\"t1\",\"ok\":true,\"duration_us\":500,\"duration_ms\":0},{\"pkg\":\"a\",\"name\":\"t2\",\"ok\":false,\"output\":\"boom\\n\",\"duration_us\":2500,\"duration_ms\":2},{\"pkg\":\"b\",\"name\":\"t3\",\"ok\":true,\"duration_us\":40000,\"duration_ms\":40}],\"timings\":{\"build_ms\":15,\"run_ms\":45,\"tests_us\":43000,\"packages\":[{\"package\":\"a\",\"tests\":2,\"tests_us\":3000},{\"package\":\"b\",\"tests\":1,\"tests_us\":40000}]}}",
+    "timed workspace report: " + timed,
+  )
+}
+
+///|
+test "p17b: pionc init templates are formatted and named from the directory" {
+  mf_check(init_package_name("/tmp/demo_app") == "demo_app", "plain name")
+  mf_check(init_package_name("/tmp/My-App/") == "my_app", "sanitized name")
+  mf_check(init_package_name("2fast") == "pkg_2fast", "leading digit")
+  mf_check(init_package_name("/") == "app", "fallback name")
+  let toml = init_pion_toml("demo_app")
+  match parse_pion_toml(toml) {
+    Ok(m) => mf_check(m.name == "demo_app" && m.deps.length() == 0, "init manifest parses")
+    Err(e) => abort("init manifest: " + e)
+  }
+  // Default `hello` template: zero dependencies, type-checks on its own.
+  let main_src = init_main_source("demo_app")
+  let test_src = init_test_source("demo_app")
+  mf_check(format_source(main_src) == main_src, "main template is fmt-clean")
+  mf_check(format_source(test_src) == test_src, "test template is fmt-clean")
+  let cr = check_source_files_full(
+    "demo_app",
+    ["src/main.pion", "main_test.pion"],
+    [main_src, test_src],
+  )
+  mf_check(cr.diagnostics.length() == 0, "init templates type-check")
+  let cli_toml = init_cli_pion_toml("demo_app")
+  match parse_pion_toml(cli_toml) {
+    Ok(m) => {
+      mf_check(m.name == "demo_app" && m.deps.length() == 3, "cli manifest has three dependencies")
+      mf_check(m.deps[0].name == "ioerr" && m.deps[0].std, "cli template depends on std ioerr")
+      mf_check(m.deps[1].name == "json" && m.deps[1].std, "cli template depends on std json")
+      mf_check(m.deps[2].name == "os" && m.deps[2].std, "cli template depends on std os")
+      mf_check(m.deps[2].path.length() == 0 && m.deps[2].git.length() == 0, "std dep has no path/git")
+      mf_check(m.dev_deps.length() == 1 && m.dev_deps[0].name == "cmdtest" && m.dev_deps[0].std, "tests through std cmdtest")
+      mf_check(m.test_build_bin, "[test] build_bin = true")
+    }
+    Err(e) => abort("cli manifest: " + e)
+  }
+  let cli_src = init_cli_main_source("demo_app")
+  let cli_test = init_cli_test_source("demo_app")
+  mf_check(format_source(cli_src) == cli_src, "cli main template is fmt-clean")
+  mf_check(format_source(cli_test) == cli_test, "cli test template is fmt-clean")
+  mf_check(mf_has(cli_src, "usage: demo_app [--json] <command>"), "usage names the package")
+  mf_check(mf_has(cli_src, "import \"os\""), "cli main imports std os")
+  mf_check(mf_has(cli_src, "#derive(Json)") && mf_has(cli_src, "json::to_string(out)"), "cli --json output is a #derive(Json) value written by std/json")
+  mf_check(mf_has(cli_src, "ioerr::kind_name(e.kind)"), "cli --json failures carry the error kind")
+  mf_check(mf_has(cli_src, "e.kind is ioerr::ErrorKind::BrokenPipe"), "a closed stdout reader is not an error")
+  mf_check(!mf_has(cli_src, "\\u00"), "cli template has no hand-written JSON escaping")
+  mf_check(mf_has(cli_src, "a == \"--\""), "-- ends the options")
+  mf_check(mf_has(cli_src, "let VERSION : String = pkg_version()\n") && !mf_has(cli_src, "0.1.0"), "--version comes from pion.toml")
+  mf_check(mf_has(cli_test, "import \"cmdtest\"") && mf_has(cli_test, "cmdtest::bin(w)"), "tests run the built executable")
+  let readme = init_cli_readme("demo_app")
+  mf_check(mf_has(readme, "# demo_app\n"), "README names the package")
+  mf_check(mf_has(readme, "pionc add cli_lex") && mf_has(readme, "`cli` 0.3.1"), "README says when to move to cli / cli_lex")
+  mf_check(mf_has(readme, "pionc add argp") && mf_has(readme, "argp::check(spec())"), "README names argp and its declaration check")
+  mf_check(mf_has(readme, init_cli_guide_url()), "README points to the CLI guide")
+  // The cli template imports `os`, so the end-to-end type check, test run and
+  // exit-code assertions live in tests/e2e/std_bundled (a real std root).
+  let svc_src = init_service_main_source("demo_app")
+  mf_check(format_source(svc_src) == svc_src, "service main template is fmt-clean")
+}
+
+///|
+test "p17b: workspace query covers every package" {
+  let json_pkg = parse_package(
+    "json",
+    ["std/json/src/json.pion"],
+    ["pub fn parse(s : String) -> Int {\n  s.length()\n}\n"],
+  )
+  let app_pkg = parse_package(
+    "app",
+    ["src/main.pion"],
+    ["fn run() -> Int {\n  json::parse(\"x\")\n}\n"],
+  )
+  match query_workspace_json("defs", [json_pkg, app_pkg]) {
+    Ok(j) => {
+      mf_check(mf_has(j, "{\"pkg\":\"json\",\"name\":\"parse\""), "json defs: " + j)
+      mf_check(mf_has(j, "{\"pkg\":\"app\",\"name\":\"run\""), "app defs: " + j)
+    }
+    Err(e) => abort(e)
+  }
+  match query_workspace_json("callers", [json_pkg, app_pkg]) {
+    Ok(j) =>
+      mf_check(
+        mf_has(j, "{\"pkg\":\"app\",\"fn\":\"run\",\"calls\":[\"json::parse\"]}"),
+        "cross-package call: " + j,
+      )
+    Err(e) => abort(e)
+  }
+  match query_workspace_json("sig", [json_pkg, app_pkg]) {
+    Ok(j) =>
+      mf_check(
+        mf_has(j, "{\"packages\":[{\"name\":\"json\",\"sig\":") &&
+        mf_has(j, "{\"name\":\"app\",\"sig\":"),
+        "sig: " + j,
+      )
+    Err(e) => abort(e)
+  }
+  mf_check(query_workspace_json("bogus", [json_pkg]) is Err(_), "unknown kind")
+  // Single-package output stays unchanged (no pkg key on callers).
+  mf_check(
+    query_callers_json(app_pkg) ==
+    "{\"callers\":[{\"fn\":\"run\",\"calls\":[\"json::parse\"]}]}",
+    "single-package callers",
+  )
+}
+
+///|
+test "p20b: pion.toml [registry] url and registry/version dependency keys" {
+  let toml =
+    "[package]\nname = \"app\"\n\n[registry]\nurl = \"file:///srv/pion-index.git\"\n\n" +
+    "[dependencies]\n" +
+    "mylib = { git = \"file:///srv/mylib.git\", tag = \"v1\", version = \"1.0.0\", registry = \"file:///srv/pion-index.git\" }\n"
+  match parse_pion_toml(toml) {
+    Ok(m) => {
+      mf_check(m.registry == "file:///srv/pion-index.git", "[registry] url")
+      mf_check(m.deps.length() == 1, "one dep")
+      let d = m.deps[0]
+      mf_check(d.tag == "v1" && d.version == "1.0.0", "tag + version")
+      mf_check(d.registry == "file:///srv/pion-index.git", "dep registry")
+      mf_check(manifest_dep_ref(d) == "tag:v1", "registry dep ref is its tag")
+    }
+    Err(e) => abort("parse_pion_toml failed: " + e)
+  }
+  match parse_pion_toml("[package]\nname = \"a\"\n[dependencies]\nx = { path = \"../x\", registry = \"r\" }\n") {
+    Ok(_) => abort("path dep with registry must be rejected")
+    Err(e) => mf_check(mf_has(e, "require `git"), "registry needs git: " + e)
+  }
+  match parse_pion_toml("[package]\nname = \"a\"\n") {
+    Ok(m) => mf_check(m.registry == "", "no registry by default")
+    Err(e) => abort(e)
+  }
+}
+
+///|
+test "p20b: registry index entry parsing" {
+  let txt = "# mylib\nname = \"mylib\"\nversion = \"2.0.0\"\ngit = \"file:///srv/mylib.git\"\ntag = \"v2\"\nsubdir = \"pkg\"\n"
+  match parse_registry_entry("mylib", txt) {
+    Ok(e) => {
+      mf_check(e.name == "mylib" && e.version == "2.0.0", "name + version")
+      mf_check(e.git == "file:///srv/mylib.git" && e.tag == "v2", "git + tag")
+      mf_check(e.subdir == "pkg" && e.rev == "" && e.branch == "", "subdir")
+      let d = registry_entry_dep(e, "file:///srv/idx.git")
+      mf_check(d.name == "mylib" && d.registry == "file:///srv/idx.git", "dep from entry")
+      mf_check(manifest_dep_is_git(d) && d.path == "", "registry dep is a git dep")
+      mf_check(
+        format_dep_inline(d) ==
+        "{ git = \"file:///srv/mylib.git\", tag = \"v2\", subdir = \"pkg\", version = \"2.0.0\", registry = \"file:///srv/idx.git\" }",
+        "inline form: " + format_dep_inline(d),
+      )
+    }
+    Err(e) => abort("parse_registry_entry failed: " + e)
+  }
+  mf_check(registry_index_path("mylib") == "index/mylib.toml", "index path")
+  let bad : Array[String] = [
+    "version = \"1\"\n", "git = \"u\"\ntag = \"a\"\nrev = \"b\"\n", "name = \"other\"\ngit = \"u\"\n",
+    "git u\n",
+  ]
+  let mut i = 0
+  while i < bad.length() {
+    match parse_registry_entry("mylib", bad[i]) {
+      Ok(_) => abort("bad registry entry accepted: " + bad[i])
+      Err(e) => mf_check(mf_has(e, "index/mylib.toml"), "error names the entry: " + e)
+    }
+    i = i + 1
+  }
+  mf_check(manifest_valid_dep_name("my_lib-2"), "valid name")
+  mf_check(!manifest_valid_dep_name("2lib"), "leading digit")
+  mf_check(!manifest_valid_dep_name("a b"), "space")
+  mf_check(!manifest_valid_dep_name(""), "empty")
+}
+
+///|
+test "p20b: manifest_set_dependency appends, replaces in place and is idempotent" {
+  let init = init_pion_toml("app")
+  let d1 = manifest_dep_new("util", "../util", "", "", "", "", "")
+  let t1 = manifest_set_dependency(init, d1)
+  mf_check(t1 == init + "util = { path = \"../util\" }\n", "append to empty table: " + t1)
+  mf_check(manifest_set_dependency(t1, d1) == t1, "idempotent")
+  let d2 = manifest_dep_new("net", "", "file:///r.git", "v1", "", "", "")
+  let t2 = manifest_set_dependency(t1, d2)
+  mf_check(
+    t2 == init + "util = { path = \"../util\" }\nnet = { git = \"file:///r.git\", tag = \"v1\" }\n",
+    "second entry after the first: " + t2,
+  )
+  let d2b = manifest_dep_new("net", "", "file:///r.git", "v2", "", "", "")
+  let t3 = manifest_set_dependency(t2, d2b)
+  mf_check(
+    t3 == init + "util = { path = \"../util\" }\nnet = { git = \"file:///r.git\", tag = \"v2\" }\n",
+    "replace in place: " + t3,
+  )
+  match parse_pion_toml(t3) {
+    Ok(m) => mf_check(m.deps.length() == 2 && m.deps[1].tag == "v2", "rewritten toml parses")
+    Err(e) => abort(e)
+  }
+  // Other sections and comments are kept; the entry goes into [dependencies], not after [link].
+  let mixed = "[package]\nname = \"a\" # app\n\n[dependencies]\nold = { path = \"../old\" } # keep\n\n[link]\nlibs = [\"z\"]\n"
+  let t4 = manifest_set_dependency(mixed, d1)
+  mf_check(
+    t4 == "[package]\nname = \"a\" # app\n\n[dependencies]\nold = { path = \"../old\" } # keep\nutil = { path = \"../util\" }\n\n[link]\nlibs = [\"z\"]\n",
+    "insert inside the table: " + t4,
+  )
+  // No [dependencies] table yet (and no trailing newline).
+  let t5 = manifest_set_dependency("[package]\nname = \"a\"", d1)
+  mf_check(
+    t5 == "[package]\nname = \"a\"\n\n[dependencies]\nutil = { path = \"../util\" }\n",
+    "create the table: " + t5,
+  )
+  let entries = [lock_entry_new("net", "file:///r.git", "tag:v2", "abc123", "")]
+  mf_check(lock_rev_of(entries, "net") == "abc123", "lock_rev_of")
+  mf_check(lock_rev_of(entries, "nope") == "", "lock_rev_of missing")
+}
+
+///|
+test "p26a: pion.toml multiline arrays and [link] / [link.macos] / [link.linux]" {
+  let toml =
+    "[package]\nname = \"farview_shim\"\nversion = \"0.1.0\"\n\n" +
+    "[link]\n" +
+    "libs = [\n" +
+    "  \"z\",\n" +
+    "  # comment inside multiline array\n" +
+    "  \"sqlite3\",\n" +
+    "  \"z\",\n" +
+    "]\n" +
+    "search_paths = [\"./lib\", \"/opt/local/lib\", \"./lib\"]\n" +
+    "rpaths = [\"@executable_path/../lib\", \"$ORIGIN/../lib\", \"./lib\"]\n" +
+    "objects = [\"vendor/libcurl.a\", \"vendor/libcurl.a\"]\n" +
+    "flags = [\"-Wl,-u\", \"_sym1\", \"-Wl,-u\", \"_sym2\"]\n" +
+    "c_sources = [\n" +
+    "  \"csrc/v8_shim.cc\",\n" +
+    "  \"csrc/helper.c\",\n" +
+    "  \"csrc/v8_shim.cc\",\n" +
+    "]\n" +
+    "cc_flags = [\"-O2\", \"-DFLAG=1\", \"-DFLAG=1\", \"-Iinclude\"]\n\n" +
+    "[link.macos]\n" +
+    "frameworks = [\n" +
+    "  \"Cocoa\",\n" +
+    "  \"Metal\",\n" +
+    "  \"QuartzCore\",\n" +
+    "  \"Cocoa\",\n" +
+    "]\n" +
+    "lib = \"c++\"\n\n" +
+    "[link.linux]\n" +
+    "libs = [\"freetype\", \"fontconfig\"]\n" +
+    "flags = [\"-Wl,--as-needed\"]\n\n" +
+    "[link.ios]\n" +
+    "frameworks = [\"UIKit\", \"Metal\"]\n" +
+    "c_sources = [\"csrc/ios_shim.m\"]\n\n" +
+    "[link.android]\n" +
+    "libs = [\"log\", \"android\"]\n" +
+    "cc_flags = [\"-DANDROID_BUILD=1\"]\n\n" +
+    "[link.windows]\n" +
+    "libs = [\"ws2_32\", \"bcrypt\"]\n" +
+    "cc_flags = [\"-DWIN32_LEAN_AND_MEAN\"]\n"
+  match parse_pion_toml(toml) {
+    Ok(m) => {
+      mf_check(m.link_libs.length() == 2 && m.link_libs[0] == "z" && m.link_libs[1] == "sqlite3", "link_libs compat")
+      let lc = m.link_common
+      mf_check(lc.libs.length() == 2 && lc.libs[0] == "z" && lc.libs[1] == "sqlite3", "common libs dedup")
+      mf_check(lc.search_paths.length() == 2 && lc.search_paths[0] == "./lib" && lc.search_paths[1] == "/opt/local/lib", "search_paths dedup")
+      mf_check(lc.rpaths.length() == 3 && lc.rpaths[0] == "@executable_path/../lib" && lc.rpaths[1] == "$ORIGIN/../lib" && lc.rpaths[2] == "./lib", "rpaths")
+      mf_check(lc.objects.length() == 1 && lc.objects[0] == "vendor/libcurl.a", "objects dedup")
+      mf_check(lc.flags.length() == 4 && lc.flags[0] == "-Wl,-u" && lc.flags[2] == "-Wl,-u", "flags keep duplicates and order")
+      mf_check(lc.c_sources.length() == 2 && lc.c_sources[0] == "csrc/v8_shim.cc" && lc.c_sources[1] == "csrc/helper.c", "c_sources dedup")
+      mf_check(lc.cc_flags.length() == 4 && lc.cc_flags[1] == "-DFLAG=1" && lc.cc_flags[2] == "-DFLAG=1", "cc_flags keep duplicates and order")
+      let lm = m.link_macos
+      mf_check(lm.frameworks.length() == 3 && lm.frameworks[0] == "Cocoa" && lm.frameworks[1] == "Metal" && lm.frameworks[2] == "QuartzCore", "macos frameworks")
+      mf_check(lm.libs.length() == 1 && lm.libs[0] == "c++", "macos lib")
+      let ll = m.link_linux
+      mf_check(ll.libs.length() == 2 && ll.libs[0] == "freetype" && ll.libs[1] == "fontconfig", "linux libs")
+      mf_check(ll.flags.length() == 1 && ll.flags[0] == "-Wl,--as-needed", "linux flags")
+      let li = m.link_ios
+      mf_check(li.frameworks.length() == 2 && li.frameworks[0] == "UIKit" && li.frameworks[1] == "Metal", "ios frameworks")
+      mf_check(li.c_sources.length() == 1 && li.c_sources[0] == "csrc/ios_shim.m", "ios c_sources")
+      let la = m.link_android
+      mf_check(la.libs.length() == 2 && la.libs[0] == "log" && la.libs[1] == "android", "android libs")
+      mf_check(la.cc_flags.length() == 1 && la.cc_flags[0] == "-DANDROID_BUILD=1", "android cc_flags")
+      let lw = m.link_windows
+      mf_check(lw.libs.length() == 2 && lw.libs[0] == "ws2_32" && lw.libs[1] == "bcrypt", "windows libs")
+      mf_check(lw.cc_flags.length() == 1 && lw.cc_flags[0] == "-DWIN32_LEAN_AND_MEAN", "windows cc_flags")
+    }
+    Err(e) => abort("parse_pion_toml failed: " + e)
+  }
+  // Unknown key in [link], [link.macos], [link.linux], [link.ios], [link.android], [link.windows] must fail cleanly with line number.
+  match parse_pion_toml("[package]\nname = \"a\"\n[link]\nbogus = [\"x\"]\n") {
+    Ok(_) => abort("unknown key in [link] must fail")
+    Err(e) => mf_check(mf_has(e, "pion.toml line 4") && mf_has(e, "unknown key `bogus`"), "unknown [link] key: " + e)
+  }
+  match parse_pion_toml("[package]\nname = \"a\"\n[link.macos]\nfoo = \"bar\"\n") {
+    Ok(_) => abort("unknown key in [link.macos] must fail")
+    Err(e) => mf_check(mf_has(e, "pion.toml line 4") && mf_has(e, "unknown key `foo`"), "unknown [link.macos] key: " + e)
+  }
+  match parse_pion_toml("[package]\nname = \"a\"\n[link.linux]\nbar = [\"x\"]\n") {
+    Ok(_) => abort("unknown key in [link.linux] must fail")
+    Err(e) => mf_check(mf_has(e, "pion.toml line 4") && mf_has(e, "unknown key `bar`"), "unknown [link.linux] key: " + e)
+  }
+  match parse_pion_toml("[package]\nname = \"a\"\n[link.ios]\nbaz = [\"x\"]\n") {
+    Ok(_) => abort("unknown key in [link.ios] must fail")
+    Err(e) => mf_check(mf_has(e, "pion.toml line 4") && mf_has(e, "unknown key `baz`"), "unknown [link.ios] key: " + e)
+  }
+  match parse_pion_toml("[package]\nname = \"a\"\n[link.android]\nqux = [\"x\"]\n") {
+    Ok(_) => abort("unknown key in [link.android] must fail")
+    Err(e) => mf_check(mf_has(e, "pion.toml line 4") && mf_has(e, "unknown key `qux`"), "unknown [link.android] key: " + e)
+  }
+  match parse_pion_toml("[package]\nname = \"a\"\n[link.windows]\nquux = [\"x\"]\n") {
+    Ok(_) => abort("unknown key in [link.windows] must fail")
+    Err(e) => mf_check(mf_has(e, "pion.toml line 4") && mf_has(e, "unknown key `quux`"), "unknown [link.windows] key: " + e)
+  }
+  // Unclosed multiline array must fail cleanly.
+  match parse_pion_toml("[package]\nname = \"a\"\n[link]\nlibs = [\n  \"z\",\n") {
+    Ok(_) => abort("unclosed array must fail")
+    Err(e) => mf_check(mf_has(e, "pion.toml line 4") && mf_has(e, "unclosed array"), "unclosed array: " + e)
+  }
+}
+
+///|
+test "p30g: pionc init service and invar-app templates parse, format, and type-check cleanly" {
+  // service template
+  let svc_toml = init_service_pion_toml("demo_svc")
+  match parse_pion_toml(svc_toml) {
+    Ok(m) => mf_check(m.name == "demo_svc" && m.deps.length() == 0, "service manifest parses")
+    Err(e) => abort("service manifest: " + e)
+  }
+  let svc_worker = init_service_worker_source("demo_svc")
+  let svc_main = init_service_main_source("demo_svc")
+  let svc_test = init_service_test_source("demo_svc")
+  mf_check(format_source(svc_worker) == svc_worker, "service worker fmt-clean")
+  mf_check(format_source(svc_main) == svc_main, "service main fmt-clean")
+  mf_check(format_source(svc_test) == svc_test, "service test fmt-clean")
+  let svc_cr = check_source_files_full(
+    "demo_svc",
+    ["src/worker.pion", "src/main.pion", "main_test.pion"],
+    [svc_worker, svc_main, svc_test],
+  )
+  mf_check(
+    svc_cr.diagnostics.length() == 0,
+    "service template type-check: " + check_result_to_json(svc_cr.diagnostics),
+  )
+
+  // invar-app template
+  let inv_toml = init_invar_pion_toml("demo_ui")
+  match parse_pion_toml(inv_toml) {
+    Ok(m) => mf_check(m.name == "demo_ui" && m.deps.length() == 0, "invar-app manifest parses")
+    Err(e) => abort("invar-app manifest: " + e)
+  }
+  let inv_proto = init_invar_protocol_source("demo_ui")
+  let inv_worker = init_invar_worker_source("demo_ui")
+  let inv_view = init_invar_view_source("demo_ui")
+  let inv_main = init_invar_main_source("demo_ui")
+  let inv_test = init_invar_test_source("demo_ui")
+  mf_check(mf_has(inv_view, "#render_thread"), "invar-app view uses #render_thread")
+  mf_check(format_source(inv_proto) == inv_proto, "invar protocol fmt-clean")
+  mf_check(format_source(inv_worker) == inv_worker, "invar worker fmt-clean")
+  mf_check(format_source(inv_view) == inv_view, "invar view fmt-clean")
+  mf_check(format_source(inv_main) == inv_main, "invar main fmt-clean")
+  mf_check(format_source(inv_test) == inv_test, "invar test fmt-clean")
+  let inv_cr = check_source_files_full(
+    "demo_ui",
+    ["src/protocol.pion", "src/worker.pion", "src/view.pion", "src/main.pion", "main_test.pion"],
+    [inv_proto, inv_worker, inv_view, inv_main, inv_test],
+  )
+  mf_check(
+    inv_cr.diagnostics.length() == 0,
+    "invar-app template type-check: " + check_result_to_json(inv_cr.diagnostics),
+  )
+}
+
+///|
+test "p31b: [link.windows] rc_sources / rc_source parsing and unknown key rejection" {
+  let toml =
+    "[package]\nname = \"win_app\"\n\n" +
+    "[link.windows]\n" +
+    "rc_sources = [\n" +
+    "  \"res/app.rc\",\n" +
+    "  \"res/ver.rc\",\n" +
+    "  \"res/app.rc\",\n" +
+    "]\n" +
+    "rc_source = \"res/icon.rc\"\n" +
+    "libs = [\"user32\"]\n"
+  match parse_pion_toml(toml) {
+    Ok(m) => {
+      let lw = m.link_windows
+      mf_check(lw.rc_sources.length() == 3, "3 deduped rc_sources")
+      mf_check(
+        lw.rc_sources[0] == "res/app.rc" &&
+        lw.rc_sources[1] == "res/ver.rc" &&
+        lw.rc_sources[2] == "res/icon.rc",
+        "rc_sources order + dedup + singular rc_source",
+      )
+      mf_check(lw.libs.length() == 1 && lw.libs[0] == "user32", "windows libs preserved")
+    }
+    Err(e) => abort("parse_pion_toml failed: " + e)
+  }
+  match parse_pion_toml("[package]\nname = \"a\"\n[link.windows]\nrc_files = [\"x.rc\"]\n") {
+    Ok(_) => abort("unknown key rc_files in [link.windows] must fail")
+    Err(e) =>
+      mf_check(
+        mf_has(e, "pion.toml line 4") && mf_has(e, "unknown key `rc_files`"),
+        "unknown [link.windows] key: " + e,
+      )
+  }
+}
+
+///|
+test "elf_fast_ld_link_flags: keep-text-section-prefix only with lld / mold, never Zig" {
+  let lld = elf_fast_ld_link_flags("-fuse-ld=lld", false)
+  mf_check(
+    lld.length() == 2 && lld[0] == "-fuse-ld=lld" && lld[1] == "-Wl,-z,keep-text-section-prefix",
+    "lld",
+  )
+  let mold = elf_fast_ld_link_flags("-fuse-ld=mold", false)
+  mf_check(
+    mold.length() == 2 && mold[0] == "-fuse-ld=mold" && mold[1] == "-Wl,-z,keep-text-section-prefix",
+    "mold",
+  )
+  mf_check(elf_fast_ld_link_flags("", false).length() == 0, "GNU ld: no flags")
+  mf_check(elf_fast_ld_link_flags("-fuse-ld=bfd", false).length() == 0, "bfd: no flags")
+  mf_check(elf_fast_ld_link_flags("-fuse-ld=lld", true).length() == 0, "Zig + lld: no flags")
+  mf_check(elf_fast_ld_link_flags("-fuse-ld=mold", true).length() == 0, "Zig + mold: no flags")
+}
+
+///|
+test "p31b: win_translate_msvc_flags and win_derive_cxx_from_cc" {
+  let t1 = win_translate_msvc_flags(
+    ["-mwindows", "-lm", "-lpthread", "-Wl,--stack,16777216", "-Wl,/DEBUG"],
+    false,
+  )
+  mf_check(
+    t1.length() == 9 &&
+    t1[0] == "-Wl,/SUBSYSTEM:WINDOWS" &&
+    t1[1] == "-Wl,/ENTRY:mainCRTStartup" &&
+    t1[2] == "-Wl,/STACK:16777216" &&
+    t1[3] == "-Wl,/DEBUG" &&
+    t1[4] == "-fuse-ld=lld" &&
+    t1[5] == "-lws2_32" &&
+    t1[6] == "-Wl,/OPT:REF" &&
+    t1[7] == "-Wl,/OPT:SAFEICF" &&
+    t1[8] == "-Wl,/INCREMENTAL:NO",
+    "mwindows + stack + strip -lm/-lpthread + add lld + ws2_32 + OPT:REF/SAFEICF/INCREMENTAL:NO",
+  )
+
+  // Default exe (no stack flag, no -fuse-ld=): adds -fuse-ld=lld, -lws2_32, /STACK, /OPT:REF, /OPT:SAFEICF, /INCREMENTAL:NO
+  let t2 = win_translate_msvc_flags(["-mconsole"], false)
+  mf_check(
+    t2.length() == 7 &&
+    t2[0] == "-Wl,/SUBSYSTEM:CONSOLE" &&
+    t2[1] == "-fuse-ld=lld" &&
+    t2[2] == "-lws2_32" &&
+    t2[3] == "-Wl,/STACK:16777216" &&
+    t2[4] == "-Wl,/OPT:REF" &&
+    t2[5] == "-Wl,/OPT:SAFEICF" &&
+    t2[6] == "-Wl,/INCREMENTAL:NO",
+    "mconsole + default lld + ws2_32 + default stack + GC/SAFEICF flags",
+  )
+
+  // Custom -fuse-ld= is not duplicated, and cdylib omits /STACK and /INCREMENTAL:NO while keeping /OPT:REF + /OPT:SAFEICF
+  let t3 = win_translate_msvc_flags(["-fuse-ld=lld-link", "-lm"], true)
+  mf_check(
+    t3.length() == 4 &&
+    t3[0] == "-fuse-ld=lld-link" &&
+    t3[1] == "-lws2_32" &&
+    t3[2] == "-Wl,/OPT:REF" &&
+    t3[3] == "-Wl,/OPT:SAFEICF",
+    "cdylib preserves custom -fuse-ld=, emits /OPT:REF + /OPT:SAFEICF, omits /STACK and /INCREMENTAL:NO",
+  )
+
+  // Case-insensitive combined /opt:ref,icf splits into separate -Wl,/OPT:REF and -Wl,/OPT:ICF
+  // (preventing GNU-style clang from splitting bare `icf` as an input file), keeps /INCREMENTAL:NO
+  let t4 = win_translate_msvc_flags(["-Wl,/opt:ref,icf", "-Wl,/Stack:8388608"], false)
+  mf_check(
+    t4.length() == 6 &&
+    t4[0] == "-Wl,/OPT:REF" &&
+    t4[1] == "-Wl,/OPT:ICF" &&
+    t4[2] == "-Wl,/Stack:8388608" &&
+    t4[3] == "-fuse-ld=lld" &&
+    t4[4] == "-lws2_32" &&
+    t4[5] == "-Wl,/INCREMENTAL:NO",
+    "case-insensitive combined /opt:ref,icf splits into separate -Wl,/OPT: flags",
+  )
+
+  // Combined /OPT:REF,ICF=2 with trailing /STACK in one -Wl, also splits cleanly
+  let t4b = win_translate_msvc_flags(["-Wl,/OPT:REF,ICF=2,/STACK:4194304"], false)
+  mf_check(
+    t4b.length() == 6 &&
+    t4b[0] == "-Wl,/OPT:REF" &&
+    t4b[1] == "-Wl,/OPT:ICF=2" &&
+    t4b[2] == "-Wl,/STACK:4194304" &&
+    t4b[3] == "-fuse-ld=lld" &&
+    t4b[4] == "-lws2_32" &&
+    t4b[5] == "-Wl,/INCREMENTAL:NO",
+    "combined /OPT:REF,ICF=2,/STACK splits cleanly",
+  )
+
+  // Multi-flag -Wl, without /OPT: comma combo also unpacks into separate -Wl, entries
+  // so clang-cl /link forwarding never receives a comma-joined single argument
+  let t4c = win_translate_msvc_flags(["-Wl,/OPT:NOREF,/INCREMENTAL:NO"], false)
+  mf_check(
+    t4c.length() == 6 &&
+    t4c[0] == "-Wl,/OPT:NOREF" &&
+    t4c[1] == "-Wl,/INCREMENTAL:NO" &&
+    t4c[2] == "-fuse-ld=lld" &&
+    t4c[3] == "-lws2_32" &&
+    t4c[4] == "-Wl,/STACK:16777216" &&
+    t4c[5] == "-Wl,/OPT:SAFEICF",
+    "-Wl,/OPT:NOREF,/INCREMENTAL:NO unpacks into separate -Wl, entries without duplicates",
+  )
+
+  // Bare MSVC link options (/OPT:*, /INCREMENTAL*, /STACK:*) are normalized with -Wl,
+  // so clang-cl forwards them after /link instead of warning unused during compilation.
+  let t4d = win_translate_msvc_flags(["/OPT:NOREF"], false)
+  mf_check(
+    t4d.length() == 6 &&
+    t4d[0] == "-Wl,/OPT:NOREF" &&
+    t4d[1] == "-fuse-ld=lld" &&
+    t4d[2] == "-lws2_32" &&
+    t4d[3] == "-Wl,/STACK:16777216" &&
+    t4d[4] == "-Wl,/OPT:SAFEICF" &&
+    t4d[5] == "-Wl,/INCREMENTAL:NO",
+    "bare /OPT:NOREF normalized to -Wl,/OPT:NOREF",
+  )
+  let t4e = win_translate_msvc_flags(["/OPT:REF,ICF"], false)
+  mf_check(
+    t4e.length() == 6 &&
+    t4e[0] == "-Wl,/OPT:REF" &&
+    t4e[1] == "-Wl,/OPT:ICF" &&
+    t4e[2] == "-fuse-ld=lld" &&
+    t4e[3] == "-lws2_32" &&
+    t4e[4] == "-Wl,/STACK:16777216" &&
+    t4e[5] == "-Wl,/INCREMENTAL:NO",
+    "bare /OPT:REF,ICF split and normalized with -Wl,",
+  )
+  let t4f = win_translate_msvc_flags(["/INCREMENTAL:NO"], false)
+  mf_check(
+    t4f.length() == 6 &&
+    t4f[0] == "-Wl,/INCREMENTAL:NO" &&
+    t4f[1] == "-fuse-ld=lld" &&
+    t4f[2] == "-lws2_32" &&
+    t4f[3] == "-Wl,/STACK:16777216" &&
+    t4f[4] == "-Wl,/OPT:REF" &&
+    t4f[5] == "-Wl,/OPT:SAFEICF",
+    "bare /INCREMENTAL:NO normalized to -Wl,/INCREMENTAL:NO without duplicate",
+  )
+  let t4g = win_translate_msvc_flags(["/STACK:33554432"], false)
+  mf_check(
+    t4g.length() == 6 &&
+    t4g[0] == "-Wl,/STACK:33554432" &&
+    t4g[1] == "-fuse-ld=lld" &&
+    t4g[2] == "-lws2_32" &&
+    t4g[3] == "-Wl,/OPT:REF" &&
+    t4g[4] == "-Wl,/OPT:SAFEICF" &&
+    t4g[5] == "-Wl,/INCREMENTAL:NO",
+    "bare /STACK:33554432 normalized to -Wl,/STACK:33554432 without default stack",
+  )
+
+  // /STACK:reserve,commit preserves its comma via -Xlinker (not split on comma)
+  let t4h = win_translate_msvc_flags(["/STACK:33554432,65536"], false)
+  mf_check(
+    t4h.length() == 7 &&
+    t4h[0] == "-Xlinker" &&
+    t4h[1] == "/STACK:33554432,65536" &&
+    t4h[2] == "-fuse-ld=lld" &&
+    t4h[3] == "-lws2_32" &&
+    t4h[4] == "-Wl,/OPT:REF" &&
+    t4h[5] == "-Wl,/OPT:SAFEICF" &&
+    t4h[6] == "-Wl,/INCREMENTAL:NO",
+    "bare /STACK:reserve,commit preserved intact via -Xlinker",
+  )
+  let t4i = win_translate_msvc_flags(["-Xlinker", "/STACK:33554432,65536"], false)
+  mf_check(
+    t4i.length() == 7 &&
+    t4i[0] == "-Xlinker" &&
+    t4i[1] == "/STACK:33554432,65536" &&
+    t4i[2] == "-fuse-ld=lld" &&
+    t4i[3] == "-lws2_32" &&
+    t4i[4] == "-Wl,/OPT:REF" &&
+    t4i[5] == "-Wl,/OPT:SAFEICF" &&
+    t4i[6] == "-Wl,/INCREMENTAL:NO",
+    "-Xlinker /STACK:reserve,commit preserved intact without default stack",
+  )
+  let t4j = win_translate_msvc_flags(["-Wl,--stack,33554432,65536"], false)
+  mf_check(
+    t4j.length() == 7 &&
+    t4j[0] == "-Xlinker" &&
+    t4j[1] == "/STACK:33554432,65536" &&
+    t4j[2] == "-fuse-ld=lld" &&
+    t4j[3] == "-lws2_32" &&
+    t4j[4] == "-Wl,/OPT:REF" &&
+    t4j[5] == "-Wl,/OPT:SAFEICF" &&
+    t4j[6] == "-Wl,/INCREMENTAL:NO",
+    "-Wl,--stack,reserve,commit translated to -Xlinker /STACK:reserve,commit",
+  )
+
+  // -Wl,--stack,reserve,/MAP and -Wl,--stack,reserve,commit,/MAP must not swallow trailing /MAP
+  let t4k = win_translate_msvc_flags(["-Wl,--stack,33554432,/MAP"], false)
+  mf_check(
+    t4k.length() == 7 &&
+    t4k[0] == "-Wl,/STACK:33554432" &&
+    t4k[1] == "-Wl,/MAP" &&
+    t4k[2] == "-fuse-ld=lld" &&
+    t4k[3] == "-lws2_32" &&
+    t4k[4] == "-Wl,/OPT:REF" &&
+    t4k[5] == "-Wl,/OPT:SAFEICF" &&
+    t4k[6] == "-Wl,/INCREMENTAL:NO",
+    "-Wl,--stack,reserve,/MAP preserves trailing /MAP without default stack",
+  )
+  let t4l = win_translate_msvc_flags(["-Wl,--stack,33554432,65536,/MAP"], false)
+  mf_check(
+    t4l.length() == 8 &&
+    t4l[0] == "-Xlinker" &&
+    t4l[1] == "/STACK:33554432,65536" &&
+    t4l[2] == "-Wl,/MAP" &&
+    t4l[3] == "-fuse-ld=lld" &&
+    t4l[4] == "-lws2_32" &&
+    t4l[5] == "-Wl,/OPT:REF" &&
+    t4l[6] == "-Wl,/OPT:SAFEICF" &&
+    t4l[7] == "-Wl,/INCREMENTAL:NO",
+    "-Wl,--stack,reserve,commit,/MAP preserves both /STACK:reserve,commit and trailing /MAP",
+  )
+
+  // User /OPT:NOREF suppresses default /OPT:REF but still adds /OPT:SAFEICF and /INCREMENTAL:NO
+  let t5 = win_translate_msvc_flags(["-Wl,/OPT:NOREF"], false)
+  mf_check(
+    t5.length() == 6 &&
+    t5[0] == "-Wl,/OPT:NOREF" &&
+    t5[1] == "-fuse-ld=lld" &&
+    t5[2] == "-lws2_32" &&
+    t5[3] == "-Wl,/STACK:16777216" &&
+    t5[4] == "-Wl,/OPT:SAFEICF" &&
+    t5[5] == "-Wl,/INCREMENTAL:NO",
+    "/OPT:NOREF respected while keeping /OPT:SAFEICF and /INCREMENTAL:NO",
+  )
+
+  // User /OPT:ICF=2 suppresses /OPT:SAFEICF, and /incremental:no suppresses duplicate /INCREMENTAL:NO
+  let t6 = win_translate_msvc_flags(["-Wl,-opt:icf=2", "-Wl,/incremental:no"], false)
+  mf_check(
+    t6.length() == 6 &&
+    t6[0] == "-Wl,/OPT:ICF=2" &&
+    t6[1] == "-Wl,/incremental:no" &&
+    t6[2] == "-fuse-ld=lld" &&
+    t6[3] == "-lws2_32" &&
+    t6[4] == "-Wl,/STACK:16777216" &&
+    t6[5] == "-Wl,/OPT:REF",
+    "-opt:icf=2 and /incremental:no respected while keeping /OPT:REF",
+  )
+
+  // Explicit /INCREMENTAL (or /INCREMENTAL:YES) defaults unspecified /OPT:* to /OPT:NOREF /OPT:NOICF and omits /INCREMENTAL:NO
+  let t7 = win_translate_msvc_flags(["-Wl,/incremental"], false)
+  mf_check(
+    t7.length() == 6 &&
+    t7[0] == "-Wl,/incremental" &&
+    t7[1] == "-fuse-ld=lld" &&
+    t7[2] == "-lws2_32" &&
+    t7[3] == "-Wl,/STACK:16777216" &&
+    t7[4] == "-Wl,/OPT:NOREF" &&
+    t7[5] == "-Wl,/OPT:NOICF",
+    "explicit /incremental emits /OPT:NOREF and /OPT:NOICF without /INCREMENTAL:NO",
+  )
+  let t8 = win_translate_msvc_flags(["-Wl,/INCREMENTAL:YES"], false)
+  mf_check(
+    t8.length() == 6 &&
+    t8[0] == "-Wl,/INCREMENTAL:YES" &&
+    t8[1] == "-fuse-ld=lld" &&
+    t8[2] == "-lws2_32" &&
+    t8[3] == "-Wl,/STACK:16777216" &&
+    t8[4] == "-Wl,/OPT:NOREF" &&
+    t8[5] == "-Wl,/OPT:NOICF",
+    "explicit /INCREMENTAL:YES emits /OPT:NOREF and /OPT:NOICF without /INCREMENTAL:NO",
+  )
+
+  // Last-flag-wins for /INCREMENTAL: /INCREMENTAL:YES followed by /INCREMENTAL:NO re-enables /OPT:REF and /OPT:SAFEICF
+  let t9 = win_translate_msvc_flags(["-Wl,/INCREMENTAL:YES", "-Wl,/INCREMENTAL:NO"], false)
+  mf_check(
+    t9.length() == 7 &&
+    t9[0] == "-Wl,/INCREMENTAL:YES" &&
+    t9[1] == "-Wl,/INCREMENTAL:NO" &&
+    t9[2] == "-fuse-ld=lld" &&
+    t9[3] == "-lws2_32" &&
+    t9[4] == "-Wl,/STACK:16777216" &&
+    t9[5] == "-Wl,/OPT:REF" &&
+    t9[6] == "-Wl,/OPT:SAFEICF",
+    "last-flag-wins /INCREMENTAL:YES then /INCREMENTAL:NO restores /OPT:REF and /OPT:SAFEICF",
+  )
+  let t10 = win_translate_msvc_flags(["-Wl,/INCREMENTAL:NO", "-Wl,/INCREMENTAL"], false)
+  mf_check(
+    t10.length() == 7 &&
+    t10[0] == "-Wl,/INCREMENTAL:NO" &&
+    t10[1] == "-Wl,/INCREMENTAL" &&
+    t10[2] == "-fuse-ld=lld" &&
+    t10[3] == "-lws2_32" &&
+    t10[4] == "-Wl,/STACK:16777216" &&
+    t10[5] == "-Wl,/OPT:NOREF" &&
+    t10[6] == "-Wl,/OPT:NOICF",
+    "last-flag-wins /INCREMENTAL:NO then /INCREMENTAL emits /OPT:NOREF and /OPT:NOICF without /INCREMENTAL:NO",
+  )
+
+  // User /OPT:SAFEICF (case-insensitive, bare, combined, -Xlinker) is recognized without duplicate
+  let t11 = win_translate_msvc_flags(["-Wl,/opt:ref,safeicf"], false)
+  mf_check(
+    t11.length() == 6 &&
+    t11[0] == "-Wl,/OPT:REF" &&
+    t11[1] == "-Wl,/OPT:SAFEICF" &&
+    t11[2] == "-fuse-ld=lld" &&
+    t11[3] == "-lws2_32" &&
+    t11[4] == "-Wl,/STACK:16777216" &&
+    t11[5] == "-Wl,/INCREMENTAL:NO",
+    "combined /opt:ref,safeicf recognized without duplicates",
+  )
+  let t12 = win_translate_msvc_flags(["-Xlinker", "/opt:safeicf"], false)
+  mf_check(
+    t12.length() == 7 &&
+    t12[0] == "-Xlinker" &&
+    t12[1] == "/opt:safeicf" &&
+    t12[5] == "-Wl,/OPT:REF" &&
+    t12[6] == "-Wl,/INCREMENTAL:NO",
+    "-Xlinker /opt:safeicf suppresses duplicate /OPT:SAFEICF",
+  )
+  let t13 = win_translate_msvc_flags(["/OPT:SAFEICF"], false)
+  mf_check(
+    t13.length() == 6 &&
+    t13[0] == "-Wl,/OPT:SAFEICF" &&
+    t13[4] == "-Wl,/OPT:REF" &&
+    t13[5] == "-Wl,/INCREMENTAL:NO",
+    "bare /OPT:SAFEICF normalized without duplicate",
+  )
+
+  // safe_icf=false / no_icf=true / no_gc=true / -Wl,--no-gc-sections guardrails
+  let t14 = win_translate_msvc_flags_ex([], false, false, false, false)
+  mf_check(
+    t14.length() == 6 &&
+    t14[3] == "-Wl,/OPT:REF" &&
+    t14[4] == "-Wl,/OPT:NOICF" &&
+    t14[5] == "-Wl,/INCREMENTAL:NO",
+    "safe_icf=false emits /OPT:NOICF",
+  )
+  let t15 = win_translate_msvc_flags_ex([], false, true, false, true)
+  mf_check(
+    t15.length() == 6 &&
+    t15[3] == "-Wl,/OPT:REF" &&
+    t15[4] == "-Wl,/OPT:NOICF" &&
+    t15[5] == "-Wl,/INCREMENTAL:NO",
+    "no_icf=true keeps /OPT:REF and emits /OPT:NOICF",
+  )
+  let t16 = win_translate_msvc_flags_ex(["-Wl,--no-gc-sections"], false, true, false, false)
+  mf_check(
+    t16.length() == 6 &&
+    t16[3] == "-Wl,/OPT:NOREF" &&
+    t16[4] == "-Wl,/OPT:NOICF" &&
+    t16[5] == "-Wl,/INCREMENTAL:NO",
+    "-Wl,--no-gc-sections stripped and translated to /OPT:NOREF /OPT:NOICF",
+  )
+  let t17 = win_translate_msvc_flags_ex(["-Wl,/SUBSYSTEM:WINDOWS,--no-gc-sections"], true, true, false, false)
+  mf_check(
+    t17.length() == 5 &&
+    t17[0] == "-Wl,/SUBSYSTEM:WINDOWS" &&
+    t17[3] == "-Wl,/OPT:NOREF" &&
+    t17[4] == "-Wl,/OPT:NOICF",
+    "cdylib combined -Wl,/SUBSYSTEM:WINDOWS,--no-gc-sections drops only --no-gc-sections",
+  )
+  let t18 = win_translate_msvc_flags(["-Wl,/INCREMENTAL"], true)
+  mf_check(
+    t18.length() == 5 &&
+    t18[0] == "-Wl,/INCREMENTAL" &&
+    t18[1] == "-fuse-ld=lld" &&
+    t18[2] == "-lws2_32" &&
+    t18[3] == "-Wl,/OPT:NOREF" &&
+    t18[4] == "-Wl,/OPT:NOICF",
+    "cdylib /INCREMENTAL emits /OPT:NOREF and /OPT:NOICF without /STACK or /INCREMENTAL:NO",
+  )
+  let t19 = win_translate_msvc_flags(["-Xlinker", "/INCREMENTAL:NO", "-Xlinker", "/INCREMENTAL"], false)
+  mf_check(
+    t19.length() == 9 &&
+    t19[0] == "-Xlinker" &&
+    t19[1] == "/INCREMENTAL:NO" &&
+    t19[2] == "-Xlinker" &&
+    t19[3] == "/INCREMENTAL" &&
+    t19[7] == "-Wl,/OPT:NOREF" &&
+    t19[8] == "-Wl,/OPT:NOICF",
+    "-Xlinker last-flag-wins /INCREMENTAL:NO then /INCREMENTAL emits /OPT:NOREF /OPT:NOICF",
+  )
+  let t20 = win_translate_msvc_flags(["-Xlinker", "/INCREMENTAL", "-Xlinker", "/INCREMENTAL:NO"], false)
+  mf_check(
+    t20.length() == 9 &&
+    t20[7] == "-Wl,/OPT:REF" &&
+    t20[8] == "-Wl,/OPT:SAFEICF",
+    "-Xlinker last-flag-wins /INCREMENTAL then /INCREMENTAL:NO restores /OPT:REF /OPT:SAFEICF",
+  )
+  let t21 = win_translate_msvc_flags(["-Wl,/INCREMENTAL", "-Wl,/OPT:REF"], false)
+  mf_check(
+    t21.length() == 6 &&
+    t21[1] == "-Wl,/OPT:REF" &&
+    t21[5] == "-Wl,/OPT:NOICF",
+    "/INCREMENTAL + explicit /OPT:REF respects /OPT:REF and still adds /OPT:NOICF",
+  )
+  let t22 = win_translate_msvc_flags(["-Xlinker", "/INCREMENTAL", "-Wl,/OPT:ICF"], false)
+  mf_check(
+    t22.length() == 7 &&
+    t22[2] == "-Wl,/OPT:ICF" &&
+    t22[6] == "-Wl,/OPT:NOREF",
+    "-Xlinker /INCREMENTAL + explicit /OPT:ICF respects /OPT:ICF and still adds /OPT:NOREF",
+  )
+
+  // CC -> CXX derivation on Windows
+  mf_check(win_derive_cxx_from_cc("clang") == "clang++", "bare clang")
+  mf_check(win_derive_cxx_from_cc("clang.exe") == "clang++.exe", "bare clang.exe")
+  mf_check(
+    win_derive_cxx_from_cc("C:\\Program Files\\LLVM\\bin\\clang.exe") ==
+    "C:\\Program Files\\LLVM\\bin\\clang++.exe",
+    "windows backslash path",
+  )
+  mf_check(
+    win_derive_cxx_from_cc("/c/LLVM/bin/clang.exe") == "/c/LLVM/bin/clang++.exe",
+    "msys slash path",
+  )
+  mf_check(win_derive_cxx_from_cc("gcc.exe") == "", "non-clang gcc")
+  mf_check(win_derive_cxx_from_cc("") == "", "empty CC")
+}
+
+///|
+test "p32b: virtual and hybrid [workspace] with [workspace.dependencies]" {
+  let virtual_toml =
+    "[workspace]\n" +
+    "members = [\n" +
+    "  \"packages/*\",\n" +
+    "  # comment in multiline members\n" +
+    "  \"cmd/app\",\n" +
+    "  \"packages/*\",\n" +
+    "]\n\n" +
+    "[workspace.dependencies]\n" +
+    "ui = { path = \"packages/ui\" }\n" +
+    "invar = { git = \"https://github.com/example/ui-kit.git\", rev = \"abc1234\", subdir = \"pkg/invar\" }\n" +
+    "reglib = { git = \"file:///srv/reglib.git\", tag = \"v1.2.0\", version = \"1.2.0\", registry = \"file:///srv/idx.git\" }\n"
+  match parse_pion_toml(virtual_toml) {
+    Ok(m) => {
+      mf_check(m.is_workspace, "virtual root sets is_workspace")
+      mf_check(m.name == "", "virtual root has empty package name")
+      mf_check(m.workspace_members.length() == 2, "2 deduped members")
+      mf_check(
+        m.workspace_members[0] == "packages/*" && m.workspace_members[1] == "cmd/app",
+        "members order preserved",
+      )
+      mf_check(m.workspace_deps.length() == 3, "3 workspace deps")
+      let d0 = m.workspace_deps[0]
+      mf_check(d0.name == "ui" && d0.path == "packages/ui" && !d0.workspace, "ws path dep")
+      let d1 = m.workspace_deps[1]
+      mf_check(
+        d1.name == "invar" &&
+        d1.git == "https://github.com/example/ui-kit.git" &&
+        d1.rev == "abc1234" &&
+        d1.subdir == "pkg/invar" &&
+        !d1.workspace,
+        "ws git+rev+subdir dep",
+      )
+      let d2 = m.workspace_deps[2]
+      mf_check(
+        d2.name == "reglib" &&
+        d2.tag == "v1.2.0" &&
+        d2.version == "1.2.0" &&
+        d2.registry == "file:///srv/idx.git" &&
+        !d2.workspace,
+        "ws registry dep",
+      )
+    }
+    Err(e) => abort("virtual workspace parse failed: " + e)
+  }
+
+  // Hybrid root: both [package] and [workspace], plus singular `member` key.
+  let hybrid_toml =
+    "[package]\nname = \"root_app\"\nversion = \"0.2.0\"\n\n" +
+    "[workspace]\nmember = \"crates/core\"\n\n" +
+    "[dependencies]\ncore = { path = \"crates/core\" }\n"
+  match parse_pion_toml(hybrid_toml) {
+    Ok(m) => {
+      mf_check(m.is_workspace, "hybrid root is_workspace")
+      mf_check(m.name == "root_app" && m.version == "0.2.0", "hybrid root package info")
+      mf_check(m.workspace_members.length() == 1 && m.workspace_members[0] == "crates/core", "singular member")
+      mf_check(m.deps.length() == 1 && m.deps[0].name == "core", "hybrid root deps")
+    }
+    Err(e) => abort("hybrid workspace parse failed: " + e)
+  }
+
+  // Non-workspace manifest without [package] still fails.
+  match parse_pion_toml("[dependencies]\na = { path = \"../a\" }\n") {
+    Ok(_) => abort("non-workspace without [package] must fail")
+    Err(e) => mf_check(mf_has(e, "missing `[package]`"), "missing package error: " + e)
+  }
+}
+
+///|
+test "p32b: workspace = true dependency parsing and validation errors" {
+  let sub_toml =
+    "[package]\nname = \"sub_app\"\n\n" +
+    "[dependencies]\n" +
+    "ui = { workspace = true }\n" +
+    "local = { workspace = false, path = \"../local\" }\n"
+  match parse_pion_toml(sub_toml) {
+    Ok(m) => {
+      mf_check(!m.is_workspace, "sub-package is not a workspace root")
+      mf_check(m.deps.length() == 2, "2 deps")
+      mf_check(
+        m.deps[0].name == "ui" && m.deps[0].workspace && m.deps[0].path == "" && m.deps[0].git == "",
+        "workspace = true dep",
+      )
+      mf_check(format_dep_inline(m.deps[0]) == "{ workspace = true }", "format workspace dep inline")
+      mf_check(
+        m.deps[1].name == "local" && !m.deps[1].workspace && m.deps[1].path == "../local",
+        "workspace = false with path",
+      )
+    }
+    Err(e) => abort("sub-package parse failed: " + e)
+  }
+
+  // Mixing workspace = true with path / git / registry must fail with line number.
+  let bad_sub : Array[String] = [
+    "ui = { workspace = true, path = \"../ui\" }",
+    "ui = { workspace = true, git = \"https://example.com/ui.git\" }",
+    "ui = { workspace = true, registry = \"file:///idx.git\" }",
+    "ui = { workspace = \"yes\" }",
+    "ui = { workspace = false }",
+  ]
+  let mut i = 0
+  while i < bad_sub.length() {
+    match parse_pion_toml("[package]\nname = \"s\"\n[dependencies]\n" + bad_sub[i] + "\n") {
+      Ok(_) => abort("expected error for: " + bad_sub[i])
+      Err(e) => mf_check(mf_has(e, "pion.toml line 4"), "error has line 4: " + e)
+    }
+    i = i + 1
+  }
+
+  // workspace = true inside [workspace.dependencies] must fail with line number.
+  match parse_pion_toml("[workspace]\nmembers = [\"a\"]\n[workspace.dependencies]\nui = { workspace = true }\n") {
+    Ok(_) => abort("workspace = true in [workspace.dependencies] must fail")
+    Err(e) =>
+      mf_check(
+        mf_has(e, "pion.toml line 4") && mf_has(e, "[workspace.dependencies]"),
+        "ws.deps workspace=true error: " + e,
+      )
+  }
+
+  // Unknown key in [workspace] must fail with line number.
+  match parse_pion_toml("[workspace]\nmembers = [\"a\"]\nresolver = \"2\"\n") {
+    Ok(_) => abort("unknown key in [workspace] must fail")
+    Err(e) =>
+      mf_check(
+        mf_has(e, "pion.toml line 3") && mf_has(e, "unknown key `resolver`"),
+        "unknown [workspace] key: " + e,
+      )
+  }
+}
+
+///|
+test "p32b: manifest_resolve_ws_dep and manifest_match_member_pattern" {
+  let ws_toml =
+    "[workspace]\nmembers = [\"packages/*\", \"cmd/*\"]\n" +
+    "[workspace.dependencies]\n" +
+    "ui = { path = \"packages/ui\" }\n" +
+    "ext = { path = \"../shared/ext\" }\n" +
+    "invar = { git = \"https://github.com/example/ui-kit.git\", rev = \"deadbeef\", subdir = \"crates/invar\", version = \"0.3.0\", registry = \"file:///idx.git\" }\n"
+  let ws_mf = match parse_pion_toml(ws_toml) {
+    Ok(m) => m
+    Err(e) => abort("ws_toml failed: " + e)
+  }
+  let sub_mf = match parse_pion_toml(
+    "[package]\nname = \"app\"\n[dependencies]\nui = { workspace = true }\next = { workspace = true }\ninvar = { workspace = true }\nplain = { path = \"../plain\" }\nmissing = { workspace = true }\n",
+  ) {
+    Ok(m) => m
+    Err(e) => abort("sub_mf failed: " + e)
+  }
+
+  // Path dep resolved from absolute ws_root_dir -> canonical absolute path.
+  match manifest_resolve_ws_dep(sub_mf.deps[0], "/repo/myws", "/repo/myws/cmd/app", ws_mf.workspace_deps) {
+    Ok(r) =>
+      mf_check(
+        r.name == "ui" && r.path == "/repo/myws/packages/ui" && !r.workspace && r.git == "",
+        "abs ws path rewrite: " + r.path,
+      )
+    Err(e) => abort("resolve ui failed: " + e)
+  }
+  match manifest_resolve_ws_dep(sub_mf.deps[1], "/repo/myws", "/repo/myws/cmd/deep/app", ws_mf.workspace_deps) {
+    Ok(r) =>
+      mf_check(
+        r.name == "ext" && r.path == "/repo/shared/ext" && !r.workspace,
+        "abs ws parent path rewrite: " + r.path,
+      )
+    Err(e) => abort("resolve ext failed: " + e)
+  }
+
+  // Path dep resolved from relative ws_root_dir -> rebased relative to pkg_dir.
+  match manifest_resolve_ws_dep(sub_mf.deps[0], ".", "cmd/app", ws_mf.workspace_deps) {
+    Ok(r) =>
+      mf_check(
+        r.path == "../../packages/ui" && !r.workspace,
+        "rel ws path rebase: " + r.path,
+      )
+    Err(e) => abort("resolve rel ui failed: " + e)
+  }
+
+  // Git + subdir + version + registry dep inheritance.
+  match manifest_resolve_ws_dep(sub_mf.deps[2], "/repo/myws", "/repo/myws/cmd/app", ws_mf.workspace_deps) {
+    Ok(r) =>
+      mf_check(
+        r.name == "invar" &&
+        !r.workspace &&
+        r.path == "" &&
+        r.git == "https://github.com/example/ui-kit.git" &&
+        r.rev == "deadbeef" &&
+        r.subdir == "crates/invar" &&
+        r.version == "0.3.0" &&
+        r.registry == "file:///idx.git",
+        "git+subdir inheritance",
+      )
+    Err(e) => abort("resolve invar failed: " + e)
+  }
+
+  // Non-workspace dep passes through unchanged.
+  match manifest_resolve_ws_dep(sub_mf.deps[3], "/repo/myws", "/repo/myws/cmd/app", ws_mf.workspace_deps) {
+    Ok(r) => mf_check(r.name == "plain" && r.path == "../plain" && !r.workspace, "passthrough dep")
+    Err(e) => abort("passthrough failed: " + e)
+  }
+
+  // Missing workspace dependency reports exact error message.
+  match manifest_resolve_ws_dep(sub_mf.deps[4], "/repo/myws", "/repo/myws/cmd/app", ws_mf.workspace_deps) {
+    Ok(_) => abort("missing workspace dep must fail")
+    Err(e) =>
+      mf_check(
+        e == "dependency 'missing' marked workspace = true but not found in [workspace.dependencies]",
+        "missing dep error: " + e,
+      )
+  }
+
+  // manifest_match_member_pattern boundary checks.
+  mf_check(manifest_match_member_pattern("cmd/mousedpi", "cmd/mousedpi"), "exact match")
+  mf_check(!manifest_match_member_pattern("cmd/mousedpi", "cmd/other"), "exact mismatch")
+  mf_check(manifest_match_member_pattern("packages/*", "packages/ui"), "single-seg glob match")
+  mf_check(!manifest_match_member_pattern("packages/*", "packages/a/b"), "single-seg glob rejects nested")
+  mf_check(!manifest_match_member_pattern("packages/*", "packages"), "single-seg glob rejects dir itself")
+  mf_check(manifest_match_member_pattern("./packages/*/", "./packages/ui/"), "normalized ./ and trailing /")
+  mf_check(manifest_match_member_pattern("*", "app"), "top-level wildcard")
+  mf_check(!manifest_match_member_pattern("*", "a/b"), "top-level wildcard rejects nested")
+  mf_check(manifest_match_member_pattern("packages/*/sub", "packages/foo/sub"), "middle wildcard")
+  mf_check(!manifest_match_member_pattern("packages/*/sub", "packages/foo/bar/sub"), "middle wildcard rejects deep")
+  mf_check(manifest_match_member_pattern("packages/ui-*", "packages/ui-core"), "prefix glob in segment")
+  mf_check(!manifest_match_member_pattern("packages/ui-*", "packages/net-core"), "prefix glob mismatch")
+  mf_check(!manifest_match_member_pattern("", "cmd/app"), "empty pattern")
+  mf_check(!manifest_match_member_pattern("cmd/app", ""), "empty rel_path")
+  mf_check(manifest_match_member_pattern(".", "."), "dot matches dot")
+  mf_check(!manifest_match_member_pattern(".", "cmd"), "dot rejects non-dot")
+}
+
+///|
+test "wave_j4b: package alias parsing, workspace inheritance, canon_id & lockfile compat" {
+  let toml =
+    "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n" +
+    "[dependencies]\n" +
+    "j1 = { package = \"json\", path = \"../vendor/json\" }\n" +
+    "j2 = { package = \"json\", git = \"https://example.com/pkgs.git\", tag = \"v1\", subdir = \"packages/json\" }\n" +
+    "ws_j = { package = \"json\", workspace = true }\n"
+  match parse_pion_toml(toml) {
+    Ok(m) => {
+      mf_check(m.deps.length() == 3, "3 deps")
+      mf_check(m.deps[0].name == "j1" && m.deps[0].package == "json" && manifest_dep_pkg_name(m.deps[0]) == "json", "path alias")
+      mf_check(m.deps[1].name == "j2" && m.deps[1].package == "json" && m.deps[1].subdir == "packages/json", "git alias")
+      mf_check(m.deps[2].name == "ws_j" && m.deps[2].package == "json" && m.deps[2].workspace, "ws alias")
+      mf_check(
+        format_dep_inline(m.deps[0]) == "{ package = \"json\", path = \"../vendor/json\" }",
+        "format path alias: " + format_dep_inline(m.deps[0]),
+      )
+    }
+    Err(e) => abort("parse alias toml failed: " + e)
+  }
+
+  // Workspace alias inheritance: both `[workspace.dependencies] ws_j = { package = "json", ... }`
+  // and member `ws_j = { package = "json", workspace = true }` targeting `json` in workspace.
+  let ws_toml =
+    "[workspace]\nmembers = [\"app\"]\n\n" +
+    "[workspace.dependencies]\n" +
+    "json = { path = \"vendor/json\" }\n" +
+    "aliased_ws = { package = \"json\", git = \"https://example.com/pkgs.git\", tag = \"v2\" }\n"
+  let ws_mf = match parse_pion_toml(ws_toml) {
+    Ok(m) => m
+    Err(e) => abort("parse ws alias toml failed: " + e)
+  }
+  let m_dep1 = ManifestDep::{
+    name: "ws_j",
+    package: "json",
+    path: "",
+    git: "",
+    tag: "",
+    rev: "",
+    branch: "",
+    subdir: "",
+    registry: "",
+    version: "",
+    workspace: true,
+    std: false,
+  }
+  match manifest_resolve_ws_dep(m_dep1, "/ws", "/ws/app", ws_mf.workspace_deps) {
+    Ok(r) =>
+      mf_check(
+        r.name == "ws_j" && r.package == "json" && r.path == "/ws/vendor/json",
+        "member alias -> ws dep",
+      )
+    Err(e) => abort("ws resolve m_dep1 failed: " + e)
+  }
+  let m_dep2 = ManifestDep::{
+    name: "aliased_ws",
+    package: "",
+    path: "",
+    git: "",
+    tag: "",
+    rev: "",
+    branch: "",
+    subdir: "",
+    registry: "",
+    version: "",
+    workspace: true,
+    std: false,
+  }
+  match manifest_resolve_ws_dep(m_dep2, "/ws", "/ws/app", ws_mf.workspace_deps) {
+    Ok(r) =>
+      mf_check(
+        r.name == "aliased_ws" && r.package == "json" && r.tag == "v2",
+        "inherit ws package alias",
+      )
+    Err(e) => abort("ws resolve m_dep2 failed: " + e)
+  }
+
+  // source_id & canon_id determinism (alias-free, host-path-free).
+  let rev1 = "0123456789abcdef0123456789abcdef01234567"
+  let rev2 = "fedcba9876543210fedcba9876543210fedcba98"
+  let sg1 = pkg_source_id_git("https://example.com/r.git/", rev1, "./packages/json/", "json")
+  let sg1b = pkg_source_id_git("https://example.com/r.git", rev1, "packages/json", "json")
+  let sg2 = pkg_source_id_git("https://example.com/r.git", rev2, "packages/json", "json")
+  mf_check(sg1 == sg1b, "normalized git source_id matches")
+  mf_check(sg1 != sg2, "different revs get different source_ids")
+  mf_check(pkg_canon_id("json", sg1, false) == pkg_canon_id("json", sg1b, false), "same git source -> same canon_id")
+  mf_check(pkg_canon_id("json", sg1, false) != pkg_canon_id("json", sg2, false), "different git rev -> different canon_id")
+  mf_check(pkg_canon_id("app", pkg_source_id_path(".", "app"), true) == "app", "root anchor keeps declared name")
+  let rel_wt1 = pkg_rebase_rel_path("/tmp/wt1/proj", "/tmp/wt1/vendor/json")
+  let rel_wt2 = pkg_rebase_rel_path("/tmp/wt2/proj", "/tmp/wt2/vendor/json")
+  mf_check(rel_wt1 == "../vendor/json" && rel_wt1 == rel_wt2, "worktree-independent rel locator")
+
+  // Legacy v1 pion.lock compatibility + multi-ref coexistence + ambiguity rejection.
+  let v1_lock =
+    "version = 1\n\n[[package]]\nname = \"json\"\ngit = \"file:///r.git\"\nref = \"tag:v1\"\nrev = \"" +
+    rev1 +
+    "\"\nsubdir = \"packages/json\"\n"
+  let parsed = match parse_pion_lock(v1_lock) {
+    Ok(es) => es
+    Err(e) => abort("parse v1 lock failed: " + e)
+  }
+  let alias_dep = ManifestDep::{
+    name: "my_json",
+    package: "json",
+    path: "",
+    git: "file:///r.git",
+    tag: "v1",
+    rev: "",
+    branch: "",
+    subdir: "packages/json",
+    registry: "",
+    version: "",
+    workspace: false,
+    std: false,
+  }
+  match lock_find_checked(parsed, alias_dep) {
+    Ok(Some(e)) => mf_check(e.rev == rev1, "legacy v1 lock matches aliased dep")
+    _ => abort("expected legacy v1 lock hit")
+  }
+  // Ambiguous lock entries for same (pkg, git, subdir, ref) with different revs -> error.
+  let ambig = [
+    lock_entry_new("json", "file:///r.git", "tag:v1", rev1, "packages/json"),
+    lock_entry_new_pkg("my_json", "json", "file:///r.git", "tag:v1", rev2, "packages/json"),
+  ]
+  match lock_find_checked(ambig, alias_dep) {
+    Err(e) => mf_check(mf_has(e, "ambiguous"), "ambiguous lock error: " + e)
+    Ok(_) => abort("ambiguous lock entries must fail")
+  }
+  // Distinct refs (tag:v1 and tag:v2) coexist cleanly in lock_add.
+  let multi_entries : Array[LockEntry] = []
+  match lock_add(multi_entries, lock_entry_new("json", "file:///r.git", "tag:v1", rev1, "")) {
+    Ok(_) => ()
+    Err(e) => abort(e)
+  }
+  match lock_add(multi_entries, lock_entry_new("json", "file:///r.git", "tag:v2", rev2, "")) {
+    Ok(_) => mf_check(multi_entries.length() == 2, "distinct refs coexist")
+    Err(e) => abort("distinct refs must coexist: " + e)
+  }
+
+  // Semantic lockfile equivalence (normalizes trailing slash & ./subdir/) and exact rev lookup.
+  let legacy_norm = [
+    lock_entry_new("json", "file:///r.git/", "tag:v1", rev1, "./packages/json/"),
+    lock_entry_new("json", "file:///r.git", "tag:v2", rev2, "packages/json"),
+  ]
+  let canon_norm = [
+    lock_entry_new("json", "file:///r.git", "tag:v1", rev1, "packages/json"),
+    lock_entry_new("json", "file:///r.git", "tag:v2", rev2, "packages/json"),
+  ]
+  mf_check(lock_entries_equiv(legacy_norm, canon_norm), "normalized lock entries are semantically equivalent")
+  mf_check(
+    lock_rev_for_entry(legacy_norm, canon_norm[0]) == rev1 &&
+    lock_rev_for_entry(legacy_norm, canon_norm[1]) == rev2,
+    "exact rev lookup distinguishes refs of same package",
+  )
+  let diff_rev = [
+    lock_entry_new("json", "file:///r.git", "tag:v1", rev2, "packages/json"),
+    lock_entry_new("json", "file:///r.git", "tag:v2", rev2, "packages/json"),
+  ]
+  mf_check(!lock_entries_equiv(legacy_norm, diff_rev), "different rev breaks lock equivalence")
+
+  // manifest_set_workspace_dependency updates [workspace.dependencies] in place preserving alias.
+  let ws_reg_toml =
+    "[workspace]\nmembers = [\"app\"]\n\n[workspace.dependencies]\nmy_reg = { package = \"json\", git = \"file:///r.git\", tag = \"v1\", version = \"0.1.0\", registry = \"file:///idx\" }\n"
+  let ws_reg_v2 = ManifestDep::{
+    name: "my_reg",
+    package: "json",
+    path: "",
+    git: "file:///r.git",
+    tag: "v2",
+    rev: "",
+    branch: "",
+    subdir: "",
+    registry: "file:///idx",
+    version: "0.2.0",
+    workspace: false,
+    std: false,
+  }
+  let ws_reg_updated = manifest_set_workspace_dependency(ws_reg_toml, ws_reg_v2)
+  mf_check(
+    mf_has(ws_reg_updated, "[workspace.dependencies]") &&
+    mf_has(ws_reg_updated, "my_reg = { package = \"json\", git = \"file:///r.git\", tag = \"v2\", version = \"0.2.0\", registry = \"file:///idx\" }"),
+    "manifest_set_workspace_dependency preserves alias: " + ws_reg_updated,
+  )
+}
+
+test "manifest: [targets] valid predicates, normalization, OR matching, android_x64 vs linux, errors" {
+  let ok_toml =
+    #|[package]
+    #|name = "demo"
+    #|version = "0.1.0"
+    #|
+    #|[targets]
+    #|"./src\\plat_native.pion" = ["native"]
+    #|"src/plat_wasm.pion" = ["wasm32", "wasm"]
+    #|"src/plat_linux.pion" = ["linux"]
+    #|"src/plat_unix.pion" = ["unix"]
+    #|"src/plat_android.pion" = ["android_x64", "ios"]
+    #|"src/平台.pion" = ["wasm32"]
+  let mf = match parse_pion_toml(ok_toml) {
+    Ok(m) => m
+    Err(e) => panic("expected valid [targets] manifest, got err: " + e)
+  }
+  mf_check(mf.target_rules.length() == 6, "expected 6 target rules")
+  mf_check(manifest_target_file_active(mf.target_rules, "src/平台.pion", "wasm32"), "unicode path matches wasm32")
+  mf_check(!manifest_target_file_active(mf.target_rules, "src/平台.pion", "amd64_sysv"), "unicode path rejects amd64_sysv")
+  mf_check(manifest_target_file_active(mf.target_rules, "src/unlisted.pion", "wasm32"), "unlisted active on wasm32")
+  mf_check(manifest_target_file_active(mf.target_rules, "src/plat_native.pion", "amd64_sysv"), "native matches amd64_sysv")
+  mf_check(!manifest_target_file_active(mf.target_rules, "src/plat_native.pion", "wasm32"), "native rejects wasm32")
+  mf_check(manifest_target_file_active(mf.target_rules, "src/plat_wasm.pion", "wasm32"), "wasm matches wasm32")
+  mf_check(!manifest_target_file_active(mf.target_rules, "src/plat_wasm.pion", "amd64_sysv"), "wasm rejects amd64_sysv")
+  mf_check(manifest_target_file_active(mf.target_rules, "src/plat_linux.pion", "amd64_sysv"), "linux matches amd64_sysv")
+  mf_check(!manifest_target_file_active(mf.target_rules, "src/plat_linux.pion", "android_x64"), "linux MUST NOT match android_x64")
+  mf_check(manifest_target_file_active(mf.target_rules, "src/plat_unix.pion", "android_x64"), "unix matches android_x64")
+  mf_check(manifest_target_file_active(mf.target_rules, "src/plat_unix.pion", "arm64_apple"), "unix matches arm64_apple")
+  mf_check(!manifest_target_file_active(mf.target_rules, "src/plat_unix.pion", "amd64_win"), "unix rejects amd64_win")
+  mf_check(!manifest_target_file_active(mf.target_rules, "src/plat_unix.pion", "arm64_win"), "unix rejects arm64_win")
+  mf_check(manifest_target_file_active(mf.target_rules, "src/plat_native.pion", "arm64_win"), "native matches arm64_win")
+  mf_check(!manifest_target_file_active(mf.target_rules, "src/plat_linux.pion", "arm64_win"), "linux MUST NOT match arm64_win")
+  mf_check(manifest_target_pred_matches("windows", "arm64_win"), "windows matches arm64_win")
+  mf_check(manifest_target_pred_matches("windows", "amd64_win"), "windows matches amd64_win")
+  mf_check(manifest_target_pred_is_valid("arm64_win"), "arm64_win is a valid exact predicate")
+  mf_check(!manifest_target_file_active(mf.target_rules, "src/plat_unix.pion", "wasm32"), "unix rejects wasm32")
+  mf_check(manifest_target_file_active(mf.target_rules, "src/plat_android.pion", "android_x64"), "OR matches android_x64")
+  mf_check(manifest_target_file_active(mf.target_rules, "src/plat_android.pion", "ios_arm64"), "OR matches ios_arm64")
+  mf_check(!manifest_target_file_active(mf.target_rules, "src/plat_android.pion", "amd64_sysv"), "OR rejects amd64_sysv")
+
+  // Error cases: empty array, unknown predicate, empty path, absolute path, parent traversal
+  let bad_cases : Array[String] = [
+    "[package]\nname = \"a\"\n[targets]\n\"src/a.pion\" = []\n",
+    "[package]\nname = \"a\"\n[targets]\n\"src/a.pion\" = [\"bogus_target\"]\n",
+    "[package]\nname = \"a\"\n[targets]\n\"\" = [\"linux\"]\n",
+    "[package]\nname = \"a\"\n[targets]\n\"/abs/a.pion\" = [\"linux\"]\n",
+    "[package]\nname = \"a\"\n[targets]\n\"../escape.pion\" = [\"linux\"]\n",
+    "[package]\nname = \"a\"\n[targets]\n\"src/../escape.pion\" = [\"linux\"]\n",
+    "[package]\nname = \"a\"\n[targets]\n\"src/a.pion\" = \"native\"\n",
+    "[package]\nname = \"a\"\n[targets]\n\"src/x.pion\" = [\"native\"]\n\"./src/x.pion\" = [\"wasm32\"]\n",
+  ]
+  let mut bi = 0
+  while bi < bad_cases.length() {
+    match parse_pion_toml(bad_cases[bi]) {
+      Ok(_) => panic("expected parse_pion_toml error for bad [targets] case " + bi.to_string())
+      Err(_) => ()
+    }
+    bi = bi + 1
+  }
+}
+
+test "manifest: [link.test] and [link.test.<os>] parsing and unknown-key rejection" {
+  let toml =
+    #|[package]
+    #|name = "sqlite_pkg"
+    #|version = "0.1.0"
+    #|
+    #|[link]
+    #|cc_flags = ["-Iinc"]
+    #|
+    #|[link.test]
+    #|c_sources = ["native/test_sqlite.c"]
+    #|cc_flags = ["-DTEST_ONLY=1"]
+    #|libs = ["sqlite3"]
+    #|objects = ["vendor/libmock.a"]
+    #|
+    #|[link.test.linux]
+    #|libs = ["dl"]
+    #|flags = ["-Wl,--as-needed"]
+    #|
+    #|[link.test.macos]
+    #|frameworks = ["Security"]
+    #|
+    #|[link.test.windows]
+    #|rc_sources = ["assets/test.rc"]
+  let mf = match parse_pion_toml(toml) {
+    Ok(m) => m
+    Err(e) => panic("expected valid [link.test] manifest, got err: " + e)
+  }
+  mf_check(mf.link_common.c_sources.length() == 0, "production link_common c_sources must stay empty")
+  mf_check(mf.link_common.libs.length() == 0, "production link_common libs must stay empty")
+  mf_check(mf.link_test_common.c_sources.length() == 1 && mf.link_test_common.c_sources[0] == "native/test_sqlite.c", "link_test_common c_sources")
+  mf_check(mf.link_test_common.cc_flags.length() == 1 && mf.link_test_common.cc_flags[0] == "-DTEST_ONLY=1", "link_test_common cc_flags")
+  mf_check(mf.link_test_common.libs.length() == 1 && mf.link_test_common.libs[0] == "sqlite3", "link_test_common libs")
+  mf_check(mf.link_test_common.objects.length() == 1 && mf.link_test_common.objects[0] == "vendor/libmock.a", "link_test_common objects")
+  mf_check(mf.link_test_linux.libs.length() == 1 && mf.link_test_linux.libs[0] == "dl", "link_test_linux libs")
+  mf_check(mf.link_test_linux.flags.length() == 1 && mf.link_test_linux.flags[0] == "-Wl,--as-needed", "link_test_linux flags")
+  mf_check(mf.link_test_macos.frameworks.length() == 1 && mf.link_test_macos.frameworks[0] == "Security", "link_test_macos frameworks")
+  mf_check(mf.link_test_windows.rc_sources.length() == 1 && mf.link_test_windows.rc_sources[0] == "assets/test.rc", "link_test_windows rc_sources")
+
+  let bad_test_link =
+    #|[package]
+    #|name = "bad_test_link"
+    #|[link.test]
+    #|bogus_key = ["x"]
+  match parse_pion_toml(bad_test_link) {
+    Ok(_) => panic("expected unknown key error in [link.test]")
+    Err(e) => mf_check(mf_has(e, "unknown key `bogus_key` in [link.test]"), "bad error msg: " + e)
+  }
+
+  let bad_sections = [
+    "[package]\nname = \"a\"\n[link.test.freebsd]\nlibs = [\"x\"]\n",
+    "[package]\nname = \"a\"\n[link.tests]\nlibs = [\"x\"]\n",
+    "[package]\nname = \"a\"\n[link.foo]\nlibs = [\"x\"]\n",
+  ]
+  let mut si = 0
+  while si < bad_sections.length() {
+    match parse_pion_toml(bad_sections[si]) {
+      Ok(_) => panic("expected unknown link section error for case " + si.to_string())
+      Err(e) =>
+        mf_check(
+          mf_has(e, "pion.toml line 3: unknown link section"),
+          "bad unknown section msg: " + e,
+        )
+    }
+    si = si + 1
+  }
+}
+
+///|
+test "dev-dependencies: [dev-dependencies] parsing, validation and in-place edits" {
+  let toml =
+    "[package]\n" +
+    "name = \"app\"\n" +
+    "[dependencies]\n" +
+    "core = { path = \"../core\" }\n" +
+    "[dev-dependencies]\n" +
+    "fixture = { path = \"../fixture\" }\n" +
+    "remote = { git = \"https://example.com/r.git\", tag = \"v1\" }\n" +
+    "shared = { workspace = true }\n"
+  match parse_pion_toml(toml) {
+    Ok(m) => {
+      mf_check(m.deps.length() == 1 && m.deps[0].name == "core", "prod deps")
+      mf_check(m.dev_deps.length() == 3, "3 dev deps")
+      mf_check(m.dev_deps[0].name == "fixture" && m.dev_deps[0].path == "../fixture", "path dev dep")
+      mf_check(manifest_dep_is_git(m.dev_deps[1]) && manifest_dep_ref(m.dev_deps[1]) == "tag:v1", "git dev dep")
+      mf_check(m.dev_deps[2].workspace, "workspace dev dep")
+    }
+    Err(e) => abort("parse_pion_toml failed: " + e)
+  }
+  match parse_pion_toml("[package]\nname = \"a\"\n[dev-dependencies]\nx = { version = \"1\" }\n") {
+    Ok(_) => abort("expected an error for a dev dependency without a source")
+    Err(e) => mf_check(mf_has(e, "pion.toml line 4"), "dev dep error names the line: " + e)
+  }
+  match parse_pion_toml(
+    "[package]\nname = \"a\"\n[dependencies]\nx = { path = \"x\" }\n[dev-dependencies]\nx = { path = \"x\" }\n",
+  ) {
+    Ok(_) => abort("expected an error for a name in both tables")
+    Err(e) =>
+      mf_check(
+        mf_has(e, "pion.toml line 6") &&
+        mf_has(e, "both [dependencies] and [dev-dependencies]"),
+        "both tables: " + e,
+      )
+  }
+  match parse_pion_toml(
+    "[package]\nname = \"a\"\n[dev-dependencies]\nx = { path = \"x\" }\nx = { path = \"y\" }\n",
+  ) {
+    Ok(_) => abort("expected an error for a duplicate dev dependency")
+    Err(e) => mf_check(mf_has(e, "duplicate [dev-dependencies] entry `x`"), "duplicate: " + e)
+  }
+  let base = "[package]\nname = \"a\"\n\n[dependencies]\ncore = { path = \"../core\" }\n"
+  let added = manifest_set_dev_dependency(base, manifest_dep_new("fixture", "../fixture", "", "", "", "", ""))
+  mf_check(
+    added == base + "\n[dev-dependencies]\nfixture = { path = \"../fixture\" }\n",
+    "creates [dev-dependencies]: " + added,
+  )
+  let again = manifest_set_dev_dependency(added, manifest_dep_new("fixture", "../fixture", "", "", "", "", ""))
+  mf_check(again == added, "idempotent")
+  let replaced = manifest_set_dev_dependency(added, manifest_dep_new("fixture", "../fx2", "", "", "", "", ""))
+  mf_check(
+    replaced == base + "\n[dev-dependencies]\nfixture = { path = \"../fx2\" }\n",
+    "replaced in place: " + replaced,
+  )
+  mf_check(manifest_dev_dep_alias("fixture") == "dev:fixture", "dev alias marker")
+  mf_check(!manifest_valid_dep_name(manifest_dev_dep_alias("fixture")), "marker is never a valid dep name")
+}
+
+///|
+test "link.<target>: exact target link & link.test sections" {
+  let toml =
+    #|[package]
+    #|name = "webview_host"
+    #|version = "0.1.0"
+    #|
+    #|[link.windows]
+    #|libs = ["user32"]
+    #|
+    #|[link.amd64_win]
+    #|objects = ["native/webview2/x64/WebView2LoaderStatic.lib"]
+    #|cc_flags = ["-DARCH_X64=1"]
+    #|rc_sources = ["assets/x64.rc"]
+    #|
+    #|[link.arm64_win]
+    #|objects = ["native/webview2/arm64/WebView2LoaderStatic.lib"]
+    #|libs = ["ole32"]
+    #|
+    #|[link.arm64_win]
+    #|c_sources = ["native/arm64_shim.c"]
+    #|cc_flags = ["-DARCH_ARM64=1"]
+    #|
+    #|[link.test.arm64_win]
+    #|objects = ["vendor/arm64/mock.lib"]
+    #|libs = ["advapi32"]
+    #|rc_sources = ["assets/test_arm64.rc"]
+    #|
+    #|[link.test.arm64_win]
+    #|c_sources = ["native/test_arm64.c"]
+    #|flags = ["-Wl,/DEBUG"]
+    #|
+    #|[link.arm64_apple]
+    #|frameworks = ["Metal"]
+    #|
+    #|[link.wasm32]
+    #|flags = ["--export=foo"]
+  let mf = match parse_pion_toml(toml) {
+    Ok(m) => m
+    Err(e) => panic("expected valid [link.<target>] manifest, got err: " + e)
+  }
+  mf_check(mf.link_windows.libs.length() == 1 && mf.link_windows.libs[0] == "user32", "link_windows libs")
+  match mf.link_targets.get("amd64_win") {
+    Some(s) => {
+      mf_check(s.objects.length() == 1 && s.objects[0] == "native/webview2/x64/WebView2LoaderStatic.lib", "amd64_win objects")
+      mf_check(s.cc_flags.length() == 1 && s.cc_flags[0] == "-DARCH_X64=1", "amd64_win cc_flags")
+      mf_check(s.rc_sources.length() == 1 && s.rc_sources[0] == "assets/x64.rc", "amd64_win rc_sources")
+    }
+    None => panic("missing link_targets[amd64_win]")
+  }
+  match mf.link_targets.get("arm64_win") {
+    Some(s) => {
+      mf_check(s.objects.length() == 1 && s.objects[0] == "native/webview2/arm64/WebView2LoaderStatic.lib", "arm64_win objects")
+      mf_check(s.libs.length() == 1 && s.libs[0] == "ole32", "arm64_win libs")
+      mf_check(s.c_sources.length() == 1 && s.c_sources[0] == "native/arm64_shim.c", "repeated arm64_win c_sources")
+      mf_check(s.cc_flags.length() == 1 && s.cc_flags[0] == "-DARCH_ARM64=1", "repeated arm64_win cc_flags")
+    }
+    None => panic("missing link_targets[arm64_win]")
+  }
+  match mf.link_test_targets.get("arm64_win") {
+    Some(s) => {
+      mf_check(s.objects.length() == 1 && s.objects[0] == "vendor/arm64/mock.lib", "test arm64_win objects")
+      mf_check(s.libs.length() == 1 && s.libs[0] == "advapi32", "test arm64_win libs")
+      mf_check(s.rc_sources.length() == 1 && s.rc_sources[0] == "assets/test_arm64.rc", "test arm64_win rc_sources")
+      mf_check(s.c_sources.length() == 1 && s.c_sources[0] == "native/test_arm64.c", "repeated test arm64_win c_sources")
+      mf_check(s.flags.length() == 1 && s.flags[0] == "-Wl,/DEBUG", "repeated test arm64_win flags")
+    }
+    None => panic("missing link_test_targets[arm64_win]")
+  }
+  match mf.link_targets.get("arm64_apple") {
+    Some(s) => mf_check(s.frameworks.length() == 1 && s.frameworks[0] == "Metal", "arm64_apple frameworks")
+    None => panic("missing link_targets[arm64_apple]")
+  }
+  match mf.link_targets.get("wasm32") {
+    Some(s) => mf_check(s.flags.length() == 1 && s.flags[0] == "--export=foo", "wasm32 flags")
+    None => panic("missing link_targets[wasm32]")
+  }
+
+  // All 12 exact targets must be accepted in both [link.<target>] and [link.test.<target>].
+  let all_targets = [
+    "arm64_apple", "amd64_apple", "amd64_sysv", "amd64_win", "arm64_win",
+    "arm64", "rv64", "ios_arm64", "ios_sim_arm64", "android_arm64",
+    "android_x64", "wasm32",
+  ]
+  let mut ti = 0
+  while ti < all_targets.length() {
+    let t = all_targets[ti]
+    let doc = "[package]\nname = \"t\"\n[link." + t + "]\nlibs = [\"a\"]\n[link.test." + t + "]\nlibs = [\"b\"]\n"
+    match parse_pion_toml(doc) {
+      Ok(m) => {
+        match m.link_targets.get(t) {
+          Some(s) => mf_check(s.libs.length() == 1 && s.libs[0] == "a", "target " + t + " prod")
+          None => panic("missing prod spec for " + t)
+        }
+        match m.link_test_targets.get(t) {
+          Some(s) => mf_check(s.libs.length() == 1 && s.libs[0] == "b", "target " + t + " test")
+          None => panic("missing test spec for " + t)
+        }
+      }
+      Err(e) => panic("expected valid target section for " + t + ", got: " + e)
+    }
+    ti = ti + 1
+  }
+
+  // Unknown keys inside [link.<target>] and [link.test.<target>] report line + section.
+  match parse_pion_toml("[package]\nname = \"a\"\n[link.arm64_win]\nbogus = [\"x\"]\n") {
+    Ok(_) => panic("expected unknown key error in [link.arm64_win]")
+    Err(e) =>
+      mf_check(
+        mf_has(e, "pion.toml line 4") &&
+        mf_has(e, "unknown key `bogus` in [link.arm64_win]"),
+        "bad unknown key msg: " + e,
+      )
+  }
+  match parse_pion_toml("[package]\nname = \"a\"\n[link.test.arm64_win]\nbogus = [\"x\"]\n") {
+    Ok(_) => panic("expected unknown key error in [link.test.arm64_win]")
+    Err(e) =>
+      mf_check(
+        mf_has(e, "pion.toml line 4") &&
+        mf_has(e, "unknown key `bogus` in [link.test.arm64_win]"),
+        "bad unknown key msg: " + e,
+      )
+  }
+
+  // Group predicates (native/unix) and malformed suffixes must be rejected.
+  let bad_target_sections = [
+    "[package]\nname = \"a\"\n[link.native]\nlibs = [\"x\"]\n",
+    "[package]\nname = \"a\"\n[link.unix]\nlibs = [\"x\"]\n",
+    "[package]\nname = \"a\"\n[link.test.native]\nlibs = [\"x\"]\n",
+    "[package]\nname = \"a\"\n[link.test.unix]\nlibs = [\"x\"]\n",
+    "[package]\nname = \"a\"\n[link.]\nlibs = [\"x\"]\n",
+    "[package]\nname = \"a\"\n[link.test.]\nlibs = [\"x\"]\n",
+    "[package]\nname = \"a\"\n[link.arm64_win.extra]\nlibs = [\"x\"]\n",
+    "[package]\nname = \"a\"\n[link.x86_64]\nlibs = [\"x\"]\n",
+  ]
+  let mut bi = 0
+  while bi < bad_target_sections.length() {
+    match parse_pion_toml(bad_target_sections[bi]) {
+      Ok(_) => panic("expected unknown link section error for target case " + bi.to_string())
+      Err(e) =>
+        mf_check(
+          mf_has(e, "pion.toml line 3: unknown link section"),
+          "bad unknown target section msg: " + e,
+        )
+    }
+    bi = bi + 1
+  }
+}
+
+///|
+test "pkg_git_repo_key_equivalence" {
+  let k_https = pkg_git_repo_key("https://github.com/AFK-surf/invar.git")
+  mf_check(k_https == "net:github.com/afk-surf/invar", "https github key: " + k_https)
+  mf_check(
+    pkg_git_repo_key("https://GitHub.com/AFK-surf/invar/") == k_https,
+    "github host/path case + trailing slash",
+  )
+  mf_check(
+    pkg_git_repo_key("https://github.com:443/afk-surf/invar.git/") == k_https,
+    "github default :443 + .git/",
+  )
+  mf_check(
+    pkg_git_repo_key("git@github.com:AFK-surf/invar.git") == k_https,
+    "scp git@github.com matches https",
+  )
+  mf_check(
+    pkg_git_repo_key("git@GitHub.com:/AFK-surf/invar") == k_https,
+    "scp leading slash + no .git matches https",
+  )
+  mf_check(
+    pkg_git_repo_key("ssh://git@github.com:22/AFK-surf/invar.GIT") == k_https,
+    "ssh://:22 + .GIT matches https",
+  )
+  mf_check(
+    pkg_git_repo_key("http://user:tok@github.com:80/AFK-surf/invar") == k_https,
+    "http:// userinfo + :80 matches https",
+  )
+  mf_check(
+    pkg_git_repo_key("https://github.com/AFK-surf/pion-packages.git") != k_https,
+    "distinct repo differs",
+  )
+  // Self-hosted unknown host: lowercases host, keeps custom port and path case.
+  let k_corp = pkg_git_repo_key("https://git.corp.internal:8443/Team/Repo.git")
+  mf_check(
+    k_corp == "net:git.corp.internal:8443/Team/Repo",
+    "self-hosted key: " + k_corp,
+  )
+  mf_check(
+    pkg_git_repo_key("https://GIT.CORP.INTERNAL:8443/Team/Repo/") == k_corp,
+    "self-hosted host case + trailing slash",
+  )
+  mf_check(
+    pkg_git_repo_key("https://git.corp.internal:8443/team/repo") != k_corp,
+    "self-hosted preserves path case",
+  )
+  mf_check(
+    pkg_git_repo_key("https://git.corp.internal:9443/Team/Repo") != k_corp,
+    "self-hosted preserves distinct port",
+  )
+  // file:// and local paths
+  mf_check(
+    pkg_git_repo_key("file:///tmp/repo.git/") == "file:/tmp/repo",
+    "file:// strips .git/",
+  )
+  mf_check(
+    pkg_git_repo_key("file://localhost/tmp/repo") == "file:/tmp/repo",
+    "file://localhost matches file:///",
+  )
+  mf_check(
+    pkg_git_repo_key("/tmp/repo.git") == "file:/tmp/repo",
+    "bare posix path matches file://",
+  )
+  mf_check(
+    pkg_git_repo_key("C:/work/repo.git") == "file:C:/work/repo",
+    "windows drive path is not misparsed as scp",
+  )
+}
+
+///|
+test "std deps: { std = true } parsing, aliases, exclusivity and workspace inheritance" {
+  let toml =
+    "[package]\nname = \"app\"\n\n" +
+    "[dependencies]\n" +
+    "os = { std = true }\n" +
+    "sjson = { package = \"json\", std = true }\n" +
+    "http = { std = false, path = \"../http\" }\n"
+  match parse_pion_toml(toml) {
+    Ok(m) => {
+      mf_check(m.deps.length() == 3, "3 deps")
+      mf_check(m.deps[0].std && m.deps[0].name == "os" && m.deps[0].path == "", "std os")
+      mf_check(!manifest_dep_is_git(m.deps[0]), "std dep is not git")
+      mf_check(m.deps[1].std && manifest_dep_pkg_name(m.deps[1]) == "json", "aliased std json")
+      mf_check(!m.deps[2].std && m.deps[2].path == "../http", "std = false keeps path")
+      mf_check(format_dep_inline(m.deps[0]) == "{ std = true }", "format std dep")
+      mf_check(
+        format_dep_inline(m.deps[1]) == "{ package = \"json\", std = true }",
+        "format aliased std dep: " + format_dep_inline(m.deps[1]),
+      )
+      mf_check(
+        manifest_set_dependency("[package]\nname = \"app\"\n\n[dependencies]\n", m.deps[0]) ==
+        "[package]\nname = \"app\"\n\n[dependencies]\nos = { std = true }\n",
+        "pionc add --std writes { std = true }",
+      )
+    }
+    Err(e) => abort("std deps parse failed: " + e)
+  }
+  // std = true never combines with another source; every error has the line.
+  let bad : Array[String] = [
+    "os = { std = true, path = \"../os\" }",
+    "os = { std = true, git = \"https://example.com/pion.git\" }",
+    "os = { std = true, git = \"https://example.com/pion.git\", subdir = \"std/os\" }",
+    "os = { std = true, registry = \"file:///idx.git\" }",
+    "os = { std = true, version = \"0.1.0\" }",
+    "os = { std = true, workspace = true }",
+    "os = { std = \"yes\" }",
+    "os = { std = false }",
+    "os = { package = \"a/b\", std = true }",
+  ]
+  let mut i = 0
+  while i < bad.length() {
+    match parse_pion_toml("[package]\nname = \"s\"\n[dependencies]\n" + bad[i] + "\n") {
+      Ok(_) => abort("expected error for: " + bad[i])
+      Err(e) => mf_check(mf_has(e, "pion.toml line 4"), "error has line 4: " + e)
+    }
+    i = i + 1
+  }
+  match parse_pion_toml("[package]\nname = \"s\"\n[dependencies]\nos = { std = true, tag = \"v1\" }\n") {
+    Ok(_) => abort("std + tag must fail")
+    Err(e) => mf_check(mf_has(e, "cannot combine `std = true`"), "std exclusivity message: " + e)
+  }
+  // [workspace.dependencies] may declare std deps; members inherit them.
+  let ws_toml = "[workspace]\nmembers = [\"a\"]\n[workspace.dependencies]\nos = { std = true }\n"
+  match parse_pion_toml(ws_toml) {
+    Ok(ws) => {
+      let member_dep = ManifestDep::{
+        ..manifest_dep_new("os", "", "", "", "", "", ""),
+        workspace: true,
+      }
+      match manifest_resolve_ws_dep(member_dep, "/ws", "/ws/a", ws.workspace_deps) {
+        Ok(d) => mf_check(d.std && !d.workspace && d.name == "os" && d.path == "", "inherited std dep")
+        Err(e) => abort("inherit std dep: " + e)
+      }
+      let alias_dep = ManifestDep::{
+        ..manifest_dep_new("my_os", "", "", "", "", "", ""),
+        package: "os",
+        workspace: true,
+      }
+      match manifest_resolve_ws_dep(alias_dep, "/ws", "/ws/a", ws.workspace_deps) {
+        Ok(d) => mf_check(d.std && d.name == "my_os" && manifest_dep_pkg_name(d) == "os", "aliased inherit")
+        Err(e) => abort("inherit aliased std dep: " + e)
+      }
+    }
+    Err(e) => abort("ws std deps parse failed: " + e)
+  }
+  mf_check(pkg_source_id_std("os") == "std|os", "std source id")
+  mf_check(pkg_source_id_std("./http/") == "std|http", "std source id normalized")
+  mf_check(
+    pkg_canon_id("os", pkg_source_id_std("os"), false) == "os__" + slice_str(cas_sha256_hex("std|os"), 0, 8),
+    "std canon id hashes only std|<name>",
+  )
+}
+
+///|
+test "workspace default-members: parsing, dedup, empty/duplicate/type errors" {
+  // Omitted default-members leaves has_workspace_default_members == false.
+  match parse_pion_toml("[workspace]\nmembers = [\"a\", \"b\"]\n") {
+    Ok(m) => {
+      mf_check(m.is_workspace, "is_workspace")
+      mf_check(!m.has_workspace_default_members, "omitted flag false")
+      mf_check(m.workspace_default_members.length() == 0, "omitted array empty")
+    }
+    Err(e) => abort("omitted default-members parse failed: " + e)
+  }
+  // Normal multiline parsing + deduplication preserving first-seen order.
+  let ok_toml =
+    "[workspace]\n" +
+    "members = [\"a\", \"b\", \"c\"]\n" +
+    "default-members = [\n" +
+    "  \"a\",\n" +
+    "  \"b\",\n" +
+    "  \"a\",\n" +
+    "]\n"
+  match parse_pion_toml(ok_toml) {
+    Ok(m) => {
+      mf_check(m.has_workspace_default_members, "has_workspace_default_members true")
+      mf_check(
+        m.workspace_default_members.length() == 2 &&
+        m.workspace_default_members[0] == "a" &&
+        m.workspace_default_members[1] == "b",
+        "deduped default-members",
+      )
+    }
+    Err(e) => abort("valid default-members parse failed: " + e)
+  }
+  // Empty array must fail-closed with line number.
+  match parse_pion_toml("[workspace]\nmembers = [\"a\"]\ndefault-members = []\n") {
+    Ok(_) => abort("empty default-members must fail")
+    Err(e) =>
+      mf_check(
+        mf_has(e, "pion.toml line 3") && mf_has(e, "default-members must not be empty"),
+        "empty default-members error: " + e,
+      )
+  }
+  // Empty string entry must fail-closed with line number.
+  match parse_pion_toml("[workspace]\nmembers = [\"a\"]\ndefault-members = [\"\"]\n") {
+    Ok(_) => abort("empty entry in default-members must fail")
+    Err(e) =>
+      mf_check(
+        mf_has(e, "pion.toml line 3") && mf_has(e, "must not be empty"),
+        "empty entry error: " + e,
+      )
+  }
+  // Duplicate default-members key must fail-closed with line number.
+  match
+    parse_pion_toml(
+      "[workspace]\nmembers = [\"a\", \"b\"]\ndefault-members = [\"a\"]\ndefault-members = [\"b\"]\n",
+    )
+  {
+    Ok(_) => abort("duplicate default-members must fail")
+    Err(e) =>
+      mf_check(
+        mf_has(e, "pion.toml line 4") && mf_has(e, "duplicate key `default-members`"),
+        "duplicate default-members error: " + e,
+      )
+  }
+  // Non-string / non-array value must fail-closed with line number.
+  match parse_pion_toml("[workspace]\nmembers = [\"a\"]\ndefault-members = \"a\"\n") {
+    Ok(_) => abort("string default-members must fail")
+    Err(e) => mf_check(mf_has(e, "pion.toml line 3"), "non-array default-members error: " + e)
+  }
+  match parse_pion_toml("[workspace]\nmembers = [\"a\"]\ndefault-members = [123]\n") {
+    Ok(_) => abort("non-string item in default-members must fail")
+    Err(e) => mf_check(mf_has(e, "pion.toml line 3"), "non-string item error: " + e)
+  }
+  // Unknown key in [workspace] still rejected fail-closed.
+  match parse_pion_toml("[workspace]\nmembers = [\"a\"]\ndefault_members = [\"a\"]\n") {
+    Ok(_) => abort("unknown underscore key default_members must fail")
+    Err(e) =>
+      mf_check(
+        mf_has(e, "pion.toml line 3") && mf_has(e, "unknown key `default_members`"),
+        "unknown key error: " + e,
+      )
+  }
+}
+
+///|
+test "prebuilt: [prebuilt.<name>.<target>] and [link.dep.<pkg>] prebuilt" {
+  let sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  let head = "[package]\nname = \"zl\"\n"
+  let good = "url = \"https://example.com/z.tgz\"\nsha256 = \"" + sha + "\"\n"
+  let mf = match
+    parse_pion_toml(
+      head + "[prebuilt.full.arm64_apple]\n" + good + "[prebuilt.full.amd64_win]\n" + good +
+      "objects = [\"lib/z.lib\"]\n[link.dep.a]\nprebuilt = \"full\"\n[link.dep.a.macos]\nprebuilt = \"none\"\n" +
+      "[link.dep.a.amd64_apple]\nprebuilt = \"slim\"\ncc_flags = [\"-DX\"]\n",
+    )
+  {
+    Ok(m) => m
+    Err(e) => panic("expected a valid manifest: " + e)
+  }
+  mf_check(mf.prebuilts.length() == 2 && mf.prebuilts[0].objects is None && mf.prebuilts[1].target == "amd64_win", "sections")
+  mf_check(mf.prebuilts[1].objects is Some(o) && o.length() == 1 && mf.prebuilts[1].sha256 == sha, "objects and sha256")
+  let c = mf.link_dep_prebuilt
+  mf_check(manifest_link_dep_prebuilt(c, "a", "linux", "arm64") == "full", "plain section")
+  mf_check(manifest_link_dep_prebuilt(c, "a", "macos", "arm64_apple") == "none", "the OS wins over the plain section")
+  mf_check(manifest_link_dep_prebuilt(c, "a", "macos", "amd64_apple") == "slim", "the target wins over the OS")
+  mf_check(manifest_link_dep_prebuilt(c, "b", "macos", "amd64_apple") == "", "another package")
+  let bad = [
+    ("[prebuilt.none.arm64]\n" + good, "`none` is reserved"),
+    ("[prebuilt.full]\n" + good, "exact native --target"),
+    ("[prebuilt.full.linux]\n" + good, "exact native --target"),
+    ("[prebuilt.full.wasm32]\n" + good, "exact native --target"),
+    ("[prebuilt.full.arm64]\n" + good + "[prebuilt.full.arm64]\n" + good, "duplicate"),
+    ("[prebuilt.full.arm64]\nurl = \"https://example.com/z\"\n", "needs both"),
+    ("[prebuilt.full.arm64]\nurl = \"ftp://example.com/z\"\n", "must start with"),
+    ("[prebuilt.full.arm64]\nurl = \"http://example.com/z\"\n", "must start with"),
+    ("[prebuilt.full.arm64]\nurl = \"file:////host/share/z\"\n", "names a file of this machine"),
+    ("[prebuilt.full.arm64]\nurl = \"file://host/share/z\"\n", "names a file of this machine"),
+    ("[prebuilt.full.arm64]\nurl = \"file:///a/..//host/z\"\n", "names a file of this machine"),
+    ("[prebuilt.full.arm64]\nurl = \"file:///%2Fhost/share/z\"\n", "names a file of this machine"),
+    ("[prebuilt.full.arm64]\nurl = \"file:///%5c%5Chost/z\"\n", "names a file of this machine"),
+    ("[prebuilt.full.arm64]\nurl = \"file:///%3f%3F/UNC/host/z\"\n", "names a file of this machine"),
+    ("[prebuilt.full.arm64]\nurl = \"file:///\\\\\\\\host/z\"\n", "names a file of this machine"),
+    ("[prebuilt.full.arm64]\nsha256 = \"ABC\"\n", "64 lowercase hex"),
+    ("[prebuilt.full.arm64]\nsize = \"1\"\n", "unknown key `size`"),
+    ("[prebuilt.full.arm64]\nobjects = [\"lib/../../z.a\"]\n", "inside the archive"),
+    ("[prebuilt.full.arm64]\nobjects = [\"/z.a\"]\n", "inside the archive"),
+    ("[prebuilt.full.arm64]\nobjects = []\n", "must not be empty"),
+    ("[link.dep.a]\nprebuilt = \"\"\n", "name of a prebuilt"),
+  ]
+  for b in bad {
+    match parse_pion_toml(head + b.0) {
+      Ok(_) => panic("accepted: " + b.0)
+      Err(e) => mf_check(mf_has(e, "pion.toml line ") && mf_has(e, b.1), "message for " + b.0 + ": " + e)
+    }
+  }
+}
+
+///|
+test "link.dep: [link.dep.<pkg>] / .<os> / .<target> cc_flags" {
+  let toml = "[package]\nname = \"app\"\n" +
+    "[link.dep.sqlite]\ncc_flags = [\"-DPION_SQLITE_EXTERNAL\", \"-Iinc\"]\n" +
+    "[link.dep.sqlite.android]\ncc_flag = \"-DA=1\"\n" +
+    "[link.dep.sqlite.android_arm64]\ncc_flags = [\"-DT=1\"]\n" +
+    "[link.dep.linux]\ncc_flags = [\"-DL=1\"]\n" +
+    "[link.dep.linux.linux]\ncc_flags = [\"-DLL=1\"]\n" +
+    "[link.dep.test]\ncc_flag = \"-DTT=1\"\n" +
+    "[link.dep.sqlite]\ncc_flags = [\"-DAGAIN=1\"]\n"
+  let mf = match parse_pion_toml(toml) {
+    Ok(m) => m
+    Err(e) => panic("expected valid [link.dep.*] manifest, got err: " + e)
+  }
+  let f = mf.link_dep_cc_flags
+  mf_check(f.length() == 6, "link.dep key count")
+  match f.get("sqlite") {
+    Some(v) =>
+      mf_check(
+        v.length() == 3 &&
+        v[0] == "-DPION_SQLITE_EXTERNAL" &&
+        v[1] == "-Iinc" &&
+        v[2] == "-DAGAIN=1",
+        "repeated [link.dep.sqlite] appends in file order",
+      )
+    None => panic("missing link.dep sqlite")
+  }
+  let all = manifest_link_dep_flags(f, "sqlite", "android", "android_arm64")
+  mf_check(
+    all.length() == 5 &&
+    all[0] == "-DPION_SQLITE_EXTERNAL" &&
+    all[3] == "-DA=1" &&
+    all[4] == "-DT=1",
+    "common -> os -> target order",
+  )
+  mf_check(manifest_link_dep_flags(f, "sqlite", "linux", "amd64_sysv").length() == 3, "sqlite on linux")
+  let lin = manifest_link_dep_flags(f, "linux", "linux", "amd64_sysv")
+  mf_check(lin.length() == 2 && lin[0] == "-DL=1" && lin[1] == "-DLL=1", "package named linux")
+  let tt = manifest_link_dep_flags(f, "test", "macos", "arm64_apple")
+  mf_check(tt.length() == 1 && tt[0] == "-DTT=1", "package named test")
+  mf_check(manifest_link_dep_flags(f, "other", "linux", "amd64_sysv").length() == 0, "unrelated package")
+  mf_check(manifest_link_dep_flags(Map([]), "sqlite", "linux", "amd64_sysv").length() == 0, "empty map")
+  // Every os and every exact target is a valid selector.
+  let sels = [
+    "macos", "linux", "ios", "android", "windows", "wasm", "arm64_apple",
+    "amd64_apple", "amd64_sysv", "amd64_win", "arm64_win", "arm64", "rv64",
+    "ios_arm64", "ios_sim_arm64", "android_arm64", "android_x64", "wasm32",
+  ]
+  let mut si = 0
+  while si < sels.length() {
+    let doc = "[package]\nname = \"t\"\n[link.dep.d." + sels[si] + "]\ncc_flags = [\"-DX\"]\n"
+    match parse_pion_toml(doc) {
+      Ok(m) => mf_check(m.link_dep_cc_flags.contains("d." + sels[si]), "selector " + sels[si])
+      Err(e) => panic("expected valid [link.dep.d." + sels[si] + "], got: " + e)
+    }
+    si = si + 1
+  }
+  // Bad sections report the line and the section.
+  let bad = ["link.dep", "link.dep.", "link.dep.foo.", "link.dep.foo.bogus", "link.dep.foo.android.extra", "link.dep.9x"]
+  let mut bi = 0
+  while bi < bad.length() {
+    match parse_pion_toml("[package]\nname = \"a\"\n[" + bad[bi] + "]\ncc_flags = [\"-DX\"]\n") {
+      Ok(_) => panic("expected error for [" + bad[bi] + "]")
+      Err(e) =>
+        mf_check(
+          mf_has(e, "pion.toml line 3") &&
+          mf_has(e, "unknown link section `[" + bad[bi] + "]`"),
+          "bad section msg: " + e,
+        )
+    }
+    bi = bi + 1
+  }
+  // Only `cc_flags` / `cc_flag` are allowed.
+  let keys = ["libs", "c_sources", "flags", "bogus"]
+  let mut ki = 0
+  while ki < keys.length() {
+    match parse_pion_toml("[package]\nname = \"a\"\n[link.dep.d.linux]\n" + keys[ki] + " = [\"x\"]\n") {
+      Ok(_) => panic("expected unknown key error for " + keys[ki])
+      Err(e) =>
+        mf_check(
+          mf_has(e, "pion.toml line 4") &&
+          mf_has(e, "unknown key `" + keys[ki] + "` in [link.dep.d.linux]"),
+          "bad key msg: " + e,
+        )
+    }
+    ki = ki + 1
+  }
+  // A virtual workspace root has no package to own them.
+  match parse_pion_toml("[workspace]\nmembers = [\"a\"]\n\n[link.dep.d]\ncc_flags = [\"-DX\"]\n") {
+    Ok(_) => panic("expected virtual workspace root error")
+    Err(e) =>
+      mf_check(
+        mf_has(e, "pion.toml line 4") &&
+        mf_has(e, "`[link.dep.*]` in a virtual workspace root"),
+        "virtual root msg: " + e,
+      )
+  }
+  // A workspace root with a [package] may declare them.
+  match parse_pion_toml("[workspace]\nmembers = [\"a\"]\n[package]\nname = \"r\"\n[link.dep.d]\ncc_flags = [\"-DX\"]\n") {
+    Ok(m) => mf_check(m.link_dep_cc_flags.contains("d"), "root package link.dep")
+    Err(e) => panic("expected root package [link.dep.d] ok, got: " + e)
+  }
+}
+
+///|
+test "isolated reruns preserve clean reports and annotate only recovered tests" {
+  let names = ["clean", "retry", "exit", "bad"]
+  let oks = [true, true, true, false]
+  let outputs = ["", "", "", "oops"]
+  let pkgs = ["p", "p", "p", "p"]
+  let us = [1000L, 2000L, 3000L, 4000L]
+  for ws in [false, true] {
+    for timed in [false, true] {
+      let clean = format_runner_test_report_json(
+        ["p"], pkgs, names, oks, 1, outputs, timed, us, 5L, 6L,
+        [0, 0, 0, 1], [], [], workspace=ws,
+      )
+      let original = if ws {
+        if timed {
+          format_workspace_test_report_json_with_outputs_timings(["p"], pkgs, names, oks, 1, outputs, us, 5L, 6L)
+        } else {
+          format_workspace_test_report_json_with_outputs(["p"], pkgs, names, oks, 1, outputs)
+        }
+      } else if timed {
+        format_test_report_json_with_outputs_timings(names, oks, outputs, us, 5L, 6L)
+      } else {
+        format_test_report_json_with_outputs(names, oks, outputs)
+      }
+      mf_check(clean == original, "unchanged report: " + clean)
+      let report = format_runner_test_report_json(
+        ["p"], pkgs, names, oks, 1, outputs, timed, us, 5L, 6L,
+        [0, 1, 2, 1], [-1, 1, 0, 2], [0L, 7L, 0L, 9L], workspace=ws,
+      )
+      mf_check(mf_has(report, "\"failed\":1,\"isolated_reruns\":2,"), report)
+      let retry_ms = if timed { ",\"isolated_rerun_ms\":7," } else { "}" }
+      let exit_ms = if timed { ",\"isolated_rerun_ms\":0," } else { "}" }
+      mf_check(mf_has(report, "\"name\":\"retry\",\"ok\":true,\"isolated_rerun\":true,\"batch_fail\":\"failed\",\"batch_prior_tests\":1" + retry_ms), report)
+      mf_check(mf_has(report, "\"name\":\"exit\",\"ok\":true,\"isolated_rerun\":true,\"batch_fail\":\"early_exit\",\"batch_prior_tests\":0" + exit_ms), report)
+      mf_check(mf_has(report, "\"isolated_rerun_ms\"") == timed, report)
+      let tail = if timed { ",\"duration_us\":" } else { "}" }
+      mf_check(mf_has(report, "\"name\":\"clean\",\"ok\":true" + tail), report)
+      mf_check(mf_has(report, "\"name\":\"bad\",\"ok\":false,\"output\":\"oops\"" + tail), report)
+      // Replay fields: names only when they match the count, the error when not empty.
+      let lsb = StringBuilder()
+      for i in 0..<600 {
+        lsb.write_string("x")
+      }
+      let long_err = lsb.to_string()
+      let named = format_runner_test_report_json(
+        ["p"], pkgs, names, oks, 1, outputs, timed, us, 5L, 6L,
+        [0, 1, 2, 1], [-1, 1, 0, 2], [0L, 7L, 0L, 9L], workspace=ws,
+        iso_prior_names=[[], ["clean"], ["zz"], []], iso_err=["", "pion panic at t.pion:3: x", long_err, "lost"],
+      )
+      mf_check(mf_has(named, "\"batch_prior_tests\":1,\"batch_prior\":[\"clean\"],\"batch_error\":\"pion panic at t.pion:3: x\"" + retry_ms), named)
+      // A name list that disagrees with the count is left out; the error is cut to 512 bytes.
+      mf_check(mf_has(named, "\"batch_prior_tests\":0,\"batch_error\":\"" + slice_str(long_err, 0, 512) + "\"" + exit_ms), named)
+      // A test that did not recover carries no replay fields.
+      mf_check(!mf_has(named, "lost"), named)
+      // A batch that failed at exit blames no test: no prior tests, only the error.
+      let at_exit = format_runner_test_report_json(
+        ["p"], pkgs, names, oks, 1, outputs, timed, us, 5L, 6L,
+        [3, 3, 3, 3], [-1, -1, -1, -1], [0L, 7L, 0L, 9L], workspace=ws,
+        iso_prior_names=[["clean", "retry"], [], [], []], iso_err=["", "exit status 9", "", ""],
+      )
+      mf_check(mf_has(at_exit, "\"isolated_reruns\":3,") && !mf_has(at_exit, "batch_prior"), at_exit)
+      mf_check(mf_has(at_exit, "\"name\":\"retry\",\"ok\":true,\"isolated_rerun\":true,\"batch_fail\":\"exit\",\"batch_error\":\"exit status 9\"" + retry_ms), at_exit)
+      mf_check(runner_utf8_prefix("a\u{e9}", 2) == "a" && runner_utf8_prefix("ab", 5) == "ab", "utf8 prefix")
+    }
+  }
+}
+
+///|
+test "[native] allow_deps parsing and LinkSpec native trigger detection" {
+  // Normal package root (deduplicates repeated entries in first-seen order).
+  let ok_pkg =
+    #|[package]
+    #|name = "app"
+    #|version = "0.1.0"
+    #|
+    #|[native]
+    #|allow_deps = ["ext_a", "ext_b", "ext_a"]
+  match parse_pion_toml(ok_pkg) {
+    Ok(m) => {
+      mf_check(m.native_allow_deps.length() == 2, "deduped allow_deps length")
+      mf_check(m.native_allow_deps[0] == "ext_a" && m.native_allow_deps[1] == "ext_b", "deduped allow_deps order")
+    }
+    Err(e) => panic("expected valid [native] on package root, got: " + e)
+  }
+
+  // Virtual workspace root (no [package]) is allowed to declare [native].
+  let ok_ws =
+    #|[workspace]
+    #|members = ["crates/app"]
+    #|
+    #|[native]
+    #|allow_deps = [
+    #|  "sqlite_ext",
+    #|  "zlib_ext",
+    #|]
+  match parse_pion_toml(ok_ws) {
+    Ok(m) => {
+      mf_check(m.is_workspace && m.name.length() == 0, "virtual workspace root")
+      mf_check(m.native_allow_deps.length() == 2 && m.native_allow_deps[0] == "sqlite_ext" && m.native_allow_deps[1] == "zlib_ext", "virtual ws allow_deps")
+    }
+    Err(e) => panic("expected valid [native] on virtual workspace root, got: " + e)
+  }
+
+  // Empty allow_deps list is valid.
+  match parse_pion_toml("[package]\nname = \"app\"\n[native]\nallow_deps = []\n") {
+    Ok(m) => mf_check(m.native_allow_deps.length() == 0, "empty allow_deps")
+    Err(e) => panic("expected empty allow_deps to parse, got: " + e)
+  }
+
+  // Reject wildcards, invalid names, empty strings, unknown keys, non-arrays, duplicate keys.
+  let bad_cases : Array[(String, String)] = [
+    ("[package]\nname = \"a\"\n[native]\nallow_deps = [\"*\"]\n", "wildcard"),
+    ("[package]\nname = \"a\"\n[native]\nallow_deps = [\"ext_*\"]\n", "wildcard"),
+    ("[package]\nname = \"a\"\n[native]\nallow_deps = [\"\"]\n", "invalid package name"),
+    ("[package]\nname = \"a\"\n[native]\nallow_deps = [\"bad/name\"]\n", "invalid package name"),
+    ("[package]\nname = \"a\"\n[native]\nother = [\"x\"]\n", "unknown key"),
+    ("[package]\nname = \"a\"\n[native]\nallow_deps = \"ext_a\"\n", "string array"),
+    ("[package]\nname = \"a\"\n[native]\nallow_deps = [\"a\"]\nallow_deps = [\"b\"]\n", "duplicate key"),
+    ("[package]\nname = \"a\"\n[native]\nallow_deps = [\"a\"]\n[native]\nallow_deps = [\"b\"]\n", "duplicate key"),
+  ]
+  let mut bi = 0
+  while bi < bad_cases.length() {
+    let (doc, needle) = bad_cases[bi]
+    match parse_pion_toml(doc) {
+      Ok(_) => panic("expected parse error containing `" + needle + "` for:\n" + doc)
+      Err(e) => mf_check(mf_has(e, needle), "expected `" + needle + "` in: " + e)
+    }
+    bi = bi + 1
+  }
+
+  // LinkSpec native trigger detection checks all 9 fields, target tables, test tables, and link.dep.*.
+  let empty_node = pkg_node_input_new("ext", "/tmp/ext", [], [], [])
+  mf_check(pkg_node_link_native_reasons(empty_node, true).length() == 0, "empty node has no triggers")
+
+  let full_spec = LinkSpec::{
+    libs: ["z"],
+    frameworks: ["CoreFoundation"],
+    search_paths: ["./lib"],
+    rpaths: ["@loader_path"],
+    objects: ["a.o"],
+    flags: ["-Wl,--as-needed"],
+    c_sources: ["c.c"],
+    cc_flags: ["-O2"],
+    rc_sources: ["r.rc"],
+  }
+  let all_reasons : Array[String] = []
+  link_spec_native_reasons(full_spec, "[link]", all_reasons)
+  mf_check(all_reasons.length() == 9, "all 9 LinkSpec fields trigger")
+
+  let mf_node_src =
+    #|[package]
+    #|name = "ext"
+    #|
+    #|[link.amd64_sysv]
+    #|flags = ["-lm"]
+    #|
+    #|[link.test]
+    #|libs = ["dl"]
+    #|
+    #|[link.dep.other]
+    #|cc_flags = ["-DFOO=1"]
+  let mf_node = match parse_pion_toml(mf_node_src) {
+    Ok(m) => m
+    Err(e) => panic("unexpected parse err: " + e)
+  }
+  let probe_node = PkgNodeInput::{
+    ..empty_node,
+    link_targets: mf_node.link_targets,
+    link_test_common: mf_node.link_test_common,
+    link_dep_cc_flags: mf_node.link_dep_cc_flags,
+  }
+  let prod_reasons = pkg_node_link_native_reasons(probe_node, false)
+  mf_check(
+    prod_reasons.length() == 2 &&
+    prod_reasons[0] == "[link.amd64_sysv].flags" &&
+    prod_reasons[1] == "[link.dep.other].cc_flags",
+    "prod reasons should exclude link.test",
+  )
+  let test_reasons = pkg_node_link_native_reasons(probe_node, true)
+  mf_check(
+    test_reasons.length() == 3 &&
+    test_reasons[0] == "[link.amd64_sysv].flags" &&
+    test_reasons[1] == "[link.test].libs" &&
+    test_reasons[2] == "[link.dep.other].cc_flags",
+    "test reasons should include link.test",
+  )
+}
+
+///|
+test "manifest unsafe policy validates modes and applies to source views" {
+  let prefix = "[package]\nname = \"unsafe_test\"\n\n[unsafe]\n"
+  match parse_pion_toml(prefix + "check = \"warn\"\nforbid = true\n") {
+    Ok(m) => {
+      assert_eq(manifest_unsafe_suffix(m.unsafe_policy, false), "\n#![forbid_unsafe]\n")
+      assert_eq(manifest_unsafe_suffix(m.unsafe_policy, true), "\n#![warn_unsafe]\n")
+    }
+    Err(msg) => abort(msg)
+  }
+  match parse_pion_toml(prefix + "check = \"unknown\"\n") {
+    Ok(_) => abort("accepted an invalid unsafe mode")
+    Err(msg) => assert_true(msg.contains("`check`"), msg)
+  }
+}

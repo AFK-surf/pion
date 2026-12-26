@@ -1,0 +1,76 @@
+# Ceilings (bytes) on what a user's program carries, checked by
+# scripts/check-example-size.sh. The figure is text+rodata: code plus every
+# read-only section (ELF / PE: the `text` column of `size -B`; Mach-O: the
+# sections of `__TEXT`), excluding initialized writable data (`.data`) and
+# zero-initialized data (`.bss`), and never the file size, which moves in 4 KB pages.
+#
+# Two kinds of gate:
+#   1. Linked programs (`hello` and the real services): a strict ratchet.
+#      hello      `benchmarks/pion/hello.pion --release`: the floor every Pion
+#                 program pays (startup, panic path, console output). Over it:
+#                 every program a user ships got bigger.
+#      http_event_server, http_kv_service, pion_station: real services, what a
+#                 typical deployed program weighs.
+#      These ceilings may only go down. Raising one needs a per-item byte
+#      account in the description of the same pull request.
+#   2. libpionrt: the code + read-only data of the whole runtime, the objects
+#      pion_rt.o + pion_io.o + pion_math.o (pion_io.o holds optional host I/O;
+#      pion_math.o holds the libm wrappers) summed (scripts/build-runtime.sh), a
+#      guardrail against runaway growth,
+#      not a ratchet. The runtime is built with per-function sections (ELF / COFF)
+#      and Mach-O dead-strips per symbol, so a program takes only the runtime
+#      functions it reaches and the sum over the runtime is not what any program
+#      carries: what users carry is gated by the rows of kind 1. The guardrail is
+#      a fixed 48 KiB (49152 B) on Linux / macOS and 52 KiB (53248 B) on Windows;
+#      CI still prints the exact figure on every run for review, and the gate
+#      does not ask to lower it.
+# The archive libpionrt.a itself is not gated: its section headers, symbol
+# table and relocations are never linked into a program (its size is printed).
+#
+# Source of truth: the `[SUMMARY] example-size:` lines of CI runners (each
+# printed with the runner's C compiler); the fourth column records the
+# `cc --version` line a row was measured with. A `hello` or service ceiling is
+# that number + 1% (rounded up) for all Linux / macOS rows. Windows `hello` rows link
+# MSYS2's mingw-w64 CRT statically, which shifts ~400-460 B (~2.4-4%) across
+# runner images in the fleet under the same compiler version (observed on the
+# same source: windows-x86_64 19,008 B on image 20261207.335.1 with
+# crt-14.0.0.r777.g38da246f8-2 vs 19,468 B on image 20261129.326.1 with
+# crt-14.0.0.r598.ge3d18511f-1; windows-arm64 9,684 B on image 20261207.238.1
+# with crt-14.0.0.r777.g38da246f8-1 vs 10,092 B on the earlier image; libpionrt
+# is 0 B diff on both), so Windows `hello` ceilings use max observed + 5%
+# (rounded up). Never set a ceiling from a local build: the same source differs
+# by compiler version (Apple clang 17 vs 21: +1.9 KB, ~3%, on the runtime;
+# Debian GCC 14 measures ~1.7% less than CI's ubuntu-26.04). When only the
+# runner's compiler moved a figure, set the new ceilings in a pull request of
+# their own that changes only this file, with the old and new compiler versions
+# and sizes in its description.
+# Every CI platform (linux-x86_64, linux-arm64, darwin-arm64, windows-x86_64,
+# windows-arm64) must carry a libpionrt and a hello row (scripts/check-invariants.sh
+# fails without them); a target CI does not build on (rv64, cross targets) prints its
+# figure and is not gated.
+# Wasm32 rows gate total raw `.wasm` wire bytes built with
+# `pionc build --release --no-provenance --target wasm32 --no-wasm-opt`
+# (deterministic across host OSes and independent of local `wasm-opt` version),
+# with ratchet ceiling = measured + 1% (rounded up).
+#
+# example	target	text+rodata ceiling (B)	C compiler (`cc --version` line)
+libpionrt	linux-x86_64	49152	cc (Ubuntu 15.2.0-16ubuntu1) 15.2.0
+hello	linux-x86_64	9786	cc (Ubuntu 15.2.0-16ubuntu1) 15.2.0
+http_event_server	linux-x86_64	108674	cc (Ubuntu 15.2.0-16ubuntu1) 15.2.0
+http_kv_service	linux-x86_64	91150	cc (Ubuntu 15.2.0-16ubuntu1) 15.2.0
+pion_station	linux-x86_64	178194	cc (Ubuntu 15.2.0-16ubuntu1) 15.2.0
+libpionrt	linux-arm64	49152	cc (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0
+hello	linux-arm64	11495	cc (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0
+http_event_server	linux-arm64	111234	cc (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0
+http_kv_service	linux-arm64	93280	cc (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0
+pion_station	linux-arm64	176113	cc (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0
+libpionrt	darwin-arm64	49152	Apple clang version 17.0.0 (clang-1700.0.13.5)
+hello	darwin-arm64	7299	Apple clang version 17.0.0 (clang-1700.0.13.5)
+libpionrt	windows-x86_64	53248	gcc.exe (Rev7, Built by MSYS2 project) 16.2.0
+hello	windows-x86_64	20410	gcc.exe (Rev7, Built by MSYS2 project) 16.2.0
+libpionrt	windows-arm64	53248	clang version 23.1.8 (https://github.com/msys2/MINGW-packages 76c1cbab809b8c8bc3e32456db51b6da69fe1d60)
+hello	windows-arm64	10030	clang version 23.1.8 (https://github.com/msys2/MINGW-packages 76c1cbab809b8c8bc3e32456db51b6da69fe1d60)
+hello	wasm32	4392	pionc --target wasm32 --no-wasm-opt --no-provenance
+json_query	wasm32	22105	pionc --target wasm32 --no-wasm-opt --no-provenance
+bytecode_vm	wasm32	25947	pionc --target wasm32 --no-wasm-opt --no-provenance
+hashmap_str	wasm32	14532	pionc --target wasm32 --no-wasm-opt --no-provenance

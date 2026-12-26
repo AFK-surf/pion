@@ -1,0 +1,502 @@
+# Positive and negative regression tests for:
+#   - Multi-slot aggregate SROA (vendor/qbe/mem.c promote_multislot)
+#   - Phi-constant jump threading + intra-block constant branch folding (vendor/qbe/cfg.c threadjmp)
+
+# --- Multi-Slot SROA Positive ---
+
+# 1. 2-field alloc8 16 with storel + =w loadsw and partial-path field write.
+export function l $sroa_pos_2field(w %c, l %a, w %b) {
+@start
+	%s =l alloc8 16
+	%p8 =l add %s, 8
+	jnz %c, @t, @f
+@t
+	storel 1, %s
+	storel %a, %p8
+	jmp @join
+@f
+	storel 0, %s
+	jmp @join
+@join
+	%tag =w loadsw %s
+	jnz %tag, @use_a, @use_b
+@use_a
+	%v =l loadl %p8
+	%r1 =l add %v, 10
+	ret %r1
+@use_b
+	%be =l extsw %b
+	%r2 =l add %be, 20
+	ret %r2
+}
+
+# 2. 3-field alloc8 24 with write-only dead field at offset 16.
+export function l $sroa_pos_3field_dead(l %a, l %b, l %c) {
+@start
+	%s =l alloc8 24
+	%p8 =l add %s, 8
+	%p16 =l add %s, 16
+	storel %a, %s
+	storel %b, %p8
+	storel %c, %p16
+	%w0 =w loadsw %s
+	%e0 =l extsw %w0
+	%v1 =l loadl %p8
+	%r =l add %e0, %v1
+	ret %r
+}
+
+# 3. Copy chain + negative delta back to offset 0.
+export function l $sroa_pos_copy_chain(l %x, l %y) {
+@start
+	%s =l alloc8 16
+	%c0 =l copy %s
+	%p8 =l add %c0, 8
+	%p0 =l add %p8, -8
+	storel %x, %p0
+	storel %y, %p8
+	%a =l loadl %c0
+	%b =l loadl %p8
+	%r =l sub %a, %b
+	ret %r
+}
+
+# --- Multi-Slot SROA Negative ---
+
+# 4. Half-overlapping [0,8) vs [4,8): must NOT promote.
+export function l $sroa_neg_overlap(l %x, w %y) {
+@start
+	%s =l alloc8 8
+	%p4 =l add %s, 4
+	storel %x, %s
+	storew %y, %p4
+	%r =l loadl %s
+	ret %r
+}
+
+# 5. Pointer stored into itself: must NOT promote.
+export function l $sroa_neg_selfstore(l %x) {
+@start
+	%s =l alloc8 16
+	%p8 =l add %s, 8
+	storel %x, %s
+	storel %s, %p8
+	%q =l loadl %p8
+	%r =l loadl %q
+	ret %r
+}
+
+# 6. Pointer escapes into Phi: must NOT promote.
+export function l $sroa_neg_phi_escape(w %c, l %x, l %y) {
+@start
+	%s1 =l alloc8 16
+	%s2 =l alloc8 16
+	%s1_8 =l add %s1, 8
+	%s2_8 =l add %s2, 8
+	storel %x, %s1
+	storel 100, %s1_8
+	storel %y, %s2
+	storel 200, %s2_8
+	jnz %c, @a, @b
+@a
+	jmp @m
+@b
+	jmp @m
+@m
+	%p =l phi @a %s1, @b %s2
+	%p8 =l add %p, 8
+	%v0 =l loadl %p
+	%v1 =l loadl %p8
+	%r =l add %v0, %v1
+	ret %r
+}
+
+# 7. Pointer escapes into call: must NOT promote.
+export function l $sroa_neg_call_escape(l %x) {
+@start
+	%s =l alloc8 16
+	%p8 =l add %s, 8
+	storel %x, %s
+	storel 5, %p8
+	call $sroa_helper_bump(l %p8)
+	%v0 =l loadl %s
+	%v1 =l loadl %p8
+	%r =l add %v0, %v1
+	ret %r
+}
+
+# 8. Float store + l-class loadsw (B11c guard on multi-slot): must NOT promote.
+export function l $sroa_neg_float_loadsw(w %x, l %y) {
+@start
+	%f =s cast %x
+	%s =l alloc8 16
+	%p8 =l add %s, 8
+	stores %f, %s
+	storel %y, %p8
+	%v0 =l loadsw %s
+	%v1 =l loadl %p8
+	%r =l add %v0, %v1
+	ret %r
+}
+
+# 9. Load at offset with nstore == 0 (initialized by wider store at 0): must NOT promote.
+export function l $sroa_neg_readonly_off(l %x) {
+@start
+	%s =l alloc8 8
+	%p4 =l add %s, 4
+	storel %x, %s
+	%hi =l loaduw %p4
+	ret %hi
+}
+
+# --- Jump Threading Positive ---
+
+# 10. 2-way if/match -> enum -> match chain (Case-of-Case).
+export function l $jmp_pos_2way_enum(w %c, l %x, l %y) {
+@start
+	jnz %c, @p1, @p0
+@p1
+	jmp @dispatch
+@p0
+	jmp @dispatch
+@dispatch
+	%tag =w phi @p1 1, @p0 0
+	%val =l phi @p1 %x, @p0 %y
+	%is1 =w ceqw %tag, 1
+	jnz %is1, @arm1, @arm0
+@arm1
+	%r1 =l add %val, 100
+	jmp @end
+@arm0
+	%r0 =l add %val, 200
+	jmp @end
+@end
+	%r =l phi @arm1 %r1, @arm0 %r0
+	ret %r
+}
+
+# 11. 4-way Jjtbl threading.
+export function l $jmp_pos_4way_jtbl(w %k, l %a, l %b, l %c, l %d) {
+@start
+	%k0 =w ceqw %k, 0
+	jnz %k0, @p0, @chk1
+@chk1
+	%k1 =w ceqw %k, 1
+	jnz %k1, @p1, @chk2
+@chk2
+	%k2 =w ceqw %k, 2
+	jnz %k2, @p2, @p3
+@p0
+	jmp @disp
+@p1
+	jmp @disp
+@p2
+	jmp @disp
+@p3
+	jmp @disp
+@disp
+	%tag =w phi @p0 0, @p1 1, @p2 2, @p3 3
+	%v =l phi @p0 %a, @p1 %b, @p2 %c, @p3 %d
+	jtbl %tag, @tdef, @t0, @t1, @t2, @t3
+@t0
+	%r0 =l add %v, 1
+	ret %r0
+@t1
+	%r1 =l add %v, 2
+	ret %r1
+@t2
+	%r2 =l add %v, 3
+	ret %r2
+@t3
+	%r3 =l add %v, 4
+	ret %r3
+@tdef
+	ret -1
+}
+
+# 12. Partial threading (2 constant preds + 1 dynamic pred).
+export function l $jmp_pos_partial_thread(w %sel, w %dyn, l %x) {
+@start
+	%s0 =w ceqw %sel, 0
+	jnz %s0, @p0, @chk1
+@chk1
+	%s1 =w ceqw %sel, 1
+	jnz %s1, @p1, @p2
+@p0
+	%x0 =l add %x, 10
+	jmp @disp
+@p1
+	%x1 =l add %x, 20
+	jmp @disp
+@p2
+	%x2 =l add %x, 30
+	jmp @disp
+@disp
+	%tag =w phi @p0 0, @p1 1, @p2 %dyn
+	%val =l phi @p0 %x0, @p1 %x1, @p2 %x2
+	jnz %tag, @nz, @z
+@nz
+	%rn =l mul %val, 3
+	ret %rn
+@z
+	%rz =l mul %val, 5
+	ret %rz
+}
+
+# --- Jump Threading Negative ---
+
+# 13. Phi used in shared merge block (not dominated by any npred == 1 succ): must NOT thread.
+export function l $jmp_neg_shared_merge_phi(w %c, l %x, l %y) {
+@start
+	jnz %c, @p1, @p0
+@p1
+	jmp @disp
+@p0
+	jmp @disp
+@disp
+	%tag =w phi @p1 1, @p0 0
+	%val =l phi @p1 %x, @p0 %y
+	jnz %tag, @arm1, @arm0
+@arm1
+	jmp @merge
+@arm0
+	jmp @merge
+@merge
+	%bias =l phi @arm1 7, @arm0 11
+	%r =l add %val, %bias
+	ret %r
+}
+
+# 14. Predecessor already jumps to target that has a Phi (duplicate Phi pred guard).
+# @disp has 2 predecessors (@p0 and @p1) so gvn+simplcfg preserves @disp's Phi
+# into threadjmp; @p1 -> @arm1 must be blocked by `T->phi != 0 && issucc(P, T)`.
+export function l $jmp_neg_dup_pred_phi(w %c, w %d, l %x, l %y) {
+@start
+	jnz %c, @p0, @p1
+@p0
+	jmp @disp
+@p1
+	jnz %d, @disp, @arm1
+@disp
+	%tag =w phi @p0 0, @p1 1
+	%val =l phi @p0 %x, @p1 %x
+	jnz %tag, @arm1, @arm0
+@arm1
+	%r =l phi @p1 %y, @disp %val
+	%out =l add %r, 1
+	ret %out
+@arm0
+	%out0 =l add %val, 2
+	ret %out0
+}
+
+# --- P0-1 & P0-2 Regressions ---
+
+# 15. P0-1: loop header with cross-Phi back-edge dependency (full threading hazard).
+export function l $crash_cross_phi_step1(w %c, l %x, l %y) {
+@start
+	jmp @h
+@h
+	%tag =w phi @start 1, @back 0
+	%v1 =l phi @start %x, @back %y
+	%v2 =l phi @start %y, @back %v1
+	jnz %tag, @t1, @t2
+@t1
+	jnz %c, @back, @exit1
+@back
+	jmp @h
+@exit1
+	ret %v1
+@t2
+	ret %v2
+}
+
+# 16. P0-1: partial threading of loop header with cross-Phi back-edge (silent miscompile guard).
+export function l $crash_cross_phi_partial2(w %c1, w %c2, w %c3, l %x, l %y, l %z, l %sink) {
+@start
+	jnz %c1, @entry, @p_dyn
+@entry
+	jmp @h
+@p_dyn
+	jmp @h
+@h
+	%tag =w phi @entry 1, @back1 0, @p_dyn %c3
+	%v1 =l phi @entry %x, @back1 %y, @p_dyn %z
+	%v2 =l phi @entry %y, @back1 %v1, @p_dyn %z
+	jnz %tag, @t1, @t2
+@t1
+	storel %v1, %sink
+	jnz %c2, @back1, @exit1
+@back1
+	jmp @h
+@exit1
+	ret %v1
+@t2
+	ret %v2
+}
+
+# 17. P0-2: two threadable blocks in one function where threading the first
+# updates dom()/use for the second.
+export function l $crash_multiblk_stale_use(w %c1, w %c2, l %x, l %y) {
+@start
+	jnz %c1, @p1, @p2
+@p1
+	jmp @b1
+@p2
+	jmp @b1
+@b1
+	%t1 =w phi @p1 1, @p2 0
+	%v1 =l phi @p1 %x, @p2 %y
+	jnz %t1, @m1, @m2
+@m1
+	jnz %c2, @q1, @q2
+@m2
+	jmp @q2
+@q1
+	jmp @b2
+@q2
+	jmp @b2
+@b2
+	%t2 =w phi @q1 1, @q2 0
+	%v2 =l phi @q1 %v1, @q2 %y
+	jnz %t2, @r1, @r2
+@r1
+	%o1 =l add %v2, 10
+	ret %o1
+@r2
+	%o2 =l add %v2, 20
+	ret %o2
+}
+
+# --- Additional SROA & Jump Threading Boundary Cases ---
+
+# 18. B11d guard on multi-slot: stores + l-class loaduw must NOT promote.
+export function l $sroa_neg_float_loaduw(w %x, l %y) {
+@start
+	%f =s cast %x
+	%s =l alloc8 16
+	%p8 =l add %s, 8
+	stores %f, %s
+	storel %y, %p8
+	%v0 =l loaduw %s
+	%v1 =l loadl %p8
+	%r =l add %v0, %v1
+	ret %r
+}
+
+# 19. Double store + narrow integer load at offset 0: must NOT promote.
+export function l $sroa_neg_double_narrow_int(d %x, l %y) {
+@start
+	%s =l alloc8 16
+	%p8 =l add %s, 8
+	stored %x, %s
+	storel %y, %p8
+	%v0 =w loadsw %s
+	%e0 =l extsw %v0
+	%v1 =l loadl %p8
+	%r =l add %e0, %v1
+	ret %r
+}
+
+# 20. Float (s and d) partial-path zero-init via CON_Z.
+export function d $sroa_pos_float_partial(w %c, s %fs, d %fd) {
+@start
+	%s =l alloc8 16
+	%p8 =l add %s, 8
+	jnz %c, @t, @f
+@t
+	stores %fs, %s
+	stored %fd, %p8
+	jmp @join
+@f
+	jmp @join
+@join
+	%rs =s loads %s
+	%rd =d loadd %p8
+	%rsd =d exts %rs
+	%sum =d add %rsd, %rd
+	ret %sum
+}
+
+# 21. storel + full set of narrow integer loads (loadw/sw/uw/sb/ub/sh/uh in w & l).
+export function l $sroa_pos_storel_narrow_loads(l %a, l %b) {
+@start
+	%s =l alloc8 16
+	%p8 =l add %s, 8
+	storel %a, %s
+	storel %b, %p8
+	%w_sw =w loadsw %s
+	%w_uw =w loaduw %s
+	%l_sw =l loadsw %s
+	%l_uw =l loaduw %s
+	%w_sb =w loadsb %s
+	%w_ub =w loadub %s
+	%w_sh =w loadsh %s
+	%w_uh =w loaduh %s
+	%l_sb =l loadsb %s
+	%l_ub =l loadub %s
+	%l_sh =l loadsh %s
+	%l_uh =l loaduh %s
+	%vb =l loadl %p8
+	%t0 =w add %w_sw, %w_uw
+	%t1 =w add %w_sb, %w_ub
+	%t2 =w add %w_sh, %w_uh
+	%t3 =w add %t0, %t1
+	%t4 =w add %t3, %t2
+	%e4 =l extsw %t4
+	%a0 =l add %l_sw, %l_uw
+	%a1 =l add %l_sb, %l_ub
+	%a2 =l add %l_sh, %l_uh
+	%a3 =l add %a0, %a1
+	%a4 =l add %a3, %a2
+	%a5 =l add %a4, %e4
+	%r =l add %a5, %vb
+	ret %r
+}
+
+# 22. storew storing Kl + l-class loadsw and loaduw.
+export function l $sroa_pos_storew_kl_ext(l %a, l %b) {
+@start
+	%s =l alloc8 16
+	%p8 =l add %s, 8
+	storew %a, %s
+	storew %b, %p8
+	%v0 =l loadsw %s
+	%v1 =l loaduw %p8
+	%r =l add %v0, %v1
+	ret %r
+}
+
+# 23. Jjtbl with duplicate table entries and out-of-bounds index -> default.
+export function l $jmp_pos_jtbl_dup_oob(w %sel, l %a, l %b, l %c) {
+@start
+	%s0 =w ceqw %sel, 0
+	jnz %s0, @p0, @chk1
+@chk1
+	%s1 =w ceqw %sel, 1
+	jnz %s1, @p1, @chk2
+@chk2
+	%s2 =w ceqw %sel, 2
+	jnz %s2, @p2, @p3
+@p0
+	jmp @disp
+@p1
+	jmp @disp
+@p2
+	jmp @disp
+@p3
+	jmp @disp
+@disp
+	%tag =w phi @p0 0, @p1 2, @p2 1, @p3 99
+	%v =l phi @p0 %a, @p1 %b, @p2 %c, @p3 %a
+	jtbl %tag, @tdef, @t0, @t1, @t0, @t1
+@t0
+	%r0 =l add %v, 10
+	ret %r0
+@t1
+	%r1 =l add %v, 20
+	ret %r1
+@tdef
+	%rd =l add %v, 30
+	ret %rd
+}

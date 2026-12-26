@@ -1,0 +1,4224 @@
+///| Tests for PR-2: QBE shared early-exit RC cleanup chains (2A) and unified AST inline budget (2B).
+
+///|
+fn qso_count_substr(s : String, needle : String) -> Int {
+  let mut c = 0
+  let mut i = 0
+  while i + needle.length() <= s.length() {
+    if slice_str(s, i, i + needle.length()) == needle {
+      c = c + 1
+      i = i + needle.length()
+    } else {
+      i = i + 1
+    }
+  }
+  c
+}
+
+///|
+fn qso_extract_fn(ssa : String, fn_sym : String) -> String {
+  let marker = " " + fn_sym + "("
+  let n = ssa.length()
+  let mut start = -1
+  let mut i = 0
+  while i + marker.length() <= n {
+    if slice_str(ssa, i, i + marker.length()) == marker {
+      start = i
+      break
+    }
+    i = i + 1
+  }
+  if start < 0 {
+    return ""
+  }
+  let mut end = start
+  while end < n {
+    if str_code_at(ssa, end) == 125 {
+      return slice_str(ssa, start, end + 1)
+    }
+    end = end + 1
+  }
+  slice_str(ssa, start, n)
+}
+
+///|
+fn qso_find_substr(s : String, needle : String) -> Int {
+  let mut i = 0
+  while i + needle.length() <= s.length() {
+    if slice_str(s, i, i + needle.length()) == needle {
+      return i
+    }
+    i = i + 1
+  }
+  -1
+}
+
+///|
+fn qso_split_lines(s : String) -> Array[String] {
+  let out : Array[String] = []
+  let n = s.length()
+  let mut start = 0
+  let mut i = 0
+  while i < n {
+    if str_code_at(s, i) == 10 {
+      out.push(slice_str(s, start, i))
+      start = i + 1
+    }
+    i = i + 1
+  }
+  if start <= n {
+    out.push(slice_str(s, start, n))
+  }
+  out
+}
+
+///|
+fn qso_check_cln_jumps_strictly_forward(fn_ssa : String) -> Bool {
+  let lines = qso_split_lines(fn_ssa)
+  let lbl_line : Map[String, Int] = Map([])
+  let mut i = 0
+  while i < lines.length() {
+    let line = lines[i]
+    if line.length() > 1 && str_code_at(line, 0) == 64 {
+      lbl_line.set(line, i)
+    }
+    i = i + 1
+  }
+  let mut saw_cln = false
+  i = 0
+  while i < lines.length() {
+    let line = lines[i]
+    if line.starts_with(" jmp @cln_") || line.starts_with(" jmp @ret_epi_") {
+      let target = slice_str(line, 5, line.length())
+      if target.starts_with("@cln_") {
+        saw_cln = true
+      }
+      match lbl_line.get(target) {
+        Some(tline) =>
+        if tline <= i {
+          return false
+        }
+        None => return false
+      }
+    }
+    i = i + 1
+  }
+  saw_cln
+}
+
+///|
+fn qso_read_uleb(body : Array[Int], start : Int) -> (Int, Int) {
+  let mut res = 0
+  let mut shift = 0
+  let mut i = start
+  while i < body.length() {
+    let b = body[i]
+    i = i + 1
+    res = res | ((b & 127) << shift)
+    if (b & 128) == 0 {
+      return (res, i)
+    }
+    shift = shift + 7
+  }
+  (res, i)
+}
+
+///|
+fn qso_skip_leb(body : Array[Int], start : Int) -> Int {
+  let mut i = start
+  while i < body.length() {
+    let b = body[i]
+    i = i + 1
+    if (b & 128) == 0 {
+      return i
+    }
+  }
+  i
+}
+
+///|
+fn qso_wasm_body_has_br_table(body : Array[Int]) -> Bool {
+  // Decode local declarations first, then walk the Wasm instruction stream accurately.
+  let (lcnt, i0) = qso_read_uleb(body, 0)
+  let mut i = i0
+  let mut li = 0
+  while li < lcnt && i < body.length() {
+    i = qso_skip_leb(body, i)
+    i = i + 1
+    li = li + 1
+  }
+  while i < body.length() {
+    let op = body[i]
+    i = i + 1
+    if op == 14 {
+      return true
+    } else if op == 2 || op == 3 || op == 4 || op == 12 || op == 13 || op == 16 ||
+    (op >= 32 && op <= 36) || op == 63 || op == 64 || op == 65 || op == 66 {
+      // block/loop/if (blocktype), br/br_if/call, local.*/global.*, memory.size/grow, i32/i64.const
+      i = qso_skip_leb(body, i)
+    } else if op == 17 || (op >= 40 && op <= 62) {
+      // call_indirect (typeidx, tableidx), memory loads/stores (align, offset)
+      i = qso_skip_leb(body, i)
+      i = qso_skip_leb(body, i)
+    } else if op == 67 {
+      // f32.const
+      i = i + 4
+    } else if op == 68 {
+      // f64.const
+      i = i + 8
+    } else if op == 252 {
+      // 0xfc prefix (trunc_sat, bulk memory)
+      let (sub, next_i) = qso_read_uleb(body, i)
+      i = next_i
+      if sub == 8 || sub == 10 {
+        i = qso_skip_leb(body, i)
+        i = qso_skip_leb(body, i)
+      } else if sub == 9 || sub == 11 {
+        i = qso_skip_leb(body, i)
+      }
+    }
+  }
+  false
+}
+
+///|
+struct QsoPair {
+  a : Int
+  b : String
+}
+
+///|
+enum QsoKind {
+  KZero
+  KOne(Int)
+  KStr(String)
+}
+
+///|
+fn qso_multi_early_exit_runtime(x : Int) -> Int {
+  let s1 = "alpha_" + x.to_string()
+  let s2 = "beta_" + (x + 1).to_string()
+  let arr = [x, x + 1, x + 2]
+  if x == 0 {
+    return 100
+  }
+  if x == 1 {
+    return s1.length()
+  }
+  if x == 2 {
+    return s2.length()
+  }
+  if x == 3 {
+    let inner = "gamma_" + x.to_string()
+    return inner.length() + s1.length()
+  }
+  if x == 4 {
+    let inner1 = "d1_" + x.to_string()
+    let inner2 = "d2_" + x.to_string()
+    if x > 0 {
+      return inner1.length() + inner2.length()
+    }
+  }
+  if x == 5 {
+    return arr.length() + 50
+  }
+  if x == 6 {
+    return 600
+  }
+  if x == 7 {
+    return 700
+  }
+  if x == 8 {
+    return 800
+  }
+  if x == 9 {
+    return 900
+  }
+  if x == 10 {
+    return 1000
+  }
+  s1.length() + s2.length() + arr.length()
+}
+
+///|
+fn qso_moved_and_cell_runtime(x : Int) -> String {
+  let a = "head_" + x.to_string()
+  let b = "tail_" + x.to_string()
+  let mut acc = x
+  let bump = fn(d : Int) -> Int {
+    acc = acc + d
+    acc
+  }
+  let _ = bump(1)
+  if x == 1 {
+    return a
+  }
+  if x == 2 {
+    return b
+  }
+  if x == 3 {
+    let c = "mid_" + acc.to_string()
+    return c
+  }
+  a + ":" + b + ":" + acc.to_string()
+}
+
+///|
+fn qso_mut_int_ref_slot_runtime(mut counter : Int, flag : Int) -> Int {
+  let s1 = "owned1_" + counter.to_string()
+  let s2 = "owned2_" + flag.to_string()
+  counter = counter + 10
+  if flag == 1 {
+    counter = counter + 1
+    return s1.length()
+  }
+  if flag == 2 {
+    counter = counter + 2
+    return s2.length()
+  }
+  if flag == 3 {
+    counter = counter + 3
+    return s1.length() + s2.length()
+  }
+  counter = counter + 100
+  s1.length() + s2.length() + 1
+}
+
+///|
+fn qso_ret_int8(x : Int) -> Int8 {
+  let s1 = "i8a_" + x.to_string()
+  let s2 = "i8b_" + x.to_string()
+  if x == 1 {
+    return (-42).to_int8()
+  }
+  if x == 2 {
+    return (127).to_int8()
+  }
+  if x == 3 {
+    return (-128).to_int8()
+  }
+  (s1.length() + s2.length()).to_int8()
+}
+
+///|
+fn qso_ret_bool(x : Int) -> Bool {
+  let s1 = "ba_" + x.to_string()
+  let s2 = "bb_" + x.to_string()
+  if x == 1 {
+    return true
+  }
+  if x == 2 {
+    return false
+  }
+  s1.length() == s2.length()
+}
+
+///|
+fn qso_ret_float(x : Int) -> Float {
+  let s1 = "fa_" + x.to_string()
+  let s2 = "fb_" + x.to_string()
+  if x == 1 {
+    return 1.5.to_float()
+  }
+  if x == 2 {
+    return (-2.25).to_float()
+  }
+  if s1.length() + s2.length() > 0 {
+    return 3.75.to_float()
+  }
+  0.0.to_float()
+}
+
+///|
+fn qso_ret_double(x : Int) -> Double {
+  let s1 = "da_" + x.to_string()
+  let s2 = "db_" + x.to_string()
+  if x == 1 {
+    return 12.5
+  }
+  if x == 2 {
+    return -99.125
+  }
+  (s1.length() + s2.length()).to_double()
+}
+
+///|
+fn qso_ret_unit(out : Array[Int], x : Int) -> Unit {
+  let s1 = "ua_" + x.to_string()
+  let s2 = "ub_" + x.to_string()
+  if x == 1 {
+    out.push(s1.length())
+    return
+  }
+  if x == 2 {
+    out.push(s2.length() + 10)
+    return
+  }
+  out.push(s1.length() + s2.length())
+}
+
+///|
+fn qso_ret_struct(x : Int) -> QsoPair {
+  let s1 = "sa_" + x.to_string()
+  let s2 = "sb_" + x.to_string()
+  if x == 1 {
+    return QsoPair::{ a: 11, b: s1 }
+  }
+  if x == 2 {
+    return QsoPair::{ a: 22, b: s2 }
+  }
+  QsoPair::{ a: 33, b: s1 + "+" + s2 }
+}
+
+///|
+fn qso_ret_enum(x : Int) -> QsoKind {
+  let s1 = "ea_" + x.to_string()
+  let s2 = "eb_" + x.to_string()
+  if x == 1 {
+    return KZero
+  }
+  if x == 2 {
+    return KOne(s1.length())
+  }
+  if x == 3 {
+    return KStr(s2)
+  }
+  KStr(s1 + s2)
+}
+
+///|
+fn qso_nested_closure_runtime(x : Int) -> Int {
+  let s1 = "outer1_" + x.to_string()
+  let s2 = "outer2_" + x.to_string()
+  let inner_fn = fn(k : Int) -> Int {
+    let c1 = "clo1_" + k.to_string()
+    let c2 = "clo2_" + k.to_string()
+    let deep_fn = fn(m : Int) -> Int {
+      let d1 = "deep1_" + m.to_string()
+      let d2 = "deep2_" + m.to_string()
+      if m == 1 {
+        return d1.length()
+      }
+      if m == 2 {
+        return d2.length() + 5
+      }
+      d1.length() + d2.length()
+    }
+    if k == 1 {
+      return c1.length() + deep_fn(1)
+    }
+    if k == 2 {
+      return c2.length() + deep_fn(2)
+    }
+    c1.length() + c2.length() + deep_fn(k)
+  }
+  if x == 1 {
+    return inner_fn(1)
+  }
+  if x == 2 {
+    return inner_fn(2)
+  }
+  inner_fn(x) + s1.length() + s2.length()
+}
+
+///|
+fn qso_make_res_boxed(x : Int) -> Result[Int, String] {
+  if x < 0 {
+    Err("neg_" + x.to_string())
+  } else {
+    Ok(x * 2)
+  }
+}
+
+///|
+fn qso_try_result_paths(x : Int, y : Int) -> Result[Int, String] {
+  let s1 = "r1_" + x.to_string()
+  let s2 = "r2_" + y.to_string()
+  let a = qso_make_res_boxed(x)?
+  let b = qso_make_res_boxed(y)?
+  if a == 0 {
+    return Err("zero_" + s1)
+  }
+  Ok(a + b + s1.length() + s2.length())
+}
+
+///|
+fn qso_make_opt_niche(x : Int) -> Option[String] {
+  if x < 0 {
+    None
+  } else {
+    Some("ok_" + x.to_string())
+  }
+}
+
+///|
+fn qso_try_opt_niche(x : Int, y : Int) -> Option[String] {
+  let s1 = "on1_" + x.to_string()
+  let s2 = "on2_" + y.to_string()
+  let a = qso_make_opt_niche(x)?
+  let b = qso_make_opt_niche(y)?
+  Some(a + ":" + b + ":" + s1 + ":" + s2)
+}
+
+///|
+fn qso_make_opt_int(x : Int) -> Option[Int] {
+  if x < 0 {
+    None
+  } else {
+    Some(x + 10)
+  }
+}
+
+///|
+fn qso_try_opt_non_niche(x : Int, y : Int) -> Option[Int] {
+  let s1 = "oi1_" + x.to_string()
+  let s2 = "oi2_" + y.to_string()
+  let a = qso_make_opt_int(x)?
+  let b = qso_make_opt_int(y)?
+  Some(a + b + s1.length() + s2.length())
+}
+
+///|
+fn qso_generic_tparam[T](v : T, flag : Int) -> Int {
+  let s1 = "g1_" + flag.to_string()
+  let s2 = "g2_" + flag.to_string()
+  let local_t = v
+  let _ = local_t
+  if flag == 1 {
+    return s1.length()
+  }
+  if flag == 2 {
+    return s2.length()
+  }
+  s1.length() + s2.length()
+}
+
+///|
+test "qbe_size_opt_shared_cleanup_runtime_and_types" {
+  // 10+ early exits & fallthrough
+  assert_eq(qso_multi_early_exit_runtime(0), 100)
+  assert_eq(qso_multi_early_exit_runtime(1), 7)
+  assert_eq(qso_multi_early_exit_runtime(2), 6)
+  assert_eq(qso_multi_early_exit_runtime(3), 14)
+  assert_eq(qso_multi_early_exit_runtime(4), 8)
+  assert_eq(qso_multi_early_exit_runtime(5), 53)
+  assert_eq(qso_multi_early_exit_runtime(6), 600)
+  assert_eq(qso_multi_early_exit_runtime(10), 1000)
+  assert_eq(qso_multi_early_exit_runtime(11), 18)
+
+  // moved_slots + is_cell
+  assert_eq(qso_moved_and_cell_runtime(1), "head_1")
+  assert_eq(qso_moved_and_cell_runtime(2), "tail_2")
+  assert_eq(qso_moved_and_cell_runtime(3), "mid_4")
+  assert_eq(qso_moved_and_cell_runtime(4), "head_4:tail_4:5")
+
+  // mut Int ref_slot writeback + 2 owned locals on both early-exit and fallthrough
+  let mut c1 = 5
+  let r1 = qso_mut_int_ref_slot_runtime(mut c1, 1)
+  assert_eq(c1, 16)
+  assert_eq(r1, 8)
+  let mut c2 = 5
+  let r2 = qso_mut_int_ref_slot_runtime(mut c2, 2)
+  assert_eq(c2, 17)
+  assert_eq(r2, 8)
+  let mut c3 = 5
+  let r3 = qso_mut_int_ref_slot_runtime(mut c3, 9)
+  assert_eq(c3, 115)
+  assert_eq(r3, 17)
+
+  // Int8 / Bool / Float / Double / Unit / struct / enum
+  assert_eq(qso_ret_int8(1), (-42).to_int8())
+  assert_eq(qso_ret_int8(2), (127).to_int8())
+  assert_eq(qso_ret_int8(3), (-128).to_int8())
+  assert_eq(qso_ret_int8(4), (10).to_int8())
+
+  assert_eq(qso_ret_bool(1), true)
+  assert_eq(qso_ret_bool(2), false)
+  assert_eq(qso_ret_bool(3), true)
+
+  assert_eq(qso_ret_float(1), 1.5.to_float())
+  assert_eq(qso_ret_float(2), (-2.25).to_float())
+  assert_eq(qso_ret_float(3), 3.75.to_float())
+
+  assert_eq(qso_ret_double(1), 12.5)
+  assert_eq(qso_ret_double(2), -99.125)
+  assert_eq(qso_ret_double(3), 8.0)
+
+  let uout : Array[Int] = []
+  qso_ret_unit(uout, 1)
+  qso_ret_unit(uout, 2)
+  qso_ret_unit(uout, 3)
+  assert_eq(uout.length(), 3)
+  assert_eq(uout[0], 4)
+  assert_eq(uout[1], 14)
+  assert_eq(uout[2], 8)
+
+  let p1 = qso_ret_struct(1)
+  assert_eq(p1.a, 11)
+  assert_eq(p1.b, "sa_1")
+  let p2 = qso_ret_struct(2)
+  assert_eq(p2.a, 22)
+  assert_eq(p2.b, "sb_2")
+  let p3 = qso_ret_struct(3)
+  assert_eq(p3.a, 33)
+  assert_eq(p3.b, "sa_3+sb_3")
+
+  match qso_ret_enum(1) {
+    KZero => ()
+    _ => assert_true(false, "expected KZero")
+  }
+  match qso_ret_enum(2) {
+    KOne(n) => assert_eq(n, 4)
+    _ => assert_true(false, "expected KOne")
+  }
+  match qso_ret_enum(3) {
+    KStr(s) => assert_eq(s, "eb_3")
+    _ => assert_true(false, "expected KStr")
+  }
+
+  // Nested closures (outer + inner + deep, each with multiple early exits)
+  assert_eq(qso_nested_closure_runtime(1), 13)
+  assert_eq(qso_nested_closure_runtime(2), 18)
+  assert_eq(qso_nested_closure_runtime(3), 42)
+
+  // Result & Option try paths
+  match qso_try_result_paths(-1, 2) {
+    Err(e) => assert_eq(e, "neg_-1")
+    _ => assert_true(false, "expected Err")
+  }
+  match qso_try_result_paths(2, -3) {
+    Err(e) => assert_eq(e, "neg_-3")
+    _ => assert_true(false, "expected Err")
+  }
+  match qso_try_result_paths(2, 3) {
+    Ok(v) => assert_eq(v, 18)
+    _ => assert_true(false, "expected Ok")
+  }
+
+  match qso_try_opt_niche(-1, 2) {
+    None => ()
+    _ => assert_true(false, "expected None")
+  }
+  match qso_try_opt_niche(1, 2) {
+    Some(s) => assert_eq(s, "ok_1:ok_2:on1_1:on2_2")
+    _ => assert_true(false, "expected Some")
+  }
+
+  match qso_try_opt_non_niche(-1, 2) {
+    None => ()
+    _ => assert_true(false, "expected None")
+  }
+  match qso_try_opt_non_niche(1, 2) {
+    Some(v) => assert_eq(v, 33)
+    _ => assert_true(false, "expected Some")
+  }
+
+  // Generic TParam fallback
+  assert_eq(qso_generic_tparam("hi", 1), 4)
+  assert_eq(qso_generic_tparam(42, 2), 4)
+}
+
+///|
+test "qbe_size_opt_inline_rc_skips_cln_blocks" {
+  let ssa =
+  #|export function l $f(l %p, l %q, w %c) {
+    #|@start
+    #| %s1 =l alloc8 8
+    #| storel %p, %s1
+    #| %s2 =l alloc8 8
+    #| storel %q, %s2
+    #| jnz %c, @early, @norm
+    #|@early
+    #| jmp @cln_1
+    #|@norm
+    #| call $pion_rc_dec(l %p)
+    #| ret 1
+    #|@cln_1
+    #| %v1 =l loadl %s2
+    #| call $pion_rc_dec(l %v1)
+    #| jmp @cln_2
+    #|@cln_2
+    #| %v2 =l loadl %s1
+    #| call $pion_rc_dec(l %v2)
+    #| jmp @ret_epi_3
+    #|@ret_epi_3
+    #| ret 0
+    #|}
+  let out = inline_native_rc_ssa(ssa)
+  // Normal block's rc_dec is expanded (small function), while @cln_1 and @cln_2 keep call $pion_rc_dec
+  let idx_cln = qso_find_substr(out, "@cln_1")
+  assert_true(idx_cln > 0, "expected @cln_1 in output")
+  let before_cln = slice_str(out, 0, idx_cln)
+  let after_cln = slice_str(out, idx_cln, out.length())
+  assert_eq(before_cln.contains("call $pion_rc_dec(l %p)"), false)
+  assert_eq(after_cln.contains("call $pion_rc_dec(l %v1)"), true)
+  assert_eq(after_cln.contains("call $pion_rc_dec(l %v2)"), true)
+}
+
+///|
+test "qbe_size_opt_inline_budget_non_loop_vs_loop_and_tiny" {
+  let src =
+  #|fn tiny(x : Int) -> Int {
+    #| x + 1
+    #|}
+  #|fn med_helper(x : Int) -> Int {
+    #| let a = x + 1
+    #| let b = a * 3
+    #| let c = b + a * 2
+    #| let d = c - b + x
+    #| let e = d * 5 + c
+    #| let f = e + d * 2 - a
+    #| f + e + d + c + b + a
+    #|}
+  #|pub fn caller_non_loop(x : Int) -> Int {
+    #| let t = tiny(x)
+    #| med_helper(t) + med_helper(t + 1)
+    #|}
+  #|pub fn caller_in_loop(n : Int) -> Int {
+    #| let mut acc = 0
+    #| let mut i = 0
+    #| while i < n {
+      #| acc = acc + med_helper(i)
+      #| i = i + 1
+      #| }
+    #| acc
+    #|}
+  let pkg = parse_package("test", ["inl.pion"], [src])
+  let res = emit_qbe_package(pkg, true)
+  let non_loop_ssa = qso_extract_fn(res.ssa, "$pion_fn_caller_non_loop")
+  let loop_ssa = qso_extract_fn(res.ssa, "$pion_fn_caller_in_loop")
+  assert_true(non_loop_ssa.length() > 0, "expected $pion_fn_caller_non_loop")
+  assert_true(loop_ssa.length() > 0, "expected $pion_fn_caller_in_loop")
+  // Tiny callee (cost <= 4) is inlined even outside loops
+  assert_eq(non_loop_ssa.contains("call $pion_fn_tiny("), false)
+  // Medium callee (cost > 18) is NOT inlined outside loops under 2B
+  assert_eq(non_loop_ssa.contains("call $pion_fn_med_helper("), true)
+  // Hot loop still inlines private med_helper (loop_max_cost = 220 preserved)
+  assert_eq(loop_ssa.contains("call $pion_fn_med_helper("), false)
+}
+
+///|
+test "qbe_size_opt_inline_budget_xpkg_cold_vs_loop_and_pub_in_loop" {
+  // 1. Two-package: cross-package pub fn with cost 17 is NOT inlined in cold non-loop
+  //    caller (cap = 10), but IS inlined in hot while loop (cap = 22 preserved).
+  let lib_src =
+  #|pub fn xpkg_med(x : Int) -> Int {
+    #| let a = x * 3 + 7
+    #| if a > 50 { a - 13 } else { a + 19 }
+    #|}
+  let app_src =
+  #|import "xlib" as xlib
+  #|pub fn pub_same_file_med(x : Int) -> Int {
+    #| let a = x * 3 + 7
+    #| let b = if a > 50 { a - 13 } else { a + 19 }
+    #| (a ^ b) + b * 2
+    #|}
+  #|pub fn cold_callers(x : Int) -> Int {
+    #| xlib::xpkg_med(x) + pub_same_file_med(x)
+    #|}
+  #|pub fn loop_callers(n : Int) -> Int {
+    #| let mut acc = 0
+    #| let mut i = 0
+    #| while i < n {
+      #| acc = acc + xlib::xpkg_med(i) + pub_same_file_med(i)
+      #| i = i + 1
+      #| }
+    #| acc
+    #|}
+  let lcr = check_source_files_with_imports("xlib", ["lib.pion"], [lib_src], [], true)
+  assert_true(lcr.diagnostics.length() == 0, check_result_to_json(lcr.diagnostics))
+  let imp = [ImportedPkg::{ name: "xlib", tc: lcr.tc }]
+  let acr = check_source_files_with_imports("xapp", ["app.pion"], [app_src], imp, true)
+  assert_true(acr.diagnostics.length() == 0, check_result_to_json(acr.diagnostics))
+  let ssa = emit_qbe_package_multi(acr.pkg, acr.tc, true, false, ["xlib"]).ssa
+  let cold_ssa = qso_extract_fn(ssa, "$pion_pkg_xapp_fn_cold_callers")
+  let loop_ssa = qso_extract_fn(ssa, "$pion_pkg_xapp_fn_loop_callers")
+  assert_true(cold_ssa.length() > 0 && loop_ssa.length() > 0, ssa)
+  // Cold non-loop: xpkg_med (cost 17 > 10) and pub_same_file_med (cost 25 > 18) both stay calls
+  assert_true(cold_ssa.contains("call $pion_pkg_xlib_fn_xpkg_med("), cold_ssa)
+  assert_true(cold_ssa.contains("call $pion_pkg_xapp_fn_pub_same_file_med("), cold_ssa)
+  // In-loop: xpkg_med (cost 17 <= 22) and pub_same_file_med (cost 25 <= 42) both inline!
+  assert_true(!loop_ssa.contains("call $pion_pkg_xlib_fn_xpkg_med("), loop_ssa)
+  assert_true(!loop_ssa.contains("call $pion_pkg_xapp_fn_pub_same_file_med("), loop_ssa)
+}
+
+///|
+test "qbe_rodata_and_bss_data_sections" {
+  let tbl_sb = StringBuilder()
+  let mut ti = 0
+  while ti < 1024 {
+    if ti > 0 {
+      tbl_sb.write_string(", ")
+    }
+    tbl_sb.write_string((ti + 1).to_string())
+    ti = ti + 1
+  }
+  let src =
+    #|pub enum Color {
+    #|  Red
+    #|  Flag(Bool)
+    #|  Val(Int)
+    #|}
+    #|pub trait Greet {
+    #|  fn greet(self : Self) -> String
+    #|}
+    #|pub struct Bot {
+    #|  id : Int
+    #|}
+    #|impl Greet for Bot {
+    #|  fn greet(self : Bot) -> String { "bot_" + self.id.to_string() }
+    #|}
+    #|pub let BASE_MSG : String = "const_base_msg"
+    #|pub let RUNTIME_MSG : String = "const_" + "runtime"
+    #|pub fn make_table() -> Array[Int] {
+    #|  [
+    + tbl_sb.to_string() +
+    #|  ]
+    #|}
+    #|pub fn use_all(x : Int) -> Int {
+    #|  let none_v : Option[Int64] = None
+    #|  let c1 = Red
+    #|  let c2 = Flag(true)
+    #|  let b : dyn Greet = Bot::{ id: x }
+    #|  let tbl = make_table()
+    #|  let s = BASE_MSG + RUNTIME_MSG + b.greet()
+    #|  let n = match none_v {
+    #|    None => 1
+    #|    Some(v) => v as Int
+    #|  }
+    #|  let m = match c1 {
+    #|    Red => 2
+    #|    Flag(fl) => if fl { 3 } else { 4 }
+    #|    Val(k) => k
+    #|  }
+    #|  let p = match c2 {
+    #|    Red => 0
+    #|    Flag(fl) => if fl { 5 } else { 6 }
+    #|    Val(k) => k
+    #|  }
+    #|  s.length() + tbl.length() + n + m + p
+    #|}
+    #|test "smoke" {
+    #|  if use_all(7) <= 0 { panic("fail") }
+    #|}
+  let pkg = parse_package("rodata_pkg", ["ro.pion"], [src])
+  let tc = build_typechecker_for_codegen(pkg)
+
+  // 1. Package backend SSA
+  let pkg_ssa = emit_qbe_package_with_tc(pkg, tc, true).ssa
+  assert_true(
+    pkg_ssa.contains("section \".rodata\" data $pion_none_hdr = align 8 { w 0, w 0, w 1, h 5, h 3, l 0, l 0 }"),
+    "pkg: $pion_none_hdr must be in .rodata",
+  )
+  assert_true(
+    pkg_ssa.contains("section \".rodata\" data $pion_enum_u_"),
+    "pkg: unit enum const must be in .rodata",
+  )
+  assert_true(
+    pkg_ssa.contains("section \".rodata\" data $pion_enum_b_"),
+    "pkg: bool enum const must be in .rodata",
+  )
+  assert_true(
+    pkg_ssa.contains("section \".rodata\" data $pion_str_"),
+    "pkg: string literal must be in .rodata",
+  )
+  assert_true(
+    pkg_ssa.contains("section \".rodata\" data $pion_i32_literal_") &&
+    pkg_ssa.contains("_words = align 4 {"),
+    "pkg: i32 literal words array must be in .rodata",
+  )
+  assert_true(
+    pkg_ssa.contains("\ndata $pion_i32_literal_") &&
+    pkg_ssa.contains(" = align 8 { l 1024, l 1024, w 0, w 4, l $pion_i32_literal_"),
+    "pkg: i32 literal descriptor with relocation must stay in writable .data",
+  )
+  assert_true(
+    pkg_ssa.contains("\ndata $pion_vtable_Greet__Bot = align 8 {"),
+    "pkg: vtable with function pointer relocations must stay in writable .data",
+  )
+  assert_true(
+    pkg_ssa.contains("data $pion_consts_inited = align 4 { z 4 }"),
+    "pkg: init guard must use zero-fill (.bss)",
+  )
+  assert_true(
+    pkg_ssa.contains("data $pion_const_BASE_MSG = align 8 { l $pion_str_"),
+    "pkg: static string literal const must initialize directly in .data",
+  )
+  assert_true(
+    pkg_ssa.contains("data $pion_const_RUNTIME_MSG = align 8 { z 8 }"),
+    "pkg: runtime-init const slot must use zero-fill (.bss)",
+  )
+
+  // 2. Unit backend SSA
+  let prep = match cli_prepare_qbe_units("rodata_pkg", ["ro.pion"], [src]) {
+    Ok(p) => p
+    Err(e) => {
+      assert_true(false, "cli_prepare_qbe_units failed: " + e)
+      return
+    }
+  }
+  let unit_ssa = emit_qbe_unit(prep, 0, true)
+  assert_true(
+    unit_ssa.contains("section \".rodata\" data $pion_none_hdr = align 8 {"),
+    "unit: $pion_none_hdr must be in .rodata",
+  )
+  assert_true(
+    unit_ssa.contains("section \".rodata\" data $pion_str_"),
+    "unit: string literal must be in .rodata",
+  )
+  assert_true(
+    unit_ssa.contains("data $pion_unit_init_all_rodata_pkg_guard = align 4 { z 4 }"),
+    "unit: init guard must use zero-fill (.bss)",
+  )
+  assert_true(
+    unit_ssa.contains("export data $pion_const_BASE_MSG = align 8 { z 8 }"),
+    "unit: const slot must use zero-fill (.bss)",
+  )
+
+  // 3. Test runner backend SSA
+  let test_ssa = emit_qbe_test_package(pkg, tc, []).ssa
+  assert_true(
+    test_ssa.contains("section \".rodata\" data $pion_none_hdr = align 8 {"),
+    "test: $pion_none_hdr must be in .rodata",
+  )
+  assert_true(
+    test_ssa.contains("section \".rodata\" data $pion_str_"),
+    "test: string literal must be in .rodata",
+  )
+  assert_true(
+    test_ssa.contains("data $pion_consts_inited = align 4 { z 4 }"),
+    "test: init guard must use zero-fill (.bss)",
+  )
+  assert_true(
+    test_ssa.contains("data $pion_const_BASE_MSG = align 8 { l $pion_str_"),
+    "test: static string literal const must initialize directly in .data",
+  )
+  assert_true(
+    test_ssa.contains("data $pion_const_RUNTIME_MSG = align 8 { z 8 }"),
+    "test: runtime-init const slot must use zero-fill (.bss)",
+  )
+
+  // 4. Wasm32 parser accepts section ".rodata" data and { z N }
+  let parsed = wasm_parse_ssa(pkg_ssa)
+  let mut saw_str0 = false
+  let mut saw_const = false
+  let mut saw_rt_const = false
+  let mut di = 0
+  while di < parsed.datas.length() {
+    if parsed.datas[di].name.starts_with("pion_str_") &&
+      parsed.datas[di].name.ends_with("_hdr") {
+      saw_str0 = true
+    }
+    if parsed.datas[di].name == "pion_const_BASE_MSG" {
+      saw_const = true
+    }
+    if parsed.datas[di].name == "pion_const_RUNTIME_MSG" {
+      saw_rt_const = true
+    }
+    di = di + 1
+  }
+  assert_true(saw_str0, "wasm_parse_ssa must recognize section \".rodata\" data $pion_str_0_hdr")
+  assert_true(saw_const, "wasm_parse_ssa must recognize static-init $pion_const_BASE_MSG")
+  assert_true(saw_rt_const, "wasm_parse_ssa must recognize zero-fill $pion_const_RUNTIME_MSG")
+  let wasm_bytes = emit_wasm_from_ssa(pkg_ssa)
+  assert_true(wasm_bytes.length() > 8, "emit_wasm_from_ssa must succeed on .rodata/.bss SSA")
+}
+
+///|
+test "qbe_packed_option_int_no_none_hdr" {
+  let src =
+    #|pub fn opt_none(flag : Bool, x : Int) -> Int {
+    #|  let o : Option[Int] = if flag { Some(x) } else { None }
+    #|  match o {
+    #|    None => 1
+    #|    Some(v) => v
+    #|  }
+    #|}
+  let pkg = parse_package("packed_opt_ro", ["po.pion"], [src])
+  let tc = build_typechecker_for_codegen(pkg)
+  let pkg_ssa = emit_qbe_package_with_tc(pkg, tc, true).ssa
+  assert_true(
+    !pkg_ssa.contains("$pion_none_hdr"),
+    "packed Option[Int] must not emit $pion_none_hdr in .rodata",
+  )
+  assert_true(
+    !pkg_ssa.contains("pion_alloc") && !(pkg_ssa.contains("$pion_box") || pkg_ssa.contains("$__pion_rtw2_box")),
+    "packed Option[Int] must not call pion_alloc*",
+  )
+}
+
+///|
+test "mono_canon_rc_niche_sharing_and_negative_gates" {
+  let src =
+    #|struct Alpha { tag : String, x : Int }
+    #|struct Beta { label : String, ys : Array[Int] }
+    #|struct Gamma { n : Int, name : String }
+    #|struct PurePod { a : Int, b : Int }
+    #|val struct FlatVal { x : Int, y : Int }
+    #|enum Niche2 { Empty; Wrap(String) }
+    #|enum UnitColor { Red; Green }
+    #|struct RecLink[T] { val_item : T, next : Option[RecLink[T]] }
+    #|struct RecWrap[T] { head : Option[RecLink[T]] }
+    #|
+    #|pub fn RecWrap::length[T](self : RecWrap[T]) -> Int {
+    #|  match self.head {
+    #|    Some(_) => 1
+    #|    None => 0
+    #|  }
+    #|}
+    #|
+    #|trait Tag {
+    #|  fn tag_len(self : Self) -> Int
+    #|}
+    #|impl Tag for Alpha {
+    #|  fn tag_len(self : Alpha) -> Int { self.tag.length() }
+    #|}
+    #|impl Tag for Beta {
+    #|  fn tag_len(self : Beta) -> Int { self.label.length() }
+    #|}
+    #|
+    #|struct Slot[K, V] {
+    #|  keys : Array[K]
+    #|  vals : Array[V]
+    #|}
+    #|
+    #|fn slot_get[K, V](s : Slot[K, V], i : Int) -> Option[V] {
+    #|  if i < s.vals.length() { Some(s.vals[i]) } else { None }
+    #|}
+    #|
+    #|fn copy_vals[V](xs : Array[V]) -> Array[V] {
+    #|  let out : Array[V] = Array::with_capacity(xs.length())
+    #|  let mut i = 0
+    #|  while i < xs.length() {
+    #|    out.push(xs[i])
+    #|    i = i + 1
+    #|  }
+    #|  out
+    #|}
+    #|
+    #|fn put_idx[T](xs : Array[T], v : T) -> Unit {
+    #|  xs[0] = v
+    #|}
+    #|
+    #|fn push_param[T](xs : Array[T], v : T) -> Unit {
+    #|  xs.push(v)
+    #|}
+    #|
+    #|fn set_some[T](xs : Array[Option[T]], i : Int, v : T) -> Unit {
+    #|  xs[i] = Some(v)
+    #|}
+    #|
+    #|fn slot_first_tagged[K : Tag, V](k : K, v : V) -> (Int, Option[V]) {
+    #|  (k.tag_len(), Some(v))
+    #|}
+    #|
+    #|fn arrays_eq[T : Eq](a : Array[T], b : Array[T]) -> Bool { a == b }
+    #|fn same_eq[T](a : T, b : T) -> Bool {
+    #|  a == b
+    #|}
+    #|
+    #|struct Envelope[T] { label : String }
+    #|fn send_chan[T](ch : Channel[Envelope[T]], v : Envelope[T]) -> Bool {
+    #|  ch.send(v)
+    #|}
+    #|
+    #|fn send_fresh[T](v : Envelope[T]) -> Bool {
+    #|  let ch : Channel[Envelope[T]] = Channel::new()
+    #|  ch.send(v)
+    #|}
+    #|
+    #|fn make_sender[T](hint : Option[T]) -> (Envelope[T]) -> Bool {
+    #|  let _ = hint
+    #|  send_fresh
+    #|}
+    #|
+    #|pub fn run_all() -> Int {
+    #|  let a = Alpha::{ tag: "a", x: 1 }
+    #|  let b = Beta::{ label: "bb", ys: [1, 2] }
+    #|  let g = Gamma::{ n: 7, name: "gg" }
+    #|  let p = PurePod::{ a: 3, b: 4 }
+    #|  let fv = FlatVal::{ x: 5, y: 6 }
+    #|  let n2 = Niche2::Wrap("hi")
+    #|  let uc = UnitColor::Red
+    #|  let bs = Bytes::new(4)
+    #|  let sv = "hello".view(0, 2)
+    #|  let rw : RecWrap[Int] = RecWrap::{ head: None }
+    #|  let _ = rw.length()
+    #|  let s_aa = Slot::{ keys: [1], vals: [a] }
+    #|  let s_ab = Slot::{ keys: [1], vals: [b] }
+    #|  let s_ag = Slot::{ keys: [1], vals: [g] }
+    #|  let s_as = Slot::{ keys: [1], vals: ["ok"] }
+    #|  let s_abs = Slot::{ keys: [1], vals: [bs] }
+    #|  let s_asv = Slot::{ keys: [1], vals: [sv] }
+    #|  let s_ap = Slot::{ keys: [1], vals: [p] }
+    #|  let s_af = Slot::{ keys: [1], vals: [fv] }
+    #|  let s_an = Slot::{ keys: [1], vals: [n2] }
+    #|  let s_au = Slot::{ keys: [1], vals: [uc] }
+    #|  let s_ao : Slot[Int, Option[Alpha]] = Slot::{ keys: [1], vals: [Some(a)] }
+    #|  let _ = slot_get(s_aa, 0)
+    #|  let _ = slot_get(s_ab, 0)
+    #|  let _ = slot_get(s_ag, 0)
+    #|  let _ = slot_get(s_as, 0)
+    #|  let _ = slot_get(s_abs, 0)
+    #|  let _ = slot_get(s_asv, 0)
+    #|  let _ = slot_get(s_ap, 0)
+    #|  let _ = slot_get(s_af, 0)
+    #|  let _ = slot_get(s_an, 0)
+    #|  let _ = slot_get(s_au, 0)
+    #|  let _ = slot_get(s_ao, 0)
+    #|  let _ = copy_vals([a])
+    #|  let _ = copy_vals([b])
+    #|  let _ = copy_vals([g])
+    #|  let _ = copy_vals(["x"])
+    #|  let _ = copy_vals([bs])
+    #|  let mb : Array[Beta] = [b]
+    #|  let mg : Array[Gamma] = [g]
+    #|  put_idx(mb, b)
+    #|  put_idx(mg, g)
+    #|  push_param(mb, b)
+    #|  push_param(mg, g)
+    #|  let os : Array[Option[String]] = [None]
+    #|  let osv : Array[Option[StrView]] = [None]
+    #|  set_some(os, 0, "s")
+    #|  set_some(osv, 0, sv)
+    #|  let _ = slot_first_tagged(a, b)
+    #|  let _ = slot_first_tagged(a, g)
+    #|  let _ = slot_first_tagged(a, "hi")
+    #|  let _ = slot_first_tagged(a, bs)
+    #|  let _ = slot_first_tagged(b, a)
+    #|  let _ = arrays_eq(["x"], ["y"])
+    #|  let _ = same_eq("x", "y")
+    #|  let _ = same_eq(uc, UnitColor::Green)
+    #|  let ch : Channel[Envelope[Alpha]] = Channel::new()
+    #|  let _ = send_chan(ch, Envelope::{ label: "a" })
+    #|  let f_a = make_sender(Some(a))
+    #|  let f_g = make_sender(Some(g))
+    #|  let _ = f_a(Envelope::{ label: "a" })
+    #|  let _ = f_g(Envelope::{ label: "g" })
+    #|  0
+    #|}
+    #|
+  let cr = check_source_files_full("mcanon", ["mcanon.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  // Use release=false for out-of-line __mono_ symbol checks, and also run release=true oracle parity.
+  qbe_set_verify_mono_canon(false)
+  let ssa_plain = emit_qbe_package_with_tc(cr.pkg, cr.tc, false).ssa
+  let ssa_rel_plain = emit_qbe_package_with_tc(cr.pkg, cr.tc, true).ssa
+  qbe_set_verify_mono_canon(true)
+  let ssa = emit_qbe_package_with_tc(cr.pkg, cr.tc, false).ssa
+  let ssa_rel = emit_qbe_package_with_tc(cr.pkg, cr.tc, true).ssa
+  qbe_set_verify_mono_canon(false)
+
+  // Oracle must be side-effect-free on emitted SSA (both dev and --release).
+  assert_eq(ssa, ssa_plain)
+  assert_eq(ssa_rel, ssa_rel_plain)
+
+  // Positive: String + Bytes and the deep Alpha + Beta + Gamma share one `_ZO` body: `slot_get`
+  // calls no generic. Recursive `RecWrap::length` in the same package must not poison
+  // `.length()` callers: an array receiver cannot be its `self`.
+  assert_true(ssa.contains("function l $pion_fn_slot_get__mono_Int__ZO("), ssa)
+  assert_true(!ssa.contains("function l $pion_fn_slot_get__mono_Int__ZD("), ssa)
+  assert_true(!ssa.contains("slot_get__mono_Int_0L13_mcanon__Alpha("), ssa)
+  assert_true(!ssa.contains("slot_get__mono_Int_0L12_mcanon__Beta("), ssa)
+  assert_true(!ssa.contains("slot_get__mono_Int_0L13_mcanon__Gamma("), ssa)
+  assert_true(!ssa.contains("slot_get__mono_Int_String("), ssa)
+  assert_true(!ssa.contains("slot_get__mono_Int_Bytes("), ssa)
+  // Fresh-local array push (`copy_vals`) shares `_ZO` without triggering concrete freeze.
+  assert_true(ssa.contains("function l $pion_fn_copy_vals__mono__ZO("), ssa)
+  assert_true(!ssa.contains("copy_vals__mono_0L12_mcanon__Beta("), ssa)
+  assert_true(!ssa.contains("copy_vals__mono_0L13_mcanon__Gamma("), ssa)
+  assert_true(!ssa.contains("copy_vals__mono_String("), ssa)
+  assert_true(!ssa.contains("copy_vals__mono_Bytes("), ssa)
+
+  // Partial bound: K : Tag stays concrete, while unbounded V canonicalizes to one `_ZO`:
+  // the leaf cannot tell deep freezing apart.
+  assert_true(ssa.contains("function $pion_fn_slot_first_tagged__mono_0L13_mcanon__Alpha__ZO("), ssa)
+  assert_true(!ssa.contains("function $pion_fn_slot_first_tagged__mono_0L13_mcanon__Alpha__ZD("), ssa)
+  assert_true(ssa.contains("function $pion_fn_slot_first_tagged__mono_0L12_mcanon__Beta__ZO("), ssa)
+  assert_true(!ssa.contains("slot_first_tagged__mono_0L13_mcanon__Alpha_String("), ssa)
+  assert_true(!ssa.contains("slot_first_tagged__mono_0L13_mcanon__Alpha_Bytes("), ssa)
+  assert_true(!ssa.contains("slot_first_tagged__mono_0L13_mcanon__Alpha_0L13_mcanon__Gamma("), ssa)
+
+  // Negative gates: StrView (`$pion_freeze_strview`), PurePod, FlatVal, Niche2, UnitColor,
+  // bare fn-value channel sender (`make_sender`) and Channel
+  // must all stay concrete.
+  assert_true(ssa.contains("function l $pion_fn_slot_get__mono_Int_0L7_StrView("), ssa)
+  assert_true(ssa.contains("function l $pion_fn_slot_get__mono_Int_0L15_mcanon__PurePod("), ssa)
+  assert_true(ssa.contains("function l $pion_fn_slot_get__mono_Int_0L15_mcanon__FlatVal("), ssa)
+  assert_true(ssa.contains("function l $pion_fn_slot_get__mono_Int_0L14_mcanon__Niche2("), ssa)
+  assert_true(ssa.contains("function l $pion_fn_slot_get__mono_Int_0L17_mcanon__UnitColor("), ssa)
+  // Option[Alpha] canonicalizes to `Option__ZO` (separate from the bare `_ZO` niche class).
+  assert_true(ssa.contains("function l $pion_fn_slot_get__mono_Int_Option__ZO("), ssa)
+  assert_true(!ssa.contains("slot_get__mono_Int_Option_0L13_mcanon__Alpha("), ssa)
+  // Container writes (`put_idx`/`push_param`/`set_some`) adopt into a frozen container
+  // through the type-independent `$pion_rc_freeze`, so deep and shallow members share one body.
+  assert_true(ssa.contains("function l $pion_fn_put_idx__mono__ZO("), ssa)
+  assert_true(!ssa.contains("put_idx__mono_0L12_mcanon__Beta("), ssa)
+  assert_true(ssa.contains("function l $pion_fn_push_param__mono__ZO("), ssa)
+  assert_true(!ssa.contains("push_param__mono_0L13_mcanon__Gamma("), ssa)
+  assert_true(ssa.contains("function l $pion_fn_set_some__mono__ZO("), ssa)
+  assert_true(ssa.contains("function l $pion_fn_set_some__mono_0L7_StrView("), ssa)
+  // `make_sender` takes the value of the concrete `send_fresh` instance of its type
+  // argument: its class carries that call (`_ZC`), one instance per argument.
+  assert_eq(qso_mono_defs(ssa, "make_sender"), 2)
+  assert_true(ssa.contains("function l $pion_fn_make_sender__mono__ZO_ZC"), ssa)
+  assert_true(ssa.contains("function l $pion_fn_send_fresh__mono_0L13_mcanon__Alpha("), ssa)
+  assert_true(ssa.contains("function l $pion_fn_send_fresh__mono_0L13_mcanon__Gamma("), ssa)
+  assert_true(ssa.contains("function l $pion_fn_same_eq__mono__ZQ_ZO("), "checked same_eq")
+  assert_true(ssa.contains("l $pion_str_eq"), "Native String comparator")
+  assert_true(ssa.contains("function l $pion_fn_arrays_eq__mono_String("), "compound equality")
+  assert_true(ssa.contains("function l $pion_fn_send_chan__mono_0L13_mcanon__Alpha("), ssa)
+
+  // emit_qbe_package rebuilds a checked tc. Exercise the pre-pass3 guard explicitly.
+  let early = build_typechecker_for_codegen(cr.pkg)
+  early.in_pass3 = false
+  let ssa_no_tc = emit_qbe_package_with_tc(cr.pkg, early, false).ssa
+  assert_true(ssa_no_tc.contains("function l $pion_fn_same_eq__mono_String("), "unchecked same_eq")
+}
+
+///|
+test "mono_canon_edge_soundness_regressions" {
+  let src =
+    #|struct DeepA { s : String, n : Int }
+    #|struct DeepB { n : Int, s : String }
+    #|val struct FlatPt { x : Int64, y : Int64 }
+    #|struct HasFlatA { p : FlatPt, s : String }
+    #|struct HasFlatB { s : String, p : FlatPt }
+    #|val struct PackedPt { x : Int, y : Int }
+    #|struct HasPackedA { p : PackedPt, s : String }
+    #|struct HasPackedB { s : String, p : PackedPt }
+    #|struct Msg { text : String }
+    #|let SHADOW_C : Int = 7
+    #|let BUS : Channel[Msg] = Channel::new()
+    #|
+    #|trait Ping { fn ping(self : Self) -> Int }
+    #|impl Ping for Int { fn ping(self : Int) -> Int { self } }
+    #|fn take_dyn(p : dyn Ping) -> Int { p.ping() }
+    #|
+    #|struct Message[T] { label : String }
+    #|fn send_ZO[T](ch : Channel[Message[T]], v : Message[T]) -> Bool {
+    #|  ch.send(v)
+    #|}
+    #|
+    #|fn shadow_const_write[T](arr : Array[T], SHADOW_C : T) -> Unit {
+    #|  arr[0] = SHADOW_C
+    #|}
+    #|
+    #|struct SendBox[T] { val_item : T }
+    #|fn SendBox::length[T](self : SendBox[T]) -> Int {
+    #|  let ch : Channel[Message[T]] = Channel::new()
+    #|  let _ = self.val_item
+    #|  let _ = ch.send(Message::{ label: "msg" })
+    #|  1
+    #|}
+    #|fn shadow_closure_len[T](hint : Option[T]) -> (SendBox[T]) -> Int {
+    #|  let _ = hint
+    #|  let xs : Array[Int] = [1, 2]
+    #|  let _ = xs.length()
+    #|  fn(xs : SendBox[T]) -> Int { xs.length() }
+    #|}
+    #|
+    #|fn blit_copy[T](src : FixedArray[T], dst : FixedArray[T]) -> Unit {
+    #|  src.blit_to(dst, 1)
+    #|}
+    #|
+    #|fn captured_mut_arr[T](v : T) -> () -> Unit {
+    #|  let mut out : Array[T] = []
+    #|  out.push(v)
+    #|  fn() -> Unit { out.push(v) }
+    #|}
+    #|
+    #|fn wrap_opt[U](u : U) -> Option[U] { Some(u) }
+    #|fn call_wrap_opt[T](x : Option[T]) -> Option[Option[T]] { wrap_opt(x) }
+    #|
+    #|fn canon_with_unrelated_dyn_and_bus[T](x : Option[T]) -> Option[T] {
+    #|  let _ = take_dyn(42)
+    #|  let _ = BUS.send(Msg::{ text: "hi" })
+    #|  x
+    #|}
+    #|
+    #|fn id_fn[U](f : U) -> U { f }
+    #|fn pass_fn_arg[T](x : Option[T]) -> (T) -> Int {
+    #|  let _ = x
+    #|  id_fn(fn(_v : T) -> Int { 1 })
+    #|}
+    #|
+    #|fn via_cb[T](v : T, cb : (Array[T]) -> T) -> Option[Array[T]] {
+    #|  let xs : Array[T] = [v]
+    #|  xs.push(cb(xs))
+    #|  Some(xs)
+    #|}
+    #|
+    #|fn push_move[T](v : T) -> Array[T] {
+    #|  let out : Array[T] = []
+    #|  out.push(move v)
+    #|  out
+    #|}
+    #|
+    #|struct StepIt[T] { mut cur : Int, val_item : T }
+    #|fn StepIt::next[T](self : StepIt[T]) -> T {
+    #|  self.cur = self.cur + 1
+    #|  self.val_item
+    #|}
+    #|fn push_method_arg[T](v : T) -> Array[T] {
+    #|  let it = StepIt::{ cur: 0, val_item: v }
+    #|  let out : Array[T] = []
+    #|  out.push(it.next())
+    #|  out
+    #|}
+    #|
+    #|pub fn run_edges() -> Int {
+    #|  let a = DeepA::{ s: "a", n: 1 }
+    #|  let b = DeepB::{ n: 2, s: "b" }
+    #|  let fa = HasFlatA::{ p: FlatPt::{ x: 1L, y: 2L }, s: "fa" }
+    #|  let fb = HasFlatB::{ s: "fb", p: FlatPt::{ x: 3L, y: 4L } }
+    #|  let pa = HasPackedA::{ p: PackedPt::{ x: 1, y: 2 }, s: "pa" }
+    #|  let pb = HasPackedB::{ s: "pb", p: PackedPt::{ x: 3, y: 4 } }
+    #|  let ch : Channel[Message[DeepA]] = Channel::new()
+    #|  let _ = send_ZO(ch, Message::{ label: "a" })
+    #|  let aa : Array[DeepA] = [a]
+    #|  let ab : Array[DeepB] = [b]
+    #|  shadow_const_write(aa, a)
+    #|  shadow_const_write(ab, b)
+    #|  let f1 = shadow_closure_len(Some(a))
+    #|  let f2 = shadow_closure_len(Some(b))
+    #|  let _ = f1(SendBox::{ val_item: a })
+    #|  let _ = f2(SendBox::{ val_item: b })
+    #|  let sa : FixedArray[DeepA] = FixedArray::make(1, a)
+    #|  let da : FixedArray[DeepA] = FixedArray::make(1, a)
+    #|  let sb : FixedArray[DeepB] = FixedArray::make(1, b)
+    #|  let db : FixedArray[DeepB] = FixedArray::make(1, b)
+    #|  blit_copy(sa, da)
+    #|  blit_copy(sb, db)
+    #|  let c1 = captured_mut_arr(a)
+    #|  let c2 = captured_mut_arr(b)
+    #|  c1()
+    #|  c2()
+    #|  let _ = call_wrap_opt(Some(a))
+    #|  let _ = call_wrap_opt(Some(b))
+    #|  let _ = call_wrap_opt(Some(fa))
+    #|  let _ = call_wrap_opt(Some(fb))
+    #|  let _ = call_wrap_opt(Some(pa))
+    #|  let _ = call_wrap_opt(Some(pb))
+    #|  let _ = canon_with_unrelated_dyn_and_bus(Some(a))
+    #|  let _ = canon_with_unrelated_dyn_and_bus(Some(b))
+    #|  let _ = pass_fn_arg(Some([FlatPt::{ x: 1L, y: 2L }]))
+    #|  let _ = pass_fn_arg(Some([PackedPt::{ x: 1, y: 2 }]))
+    #|  let _ = pass_fn_arg(Some([(1, 2)]))
+    #|  let _ = via_cb(a, fn(xs : Array[DeepA]) -> DeepA { xs[0] })
+    #|  let _ = via_cb(b, fn(xs : Array[DeepB]) -> DeepB { xs[0] })
+    #|  let _ = push_move(a)
+    #|  let _ = push_move(b)
+    #|  let _ = push_method_arg(a)
+    #|  let _ = push_method_arg(b)
+    #|  0
+    #|}
+    #|
+  let cr = check_source_files_full("medge", ["medge.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  // Use release=false for out-of-line __mono_ symbol checks, and also run release=true oracle parity.
+  qbe_set_verify_mono_canon(false)
+  let ssa_plain = emit_qbe_package_with_tc(cr.pkg, cr.tc, false).ssa
+  let ssa_rel_plain = emit_qbe_package_with_tc(cr.pkg, cr.tc, true).ssa
+  qbe_set_verify_mono_canon(true)
+  let ssa = emit_qbe_package_with_tc(cr.pkg, cr.tc, false).ssa
+  let ssa_rel = emit_qbe_package_with_tc(cr.pkg, cr.tc, true).ssa
+  qbe_set_verify_mono_canon(false)
+
+  assert_eq(ssa, ssa_plain)
+  assert_eq(ssa_rel, ssa_rel_plain)
+  // User fn named `send_ZO` must stay concrete and not false-trigger canonical ICE.
+  assert_true(ssa.contains("function l $pion_fn_send_ZO__mono_0L12_medge__DeepA("), ssa)
+  // The shadowed closure param calls a concrete instance per type argument, so its
+  // class (`_ZC`, the calls it makes) keeps them apart. Array writes (shadowed package
+  // const, `blit_to`, closure-captured mut array, `xs.push(cb(xs))`, `out.push(move v)`,
+  // `out.push(it.next())`) adopt through the type-independent `$pion_rc_freeze`, so the
+  // oracle above holds them to one body: `_ZO`, with the calls of `StepIt::next`.
+  assert_eq(qso_mono_defs(ssa, "shadow_closure_len"), 2)
+  assert_true(ssa.contains("function l $pion_fn_shadow_closure_len__mono__ZO_ZC"), ssa)
+  for f in ["shadow_const_write", "blit_copy", "captured_mut_arr", "via_cb", "push_move", "push_method_arg"] {
+    assert_eq(qso_mono_defs(ssa, f), 1)
+    let cls = if f == "push_method_arg" { "_ZO_ZC" } else { "_ZO(" }
+    assert_true(ssa.contains("function l $pion_fn_\{f}__mono_\{cls}"), ssa)
+  }
+  // Composite `Option[T]` call: deep and flat-holding members make the same call to the
+  // leaf `wrap_opt`, which shares one `Option__ZO` body, so they share one class too
+  // (returned through `sret`).
+  assert_eq(qso_mono_defs(ssa, "call_wrap_opt"), 1)
+  assert_true(ssa.contains("function $pion_fn_call_wrap_opt__mono__ZO_ZC"), ssa)
+  assert_eq(qso_mono_defs(ssa, "wrap_opt"), 1)
+  assert_true(ssa.contains("function l $pion_fn_wrap_opt__mono_Option__ZO("), ssa)
+  // The flat array stays apart from ordinary objects. Packed fields can force
+  // a concrete specialization of id_fn through its function argument.
+  assert_true(ssa.contains("function l $pion_fn_pass_fn_arg__mono__ZO_ZC"), ssa)
+  assert_true(ssa.contains("function l $pion_fn_pass_fn_arg__mono_Array_0L15_medge__PackedPt("), ssa)
+  assert_true(ssa.contains("function l $pion_fn_pass_fn_arg__mono_Array__ZTInt_ZSInt_ZE("), ssa)
+}
+
+///|
+test "mono_canon_same_array_swap_and_shift_soundness" {
+  let src =
+    #|struct DeepX { s : String, n : Int }
+    #|struct DeepY { n : Int, s : String, xs : Array[Int] }
+    #|
+    #|fn swap_same[T](xs : Array[T], i : Int, j : Int) -> Unit {
+    #|  let t = xs[i]
+    #|  xs[i] = xs[j]
+    #|  xs[j] = t
+    #|}
+    #|
+    #|fn shift_remove[T](xs : Array[T], i : Int) -> T {
+    #|  let n = xs.length()
+    #|  let v = xs[i]
+    #|  let mut j = i
+    #|  while j + 1 < n {
+    #|    xs[j] = xs[j + 1]
+    #|    j = j + 1
+    #|  }
+    #|  let _ = xs.pop()
+    #|  v
+    #|}
+    #|
+    #|fn sort_via_swap[T](xs : Array[T], cmp : (T, T) -> Int) -> Unit {
+    #|  if xs.length() >= 2 && cmp(xs[0], xs[1]) > 0 {
+    #|    swap_same(xs, 0, 1)
+    #|  }
+    #|}
+    #|
+    #|fn neg_call_between[T](xs : Array[T], cb : (Array[T]) -> Unit) -> Unit {
+    #|  let t = xs[0]
+    #|  cb(xs)
+    #|  xs[1] = t
+    #|}
+    #|
+    #|fn neg_rebind_arr[T](xs0 : Array[T], ys : Array[T]) -> Unit {
+    #|  let mut xs = xs0
+    #|  let t = xs[0]
+    #|  xs = ys
+    #|  xs[1] = t
+    #|}
+    #|
+    #|fn neg_shadow_arr[T](xs : Array[T], ys : Array[T]) -> Unit {
+    #|  let t = xs[0]
+    #|  let xs = ys
+    #|  xs[1] = t
+    #|}
+    #|
+    #|fn neg_diff_arr[T](xs : Array[T], ys : Array[T]) -> Unit {
+    #|  xs[0] = ys[0]
+    #|}
+    #|
+    #|fn neg_cross_if[T](xs : Array[T], flag : Bool) -> Unit {
+    #|  let t = xs[0]
+    #|  if flag {
+    #|    xs[1] = t
+    #|  }
+    #|}
+    #|
+    #|fn neg_mut_elem[T](xs : Array[T], extra : T) -> Unit {
+    #|  let mut t = xs[0]
+    #|  t = extra
+    #|  xs[1] = t
+    #|}
+    #|
+    #|fn neg_other_store[T](xs : Array[T], mat : Array[Array[T]]) -> Unit {
+    #|  let t = xs[0]
+    #|  xs[0] = xs[1]
+    #|  mat[0] = xs
+    #|  xs[1] = t
+    #|}
+    #|
+    #|pub fn run_same_arr() -> Int {
+    #|  let ax : Array[DeepX] = [DeepX::{ s: "a", n: 1 }, DeepX::{ s: "b", n: 2 }]
+    #|  let ay : Array[DeepY] = [DeepY::{ n: 1, s: "x", xs: [1] }, DeepY::{ n: 2, s: "y", xs: [2] }]
+    #|  let as_ : Array[String] = ["p", "q"]
+    #|  let ab : Array[Bytes] = [Bytes::new(1), Bytes::new(2)]
+    #|  sort_via_swap(ax, fn(a : DeepX, b : DeepX) -> Int { a.n - b.n })
+    #|  sort_via_swap(ay, fn(a : DeepY, b : DeepY) -> Int { a.n - b.n })
+    #|  sort_via_swap(as_, fn(a : String, b : String) -> Int { a.length() - b.length() })
+    #|  sort_via_swap(ab, fn(a : Bytes, b : Bytes) -> Int { a.length() - b.length() })
+    #|  let _ = shift_remove(ax, 0)
+    #|  let _ = shift_remove(ay, 0)
+    #|  let _ = shift_remove(as_, 0)
+    #|  let _ = shift_remove(ab, 0)
+    #|  neg_call_between(ax, fn(_ : Array[DeepX]) -> Unit { () })
+    #|  neg_call_between(ay, fn(_ : Array[DeepY]) -> Unit { () })
+    #|  neg_rebind_arr(ax, ax)
+    #|  neg_rebind_arr(ay, ay)
+    #|  neg_shadow_arr(ax, ax)
+    #|  neg_shadow_arr(ay, ay)
+    #|  neg_diff_arr(ax, ax)
+    #|  neg_diff_arr(ay, ay)
+    #|  neg_cross_if(ax, true)
+    #|  neg_cross_if(ay, true)
+    #|  neg_mut_elem(ax, DeepX::{ s: "z", n: 9 })
+    #|  neg_mut_elem(ay, DeepY::{ n: 9, s: "z", xs: [9] })
+    #|  let mx : Array[Array[DeepX]] = [ax]
+    #|  let my : Array[Array[DeepY]] = [ay]
+    #|  neg_other_store(ax, mx)
+    #|  neg_other_store(ay, my)
+    #|  0
+    #|}
+    #|
+  let cr = check_source_files_full("msame", ["msame.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  // Use release=false for out-of-line __mono_ symbol checks, and also run release=true oracle parity.
+  qbe_set_verify_mono_canon(false)
+  let ssa_plain = emit_qbe_package_with_tc(cr.pkg, cr.tc, false).ssa
+  let ssa_rel_plain = emit_qbe_package_with_tc(cr.pkg, cr.tc, true).ssa
+  qbe_set_verify_mono_canon(true)
+  let ssa = emit_qbe_package_with_tc(cr.pkg, cr.tc, false).ssa
+  let ssa_rel = emit_qbe_package_with_tc(cr.pkg, cr.tc, true).ssa
+  qbe_set_verify_mono_canon(false)
+
+  assert_eq(ssa, ssa_plain)
+  assert_eq(ssa_rel, ssa_rel_plain)
+  // Positive: swap_same and shift_remove call no generic, so deep and shallow members
+  // share one `_ZO` body; sort_via_swap forwards its array to swap_same and keeps `_ZD`.
+  // None emits a concrete copy.
+  assert_eq(qso_mono_defs(ssa, "swap_same"), 1)
+  assert_true(ssa.contains("function l $pion_fn_swap_same__mono__ZO("), ssa)
+  assert_true(!ssa.contains("swap_same__mono_0L12_msame__DeepX("), ssa)
+  assert_true(!ssa.contains("swap_same__mono_0L12_msame__DeepY("), ssa)
+  assert_true(!ssa.contains("swap_same__mono_String("), ssa)
+  assert_true(!ssa.contains("swap_same__mono_Bytes("), ssa)
+  assert_eq(qso_mono_defs(ssa, "shift_remove"), 1)
+  assert_true(ssa.contains("function l $pion_fn_shift_remove__mono__ZO("), ssa)
+  assert_true(!ssa.contains("shift_remove__mono_0L12_msame__DeepX("), ssa)
+  assert_true(!ssa.contains("shift_remove__mono_0L12_msame__DeepY("), ssa)
+  // `swap_same` is specialized for the deep members and erased for the others: two
+  // classes of the same `_ZO` tag, told apart by the calls they make (`_ZC`).
+  assert_eq(qso_mono_defs(ssa, "sort_via_swap"), 2)
+  assert_true(ssa.contains("function l $pion_fn_sort_via_swap__mono__ZO_ZC"), ssa)
+  assert_true(!ssa.contains("sort_via_swap__mono_0L12_msame__DeepX("), ssa)
+  assert_true(!ssa.contains("sort_via_swap__mono_0L12_msame__DeepY("), ssa)
+
+  // Former negative controls (call between load & store, array rebind/shadow, different
+  // array, cross-branch write, mutated local, store into another array) write through the
+  // type-independent `$pion_rc_freeze` too: one `_ZO` body each, checked by the oracle.
+  for f in ["neg_call_between", "neg_rebind_arr", "neg_shadow_arr", "neg_diff_arr", "neg_cross_if", "neg_mut_elem", "neg_other_store"] {
+    assert_eq(qso_mono_defs(ssa, f), 1)
+    assert_true(ssa.contains("function l $pion_fn_\{f}__mono__ZO("), ssa)
+  }
+}
+
+///|
+test "mono_canon_same_array_direct_stmt_loops_and_stale_guard" {
+  let src =
+    #|struct DeepX { s : String, n : Int }
+    #|struct DeepY { n : Int, s : String, xs : Array[Int] }
+    #|val struct Pair { x : Int, y : Int }
+    #|enum Pe { Pa(Int), Pb(Int, Int) }
+    #|struct Ctr { mut i : Int, mut swaps : Int }
+    #|
+    #|fn rotate_pod_branch[T](xs : Array[T], n : Int) -> Int {
+    #|  let p = if n > 0 {
+    #|    let t = xs[0]
+    #|    xs[0] = xs[1]
+    #|    xs[1] = t
+    #|    Pair::{ x: n, y: n }
+    #|  } else {
+    #|    Pair::{ x: 0, y: 0 }
+    #|  }
+    #|  p.x
+    #|}
+    #|
+    #|fn rotate_enum_branch[T](xs : Array[T], n : Int) -> Int {
+    #|  let e = if n > 0 {
+    #|    let t = xs[0]
+    #|    xs[0] = xs[1]
+    #|    xs[1] = t
+    #|    Pe::Pb(n, n)
+    #|  } else {
+    #|    Pe::Pa(0)
+    #|  }
+    #|  match e {
+    #|    Pe::Pa(a) => a
+    #|    Pe::Pb(a, _) => a
+    #|  }
+    #|}
+    #|
+    #|fn rotate_opt_branch[T](xs : Array[T], n : Int) -> Int {
+    #|  let o : Option[Int] = if n > 0 {
+    #|    let t = xs[0]
+    #|    xs[0] = xs[1]
+    #|    xs[1] = t
+    #|    Some(n)
+    #|  } else {
+    #|    None
+    #|  }
+    #|  match o {
+    #|    Some(v) => v
+    #|    None => 0
+    #|  }
+    #|}
+    #|
+    #|fn sift_sq_reuse[T](xs : Array[T], n : Int) -> Double {
+    #|  let mut acc = 0.0
+    #|  let mut v = 1.0
+    #|  let mut k = 0
+    #|  while k < n {
+    #|    acc = acc + v * v
+    #|    let t = xs[0]
+    #|    xs[0] = xs[1]
+    #|    xs[1] = t
+    #|    v = v + 1.0
+    #|    acc = acc + v * v
+    #|    k = k + 1
+    #|  }
+    #|  acc
+    #|}
+    #|
+    #|fn bubble_fp_eret[T](xs : Array[T], c : Ctr, n : Int) -> Int {
+    #|  while c.i + 1 < n {
+    #|    if c.swaps > 100 {
+    #|      return 1
+    #|    }
+    #|    let t = xs[c.i]
+    #|    xs[c.i] = xs[c.i + 1]
+    #|    xs[c.i + 1] = t
+    #|    c.i = c.i + 1
+    #|    c.swaps = c.swaps + 1
+    #|  }
+    #|  0
+    #|}
+    #|
+    #|fn tco_swap[T](xs : Array[T], n : Int) -> Int {
+    #|  if n <= 0 {
+    #|    return 0
+    #|  }
+    #|  let t = xs[0]
+    #|  xs[0] = xs[1]
+    #|  xs[1] = t
+    #|  tco_swap(xs, n - 1)
+    #|}
+    #|
+    #|pub fn u1_sq_rebind(xs : Array[DeepY], ys : Array[DeepY], n : Int) -> Double {
+    #|  let mut acc = 0.0
+    #|  let mut v = 1.0
+    #|  let mut k = 0
+    #|  let mut a = xs
+    #|  let t = a[0]
+    #|  while k < n {
+    #|    acc = acc + v * v
+    #|    a = ys
+    #|    a[1] = t
+    #|    v = v + 1.0
+    #|    acc = acc + v * v
+    #|    k = k + 1
+    #|  }
+    #|  acc
+    #|}
+    #|
+    #|pub fn u2_fp_rebind(xs : Array[DeepY], ys : Array[DeepY], c : Ctr, n : Int) -> Int {
+    #|  let mut a = xs
+    #|  let t = a[0]
+    #|  while c.i + 1 < n {
+    #|    if c.swaps > 100 {
+    #|      return 1
+    #|    }
+    #|    a = ys
+    #|    a[1] = t
+    #|    c.i = c.i + 1
+    #|    c.swaps = c.swaps + 1
+    #|  }
+    #|  0
+    #|}
+    #|
+    #|pub fn u3_sq_shadow(xs : Array[DeepY], ys : Array[DeepY], n : Int) -> Double {
+    #|  let mut acc = 0.0
+    #|  let mut v = 1.0
+    #|  let mut k = 0
+    #|  let t = xs[0]
+    #|  while k < n {
+    #|    acc = acc + v * v
+    #|    let t = ys[0]
+    #|    xs[1] = t
+    #|    v = v + 1.0
+    #|    acc = acc + v * v
+    #|    k = k + 1
+    #|  }
+    #|  acc
+    #|}
+    #|
+    #|pub fn run_direct_loops() -> Int {
+    #|  let ax = [DeepX::{ s: "a", n: 1 }, DeepX::{ s: "b", n: 2 }]
+    #|  let ay = [DeepY::{ n: 1, s: "x", xs: [1] }, DeepY::{ n: 2, s: "y", xs: [2] }]
+    #|  let _ = rotate_pod_branch(ax, 1)
+    #|  let _ = rotate_pod_branch(ay, 1)
+    #|  let _ = rotate_enum_branch(ax, 1)
+    #|  let _ = rotate_enum_branch(ay, 1)
+    #|  let _ = rotate_opt_branch(ax, 1)
+    #|  let _ = rotate_opt_branch(ay, 1)
+    #|  let _ = sift_sq_reuse(ax, 2)
+    #|  let _ = sift_sq_reuse(ay, 2)
+    #|  let _ = bubble_fp_eret(ax, Ctr::{ i: 0, swaps: 0 }, 2)
+    #|  let _ = bubble_fp_eret(ay, Ctr::{ i: 0, swaps: 0 }, 2)
+    #|  let _ = tco_swap(ax, 2)
+    #|  let _ = tco_swap(ay, 2)
+    #|  let _ = u1_sq_rebind(ay, ay, 1)
+    #|  let _ = u2_fp_rebind(ay, ay, Ctr::{ i: 0, swaps: 0 }, 2)
+    #|  let _ = u3_sq_shadow(ay, ay, 1)
+    #|  0
+    #|}
+    #|
+  let cr = check_source_files_full("mdirect", ["mdirect.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  qbe_set_verify_mono_canon(true)
+  let ssa = emit_qbe_package_with_tc(cr.pkg, cr.tc, true).ssa
+  qbe_set_verify_mono_canon(false)
+
+  // All 6 generic direct-statement-loop paths canonicalize cleanly without ICE: the
+  // leaves share `_ZO`, the self-recursive tco_swap carries its own call (`_ZC`).
+  assert_true(ssa.contains("function w $pion_fn_rotate_pod_branch__mono__ZO("), ssa)
+  assert_true(ssa.contains("function w $pion_fn_rotate_enum_branch__mono__ZO("), ssa)
+  assert_true(ssa.contains("function w $pion_fn_rotate_opt_branch__mono__ZO("), ssa)
+  assert_true(ssa.contains("function d $pion_fn_sift_sq_reuse__mono__ZO("), ssa)
+  assert_true(ssa.contains("function w $pion_fn_bubble_fp_eret__mono__ZO("), ssa)
+  assert_true(ssa.contains("function w $pion_fn_tco_swap__mono__ZO_ZC"), ssa)
+
+  // All 3 non-generic loop stale-map soundness cases go through $pion_arr_set,
+  // whose C pion_adopt -> pion_rc_freeze deep-freezes DeepY via PION_FLAG_DROP_MASK.
+  let u1_body = qso_extract_fn(ssa, "$pion_fn_u1_sq_rebind")
+  let u2_body = qso_extract_fn(ssa, "$pion_fn_u2_fp_rebind")
+  let u3_body = qso_extract_fn(ssa, "$pion_fn_u3_sq_shadow")
+  assert_true(u1_body.contains("call $pion_arr_set("), u1_body)
+  assert_true(u2_body.contains("call $pion_arr_set("), u2_body)
+  assert_true(u3_body.contains("call $pion_arr_set("), u3_body)
+}
+
+///|
+test "qbe_stable_ssa_fn_local_counters_and_content_addressed_lits" {
+  // Editing an earlier function (adding branches, new string literals, and new
+  // closures/nested closures) must leave a later function's emitted QBE SSA body
+  // — including %tN, @label_N, $pion_str_<digits>_hdr, $pion_cstr_<digits>, and
+  // $pion_clo_<hash8>_<idx> — 100% byte-identical.
+  let tail_src =
+    #|pub fn apply_fn(f : (Int) -> Int, v : Int) -> Int {
+    #|  f(v)
+    #|}
+    #|pub fn later_fn(x : Int) -> String {
+    #|  let f = fn(y : Int) -> Int {
+    #|    let g = fn(z : Int) -> Int { z + y }
+    #|    apply_fn(g, x)
+    #|  }
+    #|  if apply_fn(f, x) > 10 {
+    #|    "later_high"
+    #|  } else {
+    #|    "later_low"
+    #|  }
+    #|}
+    #|
+  let src_v1 =
+    "pub fn earlier_fn(a : Int) -> String {\n" +
+    "  if a > 0 { \"early_a\" } else { \"early_b\" }\n" +
+    "}\n\n" +
+    tail_src
+  let src_v2 =
+    "pub fn earlier_fn(a : Int) -> String {\n" +
+    "  let c1 = fn(k : Int) -> Int { k + 1 }\n" +
+    "  let c2 = fn(k : Int) -> Int { let c3 = fn(m : Int) -> Int { m * 2 }; c3(k) }\n" +
+    "  if c1(a) > 100 {\n" +
+    "    \"brand_new_early_string_1\"\n" +
+    "  } else if c2(a) > 50 {\n" +
+    "    \"brand_new_early_string_2\"\n" +
+    "  } else if a > 0 {\n" +
+    "    \"early_a\"\n" +
+    "  } else {\n" +
+    "    \"early_b\"\n" +
+    "  }\n" +
+    "}\n\n" +
+    tail_src
+  let cr1 = check_source_files_full("stab1", ["stab.pion"], [src_v1])
+  let cr2 = check_source_files_full("stab2", ["stab.pion"], [src_v2])
+  assert_true(cr1.diagnostics.length() == 0, check_result_to_json(cr1.diagnostics))
+  assert_true(cr2.diagnostics.length() == 0, check_result_to_json(cr2.diagnostics))
+  let ssa1 = emit_qbe_package_with_tc(cr1.pkg, cr1.tc, true).ssa
+  let ssa2 = emit_qbe_package_with_tc(cr2.pkg, cr2.tc, true).ssa
+
+  // Later function and its own closures must be byte-identical across edits to earlier_fn.
+  let lf1 = qso_extract_fn(ssa1, "$pion_fn_later_fn")
+  let lf2 = qso_extract_fn(ssa2, "$pion_fn_later_fn")
+  assert_true(lf1.length() > 0, "later_fn must be emitted")
+  assert_eq(lf1, lf2)
+
+  // Both %t0 and the per-function closure symbol must appear in later_fn.
+  let lf_tag = qbe_fn_hash8("$pion_fn_later_fn") + "_0"
+  let c1_sym = "$pion_clo_" + lf_tag
+  assert_true(lf1.contains("%t0 ="), "later_fn must reset temporaries at %t0:\n" + lf1)
+  assert_true(lf1.contains(c1_sym), "later_fn must reference per-fn closure " + c1_sym + ":\n" + lf1)
+  assert_eq(qso_extract_fn(ssa1, c1_sym), qso_extract_fn(ssa2, c1_sym))
+
+  // Nested closure inside c1_sym must use c1_sym's hash8 (no collision with enclosing fn).
+  let nested_sym = "$pion_clo_" + qbe_fn_hash8(c1_sym) + "_0"
+  assert_true(ssa1.contains("function l " + nested_sym + "("), "nested closure symbol missing:\n" + ssa1)
+  assert_eq(qso_extract_fn(ssa1, nested_sym), qso_extract_fn(ssa2, nested_sym))
+
+  // Content-addressed string symbols must be pure ASCII decimal digits so QBE ELF64
+  // `is_literal_label` preserves private_literal STT_SECTION.
+  let mut pos = 0
+  let mut found_str = 0
+  while pos < ssa2.length() {
+    let idx = ssa2.slice(pos, ssa2.length()).index_of("$pion_str_")
+    if idx < 0 {
+      break
+    }
+    let start = pos + idx + 10
+    let mut end = start
+    while end < ssa2.length() {
+      let ch = ssa2.code_unit_at(end)
+      if ch >= 48 && ch <= 57 {
+        end = end + 1
+      } else {
+        break
+      }
+    }
+    assert_true(end > start, "expected decimal digits after $pion_str_")
+    assert_true(
+      end + 4 <= ssa2.length() && ssa2.slice(end, end + 4) == "_hdr",
+      "expected _hdr immediately after decimal digits in $pion_str_",
+    )
+    found_str = found_str + 1
+    pos = end + 4
+  }
+  assert_true(found_str >= 4, "expected at least 4 content-addressed $pion_str_ refs")
+}
+
+///|
+test "qbe_size_opt_static_fixed_array_and_to_imm_consts" {
+  // Read-only private and public scalar literal tables become static data, so `init_consts` never references them and
+  // the linker drops every table whose readers are not linked.
+  let src =
+    #|let IA_TO_IMM : ImmArray[Int] = [0x61, -32, 2147483647].to_imm()
+    #|let IA_TO_IMM_S : ImmArray[String] = ["a", "b"].to_imm()
+    #|let FX_U64 : FixedArray[UInt64] = [18446744073709551615UL, 1UL]
+    #|let FX_DUP : FixedArray[UInt64] = [18446744073709551615UL, 1UL]
+    #|let FX_S : FixedArray[String] = ["x", "y"]
+    #|let FX_FROM : FixedArray[Int] = FixedArray::from_array([3, 4])
+    #|let FX_BITS : FixedArray[Double] = [Double::from_bits(0x3FF0000000000000L), Double::from_bits(-1L)]
+    #|let FX_FBITS : FixedArray[Float] = [Float::from_bits(0x40490FDB), Float32::from_bits(-1)]
+    #|let FX_TB : FixedArray[Byte] = [(48).to_byte(), (255).to_byte()]
+    #|let FX_EMPTY : FixedArray[Int] = []
+    #|let FX_RUNTIME : FixedArray[Int] = FixedArray::make(4, 0)
+    #|pub let FX_PUB_S : FixedArray[String] = ["p", "q"]
+    #|pub let FX_PUB_I : FixedArray[Int] = [5, 6]
+    #|let IA_RO : ImmArray[Int] = [7, 8]
+    #|fn patch() -> Int {
+    #|  FX_PUB_I[0] = 99
+    #|  42
+    #|}
+    #|let PATCHED : Int = patch()
+    #|pub extern "C" fn read_fixed() -> Int { FX_PUB_I[0] }
+    #|pub extern "C" fn read_imm() -> Int { IA_RO[0] }
+    #|pub fn touch(k : Int) -> Int {
+    #|  FX_U64.length() + IA_TO_IMM[1] + IA_TO_IMM_S.length() + FX_DUP.length() + FX_FROM[k] + FX_BITS.length() +
+    #|  FX_FBITS.length() + FX_TB.length() + FX_EMPTY.length() + FX_RUNTIME[0] + FX_S.length() +
+    #|  FX_PUB_S.length() + PATCHED
+    #|}
+  let cr = check_source_files_full("fx_static_pkg", ["main.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let nat = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "")
+  let init_body = qso_extract_fn(nat.ssa, "$pion_init_consts__body")
+  // Runtime init only for `FixedArray::make`, the `pub` `FixedArray[String]`
+  // (a mutable `!Send` global that stays thread-owned) and the computed `Int`.
+  assert_true(qso_count_substr(init_body, ", $pion_const_") == 3, init_body)
+  assert_true(init_body.contains("$pion_const_FX_RUNTIME") && init_body.contains("$pion_const_FX_PUB_S"), init_body)
+  assert_true(nat.ssa.contains("data $pion_const_FX_PUB_I = align 8 { l $__pion_imm_"), "scalar pub FixedArray is static")
+  // A static `FixedArray` can still be written by a later initializer (`patch`), so
+  // an export reading it keeps the init prologue; an `ImmArray` reader does not.
+  let fn_fixed = qso_extract_fn(nat.ssa, "$read_fixed")
+  let fn_imm = qso_extract_fn(nat.ssa, "$read_imm")
+  assert_true(fn_fixed.contains("init_consts"), fn_fixed)
+  assert_true(!fn_imm.contains("init_consts"), fn_imm)
+  assert_true(nat.ssa.contains("data $pion_const_IA_TO_IMM = align 8 { l $__pion_imm_"), "to_imm literal is static")
+  assert_true(nat.ssa.contains("data $pion_const_FX_U64 = align 8 { l $__pion_imm_"), "FixedArray literal is static")
+  // FixedArray descriptors: FROZEN | IMMORTAL (not DEEP_FROZEN), writable words, never shared.
+  assert_true(qso_count_substr(nat.ssa, "h 3, h 3, l 0, l ") == 9, nat.ssa)
+  assert_true(nat.ssa.contains("{ l -1, l 1 }"), "UInt64 words")
+  assert_true(nat.ssa.contains("{ l 4607182418800017408, l -1 }"), "Double::from_bits words")
+  assert_true(nat.ssa.contains("{ w 1078530011, w 4294967295 }"), "Float::from_bits words")
+  assert_true(nat.ssa.contains("{ b 48, b 255 }"), "to_byte words")
+  let mut fx_words_ro = 0
+  for ln in qso_split_lines(nat.ssa) {
+    if ln.contains("section \".rodata\"") && ln.contains("{ l -1, l 1 }") { fx_words_ro = fx_words_ro + 1 }
+  }
+  assert_true(fx_words_ro == 0, "FixedArray words must stay writable")
+  assert_true(qso_count_substr(nat.ssa, "{ l -1, l 1 }") == 2, "equal FixedArray tables keep separate words")
+  let wasm = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32")
+  assert_true(emit_wasm_from_ssa(wasm.ssa).length() > 8, "Wasm32 compiles static FixedArray consts")
+  assert_true(qso_extract_fn(wasm.ssa, "$read_fixed").contains("init_consts"), "Wasm32 FixedArray export keeps init")
+
+  // Multi-path unit builds: the same tables are static, `$pion_init_const_*` is an empty `ret`.
+  let prep = match cli_prepare_qbe_units("fx_unit_pkg", ["a.pion", "b.pion"], [src, "pub fn two() -> Int { touch(0) * 2 }\n"]) {
+    Ok(p) => p
+    Err(e) => { assert_true(false, e); return }
+  }
+  let u0 = emit_qbe_unit_entry_target_opts_syms(prep, 0, true, "", "", true, 0, false).ssa
+  assert_true(u0.contains("export function $pion_init_const_FX_U64() {\n@start\n    ret\n}"), u0)
+  assert_true(u0.contains("export data $pion_const_FX_U64 = align 8 { l $__pion_imm_"), u0)
+  assert_true(qso_extract_fn(u0, "$pion_init_const_FX_RUNTIME").contains("storel "), u0)
+}
+
+///|
+fn qso_chk(name : String, src : String, imported : Array[CheckedPackage], names : Array[String]) -> CheckedPackage {
+  let imps : Array[ImportedPkg] = []
+  let mut i = 0
+  while i < imported.length() {
+    imps.push(imported_pkg_new(names[i], imported[i].tc))
+    i = i + 1
+  }
+  let cr = check_source_files_with_imports(name, [name + ".pion"], [src], imps, true)
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  cr
+}
+
+///|
+test "qbe_size_opt_init_consts_follow_import_closure_in_kahn_order" {
+  // state <- aa <- xx, state <- bb <- yy; `app` imports state, xx, yy and declares
+  // an `unused` package it never imports. Global Kahn order: state, aa, bb, unused, xx, yy.
+  let state = qso_chk("state", "let seq : Array[Int] = [0]\npub fn note(k : Int) -> Int { seq[0] = seq[0] * 10 + k; seq[0] }\n", [], [])
+  let unused = qso_chk("unused", "fn mk() -> Array[Int] { [1, 2] }\nlet T : Array[Int] = mk()\npub fn get() -> Int { T[0] }\n", [], [])
+  let aa = qso_chk("aa", "import \"state\"\npub let VALUE : Int = state::note(1)\n", [state], ["state"])
+  let bb = qso_chk("bb", "import \"state\"\npub let VALUE : Int = state::note(2)\n", [state], ["state"])
+  let xx = qso_chk("xx", "import \"state\"\nimport \"aa\"\npub let VALUE : Int = state::note(3)\n", [state, aa], ["state", "aa"])
+  let yy = qso_chk("yy", "import \"state\"\nimport \"bb\"\npub let VALUE : Int = state::note(4)\n", [state, bb], ["state", "bb"])
+  let all = [state, aa, bb, unused, xx, yy]
+  let names = ["state", "aa", "bb", "unused", "xx", "yy"]
+  let app = qso_chk("app", "import \"state\"\nimport \"xx\"\nimport \"yy\"\nfn main() -> Int { state::note(0) }\n", all, names)
+  for target in ["", "wasm32"] {
+    let ssa = emit_qbe_package_multi_entry_target(app.pkg, app.tc, true, true, names, target == "wasm32", target, "", false).ssa
+    assert_true(!ssa.contains("pion_pkg_unused_"), ssa)
+    let mut last = -1
+    for n in ["state", "aa", "bb", "xx", "yy"] {
+      let at = qso_find_substr(ssa, "call $pion_pkg_" + n + "_init_consts()")
+      assert_true(at > last, "Kahn order broken at " + n + ": " + ssa)
+      last = at
+    }
+  }
+  // A library initializes only its import closure (xx: state, aa), still in Kahn order.
+  let xx_ssa = emit_qbe_package_multi(xx.pkg, xx.tc, true, false, ["state", "aa"]).ssa
+  assert_true(qso_find_substr(xx_ssa, "call $pion_pkg_state_init_consts()") < qso_find_substr(xx_ssa, "call $pion_pkg_aa_init_consts()"), xx_ssa)
+  // The closure follows the imported package's own imports (from its checker).
+  let lone = qso_chk("lone", "import \"xx\"\npub fn f() -> Int { 1 }\n", [xx], ["xx"])
+  let lone_ssa = emit_qbe_package_multi(lone.pkg, lone.tc, true, false, ["state", "aa", "unused", "xx"]).ssa
+  assert_true(lone_ssa.contains("call $pion_pkg_state_init_consts()") && lone_ssa.contains("call $pion_pkg_aa_init_consts()"), lone_ssa)
+  assert_true(!lone_ssa.contains("unused"), lone_ssa)
+}
+
+///|
+test "qbe_size_opt_headerless_stack_aggs" {
+  let ops_src =
+    #|pub enum Op {
+    #|  Add(Int, Int)
+    #|  Mul(Int, Int)
+    #|  Zero
+    #|}
+    #|
+    #|pub struct Pair3 {
+    #|  a : Int
+    #|  b : Int
+    #|  c : Int
+    #|}
+    #|
+    #|pub fn eval_op_xpkg(op : Op) -> Int {
+    #|  match op {
+    #|    Op::Add(x, y) => x + y
+    #|    Op::Mul(x, y) => x * y
+    #|    Op::Zero => 0
+    #|  }
+    #|}
+    #|
+    #|pub fn sum_pair_xpkg(p : Pair3) -> Int {
+    #|  p.a + p.b + p.c
+    #|}
+  let app_src =
+    #|import "ops"
+    #|
+    #|struct RcBox {
+    #|  tag : Int
+    #|  msg : String
+    #|  extra : Int
+    #|}
+    #|
+    #|enum RcOp {
+    #|  Tag(Int, String)
+    #|  Pair(String, Int)
+    #|  Empty
+    #|}
+    #|
+    #|fn eval_op_local(op : ops::Op) -> Int {
+    #|  match op {
+    #|    ops::Op::Add(x, y) => x + y
+    #|    ops::Op::Mul(x, y) => x * y
+    #|    ops::Op::Zero => 0
+    #|  }
+    #|}
+    #|
+    #|fn use_struct_local(x : Int) -> Int {
+    #|  let p = ops::Pair3::{ a: x, b: x + 1, c: x + 2 }
+    #|  ops::sum_pair_xpkg(p)
+    #|}
+    #|
+    #|fn use_tuple_local(x : Int) -> Int {
+    #|  let t = (x, x + 1, x + 2)
+    #|  t.0 + t.1 + t.2
+    #|}
+    #|
+    #|fn use_enum_local_and_xpkg(x : Int) -> Int {
+    #|  let op1 = ops::Op::Add(x, 3)
+    #|  let op2 = ops::Op::Mul(x, 4)
+    #|  eval_op_local(op1) + ops::eval_op_xpkg(op2)
+    #|}
+    #|
+    #|fn use_lsif_shared_enum(cond : Bool, x : Int) -> Int {
+    #|  let op = if cond {
+    #|    ops::Op::Add(x, 1)
+    #|  } else {
+    #|    ops::Op::Mul(x, 2)
+    #|  }
+    #|  eval_op_local(op)
+    #|}
+    #|
+    #|fn use_boxed_option_some(x : Int64) -> Int64 {
+    #|  let o : Option[Int64] = Some(x)
+    #|  match o {
+    #|    Some(v) => v + 1L
+    #|    None => 0L
+    #|  }
+    #|}
+    #|
+    #|fn use_rc_struct_and_enum(s : String, n : Int) -> Int {
+    #|  let b = RcBox::{ tag: n, msg: s + "!", extra: n + 1 }
+    #|  let r = RcOp::Tag(b.tag, s + "?")
+    #|  match r {
+    #|    RcOp::Tag(k, m) => k + b.msg.length() + m.length() + b.extra
+    #|    RcOp::Pair(m, k) => k + m.length()
+    #|    RcOp::Empty => 0
+    #|  }
+    #|}
+    #|
+    #|fn use_strview_local(s : String) -> Int {
+    #|  let v = s.as_view()
+    #|  v.length()
+    #|}
+    #|
+    #|fn escape_struct(x : Int) -> ops::Pair3 {
+    #|  ops::Pair3::{ a: x, b: x + 1, c: x + 2 }
+    #|}
+    #|
+    #|fn leaf_with_mut(p : ops::Pair3, mut acc : Int) -> Int {
+    #|  acc = acc + p.a + p.b + p.c
+    #|  acc
+    #|}
+    #|
+    #|// Recursion keeps the callee out of line in `--release`.
+    #|fn pass_through_mut(p : ops::Pair3, mut acc : Int) -> Int {
+    #|  if p.a < 0 { return pass_through_mut(p, mut acc) }
+    #|  leaf_with_mut(p, mut acc)
+    #|}
+    #|
+    #|fn call_pass_through_mut(x : Int) -> Int {
+    #|  let mut acc = 0
+    #|  pass_through_mut(ops::Pair3::{ a: x, b: x + 1, c: x + 2 }, mut acc)
+    #|}
+    #|
+    #|fn call_leaf_with_mut_local(x : Int) -> Int {
+    #|  let p = ops::Pair3::{ a: x, b: x + 1, c: x + 2 }
+    #|  let mut acc = 0
+    #|  leaf_with_mut(p, mut acc)
+    #|}
+    #|
+    #|fn main() -> Int {
+    #|  let a = use_struct_local(1) + use_tuple_local(2) + use_enum_local_and_xpkg(3)
+    #|  let b = use_lsif_shared_enum(true, 4) + use_boxed_option_some(5L).to_int()
+    #|  let c = use_rc_struct_and_enum("hi", 6) + use_strview_local("hello")
+    #|  let p = escape_struct(7)
+    #|  a + b + c + p.a + call_pass_through_mut(8) + call_leaf_with_mut_local(9)
+    #|}
+  let ops = qso_chk("ops", ops_src, [], [])
+  let app = qso_chk("app", app_src, [ops], ["ops"])
+  let nat_ssa = emit_qbe_package_multi_entry_target(app.pkg, app.tc, true, true, ["ops"], false, "", "", false).ssa
+  let meta_s_pod = (1L | (4L << 32) | (11L << 48)).to_string()
+  let meta_s_rc = (1L | (4L << 32) | (3L << 48)).to_string()
+  let meta_e_pod = (1L | (5L << 32) | (11L << 48)).to_string()
+  let meta_e_rc = (1L | (5L << 32) | (3L << 48)).to_string()
+  let no_hdr_fns = [
+    "$pion_pkg_app_fn_use_struct_local",
+    "$pion_pkg_app_fn_use_tuple_local",
+    "$pion_pkg_app_fn_use_enum_local_and_xpkg",
+    "$pion_pkg_app_fn_use_lsif_shared_enum",
+    "$pion_pkg_app_fn_use_boxed_option_some",
+    "$pion_pkg_app_fn_use_strview_local",
+  ]
+  for sym in no_hdr_fns {
+    let f = qso_extract_fn(nat_ssa, sym)
+    assert_true(f.length() > 0, "missing " + sym)
+    assert_true(f.contains("alloc8 "), sym + " must stack-allocate:\n" + f)
+    assert_true(!f.contains("pion_alloc") && !(f.contains("$pion_box") || f.contains("$__pion_rtw2_box")), sym + " must not heap-allocate:\n" + f)
+    assert_true(!f.contains("pion_rc_dec"), sym + " must not emit pion_rc_dec:\n" + f)
+    assert_true(!f.contains(", 24\n"), sym + " must not emit 24B header add:\n" + f)
+    assert_true(!f.contains(meta_s_pod) && !f.contains(meta_s_rc) && !f.contains(meta_e_pod) && !f.contains(meta_e_rc), sym + " must not emit 24B header meta_word:\n" + f)
+  }
+  assert_true(!qso_extract_fn(nat_ssa, "$pion_pkg_app_fn_use_struct_local").contains("storel 0, "), "use_struct_local must not emit header zero store")
+  assert_true(!qso_extract_fn(nat_ssa, "$pion_pkg_app_fn_use_tuple_local").contains("storel 0, "), "use_tuple_local must not emit header zero store")
+  assert_true(!qso_extract_fn(nat_ssa, "$pion_pkg_app_fn_use_boxed_option_some").contains("storel 0, "), "use_boxed_option_some must not emit header zero store")
+  assert_true(!qso_extract_fn(nat_ssa, "$pion_pkg_app_fn_use_strview_local").contains("storel 0, "), "use_strview_local must not emit header zero store")
+  // RC-field non-escaping struct & enum: headerless stack slots, 0 heap allocs for
+  // parent aggregates, child Strings still released via RC dec.
+  let f_rc = qso_extract_fn(nat_ssa, "$pion_pkg_app_fn_use_rc_struct_and_enum")
+  assert_true(f_rc.length() > 0, "missing $pion_pkg_app_fn_use_rc_struct_and_enum")
+  assert_true(f_rc.contains("alloc8 24"), "RcBox/RcOp must use headerless 24B stack slot:\n" + f_rc)
+  assert_true(!f_rc.contains("alloc8 48"), "RcBox/RcOp must not allocate 24B header:\n" + f_rc)
+  assert_true(!f_rc.contains("pion_alloc") && !(f_rc.contains("$pion_box") || f_rc.contains("$__pion_rtw2_box")), "RcBox/RcOp must not heap-allocate:\n" + f_rc)
+  assert_true(!f_rc.contains(meta_s_pod) && !f_rc.contains(meta_s_rc) && !f_rc.contains(meta_e_pod) && !f_rc.contains(meta_e_rc), "RcBox/RcOp must not emit 24B header meta_word:\n" + f_rc)
+  assert_true(f_rc.contains("pion_rc_dec") || f_rc.contains("@_rcd_"), "child RC fields must still be released:\n" + f_rc)
+  // Callee that forwards its param to a `mut`-arg sub-call RC-pins the param across
+  // the call, so caller must NOT pass a headerless stack slot into `pass_through_mut`.
+  let f_mut = qso_extract_fn(nat_ssa, "$pion_pkg_app_fn_call_pass_through_mut")
+  assert_true(f_mut.length() > 0 && (f_mut.contains("pion_alloc") || (f_mut.contains("$pion_box") || f_mut.contains("$__pion_rtw2_box"))), "call_pass_through_mut must heap-allocate when callee forwards to mut-arg call:\n" + f_mut)
+  // Local non-escaping aggregate passed to a read-only callee that also takes a `mut` arg:
+  // `g.immortal_regs` guarantees 0 RC inc/dec even under `has_mut_arg` (`pir_qbe.pion:6846`).
+  let f_mut_loc = qso_extract_fn(nat_ssa, "$pion_pkg_app_fn_call_leaf_with_mut_local")
+  assert_true(f_mut_loc.length() > 0, "missing $pion_pkg_app_fn_call_leaf_with_mut_local")
+  assert_true(f_mut_loc.contains("alloc8 24"), "call_leaf_with_mut_local must use headerless alloc8 24:\n" + f_mut_loc)
+  assert_true(!f_mut_loc.contains("pion_alloc") && !(f_mut_loc.contains("$pion_box") || f_mut_loc.contains("$__pion_rtw2_box")), "call_leaf_with_mut_local must not heap-allocate:\n" + f_mut_loc)
+  assert_true(!f_mut_loc.contains("pion_rc_inc") && t_box_retains(f_mut_loc) == 0 && !f_mut_loc.contains("pion_rc_dec"), "call_leaf_with_mut_local must emit 0 RC inc/dec:\n" + f_mut_loc)
+  assert_true(!f_mut_loc.contains(meta_s_pod) && !f_mut_loc.contains(meta_s_rc) && !f_mut_loc.contains(meta_e_pod) && !f_mut_loc.contains(meta_e_rc), "call_leaf_with_mut_local must not emit 24B header meta_word:\n" + f_mut_loc)
+  // Truly escaping aggregate must still heap-allocate.
+  let f_esc = qso_extract_fn(nat_ssa, "$pion_pkg_app_fn_escape_struct")
+  assert_true(f_esc.length() > 0 && !f_esc.contains("alloc8 ") && (f_esc.contains("pion_alloc") || (f_esc.contains("$pion_box") || f_esc.contains("$__pion_rtw2_box"))), "escape_struct must heap-allocate:\n" + f_esc)
+  // Wasm32 preserves 24B stack object header contract.
+  let wasm_ssa = emit_qbe_package_multi_entry_target(app.pkg, app.tc, true, true, ["ops"], true, "wasm32", "", false).ssa
+  let fw = qso_extract_fn(wasm_ssa, "$pion_pkg_app_fn_use_struct_local")
+  assert_true(fw.length() > 0 && (fw.contains("__pion_rtw2_stk_box") || fw.contains("__pion_rtw2_stk_hdr")), "wasm32 must keep 24B stack header:\n" + fw)
+}
+
+///|
+test "pir chained ret_epis share prefix drops in O(N) across returns, moves, closures, sret and unit" {
+  let src =
+    #|val struct BigBox {
+    #|  a : String
+    #|  b : String
+    #|  c : String
+    #|  d : String
+    #|}
+    #|
+    #|fn mk(tag : String, n : Int) -> String {
+    #|  tag + "_" + n.to_string()
+    #|}
+    #|
+    #|fn ladder_let_mut(k : Int) -> Int {
+    #|  let s0 = mk("a", k)
+    #|  let mut s1 = mk("b", k)
+    #|  if k == 2 { return s0.length() + s1.length() }
+    #|  let s2 = mk("c", k)
+    #|  let s3 = mk("d", k)
+    #|  let mut s4 = mk("e", k)
+    #|  if k == 5 { s1 = mk("b2", k); return s2.length() + s4.length() }
+    #|  let s5 = mk("f", k)
+    #|  let s6 = mk("g", k)
+    #|  let s7 = mk("h", k)
+    #|  let s8 = mk("i", k)
+    #|  let mut s9 = mk("j", k)
+    #|  if k == 10 { s4 = mk("e2", k); return s5.length() + s9.length() }
+    #|  let s10 = mk("k", k)
+    #|  let s11 = mk("l", k)
+    #|  let s12 = mk("m", k)
+    #|  let s13 = mk("n", k)
+    #|  let s14 = mk("o", k)
+    #|  let s15 = mk("p", k)
+    #|  let s16 = mk("q", k)
+    #|  let s17 = mk("r", k)
+    #|  let s18 = mk("s", k)
+    #|  let s19 = mk("t", k)
+    #|  if k == 20 { s9 = mk("j2", k); return s10.length() + s19.length() }
+    #|  s0.length() + s1.length() + s2.length() + s3.length() + s4.length() +
+    #|  s5.length() + s6.length() + s7.length() + s8.length() + s9.length() +
+    #|  s10.length() + s11.length() + s12.length() + s13.length() + s14.length() +
+    #|  s15.length() + s16.length() + s17.length() + s18.length() + s19.length()
+    #|}
+    #|
+    #|fn move_last_and_mid(k : Int) -> String {
+    #|  let a = mk("m0", k)
+    #|  let b = mk("m1", k)
+    #|  let c = mk("m2", k)
+    #|  if k == 1 { return c }
+    #|  let d = mk("m3", k)
+    #|  let e = mk("m4", k)
+    #|  let f = mk("m5", k)
+    #|  if k == 2 { return c }
+    #|  if k == 3 { return f }
+    #|  let g = mk("m6", k)
+    #|  let h = mk("m7", k)
+    #|  if k == 4 { return d }
+    #|  let res = a + b + g + h + e
+    #|  res
+    #|}
+    #|
+    #|fn make_closure_early_ret() -> (Int) -> Int {
+    #|  fn(x : Int) -> Int {
+    #|    let a = mk("c0", x)
+    #|    let b = mk("c1", x)
+    #|    if x == 1 { return a.length() + b.length() }
+    #|    let c = mk("c2", x)
+    #|    let d = mk("c3", x)
+    #|    if x == 2 { return c.length() + d.length() }
+    #|    let e = mk("c4", x)
+    #|    let g = mk("c5", x)
+    #|    a.length() + b.length() + c.length() + d.length() + e.length() + g.length()
+    #|  }
+    #|}
+    #|
+    #|fn sret_res_early(k : Int) -> Result[String, String] {
+    #|  let a = mk("r0", k)
+    #|  let b = mk("r1", k)
+    #|  if k == 1 { return Err(a) }
+    #|  let c = mk("r2", k)
+    #|  let d = mk("r3", k)
+    #|  if k == 2 { return Ok(d) }
+    #|  let e = mk("r4", k)
+    #|  let f = mk("r5", k)
+    #|  Ok(b + c + e + f)
+    #|}
+    #|
+    #|fn sret_big_early(k : Int) -> BigBox {
+    #|  let a = mk("b0", k)
+    #|  let b = mk("b1", k)
+    #|  if k == 1 { return BigBox::{ a: mk("x", k), b: mk("y", k), c: mk("z", k), d: mk("w", k) } }
+    #|  let c = mk("b2", k)
+    #|  let d = mk("b3", k)
+    #|  if k == 2 { return BigBox::{ a: mk("p", k), b: mk("q", k), c: mk("r", k), d: mk("s", k) } }
+    #|  let e = mk("b4", k)
+    #|  let f = mk("b5", k)
+    #|  BigBox::{ a: a + e, b: b + f, c: c, d: d }
+    #|}
+    #|
+    #|fn unit_early(k : Int, acc : Array[Int]) -> Unit {
+    #|  let a = mk("u0", k)
+    #|  let b = mk("u1", k)
+    #|  if k == 1 { acc.push(a.length() + b.length()); return }
+    #|  let c = mk("u2", k)
+    #|  let d = mk("u3", k)
+    #|  if k == 2 { acc.push(c.length() + d.length()); return }
+    #|  let e = mk("u4", k)
+    #|  let f = mk("u5", k)
+    #|  acc.push(a.length() + b.length() + c.length() + d.length() + e.length() + f.length())
+    #|}
+    #|
+    #|fn main() -> Int {
+    #|  let acc : Array[Int] = []
+    #|  unit_early(1, acc)
+    #|  let r = sret_res_early(2)
+    #|  let bx = sret_big_early(1)
+    #|  let cf = make_closure_early_ret()
+    #|  ladder_let_mut(5) + move_last_and_mid(3).length() + cf(2) + acc.length() + bx.a.length() + match r { Ok(s) => s.length(); Err(s) => s.length() }
+    #|}
+  let app = qso_chk("app", src, [], [])
+  let nat_ssa = emit_qbe_package_multi_entry_target(app.pkg, app.tc, true, true, [], false, "", "", false).ssa
+  // Helper: verify every `jmp @pir_repi_*` is strictly forward (`target_pos > cur_pos`)
+  // and return the count of chained epilogue-to-epilogue forward jumps.
+  let check_repi_forward_chain = fn(fn_ssa : String, label : String) -> Int {
+    let lines = qso_split_lines(fn_ssa)
+    let lbl_line : Map[String, Int] = Map([])
+    let mut li = 0
+    while li < lines.length() {
+      let line = lines[li]
+      if line.length() > 1 && str_code_at(line, 0) == 64 {
+        lbl_line.set(line, li)
+      }
+      li = li + 1
+    }
+    let mut in_repi = false
+    let mut chain_jmps = 0
+    li = 0
+    while li < lines.length() {
+      let line = lines[li]
+      if line.length() > 1 && str_code_at(line, 0) == 64 {
+        in_repi = line.starts_with("@pir_repi_")
+      } else if line.starts_with("  jmp @pir_repi_") || line.starts_with(" jmp @pir_repi_") {
+        let jpos = qso_find_substr(line, "@pir_repi_")
+        let target = slice_str(line, jpos, line.length())
+        match lbl_line.get(target) {
+          Some(tline) =>
+            assert_true(tline > li, label + " has backward @pir_repi_ jump to " + target + ":\n" + fn_ssa)
+          None =>
+            assert_true(false, label + " missing target " + target + ":\n" + fn_ssa)
+        }
+        if in_repi {
+          chain_jmps = chain_jmps + 1
+        }
+      }
+      li = li + 1
+    }
+    chain_jmps
+  }
+  let f_lad = qso_extract_fn(nat_ssa, "$pion_pkg_app_fn_ladder_let_mut")
+  assert_true(f_lad.length() > 0, "missing ladder_let_mut")
+  assert_true(check_repi_forward_chain(f_lad, "ladder_let_mut") >= 3, "ladder_let_mut must have >=3 forward chained @pir_repi_ jumps:\n" + f_lad)
+  // Without chaining, 5 return points at depths 2+5+10+20+20 would emit 57+ rc_decs;
+  // with prefix chaining, each of the 20 locals + 3 mut reassignments is dec'd once (<= 28).
+  let lad_decs = qso_count_substr(f_lad, "pion_rc_dec(")
+  assert_true(lad_decs > 0 && lad_decs <= 28, "ladder_let_mut must stay O(N), got " + lad_decs.to_string() + ":\n" + f_lad)
+  let f_mov = qso_extract_fn(nat_ssa, "$pion_pkg_app_fn_move_last_and_mid")
+  assert_true(f_mov.length() > 0 && check_repi_forward_chain(f_mov, "move_last_and_mid") >= 2, "move_last_and_mid must forward-chain @pir_repi_:\n" + f_mov)
+  let mov_decs = qso_count_substr(f_mov, "pion_rc_dec(")
+  assert_true(mov_decs > 0 && mov_decs <= 20, "move_last_and_mid must stay O(N), got " + mov_decs.to_string() + ":\n" + f_mov)
+  let f_res = qso_extract_fn(nat_ssa, "$pion_pkg_app_fn_sret_res_early")
+  assert_true(f_res.length() > 0 && check_repi_forward_chain(f_res, "sret_res_early") >= 1, "sret_res_early must forward-chain @pir_repi_:\n" + f_res)
+  let f_big = qso_extract_fn(nat_ssa, "$pion_pkg_app_fn_sret_big_early")
+  assert_true(f_big.length() > 0 && check_repi_forward_chain(f_big, "sret_big_early") >= 1, "sret_big_early (val struct sret_val) must forward-chain @pir_repi_:\n" + f_big)
+  let f_unit = qso_extract_fn(nat_ssa, "$pion_pkg_app_fn_unit_early")
+  assert_true(f_unit.length() > 0 && check_repi_forward_chain(f_unit, "unit_early") >= 2, "unit_early must forward-chain @pir_repi_:\n" + f_unit)
+  let clo_pos = qso_find_substr(nat_ssa, "function l $pion_clo_")
+  assert_true(clo_pos >= 0, "missing emitted closure function in SSA")
+  let clo_tail = slice_str(nat_ssa, clo_pos, nat_ssa.length())
+  let clo_end = qso_find_substr(clo_tail, "}\n")
+  let f_clo = if clo_end >= 0 { slice_str(clo_tail, 0, clo_end + 1) } else { clo_tail }
+  assert_true(check_repi_forward_chain(f_clo, "closure_early_ret") >= 2, "closure_early_ret closure must forward-chain @pir_repi_:\n" + f_clo)
+  // Wasm32 target also emits strictly forward chained @pir_repi_ in O(N) and lowers cleanly to valid Wasm.
+  let wasm_ssa = emit_qbe_package_multi_entry_target(app.pkg, app.tc, true, true, [], true, "wasm32", "", false).ssa
+  let fw_lad = qso_extract_fn(wasm_ssa, "$pion_pkg_app_fn_ladder_let_mut")
+  assert_true(fw_lad.length() > 0 && check_repi_forward_chain(fw_lad, "wasm32 ladder_let_mut") >= 3, "wasm32 ladder_let_mut must forward-chain @pir_repi_:\n" + fw_lad)
+  let fw_lad_decs = qso_count_substr(fw_lad, "pion_rc_dec(")
+  // On Wasm32, `mk` is inlined (23 temp decs) + 3 mut-reassign decs + 20 chained epilogue decs = 46 (vs 83 unchained).
+  assert_true(fw_lad_decs > 0 && fw_lad_decs <= 48, "wasm32 ladder_let_mut must stay O(N), got " + fw_lad_decs.to_string() + ":\n" + fw_lad)
+  let wb = emit_wasm_from_ssa(wasm_ssa)
+  assert_true(wb.length() > 8 && wb[0] == b'\x00' && wb[1] == b'a' && wb[2] == b's' && wb[3] == b'm', "wasm32 emit_wasm_from_ssa must produce valid wasm binary")
+}
+
+///|
+test "pir_match_niche_option_mut_field_rc_elision" {
+  let src =
+    #|struct DomNode {
+    #|  tag : String
+    #|  mut parent : Option[DomNode]
+    #|  imm_opt : Option[DomNode]
+    #|  mut int_opt : Option[Int]
+    #|  mut pair_opt : Option[(String, String)]
+    #|}
+    #|
+    #|fn mk_node(t : String) -> DomNode {
+    #|  let p = DomNode::{ tag: t + "_p", parent: None, imm_opt: None, int_opt: Some(7), pair_opt: None }
+    #|  DomNode::{ tag: t, parent: Some(p), imm_opt: Some(p), int_opt: Some(9), pair_opt: Some((t + "_a", t + "_b")) }
+    #|}
+    #|
+    #|pub fn element_parent(n : DomNode) -> Option[DomNode] {
+    #|  let p = match n.parent {
+    #|    Some(p) => p
+    #|    None => return None
+    #|  }
+    #|  Some(p)
+    #|}
+    #|
+    #|pub fn imm_opt_len(n : DomNode) -> Int {
+    #|  match n.imm_opt {
+    #|    Some(p) => p.tag.length()
+    #|    None => 0
+    #|  }
+    #|}
+    #|
+    #|pub fn overwrite_in_some(n : DomNode) -> Int {
+    #|  match n.parent {
+    #|    Some(p) => {
+    #|      n.parent = None
+    #|      p.tag.length()
+    #|    }
+    #|    None => 0
+    #|  }
+    #|}
+    #|
+    #|pub fn temp_host_match(t : String) -> Int {
+    #|  match mk_node(t).parent {
+    #|    Some(p) => p.tag.length()
+    #|    None => 0
+    #|  }
+    #|}
+    #|
+    #|pub fn non_niche_int_opt(n : DomNode) -> Int {
+    #|  match n.int_opt {
+    #|    Some(v) => v + 1
+    #|    None => 0
+    #|  }
+    #|}
+    #|
+    #|pub fn nested_pair_opt(n : DomNode) -> Int {
+    #|  match n.pair_opt {
+    #|    Some((a, b)) => {
+    #|      n.pair_opt = None
+    #|      a.length() + b.length()
+    #|    }
+    #|    None => 0
+    #|  }
+    #|}
+    #|
+    #|enum EitherStr { Left(String); Right(String) }
+    #|struct OuterDom { mid : DomNode; mut either_opt : Option[EitherStr] }
+    #|struct GBox[T] { mut item : Option[T] }
+    #|
+    #|pub fn eis_parent_len(n : DomNode) -> Int {
+    #|  if n.parent is Some(p) {
+    #|    n.parent = None
+    #|    p.tag.length()
+    #|  } else {
+    #|    0
+    #|  }
+    #|}
+    #|
+    #|pub fn try_parent_opt(n : DomNode) -> Option[DomNode] {
+    #|  let p = n.parent?
+    #|  Some(p)
+    #|}
+    #|
+    #|pub fn two_level_parent_ow(o : OuterDom) -> Int {
+    #|  match o.mid.parent {
+    #|    Some(p) => {
+    #|      o.mid.parent = None
+    #|      p.tag.length()
+    #|    }
+    #|    None => 0
+    #|  }
+    #|}
+    #|
+    #|pub fn or_pat_ow(o : OuterDom) -> Int {
+    #|  match o.either_opt {
+    #|    Some(Left(a)) | Some(Right(a)) => {
+    #|      o.either_opt = None
+    #|      a.length()
+    #|    }
+    #|    None => 0
+    #|  }
+    #|}
+    #|
+    #|fn gbox_take[T](g : GBox[T]) -> Option[T] {
+    #|  let v = match g.item {
+    #|    Some(x) => x
+    #|    None => return None
+    #|  }
+    #|  Some(v)
+    #|}
+    #|
+    #|pub fn gbox_dom_take(g : GBox[DomNode]) -> Option[DomNode] {
+    #|  gbox_take(g)
+    #|}
+    #|
+    #|pub fn main() -> Int {
+    #|  let n = mk_node("div")
+    #|  let k = match element_parent(n) { Some(p) => p.tag.length(); None => 0 }
+    #|  let o = OuterDom::{ mid: mk_node("mid"), either_opt: Some(Left("hi")) }
+    #|  let gb = GBox::{ item: Some(mk_node("g")) }
+    #|  let k2 = match try_parent_opt(n) { Some(p) => p.tag.length(); None => 0 }
+    #|  let k3 = match gbox_dom_take(gb) { Some(p) => p.tag.length(); None => 0 }
+    #|  k + k2 + k3 + imm_opt_len(n) + overwrite_in_some(n) + temp_host_match("span") + non_niche_int_opt(n) + nested_pair_opt(n) + eis_parent_len(mk_node("e")) + two_level_parent_ow(o) + or_pat_ow(o)
+    #|}
+  let cr = qso_chk("nopt", src, [], [])
+  let ssa = emit_qbe_package_multi_entry(cr.pkg, cr.tc, true, true, [], true, "", false).ssa
+  // 1. element_parent: None arm has 0 rc_inc/rc_dec; Some(p) arm has exactly 1 rc_inc and 0 rc_dec (moved into return).
+  let f_ep = qso_extract_fn(ssa, "$pion_pkg_nopt_fn_element_parent")
+  assert_true(f_ep.length() > 0, "missing element_parent")
+  let ep_inc = qso_count_substr(f_ep, "pion_rc_inc")
+  let ep_dec = qso_count_substr(f_ep, "pion_rc_dec")
+  assert_true(ep_inc == 1 && ep_dec == 0, "element_parent expected inc=1 dec=0, got inc=" + ep_inc.to_string() + " dec=" + ep_dec.to_string() + ":\n" + f_ep)
+  // 2. Immutable local's immutable Option field stays 0 rc_inc / 0 rc_dec (no regression).
+  let f_imm = qso_extract_fn(ssa, "$pion_pkg_nopt_fn_imm_opt_len")
+  assert_true(f_imm.length() > 0, "missing imm_opt_len")
+  let imm_inc = qso_count_substr(f_imm, "pion_rc_inc")
+  let imm_dec = qso_count_substr(f_imm, "pion_rc_dec")
+  assert_true(imm_inc == 0 && imm_dec == 0, "imm_opt_len expected inc=0 dec=0, got inc=" + imm_inc.to_string() + " dec=" + imm_dec.to_string() + ":\n" + f_imm)
+  // 3. Overwrite in Some(p): rc_inc(p) happens in Some arm BEFORE `n.parent = None` storel 0, and exactly 1 rc_inc total.
+  let f_ow = qso_extract_fn(ssa, "$pion_pkg_nopt_fn_overwrite_in_some")
+  assert_true(f_ow.length() > 0, "missing overwrite_in_some")
+  let ow_inc = qso_count_substr(f_ow, "pion_rc_inc")
+  assert_true(ow_inc == 1, "overwrite_in_some expected inc=1, got " + ow_inc.to_string() + ":\n" + f_ow)
+  let pos_inc = qso_find_substr(f_ow, "pion_rc_inc")
+  let pos_store = qso_find_substr(f_ow, "storel 0, ")
+  assert_true(pos_inc >= 0 && pos_store >= 0 && pos_inc < pos_store, "overwrite_in_some must retain p before clearing n.parent:\n" + f_ow)
+  // 4. Temp host `mk_node(t).parent`: retains p in Some arm and drops temp host.
+  let f_th = qso_extract_fn(ssa, "$pion_pkg_nopt_fn_temp_host_match")
+  assert_true(f_th.length() > 0, "missing temp_host_match")
+  let th_inc = qso_count_substr(f_th, "pion_rc_inc")
+  let th_dec = qso_count_substr(f_th, "pion_rc_dec")
+  assert_true(th_inc == 1 && th_dec >= 2, "temp_host_match expected inc=1 dec>=2, got inc=" + th_inc.to_string() + " dec=" + th_dec.to_string() + ":\n" + f_th)
+  // 5. Non-niche Option[Int] and nested Some((a, b)) compile cleanly and retain nested bindings.
+  let f_ni = qso_extract_fn(ssa, "$pion_pkg_nopt_fn_non_niche_int_opt")
+  assert_true(f_ni.length() > 0, "missing non_niche_int_opt")
+  let f_np = qso_extract_fn(ssa, "$pion_pkg_nopt_fn_nested_pair_opt")
+  assert_true(f_np.length() > 0, "missing nested_pair_opt")
+  let np_inc = qso_count_substr(f_np, "pion_rc_inc")
+  assert_true(np_inc == 2, "nested_pair_opt expected inc=2, got " + np_inc.to_string() + ":\n" + f_np)
+  // 6. EIs, `?` (lb_try), 2-level `o.mid.parent`, or-pattern, and generic `GBox[DomNode]`.
+  let f_eis = qso_extract_fn(ssa, "$pion_pkg_nopt_fn_eis_parent_len")
+  assert_true(f_eis.length() > 0, "missing eis_parent_len")
+  assert_eq(qso_count_substr(f_eis, "pion_rc_inc"), 1)
+  assert_true(qso_find_substr(f_eis, "pion_rc_inc") < qso_find_substr(f_eis, "storel 0, "), "eis_parent_len must retain p before overwrite:\n" + f_eis)
+  let f_try = qso_extract_fn(ssa, "$pion_pkg_nopt_fn_try_parent_opt")
+  assert_true(f_try.length() > 0, "missing try_parent_opt")
+  assert_eq(qso_count_substr(f_try, "pion_rc_inc"), 1)
+  assert_eq(qso_count_substr(f_try, "pion_rc_dec"), 0)
+  let f_2l = qso_extract_fn(ssa, "$pion_pkg_nopt_fn_two_level_parent_ow")
+  assert_true(f_2l.length() > 0, "missing two_level_parent_ow")
+  assert_eq(qso_count_substr(f_2l, "pion_rc_inc"), 1)
+  assert_true(qso_find_substr(f_2l, "pion_rc_inc") < qso_find_substr(f_2l, "storel 0, "), "two_level_parent_ow must retain p before overwrite:\n" + f_2l)
+  let f_or = qso_extract_fn(ssa, "$pion_pkg_nopt_fn_or_pat_ow")
+  assert_true(f_or.length() > 0, "missing or_pat_ow")
+  assert_eq(qso_count_substr(f_or, "pion_rc_inc"), 1)
+  assert_true(qso_find_substr(f_or, "pion_rc_inc") < qso_find_substr(f_or, "storel 0, "), "or_pat_ow must retain a before overwrite:\n" + f_or)
+  let f_gb = qso_extract_fn(ssa, "$pion_pkg_nopt_fn_gbox_dom_take")
+  assert_true(f_gb.length() > 0, "missing gbox_dom_take")
+}
+
+///|
+/// Number of specialized definitions of `$pion_fn_<name>` in `ssa`.
+fn qso_mono_defs(ssa : String, name : String) -> Int {
+  let mut n = 0
+  for ln in qso_split_lines(ssa) {
+    if ln.starts_with("function ") && ln.contains(" $pion_fn_" + name + "__mono_") {
+      n = n + 1
+    }
+  }
+  n
+}
+
+///|
+/// `contents_row`-style generics over `(Option[J_k], J_k)` / `(Int, J_k)` for 20 distinct
+/// deep structs `J_k`: flat tuples share one structural RC class per slot shape.
+fn qso_flat_canon_src() -> String {
+  let sb = StringBuilder()
+  sb.write_string(
+    #|struct Entry[K, V] { key : K, value : V }
+    #|val struct NumberRow { key : Int, value : String }
+    #|val struct TextRow { key : String, value : String }
+    #|val struct Tagged[T] { tag : Int, value : String }
+    #|
+    #|fn boxed_apply[T](x : Option[T], f : (T) -> Int) -> Int {
+    #|  let xs : Array[Option[T]] = [x]
+    #|  match xs[0] {
+    #|    Some(v) => f(v)
+    #|    None => 0
+    #|  }
+    #|}
+    #|
+    #|fn boxed_key[K, V](xs : Array[Entry[K, V]]) -> K {
+    #|  xs[0].key
+    #|}
+    #|
+    #|fn first[T](xs : Array[T]) -> T {
+    #|  xs[0]
+    #|}
+    #|
+    #|struct Sig[T] { cur : T }
+    #|struct FakeView { rows : Array[String], n : Int }
+    #|enum Wrap[T] { Pairs(Array[(Int, T)]); Nil }
+    #|val struct PackedPt { x : Int, y : Int }
+    #|
+    #|fn contents_row[T](v : FakeView, row : T, sig : Sig[T], cb : (T) -> Int) -> Int {
+    #|  let cells = [row, sig.cur]
+    #|  cb(cells[1]) + cells.length() + v.rows.length() + v.n
+    #|}
+    #|
+    #|fn each_by[T](xs : Array[T], f : (T) -> Int) -> Int {
+    #|  let mut s = 0
+    #|  let mut i = 0
+    #|  while i < xs.length() {
+    #|    s = s + f(xs[i])
+    #|    i = i + 1
+    #|  }
+    #|  s
+    #|}
+    #|
+    #|struct Cell[T] { mut cur : T, subs : Array[String] }
+    #|
+    #|fn cell_set[T](c : Cell[T], v : T) -> Int {
+    #|  c.cur = v
+    #|  c.subs.push("s")
+    #|  c.subs[0].length() + c.subs.length()
+    #|}
+    #|
+    #|fn id[T](x : T) -> T {
+    #|  x
+    #|}
+    #|
+    #|fn fresh_push[T](v : T) -> Int {
+    #|  let out : Array[T] = []
+    #|  out.push(v)
+    #|  out.length()
+    #|}
+    #|
+    #|fn swap_same[T](xs : Array[T], i : Int, j : Int) -> Unit {
+    #|  let t = xs[i]
+    #|  xs[i] = xs[j]
+    #|  xs[j] = t
+    #|}
+    #|
+    #|fn rows_of[T](x : T) -> Int {
+    #|  let out : Array[(Option[T], T)] = []
+    #|  out.push((Some(x), x))
+    #|  fresh_push((Some(x), x)) + out.length()
+    #|}
+    #|
+  )
+  let mut k = 1
+  while k <= 20 {
+    sb.write_string("struct J\{k} { s : String, xs : Array[Int] }\n")
+    k = k + 1
+  }
+  sb.write_string("pub fn run_flat() -> Int {\n  let fv = FakeView::{ rows: [\"r\"], n: 1 }\n  let mut acc = 0\n")
+  k = 1
+  while k <= 20 {
+    let j = "J\{k}"
+    let ot = "(Option[\{j}], \{j})"
+    let it = "(Int, \{j})"
+    let nt = "((Option[\{j}], Int), \{j})"
+    sb.write_string(
+      "  let j\{k} = \{j}::{ s: \"x\", xs: [\{k}] }\n" +
+      "  let o\{k} : \{ot} = (Some(j\{k}), j\{k})\n" +
+      "  let i\{k} : \{it} = (\{k}, j\{k})\n" +
+      "  let n\{k} : \{nt} = ((Some(j\{k}), \{k}), j\{k})\n" +
+      "  acc = acc + contents_row(fv, o\{k}, Sig::{ cur: o\{k} }, fn(t : \{ot}) -> Int { t.1.xs.length() })\n" +
+      "  acc = acc + contents_row(fv, i\{k}, Sig::{ cur: i\{k} }, fn(t : \{it}) -> Int { t.0 })\n" +
+      "  acc = acc + each_by([o\{k}, o\{k}], fn(t : \{ot}) -> Int { t.1.xs.length() })\n" +
+      "  acc = acc + each_by([i\{k}], fn(t : \{it}) -> Int { t.0 })\n" +
+      "  acc = acc + each_by([n\{k}], fn(t : \{nt}) -> Int { t.1.xs.length() })\n" +
+      "  acc = acc + each_by([(\"s\", j\{k})], fn(t : (String, \{j})) -> Int { t.0.length() })\n" +
+      "  acc = acc + each_by([(1.5, j\{k})], fn(t : (Double, \{j})) -> Int { t.1.xs.length() })\n" +
+      "  let _ = id(o\{k})\n" +
+      "  acc = acc + cell_set(Cell::{ cur: o\{k}, subs: [] }, o\{k})\n" +
+      "  acc = acc + cell_set(Cell::{ cur: i\{k}, subs: [] }, i\{k})\n" +
+      "  acc = acc + cell_set(Cell::{ cur: j\{k}, subs: [] }, j\{k})\n" +
+      "  let _ = id(Wrap::Pairs([(\{k}, j\{k})]))\n" +
+      "  acc = acc + fresh_push(o\{k})\n" +
+      "  swap_same([o\{k}, o\{k}], 0, 1)\n" +
+      "  swap_same([i\{k}, i\{k}], 0, 1)\n" +
+      "  swap_same([(1.5, j\{k}), (2.5, j\{k})], 0, 1)\n" +
+      "  swap_same([(true, j\{k}), (false, j\{k})], 0, 1)\n" +
+      "  acc = acc + rows_of(j\{k})\n",
+    )
+    k = k + 1
+  }
+  sb.write_string(
+    #|  let a : Option[(Int, String)] = Some((1, "a"))
+    #|  let b : Option[(String, String)] = Some(("b", "c"))
+    #|  acc = acc + boxed_apply(a, fn(x : (Int, String)) -> Int { x.0 })
+    #|  acc = acc + boxed_apply(b, fn(x : (String, String)) -> Int { x.1.length() })
+    #|  acc = acc + first([a]).unwrap_or((0, "")).0
+    #|  acc = acc + first([b]).unwrap_or(("", "")).0.length()
+    #|  acc = acc + boxed_key([Entry::{ key: (1, "a"), value: b'x' }]).0
+    #|  acc = acc + boxed_key([Entry::{ key: ("b", "c"), value: b'x' }]).0.length()
+    #|  acc = acc + first([NumberRow::{ key: 2, value: "a" }]).key
+    #|  acc = acc + first([TextRow::{ key: "b", value: "c" }]).key.length()
+    #|  acc = acc + first([1]) + first([b'a']).to_int()
+    #|  acc = acc + each_by([(1, 2)], fn(t : (Int, Int)) -> Int { t.0 })
+    #|  acc = acc + each_by([(PackedPt::{ x: 1, y: 2 }, j1)], fn(t : (PackedPt, J1)) -> Int { t.0.x })
+    #|  acc
+    #|}
+    #|
+  )
+  sb.to_string()
+}
+
+///|
+test "mono_canon_flat_tuple_layout_classes" {
+  let cr = check_source_files_full("mflat", ["mflat.pion"], [qso_flat_canon_src()])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let g = qbe_new(cr.tc, false, false)
+  let t = TParam("T")
+  let entry = TStruct("Entry", [t, TByte])
+  assert_eq(qbe_ty_has_tparam_array(g, TArray(entry), Map([])), false)
+  assert_eq(qbe_ty_has_tparam_array(g, TArray(TOption(t)), Map([])), false)
+  assert_eq(qbe_ty_has_tparam_array(g, TArray(TOption(TArray(t))), Map([])), true)
+  assert_eq(qbe_ty_has_tparam_array(g, TArray(TStruct("Tagged", [t])), Map([])), true)
+  assert_eq(qbe_ty_has_tparam_array(g, TFixedArray(TTuple([t, TInt])), Map([])), true)
+  assert_eq(qbe_ty_has_tparam_array(g, TImmArray(t), Map([])), true)
+  for target in ["", "wasm32"] {
+    let wasm = target != ""
+    qbe_set_verify_mono_canon(false)
+    let plain = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, false, target).ssa
+    let rel_plain = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, target).ssa
+    qbe_set_verify_mono_canon(true)
+    let ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, false, target).ssa
+    let rel = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, target).ssa
+    qbe_set_verify_mono_canon(false)
+    // The oracle re-emits every member of each class and compares it with the representative.
+    assert_eq(ssa, plain)
+    assert_eq(rel, rel_plain)
+    // `rows_of` forwards to a generic: its `_ZO` class carries that call (`_ZC`).
+    // Both tuple shapes are boxed inside an option. Byte forces the entry
+    // reader to specialize even on targets without deep freezing.
+    assert_eq(qso_mono_defs(ssa, "first"), 5)
+    assert_true(ssa.contains("$pion_fn_first__mono_Option__ZO("), ssa)
+    assert_true(ssa.contains("$pion_fn_first__mono_Int("), ssa)
+    assert_true(ssa.contains("$pion_fn_first__mono_Byte("), ssa)
+    assert_eq(qso_mono_defs(ssa, "boxed_apply"), 1)
+    assert_true(ssa.contains("$pion_fn_boxed_apply__mono__ZO("), ssa)
+    assert_eq(qso_mono_defs(ssa, "boxed_key"), 1)
+    assert_true(ssa.contains("$pion_fn_boxed_key__mono__ZO_Byte("), ssa)
+    // A flat tuple's class is its layout: `_ZO` per RC slot, `_ZW` per 8 B scalar slot.
+    let rr = "_ZT_ZO_ZS_ZO_ZE"
+    let wr = "_ZT_ZW_ZS_ZO_ZE"
+    // 20 types each of `(Option[J], J)`, `((Option[J], Int), J)` and `(String, J)` share
+    // `rr`; `(Int, J)`, `(Double, J)` and `(PackedPt, J1)` share `wr`.
+    assert_eq(qso_mono_defs(ssa, "contents_row"), 2)
+    assert_true(ssa.contains("$pion_fn_contents_row__mono_\{rr}("), ssa)
+    assert_true(ssa.contains("$pion_fn_contents_row__mono_\{wr}("), ssa)
+    assert_true(ssa.contains("$pion_fn_each_by__mono_\{rr}("), ssa)
+    assert_true(ssa.contains("$pion_fn_each_by__mono_\{wr}("), ssa)
+    // The pure-scalar `(Int, Int)` element keeps its concrete instance.
+    assert_true(ssa.contains("$pion_fn_each_by__mono__ZTInt_ZSInt_ZE("), ssa)
+    assert_eq(qso_mono_defs(ssa, "each_by"), 3)
+    // An erased generic that touches no array is not specialized for flat tuples.
+    assert_true(!ssa.contains("$pion_fn_id__mono_"), ssa)
+    // A generic whose arrays hold no `T` keeps a flat tuple boxed, so it shares the object class.
+    assert_true(qso_mono_defs(ssa, "cell_set") <= 1, ssa)
+    assert_true(!ssa.contains("$pion_fn_cell_set__mono__ZT"), ssa)
+    // Flat-slot stores adopt each RC slot through the type-independent `$pion_rc_freeze`,
+    // so storing generics share the class body as well.
+    assert_eq(qso_mono_defs(ssa, "fresh_push"), 1)
+    assert_true(ssa.contains("$pion_fn_fresh_push__mono_\{rr}("), ssa)
+    assert_eq(qso_mono_defs(ssa, "swap_same"), 2)
+    assert_true(ssa.contains("$pion_fn_swap_same__mono_\{wr}("), ssa)
+    assert_true(ssa.contains("$pion_fn_swap_same__mono_\{rr}("), ssa)
+    // `(Option[T], T)` built from a deep `T` reaches the same class body.
+    assert_eq(qso_mono_defs(ssa, "rows_of"), 1)
+    assert_true(ssa.contains("$pion_fn_rows_of__mono__ZO_ZC"), ssa)
+  }
+}
+
+///|
+test "mono_canon_boxed_keys_and_primitive_field_updates" {
+  let src =
+    #|struct Counter { mut count : Int }
+    #|struct A { s : String }
+    #|struct B { xs : Array[Int] }
+    #|struct KeyA { n : Int, m : Int64 }
+    #|struct KeyB { m : Int64, n : Int }
+    #|struct Cell[T] { mut item : T }
+    #|fn read[T](c : Counter, x : Option[T]) -> Option[T] {
+    #|  c.count += 1
+    #|  x
+    #|}
+    #|fn via[T](c : Counter, x : Option[T]) -> Option[T] { read(c, x) }
+    #|fn lookup[T](m : Map[Int, T]) -> Option[T] { m.get(0) }
+    #|fn indirect[T](m : Map[Int, T]) -> Option[T] { lookup(m) }
+    #|fn add[T](c : Cell[T], x : T) -> Unit { c.item += x }
+    #|pub fn run() -> Int {
+    #|  let c = Counter::{ count: 0 }
+    #|  let _ = via(c, Some(A::{ s: "a" }))
+    #|  let _ = via(c, Some(B::{ xs: [1] }))
+    #|  let _ = via(c, Some((1.0, 2.0)))
+    #|  let _ = via(c, Some((1, 2.0)))
+    #|  let _ = via(c, Some([(1.0, 2.0)]))
+    #|  let _ = via(c, Some([(1, 2.0)]))
+    #|  let ka = KeyA::{ n: 1, m: 2L }
+    #|  let kb = KeyB::{ m: 2L, n: 1 }
+    #|  let _ = via(c, Some((ka, 1)))
+    #|  let _ = via(c, Some((kb, 1)))
+    #|  let x : Map[Int, (Double, Double)] = Map([])
+    #|  let y : Map[Int, (Int, Double)] = Map([])
+    #|  let _ = indirect(x)
+    #|  let _ = indirect(y)
+    #|  add(Cell::{ item: "a" }, "b")
+    #|  add(Cell::{ item: 1 }, 2)
+    #|  c.count
+    #|}
+  let cr = check_source_files_full("counts", ["counts.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  for target in ["", "wasm32"] {
+    for release in [false, true] {
+      let plain = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, release, target)
+      qbe_set_verify_mono_canon(true)
+      let verified = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, release, target)
+      qbe_set_verify_mono_canon(false)
+      assert_eq(verified.error_json, "")
+      assert_eq(verified.ssa, plain.ssa)
+      if !release {
+        // `read` calls no generic, so a boxed key, a flat element and deep
+        // freezing are all one class. `via` forwards to it: its members share a
+        // `_ZO` class wherever they make the same call (`_ZC`).
+        let ms = qso_mono_list(plain.ssa)
+        assert_eq(qso_mono_defs(plain.ssa, "read"), 1)
+        assert_true(plain.ssa.contains("$pion_fn_read__mono__ZO("), ms)
+        assert_true(qso_defs_all_prefixed(plain.ssa, "via", "$pion_fn_via__mono__ZO_ZC"), ms)
+        assert_true(qso_mono_defs(plain.ssa, "via") == 1, ms)
+        // A map value shares the class of its flat layout in `lookup`, and so in
+        // its caller `indirect`.
+        assert_eq(qso_mono_defs(plain.ssa, "lookup"), 1)
+        assert_true(qso_mono_defs(plain.ssa, "indirect") == 1, ms)
+        assert_true(qso_defs_all_prefixed(plain.ssa, "indirect", "$pion_fn_indirect__mono__ZT_ZW_ZS_ZW_ZE_ZC"), ms)
+        assert_eq(qso_mono_defs(plain.ssa, "add"), 2)
+      }
+    }
+  }
+}
+
+///|
+test "mono_canon_eq_dictionary_identity_and_forwarded_tuple_layout" {
+  let src =
+    #|#derive(Eq)
+    #|struct A { v : String }
+    #|#derive(Eq)
+    #|struct B { s : String }
+    #|struct Fixed { table : Map[Int, String] }
+    #|struct Dep[T] { table : Map[Int, T] }
+    #|fn same[T : Eq](x : T, y : T) -> Bool { x == y }
+    #|fn both[T : Eq, U : Eq](x : T, y : T, a : U, b : U) -> Bool { x != y && a == b }
+    #|fn mixed[T : Eq, U : Eq](x : T, y : T, a : Array[U], b : Array[U]) -> Bool { x != y && a == b }
+    #|fn via[T : Eq](xs : Array[T], y : T) -> Bool { same(xs[0], y) }
+    #|fn hot[T : Eq](xs : Array[T], y : T) -> Bool {
+    #|  for x in xs { if x == y { return true } }
+    #|  false
+    #|}
+    #|fn delayed[T : Eq](x : T, y : T) -> () -> Bool {
+    #|  while true { return fn() { x == y } }
+    #|  fn() { false }
+    #|}
+    #|fn fixed[T : Eq](f : Fixed, x : T, y : T) -> Bool { let _ = f; x == y }
+    #|fn dep[T : Eq](f : Dep[T], x : T, y : T) -> Bool { let _ = f; x == y }
+    #|pub fn main() -> Int {
+    #|  let a = A::{ v: "a" }
+    #|  let b = B::{ s: "b" }
+    #|  let _ = both(a,a,a,a)
+    #|  let _ = both(a,a,b,b)
+    #|  let _ = mixed(a,a,[b],[b])
+    #|  let _ = mixed(b,b,[a],[a])
+    #|  let _ = via([(a,1)],(a,1))
+    #|  let _ = via([(b,1)],(b,1))
+    #|  let _ = via([("s",1)],("s",1))
+    #|  let _ = hot(["a"], "b")
+    #|  let _ = delayed("a", "b")
+    #|  let _ = fixed(Fixed::{ table: Map::new() }, a, a)
+    #|  let _ = dep(Dep::{ table: Map::new() }, a, a)
+    #|  0
+    #|}
+  let cr = check_source_files_full("eq", ["eq.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let g = qbe_new(cr.tc, false, false)
+  assert_eq(pir_eq_address(g, TPtr), "$__pion_eq_word")
+  assert_eq(pir_eq_address(g, TPtr), "$__pion_eq_word")
+  assert_eq(g.extra_fns.length(), 1)
+  for target in ["", "wasm32"] {
+    for release in [false, true] {
+      let plain = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, release, target)
+      qbe_set_verify_mono_canon(true)
+      let verified = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, release, target)
+      qbe_set_verify_mono_canon(false)
+      assert_eq(verified.error_json, "")
+      assert_eq(verified.ssa, plain.ssa)
+      if !release {
+        let s = plain.ssa
+        assert_true(s.contains("hot__mono_String(") && !s.contains("hot__mono__ZQ"), "loop")
+        assert_true(s.contains("delayed__mono__ZQ_ZO("), "closure reset")
+        assert_eq(s.contains("function w $__pion_eq_str("), target == "wasm32")
+        assert_eq(qso_mono_defs(s, "both"), 1)
+        assert_true(s.contains("call %tp_eq_T(") && s.contains("call %tp_eq_U("), s)
+        assert_true(s.contains("mixed__mono__ZQ") && qso_mono_defs(s, "mixed") == 2, s)
+        assert_true(s.contains("via__mono__ZQ_ZT") && s.contains("fixed__mono__ZQ"), s)
+        // `Dep[T]` holds `T` only as a map value: the key is concrete, so `T` shares a class.
+        assert_true(s.contains("dep__mono__ZQ") && qso_mono_defs(s, "dep") == 1, s)
+      }
+    }
+  }
+}
+
+///|
+test "mono_canon_flat_tuple_forwarded_boxed_takes_its_boxed_class" {
+  // One flat layout, two boxed forms forwarded to `wrap_one`, which boxes them.
+  let src =
+    #|struct J { s : String, xs : Array[Int] }
+    #|fn wrap_one[T](x : T) -> Option[T] { Some(x) }
+    #|fn keep_rows[T](xs : Array[T], x : T) -> Int {
+    #|  xs.push(x)
+    #|  match wrap_one(x) { Some(_) => xs.length(); None => 0 }
+    #|}
+    #|fn count_rows[T](xs : Array[T]) -> Int { xs.length() }
+    #|pub fn run() -> Int {
+    #|  let j = J::{ s: "a", xs: [1] }
+    #|  let a : (Option[J], J) = (Some(j), j)
+    #|  let b : ((Option[J], Int), J) = ((Some(j), 1), j)
+    #|  keep_rows([a], a) + keep_rows([b], b) + count_rows([a]) + count_rows([b])
+    #|}
+  let cr = check_source_files_full("mfwd", ["mfwd.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  qbe_set_verify_mono_canon(false)
+  let plain = emit_qbe_package_with_tc(cr.pkg, cr.tc, false).ssa
+  qbe_set_verify_mono_canon(true)
+  let ssa = emit_qbe_package_with_tc(cr.pkg, cr.tc, false).ssa
+  qbe_set_verify_mono_canon(false)
+  assert_eq(ssa, plain)
+  // Both tuples reach `wrap_one` boxed, as one `_ZO` instance: `keep_rows` makes the
+  // same call for both and shares one body.
+  assert_eq(qso_mono_defs(ssa, "keep_rows"), 1)
+  assert_true(ssa.contains("$pion_fn_keep_rows__mono__ZT_ZO_ZS_ZO_ZE_ZC"), ssa)
+  assert_eq(qso_mono_defs(ssa, "wrap_one"), 1)
+  // A generic that forwards nothing keeps sharing the flat layout's class.
+  assert_eq(qso_mono_defs(ssa, "count_rows"), 1)
+  assert_true(ssa.contains("$pion_fn_count_rows__mono__ZT_ZO_ZS_ZO_ZE("), ssa)
+}
+
+///|
+test "qbe_size_opt_static_closure_let_ref_skips_rc" {
+  // A closure-literal top-level `let` holds a static immortal closure: moving it
+  // (same package or imported) emits no RC. Heap-closure, `#thread_local` and
+  // class-2 roots keep their counts (ST immortalization of heap roots is deferred).
+  let lib_src =
+    #|pub let NOOP : (Int) -> Unit = fn(_x : Int) -> Unit { () }
+    #|pub fn make_adder(n : Int) -> (Int) -> Int { fn(x : Int) -> Int { x + n } }
+    #|pub let ADD3 : (Int) -> Int = make_adder(3)
+  let app_src =
+    #|import "lib"
+    #|
+    #|struct Host {
+    #|  a : (Int) -> Unit
+    #|  b : (Int) -> Unit
+    #|}
+    #|
+    #|let LOCAL_NOOP : (Int) -> Unit = fn(_x : Int) -> Unit { () }
+    #|let OPT_PAIR : () -> Option[(Int, Int)] = fn() { None }
+    #|let RES_PAIR : (Int) -> Result[(Int, Int), String] = fn(x : Int) { if x > 0 { Ok((x, x)) } else { Err("neg") } }
+    #|#thread_local
+    #|let TL_NOOP : (Int) -> Unit = fn(_x : Int) -> Unit { () }
+    #|let SEEN : Array[Int] = []
+    #|
+    #|fn make_host() -> Host {
+    #|  Host::{ a: LOCAL_NOOP, b: lib::NOOP }
+    #|}
+    #|
+    #|fn opt_pair() -> () -> Option[(Int, Int)] {
+    #|  OPT_PAIR
+    #|}
+    #|
+    #|fn make_add() -> (Int) -> Int {
+    #|  lib::ADD3
+    #|}
+    #|
+    #|fn make_tl_host() -> Host {
+    #|  Host::{ a: TL_NOOP, b: TL_NOOP }
+    #|}
+    #|
+    #|fn take_seen() -> Array[Int] {
+    #|  SEEN.push(1)
+    #|  SEEN
+    #|}
+    #|
+    #|fn main() -> Int {
+    #|  let h = make_host()
+    #|  (h.a)(1)
+    #|  (h.b)(2)
+    #|  let t = make_tl_host()
+    #|  (t.a)(3)
+    #|  let p = match opt_pair()() { Some((a, b)) => a + b; None => 0 }
+    #|  let q = match RES_PAIR(p) { Ok((a, _)) => a; Err(_) => 1 }
+    #|  make_add()(4) + take_seen().length() + q
+    #|}
+  let lib = qso_chk("lib", lib_src, [], [])
+  let app = qso_chk("app", app_src, [lib], ["lib"])
+  assert_true(app.tc.static_clo_consts.contains("LOCAL_NOOP") && lib.tc.static_clo_consts.contains("NOOP"), "closure-literal lets are static closures")
+  assert_true(!app.tc.static_clo_consts.contains("TL_NOOP") && !lib.tc.static_clo_consts.contains("ADD3"), "#thread_local / call-initialized closures are not")
+  // `Option` / `Result` returns may be stored through a reabstraction thunk (a heap closure).
+  assert_true(!app.tc.static_clo_consts.contains("OPT_PAIR") && !app.tc.static_clo_consts.contains("RES_PAIR"), "reabstractable closures are not")
+  for release in [false, true] {
+    let ssa = emit_qbe_package_multi_entry_target(app.pkg, app.tc, release, true, ["lib"], false, "", "", false).ssa
+    let f_host = qso_extract_fn(ssa, "$pion_pkg_app_fn_make_host")
+    assert_true(f_host.length() > 0, "missing make_host:\n" + ssa)
+    assert_true(!f_host.contains("pion_rc_inc") && t_box_retains(f_host) == 0 && !f_host.contains("_rci_"), "static closure lets must move with 0 RC inc:\n" + f_host)
+    assert_true(!f_host.contains("pion_rc_dec") && !f_host.contains("_rcd_"), "static closure lets must move with 0 RC dec:\n" + f_host)
+    let f_add = qso_extract_fn(ssa, "$pion_pkg_app_fn_make_add")
+    assert_true((f_add.contains("pion_rc_inc") || t_box_retains(f_add) > 0) || f_add.contains("_rci_"), "heap closure let must keep its RC inc:\n" + f_add)
+    let f_tl = qso_extract_fn(ssa, "$pion_pkg_app_fn_make_tl_host")
+    assert_true((f_tl.contains("pion_rc_inc") || t_box_retains(f_tl) > 0) || f_tl.contains("_rci_"), "#thread_local closure must keep its RC inc:\n" + f_tl)
+    let f_seen = qso_extract_fn(ssa, "$pion_pkg_app_fn_take_seen")
+    assert_true(f_seen.contains("pion_rc_mg_load"), "class-2 global keeps its owner-checked load:\n" + f_seen)
+    assert_true((f_seen.contains("pion_rc_inc") || t_box_retains(f_seen) > 0) || f_seen.contains("_rci_"), "class-2 global must keep its RC inc:\n" + f_seen)
+  }
+}
+
+///|
+test "qbe_size_opt_static_closure_let_survives_pionstub" {
+  // Importers that read the producer through its `.pionstub` see the same
+  // closure-literal `let`s (a shape-only witness), and keep heap closures counted.
+  let lib_src =
+    #|pub let NOOP : (Int) -> Unit = fn(_x : Int) -> Unit { () }
+    #|pub let ALIASED : (Int) -> Unit = fn(_y : Int) -> Unit { () }
+    #|pub let NULLARY : () -> Int = fn() -> Int { 7 }
+    #|pub let BINARY : (Int, String) -> Unit = fn(_a : Int, _b : String) -> Unit { () }
+    #|pub let OPT : () -> Option[(Int, Int)] = fn() { None }
+    #|pub fn make_adder(n : Int) -> (Int) -> Int { fn(x : Int) -> Int { x + n } }
+    #|pub let ADD3 : (Int) -> Int = make_adder(3)
+  let app_src =
+    #|import "lib"
+    #|
+    #|struct Host {
+    #|  a : (Int) -> Unit
+    #|  b : (Int) -> Unit
+    #|  c : () -> Int
+    #|  d : (Int, String) -> Unit
+    #|}
+    #|
+    #|fn make_host() -> Host {
+    #|  Host::{ a: lib::NOOP, b: lib::ALIASED, c: lib::NULLARY, d: lib::BINARY }
+    #|}
+    #|
+    #|fn make_add() -> (Int) -> Int {
+    #|  lib::ADD3
+    #|}
+    #|
+    #|fn main() -> Int {
+    #|  let h = make_host()
+    #|  (h.a)(1)
+    #|  (h.d)(2, "x")
+    #|  let o = match lib::OPT() { Some((a, _)) => a; None => 0 }
+    #|  (h.c)() + make_add()(4) + o
+    #|}
+  let lib = qso_chk("lib", lib_src, [], [])
+  let stub = emit_pion_stub_ex_tc(lib.pkg, lib.tc, "", "")
+  assert_true(stub.contains("pub let NOOP : (Int) -> Unit = fn(_0) { panic() }"), stub)
+  assert_true(stub.contains("pub let ALIASED : (Int) -> Unit = fn(_0) { panic() }"), stub)
+  assert_true(stub.contains("pub let NULLARY : () -> Int = fn() { panic() }"), stub)
+  assert_true(stub.contains("pub let BINARY : (Int, String) -> Unit = fn(_0, _1) { panic() }"), stub)
+  assert_true(stub.contains("pub let ADD3 : (Int) -> Int = panic()"), stub)
+  let dep = check_source_files_with_imports("lib", ["lib.pionstub"], [stub], [], true)
+  assert_true(dep.diagnostics.length() == 0, check_result_to_json(dep.diagnostics))
+  for tc in [lib.tc, dep.tc] {
+    for n in ["NOOP", "ALIASED", "NULLARY", "BINARY"] {
+      assert_true(tc.static_clo_consts.contains(n), n + " must be a static closure let")
+    }
+    assert_true(!tc.static_clo_consts.contains("ADD3") && !tc.static_clo_consts.contains("OPT"), "heap / reabstractable closures are not")
+    let app = qso_chk("app", app_src, [CheckedPackage::{ pkg: lib.pkg, tc: tc, diagnostics: [] }], ["lib"])
+    for release in [false, true] {
+      let ssa = emit_qbe_package_multi_entry_target(app.pkg, app.tc, release, true, ["lib"], false, "", "", false).ssa
+      let f_host = qso_extract_fn(ssa, "$pion_pkg_app_fn_make_host")
+      assert_true(f_host.length() > 0, "missing make_host:\n" + ssa)
+      assert_true(!f_host.contains("pion_rc_") && !f_host.contains("_rci_") && !f_host.contains("_rcd_"), "imported static closure lets must move with 0 RC:\n" + f_host)
+      let f_add = qso_extract_fn(ssa, "$pion_pkg_app_fn_make_add")
+      assert_true((f_add.contains("pion_rc_inc") || t_box_retains(f_add) > 0) || f_add.contains("_rci_"), "imported heap closure let must keep its RC inc:\n" + f_add)
+    }
+  }
+}
+
+///|
+test "qbe_size_opt_default_closure_identity_and_stub" {
+  let src =
+    #|pub fn first(cb~ : () -> Unit = fn() { () }) -> () -> Unit { cb }
+    #|pub fn second(cb~ : () -> Unit = fn() { () }) -> () -> Unit { cb }
+  let app_src =
+    #|import "lib"
+    #|pub fn one() -> () -> Unit { lib::first() }
+    #|pub fn two() -> () -> Unit { lib::first() }
+    #|pub fn other() -> () -> Unit { lib::second() }
+  let lib = qso_chk("lib", src, [], [])
+  let stub = emit_pion_stub_ex_tc(lib.pkg, lib.tc, "", "")
+  let dep = check_source_files_with_imports("lib", ["lib.pionstub"], [stub], [], true)
+  assert_true(dep.diagnostics.length() == 0, check_result_to_json(dep.diagnostics))
+  let mut names = ""
+  for producer in [lib, dep] {
+    for wasm in [false, true] {
+      let app = qso_chk("app", app_src, [producer], ["lib"])
+      let s = emit_qbe_package_multi_entry_target(app.pkg, app.tc, false, false, ["lib"], wasm, "", "", true).ssa
+      assert_eq(qso_count_substr(s, "function l $pion_clo_"), 1)
+      assert_eq(qso_count_substr(s, "data $__pion_clo_env_"), 2)
+      if wasm {
+        assert_true(!s.contains("weak data $__pion_clo_env_") && !s.contains("weak function l $pion_clo_"), s)
+      } else {
+        let mut found = ""
+        let mut headers = 0
+        let mut bodies = 0
+        for nd in reach_scan_ssa(s, "app").nodes {
+          if irc_starts_with(nd.sym, "__pion_clo_env_h") {
+            assert_true(nd.is_weak && nd.edges.length() == 1 && irc_starts_with(nd.edges[0], "pion_clo_h"), s)
+            found = found + nd.sym + nd.edges[0]
+            headers = headers + 1
+          }
+          if irc_starts_with(nd.sym, "pion_clo_h") && nd.is_weak { bodies = bodies + 1 }
+        }
+        assert_eq(headers, 2)
+        assert_eq(bodies, 1)
+        if names != "" { assert_eq(found, names) }
+        names = found
+      }
+    }
+  }
+}
+
+///|
+test "qbe_size_opt_static_closure_body_keys" {
+  let src =
+    #|import "dep"
+    #|pub fn a() -> () -> Int { fn() { 0 } }
+    #|pub fn b() -> () -> Int { fn() { 0 } }
+    #|pub fn c() -> () -> Int { fn() { 1 } }
+    #|pub fn d() -> (Int) -> Int { fn(_v : Int) { 0 } }
+    #|pub fn e() -> () -> String { fn() { "" } }
+    #|pub fn f() -> () -> String { fn() { "" } }
+    #|fn local(n : Int) -> Int { if n <= 0 { dep::base() } else { local(n - 1) } }
+    #|pub fn g() -> () -> Int { fn() { local(2) } }
+    #|pub fn h() -> () -> Int { fn() { local(2) } }
+  let dep = qso_chk("dep", "pub fn base() -> Int { 7 }\n", [], [])
+  let cr = qso_chk("lib", src, [dep], ["dep"])
+  let s = emit_qbe_package_multi_entry_target(cr.pkg, cr.tc, false, false, ["dep"], false, "", "", true).ssa
+  let heads = qso_count_substr(s, "data $__pion_clo_env_")
+  let bodies = qso_count_substr(s, "function l $pion_clo_")
+  let shared = qso_count_substr(s, "weak function l $pion_clo_h")
+  assert_true(heads == 8 && bodies == 5 && shared == 4 && s.contains("call $pion_pkg_lib_fn_local("),
+    "headers=" + heads.to_string() + " bodies=" + bodies.to_string() + " weak=" + shared.to_string() + "\n" + s)
+  assert_true(!s.contains("weak data $__pion_clo_env_"), s)
+  assert_true(ca_clo_body_is_weak_safe("\"$local\"", "") && !ca_clo_body_is_weak_safe("$pion_clo_h123_local", ""), "check whole symbols outside quotes")
+  let hash_sym = "$pion_clo_h0123456789abcdef0123456789abcdef"
+  assert_true(ca_clo_body_is_weak_safe(hash_sym, "") && !ca_clo_body_is_weak_safe(hash_sym + "0", ""), "exact hash length")
+  assert_true(!ca_clo_body_is_weak_safe("$pion_clo_h0123456789abcdef0123456789abcdeF", ""), "lowercase hex only")
+  assert_true(!ca_clo_body_is_weak_safe(hash_sym + ", $local", ""), "check every reference")
+}
+
+///|
+test "qbe_size_opt_clo_weak_safe_symbols" {
+  let me = "pkg_lib_"
+  let h = "0123456789abcdef0123456789abcdef"
+  // Content-named weak symbols, runtime globals and other packages' functions / methods.
+  for ok in [
+    "$pion_str_h" + h + "_hdr", "$pion_cstr_h" + h, "$__pion_clo_env_h" + h + "_hdr",
+    "call $pion_rc_dec(l %a)", "call $pion_rc_slot_set(l %a, l 8, l %b)",
+    "call $pion_str_concat(l %a, l %b)", "loadw $pion_mt_flag",
+    "call $pion_alloc_uninit(w 16, w 6, l 0)", "call $pion_math_sqrt(d %x)",
+    "call $pion_pkg_dep_fn_base()", "call $pion_pkg_dep_m_Box__get(l %b)",
+    "call $pion_pkg_dep_fn_id__mono_Int()", "call $pion_pkg_0L4_a_ub_fn_f()",
+    "call $pion_pkg_lib2_fn_x()",
+    "call $__pion_str_c3(l %a, l %b, l %c)",
+    "call $__pion_str_c6(l %a, l %b, l %c, l %d, l %e, l %f)",
+    "call $__pion_str_m2(l %a, l %b, l 2)",
+    "call $__pion_str_m5(l %a, l %b, l %c, l %d, l %e, l 1)",
+    "call $__pion_arr_l1(l %a)",
+    "call $__pion_arr_o6(l %a, l %b, l %c, l %d, l %e, l %f)",
+    "call $__pion_arr_w3(l %a, l %b, l %c)",
+    "call $__pion_arr_f0_1(l %a)",
+    "call $__pion_arr_f3_6(l %a, l %b, l %c, l %d, l %e, l %f)",
+    "call $__pion_wide_enum_rc_ptr(l %b, w 0, l 0)",
+    "call $__pion_wide_box_enum_0P16_json_u_u07493a72_N9_JsonValue(l %b)",
+    "call $__pion_wide_box_enum_json__JsonValue(l %b)",
+    "call $__pion_wide_box_enum_pkg_lib__Ev(l %b)",
+  ] {
+    assert_true(ca_clo_body_is_weak_safe(ok, me), ok)
+  }
+  // Anything an object may define locally, or not proven global, fails closed.
+  for bad in [
+    "$pion_str_12_hdr", "$pion_str_h" + h, "$pion_cstr_h" + h + "_hdr", "$pion_none_hdr",
+    "$pion_enum_Opt_None", "$pion_drop_enum_Msg", "$pion_drop_slots_3", "$pion_vmap_drop_x",
+    "$pion_vt_Show_Int", "$pion_vtable_Show_Int", "$pion_clo_ab12cd34_0", "$pion_const_K",
+    "$pion_fn_local", "$pion_m_Box__get", "$pion_i32_tbl", "$__pion_mg_imm", "$__pion_rtw2_stk_clo1",
+    "$__pion_int_to_str_radix", "$__pion_str_c2", "$__pion_str_c7", "$__pion_str_m1", "$__pion_str_m6", "$__pion_str_c3x",
+    "$__pion_arr_l0", "$__pion_arr_l7", "$__pion_arr_x1", "$__pion_arr_l1x", "$__pion_arr_f4_1", "$__pion_arr_f0_0", "$__pion_arr_f0_7", "$__pion_arr_f0_1x",
+    "$__pion_wide_enum_rc_ptr2", "$__pion_wide_box_enum_Ev", "$__pion_wide_box_enum_pkg_lib_Ev", "$__pion_wide_box_enum_pkg_dep_0P16_json_u_u07493a72_N9_JsonValue", "$__pion_wide_box_enum_pkg_app_Ev", "$__pion_wide_box_enum_0P0__N1_E", "$__pion_wide_box_enum_0P01_a_N1_E", "$__pion_wide_box_enum_0P1_a_N01_E", "$__pion_wide_box_enum_pkg_0L4_a_ub_Ev",
+    "$pion_rc_inc2", "$pion_rc", "$pion_simd_fill_rgba8", "$pion_cli_getpid",
+    "$pion_pkg_lib_fn_local", "$pion_pkg_lib_m_Box__get", "$pion_pkg_dep_const_K", "$pion_pkg_dep_tl_x",
+    "$pion_pkg_dep_wrap_fn_base", "$pion_pkg_dep_impl_Show_Box_show", "$pion_pkg_dep_init_consts",
+    "$pion_pkg_dep_fn_", "$pion_pkg_dep_m_", "$pion_pkg_dep", "$pion_pkg__fn_x", "$pion_pkg_0L9_ab_fn_x",
+    "$pion_pkg_0Lx_fn_x", "$pion_pkg_0L99999999999999999999_fn_x", "$pion_rc_dec$x",
+  ] {
+    assert_true(!ca_clo_body_is_weak_safe("call $pion_rc_dec(l %a)\n" + bad + "\n", me), bad)
+  }
+  // Single-package builds have no foreign prefix to trust.
+  assert_true(!ca_clo_body_is_weak_safe("call $pion_pkg_dep_fn_base()", ""), "no prefix")
+  assert_true(ca_clo_body_is_weak_safe("call $pion_pkg_lib_fn_local()", "pkg_other_"), "foreign from another package")
+}
+
+///|
+test "qbe_size_opt_capturing_closure_fold" {
+  let src =
+    #|import "dep"
+    #|fn local(n : Int) -> Int { if n <= 0 { dep::base() } else { local(n - 1) } }
+    #|pub fn a(x : Int, s : String) -> () -> String { fn() { s + "!" + (x + dep::base()).to_string() } }
+    #|pub fn b(x : Int, s : String) -> () -> String { fn() { s + "!" + (x + dep::base()).to_string() } }
+    #|pub fn c(x : Int) -> () -> Int { fn() { local(x) } }
+    #|pub fn d(x : Int) -> () -> Int { fn() { local(x) } }
+    #|pub fn e(x : Int, y : Int) -> () -> Int { fn() { local(x) + y } }
+    #|pub fn g1[T](x : T) -> () -> T { fn() -> T { x } }
+    #|pub fn g2[T](x : T) -> () -> T { fn() -> T { x } }
+    #|pub fn s1(x : String) -> () -> String { fn() { x } }
+    #|pub fn s2(x : String) -> () -> String { fn() { x } }
+  let dep = qso_chk("dep", "pub fn base() -> Int { 7 }\n", [], [])
+  let cr = qso_chk("lib", src, [dep], ["dep"])
+  for wasm in [false, true] {
+    let s = emit_qbe_package_multi_entry_target(cr.pkg, cr.tc, false, false, ["dep"], wasm, "", "", true).ssa
+    // a=b, c=d, e, g1=g2, s1=s2: 5 bodies for 9 closures.
+    let nb = qso_count_substr(s, "function l $pion_clo_")
+    assert_true(nb == 5, "bodies=" + nb.to_string() + "\n" + s)
+    let local_call = "call $pion_pkg_lib_fn_local("
+    let mut local_bodies = 0
+    for blk in s.split("\n}\n") {
+      let at = blk.index_of("function l $pion_clo_")
+      if at >= 0 && blk.contains(local_call) {
+        local_bodies = local_bodies + 1
+        assert_true(!blk.contains("weak function"), "a body calling a package-local function stays local:\n" + blk)
+      }
+    }
+    let nw = qso_count_substr(s, "weak function l $pion_clo_h")
+    assert_true(local_bodies == 2 && nw == (if wasm { 0 } else { 3 }), "local=" + local_bodies.to_string() + " weak=" + nw.to_string() + "\n" + s)
+  }
+  // `--profile` keeps one capturing body per site, so samples name their site.
+  let p = emit_qbe_package_multi_entry_target_opts_syms(cr.pkg, cr.tc, false, false, ["dep"], false, "", "", true, 0, true, prof_sites=true).ssa
+  let np = qso_count_substr(p, "function l $pion_clo_")
+  assert_true(np == 9 && !p.contains("weak function l $pion_clo_"), "profile bodies=" + np.to_string() + "\n" + p)
+  // Outside canonical monomorphs the PION_VERIFY_MONO_CANON oracle leaves the output as is.
+  let plain = emit_qbe_package_multi_entry_target(cr.pkg, cr.tc, false, false, ["dep"], false, "", "", true).ssa
+  qbe_set_verify_mono_canon(true)
+  let v = emit_qbe_package_multi_entry_target(cr.pkg, cr.tc, false, false, ["dep"], false, "", "", true).ssa
+  qbe_set_verify_mono_canon(false)
+  assert_eq(v, plain)
+}
+
+///|
+test "qbe_size_opt_capturing_closure_fold_in_canonical_monomorph" {
+  // `slot_cb`'s closure has the same body as `plus`'s, emitted first; its
+  // members share one canonical instance (`_ZO`: it calls no generic). The
+  // oracle checks each member from the fold tables the representative began
+  // with, so the representative
+  // folds as it does without the oracle, and the output stays the same.
+  let src =
+    #|struct Alpha { tag : String, x : Int }
+    #|struct Gamma { n : Int, name : String }
+    #|struct Slot[K, V] { keys : Array[K], vals : Array[V] }
+    #|fn plus(i : Int) -> () -> Int { fn() { i + 1 } }
+    #|fn slot_cb[K, V](s : Slot[K, V], i : Int) -> (Option[V], () -> Int) {
+    #|  if i < s.vals.length() { (Some(s.vals[i]), fn() { i + 1 }) } else { (None, plus(i)) }
+    #|}
+    #|pub fn run_all() -> Int {
+    #|  let sa = Slot::{ keys: [1], vals: [Alpha::{ tag: "a", x: 1 }] }
+    #|  let sg = Slot::{ keys: [1], vals: [Gamma::{ n: 1, name: "g" }] }
+    #|  let (_, fa) = slot_cb(sa, 0)
+    #|  let (_, fg) = slot_cb(sg, 0)
+    #|  fa() + fg() + plus(2)()
+    #|}
+  let cr = check_source_files_full("mcanon", ["mcanon.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let plain = emit_qbe_package_with_tc(cr.pkg, cr.tc, false).ssa
+  qbe_set_verify_mono_canon(true)
+  let ssa = emit_qbe_package_with_tc(cr.pkg, cr.tc, false).ssa
+  qbe_set_verify_mono_canon(false)
+  assert_true(ssa.contains("function $pion_fn_slot_cb__mono_Int__ZO(") || ssa.contains("$pion_fn_slot_cb__mono_Int__ZO("), ssa)
+  assert_true(!ssa.contains("slot_cb__mono_Int_0L13_mcanon__Alpha("), ssa)
+  assert_eq(qso_count_substr(plain, "function l $pion_clo_"), 1)
+  assert_eq(ssa, plain)
+}
+
+///|
+test "qbe_size_opt_static_closure_in_canonical_monomorph_multi_pkg" {
+  // A capture-free closure inside a canonical monomorph calls a runtime
+  // function (`$pion_int_to_str`), so outside the oracle it is one `weak`
+  // content-named body. Under PION_VERIFY_MONO_CANON the representative must
+  // fold it as its members do, whether its body is new (`slot_fmt`) or one an
+  // earlier site already emitted (`show`, first), and the output stays the same.
+  let src =
+    #|import "dep"
+    #|struct Alpha { tag : String, x : Int }
+    #|struct Gamma { n : Int, name : String }
+    #|struct Slot[K, V] { keys : Array[K], vals : Array[V] }
+    #|fn show() -> (Int) -> String { fn(x : Int) -> String { x.to_string() } }
+    #|fn slot_fmt[K, V](s : Slot[K, V], i : Int) -> (Option[V], (Int) -> String) {
+    #|  if i < s.vals.length() { (Some(s.vals[i]), fn(x : Int) -> String { x.to_string() }) } else { (None, show()) }
+    #|}
+    #|fn slot_new[K, V](s : Slot[K, V], i : Int) -> (Option[V], (Int) -> String) {
+    #|  if i < s.vals.length() { (Some(s.vals[i]), fn(x : Int) -> String { (x + dep::base()).to_string() }) } else { (None, show()) }
+    #|}
+    #|pub fn run_all() -> Int {
+    #|  let sa = Slot::{ keys: [1], vals: [Alpha::{ tag: "a", x: 1 }] }
+    #|  let sg = Slot::{ keys: [1], vals: [Gamma::{ n: 1, name: "g" }] }
+    #|  let (_, fa) = slot_fmt(sa, 0)
+    #|  let (_, fg) = slot_fmt(sg, 0)
+    #|  let (_, na) = slot_new(sa, 0)
+    #|  let (_, ng) = slot_new(sg, 0)
+    #|  (fa(1) + fg(2) + na(3) + ng(4) + show()(5)).length()
+    #|}
+  let dep = qso_chk("dep", "pub fn base() -> Int { 7 }\n", [], [])
+  let cr = qso_chk("mcanon", src, [dep], ["dep"])
+  let plain = emit_qbe_package_multi_entry_target(cr.pkg, cr.tc, false, false, ["dep"], false, "", "", true).ssa
+  assert_true(plain.contains("weak function l $pion_clo_h"), plain)
+  qbe_set_verify_mono_canon(true)
+  let v = emit_qbe_package_multi_entry_target(cr.pkg, cr.tc, false, false, ["dep"], false, "", "", true).ssa
+  qbe_set_verify_mono_canon(false)
+  assert_true(v.contains("slot_fmt__mono_Int__ZO(") && v.contains("slot_new__mono_Int__ZO("), v)
+  assert_true(!v.contains("slot_fmt__mono_Int_0L13_mcanon__Alpha("), v)
+  assert_eq(v, plain)
+}
+
+///|
+test "qbe_size_opt_default_closure_in_canonical_monomorph" {
+  // Both expansions of `first`'s default closure inside one canonical
+  // monomorph must share one header (`physical_equal`), under
+  // PION_VERIFY_MONO_CANON too, whether an earlier site (`one`) made it or not.
+  let src =
+    #|import "dep"
+    #|struct Alpha { tag : String, x : Int }
+    #|struct Gamma { n : Int, name : String }
+    #|struct Slot[K, V] { keys : Array[K], vals : Array[V] }
+    #|fn first(cb~ : () -> Unit = fn() { () }) -> () -> Unit { cb }
+    #|fn one() -> () -> Unit { first() }
+    #|fn slot_def[K, V](s : Slot[K, V], i : Int) -> (Option[V], Bool) {
+    #|  let (a, b) = (first(), first())
+    #|  if i < s.vals.length() { (Some(s.vals[i]), physical_equal(a, b)) } else { (None, dep::base() > 0) }
+    #|}
+    #|pub fn run_all() -> Bool {
+    #|  let o = one()
+    #|  let sa = Slot::{ keys: [1], vals: [Alpha::{ tag: "a", x: 1 }] }
+    #|  let sg = Slot::{ keys: [1], vals: [Gamma::{ n: 1, name: "g" }] }
+    #|  let (_, ea) = slot_def(sa, 0)
+    #|  let (_, eg) = slot_def(sg, 0)
+    #|  ea && eg && physical_equal(o, first())
+    #|}
+  let dep = qso_chk("dep", "pub fn base() -> Int { 7 }\n", [], [])
+  let alone = src.replace("fn one() -> () -> Unit { first() }\n", "").replace("let o = one()\n", "").replace(" && physical_equal(o, first())", "")
+  for text in [src, alone] {
+    let cr = qso_chk("mdef", text, [dep], ["dep"])
+    let plain = emit_qbe_package_multi_entry_target(cr.pkg, cr.tc, false, false, ["dep"], false, "", "", true).ssa
+    qbe_set_verify_mono_canon(true)
+    let v = emit_qbe_package_multi_entry_target(cr.pkg, cr.tc, false, false, ["dep"], false, "", "", true).ssa
+    qbe_set_verify_mono_canon(false)
+    for s in [plain, v] {
+      let mut body = ""
+      for blk in s.split("\n}\n") {
+        let ob = blk.index_of("{")
+        if ob > 0 {
+          let head = slice_str(blk, 0, ob)
+          if head.contains("function") && head.contains("slot_def__mono_Int__ZO(") { body = blk }
+        }
+      }
+      assert_true(body != "", s)
+      let envs : Map[String, Bool] = Map([])
+      for pi, part in body.split("$__pion_clo_env_") {
+        if pi > 0 {
+          let mut j = 0
+          while j < part.length() && irc_is_qbe_ident_char(part.code_unit_at(j)) { j = j + 1 }
+          envs.set(slice_str(part, 0, j), true)
+        }
+      }
+      assert_true(envs.length() == 1, "one default-parameter header in the canonical body:\n" + body)
+    }
+    assert_eq(v, plain)
+  }
+}
+
+///|
+test "qbe_size_opt_default_closure_across_units" {
+  let a =
+    #|pub fn first(cb~ : () -> Unit = fn() { () }) -> () -> Unit { cb }
+    #|pub fn one() -> () -> Unit { first() }
+  let b =
+    #|pub fn two() -> () -> Unit { first() }
+  let prep = match cli_prepare_qbe_units("lib", ["a.pion", "b.pion"], [a, b]) {
+    Ok(p) => p
+    Err(e) => abort(e)
+  }
+  let left = emit_qbe_unit(prep, 0, false)
+  let right = emit_qbe_unit(prep, 1, false)
+  assert_eq(qso_count_substr(left, "weak data $__pion_clo_env_h"), 1)
+  for line in qso_split_lines(left) {
+    if irc_starts_with(line, "weak data $__pion_clo_env_h") {
+      assert_true(right.contains(line), left + right)
+    }
+  }
+}
+
+///|
+/// The instance definitions in `ssa`, one per line, for assertion messages.
+fn qso_mono_list(ssa : String) -> String {
+  let sb = StringBuilder()
+  for ln in qso_split_lines(ssa) {
+    if ln.contains("function ") && ln.contains("__mono") {
+      sb.write_string(ln + "\n")
+    }
+  }
+  sb.to_string()
+}
+
+///|
+/// `true` when no instance of `name` in `ssa` names a concrete user type of `pkg`.
+fn qso_no_concrete_user_inst(ssa : String, name : String, pkg : String) -> Bool {
+  for ln in qso_split_lines(ssa) {
+    if ln.starts_with("function ") && ln.contains(name + "__mono_") && ln.contains("_" + pkg + "__") {
+      return false
+    }
+  }
+  true
+}
+
+///|
+test "mono_canon_demand_map_values_share_and_map_keys_stay_concrete" {
+  let src =
+    #|struct Deep { s : String, xs : Array[Int] }
+    #|struct Shallow { s : String }
+    #|struct OrderedMap[K, V] { idx : Map[K, Int], keys : Array[K], vals : Array[V] }
+    #|fn OrderedMap::new[K, V]() -> OrderedMap[K, V] {
+    #|  OrderedMap::{ idx: Map([]), keys: [], vals: [] }
+    #|}
+    #|fn OrderedMap::insert[K, V](self : OrderedMap[K, V], k : K, v : V) -> Unit {
+    #|  match self.idx.get(k) {
+    #|    Some(i) => { self.vals[i] = v }
+    #|    None => {
+    #|      self.idx.set(k, self.keys.length())
+    #|      self.keys.push(k)
+    #|      self.vals.push(v)
+    #|    }
+    #|  }
+    #|}
+    #|fn OrderedMap::get[K, V](self : OrderedMap[K, V], k : K) -> Option[V] {
+    #|  match self.idx.get(k) {
+    #|    Some(i) => Some(self.vals[i])
+    #|    None => None
+    #|  }
+    #|}
+    #|fn by_name[V](m : Map[String, V], k : String, v : V) -> Option[V] {
+    #|  m.set(k, v)
+    #|  m.get(k)
+    #|}
+    #|fn by_id[V](m : Map[Int, V], k : Int, v : V) -> Option[V] {
+    #|  m.set(k, v)
+    #|  m.get(k)
+    #|}
+    #|fn fresh_names[V](v : V) -> Map[String, V] {
+    #|  let m : Map[String, V] = Map([])
+    #|  m.set("a", v)
+    #|  m
+    #|}
+    #|fn put_fixed[T](xs : FixedArray[T], v : T) -> Unit { xs[0] = v }
+    #|fn key_of[K](m : Map[K, Int], k : K) -> Int {
+    #|  match m.get(k) { Some(n) => n; None => 0 }
+    #|}
+    #|fn fwd_key[T](m : Map[T, Int], k : T) -> Int { key_of(m, k) }
+    #|fn fwd_val[T](m : Map[String, T], v : T) -> Option[T] { by_name(m, "x", v) }
+    #|fn set_fwd[V](m : Map[String, V], v : V) -> Option[V] {
+    #|  m.set("z", v)
+    #|  by_name(m, "y", v)
+    #|}
+    #|fn remember[V](m : OrderedMap[String, V], v : V) -> Unit { m.insert("k", v) }
+    #|fn remember_key[K](m : OrderedMap[K, Int], k : K) -> Unit { m.insert(k, 1) }
+    #|pub fn main() -> Int {
+    #|  let d = Deep::{ s: "d", xs: [1] }
+    #|  let sh = Shallow::{ s: "s" }
+    #|  let od : OrderedMap[String, Deep] = OrderedMap::new()
+    #|  od.insert("a", d)
+    #|  let os : OrderedMap[String, Shallow] = OrderedMap::new()
+    #|  os.insert("b", sh)
+    #|  let ox : OrderedMap[String, String] = OrderedMap::new()
+    #|  ox.insert("c", "x")
+    #|  let oi : OrderedMap[Int, Deep] = OrderedMap::new()
+    #|  oi.insert(1, d)
+    #|  let _ = od.get("a")
+    #|  let _ = os.get("b")
+    #|  let _ = oi.get(1)
+    #|  remember(od, d)
+    #|  remember(os, sh)
+    #|  let ks : OrderedMap[String, Int] = OrderedMap::new()
+    #|  let kb : OrderedMap[Int64, Int] = OrderedMap::new()
+    #|  remember_key(ks, "k")
+    #|  remember_key(kb, 1L)
+    #|  let md : Map[String, Deep] = Map([])
+    #|  let ms : Map[String, Shallow] = Map([])
+    #|  let _ = by_name(md, "a", d)
+    #|  let _ = by_name(ms, "b", sh)
+    #|  let _ = fwd_val(md, d)
+    #|  let _ = fwd_val(ms, sh)
+    #|  let _ = set_fwd(md, d)
+    #|  let _ = set_fwd(ms, sh)
+    #|  let nd : Map[Int, Deep] = Map([])
+    #|  let ns : Map[Int, Shallow] = Map([])
+    #|  let _ = by_id(nd, 1, d)
+    #|  let _ = by_id(ns, 2, sh)
+    #|  let _ = fresh_names(d)
+    #|  let _ = fresh_names(sh)
+    #|  put_fixed(FixedArray::make(1, d), d)
+    #|  put_fixed(FixedArray::make(1, sh), sh)
+    #|  let kd : Map[String, Int] = Map([])
+    #|  let kbytes : Map[Int64, Int] = Map([])
+    #|  let _ = fwd_key(kd, "a")
+    #|  let _ = fwd_key(kbytes, 1L)
+    #|  let cd : Channel[String] = Channel::new()
+    #|  let cs : Channel[Shallow] = Channel::new()
+    #|  let _ = cd.send("d")
+    #|  let _ = cs.send(Shallow::{ s: "t" })
+    #|  0
+    #|}
+  let cr = check_source_files_full("mdemand", ["mdemand.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  for target in ["", "wasm32"] {
+    for release in [false, true] {
+      let plain = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, release, target)
+      // The oracle re-emits every member of each class and compares it with the representative.
+      qbe_set_verify_mono_canon(true)
+      let verified = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, release, target)
+      qbe_set_verify_mono_canon(false)
+      assert_eq(verified.error_json, "")
+      assert_eq(verified.ssa, plain.ssa)
+      if !release {
+        let s = plain.ssa
+        // Map values share a class; the key stays concrete.
+        assert_true(s.contains("$pion_m_OrderedMap__insert__mono_String__ZO("), qso_mono_list(s))
+        assert_true(s.contains("$pion_m_OrderedMap__insert__mono_Int__ZO("), qso_mono_list(s))
+        assert_true(qso_no_concrete_user_inst(s, "OrderedMap__insert", "mdemand"), qso_mono_list(s))
+        assert_true(qso_no_concrete_user_inst(s, "OrderedMap__get", "mdemand"), qso_mono_list(s))
+        for f in ["by_name", "by_id", "fresh_names"] {
+          assert_true(qso_mono_defs(s, f) == 1, qso_mono_list(s))
+          assert_true(s.contains("$pion_fn_" + f + "__mono__ZO("), qso_mono_list(s))
+        }
+        // A fixed-array store is type-independent: both calls reach one body,
+        // the erased one or one shared `_ZO` instance where the target specializes.
+        let pf = qso_mono_defs(s, "put_fixed")
+        assert_true(
+          (pf == 0 && s.contains("$pion_fn_put_fixed(")) || (pf == 1 && s.contains("$pion_fn_put_fixed__mono__ZO(")),
+          qso_mono_list(s),
+        )
+        // A caller of a generic that holds a map shares its value class too: its class
+        // carries the nested calls it makes (`_ZC`), which here agree.
+        for f in ["fwd_val", "remember", "set_fwd"] {
+          assert_true(qso_mono_defs(s, f) == 1, qso_mono_list(s))
+          assert_true(s.contains("$pion_fn_" + f + "__mono__ZO_ZC"), qso_mono_list(s))
+        }
+        // A key parameter, its own or forwarded to a callee's key, stays concrete.
+        assert_true(s.contains("$pion_fn_key_of__mono_String("), qso_mono_list(s))
+        assert_true(s.contains("$pion_fn_key_of__mono_Int64("), qso_mono_list(s))
+        assert_true(s.contains("$pion_fn_fwd_key__mono_String("), qso_mono_list(s))
+        assert_true(s.contains("$pion_fn_fwd_key__mono_Int64("), qso_mono_list(s))
+        assert_true(s.contains("$pion_fn_remember_key__mono_String("), qso_mono_list(s))
+        assert_true(s.contains("$pion_fn_remember_key__mono_Int64("), qso_mono_list(s))
+        assert_true(!s.contains("key_of__mono__Z") && !s.contains("fwd_key__mono__Z"), qso_mono_list(s))
+      }
+    }
+  }
+}
+
+///|
+test "mono_canon_demand_map_values_across_packages" {
+  let lib_src =
+    #|pub struct OrderedMap[K, V] { idx : Map[K, Int], vals : Array[V] }
+    #|pub fn OrderedMap::new[K, V]() -> OrderedMap[K, V] {
+    #|  OrderedMap::{ idx: Map([]), vals: [] }
+    #|}
+    #|pub fn OrderedMap::insert[K, V](self : OrderedMap[K, V], k : K, v : V) -> Unit {
+    #|  self.idx.set(k, self.vals.length())
+    #|  self.vals.push(v)
+    #|}
+  let lib_cr = check_source_files_full("omap", ["omap.pion"], [lib_src])
+  assert_true(lib_cr.diagnostics.length() == 0, check_result_to_json(lib_cr.diagnostics))
+  let app_src =
+    #|import "omap"
+    #|struct Deep { s : String, xs : Array[Int] }
+    #|struct Shallow { s : String }
+    #|fn remember[V](m : omap::OrderedMap[String, V], v : V) -> Unit { m.insert("k", v) }
+    #|fn remember_key[K](m : omap::OrderedMap[K, Int], k : K) -> Unit { m.insert(k, 1) }
+    #|pub fn run() -> Int {
+    #|  let od : omap::OrderedMap[String, Deep] = omap::OrderedMap::new()
+    #|  let os : omap::OrderedMap[String, Shallow] = omap::OrderedMap::new()
+    #|  remember(od, Deep::{ s: "d", xs: [1] })
+    #|  remember(os, Shallow::{ s: "s" })
+    #|  let ks : omap::OrderedMap[String, Int] = omap::OrderedMap::new()
+    #|  let kb : omap::OrderedMap[Int64, Int] = omap::OrderedMap::new()
+    #|  remember_key(ks, "k")
+    #|  remember_key(kb, 1L)
+    #|  0
+    #|}
+  let imported = [imported_pkg_new("omap", lib_cr.tc)]
+  let app_cr = check_source_files_with_imports("oapp", ["main.pion"], [app_src], imported, true)
+  assert_true(app_cr.diagnostics.length() == 0, check_result_to_json(app_cr.diagnostics))
+  let plain = emit_qbe_package_multi(app_cr.pkg, app_cr.tc, false, false, ["omap"]).ssa
+  qbe_set_verify_mono_canon(true)
+  let verified = emit_qbe_package_multi(app_cr.pkg, app_cr.tc, false, false, ["omap"]).ssa
+  qbe_set_verify_mono_canon(false)
+  assert_eq(verified, plain)
+  let mut remember_defs = 0
+  for ln in qso_split_lines(plain) {
+    if ln.contains("function ") && ln.contains("fn_remember__mono_") {
+      remember_defs = remember_defs + 1
+    }
+  }
+  // The imported leaf shares its value class, and so does its caller: both of its
+  // members call the same `OrderedMap::insert` instance (`_ZC`).
+  assert_true(remember_defs == 1, qso_mono_list(plain))
+  assert_true(plain.contains("fn_remember__mono__ZO_ZC"), qso_mono_list(plain))
+  assert_true(plain.contains("OrderedMap__insert__mono_String__ZO("), qso_mono_list(plain))
+  assert_true(plain.contains("fn_remember_key__mono_String("), qso_mono_list(plain))
+  assert_true(plain.contains("fn_remember_key__mono_Int64("), qso_mono_list(plain))
+  assert_true(!plain.contains("remember_key__mono__Z"), qso_mono_list(plain))
+}
+
+///|
+test "mono_canon_scan_bounds_growing_and_recursive_types" {
+  // Substituting `Grow`'s field grows its type at every level: the scan stops
+  // within its budget and shares nothing. `List` recurses at one size and
+  // its leaf reader still shares `_ZO`.
+  let src =
+    #|enum Grow[T] { Stop, Step(Grow[(T, T, T, T, T, T, T, T)]) }
+    #|enum List[T] { Nil, Cons(T, List[T]) }
+    #|struct A { s : String }
+    #|struct B { n : Int, s : String }
+    #|fn keep[T](x : Grow[T], v : T) -> Option[T] {
+    #|  let _ = x
+    #|  Some(v)
+    #|}
+    #|fn head[T](l : List[T]) -> Option[T] {
+    #|  match l {
+    #|    List::Cons(h, _) => Some(h)
+    #|    List::Nil => None
+    #|  }
+    #|}
+    #|pub fn main() -> Int {
+    #|  let _ = keep(Grow::Stop, A::{ s: "a" })
+    #|  let _ = keep(Grow::Stop, B::{ n: 1, s: "b" })
+    #|  let _ = head(List::Cons(A::{ s: "a" }, List::Nil))
+    #|  let _ = head(List::Cons(B::{ n: 1, s: "b" }, List::Nil))
+    #|  0
+    #|}
+  let cr = check_source_files_full("mgrow", ["mgrow.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let plain = emit_qbe_package_with_tc(cr.pkg, cr.tc, false)
+  qbe_set_verify_mono_canon(true)
+  let verified = emit_qbe_package_with_tc(cr.pkg, cr.tc, false)
+  qbe_set_verify_mono_canon(false)
+  assert_eq(verified.error_json, "")
+  assert_eq(verified.ssa, plain.ssa)
+  let s = plain.ssa
+  assert_true(qso_mono_defs(s, "keep") == 2 && !s.contains("keep__mono__Z"), qso_mono_list(s))
+  assert_true(qso_mono_defs(s, "head") == 1 && s.contains("$pion_fn_head__mono__ZO("), qso_mono_list(s))
+}
+
+///|
+/// Builds `src` for native and Wasm32, dev and release, with and without the
+/// `PION_VERIFY_MONO_CANON` oracle, checks they agree, and returns the
+/// native dev and Wasm32 dev SSA.
+fn qso_canon_oracle_all(pkg : String, src : String) -> (String, String) {
+  let cr = check_source_files_full(pkg, [pkg + ".pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let out : Array[String] = []
+  for target in ["", "wasm32"] {
+    for release in [false, true] {
+      let plain = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, release, target)
+      qbe_set_verify_mono_canon(true)
+      let verified = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, release, target)
+      qbe_set_verify_mono_canon(false)
+      assert_eq(plain.error_json, "")
+      assert_eq(verified.error_json, "")
+      assert_eq(verified.ssa, plain.ssa)
+      if !release {
+        out.push(plain.ssa)
+      }
+    }
+  }
+  (out[0], out[1])
+}
+
+///|
+test "mono_canon_calls_class_carries_nested_decisions" {
+  // `fwd` forwards to the leaf `store`, which swaps array elements: whether that call
+  // is specialized depends on deep freezing (`qbe_call_needs_mono`), so on native
+  // targets the deep and shallow members of `fwd` make different calls and take two
+  // `_ZO` classes told apart by them (`_ZC`); on Wasm32 they share one. `make` forwards
+  // to `pick`, which returns a box whose array holds flat elements built from its
+  // argument, the way a map constructor returns its entry table. `twice` and
+  // `ping` / `pong` recurse on themselves and on each other.
+  let src =
+    #|struct DeepX { s : String, n : Int }
+    #|struct DeepY { n : Int, s : String, xs : Array[Int] }
+    #|struct Bag[T] { mut rows : Array[(T, Int)] }
+    #|fn store[T](xs : Array[T], i : Int, j : Int) -> Int {
+    #|  let t = xs[i]
+    #|  xs[i] = xs[j]
+    #|  xs[j] = t
+    #|  xs.length()
+    #|}
+    #|fn fwd[T](xs : Array[T]) -> Int { store(xs, 0, 1) + 1 }
+    #|fn pick[T](x : T) -> Bag[T] { Bag::{ rows: [(x, 1)] } }
+    #|fn make[T](x : T) -> Int { pick(x).rows.length() }
+    #|fn twice[T](n : Int, x : T) -> Int { if n <= 0 { 0 } else { twice(n - 1, x) + 1 } }
+    #|fn ping[T](n : Int, x : T) -> Int { if n <= 0 { 0 } else { pong(n - 1, x) } }
+    #|fn pong[T](n : Int, x : T) -> Int { if n <= 0 { 1 } else { ping(n - 1, x) } }
+    #|pub fn run() -> Int {
+    #|  let dx = DeepX::{ s: "x", n: 1 }
+    #|  let dy = DeepY::{ n: 2, s: "y", xs: [1] }
+    #|  let a = fwd([dx, dx]) + fwd([dy, dy]) + fwd(["s", "t"]) + fwd([Bytes::new(1), Bytes::new(2)])
+    #|  let b = make(dx) + make(dy) + make("s")
+    #|  let c = twice(2, dx) + twice(2, dy) + twice(2, "s")
+    #|  a + b + c + ping(3, dx) + ping(3, dy)
+    #|}
+  let (native, wasm) = qso_canon_oracle_all("mcalls", src)
+  for s in [native, wasm] {
+    let ms = qso_mono_list(s)
+    // A forwarding generic shares the `_ZO` tag and carries its calls.
+    for f in ["fwd", "twice"] {
+      assert_true(qso_defs_all_prefixed(s, f, "$pion_fn_" + f + "__mono__ZO_ZC"), ms)
+    }
+    // A self call reads as itself: one shared body.
+    assert_true(qso_mono_defs(s, "twice") == 1, ms)
+    // The leaves share one body, erased or one `_ZO` instance.
+    for f in ["store", "pick"] {
+      assert_true(qso_mono_defs(s, f) <= 1, ms)
+    }
+    // Instances on a cycle of other instances keep their concrete symbols.
+    assert_true(qso_mono_defs(s, "ping") == 2 && qso_mono_defs(s, "pong") == 2, ms)
+    assert_true(!s.contains("ping__mono__Z") && !s.contains("pong__mono__Z"), ms)
+  }
+  assert_true(qso_mono_defs(native, "fwd") == 2, qso_mono_list(native))
+  // Deep freezing makes `make`'s call to `pick` specialized on native targets: one
+  // class for every member. On Wasm32 it stays erased.
+  assert_true(
+    qso_mono_defs(native, "make") == 1 &&
+    qso_defs_all_prefixed(native, "make", "$pion_fn_make__mono__ZO_ZC"),
+    qso_mono_list(native),
+  )
+  assert_true(qso_mono_defs(wasm, "make") == 0 && qso_fn_text(wasm, "$pion_fn_make") != "", qso_mono_list(wasm))
+  assert_true(qso_mono_defs(wasm, "fwd") == 1, qso_mono_list(wasm))
+}
+
+///|
+/// Whether `ssa` defines an instance of `name` and every one starts with `prefix`.
+fn qso_defs_all_prefixed(ssa : String, name : String, prefix : String) -> Bool {
+  let mut n = 0
+  for ln in qso_split_lines(ssa) {
+    if ln.starts_with("function ") && ln.contains(" $pion_fn_" + name + "__mono_") {
+      if !ln.contains(" " + prefix) {
+        return false
+      }
+      n = n + 1
+    }
+  }
+  n > 0
+}
+
+///|
+/// The class symbol a call to `name` at `ty` takes in `g`.
+fn qso_target_sym(g : QbeGen, cr : CheckedPackage, name : String, ty : Ty) -> String {
+  match cr.tc.fns.get(name) {
+    Some(fi) => qbe_mono_target(g, "$pion_fn_" + name, fi, make_subst(["T"], [ty]), "").sym
+    None => {
+      assert_true(false, "missing " + name)
+      ""
+    }
+  }
+}
+
+///|
+test "mono_canon_calls_tree_budget_cycles_and_order" {
+  // A 20-level binary DAG of distinct instances (`f0[T]` reaches 2^20 - 1) costs a
+  // bounded number of probes before any specialization budget is spent.
+  let dag = StringBuilder()
+  dag.write_string("struct L[T] { x : T, s : String }\nstruct R[T] { x : T, s : String }\n")
+  dag.write_string("fn f20[T](x : T) -> Int { 1 }\n")
+  for k in 0..<20 {
+    dag.write_string(
+      "fn f\{k}[T](x : T) -> Int { f\{k + 1}(L::{ x, s: \"l\" }) + f\{k + 1}(R::{ x, s: \"r\" }) }\n",
+    )
+  }
+  // A 61-level chain stays within the default budget; `ping` / `pong` recurse on each other.
+  for k in 0..<60 {
+    dag.write_string("fn c\{k}[T](x : T) -> Int { c\{k + 1}(x) + 1 }\n")
+  }
+  dag.write_string("fn c60[T](x : T) -> Int { 1 }\n")
+  dag.write_string("fn ping[T](n : Int, x : T) -> Int { if n <= 0 { 0 } else { pong(n - 1, x) } }\n")
+  dag.write_string("fn pong[T](n : Int, x : T) -> Int { if n <= 0 { 1 } else { ping(n - 1, x) } }\n")
+  dag.write_string("pub fn run() -> Int { f0(\"a\") + c0(\"a\") + ping(1, \"a\") }\n")
+  let cr = check_source_files_full("mtree", ["mtree.pion"], [dag.to_string()])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let g = qbe_new(cr.tc, false, false)
+  let root = qso_target_sym(g, cr, "f0", TString)
+  assert_true(!root.contains("_ZC"), root)
+  assert_true(g.canon_probes <= g.canon_budget, g.canon_probes.to_string())
+  // No symbol depends on which instance a unit computes first.
+  let orders = [["f0", "f12", "c0", "c47", "ping", "pong"], ["pong", "ping", "c47", "c0", "f12", "f0"]]
+  let syms : Array[Map[String, String]] = []
+  for order in orders {
+    for budget in [QBE_CANON_PROBE_BUDGET, 30] {
+      let g1 = qbe_new(cr.tc, false, false)
+      g1.canon_budget = budget
+      let m : Map[String, String] = Map([])
+      for f in order {
+        m.set(f + "@" + budget.to_string(), qso_target_sym(g1, cr, f, TString))
+      }
+      syms.push(m)
+    }
+  }
+  for k in syms[0].keys() {
+    assert_eq(syms[0].get(k), syms[2].get(k))
+  }
+  for k in syms[1].keys() {
+    assert_eq(syms[1].get(k), syms[3].get(k))
+  }
+  // Within the budget the chain shares classes; past it the root stays concrete.
+  assert_true(syms[0].get("c0@512").unwrap_or("").contains("__mono__ZO_ZC"), syms[0].get("c0@512").unwrap_or(""))
+  assert_true(!syms[1].get("c0@30").unwrap_or("_ZC").contains("_ZC"), syms[1].get("c0@30").unwrap_or(""))
+  assert_true(syms[1].get("c47@30").unwrap_or("").contains("__mono__ZO_ZC"), syms[1].get("c47@30").unwrap_or(""))
+  // Mutually recursive instances stay concrete, whichever is computed first.
+  assert_true(!syms[0].get("ping@512").unwrap_or("_ZC").contains("_ZC"), syms[0].get("ping@512").unwrap_or(""))
+  assert_true(!syms[0].get("pong@512").unwrap_or("_ZC").contains("_ZC"), syms[0].get("pong@512").unwrap_or(""))
+}
+
+///|
+/// The text of the function `sym` (with its `function` line) in `ssa`.
+fn qso_fn_text(ssa : String, sym : String) -> String {
+  let sb = StringBuilder()
+  let mut on = false
+  for ln in qso_split_lines(ssa) {
+    if !on && ln.contains("function ") && ln.contains(" " + sym + "(") {
+      on = true
+    }
+    if on {
+      sb.write_string(ln + "\n")
+      if ln == "}" {
+        break
+      }
+    }
+  }
+  sb.to_string()
+}
+
+///|
+test "mono_canon_private_helper_calls_agree_across_packages" {
+  // `wrap` takes the value of a private generic and `wrap2` calls one. Its own
+  // package and an importing one emit the same instance: both specialize the
+  // helper, so the class, its name and its body agree and `physical_equal` holds.
+  let lib_src =
+    #|fn id[T](x : T) -> T { x }
+    #|pub fn wrap[T](x : T) -> Option[T] {
+    #|  let h : (T) -> T = id
+    #|  Some(h(x))
+    #|}
+    #|pub fn wrap2[T](x : T) -> T { id(x) }
+    #|pub fn getter() -> (String) -> Option[String] { wrap }
+    #|pub fn use2() -> String { wrap2("a") }
+  let lib_cr = check_source_files_with_imports("plib", ["plib.pion"], [lib_src], [], true)
+  assert_true(lib_cr.diagnostics.length() == 0, check_result_to_json(lib_cr.diagnostics))
+  let app_src =
+    #|import "plib"
+    #|pub fn mine() -> (String) -> Option[String] { plib::wrap }
+    #|pub fn same() -> Bool { physical_equal(mine(), plib::getter()) }
+    #|pub fn use3() -> String { plib::wrap2("b") }
+  let imported = [imported_pkg_new("plib", lib_cr.tc)]
+  let app_cr = check_source_files_with_imports("papp", ["main.pion"], [app_src], imported, true)
+  assert_true(app_cr.diagnostics.length() == 0, check_result_to_json(app_cr.diagnostics))
+  for release in [false, true] {
+    let lib = emit_qbe_package_multi(lib_cr.pkg, lib_cr.tc, release, false, []).ssa
+    let app = emit_qbe_package_multi(app_cr.pkg, app_cr.tc, release, false, ["plib"]).ssa
+    for f in ["wrap", "wrap2"] {
+      // The importing package calls `f`, erased or specialized.
+      let base = "$pion_pkg_plib_fn_" + f
+      let mut named = 0
+      for r in qso_sym_refs(app, base) {
+        if r == base || r.starts_with(base + "__mono_") {
+          named = named + 1
+        }
+      }
+      assert_true(named >= 1, f + "\n" + qso_mono_list(app))
+      // Every instance the importing package names is the one its own package defines.
+      let syms = qso_sym_refs(app, base + "__mono_")
+      for sym in syms {
+        assert_true(qso_fn_text(lib, sym) != "", sym + "\n" + qso_mono_list(lib) + "\n" + qso_mono_list(app))
+        // A copy the importing package emits agrees with it, except that each package
+        // names its own static header of `id`'s value (both hold the one `id` instance).
+        let (lt, at) = (qso_fn_text(lib, sym), qso_fn_text(app, sym))
+        if at != "" {
+          assert_true(qso_norm_clo_hdr(lt) == qso_norm_clo_hdr(at), lt + "\n=====\n" + at)
+        }
+      }
+      if f == "wrap" {
+        assert_true(syms.length() == 1, qso_mono_list(app))
+      }
+    }
+  }
+}
+
+///|
+/// `text` with each static closure header symbol (`$__pion_clo_env_fn_..._hdr`) read as `$CLO`.
+fn qso_norm_clo_hdr(text : String) -> String {
+  let sb = StringBuilder()
+  for ln in qso_split_lines(text) {
+    let i = ln.index_of("$__pion_clo_env_fn_")
+    if i >= 0 {
+      let rest = slice_str(ln, i, ln.length())
+      let j = rest.index_of("_hdr")
+      sb.write_string(slice_str(ln, 0, i) + "$CLO" + slice_str(rest, j + 4, rest.length()))
+    } else {
+      sb.write_string(ln)
+    }
+    sb.write_char('\n')
+  }
+  sb.to_string()
+}
+
+///|
+/// The distinct symbols of `ssa` that start with `prefix`, in order of first use.
+fn qso_sym_refs(ssa : String, prefix : String) -> Array[String] {
+  let out : Array[String] = []
+  for ln in qso_split_lines(ssa) {
+    let mut rest = ln
+    while true {
+      let i = rest.index_of(prefix)
+      if i < 0 {
+        break
+      }
+      let mut k = i + 1
+      while k < rest.length() {
+        let c = rest.code_unit_at(k)
+        if !((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95) {
+          break
+        }
+        k = k + 1
+      }
+      let sym = slice_str(rest, i, k)
+      if !str_arr_contains(out, sym) {
+        out.push(sym)
+      }
+      rest = slice_str(rest, k, rest.length())
+    }
+  }
+  out
+}
+
+///|
+test "mono_canon_root_budget_and_cycles_are_order_free" {
+  // A cyclic binary chain: each `g<k>` calls `g<k+1>` twice with the same type argument
+  // and `g20` calls back into `g0`. The cycle aborts the root at once: its probes
+  // stay within one root budget and it keeps its concrete symbol.
+  let src = StringBuilder()
+  for k in 0..<20 {
+    src.write_string(
+      "fn g\{k}[T](n : Int, x : T) -> Int { if n <= 0 { 0 } else { g\{k + 1}(n - 1, x) + g\{k + 1}(n - 2, x) } }\n",
+    )
+  }
+  src.write_string("fn g20[T](n : Int, x : T) -> Int { if n <= 0 { 1 } else { g0(n - 1, x) } }\n")
+  // `r -> a -> b`, `b` calls back into `a` and into the chain `c -> d -> e`, in
+  // either order (`b1` / `b2`).
+  for v in ["1", "2"] {
+    let back = "a\{v}(n - 1, x)"
+    let fwd = "c\{v}(n - 1, x)"
+    let (first, second) = if v == "1" { (back, fwd) } else { (fwd, back) }
+    src.write_string("fn r\{v}[T](n : Int, x : T) -> Int { a\{v}(n, x) + 1 }\n")
+    src.write_string("fn a\{v}[T](n : Int, x : T) -> Int { b\{v}(n, x) + 1 }\n")
+    src.write_string(
+      "fn b\{v}[T](n : Int, x : T) -> Int { if n <= 0 { 0 } else { \{first} + \{second} } }\n",
+    )
+    src.write_string("fn c\{v}[T](n : Int, x : T) -> Int { d\{v}(n, x) + 1 }\n")
+    src.write_string("fn d\{v}[T](n : Int, x : T) -> Int { e\{v}(n, x) + 1 }\n")
+    src.write_string("fn e\{v}[T](n : Int, x : T) -> Int { 1 }\n")
+  }
+  src.write_string("pub fn run() -> Int { g0(3, \"a\") + r1(3, \"a\") + r2(3, \"a\") }\n")
+  let cr = check_source_files_full("mroot", ["mroot.pion"], [src.to_string()])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let g = qbe_new(cr.tc, false, false)
+  let root = qso_target_sym(g, cr, "g0", TString)
+  assert_true(!root.contains("_ZC"), root)
+  assert_true(g.canon_probes <= g.canon_budget, g.canon_probes.to_string())
+  // A root's symbol is the same cold and with the chain `c` already computed, under
+  // a budget the chain alone fills.
+  for v in ["1", "2"] {
+    for budget in [3, QBE_CANON_PROBE_BUDGET] {
+      let cold = qbe_new(cr.tc, false, false)
+      cold.canon_budget = budget
+      let r_cold = qso_target_sym(cold, cr, "r" + v, TString)
+      let warm = qbe_new(cr.tc, false, false)
+      warm.canon_budget = budget
+      let c_warm = qso_target_sym(warm, cr, "c" + v, TString)
+      let r_warm = qso_target_sym(warm, cr, "r" + v, TString)
+      assert_eq(r_cold, r_warm)
+      assert_true(cold.canon_probes <= budget && warm.canon_probes <= 2 * budget, cold.canon_probes.to_string())
+      // `r` reaches the cycle `a` / `b`: concrete; the chain `c` shares a class.
+      assert_true(!r_cold.contains("_ZC"), r_cold)
+      assert_true(c_warm.contains("_ZO_ZC"), c_warm)
+    }
+  }
+}
+
+///|
+test "mono_canon_private_fn_value_identity_in_multi_package_builds" {
+  // Plain functions and instance bodies, specialized or erased, take values of the
+  // private `id` (`via3[Int64]` stays erased, with `U = Array[T]`): every one has
+  // the same identity, the `+8` word of its static header.
+  let src =
+    #|fn id[U](x : U) -> U { x }
+    #|fn via[T](x : Option[T]) -> (String) -> String { id }
+    #|fn via2[T](x : T) -> (T) -> T { id }
+    #|fn via3[T](x : T) -> (Array[T]) -> Array[T] { id }
+    #|pub fn same() -> Bool {
+    #|  let h : (String) -> String = id
+    #|  physical_equal(h, via(Some("x")))
+    #|}
+    #|pub fn same2() -> Bool {
+    #|  let h : (String) -> String = id
+    #|  physical_equal(h, via2("x"))
+    #|}
+    #|pub fn same3() -> Bool {
+    #|  let h : (Array[Int64]) -> Array[Int64] = id
+    #|  physical_equal(h, via3(1L))
+    #|}
+  let cr = check_source_files_with_imports("pfv", ["pfv.pion"], [src], [], true)
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  for wasm in [false, true] {
+    for release in [false, true] {
+      let ssa = emit_qbe_package_multi_for_target(cr.pkg, cr.tc, release, false, [], wasm).ssa
+      qso_assert_fnid(ssa, "_lf_id_", "$__pion_fnid_pion_pkg_pfv_fn_id", wasm)
+    }
+  }
+  // `store` is specialized for `DeepX` (deep freezing) and erased for `String`, one
+  // class on native targets: its values share the identity whichever comes first.
+  for deep_first in [true, false] {
+    let deep = "pub fn take_deep() -> (Array[DeepX], Int, Int) -> Int { store }\n"
+    let str = "pub fn take_str() -> (Array[String], Int, Int) -> Int { store }\n"
+    let src2 = StringBuilder()
+    src2.write_string("struct DeepX { s : String, n : Int }\n")
+    src2.write_string("fn store[T](xs : Array[T], i : Int, j : Int) -> Int {\n")
+    src2.write_string("  let t = xs[i]\n  xs[i] = xs[j]\n  xs[j] = t\n  xs.length()\n}\n")
+    src2.write_string("fn via[T](x : Option[T]) -> (Array[String], Int, Int) -> Int { store }\n")
+    src2.write_string(if deep_first { deep + str } else { str + deep })
+    src2.write_string("pub fn same() -> Bool { physical_equal(take_str(), via(Some(\"x\"))) }\n")
+    let cr2 = check_source_files_with_imports("pst", ["pst.pion"], [src2.to_string()], [], true)
+    assert_true(cr2.diagnostics.length() == 0, check_result_to_json(cr2.diagnostics))
+    for release in [false, true] {
+      let ssa = emit_qbe_package_multi(cr2.pkg, cr2.tc, release, false, []).ssa
+      qso_assert_fnid(ssa, "_lf_store", "$__pion_fnid_pion_pkg_pst_fn_store", false)
+    }
+  }
+}
+
+///|
+test "mono_canon_private_fn_value_identity_wasm_across_packages" {
+  // Package `pa` takes its private `id` directly and in an instance of `via`; `pb`
+  // instantiates `via` too. Both name one identity per generic (`id1` and `id2`
+  // keep two), and the linked Wasm32 module keeps them apart.
+  let lib_src =
+    #|fn id[T](x : T) -> T { x }
+    #|fn id2[T](x : T) -> T { x }
+    #|pub fn direct() -> (String) -> String { id }
+    #|pub fn direct2() -> (String) -> String { id2 }
+    #|pub fn via[T](x : Option[T]) -> (String) -> String { id }
+    #|pub fn use_via() -> (String) -> String { via(Some(1)) }
+  let lib_cr = check_source_files_with_imports("pa", ["pa.pion"], [lib_src], [], true)
+  assert_true(lib_cr.diagnostics.length() == 0, check_result_to_json(lib_cr.diagnostics))
+  let app_src =
+    #|import "pa"
+    #|pub fn same() -> Bool { physical_equal(pa::direct(), pa::via(Some("x"))) }
+    #|pub fn apart() -> Bool { !physical_equal(pa::direct(), pa::direct2()) }
+    #|pub fn main() -> Int { if same() && apart() { 1 } else { 0 } }
+  let app_cr = check_source_files_with_imports("pb", ["pb.pion"], [app_src], [imported_pkg_new("pa", lib_cr.tc)], true)
+  assert_true(app_cr.diagnostics.length() == 0, check_result_to_json(app_cr.diagnostics))
+  let lib_ssa = emit_qbe_package_multi_for_target(lib_cr.pkg, lib_cr.tc, false, false, [], true).ssa
+  let app_ssa = emit_qbe_package_multi_for_target(app_cr.pkg, app_cr.tc, false, true, ["pa"], true).ssa
+  qso_assert_fnid(lib_ssa, "_lf_id_", "$__pion_fnid_pion_pkg_pa_fn_id", true)
+  qso_assert_fnid(lib_ssa, "_lf_id2_", "$__pion_fnid_pion_pkg_pa_fn_id2", true)
+  let mut app_hits = 0
+  for ln in qso_split_lines(app_ssa) {
+    if ln.starts_with("data $__pion_clo_env_fn_") && ln.contains("_id") {
+      assert_true(ln.ends_with(", l $__pion_fnid_pion_pkg_pa_fn_id }"), app_ssa)
+      app_hits = app_hits + 1
+    }
+  }
+  assert_true(app_hits >= 1, app_ssa)
+  let parsed = wasm_dedup_module(wasm_parse_ssa_live_units([lib_ssa, app_ssa], fn(_s : String) -> Unit { () }))
+  let mut ids = 0
+  for f in parsed.funcs {
+    if f.name.contains("__pion_fnid_pion_pkg_pa_fn_id") {
+      ids = ids + 1
+    }
+  }
+  assert_eq(ids, 2)
+  let wasm = emit_wasm_from_ssa_units([lib_ssa, app_ssa])
+  assert_true(wasm.length() > 8, "multi-package wasm32 emission must succeed")
+}
+
+///|
+/// Every static header of a value of the generic whose wrapper names contain `key`
+/// holds `ident` at `+8`, and `ssa` defines `ident` once (weak data, or on Wasm32 an
+/// empty weak function).
+fn qso_assert_fnid(ssa : String, key : String, ident : String, wasm : Bool) -> Unit {
+  let hdrs : Array[String] = []
+  let mut defs = 0
+  for ln in qso_split_lines(ssa) {
+    if ln.starts_with("data $__pion_clo_env_fn_") && ln.contains(key) {
+      hdrs.push(ln)
+    }
+    if ln.starts_with("weak data " + ident + " =") || ln.starts_with("weak function " + ident + "(") {
+      defs = defs + 1
+      assert_true(ln.starts_with(if wasm { "weak function" } else { "weak data" }), ln)
+    }
+  }
+  let all = hdrs.join("\n") + "\n" + qso_mono_list(ssa)
+  assert_true(hdrs.length() >= 1, all)
+  for h in hdrs {
+    assert_true(h.ends_with(", l " + ident + " }"), all)
+  }
+  assert_eq(defs, 1)
+}
+
+///|
+/// `(symbol, signature line)` of every `<prefix>*` function `ssa` defines.
+fn qso_fn_sigs(ssa : String, prefix : String) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  for ln in qso_split_lines(ssa) {
+    if !ln.contains("function ") {
+      continue
+    }
+    let at = qso_find_substr(ln, prefix)
+    if at < 0 {
+      continue
+    }
+    let rest = slice_str(ln, at, ln.length())
+    let lp = qso_find_substr(rest, "(")
+    if lp > 0 {
+      // Linkage (`export` / weak) may differ per package; the ABI starts at `function`.
+      let fat = qso_find_substr(ln, "function ")
+      out.push((slice_str(rest, 0, lp), slice_str(ln, fat, ln.length())))
+    }
+  }
+  out
+}
+
+///|
+fn qso_sig_of(sigs : Array[(String, String)], sym : String) -> String {
+  for e in sigs {
+    let (s, sig) = e
+    if s == sym {
+      return sig
+    }
+  }
+  ""
+}
+
+///|
+test "mono_canon_alias_qualified_sync_types_agree_across_def_direct_and_transitive_pkgs" {
+  // E159: `mid` reaches `rt` (canonical id `rt_canon`) through the alias `rt`.
+  // `with_lock[T]`'s body names `rt::Reactor[Int]` (a `Mutex` behind `CancelToken`
+  // plus a `Map`); `with_slot[T]` names the enum `rt::Slot[Int]`. The canonical-class
+  // scan must resolve the alias in `mid` itself just as it does from `top` (a direct
+  // importer) and `far` (which reaches `mid` only through `relay`): one package
+  // returning through `%__sret` while another boxes the same weak symbol corrupts
+  // every argument at link time. `top` and `relay` also import a package whose
+  // canonical id is `rt`: a written `rt::T` in `mid` never means that one.
+  let rt_src =
+    #|pub struct CancelToken { m : Mutex[Array[Int]], n : Int }
+    #|pub fn CancelToken::new() -> CancelToken { CancelToken::{ m: Mutex::new([]), n: 0 } }
+    #|pub struct Reactor[T] { token : CancelToken, sources : Map[Int, T] }
+    #|pub enum Slot[T] { Idle; Held(CancelToken, T) }
+    #|pub fn touch(t : CancelToken) -> Int { t.n }
+  let mid_src =
+    #|import "rt_canon" as rt
+    #|pub fn with_lock[T](tok : rt::CancelToken, tag : String, f : () -> Result[T, String]) -> Result[T, String] {
+    #|  let opened : Result[rt::Reactor[Int], String] = Err(tag)
+    #|  match opened {
+    #|    Ok(_) => Err("reactor")
+    #|    Err(_) => if rt::touch(tok) > 0 { Err(tag) } else { f() }
+    #|  }
+    #|}
+    #|pub fn with_slot[T](tok : rt::CancelToken, tag : String, f : () -> Result[T, String]) -> Result[T, String] {
+    #|  let slot : rt::Slot[Int] = rt::Slot::Idle
+    #|  match slot {
+    #|    rt::Slot::Held(_, _) => Err("held")
+    #|    rt::Slot::Idle => if rt::touch(tok) > 0 { Err(tag) } else { f() }
+    #|  }
+    #|}
+    #|pub fn n1() -> Int { 1 }
+    #|pub fn n2() -> Int { 2 }
+    #|pub fn n3() -> Int { 3 }
+    #|pub fn n4() -> Int { 4 }
+    #|pub fn own() -> Result[Unit, String] {
+    #|  let _ = with_slot(rt::CancelToken::new(), "s", fn() { Ok(()) })
+    #|  with_lock(rt::CancelToken::new(), "l", fn() { Ok(()) })
+    #|}
+  // A decoy whose canonical id is `rt`, the very spelling of `mid`'s alias: its
+  // `Reactor` / `Slot` hold no sync type or map. Importers that see it must still
+  // read `mid`'s `rt::Reactor` as `rt_canon`'s.
+  let decoy_src =
+    #|pub struct Reactor[T] { value : T }
+    #|pub enum Slot[T] { Idle; Plain(T) }
+    #|pub fn d() -> Int { 1 }
+  let top_src =
+    #|import "rt_canon" as rt
+    #|import "rt" as decoy
+    #|import "mid"
+    #|pub fn go() -> Result[Unit, String] {
+    #|  let _ = decoy::d()
+    #|  let _ = mid::with_slot(rt::CancelToken::new(), "s", fn() { Ok(()) })
+    #|  mid::with_lock(rt::CancelToken::new(), "l", fn() { Ok(()) })
+    #|}
+  let relay_src =
+    #|import "rt_canon" as rt
+    #|import "rt" as decoy
+    #|import "mid"
+    #|pub fn n1() -> Int { 1 }
+    #|pub fn n2() -> Int { 2 }
+    #|pub fn n3() -> Int { 3 }
+    #|pub fn n4() -> Int { 4 }
+    #|pub fn pass[T](f : () -> Result[T, String]) -> Result[T, String] {
+    #|  let _ = decoy::d()
+    #|  let _ = mid::with_slot(rt::CancelToken::new(), "s", f)
+    #|  mid::with_lock(rt::CancelToken::new(), "l", f)
+    #|}
+  let far_src =
+    #|import "relay"
+    #|pub fn go() -> Result[Unit, String] { relay::pass(fn() { Ok(()) }) }
+  let rt = qso_chk("rt_canon", rt_src, [], [])
+  let decoy = qso_chk("rt", decoy_src, [], [])
+  let mid = qso_chk("mid", mid_src, [rt], ["rt_canon"])
+  // The importers read `mid` (and `relay`) through real `.pionstub` round trips.
+  // Packages with fewer than 4 non-generic functions load from source instead
+  // (empty stub): `n1`..`n4` keep a real `.pionstub` round trip.
+  let mid_stub = emit_pion_stub_ex_tc(mid.pkg, mid.tc, "", "")
+  assert_true(mid_stub.contains("pub fn with_lock"), mid_stub)
+  let mid_dep = check_source_files_with_imports("mid", ["mid.pionstub"], [mid_stub], [imported_pkg_new("rt_canon", rt.tc)], true)
+  assert_true(mid_dep.diagnostics.length() == 0, check_result_to_json(mid_dep.diagnostics) + "\n" + mid_stub)
+  for mid_view in [mid, mid_dep] {
+    let top = qso_chk("top", top_src, [rt, decoy, mid_view], ["rt_canon", "rt", "mid"])
+    let relay = qso_chk("relay", relay_src, [rt, decoy, mid_view], ["rt_canon", "rt", "mid"])
+    let relay_stub = emit_pion_stub_ex_tc(relay.pkg, relay.tc, "", "")
+    assert_true(relay_stub.contains("pub fn pass"), relay_stub)
+    let relay_dep = check_source_files_with_imports(
+      "relay",
+      ["relay.pionstub"],
+      [relay_stub],
+      [imported_pkg_new("rt_canon", rt.tc), imported_pkg_new("rt", decoy.tc), imported_pkg_new("mid", mid_view.tc)],
+      true,
+    )
+    assert_true(relay_dep.diagnostics.length() == 0, check_result_to_json(relay_dep.diagnostics) + "\n" + relay_stub)
+    let far = check_source_files_with_imports("far", ["far.pion"], [far_src], [imported_pkg_new("relay", relay_dep.tc)], true)
+    assert_true(far.diagnostics.length() == 0, check_result_to_json(far.diagnostics) + "\n" + relay_stub)
+    assert_true(!far.tc.imported_pkgs.contains("mid") && far.tc.all_imported_pkgs.contains("mid"), "`far` must reach `mid` only transitively")
+    for release in [false, true] {
+      let def = emit_qbe_package_multi(mid.pkg, mid.tc, release, false, ["rt_canon"]).ssa
+      let direct = emit_qbe_package_multi(top.pkg, top.tc, release, false, ["rt_canon", "rt", "mid"]).ssa
+      let trans = emit_qbe_package_multi(far.pkg, far.tc, release, false, ["rt_canon", "rt", "mid", "relay"]).ssa
+      for f in ["with_lock", "with_slot"] {
+        let prefix = "$pion_pkg_mid_fn_" + f + "__mono_"
+        let ds = qso_fn_sigs(def, prefix)
+        assert_true(ds.length() >= 1, f + "\n" + qso_mono_list(def))
+        // The instance's class keys a sync type and a map: it returns through `%__sret`.
+        for e in ds {
+          let (_, sig) = e
+          assert_true(sig.contains("%__sret"), f + " must not box in its own package:\n" + sig)
+        }
+        let labels = ["direct", "transitive"]
+        let users = [direct, trans]
+        let mut ui = 0
+        while ui < users.length() {
+          let us = qso_fn_sigs(users[ui], prefix)
+          assert_true(us.length() >= 1, labels[ui] + " " + f + "\n" + qso_mono_list(users[ui]))
+          for e in us {
+            let (sym, sig) = e
+            let dsig = qso_sig_of(ds, sym)
+            assert_true(dsig != "", labels[ui] + " names " + sym + " its own package never defines:\n" + qso_mono_list(def))
+            assert_true(dsig == sig, labels[ui] + " " + f + " ABI differs:\n" + dsig + "\n" + sig)
+          }
+          ui = ui + 1
+        }
+      }
+    }
+  }
+}
+
+///|
+test "qbe_size_opt_rc_slot_set_closure_still_folds" {
+  // A closure storing into an RC field calls `pion_rc_slot_set`, a runtime
+  // symbol every object binds to the one definition: identical bodies across
+  // sites still fold into one weak content-named body.
+  let src =
+    #|import "dep"
+    #|pub struct Bx {
+    #|  mut s : String
+    #|}
+    #|pub fn w1(b : Bx) -> (String) -> Int { fn(v : String) -> Int { b.s = v; dep::base() } }
+    #|pub fn w2(b : Bx) -> (String) -> Int { fn(v : String) -> Int { b.s = v; dep::base() } }
+  let dep = qso_chk("dep", "pub fn base() -> Int { 7 }\n", [], [])
+  let cr = qso_chk("lib", src, [dep], ["dep"])
+  let s = emit_qbe_package_multi_entry_target(cr.pkg, cr.tc, false, false, ["dep"], false, "", "", true).ssa
+  assert_true(s.contains("call $pion_rc_slot_set("), s)
+  let nb = qso_count_substr(s, "function l $pion_clo_")
+  let nw = qso_count_substr(s, "weak function l $pion_clo_h")
+  assert_true(nb == 1 && nw == 1, "bodies=" + nb.to_string() + " weak=" + nw.to_string() + "\n" + s)
+}

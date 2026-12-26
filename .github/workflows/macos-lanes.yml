@@ -1,0 +1,280 @@
+name: macos-lanes
+
+# The macOS ARM64 lanes (bootstrap + 3 E2E shards), called by:
+#   - ci.yml (pull_request, merge_group, main push): with the merge queue on
+#     (repository variable PION_MERGE_QUEUE=on) pull requests skip this lane,
+#     the merge queue runs all of it, and a main push runs the bootstrap
+#     (e2e: false) only if it cannot reuse that queue run;
+#   - ci-macos.yml: on demand for a pull request (label `ci:macos`) while
+#     the queue is on.
+# Read-only everywhere: the bootstrap job only stages this commit's toolchain
+# as an artifact on main pushes and their queue runs and outputs its ID (toolchain-artifact-id);
+# ci.yml's toolchain-publish job (the workflow's only write job) takes it by
+# that ID and uploads it.
+# The cross-host SSA parity check runs in ci.yml (stage-ssa-cross-host-parity)
+# from the `stage-ssa-macos-arm64` artifact uploaded here, so this lane never
+# waits for the Linux bootstrap.
+on:
+  workflow_call:
+    inputs:
+      e2e:
+        description: "Run the E2E shards (false: bootstrap only, no E2E artifacts)"
+        type: boolean
+        default: true
+      stress_pkgs:
+        description: "std packages whose e2e stress loops run (scripts/e2e-stress-env.sh), from ci.yml's changes job"
+        type: string
+        default: ''
+    outputs:
+      toolchain-artifact-id:
+        description: "The bootstrap job's staged toolchain artifact ID (main and its queue; empty: none), for ci.yml's toolchain-publish"
+        value: ${{ jobs.macos-arm64-bootstrap.outputs.toolchain-artifact-id }}
+      toolchain-stage:
+        description: "What became of the bootstrap job's toolchain stage step (main and its queue), for ci.yml's toolchain-publish"
+        value: ${{ jobs.macos-arm64-bootstrap.outputs.toolchain-stage }}
+
+permissions:
+  contents: read
+
+jobs:
+  macos-arm64-bootstrap:
+    name: macOS ARM64 bootstrap (runtime, 9/9 self-host, core tests, fmt)
+    runs-on: macos-15
+    timeout-minutes: 3
+    env:
+      # These bootstrap outputs also ship in per-commit toolchains.
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
+    outputs:
+      # toolchain-publish takes this platform's staged package by this ID only (empty: none).
+      toolchain-artifact-id: ${{ steps.hand_toolchain.outputs.artifact-id }}
+      # What became of its stage step (scripts/ci-toolchain.py `reason`, else the step's outcome),
+      # for toolchain-publish's summary of the five platforms.
+      toolchain-stage: ${{ steps.stage_toolchain.outputs.reason || steps.stage_toolchain.outcome }}
+    steps:
+      - name: Record job start
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
+      - name: Disable Spotlight indexing
+        if: runner.environment == 'github-hosted'
+        run: |
+          touch "$RUNNER_TEMP/.metadata_never_index" 2>/dev/null || true
+          sudo -n -b mdutil -a -i off >/dev/null 2>&1 </dev/null || true
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Toolchain versions
+        run: |
+          cc --version
+          python3 --version
+
+      - name: Compute macOS QBE cache key
+        id: qbe_key
+        run: |
+          san="$(sh scripts/build-qbe-san.sh --key)" # compiler, SDK, deployment target and macOS version
+          h="$(
+            {
+              printf 'qbe-san=%s\n' "$san"
+              uname -s -m
+              "${CC:-clang}" --version
+              xcrun --show-sdk-version 2>/dev/null || true
+              printf 'MACOSX_DEPLOYMENT_TARGET=%s\n' "${MACOSX_DEPLOYMENT_TARGET:-}"
+            } | shasum -a 256 | cut -c1-16
+          )"
+          echo "h=$h" >> "$GITHUB_OUTPUT"
+
+      - name: Restore macOS ARM64 QBE cache
+        id: qbecache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            out/qbe
+            out/qbe-build
+            out/qbe-san
+          key: qbe-darwin-arm64-v1-${{ hashFiles('vendor/qbe/**', 'scripts/build-qbe.sh', 'scripts/build-qbe-san.sh', 'scripts/macos-version.sh') }}-${{ steps.qbe_key.outputs.h }}
+
+      - name: Validate restored macOS QBE cache
+        env:
+          CACHE_HIT: ${{ steps.qbecache.outputs.cache-hit }}
+        run: |
+          if [ "$CACHE_HIT" = true ] &&
+             [ -x out/qbe ] &&
+             [ -s out/qbe-build/config.h ] &&
+             [ -s out/qbe-build/main.o ] &&
+             [ -s out/qbe-build/arm64/isel.o ]; then
+            echo "QBE cache hit validated; skipping build-qbe.sh"
+            echo "PION_SKIP_QBE_BUILD=1" >> "$GITHUB_ENV"
+          else
+            if [ "$CACHE_HIT" = true ]; then
+              echo "::warning title=Invalid QBE cache::restored out/qbe or out/qbe-build incomplete; rebuilding"
+              rm -rf out/qbe out/qbe-build
+            fi
+            echo "PION_SKIP_QBE_BUILD=0" >> "$GITHUB_ENV"
+          fi
+
+      - name: verify-all (--bootstrap-only)
+        env:
+          PION_EMBED_GIT_REV: ${{ (github.event_name == 'merge_group' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && '1' || '0' }}
+          PION_REQUIRE_SANITIZERS: "1"
+        run: |
+          sh scripts/verify-all.sh --bootstrap-only
+
+      - name: Check macOS deployment target and pack prebuilt out/ alongside optional staging
+        env:
+          PION_TOOLCHAIN_PUBLISH: ${{ vars.PION_TOOLCHAIN_PUBLISH }}
+          STAGE_TOOLCHAIN: >-
+            ${{ vars.PION_TOOLCHAIN_PUBLISH != 'off' &&
+                ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+                 (github.event_name == 'merge_group' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/'))) }}
+          PACK_E2E: ${{ inputs.e2e }}
+        run: |
+          . scripts/ci-overlap-stage.sh
+          start_stage out/pionc2
+          rc=0
+          gzip_pid=""
+          if [ "$PACK_E2E" = true ]; then
+            gzip -1 -c out/stage2.ssa > out/stage2.ssa.gz &
+            gzip_pid=$!
+          fi
+          sh scripts/test-macos-minos.sh || rc=$?
+          if [ "$rc" = 0 ] && [ "$PACK_E2E" = true ]; then
+            sh scripts/ci-pack-out.sh macos out-macos.tar out || rc=$?
+          fi
+          if [ -n "$gzip_pid" ]; then
+            wait "$gzip_pid" || rc=1
+          fi
+          join_stage
+          exit "$rc"
+
+      - name: Save macOS ARM64 QBE cache (main only)
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.qbecache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            out/qbe
+            out/qbe-build
+            out/qbe-san
+          key: qbe-darwin-arm64-v1-${{ hashFiles('vendor/qbe/**', 'scripts/build-qbe.sh', 'scripts/build-qbe-san.sh', 'scripts/macos-version.sh') }}-${{ steps.qbe_key.outputs.h }}
+
+      - name: Upload prebuilt macOS ARM64 out/
+        if: inputs.e2e
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: out-macos-arm64
+          path: out-macos.tar
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Upload macOS ARM64 fixed-point SSA for the cross-host parity check
+        if: inputs.e2e
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: stage-ssa-macos-arm64
+          path: out/stage2.ssa.gz
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
+
+      # This commit's prebuilt toolchain for downstream CI (`setup-pion` `mode: fetch`), built from
+      # the compiler bootstrapped above, packaged, checked (it runs the compiler it just built) and
+      # handed to `toolchain-publish` as a one-day artifact (scripts/ci-toolchain.py stage; this
+      # job stays read-only and holds no token). The queue stages for reuse by the main push;
+      # the push stages only on a miss. Keep both within the job budget:
+      # continue-on-error, a per-platform start gate and watchdog, and a hand-off only when the
+      # upload and the rest of the job fit by measured bounds (see handoff_by in the script).
+      # Repository variable PION_TOOLCHAIN_PUBLISH=off turns it off.
+      - name: Recheck staged toolchain before upload (fail-open)
+        id: stage_toolchain
+        if: >-
+          vars.PION_TOOLCHAIN_PUBLISH != 'off' &&
+          ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+           (github.event_name == 'merge_group' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/')))
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          PION_TOOLCHAIN_PUBLISH: ${{ vars.PION_TOOLCHAIN_PUBLISH }}
+        run: python3 scripts/ci-stage-result.py
+
+      - name: Hand the staged toolchain to toolchain-publish
+        id: hand_toolchain
+        if: steps.stage_toolchain.outcome == 'success' && steps.stage_toolchain.outputs.handoff == 'true'
+        continue-on-error: true
+        timeout-minutes: 1 # a backstop only (whole minutes); `stage` hands off only when this upload fits by measured bounds
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: toolchain-darwin-arm64
+          path: ${{ runner.temp }}/pion-ci-toolchain/
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true # a re-run of this job replaces its earlier attempt's package
+
+      - name: Check 60s duration target
+        if: always()
+        run: |
+          ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
+          echo "Job macos-arm64-bootstrap duration: ${ELAPSED}s"
+          if [ "$ELAPSED" -gt 60 ]; then
+            echo "::warning title=CI duration > 60s::macos-arm64-bootstrap took ${ELAPSED}s (target <= 60s, hard timeout 180s)"
+          fi
+
+  macos-arm64-e2e:
+    name: macOS ARM64 E2E (shard ${{ matrix.shard }}/3)
+    runs-on: macos-15
+    needs: [macos-arm64-bootstrap]
+    if: ${{ inputs.e2e && !cancelled() && needs.macos-arm64-bootstrap.result == 'success' }}
+    timeout-minutes: 3
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2]
+    steps:
+      - name: Record job start
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
+      - name: Disable Spotlight indexing
+        if: runner.environment == 'github-hosted'
+        run: |
+          touch "$RUNNER_TEMP/.metadata_never_index" 2>/dev/null || true
+          sudo -n -b mdutil -a -i off >/dev/null 2>&1 </dev/null || true
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Download prebuilt macOS ARM64 out/
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: out-macos-arm64
+
+      - name: Extract prebuilt out/
+        run: tar -xf out-macos.tar
+
+      - name: verify-all (--e2e-only --shard ${{ matrix.shard }}/3)
+        env:
+          PION_REQUIRE_SANITIZERS: "1"
+          PION_E2E_STRESS_PKGS: ${{ inputs.stress_pkgs }}
+        run: |
+          t0=$(perl -MTime::HiRes=time -e 'printf "%.1f", time')
+          set +e -o pipefail
+          sh scripts/verify-all.sh --e2e-only --shard "${{ matrix.shard }}/3" 2>&1 | tee "$RUNNER_TEMP/e2e.log"
+          rc=$?
+          echo "E2E_STEP_S=$(perl -MTime::HiRes=time -e "printf '%.1f', time - $t0")" >> "$GITHUB_ENV"
+          exit "$rc"
+
+      # This run's suites against scripts/e2e-shard-times.tsv: a warning, never a failure.
+      - name: E2E times against the reference table
+        if: always()
+        run: python3 scripts/e2e-shards.py warn "$RUNNER_TEMP/e2e.log" "${E2E_STEP_S:-}" || true
+
+      - name: Check 60s duration target
+        if: always()
+        run: |
+          ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
+          echo "Job macos-arm64-e2e (${{ matrix.shard }}/3) duration: ${ELAPSED}s"
+          if [ "$ELAPSED" -gt 60 ]; then
+            echo "::warning title=CI duration > 60s::macos-arm64-e2e-${{ matrix.shard }} took ${ELAPSED}s (target <= 60s, hard timeout 180s)"
+          fi

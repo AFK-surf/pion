@@ -1,0 +1,811 @@
+///|
+/// Flat-array admission of one 8 B slot type: `-1` rejects, `0` is a scalar
+/// (primitive, unboxed unit enum, packed val / result / option), `1` an RC object.
+fn qbe_flat_slot_kind(g : QbeGen, fty : Ty) -> Int {
+  let is_unit_enum_scalar = qbe_is_unboxed_unit_enum(g, fty) ||
+    qbe_is_packed_result_ty(g, fty) ||
+    qbe_is_packed_val_ty(g, fty) ||
+    match fty {
+      TOption(inner) =>
+        qbe_is_unboxed_unit_enum(g, inner) ||
+        qbe_is_packed_opt_inner(g, inner)
+      _ => false
+    }
+  if qbe_is_prim_array_elem(fty) || is_unit_enum_scalar {
+    return 0
+  }
+  match fty {
+    TDynTrait(_) | TParam(_) | TError => -1
+    _ => if qbe_is_obj_ty(g, fty) { 1 } else { -1 }
+  }
+}
+
+///|
+/// Returns the slot types when `raw_ty` (after substitution) is stored flat
+/// inline in arrays (`elem_stride = N * 8` in `16..=128`, `elem_is_obj = RC bitmask`):
+/// an explicit `val struct` (2..=16 immutable `Send` fields) or a concrete
+/// non-packed tuple of 2..=8 elements (heap tuples share the struct slot layout).
+/// - 2..=6 slots: any mix of primitive scalars, unboxed unit enums, or concrete RC objects
+/// - 7..=8 slots: at most 3 RC object slots (avoids per-field RC bloat on large AST records)
+/// - 9..=16 slots: pure scalar / unit-enum slots only (`rc_count == 0`, zero per-field RC)
+/// Excludes non-`val` `struct`s (which always use pointer storage to preserve
+/// `physical_equal` object identity), `TDynTrait`/`TParam`/`TError` slots, and
+/// tuples with unresolved, generic or untyped `Option`/`Result` parts (fail-closed).
+fn qbe_flat_elem_field_tys(g : QbeGen, raw_ty : Ty) -> Option[Array[Ty]] {
+  let ty = subst_ty(raw_ty, g.cur_type_subst)
+  if qbe_is_packed_val_ty(g, ty) {
+    return None
+  }
+  let ftys : Array[Ty] = []
+  match ty {
+    TStruct(sname, sargs) =>
+      match qbe_lookup_struct_info(g, sname) {
+        Some(sinfo) => {
+          if !sinfo.decl.is_val {
+            return None
+          }
+          let subst = make_subst(sinfo.decl.type_params, sargs)
+          let mut i = 0
+          while i < sinfo.field_tys.length() {
+            if sinfo.field_muts[i] {
+              return None
+            }
+            ftys.push(subst_ty(sinfo.field_tys[i], subst))
+            i = i + 1
+          }
+        }
+        None => return None
+      }
+    TTuple(es) => {
+      if es.length() > 8 ||
+        ty_has_unresolved(ty) ||
+        qbe_ty_has_param(ty) ||
+        qbe_ty_has_untyped_option(ty) ||
+        qbe_ty_has_untyped_result(ty) {
+        return None
+      }
+      let mut i = 0
+      while i < es.length() {
+        ftys.push(es[i])
+        i = i + 1
+      }
+    }
+    _ => return None
+  }
+  let n = ftys.length()
+  if n < 2 || n > 16 {
+    return None
+  }
+  let mut rc_count = 0
+  let mut i = 0
+  while i < n {
+    let k = qbe_flat_slot_kind(g, ftys[i])
+    if k < 0 {
+      return None
+    }
+    rc_count = rc_count + k
+    i = i + 1
+  }
+  if (n > 8 && rc_count > 0) || (n > 6 && rc_count > 3) {
+    return None
+  }
+  Some(ftys)
+}
+
+///|
+/// Slot names of a flat array element as its projections spell them: the field
+/// names of a `val struct`, `"0"`, `"1"`, ... of a tuple (empty when not flat).
+fn qbe_flat_elem_names(g : QbeGen, raw_ty : Ty) -> Array[String] {
+  let out : Array[String] = []
+  match (qbe_flat_elem_field_tys(g, raw_ty), subst_ty(raw_ty, g.cur_type_subst)) {
+    (Some(_), TStruct(sname, _)) =>
+      match qbe_lookup_struct_info(g, sname) {
+        Some(sinfo) => return sinfo.field_names
+        None => ()
+      }
+    (Some(ftys), _) => {
+      let mut i = 0
+      while i < ftys.length() {
+        out.push(i.to_string())
+        i = i + 1
+      }
+    }
+    _ => ()
+  }
+  out
+}
+
+///|
+/// Binds `names` from the 8 B slots at `base` (a heap tuple, or a flat array
+/// element read in place), retaining every RC slot it binds.
+fn qbe_pir_bind_tuple_slots(
+  pe : PirEmit,
+  base : String,
+  es : Array[Ty],
+  names : Array[String],
+  tys : Array[Ty],
+) -> Unit {
+  let g = pe.g
+  let mut i = 0
+  while i < names.length() && i < es.length() {
+    let fp = pir_off_ptr(g, base, i * 8)
+    let fval = qbe_load_heap_slot(g, fp, es[i])
+    let reg = qbe_coerce_val(g, qval(fval, es[i]), tys[i])
+    if pir_needs_rc(g, tys[i]) {
+      qbe_rc_inc(g, reg, tys[i])
+    }
+    pir_bind_var(pe, names[i], tys[i], reg)
+    pir_register_rc_local(pe, names[i], tys[i], reg)
+    i = i + 1
+  }
+}
+
+///|
+/// True when `e` is a map keyed by a tuple / struct: always a value-key map, whose
+/// lookups read the key slot by slot and never retain it. This rests on the checker
+/// (`is_valid_map_key_ty`): a tuple / struct key is admitted only as a `vmap` key
+/// (pure-scalar, `qbe_is_vmap_key_ty`); a change there must revisit this.
+fn qbe_l_agg_key_map(e : LExpr) -> Bool {
+  match l_expr_ty(e) {
+    TMap(k, _) =>
+      match k {
+        TTuple(_) | TStruct(_, _) => true
+        _ => false
+      }
+    _ => false
+  }
+}
+
+///|
+/// Appends one flat element: the slot registers `fregs` (owned, already adopted
+/// when the array is frozen) or, when `fregs` is empty, a retained copy of the
+/// slots of the boxed value `vl`. One slot store serves the in-capacity and the
+/// grown buffer.
+fn qbe_emit_flat_push(
+  g : QbeGen,
+  areg : String,
+  ftys : Array[Ty],
+  fregs : Array[String],
+  vl : String,
+) -> Unit {
+  let (alen, l_slow, l_end) = pir_emit_arr_len_cap_check(g, areg, "pir_afp", false)
+  let dpp = qbe_tmp(g)
+  let dp = qbe_tmp(g)
+  qbe_emit4(g, dpp, " =l add ", areg, ", 24")
+  qbe_emit3(g, dp, " =l loadl ", dpp)
+  let ep_f = qbe_emit_arr_elem_addr(g, dp, alen, ftys.length() * 8)
+  let l_fp = g.cur_lbl
+  qbe_emit_term2(g, "jmp ", l_end)
+  qbe_emit_lbl(g, l_slow)
+  let ep_s = qbe_tmp(g)
+  qbe_emit4(g, ep_s, " =l call $pion_arr_push_flat_grow(l ", areg, ")")
+  let l_sp = g.cur_lbl
+  qbe_emit_term2(g, "jmp ", l_end)
+  qbe_emit_lbl(g, l_end)
+  let ep = qbe_tmp(g)
+  pir_emit_phi(g, ep, "l", l_fp, ep_f, l_sp, ep_s)
+  if fregs.length() > 0 {
+    pir_emit_flat_store_fields(g, ep, fregs, ftys, false)
+  } else {
+    qbe_emit_flat_copy_slots_rc(g, ep, vl, ftys, true, false, areg)
+  }
+  let nlen = qbe_tmp(g)
+  qbe_emit4(g, nlen, " =l add ", alen, ", 1")
+  qbe_emit4(g, "storel ", nlen, ", ", areg)
+}
+
+///|
+/// Owned slot registers of the fields `fs` of a flat element pushed into `areg`:
+/// dead RC locals of scopes `>= min_depth` move in (recorded in `moved`), every
+/// RC slot is adopted when the array is frozen. Empty `fs` emits nothing.
+fn qbe_pir_flat_fields_moving(
+  pe : PirEmit,
+  fs : Array[LExpr],
+  ftys : Array[Ty],
+  areg : String,
+  min_depth : Int,
+  moved : Array[(Int, Int)],
+) -> Array[String] {
+  let g = pe.g
+  let out : Array[String] = []
+  let adopt_regs : Array[String] = []
+  let adopt_tys : Array[Ty] = []
+  let mut k = 0
+  while k < fs.length() {
+    let fv = pir_emit_expr_moving(pe, fs[k], min_depth, moved)
+    let r = qbe_as_l(g, qval(qbe_coerce_val(g, fv, ftys[k]), ftys[k]))
+    if pir_needs_rc(g, ftys[k]) {
+      adopt_regs.push(r)
+      adopt_tys.push(ftys[k])
+    }
+    out.push(r)
+    k = k + 1
+  }
+  if adopt_regs.length() > 0 {
+    qbe_emit_adopt_many_if_frozen(g, areg, adopt_regs, adopt_tys)
+  }
+  out
+}
+
+///|
+/// True when `e` only reads live values/immutable memory with no calls, allocs, or writes.
+fn qbe_flat_expr_is_pure_read(pe : PirEmit, e : LExpr) -> Bool {
+  let g = pe.g
+  match e {
+    LLit(_, _, _) => true
+    LConstRef(k, _) => match pir_const_sym(g, k) { Some((p, n, _)) => mg_const_class_in_pkg(g.tc, p, n) != 2; None => true }
+    LVar(n, _) => !pe.str_spans.contains(n)
+    LUn(_, x, _) => qbe_flat_expr_is_pure_read(pe, x)
+    LBin(_, l, r, _) => (match l_expr_ty(l) { TInt | TInt64 | TUInt | TUInt64 | TByte | TInt8 | TChar | TBool | TFloat | TDouble | TPtr => true; _ => false }) && qbe_flat_expr_is_pure_read(pe, l) && qbe_flat_expr_is_pure_read(pe, r)
+    LField(x, f, sty, fty) => !pir_field_is_reboxed(g, sty, f, fty) && qbe_flat_expr_is_pure_read(pe, x)
+    LTupleGet(x, _, tty) => pir_packed_val_info(g, tty) is None && qbe_flat_expr_is_pure_read(pe, x)
+    LPure(pn, args, _) => pir_is_pure_scalar_builtin(pn) && { let mut ok = true; for a in args { if ok && !qbe_flat_expr_is_pure_read(pe, a) { ok = false } }; ok }
+    _ => false
+  }
+}
+
+///|
+/// True when `e` can be borrowed directly into a concrete RC flat slot.
+fn qbe_flat_field_can_defer(pe : PirEmit, e : LExpr, fty : Ty) -> Bool {
+  let g = pe.g; let ety = l_expr_ty(e)
+  if pe.pin_mut_fields || !qbe_is_obj_ty(g, fty) || qbe_ty_has_param(fty) || qbe_ty_has_param(ety) || qbe_ty_has_untyped_option(fty) || qbe_ty_has_untyped_result(fty) || qbe_ty_has_untyped_option(ety) || qbe_ty_has_untyped_result(ety) || qbe_needs_untyped_val_norm(g, ety, fty) || qbe_abi_ty(ety) != "l" || qbe_abi_ty(fty) != "l" { return false }
+  match e {
+    LLit("string", _, _) => true
+    LConstRef(k, _) => pir_const_sym(g, k) is Some(_)
+    LVar(n, _) => !g.boxed_mut_vars.contains(n) && !pe.str_spans.contains(n) && !pe.flat_elem_ptrs.contains(n)
+    LField(o, f, sty, ft) => !pir_field_is_reboxed(g, sty, f, ft) && qbe_flat_expr_is_pure_read(pe, o)
+    LTupleGet(o, _, tty) => pir_packed_val_info(g, tty) is None && qbe_flat_expr_is_pure_read(pe, o)
+    _ => false
+  }
+}
+
+///|
+/// Two-phase flat RC overwrite: 1 deferred RC slot uses one skip branch; nrc >= 2 runs 3-phase per-slot skips.
+fn qbe_emit_flat_store_rc_two_phase(g : QbeGen, dst_ep : String, fregs : Array[String], ftys : Array[Ty], deferred : Array[Bool], adopt_arr : String) -> Unit {
+  let rc_slots : Array[Int] = []; let olds : Array[String] = []; let mut all_def = true
+  for fi = 0; fi < ftys.length(); fi = fi + 1 {
+    if qbe_is_obj_ty(g, ftys[fi]) {
+      let ov = qbe_tmp(g); qbe_emit3(g, ov, " =l loadl ", pir_off_ptr(g, dst_ep, fi * 8))
+      rc_slots.push(fi); olds.push(ov); if deferred.length() > 0 && !deferred[fi] { all_def = false }
+    } else { qbe_emit4(g, "storel ", fregs[fi], ", ", pir_off_ptr(g, dst_ep, fi * 8)) }
+  }
+  let nrc = rc_slots.length(); if nrc == 0 { return }
+  let single_skip = all_def && nrc == 1; let mut l_done = ""
+  if single_skip {
+    let l_chg = qbe_lbl(g, "flat_rc_chg"); l_done = qbe_lbl(g, "flat_rc_done"); let eq = qbe_tmp(g)
+    qbe_emit5(g, eq, " =w ceql ", olds[0], ", ", fregs[rc_slots[0]]); qbe_emit_term_jnz(g, eq, l_done, l_chg); qbe_emit_lbl(g, l_chg)
+  }
+  let fz_syms : Array[String] = []; let mut any_fz = false
+  for k = 0; k < nrc; k = k + 1 {
+    let fi2 = rc_slots[k]
+    let sym = if !g.target_wasm && adopt_arr != "" && !qbe_adopt_val_is_static(g, fregs[fi2]) { qbe_adopt_freeze_sym(g, ftys[fi2]) } else { "" }
+    if sym != "" { any_fz = true }; fz_syms.push(sym)
+  }
+  let fz = if any_fz {
+    let hp = qbe_tmp(g); let tid = qbe_tmp(g); let r = qbe_tmp(g)
+    qbe_emit4(g, hp, " =l sub ", adopt_arr, ", 24"); qbe_emit3(g, tid, " =w loaduw ", hp); qbe_emit4(g, r, " =w ceqw ", tid, ", 0"); r
+  } else { "" }
+  for k = 0; k < nrc; k = k + 1 {
+    let fi2 = rc_slots[k]; let nv = fregs[fi2]; let fsym = fz_syms[k]; let is_def = deferred.length() == 0 || deferred[fi2]
+    let need_inc = is_def && nv != "0" && !(g.immortal_regs.length() > 0 && g.immortal_regs.contains(nv))
+    if need_inc || fsym != "" {
+      let l_next = if !single_skip || fsym != "" { qbe_lbl(g, if is_def { "flat_i_ok" } else { "flat_fz_ok" }) } else { "" }
+      if is_def && !single_skip {
+        let eqk = qbe_tmp(g); let l_do = qbe_lbl(g, "flat_i_do")
+        qbe_emit5(g, eqk, " =w ceql ", olds[k], ", ", nv); qbe_emit_term_jnz(g, eqk, l_next, l_do); qbe_emit_lbl(g, l_do)
+      }
+      if need_inc { qbe_rc_inc(g, nv, ftys[fi2]) }
+      if fsym != "" { let l_fz = qbe_lbl(g, "flat_fz"); qbe_emit_term_jnz(g, fz, l_fz, l_next); qbe_emit_lbl(g, l_fz); qbe_emit4(g, "call ", fsym, "(l ", nv + ")") }
+      if l_next != "" { qbe_emit_term2(g, "jmp ", l_next); qbe_emit_lbl(g, l_next) }
+    }
+  }
+  for k = 0; k < nrc; k = k + 1 { qbe_emit4(g, "storel ", fregs[rc_slots[k]], ", ", pir_off_ptr(g, dst_ep, rc_slots[k] * 8)) }
+  for k = 0; k < nrc; k = k + 1 {
+    let fi2 = rc_slots[k]
+    if (deferred.length() == 0 || deferred[fi2]) && !single_skip {
+      let eqk = qbe_tmp(g); let l_do = qbe_lbl(g, "flat_d_do"); let l_next = qbe_lbl(g, "flat_d_ok")
+      qbe_emit5(g, eqk, " =w ceql ", olds[k], ", ", fregs[fi2]); qbe_emit_term_jnz(g, eqk, l_next, l_do)
+      qbe_emit_lbl(g, l_do); qbe_rc_dec(g, olds[k], ftys[fi2]); qbe_emit_term2(g, "jmp ", l_next); qbe_emit_lbl(g, l_next)
+    } else { qbe_rc_dec(g, olds[k], ftys[fi2]) }
+  }
+  if single_skip { qbe_emit_term2(g, "jmp ", l_done); qbe_emit_lbl(g, l_done) }
+}
+
+///|
+/// Pins `areg` across a user-`Eq` RHS when `e0` may be replaced/freed during evaluation.
+fn qbe_pir_flat_pin_arr(pe : PirEmit, e0 : LExpr, e0_ty : Ty, areg : String, temps : Array[(String, Ty)]) -> Unit {
+  if (match e0 { LVar(n, _) => pe.mut_vars.contains(n) || pe.g.boxed_mut_vars.contains(n); _ => true }) && pir_needs_rc(pe.g, e0_ty) { qbe_rc_inc(pe.g, areg, e0_ty); temps.push((areg, e0_ty)) }
+}
+
+///|
+/// Evaluates `LStruct`/`LTuple` fields first, then resolves `ep` via standard cache-aware path and stores via two-phase RC.
+fn qbe_pir_flat_set_fields(
+  pe : PirEmit, e0 : LExpr, e0_ty : Ty, areg : String, e1 : LExpr, il : String, elem : Ty, direct : Bool,
+  fields : Array[LExpr], ftys : Array[Ty], mv : Option[(Int, Array[(Int, Int)], Int)], temps : Array[(String, Ty)],
+) -> Unit {
+  let g = pe.g; let n = fields.length(); let can_defer : Array[Bool] = Array::make(n, false); let mut after_pure = true
+  for i = n - 1; i >= 0; i = i - 1 {
+    if after_pure && qbe_flat_field_can_defer(pe, fields[i], ftys[i]) { can_defer[i] = true }
+    if !qbe_flat_expr_is_pure_read(pe, fields[i]) { after_pure = false }
+  }
+  if !after_pure { for f in fields { if pir_expr_has_user_eq(g, f) { qbe_pir_flat_pin_arr(pe, e0, e0_ty, areg, temps); break } } }
+  let fregs : Array[String] = []; let deferred : Array[Bool] = []
+  for fi = 0; fi < n; fi = fi + 1 {
+    let fty = ftys[fi]
+    let fr = if !pir_needs_rc(g, fty) {
+      deferred.push(false); qbe_as_l(g, qval(pir_coerce_borrowed(pe, pir_emit_expr_borrowed(pe, fields[fi], temps), fty, temps), fty))
+    } else {
+      let moved = match (mv, fields[fi]) {
+        (Some((d, m, _)), LVar(vn, vty)) if !pe.str_spans.contains(vn) && !pe.flat_elem_ptrs.contains(vn) && !qbe_needs_untyped_val_norm(g, vty, fty) => pir_try_move_rc_var(pe, vn, vty, d, m)
+        _ => None
+      }
+      match moved {
+        Some(mr) => { deferred.push(false); qbe_as_l(g, qval(qbe_coerce_val(g, qval(mr, l_expr_ty(fields[fi])), fty), fty)) }
+        None => if can_defer[fi] { deferred.push(true); qbe_as_l(g, qval(pir_emit_expr_borrowed(pe, fields[fi], temps).reg, fty)) }
+          else { deferred.push(false); qbe_as_l(g, qval(qbe_coerce_val(g, match mv { Some((d, m, _)) => pir_emit_expr_moving(pe, fields[fi], d, m); None => pir_emit_expr_owned(pe, fields[fi]) }, fty), fty)) }
+      }
+    }
+    fregs.push(fr)
+  }
+  let ep = if g.target_wasm && !direct { qbe_emit_wasm_arr_ep(g, areg, il, elem, n * 8) } else { qbe_emit_arr_elem_addr(g, pir_emit_container_checked_dp(pe, e0, areg, e1, il), il, n * 8) }
+  qbe_emit_flat_store_rc_two_phase(g, ep, fregs, ftys, deferred, areg)
+}
+
+///|
+/// `pir_try_emit_seq_opts` step 3 without a move: a fused `let t = agg; arr.push(t)`
+/// (`step == 2`) still pushes `agg` itself; a plain push is left to the caller.
+fn qbe_pir_push_fallback(pe : PirEmit, step : Int, push_st : LStmt) -> Int {
+  if step != 2 {
+    return 0
+  }
+  pir_emit_stmt(pe, push_st)
+  2
+}
+
+///|
+fn qbe_flat_struct_obj_mask(g : QbeGen, raw_ty : Ty) -> Int {
+  match qbe_flat_elem_field_tys(g, raw_ty) {
+    Some(ftys) => {
+      let mut mask = 0
+      let mut bit = 1
+      let mut i = 0
+      while i < ftys.length() {
+        if qbe_is_obj_ty(g, ftys[i]) {
+          mask = mask + bit
+        }
+        bit = bit * 2
+        i = i + 1
+      }
+      mask
+    }
+    None => 0
+  }
+}
+
+///|
+fn qbe_flat_struct_flags(g : QbeGen, raw_ty : Ty) -> Int {
+  let stride = qbe_flat_pod_stride(g, raw_ty)
+  if stride == 0 {
+    0
+  } else {
+    stride + qbe_flat_struct_obj_mask(g, raw_ty) * 256
+  }
+}
+
+///|
+fn qbe_flat_pod_stride(g : QbeGen, raw_ty : Ty) -> Int {
+  match qbe_flat_elem_field_tys(g, raw_ty) {
+    Some(ftys) => ftys.length() * 8
+    None => 0
+  }
+}
+
+///|
+/// Words a field of type `fty` takes inline in the payload of the tagged enum
+/// `einfo` (`0` = one 8 B slot): a concrete (non-generic, non-niche) enum stores a
+/// 0-RC immutable flat `val struct` of 2..=8 words by value, so constructing it copies
+/// the words and never retains or escapes the argument. Every reader and writer of a
+/// payload (construction, patterns, drops, `==`) takes its offsets from
+/// `qbe_enum_payload_offs`; stack enums (`qbe_ty_is_stack_enum`) exclude such enums.
+fn qbe_enum_field_inline_words(g : QbeGen, einfo : EnumInfo, fty : Ty) -> Int {
+  if einfo.decl.type_params.length() != 0 ||
+    !(fty is TStruct(_, _)) ||
+    qbe_enum_info_is_unit_only(einfo) ||
+    qbe_is_niche_enum_decl(einfo) {
+    return 0
+  }
+  match qbe_flat_elem_field_tys(g, fty) {
+    Some(ftys) if ftys.length() <= 8 => {
+      for t in ftys {
+        if qbe_is_obj_ty(g, t) {
+          return 0
+        }
+      }
+      ftys.length()
+    }
+    _ => 0
+  }
+}
+
+///|
+/// Payload layout of a variant with field types `ftys`: each field's byte offset
+/// from the object start, its inline word count (`0` = an 8 B slot), and the end of
+/// the payload.
+fn qbe_enum_payload_offs(g : QbeGen, einfo : EnumInfo, ftys : Array[Ty]) -> (Array[Int], Array[Int], Int) {
+  let offs : Array[Int] = []
+  let words : Array[Int] = []
+  let mut off = qbe_enum_layout_for_info(einfo).payload_offset
+  for fty in ftys {
+    let w = qbe_enum_field_inline_words(g, einfo, fty)
+    offs.push(off)
+    words.push(w)
+    off = off + (if w > 0 { w * 8 } else { 8 })
+  }
+  (offs, words, off)
+}
+
+///|
+/// Word slots of the RC fields of a payload laid out by `qbe_enum_payload_offs`.
+fn qbe_enum_payload_obj_slots(g : QbeGen, ftys : Array[Ty], offs : Array[Int], words : Array[Int]) -> Array[Int] {
+  let slots : Array[Int] = []
+  let mut fi = 0
+  while fi < ftys.length() {
+    if words[fi] == 0 && qbe_is_obj_ty(g, ftys[fi]) {
+      slots.push(offs[fi] / 8)
+    }
+    fi = fi + 1
+  }
+  slots
+}
+
+///|
+/// Whether any variant of the concrete enum `einfo` stores a field inline.
+fn qbe_enum_has_inline_field(g : QbeGen, einfo : EnumInfo) -> Bool {
+  for v in einfo.variants {
+    for fty in v.field_tys {
+      if qbe_enum_field_inline_words(g, einfo, fty) > 0 {
+        return true
+      }
+    }
+  }
+  false
+}
+
+///|
+fn qbe_struct_may_inline_opt8(si : StructInfo) -> Bool {
+  if si.decl.is_val || si.decl.type_params.length() != 0 { return false }
+  for fty in si.field_tys { if fty is TOption(_) { return true } }
+  false
+}
+
+///|
+/// Inner type of an inline 2-word `Option[8B]` field (`[tag: l, pay: l]`, 0 RC)
+/// on a concrete non-`val`, non-generic struct (`Int64|UInt64|Double` or 5..8 B packed).
+fn qbe_struct_field_inline_opt8(g : QbeGen, si : StructInfo, fty : Ty) -> Option[Ty] {
+  match fty {
+    TOption(inner) if !si.decl.is_val && si.decl.type_params.length() == 0 &&
+      (match inner {
+        TInt64 | TUInt64 | TDouble => true
+        // Over 4 packed bytes: neither a niche, a one-word packed option nor an object.
+        TStruct(_, _) | TTuple(_) => !ty_has_unresolved(fty) && !qbe_ty_has_param(fty) && qbe_packed_val_bytes(g, inner) > 4
+        _ => false
+      }) => Some(inner)
+    _ => None
+  }
+}
+
+///|
+/// Struct layout `(byte_offs, inline_inners, payload_sz)`: inline `Option[8B]` takes 16 B, others 8 B.
+fn qbe_struct_payload_offs(g : QbeGen, si : StructInfo) -> (Array[Int], Array[Option[Ty]], Int) {
+  let offs : Array[Int] = []
+  let inlines : Array[Option[Ty]] = []
+  let mut off = 0
+  for fty in si.field_tys {
+    let inl = qbe_struct_field_inline_opt8(g, si, fty)
+    offs.push(off); inlines.push(inl)
+    off = off + (if inl is Some(_) { 16 } else { 8 })
+  }
+  (offs, inlines, if off == 0 { 8 } else { off })
+}
+
+///|
+fn qbe_struct_payload_obj_slots(g : QbeGen, ftys : Array[Ty], offs : Array[Int], inlines : Array[Option[Ty]]) -> Array[Int] {
+  let slots : Array[Int] = []
+  let mut fi = 0
+  while fi < ftys.length() {
+    if inlines[fi] is None && qbe_is_obj_ty(g, ftys[fi]) { slots.push(offs[fi] / 8) }
+    fi = fi + 1
+  }
+  slots
+}
+
+///|
+fn qbe_struct_has_inline_field(g : QbeGen, si : StructInfo) -> Bool {
+  if !qbe_struct_may_inline_opt8(si) { return false }
+  for fty in si.field_tys { if qbe_struct_field_inline_opt8(g, si, fty) is Some(_) { return true } }
+  false
+}
+
+///|
+/// Byte offset of field `fidx` of struct `sn` (layout `si0`), and the inner type
+/// when the field is an inline `Option[8B]`. Runs for every field access: the
+/// offsets are computed once per struct (`QbePkgLayouts.slots`).
+fn qbe_struct_field_slot(g : QbeGen, sn : String, si0 : StructInfo, fidx : Int) -> (Int, Option[Ty]) {
+  if si0.decl.is_val || fidx < 0 || fidx >= si0.field_tys.length() || si0.decl.type_params.length() != 0 { return (fidx * 8, None) }
+  let ly = qbe_pkg_layouts(g)
+  let (offs, inlines, _) = match ly.slots.get(sn) {
+    Some(l) => l
+    None => {
+      let l = if qbe_struct_may_inline_opt8(si0) { qbe_struct_payload_offs(g, qbe_struct_inline_si(g, sn, si0)) } else { ([], [], 0) }
+      ly.slots.set(sn, l)
+      l
+    }
+  }
+  if offs.length() == 0 { (fidx * 8, None) } else { (offs[fidx], inlines[fidx]) }
+}
+
+///|
+fn qbe_struct_inline_si(g : QbeGen, sn : String, si : StructInfo) -> StructInfo {
+  if !qbe_struct_may_inline_opt8(si) { return si }
+  match qbe_lookup_struct_info(g, sn) { Some(qsi) => qsi; None => si }
+}
+
+///|
+/// `fty` is the field's type as the access carries it: one that is known and not
+/// an `Option` answers without a struct lookup.
+fn qbe_struct_field_inline_opt8_at(g : QbeGen, sty : Ty, fname : String, fty : Ty) -> Option[(Int, Ty)] {
+  if !(fty is TOption(_) || fty is TError || fty is TParam(_)) { return None }
+  match sty {
+    TStruct(sn, targs) if targs.length() == 0 =>
+      match pir_lookup_struct_layout(g, sn) {
+        Some(si0) =>
+          match qbe_struct_field_slot(g, sn, si0, l_field_index(si0, fname)) {
+            (off, Some(inner)) => Some((off, inner))
+            _ => None
+          }
+        None => None
+      }
+    _ => None
+  }
+}
+
+///|
+fn qbe_lfield_inline_opt8(g : QbeGen, e : LExpr) -> Option[(LExpr, Int, Ty)] {
+  match e {
+    LField(obj, fname, sty, fty) =>
+      match qbe_struct_field_inline_opt8_at(g, sty, fname, fty) {
+        Some((off, inner)) => Some((obj, off, inner))
+        None => None
+      }
+    _ => None
+  }
+}
+
+///|
+/// True when projecting `sty.fname` re-materializes a value instead of yielding
+/// a stable borrowed pointer inside the parent object (packed vals or inline `Option[8B]`).
+fn pir_field_is_reboxed(g : QbeGen, sty : Ty, fname : String, fty : Ty) -> Bool {
+  pir_packed_val_info(g, sty) is Some(_) || qbe_struct_field_inline_opt8_at(g, sty, fname, fty) is Some(_)
+}
+
+///|
+/// Evaluates `Option[8B]` into `(tag_l, pay_l)` (`0` payload on `None`) without heap boxing.
+fn pir_eval_inline_opt8(pe : PirEmit, expr : LExpr, inner : Ty) -> (String, String) {
+  let g = pe.g
+  match expr {
+    LCtor("Option", "None", cargs, _) if cargs.length() == 0 => ("0", "0")
+    LCtor("Option", "Some", cargs, _) if cargs.length() == 1 => {
+      let vt : Array[(String, Ty)] = []
+      let v = pir_emit_expr_borrowed(pe, cargs[0], vt)
+      let vl = qbe_as_l(g, qval(qbe_coerce_val(g, v, inner), inner))
+      pir_drop_temps(pe, vt)
+      ("1", vl)
+    }
+    _ => {
+      let bt : Array[(String, Ty)] = []
+      match qbe_lfield_inline_opt8(g, expr) {
+        Some((base, src_off, src_inner)) if ty_to_string(src_inner) == ty_to_string(inner) => {
+          let bv = pir_emit_expr_borrowed(pe, base, bt)
+          let tag = qbe_tmp(g); let pay = qbe_tmp(g)
+          qbe_emit3(g, tag, " =l loadl ", pir_off_ptr(g, bv.reg, src_off))
+          qbe_emit3(g, pay, " =l loadl ", pir_off_ptr(g, bv.reg, src_off + 8))
+          pir_drop_temps(pe, bt)
+          return (tag, pay)
+        }
+        _ => ()
+      }
+      let ov = pir_emit_expr_borrowed(pe, expr, bt)
+      let tag = qbe_tmp(g); let pay = qbe_tmp(g); let lv = qbe_tmp(g)
+      let l_ld = qbe_lbl(g, "iopt_ld"); let l_z = qbe_lbl(g, "iopt_z"); let l_j = qbe_lbl(g, "iopt_j")
+      qbe_emit3(g, tag, " =l loadl ", ov.reg)
+      qbe_emit_jnz_l(g, tag, l_ld, l_z)
+      qbe_emit_lbl(g, l_ld)
+      qbe_emit3(g, lv, " =l loadl ", pir_off_ptr(g, ov.reg, 8))
+      let ld_pred = g.cur_lbl
+      qbe_emit_term2(g, "jmp ", l_j)
+      qbe_emit_lbl(g, l_z)
+      qbe_emit_term2(g, "jmp ", l_j)
+      qbe_emit_lbl(g, l_j)
+      pir_emit_phi(g, pay, "l", ld_pred, lv, l_z, "0")
+      pir_drop_temps(pe, bt)
+      (tag, pay)
+    }
+  }
+}
+
+///|
+/// Copies `n` words from `src` to `dst` (`loadl` / `storel`: inline fields are 0-RC).
+fn qbe_emit_words_copy(g : QbeGen, dst : String, src : String, n : Int) -> Unit {
+  let mut w = 0
+  while w < n {
+    let v = qbe_tmp(g)
+    qbe_emit3(g, v, " =l loadl ", pir_off_ptr(g, src, w * 8))
+    qbe_emit4(g, "storel ", v, ", ", pir_off_ptr(g, dst, w * 8))
+    w = w + 1
+  }
+}
+
+///|
+/// Marks `reg` as a pointer into an enum payload (never retained or released).
+fn qbe_mark_inline_pod(g : QbeGen, reg : String) -> Unit {
+  g.inline_pod_regs.set(reg, true)
+  g.immortal_regs.set(reg, true)
+}
+
+///|
+/// Binds `bname` to a copy of the inline enum field at `src` (`pir_emit_pat_test`
+/// marks such pointers with `qbe_mark_inline_pod`): a headerless stack copy when the
+/// binding never escapes (`pir_collect_noescape_local_aggs`), else an owned heap box
+/// released with the arm. The copy keeps the binding valid whatever happens to the
+/// scrutinee in the arm.
+fn qbe_pir_bind_inline_pod(pe : PirEmit, bname : String, bty : Ty, src : String) -> Unit {
+  let g = pe.g
+  let n = qbe_flat_pod_stride(g, bty) / 8
+  if pe.noescape_local_aggs.contains(bname) && !pe.mut_vars.contains(bname) {
+    let obj = pir_alloc_stack_headerless_obj(g, n * 8, 4, 11)
+    g.immortal_regs.set(obj, true)
+    qbe_emit_words_copy(g, obj, src, n)
+    pir_bind_var(pe, bname, bty, obj)
+    return
+  }
+  let obj = qbe_tmp(g)
+  let meta = qbe_slots_box_meta(g, 4, n, [])
+  if meta >= 0 {
+    let vals : Array[String] = []
+    let mut wi = 0
+    while wi < n {
+      let v = qbe_tmp(g)
+      qbe_emit3(g, v, " =l loadl ", pir_off_ptr(g, src, wi * 8))
+      vals.push(v)
+      wi = wi + 1
+    }
+    qbe_emit_box_call(g, obj, meta, vals)
+  } else {
+    qbe_emit(g, obj + " =l call $pion_alloc_uninit(w " + (n * 8).to_string() + ", w 4, l 0)" + qbe_prof_site_suffix(g, "alloc:flat_unbox"))
+    qbe_emit_words_copy(g, obj, src, n)
+  }
+  pir_bind_var(pe, bname, bty, obj)
+  pir_register_rc_local(pe, bname, bty, obj)
+}
+
+///|
+/// Adds to `out` the variables `pat` binds to inline enum fields (stack-copy
+/// candidates of `pir_collect_noescape_local_aggs`).
+fn qbe_pat_inline_pod_vars(g : QbeGen, pat : LPat, sty : Ty, out : Array[String]) -> Unit {
+  match (pat, sty) {
+    (LPOr(alts), _) => { for a in alts { qbe_pat_inline_pod_vars(g, a, sty, out) } }
+    (LPTuple(subs), TTuple(es)) if subs.length() == es.length() => {
+      let mut i = 0
+      while i < subs.length() {
+        qbe_pat_inline_pod_vars(g, subs[i], es[i], out)
+        i = i + 1
+      }
+    }
+    (LPCtor(_, _, subs), TOption(inner)) if subs.length() == 1 => qbe_pat_inline_pod_vars(g, subs[0], inner, out)
+    (LPCtor(_, vn, subs), TResult(ok, err)) if subs.length() == 1 =>
+      qbe_pat_inline_pod_vars(g, subs[0], if vn == "Ok" { ok } else { err }, out)
+    (LPCtor(ek, vn, subs), TEnum(en, ea)) => {
+      let found = match pir_lookup_enum_variant_inst(g, ek, ea, vn) {
+        Some(x) => Some(x)
+        None => pir_lookup_enum_variant_inst(g, en, ea, vn)
+      }
+      match found {
+        Some((einfo, _, vi)) if vi.field_tys.length() == subs.length() => {
+          let mut i = 0
+          while i < subs.length() {
+            match subs[i] {
+              LPVar(n, _) => if qbe_enum_field_inline_words(g, einfo, vi.field_tys[i]) > 0 { out.push(n) }
+              sub => qbe_pat_inline_pod_vars(g, sub, vi.field_tys[i], out)
+            }
+            i = i + 1
+          }
+        }
+        _ => ()
+      }
+    }
+    _ => ()
+  }
+}
+
+///|
+/// `==` of an inline enum `val struct` field at `off` in `%a` / `%b`, jumping to
+/// `next_lbl` or `@ret_false`: its eq fn on the field pointers, or, for a custom
+/// `impl Eq` (which may retain, release or store `self`), on two boxed copies.
+fn qbe_emit_eq_inline_field(g : QbeGen, sb : StringBuilder, fty : Ty, off : Int, pfx : String, next_lbl : String) -> Unit {
+  sb.write_string("    %ap_" + pfx + " =l add %a, " + off.to_string() + "\n    %bp_" + pfx + " =l add %b, " + off.to_string() + "\n")
+  let sym = qbe_ensure_eq_fn_resolved(g, fty)
+  match qbe_flat_elem_field_tys(g, fty) {
+    Some(ftys) if qbe_ty_has_custom_eq_fast(g, fty, 0) => {
+      let ba = qbe_emit_flat_box_into_sb(g, sb, "%ap_" + pfx, ftys, 4, "0", pfx + "a")
+      let bb = qbe_emit_flat_box_into_sb(g, sb, "%bp_" + pfx, ftys, 4, "0", pfx + "b")
+      sb.write_string("    %ok_" + pfx + " =w call " + sym + "(l " + ba + ", l " + bb + ")\n")
+      sb.write_string("    call $pion_rc_dec(l " + ba + ")\n    call $pion_rc_dec(l " + bb + ")\n")
+    }
+    _ => sb.write_string("    %ok_" + pfx + " =w call " + sym + "(l %ap_" + pfx + ", l %bp_" + pfx + ")\n")
+  }
+  sb.write_string("    jnz %ok_" + pfx + ", " + next_lbl + ", @ret_false\n")
+}
+
+///|
+/// Per argument of the aggregate literal `e`, whether it is stored by value (an
+/// inline enum `val struct` field, or an element of a flat array literal, copied word
+/// by word): a variable passed there does not escape (empty: none is).
+fn qbe_agg_by_value_args(g : QbeGen, e : LExpr) -> Array[Bool] {
+  let out : Array[Bool] = []
+  match e {
+    LCtor(ek, vn, es, TEnum(en, ea)) if ea.length() == 0 => {
+      let found = match pir_lookup_enum_variant_inst(g, ek, ea, vn) {
+        Some(x) => Some(x)
+        None => pir_lookup_enum_variant_inst(g, en, ea, vn)
+      }
+      match found {
+        Some((einfo, _, vi)) if vi.field_tys.length() == es.length() => {
+          for fty in vi.field_tys { out.push(qbe_enum_field_inline_words(g, einfo, fty) > 0) }
+        }
+        _ => ()
+      }
+    }
+    LStruct(sn, es, TStruct(tn, ta)) if ta.length() == 0 => {
+      let n = if tn.length() > 0 { tn } else { sn }
+      match pir_lookup_struct_layout(g, n) {
+        Some(si0) if qbe_struct_may_inline_opt8(si0) => {
+          let si = qbe_struct_inline_si(g, n, si0)
+          if si.field_tys.length() == es.length() {
+            for fty in si.field_tys { out.push(qbe_struct_field_inline_opt8(g, si, fty) is Some(_)) }
+          }
+        }
+        _ => ()
+      }
+    }
+    LArrayLit(es, aty) =>
+      match aty {
+        TArray(et) | TFixedArray(et) | TImmArray(et) => if pir_flat_pod_stride(g, et) > 0 { for _ in es { out.push(true) } }
+        _ => ()
+      }
+    _ => ()
+  }
+  out
+}
+
+///|
+/// Canonical class of a flat tuple (`""` = none): `_ZT` slots `_ZE`, each slot
+/// `_ZO` (RC object) or `_ZW` (8 B scalar word). Code for a flat element depends
+/// only on its slot count and RC mask: slots move as whole words, RC slots are
+/// retained, released and adopted through type-independent runtime calls. The
+/// tag never equals a mangled name.
+fn qbe_canon_flat_tuple_tag(g : QbeGen, t : Ty) -> String {
+  let es = match t {
+    TTuple(es) => es
+    _ => return ""
+  }
+  let sb = StringBuilder()
+  sb.write_string("_ZT")
+  for i, e in es {
+    if i > 0 {
+      sb.write_string("_ZS")
+    }
+    sb.write_string(if qbe_flat_slot_kind(g, e) == 1 { "_ZO" } else { "_ZW" })
+  }
+  sb.write_string("_ZE")
+  sb.to_string()
+}

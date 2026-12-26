@@ -1,0 +1,206 @@
+///|
+/// `Scope` lifetime rules (`E_SCOPE_ESCAPE`). A `Scope` handle is only valid until its
+/// `scope(world, fn(s) { ... })` callback returns, so it may be passed down (parameters,
+/// immutable locals, `Option` / tuples of it) but never stored, returned or captured by a
+/// closure that could outlive the callback. No generic code sees one: a type argument
+/// that holds a `Scope` is refused at the instantiation.
+
+///|
+/// Whether a value of type `t` may hold a `Scope`. A function type that only takes one
+/// as a parameter holds none: no closure captures a `Scope`.
+fn ty_holds_scope(t : Ty) -> Bool {
+  match t {
+    TScope => true
+    TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) | TChannel(e) | TMutex(e) | TStrong(e) | TWeak(e) =>
+      ty_holds_scope(e)
+    TResult(a, b) | TMap(a, b) => ty_holds_scope(a) || ty_holds_scope(b)
+    TTuple(ts) | TStruct(_, ts) | TEnum(_, ts) => tys_hold_scope(ts)
+    TFn(_, r) => ty_holds_scope(r)
+    _ => false
+  }
+}
+
+///|
+fn tys_hold_scope(ts : Array[Ty]) -> Bool {
+  for t in ts {
+    if ty_holds_scope(t) { return true }
+  }
+  false
+}
+
+///|
+/// Whether `t` holds no `Scope`, or holds it only through `Option` and tuples, which
+/// stay with the frame that made them.
+fn ty_is_valid_scope_carrier(t : Ty) -> Bool {
+  match t {
+    TScope => true
+    TOption(e) => ty_is_valid_scope_carrier(e)
+    TTuple(ts) => {
+      for x in ts {
+        if !ty_is_valid_scope_carrier(x) { return false }
+      }
+      true
+    }
+    TFn(ps, r) => {
+      for p in ps {
+        if !ty_is_valid_scope_carrier(p) { return false }
+      }
+      !ty_holds_scope(r)
+    }
+    _ => !ty_holds_scope(t)
+  }
+}
+
+///|
+let SCOPE_ESCAPE_CARRY_FIX : String = "pass the `Scope` down as a plain parameter (`Scope`, `Option[Scope]` or a tuple of it) instead of storing it"
+
+///|
+fn tc_err_scope_escape(tc : TypeChecker, sp : Span, what : String, found : String, fix : String) -> Unit {
+  tc_err(
+    tc,
+    sp,
+    "E_SCOPE_ESCAPE",
+    what + ": a `Scope` must not outlive its `scope` callback",
+    "`Scope` passed down as a parameter or an immutable local",
+    found,
+    fix,
+  )
+}
+
+///|
+/// Refuses a type written with a `Scope` inside the type argument or function result
+/// `t`; the caller then resolves the whole type to `TError`.
+fn tc_refuse_scope_in_type(tc : TypeChecker, t : Ty, sp : Span, what : String) -> Bool {
+  if !ty_holds_scope(t) { return false }
+  tc_err_scope_escape(tc, sp, what, ty_to_string(t), SCOPE_ESCAPE_CARRY_FIX)
+  true
+}
+
+///|
+/// The declared type of a field, payload or top-level constant. A plain `Scope` or
+/// `Option[Scope]` keeps its type, so its readers get no second error.
+fn tc_check_scope_stored(tc : TypeChecker, t : Ty, sp : Span, what : String) -> Ty {
+  if !ty_holds_scope(t) { return t }
+  tc_err_scope_escape(tc, sp, what + " cannot hold a `Scope`", ty_to_string(t), SCOPE_ESCAPE_CARRY_FIX)
+  if ty_is_valid_scope_carrier(t) { t } else { TError }
+}
+
+///|
+/// The parameters and result of a declared function or method.
+fn tc_check_scope_sig(tc : TypeChecker, params : Array[Param], ptys : Array[Ty], rty : Ty, ret_te : TypeExpr, name : String) -> Unit {
+  let mut i = 0
+  while i < params.length() && i < ptys.length() {
+    let (p, t) = (params[i], ptys[i])
+    if ty_holds_scope(t) && (p.is_mut || p.is_move || !ty_is_valid_scope_carrier(t)) {
+      let kw = if p.is_mut { "`mut` " } else if p.is_move { "`move` " } else { "" }
+      tc_err_scope_escape(
+        tc,
+        p.span,
+        kw + "parameter `" + p.name + "` of `" + name + "` cannot hold a `Scope`",
+        ty_to_string(t),
+        if p.is_mut || p.is_move { "remove the modifier: a `Scope` is borrowed by the callee" } else { SCOPE_ESCAPE_CARRY_FIX },
+      )
+    }
+    i = i + 1
+  }
+  if ty_holds_scope(rty) {
+    tc_err_scope_escape(
+      tc,
+      type_expr_span(ret_te),
+      "`" + name + "` cannot return a `Scope`",
+      ty_to_string(rty),
+      "take the work as a callback parameter `(Scope) -> Unit` and call it, or do it before returning",
+    )
+  }
+}
+
+///|
+/// Whether the diagnostic just reported already covers an escape at `sp` or inside it.
+fn tc_scope_escape_reported(tc : TypeChecker, sp : Span) -> Bool {
+  let n = tc.diagnostics.length()
+  if n == 0 { return false }
+  let d = tc.diagnostics[n - 1]
+  d.code == "E_SCOPE_ESCAPE" && d.file == sp.file && d.line >= sp.line
+}
+
+///|
+/// Called where values may hold a `Scope`: an inferred type that stores one (`[s]`,
+/// `Ok(s)`, `Mutex::new(s)`, `Box::{ v: s }`) is refused where it is built.
+fn tc_check_scope_value(tc : TypeChecker, e : Expr, t : Ty) -> Ty {
+  if ty_is_valid_scope_carrier(t) { return t }
+  let sp = expr_span(e)
+  if !tc_scope_escape_reported(tc, sp) {
+    tc_err_scope_escape(tc, sp, "cannot store a `Scope` in `" + ty_to_string(t) + "`", ty_to_string(t), SCOPE_ESCAPE_CARRY_FIX)
+  }
+  TError
+}
+
+///|
+/// The type a local gets once its initializer or first use fixed it.
+fn tc_check_scope_local(tc : TypeChecker, t : Ty, is_mut : Bool, sp : Span, name : String) -> Ty {
+  if !ty_holds_scope(t) { return t }
+  tc.scope_live = true
+  if is_mut {
+    tc_err_scope_escape(
+      tc,
+      sp,
+      "`let mut " + name + "` cannot hold a `Scope`",
+      ty_to_string(t),
+      "bind it with `let " + name + "`, or choose between scopes with an `if` / `match` expression",
+    )
+    return if ty_is_valid_scope_carrier(t) { t } else { TError }
+  }
+  if ty_is_valid_scope_carrier(t) { return t }
+  tc_err_scope_escape(tc, sp, "cannot store a `Scope` in `" + name + " : " + ty_to_string(t) + "`", ty_to_string(t), SCOPE_ESCAPE_CARRY_FIX)
+  TError
+}
+
+///|
+/// Generic code may store, return or send a `T`, so none is instantiated with a `Scope`.
+fn tc_check_scope_targs(tc : TypeChecker, tparams : Array[String], subst : Map[String, Ty], sp : Span, callee : String) -> Unit {
+  for tp in tparams {
+    match subst.get(tp) {
+      Some(t) =>
+        if ty_holds_scope(t) {
+          tc_err_scope_escape(
+            tc,
+            sp,
+            "cannot instantiate type parameter `" + tp + "` of `" + callee + "` with a type holding a `Scope`",
+            tp + " = " + ty_to_string(t),
+            "call a function that takes `Scope` itself instead of a type parameter",
+          )
+          return
+        }
+      None => ()
+    }
+  }
+}
+
+///|
+/// A closure other than the literal callback of `scope` may outlive the callback whose
+/// `Scope` it captures.
+fn tc_check_scope_captures(tc : TypeChecker, env : Env, params : Array[Param], body : Array[Stmt], spawned_on : String) -> Unit {
+  let locals : Map[String, Bool] = Map([])
+  for p in params { locals.set(p.name, true) }
+  let caps : Array[CaptureInfo] = []
+  collect_stmts_captures(body, locals, caps)
+  let seen : Map[String, Bool] = Map([])
+  for c in caps {
+    if seen.contains(c.name) { continue }
+    seen.set(c.name, true)
+    match env_lookup(env, c.name) {
+      Some(b) =>
+        // That `Scope` waits for the spawned task, so the task may spawn on it too.
+        if ty_holds_scope(b.ty) && !(c.name == spawned_on && b.ty is TScope) {
+          tc_err_scope_escape(
+            tc,
+            c.span,
+            "closure cannot capture `" + c.name + "`, which holds a `Scope`",
+            ty_to_string(b.ty),
+            "in a `spawn`ed closure, open a new `scope(world, fn(s2) { ... })` inside it and spawn on `s2`; make any other closure take `" + c.name + " : " + ty_to_string(b.ty) + "` as a parameter (only the callback literal of a nested `scope`, and a `spawn` closure for its own `Scope`, may capture one)",
+          )
+        }
+      None => ()
+    }
+  }
+}

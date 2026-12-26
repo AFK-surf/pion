@@ -1,0 +1,1834 @@
+///| std/os: cross-platform process environment for CLIs — PID, executable path,
+///| working directory, environment writes, raw stdin / stdout / stderr bytes, a
+///| buffered writer, tty detection, termination and general signal
+///| subscription (POSIX signals, Windows console Ctrl+C / Ctrl+Break / Close),
+///| `exit`, well-known user directories, system information and the local UTC
+///| offset. `libpionrt.a` `+0 B`: the C glue in `csrc/` is linked only into
+///| programs that import `os`. Every API that touches the process takes `World`.
+///| Every fallible API returns `Result[_, ioerr::IoError]` (branch on
+///| `e.kind`; `message` is the text for people).
+
+import "ioerr"
+
+extern "C" fn c_os_getuid() -> Int = "pion_os_getuid"
+
+extern "C" fn c_os_geteuid() -> Int = "pion_os_geteuid"
+
+extern "C" fn c_os_getpgrp() -> Int = "pion_os_getpgrp"
+
+extern "C" fn c_os_pid() -> Int = "pion_os_pid"
+
+extern "C" fn c_os_current_exe(err_buf : Ptr, err_cap : Int) -> Ptr = "pion_os_current_exe"
+
+extern "C" fn c_os_cwd(err_buf : Ptr, err_cap : Int) -> Ptr = "pion_os_cwd"
+
+extern "C" fn c_os_chdir(path : Ptr, len : Int, err_buf : Ptr, err_cap : Int) -> Int = "pion_os_chdir"
+
+extern "C" fn c_os_env_set(
+  key : Ptr,
+  key_len : Int,
+  value : Ptr,
+  val_len : Int,
+  err_buf : Ptr,
+  err_cap : Int,
+) -> Int = "pion_os_env_set"
+
+extern "C" fn c_os_env_unset(key : Ptr, key_len : Int, err_buf : Ptr, err_cap : Int) -> Int = "pion_os_env_unset"
+
+extern "C" fn c_os_stdin_read_all(max : Int64, len_out : Ptr, err_buf : Ptr, err_cap : Int) -> Ptr = "pion_os_stdin_read_all"
+
+extern "C" fn c_os_isatty(fd : Int) -> Int = "pion_os_isatty"
+
+extern "C" fn c_os_install_terminate(err_buf : Ptr, err_cap : Int) -> Int = "pion_os_install_terminate"
+
+extern "C" fn c_os_terminated_signal() -> Int = "pion_os_terminated_signal"
+
+extern "C" fn c_os_wait_terminated(timeout_ms : Int) -> Int = "pion_os_wait_terminated"
+
+extern "C" fn c_os_rt_trim() -> Unit = "pion_rt_trim"
+
+extern "C" fn c_os_rt_trim_thread() -> Unit = "pion_rt_trim_thread"
+
+extern "C" fn c_os_rt_allocator_stats(out : Ptr, count : Int) -> Unit = "pion_rt_allocator_stats"
+
+extern "C" fn c_os_rt_budget_counters(out : Ptr, count : Int) -> Int = "pion_rt_budget_counters"
+
+extern "C" fn c_os_rt_allocator_slab_classes(out : Ptr, max_classes : Int) -> Int = "pion_rt_allocator_slab_classes"
+
+extern "C" fn c_os_rt_allocator_slab_sample(
+  cls_idx : Int,
+  stride : Int,
+  max_slots : Int,
+  out : Ptr,
+) -> Int = "pion_rt_allocator_slab_sample"
+
+extern "C" fn c_os_process_memory(out : Ptr, err_buf : Ptr, err_cap : Int) -> Int = "pion_os_process_memory"
+
+extern "C" fn c_os_proc_self_status(len_out : Ptr, err_buf : Ptr, err_cap : Int) -> Ptr = "pion_os_proc_self_status"
+
+extern "C" fn c_os_thread_cpu_ns(out : Ptr, err_buf : Ptr, err_cap : Int) -> Int = "pion_os_thread_cpu_ns"
+
+extern "C" fn c_os_tune_c_allocator(arena_max : Int, mmap_threshold : Int, trim_threshold : Int) -> Int = "pion_os_tune_c_allocator"
+
+extern "C" fn c_os_trim_c_allocator() -> Int = "pion_os_trim_c_allocator"
+
+extern "C" fn c_os_signum(which : Int) -> Int = "pion_os_signum"
+
+extern "C" fn c_os_signal_notify(sig : Int, err_buf : Ptr, err_cap : Int) -> Int = "pion_os_signal_notify"
+
+extern "C" fn c_os_signal_reset(sig : Int, err_buf : Ptr, err_cap : Int) -> Int = "pion_os_signal_reset"
+
+extern "C" fn c_os_signal_wait(timeout_ms : Int) -> Int = "pion_os_signal_wait"
+
+extern "C" fn c_os_stream_write(
+  stream : Int,
+  data : Ptr,
+  len : Int64,
+  err_buf : Ptr,
+  err_cap : Int,
+) -> Int = "pion_os_stream_write"
+
+extern "C" fn c_os_stdin_read(buf : Ptr, max : Int, err_buf : Ptr, err_cap : Int) -> Int = "pion_os_stdin_read"
+
+extern "C" fn c_os_exit(code : Int) -> Unit = "pion_os_exit"
+
+extern "C" fn c_os_version(err_buf : Ptr, err_cap : Int) -> Ptr = "pion_os_version"
+
+extern "C" fn c_os_hostname(err_buf : Ptr, err_cap : Int) -> Ptr = "pion_os_hostname"
+
+extern "C" fn c_os_environ(len_out : Ptr) -> Ptr = "pion_os_environ"
+
+extern "C" fn c_os_utc_offset(secs : Int64, off_out : Ptr, err_buf : Ptr, err_cap : Int) -> Int = "pion_os_utc_offset"
+
+extern "C" fn c_os_user_home_dir(err_buf : Ptr, err_cap : Int) -> Ptr = "pion_os_user_home_dir"
+
+let ERR_BUF_CAP : Int = ioerr::RECORD_CAP
+
+/// `SIGHUP`: POSIX hangup (controlling terminal closed).
+pub let SIGHUP : Int = 1
+
+/// `SIGINT`: POSIX interrupt; Windows Ctrl+C and Ctrl+Break.
+pub let SIGINT : Int = 2
+
+/// `SIGTERM`: POSIX termination request; Windows console Close / Logoff / Shutdown.
+pub let SIGTERM : Int = 15
+
+/// `SIGQUIT`: POSIX quit (terminal Ctrl+\). Not available on Windows.
+pub let SIGQUIT : Int = 3
+
+unsafe fn take_owned_io(p : Ptr, err_buf : Ptr) -> Result[String, ioerr::IoError] {
+  if ptr_is_null(p) {
+    return Err(unsafe { ioerr::record_take(err_buf) })
+  }
+  let s = unsafe { cstr_to_str(p) }
+  unsafe { ptr_free(p) }
+  unsafe { ioerr::record_free(err_buf) }
+  Ok(s)
+}
+
+unsafe fn unit_io(rc : Int, err_buf : Ptr) -> Result[Unit, ioerr::IoError] {
+  if rc == 0 {
+    unsafe { ioerr::record_free(err_buf) }
+    Ok(())
+  } else {
+    Err(unsafe { ioerr::record_take(err_buf) })
+  }
+}
+
+/// Every environment variable of this process as `(name, value)` pairs, in
+/// the environment's order (Go `os.Environ`, Rust `env::vars`): POSIX the
+/// `environ` array (the bytes as stored, like `env_get`), Windows
+/// `GetEnvironmentStringsW` converted strictly to UTF-8 (an entry that does
+/// not convert is skipped, as `env_get` gives `None` for it). On both, an
+/// entry without `=` or with an empty name (every entry starting with `=`,
+/// such as Windows' hidden `=C:=C:\...` per-drive entries) is skipped, so no
+/// name is empty or holds `=`. A name that appears twice is listed once, with the value
+/// `env_get` returns (the first). Names keep their case; Windows looks names
+/// up case-insensitively, so `env_get` finds `Path` as `PATH`. Reflects
+/// `env_set` / `env_unset` (the live environment).
+pub fn environ(w : World) -> Array[(String, String)] {
+  let _ = w
+  environ_impl()
+}
+
+fn environ_impl() -> Array[(String, String)] {
+  let len_out = unsafe { ptr_alloc(8L) }
+  let p = unsafe { c_os_environ(len_out) }
+  if ptr_is_null(p) {
+    unsafe { ptr_free(len_out) }
+    panic("environ: out of memory")
+  }
+  let n = unsafe { ptr_read_i64(len_out, 0L) }.to_int()
+  unsafe { ptr_free(len_out) }
+  let block = unsafe { bytes_from_ptr(p, n) }
+  unsafe { ptr_free(p) }
+  parse_environ(block, is_windows())
+}
+
+fn ascii_upper(s : String) -> String {
+  let b = s.to_bytes()
+  let mut i = 0
+  while i < b.length() {
+    let c = b[i].to_int()
+    if c >= 97 && c <= 122 {
+      b[i] = (c - 32).to_byte()
+    }
+    i = i + 1
+  }
+  b.to_string()
+}
+
+/// `name=value\0` entries -> pairs, first occurrence of a name kept
+/// (Windows compares names case-insensitively; ASCII case here).
+fn parse_environ(block : Bytes, fold_case : Bool) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  let seen : Map[String, Bool] = Map::new()
+  let mut i = 0
+  let n = block.length()
+  while i < n {
+    let mut j = i
+    while j < n && block[j].to_int() != 0 {
+      j = j + 1
+    }
+    // `name=value`: the first `=` ends the name. An entry without `=` or with
+    // an empty name (Windows' hidden `=C:=C:\` drive entries, or anything a
+    // parent passed through `execve`) is skipped: no name holds `=`.
+    let mut eq = i
+    while eq < j && block[eq].to_int() != 61 {
+      eq = eq + 1
+    }
+    if eq > i && eq < j {
+      let name = block.view(i, eq).to_string()
+      let key = if fold_case { ascii_upper(name) } else { name }
+      if seen.get(key) is None {
+        seen.set(key, true)
+        out.push((name, block.view(eq + 1, j).to_string()))
+      }
+    }
+    i = j + 1
+  }
+  out
+}
+
+/// The current process's real user ID on POSIX, or -1 on Windows.
+pub fn getuid(w : World) -> Int {
+  let _ = w
+  unsafe { c_os_getuid() }
+}
+
+/// The current process's effective user ID on POSIX, or -1 on Windows.
+pub fn geteuid(w : World) -> Int {
+  let _ = w
+  unsafe { c_os_geteuid() }
+}
+
+/// The current process's process group ID on POSIX, or -1 on Windows.
+pub fn getpgrp(w : World) -> Int {
+  let _ = w
+  unsafe { c_os_getpgrp() }
+}
+
+/// The current process's OS process ID (`getpid()` / `GetCurrentProcessId()`).
+pub fn pid(w : World) -> Int {
+  let _ = w
+  unsafe { c_os_pid() }
+}
+
+/// Absolute path of the running executable: Linux `readlink("/proc/self/exe")`
+/// (a trailing ` (deleted)` removed, so it survives a self-update),
+/// macOS `_NSGetExecutablePath` + `realpath` (symlinks resolved), Windows
+/// `GetModuleFileNameW` (UTF-8, long paths supported).
+pub fn current_exe(w : World) -> Result[String, ioerr::IoError] {
+  let _ = w
+  current_exe_impl()
+}
+
+fn current_exe_impl() -> Result[String, ioerr::IoError] {
+  let err_buf = ioerr::record_new()
+  unsafe { take_owned_io(unsafe { c_os_current_exe(err_buf, ERR_BUF_CAP) }, err_buf) }
+}
+
+/// The process's current working directory (UTF-8; Windows `GetCurrentDirectoryW`).
+pub fn cwd(w : World) -> Result[String, ioerr::IoError] {
+  let _ = w
+  cwd_impl()
+}
+
+fn cwd_impl() -> Result[String, ioerr::IoError] {
+  let err_buf = ioerr::record_new()
+  unsafe { take_owned_io(unsafe { c_os_cwd(err_buf, ERR_BUF_CAP) }, err_buf) }
+}
+
+/// Changes the process-wide working directory (Windows `SetCurrentDirectoryW`).
+/// `InvalidInput` for an empty path, an embedded NUL (or, on Windows, a path
+/// that is not UTF-8); otherwise the OS failure's kind (`NotFound`,
+/// `NotADirectory`, `PermissionDenied`, ...).
+pub fn chdir(w : World, path : String) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  chdir_impl(path)
+}
+
+fn chdir_impl(path : String) -> Result[Unit, ioerr::IoError] {
+  let err_buf = ioerr::record_new()
+  unsafe { unit_io(unsafe { c_os_chdir(path.as_cstr(), path.length(), err_buf, ERR_BUF_CAP) }, err_buf) }
+}
+
+/// Sets an environment variable of this process (seen by `env_get` and by
+/// children `std/proc` spawns afterwards). POSIX `setenv`, Windows
+/// `SetEnvironmentVariableW`. `InvalidInput` when `key` is empty or holds
+/// `=` / NUL, or `value` holds NUL (Windows: or either is not UTF-8). Not synchronized with concurrent environment reads on
+/// other threads (POSIX `setenv` rule): set variables before spawning threads.
+pub fn env_set(w : World, key : String, value : String) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  env_set_impl(key, value)
+}
+
+fn env_set_impl(key : String, value : String) -> Result[Unit, ioerr::IoError] {
+  let err_buf = ioerr::record_new()
+  unsafe { unit_io(
+    unsafe { c_os_env_set(key.as_cstr(), key.length(), value.as_cstr(), value.length(), err_buf, ERR_BUF_CAP) },
+    err_buf,
+  ) }
+}
+
+/// Removes an environment variable of this process (`Ok` when it was not set).
+pub fn env_unset(w : World, key : String) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  env_unset_impl(key)
+}
+
+fn env_unset_impl(key : String) -> Result[Unit, ioerr::IoError] {
+  let err_buf = ioerr::record_new()
+  unsafe { unit_io(unsafe { c_os_env_unset(key.as_cstr(), key.length(), err_buf, ERR_BUF_CAP) }, err_buf) }
+}
+
+/// Reads standard input to EOF as raw bytes (Windows: binary mode, so `\r\n`
+/// and Ctrl+Z bytes pass through unchanged). Empty input is `Ok` of empty
+/// `Bytes`; more than 1 GiB is `FileTooLarge`, a failed read the OS error's
+/// kind. Shares the `read_line` stdin buffer.
+pub fn stdin_read_all_bytes(w : World) -> Result[Bytes, ioerr::IoError] {
+  let _ = w
+  stdin_read_all_impl(STDIN_READ_ALL_MAX)
+}
+
+/// `stdin_read_all_bytes`'s limit: 1 GiB.
+let STDIN_READ_ALL_MAX : Int64 = 1073741824L
+
+fn stdin_read_all_impl(max : Int64) -> Result[Bytes, ioerr::IoError] {
+  let len_out = unsafe { ptr_alloc(4L) }
+  let err_buf = ioerr::record_new()
+  let buf = unsafe { c_os_stdin_read_all(max, len_out, err_buf, ERR_BUF_CAP) }
+  if ptr_is_null(buf) {
+    unsafe { ptr_free(len_out) }
+    return Err(unsafe { ioerr::record_take(err_buf) })
+  }
+  let n = unsafe { ptr_read_i32(len_out, 0L) }
+  let out = unsafe { bytes_from_ptr(buf, n) }
+  unsafe { ptr_free(buf) }
+  unsafe { ptr_free(len_out) }
+  unsafe { ioerr::record_free(err_buf) }
+  Ok(out)
+}
+
+/// Whether standard stream `fd` (`0` stdin, `1` stdout, `2` stderr) is a
+/// terminal: POSIX `isatty`, Windows a console (`_isatty` + `GetConsoleMode`)
+/// or an MSYS2/Cygwin pty pipe (mintty, Git Bash). Any other `fd` is `false`.
+pub fn isatty(w : World, fd : Int) -> Bool {
+  let _ = w
+  unsafe { c_os_isatty(fd) } != 0
+}
+
+/// Installs the process-wide termination handler (idempotent). Afterwards
+/// `SIGINT`, `SIGTERM` and `SIGHUP` (POSIX `sigaction`, `SA_RESTART`) and the
+/// Windows console Ctrl+C / Ctrl+Break / Close / Logoff / Shutdown events
+/// (`SetConsoleCtrlHandler`) no longer kill the process: the first one is
+/// recorded (`terminated_signal`) and wakes `wait_terminated`, so the program
+/// can clean up (stop children, release locks) and exit with
+/// `exit_code_for_signal`. A POSIX signal inherited as ignored (`nohup`) stays
+/// ignored. For Close / Logoff / Shutdown Windows still ends the
+/// process after its own deadline (about 5 s for Close).
+pub fn install_terminate_handler(w : World) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  install_terminate_impl()
+}
+
+fn install_terminate_impl() -> Result[Unit, ioerr::IoError] {
+  let err_buf = ioerr::record_new()
+  unsafe { unit_io(unsafe { c_os_install_terminate(err_buf, ERR_BUF_CAP) }, err_buf) }
+}
+
+/// The first termination signal received since `install_terminate_handler`
+/// (`SIGHUP`, `SIGINT` or `SIGTERM`), or `0`.
+pub fn terminated_signal(w : World) -> Int {
+  let _ = w
+  unsafe { c_os_terminated_signal() }
+}
+
+/// Blocks until a termination signal has been received (returns it at once
+/// when one already was) or `timeout_ms` passes (returns `0`). `timeout_ms < 0`
+/// waits forever, `0` only polls. Without `install_terminate_handler` nothing
+/// can arrive: it sleeps for a positive timeout and returns `0` (a negative
+/// one returns `0` at once). (`proc::child_wait_event` waits for a child and
+/// these signals in one call.)
+pub fn wait_terminated(w : World, timeout_ms : Int) -> Int {
+  let _ = w
+  unsafe { c_os_wait_terminated(timeout_ms) }
+}
+
+/// Shell convention for a process ended by signal `sig`: `128 + sig`
+/// (`SIGINT` -> 130, `SIGTERM` -> 143); `proc::ExitStatus::shell_code` uses it
+/// for a child a signal ended.
+pub fn exit_code_for_signal(sig : Int) -> Int {
+  128 + sig
+}
+
+/// Invokes `pion_rt_trim()` to release unused runtime allocator caches:
+/// returns fully free native slab pages back to the OS (slab pages are
+/// thread-owned; free slots other threads still cache keep their pages until
+/// they flush, and every page is trimmed even when the calling thread has
+/// never allocated a slab object), drains the bounded
+/// Linux / macOS large-VM reuse cache (`> 256 KiB`), releases the calling thread's
+/// medium-block cache (`<= 256 KiB`) back to the underlying C allocator
+/// (`free`, which may retain it in its own heap), and advances the global
+/// cross-thread trim epoch so other live threads lazily flush their TLS
+/// caches on slow paths or when they call `trim_thread_memory`.
+/// Safe to call at phase boundaries (e.g. after a large parse, import, or
+/// background sweep); must not be called from inside a drop callback. No-op on
+/// Wasm32 or non-slab runtimes.
+pub fn trim_memory(w : World) -> Unit {
+  let _ = w
+  trim_memory_impl()
+}
+
+fn trim_memory_impl() -> Unit {
+  unsafe { c_os_rt_trim() }
+}
+
+/// Invokes `pion_rt_trim_thread()` where a resident worker thread goes idle
+/// after a burst of allocation: puts this thread's free slab slots back on
+/// their pages (so the next `trim_memory` unmaps the pages the burst
+/// emptied) and flushes its medium-block cache. Threads also flush on their
+/// own when a trim asked them to before they sleep or wait to receive on a
+/// channel. What it gives back has to be fetched from the pages again, so
+/// call it where the thread really goes idle, not on every wakeup. Safe
+/// outside drop callbacks; no-op on Wasm32 or non-slab runtimes.
+pub fn trim_thread_memory(w : World) -> Unit {
+  let _ = w
+  trim_thread_memory_impl()
+}
+
+fn trim_thread_memory_impl() -> Unit {
+  unsafe { c_os_rt_trim_thread() }
+}
+
+/// Snapshot of runtime allocator diagnostics returned by `allocator_stats`.
+/// All fields are `0` on Wasm32 or non-slab runtimes.
+///
+/// `slab_advised_bytes` is exact at the call: bytes of the granules
+/// `trim_memory` marked advised (handed to the kernel; the advice result is
+/// not checked) and no allocation has reused since (still counted in
+/// `slab_mapped_pages`).
+/// `slab_live_objects` / `slab_live_bytes` are slab objects still allocated
+/// as counted by the last `trim_memory` (in any thread, automatic trims
+/// included; `trim_epoch` says which): frees and allocations since are not
+/// seen, and free slots another thread still cached at that trim count as
+/// live. A trim taken after every other thread flushed with no concurrent
+/// allocation or free (`trim_thread_memory`, then `trim_memory` again) counts
+/// exactly the live slab objects; under concurrent allocation or free they are
+/// a chunked per-page snapshot, and a snapshot taken mid-trim clamps the prior
+/// epoch's per-class live count to the remaining mapped page capacity. Before
+/// the first trim
+/// they count every slot ever handed out minus the hidden ones.
+/// Read right after such a trim with no allocation since,
+/// `slab_mapped_pages * slab_chunk_bytes - slab_advised_bytes` far above
+/// `slab_live_bytes` means sparse pages pinned by few live objects, not a
+/// growing live set; at other times the live fields still stand at the last
+/// trim while mapped pages follow later allocations. Even then one gap only
+/// hints at sparse pinning and does not rule out growth alongside it: compare
+/// `slab_live_bytes` across successive post-trim snapshots for the trend.
+///
+/// `med_live_bytes` is exact at the call: bytes of medium blocks (over 2 KiB,
+/// up to 256 KiB, counted at their 4 KiB..256 KiB tier size) allocated and not
+/// yet freed, in every thread; a freed block a thread keeps for reuse moves to
+/// `med_cached_bytes`.
+/// `large_live_bytes` is exact at the call: mapped bytes (rounded to 16 KiB or
+/// the OS page, with a 16-byte prefix) of the blocks over 256 KiB allocated and not yet freed.
+/// `large_cached_bytes` is the mapped bytes of freed large blocks the runtime
+/// keeps for reuse (at most 4 blocks of up to 16 MiB each); `trim_memory`
+/// unmaps them and it reads `0` right after.
+/// Both large fields are `0` where large blocks come from the C allocator
+/// instead (Windows, runtimes built with allocator overrides).
+/// `trim_pending_threads` counts the `tls_thread_count` threads that have not
+/// flushed their caches since the last `trim_memory` asked them to; slab pages
+/// are thread-owned, so `slab_shared_partial_pages` is `0` and
+/// `slab_shared_remote_lists` counts the lists of slots freed on another thread
+/// that wait for the thread that owns their pages, or for a trim.
+/// A snapshot is not atomic across fields, except that a large block moving
+/// between the reuse cache and live use counts in exactly one of
+/// `large_live_bytes` and `large_cached_bytes`.
+pub struct AllocatorStats {
+  slab_mapped_pages : Int64
+  slab_chunk_bytes : Int64
+  slab_shared_partial_pages : Int64
+  slab_shared_remote_lists : Int64
+  med_cached_bytes : Int64
+  tls_thread_count : Int64
+  trim_epoch : Int64
+  slab_advised_bytes : Int64
+  slab_live_bytes : Int64
+  slab_live_objects : Int64
+  med_live_bytes : Int64
+  large_live_bytes : Int64
+  large_cached_bytes : Int64
+  trim_pending_threads : Int64
+}
+
+/// Returns a point-in-time snapshot of runtime allocator state via
+/// `pion_rt_allocator_stats` (zero hot-path overhead; reads cold global
+/// counters and snapshots shared slab lists under the slab lock).
+pub fn allocator_stats(w : World) -> AllocatorStats {
+  let _ = w
+  allocator_stats_impl()
+}
+
+fn allocator_stats_impl() -> AllocatorStats {
+  let buf = unsafe { ptr_alloc(112L) }
+  unsafe { c_os_rt_allocator_stats(buf, 14) }
+  let stats = AllocatorStats::{
+    slab_mapped_pages: unsafe { ptr_read_i64(buf, 0L) },
+    slab_chunk_bytes: unsafe { ptr_read_i64(buf, 8L) },
+    slab_shared_partial_pages: unsafe { ptr_read_i64(buf, 16L) },
+    slab_shared_remote_lists: unsafe { ptr_read_i64(buf, 24L) },
+    med_cached_bytes: unsafe { ptr_read_i64(buf, 32L) },
+    tls_thread_count: unsafe { ptr_read_i64(buf, 40L) },
+    trim_epoch: unsafe { ptr_read_i64(buf, 48L) },
+    slab_advised_bytes: unsafe { ptr_read_i64(buf, 56L) },
+    slab_live_bytes: unsafe { ptr_read_i64(buf, 64L) },
+    slab_live_objects: unsafe { ptr_read_i64(buf, 72L) },
+    med_live_bytes: unsafe { ptr_read_i64(buf, 80L) },
+    large_live_bytes: unsafe { ptr_read_i64(buf, 88L) },
+    large_cached_bytes: unsafe { ptr_read_i64(buf, 96L) },
+    trim_pending_threads: unsafe { ptr_read_i64(buf, 104L) },
+  }
+  unsafe { ptr_free(buf) }
+  stats
+}
+
+/// Snapshot of cumulative process-wide allocation and RC counters returned by
+/// `budget_counters` and `budget_delta`.
+/// `available` is `true` only when linked against the profiling runtime with
+/// `alloc` or `rc` mode active (e.g. `pionc test --profile=alloc,rc`).
+pub val struct BudgetCounters {
+  pub available : Bool
+  pub heap_allocs : Int64
+  pub heap_alloc_bytes : Int64
+  pub backing_allocs : Int64
+  pub backing_alloc_bytes : Int64
+  pub rc_inc : Int64
+  pub rc_dec : Int64
+  pub rc_destroy : Int64
+}
+
+/// Returns a point-in-time snapshot of cumulative allocation and RC counters
+/// via `pion_rt_budget_counters` (zero overhead in default release builds,
+/// where `available` is `false` and all counts are `0`).
+pub fn budget_counters(w : World) -> BudgetCounters {
+  let _ = w
+  budget_counters_impl()
+}
+
+fn budget_counters_impl() -> BudgetCounters {
+  let buf = unsafe { ptr_alloc(64L) }
+  let avail = unsafe { c_os_rt_budget_counters(buf, 8) } != 0
+  let c = BudgetCounters::{
+    available: avail,
+    heap_allocs: unsafe { ptr_read_i64(buf, 0L) },
+    heap_alloc_bytes: unsafe { ptr_read_i64(buf, 8L) },
+    backing_allocs: unsafe { ptr_read_i64(buf, 16L) },
+    backing_alloc_bytes: unsafe { ptr_read_i64(buf, 24L) },
+    rc_inc: unsafe { ptr_read_i64(buf, 32L) },
+    rc_dec: unsafe { ptr_read_i64(buf, 40L) },
+    rc_destroy: unsafe { ptr_read_i64(buf, 48L) },
+  }
+  unsafe { ptr_free(buf) }
+  c
+}
+
+/// Returns the per-field difference `after - before`.
+/// `available` is `true` only when both snapshots are available.
+pub fn budget_delta(before : BudgetCounters, after : BudgetCounters) -> BudgetCounters {
+  BudgetCounters::{
+    available: before.available && after.available,
+    heap_allocs: after.heap_allocs - before.heap_allocs,
+    heap_alloc_bytes: after.heap_alloc_bytes - before.heap_alloc_bytes,
+    backing_allocs: after.backing_allocs - before.backing_allocs,
+    backing_alloc_bytes: after.backing_alloc_bytes - before.backing_alloc_bytes,
+    rc_inc: after.rc_inc - before.rc_inc,
+    rc_dec: after.rc_dec - before.rc_dec,
+    rc_destroy: after.rc_destroy - before.rc_destroy,
+  }
+}
+
+/// Runs `f()` bracketed directly by raw `pion_rt_budget_counters` snapshots and
+/// checks each non-negative ceiling (`-1L` disables a ceiling).
+/// Returns `Ok(delta)` when all enabled ceilings pass, or `Err(msg)` when
+/// counters (or a requested mode) are unavailable or any ceiling is exceeded.
+pub fn check_budget(
+  w : World,
+  max_heap_allocs~ : Int64 = -1L,
+  max_backing_allocs~ : Int64 = -1L,
+  max_rc_inc~ : Int64 = -1L,
+  f : () -> Unit,
+) -> Result[BudgetCounters, String] {
+  let _ = w
+  let buf0 = unsafe { ptr_alloc(64L) }
+  let buf1 = unsafe { ptr_alloc(64L) }
+  let avail0 = unsafe { c_os_rt_budget_counters(buf0, 8) }
+  if avail0 == 0 {
+    unsafe { ptr_free(buf0) }
+    unsafe { ptr_free(buf1) }
+    return Err("budget counters unavailable; run with pionc test --profile=alloc,rc")
+  }
+  let modes0 = unsafe { ptr_read_i64(buf0, 56L) }
+  if (max_heap_allocs >= 0L || max_backing_allocs >= 0L) && (modes0 & 2L) == 0L {
+    unsafe { ptr_free(buf0) }
+    unsafe { ptr_free(buf1) }
+    return Err("budget counters missing alloc mode; run with pionc test --profile=alloc,rc")
+  }
+  if max_rc_inc >= 0L && (modes0 & 4L) == 0L {
+    unsafe { ptr_free(buf0) }
+    unsafe { ptr_free(buf1) }
+    return Err("budget counters missing rc mode; run with pionc test --profile=alloc,rc")
+  }
+  f()
+  let avail1 = unsafe { c_os_rt_budget_counters(buf1, 8) }
+  let delta = BudgetCounters::{
+    available: avail1 != 0,
+    heap_allocs: unsafe { ptr_read_i64(buf1, 0L) } - unsafe { ptr_read_i64(buf0, 0L) },
+    heap_alloc_bytes: unsafe { ptr_read_i64(buf1, 8L) } - unsafe { ptr_read_i64(buf0, 8L) },
+    backing_allocs: unsafe { ptr_read_i64(buf1, 16L) } - unsafe { ptr_read_i64(buf0, 16L) },
+    backing_alloc_bytes: unsafe { ptr_read_i64(buf1, 24L) } - unsafe { ptr_read_i64(buf0, 24L) },
+    rc_inc: unsafe { ptr_read_i64(buf1, 32L) } - unsafe { ptr_read_i64(buf0, 32L) },
+    rc_dec: unsafe { ptr_read_i64(buf1, 40L) } - unsafe { ptr_read_i64(buf0, 40L) },
+    rc_destroy: unsafe { ptr_read_i64(buf1, 48L) } - unsafe { ptr_read_i64(buf0, 48L) },
+  }
+  unsafe { ptr_free(buf0) }
+  unsafe { ptr_free(buf1) }
+  if !delta.available {
+    return Err("budget counters unavailable; run with pionc test --profile=alloc,rc")
+  }
+  let mut bad = ""
+  if max_heap_allocs >= 0L && delta.heap_allocs > max_heap_allocs {
+    bad = "heap_allocs=" + delta.heap_allocs.to_string() + " > max=" + max_heap_allocs.to_string()
+  }
+  if max_backing_allocs >= 0L && delta.backing_allocs > max_backing_allocs {
+    let part = "backing_allocs=" + delta.backing_allocs.to_string() + " > max=" + max_backing_allocs.to_string()
+    bad = if bad.length() == 0 { part } else { bad + ", " + part }
+  }
+  if max_rc_inc >= 0L && delta.rc_inc > max_rc_inc {
+    let part = "rc_inc=" + delta.rc_inc.to_string() + " > max=" + max_rc_inc.to_string()
+    bad = if bad.length() == 0 { part } else { bad + ", " + part }
+  }
+  if bad.length() > 0 {
+    return Err("budget exceeded: " + bad)
+  }
+  Ok(delta)
+}
+
+/// Runs `f()` `rounds` times and fails when at least `rounds` more objects are
+/// live afterwards, as when every call leaks one: a strong reference cycle (Pion
+/// has no cycle collector) or a list that only grows. How the objects stay alive
+/// does not matter, so cycles built across functions, packages or closures count
+/// too.
+/// `f` first runs twice uncounted, so caches filled on first use do not count,
+/// nor does replacing what a cache holds. Growth below one object per round
+/// passes. `rounds` below 1 counts as 1; keep it well above what `f` may cache.
+/// `Err(msg)` lists what grew, and is also returned where live objects are not
+/// counted (Wasm32, non-slab runtimes).
+/// Works in default builds, no `--profile` needed. Call it while no other
+/// thread allocates or frees, and not from inside a drop callback: it trims.
+pub fn check_live_growth(w : World, rounds~ : Int = 100, f : () -> Unit) -> Result[Unit, String] {
+  let _ = w
+  check_live_growth_impl(rounds, f)
+}
+
+fn check_live_growth_impl(rounds : Int, f : () -> Unit) -> Result[Unit, String] {
+  let n = if rounds < 1 { 1 } else { rounds }
+  let cap = unsafe { c_os_rt_allocator_slab_classes(ptr_null(), 0) }
+  if cap <= 0 {
+    return Err("live objects are not counted on this runtime")
+  }
+  f()
+  f()
+  // Raw buffers: the snapshots themselves add no live object.
+  let classes = cap.to_int64() * 40L
+  let size = classes + 120L
+  let b0 = unsafe { ptr_alloc(size) }
+  let b1 = unsafe { ptr_alloc(size) }
+  // A runtime older than `big_live_objects` writes 0 there whatever is live.
+  let probe = Bytes::new(4096)
+  unsafe { c_os_rt_allocator_stats(b0, 15) }
+  let counted = probe.length() == 4096 && unsafe { ptr_read_i64(b0, 112L) } > 0L
+  if !counted {
+    unsafe { ptr_free(b0) }
+    unsafe { ptr_free(b1) }
+    return Err("live objects are not counted on this runtime")
+  }
+  unsafe { live_snapshot(b0, cap, classes) }
+  let mut i = 0
+  while i < n {
+    f()
+    i = i + 1
+  }
+  unsafe { live_snapshot(b1, cap, classes) }
+  let big = unsafe { ptr_read_i64(b1, classes + 112L) } - unsafe { ptr_read_i64(b0, classes + 112L) }
+  let mut objects = big
+  let sb = StringBuilder()
+  let mut c = 0
+  while c < cap {
+    let o = c.to_int64() * 40L
+    let d = unsafe { ptr_read_i64(b1, o + 24L) } - unsafe { ptr_read_i64(b0, o + 24L) }
+    objects = objects + d
+    if d > 0L {
+      sb.write_string(", " + unsafe { ptr_read_i64(b0, o) }.to_string() + " B class +" + d.to_string())
+    }
+    c = c + 1
+  }
+  unsafe { ptr_free(b0) }
+  unsafe { ptr_free(b1) }
+  if objects < n.to_int64() {
+    return Ok(())
+  }
+  if big > 0L {
+    sb.write_string(", larger blocks +" + big.to_string())
+  }
+  Err(
+    objects.to_string() + " more live objects after " + n.to_string() + " rounds" + sb.to_string() + "; each round leaves something reachable or in a strong reference cycle",
+  )
+}
+
+/// Trims, then writes the slab class rows and, at `at`, 15 allocator counters.
+/// `buf` must hold `at + 120` bytes with `at == cap * 40`.
+unsafe fn live_snapshot(buf : Ptr, cap : Int, at : Int64) -> Unit {
+  unsafe { c_os_rt_trim() }
+  let _ = unsafe { c_os_rt_allocator_slab_classes(buf, cap) }
+  unsafe { c_os_rt_allocator_stats(ptr_offset(buf, at), 15) }
+}
+
+/// One slab size class in `allocator_slab_class_stats`: its slot size, the
+/// pages it maps, their bytes handed back to the kernel, and its live objects
+/// and bytes (same counting as the `AllocatorStats` fields of those names).
+pub struct SlabClassStats {
+  class_bytes : Int64
+  mapped_pages : Int64
+  advised_bytes : Int64
+  live_objects : Int64
+  live_bytes : Int64
+}
+
+/// Returns every slab size class (18, ascending `class_bytes` from 32 to
+/// 2048, empty classes included, so successive calls line up index by index)
+/// via `pion_rt_allocator_slab_classes`. Each column sums to the matching
+/// `AllocatorStats` field (`slab_mapped_pages`, `slab_advised_bytes`,
+/// `slab_live_objects`, `slab_live_bytes`) when nothing allocates or trims
+/// between the two calls. Returns `[]` on Wasm32 or non-slab runtimes.
+pub fn allocator_slab_class_stats(w : World) -> Array[SlabClassStats] {
+  let _ = w
+  allocator_slab_class_stats_impl()
+}
+
+fn allocator_slab_class_stats_impl() -> Array[SlabClassStats] {
+  let out : Array[SlabClassStats] = []
+  let cap = unsafe { c_os_rt_allocator_slab_classes(ptr_null(), 0) }
+  if cap <= 0 {
+    return out
+  }
+  let buf = unsafe { ptr_alloc(cap.to_int64() * 40L) }
+  let n = unsafe { c_os_rt_allocator_slab_classes(buf, cap) }
+  let mut i = 0
+  while i < n {
+    let o = (i * 40).to_int64()
+    out.push(SlabClassStats::{
+      class_bytes: unsafe { ptr_read_i64(buf, o) },
+      mapped_pages: unsafe { ptr_read_i64(buf, o + 8L) },
+      advised_bytes: unsafe { ptr_read_i64(buf, o + 16L) },
+      live_objects: unsafe { ptr_read_i64(buf, o + 24L) },
+      live_bytes: unsafe { ptr_read_i64(buf, o + 32L) },
+    })
+    i = i + 1
+  }
+  unsafe { ptr_free(buf) }
+  out
+}
+
+/// One aggregated live-object bucket from `allocator_slab_sample`, keyed by
+/// `(type_tag, drop_kind, drop_key, closure_code_offset)`.
+/// `drop_kind`: `0` = none/leaf, `1` = `drop_fn`, `2` = `drop_mask`,
+/// `3` = `drop_ops`. `drop_key` is `0` when `drop_kind == 0`, the raw 64-bit
+/// RC slot bitmask when `drop_kind == 2`, or the signed offset
+/// `raw_ptr - anchor_addr` when `drop_kind == 1` or `3`.
+/// `closure_code_offset` is `payload0 - anchor_addr` for closures with a
+/// non-zero code pointer (`type_tag == 6`), else `0`.
+pub struct SlabSampleBucket {
+  type_tag : Int
+  type_name : String
+  drop_kind : Int
+  drop_key : Int64
+  closure_code_offset : Int64
+  sample_count : Int64
+  frozen_count : Int64
+  sample_payload0 : Int64
+}
+
+/// Point-in-time live-object sample of one slab size class returned by
+/// `allocator_slab_sample`. `buckets` is sorted by `sample_count` descending,
+/// then `(type_tag, drop_kind, drop_key, closure_code_offset)` ascending.
+/// `skipped_slots` includes freelist, uninitialized, and concurrent torn slots
+/// as well as headerless raw backing buffers sharing the size class
+/// (`Array`/`Bytes`/`StrBuf` data, `Map` entries, etc.).
+/// `anchor_addr` is populated on native runtimes only; Wasm32 host stubs
+/// simply return `0` (empty `buckets`, `anchor_addr == 0`).
+pub struct SlabSampleReport {
+  class_index : Int
+  class_bytes : Int64
+  anchor_addr : Int64
+  sampled_slots : Int64
+  live_slots : Int64
+  skipped_slots : Int64
+  buckets : Array[SlabSampleBucket]
+}
+
+fn slab_sample_type_name(tag : Int) -> String {
+  match tag {
+    1 => "String"
+    2 => "Bytes"
+    3 => "Array"
+    4 => "Struct"
+    5 => "Enum"
+    6 => "Closure"
+    7 => "Map"
+    8 => "Channel"
+    9 => "Mutex"
+    10 => "Atomic"
+    11 => "StrBuf"
+    12 => "Scope"
+    13 => "World"
+    _ => "Unknown"
+  }
+}
+
+fn slab_sample_bucket_before(a : SlabSampleBucket, b : SlabSampleBucket) -> Bool {
+  if a.sample_count != b.sample_count {
+    return a.sample_count > b.sample_count
+  }
+  if a.type_tag != b.type_tag {
+    return a.type_tag < b.type_tag
+  }
+  if a.drop_kind != b.drop_kind {
+    return a.drop_kind < b.drop_kind
+  }
+  if a.drop_key != b.drop_key {
+    return a.drop_key < b.drop_key
+  }
+  a.closure_code_offset < b.closure_code_offset
+}
+
+fn slab_sample_merge_sort(
+  arr : Array[SlabSampleBucket],
+  tmp : Array[SlabSampleBucket],
+  lo : Int,
+  hi : Int,
+) -> Unit {
+  if hi - lo <= 1 {
+    return
+  }
+  let mid = lo + (hi - lo) / 2
+  slab_sample_merge_sort(arr, tmp, lo, mid)
+  slab_sample_merge_sort(arr, tmp, mid, hi)
+  let mut i = lo
+  let mut j = mid
+  let mut k = lo
+  while i < mid && j < hi {
+    if slab_sample_bucket_before(arr[j], arr[i]) {
+      tmp[k] = arr[j]
+      j = j + 1
+    } else {
+      tmp[k] = arr[i]
+      i = i + 1
+    }
+    k = k + 1
+  }
+  while i < mid {
+    tmp[k] = arr[i]
+    i = i + 1
+    k = k + 1
+  }
+  while j < hi {
+    tmp[k] = arr[j]
+    j = j + 1
+    k = k + 1
+  }
+  let mut p = lo
+  while p < hi {
+    arr[p] = tmp[p]
+    p = p + 1
+  }
+}
+
+fn slab_sample_sort_buckets(buckets : Array[SlabSampleBucket]) -> Unit {
+  let n = buckets.length()
+  if n <= 1 {
+    return
+  }
+  let tmp : Array[SlabSampleBucket] = Array::with_capacity(n)
+  let mut i = 0
+  while i < n {
+    tmp.push(buckets[i])
+    i = i + 1
+  }
+  slab_sample_merge_sort(buckets, tmp, 0, n)
+}
+
+/// Samples up to `max_slots` (clamped to `65536`, 2 MiB buffer) raw 32-byte
+/// slot prefixes from slab size class `class_index` via
+/// `pion_rt_allocator_slab_sample`, carrying `stride >= 1` across the
+/// head-inserted slab page list (stops at `max_slots`, so most recently mapped
+/// pages appear first; pair with `allocator_slab_class_stats` to pick `stride`).
+/// Individual slots touching advised granules are skipped without faulting
+/// them back in, while live objects pinned on resident granules of partially
+/// advised pages remain visible.
+/// Best-effort diagnostic filter in pure Pion: excludes freelist,
+/// uninitialized, torn, and headerless raw backing slots into `skipped_slots`
+/// (under concurrency, non-atomic raw `memcpy` reads may rarely misclassify a
+/// slot). `out[0..1]` (`anchor_addr`, `g_next_tid`) are written on native
+/// runtimes only; Wasm32 host stubs simply return `0`.
+/// Returns empty `buckets` on invalid arguments, Wasm32, or non-slab runtimes.
+pub fn allocator_slab_sample(
+  w : World,
+  class_index : Int,
+  stride~ : Int = 1,
+  max_slots~ : Int = 4096,
+) -> SlabSampleReport {
+  let _ = w
+  allocator_slab_sample_impl(class_index, stride, max_slots)
+}
+
+fn allocator_slab_sample_impl(
+  class_index : Int,
+  stride : Int,
+  max_slots : Int,
+) -> SlabSampleReport {
+  let classes = allocator_slab_class_stats_impl()
+  let valid_cls = class_index >= 0 && class_index < classes.length()
+  let class_bytes = if valid_cls { classes[class_index].class_bytes } else { 0L }
+  let buckets : Array[SlabSampleBucket] = []
+  if max_slots <= 0 || stride <= 0 || !valid_cls {
+    let mut anchor = 0L
+    if classes.length() > 0 {
+      let buf = unsafe { ptr_alloc(16L) }
+      unsafe { ptr_write_i64(buf, 0L, 0L) }
+      unsafe { ptr_write_i64(buf, 8L, 0L) }
+      unsafe { c_os_rt_allocator_slab_sample(0, 1, 0, buf) }
+      anchor = unsafe { ptr_read_i64(buf, 0L) }
+      unsafe { ptr_free(buf) }
+    }
+    return SlabSampleReport::{
+      class_index,
+      class_bytes,
+      anchor_addr: anchor,
+      sampled_slots: 0L,
+      live_slots: 0L,
+      skipped_slots: 0L,
+      buckets,
+    }
+  }
+  let capped = if max_slots > 65536 { 65536 } else { max_slots }
+  let buf = unsafe { ptr_alloc(16L + capped.to_int64() * 32L) }
+  unsafe { ptr_write_i64(buf, 0L, 0L) }
+  unsafe { ptr_write_i64(buf, 8L, 0L) }
+  let raw = unsafe { c_os_rt_allocator_slab_sample(class_index, stride, capped, buf) }
+  let anchor = unsafe { ptr_read_i64(buf, 0L) }
+  let max_tid = unsafe { ptr_read_i64(buf, 8L) }
+  let n = if raw <= 0 { 0 } else if raw > capped { capped } else { raw }
+  let index_by_key : Map[String, Int] = Map::new()
+  let mut live_slots = 0L
+  let mut i = 0
+  while i < n {
+    let o = 16L + i.to_int64() * 32L
+    let w0 = unsafe { ptr_read_i64(buf, o) }
+    let w1 = unsafe { ptr_read_i64(buf, o + 8L) }
+    let w2 = unsafe { ptr_read_i64(buf, o + 16L) }
+    let w3 = unsafe { ptr_read_i64(buf, o + 24L) }
+    let owner_tid = w0 & 0xFFFFFFFFL
+    let local_rc = (w0 >> 32) & 0xFFFFFFFFL
+    let shared_rc = w1 & 0xFFFFFFFFL
+    let type_tag = ((w1 >> 32) & 0xFFFFL).to_int()
+    let flags = ((w1 >> 48) & 0xFFFFL).to_int()
+    let is_frozen = (flags & 0x0001) != 0
+    let is_immortal = (flags & 0x0002) != 0
+    let hdr_ok = (flags & 0x0004) != 0 &&
+    ((flags >> 4) & 0x1F) == class_index &&
+    (flags & 0x0E00) == 0 &&
+    !((flags & 0x1000) != 0 && (flags & 0x2000) != 0) &&
+    type_tag >= 1 &&
+    type_tag <= 13
+    let rc_ok = if is_frozen {
+      owner_tid == 0L && (shared_rc > 0L || is_immortal)
+    } else {
+      shared_rc == 0L &&
+      owner_tid > 0L &&
+      (max_tid <= 0L || owner_tid < max_tid) &&
+      (local_rc > 0L || is_immortal)
+    }
+    if hdr_ok && rc_ok {
+      let drop_kind = if (flags & 0x1000) != 0 {
+        2
+      } else if (flags & 0x2000) != 0 && w2 != 0L {
+        3
+      } else if w2 != 0L {
+        1
+      } else {
+        0
+      }
+      let drop_key = if drop_kind == 0 {
+        0L
+      } else if drop_kind == 2 {
+        w2
+      } else {
+        w2 - anchor
+      }
+      let closure_code_offset = if type_tag == 6 && w3 != 0L {
+        w3 - anchor
+      } else {
+        0L
+      }
+      let key = type_tag.to_string() + ":" + drop_kind.to_string() + ":" +
+      drop_key.to_string() + ":" + closure_code_offset.to_string()
+      let frozen_inc = if is_frozen { 1L } else { 0L }
+      match index_by_key.get(key) {
+        Some(idx) => {
+          let prev = buckets[idx]
+          buckets[idx] = SlabSampleBucket::{
+            type_tag: prev.type_tag,
+            type_name: prev.type_name,
+            drop_kind: prev.drop_kind,
+            drop_key: prev.drop_key,
+            closure_code_offset: prev.closure_code_offset,
+            sample_count: prev.sample_count + 1L,
+            frozen_count: prev.frozen_count + frozen_inc,
+            sample_payload0: prev.sample_payload0,
+          }
+        }
+        None => {
+          index_by_key.set(key, buckets.length())
+          buckets.push(SlabSampleBucket::{
+            type_tag,
+            type_name: slab_sample_type_name(type_tag),
+            drop_kind,
+            drop_key,
+            closure_code_offset,
+            sample_count: 1L,
+            frozen_count: frozen_inc,
+            sample_payload0: w3,
+          })
+        }
+      }
+      live_slots = live_slots + 1L
+    }
+    i = i + 1
+  }
+  unsafe { ptr_free(buf) }
+  slab_sample_sort_buckets(buckets)
+  let sampled_slots = n.to_int64()
+  SlabSampleReport::{
+    class_index,
+    class_bytes,
+    anchor_addr: anchor,
+    sampled_slots,
+    live_slots,
+    skipped_slots: sampled_slots - live_slots,
+    buckets,
+  }
+}
+
+// ---- Process memory, thread CPU time, C allocator --------------------------
+
+/// Memory of this process returned by `process_memory`, in bytes.
+/// `rss_bytes`: resident set (macOS / iOS `resident_size`, Linux / Android
+/// `VmRSS`, Windows `WorkingSetSize`). `footprint_bytes`: memory charged to
+/// this process alone (macOS / iOS `phys_footprint`, the figure Activity
+/// Monitor and iOS memory limits use; Linux / Android `RssAnon`, resident
+/// anonymous memory, `rss_bytes` on kernels before 4.5 that lack it; Windows
+/// `PrivateUsage`, the commit charge, which counts committed pages that were
+/// never touched). `peak_rss_bytes`: the largest resident set so far (macOS /
+/// iOS `resident_size_peak`, Linux / Android `VmHWM`, Windows
+/// `PeakWorkingSetSize`), never below `rss_bytes`.
+pub val struct ProcessMemory {
+  pub rss_bytes : Int64
+  pub footprint_bytes : Int64
+  pub peak_rss_bytes : Int64
+}
+
+/// This process's memory (`ProcessMemory`): macOS / iOS
+/// `task_info(TASK_VM_INFO)`, Linux / Android `/proc/self/status`, Windows
+/// `K32GetProcessMemoryInfo`. One cheap call for a sample at a phase boundary
+/// (Linux reads a small procfs file). Pair with `allocator_stats` to tell the
+/// runtime's own heap from the rest of the process.
+pub fn process_memory(w : World) -> Result[ProcessMemory, ioerr::IoError] {
+  let _ = w
+  process_memory_impl()
+}
+
+fn process_memory_impl() -> Result[ProcessMemory, ioerr::IoError] {
+  let name = os_name()
+  if name == "linux" || name == "android" {
+    let len_out = unsafe { ptr_alloc(8L) }
+    let err_buf = ioerr::record_new()
+    let p = unsafe { c_os_proc_self_status(len_out, err_buf, ERR_BUF_CAP) }
+    if ptr_is_null(p) {
+      unsafe { ptr_free(len_out) }
+      return Err(unsafe { ioerr::record_take(err_buf) })
+    }
+    unsafe { ioerr::record_free(err_buf) }
+    let n = unsafe { ptr_read_i64(len_out, 0L) }.to_int()
+    unsafe { ptr_free(len_out) }
+    let text = unsafe { bytes_from_ptr(p, n) }
+    unsafe { ptr_free(p) }
+    return process_memory_from_status(text)
+  }
+  let buf = unsafe { ptr_alloc(24L) }
+  let err_buf = ioerr::record_new()
+  if (unsafe { c_os_process_memory(buf, err_buf, ERR_BUF_CAP) }) != 0 {
+    unsafe { ptr_free(buf) }
+    return Err(unsafe { ioerr::record_take(err_buf) })
+  }
+  unsafe { ioerr::record_free(err_buf) }
+  let rss = unsafe { ptr_read_i64(buf, 0L) }
+  let footprint = unsafe { ptr_read_i64(buf, 8L) }
+  let peak = unsafe { ptr_read_i64(buf, 16L) }
+  unsafe { ptr_free(buf) }
+  Ok(ProcessMemory::{ rss_bytes: rss, footprint_bytes: footprint, peak_rss_bytes: max_i64(peak, rss) })
+}
+
+fn max_i64(a : Int64, b : Int64) -> Int64 {
+  if a > b { a } else { b }
+}
+
+/// The `kB` value of a `/proc/self/status` line `<key>:<blanks><digits> kB`
+/// in bytes, `-1L` when `line` is another key or not of that shape.
+fn status_kb_line(line : Bytes, key : String) -> Int64 {
+  let k = key.to_bytes()
+  let n = line.length()
+  if n <= k.length() {
+    return -1L
+  }
+  let mut i = 0
+  while i < k.length() {
+    if line[i] != k[i] {
+      return -1L
+    }
+    i = i + 1
+  }
+  if line[i].to_int() != 58 {
+    return -1L
+  }
+  i = i + 1
+  while i < n && (line[i].to_int() == 32 || line[i].to_int() == 9) {
+    i = i + 1
+  }
+  let start = i
+  let mut v = 0L
+  while i < n && line[i].to_int() >= 48 && line[i].to_int() <= 57 {
+    // Past 2^53 bytes is not a real figure: the line is rejected.
+    if v > 8796093022208L {
+      return -1L
+    }
+    v = v * 10L + (line[i].to_int() - 48).to_int64()
+    i = i + 1
+  }
+  if i == start || i + 3 != n || line[i].to_int() != 32 || line[i + 1].to_int() != 107 || line[i + 2].to_int() != 66 {
+    return -1L
+  }
+  v * 1024L
+}
+
+/// `ProcessMemory` from the text of Linux `/proc/self/status`: `VmRSS`,
+/// `RssAnon` (else `VmRSS`) and `VmHWM` (else `VmRSS`; never below it), the
+/// first well-formed line of each. `Err` (`Other`) without a `VmRSS` line.
+fn process_memory_from_status(text : Bytes) -> Result[ProcessMemory, ioerr::IoError] {
+  let mut rss = -1L
+  let mut anon = -1L
+  let mut hwm = -1L
+  let n = text.length()
+  let mut i = 0
+  while i < n {
+    let mut j = i
+    while j < n && text[j].to_int() != 10 {
+      j = j + 1
+    }
+    let line = text.view(i, j).to_bytes()
+    if rss < 0L {
+      rss = status_kb_line(line, "VmRSS")
+    }
+    if anon < 0L {
+      anon = status_kb_line(line, "RssAnon")
+    }
+    if hwm < 0L {
+      hwm = status_kb_line(line, "VmHWM")
+    }
+    i = j + 1
+  }
+  if rss < 0L {
+    return Err(ioerr::other("process_memory: no VmRSS line in /proc/self/status"))
+  }
+  let footprint = if anon >= 0L { anon } else { rss }
+  Ok(ProcessMemory::{ rss_bytes: rss, footprint_bytes: footprint, peak_rss_bytes: max_i64(hwm, rss) })
+}
+
+/// CPU time (user + kernel) the calling thread has used, in nanoseconds:
+/// POSIX `clock_gettime(CLOCK_THREAD_CPUTIME_ID)`, Windows `GetThreadTimes`
+/// (100 ns ticks, advanced at the scheduler's interval, so a short piece of
+/// work can measure `0`). Never decreases on one thread; values of different
+/// threads are not comparable. Subtract two samples taken on the same thread
+/// to charge a piece of work its CPU cost, unlike wall-clock time it does not
+/// count time spent blocked or preempted.
+pub fn thread_cpu_ns(w : World) -> Result[Int64, ioerr::IoError] {
+  let _ = w
+  thread_cpu_ns_impl()
+}
+
+fn thread_cpu_ns_impl() -> Result[Int64, ioerr::IoError] {
+  let out = unsafe { ptr_alloc(8L) }
+  let err_buf = ioerr::record_new()
+  if (unsafe { c_os_thread_cpu_ns(out, err_buf, ERR_BUF_CAP) }) != 0 {
+    unsafe { ptr_free(out) }
+    return Err(unsafe { ioerr::record_take(err_buf) })
+  }
+  unsafe { ioerr::record_free(err_buf) }
+  let v = unsafe { ptr_read_i64(out, 0L) }
+  unsafe { ptr_free(out) }
+  Ok(v)
+}
+
+/// Which settings `tune_c_allocator` applied.
+pub val struct CAllocatorTuneResult {
+  pub arena_max_set : Bool
+  pub mmap_threshold_set : Bool
+  pub trim_threshold_set : Bool
+}
+
+/// Opt-in tuning of the C allocator (glibc `malloc`) that C libraries and
+/// the runtime's medium blocks use, for long-running multithreaded programs
+/// whose glibc arenas grow (one per thread, up to 8 per CPU): each `> 0`
+/// value is applied with `mallopt` (`M_ARENA_MAX`, `M_MMAP_THRESHOLD`,
+/// `M_TRIM_THRESHOLD`) unless the environment already chose it
+/// (`MALLOC_ARENA_MAX`, `MALLOC_MMAP_THRESHOLD_`, `MALLOC_TRIM_THRESHOLD_`
+/// set and non-empty, or named in `GLIBC_TUNABLES`), so whoever runs the
+/// program keeps the last word. The environment is never written, so child
+/// processes do not inherit any of it. Setting either threshold turns off
+/// glibc's dynamic mmap threshold. Call once at startup, before any other
+/// thread starts. Linux with glibc only: elsewhere (macOS, iOS, Windows,
+/// musl, Android's Bionic) nothing changes and every field is `false`, as for
+/// a value `<= 0`. Nothing is changed by default.
+pub fn tune_c_allocator(
+  w : World,
+  arena_max~ : Int = 0,
+  mmap_threshold~ : Int = 0,
+  trim_threshold~ : Int = 0,
+) -> CAllocatorTuneResult {
+  let _ = w
+  tune_c_allocator_impl(arena_max, mmap_threshold, trim_threshold)
+}
+
+fn tune_c_allocator_impl(arena_max : Int, mmap_threshold : Int, trim_threshold : Int) -> CAllocatorTuneResult {
+  let r = unsafe { c_os_tune_c_allocator(arena_max, mmap_threshold, trim_threshold) }
+  CAllocatorTuneResult::{
+    arena_max_set: (r & 1) != 0,
+    mmap_threshold_set: (r & 2) != 0,
+    trim_threshold_set: (r & 4) != 0,
+  }
+}
+
+/// glibc `malloc_trim(0)`: hands free C-allocator memory of every arena back
+/// to the OS, `true` when some went back. Call after `trim_memory`, which
+/// returns the runtime's medium-block caches to the C allocator, at a phase
+/// boundary. `false` (and nothing done) outside Linux with glibc.
+pub fn trim_c_allocator(w : World) -> Bool {
+  let _ = w
+  trim_c_allocator_impl()
+}
+
+fn trim_c_allocator_impl() -> Bool {
+  unsafe { c_os_trim_c_allocator() } != 0
+}
+
+// ---- Standard streams ------------------------------------------------------
+
+/// A standard output stream.
+pub enum Stream {
+  Stdout
+  Stderr
+}
+
+fn stream_id(s : Stream) -> Int {
+  match s {
+    Stream::Stdout => 1
+    Stream::Stderr => 2
+  }
+}
+
+unsafe fn stream_write_ptr(stream : Int, p : Ptr, len : Int) -> Result[Unit, ioerr::IoError] {
+  let err_buf = ioerr::record_new()
+  unit_io(unsafe { c_os_stream_write(stream, p, len.to_int64(), err_buf, ERR_BUF_CAP) }, err_buf)
+}
+
+fn stream_write_bytes_impl(stream : Int, data : Bytes) -> Result[Unit, ioerr::IoError] {
+  unsafe { stream_write_ptr(stream, unsafe { bytes_data_ptr(data) }, data.length()) }
+}
+
+fn stream_write_str_impl(stream : Int, s : String) -> Result[Unit, ioerr::IoError] {
+  unsafe { stream_write_ptr(stream, unsafe { str_data_ptr(s) }, s.length()) }
+}
+
+/// Writes all of `data` to standard output, byte for byte (NUL, `\r\n` and
+/// `0x1A` pass unchanged; no newline is added). The C stream behind the
+/// built-in `io_print*` is flushed first under its lock, so output from both
+/// stays in call order. A closed reader is `Err` of kind `BrokenPipe`
+/// (`ioerr::is_broken_pipe`; POSIX `EPIPE`: the write blocks `SIGPIPE` for the
+/// calling thread and consumes the one it raised, so the process is not
+/// killed; Windows `ERROR_NO_DATA` / `ERROR_BROKEN_PIPE`): a CLI whose output
+/// went into `head` usually stops quietly with status 0. Other failures carry
+/// their OS kind (`StorageFull`, ...) and text. Windows: to a console the UTF-8 is converted to
+/// UTF-16 and written with `WriteConsoleW` (an incomplete UTF-8 sequence at the
+/// end is kept and completed by the next write to the same stream; invalid
+/// bytes show as U+FFFD); to a file or pipe the raw bytes are written.
+pub fn stdout_write(w : World, data : Bytes) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  stream_write_bytes_impl(1, data)
+}
+
+/// `stdout_write` for the UTF-8 bytes of `s`.
+pub fn stdout_write_str(w : World, s : String) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  stream_write_str_impl(1, s)
+}
+
+/// `stdout_write` for standard error.
+pub fn stderr_write(w : World, data : Bytes) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  stream_write_bytes_impl(2, data)
+}
+
+/// `stdout_write_str` for standard error.
+pub fn stderr_write_str(w : World, s : String) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  stream_write_str_impl(2, s)
+}
+
+let STDIN_READ_LIMIT : Int = 1048576
+
+/// Reads up to `max` bytes of standard input (at most 1 MiB per call, so any
+/// `max` up to the `Int` maximum is fine): `Ok(Some(bytes))` with
+/// `1..min(max, 1 MiB)` bytes, `Ok(None)` at end of input. Bytes already buffered by an
+/// earlier `io_read_line` / `stdin_read_all_bytes` come first (they share one
+/// buffer, so mixing them loses nothing); otherwise it waits for one
+/// OS read and returns what it got without waiting to fill `max`. Raw bytes
+/// (Windows switches `stdin` to binary mode, as `stdin_read_all_bytes` does; a
+/// console delivers its code page's bytes, as with `io_read_line`).
+/// `InvalidInput` when `max <= 0`; a failed read carries its OS kind (Windows:
+/// a console read aborted by Ctrl+C / Ctrl+Break is `Interrupted`).
+pub fn stdin_read(w : World, max : Int) -> Result[Option[Bytes], ioerr::IoError] {
+  let _ = w
+  stdin_read_impl(max)
+}
+
+fn stdin_read_impl(max : Int) -> Result[Option[Bytes], ioerr::IoError] {
+  if max <= 0 {
+    return Err(ioerr::new(ioerr::ErrorKind::InvalidInput, "stdin_read: max must be > 0"))
+  }
+  // One call never returns more than 1 MiB, so a huge `max` is not a huge allocation.
+  let want = if max > STDIN_READ_LIMIT { STDIN_READ_LIMIT } else { max }
+  let buf = unsafe { ptr_alloc(want.to_int64()) }
+  let err_buf = ioerr::record_new()
+  let n = unsafe { c_os_stdin_read(buf, want, err_buf, ERR_BUF_CAP) }
+  if n < 0 {
+    unsafe { ptr_free(buf) }
+    return Err(unsafe { ioerr::record_take(err_buf) })
+  }
+  unsafe { ioerr::record_free(err_buf) }
+  if n == 0 {
+    unsafe { ptr_free(buf) }
+    return Ok(None)
+  }
+  let out = unsafe { bytes_from_ptr(buf, n) }
+  unsafe { ptr_free(buf) }
+  Ok(Some(out))
+}
+
+// ---- Buffered writer -------------------------------------------------------
+
+/// Default `BufWriter` capacity: 64 KiB.
+pub let BUF_WRITER_CAPACITY : Int = 65536
+
+/// A buffered writer over standard output or standard error (Rust
+/// `BufWriter`, Go `bufio.Writer`): writes collect in memory and reach the
+/// stream in one OS write when the buffer is full or on `bw_flush`. Nothing is
+/// flushed automatically — not when `main` returns, not by `exit`: call
+/// `bw_flush` before the program ends, or the tail is lost. Output
+/// interleaves with `io_print*` / `stdout_write` only at flush boundaries.
+pub struct BufWriter {
+  stream : Int
+  mut buf : Bytes
+  mut len : Int
+}
+
+/// A `BufWriter` with the default 64 KiB capacity.
+pub fn buf_writer(stream : Stream) -> BufWriter {
+  buf_writer_with_capacity(stream, BUF_WRITER_CAPACITY)
+}
+
+/// A `BufWriter` holding up to `cap` bytes (`cap <= 0` uses the default).
+pub fn buf_writer_with_capacity(stream : Stream, cap : Int) -> BufWriter {
+  let c = if cap <= 0 { BUF_WRITER_CAPACITY } else { cap }
+  BufWriter::{ stream: stream_id(stream), buf: Bytes::new(c), len: 0 }
+}
+
+/// Bytes currently held in `bw`, not yet written.
+pub fn bw_buffered(bw : BufWriter) -> Int {
+  bw.len
+}
+
+/// Writes the buffered bytes to the stream. On `Err` they are discarded (a
+/// retry would duplicate whatever part of them the OS already took).
+pub fn bw_flush(w : World, bw : BufWriter) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  bw_flush_impl(bw)
+}
+
+fn bw_flush_impl(bw : BufWriter) -> Result[Unit, ioerr::IoError] {
+  if bw.len == 0 {
+    return Ok(())
+  }
+  let n = bw.len
+  bw.len = 0
+  unsafe { stream_write_ptr(bw.stream, unsafe { bytes_data_ptr(bw.buf) }, n) }
+}
+
+/// Appends `data`; flushes first when it does not fit. A write at least as
+/// large as the capacity goes straight to the stream after that flush.
+pub fn bw_write(w : World, bw : BufWriter, data : Bytes) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  bw_write_impl(bw, data)
+}
+
+fn bw_write_impl(bw : BufWriter, data : Bytes) -> Result[Unit, ioerr::IoError] {
+  let n = data.length()
+  if n > bw.buf.length() - bw.len {
+    match bw_flush_impl(bw) {
+      Ok(_) => ()
+      Err(e) => return Err(e)
+    }
+  }
+  if n >= bw.buf.length() {
+    return unsafe { stream_write_ptr(bw.stream, unsafe { bytes_data_ptr(data) }, n) }
+  }
+  data.blit_to(bw.buf, 0, bw.len, n)
+  bw.len = bw.len + n
+  Ok(())
+}
+
+/// `bw_write` for the UTF-8 bytes of `s`.
+pub fn bw_write_str(w : World, bw : BufWriter, s : String) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  bw_write_str_impl(bw, s)
+}
+
+fn bw_write_str_impl(bw : BufWriter, s : String) -> Result[Unit, ioerr::IoError] {
+  let n = s.length()
+  if n > bw.buf.length() - bw.len {
+    match bw_flush_impl(bw) {
+      Ok(_) => ()
+      Err(e) => return Err(e)
+    }
+  }
+  if n >= bw.buf.length() {
+    return unsafe { stream_write_ptr(bw.stream, unsafe { str_data_ptr(s) }, n) }
+  }
+  bw.buf.copy_from_string(bw.len, s, 0, n)
+  bw.len = bw.len + n
+  Ok(())
+}
+
+/// `bw_write_str` of `s` followed by `\n` (never `\r\n`).
+pub fn bw_writeln(w : World, bw : BufWriter, s : String) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  bw_writeln_impl(bw, s)
+}
+
+fn bw_writeln_impl(bw : BufWriter, s : String) -> Result[Unit, ioerr::IoError] {
+  match bw_write_str_impl(bw, s) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
+  if bw.len >= bw.buf.length() {
+    match bw_flush_impl(bw) {
+      Ok(_) => ()
+      Err(e) => return Err(e)
+    }
+  }
+  bw.buf[bw.len] = b'\n'
+  bw.len = bw.len + 1
+  Ok(())
+}
+
+// ---- Exit ------------------------------------------------------------------
+
+/// Ends the process with exit status `code` (Go `os.Exit`): flushes the C
+/// streams behind `io_print*` (and, on Windows, a pending incomplete UTF-8
+/// console sequence of `stdout_write`, as U+FFFD), then calls C `exit`, which
+/// runs `atexit` handlers; nothing after the call runs. It does not flush a
+/// `BufWriter` for you (`bw_flush` first) and does not wait for threads still
+/// running in a `scope`: they end with the process. Returns `Unit` (there is
+/// no never type), so the caller still ends with a value of its return type. POSIX keeps the low 8 bits of `code` (`exit(256)` is status 0);
+/// Windows keeps all 32.
+pub fn exit(w : World, code : Int) -> Unit {
+  let _ = w
+  unsafe { c_os_exit(code) }
+}
+
+// ---- Well-known directories --------------------------------------------------
+
+fn dir_env_keys() -> Array[String] {
+  ["HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA"]
+}
+
+fn dir_env(w : World) -> Map[String, String] {
+  let m : Map[String, String] = Map::new()
+  let keys = dir_env_keys()
+  let mut i = 0
+  while i < keys.length() {
+    match env_get(w, keys[i]) {
+      Some(v) => m.set(keys[i], v)
+      None => ()
+    }
+    i = i + 1
+  }
+  m
+}
+
+fn env_nonempty(env : Map[String, String], key : String) -> Option[String] {
+  match env.get(key) {
+    Some(v) => if v.length() > 0 { Some(v) } else { None }
+    None => None
+  }
+}
+
+fn require_env(env : Map[String, String], key : String, shown : String) -> Result[String, ioerr::IoError] {
+  match env_nonempty(env, key) {
+    Some(v) => Ok(v)
+    None => Err(ioerr::new(ioerr::ErrorKind::NotFound, shown + " is not defined"))
+  }
+}
+
+/// `home` + `sub` (`sub` starts with `/`) without a doubled separator:
+/// `"/"` + `"/.config"` is `"/.config"`, `"/home/u/"` + it `"/home/u/.config"`.
+fn join_home(home : String, sub : String) -> String {
+  let mut end = home.length()
+  while end > 0 && home.code_unit_at(end - 1) == 47 {
+    end = end - 1
+  }
+  home.slice(0, end) + sub
+}
+
+/// `kind`: 0 home, 1 config, 2 cache, 3 data. `os`: an `os_name()` value.
+fn known_dir_impl(kind : Int, os : String, env : Map[String, String]) -> Result[String, ioerr::IoError] {
+  if os == "windows" {
+    return if kind == 0 {
+      require_env(env, "USERPROFILE", "%USERPROFILE%")
+    } else if kind == 2 {
+      require_env(env, "LOCALAPPDATA", "%LocalAppData%")
+    } else {
+      require_env(env, "APPDATA", "%AppData%")
+    }
+  }
+  let home = require_env(env, "HOME", "$HOME")
+  if kind == 0 {
+    return home
+  }
+  if os == "macos" || os == "ios" {
+    let sub = if kind == 2 { "/Library/Caches" } else { "/Library/Application Support" }
+    return match home {
+      Ok(h) => Ok(join_home(h, sub))
+      Err(e) => Err(e)
+    }
+  }
+  let (xdg, fallback) = if kind == 1 {
+    ("XDG_CONFIG_HOME", "/.config")
+  } else if kind == 2 {
+    ("XDG_CACHE_HOME", "/.cache")
+  } else {
+    ("XDG_DATA_HOME", "/.local/share")
+  }
+  match env_nonempty(env, xdg) {
+    Some(v) =>
+    if v.starts_with("/") {
+      Ok(v)
+    } else {
+      Err(ioerr::new(ioerr::ErrorKind::InvalidInput, "path in $" + xdg + " is relative"))
+    }
+    None =>
+    match home {
+      Ok(h) => Ok(join_home(h, fallback))
+      Err(_) => Err(ioerr::new(ioerr::ErrorKind::NotFound, "neither $" + xdg + " nor $HOME are defined"))
+    }
+  }
+}
+
+/// The current user's home directory: `$HOME` (Windows `%USERPROFILE%`).
+/// `NotFound` when the variable is unset or empty; nothing is guessed.
+pub fn home_dir(w : World) -> Result[String, ioerr::IoError] {
+  known_dir_impl(0, os_name(), dir_env(w))
+}
+
+/// The current user's home directory with an OS fallback when the environment
+/// variable is unset or empty: prefers non-empty `$HOME` (Windows
+/// `%USERPROFILE%`), then falls back to `getpwuid_r(getuid(), ...)` on POSIX
+/// or `SHGetKnownFolderPath(FOLDERID_Profile, KF_FLAG_DONT_VERIFY, ...)`
+/// (resolved once via `InitOnceExecuteOnce` + `LoadLibraryExW` with
+/// `LOAD_LIBRARY_SEARCH_SYSTEM32` on `shell32.dll` / `ole32.dll`, zero static
+/// imports) on Windows. `NotFound` when neither yields a non-empty path.
+pub fn user_home_dir(w : World) -> Result[String, ioerr::IoError] {
+  let key = if is_windows() { "USERPROFILE" } else { "HOME" }
+  match env_get(w, key) {
+    Some(v) =>
+    if v.length() > 0 {
+      return Ok(v)
+    }
+    None => ()
+  }
+  user_home_dir_os_impl()
+}
+
+fn user_home_dir_os_impl() -> Result[String, ioerr::IoError] {
+  let err_buf = ioerr::record_new()
+  unsafe { take_owned_io(unsafe { c_os_user_home_dir(err_buf, ERR_BUF_CAP) }, err_buf) }
+}
+
+/// The per-user configuration directory (Go `os.UserConfigDir`): Linux /
+/// Android `$XDG_CONFIG_HOME` (must be absolute) else `$HOME/.config`; macOS /
+/// iOS `$HOME/Library/Application Support`; Windows `%AppData%`. Read from the
+/// environment only: `NotFound` when the needed variables are unset or empty,
+/// `InvalidInput` when an `XDG_*` value is a relative path.
+pub fn config_dir(w : World) -> Result[String, ioerr::IoError] {
+  known_dir_impl(1, os_name(), dir_env(w))
+}
+
+/// The per-user cache directory (Go `os.UserCacheDir`): Linux / Android
+/// `$XDG_CACHE_HOME` (must be absolute) else `$HOME/.cache`; macOS / iOS
+/// `$HOME/Library/Caches`; Windows `%LocalAppData%`. `Err` as for `config_dir`.
+pub fn cache_dir(w : World) -> Result[String, ioerr::IoError] {
+  known_dir_impl(2, os_name(), dir_env(w))
+}
+
+/// The per-user data directory (Rust `dirs::data_dir`, XDG Base Directory):
+/// Linux / Android `$XDG_DATA_HOME` (must be absolute) else
+/// `$HOME/.local/share`; macOS / iOS `$HOME/Library/Application Support`;
+/// Windows `%AppData%`. `Err` as for `config_dir`.
+pub fn data_dir(w : World) -> Result[String, ioerr::IoError] {
+  known_dir_impl(3, os_name(), dir_env(w))
+}
+
+// ---- System information --------------------------------------------------------
+
+/// The running OS version: macOS / iOS the product version
+/// (`kern.osproductversion`, e.g. `"15.2"`), Linux / Android the kernel
+/// release (`uname -r`, e.g. `"6.8.0-45-generic"`; no distribution version),
+/// Windows `"<major>.<minor>.<build>"` from `RtlGetVersion` (e.g.
+/// `"10.0.26100"`; not subject to manifest version lies).
+pub fn os_version(w : World) -> Result[String, ioerr::IoError] {
+  let _ = w
+  os_version_impl()
+}
+
+fn os_version_impl() -> Result[String, ioerr::IoError] {
+  let err_buf = ioerr::record_new()
+  unsafe { take_owned_io(unsafe { c_os_version(err_buf, ERR_BUF_CAP) }, err_buf) }
+}
+
+/// The machine's host name: POSIX `gethostname`, Windows
+/// `GetComputerNameExW(ComputerNameDnsHostname)` (as UTF-8).
+pub fn hostname(w : World) -> Result[String, ioerr::IoError] {
+  let _ = w
+  hostname_impl()
+}
+
+fn hostname_impl() -> Result[String, ioerr::IoError] {
+  let err_buf = ioerr::record_new()
+  unsafe { take_owned_io(unsafe { c_os_hostname(err_buf, ERR_BUF_CAP) }, err_buf) }
+}
+
+fn cgroup_v2_path(text : String) -> Option[String] {
+  for line in text.split("\n") {
+    let entry = line.trim()
+    if entry.starts_with("0::") {
+      let path = entry.slice(3, entry.length()).trim()
+      if !path.starts_with("/") || path.contains("\0") || path.contains("/../") || path.ends_with("/..") {
+        return None
+      }
+      return Some(path)
+    }
+  }
+  None
+}
+
+/// From the process's cgroup to the root, inclusive.
+fn cgroup_cpu_max_paths(path : String) -> Array[String] {
+  let root = "/sys/fs/cgroup"
+  let paths : Array[String] = []
+  let mut end = path.length()
+  while end > 1 {
+    paths.push(root + path.slice(0, end) + "/cpu.max")
+    end = end - 1
+    while path.code_unit_at(end) != 47 {
+      end = end - 1
+    }
+  }
+  paths.push(root + "/cpu.max")
+  paths
+}
+
+fn cgroup_cpu_max(text : String) -> Option[Int64] {
+  let fields = text.as_view().trim()
+  let mut sep = 0
+  while sep < fields.length() && fields[sep] != 32 && fields[sep] != 9 {
+    sep = sep + 1
+  }
+  if sep == fields.length() {
+    return None
+  }
+  let quota = fields.subview(0, sep).to_string().to_int64().unwrap_or(0L)
+  let period = fields.subview(sep, fields.length()).trim().to_string().to_int64().unwrap_or(0L)
+  if quota <= 0L || period <= 0L {
+    return None
+  }
+  // Round up without overflowing when quota or period is near Int64::MAX.
+  Some(1L + (quota - 1L) / period)
+}
+
+fn clamp_cpu_count(cpus : Int, quota : Option[Int64]) -> Int {
+  match quota {
+    Some(limit) if limit < cpus.to_int64() => limit.to_int()
+    _ => cpus
+  }
+}
+
+/// The local time zone's offset from UTC in seconds at Unix time
+/// `unix_secs`, daylight saving included (east positive: `+28800` for
+/// UTC+8): POSIX `tzset` + `localtime_r` `tm_gmtoff` (honours `TZ`, re-read
+/// on every call), Windows `GetDynamicTimeZoneInformation` +
+/// `SystemTimeToTzSpecificLocalTimeEx` (the system time zone; `TZ` is
+/// ignored). `InvalidInput` when the time is out of the platform's range.
+pub fn utc_offset(w : World, unix_secs : Int64) -> Result[Int, ioerr::IoError] {
+  let _ = w
+  utc_offset_impl(unix_secs)
+}
+
+fn utc_offset_impl(unix_secs : Int64) -> Result[Int, ioerr::IoError] {
+  let off = unsafe { ptr_alloc(4L) }
+  let err_buf = ioerr::record_new()
+  let rc = unsafe { c_os_utc_offset(unix_secs, off, err_buf, ERR_BUF_CAP) }
+  if rc != 0 {
+    unsafe { ptr_free(off) }
+    return Err(unsafe { ioerr::record_take(err_buf) })
+  }
+  let v = unsafe { ptr_read_i32(off, 0L) }
+  unsafe { ptr_free(off) }
+  unsafe { ioerr::record_free(err_buf) }
+  Ok(v)
+}
+
+// ---- Signal subscription -------------------------------------------------------
+
+/// `SIGUSR1` on this platform (Linux `10`, macOS / iOS `30`; on Windows the
+/// Linux number, which `signal_notify` rejects).
+pub fn sigusr1() -> Int {
+  sig_or_linux(0, 10)
+}
+
+/// `SIGUSR2` on this platform (Linux `12`, macOS / iOS `31`; Windows as
+/// `sigusr1`).
+pub fn sigusr2() -> Int {
+  sig_or_linux(1, 12)
+}
+
+/// `SIGWINCH` (terminal size changed; `28` on Linux and macOS; Windows as
+/// `sigusr1`).
+pub fn sigwinch() -> Int {
+  sig_or_linux(2, 28)
+}
+
+fn sig_or_linux(which : Int, linux : Int) -> Int {
+  let n = unsafe { c_os_signum(which) }
+  if n > 0 { n } else { linux }
+}
+
+/// Subscribes to every signal in `sigs` (Go `signal.Notify`; calls add up):
+/// afterwards they no longer have their default effect (kill, stop or
+/// nothing) but are queued for `signal_wait`. POSIX: `SIGHUP`, `SIGINT`,
+/// `SIGTERM`, `SIGQUIT`, `sigusr1()`, `sigusr2()` and `sigwinch()` (a signal
+/// inherited as ignored is caught too). Windows: `SIGINT` (console Ctrl+C /
+/// Ctrl+Break) and `SIGTERM` (console Close / Logoff / Shutdown; Windows still
+/// ends the process after its own deadline, about 5 s for Close); any other
+/// signal is `Unsupported` (any number this API does not take). On `Err` the signals before the failing one stay
+/// subscribed. The handler only records and wakes (async-signal-safe).
+pub fn signal_notify(w : World, sigs : Array[Int]) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  signal_notify_impl(sigs)
+}
+
+fn signal_notify_impl(sigs : Array[Int]) -> Result[Unit, ioerr::IoError] {
+  let mut i = 0
+  while i < sigs.length() {
+    let err_buf = ioerr::record_new()
+    match (unsafe { unit_io((unsafe { c_os_signal_notify(sigs[i], err_buf, ERR_BUF_CAP) }), err_buf) }) {
+      Ok(_) => ()
+      Err(e) => return Err(e)
+    }
+    i = i + 1
+  }
+  Ok(())
+}
+
+/// Ends the subscription of every signal in `sigs` (Go `signal.Reset`): a
+/// pending, not yet waited-for arrival is dropped and the signal's previous
+/// disposition comes back — unless `install_terminate_handler` also catches
+/// it, in which case it keeps doing so. Resetting a signal that was never
+/// subscribed is `Ok`; an unsupported one is `Err` as for `signal_notify`.
+pub fn signal_reset(w : World, sigs : Array[Int]) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  signal_reset_impl(sigs)
+}
+
+fn signal_reset_impl(sigs : Array[Int]) -> Result[Unit, ioerr::IoError] {
+  let mut i = 0
+  while i < sigs.length() {
+    let err_buf = ioerr::record_new()
+    match (unsafe { unit_io((unsafe { c_os_signal_reset(sigs[i], err_buf, ERR_BUF_CAP) }), err_buf) }) {
+      Ok(_) => ()
+      Err(e) => return Err(e)
+    }
+    i = i + 1
+  }
+  Ok(())
+}
+
+/// Takes the next subscribed signal that arrived, in arrival order, waiting
+/// up to `timeout_ms` (`< 0` forever, `0` only polls); `0` on timeout. While a
+/// signal is queued and not yet taken, further arrivals of the same signal
+/// merge into it; different signals are never lost. Without any
+/// `signal_notify` it sleeps for a positive timeout and returns `0`.
+/// `proc::child_wait_event` takes signals from the same queue.
+pub fn signal_wait(w : World, timeout_ms : Int) -> Int {
+  let _ = w
+  unsafe { c_os_signal_wait(timeout_ms) }
+}

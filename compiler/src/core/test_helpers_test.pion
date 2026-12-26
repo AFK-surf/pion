@@ -1,0 +1,286 @@
+///|
+fn assert_eq[T](a : T, b : T) -> Unit {
+  if a != b {
+    abort("assert_eq failed")
+  }
+}
+
+///|
+fn assert_not_eq[T](a : T, b : T) -> Unit {
+  if a == b {
+    abort("assert_not_eq failed")
+  }
+}
+
+///|
+fn t_str_find(haystack : String, needle : String) -> Option[Int] {
+  let hl = haystack.length()
+  let nl = needle.length()
+  if nl == 0 {
+    return Some(0)
+  }
+  if nl > hl {
+    return None
+  }
+  let mut i = 0
+  while i + nl <= hl {
+    let mut j = 0
+    let mut ok = true
+    while j < nl {
+      if str_code_at(haystack, i + j) != str_code_at(needle, j) {
+        ok = false
+        break
+      }
+      j = j + 1
+    }
+    if ok {
+      return Some(i)
+    }
+    i = i + 1
+  }
+  None
+}
+
+///|
+fn t_str_slice(s : String, start : Int, end : Int) -> String {
+  let sl = s.length()
+  let mut a = start
+  if a < 0 {
+    a = 0
+  }
+  if a > sl {
+    a = sl
+  }
+  let mut b = end
+  if b < a {
+    b = a
+  }
+  if b > sl {
+    b = sl
+  }
+  let sb = StringBuilder()
+  sb_write_range(sb, s, a, b)
+  sb.to_string()
+}
+
+///|
+fn t_str_from(s : String, start : Int) -> String {
+  t_str_slice(s, start, s.length())
+}
+
+///|
+fn t_str_to(s : String, end : Int) -> String {
+  t_str_slice(s, 0, end)
+}
+
+///|
+test "lexer: multiline raw string #| literals and #derive coexistence" {
+  let raw =
+    #|line 1 with "quotes" and \n \x41 \{no_interp}
+    #|
+    #|line 3 UTF-8: 你好🚀
+  assert_eq(
+    raw,
+    "line 1 with \"quotes\" and \\n \\x41 \\{no_interp}\n\nline 3 UTF-8: 你好🚀",
+  )
+  let crlf_lex = lex("raw.pion", "#|alpha\r\n  #|beta\r\n#derive(Eq)")
+  assert_eq(crlf_lex.diagnostics.length(), 0)
+  let mut saw_str = false
+  let mut saw_hash = false
+  let mut i = 0
+  while i < crlf_lex.tokens.length() {
+    match crlf_lex.tokens[i].kind {
+      StringLit(v) => {
+        assert_eq(v, "alpha\nbeta")
+        saw_str = true
+      }
+      Hash => saw_hash = true
+      _ => ()
+    }
+    i = i + 1
+  }
+  assert_eq(saw_str, true)
+  assert_eq(saw_hash, true)
+}
+
+///|
+/// `ssa` heap-allocates a `size`-byte object with header `tag_flags` and drop
+/// `drop` (`-1`: any): `$pion_alloc_uninit(w size, w tag_flags, l drop)`, or the
+/// native compact constructor `$pion_box<size / 8>(w meta, ...)` (or its
+/// constant-meta entry `$pion_box<size / 8>_m<hex>(...)`) with
+/// `meta & 511 == tag | drop_mask << 4` (any retain bits).
+fn t_has_alloc(ssa : String, size : Int, tag_flags : Int, drop : Int) -> Bool {
+  t_count_alloc(ssa, size, tag_flags, drop) > 0
+}
+
+///|
+/// How many allocations `t_has_alloc` accepts `ssa` makes.
+fn t_count_alloc(ssa : String, size : Int, tag_flags : Int, drop : Int) -> Int {
+  let au = "call $pion_alloc_uninit(w " + size.to_string() + ", w " + tag_flags.to_string() + ", l " +
+    (if drop < 0 { "" } else { drop.to_string() + ")" })
+  let tag = tag_flags % 4096
+  let masked = tag_flags >= 4096
+  let pre = "call $pion_box" + (size / 8).to_string()
+  let mut n = 0
+  let mut rest = ssa
+  while true {
+    match t_str_find(rest, au) {
+      None => break
+      Some(i) => {
+        n = n + 1
+        rest = t_str_from(rest, i + au.length())
+      }
+    }
+  }
+  rest = ssa
+  while true {
+    match t_str_find(rest, pre) {
+      None => break
+      Some(i) => {
+        let (meta, j) = t_box_meta_at(rest, i + pre.length())
+        let dm = meta / 16 % 32
+        if meta >= 0 && meta % 16 == tag && (if drop < 0 { masked == (dm != 0) } else { dm == (if masked { drop } else { 0 }) }) {
+          n = n + 1
+        }
+        rest = t_str_from(rest, j)
+      }
+    }
+  }
+  n
+}
+
+///|
+/// The `meta` of the native compact constructor call whose callee name ends
+/// (after `$pion_box<n>`) at `j` in `s`: `(w <meta>`, the constant-meta entry
+/// `_m<4 hex>(` or the meta-last entry `_r(..., w <meta>)` (SPEC.md §4.2), and
+/// where the parse stopped; `-1` for none.
+fn t_box_meta_at(s : String, j0 : Int) -> (Int, Int) {
+  let mut j = j0
+  let rest = t_str_from(s, j)
+  if rest.starts_with("_r(") {
+    let mut e = j + 3
+    while e < s.length() && str_code_at(s, e) != 41 && str_code_at(s, e) != 10 {
+      e = e + 1
+    }
+    if e >= s.length() || str_code_at(s, e) != 41 {
+      return (-1, j)
+    }
+    let mut k = e
+    while k > j && str_code_at(s, k - 1) >= 48 && str_code_at(s, k - 1) <= 57 {
+      k = k - 1
+    }
+    if k == e || k < j + 4 || str_code_at(s, k - 1) != 32 || str_code_at(s, k - 2) != 119 {
+      return (-1, j)
+    }
+    let mut meta = 0
+    while k < e {
+      meta = meta * 10 + (str_code_at(s, k) - 48)
+      k = k + 1
+    }
+    return (meta, e + 1)
+  }
+  if rest.starts_with("(w ") {
+    j = j + 3
+    let mut meta = 0
+    while j < s.length() && str_code_at(s, j) >= 48 && str_code_at(s, j) <= 57 {
+      meta = meta * 10 + (str_code_at(s, j) - 48)
+      j = j + 1
+    }
+    return (meta, j)
+  }
+  if rest.starts_with("_m") && rest.length() >= 7 && str_code_at(rest, 6) == 40 {
+    let mut meta = 0
+    let mut k = 2
+    while k < 6 {
+      let c = str_code_at(rest, k)
+      if c >= 48 && c <= 57 {
+        meta = meta * 16 + (c - 48)
+      } else if c >= 97 && c <= 102 {
+        meta = meta * 16 + (c - 87)
+      } else {
+        return (-1, j)
+      }
+      k = k + 1
+    }
+    return (meta, j + 7)
+  }
+  (-1, j)
+}
+
+///|
+/// `ssa` builds a closure with the native compact constructor
+/// (`$pion_box<n>(w meta, l $fn, ...)`, its `_m<hex>` / `_r` entries, `meta & 15 == 6`).
+fn t_has_clo_box(ssa : String) -> Bool {
+  t_count_alloc(ssa, 8, 6, -1) + t_count_alloc(ssa, 8, 4102, -1) + t_count_alloc(ssa, 16, 6, -1) +
+  t_count_alloc(ssa, 16, 4102, -1) + t_count_alloc(ssa, 24, 6, -1) + t_count_alloc(ssa, 24, 4102, -1) +
+  t_count_alloc(ssa, 32, 6, -1) + t_count_alloc(ssa, 32, 4102, -1) + t_count_alloc(ssa, 40, 6, -1) +
+  t_count_alloc(ssa, 40, 4102, -1) > 0
+}
+
+///|
+/// Retains the native compact constructors in `ssa` perform: the bits of the
+/// `rc_mask` (`meta >> 9`) of every `$pion_box<n>(w meta, ...)`,
+/// `$pion_box<n>_m<hex>(...)` and `$pion_box<n>_r(..., w meta)`.
+fn t_box_retains(ssa : String) -> Int {
+  let pre = "$pion_box"
+  let mut n = 0
+  let mut rest = ssa
+  while true {
+    match t_str_find(rest, pre) {
+      None => break
+      Some(i) => {
+        let (meta, j) = t_box_meta_at(rest, i + pre.length() + 1)
+        let mut m = if meta < 0 { 0 } else { meta / 512 }
+        while m > 0 {
+          n = n + m % 2
+          m = m / 2
+        }
+        rest = t_str_from(rest, j)
+      }
+    }
+  }
+  n
+}
+
+///|
+/// Compares the default expressions of the public functions of `pkg` with the
+/// ones its stub parses to: as many nodes, and no two that share a position in
+/// the stub alone. Returns the number of functions compared and the first difference.
+fn sp_compare_defaults(pkg : Package, stub : String) -> (Int, String) {
+  let read = parse_source("dep.pionstub", stub)
+  if read.diagnostics.length() > 0 {
+    return (0, check_result_to_json(read.diagnostics))
+  }
+  let written : Map[String, FnDecl] = Map([])
+  for d in read.file.decls {
+    if d is DFn(fd) { written.set(stub_fn_key(fd), fd) }
+  }
+  let mut n = 0
+  for f in pkg.files {
+    for d in f.decls {
+      guard d is DFn(fd) && fd.is_pub else { continue }
+      let mut has = false
+      for i, prm in fd.params {
+        guard prm.default_expr is Some(e) else { continue }
+        has = true
+        let key = stub_fn_key(fd)
+        let sx : Array[Span] = []
+        let sy : Array[Span] = []
+        sp_expr(e, sx)
+        if written.get(key) is Some(w) { sp_opt_expr(w.params[i].default_expr, sy) }
+        if sy.length() != sx.length() {
+          return (n, key + ": " + sx.length().to_string() + " nodes, " + sy.length().to_string() + " in the stub")
+        }
+        for a in 0..<sy.length() {
+          for b in 0..<a {
+            if sy[a].line == sy[b].line && sy[a].col == sy[b].col && (sx[a].line != sx[b].line || sx[a].col != sx[b].col) {
+              return (n, key + ": two nodes at " + sy[a].line.to_string() + ":" + sy[a].col.to_string() + " of the stub")
+            }
+          }
+        }
+      }
+      if has { n += 1 }
+    }
+  }
+  (n, "")
+}

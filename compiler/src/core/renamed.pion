@@ -1,0 +1,172 @@
+///|
+// `#![renamed("old", "new")]`: a package says what something of its own is
+// called now. Nothing keeps the old name. The errors that say it is unknown
+// name the new one, and their edit writes it.
+//
+//   #![renamed("Badge", "Tag")]              a function, a type or a constant
+//   #![renamed("chip_style", "Style::Small")]
+//   #![renamed("Kind::Ghost", "Plain")]      a variant, a field or a method
+//   #![renamed("Tag(variant)", "kind")]      an argument, of a method `T::m(a)`
+
+///|
+/// The name `new` stands for, written as `old` is: `Kind::Plain`, `Tag(kind)`.
+fn rn_new_key(old : String, new : String) -> String {
+  let paren = old.index_of("(")
+  if paren >= 0 {
+    return old.slice(0, paren) + "(" + new + ")"
+  }
+  let (owner, member) = qual_pair(old)
+  if member != "" && owner != "" { owner + "::" + new } else { new }
+}
+
+///|
+/// Whether the package declares `key`; with `for_all`, whether an importer may
+/// name it too.
+fn rn_declares(tc : TypeChecker, key : String, for_all : Bool) -> Bool {
+  let paren = key.index_of("(")
+  if paren >= 0 {
+    let callee = key.slice(0, paren)
+    let label = key.slice(paren + 1, key.length() - 1)
+    let found = if has_qual_sep(callee) { tc.methods.get(callee) } else { tc.fns.get(callee) }
+    guard found is Some(f) else { return false }
+    for p in f.decl.params {
+      if p.name == label { return !for_all || f.decl.is_pub && (p.label_kind != 0 || p.default_expr is Some(_)) }
+    }
+    return false
+  }
+  if has_qual_sep(key) {
+    let (owner, member) = qual_pair(key)
+    if tc.methods.get(key) is Some(m) { return !for_all || m.decl.is_pub }
+    if tc.enums.get(owner) is Some(e) { return enum_info_has_variant(e, member) && (!for_all || e.decl.is_pub) }
+    if tc.structs.get(owner) is Some(s) {
+      for i, name in s.field_names {
+        if name == member { return !for_all || s.decl.is_pub && !(i < s.field_privs.length() && s.field_privs[i]) }
+      }
+    }
+    return false
+  }
+  if tc.reexports.contains(key) { return true }
+  if tc.fns.get(key) is Some(f) { return !for_all || f.decl.is_pub }
+  if tc.extern_fns.get(key) is Some(f) { return !for_all || f.decl.is_pub }
+  if tc.structs.get(key) is Some(s) { return !for_all || s.decl.is_pub }
+  if tc.enums.get(key) is Some(e) { return !for_all || e.decl.is_pub }
+  tc.consts.contains(key) && (!for_all || tc.const_pub.get(key) is Some(true))
+}
+
+///|
+/// A row nobody could follow is an error where it is written: its old name is
+/// still declared, its new one is not, or another row says otherwise.
+fn tc_check_renames(tc : TypeChecker, f : SourceFile) -> Unit {
+  for r in f.renames {
+    let (old, new, sp) = r
+    let key = rn_new_key(old, new)
+    let row = "`#![renamed(\"" + old + "\", \"" + new + "\")]`"
+    if rn_declares(tc, old, false) {
+      tc_err(tc, sp, "E_DUP_DEF", row + ": `" + old + "` is still declared", "an old name that is gone", old,
+        "remove `" + old + "`, or this line")
+    } else if !rn_declares(tc, key, true) {
+      tc_err(tc, sp, "E_TYPE_MISMATCH", row + ": this package has no public `" + key + "`", "a public name of this package", key,
+        "write the name it has now, or remove this line")
+    } else if !(tc.renames.get(old) is Some(n) && n == new) {
+      tc_err(tc, sp, "E_DUP_DEF", row + ": another line gives `" + old + "` another name", "one new name", new,
+        "remove one of the two lines")
+    }
+  }
+}
+
+///|
+/// The rows of `f` as they are written, for a stub.
+fn rename_lines(f : SourceFile) -> String {
+  if f.renames.length() == 0 { return "" }
+  let sb = StringBuilder()
+  for r in f.renames {
+    sb.write_string("#![renamed(" + json_quote(r.0) + ", " + json_quote(r.1) + ")]\n")
+  }
+  sb.to_string()
+}
+
+///|
+/// Where the member stands in a path that begins at `at` with `owner`.
+fn rn_member_at(at : Span, owner : String) -> Span {
+  if owner == "" || at.line <= 0 || starts_with_str(owner, "@") { return EMPTY_SPAN }
+  Span::{ ..at, col: at.col + owner.length() + 2 }
+}
+
+///|
+/// `S::{ x }`, which is `S::{ x: x }`.
+fn rn_is_shorthand(f : FieldInit) -> Bool {
+  f.value is EIdent(n, sp) && n == f.name && sp.line == f.span.line && sp.col == f.span.col
+}
+
+///|
+/// The last error is about `old`, written at `at`: it says the new name, and
+/// its edit writes `text` there. Without a certain place it only says it.
+fn tc_say_renamed(tc : TypeChecker, at : Span, old : String, new : String, text : String) -> Unit {
+  let last = tc.diagnostics.length() - 1
+  if last < 0 || at.col >= DERIVE_COL_BASE { return }
+  tc.diagnostics[last] = Diagnostic::{ ..tc.diagnostics[last], fixit: "`" + old + "` is called `" + new + "` now" }
+  rn_edit(tc, at, old.length(), text)
+}
+
+///|
+fn rn_edit(tc : TypeChecker, at : Span, len : Int, text : String) -> Unit {
+  // A path with spaces in it: the parser notes its line (`p_match_kind_coloncolon`).
+  if tc.member_spans.contains(span_idx_intern_base(tc.span_idx, Span::{ ..at, col: 0 })) { return }
+  tc_add_edit(tc, text_edit_replace(at.file, at.line, at.col, at.line, at.col + len, text, "machine"))
+}
+
+///|
+/// The last error is about the member `old` of `owner` (`pkg::Type`), or about
+/// the argument `old` of `owner` (`pkg::f`, `pkg::Type::m`), written at `at`.
+/// Whether the package says a new name for it.
+fn tc_member_renamed(
+  tc : TypeChecker,
+  owner : String,
+  old : String,
+  at : Span,
+  is_arg~ : Bool = false,
+  shorthand~ : Bool = false,
+) -> Bool {
+  let (pkg, within) = qual_pair(owner)
+  guard pkg != "" && lookup_imported_pkg_transitive(tc, pkg) is Some(ip) else { return false }
+  let key = if is_arg { within + "(" + old + ")" } else { within + "::" + old }
+  guard ip.tc.renames.get(key) is Some(new) else { return false }
+  if shorthand && is_arg {
+    // `gap~` passes the local `gap`: the name of that one stays.
+    tc_say_renamed(tc, EMPTY_SPAN, old, new, "")
+    tc_add_edit(tc, text_edit_replace(at.file, at.line, at.col, at.line, at.col + old.length() + 1, new + "=" + old, "maybe"))
+  } else {
+    tc_say_renamed(tc, at, old, new, if shorthand { new + ": " + old } else { new })
+  }
+  true
+}
+
+///|
+/// The last error is about `path` (`alias::name`, `alias::Type::member`), whose
+/// first letter is at `at`. `call` is where the call begins: a tag's `<`, whose
+/// closing tag says the name once more, or the `impl` that it is the type of.
+fn tc_path_renamed(tc : TypeChecker, path : String, at : Span, call : Span) -> Unit {
+  let (alias_name, rest) = qual_pair(path)
+  guard alias_name != "" && !starts_with_str(alias_name, "@") else { return }
+  guard resolve_alias_pkg(tc, alias_name) is Some(ip) else { return }
+  let (owner, _) = qual_pair(rest)
+  let (old, new) = match ip.tc.renames.get(rest) {
+    Some(n) => (rest, n)
+    None =>
+      match ip.tc.renames.get(owner) {
+        Some(n) => (owner, n)
+        None => return
+      }
+  }
+  let (in_type, member) = qual_pair(old)
+  let word = if in_type == "" { old } else { member }
+  let from = alias_name.length() + 2 + old.length() - word.length()
+  let noted = tc.member_spans.get(span_idx_intern_base(tc.span_idx, call))
+  // An `impl` is told at its first letter: the parser notes where its type stands.
+  let own = noted is Some(_) && at.line == call.line && at.col == call.col
+  let begin = if own { noted.unwrap_or(at) } else { at }
+  tc_say_renamed(tc, Span::{ ..begin, col: begin.col + from }, word, new, new)
+  if !own && noted is Some(close) {
+    rn_edit(tc, Span::{ ..close, col: close.col + from }, word.length(), new)
+  }
+}

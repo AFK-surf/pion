@@ -1,0 +1,324 @@
+name: setup-pion
+description: >-
+  Org-wide Pion CI cache wiring: restore/save the Pion CAS and git dependency caches with
+  ImageVersion-free keys (delegating to `pionc cache key` / `pionc cache pack-ci` when available),
+  a decoupled PION_GIT_CACHE_DIR, default-branch + time-budget save guards and an optional
+  fail-closed Windows unzip shim; `mode: fetch` downloads the prebuilt toolchain AFK-surf/pion's
+  CI publishes for a commit (fail-open: a miss leaves the caller's source bootstrap to run).
+  Python 3 stdlib only.
+
+inputs:
+  mode:
+    description: "`fetch` (get the prebuilt toolchain for `pion-rev`), `restore` (early in the job, after the toolchain is available) or `save` (late in the job)."
+    required: true
+  pion-rev:
+    description: "fetch: the pinned AFK-surf/pion commit, a full 40-hex SHA of a main commit (no tags or branches: anything else is a miss without a request)."
+    required: false
+    default: ""
+  toolchain-dir:
+    description: "fetch: install directory; must not exist or be empty (fetch never reuses or replaces anything; otherwise a miss). Default: a new directory under $RUNNER_TEMP on every call. Read the result from the `toolchain-dir` output."
+    required: false
+    default: ""
+  platform:
+    description: "fetch: override the platform (`linux-x86_64`, `linux-arm64`, `darwin-arm64`, `windows-x86_64`, `windows-arm64`); default from RUNNER_OS/RUNNER_ARCH."
+    required: false
+    default: ""
+  repo-url:
+    description: "fetch: repository serving `releases/download/...` (default https://github.com/AFK-surf/pion; for mirrors and tests)."
+    required: false
+    default: ""
+  toolchain-sha256:
+    description: "fetch: the SHA-256 of this platform's archive that the caller reviewed and keeps with its pin: one 64-hex digest, or lines `<platform> <sha256>` (`#` comments allowed). When given, the archive's digest must equal it before anything is unpacked or run (a mismatch, a malformed value, an empty or blank value such as an unset variable, or no line for this platform is a miss with a warning and no download), and the release's own `.sha256` is not read: it is not a trust anchor. Leave the input out to use the release's `.sha256`; `(not given)`, the default, is reserved to mean exactly that and is never a value to pass. Get the lines from `setup-pion-ci.py status --rev <sha>`."
+    required: false
+    default: "(not given)"
+  fetch-timeout-s:
+    description: "fetch: seconds for both downloads together (checksum + archive) and the unpack; past it the fetch is a miss."
+    required: false
+    default: "20"
+  self-test:
+    description: "fetch: `run` (default: files present, `--version --json` reporting the platform's target, then `pionc init` + `pionc run` of a hello in an empty environment) or `version` (when no C toolchain is installed yet)."
+    required: false
+    default: "run"
+  self-test-timeout-s:
+    description: "fetch: seconds for the self-test. A watchdog ends the whole fetch (miss, exit 0) after fetch-timeout-s + self-test-timeout-s + 5 seconds, whatever it is blocked in."
+    required: false
+    default: "40"
+  add-to-path:
+    description: "fetch: on a hit, add the toolchain's bin/ to PATH for later steps."
+    required: false
+    default: "true"
+  pionc:
+    description: "Path to pionc (default: `pionc` on PATH). Used for `pionc cache key|pack-ci` and the built-in pion_id hash."
+    required: false
+    default: ""
+  rt-lib:
+    description: "libpionrt.a hashed into pion_id by the built-in keys (default: $PION_RT_LIB, else next to pionc)."
+    required: false
+    default: ""
+  pion-id:
+    description: "Explicit toolchain identity (e.g. the pinned PION_REV) instead of hashing pionc + libpionrt.a."
+    required: false
+    default: ""
+  slot:
+    description: "Cache slot name separating jobs that build different things (default: the job id)."
+    required: false
+    default: ""
+  prefix:
+    description: "Cache key prefix."
+    required: false
+    default: "pion"
+  refresh-hours:
+    description: >-
+      UTC bucket size in hours for restore mode. Must divide 24 (1, 2, 3, 4, 6, 8, 12 or 24).
+      The default keeps <key>-<YYYY-MM-DD>. Smaller values append -h<HH> (e.g. -h00, -h04)
+      so busy repositories can refresh the main CAS even when lock files stay unchanged.
+    required: false
+    default: "24"
+  locks:
+    description: "Newline/comma-separated globs of lock files hashed into the keys."
+    required: false
+    default: "**/pion.lock"
+  cc:
+    description: "C compiler whose `--version` (+ macOS `xcrun --show-sdk-version`) forms cc_abi. Empty: pionc's own driver resolution ($CC / platform default, MSVC cl.exe); `none` skips it (built-in keys)."
+    required: false
+    default: ""
+  cas-dir:
+    description: "Pion CAS directory (default: $PION_CACHE_DIR, else $RUNNER_TEMP/pion-cas). Exported as PION_CACHE_DIR."
+    required: false
+    default: ""
+  git-dir:
+    description: "Git dependency cache directory (default: $PION_GIT_CACHE_DIR, else $RUNNER_TEMP/pion-git). Always exported as PION_GIT_CACHE_DIR."
+    required: false
+    default: ""
+  win-unzip-shim:
+    description: "On Windows, install a fail-closed Python zipfile `unzip` shim when unzip is missing."
+    required: false
+    default: "false"
+  default-branch:
+    description: "Only runs on refs/heads/<default-branch> save caches (unless save-on-pr)."
+    required: false
+    default: "main"
+  save-on-pr:
+    description: "Also save from non-default refs (pull requests). Off by default to protect default-branch caches."
+    required: false
+    default: "false"
+  job-timeout-s:
+    description: "Job budget in seconds (timeout-minutes x 60) for the save time guard, measured from JOB_START_EPOCH (else from the restore step)."
+    required: false
+    default: "180"
+  save-reserve-s:
+    description: "Skip saving when fewer seconds than this remain (JOB_START_EPOCH + job-timeout-s - now)."
+    required: false
+    default: "35"
+  drop-ssa:
+    description: "Drop ssa/*.ssa texts before saving (kept by default: wasm32 units hit on ssa/<key>.ssa); ssa/*.syms and ssa/*.reach sidecars stay."
+    required: false
+    default: "false"
+  drop-testbin:
+    description: "Drop linked test executables in testbin/ before saving; reusable testbin/*.o, testbin/*.reach and testmeta/ entries stay."
+    required: false
+    default: "false"
+  drop-bin:
+    description: "Drop the CAS bin/ bucket before saving."
+    required: false
+    default: "false"
+  max-mb:
+    description: "If > 0, evict least-recently-modified CAS artefacts until the CAS fits in this many MB."
+    required: false
+    default: "0"
+  working-set:
+    description: "Before saving, keep only the CAS entries this job used since the restore step (`pionc cache pack-ci --used-since`). Off by default: a run that skipped some steps would drop their units, which the next run then recompiles. Needs `pionc cache pack-ci`; the built-in fallback keeps the whole CAS."
+    required: false
+    default: "false"
+
+outputs:
+  toolchain-hit:
+    description: "fetch: `true` when a verified, self-tested toolchain is ready (`pionc`), else `false` (run the source bootstrap)."
+    value: ${{ steps.fetch.outputs.toolchain-hit }}
+  pionc:
+    description: "fetch: path of the fetched pionc on a hit."
+    value: ${{ steps.fetch.outputs.pionc }}
+  toolchain-dir:
+    description: "fetch: the toolchain directory on a hit (a new one under $RUNNER_TEMP unless `toolchain-dir` was given)."
+    value: ${{ steps.fetch.outputs.toolchain-dir }}
+  toolchain-source:
+    description: "fetch: `download` (hit) or `none` (miss)."
+    value: ${{ steps.fetch.outputs.toolchain-source }}
+  miss-reason:
+    description: "fetch: why there is no hit (404 / not published, network, timeout, checksum mismatch, wrong package (another commit or platform), self-test, platform)."
+    value: ${{ steps.fetch.outputs.miss-reason }}
+  cas-key:
+    value: ${{ steps.keys.outputs.cas-key || steps.plan.outputs.cas-key }}
+  cas-lock-prefix:
+    description: "Restore prefix for the same toolchain and lock files (any UTC bucket)."
+    value: ${{ steps.keys.outputs.cas-lock-prefix }}
+  cas-restore-prefix:
+    description: "Restore prefix for the same toolchain (any lock files)."
+    value: ${{ steps.keys.outputs.cas-restore-prefix }}
+  git-key:
+    value: ${{ steps.keys.outputs.git-key || steps.plan.outputs.git-key }}
+  cas-dir:
+    value: ${{ steps.keys.outputs.cas-dir || steps.plan.outputs.cas-dir }}
+  git-dir:
+    value: ${{ steps.keys.outputs.git-dir || steps.plan.outputs.git-dir }}
+  key-source:
+    description: "`pionc` (pionc cache key) or `builtin`."
+    value: ${{ steps.keys.outputs.key-source }}
+  cas-hit:
+    value: ${{ steps.hits.outputs.cas-hit }}
+  git-hit:
+    value: ${{ steps.hits.outputs.git-hit }}
+  save-cas:
+    value: ${{ steps.plan.outputs.save-cas }}
+  save-git:
+    value: ${{ steps.plan.outputs.save-git }}
+  skip-reason:
+    value: ${{ steps.plan.outputs.skip-reason }}
+
+runs:
+  using: composite
+  steps:
+    - name: Check mode
+      shell: bash
+      env:
+        PION_SETUP_IN_MODE: ${{ inputs.mode }}
+      run: |
+        case "$PION_SETUP_IN_MODE" in
+          fetch|restore|save) ;;
+          *) echo "::error title=setup-pion::mode must be fetch, restore or save (got '$PION_SETUP_IN_MODE')"; exit 1 ;;
+        esac
+
+    # Fail-open: every failure (no Python included) is `toolchain-hit=false`, never a failed step.
+    - name: Fetch the prebuilt Pion toolchain
+      id: fetch
+      if: inputs.mode == 'fetch'
+      shell: bash
+      env:
+        PION_SETUP_IN_PION_REV: ${{ inputs.pion-rev }}
+        PION_SETUP_IN_TOOLCHAIN_DIR: ${{ inputs.toolchain-dir }}
+        PION_SETUP_IN_PLATFORM: ${{ inputs.platform }}
+        PION_SETUP_IN_REPO_URL: ${{ inputs.repo-url }}
+        PION_SETUP_IN_TOOLCHAIN_SHA256: ${{ inputs.toolchain-sha256 }}
+        PION_SETUP_IN_FETCH_TIMEOUT_S: ${{ inputs.fetch-timeout-s }}
+        PION_SETUP_IN_SELF_TEST: ${{ inputs.self-test }}
+        PION_SETUP_IN_SELF_TEST_TIMEOUT_S: ${{ inputs.self-test-timeout-s }}
+        PION_SETUP_IN_ADD_TO_PATH: ${{ inputs.add-to-path }}
+      run: |
+        PY=""
+        for cand in python3 python; do
+          # Windows runners ship a WindowsApps python3.exe Store stub that `command -v` finds but cannot run.
+          if command -v "$cand" >/dev/null 2>&1 && "$cand" -c 'import sys; raise SystemExit(0 if sys.version_info[0] >= 3 else 1)' >/dev/null 2>&1; then
+            PY="$cand"; break
+          fi
+        done
+        if [ -z "$PY" ] || ! "$PY" "$GITHUB_ACTION_PATH/setup-pion-ci.py" fetch; then
+          echo "::warning title=setup-pion: no prebuilt toolchain::the fetch helper could not run; the caller's source bootstrap takes over"
+          printf 'toolchain-hit=false\ntoolchain-source=none\nmiss-reason=fetch helper failed\n' >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Compute Pion cache keys
+      id: keys
+      if: inputs.mode == 'restore'
+      shell: bash
+      env:
+        PION_SETUP_IN_PIONC: ${{ inputs.pionc }}
+        PION_SETUP_IN_RT_LIB: ${{ inputs.rt-lib }}
+        PION_SETUP_IN_PION_ID: ${{ inputs.pion-id }}
+        PION_SETUP_IN_SLOT: ${{ inputs.slot }}
+        PION_SETUP_IN_PREFIX: ${{ inputs.prefix }}
+        PION_SETUP_IN_REFRESH_HOURS: ${{ inputs.refresh-hours }}
+        PION_SETUP_IN_LOCKS: ${{ inputs.locks }}
+        PION_SETUP_IN_CC: ${{ inputs.cc }}
+        PION_SETUP_IN_CAS_DIR: ${{ inputs.cas-dir }}
+        PION_SETUP_IN_GIT_DIR: ${{ inputs.git-dir }}
+        PION_SETUP_IN_WIN_UNZIP_SHIM: ${{ inputs.win-unzip-shim }}
+      run: |
+        PY=""
+        for cand in python3 python; do
+          # Windows runners ship a WindowsApps python3.exe Store stub that `command -v` finds but cannot run.
+          if command -v "$cand" >/dev/null 2>&1 && "$cand" -c 'import sys; raise SystemExit(0 if sys.version_info[0] >= 3 else 1)' >/dev/null 2>&1; then
+            PY="$cand"; break
+          fi
+        done
+        if [ -z "$PY" ]; then echo "::error title=setup-pion::python3 not found"; exit 1; fi
+        "$PY" "$GITHUB_ACTION_PATH/setup-pion-ci.py" restore
+
+    - name: Restore Pion git dependency cache
+      id: git-cache
+      if: inputs.mode == 'restore'
+      uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      with:
+        path: ${{ steps.keys.outputs.git-dir }}
+        key: ${{ steps.keys.outputs.git-key }}
+        restore-keys: ${{ steps.keys.outputs.git-restore-prefix }}
+
+    - name: Restore Pion CAS
+      id: cas-cache
+      if: inputs.mode == 'restore'
+      uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      with:
+        path: ${{ steps.keys.outputs.cas-dir }}
+        key: ${{ steps.keys.outputs.cas-key }}
+        restore-keys: |
+          ${{ steps.keys.outputs.cas-lock-prefix }}
+          ${{ steps.keys.outputs.cas-restore-prefix }}
+
+    - name: Record cache hits
+      id: hits
+      if: inputs.mode == 'restore'
+      shell: bash
+      env:
+        PION_SETUP_CAS_HIT_RAW: ${{ steps.cas-cache.outputs.cache-hit }}
+        PION_SETUP_GIT_HIT_RAW: ${{ steps.git-cache.outputs.cache-hit }}
+      run: |
+        PY=""
+        for cand in python3 python; do
+          # Windows runners ship a WindowsApps python3.exe Store stub that `command -v` finds but cannot run.
+          if command -v "$cand" >/dev/null 2>&1 && "$cand" -c 'import sys; raise SystemExit(0 if sys.version_info[0] >= 3 else 1)' >/dev/null 2>&1; then
+            PY="$cand"; break
+          fi
+        done
+        if [ -z "$PY" ]; then echo "::error title=setup-pion::python3 not found"; exit 1; fi
+        "$PY" "$GITHUB_ACTION_PATH/setup-pion-ci.py" record-hits
+
+    - name: Plan and pack Pion cache save
+      id: plan
+      if: inputs.mode == 'save'
+      shell: bash
+      env:
+        PION_SETUP_IN_PIONC: ${{ inputs.pionc }}
+        PION_SETUP_IN_DEFAULT_BRANCH: ${{ inputs.default-branch }}
+        PION_SETUP_IN_SAVE_ON_PR: ${{ inputs.save-on-pr }}
+        PION_SETUP_IN_JOB_TIMEOUT_S: ${{ inputs.job-timeout-s }}
+        PION_SETUP_IN_SAVE_RESERVE_S: ${{ inputs.save-reserve-s }}
+        PION_SETUP_IN_DROP_SSA: ${{ inputs.drop-ssa }}
+        PION_SETUP_IN_DROP_TESTBIN: ${{ inputs.drop-testbin }}
+        PION_SETUP_IN_DROP_BIN: ${{ inputs.drop-bin }}
+        PION_SETUP_IN_MAX_MB: ${{ inputs.max-mb }}
+        PION_SETUP_IN_WORKING_SET: ${{ inputs.working-set }}
+      run: |
+        PY=""
+        for cand in python3 python; do
+          # Windows runners ship a WindowsApps python3.exe Store stub that `command -v` finds but cannot run.
+          if command -v "$cand" >/dev/null 2>&1 && "$cand" -c 'import sys; raise SystemExit(0 if sys.version_info[0] >= 3 else 1)' >/dev/null 2>&1; then
+            PY="$cand"; break
+          fi
+        done
+        if [ -z "$PY" ]; then echo "::error title=setup-pion::python3 not found"; exit 1; fi
+        "$PY" "$GITHUB_ACTION_PATH/setup-pion-ci.py" save
+
+    - name: Save Pion git dependency cache
+      if: inputs.mode == 'save' && steps.plan.outputs.save-git == 'true'
+      continue-on-error: true
+      uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      with:
+        path: ${{ steps.plan.outputs.git-dir }}
+        key: ${{ steps.plan.outputs.git-key }}
+
+    - name: Save Pion CAS
+      if: inputs.mode == 'save' && steps.plan.outputs.save-cas == 'true'
+      continue-on-error: true
+      uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      with:
+        path: ${{ steps.plan.outputs.cas-dir }}
+        key: ${{ steps.plan.outputs.cas-key }}

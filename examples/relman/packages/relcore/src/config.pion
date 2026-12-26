@@ -1,0 +1,194 @@
+///| The config file, in its one form: top-level `key = "value"` lines (a
+///| TOML subset), keys bare (`[A-Za-z0-9_-]+`), values strings. That is
+///| exactly what `config set` writes, and the only form relman reads or
+///| changes: no tables, no dotted or quoted keys, no other value types, no
+///| comments. Anything else is refused and the file left as it is, so a
+///| change of one key can never rewrite another, and two different keys can
+///| never be taken for one.
+import "toml"
+import "strs"
+import "slices"
+
+/// A config file's entries, in file order.
+pub struct ConfigDoc {
+  entries : Array[(String, String)]
+}
+
+/// No entries (a missing file, or one of zero bytes).
+pub fn empty_config() -> ConfigDoc {
+  ConfigDoc::{ entries: [] }
+}
+
+/// Whether `k` is a bare key: one or more of `A-Z a-z 0-9 _ -`.
+pub fn is_bare_key(k : String) -> Bool {
+  if k.length() == 0 {
+    return false
+  }
+  let mut i = 0
+  while i < k.length() {
+    let c = k.code_unit_at(i)
+    if !(c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c == 95 || c == 45) {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+/// Parses a config file. Only a file of zero bytes is empty; any other text
+/// must be top-level bare keys with string values and must be exactly what
+/// writing those entries gives back (so nothing in it could be lost or
+/// changed by a rewrite); else an error, and nothing is read from it.
+pub fn parse_config(text : String) -> Result[ConfigDoc, String] {
+  if text.length() == 0 {
+    return Ok(empty_config())
+  }
+  let doc = match toml::parse(text) {
+    Ok(v) => v
+    Err(e) => return Err(toml_error(e))
+  }
+  let out : Array[(String, String)] = []
+  match doc {
+    toml::TomlValue::Table(es) => {
+      for e in es {
+        if !is_bare_key(e.0) {
+          return Err(NOT_FLAT + " (the key " + e.0 + ")")
+        }
+        match e.1 {
+          toml::TomlValue::Str(s) => out.push((e.0, s))
+          _ => return Err(NOT_FLAT + " (the value of " + e.0 + ")")
+        }
+      }
+    }
+    _ => return Err(NOT_FLAT)
+  }
+  let c = ConfigDoc::{ entries: out }
+  if render_config(c)? != text {
+    return Err(NOT_FLAT + " (comments, spacing or quoting other than relman writes)")
+  }
+  Ok(c)
+}
+
+let NOT_FLAT : String = "not relman's config form: top-level `key = \"value\"` lines, bare keys, string values, as `config set` writes them; change it by hand or start from an empty file"
+
+/// `line:col: message` (toml 0.2.3's `TomlError` has no `to_string` and no
+/// `#into String`, so each caller formats it).
+fn toml_error(e : toml::TomlError) -> String {
+  e.line.to_string() + ":" + e.col.to_string() + ": " + e.message
+}
+
+/// The value of `key`, if set.
+pub fn config_get(c : ConfigDoc, key : String) -> Option[String] {
+  for e in c.entries {
+    if e.0 == key {
+      return Some(e.1)
+    }
+  }
+  None
+}
+
+/// The document with `key` set to `value` (in place when it is there, else
+/// at the end). A key that is not bare, or a key or value that is not
+/// well-formed UTF-8 (a command line can carry any bytes), is refused.
+pub fn config_set(c : ConfigDoc, key : String, value : String) -> Result[ConfigDoc, String] {
+  if !is_bare_key(key) {
+    return Err("a key holds only letters, digits, '_' and '-'")
+  }
+  if !strs::is_valid_utf8(value) {
+    return Err("the value must be valid UTF-8")
+  }
+  let out : Array[(String, String)] = []
+  let mut done = false
+  for e in c.entries {
+    if e.0 == key {
+      out.push((key, value))
+      done = true
+    } else {
+      out.push(e)
+    }
+  }
+  if !done {
+    out.push((key, value))
+  }
+  Ok(ConfigDoc::{ entries: out })
+}
+
+/// The document without `key`; whether it was there.
+pub fn config_unset(c : ConfigDoc, key : String) -> (ConfigDoc, Bool) {
+  let out : Array[(String, String)] = []
+  let mut found = false
+  for e in c.entries {
+    if e.0 == key {
+      found = true
+    } else {
+      out.push(e)
+    }
+  }
+  (ConfigDoc::{ entries: out }, found)
+}
+
+/// Every entry, sorted by key.
+pub fn config_list(c : ConfigDoc) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  for e in c.entries {
+    out.push(e)
+  }
+  slices::sort_by(out, fn(a : (String, String), b : (String, String)) -> Int { strs::compare(a.0, b.0) })
+  out
+}
+
+/// The file's text for `c` (zero bytes when it has no entries).
+pub fn render_config(c : ConfigDoc) -> Result[String, String] {
+  if c.entries.length() == 0 {
+    return Ok("")
+  }
+  let es : Array[(String, toml::TomlValue)] = []
+  for e in c.entries {
+    es.push((e.0, toml::TomlValue::Str(e.1)))
+  }
+  match toml::stringify(toml::TomlValue::Table(es)) {
+    Ok(t) => Ok(t)
+    Err(e) => Err(toml_error(e))
+  }
+}
+
+/// The new file text for `after`, an edit of `before` that changed only
+/// `key`, checked before anything is written: the text parses back (in the
+/// one form) to exactly the entries of `before` but `key`, with their
+/// values, plus `key` as `after` has it (or without it) — keys and values
+/// compared as strings, none lost, changed or added. Else an error, and
+/// nothing is written.
+pub fn render_edit(before : ConfigDoc, after : ConfigDoc, key : String) -> Result[String, String] {
+  let text = render_config(after)?
+  let again = parse_config(text)?
+  let want : Array[(String, String)] = []
+  for e in before.entries {
+    if e.0 != key {
+      want.push(e)
+    }
+  }
+  match config_get(after, key) {
+    Some(v) => want.push((key, v))
+    None => ()
+  }
+  let got = again.entries
+  let mut same = got.length() == want.length()
+  for w in want {
+    let mut n = 0
+    for g in got {
+      if g.0 == w.0 {
+        n = n + 1
+        if g.1 != w.1 {
+          same = false
+        }
+      }
+    }
+    if n != 1 {
+      same = false
+    }
+  }
+  if !same {
+    return Err("the new config would not hold exactly the old entries and this change; nothing was changed")
+  }
+  Ok(text)
+}

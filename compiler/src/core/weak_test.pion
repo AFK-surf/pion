@@ -1,0 +1,883 @@
+///|
+fn wk_diags(src : String) -> Array[Diagnostic] {
+  let (_, _, ds) = check_one(src)
+  ds
+}
+
+///|
+fn wk_ok(label : String, src : String) -> Unit {
+  let ds = wk_diags(src)
+  assert_true(ds.length() == 0, label + ": " + check_result_to_json(ds))
+}
+
+///|
+fn wk_one(label : String, src : String, code : String, line : Int, needle : String) -> Unit {
+  let ds = wk_diags(src)
+  let js = check_result_to_json(ds)
+  assert_true(ds.length() == 1, label + " expects one diagnostic: " + js)
+  assert_true(ds[0].code == code && ds[0].line == line, label + ": " + js)
+  assert_true(str_contains(js, needle), label + " lacks `" + needle + "`: " + js)
+}
+
+///|
+test "weak: inference, explicit type arguments, #no_io / #render_thread" {
+  wk_ok(
+    "api",
+    "struct Node { id : Int, mut parent : Weak[Node] }\n" +
+    "#no_io\n" +
+    "pub fn f(n : Node) -> Bool {\n" +
+    "  let s : Strong[Node] = Strong::new(n)\n" +
+    "  let s2 = Strong::new(1)\n" +
+    "  let i : Int = s2.get()\n" +
+    "  let w : Weak[Node] = s.downgrade()\n" +
+    "  let e : Weak[Node] = Weak::empty()\n" +
+    "  let e2 = Weak::empty() as Weak[Array[Node]]\n" +
+    "  let s3 = Strong::new(None) as Strong[Option[Int]]\n" +
+    "  let o : Option[Option[Int]] = s3.downgrade().upgrade()\n" +
+    "  n.parent = e\n" +
+    "  w.is_alive() && e2.upgrade() is None && i == 1 && o is Some(None)\n" +
+    "}\n" +
+    "#render_thread\n" +
+    "pub fn g(w : Weak[Node]) -> Int { match w.upgrade() { Some(n) => n.id; None => 0 } }\n" +
+    "pub fn h() -> Node { Node::{ id: 1, parent: Weak::empty() } }\n" +
+    "pub fn k(s : Strong[String]) -> Bool {\n" +
+    "  let mut w = Weak::empty()\n" +
+    "  w = s.downgrade()\n" +
+    "  w.is_alive()\n" +
+    "}\n",
+  )
+}
+
+///|
+test "weak: wrong arity, argument types, unknown members, unresolved T" {
+  wk_one("new arity", "pub fn f() -> Unit {\n  let _ : Strong[Int] = Strong::new()\n}\n", "E_ARITY_MISMATCH", 2, "expects 1 argument")
+  wk_one("empty arity", "pub fn f() -> Unit {\n  let _ : Weak[Int] = Weak::empty(1)\n}\n", "E_ARITY_MISMATCH", 2, "expects 0 arguments")
+  wk_one("named", "pub fn f() -> Unit {\n  let _ = Strong::new(v=1)\n}\n", "E_TYPE_MISMATCH", 2, "does not accept named argument")
+  wk_one("value type", "pub fn f() -> Unit {\n  let _ : Strong[Int] = Strong::new(\"a\")\n}\n", "E_TYPE_MISMATCH", 2, "Strong[Int]")
+  wk_one("explicit type", "pub fn f() -> Unit {\n  let _ = Strong::new(\"a\") as Strong[Int]\n}\n", "E_TYPE_MISMATCH", 2, "Strong[String]")
+  wk_one("type args", "pub fn f(s : Strong) -> Unit { ignore(s) }\n", "E_ARITY_MISMATCH", 1, "expects 1 type argument")
+  wk_one("method args", "pub fn f(s : Strong[Int]) -> Int {\n  s.get(1)\n}\n", "E_ARITY_MISMATCH", 2, "takes no arguments")
+  wk_one("strong is not weak", "pub fn f(s : Strong[Int]) -> Weak[Int] {\n  s\n}\n", "E_TYPE_MISMATCH", 1, "Weak[Int]")
+  assert_true(wk_diags("pub fn f(w : Weak[Int]) -> Int {\n  w.get()\n}\n").length() > 0, "Weak has no get")
+  assert_true(wk_diags("pub fn f() -> Unit {\n  Weak::new(1)\n}\n").length() > 0, "no Weak::new")
+  wk_one("unresolved", "pub fn f() -> Bool {\n  let w = Weak::empty()\n  true\n}\n", "E_MISSING_TYPE", 2, "`w`")
+}
+
+///|
+test "weak: handles never cross threads, not even with move" {
+  let spawn_src = fn(ty : String, use_ : String) -> String {
+    "struct Holder { h : Option[Weak[Int]] }\n" +
+    "enum Msg { None1; One(Array[Holder]) }\n" +
+    "pub fn f(world : World, x : " + ty + ") -> Unit {\n" +
+    "  scope(world, fn(s : Scope) -> Unit {\n" +
+    "    spawn(s, fn() -> Unit {\n" +
+    "      let y = " + use_ + "\n" +
+    "      ignore(y)\n" +
+    "    })\n" +
+    "  })\n" +
+    "}\n"
+  }
+  wk_one("spawn strong", spawn_src("Strong[Int]", "x"), "E_NOT_SEND", 6, "belong to one thread")
+  wk_one("spawn weak", spawn_src("Weak[Int]", "x"), "E_NOT_SEND", 6, "belong to one thread")
+  wk_one("spawn move", spawn_src("Weak[Int]", "move x"), "E_NOT_SEND", 6, "belong to one thread")
+  wk_one("spawn nested move", spawn_src("Msg", "move x"), "E_NOT_SEND", 6, "belong to one thread")
+  wk_one("spawn ImmArray", spawn_src("ImmArray[Strong[Int]]", "x"), "E_NOT_SEND", 6, "belong to one thread")
+  wk_ok("spawn move of plain data", "pub fn f(world : World) -> Unit {\n  let x : Array[Int] = [1, 2]\n  scope(world, fn(s : Scope) -> Unit {\n    spawn(s, fn() -> Unit {\n      let y = move x\n      ignore(y)\n    })\n  })\n}\n")
+  let send_src = fn(arg : String) -> String {
+    "pub fn f(ch : Channel[Strong[Int]], x : Strong[Int]) -> Unit {\n  let _ = ch.send(" + arg + ")\n}\n"
+  }
+  wk_one("channel type", send_src("x"), "E_NOT_SEND", 1, "Channel")
+  wk_one("channel type, move", send_src("move x"), "E_NOT_SEND", 1, "Channel")
+  wk_one("mutex type", "pub fn f(m : Mutex[Array[Weak[Int]]]) -> Unit { ignore(m) }\n", "E_NOT_SEND", 1, "Mutex")
+  wk_one("mutex", "pub fn f(x : Weak[Int]) -> Unit {\n  let m = Mutex::new([x])\n  ignore(m)\n}\n", "E_NOT_SEND", 2, "Mutex")
+  wk_one("top-level let", "let REG : Array[Weak[Int]] = []\n", "E_NOT_SEND", 1, "visible to every thread")
+  wk_one("val struct", "pub val struct V {\n  w : Weak[Int]\n}\n", "E_NOT_SEND", 2, "Weak[Int]")
+  wk_ok("ImmArray on one thread", "pub fn f(x : Weak[Int]) -> Int {\n  let a : ImmArray[Weak[Int]] = [x]\n  a.length()\n}\n")
+}
+
+///|
+/// `body` inside a function that also owns `w : Weak[Int]`, `wk_fn` (named function),
+/// and takes an unknown closure, a `dyn` value and a generic value.
+fn wk_cross(body : String) -> String {
+  "trait Run { fn run(self : Self) -> Int }\n" +
+  "fn wk_fn() -> Unit { () }\n" +
+  "fn mk(w : Weak[Int]) -> () -> Unit { fn() -> Unit { ignore(w.is_alive()) } }\n" +
+  "struct Cb { f : () -> Unit }\n" +
+  "pub fn go[T](world : World, w : Weak[Int], unk : () -> Unit, dy : dyn Run, gen : T, cb : Cb) -> Unit {\n" +
+  "  let n = 3\n" +
+  "  let safe = fn() -> Unit { ignore(n) }\n" +
+  "  let safe2 = fn() -> Unit { safe() }\n" +
+  "  let bad = fn() -> Unit { ignore(w.is_alive()) }\n" +
+  "  let bad2 = fn() -> Unit { bad() }\n" +
+  "  scope(world, fn(s : Scope) -> Unit { " + body + " })\n" +
+  "  ignore(w)\n" +
+  "}\n"
+}
+
+///|
+test "weak: function values, dyn and generic values that may hide a handle stay local" {
+  let ok = [
+    "spawn(s, safe)", "spawn(s, move safe2)", "spawn(s, wk_fn)",
+    "spawn(s, fn() -> Unit { let g = move safe; g() })",
+    "let ch : Channel[() -> Unit] = Channel::new(1); let _ = ch.send(move safe)",
+    "let m = Mutex::new(move safe); m.set(wk_fn)",
+  ]
+  let bad = [
+    "spawn(s, bad)", "spawn(s, move bad2)", "spawn(s, unk)", "spawn(s, mk(w))", "spawn(s, cb.f)",
+    "spawn(s, fn() -> Unit { let g = move bad; g() })",
+    "spawn(s, fn() -> Unit { let g = move unk; g() })",
+    "spawn(s, fn() -> Unit { let g = move dy; ignore(g) })",
+    "spawn(s, fn() -> Unit { let g = move gen; ignore(g) })",
+    "spawn(s, fn() -> Unit { let g = move cb; ignore(g) })",
+    "let ch : Channel[() -> Unit] = Channel::new(1); let _ = ch.send(move bad)",
+    "let ch : Channel[() -> Unit] = Channel::new(1); let _ = ch.send(move unk)",
+    "let ch : Channel[T] = Channel::new(1); let _ = ch.send(move gen)",
+    "let ch : Channel[dyn Run] = Channel::new(1); let _ = ch.send(move dy)",
+    "let m = Mutex::new(move bad); ignore(m)", "let m = Mutex::new(gen); ignore(m)",
+    "let m = Mutex::new(dy); ignore(m)", "let m = Mutex::new(move safe); m.set(bad)",
+    "let m : Mutex[Option[() -> Unit]] = Mutex::new(None); ignore(m)",
+  ]
+  let mut i = 0
+  while i < ok.length() {
+    wk_ok(ok[i], wk_cross(ok[i]))
+    i = i + 1
+  }
+  i = 0
+  while i < bad.length() {
+    let ds = wk_diags(wk_cross(bad[i]))
+    let js = check_result_to_json(ds)
+    assert_true(ds.length() >= 1 && ds[0].code == "E_NOT_SEND" && ds[0].line == 11, bad[i] + ": " + js)
+    i = i + 1
+  }
+  // Without handles, known Send closures and fresh containers remain legal.
+  // The ownership check still rejects unconstrained generic parameters.
+  let plain = [
+    "pub fn b(world : World) -> Unit { let f = fn() -> Unit { () }; scope(world, fn(s : Scope) -> Unit { spawn(s, move f) }) }\n",
+    "pub fn d() -> Int { let m = Mutex::new([]); m.with_lock(fn(v : Array[Int]) -> Unit { v.push(1) }); 0 }\n",
+  ]
+  i = 0
+  while i < plain.length() {
+    wk_ok(plain[i], plain[i])
+    i = i + 1
+  }
+}
+
+///|
+test "weak: open Mutex / Channel element types cannot smuggle a handle" {
+  let srcs = [
+    "let m = Mutex::new([]); m.lock().push(w); ignore(m)",
+    "let m = Mutex::new(None); m.set(Some(w)); ignore(m)",
+    "let m = Mutex::new(Map([])); ignore((m, w))",
+    "let ch = Channel::new(1); ignore((ch, w))",
+  ]
+  let mut i = 0
+  while i < srcs.length() {
+    let ds = wk_diags("pub fn f(w : Weak[Int]) -> Unit {\n  " + srcs[i] + "\n}\n")
+    let js = check_result_to_json(ds)
+    assert_true(ds.length() >= 1 && ds[0].code == "E_MISSING_TYPE", srcs[i] + ": " + js)
+    i = i + 1
+  }
+  wk_ok("literal holes", "pub fn f(w : Weak[Int]) -> Bool {\n  let m : Mutex[Option[Int]] = Mutex::new(None)\n  m.set(None)\n  let ch : Channel[Option[Int]] = Channel::new(1)\n  let _ = ch.send(None)\n  w.is_alive()\n}\n")
+  wk_ok("annotated", "pub fn f(w : Weak[Int]) -> Bool {\n  let m : Mutex[Array[Int]] = Mutex::new([])\n  m.with_lock(fn(xs : Array[Int]) -> Unit { xs.push(1) })\n  w.is_alive()\n}\n")
+}
+
+///|
+test "weak: closures over containers filled in later, private fields, foreign mutexes" {
+  let late = [
+    "let xs = []; let f = fn() -> Unit { ignore(xs.length()) }; xs.push(w); let m = Mutex::new(move f); ignore(m)",
+    "let mp = Map([]); let f = fn() -> Unit { ignore(mp.length()) }; mp.set(\"k\", w); let ch : Channel[() -> Unit] = Channel::new(1); ignore(ch.send(move f))",
+  ]
+  let mut i = 0
+  while i < late.length() {
+    wk_one(late[i], "pub fn f(w : Weak[Int]) -> Unit {\n  " + late[i] + "\n}\n", "E_NOT_SEND", 2, "`Strong` / `Weak` handles belong to one thread")
+    i = i + 1
+  }
+  wk_ok("annotated container", "pub fn f(w : Weak[Int]) -> Unit {\n  let xs : Array[Int] = []\n  xs.push(1)\n  let f = fn() -> Unit { let local = move xs; ignore(local.length()) }\n  let m = Mutex::new(move f)\n  ignore((m, w))\n}\n")
+
+  let dep = rx_t_check(
+    "xplib",
+    "struct SecretW { w : Weak[Int] }\nenum SecretE { E1(SecretW); E0 }\npub struct OuterW { inner : SecretW }\npub struct OuterE { inner : Array[SecretE] }\n" +
+    "pub struct Fine { x : Int }\npub fn mk() -> OuterW { OuterW::{ inner: SecretW::{ w: Weak::empty() } } }\n",
+    [],
+  )
+  assert_true(dep.diagnostics.length() == 0, check_result_to_json(dep.diagnostics))
+  let cross = fn(body : String) -> String {
+    let cr = rx_t_check("xpapp", "import \"xplib\"\n" + body, [imported_pkg_new("xplib", dep.tc)])
+    check_result_to_json(cr.diagnostics)
+  }
+  let bad = [
+    "let O : Option[xplib::OuterW] = None\n", "let O : Option[xplib::OuterE] = None\n",
+    "pub fn f(ch : Channel[xplib::OuterW]) -> Unit { ignore(ch) }\n",
+    "pub fn f() -> Unit { let m = Mutex::new(xplib::mk()); ignore(m) }\n",
+  ]
+  i = 0
+  while i < bad.length() {
+    assert_true(str_contains(cross(bad[i]), "E_NOT_SEND"), bad[i] + cross(bad[i]))
+    i = i + 1
+  }
+  assert_true(!str_contains(cross("let O : Option[xplib::Fine] = None\n"), "E_NOT_SEND"), "plain import")
+
+  let locks = rx_t_check("locks", "pub fn mk() -> Mutex[Array[() -> Unit]] { Mutex::new([]) }\npub fn ints() -> Mutex[Array[Int]] { Mutex::new([]) }\n", [])
+  assert_true(locks.diagnostics.length() == 0, check_result_to_json(locks.diagnostics))
+  let use_lock = fn(body : String) -> String {
+    let cr = rx_t_check("app", "import \"locks\"\npub fn f(w : Weak[Int]) -> Unit { " + body + "; ignore(w) }\n", [imported_pkg_new("locks", locks.tc)])
+    check_result_to_json(cr.diagnostics)
+  }
+  let l1 = use_lock("locks::mk().lock().push(fn() -> Unit { ignore(w.is_alive()) })")
+  let l2 = use_lock("locks::mk().with_lock(fn(xs : Array[() -> Unit]) -> Unit { xs.push(fn() -> Unit { ignore(w.is_alive()) }) })")
+  let l3 = use_lock("locks::ints().with_lock(fn(xs : Array[Int]) -> Unit { xs.push(1) }); locks::ints().with_lock(fn(xs : Array[Int]) -> Unit { xs.push(2) })")
+  assert_true(str_contains(l1, "E_NOT_SEND") && str_contains(l2, "E_NOT_SEND"), l1 + l2)
+  assert_true(!str_contains(l3, "\"code\""), l3)
+}
+
+///|
+test "weak: recursive generics that grow their argument terminate" {
+  wk_ok("no handle", "struct Grow[T] { v : Int, next : Option[Grow[Array[T]]] }\nlet G : Option[Grow[Int]] = None\npub fn f() -> Bool { G is None }\n")
+  wk_one("handle in another field", "struct Grow[T] { next : Option[Grow[Array[T]]], w : Option[Weak[Int]] }\nlet G : Option[Grow[Int]] = None\n", "E_NOT_SEND", 2, "visible to every thread")
+  wk_one("handle in an argument", "struct Grow[T] { next : Option[Grow[Array[T]]] }\nlet G : Option[Grow[Weak[Int]]] = None\n", "E_NOT_SEND", 2, "visible to every thread")
+}
+
+///|
+test "weak: #into converters over generic handles lower" {
+  let ssa = counted_emit(
+    "trait Len { fn len(self : Self) -> Int }\n" +
+    "impl Len for String { fn len(self : String) -> Int { self.length() } }\n" +
+    "struct Tag { n : Int }\n" +
+    "#into\npub fn Tag::from_strong[T : Len](s : Strong[T]) -> Tag { Tag::{ n: s.get().len() } }\n" +
+    "struct Tag2 { n : Int }\n" +
+    "#into\npub fn Tag2::from_weak[T : Len](w : Weak[T]) -> Tag2 { match w.upgrade() { Some(v) => Tag2::{ n: v.len() }; None => Tag2::{ n: 0 } } }\n" +
+    "fn a(into t : Tag) -> Int { t.n }\nfn b(into t : Tag2) -> Int { t.n }\n" +
+    "pub fn f(s : Strong[String]) -> Int { a(s) + b(s.downgrade()) }\n",
+  )
+  assert_true(str_contains(ssa, "$pion_"), ssa)
+}
+
+///|
+test "weak: imported aliases, index expressions and diagnostics keep the user's names" {
+  let m = rx_t_check(
+    "m",
+    "pub fn empty() -> Int { 4 }\npub let table : Int = 1\npub struct P { pub x : Int }\n",
+    [],
+  )
+  let arr = rx_t_check("arr", "pub let empty : Array[(Int) -> Int] = [fn(x) { x }]\npub let IDX : Int = 0\n", [])
+  assert_true(m.diagnostics.length() == 0 && arr.diagnostics.length() == 0, "deps")
+  let ok = fn(label : String, dep : String, cp : CheckedPackage, src : String) -> Unit {
+    let cr = rx_t_check("app", src, [imported_pkg_new(dep, cp.tc)])
+    assert_true(cr.diagnostics.length() == 0, label + ": " + check_result_to_json(cr.diagnostics))
+  }
+  ok("alias call", "m", m, "import \"m\" as Weak\npub fn f() -> Int { Weak::empty() + Weak::table }\n")
+  ok("alias index", "arr", arr, "import \"arr\" as Weak\npub fn f() -> Int { let g = Weak::empty[0]; g(1) }\n")
+  ok("alias index call", "arr", arr, "import \"arr\" as Weak\npub fn f() -> Int { Weak::empty[0](1) }\n")
+  ok("alias composite index", "arr", arr, "import \"arr\" as Weak\nlet I : Int = 0\npub fn f() -> Int { Weak::empty[I + 0](1) + Weak::empty[(0)](1) + Weak::empty[(I)](1) }\n")
+  ok("alias constant index call", "arr", arr, "import \"arr\" as Weak\nlet I : Int = 0\npub fn f() -> Int { Weak::empty[I](1) }\n")
+  let idx_dep = rx_t_check("arr2", "pub let empty : Array[(Int) -> Int] = [fn(x) { x }]\npub fn index() -> Int { 0 }\n", [])
+  ok("alias call index", "arr2", idx_dep, "import \"arr2\" as Weak\npub fn f() -> Int { let idx = 0; Weak::empty[Weak::index()](4) + Weak::empty[idx](4) }\n")
+  let nested = rx_t_check("arr3", "pub let empty : Array[(Int) -> Int] = [fn(x) { x }, fn(x) { x + 1 }]\n", [])
+  let src = "import \"arr3\" as Weak\npub fn f(i : Int, idx : Array[Array[Int]]) -> Int { let g = fn() -> Int { Weak::empty[i](4) }; g() + Weak::empty[idx[i][0]](4) }\n"
+  ok("captured and nested index", "arr3", nested, src)
+  let cr = rx_t_check("app", src, [imported_pkg_new("arr3", nested.tc)])
+  assert_true(emit_qbe_package_with_tc(cr.pkg, cr.tc, true).ssa.length() > 0, "captured index lowers")
+  assert_true(wk_diags("pub fn f() -> Bool { Weak::empty[Int]().is_alive() }\n").length() > 0, "calls take no type arguments")
+  wk_ok("lower-case type parameter", "pub fn wrap[t](x : t) -> Strong[t] { Strong::new(x) as Strong[t] }\n")
+  // A type parameter named like a handle does not make the package use handles.
+  let own_param = "pub fn id[Weak](x : Weak) -> Weak { x }\npub fn cell(x : Int) -> Mutex[Int] { Mutex::new(x) }\n"
+  wk_ok("type parameter named Weak", own_param)
+  assert_true(parse_source("a.pion", own_param).file.handle_mask == 0, "bare Weak is no handle")
+  assert_true(parse_source("b.pion", "pub fn g[T](x : Weak[T]) -> Unit { ignore(x) }\n").file.handle_mask == 2, "Weak[T] is")
+  let js = check_result_to_json(wk_diags("pub fn f() -> Unit {\n  let _ = Strong::new(\"a\") as Strong[Int]\n}\n"))
+  assert_true(!str_contains(js, "__h"), js)
+}
+
+///|
+test "weak: handle use is part of the signature even when only bodies mention it" {
+  let plain = parse_package("p", ["p.pion"], ["pub fn f() -> Int { 1 }\npub fn a() -> Int { 1 }\npub fn b() -> Int { 1 }\npub fn c() -> Int { 1 }\n"])
+  let body = parse_package("p", ["p.pion"], ["pub fn f() -> Int { Strong::new(1).get() }\npub fn a() -> Int { 1 }\npub fn b() -> Int { 1 }\npub fn c() -> Int { 1 }\n"])
+  let own = parse_package("p", ["p.pion"], ["struct Strong { v : Int }\nfn Strong::new(v : Int) -> Strong { Strong::{ v: v } }\npub fn f() -> Int { Strong::new(1).v }\n"])
+  assert_true(pkg_handle_mask(plain) == 0 && pkg_handle_mask(body) == 1 && pkg_handle_mask(own) == 0, "masks")
+  assert_true(emit_pionsig(plain) != emit_pionsig(body) && emit_all_sigs(plain) != emit_all_sigs(body), "signatures differ")
+  let stub = emit_pion_stub(body)
+  assert_true(pkg_handle_mask(parse_package("p", ["p.pionstub"], [stub])) == 1, stub)
+  match parse_pionsig(emit_pionsig(body)) {
+    Ok(ps) => assert_true(ps.entries.length() == 4, "marker is not an entry")
+    Err(e) => assert_true(false, e)
+  }
+  // Per-file stubs and signatures of the incremental path carry it too, and the
+  // merged unit signature matches the full one.
+  let f0 = body.files[0]
+  assert_true(parse_source("p.pion", emit_file_stub(f0)).file.handle_mask == 1, emit_file_stub(f0))
+  assert_true(parse_source("p.pion", emit_file_stub(plain.files[0])).file.handle_mask == 0, "plain file")
+  let merged = fn(p : Package) -> String { summarize_file_sigs("p", [emit_file_sig_entries(p.files[0])]).sigs_hash }
+  assert_true(merged(body) != merged(plain), "unit signatures differ")
+  match cli_prepare_qbe_units("p", ["p.pion"], ["pub fn f() -> Int { Strong::new(1).get() }\n"]) {
+    Ok(prep) => {
+      let one = parse_package("p", ["p.pion"], ["pub fn f() -> Int { Strong::new(1).get() }\n"])
+      assert_true(prep.sigs_hash == merged(one), "incremental and full unit keys agree")
+    }
+    Err(e) => assert_true(false, e)
+  }
+}
+
+///|
+test "weak: user declarations named Strong / Weak take precedence" {
+  wk_ok(
+    "shadowing",
+    "struct Strong { v : Int }\n" +
+    "fn Strong::new(v : Int) -> Strong { Strong::{ v: v } }\n" +
+    "enum Weak { On; Off }\n" +
+    "enum Weight { Strong; Weak }\n" +
+    "let S : Strong = Strong::new(3)\n" +
+    "pub fn f(w : Weak) -> Int { if w is On { S.v } else { Strong::new(1).v } }\n",
+  )
+}
+
+///|
+test "weak: #verify rejects the handles" {
+  let ds = wk_diags("#verify\npub fn f(w : Weak[Int]) -> Int { 1 }\n")
+  let js = check_result_to_json(ds)
+  assert_true(str_contains(js, "E_VERIFY_UNSUPPORTED") && str_contains(js, "Weak"), js)
+}
+
+///|
+test "weak: cross-package signatures and pub use" {
+  let core = rx_t_check(
+    "wcore",
+    "pub struct Tree { pub mut up : Weak[Tree], pub kids : Array[Strong[Tree]] }\n" +
+    "pub fn wrap[T](x : T) -> (Strong[T], Weak[T]) { let s = Strong::new(x); (s, s.downgrade()) }\n" +
+    "pub fn root() -> Strong[Tree] { Strong::new(Tree::{ up: Weak::empty(), kids: [] }) }\n",
+    [],
+  )
+  assert_true(core.diagnostics.length() == 0, check_result_to_json(core.diagnostics))
+  let facade = rx_t_check(
+    "wfacade",
+    "import \"wcore\"\npub use wcore::Tree as T2\npub use wcore::root\npub use wcore::wrap\n",
+    [imported_pkg_new("wcore", core.tc)],
+  )
+  assert_true(facade.diagnostics.length() == 0, check_result_to_json(facade.diagnostics))
+  let imps = [imported_pkg_new("wfacade", facade.tc)]
+  let app = rx_t_check(
+    "app",
+    "import \"wfacade\"\n" +
+    "pub fn f() -> Bool {\n" +
+    "  let r : Strong[wfacade::T2] = wfacade::root()\n" +
+    "  r.get().up = r.downgrade()\n" +
+    "  let (_, w) = wfacade::wrap(\"a\")\n" +
+    "  let o : Option[String] = w.upgrade()\n" +
+    "  o is None && r.get().up.is_alive()\n" +
+    "}\n",
+    imps,
+  )
+  assert_true(app.diagnostics.length() == 0, check_result_to_json(app.diagnostics))
+  let bad = rx_t_check(
+    "app",
+    "import \"wfacade\"\nlet R : Option[wfacade::T2] = None\n",
+    imps,
+  )
+  assert_true(str_contains(check_result_to_json(bad.diagnostics), "E_NOT_SEND"), check_result_to_json(bad.diagnostics))
+}
+
+///|
+test "weak: codegen emits one destructor per representation and only when used" {
+  let rc_only = counted_emit("pub fn f(x : String) -> Weak[String] { Strong::new(x).downgrade() }\n")
+  assert_true(str_contains(rc_only, "function $pion_drop_strong_rc(l %p)"), rc_only)
+  assert_true(!str_contains(rc_only, "$pion_drop_strong_val"), rc_only)
+  assert_true(!str_contains(rc_only, "export function $pion_drop_strong"), rc_only)
+  // `alive` and `val` are cleared before the value is released, `cb` last.
+  let at = fn(needle : String) -> Int {
+    match t_str_find(rc_only, needle) {
+      Some(i) => i
+      None => abort("missing " + needle)
+    }
+  }
+  assert_true(
+    at("storel 0, %cb") < at("storel 0, %vp") &&
+    at("storel 0, %vp") < at("call $pion_rc_dec(l %v)") &&
+    at("call $pion_rc_dec(l %v)") < at("call $pion_rc_dec(l %cb)"),
+    rc_only,
+  )
+  let val_only = counted_emit("pub fn f(x : Int) -> Weak[Int] { Strong::new(x).downgrade() }\n")
+  assert_true(str_contains(val_only, "function $pion_drop_strong_val(l %p)"), val_only)
+  assert_true(!str_contains(val_only, "$pion_drop_strong_rc"), val_only)
+  // An erased generic body picks the destructor from the type parameter's flag.
+  let erased = counted_emit(
+    "fn wrap[T](x : T) -> (Strong[T], Weak[T]) { let s = Strong::new(x); (s, s.downgrade()) }\n" +
+    "pub fn f() -> Int { let (a, _) = wrap(1); let (b, _) = wrap(\"b\"); a.get() + b.get().length() }\n",
+  )
+  assert_true(
+    str_contains(erased, "jnz %tp_T") || str_contains(erased, "%tp_T, 0"),
+    erased,
+  )
+  assert_true(
+    str_contains(erased, "storel $pion_drop_strong_rc, ") && str_contains(erased, "storel $pion_drop_strong_val, "),
+    erased,
+  )
+  let none = counted_emit("pub fn f(w : Weak[Int]) -> Bool { w.is_alive() && (Weak::empty() as Weak[Int]).is_alive() }\n")
+  assert_true(!str_contains(none, "$pion_drop_strong"), none)
+}
+
+///|
+test "weak: with_lock shared non-Send diagnostic is deterministic" {
+  // When `with_lock` returns multiple non-Send types shared with the locked value,
+  // the reported shared type name must be deterministic (lexicographically smallest).
+  let s1 =
+  #|struct Hold { pub z : Array[Int], pub a : Bytes, pub m : Map[String, Int] }
+  #|pub fn leak(mx : Mutex[Hold]) -> (Array[Int], Bytes, Map[String, Int]) {
+  #|  mx.with_lock(fn(h : Hold) -> (Array[Int], Bytes, Map[String, Int]) { (h.z, h.a, h.m) })
+  #|}
+  let s2 =
+  #|struct Hold { pub z : Array[Int], pub a : Bytes, pub m : Map[String, Int] }
+  #|pub fn leak(mx : Mutex[Hold]) -> (Map[String, Int], Bytes, Array[Int]) {
+  #|  mx.with_lock(fn(h : Hold) -> (Map[String, Int], Bytes, Array[Int]) { (h.m, h.a, h.z) })
+  #|}
+  let r1 = rx_t_check("wl_det1", s1, [])
+  let r2 = rx_t_check("wl_det2", s2, [])
+  assert_true(r1.diagnostics.length() > 0, "wl_det1 must fail E_NOT_SEND")
+  assert_true(r2.diagnostics.length() > 0, "wl_det2 must fail E_NOT_SEND")
+  assert_true(str_contains(r1.diagnostics[0].message, "(`Array[Int]`)"), r1.diagnostics[0].message)
+  assert_true(str_contains(r2.diagnostics[0].message, "(`Array[Int]`)"), r2.diagnostics[0].message)
+}
+
+///|
+fn wk_canon_ssa(name : String, src : String) -> String {
+  let cr = check_source_files_full(name, [name + ".pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  qbe_set_verify_mono_canon(false)
+  let plain = emit_qbe_package_with_tc(cr.pkg, cr.tc, false).ssa
+  let plain_rel = emit_qbe_package_with_tc(cr.pkg, cr.tc, true).ssa
+  // `PION_VERIFY_MONO_CANON` panics when a member's body differs from its class's.
+  qbe_set_verify_mono_canon(true)
+  let ssa = emit_qbe_package_with_tc(cr.pkg, cr.tc, false).ssa
+  let rel = emit_qbe_package_with_tc(cr.pkg, cr.tc, true).ssa
+  qbe_set_verify_mono_canon(false)
+  assert_eq(ssa, plain)
+  assert_eq(rel, plain_rel)
+  ssa
+}
+
+///|
+test "weak: a type argument that may hold a Strong gets its own instance where handles are used" {
+  let decls =
+    #|struct Plain { s : String }
+    #|struct Hidden { cb : () -> Int }
+    #|struct Spy { mut w : Weak[Int] }
+    #|fn observe[T](make : () -> Option[T], accept : (Option[T]) -> Int, alive : () -> Bool) -> Int {
+    #|  let n = accept(make())
+    #|  if alive() { n + 1 } else { n }
+    #|}
+    #|fn plain() -> Option[Plain] { Some(Plain::{ s: "plain" }) }
+    #|fn hidden(spy : Spy) -> Option[Hidden] {
+    #|  let h = Strong::new(7)
+    #|  spy.w = h.downgrade()
+    #|  Some(Hidden::{ cb: fn() { h.get() } })
+    #|}
+    #|
+  let a = "  let a = observe(plain, fn(_x : Option[Plain]) { 0 }, fn() { false })\n"
+  let b = "  let b = observe(fn() { hidden(spy) }, fn(_x : Option[Hidden]) { 0 }, fn() { spy.w.is_alive() })\n"
+  let main = fn(first : String, second : String) -> String {
+    decls + "pub fn main(world : World) -> Int {\n  let spy = Spy::{ w: Weak::empty() }\n" + first + second +
+    "  io_println(world, (a + b).to_string())\n  0\n}\n"
+  }
+  // Either instantiation order: `Plain` keeps the shared class, `Hidden` its own.
+  for src in [main(a, b), main(b, a)] {
+    let ssa = wk_canon_ssa("wkcanon", src)
+    assert_true(ssa.contains("$pion_fn_observe__mono__ZG__ZO("), ssa)
+    assert_true(ssa.contains("$pion_fn_observe__mono__ZG__ZH_ZO("), ssa)
+  }
+  // Without handles the closure type argument stays in the shared class.
+  let none = wk_canon_ssa(
+    "wknone",
+    "struct Plain { s : String }\nstruct Hidden { cb : () -> Int }\n" +
+    "fn keep[T](make : () -> Option[T]) -> Int { match make() { Some(_) => 1; None => 0 } }\n" +
+    "pub fn main(world : World) -> Int {\n" +
+    "  let n = keep(fn() { Some(Plain::{ s: \"p\" }) }) + keep(fn() { Some(Hidden::{ cb: fn() { 1 } }) })\n" +
+    "  io_println(world, n.to_string())\n  0\n}\n",
+  )
+  assert_true(!none.contains("_ZH") && !none.contains("_ZG"), none)
+}
+
+///|
+fn wk_cross_generic_lib() -> String {
+  #|pub fn ship[T](ch : Channel[T], move v : T) -> Unit { ch.send(move v) }
+  #|pub fn store[T](sample : T) -> Unit {
+  #|  let item : Option[T] = None
+  #|  let _ = Mutex::new(move item)
+  #|}
+  #|pub fn f1() -> Int { 1 }
+  #|pub fn f2() -> Int { 2 }
+  #|pub fn f3() -> Int { 3 }
+  #|pub fn f4() -> Int { 4 }
+  + "\n"
+}
+
+///|
+fn wk_cross_generic_consumer(qual : String) -> String {
+  "struct Holds { handle : Strong[Int] }\n" +
+  "struct Plain { value : Int }\n" +
+  "fn plain(x : Plain) -> Unit { " + qual + "store(x) }\n" +
+  "fn scalar() -> Unit { " + qual + "store(1); " + qual + "store(\"hi\") }\n" +
+  "fn strong(x : Strong[Int]) -> Unit { " + qual + "store(x) }\n" +
+  "fn weak(x : Weak[Int]) -> Unit { " + qual + "store(x) }\n" +
+  "fn aggregate(x : Holds) -> Unit { " + qual + "store(x) }\n" +
+  "fn optional(x : Option[Strong[Int]]) -> Unit { " + qual + "store(x) }\n" +
+  "fn scoped(x : Scope) -> Unit { " + qual + "store(x) }\n"
+}
+
+///|
+fn wk_assert_cross_generic_diags(cr : CheckedPackage) -> Unit {
+  let js = check_result_to_json(cr.diagnostics)
+  assert_true(cr.diagnostics.length() == 5, js)
+  let mut handles = 0
+  let mut scopes = 0
+  for d in cr.diagnostics {
+    if d.code == "E_NOT_SEND" && str_contains(d.message, "crosses a thread boundary") {
+      handles = handles + 1
+    } else if d.code == "E_SCOPE_ESCAPE" {
+      scopes = scopes + 1
+    }
+  }
+  assert_true(handles == 4 && scopes == 1, js)
+}
+
+///|
+fn wk_cross_generic_stub(cr : CheckedPackage, imports : Array[ImportedPkg]) -> CheckedPackage {
+  let stub = emit_pion_stub_ex_tc(cr.pkg, cr.tc, "", "")
+  assert_true(stub.length() > 0, "expected a real dependency stub")
+  let st = check_source_files_with_imports_mapped_dep(
+    cr.tc.pkg_name, [cr.tc.pkg_name + ".pionstub"], [stub], imports, [], [], true, false,
+  )
+  assert_true(st.tc.from_stub && st.diagnostics.length() == 0, check_result_to_json(st.diagnostics))
+  st
+}
+
+///|
+test "weak: generic thread boundary checks local, source imports and dependency stubs" {
+  let lib = wk_cross_generic_lib()
+  let local = check_source_files_with_imports("local", ["local.pion"],
+    [lib + wk_cross_generic_consumer("")], [], true)
+  wk_assert_cross_generic_diags(local)
+  let files = [parse_source("lib.pion", lib).file,
+    parse_source("app.pion", wk_cross_generic_consumer("")).file]
+  wk_assert_cross_generic_diags(check_package_selective(
+    Package::{ name: "local", files: files }, [false, true],
+  ))
+  let dep = check_source_files_with_imports("dep", ["dep.pion"], [lib], [], true)
+  assert_true(dep.diagnostics.length() == 0, check_result_to_json(dep.diagnostics))
+  match dep.tc.fns.get("ship") {
+    Some(ship) => {
+      let ps = dep.tc.cross_params.get(span_key(ship.decl.span)).unwrap_or([])
+      assert_true(ps.length() == 1 && ps[0].name == "T" && ps[0].opaque, "send requires handle-free T")
+    }
+    None => assert_true(false, "missing ship")
+  }
+  let src = "import \"dep\"\n" + wk_cross_generic_consumer("dep::")
+  for lib_check in [dep, wk_cross_generic_stub(dep, [])] {
+    let dep_imports = [imported_pkg_new("dep", lib_check.tc)]
+    wk_assert_cross_generic_diags(check_source_files_with_imports("app", ["app.pion"], [src], dep_imports, true))
+    let mid_src = "import \"dep\"\npub fn store[T](sample : T) -> Unit { dep::store(Some(sample)) }\n" +
+      "pub fn f1() -> Int { 1 }\npub fn f2() -> Int { 2 }\npub fn f3() -> Int { 3 }\npub fn f4() -> Int { 4 }\n"
+    let mid = check_source_files_with_imports("mid", ["mid.pion"], [mid_src], dep_imports, true)
+    assert_true(mid.diagnostics.length() == 0, check_result_to_json(mid.diagnostics))
+    let app_src = "import \"mid\"\n" + wk_cross_generic_consumer("mid::")
+    for mid_check in [mid, wk_cross_generic_stub(mid, dep_imports)] {
+      let app = check_source_files_with_imports("app", ["app.pion"], [app_src],
+        [imported_pkg_new("mid", mid_check.tc)], true)
+      wk_assert_cross_generic_diags(app)
+    }
+  }
+}
+
+///|
+test "weak: generic thread boundary requirements distinguish method parameters and checked containers" {
+  wk_ok(
+    "a Channel constructor does not reject a closure element",
+    #|fn make[T](_sample : T) -> Unit {
+    #|  let ch : Channel[T] = Channel::new(1)
+    #|  ignore(ch)
+    #|}
+    #|fn caller(h : Strong[Int]) -> Unit { make(fn() -> Unit { ignore(h.get()) }) }
+    + "\n",
+  )
+  let src =
+    #|struct Helper { i : Int }
+    #|fn Helper::put[T, U](self : Helper, sample : T, local : U) -> Unit {
+    #|  let item : Option[T] = None
+    #|  let _ = Mutex::new(move item)
+    #|}
+    #|fn ok(helper : Helper, h : Strong[Int]) -> Unit { helper.put(1, h) }
+    #|fn bad(helper : Helper, h : Strong[Int]) -> Unit { helper.put(h, 1) }
+    + "\n"
+  wk_one("generic method", src, "E_NOT_SEND", 7, "type argument `T` crosses a thread boundary")
+}
+
+///|
+test "weak: generic thread boundary through implicit equality calls and stubs" {
+  let before =
+    #|pub struct Box[T] { value : T }
+    #|impl[T] Eq for Box[T] {
+    #|  fn equal(self : Box[T], other : Box[T]) -> Bool { true }
+    #|}
+    #|pub struct Outer1[U] { value : U }
+    #|impl[U : Eq] Eq for Outer1[U] {
+    #|  fn equal(self : Outer1[U], other : Outer1[U]) -> Bool { self.value == other.value }
+    #|}
+    #|pub struct Outer2[U] { value : U }
+    #|impl[U : Eq] Eq for Outer2[U] {
+    #|  fn equal(self : Outer2[U], other : Outer2[U]) -> Bool { self.value == other.value }
+    #|}
+    #|pub struct Tag { value : Int }
+    #|#into
+    #|pub fn Tag::from_eq[T : Eq](_x : T) -> Tag { Tag::{ value: 0 } }
+    #|pub fn same[T](x : T, y : T) -> Bool { x == y }
+    #|pub fn bound[T : Eq](x : T, y : T) -> Bool { x == y }
+    #|pub fn f1() -> Int { 1 }
+    #|pub fn f2() -> Int { 2 }
+    #|pub fn f3() -> Int { 3 }
+    #|pub fn f4() -> Int { 4 }
+    + "\n"
+  let after = before.replace("-> Bool { true }",
+    "-> Bool { let v : Option[T] = None; let _ = Mutex::new(move v); true }")
+  let initial = check_source_files_with_imports("dep", ["dep.pion"], [before], [], true)
+  let dep = check_source_files_with_imports("dep", ["dep.pion"], [after], [], true)
+  assert_true(dep.diagnostics.length() == 0, check_result_to_json(dep.diagnostics))
+  let sig = emit_pionsig_tc(dep.pkg, dep.tc)
+  assert_true(sig != emit_pionsig_tc(initial.pkg, initial.tc), sig)
+  assert_true(str_contains(sig, "// @pion-cross-param impl:Eq::Box::equal T=opaque"), sig)
+  assert_true(parse_pionsig(sig) is Ok(_), sig)
+  let consumer =
+    #|import "dep"
+    #|#derive(Eq)
+    #|struct Wrap { box : Option[dep::Box[Strong[Int]]] }
+    #|fn good(a : dep::Box[Int]) -> Bool { dep::same(a, a) }
+    #|fn eq(a : dep::Box[Strong[Int]]) -> Bool { a == a }
+    #|fn ne(a : dep::Box[Strong[Int]]) -> Bool { a != a }
+    #|fn search(a : Array[dep::Box[Strong[Int]]], v : dep::Box[Strong[Int]]) -> Bool { a.contains(v) }
+    #|fn nested(a : Wrap) -> Bool { a == a }
+    #|fn generic(a : dep::Box[Strong[Int]]) -> Bool { dep::same(a, a) }
+    #|fn bounded(a : dep::Box[Strong[Int]]) -> Bool { dep::bound(a, a) }
+    #|fn outer(a : dep::Outer1[dep::Box[Strong[Int]]]) -> Bool { dep::same(a, a) }
+    #|fn deeper(a : dep::Outer2[dep::Outer1[dep::Box[Strong[Int]]]]) -> Bool { a == a }
+    #|fn receive(into tag : dep::Tag) -> Int { tag.value }
+    #|fn converted(a : dep::Box[Strong[Int]]) -> Int { receive(a) }
+    + "\n"
+  for library in [dep, wk_cross_generic_stub(dep, [])] {
+    let app = check_source_files_with_imports("app", ["app.pion"], [consumer], [imported_pkg_new("dep", library.tc)], true)
+    let js = check_result_to_json(app.diagnostics)
+    assert_true(app.diagnostics.length() == 9, js)
+    for line in [5, 6, 7, 8, 9, 10, 11, 12, 14] {
+      let mut found = false
+      for d in app.diagnostics {
+        assert_true(d.code == "E_NOT_SEND" && d.line >= 5, js)
+        if d.line == line { found = true }
+      }
+      assert_true(found, js)
+    }
+  }
+}
+
+///|
+test "weak: generic thread boundary through implicit into and shared return types" {
+  let dep_src =
+    #|pub struct Tag { value : Int }
+    #|#into
+    #|pub fn Tag::from[T](_x : T) -> Tag {
+    #|  let v : Option[T] = None
+    #|  let _ = Mutex::new(move v)
+    #|  Tag::{ value: 0 }
+    #|}
+    #|pub fn make_chan[T](_s : T) -> Channel[T] { let ch = Channel::new(1); ch }
+    #|pub fn make_mutex_arr[T](_s : T) -> Mutex[Array[T]] { let m = Mutex::new([]); m }
+    #|pub fn f1() -> Int { 1 }
+    #|pub fn f2() -> Int { 2 }
+    #|pub fn f3() -> Int { 3 }
+    #|pub fn f4() -> Int { 4 }
+    + "\n"
+  let dep = check_source_files_with_imports("dep", ["dep.pion"], [dep_src], [], true)
+  assert_true(dep.diagnostics.length() == 0, check_result_to_json(dep.diagnostics))
+  let src =
+    #|import "dep"
+    #|fn take(into tag : dep::Tag) -> Int { tag.value }
+    #|fn good() -> Int { take(1) }
+    #|fn strong(h : Strong[Int]) -> Int { take(h) }
+    #|fn sc(s : Scope) -> Int { take(s) }
+    #|fn chan(h : Strong[Int]) -> Unit { let _ = dep::make_chan(h) }
+    #|fn mutex(h : Strong[Int]) -> Unit { let _ = dep::make_mutex_arr(h) }
+    + "\n"
+  for library in [dep, wk_cross_generic_stub(dep, [])] {
+    let app = check_source_files_with_imports("app", ["app.pion"], [src], [imported_pkg_new("dep", library.tc)], true)
+    let js = check_result_to_json(app.diagnostics)
+    assert_true(app.diagnostics.length() == 4, js)
+    for d in app.diagnostics {
+      assert_true((d.line == 5 && d.code == "E_SCOPE_ESCAPE") ||
+        ((d.line == 4 || d.line == 6 || d.line == 7) && d.code == "E_NOT_SEND"), js)
+    }
+  }
+}
+
+///|
+test "weak: generic thread boundary visits repeated and growing nominal types" {
+  let src =
+    #|struct Grow[T] { tail : Option[Grow[Array[T]]] }
+    #|struct Leaf[T] { value : Mutex[T] }
+    #|struct Diamond[T] { left : Leaf[T], right : Leaf[T] }
+    #|fn inspect[T](tree : Grow[T], both : Diamond[T]) -> Unit { () }
+    + "\n"
+  let cr = check_source_files_with_imports("graph", ["graph.pion"], [src], [], true)
+  let js = check_result_to_json(cr.diagnostics)
+  assert_true(cr.diagnostics.length() == 0, js)
+  match cr.tc.fns.get("inspect") {
+    Some(f) => {
+      let ps = cr.tc.cross_params.get(span_key(f.decl.span)).unwrap_or([])
+      assert_true(ps.length() == 1 && ps[0].name == "T" && !ps[0].opaque, "expected a visible-handle restriction for T")
+    }
+    None => assert_true(false, "missing inspect")
+  }
+}
+
+///|
+test "weak: container summaries of declared types do not depend on the order they are asked for" {
+  let decls =
+    "struct Clean[T] { value : T, next : Option[Clean[T]] }\n" +
+    "struct Cell[T] { lock : Mutex[T] }\n" +
+    "enum Mid[T] { Empty, Held(Cell[T], Clean[T]) }\n" +
+    "struct Outer[T] { clean : Clean[Int], back : Option[Outer[T]], mid : Array[Mid[T]] }\n"
+  let clean = "fn clean[T](x : Clean[T]) -> Unit { ignore(x) }\n"
+  let outer = "fn outer[T](x : Outer[T]) -> Unit { ignore(x) }\n"
+  let arg = "fn arg[T](x : Clean[Clean[Cell[T]]]) -> Unit { ignore(x) }\n"
+  for src in [decls + clean + outer + arg, decls + outer + clean + arg, decls + arg + outer + clean] {
+    let cr = check_source_files_with_imports("sums", ["sums.pion"], [src], [], true)
+    assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+    for want in [("clean", 0), ("outer", 1), ("arg", 1)] {
+      let (name, n) = want
+      match cr.tc.fns.get(name) {
+        Some(f) => {
+          let ps = cr.tc.cross_params.get(span_key(f.decl.span)).unwrap_or([])
+          assert_true(ps.length() == n, name + " restricts " + ps.length().to_string() + " type parameters:\n" + src)
+        }
+        None => assert_true(false, "missing " + name)
+      }
+    }
+    assert_eq(cr.tc.no_shared_container_cache.get("Clean"), Some(true))
+    assert_eq(cr.tc.no_shared_container_cache.get("Outer"), Some(false))
+  }
+}
+
+///|
+test "weak: a clean declaration holding an unclean argument is walked in full" {
+  let decls =
+    #|struct B[U] { value : U }
+    #|struct A[U] { b : B[U] }
+    #|struct D[X, Y] { a : Option[A[D[Y, Y]]], e : Option[E[X, Int]] }
+    #|struct E[X, Y] { lock : Mutex[X], b : Option[B[D[Y, Y]]] }
+    #|struct Holder[X] { b : B[Mutex[X]] }
+    + "\n"
+  let good = decls + "fn inspect[T](x : (D[Int, T], E[Int, T], D[T, T])) -> Unit { ignore(x) }\n"
+  let cr = check_source_files_with_imports("walk", ["walk.pion"], [good], [], true)
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  match cr.tc.fns.get("inspect") {
+    Some(f) => {
+      let ps = cr.tc.cross_params.get(span_key(f.decl.span)).unwrap_or([])
+      assert_true(ps.length() == 1 && ps[0].name == "T" && !ps[0].opaque, "expected a visible-handle restriction for T")
+    }
+    None => assert_true(false, "missing inspect")
+  }
+  for want in [("(D[Int, Weak[T]], E[Int, Weak[T]], D[Weak[T], Weak[T]])", 1), ("Holder[Weak[T]]", 2)] {
+    let (ty, n) = want
+    let ds = wk_diags(decls + "fn bad[T](x : " + ty + ") -> Unit { ignore(x) }\n")
+    let js = check_result_to_json(ds)
+    assert_true(ds.length() == n, ty + ": " + js)
+    for d in ds { assert_true(d.code == "E_NOT_SEND" && d.line == 6, js) }
+  }
+}
+
+///|
+fn wk_has_true_if(blk : LBlock) -> Bool {
+  for s in blk.stmts {
+    match s {
+      LSIf(LLit("bool", "true", _), _, _, _, _) => return true
+      LSIf(_, tb, eb, _, _) => if wk_has_true_if(tb) || wk_has_true_if(eb) { return true }
+      _ => ()
+    }
+  }
+  false
+}
+
+///|
+fn wk_has_null_assign(blk : LBlock, name : String) -> Bool {
+  for s in blk.stmts {
+    match s {
+      LSAssign(n, LLit("null", "0", _)) => if n == name { return true }
+      LSIf(_, tb, eb, _, _) => if wk_has_null_assign(tb, name) || wk_has_null_assign(eb, name) { return true }
+      _ => ()
+    }
+  }
+  false
+}
+
+///|
+fn wk_find_assign_call_out(blk : LBlock) -> String {
+  for s in blk.stmts {
+    match s {
+      LSCall(_, _, _, _, outs, true, _) => if outs.length() > 0 { return outs[0] }
+      LSIf(_, tb, eb, _, _) => {
+        let a = wk_find_assign_call_out(tb)
+        if a.length() > 0 { return a }
+        let b = wk_find_assign_call_out(eb)
+        if b.length() > 0 { return b }
+      }
+      _ => ()
+    }
+  }
+  ""
+}
+
+///|
+test "weak: mut_outs write-back temps release and plain mut avoids scoped wrap" {
+  let src = "struct Item { id : Int }\n"
+    + "struct Holder { mut s : Option[Strong[Item]], mut t : Option[Strong[Item]] }\n"
+    + "fn mk_holder(id : Int) -> (Holder, Weak[Item]) { let s = Strong::new(Item::{ id: id }); (Holder::{ s: Some(s), t: None }, s.downgrade()) }\n"
+    + "fn fill(mut slot : Option[Strong[Item]]) -> Int { ignore(slot); 1 }\n"
+    + "fn take_two(a : Int, b : Bool) -> Bool { ignore(a); b }\n"
+    + "pub fn plain_block() -> Int {\n"
+    + "  let (p0, _) = mk_holder(1)\n"
+    + "  let mut plain : Option[Strong[Item]] = p0.s\n"
+    + "  let _ = { let _ = fill(mut plain); 1 }\n"
+    + "  1\n"
+    + "}\n"
+    + "pub fn assign_field() -> Int {\n"
+    + "  let (p0, _) = mk_holder(2)\n"
+    + "  let mut p = p0\n"
+    + "  let mut r = 0\n"
+    + "  r = fill(mut p.s)\n"
+    + "  r\n"
+    + "}\n"
+    + "pub fn tail_field() -> Bool {\n"
+    + "  let (p0, w) = mk_holder(3)\n"
+    + "  let mut p = p0\n"
+    + "  take_two({ fill(mut p.s) }, { p.s = None; !w.is_alive() })\n"
+    + "}\n"
+  let cr = check_source_files_with_imports("mut_outs", ["mut_outs.pion"], [src], [], true)
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let lg = pir_lg_new(cr.tc, true)
+  match cr.tc.fns.get("plain_block") {
+    Some(plain_fi) => {
+      let plain_body = lg_lower_fn(lg, cr.tc, "fn:mut_outs::plain_block", "plain_block", plain_fi).body
+      assert_true(!wk_has_true_if(plain_body), "plain outer mut must not wrap LSIf(true, ...)")
+    }
+    None => assert_true(false, "missing plain_block")
+  }
+  match cr.tc.fns.get("assign_field") {
+    Some(assign_fi) => {
+      let assign_body = lg_lower_fn(lg, cr.tc, "fn:mut_outs::assign_field", "assign_field", assign_fi).body
+      let out_tmp = wk_find_assign_call_out(assign_body)
+      assert_true(out_tmp.length() > 0, "expected is_assign=true LSCall with mut_outs temp")
+      assert_true(wk_has_null_assign(assign_body, out_tmp), "expected LSAssign(" + out_tmp + ", null)")
+    }
+    None => assert_true(false, "missing assign_field")
+  }
+  match cr.tc.fns.get("tail_field") {
+    Some(tail_fi) => {
+      let tail_body = lg_lower_fn(lg, cr.tc, "fn:mut_outs::tail_field", "tail_field", tail_fi).body
+      assert_true(wk_has_true_if(tail_body), "block tail field mut_outs must wrap LSIf(true, ...)")
+    }
+    None => assert_true(false, "missing tail_field")
+  }
+}

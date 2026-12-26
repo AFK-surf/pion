@@ -1,0 +1,5101 @@
+///| Pure Pion ∩ MoonBit `pion.toml` manifest parser & package dependency graph
+
+///|
+/// A `[dependencies]` entry: either a local `path` dependency or a `git`
+/// dependency pinned by at most one of `tag` / `rev` / `branch` (default: the
+/// remote `HEAD`), optionally rooted at a monorepo `subdir`. A dependency
+/// added from a git-index registry (`pionc add <name>`) also records that
+/// `registry` and the index entry's `version`, so `pionc update` can re-read it.
+pub struct ManifestDep {
+  name : String
+  package : String
+  path : String
+  git : String
+  tag : String
+  rev : String
+  branch : String
+  subdir : String
+  registry : String
+  version : String
+  workspace : Bool
+  /// `{ std = true }`: the package of that name from the standard library
+  /// that ships with the running toolchain (SPEC §6).
+  std : Bool
+}
+
+///|
+/// The target package's declared `[package].name`: explicit `package = "..."`
+/// when aliased, otherwise the dependency key `dep.name`.
+pub fn manifest_dep_pkg_name(dep : ManifestDep) -> String {
+  if dep.package.length() > 0 {
+    dep.package
+  } else {
+    dep.name
+  }
+}
+
+///|
+pub fn manifest_dep_new(
+  name : String,
+  path : String,
+  git : String,
+  tag : String,
+  rev : String,
+  branch : String,
+  subdir : String,
+) -> ManifestDep {
+  ManifestDep::{
+    name: name,
+    package: "",
+    path: path,
+    git: git,
+    tag: tag,
+    rev: rev,
+    branch: branch,
+    subdir: subdir,
+    registry: "",
+    version: "",
+    workspace: false,
+    std: false,
+  }
+}
+
+///|
+/// Prefix that marks a `[dev-dependencies]` edge alias in the dependency
+/// aliases a package's own test compilation is checked with (never a valid
+/// dependency name, which starts with an ASCII letter or `_`; never stored in
+/// `PkgNodeInput.dep_aliases`). The type checker strips the prefix and accepts
+/// `import "<alias>"` of it only from `*_test.pion` files (`E_DEV_DEPENDENCY_IMPORT`).
+pub fn manifest_dev_dep_alias_prefix() -> String {
+  "dev:"
+}
+
+///|
+pub fn manifest_dev_dep_alias(alias : String) -> String {
+  manifest_dev_dep_alias_prefix() + alias
+}
+
+///|
+/// Canonical source identity of a package shipped in the toolchain's standard
+/// library directory: `std|<dir relative to the std root>` (e.g. `std|os`),
+/// never a host path, so it survives reinstalling or upgrading `pionc`.
+pub fn pkg_source_id_std(rel_dir : String) -> String {
+  "std|" + mf_normalize_path(rel_dir)
+}
+
+///|
+pub fn manifest_dep_is_git(dep : ManifestDep) -> Bool {
+  dep.git.length() > 0
+}
+
+///|
+/// The requested git reference of a dependency, as recorded in `pion.lock`:
+/// `tag:<t>`, `rev:<sha>`, `branch:<b>` or `HEAD`.
+pub fn manifest_dep_ref(dep : ManifestDep) -> String {
+  if dep.tag.length() > 0 {
+    "tag:" + dep.tag
+  } else if dep.rev.length() > 0 {
+    "rev:" + dep.rev
+  } else if dep.branch.length() > 0 {
+    "branch:" + dep.branch
+  } else {
+    "HEAD"
+  }
+}
+
+///|
+/// Native link & C/C++/ObjC stub compilation settings from `[link]`,
+/// `[link.<os>]` (`macos`, `linux`, `ios`, `android`, `windows`, `wasm`),
+/// `[link.<target>]` (exact `--target` name), and their test-only counterparts
+/// (`[link.test]`, `[link.test.<os>]`, `[link.test.<target>]`) in `pion.toml`.
+#derive(Eq)
+pub struct LinkSpec {
+  libs : Array[String]
+  frameworks : Array[String]
+  search_paths : Array[String]
+  rpaths : Array[String]
+  objects : Array[String]
+  flags : Array[String]
+  c_sources : Array[String]
+  cc_flags : Array[String]
+  rc_sources : Array[String]
+}
+
+///|
+pub fn link_spec_empty() -> LinkSpec {
+  LinkSpec::{
+    libs: [],
+    frameworks: [],
+    search_paths: [],
+    rpaths: [],
+    objects: [],
+    flags: [],
+    c_sources: [],
+    cc_flags: [],
+    rc_sources: [],
+  }
+}
+
+///|
+/// One `[prebuilt.<name>.<target>]` package of a library: a native binary
+/// archive, downloaded only when the final program selects `<name>`.
+pub struct PrebuiltPkg {
+  name : String
+  target : String
+  line : Int
+  mut url : String
+  mut sha256 : String
+  /// `objects`: the files to link, relative to the archive root. `None` (key
+  /// absent): the archive has `include/` and `lib/`.
+  mut objects : Option[Array[String]]
+}
+
+///|
+/// Appends every non-empty native link/compile field of `spec` under `section`
+/// (e.g. `[link].c_sources`) to `out` in fixed field order.
+pub fn link_spec_native_reasons(
+  spec : LinkSpec,
+  section : String,
+  out : Array[String],
+) -> Unit {
+  if spec.c_sources.length() > 0 {
+    out.push(section + ".c_sources")
+  }
+  if spec.rc_sources.length() > 0 {
+    out.push(section + ".rc_sources")
+  }
+  if spec.libs.length() > 0 {
+    out.push(section + ".libs")
+  }
+  if spec.frameworks.length() > 0 {
+    out.push(section + ".frameworks")
+  }
+  if spec.search_paths.length() > 0 {
+    out.push(section + ".search_paths")
+  }
+  if spec.rpaths.length() > 0 {
+    out.push(section + ".rpaths")
+  }
+  if spec.objects.length() > 0 {
+    out.push(section + ".objects")
+  }
+  if spec.flags.length() > 0 {
+    out.push(section + ".flags")
+  }
+  if spec.cc_flags.length() > 0 {
+    out.push(section + ".cc_flags")
+  }
+}
+
+///|
+/// Collects manifest-level native capability triggers for `node` across all
+/// `[link*]` tables (including `[link.test*]` when `include_test_links` is true)
+/// and non-empty `[link.dep.*]` `cc_flags`, in deterministic order.
+pub fn pkg_node_link_native_reasons(
+  node : PkgNodeInput,
+  include_test_links : Bool,
+) -> Array[String] {
+  let out : Array[String] = []
+  link_spec_native_reasons(node.link_common, "[link]", out)
+  link_spec_native_reasons(node.link_macos, "[link.macos]", out)
+  link_spec_native_reasons(node.link_linux, "[link.linux]", out)
+  link_spec_native_reasons(node.link_ios, "[link.ios]", out)
+  link_spec_native_reasons(node.link_android, "[link.android]", out)
+  link_spec_native_reasons(node.link_windows, "[link.windows]", out)
+  link_spec_native_reasons(node.link_wasm, "[link.wasm]", out)
+  let tks = node.link_targets.keys()
+  tks.sort()
+  let mut i = 0
+  while i < tks.length() {
+    match node.link_targets.get(tks[i]) {
+      Some(sp) => link_spec_native_reasons(sp, "[link." + tks[i] + "]", out)
+      None => ()
+    }
+    i = i + 1
+  }
+  if include_test_links {
+    link_spec_native_reasons(node.link_test_common, "[link.test]", out)
+    link_spec_native_reasons(node.link_test_macos, "[link.test.macos]", out)
+    link_spec_native_reasons(node.link_test_linux, "[link.test.linux]", out)
+    link_spec_native_reasons(node.link_test_ios, "[link.test.ios]", out)
+    link_spec_native_reasons(node.link_test_android, "[link.test.android]", out)
+    link_spec_native_reasons(node.link_test_windows, "[link.test.windows]", out)
+    link_spec_native_reasons(node.link_test_wasm, "[link.test.wasm]", out)
+    let ttks = node.link_test_targets.keys()
+    ttks.sort()
+    i = 0
+    while i < ttks.length() {
+      match node.link_test_targets.get(ttks[i]) {
+        Some(sp) => link_spec_native_reasons(sp, "[link.test." + ttks[i] + "]", out)
+        None => ()
+      }
+      i = i + 1
+    }
+  }
+  let dks = node.link_dep_cc_flags.keys()
+  dks.sort()
+  i = 0
+  while i < dks.length() {
+    match node.link_dep_cc_flags.get(dks[i]) {
+      Some(flags) =>
+        if flags.length() > 0 {
+          out.push("[link.dep." + dks[i] + "].cc_flags")
+        }
+      None => ()
+    }
+    i = i + 1
+  }
+  for pb in node.prebuilts {
+    out.push("[prebuilt." + pb.name + "." + pb.target + "] (prebuilt binary " + pb.url + ")")
+  }
+  out
+}
+
+///|
+pub struct UnsafePolicy {
+  check : UnsafeCheck
+  forbid : Bool
+  forbid_tests : Bool
+}
+
+///|
+pub fn unsafe_policy_default() -> UnsafePolicy {
+  UnsafePolicy::{ check: UnsafeDeny, forbid: false, forbid_tests: false }
+}
+
+///|
+pub struct PackageManifest {
+  name : String
+  version : String
+  deps : Array[ManifestDep]
+  /// `[dev-dependencies]`: same syntax as `[dependencies]`, resolved only for
+  /// the packages `pionc test` / `pionc lint` compile `*_test.pion` files of,
+  /// visible only to those test files, and never loaded by `build`/`run`/`check`.
+  dev_deps : Array[ManifestDep]
+  link_libs : Array[String]
+  link_common : LinkSpec
+  link_macos : LinkSpec
+  link_linux : LinkSpec
+  link_ios : LinkSpec
+  link_android : LinkSpec
+  link_windows : LinkSpec
+  link_wasm : LinkSpec
+  link_test_common : LinkSpec
+  link_test_macos : LinkSpec
+  link_test_linux : LinkSpec
+  link_test_ios : LinkSpec
+  link_test_android : LinkSpec
+  link_test_windows : LinkSpec
+  link_test_wasm : LinkSpec
+  link_targets : Map[String, LinkSpec]
+  link_test_targets : Map[String, LinkSpec]
+  /// `[link.dep.<pkg>]` / `[link.dep.<pkg>.<os>]` / `[link.dep.<pkg>.<target>]`
+  /// `cc_flags`, keyed `<pkg>`, `<pkg>.<os>` or `<pkg>.<target>`: appended to
+  /// the `c_sources` compile of dependency `<pkg>` (`manifest_link_dep_flags`).
+  link_dep_cc_flags : Map[String, Array[String]]
+  /// The `prebuilt` names of the same sections, keyed alike.
+  link_dep_prebuilt : Map[String, String]
+  prebuilts : Array[PrebuiltPkg]
+  registry : String
+  is_workspace : Bool
+  workspace_members : Array[String]
+  workspace_default_members : Array[String]
+  has_workspace_default_members : Bool
+  workspace_deps : Array[ManifestDep]
+  /// `[verify] enabled = true`: every fn / method / impl method of the
+  /// package is `#verify` unless it is `#verify_opaque`.
+  verify_enabled : Bool
+  /// `[no_io] enabled = true` (alias `[render_thread]`): every fn / method /
+  /// impl method of the package's production sources is `#no_io`.
+  no_io_enabled : Bool
+  unsafe_policy : UnsafePolicy
+  /// `[test] build_bin = true`: `pionc test` first builds this package's
+  /// executable and exports its path as `PION_TEST_BIN_<name>` (and
+  /// `PION_TEST_BIN` when it is the only such package of the run).
+  test_build_bin : Bool
+  /// `[targets]` file-level conditional compilation rules: normalized relative
+  /// path -> non-empty array of valid target/group predicates (OR semantics).
+  target_rules : Map[String, Array[String]]
+  /// `[native] allow_deps = [...]`: exact canonical `[package].name` allowlist
+  /// permitting external (`git` / registry) dependencies to use `[link*]` or
+  /// `extern "C"`. Effective only on the root (or root workspace) manifest.
+  native_allow_deps : Array[String]
+}
+
+///|
+pub struct PkgNodeInput {
+  name : String
+  declared_name : String
+  source_id : String
+  dir : String
+  deps : Array[String]
+  dep_aliases : Array[String]
+  /// `[dev-dependencies]` edges (canonical ids / aliases), resolved only by
+  /// `pionc test` / `pionc lint` loads; never part of `deps` (production graph).
+  dev_deps : Array[String]
+  dev_dep_aliases : Array[String]
+  /// Reached only through another package's `[dev-dependencies]` edge.
+  test_only : Bool
+  paths : Array[String]
+  sources : Array[String]
+  link_libs : Array[String]
+  link_common : LinkSpec
+  link_macos : LinkSpec
+  link_linux : LinkSpec
+  link_ios : LinkSpec
+  link_android : LinkSpec
+  link_windows : LinkSpec
+  link_wasm : LinkSpec
+  link_test_common : LinkSpec
+  link_test_macos : LinkSpec
+  link_test_linux : LinkSpec
+  link_test_ios : LinkSpec
+  link_test_android : LinkSpec
+  link_test_windows : LinkSpec
+  link_test_wasm : LinkSpec
+  link_targets : Map[String, LinkSpec]
+  link_test_targets : Map[String, LinkSpec]
+  /// `PackageManifest::link_dep_cc_flags` of this package (the consumer).
+  link_dep_cc_flags : Map[String, Array[String]]
+  link_dep_prebuilt : Map[String, String]
+  prebuilts : Array[PrebuiltPkg]
+  verify_enabled : Bool
+  no_io_enabled : Bool
+  unsafe_policy : UnsafePolicy
+  test_build_bin : Bool
+  target_rules : Map[String, Array[String]]
+  /// `[package] version` of `pion.toml` (`None` without one): `pkg_version()`.
+  pkg_version : Option[String]
+  /// `-D KEY=VALUE` of the invocation (`build_define`).
+  mut embed_defines : Map[String, String]
+  /// Keep compile-time blobs in the QBE text (self-contained `--emit-*` outputs).
+  mut embed_inline : Bool
+}
+
+///|
+pub fn pkg_node_input_new(
+  name : String,
+  dir : String,
+  deps : Array[String],
+  paths : Array[String],
+  sources : Array[String],
+) -> PkgNodeInput {
+  PkgNodeInput::{
+    name: name,
+    declared_name: name,
+    source_id: "",
+    dir: dir,
+    deps: deps,
+    dep_aliases: deps,
+    dev_deps: [],
+    dev_dep_aliases: [],
+    test_only: false,
+    paths: paths,
+    sources: sources,
+    link_libs: [],
+    link_common: link_spec_empty(),
+    link_macos: link_spec_empty(),
+    link_linux: link_spec_empty(),
+    link_ios: link_spec_empty(),
+    link_android: link_spec_empty(),
+    link_windows: link_spec_empty(),
+    link_wasm: link_spec_empty(),
+    link_test_common: link_spec_empty(),
+    link_test_macos: link_spec_empty(),
+    link_test_linux: link_spec_empty(),
+    link_test_ios: link_spec_empty(),
+    link_test_android: link_spec_empty(),
+    link_test_windows: link_spec_empty(),
+    link_test_wasm: link_spec_empty(),
+    link_targets: Map([]),
+    link_test_targets: Map([]),
+    link_dep_cc_flags: Map([]),
+    link_dep_prebuilt: Map([]),
+    prebuilts: [],
+    verify_enabled: false,
+    no_io_enabled: false,
+    unsafe_policy: unsafe_policy_default(),
+    test_build_bin: false,
+    target_rules: Map([]),
+    pkg_version: None,
+    embed_defines: Map([]),
+    embed_inline: false,
+  }
+}
+
+///|
+pub fn manifest_target_is_valid_exact(t : String) -> Bool {
+  t == "arm64_apple" ||
+  t == "amd64_apple" ||
+  t == "amd64_sysv" ||
+  t == "amd64_win" ||
+  t == "arm64_win" ||
+  t == "arm64" ||
+  t == "rv64" ||
+  t == "ios_arm64" ||
+  t == "ios_sim_arm64" ||
+  t == "android_arm64" ||
+  t == "android_x64" ||
+  t == "wasm32"
+}
+
+///|
+pub fn manifest_target_pred_is_valid(pred : String) -> Bool {
+  manifest_target_is_valid_exact(pred) ||
+  pred == "native" ||
+  pred == "wasm" ||
+  pred == "macos" ||
+  pred == "linux" ||
+  pred == "windows" ||
+  pred == "ios" ||
+  pred == "android" ||
+  pred == "unix"
+}
+
+///|
+pub fn manifest_target_pred_matches(pred : String, target : String) -> Bool {
+  if pred == target {
+    true
+  } else if pred == "native" {
+    manifest_target_is_valid_exact(target) && target != "wasm32"
+  } else if pred == "wasm" {
+    target == "wasm32"
+  } else if pred == "macos" {
+    target == "arm64_apple" || target == "amd64_apple"
+  } else if pred == "linux" {
+    target == "amd64_sysv" || target == "arm64" || target == "rv64"
+  } else if pred == "windows" {
+    target == "amd64_win" || target == "arm64_win"
+  } else if pred == "ios" {
+    target == "ios_arm64" || target == "ios_sim_arm64"
+  } else if pred == "android" {
+    target == "android_arm64" || target == "android_x64"
+  } else if pred == "unix" {
+    target == "arm64_apple" ||
+    target == "amd64_apple" ||
+    target == "amd64_sysv" ||
+    target == "arm64" ||
+    target == "rv64" ||
+    target == "ios_arm64" ||
+    target == "ios_sim_arm64" ||
+    target == "android_arm64" ||
+    target == "android_x64"
+  } else {
+    false
+  }
+}
+
+///|
+pub fn manifest_normalize_target_path(raw : String) -> Result[String, String] {
+  if raw.length() == 0 {
+    return Err("empty path in [targets]")
+  }
+  let sb = StringBuilder()
+  let mut start = 0
+  let mut i = 0
+  while i < raw.length() {
+    if str_code_at(raw, i) == 92 {
+      if i > start {
+        sb.write_string(slice_str(raw, start, i))
+      }
+      sb.write_char('/')
+      start = i + 1
+    }
+    i = i + 1
+  }
+  if start < raw.length() {
+    sb.write_string(slice_str(raw, start, raw.length()))
+  }
+  let mut s = sb.to_string()
+  if str_code_at(s, 0) == 47 {
+    return Err("absolute path `" + raw + "` is not allowed in [targets]")
+  }
+  if s.length() >= 2 && str_code_at(s, 1) == 58 {
+    return Err("absolute path `" + raw + "` is not allowed in [targets]")
+  }
+  while s.length() >= 2 && str_code_at(s, 0) == 46 && str_code_at(s, 1) == 47 {
+    s = slice_str(s, 2, s.length())
+  }
+  if s.length() == 0 {
+    return Err("empty path `" + raw + "` in [targets]")
+  }
+  if str_code_at(s, s.length() - 1) == 47 {
+    return Err("directory path `" + raw + "` is not allowed in [targets]")
+  }
+  // Check segments: reject `..`, `.`, and empty segments from `//`.
+  let seg_sb = StringBuilder()
+  let mut start = 0
+  let mut idx = 0
+  let mut seg_count = 0
+  while idx <= s.length() {
+    let at_sep = idx == s.length() || str_code_at(s, idx) == 47
+    if at_sep {
+      let seg = slice_str(s, start, idx)
+      if seg == ".." {
+        return Err("parent traversal `..` is not allowed in [targets] path `" + raw + "`")
+      }
+      if seg == "." {
+        return Err("`.` segment is not allowed in [targets] path `" + raw + "`")
+      }
+      if seg.length() > 0 {
+        if seg_count > 0 {
+          seg_sb.write_char('/')
+        }
+        seg_sb.write_string(seg)
+        seg_count = seg_count + 1
+      }
+      start = idx + 1
+    }
+    idx = idx + 1
+  }
+  let out = seg_sb.to_string()
+  if out.length() == 0 {
+    return Err("empty path `" + raw + "` in [targets]")
+  }
+  Ok(out)
+}
+
+///|
+pub fn manifest_target_file_active(
+  rules : Map[String, Array[String]],
+  rel_path : String,
+  target : String,
+) -> Bool {
+  if rules.length() == 0 {
+    return true
+  }
+  let key = match manifest_normalize_target_path(rel_path) {
+    Ok(k) => k
+    Err(_) => rel_path
+  }
+  match rules.get(key) {
+    None => true
+    Some(preds) => {
+      let mut i = 0
+      while i < preds.length() {
+        if manifest_target_pred_matches(preds[i], target) {
+          return true
+        }
+        i = i + 1
+      }
+      false
+    }
+  }
+}
+
+///|
+/// Normalizes a git URL for canonical source identity (trims trailing `/`).
+pub fn pkg_normalize_git_url(url : String) -> String {
+  let mut end = url.length()
+  while end > 1 && str_code_at(url, end - 1) == 47 {
+    end = end - 1
+  }
+  slice_str(url, 0, end)
+}
+
+///|
+fn pkg_ascii_lower(s : String) -> String {
+  let sb = StringBuilder()
+  let n = s.length()
+  let mut i = 0
+  while i < n {
+    let c = str_code_at(s, i)
+    if c >= 65 && c <= 90 {
+      sb.write_char((c + 32).unsafe_to_char())
+    } else {
+      sb.write_string(slice_str(s, i, i + 1))
+    }
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+///|
+fn pkg_ends_with(s : String, suf : String) -> Bool {
+  let sl = s.length()
+  let sufl = suf.length()
+  if sl < sufl {
+    return false
+  }
+  let mut i = 0
+  while i < sufl {
+    if str_code_at(s, sl - sufl + i) != str_code_at(suf, i) {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+///|
+/// Trims trailing `/` and an optional `.git` (ASCII case-insensitive) suffix
+/// for repository-identity matching. Never alters `source_id` or CAS keys.
+pub fn pkg_strip_git_suffix(s : String) -> String {
+  let mut end = s.length()
+  while end > 1 && str_code_at(s, end - 1) == 47 {
+    end = end - 1
+  }
+  if end > 4 &&
+    str_code_at(s, end - 4) == 46 &&
+    (str_code_at(s, end - 3) == 103 || str_code_at(s, end - 3) == 71) &&
+    (str_code_at(s, end - 2) == 105 || str_code_at(s, end - 2) == 73) &&
+    (str_code_at(s, end - 1) == 116 || str_code_at(s, end - 1) == 84) &&
+    str_code_at(s, end - 5) != 47 {
+    end = end - 4
+    while end > 1 && str_code_at(s, end - 1) == 47 {
+      end = end - 1
+    }
+  }
+  slice_str(s, 0, end)
+}
+
+///|
+fn pkg_git_host_is_case_insensitive(host : String) -> Bool {
+  host == "github.com" ||
+  host == "gitlab.com" ||
+  host == "bitbucket.org" ||
+  host == "codeberg.org" ||
+  host == "gitee.com" ||
+  host == "dev.azure.com"
+}
+
+///|
+fn pkg_strip_userinfo(auth : String) -> String {
+  let mut at = -1
+  let mut i = 0
+  while i < auth.length() {
+    if str_code_at(auth, i) == 64 {
+      at = i
+    }
+    i = i + 1
+  }
+  if at >= 0 {
+    slice_str(auth, at + 1, auth.length())
+  } else {
+    auth
+  }
+}
+
+///|
+fn pkg_clean_git_net_path(raw_path : String, host_only : String) -> String {
+  let mut start = 0
+  let n = raw_path.length()
+  while start < n && str_code_at(raw_path, start) == 47 {
+    start = start + 1
+  }
+  let trimmed = pkg_strip_git_suffix(slice_str(raw_path, start, n))
+  if pkg_git_host_is_case_insensitive(host_only) {
+    pkg_ascii_lower(trimmed)
+  } else {
+    trimmed
+  }
+}
+
+///|
+/// Canonical repository-identity key for same-repository `root_pins` matching.
+/// Normalizes trailing `/`, optional `.git` suffix, scheme/SCP equivalence
+/// (`https://h/p`, `http://h/p`, `ssh://git@h/p`, `git@h:p`), lowercase host,
+/// default scheme ports, and case-insensitive paths on well-known Git forges.
+/// Distinct from `pkg_normalize_git_url` so `source_id` and CAS keys stay unchanged.
+pub fn pkg_git_repo_key(url : String) -> String {
+  let n = url.length()
+  let mut scheme_end = -1
+  let mut i = 0
+  while i + 2 < n {
+    if str_code_at(url, i) == 58 &&
+      str_code_at(url, i + 1) == 47 &&
+      str_code_at(url, i + 2) == 47 {
+      scheme_end = i
+      break
+    }
+    i = i + 1
+  }
+  if scheme_end > 0 {
+    let scheme = pkg_ascii_lower(slice_str(url, 0, scheme_end))
+    let rest = slice_str(url, scheme_end + 3, n)
+    if scheme == "file" {
+      let mut p = rest
+      if p.length() >= 10 &&
+        pkg_ascii_lower(slice_str(p, 0, 10)) == "localhost/" {
+        p = slice_str(p, 9, p.length())
+      }
+      return "file:" + pkg_strip_git_suffix(p)
+    }
+    let slash = toml_find_char(rest, 47, 0)
+    let raw_auth = if slash >= 0 { slice_str(rest, 0, slash) } else { rest }
+    let raw_path = if slash >= 0 { slice_str(rest, slash + 1, rest.length()) } else { "" }
+    let mut host_port = pkg_ascii_lower(pkg_strip_userinfo(raw_auth))
+    if (scheme == "https" || scheme == "git+https") && pkg_ends_with(host_port, ":443") {
+      host_port = slice_str(host_port, 0, host_port.length() - 4)
+    } else if scheme == "http" && pkg_ends_with(host_port, ":80") {
+      host_port = slice_str(host_port, 0, host_port.length() - 3)
+    } else if (scheme == "ssh" || scheme == "git+ssh") && pkg_ends_with(host_port, ":22") {
+      host_port = slice_str(host_port, 0, host_port.length() - 3)
+    } else if scheme == "git" && pkg_ends_with(host_port, ":9418") {
+      host_port = slice_str(host_port, 0, host_port.length() - 5)
+    }
+    let host_only = if host_port.length() > 0 && str_code_at(host_port, 0) == 91 {
+      let rbr = toml_find_char(host_port, 93, 0)
+      if rbr >= 0 { slice_str(host_port, 0, rbr + 1) } else { host_port }
+    } else {
+      let col = toml_find_char(host_port, 58, 0)
+      if col >= 0 { slice_str(host_port, 0, col) } else { host_port }
+    }
+    let clean_path = pkg_clean_git_net_path(raw_path, host_only)
+    return "net:" + host_port + "/" + clean_path
+  }
+  let is_win_drive = n >= 2 &&
+    ((str_code_at(url, 0) >= 65 && str_code_at(url, 0) <= 90) ||
+      (str_code_at(url, 0) >= 97 && str_code_at(url, 0) <= 122)) &&
+    str_code_at(url, 1) == 58
+  if n > 0 &&
+    !is_win_drive &&
+    str_code_at(url, 0) != 47 &&
+    str_code_at(url, 0) != 46 {
+    let colon = toml_find_char(url, 58, 0)
+    let slash = toml_find_char(url, 47, 0)
+    if colon > 0 && (slash < 0 || colon < slash) {
+      let host = pkg_ascii_lower(pkg_strip_userinfo(slice_str(url, 0, colon)))
+      let clean_path = pkg_clean_git_net_path(slice_str(url, colon + 1, n), host)
+      return "net:" + host + "/" + clean_path
+    }
+  }
+  "file:" + pkg_strip_git_suffix(url)
+}
+
+///|
+/// Normalizes a git `subdir` for canonical source identity (`""` or `"."` -> `""`).
+pub fn pkg_normalize_subdir(subdir : String) -> String {
+  if subdir.length() == 0 {
+    return ""
+  }
+  let n = mf_normalize_path(subdir)
+  if n == "." {
+    ""
+  } else {
+    n
+  }
+}
+
+///|
+/// Canonical source identity for a git-backed package (including relative path
+/// dependencies inside the same git checkout): never embeds host paths or aliases.
+pub fn pkg_source_id_git(
+  git_url : String,
+  rev : String,
+  subdir : String,
+  declared_name : String,
+) -> String {
+  "git|" +
+  pkg_normalize_git_url(git_url) +
+  "|" +
+  rev +
+  "|" +
+  pkg_normalize_subdir(subdir) +
+  "|" +
+  declared_name
+}
+
+///|
+/// Strips the locked `rev` field from a 5-part `|`-delimited git `source_id`
+/// (`"git|<url>|<rev>|<sub>|<name>"` -> `"git|<url>||<sub>|<name>"`).
+/// Returns `None` unless splitting on `|` yields exactly 5 parts with
+/// `parts[0] == "git"` and non-empty `parts[2]` (so non-git IDs, empty `rev`
+/// slots, and URLs/subdirs containing `|` stay untouched).
+pub fn pkg_source_id_git_revless(source_id : String) -> Option[String] {
+  let parts : Array[String] = []
+  let mut start = 0
+  for i in 0..<source_id.length() {
+    if str_code_at(source_id, i) == 124 {
+      parts.push(slice_str(source_id, start, i))
+      start = i + 1
+    }
+  }
+  parts.push(slice_str(source_id, start, source_id.length()))
+  if parts.length() == 5 && parts[0] == "git" && parts[2].length() > 0 {
+    Some("git|" + parts[1] + "||" + parts[3] + "|" + parts[4])
+  } else {
+    None
+  }
+}
+
+///|
+/// Canonical source identity for a local path package using its locator
+/// relative to the workspace/root anchor (never host absolute prefixes).
+pub fn pkg_source_id_path(
+  rel_locator : String,
+  declared_name : String,
+) -> String {
+  let norm_loc = mf_normalize_path(rel_locator)
+  "path|" + norm_loc + "|" + declared_name
+}
+
+///|
+/// Computes the deterministic canonical package ID (`canon_id`) for a package
+/// node purely from its own `(declared_name, source_id, is_root_anchor)`:
+/// - The standalone/hybrid root package (`is_root_anchor == true`) keeps
+///   `declared_name` directly.
+/// - Every other package (local path dep, workspace member, or git dep) gets
+///   `declared_name + "__" + sha256(source_id)[0..8]`, independent of aliases,
+///   traversal order, or whether another same-named package exists in the graph.
+pub fn pkg_canon_id(
+  declared_name : String,
+  source_id : String,
+  is_root_anchor : Bool,
+) -> String {
+  if is_root_anchor {
+    declared_name
+  } else {
+    let h = cas_sha256_hex(source_id)
+    let h8 = if h.length() >= 8 { slice_str(h, 0, 8) } else { h }
+    declared_name + "__" + h8
+  }
+}
+
+///|
+/// Computes a normalized relative locator from `anchor_dir` to `target_dir`
+/// (both normalized POSIX paths), never leaking host prefix segments.
+pub fn pkg_rebase_rel_path(anchor_dir : String, target_dir : String) -> String {
+  mf_rebase_rel_path(mf_normalize_path(anchor_dir), mf_normalize_path(target_dir))
+}
+
+///|
+/// Lowers `[verify] enabled = true` onto a package's sources: each source gets
+/// the file-level inner attribute `#![verify]` appended after its last line
+/// (no line/column shift for diagnostics). Being part of the source text, the
+/// flag is part of every source-content CAS key automatically.
+pub fn manifest_apply_verify(sources : Array[String], enabled : Bool) -> Array[String] {
+  if !enabled {
+    return sources
+  }
+  let out : Array[String] = []
+  let mut i = 0
+  while i < sources.length() {
+    out.push(sources[i] + "\n#![verify]\n")
+    i = i + 1
+  }
+  out
+}
+
+///|
+/// Lowers `[no_io] enabled = true` (or its alias `[render_thread]`) onto a
+/// package's production sources exactly like `manifest_apply_verify`: each
+/// source gets the file-level inner attribute `#![no_io]` appended after its
+/// last line (no line/column shift; part of every source-content CAS key).
+pub fn manifest_apply_no_io(sources : Array[String], enabled : Bool) -> Array[String] {
+  if !enabled {
+    return sources
+  }
+  let out : Array[String] = []
+  let mut i = 0
+  while i < sources.length() {
+    out.push(sources[i] + "\n#![no_io]\n")
+    i = i + 1
+  }
+  out
+}
+
+///|
+pub fn manifest_unsafe_suffix(policy : UnsafePolicy, is_test : Bool) -> String {
+  if (if is_test { policy.forbid_tests } else { policy.forbid }) {
+    return "\n#![forbid_unsafe]\n"
+  }
+  match policy.check {
+    UnsafeAllow => "\n#![allow_unsafe]\n"
+    UnsafeWarn => "\n#![warn_unsafe]\n"
+    UnsafeDeny => ""
+  }
+}
+
+///|
+pub fn manifest_apply_unsafe(sources : Array[String], policy : UnsafePolicy) -> Array[String] {
+  let suffix = manifest_unsafe_suffix(policy, false)
+  if suffix.length() == 0 {
+    return sources
+  }
+  let out : Array[String] = []
+  for src in sources { out.push(src + suffix) }
+  out
+}
+
+///|
+pub struct TopoSortResult {
+  order : Array[Int]
+  diagnostics : Array[Diagnostic]
+}
+
+///|
+fn toml_trim(s : String) -> String {
+  let len = s.length()
+  let mut a = 0
+  while a < len {
+    let c = str_code_at(s, a)
+    if c == 32 || c == 9 || c == 13 || c == 10 {
+      a = a + 1
+    } else {
+      break
+    }
+  }
+  let mut b = len
+  while b > a {
+    let c = str_code_at(s, b - 1)
+    if c == 32 || c == 9 || c == 13 || c == 10 {
+      b = b - 1
+    } else {
+      break
+    }
+  }
+  slice_str(s, a, b)
+}
+
+///|
+fn toml_strip_comment(line : String) -> String {
+  let len = line.length()
+  let mut in_str = false
+  let mut esc = false
+  let mut i = 0
+  while i < len {
+    let c = str_code_at(line, i)
+    if in_str {
+      if esc {
+        esc = false
+      } else if c == 92 {
+        esc = true
+      } else if c == 34 {
+        in_str = false
+      }
+    } else if c == 34 {
+      in_str = true
+    } else if c == 35 {
+      return slice_str(line, 0, i)
+    }
+    i = i + 1
+  }
+  line
+}
+
+///|
+fn toml_find_char(s : String, ch : Int, start : Int) -> Int {
+  let len = s.length()
+  let mut in_str = false
+  let mut esc = false
+  let mut i = start
+  while i < len {
+    let c = str_code_at(s, i)
+    if in_str {
+      if esc {
+        esc = false
+      } else if c == 92 {
+        esc = true
+      } else if c == 34 {
+        in_str = false
+      }
+    } else if c == 34 {
+      in_str = true
+    } else if c == ch {
+      return i
+    }
+    i = i + 1
+  }
+  -1
+}
+
+///|
+fn toml_unquote(raw : String) -> Result[String, String] {
+  let s = toml_trim(raw)
+  let len = s.length()
+  if len < 2 || str_code_at(s, 0) != 34 || str_code_at(s, len - 1) != 34 {
+    return Err("expected quoted string, found `" + s + "`")
+  }
+  let sb = StringBuilder()
+  let mut run = 1
+  let mut i = 1
+  while i < len - 1 {
+    let c = str_code_at(s, i)
+    if c == 92 && i + 1 < len - 1 {
+      sb_write_range(sb, s, run, i)
+      let nc = str_code_at(s, i + 1)
+      if nc == 110 {
+        sb.write_char('\n')
+      } else if nc == 116 {
+        sb.write_char('\t')
+      } else if nc == 114 {
+        sb.write_char('\r')
+      } else if nc == 34 {
+        sb.write_char('"')
+      } else if nc == 92 {
+        sb.write_char('\\')
+      } else if nc < 0x80 {
+        sb.write_char(nc.unsafe_to_char())
+      } else {
+        // `\<non-ASCII>`: drop the backslash, keep the whole character.
+        i = i + 1
+        run = i
+        continue
+      }
+      i = i + 2
+      run = i
+    } else {
+      // Unescaped text (UTF-8 included) is copied as a byte range.
+      i = i + 1
+    }
+  }
+  sb_write_range(sb, s, run, len - 1)
+  Ok(sb.to_string())
+}
+
+///|
+fn toml_parse_dep(
+  name : String,
+  rhs : String,
+  allow_workspace : Bool,
+) -> Result[ManifestDep, String] {
+  let s = toml_trim(rhs)
+  if s.length() >= 2 && str_code_at(s, 0) == 34 {
+    match toml_unquote(s) {
+      Ok(p) => return Ok(manifest_dep_new(name, p, "", "", "", "", ""))
+      Err(e) => return Err(e)
+    }
+  }
+  if s.length() < 2 ||
+    str_code_at(s, 0) != 123 ||
+    str_code_at(s, s.length() - 1) != 125 {
+    return Err(
+      "expected `{ path = \"...\" }` or `{ git = \"...\", tag = \"...\" }` in [dependencies], found `" +
+      s +
+      "`",
+    )
+  }
+  let mut pkg_alias = ""
+  let mut path = ""
+  let mut git = ""
+  let mut tag = ""
+  let mut rev = ""
+  let mut branch = ""
+  let mut subdir = ""
+  let mut registry = ""
+  let mut version = ""
+  let mut workspace = false
+  let mut std_dep = false
+  let inner = toml_trim(slice_str(s, 1, s.length() - 1))
+  let mut pos = 0
+  let ilen = inner.length()
+  while pos < ilen {
+    let comma = toml_find_char(inner, 44, pos)
+    let end_p = if comma < 0 { ilen } else { comma }
+    let entry = toml_trim(slice_str(inner, pos, end_p))
+    if entry.length() > 0 {
+      let eq = toml_find_char(entry, 61, 0)
+      if eq > 0 {
+        let k = toml_trim(slice_str(entry, 0, eq))
+        let v = toml_trim(slice_str(entry, eq + 1, entry.length()))
+        if k == "std" {
+          if v == "true" {
+            std_dep = true
+          } else if v == "false" {
+            std_dep = false
+          } else {
+            return Err(
+              "dependency `" +
+              name +
+              "` key `std`: expected `true` or `false`, found `" +
+              v +
+              "`",
+            )
+          }
+        } else if k == "workspace" {
+          if v == "true" {
+            workspace = true
+          } else if v == "false" {
+            workspace = false
+          } else {
+            return Err(
+              "dependency `" +
+              name +
+              "` key `workspace`: expected `true` or `false`, found `" +
+              v +
+              "`",
+            )
+          }
+        } else if k == "package" ||
+          k == "path" ||
+          k == "git" ||
+          k == "tag" ||
+          k == "rev" ||
+          k == "branch" ||
+          k == "subdir" ||
+          k == "registry" ||
+          k == "version" {
+          let uv = match toml_unquote(v) {
+            Ok(x) => x
+            Err(e) => return Err("dependency `" + name + "` key `" + k + "`: " + e)
+          }
+          if k == "package" {
+            if !manifest_valid_dep_name(uv) {
+              return Err(
+                "dependency `" +
+                name +
+                "` key `package`: invalid package name `" +
+                uv +
+                "`",
+              )
+            }
+            pkg_alias = uv
+          } else if k == "path" {
+            path = uv
+          } else if k == "git" {
+            git = uv
+          } else if k == "tag" {
+            tag = uv
+          } else if k == "rev" {
+            rev = uv
+          } else if k == "branch" {
+            branch = uv
+          } else if k == "registry" {
+            registry = uv
+          } else if k == "version" {
+            version = uv
+          } else {
+            subdir = uv
+          }
+        }
+      }
+    }
+    if comma < 0 {
+      break
+    }
+    pos = comma + 1
+  }
+  if std_dep {
+    if workspace ||
+      path.length() > 0 ||
+      git.length() > 0 ||
+      tag.length() > 0 ||
+      rev.length() > 0 ||
+      branch.length() > 0 ||
+      subdir.length() > 0 ||
+      registry.length() > 0 ||
+      version.length() > 0 {
+      return Err(
+        "dependency `" +
+        name +
+        "` cannot combine `std = true` with `path`/`git`/`registry`/`version`/`workspace` (the standard library ships with pionc: write `" +
+        name +
+        " = { std = true }` alone)",
+      )
+    }
+    let std_pkg = if pkg_alias.length() > 0 { pkg_alias } else { name }
+    if !manifest_valid_dep_name(std_pkg) {
+      return Err(
+        "dependency `" +
+        name +
+        "`: `" +
+        std_pkg +
+        "` is not a valid standard library package name",
+      )
+    }
+    return Ok(ManifestDep::{
+      name: name,
+      package: pkg_alias,
+      path: "",
+      git: "",
+      tag: "",
+      rev: "",
+      branch: "",
+      subdir: "",
+      registry: "",
+      version: "",
+      workspace: false,
+      std: true,
+    })
+  }
+  if workspace {
+    if !allow_workspace {
+      return Err(
+        "dependency `" +
+        name +
+        "` cannot set `workspace = true` in [workspace.dependencies]",
+      )
+    }
+    if path.length() > 0 ||
+      git.length() > 0 ||
+      tag.length() > 0 ||
+      rev.length() > 0 ||
+      branch.length() > 0 ||
+      subdir.length() > 0 ||
+      registry.length() > 0 ||
+      version.length() > 0 {
+      return Err(
+        "dependency `" +
+        name +
+        "` cannot combine `workspace = true` with `path`/`git`/`registry`",
+      )
+    }
+    return Ok(ManifestDep::{
+      name: name,
+      package: pkg_alias,
+      path: "",
+      git: "",
+      tag: "",
+      rev: "",
+      branch: "",
+      subdir: "",
+      registry: "",
+      version: "",
+      workspace: true,
+      std: false,
+    })
+  }
+  if git.length() > 0 {
+    if path.length() > 0 {
+      return Err("dependency `" + name + "` sets both `path` and `git`")
+    }
+    let mut nrefs = 0
+    if tag.length() > 0 {
+      nrefs = nrefs + 1
+    }
+    if rev.length() > 0 {
+      nrefs = nrefs + 1
+    }
+    if branch.length() > 0 {
+      nrefs = nrefs + 1
+    }
+    if nrefs > 1 {
+      return Err(
+        "dependency `" + name + "` sets more than one of `tag`, `rev`, `branch`",
+      )
+    }
+  } else {
+    if path.length() == 0 {
+      return Err(
+        "missing `path = \"...\"`, `git = \"...\"` or `std = true` in dependency table `" +
+        s +
+        "`",
+      )
+    }
+    if tag.length() > 0 ||
+      rev.length() > 0 ||
+      branch.length() > 0 ||
+      subdir.length() > 0 ||
+      registry.length() > 0 {
+      return Err(
+        "dependency `" + name + "`: `tag`/`rev`/`branch`/`subdir`/`registry` require `git = \"...\"`",
+      )
+    }
+  }
+  Ok(ManifestDep::{
+    name: name,
+    package: pkg_alias,
+    path: path,
+    git: git,
+    tag: tag,
+    rev: rev,
+    branch: branch,
+    subdir: subdir,
+    registry: registry,
+    version: version,
+    workspace: false,
+    std: false,
+  })
+}
+
+///|
+/// Parses a TOML string array `["a", "b"]` (or a single quoted string).
+fn toml_parse_str_array(rhs : String) -> Result[Array[String], String] {
+  let s = toml_trim(rhs)
+  let out : Array[String] = []
+  if s.length() >= 2 && str_code_at(s, 0) == 34 {
+    match toml_unquote(s) {
+      Ok(v) => out.push(v)
+      Err(e) => return Err(e)
+    }
+    return Ok(out)
+  }
+  if s.length() < 2 ||
+    str_code_at(s, 0) != 91 ||
+    str_code_at(s, s.length() - 1) != 93 {
+    return Err("expected `[\"...\", ...]`, found `" + s + "`")
+  }
+  let inner = slice_str(s, 1, s.length() - 1)
+  let ilen = inner.length()
+  let mut pos = 0
+  while pos < ilen {
+    let comma = toml_find_char(inner, 44, pos)
+    let end_p = if comma < 0 { ilen } else { comma }
+    let entry = toml_trim(slice_str(inner, pos, end_p))
+    if entry.length() > 0 {
+      match toml_unquote(entry) {
+        Ok(v) => out.push(v)
+        Err(e) => return Err(e)
+      }
+    }
+    if comma < 0 {
+      break
+    }
+    pos = comma + 1
+  }
+  Ok(out)
+}
+
+///|
+/// Appends `lib` to `libs` unless already present (keeps first-seen order).
+pub fn push_unique_lib(libs : Array[String], lib : String) -> Unit {
+  if lib.length() == 0 {
+    return
+  }
+  let mut i = 0
+  while i < libs.length() {
+    if libs[i] == lib {
+      return
+    }
+    i = i + 1
+  }
+  libs.push(lib)
+}
+
+///|
+fn push_nonempty_str(arr : Array[String], s : String) -> Unit {
+  if s.length() > 0 {
+    arr.push(s)
+  }
+}
+
+///|
+fn toml_apply_link_key(
+  spec : LinkSpec,
+  section : String,
+  key : String,
+  raw_val : String,
+) -> Result[Unit, String] {
+  let mut kind = 0
+  if key == "libs" || key == "lib" {
+    kind = 1
+  } else if key == "frameworks" || key == "framework" {
+    kind = 2
+  } else if key == "search_paths" || key == "search_path" {
+    kind = 3
+  } else if key == "rpaths" || key == "rpath" {
+    kind = 4
+  } else if key == "objects" || key == "object" {
+    kind = 5
+  } else if key == "flags" {
+    kind = 6
+  } else if key == "c_sources" || key == "c_source" {
+    kind = 7
+  } else if key == "cc_flags" {
+    kind = 8
+  } else if key == "rc_sources" || key == "rc_source" {
+    kind = 9
+  } else {
+    return Err("unknown key `" + key + "` in [" + section + "]")
+  }
+  let vs = match toml_parse_str_array(raw_val) {
+    Ok(x) => x
+    Err(e) => return Err(e)
+  }
+  let mut vi = 0
+  while vi < vs.length() {
+    let v = vs[vi]
+    if kind == 1 {
+      push_unique_lib(spec.libs, v)
+    } else if kind == 2 {
+      push_unique_lib(spec.frameworks, v)
+    } else if kind == 3 {
+      push_unique_lib(spec.search_paths, v)
+    } else if kind == 4 {
+      push_unique_lib(spec.rpaths, v)
+    } else if kind == 5 {
+      push_unique_lib(spec.objects, v)
+    } else if kind == 6 {
+      push_nonempty_str(spec.flags, v)
+    } else if kind == 7 {
+      push_unique_lib(spec.c_sources, v)
+    } else if kind == 8 {
+      push_nonempty_str(spec.cc_flags, v)
+    } else {
+      push_unique_lib(spec.rc_sources, v)
+    }
+    vi = vi + 1
+  }
+  Ok(())
+}
+
+///|
+fn mf_starts_with(s : String, pre : String) -> Bool {
+  let sl = s.length()
+  let pl = pre.length()
+  if sl < pl {
+    return false
+  }
+  let mut i = 0
+  while i < pl {
+    if str_code_at(s, i) != str_code_at(pre, i) {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+///|
+fn mf_ascii_upper(s : String) -> String {
+  let sb = StringBuilder()
+  let n = s.length()
+  let mut i = 0
+  while i < n {
+    let c = str_code_at(s, i)
+    if c >= 97 && c <= 122 {
+      sb.write_char((c - 32).unsafe_to_char())
+    } else {
+      sb.write_string(slice_str(s, i, i + 1))
+    }
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+///|
+fn mf_split_commas(s : String) -> Array[String] {
+  let out : Array[String] = []
+  let n = s.length()
+  let mut start = 0
+  let mut i = 0
+  while i <= n {
+    if i == n || str_code_at(s, i) == 44 {
+      out.push(slice_str(s, start, i))
+      start = i + 1
+    }
+    i = i + 1
+  }
+  out
+}
+
+///|
+fn mf_is_stack_num(s : String) -> Bool {
+  let n = s.length()
+  if n == 0 {
+    return false
+  }
+  if n >= 3 &&
+    str_code_at(s, 0) == 48 &&
+    (str_code_at(s, 1) == 120 || str_code_at(s, 1) == 88) {
+    let mut i = 2
+    while i < n {
+      let c = str_code_at(s, i)
+      let is_hex = (c >= 48 && c <= 57) ||
+        (c >= 65 && c <= 70) ||
+        (c >= 97 && c <= 102)
+      if !is_hex {
+        return false
+      }
+      i = i + 1
+    }
+    return true
+  }
+  let mut i = 0
+  while i < n {
+    let c = str_code_at(s, i)
+    if c < 48 || c > 57 {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+///|
+/// The link flags for the fast Linux ELF linker `pionc` picked (`-fuse-ld=lld`
+/// or `-fuse-ld=mold`): that flag plus `-z keep-text-section-prefix`. lld and
+/// mold lay `.text.<sym>` sections out in input order, so only with it do they
+/// gather QBE's `.text.startup.<sym>` (`main` and the constant initializers it
+/// runs first) into a few pages, as GNU ld's default linker script does by
+/// itself. GNU ld (no flag picked), any other value and a Zig driver (whose
+/// lld rejects that `-z` flag) get nothing.
+pub fn elf_fast_ld_link_flags(fuse_flag : String, is_zig : Bool) -> Array[String] {
+  if is_zig || (fuse_flag != "-fuse-ld=lld" && fuse_flag != "-fuse-ld=mold") {
+    return []
+  }
+  [fuse_flag, "-Wl,-z,keep-text-section-prefix"]
+}
+
+///|
+/// Translates GCC/MinGW-style link flags into Clang Windows MSVC target flags,
+/// ensuring `-fuse-ld=lld` (unless another `-fuse-ld=` is present), `-lws2_32`,
+/// `/OPT:REF`, `/OPT:SAFEICF` (or `/OPT:NOICF` when `safe_icf` is false or
+/// `no_icf`/`no_gc` is true, preventing `lld-link` from defaulting to unsafe
+/// `/OPT:ICF` on both executables and DLLs), and (for executables)
+/// `-Wl,/STACK:16777216` plus `/INCREMENTAL:NO` (unless overridden or
+/// incompatible with explicit `/INCREMENTAL`), without `-lm` or `-lpthread`.
+pub fn win_translate_msvc_flags(
+  flags : Array[String],
+  is_cdylib : Bool,
+) -> Array[String] {
+  win_translate_msvc_flags_ex(flags, is_cdylib, true, false, false)
+}
+
+///|
+pub fn win_translate_msvc_flags_ex(
+  flags : Array[String],
+  is_cdylib : Bool,
+  safe_icf : Bool,
+  no_gc : Bool,
+  no_icf : Bool,
+) -> Array[String] {
+  let out : Array[String] = []
+  let mut has_fuse_ld = false
+  let mut has_stack = false
+  let mut has_opt_ref = false
+  let mut has_opt_icf = false
+  let mut has_incremental = false
+  let mut user_enabled_incremental = false
+  let mut eff_no_gc = no_gc
+  let mut i = 0
+  while i < flags.length() {
+    let fl = flags[i]
+    if fl == "-mwindows" {
+      out.push("-Wl,/SUBSYSTEM:WINDOWS")
+      out.push("-Wl,/ENTRY:mainCRTStartup")
+    } else if fl == "-mconsole" {
+      out.push("-Wl,/SUBSYSTEM:CONSOLE")
+    } else if fl == "-Xlinker" && i + 1 < flags.length() {
+      let next = flags[i + 1]
+      let up = mf_ascii_upper(next)
+      if mf_starts_with(up, "/STACK:") || mf_starts_with(up, "-STACK:") {
+        has_stack = true
+      } else if mf_starts_with(up, "/OPT:") || mf_starts_with(up, "-OPT:") {
+        let subs = mf_split_commas(slice_str(up, 5, up.length()))
+        let mut si = 0
+        while si < subs.length() {
+          let sub = subs[si]
+          if sub == "REF" || sub == "NOREF" {
+            has_opt_ref = true
+          } else if sub == "ICF" ||
+            sub == "NOICF" ||
+            sub == "SAFEICF" ||
+            mf_starts_with(sub, "ICF=") {
+            has_opt_icf = true
+          }
+          si = si + 1
+        }
+      } else if up == "/INCREMENTAL" ||
+        up == "-INCREMENTAL" ||
+        mf_starts_with(up, "/INCREMENTAL:") ||
+        mf_starts_with(up, "-INCREMENTAL:") {
+        has_incremental = true
+        if up == "/INCREMENTAL" ||
+          up == "-INCREMENTAL" ||
+          up == "/INCREMENTAL:YES" ||
+          up == "-INCREMENTAL:YES" {
+          user_enabled_incremental = true
+        } else if up == "/INCREMENTAL:NO" || up == "-INCREMENTAL:NO" {
+          user_enabled_incremental = false
+        }
+      }
+      out.push("-Xlinker")
+      out.push(next)
+      i = i + 2
+      continue
+    } else if fl == "-lm" || fl == "-lpthread" {
+      ()
+    } else {
+      if mf_starts_with(fl, "-fuse-ld=") {
+        has_fuse_ld = true
+        out.push(fl)
+      } else {
+        let has_wl = mf_starts_with(fl, "-Wl,")
+        let up_fl = if !has_wl { mf_ascii_upper(fl) } else { "" }
+        if !has_wl &&
+          (mf_starts_with(up_fl, "/STACK:") || mf_starts_with(up_fl, "-STACK:")) {
+          has_stack = true
+          if mf_split_commas(fl).length() > 1 {
+            out.push("-Xlinker")
+            out.push(fl)
+          } else {
+            out.push("-Wl," + fl)
+          }
+          i = i + 1
+          continue
+        }
+        let body = if has_wl { slice_str(fl, 4, fl.length()) } else { fl }
+        let raw_toks = mf_split_commas(body)
+        let toks = mf_split_commas(mf_ascii_upper(body))
+        let expanded : Array[String] = []
+        let mut saw_opt_combo = false
+        let mut saw_msvc_link_opt = false
+        let mut in_opt = false
+        let mut ti = 0
+        while ti < toks.length() {
+          let tok = toks[ti]
+          let rtok = raw_toks[ti]
+          if has_wl && tok == "--STACK" && ti + 1 < raw_toks.length() {
+            has_stack = true
+            saw_msvc_link_opt = true
+            in_opt = false
+            let reserve = raw_toks[ti + 1]
+            ti = ti + 1
+            if ti + 1 < raw_toks.length() && mf_is_stack_num(raw_toks[ti + 1]) {
+              let commit = raw_toks[ti + 1]
+              ti = ti + 1
+              expanded.push("-Xlinker")
+              expanded.push("/STACK:" + reserve + "," + commit)
+            } else {
+              expanded.push("-Wl,/STACK:" + reserve)
+            }
+          } else if mf_starts_with(tok, "/STACK:") || mf_starts_with(tok, "-STACK:") {
+            has_stack = true
+            saw_msvc_link_opt = true
+            in_opt = false
+            if ti + 1 < raw_toks.length() && mf_is_stack_num(raw_toks[ti + 1]) {
+              let commit = raw_toks[ti + 1]
+              ti = ti + 1
+              expanded.push("-Xlinker")
+              expanded.push(rtok + "," + commit)
+            } else {
+              expanded.push("-Wl," + rtok)
+            }
+          } else if has_wl && tok == "--NO-GC-SECTIONS" {
+            eff_no_gc = true
+            saw_msvc_link_opt = true
+            in_opt = false
+          } else if mf_starts_with(tok, "/OPT:") || mf_starts_with(tok, "-OPT:") {
+            in_opt = true
+            saw_msvc_link_opt = true
+            let sub = slice_str(tok, 5, tok.length())
+            if sub == "REF" || sub == "NOREF" {
+              has_opt_ref = true
+            } else if sub == "ICF" ||
+              sub == "NOICF" ||
+              sub == "SAFEICF" ||
+              mf_starts_with(sub, "ICF=") {
+              has_opt_icf = true
+            }
+            expanded.push("-Wl,/OPT:" + sub)
+          } else if tok == "/INCREMENTAL" ||
+            tok == "-INCREMENTAL" ||
+            mf_starts_with(tok, "/INCREMENTAL:") ||
+            mf_starts_with(tok, "-INCREMENTAL:") {
+            has_incremental = true
+            saw_msvc_link_opt = true
+            in_opt = false
+            if tok == "/INCREMENTAL" ||
+              tok == "-INCREMENTAL" ||
+              tok == "/INCREMENTAL:YES" ||
+              tok == "-INCREMENTAL:YES" {
+              user_enabled_incremental = true
+            } else if tok == "/INCREMENTAL:NO" || tok == "-INCREMENTAL:NO" {
+              user_enabled_incremental = false
+            }
+            expanded.push("-Wl," + rtok)
+          } else if in_opt &&
+            tok.length() > 0 &&
+            !mf_starts_with(tok, "/") &&
+            !mf_starts_with(tok, "-") {
+            saw_opt_combo = true
+            if tok == "REF" || tok == "NOREF" {
+              has_opt_ref = true
+            } else if tok == "ICF" ||
+              tok == "NOICF" ||
+              tok == "SAFEICF" ||
+              mf_starts_with(tok, "ICF=") {
+              has_opt_icf = true
+            }
+            expanded.push("-Wl,/OPT:" + tok)
+          } else {
+            in_opt = false
+            if has_wl {
+              expanded.push("-Wl," + rtok)
+            } else {
+              expanded.push(rtok)
+            }
+          }
+          ti = ti + 1
+        }
+        if saw_opt_combo || saw_msvc_link_opt || (has_wl && raw_toks.length() > 1) {
+          let mut ei = 0
+          while ei < expanded.length() {
+            out.push(expanded[ei])
+            ei = ei + 1
+          }
+        } else {
+          out.push(fl)
+        }
+      }
+    }
+    i = i + 1
+  }
+  if !has_fuse_ld {
+    out.push("-fuse-ld=lld")
+  }
+  out.push("-lws2_32")
+  if !is_cdylib && !has_stack {
+    out.push("-Wl,/STACK:16777216")
+  }
+  if !has_opt_ref {
+    if user_enabled_incremental || eff_no_gc {
+      out.push("-Wl,/OPT:NOREF")
+    } else {
+      out.push("-Wl,/OPT:REF")
+    }
+  }
+  if !has_opt_icf {
+    if !user_enabled_incremental && safe_icf && !no_icf && !eff_no_gc {
+      out.push("-Wl,/OPT:SAFEICF")
+    } else {
+      out.push("-Wl,/OPT:NOICF")
+    }
+  }
+  if !is_cdylib && !user_enabled_incremental && !has_incremental {
+    out.push("-Wl,/INCREMENTAL:NO")
+  }
+  out
+}
+
+///|
+/// Derives a sibling `clang++` / `clang++.exe` driver path when `CC` points to
+/// `clang` / `clang.exe` on Windows (returns `""` otherwise).
+pub fn win_derive_cxx_from_cc(cc_bin : String) -> String {
+  let n = cc_bin.length()
+  if n == 0 {
+    return ""
+  }
+  let mut sep = n - 1
+  while sep >= 0 {
+    let c = str_code_at(cc_bin, sep)
+    if c == 47 || c == 92 {
+      break
+    }
+    sep = sep - 1
+  }
+  let dir_prefix = if sep >= 0 { slice_str(cc_bin, 0, sep + 1) } else { "" }
+  let base = slice_str(cc_bin, sep + 1, n)
+  if base == "clang" {
+    dir_prefix + "clang++"
+  } else if base == "clang.exe" {
+    dir_prefix + "clang++.exe"
+  } else if base == "clang.EXE" {
+    dir_prefix + "clang++.EXE"
+  } else {
+    ""
+  }
+}
+
+///|
+/// The `link_dep_cc_flags` key of a `[link.dep.<pkg>]`,
+/// `[link.dep.<pkg>.<os>]` or `[link.dep.<pkg>.<target>]` section (`<pkg>`,
+/// `<pkg>.<os>` or `<pkg>.<target>`), or `""` when `section` is not one.
+pub fn manifest_link_dep_key(section : String) -> String {
+  if !mf_starts_with(section, "link.dep.") {
+    return ""
+  }
+  let rest = slice_str(section, 9, section.length())
+  let dot = toml_find_char(rest, 46, 0)
+  let pkg = if dot < 0 { rest } else { slice_str(rest, 0, dot) }
+  if !manifest_valid_dep_name(pkg) {
+    return ""
+  }
+  if dot < 0 {
+    return rest
+  }
+  let sel = slice_str(rest, dot + 1, rest.length())
+  if manifest_link_dep_os_is_valid(sel) || manifest_target_is_valid_exact(sel) {
+    rest
+  } else {
+    ""
+  }
+}
+
+///|
+fn manifest_link_dep_os_is_valid(os : String) -> Bool {
+  os == "macos" ||
+  os == "linux" ||
+  os == "ios" ||
+  os == "android" ||
+  os == "windows" ||
+  os == "wasm"
+}
+
+///|
+/// The `cc_flags` a consumer declares for dependency `pkg` on `os` /
+/// `target`: `[link.dep.<pkg>]`, then `[link.dep.<pkg>.<os>]`, then
+/// `[link.dep.<pkg>.<target>]`, each in file order.
+pub fn manifest_link_dep_flags(
+  flags : Map[String, Array[String]],
+  pkg : String,
+  os : String,
+  target : String,
+) -> Array[String] {
+  let out : Array[String] = []
+  if flags.length() == 0 {
+    return out
+  }
+  let keys = [pkg, pkg + "." + os, pkg + "." + target]
+  let mut ki = 0
+  while ki < keys.length() {
+    if ki == 0 || keys[ki] != keys[ki - 1] {
+      match flags.get(keys[ki]) {
+        Some(fs) => {
+          let mut i = 0
+          while i < fs.length() {
+            out.push(fs[i])
+            i = i + 1
+          }
+        }
+        None => ()
+      }
+    }
+    ki = ki + 1
+  }
+  out
+}
+
+///|
+/// The prebuilt name a consumer selects for dependency `pkg`: the exact target
+/// wins over the OS, the OS over the plain section; `""` when it says nothing.
+pub fn manifest_link_dep_prebuilt(
+  choices : Map[String, String],
+  pkg : String,
+  os : String,
+  target : String,
+) -> String {
+  for key in [pkg + "." + target, pkg + "." + os, pkg] {
+    if choices.get(key) is Some(name) {
+      return name
+    }
+  }
+  ""
+}
+
+///|
+/// Opens `[prebuilt.<name>.<target>]` (`rest` = `<name>.<target>`).
+fn toml_prebuilt_section(
+  out : Array[PrebuiltPkg],
+  rest : String,
+  line : Int,
+) -> Result[Unit, String] {
+  let at = "pion.toml line " + line.to_string() + ": "
+  let dot = toml_find_char(rest, 46, 0)
+  let name = if dot < 0 { rest } else { slice_str(rest, 0, dot) }
+  let target = if dot < 0 { "" } else { slice_str(rest, dot + 1, rest.length()) }
+  if !manifest_valid_dep_name(name) || name == "none" {
+    return Err(at + "invalid prebuilt name `" + name + "` (`none` is reserved: it turns a prebuilt off)")
+  }
+  if !manifest_target_is_valid_exact(target) || target == "wasm32" {
+    return Err(at + "`[prebuilt." + name + ".<target>]` needs an exact native --target name, got `" + target + "`")
+  }
+  for pb in out {
+    if pb.name == name && pb.target == target {
+      return Err(at + "duplicate `[prebuilt." + rest + "]` (first at line " + pb.line.to_string() + ")")
+    }
+  }
+  out.push(PrebuiltPkg::{ name, target, line, url: "", sha256: "", objects: None })
+  Ok(())
+}
+
+///|
+/// A path inside an archive: relative, `/`-separated, without `..`.
+pub fn manifest_archive_path_ok(p : String) -> Bool {
+  if p.length() == 0 || str_code_at(p, 0) == 47 {
+    return false
+  }
+  let mut start = 0
+  let mut i = 0
+  while i <= p.length() {
+    let c = if i < p.length() { str_code_at(p, i) } else { 47 }
+    if c == 92 || c == 58 || c < 32 {
+      return false
+    }
+    if c == 47 {
+      if i - start == 2 && str_code_at(p, start) == 46 && str_code_at(p, start + 1) == 46 {
+        return false
+      }
+      start = i + 1
+    }
+    i = i + 1
+  }
+  true
+}
+
+///|
+/// Whether `url` (`file://...`) cannot be read as a network share, which on
+/// Windows starts with two separators, however they are written.
+fn toml_local_file_url(url : String) -> Bool {
+  let path = pkg_ascii_lower(slice_str(url, 7, url.length()))
+  let mut ok = path.length() > 1 && str_code_at(path, 0) == 47
+  for bad in ["//", "\\", "%2f", "%3f", "%5c"] {
+    ok = ok && !path.contains(bad)
+  }
+  ok
+}
+
+///|
+fn toml_prebuilts_whole(all : Array[PrebuiltPkg]) -> Result[Unit, String] {
+  for pb in all {
+    if pb.url.length() == 0 || pb.sha256.length() == 0 {
+      return Err("pion.toml line " + pb.line.to_string() + ": `[prebuilt." + pb.name + "." + pb.target + "]` needs both `url` and `sha256`")
+    }
+  }
+  Ok(())
+}
+
+///|
+/// A key of `[prebuilt.*]` (the last of `all`), or `prebuilt` of `[link.dep.*]`.
+fn toml_prebuilt_key(
+  all : Array[PrebuiltPkg],
+  choices : Map[String, String],
+  section : String,
+  key : String,
+  raw_val : String,
+) -> Result[Unit, String] {
+  if key == "prebuilt" && mf_starts_with(section, "link.") {
+    let v = toml_unquote(raw_val)?
+    if !manifest_valid_dep_name(v) {
+      return Err("`prebuilt` must be the name of a prebuilt of that package, or `\"none\"`")
+    }
+    choices.set(manifest_link_dep_key(section), v)
+    return Ok(())
+  }
+  let pb = all[all.length() - 1]
+  if key == "objects" {
+    let vs = toml_parse_str_array(raw_val)?
+    for v in vs {
+      if !manifest_archive_path_ok(v) {
+        return Err("`objects` entry `" + v + "` must be a relative path inside the archive, without `..`")
+      }
+    }
+    if vs.length() == 0 {
+      return Err("`objects` must not be empty (leave the key out for an `include/` + `lib/` archive)")
+    }
+    pb.objects = Some(vs)
+    return Ok(())
+  }
+  if key != "url" && key != "sha256" {
+    return Err("unknown key `" + key + "` in [prebuilt.*] (expected `url`, `sha256` or `objects`)")
+  }
+  let v = toml_unquote(raw_val)?
+  if key == "url" {
+    if !mf_starts_with(v, "https://") && !mf_starts_with(v, "file://") {
+      return Err("`url` in [prebuilt.*] must start with `https://` (or `file://`, for a local archive)")
+    }
+    if mf_starts_with(v, "file://") && !toml_local_file_url(v) {
+      return Err("a `file://` address in [prebuilt.*] names a file of this machine: `file:///<path>`, without `//`, `\\`, `%2F`, `%3F` or `%5C` in it")
+    }
+    pb.url = v
+    return Ok(())
+  }
+  if v.length() != 64 || !cas_is_lower_hex_slice(v, 0, 64) {
+    return Err("`sha256` in [prebuilt.*] must be 64 lowercase hex digits")
+  }
+  pb.sha256 = v
+  Ok(())
+}
+
+///|
+fn toml_is_valid_link_section(section : String) -> Bool {
+  if section == "link" ||
+    section == "link.macos" ||
+    section == "link.linux" ||
+    section == "link.ios" ||
+    section == "link.android" ||
+    section == "link.windows" ||
+    section == "link.wasm" ||
+    section == "link.test" ||
+    section == "link.test.macos" ||
+    section == "link.test.linux" ||
+    section == "link.test.ios" ||
+    section == "link.test.android" ||
+    section == "link.test.windows" ||
+    section == "link.test.wasm" {
+    return true
+  }
+  if mf_starts_with(section, "link.dep.") {
+    return manifest_link_dep_key(section).length() > 0
+  }
+  if mf_starts_with(section, "link.test.") {
+    return manifest_target_is_valid_exact(
+      slice_str(section, 10, section.length()),
+    )
+  }
+  if mf_starts_with(section, "link.") {
+    return manifest_target_is_valid_exact(
+      slice_str(section, 5, section.length()),
+    )
+  }
+  false
+}
+
+///|
+pub fn parse_pion_toml(text : String) -> Result[PackageManifest, String] {
+  let lines = split_lines(text)
+  let mut section = ""
+  let mut pkg_name = ""
+  let mut version = "0.1.0"
+  let deps : Array[ManifestDep] = []
+  let dev_deps : Array[ManifestDep] = []
+  let dev_dep_lines : Array[Int] = []
+  let link_common = link_spec_empty()
+  let link_macos = link_spec_empty()
+  let link_linux = link_spec_empty()
+  let link_ios = link_spec_empty()
+  let link_android = link_spec_empty()
+  let link_windows = link_spec_empty()
+  let link_wasm = link_spec_empty()
+  let link_test_common = link_spec_empty()
+  let link_test_macos = link_spec_empty()
+  let link_test_linux = link_spec_empty()
+  let link_test_ios = link_spec_empty()
+  let link_test_android = link_spec_empty()
+  let link_test_windows = link_spec_empty()
+  let link_test_wasm = link_spec_empty()
+  let link_targets : Map[String, LinkSpec] = Map([])
+  let link_test_targets : Map[String, LinkSpec] = Map([])
+  let link_dep_cc_flags : Map[String, Array[String]] = Map([])
+  let link_dep_prebuilt : Map[String, String] = Map([])
+  let prebuilts : Array[PrebuiltPkg] = []
+  // Header line of the first `[link.dep.*]` section (0 = absent).
+  let mut link_dep_line = 0
+  let mut registry = ""
+  let mut verify_enabled = false
+  let mut no_io_enabled = false
+  let mut unsafe_policy = unsafe_policy_default()
+  let mut unsafe_line = 0
+  let mut test_build_bin = false
+  let mut test_line = 0
+  // Header line of `[no_io]` / `[render_thread]` (0 = absent) and whether a
+  // `[package]` table exists (a virtual workspace root has none).
+  let mut no_io_line = 0
+  let mut no_io_section = ""
+  let mut saw_package = false
+  let target_rules : Map[String, Array[String]] = Map([])
+  let native_allow_deps : Array[String] = []
+  let mut saw_native_allow_deps = false
+  let mut is_workspace = false
+  let workspace_members : Array[String] = []
+  let workspace_default_members : Array[String] = []
+  let mut has_workspace_default_members = false
+  let workspace_deps : Array[ManifestDep] = []
+  let mut i = 0
+  while i < lines.length() {
+    let clean = toml_trim(toml_strip_comment(lines[i]))
+    if clean.length() == 0 {
+      i = i + 1
+      continue
+    }
+    if str_code_at(clean, 0) == 91 &&
+      str_code_at(clean, clean.length() - 1) == 93 {
+      section = toml_trim(slice_str(clean, 1, clean.length() - 1))
+      if mf_starts_with(section, "link.") && !toml_is_valid_link_section(section) {
+        return Err(
+          "pion.toml line " +
+          (i + 1).to_string() +
+          ": unknown link section `[" +
+          section +
+          "]`",
+        )
+      }
+      if mf_starts_with(section, "prebuilt.") {
+        toml_prebuilt_section(prebuilts, slice_str(section, 9, section.length()), i + 1)?
+      }
+      if mf_starts_with(section, "link.dep.") && link_dep_line == 0 {
+        link_dep_line = i + 1
+      }
+      if section == "workspace" || section == "workspace.dependencies" {
+        is_workspace = true
+      }
+      if section == "package" {
+        saw_package = true
+      }
+      if section == "test" && test_line == 0 {
+        test_line = i + 1
+      }
+      if section == "unsafe" {
+        if unsafe_line > 0 {
+          return Err("pion.toml line " + (i + 1).to_string() + ": duplicate `[unsafe]` section")
+        }
+        unsafe_line = i + 1
+      }
+      if section == "no_io" || section == "render_thread" {
+        if no_io_line > 0 {
+          return Err(
+            "pion.toml line " +
+            (i + 1).to_string() +
+            ": duplicate `[" +
+            section +
+            "]` (`[" +
+            no_io_section +
+            "]` already declared at line " +
+            no_io_line.to_string() +
+            "; `[render_thread]` is an alias of `[no_io]`, declare only one)",
+          )
+        }
+        no_io_line = i + 1
+        no_io_section = section
+      }
+      i = i + 1
+      continue
+    }
+    let start_line = i + 1
+    let eq = toml_find_char(clean, 61, 0)
+    if eq <= 0 {
+      return Err(
+        "pion.toml line " + start_line.to_string() + ": expected `key = value`",
+      )
+    }
+    let key = toml_trim(slice_str(clean, 0, eq))
+    let mut raw_val = toml_trim(slice_str(clean, eq + 1, clean.length()))
+    if raw_val.length() > 0 &&
+      str_code_at(raw_val, 0) == 91 &&
+      toml_find_char(raw_val, 93, 0) < 0 {
+      let sb = StringBuilder()
+      sb.write_string(raw_val)
+      let mut closed = false
+      while i + 1 < lines.length() {
+        i = i + 1
+        let cont = toml_trim(toml_strip_comment(lines[i]))
+        if cont.length() == 0 {
+          continue
+        }
+        sb.write_char(' ')
+        sb.write_string(cont)
+        if toml_find_char(cont, 93, 0) >= 0 {
+          closed = true
+          break
+        }
+      }
+      if !closed {
+        return Err(
+          "pion.toml line " + start_line.to_string() + ": unclosed array `[`",
+        )
+      }
+      raw_val = sb.to_string()
+    }
+    if section == "package" {
+      if key == "name" {
+        match toml_unquote(raw_val) {
+          Ok(v) => pkg_name = v
+          Err(e) => return Err("pion.toml line " + start_line.to_string() + ": " + e)
+        }
+      } else if key == "version" {
+        match toml_unquote(raw_val) {
+          Ok(v) => version = v
+          Err(e) => return Err("pion.toml line " + start_line.to_string() + ": " + e)
+        }
+      }
+    } else if section == "dependencies" {
+      match toml_parse_dep(key, raw_val, true) {
+        Ok(d) => deps.push(d)
+        Err(e) => return Err("pion.toml line " + start_line.to_string() + ": " + e)
+      }
+    } else if section == "dev-dependencies" {
+      match toml_parse_dep(key, raw_val, true) {
+        Ok(d) => {
+          dev_deps.push(d)
+          dev_dep_lines.push(start_line)
+        }
+        Err(e) => return Err("pion.toml line " + start_line.to_string() + ": " + e)
+      }
+    } else if section == "workspace" {
+      if key == "members" || key == "member" {
+        match toml_parse_str_array(raw_val) {
+          Ok(vs) => {
+            let mut vi = 0
+            while vi < vs.length() {
+              push_unique_lib(workspace_members, vs[vi])
+              vi = vi + 1
+            }
+          }
+          Err(e) => return Err("pion.toml line " + start_line.to_string() + ": " + e)
+        }
+      } else if key == "default-members" {
+        if has_workspace_default_members {
+          return Err(
+            "pion.toml line " +
+            start_line.to_string() +
+            ": duplicate key `default-members` in [workspace]",
+          )
+        }
+        has_workspace_default_members = true
+        if raw_val.length() == 0 || str_code_at(raw_val, 0) != 91 {
+          return Err(
+            "pion.toml line " +
+            start_line.to_string() +
+            ": [workspace].default-members must be a string array `[\"...\", ...]`",
+          )
+        }
+        match toml_parse_str_array(raw_val) {
+          Ok(vs) => {
+            if vs.length() == 0 {
+              return Err(
+                "pion.toml line " +
+                start_line.to_string() +
+                ": [workspace].default-members must not be empty",
+              )
+            }
+            let mut vi = 0
+            while vi < vs.length() {
+              if toml_trim(vs[vi]).length() == 0 {
+                return Err(
+                  "pion.toml line " +
+                  start_line.to_string() +
+                  ": [workspace].default-members entries must not be empty",
+                )
+              }
+              push_unique_lib(workspace_default_members, vs[vi])
+              vi = vi + 1
+            }
+          }
+          Err(e) => return Err("pion.toml line " + start_line.to_string() + ": " + e)
+        }
+      } else {
+        return Err(
+          "pion.toml line " +
+          start_line.to_string() +
+          ": unknown key `" +
+          key +
+          "` in [workspace]",
+        )
+      }
+    } else if section == "workspace.dependencies" {
+      match toml_parse_dep(key, raw_val, false) {
+        Ok(d) => workspace_deps.push(d)
+        Err(e) => return Err("pion.toml line " + start_line.to_string() + ": " + e)
+      }
+    } else if section == "registry" {
+      if key == "url" {
+        match toml_unquote(raw_val) {
+          Ok(v) => registry = v
+          Err(e) => return Err("pion.toml line " + start_line.to_string() + ": " + e)
+        }
+      }
+    } else if section == "verify" {
+      if key == "enabled" {
+        if raw_val == "true" {
+          verify_enabled = true
+        } else if raw_val == "false" {
+          verify_enabled = false
+        } else {
+          return Err(
+            "pion.toml line " +
+            start_line.to_string() +
+            ": `enabled` in [verify] must be `true` or `false`",
+          )
+        }
+      } else {
+        return Err(
+          "pion.toml line " +
+          start_line.to_string() +
+          ": unknown key `" +
+          key +
+          "` in [verify]",
+        )
+      }
+    } else if section == "unsafe" {
+      let prefix = "pion.toml line " + start_line.to_string() + ": "
+      if key == "check" {
+        let mode = match raw_val {
+          "\"allow\"" | "'allow'" => UnsafeAllow
+          "\"warn\"" | "'warn'" => UnsafeWarn
+          "\"deny\"" | "'deny'" => UnsafeDeny
+          _ => return Err(prefix + "`check` in [unsafe] must be `allow`, `warn`, or `deny`")
+        }
+        unsafe_policy = UnsafePolicy::{ ..unsafe_policy, check: mode }
+      } else if key == "forbid" || key == "forbid_tests" {
+        if raw_val != "true" && raw_val != "false" {
+          return Err(prefix + "`" + key + "` in [unsafe] must be `true` or `false`")
+        }
+        unsafe_policy = if key == "forbid" {
+          UnsafePolicy::{ ..unsafe_policy, forbid: raw_val == "true" }
+        } else {
+          UnsafePolicy::{ ..unsafe_policy, forbid_tests: raw_val == "true" }
+        }
+      } else {
+        return Err(prefix + "unknown key `" + key + "` in [unsafe]")
+      }
+    } else if section == "no_io" || section == "render_thread" {
+      if key == "enabled" {
+        if raw_val == "true" {
+          no_io_enabled = true
+        } else if raw_val == "false" {
+          no_io_enabled = false
+        } else {
+          return Err(
+            "pion.toml line " +
+            start_line.to_string() +
+            ": `enabled` in [" +
+            section +
+            "] must be `true` or `false`",
+          )
+        }
+      } else {
+        return Err(
+          "pion.toml line " +
+          start_line.to_string() +
+          ": unknown key `" +
+          key +
+          "` in [" +
+          section +
+          "]",
+        )
+      }
+    } else if section == "test" {
+      if key != "build_bin" {
+        return Err("pion.toml line " + start_line.to_string() + ": unknown key `" + key + "` in [test] (expected `build_bin`)")
+      }
+      if raw_val != "true" && raw_val != "false" {
+        return Err("pion.toml line " + start_line.to_string() + ": `build_bin` in [test] must be `true` or `false`")
+      }
+      test_build_bin = raw_val == "true"
+    } else if section == "native" {
+      if key != "allow_deps" {
+        return Err(
+          "pion.toml line " +
+          start_line.to_string() +
+          ": unknown key `" +
+          key +
+          "` in [native] (expected `allow_deps`)",
+        )
+      }
+      if saw_native_allow_deps {
+        return Err(
+          "pion.toml line " +
+          start_line.to_string() +
+          ": duplicate key `allow_deps` in [native]",
+        )
+      }
+      saw_native_allow_deps = true
+      if raw_val.length() == 0 || str_code_at(raw_val, 0) != 91 {
+        return Err(
+          "pion.toml line " +
+          start_line.to_string() +
+          ": [native].allow_deps must be a string array `[\"...\", ...]`",
+        )
+      }
+      match toml_parse_str_array(raw_val) {
+        Ok(vs) => {
+          let mut vi = 0
+          while vi < vs.length() {
+            let entry = vs[vi]
+            let mut has_wild = false
+            let mut ci = 0
+            while ci < entry.length() {
+              if str_code_at(entry, ci) == 42 {
+                has_wild = true
+                break
+              }
+              ci = ci + 1
+            }
+            if has_wild {
+              return Err(
+                "pion.toml line " +
+                start_line.to_string() +
+                ": wildcard `" +
+                entry +
+                "` is not allowed in [native].allow_deps; list exact package names",
+              )
+            }
+            if !manifest_valid_dep_name(entry) {
+              return Err(
+                "pion.toml line " +
+                start_line.to_string() +
+                ": invalid package name `" +
+                entry +
+                "` in [native].allow_deps",
+              )
+            }
+            push_unique_lib(native_allow_deps, entry)
+            vi = vi + 1
+          }
+        }
+        Err(e) => return Err("pion.toml line " + start_line.to_string() + ": " + e)
+      }
+    } else if section == "link" {
+      match toml_apply_link_key(link_common, section, key, raw_val) {
+        Ok(_) => ()
+        Err(e) => return Err("pion.toml line " + start_line.to_string() + ": " + e)
+      }
+    } else if section == "link.macos" {
+      match toml_apply_link_key(link_macos, section, key, raw_val) {
+        Ok(_) => ()
+        Err(e) => return Err("pion.toml line " + start_line.to_string() + ": " + e)
+      }
+    } else if section == "link.linux" {
+      match toml_apply_link_key(link_linux, section, key, raw_val) {
+        Ok(_) => ()
+        Err(e) => return Err("pion.toml line " + start_line.to_string() + ": " + e)
+      }
+    } else if section == "link.ios" {
+      match toml_apply_link_key(link_ios, section, key, raw_val) {
+        Ok(_) => ()
+        Err(e) => return Err("pion.toml line " + start_line.to_string() + ": " + e)
+      }
+    } else if section == "link.android" {
+      match toml_apply_link_key(link_android, section, key, raw_val) {
+        Ok(_) => ()
+        Err(e) => return Err("pion.toml line " + start_line.to_string() + ": " + e)
+      }
+    } else if section == "link.windows" {
+      match toml_apply_link_key(link_windows, section, key, raw_val) {
+        Ok(_) => ()
+        Err(e) => return Err("pion.toml line " + start_line.to_string() + ": " + e)
+      }
+    } else if section == "link.wasm" {
+      match toml_apply_link_key(link_wasm, section, key, raw_val) {
+        Ok(_) => ()
+        Err(e) => return Err("pion.toml line " + start_line.to_string() + ": " + e)
+      }
+    } else if section == "link.test" {
+      match toml_apply_link_key(link_test_common, section, key, raw_val) {
+        Ok(_) => ()
+        Err(e) => return Err("pion.toml line " + start_line.to_string() + ": " + e)
+      }
+    } else if section == "link.test.macos" {
+      match toml_apply_link_key(link_test_macos, section, key, raw_val) {
+        Ok(_) => ()
+        Err(e) => return Err("pion.toml line " + start_line.to_string() + ": " + e)
+      }
+    } else if section == "link.test.linux" {
+      match toml_apply_link_key(link_test_linux, section, key, raw_val) {
+        Ok(_) => ()
+        Err(e) => return Err("pion.toml line " + start_line.to_string() + ": " + e)
+      }
+    } else if section == "link.test.ios" {
+      match toml_apply_link_key(link_test_ios, section, key, raw_val) {
+        Ok(_) => ()
+        Err(e) => return Err("pion.toml line " + start_line.to_string() + ": " + e)
+      }
+    } else if section == "link.test.android" {
+      match toml_apply_link_key(link_test_android, section, key, raw_val) {
+        Ok(_) => ()
+        Err(e) => return Err("pion.toml line " + start_line.to_string() + ": " + e)
+      }
+    } else if section == "link.test.windows" {
+      match toml_apply_link_key(link_test_windows, section, key, raw_val) {
+        Ok(_) => ()
+        Err(e) => return Err("pion.toml line " + start_line.to_string() + ": " + e)
+      }
+    } else if section == "link.test.wasm" {
+      match toml_apply_link_key(link_test_wasm, section, key, raw_val) {
+        Ok(_) => ()
+        Err(e) => return Err("pion.toml line " + start_line.to_string() + ": " + e)
+      }
+    } else if mf_starts_with(section, "prebuilt.") || (key == "prebuilt" && mf_starts_with(section, "link.dep.")) {
+      match toml_prebuilt_key(prebuilts, link_dep_prebuilt, section, key, raw_val) {
+        Ok(_) => ()
+        Err(e) => return Err("pion.toml line " + start_line.to_string() + ": " + e)
+      }
+    } else if mf_starts_with(section, "link.dep.") {
+      if key != "cc_flags" && key != "cc_flag" {
+        return Err(
+          "pion.toml line " +
+          start_line.to_string() +
+          ": unknown key `" +
+          key +
+          "` in [" +
+          section +
+          "] (expected `cc_flags` or `prebuilt`)",
+        )
+      }
+      let vs = match toml_parse_str_array(raw_val) {
+        Ok(x) => x
+        Err(e) => return Err("pion.toml line " + start_line.to_string() + ": " + e)
+      }
+      let dkey = manifest_link_dep_key(section)
+      let arr = match link_dep_cc_flags.get(dkey) {
+        Some(existing) => existing
+        None => {
+          let fresh : Array[String] = []
+          link_dep_cc_flags.set(dkey, fresh)
+          fresh
+        }
+      }
+      let mut vi = 0
+      while vi < vs.length() {
+        push_nonempty_str(arr, vs[vi])
+        vi = vi + 1
+      }
+    } else if mf_starts_with(section, "link.test.") {
+      let tname = slice_str(section, 10, section.length())
+      let spec = match link_test_targets.get(tname) {
+        Some(existing) => existing
+        None => {
+          let fresh = link_spec_empty()
+          link_test_targets.set(tname, fresh)
+          fresh
+        }
+      }
+      match toml_apply_link_key(spec, section, key, raw_val) {
+        Ok(_) => ()
+        Err(e) => return Err("pion.toml line " + start_line.to_string() + ": " + e)
+      }
+    } else if mf_starts_with(section, "link.") {
+      let tname = slice_str(section, 5, section.length())
+      let spec = match link_targets.get(tname) {
+        Some(existing) => existing
+        None => {
+          let fresh = link_spec_empty()
+          link_targets.set(tname, fresh)
+          fresh
+        }
+      }
+      match toml_apply_link_key(spec, section, key, raw_val) {
+        Ok(_) => ()
+        Err(e) => return Err("pion.toml line " + start_line.to_string() + ": " + e)
+      }
+    } else if section == "targets" {
+      let raw_path = if key.length() > 0 && str_code_at(key, 0) == 34 {
+        match toml_unquote(key) {
+          Ok(v) => v
+          Err(e) => return Err("pion.toml line " + start_line.to_string() + ": " + e)
+        }
+      } else if key.length() >= 2 &&
+        str_code_at(key, 0) == 39 &&
+        str_code_at(key, key.length() - 1) == 39 {
+        slice_str(key, 1, key.length() - 1)
+      } else {
+        key
+      }
+      let norm_path = match manifest_normalize_target_path(raw_path) {
+        Ok(p) => p
+        Err(e) => return Err("pion.toml line " + start_line.to_string() + ": " + e)
+      }
+      if target_rules.contains(norm_path) {
+        return Err(
+          "pion.toml line " +
+          start_line.to_string() +
+          ": duplicate [targets] entry `" +
+          norm_path +
+          "`",
+        )
+      }
+      let trimmed_val = toml_trim(raw_val)
+      if trimmed_val.length() < 2 ||
+        str_code_at(trimmed_val, 0) != 91 ||
+        str_code_at(trimmed_val, trimmed_val.length() - 1) != 93 {
+        return Err(
+          "pion.toml line " +
+          start_line.to_string() +
+          ": [targets] value for `" +
+          norm_path +
+          "` must be an array of target predicates",
+        )
+      }
+      let preds = match toml_parse_str_array(raw_val) {
+        Ok(vs) => vs
+        Err(e) => return Err("pion.toml line " + start_line.to_string() + ": " + e)
+      }
+      if preds.length() == 0 {
+        return Err(
+          "pion.toml line " +
+          start_line.to_string() +
+          ": [targets] entry `" +
+          norm_path +
+          "` must have at least one target predicate",
+        )
+      }
+      let mut pi = 0
+      while pi < preds.length() {
+        if !manifest_target_pred_is_valid(preds[pi]) {
+          return Err(
+            "pion.toml line " +
+            start_line.to_string() +
+            ": unknown target predicate `" +
+            preds[pi] +
+            "` in [targets] for `" +
+            norm_path +
+            "`",
+          )
+        }
+        pi = pi + 1
+      }
+      target_rules.set(norm_path, preds)
+    }
+    i = i + 1
+  }
+  if pkg_name.length() == 0 && !is_workspace {
+    return Err("pion.toml: missing `[package]` `name = \"...\"`")
+  }
+  // Note: `[native]` is intentionally allowed in a virtual workspace root so
+  // the workspace root holds the single `allow_deps` authorization list.
+  if test_line > 0 && is_workspace && !saw_package {
+    return Err(
+      "pion.toml line " +
+      test_line.to_string() +
+      ": `[test]` in a virtual workspace root (no `[package]`) applies to no package; declare it in each member's pion.toml",
+    )
+  }
+  if link_dep_line > 0 && is_workspace && !saw_package {
+    return Err(
+      "pion.toml line " +
+      link_dep_line.to_string() +
+      ": `[link.dep.*]` in a virtual workspace root (no `[package]`) applies to no package; declare it in the pion.toml of the package that depends on it",
+    )
+  }
+  toml_prebuilts_whole(prebuilts)?
+  if no_io_line > 0 && is_workspace && !saw_package {
+    return Err(
+      "pion.toml line " +
+      no_io_line.to_string() +
+      ": `[" +
+      no_io_section +
+      "]` in a virtual workspace root (no `[package]`) applies to no package; declare it in each member's pion.toml",
+    )
+  }
+  let mut ddi = 0
+  while ddi < dev_deps.length() {
+    let dname = dev_deps[ddi].name
+    let mut pdi = 0
+    while pdi < deps.length() {
+      if deps[pdi].name == dname {
+        return Err(
+          "pion.toml line " +
+          dev_dep_lines[ddi].to_string() +
+          ": `" +
+          dname +
+          "` is declared in both [dependencies] and [dev-dependencies] (keep it only in [dependencies])",
+        )
+      }
+      pdi = pdi + 1
+    }
+    let mut odi = 0
+    while odi < ddi {
+      if dev_deps[odi].name == dname {
+        return Err(
+          "pion.toml line " +
+          dev_dep_lines[ddi].to_string() +
+          ": duplicate [dev-dependencies] entry `" +
+          dname +
+          "`",
+        )
+      }
+      odi = odi + 1
+    }
+    ddi = ddi + 1
+  }
+  Ok(PackageManifest::{
+    name: pkg_name,
+    version: version,
+    deps: deps,
+    dev_deps: dev_deps,
+    link_libs: link_common.libs,
+    link_common: link_common,
+    link_macos: link_macos,
+    link_linux: link_linux,
+    link_ios: link_ios,
+    link_android: link_android,
+    link_windows: link_windows,
+    link_wasm: link_wasm,
+    link_test_common: link_test_common,
+    link_test_macos: link_test_macos,
+    link_test_linux: link_test_linux,
+    link_test_ios: link_test_ios,
+    link_test_android: link_test_android,
+    link_test_windows: link_test_windows,
+    link_test_wasm: link_test_wasm,
+    link_targets: link_targets,
+    link_test_targets: link_test_targets,
+    link_dep_cc_flags: link_dep_cc_flags,
+    link_dep_prebuilt: link_dep_prebuilt,
+    prebuilts: prebuilts,
+    registry: registry,
+    is_workspace: is_workspace,
+    workspace_members: workspace_members,
+    workspace_default_members: workspace_default_members,
+    has_workspace_default_members: has_workspace_default_members,
+    workspace_deps: workspace_deps,
+    verify_enabled: verify_enabled,
+    no_io_enabled: no_io_enabled,
+    unsafe_policy: unsafe_policy,
+    test_build_bin: test_build_bin,
+    target_rules: target_rules,
+    native_allow_deps: native_allow_deps,
+  })
+}
+
+///|
+fn topo_dfs(
+  idx : Int,
+  names : Array[String],
+  deps : Array[Array[String]],
+  name_to_idx : Map[String, Int],
+  color : Array[Int],
+  stack : Array[String],
+  order : Array[Int],
+  diags : Array[Diagnostic],
+  emit_unknown : Bool,
+) -> Unit {
+  color[idx] = 1
+  stack.push(names[idx])
+  let cur_deps = deps[idx]
+  let mut i = 0
+  while i < cur_deps.length() {
+    let dep_name = cur_deps[i]
+    match name_to_idx.get(dep_name) {
+      None =>
+        if emit_unknown {
+          diags.push(
+            diag_new(
+              span_new(names[idx] + "/pion.toml", 1, 1),
+              "E_UNKNOWN_PACKAGE",
+              "unknown dependency package `" + dep_name + "` required by `" + names[idx] + "`",
+              "defined package in [dependencies]",
+              dep_name,
+              "add `" + dep_name + " = { path = \"...\" }` to `pion.toml`",
+            ),
+          )
+        }
+      Some(didx) =>
+        if color[didx] == 1 {
+          let sb = StringBuilder()
+          let mut k = 0
+          let mut started = false
+          while k < stack.length() {
+            if stack[k] == dep_name {
+              started = true
+            }
+            if started {
+              sb.write_string(stack[k])
+              sb.write_string(" -> ")
+            }
+            k = k + 1
+          }
+          sb.write_string(dep_name)
+          let cycle_str = sb.to_string()
+          diags.push(
+            diag_new(
+              span_new(names[idx] + "/pion.toml", 1, 1),
+              "E_IMPORT_CYCLE",
+              "cyclic package dependency detected: " + cycle_str,
+              "acyclic package dependency graph",
+              cycle_str,
+              "break the dependency cycle involving `" + dep_name + "`",
+            ),
+          )
+        } else if color[didx] == 0 {
+          topo_dfs(didx, names, deps, name_to_idx, color, stack, order, diags, emit_unknown)
+        }
+    }
+    i = i + 1
+  }
+  let _ = stack.pop()
+  color[idx] = 2
+  order.push(idx)
+}
+
+///|
+fn topo_heap_less(names : Array[String], a : Int, b : Int) -> Bool {
+  lock_str_less(names[a], names[b]) || (names[a] == names[b] && a < b)
+}
+
+///|
+fn topo_heap_push(heap : Array[Int], names : Array[String], elem : Int) -> Unit {
+  heap.push(elem)
+  let mut i = heap.length() - 1
+  while i > 0 {
+    let p = (i - 1) / 2
+    if topo_heap_less(names, heap[i], heap[p]) {
+      let tmp = heap[p]
+      heap[p] = heap[i]
+      heap[i] = tmp
+      i = p
+    } else {
+      break
+    }
+  }
+}
+
+///|
+fn topo_heap_pop(heap : Array[Int], names : Array[String]) -> Int {
+  let top = heap[0]
+  let last_idx = heap.length() - 1
+  let last = heap[last_idx]
+  let _ = heap.pop()
+  let n = heap.length()
+  if n > 0 {
+    heap[0] = last
+    let mut i = 0
+    while true {
+      let left = i * 2 + 1
+      let right = left + 1
+      let mut best = i
+      if left < n && topo_heap_less(names, heap[left], heap[best]) {
+        best = left
+      }
+      if right < n && topo_heap_less(names, heap[right], heap[best]) {
+        best = right
+      }
+      if best == i {
+        break
+      }
+      let tmp = heap[i]
+      heap[i] = heap[best]
+      heap[best] = tmp
+      i = best
+    }
+  }
+  top
+}
+
+///|
+/// Canonical lexicographically-smallest Kahn topological sort by package name.
+/// Because any package's transitive dependency closure is downward-closed in
+/// the DAG, restricting this order to a package's transitive closure produces
+/// an identical dependency order regardless of workspace root, member listing,
+/// manifest `[dependencies]` ordering, or unrelated sibling packages.
+pub fn topo_sort_packages(
+  pkg_names : Array[String],
+  pkg_deps : Array[Array[String]],
+) -> TopoSortResult {
+  let n = pkg_names.length()
+  let name_to_idx : Map[String, Int] = Map([])
+  let in_deg : Array[Int] = []
+  let dependents : Array[Array[Int]] = []
+  let diags : Array[Diagnostic] = []
+  let mut i = 0
+  while i < n {
+    let pname = pkg_names[i]
+    if name_to_idx.contains(pname) {
+      diags.push(
+        diag_new(
+          span_new(pname + "/pion.toml", 1, 1),
+          "E_DUPLICATE_PACKAGE",
+          "duplicate package `" + pname + "` in workspace dependency graph",
+          "unique package name per workspace",
+          pname,
+          "pin `" + pname + "` in pion.toml or [workspace.dependencies]",
+        ),
+      )
+    } else {
+      name_to_idx.set(pname, i)
+    }
+    in_deg.push(0)
+    dependents.push([])
+    i = i + 1
+  }
+  i = 0
+  while i < n {
+    let cur_deps = pkg_deps[i]
+    let seen_dep : Map[Int, Bool] = Map([])
+    let mut j = 0
+    while j < cur_deps.length() {
+      let dep_name = cur_deps[j]
+      match name_to_idx.get(dep_name) {
+        None =>
+          diags.push(
+            diag_new(
+              span_new(pkg_names[i] + "/pion.toml", 1, 1),
+              "E_UNKNOWN_PACKAGE",
+              "unknown dependency package `" + dep_name + "` required by `" + pkg_names[i] + "`",
+              "defined package in [dependencies]",
+              dep_name,
+              "add `" + dep_name + " = { path = \"...\" }` to `pion.toml`",
+            ),
+          )
+        Some(didx) =>
+          if !seen_dep.contains(didx) {
+            seen_dep.set(didx, true)
+            in_deg[i] = in_deg[i] + 1
+            if didx != i {
+              dependents[didx].push(i)
+            }
+          }
+      }
+      j = j + 1
+    }
+    i = i + 1
+  }
+  if diags.length() == 0 {
+    let ready : Array[Int] = []
+    i = 0
+    while i < n {
+      if in_deg[i] == 0 {
+        topo_heap_push(ready, pkg_names, i)
+      }
+      i = i + 1
+    }
+    let order : Array[Int] = []
+    while ready.length() > 0 {
+      let u = topo_heap_pop(ready, pkg_names)
+      order.push(u)
+      let children = dependents[u]
+      let mut ci = 0
+      while ci < children.length() {
+        let v = children[ci]
+        in_deg[v] = in_deg[v] - 1
+        if in_deg[v] == 0 {
+          topo_heap_push(ready, pkg_names, v)
+        }
+        ci = ci + 1
+      }
+    }
+    if order.length() == n {
+      return TopoSortResult::{ order: order, diagnostics: diags }
+    }
+  }
+  let color : Array[Int] = []
+  i = 0
+  while i < n {
+    color.push(0)
+    i = i + 1
+  }
+  let dfs_order : Array[Int] = []
+  let stack : Array[String] = []
+  i = 0
+  while i < n {
+    if color[i] == 0 {
+      topo_dfs(i, pkg_names, pkg_deps, name_to_idx, color, stack, dfs_order, diags, false)
+    }
+    i = i + 1
+  }
+  TopoSortResult::{ order: dfs_order, diagnostics: diags }
+}
+
+///|
+pub fn query_workspace_deps_json(
+  pkg_names : Array[String],
+  pkg_deps : Array[Array[String]],
+  sig_hashes : Array[String],
+) -> String {
+  let sb = StringBuilder()
+  sb.write_string("{\"packages\":[")
+  let mut i = 0
+  while i < pkg_names.length() {
+    if i > 0 {
+      sb.write_string(",")
+    }
+    sb.write_string("{\"name\":")
+    sb.write_string(json_quote(pkg_names[i]))
+    sb.write_string(",\"deps\":[")
+    let ds = pkg_deps[i]
+    let mut j = 0
+    while j < ds.length() {
+      if j > 0 {
+        sb.write_string(",")
+      }
+      sb.write_string(json_quote(ds[j]))
+      j = j + 1
+    }
+    sb.write_string("],\"sig_hash\":")
+    let h = if i < sig_hashes.length() { sig_hashes[i] } else { "" }
+    sb.write_string(json_quote(h))
+    sb.write_string("}")
+    i = i + 1
+  }
+  sb.write_string("]}")
+  sb.to_string()
+}
+
+///|
+/// One `[[package]]` entry of `pion.lock`: a git dependency pinned to a full
+/// commit `rev`. `reference` is the requested ref (`manifest_dep_ref`), so a
+/// lock entry is reused only while `pion.toml` still asks for the same thing.
+pub struct LockEntry {
+  name : String
+  git : String
+  reference : String
+  rev : String
+  subdir : String
+  package : String
+}
+
+///|
+/// The real declared package name of a lock entry: `package` when explicitly
+/// recorded, otherwise `name` (100% backward compatible with v1 `pion.lock`).
+pub fn lock_entry_pkg_name(e : LockEntry) -> String {
+  if e.package.length() > 0 {
+    e.package
+  } else {
+    e.name
+  }
+}
+
+///|
+pub fn lock_entry_new(
+  name : String,
+  git : String,
+  reference : String,
+  rev : String,
+  subdir : String,
+) -> LockEntry {
+  LockEntry::{
+    name: name,
+    git: git,
+    reference: reference,
+    rev: rev,
+    subdir: subdir,
+    package: "",
+  }
+}
+
+///|
+pub fn lock_entry_new_pkg(
+  name : String,
+  package : String,
+  git : String,
+  reference : String,
+  rev : String,
+  subdir : String,
+) -> LockEntry {
+  LockEntry::{
+    name: name,
+    git: git,
+    reference: reference,
+    rev: rev,
+    subdir: subdir,
+    package: package,
+  }
+}
+
+///|
+fn lock_entry_sort_key(e : LockEntry) -> String {
+  e.name +
+  "\n" +
+  e.package +
+  "\n" +
+  e.git +
+  "\n" +
+  e.subdir +
+  "\n" +
+  e.reference +
+  "\n" +
+  e.rev
+}
+
+///|
+/// Plain code-unit lexicographic order (independent of the host `String` compare).
+fn lock_str_less(a : String, b : String) -> Bool {
+  let n = if a.length() < b.length() { a.length() } else { b.length() }
+  let mut i = 0
+  while i < n {
+    let ca = str_code_at(a, i)
+    let cb = str_code_at(b, i)
+    if ca != cb {
+      return ca < cb
+    }
+    i = i + 1
+  }
+  a.length() < b.length()
+}
+
+///|
+/// Parses `pion.lock` (`[[package]]` tables of `name`/`git`/`ref`/`rev`/`subdir`).
+pub fn parse_pion_lock(text : String) -> Result[Array[LockEntry], String] {
+  let lines = split_lines(text)
+  let out : Array[LockEntry] = []
+  let mut in_pkg = false
+  let mut name = ""
+  let mut pkg_orig = ""
+  let mut git = ""
+  let mut reference = ""
+  let mut rev = ""
+  let mut subdir = ""
+  let mut start_line = 0
+  let mut i = 0
+  while i <= lines.length() {
+    let at_end = i == lines.length()
+    let clean = if at_end { "" } else { toml_trim(toml_strip_comment(lines[i])) }
+    let is_header = !at_end && clean == "[[package]]"
+    if at_end || is_header {
+      if in_pkg {
+        if name.length() == 0 || git.length() == 0 || rev.length() == 0 {
+          return Err(
+            "pion.lock line " +
+            start_line.to_string() +
+            ": [[package]] needs `name`, `git` and `rev`",
+          )
+        }
+        if !lock_is_hex_oid(rev) {
+          return Err(
+            "pion.lock line " +
+            start_line.to_string() +
+            ": `rev` must be a full lowercase hex commit id (40 or 64 digits)",
+          )
+        }
+        out.push(lock_entry_new_pkg(name, pkg_orig, git, reference, rev, subdir))
+      }
+      if is_header {
+        in_pkg = true
+        name = ""
+        pkg_orig = ""
+        git = ""
+        reference = ""
+        rev = ""
+        subdir = ""
+        start_line = i + 1
+      }
+      i = i + 1
+      continue
+    }
+    if clean.length() == 0 {
+      i = i + 1
+      continue
+    }
+    if str_code_at(clean, 0) == 91 {
+      return Err(
+        "pion.lock line " + (i + 1).to_string() + ": unexpected table `" + clean + "`",
+      )
+    }
+    let eq = toml_find_char(clean, 61, 0)
+    if eq <= 0 {
+      return Err("pion.lock line " + (i + 1).to_string() + ": expected `key = value`")
+    }
+    let key = toml_trim(slice_str(clean, 0, eq))
+    let raw_val = toml_trim(slice_str(clean, eq + 1, clean.length()))
+    if in_pkg {
+      let v = match toml_unquote(raw_val) {
+        Ok(x) => x
+        Err(e) => return Err("pion.lock line " + (i + 1).to_string() + ": " + e)
+      }
+      if key == "name" {
+        name = v
+      } else if key == "package" {
+        pkg_orig = v
+      } else if key == "git" {
+        git = v
+      } else if key == "ref" {
+        reference = v
+      } else if key == "rev" {
+        rev = v
+      } else if key == "subdir" {
+        subdir = v
+      }
+    }
+    i = i + 1
+  }
+  Ok(out)
+}
+
+///|
+/// Deterministic `pion.lock` text: entries sorted by name/package/git/subdir/ref,
+/// one `[[package]]` table each, with every core key always written (`package`
+/// written only when distinct from `name`).
+pub fn format_pion_lock(entries : Array[LockEntry]) -> String {
+  let sorted : Array[LockEntry] = []
+  let mut i = 0
+  while i < entries.length() {
+    sorted.push(entries[i])
+    i = i + 1
+  }
+  i = 1
+  while i < sorted.length() {
+    let cur = sorted[i]
+    let ck = lock_entry_sort_key(cur)
+    let mut j = i - 1
+    while j >= 0 && lock_str_less(ck, lock_entry_sort_key(sorted[j])) {
+      sorted[j + 1] = sorted[j]
+      j = j - 1
+    }
+    sorted[j + 1] = cur
+    i = i + 1
+  }
+  let sb = StringBuilder()
+  sb.write_string("# pion.lock: generated by pionc; do not edit by hand.\n")
+  sb.write_string("version = 1\n")
+  i = 0
+  while i < sorted.length() {
+    let e = sorted[i]
+    sb.write_string("\n[[package]]\nname = ")
+    sb.write_string(json_quote(e.name))
+    if e.package.length() > 0 && e.package != e.name {
+      sb.write_string("\npackage = ")
+      sb.write_string(json_quote(e.package))
+    }
+    sb.write_string("\ngit = ")
+    sb.write_string(json_quote(e.git))
+    sb.write_string("\nref = ")
+    sb.write_string(json_quote(e.reference))
+    sb.write_string("\nrev = ")
+    sb.write_string(json_quote(e.rev))
+    sb.write_string("\nsubdir = ")
+    sb.write_string(json_quote(e.subdir))
+    sb.write_string("\n")
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+///|
+/// Checked lock lookup for `dep`: matches by real package name (compatible with
+/// legacy v1 lockfiles lacking `package`), normalized git URL, normalized subdir
+/// and requested ref. Fails if multiple entries match with conflicting `rev`s.
+pub fn lock_find_checked(
+  entries : Array[LockEntry],
+  dep : ManifestDep,
+) -> Result[Option[LockEntry], String] {
+  let want_pkg = manifest_dep_pkg_name(dep)
+  let want_git = pkg_normalize_git_url(dep.git)
+  let want_sub = pkg_normalize_subdir(dep.subdir)
+  let want_ref = manifest_dep_ref(dep)
+  let mut found : Option[LockEntry] = None
+  let mut i = 0
+  while i < entries.length() {
+    let e = entries[i]
+    let e_pkg = lock_entry_pkg_name(e)
+    if e_pkg == want_pkg &&
+      pkg_normalize_git_url(e.git) == want_git &&
+      pkg_normalize_subdir(e.subdir) == want_sub &&
+      e.reference == want_ref {
+      match found {
+        None => found = Some(e)
+        Some(prev) =>
+          if prev.rev != e.rev {
+            return Err(
+              "ambiguous pion.lock entries for dependency `" +
+              dep.name +
+              "` (package `" +
+              want_pkg +
+              "`, " +
+              want_ref +
+              "): both `" +
+              prev.rev +
+              "` and `" +
+              e.rev +
+              "`",
+            )
+          }
+      }
+    }
+    i = i + 1
+  }
+  Ok(found)
+}
+
+///|
+/// The locked entry for `dep`, if `pion.lock` pins the same package, URL, subdir
+/// and requested ref.
+pub fn lock_find(entries : Array[LockEntry], dep : ManifestDep) -> Option[LockEntry] {
+  match lock_find_checked(entries, dep) {
+    Ok(v) => v
+    Err(_) => None
+  }
+}
+
+///|
+/// Adds `e` to `entries` (keyed by real package name / git / subdir / ref).
+/// Fails when the same dependency source+ref was already resolved to a different
+/// revision. Distinct refs (e.g. `tag:v1` and `tag:v2`) coexist cleanly.
+pub fn lock_add(entries : Array[LockEntry], e : LockEntry) -> Result[Unit, String] {
+  let e_pkg = lock_entry_pkg_name(e)
+  let e_git = pkg_normalize_git_url(e.git)
+  let e_sub = pkg_normalize_subdir(e.subdir)
+  let mut i = 0
+  while i < entries.length() {
+    let o = entries[i]
+    if lock_entry_pkg_name(o) == e_pkg &&
+      pkg_normalize_git_url(o.git) == e_git &&
+      pkg_normalize_subdir(o.subdir) == e_sub &&
+      o.reference == e.reference {
+      if o.rev != e.rev {
+        return Err(
+          "git dependency `" +
+          e_pkg +
+          "` is required as both " +
+          o.reference +
+          " (" +
+          o.rev +
+          ") and " +
+          e.reference +
+          " (" +
+          e.rev +
+          ")",
+        )
+      }
+      return Ok(())
+    }
+    i = i + 1
+  }
+  entries.push(e)
+  Ok(())
+}
+
+///|
+/// Merged `pionc test --json` report over several packages. Keeps the
+/// single-package keys (`ok`, `passed`, `failed`, `tests`) and adds `total`,
+/// `deps_skipped`, `packages` and a `pkg` on every test.
+pub fn format_workspace_test_report_json(
+  packages : Array[String],
+  test_pkgs : Array[String],
+  names : Array[String],
+  passed_flags : Array[Bool],
+  deps_skipped : Int,
+) -> String {
+  format_workspace_test_report_json_with_outputs(
+    packages,
+    test_pkgs,
+    names,
+    passed_flags,
+    deps_skipped,
+    [],
+  )
+}
+
+///|
+pub fn format_workspace_test_report_json_with_outputs(
+  packages : Array[String],
+  test_pkgs : Array[String],
+  names : Array[String],
+  passed_flags : Array[Bool],
+  deps_skipped : Int,
+  outputs : Array[String],
+) -> String {
+  format_runner_test_report_json(
+    packages, test_pkgs, names, passed_flags, deps_skipped, outputs,
+    false, [], 0L, 0L, [], [], [], workspace=true,
+  )
+}
+
+///|
+pub fn format_workspace_test_report_json_with_outputs_timings(
+  packages : Array[String],
+  test_pkgs : Array[String],
+  names : Array[String],
+  passed_flags : Array[Bool],
+  deps_skipped : Int,
+  outputs : Array[String],
+  durs_us : Array[Int64],
+  build_ms : Int64,
+  run_ms : Int64,
+) -> String {
+  format_runner_test_report_json(
+    packages, test_pkgs, names, passed_flags, deps_skipped, outputs,
+    true, durs_us, build_ms, run_ms, [], [], [], workspace=true,
+  )
+}
+
+///|
+/// The first at most `max` bytes of `s`, cut at a UTF-8 boundary.
+pub fn runner_utf8_prefix(s : String, max : Int) -> String {
+  if s.length() <= max {
+    return s
+  }
+  let mut cut = max
+  while cut > 0 && str_code_at(s, cut) >= 128 && str_code_at(s, cut) < 192 {
+    cut = cut - 1
+  }
+  slice_str(s, 0, cut)
+}
+
+///|
+/// The CLI uses one writer for both report shapes. A missing kind (Wasm)
+/// and kind zero both mean there was no successful fallback to report.
+pub fn format_runner_test_report_json(
+  packages : Array[String],
+  test_pkgs : Array[String],
+  names : Array[String],
+  passed_flags : Array[Bool],
+  deps_skipped : Int,
+  outputs : Array[String],
+  timings : Bool,
+  durs_us : Array[Int64],
+  build_ms : Int64,
+  run_ms : Int64,
+  iso_kind : Array[Int],
+  iso_prior : Array[Int],
+  iso_ms : Array[Int64],
+  workspace~ : Bool = false,
+  iso_prior_names~ : Array[Array[String]] = [],
+  iso_err~ : Array[String] = [],
+) -> String {
+  let mut reruns = 0
+  let mut passed = 0
+  let mut failed = 0
+  let mut tests_us : Int64 = 0L
+  let pkg_idx : Map[String, Int] = Map([])
+  let pkg_names : Array[String] = []
+  let pkg_counts : Array[Int] = []
+  let pkg_us : Array[Int64] = []
+  let mut i = 0
+  while i < names.length() && i < passed_flags.length() {
+    if passed_flags[i] {
+      passed = passed + 1
+      if i < iso_kind.length() && iso_kind[i] > 0 {
+        reruns = reruns + 1
+      }
+    } else {
+      failed = failed + 1
+    }
+    let d = if timings && i < durs_us.length() && durs_us[i] > 0L { durs_us[i] } else { 0L }
+    tests_us = tests_us + d
+    if timings && workspace {
+      let p = if i < test_pkgs.length() { test_pkgs[i] } else { "" }
+      match pkg_idx.get(p) {
+        Some(idx) => {
+          pkg_counts[idx] = pkg_counts[idx] + 1
+          pkg_us[idx] = pkg_us[idx] + d
+        }
+        None => {
+          pkg_idx.set(p, pkg_names.length())
+          pkg_names.push(p)
+          pkg_counts.push(1)
+          pkg_us.push(d)
+        }
+      }
+    }
+    i = i + 1
+  }
+  let sb = StringBuilder()
+  sb.write_string("{\"ok\":")
+  sb.write_string(if failed == 0 { "true" } else { "false" })
+  if workspace {
+    sb.write_string(",\"total\":")
+    sb.write_string((passed + failed).to_string())
+  }
+  sb.write_string(",\"passed\":")
+  sb.write_string(passed.to_string())
+  sb.write_string(",\"failed\":")
+  sb.write_string(failed.to_string())
+  if reruns > 0 {
+    sb.write_string(",\"isolated_reruns\":")
+    sb.write_string(reruns.to_string())
+  }
+  if workspace {
+    sb.write_string(",\"deps_skipped\":")
+    sb.write_string(deps_skipped.to_string())
+    sb.write_string(",\"packages\":[")
+    i = 0
+    while i < packages.length() {
+      if i > 0 {
+        sb.write_string(",")
+      }
+      sb.write_string(json_quote(packages[i]))
+      i = i + 1
+    }
+    sb.write_string("]")
+  }
+  sb.write_string(",\"tests\":[")
+  i = 0
+  while i < names.length() && i < passed_flags.length() {
+    if i > 0 {
+      sb.write_string(",")
+    }
+    sb.write_string("{")
+    if workspace {
+      sb.write_string("\"pkg\":")
+      sb.write_string(json_quote(if i < test_pkgs.length() { test_pkgs[i] } else { "" }))
+      sb.write_string(",")
+    }
+    sb.write_string("\"name\":")
+    sb.write_string(json_quote(names[i]))
+    sb.write_string(",\"ok\":")
+    sb.write_string(if passed_flags[i] { "true" } else { "false" })
+    if !passed_flags[i] && i < outputs.length() && outputs[i].length() > 0 {
+      sb.write_string(",\"output\":")
+      sb.write_string(json_quote(outputs[i]))
+    }
+    if passed_flags[i] && i < iso_kind.length() && iso_kind[i] > 0 {
+      sb.write_string(",\"isolated_rerun\":true,\"batch_fail\":")
+      sb.write_string(match iso_kind[i] {
+        2 => "\"early_exit\""
+        3 => "\"exit\""
+        _ => "\"failed\""
+      })
+      if i < iso_prior.length() && iso_prior[i] >= 0 {
+        sb.write_string(",\"batch_prior_tests\":")
+        sb.write_string(iso_prior[i].to_string())
+        if i < iso_prior_names.length() && iso_prior_names[i].length() == iso_prior[i] {
+          sb.write_string(",\"batch_prior\":[")
+          let mut k = 0
+          while k < iso_prior_names[i].length() {
+            if k > 0 {
+              sb.write_string(",")
+            }
+            sb.write_string(json_quote(iso_prior_names[i][k]))
+            k = k + 1
+          }
+          sb.write_string("]")
+        }
+      }
+      if i < iso_err.length() && iso_err[i].length() > 0 {
+        sb.write_string(",\"batch_error\":")
+        sb.write_string(json_quote(runner_utf8_prefix(iso_err[i], 512)))
+      }
+      if timings && i < iso_ms.length() && iso_ms[i] >= 0L {
+        sb.write_string(",\"isolated_rerun_ms\":")
+        sb.write_string(iso_ms[i].to_string())
+      }
+    }
+    if timings {
+      let d = if i < durs_us.length() && durs_us[i] > 0L { durs_us[i] } else { 0L }
+      sb.write_string(",\"duration_us\":")
+      sb.write_string(d.to_string())
+      sb.write_string(",\"duration_ms\":")
+      sb.write_string((d / 1000L).to_string())
+    }
+    sb.write_string("}")
+    i = i + 1
+  }
+  if !timings {
+    sb.write_string("]}")
+    return sb.to_string()
+  }
+  let bms = if build_ms > 0L { build_ms } else { 0L }
+  let rms = if run_ms > 0L { run_ms } else { 0L }
+  sb.write_string("],\"timings\":{\"build_ms\":")
+  sb.write_string(bms.to_string())
+  sb.write_string(",\"run_ms\":")
+  sb.write_string(rms.to_string())
+  sb.write_string(",\"tests_us\":")
+  sb.write_string(tests_us.to_string())
+  if !workspace {
+    sb.write_string("}}")
+    return sb.to_string()
+  }
+  sb.write_string(",\"packages\":[")
+  i = 0
+  while i < pkg_names.length() {
+    if i > 0 {
+      sb.write_string(",")
+    }
+    sb.write_string("{\"package\":")
+    sb.write_string(json_quote(pkg_names[i]))
+    sb.write_string(",\"tests\":")
+    sb.write_string(pkg_counts[i].to_string())
+    sb.write_string(",\"tests_us\":")
+    sb.write_string(pkg_us[i].to_string())
+    sb.write_string("}")
+    i = i + 1
+  }
+  sb.write_string("]}}")
+  sb.to_string()
+}
+
+///|
+/// Package name for `pionc init <dir>`: the last path component, lowercased,
+/// with every character outside `[a-z0-9_]` turned into `_`.
+pub fn init_package_name(dir : String) -> String {
+  let mut end = dir.length()
+  while end > 1 && str_code_at(dir, end - 1) == 47 {
+    end = end - 1
+  }
+  let mut start = end - 1
+  while start >= 0 && str_code_at(dir, start) != 47 {
+    start = start - 1
+  }
+  let sb = StringBuilder()
+  let mut i = start + 1
+  while i < end {
+    let c = str_code_at(dir, i)
+    if c >= 65 && c <= 90 {
+      sb.write_char((c + 32).unsafe_to_char())
+    } else if (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 {
+      sb.write_char(c.unsafe_to_char())
+    } else {
+      sb.write_char('_')
+    }
+    i = i + 1
+  }
+  let raw = sb.to_string()
+  if raw.length() == 0 || raw == "_" || raw == "__" {
+    "app"
+  } else if str_code_at(raw, 0) >= 48 && str_code_at(raw, 0) <= 57 {
+    "pkg_" + raw
+  } else {
+    raw
+  }
+}
+
+///|
+pub fn init_pion_toml(name : String) -> String {
+  "[package]\nname = " +
+  json_quote(name) +
+  "\nversion = \"0.1.0\"\n\n[dependencies]\n"
+}
+
+///|
+/// `src/main.pion` of the default `hello` template (zero dependencies).
+pub fn init_main_source(name : String) -> String {
+  "///| " +
+  name +
+  ": generated by `pionc init`.\n\n" +
+  "///|\npub fn greet(who : String) -> String {\n  \"Hello, \" + who + \"!\"\n}\n\n" +
+  "///|\npub fn main(world : World) -> Int {\n  io_println(world, greet(" +
+  json_quote(name) +
+  "))\n  0\n}\n"
+}
+
+///|
+pub fn init_test_source(name : String) -> String {
+  "///| " +
+  name +
+  " tests.\n\n" +
+  "///|\ntest \"greet\" {\n  debug_assert(greet(\"pion\") == \"Hello, pion!\", \"greet\")\n}\n"
+}
+
+///|
+/// Where `pionc init --template cli` points for growing a command-line tool.
+pub fn init_cli_guide_url() -> String {
+  "https://github.com/AFK-surf/pion/blob/main/docs/cli-guide.md"
+}
+
+///|
+/// `pion.toml` of `pionc init --template cli`: the standard library only
+/// (`{ std = true }`, resolved next to `pionc`, no network), `cmdtest` for
+/// the tests, and `[test] build_bin = true` so they can run the executable.
+pub fn init_cli_pion_toml(name : String) -> String {
+  "[package]\n" +
+  "name = \"" +
+  name +
+  "\"\n" +
+  "version = \"0.1.0\"\n" +
+  "\n" +
+  "[dependencies]\n" +
+  "ioerr = { std = true }\n" +
+  "json = { std = true }\n" +
+  "os = { std = true }\n" +
+  "\n" +
+  "[dev-dependencies]\n" +
+  "cmdtest = { std = true }\n" +
+  "\n" +
+  "# `pionc test` builds the executable first, so tests can run it (std/cmdtest).\n" +
+  "[test]\n" +
+  "build_bin = true\n"
+}
+
+///|
+/// `src/main.pion` of `pionc init --template cli`: hand-written argument
+/// parsing (options before `--`, an unknown option named), `--help` /
+/// `--version` on stdout with exit code 0, `--json` results and failures
+/// through `std/json`, a closed stdout reader not an error, exit code 2 on a
+/// usage error.
+pub fn init_cli_main_source(name : String) -> String {
+  "///| " +
+  name +
+  ": command-line tool generated by `pionc init --template cli`.\n" +
+  "///| Standard library only; README.md says when to move the argument\n" +
+  "///| parsing to the `cli` or `cli_lex` package.\n" +
+  "\n" +
+  "import \"ioerr\"\n" +
+  "import \"json\"\n" +
+  "import \"os\"\n" +
+  "\n" +
+  "///|\n" +
+  "/// `[package] version` of pion.toml, folded in at compile time.\n" +
+  "let VERSION : String = pkg_version()\n" +
+  "\n" +
+  "///|\n" +
+  "let USAGE_LINE : String = \"usage: " +
+  name +
+  " [--json] <command> [args]\"\n" +
+  "\n" +
+  "///|\n" +
+  "pub fn usage() -> String {\n" +
+  "  USAGE_LINE +\n" +
+  "  \"\\n\\ncommands:\\n  greet [name]   print a greeting\\n  cwd            print the working directory\\n\\noptions:\\n  --json         print results and errors as JSON (a usage error stays text)\\n  -h, --help     print this help\\n  -V, --version  print the version\\n  --             end of options: what follows is an argument\"\n" +
+  "}\n" +
+  "\n" +
+  "///|\n" +
+  "pub enum Command {\n" +
+  "  Help\n" +
+  "  Version\n" +
+  "  Greet(String)\n" +
+  "  Cwd\n" +
+  "  Usage(String)\n" +
+  "}\n" +
+  "\n" +
+  "///|\n" +
+  "/// Reads the arguments after the program name: options anywhere before\n" +
+  "/// `--`, everything after it an argument, an unknown option a usage error\n" +
+  "/// that names it.\n" +
+  "pub fn parse_args(args : Array[String]) -> (Command, Bool) {\n" +
+  "  let mut as_json = false\n" +
+  "  let mut help = false\n" +
+  "  let mut version = false\n" +
+  "  let words : Array[String] = []\n" +
+  "  let mut options_end = false\n" +
+  "  for a in args {\n" +
+  "    if options_end || a == \"-\" || !a.starts_with(\"-\") {\n" +
+  "      words.push(a)\n" +
+  "    } else if a == \"--\" {\n" +
+  "      options_end = true\n" +
+  "    } else if a == \"--json\" {\n" +
+  "      as_json = true\n" +
+  "    } else if a == \"-h\" || a == \"--help\" {\n" +
+  "      help = true\n" +
+  "    } else if a == \"-V\" || a == \"--version\" {\n" +
+  "      version = true\n" +
+  "    } else {\n" +
+  "      return (Command::Usage(\"unknown option '\" + a + \"'\"), as_json)\n" +
+  "    }\n" +
+  "  }\n" +
+  "  let cmd = if help || (words.length() == 1 && words[0] == \"help\") {\n" +
+  "    Command::Help\n" +
+  "  } else if version {\n" +
+  "    Command::Version\n" +
+  "  } else if words.length() == 0 {\n" +
+  "    Command::Help\n" +
+  "  } else if words[0] == \"greet\" && words.length() <= 2 {\n" +
+  "    Command::Greet(if words.length() == 2 { words[1] } else { \"world\" })\n" +
+  "  } else if words[0] == \"cwd\" && words.length() == 1 {\n" +
+  "    Command::Cwd\n" +
+  "  } else if words[0] == \"greet\" || words[0] == \"cwd\" {\n" +
+  "    Command::Usage(\"too many arguments for '\" + words[0] + \"'\")\n" +
+  "  } else {\n" +
+  "    Command::Usage(\"unknown command '\" + words[0] + \"'\")\n" +
+  "  }\n" +
+  "  (cmd, as_json)\n" +
+  "}\n" +
+  "\n" +
+  "///|\n" +
+  "/// What a command prints: `--json` writes `{\"greeting\":\"Hello, pion!\"}`\n" +
+  "/// (`#derive(Json)` generates the encoder), text mode just the value.\n" +
+  "#derive(Json)\n" +
+  "pub enum Output {\n" +
+  "  #json(rename = \"version\")\n" +
+  "  Version(String)\n" +
+  "  #json(rename = \"greeting\")\n" +
+  "  Greeting(String)\n" +
+  "  #json(rename = \"cwd\")\n" +
+  "  Cwd(String)\n" +
+  "}\n" +
+  "\n" +
+  "///|\n" +
+  "pub fn render(out : Output, as_json : Bool) -> String {\n" +
+  "  if as_json {\n" +
+  "    json::to_string(out)\n" +
+  "  } else {\n" +
+  "    match out {\n" +
+  "      Output::Version(s) | Output::Greeting(s) | Output::Cwd(s) => s\n" +
+  "    }\n" +
+  "  }\n" +
+  "}\n" +
+  "\n" +
+  "///|\n" +
+  "/// Prints a result on stdout (help text stays text, also with `--json`). A\n" +
+  "/// reader that went away (`| head -1`) is not an error; any other failure to\n" +
+  "/// write is reported like the others.\n" +
+  "fn say(w : World, as_json : Bool, text : String) -> Int {\n" +
+  "  match os::stdout_write_str(w, text + \"\\n\") {\n" +
+  "    Ok(_) => 0\n" +
+  "    Err(e) => if e.kind is ioerr::ErrorKind::BrokenPipe { 0 } else { fail(w, as_json, e) }\n" +
+  "  }\n" +
+  "}\n" +
+  "\n" +
+  "///|\n" +
+  "/// Prints a failure on stderr (one JSON object with `--json`); exit code 1.\n" +
+  "fn fail(w : World, as_json : Bool, e : ioerr::IoError) -> Int {\n" +
+  "  let line = if as_json {\n" +
+  "    \"{\\\"error\\\":\" + json::to_string(e.to_string()) + \",\\\"kind\\\":\\\"\" + ioerr::kind_name(e.kind) + \"\\\"}\"\n" +
+  "  } else {\n" +
+  "    \"error: \" + e.to_string()\n" +
+  "  }\n" +
+  "  let _ = os::stderr_write_str(w, line + \"\\n\")\n" +
+  "  1\n" +
+  "}\n" +
+  "\n" +
+  "///|\n" +
+  "/// Exit codes: 0 success, 1 failure, 2 usage error (text on stderr, even\n" +
+  "/// with `--json`: the command line was not understood).\n" +
+  "pub fn main(w : World) -> Int {\n" +
+  "  let argv = world_args(w)\n" +
+  "  let args : Array[String] = []\n" +
+  "  let mut i = 1\n" +
+  "  while i < argv.length() {\n" +
+  "    args.push(argv[i])\n" +
+  "    i = i + 1\n" +
+  "  }\n" +
+  "  let (cmd, as_json) = parse_args(args)\n" +
+  "  match cmd {\n" +
+  "    Command::Help => say(w, as_json, usage())\n" +
+  "    Command::Version => say(w, as_json, render(Output::Version(VERSION), as_json))\n" +
+  "    Command::Greet(who) => say(w, as_json, render(Output::Greeting(\"Hello, \" + who + \"!\"), as_json))\n" +
+  "    Command::Cwd =>\n" +
+  "    match os::cwd(w) {\n" +
+  "      Ok(d) => say(w, as_json, render(Output::Cwd(d), as_json))\n" +
+  "      Err(e) => fail(w, as_json, e)\n" +
+  "    }\n" +
+  "    Command::Usage(msg) => {\n" +
+  "      let _ = os::stderr_write_str(w, \"error: \" + msg + \"\\n\" + USAGE_LINE + \"\\nrun '" +
+  name +
+  " --help' for the commands\\n\")\n" +
+  "      2\n" +
+  "    }\n" +
+  "  }\n" +
+  "}\n"
+}
+
+///|
+/// `main_test.pion` of `pionc init --template cli`: `parse_args` and
+/// `render` directly, then the built executable through `std/cmdtest`.
+pub fn init_cli_test_source(name : String) -> String {
+  "///| " +
+  name +
+  " tests: `parse_args` and `render` directly, then the real\n" +
+  "///| executable (`[test] build_bin = true`) through `std/cmdtest`.\n" +
+  "\n" +
+  "import \"cmdtest\"\n" +
+  "\n" +
+  "///|\n" +
+  "test \"parse_args: options before --, arguments after it\" {\n" +
+  "  let (c1, j1) = parse_args([\"greet\", \"pion\", \"--json\"])\n" +
+  "  debug_assert(j1, \"--json anywhere\")\n" +
+  "  debug_assert(c1 is Command::Greet(\"pion\"), \"greet name\")\n" +
+  "  let (c2, j2) = parse_args([\"greet\", \"--\", \"--json\"])\n" +
+  "  debug_assert(!j2 && c2 is Command::Greet(\"--json\"), \"after --, an argument\")\n" +
+  "  debug_assert(parse_args([]).0 is Command::Help, \"no arguments prints help\")\n" +
+  "  debug_assert(parse_args([\"greet\", \"--help\"]).0 is Command::Help, \"--help anywhere\")\n" +
+  "  debug_assert(parse_args([\"frobnicate\"]).0 is Command::Usage(_), \"unknown command\")\n" +
+  "  debug_assert(parse_args([\"greet\", \"--bogus\"]).0 is Command::Usage(\"unknown option '--bogus'\"), \"unknown option named\")\n" +
+  "  debug_assert(parse_args([\"greet\", \"a\", \"b\"]).0 is Command::Usage(_), \"too many arguments\")\n" +
+  "}\n" +
+  "\n" +
+  "///|\n" +
+  "test \"render: text and json\" {\n" +
+  "  debug_assert(render(Output::Greeting(\"hi\"), false) == \"hi\", \"text\")\n" +
+  "  debug_assert(render(Output::Cwd(\"a\\\"b\\\\c\\n\"), true) == \"{\\\"cwd\\\":\\\"a\\\\\\\"b\\\\\\\\c\\\\n\\\"}\", \"json escapes\")\n" +
+  "  debug_assert(render(Output::Cwd(\"héllo, 世界\"), true) == \"{\\\"cwd\\\":\\\"héllo, 世界\\\"}\", \"json keeps non-ASCII as UTF-8\")\n" +
+  "}\n" +
+  "\n" +
+  "///|\n" +
+  "test \"the executable: stdout, stderr and exit codes\" (w : World) {\n" +
+  "  cmdtest::bin(w).arg(\"--help\").output(w).assert_code(0).assert_stderr_eq(\"\").assert_stdout_contains(\"usage: " +
+  name +
+  " \")\n" +
+  "  cmdtest::bin(w).arg(\"--version\").output(w).assert_code(0).assert_stdout_eq(VERSION + \"\\n\")\n" +
+  "  cmdtest::bin(w).args([\"--json\", \"--version\"]).output(w).assert_code(0).assert_stdout_eq(\"{\\\"version\\\":\\\"\" + VERSION + \"\\\"}\\n\")\n" +
+  "  cmdtest::bin(w).args([\"greet\", \"pion\"]).output(w).assert_code(0).assert_stdout_eq(\"Hello, pion!\\n\").assert_stderr_eq(\"\")\n" +
+  "  cmdtest::bin(w).args([\"greet\", \"--json\"]).output(w).assert_code(0).assert_stdout_eq(\"{\\\"greeting\\\":\\\"Hello, world!\\\"}\\n\")\n" +
+  "  for bad in [[\"frobnicate\"], [\"greet\", \"--bogus\"], [\"cwd\", \"x\"]] {\n" +
+  "    cmdtest::bin(w).args(bad).output(w).assert_code(2).assert_stdout_eq(\"\").assert_stderr_contains(\"usage: " +
+  name +
+  " \")\n" +
+  "  }\n" +
+  "}\n"
+}
+
+///|
+/// `README.md` of `pionc init --template cli`: how to run it, and when to
+/// move the argument parsing to the registry `cli` or `cli_lex` package
+/// (sizes of the same program written three ways).
+pub fn init_cli_readme(name : String) -> String {
+  "# " +
+  name +
+  "\n" +
+  "\n" +
+  "A command-line tool generated by `pionc init --template cli`.\n" +
+  "\n" +
+  "```sh\n" +
+  "pionc run -- greet pion       # Hello, pion!\n" +
+  "pionc run -- --json greet     # {\"greeting\":\"Hello, world!\"}\n" +
+  "pionc test                    # builds the executable, then runs main_test.pion\n" +
+  "pionc build --release -o " +
+  name +
+  "\n" +
+  "```\n" +
+  "\n" +
+  "Results go to stdout and errors to stderr.\n" +
+  "With `--json`, a result and an error after the command line was understood are one JSON object each; a usage error stays text.\n" +
+  "Exit codes: 0 success, 1 failure, 2 usage error.\n" +
+  "`--version` prints `[package] version` of `pion.toml`, read at compile time.\n" +
+  "\n" +
+  "## Growing from here\n" +
+  "\n" +
+  "`src/main.pion` parses the command line by hand with the standard library only: it builds offline and is the smallest program.\n" +
+  "When the options grow, move the parsing to a registry package (`pionc add cli_lex`, `pionc add argp` or `pionc add cli`, which fetch it and pin it in `pion.lock`; later builds use the cache):\n" +
+  "\n" +
+  "| arguments parsed by | executable (`--release --strip`) | cold build (fastest of 11) |\n" +
+  "|---|--:|--:|\n" +
+  "| hand-written (this template) | ≈ 48 KB | 1.0 s |\n" +
+  "| `cli_lex` 0.1.0 | ≈ 52 KB (+4 KB) | 1.3 s |\n" +
+  "| `cli` 0.3.1 | ≈ 118 KB (+70 KB) | 2.0 s |\n" +
+  "\n" +
+  "The same command line (`greet [name]`, `cwd`, `--json`, `--`, help, version, usage errors with exit code 2) with the same normal paths, written three ways; the error paths differ in details (`cli` prints its own help and usage-error text, for one).\n" +
+  "Measured on one Linux x86_64 machine (GCC 14.2, GNU ld 2.44) with pionc 0.1.0; a cold build starts from an empty cache, so it compiles the standard-library packages too.\n" +
+  "Alignment padding can move a size by a page or more when the linker or the system changes: the differences between the rows say more than the absolute numbers.\n" +
+  "\n" +
+  "- `cli_lex` (after Rust `lexopt`): the command line is small and fixed, or size matters more than generated help; you write the help text.\n" +
+  "- `argp`: fixed options and one level of subcommands, declared once as data; generated `--help` and usage errors, environment-variable fallbacks and defaults. Check the declaration in a unit test with `argp::check(spec())`.\n" +
+  "- `cli` (after Rust `clap`): what `argp` leaves out: nested subcommands, constraints between arguments, shell completion, generated docs.\n" +
+  "\n" +
+  "On a larger program (`relman-min`: four subcommands, an HTTPS client, a config file; `benchmarks/cli_rosetta` in the Pion repository), `cli_lex` adds 4.1 KB over hand-written parsing, `argp` 0.1.0 20.5 KB and `cli` 0.3.1 61.6 KB (`--release --strip`, Linux x86_64, GNU ld 2.44, all on one machine; `benchmarks/results/cli-rosetta-pion.linux-x86_64.json`). GNU ld rounds each to 4 KB pages, so a row moves by a page on another machine or linker.\n" +
+  "\n" +
+  "The Pion CLI guide covers arguments, output, files, subprocesses, errors and testing: `docs/cli-guide.md` in the Pion repository (" +
+  init_cli_guide_url() +
+  ").\n"
+}
+
+///|
+pub fn init_service_pion_toml(name : String) -> String {
+  init_pion_toml(name)
+}
+
+///|
+pub fn init_service_worker_source(name : String) -> String {
+  "///| " +
+  name +
+  ": background worker consuming commands over a `Channel`.\n\n" +
+  "///|\npub enum ServiceJob {\n  Compute(Int)\n  Stop\n}\n\n" +
+  "///|\npub fn handle_job(input : Int) -> Int {\n  input * 2 + 1\n}\n\n" +
+  "///|\npub fn run_worker(\n  world : World,\n  jobs : Channel[ServiceJob],\n  results : Channel[Int],\n) -> Unit {\n  let _ = world\n  while true {\n    match jobs.recv() {\n      Some(ServiceJob::Compute(n)) => {\n        let _ = results.send(handle_job(n))\n      }\n      Some(ServiceJob::Stop) => break\n      None => break\n    }\n  }\n  results.close()\n}\n"
+}
+
+///|
+pub fn init_service_main_source(name : String) -> String {
+  "///| " +
+  name +
+  ": service generated by `pionc init --template service`.\n\n" +
+  "///|\npub fn main(world : World) -> Int {\n  let jobs : Channel[ServiceJob] = Channel::new(16)\n  let results : Channel[Int] = Channel::new(16)\n  scope(world, fn(s : Scope) -> Unit {\n    spawn(s, fn() -> Unit {\n      run_worker(world, jobs, results)\n    })\n    let _ = jobs.send(ServiceJob::Compute(10))\n    let _ = jobs.send(ServiceJob::Compute(20))\n    let _ = jobs.send(ServiceJob::Stop)\n    let mut total = 0\n    while true {\n      match results.recv() {\n        Some(v) => total = total + v\n        None => break\n      }\n    }\n    io_println(world, \"service \" + " +
+  json_quote(name) +
+  " + \" total=\" + total.to_string())\n  })\n  0\n}\n"
+}
+
+///|
+pub fn init_service_test_source(name : String) -> String {
+  "///| " +
+  name +
+  " service tests.\n\n" +
+  "///|\ntest \"worker job handling\" {\n  let jobs : Channel[ServiceJob] = Channel::new(4)\n  let _ = jobs.send(ServiceJob::Compute(20))\n  let _ = jobs.send(ServiceJob::Stop)\n  match jobs.recv() {\n    Some(ServiceJob::Compute(n)) => debug_assert(handle_job(n) == 41, \"handle_job\")\n    _ => debug_assert(false, \"expected Compute\")\n  }\n  match jobs.recv() {\n    Some(ServiceJob::Stop) => ()\n    _ => debug_assert(false, \"expected Stop\")\n  }\n}\n"
+}
+
+///|
+pub fn init_invar_pion_toml(name : String) -> String {
+  "[package]\nname = " +
+  json_quote(name) +
+  "\nversion = \"0.1.0\"\n\n[dependencies]\n# Example git dependency from pion-packages:\n# json = { git = \"https://github.com/AFK-surf/pion-packages.git\", tag = \"json-v0.1.0\", subdir = \"packages/json\" }\n"
+}
+
+///|
+pub fn init_invar_protocol_source(name : String) -> String {
+  "///| " +
+  name +
+  ": Send-safe commands and events exchanged between render and worker threads.\n\n" +
+  "///|\npub enum AppCmd {\n  Ping(Int)\n  Shutdown\n}\n\n" +
+  "///|\npub enum AppEvent {\n  Pong(Int)\n}\n"
+}
+
+///|
+pub fn init_invar_worker_source(name : String) -> String {
+  "///| " +
+  name +
+  ": background worker thread owning `World` (all blocking IO and heavy compute live here).\n\n" +
+  "///|\npub fn process_cmd(cmd : AppCmd) -> Option[AppEvent] {\n  match cmd {\n    AppCmd::Ping(n) => Some(AppEvent::Pong(n + 1))\n    AppCmd::Shutdown => None\n  }\n}\n\n" +
+  "///|\npub fn run_worker(\n  world : World,\n  cmd_rx : Channel[AppCmd],\n  ev_tx : Channel[AppEvent],\n  wake : () -> Unit,\n) -> Unit {\n  let _ = world\n  while true {\n    match cmd_rx.recv() {\n      Some(cmd) => {\n        match process_cmd(cmd) {\n          Some(ev) => {\n            let _ = ev_tx.send(ev)\n            wake()\n          }\n          None => break\n        }\n      }\n      None => break\n    }\n  }\n  ev_tx.close()\n}\n"
+}
+
+///|
+pub fn init_invar_view_source(name : String) -> String {
+  "///| " +
+  name +
+  ": render-thread view state and event dispatch (zero World, zero blocking IO).\n\n" +
+  "///|\npub struct ViewState {\n  mut last_pong : Int\n  mut events_seen : Int\n}\n\n" +
+  "///|\n#render_thread\npub fn view_state_new() -> ViewState {\n  ViewState::{ last_pong: 0, events_seen: 0 }\n}\n\n" +
+  "///|\n#render_thread\npub fn on_ping_click(cmd_tx : Channel[AppCmd], seq : Int) -> Bool {\n  // With Invar, call `worker.send(AppCmd::Ping(seq))` from button/input callbacks.\n  cmd_tx.send(AppCmd::Ping(seq))\n}\n\n" +
+  "///|\n#render_thread\npub fn apply_event(state : ViewState, ev : AppEvent) -> Unit {\n  match ev {\n    AppEvent::Pong(n) => {\n      state.last_pong = n\n      state.events_seen = state.events_seen + 1\n    }\n  }\n}\n\n" +
+  "///|\n#render_thread\npub fn drain_events(state : ViewState, ev_rx : Channel[AppEvent]) -> Int {\n  // With Invar, `worker.bind(fn(ev) { apply_event(state, ev) })` registers `ui::on_before_frame`\n  // to zero-latency batch-drain `Mutex[Array[AppEvent]]` on the render thread before each frame.\n  let mut count = 0\n  while true {\n    match ev_rx.recv() {\n      Some(ev) => {\n        apply_event(state, ev)\n        count = count + 1\n      }\n      None => break\n    }\n  }\n  count\n}\n"
+}
+
+///|
+pub fn init_invar_main_source(name : String) -> String {
+  "///| " +
+  name +
+  ": dual-thread Invar app skeleton generated by `pionc init --template invar-app`.\n\n" +
+  "///|\npub fn main(world : World) -> Int {\n  let cmd_ch : Channel[AppCmd] = Channel::new(32)\n  let ev_ch : Channel[AppEvent] = Channel::new(32)\n  scope(world, fn(s : Scope) -> Unit {\n    // Background worker owns `world`.\n    // With Invar: `let (worker, ctx) = ui::Worker::pair()`, bind `worker.bind(...)`,\n    // run `ctx.run_loop(fn(cmd, emit) { ... })` inside `spawn` (emitting wakes via `ui::wake_now()`),\n    // and call `worker.send(cmd)` / `worker.close()` from the render thread.\n    // For wasm32 and deterministic `Tester` runs, use `ui::Worker::inline(...)`.\n    spawn(s, fn() -> Unit {\n      run_worker(world, cmd_ch, ev_ch, fn() -> Unit { () })\n    })\n    let state = view_state_new()\n    let _ = on_ping_click(cmd_ch, 41)\n    let _ = cmd_ch.send(AppCmd::Shutdown)\n    let n = drain_events(state, ev_ch)\n    io_println(\n      world,\n      " +
+  json_quote(name + ": drained=") +
+  " + n.to_string() + \" last_pong=\" + state.last_pong.to_string(),\n    )\n  })\n  0\n}\n"
+}
+
+///|
+pub fn init_invar_test_source(name : String) -> String {
+  "///| " +
+  name +
+  " render/worker protocol tests.\n\n" +
+  "///|\ntest \"cmd -> worker -> event roundtrip\" {\n  let cmd_ch : Channel[AppCmd] = Channel::new(8)\n  let ev_ch : Channel[AppEvent] = Channel::new(8)\n  let state = view_state_new()\n  debug_assert(on_ping_click(cmd_ch, 41), \"send ping\")\n  let _ = cmd_ch.send(AppCmd::Shutdown)\n  while true {\n    match cmd_ch.recv() {\n      Some(cmd) => {\n        match process_cmd(cmd) {\n          Some(ev) => {\n            let _ = ev_ch.send(ev)\n          }\n          None => break\n        }\n      }\n      None => break\n    }\n  }\n  ev_ch.close()\n  let n = drain_events(state, ev_ch)\n  debug_assert(n == 1 && state.last_pong == 42 && state.events_seen == 1, \"pong 42\")\n}\n"
+}
+
+///|
+/// A full git object id: 40 (SHA-1) or 64 (SHA-256) lowercase hex digits.
+pub fn lock_is_hex_oid(s : String) -> Bool {
+  if s.length() != 40 && s.length() != 64 {
+    return false
+  }
+  let mut i = 0
+  while i < s.length() {
+    let c = str_code_at(s, i)
+    if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102)) {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+///|
+/// One `index/<name>.toml` entry of a git-index package registry: where the
+/// package's source lives (`git` + at most one of `tag` / `rev` / `branch`,
+/// optional monorepo `subdir`) and its published `version`.
+pub struct RegistryEntry {
+  name : String
+  version : String
+  git : String
+  tag : String
+  rev : String
+  branch : String
+  subdir : String
+}
+
+///|
+/// Path of a package's entry inside a registry index repository.
+pub fn registry_index_path(name : String) -> String {
+  "index/" + name + ".toml"
+}
+
+///|
+/// A dependency / registry package name usable as a bare `pion.toml` key:
+/// `[A-Za-z_][A-Za-z0-9_-]*`.
+pub fn manifest_valid_dep_name(name : String) -> Bool {
+  if name.length() == 0 {
+    return false
+  }
+  let mut i = 0
+  while i < name.length() {
+    let c = str_code_at(name, i)
+    let alpha = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+    let digit = c >= 48 && c <= 57
+    if i == 0 && !alpha {
+      return false
+    }
+    if !alpha && !digit && c != 45 {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+///|
+/// Parses a registry index entry (`git = "..."`, `tag`/`rev`/`branch`,
+/// `subdir`, `version`, optional `name` that must match).
+pub fn parse_registry_entry(
+  name : String,
+  text : String,
+) -> Result[RegistryEntry, String] {
+  let lines = split_lines(text)
+  let mut git = ""
+  let mut tag = ""
+  let mut rev = ""
+  let mut branch = ""
+  let mut subdir = ""
+  let mut version = ""
+  let mut i = 0
+  while i < lines.length() {
+    let clean = toml_trim(toml_strip_comment(lines[i]))
+    if clean.length() == 0 || str_code_at(clean, 0) == 91 {
+      i = i + 1
+      continue
+    }
+    let eq = toml_find_char(clean, 61, 0)
+    if eq <= 0 {
+      return Err(
+        registry_index_path(name) +
+        " line " +
+        (i + 1).to_string() +
+        ": expected `key = value`",
+      )
+    }
+    let key = toml_trim(slice_str(clean, 0, eq))
+    let v = match toml_unquote(slice_str(clean, eq + 1, clean.length())) {
+      Ok(x) => x
+      Err(e) =>
+        return Err(
+          registry_index_path(name) + " line " + (i + 1).to_string() + ": " + e,
+        )
+    }
+    if key == "git" {
+      git = v
+    } else if key == "tag" {
+      tag = v
+    } else if key == "rev" {
+      rev = v
+    } else if key == "branch" {
+      branch = v
+    } else if key == "subdir" {
+      subdir = v
+    } else if key == "version" {
+      version = v
+    } else if key == "name" && v != name {
+      return Err(
+        registry_index_path(name) + ": entry is for package `" + v + "`",
+      )
+    }
+    i = i + 1
+  }
+  if git.length() == 0 {
+    return Err(registry_index_path(name) + ": missing `git = \"...\"`")
+  }
+  let mut nrefs = 0
+  if tag.length() > 0 {
+    nrefs = nrefs + 1
+  }
+  if rev.length() > 0 {
+    nrefs = nrefs + 1
+  }
+  if branch.length() > 0 {
+    nrefs = nrefs + 1
+  }
+  if nrefs > 1 {
+    return Err(
+      registry_index_path(name) + ": more than one of `tag`, `rev`, `branch`",
+    )
+  }
+  Ok(RegistryEntry::{
+    name: name,
+    version: version,
+    git: git,
+    tag: tag,
+    rev: rev,
+    branch: branch,
+    subdir: subdir,
+  })
+}
+
+///|
+/// The `pion.toml` dependency for a registry entry, remembering `registry`.
+pub fn registry_entry_dep(e : RegistryEntry, registry : String) -> ManifestDep {
+  ManifestDep::{
+    name: e.name,
+    package: "",
+    path: "",
+    git: e.git,
+    tag: e.tag,
+    rev: e.rev,
+    branch: e.branch,
+    subdir: e.subdir,
+    registry: registry,
+    version: e.version,
+    workspace: false,
+    std: false,
+  }
+}
+
+///|
+/// Inline-table form of a dependency, with keys in a fixed order:
+/// `{ [package = "...", ]workspace = true }`, `{ [package = "...", ]path = "..." }`
+/// or `{ [package = "...", ]git = "...", tag = "...", subdir = "...", version = "...",
+/// registry = "..." }` (empty keys left out).
+pub fn format_dep_inline(dep : ManifestDep) -> String {
+  let pkg_prefix = if dep.package.length() > 0 {
+    "package = " + json_quote(dep.package) + ", "
+  } else {
+    ""
+  }
+  if dep.workspace {
+    return "{ " + pkg_prefix + "workspace = true }"
+  }
+  if dep.std {
+    return "{ " + pkg_prefix + "std = true }"
+  }
+  if dep.git.length() == 0 {
+    return "{ " + pkg_prefix + "path = " + json_quote(dep.path) + " }"
+  }
+  let sb = StringBuilder()
+  sb.write_string("{ ")
+  sb.write_string(pkg_prefix)
+  sb.write_string("git = ")
+  sb.write_string(json_quote(dep.git))
+  if dep.tag.length() > 0 {
+    sb.write_string(", tag = ")
+    sb.write_string(json_quote(dep.tag))
+  }
+  if dep.rev.length() > 0 {
+    sb.write_string(", rev = ")
+    sb.write_string(json_quote(dep.rev))
+  }
+  if dep.branch.length() > 0 {
+    sb.write_string(", branch = ")
+    sb.write_string(json_quote(dep.branch))
+  }
+  if dep.subdir.length() > 0 {
+    sb.write_string(", subdir = ")
+    sb.write_string(json_quote(dep.subdir))
+  }
+  if dep.version.length() > 0 {
+    sb.write_string(", version = ")
+    sb.write_string(json_quote(dep.version))
+  }
+  if dep.registry.length() > 0 {
+    sb.write_string(", registry = ")
+    sb.write_string(json_quote(dep.registry))
+  }
+  sb.write_string(" }")
+  sb.to_string()
+}
+
+///|
+/// Splits at every newline, keeping a trailing empty segment ("a\n" -> ["a", ""]).
+fn toml_split_keep(text : String) -> Array[String] {
+  let out : Array[String] = []
+  let mut start = 0
+  let mut i = 0
+  while i < text.length() {
+    if str_code_at(text, i) == 10 {
+      out.push(slice_str(text, start, i))
+      start = i + 1
+    }
+    i = i + 1
+  }
+  out.push(slice_str(text, start, text.length()))
+  out
+}
+
+///|
+/// Sets `dep` in the named table (`dependencies` or `workspace.dependencies`) of
+/// a `pion.toml` text: replaces the line of an existing entry with the same name
+/// in place, else appends it after the table's last entry (creating the table at
+/// the end when missing). Every other line is kept byte for byte.
+fn manifest_set_dependency_in_section(
+  text : String,
+  target_section : String,
+  dep : ManifestDep,
+) -> String {
+  let line = dep.name + " = " + format_dep_inline(dep)
+  let lines = toml_split_keep(text)
+  let mut section = ""
+  let mut dep_header = -1
+  let mut last_entry = -1
+  let mut i = 0
+  while i < lines.length() {
+    let clean = toml_trim(toml_strip_comment(lines[i]))
+    if clean.length() > 0 {
+      if str_code_at(clean, 0) == 91 &&
+        str_code_at(clean, clean.length() - 1) == 93 {
+        section = toml_trim(slice_str(clean, 1, clean.length() - 1))
+        if section == target_section && dep_header < 0 {
+          dep_header = i
+        }
+      } else if section == target_section {
+        let eq = toml_find_char(clean, 61, 0)
+        if eq > 0 && toml_trim(slice_str(clean, 0, eq)) == dep.name {
+          lines[i] = line
+          return join_lines_nl(lines)
+        }
+        last_entry = i
+      }
+    }
+    i = i + 1
+  }
+  if dep_header >= 0 {
+    let at = if last_entry > dep_header { last_entry + 1 } else { dep_header + 1 }
+    let out : Array[String] = []
+    let mut j = 0
+    while j < lines.length() {
+      if j == at {
+        out.push(line)
+      }
+      out.push(lines[j])
+      j = j + 1
+    }
+    if at >= lines.length() {
+      out.push(line)
+    }
+    return join_lines_nl(out)
+  }
+  let sb = StringBuilder()
+  sb.write_string(text)
+  if text.length() > 0 && str_code_at(text, text.length() - 1) != 10 {
+    sb.write_string("\n")
+  }
+  if text.length() > 0 {
+    sb.write_string("\n")
+  }
+  sb.write_string("[")
+  sb.write_string(target_section)
+  sb.write_string("]\n")
+  sb.write_string(line)
+  sb.write_string("\n")
+  sb.to_string()
+}
+
+///|
+/// Sets `dep` in the `[dependencies]` table of a `pion.toml` text: replaces
+/// the line of an existing entry with the same name in place, else appends it
+/// after the table's last entry (creating the table at the end when missing).
+/// Every other line is kept byte for byte, and setting the same dependency
+/// again returns the text unchanged.
+pub fn manifest_set_dependency(text : String, dep : ManifestDep) -> String {
+  manifest_set_dependency_in_section(text, "dependencies", dep)
+}
+
+///|
+/// Sets `dep` in the `[dev-dependencies]` table of a `pion.toml` text (same
+/// in-place rules as `manifest_set_dependency`).
+pub fn manifest_set_dev_dependency(text : String, dep : ManifestDep) -> String {
+  manifest_set_dependency_in_section(text, "dev-dependencies", dep)
+}
+
+///|
+/// Sets `dep` in the `[workspace.dependencies]` table of a workspace `pion.toml`.
+pub fn manifest_set_workspace_dependency(text : String, dep : ManifestDep) -> String {
+  manifest_set_dependency_in_section(text, "workspace.dependencies", dep)
+}
+
+///|
+fn join_lines_nl(lines : Array[String]) -> String {
+  let sb = StringBuilder()
+  let mut i = 0
+  while i < lines.length() {
+    if i > 0 {
+      sb.write_string("\n")
+    }
+    sb.write_string(lines[i])
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+///|
+/// Semantic lock entry key: `(real_pkg_name, norm_git, norm_subdir, ref, rev)`.
+fn lock_entry_sem_key(e : LockEntry) -> String {
+  lock_entry_pkg_name(e) +
+  "\n" +
+  pkg_normalize_git_url(e.git) +
+  "\n" +
+  pkg_normalize_subdir(e.subdir) +
+  "\n" +
+  e.reference +
+  "\n" +
+  e.rev
+}
+
+///|
+/// Semantic equivalence between two `pion.lock` entry sets, normalizing URL
+/// trailing slashes and `subdir` forms (e.g. `./packages/json/` == `packages/json`).
+pub fn lock_entries_equiv(a : Array[LockEntry], b : Array[LockEntry]) -> Bool {
+  if a.length() != b.length() {
+    return false
+  }
+  let ka : Array[String] = []
+  let kb : Array[String] = []
+  let mut i = 0
+  while i < a.length() {
+    ka.push(lock_entry_sem_key(a[i]))
+    kb.push(lock_entry_sem_key(b[i]))
+    i = i + 1
+  }
+  // Insertion sort both key arrays lexicographically.
+  i = 1
+  while i < ka.length() {
+    let cur = ka[i]
+    let mut j = i - 1
+    while j >= 0 && lock_str_less(cur, ka[j]) {
+      ka[j + 1] = ka[j]
+      j = j - 1
+    }
+    ka[j + 1] = cur
+    i = i + 1
+  }
+  i = 1
+  while i < kb.length() {
+    let cur = kb[i]
+    let mut j = i - 1
+    while j >= 0 && lock_str_less(cur, kb[j]) {
+      kb[j + 1] = kb[j]
+      j = j - 1
+    }
+    kb[j + 1] = cur
+    i = i + 1
+  }
+  i = 0
+  while i < ka.length() {
+    if ka[i] != kb[i] {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+///|
+/// Returns the locked `rev` matching `target`'s exact `(real_pkg, norm_git, norm_subdir, ref)`,
+/// or `""` when not present.
+pub fn lock_rev_for_entry(entries : Array[LockEntry], target : LockEntry) -> String {
+  let t_pkg = lock_entry_pkg_name(target)
+  let t_git = pkg_normalize_git_url(target.git)
+  let t_sub = pkg_normalize_subdir(target.subdir)
+  let mut i = 0
+  while i < entries.length() {
+    let o = entries[i]
+    if lock_entry_pkg_name(o) == t_pkg &&
+      pkg_normalize_git_url(o.git) == t_git &&
+      pkg_normalize_subdir(o.subdir) == t_sub &&
+      o.reference == target.reference {
+      return o.rev
+    }
+    i = i + 1
+  }
+  ""
+}
+
+///|
+/// The locked commit of the git dependency `name` ("" when not locked).
+pub fn lock_rev_of(entries : Array[LockEntry], name : String) -> String {
+  let mut i = 0
+  while i < entries.length() {
+    if entries[i].name == name {
+      return entries[i].rev
+    }
+    i = i + 1
+  }
+  ""
+}
+
+///|
+fn mf_is_abs_path(p : String) -> Bool {
+  let n = p.length()
+  if n == 0 {
+    return false
+  }
+  if str_code_at(p, 0) == 47 {
+    return true
+  }
+  if n >= 3 {
+    let c0 = str_code_at(p, 0)
+    let is_drive = (c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122)
+    let c2 = str_code_at(p, 2)
+    if is_drive && str_code_at(p, 1) == 58 && (c2 == 47 || c2 == 92) {
+      return true
+    }
+  }
+  false
+}
+
+///|
+fn mf_join_path(base : String, rel : String) -> String {
+  if base.length() == 0 || base == "." {
+    return rel
+  }
+  if rel.length() == 0 {
+    return base
+  }
+  if str_code_at(base, base.length() - 1) == 47 {
+    base + rel
+  } else {
+    base + "/" + rel
+  }
+}
+
+///|
+fn mf_normalize_path(path : String) -> String {
+  let is_abs = path.length() > 0 && str_code_at(path, 0) == 47
+  let parts : Array[String] = []
+  let mut seg_start = 0
+  let mut i = 0
+  while i <= path.length() {
+    let is_sep = i == path.length() || str_code_at(path, i) == 47
+    if is_sep {
+      // Segments are copied as whole byte ranges so UTF-8 names stay intact.
+      let seg = slice_str(path, seg_start, i)
+      seg_start = i + 1
+      if seg.length() == 0 || seg == "." {
+        ()
+      } else if seg == ".." {
+        if parts.length() > 0 && parts[parts.length() - 1] != ".." {
+          let _ = parts.pop()
+        } else if !is_abs {
+          parts.push("..")
+        }
+      } else {
+        parts.push(seg)
+      }
+    }
+    i = i + 1
+  }
+  let out = StringBuilder()
+  if is_abs {
+    out.write_char('/')
+  }
+  let mut j = 0
+  while j < parts.length() {
+    if j > 0 {
+      out.write_char('/')
+    }
+    out.write_string(parts[j])
+    j = j + 1
+  }
+  let res = out.to_string()
+  if res.length() == 0 {
+    "."
+  } else {
+    res
+  }
+}
+
+///|
+fn mf_split_path_segs(norm : String) -> Array[String] {
+  let segs : Array[String] = []
+  let n = norm.length()
+  let mut start = 0
+  if n > 0 && str_code_at(norm, 0) == 47 {
+    start = 1
+  }
+  let mut i = start
+  while i <= n {
+    if i == n || str_code_at(norm, i) == 47 {
+      if i > start {
+        let seg = slice_str(norm, start, i)
+        if seg != "." {
+          segs.push(seg)
+        }
+      }
+      start = i + 1
+    }
+    i = i + 1
+  }
+  segs
+}
+
+///|
+fn mf_rebase_rel_path(from_dir : String, target : String) -> String {
+  let f_segs = mf_split_path_segs(from_dir)
+  let t_segs = mf_split_path_segs(target)
+  let mut common = 0
+  while common < f_segs.length() &&
+    common < t_segs.length() &&
+    f_segs[common] == t_segs[common] {
+    common = common + 1
+  }
+  if common < f_segs.length() && f_segs[common] == ".." {
+    return target
+  }
+  let out : Array[String] = []
+  let mut i = common
+  while i < f_segs.length() {
+    out.push("..")
+    i = i + 1
+  }
+  let mut j = common
+  while j < t_segs.length() {
+    out.push(t_segs[j])
+    j = j + 1
+  }
+  if out.length() == 0 {
+    return "."
+  }
+  let sb = StringBuilder()
+  let mut k = 0
+  while k < out.length() {
+    if k > 0 {
+      sb.write_char('/')
+    }
+    sb.write_string(out[k])
+    k = k + 1
+  }
+  sb.to_string()
+}
+
+///|
+/// Resolves a `workspace = true` dependency against the workspace root's
+/// `[workspace.dependencies]`. Non-workspace dependencies are returned unchanged.
+/// Path dependencies are rewritten relative to `ws_root_dir` (canonical absolute
+/// path when `ws_root_dir` is absolute, or rebased relative to `pkg_dir` when
+/// both are relative) so sub-packages at any nesting depth locate the target.
+pub fn manifest_resolve_ws_dep(
+  dep : ManifestDep,
+  ws_root_dir : String,
+  pkg_dir : String,
+  ws_deps : Array[ManifestDep],
+) -> Result[ManifestDep, String] {
+  if !dep.workspace {
+    return Ok(dep)
+  }
+  // 1. Direct match by dependency key (`wdep.name == dep.name`), inheriting
+  //    `wdep.package` (and checking consistency if `dep.package` is also set).
+  // 2. Fallback when member writes `alias = { package = "orig", workspace = true }`:
+  //    look up `wdep.name == dep.package` in `[workspace.dependencies]`.
+  let mut matched : Option[ManifestDep] = None
+  let mut i = 0
+  while i < ws_deps.length() {
+    if ws_deps[i].name == dep.name {
+      matched = Some(ws_deps[i])
+      break
+    }
+    i = i + 1
+  }
+  if matched is None && dep.package.length() > 0 {
+    i = 0
+    while i < ws_deps.length() {
+      if ws_deps[i].name == dep.package {
+        matched = Some(ws_deps[i])
+        break
+      }
+      i = i + 1
+    }
+  }
+  match matched {
+    Some(wdep) => {
+      let eff_pkg = if dep.package.length() > 0 {
+        let wp = manifest_dep_pkg_name(wdep)
+        if wp != dep.package {
+          return Err(
+            "dependency `" +
+            dep.name +
+            "` requests `package = \"" +
+            dep.package +
+            "\"`, but [workspace.dependencies] entry `" +
+            wdep.name +
+            "` targets package `" +
+            wp +
+            "`",
+          )
+        }
+        dep.package
+      } else {
+        wdep.package
+      }
+      if wdep.std {
+        return Ok(ManifestDep::{ ..wdep, name: dep.name, package: eff_pkg })
+      }
+      if manifest_dep_is_git(wdep) {
+        return Ok(ManifestDep::{
+          name: dep.name,
+          package: eff_pkg,
+          path: "",
+          git: wdep.git,
+          tag: wdep.tag,
+          rev: wdep.rev,
+          branch: wdep.branch,
+          subdir: wdep.subdir,
+          registry: wdep.registry,
+          version: wdep.version,
+          workspace: false,
+          std: false,
+        })
+      }
+      let resolved_path = if mf_is_abs_path(wdep.path) {
+        mf_normalize_path(wdep.path)
+      } else if mf_is_abs_path(ws_root_dir) {
+        mf_normalize_path(mf_join_path(ws_root_dir, wdep.path))
+      } else {
+        let target = mf_normalize_path(mf_join_path(ws_root_dir, wdep.path))
+        if pkg_dir.length() > 0 && !mf_is_abs_path(pkg_dir) {
+          mf_rebase_rel_path(mf_normalize_path(pkg_dir), target)
+        } else {
+          target
+        }
+      }
+      return Ok(ManifestDep::{
+        name: dep.name,
+        package: eff_pkg,
+        path: resolved_path,
+        git: "",
+        tag: "",
+        rev: "",
+        branch: "",
+        subdir: "",
+        registry: "",
+        version: "",
+        workspace: false,
+        std: false,
+      })
+    }
+    None =>
+      Err(
+        "dependency '" +
+        dep.name +
+        "' marked workspace = true but not found in [workspace.dependencies]",
+      )
+  }
+}
+
+///|
+fn mf_match_seg_glob(pat : String, text : String) -> Bool {
+  let plen = pat.length()
+  let tlen = text.length()
+  let mut pi = 0
+  let mut ti = 0
+  let mut star_pi = -1
+  let mut star_ti = -1
+  while ti < tlen {
+    if pi < plen && str_code_at(pat, pi) == 42 {
+      star_pi = pi
+      star_ti = ti
+      pi = pi + 1
+    } else if pi < plen && str_code_at(pat, pi) == str_code_at(text, ti) {
+      pi = pi + 1
+      ti = ti + 1
+    } else if star_pi >= 0 {
+      pi = star_pi + 1
+      star_ti = star_ti + 1
+      ti = star_ti
+    } else {
+      return false
+    }
+  }
+  while pi < plen && str_code_at(pat, pi) == 42 {
+    pi = pi + 1
+  }
+  pi == plen
+}
+
+///|
+/// Matches a `[workspace] members` pattern against a workspace-relative package
+/// path. Supports exact paths (`"cmd/mousedpi"`), single-segment wildcards
+/// (`"packages/*"` matches `"packages/ui"` but not `"packages/a/b"`), and
+/// normalized `./` or trailing `/` forms.
+pub fn manifest_match_member_pattern(pattern : String, rel_path : String) -> Bool {
+  if pattern.length() == 0 || rel_path.length() == 0 {
+    return false
+  }
+  if mf_is_abs_path(pattern) != mf_is_abs_path(rel_path) {
+    return false
+  }
+  let np = mf_normalize_path(pattern)
+  let nr = mf_normalize_path(rel_path)
+  if np == "." || nr == "." {
+    return np == nr
+  }
+  let p_segs = mf_split_path_segs(np)
+  let r_segs = mf_split_path_segs(nr)
+  if p_segs.length() != r_segs.length() {
+    return false
+  }
+  let mut i = 0
+  while i < p_segs.length() {
+    let ps = p_segs[i]
+    let rs = r_segs[i]
+    if ps == "*" {
+      if rs.length() == 0 || rs == "." || rs == ".." {
+        return false
+      }
+    } else if !mf_match_seg_glob(ps, rs) {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+///|
+fn pkg_is_ident_char_code(c : Int) -> Bool {
+  (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95
+}
+
+///|
+fn pkg_is_lower_hex_char_code(c : Int) -> Bool {
+  (c >= 48 && c <= 57) || (c >= 97 && c <= 102)
+}
+
+///|
+/// Canonical repository identity key for split-identity diagnostic grouping.
+/// Reuses `pkg_git_repo_key` (handling `.git`, `https`/`ssh`/`git@`, host/path
+/// normalization) and additionally collapses a trailing `/.git` component on
+/// `file:` URLs (`file:///path/repo` == `file:///path/repo.git` == `file:///path/repo/.git`).
+pub fn pkg_split_repo_identity(url : String) -> String {
+  let k = pkg_git_repo_key(url)
+  let n = k.length()
+  if n > 10 &&
+    slice_str(k, 0, 5) == "file:" &&
+    slice_str(k, n - 5, n) == "/.git" {
+    "file:" + pkg_strip_git_suffix(slice_str(k, 5, n - 5))
+  } else {
+    k
+  }
+}
+
+///|
+/// Encodes split-package note metadata (`has_root_anchor`, `aliases`, `note`)
+/// into a single `Send`-safe string so worker-thread and `SPLIT_NOTE` wire
+/// formats stay `Map[String, String]` unchanged.
+pub fn pkg_split_note_encode(
+  has_root_anchor : Bool,
+  aliases : Array[String],
+  note : String,
+) -> String {
+  let sb = StringBuilder()
+  sb.write_string(if has_root_anchor { "1|" } else { "0|" })
+  let mut i = 0
+  while i < aliases.length() {
+    if i > 0 {
+      sb.write_char(',')
+    }
+    sb.write_string(aliases[i])
+    i = i + 1
+  }
+  sb.write_char('|')
+  sb.write_string(note)
+  sb.to_string()
+}
+
+///|
+/// Decodes a string produced by `pkg_split_note_encode` into
+/// `(has_root_anchor, aliases, note)`. Plain legacy note strings without the
+/// `0|` / `1|` prefix decode safely as `(false, [], raw)`.
+pub fn pkg_split_note_decode(raw : String) -> (Bool, Array[String], String) {
+  let n = raw.length()
+  if n >= 3 &&
+    (str_code_at(raw, 0) == 48 || str_code_at(raw, 0) == 49) &&
+    str_code_at(raw, 1) == 124 {
+    let mut sep2 = 2
+    while sep2 < n && str_code_at(raw, sep2) != 124 {
+      sep2 = sep2 + 1
+    }
+    if sep2 < n {
+      let has_root = str_code_at(raw, 0) == 49
+      let aliases : Array[String] = []
+      if sep2 > 2 {
+        let mut s = 2
+        let mut p = 2
+        while p <= sep2 {
+          if p == sep2 || str_code_at(raw, p) == 44 {
+            if p > s {
+              aliases.push(slice_str(raw, s, p))
+            }
+            s = p + 1
+          }
+          p = p + 1
+        }
+      }
+      let note = slice_str(raw, sep2 + 1, n)
+      return (has_root, aliases, note)
+    }
+  }
+  (false, [], raw)
+}
+
+///|
+fn pkg_match_exact_qual_at(hay : String, pos : Int, name : String) -> Int {
+  let nlen = name.length()
+  let hlen = hay.length()
+  if nlen == 0 || pos < 0 || pos + nlen + 2 > hlen {
+    return 0
+  }
+  if pos > 0 && pkg_is_ident_char_code(str_code_at(hay, pos - 1)) {
+    return 0
+  }
+  let mut j = 0
+  while j < nlen {
+    if str_code_at(hay, pos + j) != str_code_at(name, j) {
+      return 0
+    }
+    j = j + 1
+  }
+  if str_code_at(hay, pos + nlen) == 58 && str_code_at(hay, pos + nlen + 1) == 58 {
+    nlen
+  } else {
+    0
+  }
+}
+
+///|
+/// Returns qualifier length (`decl`, `decl__<8lowerhex>`, or an entry in
+/// `aliases`) if `hay` at `pos` begins a matching package qualifier followed
+/// immediately by `::`, else `0`.
+fn pkg_match_split_qual_at(
+  hay : String,
+  pos : Int,
+  decl : String,
+  aliases : Array[String],
+) -> Int {
+  let dlen = decl.length()
+  let hlen = hay.length()
+  if dlen > 0 && pos >= 0 && pos + dlen + 2 <= hlen {
+    if pos == 0 || !pkg_is_ident_char_code(str_code_at(hay, pos - 1)) {
+      let mut ok = true
+      let mut j = 0
+      while j < dlen {
+        if str_code_at(hay, pos + j) != str_code_at(decl, j) {
+          ok = false
+          break
+        }
+        j = j + 1
+      }
+      if ok {
+        let c1 = str_code_at(hay, pos + dlen)
+        let c2 = str_code_at(hay, pos + dlen + 1)
+        if c1 == 58 && c2 == 58 {
+          return dlen
+        }
+        if c1 == 95 && c2 == 95 && pos + dlen + 12 <= hlen {
+          let mut hi = 0
+          let mut hex_ok = true
+          while hi < 8 {
+            if !pkg_is_lower_hex_char_code(str_code_at(hay, pos + dlen + 2 + hi)) {
+              hex_ok = false
+              break
+            }
+            hi = hi + 1
+          }
+          if hex_ok &&
+            str_code_at(hay, pos + dlen + 10) == 58 &&
+            str_code_at(hay, pos + dlen + 11) == 58 {
+            return dlen + 10
+          }
+        }
+      }
+    }
+  }
+  let mut ai = 0
+  while ai < aliases.length() {
+    let ql = pkg_match_exact_qual_at(hay, pos, aliases[ai])
+    if ql > 0 {
+      return ql
+    }
+    ai = ai + 1
+  }
+  0
+}
+
+///|
+fn pkg_collect_split_quals(
+  hay : String,
+  decl : String,
+  aliases : Array[String],
+) -> Array[String] {
+  let out : Array[String] = []
+  let hlen = hay.length()
+  if hlen < 3 {
+    return out
+  }
+  let mut i = 0
+  let limit = hlen - 3
+  while i <= limit {
+    let qlen = pkg_match_split_qual_at(hay, i, decl, aliases)
+    if qlen > 0 {
+      let q = slice_str(hay, i, i + qlen)
+      let mut seen = false
+      let mut k = 0
+      while k < out.length() {
+        if out[k] == q {
+          seen = true
+          break
+        }
+        k = k + 1
+      }
+      if !seen {
+        out.push(q)
+      }
+      i = i + qlen + 2
+    } else {
+      i = i + 1
+    }
+  }
+  out
+}
+
+///|
+/// Returns true iff `hay` contains `ident` at identifier boundaries and NOT
+/// preceded by `::` (i.e. an unqualified local type reference).
+fn pkg_str_contains_bare_ident(hay : String, ident : String) -> Bool {
+  let ilen = ident.length()
+  let hlen = hay.length()
+  if ilen == 0 || hlen < ilen {
+    return false
+  }
+  let mut i = 0
+  let limit = hlen - ilen
+  while i <= limit {
+    let left_ok = i == 0 || !pkg_is_ident_char_code(str_code_at(hay, i - 1))
+    let not_qual = !(i >= 2 && str_code_at(hay, i - 1) == 58 && str_code_at(hay, i - 2) == 58)
+    let right_ok = i + ilen == hlen || !pkg_is_ident_char_code(str_code_at(hay, i + ilen))
+    if left_ok && not_qual && right_ok {
+      let mut ok = true
+      let mut j = 0
+      while j < ilen {
+        if str_code_at(hay, i + j) != str_code_at(ident, j) {
+          ok = false
+          break
+        }
+        j = j + 1
+      }
+      if ok {
+        return true
+      }
+    }
+    i = i + 1
+  }
+  false
+}
+
+///|
+/// Checks for a root-package self-collision (`Addr` vs `proxy::Addr` /
+/// `proxy__<8hex>::Addr`): `qual_side` mentions a qualifier for `decl` not
+/// present in `other_quals`, and `other_side` mentions the exact same `<Type>`
+/// identifier unqualified (not preceded by `::`).
+fn pkg_has_root_self_collision(
+  qual_side : String,
+  other_side : String,
+  other_quals : Array[String],
+  decl : String,
+  aliases : Array[String],
+) -> Bool {
+  let hlen = qual_side.length()
+  if other_side.length() == 0 || hlen < 4 {
+    return false
+  }
+  let mut i = 0
+  let limit = hlen - 4
+  while i <= limit {
+    let qlen = pkg_match_split_qual_at(qual_side, i, decl, aliases)
+    if qlen > 0 {
+      let q = slice_str(qual_side, i, i + qlen)
+      let mut other_has_same = false
+      let mut oi = 0
+      while oi < other_quals.length() {
+        if other_quals[oi] == q {
+          other_has_same = true
+          break
+        }
+        oi = oi + 1
+      }
+      if !other_has_same {
+        let tstart = i + qlen + 2
+        let mut tend = tstart
+        while tend < hlen && pkg_is_ident_char_code(str_code_at(qual_side, tend)) {
+          tend = tend + 1
+        }
+        if tend > tstart {
+          let tname = slice_str(qual_side, tstart, tend)
+          if pkg_str_contains_bare_ident(other_side, tname) {
+            return true
+          }
+        }
+      }
+      i = i + qlen + 2
+    } else {
+      i = i + 1
+    }
+  }
+  false
+}
+
+///|
+/// Returns true iff an `E_TYPE_MISMATCH` diagnostic pits two distinct identities
+/// of split package `decl` against each other (including explicit dependency
+/// aliases in `aliases` and root-package self-collisions when `has_root_anchor`
+/// is true). Avoids false-positive split-identity notes on unrelated mismatches
+/// (`Int` vs `json::Tag`, root's local `Tag` vs `json::Tag` when root != `json`,
+/// same-copy `json::Tag` vs `json::Other`, or unrelated `alt::Addr` vs `proxy::Addr`).
+pub fn pkg_split_diag_has_mismatch(
+  code : String,
+  expected : String,
+  found : String,
+  message : String,
+  decl : String,
+  has_root_anchor : Bool,
+  aliases : Array[String],
+) -> Bool {
+  if code != "E_TYPE_MISMATCH" {
+    return false
+  }
+  let exp_quals = pkg_collect_split_quals(expected, decl, aliases)
+  let fnd_quals = pkg_collect_split_quals(found, decl, aliases)
+  if exp_quals.length() > 0 && fnd_quals.length() > 0 {
+    let mut ei = 0
+    while ei < exp_quals.length() {
+      let mut fi = 0
+      while fi < fnd_quals.length() {
+        if exp_quals[ei] != fnd_quals[fi] {
+          return true
+        }
+        fi = fi + 1
+      }
+      ei = ei + 1
+    }
+    return false
+  }
+  if expected.length() > 0 && found.length() > 0 {
+    if has_root_anchor &&
+      (pkg_has_root_self_collision(expected, found, fnd_quals, decl, aliases) ||
+        pkg_has_root_self_collision(found, expected, exp_quals, decl, aliases)) {
+      return true
+    }
+    return false
+  }
+  pkg_collect_split_quals(message, decl, aliases).length() >= 2
+}

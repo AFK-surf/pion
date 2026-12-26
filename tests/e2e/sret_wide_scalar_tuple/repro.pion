@@ -1,0 +1,92 @@
+// `read_varint` (`Result[(UInt64, Int), E]` through `?`) and `probe_alarm`-style `let mut pick :
+// Option[(Int64, Int)]` loops: the wide sret path (`wide`) allocates nothing per iteration and
+// agrees with the hand-flattened loop (`flat`).
+enum QErr {
+  Truncated
+  Bad(String)
+}
+
+fn read_varint(data : Bytes, offset : Int, end : Int) -> Result[(UInt64, Int), QErr] {
+  if offset < 0 || end < offset || end > data.length() || offset >= end {
+    return Err(QErr::Truncated)
+  }
+  let b0 = data[offset].to_int() & 0xFF
+  let width = 1 << (b0 >> 6)
+  if end - offset < width {
+    return Err(QErr::Truncated)
+  }
+  let mut value = (b0 & 0x3F).to_int64().to_uint64()
+  for i in 1..<width {
+    value = (value << 8) | (data[offset + i].to_int() & 0xFF).to_int64().to_uint64()
+  }
+  Ok((value, offset + width))
+}
+
+fn sum_frame(data : Bytes, p0 : Int) -> Result[UInt64, QErr] {
+  let (a, p1) = read_varint(data, p0, data.length())?
+  let (b, p2) = read_varint(data, p1, data.length())?
+  let (c, _) = read_varint(data, p2, data.length())?
+  Ok(a + b + c)
+}
+
+fn probe_alarm(due : Array[Int64], now : Int64) -> Option[(Int64, Int)] {
+  let mut pick : Option[(Int64, Int)] = None
+  for i in 0..<due.length() {
+    let d = due[i] + now
+    match pick {
+      Some((old, _)) => if d < old { pick = Some((d, i)) }
+      None => pick = Some((d, i))
+    }
+  }
+  pick
+}
+
+fn flat_varint(data : Bytes, offset : Int) -> Int64 {
+  let b0 = data[offset].to_int() & 0xFF
+  let width = 1 << (b0 >> 6)
+  if data.length() - offset < width { return -1L }
+  let mut value = (b0 & 0x3F).to_int64()
+  for i in 1..<width {
+    value = (value << 8) | (data[offset + i].to_int() & 0xFF).to_int64()
+  }
+  value
+}
+
+fn flat_width(data : Bytes, offset : Int) -> Int {
+  1 << ((data[offset].to_int() & 0xFF) >> 6)
+}
+
+pub fn main(world : World) -> Int {
+  let args = world_args(world)
+  let n = if args.length() > 2 { args[2].to_int().unwrap_or(0) } else { 0 }
+  let data = Bytes::new(64)
+  for i in 0..<64 {
+    data[i] = ((i * 37 + 11) % 256).to_byte()
+  }
+  let due : Array[Int64] = [50L, 20L, 70L]
+  let mut acc = 0UL
+  if args.length() > 1 && args[1] == "wide" {
+    for i in 0..<n {
+      match sum_frame(data, i & 31) { Ok(v) => acc = acc + v; Err(_) => acc = acc + 1UL }
+      match probe_alarm(due, (i & 7).to_int64()) { Some((d, k)) => acc = acc + d.to_uint64() + k.to_int64().to_uint64(); None => () }
+    }
+  } else {
+    for i in 0..<n {
+      let p0 = i & 31
+      let a = flat_varint(data, p0)
+      let p1 = p0 + flat_width(data, p0)
+      let b = if a >= 0L && p1 < 64 { flat_varint(data, p1) } else { -1L }
+      let p2 = if b >= 0L { p1 + flat_width(data, p1) } else { 64 }
+      let c = if b >= 0L && p2 < 64 { flat_varint(data, p2) } else { -1L }
+      if a >= 0L && b >= 0L && c >= 0L { acc = acc + (a + b + c).to_uint64() } else { acc = acc + 1UL }
+      let now = (i & 7).to_int64()
+      let mut best = 0
+      for k in 1..<3 {
+        if due[k] < due[best] { best = k }
+      }
+      acc = acc + (due[best] + now).to_uint64() + best.to_int64().to_uint64()
+    }
+  }
+  io_println(world, "acc=" + (acc % 1000000UL + 1000000UL).to_string()) // 7 digits: the same allocations for every `n`
+  0
+}

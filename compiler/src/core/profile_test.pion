@@ -1,0 +1,1315 @@
+///| Unit tests for `profile.pion`:
+///  1. `PIONPROF 1` raw parsing + symbolization + concrete `by_type[]` (`Struct json::Node`)
+///  2. All 6 threshold-gated `hints[]` positive controls
+///  3. Low-sample suppression (only `H_LOW_SAMPLES`, zero causal hints)
+///  4. Optimized program negative control (0 high-severity hints)
+///  5. Full `summary` JSON round-trip + `diff` (`improved`/`regressed`/`new`/`gone`)
+///  6. V8 `.cpuprofile` JSON parsing with `wasm-function[N]` mapping & merge
+
+///|
+fn prof_test_has_hint(hints : Array[ProfHint], code : String) -> Bool {
+  let mut i = 0
+  while i < hints.length() {
+    if hints[i].code == code {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+///|
+fn prof_test_count_high_hints(hints : Array[ProfHint]) -> Int {
+  let mut cnt = 0
+  let mut i = 0
+  while i < hints.length() {
+    if hints[i].severity == "high" {
+      cnt = cnt + 1
+    }
+    i = i + 1
+  }
+  cnt
+}
+
+///|
+test "profile: PIONPROF 1 parse, by_type struct resolution, and all causal hints" {
+  let raw_txt =
+  #|PIONPROF 1
+  #|META target=amd64_sysv modes=7 build_modes=7 cpu_stack_mode=pc_only sample_rate=1 hz=997 retained=1 wall_us=120000 cpu_us=110000 peak_rss_kb=16384 dropped_cpu=0 dropped_alloc=0 dropped_rc=0 retained_truncated=0
+  #|META reserved_bytes=6291456 peak_reserved_bytes=8388608 backing_alloc_bytes=524288 backing_alloc_count=500 backing_free_bytes=262144 backing_inuse_bytes=262144
+  #|TAG 1 15000 1500000 14000 1400000 1000 100000 40000 40000 0 0 14000 10
+  #|TAG 4 2000 500000 1000 250000 1000 250000 30000 30000 0 0 1000 0
+  #|TYPE 4 sym:pion_drop_struct_json__Node 2000 500000 1000 250000 1000 250000
+  #|CPU_PC sym:pion_fn_build_doc 70
+  #|CPU_PC sym:pion_alloc_uninit 30
+  #|CPU_PC sym:pion_str_concat 20
+  #|STACK alloc 1 15000 1500000 sym:pion_fn_build_doc,sym:pion_fn_main
+  #|STACK rc 1 60000 0 sym:pion_fn_build_doc
+  #|STACK backing 3 400 300000 sym:pion_arr_grow,sym:pion_fn_build_doc
+  #|
+  let raw = match prof_parse_raw(raw_txt) {
+    Ok(r) => r
+    Err(e) => {
+      abort("prof_parse_raw failed: " + e)
+      return ()
+    }
+  }
+  let sidecar : Map[String, ProfSidecarSym] = Map([])
+  let rep = prof_build_report(raw, None, sidecar, None)
+
+  assert_eq(rep.schema_version, 1)
+  assert_eq(rep.target, "amd64_sysv")
+  assert_eq(rep.rc_partial, false)
+  assert_eq(rep.total_cpu_samples, 120L)
+  assert_eq(rep.managed.alloc_bytes, 2000000L)
+  assert_eq(rep.managed.alloc_count, 17000L)
+  assert_eq(rep.by_type.length(), 1)
+  assert_eq(rep.by_type[0].type_name, "Struct json::Node")
+
+  // All 5 causal hints must trigger (and NOT H_LOW_SAMPLES)
+  assert_eq(prof_test_has_hint(rep.hints, "H_LOW_SAMPLES"), false)
+  assert_eq(prof_test_has_hint(rep.hints, "H_HIGH_RUNTIME_MEM_CALLS"), true)
+  assert_eq(prof_test_has_hint(rep.hints, "H_STRING_ALLOC_STORM"), true)
+  assert_eq(prof_test_has_hint(rep.hints, "H_CONTAINER_GROW_CHURN"), true)
+  assert_eq(prof_test_has_hint(rep.hints, "H_HIGH_RC_TRAFFIC"), true)
+  assert_eq(prof_test_has_hint(rep.hints, "H_HIGH_ALLOCATOR_OVERHEAD"), true)
+
+  // JSON round-trip preserves cum_cpu_pct == null (pc_only), domains, by_type, and hints
+  let js = prof_report_to_json(rep, 20, "cpu")
+  match t_str_find(js, "\"cum_cpu_pct\":null") {
+    Some(_) => ()
+    None => abort("expected cum_cpu_pct:null in pc_only JSON")
+  }
+  let parsed = match prof_parse_report_json(js) {
+    Ok(r) => r
+    Err(e) => {
+      abort("prof_parse_report_json failed: " + e)
+      return ()
+    }
+  }
+  assert_eq(parsed.schema_version, 1)
+  assert_eq(parsed.target, "amd64_sysv")
+  assert_eq(parsed.managed.alloc_bytes, 2000000L)
+  assert_eq(parsed.by_type.length(), 1)
+  assert_eq(parsed.by_type[0].type_name, "Struct json::Node")
+  assert_eq(parsed.backing_top_sites.length(), 1)
+  assert_eq(parsed.backing_top_sites[0].name, "build_doc")
+  assert_eq(parsed.backing_top_sites[0].bytes, 300000L)
+  assert_eq(parsed.backing_top_sites[0].count, 400L)
+  assert_eq(parsed.backing_top_sites[0].share_pct, 100.0)
+  assert_eq(parsed.hints.length(), rep.hints.length())
+
+  let txt = prof_report_to_text(parsed, 10, "alloc_bytes")
+  match t_str_find(txt, "H_STRING_ALLOC_STORM") {
+    Some(_) => ()
+    None => abort("expected hint in text summary")
+  }
+  match t_str_find(txt, "Top Backing Grow Sites:") {
+    Some(_) => ()
+    None => abort("expected Top Backing Grow Sites section in text summary")
+  }
+  match t_str_find(txt, "build_doc") {
+    Some(_) => ()
+    None => abort("expected build_doc in text summary")
+  }
+}
+
+///|
+test "profile: low sample count suppresses causal hints and emits H_LOW_SAMPLES" {
+  let raw_txt =
+  #|PIONPROF 1
+  #|META target=arm64_apple modes=3 build_modes=3 cpu_stack_mode=pc_only sample_rate=1 hz=997 retained=0 wall_us=2000 cpu_us=1500 peak_rss_kb=4096 dropped_cpu=0 dropped_alloc=0 dropped_rc=0 retained_truncated=0
+  #|META reserved_bytes=65536 peak_reserved_bytes=65536 backing_alloc_bytes=0 backing_alloc_count=0 backing_free_bytes=0 backing_inuse_bytes=0
+  #|TAG 1 50 2000000 50 2000000 0 0 100 100 0 0 50 0
+  #|CPU_PC sym:pion_alloc_uninit 10
+  #|CPU_PC sym:pion_fn_tiny 2
+  #|
+  let raw = match prof_parse_raw(raw_txt) {
+    Ok(r) => r
+    Err(e) => {
+      abort("parse failed: " + e)
+      return ()
+    }
+  }
+  let rep = prof_build_report(raw, None, Map([]), None)
+  assert_eq(prof_test_has_hint(rep.hints, "H_LOW_SAMPLES"), true)
+  assert_eq(prof_test_has_hint(rep.hints, "H_HIGH_RUNTIME_MEM_CALLS"), false)
+  assert_eq(prof_test_has_hint(rep.hints, "H_STRING_ALLOC_STORM"), false)
+  assert_eq(prof_test_count_high_hints(rep.hints), 0)
+}
+
+///|
+test "profile: optimized program negative control produces zero high-severity hints" {
+  // Healthy workload: 500 CPU samples (95% user compute, 2% runtime_mem),
+  // 2000 small allocations (10% String, 90% Struct), low backing grow, low RC, low overhead.
+  let raw_txt =
+  #|PIONPROF 1
+  #|META target=amd64_sysv modes=7 build_modes=7 cpu_stack_mode=pc_only sample_rate=1 hz=997 retained=1 wall_us=500000 cpu_us=495000 peak_rss_kb=8192 dropped_cpu=0 dropped_alloc=0 dropped_rc=0 retained_truncated=0
+  #|META reserved_bytes=524288 peak_reserved_bytes=524288 backing_alloc_bytes=131072 backing_alloc_count=4 backing_free_bytes=0 backing_inuse_bytes=131072
+  #|TAG 1 200 16000 200 16000 0 0 400 400 0 0 200 0
+  #|TAG 4 1800 144000 1000 80000 800 64000 3600 3600 0 0 1000 0
+  #|CPU_PC sym:pion_fn_compute_kernel 475
+  #|CPU_PC sym:pion_str_slice 15
+  #|CPU_PC sym:pion_alloc_uninit 10
+  #|STACK alloc 4 1800 144000 sym:pion_fn_compute_kernel
+  #|STACK rc 4 3000 0 sym:pion_fn_compute_kernel
+  #|
+  let raw = match prof_parse_raw(raw_txt) {
+    Ok(r) => r
+    Err(e) => {
+      abort("parse failed: " + e)
+      return ()
+    }
+  }
+  let rep = prof_build_report(raw, None, Map([]), None)
+  assert_eq(prof_test_count_high_hints(rep.hints), 0)
+  assert_eq(rep.hints.length(), 0)
+}
+
+///|
+test "profile: diff detects improved, regressed, new, and gone functions" {
+  let base_raw =
+  #|PIONPROF 1
+  #|META target=amd64_sysv modes=3 build_modes=3 cpu_stack_mode=pc_only sample_rate=1 hz=997 retained=0 wall_us=100000 cpu_us=90000 peak_rss_kb=8000 dropped_cpu=0 dropped_alloc=0 dropped_rc=0 retained_truncated=0
+  #|META reserved_bytes=262144 peak_reserved_bytes=262144 backing_alloc_bytes=0 backing_alloc_count=0 backing_free_bytes=0 backing_inuse_bytes=0
+  #|TAG 1 10000 1000000 10000 1000000 0 0 0 0 0 0 0 0
+  #|CPU_PC sym:pion_fn_hot_old 60
+  #|CPU_PC sym:pion_fn_other 20
+  #|CPU_PC sym:pion_fn_removed 20
+  #|STACK alloc 1 10000 1000000 sym:pion_fn_hot_old
+  #|
+  let patched_raw =
+  #|PIONPROF 1
+  #|META target=amd64_sysv modes=3 build_modes=3 cpu_stack_mode=pc_only sample_rate=1 hz=997 retained=0 wall_us=60000 cpu_us=55000 peak_rss_kb=6000 dropped_cpu=0 dropped_alloc=0 dropped_rc=0 retained_truncated=0
+  #|META reserved_bytes=262144 peak_reserved_bytes=262144 backing_alloc_bytes=0 backing_alloc_count=0 backing_free_bytes=0 backing_inuse_bytes=0
+  #|TAG 1 2000 200000 2000 200000 0 0 0 0 0 0 0 0
+  #|CPU_PC sym:pion_fn_hot_old 20
+  #|CPU_PC sym:pion_fn_other 50
+  #|CPU_PC sym:pion_fn_added 30
+  #|STACK alloc 1 2000 200000 sym:pion_fn_hot_old
+  #|
+  let r_base = match prof_parse_raw(base_raw) {
+    Ok(r) => prof_build_report(r, None, Map([]), None)
+    Err(e) => { abort(e); return () }
+  }
+  let r_patched = match prof_parse_raw(patched_raw) {
+    Ok(r) => prof_build_report(r, None, Map([]), None)
+    Err(e) => { abort(e); return () }
+  }
+  let d = prof_diff_reports(r_base, r_patched, 10, 5.0)
+  assert_eq(d.improved.length(), 1)
+  assert_eq(d.improved[0].name, "hot_old")
+  assert_eq(d.regressed.length(), 1)
+  assert_eq(d.regressed[0].name, "other")
+  assert_eq(d.new_fns.length(), 1)
+  assert_eq(d.new_fns[0].name, "added")
+  assert_eq(d.gone_fns.length(), 1)
+  assert_eq(d.gone_fns[0].name, "removed")
+
+  let d_json = prof_diff_to_json(d)
+  match t_str_find(d_json, "\"improved\":[") {
+    Some(_) => ()
+    None => abort("missing improved in diff json")
+  }
+  let d_text = prof_diff_to_text(d)
+  match t_str_find(d_text, "Improved:") {
+    Some(_) => ()
+    None => abort("missing Improved section in diff text")
+  }
+}
+
+///|
+test "profile: V8 cpuprofile parsing maps wasm-function[N] and merges with PIONPROF 1" {
+  let v8_json =
+  "{\"nodes\":[" +
+  "{\"id\":1,\"callFrame\":{\"functionName\":\"(root)\",\"scriptId\":\"0\",\"url\":\"\",\"lineNumber\":-1,\"columnNumber\":-1},\"children\":[2]}," +
+  "{\"id\":2,\"callFrame\":{\"functionName\":\"wasm-function[10]\",\"scriptId\":\"1\",\"url\":\"wasm://wasm/0\",\"lineNumber\":0,\"columnNumber\":0},\"children\":[3]}," +
+  "{\"id\":3,\"callFrame\":{\"functionName\":\"wasm-function[11]\",\"scriptId\":\"1\",\"url\":\"wasm://wasm/0\",\"lineNumber\":0,\"columnNumber\":0}}" +
+  "],\"samples\":[2,3,3,3],\"timeDeltas\":[1000,1000,1000,1000]}"
+  let wasm_names : Map[Int, String] = Map([
+    (10, "pion_fn_outer"),
+    (11, "pion_fn_inner"),
+  ])
+  let v8 = match prof_parse_v8_cpuprofile(v8_json, wasm_names) {
+    Ok(v) => v
+    Err(e) => {
+      abort("v8 parse failed: " + e)
+      return ()
+    }
+  }
+  assert_eq(v8.total_samples, 4L)
+  assert_eq(v8.stack_mode, "full")
+  assert_eq(v8.funcs.length(), 2)
+
+  // Merge into Wasm PIONPROF 1 report
+  let wasm_raw =
+  #|PIONPROF 1
+  #|META target=wasm32 modes=3 build_modes=3 cpu_stack_mode=full sample_rate=64 hz=1000 retained=0 wall_us=4000 cpu_us=4000 peak_rss_kb=0 dropped_cpu=0 dropped_alloc=0 dropped_rc=0 retained_truncated=0
+  #|META reserved_bytes=0 peak_reserved_bytes=0 backing_alloc_bytes=0 backing_alloc_count=0 backing_free_bytes=0 backing_inuse_bytes=0
+  #|TAG 1 10 640 10 640 0 0 0 0 0 0 0 0
+  #|
+  let raw = match prof_parse_raw(wasm_raw) {
+    Ok(r) => r
+    Err(e) => { abort(e); return () }
+  }
+  let rep = prof_build_report(raw, None, Map([]), Some(v8))
+  assert_eq(rep.cpu_stack_mode, "full")
+  assert_eq(rep.total_cpu_samples, 4L)
+  // Top function by self CPU should be `inner` (75% self, 75% cum), followed by `outer` (25% self, 100% cum)
+  assert_eq(rep.top_functions.length(), 2)
+  assert_eq(rep.top_functions[0].name, "inner")
+  assert_eq(rep.top_functions[1].name, "outer")
+  match rep.top_functions[1].cum_cpu_pct {
+    Some(c) => assert_eq(c, 100.0)
+    None => abort("expected cum_cpu_pct for full V8 stack mode")
+  }
+}
+
+///|
+test "profile: native ELF64 symtab + ANCHOR slide symbolizes hex PCs and rc_partial" {
+  let elf = st_make_synth_elf64(true)
+  let st = match symtab_parse(elf) {
+    Ok(s) => s
+    Err(e) => { abort(e); return () }
+  }
+  // Anchor is at 0x401000 in ELF; simulate ASLR slide +0x10000000 -> runtime 0x10401000
+  // pion_fn_hot is at 0x401100 -> runtime 0x10401110 (+0x10)
+  // pion_clo_0  is at 0x401200 -> runtime 0x10401208 (+0x08)
+  let raw_txt =
+  #|PIONPROF 1
+  #|META target=amd64_sysv modes=7 build_modes=3 cpu_stack_mode=pc_only sample_rate=1 hz=997 retained=0 wall_us=10000 cpu_us=9000 peak_rss_kb=4096 dropped_cpu=0 dropped_alloc=0 dropped_rc=0 retained_truncated=0
+  #|META reserved_bytes=65536 peak_reserved_bytes=65536 backing_alloc_bytes=0 backing_alloc_count=0 backing_free_bytes=0 backing_inuse_bytes=0
+  #|ANCHOR 0x10401000 pion_prof_anchor
+  #|CPU_PC 0x10401110 80
+  #|CPU_PC 0x10401208 20
+  #|
+  let raw = match prof_parse_raw(raw_txt) {
+    Ok(r) => r
+    Err(e) => { abort(e); return () }
+  }
+  let sc = prof_parse_sidecar_syms("pion_clo_0\tapp::worker::clo0\tclosure\tapp\tsrc/w.pion\t19\n")
+  let rep = prof_build_report(raw, Some(st), sc, None)
+  assert_eq(rep.rc_partial, true)
+  assert_eq(rep.top_functions.length(), 2)
+  assert_eq(rep.top_functions[0].name, "hot")
+  assert_eq(rep.top_functions[0].self_cpu_pct, 80.0)
+  assert_eq(rep.top_functions[1].name, "app::worker::clo0")
+  assert_eq(rep.top_functions[1].file, "src/w.pion")
+  assert_eq(rep.top_functions[1].line, 19)
+}
+
+///|
+test "profile: backing_top_sites attribution, top-5 sorting, text summary, and legacy JSON compat" {
+  // 7 distinct grow sites (6 user frames + 1 runtime-only fallback) plus 1 non-grow backing stack.
+  // Two stacks hit the same user site (`alpha`) via different grow helpers and must merge.
+  let raw_txt =
+  #|PIONPROF 1
+  #|META target=amd64_sysv modes=2 build_modes=2 cpu_stack_mode=pc_only sample_rate=1 hz=997 retained=0 wall_us=10000 cpu_us=9000 peak_rss_kb=4096 dropped_cpu=0 dropped_alloc=0 dropped_rc=0 retained_truncated=0
+  #|META reserved_bytes=1048576 peak_reserved_bytes=1048576 backing_alloc_bytes=1048576 backing_alloc_count=100 backing_free_bytes=0 backing_inuse_bytes=1048576
+  #|TAG 3 2000 160000 0 0 2000 160000 0 0 0 0 0 0
+  #|STACK backing 3 10 204800 sym:pion_arr_grow,sym:pion_fn_alpha,sym:pion_fn_main
+  #|STACK backing 11 5 102400 sym:pion_strbuf_grow,sym:pion_fn_alpha,sym:pion_fn_main
+  #|STACK backing 7 8 204800 sym:pion_map_grow,sym:pion_fn_beta,sym:pion_fn_main
+  #|STACK backing 3 4 102400 sym:pion_arr_push_flat_grow,sym:pion_fn_gamma
+  #|STACK backing 3 3 51200 sym:pion_arr_grow,sym:pion_fn_delta
+  #|STACK backing 3 2 25600 sym:pion_arr_grow,sym:pion_fn_epsilon
+  #|STACK backing 3 1 12800 sym:pion_arr_grow,sym:pion_fn_zeta
+  #|STACK backing 3 6 153600 sym:pion_arr_grow,sym:pion_slab_raw_alloc
+  #|STACK backing 3 50 192000 sym:pion_slab_raw_alloc,sym:pion_fn_non_grow
+  #|
+  let raw = match prof_parse_raw(raw_txt) {
+    Ok(r) => r
+    Err(e) => { abort("parse failed: " + e); return () }
+  }
+  let sc = prof_parse_sidecar_syms(
+    "pion_fn_alpha\tapp::alpha\tfn\tapp\tsrc/a.pion\t12\n" +
+    "pion_fn_beta\tapp::beta\tfn\tapp\tsrc/b.pion\t34\n" +
+    "pion_fn_gamma\tapp::gamma\tfn\tapp\tsrc/c.pion\t56\n" +
+    "pion_fn_delta\tapp::delta\tfn\tapp\tsrc/d.pion\t78\n" +
+    "pion_fn_epsilon\tapp::epsilon\tfn\tapp\tsrc/e.pion\t90\n" +
+    "pion_fn_zeta\tapp::zeta\tfn\tapp\tsrc/z.pion\t99\n",
+  )
+  let rep = prof_build_report(raw, None, sc, None)
+
+  // Total grow bytes = 307200 (alpha) + 204800 (beta) + 153600 (pion_arr_grow fallback)
+  //                  + 102400 (gamma) + 51200 (delta) + 25600 (epsilon) + 12800 (zeta) = 857600
+  // Top 5 sites: alpha (307200, 15), beta (204800, 8), pion_arr_grow (153600, 6), gamma (102400, 4), delta (51200, 3)
+  assert_eq(rep.backing_top_sites.length(), 5)
+  assert_eq(rep.backing_top_sites[0].name, "app::alpha")
+  assert_eq(rep.backing_top_sites[0].file, "src/a.pion")
+  assert_eq(rep.backing_top_sites[0].line, 12)
+  assert_eq(rep.backing_top_sites[0].bytes, 307200L)
+  assert_eq(rep.backing_top_sites[0].count, 15L)
+
+  assert_eq(rep.backing_top_sites[1].name, "app::beta")
+  assert_eq(rep.backing_top_sites[1].bytes, 204800L)
+  assert_eq(rep.backing_top_sites[1].count, 8L)
+
+  // Stack with no user frame falls back to top frame symbol (`pion_arr_grow`)
+  assert_eq(rep.backing_top_sites[2].name, "pion_arr_grow")
+  assert_eq(rep.backing_top_sites[2].bytes, 153600L)
+  assert_eq(rep.backing_top_sites[2].count, 6L)
+
+  assert_eq(rep.backing_top_sites[3].name, "app::gamma")
+  assert_eq(rep.backing_top_sites[3].bytes, 102400L)
+
+  assert_eq(rep.backing_top_sites[4].name, "app::delta")
+  assert_eq(rep.backing_top_sites[4].bytes, 51200L)
+
+  // H_CONTAINER_GROW_CHURN hint message must mention hottest site
+  assert_eq(prof_test_has_hint(rep.hints, "H_CONTAINER_GROW_CHURN"), true)
+  let mut found_hint_site = false
+  let mut hi = 0
+  while hi < rep.hints.length() {
+    if rep.hints[hi].code == "H_CONTAINER_GROW_CHURN" {
+      match t_str_find(rep.hints[hi].message, "src/a.pion:12 app::alpha") {
+        Some(_) => found_hint_site = true
+        None => ()
+      }
+    }
+    hi = hi + 1
+  }
+  assert_eq(found_hint_site, true)
+
+  // JSON round-trip lossless for backing_top_sites
+  let js = prof_report_to_json(rep, 20, "cpu")
+  match t_str_find(js, "\"backing_top_sites\":[") {
+    Some(_) => ()
+    None => abort("missing backing_top_sites in report JSON")
+  }
+  let rt = match prof_parse_report_json(js) {
+    Ok(r) => r
+    Err(e) => { abort("round-trip parse failed: " + e); return () }
+  }
+  assert_eq(rt.backing_top_sites.length(), 5)
+  assert_eq(rt.backing_top_sites[0].name, "app::alpha")
+  assert_eq(rt.backing_top_sites[0].file, "src/a.pion")
+  assert_eq(rt.backing_top_sites[0].line, 12)
+  assert_eq(rt.backing_top_sites[0].bytes, 307200L)
+  assert_eq(rt.backing_top_sites[0].count, 15L)
+  assert_eq(rt.backing_top_sites[2].name, "pion_arr_grow")
+
+  // Text summary prints `file:line name — X KB (Y%, N calls)`
+  let txt = prof_report_to_text(rt, 10, "alloc_bytes")
+  match t_str_find(txt, "src/a.pion:12 app::alpha — 300.0 KB (35.8%, 15 calls)") {
+    Some(_) => ()
+    None => abort("missing formatted top grow site in summary:\n" + txt)
+  }
+
+  // Legacy JSON without `backing_top_sites` must still parse cleanly with empty array
+  let legacy_json =
+  "{\"schema_version\":1,\"target\":\"amd64_sysv\",\"modes\":2,\"build_modes\":2," +
+  "\"cpu_stack_mode\":\"pc_only\",\"rc_partial\":false,\"sample_rate\":1," +
+  "\"effective_cpu_interval_us\":1003,\"retained\":false,\"retained_truncated\":false," +
+  "\"dropped_samples\":{\"cpu\":0,\"alloc\":0,\"rc\":0},\"wall_ms\":1.0,\"cpu_ms\":1.0," +
+  "\"peak_rss_kb\":1024,\"total_cpu_samples\":0," +
+  "\"managed\":{\"alloc_bytes\":0,\"alloc_count\":0,\"free_bytes\":0,\"free_count\":0,\"inuse_bytes\":0,\"inuse_count\":0}," +
+  "\"backing\":{\"alloc_bytes\":0,\"alloc_count\":0,\"free_bytes\":0,\"inuse_bytes\":0}," +
+  "\"allocator\":{\"reserved_bytes\":0,\"peak_reserved_bytes\":0}," +
+  "\"rc\":{\"inc\":0,\"dec\":0,\"atomic_inc\":0,\"atomic_dec\":0,\"destroy\":0,\"immortal\":0}," +
+  "\"by_type_tag\":[],\"by_type\":[],\"top_functions\":[],\"hints\":[]}"
+  let legacy_rep = match prof_parse_report_json(legacy_json) {
+    Ok(r) => r
+    Err(e) => { abort("legacy JSON parse failed: " + e); return () }
+  }
+  assert_eq(legacy_rep.schema_version, 1)
+  assert_eq(legacy_rep.backing_top_sites.length(), 0)
+}
+
+///|
+fn prof_test_cum(rep : ProfReport, raw_sym : String) -> Option[Double] {
+  let mut i = 0
+  while i < rep.top_functions.length() {
+    if rep.top_functions[i].raw_sym == raw_sym {
+      return rep.top_functions[i].cum_cpu_pct
+    }
+    i = i + 1
+  }
+  abort("missing top function " + raw_sym)
+  None
+}
+
+///|
+test "profile: native frame-pointer CPU stacks give cum_cpu_pct (once per stack)" {
+  let raw_txt =
+  #|PIONPROF 1
+  #|META target=arm64_apple modes=1 build_modes=7 cpu_stack_mode=full sample_rate=1 hz=997 retained=0 wall_us=200000 cpu_us=190000 peak_rss_kb=4096 dropped_cpu=0 dropped_alloc=0 dropped_rc=0 retained_truncated=0
+  #|CPU_PC sym:pion_fn_helper 60
+  #|CPU_PC sym:pion_fn_walk 30
+  #|CPU_PC sym:pion_fn_main 10
+  #|STACK cpu 0 40 0 sym:pion_fn_helper,sym:pion_fn_build_doc,sym:pion_fn_main
+  #|STACK cpu 0 20 0 sym:pion_fn_helper,sym:pion_fn_render,sym:pion_fn_main
+  #|STACK cpu 0 30 0 sym:pion_fn_walk,sym:pion_fn_walk,sym:pion_fn_walk,sym:pion_fn_main
+  #|STACK cpu 0 10 0 sym:pion_fn_main
+  #|
+  let raw = match prof_parse_raw(raw_txt) {
+    Ok(r) => r
+    Err(e) => {
+      abort("prof_parse_raw failed: " + e)
+      return ()
+    }
+  }
+  let sidecar : Map[String, ProfSidecarSym] = Map([])
+  let rep = prof_build_report(raw, None, sidecar, None)
+  assert_eq(rep.cpu_stack_mode, "full")
+  assert_eq(rep.total_cpu_samples, 100L)
+  assert_eq(prof_test_cum(rep, "pion_fn_main"), Some(100.0))
+  assert_eq(prof_test_cum(rep, "pion_fn_helper"), Some(60.0))
+  assert_eq(prof_test_cum(rep, "pion_fn_build_doc"), Some(40.0))
+  assert_eq(prof_test_cum(rep, "pion_fn_render"), Some(20.0))
+  // recursion counted once per stack, not per frame
+  assert_eq(prof_test_cum(rep, "pion_fn_walk"), Some(30.0))
+  let js = prof_report_to_json(rep, 20, "cum")
+  match t_str_find(js, "\"cum_cpu_pct\":null") {
+    Some(_) => abort("full stacks must not report cum_cpu_pct:null")
+    None => ()
+  }
+  // The same stacks under pc_only (stack table overflowed) report no cum.
+  let pc_only = match prof_parse_raw(raw_txt.replace("cpu_stack_mode=full", "cpu_stack_mode=pc_only")) {
+    Ok(r) => r
+    Err(e) => {
+      abort("prof_parse_raw failed: " + e)
+      return ()
+    }
+  }
+  let rep2 = prof_build_report(pc_only, None, sidecar, None)
+  assert_eq(prof_test_cum(rep2, "pion_fn_main"), None)
+}
+
+///|
+fn prof_test_row(rep : ProfReport, raw_sym : String) -> ProfFuncEntry {
+  let mut i = 0
+  while i < rep.top_functions.length() {
+    if rep.top_functions[i].raw_sym == raw_sym {
+      return rep.top_functions[i]
+    }
+    i = i + 1
+  }
+  abort("missing top function " + raw_sym)
+}
+
+///|
+fn prof_test_sym(addr : Int64, size : Int64, name : String, is_local : Bool) -> SymEntry {
+  SymEntry::{ addr, end_addr: addr + size, name, is_local }
+}
+
+///|
+test "profile: per-unit closure numbers never merge across packages" {
+  // Two packages each define a unit-local `pion_clo_0` / `pion_clo_1`; each unit
+  // emits its closures before its own functions, units laid out back to back.
+  let entries = [
+    prof_test_sym(0x1000L, 0x10L, "pion_prof_anchor", false),
+    prof_test_sym(0x1100L, 0x40L, "pion_clo_0", true),
+    prof_test_sym(0x1140L, 0x40L, "pion_clo_1", true),
+    prof_test_sym(0x1180L, 0x80L, "pion_pkg_dep_fn_make", true),
+    prof_test_sym(0x1200L, 0x40L, "pion_clo_0", true),
+    prof_test_sym(0x1240L, 0x40L, "pion_clo_1", true),
+    prof_test_sym(0x1280L, 0x80L, "pion_pkg_app_fn_main", true),
+  ]
+  let by_name : Map[String, Int64] = Map([])
+  by_name.set("pion_prof_anchor", 0x1000L)
+  let st = SymTab::{
+    format: "elf64",
+    entries,
+    by_name,
+    has_local_syms: true,
+    has_func_starts: true,
+    text_start: 0L,
+    text_end: 0L,
+    has_text_bounds: false,
+  }
+  let sc = prof_parse_sidecar_syms(
+    "#unit\n" +
+    "pion_clo_0\tclosure#0\tclosure\tdep\tdep/src/lib.pion\t3\n" +
+    "pion_clo_1\tclosure#1\tclosure\tdep\tdep/src/lib.pion\t4\n" +
+    "pion_pkg_dep_fn_make\tmake\tfn\tdep\tdep/src/lib.pion\t1\n" +
+    "#unit\n" +
+    "pion_clo_0\tclosure#0\tclosure\tapp\tapp/src/main.pion\t5\n" +
+    "pion_clo_1\tclosure#1\tclosure\tapp\tapp/src/main.pion\t6\n" +
+    "pion_pkg_app_fn_main\tmain\tfn\tapp\tapp/src/main.pion\t9\n",
+  )
+  // ASLR slide +0x10000.
+  let raw_txt =
+  #|PIONPROF 1
+  #|META target=amd64_sysv modes=3 build_modes=3 cpu_stack_mode=full sample_rate=1 hz=997 retained=0 wall_us=10000 cpu_us=9000 peak_rss_kb=4096 dropped_cpu=0 dropped_alloc=0 dropped_rc=0 retained_truncated=0 truncated_cpu=2 truncated_alloc=1 truncated_rc=0
+  #|ANCHOR 0x11000 pion_prof_anchor
+  #|CPU_PC 0x11148 7
+  #|CPU_PC 0x11248 2
+  #|STACK cpu 0 7 0 0x11148,0x11190,0x11290
+  #|STACK cpu 0 2 0 0x11248,0x11290
+  #|STACK alloc 1 10 100 0x11108,0x11190,0x11290
+  #|STACK alloc 1 5 50 0x11208,0x11290
+  #|
+  let raw = match prof_parse_raw(raw_txt) {
+    Ok(r) => r
+    Err(e) => {
+      abort(e)
+      return ()
+    }
+  }
+  let rep = prof_build_report(raw, Some(st), sc, None)
+  let d0 = prof_test_row(rep, "pion_clo_0@dep#0")
+  assert_eq(d0.alloc_count, 10L)
+  assert_eq(d0.pkg, "dep")
+  assert_eq(d0.file, "dep/src/lib.pion")
+  assert_eq(d0.line, 3)
+  let a0 = prof_test_row(rep, "pion_clo_0@app#0")
+  assert_eq(a0.alloc_count, 5L)
+  assert_eq(a0.pkg, "app")
+  assert_eq(a0.file, "app/src/main.pion")
+  assert_eq(a0.line, 5)
+  let d1 = prof_test_row(rep, "pion_clo_1@dep#0")
+  assert_eq(d1.self_cpu_samples, 7L)
+  assert_eq(d1.line, 4)
+  let a1 = prof_test_row(rep, "pion_clo_1@app#0")
+  assert_eq(a1.self_cpu_samples, 2L)
+  assert_eq(a1.line, 6)
+  // Unambiguous symbols keep their plain names.
+  assert_eq(prof_test_row(rep, "pion_pkg_dep_fn_make").cum_cpu_pct, Some(7.0 * 100.0 / 9.0))
+  assert_eq(prof_test_row(rep, "pion_pkg_app_fn_main").cum_cpu_pct, Some(100.0))
+  // Stack-depth truncation and the delivered sampling period are reported.
+  assert_eq(rep.truncated_stacks.cpu, 2L)
+  assert_eq(rep.truncated_stacks.alloc, 1L)
+  assert_eq(rep.observed_cpu_interval_us, 1000L)
+  let back = match prof_parse_report_json(prof_report_to_json(rep, 50, "self")) {
+    Ok(r) => r
+    Err(e) => {
+      abort(e)
+      return ()
+    }
+  }
+  assert_eq(back.truncated_stacks.cpu, 2L)
+  assert_eq(back.observed_cpu_interval_us, 1000L)
+  assert_eq(prof_test_row(back, "pion_clo_0@app#0").line, 5)
+  // Two units of one package (no pkg change) are told apart by `#unit` lines;
+  // a generic instantiated at the same site in both stays one symbol.
+  let sc2 = prof_parse_sidecar_syms(
+    "#unit\npion_clo_0\tclosure#0\tclosure\tapp\tsrc/a.pion\t1\n" +
+    "pion_fn_id_G_Int\tid[Int]\tfn\tapp\tsrc/g.pion\t7\n" +
+    "#unit\npion_clo_0\tclosure#0\tclosure\tapp\tsrc/b.pion\t2\n" +
+    "pion_fn_id_G_Int\tid[Int]\tfn\tapp\tsrc/g.pion\t7\n",
+  )
+  match (sc2.get("pion_clo_0@app#0"), sc2.get("pion_clo_0@app#1")) {
+    (Some(a), Some(b)) => {
+      assert_eq(a.file, "src/a.pion")
+      assert_eq(b.file, "src/b.pion")
+    }
+    _ => abort("same-package units not told apart")
+  }
+  assert_eq(sc2.contains("@pion_fn_id_G_Int"), false)
+  match sc2.get("pion_fn_id_G_Int") {
+    Some(g) => {
+      assert_eq(g.file, "src/g.pion")
+      assert_eq(g.unit, "")
+    }
+    None => abort("same-site generic missing")
+  }
+}
+
+///|
+test "profile: a generic shared by two units never anchors a closure's unit" {
+  // Units app#0 and app#1 each define `pion_clo_0` and instantiate `id[Int]` at
+  // the same site. In app#0 the generic sits right after the closure: it must
+  // not name app#1 (the last unit that defined it) as the closure's unit.
+  let entries = [
+    prof_test_sym(0x1000L, 0x10L, "pion_prof_anchor", false),
+    prof_test_sym(0x1100L, 0x40L, "pion_clo_0", true),
+    prof_test_sym(0x1140L, 0x40L, "pion_fn_id_G_Int", true),
+    prof_test_sym(0x1180L, 0x80L, "pion_pkg_app_fn_a", true),
+    prof_test_sym(0x1200L, 0x40L, "pion_clo_0", true),
+    prof_test_sym(0x1240L, 0x80L, "pion_pkg_app_fn_b", true),
+  ]
+  let by_name : Map[String, Int64] = Map([])
+  by_name.set("pion_prof_anchor", 0x1000L)
+  let st = SymTab::{
+    format: "elf64",
+    entries,
+    by_name,
+    has_local_syms: true,
+    has_func_starts: true,
+    text_start: 0L,
+    text_end: 0L,
+    has_text_bounds: false,
+  }
+  let sc = prof_parse_sidecar_syms(
+    "#unit\n" +
+    "pion_clo_0\tclosure#0\tclosure\tapp\tsrc/a.pion\t1\n" +
+    "pion_fn_id_G_Int\tid[Int]\tfn\tapp\tsrc/g.pion\t7\n" +
+    "pion_pkg_app_fn_a\ta\tfn\tapp\tsrc/a.pion\t3\n" +
+    "#unit\n" +
+    "pion_clo_0\tclosure#0\tclosure\tapp\tsrc/b.pion\t2\n" +
+    "pion_fn_id_G_Int\tid[Int]\tfn\tapp\tsrc/g.pion\t7\n" +
+    "pion_pkg_app_fn_b\tb\tfn\tapp\tsrc/b.pion\t4\n",
+  )
+  let raw_txt =
+  #|PIONPROF 1
+  #|META target=amd64_sysv modes=3 build_modes=3 cpu_stack_mode=full sample_rate=1 hz=997 retained=0 wall_us=10000 cpu_us=9000 peak_rss_kb=4096 dropped_cpu=0 dropped_alloc=0 dropped_rc=0 retained_truncated=0
+  #|ANCHOR 0x11000 pion_prof_anchor
+  #|CPU_PC 0x11108 3
+  #|CPU_PC 0x11208 4
+  #|STACK cpu 0 3 0 0x11108,0x11190
+  #|STACK cpu 0 4 0 0x11208,0x11250
+  #|
+  let raw = match prof_parse_raw(raw_txt) {
+    Ok(r) => r
+    Err(e) => {
+      abort(e)
+      return ()
+    }
+  }
+  let rep = prof_build_report(raw, Some(st), sc, None)
+  let a0 = prof_test_row(rep, "pion_clo_0@app#0")
+  assert_eq(a0.self_cpu_samples, 3L)
+  assert_eq(a0.file, "src/a.pion")
+  assert_eq(a0.line, 1)
+  let a1 = prof_test_row(rep, "pion_clo_0@app#1")
+  assert_eq(a1.self_cpu_samples, 4L)
+  assert_eq(a1.file, "src/b.pion")
+  assert_eq(a1.line, 2)
+}
+
+///|
+test "profile: an ambiguous local left unqualified gets no unit's site" {
+  let sc = prof_parse_sidecar_syms(
+    "#unit\npion_clo_0\tclosure#0\tclosure\tdep\tdep/src/lib.pion\t3\n" +
+    "#unit\npion_clo_0\tclosure#0\tclosure\tapp\tapp/src/main.pion\t5\n",
+  )
+  let plain = demangle_symbol_with_sidecar("pion_clo_0", sc)
+  assert_eq(plain.file, "")
+  assert_eq(plain.line, 0)
+  assert_eq(demangle_symbol_with_sidecar("_pion_clo_0", sc).file, "")
+  let q = demangle_symbol_with_sidecar("pion_clo_0@app#0", sc)
+  assert_eq(q.file, "app/src/main.pion")
+  assert_eq(q.line, 5)
+  assert_eq(q.pkg, "app")
+}
+
+///|
+test "profile: SITE and #site reason attribution + JSON round-trip" {
+  let sidecar_txt =
+    "#unit\n" +
+    "pion_pkg_app_fn_hot\tapp::hot\tfn\tapp\tsrc/hot.pion\t10\n" +
+    "#site:1001\tpion_pkg_app_fn_hot\talloc:val_struct\tapp\tsrc/hot.pion\t14\n" +
+    "#site:1002\tpion_pkg_app_fn_hot\talloc:scalar_tuple\tapp\tsrc/hot.pion\t18\n" +
+    "#site:2001\tpion_pkg_app_fn_hot\trc:arr_elem\tapp\tsrc/hot.pion\t22\n" +
+    "#site:2002\tpion_pkg_app_fn_hot\trc:scope_drop\tapp\tsrc/hot.pion\t25\n"
+  let syms = prof_parse_sidecar_syms(sidecar_txt)
+  assert_eq(syms.contains("#site:1001"), false)
+  assert_eq(syms.contains("pion_pkg_app_fn_hot"), true)
+  let sites = prof_parse_sidecar_sites(sidecar_txt)
+  assert_eq(sites.length(), 4)
+
+  let raw_txt =
+    #|PIONPROF 1
+    #|META target=amd64_sysv modes=7 build_modes=7 cpu_stack_mode=full sample_rate=1 hz=997 retained=0 wall_us=1000 cpu_us=900 peak_rss_kb=2048 dropped_cpu=0 dropped_alloc=0 dropped_rc=0 dropped_sites=3 retained_truncated=0
+    #|META reserved_bytes=0 peak_reserved_bytes=0 backing_alloc_bytes=0 backing_alloc_count=0 backing_free_bytes=0 backing_inuse_bytes=0
+    #|TAG 4 200 8000 200 8000 0 0 300 100 50 50 0 0
+    #|SITE 1001 alloc 100 4800
+    #|SITE 1002 alloc 50 1600
+    #|SITE 2001 rc_inc 300 0
+    #|SITE 2002 rc_dec 100 0
+    #|
+  let raw = match prof_parse_raw(raw_txt) {
+    Ok(r) => r
+    Err(e) => {
+      abort(e)
+      return ()
+    }
+  }
+  assert_eq(raw.sites.length(), 4)
+  assert_eq(raw.dropped_sites, 3L)
+  let rep = prof_build_report(raw, None, syms, None, sites=sites)
+  assert_eq(rep.dropped_sites, 3L)
+  // User allocs: 4800+1600=6400 of 8000 (80%), residual alloc:runtime_internal = 1600 (20%, 50 allocs)
+  assert_eq(rep.alloc_attributed_pct, 80.0)
+  assert_eq(rep.alloc_reasons.length(), 3)
+  assert_eq(rep.alloc_reasons[0].reason, "alloc:val_struct")
+  assert_eq(rep.alloc_reasons[0].bytes, 4800L)
+  assert_eq(rep.alloc_reasons[0].count, 100L)
+  assert_eq(rep.alloc_reasons[1].reason, "alloc:runtime_internal")
+  assert_eq(rep.alloc_reasons[1].bytes, 1600L)
+  assert_eq(rep.alloc_reasons[1].count, 50L)
+  assert_eq(rep.alloc_reasons[2].reason, "alloc:scalar_tuple")
+  // Total RC includes atomic_inc(50) + atomic_dec(50) => denom = 500; user = 400 (80%), runtime_internal = 100 (20%)
+  assert_eq(rep.rc_attributed_pct, 80.0)
+  assert_eq(rep.rc_reasons.length(), 3)
+  assert_eq(rep.rc_reasons[0].reason, "rc:arr_elem")
+  assert_eq(rep.rc_reasons[0].count, 300L)
+  assert_eq(rep.rc_reasons[0].share_pct, 60.0)
+  assert_eq(rep.rc_reasons[1].reason, "rc:runtime_internal")
+  assert_eq(rep.rc_reasons[1].count, 100L)
+  assert_eq(rep.rc_reasons[1].share_pct, 20.0)
+  assert_eq(rep.rc_reasons[2].reason, "rc:scope_drop")
+  assert_eq(rep.rc_reasons[2].count, 100L)
+  assert_eq(rep.top_alloc_sites.length(), 2)
+  assert_eq(rep.top_alloc_sites[0].fn_name, "app::hot")
+  assert_eq(rep.top_alloc_sites[0].line, 14)
+  assert_eq(rep.top_rc_sites.length(), 2)
+  assert_eq(rep.top_rc_sites[0].line, 22)
+
+  let txt = prof_report_to_text(rep, 10, "self")
+  assert_eq(txt.contains("dropped_sites=3"), true)
+  assert_eq(txt.contains("Alloc Reasons (user sites: 80.0% of total):"), true)
+  assert_eq(txt.contains("alloc:val_struct"), true)
+  assert_eq(txt.contains("alloc:runtime_internal"), true)
+  assert_eq(txt.contains("RC Reasons (user sites: 80.0% of total):"), true)
+  assert_eq(txt.contains("rc:arr_elem"), true)
+  assert_eq(txt.contains("rc:runtime_internal"), true)
+
+  let json = prof_report_to_json(rep, 10, "self")
+  match prof_parse_report_json(json) {
+    Ok(rt) => {
+      assert_eq(rt.dropped_sites, 3L)
+      assert_eq(rt.alloc_attributed_pct, 80.0)
+      assert_eq(rt.rc_attributed_pct, 80.0)
+      assert_eq(rt.alloc_reasons.length(), 3)
+      assert_eq(rt.alloc_reasons[0].reason, "alloc:val_struct")
+      assert_eq(rt.alloc_reasons[0].bytes, 4800L)
+      assert_eq(rt.rc_reasons.length(), 3)
+      assert_eq(rt.rc_reasons[0].reason, "rc:arr_elem")
+      assert_eq(rt.top_alloc_sites.length(), 2)
+      assert_eq(rt.top_rc_sites.length(), 2)
+    }
+    Err(e) => abort("round-trip parse failed: " + e)
+  }
+}
+
+///|
+fn prof_test_hw_raw(meta2_tail : String, wall_us : String) -> ProfReport {
+  let raw_txt = "PIONPROF 1\n" +
+    "META target=amd64_sysv modes=0 build_modes=3 cpu_stack_mode=pc_only sample_rate=1 hz=997 retained=0 wall_us=" +
+    wall_us +
+    " cpu_us=1000 peak_rss_kb=1024 dropped_cpu=0 dropped_alloc=0 dropped_rc=0 retained_truncated=0\n" +
+    "META reserved_bytes=0 peak_reserved_bytes=0 backing_alloc_bytes=0 backing_alloc_count=0 backing_free_bytes=0 backing_inuse_bytes=0" +
+    meta2_tail +
+    "\n"
+  match prof_parse_raw(raw_txt) {
+    Ok(r) => prof_build_report(r, None, Map([]), None)
+    Err(e) => panic("prof_parse_raw failed: " + e)
+  }
+}
+
+///|
+test "profile: hw_instructions / hw_cycles parse, null when unavailable, legacy compat and diff" {
+  // Counters measured: parsed, emitted as integers, round-trip through JSON.
+  let base = prof_test_hw_raw(" hw_counters_ok=1 hw_instructions=4000000000 hw_cycles=2000000000", "2000")
+  assert_eq(base.hw_counters_ok, true)
+  assert_eq(base.hw_instructions, 4000000000L)
+  assert_eq(base.hw_cycles, 2000000000L)
+  let base_json = prof_report_to_json(base, 10, "self")
+  match t_str_find(base_json, "\"hw_instructions\":4000000000,\"hw_cycles\":2000000000,") {
+    Some(_) => ()
+    None => abort("missing hw counters in summary JSON: " + base_json)
+  }
+  let base_rt = match prof_parse_report_json(base_json) {
+    Ok(r) => r
+    Err(e) => { abort("hw JSON round-trip failed: " + e); return () }
+  }
+  assert_eq(base_rt.hw_counters_ok, true)
+  assert_eq(base_rt.hw_instructions, 4000000000L)
+  assert_eq(base_rt.hw_cycles, 2000000000L)
+  match t_str_find(prof_report_to_text(base, 10, "self"), "hw_instructions=4000000000  hw_cycles=2000000000") {
+    Some(_) => ()
+    None => abort("missing hw counters in text summary")
+  }
+
+  // Counters unavailable (ok=0): never a fake 0, `null` in JSON, `n/a` in text,
+  // even if the raw file carried stray numbers.
+  let off = prof_test_hw_raw(" hw_counters_ok=0 hw_instructions=123 hw_cycles=456", "2000")
+  assert_eq(off.hw_counters_ok, false)
+  assert_eq(off.hw_instructions, 0L)
+  assert_eq(off.hw_cycles, 0L)
+  let off_json = prof_report_to_json(off, 10, "self")
+  match t_str_find(off_json, "\"hw_instructions\":null,\"hw_cycles\":null,") {
+    Some(_) => ()
+    None => abort("unavailable hw counters must be null: " + off_json)
+  }
+  match prof_parse_report_json(off_json) {
+    Ok(r) => assert_eq(r.hw_counters_ok, false)
+    Err(e) => abort("null hw JSON parse failed: " + e)
+  }
+  match t_str_find(prof_report_to_text(off, 10, "self"), "hw_counters=n/a") {
+    Some(_) => ()
+    None => abort("missing hw_counters=n/a in text summary")
+  }
+
+  // Older raw files (no hw fields) read as unavailable.
+  let legacy = prof_test_hw_raw("", "2000")
+  assert_eq(legacy.hw_counters_ok, false)
+  match t_str_find(prof_report_to_json(legacy, 10, "self"), "\"hw_instructions\":null") {
+    Some(_) => ()
+    None => abort("legacy raw must report null hw_instructions")
+  }
+
+  // diff: both sides measured -> deltas; either side unavailable -> null / n/a.
+  let patched = prof_test_hw_raw(" hw_counters_ok=1 hw_instructions=3000000000 hw_cycles=2500000000", "1500")
+  let d = prof_diff_reports(base, patched, 10, 5.0)
+  match d.hw_instructions {
+    Some(m) => {
+      assert_eq(m.delta, -1000000000.0)
+      assert_eq(m.delta_pct, -25.0)
+    }
+    None => abort("hw_instructions delta missing when both sides measured")
+  }
+  match d.hw_cycles {
+    Some(m) => assert_eq(m.delta_pct, 25.0)
+    None => abort("hw_cycles delta missing when both sides measured")
+  }
+  match t_str_find(prof_diff_to_json(d), "\"hw_instructions\":{\"base\":") {
+    Some(_) => ()
+    None => abort("missing hw_instructions delta in diff JSON")
+  }
+  match t_str_find(prof_diff_to_text(d), "hw_instructions: ") {
+    Some(_) => ()
+    None => abort("missing hw_instructions in diff text")
+  }
+  let d_off = prof_diff_reports(base, off, 10, 5.0)
+  assert_eq(d_off.hw_instructions is None, true)
+  assert_eq(d_off.hw_cycles is None, true)
+  match t_str_find(prof_diff_to_json(d_off), "\"hw_instructions\":null,\"hw_cycles\":null") {
+    Some(_) => ()
+    None => abort("diff with an unavailable side must be null")
+  }
+  match t_str_find(prof_diff_to_text(d_off), "hw_instructions: n/a") {
+    Some(_) => ()
+    None => abort("missing hw_instructions: n/a in diff text")
+  }
+}
+
+///|
+fn prof_test_rt_close(a : Double, b : Double) -> Bool {
+  let d = a - b
+  d < 0.000000001 && d > -0.000000001
+}
+
+///|
+fn prof_test_rt_sidecar() -> String {
+  "#unit\n" +
+  "pion_pkg_app_fn_hot\tapp::hot\tfn\tapp\tsrc/hot.pion\t10\n" +
+  "pion_pkg_app_fn_cold\tapp::cold\tfn\tapp\tsrc/cold.pion\t30\n" +
+  "#site:1001\tpion_pkg_app_fn_hot\talloc:val_struct\tapp\tsrc/hot.pion\t14\n" +
+  "#site:2001\tpion_pkg_app_fn_hot\trc:arr_elem\tapp\tsrc/hot.pion\t22\n"
+}
+
+///|
+/// A `PIONPROF 1` raw file: META for `target` / `modes` / `build_modes` /
+/// `sample_rate`, then `body` (TAG / SITE / STACK lines).
+fn prof_test_rt_raw_meta(
+  target : String,
+  modes : Int,
+  build_modes : Int,
+  sample_rate : Int,
+  body : String,
+) -> ProfRaw {
+  let raw_txt = "PIONPROF 1\n" +
+    "META target=" + target + " modes=" + modes.to_string() +
+    " build_modes=" + build_modes.to_string() +
+    " cpu_stack_mode=pc_only sample_rate=" + sample_rate.to_string() +
+    " hz=997 retained=0 wall_us=1000 cpu_us=900 peak_rss_kb=2048 dropped_cpu=0 dropped_alloc=0 dropped_rc=0 retained_truncated=0\n" +
+    "META reserved_bytes=0 peak_reserved_bytes=0 backing_alloc_bytes=0 backing_alloc_count=0 backing_free_bytes=0 backing_inuse_bytes=0\n" +
+    body
+  match prof_parse_raw(raw_txt) {
+    Ok(r) => r
+    Err(e) => panic("prof_parse_raw failed: " + e)
+  }
+}
+
+///|
+/// Managed: Struct 100 allocs / 4800 B through site 1001, String 50 / 1600 B
+/// inside runtime helpers (25% `alloc:runtime_internal`). RC: 300 via site
+/// 2001 and 100 inside helpers (25% `rc:runtime_internal`). `rt_stacks` are
+/// the `STACK alloc_rt` / `STACK rc_rt` lines. Built with `--profile=all`.
+fn prof_test_rt_raw(sample_rate : Int, site_lines : String, rt_stacks : String) -> ProfRaw {
+  prof_test_rt_raw_meta(
+    "amd64_sysv",
+    7,
+    7,
+    sample_rate,
+    "TAG 4 100 4800 100 4800 0 0 300 0 0 0 0 0\n" +
+    "TAG 1 50 1600 50 1600 0 0 60 40 0 0 0 0\n" +
+    site_lines +
+    "STACK alloc 4 100 4800 sym:pion_alloc,sym:pion_pkg_app_fn_hot,sym:main\n" +
+    "STACK rc 4 300 0 sym:pion_rc_inc,sym:pion_pkg_app_fn_hot,sym:main\n" +
+    rt_stacks,
+  )
+}
+
+///|
+fn prof_test_rt_sites_lines() -> String {
+  "SITE 1001 alloc 100 4800\nSITE 2001 rc_inc 300 0\n"
+}
+
+///|
+fn prof_test_rt_stacks_full() -> String {
+  // A1 + A2: app::hot -> pion_str_concat (two callers of hot) = 30 / 960 B.
+  // B: app::cold allocates directly through glue only -> helper falls back to the tag.
+  // C: no user frame -> user is the leaf frame, helper the first non-glue frame.
+  "STACK alloc_rt 1 20 640 sym:_pion_alloc_uninit,sym:pion_prof_on_alloc,sym:pion_str_concat,sym:pion_pkg_app_fn_hot,sym:main\n" +
+  "STACK alloc_rt 1 10 320 sym:pion_alloc_uninit,sym:pion_str_concat,sym:pion_pkg_app_fn_hot,sym:pion_pkg_app_fn_cold\n" +
+  "STACK alloc_rt 1 10 320 sym:pion_alloc_uninit_slow,sym:pion_alloc,sym:pion_pkg_app_fn_cold,sym:main\n" +
+  "STACK alloc_rt 1 10 320 sym:pion_alloc_uninit,sym:pion_map_new\n" +
+  "STACK rc_rt 1 60 0 sym:pion_rc_inc,sym:pion_arr_push,sym:pion_pkg_app_fn_hot,sym:main\n" +
+  "STACK rc_rt 1 40 0 sym:_pion_rc_dec,sym:pion_destroy,sym:pion_pkg_app_fn_cold,sym:main\n"
+}
+
+///|
+test "profile: STACK alloc_rt / rc_rt split runtime_internal by user call site and helper" {
+  let sc_txt = prof_test_rt_sidecar()
+  let syms = prof_parse_sidecar_syms(sc_txt)
+  let sites = prof_parse_sidecar_sites(sc_txt)
+  let raw = prof_test_rt_raw(1, prof_test_rt_sites_lines(), prof_test_rt_stacks_full())
+  let rep = prof_build_report(raw, None, syms, None, sites=sites)
+
+  // Existing attribution is unchanged: 25% runtime_internal on both sides.
+  assert_eq(rep.alloc_reasons.length(), 2)
+  assert_eq(rep.alloc_reasons[1].reason, "alloc:runtime_internal")
+  assert_eq(rep.alloc_reasons[1].bytes, 1600L)
+  assert_eq(rep.alloc_reasons[1].share_pct, 25.0)
+  assert_eq(rep.rc_reasons[1].reason, "rc:runtime_internal")
+  assert_eq(rep.rc_reasons[1].count, 100L)
+  assert_eq(rep.top_alloc_sites.length(), 1)
+  assert_eq(rep.top_rc_sites.length(), 1)
+
+  let ra = rep.runtime_alloc_top_sites
+  assert_eq(ra.length(), 3)
+  assert_eq(ra[0].fn_name, "app::hot")
+  assert_eq(ra[0].helper, "pion_str_concat")
+  assert_eq(ra[0].tag_name, "String")
+  assert_eq(ra[0].pkg, "app")
+  assert_eq(ra[0].file, "src/hot.pion")
+  assert_eq(ra[0].line, 10)
+  assert_eq(ra[0].count, 30L)
+  assert_eq(ra[0].bytes, 960L)
+  assert_eq(ra[0].share_pct, 15.0)
+  // Glue only between the user frame and the hook: helper is the tag name.
+  assert_eq(ra[1].fn_name, "app::cold")
+  assert_eq(ra[1].helper, "String")
+  assert_eq(ra[1].bytes, 320L)
+  assert_eq(ra[1].share_pct, 5.0)
+  // No user frame: the leaf names the row, the first non-glue frame the helper.
+  assert_eq(ra[2].fn_name, "pion_alloc_uninit")
+  assert_eq(ra[2].helper, "pion_map_new")
+  assert_eq(ra[2].share_pct, 5.0)
+
+  let rr = rep.runtime_rc_top_sites
+  assert_eq(rr.length(), 2)
+  assert_eq(rr[0].fn_name, "app::hot")
+  assert_eq(rr[0].helper, "pion_arr_push")
+  assert_eq(rr[0].count, 60L)
+  assert_eq(rr[0].bytes, 0L)
+  assert_eq(rr[0].share_pct, 15.0)
+  assert_eq(rr[1].fn_name, "app::cold")
+  assert_eq(rr[1].helper, "pion_destroy")
+  assert_eq(rr[1].count, 40L)
+  assert_eq(rr[1].share_pct, 10.0)
+
+  // `top_functions` counts runtime-internal stacks exactly like site stacks.
+  let mut hot_alloc = 0L
+  let mut hot_rc = 0L
+  let mut cold_alloc = 0L
+  let mut i = 0
+  while i < rep.top_functions.length() {
+    let f = rep.top_functions[i]
+    if f.name == "app::hot" {
+      hot_alloc = f.self_alloc_bytes
+      hot_rc = f.rc_ops
+    } else if f.name == "app::cold" {
+      cold_alloc = f.self_alloc_bytes
+    }
+    i = i + 1
+  }
+  assert_eq(hot_alloc, 4800L + 960L)
+  assert_eq(hot_rc, 360L)
+  assert_eq(cold_alloc, 320L)
+
+  let txt = prof_report_to_text(rep, 10, "self")
+  assert_eq(txt.contains("Top Runtime Internal Alloc Sites:"), true)
+  assert_eq(txt.contains("src/hot.pion:10 app::hot -> pion_str_concat [String]  bytes=960 (15.0%)  count=30"), true)
+  assert_eq(txt.contains("Top Runtime Internal RC Sites:"), true)
+  assert_eq(txt.contains("src/cold.pion:30 app::cold -> pion_destroy [String]  ops=40 (10.0%)"), true)
+
+  // JSON round-trip.
+  let json = prof_report_to_json(rep, 10, "self")
+  match prof_parse_report_json(json) {
+    Ok(rt) => {
+      assert_eq(rt.runtime_alloc_top_sites.length(), 3)
+      assert_eq(rt.runtime_alloc_top_sites[0].fn_name, "app::hot")
+      assert_eq(rt.runtime_alloc_top_sites[0].helper, "pion_str_concat")
+      assert_eq(rt.runtime_alloc_top_sites[0].tag_name, "String")
+      assert_eq(rt.runtime_alloc_top_sites[0].file, "src/hot.pion")
+      assert_eq(rt.runtime_alloc_top_sites[0].line, 10)
+      assert_eq(rt.runtime_alloc_top_sites[0].bytes, 960L)
+      assert_eq(rt.runtime_alloc_top_sites[0].count, 30L)
+      assert_eq(rt.runtime_alloc_top_sites[0].share_pct, 15.0)
+      assert_eq(rt.runtime_rc_top_sites.length(), 2)
+      assert_eq(rt.runtime_rc_top_sites[1].helper, "pion_destroy")
+      assert_eq(rt.runtime_rc_top_sites[1].count, 40L)
+      assert_eq(prof_report_to_json(rt, 10, "self"), json)
+    }
+    Err(e) => abort("round-trip parse failed: " + e)
+  }
+}
+
+///|
+test "profile: runtime_*_top_sites share_pct is sample-rate invariant, counts stay sampled" {
+  let sc_txt = prof_test_rt_sidecar()
+  let syms = prof_parse_sidecar_syms(sc_txt)
+  let sites = prof_parse_sidecar_sites(sc_txt)
+  // One in ten stacks kept: 3 / 96 B for app::hot, 1 / 32 B each for the rest.
+  let stacks =
+    "STACK alloc_rt 1 2 64 sym:pion_alloc_uninit,sym:pion_str_concat,sym:pion_pkg_app_fn_hot,sym:main\n" +
+    "STACK alloc_rt 1 1 32 sym:pion_alloc_uninit,sym:pion_str_concat,sym:pion_pkg_app_fn_hot,sym:pion_pkg_app_fn_cold\n" +
+    "STACK alloc_rt 1 1 32 sym:pion_alloc_uninit,sym:pion_pkg_app_fn_cold,sym:main\n" +
+    "STACK alloc_rt 1 1 32 sym:pion_alloc_uninit,sym:pion_map_new\n" +
+    "STACK rc_rt 1 6 0 sym:pion_rc_inc,sym:pion_arr_push,sym:pion_pkg_app_fn_hot,sym:main\n" +
+    "STACK rc_rt 1 4 0 sym:pion_rc_dec,sym:pion_destroy,sym:pion_pkg_app_fn_cold,sym:main\n"
+  let raw = prof_test_rt_raw(10, prof_test_rt_sites_lines(), stacks)
+  let rep = prof_build_report(raw, None, syms, None, sites=sites)
+  let ra = rep.runtime_alloc_top_sites
+  assert_eq(ra.length(), 3)
+  assert_eq(ra[0].fn_name, "app::hot")
+  assert_eq(ra[0].count, 3L)
+  assert_eq(ra[0].bytes, 96L)
+  assert_eq(prof_test_rt_close(ra[0].share_pct, 15.0), true)
+  assert_eq(prof_test_rt_close(ra[1].share_pct, 5.0), true)
+  assert_eq(prof_test_rt_close(ra[2].share_pct, 5.0), true)
+  let rr = rep.runtime_rc_top_sites
+  assert_eq(rr.length(), 2)
+  assert_eq(rr[0].count, 6L)
+  assert_eq(prof_test_rt_close(rr[0].share_pct, 15.0), true)
+  assert_eq(prof_test_rt_close(rr[1].share_pct, 10.0), true)
+}
+
+///|
+/// The runtime-internal stacks of `prof_test_rt_stacks_full` with plain
+/// `alloc` / `rc` kinds (what the runtime wrote before `alloc_rt` / `rc_rt`).
+fn prof_test_rt_stacks_plain() -> String {
+  "STACK alloc 1 20 640 sym:_pion_alloc_uninit,sym:pion_prof_on_alloc,sym:pion_str_concat,sym:pion_pkg_app_fn_hot,sym:main\n" +
+  "STACK alloc 1 10 320 sym:pion_alloc_uninit,sym:pion_str_concat,sym:pion_pkg_app_fn_hot,sym:pion_pkg_app_fn_cold\n" +
+  "STACK alloc 1 10 320 sym:pion_alloc_uninit_slow,sym:pion_alloc,sym:pion_pkg_app_fn_cold,sym:main\n" +
+  "STACK alloc 1 10 320 sym:pion_alloc_uninit,sym:pion_map_new\n" +
+  "STACK rc 1 60 0 sym:pion_rc_inc,sym:pion_arr_push,sym:pion_pkg_app_fn_hot,sym:main\n" +
+  "STACK rc 1 40 0 sym:_pion_rc_dec,sym:pion_destroy,sym:pion_pkg_app_fn_cold,sym:main\n"
+}
+
+///|
+/// Only runtime-internal events: String 50 allocs / 1600 B and 100 RC ops.
+fn prof_test_rt_only_tags() -> String {
+  "TAG 1 50 1600 50 1600 0 0 60 40 0 0 0 0\n"
+}
+
+///|
+test "profile: bare --profile / --profile=alloc builds have no runtime_internal split" {
+  // `build_modes` without rc (3 = cpu,alloc; 2 = alloc): no site wrappers, so
+  // every event lacks a site id and the runtime writes `alloc_rt` / `rc_rt`
+  // for all of them. Nothing is split and `top_functions` (with its JSON) is
+  // exactly what plain `alloc` / `rc` stacks give.
+  let syms = prof_parse_sidecar_syms(prof_test_rt_sidecar())
+  let mut bm = 2
+  while bm <= 3 {
+    let body = prof_test_rt_only_tags()
+    let rep = prof_build_report(
+      prof_test_rt_raw_meta("amd64_sysv", bm, bm, 1, body + prof_test_rt_stacks_full()),
+      None,
+      syms,
+      None,
+    )
+    assert_eq(rep.runtime_alloc_top_sites.length(), 0)
+    assert_eq(rep.runtime_rc_top_sites.length(), 0)
+    assert_eq(rep.alloc_reasons.length(), 0)
+    assert_eq(rep.rc_reasons.length(), 0)
+    assert_eq(rep.alloc_attributed_pct, 0.0)
+    let hot = prof_test_row(rep, "pion_pkg_app_fn_hot")
+    assert_eq(hot.self_alloc_bytes, 960L)
+    assert_eq(hot.alloc_count, 30L)
+    assert_eq(hot.rc_ops, 60L)
+    let cold = prof_test_row(rep, "pion_pkg_app_fn_cold")
+    assert_eq(cold.self_alloc_bytes, 320L)
+    assert_eq(cold.rc_ops, 40L)
+    let plain = prof_build_report(
+      prof_test_rt_raw_meta("amd64_sysv", bm, bm, 1, body + prof_test_rt_stacks_plain()),
+      None,
+      syms,
+      None,
+    )
+    assert_eq(
+      prof_report_to_json(rep, 20, "self"),
+      prof_report_to_json(plain, 20, "self"),
+    )
+    assert_eq(prof_report_to_text(rep, 20, "self"), prof_report_to_text(plain, 20, "self"))
+    bm = bm + 1
+  }
+}
+
+///|
+test "profile: Native site attribution with only runtime-internal events (no SITE line)" {
+  // `--profile=alloc,rc` (build_modes 7, modes 6) whose window only saw C
+  // runtime work: no `SITE` line, yet attribution is on. Everything is a 100%
+  // runtime_internal residual, split by user call site and helper.
+  let syms = prof_parse_sidecar_syms(prof_test_rt_sidecar())
+  let full = prof_build_report(
+    prof_test_rt_raw_meta("amd64_sysv", 6, 7, 1, prof_test_rt_only_tags() + prof_test_rt_stacks_full()),
+    None,
+    syms,
+    None,
+  )
+  assert_eq(full.alloc_attributed_pct, 0.0)
+  assert_eq(full.rc_attributed_pct, 0.0)
+  assert_eq(full.alloc_reasons.length(), 1)
+  assert_eq(full.alloc_reasons[0].reason, "alloc:runtime_internal")
+  assert_eq(full.alloc_reasons[0].count, 50L)
+  assert_eq(full.alloc_reasons[0].bytes, 1600L)
+  assert_eq(full.alloc_reasons[0].share_pct, 100.0)
+  assert_eq(full.rc_reasons.length(), 1)
+  assert_eq(full.rc_reasons[0].reason, "rc:runtime_internal")
+  assert_eq(full.rc_reasons[0].count, 100L)
+  assert_eq(full.rc_reasons[0].share_pct, 100.0)
+  let ra = full.runtime_alloc_top_sites
+  assert_eq(ra.length(), 3)
+  assert_eq(ra[0].fn_name, "app::hot")
+  assert_eq(ra[0].helper, "pion_str_concat")
+  assert_eq(ra[0].bytes, 960L)
+  assert_eq(ra[0].share_pct, 60.0)
+  assert_eq(ra[1].fn_name, "app::cold")
+  assert_eq(ra[1].share_pct, 20.0)
+  assert_eq(ra[2].helper, "pion_map_new")
+  assert_eq(ra[2].share_pct, 20.0)
+  let rr = full.runtime_rc_top_sites
+  assert_eq(rr.length(), 2)
+  assert_eq(rr[0].helper, "pion_arr_push")
+  assert_eq(rr[0].share_pct, 60.0)
+  assert_eq(rr[1].helper, "pion_destroy")
+  assert_eq(rr[1].share_pct, 40.0)
+  let txt = prof_report_to_text(full, 10, "self")
+  assert_eq(txt.contains("alloc:runtime_internal"), true)
+  assert_eq(txt.contains("Top Runtime Internal Alloc Sites:"), true)
+  assert_eq(txt.contains("Top Runtime Internal RC Sites:"), true)
+
+  // One in ten stacks kept: shares stay 60/20/20 and 60/40 (sum = the 100%
+  // residual), counts stay the sampled ones.
+  let sampled_stacks =
+    "STACK alloc_rt 1 2 64 sym:pion_alloc_uninit,sym:pion_str_concat,sym:pion_pkg_app_fn_hot,sym:main\n" +
+    "STACK alloc_rt 1 1 32 sym:pion_alloc_uninit,sym:pion_str_concat,sym:pion_pkg_app_fn_hot,sym:pion_pkg_app_fn_cold\n" +
+    "STACK alloc_rt 1 1 32 sym:pion_alloc_uninit,sym:pion_pkg_app_fn_cold,sym:main\n" +
+    "STACK alloc_rt 1 1 32 sym:pion_alloc_uninit,sym:pion_map_new\n" +
+    "STACK rc_rt 1 6 0 sym:pion_rc_inc,sym:pion_arr_push,sym:pion_pkg_app_fn_hot,sym:main\n" +
+    "STACK rc_rt 1 4 0 sym:pion_rc_dec,sym:pion_destroy,sym:pion_pkg_app_fn_cold,sym:main\n"
+  let sampled = prof_build_report(
+    prof_test_rt_raw_meta("amd64_sysv", 6, 7, 10, prof_test_rt_only_tags() + sampled_stacks),
+    None,
+    syms,
+    None,
+  )
+  assert_eq(sampled.alloc_reasons[0].share_pct, 100.0)
+  let sa = sampled.runtime_alloc_top_sites
+  assert_eq(sa.length(), 3)
+  assert_eq(sa[0].count, 3L)
+  assert_eq(sa[0].bytes, 96L)
+  assert_eq(prof_test_rt_close(sa[0].share_pct, 60.0), true)
+  assert_eq(prof_test_rt_close(sa[1].share_pct, 20.0), true)
+  assert_eq(prof_test_rt_close(sa[2].share_pct, 20.0), true)
+  assert_eq(prof_test_rt_close(sa[0].share_pct + sa[1].share_pct + sa[2].share_pct, 100.0), true)
+  let sr = sampled.runtime_rc_top_sites
+  assert_eq(sr.length(), 2)
+  assert_eq(sr[0].count, 6L)
+  assert_eq(prof_test_rt_close(sr[0].share_pct, 60.0), true)
+  assert_eq(prof_test_rt_close(sr[1].share_pct, 40.0), true)
+
+  // `--profile=rc` (modes 4): no alloc accounting, only the RC side.
+  let rc_only = prof_build_report(
+    prof_test_rt_raw_meta(
+      "amd64_sysv",
+      4,
+      7,
+      1,
+      "TAG 1 0 0 0 0 0 0 60 40 0 0 0 0\n" +
+      "STACK rc_rt 1 60 0 sym:pion_rc_inc,sym:pion_arr_push,sym:pion_pkg_app_fn_hot,sym:main\n" +
+      "STACK rc_rt 1 40 0 sym:_pion_rc_dec,sym:pion_destroy,sym:pion_pkg_app_fn_cold,sym:main\n",
+    ),
+    None,
+    syms,
+    None,
+  )
+  assert_eq(rc_only.alloc_reasons.length(), 0)
+  assert_eq(rc_only.runtime_alloc_top_sites.length(), 0)
+  assert_eq(rc_only.rc_reasons.length(), 1)
+  assert_eq(rc_only.rc_reasons[0].reason, "rc:runtime_internal")
+  assert_eq(rc_only.rc_reasons[0].share_pct, 100.0)
+  assert_eq(rc_only.runtime_rc_top_sites.length(), 2)
+  assert_eq(rc_only.runtime_rc_top_sites[0].share_pct, 60.0)
+  assert_eq(rc_only.runtime_rc_top_sites[1].share_pct, 40.0)
+
+  // Wasm32 has no site attribution whatever `build_modes` says.
+  let wasm = prof_build_report(
+    prof_test_rt_raw_meta("wasm32", 6, 7, 1, prof_test_rt_only_tags() + prof_test_rt_stacks_full()),
+    None,
+    syms,
+    None,
+  )
+  assert_eq(wasm.alloc_reasons.length(), 0)
+  assert_eq(wasm.rc_reasons.length(), 0)
+  assert_eq(wasm.runtime_alloc_top_sites.length(), 0)
+  assert_eq(wasm.runtime_rc_top_sites.length(), 0)
+}
+
+///|
+test "profile: runtime_*_top_sites read as empty from old reports" {
+  // A report written before these fields existed reads them as empty.
+  match prof_parse_report_json("{\"schema_version\":1,\"target\":\"amd64_sysv\",\"top_alloc_sites\":[],\"hints\":[]}") {
+    Ok(old) => {
+      assert_eq(old.runtime_alloc_top_sites.length(), 0)
+      assert_eq(old.runtime_rc_top_sites.length(), 0)
+    }
+    Err(e) => abort("old report parse failed: " + e)
+  }
+}
+
+///|
+test "profile: runtime site helper skips unresolved / foreign frames, top 16 is bounded" {
+  let syms = prof_parse_sidecar_syms(prof_test_rt_sidecar())
+  let stacks =
+    // [external] and libc between the helper and the user frame are skipped.
+    "STACK alloc_rt 1 4 400 sym:pion_alloc_uninit,sym:pion_str_concat,sym:[external],sym:memcpy,sym:pion_pkg_app_fn_hot,sym:main\n" +
+    // Only glue and foreign frames in between: the tag names the helper.
+    "STACK alloc_rt 1 3 300 sym:pion_alloc_uninit,sym:[external],sym:pion_pkg_app_fn_cold,sym:main\n" +
+    // A runtime C function the demangler files as external still names it.
+    "STACK alloc_rt 1 2 200 sym:_pion_alloc_uninit,sym:_pion_int_to_str,sym:pion_pkg_app_fn_cold,sym:main\n"
+  let rep = prof_build_report(
+    prof_test_rt_raw_meta("amd64_sysv", 6, 7, 1, "TAG 1 9 900 9 900 0 0 0 0 0 0 0 0\n" + stacks),
+    None,
+    syms,
+    None,
+  )
+  let ra = rep.runtime_alloc_top_sites
+  assert_eq(ra.length(), 3)
+  assert_eq(ra[0].fn_name, "app::hot")
+  assert_eq(ra[0].helper, "pion_str_concat")
+  assert_eq(ra[1].fn_name, "app::cold")
+  assert_eq(ra[1].helper, "String")
+  assert_eq(ra[2].fn_name, "app::cold")
+  assert_eq(ra[2].helper, "pion_int_to_str")
+
+  // 20 user functions: only the 16 largest are kept, largest first.
+  let sb = StringBuilder()
+  let mut i = 1
+  while i <= 20 {
+    sb.write_string("STACK alloc_rt 3 1 " + (i * 32).to_string() +
+      " sym:pion_alloc_uninit,sym:pion_arr_new,sym:pion_pkg_app_fn_f" + i.to_string() + ",sym:main\n")
+    i = i + 1
+  }
+  let many = prof_build_report(
+    prof_test_rt_raw_meta("amd64_sysv", 6, 7, 1, "TAG 3 20 6720 20 6720 0 0 0 0 0 0 0 0\n" + sb.to_string()),
+    None,
+    syms,
+    None,
+  )
+  let mr = many.runtime_alloc_top_sites
+  assert_eq(mr.length(), 16)
+  i = 0
+  while i < 16 {
+    assert_eq(mr[i].bytes, ((20 - i) * 32).to_int64())
+    assert_eq(mr[i].helper, "pion_arr_new")
+    assert_eq(mr[i].tag_name, "Array")
+    i = i + 1
+  }
+}

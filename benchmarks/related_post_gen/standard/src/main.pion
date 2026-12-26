@@ -1,0 +1,296 @@
+import "json"
+
+struct Post {
+  id : String
+  title : String
+  tags : Array[String]
+}
+
+fn parse_posts(content : String) -> Array[Post] {
+  let posts : Array[Post] = []
+  let parsed = match json::parse(content) {
+    Ok(v) => v
+    Err(_) => return posts
+  }
+  let items = match json::as_arr(parsed) {
+    Some(a) => a
+    None => return posts
+  }
+  let n = items.length()
+  let mut i = 0
+  while i < n {
+    let item = items[i]
+    let id = match json::obj_get(item, "_id") {
+      Some(v) => json::as_str(v).unwrap_or("")
+      None => ""
+    }
+    let title = match json::obj_get(item, "title") {
+      Some(v) => json::as_str(v).unwrap_or("")
+      None => ""
+    }
+    let tags : Array[String] = []
+    match json::obj_get(item, "tags") {
+      Some(tv) => match json::as_arr(tv) {
+        Some(ts) => {
+          let tn = ts.length()
+          let mut j = 0
+          while j < tn {
+            match json::as_str(ts[j]) {
+              Some(s) => tags.push(s)
+              None => ()
+            }
+            j = j + 1
+          }
+        }
+        None => ()
+      }
+      None => ()
+    }
+    posts.push(Post::{ id: id, title: title, tags: tags })
+    i = i + 1
+  }
+  posts
+}
+
+fn write_tags(sb : StringBuilder, tags : Array[String]) -> Unit {
+  sb.write_char('[')
+  let tn = tags.length()
+  let mut i = 0
+  while i < tn {
+    if i > 0 {
+      sb.write_char(',')
+    }
+    json::write_json_string(sb, tags[i])
+    i = i + 1
+  }
+  sb.write_char(']')
+}
+
+fn stringify_post(p : Post) -> String {
+  let sb = StringBuilder::with_capacity(128)
+  sb.write_string("{\"_id\":")
+  json::write_json_string(sb, p.id)
+  sb.write_string(",\"title\":")
+  json::write_json_string(sb, p.title)
+  sb.write_string(",\"tags\":")
+  write_tags(sb, p.tags)
+  sb.write_char('}')
+  sb.to_string()
+}
+
+fn insert_top5(top5 : FixedArray[Int], c : Int, j : Int) -> Int {
+  let mut ub = 6
+  while ub >= 0 && c > top5[ub] {
+    top5[ub + 2] = top5[ub]
+    top5[ub + 3] = top5[ub + 1]
+    ub = ub - 2
+  }
+  let ip = ub + 2
+  top5[ip] = c
+  top5[ip + 1] = j
+  top5[8]
+}
+
+fn check_range(
+  counts : FixedArray[Byte],
+  start : Int,
+  end : Int,
+  top5 : FixedArray[Int],
+  min_init : Int,
+) -> Int {
+  let mut min_tags = min_init
+  let mut j = start
+  while j < end {
+    let c = counts[j].to_int()
+    if c > min_tags {
+      min_tags = insert_top5(top5, c, j)
+    }
+    j = j + 1
+  }
+  min_tags
+}
+
+fn scan_top5_v8(counts : FixedArray[Byte], top5 : FixedArray[Int]) -> Unit {
+  top5[0] = 0
+  top5[1] = 0
+  top5[2] = 0
+  top5[3] = 0
+  top5[4] = 0
+  top5[5] = 0
+  top5[6] = 0
+  top5[7] = 0
+  top5[8] = 0
+  top5[9] = 0
+  let mut min_tags = 0
+  let n = counts.length()
+  let n8 = n - 7
+  let mut j = 0
+  while j < n8 {
+    let m = (counts[j].to_int() | counts[j + 1].to_int()) |
+    (counts[j + 2].to_int() | counts[j + 3].to_int()) |
+    (counts[j + 4].to_int() | counts[j + 5].to_int()) |
+    (counts[j + 6].to_int() | counts[j + 7].to_int())
+    if m > min_tags {
+      min_tags = check_range(counts, j, j + 8, top5, min_tags)
+    }
+    j = j + 8
+  }
+  if j < n {
+    let _ = check_range(counts, j, n, top5, min_tags)
+  }
+}
+
+fn compute_related(posts : Array[Post]) -> FixedArray[Int] {
+  let n = posts.length()
+  let top_indices = FixedArray::make(n * 5, 0)
+  if n == 0 {
+    return top_indices
+  }
+
+  let tag_map : Map[String, Int] = Map::new()
+  let tag_posts_dyn : Array[Array[Int]] = []
+  let post_tag_offsets = FixedArray::make(n + 1, 0)
+  let post_tag_ids_dyn : Array[Int] = []
+
+  let mut i = 0
+  while i < n {
+    let tags = posts[i].tags
+    let tn = tags.length()
+    let mut j = 0
+    while j < tn {
+      let tag = tags[j]
+      let tid = match tag_map.get(tag) {
+        Some(id) => {
+          tag_posts_dyn[id].push(i)
+          id
+        }
+        None => {
+          let id = tag_posts_dyn.length()
+          tag_map.set(tag, id)
+          let list : Array[Int] = [i]
+          tag_posts_dyn.push(list)
+          id
+        }
+      }
+      post_tag_ids_dyn.push(tid)
+      j = j + 1
+    }
+    post_tag_offsets[i + 1] = post_tag_ids_dyn.length()
+    i = i + 1
+  }
+
+  let num_tags = tag_posts_dyn.length()
+  let tag_post_offsets = FixedArray::make(num_tags + 1, 0)
+  let total_tag_entries = post_tag_ids_dyn.length()
+  let tag_post_ids = FixedArray::make(total_tag_entries, 0)
+  let mut off = 0
+  let mut ti = 0
+  while ti < num_tags {
+    tag_post_offsets[ti] = off
+    let list = tag_posts_dyn[ti]
+    let m = list.length()
+    let mut k = 0
+    while k < m {
+      tag_post_ids[off + k] = list[k]
+      k = k + 1
+    }
+    off = off + m
+    ti = ti + 1
+  }
+  tag_post_offsets[num_tags] = off
+  let post_tag_ids = FixedArray::from_array(post_tag_ids_dyn)
+
+  let counts = FixedArray::make(n, b'\x00')
+  let top5 = FixedArray::make(10, 0)
+  let mut pi = 0
+  while pi < n {
+    counts.fill(b'\x00')
+    let t_start = post_tag_offsets[pi]
+    let t_end = post_tag_offsets[pi + 1]
+    let mut t = t_start
+    while t < t_end {
+      let tid = post_tag_ids[t]
+      let mut k = tag_post_offsets[tid]
+      let k_end = tag_post_offsets[tid + 1]
+      while k < k_end {
+        let other = tag_post_ids[k]
+        counts[other] = (counts[other].to_int() + 1).to_byte()
+        k = k + 1
+      }
+      t = t + 1
+    }
+    counts[pi] = b'\x00'
+    scan_top5_v8(counts, top5)
+
+    let base = pi * 5
+    top_indices[base] = top5[1]
+    top_indices[base + 1] = top5[3]
+    top_indices[base + 2] = top5[5]
+    top_indices[base + 3] = top5[7]
+    top_indices[base + 4] = top5[9]
+    pi = pi + 1
+  }
+
+  top_indices
+}
+
+fn write_related(world : World, posts : Array[Post], top_indices : FixedArray[Int]) -> Int {
+  let n = posts.length()
+  let post_jsons = FixedArray::makei(n, fn(i : Int) -> String {
+    stringify_post(posts[i])
+  })
+  let sb = StringBuilder::with_capacity(n * 800)
+  sb.write_string("[")
+  let mut i = 0
+  while i < n {
+    if i > 0 {
+      sb.write_string(",")
+    }
+    let p = posts[i]
+    let base = i * 5
+    sb.write_string("{\"_id\":")
+    json::write_json_string(sb, p.id)
+    sb.write_string(",\"tags\":")
+    write_tags(sb, p.tags)
+    sb.write_string(",\"related\":[")
+    sb.write_string(post_jsons[top_indices[base]])
+    sb.write_string(",")
+    sb.write_string(post_jsons[top_indices[base + 1]])
+    sb.write_string(",")
+    sb.write_string(post_jsons[top_indices[base + 2]])
+    sb.write_string(",")
+    sb.write_string(post_jsons[top_indices[base + 3]])
+    sb.write_string(",")
+    sb.write_string(post_jsons[top_indices[base + 4]])
+    sb.write_string("]}")
+    i = i + 1
+  }
+  sb.write_string("]")
+  match fs_write(world, "../related_posts_pion.json", sb.to_string()) {
+    Ok(_) => 0
+    Err(e) => {
+      io_eprintln(world, "failed to write output: " + e)
+      1
+    }
+  }
+}
+
+pub fn main(world : World) -> Int {
+  let content = match fs_read(world, "../posts.json") {
+    Ok(s) => s
+    Err(e) => {
+      io_eprintln(world, "failed to read ../posts.json: " + e)
+      return 1
+    }
+  }
+  let posts = parse_posts(content)
+
+  let t0 = clock_now_ms(world)
+  let top_indices = compute_related(posts)
+  let t1 = clock_now_ms(world)
+
+  let elapsed = t1 - t0
+  io_println(world, "Processing time (w/o IO): " + elapsed.to_string() + "ms")
+
+  write_related(world, posts, top_indices)
+}

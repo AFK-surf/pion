@@ -1,0 +1,201 @@
+///|
+// `#![renamed("old", "new")]`: what an importer reads of a name that is gone,
+// and what the edits make of its text.
+
+///|
+let RN_LIB : String =
+  #|#![renamed("Badge", "Tag")]
+  #|#![renamed("BadgeKind", "Kind")]
+  #|#![renamed("Kind::Ghost", "Plain")]
+  #|#![renamed("Kind::Hollow", "Outline")]
+  #|#![renamed("chip_h", "row_h")]
+  #|#![renamed("chip_kind", "Kind::Plain")]
+  #|#![renamed("Size::wide", "w")]
+  #|#![renamed("Size::area_of", "area")]
+  #|#![renamed("Size::unit", "one")]
+  #|#![renamed("Tag(variant)", "kind")]
+  #|#![renamed("Size::area(by)", "times")]
+  #|pub enum Kind {
+  #|  Plain
+  #|  Outline(Int)
+  #|}
+  #|pub struct Size {
+  #|  w : Int
+  #|  mut h : Int
+  #|}
+  #|pub let row_h : Int = 24
+  #|pub fn Size::one() -> Size {
+  #|  Size::{ w: 1, h: 1 }
+  #|}
+  #|pub fn Size::area(self : Size, times~ : Int = 1) -> Int {
+  #|  self.w * self.h * times
+  #|}
+  #|pub fn Tag(text : String, kind~ : Kind = Kind::Plain, children~ : (Int) -> Unit = fn(_n : Int) { () }) -> Unit {
+  #|  let _ = (text, kind, children)
+  #|}
+
+///|
+fn rn_lib(src : String) -> CheckedPackage {
+  check_source_files_with_imports("kit", ["kit.pion"], [src], [], true)
+}
+
+///|
+/// The errors of `src`, an app of `RN_LIB`, and its text once their sure edits are written.
+fn rn_app(src : String) -> (Array[Diagnostic], String) {
+  let lib = rn_lib(RN_LIB)
+  assert(lib.diagnostics.length() == 0, "kit: " + check_result_to_json(lib.diagnostics))
+  let cr = check_source_files_with_imports("app", ["app.pion"], [src], [imported_pkg_new("kit", lib.tc)], true)
+  let sure : Array[TextEdit] = []
+  for e in all_edits(cr.diagnostics) { if e.applicability == "machine" { sure.push(e) } }
+  (cr.diagnostics, apply_edits(src, "app.pion", sure))
+}
+
+///|
+/// `src` has errors, some that a name is gone and some that follow from it.
+/// Three rounds of the sure edits, as `check --fix` does, make `want`, which has none.
+fn rn_mends(src : String, want : String) -> Unit {
+  let mut text = src
+  for _ in 0..<3 { text = rn_app(text).1 }
+  assert(text == want, text)
+  let (left, _) = rn_app(want)
+  assert(left.length() == 0, check_result_to_json(left))
+}
+
+///|
+test "renamed: functions, constants, types and what is in them" {
+  rn_mends(
+    #|import "kit" as ui
+    #|pub fn main() -> Int {
+    #|  ui::Badge("a", kind=ui::Kind::Ghost)
+    #|  ui::Tag("a", variant=ui::Kind::Hollow(2))
+    #|  let s : ui::Size = ui::Size::unit()
+    #|  s.area_of() + s.wide + s.area(by=2) + ui::chip_h
+    #|}
+    ,
+    #|import "kit" as ui
+    #|pub fn main() -> Int {
+    #|  ui::Tag("a", kind=ui::Kind::Plain)
+    #|  ui::Tag("a", kind=ui::Kind::Outline(2))
+    #|  let s : ui::Size = ui::Size::one()
+    #|  s.area() + s.w + s.area(times=2) + ui::row_h
+    #|}
+    ,
+  )
+}
+
+///|
+test "renamed: patterns, a type, a literal's field in both spellings" {
+  rn_mends(
+    #|import "kit" as ui
+    #|fn of(k : ui::Kind, wide : Int) -> ui::Size {
+    #|  match k {
+    #|    .Ghost => ui::Size::{ wide, h: 1 }
+    #|    ui::Kind::Hollow(n) => ui::Size::{ wide: n, h: 1 }
+    #|  }
+    #|}
+    #|trait Named {
+    #|  fn named(self : Self) -> String
+    #|}
+    #|impl Named for ui::BadgeKind {
+    #|  fn named(self : ui::BadgeKind) -> String { "kind" }
+    #|}
+    #|fn kind(k : ui::BadgeKind) -> ui::Kind {
+    #|  let _ = k
+    #|  ui::chip_kind
+    #|}
+    #|pub fn main() -> Int {
+    #|  of(kind(.Ghost), 2).w
+    #|}
+    ,
+    #|import "kit" as ui
+    #|fn of(k : ui::Kind, wide : Int) -> ui::Size {
+    #|  match k {
+    #|    .Plain => ui::Size::{ w: wide, h: 1 }
+    #|    ui::Kind::Outline(n) => ui::Size::{ w: n, h: 1 }
+    #|  }
+    #|}
+    #|trait Named {
+    #|  fn named(self : Self) -> String
+    #|}
+    #|impl Named for ui::Kind {
+    #|  fn named(self : ui::Kind) -> String { "kind" }
+    #|}
+    #|fn kind(k : ui::Kind) -> ui::Kind {
+    #|  let _ = k
+    #|  ui::Kind::Plain
+    #|}
+    #|pub fn main() -> Int {
+    #|  of(kind(.Plain), 2).w
+    #|}
+    ,
+  )
+}
+
+///|
+test "renamed: a tag and its closing tag" {
+  rn_mends(
+    #|import "kit" as ui
+    #|pub fn main() -> Int {
+    #|  <ui::Badge in={"a"}>
+    #|    <ui::Badge in={"b"} />
+    #|  </ui::Badge>
+    #|  0
+    #|}
+    ,
+    #|import "kit" as ui
+    #|pub fn main() -> Int {
+    #|  <ui::Tag in={"a"}>
+    #|    <ui::Tag in={"b"} />
+    #|  </ui::Tag>
+    #|  0
+    #|}
+    ,
+  )
+}
+
+///|
+test "renamed: where the place is not certain nothing is written for sure" {
+  // A path with spaces in it says the name and has no edit.
+  let (spaced, _) = rn_app("import \"kit\" as ui\npub fn main() -> Int {\n  ui :: chip_h + ui::\n    chip_h\n}\n")
+  assert(spaced.length() == 2, check_result_to_json(spaced))
+  for d in spaced { assert(d.fixit == "`chip_h` is called `row_h` now" && d.edits.length() == 0, check_result_to_json(spaced)) }
+  // What an app hands on under the old name is a name of its own.
+  let (used, _) = rn_app("import \"kit\" as ui\npub use ui::Badge\npub fn main() -> Int { 0 }\n")
+  assert(used.length() == 1 && used[0].edits.length() == 0, check_result_to_json(used))
+  assert(used[0].fixit == "`Badge` is called `Tag` now: `pub use ui::Tag as Badge` keeps the name here", used[0].fixit)
+  // `variant~` passes the local of that name, which keeps it.
+  let (short, _) = rn_app("import \"kit\" as ui\npub fn main() -> Int {\n  let variant = ui::Kind::Plain\n  ui::Tag(\"a\", variant~)\n  0\n}\n")
+  assert(short.length() == 1 && short[0].edits.length() == 1, check_result_to_json(short))
+  assert(short[0].edits[0].replacement == "kind=variant" && short[0].edits[0].applicability == "maybe", check_result_to_json(short))
+}
+
+///|
+test "renamed: a row nobody could follow is an error in its own package" {
+  let of = fn(row : String) -> String {
+    let d = rn_lib("#![renamed(" + row + ")]\npub fn Tag(kind~ : Int = 1) -> Int { kind }\nfn hidden() -> Int { 1 }\npub enum Kind { Plain }\n").diagnostics
+    let said : Array[String] = []
+    for x in d { said.push(x.code + "@" + x.line.to_string()) }
+    said.join(",")
+  }
+  assert(of("\"Badge\", \"Tag\"") == "")
+  assert(of("\"Badge(kind)\", \"tone\"") == "E_TYPE_MISMATCH@1", "a function that is not there")
+  assert(of("\"Badge\", \"Label\"") == "E_TYPE_MISMATCH@1", "no such name")
+  assert(of("\"Badge\", \"hidden\"") == "E_TYPE_MISMATCH@1", "not public")
+  assert(of("\"hidden\", \"Tag\"") == "E_DUP_DEF@1", "still declared")
+  assert(of("\"Kind::Plain\", \"Plain\"") == "E_DUP_DEF@1", "still a variant")
+  assert(of("\"Tag(variant)\", \"tone\"") == "E_TYPE_MISMATCH@1", "no such argument")
+  assert(of("\"Badge\", \"Tag\")]\n#![renamed(\"Badge\", \"Kind\"") == "E_DUP_DEF@1", "two new names")
+  for bad in ["\"Badge\"", "Badge, Tag", "\"a\", \"b\", \"c\"", "", "\"a\", \"b\") (c"] { assert(of(bad).starts_with("E_PARSE@1"), bad) }
+  assert(rn_lib("#renamed(\"a\", \"b\")\npub fn b() -> Int { 1 }\n").diagnostics[0].code == "E_PARSE")
+}
+
+///|
+test "renamed: a stub says the rows too" {
+  let lib = rn_lib(RN_LIB)
+  let stub = emit_pion_stub_ex_tc(lib.pkg, lib.tc, "", "")
+  let again = check_source_files_with_imports("kit", ["kit.pionstub"], [stub], [], true)
+  assert(again.tc.renames.length() == 11, stub)
+  let app = "import \"kit\" as ui\npub fn main() -> Int {\n  ui::chip_h\n}\n"
+  let cr = check_source_files_with_imports("app", ["app.pion"], [app], [imported_pkg_new("kit", again.tc)], true)
+  assert(cr.diagnostics.length() == 1 && cr.diagnostics[0].edits.length() == 1, check_result_to_json(cr.diagnostics))
+}

@@ -1,0 +1,392 @@
+///| std/dial: system host resolution without connecting (`resolve_host`),
+///| TCP, POSIX Unix-domain stream sockets, and cross-platform local
+///| IPC primitives: `tcp_connect_timeout` (Happy Eyeballs RFC 8305 with a
+///| shared deadline), `unix_connect_timeout`, `unix_listen`, `unix_accept`,
+///| `unix_socketpair`, and `LocalListener` / `LocalConn` (`local_listen`,
+///| `local_accept`, `local_connect_timeout`, `local_read`, `local_write`,
+///| `local_write_all`, `local_close`, `local_listener_close`, backed by
+///| POSIX `AF_UNIX` stream sockets and Windows overlapped Named Pipes).
+///| TCP connect resolves `host` (DNS name, IPv4 or IPv6 literal) and connects
+///| Happy Eyeballs style (families interleaved, IPv6 first, a new attempt every
+///| 250 ms or on a failure, at most 8 in flight) with non-blocking `connect`
+///| under one shared deadline (POSIX `poll`, Windows `select`). Returned
+///| sockets are blocking, close-on-exec / non-inheritable (with `TCP_NODELAY`
+///| for TCP, plus `SO_NOSIGPIPE` on Apple), so they work with the runtime
+///| `tcp_read` / `tcp_write` / `tcp_close`, `tcp_set_nonblock` + `Poller`, and
+///| `std/tls` `tls_wrap_fd`. It is its own package so `std/net` stays pure Pion
+///| (no C compiler needed). Failures are `ioerr::IoError`s.
+
+import "ioerr"
+
+extern "C" fn c_dial_is_windows() -> Int = "pion_dial_is_windows"
+
+extern "C" fn c_dial_resolve_host(host : Ptr, host_len : Int, len_out : Ptr, err_buf : Ptr, err_cap : Int) -> Ptr = "pion_dial_resolve_host"
+
+extern "C" fn c_dial_tcp_connect(
+  host : Ptr,
+  host_len : Int,
+  port : Int,
+  timeout_ms : Int,
+  err_buf : Ptr,
+  err_cap : Int,
+) -> Int = "pion_dial_tcp_connect"
+
+extern "C" fn c_dial_unix_connect(path : Ptr, path_len : Int, timeout_ms : Int, err_buf : Ptr, err_cap : Int) -> Int = "pion_dial_unix_connect"
+
+extern "C" fn c_dial_unix_listen(path : Ptr, path_len : Int, backlog : Int, err_buf : Ptr, err_cap : Int) -> Int = "pion_dial_unix_listen"
+
+extern "C" fn c_dial_unix_accept(listen_fd : Int, timeout_ms : Int, err_buf : Ptr, err_cap : Int) -> Int = "pion_dial_unix_accept"
+
+extern "C" fn c_dial_unix_socketpair(out_fds : Ptr, err_buf : Ptr, err_cap : Int) -> Int = "pion_dial_unix_socketpair"
+
+extern "C" fn c_dial_local_listen(endpoint : Ptr, endpoint_len : Int, err_buf : Ptr, err_cap : Int) -> Int64 = "pion_dial_local_listen"
+
+extern "C" fn c_dial_local_accept(listener : Int64, timeout_ms : Int, err_buf : Ptr, err_cap : Int) -> Int64 = "pion_dial_local_accept"
+
+extern "C" fn c_dial_local_connect(
+  endpoint : Ptr,
+  endpoint_len : Int,
+  timeout_ms : Int,
+  err_buf : Ptr,
+  err_cap : Int,
+) -> Int64 = "pion_dial_local_connect"
+
+extern "C" fn c_dial_local_read(
+  conn : Int64,
+  buf : Ptr,
+  max_bytes : Int,
+  timeout_ms : Int,
+  err_buf : Ptr,
+  err_cap : Int,
+) -> Int = "pion_dial_local_read"
+
+extern "C" fn c_dial_local_write(conn : Int64, buf : Ptr, len : Int, err_buf : Ptr, err_cap : Int) -> Int = "pion_dial_local_write"
+
+extern "C" fn c_dial_local_write_all(conn : Int64, buf : Ptr, len : Int, err_buf : Ptr, err_cap : Int) -> Int = "pion_dial_local_write_all"
+
+extern "C" fn c_dial_local_close(conn : Int64) -> Unit = "pion_dial_local_close"
+
+extern "C" fn c_dial_local_listener_close(listener : Int64) -> Unit = "pion_dial_local_listener_close"
+
+/// An opaque cross-platform local stream IPC listener (POSIX `AF_UNIX`
+/// listening socket or Windows Named Pipe server). Close with
+/// `local_listener_close`.
+pub struct LocalListener {
+  mut handle : Int64
+  mut closed : Bool
+}
+
+/// An opaque cross-platform local stream IPC connection (POSIX `AF_UNIX`
+/// stream socket or Windows overlapped Named Pipe handle). Close with
+/// `local_close`.
+pub struct LocalConn {
+  mut handle : Int64
+  mut closed : Bool
+}
+
+/// Listens on a cross-platform local stream IPC endpoint.
+/// On POSIX, `endpoint` is a filesystem Unix-domain socket path (never unlinks
+/// an existing path; returns `AlreadyExists` if it already exists, sets
+/// close-on-exec and `SO_NOSIGPIPE` on Apple; `local_listener_close` unlinks
+/// the bound socket file only when `lstat` still matches its recorded
+/// `(st_dev, st_ino)` and `S_ISSOCK`).
+/// On Windows, `endpoint` is either `\\.\pipe\<name>` or a shorthand `<name>`
+/// (normalized to `\\.\pipe\<name>`), created with `FILE_FLAG_OVERLAPPED`,
+/// `FILE_FLAG_FIRST_PIPE_INSTANCE` (`AlreadyExists` if already bound), and
+/// `PIPE_REJECT_REMOTE_CLIENTS`.
+pub fn local_listen(w : World, endpoint : String) -> Result[LocalListener, ioerr::IoError] {
+  let _ = w
+  if endpoint.length() == 0 || endpoint.contains("\u{0}") {
+    return Err(ioerr::new(ioerr::ErrorKind::InvalidInput, "local_listen: empty endpoint or endpoint with NUL"))
+  }
+  let rec = ioerr::record_new()
+  let h = unsafe { c_dial_local_listen(endpoint.as_cstr(), endpoint.length(), rec, ioerr::RECORD_CAP) }
+  if h != -1L {
+    unsafe { ioerr::record_free(rec) }
+    return Ok(LocalListener::{ handle: h, closed: false })
+  }
+  Err(unsafe { ioerr::record_take(rec) })
+}
+
+/// Accepts one client connection on `listener`.
+/// `timeout_ms > 0` waits up to `timeout_ms` milliseconds and returns
+/// `TimedOut` on expiry; `timeout_ms <= 0` blocks until a client connects.
+/// A closed `listener` returns `InvalidInput`.
+pub fn local_accept(w : World, listener : LocalListener, timeout_ms : Int) -> Result[LocalConn, ioerr::IoError] {
+  let _ = w
+  if listener.closed || listener.handle == -1L {
+    return Err(ioerr::new(ioerr::ErrorKind::InvalidInput, "local_accept: listener is closed"))
+  }
+  let rec = ioerr::record_new()
+  let h = unsafe { c_dial_local_accept(listener.handle, timeout_ms, rec, ioerr::RECORD_CAP) }
+  if h != -1L {
+    unsafe { ioerr::record_free(rec) }
+    return Ok(LocalConn::{ handle: h, closed: false })
+  }
+  Err(unsafe { ioerr::record_take(rec) })
+}
+
+/// Connects to a cross-platform local stream IPC endpoint within `timeout_ms`
+/// milliseconds (`<= 0`: no deadline beyond the OS's own).
+/// On POSIX, `endpoint` is a filesystem `AF_UNIX` path; on Windows,
+/// `\\.\pipe\<name>` or `<name>` (retrying `ERROR_PIPE_BUSY` via
+/// `WaitNamedPipeW` under the shared deadline, with `SECURITY_IDENTIFICATION`).
+pub fn local_connect_timeout(w : World, endpoint : String, timeout_ms : Int) -> Result[LocalConn, ioerr::IoError] {
+  let _ = w
+  if endpoint.length() == 0 || endpoint.contains("\u{0}") {
+    return Err(ioerr::new(ioerr::ErrorKind::InvalidInput, "local_connect: empty endpoint or endpoint with NUL"))
+  }
+  let rec = ioerr::record_new()
+  let h = unsafe { c_dial_local_connect(endpoint.as_cstr(), endpoint.length(), timeout_ms, rec, ioerr::RECORD_CAP) }
+  if h != -1L {
+    unsafe { ioerr::record_free(rec) }
+    return Ok(LocalConn::{ handle: h, closed: false })
+  }
+  Err(unsafe { ioerr::record_take(rec) })
+}
+
+/// Reads up to `max_bytes` bytes from `conn`.
+/// Returns an empty `Bytes` (`length() == 0`) on clean EOF.
+/// `timeout_ms > 0` waits up to `timeout_ms` milliseconds (`TimedOut` on
+/// expiry); `timeout_ms <= 0` blocks. `max_bytes <= 0` or a closed `conn`
+/// returns `InvalidInput`.
+pub fn local_read(w : World, conn : LocalConn, max_bytes : Int, timeout_ms : Int) -> Result[Bytes, ioerr::IoError] {
+  let _ = w
+  if conn.closed || conn.handle == -1L {
+    return Err(ioerr::new(ioerr::ErrorKind::InvalidInput, "local_read: connection is closed"))
+  }
+  if max_bytes <= 0 {
+    return Err(ioerr::new(ioerr::ErrorKind::InvalidInput, "local_read: max_bytes must be > 0"))
+  }
+  let buf = unsafe { ptr_alloc(max_bytes.to_int64()) }
+  let rec = ioerr::record_new()
+  let n = unsafe { c_dial_local_read(conn.handle, buf, max_bytes, timeout_ms, rec, ioerr::RECORD_CAP) }
+  if n > 0 {
+    let out = unsafe { bytes_from_ptr(buf, n) }
+    unsafe { ptr_free(buf) }
+    unsafe { ioerr::record_free(rec) }
+    return Ok(out)
+  }
+  if n == 0 {
+    unsafe { ptr_free(buf) }
+    unsafe { ioerr::record_free(rec) }
+    return Ok(Bytes::new(0))
+  }
+  unsafe { ptr_free(buf) }
+  Err(unsafe { ioerr::record_take(rec) })
+}
+
+/// Writes up to `data.length()` bytes to `conn`, returning the number of bytes
+/// written (POSIX uses `MSG_NOSIGNAL`/`SO_NOSIGPIPE` to suppress `SIGPIPE`).
+/// A closed `conn` returns `InvalidInput`.
+pub fn local_write(w : World, conn : LocalConn, data : Bytes) -> Result[Int, ioerr::IoError] {
+  let _ = w
+  if conn.closed || conn.handle == -1L {
+    return Err(ioerr::new(ioerr::ErrorKind::InvalidInput, "local_write: connection is closed"))
+  }
+  let len = data.length()
+  if len == 0 {
+    return Ok(0)
+  }
+  let buf = unsafe { ptr_alloc(len.to_int64()) }
+  unsafe { bytes_copy_to_ptr(data, 0, buf, len) }
+  let rec = ioerr::record_new()
+  let n = unsafe { c_dial_local_write(conn.handle, buf, len, rec, ioerr::RECORD_CAP) }
+  unsafe { ptr_free(buf) }
+  if n >= 0 {
+    unsafe { ioerr::record_free(rec) }
+    return Ok(n)
+  }
+  Err(unsafe { ioerr::record_take(rec) })
+}
+
+/// Writes all bytes of `data` to `conn`, looping on partial writes until the
+/// whole buffer is sent or an error occurs.
+/// A closed `conn` returns `InvalidInput`.
+pub fn local_write_all(w : World, conn : LocalConn, data : Bytes) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  if conn.closed || conn.handle == -1L {
+    return Err(ioerr::new(ioerr::ErrorKind::InvalidInput, "local_write_all: connection is closed"))
+  }
+  let len = data.length()
+  if len == 0 {
+    return Ok(())
+  }
+  let buf = unsafe { ptr_alloc(len.to_int64()) }
+  unsafe { bytes_copy_to_ptr(data, 0, buf, len) }
+  let rec = ioerr::record_new()
+  let rc = unsafe { c_dial_local_write_all(conn.handle, buf, len, rec, ioerr::RECORD_CAP) }
+  unsafe { ptr_free(buf) }
+  if rc == 0 {
+    unsafe { ioerr::record_free(rec) }
+    return Ok(())
+  }
+  Err(unsafe { ioerr::record_take(rec) })
+}
+
+/// Closes `conn`. Idempotent: calling `local_close` more than once is a no-op.
+pub fn local_close(w : World, conn : LocalConn) -> Unit {
+  let _ = w
+  if conn.closed || conn.handle == -1L {
+    return
+  }
+  let h = conn.handle
+  conn.closed = true
+  conn.handle = -1L
+  unsafe { c_dial_local_close(h) }
+}
+
+/// Returns `true` if `conn` has been closed.
+pub fn local_is_closed(conn : LocalConn) -> Bool {
+  conn.closed || conn.handle == -1L
+}
+
+/// Closes `listener`. Idempotent: calling `local_listener_close` more than
+/// once is a no-op.
+pub fn local_listener_close(w : World, listener : LocalListener) -> Unit {
+  let _ = w
+  if listener.closed || listener.handle == -1L {
+    return
+  }
+  let h = listener.handle
+  listener.closed = true
+  listener.handle = -1L
+  unsafe { c_dial_local_listener_close(h) }
+}
+
+/// Returns `true` if `listener` has been closed.
+pub fn local_listener_is_closed(listener : LocalListener) -> Bool {
+  listener.closed || listener.handle == -1L
+}
+
+/// Connects to a POSIX Unix-domain stream socket at a filesystem path.
+/// A nonpositive timeout leaves the wait to the OS. The blocking socket
+/// works with `tcp_read`, `tcp_write` and `tcp_close`. Windows: `Unsupported`.
+pub fn unix_connect_timeout(w : World, path : String, timeout_ms : Int) -> Result[Int, ioerr::IoError] {
+  let _ = w
+  if path.length() == 0 || path.contains("\u{0}") {
+    return Err(ioerr::new(ioerr::ErrorKind::InvalidInput, "connect: empty path or path with NUL"))
+  }
+  let rec = ioerr::record_new()
+  let fd = unsafe { c_dial_unix_connect(path.as_cstr(), path.length(), timeout_ms, rec, ioerr::RECORD_CAP) }
+  unsafe { connect_result(fd, rec) }
+}
+
+/// Binds and listens on a POSIX Unix-domain stream socket at a filesystem path.
+/// Never unlinks an existing path (`AlreadyExists` if the path already exists).
+/// `backlog <= 0` defaults to `128`. The returned blocking, close-on-exec
+/// listening descriptor works with `unix_accept`, `tcp_close`, and
+/// `tcp_set_nonblock` + `Poller`. Windows: `Unsupported`.
+pub fn unix_listen(w : World, path : String, backlog : Int) -> Result[Int, ioerr::IoError] {
+  let _ = w
+  if path.length() == 0 || path.contains("\u{0}") {
+    return Err(ioerr::new(ioerr::ErrorKind::InvalidInput, "listen: empty path or path with NUL"))
+  }
+  let rec = ioerr::record_new()
+  let fd = unsafe { c_dial_unix_listen(path.as_cstr(), path.length(), backlog, rec, ioerr::RECORD_CAP) }
+  unsafe { connect_result(fd, rec) }
+}
+
+/// Accepts one connection on a listening Unix-domain socket.
+/// `timeout_ms > 0` waits up to `timeout_ms` milliseconds (`TimedOut` on expiry,
+/// retrying `EINTR`, `ECONNABORTED`, and `EAGAIN`/`EWOULDBLOCK` until the
+/// deadline); `timeout_ms <= 0` blocks on a blocking `listen_fd` or returns
+/// `WouldBlock` when a nonblocking `listen_fd` has no pending connection (for
+/// `Poller` drain loops). For strict deadline enforcement under concurrent
+/// acceptors or peer aborts, set `listen_fd` nonblocking via `tcp_set_nonblock`
+/// first. The returned blocking, close-on-exec descriptor works with
+/// `tcp_read`, `tcp_write` and `tcp_close`. Windows: `Unsupported`.
+pub fn unix_accept(w : World, listen_fd : Int, timeout_ms : Int) -> Result[Int, ioerr::IoError] {
+  let _ = w
+  if listen_fd < 0 {
+    return Err(ioerr::new(ioerr::ErrorKind::InvalidInput, "accept: invalid listen_fd"))
+  }
+  let rec = ioerr::record_new()
+  let fd = unsafe { c_dial_unix_accept(listen_fd, timeout_ms, rec, ioerr::RECORD_CAP) }
+  unsafe { connect_result(fd, rec) }
+}
+
+/// Creates a connected pair of blocking, close-on-exec POSIX Unix-domain
+/// stream sockets (`AF_UNIX`, `SOCK_STREAM`). Both descriptors work with
+/// `tcp_read`, `tcp_write` and `tcp_close`. Windows: `Unsupported`.
+pub fn unix_socketpair(w : World) -> Result[(Int, Int), ioerr::IoError] {
+  let _ = w
+  let out = unsafe { ptr_alloc(8L) }
+  let rec = ioerr::record_new()
+  let rc = unsafe { c_dial_unix_socketpair(out, rec, ioerr::RECORD_CAP) }
+  if rc == 0 {
+    let fd0 = unsafe { ptr_read_i32(out, 0L) }
+    let fd1 = unsafe { ptr_read_i32(out, 4L) }
+    unsafe { ptr_free(out) }
+    unsafe { ioerr::record_free(rec) }
+    return Ok((fd0, fd1))
+  }
+  unsafe { ptr_free(out) }
+  Err(unsafe { ioerr::record_take(rec) })
+}
+
+/// Resolves a host name, IPv4 literal or unbracketed IPv6 literal with the
+/// system resolver, without connecting. Returns distinct numeric addresses
+/// in system order. The call blocks until the resolver finishes.
+/// Empty names, embedded NULs and (on Windows) invalid UTF-8 give
+/// `InvalidInput`. Lookup errors include `HostNotFound` and `HostLookupTemporary`.
+pub fn resolve_host(w : World, host : String) -> Result[Array[String], ioerr::IoError] {
+  let _ = w
+  if host.length() == 0 || host.contains("\u{0}") {
+    return Err(ioerr::new(ioerr::ErrorKind::InvalidInput, "resolve_host: empty host or host with NUL"))
+  }
+  let len_out = unsafe { ptr_alloc(4L) }
+  let rec = ioerr::record_new()
+  let buf = unsafe { c_dial_resolve_host(host.as_cstr(), host.length(), len_out, rec, ioerr::RECORD_CAP) }
+  if ptr_is_null(buf) {
+    unsafe { ptr_free(len_out) }
+    return Err(unsafe { ioerr::record_take(rec) })
+  }
+  let packed = unsafe { bytes_from_ptr(buf, ptr_read_i32(len_out, 0L)) }.to_string()
+  unsafe { ptr_free(buf) }
+  unsafe { ptr_free(len_out) }
+  unsafe { ioerr::record_free(rec) }
+  Ok(distinct_addresses(packed))
+}
+
+fn distinct_addresses(packed : String) -> Array[String] {
+  let out : Array[String] = []
+  let seen : Map[String, Bool] = Map::new()
+  for addr in packed.split("\u{0}") {
+    if seen.get(addr) is None {
+      seen.set(addr, true)
+      out.push(addr)
+    }
+  }
+  out
+}
+
+/// Connects to `host:port` within `timeout_ms` milliseconds (`<= 0`: no
+/// deadline beyond the OS's own) and returns the connected socket (close it
+/// with `tcp_close`). IPv6 literals are given without brackets. Errors are
+/// `ioerr::IoError`s: `InvalidInput` (empty host, NUL, port outside
+/// `1..65535`, Windows invalid UTF-8), the resolver's kind (`HostNotFound`,
+/// `HostLookupTemporary`, ...), `TimedOut` when the shared deadline passed,
+/// otherwise the kind of the *first* address's failure (Go's rule:
+/// `ConnectionRefused`, `NetworkUnreachable`, ...).
+pub fn tcp_connect_timeout(w : World, host : String, port : Int, timeout_ms : Int) -> Result[Int, ioerr::IoError] {
+  let _ = w
+  connect_impl(host, port, timeout_ms)
+}
+
+fn connect_impl(host : String, port : Int, timeout_ms : Int) -> Result[Int, ioerr::IoError] {
+  if host.length() == 0 || host.contains("\u{0}") {
+    return Err(ioerr::new(ioerr::ErrorKind::InvalidInput, "connect: empty host or host with NUL"))
+  }
+  let rec = ioerr::record_new()
+  let fd = unsafe { c_dial_tcp_connect(host.as_cstr(), host.length(), port, timeout_ms, rec, ioerr::RECORD_CAP) }
+  unsafe { connect_result(fd, rec) }
+}
+
+unsafe fn connect_result(fd : Int, rec : Ptr) -> Result[Int, ioerr::IoError] {
+  if fd >= 0 {
+    unsafe { ioerr::record_free(rec) }
+    return Ok(fd)
+  }
+  Err(unsafe { ioerr::record_take(rec) })
+}

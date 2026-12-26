@@ -1,0 +1,1066 @@
+///| 4-row sparse-strip coverage & alpha flush SIMD primitives
+///| (`simd_strip_line4`, `simd_strip_flush16`).
+///|
+///| Dual-backend on-demand emission with zero `libpionrt.a` bloat (`+0 B`):
+///| - Native targets: links `libpionrt_simd.a` (ARM64 NEON / x86_64 SSE2 / scalar)
+///|   when available, or emits file-local scalar QBE SSA helpers via `g.extra_fns`.
+///| - Wasm32 target: on-demand fixed-width `+simd128` (`v128` / `0xFD`, Safari 17+
+///|   safe, zero `relaxed-simd`) internal Wasm functions with 0 host imports.
+///|
+///| Strictly 0-FMA (`-ffp-contract=off`), bit-exact across ARM64 NEON, x86_64
+///| SSE2, Native QBE SSA fallback, and Wasm32 `+simd128`.
+
+///|
+/// Emit on-demand Native scalar QBE SSA helper(s) for `pion_simd_strip_*` into
+/// `g.extra_fns` when compiling without `libpionrt_simd.a`.
+fn qbe_ensure_strip_native_helper(g : QbeGen, sym : String) -> Unit {
+  if sym != "pion_simd_strip_line4" && sym != "pion_simd_strip_flush16" {
+    return
+  }
+  if !g.rgba8_emitted.contains("__pion_simd_slice") {
+    g.rgba8_emitted.set("__pion_simd_slice", true)
+    g.extra_fns.push(qbe_simd_slice_ssa())
+  }
+  if g.rgba8_emitted.contains(sym) {
+    return
+  }
+  g.rgba8_emitted.set(sym, true)
+  if sym == "pion_simd_strip_line4" {
+    if !g.rgba8_emitted.contains("__pion_rtw2_strip_wmin") {
+      g.rgba8_emitted.set("__pion_rtw2_strip_wmin", true)
+      g.extra_fns.push(qbe_strip_wmin_wmax_ssa())
+    }
+    g.extra_fns.push(qbe_simd_strip_line4_ssa())
+  } else {
+    g.extra_fns.push(qbe_simd_strip_flush16_ssa())
+  }
+}
+
+///|
+/// Private QBE SSA helpers matching Wasm `f32x4.min` / `f32x4.max`
+/// (NaN propagation and `-0.0` < `+0.0` signed-zero ordering).
+fn qbe_strip_wmin_wmax_ssa() -> String {
+  #|function s $__pion_rtw2_strip_wmin(s %a, s %b) {
+  #|@start
+  #|    %ao =w ceqs %a, %a
+  #|    jnz %ao, @chk_b, @nan
+  #|@chk_b
+  #|    %bo =w ceqs %b, %b
+  #|    jnz %bo, @chk_zero, @nan
+  #|@nan
+  #|    %nr =s add %a, %b
+  #|    ret %nr
+  #|@chk_zero
+  #|    %az =w ceqs %a, s_0.0
+  #|    jnz %az, @chk_bz, @cmp
+  #|@chk_bz
+  #|    %bz =w ceqs %b, s_0.0
+  #|    jnz %bz, @both_z, @cmp
+  #|@both_z
+  #|    %ba =w cast %a
+  #|    %bb =w cast %b
+  #|    %br =w or %ba, %bb
+  #|    %zr =s cast %br
+  #|    ret %zr
+  #|@cmp
+  #|    %lt =w clts %a, %b
+  #|    jnz %lt, @ret_a, @ret_b
+  #|@ret_a
+  #|    ret %a
+  #|@ret_b
+  #|    ret %b
+  #|}
+  #|
+  #|function s $__pion_rtw2_strip_wmax(s %a, s %b) {
+  #|@start
+  #|    %ao =w ceqs %a, %a
+  #|    jnz %ao, @chk_b, @nan
+  #|@chk_b
+  #|    %bo =w ceqs %b, %b
+  #|    jnz %bo, @chk_zero, @nan
+  #|@nan
+  #|    %nr =s add %a, %b
+  #|    ret %nr
+  #|@chk_zero
+  #|    %az =w ceqs %a, s_0.0
+  #|    jnz %az, @chk_bz, @cmp
+  #|@chk_bz
+  #|    %bz =w ceqs %b, s_0.0
+  #|    jnz %bz, @both_z, @cmp
+  #|@both_z
+  #|    %ba =w cast %a
+  #|    %bb =w cast %b
+  #|    %br =w and %ba, %bb
+  #|    %zr =s cast %br
+  #|    ret %zr
+  #|@cmp
+  #|    %gt =w cgts %a, %b
+  #|    jnz %gt, @ret_a, @ret_b
+  #|@ret_a
+  #|    ret %a
+  #|@ret_b
+  #|    ret %b
+  #|}
+  #|
+  #|
+}
+
+///|
+/// Native scalar QBE SSA fallback for `pion_simd_strip_line4`.
+fn qbe_simd_strip_line4_ssa() -> String {
+  #|function w $pion_simd_strip_line4(l %loc, l %acc, l %lines, w %line_off, s %tile_left_x, s %tile_top_y) {
+  #|@start
+  #|    %ploc =l call $__pion_simd_slice(l %loc, w 8, w 0, l 16)
+  #|    %pacc =l call $__pion_simd_slice(l %acc, w 8, w 0, l 4)
+  #|    %pline =l call $__pion_simd_slice(l %lines, w 8, w %line_off, l 4)
+  #|    %r0 =s loads %pline
+  #|    %p1p =l add %pline, 4
+  #|    %r1 =s loads %p1p
+  #|    %p2p =l add %pline, 8
+  #|    %r2 =s loads %p2p
+  #|    %p3p =l add %pline, 12
+  #|    %r3 =s loads %p3p
+  #|    %p0x =s sub %r0, %tile_left_x
+  #|    %p0y =s sub %r1, %tile_top_y
+  #|    %p1x =s sub %r2, %tile_left_x
+  #|    %p1y =s sub %r3, %tile_top_y
+  #|    %eqy =w ceqs %p0y, %p1y
+  #|    jnz %eqy, @ret_zero, @non_horiz
+  #|@ret_zero
+  #|    ret 0
+  #|@non_horiz
+  #|    %dyy =s sub %p0y, %p1y
+  #|    %dyy_ord =w ceqs %dyy, %dyy
+  #|    jnz %dyy_ord, @dyy_finite, @dyy_nan
+  #|@dyy_nan
+  #|    jmp @sign_done
+  #|@dyy_finite
+  #|    %dyy_bits =w cast %dyy
+  #|    %dyy_neg =w csltw %dyy_bits, 0
+  #|    jnz %dyy_neg, @sign_neg, @sign_pos
+  #|@sign_neg
+  #|    jmp @sign_done
+  #|@sign_pos
+  #|    jmp @sign_done
+  #|@sign_done
+  #|    %sign =s phi @dyy_nan %dyy, @sign_neg s_-1.0, @sign_pos s_1.0
+  #|    %dir =w phi @dyy_nan 0, @sign_neg -1, @sign_pos 1
+  #|    %p0lt =w clts %p0y, %p1y
+  #|    jnz %p0lt, @ord_p0, @ord_p1
+  #|@ord_p0
+  #|    jmp @ord_done
+  #|@ord_p1
+  #|    jmp @ord_done
+  #|@ord_done
+  #|    %topx =s phi @ord_p0 %p0x, @ord_p1 %p1x
+  #|    %topy =s phi @ord_p0 %p0y, @ord_p1 %p1y
+  #|    %botx =s phi @ord_p0 %p1x, @ord_p1 %p0x
+  #|    %boty =s phi @ord_p0 %p1y, @ord_p1 %p0y
+  #|    %dy =s sub %boty, %topy
+  #|    %dx =s sub %botx, %topx
+  #|    %yslope =s div %dy, %dx
+  #|    %xslope =s div s_1.0, %yslope
+  #|    %nxs =s neg %xslope
+  #|    %bm =s mul %topy, %nxs
+  #|    %base_yx =s add %bm, %topx
+  #|    %ymin_buf =l alloc4 16
+  #|    %ymax_buf =l alloc4 16
+  #|    %acc_buf =l alloc4 16
+  #|    jmp @rinit_loop
+  #|@rinit_loop
+  #|    %ri =w phi @ord_done 0, @rinit_body %ri_next
+  #|    %ri_cond =w csltw %ri, 4
+  #|    jnz %ri_cond, @rinit_body, @col_start
+  #|@rinit_body
+  #|    %ri64 =l extsw %ri
+  #|    %roff =l shl %ri64, 2
+  #|    %rf0 =s swtof %ri
+  #|    %ri1 =w add %ri, 1
+  #|    %rf1 =s swtof %ri1
+  #|    %ymn =s call $__pion_rtw2_strip_wmax(s %topy, s %rf0)
+  #|    %ymx =s call $__pion_rtw2_strip_wmin(s %boty, s %rf1)
+  #|    %ymnp =l add %ymin_buf, %roff
+  #|    %ymxp =l add %ymax_buf, %roff
+  #|    %accp0 =l add %acc_buf, %roff
+  #|    stores %ymn, %ymnp
+  #|    stores %ymx, %ymxp
+  #|    stores s_0.0, %accp0
+  #|    %ri_next =w add %ri, 1
+  #|    jmp @rinit_loop
+  #|@col_start
+  #|    %ly0_d =s sub s_0.0, %topx
+  #|    %ly0_m =s mul %ly0_d, %yslope
+  #|    %ly0 =s add %ly0_m, %topy
+  #|    jmp @col_loop
+  #|@col_loop
+  #|    %col =w phi @col_start 0, @col_end %col_next
+  #|    %ly =s phi @col_start %ly0, @col_end %ry
+  #|    %col_cond =w csltw %col, 4
+  #|    jnz %col_cond, @col_body, @fin_start
+  #|@col_body
+  #|    %col1 =w add %col, 1
+  #|    %px_rx =s swtof %col1
+  #|    %ry_d =s sub %px_rx, %topx
+  #|    %ry_m =s mul %ry_d, %yslope
+  #|    %ry =s add %ry_m, %topy
+  #|    %col64 =l extsw %col
+  #|    %col_boff =l shl %col64, 4
+  #|    %dst_col =l add %ploc, %col_boff
+  #|    jmp @row_loop
+  #|@row_loop
+  #|    %r =w phi @col_body 0, @row_next %r_next
+  #|    %r_cond =w csltw %r, 4
+  #|    jnz %r_cond, @row_body, @col_end
+  #|@row_body
+  #|    %r64 =l extsw %r
+  #|    %r_boff =l shl %r64, 2
+  #|    %ymn_p =l add %ymin_buf, %r_boff
+  #|    %ymx_p =l add %ymax_buf, %r_boff
+  #|    %acc_p =l add %acc_buf, %r_boff
+  #|    %dst_p =l add %dst_col, %r_boff
+  #|    %ymin_v =s loads %ymn_p
+  #|    %ymax_v =s loads %ymx_p
+  #|    %ymn_ord =w ceqs %ymin_v, %ymin_v
+  #|    jnz %ymn_ord, @l_chk, @l_take_ly
+  #|@l_chk
+  #|    %ymn_lt_ly =w clts %ymin_v, %ly
+  #|    jnz %ymn_lt_ly, @l_take_ly, @l_take_ymn
+  #|@l_take_ly
+  #|    jmp @l_sel
+  #|@l_take_ymn
+  #|    jmp @l_sel
+  #|@l_sel
+  #|    %pl =s phi @l_take_ly %ly, @l_take_ymn %ymin_v
+  #|    %lv =s call $__pion_rtw2_strip_wmin(s %pl, s %ymax_v)
+  #|    jnz %ymn_ord, @r_chk, @r_take_ry
+  #|@r_chk
+  #|    %ymn_lt_ry =w clts %ymin_v, %ry
+  #|    jnz %ymn_lt_ry, @r_take_ry, @r_take_ymn
+  #|@r_take_ry
+  #|    jmp @r_sel
+  #|@r_take_ymn
+  #|    jmp @r_sel
+  #|@r_sel
+  #|    %pr =s phi @r_take_ry %ry, @r_take_ymn %ymin_v
+  #|    %rv =s call $__pion_rtw2_strip_wmin(s %pr, s %ymax_v)
+  #|    %h_raw =s sub %rv, %lv
+  #|    %h_bits =w cast %h_raw
+  #|    %h_abs =w and %h_bits, 2147483647
+  #|    %hv =s cast %h_abs
+  #|    %xr_m =s mul %rv, %xslope
+  #|    %xr =s add %xr_m, %base_yx
+  #|    %xl_m =s mul %lv, %xslope
+  #|    %xl =s add %xl_m, %base_yx
+  #|    %xsum =s add %xr, %xl
+  #|    %xhalf =s mul %xsum, s_-0.5
+  #|    %xspan =s add %xhalf, %px_rx
+  #|    %av =s mul %hv, %xspan
+  #|    %cur_acc =s loads %acc_p
+  #|    %asgn =s mul %av, %sign
+  #|    %delta_loc =s add %asgn, %cur_acc
+  #|    %old_loc =s loads %dst_p
+  #|    %new_loc =s add %old_loc, %delta_loc
+  #|    stores %new_loc, %dst_p
+  #|    %hsgn =s mul %hv, %sign
+  #|    %new_acc =s add %hsgn, %cur_acc
+  #|    stores %new_acc, %acc_p
+  #|    jmp @row_next
+  #|@row_next
+  #|    %r_next =w add %r, 1
+  #|    jmp @row_loop
+  #|@col_end
+  #|    %col_next =w add %col, 1
+  #|    jmp @col_loop
+  #|@fin_start
+  #|    jmp @fin_loop
+  #|@fin_loop
+  #|    %fr =w phi @fin_start 0, @fin_body %fr_next
+  #|    %fr_cond =w csltw %fr, 4
+  #|    jnz %fr_cond, @fin_body, @done
+  #|@fin_body
+  #|    %fr64 =l extsw %fr
+  #|    %fr_boff =l shl %fr64, 2
+  #|    %fa_p =l add %acc_buf, %fr_boff
+  #|    %oa_p =l add %pacc, %fr_boff
+  #|    %fa =s loads %fa_p
+  #|    %oa =s loads %oa_p
+  #|    %na =s add %oa, %fa
+  #|    stores %na, %oa_p
+  #|    %fr_next =w add %fr, 1
+  #|    jmp @fin_loop
+  #|@done
+  #|    ret %dir
+  #|}
+  #|
+  #|
+}
+
+///|
+/// Native scalar QBE SSA fallback for `pion_simd_strip_flush16`.
+fn qbe_simd_strip_flush16_ssa() -> String {
+  #|function $pion_simd_strip_flush16(l %loc, l %out, w %out_off, l %acc, w %even_odd, w %aliasing, w %reset_loc) {
+  #|@start
+  #|    %ploc =l call $__pion_simd_slice(l %loc, w 8, w 0, l 16)
+  #|    %pout =l call $__pion_simd_slice(l %out, w 2, w %out_off, l 16)
+  #|    %sacc =l alloc4 16
+  #|    jnz %reset_loc, @save_acc, @fl_start
+  #|@save_acc
+  #|    %pacc =l call $__pion_simd_slice(l %acc, w 8, w 0, l 4)
+  #|    %a0 =s loads %pacc
+  #|    %a1p =l add %pacc, 4
+  #|    %a1 =s loads %a1p
+  #|    %a2p =l add %pacc, 8
+  #|    %a2 =s loads %a2p
+  #|    %a3p =l add %pacc, 12
+  #|    %a3 =s loads %a3p
+  #|    stores %a0, %sacc
+  #|    %s1p =l add %sacc, 4
+  #|    stores %a1, %s1p
+  #|    %s2p =l add %sacc, 8
+  #|    stores %a2, %s2p
+  #|    %s3p =l add %sacc, 12
+  #|    stores %a3, %s3p
+  #|    jmp @fl_start
+  #|@fl_start
+  #|    jmp @fl_loop
+  #|@fl_loop
+  #|    %i =w phi @fl_start 0, @fl_store %i_next
+  #|    %ic =w csltw %i, 16
+  #|    jnz %ic, @fl_body, @rst_chk
+  #|@fl_body
+  #|    %i64 =l extsw %i
+  #|    %iboff =l shl %i64, 2
+  #|    %lp =l add %ploc, %iboff
+  #|    %av =s loads %lp
+  #|    jnz %even_odd, @eo_path, @nz_path
+  #|@nz_path
+  #|    %ab =w cast %av
+  #|    %aa =w and %ab, 2147483647
+  #|    %af =s cast %aa
+  #|    %nm0 =s mul %af, s_255.0
+  #|    %nm =s add %nm0, s_0.5
+  #|    jmp @m_done
+  #|@eo_path
+  #|    %xh0 =s mul %av, s_0.5
+  #|    %x =s add %xh0, s_0.5
+  #|    %xb =w cast %x
+  #|    %xab =w and %xb, 2147483647
+  #|    %xaf =s cast %xab
+  #|    %x_small =w clts %xaf, s_8388608.0
+  #|    jnz %x_small, @fl_small, @fl_big
+  #|@fl_big
+  #|    jmp @fl_done
+  #|@fl_small
+  #|    %xt =w stosi %x
+  #|    %ft0 =s swtof %xt
+  #|    %gt =w cgts %ft0, %x
+  #|    jnz %gt, @fl_sub1, @fl_nosub
+  #|@fl_sub1
+  #|    %ft1 =s sub %ft0, s_1.0
+  #|    jmp @fl_zchk
+  #|@fl_nosub
+  #|    jmp @fl_zchk
+  #|@fl_zchk
+  #|    %ft =s phi @fl_sub1 %ft1, @fl_nosub %ft0
+  #|    %is_z =w ceqs %ft, s_0.0
+  #|    jnz %is_z, @fl_zsign, @fl_done_small
+  #|@fl_zsign
+  #|    %x_neg =w csltw %xb, 0
+  #|    jnz %x_neg, @fl_negz, @fl_done_small
+  #|@fl_negz
+  #|    %nz0 =s neg s_0.0
+  #|    jmp @fl_done
+  #|@fl_done_small
+  #|    jmp @fl_done
+  #|@fl_done
+  #|    %im =s phi @fl_big %x, @fl_negz %nz0, @fl_done_small %ft
+  #|    %adj0 =s mul s_-2.0, %im
+  #|    %adj =s add %adj0, %av
+  #|    %adjb =w cast %adj
+  #|    %adja =w and %adjb, 2147483647
+  #|    %adjf =s cast %adja
+  #|    %em0 =s mul s_255.0, %adjf
+  #|    %em =s add %em0, s_0.5
+  #|    jmp @m_done
+  #|@m_done
+  #|    %m =s phi @nz_path %nm, @fl_done %em
+  #|    %m_ord =w ceqs %m, %m
+  #|    jnz %m_ord, @m_chk255, @v_zero
+  #|@m_chk255
+  #|    %m_ge =w cges %m, s_255.0
+  #|    jnz %m_ge, @v_255, @m_chk0
+  #|@m_chk0
+  #|    %m_le =w cles %m, s_0.0
+  #|    jnz %m_le, @v_zero, @v_trunc
+  #|@v_zero
+  #|    jmp @v_done
+  #|@v_255
+  #|    jmp @v_done
+  #|@v_trunc
+  #|    %vt =w stosi %m
+  #|    jmp @v_done
+  #|@v_done
+  #|    %v =w phi @v_zero 0, @v_255 255, @v_trunc %vt
+  #|    %aa_mode =w csltw %aliasing, 0
+  #|    jnz %aa_mode, @b_aa, @b_bin
+  #|@b_aa
+  #|    jmp @fl_store
+  #|@b_bin
+  #|    %v_ge =w csgew %v, %aliasing
+  #|    jnz %v_ge, @b_255, @b_0
+  #|@b_255
+  #|    jmp @fl_store
+  #|@b_0
+  #|    jmp @fl_store
+  #|@fl_store
+  #|    %outb =w phi @b_aa %v, @b_255 255, @b_0 0
+  #|    %op =l add %pout, %i64
+  #|    storeb %outb, %op
+  #|    %i_next =w add %i, 1
+  #|    jmp @fl_loop
+  #|@rst_chk
+  #|    jnz %reset_loc, @rst_start, @done
+  #|@rst_start
+  #|    %sa0 =s loads %sacc
+  #|    %sa1p =l add %sacc, 4
+  #|    %sa1 =s loads %sa1p
+  #|    %sa2p =l add %sacc, 8
+  #|    %sa2 =s loads %sa2p
+  #|    %sa3p =l add %sacc, 12
+  #|    %sa3 =s loads %sa3p
+  #|    jmp @rst_loop
+  #|@rst_loop
+  #|    %rc =w phi @rst_start 0, @rst_body %rc_next
+  #|    %rc_cond =w csltw %rc, 4
+  #|    jnz %rc_cond, @rst_body, @done
+  #|@rst_body
+  #|    %rc64 =l extsw %rc
+  #|    %rc_boff =l shl %rc64, 4
+  #|    %rp0 =l add %ploc, %rc_boff
+  #|    stores %sa0, %rp0
+  #|    %rp1 =l add %rp0, 4
+  #|    stores %sa1, %rp1
+  #|    %rp2 =l add %rp0, 8
+  #|    stores %sa2, %rp2
+  #|    %rp3 =l add %rp0, 12
+  #|    stores %sa3, %rp3
+  #|    %rc_next =w add %rc, 1
+  #|    jmp @rst_loop
+  #|@done
+  #|    ret
+  #|}
+  #|
+  #|
+}
+
+// ── Wasm32 fixed-width +simd128 bytecode emitters ──────────────────────────
+
+///|
+fn wsimd_f32_bytes(b : Array[Int], b0 : Int, b1 : Int, b2 : Int, b3 : Int) -> Unit {
+  b.push(0x43)
+  b.push(b0)
+  b.push(b1)
+  b.push(b2)
+  b.push(b3)
+}
+
+///|
+/// Shared Wasm32 slice validator for `FixedArray[Float]` (`stride=4`) and
+/// `FixedArray[Byte]` (`stride=1`):
+/// `__pion_strip_slice(obj: i64, stride: i32, off: i32, need: i32) -> i32`.
+/// Always expects `need > 0` (`4` or `16`).
+fn wasm_build_strip_slice_body(panic_oob_idx : Int) -> Array[Int] {
+  let b : Array[Int] = []
+  // Params: 0=obj(i64), 1=stride(i32), 2=off(i32), 3=need(i32)
+  // Locals: 4=p32(i32), 5=len(i64), 6=off64(i64), 7=need64(i64)
+  b.push(2)
+  b.push(1)
+  b.push(0x7F) // i32: 4=p32
+  b.push(3)
+  b.push(0x7E) // i64: 5=len, 6=off64, 7=need64
+
+  // off64 = i64.extend_i32_s(off); need64 = i64.extend_i32_s(need)
+  wsimd_local_get(b, 2)
+  b.push(0xAC)
+  wsimd_local_set(b, 6)
+  wsimd_local_get(b, 3)
+  b.push(0xAC)
+  wsimd_local_set(b, 7)
+
+  // if obj == 0 { panic_oob(off64 + need64, 0); unreachable }
+  wsimd_local_get(b, 0)
+  b.push(0x50) // i64.eqz
+  b.push(0x04)
+  b.push(0x40)
+  wsimd_local_get(b, 6)
+  wsimd_local_get(b, 7)
+  b.push(0x7C) // i64.add
+  b.push(0x42)
+  wasm_push_s64(b, 0L)
+  wsimd_call(b, panic_oob_idx)
+  b.push(0x00)
+  b.push(0x0B)
+
+  // p32 = i32.wrap_i64(obj); len = i64.load(p32, 0)
+  wsimd_local_get(b, 0)
+  b.push(0xA7)
+  wsimd_local_tee(b, 4)
+  b.push(0x29)
+  b.push(0x03)
+  wasm_push_u32(b, 0)
+  wsimd_local_set(b, 5)
+
+  // if i32.load(p32, 20) != stride { panic_oob(-1, len); unreachable }
+  wsimd_local_get(b, 4)
+  b.push(0x28)
+  b.push(0x02)
+  wasm_push_u32(b, 20)
+  wsimd_local_get(b, 1)
+  b.push(0x47) // i32.ne
+  b.push(0x04)
+  b.push(0x40)
+  b.push(0x42)
+  wasm_push_s64(b, -1L)
+  wsimd_local_get(b, 5)
+  wsimd_call(b, panic_oob_idx)
+  b.push(0x00)
+  b.push(0x0B)
+
+  // if off < 0 || off64 > len || need64 > (len - off64) { panic_oob(off64 + need64, len); unreachable }
+  wsimd_local_get(b, 2)
+  wsimd_i32_const(b, 0)
+  b.push(0x48) // i32.lt_s
+  wsimd_local_get(b, 6)
+  wsimd_local_get(b, 5)
+  b.push(0x55) // i64.gt_s
+  b.push(0x72) // i32.or
+  b.push(0x04)
+  b.push(0x40)
+  wsimd_local_get(b, 6)
+  wsimd_local_get(b, 7)
+  b.push(0x7C)
+  wsimd_local_get(b, 5)
+  wsimd_call(b, panic_oob_idx)
+  b.push(0x00)
+  b.push(0x0B)
+
+  wsimd_local_get(b, 7)
+  wsimd_local_get(b, 5)
+  wsimd_local_get(b, 6)
+  b.push(0x7D) // i64.sub
+  b.push(0x55) // i64.gt_s
+  b.push(0x04)
+  b.push(0x40)
+  wsimd_local_get(b, 6)
+  wsimd_local_get(b, 7)
+  b.push(0x7C)
+  wsimd_local_get(b, 5)
+  wsimd_call(b, panic_oob_idx)
+  b.push(0x00)
+  b.push(0x0B)
+
+  // return i32.wrap_i64(i64.load(p32, 24)) + off * stride
+  wsimd_local_get(b, 4)
+  b.push(0x29)
+  b.push(0x03)
+  wasm_push_u32(b, 24)
+  b.push(0xA7)
+  wsimd_local_get(b, 2)
+  wsimd_local_get(b, 1)
+  b.push(0x6C) // i32.mul
+  b.push(0x6A) // i32.add
+  b.push(0x0B)
+  b
+}
+
+///|
+/// Wasm32 `+simd128` kernel:
+/// `pion_simd_strip_line4(loc: i64, acc: i64, lines: i64, line_off: i32, tile_left_x: f32, tile_top_y: f32) -> i32`.
+fn wasm_build_simd_strip_line4_body(slice_idx : Int) -> Array[Int] {
+  let b : Array[Int] = []
+  // Params: 0=loc(i64), 1=acc(i64), 2=lines(i64), 3=line_off(i32), 4=tile_left_x(f32), 5=tile_top_y(f32)
+  // Locals:
+  //   i32 (7):  6=ploc, 7=pacc, 8=pline, 9=dyy_bits, 10=dir, 11=col, 12=col_ptr
+  //   f32 (14): 13=p0x, 14=p0y, 15=p1x, 16=p1y, 17=dyy, 18=sign, 19=topx, 20=topy,
+  //             21=botx, 22=boty, 23=yslope, 24=xslope, 25=base_yx, 26=px_rx
+  //   v128 (13): 27=ymin, 28=ymax, 29=ymin_nan, 30=v_xslope, 31=v_base, 32=v_nhalf,
+  //              33=v_sign, 34=v_acc, 35=v_ly, 36=v_ry, 37=v_l, 38=v_r, 39=v_h
+  b.push(3)
+  b.push(7)
+  b.push(0x7F) // i32
+  b.push(14)
+  b.push(0x7D) // f32
+  b.push(13)
+  b.push(WASM_VALTYPE_V128)
+
+  // Validate all 3 FixedArray[Float] slices (stride = 4)
+  wsimd_local_get(b, 0)
+  wsimd_i32_const(b, 4)
+  wsimd_i32_const(b, 0)
+  wsimd_i32_const(b, 16)
+  wsimd_call(b, slice_idx)
+  wsimd_local_set(b, 6)
+
+  wsimd_local_get(b, 1)
+  wsimd_i32_const(b, 4)
+  wsimd_i32_const(b, 0)
+  wsimd_i32_const(b, 4)
+  wsimd_call(b, slice_idx)
+  wsimd_local_set(b, 7)
+
+  wsimd_local_get(b, 2)
+  wsimd_i32_const(b, 4)
+  wsimd_local_get(b, 3)
+  wsimd_i32_const(b, 4)
+  wsimd_call(b, slice_idx)
+  wsimd_local_set(b, 8)
+
+  // Load pline[0..3] and translate to tile coordinates
+  wsimd_local_get(b, 8)
+  b.push(0x2A); b.push(0x02); wasm_push_u32(b, 0)
+  wsimd_local_get(b, 4)
+  b.push(0x93) // f32.sub
+  wsimd_local_set(b, 13)
+
+  wsimd_local_get(b, 8)
+  b.push(0x2A); b.push(0x02); wasm_push_u32(b, 4)
+  wsimd_local_get(b, 5)
+  b.push(0x93)
+  wsimd_local_set(b, 14)
+
+  wsimd_local_get(b, 8)
+  b.push(0x2A); b.push(0x02); wasm_push_u32(b, 8)
+  wsimd_local_get(b, 4)
+  b.push(0x93)
+  wsimd_local_set(b, 15)
+
+  wsimd_local_get(b, 8)
+  b.push(0x2A); b.push(0x02); wasm_push_u32(b, 12)
+  wsimd_local_get(b, 5)
+  b.push(0x93)
+  wsimd_local_set(b, 16)
+
+  // if p0y == p1y { return 0 }
+  wsimd_local_get(b, 14)
+  wsimd_local_get(b, 16)
+  b.push(0x5B) // f32.eq
+  b.push(0x04)
+  b.push(0x40)
+  wsimd_i32_const(b, 0)
+  b.push(0x0F) // return
+  b.push(0x0B)
+
+  // dyy = p0y - p1y; dyy_bits = i32.reinterpret_f32(dyy)
+  wsimd_local_get(b, 14)
+  wsimd_local_get(b, 16)
+  b.push(0x93)
+  wsimd_local_tee(b, 17)
+  b.push(0xBC) // i32.reinterpret_f32
+  wsimd_local_set(b, 9)
+
+  // sign & dir (NaN -> sign=dyy, dir=0; signbit -> -1.0f/-1; else 1.0f/1)
+  wsimd_local_get(b, 17)
+  wsimd_local_get(b, 17)
+  b.push(0x5C) // f32.ne (true iff NaN)
+  b.push(0x04)
+  b.push(0x40)
+  wsimd_local_get(b, 17)
+  wsimd_local_set(b, 18)
+  wsimd_i32_const(b, 0)
+  wsimd_local_set(b, 10)
+  b.push(0x05)
+  wsimd_local_get(b, 9)
+  wsimd_i32_const(b, 0)
+  b.push(0x48) // i32.lt_s (sign bit set)
+  b.push(0x04)
+  b.push(0x40)
+  wsimd_f32_bytes(b, 0x00, 0x00, 0x80, 0xBF) // -1.0f
+  wsimd_local_set(b, 18)
+  wsimd_i32_const(b, -1)
+  wsimd_local_set(b, 10)
+  b.push(0x05)
+  wsimd_f32_bytes(b, 0x00, 0x00, 0x80, 0x3F) // 1.0f
+  wsimd_local_set(b, 18)
+  wsimd_i32_const(b, 1)
+  wsimd_local_set(b, 10)
+  b.push(0x0B)
+  b.push(0x0B)
+
+  // Order top / bot by p0y < p1y
+  wsimd_local_get(b, 14)
+  wsimd_local_get(b, 16)
+  b.push(0x5D) // f32.lt
+  b.push(0x04)
+  b.push(0x40)
+  wsimd_local_get(b, 13); wsimd_local_set(b, 19)
+  wsimd_local_get(b, 14); wsimd_local_set(b, 20)
+  wsimd_local_get(b, 15); wsimd_local_set(b, 21)
+  wsimd_local_get(b, 16); wsimd_local_set(b, 22)
+  b.push(0x05)
+  wsimd_local_get(b, 15); wsimd_local_set(b, 19)
+  wsimd_local_get(b, 16); wsimd_local_set(b, 20)
+  wsimd_local_get(b, 13); wsimd_local_set(b, 21)
+  wsimd_local_get(b, 14); wsimd_local_set(b, 22)
+  b.push(0x0B)
+
+  // yslope = (boty - topy) / (botx - topx)
+  wsimd_local_get(b, 22)
+  wsimd_local_get(b, 20)
+  b.push(0x93)
+  wsimd_local_get(b, 21)
+  wsimd_local_get(b, 19)
+  b.push(0x93)
+  b.push(0x95) // f32.div
+  wsimd_local_set(b, 23)
+
+  // xslope = 1.0f / yslope
+  wsimd_f32_bytes(b, 0x00, 0x00, 0x80, 0x3F)
+  wsimd_local_get(b, 23)
+  b.push(0x95)
+  wsimd_local_set(b, 24)
+
+  // base_yx = topy * (-xslope) + topx
+  wsimd_local_get(b, 20)
+  wsimd_local_get(b, 24)
+  b.push(0x8C) // f32.neg
+  b.push(0x94) // f32.mul
+  wsimd_local_get(b, 19)
+  b.push(0x92) // f32.add
+  wsimd_local_set(b, 25)
+
+  // ymin = f32x4.max(splat(topy), {0.0, 1.0, 2.0, 3.0})
+  wsimd_local_get(b, 20)
+  wasm_simd_op(b, WASM_SIMD_F32X4_SPLAT)
+  wasm_simd_const(b, [
+    0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x80, 0x3F,
+    0x00, 0x00, 0x00, 0x40,
+    0x00, 0x00, 0x40, 0x40,
+  ])
+  wasm_simd_op(b, WASM_SIMD_F32X4_MAX)
+  wsimd_local_set(b, 27)
+
+  // ymax = f32x4.min(splat(boty), {1.0, 2.0, 3.0, 4.0})
+  wsimd_local_get(b, 22)
+  wasm_simd_op(b, WASM_SIMD_F32X4_SPLAT)
+  wasm_simd_const(b, [
+    0x00, 0x00, 0x80, 0x3F,
+    0x00, 0x00, 0x00, 0x40,
+    0x00, 0x00, 0x40, 0x40,
+    0x00, 0x00, 0x80, 0x40,
+  ])
+  wasm_simd_op(b, WASM_SIMD_F32X4_MIN)
+  wsimd_local_set(b, 28)
+
+  // ymin_nan = f32x4.ne(ymin, ymin)
+  wsimd_local_get(b, 27)
+  wsimd_local_get(b, 27)
+  wasm_simd_op(b, WASM_SIMD_F32X4_NE)
+  wsimd_local_set(b, 29)
+
+  // Splats
+  wsimd_local_get(b, 24); wasm_simd_op(b, WASM_SIMD_F32X4_SPLAT); wsimd_local_set(b, 30)
+  wsimd_local_get(b, 25); wasm_simd_op(b, WASM_SIMD_F32X4_SPLAT); wsimd_local_set(b, 31)
+  wsimd_f32_bytes(b, 0x00, 0x00, 0x00, 0xBF); wasm_simd_op(b, WASM_SIMD_F32X4_SPLAT); wsimd_local_set(b, 32)
+  wsimd_local_get(b, 18); wasm_simd_op(b, WASM_SIMD_F32X4_SPLAT); wsimd_local_set(b, 33)
+  wsimd_f32_zero(b); wasm_simd_op(b, WASM_SIMD_F32X4_SPLAT); wsimd_local_set(b, 34)
+
+  // v_ly = splat((0.0f - topx) * yslope + topy)
+  wsimd_f32_zero(b)
+  wsimd_local_get(b, 19)
+  b.push(0x93)
+  wsimd_local_get(b, 23)
+  b.push(0x94)
+  wsimd_local_get(b, 20)
+  b.push(0x92)
+  wasm_simd_op(b, WASM_SIMD_F32X4_SPLAT)
+  wsimd_local_set(b, 35)
+
+  // Loop col = 0..3
+  wsimd_i32_const(b, 0)
+  wsimd_local_set(b, 11)
+  b.push(0x03) // loop
+  b.push(0x40)
+
+  // px_rx = f32.convert_i32_s(col + 1)
+  wsimd_local_get(b, 11)
+  wsimd_i32_const(b, 1)
+  b.push(0x6A)
+  b.push(0xB2) // f32.convert_i32_s
+  wsimd_local_tee(b, 26)
+  // v_ry = splat((px_rx - topx) * yslope + topy)
+  wsimd_local_get(b, 19)
+  b.push(0x93)
+  wsimd_local_get(b, 23)
+  b.push(0x94)
+  wsimd_local_get(b, 20)
+  b.push(0x92)
+  wasm_simd_op(b, WASM_SIMD_F32X4_SPLAT)
+  wsimd_local_set(b, 36)
+
+  // v_l = f32x4.min(v128.bitselect(v_ly, ymin, v128.or(ymin_nan, f32x4.lt(ymin, v_ly))), ymax)
+  wsimd_local_get(b, 35)
+  wsimd_local_get(b, 27)
+  wsimd_local_get(b, 29)
+  wsimd_local_get(b, 27)
+  wsimd_local_get(b, 35)
+  wasm_simd_op(b, WASM_SIMD_F32X4_LT)
+  wasm_simd_op(b, WASM_SIMD_V128_OR)
+  wasm_simd_op(b, WASM_SIMD_V128_BITSELECT)
+  wsimd_local_get(b, 28)
+  wasm_simd_op(b, WASM_SIMD_F32X4_MIN)
+  wsimd_local_set(b, 37)
+
+  // v_r = f32x4.min(v128.bitselect(v_ry, ymin, v128.or(ymin_nan, f32x4.lt(ymin, v_ry))), ymax)
+  wsimd_local_get(b, 36)
+  wsimd_local_get(b, 27)
+  wsimd_local_get(b, 29)
+  wsimd_local_get(b, 27)
+  wsimd_local_get(b, 36)
+  wasm_simd_op(b, WASM_SIMD_F32X4_LT)
+  wasm_simd_op(b, WASM_SIMD_V128_OR)
+  wasm_simd_op(b, WASM_SIMD_V128_BITSELECT)
+  wsimd_local_get(b, 28)
+  wasm_simd_op(b, WASM_SIMD_F32X4_MIN)
+  wsimd_local_set(b, 38)
+
+  // v_h = f32x4.abs(f32x4.sub(v_r, v_l))
+  wsimd_local_get(b, 38)
+  wsimd_local_get(b, 37)
+  wasm_simd_op(b, WASM_SIMD_F32X4_SUB)
+  wasm_simd_op(b, WASM_SIMD_F32X4_ABS)
+  wsimd_local_set(b, 39)
+
+  // col_ptr = ploc + (col << 4)
+  wsimd_local_get(b, 6)
+  wsimd_local_get(b, 11)
+  wsimd_i32_const(b, 4)
+  b.push(0x74)
+  b.push(0x6A)
+  wsimd_local_tee(b, 12)
+
+  // loc_c + (a * v_sign + v_acc)
+  wsimd_local_get(b, 12)
+  wasm_simd_mem(b, WASM_SIMD_V128_LOAD, 0, 0)
+  // a = v_h * (((v_r * v_xslope + v_base) + (v_l * v_xslope + v_base)) * (-0.5) + splat(px_rx))
+  wsimd_local_get(b, 39)
+  wsimd_local_get(b, 38)
+  wsimd_local_get(b, 30)
+  wasm_simd_op(b, WASM_SIMD_F32X4_MUL)
+  wsimd_local_get(b, 31)
+  wasm_simd_op(b, WASM_SIMD_F32X4_ADD)
+  wsimd_local_get(b, 37)
+  wsimd_local_get(b, 30)
+  wasm_simd_op(b, WASM_SIMD_F32X4_MUL)
+  wsimd_local_get(b, 31)
+  wasm_simd_op(b, WASM_SIMD_F32X4_ADD)
+  wasm_simd_op(b, WASM_SIMD_F32X4_ADD)
+  wsimd_local_get(b, 32)
+  wasm_simd_op(b, WASM_SIMD_F32X4_MUL)
+  wsimd_local_get(b, 26)
+  wasm_simd_op(b, WASM_SIMD_F32X4_SPLAT)
+  wasm_simd_op(b, WASM_SIMD_F32X4_ADD)
+  wasm_simd_op(b, WASM_SIMD_F32X4_MUL)
+  wsimd_local_get(b, 33)
+  wasm_simd_op(b, WASM_SIMD_F32X4_MUL)
+  wsimd_local_get(b, 34)
+  wasm_simd_op(b, WASM_SIMD_F32X4_ADD)
+  wasm_simd_op(b, WASM_SIMD_F32X4_ADD)
+  wasm_simd_mem(b, WASM_SIMD_V128_STORE, 0, 0)
+
+  // v_acc = v_h * v_sign + v_acc
+  wsimd_local_get(b, 39)
+  wsimd_local_get(b, 33)
+  wasm_simd_op(b, WASM_SIMD_F32X4_MUL)
+  wsimd_local_get(b, 34)
+  wasm_simd_op(b, WASM_SIMD_F32X4_ADD)
+  wsimd_local_set(b, 34)
+
+  // v_ly = v_ry; col += 1; br_if 0 (col < 4)
+  wsimd_local_get(b, 36)
+  wsimd_local_set(b, 35)
+  wsimd_local_get(b, 11)
+  wsimd_i32_const(b, 1)
+  b.push(0x6A)
+  wsimd_local_tee(b, 11)
+  wsimd_i32_const(b, 4)
+  b.push(0x48) // i32.lt_s
+  b.push(0x0D)
+  b.push(0)
+  b.push(0x0B) // end loop
+
+  // pacc[0..3] += v_acc
+  wsimd_local_get(b, 7)
+  wsimd_local_get(b, 7)
+  wasm_simd_mem(b, WASM_SIMD_V128_LOAD, 0, 0)
+  wsimd_local_get(b, 34)
+  wasm_simd_op(b, WASM_SIMD_F32X4_ADD)
+  wasm_simd_mem(b, WASM_SIMD_V128_STORE, 0, 0)
+
+  // return dir
+  wsimd_local_get(b, 10)
+  b.push(0x0B)
+  b
+}
+
+///|
+/// Emit one 4-row column flush in Wasm32 `+simd128`, leaving `i32x4` on the stack.
+fn wsimd_emit_strip_flush_col(
+  b : Array[Int],
+  col_loc : Int,
+  even_odd_loc : Int,
+  aliasing_loc : Int,
+  v255_loc : Int,
+  vhalf_loc : Int,
+  vneg2_loc : Int,
+  vzero_loc : Int,
+  valias_loc : Int,
+  v255i_loc : Int,
+  tmp_loc : Int,
+) -> Unit {
+  // Compute m (v128 f32x4)
+  wsimd_local_get(b, even_odd_loc)
+  b.push(0x04)
+  b.push(WASM_VALTYPE_V128)
+  // even_odd != 0: 255 * abs((-2) * floor(a * 0.5 + 0.5) + a) + 0.5
+  wsimd_local_get(b, v255_loc)
+  wsimd_local_get(b, vneg2_loc)
+  wsimd_local_get(b, col_loc)
+  wsimd_local_get(b, vhalf_loc)
+  wasm_simd_op(b, WASM_SIMD_F32X4_MUL)
+  wsimd_local_get(b, vhalf_loc)
+  wasm_simd_op(b, WASM_SIMD_F32X4_ADD)
+  wasm_simd_op(b, WASM_SIMD_F32X4_FLOOR)
+  wasm_simd_op(b, WASM_SIMD_F32X4_MUL)
+  wsimd_local_get(b, col_loc)
+  wasm_simd_op(b, WASM_SIMD_F32X4_ADD)
+  wasm_simd_op(b, WASM_SIMD_F32X4_ABS)
+  wasm_simd_op(b, WASM_SIMD_F32X4_MUL)
+  wsimd_local_get(b, vhalf_loc)
+  wasm_simd_op(b, WASM_SIMD_F32X4_ADD)
+  b.push(0x05)
+  // even_odd == 0: abs(a) * 255 + 0.5
+  wsimd_local_get(b, col_loc)
+  wasm_simd_op(b, WASM_SIMD_F32X4_ABS)
+  wsimd_local_get(b, v255_loc)
+  wasm_simd_op(b, WASM_SIMD_F32X4_MUL)
+  wsimd_local_get(b, vhalf_loc)
+  wasm_simd_op(b, WASM_SIMD_F32X4_ADD)
+  b.push(0x0B)
+
+  // v = i32x4.max_s(i32x4.trunc_sat_f32x4_s(f32x4.min(m, 255.0f)), 0)
+  wsimd_local_get(b, v255_loc)
+  wasm_simd_op(b, WASM_SIMD_F32X4_MIN)
+  wasm_simd_op(b, WASM_SIMD_I32X4_TRUNC_SAT_F32X4_S)
+  wsimd_local_get(b, vzero_loc)
+  wasm_simd_op(b, WASM_SIMD_I32X4_MAX_S)
+  wsimd_local_set(b, tmp_loc)
+
+  // if aliasing >= 0: v = (v >= aliasing) & 255
+  wsimd_local_get(b, aliasing_loc)
+  wsimd_i32_const(b, 0)
+  b.push(0x4E) // i32.ge_s
+  b.push(0x04)
+  b.push(WASM_VALTYPE_V128)
+  wsimd_local_get(b, tmp_loc)
+  wsimd_local_get(b, valias_loc)
+  wasm_simd_op(b, WASM_SIMD_I32X4_GE_S)
+  wsimd_local_get(b, v255i_loc)
+  wasm_simd_op(b, WASM_SIMD_V128_AND)
+  b.push(0x05)
+  wsimd_local_get(b, tmp_loc)
+  b.push(0x0B)
+}
+
+///|
+/// Wasm32 `+simd128` kernel:
+/// `pion_simd_strip_flush16(loc: i64, out: i64, out_off: i32, acc: i64, even_odd: i32, aliasing: i32, reset_loc: i32) -> ()`.
+fn wasm_build_simd_strip_flush16_body(slice_idx : Int) -> Array[Int] {
+  let b : Array[Int] = []
+  // Params: 0=loc(i64), 1=out(i64), 2=out_off(i32), 3=acc(i64), 4=even_odd(i32), 5=aliasing(i32), 6=reset_loc(i32)
+  // Locals:
+  //   i32 (3): 7=ploc, 8=pout, 9=pacc
+  //   v128 (16): 10=c0, 11=c1, 12=c2, 13=c3, 14=a4, 15=v255, 16=vhalf, 17=vneg2,
+  //              18=vzero, 19=valias, 20=v255i, 21=r0, 22=r1, 23=r2, 24=r3, 25=tmp
+  b.push(2)
+  b.push(3)
+  b.push(0x7F) // i32
+  b.push(16)
+  b.push(WASM_VALTYPE_V128)
+
+  // Validate loc (stride=4, need=16) and out (stride=1, need=16)
+  wsimd_local_get(b, 0)
+  wsimd_i32_const(b, 4)
+  wsimd_i32_const(b, 0)
+  wsimd_i32_const(b, 16)
+  wsimd_call(b, slice_idx)
+  wsimd_local_set(b, 7)
+
+  wsimd_local_get(b, 1)
+  wsimd_i32_const(b, 1)
+  wsimd_local_get(b, 2)
+  wsimd_i32_const(b, 16)
+  wsimd_call(b, slice_idx)
+  wsimd_local_set(b, 8)
+
+  // Validate and snapshot acc BEFORE any write if reset_loc != 0
+  wsimd_local_get(b, 6)
+  b.push(0x04)
+  b.push(0x40)
+  wsimd_local_get(b, 3)
+  wsimd_i32_const(b, 4)
+  wsimd_i32_const(b, 0)
+  wsimd_i32_const(b, 4)
+  wsimd_call(b, slice_idx)
+  wsimd_local_tee(b, 9)
+  wasm_simd_mem(b, WASM_SIMD_V128_LOAD, 0, 0)
+  wsimd_local_set(b, 14)
+  b.push(0x0B)
+
+  // Load all 4 columns before any write
+  wsimd_local_get(b, 7); wasm_simd_mem(b, WASM_SIMD_V128_LOAD, 0, 0); wsimd_local_set(b, 10)
+  wsimd_local_get(b, 7); wasm_simd_mem(b, WASM_SIMD_V128_LOAD, 0, 16); wsimd_local_set(b, 11)
+  wsimd_local_get(b, 7); wasm_simd_mem(b, WASM_SIMD_V128_LOAD, 0, 32); wsimd_local_set(b, 12)
+  wsimd_local_get(b, 7); wasm_simd_mem(b, WASM_SIMD_V128_LOAD, 0, 48); wsimd_local_set(b, 13)
+
+  // Constants
+  wsimd_f32_bytes(b, 0x00, 0x00, 0x7F, 0x43); wasm_simd_op(b, WASM_SIMD_F32X4_SPLAT); wsimd_local_set(b, 15) // 255.0f
+  wsimd_f32_bytes(b, 0x00, 0x00, 0x00, 0x3F); wasm_simd_op(b, WASM_SIMD_F32X4_SPLAT); wsimd_local_set(b, 16) // 0.5f
+  wsimd_f32_bytes(b, 0x00, 0x00, 0x00, 0xC0); wasm_simd_op(b, WASM_SIMD_F32X4_SPLAT); wsimd_local_set(b, 17) // -2.0f
+  wsimd_i32_const(b, 0); wasm_simd_op(b, WASM_SIMD_I32X4_SPLAT); wsimd_local_set(b, 18)
+  wsimd_local_get(b, 5); wasm_simd_op(b, WASM_SIMD_I32X4_SPLAT); wsimd_local_set(b, 19)
+  wsimd_i32_const(b, 255); wasm_simd_op(b, WASM_SIMD_I32X4_SPLAT); wsimd_local_set(b, 20)
+
+  wsimd_emit_strip_flush_col(b, 10, 4, 5, 15, 16, 17, 18, 19, 20, 25)
+  wsimd_local_set(b, 21)
+  wsimd_emit_strip_flush_col(b, 11, 4, 5, 15, 16, 17, 18, 19, 20, 25)
+  wsimd_local_set(b, 22)
+  wsimd_emit_strip_flush_col(b, 12, 4, 5, 15, 16, 17, 18, 19, 20, 25)
+  wsimd_local_set(b, 23)
+  wsimd_emit_strip_flush_col(b, 13, 4, 5, 15, 16, 17, 18, 19, 20, 25)
+  wsimd_local_set(b, 24)
+
+  // Pack 4 x i32x4 -> 16 bytes and store to pout
+  wsimd_local_get(b, 8)
+  wsimd_local_get(b, 21)
+  wsimd_local_get(b, 22)
+  wasm_simd_op(b, WASM_SIMD_I16X8_NARROW_I32X4_S)
+  wsimd_local_get(b, 23)
+  wsimd_local_get(b, 24)
+  wasm_simd_op(b, WASM_SIMD_I16X8_NARROW_I32X4_S)
+  wasm_simd_op(b, WASM_SIMD_I8X16_NARROW_I16X8_U)
+  wasm_simd_mem(b, WASM_SIMD_V128_STORE, 0, 0)
+
+  // If reset_loc != 0: broadcast saved a4 into all 4 columns of loc
+  wsimd_local_get(b, 6)
+  b.push(0x04)
+  b.push(0x40)
+  wsimd_local_get(b, 7); wsimd_local_get(b, 14); wasm_simd_mem(b, WASM_SIMD_V128_STORE, 0, 0)
+  wsimd_local_get(b, 7); wsimd_local_get(b, 14); wasm_simd_mem(b, WASM_SIMD_V128_STORE, 0, 16)
+  wsimd_local_get(b, 7); wsimd_local_get(b, 14); wasm_simd_mem(b, WASM_SIMD_V128_STORE, 0, 32)
+  wsimd_local_get(b, 7); wsimd_local_get(b, 14); wasm_simd_mem(b, WASM_SIMD_V128_STORE, 0, 48)
+  b.push(0x0B)
+
+  b.push(0x0B)
+  b
+}

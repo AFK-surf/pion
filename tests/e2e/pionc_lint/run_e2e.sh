@@ -1,0 +1,2041 @@
+#!/bin/sh
+# E2E gate for `pionc lint` (single file, 2-round multi-file --fix + idempotency,
+# E_* fail-fast, workspace + external ../path dep isolation, *_test.pion,
+# [targets] inactive-file import protection, [verify] raw line count,
+# symlink escape guard, zero-customization rejection, and real examples/).
+set -eu
+. "$(dirname -- "$0")/../lib.sh"
+
+ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)"
+PIONC="${1:-}"
+if [ -z "$PIONC" ]; then
+  echo "usage: $0 <pionc>" >&2
+  exit 1
+fi
+case "$PIONC" in
+  /*) ;;
+  *) PIONC="$(pwd)/$PIONC" ;;
+esac
+
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "$TMP_DIR"' EXIT
+
+export PION_CACHE_DIR="$TMP_DIR/cas"
+mkdir -p "$PION_CACHE_DIR"
+
+file_sha256() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  else
+    shasum -a 256 "$1" | awk '{print $1}'
+  fi
+}
+
+# 1. Single file: detect L_UNUSED_LOCAL + L_UNUSED_MUT + L_MAP_KEYS_LENGTH, --fix, and verify idempotency.
+SINGLE="$TMP_DIR/single.pion"
+wf > "$SINGLE" <<'EOF'
+pub fn count(m : Map[Int, Int]) -> Int { m.keys().length() }
+pub fn compute(x : Int) -> Int {
+  let mut y = x + 1
+  let dead = 99
+  y
+}
+EOF
+
+set +e
+OUT1="$("$PIONC" lint --json "$SINGLE")"
+RC1=$?
+set -e
+[ "$RC1" -ne 0 ] || { echo "FAIL: expected non-zero rc for single.pion: $OUT1" >&2; exit 1; }
+printf '%s' "$OUT1" | grep -q '"code":"L_UNUSED_MUT"' || { echo "FAIL: missing L_UNUSED_MUT: $OUT1" >&2; exit 1; }
+printf '%s' "$OUT1" | grep -q '"code":"L_UNUSED_LOCAL"' || { echo "FAIL: missing L_UNUSED_LOCAL: $OUT1" >&2; exit 1; }
+printf '%s' "$OUT1" | grep -q '"code":"L_MAP_KEYS_LENGTH"' || { echo "FAIL: missing L_MAP_KEYS_LENGTH: $OUT1" >&2; exit 1; }
+
+FIX1="$("$PIONC" lint --fix --json "$SINGLE")"
+printf '%s' "$FIX1" | grep -q '"ok":true' || { echo "FAIL: single --fix not ok: $FIX1" >&2; exit 1; }
+printf '%s' "$FIX1" | grep -q '"fixed":3' || { echo "FAIL: single --fix expected fixed:3: $FIX1" >&2; exit 1; }
+
+grep -Fqx 'pub fn count(m : Map[Int, Int]) -> Int { m.length() }' "$SINGLE"
+
+FIX2="$("$PIONC" lint --fix --json "$SINGLE")"
+printf '%s' "$FIX2" | grep -q '"ok":true' || { echo "FAIL: single --fix idempotent not ok: $FIX2" >&2; exit 1; }
+printf '%s' "$FIX2" | grep -q '"fixed":0' || { echo "FAIL: single --fix not idempotent: $FIX2" >&2; exit 1; }
+printf '%s' "$FIX2" | grep -q '"files":\[\]' || { echo "FAIL: single --fix modified files on second run: $FIX2" >&2; exit 1; }
+
+# 2. E_* compile error must fail fast without running lint or touching disk.
+BAD_E="$TMP_DIR/bad_e.pion"
+wf > "$BAD_E" <<'EOF'
+pub fn broken() -> Int {
+  let mut x = 1
+  "not_int"
+}
+EOF
+BAD_HASH_BEFORE="$(file_sha256 "$BAD_E" | awk '{print $1}')"
+set +e
+OUT_E="$("$PIONC" lint --fix --json "$BAD_E")"
+RC_E=$?
+set -e
+[ "$RC_E" -ne 0 ] || { echo "FAIL: expected non-zero rc on E_* file: $OUT_E" >&2; exit 1; }
+printf '%s' "$OUT_E" | grep -q '"code":"E_TYPE_MISMATCH"' || { echo "FAIL: expected E_TYPE_MISMATCH: $OUT_E" >&2; exit 1; }
+if printf '%s' "$OUT_E" | grep -q '"code":"L_'; then
+  echo "FAIL: lint must not emit L_* when E_* exists: $OUT_E" >&2
+  exit 1
+fi
+BAD_HASH_AFTER="$(file_sha256 "$BAD_E" | awk '{print $1}')"
+[ "$BAD_HASH_BEFORE" = "$BAD_HASH_AFTER" ] || { echo "FAIL: --fix touched disk on E_* file" >&2; exit 1; }
+
+# 3. Zero-customization guard: unknown flags like --disable must be rejected.
+set +e
+"$PIONC" lint --disable L_UNUSED_LOCAL "$SINGLE" >/dev/null 2>&1
+RC_DIS=$?
+set -e
+[ "$RC_DIS" -ne 0 ] || { echo "FAIL: pionc lint must reject --disable" >&2; exit 1; }
+
+# 4. Workspace + external ../path dependency isolation + 2-round cross-file import --fix + *_test.pion.
+EXT_DEP="$TMP_DIR/ext_dep"
+mkdir -p "$EXT_DEP/src"
+wf > "$EXT_DEP/pion.toml" <<'EOF'
+[package]
+name = "ext_dep"
+version = "0.1.0"
+EOF
+wf > "$EXT_DEP/src/lib.pion" <<'EOF'
+pub fn add(a : Int, b : Int) -> Int {
+  let mut keep_dep_dirty = a + b
+  let dep_unused = 123
+  keep_dep_dirty
+}
+EOF
+wf > "$EXT_DEP/src/lib_test.pion" <<'EOF'
+test "ext dep test with lint issues" {
+  let dep_test_unused = 456
+  let _ = add(1, 2)
+}
+EOF
+EXT_HASH_BEFORE="$(file_sha256 "$EXT_DEP/src/lib.pion" | awk '{print $1}')"
+
+WS="$TMP_DIR/ws"
+mkdir -p "$WS/app/src"
+wf > "$WS/pion.toml" <<'EOF'
+[workspace]
+members = ["app"]
+EOF
+wf > "$WS/app/pion.toml" <<'EOF'
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+ext_dep = { path = "../../ext_dep" }
+EOF
+wf > "$WS/app/src/a.pion" <<'EOF'
+import "ext_dep"
+
+pub fn fa() -> Int {
+  1
+}
+EOF
+wf > "$WS/app/src/b.pion" <<'EOF'
+pub fn fb() -> Int {
+  ext_dep::add(2, 3)
+}
+EOF
+wf > "$WS/app/src/app_test.pion" <<'EOF'
+test "app test" {
+  let test_unused = fa() + fb()
+  let _ = 0
+}
+EOF
+
+set +e
+WS_OUT="$("$PIONC" lint --json "$WS")"
+WS_RC=$?
+set -e
+[ "$WS_RC" -ne 0 ] || { echo "FAIL: expected lint issues in workspace app: $WS_OUT" >&2; exit 1; }
+if printf '%s' "$WS_OUT" | grep -q 'ext_dep/src/'; then
+  echo "FAIL: external ../path dependency must not be linted: $WS_OUT" >&2
+  exit 1
+fi
+printf '%s' "$WS_OUT" | grep -q '"code":"L_IMPLICIT_IMPORT"' || { echo "FAIL: missing L_IMPLICIT_IMPORT: $WS_OUT" >&2; exit 1; }
+printf '%s' "$WS_OUT" | grep -q '"code":"L_UNUSED_IMPORT"' || { echo "FAIL: missing L_UNUSED_IMPORT: $WS_OUT" >&2; exit 1; }
+printf '%s' "$WS_OUT" | grep -q 'app_test.pion' || { echo "FAIL: selected package *_test.pion must be linted: $WS_OUT" >&2; exit 1; }
+
+# 2-round transactional --fix: round 1 adds import to b.pion & fixes app_test.pion,
+# round 2 removes unused import from a.pion.
+WS_FIX1="$("$PIONC" lint --fix --json "$WS")"
+printf '%s' "$WS_FIX1" | grep -q '"ok":true' || { echo "FAIL: workspace 2-round --fix failed: $WS_FIX1" >&2; exit 1; }
+grep -q 'import "ext_dep"' "$WS/app/src/b.pion" || { echo "FAIL: b.pion missing inserted import" >&2; exit 1; }
+if grep -q 'import "ext_dep"' "$WS/app/src/a.pion"; then
+  echo "FAIL: a.pion unused import was not removed in round 2" >&2
+  exit 1
+fi
+EXT_HASH_AFTER="$(file_sha256 "$EXT_DEP/src/lib.pion" | awk '{print $1}')"
+[ "$EXT_HASH_BEFORE" = "$EXT_HASH_AFTER" ] || { echo "FAIL: --fix modified external dependency!" >&2; exit 1; }
+
+WS_FIX2="$("$PIONC" lint --fix --json "$WS")"
+printf '%s' "$WS_FIX2" | grep -q '"ok":true' || { echo "FAIL: workspace --fix idempotent not ok: $WS_FIX2" >&2; exit 1; }
+printf '%s' "$WS_FIX2" | grep -q '"fixed":0' || { echo "FAIL: workspace --fix not idempotent: $WS_FIX2" >&2; exit 1; }
+
+# 5. [targets] inactive file isolation & fmt-clean:
+#    5a) Host-only `import "ext_dep" as Box` + shared `caller.pion` vs wasm-only local `struct Box`:
+#        host `pionc lint --fix` MUST NEVER inject `import` into inactive `wasm_only.pion`
+#        OR into shared `caller.pion` (must keep `wasm32` `pionc check` green!).
+TGT_PKG="$TMP_DIR/tgt_pkg"
+mkdir -p "$TGT_PKG/src"
+wf > "$TGT_PKG/pion.toml" <<'EOF'
+[package]
+name = "tgt_pkg"
+version = "0.1.0"
+
+[dependencies]
+ext_dep = { path = "../ext_dep" }
+
+[targets]
+"src/wasm_only.pion" = ["wasm32"]
+"src/host_only.pion" = ["linux", "macos", "windows"]
+EOF
+wf > "$TGT_PKG/src/host_only.pion" <<'EOF'
+import "ext_dep" as Box
+
+pub fn host_fn() -> Int {
+  Box::add(1, 2)
+}
+EOF
+wf > "$TGT_PKG/src/caller.pion" <<'EOF'
+pub fn call_box() -> Int {
+  Box::add(3, 4)
+}
+EOF
+wf > "$TGT_PKG/src/wasm_only.pion" <<'EOF'
+struct Box { v : Int }
+
+fn Box::add(a : Int, b : Int) -> Int {
+  let b_val = Box::{ v: a + b }
+  b_val.v
+}
+
+pub fn wasm_fn() -> Int {
+  call_box()
+}
+EOF
+WASM_HASH_BEFORE="$(file_sha256 "$TGT_PKG/src/wasm_only.pion")"
+CALLER_HASH_BEFORE="$(file_sha256 "$TGT_PKG/src/caller.pion")"
+set +e
+TGT_FIX="$("$PIONC" lint --fix --json "$TGT_PKG")"
+set -e
+WASM_HASH_AFTER="$(file_sha256 "$TGT_PKG/src/wasm_only.pion")"
+CALLER_HASH_AFTER="$(file_sha256 "$TGT_PKG/src/caller.pion")"
+[ "$WASM_HASH_BEFORE" = "$WASM_HASH_AFTER" ] || { echo "FAIL: host lint --fix modified inactive wasm_only.pion!" >&2; exit 1; }
+[ "$CALLER_HASH_BEFORE" = "$CALLER_HASH_AFTER" ] || { echo "FAIL: host lint --fix injected host-only import into shared caller.pion! $TGT_FIX" >&2; exit 1; }
+"$PIONC" check --target wasm32 --json "$TGT_PKG" | grep -q '"ok":true' || { echo "FAIL: wasm32 check broken after host lint --fix!" >&2; exit 1; }
+
+#    5b) Deleting sole unused import + multi-space `let mut  w` must pass `pionc fmt --check`.
+FMT_PKG="$TMP_DIR/fmt_pkg"
+mkdir -p "$FMT_PKG/src"
+wf > "$FMT_PKG/pion.toml" <<'EOF'
+[package]
+name = "fmt_pkg"
+version = "0.1.0"
+
+[dependencies]
+ext_dep = { path = "../ext_dep" }
+EOF
+wf > "$FMT_PKG/src/lib.pion" <<'EOF'
+import "ext_dep"
+
+pub fn host_fn() -> Int {
+  let mut  w = 1
+  w
+}
+EOF
+FMT_FIX="$("$PIONC" lint --fix --json "$FMT_PKG")"
+printf '%s' "$FMT_FIX" | grep -q '"ok":true' || { echo "FAIL: fmt_pkg --fix failed: $FMT_FIX" >&2; exit 1; }
+FMT_AFTER="$("$PIONC" fmt --check --json "$FMT_PKG/src/lib.pion")"
+[ "$FMT_AFTER" = '{"ok":true,"unformatted":[]}' ] || { echo "FAIL: lib.pion not fmt-clean after --fix: $FMT_AFTER" >&2; exit 1; }
+
+#    5c) When an inactive target file fails to parse, conservatively forbid deleting ANY import.
+TGT_BAD="$TMP_DIR/tgt_bad"
+mkdir -p "$TGT_BAD/src"
+wf > "$TGT_BAD/pion.toml" <<'EOF'
+[package]
+name = "tgt_bad"
+version = "0.1.0"
+
+[dependencies]
+ext_dep = { path = "../ext_dep" }
+
+[targets]
+"src/broken_wasm.pion" = ["wasm32"]
+EOF
+wf > "$TGT_BAD/src/lib.pion" <<'EOF'
+import "ext_dep"
+
+pub fn host_fn() -> Int {
+  1
+}
+EOF
+wf > "$TGT_BAD/src/broken_wasm.pion" <<'EOF'
+pub fn broken( {
+EOF
+set +e
+TGT_BAD_FIX="$("$PIONC" lint --fix --json "$TGT_BAD")"
+TGT_BAD_RC=$?
+set -e
+[ "$TGT_BAD_RC" -ne 0 ] || { echo "FAIL: expected L_UNUSED_IMPORT to remain on tgt_bad: $TGT_BAD_FIX" >&2; exit 1; }
+grep -q 'import "ext_dep"' "$TGT_BAD/src/lib.pion" || { echo "FAIL: incomplete inactive target file failed to protect import!" >&2; exit 1; }
+
+# 6. [verify] enabled = true: exact 10000-line file must NOT trigger L_FILE_TOO_LONG.
+VER_PKG="$TMP_DIR/ver_pkg"
+mkdir -p "$VER_PKG/src"
+wf > "$VER_PKG/pion.toml" <<'EOF'
+[package]
+name = "ver_pkg"
+version = "0.1.0"
+
+[verify]
+enabled = true
+EOF
+python3 -S - "$VER_PKG/src/lib.pion" <<'PYEOF'
+import sys
+with open(sys.argv[1], "w") as f:
+    f.write("pub fn ok() -> Int {\n")
+    for _ in range(9997):
+        f.write("// pad\n")
+    f.write("  1\n}\n")
+PYEOF
+VER_OUT="$("$PIONC" lint --json "$VER_PKG")"
+[ "$VER_OUT" = '{"ok":true,"diagnostics":[]}' ] || { echo "FAIL: [verify] 10000-line package failed: $VER_OUT" >&2; exit 1; }
+
+# 7. Symlink guards:
+#    7a) Symlink pointing outside selected package must NOT be rewritten.
+#    7b) Symlink pointing INSIDE selected package must NOT be replaced with regular file.
+OUTSIDE_DIR="$TMP_DIR/outside"
+SYM_PKG="$TMP_DIR/sym_pkg"
+mkdir -p "$OUTSIDE_DIR" "$SYM_PKG/src"
+wf > "$OUTSIDE_DIR/leak.pion" <<'EOF'
+pub fn leaked() -> Int {
+  let mut x = 1
+  x
+}
+EOF
+LEAK_HASH_BEFORE="$(file_sha256 "$OUTSIDE_DIR/leak.pion")"
+wf > "$SYM_PKG/pion.toml" <<'EOF'
+[package]
+name = "sym_pkg"
+version = "0.1.0"
+EOF
+wf > "$SYM_PKG/src/real.inc" <<'EOF'
+pub fn inner_sym() -> Int {
+  let mut y = 2
+  y
+}
+EOF
+INNER_HASH_BEFORE="$(file_sha256 "$SYM_PKG/src/real.inc")"
+wf > "$SYM_PKG/src/main.pion" <<'EOF'
+pub fn main() -> Int {
+  leaked() + inner_sym()
+}
+EOF
+ln -s "$OUTSIDE_DIR/leak.pion" "$SYM_PKG/src/leak.pion"
+ln -s "real.inc" "$SYM_PKG/src/inner.pion"
+set +e
+SYM_CHK="$("$PIONC" lint --json "$SYM_PKG")"
+"$PIONC" lint --fix --json "$SYM_PKG" >/dev/null
+set -e
+# Public JSON must strip edits for non-committable symlink targets.
+if printf '%s' "$SYM_CHK" | grep -q '"edits"'; then
+  echo "FAIL: public lint --json exposed edits for symlink targets: $SYM_CHK" >&2
+  exit 1
+fi
+LEAK_HASH_AFTER="$(file_sha256 "$OUTSIDE_DIR/leak.pion")"
+INNER_HASH_AFTER="$(file_sha256 "$SYM_PKG/src/real.inc")"
+[ "$LEAK_HASH_BEFORE" = "$LEAK_HASH_AFTER" ] || { echo "FAIL: --fix wrote through outside symlink!" >&2; exit 1; }
+[ -L "$SYM_PKG/src/inner.pion" ] || { echo "FAIL: --fix replaced in-package symlink with regular file!" >&2; exit 1; }
+[ "$INNER_HASH_BEFORE" = "$INNER_HASH_AFTER" ] || { echo "FAIL: --fix modified in-package symlink target!" >&2; exit 1; }
+
+# 8. P1-1: Alternating alias imports in same file: --fix must NOT change runtime output (11 vs 22).
+ALT_DIR="$TMP_DIR/alt_pkg"
+mkdir -p "$ALT_DIR/a/src" "$ALT_DIR/b/src" "$ALT_DIR/app/src"
+wf > "$ALT_DIR/a/pion.toml" <<'EOF'
+[package]
+name = "a"
+version = "0.1.0"
+EOF
+wf > "$ALT_DIR/a/src/lib.pion" <<'EOF'
+pub fn num() -> Int { 11 }
+EOF
+wf > "$ALT_DIR/b/pion.toml" <<'EOF'
+[package]
+name = "b"
+version = "0.1.0"
+EOF
+wf > "$ALT_DIR/b/src/lib.pion" <<'EOF'
+pub fn num() -> Int { 22 }
+EOF
+wf > "$ALT_DIR/app/pion.toml" <<'EOF'
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+a = { path = "../a" }
+b = { path = "../b" }
+EOF
+wf > "$ALT_DIR/app/src/main.pion" <<'EOF'
+import "a" as d
+import "b" as d
+import "a" as d
+
+pub fn main(w : World) -> Unit {
+  io_println(w, d::num().to_string())
+}
+EOF
+ALT_RUN_BEFORE="$("$PIONC" run "$ALT_DIR/app")"
+[ "$ALT_RUN_BEFORE" = "11" ] || { echo "FAIL: alt_pkg expected 11 before fix, got $ALT_RUN_BEFORE" >&2; exit 1; }
+set +e
+"$PIONC" lint --fix --json "$ALT_DIR/app" >/dev/null
+set -e
+ALT_RUN_AFTER="$("$PIONC" run "$ALT_DIR/app")"
+[ "$ALT_RUN_AFTER" = "11" ] || { echo "FAIL: alt_pkg semantics changed after --fix ($ALT_RUN_BEFORE -> $ALT_RUN_AFTER)!" >&2; exit 1; }
+
+# 9. P1-2: Partial write failure rolls back earlier committed files to initial snapshots (non-root).
+if [ "$(id -u)" -ne 0 ]; then
+  RB_PKG="$TMP_DIR/rb_pkg"
+  mkdir -p "$RB_PKG/src"
+  wf > "$RB_PKG/pion.toml" <<'EOF'
+[package]
+name = "rb_pkg"
+version = "0.1.0"
+EOF
+  wf > "$RB_PKG/a.pion" <<'EOF'
+pub fn fa() -> Int {
+  let mut x = 1
+  x
+}
+EOF
+  wf > "$RB_PKG/src/b.pion" <<'EOF'
+pub fn fb() -> Int {
+  let mut y = 2
+  y
+}
+EOF
+  RB_A_BEFORE="$(file_sha256 "$RB_PKG/a.pion")"
+  RB_B_BEFORE="$(file_sha256 "$RB_PKG/src/b.pion")"
+  chmod 555 "$RB_PKG/src"
+  set +e
+  "$PIONC" lint --fix --json "$RB_PKG" >/dev/null
+  RB_RC=$?
+  set -e
+  chmod 755 "$RB_PKG/src"
+  [ "$RB_RC" -ne 0 ] || { echo "FAIL: expected write failure on read-only dir" >&2; exit 1; }
+  RB_A_AFTER="$(file_sha256 "$RB_PKG/a.pion")"
+  RB_B_AFTER="$(file_sha256 "$RB_PKG/src/b.pion")"
+  [ "$RB_A_BEFORE" = "$RB_A_AFTER" ] || { echo "FAIL: rollback did not restore a.pion after b.pion write failure!" >&2; exit 1; }
+  [ "$RB_B_BEFORE" = "$RB_B_AFTER" ] || { echo "FAIL: read-only b.pion changed unexpectedly!" >&2; exit 1; }
+fi
+
+# 10. P2-2: Production vs test semantic isolation: test `fn panic` must NOT mask prod L_UNREACHABLE_CODE.
+ISO_PKG="$TMP_DIR/iso_pkg"
+mkdir -p "$ISO_PKG/src"
+wf > "$ISO_PKG/pion.toml" <<'EOF'
+[package]
+name = "iso_pkg"
+version = "0.1.0"
+EOF
+wf > "$ISO_PKG/src/lib.pion" <<'EOF'
+pub fn boom() -> Int {
+  panic("fatal")
+  42
+}
+EOF
+wf > "$ISO_PKG/src/lib_test.pion" <<'EOF'
+fn panic(_s : String) -> Unit {
+  ()
+}
+
+test "shadow" {
+  panic("ok")
+}
+EOF
+set +e
+ISO_OUT="$("$PIONC" lint --json "$ISO_PKG")"
+ISO_RC=$?
+set -e
+[ "$ISO_RC" -ne 0 ] || { echo "FAIL: expected L_UNREACHABLE_CODE in iso_pkg: $ISO_OUT" >&2; exit 1; }
+printf '%s' "$ISO_OUT" | grep -q '"code":"L_UNREACHABLE_CODE"' || { echo "FAIL: test fn panic masked prod L_UNREACHABLE_CODE: $ISO_OUT" >&2; exit 1; }
+
+# 11. CLI guards, commit-lock failure, nested sub-packages, and E_* edit filtering:
+#     CLI edge guards, lock failure fail-closed, nested sub-package isolation,
+#     E_* symlink edit stripping, and all 4 `--fix --json` argument error schemas.
+EMPTY_DIR="$TMP_DIR/empty_dir"
+mkdir -p "$EMPTY_DIR"
+set +e
+EMPTY_OUT="$("$PIONC" lint --json "$EMPTY_DIR")"
+EMPTY_RC=$?
+EMPTY_FIX_OUT="$("$PIONC" lint --fix --json "$EMPTY_DIR")"
+EMPTY_FIX_RC=$?
+MIX_OUT="$("$PIONC" lint --json "$ISO_PKG" "$SINGLE")"
+MIX_RC=$?
+ARG_ERR1="$("$PIONC" lint --fix --json --target)"
+ARG_RC1=$?
+ARG_ERR2="$("$PIONC" lint --fix --json --target=bogus "$SINGLE")"
+ARG_RC2=$?
+ARG_ERR3="$("$PIONC" lint --fix --json --bad-opt "$SINGLE")"
+ARG_RC3=$?
+ARG_ERR4="$(cd "$EMPTY_DIR" && "$PIONC" lint --fix --json)"
+ARG_RC4=$?
+set -e
+[ "$EMPTY_RC" -ne 0 ] || { echo "FAIL: empty directory must not return ok:true: $EMPTY_OUT" >&2; exit 1; }
+[ "$EMPTY_FIX_RC" -ne 0 ] || { echo "FAIL: --fix on empty directory must fail: $EMPTY_FIX_OUT" >&2; exit 1; }
+[ "$MIX_RC" -ne 0 ] || { echo "FAIL: mixing manifest root with multiple targets must fail: $MIX_OUT" >&2; exit 1; }
+for ERR_PAIR in "$ARG_RC1|$ARG_ERR1" "$ARG_RC2|$ARG_ERR2" "$ARG_RC3|$ARG_ERR3" "$ARG_RC4|$ARG_ERR4" "$EMPTY_FIX_RC|$EMPTY_FIX_OUT"; do
+  ERC="${ERR_PAIR%%|*}"
+  EJSON="${ERR_PAIR#*|}"
+  [ "$ERC" -ne 0 ] || { echo "FAIL: expected non-zero rc: $EJSON" >&2; exit 1; }
+  printf '%s' "$EJSON" | grep -q '"fixed":0' || { echo "FAIL: --fix --json error missing fixed:0: $EJSON" >&2; exit 1; }
+  printf '%s' "$EJSON" | grep -q '"files":\[\]' || { echo "FAIL: --fix --json error missing files:[]: $EJSON" >&2; exit 1; }
+  printf '%s' "$EJSON" | grep -q '"diagnostics":\[\]' || { echo "FAIL: --fix --json error missing diagnostics:[]: $EJSON" >&2; exit 1; }
+done
+
+# Unwritable/file PION_CACHE_DIR must fail closed before writing any source file.
+LOCK_FILE_BLOCKER="$TMP_DIR/not_a_dir"
+printf 'blocker\n' > "$LOCK_FILE_BLOCKER"
+LOCK_SRC="$TMP_DIR/lock_src.pion"
+wf > "$LOCK_SRC" <<'EOF'
+pub fn f() -> Int {
+  let mut x = 1
+  x
+}
+EOF
+LOCK_HASH_BEFORE="$(file_sha256 "$LOCK_SRC")"
+set +e
+LOCK_OUT="$(PION_CACHE_DIR="$LOCK_FILE_BLOCKER" "$PIONC" lint --fix --json "$LOCK_SRC")"
+LOCK_RC=$?
+set -e
+[ "$LOCK_RC" -ne 0 ] || { echo "FAIL: lock acquisition failure must exit non-zero: $LOCK_OUT" >&2; exit 1; }
+printf '%s' "$LOCK_OUT" | grep -q '"fixed":0' || { echo "FAIL: lock failure must report fixed:0: $LOCK_OUT" >&2; exit 1; }
+LOCK_HASH_AFTER="$(file_sha256 "$LOCK_SRC")"
+[ "$LOCK_HASH_BEFORE" = "$LOCK_HASH_AFTER" ] || { echo "FAIL: lock failure still modified source file!" >&2; exit 1; }
+
+# Nested sub-package (`outer/src/pion.toml`) must NOT be owned/linted by `outer`.
+OUTER_PKG="$TMP_DIR/outer_pkg"
+mkdir -p "$OUTER_PKG/src"
+wf > "$OUTER_PKG/pion.toml" <<'EOF'
+[package]
+name = "outer_pkg"
+version = "0.1.0"
+EOF
+wf > "$OUTER_PKG/lib.pion" <<'EOF'
+pub fn outer_ok() -> Int {
+  1
+}
+EOF
+wf > "$OUTER_PKG/src/pion.toml" <<'EOF'
+[package]
+name = "nested_pkg"
+version = "0.1.0"
+EOF
+wf > "$OUTER_PKG/src/nested.pion" <<'EOF'
+pub fn nested_dirty() -> Int {
+  let mut unused_mut = 7
+  unused_mut
+}
+EOF
+OUTER_OUT="$("$PIONC" lint --json "$OUTER_PKG")"
+[ "$OUTER_OUT" = '{"ok":true,"diagnostics":[]}' ] || { echo "FAIL: nested src/pion.toml leaked into outer lint: $OUTER_OUT" >&2; exit 1; }
+
+# E_* diagnostics on symlink targets must also strip non-committable edits.
+SYM_E_REAL="$TMP_DIR/sym_e_real.pion"
+wf > "$SYM_E_REAL" <<'EOF'
+pub fn bad() -> Int {
+  let x = 1
+  x = 2
+  x
+}
+EOF
+SYM_E_LINK="$TMP_DIR/sym_e_link.pion"
+ln -s "$SYM_E_REAL" "$SYM_E_LINK"
+set +e
+SYM_E_OUT="$("$PIONC" lint --json "$SYM_E_LINK")"
+SYM_E_RC=$?
+set -e
+[ "$SYM_E_RC" -ne 0 ] || { echo "FAIL: expected E_* on sym_e_link" >&2; exit 1; }
+printf '%s' "$SYM_E_OUT" | grep -q '"code":"E_TYPE_MISMATCH"' || { echo "FAIL: missing E_TYPE_MISMATCH: $SYM_E_OUT" >&2; exit 1; }
+if printf '%s' "$SYM_E_OUT" | grep -q '"edits"'; then
+  echo "FAIL: E_* on symlink must strip edits: $SYM_E_OUT" >&2
+  exit 1
+fi
+
+# Symlink caller regression: main calling a function defined in an out-of-package symlink must
+# type-check identically to `pionc check` (0 spurious E_*) while not linting the symlink.
+SYM_CALL_OUTSIDE="$TMP_DIR/sym_call_outside.pion"
+wf > "$SYM_CALL_OUTSIDE" <<'EOF'
+pub fn leaked() -> Int {
+  let mut unused_outside = 7
+  unused_outside
+}
+EOF
+SYM_CALL_PKG="$TMP_DIR/sym_call_pkg"
+mkdir -p "$SYM_CALL_PKG/src"
+wf > "$SYM_CALL_PKG/pion.toml" <<'EOF'
+[package]
+name = "sym_call_pkg"
+version = "0.1.0"
+EOF
+ln -s "$SYM_CALL_OUTSIDE" "$SYM_CALL_PKG/src/leak.pion"
+wf > "$SYM_CALL_PKG/src/main.pion" <<'EOF'
+pub fn main() -> Int {
+  leaked()
+}
+EOF
+"$PIONC" check "$SYM_CALL_PKG" >/dev/null
+SYM_CALL_OUT="$("$PIONC" lint --json "$SYM_CALL_PKG")"
+[ "$SYM_CALL_OUT" = '{"ok":true,"diagnostics":[]}' ] || { echo "FAIL: symlink caller regression: $SYM_CALL_OUT" >&2; exit 1; }
+
+# Nested sub-package caller regression: outer/lib.pion calling nested `src/nested.pion` (when `src/pion.toml`
+# exists) must type-check identically to `pionc check` (0 spurious E_*) without linting nested.
+OUTER_CALL_PKG="$TMP_DIR/outer_call_pkg"
+mkdir -p "$OUTER_CALL_PKG/src"
+wf > "$OUTER_CALL_PKG/pion.toml" <<'EOF'
+[package]
+name = "outer_call_pkg"
+version = "0.1.0"
+EOF
+wf > "$OUTER_CALL_PKG/lib.pion" <<'EOF'
+pub fn outer_ok() -> Int {
+  nested_dirty()
+}
+EOF
+wf > "$OUTER_CALL_PKG/src/pion.toml" <<'EOF'
+[package]
+name = "nested_call_pkg"
+version = "0.1.0"
+EOF
+wf > "$OUTER_CALL_PKG/src/nested.pion" <<'EOF'
+pub fn nested_dirty() -> Int {
+  let mut unused_mut = 7
+  unused_mut
+}
+EOF
+"$PIONC" check "$OUTER_CALL_PKG" >/dev/null
+OUTER_CALL_OUT="$("$PIONC" lint --json "$OUTER_CALL_PKG")"
+[ "$OUTER_CALL_OUT" = '{"ok":true,"diagnostics":[]}' ] || { echo "FAIL: nested caller regression: $OUTER_CALL_OUT" >&2; exit 1; }
+
+# Normal writable package file with E_TYPE_MISMATCH must retain machine edits.
+OWN_E_PKG="$TMP_DIR/own_e_pkg"
+mkdir -p "$OWN_E_PKG/src"
+wf > "$OWN_E_PKG/pion.toml" <<'EOF'
+[package]
+name = "own_e_pkg"
+version = "0.1.0"
+EOF
+wf > "$OWN_E_PKG/src/main.pion" <<'EOF'
+pub fn bad() -> Int {
+  let x = 1
+  x = 2
+  x
+}
+EOF
+set +e
+OWN_E_OUT="$("$PIONC" lint --json "$OWN_E_PKG")"
+OWN_E_RC=$?
+set -e
+[ "$OWN_E_RC" -ne 0 ] || { echo "FAIL: expected E_* on own_e_pkg" >&2; exit 1; }
+printf '%s' "$OWN_E_OUT" | grep -q '"code":"E_TYPE_MISMATCH"' || { echo "FAIL: missing E_TYPE_MISMATCH on own_e_pkg: $OWN_E_OUT" >&2; exit 1; }
+printf '%s' "$OWN_E_OUT" | grep -q '"edits":\[{' || { echo "FAIL: writable package file lost E_* machine edits: $OWN_E_OUT" >&2; exit 1; }
+
+# Cross-target `[targets]` safety: all 3 counterexamples must still pass
+# `pionc check --target wasm32` after host `pionc lint --fix`.
+# Case 1: host-only file (no inactive target file) + shared caller with local `Box::num()`
+#         where wasm dep has conflicting signature.
+CT1_DIR="$TMP_DIR/ct1"
+mkdir -p "$CT1_DIR/dep/src" "$CT1_DIR/app/src"
+wf > "$CT1_DIR/dep/pion.toml" <<'EOF'
+[package]
+name = "dep"
+version = "0.1.0"
+
+[targets]
+"src/native.pion" = ["native"]
+"src/wasm.pion" = ["wasm32"]
+EOF
+wf > "$CT1_DIR/dep/src/native.pion" <<'EOF'
+pub fn num() -> Int { 1 }
+EOF
+wf > "$CT1_DIR/dep/src/wasm.pion" <<'EOF'
+pub fn num() -> String { "one" }
+EOF
+wf > "$CT1_DIR/app/pion.toml" <<'EOF'
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+dep = { path = "../dep" }
+
+[targets]
+"src/host.pion" = ["native"]
+EOF
+wf > "$CT1_DIR/app/src/host.pion" <<'EOF'
+import "dep" as Box
+
+pub fn host_fn() -> Int { Box::num() }
+EOF
+wf > "$CT1_DIR/app/src/caller.pion" <<'EOF'
+pub struct Box { v : Int }
+pub fn Box::num() -> Int { 2 }
+pub fn call_num() -> Int { Box::num() }
+EOF
+"$PIONC" check "$CT1_DIR/app" >/dev/null
+"$PIONC" check --target wasm32 "$CT1_DIR/app" >/dev/null
+set +e
+"$PIONC" lint --fix --json "$CT1_DIR/app" >/dev/null
+set -e
+"$PIONC" check "$CT1_DIR/app" >/dev/null
+"$PIONC" check --target wasm32 "$CT1_DIR/app" >/dev/null
+
+# Case 2: unconditional `one as Box` + wasm `two as Box` + shared caller.
+CT2_DIR="$TMP_DIR/ct2"
+mkdir -p "$CT2_DIR/one/src" "$CT2_DIR/two/src" "$CT2_DIR/app/src"
+wf > "$CT2_DIR/one/pion.toml" <<'EOF'
+[package]
+name = "one"
+version = "0.1.0"
+EOF
+wf > "$CT2_DIR/one/src/lib.pion" <<'EOF'
+pub fn num() -> Int { 1 }
+EOF
+wf > "$CT2_DIR/two/pion.toml" <<'EOF'
+[package]
+name = "two"
+version = "0.1.0"
+EOF
+wf > "$CT2_DIR/two/src/lib.pion" <<'EOF'
+pub fn num() -> String { "two" }
+EOF
+wf > "$CT2_DIR/app/pion.toml" <<'EOF'
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+one = { path = "../one" }
+two = { path = "../two" }
+
+[targets]
+"src/native.pion" = ["native"]
+"src/wasm.pion" = ["wasm32"]
+EOF
+wf > "$CT2_DIR/app/src/native.pion" <<'EOF'
+import "one" as Box
+
+pub fn accept(x : Int) -> Int { x }
+EOF
+wf > "$CT2_DIR/app/src/wasm.pion" <<'EOF'
+import "two" as Box
+
+pub fn accept(x : String) -> Int { x.length() }
+EOF
+wf > "$CT2_DIR/app/src/caller.pion" <<'EOF'
+pub fn call_it() -> Int { accept(Box::num()) }
+EOF
+"$PIONC" check "$CT2_DIR/app" >/dev/null
+"$PIONC" check --target wasm32 "$CT2_DIR/app" >/dev/null
+set +e
+"$PIONC" lint --fix --json "$CT2_DIR/app" >/dev/null
+set -e
+"$PIONC" check "$CT2_DIR/app" >/dev/null
+"$PIONC" check --target wasm32 "$CT2_DIR/app" >/dev/null
+
+# Case 3: shared caller `let mut s; s.call()` where native takes `self` and wasm takes `mut self`.
+CT3_DIR="$TMP_DIR/ct3"
+mkdir -p "$CT3_DIR/dep/src" "$CT3_DIR/app/src"
+wf > "$CT3_DIR/dep/pion.toml" <<'EOF'
+[package]
+name = "dep"
+version = "0.1.0"
+
+[targets]
+"src/native.pion" = ["native"]
+"src/wasm.pion" = ["wasm32"]
+EOF
+wf > "$CT3_DIR/dep/src/native.pion" <<'EOF'
+pub struct State { mut v : Int }
+pub fn State::mk() -> State { State::{ v: 1 } }
+pub fn State::call(self : State) -> Int { self.v }
+EOF
+wf > "$CT3_DIR/dep/src/wasm.pion" <<'EOF'
+pub struct State { mut v : Int }
+pub fn State::mk() -> State { State::{ v: 1 } }
+pub fn State::call(mut self : State) -> Int {
+  self.v = self.v + 1
+  self.v
+}
+EOF
+wf > "$CT3_DIR/app/pion.toml" <<'EOF'
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+dep = { path = "../dep" }
+EOF
+wf > "$CT3_DIR/app/src/caller.pion" <<'EOF'
+import "dep"
+
+pub fn run() -> Int {
+  let mut s = dep::State::mk()
+  s.call()
+}
+EOF
+"$PIONC" check "$CT3_DIR/app" >/dev/null
+"$PIONC" check --target wasm32 "$CT3_DIR/app" >/dev/null
+CT3_OUT="$("$PIONC" lint --fix --json "$CT3_DIR/app")"
+printf '%s' "$CT3_OUT" | grep -q '"ok":true' || { echo "FAIL: CT3 cross-target mut self should lint clean: $CT3_OUT" >&2; exit 1; }
+"$PIONC" check "$CT3_DIR/app" >/dev/null
+"$PIONC" check --target wasm32 "$CT3_DIR/app" >/dev/null
+
+# Lockfile read-only guarantee: `pionc lint` and `pionc lint --fix` must NEVER create or modify `pion.lock`.
+GIT_DEP="$TMP_DIR/git_dep_repo"
+mkdir -p "$GIT_DEP/src"
+wf > "$GIT_DEP/pion.toml" <<'EOF'
+[package]
+name = "git_dep"
+version = "0.1.0"
+EOF
+wf > "$GIT_DEP/src/lib.pion" <<'EOF'
+pub fn answer() -> Int { 42 }
+EOF
+git -C "$GIT_DEP" init -q
+git -C "$GIT_DEP" config user.name "Test"
+git -C "$GIT_DEP" config user.email "test@example.com"
+git -C "$GIT_DEP" add -A
+git -C "$GIT_DEP" commit -q -m "init"
+
+GIT_APP="$TMP_DIR/git_app"
+mkdir -p "$GIT_APP/src"
+wf > "$GIT_APP/pion.toml" <<EOF
+[package]
+name = "git_app"
+version = "0.1.0"
+
+[dependencies]
+git_dep = { git = "file://$GIT_DEP" }
+EOF
+wf > "$GIT_APP/src/main.pion" <<'EOF'
+import "git_dep"
+
+pub fn main() -> Int {
+  let x = git_dep::answer()
+  x = 1
+  x
+}
+EOF
+set +e
+"$PIONC" lint --fix --json "$GIT_APP" >/dev/null
+set -e
+if [ -e "$GIT_APP/pion.lock" ]; then
+  echo "FAIL: pionc lint --fix created pion.lock!" >&2
+  exit 1
+fi
+set +e
+"$PIONC" lint --json "$GIT_APP" >/dev/null
+set -e
+if [ -e "$GIT_APP/pion.lock" ]; then
+  echo "FAIL: pionc lint created pion.lock!" >&2
+  exit 1
+fi
+
+# Nested manifest ownership transition + deterministic lock-synchronized
+# concurrent ownership change during `pionc lint --fix`.
+# (a) Two-state ownership comparison: without `outer/src/pion.toml` -> L_UNUSED_MUT + 1 edit;
+#     with `outer/src/pion.toml` added (zero source or `.pion` list change) -> ok:true, diagnostics:[].
+NEST_SYNC_PKG="$TMP_DIR/nest_sync_pkg"
+mkdir -p "$NEST_SYNC_PKG/src"
+wf > "$NEST_SYNC_PKG/pion.toml" <<'EOF'
+[package]
+name = "nest_sync_pkg"
+version = "0.1.0"
+EOF
+wf > "$NEST_SYNC_PKG/lib.pion" <<'EOF'
+pub fn call_f() -> Int {
+  nested_f()
+}
+EOF
+wf > "$NEST_SYNC_PKG/src/f.pion" <<'EOF'
+pub fn nested_f() -> Int {
+  let mut x = 1
+  x
+}
+EOF
+set +e
+NEST_BEFORE_OUT="$("$PIONC" lint --json "$NEST_SYNC_PKG")"
+NEST_BEFORE_RC=$?
+set -e
+[ "$NEST_BEFORE_RC" -eq 1 ] || { echo "FAIL: expected L_UNUSED_MUT before src/pion.toml: $NEST_BEFORE_OUT" >&2; exit 1; }
+printf '%s' "$NEST_BEFORE_OUT" | grep -q '"code":"L_UNUSED_MUT"' || { echo "FAIL: missing L_UNUSED_MUT: $NEST_BEFORE_OUT" >&2; exit 1; }
+printf '%s' "$NEST_BEFORE_OUT" | grep -q '"edits":\[{' || { echo "FAIL: missing edit before src/pion.toml: $NEST_BEFORE_OUT" >&2; exit 1; }
+
+wf > "$NEST_SYNC_PKG/src/pion.toml" <<'EOF'
+[package]
+name = "nested_sub"
+version = "0.1.0"
+EOF
+NEST_AFTER_OUT="$("$PIONC" lint --json "$NEST_SYNC_PKG")"
+[ "$NEST_AFTER_OUT" = '{"ok":true,"diagnostics":[]}' ] || { echo "FAIL: expected clean outer lint after src/pion.toml: $NEST_AFTER_OUT" >&2; exit 1; }
+rm -f "$NEST_SYNC_PKG/src/pion.toml"
+
+# (b) Deterministic lock-synchronized concurrent `src/pion.toml` creation (zero sleep race):
+#     hold LOCK_EX on an isolated `PION_CACHE_DIR/lint-fix.lock`, wait until `pionc` opens
+#     `lint-fix.lock` (meaning all eval rounds & final_ev finished and it is blocked on flock),
+#     then create `src/pion.toml` (leaving `.pion` files untouched) and release LOCK_EX.
+NEST_LOCK_CACHE="$TMP_DIR/nest_lock_cache"
+mkdir -p "$NEST_LOCK_CACHE"
+python3 -S - "$PIONC" "$NEST_SYNC_PKG" "$NEST_LOCK_CACHE" <<'PYEOF'
+import fcntl, json, os, subprocess, sys, time
+
+pionc, pkg_dir, cache_dir = sys.argv[1], sys.argv[2], sys.argv[3]
+lock_path = os.path.join(cache_dir, "lint-fix.lock")
+src_f = os.path.join(pkg_dir, "src", "f.pion")
+orig_f = open(src_f, "r", encoding="utf-8").read()
+
+def proc_has_lock_open(pid, target_path):
+    real_target = os.path.realpath(target_path)
+    fd_dir = f"/proc/{pid}/fd"
+    if os.path.isdir(fd_dir):
+        try:
+            for name in os.listdir(fd_dir):
+                try:
+                    if os.path.realpath(os.readlink(os.path.join(fd_dir, name))) == real_target:
+                        return True
+                except OSError:
+                    pass
+        except OSError:
+            pass
+        return False
+    # macOS fallback via lsof
+    try:
+        res = subprocess.run(
+            ["lsof", "-Fn", "-p", str(pid)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=5,
+        )
+        return os.path.basename(target_path) in res.stdout
+    except Exception:
+        return False
+
+lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o644)
+proc = None
+try:
+    fcntl.flock(lock_fd, fcntl.LOCK_EX)
+    env = os.environ.copy()
+    env["PION_CACHE_DIR"] = cache_dir
+    proc = subprocess.Popen(
+        [pionc, "lint", "--fix", "--json", pkg_dir],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+    )
+    deadline = time.monotonic() + 30.0
+    opened = False
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            out, err = proc.communicate()
+            raise AssertionError(f"pionc exited early before waiting on lock: rc={proc.returncode} out={out} err={err}")
+        if proc_has_lock_open(proc.pid, lock_path):
+            opened = True
+            break
+        time.sleep(0.01)
+    assert opened, "timed out waiting for pionc to block on lint-fix.lock"
+
+    # Mutate ONLY ownership by creating nested `src/pion.toml` (zero `.pion` changes).
+    with open(os.path.join(pkg_dir, "src", "pion.toml"), "w", encoding="utf-8") as mf:
+        mf.write('[package]\nname = "nested_sub"\nversion = "0.1.0"\n')
+
+    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+    out, err = proc.communicate(timeout=30)
+    assert proc.returncode == 1, f"expected exit 1 on concurrent ownership change, got {proc.returncode}: out={out} err={err}"
+    d = json.loads(out)
+    assert d.get("ok") is False, f"expected ok:false, got {d}"
+    assert d.get("fixed") == 0, f"expected fixed:0, got {d}"
+    assert d.get("files") == [], f"expected files:[], got {d}"
+    assert d.get("diagnostics") == [], f"expected diagnostics:[], got {d}"
+    assert isinstance(d.get("error"), str) and len(d["error"]) > 0, f"expected non-empty error, got {d}"
+    after_f = open(src_f, "r", encoding="utf-8").read()
+    assert after_f == orig_f, f"src/f.pion was modified despite concurrent ownership change!\nBEFORE:\n{orig_f}\nAFTER:\n{after_f}"
+finally:
+    if proc is not None and proc.poll() is None:
+        proc.kill()
+        proc.wait()
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+    except OSError:
+        pass
+    os.close(lock_fd)
+PYEOF
+
+# 11b. L_RC_CLOSURE_CYCLE: reports exact cycle on multiline push & Ref cell, 0 false positives on shadowing,
+#      and --fix leaves the file untouched (no machine edit).
+RC_DIR="$TMP_DIR/rc_cycle_pkg"
+mkdir -p "$RC_DIR/src"
+wf > "$RC_DIR/pion.toml" <<'EOF'
+[package]
+name = "rc_cycle_pkg"
+version = "0.1.0"
+EOF
+wf > "$RC_DIR/src/lib.pion" <<'EOF'
+struct Cell[T] {
+  mut v : T
+}
+
+pub fn leaky_and_clean() -> Int {
+  let step : Array[() -> Unit] = []
+  step.push(
+    fn() -> Unit {
+      let _ = step.length()
+    },
+  )
+  let c = Cell::{ v: fn() -> Unit { () } }
+  c.v = fn() -> Unit { (c.v)() }
+  let clean : Array[() -> Unit] = []
+  clean.push(fn() -> Unit {
+    let clean = [1]
+    let _ = clean.length()
+  })
+  step.length() + clean.length()
+}
+EOF
+RC_HASH_BEFORE="$(file_sha256 "$RC_DIR/src/lib.pion")"
+set +e
+RC_LINT_OUT="$("$PIONC" lint --json "$RC_DIR")"
+RC_LINT_RC=$?
+RC_FIX_OUT="$("$PIONC" lint --fix --json "$RC_DIR")"
+RC_FIX_RC=$?
+set -e
+[ "$RC_LINT_RC" -eq 1 ] || { echo "FAIL: expected rc=1 for L_RC_CLOSURE_CYCLE, got $RC_LINT_RC: $RC_LINT_OUT" >&2; exit 1; }
+[ "$RC_FIX_RC" -eq 1 ] || { echo "FAIL: expected --fix rc=1 with remaining L_RC_CLOSURE_CYCLE, got $RC_FIX_RC: $RC_FIX_OUT" >&2; exit 1; }
+RC_HASH_AFTER="$(file_sha256 "$RC_DIR/src/lib.pion")"
+[ "$RC_HASH_BEFORE" = "$RC_HASH_AFTER" ] || { echo "FAIL: --fix must not modify file for non-fixable L_RC_CLOSURE_CYCLE!" >&2; exit 1; }
+python3 -S - "$RC_LINT_OUT" "$RC_FIX_OUT" <<'PYEOF'
+import json, sys
+d = json.loads(sys.argv[1])
+f = json.loads(sys.argv[2])
+rc_diags = [x for x in d["diagnostics"] if x["code"] == "L_RC_CLOSURE_CYCLE"]
+assert len(rc_diags) == 2, f"expected exactly 2 L_RC_CLOSURE_CYCLE diagnostics, got: {d}"
+assert all(len(x.get("edits", [])) == 0 for x in rc_diags), f"unexpected edits on L_RC_CLOSURE_CYCLE: {rc_diags}"
+assert f["fixed"] == 0 and f["files"] == [], f"expected 0 --fix writes, got: {f}"
+PYEOF
+
+# 12. Real examples/ packages lint clean, and strict dynamic dogfood check explicitly
+#     including all `compiler/src/core/*.pion` (including `lint*_test.pion`) together with
+#     `compiler/src/cli/*.pion` (one compilation unit with core; step 13 reuses the JSON).
+for EX in examples/text_stats examples/http_loopback; do
+  EX_OUT="$("$PIONC" lint --json "$ROOT_DIR/$EX")"
+  [ "$EX_OUT" = '{"ok":true,"diagnostics":[]}' ] || { echo "FAIL: pionc lint $EX -> $EX_OUT" >&2; exit 1; }
+done
+set +e
+CORE_LINT_OUT="$("$PIONC" lint --json "$ROOT_DIR/compiler/src/core"/*.pion "$ROOT_DIR/compiler/src/cli"/*.pion)"
+CORE_LINT_RC=$?
+set -e
+if [ "$CORE_LINT_RC" -ne 0 ] && [ "$CORE_LINT_RC" -ne 1 ]; then
+  echo "FAIL: unexpected exit code $CORE_LINT_RC from core dogfood lint" >&2
+  exit 1
+fi
+# Pass the dogfood JSON through a file: it can exceed the per-argument limit (128 KiB on Linux).
+printf '%s' "$CORE_LINT_OUT" > "$TMP_DIR/core_lint.json"
+python3 -S - "$TMP_DIR/core_lint.json" "$ROOT_DIR/compiler/src/core" "$CORE_LINT_RC" <<'PYEOF'
+import glob, json, os, sys
+with open(sys.argv[1]) as f:
+    d = json.load(f)
+rc = int(sys.argv[3])
+assert "error" not in d, f"unexpected error field in core dogfood JSON: {d}"
+assert isinstance(d.get("ok"), bool), f"missing/non-bool ok in core dogfood JSON: {d}"
+assert isinstance(d.get("diagnostics"), list), f"missing diagnostics array in core dogfood JSON: {d}"
+diags = d["diagnostics"]
+if rc == 0:
+    assert d["ok"] is True and len(diags) == 0, f"rc=0 mismatch: {d}"
+else:
+    assert rc == 1 and d["ok"] is False and len(diags) > 0, f"rc={rc} mismatch: {d}"
+e_diags = [x for x in diags if str(x.get("code", "")).startswith("E_")]
+if e_diags:
+    print("FAIL: unexpected E_* diagnostics in core/*.pion dogfood:", e_diags, file=sys.stderr)
+    sys.exit(1)
+lint_files = {os.path.basename(p) for p in glob.glob(os.path.join(sys.argv[2], "lint*.pion"))}
+assert len(lint_files) >= 2 and "lint.pion" in lint_files and "lint_test.pion" in lint_files, f"expected lint*.pion files, got {lint_files}"
+bad = [x for x in diags if os.path.basename(x.get("file", "")) in lint_files]
+if bad:
+    print("FAIL: dogfood diagnostics on lint*.pion:", bad, file=sys.stderr)
+    sys.exit(1)
+PYEOF
+
+# 13. Release-stripped side effects stay out of the tree: `--release` removes
+#     `debug_assert`, so a side effect inside one (`L_DEBUG_ASSERT_SIDE_EFFECT`) silently
+#     changes what release builds and release-mode tests do. Every package under std/ (nested E2E apps and tests
+#     included) and compiler/src/{core,cli} (step 12's JSON) must report 0 hits, and a
+#     fixture checks both World IO and mutation of a caller-owned variable.
+DA_NEG="$TMP_DIR/da_neg"
+mkdir -p "$DA_NEG/src"
+wf > "$DA_NEG/pion.toml" <<'EOF'
+[package]
+name = "da_neg"
+version = "0.1.0"
+EOF
+wf > "$DA_NEG/src/lib.pion" <<'EOF'
+pub fn answer() -> Int {
+  42
+}
+
+pub fn bump(mut n : Int) -> Bool {
+  n += 1
+  true
+}
+EOF
+wf > "$DA_NEG/src/lib_test.pion" <<'EOF'
+test "injected release-stripped side effects" (w : World) {
+  debug_assert(answer() == 42, "pure check stays allowed")
+  debug_assert(fs_write(w, "/nonexistent-dir/da_neg", "x").is_ok(), "write skipped by --release")
+  let mut n = 0
+  debug_assert(bump(mut n), "mutation skipped by --release")
+}
+EOF
+python3 -S - "$PIONC" "$ROOT_DIR" "$TMP_DIR/core_lint.json" "$CORE_LINT_RC" "$DA_NEG" <<'PYEOF'
+import concurrent.futures, glob, json, os, subprocess, sys
+pionc, root, core_json, core_rc, neg = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), sys.argv[5]
+CODE = "L_DEBUG_ASSERT_SIDE_EFFECT"
+
+def hits(label, rc, text):
+    if rc not in (0, 1):
+        sys.exit(f"FAIL: pionc lint {label} exited {rc}: {text[:2000]}")
+    try:
+        d = json.loads(text)
+    except ValueError as e:
+        sys.exit(f"FAIL: pionc lint {label} printed non-JSON ({e}): {text[:2000]}")
+    diags = d.get("diagnostics")
+    if not isinstance(diags, list):
+        sys.exit(f"FAIL: pionc lint {label}: no diagnostics array: {text[:2000]}")
+    errs = [x for x in diags if str(x.get("code", "")).startswith("E_")]
+    if errs:
+        # E_* stops lint before its rules run, so 0 hits would prove nothing.
+        sys.exit(f"FAIL: pionc lint {label} reported E_* (rules did not run): {errs[:5]}")
+    return [x for x in diags if x.get("code") == CODE]
+
+def lint(path):
+    p = subprocess.run([pionc, "lint", "--json", path], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    return path, p.returncode, p.stdout + p.stderr
+
+pkgs = sorted(os.path.dirname(t) for t in glob.glob(os.path.join(root, "std", "**", "pion.toml"), recursive=True))
+if len(pkgs) < 10 or os.path.join(root, "std", "fs", "e2e", "app") not in pkgs:
+    sys.exit(f"FAIL: expected std packages including nested E2E apps, got {pkgs}")
+with concurrent.futures.ThreadPoolExecutor(max_workers=min(os.cpu_count() or 1, 8)) as ex:
+    results = list(ex.map(lint, pkgs + [neg]))
+neg_res = results.pop()
+with open(core_json) as f:
+    results.append(("compiler/src/{core,cli}", core_rc, f.read()))
+found = []
+for label, rc, text in results:
+    found += hits(os.path.relpath(label, root) if label.startswith(root) else label, rc, text)
+if found:
+    for x in found:
+        print(f"FAIL: {CODE} {os.path.relpath(x.get('file', ''), root)}:{x.get('line')}: {x.get('message', '')}", file=sys.stderr)
+    sys.exit(f"FAIL: {len(found)} {CODE} hit(s) in std/* or compiler/src: bind the side effect with `let` before the debug_assert")
+neg_lines = sorted(x.get("line") for x in hits("da_neg", neg_res[1], neg_res[2]))
+if neg_res[1] != 1 or neg_lines != [3, 5]:
+    sys.exit(f"FAIL: expected {CODE} on da_neg lib_test.pion lines 3 and 5, got {neg_lines} (rc={neg_res[1]}): {neg_res[2][:2000]}")
+print(f"[PASS] {CODE}: 0 hits in {len(pkgs)} std packages + compiler/src/{{core,cli}}; injected write and mutation caught")
+PYEOF
+
+# 13b. The same rule follows dependency bodies. A warm cache gives lint `.pionstub`s
+#      without bodies and a cold one full bodies: both must report the same lines,
+#      through one and two packages, with two packages of one name told apart, under
+#      `--workspace` too, and never for read-only calls. `net` is
+#      the real std/net.
+DA_X="$TMP_DIR/da_cross"
+mkdir -p "$DA_X/disk" "$DA_X/v1/util" "$DA_X/v2/util" "$DA_X/store" "$DA_X/app"
+wf > "$DA_X/pion.toml" <<'EOF'
+[workspace]
+members = ["disk", "store", "app"]
+EOF
+wf > "$DA_X/disk/pion.toml" <<'EOF'
+[package]
+name = "disk"
+version = "0.1.0"
+EOF
+wf > "$DA_X/disk/lib.pion" <<'EOF'
+pub fn put(w : World, path : String) -> Result[Unit, String] {
+  fs_write(w, path, "x")
+}
+
+pub fn has(w : World, path : String) -> Bool {
+  fs_exists(w, path)
+}
+
+pub fn a() -> Int { 1 }
+
+pub fn b() -> Int { 2 }
+EOF
+for v in v1 v2; do
+  wf > "$DA_X/$v/util/pion.toml" <<EOF
+[package]
+name = "util"
+version = "$([ $v = v1 ] && echo 1.0.0 || echo 2.0.0)"
+EOF
+done
+wf > "$DA_X/v1/util/lib.pion" <<'EOF'
+pub fn touch(w : World, path : String) -> Bool {
+  fs_exists(w, path)
+}
+
+pub fn a() -> Int { 1 }
+
+pub fn b() -> Int { 2 }
+
+pub fn c() -> Int { 3 }
+EOF
+wf > "$DA_X/v2/util/lib.pion" <<'EOF'
+pub fn touch(w : World, path : String) -> Bool {
+  fs_write(w, path, "").is_ok()
+}
+
+pub fn a() -> Int { 1 }
+
+pub fn b() -> Int { 2 }
+
+pub fn c() -> Int { 3 }
+EOF
+wf > "$DA_X/store/pion.toml" <<'EOF'
+[package]
+name = "store"
+version = "0.1.0"
+
+[dependencies]
+disk = { path = "../disk" }
+fs = { std = true }
+EOF
+wf > "$DA_X/store/lib.pion" <<'EOF'
+import "disk"
+import "fs"
+
+pub struct Store {
+  dir : String
+}
+
+pub fn open(dir : String) -> Store {
+  Store::{ dir }
+}
+
+fn id_path(dir : String) -> String {
+  dir + "/id"
+}
+
+pub fn Store::save_identity(self : Store, w : World) -> Result[Unit, String] {
+  disk::put(w, id_path(self.dir))
+}
+
+pub fn Store::has_identity(self : Store, w : World) -> Bool {
+  disk::has(w, id_path(self.dir))
+}
+
+pub fn Store::drop_identity(self : Store, w : World) -> Bool {
+  fs::remove_file(w, id_path(self.dir)).is_ok()
+}
+
+pub fn Store::load_identity(self : Store, w : World) -> Bool {
+  match fs::open_read(w, id_path(self.dir)) {
+    Ok(f) => {
+      let got = fs::read(w, f, 16).is_ok()
+      let _ = fs::close(w, f)
+      got
+    }
+    Err(_) => false
+  }
+}
+EOF
+wf > "$DA_X/app/pion.toml" <<'EOF'
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+disk = { path = "../disk" }
+store = { path = "../store" }
+old = { path = "../v1/util", package = "util" }
+new = { path = "../v2/util", package = "util" }
+net = { std = true }
+EOF
+wf > "$DA_X/app/lib.pion" <<'EOF'
+import "disk"
+import "new"
+import "old"
+import "store"
+
+pub fn answer(w : World) -> Bool {
+  disk::has(w, ".") && new::a() == old::a() && store::open(".").has_identity(w)
+}
+EOF
+wf > "$DA_X/app/lib_test.pion" <<'EOF'
+import "disk"
+import "net"
+import "new"
+import "old"
+import "store"
+
+test "identity" (w : World) {
+  let s = store::open("/nonexistent-dir")
+  debug_assert(disk::put(w, "/nonexistent-dir/a").is_ok(), "one package away")
+  debug_assert(s.save_identity(w).is_ok(), "two packages away")
+  debug_assert(new::touch(w, "/nonexistent-dir/b"), "writes in version 2")
+  debug_assert(s.drop_identity(w), "a standard library write")
+  debug_assert(old::touch(w, "/nonexistent-dir/b"), "reads in version 1")
+  debug_assert(disk::has(w, "/nonexistent-dir/a"))
+  debug_assert(s.has_identity(w))
+  debug_assert(s.load_identity(w), "opens, reads and closes its own handle")
+}
+
+test "poller" (w : World) {
+  match net::poller_new(w) {
+    Ok(p) => {
+      debug_assert(net::poller_add(w, p, 1, net::EV_READ), "watches a descriptor")
+      debug_assert(net::poller_mod(w, p, 1, net::EV_WRITE), "changes what it watches for")
+      debug_assert(net::poller_del(w, p, 1), "stops watching it")
+      debug_assert(net::poller_wait(w, p, 0) >= 0, "takes the events that are ready")
+      debug_assert(!net::poller_is_closed(p), "reads a flag")
+      debug_assert(net::last_os_error(w) == 0, "reads the last error")
+      net::poller_close(w, p)
+    }
+    Err(_) => ()
+  }
+}
+EOF
+python3 -S - "$PIONC" "$DA_X" "$TMP_DIR/da_cross_cache" <<'PYEOF'
+import json, os, subprocess, sys
+pionc, root, cache = sys.argv[1:]
+env = dict(os.environ, PION_CACHE_DIR=cache)
+for label, args in [("cold", ["app"]), ("warm", ["app"]), ("workspace", ["--workspace", "."])]:
+    p = subprocess.run([pionc, "lint", "--json", *args], cwd=root, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        diags = json.loads(p.stdout).get("diagnostics", [])
+    except ValueError:
+        sys.exit(f"FAIL: da_cross {label}: non-JSON output (rc={p.returncode}): {p.stdout[:2000]}{p.stderr[:2000]}")
+    got = sorted((os.path.basename(x.get("file", "")), x.get("line"), x.get("code")) for x in diags)
+    want = [("lib_test.pion", n, "L_DEBUG_ASSERT_SIDE_EFFECT") for n in (9, 10, 11, 12, 22, 23, 24, 25)]
+    if p.returncode != 1 or got != want:
+        sys.exit(f"FAIL: da_cross {label}: expected {want}, got {got} (rc={p.returncode}): {p.stdout[:2000]}{p.stderr[:2000]}")
+print("[PASS] L_DEBUG_ASSERT_SIDE_EFFECT follows dependency bodies: cold, warm and --workspace agree")
+PYEOF
+
+# Cross-target `#derive` provider safety when only dependencies declare `[targets]`:
+# 1) Counterexample 1: deleting `import "b"` (wasm32-only Show provider) would break wasm32.
+DERIVE_DEL="$TMP_DIR/derive_targets_del"
+mkdir -p "$DERIVE_DEL/a" "$DERIVE_DEL/b" "$DERIVE_DEL/app"
+cat > "$DERIVE_DEL/a/pion.toml" <<'EOF'
+[package]
+name = "a"
+version = "0.1.0"
+
+[targets]
+"native.pion" = ["native"]
+"wasm.pion" = ["wasm32"]
+EOF
+cat > "$DERIVE_DEL/a/native.pion" <<'EOF'
+pub trait Show {
+  show(self : Self, sb : StringBuilder) -> Unit
+}
+
+impl Show for Int {
+  fn show(self : Int, sb : StringBuilder) -> Unit {
+    sb.write_string(self.to_string())
+  }
+}
+EOF
+cat > "$DERIVE_DEL/a/wasm.pion" <<'EOF'
+pub fn a_wasm() -> Int {
+  0
+}
+EOF
+cat > "$DERIVE_DEL/b/pion.toml" <<'EOF'
+[package]
+name = "b"
+version = "0.1.0"
+
+[targets]
+"native.pion" = ["native"]
+"wasm.pion" = ["wasm32"]
+EOF
+cat > "$DERIVE_DEL/b/native.pion" <<'EOF'
+pub fn b_native() -> Int {
+  0
+}
+EOF
+cat > "$DERIVE_DEL/b/wasm.pion" <<'EOF'
+pub trait Show {
+  show(self : Self, sb : StringBuilder) -> Unit
+}
+
+impl Show for Int {
+  fn show(self : Int, sb : StringBuilder) -> Unit {
+    sb.write_string(self.to_string())
+  }
+}
+EOF
+cat > "$DERIVE_DEL/app/pion.toml" <<'EOF'
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+a = { path = "../a" }
+b = { path = "../b" }
+EOF
+cat > "$DERIVE_DEL/app/lib.pion" <<'EOF'
+import "a"
+import "b"
+
+#derive(Show)
+pub struct Box {
+  v : Int
+}
+EOF
+set +e
+DD_OUT=$("$PIONC" lint --fix --json "$DERIVE_DEL/app")
+DD_RC=$?
+set -e
+[ "$DD_RC" -eq 1 ] || fail "derive_targets_del: expected lint --fix rc 1, got $DD_RC: $DD_OUT"
+python3 -S - "$DD_OUT" <<'PYEOF'
+import json, sys
+d = json.loads(sys.argv[1])
+if d.get("fixed") != 0:
+    sys.exit(f"FAIL: derive_targets_del expected fixed==0, got {d}")
+unused = [x for x in d.get("diagnostics", []) if x.get("code") == "L_UNUSED_IMPORT"]
+if len(unused) != 1 or unused[0].get("edits"):
+    sys.exit(f"FAIL: derive_targets_del expected unfixed L_UNUSED_IMPORT for b, got {d}")
+PYEOF
+grep -q 'import "b"' "$DERIVE_DEL/app/lib.pion" || fail "derive_targets_del: import \"b\" was deleted"
+"$PIONC" check --target wasm32 "$DERIVE_DEL/app" >/dev/null || fail "derive_targets_del: wasm32 check failed"
+
+# 2) Counterexample 2: inserting `import "c"` (wasm32-only Show provider) into a file
+#    with unconditional Show provider `f` would trigger E_DERIVE_AMBIGUOUS_PROVIDER on wasm32.
+DERIVE_INS="$TMP_DIR/derive_targets_ins"
+mkdir -p "$DERIVE_INS/f" "$DERIVE_INS/c" "$DERIVE_INS/app"
+cat > "$DERIVE_INS/f/pion.toml" <<'EOF'
+[package]
+name = "f"
+version = "0.1.0"
+EOF
+cat > "$DERIVE_INS/f/lib.pion" <<'EOF'
+pub trait Show {
+  show(self : Self, sb : StringBuilder) -> Unit
+}
+
+impl Show for Int {
+  fn show(self : Int, sb : StringBuilder) -> Unit {
+    sb.write_string(self.to_string())
+  }
+}
+EOF
+cat > "$DERIVE_INS/c/pion.toml" <<'EOF'
+[package]
+name = "c"
+version = "0.1.0"
+
+[targets]
+"native.pion" = ["native"]
+"wasm.pion" = ["wasm32"]
+EOF
+cat > "$DERIVE_INS/c/native.pion" <<'EOF'
+pub fn num() -> Int {
+  1
+}
+EOF
+cat > "$DERIVE_INS/c/wasm.pion" <<'EOF'
+pub fn num() -> Int {
+  1
+}
+
+pub trait Show {
+  show(self : Self, sb : StringBuilder) -> Unit
+}
+
+impl Show for Int {
+  fn show(self : Int, sb : StringBuilder) -> Unit {
+    sb.write_string(self.to_string())
+  }
+}
+EOF
+cat > "$DERIVE_INS/app/pion.toml" <<'EOF'
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+f = { path = "../f" }
+c = { path = "../c" }
+EOF
+cat > "$DERIVE_INS/app/a.pion" <<'EOF'
+import "f"
+
+#derive(Show)
+pub struct Box {
+  v : Int
+}
+
+pub fn run() -> Int {
+  c::num()
+}
+EOF
+cat > "$DERIVE_INS/app/b.pion" <<'EOF'
+import "c"
+
+pub fn keep() -> Int {
+  c::num()
+}
+EOF
+set +e
+DI_OUT=$("$PIONC" lint --fix --json "$DERIVE_INS/app")
+DI_RC=$?
+set -e
+[ "$DI_RC" -eq 1 ] || fail "derive_targets_ins: expected lint --fix rc 1, got $DI_RC: $DI_OUT"
+python3 -S - "$DI_OUT" <<'PYEOF'
+import json, sys
+d = json.loads(sys.argv[1])
+if d.get("fixed") != 0:
+    sys.exit(f"FAIL: derive_targets_ins expected fixed==0, got {d}")
+imp = [x for x in d.get("diagnostics", []) if x.get("code") == "L_IMPLICIT_IMPORT"]
+if len(imp) != 1 or imp[0].get("edits"):
+    sys.exit(f"FAIL: derive_targets_ins expected unfixed L_IMPLICIT_IMPORT for c, got {d}")
+PYEOF
+if grep -q 'import "c"' "$DERIVE_INS/app/a.pion"; then
+  fail "derive_targets_ins: import \"c\" was inserted into a.pion"
+fi
+"$PIONC" check --target wasm32 "$DERIVE_INS/app" >/dev/null || fail "derive_targets_ins: wasm32 check failed"
+
+# 3) Positive case: `[targets]` dep `d` has no derive provider traits (like std/os),
+#    so a `#derive(Show)` file still auto-inserts implicit `import "d"` and removes
+#    another unused `import "d"`.
+DERIVE_POS="$TMP_DIR/derive_targets_pos"
+mkdir -p "$DERIVE_POS/f" "$DERIVE_POS/d" "$DERIVE_POS/app"
+cat > "$DERIVE_POS/f/pion.toml" <<'EOF'
+[package]
+name = "f"
+version = "0.1.0"
+EOF
+cat > "$DERIVE_POS/f/lib.pion" <<'EOF'
+pub trait Show {
+  show(self : Self, sb : StringBuilder) -> Unit
+}
+
+impl Show for Int {
+  fn show(self : Int, sb : StringBuilder) -> Unit {
+    sb.write_string(self.to_string())
+  }
+}
+EOF
+cat > "$DERIVE_POS/d/pion.toml" <<'EOF'
+[package]
+name = "d"
+version = "0.1.0"
+
+[targets]
+"native.pion" = ["native"]
+"wasm.pion" = ["wasm32"]
+EOF
+cat > "$DERIVE_POS/d/native.pion" <<'EOF'
+pub fn num() -> Int {
+  1
+}
+EOF
+cat > "$DERIVE_POS/d/wasm.pion" <<'EOF'
+pub fn num() -> Int {
+  1
+}
+EOF
+cat > "$DERIVE_POS/app/pion.toml" <<'EOF'
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+f = { path = "../f" }
+d = { path = "../d" }
+EOF
+cat > "$DERIVE_POS/app/a.pion" <<'EOF'
+import "f"
+
+#derive(Show)
+pub struct Box {
+  v : Int
+}
+
+pub fn run() -> Int {
+  d::num()
+}
+EOF
+cat > "$DERIVE_POS/app/b.pion" <<'EOF'
+import "d"
+
+pub fn keep() -> Int {
+  0
+}
+EOF
+DP_OUT=$("$PIONC" lint --fix --json "$DERIVE_POS/app") || fail "derive_targets_pos: lint --fix failed: $DP_OUT"
+python3 -S - "$DP_OUT" <<'PYEOF'
+import json, sys
+d = json.loads(sys.argv[1])
+if not d.get("ok") or d.get("fixed", 0) != 2:
+    sys.exit(f"FAIL: derive_targets_pos expected ok=true fixed=2, got {d}")
+PYEOF
+grep -q 'import "d"' "$DERIVE_POS/app/a.pion" || fail "derive_targets_pos: expected import \"d\" inserted in a.pion"
+if grep -q 'import "d"' "$DERIVE_POS/app/b.pion"; then
+  fail "derive_targets_pos: expected unused import \"d\" removed from b.pion"
+fi
+"$PIONC" check "$DERIVE_POS/app" >/dev/null || fail "derive_targets_pos: native check failed"
+"$PIONC" check --target wasm32 "$DERIVE_POS/app" >/dev/null || fail "derive_targets_pos: wasm32 check failed"
+
+# Antifootgun rules: L_REMOVE_FRONT_IN_LOOP, L_LOOP_TRANSIENT_BUFFER, L_SILENT_TRY_DISCARD
+AF_POS="$TMP_DIR/af_w23_pos"
+AF_NEG="$TMP_DIR/af_w23_neg"
+mkdir -p "$AF_POS" "$AF_NEG"
+cat > "$AF_POS/pion.toml" <<'EOF'
+[package]
+name = "af_w23_pos"
+version = "0.1.0"
+EOF
+cat > "$AF_POS/main.pion" <<'EOF'
+pub fn drain(xs : Array[Int]) -> Int {
+  let mut sum = 0
+  while xs.length() > 0 {
+    sum += xs.remove(0)
+  }
+  sum
+}
+
+pub fn transient(xs : Array[String]) -> Int {
+  let mut total = 0
+  for x in xs {
+    let sb = StringBuilder()
+    sb.write_string(x)
+    total += sb.to_string().length()
+  }
+  total
+}
+
+pub fn swallow(r : Result[Int, String]) -> Unit {
+  match r {
+    Ok(_) => ()
+    Err(_) => ()
+  }
+}
+EOF
+AF_POS_OUT=$("$PIONC" lint --json "$AF_POS") || true
+python3 -S - "$AF_POS_OUT" <<'PYEOF'
+import json, sys
+d = json.loads(sys.argv[1])
+codes = {x["code"] for x in d.get("diagnostics", [])}
+want = {"L_REMOVE_FRONT_IN_LOOP", "L_LOOP_TRANSIENT_BUFFER", "L_SILENT_TRY_DISCARD"}
+if not want.issubset(codes):
+    sys.exit(f"FAIL: expected {want} in {codes}, full={d}")
+PYEOF
+
+cat > "$AF_NEG/pion.toml" <<'EOF'
+[package]
+name = "af_w23_neg"
+version = "0.1.0"
+EOF
+cat > "$AF_NEG/main.pion" <<'EOF'
+pub fn clean(xs : Array[Int], ys : Array[String], r : Result[Int, String], n : Int) -> Int {
+  let mut sum = 0
+  let mut i = 0
+  while i < xs.length() {
+    if i == 2 {
+      sum += xs.remove(i)
+    }
+    i += 1
+  }
+  for _ in 0..<n {
+    if xs.length() > 0 {
+      sum += xs.remove(0)
+      break
+    }
+  }
+  let sb = StringBuilder()
+  for y in ys {
+    sb.reset()
+    sb.write_string(y)
+    sum += sb.to_string().length()
+  }
+  let _ = r
+  let ok_val = match r {
+    Ok(v) => v
+    Err(_) => 0
+  }
+  sum + ok_val
+}
+EOF
+AF_NEG_OUT=$("$PIONC" lint --json "$AF_NEG") || fail "af_w23_neg: lint failed: $AF_NEG_OUT"
+python3 -S - "$AF_NEG_OUT" <<'PYEOF'
+import json, sys
+d = json.loads(sys.argv[1])
+if not d.get("ok") or d.get("diagnostics"):
+    sys.exit(f"FAIL: af_w23_neg expected clean lint, got {d}")
+PYEOF
+
+# 14. Opt-in diagnostic-only `--rule L_DEBUG_ASSERT_IN_TEST`: unknown/missing rules rejected
+#     (incl. not swallowing flags), default lint zero-impact, accurate scoping (DTest, inline
+#     test, *_test.pion helper, nested debug_assert; never prod fn or bench), zero edits on
+#     --fix (while mandatory rules still fix), manifestless dir discovery (skipping nested
+#     sub-packages), and --workspace manifest member coverage.
+"$PIONC" lint --help | grep -q -- '--rule <code>' || fail "pionc lint --help missing --rule <code>"
+for BAD_ARGS in "--rule BOGUS" "--rule=BOGUS" "--rule" "--rule=" "--rule L_DEBUG_ASSERT_IN_TEST --rule BOGUS"; do
+  set +e
+  # shellcheck disable=SC2086
+  BAD_OUT="$("$PIONC" lint --json $BAD_ARGS "$SINGLE")"
+  BAD_RC=$?
+  set -e
+  [ "$BAD_RC" -ne 0 ] || fail "expected non-zero rc for pionc lint $BAD_ARGS: $BAD_OUT"
+  python3 -S - "$BAD_OUT" "$BAD_ARGS" <<'PYEOF'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d.get("ok") is False, f"{sys.argv[2]}: expected ok=false JSON, got {d}"
+PYEOF
+done
+set +e
+BAD_SPACE_OUT="$("$PIONC" lint --json --rule "L_DEBUG_ASSERT_IN_TEST " "$SINGLE")"
+BAD_SPACE_RC=$?
+SWALLOW_JSON_OUT="$("$PIONC" lint --rule --json)"
+SWALLOW_JSON_RC=$?
+BARE_RULE_OUT="$("$PIONC" lint --json --rule)"
+BARE_RULE_RC=$?
+SWALLOW_FIX_OUT="$("$PIONC" lint --rule --fix --json)"
+SWALLOW_FIX_RC=$?
+BAD_FIX_OUT="$("$PIONC" lint --fix --json --rule BOGUS "$SINGLE")"
+BAD_FIX_RC=$?
+set -e
+[ "$BAD_SPACE_RC" -ne 0 ] || fail "expected non-zero rc for trailing-space --rule: $BAD_SPACE_OUT"
+[ "$SWALLOW_JSON_RC" -ne 0 ] || fail "expected non-zero rc for --rule --json: $SWALLOW_JSON_OUT"
+[ "$BARE_RULE_RC" -ne 0 ] || fail "expected non-zero rc for trailing bare --rule: $BARE_RULE_OUT"
+[ "$SWALLOW_FIX_RC" -ne 0 ] || fail "expected non-zero rc for --rule --fix --json: $SWALLOW_FIX_OUT"
+[ "$BAD_FIX_RC" -ne 0 ] || fail "expected non-zero rc for --fix --rule BOGUS: $BAD_FIX_OUT"
+python3 -S - "$BAD_SPACE_OUT" "$SWALLOW_JSON_OUT" "$BARE_RULE_OUT" "$SWALLOW_FIX_OUT" "$BAD_FIX_OUT" <<'PYEOF'
+import json, sys
+assert json.loads(sys.argv[1]).get("ok") is False, sys.argv[1]
+for raw in sys.argv[2:4]:
+    j = json.loads(raw)
+    assert j.get("ok") is False and "requires a value" in j.get("error", ""), j
+for raw in sys.argv[4:]:
+    d = json.loads(raw)
+    assert d.get("ok") is False and d.get("fixed") == 0 and d.get("files") == [] and d.get("diagnostics") == [], d
+PYEOF
+
+# Manifest package: default silent, opt-in reports inline test + helper + nested (not prod fn / bench),
+# --fix never edits debug_assert while still applying mandatory L_UNUSED_MUT edits.
+DA_OPT="$TMP_DIR/da_opt_pkg"
+mkdir -p "$DA_OPT/src"
+wf > "$DA_OPT/pion.toml" <<'EOF'
+[package]
+name = "da_opt_pkg"
+version = "0.1.0"
+EOF
+wf > "$DA_OPT/src/lib.pion" <<'EOF'
+pub fn double(x : Int) -> Int {
+  let mut y = x * 2
+  debug_assert(y >= 0, "prod")
+  y
+}
+bench "prod bench" {
+  bench_loop {
+    debug_assert(false, "bp")
+  }
+}
+test "inline check" {
+  debug_assert(double(2) == 4, "inline")
+}
+EOF
+wf > "$DA_OPT/src/lib_test.pion" <<'EOF'
+fn helper(x : Int) -> Unit {
+  debug_assert(double(x) == x * 2, "helper")
+}
+bench "test bench" {
+  bench_loop {
+    debug_assert(false, "bt")
+  }
+}
+test "main and nested" {
+  helper(3)
+  debug_assert(true, { debug_assert(false, "inner"); "outer" })
+}
+EOF
+DA_LIB_TEST_ORIG="$(cat "$DA_OPT/src/lib_test.pion")"
+# Default lint ignores debug_assert in tests and reports only mandatory L_UNUSED_MUT.
+set +e
+DA_DEF_OUT="$("$PIONC" lint --json "$DA_OPT")"
+DA_DEF_RC=$?
+set -e
+[ "$DA_DEF_RC" -eq 1 ] || fail "da_opt default lint expected rc=1 (L_UNUSED_MUT): $DA_DEF_OUT"
+python3 -S - "$DA_DEF_OUT" <<'PYEOF'
+import json, sys
+d = json.loads(sys.argv[1])
+codes = [x["code"] for x in d.get("diagnostics", [])]
+assert codes == ["L_UNUSED_MUT"], f"default lint must not emit L_DEBUG_ASSERT_IN_TEST: {d}"
+PYEOF
+# --fix --rule L_DEBUG_ASSERT_IN_TEST fixes L_UNUSED_MUT in src/lib.pion and leaves all debug_assert intact.
+set +e
+DA_FIX_OUT="$("$PIONC" lint --fix --json --rule L_DEBUG_ASSERT_IN_TEST --rule=L_DEBUG_ASSERT_IN_TEST "$DA_OPT")"
+DA_FIX_RC=$?
+set -e
+[ "$DA_FIX_RC" -eq 1 ] || fail "da_opt --fix expected rc=1 with remaining diagnostics: $DA_FIX_OUT"
+python3 -S - "$DA_FIX_OUT" <<'PYEOF'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d.get("fixed") == 1, f"expected fixed=1 (L_UNUSED_MUT only), got {d}"
+diags = d.get("diagnostics", [])
+assert len(diags) == 4, f"expected 4 diagnostic-only findings (inline + helper + outer + inner), got {d}"
+for x in diags:
+    assert x["code"] == "L_DEBUG_ASSERT_IN_TEST" and not x.get("edits"), x
+locs = {(x["file"].split("/")[-1], x["line"]) for x in diags}
+assert locs == {("lib.pion", 12), ("lib_test.pion", 2), ("lib_test.pion", 11)}, locs
+PYEOF
+grep -Fxq '  let y = x * 2' "$DA_OPT/src/lib.pion" || fail "L_UNUSED_MUT was not fixed alongside opt-in rule!"
+grep -Fxq '  debug_assert(y >= 0, "prod")' "$DA_OPT/src/lib.pion" || fail "prod debug_assert was modified!"
+grep -Fxq '  debug_assert(double(2) == 4, "inline")' "$DA_OPT/src/lib.pion" || fail "inline debug_assert was modified!"
+[ "$(cat "$DA_OPT/src/lib_test.pion")" = "$DA_LIB_TEST_ORIG" ] || fail "lib_test.pion was modified by diagnostic-only rule!"
+
+# Second --fix run must be a no-op (fixed: 0).
+set +e
+DA_FIX2_OUT="$("$PIONC" lint --fix --json --rule L_DEBUG_ASSERT_IN_TEST "$DA_OPT")"
+DA_FIX2_RC=$?
+set -e
+[ "$DA_FIX2_RC" -eq 1 ] || fail "da_opt second --fix expected rc=1: $DA_FIX2_OUT"
+python3 -S - "$DA_FIX2_OUT" <<'PYEOF'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d.get("fixed") == 0 and d.get("files") == [] and len(d.get("diagnostics", [])) == 4, d
+PYEOF
+
+# Manifestless directory discovers *_test.pion in root/src/tests and skips nested src/pion.toml & tests/pion.toml.
+DA_DIR="$TMP_DIR/da_dir_discover"
+mkdir -p "$DA_DIR/src" "$DA_DIR/tests"
+wf > "$DA_DIR/root.pion" <<'EOF'
+pub fn ok() -> Bool { true }
+test "root inline" {
+  debug_assert(ok(), "root")
+}
+EOF
+wf > "$DA_DIR/root_test.pion" <<'EOF'
+test "root test" {
+  debug_assert(ok(), "root_test")
+}
+EOF
+wf > "$DA_DIR/src/pion.toml" <<'EOF'
+[package]
+name = "nested_src_pkg"
+version = "0.1.0"
+EOF
+wf > "$DA_DIR/src/sub_test.pion" <<'EOF'
+test "nested src test" {
+  debug_assert(false, "skip_src")
+}
+EOF
+wf > "$DA_DIR/tests/pion.toml" <<'EOF'
+[package]
+name = "nested_tests_pkg"
+version = "0.1.0"
+EOF
+wf > "$DA_DIR/tests/sub2_test.pion" <<'EOF'
+test "nested tests test" {
+  debug_assert(false, "skip_tests")
+}
+EOF
+DA_DIR_ROOT_ORIG="$(cat "$DA_DIR/root.pion")"
+DA_DIR_TEST_ORIG="$(cat "$DA_DIR/root_test.pion")"
+set +e
+DA_DIR_OUT="$("$PIONC" lint --fix --json --rule L_DEBUG_ASSERT_IN_TEST "$DA_DIR")"
+DA_DIR_RC=$?
+set -e
+[ "$DA_DIR_RC" -eq 1 ] || fail "da_dir expected rc=1: $DA_DIR_OUT"
+python3 -S - "$DA_DIR_OUT" <<'PYEOF'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d.get("fixed") == 0 and d.get("files") == [], d
+diags = d.get("diagnostics", [])
+assert len(diags) == 2, f"expected only root.pion and root_test.pion (nested subpkgs skipped), got {d}"
+files = {x["file"].split("/")[-1] for x in diags}
+assert files == {"root.pion", "root_test.pion"} and all(x["code"] == "L_DEBUG_ASSERT_IN_TEST" and not x.get("edits") for x in diags), d
+PYEOF
+[ "$(cat "$DA_DIR/root.pion")" = "$DA_DIR_ROOT_ORIG" ] || fail "da_dir modified root.pion!"
+[ "$(cat "$DA_DIR/root_test.pion")" = "$DA_DIR_TEST_ORIG" ] || fail "da_dir modified root_test.pion!"
+
+# Workspace mode: `--workspace --rule L_DEBUG_ASSERT_IN_TEST` reports across members with 0 edits.
+DA_WS="$TMP_DIR/da_ws"
+mkdir -p "$DA_WS/m1/src" "$DA_WS/m2/src"
+wf > "$DA_WS/pion.toml" <<'EOF'
+[workspace]
+members = ["m1", "m2"]
+default-members = ["m1"]
+EOF
+wf > "$DA_WS/m1/pion.toml" <<'EOF'
+[package]
+name = "m1"
+version = "0.1.0"
+EOF
+wf > "$DA_WS/m1/src/lib.pion" <<'EOF'
+pub fn one() -> Int { 1 }
+test "m1 inline" {
+  debug_assert(one() == 1, "m1")
+}
+EOF
+wf > "$DA_WS/m2/pion.toml" <<'EOF'
+[package]
+name = "m2"
+version = "0.1.0"
+EOF
+wf > "$DA_WS/m2/src/lib.pion" <<'EOF'
+pub fn two() -> Int { 2 }
+EOF
+wf > "$DA_WS/m2/src/lib_test.pion" <<'EOF'
+test "m2 test" {
+  debug_assert(two() == 2, "m2")
+}
+EOF
+set +e
+DA_WS_OUT="$("$PIONC" lint --workspace --json --rule L_DEBUG_ASSERT_IN_TEST "$DA_WS")"
+DA_WS_RC=$?
+set -e
+[ "$DA_WS_RC" -eq 1 ] || fail "da_ws expected rc=1: $DA_WS_OUT"
+python3 -S - "$DA_WS_OUT" <<'PYEOF'
+import json, sys
+d = json.loads(sys.argv[1])
+diags = d.get("diagnostics", [])
+assert len(diags) == 2, f"expected 2 workspace diagnostics, got {d}"
+assert all(x["code"] == "L_DEBUG_ASSERT_IN_TEST" and not x.get("edits") for x in diags), d
+paths = sorted(x["file"].split("/da_ws/")[-1] for x in diags)
+assert paths == ["m1/src/lib.pion", "m2/src/lib_test.pion"], paths
+PYEOF
+
+# Positive case: manifestless directory without nested `pion.toml` discovers `src/*_test.pion` and `tests/*_test.pion`.
+DA_DIR_POS="$TMP_DIR/da_dir_plain"
+mkdir -p "$DA_DIR_POS/src" "$DA_DIR_POS/tests"
+wf > "$DA_DIR_POS/root.pion" <<'EOF'
+pub fn ok() -> Bool { true }
+EOF
+wf > "$DA_DIR_POS/src/s_test.pion" <<'EOF'
+test "src test" {
+  debug_assert(ok(), "from_src")
+}
+EOF
+wf > "$DA_DIR_POS/tests/t_test.pion" <<'EOF'
+test "tests test" {
+  debug_assert(ok(), "from_tests")
+}
+EOF
+set +e
+DA_DIR_POS_OUT="$("$PIONC" lint --json --rule L_DEBUG_ASSERT_IN_TEST "$DA_DIR_POS")"
+DA_DIR_POS_RC=$?
+set -e
+[ "$DA_DIR_POS_RC" -eq 1 ] || fail "da_dir_plain expected rc=1: $DA_DIR_POS_OUT"
+python3 -S - "$DA_DIR_POS_OUT" <<'PYEOF'
+import json, sys
+d = json.loads(sys.argv[1])
+diags = d.get("diagnostics", [])
+assert len(diags) == 2 and all(x["code"] == "L_DEBUG_ASSERT_IN_TEST" and not x.get("edits") for x in diags), d
+paths = sorted(x["file"].split("/da_dir_plain/")[-1] for x in diags)
+assert paths == ["src/s_test.pion", "tests/t_test.pion"], paths
+PYEOF
+
+# Lock-synchronized concurrent modification guard for manifestless extra test files:
+# mutating `tests/a_test.pion` while `pionc lint --fix --rule L_DEBUG_ASSERT_IN_TEST`
+# blocks on `lint-fix.lock` must abort with ok:false, fixed:0, and untouched `root.pion`.
+DA_LOCK_DIR="$TMP_DIR/da_dir_lock_race"
+DA_LOCK_CACHE="$TMP_DIR/da_dir_lock_cache"
+mkdir -p "$DA_LOCK_DIR/tests" "$DA_LOCK_CACHE"
+wf > "$DA_LOCK_DIR/root.pion" <<'EOF'
+pub fn f(x : Int) -> Int {
+  let mut y = x + 1
+  y
+}
+EOF
+wf > "$DA_LOCK_DIR/tests/a_test.pion" <<'EOF'
+test "valid test before race" {
+  debug_assert(f(1) == 2, "ok")
+}
+EOF
+python3 -S - "$PIONC" "$DA_LOCK_DIR" "$DA_LOCK_CACHE" <<'PYEOF'
+import fcntl, json, os, subprocess, sys, time
+
+pionc, pkg_dir, cache_dir = sys.argv[1], sys.argv[2], sys.argv[3]
+lock_path = os.path.join(cache_dir, "lint-fix.lock")
+root_f = os.path.join(pkg_dir, "root.pion")
+test_f = os.path.join(pkg_dir, "tests", "a_test.pion")
+orig_root = open(root_f, "r", encoding="utf-8").read()
+
+def proc_has_lock_open(pid, target_path):
+    real_target = os.path.realpath(target_path)
+    fd_dir = f"/proc/{pid}/fd"
+    if os.path.isdir(fd_dir):
+        try:
+            for name in os.listdir(fd_dir):
+                try:
+                    if os.path.realpath(os.readlink(os.path.join(fd_dir, name))) == real_target:
+                        return True
+                except OSError:
+                    pass
+        except OSError:
+            pass
+        return False
+    try:
+        res = subprocess.run(["lsof", "-Fn", "-p", str(pid)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=5)
+        return os.path.basename(target_path) in res.stdout
+    except Exception:
+        return False
+
+lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o644)
+proc = None
+try:
+    fcntl.flock(lock_fd, fcntl.LOCK_EX)
+    env = os.environ.copy()
+    env["PION_CACHE_DIR"] = cache_dir
+    proc = subprocess.Popen(
+        [pionc, "lint", "--fix", "--json", "--rule", "L_DEBUG_ASSERT_IN_TEST", pkg_dir],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+    )
+    deadline = time.monotonic() + 30.0
+    opened = False
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            out, err = proc.communicate()
+            raise AssertionError(f"pionc exited early before waiting on lock: rc={proc.returncode} out={out} err={err}")
+        if proc_has_lock_open(proc.pid, lock_path):
+            opened = True
+            break
+        time.sleep(0.01)
+    assert opened, "timed out waiting for pionc to block on lint-fix.lock"
+
+    # Mutate extra test file into a type error while commit lock is held.
+    with open(test_f, "w", encoding="utf-8") as tf:
+        tf.write('test "broken" {\n  let x : Int = "not_int"\n}\n')
+
+    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+    out, err = proc.communicate(timeout=30)
+    assert proc.returncode != 0, f"expected non-zero exit on concurrent test edit, got {proc.returncode}: out={out} err={err}"
+    d = json.loads(out)
+    assert d.get("ok") is False, d
+    assert d.get("fixed") == 0, d
+    assert d.get("files") == [], d
+    assert d.get("diagnostics") == [], d
+    assert open(root_f, "r", encoding="utf-8").read() == orig_root, "root.pion was modified despite concurrent test edit!"
+finally:
+    if proc is not None and proc.poll() is None:
+        proc.kill()
+        proc.wait()
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+    except OSError:
+        pass
+    os.close(lock_fd)
+PYEOF
+
+echo "[PASS] pionc_lint E2E: single-file, 2-round --fix + idempotency, fmt-clean, E_* fail-fast, workspace/dep isolation, *_test.pion, [targets], [verify] 10000-line, symlink guards, alternating alias, rollback, prod/test isolation, cross-target safety, read-only pion.lock, CLI guards, examples/, dogfood, debug_assert side-effect gate, antifootgun rules, opt-in diagnostic-only L_DEBUG_ASSERT_IN_TEST"

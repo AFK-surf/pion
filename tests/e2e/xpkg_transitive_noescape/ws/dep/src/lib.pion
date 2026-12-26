@@ -1,0 +1,340 @@
+///| Four-word key (a `val struct` returned through `%__sret`).
+#derive(Eq)
+pub val struct Key {
+  pub w0 : UInt64
+  pub w1 : UInt64
+  pub w2 : UInt64
+  pub w3 : UInt64
+}
+
+pub fn Key::fill(b : Int) -> Key {
+  let mut w = 0UL
+  for _ in 0..<8 {
+    w = (w << 8) | (b & 255).to_int64().to_uint64()
+  }
+  Key::{ w0: w, w1: w ^ 1UL, w2: w ^ 2UL, w3: w ^ 3UL }
+}
+
+fn put_word(sb : StringBuilder, w : UInt64) -> Unit {
+  for i in 0..<8 {
+    sb.write_byte(((w >> ((7 - i) * 8)) & 255UL).to_int().to_byte())
+  }
+}
+
+fn put_key(sb : StringBuilder, k : Key) -> Unit {
+  put_word(sb, k.w0)
+  put_word(sb, k.w1)
+  put_word(sb, k.w2)
+  put_word(sb, k.w3)
+}
+
+fn put_pair(sb : StringBuilder, a : Key, b : Key) -> Unit {
+  put_key(sb, a)
+  put_key(sb, b)
+}
+
+///| Positive, two hops: every key only reaches `put_key` / `put_word`.
+pub fn address(realm : Key, peer : Key, circuit : Key) -> Bytes {
+  let sb = StringBuilder::with_capacity(96)
+  put_pair(sb, realm, peer)
+  put_key(sb, circuit)
+  sb.to_bytes()
+}
+
+pub struct Holder {
+  pub k : Key
+  pub n : Int
+}
+
+fn hold(k : Key, n : Int) -> Holder {
+  Holder::{ k: k, n: n }
+}
+
+///| Negative: the key escapes into a heap struct one call down.
+pub fn wrap(k : Key, n : Int) -> Holder {
+  hold(k, n)
+}
+
+fn defer(k : Key) -> () -> UInt64 {
+  fn() { k.w1 }
+}
+
+///| Negative: the key escapes into a returned closure one call down.
+pub fn later(k : Key) -> () -> UInt64 {
+  defer(k)
+}
+
+pub val struct Wide {
+  pub k : Key
+  pub tag : String
+  pub a : Int
+  pub b : Int
+  pub c : Int
+  pub d : Int
+  pub e : Int
+}
+
+fn keep_wide(s : Array[Wide], k : Key, i : Int) -> Unit {
+  s.insert(0, Wide::{ k: k, tag: "w" + i.to_string(), a: i, b: i, c: i, d: i, e: i })
+}
+
+///| Negative: the key is stored inside a non-flat element of an array one call down.
+pub fn stash(s : Array[Wide], k : Key, i : Int) -> Unit {
+  keep_wide(s, k, i)
+}
+
+///| Negative: a local closure shadows `put_key`; the key escapes into `kept`.
+pub fn shadowed(kept : Array[Key], k : Key) -> Int {
+  let put_key = fn(sb : StringBuilder, q : Key) -> Unit {
+    kept.push(q)
+    sb.write_byte(1.to_byte())
+  }
+  let sb = StringBuilder()
+  put_key(sb, k)
+  sb.to_bytes().length()
+}
+
+///| Word order.
+pub fn Key::compare(self : Key, o : Key) -> Int {
+  if self.w0 != o.w0 {
+    return if self.w0 < o.w0 { -1 } else { 1 }
+  }
+  if self.w1 != o.w1 {
+    return if self.w1 < o.w1 { -1 } else { 1 }
+  }
+  0
+}
+
+///| Ordered set insert (flat `Array[Key]`: `insert` copies the slots).
+pub fn set_insert(s : Array[Key], k : Key) -> Bool {
+  let mut i = 0
+  while i < s.length() {
+    let c = s[i].compare(k)
+    if c == 0 {
+      return false
+    }
+    if c > 0 {
+      break
+    }
+    i = i + 1
+  }
+  s.insert(i, k)
+  true
+}
+
+pub fn sorted_keys(keys : Array[(UInt64, UInt64)]) -> Array[Key] {
+  let out : Array[Key] = []
+  for k in keys {
+    let _ = set_insert(out, Key::{ w0: k.0, w1: k.1, w2: k.0 ^ k.1, w3: 7UL })
+  }
+  out
+}
+
+///| Negative: a function-typed package constant wins over the function of the same
+///| name in a bare call, so `poison` reaches the storing closure, not the reader.
+fn mkhold(k : Key, n : Int) -> Int {
+  k.w0.to_int() + n
+}
+
+let mkhold : (Key, Int) -> Holder = fn(k : Key, n : Int) -> Holder { Holder::{ k: k, n: n } }
+
+pub fn poison(k : Key, n : Int) -> Holder {
+  mkhold(k, n)
+}
+
+///| Negative: `Some(..)` / `Ok(..)` build the variant even next to a package `fn Some` /
+///| `fn Ok` that only reads its argument.
+fn Some(k : Key) -> Int {
+  k.w1.to_int()
+}
+
+fn Ok(k : Key) -> Int {
+  k.w2.to_int()
+}
+
+pub fn trap_some(k : Key) -> Option[Key] {
+  Some(k)
+}
+
+pub fn trap_ok(k : Key) -> Result[Key, Int] {
+  Ok(k)
+}
+
+pub enum Action {
+  Send(Key, Int)
+  Drop(Int)
+}
+
+pub struct Router {
+  me : Key
+  held : Array[Holder]
+  fs : Array[() -> UInt64]
+  mut n : Int
+}
+
+pub fn Router::new(me : Key) -> Router {
+  Router::{ me: me, held: [], fs: [], n: 0 }
+}
+
+fn Router::send(self : Router, to : Key, n : Int) -> Action {
+  Action::Send(to, n)
+}
+
+fn pair_sum(p : Array[Key]) -> UInt64 {
+  let mut s = 0UL
+  for k in p {
+    s = s + k.w0 + k.w3
+  }
+  s
+}
+
+///| Over 16 statements: `from` reaches an inline enum payload (`send`), a flat array
+///| literal and a long private method (`on_frame`).
+fn Router::on_frame(self : Router, from : Key, n : Int) -> Int {
+  let a = n + 1
+  let b = a * 3
+  let c = b ^ 5
+  let d = c + a
+  let e = d % 97
+  let f = e + b
+  let g = f * 2
+  let h = g ^ c
+  let i = h + d
+  let j = i % 1009
+  let k = j + e
+  let l = k ^ f
+  let m = l + g
+  let s = pair_sum([self.me, from])
+  self.n = self.n + 1
+  match self.send(from, m % 7) {
+    Action::Send(t, x) => (t.w1 ^ s).to_int() % 1024 + x
+    Action::Drop(x) => x
+  }
+}
+
+///| Positive, method over 16 statements, two hops: `from` is only read.
+pub fn Router::receive(self : Router, from : Key, n : Int) -> Int {
+  let a = n * 2
+  let b = a + 1
+  let c = b ^ 3
+  let d = c + a
+  let e = d % 31
+  let f = e + b
+  let g = f * 5
+  let h = g ^ d
+  let i = h + c
+  let j = i % 113
+  let k = j + f
+  let l = k ^ g
+  let m = l + h
+  let q = m % 17
+  if self.n < 0 {
+    return q
+  }
+  self.on_frame(from, q) + q
+}
+
+///| Negative, over 16 statements: the key is stored in a heap struct one call down.
+pub fn Router::keep(self : Router, k : Key, n : Int) -> Int {
+  let a = n * 2
+  let b = a + 1
+  let c = b ^ 3
+  let d = c + a
+  let e = d % 31
+  let f = e + b
+  let g = f * 5
+  let h = g ^ d
+  let i = h + c
+  let j = i % 113
+  let l = j + f
+  let m = l ^ g
+  let o = m + h
+  let q = o % 17
+  self.n = self.n + 1
+  self.held.push(hold(k, q))
+  q
+}
+
+///| Negative, over 16 statements: the key is captured by a kept closure.
+pub fn Router::later(self : Router, k : Key, n : Int) -> Int {
+  let a = n * 2
+  let b = a + 1
+  let c = b ^ 3
+  let d = c + a
+  let e = d % 31
+  let f = e + b
+  let g = f * 5
+  let h = g ^ d
+  let i = h + c
+  let j = i % 113
+  let l = j + f
+  let m = l ^ g
+  let o = m + h
+  let q = o % 17
+  self.n = self.n + 1
+  self.fs.push(fn() { k.w2 })
+  q
+}
+
+///| Negatives, mutual recursion over 16 statements: `ping` stores the key once `d`
+///| reaches 0 in `pong`.
+pub fn Router::ping(self : Router, k : Key, d : Int) -> Int {
+  let a = d * 2
+  let b = a + 1
+  let c = b ^ 3
+  let e = c + a
+  let f = e % 31
+  let g = f + b
+  let h = g * 5
+  let i = h ^ e
+  let j = i + c
+  let l = j % 113
+  let m = l + g
+  let o = m ^ h
+  let p = o + i
+  let q = p % 17
+  self.n = self.n + 1
+  self.pong(k, d) + q
+}
+
+fn Router::pong(self : Router, k : Key, d : Int) -> Int {
+  if d <= 0 {
+    self.held.push(Holder::{ k: k, n: d })
+    return 1
+  }
+  self.ping(k, d - 1)
+}
+
+///| Negative, over 16 statements: the key is returned inside `Some`.
+pub fn Router::maybe(self : Router, k : Key, n : Int) -> Option[Key] {
+  let a = n * 2
+  let b = a + 1
+  let c = b ^ 3
+  let d = c + a
+  let e = d % 31
+  let f = e + b
+  let g = f * 5
+  let h = g ^ d
+  let i = h + c
+  let j = i % 113
+  let l = j + f
+  let m = l ^ g
+  let o = m + h
+  let q = o % 17
+  self.n = self.n + q
+  if self.n < 0 {
+    return None
+  }
+  Some(k)
+}
+
+pub fn Router::sum(self : Router) -> UInt64 {
+  let mut s = 0UL
+  for x in self.held {
+    s = s + x.k.w0 + x.k.w3 + x.n.to_int64().to_uint64()
+  }
+  for f in self.fs {
+    s = s + f()
+  }
+  s + self.n.to_int64().to_uint64()
+}
