@@ -935,3 +935,54 @@ test "posix exec spawn failure reports command and reason across stderr capture 
   assert(!oupd.contains("exit 127: [stage="), oupd)
   drv_rm_rf(w, tmp)
 }
+
+///|
+// A child that exits right after its last write, with the pipe full and a
+// process left behind that keeps it open: every byte arrives, and nothing waits
+// for that process, which ends only when the FIFO is opened for writing.
+test "posix exec reads all output of an exited child and does not wait for what it left" (w : World) {
+  if (unsafe { c_cli_is_windows() }) != 0 {
+    return
+  }
+  let (dc, dir) = drv_exec_env_timeout(["mktemp", "-d"], "", 1, 0L)
+  assert_eq(dc, 0)
+  let hold = drv_trim_ws(dir) + "/hold"
+  assert_eq(drv_exec_env_timeout(["mkfifo", hold], "", 1, 0L).0, 0)
+  let leave = "(read x < '" + hold + "') & "
+  for size in [65536, 300001] {
+    let fill = "exec head -c " + size.to_string() + " /dev/zero"
+    for timeout in [0L, 60000L] {
+      for mode in [1, 2, 5, 7] {
+        for to_stderr in [false, true] {
+          if to_stderr && mode == 1 { continue }
+          let (rc, raw) = drv_exec_env_timeout(["sh", "-c", leave + fill + (if to_stderr { " >&2" } else { "" })], "", mode, timeout)
+          // Before any check: a failed one must not leave the reader behind.
+          let (freed, _) = drv_exec_env_timeout(["sh", "-c", ": > '" + hold + "'"], "", 1, 10000L)
+          let got = if mode != 5 {
+            raw.length()
+          } else {
+            let (out, tail) = drv_split_err_tail(raw)
+            if to_stderr { tail.length() } else { out.length() }
+          }
+          let cap = if mode == 2 { 8193 } else if mode == 5 && to_stderr { 4096 } else { size }
+          let want = if size < cap { size } else { cap }
+          assert(rc == 0 && got == want && freed == 0, "mode \{mode} size \{size} stderr \{to_stderr}: rc \{rc}, \{got} bytes, \{freed}")
+        }
+      }
+    }
+  }
+  let _ = drv_exec_env_timeout(["rm", "-r", drv_trim_ws(dir)], "", 1, 0L)
+}
+
+///|
+// The process left behind never stops writing, so the pipe is never quiet. It
+// ends by itself, with the pipe closed. Mode 2 keeps a bounded part.
+test "posix exec ends with its child while what it left keeps writing" (w : World) {
+  if (unsafe { c_cli_is_windows() }) != 0 {
+    return
+  }
+  for timeout in [0L, 60000L] {
+    let (rc, raw) = drv_exec_env_timeout(["sh", "-c", "yes & exit 3"], "", 2, timeout)
+    assert(rc == 3 && raw.length() <= 8193, "rc \{rc}, \{raw.length()} bytes")
+  }
+}

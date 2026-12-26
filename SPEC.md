@@ -3016,6 +3016,8 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
   where that line is a sanitizer's `==<pid>==ABORTING`, the last `SUMMARY:` line of a sanitizer among the last 4 KiB instead), else `exit status N` or `killed by signal N (exit status 128+N)`;
   an early `exit(0)` is `exited 0 without returning`, followed by `: <line>` when stderr had one (the bare form is left out of the warning, which already says it).
   The batch process's stderr goes to an unlinked temporary file whose last 4 KiB the runner reads after it exits (stdout stays unbounded on the pipe).
+  On POSIX the output of a test process ends when it exits, not at end of file: the runner reads all it wrote before that, and does not wait for a process it left behind that still holds the pipe, even one that keeps writing.
+  Writers of a shared pipe cannot be told apart: what such a process wrote before the runner saw the exit may be part of the output.
   For a batch that failed at exit, where no single test is to blame, one warning names the package and all tests of the batch (`; batch: [a, b]`, shortened the same way) with the batch error, whatever the reruns gave,
   and every test that then passed alone counts as recovered.
   When at least one such test recovers, the text summary adds `; N isolated rerun` (plural `reruns` for N > 1) and single-package and workspace JSON reports add top-level `isolated_reruns` counting these passes.

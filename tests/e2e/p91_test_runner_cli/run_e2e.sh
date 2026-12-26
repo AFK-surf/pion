@@ -2228,6 +2228,7 @@ failed = [t["name"] for t in d["tests"] if not t["ok"]]
 assert failed == ["case_64_boom"], failed
 PYEOF
 echo "(h7) O(1) \$__pion_test_fns dispatch table (64 tests, -1, token, OOB, fail) -> OK"
+  python3 -S "$SCRIPT_DIR/leftover.py" "$PIONC"
   python3 -S "$SCRIPT_DIR/run_jobs.py" "$PIONC"
 }
 (
