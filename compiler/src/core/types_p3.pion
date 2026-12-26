@@ -1,4 +1,19 @@
 ///|
+/// The fix-it of an unknown variant of enum `ename`: the nearest name when one
+/// is close, then the variants there are (the first 24 of a long enum).
+fn tc_unknown_variant_hint(ename : String, einfo : EnumInfo, vname : String) -> String {
+  let names : Array[String] = []
+  for v in einfo.variants {
+    names.push(v.name)
+  }
+  let list = "variants of `" + ename + "`: " + tc_format_method_sample(names, 24)
+  match find_closest_name(vname, names, 2) {
+    Some(best) => "did you mean `" + best + "`? " + list
+    None => list
+  }
+}
+
+///|
 fn check_variant_ctor(
   tc : TypeChecker,
   env : Env,
@@ -296,7 +311,7 @@ fn check_variant_ctor(
           "enum `" + resolved_enum + "` has no variant `" + vname + "`",
           "valid variant of `" + resolved_enum + "`",
           vname,
-          "check the variant name on enum `" + resolved_enum + "`",
+          tc_unknown_variant_hint(resolved_enum, einfo, vname),
         )
         if tc.record_types {
           qt_record_call(tc, env, sp, "ECall", "", "unresolved", [], [], TError)
@@ -4842,6 +4857,41 @@ fn params_need_named_resolution(
 }
 
 ///|
+/// The fix-it of an unknown named argument `label` of `fn_name`: that the
+/// parameter takes no name, or the nearest name when one is close and the names
+/// there are (the first 40), in the order they are declared.
+fn tc_unknown_argument_hint(
+  fn_name : String,
+  label : String,
+  positional : Bool,
+  names : Array[String],
+) -> String {
+  if positional {
+    return "`" + label + "` is positional: pass its value in its place, without `" + label + "=`"
+  }
+  if names.is_empty() {
+    return "`" + fn_name + "` takes no named arguments"
+  }
+  let list = "named arguments of `" + fn_name + "`: " + tc_format_method_sample(names, 40)
+  match find_closest_name(label, names, 2) {
+    Some(best) => "did you mean `" + best + "`? " + list
+    None => list
+  }
+}
+
+///|
+/// What a wrong argument is told: a parameter passed by name is called by its
+/// name, a positional one by its number in the declaration.
+fn fn_arg_mismatch_msg(decl : FnDecl, i : Int) -> String {
+  let which = if i < decl.params.length() && decl.params[i].label_kind != 0 {
+    "`" + decl.params[i].name + "`"
+  } else {
+    (i + 1).to_string()
+  }
+  "argument " + which + " type mismatch in call to `" + decl.name + "`"
+}
+
+///|
 fn resolve_call_args_impl(
   tc_opt : Option[TypeChecker],
   params : Array[Param],
@@ -4885,18 +4935,18 @@ fn resolve_call_args_impl(
           match tc_opt {
             Some(tc) => {
               let named_candidates : Array[String] = []
+              let mut positional = false
               let mut ci = 0
               while ci < n {
                 let pc = params[param_offset + ci]
                 if pc.label_kind != 0 || pc.default_expr is Some(_) {
                   named_candidates.push(pc.name)
+                } else if pc.name == label {
+                  positional = true
                 }
                 ci = ci + 1
               }
-              let fix = match find_closest_name(label, named_candidates, 2) {
-                Some(best) => "did you mean `" + best + "`?"
-                None => "check parameter name in call to `" + fn_name + "`"
-              }
+              let fix = tc_unknown_argument_hint(fn_name, label, positional, named_candidates)
               tc_err(
                 tc,
                 asp,
@@ -8527,10 +8577,10 @@ fn check_fn_call(
             tc,
             expr_span(args[i]),
             "E_TYPE_MISMATCH",
-            "argument " + (i + 1).to_string() + " type mismatch in call to `" + finfo.decl.name + "`",
+            fn_arg_mismatch_msg(finfo.decl, i),
             ty_to_string(pty),
             ty_to_string(eff_aty),
-            tc_shadow_hint(env, args[i], pty, "pass a value of type `" + ty_to_string(pty) + "`" + into_hint),
+            tc_arg_hint(tc, env, args, i, args[i], eff_aty, pty, into_hint),
           )
         }
       }
@@ -8755,7 +8805,7 @@ fn check_fn_call(
                     subst,
                     finfo.is_imported,
                     span_key(sp) + "#" + raw_i.to_string(),
-                    "argument " + (i + 1).to_string() + " type mismatch in call to `" + finfo.decl.name + "`",
+                    fn_arg_mismatch_msg(finfo.decl, i),
                   )
                   match inner_eff {
                     Some(eff) => {
@@ -8766,7 +8816,7 @@ fn check_fn_call(
                           tc,
                           expr_span(inner_arg),
                           "E_TYPE_MISMATCH",
-                          "argument " + (i + 1).to_string() + " type mismatch in call to `" + finfo.decl.name + "`",
+                          fn_arg_mismatch_msg(finfo.decl, i),
                           ty_to_string(opt_pty),
                           ty_to_string(TOption(eff)),
                           "pass a value of type `" + ty_to_string(opt_pty) + "`",
@@ -8972,10 +9022,10 @@ fn check_fn_call(
             tc,
             expr_span(resolved_args[i]),
             "E_TYPE_MISMATCH",
-            "argument " + (i + 1).to_string() + " type mismatch in call to `" + finfo.decl.name + "`",
+            fn_arg_mismatch_msg(finfo.decl, i),
             ty_to_string(pty),
             ty_to_string(eff_aty),
-            tc_shadow_hint(env, resolved_args[i], pty, "pass a value of type `" + ty_to_string(pty) + "`" + into_hint),
+            tc_arg_hint(tc, env, args, raw_i, resolved_args[i], eff_aty, pty, into_hint),
           )
         } else if !into_errored && !is_def && i < checked_eff_tys.length() {
           checked_eff_tys[i] = Some(eff_aty)
@@ -9025,7 +9075,7 @@ fn check_fn_call(
         let asp = expr_span(resolved_args[rci])
         if !tc_has_diag_at_span_since(tc, recheck_mark, asp) {
           let final_pty = subst_ty(finfo.param_tys[rci], subst)
-          let msg = "argument " + (rci + 1).to_string() + " type mismatch in call to `" + finfo.decl.name + "`"
+          let msg = fn_arg_mismatch_msg(finfo.decl, rci)
           if !ty_compat(final_pty, eff_ty) {
             tc_check_final_arg_compat(
               tc,
@@ -9423,6 +9473,35 @@ fn tc_is_builtin_method_recv(recv_ty : Ty) -> Bool {
 }
 
 ///|
+/// Methods that take a closure over the elements in other languages.
+fn tc_is_iterator_method_name(name : String) -> Bool {
+  match name {
+    "filter" | "map" | "flat_map" | "flatMap" | "fold" | "reduce" | "for_each" | "forEach" | "each" => true
+    "iter" | "into_iter" | "enumerate" | "collect" | "any" | "all" | "some" | "every" => true
+    _ => false
+  }
+}
+
+///|
+/// How one goes over a value that `for ... in` does not take.
+fn tc_for_in_hint(ity : Ty, iter : Expr) -> String {
+  let x = match iter {
+    EIdent(n, _) => n
+    _ => "x"
+  }
+  match ity {
+    TString | TStrView =>
+      "write `for i in 0..<" + x + ".length()` with `" + x + ".code_unit_at(i)`: a `String` is UTF-8 bytes"
+    TBytes | TBytesView | TImmBytes | TImmBytesView =>
+      "write `for i in 0..<" + x + ".length()` with `" + x + "[i]`"
+    TMap(_, _) => "write `for k in " + x + ".keys()` with `" + x + ".get(k)`"
+    TOption(_) => "write `if " + x + " is Some(v) { ... }`: an `Option` holds one value or none"
+    TInt => "write `for i in 0..<" + x + "`"
+    _ => "iterate over an `Array` or use `start..end` range"
+  }
+}
+
+///|
 fn tc_builtin_method_alias_hint(recv_ty : Ty, method_name : String) -> (String, String, String) {
   match recv_ty {
     TOption(_) =>
@@ -9450,15 +9529,26 @@ fn tc_builtin_method_alias_hint(recv_ty : Ty, method_name : String) -> (String, 
         ("did you mean `remove`?", "remove", "maybe")
       } else if method_name == "splice" {
         ("Pion `Array` has no `.splice()`; use `.remove(i)` or `.insert(i, v)`", "", "")
-      } else if method_name == "filter" ||
-        method_name == "map" ||
-        method_name == "flat_map" ||
-        method_name == "fold" ||
-        method_name == "reduce" ||
-        method_name == "for_each" {
+      } else if tc_is_iterator_method_name(method_name) {
         ("Pion arrays use explicit `for x in arr` loops instead of iterator chains", "", "")
-      } else if method_name == "find" || method_name == "position" {
-        ("did you mean `index_of`? (returns `Option[Int]`)", "index_of", "maybe")
+      } else if method_name == "find" || method_name == "position" || method_name == "find_index" {
+        ("did you mean `index_of`? (returns `Option[Int]`; it takes a value: write a `for i, x in arr` loop to test a condition)", "index_of", "maybe")
+      } else if method_name == "includes" {
+        ("did you mean `contains`?", "contains", "machine")
+      } else if method_name == "get" || method_name == "at" {
+        ("write `arr[i]` (it traps outside the array)", "", "")
+      } else if method_name == "set" {
+        ("write `arr[i] = value`", "", "")
+      } else if method_name == "first" {
+        ("write `arr[0]` (it traps on an empty array)", "", "")
+      } else if method_name == "last" {
+        ("write `arr[arr.length() - 1]` (it traps on an empty array)", "", "")
+      } else if method_name == "concat" {
+        ("use `.extend(other)`, on a `.copy()` to leave this array as it is", "", "")
+      } else if method_name == "slice" || method_name == "take" || method_name == "skip" || method_name == "drop" {
+        ("an `Array` has no slices: write `for i in start..<end { part.push(arr[i]) }`", "", "")
+      } else if method_name == "sort_by" || method_name == "sorted" {
+        ("`.sort()` orders `Int`, `Int64` and `String` in place; write a loop for another order", "", "")
       } else {
         ("", "", "")
       }
@@ -9475,6 +9565,31 @@ fn tc_builtin_method_alias_hint(recv_ty : Ty, method_name : String) -> (String, 
         ("use `.slice(start, end)` (note: second argument is end index, not length)", "", "")
       } else if method_name == "find" {
         ("did you mean `index_of`? (returns `Int`, `-1` if not found)", "index_of", "maybe")
+      } else if method_name == "has_prefix" || method_name == "hasPrefix" {
+        ("did you mean `starts_with`?", "starts_with", "machine")
+      } else if method_name == "has_suffix" || method_name == "hasSuffix" {
+        ("did you mean `ends_with`?", "ends_with", "machine")
+      } else if method_name == "includes" || method_name == "has" {
+        ("did you mean `contains`?", "contains", "machine")
+      } else if method_name == "parse_int" || method_name == "to_integer" || method_name == "parse" {
+        ("did you mean `to_int`? (returns `Option[Int]`)", "to_int", "maybe")
+      } else if method_name == "to_float" || method_name == "parse_double" || method_name == "parse_float" {
+        ("did you mean `to_double`? (returns `Option[Double]`)", "to_double", "maybe")
+      } else if method_name == "char_at" || method_name == "charAt" || method_name == "get" {
+        ("use `.code_unit_at(i)` for a byte as `Int`, or `.slice(i, i + 1)` for a `String`", "", "")
+      } else if method_name == "chars" || method_name == "bytes" || method_name == "iter" {
+        ("write `for i in 0..<s.length()` with `s.code_unit_at(i)`: a `String` is UTF-8 bytes", "", "")
+      } else if method_name == "to_lower" ||
+        method_name == "to_lowercase" ||
+        method_name == "toLowerCase" ||
+        method_name == "to_upper" ||
+        method_name == "to_uppercase" ||
+        method_name == "toUpperCase" {
+        ("Pion `String` has no case conversion; write its bytes, changed, into a `StringBuilder` with `.write_byte(b)`", "", "")
+      } else if method_name == "trim_start" || method_name == "trim_end" || method_name == "strip" {
+        ("did you mean `trim`? (it trims both ends)", "trim", "maybe")
+      } else if method_name == "append" || method_name == "push" || method_name == "push_str" || method_name == "concat" {
+        ("a `String` never changes: write `s + other`, or build it with a `StringBuilder`", "", "")
       } else {
         ("", "", "")
       }
@@ -9487,6 +9602,10 @@ fn tc_builtin_method_alias_hint(recv_ty : Ty, method_name : String) -> (String, 
         ("did you mean `remove`?", "remove", "machine")
       } else if method_name == "has" || method_name == "contains_key" {
         ("did you mean `contains`?", "contains", "machine")
+      } else if method_name == "get_or" || method_name == "get_or_default" {
+        ("write `.get(key).unwrap_or(default)`", "", "")
+      } else if method_name == "values" || method_name == "entries" || method_name == "items" || method_name == "iter" {
+        ("write `for k in m.keys()` with `m.get(k)`", "", "")
       } else {
         ("", "", "")
       }
@@ -9497,6 +9616,8 @@ fn tc_builtin_method_alias_hint(recv_ty : Ty, method_name : String) -> (String, 
         ("did you mean `write_string`?", "write_string", "maybe")
       } else if method_name == "push" {
         ("did you mean `write_char` (for `Char`) or `write_string` (for `String`)?", "write_char", "maybe")
+      } else if method_name == "push_char" {
+        ("did you mean `write_char`?", "write_char", "machine")
       } else {
         ("", "", "")
       }
@@ -9808,14 +9929,14 @@ fn tc_unknown_method_hint(
   let tname = ty_to_string(recv_ty)
   if is_builtin {
     if cands.length() > 0 {
-      return ("available methods on `" + tname + "`: " + tc_format_method_sample(cands, 12), "", "")
+      return ("available methods on `" + tname + "`: " + tc_format_method_sample(cands, 64), "", "")
     }
     return ("type `" + tname + "` has no built-in methods", "", "")
   }
   if cands.length() > 0 {
     return (
       "define `fn " + tname + "::" + method_name + "` or check method name (available: " +
-      tc_format_method_sample(cands, 8) + ")",
+      tc_format_method_sample(cands, 24) + ")",
       "",
       "",
     )
@@ -9909,7 +10030,8 @@ fn check_binary_combine(
         "` (no implicit pointer-identity comparison)",
         "value-comparable type",
         lname,
-        "use `match` to inspect `" + lname + "` values",
+        eq_failure_fixit(tc, bad_ty) +
+        (if bad_ty is TEnum(_, _) { ", or use `match` to tell its cases apart" } else { "" }),
       )
     } else if (op == "<" || op == "<=" || op == ">" || op == ">=") &&
       (!op_ty_satisfies(tc, "ord", lty) || !op_ty_satisfies(tc, "ord", rty)) {
@@ -9922,7 +10044,7 @@ fn check_binary_combine(
         "operator `" + op + "` is not supported on `" + lname + "`",
         "ordered type",
         lname,
-        "compare numeric, `Bool`, `Char`, `String`, `StrView`, or payload-less `enum` values with `" + op + "`",
+        tc_no_else_hint(tc, env, frame.lhs, "compare numeric, `Bool`, `Char`, `String`, `StrView`, or payload-less `enum` values with `" + op + "`"),
       )
     } else if !ty_compat(lty, rty) {
       tc_err(
@@ -9932,7 +10054,7 @@ fn check_binary_combine(
         "comparison `" + op + "` operand type mismatch",
         ty_to_string(lty),
         ty_to_string(rty),
-        tc_shadow_hint(env, frame.rhs, lty, "compare values of the same type"),
+        tc_no_else_hint(tc, env, frame.lhs, tc_no_else_hint(tc, env, frame.rhs, tc_shadow_hint(env, frame.rhs, lty, "compare values of the same type"))),
       )
     }
     TBool
@@ -10018,8 +10140,9 @@ fn check_binary_combine(
           "numeric type"
         },
         ty_to_string(lty),
-        "use a supported operand type for `" + op + "`",
+        tc_no_else_hint(tc, env, frame.lhs, "use a supported operand type for `" + op + "`"),
       )
+      return TError
     } else if !ty_compat(lty, rty) {
       tc_err(
         tc,
@@ -10028,7 +10151,7 @@ fn check_binary_combine(
         "binary operator `" + op + "` operand type mismatch",
         ty_to_string(lty),
         ty_to_string(rty),
-        tc_shadow_hint(env, frame.rhs, lty, "use matching operand types for `" + op + "`"),
+        tc_no_else_hint(tc, env, frame.rhs, tc_shadow_hint(env, frame.rhs, lty, "use matching operand types for `" + op + "`")),
       )
     }
     lty
@@ -14736,7 +14859,13 @@ fn check_ident_expr(
     "undefined identifier `" + name + "`",
     "defined variable or function",
     name,
-    "declare `" + name + "` before use",
+    if name == "b" && tc.member_spans.contains(span_idx_intern_base(tc.span_idx, sp)) {
+      bytes_literal_fixit()
+    } else if tc.closure_lets.contains(name) {
+      closure_self_hint(name)
+    } else {
+      tc_unknown_ident_hint(tc, env, name)
+    },
   )
   TError
 }
@@ -14974,7 +15103,7 @@ fn check_path_expr(
     "unknown path `" + key + "`",
     "defined item",
     key,
-    "check type and member name `" + key + "`",
+    tc_unknown_path_hint(tc, qual, mem),
   )
   TError
 }

@@ -1,0 +1,162 @@
+///|
+/// The fix-it of the one error `line` gives, after `head`.
+fn nh_fix(head : String, line : String) -> String {
+  let (ok, json, diags) = check_one(head + line + "\n")
+  assert_true(!ok && diags.length() == 1, line + ": " + json)
+  diags[0].fixit
+}
+
+///|
+test "names of other languages are told what Pion writes" {
+  let print = "write `io_println(world, \"...\")`: printing takes the `World` that `main` or `test \"...\" (world : World)` is given"
+  let cases = [
+    ("fn f() -> Unit { println(\"a\") }", print),
+    ("fn f() -> Unit { assert_eq(1, 1) }", "write `assert(a == b, \"...\")`"),
+    ("fn f(s : String) -> Unit { let _ = parse_int(s) }", "write `s.to_int()` (it returns `Option[Int]`)"),
+    ("fn f(xs : Array[Int]) -> Unit { let _ = len(xs) }", "write `xs.length()`"),
+    ("fn f() -> Unit { let _ = max(1, 2) }", "call it as a method of its first argument: `x.max(...)`"),
+    ("fn f() -> Unit { let _ = sqrt(2.0) }", "call it as a method of its first argument: `x.sqrt(...)`"),
+    ("fn f() -> Unit { let _ = null }", "write `None` (of an `Option`)"),
+    ("fn f(x : string) -> Unit { let _ = x }", "did you mean `String`?"),
+    ("fn f(x : Vec[Int]) -> Unit { let _ = x }", "did you mean `Array`?"),
+    ("fn f(x : bool) -> Unit { let _ = x }", "did you mean `Bool`?"),
+  ]
+  for c in cases {
+    let (line, want) = c
+    let got = nh_fix("", line)
+    assert_true(got == want, line + ": " + got)
+  }
+}
+
+///|
+test "a misspelt name is told the nearest there is" {
+  let head = "struct Person { age : Int }\nfn Person::grow(self : Person) -> Int { self.age + 1 }\nfn Person::named(age : Int) -> Person { Person::{ age: age } }\nfn total(n : Int) -> Int { n }\n"
+  let cases = [
+    ("fn f() -> Int { totl(1) }", "did you mean `total`?"),
+    ("fn f(count : Int) -> Int { cuont + 1 }", "did you mean `count`?"),
+    ("fn f(p : Preson) -> Int { 1 }", "did you mean `Person`?"),
+    ("fn f() -> Person { Person::name(1) }", "did you mean `Person::named`?"),
+    ("fn f(pad_4 : Int, pad_6 : Int) -> Int { pad_64 }", "did you mean `pad_4` or `pad_6`?"),
+    ("fn f() -> Array[Int] { Array::makei(3) }", "did you mean `Array::make`?"),
+    // Nothing near, or a name too short to tell.
+    ("fn f() -> Int { subtotal(1) }", "define `fn subtotal` before calling it"),
+    ("fn f(n : Int) -> Int { m + 1 }", "declare `m` before use"),
+    ("fn f(p : Animal) -> Int { 1 }", "declare `Animal` or check its spelling"),
+  ]
+  for c in cases {
+    let (line, want) = c
+    let got = nh_fix(head, line)
+    assert_true(got == want, line + ": " + got)
+  }
+}
+
+///|
+test "a path into a package is told of a missing import, or the nearest public name" {
+  let lib = check_source_files_with_imports(
+    "ui",
+    ["lib.pion"],
+    ["pub fn Button(label~ : String) -> Unit { let _ = label }\nfn Bitton() -> Unit { () }\npub struct Signal { v : Int }\npub let gap_16 : Int = 16\nlet gap_18 : Int = 18\n"],
+    [],
+    true,
+  )
+  let imp = [ImportedPkg::{ name: "ui", tc: lib.tc }]
+  let cases = [
+    ("pub fn f() -> Unit { ui::Button(label=\"a\") }", "add `import \"ui\"`: no package `ui` is imported here"),
+    ("pub fn f(s : ui::Signal) -> Int { s.v }", "add `import \"ui\"`: no package `ui` is imported here"),
+    ("import \"ui\"\npub fn f() -> Unit { ui::Buton(label=\"a\") }", "did you mean `ui::Button`?"),
+    ("import \"ui\"\npub fn f(s : ui::Signl) -> Int { let _ = s; 1 }", "did you mean `ui::Signal`?"),
+    ("import \"ui\"\npub fn f() -> Int { ui::gap_19 }", "did you mean `ui::gap_16`?"),
+    ("pub fn f() -> Int { ui::gap_16 }", "add `import \"ui\"`: no package `ui` is imported here"),
+    ("import \"ui\"\npub fn f() -> Unit { ui::Slider(label=\"a\") }", "check `ui::Slider` spelling"),
+  ]
+  for i, c in cases {
+    let (src, want) = c
+    // Without its `import` line a package is not there.
+    let given = if src.starts_with("import") { imp } else { [] }
+    let r = check_source_files_with_imports("app" + i.to_string(), ["main.pion"], [src], given, true)
+    let json = check_result_to_json(r.diagnostics)
+    assert_true(r.diagnostics.length() >= 1 && r.diagnostics[0].fixit == want, json)
+  }
+  // The import is written but its package is not declared.
+  let r = check_source_files_with_imports("app", ["main.pion"], ["import \"os\"\npub fn f() -> Int { os::getpid() }"], [], true)
+  let json = check_result_to_json(r.diagnostics)
+  assert_true(r.diagnostics.length() == 2 && str_contains(r.diagnostics[0].fixit, "`os = { std = true }`"), json)
+  assert_true(r.diagnostics[1].fixit == "`os` could not be imported: see `E_UNKNOWN_PACKAGE`", json)
+}
+
+///|
+test "a derived type whose field has no type is told of that" {
+  let lib = check_source_files_with_imports(
+    "json",
+    ["lib.pion"],
+    ["pub trait WriteJson { fn write_json(self : Self, out : StringBuilder) -> Unit }\npub trait FromJson { fn from_json_value(v : Int) -> Self }\n"],
+    [],
+    true,
+  )
+  let src = "import \"json\"\n#derive(Json)\npub struct Row {\n  a Int\n}\n"
+  let r = check_source_files_with_imports("app", ["main.pion"], [src], [ImportedPkg::{ name: "json", tc: lib.tc }], true)
+  let json = check_result_to_json(r.diagnostics)
+  // The derived code then names a type that is empty: `::from_json_value`.
+  assert_true(r.diagnostics.length() > 0 && r.diagnostics[0].code == "E_PARSE", json)
+}
+
+///|
+test "bytes, a closure's own name and a method without its call are told what to write" {
+  let head = "struct Flag { mut on : Bool }\nfn Flag::set(self : Flag, v : Bool) -> Unit { self.on = v }\nfn Flag::get(self : Flag) -> Bool { self.on }\nfn Flag::make(on : Bool) -> Flag { Flag::{ on: on } }\nfn Flag::fade(self : Flag, to~ : Bool, ms : Int = 200, then? : Int) -> Unit { let _ = (ms, then)  self.on = to }\nfn f(b : Bytes) -> Int { b.length() }\n"
+  let bytes = "write `\"...\".to_bytes()` (`\\xHH` is one byte), or an array of `b'a'`"
+  let cases = [
+    ("fn g() -> Int { f(b\"abc\") }", bytes),
+    ("fn g() -> Array[Bytes] { [b\"a\"] }", bytes),
+    ("fn g() -> Int { let x = b\"abc\"\n f(x) }", bytes),
+    // Two names of one letter are not that.
+    ("fn g() -> Int { b\n }", "declare `b` before use"),
+    (
+      "fn g() -> Int { let fact = fn(n : Int) -> Int { if n < 2 { 1 } else { n * fact(n - 1) } }\n fact(5) }",
+      "a closure cannot call itself: write `fn fact` at the top level, with what it captures as parameters",
+    ),
+    ("fn g(x : Flag) -> () -> Bool { x.get }", "`get` is a method: call it, `x.get()`, or pass on `fn() { x.get() }`"),
+    ("fn g(x : Flag) -> (Bool) -> Unit { x.set }", "`set` is a method: call it, `x.set(v)`, or pass on `fn(v) { x.set(v) }`"),
+    ("fn g(x : Flag) -> (Bool) -> Unit { x.fade }", "`fade` is a method: call it, `x.fade(to=to)`, or pass on `fn(to) { x.fade(to=to) }`"),
+    ("fn g(x : Flag) -> Int { x.make }", "check field name on `Flag`"),
+    ("fn g(xs : Array[Int]) -> Int { xs.length }", "`length` is a method: call it, `xs.length(...)`"),
+  ]
+  for c in cases {
+    let (line, want) = c
+    let got = nh_fix(head, line)
+    assert_true(got == want, line + ": " + got)
+  }
+  // With a local `b` these are two statements, as before.
+  let (ok, json, _) = check_one(head + "fn g(b : Bytes) -> Int { b\"abc\"\n f(b) }\n")
+  assert_true(ok, json)
+}
+
+///|
+test "an if without an else is told that it has no value" {
+  let direct = "an `if` without an `else` has no value: add `else { ... }`"
+  let named = "`w` has no value: the `if` on line 2 has no `else`; add `else { ... }`"
+  let cases = [
+    ("fn f(c : Bool) -> Int { if c { 16 } }", direct),
+    ("fn f(c : Bool) -> Int { take(if c { 16 }) }", direct),
+    ("fn f(c : Bool) -> Int { let w : Int = if c { 16 }\n w }", direct),
+    ("fn f(c : Bool) -> Int { let w = if c { 16 }\n w + 1 }", named),
+    ("fn f(c : Bool) -> Int { let w = if c { 16 }\n 1 + w }", named),
+    ("fn f(c : Bool) -> Bool { let w = if c { 16 }\n w == 1 }", named),
+    ("fn f(c : Bool) -> Bool { let w = if c { 16 }\n w > 1 }", named),
+    ("fn f(c : Bool) -> Int { let w = if c { 16 }\n take(w) }", named),
+    ("fn f(c : Bool) -> Int { let w = ()\n take(w) }", "pass a value of type `Int`"),
+  ]
+  for c in cases {
+    let (line, want) = c
+    let got = nh_fix("fn take(n : Int) -> Int { n }\n", line)
+    assert_true(got == want, line + ": " + got)
+  }
+}
+
+///|
+test "`p?=` with a plain value is told of `p=`" {
+  let head = "struct S {}\nfn f(o~ : Int, p? : Int) -> Int { o + p.unwrap_or(0) }\nfn S::f(self : S, p? : Int) -> Int { p.unwrap_or(0) }\n"
+  let want = "write `p=...`: `p?=` hands on a value that is an `Option` already"
+  assert_eq(nh_fix(head, "fn g() -> Int { f(o=3, p?=4) }"), want)
+  assert_eq(nh_fix(head, "fn g(s : S) -> Int { s.f(p?=4) }"), want)
+  assert_eq(nh_fix(head, "fn g() -> Int { f(o=3, p?=\"4\") }"), "pass a value of type `Option[Int]`")
+}
