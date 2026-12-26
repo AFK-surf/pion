@@ -1708,3 +1708,108 @@ test "mut_global: Channel::send_via checks value arg index 2 not c_fn_ptr" {
   let (_, j_t, d_t) = check_one(via_trait)
   assert_true(mg_test_has_not_send(d_t), "send_via must follow T::mk to the global: " + j_t)
 }
+
+///|
+test "mut_global: static trait impl on built-in and alias-shadowed types is traced in spawn and with_lock" {
+  let spawn_src =
+    #|let G : Array[Int] = []
+    #|trait MutTouch { fn touch() -> Unit }
+    #|impl MutTouch for Int { fn touch() -> Unit { G.push(1) } }
+    #|pub fn main(w : World) -> Int {
+    #|  scope(w, fn(s : Scope) -> Unit { spawn(s, fn() -> Unit { Int::touch() }) })
+    #|  0
+    #|}
+  let (ok_sp, json_sp, ds_sp) = check_one(spawn_src)
+  assert_true(!ok_sp && mg_test_has_not_send(ds_sp), "spawn Int::touch must fail E_NOT_SEND: " + json_sp)
+
+  let lock_src =
+    #|struct Dev { p : Ptr }
+    #|let SLOT : Array[Dev] = []
+    #|let MU : Mutex[Int] = Mutex::new(0)
+    #|trait MutTouch { fn touch() -> Unit }
+    #|trait Watch { fn watch(d : Dev) -> Unit }
+    #|impl MutTouch for Int { fn touch() -> Unit { SLOT.push(Dev::{ p: ptr_null() }) } }
+    #|impl Watch for Int { fn watch(d : Dev) -> Unit { SLOT.push(d) } }
+    #|pub fn main(w : World) -> Int {
+    #|  let m = Mutex::new(Dev::{ p: ptr_null() })
+    #|  m.with_lock(fn(d : Dev) -> Unit { Int::watch(d) })
+    #|  scope(w, fn(s : Scope) -> Unit { spawn(s, fn() -> Unit { MU.with_lock(fn(_x : Int) -> Unit { Int::touch() }) }) })
+    #|  0
+    #|}
+  let (ok_lk, json_lk, ds_lk) = check_one(lock_src)
+  let mut ns_lk = 0
+  for d in ds_lk {
+    if d.code == "E_NOT_SEND" { ns_lk = ns_lk + 1 }
+  }
+  assert_true(!ok_lk && ns_lk >= 2, "with_lock Int::watch and spawned with_lock Int::touch must fail E_NOT_SEND: " + json_lk)
+
+  // Local struct with the same name as an import alias.
+  let dep_cr = check_source_files_with_imports("dep", ["dep.pion"], ["pub fn ok() -> Int { 1 }\n"], [], true)
+  assert_eq(dep_cr.diagnostics.length(), 0)
+  let dep_ip = ImportedPkg::{ name: dep_cr.tc.pkg_name, tc: dep_cr.tc }
+  let alias_src =
+    #|import "dep" as Reg
+    #|let G : Array[Int] = []
+    #|struct Reg { n : Int }
+    #|trait MutTouch { fn touch() -> Unit }
+    #|impl MutTouch for Reg { fn touch() -> Unit { G.push(1) } }
+    #|pub fn main(w : World) -> Int {
+    #|  scope(w, fn(s : Scope) -> Unit { spawn(s, fn() -> Unit { Reg::touch() }) })
+    #|  0
+    #|}
+  let alias_cr = check_source_files_with_imports("app", ["app.pion"], [alias_src], [dep_ip], true)
+  assert_true(mg_test_has_not_send(alias_cr.diagnostics), check_result_to_json(alias_cr.diagnostics))
+
+  // P2-2: plain static method `fn Reg::touch()` on a local struct shadowing an import alias.
+  let alias_method_src =
+    #|import "dep" as Reg
+    #|struct Reg { n : Int }
+    #|struct Cell { mut n : Int }
+    #|let G : Cell = Cell::{ n: 0 }
+    #|fn Reg::touch() -> Unit { G.n = G.n + 1 }
+    #|pub fn main(w : World) -> Int {
+    #|  scope(w, fn(s : Scope) -> Unit { spawn(s, fn() -> Unit { Reg::touch() }) })
+    #|  0
+    #|}
+  let alias_method_cr = check_source_files_with_imports("app", ["app.pion"], [alias_method_src], [dep_ip], true)
+  assert_true(mg_test_has_not_send(alias_method_cr.diagnostics), check_result_to_json(alias_method_cr.diagnostics))
+
+  // Cross-package `impl MutTouch for Int` touching a mutable top-level global (source and `.pionstub`).
+  let mid_src =
+    #|let G : Array[Int] = []
+    #|pub trait MutTouch { fn touch() -> Unit }
+    #|impl MutTouch for Int { fn touch() -> Unit { G.push(1) } }
+  let mid_cr = check_source_files_with_imports("mid", ["mid.pion"], [mid_src], [], true)
+  assert_eq(mid_cr.diagnostics.length(), 0)
+  let mid_stub = emit_pion_stub_ex_tc(mid_cr.pkg, mid_cr.tc, "", "")
+  let mid_stub_cr = check_source_files_with_imports("mid", ["mid.pionstub"], [mid_stub], [], true)
+  assert_eq(mid_stub_cr.diagnostics.length(), 0)
+  for ip in [ImportedPkg::{ name: mid_cr.tc.pkg_name, tc: mid_cr.tc }, ImportedPkg::{ name: mid_stub_cr.tc.pkg_name, tc: mid_stub_cr.tc }] {
+    let app_src =
+      #|import "mid"
+      #|pub fn main(w : World) -> Int {
+      #|  scope(w, fn(s : Scope) -> Unit { spawn(s, fn() -> Unit { Int::touch() }) })
+      #|  0
+      #|}
+    let app_cr = check_source_files_with_imports("app", ["app.pion"], [app_src], [ip], true)
+    assert_true(mg_test_has_not_send(app_cr.diagnostics), check_result_to_json(app_cr.diagnostics))
+  }
+
+  // Positive case: real built-in static constructors continue to pass in spawn and with_lock.
+  let ok_src =
+    #|pub fn main(w : World) -> Int {
+    #|  scope(w, fn(s : Scope) -> Unit {
+    #|    spawn(s, fn() -> Unit {
+    #|      let _a : Array[Int] = Array::new()
+    #|      let _m = Mutex::new(1)
+    #|      let _c : Channel[Int] = Channel::new(1)
+    #|      let _f = Double::from_bits(0L)
+    #|      let _b = ImmBytes::from_string("ok")
+    #|      _m.with_lock(fn(x : Int) -> Unit { let _ = x })
+    #|    })
+    #|  })
+    #|  0
+    #|}
+  let (ok_pos, json_pos, _) = check_one(ok_src)
+  assert_true(ok_pos, json_pos)
+}
