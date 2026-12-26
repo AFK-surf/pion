@@ -979,6 +979,113 @@ test "windows Job Objects: kill-on-close + explicit breakaway only; a grandchild
   unsafe { c_proc_close(c.handle) }
 }
 
+fn assert_win_job_flags(label : String, h : Int64) -> Unit {
+  let flags = unsafe { c_test_job_query(h, 0) }
+  assert(flags >= 0, label + ": child has a Job Object immediately after spawn")
+  assert(flags / 8192 % 2 == 1, label + ": KILL_ON_JOB_CLOSE set, flags " + flags.to_string())
+  assert(flags / 2048 % 2 == 1, label + ": BREAKAWAY_OK set, flags " + flags.to_string())
+  assert(flags / 4096 % 2 == 0, label + ": SILENT_BREAKAWAY_OK not set, flags " + flags.to_string())
+  let bind_mode = unsafe { c_test_job_query(h, 3) }
+  assert(bind_mode == 1, label + ": expected atomic PROC_THREAD_ATTRIBUTE_JOB_LIST (1), got " + bind_mode.to_string())
+}
+
+test "windows Job Objects: start, child_spawn, and ConPTY are bound atomically at spawn" {
+  if !is_windows() {
+    return
+  }
+  let opts = SpawnOptions::{ ..spawn_options(), stdin: Stdio::Null, stdout: Stdio::Null, stderr: Stdio::Null }
+  match child_spawn_impl(["cmd.exe", "/d", "/c", "exit 0"], spawn_options()) {
+    Ok(c) => {
+      assert_win_job_flags("child_spawn", c.handle)
+      let _ = wait_impl(c.handle, 1)
+      unsafe { c_proc_close(c.handle) }
+    }
+    Err(e) => assert(false, "child_spawn: " + e.message)
+  }
+  match start_impl(["cmd.exe", "/d", "/c", "exit 0"], opts) {
+    Ok(c) => {
+      assert_win_job_flags("start", c.handle)
+      let _ = wait_impl(c.handle, 1)
+      unsafe { c_proc_close(c.handle) }
+    }
+    Err(e) => assert(false, "start: " + e.message)
+  }
+  match pty_spawn_impl(["cmd.exe", "/d", "/c", "exit 0"], 80, 24, spawn_options()) {
+    Ok(p) => {
+      assert_win_job_flags("pty_spawn", p.handle)
+      let _ = wait_impl(p.handle, 1)
+      unsafe { c_proc_close(p.handle) }
+    }
+    Err(e) => assert(false, "pty_spawn: " + e.message)
+  }
+  // Exercise the CreateProcessW ERROR_ACCESS_DENIED retry path with a real
+  // executable whose execute permission is denied (a directory fails earlier
+  // in resolve_win_program as IsADirectory).
+  let dir = tmp_dir("jobacl")
+  let denied_exe = dir + "\\denied.exe"
+  let sys_root = match get_env("SystemRoot") {
+    Some(r) => r
+    None => "C:\\Windows"
+  }
+  let src_exe = sys_root + "\\System32\\where.exe"
+  let copts = SpawnOptions::{ ..spawn_options(), cwd: dir }
+  let oopts = OutputOptions::{ ..output_options(), timeout_ms: 5000 }
+  let cp = must(output_impl(["cmd.exe", "/d", "/c", "copy", "/y", src_exe, "denied.exe"], copts, oopts), "copy denied.exe")
+  if !cp.status.success() {
+    remove(denied_exe)
+    remove(dir)
+    assert(false, "copy denied.exe " + st_str(cp.status) + ": " + cp.stderr.to_string())
+  }
+  let deny = must(output_impl(["icacls", "denied.exe", "/deny", "*S-1-1-0:(X)"], copts, oopts), "icacls deny")
+  if !deny.status.success() {
+    let _ = output_impl(["icacls", "denied.exe", "/remove:d", "*S-1-1-0"], copts, oopts)
+    remove(denied_exe)
+    remove(dir)
+    assert(false, "icacls deny " + st_str(deny.status) + ": " + deny.stderr.to_string())
+  }
+
+  let mut err_no_kill = ""
+  let mut kind_no_kill_ok = false
+  match start_impl([denied_exe], opts) {
+    Ok(c) => {
+      let _ = wait_impl(c.handle, 1)
+      unsafe { c_proc_close(c.handle) }
+      err_no_kill = "unexpectedly launched denied.exe (kill_group_on_reap=false)"
+    }
+    Err(e) => {
+      kind_no_kill_ok = ioerr::is_kind(e, ioerr::ErrorKind::PermissionDenied)
+      err_no_kill = e.message
+    }
+  }
+
+  let kopts = SpawnOptions::{ ..opts, new_process_group: true, kill_group_on_reap: true }
+  let mut err_with_kill = ""
+  let mut kind_with_kill_ok = false
+  match start_impl([denied_exe], kopts) {
+    Ok(c) => {
+      let _ = wait_impl(c.handle, 1)
+      unsafe { c_proc_close(c.handle) }
+      err_with_kill = "unexpectedly launched denied.exe (kill_group_on_reap=true)"
+    }
+    Err(e) => {
+      kind_with_kill_ok = ioerr::is_kind(e, ioerr::ErrorKind::PermissionDenied)
+      err_with_kill = e.message
+    }
+  }
+
+  // Always restore ACL and remove temp artifacts before asserting.
+  let _ = output_impl(["icacls", "denied.exe", "/remove:d", "*S-1-1-0"], copts, oopts)
+  remove(denied_exe)
+  remove(dir)
+
+  assert(kind_no_kill_ok, "denied.exe (kill_group_on_reap=false) must fail with PermissionDenied: " + err_no_kill)
+  assert(err_no_kill.contains("CreateProcessW"), "denied.exe (kill_group_on_reap=false) must reach CreateProcessW: " + err_no_kill)
+  assert(!err_no_kill.contains("kill_group_on_reap"), "denied.exe (kill_group_on_reap=false) must not blame kill_group_on_reap: " + err_no_kill)
+  assert(kind_with_kill_ok, "denied.exe (kill_group_on_reap=true) must fail with PermissionDenied: " + err_with_kill)
+  assert(err_with_kill.contains("CreateProcessW"), "denied.exe (kill_group_on_reap=true) must reach CreateProcessW: " + err_with_kill)
+  assert(!err_with_kill.contains("kill_group_on_reap"), "denied.exe (kill_group_on_reap=true) must not blame kill_group_on_reap: " + err_with_kill)
+}
+
 // (cmd.exe running ping.exe, every stream the null device; with `keep`: `keep_tree_on_close`): the child, its PID, and
 // ping's (the other process in its Job Object), waited for in 50 ms slices of cmd's own wait (10 s at most)
 fn spawn_cmd_ping(w : World, keep : Bool) -> (Child, Int, Int) {

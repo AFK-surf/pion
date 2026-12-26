@@ -28,6 +28,9 @@
 #ifndef PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE
 #define PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE 0x00020016
 #endif
+#ifndef PROC_THREAD_ATTRIBUTE_JOB_LIST
+#define PROC_THREAD_ATTRIBUTE_JOB_LIST 0x0002000D
+#endif
 
 typedef void *PionHPCON;
 typedef HRESULT (WINAPI *PionCreatePseudoConsoleFn)(COORD, HANDLE, HANDLE, DWORD, PionHPCON *);
@@ -57,6 +60,7 @@ typedef struct {
     int exit_code;
     int kill_group_on_reap; /* SpawnOptions.kill_group_on_reap */
     int keep_tree_on_close; /* SpawnOptions.keep_tree_on_close */
+    int job_bind_mode;      /* PION_JOB_BIND_* */
 } PionProc;
 
 typedef struct {
@@ -967,14 +971,286 @@ static int check_win_cwd(const WCHAR *wcwd, const char *cwd, char *err_buf, int3
     return 1;
 }
 
-#define PION_LAUNCH_INHERIT 0 /* suspended, caller assigns a kill-on-close job */
+#define PION_LAUNCH_INHERIT 0 /* bound atomically into a kill-on-close job */
 #define PION_LAUNCH_EXEC 1    /* shares the console, no job of ours */
 #define PION_LAUNCH_DETACHED 2 /* no console, new group, out of our job */
 #define PION_LAUNCH_PIPED 3   /* `child_spawn`: as INHERIT, but never on our console */
 
+#define PION_JOB_BIND_NONE 0
+#define PION_JOB_BIND_ATOMIC_JOB_LIST 1
+#define PION_JOB_BIND_SUSPENDED_ASSIGN 2
+
+static WCHAR *win_dup_wide(const WCHAR *s) {
+    if (!s) return NULL;
+    SIZE_T bytes = (wcslen(s) + 1) * sizeof(WCHAR);
+    WCHAR *copy = (WCHAR *)malloc(bytes);
+    if (copy) memcpy(copy, s, bytes);
+    return copy;
+}
+
+/* Builds a PROC_THREAD_ATTRIBUTE_LIST with the requested subset of
+ * HANDLE_LIST, PSEUDOCONSOLE, and JOB_LIST.
+ *
+ * When `job_ptr` is non-NULL, Windows 10+ binds the child into *job_ptr
+ * atomically inside CreateProcessW via PROC_THREAD_ATTRIBUTE_JOB_LIST so no
+ * CREATE_SUSPENDED window exists where a parent crash leaves a permanently
+ * suspended process outside the kill-on-close Job Object. If
+ * UpdateProcThreadAttribute(..., PROC_THREAD_ATTRIBUTE_JOB_LIST, ...) itself
+ * fails (older Windows), we rebuild without JOB_LIST and leave
+ * *out_job_in_list as 0 so the caller falls back to CREATE_SUSPENDED +
+ * immediate AssignProcessToJobObject + ResumeThread.
+ *
+ * Returns NULL with *out_err == 0 only when there are no attributes to attach
+ * (including after stripping an unsupported JOB_LIST when n_inherit == 0 and
+ * hpc == NULL). Any non-zero *out_err is a fatal attribute-list failure. */
+static LPPROC_THREAD_ATTRIBUTE_LIST build_win_attr_list(
+    HANDLE *inherit_list, DWORD n_inherit,
+    PionHPCON hpc,
+    HANDLE *job_ptr,
+    int *out_job_in_list,
+    DWORD *out_err) {
+
+    DWORD count = (n_inherit > 0 ? 1u : 0u) + (hpc ? 1u : 0u) + (job_ptr ? 1u : 0u);
+    *out_job_in_list = 0;
+    *out_err = 0;
+    if (count == 0) return NULL;
+
+    SIZE_T attr_size = 0;
+    InitializeProcThreadAttributeList(NULL, count, 0, &attr_size);
+    if (attr_size == 0) {
+        DWORD e = GetLastError();
+        *out_err = e ? e : ERROR_INVALID_PARAMETER;
+        return NULL;
+    }
+    LPPROC_THREAD_ATTRIBUTE_LIST attr_list = (LPPROC_THREAD_ATTRIBUTE_LIST)malloc(attr_size);
+    if (!attr_list) {
+        /* Do not leave stale ERROR_INSUFFICIENT_BUFFER from the size probe. */
+        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+        *out_err = ERROR_NOT_ENOUGH_MEMORY;
+        return NULL;
+    }
+    if (!InitializeProcThreadAttributeList(attr_list, count, 0, &attr_size)) {
+        DWORD e = GetLastError();
+        free(attr_list);
+        *out_err = e ? e : ERROR_OUTOFMEMORY;
+        return NULL;
+    }
+    if (n_inherit > 0 && !UpdateProcThreadAttribute(
+            attr_list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+            inherit_list, (SIZE_T)n_inherit * sizeof(HANDLE), NULL, NULL)) {
+        DWORD e = GetLastError();
+        DeleteProcThreadAttributeList(attr_list);
+        free(attr_list);
+        *out_err = e ? e : ERROR_INVALID_PARAMETER;
+        return NULL;
+    }
+    if (hpc && !UpdateProcThreadAttribute(
+            attr_list, 0, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
+            hpc, sizeof(hpc), NULL, NULL)) {
+        DWORD e = GetLastError();
+        DeleteProcThreadAttributeList(attr_list);
+        free(attr_list);
+        *out_err = e ? e : ERROR_INVALID_PARAMETER;
+        return NULL;
+    }
+    if (job_ptr) {
+        if (UpdateProcThreadAttribute(
+                attr_list, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST,
+                job_ptr, sizeof(HANDLE), NULL, NULL)) {
+            *out_job_in_list = 1;
+        } else {
+            DeleteProcThreadAttributeList(attr_list);
+            free(attr_list);
+            if (n_inherit == 0 && !hpc) return NULL;
+            return build_win_attr_list(inherit_list, n_inherit, hpc, NULL, out_job_in_list, out_err);
+        }
+    }
+    return attr_list;
+}
+
+static int win_is_job_list_retry_err(DWORD err) {
+    return err == ERROR_NOT_SUPPORTED ||
+           err == ERROR_INVALID_PARAMETER ||
+           err == ERROR_ACCESS_DENIED;
+}
+
+/* Calls CreateProcessW with optional atomic Job Object binding via
+ * PROC_THREAD_ATTRIBUTE_JOB_LIST (no CREATE_SUSPENDED on Windows 10/11).
+ *
+ * `*io_job` stays alive and unmodified across CreateProcessW and
+ * DeleteProcThreadAttributeList. On success, `*io_job` holds the job handle
+ * (or NULL if no job was requested or graceful degradation dropped it) and
+ * `pi->hThread` remains open for the caller to close (the child is already
+ * running in every case). On failure:
+ *   - `*out_attr_failed != 0`: attribute-list construction failed.
+ *   - `*out_job_failed != 0`: `kill_group_on_reap` required a job and
+ *     AssignProcessToJobObject failed (child already terminated and closed).
+ *   - Otherwise CreateProcessW itself failed with `*out_err`.
+ * `*io_job` ownership remains with the caller on failure too. */
+static int win_create_process_with_job(
+    WCHAR *app_name, WCHAR *cmd_line,
+    HANDLE *inherit_list, DWORD n_inherit,
+    PionHPCON hpc,
+    const HANDLE std_h[3], int set_std_handles,
+    DWORD base_cflags,
+    WCHAR *env_block, WCHAR *wcwd,
+    HANDLE *io_job, int kill_group_on_reap,
+    PROCESS_INFORMATION *pi,
+    int *out_job_bind_mode,
+    int *out_attr_failed, int *out_job_failed, DWORD *out_err) {
+
+    HANDLE job = io_job ? *io_job : NULL;
+    int job_in_list = 0;
+    DWORD ae = 0;
+    if (out_job_bind_mode) *out_job_bind_mode = PION_JOB_BIND_NONE;
+    *out_attr_failed = 0;
+    *out_job_failed = 0;
+    *out_err = 0;
+
+    LPPROC_THREAD_ATTRIBUTE_LIST attr_list =
+        build_win_attr_list(inherit_list, n_inherit, hpc, job ? &job : NULL, &job_in_list, &ae);
+    if (ae != 0) {
+        *out_attr_failed = 1;
+        *out_err = ae;
+        return 0;
+    }
+
+    /* CreateProcessW may modify lpCommandLine in place; preserve an unmodified
+     * copy before the first call so a JOB_LIST fallback retry never reuses a
+     * mutated buffer. */
+    WCHAR *cmd_retry = NULL;
+    if (job_in_list && cmd_line) {
+        cmd_retry = win_dup_wide(cmd_line);
+        if (!cmd_retry) {
+            if (attr_list) {
+                DeleteProcThreadAttributeList(attr_list);
+                free(attr_list);
+            }
+            SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+            *out_attr_failed = 1;
+            *out_err = ERROR_NOT_ENOUGH_MEMORY;
+            return 0;
+        }
+    }
+
+    STARTUPINFOEXW siex;
+    memset(&siex, 0, sizeof(siex));
+    if (set_std_handles) {
+        siex.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        siex.StartupInfo.hStdInput = std_h[0];
+        siex.StartupInfo.hStdOutput = std_h[1];
+        siex.StartupInfo.hStdError = std_h[2];
+    }
+    DWORD cflags = base_cflags;
+    if (attr_list) {
+        siex.StartupInfo.cb = sizeof(siex);
+        siex.lpAttributeList = attr_list;
+        cflags |= EXTENDED_STARTUPINFO_PRESENT;
+    } else {
+        siex.StartupInfo.cb = sizeof(siex.StartupInfo);
+    }
+
+    BOOL b_inherit = (n_inherit > 0) ? TRUE : FALSE;
+    int need_suspend = (job != NULL && !job_in_list);
+    int tried_suspended = 0;
+    BOOL ok = CreateProcessW(
+        app_name, cmd_line, NULL, NULL, b_inherit,
+        cflags | (need_suspend ? CREATE_SUSPENDED : 0),
+        env_block, wcwd, &siex.StartupInfo, pi);
+    DWORD ce = ok ? 0 : GetLastError();
+    if (ok) {
+        tried_suspended = need_suspend;
+    } else if (job_in_list && win_is_job_list_retry_err(ce)) {
+        /* Distinguish JOB_LIST rejection (e.g. non-nested job or older kernel)
+         * from a real executable error such as ERROR_ACCESS_DENIED on a bad
+         * path. Keep `job` and retry once with the unmodified command line
+         * copy, no JOB_LIST, and CREATE_SUSPENDED + immediate assign so a
+         * transient/unexpected ACCESS_DENIED does not weaken containment to no
+         * job; only AssignProcessToJobObject failure degrades to job = NULL
+         * when kill_group_on_reap is off. */
+        if (attr_list) {
+            DeleteProcThreadAttributeList(attr_list);
+            free(attr_list);
+            attr_list = NULL;
+        }
+        int unused_job_in_list = 0;
+        DWORD ae2 = 0;
+        attr_list = build_win_attr_list(inherit_list, n_inherit, hpc, NULL, &unused_job_in_list, &ae2);
+        if (ae2 != 0) {
+            free(cmd_retry);
+            *out_attr_failed = 1;
+            *out_err = ae2;
+            return 0;
+        }
+        siex.lpAttributeList = attr_list;
+        siex.StartupInfo.cb = attr_list ? sizeof(siex) : sizeof(siex.StartupInfo);
+        cflags = base_cflags | (attr_list ? EXTENDED_STARTUPINFO_PRESENT : 0);
+        ok = CreateProcessW(
+            app_name, cmd_retry ? cmd_retry : cmd_line, NULL, NULL, b_inherit,
+            cflags | CREATE_SUSPENDED,
+            env_block, wcwd, &siex.StartupInfo, pi);
+        ce = ok ? 0 : GetLastError();
+        tried_suspended = ok ? 1 : 0;
+    }
+
+    if (ok && job) {
+        if (!tried_suspended) {
+            if (out_job_bind_mode) *out_job_bind_mode = PION_JOB_BIND_ATOMIC_JOB_LIST;
+        } else {
+            /* Fallback (UpdateProcThreadAttribute or CreateProcessW rejected
+             * JOB_LIST): assign immediately with no intervening
+             * free/CloseHandle/unlock. */
+            BOOL assigned = AssignProcessToJobObject(job, pi->hProcess);
+            DWORD je = assigned ? 0 : GetLastError();
+            if (!assigned) {
+                if (kill_group_on_reap) {
+                    TerminateProcess(pi->hProcess, 137);
+                    CloseHandle(pi->hThread);
+                    CloseHandle(pi->hProcess);
+                    memset(pi, 0, sizeof(*pi));
+                    if (attr_list) {
+                        DeleteProcThreadAttributeList(attr_list);
+                        free(attr_list);
+                    }
+                    free(cmd_retry);
+                    *out_job_failed = 1;
+                    *out_err = je ? je : ERROR_NOT_SUPPORTED;
+                    return 0;
+                }
+                ResumeThread(pi->hThread);
+                if (attr_list) {
+                    DeleteProcThreadAttributeList(attr_list);
+                    free(attr_list);
+                }
+                free(cmd_retry);
+                CloseHandle(job);
+                *io_job = NULL;
+                if (out_job_bind_mode) *out_job_bind_mode = PION_JOB_BIND_NONE;
+                return 1;
+            }
+            ResumeThread(pi->hThread);
+            if (out_job_bind_mode) *out_job_bind_mode = PION_JOB_BIND_SUSPENDED_ASSIGN;
+        }
+    }
+
+    if (attr_list) {
+        DeleteProcThreadAttributeList(attr_list);
+        free(attr_list);
+    }
+    free(cmd_retry);
+    if (io_job) *io_job = job;
+    if (!ok) {
+        *out_err = ce;
+        return 0;
+    }
+    return 1;
+}
+
 /* Common CreateProcessW path for every argv launch but the PTY: std handles
  * (inherited, redirected, pipes or NUL) whitelisted through
- * PROC_THREAD_ATTRIBUTE_HANDLE_LIST so no other inheritable handle leaks.
+ * PROC_THREAD_ATTRIBUTE_HANDLE_LIST so no other inheritable handle leaks, and
+ * PION_LAUNCH_INHERIT / PION_LAUNCH_PIPED bound atomically into a kill-on-close
+ * Job Object via PROC_THREAD_ATTRIBUTE_JOB_LIST.
  * `parent` receives our ends of pipes (closed on failure). */
 static int win_launch(
     const char *const *argv, int32_t argc,
@@ -983,12 +1259,15 @@ static int win_launch(
     const char *const *env_unset_keys, int32_t env_unset_count,
     int32_t clear_env, int32_t flags,
     const int32_t kinds[3], const char *const paths[3],
-    int mode, PROCESS_INFORMATION *pi, HANDLE parent[3],
+    int mode, int kill_group_on_reap,
+    PROCESS_INFORMATION *pi, HANDLE parent[3], HANDLE *out_job, int *out_job_bind_mode,
     char *err_buf, int32_t err_cap) {
 
     ensure_init();
     memset(pi, 0, sizeof(*pi));
     for (int i = 0; i < 3; i++) parent[i] = NULL;
+    if (out_job) *out_job = NULL;
+    if (out_job_bind_mode) *out_job_bind_mode = PION_JOB_BIND_NONE;
     WCHAR *app_name = NULL, *cmd_line = NULL, *env_block = NULL;
     if (!prepare_win_launch(argv, argc, env_set_keys, env_set_vals, env_set_count,
                             env_unset_keys, env_unset_count, clear_env,
@@ -1000,8 +1279,24 @@ static int win_launch(
         free(wcwd); free(app_name); free(cmd_line); free(env_block);
         return 0;
     }
+
+    int use_job = (mode == PION_LAUNCH_INHERIT || mode == PION_LAUNCH_PIPED);
+    HANDLE job = NULL;
+    if (use_job) {
+        job = create_kill_job();
+        DWORD job_err = job ? 0 : GetLastError();
+        if (!job && kill_group_on_reap) {
+            free(wcwd); free(app_name); free(cmd_line); free(env_block);
+            set_win_err(err_buf, err_cap,
+                        "kill_group_on_reap: the child could not be put in a Job Object",
+                        job_err ? job_err : ERROR_NOT_SUPPORTED);
+            return 0;
+        }
+    }
+
     HANDLE std_h[3];
     if (!open_win_stdio(kinds, paths, mode == PION_LAUNCH_DETACHED, std_h, parent, err_buf, err_cap)) {
+        if (job) CloseHandle(job);
         free(wcwd); free(app_name); free(cmd_line); free(env_block);
         return 0;
     }
@@ -1015,98 +1310,63 @@ static int win_launch(
         if (!dup) inherit_list[n_inherit++] = std_h[i];
     }
 
-    LPPROC_THREAD_ATTRIBUTE_LIST attr_list = NULL;
-    DWORD ae = 0;
-    if (n_inherit > 0) {
-        SIZE_T attr_size = 0;
-        InitializeProcThreadAttributeList(NULL, 1, 0, &attr_size);
-        attr_list = (LPPROC_THREAD_ATTRIBUTE_LIST)malloc(attr_size);
-        if (!attr_list || !InitializeProcThreadAttributeList(attr_list, 1, 0, &attr_size)) {
-            ae = GetLastError();
-            free(attr_list);
-            attr_list = NULL;
-        } else if (!UpdateProcThreadAttribute(attr_list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-                                              inherit_list, n_inherit * sizeof(HANDLE), NULL, NULL)) {
-            ae = GetLastError();
-            DeleteProcThreadAttributeList(attr_list);
-            free(attr_list);
-            attr_list = NULL;
-        }
-        if (!attr_list) {
-            for (int i = 0; i < 3; i++) {
-                if (std_h[i]) CloseHandle(std_h[i]);
-                if (parent[i]) CloseHandle(parent[i]);
-                parent[i] = NULL;
-            }
-            free(wcwd); free(app_name); free(cmd_line); free(env_block);
-            set_win_err(err_buf, err_cap, "process attribute list failed", ae ? ae : ERROR_OUTOFMEMORY);
-            return 0;
-        }
-    }
-
-    STARTUPINFOEXW siex;
-    memset(&siex, 0, sizeof(siex));
-    siex.StartupInfo.cb = sizeof(siex);
-    if (n_inherit > 0) {
-        siex.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-        siex.StartupInfo.hStdInput = std_h[0];
-        siex.StartupInfo.hStdOutput = std_h[1];
-        siex.StartupInfo.hStdError = std_h[2];
-        siex.lpAttributeList = attr_list;
-    }
-
-    DWORD cflags = CREATE_UNICODE_ENVIRONMENT;
-    if (attr_list) cflags |= EXTENDED_STARTUPINFO_PRESENT;
-    if (flags & 1) cflags |= CREATE_NEW_PROCESS_GROUP;
+    DWORD base_cflags = CREATE_UNICODE_ENVIRONMENT;
+    if (flags & 1) base_cflags |= CREATE_NEW_PROCESS_GROUP;
     int breakaway = 0;
     if (mode == PION_LAUNCH_DETACHED) {
-        cflags |= DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
+        base_cflags |= DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
         BOOL in_job = FALSE;
         if (IsProcessInJob(GetCurrentProcess(), NULL, &in_job) && in_job) {
-            cflags |= CREATE_BREAKAWAY_FROM_JOB;
+            base_cflags |= CREATE_BREAKAWAY_FROM_JOB;
             breakaway = 1;
         }
     } else if (mode == PION_LAUNCH_PIPED) {
-        cflags |= CREATE_SUSPENDED | CREATE_NO_WINDOW;
-    } else {
-        if (mode == PION_LAUNCH_INHERIT) cflags |= CREATE_SUSPENDED;
-        if (GetConsoleCP() == 0) cflags |= CREATE_NO_WINDOW; /* caller has no console */
+        base_cflags |= CREATE_NO_WINDOW;
+    } else if (GetConsoleCP() == 0) {
+        base_cflags |= CREATE_NO_WINDOW; /* caller has no console */
     }
-    BOOL ok = CreateProcessW(app_name, cmd_line, NULL, NULL, n_inherit > 0 ? TRUE : FALSE,
-                             cflags, env_block, wcwd, &siex.StartupInfo, pi);
-    DWORD ce = ok ? 0 : GetLastError();
 
-    if (attr_list) {
-        DeleteProcThreadAttributeList(attr_list);
-        free(attr_list);
-    }
+    int attr_failed = 0, job_failed = 0, job_bind_mode = PION_JOB_BIND_NONE;
+    DWORD ce = 0;
+    int ok = win_create_process_with_job(
+        app_name, cmd_line, inherit_list, n_inherit, NULL,
+        std_h, n_inherit > 0 ? 1 : 0, base_cflags,
+        env_block, wcwd, use_job ? &job : NULL, kill_group_on_reap,
+        pi, &job_bind_mode, &attr_failed, &job_failed, &ce);
+
     for (int i = 0; i < 3; i++) if (std_h[i]) CloseHandle(std_h[i]);
     free(wcwd); free(app_name); free(cmd_line); free(env_block);
 
     if (!ok) {
+        if (job) CloseHandle(job);
         for (int i = 0; i < 3; i++) {
             if (parent[i]) CloseHandle(parent[i]);
             parent[i] = NULL;
         }
-        const char *what = mode == PION_LAUNCH_DETACHED ? "spawn_detached failed" :
-                           mode == PION_LAUNCH_EXEC ? "exec failed" : "spawn failed";
-        char ctx[160];
-        if (breakaway && ce == ERROR_ACCESS_DENIED) {
+        if (attr_failed) {
+            set_win_err(err_buf, err_cap, "process attribute list failed", ce);
+        } else if (job_failed) {
+            set_win_err(err_buf, err_cap,
+                        "kill_group_on_reap: the child could not be put in a Job Object", ce);
+        } else if (breakaway && ce == ERROR_ACCESS_DENIED) {
             /* Not a file permission: this environment cannot detach at all. */
             set_win_err_kind(err_buf, err_cap, PION_IOERR_UNSUPPORTED,
                              "spawn_detached: this process's Job Object does not allow breakaway "
                              "(CREATE_BREAKAWAY_FROM_JOB refused), so the child could not outlive it", ce);
         } else {
+            const char *what = mode == PION_LAUNCH_DETACHED ? "spawn_detached failed" :
+                               mode == PION_LAUNCH_EXEC ? "exec failed" : "spawn failed";
+            char ctx[160];
             snprintf(ctx, sizeof(ctx), "%s: CreateProcessW %.100s failed", what, argv[0]);
             set_win_err(err_buf, err_cap, ctx, ce);
         }
         return 0;
     }
+    if (out_job) *out_job = job;
+    if (out_job_bind_mode) *out_job_bind_mode = job_bind_mode;
     return 1;
 }
 
-/* Wraps a launched, still suspended child: kill-on-close Job Object, resume,
- * register. NULL (and the tree ended) on failure. */
 /* Records the exit of a child whose process handle is signalled. With
  * kill_group_on_reap, what is left of its Job Object is ended right away
  * (POSIX kills its process group at the same point); the child's own exit
@@ -1119,28 +1379,12 @@ static void record_exit(PionProc *p, DWORD code) {
     if (p->kill_group_on_reap && p->h_job) (void)TerminateJobObject(p->h_job, 137);
 }
 
-static int64_t register_child(PROCESS_INFORMATION *pi, HANDLE parent[3], int new_group, int kill_group_on_reap,
+/* Registers a launched, already-running child (bound atomically into `job`
+ * by win_launch on Windows 10/11, or via immediate AssignProcessToJobObject
+ * on older Windows). NULL (and the tree ended) on failure. */
+static int64_t register_child(PROCESS_INFORMATION *pi, HANDLE parent[3], HANDLE job,
+                            int job_bind_mode, int new_group, int kill_group_on_reap,
                             int keep_tree_on_close, char *err_buf, int32_t err_cap) {
-    HANDLE job = create_kill_job();
-    DWORD job_err = job ? 0 : GetLastError();
-    if (job && !AssignProcessToJobObject(job, pi->hProcess)) {
-        /* Graceful fallback when parent is in a non-nested job */
-        job_err = GetLastError();
-        CloseHandle(job);
-        job = NULL;
-    }
-    if (!job && kill_group_on_reap) {
-        /* The caller asked for what only a Job Object gives: no handle
-         * without that guarantee; the child is ended (child_spawn and
-         * inherit-mode children are still suspended here). */
-        TerminateProcess(pi->hProcess, 137);
-        CloseHandle(pi->hThread);
-        CloseHandle(pi->hProcess);
-        for (int i = 0; i < 3; i++) if (parent[i]) CloseHandle(parent[i]);
-        set_win_err(err_buf, err_cap, "kill_group_on_reap: the child could not be put in a Job Object", job_err ? job_err : ERROR_NOT_SUPPORTED);
-        return 0;
-    }
-    ResumeThread(pi->hThread);
     CloseHandle(pi->hThread);
 
     PionProc *p = (PionProc *)calloc(1, sizeof(PionProc));
@@ -1158,6 +1402,7 @@ static int64_t register_child(PROCESS_INFORMATION *pi, HANDLE parent[3], int new
         p->new_group = new_group;
         p->kill_group_on_reap = kill_group_on_reap;
         p->keep_tree_on_close = keep_tree_on_close;
+        p->job_bind_mode = job_bind_mode;
         handle = slot_register(p);
     }
     if (!handle) {
@@ -1187,12 +1432,15 @@ static int64_t spawn_core(
     char *err_buf, int32_t err_cap) {
     PROCESS_INFORMATION pi;
     HANDLE parent[3];
+    HANDLE job = NULL;
+    int job_bind_mode = PION_JOB_BIND_NONE;
+    int kill_group_on_reap = (flags & 4) != 0;
     if (!win_launch(argv, argc, cwd, env_set_keys, env_set_vals, env_set_count,
                     env_unset_keys, env_unset_count, clear_env, flags, kinds, paths,
-                    mode, &pi, parent, err_buf, err_cap)) {
+                    mode, kill_group_on_reap, &pi, parent, &job, &job_bind_mode, err_buf, err_cap)) {
         return 0;
     }
-    return register_child(&pi, parent, (flags & 1) != 0, (flags & 4) != 0, (flags & 8) != 0, err_buf, err_cap);
+    return register_child(&pi, parent, job, job_bind_mode, (flags & 1) != 0, kill_group_on_reap, (flags & 8) != 0, err_buf, err_cap);
 }
 
 /* `child_spawn`: three pipes, never on our console (CREATE_NO_WINDOW). */
@@ -1288,6 +1536,16 @@ int64_t pion_proc_pty_spawn(
         return 0;
     }
 
+    HANDLE job = create_kill_job();
+    DWORD job_err = job ? 0 : GetLastError();
+    if (!job && kill_group_on_reap) {
+        free(wcwd); free(app_name); free(cmd_line); free(env_block);
+        set_win_err(err_buf, err_cap,
+                    "kill_group_on_reap: the child could not be put in a Job Object",
+                    job_err ? job_err : ERROR_NOT_SUPPORTED);
+        return 0;
+    }
+
     HANDLE pty_in_rd = NULL, pty_in_wr = NULL;
     HANDLE pty_out_rd = NULL, pty_out_wr = NULL;
     /* Input: our write end is an overlapped named pipe (pty_write_timeout
@@ -1295,6 +1553,7 @@ int64_t pion_proc_pty_spawn(
      * handle, as for a child_spawn child's stdin. */
     int piped = create_overlapped_write_pipe(&pty_in_wr, &pty_in_rd, err_buf, err_cap);
     if (!piped || !create_overlapped_read_pipe(&pty_out_rd, &pty_out_wr, err_buf, err_cap)) {
+        if (job) CloseHandle(job);
         if (pty_in_rd) CloseHandle(pty_in_rd); if (pty_in_wr) CloseHandle(pty_in_wr);
         if (pty_out_rd) CloseHandle(pty_out_rd); if (pty_out_wr) CloseHandle(pty_out_wr);
         free(wcwd); free(app_name); free(cmd_line); free(env_block);
@@ -1307,6 +1566,7 @@ int64_t pion_proc_pty_spawn(
     PionHPCON hpc = NULL;
     HRESULT hr = g_create_conpty(size, pty_in_rd, pty_out_wr, 0, &hpc);
     if (FAILED(hr) || !hpc) {
+        if (job) CloseHandle(job);
         CloseHandle(pty_in_rd); CloseHandle(pty_out_wr);
         CloseHandle(pty_in_wr); CloseHandle(pty_out_rd);
         free(wcwd); free(app_name); free(cmd_line); free(env_block);
@@ -1314,76 +1574,39 @@ int64_t pion_proc_pty_spawn(
         return 0;
     }
 
-    SIZE_T attr_size = 0;
-    InitializeProcThreadAttributeList(NULL, 1, 0, &attr_size);
-    LPPROC_THREAD_ATTRIBUTE_LIST attr_list = (LPPROC_THREAD_ATTRIBUTE_LIST)malloc(attr_size);
-    if (!attr_list || !InitializeProcThreadAttributeList(attr_list, 1, 0, &attr_size) ||
-        !UpdateProcThreadAttribute(attr_list, 0, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
-                                   hpc, sizeof(hpc), NULL, NULL)) {
-        DWORD e = GetLastError();
-        if (attr_list) { DeleteProcThreadAttributeList(attr_list); free(attr_list); }
-        CloseHandle(pty_in_rd); CloseHandle(pty_out_wr);
-        CloseHandle(pty_in_wr); CloseHandle(pty_out_rd);
-        g_close_conpty(hpc);
-        free(wcwd); free(app_name); free(cmd_line); free(env_block);
-        set_win_err(err_buf, err_cap, "ConPTY attribute list failed", e);
-        return 0;
-    }
-
     /* Explicitly clear inherited std handles when spawning under ConPTY so a
      * parent with redirected pipes (e.g., CI runners / daemons) cannot leak
-     * non-console stdio handles into the child and bypass the pseudo-console. */
-    STARTUPINFOEXW siex;
-    memset(&siex, 0, sizeof(siex));
-    siex.StartupInfo.cb = sizeof(siex);
-    siex.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-    siex.StartupInfo.hStdInput = NULL;
-    siex.StartupInfo.hStdOutput = NULL;
-    siex.StartupInfo.hStdError = NULL;
-    siex.lpAttributeList = attr_list;
-
+     * non-console stdio handles into the child and bypass the pseudo-console.
+     * Bind the child atomically into `job` via PROC_THREAD_ATTRIBUTE_JOB_LIST
+     * alongside PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE. */
+    const HANDLE null_std[3] = {NULL, NULL, NULL};
     PROCESS_INFORMATION pi;
     memset(&pi, 0, sizeof(pi));
-
-    DWORD flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED;
-    BOOL ok = CreateProcessW(app_name, cmd_line, NULL, NULL, FALSE, flags,
-                             env_block, wcwd, &siex.StartupInfo, &pi);
-    DWORD ce = ok ? 0 : GetLastError();
+    int attr_failed = 0, job_failed = 0, job_bind_mode = PION_JOB_BIND_NONE;
+    DWORD ce = 0;
+    int ok = win_create_process_with_job(
+        app_name, cmd_line, NULL, 0, hpc, null_std, 1,
+        CREATE_UNICODE_ENVIRONMENT, env_block, wcwd,
+        &job, kill_group_on_reap != 0, &pi, &job_bind_mode, &attr_failed, &job_failed, &ce);
 
     CloseHandle(pty_in_rd);
     CloseHandle(pty_out_wr);
-    DeleteProcThreadAttributeList(attr_list);
-    free(attr_list);
     free(wcwd); free(app_name); free(cmd_line); free(env_block);
 
     if (!ok) {
+        if (job) CloseHandle(job);
         CloseHandle(pty_in_wr); CloseHandle(pty_out_rd);
         g_close_conpty(hpc);
-        set_win_err(err_buf, err_cap, "CreateProcessW (ConPTY) failed", ce);
-        return 0;
-    }
-
-    HANDLE job = create_kill_job();
-    DWORD job_err = job ? 0 : GetLastError();
-    if (job) {
-        if (!AssignProcessToJobObject(job, pi.hProcess)) {
-            job_err = GetLastError();
-            CloseHandle(job);
-            job = NULL;
+        if (attr_failed) {
+            set_win_err(err_buf, err_cap, "ConPTY attribute list failed", ce);
+        } else if (job_failed) {
+            set_win_err(err_buf, err_cap,
+                        "kill_group_on_reap: the child could not be put in a Job Object", ce);
+        } else {
+            set_win_err(err_buf, err_cap, "CreateProcessW (ConPTY) failed", ce);
         }
-    }
-    if (!job && kill_group_on_reap) {
-        /* As register_child: no handle without the guarantee asked for; the
-         * child is still suspended, so it is ended before it ran. */
-        TerminateProcess(pi.hProcess, 137);
-        CloseHandle(pi.hThread);
-        CloseHandle(pi.hProcess);
-        CloseHandle(pty_in_wr); CloseHandle(pty_out_rd);
-        g_close_conpty(hpc);
-        set_win_err(err_buf, err_cap, "kill_group_on_reap: the child could not be put in a Job Object", job_err ? job_err : ERROR_NOT_SUPPORTED);
         return 0;
     }
-    ResumeThread(pi.hThread);
     CloseHandle(pi.hThread);
 
     PionProc *p = (PionProc *)calloc(1, sizeof(PionProc));
@@ -1407,6 +1630,7 @@ int64_t pion_proc_pty_spawn(
     p->h_pty = hpc;
     p->is_pty = 1;
     p->kill_group_on_reap = kill_group_on_reap != 0;
+    p->job_bind_mode = job_bind_mode;
 
     int64_t handle = slot_register(p);
     if (!handle) {
@@ -1849,7 +2073,7 @@ int32_t pion_proc_exec_replace(
     HANDLE parent[3];
     if (!win_launch(argv, argc, cwd, env_set_keys, env_set_vals, env_set_count,
                     env_unset_keys, env_unset_count, clear_env, flags, kinds, paths,
-                    PION_LAUNCH_EXEC, &pi, parent, err_buf, err_cap)) {
+                    PION_LAUNCH_EXEC, 0, &pi, parent, NULL, NULL, err_buf, err_cap)) {
         if (handler) SetConsoleCtrlHandler(exec_ctrl_handler, FALSE);
         return -1;
     }
@@ -1888,7 +2112,7 @@ int32_t pion_proc_spawn_detached(
     HANDLE parent[3];
     if (!win_launch(argv, argc, cwd, env_set_keys, env_set_vals, env_set_count,
                     env_unset_keys, env_unset_count, clear_env, flags, kinds, paths,
-                    PION_LAUNCH_DETACHED, &pi, parent, err_buf, err_cap)) {
+                    PION_LAUNCH_DETACHED, 0, &pi, parent, NULL, NULL, err_buf, err_cap)) {
         return -1;
     }
     CloseHandle(pi.hThread);
@@ -2086,7 +2310,9 @@ char *pion_proc_look_path(const char *name, int32_t name_len, char *err_buf, int
  * (-1 here). `_job_query`: what = 0, the BasicLimitInformation.LimitFlags of
  * a child's Job Object; what = 1, the number of processes running in it;
  * what = 2, the PID of a process in it other than the child itself (0 when
- * there is none yet) (-1 without a job). */
+ * there is none yet) (-1 without a job); what = 3, how the child was bound to
+ * its Job Object (0 = none, 1 = atomic PROC_THREAD_ATTRIBUTE_JOB_LIST,
+ * 2 = CREATE_SUSPENDED + AssignProcessToJobObject). */
 int32_t pion_proc_test_set_sigint_ignored(int32_t ignore) {
     (void)ignore;
     return -1;
@@ -2108,13 +2334,16 @@ int32_t pion_proc_test_job_query(int64_t h, int32_t what) {
     if (!p) return -1;
     EnterCriticalSection(&p->cs);
     HANDLE job = p->h_job;
+    int bind_mode = p->job_bind_mode;
     LeaveCriticalSection(&p->cs);
     int32_t out = -1;
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION info;
     JOBOBJECT_BASIC_ACCOUNTING_INFORMATION acct;
     memset(&info, 0, sizeof(info));
     memset(&acct, 0, sizeof(acct));
-    if (!job) {
+    if (what == 3) {
+        out = (int32_t)bind_mode;
+    } else if (!job) {
     } else if (what == 0 && QueryInformationJobObject(job, JobObjectExtendedLimitInformation, &info, sizeof(info), NULL)) {
         out = (int32_t)info.BasicLimitInformation.LimitFlags;
     } else if (what == 1 && QueryInformationJobObject(job, JobObjectBasicAccountingInformation, &acct, sizeof(acct), NULL)) {

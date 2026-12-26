@@ -65,6 +65,9 @@ void pion_cli_unwatch_parent(void) {}
 #ifndef MAXIMUM_REPARSE_DATA_BUFFER_SIZE
 #define MAXIMUM_REPARSE_DATA_BUFFER_SIZE (16 * 1024)
 #endif
+#ifndef PROC_THREAD_ATTRIBUTE_JOB_LIST
+#define PROC_THREAD_ATTRIBUTE_JOB_LIST 0x0002000D
+#endif
 
 static wchar_t *pion_cli_utf8_to_wide(const char *data, size_t len) {
     if (!data || len == 0 || len > (size_t)INT_MAX ||
@@ -644,6 +647,58 @@ static DWORD WINAPI pion_cli_win_timeout_thread(LPVOID arg) {
     return 0;
 }
 
+static wchar_t *pion_cli_win_dup_wide(const wchar_t *s) {
+    if (!s) return NULL;
+    size_t bytes = (wcslen(s) + 1) * sizeof(wchar_t);
+    wchar_t *copy = (wchar_t *)malloc(bytes);
+    if (copy) memcpy(copy, s, bytes);
+    return copy;
+}
+
+/* Builds a PROC_THREAD_ATTRIBUTE_LIST with optional HANDLE_LIST and JOB_LIST.
+ * When `job_ptr` is non-NULL, *out_job_in_list is set to 1 iff
+ * PROC_THREAD_ATTRIBUTE_JOB_LIST was attached so CreateProcessW binds the
+ * child atomically without CREATE_SUSPENDED. If attaching JOB_LIST fails
+ * (older Windows), we rebuild with HANDLE_LIST alone so the caller falls back
+ * to CREATE_SUSPENDED + immediate AssignProcessToJobObject + ResumeThread. */
+static LPPROC_THREAD_ATTRIBUTE_LIST pion_cli_win_build_attr_list(
+    HANDLE *list, DWORD n, HANDLE *job_ptr, int *out_job_in_list, int *out_inherit) {
+    *out_job_in_list = 0;
+    *out_inherit = 0;
+    DWORD count = (n > 0 ? 1u : 0u) + (job_ptr ? 1u : 0u);
+    if (count == 0) return NULL;
+    SIZE_T asz = 0;
+    (void)InitializeProcThreadAttributeList(NULL, count, 0, &asz);
+    LPPROC_THREAD_ATTRIBUTE_LIST al = asz > 0 ? (LPPROC_THREAD_ATTRIBUTE_LIST)malloc(asz) : NULL;
+    if (!al || !InitializeProcThreadAttributeList(al, count, 0, &asz)) {
+        free(al);
+        return NULL;
+    }
+    if (n > 0) {
+        if (UpdateProcThreadAttribute(al, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, list,
+                                      (SIZE_T)n * sizeof(HANDLE), NULL, NULL)) {
+            *out_inherit = 1;
+        } else {
+            DeleteProcThreadAttributeList(al);
+            free(al);
+            if (!job_ptr) return NULL;
+            return pion_cli_win_build_attr_list(NULL, 0, job_ptr, out_job_in_list, out_inherit);
+        }
+    }
+    if (job_ptr) {
+        if (UpdateProcThreadAttribute(al, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST,
+                                      job_ptr, sizeof(HANDLE), NULL, NULL)) {
+            *out_job_in_list = 1;
+        } else {
+            DeleteProcThreadAttributeList(al);
+            free(al);
+            if (n == 0) return NULL;
+            return pion_cli_win_build_attr_list(list, n, NULL, out_job_in_list, out_inherit);
+        }
+    }
+    return al;
+}
+
 static uint8_t *pion_cli_exec_core_win(const char *argv_blob, int64_t argv_len, const char *env_blob, int64_t env_len,
                                        const char *stdin_data, int64_t stdin_len, int use_stdin_pipe,
                                        int32_t capture, int64_t timeout_ms, int32_t *exit_code_out, int64_t *out_len) {
@@ -742,6 +797,7 @@ static uint8_t *pion_cli_exec_core_win(const char *argv_blob, int64_t argv_len, 
     block[blen++] = L'\0';
 
     HANDLE job = NULL;
+    wchar_t *cmd_retry = NULL;
     if (timeout_ms > 0) {
         job = CreateJobObjectW(NULL, NULL);
         if (job) {
@@ -753,6 +809,17 @@ static uint8_t *pion_cli_exec_core_win(const char *argv_blob, int64_t argv_len, 
                 job = NULL;
             }
         }
+        if (job) {
+            /* CreateProcessW may modify lpCommandLine in place; keep an
+             * unmodified copy for the JOB_LIST fallback retry. */
+            cmd_retry = pion_cli_win_dup_wide(cmd);
+            if (!cmd_retry) {
+                CloseHandle(job);
+                free(block);
+                free(cmd);
+                return NULL;
+            }
+        }
     }
 
     SECURITY_ATTRIBUTES sa = { (DWORD)sizeof(sa), NULL, TRUE };
@@ -761,6 +828,7 @@ static uint8_t *pion_cli_exec_core_win(const char *argv_blob, int64_t argv_len, 
     PROCESS_INFORMATION pi;
     memset(&pi, 0, sizeof(pi));
     BOOL ok = FALSE;
+    int resume_failed = 0;
     AcquireSRWLockExclusive(&g_cli_exec_env_lock);
     /* Inheritable handles live only inside this lock and reach the child
      * through an explicit handle list, so concurrent spawns never leak them. */
@@ -820,31 +888,64 @@ static uint8_t *pion_cli_exec_core_win(const char *argv_blob, int64_t argv_len, 
             if (j == n) list[n++] = h;
         }
         DWORD flags = CREATE_UNICODE_ENVIRONMENT;
-        if (job) flags |= CREATE_SUSPENDED;
-        LPPROC_THREAD_ATTRIBUTE_LIST al = NULL;
-        BOOL inherit = FALSE;
-        if (n > 0) {
-            SIZE_T asz = 0;
-            (void)InitializeProcThreadAttributeList(NULL, 1, 0, &asz);
-            al = asz > 0 ? (LPPROC_THREAD_ATTRIBUTE_LIST)malloc(asz) : NULL;
-            if (al && InitializeProcThreadAttributeList(al, 1, 0, &asz)) {
-                if (UpdateProcThreadAttribute(al, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, list,
-                                              (SIZE_T)n * sizeof(HANDLE), NULL, NULL)) {
-                    siex.StartupInfo.cb = (DWORD)sizeof(siex);
-                    siex.lpAttributeList = al;
-                    flags |= EXTENDED_STARTUPINFO_PRESENT;
-                    inherit = TRUE;
-                } else {
+        int job_in_list = 0;
+        int inherit = 0;
+        LPPROC_THREAD_ATTRIBUTE_LIST al =
+            pion_cli_win_build_attr_list(list, n, job ? &job : NULL, &job_in_list, &inherit);
+        if (al) {
+            siex.StartupInfo.cb = (DWORD)sizeof(siex);
+            siex.lpAttributeList = al;
+            flags |= EXTENDED_STARTUPINFO_PRESENT;
+        }
+        int need_suspend = (job != NULL && !job_in_list);
+        int tried_suspended = 0;
+        ok = CreateProcessW(NULL, cmd, NULL, NULL, inherit ? TRUE : FALSE,
+                            flags | (need_suspend ? CREATE_SUSPENDED : 0),
+                            block, NULL, &siex.StartupInfo, &pi);
+        if (ok) {
+            tried_suspended = need_suspend;
+        } else if (job_in_list) {
+            DWORD ce = GetLastError();
+            if (ce == ERROR_NOT_SUPPORTED || ce == ERROR_INVALID_PARAMETER || ce == ERROR_ACCESS_DENIED) {
+                /* Keep `job` and retry once with the unmodified command line
+                 * copy, no JOB_LIST, and CREATE_SUSPENDED + immediate assign
+                 * so a transient/unexpected ACCESS_DENIED does not weaken
+                 * containment to no job; only AssignProcessToJobObject failure
+                 * drops `job`. */
+                if (al) {
                     DeleteProcThreadAttributeList(al);
                     free(al);
                     al = NULL;
                 }
-            } else {
-                free(al);
-                al = NULL;
+                int unused_job_in_list = 0;
+                al = pion_cli_win_build_attr_list(list, n, NULL, &unused_job_in_list, &inherit);
+                siex.lpAttributeList = al;
+                siex.StartupInfo.cb = al ? (DWORD)sizeof(siex) : (DWORD)sizeof(STARTUPINFOW);
+                flags = CREATE_UNICODE_ENVIRONMENT | (al ? EXTENDED_STARTUPINFO_PRESENT : 0);
+                ok = CreateProcessW(NULL, cmd_retry ? cmd_retry : cmd, NULL, NULL,
+                                    inherit ? TRUE : FALSE,
+                                    flags | CREATE_SUSPENDED,
+                                    block, NULL, &siex.StartupInfo, &pi);
+                tried_suspended = ok ? 1 : 0;
             }
         }
-        ok = CreateProcessW(NULL, cmd, NULL, NULL, inherit, flags, block, NULL, &siex.StartupInfo, &pi);
+        if (ok && job && tried_suspended) {
+            /* Fallback (UpdateProcThreadAttribute or CreateProcessW rejected
+             * JOB_LIST): assign immediately with no intervening
+             * free/CloseHandle/unlock. */
+            if (!AssignProcessToJobObject(job, pi.hProcess)) {
+                CloseHandle(job);
+                job = NULL;
+            }
+            if (ResumeThread(pi.hThread) == (DWORD)-1) {
+                resume_failed = 1;
+                if (job) {
+                    (void)TerminateJobObject(job, 1);
+                } else {
+                    (void)TerminateProcess(pi.hProcess, 1);
+                }
+            }
+        }
         if (al) {
             DeleteProcThreadAttributeList(al);
             free(al);
@@ -858,35 +959,20 @@ static uint8_t *pion_cli_exec_core_win(const char *argv_blob, int64_t argv_len, 
         CloseHandle(h_in);
     }
     ReleaseSRWLockExclusive(&g_cli_exec_env_lock);
+    free(cmd_retry);
     free(cmd);
     free(block);
-    if (!ok) {
+    if (resume_failed) {
+        (void)WaitForSingleObject(pi.hProcess, INFINITE);
+        CloseHandle(pi.hProcess);
+        CloseHandle(pi.hThread);
+    }
+    if (!ok || resume_failed) {
         if (job) CloseHandle(job);
         if (in_wr) CloseHandle(in_wr);
         if (rd) CloseHandle(rd);
         if (err_file != INVALID_HANDLE_VALUE) CloseHandle(err_file);
         return NULL;
-    }
-    if (job) {
-        if (!AssignProcessToJobObject(job, pi.hProcess)) {
-            CloseHandle(job);
-            job = NULL;
-        }
-        if (ResumeThread(pi.hThread) == (DWORD)-1) {
-            if (job) {
-                (void)TerminateJobObject(job, 1);
-                CloseHandle(job);
-            } else {
-                (void)TerminateProcess(pi.hProcess, 1);
-            }
-            (void)WaitForSingleObject(pi.hProcess, INFINITE);
-            CloseHandle(pi.hProcess);
-            CloseHandle(pi.hThread);
-            if (in_wr) CloseHandle(in_wr);
-            if (rd) CloseHandle(rd);
-            if (err_file != INVALID_HANDLE_VALUE) CloseHandle(err_file);
-            return NULL;
-        }
     }
     HANDLE wd_th = NULL;
     PionCliWinWatchdog wd;
@@ -1107,32 +1193,84 @@ int64_t pion_cli_spawn_cstub_runner(const char *exe, const char *spec_path,
         free(wexe);
         return -1;
     }
-    STARTUPINFOW si;
+    /* CreateProcessW may modify lpCommandLine in place; preserve an unmodified
+     * copy for the legacy fallback retry. */
+    wchar_t *cmd_retry = pion_cli_win_dup_wide(cmd);
+    if (!cmd_retry) {
+        CloseHandle(job);
+        free(cmd);
+        free(wexe);
+        return -1;
+    }
+    /* Bind the runner atomically into `job` via PROC_THREAD_ATTRIBUTE_JOB_LIST
+     * on Windows 10/11 so a parent crash cannot leave it suspended outside the
+     * job. Fall back to CREATE_SUSPENDED + immediate AssignProcessToJobObject
+     * only when JOB_LIST is unsupported by an older kernel. */
     PROCESS_INFORMATION pi;
-    memset(&si, 0, sizeof(si));
-    si.cb = sizeof(si);
     memset(&pi, 0, sizeof(pi));
-    /* Suspended until it is in the job, so it starts no compiler outside. */
-    BOOL ok = CreateProcessW(wexe, cmd, NULL, NULL, FALSE, CREATE_SUSPENDED, NULL, NULL, &si, &pi);
+    int job_in_list = 0;
+    int unused_inherit = 0;
+    LPPROC_THREAD_ATTRIBUTE_LIST al =
+        pion_cli_win_build_attr_list(NULL, 0, &job, &job_in_list, &unused_inherit);
+    BOOL ok = FALSE;
+    int need_legacy = 0;
+    if (job_in_list) {
+        STARTUPINFOEXW siex;
+        memset(&siex, 0, sizeof(siex));
+        siex.StartupInfo.cb = (DWORD)sizeof(siex);
+        siex.lpAttributeList = al;
+        ok = CreateProcessW(wexe, cmd, NULL, NULL, FALSE, EXTENDED_STARTUPINFO_PRESENT,
+                            NULL, NULL, &siex.StartupInfo, &pi);
+        DWORD ce = ok ? 0 : GetLastError();
+        DeleteProcThreadAttributeList(al);
+        free(al);
+        al = NULL;
+        if (!ok && (ce == ERROR_NOT_SUPPORTED || ce == ERROR_INVALID_PARAMETER)) {
+            need_legacy = 1;
+        }
+    } else {
+        if (al) {
+            DeleteProcThreadAttributeList(al);
+            free(al);
+            al = NULL;
+        }
+        need_legacy = 1;
+    }
+    if (need_legacy) {
+        STARTUPINFOW si;
+        memset(&si, 0, sizeof(si));
+        si.cb = sizeof(si);
+        ok = CreateProcessW(wexe, cmd_retry, NULL, NULL, FALSE, CREATE_SUSPENDED,
+                            NULL, NULL, &si, &pi);
+        if (ok) {
+            if (!AssignProcessToJobObject(job, pi.hProcess)) {
+                (void)TerminateProcess(pi.hProcess, 1);
+                (void)WaitForSingleObject(pi.hProcess, INFINITE);
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+                CloseHandle(job);
+                free(cmd_retry);
+                free(cmd);
+                free(wexe);
+                return -1;
+            }
+            if (ResumeThread(pi.hThread) == (DWORD)-1) {
+                (void)TerminateJobObject(job, 1);
+                (void)WaitForSingleObject(pi.hProcess, INFINITE);
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+                CloseHandle(job);
+                free(cmd_retry);
+                free(cmd);
+                free(wexe);
+                return -1;
+            }
+        }
+    }
+    free(cmd_retry);
     free(cmd);
     free(wexe);
     if (!ok) {
-        CloseHandle(job);
-        return -1;
-    }
-    if (!AssignProcessToJobObject(job, pi.hProcess)) {
-        (void)TerminateProcess(pi.hProcess, 1);
-        (void)WaitForSingleObject(pi.hProcess, INFINITE);
-        CloseHandle(pi.hThread);
-        CloseHandle(pi.hProcess);
-        CloseHandle(job);
-        return -1;
-    }
-    if (ResumeThread(pi.hThread) == (DWORD)-1) {
-        (void)TerminateJobObject(job, 1);
-        (void)WaitForSingleObject(pi.hProcess, INFINITE);
-        CloseHandle(pi.hThread);
-        CloseHandle(pi.hProcess);
         CloseHandle(job);
         return -1;
     }
