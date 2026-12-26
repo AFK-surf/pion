@@ -531,18 +531,47 @@ printf '[package]\nname = "sdep"\nversion = "0.1.0"\n' > "$S/ws/sdep/pion.toml"
 printf '[package]\nname = "sapp"\nversion = "0.1.0"\n[dependencies]\nsdep = { path = "../sdep" }\n' > "$S/ws/sapp/pion.toml"
 wf > "$S/ws/sapp/main.pion" <<'EOF'
 import "sdep"
-pub fn main() -> Int { sdep::f0(1) - 1 }
-test "ok" { if sdep::f0(1) != 1 { panic("bad") } }
+pub fn main() -> Int { sdep::f0(1) + sdep::wrap_len("a") - 2 }
+test "ok" {
+  if sdep::f0(1) != 1 { panic("bad") }
+  if sdep::wrap_len("a") != 1 { panic("bad-gen") }
+}
 EOF
 python3 -SI - "$S/ws/sdep" <<'PY'
 from pathlib import Path
 import sys
 d = Path(sys.argv[1])
 # 18 files (> PKG_GROUP_THRESHOLD=16, single group) x ~504 lines (~9,072 >= 8,000).
+# Includes a non-exported RC helper (`weak function` closure / array literal)
+# called inside a loop (catches slice=false inline_rc planning) and a generic
+# helper called across files/units (catches dropped mono requests).
 for i in range(18):
-    lines = [f"pub fn f{i}(x : Int) -> Int {{", "  let mut acc = x"]
+    if i == 0:
+        lines = [
+            "pub fn wrap[T](x : T) -> Array[T] { [x] }",
+            "pub fn wrap_len(s : String) -> Int { wrap(s).length() }",
+            "pub fn apply_s(s : String, f : (String) -> Int) -> Int { f(s) }",
+            "fn rc_loop(s : String, n : Int) -> Int {",
+            "  let mut acc = 0",
+            "  let mut k = 0",
+            "  let g = fn(x : String) -> Int { let xs = [x]; xs.length() }",
+            "  while k < n {",
+            "    let a = [(s, k)]",
+            "    let b = [s, s + k.to_string()]",
+            "    acc = acc + a.length() + b.length() - 2 + g(s) + apply_s(s, g) - 2",
+            "    k = k + 1",
+            "  }",
+            "  acc",
+            "}",
+            "pub fn f0(x : Int) -> Int {",
+            "  let mut acc = x",
+        ]
+    else:
+        lines = [f"pub fn f{i}(x : Int) -> Int {{", "  let mut acc = x"]
     for j in range(500):
         lines.append(f"  acc = acc + {1 if j % 2 == 0 else -1}")
+    if i == 0:
+        lines.append("  acc = acc + rc_loop(\"hi\", 2) - 2 + wrap(acc).length() - 1")
     lines.extend(["  acc", "}"])
     (d / f"m{i:02d}.pion").write_text("\n".join(lines) + "\n")
 PY

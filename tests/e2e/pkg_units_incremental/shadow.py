@@ -23,7 +23,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 PIONC, TMP = sys.argv[1:3]
 EDITS = int(sys.argv[3]) if len(sys.argv) > 3 else 12
-SEED = int(sys.argv[4]) if len(sys.argv) > 4 else int(os.environ.get("PION_UNITS_SEED", "17"))
+SEED = int(sys.argv[4]) if len(sys.argv) > 4 else int(os.environ.get("PION_SHADOW_SEED") or os.environ.get("PION_UNITS_SEED", "17"))
 FILES = 20
 JOBS = (8, 1, 4, 2)
 WARM = os.path.join(TMP, "warm")
@@ -376,7 +376,7 @@ def main():
             said, err = build(src, WARM, os.path.join(TMP, "warm_out"), jobs)
             label = f"edit {step} (seed {SEED}, --jobs {jobs}): " + "; ".join(what)
             if said is None:
-                sys.exit(f"FAIL {label}: warm build: {err[:2000]}")
+                sys.exit(f"FAIL {label}: warm build: {err[:2000]}\nReproduce with: PION_SHADOW_SEED={SEED}")
             for m in re.finditer(r"units=\S+ made=(\d+)/(\d+)", " ".join(said)):
                 units += int(m[2])
                 taken += int(m[2]) - int(m[1])
@@ -394,9 +394,9 @@ def main():
                 fails.append(f"{label} {said}: {verdict.result()}")
             compared += warm.get("compared", 0)
     if fails:
-        sys.exit("FAIL shadow:\n" + "\n".join(fails[:10]) + f"\n{len(fails)} of {EDITS} edits")
+        sys.exit("FAIL shadow:\n" + "\n".join(fails[:10]) + f"\n{len(fails)} of {EDITS} edits\nReproduce with: PION_SHADOW_SEED={SEED}")
     if not spared:
-        sys.exit("FAIL shadow: no slice was taken from an earlier build")
+        sys.exit(f"FAIL shadow: no slice was taken from an earlier build\nReproduce with: PION_SHADOW_SEED={SEED}")
     print(f"PASS shadow: {EDITS} edits (seed {SEED}), {taken} of {units} units taken from earlier builds, {spared} of {slices} slices of the others, {whole} whole checks, "
           f"{compared} entries compared, 0 differ")
 
