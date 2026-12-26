@@ -636,7 +636,7 @@ fn uc_ty(t : UcTypes, e : Expr) -> Option[Ty] {
             }
           }
         EPath(q, m, _) =>
-          if (q == "Bytes" || q == "StringBuilder" || q == "AtomicInt") && (m == "new" || m == "with_capacity") && !tc_is_imported_pkg_alias(tc, q) {
+          if (q == "Bytes" || q == "StringBuilder" || q == "AtomicInt") && (m == "new" || (m == "with_capacity" && q == "StringBuilder")) && !tc_is_imported_pkg_alias(tc, q) {
             Some(if q == "Bytes" { TBytes } else if q == "AtomicInt" { TAtomicInt } else { TStringBuilder })
           } else {
             match uc_path(tc, q, m) {
@@ -763,7 +763,7 @@ fn uf_is_literal(c : UcFlow, e : Expr) -> Bool {
     EStructLit(_, None, fields, _) => { for f in fields { if !uf_fresh_sub(c, f.value) { return false } }; true }
     ECall(EIdent(n, _), args, _) => (n == "Map" || n == "StringBuilder") && !c.tc.fns.contains(n) && uf_fresh_all(c, args)
     ECall(EPath(q, m, _), args, _) =>
-      (m == "new" || m == "with_capacity") && (q == "Array" || q == "Bytes" || q == "Map" || q == "StringBuilder") &&
+      (m == "new" || (m == "with_capacity" && q != "Bytes")) && (q == "Array" || q == "Bytes" || q == "Map" || q == "StringBuilder") &&
         !tc_is_imported_pkg_alias(c.tc, q) && uf_fresh_all(c, args)
     _ => false
   }
@@ -970,6 +970,7 @@ fn uf_call(c : UcFlow, callee : Expr, args : Array[Expr]) -> Bool {
     }
     EPath(q, m, _) => {
       if !any { return false }
+      if str_arr_contains(c.t.b.fi.decl.type_params, q) { return uf_fail(c, "passes it to `" + q + "::" + m + "`") }
       if path_is_variant_ctor(tc, q, m, false) { return true }
       match uc_path(tc, q, m) { Some(cal) => return uf_user(c, cal, 0, args, hot); None => () }
       match resolve_pkg_for_lookup(tc, q, false) {
@@ -980,7 +981,7 @@ fn uf_call(c : UcFlow, callee : Expr, args : Array[Expr]) -> Bool {
           }
         None => ()
       }
-      if mg_is_builtin_ty_name(q) { return true }
+      if tc_is_builtin_static_path(tc, q, m) { return true }
       uf_fail(c, "passes it to `" + q + "::" + m + "`")
     }
     _ => {
@@ -1051,7 +1052,7 @@ fn uf_plain_arg(c : UcFlow, e : Expr) -> Bool {
     }
     // A callback runs on `x` while the caller waits; its body was walked.
     EClosure(_, _, _, _) => false
-    ECall(EPath(q, m, _), args, _) if (m == "new" || m == "with_capacity") && (q == "Bytes" || q == "Array" || q == "StringBuilder") =>
+    ECall(EPath(q, m, _), args, _) if (m == "new" || (m == "with_capacity" && q != "Bytes")) && (q == "Bytes" || q == "Array" || q == "StringBuilder") =>
       !tc_is_imported_pkg_alias(c.tc, q) && args.length() <= 1
     _ => uf_sendable(c, e)
   }
@@ -1498,6 +1499,7 @@ fn ug_c_args(c : UcWrites, name : String, args : Array[Expr]) -> Unit {
 ///|
 fn ug_path(c : UcWrites, q : String, m : String) -> Unit {
   let tc = c.tc
+  if str_arr_contains(c.fd.type_params, q) { return ug_fail(c, "calls `" + q + "::" + m + "`") }
   if path_is_variant_ctor(tc, q, m, false) { return }
   match uc_path(tc, q, m) { Some(cal) => return ug_callee(c, cal); None => () }
   match resolve_pkg_for_lookup(tc, q, false) {
@@ -1506,7 +1508,7 @@ fn ug_path(c : UcWrites, q : String, m : String) -> Unit {
         Some(ei) => if ei.decl.has_body || uc_c_callback(ei) { ug_fail(c, "calls `" + q + "::" + m + "`") }
         None => ug_fail(c, "calls `" + q + "::" + m + "`")
       }
-    None => if !mg_is_builtin_ty_name(q) { ug_fail(c, "calls `" + q + "::" + m + "`") }
+    None => if !tc_is_builtin_static_path(tc, q, m) { ug_fail(c, "calls `" + q + "::" + m + "`") }
   }
 }
 
@@ -1661,7 +1663,7 @@ fn uc_site(tc : TypeChecker, env : Env, callee : Expr) -> UcSite {
             Some(ei) if !ei.decl.has_body => UsC(ei, m)
             _ => UsOther("`" + q + "::" + m + "`")
           }
-        None => if mg_is_builtin_ty_name(q) { UsBuiltin(m) } else { UsOther("`" + q + "::" + m + "`") }
+        None => if tc_is_builtin_static_path(tc, q, m) { UsBuiltin(m) } else { UsOther("`" + q + "::" + m + "`") }
       }
     }
     _ => UsOther("a function value")
@@ -2051,7 +2053,8 @@ fn uc_result_apart(
       slot >= 0 && slot < 63 && uc_holds(tc, cal, "u" + slot.to_string())
     }
     UsC(_, _) => true
-    _ => !ty_to_string(ret_ty).contains(ty_to_string(ty))
+    UsBuiltin(_) => !ty_to_string(ret_ty).contains(ty_to_string(ty))
+    UsOther(_) => false
   }
 }
 

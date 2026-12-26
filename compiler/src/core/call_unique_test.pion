@@ -1031,3 +1031,217 @@ test "quiet package with transitive C callback import (app -> mid -> aio, borrow
     assert_true(sm_bad.diagnostics.length() == 1 && sm_bad.diagnostics[0].code == "E_NOT_SEND", check_result_to_json(sm_bad.diagnostics))
   }
 }
+
+///|
+test "static trait impl on built-in type cannot bypass unique ownership or region checks" {
+  // Same-package `impl Watch for Int`: direct call (spawn & Mutex), wrapper (ug_path / uf_call), and Mutex::with_lock (region_call).
+  let same_head =
+    #|struct Dev { p : Ptr }
+    #|struct D { rows : Array[Int] }
+    #|let SLOT : Array[Dev] = []
+    #|let SLOT_D : Array[D] = []
+    #|trait Watch { fn watch(d : Dev) -> Unit }
+    #|trait WatchD { fn watch_d(d : D) -> Unit }
+    #|trait Noop { fn noop(d : Dev) -> Unit }
+    #|impl Watch for Int { fn watch(d : Dev) -> Unit { SLOT.push(d) } }
+    #|impl WatchD for Int { fn watch_d(d : D) -> Unit { SLOT_D.push(d) } }
+    #|impl Noop for Int { fn noop(d : Dev) -> Unit { let _ = d } }
+    #|fn wrap(d : Dev) -> Unit { Int::watch(d) }
+    #|fn wrap_d(d : D) -> Unit { Int::watch_d(d) }
+  let same_cases = [
+    ("pub fn run(w : World) -> Int { scope(w, fn(s : Scope) -> Unit { let d = Dev::{ p: ptr_null() }; Int::watch(d); spawn(s, fn() -> Unit { let _ = move d }) }); 0 }", false, "`Int::watch`"),
+    ("pub fn run() -> Int { let d = Dev::{ p: ptr_null() }; Int::watch(d); let _ = Mutex::new(move d); 0 }", false, "`Int::watch`"),
+    ("pub fn run() -> Int { let d = Dev::{ p: ptr_null() }; wrap(d); let _ = Mutex::new(move d); 0 }", false, "calls `Int::watch`"),
+    ("pub fn run() -> Int { let d = D::{ rows: [1] }; wrap_d(d); let _ = Mutex::new(move d); 0 }", false, "`Int::watch_d`"),
+    ("pub fn run() -> Int { let m = Mutex::new(Dev::{ p: ptr_null() }); m.with_lock(fn(d : Dev) -> Unit { Int::watch(d) }); 0 }", false, "mutable top-level `let SLOT`"),
+    ("pub fn run() -> Int { let m = Mutex::new(Dev::{ p: ptr_null() }); m.with_lock(fn(d : Dev) -> Unit { Int::noop(d) }); 0 }", true, ""),
+    ("pub fn run() -> Int { let _a : Array[Int] = Array::new(); let _m = Mutex::new(1); let _c : Channel[Int] = Channel::new(1); let _f = Double::from_bits(0L); let _b = ImmBytes::from_string(\"ok\"); 0 }", true, ""),
+  ]
+  for row in same_cases {
+    let (body, allowed, needle) = row
+    let (ok, json, ds) = check_one(same_head + "\n" + body)
+    if allowed {
+      assert_true(ok, body + "\n" + json)
+    } else {
+      assert_true(!ok && ds.length() == 1 && ds[0].code == "E_NOT_SEND", body + "\n" + json)
+      assert_true(ds[0].message.contains(needle) || ds[0].fixit.contains(needle), body + "\n" + json)
+    }
+  }
+  // Cross-package `app -> mid`: `impl Watch for Int` reaches a C callback import.
+  let mid_src =
+    #|extern "C" fn keep(f : () -> Unit) -> Unit
+    #|extern "C" fn use_p(p : Ptr) -> Unit
+    #|pub struct Dev { priv p : Ptr }
+    #|pub fn mk() -> Dev { Dev::{ p: ptr_null() } }
+    #|pub fn clean(d : Dev) -> Bool { d.p == ptr_null() }
+    #|pub trait Watch { fn watch(d : Dev) -> Unit }
+    #|impl Watch for Int { fn watch(d : Dev) -> Unit { unsafe { keep(fn() { unsafe { use_p(d.p) } }) } } }
+    #|pub fn bad(d : Dev) -> Unit { Int::watch(d) }
+  let mid = cu_check("mid", [("mid.pion", mid_src)], [])
+  assert_eq(mid.diagnostics.length(), 0)
+  let mid_stub = emit_pion_stub_ex_tc(mid.pkg, mid.tc, "", "")
+  assert_true(mid_stub.contains("// @pion-fact * g"), mid_stub)
+  assert_true(mid_stub.contains(":f:bad\n"), mid_stub)
+  assert_true(!mid_stub.contains(":f:clean\n"), mid_stub)
+  for mode in [0, 1] {
+    let mid_ip = if mode == 0 { cu_import(mid) } else { cu_stub(mid, []) }
+    assert_true(tc_impl_method_kind(mid_ip.tc, "Int", "watch") == 2, "mode=" + mode.to_string() + " mid must register impl Watch for Int")
+    let app_cases = [
+      ("let d = mid::mk(); if !mid::clean(d) { return 1 }; let _ = Mutex::new(move d); 0", true),
+      ("let d = mid::mk(); mid::bad(d); let _ = Mutex::new(move d); 0", false),
+      ("let d = mid::mk(); Int::watch(d); let _ = Mutex::new(move d); 0", false),
+    ]
+    for row in app_cases {
+      let (body, allowed) = row
+      let cr = cu_check("app", [("app.pion", "import \"mid\"\npub fn run() -> Int { " + body + " }\n")], [mid_ip])
+      let ds = cr.diagnostics
+      assert_true(if allowed { ds.length() == 0 } else { ds.length() == 1 && ds[0].code == "E_NOT_SEND" }, "mode=" + mode.to_string() + " " + body + "\n" + check_result_to_json(ds))
+    }
+  }
+}
+
+///|
+test "pseudo-builtin Bytes names, static trait returns, builtin shadowing, and builtin-named import aliases" {
+  // P0 / P1-2: `Bytes` has only `Bytes::new`; the 4 other names may be defined by user trait impls.
+  for m in ["from_string", "from_array", "from_fixed_array", "with_capacity"] {
+    let lock_src =
+      "trait Cap { fn " + m + "(b : Bytes) -> Bytes }\n" +
+      "impl Cap for Bytes { fn " + m + "(b : Bytes) -> Bytes { b } }\n" +
+      "pub fn run() -> Int {\n" +
+      "  let mu = Mutex::new(Bytes::new(8))\n" +
+      "  let _out = mu.with_lock(fn(b : Bytes) -> Bytes { Bytes::" + m + "(b) })\n" +
+      "  0\n" +
+      "}\n"
+    let (ok_l, json_l, ds_l) = check_one(lock_src)
+    assert_true(!ok_l && ds_l.length() >= 1 && ds_l[0].code == "E_NOT_SEND", "with_lock Bytes::" + m + "\n" + json_l)
+
+    let outer_src =
+      "struct D { b : Bytes }\n" +
+      "trait Cap { fn " + m + "(d : D) -> Bytes }\n" +
+      "impl Cap for Bytes { fn " + m + "(d : D) -> Bytes { d.b } }\n" +
+      "pub fn run() -> Int {\n" +
+      "  let d = D::{ b: Bytes::new(8) }\n" +
+      "  let b = Bytes::" + m + "(d)\n" +
+      "  let _mu = Mutex::new(move b)\n" +
+      "  d.b[0] = b'x'\n" +
+      "  0\n" +
+      "}\n"
+    let (ok_o, json_o, ds_o) = check_one(outer_src)
+    assert_true(!ok_o && ds_o.length() >= 1 && ds_o[0].code == "E_NOT_SEND", "outer Bytes::" + m + "\n" + json_o)
+  }
+  // Positive control: genuine `Bytes::new` stays fresh both in and out of `with_lock`.
+  let bytes_ok =
+    #|pub fn run() -> Int {
+    #|  let mu = Mutex::new(Bytes::new(8))
+    #|  let _out = mu.with_lock(fn(_b : Bytes) -> Bytes { Bytes::new(8) })
+    #|  let b = Bytes::new(8)
+    #|  let _mu2 = Mutex::new(move b)
+    #|  0
+    #|}
+  let (ok_bpos, json_bpos, _) = check_one(bytes_ok)
+  assert_true(ok_bpos, json_bpos)
+
+  // P1-1: static trait method returning a wrapper holding `d.p` must not be treated as fresh.
+  let p11_head =
+    #|extern "C" fn dev_use(p : Ptr) -> Unit
+    #|struct Dev { p : Ptr }
+    #|struct Conn { p : Ptr }
+    #|trait Open { fn conn(d : Dev) -> Conn }
+    #|impl Open for Int { fn conn(d : Dev) -> Conn { Conn::{ p: d.p } } }
+  let p11_cases = [
+    "pub fn run(w : World) -> Int { scope(w, fn(s : Scope) -> Unit { let d = Dev::{ p: ptr_null() }; let c = Int::conn(d); spawn(s, fn() -> Unit { let _ = move c }); unsafe { dev_use(d.p) } }); 0 }",
+    "pub fn run() -> Int { let d = Dev::{ p: ptr_null() }; let c = Int::conn(d); let _m = Mutex::new(move c); unsafe { dev_use(d.p) }; 0 }",
+  ]
+  for body in p11_cases {
+    let (ok, json, ds) = check_one(p11_head + "\n" + body)
+    assert_true(!ok && ds.length() >= 1 && ds[0].code == "E_NOT_SEND", body + "\n" + json)
+  }
+
+  // P2-1 positive: `impl Shadow for Double { fn from_bits(...) }` (same-package and imported) must not poison real `Double::from_bits`.
+  let p21_same =
+    #|pub trait Codec { fn from_bits(n : Int64) -> Int }
+    #|impl Codec for Double { fn from_bits(n : Int64) -> Int { n.to_int() } }
+    #|extern "C" fn c_use(p : Ptr) -> Unit
+    #|struct Dev { p : Ptr }
+    #|fn read(d : Dev) -> Double { unsafe { c_use(d.p) }; Double::from_bits(4607182418800017408L) }
+    #|pub fn run() -> Int { let d = Dev::{ p: ptr_null() }; let _x = read(d); let _m = Mutex::new(move d); 0 }
+  let (ok_p21s, json_p21s, _) = check_one(p21_same)
+  assert_true(ok_p21s, "same-pkg Double::from_bits false positive:\n" + json_p21s)
+  let r5_dep = cu_check("r5_dep", [("lib.pion", "pub trait Codec { fn from_bits(n : Int64) -> Int }\nimpl Codec for Double { fn from_bits(n : Int64) -> Int { n.to_int() } }\npub fn ver() -> Int { 1 }\n")], [])
+  assert_eq(r5_dep.diagnostics.length(), 0)
+  for mode in [0, 1] {
+    let ip = if mode == 0 { cu_import(r5_dep) } else { cu_stub(r5_dep, []) }
+    let app_src =
+      #|import "r5_dep"
+      #|extern "C" fn c_use(p : Ptr) -> Unit
+      #|struct Dev { p : Ptr }
+      #|fn read(d : Dev) -> Double { unsafe { c_use(d.p) }; Double::from_bits(4607182418800017408L) }
+      #|pub fn run() -> Int { let d = Dev::{ p: ptr_null() }; let _x = read(d); let _m = Mutex::new(move d); r5_dep::ver() }
+    let cr = cu_check("app", [("app.pion", app_src)], [ip])
+    assert_eq(cr.diagnostics.length(), 0)
+  }
+
+  // P2-3: package imported under a built-in type name (`Bytes` / `Array`) calling `from_array` inside `with_lock`.
+  let h1_mid = cu_check("h1_mid", [("lib.pion", "pub struct Dev { pub b : Bytes }\npub fn mk() -> Dev { Dev::{ b: Bytes::new(8) } }\npub fn from_array(d : Dev, out : Array[Dev]) -> Unit { out.push(d) }\n")], [])
+  assert_eq(h1_mid.diagnostics.length(), 0)
+  for alias_name in ["Bytes", "Array"] {
+    let app_src =
+      "import \"h1_mid\" as " + alias_name + "\n" +
+      "pub fn run() -> Int {\n" +
+      "  let m = Mutex::new(" + alias_name + "::mk())\n" +
+      "  let out : Array[" + alias_name + "::Dev] = []\n" +
+      "  m.with_lock(fn(d : " + alias_name + "::Dev) -> Unit { " + alias_name + "::from_array(d, out) })\n" +
+      "  0\n" +
+      "}\n"
+    let cr = cu_check("app", [("app.pion", app_src)], [cu_import(h1_mid)])
+    assert_true(cr.diagnostics.length() >= 1 && cr.diagnostics[0].code == "E_NOT_SEND", alias_name + "\n" + check_result_to_json(cr.diagnostics))
+  }
+}
+
+///|
+test "own Strong / Weak and type parameters named after built-ins are user calls, the real built-ins stay built-in" {
+  let head =
+    #|struct Dev { b : Bytes }
+    #|struct Hand { p : Ptr }
+    #|struct Conn { p : Ptr }
+    #|extern "C" fn c_use(p : Ptr) -> Unit
+    #|let SLOT : Array[Dev] = []
+    #|fn mk() -> Dev { Dev::{ b: Bytes::new(8) } }
+  let lock2 = "let m = Mutex::new(mk()); let out : Array[Dev] = []; "
+  let give = "let d = mk(); let _ = h(d); let _ = Mutex::new(move d); 0"
+  let giveh = "let d = Hand::{ p: ptr_null() }; let _ = h(d); let _ = Mutex::new(move d); 0"
+  let cases = [
+    // `Strong` / `Weak` are not reserved: the package's own type wins, whether its static is inherent or from a trait.
+    ("struct Strong { n : Int }\nfn Strong::new(d : Dev, out : Array[Dev]) -> Strong { out.push(d); Strong::{ n: 1 } }", lock2 + "m.with_lock(fn(d : Dev) -> Unit { let _ = Strong::new(d, out) }); 0", "E_NOT_SEND"),
+    ("enum Weak { A; B }\nfn Weak::empty(d : Dev, out : Array[Dev]) -> Weak { out.push(d); Weak::A }", lock2 + "m.with_lock(fn(d : Dev) -> Unit { let _ = Weak::empty(d, out) }); 0", "E_NOT_SEND"),
+    ("struct Strong { n : Int }\ntrait Mk { fn new(d : Dev) -> Int }\nimpl Mk for Strong { fn new(d : Dev) -> Int { SLOT.push(d); 1 } }\nfn h(d : Dev) -> Int { Strong::new(d) }", give, "E_NOT_SEND"),
+    ("struct Strong { n : Int }\ntrait Mk { fn new(d : Hand) -> Conn }\nimpl Mk for Strong { fn new(d : Hand) -> Conn { Conn::{ p: d.p } } }", "let d = Hand::{ p: ptr_null() }; let c = Strong::new(d); let _ = Mutex::new(move c); unsafe { c_use(d.p) }; 0", "E_NOT_SEND"),
+    ("struct Strong { n : Int }\ntrait Mk { fn new() -> Int }\nimpl Mk for Strong { fn new() -> Int { 1 } }\nfn h(d : Hand) -> Int { unsafe { c_use(d.p) }; Strong::new() }", giveh, "E_NOT_SEND"),
+    ("struct Strong { n : Int }\nfn Strong::new(d : Dev) -> Strong { Strong::{ n: d.b.length() } }", "let m = Mutex::new(mk()); m.with_lock(fn(d : Dev) -> Int { Strong::new(d).n })", ""),
+    ("", "let m = Mutex::new(1); m.with_lock(fn(x : Int) -> Int { let s = Strong::new(mk()); let w : Weak[Dev] = Weak::empty(); let _ = (s, w); x })", ""),
+    // A type parameter hides the built-in type of that name.
+    ("struct S { n : Int }\ntrait Mk { fn op(d : Dev) -> Int }\nimpl Mk for S { fn op(d : Dev) -> Int { SLOT.push(d); 1 } }\nfn[Int64 : Mk] g(_t : Int64, d : Dev) -> Int { Int64::op(d) }\nfn h(d : Dev) -> Int { g(S::{ n: 1 }, d) }", give, "E_NOT_SEND"),
+    ("struct S { n : Int }\ntrait Mk { fn new(d : Dev) -> Int }\nimpl Mk for S { fn new(d : Dev) -> Int { SLOT.push(d); 1 } }\nfn[Bytes : Mk] g(_t : Bytes, d : Dev) -> Int { Bytes::new(d) }\nfn h(d : Dev) -> Int { g(S::{ n: 1 }, d) }", give, "E_NOT_SEND"),
+    ("struct S { n : Int }\ntrait Mk { fn new() -> Int }\nimpl Mk for S { fn new() -> Int { 1 } }\nfn[Bytes : Mk] g(_t : Bytes, d : Hand) -> Int { unsafe { c_use(d.p) }; Bytes::new() }\nfn h(d : Hand) -> Int { g(S::{ n: 1 }, d) }", giveh, "E_NOT_SEND"),
+    ("struct S { n : Int }\ntrait Mk { fn new(d : Dev) -> Int }\nimpl Mk for S { fn new(d : Dev) -> Int { SLOT.push(d); 1 } }\nfn[Strong : Mk] g(_t : Strong, m : Mutex[Dev]) -> Int { m.with_lock(fn(d : Dev) -> Int { Strong::new(d) }) }", "g(S::{ n: 1 }, Mutex::new(mk()))", "E_NOT_SEND"),
+    // `Bytes::with_capacity` is no built-in: it may hand out what the package keeps.
+    ("struct Box { mut v : Option[Dev] }\nlet BOX : Box = Box::{ v: None }\ntrait Cap { fn with_capacity(n : Int) -> Box }\nimpl Cap for Bytes { fn with_capacity(n : Int) -> Box { let _ = n; BOX } }\nfn h(d : Dev) -> Unit { let x = Bytes::with_capacity(8); x.v = Some(d) }", give, "E_NOT_SEND"),
+    ("struct Holder { mut buf : Bytes }\nlet KEPT : Bytes = Bytes::new(8)\ntrait Cap { fn with_capacity(n : Int) -> Bytes }\nimpl Cap for Bytes { fn with_capacity(n : Int) -> Bytes { let _ = n; KEPT } }\nfn fill(h : Holder) -> Unit { h.buf = Bytes::with_capacity(8) }", "let h = Holder::{ buf: Bytes::new(1) }; fill(h); let _ = Mutex::new(move h); KEPT[0] = b'x'; 0", "E_NOT_SEND"),
+    ("#verify\nfn touch(mut a : Bytes, b : Bytes) -> Unit { a[0] = b[0] }\ntrait Cap { fn with_capacity(n : Int) -> Bytes }\nlet KEPT : Bytes = Bytes::new(8)\nimpl Cap for Bytes { fn with_capacity(n : Int) -> Bytes { let _ = n; KEPT } }\nfn own() -> Bytes { Bytes::with_capacity(8) }", "let mut a = own(); touch(mut a, KEPT); 0", "E_VERIFY_ALIASING"),
+    // A trait impl of the same name does not change what the real built-in does with its argument.
+    ("trait Mk { fn from_bytes(b : Bytes) -> Int }\nimpl Mk for ImmBytes { fn from_bytes(b : Bytes) -> Int { b.length() } }\nfn h(b : Bytes) -> ImmBytes { ImmBytes::from_bytes(b) }", "let b = Bytes::new(8); let _ = h(b); let _ = Mutex::new(move b); 0", ""),
+  ]
+  for row in cases {
+    let (decls, body, code) = row
+    let (ok, json, ds) = check_one(head + "\n" + decls + "\npub fn run() -> Int { " + body + " }\n")
+    assert_true(if code == "" { ok } else { !ok && ds.length() == 1 && ds[0].code == code }, decls + "\n" + body + "\n" + json)
+  }
+  // A package imported as `Strong` (source and `.pionstub`).
+  let mid = cu_check("st_mid", [("lib.pion", "pub struct Dev { pub b : Bytes }\npub fn mk() -> Dev { Dev::{ b: Bytes::new(8) } }\npub fn new(d : Dev, out : Array[Dev]) -> Unit { out.push(d) }\n")], [])
+  assert_eq(mid.diagnostics.length(), 0)
+  for ip in [cu_import(mid), cu_stub(mid, [])] {
+    let src = "import \"st_mid\" as Strong\npub fn run() -> Int { let m = Mutex::new(Strong::mk()); let out : Array[Strong::Dev] = []; m.with_lock(fn(d : Strong::Dev) -> Unit { Strong::new(d, out) }); 0 }\n"
+    let ds = cu_check("app", [("app.pion", src)], [ip]).diagnostics
+    assert_true(ds.length() == 1 && ds[0].code == "E_NOT_SEND", check_result_to_json(ds))
+  }
+}
