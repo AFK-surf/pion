@@ -4446,6 +4446,9 @@ fn lb_cond_branch(b : LB, cond : Expr, then_c : LCode, else_c : LCode, ty : Ty) 
           if terms.length() > 64 {
             return lb_cond_branch_flat(b, terms, then_c, else_c, ty)
           }
+          if l_code_over(else_c, 24 / (terms.length() - 1)) {
+            return lb_cond_else_once(b, cond, then_c, else_c, ty)
+          }
         }
         // The `else` stands outside the scope of what `l` binds.
         return lb_cond_branch(b, l, LCCond(r, then_c, l_else_releasing(else_c, [], b.scopes.length())), else_c, ty)
@@ -4486,6 +4489,44 @@ fn lb_cond_branch(b : LB, cond : Expr, then_c : LCode, else_c : LCode, ty : Ty) 
     LVar(dest, ty)
   } else {
     l_unit()
+  }
+}
+
+///|
+/// Whether `code` holds more than `most` nodes of syntax (counted no further).
+fn l_code_over(code : LCode, most : Int) -> Bool {
+  let left = [most]
+  let count = fn() -> Int { left[0] = left[0] - 1; if left[0] < 0 { 1 } else { 0 } }
+  let over = fn(ss : Array[Stmt]) -> Bool { qbe_ast_any_stmts(ss, 0, -1, false, fn(_e, _d) { count() }, fn(_s, _d) { count() }) }
+  match code {
+    LCStmts(ss) | LCDiverge(ss) => over(ss)
+    LCExpr(x) => over([SExpr(x, EMPTY_SPAN)])
+    _ => false
+  }
+}
+
+///|
+/// `lb_cond_branch` with `else_c` compiled once: the condition gives `Some(then)` / `None`
+/// (`true` / `false` for `Unit`), as the guard of a `match` arm does. A `then` that never comes
+/// back gives nothing: what follows it is the `else`.
+fn lb_cond_else_once(b : LB, cond : Expr, then_c : LCode, else_c : LCode, ty : Ty) -> LExpr {
+  let want = l_wants_value(ty)
+  let res_ty = if want { TOption(ty) } else { TBool }
+  let hit = lb_guard_val(b, cond, then_c, [], res_ty, ty)
+  let rest = lb_code_block(b, else_c, ty)
+  let dest = if want { lb_temp(b, ty) } else { "" }
+  let cur = lb_cur(b)
+  match hit {
+    LVar(m, _) if cur.length() > 0 && !(want && rest.tail is None) && pir_hit_branch(cur[cur.length() - 1], m, false) is Some(s) => {
+      cur[cur.length() - 1] = s
+      let mark = cur.length()
+      l_inline_block(b, rest, dest, ty)
+      lb_scoped(b, mark, l_dest_tail(dest, ty), ty).unwrap_or(l_unit())
+    }
+    _ => {
+      lb_emit_opt_dispatch(b, hit, res_ty, rest, dest, ty)
+      if want { LVar(dest, ty) } else { l_unit() }
+    }
   }
 }
 
