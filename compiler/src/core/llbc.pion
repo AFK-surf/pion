@@ -152,6 +152,8 @@ pub enum LStmt {
   LSAssert(LExpr, String, Span)
   /// `panic(msg)` / `abort(msg)` / unreachable with literal message and source span.
   LSPanic(String, Span)
+  /// On to the `else` of the `LSIf(LLit("else", m, _), ..)` around it (only `pir_share_elses` makes it).
+  LSToElse(String)
 }
 
 ///|
@@ -4412,9 +4414,10 @@ fn lb_code_block(b : LB, code : LCode, ty : Ty) -> LBlock {
       }
     }
   }
+  // What leaves gives nothing.
   let tail_refined = match tail {
-    Some(v) => Some(lb_refine_empty_init(v, ty))
-    None => None
+    Some(v) if !lb_diverged(b) => Some(lb_refine_empty_init(v, ty))
+    _ => None
   }
   lb_pop_scope(b)
   lb_close(b, tail_refined)
@@ -4508,7 +4511,8 @@ fn l_code_over(code : LCode, most : Int) -> Bool {
 ///|
 /// `lb_cond_branch` with `else_c` compiled once: the condition gives `Some(then)` / `None`
 /// (`true` / `false` for `Unit`), as the guard of a `match` arm does. A `then` that never comes
-/// back gives nothing: what follows it is the `else`.
+/// back gives nothing: what follows it is the `else`. One that gives an `Option` or a `Result`
+/// stays in a branch, where neither takes a heap block.
 fn lb_cond_else_once(b : LB, cond : Expr, then_c : LCode, else_c : LCode, ty : Ty) -> LExpr {
   let want = l_wants_value(ty)
   let res_ty = if want { TOption(ty) } else { TBool }
@@ -4517,7 +4521,7 @@ fn lb_cond_else_once(b : LB, cond : Expr, then_c : LCode, else_c : LCode, ty : T
   let dest = if want { lb_temp(b, ty) } else { "" }
   let cur = lb_cur(b)
   match hit {
-    LVar(m, _) if cur.length() > 0 && !(want && rest.tail is None) && pir_hit_branch(cur[cur.length() - 1], m, false) is Some(s) => {
+    LVar(m, _) if cur.length() > 0 && !(ty is TOption(_) || ty is TResult(_, _)) && pir_hit_branch(cur[cur.length() - 1], m, "", TNever, []) is Some(s) => {
       cur[cur.length() - 1] = s
       let mark = cur.length()
       l_inline_block(b, rest, dest, ty)
@@ -5387,6 +5391,14 @@ fn lb_emit_opt_dispatch(b : LB, mres : LExpr, res_ty : Ty, rest : LBlock, dest :
     lb_emit(b, LSIf(mres, LBlock::{ stmts: [], tail: None }, rest, "", TUnit))
     return
   }
+  match mres {
+    // A plain condition needs no `Option` between it and the two.
+    LIte(c, LCtor("Option", "Some", vs, _), LCtor("Option", "None", _, _), _) if b.g.pir_mode => {
+      lb_emit(b, LSIf(c, LBlock::{ stmts: [], tail: Some(vs[0]) }, rest, dest, ty))
+      return
+    }
+    _ => ()
+  }
   let mv = lb_temp(b, ty)
   let some_arm = LArm::{ pat: LPCtor("Option", "Some", [LPVar(mv, ty)]), body: LBlock::{ stmts: [], tail: Some(LVar(mv, ty)) } }
   lb_emit(b, LSMatch(mres, res_ty, [some_arm, LArm::{ pat: LPCtor("Option", "None", []), body: rest }], dest, ty))
@@ -5561,7 +5573,7 @@ fn lb_try(b : LB, inner : Expr, sp : Span) -> LExpr {
 ///|
 fn l_stmt_diverges(s : LStmt) -> Bool {
   match s {
-    LSReturn(_) | LSBreak | LSContinue | LSPanic(_, _) => true
+    LSReturn(_) | LSBreak | LSContinue | LSPanic(_, _) | LSToElse(_) => true
     LSCall(_, _, CBuiltin("Pion.Panic"), _, _, _, _) => true
     _ => false
   }

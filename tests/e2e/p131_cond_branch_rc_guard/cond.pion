@@ -2,6 +2,7 @@
 // whose owned left operand (a fresh String / StrView / Array / struct / enum)
 // is followed by a right operand that may leave early: the left operand must
 // be released exactly once on the completing and on every exiting path.
+// What an `is` in such a condition binds is released the same way when a later part fails.
 
 #derive(Eq)
 struct Tag {
@@ -152,6 +153,233 @@ fn lhs_exit(n : Int) -> Int {
   }
 }
 
+// 7. A later part of the condition fails after an earlier one bound something: that is released
+// before the `else`, which all the parts share, and whatever the `else` or the body does next.
+struct Cell {
+  v : Int
+}
+
+struct Crate {
+  cell : Strong[Cell]
+}
+
+fn crate_of(n : Int) -> Option[Strong[Crate]] {
+  if n % 3 == 0 {
+    None
+  } else {
+    Some(Strong::new(Crate::{ cell: Strong::new(Cell::{ v: n }) }))
+  }
+}
+
+fn both_crates(n : Int) -> Int {
+  if crate_of(n) is Some(c) && c.get().cell.get().v % 2 == 0 && crate_of(n + 2) is Some(d) && d.get().cell.get().v > 6 {
+    c.get().cell.get().v * 100 + d.get().cell.get().v
+  } else {
+    let mut s = n
+    for i in 0..<3 {
+      s = s * 2 + i * 3 + i * 5 + i * 7
+    }
+    s
+  }
+}
+
+fn crates_in_turn(n : Int) -> Int {
+  let mut s = 0
+  for i in 0..<n {
+    let v = match crate_of(i + 1) {
+      Some(c) if c.get().cell.get().v % 4 != 1 => {
+        if s > 5000 {
+          break
+        }
+        c.get().cell.get().v
+      }
+      Some(c) if crate_of(c.get().cell.get().v + 1) is Some(d) && d.get().cell.get().v % 7 != 0 => d.get().cell.get().v
+      _ => {
+        if s % 5 == 0 {
+          continue
+        }
+        1
+      }
+    }
+    s = s * 3 + v
+  }
+  s
+}
+
+// 8. `?` on a function that gives back nothing but whether to go on, and that is short enough to
+// be put where it is called.
+struct Tally {
+  mut n : Int
+}
+
+fn Tally::set(self : Tally, n : Int) -> Option[Unit] {
+  if n == 0 || n > 16 {
+    return None
+  }
+  if self.n != 0 && self.n != n {
+    return None
+  }
+  self.n = n
+  Some(())
+}
+
+fn set_all(t : Tally, xs : Array[Int]) -> Option[Int] {
+  let mut s = 0
+  for x in xs {
+    match x % 3 {
+      0 => {
+        t.set(x)?
+        s = s + 1
+      }
+      1 => s = s + 2
+      _ => ()
+    }
+  }
+  Some(s)
+}
+
+// 9. What a condition gives is returned from within a loop: each part writes the result itself,
+// after which what it, the loop and the function hold is released.
+val struct Spot {
+  x : Double
+  name : String
+}
+
+fn spot_in(n : Int) -> Spot {
+  for i in n..<n + 3 {
+    let name = make_str(i)
+    if i % 3 == 2 {
+      return if crate_of(i + 2) is Some(c) && c.get().cell.get().v % 2 == 0 {
+        Spot::{ x: c.get().cell.get().v.to_double(), name: name }
+      } else {
+        let mut s = n
+        for k in 0..<3 {
+          s = s * 2 + k * 3 + k * 5 + i * 7
+        }
+        Spot::{ x: s.to_double(), name: name + "?" }
+      }
+    }
+  }
+  Spot::{ x: 0.5, name: "none" }
+}
+
+fn view_in(n : Int) -> StrView {
+  let kept = make_str(n * 1001)
+  for i in n..<n + 3 {
+    let text = make_str(i * 101)
+    let part = text.view(0, 2)
+    if i % 3 == 2 {
+      return match crate_of(i + 2) {
+        Some(c) if c.get().cell.get().v % 4 == 0 => part
+        Some(c) if crate_of(c.get().cell.get().v + 1) is Some(d) && d.get().cell.get().v % 7 != 0 => kept.view(1, 3)
+        _ => make_str(i * 1000).view(0, 4)
+      }
+    }
+  }
+  kept.view(0, 1)
+}
+
+fn pair_in(n : Int) -> (Int64, Int64) {
+  let mut last = (1L, 2L)
+  for i in n..<n + 4 {
+    let v = if crate_of(i) is Some(c) && c.get().cell.get().v % 5 != 0 {
+      continue
+    } else {
+      (i.to_int64(), last.0)
+    }
+    if v.0 % 2L == 0L {
+      return if crate_of(i + 1) is Some(c) && c.get().cell.get().v > 4 { (v.0 * 3L, v.1) } else { last }
+    }
+    last = v
+  }
+  last
+}
+
+// 10. A `match` on a field, or on several values at once: what an arm binds stays while the arm
+// writes over the place it came from, and what is held for the arms is released on every path.
+struct Holder {
+  mut tail : Option[Shape]
+  notes : Map[String, (String, Int64, Int64)]
+}
+
+fn Holder::refill(self : Holder, n : Int) -> Unit {
+  self.tail = if n % 4 == 3 { None } else { Some(mk_shape(n)) }
+}
+
+fn Holder::turn(self : Holder, n : Int) -> String {
+  match self.tail {
+    Some(Shape::Pair(name, k)) => {
+      self.refill(n + 1)
+      name + make_str(k)
+    }
+    Some(Shape::Dot(name)) => {
+      self.refill(n)
+      name + make_str(n)
+    }
+    None => {
+      self.refill(n)
+      "none"
+    }
+  }
+}
+
+fn Holder::keep_same(self : Holder, other : Holder) -> Unit {
+  for k in self.notes.keys() {
+    match (self.notes.get(k), other.notes.get(k)) {
+      (Some((a, i, _)), Some((b, j, _))) if a == b && i == j => ()
+      _ => self.notes.remove(k)
+    }
+  }
+}
+
+fn held(n : Int) -> String {
+  let h = Holder::{ tail: None, notes: Map([]) }
+  let other = Holder::{ tail: None, notes: Map([]) }
+  let said = StringBuilder::new()
+  for i in n..<n + 6 {
+    said.write_string(h.turn(i))
+    said.write_string(" ")
+    h.notes.set(make_str(i % 4), (make_str(i), i.to_int64(), 1L))
+    other.notes.set(make_str(i % 4), (make_str(i), i.to_int64() / 2L * 2L, 2L))
+  }
+  h.keep_same(other)
+  said.write_string(h.notes.length().to_string())
+  said.to_string()
+}
+
+// 11. An arm whose guard only compares and whose value is at hand, and a short function that gives
+// a value or none: the condition itself picks between the two sides.
+fn doubled(n : Int) -> Option[Double] {
+  if n % 2 == 0 {
+    Some(n.to_double() * 2.0)
+  } else {
+    None
+  }
+}
+
+fn at_hand(n : Int, big : Int64) -> (Int64, Double) {
+  let mut sum = 0L
+  for i in 0..<n {
+    let add = match i % 5 {
+      1 => 5L
+      k if k > n - 4 => big
+      _ => 3L
+    }
+    sum = sum * 7L % 1000L + add
+  }
+  match doubled(n) {
+    Some(d) => (sum, d)
+    None => (sum, 0.25)
+  }
+}
+
+fn or_none(o : Option[Int]) -> String {
+  match o {
+    Some(v) => v.to_string()
+    None => "none"
+  }
+}
+
 fn res(r : Result[Int, String]) -> String {
   match r {
     Ok(v) => "ok " + v.to_string()
@@ -170,6 +398,19 @@ fn main(world : World) -> Int {
   io_println(world, "shape " + res(shape_try(4)) + " | " + res(shape_try(3)) + " | " + res(shape_try(1)))
   io_println(world, "view " + view_ret(2).to_string() + " " + view_ret(3).to_string() + " " + view_ret(6).to_string())
   io_println(world, "lhs " + lhs_exit(1).to_string() + " " + lhs_exit(3).to_string())
+  io_println(world, "crates " + both_crates(2).to_string() + " " + both_crates(5).to_string() + " " + both_crates(8).to_string() + " " + both_crates(10).to_string())
+  io_println(world, "turns " + crates_in_turn(6).to_string() + " " + crates_in_turn(12).to_string())
+  io_println(world, "tally " + or_none(set_all(Tally::{ n: 0 }, [1, 3, 5, 3])) + " " + or_none(set_all(Tally::{ n: 0 }, [3, 6])) + " " + or_none(set_all(Tally::{ n: 0 }, [4, 18])))
+  for n in [1, 3, 6, 9] {
+    let (p, q) = pair_in(n)
+    let spot = spot_in(n)
+    io_println(world, "in a loop \{spot.x} \{spot.name} \{view_in(n)} \{p} \{q}")
+  }
+  io_println(world, "held " + held(1) + " | " + held(6))
+  for n in [3, 4, 9] {
+    let (sum, d) = at_hand(n, 100L)
+    io_println(world, "at hand \{sum} \{d}")
+  }
   // Many rounds of every path: a leak or a double release shows under
   // LeakSanitizer / AddressSanitizer and in the checksum.
   let mut acc = 0
@@ -179,6 +420,7 @@ fn main(world : World) -> Int {
     acc = acc + eq_ret(k) + ne_ret(k) + lt_ret(k) + loop_exits(k) + arr_ret(k)
     acc = acc + tag_ret(k) + view_ret(k) + lhs_exit(k)
     acc = acc + res(try_eq(k)).length() + res(shape_try(k)).length()
+    acc = acc + spot_in(k).name.length() + view_in(k).length() + pair_in(k).1.to_int() + held(k).length()
     i = i + 1
   }
   io_println(world, "rounds " + acc.to_string())

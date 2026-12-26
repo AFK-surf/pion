@@ -61,7 +61,7 @@ let PIR_BLK_EXIT_CALL : Int = 6
 let PIR_BLK_ALWAYS_RETURNS : Int = 7
 /// A `LSLet` binds a literal `LClosure` or `LFnRef` (inline/beta-reduction work).
 let PIR_BLK_HAS_CLO_BIND : Int = 8
-/// What `pir_early_returns` looks for.
+/// What `pir_share_elses` looks for.
 let PIR_BLK_HAS_DISPATCH : Int = 9
 
 ///|
@@ -244,7 +244,7 @@ fn pir_block_scan_flag(g : QbeGen, lg : LG, blk : LBlock, verify_mode : Bool) ->
         }
       }
       LSLoop(body) => if pir_block_scan_flag(g, lg, body, verify_mode) { return true }
-      LSBreak | LSContinue | LSPanic(_, _) => ()
+      LSBreak | LSContinue | LSPanic(_, _) | LSToElse(_) => ()
     }
   }
   match blk.tail {
@@ -696,7 +696,7 @@ fn pir_collect_all_names_block(blk : LBlock, out : Map[String, Bool], start~ : I
       }
       LSLoop(body) => pir_collect_all_names_block(body, out)
       LSReturn(e) | LSAssert(e, _, _) => pir_collect_all_names_expr(e, out)
-      LSBreak | LSContinue | LSPanic(_, _) => ()
+      LSBreak | LSContinue | LSPanic(_, _) | LSToElse(_) => ()
     }
     si = si + 1
   }
@@ -1119,7 +1119,9 @@ fn pir_get_inline_cand_in(
                   } else {
                     cost <= 36
                   }
-                  if cand_ok && (!is_xpkg || !pir_block_scan_flag(ctx.g, ctx.lg, norm_body, false)) {
+                  // Inlined, the branches of such an `if` would box the tuple a call writes through a pointer.
+                  let boxes = cand_ok && pir_block_any_stmt(norm_body, PIR_BLK_HAS_DISPATCH, "") && qbe_ty_is_sret_ret(ctx.g, clfn.ret_ty)
+                  if cand_ok && !boxes && (!is_xpkg || !pir_block_scan_flag(ctx.g, ctx.lg, norm_body, false)) {
                     Some(PirInlineCand::{
                       lfn: clfn, body: norm_body, cost: cost, has_call: has_call,
                       has_inl_work: has_call || pir_block_any_stmt(norm_body, PIR_BLK_HAS_CLO_BIND, ""),
@@ -1459,28 +1461,10 @@ fn pir_opt_inline_block_in(
           !pir_try_beta_reduce_call(ctx, dest, ty, LClosure(cparams, crty, ccaps, cbody, csp, cfty), args, is_assign, out) {
           out.push(blk.stmts[i])
         }
-      LSIf(c, tb, eb, dest, ty) =>
-        out.push(
-          LSIf(
-            c,
-            pir_opt_inline_block_in(ctx, tb, cur_mut_vars, loop_depth, norm_active),
-            pir_opt_inline_block_in(ctx, eb, cur_mut_vars, loop_depth, norm_active),
-            dest,
-            ty,
-          ),
-        )
-      LSMatch(sc, st, arms, dest, ty) => {
-        let narms : Array[LArm] = []
-        for arm in arms {
-          narms.push(LArm::{
-            pat: arm.pat,
-            body: pir_opt_inline_block_in(ctx, arm.body, cur_mut_vars, loop_depth, norm_active),
-          })
-        }
-        out.push(LSMatch(sc, st, narms, dest, ty))
+      s => {
+        let depth = loop_depth + (if s is LSLoop(_) { 1 } else { 0 })
+        out.push(pir_map_blocks(s, fn(b) { pir_opt_inline_block_in(ctx, b, cur_mut_vars, depth, norm_active) }))
       }
-      LSLoop(body) => out.push(LSLoop(pir_opt_inline_block_in(ctx, body, cur_mut_vars, loop_depth + 1, norm_active)))
-      other => out.push(other)
     }
     i = i + 1
   }
@@ -1790,22 +1774,7 @@ fn pir_opt_rotate_block(blk : LBlock, mut_vars : Map[String, Bool]) -> LBlock {
         _ => ()
       }
     }
-    let st = match blk.stmts[i] {
-      LSIf(c, tb, eb, dest, ty) =>
-        LSIf(c, pir_opt_rotate_block(tb, mut_vars), pir_opt_rotate_block(eb, mut_vars), dest, ty)
-      LSMatch(sc, st, arms, dest, ty) => {
-        let new_arms : Array[LArm] = []
-        let mut j = 0
-        while j < arms.length() {
-          new_arms.push(LArm::{ pat: arms[j].pat, body: pir_opt_rotate_block(arms[j].body, mut_vars) })
-          j = j + 1
-        }
-        LSMatch(sc, st, new_arms, dest, ty)
-      }
-      LSLoop(body) => LSLoop(pir_opt_rotate_block(body, mut_vars))
-      other => other
-    }
-    out_stmts.push(st)
+    out_stmts.push(pir_map_blocks(blk.stmts[i], fn(b) { pir_opt_rotate_block(b, mut_vars) }))
     i = i + 1
   }
   LBlock::{ stmts: out_stmts, tail: new_tail }
@@ -1859,7 +1828,7 @@ fn pir_stmt_mentions_var(s : LStmt, v : String) -> Bool {
       false
     }
     LSLoop(body) => pir_block_mentions_from(body.stmts, 0, body.tail, v)
-    LSBreak | LSContinue | LSPanic(_, _) => false
+    LSBreak | LSContinue | LSPanic(_, _) | LSToElse(_) => false
   }
 }
 
@@ -2030,7 +1999,7 @@ fn pir_scan_field_uses_blk(
         if track_bar { has_bar[0] = true }
         pir_scan_field_uses_blk(inner.stmts, 0, inner.stmts.length(), inner.tail, v, counts, has_bar, reject_bare, budget)
       }
-      LSBreak | LSContinue | LSPanic(_, _) => true
+      LSBreak | LSContinue | LSPanic(_, _) | LSToElse(_) => true
     }
     if !ok { return false }
     i = i + 1
@@ -2447,7 +2416,7 @@ fn pir_arr_borrow_scan_stmts(
         if !pir_arr_borrow_scan_stmts(g, lg, body.stmts, 0, body.stmts.length(), body.tail, tmp, mut_root, sub_kind, arr_elem_ty, mut_field, vis, st) {
           return false
         }
-      LSBreak | LSContinue | LSPanic(_, _) => ()
+      LSBreak | LSContinue | LSPanic(_, _) | LSToElse(_) => ()
     }
     i = i + 1
   }
@@ -2696,7 +2665,7 @@ fn pir_loop_scan_block(
         if dest.length() > 0 { pir_loop_disq_name(pe, dest, disq_arrs, loop_fresh) }
         let is_while_guard = dest.length() == 0 && eb.stmts.length() == 1 && (eb.tail is None) && (eb.stmts[0] is LSBreak)
         let is_and_rhs = dest.length() > 0 && eb.stmts.length() == 0 && (match eb.tail { Some(LLit("bool", "false", _)) => true; _ => false })
-        let tb_w = if is_while_guard || is_and_rhs { weight } else { 1 }
+        let tb_w = if is_while_guard || is_and_rhs || cond is LLit("else", _, _) { weight } else { 1 }
         pir_loop_scan_block(pe, tb, used_arrs, used_counts, field_cands, disq_arrs, loop_fresh, resized_etys, opaque_flag, mutated_flds, scalar_cands, scalar_flds, tb_w, allow_exit)
         pir_loop_scan_block(pe, eb, used_arrs, used_counts, field_cands, disq_arrs, loop_fresh, resized_etys, opaque_flag, mutated_flds, scalar_cands, scalar_flds, 1, allow_exit)
       }
@@ -2715,7 +2684,7 @@ fn pir_loop_scan_block(
         if !opaque_flag[0] && pir_expr_has_user_eq(pe.g, e) { opaque_flag[0] = true }
         pir_loop_scan_expr_flds(pe.g, e, scalar_cands, scalar_flds, used_counts, weight)
       }
-      LSBreak | LSContinue | LSPanic(_, _) => ()
+      LSBreak | LSContinue | LSPanic(_, _) | LSToElse(_) => ()
     }
   }
   match blk.tail {
@@ -3145,7 +3114,7 @@ fn pir_count_defs_block(blk : LBlock, def_counts : Map[String, Int], filter : Ma
               for arm in arms { pat_work.push(arm.pat); blk_work.push(arm.body) }
             }
             LSLoop(body) => blk_work.push(body)
-            LSBreak | LSContinue | LSPanic(_, _) => ()
+            LSBreak | LSContinue | LSPanic(_, _) | LSToElse(_) => ()
           }
         }
         if scan_closures {
@@ -3450,7 +3419,7 @@ fn pir_fold_tuple_block(
       LSLoop(body) => out.push(LSLoop(pir_fold_tuple_block(g, body, mut_vars, def_counts, tuple_elems, var_alias)))
       LSReturn(e) => out.push(LSReturn(pir_fold_tuple_expr(g, e, tuple_elems, var_alias)))
       LSAssert(e, msg, sp) => out.push(LSAssert(pir_fold_tuple_expr(g, e, tuple_elems, var_alias), msg, sp))
-      LSBreak | LSContinue | LSPanic(_, _) => out.push(st)
+      LSBreak | LSContinue | LSPanic(_, _) | LSToElse(_) => out.push(st)
     }
   }
   let new_tail = match blk.tail {
