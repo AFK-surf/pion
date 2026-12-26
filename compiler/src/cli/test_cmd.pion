@@ -5605,14 +5605,16 @@ struct DrvTrans {
   topo : Array[Array[Int]]
   names : Array[Array[String]]
   topo_names : Array[Array[String]]
+  prod_topo_idxs : Array[Int]
   prod_fallback : Bool
 }
 
 ///|
-/// Exact transitive dependency closure of every package, in caller topo order (`topo`),
-/// as sorted names (`names`, the CAS key's upstream list), and in canonical production-edge
-/// Kahn topological order (`topo_names`, used for `init_consts` and Wasm32 CAS keys so
-/// `[dev-dependencies]` edges in `pionc test` never alter production artifact order).
+/// Exact transitive dependency closure of every package, in canonical
+/// production-edge Kahn topological order (`topo` and `topo_names`), and as
+/// sorted names (`names`, the CAS key's upstream list), so `[dev-dependencies]`
+/// edges in `pionc test` never alter dependency link order, `testbin` keys,
+/// `init_consts`, or Wasm32 CAS keys.
 fn drv_trans_deps(nodes : Array[PkgNodeInput], order : Array[Int]) -> DrvTrans {
   let n = order.length()
   let name_to_topo : Map[String, Int] = Map([])
@@ -5683,10 +5685,10 @@ fn drv_trans_deps(nodes : Array[PkgNodeInput], order : Array[Int]) -> DrvTrans {
     let mut u = 0
     while u < k {
       if seen[u] {
-        t_topo.push(u)
         let uname = nodes[order[u]].name
         t_names.push(uname)
         if !use_prod_order {
+          t_topo.push(u)
           t_topo_names.push(uname)
         }
       }
@@ -5697,6 +5699,7 @@ fn drv_trans_deps(nodes : Array[PkgNodeInput], order : Array[Int]) -> DrvTrans {
       while pi < n {
         let pu = prod_topo_idxs[pi]
         if pu < k && seen[pu] {
+          t_topo.push(pu)
           t_topo_names.push(nodes[order[pu]].name)
         }
         pi = pi + 1
@@ -5712,6 +5715,7 @@ fn drv_trans_deps(nodes : Array[PkgNodeInput], order : Array[Int]) -> DrvTrans {
     topo: trans_dep_topo,
     names: trans_dep_names,
     topo_names: trans_dep_topo_names,
+    prod_topo_idxs: prod_topo_idxs,
     prod_fallback: prod_fallback,
   }
 }
@@ -5769,7 +5773,8 @@ fn drv_node_test_view(node : PkgNodeInput) -> PkgNodeInput {
 /// Topo indices the test compilation of the package at topo index `k` imports
 /// and links: its production closure `trans.topo[k]` plus every
 /// `[dev-dependencies]` target and that target's production closure, in
-/// ascending topo order. Dev edges of other packages are never followed.
+/// canonical production-edge Kahn topological order. Dev edges of other
+/// packages are never followed.
 fn drv_test_closure(
   nodes : Array[PkgNodeInput],
   order : Array[Int],
@@ -5777,50 +5782,96 @@ fn drv_test_closure(
   k : Int,
 ) -> Array[Int] {
   let node = nodes[order[k]]
-  if node.dev_deps.length() == 0 {
+  if node.dev_deps.length() == 0 && !trans.prod_fallback {
     return trans.topo[k]
   }
   let n = order.length()
-  let name_to_topo : Map[String, Int] = Map([])
-  let seen : Array[Bool] = []
-  let mut u = 0
-  while u < n {
-    name_to_topo.set(nodes[order[u]].name, u)
-    seen.push(false)
-    u = u + 1
-  }
+  let seen : Array[Bool] = Array::make(n, false)
   let base = trans.topo[k]
   let mut i = 0
   while i < base.length() {
     seen[base[i]] = true
     i = i + 1
   }
-  i = 0
-  while i < node.dev_deps.length() {
-    match name_to_topo.get(node.dev_deps[i]) {
-      Some(d) =>
-        if d != k {
-          seen[d] = true
-          let dt = trans.topo[d]
-          let mut j = 0
-          while j < dt.length() {
-            if dt[j] != k {
-              seen[dt[j]] = true
-            }
-            j = j + 1
-          }
-        }
-      None => ()
+  if node.dev_deps.length() > 0 {
+    let name_to_topo : Map[String, Int] = Map([])
+    let mut u = 0
+    while u < n {
+      name_to_topo.set(nodes[order[u]].name, u)
+      u = u + 1
     }
-    i = i + 1
+    i = 0
+    while i < node.dev_deps.length() {
+      match name_to_topo.get(node.dev_deps[i]) {
+        Some(d) =>
+          if d != k {
+            seen[d] = true
+            let dt = trans.topo[d]
+            let mut j = 0
+            while j < dt.length() {
+              if dt[j] != k {
+                seen[dt[j]] = true
+              }
+              j = j + 1
+            }
+          }
+        None => ()
+      }
+      i = i + 1
+    }
   }
   let out : Array[Int] = []
-  u = 0
+  if !trans.prod_fallback && trans.prod_topo_idxs.length() == n {
+    let mut pi = 0
+    while pi < n {
+      let pu = trans.prod_topo_idxs[pi]
+      if seen[pu] {
+        out.push(pu)
+      }
+      pi = pi + 1
+    }
+    return out
+  }
+  let c_orig : Array[Int] = []
+  let c_names : Array[String] = []
+  let c_set : Map[String, Bool] = Map([])
+  let mut u = 0
   while u < n {
     if seen[u] {
-      out.push(u)
+      let nm = nodes[order[u]].name
+      c_orig.push(u)
+      c_names.push(nm)
+      c_set.set(nm, true)
     }
     u = u + 1
+  }
+  let c_deps : Array[Array[String]] = []
+  let mut ci = 0
+  while ci < c_orig.length() {
+    let edges : Array[String] = []
+    for dn in nodes[order[c_orig[ci]]].deps {
+      if dn != c_names[ci] && c_set.contains(dn) {
+        edges.push(dn)
+      }
+    }
+    c_deps.push(edges)
+    ci = ci + 1
+  }
+  let ct = topo_sort_packages(c_names, c_deps)
+  if ct.diagnostics.length() == 0 && ct.order.length() == c_orig.length() {
+    let mut pi = 0
+    while pi < ct.order.length() {
+      out.push(c_orig[ct.order[pi]])
+      pi = pi + 1
+    }
+  } else {
+    u = 0
+    while u < n {
+      if seen[u] {
+        out.push(u)
+      }
+      u = u + 1
+    }
   }
   out
 }
@@ -7235,24 +7286,20 @@ fn drv_plan_test_c_sources(
     while si < sel_tks.length() {
       let tk = sel_tks[si]
       let clos = sel_clos[si]
-      let mask : Array[Bool] = []
-      k = 0
-      while k < n {
-        mask.push(k == tk)
-        k = k + 1
-      }
+      let eff_order : Array[Int] = []
       let mut ci = 0
       while ci < clos.length() {
-        mask[clos[ci]] = true
+        eff_order.push(clos[ci])
         ci = ci + 1
       }
+      eff_order.push(tk)
       ci = 0
       while ci < clos.length() {
         let tu = clos[ci]
         if tu != tk &&
           drv_ws_node_c_sources(nodes[topo_order[tu]], os, qbe_target).length() > 0 {
           let extra : Array[String] = []
-          let ho = drv_cstub_append_dep_flags(nodes, topo_order, mask, tk, tu, os, qbe_target, extra, false)
+          let ho = drv_cstub_append_dep_flags(nodes, topo_order, eff_order, tk, tu, os, qbe_target, extra, false)
           if extra.length() == 0 {
             needs_default[tu] = true
           } else {
