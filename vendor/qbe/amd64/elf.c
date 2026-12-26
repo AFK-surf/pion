@@ -2820,7 +2820,8 @@ amd64_elf_fn(Fn *fn)
 			int c = b->jmp.type - Jjf;
 			if (0 <= c && c < NCmp) {
 				int n;
-				if (b->link == b->s2 || (E0.is_coff && c >= NCmpI)) {
+				if (b->link == b->s2 || (E0.is_coff && c >= NCmpI)
+				|| (b->link != b->s1 && b->s1->id <= b->id && b->s2->id > b->id)) {
 					Blk *s = b->s1;
 					b->s1 = b->s2;
 					b->s2 = s;

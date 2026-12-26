@@ -2781,7 +2781,8 @@ arm64_macho_fn1(Fn *fn, int far, uint64_t *gpr_out, uchar *tbzp, const TailPlan 
 				die("macho: unhandled jump %d", b->jmp.type);
 			Blk *s1 = b->s1, *s2 = b->s2;
 			int inv;
-			if (b->link == s2) {
+			if (b->link == s2
+			|| (b->link != s1 && s1->id <= b->id && s2->id > b->id)) {
 				Blk *t = s1;
 				s1 = s2;
 				s2 = t;

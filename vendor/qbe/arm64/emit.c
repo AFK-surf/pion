@@ -1530,8 +1530,10 @@ arm64_tbz_plan(Fn *fn)
 	for (b = fn->start; b; b = b->link) {
 		if (!plan[b->id])
 			continue;
-		/* the conditional branch goes to s2 unless s2 follows */
-		t = b->link == b->s2 ? b->s1 : b->s2;
+		/* the conditional branch goes to s2 unless s2 follows or a backedge swaps them */
+		t = (b->link == b->s2
+		|| (b->link != b->s1 && b->s1->id <= b->id && b->s2->id > b->id))
+			? b->s1 : b->s2;
 		d = (int64_t)off[t->id] - (int64_t)(off[b->id] + 4 * b->nins);
 		if (d < -28672 || d > 28672)
 			plan[b->id] = 0;
@@ -2140,7 +2142,8 @@ Body:
 				die("unhandled jump %d", b->jmp.type);
 			s1 = b->s1;
 			s2 = b->s2;
-			if (b->link == s2) {
+			if (b->link == s2
+			|| (b->link != s1 && s1->id <= b->id && s2->id > b->id)) {
 				t = s1;
 				s1 = s2;
 				s2 = t;
