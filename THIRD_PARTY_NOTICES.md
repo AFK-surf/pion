@@ -11,6 +11,17 @@ This repository includes or references the following third-party components.
 - **Modifications**: Contains local Pion modifications for ARM64/Mach-O and ELF64 direct object emission, hardware `sqrt` lowering, and peephole optimizations.
 - **Full license text**: [`vendor/qbe/LICENSE`](vendor/qbe/LICENSE) (also distributed in release archives as `share/pion/licenses/QBE-LICENSE`).
 
+### XZ Embedded (`compiler/src/cli/xz.pion`)
+- **Upstream**: XZ Embedded (<https://tukaani.org/xz/embedded.html>), commit `52f2742ffcc8e19ad8fed94c03b8b16337b28bd0`, by Lasse Collin and Igor Pavlov
+- **License**: BSD Zero Clause License (0BSD)
+- **Copyright**: `Copyright (C) The XZ Embedded authors and contributors`
+- **Modifications**: Carried over from C into Pion. It takes a whole file at once, so it leaves out what lets the original stop in the middle of a chunk, and it knows no filter beside LZMA2.
+- **Full license text**:
+
+  > Permission to use, copy, modify, and/or distribute this software for any purpose with or without fee is hereby granted.
+  >
+  > THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
 ## Referenced Benchmarks
 
 ### Classic Benchmark Algorithms (`benchmarks/`)
