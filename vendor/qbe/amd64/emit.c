@@ -1221,7 +1221,8 @@ amd64_sysv_emitfn(Fn *fn, FILE *f)
 		default:
 			c = b->jmp.type - Jjf;
 			if (0 <= c && c <= NCmp) {
-				if (b->link == b->s2) {
+				if (b->link == b->s2
+				|| (b->link != b->s1 && b->s1->id <= b->id && b->s2->id > b->id)) {
 					s = b->s1;
 					b->s1 = b->s2;
 					b->s2 = s;
@@ -1582,7 +1583,8 @@ amd64_winabi_emitfn(Fn *fn, FILE *f)
 		default:
 			c = b->jmp.type - Jjf;
 			if (0 <= c && c <= NCmp) {
-				if (b->link == b->s2 || c >= NCmpI) {
+				if (b->link == b->s2 || c >= NCmpI
+				|| (b->link != b->s1 && b->s1->id <= b->id && b->s2->id > b->id)) {
 					s = b->s1;
 					b->s1 = b->s2;
 					b->s2 = s;

@@ -2345,3 +2345,644 @@ for t in ('amd64_sysv', 'amd64_apple', 'amd64_win', 'arm64', 'arm64_apple', 'arm
         assert out_o.stat().st_size > 0
 print('[PASS] volatile relaxed ops (storevh/storevw/loadvuh/loadvuw): 7 targets asm + 5 targets --obj under -K')
 PY
+
+# Loop backedge single-jump test: when neither successor is b->link and s1 is a
+# backedge (s1->id <= b->id) while s2 is a forward exit (s2->id > b->id), swap
+# so the conditional branch takes the backedge and jmp falls out to the exit.
+# Covers amd64_sysv/amd64_win/arm64/arm64_apple (text + --obj under -K),
+# Mach-O instruction decoding for arm64_apple, ELF objdump for amd64_sysv,
+# integer + cbz/tbz + all float/NaN compares, forward-only negative control,
+# and host execution oracle.
+python3 - "$QBE" "$TMP" "$CC_BIN" <<'PY'
+import pathlib, platform, re, shutil, struct, subprocess, sys
+
+qbe, tmp, cc = sys.argv[1], pathlib.Path(sys.argv[2]), sys.argv[3]
+ssa = tmp / 'loop_backedge_jump.ssa'
+ssa.write_text("""
+export function l $int_self_loop(l %p0, w %p1) {
+@start
+	%t0 =l alloc8 8
+	%t1 =l alloc8 8
+	%t2 =l alloc4 4
+	storel %p0, %t0
+	storel 0, %t1
+	storew 0, %t2
+	%t3 =w loadsw %t2
+	%t4 =w csltw %t3, %p1
+	jnz %t4, @wh_b_0, @wh_e_2
+@wh_b_0
+	%t5 =l loadl %t0
+	%t6 =l mul %t5, 6364136223846793005
+	%t7 =l add %t6, 1442695040888963407
+	storel %t7, %t0
+	%t10 =l shr %t7, 29
+	%t11 =l loadl %t1
+	%t12 =l xor %t11, %t10
+	storel %t12, %t1
+	%t13 =w loadsw %t2
+	%t14 =w add %t13, 1
+	storew %t14, %t2
+	jmp @wh_c_1
+@wh_c_1
+	%t15 =w loadsw %t2
+	%t16 =w csltw %t15, %p1
+	jnz %t16, @wh_b_0, @wh_e_2
+@wh_e_2
+	%t17 =l loadl %t1
+	ret %t17
+}
+
+export function w $int_two_blk_loop(w %start, w %n) {
+@start
+	%accp =l alloc4 4
+	%ip =l alloc4 4
+	storew 0, %accp
+	storew %start, %ip
+	%ok =w csltw %start, %n
+	jnz %ok, @head, @exit
+@head
+	%i0 =w loadsw %ip
+	%a0 =w loadsw %accp
+	%a1 =w add %a0, %i0
+	storew %a1, %accp
+	%i1 =w add %i0, 1
+	storew %i1, %ip
+	jmp @latch
+@latch
+	%i2 =w loadsw %ip
+	%c =w csltw %i2, %n
+	jnz %c, @head, @exit
+@exit
+	%res =w loadsw %accp
+	ret %res
+}
+
+export function w $int_uns_loop(w %start, w %n) {
+@start
+	%accp =l alloc4 4
+	%ip =l alloc4 4
+	storew 0, %accp
+	storew %start, %ip
+	%ok =w cultw %start, %n
+	jnz %ok, @loop, @exit
+@loop
+	%i0 =w loadsw %ip
+	%a0 =w loadsw %accp
+	%a1 =w add %a0, %i0
+	storew %a1, %accp
+	%i1 =w add %i0, 1
+	storew %i1, %ip
+	jmp @latch
+@latch
+	%i2 =w loadsw %ip
+	%c =w cultw %i2, %n
+	jnz %c, @loop, @exit
+@exit
+	%res =w loadsw %accp
+	ret %res
+}
+
+export function w $int_cbz_loop(w %x) {
+@start
+	%cp =l alloc4 4
+	%vp =l alloc4 4
+	storew 0, %cp
+	storew %x, %vp
+	jnz %x, @loop, @exit
+@loop
+	%v0 =w loadsw %vp
+	%v1 =w sub %v0, 1
+	storew %v1, %vp
+	%c0 =w loadsw %cp
+	%c1 =w add %c0, 1
+	storew %c1, %cp
+	jmp @latch
+@latch
+	%v2 =w loadsw %vp
+	jnz %v2, @loop, @exit
+@exit
+	%res =w loadsw %cp
+	ret %res
+}
+
+export function w $int_tbz_loop(w %mask) {
+@start
+	%cp =l alloc4 4
+	%mp =l alloc4 4
+	storew 0, %cp
+	storew %mask, %mp
+	%b0 =w and %mask, 1
+	jnz %b0, @loop, @exit
+@loop
+	%m0 =w loadsw %mp
+	%m1 =w shr %m0, 1
+	storew %m1, %mp
+	%c0 =w loadsw %cp
+	%c1 =w add %c0, 1
+	storew %c1, %cp
+	jmp @latch
+@latch
+	%m2 =w loadsw %mp
+	%b2 =w and %m2, 1
+	jnz %b2, @loop, @exit
+@exit
+	%res =w loadsw %cp
+	ret %res
+}
+
+export function w $fwd_only_ctrl(w %a, w %b, w %use_mid) {
+@start
+	jnz %use_mid, @cmp, @mid
+@cmp
+	%c =w csltw %a, %b
+	jnz %c, @then, @else
+@mid
+	%r0 =w add %b, 99
+	jnz %r0, @then, @else
+@then
+	%x =w add %a, 10
+	ret %x
+@else
+	%y =w sub %b, 10
+	ret %y
+}
+
+export function w $flt_gt_loop(d %x1, d %lim, w %enter) {
+@start
+	%cp =l alloc4 4
+	%vp =l alloc8 8
+	storew 0, %cp
+	stored %x1, %vp
+	jnz %enter, @loop, @exit
+@loop
+	%c0 =w loadsw %cp
+	%c1 =w add %c0, 1
+	storew %c1, %cp
+	%v0 =d loadd %vp
+	%v1 =d sub %v0, d_1.0
+	stored %v1, %vp
+	%cap =w csgew %c1, 16
+	jnz %cap, @exit, @latch
+@latch
+	%v2 =d loadd %vp
+	%ok2 =w cgtd %v2, %lim
+	jnz %ok2, @loop, @exit
+@exit
+	%res =w loadsw %cp
+	ret %res
+}
+
+export function w $flt_ge_loop(d %x1, d %lim, w %enter) {
+@start
+	%cp =l alloc4 4
+	%vp =l alloc8 8
+	storew 0, %cp
+	stored %x1, %vp
+	jnz %enter, @loop, @exit
+@loop
+	%c0 =w loadsw %cp
+	%c1 =w add %c0, 1
+	storew %c1, %cp
+	%v0 =d loadd %vp
+	%v1 =d sub %v0, d_1.0
+	stored %v1, %vp
+	%cap =w csgew %c1, 16
+	jnz %cap, @exit, @latch
+@latch
+	%v2 =d loadd %vp
+	%ok2 =w cged %v2, %lim
+	jnz %ok2, @loop, @exit
+@exit
+	%res =w loadsw %cp
+	ret %res
+}
+
+export function w $flt_lt_loop(d %x1, d %lim, w %enter) {
+@start
+	%cp =l alloc4 4
+	%vp =l alloc8 8
+	storew 0, %cp
+	stored %x1, %vp
+	jnz %enter, @loop, @exit
+@loop
+	%c0 =w loadsw %cp
+	%c1 =w add %c0, 1
+	storew %c1, %cp
+	%v0 =d loadd %vp
+	%v1 =d add %v0, d_1.0
+	stored %v1, %vp
+	%cap =w csgew %c1, 16
+	jnz %cap, @exit, @latch
+@latch
+	%v2 =d loadd %vp
+	%ok2 =w cltd %v2, %lim
+	jnz %ok2, @loop, @exit
+@exit
+	%res =w loadsw %cp
+	ret %res
+}
+
+export function w $flt_le_loop(d %x1, d %lim, w %enter) {
+@start
+	%cp =l alloc4 4
+	%vp =l alloc8 8
+	storew 0, %cp
+	stored %x1, %vp
+	jnz %enter, @loop, @exit
+@loop
+	%c0 =w loadsw %cp
+	%c1 =w add %c0, 1
+	storew %c1, %cp
+	%v0 =d loadd %vp
+	%v1 =d add %v0, d_1.0
+	stored %v1, %vp
+	%cap =w csgew %c1, 16
+	jnz %cap, @exit, @latch
+@latch
+	%v2 =d loadd %vp
+	%ok2 =w cled %v2, %lim
+	jnz %ok2, @loop, @exit
+@exit
+	%res =w loadsw %cp
+	ret %res
+}
+
+export function w $flt_o_latch(d %x1, d %lim, w %enter) {
+@start
+	%cp =l alloc4 4
+	%vp =l alloc8 8
+	storew 0, %cp
+	stored %x1, %vp
+	jnz %enter, @loop, @exit
+@loop
+	%c0 =w loadsw %cp
+	%c1 =w add %c0, 1
+	storew %c1, %cp
+	%done =w csgew %c1, 4
+	jnz %done, @exit, @latch
+@latch
+	%v2 =d loadd %vp
+	%ok2 =w cod %v2, %lim
+	jnz %ok2, @loop, @exit
+@exit
+	%res =w loadsw %cp
+	ret %res
+}
+
+export function w $flt_uo_latch(d %x1, d %lim, w %enter) {
+@start
+	%cp =l alloc4 4
+	%vp =l alloc8 8
+	storew 0, %cp
+	stored %x1, %vp
+	jnz %enter, @loop, @exit
+@loop
+	%c0 =w loadsw %cp
+	%c1 =w add %c0, 1
+	storew %c1, %cp
+	%done =w csgew %c1, 4
+	jnz %done, @exit, @latch
+@latch
+	%v2 =d loadd %vp
+	%ok2 =w cuod %v2, %lim
+	jnz %ok2, @loop, @exit
+@exit
+	%res =w loadsw %cp
+	ret %res
+}
+
+export function w $flt_eq_loop(d %x1, d %lim, w %enter) {
+@start
+	%cp =l alloc4 4
+	storew 0, %cp
+	jnz %enter, @loop, @exit
+@loop
+	%c0 =w loadsw %cp
+	%c1 =w add %c0, 1
+	storew %c1, %cp
+	%done =w csgew %c1, 4
+	jnz %done, @exit, @latch
+@latch
+	%ok2 =w ceqd %x1, %lim
+	jnz %ok2, @loop, @exit
+@exit
+	%res =w loadsw %cp
+	ret %res
+}
+
+export function w $flt_ne_loop(d %x1, d %lim, w %enter) {
+@start
+	%cp =l alloc4 4
+	storew 0, %cp
+	jnz %enter, @loop, @exit
+@loop
+	%c0 =w loadsw %cp
+	%c1 =w add %c0, 1
+	storew %c1, %cp
+	%done =w csgew %c1, 4
+	jnz %done, @exit, @latch
+@latch
+	%ok2 =w cned %x1, %lim
+	jnz %ok2, @loop, @exit
+@exit
+	%res =w loadsw %cp
+	ret %res
+}
+""")
+
+def fn_slice(txt, name):
+    m = re.search(rf'^_?{re.escape(name)}:\n(.*?)(?=\n(?:\.type |\.seh_endproc|/\* end function|\.globl |\.p2align 4\n_|\Z))', txt, re.M | re.S)
+    assert m, (name, 'missing function slice')
+    return m.group(1)
+
+def check_asm_backedge(body, t, name):
+    lines = [ln.strip() for ln in body.splitlines() if ln.strip()]
+    lbl_pos = {}
+    for idx, ln in enumerate(lines):
+        m = re.match(r'^(\.?L(?:bb)?\d+):$', ln)
+        if m:
+            lbl_pos[m.group(1)] = idx
+    found = 0
+    matched_ops = []
+    for idx in range(len(lines) - 1):
+        ln0, ln1 = lines[idx], lines[idx + 1]
+        if t.startswith('amd64'):
+            m0 = re.match(r'^j(?!mp\b)[a-z]+\s+(\.?Lbb\d+)$', ln0)
+            m1 = re.match(r'^jmp\s+(\.?Lbb\d+)$', ln1)
+        else:
+            m0 = re.match(r'^(?:b\.?[a-z]{2}|cbn?z|tbn?z)\s+(?:[^,]+,\s*)*(\.?L\d+)$', ln0)
+            m1 = re.match(r'^b\s+(\.?L\d+)$', ln1)
+        if m0 and m1:
+            t_cond, t_uncond = m0.group(1), m1.group(1)
+            if t_cond in lbl_pos and t_uncond in lbl_pos:
+                p_cond, p_uncond = lbl_pos[t_cond], lbl_pos[t_uncond]
+                assert not (p_uncond <= idx and p_cond > idx), (
+                    f"{t} {name}: unswapped loop double-jump: {ln0} ; {ln1}\n{body}"
+                )
+                if p_cond <= idx and p_uncond > idx:
+                    found += 1
+                    matched_ops.append(ln0.split()[0])
+    assert found >= 1, f"{t} {name}: expected swapped cond-backedge + fwd-jmp pair\n{body}"
+    if not t.startswith('amd64'):
+        if name == 'int_cbz_loop':
+            assert any(op in ('cbz', 'cbnz') for op in matched_ops), f"{t} {name}: expected cbz/cbnz latch, got {matched_ops}\n{body}"
+        elif name == 'int_tbz_loop':
+            assert any(op in ('tbz', 'tbnz') for op in matched_ops), f"{t} {name}: expected tbz/tbnz latch, got {matched_ops}\n{body}"
+
+def check_fwd_only_not_swapped(body, t):
+    lines = [ln.strip() for ln in body.splitlines() if ln.strip()]
+    lbl_pos = {}
+    for idx, ln in enumerate(lines):
+        m = re.match(r'^(\.?L(?:bb)?\d+):$', ln)
+        if m:
+            lbl_pos[m.group(1)] = idx
+    found_unswapped = 0
+    for idx in range(len(lines) - 1):
+        ln0, ln1 = lines[idx], lines[idx + 1]
+        if t.startswith('amd64'):
+            m0 = re.match(r'^(j(?!mp\b)[a-z]+)\s+(\.?Lbb\d+)$', ln0)
+            m1 = re.match(r'^jmp\s+(\.?Lbb\d+)$', ln1)
+            cond_op = m0.group(1) if m0 else ''
+            t_cond = m0.group(2) if m0 else ''
+            expect_unswapped = ('jz', 'je')
+        else:
+            m0 = re.match(r'^(b\.?[a-z]{2}|cbn?z|tbn?z)\s+(?:[^,]+,\s*)*(\.?L\d+)$', ln0)
+            m1 = re.match(r'^b\s+(\.?L\d+)$', ln1)
+            cond_op = m0.group(1) if m0 else ''
+            t_cond = m0.group(2) if m0 else ''
+            expect_unswapped = ('cbz',)
+        if m0 and m1 and t_cond in lbl_pos and m1.group(1) in lbl_pos:
+            p_cond, p_uncond = lbl_pos[t_cond], lbl_pos[m1.group(1)]
+            assert not (p_cond <= idx and p_uncond > idx), (
+                f"{t} fwd_only_ctrl: unexpectedly emitted cond-backedge + fwd-jmp: {ln0} ; {ln1}\n{body}"
+            )
+            if p_cond > idx and p_uncond > p_cond and cond_op in expect_unswapped:
+                found_unswapped += 1
+    assert found_unswapped == 1, f"{t} fwd_only_ctrl: expected 1 unswapped non-adjacent forward pair\n{body}"
+
+checked_fns = [
+    'int_self_loop', 'int_two_blk_loop', 'int_uns_loop', 'int_cbz_loop', 'int_tbz_loop',
+    'flt_gt_loop', 'flt_ge_loop', 'flt_lt_loop', 'flt_le_loop',
+    'flt_o_latch', 'flt_uo_latch', 'flt_eq_loop', 'flt_ne_loop',
+]
+for t in ('amd64_sysv', 'amd64_win', 'arm64', 'arm64_apple'):
+    out_s = tmp / f'lbj_{t}.s'
+    subprocess.run([qbe, '-K', '-t', t, '-o', str(out_s), str(ssa)], check=True)
+    txt = out_s.read_text()
+    for fn in checked_fns:
+        check_asm_backedge(fn_slice(txt, fn), t, fn)
+    check_fwd_only_not_swapped(fn_slice(txt, 'fwd_only_ctrl'), t)
+    out_o = tmp / f'lbj_{t}.o'
+    subprocess.run([qbe, '-K', '-t', t, '--obj', '-o', str(out_o), str(ssa)], check=True)
+    assert out_o.stat().st_size > 0
+
+def sext(v, bits):
+    return v - (1 << bits) if v & (1 << (bits - 1)) else v
+
+def decode_arm64_cond_off(w):
+    if (w & 0xff000010) == 0x54000000:
+        return sext((w >> 5) & 0x7ffff, 19) * 4
+    if (w & 0x7e000000) == 0x34000000:
+        return sext((w >> 5) & 0x7ffff, 19) * 4
+    if (w & 0x7e000000) == 0x36000000:
+        return sext((w >> 5) & 0x3fff, 14) * 4
+    return None
+
+ARM64_LATCH_KIND = {
+    'int_cbz_loop': (0x7e000000, 0x34000000),
+    'int_tbz_loop': (0x7e000000, 0x36000000),
+}
+
+def check_arm64_words(words, label, fn):
+    found = 0
+    matched_words = []
+    for i in range(len(words) - 1):
+        co = decode_arm64_cond_off(words[i])
+        if co is not None and (words[i + 1] & 0xfc000000) == 0x14000000:
+            uo = sext(words[i + 1] & 0x03ffffff, 26) * 4
+            assert not (uo <= 0 and co > 0), f"{label} --obj {fn}: unswapped double-jump at +{i*4:#x}"
+            if co <= 0 and uo > 0:
+                found += 1
+                matched_words.append(words[i])
+    assert found >= 1, f"{label} --obj {fn}: expected cond-backedge + fwd-b pair"
+    if fn in ARM64_LATCH_KIND:
+        mask, val = ARM64_LATCH_KIND[fn]
+        assert any((w & mask) == val for w in matched_words), (
+            f"{label} --obj {fn}: expected opcode (w & {mask:#x}) == {val:#x}, got {[hex(w) for w in matched_words]}"
+        )
+
+def check_macho_backedge(obj_path, fn_names):
+    data = obj_path.read_bytes()
+    assert data[:4] == b'\xcf\xfa\xed\xfe'
+    ncmds = struct.unpack_from('<I', data, 16)[0]
+    p, sect_idx, text_secs, symtab = 32, 0, {}, None
+    for _ in range(ncmds):
+        cmd, cmdsize = struct.unpack_from('<II', data, p)
+        if cmd == 0x19:
+            nsects = struct.unpack_from('<I', data, p + 64)[0]
+            for i in range(nsects):
+                sect_idx += 1
+                sec = p + 72 + 80 * i
+                segname = data[sec + 16:sec + 32].rstrip(b'\0')
+                addr, size, offset = struct.unpack_from('<QQI', data, sec + 32)
+                if segname == b'__TEXT':
+                    text_secs[sect_idx] = (addr, offset, size)
+        elif cmd == 0x2:
+            symtab = struct.unpack_from('<IIII', data, p + 8)
+        p += cmdsize
+    symoff, nsyms, stroff, _ = symtab
+    sec_addrs = {idx: set() for idx in text_secs}
+    syms = {}
+    for i in range(nsyms):
+        strx, n_type, n_sect, _, n_value = struct.unpack_from('<IBBHQ', data, symoff + 16 * i)
+        if (n_type & 0xe0) != 0 or (n_type & 0x0e) != 0x0e or n_sect not in text_secs:
+            continue
+        end = data.index(b'\0', stroff + strx)
+        name = data[stroff + strx:end].decode()
+        sec_addrs[n_sect].add(n_value)
+        syms[name] = (n_sect, n_value)
+    sec_sorted = {idx: sorted(addrs) for idx, addrs in sec_addrs.items()}
+    for fn in fn_names:
+        n_sect, n_value = syms['_' + fn]
+        sec_addr, sec_off, sec_sz = text_secs[n_sect]
+        addrs = sec_sorted[n_sect]
+        pos = addrs.index(n_value)
+        start = n_value - sec_addr
+        end = (addrs[pos + 1] - sec_addr) if pos + 1 < len(addrs) else sec_sz
+        assert 0 <= start < end <= sec_sz and (end - start) % 4 == 0, (fn, start, end, sec_sz)
+        words = struct.unpack_from(f'<{(end - start) // 4}I', data, sec_off + start)
+        check_arm64_words(words, 'arm64_apple', fn)
+
+def check_elf_arm64_backedge(obj_path, fn_names):
+    data = obj_path.read_bytes()
+    assert data[:4] == b'\x7fELF' and data[4] == 2 and data[5] == 1
+    e_shoff = struct.unpack_from('<Q', data, 40)[0]
+    e_shentsize, e_shnum, e_shstrndx = struct.unpack_from('<HHH', data, 58)
+    secs = []
+    for i in range(e_shnum):
+        sh = e_shoff + i * e_shentsize
+        sh_name, sh_type, sh_flags, _, sh_offset, sh_size, sh_link, _, _, sh_entsize = struct.unpack_from('<IIQQQQIIQQ', data, sh)
+        secs.append((sh_name, sh_type, sh_flags, sh_offset, sh_size, sh_link, sh_entsize))
+    syms = {}
+    for _, sh_type, _, sh_offset, sh_size, sh_link, sh_entsize in secs:
+        if sh_type == 2:  # SHT_SYMTAB
+            str_off = secs[sh_link][3]
+            for pos in range(sh_offset, sh_offset + sh_size, sh_entsize):
+                st_name, _, _, st_shndx, st_value, st_size = struct.unpack_from('<IBBHQQ', data, pos)
+                if st_name and 0 < st_shndx < len(secs) and (secs[st_shndx][2] & 0x4):
+                    end = data.index(b'\0', str_off + st_name)
+                    syms[data[str_off + st_name:end].decode()] = (st_shndx, st_value, st_size)
+    for fn in fn_names:
+        shndx, val, sz = syms[fn]
+        sec_off, sec_sz = secs[shndx][3], secs[shndx][4]
+        span = sz if sz else sec_sz - val
+        assert span > 0 and span % 4 == 0, (fn, span)
+        words = struct.unpack_from(f'<{span // 4}I', data, sec_off + val)
+        check_arm64_words(words, 'arm64', fn)
+
+check_macho_backedge(tmp / 'lbj_arm64_apple.o', checked_fns)
+check_elf_arm64_backedge(tmp / 'lbj_arm64.o', checked_fns)
+
+mach = platform.machine().lower()
+is_linux = sys.platform.startswith('linux')
+is_darwin = sys.platform == 'darwin'
+host_obj = None
+if is_linux and mach in ('x86_64', 'amd64'):
+    host_obj = tmp / 'lbj_amd64_sysv.o'
+    if shutil.which('objdump'):
+        od = subprocess.check_output(['objdump', '-d', str(host_obj)], text=True)
+        for fn in checked_fns:
+            m = re.search(rf'^[0-9a-f]+ <{re.escape(fn)}>:\n(.*?)(?=\n[0-9a-f]+ <|\Z)', od, re.M | re.S)
+            assert m, fn
+            insns = []
+            for ln in m.group(1).splitlines():
+                ps = ln.split('\t')
+                if len(ps) >= 3:
+                    pc = int(ps[0].strip().rstrip(':'), 16)
+                    op = ps[2].split()
+                    tgt = None
+                    if op and op[0].startswith('j') and len(op) >= 2:
+                        try:
+                            tgt = int(op[1], 16)
+                        except ValueError:
+                            pass
+                    insns.append((pc, op[0] if op else '', tgt))
+            found = 0
+            for i in range(len(insns) - 1):
+                pc0, op0, t0 = insns[i]
+                pc1, op1, t1 = insns[i + 1]
+                if op0.startswith('j') and op0 != 'jmp' and op1 == 'jmp' and t0 is not None and t1 is not None:
+                    assert not (t1 <= pc1 and t0 > pc0), f"amd64_sysv --obj {fn}: unswapped {op0} {t0:#x}; jmp {t1:#x}"
+                    if t0 <= pc0 and t1 > pc1:
+                        found += 1
+            assert found >= 1, f"amd64_sysv --obj {fn}: expected cond-backedge + fwd-jmp pair"
+elif is_linux and mach in ('aarch64', 'arm64'):
+    host_obj = tmp / 'lbj_arm64.o'
+elif is_darwin and mach in ('arm64', 'aarch64'):
+    host_obj = tmp / 'lbj_arm64_apple.o'
+
+if host_obj is None:
+    print(f'[PASS] loop_backedge_jump: amd64_sysv/amd64_win/arm64/arm64_apple (-K, text + --obj), Mach-O + ARM64 ELF decode (oracle skipped on {sys.platform}/{mach})')
+else:
+    drv = tmp / 'lbj_drv.c'
+    drv.write_text("""
+#include <math.h>
+#include <stdint.h>
+
+extern uint64_t int_self_loop(uint64_t seed, int32_t n);
+extern int32_t int_two_blk_loop(int32_t start, int32_t n);
+extern int32_t int_uns_loop(uint32_t start, uint32_t n);
+extern int32_t int_cbz_loop(int32_t x);
+extern int32_t int_tbz_loop(uint32_t mask);
+extern int32_t fwd_only_ctrl(int32_t a, int32_t b, int32_t use_mid);
+extern int32_t flt_gt_loop(double x1, double lim, int32_t enter);
+extern int32_t flt_ge_loop(double x1, double lim, int32_t enter);
+extern int32_t flt_lt_loop(double x1, double lim, int32_t enter);
+extern int32_t flt_le_loop(double x1, double lim, int32_t enter);
+extern int32_t flt_o_latch(double x1, double lim, int32_t enter);
+extern int32_t flt_uo_latch(double x1, double lim, int32_t enter);
+extern int32_t flt_eq_loop(double x1, double lim, int32_t enter);
+extern int32_t flt_ne_loop(double x1, double lim, int32_t enter);
+
+static uint64_t ref_self(uint64_t x, int32_t n) {
+    if (n <= 0) return 0;
+    uint64_t a = 0;
+    for (int32_t i = 0; i < n; i++) {
+        x = x * 6364136223846793005ULL + 1442695040888963407ULL;
+        a ^= x >> 29;
+    }
+    return a;
+}
+
+int main(void) {
+    if (int_self_loop(7, 0) != 0 || int_self_loop(7, -3) != 0) return 1;
+    if (int_self_loop(7, 100) != ref_self(7, 100)) return 2;
+    if (int_two_blk_loop(0, 0) != 0 || int_two_blk_loop(2, 6) != 14) return 3;
+    if (int_uns_loop(5, 5) != 0 || int_uns_loop(0, 4) != 6) return 4;
+    if (int_cbz_loop(0) != 0 || int_cbz_loop(5) != 5) return 5;
+    if (int_tbz_loop(0) != 0 || int_tbz_loop(0x1f) != 5 || int_tbz_loop(0x11) != 1) return 6;
+    if (fwd_only_ctrl(5, -99, 0) != -109 || fwd_only_ctrl(5, 0, 0) != 15) return 7;
+    if (fwd_only_ctrl(1, 2, 1) != 11 || fwd_only_ctrl(5, 2, 1) != -8) return 8;
+    if (flt_gt_loop(4.5, 1.0, 0) != 0 || flt_gt_loop(4.5, 1.0, 1) != 4 || flt_gt_loop(1.5, 1.0, 1) != 1) return 9;
+    if (flt_ge_loop(4.0, 1.0, 0) != 0 || flt_ge_loop(4.0, 1.0, 1) != 4 || flt_ge_loop(1.5, 1.0, 1) != 1) return 10;
+    if (flt_lt_loop(-0.5, 3.0, 0) != 0 || flt_lt_loop(-0.5, 3.0, 1) != 4 || flt_lt_loop(2.5, 3.0, 1) != 1) return 11;
+    if (flt_le_loop(-1.0, 3.0, 0) != 0 || flt_le_loop(-1.0, 3.0, 1) != 5 || flt_le_loop(2.5, 3.0, 1) != 1) return 12;
+    double qnan = NAN, pinf = INFINITY, ninf = -INFINITY;
+    if (flt_gt_loop(qnan, 0.0, 1) != 1 || flt_gt_loop(0.0, qnan, 1) != 1) return 13;
+    if (flt_ge_loop(qnan, 0.0, 1) != 1 || flt_ge_loop(0.0, qnan, 1) != 1) return 14;
+    if (flt_lt_loop(qnan, 0.0, 1) != 1 || flt_lt_loop(0.0, qnan, 1) != 1) return 15;
+    if (flt_le_loop(qnan, 0.0, 1) != 1 || flt_le_loop(0.0, qnan, 1) != 1) return 16;
+    if (flt_gt_loop(ninf, 0.0, 1) != 1 || flt_lt_loop(pinf, 0.0, 1) != 1) return 17;
+    if (flt_gt_loop(1.0, -0.0, 1) != 1 || flt_lt_loop(-1.0, 0.0, 1) != 1) return 18;
+    if (flt_o_latch(qnan, 0.0, 1) != 1 || flt_o_latch(0.0, 1.0, 1) != 4) return 19;
+    if (flt_uo_latch(0.0, 1.0, 1) != 1 || flt_uo_latch(qnan, 1.0, 1) != 4) return 20;
+    if (flt_eq_loop(qnan, qnan, 1) != 1 || flt_eq_loop(0.0, -0.0, 1) != 4) return 21;
+    if (flt_ne_loop(qnan, qnan, 1) != 4 || flt_ne_loop(0.0, -0.0, 1) != 1) return 22;
+    return 0;
+}
+""")
+    exe = tmp / 'lbj_run'
+    subprocess.run([cc, str(host_obj), str(drv), '-lm', '-o', str(exe)], check=True)
+    subprocess.run([str(exe)], check=True, timeout=5)
+    print(f'[PASS] loop_backedge_jump: amd64_sysv/amd64_win/arm64/arm64_apple (-K, text + --obj), Mach-O + ELF decode, host oracle ({host_obj.name})')
+PY
