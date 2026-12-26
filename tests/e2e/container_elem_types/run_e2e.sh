@@ -7,6 +7,8 @@
 #      `--release`, Wasm32, and ASan + LSan.
 #   2. Where nothing decides the type, or two uses disagree, the program is rejected, never built.
 #   3. A container whose elements nothing reads still builds.
+#   4. So does what only passes on the half of an `Option` / `Result` that nothing shows, or
+#      uses it (or an element) at a known type.
 set -eu
 . "$(dirname -- "$0")/../lib.sh"
 
@@ -201,5 +203,69 @@ EOF
 for MODE in "" --release; do
   [ "$("$PIONC" run $MODE "$TMP_DIR/unread.pion")" = "12 13" ] || fail "unread containers ${MODE:-dev}"
 done
+
+# 4. One use per line, in the arm that names the open half of `Ok(1)` `e`: no value of it
+# exists, so the other arm runs, but the code for this one has to be valid.
+{
+  wf <<'EOF'
+struct P { mut n : Int }
+struct Bx[X] { v : X }
+trait Name { fn name(self : Self) -> String }
+impl Name for Int { fn name(self : Int) -> String { self.to_string() } }
+fn log(s : String) -> Unit { ignore(s) }
+fn gid[T](x : T) -> T { x }
+fn geq[T : Eq](x : T, y : T) -> Bool { x == y }
+EOF
+  awk '{ printf "fn use_%d(w : World) -> Int {\n  match Ok(1) {\n    Ok(q) => q\n    Err(e) => {\n      %s\n      0\n    }\n  }\n}\n", NR, $0
+         sum = sum " + use_" NR "(world)" }
+    END { print "fn main(world : World) -> Int {\n  io_println(world, (0" sum " - " NR ").to_string())\n  0\n}" }' <<'EOF'
+let x = e; ignore(x)
+log(e)
+io_println(w, e)
+let s : String = e; let d : Double = e; log(s + d.to_string())
+return e
+panic(e)
+if e { log("a") }
+let z = e && e || !e; ignore(z)
+match e { "a" => (); _ => () }
+log(e + "a")
+log("a" + e)
+let z = e + 1.5; log(z.to_string())
+let z = 2L * e; log(z.to_string())
+ignore(e == "a" || e < 2L)
+ignore([e, e].length())
+ignore(Some(e).is_some())
+ignore(geq(gid(e), "a"))
+ignore(Bx::{ v: e })
+ignore(P::{ ..e }.n)
+let d : dyn Name = e; log(d.name())
+for x in [e] { log(x) }
+let f = fn() { log(e) }; f()
+let f = fn() -> String { e }; log(f())
+match (e, 1) { t => { let f = fn() { ignore(t) }; f() } }
+scope(w, fn(s) { spawn(s, fn() { ignore(e) }) })
+match None { Some(x) => { let f = fn() { log(x) }; f() }; None => () }
+io_println(w, [][0])
+ignore(env_get(w, [][0]))
+io_println(w, [][0] + "a")
+let z = [][0] * 1.5; log(z.to_string())
+ignore(P::{ ..[][0] }.n)
+for x in [] { io_println(w, x + "a") }
+for x in [] { let f = fn() { log(x) }; f() }
+for x in [] { let mut y = x; y += 1.5; log(y.to_string()) }
+for x in [] { let z = x || x; ignore(z) }
+for x in [] { if x is true { return 1 } }
+match Some([][0]) { Some(false) => (); _ => () }
+for xs in [[]] { for x in xs { io_println(w, x) } }
+match Some([]) { Some(xs) => io_println(w, xs[0]); None => () }
+EOF
+} > "$TMP_DIR/half.pion"
+for MODE in "" --release; do
+  [ "$("$PIONC" run $MODE "$TMP_DIR/half.pion")" = 0 ] || fail "uses of an open half ${MODE:-dev}"
+done
+if command -v node >/dev/null 2>&1; then
+  "$PIONC" build --release --target wasm32 -o "$TMP_DIR/app.wasm" "$TMP_DIR/half.pion"
+  [ "$(node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$TMP_DIR/app.wasm")" = 0 ] || fail "uses of an open half wasm32"
+fi
 
 echo "[PASS] container_elem_types"

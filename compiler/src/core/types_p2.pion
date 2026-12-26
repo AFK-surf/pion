@@ -6575,7 +6575,10 @@ fn bind_pattern(
               "use a pattern matching `" + ty_to_string(scrut_ty) + "`",
             )
           }
-        TError => ()
+        TError => {
+          tc_need_ty(tc, sp, "match the parts of this value")
+          for p in sub { bind_pattern(tc, env, p, TError) }
+        }
         _ =>
           tc_err(
             tc,
@@ -6863,7 +6866,11 @@ fn bind_pattern(
             None => ()
           }
         }
-        TError | TNever => ()
+        TNever => ()
+        TError => {
+          tc_need_ty(tc, sp, "match `" + pat_disp + "`")
+          for p in sub { bind_pattern(tc, env, p, TError) }
+        }
         TParam(_) =>
           tc_err(
             tc,
@@ -7338,7 +7345,11 @@ fn check_map_init_ty(
           } else {
             map_init_shape_err(tc, args[0], got)
           }
-        TError | TNever => default_ty
+        TNever => default_ty
+        TError => {
+          tc_need_elem_ty(tc, args[0], "make a `Map` of this value")
+          default_ty
+        }
         _ => map_init_shape_err(tc, args[0], got)
       }
   }
@@ -8700,6 +8711,26 @@ fn tc_refine_store(tc : TypeChecker, env : Env, lhs : Expr, obj : Expr, lty : Ty
 }
 
 ///|
+/// `tc_refine_store` for `lhs op= rhs` with a `lhs` of unknown type: both have the type `rty`.
+fn tc_refine_compound(tc : TypeChecker, env : Env, op : String, lhs : Expr, rhs : Expr, rty : Ty) -> Unit {
+  if op == "<<" || op == ">>" { return }
+  if rty is TError {
+    tc_need_elem_ty(tc, rhs, "apply `" + op + "=` to this value")
+    return
+  }
+  match lhs {
+    EIdent(name, _) => {
+      let src = tc_find_src(tc, env, name)
+      if src >= 0 && tc.hole_srcs[src].elem && !tc_refine_src(tc, env, src, rty, "type mismatch in compound assignment to `" + name + "`") {
+        tc_hole_err(tc, lhs, rty)
+      }
+    }
+    EField(obj, _, _) | EIndex(obj, _, _) => tc_refine_store(tc, env, lhs, obj, TError, rty)
+    _ => ()
+  }
+}
+
+///|
 /// Notes the names `pat` just bound to parts of `scrut : sty`, or of each element of it,
 /// whose type has an unknown part. `stored`: the binding is a `let mut`, whose later
 /// stores may show the part too.
@@ -8713,6 +8744,7 @@ fn tc_note_src(tc : TypeChecker, env : Env, pat : Pattern, scrut : Expr, sty : T
     match env.sc.vars.get(n) {
       Some(slot) => {
         let bind = env.sc.binds[slot]
+        let elem = elem || (each && bind.ty is TError)
         if ty_has_unresolved(bind.ty) && (stored || elem || ty_has_container_hole(bind.ty)) {
           tc.hole_srcs.push(HoleSrc::{ bind, slot, elem, scrut, scrut_ty: sty, pat, each })
         }
@@ -8865,6 +8897,7 @@ struct DeclMark {
 ///|
 fn tc_decl_mark(tc : TypeChecker) -> DeclMark {
   tc.late_again = false
+  tc.decl_diags = tc.diagnostics.length()
   DeclMark::{
     diags: tc.diagnostics.length(),
     embeds: tc.embed_reqs.length(),
@@ -8889,7 +8922,8 @@ fn tc_end_decl(tc : TypeChecker, m : DeclMark, sp : Span) -> Bool {
   let mut i = m.diags
   // An error stands, unless a type still unknown then may have caused it.
   while again && i < tc.diagnostics.length() {
-    again = tc.diagnostics[i].code == "E_NOT_SEND"
+    let d = tc.diagnostics[i]
+    again = d.code == "E_NOT_SEND" || (d.code == "E_MISSING_TYPE" && d.expected == "known type")
     i = i + 1
   }
   if again {
@@ -8913,6 +8947,10 @@ fn tc_end_decl(tc : TypeChecker, m : DeclMark, sp : Span) -> Bool {
     tc_forget_from(tc.closure_infer, from)
     tc.open_tys.clear()
   } else {
+    // Of several errors the report of an unknown type goes: another may be why it is unknown.
+    if tc.diagnostics.length() > m.diags + 1 && tc.diagnostics[m.diags].expected == "known type" {
+      ignore(tc.diagnostics.remove(m.diags))
+    }
     tc_settle_holes(tc)
     if tc.late_tys.length() > 0 { tc.late_tys = Map([]) }
   }
@@ -10342,6 +10380,7 @@ fn check_stmt(
             )
           }
         TError => {
+          tc_need_elem_ty(tc, init, "take this value apart")
           let mut ni = 0
           while ni < names.length() {
             if names[ni] != "_" {
@@ -10850,6 +10889,7 @@ fn check_stmt(
               TByte
             }
             TError => {
+              tc_need_elem_ty(tc, obj, "index this value")
               let _ = check_expr(tc, env, idx, None)
               TError
             }
@@ -11047,6 +11087,7 @@ fn check_stmt(
               TByte
             }
             TError => {
+              tc_need_elem_ty(tc, obj, "index this value")
               let _ = check_expr(tc, env, idx, None)
               TError
             }
@@ -11090,6 +11131,7 @@ fn check_stmt(
           "use a right-hand side of type `" + ty_to_string(lty) + "`",
         )
       } else {
+        if lty is TError { tc_refine_compound(tc, env, op, lhs, rhs, rty) }
         let valid_op = match lty {
           TInt | TInt64 | TUInt | TUInt64 | TInt8 | TByte | TError | TNever => true
           TDouble | TFloat => op == "+" || op == "-" || op == "*" || op == "/"
@@ -11333,7 +11375,10 @@ fn check_stmt(
       let ity = check_expr(tc, env, iter_e, None)
       let elem_ty = match ity {
         TArray(et) | TFixedArray(et) | TImmArray(et) => et
-        TError => TError
+        TError => {
+          tc_need_elem_ty(tc, iter_e, "loop over this value")
+          TError
+        }
         _ => {
           tc_err(
             tc,

@@ -988,6 +988,7 @@ bench "bench name" {
   - A container's element type is fixed where the container is created, because its storage is laid out there.
     When a value is used at a known type, that type reaches every container it was built from, at any depth (`[None]`, `[(3, None)]`, `Some([])`):
     through built-in methods (`[].to_imm()`, `Array::new().copy()`, `[[]].pop()`, `Some([]).unwrap_or(d)`), tuple, struct and `Map` parts (`([], 1).0`, `Bx::{ v: [] }.v`, `[[]][0]`), `?`, blocks, `if`, `match`, closures called where they are written, and generic calls.
+    An operand of an arithmetic or comparison operator, or of a compound assignment, is used at the type of the other one (`for x in [] { log(x + "!") }`).
     An unannotated `Channel::new(n)` or `Mutex::new(v)` binding takes its type from its first use when that use has a known type (`send_all(c)` for a `Channel[String]` parameter).
     A name read out of such a value (`match Some([]) { Some(xs) => .. }`, `for xs in [[]]`, `let ys = xs`, a closure's capture) passes the type it is used at back as well, also when the value outlives the name (`let r = match o { Some(xs) => xs; None => [] }`, then `r.push(1)`): the function is then checked once more with that type, never more than once.
     So do the values a closure returns, by `return` or as its last expression: they have one type, which any of them may show.
@@ -1000,6 +1001,8 @@ bench "bench name" {
     A container whose elements nothing reads needs no type (`[].length()`, `for x in []`, `let _ = Map([])`): its element type is `Int`.
     The half of an `Option` or `Result` that nothing shows (`None`, the error type of `Ok(4)`) may stay open in a value.
     That value can then be read at several types (`for r in [Ok(4)]`); a container inside it cannot.
+    A name for that half (`match Ok(4) { Ok(n) => n; Err(e) => .. }`) may be passed on, captured, or used at a known type (`log(e)`, `e + "!"`), each time at another one.
+    An operation that picks its code by the type of such a name (`e.length()`, `e.code`, `e[0]`, `e == e`, `"\{e}"`, `e?`, `e as Int`, a tuple or variant pattern, a loop over it, a type parameter bounded by a trait other than `Eq` or `Send`) is `E_MISSING_TYPE`, unless a later assignment shows the type (`r = Err("a")` for `let mut r = Ok(4)`).
     All of this is decided by the type checker: code generation never picks a layout for an unknown element type and stops the build instead.
   - An unannotated empty collection (`let xs = []`, `Array::new()`, `Array::with_capacity(cap)`, `ImmArray::new()`, `let m = Map([])`, `Map()`, `Map::new()`, `Map::with_capacity(cap)`,
     including when placed as the tail expression of a block `{ ...; [] }`) or an unannotated binding initialized by an under-constrained generic call or generic struct/container/tuple initializer returning a generic `struct`,

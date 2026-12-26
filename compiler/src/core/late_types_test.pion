@@ -271,3 +271,80 @@ test "late types: an error found again by the second check keeps its edits" {
   }
   assert_true(edits[0] > 0 && edits[0] == edits[1], "edits: " + edits[0].to_string() + ", without the type " + edits[1].to_string())
 }
+
+///|
+/// One function for each row, `use_<i>` on lines `2 * i + 1` and `2 * i + 2`, with the row
+/// where `e` is the half that `Ok(1)` leaves open.
+fn lt_half_src(rows : Array[String]) -> String {
+  let mut src = ""
+  for i, row in rows {
+    src = src + "fn use_" + i.to_string() + "(w : World) -> Int { match Ok(1) { Ok(q) => q\n Err(e) => { " + row + "; 0 } } }\n"
+  }
+  src +
+  "struct P { mut n : Int, k : Int }\n" +
+  "struct Bx[X] { v : X }\n" +
+  "enum Two { A(Int)\n B }\n" +
+  "trait Name { fn name(self : Self) -> String }\n" +
+  "impl Name for Int { fn name(self : Int) -> String { self.to_string() } }\n" +
+  "fn log(s : String) -> Unit { ignore(s) }\n" +
+  "fn gid[T](x : T) -> T { x }\n" +
+  "fn gname[T : Name](x : T) -> String { x.name() }\n" +
+  "fn gsame[T : Eq](x : T, y : T) -> Bool { x == y }\n" +
+  "fn bump(mut n : Int) -> Unit { n = n + 1 }\n"
+}
+
+///|
+test "late types: the half that nothing shows may be passed on, but nothing may pick its code by its type" {
+  let bad = [
+    "ignore(e.length())", "ignore(e.name())", "ignore(e.n)", "ignore(e.0)", "ignore(e[0])", "ignore(\"\\{e}\")",
+    "ignore(e == e)", "ignore(e + e)", "ignore(e as Int64)", "ignore(e as dyn Name)", "ignore(gname(e))", "ignore(Map(e))",
+    "ignore(e is A(_))", "match e { (a, _) => ignore(a) }", "match e { Some(a) => ignore(a); None => () }",
+    "let (a, b) = e; ignore((a, b))", "for x in e { ignore(x) }", "e.n = 1", "e.n += 1", "e[0] = 1", "e[0] += 1",
+    "let mut x = e; bump(mut x.n)", "let mut x = e; bump(mut x[0])", "let mut x = e; x += x", "let z = -e; log(z.to_string())",
+    "let x = e; ignore(x.length())", "let f = fn() -> Int { e.length() }; ignore(f())", "ignore([e][0].length())",
+    "ignore(gid(e).length())", "match Some((e, 1)) { Some((x, k)) => ignore(x.length() + k); None => () }",
+    "for r in [Ok(1)] { match r { Err(x) => ignore(x.length()); Ok(_) => () } }", "let p = unsafe { array_data_ptr(e) }; ignore(p)",
+    // The first of several is reported.
+    "ignore(e.n); ignore(e.length()); ignore(e == e)",
+  ]
+  let hits = Array::make(bad.length(), 0)
+  for d in wk_diags(lt_half_src(bad)) {
+    assert_true(d.code == "E_MISSING_TYPE" && d.line % 2 == 0, check_result_to_json([d]))
+    hits[d.line / 2 - 1] = hits[d.line / 2 - 1] + 1
+  }
+  for i, n in hits { assert_true(n == 1, n.to_string() + " reports for " + bad[i]) }
+  // Another error may be the reason, so it is the only one: in the function, in a signature, in an imported package.
+  for row in ["nope(); ignore(e.length())", "ignore(e.length()); nope()", "ignore(e.with_lock(fn(v) { v }))"] {
+    let other = wk_diags(lt_half_src([row]))
+    assert_true(other.length() == 1 && other[0].code == "E_TYPE_MISMATCH", check_result_to_json(other))
+  }
+  let dep = check_source_files_full("a", ["a.pion"], ["pub let N = 1\npub fn two() { 2 }\npub fn nopes() -> Array[Nope] { [] }\n"])
+  let use = fn(pre : String) -> String {
+    "fn f() -> String { " + pre + "N.to_string() }\nfn g() -> Bool { " + pre + "two() == " + pre + "two() }\n" +
+    "fn h() -> Unit { for x in " + pre + "nopes() { ignore(x.length()) } }\n"
+  }
+  let user = check_source_files_with_imports("b", ["b.pion"], ["import \"a\"\n" + use("a::")], [ImportedPkg::{ name: "a", tc: dep.tc }], true)
+  assert_true(dep.diagnostics.length() == 3 && user.diagnostics.length() == 0, check_result_to_json(user.diagnostics))
+  let own = wk_diags("let N = 1\nfn two() { 2 }\nfn nopes() { [\"a\"] }\n" + use(""))
+  assert_true(own.length() == 3 && own[2].expected.starts_with("explicit "), check_result_to_json(own))
+
+  let good = [
+    "let x = e; ignore(x)", "log(e)", "io_println(w, e)", "let s : String = e; log(s)", "return e", "panic(e)",
+    "if e { log(\"a\") }", "let z = e && e || !e; ignore(z)", "match e { \"a\" => (); _ => () }", "log(e + \"a\")", "log(\"a\" + e)", "ignore(e == \"a\")",
+    "let z = e + 1.5; log(z.to_string())", "ignore([e, e].length())", "ignore(Some(e).is_some())", "ignore(gsame(gid(e), e))",
+    "ignore(Bx::{ v: e })", "ignore(P::{ ..e }.n)", "let d : dyn Name = e; log(d.name())", "for x in [e] { log(x) }",
+    "let f = fn() { log(e) }; f()", "let f = fn() -> String { e }; log(f())", "match (e, 1) { t => { let f = fn() { ignore(t) }; f() } }",
+    "scope(w, fn(s) { spawn(s, fn() { ignore(e) }) })", "match None { Some(x) => { let f = fn() { log(x) }; f() }; None => () }",
+    // An element that only its use shows.
+    "io_println(w, [][0])", "io_println(w, [][0] + \"a\")", "let z = [][0] * 1.5; log(z.to_string())", "ignore(P::{ ..[][0] }.n)",
+    "for x in [] { io_println(w, x + \"a\") }", "for x in [] { let f = fn() { log(x) }; f() }", "ignore(env_get(w, [][0]))",
+    "for x in [] { let mut y = x; y += 1.5; log(y.to_string()) }", "for x in [] { let z = x || x; ignore(z) }", "for x in [] { if x is true { return 1 } }",
+    "for xs in [[]] { for x in xs { io_println(w, x) } }", "match Some([]) { Some(xs) => io_println(w, xs[0]); None => () }",
+  ]
+  let cr = check_source_files_full("t", ["t.pion"], [lt_half_src(good)])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let last = "$pion_fn_use_" + (good.length() - 1).to_string() + "("
+  for release in [false, true] {
+    assert_true(str_contains(emit_qbe_package_with_tc_target(cr.pkg, cr.tc, release, "").ssa, last), "no code")
+  }
+}

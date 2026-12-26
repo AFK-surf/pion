@@ -403,7 +403,10 @@ fn check_field_assign_target(
 ) -> Ty {
   let oty = check_expr(tc, env, obj, None)
   match oty {
-    TError => TError
+    TError => {
+      tc_need_elem_ty(tc, obj, "write `." + fname + "`")
+      TError
+    }
     TStruct(sname, sargs) =>
       match tc_lookup_struct_info(tc, sname) {
         None => TError
@@ -1059,6 +1062,10 @@ pub struct TypeChecker {
   mut late_again : Bool
   mut late_pass : Bool
   mut late_decls : Int
+  /// The number of diagnostics before the declaration being checked.
+  mut decl_diags : Int
+  /// An imported package has errors: one of them may be why a type is unknown here.
+  mut import_errs : Bool
   /// Names of the `let`s whose closure is being checked: none is in scope yet.
   closure_lets : Array[String]
   /// `span_idx` keys of `let x = if c { ... }` without an `else`: `x` is `Unit`.
@@ -3283,6 +3290,7 @@ fn import_pkg_into_tc(tc : TypeChecker, ipkg : ImportedPkg) -> Unit {
   if ipkg.tc.has_any_default_param {
     tc.has_any_default_param = true
   }
+  if ipkg.tc.diagnostics.length() > 0 || ipkg.tc.import_errs { tc.import_errs = true }
   if !tc.imported_pkgs.contains(ipkg.name) {
     tc.imported_pkg_names.push(ipkg.name)
   }
@@ -7446,6 +7454,22 @@ fn is_world_builtin(name : String) -> Bool {
 }
 
 ///|
+/// The type of argument `i`, counted after the `World`, of the built-in `name`.
+fn world_builtin_param_ty(name : String, i : Int) -> Ty {
+  if name.starts_with("proc_exec") {
+    TArray(TString)
+  } else if name == "world_argv" || (name == "fs_chmod" && i == 1) || (name == "fs_read_range_nofollow" && i == 2) {
+    TInt
+  } else if name == "fs_read_range_nofollow" && i > 0 {
+    TInt64
+  } else if name == "fs_write_bytes" && i == 1 {
+    TBytes
+  } else {
+    TString
+  }
+}
+
+///|
 fn check_world_builtin_call(
   tc : TypeChecker,
   env : Env,
@@ -7484,6 +7508,11 @@ fn check_world_builtin_call(
     }
   }
   let offset = if has_world_arg { 1 } else { 0 }
+  for ai, aty in arg_tys {
+    if aty is TError && ai >= offset {
+      tc_refine_fn_values(tc, env, args[ai], world_builtin_param_ty(name, ai - offset), "in the argument of `" + name + "`")
+    }
+  }
   if name == "io_print" || name == "io_println" || name == "io_eprintln" {
     if arg_tys.length() > offset && !ty_compat(TString, arg_tys[offset]) {
       tc_err(
