@@ -1141,7 +1141,9 @@ static int run_sub_slab_trim(void) {
 /* Large-VM blocks (> 256 KiB on Linux / macOS) count as reserved from mmap to
  * munmap: a freed block kept in the 4-slot reuse cache still counts, a reuse
  * does not count again, eviction and pion_rt_trim() take it off. */
-static const uint32_t g_lvm_payloads[5] = {300000u, 400000u, 500000u, 600000u, 700000u};
+/* The last one ends 32 bytes before a granule: its 64 bytes of prefix take one more. */
+static const uint32_t g_lvm_payloads[5] = {300000u, 400000u, 500000u, 600000u,
+                                           43u * 16384u - (uint32_t)sizeof(PionHeader) - 32u};
 
 static uint64_t lvm_reserved_for(uint32_t payload) {
     uint64_t pg = 16384u;
@@ -1149,7 +1151,7 @@ static uint64_t lvm_reserved_for(uint32_t payload) {
     long os_pg = sysconf(_SC_PAGESIZE);
     if (os_pg > 16384 && (os_pg & (os_pg - 1)) == 0) pg = (uint64_t)os_pg;
 #endif
-    return ((uint64_t)sizeof(PionHeader) + payload + 16u + pg - 1u) & ~(pg - 1u);
+    return ((uint64_t)sizeof(PionHeader) + payload + 64u + pg - 1u) & ~(pg - 1u);
 }
 
 /* Freed into the cache, then reused by a same-size allocation. */

@@ -11259,7 +11259,7 @@ static void test_large_vm_reclaim_and_mt(int argc, char **argv) {
         assert(b16b->data[0] == 0 && b16b->data[(16 * 1024 * 1024) - 1] == 0);
         pion_rc_dec(b16b);
 
-        /* Exact 16 MiB String (payload + PionString header + NUL + 16B prefix)
+        /* Exact 16 MiB String (payload + PionString header + NUL + 64B prefix)
          * must also stay mapped in g_lvm after free and reuse the same pages
          * without zero-filling under pion_alloc_uninit. */
         pion_rt_trim();
@@ -13001,7 +13001,7 @@ static void test_mt_allocator_stats_concurrent_race(void) {
 #endif
 
 #if PION_TEST_LS_LVM
-/* Bytes the large-VM path maps for a block of `n` bytes: 16-byte prefix,
+/* Bytes the large-VM path maps for a block of `n` bytes: 64-byte prefix,
  * rounded to 16 KiB or the OS page when larger (Linux). */
 static int64_t lvm_mapped(int64_t n) {
     int64_t pg = 16384;
@@ -13009,7 +13009,7 @@ static int64_t lvm_mapped(int64_t n) {
     long os_pg = sysconf(_SC_PAGESIZE);
     if (os_pg > 16384 && (os_pg & (os_pg - 1)) == 0) pg = os_pg;
 #endif
-    return (n + 16 + pg - 1) & ~(pg - 1);
+    return (n + 64 + pg - 1) & ~(pg - 1);
 }
 #endif
 
@@ -13103,7 +13103,17 @@ static void test_allocator_live_and_large_stats(void) {
     live_stats(st3);
     assert(st3[12] == lvm_mapped(2 * 1024 * 1024));
     assert(st3[11] - st0[11] == st2[12] - st3[12]);
+    /* The payload begins 64 bytes into its page, and a length that leaves less
+     * than that in its last granule takes one more. */
+    assert(((uintptr_t)again->data & 4095u) == 64u);
     pion_rc_dec(again);
+    pion_rt_trim();
+    live_stats(st1);
+    PionBytes *tight = (PionBytes *)pion_bytes_new(512 * 1024 - 32);
+    assert(((uintptr_t)tight->data & 4095u) == 64u);
+    live_stats(st2);
+    assert(st2[11] - st1[11] == lvm_mapped(512 * 1024 - 32));
+    pion_rc_dec(tight);
 #if defined(__linux__) && !defined(PION_TEST_HAS_SAN)
     /* 8 MiB touched, freed into the cache (still resident), then trimmed: RSS
      * goes back to the kernel. */

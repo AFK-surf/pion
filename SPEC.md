@@ -1785,7 +1785,7 @@ At any other time `slab_live_bytes` still stands at the last trim while `slab_ma
 One gap only hints at sparse pinning and does not rule out growth alongside it: tell real growth by the trend of `slab_live_bytes` over successive such post-trim snapshots.
 `med_live_bytes` (`out[10]`) is exact at the call: the tier bytes (4 KiB to 256 KiB) of medium blocks handed out and not yet freed, in every thread;
 a freed block a thread keeps in its medium-block cache counts in `med_cached_bytes` (`out[4]`) instead.
-Native Linux and macOS runtimes with the slab allocator map every block over 256 KiB with `mmap` (a 16-byte size prefix, the length rounded up to 16 KiB, or to the OS page where that is larger) and keep up to 4 freed blocks of at most 16 MiB plus one such granule each for best-fit (at most 1.5x) reuse, which `pion_rt_trim()` unmaps.
+Native Linux and macOS runtimes with the slab allocator map every block over 256 KiB with `mmap` (a 64-byte size prefix, the length rounded up to 16 KiB, or to the OS page where that is larger) and keep up to 4 freed blocks of at most 16 MiB plus one such granule each for best-fit (at most 1.5x) reuse, which `pion_rt_trim()` unmaps.
 `large_live_bytes` (`out[11]`) is exact at the call: the mapped bytes of such blocks handed out and not yet freed;
 `large_cached_bytes` (`out[12]`) is the mapped bytes of the freed blocks kept for reuse, `0` right after `pion_rt_trim()` unless another thread freed a large block into the cache since that trim emptied it.
 A block moving between the reuse cache and live use changes both fields under the lock the snapshot reads them under, so it never drops out of both;

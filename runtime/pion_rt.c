@@ -763,7 +763,7 @@ PION_HOT uint64_t pion_cur_tid(void) {
  * M_MMAP_THRESHOLD after freeing an mmapped chunk, so later >256 KiB buffers of
  * a long-lived many-thread service land in arenas that never shrink past their
  * top. Map >256 KiB buffers via mmap/munmap
- * with a 16-byte size prefix and a 4-slot <= 16 MiB + 16 KiB (or + the OS page) per slot
+ * with a 64-byte size prefix and a 4-slot <= 16 MiB + 16 KiB (or + the OS page) per slot
  * best-fit (<=1.5x) LRU reuse cache (drained by pion_rt_trim) so steady-state and
  * varying-size churn reuse hot pages while distinct large buffers return pages to the kernel. */
 #define PION_LARGE_VM 1
@@ -1097,11 +1097,15 @@ static _Atomic(int64_t) g_lvm_live;
 static _Atomic(size_t) g_lvm_pg;
 #endif
 
+/* A whole cache line before the payload, not 16 bytes: Zen 3 copies out of the
+ * page cache or a socket (`rep movsb`) two to three times slower to 16 bytes past
+ * a page as to any other. */
+#define PION_LVM_PREFIX        64u
 #define PION_LVM_OP_ALLOC      ((void *)0)
 #define PION_LVM_OP_ALLOC_ZERO ((void *)(uintptr_t)2)
 
 /* Unified large-VM helper:
- *   ptr == PION_LVM_OP_ALLOC      : allocate `bytes` (16-byte size prefix, 4-slot <= 16 MiB + granule best-fit <=1.5x LRU cache)
+ *   ptr == PION_LVM_OP_ALLOC      : allocate `bytes` (64-byte size prefix, 4-slot <= 16 MiB + granule best-fit <=1.5x LRU cache)
  *   ptr == PION_LVM_OP_ALLOC_ZERO : same, guaranteed zero-filled (fresh mmap skips memset; cache hit zeroes `bytes`)
  *   otherwise                     : free `ptr` back to LRU cache or munmap */
 /* Each call site passes a constant opcode (ALLOC/ALLOC_ZERO vs a live pointer),
@@ -1123,7 +1127,7 @@ static PION_COLD_INLINE_CLANG void *pion_large_vm_op(void *ptr, size_t bytes) {
      * power-of-two 16 MiB buffers (2048x2048 RGBA8 canvases) stay cacheable. */
     size_t slot_max = ((size_t)16u << 20) + pg;
     if ((uintptr_t)ptr > (uintptr_t)PION_LVM_OP_ALLOC_ZERO) {
-        char *base = (char *)ptr - 16;
+        char *base = (char *)ptr - PION_LVM_PREFIX;
         size_t sz = *(size_t *)base;
         void *evict = base;
         size_t esz = sz;
@@ -1149,10 +1153,10 @@ static PION_COLD_INLINE_CLANG void *pion_large_vm_op(void *ptr, size_t bytes) {
         }
         return NULL;
     }
-    if (__builtin_expect(bytes == 0 || bytes > ~(pg - 1u) - 16u, 0)) {
+    if (__builtin_expect(bytes == 0 || bytes > ~(pg - 1u) - PION_LVM_PREFIX, 0)) {
         return NULL;
     }
-    size_t need = (bytes + 16u + pg - 1u) & ~(pg - 1u);
+    size_t need = (bytes + PION_LVM_PREFIX + (pg - 1u)) & ~(pg - 1u);
     char *base = NULL;
     if (need <= slot_max) {
         size_t best_sz = need + (need >> 1) + 1u;
@@ -1177,7 +1181,7 @@ static PION_COLD_INLINE_CLANG void *pion_large_vm_op(void *ptr, size_t bytes) {
     }
     if (base) {
         if (ptr == PION_LVM_OP_ALLOC_ZERO) {
-            memset(base + 16, 0, bytes);
+            memset(base + PION_LVM_PREFIX, 0, bytes);
         }
     } else {
         pion_heap_charge(need);
@@ -1193,7 +1197,7 @@ static PION_COLD_INLINE_CLANG void *pion_large_vm_op(void *ptr, size_t bytes) {
         pion_prof_on_reserved_add(need);
 #endif
     }
-    return base + 16;
+    return base + PION_LVM_PREFIX;
 }
 #define pion_large_vm_free(p) ((void)pion_large_vm_op((p), 0))
 #endif
