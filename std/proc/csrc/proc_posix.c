@@ -2802,8 +2802,17 @@ int32_t pion_proc_pid_start_time(int32_t pid, int64_t *out, char *err_buf, int32
         if (!cur) break;
         cur++;
     }
-    char *end = NULL;
-    unsigned long long v = cur ? strtoull(cur, &end, 10) : 0;
+    /* Parse base-10 directly so glibc 2.38+ with _GNU_SOURCE does not redirect
+     * strtoull to __isoc23_strtoull@GLIBC_2.38 in prebuilt Linux std objects. */
+    char *end = cur;
+    unsigned long long v = 0;
+    if (cur) {
+        while (*end >= '0' && *end <= '9') {
+            unsigned d = (unsigned)(*end - '0');
+            v = (v > (ULLONG_MAX - d) / 10ULL) ? ULLONG_MAX : v * 10ULL + d;
+            end++;
+        }
+    }
     if (!cur || end == cur) {
         set_errf(err_buf, err_cap, PION_IOERR_INVALID_DATA, 0, "pid_start_time(%d): unexpected %s", (int)pid, path);
         return -1;

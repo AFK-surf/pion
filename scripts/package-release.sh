@@ -129,6 +129,8 @@ for _simd_src in pion_simd_strip.c pion_simd_f32.c pion_simd_bytes.c pion_simd_c
 done
 # Standard library for `{ std = true }` dependencies (sources + csrc, no tests).
 sh "$ROOT_DIR/scripts/stage-std.sh" "$ROOT_DIR/std" "$STAGE/share/pion/std"
+# Precompiled production std C objects + manifest (zero-cc cold std builds; falls back to cc on any mismatch).
+sh "$ROOT_DIR/scripts/build-std-c-objs.sh" --out-dir "$STAGE"
 cp "$QBE_LICENSE" "$STAGE/share/pion/licenses/QBE-LICENSE"
 [ -f "$ROOT_DIR/README.md" ] && cp "$ROOT_DIR/README.md" "$STAGE/README.md"
 cp "$LICENSE_FILE" "$STAGE/LICENSE"
@@ -246,7 +248,7 @@ done
 MINOS_MAX=""
 if [ "$OS_NAME" = darwin ] && [ -n "${PION_MACOS_MINOS_MAX:-}" ]; then
   MINOS_MAX="$PION_MACOS_MINOS_MAX"
-  (cd "$EXTRACTED" && python3 "$ROOT_DIR/scripts/check-macos-minos.py" "$MINOS_MAX" bin/* lib/libpionrt*.a)
+  (cd "$EXTRACTED" && python3 "$ROOT_DIR/scripts/check-macos-minos.py" "$MINOS_MAX" bin/* lib/libpionrt*.a lib/std-c-obj/*/*.o)
 fi
 
 # Windows: the shipped executables may import only Windows system DLLs (no
@@ -352,6 +354,41 @@ mkdir -p "$WORK"
   CLI_VER=$(pionc run democli -- --version --json | tr -d '\r')
   if [ "$CLI_VER" != '{"version":"0.1.0"}' ]; then
     echo "FAIL: packaged pionc init --template cli did not run against share/pion/std: $CLI_VER" >&2
+    exit 1
+  fi
+
+  # Verify empty-cache std/fs build hits prebuilt std C `.o` without calling cc on fs_posix.c.
+  mkdir -p "$WORK/stdfs/src"
+  cat > "$WORK/stdfs/pion.toml" <<'EOF'
+[package]
+name = "stdfs"
+version = "0.1.0"
+
+[dependencies]
+fs = { std = true }
+EOF
+  cat > "$WORK/stdfs/src/main.pion" <<'EOF'
+import "fs"
+fn main(world : World) -> Unit {
+  match fs::open_dir(world, ".") {
+    Ok(d) => { let _ = fs::dir_close(world, d) }
+    Err(_) => panic("open_dir failed")
+  }
+}
+EOF
+  (
+    unset CC PION_CC PION_ZIG CFLAGS CPATH C_INCLUDE_PATH OBJC_INCLUDE_PATH INCLUDE EXTERNAL_INCLUDE COMPILER_PATH SDKROOT GCC_EXEC_PREFIX CCC_OVERRIDE_OPTIONS CL _CL_ MACOSX_DEPLOYMENT_TARGET PION_NO_PREBUILT_STD_C || true
+    PION_CACHE_DIR="$VERIFY_DIR/cas_stdfs" PION_CAS_TRACE=1 pionc build -o "$VERIFY_DIR/stdfs" "$WORK/stdfs" > "$VERIFY_DIR/stdfs.out" 2> "$VERIFY_DIR/stdfs.trace"
+  ) || {
+    cat "$VERIFY_DIR/stdfs.out" "$VERIFY_DIR/stdfs.trace" >&2
+    echo "FAIL: packaged pionc std/fs prebuilt check build failed" >&2
+    exit 1
+  }
+  FS_C="fs_posix.c"
+  if [ "$IS_WIN" -eq 1 ]; then FS_C="fs_win.c"; fi
+  if ! grep -Fq "${FS_C} PREBUILT key=" "$VERIFY_DIR/stdfs.trace" || grep -Fq "${FS_C} MISS " "$VERIFY_DIR/stdfs.trace"; then
+    cat "$VERIFY_DIR/stdfs.trace" >&2
+    echo "FAIL: packaged pionc did not hit prebuilt ${FS_C} on empty cache" >&2
     exit 1
   fi
 )
