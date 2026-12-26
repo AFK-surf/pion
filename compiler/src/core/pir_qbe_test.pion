@@ -16267,3 +16267,215 @@ test "match_dead_scrutinee: early drop before take_imm across Result/sret/wide/t
   let ts_load = ts_after.index_of(" =l loadl ")
   assert_true(ts_st >= 0 && ts_dec >= 0 && ts_load > ts_dec, "pos_temp_strong must drop temp before w.is_alive():\n" + f_ts)
 }
+
+///|
+test "pir_wide_result_option_sret predicates, SSA, escapes, RC err, and wasm32" {
+  let src =
+    #|enum IoError { Closed; Busy }
+    #|val struct Pair8 { a : Int; b : Int }
+    #|val struct Small4 { a : Byte; b : Byte }
+    #|struct Holder { o : Option[UInt64] }
+    #|struct Queue { mut left : Int }
+    #|pub fn take[T](q : Queue, x : T, fail : Bool) -> Result[Option[T], IoError] {
+    #|  if fail { return Err(IoError::Closed) }
+    #|  if q.left <= 0 { return Ok(None) }
+    #|  q.left = q.left - 1
+    #|  Ok(Some(x))
+    #|}
+    #|pub fn take_rc[T](q : Queue, x : T, fail : Bool) -> Result[Option[T], String] {
+    #|  if fail { return Err("fail_" + q.left.to_string()) }
+    #|  if q.left <= 0 { return Ok(None) }
+    #|  q.left = q.left - 1
+    #|  Ok(Some(x))
+    #|}
+    #|pub fn use_is_ok(q : Queue, x : UInt64) -> UInt64 {
+    #|  let r = take(q, x, false)
+    #|  if r is Ok(Some(item)) { item } else { 0UL }
+    #|}
+    #|pub fn use_match(q : Queue, x : UInt64) -> UInt64 {
+    #|  match take(q, x, false) {
+    #|    Ok(Some(v)) => v
+    #|    Ok(None) => 1UL
+    #|    Err(_) => 2UL
+    #|  }
+    #|}
+    #|pub fn use_try_noesc(q : Queue, x : UInt64) -> Result[UInt64, IoError] {
+    #|  let opt = take(q, x, false)?
+    #|  match opt {
+    #|    Some(v) => Ok(v)
+    #|    None => Ok(0UL)
+    #|  }
+    #|}
+    #|pub fn use_mixed(q : Queue) -> Int {
+    #|  let a = match take(q, 1UL, false) { Ok(Some(v)) => v.to_int(); _ => 0 }
+    #|  let b = match take(q, 2L, false) { Ok(Some(v)) => v.to_int(); _ => 0 }
+    #|  let c = match take(q, 3.0, false) { Ok(Some(v)) => v.to_int(); _ => 0 }
+    #|  let d = match take(q, unsafe { ptr_null() }, false) { Ok(Some(_)) => 1; _ => 0 }
+    #|  let e = match take(q, Pair8::{ a: 4, b: 5 }, false) { Ok(Some(p)) => p.a + p.b; _ => 0 }
+    #|  let f = match take(q, "hi", false) { Ok(Some(s)) => s.length(); _ => 0 }
+    #|  let g = match take(q, 6, false) { Ok(Some(n)) => n; _ => 0 }
+    #|  a + b + c + d + e + f + g
+    #|}
+    #|pub fn ok_none() -> Result[Option[UInt64], IoError] { Ok(None) }
+    #|pub fn ok_some(v : UInt64) -> Result[Option[UInt64], IoError] { Ok(Some(v)) }
+    #|pub fn ok_opt(o : Option[UInt64]) -> Result[Option[UInt64], IoError] { Ok(o) }
+    #|pub fn fwd_tail(q : Queue, x : UInt64) -> Result[Option[UInt64], IoError] {
+    #|  take(q, x, false)
+    #|}
+    #|pub fn fwd_boxed(r : Result[Option[UInt64], String]) -> Result[Option[UInt64], String] { r }
+    #|pub fn esc_ret(q : Queue, x : UInt64) -> Result[Option[UInt64], IoError] {
+    #|  let opt = take(q, x, false)?
+    #|  Ok(opt)
+    #|}
+    #|pub fn esc_struct(q : Queue, x : UInt64) -> Holder {
+    #|  match take(q, x, false) {
+    #|    Ok(opt) => Holder::{ o: opt }
+    #|    Err(_) => Holder::{ o: None }
+    #|  }
+    #|}
+    #|pub fn esc_clo(q : Queue, x : UInt64) -> () -> Option[UInt64] {
+    #|  match take(q, x, false) {
+    #|    Ok(opt) => fn() -> Option[UInt64] { opt }
+    #|    Err(_) => fn() -> Option[UInt64] { None }
+    #|  }
+    #|}
+    #|pub fn esc_fnval(q : Queue, x : UInt64) -> Result[Option[UInt64], IoError] {
+    #|  let f : (Queue, UInt64, Bool) -> Result[Option[UInt64], IoError] = take
+    #|  f(q, x, false)
+    #|}
+    #|pub fn use_rc_err(q : Queue, x : UInt64, fail : Bool) -> UInt64 {
+    #|  match take_rc(q, x, fail) {
+    #|    Ok(Some(v)) => v
+    #|    Ok(None) => 0UL
+    #|    Err(s) => s.length().to_int64().to_uint64()
+    #|  }
+    #|}
+    #|pub fn neg_wa_opt_rc(q : Queue, x : UInt64, fail : Bool) -> Result[Int, String] {
+    #|  let r = take_rc(q, x, fail)
+    #|  let opt = r?
+    #|  let _ = match r { Ok(_) => 1; Err(e) => e.length() }
+    #|  match opt { Some(v) => Ok(v.to_int()); None => Ok(-1) }
+    #|}
+    #|pub fn use_eq_unwrap(q : Queue, x : UInt64) -> UInt64 {
+    #|  match take(q, x, false) {
+    #|    Ok(opt) => if opt == None { 0UL } else { opt.unwrap_or(9UL) }
+    #|    Err(_) => 1UL
+    #|  }
+    #|}
+    #|pub trait OptFetch {
+    #|  fn fetch(x : UInt64, mode : Int) -> Result[Option[UInt64], IoError]
+    #|}
+    #|impl OptFetch for UInt64 {
+    #|  fn fetch(x : UInt64, mode : Int) -> Result[Option[UInt64], IoError] {
+    #|    if mode == 2 { Err(IoError::Closed) } else if mode == 1 { Ok(None) } else { Ok(Some(x)) }
+    #|  }
+    #|}
+    #|pub fn use_trait_fetch(x : UInt64, mode : Int) -> UInt64 {
+    #|  match UInt64::fetch(x, mode) { Ok(Some(v)) => v; Ok(None) => 0UL; Err(_) => 1UL }
+    #|}
+    #|pub fn chan_recv_ret(ch : Channel[UInt64]) -> Result[Option[UInt64], IoError] {
+    #|  let v = ch.recv()
+    #|  if v is Some(_) { return Ok(v) }
+    #|  Ok(None)
+    #|}
+    #|pub fn chan_rt_ret(ch : Channel[UInt64], ms : Int64) -> Result[Option[UInt64], IoError] {
+    #|  if ch.recv_timeout(ms) is Ok(v) { return Ok(v) }
+    #|  Err(IoError::Busy)
+    #|}
+    #|pub fn chan_try_ret(ch : Channel[UInt64]) -> Result[Option[UInt64], Unit] {
+    #|  match ch.try_recv() { Ok(v) => return Ok(v); Err(()) => Err(()) }
+    #|}
+    #|pub fn chan_try_fwd(ch : Channel[UInt64]) -> Result[Option[UInt64], Unit] {
+    #|  return ch.try_recv()
+    #|}
+    #|pub fn chan_try_esc(ch : Channel[UInt64]) -> Array[Result[Option[UInt64], Unit]] {
+    #|  [ch.try_recv()]
+    #|}
+    #|pub fn chan_rc_str(ch : Channel[String]) -> Result[Option[String], Unit] {
+    #|  ch.try_recv()
+    #|}
+  let cr = check_source_files_full("wide_res_opt", ["wide_res_opt.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let g_chk = qbe_new(cr.tc, true, false)
+  let io_ty = TEnum("IoError", [])
+  let pair8_ty = TStruct("Pair8", [])
+  let small4_ty = TStruct("Small4", [])
+  for t in [TUInt64, TInt64, TDouble, TPtr, pair8_ty] {
+    assert_true(qbe_sret_wide_opt_inner(g_chk, TResult(TOption(t), io_ty)) is Some(_), "hit IoError: " + ty_to_string(t))
+    assert_true(qbe_sret_wide_opt_inner(g_chk, TResult(TOption(t), TString)) is Some(_), "hit String: " + ty_to_string(t))
+    assert_eq(qbe_sret_wide_payload_words(g_chk, TResult(TOption(t), io_ty)), 2)
+  }
+  assert_true(qbe_sret_wide_opt_inner(g_chk, TResult(TOption(TUInt64), TInt)) is Some(_), "hit Int err")
+  for t in [TInt, TString, TBytes, TUnit, TStrView, TBytesView, TImmBytesView, small4_ty] {
+    assert_true(qbe_sret_wide_opt_inner(g_chk, TResult(TOption(t), io_ty)) is None, "excl inner: " + ty_to_string(t))
+  }
+  for et in [TStrView, TBytesView, TImmBytesView] {
+    assert_true(qbe_sret_wide_opt_inner(g_chk, TResult(TOption(TUInt64), et)) is None, "excl err: " + ty_to_string(et))
+  }
+  assert_true(qbe_sret_wide_opt_inner(g_chk, TOption(TUInt64)) is None, "excl bare Option")
+  assert_true(qbe_sret_wide_opt_inner(g_chk, TResult(TOption(TError), io_ty)) is None, "excl TError inner")
+  assert_true(qbe_sret_wide_opt_inner(g_chk, TResult(TOption(TParam("T")), io_ty)) is None, "excl TParam inner")
+  assert_true(qbe_sret_wide_opt_inner(g_chk, TResult(TOption(TOption(TInt)), io_ty)) is Some(_), "hit Option[Option[Int]]")
+  assert_true(qbe_sret_wide_opt_inner(g_chk, TResult(TOption(TResult(TInt, TInt)), io_ty)) is Some(_), "hit Option[Result[Int, Int]]")
+  assert_true(qbe_sret_wide_opt_inner(g_chk, TResult(TOption(TOption(TString)), io_ty)) is None, "excl Option[Option[String]]")
+  assert_true(qbe_sret_wide_opt_inner(g_chk, TResult(TOption(TResult(TString, TInt)), io_ty)) is None, "excl Option[Result[String, Int]]")
+  let check_wopt_jnz = fn(body : String, label : String) -> Unit {
+    let mut found = false
+    for line in body.split("\n") {
+      if line.contains("jnz ") && line.contains(", @wopt_s_") && line.contains(", @wopt_n_") {
+        found = true
+      }
+    }
+    let si = body.index_of("\n@wopt_s_")
+    let ni = body.index_of("\n@wopt_n_")
+    assert_true(found && si >= 0 && ni > si && body.slice(si, ni).contains("loadl "), label + " must guard +8 load with jnz @wopt_s_, @wopt_n_:\n" + body)
+  }
+  let ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "").ssa
+  let f_take_u64 = pir_test_extract_fn_ssa(ssa, "function $pion_fn_take__mono_UInt64(")
+  assert_true(f_take_u64.length() > 0 && f_take_u64.contains("%__sret"), "take[UInt64] must be sret:\n" + f_take_u64)
+  for name in ["take__mono_UInt64", "use_is_ok", "use_match", "use_try_noesc", "ok_none", "ok_some", "fwd_tail", "use_trait_fetch", "chan_recv_ret", "chan_rt_ret", "chan_try_ret", "chan_try_fwd"] {
+    let pfx = if name == "use_is_ok" || name == "use_match" || name == "use_trait_fetch" { "function l $pion_fn_" } else { "function $pion_fn_" }
+    let body = pir_test_extract_fn_ssa(ssa, pfx + name + "(")
+    assert_true(body.length() > 0 && !pqt_has_box(body) && !body.contains("pion_alloc") && !body.contains("pion_rc_") && !body.contains("$pion_none_hdr"), name + " must be 0 box/alloc/rc/none_hdr:\n" + body)
+  }
+  for name in ["ok_opt", "fwd_boxed", "esc_ret"] {
+    let body = pir_test_extract_fn_ssa(ssa, "function $pion_fn_" + name + "(")
+    check_wopt_jnz(body, name)
+  }
+  let f_esc_ret = pir_test_extract_fn_ssa(ssa, "function $pion_fn_esc_ret(")
+  assert_true(!pqt_has_box(f_esc_ret) && !f_esc_ret.contains("pion_rc_"), "esc_ret must forward wide Option without boxing:\n" + f_esc_ret)
+  let f_esc_clo = pir_test_extract_fn_ssa(ssa, "function l $pion_fn_esc_clo(")
+  assert_true(f_esc_clo.contains("call $__pion_opt8_box("), "esc_clo must narrow/box via $__pion_opt8_box:\n" + f_esc_clo)
+  let f_fv = pir_test_extract_fn_ssa(ssa, "function $pion_fn_esc_fnval(")
+  check_wopt_jnz(f_fv, "esc_fnval")
+  assert_true(f_fv.contains("call $pion_rc_dec("), "esc_fnval must drop boxed temp:\n" + f_fv)
+  let f_chan_esc = pir_test_extract_fn_ssa(ssa, "function l $pion_fn_chan_try_esc(")
+  assert_true(f_chan_esc.contains("pion_box") || f_chan_esc.contains("call $pion_alloc"), "chan_try_esc must fall back to boxed path:\n" + f_chan_esc)
+  let f_chan_rc = pir_test_extract_fn_ssa(ssa, "function $pion_fn_chan_rc_str(")
+  assert_true(f_chan_rc.length() > 0 && f_chan_rc.contains("call $pion_chan_recv_timeout(") && f_chan_rc.contains("@ctry_some_") && !f_chan_rc.contains("@pir_chts_"), "chan_rc_str must use standard qbe_view fallback:\n" + f_chan_rc)
+  let f_wrap = pir_test_extract_fn_ssa(ssa, "$pion_fn_take__mono_UInt64(")
+  assert_true(f_wrap.contains("call $__pion_opt8_box("), "fnval wrapper must box via $__pion_opt8_box:\n" + f_wrap)
+  let f_eq = pir_test_extract_fn_ssa(ssa, "function l $pion_fn_use_eq_unwrap(")
+  assert_true(f_eq.contains("call $__pion_opt8_box("), "use_eq_unwrap must narrow/box via $__pion_opt8_box:\n" + f_eq)
+  let f_es = pir_test_extract_fn_ssa(ssa, "function l $pion_fn_esc_struct(")
+  assert_true(f_es.contains("@iopt_ld_") && f_es.contains("@iopt_z_") && !f_es.contains("$__pion_opt8_box") && !f_es.contains("$pion_none_hdr"), "esc_struct must copy inline without boxing:\n" + f_es)
+  let f_rc_take = pir_test_extract_fn_ssa(ssa, "function $pion_fn_take_rc__mono_UInt64(")
+  assert_true(f_rc_take.contains("%__sret") && !pqt_has_box(f_rc_take) && !f_rc_take.contains("pion_rc_"), "take_rc[UInt64]:\n" + f_rc_take)
+  let f_rc_use = pir_test_extract_fn_ssa(ssa, "function l $pion_fn_use_rc_err(")
+  assert_true(f_rc_use.contains("@opt_pl_") && f_rc_use.contains("@opt_pz_") && f_rc_use.contains("call $pion_rc_dec("), "use_rc_err must guard Err rc_dec:\n" + f_rc_use)
+  let f_wa = pir_test_extract_fn_ssa(ssa, "function $pion_fn_neg_wa_opt_rc(")
+  let wa_mend = f_wa.index_of("\n@pir_mend_")
+  let wa_second = if wa_mend >= 0 { f_wa.slice(wa_mend + 1, f_wa.length()).index_of("\n@pir_mend_") } else { -1 }
+  assert_true(wa_mend >= 0 && wa_second > 0 && !f_wa.slice(wa_mend, wa_mend + 1 + wa_second).contains("call $pion_rc_dec("), "neg_wa_opt_rc must keep wide buf pinned:\n" + f_wa)
+  // Wasm32 compiles cleanly with both plain and --profile modes.
+  let wasm = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32")
+  match emit_wasm_from_ssa_units_prof_flags_checked([wasm.ssa], false, 0, 0, fn(_ : String) -> Unit { () }) {
+    Ok(bs) => assert_true(bs.length() > 8, "wasm32 wide_res_opt")
+    Err(e) => assert_true(false, e)
+  }
+  let pwasm = emit_qbe_package_multi_entry_target_opts_syms(cr.pkg, cr.tc, false, false, [], true, "wasm32", "", true, 0, true, prof_sites=true)
+  match emit_wasm_from_ssa_units_prof_flags_checked([pwasm.ssa], false, WASM_PROF_ALLOC | WASM_PROF_RC, 0, fn(_ : String) -> Unit { () }) {
+    Ok(bs) => assert_true(bs.length() > 8, "wasm32 prof wide_res_opt")
+    Err(e) => assert_true(false, e)
+  }
+}

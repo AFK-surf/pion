@@ -1,0 +1,266 @@
+// E2E: wide 3-word `%__sret` for `Result[Option[T], E]` where `Option[T]` is a
+// 2-word boxed scalar (`UInt64`, `Int64`, `Double`, `Ptr`, 5..8B packed val struct).
+
+enum IoError {
+  Closed
+  WouldBlock
+}
+
+val struct Pair8 {
+  a : Int
+  b : Int
+}
+
+val struct Pack5 {
+  a : Int
+  b : Byte
+}
+
+struct Holder {
+  o : Option[UInt64]
+}
+
+struct Queue {
+  mut left : Int
+}
+
+fn take[T](q : Queue, x : T, fail : Bool) -> Result[Option[T], IoError] {
+  if fail { return Err(IoError::Closed) }
+  if q.left <= 0 { return Ok(None) }
+  q.left = q.left - 1
+  Ok(Some(x))
+}
+
+fn take_rc(q : Queue, x : UInt64, mode : Int) -> Result[Option[UInt64], String] {
+  if mode == 2 { return Err("err_" + q.left.to_string() + "_payload") }
+  if mode == 1 { return Ok(None) }
+  Ok(Some(x))
+}
+
+trait FetchOpt {
+  fn fetch(x : UInt64, mode : Int) -> Result[Option[UInt64], IoError]
+}
+
+impl FetchOpt for UInt64 {
+  fn fetch(x : UInt64, mode : Int) -> Result[Option[UInt64], IoError] {
+    if mode == 2 { Err(IoError::Closed) }
+    else if mode == 1 { Ok(None) }
+    else { Ok(Some(x)) }
+  }
+}
+
+fn make_noise(n : Int) -> String {
+  let mut s = "n"
+  let mut i = 0
+  while i < n {
+    s = s + "0123456789abcdef" + (i + n).to_string()
+    i = i + 1
+  }
+  s
+}
+
+fn ok_opt_u64(o : Option[UInt64]) -> Result[Option[UInt64], IoError] { Ok(o) }
+fn ok_branch(c : Int, v : UInt64) -> Result[Option[UInt64], IoError] {
+  if c == 0 { Ok(Some(v)) } else if c == 1 { Ok(None) } else { Err(IoError::WouldBlock) }
+}
+fn fwd_tail(q : Queue, x : UInt64, fail : Bool) -> Result[Option[UInt64], IoError] { take(q, x, fail) }
+fn fwd_local(q : Queue, x : UInt64, fail : Bool) -> Result[Option[UInt64], IoError] {
+  let r = take(q, x, fail)
+  r
+}
+fn fwd_boxed(r : Result[Option[UInt64], String]) -> Result[Option[UInt64], String] { r }
+
+fn esc_ret_res(q : Queue, x : UInt64, fail : Bool) -> Result[Option[UInt64], IoError] {
+  let opt = take(q, x, fail)?
+  Ok(opt)
+}
+fn esc_ret_opt(q : Queue, x : UInt64, fail : Bool) -> Option[UInt64] {
+  match take(q, x, fail) {
+    Ok(opt) => opt
+    Err(_) => None
+  }
+}
+fn esc_struct(q : Queue, x : UInt64, fail : Bool) -> Holder {
+  match take(q, x, fail) {
+    Ok(opt) => Holder::{ o: opt }
+    Err(_) => Holder::{ o: None }
+  }
+}
+fn esc_clo(q : Queue, x : UInt64, fail : Bool) -> () -> Option[UInt64] {
+  match take(q, x, fail) {
+    Ok(opt) => fn() -> Option[UInt64] { opt }
+    Err(_) => fn() -> Option[UInt64] { None }
+  }
+}
+fn esc_arr(q : Queue, x : UInt64, fail : Bool, out : Array[Option[UInt64]]) -> Result[Unit, IoError] {
+  let opt = take(q, x, fail)?
+  out.push(opt)
+  Ok(())
+}
+fn take_opt_arg(o : Option[UInt64]) -> UInt64 {
+  match o { Some(v) => v + 1UL; None => 0UL }
+}
+fn try_noesc(q : Queue, x : UInt64, fail : Bool) -> Result[UInt64, IoError] {
+  let opt = take(q, x, fail)?
+  match opt { Some(v) => Ok(v); None => Ok(77UL) }
+}
+fn repeat_match_rc(q : Queue, x : UInt64, mode : Int) -> Int {
+  let r = take_rc(q, x, mode)
+  let opt = match r { Ok(o) => o; Err(e) => return e.length() + 1000 }
+  let tag = match r { Ok(_) => 10; Err(e) => e.length() }
+  let _ = make_noise(mode + 3)
+  match opt { Some(v) => tag + v.to_int(); None => tag - 1 }
+}
+fn repeat_match_rc_boxed(q : Queue, x : UInt64, mode : Int) -> Int {
+  let arr : Array[Result[Option[UInt64], String]] = [take_rc(q, x, mode)]
+  let r = arr[0]
+  let opt = match r { Ok(o) => o; Err(e) => return e.length() + 2000 }
+  let _ = make_noise(mode + 4)
+  let tag = match r { Ok(_) => 20; Err(e) => e.length() }
+  match opt { Some(v) => tag + v.to_int(); None => tag - 1 }
+}
+fn nested_opt_opt(n : Int) -> Option[Option[Int]] {
+  if n % 3 == 0 { Some(None) } else if n % 3 == 1 { None } else { Some(Some(n)) }
+}
+fn nested_opt_res(n : Int) -> Option[Result[Int, Int]] {
+  if n % 3 == 0 { Some(Ok(n)) } else if n % 3 == 1 { Some(Err(n + 1)) } else { None }
+}
+
+pub fn main(world : World) -> Int {
+  let q = Queue::{ left: 100 }
+  let mut bad = 0
+  // Basic Ok(Some), Ok(None), Err
+  if (match take(q, 42UL, false) { Ok(Some(v)) => v; _ => 0UL }) != 42UL { bad = bad + 1 }
+  if (match take(q, 0UL, false) { Ok(Some(v)) => v + 1UL; _ => 0UL }) != 1UL { bad = bad + 2 }
+  if (match take(q, 18446744073709551615UL, false) { Ok(Some(v)) => v; _ => 0UL }) != 18446744073709551615UL { bad = bad + 4 }
+  if (match take(q, 1UL, true) { Err(IoError::Closed) => 1; _ => 0 }) != 1 { bad = bad + 8 }
+  let q0 = Queue::{ left: 0 }
+  if (match take(q0, 9UL, false) { Ok(None) => 1; _ => 0 }) != 1 { bad = bad + 16 }
+
+  // Mixed generic monomorphizations: Int64, Double, Ptr, Pair8, Pack5, String, Int
+  if (match take(q, -99L, false) { Ok(Some(v)) => v; _ => 0L }) != -99L { bad = bad + 32 }
+  if (match take(q, 3.25, false) { Ok(Some(v)) => v; _ => 0.0 }) != 3.25 { bad = bad + 64 }
+  if (match take(q, -0.0, false) { Ok(Some(v)) => v.to_bits(); _ => 0L }) != (-0.0).to_bits() { bad = bad + 128 }
+  let p_null = unsafe { ptr_null() }
+  if (match take(q, p_null, false) { Ok(Some(p)) => if unsafe { ptr_is_null(p) } { 1 } else { 0 }; _ => 0 }) != 1 { bad = bad + 256 }
+  if (match take(q, Pair8::{ a: 11, b: -7 }, false) { Ok(Some(p)) => p.a + p.b; _ => 0 }) != 4 { bad = bad + 512 }
+  if (match take(q, Pack5::{ a: 123456, b: 9.to_byte() }, false) { Ok(Some(p)) => p.a + p.b.to_int(); _ => 0 }) != 123465 { bad = bad + 1024 }
+  if (match take(q, "hi", false) { Ok(Some(s)) => s.length(); _ => 0 }) != 2 { bad = bad + 2048 }
+  if (match take(q, 77, false) { Ok(Some(n)) => n; _ => 0 }) != 77 { bad = bad + 4096 }
+
+  // Ok(opt_var), inline field Holder.o, None variable ($pion_none_hdr), branches, forwards
+  let o_none : Option[UInt64] = None
+  let o_some : Option[UInt64] = Some(55UL)
+  let h = Holder::{ o: Some(66UL) }
+  let hn = Holder::{ o: None }
+  if (match ok_opt_u64(o_none) { Ok(None) => 1; _ => 0 }) != 1 { bad = bad + 1 }
+  if (match ok_opt_u64(o_some) { Ok(Some(v)) => v; _ => 0UL }) != 55UL { bad = bad + 2 }
+  if (match ok_opt_u64(h.o) { Ok(Some(v)) => v; _ => 0UL }) != 66UL { bad = bad + 4 }
+  if (match ok_opt_u64(hn.o) { Ok(None) => 1; _ => 0 }) != 1 { bad = bad + 8 }
+  if (match ok_branch(0, 12UL) { Ok(Some(v)) => v; _ => 0UL }) != 12UL { bad = bad + 16 }
+  if (match ok_branch(1, 12UL) { Ok(None) => 1; _ => 0 }) != 1 { bad = bad + 32 }
+  if (match ok_branch(2, 12UL) { Err(IoError::WouldBlock) => 1; _ => 0 }) != 1 { bad = bad + 64 }
+  if (match fwd_tail(q, 88UL, false) { Ok(Some(v)) => v; _ => 0UL }) != 88UL { bad = bad + 128 }
+  if (match fwd_local(q0, 88UL, false) { Ok(None) => 1; _ => 0 }) != 1 { bad = bad + 256 }
+
+  // Non-escaping `?` + escapes: return Result/Option, struct, closure, array, fn arg, mut, fn value
+  if (match try_noesc(q, 17UL, false) { Ok(v) => v; _ => 0UL }) != 17UL { bad = bad + 1 }
+  if (match try_noesc(q0, 17UL, false) { Ok(v) => v; _ => 0UL }) != 77UL { bad = bad + 2 }
+  if (match esc_ret_res(q, 19UL, false) { Ok(Some(v)) => v; _ => 0UL }) != 19UL { bad = bad + 4 }
+  if (match esc_ret_res(q0, 19UL, false) { Ok(None) => 1; _ => 0 }) != 1 { bad = bad + 8 }
+  if (match esc_ret_opt(q, 21UL, false) { Some(v) => v; None => 0UL }) != 21UL { bad = bad + 16 }
+  if (match esc_ret_opt(q0, 21UL, false) { None => 1; Some(_) => 0 }) != 1 { bad = bad + 32 }
+  let hs = esc_struct(q, 23UL, false)
+  let hsn = esc_struct(q0, 23UL, false)
+  if (match hs.o { Some(v) => v; None => 0UL }) != 23UL { bad = bad + 64 }
+  if (match hsn.o { None => 1; Some(_) => 0 }) != 1 { bad = bad + 128 }
+  let fc = esc_clo(q, 25UL, false)
+  let fcn = esc_clo(q0, 25UL, false)
+  if (match fc() { Some(v) => v; None => 0UL }) != 25UL { bad = bad + 256 }
+  if (match fcn() { None => 1; Some(_) => 0 }) != 1 { bad = bad + 512 }
+  let arr : Array[Option[UInt64]] = []
+  let _ = esc_arr(q, 27UL, false, arr)
+  let _ = esc_arr(q0, 27UL, false, arr)
+  if arr.length() != 2 || arr[0] != Some(27UL) || arr[1] != None { bad = bad + 1024 }
+  let opt_p = take(q, 29UL, false)
+  match opt_p {
+    Ok(o) => {
+      let mut m = o
+      if take_opt_arg(o) != 30UL { bad = bad + 2048 }
+      if o == None || o != Some(29UL) || !o.is_some() || o.is_none() || o.unwrap_or(5UL) != 29UL { bad = bad + 4096 }
+      m = None
+      if m != None || m.unwrap_or(5UL) != 5UL { bad = bad + 8192 }
+    }
+    Err(_) => bad = bad + 2048
+  }
+  let fv : (Queue, UInt64, Bool) -> Result[Option[UInt64], IoError] = take
+  if (match fv(q, 31UL, false) { Ok(Some(v)) => v; _ => 0UL }) != 31UL { bad = bad + 16384 }
+
+  // RC error type: Ok(Some), Ok(None), Err(String), discarded Err, fwd_boxed, repeat match
+  let r_arr : Array[Result[Option[UInt64], String]] = [Ok(None), Ok(Some(33UL)), Err("boom_str")]
+  if (match fwd_boxed(r_arr[0]) { Ok(None) => 1; _ => 0 }) != 1 { bad = bad + 1 }
+  if (match fwd_boxed(r_arr[1]) { Ok(Some(v)) => v; _ => 0UL }) != 33UL { bad = bad + 2 }
+  if (match fwd_boxed(r_arr[2]) { Err(s) => s.length(); _ => 0 }) != 8 { bad = bad + 4 }
+  let _ = take_rc(q, 1UL, 2)
+  let _ = take_rc(q, 1UL, 1)
+  let _ = take_rc(q, 1UL, 0)
+  if repeat_match_rc(q, 7UL, 0) != 17 { bad = bad + 8 }
+  if repeat_match_rc(q, 7UL, 1) != 9 { bad = bad + 16 }
+  if repeat_match_rc(q, 7UL, 2) != 1014 { bad = bad + 32 }
+  if repeat_match_rc_boxed(q, 7UL, 0) != 27 { bad = bad + 64 }
+  if repeat_match_rc_boxed(q, 7UL, 1) != 19 { bad = bad + 128 }
+  if repeat_match_rc_boxed(q, 7UL, 2) != 2014 { bad = bad + 256 }
+
+  // Trait static method + nested Option[Option[Int]] / Option[Result[Int, Int]]
+  if (match UInt64::fetch(91UL, 0) { Ok(Some(v)) => v; _ => 0UL }) != 91UL { bad = bad + 512 }
+  if (match UInt64::fetch(91UL, 1) { Ok(None) => 1; _ => 0 }) != 1 { bad = bad + 1024 }
+  if (match UInt64::fetch(91UL, 2) { Err(IoError::Closed) => 1; _ => 0 }) != 1 { bad = bad + 2048 }
+  if (match nested_opt_opt(0) { Some(None) => 1; _ => 0 }) != 1 { bad = bad + 4096 }
+  if (match nested_opt_opt(1) { None => 1; _ => 0 }) != 1 { bad = bad + 8192 }
+  if (match nested_opt_opt(5) { Some(Some(v)) => v; _ => 0 }) != 5 { bad = bad + 16384 }
+  if (match nested_opt_res(0) { Some(Ok(v)) => v; _ => -1 }) != 0 { bad = bad + 32768 }
+  if (match nested_opt_res(1) { Some(Err(v)) => v; _ => -1 }) != 2 { bad = bad + 65536 }
+  if (match nested_opt_res(2) { None => 1; _ => 0 }) != 1 { bad = bad + 131072 }
+
+  // Channel recv / try_recv / recv_timeout zero-box paths + RC String Channel control
+  let ch : Channel[UInt64] = Channel::new(8)
+  let _ = ch.send(101UL)
+  let _ = ch.send(202UL)
+  let _ = ch.send(303UL)
+  ch.close()
+  let take_recv = fn(c : Channel[UInt64]) -> Result[Option[UInt64], IoError] {
+    let v = c.recv()
+    if v is Some(_) { return Ok(v) }
+    Ok(None)
+  }
+  let take_rt = fn(c : Channel[UInt64]) -> Result[Option[UInt64], IoError] {
+    if c.recv_timeout(0L) is Ok(v) { return Ok(v) }
+    Err(IoError::WouldBlock)
+  }
+  let take_try = fn(c : Channel[UInt64]) -> Result[Option[UInt64], Unit] {
+    match c.try_recv() { Ok(v) => return Ok(v); Err(()) => Err(()) }
+  }
+  let take_try_fwd = fn(c : Channel[UInt64]) -> Result[Option[UInt64], Unit] {
+    return c.try_recv()
+  }
+  if (match take_recv(ch) { Ok(Some(v)) => v; _ => 0UL }) != 101UL { bad = bad + 262144 }
+  if (match take_rt(ch) { Ok(Some(v)) => v; _ => 0UL }) != 202UL { bad = bad + 524288 }
+  if (match take_try(ch) { Ok(Some(v)) => v; _ => 0UL }) != 303UL { bad = bad + 1048576 }
+  if (match take_try_fwd(ch) { Ok(None) => 1; _ => 0 }) != 1 { bad = bad + 2097152 }
+  let ch_empty : Channel[UInt64] = Channel::new(4)
+  if (match take_try(ch_empty) { Err(()) => 1; _ => 0 }) != 1 { bad = bad + 4194304 }
+  if (match take_try_fwd(ch_empty) { Err(()) => 1; _ => 0 }) != 1 { bad = bad + 8388608 }
+  ch_empty.close()
+  let ch_s : Channel[String] = Channel::new(4)
+  let _ = ch_s.send("chan_rc_ok")
+  ch_s.close()
+  if (match ch_s.try_recv() { Ok(Some(s)) => s; _ => "" }) != "chan_rc_ok" { bad = bad + 16777216 }
+  if (match ch_s.recv() { None => 1; _ => 0 }) != 1 { bad = bad + 33554432 }
+
+  if bad != 0 {
+    io_println(world, "FAIL opt_in_res bad=" + bad.to_string())
+    return 1
+  }
+  io_println(world, "opt_in_res ok")
+  0
+}

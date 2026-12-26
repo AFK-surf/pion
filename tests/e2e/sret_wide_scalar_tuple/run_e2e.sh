@@ -126,4 +126,104 @@ if command -v node >/dev/null 2>&1; then
 else
   echo "sret_wide_scalar_tuple Wasm32: SKIP (no node)"
 fi
+
+# Result[Option[non-RC scalar], E] 3-word wide sret (including ASan free-fill + leak check and Wasm32).
+ORES="$HERE/opt_in_res.pion"
+for m in "" --release; do
+  "$PIONC" build $m -o "$TMP_DIR/ores" "$ORES"
+  [ "$("$TMP_DIR/ores")" = "opt_in_res ok" ] || { echo "FAIL: opt_in_res ${m:-dev}" >&2; exit 1; }
+done
+if [ -n "$ASAN_RT" ] && [ -f "$ASAN_RT" ]; then
+  if [ "$UNAME_S" = "Darwin" ]; then
+    ORES_ASAN_OPTS="detect_leaks=0:halt_on_error=1:max_free_fill_size=65536:free_fill_byte=221"
+  else
+    ORES_ASAN_OPTS="detect_leaks=1:halt_on_error=1:max_free_fill_size=65536:free_fill_byte=221:${PION_ASAN_FAST_OPTS:-detect_stack_use_after_return=0:fast_unwind_on_malloc=0}"
+  fi
+  for m in "" --release; do
+    "$PIONC" build $m --emit-obj "$TMP_DIR/ores.o" "$ORES"
+    "$CC_BIN" -fsanitize=address "$TMP_DIR/ores.o" "$ASAN_RT" -lm -lpthread -o "$TMP_DIR/ores_asan"
+    [ "$(ASAN_OPTIONS="$ORES_ASAN_OPTS" "$TMP_DIR/ores_asan")" = "opt_in_res ok" ] || { echo "FAIL: opt_in_res asan ${m:-dev}" >&2; exit 1; }
+  done
+  echo "sret_wide_scalar_tuple opt_in_res ASan/LSan dev/release: OK"
+fi
+if command -v node >/dev/null 2>&1; then
+  for m in "" --release; do
+    "$PIONC" build $m --target wasm32 -o "$TMP_DIR/ores.wasm" "$ORES"
+    [ "$(node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$TMP_DIR/ores.wasm")" = "opt_in_res ok" ] || { echo "FAIL: opt_in_res wasm32 ${m:-dev}" >&2; exit 1; }
+  done
+  WPROF_OUT="$("$PIONC" run --target wasm32 --profile=alloc,rc --profile-out "$TMP_DIR/ores_wprof.json" "$ORES" | head -n 1)"
+  [ "$WPROF_OUT" = "opt_in_res ok" ] || { echo "FAIL: opt_in_res wasm32 --profile: '$WPROF_OUT'" >&2; exit 1; }
+  python3 -S - "$TMP_DIR/ores_wprof.json" <<'PY'
+import json, sys
+m = json.load(open(sys.argv[1]))["managed"]
+if m["inuse_count"] != 0:
+    sys.exit("FAIL: opt_in_res wasm32 --profile leaked: %r" % (m,))
+PY
+  echo "sret_wide_scalar_tuple opt_in_res Wasm32 dev/release/--profile: OK"
+fi
+
+# P0 double-free/UAF regressions across unannotated closures, tuples, for-loop vars,
+# Option[Result[Int, Int]], Option[Option[Int]], and preexisting Option[(Int, Result[Int, Int])].
+P0SRC="$HERE/p0_all_forms.pion"
+for m in "" --release; do
+  "$PIONC" build $m -o "$TMP_DIR/p0" "$P0SRC"
+  [ "$("$TMP_DIR/p0")" = "p0_all_forms ok" ] || { echo "FAIL: p0_all_forms ${m:-dev}" >&2; exit 1; }
+done
+if [ -n "$ASAN_RT" ] && [ -f "$ASAN_RT" ]; then
+  for m in "" --release; do
+    "$PIONC" build $m --emit-obj "$TMP_DIR/p0.o" "$P0SRC"
+    "$CC_BIN" -fsanitize=address "$TMP_DIR/p0.o" "$ASAN_RT" -lm -lpthread -o "$TMP_DIR/p0_asan"
+    [ "$(ASAN_OPTIONS="$ORES_ASAN_OPTS" "$TMP_DIR/p0_asan")" = "p0_all_forms ok" ] || { echo "FAIL: p0_all_forms asan ${m:-dev}" >&2; exit 1; }
+  done
+  echo "sret_wide_scalar_tuple p0_all_forms ASan/LSan dev/release: OK"
+fi
+if command -v node >/dev/null 2>&1; then
+  for m in "" --release; do
+    "$PIONC" build $m --target wasm32 -o "$TMP_DIR/p0.wasm" "$P0SRC"
+    [ "$(node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$TMP_DIR/p0.wasm")" = "p0_all_forms ok" ] || { echo "FAIL: p0_all_forms wasm32 ${m:-dev}" >&2; exit 1; }
+  done
+  echo "sret_wide_scalar_tuple p0_all_forms Wasm32 dev/release: OK"
+fi
+
+# Cross-package call returning Result[Option[UInt64], IoError]
+XPKG="$TMP_DIR/xpkg_wro"
+mkdir -p "$XPKG/lib" "$XPKG/app"
+cat > "$XPKG/lib/pion.toml" <<'EOF'
+[package]
+name = "wrolib"
+version = "0.1.0"
+EOF
+cat > "$XPKG/lib/lib.pion" <<'EOF'
+pub enum IoError { Closed; Busy }
+pub fn xtake(x : UInt64, mode : Int) -> Result[Option[UInt64], IoError] {
+  if mode == 2 { Err(IoError::Closed) }
+  else if mode == 1 { Ok(None) }
+  else { Ok(Some(x)) }
+}
+EOF
+cat > "$XPKG/app/pion.toml" <<'EOF'
+[package]
+name = "wroapp"
+version = "0.1.0"
+[dependencies]
+wrolib = { path = "../lib" }
+EOF
+cat > "$XPKG/app/main.pion" <<'EOF'
+import "wrolib"
+pub fn main(world : World) -> Int {
+  let a = match wrolib::xtake(42UL, 0) { Ok(Some(v)) => v; _ => 0UL }
+  let b = match wrolib::xtake(42UL, 1) { Ok(None) => 1; _ => 0 }
+  let c = match wrolib::xtake(42UL, 2) { Err(wrolib::IoError::Closed) => 1; _ => 0 }
+  let d = match wrolib::xtake(77UL, 0) { Ok(opt) => opt.unwrap_or(0UL); Err(_) => 0UL }
+  if a != 42UL || b != 1 || c != 1 || d != 77UL {
+    io_println(world, "FAIL xpkg")
+    return 1
+  }
+  io_println(world, "xpkg opt_in_res ok")
+  0
+}
+EOF
+"$PIONC" build --release -o "$TMP_DIR/xpkg_app" "$XPKG/app"
+[ "$("$TMP_DIR/xpkg_app")" = "xpkg opt_in_res ok" ] || { echo "FAIL: xpkg opt_in_res" >&2; exit 1; }
+echo "sret_wide_scalar_tuple xpkg opt_in_res: OK"
 echo "[PASS] sret_wide_scalar_tuple"
