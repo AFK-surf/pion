@@ -132,7 +132,11 @@ check_channel() {
     run_case channel-cap-1 mc_channel 0 -DPION_TP_CACHE=0 -DMC_CAPACITY=1
     run_case channel-cap-2 mc_channel 0 -DPION_TP_CACHE=0 -DMC_CAPACITY=2
 }
-check_drain() {
+check_channel_edges() {
+    run_case channel-spin mc_channel 0 -DPION_TP_CACHE=0 -DMC_SPIN
+    run_case channel-handoff mc_channel 0 -DPION_TP_CACHE=0 -DMC_HANDOFF
+    run_case channel-timeout-send mc_channel 0 -DPION_TP_CACHE=0 -DMC_EXPIRE=1
+    run_case channel-timeout-close mc_channel 0 -DPION_TP_CACHE=0 -DMC_EXPIRE=0
     run_case channel-drain-cap-1 mc_channel 0 -DPION_TP_CACHE=0 -DMC_DRAIN -DMC_CAPACITY=1
     run_case channel-drain-cap-2 mc_channel 0 -DPION_TP_CACHE=0 -DMC_DRAIN -DMC_CAPACITY=2
     run_case mutant-4 mc_channel 4 -DPION_TP_CACHE=0 -DMC_DRAIN -DMC_CAPACITY=2
@@ -172,7 +176,7 @@ esac
 [ "$max_jobs" -le 3 ] || max_jobs=3
 
 # Start heavier suites first for balanced makespan; print in fixed order below.
-suites="enter channel rc slab mutex drain"
+suites="enter channel rc slab mutex edges"
 active_list=""
 failed=0
 for suite in $suites; do
@@ -200,7 +204,7 @@ for suite in $suites; do
             rc)      check_rc ;;
             mutex)   check_mutex ;;
             channel) check_channel ;;
-            drain)   check_drain ;;
+            edges)   check_channel_edges ;;
             slab)    check_slab ;;
         esac
     ) > "$WORK/$suite-suite" 2>&1 &
@@ -209,7 +213,7 @@ done
 for entry in $active_list; do
     wait "${entry#*:}" || failed=1
 done
-cat "$WORK/enter-suite" "$WORK/rc-suite" "$WORK/mutex-suite" "$WORK/channel-suite" "$WORK/drain-suite" "$WORK/slab-suite"
+cat "$WORK/enter-suite" "$WORK/rc-suite" "$WORK/mutex-suite" "$WORK/channel-suite" "$WORK/edges-suite" "$WORK/slab-suite"
 [ "$failed" -eq 0 ] || exit 1
 
 git -C "$ROOT_DIR" status --porcelain=v1 --untracked-files=all --ignored > "$WORK/after"

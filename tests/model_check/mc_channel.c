@@ -1,3 +1,10 @@
+#if defined(MC_HANDOFF) || defined(MC_EXPIRE)
+#define PION_CHAN_TEST_GAPS
+#endif
+#ifdef MC_EXPIRE
+static _Thread_local int clock_us;
+#define PION_CHAN_NOW() clock_us
+#endif
 #include "mc_common.h"
 
 #if defined(__GENMC__) && !defined(MC_OPEN_XFER) && !defined(MC_DRAIN)
@@ -72,11 +79,53 @@ static void *close_chan(void *arg) {
     return NULL;
 }
 
-static void *send_after_drain(void *arg) {
+static void *send_one(void *arg) {
     mc_worker((uintptr_t)arg);
     assert(pion_chan_send(chan, (int64_t)(uintptr_t)arg) == 1);
     return NULL;
 }
+
+#if defined(MC_HANDOFF) || defined(MC_EXPIRE)
+static _Atomic int ready;
+#ifdef MC_HANDOFF
+static _Atomic int resume;
+#else
+static int result;
+#endif
+
+void pion_test_chan_gap(int at) {
+#ifdef MC_HANDOFF
+    if (at == CHAN_BEFORE_PARK) {
+        ready = 1;
+        while (!resume) {}
+    }
+#else
+    /* An early wake leaves half a millisecond for the second wait. */
+    if (at == CHAN_BEFORE_PARK) {
+        assert(clock_us < 1000);
+        clock_us += 500;
+    }
+    if (at == CHAN_TIMED_OUT) {
+        assert(clock_us == 1000);
+        ready = 1;
+    }
+#endif
+}
+
+static void *recv_one(void *arg) {
+    mc_worker((uintptr_t)arg);
+    int64_t v = -1;
+#ifdef MC_HANDOFF
+    assert(pion_chan_recv(chan, &v) == 1 && v == 1);
+#else
+    result = pion_chan_recv_timeout(chan, 1, &v);
+    assert(result == -1 || result == MC_EXPIRE);
+    assert(v == (result == 1 ? 1 : -1));
+#endif
+    mc_thread_cleanup();
+    return NULL;
+}
+#endif
 
 static unsigned waiting_senders(void) {
     unsigned n = 0;
@@ -97,7 +146,40 @@ static unsigned waiting_senders(void) {
 int main(void) {
     mc_setup();
     pion_enter_mt();
-#ifdef MC_DRAIN
+#ifdef MC_SPIN
+    chan = pion_chan_new(1, 0);
+    mc_phase_threads(1);
+    pthread_t a = mc_start(send_one, 1);
+    int64_t v;
+    assert(pion_chan_recv(chan, &v) == 1 && v == 1);
+    mc_join(a);
+    pion_chan_close(chan);
+#elif defined(MC_HANDOFF) || defined(MC_EXPIRE)
+    chan = pion_chan_new(1, 0);
+    mc_phase_threads(1);
+    pthread_t r = mc_start(recv_one, 1);
+    while (!ready) {}
+#ifdef MC_HANDOFF
+    /* The oldest waiter owns the value before it resumes. */
+    assert(pion_chan_send(chan, 1) == 1);
+    int64_t v = -1;
+    assert(pion_chan_recv_timeout(chan, 0, &v) == -1 && v == -1);
+    resume = 1;
+    mc_join(r);
+#else
+    /* Race an expired receiver for the channel lock. A send that loses
+     * the race must leave its value in the ring, exactly once. */
+    if (MC_EXPIRE) assert(pion_chan_send(chan, 1) == 1);
+    else pion_chan_close(chan);
+    mc_join(r);
+    if (MC_EXPIRE && result == -1) {
+        int64_t v;
+        assert(pion_chan_recv_timeout(chan, 0, &v) == 1 && v == 1);
+    }
+#endif
+    assert(!chan->count && !chan->first[PION_CHAN_RECV]);
+    pion_chan_close(chan);
+#elif defined(MC_DRAIN)
     /* Queue two senders behind a full channel before freeing any slots. */
     chan = pion_chan_new(MC_CAPACITY, 0);
     PionArray *out = pion_arr_new(MC_CAPACITY, 0);
@@ -106,8 +188,8 @@ int main(void) {
     assert(pion_chan_try_send(chan, 11) == 1);
 #endif
     mc_phase_threads(2);
-    pthread_t a = mc_start(send_after_drain, 1);
-    pthread_t b = mc_start(send_after_drain, 2);
+    pthread_t a = mc_start(send_one, 1);
+    pthread_t b = mc_start(send_one, 2);
 #ifdef __GENMC__
     /* A failed assume would leave both senders waiting while the drain
      * thread is pruned. Wait for the real registrations instead. */

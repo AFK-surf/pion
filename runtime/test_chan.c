@@ -115,6 +115,16 @@ static void t_just_then(void) {
 }
 
 #ifdef __linux__
+/* No signal or sender: the kernel timeout must end this park. */
+static void t_timeout_once(void) {
+    void *ch = pion_chan_new(1, 0);
+    int64_t v = -1;
+    int before = parks;
+    assert(pion_chan_recv_timeout(ch, 1, &v) == -1);
+    assert(parks == before + 1 && !waiting && v == -1);
+    pion_rc_dec(ch);
+}
+
 enum { STACK_BYTES = 1 << 20 };
 static pthread_t sleeper;
 static void *stack;
@@ -320,6 +330,7 @@ void pion_test_chan_gaps(void) {
     t_in_time();
     t_just_then();
 #ifdef __linux__
+    t_timeout_once();
     t_stack_gone();
 #endif
     t_signal();
