@@ -502,40 +502,83 @@ fn pir_try_emit_flat_get_stack_agg(pe : PirEmit, callee : LCallee, args : Array[
   true
 }
 
-///|
-/// Emits a proven non-escaping POD `Array.pop()` into a 16 B headerless native
-/// (or 24 B immortal Wasm32) stack `Option` slot (0 heap allocs).
+///| Emits non-escaping POD `Array.pop()` / `Channel.recv()` into a 16 B headerless native
+///| (24 B immortal Wasm32) stack `Option`, or `Channel.try_recv()` / `recv_timeout()` into
+///| a 24 B wide stack buffer (0 heap allocs).
 fn pir_try_emit_pop_opt_stack_agg(
   pe : PirEmit, callee : LCallee, args : Array[LArg], dest : String, ty : Ty,
 ) -> Bool {
-  if !(callee is CBuiltin("Pion.Array.pop")) || args.length() != 1 { return false }
   let g = pe.g
+  let bname = match callee { CBuiltin(n) => n; _ => return false }
+  if (bname == "Pion.Channel.try_recv" && args.length() == 1) ||
+    (bname == "Pion.Channel.recv_timeout" && args.length() == 2) {
+    if !pe.noescape_local_aggs.get(dest).unwrap_or(false) || pe.rc_scopes.length() == 0 ||
+      qbe_sret_wide_opt_inner(g, ty) is None { return false }
+    let temps : Array[(String, Ty)] = []
+    let av = pir_emit_expr_borrowed(pe, pir_arg_expr(args[0]), temps)
+    let ms_l = if bname == "Pion.Channel.recv_timeout" {
+      qbe_as_l(g, pir_emit_expr_borrowed(pe, pir_arg_expr(args[1]), temps))
+    } else { "0" }
+    let buf = qbe_alloc_wide_pool_buf(pe, 2)
+    let rc_w = qbe_tmp(g); let is_s = qbe_tmp(g); let is_c = qbe_tmp(g)
+    qbe_emit(g, rc_w + " =w call $pion_chan_recv_timeout(l " + av.reg + ", l " + ms_l + ", l " + pir_off_ptr(g, buf, 16) + ")")
+    let l_s = qbe_lbl(g, "pir_chts"); let l_ns = qbe_lbl(g, "pir_chtns")
+    let l_c = qbe_lbl(g, "pir_chtc"); let l_em = qbe_lbl(g, "pir_chte"); let l_d = qbe_lbl(g, "pir_chtd")
+    qbe_emit(g, is_s + " =w csgtw " + rc_w + ", 0"); qbe_emit_term_jnz(g, is_s, l_s, l_ns)
+    qbe_emit_lbl(g, l_s)
+    qbe_emit(g, "storel 0, " + buf); qbe_emit(g, "storel 1, " + pir_off_ptr(g, buf, 8))
+    qbe_emit_term2(g, "jmp ", l_d)
+    qbe_emit_lbl(g, l_ns)
+    qbe_emit(g, is_c + " =w ceqw " + rc_w + ", 0"); qbe_emit_term_jnz(g, is_c, l_c, l_em)
+    qbe_emit_lbl(g, l_c)
+    qbe_emit(g, "storel 0, " + buf); qbe_emit(g, "storel 0, " + pir_off_ptr(g, buf, 8)); qbe_emit(g, "storel 0, " + pir_off_ptr(g, buf, 16))
+    qbe_emit_term2(g, "jmp ", l_d)
+    qbe_emit_lbl(g, l_em)
+    qbe_emit(g, "storel 1, " + buf); qbe_emit(g, "storel 0, " + pir_off_ptr(g, buf, 8)); qbe_emit(g, "storel 0, " + pir_off_ptr(g, buf, 16))
+    qbe_emit_term2(g, "jmp ", l_d)
+    qbe_emit_lbl(g, l_d)
+    pir_clear_oob_cache(pe); pir_drop_temps(pe, temps); pir_bind_var(pe, dest, ty, buf)
+    return true
+  }
+  let is_chan = bname == "Pion.Channel.recv"
+  if (!is_chan && bname != "Pion.Array.pop") || args.length() != 1 { return false }
   let sty = subst_ty(ty, g.cur_type_subst)
   if qbe_sret_result_tys(g, sty) is None { return false }
   let e0 = pir_arg_expr(args[0])
   let elem = match subst_ty(l_expr_ty(e0), g.cur_type_subst) {
-    TArray(e) => subst_ty(e, g.cur_type_subst)
+    TArray(e) if !is_chan => subst_ty(e, g.cur_type_subst)
+    TChannel(e) if is_chan => subst_ty(e, g.cur_type_subst)
     _ => match sty { TOption(e) => e; _ => return false }
   }
-  if pir_needs_rc(g, elem) || pir_flat_elem_tys(g, elem) is Some(_) ||
-    qbe_is_u8_array_elem(g, elem) || qbe_is_4b_array_elem(g, elem) ||
+  if pir_needs_rc(g, elem) ||
+    (if is_chan { elem is TUnit || elem is TStrView || elem is TBytesView || elem is TImmBytesView }
+     else { pir_flat_elem_tys(g, elem) is Some(_) || qbe_is_u8_array_elem(g, elem) || qbe_is_4b_array_elem(g, elem) }) ||
     qbe_needs_untyped_val_norm(g, TOption(elem), sty) { return false }
   let obj = pir_alloc_stack_headerless_obj(g, 16, 5, 11)
   g.immortal_regs.set(obj, true)
   let temps : Array[(String, Ty)] = []
   let av = pir_emit_expr_borrowed(pe, e0, temps)
-  let n = qbe_tmp(g)
-  qbe_emit3(g, n, " =l loadl ", av.reg)
   let l_some = qbe_lbl(g, "pir_pops_s"); let l_none = qbe_lbl(g, "pir_pops_n"); let l_end = qbe_lbl(g, "pir_pops_e")
-  let n_nz = qbe_tmp(g); qbe_emit4(g, n_nz, " =w cnel ", n, ", 0")
-  qbe_emit_term_jnz(g, n_nz, l_some, l_none)
-  qbe_emit_lbl(g, l_some)
-  let n1 = qbe_tmp(g); let dpp = qbe_tmp(g); let dp = qbe_tmp(g); let pv = qbe_tmp(g)
-  qbe_emit4(g, n1, " =l sub ", n, ", 1"); qbe_emit4(g, "storel ", n1, ", ", av.reg)
-  qbe_emit4(g, dpp, " =l add ", av.reg, ", 24"); qbe_emit3(g, dp, " =l loadl ", dpp)
-  qbe_emit3(g, pv, " =l loadl ", qbe_emit_arr_ep_ty(g, dp, n1, elem))
-  qbe_emit(g, "storel 1, " + obj); qbe_emit4(g, "storel ", pv, ", ", pir_off_ptr(g, obj, 8))
-  qbe_emit_term2(g, "jmp ", l_end)
+  if is_chan {
+    let ok_w = qbe_tmp(g)
+    qbe_emit(g, ok_w + " =w call $pion_chan_recv(l " + av.reg + ", l " + pir_off_ptr(g, obj, 8) + ")")
+    qbe_emit_term_jnz(g, ok_w, l_some, l_none)
+    qbe_emit_lbl(g, l_some)
+    qbe_emit(g, "storel 1, " + obj)
+    qbe_emit_term2(g, "jmp ", l_end)
+  } else {
+    let n = qbe_tmp(g)
+    qbe_emit3(g, n, " =l loadl ", av.reg)
+    let n_nz = qbe_tmp(g); qbe_emit4(g, n_nz, " =w cnel ", n, ", 0")
+    qbe_emit_term_jnz(g, n_nz, l_some, l_none)
+    qbe_emit_lbl(g, l_some)
+    let n1 = qbe_tmp(g); let dpp = qbe_tmp(g); let dp = qbe_tmp(g); let pv = qbe_tmp(g)
+    qbe_emit4(g, n1, " =l sub ", n, ", 1"); qbe_emit4(g, "storel ", n1, ", ", av.reg)
+    qbe_emit4(g, dpp, " =l add ", av.reg, ", 24"); qbe_emit3(g, dp, " =l loadl ", dpp)
+    qbe_emit3(g, pv, " =l loadl ", qbe_emit_arr_ep_ty(g, dp, n1, elem))
+    qbe_emit(g, "storel 1, " + obj); qbe_emit4(g, "storel ", pv, ", ", pir_off_ptr(g, obj, 8))
+    qbe_emit_term2(g, "jmp ", l_end)
+  }
   qbe_emit_lbl(g, l_none)
   qbe_emit(g, "storel 0, " + obj); qbe_emit(g, "storel 0, " + pir_off_ptr(g, obj, 8))
   qbe_emit_term2(g, "jmp ", l_end)
@@ -965,8 +1008,15 @@ fn pir_collect_agg_cands_pass1(
           !mut_vars.contains(dest) &&
           !cand_set.contains(dest) {
           match callee {
+            CBuiltin(bname) if ((bname == "Pion.Channel.try_recv" && args.length() == 1) ||
+              (bname == "Pion.Channel.recv_timeout" && args.length() == 2)) &&
+              qbe_sret_wide_opt_inner(g, ty) is Some(_) => {
+              cand_set.set(dest, false)
+              cand_order.push(dest)
+            }
             CBuiltin(bname) if (args.length() == 1 && (pir_parse_opt_builtin(bname, ty) ||
-              (bname == "Pion.Array.pop" && qbe_sret_result_tys(g, subst_ty(ty, g.cur_type_subst)) is Some(_)))) ||
+              ((bname == "Pion.Array.pop" || bname == "Pion.Channel.recv") &&
+                qbe_sret_result_tys(g, subst_ty(ty, g.cur_type_subst)) is Some(_)))) ||
               ((bname == "Pion.Array.get" ||
                 bname == "Pion.FixedArray.get" ||
                 bname == "Pion.ImmArray.get") &&
@@ -1239,7 +1289,7 @@ fn pir_mark_agg_escapes_block(
         match sc {
           LVar(sn, _) =>
             if cands.contains(sn) && !escaped.contains(sn) {
-              qbe_wide_match_aliases(sn, arms, mdest, cands, escaped)
+              qbe_wide_match_aliases(g, sn, arms, mdest, cands, escaped)
               for arm in arms {
                 if pir_pat_binds_top_var(arm.pat) { escaped.set(sn, true); break }
               }
