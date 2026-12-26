@@ -211,6 +211,30 @@ fn irc_is_valid_qbe_tmp(arg : String) -> Bool {
 }
 
 ///|
+fn irc_is_valid_qbe_tmp_range(s : String, lo : Int, hi : Int) -> Bool {
+  let mut start = lo
+  while start < hi && irc_is_ws(s.code_unit_at(start)) {
+    start = start + 1
+  }
+  let mut end = hi
+  while end > start && irc_is_ws(s.code_unit_at(end - 1)) {
+    end = end - 1
+  }
+  if end - start < 2 || s.code_unit_at(start) != 37 {
+    return false
+  }
+  let mut i = start + 1
+  while i < end {
+    let c = s.code_unit_at(i)
+    if irc_is_ws(c) || c == 44 || c == 41 || c == 40 {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+///|
 fn irc_is_static_immortal_hdr(sym : String) -> Bool {
   sym == "$pion_none_hdr" ||
   (irc_ends_with(sym, "_hdr") &&
@@ -788,7 +812,7 @@ fn irc_lhs_names(code : Array[String], fn_hdr : String) -> IrcLhsNames {
         end - j < 2 || t.code_unit_at(j) != 32 || t.code_unit_at(j + 1) != 61 {
         return irc_empty_lhs_names()
       }
-      let bucket = id % n
+      let bucket = if id < n { id } else { id % n }
       if seen_id[bucket] >= 0 {
         return irc_empty_lhs_names()
       }
@@ -816,7 +840,10 @@ fn irc_lhs_end(t : String) -> Int {
 fn irc_may_define_safe_at(t : String, end : Int) -> Bool {
   let n = t.length()
   let mut i = end
-  if !irc_slice_starts_with(t, i, n, " =l ") { return false }
+  if n - i < 4 || t.code_unit_at(i + 2) != 108 || t.code_unit_at(i) != 32 ||
+    t.code_unit_at(i + 1) != 61 || t.code_unit_at(i + 3) != 32 {
+    return false
+  }
   i = i + 4
   while i < n && irc_is_ws(t.code_unit_at(i)) { i = i + 1 }
   if i >= n { return false }
@@ -1007,6 +1034,43 @@ fn irc_collect_safe_load_info(
 /// If `t` is a whitelisted pure-register SSA instruction, a verified read-only
 /// string comparison call (`$pion_str_eq` / `$pion_str_cmp`), or (when
 /// `allow_safe_load` is true) a load from a proven-safe non-RC-header address
+fn irc_is_whitelist_def_rhs(
+  ty_c : Int,
+  rhs : String,
+  safe_load_addrs : Map[String, Bool],
+  allow_safe_load : Bool,
+  allow_trap_op : Bool,
+) -> Bool {
+  let rn = rhs.length()
+  let mut op_end = 0
+  while op_end < rn && !irc_is_ws(rhs.code_unit_at(op_end)) {
+    op_end = op_end + 1
+  }
+  let op = irc_slice(rhs, 0, op_end)
+  if op == "call" {
+    return ty_c == 119 &&
+      irc_ends_with(rhs, ")") &&
+      (irc_starts_with(rhs, "call $pion_str_eq(") ||
+        irc_starts_with(rhs, "call $pion_str_cmp("))
+  }
+  if irc_is_pure_reg_op(op) {
+    if !allow_trap_op &&
+      (ty_c == 119 || ty_c == 108) &&
+      (op == "div" || op == "udiv" || op == "rem" || op == "urem") {
+      return false
+    }
+    return true
+  }
+  if allow_safe_load && irc_is_load_op(op) {
+    let addr = irc_trim_slice(rhs, op_end, rn)
+    if irc_is_valid_qbe_tmp(addr) && safe_load_addrs.contains(addr) {
+      return true
+    }
+  }
+  false
+}
+
+///|
 /// (checked container loads are proved separately at their use site),
 /// returns `Some(lhs)`. Otherwise returns `None` (which terminates all open
 /// `rc_inc` windows).
@@ -1018,40 +1082,12 @@ fn irc_whitelist_def_lhs_ex(
 ) -> Option[String] {
   match irc_parse_typed_def(t) {
     None => None
-    Some((lhs, ty_c, rhs)) => {
-      let rn = rhs.length()
-      let mut op_end = 0
-      while op_end < rn && !irc_is_ws(rhs.code_unit_at(op_end)) {
-        op_end = op_end + 1
+    Some((lhs, ty_c, rhs)) =>
+      if irc_is_whitelist_def_rhs(ty_c, rhs, safe_load_addrs, allow_safe_load, allow_trap_op) {
+        Some(lhs)
+      } else {
+        None
       }
-      let op = irc_slice(rhs, 0, op_end)
-      if op == "call" {
-        if ty_c == 119 &&
-          irc_ends_with(rhs, ")") &&
-          (irc_starts_with(rhs, "call $pion_str_eq(") ||
-            irc_starts_with(rhs, "call $pion_str_cmp(")) {
-          return Some(lhs)
-        }
-        return None
-      }
-      if irc_is_pure_reg_op(op) {
-        if !allow_trap_op &&
-          (ty_c == 119 || ty_c == 108) &&
-          (op == "div" || op == "udiv" || op == "rem" || op == "urem") {
-          return None
-        }
-        return Some(lhs)
-      }
-      if allow_safe_load && irc_is_load_op(op) {
-        let addr = irc_trim_slice(rhs, op_end, rn)
-        if irc_is_valid_qbe_tmp(addr) {
-          if safe_load_addrs.contains(addr) {
-            return Some(lhs)
-          }
-        }
-      }
-      None
-    }
   }
 }
 
@@ -1868,7 +1904,7 @@ fn irc_build_cfg_code(code : Array[String]) -> IrcCfg {
         cur_lbl_end = 0
         cur_has_phi = false
       }
-      if !cur_has_phi && ln > 0 && line_t.code_unit_at(0) == 37 &&
+      if !cur_has_phi && ln >= 7 && line_t.code_unit_at(0) == 37 &&
         line_t.contains("phi") && irc_find_phi_opcode_end(line_t, ln) >= 0 {
         cur_has_phi = true
       }
@@ -3473,7 +3509,8 @@ fn irc_silent_op(t : String) -> Int {
 /// `irc_silent_op` when the name is known to end at `j`.
 fn irc_silent_op_at(t : String, j : Int) -> Int {
   let n = t.length()
-  if !irc_slice_starts_with(t, j, n, " =l ") {
+  if n - j < 6 || t.code_unit_at(j + 2) != 108 || t.code_unit_at(j) != 32 ||
+    t.code_unit_at(j + 1) != 61 || t.code_unit_at(j + 3) != 32 {
     return 0
   }
   let mut o = j + 4
@@ -3482,11 +3519,23 @@ fn irc_silent_op_at(t : String, j : Int) -> Int {
   }
   if o >= n { return 0 }
   let c = t.code_unit_at(o)
-  if c == 108 && irc_slice_starts_with(t, o, n, "loadl ") {
+  if c == 108 && o + 6 <= n &&
+    t.code_unit_at(o + 1) == 111 &&
+    t.code_unit_at(o + 2) == 97 &&
+    t.code_unit_at(o + 3) == 100 &&
+    t.code_unit_at(o + 4) == 108 &&
+    t.code_unit_at(o + 5) == 32 {
     1
-  } else if c == 99 && irc_slice_starts_with(t, o, n, "copy ") {
+  } else if c == 99 && o + 5 <= n &&
+    t.code_unit_at(o + 1) == 111 &&
+    t.code_unit_at(o + 2) == 112 &&
+    t.code_unit_at(o + 3) == 121 &&
+    t.code_unit_at(o + 4) == 32 {
     2
-  } else if c == 97 && irc_slice_starts_with(t, o, n, "add ") {
+  } else if c == 97 && o + 4 <= n &&
+    t.code_unit_at(o + 1) == 100 &&
+    t.code_unit_at(o + 2) == 100 &&
+    t.code_unit_at(o + 3) == 32 {
     if irc_ends_with(t, ", 24") {
       let mut a = o + 4
       while a < n && irc_is_ws(t.code_unit_at(a)) {
@@ -3496,9 +3545,17 @@ fn irc_silent_op_at(t : String, j : Int) -> Int {
     } else {
       0
     }
-  } else if c == 112 && irc_slice_starts_with(t, o, n, "phi") {
+  } else if c == 112 && o + 3 <= n &&
+    t.code_unit_at(o + 1) == 104 &&
+    t.code_unit_at(o + 2) == 105 {
     4
-  } else if c == 97 && irc_slice_starts_with(t, o, n, "alloc8 ") {
+  } else if c == 97 && o + 7 <= n &&
+    t.code_unit_at(o + 1) == 108 &&
+    t.code_unit_at(o + 2) == 108 &&
+    t.code_unit_at(o + 3) == 111 &&
+    t.code_unit_at(o + 4) == 99 &&
+    t.code_unit_at(o + 5) == 56 &&
+    t.code_unit_at(o + 6) == 32 {
     5
   } else {
     0
@@ -3768,7 +3825,7 @@ fn irc_parse_t_bucket(
     id = id * 10 + (c - 48)
     i = i + 1
   }
-  let b = id % n
+  let b = if id < n { id } else { id % n }
   if bucket_id[b] == id {
     b
   } else {
@@ -3790,15 +3847,15 @@ fn irc_drop_slot_refs(
   immortal : Bool,
 ) -> Int {
   let n = ids.length()
-  if n == 0 { return 0 }
+  if n == 0 || end - start < 3 { return 0 }
   let mut dropped = 0
   let mut p = start
   while end - p >= 3 {
-    if t.code_unit_at(p) != 37 {
-      p = p + 1
-      continue
+    let k = t.view(p, end - 2).index_of_byte(b'%')
+    if k < 0 {
+      return dropped
     }
-    p = p + 1
+    p = p + k + 1
     if t.code_unit_at(p) != 116 { continue }
     p = p + 1
     let first = p
@@ -3813,7 +3870,7 @@ fn irc_drop_slot_refs(
       (p < end && irc_is_qbe_ident_char(t.code_unit_at(p))) {
       continue
     }
-    let b = id % n
+    let b = if id < n { id } else { id % n }
     if ids[b] == id {
       if immortal {
         if state[b] == 4 {
@@ -4053,43 +4110,50 @@ fn irc_collect_immortal_regs_fast_core(
     while i < n && usable_slot_count > 0 {
       let t = code[i]
       let tn = t.length()
-      let mut scan_from = 0
-      let mut scan_to = tn
-      if tn > 0 {
+      if tn >= 3 {
         let c0 = t.code_unit_at(0)
-        if c0 == 37 {
-          scan_from = ends[i]
-          if info.ops[i] == 1 {
-            scan_to = 0
+        if c0 != 64 && !(c0 == 106 && tn >= 4 && t.code_unit_at(1) == 109 && t.code_unit_at(2) == 112 && t.code_unit_at(3) == 32) {
+          let mut scan_from = 0
+          let mut scan_to = tn
+          if c0 == 37 {
+            scan_from = ends[i]
+            if info.ops[i] == 1 {
+              scan_to = 0
+            }
+          } else if c0 == 115 {
+            let sc = irc_store_comma_if_valid(t, false)
+            if sc >= 0 {
+              scan_from = 7
+              scan_to = sc
+            }
           }
-        } else if c0 == 115 {
-          let sc = irc_store_comma_if_valid(t, false)
-          if sc >= 0 {
-            scan_from = 7
-            scan_to = sc
+          if scan_to - scan_from >= 3 {
+            usable_slot_count = usable_slot_count -
+              irc_drop_slot_refs(t, scan_from, scan_to, bucket_id, bucket_kind, true)
           }
         }
       }
-      usable_slot_count = usable_slot_count -
-        irc_drop_slot_refs(t, scan_from, scan_to, bucket_id, bucket_kind, true)
       i = i + 1
     }
   }
 
   let has_slots = usable_slot_count > 0
-  // Assign dense node IDs into the upper bits of `bucket_kind[b]`:
-  // - candidate temps (`kind == 3`, or `kind == 2` when `has_slots`): `(nid << 3) | kind`, `0 <= nid < m_cnt`
-  // - usable private slots (`kind == 4`): `(sidx << 3) | 4`, `0 <= sidx < s_cnt` (graph node `m_cnt + sidx`)
+  // Assign dense node IDs into the upper bits of `bucket_kind[b]` and build
+  // `node_tid` in a single pass over `0..n`.
   let mut m_cnt = 0
   let mut s_cnt = 0
+  let node_tid : Array[Int] = []
+  let slot_tids : Array[Int] = []
   let mut b = 0
   while b < n {
     let k = bucket_kind[b]
     if k == 3 || (has_slots && k == 2) {
       bucket_kind[b] = (m_cnt << 3) | k
+      node_tid.push(bucket_id[b])
       m_cnt = m_cnt + 1
     } else if has_slots && k == 4 {
       bucket_kind[b] = (s_cnt << 3) | 4
+      slot_tids.push(bucket_id[b])
       s_cnt = s_cnt + 1
     }
     b = b + 1
@@ -4104,17 +4168,12 @@ fn irc_collect_immortal_regs_fast_core(
       node_tid: [],
     }
   }
-  let node_tid = Array::make(num_nodes, 0)
-  b = 0
-  while b < n {
-    let bk = bucket_kind[b]
-    let k = bk & 7
-    if k == 3 || (has_slots && k == 2) {
-      node_tid[bk >> 3] = bucket_id[b]
-    } else if has_slots && k == 4 {
-      node_tid[m_cnt + (bk >> 3)] = bucket_id[b]
+  if s_cnt > 0 {
+    let mut si = 0
+    while si < s_cnt {
+      node_tid.push(slot_tids[si])
+      si = si + 1
     }
-    b = b + 1
   }
 
   let silent = Array::make(num_nodes, false)
@@ -4985,42 +5044,46 @@ fn irc_cancel_xblock_candidates(
       while li < n {
         let t = code[li]
         let tn = t.length()
-        let mut scan_from = 0
-        let mut scan_to = tn
-        if tn > 0 {
+        if tn >= 3 {
           let c0 = t.code_unit_at(0)
-          if c0 == 37 {
-            scan_from = safe_info.names.ends[li]
-            // A load starts with 'l' after the type and optional whitespace.
-            let op = scan_from + 4
-            if op < tn && (t.code_unit_at(op) == 108 || irc_is_ws(t.code_unit_at(op))) &&
-              irc_is_load_tmp_at(t, scan_from) {
-              scan_to = 0
-            }
-          } else if c0 == 115 {
-            let sc = irc_store_comma_if_valid(t, true)
-            if sc >= 0 {
-              let mut as0 = sc + 1
-              while as0 < tn && irc_is_ws(t.code_unit_at(as0)) {
-                as0 = as0 + 1
+          if c0 != 64 {
+            let mut scan_from = 0
+            let mut scan_to = tn
+            if c0 == 37 {
+              scan_from = safe_info.names.ends[li]
+              // A load starts with 'l' after the type and optional whitespace.
+              let op = scan_from + 4
+              if op < tn && (t.code_unit_at(op) == 108 || irc_is_ws(t.code_unit_at(op))) &&
+                irc_is_load_tmp_at(t, scan_from) {
+                scan_to = 0
               }
-              let mut ae0 = tn
-              while ae0 > as0 && irc_is_ws(t.code_unit_at(ae0 - 1)) {
-                ae0 = ae0 - 1
-              }
-              let ab = irc_parse_t_bucket(t, as0, ae0, us, n)
-              if ab >= 0 {
-                let ps = priv_state[ab]
-                if ps == 2 || ps == 3 {
-                  priv_state[ab] = ps + 1
+            } else if c0 == 115 {
+              let sc = irc_store_comma_if_valid(t, true)
+              if sc >= 0 {
+                let mut as0 = sc + 1
+                while as0 < tn && irc_is_ws(t.code_unit_at(as0)) {
+                  as0 = as0 + 1
                 }
+                let mut ae0 = tn
+                while ae0 > as0 && irc_is_ws(t.code_unit_at(ae0 - 1)) {
+                  ae0 = ae0 - 1
+                }
+                let ab = irc_parse_t_bucket(t, as0, ae0, us, n)
+                if ab >= 0 {
+                  let ps = priv_state[ab]
+                  if ps == 2 || ps == 3 {
+                    priv_state[ab] = ps + 1
+                  }
+                }
+                scan_from = 7
+                scan_to = sc
               }
-              scan_from = 7
-              scan_to = sc
+            }
+            if scan_to - scan_from >= 3 {
+              let _ = irc_drop_slot_refs(t, scan_from, scan_to, us, priv_state, false)
             }
           }
         }
-        let _ = irc_drop_slot_refs(t, scan_from, scan_to, us, priv_state, false)
         li = li + 1
       }
     }
@@ -5117,9 +5180,10 @@ fn irc_cancel_xblock_candidates(
       while inc_li >= bs {
         if !deleted[inc_li] {
           let inc_t = code[inc_li]
-          if inc_t.length() > 0 && inc_t.code_unit_at(0) == 99 && irc_match_rc_call(inc_t) == 1 {
+          if inc_t.length() > 0 && inc_t.code_unit_at(0) == 99 && irc_match_rc_call(inc_t) == 1 &&
+            irc_is_valid_qbe_tmp_range(inc_t, 20, inc_t.length() - 1) {
             let x = irc_extract_rc_arg(inc_t)
-            if irc_is_valid_qbe_tmp(x) && irc_safe_def_is_unique(safe_info, x) {
+            if irc_safe_def_is_unique(safe_info, x) {
               let alias0 = x
               while extra_aliases.length() > 0 {
                 let _ = extra_aliases.pop()
@@ -5145,8 +5209,8 @@ fn irc_cancel_xblock_candidates(
                       } else {
                         ok = false
                       }
-                    } else if irc_starts_with(t, "call $pion_rc_") {
-                      ok = rc_k == 1 && irc_is_valid_qbe_tmp(irc_extract_rc_arg(t))
+                    } else if t.code_unit_at(0) == 99 && irc_starts_with(t, "call $pion_rc_") {
+                      ok = rc_k == 1 && irc_is_valid_qbe_tmp_range(t, 20, t.length() - 1)
                     } else {
                       match if t.code_unit_at(0) == 115 { irc_parse_store_private(t) } else { None } {
                         Some((sv, sa)) => {
@@ -5191,38 +5255,32 @@ fn irc_cancel_xblock_candidates(
                           }
                         }
                         None =>
-                          match irc_parse_typed_def(t) {
-                            Some((lhs, ty_c, rhs)) =>
-                              if irc_small_set_has(alias0, extra_aliases, lhs) {
-                                ok = false
-                              } else if ty_c == 108 && irc_starts_with(rhs, "loadl ") {
-                                let la = irc_trim_slice(rhs, 6, rhs.length())
-                                if irc_small_set_has(slot0, extra_slots, la) && irc_safe_def_is_unique(safe_info, lhs) {
-                                  let _ = irc_small_set_add(alias0, extra_aliases, lhs)
-                                } else {
-                                  match irc_whitelist_def_lhs_ex(t, safe_load_addrs, allow_safe_load, allow_trap_pen) {
-                                    Some(_) => ()
-                                    None => ok = allow_safe_load && allow_trap_pen && irc_is_load_tmp_line(t) &&
+                          if t.code_unit_at(0) != 37 {
+                            ok = false
+                          } else {
+                            match irc_parse_typed_def(t) {
+                              Some((lhs, ty_c, rhs)) =>
+                                if irc_small_set_has(alias0, extra_aliases, lhs) {
+                                  ok = false
+                                } else if ty_c == 108 && irc_starts_with(rhs, "loadl ") {
+                                  let la = irc_trim_slice(rhs, 6, rhs.length())
+                                  if irc_small_set_has(slot0, extra_slots, la) && irc_safe_def_is_unique(safe_info, lhs) {
+                                    let _ = irc_small_set_add(alias0, extra_aliases, lhs)
+                                  } else if !irc_is_whitelist_def_rhs(ty_c, rhs, safe_load_addrs, allow_safe_load, allow_trap_pen) {
+                                    ok = allow_safe_load && allow_trap_pen && irc_is_load_tmp_line(t) &&
                                       irc_checked_load_at(code, cfg, safe_info, bi, k)
                                   }
-                                }
-                              } else if ty_c == 108 && irc_starts_with(rhs, "copy ") {
-                                let ca = irc_trim_slice(rhs, 5, rhs.length())
-                                if irc_small_set_has(alias0, extra_aliases, ca) && irc_safe_def_is_unique(safe_info, lhs) {
-                                  let _ = irc_small_set_add(alias0, extra_aliases, lhs)
-                                }
-                              } else {
-                                match irc_whitelist_def_lhs_ex(t, safe_load_addrs, allow_safe_load, allow_trap_pen) {
-                                  Some(_) => ()
-                                  None => ok = allow_safe_load && allow_trap_pen && irc_is_load_tmp_line(t) &&
+                                } else if ty_c == 108 && irc_starts_with(rhs, "copy ") {
+                                  let ca = irc_trim_slice(rhs, 5, rhs.length())
+                                  if irc_small_set_has(alias0, extra_aliases, ca) && irc_safe_def_is_unique(safe_info, lhs) {
+                                    let _ = irc_small_set_add(alias0, extra_aliases, lhs)
+                                  }
+                                } else if !irc_is_whitelist_def_rhs(ty_c, rhs, safe_load_addrs, allow_safe_load, allow_trap_pen) {
+                                  ok = allow_safe_load && allow_trap_pen && irc_is_load_tmp_line(t) &&
                                     irc_checked_load_at(code, cfg, safe_info, bi, k)
                                 }
-                              }
-                            None =>
-                              match irc_whitelist_def_lhs_ex(t, safe_load_addrs, allow_safe_load, allow_trap_pen) {
-                                Some(_) => ()
-                                None => ok = false
-                              }
+                              None => ok = false
+                            }
                           }
                       }
                     }
@@ -5323,8 +5381,8 @@ fn irc_cancel_xblock_candidates(
                           } else {
                             ok = false
                           }
-                        } else if irc_starts_with(t, "call $pion_rc_") {
-                          ok = rc_k == 1 && irc_is_valid_qbe_tmp(irc_extract_rc_arg(t))
+                        } else if t.code_unit_at(0) == 99 && irc_starts_with(t, "call $pion_rc_") {
+                          ok = rc_k == 1 && irc_is_valid_qbe_tmp_range(t, 20, t.length() - 1)
                         } else {
                           match if t.code_unit_at(0) == 115 { irc_parse_store_private(t) } else { None } {
                             Some((sv, sa)) => {
@@ -5346,40 +5404,34 @@ fn irc_cancel_xblock_candidates(
                               }
                             }
                             None =>
-                              match irc_parse_typed_def(t) {
-                                Some((lhs, ty_c, rhs)) =>
-                                  if irc_small_set_has(alias0, extra_aliases, lhs) {
-                                    ok = false
-                                  } else if ty_c == 108 && irc_starts_with(rhs, "loadl ") {
-                                    let la = irc_trim_slice(rhs, 6, rhs.length())
-                                    if irc_small_set_has(slot0, extra_slots, la) && irc_safe_def_is_unique(safe_info, lhs) {
-                                      let _ = irc_small_set_add(alias0, extra_aliases, lhs)
-                                    } else {
-                                      match irc_whitelist_def_lhs_ex(t, safe_load_addrs, allow_safe_load, allow_trap_pen) {
-                                        Some(_) => ()
-                                        None => ok = allow_safe_load && allow_trap_pen && irc_is_load_tmp_line(t) &&
+                              if t.code_unit_at(0) != 37 {
+                                ok = false
+                              } else {
+                                match irc_parse_typed_def(t) {
+                                  Some((lhs, ty_c, rhs)) =>
+                                    if irc_small_set_has(alias0, extra_aliases, lhs) {
+                                      ok = false
+                                    } else if ty_c == 108 && irc_starts_with(rhs, "loadl ") {
+                                      let la = irc_trim_slice(rhs, 6, rhs.length())
+                                      if irc_small_set_has(slot0, extra_slots, la) && irc_safe_def_is_unique(safe_info, lhs) {
+                                        let _ = irc_small_set_add(alias0, extra_aliases, lhs)
+                                      } else if !irc_is_whitelist_def_rhs(ty_c, rhs, safe_load_addrs, allow_safe_load, allow_trap_pen) {
+                                        ok = allow_safe_load && allow_trap_pen && irc_is_load_tmp_line(t) &&
                                           irc_checked_load_at(code, cfg, safe_info, u, uk)
                                       }
-                                    }
-                                  } else if ty_c == 108 && irc_starts_with(rhs, "copy ") {
-                                    let ca = irc_trim_slice(rhs, 5, rhs.length())
-                                    if irc_small_set_has(alias0, extra_aliases, ca) && irc_safe_def_is_unique(safe_info, lhs) {
-                                      let _ = irc_small_set_add(alias0, extra_aliases, lhs)
-                                    }
-                                  } else if irc_has_kw_sep(rhs, "phi") {
-                                    ()
-                                  } else {
-                                    match irc_whitelist_def_lhs_ex(t, safe_load_addrs, allow_safe_load, allow_trap_pen) {
-                                      Some(_) => ()
-                                      None => ok = allow_safe_load && allow_trap_pen && irc_is_load_tmp_line(t) &&
+                                    } else if ty_c == 108 && irc_starts_with(rhs, "copy ") {
+                                      let ca = irc_trim_slice(rhs, 5, rhs.length())
+                                      if irc_small_set_has(alias0, extra_aliases, ca) && irc_safe_def_is_unique(safe_info, lhs) {
+                                        let _ = irc_small_set_add(alias0, extra_aliases, lhs)
+                                      }
+                                    } else if irc_has_kw_sep(rhs, "phi") {
+                                      ()
+                                    } else if !irc_is_whitelist_def_rhs(ty_c, rhs, safe_load_addrs, allow_safe_load, allow_trap_pen) {
+                                      ok = allow_safe_load && allow_trap_pen && irc_is_load_tmp_line(t) &&
                                         irc_checked_load_at(code, cfg, safe_info, u, uk)
                                     }
-                                  }
-                                None =>
-                                  match irc_whitelist_def_lhs_ex(t, safe_load_addrs, allow_safe_load, allow_trap_pen) {
-                                    Some(_) => ()
-                                    None => ok = false
-                                  }
+                                  None => ok = false
+                                }
                               }
                           }
                         }
@@ -6520,6 +6572,55 @@ fn irc_parse_slot_set_call(t : String) -> Option[(String, String, String)] {
 }
 
 ///|
+fn irc_slot_set_check(t : String, check_imm : Bool, imm_regs : Map[String, Bool]) -> Bool {
+  let pre = "call $pion_rc_slot_set("
+  let n = t.length()
+  if n < 34 || t.code_unit_at(0) != 99 || t.code_unit_at(n - 1) != 41 || !irc_starts_with(t, pre) {
+    return false
+  }
+  let p0 = pre.length()
+  let c1 = irc_find_char_unquoted(t, p0, 44)
+  if c1 < 0 { return false }
+  let c2 = irc_find_char_unquoted(t, c1 + 1, 44)
+  if c2 < 0 || irc_find_char_unquoted(t, c2 + 1, 44) >= 0 { return false }
+  let mut a1s = p0
+  while a1s < c1 && irc_is_ws(t.code_unit_at(a1s)) { a1s = a1s + 1 }
+  let mut a1e = c1
+  while a1e > a1s && irc_is_ws(t.code_unit_at(a1e - 1)) { a1e = a1e - 1 }
+  if a1e - a1s < 2 || t.code_unit_at(a1s) != 108 || t.code_unit_at(a1s + 1) != 32 {
+    return false
+  }
+  let mut objs = a1s + 2
+  while objs < a1e && irc_is_ws(t.code_unit_at(objs)) { objs = objs + 1 }
+  if !irc_is_valid_qbe_tmp_range(t, objs, a1e) { return false }
+  let mut a2s = c1 + 1
+  while a2s < c2 && irc_is_ws(t.code_unit_at(a2s)) { a2s = a2s + 1 }
+  let mut a2e = c2
+  while a2e > a2s && irc_is_ws(t.code_unit_at(a2e - 1)) { a2e = a2e - 1 }
+  if a2e - a2s < 2 || t.code_unit_at(a2s) != 108 || t.code_unit_at(a2s + 1) != 32 {
+    return false
+  }
+  let mut offs = a2s + 2
+  while offs < a2e && irc_is_ws(t.code_unit_at(offs)) { offs = offs + 1 }
+  if a2e - offs > 10 || !irc_is_nonneg_int_lit_range(t, offs, a2e) { return false }
+  let mut a3s = c2 + 1
+  while a3s < n - 1 && irc_is_ws(t.code_unit_at(a3s)) { a3s = a3s + 1 }
+  let mut a3e = n - 1
+  while a3e > a3s && irc_is_ws(t.code_unit_at(a3e - 1)) { a3e = a3e - 1 }
+  if a3e - a3s < 2 || t.code_unit_at(a3s) != 108 || t.code_unit_at(a3s + 1) != 32 {
+    return false
+  }
+  let mut vls = a3s + 2
+  while vls < a3e && irc_is_ws(t.code_unit_at(vls)) { vls = vls + 1 }
+  if a3e - vls == 1 && t.code_unit_at(vls) == 48 {
+    return true
+  }
+  if !irc_is_valid_qbe_tmp_range(t, vls, a3e) { return false }
+  if !check_imm { return true }
+  irc_is_immortal_arg(irc_slice(t, vls, a3e), imm_regs)
+}
+
+///|
 fn irc_has_expandable_slot_set(
   code : Array[String],
   cfg : IrcCfg,
@@ -6536,12 +6637,8 @@ fn irc_has_expandable_slot_set(
     if blk_reach && !is_cln {
       let mut li = bs
       while li < be {
-        match irc_parse_slot_set_call(code[li]) {
-          Some((_, _, vl)) =>
-            if vl == "0" || irc_is_immortal_arg(vl, imm_regs) {
-              return true
-            }
-          None => ()
+        if irc_slot_set_check(code[li], true, imm_regs) {
+          return true
         }
         li = li + 1
       }
@@ -6629,7 +6726,7 @@ fn irc_build_expand_mask_code(
         if t.length() >= 20 && t.code_unit_at(0) == 99 {
           if want_blk {
             let kind = irc_match_rc_call(t)
-            if kind != 0 && irc_is_valid_qbe_val(irc_extract_rc_arg(t)) {
+            if kind != 0 && irc_is_valid_qbe_val_range(t, 20, t.length() - 1) {
               if is_flat_blk {
                 if flat_sel < flat_site_cap {
                   mask[li] = true
@@ -6644,15 +6741,10 @@ fn irc_build_expand_mask_code(
               }
             }
           }
-          if want_ss_blk && ss_sel < ss_site_cap && t.length() >= 34 {
-            match irc_parse_slot_set_call(t) {
-              Some((_, _, vl)) =>
-                if vl == "0" || irc_is_immortal_arg(vl, imm_regs) {
-                  mask[li] = true
-                  ss_sel = ss_sel + 1
-                }
-              None => ()
-            }
+          if want_ss_blk && ss_sel < ss_site_cap && t.length() >= 34 &&
+            irc_slot_set_check(t, true, imm_regs) {
+            mask[li] = true
+            ss_sel = ss_sel + 1
           }
         }
         li = li + 1
@@ -6701,23 +6793,33 @@ fn irc_build_expand_mask_code(
 /// Step 3: `Int64` exact product budget `est_blk * est_tmp <= 2^28` (`268435456L`).
 /// Counts all base blocks and temporaries in the function, and adds expansion
 /// cost ONLY for RC call sites selected in `expand_mask`.
-fn irc_within_inline_budget_mask_code(
+fn irc_within_inline_budget_fast(
   fn_hdr : String,
   code : Array[String],
   expand_mask : Array[Bool],
+  sel_count : Int,
 ) -> Bool {
   let nparams = irc_count_fn_params(fn_hdr)
   if nparams < 0 {
     return false
+  }
+  let n = code.length()
+  let limit = 268435456L
+  let sc = sel_count.to_int64()
+  let max_blk = (if n == 0 { 1L } else { n.to_int64() }) + 3L + 6L * sc
+  let max_tmp = nparams.to_int64() + n.to_int64() + 3L + 10L * sc
+  if max_blk <= limit && max_tmp <= limit && max_blk * max_tmp <= limit {
+    return true
   }
   let mut nblk = 0L
   let mut ntmp = nparams.to_int64()
   let mut ninc = 0L
   let mut ndec = 0L
   let mut nss = 0L
+  let empty_imm : Map[String, Bool] = Map::new()
 
   let mut i = 0
-  while i < code.length() {
+  while i < n {
     let t = code[i]
     if t.length() > 1 && t.code_unit_at(0) == 64 {
       nblk = nblk + 1L
@@ -6731,7 +6833,7 @@ fn irc_within_inline_budget_mask_code(
         if irc_is_valid_qbe_val_range(t, 20, t.length() - 1) {
           ndec = ndec + 1L
         }
-      } else if irc_parse_slot_set_call(t) is Some(_) {
+      } else if irc_slot_set_check(t, false, empty_imm) {
         nss = nss + 1L
       }
     } else if t.length() >= 3 && t.code_unit_at(0) == 37 && irc_has_def_lhs(t) {
@@ -6750,8 +6852,24 @@ fn irc_within_inline_budget_mask_code(
   let prologue = if ninc + ndec > 0L { 3L } else { 0L }
   let est_blk = nblk + prologue + 5L * ninc + 6L * ndec + 2L * nss
   let est_tmp = ntmp + prologue + 10L * (ninc + ndec) + 3L * nss
-  let limit = 268435456L
   est_blk <= limit && est_tmp <= limit && est_blk * est_tmp <= limit
+}
+
+///|
+fn irc_within_inline_budget_mask_code(
+  fn_hdr : String,
+  code : Array[String],
+  expand_mask : Array[Bool],
+) -> Bool {
+  let mut sel = 0
+  let mut i = 0
+  while i < expand_mask.length() {
+    if expand_mask[i] {
+      sel = sel + 1
+    }
+    i = i + 1
+  }
+  irc_within_inline_budget_fast(fn_hdr, code, expand_mask, sel)
 }
 
 ///|
@@ -6890,14 +7008,18 @@ fn irc_emit_mapped_lbl(
 /// no selected site is a valid RC call (no prologue, no expansion).
 fn irc_rc_prologue_at(code : Array[String], expand_mask : Array[Bool]) -> Int {
   let n = code.length()
+  let mask_len = expand_mask.length()
   let mut has_site = false
   let mut i = 0
-  while i < n && i < expand_mask.length() {
+  while i < n && i < mask_len {
     if expand_mask[i] {
       let t = code[i]
-      if !(t.length() > 1 && t.code_unit_at(0) == 64) &&
+      let ln = t.length()
+      if !(ln > 1 && t.code_unit_at(0) == 64) &&
+        ln >= 20 &&
+        t.code_unit_at(0) == 99 &&
         irc_match_rc_call(t) != 0 &&
-        irc_is_valid_qbe_val(irc_extract_rc_arg(t)) {
+        irc_is_valid_qbe_val_range(t, 20, ln - 1) {
         has_site = true
         break
       }
@@ -6918,10 +7040,12 @@ fn irc_rc_prologue_at(code : Array[String], expand_mask : Array[Bool]) -> Int {
       }
       seen_lbl = true
     } else if ln > 0 {
-      if i < expand_mask.length() &&
+      if i < mask_len &&
         expand_mask[i] &&
+        ln >= 20 &&
+        t.code_unit_at(0) == 99 &&
         irc_match_rc_call(t) != 0 &&
-        irc_is_valid_qbe_val(irc_extract_rc_arg(t)) {
+        irc_is_valid_qbe_val_range(t, 20, ln - 1) {
         return i
       }
       let c0 = t.code_unit_at(0)
@@ -6942,6 +7066,15 @@ fn irc_rc_prologue_at(code : Array[String], expand_mask : Array[Bool]) -> Int {
 /// Use the nonzero key as the cached value (tid 1 or an unmatchable sentinel).
 /// A zero key means a bounded heap in MT, so call `pion_cur_tid()`.
 fn irc_write_rc_prologue(has_remap : Bool, tail_map : Map[String, String], out : StringBuilder) -> Unit {
+  irc_write_rc_prologue_opt(has_remap, Some(tail_map), out)
+}
+
+///|
+fn irc_write_rc_prologue_opt(
+  has_remap : Bool,
+  tail_map_opt : Option[Map[String, String]],
+  out : StringBuilder,
+) -> Unit {
   out.write_string("    %_rc_key =w loadw $pion_rc_key\n")
   out.write_string("    jnz %_rc_key, @_rct_st, @_rct_mt\n")
   out.write_string("@_rct_mt\n")
@@ -6949,16 +7082,37 @@ fn irc_write_rc_prologue(has_remap : Bool, tail_map : Map[String, String], out :
   out.write_string("    jmp @_rct_j\n")
   out.write_string("@_rct_st\n")
   out.write_string("@_rct_j\n")
-  out.write_string("    %_rc_tid =w phi ")
-  irc_emit_mapped_lbl("@_rct_mt", has_remap, tail_map, out)
-  out.write_string(" %_rc_tm, ")
-  irc_emit_mapped_lbl("@_rct_st", has_remap, tail_map, out)
-  out.write_string(" %_rc_key\n")
+  if has_remap {
+    match tail_map_opt {
+      Some(m) => {
+        out.write_string("    %_rc_tid =w phi ")
+        irc_emit_mapped_lbl("@_rct_mt", true, m, out)
+        out.write_string(" %_rc_tm, ")
+        irc_emit_mapped_lbl("@_rct_st", true, m, out)
+        out.write_string(" %_rc_key\n")
+      }
+      None => out.write_string("    %_rc_tid =w phi @_rct_mt %_rc_tm, @_rct_st %_rc_key\n")
+    }
+  } else {
+    out.write_string("    %_rc_tid =w phi @_rct_mt %_rc_tm, @_rct_st %_rc_key\n")
+  }
 }
 
 ///|
 /// Write template `tpl`, substituting `id_s` for every `` ` `` and `arg` for every `~`.
 fn irc_write_tpl(out : StringBuilder, tpl : String, id_s : String, arg : String) -> Unit {
+  irc_write_tpl_range(out, tpl, id_s, arg, 0, arg.length())
+}
+
+///|
+fn irc_write_tpl_range(
+  out : StringBuilder,
+  tpl : String,
+  id_s : String,
+  arg_src : String,
+  arg_lo : Int,
+  arg_hi : Int,
+) -> Unit {
   let n = tpl.length()
   let mut st = 0
   let mut k = 0
@@ -6968,7 +7122,11 @@ fn irc_write_tpl(out : StringBuilder, tpl : String, id_s : String, arg : String)
       if k > st {
         out.write_substring(tpl, st, k)
       }
-      out.write_string(if c == 96 { id_s } else { arg })
+      if c == 96 {
+        out.write_string(id_s)
+      } else {
+        out.write_substring(arg_src, arg_lo, arg_hi)
+      }
       st = k + 1
     }
     k = k + 1
@@ -6995,20 +7153,58 @@ fn irc_write_tpl(out : StringBuilder, tpl : String, id_s : String, arg : String)
 /// A decrement that would reach zero stores nothing and calls `pion_rc_dec`
 /// on the untouched header, which owns the drop (and its MT `shared_rc` guard).
 fn irc_write_rc_site(kind : Int, id_s : String, arg : String, out : StringBuilder) -> Unit {
+  irc_write_rc_site_range(kind, id_s, arg, 0, arg.length(), out)
+}
+
+///|
+fn irc_write_rc_site_range(
+  kind : Int,
+  id_s : String,
+  arg_src : String,
+  arg_lo : Int,
+  arg_hi : Int,
+  out : StringBuilder,
+) -> Unit {
   if kind == 1 {
-    irc_write_tpl(
+    irc_write_tpl_range(
       out,
       "    %_rci_nz_` =w cnel ~, 0\n    jnz %_rci_nz_`, @_rci_nn_`, @_rci_end_`\n@_rci_nn_`\n    %_rci_oa_` =l add ~, -24\n    %_rci_ot_` =w loaduw %_rci_oa_`\n    %_rci_hit_` =w ceqw %_rci_ot_`, %_rc_tid\n    jnz %_rci_hit_`, @_rci_fast_`, @_rci_miss_`\n@_rci_fast_`\n    %_rci_la_` =l add ~, -20\n    %_rci_rc_` =w loaduw %_rci_la_`\n    %_rci_r1_` =w add %_rci_rc_`, 1\n    storew %_rci_r1_`, %_rci_la_`\n    jmp @_rci_end_`\n@_rci_miss_`\n    %_rci_fa_` =l add ~, -10\n    %_rci_fl_` =w loaduh %_rci_fa_`\n    %_rci_im_` =w and %_rci_fl_`, 2\n    jnz %_rci_im_`, @_rci_end_`, @_rci_slow_`\n@_rci_slow_`\n    call $pion_rc_inc(l ~)\n@_rci_end_`\n",
       id_s,
-      arg,
+      arg_src,
+      arg_lo,
+      arg_hi,
     )
   } else {
-    irc_write_tpl(
+    irc_write_tpl_range(
       out,
       "    %_rcd_nz_` =w cnel ~, 0\n    jnz %_rcd_nz_`, @_rcd_nn_`, @_rcd_end_`\n@_rcd_nn_`\n    %_rcd_oa_` =l add ~, -24\n    %_rcd_ot_` =w loaduw %_rcd_oa_`\n    %_rcd_hit_` =w ceqw %_rcd_ot_`, %_rc_tid\n    jnz %_rcd_hit_`, @_rcd_fast_`, @_rcd_miss_`\n@_rcd_fast_`\n    %_rcd_la_` =l add ~, -20\n    %_rcd_rc_` =w loaduw %_rcd_la_`\n    %_rcd_r1_` =w sub %_rcd_rc_`, 1\n    jnz %_rcd_r1_`, @_rcd_st_`, @_rcd_slow_`\n@_rcd_st_`\n    storew %_rcd_r1_`, %_rcd_la_`\n    jmp @_rcd_end_`\n@_rcd_miss_`\n    %_rcd_fa_` =l add ~, -10\n    %_rcd_fl_` =w loaduh %_rcd_fa_`\n    %_rcd_im_` =w and %_rcd_fl_`, 2\n    jnz %_rcd_im_`, @_rcd_end_`, @_rcd_slow_`\n@_rcd_slow_`\n    call $pion_rc_dec(l ~)\n@_rcd_end_`\n",
       id_s,
-      arg,
+      arg_src,
+      arg_lo,
+      arg_hi,
     )
+  }
+}
+
+///|
+fn irc_record_tail_remap(
+  tail_map_opt : Option[Map[String, String]],
+  orig : String,
+  tail : String,
+) -> Option[Map[String, String]] {
+  if orig.length() == 0 || tail == orig {
+    return tail_map_opt
+  }
+  match tail_map_opt {
+    Some(m) => {
+      m.set(orig, tail)
+      tail_map_opt
+    }
+    None => {
+      let m : Map[String, String] = Map::new()
+      m.set(orig, tail)
+      Some(m)
+    }
   }
 }
 
@@ -7024,70 +7220,120 @@ fn irc_expand_fn_body_mask_spans(
   out : StringBuilder,
 ) -> Unit {
   let n = code.length()
-  let tail_map : Map[String, String] = Map::new()
+  let mask_len = expand_mask.length()
+  let mut tail_map_opt : Option[Map[String, String]] = None
   let mut cur_orig = ""
-  let mut cur_tail = ""
+  let mut last_kind = 0
+  let mut last_id = -1
   let mut rc_id = 0
   let pro_at = irc_rc_prologue_at(code, expand_mask)
+  let mut empty_imm_opt : Option[Map[String, Bool]] = None
 
-  // Pass 1: compute block-tail remap table without allocating expanded lines.
+  // Pass 1: compute block-tail remap table without slicing RC arguments or
+  // formatting tail labels that are overwritten before the block ends.
   let mut i = 0
   while i < n {
     if i == pro_at {
-      cur_tail = "@_rct_j"
+      last_kind = 4
+      last_id = -1
     }
     let t = code[i]
-    if t.length() > 1 && t.code_unit_at(0) == 64 {
-      if cur_orig.length() > 0 && cur_tail != cur_orig {
-        tail_map.set(cur_orig, cur_tail)
+    let ln = t.length()
+    if ln > 1 && t.code_unit_at(0) == 64 {
+      if cur_orig.length() > 0 && last_kind != 0 {
+        let tail = if last_kind == 4 {
+          "@_rct_j"
+        } else {
+          let id_s = last_id.to_string()
+          if last_kind == 1 {
+            "@_rci_end_" + id_s
+          } else if last_kind == 2 {
+            "@_rcd_end_" + id_s
+          } else {
+            "@_ss_end_" + id_s
+          }
+        }
+        tail_map_opt = irc_record_tail_remap(tail_map_opt, cur_orig, tail)
       }
-      let lbl = irc_extract_label_tok(t)
-      cur_orig = lbl
-      cur_tail = lbl
-    } else if i < expand_mask.length() && expand_mask[i] {
+      cur_orig = irc_extract_label_tok(t)
+      last_kind = 0
+      last_id = -1
+    } else if i < mask_len && expand_mask[i] && ln >= 20 && t.code_unit_at(0) == 99 {
       let kind = irc_match_rc_call(t)
       if kind != 0 {
-        let arg = irc_extract_rc_arg(t)
-        if irc_is_valid_qbe_val(arg) {
-          let id_s = rc_id.to_string()
+        if irc_is_valid_qbe_val_range(t, 20, ln - 1) {
+          last_kind = kind
+          last_id = rc_id
           rc_id = rc_id + 1
-          cur_tail = if kind == 1 { "@_rci_end_" + id_s } else { "@_rcd_end_" + id_s }
         }
-      } else if irc_parse_slot_set_call(t) is Some(_) {
-        let id_s = rc_id.to_string()
-        rc_id = rc_id + 1
-        cur_tail = "@_ss_end_" + id_s
+      } else if ln >= 34 && irc_starts_with(t, "call $pion_rc_slot_set(") {
+        let empty_imm = match empty_imm_opt {
+          Some(m) => m
+          None => {
+            let m : Map[String, Bool] = Map::new()
+            empty_imm_opt = Some(m)
+            m
+          }
+        }
+        if irc_slot_set_check(t, false, empty_imm) {
+          last_kind = 3
+          last_id = rc_id
+          rc_id = rc_id + 1
+        }
       }
     }
     i = i + 1
   }
   if pro_at == n {
-    cur_tail = "@_rct_j"
+    last_kind = 4
+    last_id = -1
   }
-  if cur_orig.length() > 0 && cur_tail != cur_orig {
-    tail_map.set(cur_orig, cur_tail)
+  if cur_orig.length() > 0 && last_kind != 0 {
+    let tail = if last_kind == 4 {
+      "@_rct_j"
+    } else {
+      let id_s = last_id.to_string()
+      if last_kind == 1 {
+        "@_rci_end_" + id_s
+      } else if last_kind == 2 {
+        "@_rcd_end_" + id_s
+      } else {
+        "@_ss_end_" + id_s
+      }
+    }
+    tail_map_opt = irc_record_tail_remap(tail_map_opt, cur_orig, tail)
   }
 
   // Pass 2: stream original spans (rewriting phi predecessors if needed) and
   // expanded RC fast paths directly into `out`.
-  let has_remap = tail_map.length() > 0
+  let has_remap = match tail_map_opt {
+    Some(m) => m.length() > 0
+    None => false
+  }
   rc_id = 0
   i = 0
   while i < n {
     if i == pro_at {
-      irc_write_rc_prologue(has_remap, tail_map, out)
+      irc_write_rc_prologue_opt(has_remap, tail_map_opt, out)
     }
     let t = code[i]
-    if !(t.length() > 1 && t.code_unit_at(0) == 64) &&
-      i < expand_mask.length() &&
-      expand_mask[i] {
+    let ln = t.length()
+    if i < mask_len && expand_mask[i] && ln >= 20 && t.code_unit_at(0) == 99 {
       let kind = irc_match_rc_call(t)
       if kind != 0 {
-        let arg = irc_extract_rc_arg(t)
-        if irc_is_valid_qbe_val(arg) {
+        if irc_is_valid_qbe_val_range(t, 20, ln - 1) {
+          let hi = ln - 1
+          let mut arg_lo = 20
+          while arg_lo < hi && irc_is_ws(t.code_unit_at(arg_lo)) {
+            arg_lo = arg_lo + 1
+          }
+          let mut arg_hi = hi
+          while arg_hi > arg_lo && irc_is_ws(t.code_unit_at(arg_hi - 1)) {
+            arg_hi = arg_hi - 1
+          }
           let id_s = rc_id.to_string()
           rc_id = rc_id + 1
-          irc_write_rc_site(kind, id_s, arg, out)
+          irc_write_rc_site_range(kind, id_s, t, arg_lo, arg_hi, out)
           i = i + 1
           continue
         }
@@ -7104,8 +7350,12 @@ fn irc_expand_fn_body_mask_spans(
         }
       }
     }
-    if has_remap && t.contains("phi") && irc_find_phi_opcode_end(t, t.length()) >= 0 {
-      irc_rewrite_phi_line(ssa.slice(raw_starts[i], raw_ends[i]), tail_map, out)
+    if has_remap && ln >= 7 && t.code_unit_at(0) == 37 &&
+      t.contains("phi") && irc_find_phi_opcode_end(t, ln) >= 0 {
+      match tail_map_opt {
+        Some(m) => irc_rewrite_phi_line(ssa.slice(raw_starts[i], raw_ends[i]), m, out)
+        None => out.write_substring(ssa, raw_starts[i], raw_ends[i])
+      }
     } else {
       out.write_substring(ssa, raw_starts[i], raw_ends[i])
     }
@@ -7113,7 +7363,7 @@ fn irc_expand_fn_body_mask_spans(
     i = i + 1
   }
   if pro_at == n {
-    irc_write_rc_prologue(has_remap, tail_map, out)
+    irc_write_rc_prologue_opt(has_remap, tail_map_opt, out)
   }
 }
 
@@ -7419,7 +7669,7 @@ fn irc_analyze_fn_body_code(
         let c0 = t.code_unit_at(0)
         let kind = if c0 == 99 { irc_match_rc_call(t) } else { 0 }
         if kind != 0 {
-          if irc_is_valid_qbe_val(irc_extract_rc_arg(t)) {
+          if irc_is_valid_qbe_val_range(t, 20, t.length() - 1) {
             rc_count = rc_count + 1
             if blk_flat {
               has_flat_rc = true
@@ -7842,6 +8092,7 @@ fn irc_release_pass1(
   }
   let mod_fns = st.mod_fns
   let loop_callees = st.loop_callees
+  let empty_imm : Map[String, Bool] = Map::new()
   let mut pos = lo
   let mut in_quote = false
   let mut escaped = false
@@ -8108,7 +8359,7 @@ fn irc_release_pass1(
       let imm_regs : Map[String, Bool] = if ss_ok {
         irc_collect_immortal_regs_code(fn_hdr, cleaned_code)
       } else {
-        Map::new()
+        empty_imm
       }
       let has_imm_ss = ss_ok && irc_has_expandable_slot_set(cleaned_code, cfg, loop_info, imm_regs)
       // Pass 2 can select only a compact hot callee, bounded recursion,
@@ -8134,7 +8385,7 @@ fn irc_release_pass1(
           hot_self: hot_self,
           has_flat_rc: has_flat_rc,
           has_imm_ss: has_imm_ss,
-          imm_regs: if has_imm_ss { imm_regs } else { Map::new() },
+          imm_regs: if has_imm_ss { imm_regs } else { empty_imm },
         })
       } else {
         None
@@ -8354,7 +8605,7 @@ fn irc_emit_mod_fns(
           expand_ss_whole,
           ss_cap,
         )
-        if sel_count > 0 && irc_within_inline_budget_mask_code(ex.fn_hdr, ex.code, expand_mask) {
+        if sel_count > 0 && irc_within_inline_budget_fast(ex.fn_hdr, ex.code, expand_mask, sel_count) {
           irc_expand_fn_body_mask_spans(ssa, mf.raw_starts, mf.raw_ends, ex.code, expand_mask, out)
         } else if (is_flat_hot || ss_cap > 0) && sel_count > 0 {
           let (base_mask, base_sel) = irc_build_expand_mask_code(
@@ -8370,7 +8621,7 @@ fn irc_emit_mod_fns(
             false,
             0,
           )
-          if base_sel > 0 && irc_within_inline_budget_mask_code(ex.fn_hdr, ex.code, base_mask) {
+          if base_sel > 0 && irc_within_inline_budget_fast(ex.fn_hdr, ex.code, base_mask, base_sel) {
             irc_expand_fn_body_mask_spans(ssa, mf.raw_starts, mf.raw_ends, ex.code, base_mask, out)
           } else {
             irc_emit_spans(ssa, mf.raw_starts, mf.raw_ends, out)
