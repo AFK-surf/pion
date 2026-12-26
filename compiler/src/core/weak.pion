@@ -3077,19 +3077,23 @@ fn lg_ty_holds_strong(g : LG, t : Ty) -> Bool {
 
 ///|
 /// The variables `s` binds to values that may keep a `Strong` alive.
-fn lg_strong_bindings(g : LG, s : LStmt) -> Array[(String, Ty)] {
+fn lg_strong_bindings(g : LG, s : LStmt, temps : Option[Map[String, Bool]]) -> Array[(String, Ty)] {
   let out : Array[(String, Ty)] = []
   match s {
-    LSLet(n, t, _) | LSIf(_, _, _, n, t) | LSMatch(_, _, _, n, t) | LSCall(n, t, _, _, _, false, _) =>
-      if n.length() > 0 && lg_ty_holds_strong(g, t) {
-        out.push((n, t))
-      }
+    LSLet(n, t, _) | LSIf(_, _, _, n, t) | LSMatch(_, _, _, n, t) =>
+      if n.length() > 0 && lg_ty_holds_strong(g, t) { out.push((n, t)) }
+    LSCall(n, t, _, args, outs, is_assign, _) => {
+      if !is_assign && n.length() > 0 && lg_ty_holds_strong(g, t) { out.push((n, t)) }
+      let mut mi = 0
+      for a in args { if a is AMut(ae) {
+        if mi < outs.length() && (match temps { Some(ts) => ts.contains(outs[mi]); None => true }) && lg_ty_holds_strong(g, l_expr_ty(ae)) { out.push((outs[mi], l_expr_ty(ae))) }
+        mi = mi + 1
+      } }
+    }
     LSLetTuple(ns, ts, _) => {
       let mut i = 0
       while i < ns.length() && i < ts.length() {
-        if lg_ty_holds_strong(g, ts[i]) {
-          out.push((ns[i], ts[i]))
-        }
+        if lg_ty_holds_strong(g, ts[i]) { out.push((ns[i], ts[i])) }
         i = i + 1
       }
     }
@@ -3108,14 +3112,7 @@ fn lb_strong_temps(b : LB, mark : Int) -> Array[(String, Ty)] {
   let cur = lb_cur(b)
   let mut i = mark
   while i < cur.length() {
-    let bs = lg_strong_bindings(b.g, cur[i])
-    let mut j = 0
-    while j < bs.length() {
-      if b.temps.contains(bs[j].0) {
-        out.push(bs[j])
-      }
-      j = j + 1
-    }
+    for x in lg_strong_bindings(b.g, cur[i], Some(b.temps)) { if b.temps.contains(x.0) { out.push(x) } }
     i = i + 1
   }
   out
@@ -3255,7 +3252,7 @@ fn lb_scoped(b : LB, mark : Int, tail : Option[LExpr], ty : Ty) -> Option[LExpr]
   let mut scoped = false
   let mut i = mark
   while i < cur.length() && !scoped {
-    let bs = lg_strong_bindings(b.g, cur[i])
+    let bs = lg_strong_bindings(b.g, cur[i], Some(b.temps))
     let mut j = 0
     while j < bs.length() && !scoped {
       // The value itself may stay: from here on it is a temporary of the outer
@@ -3272,7 +3269,7 @@ fn lb_scoped(b : LB, mark : Int, tail : Option[LExpr], ty : Ty) -> Option[LExpr]
     if tail_var.length() > 0 {
       i = mark
       while i < cur.length() {
-        if lg_strong_bindings(b.g, cur[i]).length() > 0 {
+        if lg_strong_bindings(b.g, cur[i], Some(b.temps)).length() > 0 {
           b.temps.set(tail_var, true)
         }
         i = i + 1
@@ -3331,7 +3328,7 @@ fn lg_block_binds_strong(g : LG, blk : LBlock) -> Bool {
   let mut i = 0
   while i < blk.stmts.length() {
     let s = blk.stmts[i]
-    if lg_strong_bindings(g, s).length() > 0 {
+    if lg_strong_bindings(g, s, None).length() > 0 {
       return true
     }
     let nested = match s {
