@@ -408,4 +408,189 @@ PION_CACHE_DIR="$CAS_NL" PION_CAS_TRACE=1 "$PIONC" build -o "$TMP_DIR/nlb.bin" "
 [ "$(cstub_count "$TMP_DIR/nlb.trace" MISS '.*/dep/csrc/dep.c')" = 1 ] || fail "nlb: dep.c should miss (build rc=$nlb_rc)"
 echo "(7) [\"-DDEP_A=1\\n-DDEP_TARGET_ADD=10\"] never hits [\"-DDEP_A=1\", \"-DDEP_TARGET_ADD=10\"] (build rc=$nlb_rc) -> OK"
 
+# 8. Ordering invariance: an unrelated `dev_deps` edge (`ord_a` -> `ord_b`)
+# must never reverse `[link.dep.ord_c]` overrides across `build`, `test -p`,
+# `test --deps`, and workspace `test`; the tested root's own `dev_deps` still
+# apply with the tested root overriding last.
+WS_ORD="$TMP_DIR/ws_ord"
+CAS_ORD="$TMP_DIR/cas_ord"
+mkdir -p "$WS_ORD/ord_c/src" "$WS_ORD/ord_c/csrc" \
+  "$WS_ORD/ord_a/src" "$WS_ORD/ord_b/src" \
+  "$WS_ORD/ord_root/src" "$WS_ORD/ord_root_dev/src" "$CAS_ORD"
+
+wf > "$WS_ORD/pion.toml" <<'EOF'
+[workspace]
+members = ["ord_c", "ord_a", "ord_b", "ord_root", "ord_root_dev"]
+EOF
+
+wf > "$WS_ORD/ord_c/pion.toml" <<'EOF'
+[package]
+name = "ord_c"
+version = "0.1.0"
+
+[link]
+c_sources = ["csrc/val.c"]
+EOF
+wf > "$WS_ORD/ord_c/csrc/val.c" <<'EOF'
+#include <stdint.h>
+#ifndef VAL
+#define VAL 0
+#endif
+#ifdef __OPTIMIZE__
+#define OPT_FLAG 100
+#else
+#define OPT_FLAG 0
+#endif
+int64_t ord_val(void) { return (int64_t)(VAL + OPT_FLAG); }
+EOF
+wf > "$WS_ORD/ord_c/src/lib.pion" <<'EOF'
+extern "C" fn ord_val() -> Int64
+pub fn value() -> Int64 { unsafe { ord_val() } }
+EOF
+
+wf > "$WS_ORD/ord_a/pion.toml" <<'EOF'
+[package]
+name = "ord_a"
+version = "0.1.0"
+
+[dependencies]
+ord_c = { path = "../ord_c" }
+
+[dev-dependencies]
+ord_b = { path = "../ord_b" }
+
+[link.dep.ord_c]
+cc_flags = ["-O0", "-DVAL=1"]
+EOF
+wf > "$WS_ORD/ord_a/src/lib.pion" <<'EOF'
+import "ord_c"
+pub fn a_val() -> Int64 { ord_c::value() }
+EOF
+wf > "$WS_ORD/ord_a/src/ord_a_test.pion" <<'EOF'
+import "ord_b"
+test "ord_a_dev_override" {
+  let _ = ord_b::b_val()
+  debug_assert(a_val() == 1L, "ord_a overrides its dev_dep ord_b")
+}
+EOF
+
+wf > "$WS_ORD/ord_b/pion.toml" <<'EOF'
+[package]
+name = "ord_b"
+version = "0.1.0"
+
+[dependencies]
+ord_c = { path = "../ord_c" }
+
+[link.dep.ord_c]
+cc_flags = ["-O2", "-DVAL=2"]
+EOF
+wf > "$WS_ORD/ord_b/src/lib.pion" <<'EOF'
+import "ord_c"
+pub fn b_val() -> Int64 { ord_c::value() }
+EOF
+
+wf > "$WS_ORD/ord_root/pion.toml" <<'EOF'
+[package]
+name = "ord_root"
+version = "0.1.0"
+
+[dependencies]
+ord_a = { path = "../ord_a" }
+ord_b = { path = "../ord_b" }
+EOF
+wf > "$WS_ORD/ord_root/src/main.pion" <<'EOF'
+import "ord_a"
+import "ord_b"
+pub fn got() -> Int64 { ord_a::a_val() }
+fn main(world : World) -> Unit {
+  let _ = ord_b::b_val()
+  io_println(world, got().to_string())
+}
+EOF
+wf > "$WS_ORD/ord_root/src/ord_root_test.pion" <<'EOF'
+test "ord_root_matches_build" {
+  debug_assert(got() == 102L, "ord_a (-O0, VAL=1) then ord_b (-O2, VAL=2) must yield 102")
+}
+EOF
+
+wf > "$WS_ORD/ord_root_dev/pion.toml" <<'EOF'
+[package]
+name = "ord_root_dev"
+version = "0.1.0"
+
+[dependencies]
+ord_a = { path = "../ord_a" }
+
+[dev-dependencies]
+ord_b = { path = "../ord_b" }
+
+[link.dep.ord_c]
+cc_flags = ["-DVAL=9"]
+EOF
+wf > "$WS_ORD/ord_root_dev/src/main.pion" <<'EOF'
+import "ord_a"
+pub fn got() -> Int64 { ord_a::a_val() }
+fn main(world : World) -> Unit { io_println(world, got().to_string()) }
+EOF
+wf > "$WS_ORD/ord_root_dev/src/ord_root_dev_test.pion" <<'EOF'
+import "ord_b"
+test "ord_root_dev_last" {
+  let _ = ord_b::b_val()
+  debug_assert(got() == 109L, "ord_a then dev_dep ord_b (-O2) then root (-DVAL=9) must yield 109")
+}
+EOF
+
+ord_key() {
+  sed -n 's|^\[cas\] cstub=.*/ord_c/csrc/val\.c [A-Z]* key=\([0-9a-f]*\).*|\1|p' "$1" | head -n 1
+}
+ord_run_test() {
+  _tag="$1"
+  _total="$2"
+  _target="$3"
+  shift 3
+  PION_CACHE_DIR="$CAS_ORD" PION_CAS_TRACE=1 "$PIONC" test --json "$@" "$_target" \
+    > "$TMP_DIR/$_tag.json" 2> "$TMP_DIR/$_tag.trace" || {
+      cat "$TMP_DIR/$_tag.json" "$TMP_DIR/$_tag.trace" >&2
+      fail "pionc test $* $_target ($_tag)"
+    }
+  python3 -S - "$TMP_DIR/$_tag.json" "$_total" <<'PYEOF'
+import json, sys
+d = json.load(open(sys.argv[1]))
+n = int(sys.argv[2])
+assert d["ok"] is True and d["total"] == n and d["passed"] == n and d["failed"] == 0, d
+PYEOF
+}
+
+PION_CACHE_DIR="$CAS_ORD" PION_CAS_TRACE=1 "$PIONC" build -o "$TMP_DIR/ord_root.bin" "$WS_ORD/ord_root" \
+  > "$TMP_DIR/ord_b.out" 2> "$TMP_DIR/ord_b.trace" || {
+    cat "$TMP_DIR/ord_b.out" "$TMP_DIR/ord_b.trace" >&2
+    fail "build ord_root"
+  }
+expect_out ord_root 102
+k_build="$(ord_key "$TMP_DIR/ord_b.trace")"
+[ -n "$k_build" ] || fail "missing ord_c cstub key for build ord_root"
+
+PION_CACHE_DIR="$CAS_ORD" PION_CAS_TRACE=1 "$PIONC" build -o "$TMP_DIR/ord_root_dev.bin" "$WS_ORD/ord_root_dev" \
+  > "$TMP_DIR/ord_bd.out" 2> "$TMP_DIR/ord_bd.trace" || {
+    cat "$TMP_DIR/ord_bd.out" "$TMP_DIR/ord_bd.trace" >&2
+    fail "build ord_root_dev"
+  }
+expect_out ord_root_dev 9
+
+ord_run_test ord_tp 1 "$WS_ORD" -p ord_root
+k_test_p="$(ord_key "$TMP_DIR/ord_tp.trace")"
+[ "$k_test_p" = "$k_build" ] || fail "ord_root build key $k_build != test -p key $k_test_p"
+grep -q 'ord_c/csrc/val\.c HIT key='"$k_build" "$TMP_DIR/ord_tp.trace" ||
+  fail "ord_root test -p did not HIT build CAS key $k_build"
+
+ord_run_test ord_td 2 "$WS_ORD/ord_root" --deps
+grep -q 'ord_c/csrc/val\.c HIT key='"$k_build" "$TMP_DIR/ord_td.trace" ||
+  fail "ord_root test --deps did not HIT build CAS key $k_build"
+
+ord_run_test ord_ws 3 "$WS_ORD"
+grep -q 'ord_c/csrc/val\.c HIT key='"$k_build" "$TMP_DIR/ord_ws.trace" ||
+  fail "workspace test did not HIT build CAS key $k_build"
+echo "(8) unrelated dev_deps never flips [link.dep.*] order across build/test -p/test --deps/test (key=$k_build, ord_root=102, ord_a=1, ord_root_dev build=9 test=109) -> OK"
+
 echo "PASS (dep_cc_flags)"

@@ -3007,16 +3007,11 @@ fn drv_ws_node_test_plat_link(node : PkgNodeInput, os : String) -> LinkSpec {
 }
 
 ///|
-/// Appends the `[link.dep.<pkg>]`, `[link.dep.<pkg>.<os>]` and
-/// `[link.dep.<pkg>.<target>]` `cc_flags` that consumers declare for the
-/// package at topo index `target_k` (`<pkg>` is its declared name) to
-/// `user_cc_flags`. A consumer is any `active[k]` package that depends on it,
-/// directly or transitively through active packages, by `deps` edges, plus the
-/// `dev_deps` edges of the package at topo index `dev_root_k` only (the package
-/// under test; `-1` for a build, which follows no dev edge). Consumers apply in
-/// topo order, so the root package (last) overrides intermediate ones. Relative
-/// `-I` flags resolve against the consumer's directory. Returns `user_has_opt`,
-/// set once any appended flag is an optimization level.
+/// Appends `[link.dep.<pkg>]` / `.<os>` / `.<target>` `cc_flags` declared by
+/// consumers of `target_k` (`active[k]` packages reaching it through `deps`,
+/// plus `dev_root_k`'s `dev_deps` only; `-1` for a build). Re-sorts active
+/// nodes on that effective graph so unrelated `dev_deps` or caller order
+/// cannot invert overrides; relative `-I` resolves against the consumer dir.
 fn drv_cstub_append_dep_flags(
   nodes : Array[PkgNodeInput],
   topo_order : Array[Int],
@@ -3029,10 +3024,13 @@ fn drv_cstub_append_dep_flags(
   user_has_opt : Bool,
 ) -> Bool {
   let n = topo_order.length()
+  if !active[target_k] {
+    return user_has_opt
+  }
   let mut any = false
-  let mut k = target_k + 1
+  let mut k = 0
   while k < n {
-    if active[k] && nodes[topo_order[k]].link_dep_cc_flags.length() > 0 {
+    if k != target_k && active[k] && nodes[topo_order[k]].link_dep_cc_flags.length() > 0 {
       any = true
       break
     }
@@ -3042,55 +3040,76 @@ fn drv_cstub_append_dep_flags(
     return user_has_opt
   }
   let target = nodes[topo_order[target_k]]
-  let pkg = if target.declared_name.length() > 0 {
-    target.declared_name
-  } else {
-    target.name
-  }
-  let name_to_topo : Map[String, Int] = Map([])
-  let reach : Array[Bool] = []
+  let pkg = if target.declared_name.length() > 0 { target.declared_name } else { target.name }
+  let act_orig : Array[Int] = []
+  let act_names : Array[String] = []
+  let name_to_pos : Map[String, Int] = Map([])
   k = 0
   while k < n {
-    name_to_topo.set(nodes[topo_order[k]].name, k)
-    reach.push(false)
+    if active[k] {
+      let nm = nodes[topo_order[k]].name
+      name_to_pos.set(nm, act_orig.length())
+      act_orig.push(k)
+      act_names.push(nm)
+    }
     k = k + 1
   }
-  let mut has_opt = user_has_opt
-  k = target_k + 1
-  while k < n {
-    if !active[k] {
-      k = k + 1
-      continue
-    }
-    let owner = nodes[topo_order[k]]
-    let n_edges = owner.deps.length() + (if k == dev_root_k { owner.dev_deps.length() } else { 0 })
-    let mut hit = false
-    let mut e = 0
-    while !hit && e < n_edges {
-      let dn = if e < owner.deps.length() {
-        owner.deps[e]
-      } else {
-        owner.dev_deps[e - owner.deps.length()]
+  let m = act_orig.length()
+  let act_deps : Array[Array[String]] = []
+  let mut ai = 0
+  while ai < m {
+    let ok = act_orig[ai]
+    let owner = nodes[topo_order[ok]]
+    let edges : Array[String] = []
+    for dn in owner.deps {
+      if dn != owner.name && name_to_pos.contains(dn) {
+        edges.push(dn)
       }
-      match name_to_topo.get(dn) {
-        Some(d) =>
-          if d == target_k || (d < k && reach[d]) {
-            hit = true
-          }
+    }
+    if ok == dev_root_k {
+      for dn in owner.dev_deps {
+        if dn != owner.name && name_to_pos.contains(dn) {
+          edges.push(dn)
+        }
+      }
+    }
+    act_deps.push(edges)
+    ai = ai + 1
+  }
+  let eff_topo = topo_sort_packages(act_names, act_deps)
+  if eff_topo.diagnostics.length() > 0 || eff_topo.order.length() != m {
+    return user_has_opt
+  }
+  let reach : Array[Bool] = []
+  let mut tpos = 0
+  let mut p = 0
+  while p < m {
+    let aidx = eff_topo.order[p]
+    name_to_pos.set(act_names[aidx], p)
+    if act_orig[aidx] == target_k {
+      tpos = p
+    }
+    reach.push(false)
+    p = p + 1
+  }
+  let mut has_opt = user_has_opt
+  p = tpos + 1
+  while p < m {
+    let aidx = eff_topo.order[p]
+    let mut hit = false
+    for dn in act_deps[aidx] {
+      match name_to_pos.get(dn) {
+        Some(dp) => if dp == tpos || (dp < p && reach[dp]) { hit = true; break }
         None => ()
       }
-      e = e + 1
     }
-    reach[k] = hit
+    reach[p] = hit
     if hit {
-      has_opt = drv_cstub_append_flag_list(
-        owner.dir,
-        manifest_link_dep_flags(owner.link_dep_cc_flags, pkg, os, qbe_target),
-        user_cc_flags,
-        has_opt,
-      )
+      let owner = nodes[topo_order[act_orig[aidx]]]
+      let flags = manifest_link_dep_flags(owner.link_dep_cc_flags, pkg, os, qbe_target)
+      has_opt = drv_cstub_append_flag_list(owner.dir, flags, user_cc_flags, has_opt)
     }
-    k = k + 1
+    p = p + 1
   }
   has_opt
 }
