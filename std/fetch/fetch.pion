@@ -4,16 +4,16 @@
 ///| tunnels), `std/net` (readiness polling for plain-socket timeouts) and
 ///| `std/dial` (connect with a deadline).
 ///|
-///| One request per connection (`Connection: close`); absolute `http` and
-///| `https` URLs; any number of validated headers; `Bytes` or `String`
-///| bodies; redirects (301/302/303 turn into
-///| `GET` without a body, 307/308 keep both, credentials dropped across
-///| origins, loops refused); connect / total / read-idle timeouts reported as
-///| distinct errors; curl-style proxy environment (`use_env_proxy`) or an
-///| explicit proxy (`set_proxy`), or the system's settings (`use_system_proxy`),
-///| `CONNECT` for HTTPS; bounded-memory streaming to a callback or to a file
-///| (temporary file, then rename); and cancellation from another thread
-///| (`Abort`, `set_abort`).
+///| One request per connection (`Connection: close`), or several one after
+///| another on the same one (`Keep`, `set_keep`); absolute `http` and `https`
+///| URLs; any number of validated headers; `Bytes` or `String` bodies; redirects
+///| (301/302/303 turn into `GET` without a body, 307/308 keep both, credentials
+///| dropped across origins, loops refused); connect / total / read-idle timeouts
+///| reported as distinct errors; curl-style proxy environment (`use_env_proxy`)
+///| or an explicit proxy (`set_proxy`), or the system's settings
+///| (`use_system_proxy`), `CONNECT` for HTTPS; bounded-memory streaming to a
+///| callback or to a file (temporary file, then rename); and cancellation from
+///| another thread (`Abort`, `set_abort`).
 ///|
 ///| `request()` has the same defaults as `get` (plain HTTP allowed, redirects
 ///| followed, proxy environment read). `minimal()` is not an alias of it: HTTPS
@@ -76,9 +76,9 @@ pub struct Request {
   priv mut max_redirects : Int
   /// The redirect step, registered by `follow_redirects`.
   priv mut redirect : Option[(Hop, Int, String) -> Result[Unit, FetchError]]
-  /// Picks and opens the route through a proxy (`use_env_proxy` /
-  /// `set_proxy`); `None` from it means connect directly.
-  priv mut proxy : Option[(World, Url, Bool, Int, Deadline) -> Result[Option[Route], FetchError]]
+  /// Picks the proxy for a URL and connects through it (`use_env_proxy` /
+  /// `set_proxy` / `use_system_proxy`).
+  priv mut proxy : Option[ProxyOps]
   /// Opens a plain TCP connection (`allow_http`).
   priv mut plain : Option[(World, String, Int, Deadline, Int, ErrorKind) -> Result[Conn, FetchError]]
   /// What to do with the body of the final response: open its sink from
@@ -90,6 +90,8 @@ pub struct Request {
   priv mut coded : Option[(Request, http::ResponseHead, Headers, Hop, Int64, (Int, Int64) -> Result[Sink, FetchError]) -> Result[Sink, FetchError]]
   /// The cancellation handle and its blocking waits (`set_abort`).
   priv mut abort : Option[AbortOps]
+  /// The connections it may take and leave open (`set_keep`).
+  priv mut keep : Option[KeepOps]
 }
 
 /// The final response. `headers` keeps wire order, case and repeated names;
@@ -303,6 +305,7 @@ pub fn minimal(method : String, url : String) -> Request {
     plain: None,
     coded: None,
     abort: None,
+    keep: None,
   }
 }
 
@@ -332,26 +335,26 @@ pub fn follow_redirects(req : Request, max : Int) -> Unit {
 /// (see `proxy_from_env_impl`). Without it (or `set_proxy`) the environment is
 /// ignored.
 pub fn use_env_proxy(req : Request) -> Unit {
-  req.proxy = Some(
-    fn(w : World, u : Url, verify : Bool, cto : Int, d : Deadline) -> Result[Option[Route], FetchError] {
-      match lift(proxy_from_env_impl(u, fn(k : String) -> Option[String] { env_get(w, k) }), ErrorKind::Proxy)? {
-        Some(px) => Ok(Some(route_via(w, u, px, verify, cto, d)?))
-        None => Ok(None)
-      }
+  req.proxy = Some(ProxyOps::{
+    pick: fn(w : World, u : Url, d : Deadline) -> Result[Option[Url], FetchError] {
+      let _ = d
+      lift(proxy_from_env_impl(u, fn(k : String) -> Option[String] { env_get(w, k) }), ErrorKind::Proxy)
     },
-  )
+    open: route_via,
+  })
 }
 
 /// Always goes through the proxy URL (HTTP, HTTPS, SOCKS5 or SOCKS5h).
 /// An HTTPS proxy relays HTTP origins and returns a Proxy error for HTTPS
 /// origins, which require nested TLS. Proxy URLs are checked at send time.
 pub fn set_proxy(req : Request, url : String) -> Unit {
-  req.proxy = Some(
-    fn(w : World, u : Url, verify : Bool, cto : Int, d : Deadline) -> Result[Option[Route], FetchError] {
-      let px = lift(parse_proxy_url(url), ErrorKind::Proxy)?
-      Ok(Some(route_via(w, u, px, verify, cto, d)?))
+  req.proxy = Some(ProxyOps::{
+    pick: fn(w : World, u : Url, d : Deadline) -> Result[Option[Url], FetchError] {
+      let _ = (w, u, d)
+      Ok(Some(lift(parse_proxy_url(url), ErrorKind::Proxy)?))
     },
-  )
+    open: route_via,
+  })
 }
 
 /// Connects directly again, ignoring the environment (undoes `use_env_proxy`
@@ -588,6 +591,20 @@ pub fn format_request_head_impl(
   absolute_form : Bool,
   proxy_auth : String,
 ) -> String {
+  request_head(method, u, h, body_len, absolute_form, proxy_auth, false)
+}
+
+/// The request head; `keep` leaves the connection open after the response,
+/// as HTTP/1.1 does when nobody says `Connection: close`.
+fn request_head(
+  method : String,
+  u : Url,
+  h : Headers,
+  body_len : Int,
+  absolute_form : Bool,
+  proxy_auth : String,
+  keep : Bool,
+) -> String {
   let sb = StringBuilder()
   sb.write_string(method)
   sb.write_string(" ")
@@ -622,7 +639,7 @@ pub fn format_request_head_impl(
     sb.write_string(body_len.to_string())
     sb.write_string("\r\n")
   }
-  sb.write_string("Connection: close\r\n\r\n")
+  sb.write_string(if keep { "\r\n" } else { "Connection: close\r\n\r\n" })
   sb.to_string()
 }
 
@@ -719,13 +736,27 @@ enum Chunk {
   Eof
 }
 
-/// A connection opened through a proxy: `absolute` when the request target is
-/// written in absolute form (plain HTTP through the proxy), with the
-/// `Proxy-Authorization` value to send then.
+/// A connection a request goes over: `absolute` when the request target is
+/// written in absolute form (plain HTTP through a proxy), with the
+/// `Proxy-Authorization` value to send then. With `set_keep`, `key` names the
+/// place it leads to and `again` says that the next request can take it.
 struct Route {
   conn : Conn
   absolute : Bool
   pauth : String
+  key : String
+  mut again : Bool
+}
+
+fn route_new(conn : Conn, absolute : Bool, pauth : String) -> Route {
+  Route::{ conn, absolute, pauth, key: "", again: false }
+}
+
+/// A proxy setting: which proxy takes the requests for a URL (`None`:
+/// connect directly), and the connection through it (`route_via`).
+struct ProxyOps {
+  pick : (World, Url, Deadline) -> Result[Option[Url], FetchError]
+  open : (World, Url, Url, Bool, Int, Deadline) -> Result[Route, FetchError]
 }
 
 /// A plain socket in non-blocking mode with a poller for the timeouts: its
@@ -968,11 +999,10 @@ fn tls_write(w : World, t : tls::TlsConn, head : String, body : Bytes, d : Deadl
   if rem == 0 {
     return Err(total_expired(d))
   }
-  if rem > 0 {
-    match tls::tls_set_timeout(w, t, 0, rem) {
-      Ok(_) => ()
-      Err(e) => return Err(ferr(ErrorKind::Tls, e))
-    }
+  // (also without a limit: an earlier request's would still be set)
+  match tls::tls_set_timeout(w, t, 0, if rem > 0 { rem } else { 0 }) {
+    Ok(_) => ()
+    Err(e) => return Err(ferr(ErrorKind::Tls, e))
   }
   let all = if body.length() > 0 && body.length() <= 65536 {
     head + body.to_string()
@@ -1174,13 +1204,13 @@ fn proxy_auth_value(proxy : Url) -> String {
 /// Opens a forward connection or a tunnel according to the proxy protocol.
 fn route_via(w : World, u : Url, proxy : Url, verify : Bool, cto : Int, d : Deadline) -> Result[Route, FetchError] {
   if proxy.scheme == "socks5" || proxy.scheme == "socks5h" {
-    return Ok(Route::{ conn: tunnel_open(w, u, proxy, verify, cto, d, true)?, absolute: false, pauth: "" })
+    return Ok(route_new(tunnel_open(w, u, proxy, verify, cto, d, true)?, false, ""))
   }
   if u.scheme == "https" {
     if proxy.scheme == "https" {
       return Err(ferr(ErrorKind::Proxy, "an HTTPS origin through an HTTPS proxy requires nested TLS"))
     }
-    return Ok(Route::{ conn: tunnel_open(w, u, proxy, verify, cto, d, false)?, absolute: false, pauth: "" })
+    return Ok(route_new(tunnel_open(w, u, proxy, verify, cto, d, false)?, false, ""))
   }
   let c = if proxy.scheme == "https" {
     match tls_open(w, proxy, verify, cto, d) {
@@ -1190,7 +1220,7 @@ fn route_via(w : World, u : Url, proxy : Url, verify : Bool, cto : Int, d : Dead
   } else {
     plain_open(w, proxy.host, proxy.port, d, cto, ErrorKind::Proxy)?
   }
-  Ok(Route::{ conn: c, absolute: true, pauth: proxy_auth_value(proxy) })
+  Ok(route_new(c, true, proxy_auth_value(proxy)))
 }
 
 /// The TCP connection, proxy negotiation and any TLS handshake inside the
@@ -1460,10 +1490,12 @@ fn memory_sink(max_body : Int64, total : Int64) -> Result[Sink, FetchError] {
   })
 }
 
-/// Reads the body delimited by `fr` from `rest` and the connection into `s`;
-/// the count of bytes received.
-fn read_body(c : Conn, d : Deadline, fr : Framing, rest : String, s : Sink, total : Int64) -> Result[Int64, FetchError] {
+/// Reads the body delimited by `fr` from `rest` and the connection into `s`:
+/// the count of bytes received, and whether the connection is right behind
+/// the response now (it ended by its own framing and nothing came after it).
+fn read_body(c : Conn, d : Deadline, fr : Framing, rest : String, s : Sink, total : Int64) -> Result[(Int64, Bool), FetchError] {
   let mut received = 0L
+  let mut over = rest.length() == 0
   let put = fn(data : String) -> Result[Unit, FetchError] {
     if data.length() > 0 {
       received = received + data.length().to_int64()
@@ -1482,7 +1514,8 @@ fn read_body(c : Conn, d : Deadline, fr : Framing, rest : String, s : Sink, tota
       while left > 0L {
         if pend.length() > 0 {
           let take = if pend.length().to_int64() > left { left.to_int() } else { pend.length() }
-          put(if take == pend.length() { pend } else { pend.slice(0, take) })?
+          over = take == pend.length()
+          put(if over { pend } else { pend.slice(0, take) })?
           left = left - take.to_int64()
         }
         if left > 0L {
@@ -1505,13 +1538,14 @@ fn read_body(c : Conn, d : Deadline, fr : Framing, rest : String, s : Sink, tota
       let out = StringBuilder()
       let mut pend = rest
       while true {
-        let (st, _) = http::chunked_decoder_feed(dec, pend, 0, out)
+        let (st, used) = http::chunked_decoder_feed(dec, pend, 0, out)
         if out.length() > 0 {
           let data = out.to_string()
           out.reset()
           put(data)?
         }
         if st == 1 {
+          over = used == pend.length()
           break
         }
         if st < 0 {
@@ -1524,6 +1558,7 @@ fn read_body(c : Conn, d : Deadline, fr : Framing, rest : String, s : Sink, tota
       }
     }
     Framing::UntilClose => {
+      over = false
       put(rest)?
       while true {
         match (c.read)(d)? {
@@ -1538,7 +1573,7 @@ fn read_body(c : Conn, d : Deadline, fr : Framing, rest : String, s : Sink, tota
   if aborting(d) {
     return Err(total_expired(d))
   }
-  Ok(received)
+  Ok((received, over))
 }
 
 // ---------------------------------------------------------------- the exchange
@@ -1623,10 +1658,9 @@ fn validate(req : Request) -> Result[Unit, FetchError] {
   Ok(())
 }
 
-/// Opens the connection for `u`: the proxy route when one was registered and
-/// picks one, else TLS for `https` or the registered plain connection for
-/// `http` (refused before any connection without `allow_http`).
-fn open_route(w : World, req : Request, u : Url, d : Deadline) -> Result[Route, FetchError] {
+/// What refuses `u` before any connection: `std/tls`'s own checks for
+/// `https`, plain `http` without `allow_http`, a cancelled request.
+fn check_route(req : Request, u : Url, d : Deadline) -> Result[Unit, FetchError] {
   if u.scheme == "https" {
     // std/tls's checks before any DNS or TCP: a host it would refuse (an
     // ambiguous numeric name such as `127.1`, a zone id, ...) is an invalid
@@ -1648,19 +1682,35 @@ fn open_route(w : World, req : Request, u : Url, d : Deadline) -> Result[Route, 
   if aborting(d) {
     return Err(total_expired(d))
   }
+  Ok(())
+}
+
+/// The proxy for `u`, when a setting was registered and picks one.
+fn pick_proxy(w : World, req : Request, u : Url, d : Deadline) -> Result[Option[Url], FetchError] {
   match req.proxy {
-    Some(pick) =>
-    match pick(w, u, req.tls.verify_cert, req.connect_timeout_ms, d)? {
-      Some(r) => return Ok(r)
-      None => ()
-    }
-    None => ()
+    Some(p) => (p.pick)(w, u, d)
+    None => Ok(None)
+  }
+}
+
+/// Opens a connection for `u`: through the proxy `via`, else TLS for `https`
+/// or the registered plain connection for `http`.
+fn connect_route(w : World, req : Request, u : Url, via : Option[Url], d : Deadline) -> Result[Route, FetchError] {
+  match (req.proxy, via) {
+    (Some(p), Some(px)) => return (p.open)(w, u, px, req.tls.verify_cert, req.connect_timeout_ms, d)
+    _ => ()
   }
   let c = match req.plain {
     Some(open) if u.scheme == "http" => open(w, u.host, u.port, d, req.connect_timeout_ms, ErrorKind::Connect)?
     _ => tls_open(w, u, req.tls.verify_cert, req.connect_timeout_ms, d)?
   }
-  Ok(Route::{ conn: c, absolute: false, pauth: "" })
+  Ok(route_new(c, false, ""))
+}
+
+/// The connection for one request of its own.
+fn open_route(w : World, req : Request, u : Url, d : Deadline) -> Result[Route, FetchError] {
+  check_route(req, u, d)?
+  connect_route(w, req, u, pick_proxy(w, req, u, d)?, d)
 }
 
 /// Runs the request (with the redirects `follow_redirects` allows) and hands
@@ -1675,9 +1725,15 @@ fn perform(w : World, req : Request, open_sink : (Int, Int64) -> Result[Sink, Fe
   }
   let hop = Hop::{ u: u0, method: req.method, body: req.body, h: h, visited: [], hops: 0, max: req.max_redirects }
   while true {
-    let route = open_route(w, req, hop.u, d)?
+    let route = match req.keep {
+      Some(k) => (k.open)(w, req, hop.u, d)?
+      None => open_route(w, req, hop.u, d)?
+    }
     let r = one_hop(req, hop, route, d, open_sink)
-    (route.conn.close)()
+    match req.keep {
+      Some(k) => (k.done)(route)
+      None => (route.conn.close)()
+    }
     match r? {
       Some(resp) => return Ok(resp)
       None => () // redirected: `hop` holds the next request
@@ -1687,7 +1743,7 @@ fn perform(w : World, req : Request, open_sink : (Int, Int64) -> Result[Sink, Fe
 }
 
 /// One request over `route`: the response, or `None` after a redirect step.
-/// The caller closes the connection.
+/// The caller closes the connection, or keeps it (`route.again`).
 fn one_hop(
   req : Request,
   hop : Hop,
@@ -1696,7 +1752,7 @@ fn one_hop(
   open_sink : (Int, Int64) -> Result[Sink, FetchError],
 ) -> Result[Option[Response], FetchError] {
   let c = route.conn
-  let head = format_request_head_impl(hop.method, hop.u, hop.h, hop.body.length(), route.absolute, route.pauth)
+  let head = request_head(hop.method, hop.u, hop.h, hop.body.length(), route.absolute, route.pauth, req.keep is Some(_))
   let (rh, rest) = exchange(c, d, head, hop.body)?
   let rhdrs = headers_from(rh.names, rh.values)
   match req.redirect {
@@ -1724,9 +1780,15 @@ fn one_hop(
   }
   let s = opened?
   let done = match read_body(c, d, fr, rest, s, total) {
-    Ok(n) =>
+    Ok((n, over)) =>
     match (s.finish)() {
-      Ok(_) => Ok(n)
+      Ok(_) => {
+        match req.keep {
+          Some(k) => route.again = over && (k.stays)(rh, rhdrs)
+          None => ()
+        }
+        Ok(n)
+      }
       Err(e) => Err(e)
     }
     Err(e) => Err(e)

@@ -1,0 +1,261 @@
+///| Connections left open between requests (`Keep`), without a network: which
+///| responses leave their connection fit for another request, and which waiting
+///| connection a request takes.
+
+import "http"
+
+fn keep_check(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic(msg)
+  }
+}
+
+/// A connection that answers `pieces` one read at a time and then stays
+/// silent (`""`: has ended, `"-"`: silent for one read), writing what it is
+/// told to `log` as `<name>...`.
+fn kept_conn(name : String, pieces : Array[String], log : StringBuilder) -> Conn {
+  let reads = AtomicInt::new(0)
+  Conn::{
+    fd: -1,
+    read: fn(d : Deadline) -> Result[Chunk, FetchError] {
+      let i = reads.fetch_add(1)
+      if i >= pieces.length() || pieces[i] == "-" {
+        let (_, idle) = read_budget(d)?
+        return Err(read_timed_out(d, idle))
+      }
+      if pieces[i] == "" { Ok(Chunk::Eof) } else { Ok(Chunk::Data(pieces[i])) }
+    },
+    write: fn(head : String, body : Bytes, d : Deadline) -> Result[Unit, FetchError] {
+      let _ = (body, d)
+      log.write_string(name + ">" + head)
+      Ok(())
+    },
+    close: fn() -> Unit { log.write_string(name + " closed;") },
+  }
+}
+
+/// Sends one request with a `Keep` over a connection answering `pieces`:
+/// whether the connection is fit for the next one, or the error.
+fn fit(method : String, pieces : Array[String]) -> String {
+  let req = minimal(method, "https://a.example/x")
+  set_keep(req, keep_new(0))
+  let hop = Hop::{ u: parse_or_panic(req.url), method: req.method, body: req.body, h: headers_new(), visited: [], hops: 0, max: 0 }
+  let route = route_new(kept_conn("c", pieces, StringBuilder()), false, "")
+  match one_hop(req, hop, route, deadline_new(0, 0, None), fn(status : Int, total : Int64) -> Result[Sink, FetchError] {
+    let _ = status
+    memory_sink(1000L, total)
+  }) {
+    Ok(_) => if route.again { "fit" } else { "not" }
+    Err(e) => "err " + (if route.again { "fit" } else { "not" }) + " " + kind_name(e.kind)
+  }
+}
+
+fn parse_or_panic(url : String) -> Url {
+  match parse_url(url) {
+    Ok(u) => u
+    Err(e) => panic(url + ": " + e)
+  }
+}
+
+test "keep: a connection is fit for another request when the response ended by itself and nothing came after it" {
+  let ok = "HTTP/1.1 200 OK\r\n"
+  let cases : Array[(String, Array[String], String, String)] = [
+    ("GET", [ok + "Content-Length: 3\r\n\r\nabc"], "fit", "head and body in one read"),
+    ("GET", [ok + "Content-Length: 3\r\n\r\n", "a", "bc"], "fit", "body in pieces"),
+    ("GET", [ok + "Content-Length: 0\r\n\r\n"], "fit", "empty body"),
+    ("GET", [ok + "Content-Length: 3\r\n\r\nabcH"], "not", "a byte after the body"),
+    ("GET", [ok + "Content-Length: 3\r\n\r\na", "bcH"], "not", "a byte after the body, in a later read"),
+    ("GET", [ok + "Content-Length: 0\r\n\r\nH"], "not", "a byte after an empty body"),
+    ("GET", [ok + "Transfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n"], "fit", "chunks"),
+    ("GET", [ok + "Transfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n", "X-T: t\r\n\r", "\n"], "fit", "chunks and a trailer in pieces"),
+    ("GET", [ok + "Transfer-Encoding: chunked\r\n\r\n0\r\n\r\nH"], "not", "a byte after the last chunk"),
+    ("GET", ["HTTP/1.1 204 No Content\r\n\r\n"], "fit", "204"),
+    ("GET", ["HTTP/1.1 304 Not Modified\r\nContent-Length: 9\r\n\r\n"], "fit", "304 with the length of what it stands for"),
+    ("GET", ["HTTP/1.1 204 No Content\r\n\r\nH"], "not", "a byte after 204"),
+    ("HEAD", [ok + "Content-Length: 9\r\n\r\n"], "fit", "HEAD"),
+    ("GET", ["HTTP/1.1 100 Continue\r\n\r\n" + ok + "Content-Length: 1\r\n\r\na"], "fit", "after an interim response"),
+    ("GET", ["HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\n\r\nno"], "fit", "an error status is a response like any other"),
+    ("GET", ["HTTP/1.1 302 Found\r\nLocation: /y\r\nContent-Length: 0\r\n\r\n"], "fit", "a redirect that is not followed"),
+    ("GET", [ok + "\r\nabc", ""], "not", "a body until the server closes"),
+    ("GET", [ok + "Transfer-Encoding: gzip\r\n\r\nabc", ""], "not", "a coding without chunks: until the server closes"),
+    ("GET", [ok + "Connection: close\r\nContent-Length: 1\r\n\r\na"], "not", "Connection: close"),
+    ("GET", [ok + "connection: x, Close\r\nContent-Length: 1\r\n\r\na"], "not", "close among others, in any case"),
+    ("GET", [ok + "Connection: x\r\nConnection: close\r\nContent-Length: 1\r\n\r\na"], "not", "close in a second field"),
+    ("GET", [ok + "Connection: x\r\nProxy-Connection: close\r\nContent-Length: 1\r\n\r\na"], "not", "Proxy-Connection: close"),
+    ("GET", [ok + "Connection: keep-alive\r\nContent-Length: 1\r\n\r\na"], "fit", "Connection: keep-alive"),
+    ("GET", ["HTTP/1.0 200 OK\r\nContent-Length: 1\r\n\r\na"], "not", "HTTP/1.0"),
+    ("GET", [ok + "Content-Length: 3\r\n\r\nab", ""], "err not protocol", "cut off"),
+    ("GET", [ok + "Content-Length: 2000\r\n\r\n"], "err not body_too_large", "refused for its length"),
+  ]
+  for c in cases {
+    let (method, pieces, want, what) = c
+    let got = fit(method, pieces)
+    keep_check(got == want, what + ": " + got + ", want " + want)
+  }
+}
+
+test "keep: a followed redirect leaves nothing behind" {
+  let req = minimal("GET", "https://a.example/x")
+  follow_redirects(req, 4)
+  set_keep(req, keep_new(0))
+  let hop = Hop::{ u: parse_or_panic(req.url), method: "GET", body: req.body, h: headers_new(), visited: [], hops: 0, max: 4 }
+  let route = route_new(kept_conn("c", ["HTTP/1.1 302 Found\r\nLocation: /y\r\nContent-Length: 0\r\n\r\n"], StringBuilder()), false, "")
+  match one_hop(req, hop, route, deadline_new(0, 0, None), fn(status : Int, total : Int64) -> Result[Sink, FetchError] {
+    let _ = status
+    memory_sink(1000L, total)
+  }) {
+    Ok(None) => keep_check(!route.again, "its body was not read")
+    Ok(Some(_)) => panic("followed")
+    Err(e) => panic(e.to_string())
+  }
+}
+
+test "keep: a body that could not be put away leaves nothing behind" {
+  let req = minimal("GET", "https://a.example/x")
+  set_keep(req, keep_new(0))
+  for fails in [false, true] {
+    let hop = Hop::{ u: parse_or_panic(req.url), method: "GET", body: req.body, h: headers_new(), visited: [], hops: 0, max: 0 }
+    let route = route_new(kept_conn("c", ["HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\na"], StringBuilder()), false, "")
+    let r = one_hop(req, hop, route, deadline_new(0, 0, None), fn(status : Int, total : Int64) -> Result[Sink, FetchError] {
+      let _ = status
+      let s = memory_sink(1000L, total)?
+      Ok(if fails { Sink::{ ..s, finish: fn() -> Result[Unit, FetchError] { Err(ferr(ErrorKind::Io, "no room")) } } } else { s })
+    })
+    keep_check(r is Err(_) == fails && route.again == !fails, if fails { "it failed at the end" } else { "it went well" })
+  }
+}
+
+test "keep: the request asks the server to close only without a Keep" {
+  let u = parse_or_panic("https://a.example/x")
+  let start = "GET /x HTTP/1.1\r\nHost: a.example\r\nUser-Agent: pion-fetch/0.1\r\nAccept: */*\r\n"
+  keep_check(request_head("GET", u, headers_new(), 0, false, "", false) == start + "Connection: close\r\n\r\n", "one request")
+  keep_check(request_head("GET", u, headers_new(), 0, false, "", true) == start + "\r\n", "more may follow")
+  let log = StringBuilder()
+  let req = minimal("GET", "https://a.example/x")
+  set_keep(req, keep_new(0))
+  let hop = Hop::{ u, method: "GET", body: req.body, h: headers_new(), visited: [], hops: 0, max: 0 }
+  let _ = one_hop(req, hop, route_new(kept_conn("c", ["HTTP/1.1 204 No Content\r\n\r\n"], log), false, ""), deadline_new(0, 0, None), fn(status : Int, total : Int64) -> Result[Sink, FetchError] {
+    let _ = status
+    memory_sink(1000L, total)
+  })
+  keep_check(log.to_string() == "c>" + start + "\r\n", log.to_string())
+}
+
+/// Leaves a connection to `key` in `k` that has waited for `ms` and answers
+/// `pieces` when it is read again.
+fn leave(k : Keep, name : String, key : String, pieces : Array[String], log : StringBuilder, ms : Int) -> Unit {
+  let reads = ["-"]
+  for p in pieces {
+    reads.push(p)
+  }
+  let r = Route::{ ..route_new(kept_conn(name, reads, log), false, ""), key }
+  r.again = true
+  keep_done(k, r)
+  let last = k.waiting.length() - 1
+  k.waiting[last] = Kept::{ ..k.waiting[last], since_us: k.waiting[last].since_us - ms.to_int64() * 1000L }
+}
+
+/// The name of the connection a request to `key` takes (it is closed at
+/// once, so its name is the last one closed), `new` when it has to connect.
+fn taken(k : Keep, key : String, log : StringBuilder) -> String {
+  log.reset()
+  match keep_take(k, key) {
+    Some(r) => {
+      keep_check(!r.again, "taken, it is not yet fit for another")
+      let before = log.to_string()
+      log.reset()
+      (r.conn.close)()
+      before + "took " + log.to_string()
+    }
+    None => log.to_string() + "new"
+  }
+}
+
+test "keep: a request takes the last connection left for the same place" {
+  let log = StringBuilder()
+  let k = keep_new(0)
+  keep_check(taken(k, "a", log) == "new", "nothing waits")
+  leave(k, "1", "a", [], log, 0)
+  leave(k, "2", "b", [], log, 0)
+  leave(k, "3", "a", [], log, 0)
+  keep_check(taken(k, "c", log) == "new", "none for c")
+  keep_check(taken(k, "a", log) == "took 3 closed;", "the last one for a: " + log.to_string())
+  keep_check(taken(k, "a", log) == "took 1 closed;", "then the one before")
+  keep_check(taken(k, "a", log) == "new", "then none")
+  keep_check(taken(k, "b", log) == "took 2 closed;", "b was not touched")
+}
+
+test "keep: a connection that ended, failed or spoke while it waited is closed" {
+  let log = StringBuilder()
+  let k = keep_new(0)
+  leave(k, "good", "a", [], log, 0)
+  leave(k, "ended", "a", [""], log, 0)
+  leave(k, "spoke", "a", ["HTTP/1.1 408 Request Timeout\r\n\r\n"], log, 0)
+  keep_check(taken(k, "a", log) == "spoke closed;ended closed;took good closed;", log.to_string())
+  leave(k, "ended", "a", [""], log, 0)
+  keep_check(taken(k, "a", log) == "ended closed;new", "none is left")
+}
+
+test "keep: a connection that waited too long is closed, for whatever place" {
+  let log = StringBuilder()
+  let k = keep_new(1000)
+  leave(k, "old-b", "b", [], log, 5000)
+  leave(k, "old-a", "a", [], log, 1500)
+  leave(k, "young-a", "a", [], log, 200)
+  keep_check(taken(k, "a", log) == "old-b closed;old-a closed;took young-a closed;", log.to_string())
+  let always = keep_new(0)
+  leave(always, "old", "a", [], log, 100000000)
+  keep_check(taken(always, "a", log) == "took old closed;", "no limit")
+}
+
+test "keep: at most MAX_KEPT wait, and keep_close closes them all" {
+  let log = StringBuilder()
+  let k = keep_new(0)
+  for i in 0..MAX_KEPT + 2 {
+    leave(k, i.to_string(), "a", [], log, 0)
+  }
+  keep_check(log.to_string() == "0 closed;1 closed;", "the first ones go: " + log.to_string())
+  log.reset()
+  keep_close(k)
+  keep_check(log.to_string() == "2 closed;3 closed;4 closed;5 closed;6 closed;7 closed;8 closed;9 closed;", log.to_string())
+  keep_check(taken(k, "a", log) == "new", "nothing waits")
+  log.reset()
+  keep_done(k, route_new(kept_conn("unfit", [], log), false, ""))
+  let ended = route_new(kept_conn("ended", [""], log), false, "")
+  ended.again = true
+  keep_done(k, ended)
+  keep_check(log.to_string() == "unfit closed;ended closed;" && k.waiting.length() == 0, "one that is not fit, or has ended, does not wait")
+}
+
+test "keep: what tells two places apart" {
+  let base = parse_or_panic("https://a.example/x")
+  let px = fn(url : String) -> Option[Url] {
+    match parse_proxy_url(url) {
+      Ok(u) => Some(u)
+      Err(e) => panic(url + ": " + e)
+    }
+  }
+  let key = keep_key(base, None, true)
+  keep_check(keep_key(parse_or_panic("https://a.example:443/other?q=1"), None, true) == key, "path, query and the usual port do not")
+  keep_check(keep_key(parse_or_panic("https://u:p@a.example/x"), None, true) == key, "nor do credentials for the server, sent with each request")
+  let others = [
+    keep_key(parse_or_panic("https://b.example/x"), None, true),
+    keep_key(parse_or_panic("https://a.example:444/x"), None, true),
+    keep_key(parse_or_panic("http://a.example/x"), None, true),
+    keep_key(parse_or_panic("http://a.example:443/x"), None, true),
+    keep_key(base, None, false),
+    keep_key(base, px("http://p.example:8080"), true),
+    keep_key(base, px("http://p.example:8080"), false),
+    keep_key(base, px("http://p.example:8081"), true),
+    keep_key(base, px("socks5://p.example:8080"), true),
+    keep_key(base, px("http://u:p@p.example:8080"), true),
+    keep_key(base, px("http://up:@p.example:8080"), true),
+    keep_key(base, px("http://u:q@p.example:8080"), true),
+  ]
+  for i in 0..others.length() {
+    keep_check(others[i] != key, "differs from the first: " + others[i])
+    for j in 0..i {
+      keep_check(others[i] != others[j], others[i] + " twice")
+    }
+  }
+}

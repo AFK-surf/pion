@@ -6856,12 +6856,13 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
     **`follow_redirects(req, max)`** follows up to `max` redirects (a negative `max` is `InvalidRequest` at `send`), **`no_redirects(req)`** returns `3xx` responses;
     **`use_env_proxy(req)`** reads the proxy environment, **`use_system_proxy(req)`** the environment and then the operating system's settings, **`resolve_system_proxy(w, url)`** returns that selection without opening a connection, **`set_proxy(req, url)`** always uses that proxy, **`no_proxy(req)`** connects directly;
     **`accept_gzip(req, max)`** asks for gzip and decodes it (see **Content codings**);
-    **`set_abort(req, a)`** lets another thread cancel the request, **`clear_abort(req)`** detaches it (see **Cancellation**).
+    **`set_abort(req, a)`** lets another thread cancel the request, **`clear_abort(req)`** detaches it (see **Cancellation**);
+    **`set_keep(req, k)`** lets requests one after another share a connection (see **Kept connections**).
     A redirect from `https` to `http` is followed when `http://` is allowed (as `request` does), with no downgrade check.
     Other mutable fields: `method`, `url`, `headers`, `body : Bytes`, `connect_timeout_ms`, `timeout_ms`, `read_timeout_ms` (all `0` = none), `tls : tls::TlsConfig` (only `verify_cert` is used, default `true`;
     no ALPN is offered because the client speaks HTTP/1.1 only;
     its timeouts are ignored in favour of the request's) and `max_body_bytes : Int64 = 64 MiB` (`DEFAULT_MAX_BODY_BYTES`). `set_header`, `set_body`, `set_body_string`, `bearer(token)`, `set_bearer`, `set_basic_auth` (`Result[Unit, FetchError]` where they validate). Sending validates the method (`token`), the URL and every header;
-    `Content-Length`, `Transfer-Encoding`, `Connection`, `Proxy-Connection`, `Keep-Alive`, `TE`, `Upgrade`, `Trailer` and `Proxy-Authorization` (proxy credentials go in the proxy URL) are written by the client and setting them is `InvalidHeader`, as is more than one `Host` (a caller may set one to override the URL's). The request is `METHOD target HTTP/1.1`, `Host` (unless the caller set one), the caller's headers in order, `User-Agent: pion-fetch/0.1` and `Accept: */*` unless set, `Content-Length` when the body is non-empty or the method is `POST` / `PUT` / `PATCH`, and `Connection: close`: one request per connection, and no `Accept-Encoding` unless the caller or `accept_gzip` added one (see **Content codings**).
+    `Content-Length`, `Transfer-Encoding`, `Connection`, `Proxy-Connection`, `Keep-Alive`, `TE`, `Upgrade`, `Trailer` and `Proxy-Authorization` (proxy credentials go in the proxy URL) are written by the client and setting them is `InvalidHeader`, as is more than one `Host` (a caller may set one to override the URL's). The request is `METHOD target HTTP/1.1`, `Host` (unless the caller set one), the caller's headers in order, `User-Agent: pion-fetch/0.1` and `Accept: */*` unless set, `Content-Length` when the body is non-empty or the method is `POST` / `PUT` / `PATCH`, and `Connection: close` (one request per connection) unless `set_keep` was called, and no `Accept-Encoding` unless the caller or `accept_gzip` added one (see **Content codings**).
     URL userinfo becomes `Authorization: Basic base64(user:password)` unless the caller set `Authorization`. `format_request_head_impl` is the pure formatter.
   - **Responses**: `Response { status, status_text, headers : Headers, body : Bytes, url, redirects, received : Int64 }`: `headers` keep wire order, case and repeated fields (`Set-Cookie`);
     `url` is the final URL without userinfo;
@@ -6919,6 +6920,17 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
     `resolve_system_proxy(w, url) -> Result[Option[Url], FetchError]` applies the same selection, including the 5 s automatic-configuration cap.
     It returns `Ok(Some(proxy))` or `Ok(None)` for a direct connection and reports malformed origin URLs as `InvalidUrl`.
     `system_proxy_impl(url, settings)` and `proxy_from_system_impl(url, env, system)` are the pure selections.
+  - **Kept connections** (`set_keep`): `keep_new(max_idle_ms) -> Keep` holds the connections that requests with `set_keep(req, k)` leave open for the next one, which saves it the TCP connect and the TLS handshake.
+    A connection is taken only for the same scheme, host and port, the same proxy (with its credentials) or none, and the same `verify_cert`, the one that came back last first.
+    One that waited for more than `max_idle_ms` (`<= 0`: no limit) is closed instead, and so is one on which the server hung up or said anything: a read of 1 ms must find nothing when it is left there, and again before it is used.
+    A connection is left there when the response ended by its own length or chunks with nothing after it, is HTTP/1.1 and has no `close` in its `Connection` or `Proxy-Connection` fields.
+    After an error, a redirect that is followed or a body that runs until the server closes, it is closed.
+    At most 8 wait in one `Keep`, and the one that waited longest makes room.
+    No request is ever sent twice by this: a server can close a connection in the moment the next request is on its way, and that request then fails as on any connection that is lost (`Protocol` or `Io`), since only the caller knows whether it may be repeated.
+    The time limits and the `Abort` are those of the request being made, not of the one that opened the connection.
+    A `Keep` is not `Send`: it serves the requests of one thread.
+    `keep_close(k)` closes what waits, and nothing else does before the program ends.
+    A program that never calls `set_keep` links none of this (gated by `std/fetch/size/check_size.py`).
   - **Streaming**: `send(w, req)` reads the body into memory up to `max_body_bytes`, and never more than 2,147,483,631 bytes, what a body in memory can hold (a larger `Content-Length` fails before reading, a chunked or until-close body as soon as it passes the cap: `BodyTooLarge`;
     `accept_gzip`'s `max` is held to the same bound for a body decoded into memory). `send_stream(w, req, on_chunk : (Bytes) -> Result[Unit, String])` hands the final body over in pieces of at most 64 KiB (`body` stays empty;
     an `Err` from `on_chunk` stops the transfer with `Aborted` carrying its message).
