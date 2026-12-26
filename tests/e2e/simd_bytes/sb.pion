@@ -69,6 +69,18 @@ fn ref_find_as2(b : Bytes, s : Int, e : Int, c0 : Int, c1 : Int) -> Int {
   -1
 }
 
+fn ref_find_co2(b : Bytes, s : Int, e : Int, c0 : Int, c1 : Int) -> Int {
+  let mut i = s
+  while i < e {
+    let v = b[i].to_int()
+    if v < 32 || v == (c0 & 255) || v == (c1 & 255) {
+      return i
+    }
+    i = i + 1
+  }
+  -1
+}
+
 fn ref_sub(b : Bytes, s : Int, e : Int, nd : Bytes) -> Int {
   let m = nd.length()
   if m == 0 {
@@ -426,6 +438,9 @@ fn main(world : World) -> Unit {
           let was2 = ref_find_as2(hay, s, e, c, c2)
           let gas2b = simd_find_ascii_special2_bytes(hay, s, e, c, c2)
           if gas2b != was2 { fail("find_ascii_special2_bytes", gas2b, was2, n, 2) }
+          let wco2 = ref_find_co2(hay, s, e, c, c2)
+          let gco2b = simd_find_ctrl_or2_bytes(hay, s, e, c, c2)
+          if gco2b != wco2 { fail("find_ctrl_or2_bytes", gco2b, wco2, n, 2) }
           if alpha < 2 {
             let g3 = simd_find_byte_str(hs, s, e, c)
             if g3 != w1 { fail("find_byte_str", g3, w1, n, 1) }
@@ -437,8 +452,10 @@ fn main(world : World) -> Unit {
             if g6 != w4 { fail("find_any4_str", g6, w4, n, 4) }
             let g7 = simd_find_ascii_special2_str(hs, s, e, c, c2)
             if g7 != was2 { fail("find_ascii_special2_str", g7, was2, n, 2) }
+            let g8 = simd_find_ctrl_or2_str(hs, s, e, c, c2)
+            if g8 != wco2 { fail("find_ctrl_or2_str", g8, wco2, n, 2) }
           }
-          h = mix(mix(mix(mix(mix(h, w1), w2), w3), w4), was2)
+          h = mix(mix(mix(mix(mix(mix(h, w1), w2), w3), w4), was2), wco2)
           checks = checks + 1
           pi = pi + 1
         }
@@ -502,6 +519,41 @@ fn main(world : World) -> Unit {
     h = mix(mix(h, got), got_t)
     checks = checks + 2
     bv = bv + 1
+  }
+  // ctrl_or2: 0x80 .. 0xFF match only as an argument. All 256 values after a run of 0xE4 (vector and tail).
+  for i in 0..<140 {
+    buf256[i] = (0xE4).to_byte()
+  }
+  let imm256 = buf256.to_imm()
+  for v in 0..<256 {
+    for at in [100, 138] {
+      buf256[at] = v.to_byte()
+      let want = if v < 32 || v == 34 || v == 92 { at } else { -1 }
+      let got = simd_find_ctrl_or2_bytes(buf256, 3, 140, 34, 92)
+      if got != want { fail("co2_all256", got, want, at, v) }
+      let want_v = if v == 0xE4 { 3 } else { at }
+      let got_v = simd_find_ctrl_or2_bytes(buf256, 3, 140, 34, v)
+      if got_v != want_v { fail("co2_all256_arg", got_v, want_v, at, v) }
+      buf256[at] = (0xE4).to_byte()
+      h = mix(mix(h, got), got_v)
+      checks = checks + 2
+    }
+  }
+  let got_i = simd_find_ctrl_or2_bytes(imm256, 3, 140, 34, 92)
+  if got_i != -1 { fail("co2_imm", got_i, -1, 140, 0) }
+  // UTF-8 text (2-, 3- and 4-byte characters) before a quote, from every byte offset.
+  let text = "é中文🙂é中文🙂é中文🙂é中文🙂é中文🙂é中文🙂"
+  let quoted = text + "\"\n"
+  let tn = text.length()
+  for s in 0..<(tn + 1) {
+    let g0 = simd_find_ctrl_or2_str(quoted, s, tn + 2, 34, 92)
+    if g0 != tn { fail("co2_utf8_quote", g0, tn, s, 0) }
+    let g1 = simd_find_ctrl_or2_str(quoted, s, tn + 2, 92, 92)
+    if g1 != tn + 1 { fail("co2_utf8_ctrl", g1, tn + 1, s, 0) }
+    let g2 = simd_find_ctrl_or2_str(quoted, s, tn, 34, 92)
+    if g2 != -1 { fail("co2_utf8_miss", g2, -1, s, 0) }
+    h = mix(mix(h, g0), g1)
+    checks = checks + 3
   }
   // Adversarial periodic input: every start is a candidate (Two-Way takes over).
   let big_n = 1 << 18

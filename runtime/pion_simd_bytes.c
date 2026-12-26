@@ -4,7 +4,8 @@
  *
  * Compiled as a separate archive member so programs that do not call
  * `simd_find_byte_{bytes,str}` / `simd_find_any{2,3,4}_{bytes,str}` /
- * `simd_find_ascii_special2_{bytes,str}` / `simd_find_{bytes,str}` /
+ * `simd_find_ascii_special2_{bytes,str}` / `simd_find_ctrl_or2_{bytes,str}` /
+ * `simd_find_{bytes,str}` /
  * `simd_find_range_bytes` / `simd_{mismatch,cmp}_bytes` /
  * `simd_count_chars_bytes` / `simd_count_ones_u64` (including every other SIMD caller) link +0 B of
  * this code.
@@ -16,10 +17,12 @@
  *     `end < start || end > len` calls `pion_panic_oob` (null: `(start, 0)`;
  *     bad `start`: `(start, len)`; bad `end`: `(end, len)`);
  *   - byte arguments use their low 8 bits;
- *   - `find_byte` / `find_any{2,3,4}` / `find_ascii_special2` return the
- *     leftmost matching index in `[start, end)`, else -1;
+ *   - `find_byte` / `find_any{2,3,4}` / `find_ascii_special2` / `find_ctrl_or2`
+ *     return the leftmost matching index in `[start, end)`, else -1;
  *     `find_ascii_special2` matches `(uint8_t)c < 0x20 || (uint8_t)c >= 0x80 ||
  *     c == (b0 & 0xFF) || c == (b1 & 0xFF)` (i.e. `(int8_t)c < 32 || c == c0 || c == c1`);
+ *     `find_ctrl_or2` matches `(uint8_t)c < 0x20 || c == (b0 & 0xFF) || c == (b1 & 0xFF)`,
+ *     so 0x80 .. 0xFF match only as `b0` or `b1`;
  *   - `find` returns the leftmost `i` in `[start, end - m]` with
  *     `hay[i .. i + m) == needle`: `start` for an empty needle, -1 when
  *     `m > end - start` or no match. `m == 1` is `find_byte`; `m >= 2` runs a
@@ -240,6 +243,26 @@ static int64_t pion_sb_find_as2_avx2(const uint8_t *p, int64_t n, uint8_t c0, ui
     }
     return -1;
 }
+
+/* Unsigned `v < 0x20` is `min(v, 0x1F) == v`: x86 has only signed byte compares, which also take 0x80 .. 0xFF. */
+__attribute__((target("avx2")))
+static int64_t pion_sb_find_co2_avx2(const uint8_t *p, int64_t n, uint8_t c0, uint8_t c1) {
+    __m256i v1f = _mm256_set1_epi8(0x1F);
+    __m256i v0 = _mm256_set1_epi8((char)c0);
+    __m256i v1 = _mm256_set1_epi8((char)c1);
+    int64_t i = 0;
+    for (; i + 32 <= n; i += 32) {
+        __m256i v = _mm256_loadu_si256((const __m256i *)(p + i));
+        __m256i eq = _mm256_or_si256(_mm256_cmpeq_epi8(_mm256_min_epu8(v, v1f), v),
+                                     _mm256_or_si256(_mm256_cmpeq_epi8(v, v0), _mm256_cmpeq_epi8(v, v1)));
+        uint32_t m = (uint32_t)_mm256_movemask_epi8(eq);
+        if (m) return i + pion_sb_ctz32(m);
+    }
+    for (; i < n; i++) {
+        if (p[i] < 0x20 || p[i] == c0 || p[i] == c1) return i;
+    }
+    return -1;
+}
 #endif
 
 #if defined(PION_SB_SSE2)
@@ -322,6 +345,24 @@ static int64_t pion_sb_find_as2_v16(const uint8_t *p, int64_t n, uint8_t c0, uin
     }
     for (; i < n; i++) {
         if ((int8_t)p[i] < 32 || p[i] == c0 || p[i] == c1) return i;
+    }
+    return -1;
+}
+
+static int64_t pion_sb_find_co2_v16(const uint8_t *p, int64_t n, uint8_t c0, uint8_t c1) {
+    __m128i v1f = _mm_set1_epi8(0x1F);
+    __m128i v0 = _mm_set1_epi8((char)c0);
+    __m128i v1 = _mm_set1_epi8((char)c1);
+    int64_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        __m128i v = _mm_loadu_si128((const __m128i *)(p + i));
+        __m128i eq = _mm_or_si128(_mm_cmpeq_epi8(_mm_min_epu8(v, v1f), v),
+                                  _mm_or_si128(_mm_cmpeq_epi8(v, v0), _mm_cmpeq_epi8(v, v1)));
+        uint32_t m = (uint32_t)_mm_movemask_epi8(eq);
+        if (m) return i + pion_sb_ctz32(m);
+    }
+    for (; i < n; i++) {
+        if (p[i] < 0x20 || p[i] == c0 || p[i] == c1) return i;
     }
     return -1;
 }
@@ -412,6 +453,24 @@ static int64_t pion_sb_find_as2_v16(const uint8_t *p, int64_t n, uint8_t c0, uin
     }
     return -1;
 }
+
+static int64_t pion_sb_find_co2_v16(const uint8_t *p, int64_t n, uint8_t c0, uint8_t c1) {
+    uint8x16_t v32 = vdupq_n_u8(0x20);
+    uint8x16_t v0 = vdupq_n_u8(c0);
+    uint8x16_t v1 = vdupq_n_u8(c1);
+    int64_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        uint8x16_t v = vld1q_u8(p + i);
+        uint8x16_t lt = vcltq_u8(v, v32);
+        uint8x16_t eq = vorrq_u8(lt, vorrq_u8(vceqq_u8(v, v0), vceqq_u8(v, v1)));
+        uint64_t m = pion_sb_neon_mask(eq);
+        if (m) return i + (pion_sb_ctz64(m) >> 2);
+    }
+    for (; i < n; i++) {
+        if (p[i] < 0x20 || p[i] == c0 || p[i] == c1) return i;
+    }
+    return -1;
+}
 #endif
 
 static int64_t pion_sb_find1_scalar(const uint8_t *p, int64_t n, uint8_t c) {
@@ -445,6 +504,13 @@ static int64_t pion_sb_find4_scalar(const uint8_t *p, int64_t n, uint8_t c0, uin
 static int64_t pion_sb_find_as2_scalar(const uint8_t *p, int64_t n, uint8_t c0, uint8_t c1) {
     for (int64_t i = 0; i < n; i++) {
         if ((int8_t)p[i] < 32 || p[i] == c0 || p[i] == c1) return i;
+    }
+    return -1;
+}
+
+static int64_t pion_sb_find_co2_scalar(const uint8_t *p, int64_t n, uint8_t c0, uint8_t c1) {
+    for (int64_t i = 0; i < n; i++) {
+        if (p[i] < 0x20 || p[i] == c0 || p[i] == c1) return i;
     }
     return -1;
 }
@@ -507,6 +573,18 @@ static int64_t pion_sb_find_as2(const uint8_t *p, int64_t n, uint8_t c0, uint8_t
 #endif
     (void)lv;
     return pion_sb_find_as2_scalar(p, n, c0, c1);
+}
+
+static int64_t pion_sb_find_co2(const uint8_t *p, int64_t n, uint8_t c0, uint8_t c1) {
+    int32_t lv = pion_sb_level();
+#if defined(PION_SB_AVX2_RUNTIME)
+    if (lv >= 2) return pion_sb_find_co2_avx2(p, n, c0, c1);
+#endif
+#if defined(PION_SB_SSE2) || defined(PION_SB_NEON)
+    if (lv >= 1) return pion_sb_find_co2_v16(p, n, c0, c1);
+#endif
+    (void)lv;
+    return pion_sb_find_co2_scalar(p, n, c0, c1);
 }
 
 /* ---- substring: Two-Way fallback ---------------------------------------- */
@@ -1082,6 +1160,18 @@ int32_t pion_simd_find_ascii_special2_str(void *s, int32_t start, int32_t end, i
     const uint8_t *p = pion_sb_str(s, start, end);
     if (start == end) return -1;
     return pion_sb_ret(pion_sb_find_as2(p + start, (int64_t)end - start, (uint8_t)b0, (uint8_t)b1), start);
+}
+
+int32_t pion_simd_find_ctrl_or2_bytes(void *b, int32_t start, int32_t end, int32_t b0, int32_t b1) {
+    const uint8_t *p = pion_sb_bytes(b, start, end);
+    if (start == end) return -1;
+    return pion_sb_ret(pion_sb_find_co2(p + start, (int64_t)end - start, (uint8_t)b0, (uint8_t)b1), start);
+}
+
+int32_t pion_simd_find_ctrl_or2_str(void *s, int32_t start, int32_t end, int32_t b0, int32_t b1) {
+    const uint8_t *p = pion_sb_str(s, start, end);
+    if (start == end) return -1;
+    return pion_sb_ret(pion_sb_find_co2(p + start, (int64_t)end - start, (uint8_t)b0, (uint8_t)b1), start);
 }
 
 int32_t pion_simd_find_bytes(void *hay, int32_t start, int32_t end, void *needle) {
