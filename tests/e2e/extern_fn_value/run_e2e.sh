@@ -226,3 +226,37 @@ for m in "" --release; do
   [ "$GOT" = "$WANT" ] || { echo "FAIL: c_bool wasm32 ${m:-dev}: $GOT" >&2; exit 1; }
 done
 echo "PASS: c_bool"
+
+# C keeps the closure past the call and the frame that built it.
+SRC="$HERE/closure/src/main.pion"
+ASAN_RT="${PION_RT_ASAN_LIB:-${PION_ASAN_RT_LIB:-}}"
+if [ "${PION_REQUIRE_SANITIZERS:-0}" = 1 ] && [ ! -f "$ASAN_RT" ]; then
+  echo "FAIL: missing shared ASan runtime" >&2
+  exit 1
+fi
+check_closure() {
+  got="$(tr -d '\r' < "$TMP_DIR/result")"
+  [ "$got" = "42 46 43" ] || { echo "FAIL: closure $1 ${m:-dev}: $got" >&2; exit 1; }
+  echo "PASS: closure $1 ${m:-dev}"
+}
+export PION_CACHE_DIR="$CAS"
+for m in "" --release; do
+  "$PIONC" build $m -o "$TMP_DIR/closure" "$HERE/closure"
+  "$TMP_DIR/closure" > "$TMP_DIR/result"
+  check_closure native
+  if [ -f "$ASAN_RT" ]; then
+    "$PIONC" build $m --emit-obj "$TMP_DIR/closure.o" "$SRC"
+    "${CC:-cc}" -fsanitize=address -I"$HERE/../../../runtime" "$HERE/closure/csrc/keep.c" \
+      "$TMP_DIR/closure.o" "$ASAN_RT" -lm -lpthread -o "$TMP_DIR/closure_asan"
+    opts="detect_leaks=1:${PION_ASAN_FAST_OPTS:-}"
+    if [ "$(uname -s)" = Darwin ]; then opts="detect_leaks=0:symbolize=0"; fi
+    ASAN_OPTIONS="$opts:halt_on_error=1:max_free_fill_size=65536:free_fill_byte=221" \
+      "$TMP_DIR/closure_asan" > "$TMP_DIR/result"
+    check_closure ASan
+  fi
+  if command -v node >/dev/null 2>&1; then
+    "$PIONC" build $m --target wasm32 -o "$TMP_DIR/closure.wasm" "$SRC"
+    node "$HERE/closure/host.mjs" "$RUNTIME" "$TMP_DIR/closure.wasm" > "$TMP_DIR/result"
+    check_closure wasm32
+  fi
+done

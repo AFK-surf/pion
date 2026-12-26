@@ -395,3 +395,45 @@ test "lock regions: calls on parts of one guarded value and new objects, and sta
   }
   assert(wrong.length() == 0, wrong.join("\n"))
 }
+
+///|
+test "extern C closure arguments cannot carry a borrow out of with_lock or update" {
+  let head =
+    #|#![allow_unsafe]
+    #|extern "C" fn keep(cb : () -> Int) -> Unit
+    #|fn top() -> Int { 1 }
+    #|fn relay(cb : () -> Int) -> Unit { keep(cb) }
+    #|fn stash(xs : Array[Int]) -> Unit { keep(fn() { xs.length() }) }
+    #|fn give() -> (() -> Int) -> Unit { keep }
+    #|fn pair(a : Array[Int], b : Array[Int]) -> Unit {
+    #|  let n = a.length()
+    #|  keep(fn() { n + b.length() })
+    #|}
+    #|struct Holder { mut data : Array[Int] }
+    #|fn run(g : Mutex[Array[Int]]) -> Unit {
+  for which in [("with_lock", ""), ("update", "; v")] {
+    let (method, tail) = which
+    for row in [
+      ("keep(fn() { v.length() })", false),
+      ("let cb = fn() { v.length() }; keep(cb)", false),
+      ("let save = keep; save(fn() { v[0] })", false),
+      ("relay(fn() { v.length() })", false),
+      ("stash(v)", false),
+      ("let save = give(); save(fn() { v[0] })", false),
+      ("let emit = fn(f : () -> Int) -> Unit { keep(f) }; emit(fn() { v[0] })", false),
+      ("let run = fn(f : () -> Int) -> Unit { let _ = f() }; run(fn() { v[0] })", true),
+      ("pair([1], v)", false),
+      ("pair(v, [1])", true),
+      ("let h = Holder::{ data: [] }; keep(fn() { h.data.length() }); h.data = v", false),
+      ("let n = v.length(); keep(fn() { n })", true),
+      ("let n = v[0]; relay(fn() { n })", true),
+      ("keep(top)", true),
+    ] {
+      let (body, allowed) = row
+      let src = head + "\n  g." + method + "(fn(v) { " + body + tail + " })\n}"
+      let (ok, json, ds) = check_one(src)
+      assert_true(if allowed { ok } else { ds.length() == 1 && ds[0].code == "E_NOT_SEND" }, src + "\n" + json)
+      if body == "stash(v)" { assert_true(ds[0].fixit.contains("read a Send value"), json) }
+    }
+  }
+}

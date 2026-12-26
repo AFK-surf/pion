@@ -101,7 +101,7 @@ This spec is the **single source of truth** shared by `runtime/`, `vendor/qbe/`,
      - **Unique ownership after a call.** A local `x` passed to a function or method (as an argument or as the receiver) is still uniquely owned afterwards only when the body proves it, and a call is never judged more leniently than its body written in place:
        the callee must not keep `x` or a non-`Send` part of it (a top-level or `#thread_local` `let`, another parameter, a closure that is kept), must not return it, and must not put a value into it that something else may reach.
        What is not proved counts as shared: function values, a value holding one passed to a call, `dyn Trait` and trait methods, functions that call each other, bodied `extern "C" fn`s, parameters after the 63rd, and functions in another package.
-       Bodies of other packages are not inspected: only what the signature settles, the package-level `// @pion-fact * g` header (the package and its imports have no top-level `let` that can hold a `Ptr`, nor any mutable or `Ptr`-bearing top-level `let` unless `#![forbid_unsafe]` is set, for calls without open caller-supplied code), or `// @pion-fresh` for a fresh return value, holds.
+       Bodies of other packages are not inspected: only what the signature settles, the package-level `// @pion-fact * g` header (the package and its imports have no C import taking a closure, no top-level `let` that can hold a `Ptr`, nor any mutable or `Ptr`-bearing top-level `let` unless `#![forbid_unsafe]` is set, for calls without open caller-supplied code), or `// @pion-fresh` for a fresh return value, holds.
        Calls that prove it leave `x` uniquely owned in structs, containers and methods alike within the same package.
        The body is looked at only when `x` later reaches a thread boundary, for the function as it was resolved at the call.
        - A **handle** is a `Ptr`, or an immutable `struct` whose fields are `Ptr` or `Send`, at least one being a `Ptr`: the object behind it belongs to C.
@@ -117,6 +117,9 @@ This spec is the **single source of truth** shared by `runtime/`, `vendor/qbe/`,
          A free function that makes a handle from a handle (`fn accept(l : Listener) -> Conn`) returns a uniquely owned one unless the result contains the argument or its `Ptr`;
          the method form (`db.prepare()`) does not.
        - The address of a `Bytes` or an array (`bytes_data_ptr`, `array_data_ptr`, `fixed_array_data_ptr`) given to an `extern "C" fn` counts as kept by C.
+         The same holds for a closure given to a C import and the objects it captures.
+         A closure that captures a non-`Send` part of a value guarded by a `Mutex` cannot be passed to C from `with_lock` or `update`.
+         Read a `Send` snapshot first and capture that instead.
        - The error says where the value may be reachable from: the result, the parameter, the top-level `let` or the parameter of the C function, with the calls that lead to it.
        - **What the author of a handle type answers for**, since the compiler does not see into C: C does not keep the pointer for a callback or a thread of its own;
          it does not return the same object twice as if it were new;
@@ -128,6 +131,7 @@ This spec is the **single source of truth** shared by `runtime/`, `vendor/qbe/`,
        - **Declare a C handle as `Ptr`, not as an integer.** An `Int64` that holds an address is `Send` like any number, and nothing here applies to it.
        - **Known to be unsafe**, accepted today although two threads can end up with one object:
          a function that makes a buffer whose address C keeps, called with only new values, `Send` values or handles (`fn make() -> Bytes { let b = Bytes::new(8); ignore(c_keep(bytes_data_ptr(b))); b }` and then `Mutex::new(make())`);
+         a function that creates an object, gives C a closure capturing it and returns the object (`fn make() -> Array[Int] { let a = [1]; keep(fn() { a[0] }); a }`, then `Mutex::new(make())` while C still holds the closure);
          the address of a buffer kept in Pion data by such a function (`fn make() -> (Bytes, Ptr) { let b = Bytes::new(8); (b, bytes_data_ptr(b)) }`, then `let (b, p) = make()` and `Mutex::new(move b)` while `p` stays in use);
          and, more generally, a direct call of a function or method whose receiver and arguments are all new or `Send`, or of a free function given handles besides: its result counts as new without a look at its body.
      - **Mutable top-level `!Send` globals across threads**: accessing a mutable or escaping `!Send` top-level `let` binding from `spawn` — whether directly,
@@ -2646,6 +2650,17 @@ Process `argv`, `env_get`, and subprocesses (`CreateProcessW` for `proc_exec*`;
 **FFI raw pointers, C callbacks, C variadic calls & zero-copy helpers (no `World`; compiler builtins → direct/inline QBE IR):**
 - `extern "C" fn` link names: every `extern "C" fn` declaration (imported or exported, explicit `= "c_sym"` or defaulted to `name`) must use a non-empty unquoted QBE link symbol (`[A-Za-z._][A-Za-z0-9_.$]*`) as its link name (`E_PARSE` at declaration time otherwise).
   `#wasm_import("mod", "name")` module and field names remain free-form non-empty valid UTF-8 strings.
+- A C import can take a function value, for example `extern "C" fn take(id : Int, f : (Int) -> Int) -> Unit`.
+  The argument is a pointer to a Pion closure object (`void *` on native targets), distinct from the C function pointer returned by `c_fn_ptr`.
+  C borrows it for the duration of the call.
+  To keep it longer, call `pion_rc_inc(f)` before returning and `pion_rc_dec(f)` after the last use.
+  A captured closure passed to C has a reference-counted header even if C never retains it.
+  A named top-level function has an immortal closure object and accepts the same operations.
+  To call either from C, export a Pion function such as `extern "C" fn invoke(f : (Int) -> Int, x : Int) -> Int { f(x) }` and pass the object to it.
+  The thread that passed the closure to C must perform both `pion_rc_inc(f)` and `pion_rc_dec(f)` and every call through a Pion export, even after C has retained the closure.
+  The same borrowing rule applies to Wasm32 host imports.
+  This uses the existing closure ABI and reference counting (+0 B in `libpionrt`).
+  C import return types are unchanged.
 - `extern "C" fn name(fixed_params..., ..., vararg_params...) -> Ret [= "c_sym"]`: native C variadic ABI support.
   At least one fixed parameter is required before `...` (duplicate or leading `...` is a syntax error);
   trailing typed vararg parameters stay statically type-checked at call sites (or 0 trailing parameters, e.g. `fn foo(a : Int, ...) -> Int`). Emits QBE variadic calls `call $c_sym(fixed..., ..., varargs...)` with C default argument promotions (`Int`/`Bool`/`Byte` as `w`, `Int64`/`Ptr` as `l`, `Double` as `d`), satisfying Apple Silicon ARM64 Darwin PCS (all variadic args passed on the stack) and Linux x86_64 SysV ABI (register allocation + `%al` XMM count).

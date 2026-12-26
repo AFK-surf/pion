@@ -788,3 +788,81 @@ test "unique after a call: wave-2 regressions (tparam shadow, branch slot shadow
   let stub_m = emit_pion_stub_ex_tc(mixed.pkg, mixed.tc, "", "")
   assert_true(!stub_m.contains("// @pion-fact * g"), "mixed forbid/allow pkg must NOT emit *:g:\n" + stub_m)
 }
+
+///|
+test "extern C closure arguments keep their captures, including handles" {
+  let lib =
+    #|#![allow_unsafe]
+    #|extern "C" fn keep(cb : () -> Int) -> Unit
+    #|extern "C" fn open_h() -> Ptr
+    #|extern "C" fn read_h(p : Ptr) -> Int
+    #|pub struct H { p : Ptr }
+    #|pub fn make() -> H { H::{ p: open_h() } }
+    #|pub fn hold(h : H) -> Unit { keep(fn() { read_h(h.p) }) }
+    #|pub fn stash(xs : Array[Int]) -> Unit { keep(fn() { xs.length() }) }
+    #|pub fn snapshot(xs : Array[Int]) -> Unit { let n = xs.length(); keep(fn() { n }) }
+    #|pub fn pair(a : Array[Int], b : Array[Int]) -> Unit {
+    #|  let n = a.length()
+    #|  keep(fn() { n + b.length() })
+    #|}
+    #|fn launch(move f : () -> Int) -> Unit { keep(f) }
+    #|pub fn apply[T : Send](xs : Array[T], move use : (T) -> Int) -> Unit {
+    #|  let x = xs[0]
+    #|  launch(fn() { use(x) })
+    #|}
+  for src in [
+    "fn f() -> Mutex[Array[Int]] { let a = [1]; keep(fn() { a.length() }); Mutex::new(move a) }",
+    "fn f() -> Mutex[Array[Int]] { let a = [1]; stash(a); Mutex::new(move a) }",
+    "fn f() -> Mutex[H] { let h = make(); hold(h); Mutex::new(move h) }",
+  ] {
+    let (_, json, ds) = check_one(lib + "\n" + src)
+    assert_true(ds.length() == 1 && ds[0].code == "E_NOT_SEND", src + "\n" + json)
+  }
+  let dep = cu_check("dep", [("dep.pion", lib)], [])
+  for ip in [cu_import(dep), cu_stub(dep, [])] {
+    for row in [
+      ("fn f() -> Mutex[dep::H] { let h = dep::make(); dep::hold(h); Mutex::new(move h) }", false),
+      ("fn f(g : Mutex[Array[Int]]) -> Unit { g.with_lock(fn(v) { dep::stash(v) }) }", false),
+      ("fn f(g : Mutex[Array[Int]]) -> Unit { g.with_lock(fn(v) { dep::snapshot(v) }) }", true),
+      ("fn f(g : Mutex[Array[Int]]) -> Unit { g.with_lock(fn(v) { dep::pair(v, [1]) }) }", true),
+      ("fn f(g : Mutex[Array[Int]]) -> Unit { g.with_lock(fn(v) { dep::pair([1], v) }) }", false),
+      ("fn f(g : Mutex[Array[Int]]) -> Unit { g.with_lock(fn(v) { dep::apply(v, fn(x) { x }) }) }", true),
+    ] {
+      let (src, allowed) = row
+      let cr = cu_check("app", [("app.pion", "import \"dep\"\n" + src)], [ip])
+      let ds = cr.diagnostics
+      assert_true(if allowed { ds.length() == 0 } else { ds.length() == 1 && ds[0].code == "E_NOT_SEND" }, src + "\n" + check_result_to_json(ds))
+    }
+  }
+}
+
+///|
+test "extern C closure arguments keep handles through local function values unless shadowed" {
+  let head =
+    #|#![allow_unsafe]
+    #|extern "C" fn keep(cb : () -> Int) -> Unit
+    #|extern "C" fn open_h() -> Ptr
+    #|extern "C" fn bump(p : Ptr) -> Int
+    #|struct H { p : Ptr }
+    #|struct Sink { put : (() -> Int) -> Unit }
+    #|fn now(cb : () -> Int) -> Unit { let _ = cb() }
+  for row in [
+    ("let k = keep; k(fn() { bump(h.p) })", false),
+    ("let s = Sink::{ put: keep }; (s.put)(fn() { bump(h.p) })", false),
+    ("let keep = keep; let k = keep; k(fn() { bump(h.p) })", false),
+    ("{ let keep = now; keep(fn() { 1 }) }; let k = keep; k(fn() { bump(h.p) })", false),
+    ("let keep = now; let k = keep; k(fn() { bump(h.p) })", true),
+    ("let keep = now; keep(fn() { bump(h.p) })", true),
+  ] {
+    let (body, allowed) = row
+    let src = head + "\nfn hold(h : H) -> Unit { " + body + " }\n" +
+      "fn run() -> Mutex[H] { let h = H::{ p: open_h() }; hold(h); Mutex::new(move h) }"
+    let (ok, json, ds) = check_one(src)
+    assert_true(if allowed { ok } else { ds.length() == 1 && ds[0].code == "E_NOT_SEND" }, body + "\n" + json)
+  }
+  let param =
+    #|fn hold(h : H, keep : () -> Int) -> Unit { let k = keep; let _ = k(); let _ = bump(h.p) }
+    #|fn run() -> Mutex[H] { let h = H::{ p: open_h() }; hold(h, fn() { 1 }); Mutex::new(move h) }
+  let (ok, json, _) = check_one(head + "\n" + param)
+  assert_true(ok, json)
+}

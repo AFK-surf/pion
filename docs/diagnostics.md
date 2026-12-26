@@ -283,12 +283,14 @@ Mutex: a bare `m.lock()` on a `Mutex[T]` whose `T` is `!Send` (a mutable referen
   - *can store a pointer made from it: `f` can write to the top-level `POOL`*: keep handles out of top-level `let`s, or make the shared one a `Mutex`.
   - *stores it in ...*, *returns it, or a part of it*, *puts a value into it that may be shared*: the function keeps, hands back or fills `x`. Give it a copy, or let it make a new value.
   - *passes its address to parameter `dst` of the C function `c_read`*: a C declaration does not say that C lets go of the address. Make the value that crosses the thread after the call, from `Send` data or a copy (`buf.slice(0, buf.length())`).
+  - A C import can keep a closure and its captures, even through a local function value or a struct field. Keep a captured handle on its owning thread, or read the `Send` data you need first and capture that instead.
   - *which is in another package ...*: bodies of other packages are not inspected for unique ownership (only signature rules, `// @pion-fresh`, and the package-level `// @pion-fact * g` header for packages with no top-level `Ptr` state apply). Move the handle or value into a `Mutex` before calling it, pass a copy, or wrap the operation in the same package.
   - *it is the result of `f` ...*: return a value built in `f`, not a field of an argument; copy the field if both are needed.
   - *has it as a parameter that holds function values*: pass the fields the function needs instead of the whole value, or make the call after the value reached its lock.
   - *passes it to the function value ...*, *a value whose type is not clear*: call a named function, or annotate the type of the local.
   - A bare `Ptr` that is wrapped after it was used is moved into its handle: `Db::{ p: move p }`, or `wrap(move p)`.
 - For stores out of a lock callback, directly, through a local that is stored outside, or through a function that receives both, store a `Send` field, scalar or immutable snapshot with `Send` elements.
+- For a C import that takes a closure, read a `Send` value under the lock before building the closure. For example, use `let n = v.length(); keep(fn() { n })` in place of `keep(fn() { v.length() })`.
 - For a function that a closure in the callback is given and keeps (`let h = fn(k : () -> Unit) { q.push(k) }`): the type of `k` does not say whether it captured part of the guarded value, so it may not leave the lock.
   Call `k` in the closure, store the function where it is made (`q.push(fn() { show(n) })` with a `Send` `n`), or write `h` before the lock is taken.
 - For a closure from the callback of an outer lock that is given part of an inner lock's value (`outer.with_lock(fn(v) { let h = fn(b) { ... }; inner.with_lock(fn(w) { app(w, h) }) })`), write it in the inner callback.

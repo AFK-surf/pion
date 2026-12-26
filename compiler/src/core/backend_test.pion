@@ -25182,6 +25182,39 @@ test "pir noescape named package method keeps a captured closure on the stack" {
 }
 
 ///|
+test "extern C closure arguments do not allow a closure return type" {
+  let (_, json, ds) = check_one("extern \"C\" fn get(f : () -> String) -> () -> String")
+  assert_true(ds.length() == 1 && ds[0].code == "E_TYPE_MISMATCH" && ds[0].message.contains("return type"), json)
+}
+
+///|
+test "extern C closure arguments escape even through a named helper" {
+  let src =
+    #|#![allow_unsafe]
+    #|extern "C" fn take(id : Int, f : (Int) -> Int) -> Unit
+    #|fn top_fn(x : Int) -> Int { x * 2 }
+    #|pub fn pass(f : (Int) -> Int) -> Unit { take(3, f) }
+    #|pub fn build_it(n : Int) -> Unit {
+    #|  take(0, fn(x) { x + n })
+    #|  take(1, top_fn)
+    #|  let local = fn(x : Int) -> Int { n * x }
+    #|  take(2, local)
+    #|  pass(fn(x) { x + n })
+    #|}
+  let cr = check_source_files_full("dep", ["dep.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let g = qbe_new(cr.tc, true, false)
+  let lg = pir_lg_new(cr.tc, true)
+  assert_eq(pir_get_noescape_mask(g, lg, "ext:dep::take"), 0L)
+  assert_eq(pir_get_noescape_mask(g, lg, "fn:dep::pass"), 0L)
+  let ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "").ssa
+  let body = pf_fn_body(ssa, "$pion_fn_build_it")
+  let boxes = body.split("$pion_alloc_uninit").length() + body.split("$pion_box").length() - 2
+  assert_true(boxes == 3 && !body.contains("alloc8 "), body)
+  assert_true(body.contains("top_fn_hdr, 24") && body.contains("call $take(w 1, l "), body)
+}
+
+///|
 test "pir noescape lowers only reachable functions and solves recursive cycles" {
   let src =
     #|fn unused_hof(f : () -> Int) -> Int { f() }
