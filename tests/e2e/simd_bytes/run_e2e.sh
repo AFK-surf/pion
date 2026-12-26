@@ -57,7 +57,7 @@ esac
 
 RT_LIB_E2E="${PION_RT_LIB:-$ROOT_DIR/out/libpionrt.a}"
 SIMD_LIB_E2E="$(dirname "$RT_LIB_E2E")/libpionrt_simd.a"
-SYMS="crc32_ieee_bytes crc32c_bytes find_byte_bytes find_byte_str find_any2_bytes find_any2_str find_any3_bytes find_any3_str find_any4_bytes find_any4_str find_ascii_special2_bytes find_ascii_special2_str find_bytes find_str mismatch_bytes cmp_bytes count_chars_bytes find_range_bytes"
+SYMS="crc32_ieee_bytes crc32c_bytes find_byte_bytes find_byte_str find_any2_bytes find_any2_str find_any3_bytes find_any3_str find_any4_bytes find_any4_str find_ascii_special2_bytes find_ascii_special2_str find_ctrl_or2_bytes find_ctrl_or2_str find_bytes find_str mismatch_bytes cmp_bytes count_chars_bytes find_range_bytes"
 if [ -s "$SIMD_LIB_E2E" ]; then
   if ! grep -Eq 'call \$pion_simd_find_bytes\(' "$TMP_DIR/cas_simd/ssa/"*.ssa 2>/dev/null ||
      grep -Eq '^function w \$pion_simd_find_bytes\(' "$TMP_DIR/cas_simd/ssa/"*.ssa 2>/dev/null; then
@@ -173,7 +173,7 @@ if command -v node >/dev/null 2>&1; then
 fi
 
 echo "=== 2. Bad ranges fail closed ==="
-for expr in 'simd_find_bytes(b, 3, 11, Bytes::new(2))' 'simd_crc32_ieee_bytes(0U, b, 3, 11)' 'simd_crc32_ieee_imm_bytes(0U, b.to_imm(), 3, 11)' 'simd_crc32c_bytes(0U, b, 3, 11)' 'simd_crc32c_imm_bytes(0U, b.to_imm(), 3, 11)' 'simd_mismatch_bytes(b, 0, 10, b.to_imm(), 3, 11)' 'simd_cmp_bytes(b.view(0, 10), 3, 11, "abc", 9, 9)' 'simd_find_range_bytes(b, 3, 11, b, 0, 0)' 'simd_find_range_bytes(b, 0, 2, "0123456789", 3, 11)' 'simd_count_chars_bytes(b, 3, 11)' 'simd_count_chars_bytes("0123456789", 11, 9)' 'simd_count_chars_bytes(b.view(0, 10), 0, 11)' 'simd_count_ones_u64(FixedArray::make(10, 1UL), 3, 11)' 'simd_count_ones_u64(FixedArray::make(10, 1UL), 11, 9)'; do
+for expr in 'simd_find_bytes(b, 3, 11, Bytes::new(2))' 'simd_find_ctrl_or2_bytes(b, 3, 11, 34, 92)' 'simd_find_ctrl_or2_str("0123456789", 11, 9, 34, 92)' 'simd_crc32_ieee_bytes(0U, b, 3, 11)' 'simd_crc32_ieee_imm_bytes(0U, b.to_imm(), 3, 11)' 'simd_crc32c_bytes(0U, b, 3, 11)' 'simd_crc32c_imm_bytes(0U, b.to_imm(), 3, 11)' 'simd_mismatch_bytes(b, 0, 10, b.to_imm(), 3, 11)' 'simd_cmp_bytes(b.view(0, 10), 3, 11, "abc", 9, 9)' 'simd_find_range_bytes(b, 3, 11, b, 0, 0)' 'simd_find_range_bytes(b, 0, 2, "0123456789", 3, 11)' 'simd_count_chars_bytes(b, 3, 11)' 'simd_count_chars_bytes("0123456789", 11, 9)' 'simd_count_chars_bytes(b.view(0, 10), 0, 11)' 'simd_count_ones_u64(FixedArray::make(10, 1UL), 3, 11)' 'simd_count_ones_u64(FixedArray::make(10, 1UL), 11, 9)'; do
 cat > "$TMP_DIR/sb_oob.pion" <<EOF
 fn main(world : World) -> Unit {
   let b = Bytes::new(10)
@@ -274,6 +274,13 @@ pub extern "C" fn run_count(end : Int) -> Int {
 pub extern "C" fn run_ones(end : Int) -> Int {
   let a : FixedArray[UInt64] = FixedArray::make(9, 0xF000000000000001UL)
   simd_count_ones_u64(a, 2, end).to_int()
+}
+
+pub extern "C" fn run_ctrl(end : Int) -> Int {
+  let s = "中文🙂中文🙂中文🙂中文\"\n"
+  let b = s.to_bytes()
+  simd_find_ctrl_or2_str(s, 0, end, 34, 92) * 10000 + simd_find_ctrl_or2_bytes(b, 0, end, 92, 92) * 100 +
+    simd_find_ctrl_or2_bytes(b, 0, end, 240, 92)
 }
 
 pub extern "C" fn run_find(mode : Int) -> Int {
@@ -409,8 +416,8 @@ function inspectWasm(buf) {
 
 const p0 = inspectWasm(fs.readFileSync(plain));
 if (p0.v128Locals !== 0 || p0.fdOps.length !== 0) throw new Error('plain module has SIMD: ' + JSON.stringify(p0));
-// i8x16.splat / eq / lt_s / bitmask, v128.and (prefilter) / or (any2..4, as2), v128.load
-const want = { 0x0f: 'i8x16.splat', 0x23: 'i8x16.eq', 0x25: 'i8x16.lt_s', 0x64: 'i8x16.bitmask', 0x4e: 'v128.and', 0x50: 'v128.or', 0x00: 'v128.load' };
+// i8x16.splat / eq / lt_s (as2) / lt_u (co2) / bitmask, v128.and (prefilter) / or (any2..4, as2, co2), v128.load
+const want = { 0x0f: 'i8x16.splat', 0x23: 'i8x16.eq', 0x25: 'i8x16.lt_s', 0x26: 'i8x16.lt_u', 0x64: 'i8x16.bitmask', 0x4e: 'v128.and', 0x50: 'v128.or', 0x00: 'v128.load' };
 // b = (abc)* with b[33] = 'z': byte z at 33, any2(z, c) from 1 -> 2, any3(z, c, x) from 3 -> 5, any4(z, x, y, b) from 4 -> 4, as2(z, x) from 0 -> 33, "cz" at 32, "bc" at 1
 const expect = 33 * 1000000 + 2 * 10000 + 5 * 100 + 4 + 33 + 32 * 100 + 1;
 for (const p of mods) {
@@ -452,6 +459,11 @@ for (const p of mods) {
   let onesTrap = false;
   try { inst.exports.run_ones(10); } catch (e) { onesTrap = e instanceof WebAssembly.RuntimeError; }
   if (!onesTrap) throw new Error(p + ': bad simd_count_ones_u64 range did not trap');
+  // 36 bytes of UTF-8, '"' at 36, '\n' at 37, and the first 0xF0 (240) at 6
+  if (inst.exports.run_ctrl(38) !== 36 * 10000 + 37 * 100 + 6) throw new Error(p + ': run_ctrl(38) = ' + inst.exports.run_ctrl(38));
+  let ctrlTrap = false;
+  try { inst.exports.run_ctrl(39); } catch (e) { ctrlTrap = e instanceof WebAssembly.RuntimeError; }
+  if (!ctrlTrap) throw new Error(p + ': bad simd_find_ctrl_or2_str range did not trap');
   const r0 = inst.exports.run_find(0);
   if (r0 !== expect) throw new Error(p + ': run_find(0) = ' + r0 + ', want ' + expect);
   let trapped = false;

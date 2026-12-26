@@ -194,8 +194,8 @@ Non-owning link: `upgrade() -> Option[T]`, `is_alive() -> Bool`, `Weak::empty() 
 ### simd_crc32 | simd,crc32,crc32c,simd_crc32_ieee_bytes,simd_crc32_ieee_imm_bytes,simd_crc32c_bytes,simd_crc32c_imm_bytes | §4.2 | CRC-32 (IEEE, Castagnoli)
 `simd_crc32_ieee_bytes` (`0xEDB88320U`), `simd_crc32c_bytes` (`0x82F63B78U`): update UInt over `[start,end)` from `0U`. `_imm_bytes`: ImmBytes.
 
-### simd_find | simd,simd_find_byte_bytes,simd_find_byte_str,simd_find_any2_bytes,simd_find_any2_str,simd_find_any3_bytes,simd_find_any3_str,simd_find_any4_bytes,simd_find_any4_str,simd_find_ascii_special2_bytes,simd_find_ascii_special2_str,simd_find_bytes,simd_find_str,simd_mismatch_bytes,simd_cmp_bytes,simd_count_chars_bytes,simd_find_range_bytes,simd_count_ones_u64,memchr,memmem,memcmp,find | §4.2 | SIMD byte search, compare
-`simd_find_*_{bytes,str}(data,start,end,...)`: first in `[start,end)` or -1 (`byte`, `any2/3/4`, `ascii_special2` also <32/>=128; `simd_find_*` substring, empty->start).
+### simd_find | simd,simd_find_byte_bytes,simd_find_byte_str,simd_find_any2_bytes,simd_find_any2_str,simd_find_any3_bytes,simd_find_any3_str,simd_find_any4_bytes,simd_find_any4_str,simd_find_ascii_special2_bytes,simd_find_ascii_special2_str,simd_find_ctrl_or2_bytes,simd_find_ctrl_or2_str,simd_find_bytes,simd_find_str,simd_mismatch_bytes,simd_cmp_bytes,simd_count_chars_bytes,simd_find_range_bytes,simd_count_ones_u64,memchr,memmem,memcmp,find | §4.2 | SIMD byte search, compare
+`simd_find_*_{bytes,str}(data,start,end,...)`: first in `[start,end)` or -1 (`byte`, `any2/3/4`, `ascii_special2` also <32/>=128, `ctrl_or2` also <32; `simd_find_*` substring, empty->start).
 `simd_mismatch_bytes(a,a0,a1,b,b0,b1)`: common prefix; `simd_cmp_bytes`: unsigned -1/0/1; `simd_find_range_bytes`: find `b` in `a`; `simd_count_chars_bytes(a,a0,a1)`: UTF-8 chars (any bytes/String/view); `simd_count_ones_u64(w,a,b)`: set bits.
 Bad ranges panic; `_bytes` takes ImmBytes.
 

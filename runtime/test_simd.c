@@ -40,6 +40,8 @@ extern int32_t pion_simd_find_any4_bytes(void *b, int32_t start, int32_t end, in
 extern int32_t pion_simd_find_any4_str(void *s, int32_t start, int32_t end, int32_t b0, int32_t b1, int32_t b2, int32_t b3);
 extern int32_t pion_simd_find_ascii_special2_bytes(void *b, int32_t start, int32_t end, int32_t b0, int32_t b1);
 extern int32_t pion_simd_find_ascii_special2_str(void *s, int32_t start, int32_t end, int32_t b0, int32_t b1);
+extern int32_t pion_simd_find_ctrl_or2_bytes(void *b, int32_t start, int32_t end, int32_t b0, int32_t b1);
+extern int32_t pion_simd_find_ctrl_or2_str(void *s, int32_t start, int32_t end, int32_t b0, int32_t b1);
 extern int32_t pion_simd_find_bytes(void *hay, int32_t start, int32_t end, void *needle);
 extern int32_t pion_simd_find_str(void *hay, int32_t start, int32_t end, void *needle);
 /* Vector level of `pion_simd_bytes.o`: -1 detect, 0 scalar, 1 SSE2/NEON, 2 AVX2. */
@@ -334,6 +336,12 @@ static void run_oob_case(int id) {
         case 89: g_exp_idx = 4; g_exp_len = 3; (void)pion_simd_count_ones_u64(&words, 4, 4); break;
         case 90: g_exp_idx = 1; g_exp_len = 3; (void)pion_simd_count_ones_u64(&words, 2, 1); break;
         case 91: g_exp_idx = 4; g_exp_len = 3; (void)pion_simd_count_ones_u64(&words, 3, 4); break;
+        case 92: g_exp_idx = 1; g_exp_len = 0; (void)pion_simd_find_ctrl_or2_bytes(NULL, 1, 2, '"', '\\'); break;
+        case 93: g_exp_idx = 65; g_exp_len = 64; (void)pion_simd_find_ctrl_or2_bytes(&bd, 0, 65, '"', '\\'); break;
+        case 94: g_exp_idx = 8; g_exp_len = 0; (void)pion_simd_find_ctrl_or2_str(NULL, 8, 9, '"', '\\'); break;
+        case 95: g_exp_idx = 2; g_exp_len = 10; (void)pion_simd_find_ctrl_or2_str(sb_str10(), 5, 2, '"', '\\'); break;
+        case 96: g_exp_idx = -1; g_exp_len = 64; (void)pion_simd_find_ctrl_or2_bytes(&bd, -1, 5, '"', '\\'); break;
+        case 97: g_exp_idx = 11; g_exp_len = 10; (void)pion_simd_find_ctrl_or2_str(sb_str10(), 11, 11, '"', '\\'); break;
         default: fprintf(stderr, "FAIL: unknown oob case %d\n", id); _Exit(96);
     }
     fprintf(stderr, "FAIL: expected OOB panic for case %d\n", id);
@@ -1109,6 +1117,11 @@ static int32_t ref_find_as2(const uint8_t *h, int32_t s, int32_t e, uint8_t a, u
     return -1;
 }
 
+static int32_t ref_find_co2(const uint8_t *h, int32_t s, int32_t e, uint8_t a, uint8_t b) {
+    for (int32_t i = s; i < e; i++) if (h[i] < 0x20 || h[i] == a || h[i] == b) return i;
+    return -1;
+}
+
 static int32_t ref_findsub(const uint8_t *h, int32_t s, int32_t e, const uint8_t *nd, int32_t m) {
     if (m == 0) return s;
     for (int32_t i = s; i + m <= e; i++) if (memcmp(h + i, nd, (size_t)m) == 0) return i;
@@ -1206,7 +1219,12 @@ static void test_simd_bytes_parity(void) {
                         if (got != want) sb_fail("find_ascii_special2_bytes", level, got, want, n, 2);
                         got = pion_simd_find_ascii_special2_str(hs, s, e, c, c2);
                         if (got != want) sb_fail("find_ascii_special2_str", level, got, want, n, 2);
-                        checks += 10;
+                        want = ref_find_co2(hay, s, e, (uint8_t)c, (uint8_t)c2);
+                        got = pion_simd_find_ctrl_or2_bytes(&hb, s, e, c, c2);
+                        if (got != want) sb_fail("find_ctrl_or2_bytes", level, got, want, n, 2);
+                        got = pion_simd_find_ctrl_or2_str(hs, s, e, c, c2);
+                        if (got != want) sb_fail("find_ctrl_or2_str", level, got, want, n, 2);
+                        checks += 12;
                     }
                     for (size_t mi = 0; mi < sizeof(mlens) / sizeof(mlens[0]); mi++) {
                         int32_t m = mlens[mi];
@@ -1284,6 +1302,59 @@ static void test_simd_bytes_parity(void) {
                 if (got_b != want) sb_fail("as2_all256_bytes", level, got_b, want, 64, v);
                 if (got_s != want) sb_fail("as2_all256_str", level, got_s, want, 64, v);
                 checks += 2;
+            }
+        }
+        /* ctrl_or2 over 0x80 .. 0xFE filler, which must never match: every length 0..96 and every hit
+         * position, with matching bytes just outside `[start, end)`. */
+        for (int32_t n = 0; n <= 96; n++) {
+            int32_t s = 1 + n % 11, e = s + n;
+            for (int32_t i = 0; i <= e; i++) hay[i] = (uint8_t)(0x80 + (i * 37) % 127);
+            hay[s - 1] = 0;
+            hay[e] = 0;
+            PionBytes hb = { e + 1, e + 1, hay };
+            void *hs = sb_mkstr(hstore, hay, e + 1);
+            uint8_t *hd = (uint8_t *)((PionString *)hs)->data;
+            int32_t got = pion_simd_find_ctrl_or2_bytes(&hb, s, e, '"', '\\');
+            if (got != -1) sb_fail("co2_miss", level, got, -1, n, 0);
+            got = pion_simd_find_ctrl_or2_str(hs, s, e, '"', '\\');
+            if (got != -1) sb_fail("co2_str_miss", level, got, -1, n, 0);
+            for (int32_t pos = s; pos < e; pos++) {
+                static const uint8_t hits[] = { 0x00, 0x1F, '"', '\\', 0xFF };
+                uint8_t old = hay[pos];
+                for (size_t k = 0; k < sizeof(hits); k++) {
+                    hay[pos] = hd[pos] = hits[k];
+                    int32_t b1 = hits[k] == 0xFF ? -1 : 0x200 | '\\';
+                    got = pion_simd_find_ctrl_or2_bytes(&hb, s, e, 0x100 | '"', b1);
+                    if (got != pos) sb_fail("co2_hit", level, got, pos, n, hits[k]);
+                    got = pion_simd_find_ctrl_or2_str(hs, s, e, b1, '"');
+                    if (got != pos) sb_fail("co2_str_hit", level, got, pos, n, hits[k]);
+                    checks += 2;
+                }
+                hay[pos] = hd[pos] = old;
+            }
+        }
+        /* Every byte value against every pair of argument values that sits on an edge, in a vector lane and in the tail. */
+        {
+            static const int32_t args[] = { 0x00, 0x1F, 0x20, '"', '\\', 0x7F, 0x80, 0xBF, 0xE4, 0xFF, 0x1E4 };
+            static const int32_t at[] = { 17, 45, 69 };
+            const size_t na = sizeof(args) / sizeof(args[0]);
+            memset(hay, 'A', 70);
+            PionBytes hb = { 70, 70, hay };
+            for (int v = 0; v < 256; v++) {
+                for (size_t k = 0; k < sizeof(at) / sizeof(at[0]); k++) {
+                    hay[at[k]] = (uint8_t)v;
+                    void *hs = sb_mkstr(hstore, hay, 70);
+                    for (size_t ab = 0; ab < na * na; ab++) {
+                        int32_t a = args[ab / na], b = args[ab % na];
+                        int32_t want = v == 'A' ? -1 : (v < 0x20 || v == (a & 0xFF) || v == (b & 0xFF)) ? at[k] : -1;
+                        int32_t got = pion_simd_find_ctrl_or2_bytes(&hb, 0, 70, a, b);
+                        if (got != want) sb_fail("co2_all256_bytes", level, got, want, a * 1000 + b, v);
+                        got = pion_simd_find_ctrl_or2_str(hs, 0, 70, a, b);
+                        if (got != want) sb_fail("co2_all256_str", level, got, want, a * 1000 + b, v);
+                        checks += 2;
+                    }
+                    hay[at[k]] = 'A';
+                }
             }
         }
         /* Periodic / adversarial inputs: the prefilter hands over to Two-Way. */
@@ -1742,7 +1813,7 @@ int main(int argc, char **argv) {
     pion_simd_fill_rgba8(&empty, 0, 0, 0x11223344u);
     pion_simd_fill_rgba8_bytes(&empty_b, 0, 0, 0x11223344u);
 
-    for (int id = 1; id <= 91; id++) {
+    for (int id = 1; id <= 97; id++) {
         check_oob_case(argv[0], id);
     }
 

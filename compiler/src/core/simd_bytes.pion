@@ -1,5 +1,6 @@
 ///| Byte / substring search primitives (`simd_find_byte_{bytes,str}`,
 ///| `simd_find_any{2,3,4}_{bytes,str}`, `simd_find_ascii_special2_{bytes,str}`,
+///| `simd_find_ctrl_or2_{bytes,str}`,
 ///| `simd_find_{bytes,str}`, `simd_find_range_bytes`) and range comparison (`simd_{mismatch,cmp}_bytes`),
 ///| UTF-8 character count (`simd_count_chars_bytes`).
 ///|
@@ -10,7 +11,7 @@
 ///|   byte, `memcmp` for candidate checks).
 ///| - Wasm32: the same SSA (entry points, argument checks and the Two-Way
 ///|   fallback) is injected once per module as a Wave P2 runtime template, and
-///|   its inner loops (`__pion_rtw2_sbv_{f1,f2,f3,f4,as2,pre,mm,cc}`) are `+simd128`
+///|   its inner loops (`__pion_rtw2_sbv_{f1,f2,f3,f4,as2,co2,pre,mm,cc}`) are `+simd128`
 ///|   internal functions with 0 host imports (no `relaxed-simd`).
 ///|
 ///| Every backend returns the same index (SPEC.md §4.2): the leftmost match in
@@ -38,6 +39,8 @@ fn qbe_is_sbytes_sym(sym : String) -> Bool {
   sym == "pion_simd_find_any4_str" ||
   sym == "pion_simd_find_ascii_special2_bytes" ||
   sym == "pion_simd_find_ascii_special2_str" ||
+  sym == "pion_simd_find_ctrl_or2_bytes" ||
+  sym == "pion_simd_find_ctrl_or2_str" ||
   sym == "pion_simd_find_bytes" ||
   sym == "pion_simd_find_range_bytes" ||
   sym == "pion_simd_find_str"
@@ -90,6 +93,11 @@ fn sb_pieces(sym : String, native : Bool) -> Array[String] {
     out.push("__pion_rtw2_sb_as2")
     if native {
       out.push("__pion_rtw2_sbv_as2")
+    }
+  } else if sym == "pion_simd_find_ctrl_or2_bytes" || sym == "pion_simd_find_ctrl_or2_str" {
+    out.push("__pion_rtw2_sb_co2")
+    if native {
+      out.push("__pion_rtw2_sbv_co2")
     }
   } else {
     out.push("__pion_rtw2_sb_subw")
@@ -210,17 +218,18 @@ fn sb_entry_any4_ssa(name : String, is_str : String) -> String {
 }
 
 ///|
-fn sb_entry_as2_ssa(name : String, is_str : String) -> String {
+/// Entry over the byte set `set`: `as2` (ascii_special2) or `co2` (ctrl_or2).
+fn sb_entry_set2_ssa(name : String, is_str : String, set : String) -> String {
   let raw =
     #|function w $__NAME__(l %b, w %start, w %end, w %c0, w %c1) {
     #|@start
     #|    %p =l call $__pion_rtw2_sb_chk(l %b, w %start, w %end, w __STR__)
-    #|    %r =w call $__pion_rtw2_sb_as2(l %p, w %start, w %end, w %c0, w %c1)
+    #|    %r =w call $__pion_rtw2_sb___SET__(l %p, w %start, w %end, w %c0, w %c1)
     #|    ret %r
     #|}
     #|
     #|
-  raw.replace("__NAME__", name).replace("__STR__", is_str)
+  raw.replace("__NAME__", name).replace("__STR__", is_str).replace("__SET__", set)
 }
 
 ///|
@@ -486,9 +495,13 @@ fn sb_piece_ssa(name : String) -> String {
   } else if name == "pion_simd_find_any4_str" {
     sb_entry_any4_ssa(name, "1")
   } else if name == "pion_simd_find_ascii_special2_bytes" {
-    sb_entry_as2_ssa(name, "0")
+    sb_entry_set2_ssa(name, "0", "as2")
   } else if name == "pion_simd_find_ascii_special2_str" {
-    sb_entry_as2_ssa(name, "1")
+    sb_entry_set2_ssa(name, "1", "as2")
+  } else if name == "pion_simd_find_ctrl_or2_bytes" {
+    sb_entry_set2_ssa(name, "0", "co2")
+  } else if name == "pion_simd_find_ctrl_or2_str" {
+    sb_entry_set2_ssa(name, "1", "co2")
   } else if name == "pion_simd_find_bytes" {
     sb_entry_find_ssa(name, "0", "16", true)
   } else if name == "pion_simd_find_range_bytes" {
@@ -506,7 +519,9 @@ fn sb_piece_ssa(name : String) -> String {
   } else if name == "__pion_rtw2_sb_four" {
     sb_four_ssa()
   } else if name == "__pion_rtw2_sb_as2" {
-    sb_as2_ssa()
+    sb_set2_ssa("as2")
+  } else if name == "__pion_rtw2_sb_co2" {
+    sb_set2_ssa("co2")
   } else if name == "__pion_rtw2_sb_subw" {
     sb_subw_ssa()
   } else if name == "__pion_rtw2_sb_tw" {
@@ -523,6 +538,8 @@ fn sb_piece_ssa(name : String) -> String {
     sbv_f4_native_ssa()
   } else if name == "__pion_rtw2_sbv_as2" {
     sbv_as2_native_ssa()
+  } else if name == "__pion_rtw2_sbv_co2" {
+    sbv_co2_native_ssa()
   } else if name == "__pion_rtw2_sbv_pre" {
     sbv_pre_native_ssa()
   } else {
@@ -685,30 +702,32 @@ fn sb_four_ssa() -> String {
 }
 
 ///|
-fn sb_as2_ssa() -> String {
-  #|function w $__pion_rtw2_sb_as2(l %p, w %start, w %end, w %c0, w %c1) {
-  #|@start
-  #|    %e =w ceqw %start, %end
-  #|    jnz %e, @none, @go
-  #|@go
-  #|    %s64 =l extsw %start
-  #|    %e64 =l extsw %end
-  #|    %n =l sub %e64, %s64
-  #|    %q =l add %p, %s64
-  #|    %a =w and %c0, 255
-  #|    %b =w and %c1, 255
-  #|    %o =l call $__pion_rtw2_sbv_as2(l %q, l %n, w %a, w %b)
-  #|    %neg =w csltl %o, 0
-  #|    jnz %neg, @none, @hit
-  #|@hit
-  #|    %r64 =l add %o, %s64
-  #|    %r =w copy %r64
-  #|    ret %r
-  #|@none
-  #|    ret -1
-  #|}
-  #|
-  #|
+fn sb_set2_ssa(set : String) -> String {
+  let raw =
+    #|function w $__pion_rtw2_sb___SET__(l %p, w %start, w %end, w %c0, w %c1) {
+    #|@start
+    #|    %e =w ceqw %start, %end
+    #|    jnz %e, @none, @go
+    #|@go
+    #|    %s64 =l extsw %start
+    #|    %e64 =l extsw %end
+    #|    %n =l sub %e64, %s64
+    #|    %q =l add %p, %s64
+    #|    %a =w and %c0, 255
+    #|    %b =w and %c1, 255
+    #|    %o =l call $__pion_rtw2_sbv___SET__(l %q, l %n, w %a, w %b)
+    #|    %neg =w csltl %o, 0
+    #|    jnz %neg, @none, @hit
+    #|@hit
+    #|    %r64 =l add %o, %s64
+    #|    %r =w copy %r64
+    #|    ret %r
+    #|@none
+    #|    ret -1
+    #|}
+    #|
+    #|
+  raw.replace("__SET__", set)
 }
 
 ///|
@@ -1228,6 +1247,37 @@ fn sbv_as2_native_ssa() -> String {
   #|    %h1 =w ceqw %v, %b
   #|    %eq =w or %h0, %h1
   #|    %hh =w or %sp, %eq
+  #|    jnz %hh, @hit, @next
+  #|@next
+  #|    %i1 =l add %i, 1
+  #|    jmp @loop
+  #|@hit
+  #|    ret %i
+  #|@none
+  #|    ret -1
+  #|}
+  #|
+  #|
+}
+
+///|
+/// Native scalar: first byte `< 0x20 || == a || == b` in `p[0 .. n)`, offset or -1.
+fn sbv_co2_native_ssa() -> String {
+  #|function l $__pion_rtw2_sbv_co2(l %p, l %n, w %a, w %b) {
+  #|@start
+  #|    jmp @loop
+  #|@loop
+  #|    %i =l phi @start 0, @next %i1
+  #|    %more =w csltl %i, %n
+  #|    jnz %more, @body, @none
+  #|@body
+  #|    %pa =l add %p, %i
+  #|    %v =w loadub %pa
+  #|    %lo =w csltw %v, 32
+  #|    %h0 =w ceqw %v, %a
+  #|    %h1 =w ceqw %v, %b
+  #|    %eq =w or %h0, %h1
+  #|    %hh =w or %lo, %eq
   #|    jnz %hh, @hit, @next
   #|@next
   #|    %i1 =l add %i, 1
@@ -1968,9 +2018,10 @@ fn wasm_build_sbv_f4_body() -> Array[Int] {
 }
 
 ///|
-/// `__pion_rtw2_sbv_as2(p: i64, n: i64, a: i32, b: i32) -> i64`: first byte
-/// `< 0x20`, `>= 0x80`, equal to `a & 255` or equal to `b & 255` in `p[0 .. n)`, or -1.
-fn wasm_build_sbv_as2_body() -> Array[Int] {
+/// `__pion_rtw2_sbv_{as2,co2}(p: i64, n: i64, a: i32, b: i32) -> i64`: first byte
+/// `< 0x20`, `>= 0x80` (only with `high`: as2), equal to `a & 255` or equal to
+/// `b & 255` in `p[0 .. n)`, or -1.
+fn wasm_build_sbv_set2_body(high : Bool) -> Array[Int] {
   // Params: 0=p, 1=n (i64), 2=a, 3=b (i32)
   // Locals: i32 4=pa 5=n32 6=i 7=mask 8=v; v128 9=va 10=vb 11=v32 12=vx
   let b : Array[Int] = [2, 5, 0x7F, 4, WASM_VALTYPE_V128]
@@ -2006,7 +2057,7 @@ fn wasm_build_sbv_as2_body() -> Array[Int] {
   wsb_vload(b, 4, 6)
   wsimd_local_tee(b, 12)
   wsimd_local_get(b, 11)
-  wasm_simd_op(b, WASM_SIMD_I8X16_LT_S)
+  wasm_simd_op(b, if high { WASM_SIMD_I8X16_LT_S } else { WASM_SIMD_I8X16_LT_U })
   wsimd_local_get(b, 12)
   wsimd_local_get(b, 9)
   wasm_simd_op(b, WASM_SIMD_I8X16_EQ)
@@ -2048,10 +2099,12 @@ fn wasm_build_sbv_as2_body() -> Array[Int] {
   wsimd_local_tee(b, 8)
   wsimd_i32_const(b, 32)
   b.push(0x48) // i32.lt_s
-  wsimd_local_get(b, 8)
-  wsimd_i32_const(b, 128)
-  b.push(0x4E) // i32.ge_s
-  b.push(0x72) // i32.or
+  if high {
+    wsimd_local_get(b, 8)
+    wsimd_i32_const(b, 128)
+    b.push(0x4E) // i32.ge_s
+    b.push(0x72) // i32.or
+  }
   wsimd_local_get(b, 8)
   wsimd_local_get(b, 2)
   b.push(0x46)
