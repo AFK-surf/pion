@@ -327,3 +327,29 @@ fn region_outward_err(tc : TypeChecker, at : Span, what : String) -> Unit {
     "store only Send data in it, such as a scalar or an immutable snapshot; call the closure only with parts of the same guarded value or new objects; or take the value out of the lock first with `replace`",
   )
 }
+
+///|
+/// Whether `st.ret` of a `with_lock` callback is newly created inside the callback and shares
+/// no non-`Send` object with lock `bit`.
+fn region_ret_is_fresh_copy(st : RegionState, bit : Int, lock_depth : Int) -> Bool {
+  if st.stopped { return false }
+  let r = match st.ret { Some(r) => r; None => return false }
+  if reg_shares(st, r, bit) { return false }
+  let seen : Map[Int, Bool] = Map([])
+  let work = [r / 8]
+  while work.pop() is Some(id) {
+    if seen.contains(id) { continue }
+    seen.set(id, true)
+    let n = st.nodes[id]
+    if !n.link {
+      if n.clo >= 0 || n.clo == REG_CLO_UNKNOWN || n.escaped_below_depth < lock_depth { return false }
+      if !n.detached && (((n.borrow_lock_mask & bit) != 0 && n.filled != REG_LITERAL) || n.has_external_nonsend) { return false }
+    }
+    if !n.detached { for c in n.children { work.push(c) } }
+  }
+  for c in st.calls {
+    if !c.made && c.ret is Some(cr) && seen.contains(cr / 8) { return false }
+    for s in c.seen { if seen.contains(s.0) { return false } }
+  }
+  true
+}
