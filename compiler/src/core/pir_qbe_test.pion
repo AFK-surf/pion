@@ -2750,6 +2750,321 @@ test "a method that calls itself last is a loop, as a function is" {
 }
 
 ///|
+fn tail_opt(n : Int, i : Int) -> Option[Int] {
+  if (n + i) % 7 == 0 { None } else { Some((n * 31 + i) % 11) }
+}
+
+///|
+fn tail_else(n : Int, acc : Int) -> Int {
+  if tail_opt(n, 1) is Some(a) && a > 1 && n > 0 {
+    if tail_opt(n, 2) is Some(b) && b > a {
+      tail_else(n - 1, acc + 1)
+    } else {
+      let mut t = acc
+      for i in 0..3 { t = t + (if i == a { 1 } else { 0 }) }
+      tail_else(n - 1, t + (if a < 3 { 0 } else { 1 }))
+    }
+  } else {
+    let mut t = acc
+    for i in 0..3 { t = t + i }
+    if n <= 0 { acc } else { tail_else(n - 1, t - 2) }
+  }
+}
+
+///|
+fn tail_arm(n : Int, acc : Int) -> Int {
+  match tail_opt(n, 2) {
+    Some(a) if a > 1 && n > 0 =>
+      match tail_opt(n, 5) {
+        Some(b) if b > a => tail_arm(n - 1, acc + 1)
+        _ => tail_arm(n - 1, acc + 1)
+      }
+    _ => if n <= 0 { acc } else { tail_arm(n - 1, acc + 1) }
+  }
+}
+
+///|
+fn tail_guard(n : Int, acc : Int) -> Int {
+  guard tail_opt(n, 3) is Some(a) && a > 1 && n > 0 else {
+    let mut t = acc
+    for i in 0..3 { t = t + i }
+    if n <= 0 { return acc }
+    return tail_guard(n - 1, t - 2)
+  }
+  let z = acc + a
+  tail_guard(n - 1, z - a + 1)
+}
+
+///|
+fn tail_unit(n : Int, sum : Array[Int]) -> Unit {
+  if tail_opt(n, 4) is Some(a) && a > 1 && n > 0 {
+    sum[0] = sum[0] + 1
+    tail_unit(n - 1, sum)
+  } else {
+    let mut t = sum[0]
+    for i in 0..3 { t = t + i }
+    sum[0] = t - 3
+    if n > 0 {
+      sum[0] = sum[0] + 1
+      tail_unit(n - 1, sum)
+    }
+  }
+}
+
+///|
+fn tail_return(n : Int, acc : Int) -> Int {
+  let mut i = 0
+  while i < 2 {
+    i = i + 1
+    if i == 2 && n % 2 == 0 {
+      return if tail_opt(n, 5) is Some(a) && a > 1 && n > 0 { tail_return(n - 1, acc + 1) } else {
+        let mut t = acc
+        for j in 0..3 { t = t + j }
+        if n <= 0 { acc } else { tail_return(n - 1, t - 2) }
+      }
+    }
+  }
+  let r = if tail_opt(n, 1) is Some(a) && a > 5 {
+    tail_return(n - 1, acc + 1)
+  } else if tail_opt(n, 2) is Some(a) && a > 5 {
+    tail_return(n - 1, acc + 1)
+  } else if tail_opt(n, 3) is Some(a) && a > 5 {
+    tail_return(n - 1, acc + 1)
+  } else {
+    tail_return(n - 1, acc + 1)
+  }
+  return r
+}
+
+///|
+/// Wrapped and taken apart by hand, and looked at once more where it is `None`.
+fn wrapped_by_hand(n : Int, log : Array[Int]) -> Int {
+  let o = if tail_opt(n, 1) is Some(a) { log.push(a); Some(a) } else { log.push(n); None }
+  match o { Some(v) => v; None => if o is None { 100 } else { 200 } }
+}
+
+///|
+/// The same, but what it gives is not what the function gives.
+fn wrapped_for_more(n : Int) -> Int {
+  let o = if tail_opt(n, 1) is Some(a) { Some(a) } else { None }
+  let r = match o { Some(v) => v; None => 7 }
+  r + 100
+}
+
+///|
+/// Long `else`s in a function without a value, where more may follow.
+fn wrapped_steps(n : Int, log : Array[Int]) -> Unit {
+  if n > 9 {
+    return if tail_opt(n, 1) is Some(a) && a > 5 { log.push(a) } else { log.push(n * 2 + n * 3 + n * 4 + n * 5 + n * 6 + n * 7) }
+  }
+  let done = if n > 4 { log.push(n); true } else {
+    if tail_opt(n, 1) is Some(a) && a > 5 { log.push(a) } else { log.push(n * 2 + n * 3 + n * 4 + n * 5 + n * 6 + n * 7) }
+    false
+  }
+  if done { } else { log.push(0 - n) }
+}
+
+///|
+test "a call that ends a guarded arm, or a branch whose else is long, is a loop too" {
+  assert_eq(tail_else(3000000, 0), 3000000)
+  assert_eq(tail_arm(3000000, 0), 3000000)
+  assert_eq(tail_guard(3000000, 0), 3000000)
+  assert_eq(tail_return(3000000, 0), 3000000)
+  let sum = [0]
+  tail_unit(3000000, sum)
+  assert_eq(sum, [3000000])
+}
+
+///|
+fn ww_make(ws : Array[Weak[Int]], i : Int) -> Strong[Int] {
+  let h = Strong::new(i)
+  ws.push(h.downgrade())
+  h
+}
+
+///|
+fn ww_mk_opt(ws : Array[Weak[Int]], i : Int) -> Option[Strong[Int]] {
+  Some(ww_make(ws, i))
+}
+
+///|
+fn ww_probe_assign(c : Bool, write : Bool, ws : Array[Weak[Int]]) -> Strong[Int] {
+  let mut o : Option[Strong[Int]] = if c { Some(ww_make(ws, 11)) } else { None }
+  match o {
+    Some(v) => v
+    None => {
+      if write { o = Some(ww_make(ws, 22)) }
+      if write && ws[0].is_alive() { ww_make(ws, 33) } else { ww_make(ws, 44) }
+    }
+  }
+}
+
+///|
+fn ww_probe_call(c : Bool, write : Bool, ws : Array[Weak[Int]]) -> Strong[Int] {
+  let mut o : Option[Strong[Int]] = if c { Some(ww_make(ws, 11)) } else { None }
+  match o {
+    Some(v) => v
+    None => {
+      if write { o = ww_mk_opt(ws, 22) }
+      if write && ws[0].is_alive() { ww_make(ws, 33) } else { ww_make(ws, 44) }
+    }
+  }
+}
+
+///|
+test "pir_early_returns keeps outer let mut slot alive when rest only writes it" {
+  let cases = [
+    (true, true, 11, true),
+    (true, false, 11, true),
+    (false, true, 33, false),
+    (false, false, 44, true),
+  ]
+  for case_ in cases {
+    let (c, write, want_val, want_alive) = case_
+    let ws1 : Array[Weak[Int]] = []
+    let v1 = ww_probe_assign(c, write, ws1)
+    assert_eq(v1.get(), want_val)
+    assert_eq(ws1[0].is_alive(), want_alive)
+    let ws2 : Array[Weak[Int]] = []
+    let v2 = ww_probe_call(c, write, ws2)
+    assert_eq(v2.get(), want_val)
+    assert_eq(ws2[0].is_alive(), want_alive)
+  }
+}
+
+///|
+test "a value wrapped by hand is returned early only where it is what the function gives" {
+  let log : Array[Int] = []
+  assert_eq([wrapped_by_hand(6, log), wrapped_by_hand(2, log), wrapped_for_more(6), wrapped_for_more(2)], [100, 8, 107, 108])
+  for n in [3, 4, 5, 10, 12] { wrapped_steps(n, log) }
+  assert_eq(log, [6, 8, 6, -3, 108, -4, 5, 270, 10])
+}
+
+///|
+test "an else that the parts of its condition share is compiled once, unless it is short" {
+  let ssa_of = fn(body : String) -> String {
+    let src = "pub fn opt(n : Int, m : Int) -> Option[Int] { if n == m { Some(n) } else { None } }\npub fn last(log : Array[Int], n : Int) -> Int { log.push(n); log.push(n + 1); log.length() }\npub fn f(n : Int, log : Array[Int]) -> Int {\n" + body + "\n}\n"
+    let cr = check_source_files_full("else_once", ["else_once.pion"], [src])
+    assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+    emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "").ssa
+  }
+  let calls = fn(ssa : String) -> Int { p58_count_substr(ssa, "call $pion_fn_last(") }
+  let one = fn(else_c : String) -> Int { calls(ssa_of("if opt(n, 1) is Some(a) && a > 1 { a } else { " + else_c + " }")) }
+  assert_eq(one("last(log, 77)"), 2)
+  let long = "last(log, 77 + n * 2 + n * 3 + n * 4 + n * 5 + n * 6)"
+  assert_eq(one(long), 1)
+  // A closure returns the value where it is made too, without the `Some` around it.
+  let form = "if opt(n, 1) is Some(a) && a > 1 { a } else { " + long + " }"
+  let somes = fn(body : String) -> Int { p58_count_substr(ssa_of(body), ", 4294967296") }
+  assert_eq(somes("let c = [fn(n : Int) -> Int { " + form + " }]\nc[0](n)"), somes(form))
+  // An arm that returns by itself needs no such value either.
+  assert_eq(ssa_of("if opt(n, 1) is Some(a) && a > 1 { return a } else { " + long + " }"), ssa_of(form))
+  // `else if` after `else if`: as much code for each one more, not twice the code.
+  let chain = fn(n : Int, cond : String, then_c : String, else_c : String) -> String {
+    let sb = StringBuilder::new()
+    for i in 0..<n { sb.write_string("if opt(n, \{i}) is Some(a) && " + cond + " { " + then_c + " } else ") }
+    sb.write_string("{ " + else_c + " }")
+    sb.to_string()
+  }
+  let forms = [
+    fn(n : Int) -> String { chain(n, "a > 1", "a + 1", "last(log, 77)") },
+    fn(n : Int) -> String { "let r = " + chain(n, "a > 1", "a + 1", "last(log, 77)") + "\nr + 1" },
+    fn(n : Int) -> String { chain(n, "a > 1", "log.push(a)", "let _ = last(log, 77)") + "\nlog.length()" },
+    fn(n : Int) -> String { chain(n, "(opt(a, 3) is Some(b) && b > 1)", "return b", "return last(log, 77)") },
+  ]
+  for form in forms {
+    let sizes : Array[Int] = []
+    let lasts : Array[Int] = []
+    for n in [8, 10, 12, 14] {
+      let ssa = ssa_of(form(n))
+      sizes.push(ssa.length())
+      lasts.push(calls(ssa))
+      assert_true(ssa.length() < sizes[0] * 2, "\{n}: \{ssa.length()} bytes, 8: \{sizes[0]}")
+    }
+    assert_eq(lasts, [lasts[0], lasts[0], lasts[0], lasts[0]])
+    assert_true(sizes[3] - sizes[2] <= (sizes[1] - sizes[0]) * 11 / 10, "\{sizes[0]} \{sizes[1]} \{sizes[2]} \{sizes[3]}")
+  }
+  // `#verify` functions run `pir_early_returns` too so `--release` tail calls stay loops.
+  let vsrc =
+    #|#verify
+    #|pub fn vopt(n : Int, i : Int) -> Option[Int] {
+    #|  if (n + i) % 7 == 0 { None } else { Some((n % 1000 * 31 + i) % 11) }
+    #|}
+    #|#verify
+    #|pub fn vcount(n : Int, acc : Int) -> Int {
+    #|  if vopt(n, 1) is Some(a) && a > 1 && n > 0 {
+    #|    vcount(n - 1, acc + 1)
+    #|  } else {
+    #|    let mut t = acc
+    #|    for i in 0..3 { t = t + i }
+    #|    for i in 0..3 { t = t - i }
+    #|    if n <= 0 { t } else { vcount(n - 1, t + 1) }
+    #|  }
+    #|}
+    #|#verify
+    #|pub fn vguard(n : Int, acc : Int) -> Int {
+    #|  guard vopt(n, 3) is Some(a) && a > 1 && n > 0 else {
+    #|    let mut t = acc
+    #|    for i in 0..3 { t = t + i }
+    #|    if n <= 0 { return acc }
+    #|    return vguard(n - 1, t - 2)
+    #|  }
+    #|  let z = acc + a
+    #|  vguard(n - 1, z - a + 1)
+    #|}
+  let vcr = check_source_files_full("verify_else_once", ["verify_else_once.pion"], [vsrc])
+  assert_true(vcr.diagnostics.length() == 0, check_result_to_json(vcr.diagnostics))
+  let vssa = emit_qbe_package_with_tc_target(vcr.pkg, vcr.tc, true, "").ssa
+  // Only `vopt`'s own `Some(...)` remains; `vcount` and `vguard` do not wrap in `Option`.
+  assert_eq(p58_count_substr(vssa, ", 4294967296"), 1)
+  // Every self-call in `vcount` and `vguard` stays a direct tail call (`call` followed by `ret`).
+  let vlines = vssa.split("\n")
+  let mut tail_calls = 0
+  for i in 0..<vlines.length() {
+    let line = vlines[i]
+    if line.contains("call $pion_fn_vcount(") || line.contains("call $pion_fn_vguard(") {
+      assert_true(i + 1 < vlines.length() && vlines[i + 1].trim().starts_with("ret %"), line)
+      tail_calls = tail_calls + 1
+    }
+  }
+  assert_eq(tail_calls, 4)
+  // After inlining `g` into `f`, `pir_early_returns` must still unwrap `Some` so `f`'s self-calls stay TCO/tail calls.
+  let isrc =
+    #|pub fn opt(n : Int, i : Int) -> Option[Int] {
+    #|  if (n + i) % 7 == 0 { None } else { Some((n % 1000 * 31 + i) % 11) }
+    #|}
+    #|pub fn g(n : Int, acc : Int) -> Int {
+    #|  if opt(n, 1) is Some(a) && a > 1 && n > 0 {
+    #|    f(n - 1, acc + 1)
+    #|  } else {
+    #|    f(n - 1, acc + n % 1 + 1)
+    #|  }
+    #|}
+    #|pub fn f(n : Int, acc : Int) -> Int {
+    #|  if n <= 0 { return acc }
+    #|  let mut i = 0
+    #|  while i < 3 {
+    #|    i = i + 1
+    #|    if i == 2 { return g(n, acc) }
+    #|  }
+    #|  acc
+    #|}
+  let icr = check_source_files_full("inline_else_once", ["inline_else_once.pion"], [isrc])
+  assert_true(icr.diagnostics.length() == 0, check_result_to_json(icr.diagnostics))
+  let issa = emit_qbe_package_with_tc_target(icr.pkg, icr.tc, true, "").ssa
+  let ilines = issa.split("\n")
+  let mut in_f = false
+  for i in 0..<ilines.length() {
+    let line = ilines[i]
+    if line.contains("function ") && line.contains("$pion_fn_f(") { in_f = true }
+    else if in_f && line.trim() == "}" { in_f = false }
+    else if in_f && line.contains("call $pion_fn_f(") {
+      assert_true(i + 1 < ilines.length() && ilines[i + 1].trim().starts_with("ret %"), line)
+    }
+  }
+}
+
+///|
 test "pir_p5_1_self_recursion_and_tco_trma" {
   // 1. Runtime verification: mutable-field unlink must NOT UAF, 2-param RC swap,
   //    non-tail self-recursion (`fib`), `__tco_a_0` name collision, and
