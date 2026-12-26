@@ -1,12 +1,14 @@
 #!/bin/sh
 # The one definition of how the pionc that is installed or packaged is built (SPEC.md §6
-# "Compiler Fingerprint"): `<driver> build --release` of compiler/src/{core,cli}, run from the
-# checkout root with relative inputs, a fresh cache, PION_TARGET / PION_SRC / PION_REGISTRY unset,
-# and no --emit-ssa. The link id half of `pion_cli_compiler_id` hashes the linked objects, and
-# --emit-ssa builds the whole program as one object instead of one per module: same code, another
-# id, so every official path (scripts/build-release.sh, scripts/install.sh, the per-commit
-# toolchains of scripts/ci-toolchain.py stage) calls this script and they all agree on
-# `cache_fp.front`. scripts/check-invariants.sh rejects such a build anywhere else.
+# "Compiler Fingerprint"): `<driver> build --release --strip` of compiler/src/{core,cli}, run from
+# the checkout root with relative inputs, a fresh cache, PION_TARGET / PION_SRC / PION_REGISTRY
+# unset, and no --emit-ssa. `--strip` only drops the final executable's symbol table and debug info
+# (not the hashed .o objects, so `pion_cli_compiler_id` / `cache_fp.front` are unaffected). The link
+# id half of `pion_cli_compiler_id` hashes the linked objects, and --emit-ssa builds the whole
+# program as one object instead of one per module: same code, another id, so every official path
+# (scripts/build-release.sh, scripts/install.sh, the per-commit toolchains of
+# scripts/ci-toolchain.py stage) calls this script and they all agree on `cache_fp.front`.
+# scripts/check-invariants.sh rejects such a build anywhere else.
 #
 # Usage: sh scripts/build-pionc-release.sh <driver pionc> <output> [--ssa <file>]
 #   --ssa <file>  also write the --release SSA of compiler/src to <file> (a second build, for
@@ -83,7 +85,7 @@ cd "$ROOT_DIR"
 if [ "$OUTPUT" = "$ROOT_DIR/out/pionc_release$EXE" ]; then
   rm -f "$ROOT_DIR/out/.release-rev"
 fi
-PION_NO_PROVENANCE=1 PION_CACHE_DIR="$TMP_DIR/cas" "$DRIVER" build --release -o "$OUTPUT" compiler/src/core compiler/src/cli
+PION_NO_PROVENANCE=1 PION_CACHE_DIR="$TMP_DIR/cas" "$DRIVER" build --release --strip -o "$OUTPUT" compiler/src/core compiler/src/cli
 if [ -n "$SSA" ]; then
   # Its own cache: the whole-program object of --emit-ssa never meets the delivered one's.
   PION_NO_PROVENANCE=1 PION_CACHE_DIR="$TMP_DIR/cas_ssa" "$DRIVER" build --release --emit-ssa "$SSA" -o "$TMP_DIR/pionc_ssa$EXE" \
