@@ -534,13 +534,20 @@ GROUP_PIDS="$GROUP_PIDS $!"
 
 (
 export PION_CACHE_DIR="$W/cache_g3"
+# The next two scenarios hold for both kinds of mirror: a registry given as a path
+# is mirrored whole, one given as a URL thin (its newest commit, of it the index).
+for KIND in whole thin; do
+(
+W="$W/$KIND"
+mkdir -p "$W/src"
+if [ "$KIND" = thin ]; then R="file://$W"; else R="$W"; fi
 # --- the upstream default branch moves ----------------------------------------
 mkdir -p "$W/src/br"
 printf '{"schema_version": 1, "packages": [{"name": "first"}]}\n' > "$W/src/br/catalog.json"
 (cd "$W/src/br" && $G init -q && $G add -A && $G commit -q -m first)
 git clone -q --bare "$W/src/br" "$W/br.git"
 C7="$W/cache7"
-OUT=$(PION_CACHE_DIR="$C7" "$PIONC" search --json --registry "$W/br.git")
+OUT=$(PION_CACHE_DIR="$C7" "$PIONC" search --json --registry "$R/br.git")
 jcheck "$OUT" 'names == ["first"] and d["packages"][0]["wasm32"] is None and d["packages"][0]["world_free"] is None and d["packages"][0]["summary"] == ""' "default branch main; omitted catalog fields take their defaults (null flags)"
 detached_at "$(ls -d "$C7"/registry/*.git)" "$(git -C "$W/src/br" rev-parse HEAD)" || fail "a fresh mirror is born with a detached HEAD at the upstream commit"
 printf '{"schema_version": 1, "packages": [{"name": "second"}]}\n' > "$W/src/br/catalog.json"
@@ -548,16 +555,16 @@ printf '{"schema_version": 1, "packages": [{"name": "second"}]}\n' > "$W/src/br/
 export TRUNK=$(git -C "$W/src/br" rev-parse HEAD)
 git --git-dir "$W/br.git" symbolic-ref HEAD refs/heads/trunk
 git --git-dir "$W/br.git" branch -q -D main
-OUT=$(PION_CACHE_DIR="$C7" "$PIONC" search --json --refresh --registry "$W/br.git")
+OUT=$(PION_CACHE_DIR="$C7" "$PIONC" search --json --refresh --registry "$R/br.git")
 jcheck "$OUT" 'names == ["second"] and d["stale"] is False and d["commit"] == os.environ["TRUNK"]' "--refresh follows a new upstream default branch (old one deleted)"
 STAMP1=$(cat "$C7"/registry/*.git/.pion_last_fetch)
 # Upstream deletes the published branch and points HEAD at a branch that does not exist.
 git --git-dir "$W/br.git" symbolic-ref HEAD refs/heads/gone
 git --git-dir "$W/br.git" update-ref -d refs/heads/trunk
-OUT=$(PION_CACHE_DIR="$C7" "$PIONC" search --json --refresh --registry "$W/br.git")
+OUT=$(PION_CACHE_DIR="$C7" "$PIONC" search --json --refresh --registry "$R/br.git")
 jcheck "$OUT" 'names == ["second"] and d["stale"] is True and d["commit"] == os.environ["TRUNK"]' "deleted branch + dangling upstream HEAD: the refresh fails as stale and the last snapshot stays readable"
 [ "$STAMP1" = "$(cat "$C7"/registry/*.git/.pion_last_fetch)" ] || fail "a failed refresh renewed the TTL stamp"
-OUT=$(PION_CACHE_DIR="$C7" "$PIONC" search --json --offline --registry "$W/br.git")
+OUT=$(PION_CACHE_DIR="$C7" "$PIONC" search --json --offline --registry "$R/br.git")
 jcheck "$OUT" 'names == ["second"] and d["commit"] == os.environ["TRUNK"]' "after the failed mid-refresh the old mirror HEAD is intact and readable"
 # Upstream HEAD detached at a commit no branch or tag points to: --refresh must fetch it explicitly.
 printf '{"schema_version": 1, "packages": [{"name": "third"}]}\n' > "$W/src/br/catalog.json"
@@ -566,7 +573,7 @@ export DETACHED=$(git -C "$W/src/br" rev-parse HEAD)
 git --git-dir "$W/br.git" update-ref --no-deref HEAD "$DETACHED"
 git --git-dir "$W/br.git" update-ref -d refs/tmp/third
 [ -z "$(git --git-dir "$W/br.git" for-each-ref --points-at "$DETACHED")" ] || fail "fixture: the detached commit must be unreferenced"
-OUT=$(PION_CACHE_DIR="$C7" "$PIONC" search --json --refresh --registry "$W/br.git")
+OUT=$(PION_CACHE_DIR="$C7" "$PIONC" search --json --refresh --registry "$R/br.git")
 jcheck "$OUT" 'names == ["third"] and d["stale"] is False and d["commit"] == os.environ["DETACHED"]' "--refresh follows a detached upstream HEAD outside every ref"
 M7=$(ls -d "$C7"/registry/*.git)
 detached_at "$M7" "$DETACHED" || fail "a successful refresh publishes a detached HEAD at the new commit"
@@ -574,24 +581,25 @@ detached_at "$M7" "$DETACHED" || fail "a successful refresh publishes a detached
 git --git-dir "$W/br.git" update-ref refs/heads/trunk "$DETACHED"
 git --git-dir "$W/br.git" symbolic-ref HEAD refs/heads/trunk
 export TRUNK_A="$DETACHED"
-OUT=$(PION_CACHE_DIR="$C7" "$PIONC" search --json --refresh --registry "$W/br.git")
+OUT=$(PION_CACHE_DIR="$C7" "$PIONC" search --json --refresh --registry "$R/br.git")
 jcheck "$OUT" 'names == ["third"] and d["stale"] is False and d["commit"] == os.environ["TRUNK_A"]' "refresh to trunk A"
 detached_at "$M7" "$TRUNK_A" || fail "HEAD stays detached even when upstream HEAD is a branch"
-# An older pionc left a symbolic HEAD -> refs/heads/trunk. Upstream force-pushes B
-# to trunk (the fetch pulls it) and breaks its HEAD: the snapshot must stay A, never B.
-git --git-dir "$M7" symbolic-ref HEAD refs/heads/trunk
+# An older pionc left a symbolic HEAD -> refs/heads/trunk (in a whole mirror; it made
+# no other). Upstream force-pushes B to trunk (the fetch pulls it) and breaks its HEAD:
+# the snapshot must stay A, never B.
+[ "$KIND" = thin ] || git --git-dir "$M7" symbolic-ref HEAD refs/heads/trunk
 STAMP2=$(cat "$M7/.pion_last_fetch")
 printf '{"schema_version": 1, "packages": [{"name": "fourth"}]}\n' > "$W/src/br/catalog.json"
 (cd "$W/src/br" && $G commit -q -am fourth && $G push -q -f "$W/br.git" HEAD:refs/heads/trunk)
 export TRUNK_B=$(git -C "$W/src/br" rev-parse HEAD)
 git --git-dir "$W/br.git" symbolic-ref HEAD refs/heads/gone
-OUT=$(PION_CACHE_DIR="$C7" "$PIONC" search --json --refresh --registry "$W/br.git")
+OUT=$(PION_CACHE_DIR="$C7" "$PIONC" search --json --refresh --registry "$R/br.git")
 jcheck "$OUT" 'names == ["third"] and d["stale"] is True and d["commit"] == os.environ["TRUNK_A"]' "a fetched-but-unpublished commit never replaces the snapshot (symbolic HEAD migrated first)"
-OUT=$(PION_CACHE_DIR="$C7" "$PIONC" search --json --offline --registry "$W/br.git")
+OUT=$(PION_CACHE_DIR="$C7" "$PIONC" search --json --offline --registry "$R/br.git")
 jcheck "$OUT" 'names == ["third"] and d["commit"] == os.environ["TRUNK_A"]' "offline still reads the published snapshot"
 [ "$STAMP2" = "$(cat "$M7/.pion_last_fetch")" ] || fail "a failed refresh renewed the TTL stamp"
 detached_at "$M7" "$TRUNK_A" || fail "the legacy symbolic HEAD was detached at A"
-[ "$(git --git-dir "$M7" rev-parse refs/heads/trunk)" = "$TRUNK_B" ] || fail "fixture: the fetch must have moved trunk to B"
+[ "$KIND" = thin ] || [ "$(git --git-dir "$M7" rev-parse refs/heads/trunk)" = "$TRUNK_B" ] || fail "fixture: the fetch must have moved trunk to B"
 
 # --- a slow refresh never overwrites a newer concurrent publish ---------------
 # Mirror at A, upstream at B. Refresh #1 is held (FIFO barrier in a `git`
@@ -602,7 +610,7 @@ printf '{"schema_version": 1, "packages": [{"name": "ca"}]}\n' > "$W/src/cc/cata
 (cd "$W/src/cc" && $G init -q && $G add -A && $G commit -q -m A)
 git clone -q --bare "$W/src/cc" "$W/cc.git"
 C9="$W/cache9"
-PION_CACHE_DIR="$C9" "$PIONC" search --json --registry "$W/cc.git" > /dev/null
+PION_CACHE_DIR="$C9" "$PIONC" search --json --registry "$R/cc.git" > /dev/null
 M9=$(ls -d "$C9"/registry/*.git)
 printf '{"schema_version": 1, "packages": [{"name": "cb"}]}\n' > "$W/src/cc/catalog.json"
 (cd "$W/src/cc" && $G commit -q -am B && $G push -q "$W/cc.git" main)
@@ -623,21 +631,166 @@ esac
 exit \$rc
 WRAP
 chmod +x "$BAR/bin/git"
-(PATH="$BAR/bin:$PATH" PION_CACHE_DIR="$C9" "$PIONC" search --json --refresh --registry "$W/cc.git" > "$BAR/slow.out" 2>&1; echo "$?" > "$BAR/slow.rc") &
+(PATH="$BAR/bin:$PATH" PION_CACHE_DIR="$C9" "$PIONC" search --json --refresh --registry "$R/cc.git" > "$BAR/slow.out" 2>&1; echo "$?" > "$BAR/slow.rc") &
 SLOW=$!
 bounded sh -c 'read r < "$1"' sh "$BAR/ready" || fail "the slow refresh never reached its ls-remote"
 printf '{"schema_version": 1, "packages": [{"name": "cc"}]}\n' > "$W/src/cc/catalog.json"
 (cd "$W/src/cc" && $G commit -q -am C && $G push -q "$W/cc.git" main)
 export COMMIT_C=$(git -C "$W/src/cc" rev-parse HEAD)
-OUT=$(PION_CACHE_DIR="$C9" "$PIONC" search --json --refresh --registry "$W/cc.git")
+OUT=$(PION_CACHE_DIR="$C9" "$PIONC" search --json --refresh --registry "$R/cc.git")
 jcheck "$OUT" 'names == ["cc"] and d["stale"] is False and d["commit"] == os.environ["COMMIT_C"]' "the fast refresh publishes C"
 echo go > "$BAR/done"
 wait "$SLOW" || true
 echo "slow refresh -> $(cat "$BAR/slow.out")"
 jcheck "$(cat "$BAR/slow.out")" 'd["ok"] and d["stale"] is True and d["commit"] == os.environ["COMMIT_C"]' "the slow refresh loses the CAS and reads the winner C"
-OUT=$(PION_CACHE_DIR="$C9" "$PIONC" search --json --offline --registry "$W/cc.git")
+OUT=$(PION_CACHE_DIR="$C9" "$PIONC" search --json --offline --registry "$R/cc.git")
 jcheck "$OUT" 'names == ["cc"] and d["commit"] == os.environ["COMMIT_C"]' "the newer publish C survives the slow refresh"
 detached_at "$M9" "$COMMIT_C" || fail "HEAD stays detached at C"
+case "$KIND $M7 $M9" in
+  whole*.thin.git*) fail "a path is mirrored whole: $M7 $M9" ;;
+  "thin "*.thin.git" "*.thin.git | whole*) ;;
+  *) fail "a URL is mirrored thin: $M7 $M9" ;;
+esac
+) || exit 1
+done
+
+# --- a thin mirror: one commit, and of its files only the index ----------------
+mkdir -p "$W/src/thin/index" "$W/src/thin/packages/tlib/src"
+printf '[package]\nname = "tlib"\nversion = "1.0.0"\n' > "$W/src/thin/packages/tlib/pion.toml"
+printf 'pub fn answer() -> Int { 1 }\n' > "$W/src/thin/packages/tlib/src/lib.pion"
+TURL="file://$W/thin.git"
+for V in 1 2 3; do
+  printf 'name = "tlib"\nversion = "%s.0.0"\ngit = "%s"\nbranch = "main"\nsubdir = "packages/tlib"\n' "$V" "$TURL" > "$W/src/thin/index/tlib.toml"
+  printf 'name = "other"\nversion = "0.1.0"\ngit = "%s"\nbranch = "main"\n' "$TURL" > "$W/src/thin/index/other.toml"
+  (cd "$W/src/thin" && { [ -d .git ] || $G init -q; } && $G add -A && $G commit -q -m "v$V")
+done
+git clone -q --bare "$W/src/thin" "$W/thin.git"
+git --git-dir "$W/thin.git" config uploadpack.allowFilter true
+TKEY=$(python3 -S -c 'import hashlib, sys; print(hashlib.sha256(sys.argv[1].encode()).hexdigest())' "$TURL")
+C12="$W/cache12"
+M12="$C12/registry/$TKEY.thin.git"
+# A git that writes down what goes over the network, and with GIT_OLD=1 is too old for `--filter`.
+export TLOG="$W/thin.log"
+mkdir -p "$W/tbin"
+cat > "$W/tbin/git" <<WRAP
+#!/bin/sh
+for a in "\$@"; do
+  case \$a in
+    clone | fetch | ls-remote) echo "\$*" >> "$TLOG" ;;
+    --filter=*) if [ -n "\${GIT_OLD:-}" ]; then echo "error: unknown option \\\`filter=blob:none'" >&2; exit 129; fi ;;
+  esac
+done
+exec "$REAL_GIT" "\$@"
+WRAP
+chmod +x "$W/tbin/git"
+tsearch() { : > "$TLOG"; PATH="$W/tbin:$PATH" PION_CACHE_DIR="$C12" PION_GIT_RETRY_BACKOFF_MS=0 "$PIONC" search --json --registry "$TURL" "$@"; }
+sent() { grep -c -- "$1" "$TLOG" || true; } # sent <text>: how many of those commands have it
+lacks() { git --git-dir "$M12" rev-list --objects --missing=print --max-count=1 HEAD -- "$@" | grep -c '^?' || true; }
+OUT=$(tsearch)
+jcheck "$OUT" 'names == ["other", "tlib"] and d["packages"][1]["version"] == "3.0.0" and d["stale"] is False' "a thin mirror lists the packages"
+[ ! -e "$C12/registry/$TKEY.git" ] || fail "a URL needs no whole mirror"
+detached_at "$M12" "$(git -C "$W/src/thin" rev-parse HEAD)" || fail "a thin mirror is born with a detached HEAD at the upstream commit"
+[ "$(git --git-dir "$M12" rev-list --count HEAD)" = 1 ] || fail "a thin mirror holds one commit, not upstream's three"
+[ "$(lacks packages)" = 2 ] || fail "a package's sources stay on the server: $(lacks packages)"
+[ "$(lacks index)" = 0 ] || fail "the index is all there"
+[ "$(sent ' clone ') $(sent ' fetch ')" = "1 1" ] || fail "one clone, one fetch for the files: $(cat "$TLOG")"
+OUT=$(tsearch --refresh)
+jcheck "$OUT" 'd["stale"] is False' "a refresh with nothing new"
+[ "$(sent ls-remote) $(sent ' fetch ')" = "1 0" ] || fail "with nothing new a refresh only asks: $(cat "$TLOG")"
+# One entry changes: the commit and that file are fetched, over the lock that a killed git left.
+sed 's/3\.0\.0/4.0.0/' "$W/src/thin/index/tlib.toml" > "$W/tlib4.toml"
+cp "$W/tlib4.toml" "$W/src/thin/index/tlib.toml"
+(cd "$W/src/thin" && $G commit -q -am v4 && $G push -q "$W/thin.git" main)
+: > "$M12/shallow.lock"
+OUT=$(tsearch --refresh)
+jcheck "$OUT" 'd["packages"][1]["version"] == "4.0.0" and d["stale"] is False' "a refresh brings the new commit"
+[ "$(sent --depth=1) $(sent ' fetch ')" = "1 2" ] || fail "one fetch for the commit, one for the file: $(cat "$TLOG")"
+[ "$(sent "$(git -C "$W/src/thin" rev-parse HEAD:index/tlib.toml)") $(sent "$(git -C "$W/src/thin" rev-parse HEAD:index/other.toml)")" = "1 0" ] || fail "only the file that changed is fetched: $(cat "$TLOG")"
+[ "$(git --git-dir "$M12" rev-list --count HEAD) $(lacks packages) $(lacks index)" = "1 2 0" ] || fail "the refreshed mirror is as thin as before"
+# A file of the index is lost: the next refresh brings it back, though upstream did not move.
+rm -rf "$W/c12.lost" && cp -R "$C12" "$W/c12.lost"
+(
+C12="$W/c12.lost"
+M12="$C12/registry/$TKEY.thin.git"
+find "$M12/objects/pack" -type f | while read -r F; do chmod u+w "$F"; done
+for F in "$M12"/objects/pack/*.pack; do
+  [ "$(git --git-dir "$M12" show-index < "${F%.pack}.idx" | wc -l | tr -d ' ')" -gt 2 ] || rm -f "${F%.pack}".*
+done
+[ "$(git --git-dir "$M12" rev-list --count HEAD) $(lacks index)" = "1 2" ] || fail "fixture: the files of the index must be lost, and only they"
+OUT=$(tsearch --refresh)
+jcheck "$OUT" 'd["packages"][1]["version"] == "4.0.0" and d["stale"] is False' "a lost file is fetched again"
+[ "$(lacks index)" = 0 ] || fail "the index is whole again"
+) || exit 1
+# Two refreshes at once: the second waits while the first fetches, and finds the commit there.
+sed 's/4\.0\.0/5.0.0/' "$W/tlib4.toml" > "$W/src/thin/index/tlib.toml"
+(cd "$W/src/thin" && $G commit -q -am v5 && $G push -q "$W/thin.git" main)
+TBAR="$W/tbar"
+mkdir -p "$TBAR/bin"
+mkfifo "$TBAR/ready" "$TBAR/asked" "$TBAR/go"
+cat > "$TBAR/bin/git" <<WRAP
+#!/bin/sh
+case " \$* " in
+  *" fetch "*" --depth=1 "*)
+    echo depth >> "$TBAR/log"
+    if mkdir "$TBAR/held" 2>/dev/null; then echo ready > "$TBAR/ready"; read _ < "$TBAR/go"; fi ;;
+  *" ls-remote "*)
+    "$REAL_GIT" "\$@"; rc=\$?
+    if [ -d "$TBAR/held" ]; then echo asked > "$TBAR/asked"; fi
+    exit \$rc ;;
+esac
+exec "$REAL_GIT" "\$@"
+WRAP
+chmod +x "$TBAR/bin/git"
+trefresh() { PATH="$TBAR/bin:$PATH" PION_CACHE_DIR="$C12" "$PIONC" search --json --refresh --registry "$TURL"; }
+trefresh > "$TBAR/1.out" &
+T1=$!
+bounded sh -c 'read r < "$1"' sh "$TBAR/ready" || fail "the first refresh never fetched"
+trefresh > "$TBAR/2.out" &
+T2=$!
+bounded sh -c 'read r < "$1"' sh "$TBAR/asked" || fail "the second refresh never asked"
+echo go > "$TBAR/go"
+wait "$T1" && wait "$T2" || fail "two refreshes at once: $(cat "$TBAR/1.out" "$TBAR/2.out")"
+for N in 1 2; do
+  jcheck "$(cat "$TBAR/$N.out")" 'd["packages"][1]["version"] == "5.0.0"' "refresh $N of two at once"
+done
+[ "$(wc -l < "$TBAR/log" | tr -d ' ')" = 1 ] || fail "two refreshes at once fetch the commit once"
+# `add` reads its entry from the thin mirror, and the package comes from its own repository.
+"$PIONC" init --json "$W/tapp" > /dev/null
+OUT=$(PION_CACHE_DIR="$C12" "$PIONC" add --json --registry "$TURL" tlib "$W/tapp")
+expect "$OUT" '"ok":true' "add from a thin mirror"
+[ "$(lacks packages)" = 2 ] || fail "add fetched a package's sources into the mirror"
+# git tidies the mirror up by itself, and what is published stays whole.
+git --git-dir "$M12" config gc.autoPackLimit 1
+for V in 1 2 3; do
+  sed "s/4\.0\.0/6.$V.0/" "$W/tlib4.toml" > "$W/src/thin/index/tlib.toml"
+  (cd "$W/src/thin" && $G commit -q -am "v6.$V" && $G push -q "$W/thin.git" main)
+  OUT=$(tsearch --refresh)
+  jcheck "$OUT" 'd["packages"][1]["version"] == "6.'"$V"'.0" and d["stale"] is False' "refresh $V with a gc"
+  [ "$(git --git-dir "$M12" rev-list --count HEAD) $(lacks packages) $(lacks index)" = "1 2 0" ] || fail "refresh $V with a gc left the mirror as it should be"
+done
+[ "$(ls "$M12"/objects/pack/*.pack | wc -l | tr -d ' ')" -le 3 ] || fail "gc did not run: $(ls "$M12/objects/pack")"
+# A server that sends no part of a commit sends the whole commit: that serves as well.
+git --git-dir "$W/thin.git" config uploadpack.allowFilter false
+C12="$W/cache12b"
+M12="$C12/registry/$TKEY.thin.git"
+OUT=$(tsearch)
+jcheck "$OUT" 'names == ["other", "tlib"] and d["stale"] is False' "a server without filters"
+[ "$(git --git-dir "$M12" rev-list --count HEAD) $(lacks packages) $(sent ' fetch ')" = "1 0 0" ] || fail "a server without filters sends one whole commit, and nothing is left to fetch: $(cat "$TLOG")"
+# A git (or a server) that cannot do this gets the whole mirror, which then stays the one in use.
+C12="$W/cache12c"
+OUT=$(GIT_OLD=1 tsearch)
+jcheck "$OUT" 'names == ["other", "tlib"] and d["stale"] is False' "a git without filters"
+[ "$(sent --filter) $(sent --mirror)" = "1 1" ] || fail "the whole mirror comes after the thin one failed: $(cat "$TLOG")"
+[ "$(ls -d "$C12"/registry/*.git)" = "$C12/registry/$TKEY.git" ] || fail "only the whole mirror is left: $(ls "$C12/registry")"
+OUT=$(tsearch --refresh)
+jcheck "$OUT" 'd["stale"] is False' "the whole mirror is refreshed"
+[ "$(sent --filter) $(sent --prune)" = "0 1" ] || fail "a mirror that is there whole stays whole: $(cat "$TLOG")"
+# No server: the reason comes at once, without a second try for the whole mirror.
+C12="$W/cache12d"
+: > "$TLOG"
+OUT=$(PATH="$W/tbin:$PATH" PION_CACHE_DIR="$C12" PION_GIT_RETRY_BACKOFF_MS=0 run_fail "$PIONC" search --json --registry "file://$W/absent.git")
+expect "$OUT" '"code":"E_REGISTRY_UNREACHABLE"' "a registry that is not there"
+[ "$(sent ' clone ')" = 1 ] || fail "a registry that is not there is asked for once: $(cat "$TLOG")"
 
 # --- Windows drive roots are local paths, `g:repo.git` is an scp remote -------
 OUT=$(run_fail "$PIONC" search --json --offline --registry C:)
