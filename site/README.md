@@ -21,12 +21,14 @@ sh site/run_e2e.sh out/pionc2
 
 It runs the generator's own tests, builds the site from outside the repository, and then:
 
-- `check_page.mjs` works every figure out again from the benchmark's result files, and checks the package count, the README's "For agents" section, the install command, that nothing is said in English alone, and that every asset and mock is there and used.
+- `check_page.mjs` works every figure out again from the benchmark's result files, and checks the package count and the packages named, the README's "For agents" section, the install command, that nothing is said in English alone, and that every asset and mock is there and used.
 - `check_layout.mjs` lays both pages out in headless Chrome/Chromium in English and Chinese from 320 to 1920 px, and presses everything there is to press. It uses `$PION_SITE_CHROME` or the first Chrome/Chromium it finds; `SITE_SKIP_LAYOUT=1` skips it.
 
 `node site/check_catalog.mjs` compares the package snapshot with the live registry; `--write` refreshes it.
 
 ## Design
+
+The home page shows before it explains: what is made with Pion, then Invar and the packages, then the figures, how to start and the questions. The language itself (code, compile errors, proofs) comes last.
 
 One near-white ground, one weight of one typeface, four columns. The first column is the index: the mark, the links and each section's name. Sections stand apart by white space alone; the only lines are those of rows: a table's, the race's, the questions' and the one under a file's name. A title and a paragraph open with their claim in black and go on in gray. Less is more: no decoration, no label above a heading, no capitals, no middle dot, no slogan.
 
