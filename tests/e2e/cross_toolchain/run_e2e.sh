@@ -423,6 +423,201 @@ with ThreadPoolExecutor(max_workers=4) as pool:
 print("    unwind-table matrix: %d rows" % rows)
 PYEOF
     echo "[PASS] c_sources defaults: release -Os (/O1 for cl.exe / clang-cl) and no unwind tables, debug neither, the package's -O2 / -funwind-tables win, in the cache key"
+    # 3d. Dependencies (local path deps and external git deps) always share
+    # release c_sources defaults across dev and --release so they hit the same
+    # CAS key; root/tested packages keep dev defaults; [link.dep.<pkg>] -O0 wins.
+    (
+    unset COMPILER_PATH GCC_EXEC_PREFIX CCC_OVERRIDE_OPTIONS
+    DP="$OL/deps"
+    mkdir -p "$DP/dep/csrc" "$DP/dep/src" "$DP/ext_repo/csrc" "$DP/ext_repo/src" "$DP/app/csrc" "$DP/app/src" "$DP/app_o0/src" "$DP/mix_dep/csrc" "$DP/mix_dep/src" "$DP/mix_app/src"
+    REAL_CXX="$(command -v c++ || command -v g++ || command -v clang++ || true)"
+    [ -n "$REAL_CXX" ] || fail "missing C++ compiler for mixed CC/CXX regression"
+    cat > "$OL/drv/cxx" <<CXXEOF
+#!/bin/sh
+case " \$* " in *" -c "*) echo "\$*" >> "\$OL_CXX_LOG" ;; esac
+exec "$REAL_CXX" "\$@"
+CXXEOF
+    chmod +x "$OL/drv/cxx"
+    printf 'int dep_glue(void) { return 3; }\n' > "$DP/dep/csrc/dep_glue.c"
+    printf 'extern "C" fn dep_glue() -> Int\npub fn dep_val() -> Int { unsafe { dep_glue() } }\n' > "$DP/dep/src/lib.pion"
+    printf 'test "dep_own" { assert(dep_val() == 3, "dep") }\n' > "$DP/dep/src/dep_test.pion"
+    printf '[package]\nname = "dep"\nversion = "0.1.0"\n\n[link]\nc_sources = ["csrc/dep_glue.c"]\n' > "$DP/dep/pion.toml"
+    printf 'int ext_glue(void) { return 5; }\n' > "$DP/ext_repo/csrc/ext_glue.c"
+    printf 'extern "C" fn ext_glue() -> Int\npub fn ext_val() -> Int { unsafe { ext_glue() } }\n' > "$DP/ext_repo/src/lib.pion"
+    printf '[package]\nname = "ext_dep"\nversion = "0.1.0"\n\n[link]\nc_sources = ["csrc/ext_glue.c"]\n' > "$DP/ext_repo/pion.toml"
+    git -C "$DP/ext_repo" init -q -b main
+    git -C "$DP/ext_repo" -c user.name=t -c user.email=t@example.com -c commit.gpgsign=false add -A
+    git -C "$DP/ext_repo" -c user.name=t -c user.email=t@example.com -c commit.gpgsign=false commit -qm init
+    EXT_REV="$(git -C "$DP/ext_repo" rev-parse HEAD)"
+    printf 'int app_glue(void) { return 11; }\n' > "$DP/app/csrc/app_glue.c"
+    printf 'int app_test_glue(void) { return 13; }\n' > "$DP/app/csrc/app_test_glue.c"
+    printf 'import "dep"\nimport "ext_dep"\nextern "C" fn app_glue() -> Int\nfn main(w : World) -> Unit {\n  io_println(w, (dep::dep_val() + ext_dep::ext_val() + unsafe { app_glue() }).to_string())\n}\n' > "$DP/app/src/main.pion"
+    printf 'extern "C" fn app_test_glue() -> Int\ntest "app_own" { assert(dep::dep_val() + ext_dep::ext_val() + unsafe { app_glue() } + unsafe { app_test_glue() } == 32, "app") }\n' > "$DP/app/src/app_test.pion"
+    printf '[package]\nname = "app"\nversion = "0.1.0"\n\n[dependencies]\ndep = { path = "../dep" }\next_dep = { git = "file://%s", rev = "%s" }\n\n[native]\nallow_deps = ["ext_dep"]\n\n[link]\nc_sources = ["csrc/app_glue.c"]\n\n[link.test]\nc_sources = ["csrc/app_test_glue.c"]\n' "$DP/ext_repo" "$EXT_REV" > "$DP/app/pion.toml"
+    printf 'import "dep"\nfn main(w : World) -> Unit { io_println(w, dep::dep_val().to_string()) }\n' > "$DP/app_o0/src/main.pion"
+    printf 'test "o0_own" { assert(dep::dep_val() == 3, "o0") }\n' > "$DP/app_o0/src/o0_test.pion"
+    printf '[package]\nname = "app_o0"\nversion = "0.1.0"\n\n[dependencies]\ndep = { path = "../dep" }\n\n[link.dep.dep]\ncc_flags = ["-O0"]\n' > "$DP/app_o0/pion.toml"
+    printf 'extern "C" int m_cc(void) { return 5; }\n' > "$DP/mix_dep/csrc/m.cc"
+    printf 'int m_c(void) { return 2; }\n' > "$DP/mix_dep/csrc/m.c"
+    printf 'extern "C" fn m_cc() -> Int\nextern "C" fn m_c() -> Int\npub fn mix_val() -> Int { unsafe { m_cc() + m_c() } }\n' > "$DP/mix_dep/src/lib.pion"
+    printf '[package]\nname = "mix_dep"\nversion = "0.1.0"\n\n[link]\nc_sources = ["csrc/m.cc", "csrc/m.c"]\n' > "$DP/mix_dep/pion.toml"
+    printf 'import "mix_dep"\nfn main(w : World) -> Unit { io_println(w, mix_dep::mix_val().to_string()) }\n' > "$DP/mix_app/src/main.pion"
+    printf 'test "mix_own" { assert(mix_dep::mix_val() == 7, "mix") }\n' > "$DP/mix_app/src/mix_test.pion"
+    printf '[package]\nname = "mix_app"\nversion = "0.1.0"\n\n[dependencies]\nmix_dep = { path = "../mix_dep" }\n' > "$DP/mix_app/pion.toml"
+    olvl_src() {
+      python3 -S - "$@" <<'PYEOF' || fail "dep c_sources flags ($1 $2): $(cat "$1" 2>/dev/null)"
+import os, sys
+log, pat, want, never = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+always = sys.argv[5:] if len(sys.argv) > 5 else []
+lines = [l.split() for l in open(log) if pat in l] if os.path.exists(log) else []
+if want == "__ABSENT__":
+    if lines:
+        print(("unexpected compile", pat, lines), file=sys.stderr)
+        sys.exit(1)
+else:
+    if not lines:
+        print(("not compiled", pat), file=sys.stderr)
+        sys.exit(1)
+    for t in lines:
+        opts = [x for x in t if x.startswith(("-O", "/O"))]
+        if (opts != [want]) if want else bool(opts):
+            print((pat, want, opts, t), file=sys.stderr)
+            sys.exit(1)
+        for bad in never.split(","):
+            if bad and bad in t:
+                print((pat, bad, t), file=sys.stderr)
+                sys.exit(1)
+        for req in always:
+            if req and req not in t:
+                print((pat, req, t), file=sys.stderr)
+                sys.exit(1)
+PYEOF
+    }
+    cas_key_for() {
+      python3 -S - "$1" "$2" <<'PYEOF' || fail "missing CAS key for $2 in $1: $(cat "$1" 2>/dev/null)"
+import re, sys
+trace, pat = sys.argv[1], sys.argv[2]
+keys = []
+for line in open(trace):
+    if "[cas] cstub=" in line and pat in line:
+        m = re.search(r"\bkey=([0-9a-f]+)", line)
+        if m:
+            keys.append(m.group(1))
+if len(keys) != 1:
+    print(("expected 1 CAS key", pat, keys), file=sys.stderr)
+    sys.exit(1)
+print(keys[0])
+PYEOF
+    }
+    case "$HOST_TARGET" in
+      *_apple) DEP_UNW="-fno-asynchronous-unwind-tables" ;;
+      *) DEP_UNW="-fno-unwind-tables -fno-asynchronous-unwind-tables" ;;
+    esac
+    CAS_DP="$DP/cas"
+    rm -f "$OL/log"
+    PION_CACHE_DIR="$CAS_DP" PION_CAS_TRACE=1 CC="$OL/drv/cc" "$PIONC" build -o "$DP/app_dbg" "$DP/app" >/dev/null 2>"$DP/dbg.trace" || fail "dep c_sources dev build"
+    [ "$("$DP/app_dbg")" = 19 ] || fail "dep c_sources dev output"
+    # shellcheck disable=SC2086
+    olvl_src "$OL/log" "dep_glue.c" -Os -O0 $DEP_UNW
+    # shellcheck disable=SC2086
+    olvl_src "$OL/log" "ext_glue.c" -Os -O0 $DEP_UNW
+    olvl_src "$OL/log" "app_glue.c" "" "-fno-unwind-tables,-fno-asynchronous-unwind-tables"
+    KEY_DEP_DBG="$(cas_key_for "$DP/dbg.trace" "dep_glue.c")"
+    KEY_EXT_DBG="$(cas_key_for "$DP/dbg.trace" "ext_glue.c")"
+    KEY_APP_DBG="$(cas_key_for "$DP/dbg.trace" "app_glue.c")"
+    rm -f "$OL/log"
+    PION_CACHE_DIR="$CAS_DP" PION_CAS_TRACE=1 CC="$OL/drv/cc" "$PIONC" build --release -o "$DP/app_rel" "$DP/app" >/dev/null 2>"$DP/rel.trace" || fail "dep c_sources release build"
+    [ "$("$DP/app_rel")" = 19 ] || fail "dep c_sources release output"
+    olvl_src "$OL/log" "dep_glue.c" __ABSENT__ ""
+    olvl_src "$OL/log" "ext_glue.c" __ABSENT__ ""
+    # shellcheck disable=SC2086
+    olvl_src "$OL/log" "app_glue.c" -Os -O0 $DEP_UNW
+    grep -Eq '\[cas\] cstub=.*dep_glue\.c HIT ' "$DP/rel.trace" || fail "dep_glue.c must HIT CAS between dev and --release"
+    grep -Eq '\[cas\] cstub=.*ext_glue\.c HIT ' "$DP/rel.trace" || fail "ext_glue.c must HIT CAS between dev and --release"
+    if grep -Eq '\[cas\] cstub=.*(dep_glue|ext_glue)\.c MISS ' "$DP/rel.trace"; then
+      fail "dependency c_sources must not MISS on --release after dev build"
+    fi
+    [ "$(cas_key_for "$DP/rel.trace" "dep_glue.c")" = "$KEY_DEP_DBG" ] || fail "dep_glue.c CAS key mismatch between dev and --release"
+    [ "$(cas_key_for "$DP/rel.trace" "ext_glue.c")" = "$KEY_EXT_DBG" ] || fail "ext_glue.c CAS key mismatch between dev and --release"
+    [ "$(cas_key_for "$DP/rel.trace" "app_glue.c")" != "$KEY_APP_DBG" ] || fail "app_glue.c CAS key must differ between dev and --release"
+    # pionc test (dev) on app reuses dep_glue.c, ext_glue.c, and app_glue.c from CAS; app's [link.test] stays dev.
+    rm -f "$OL/log"
+    PION_CACHE_DIR="$CAS_DP" PION_CAS_TRACE=1 CC="$OL/drv/cc" "$PIONC" test --dev "$DP/app" >/dev/null 2>"$DP/test_app.trace" || fail "dep c_sources pionc test app"
+    olvl_src "$OL/log" "dep_glue.c" __ABSENT__ ""
+    olvl_src "$OL/log" "ext_glue.c" __ABSENT__ ""
+    olvl_src "$OL/log" "app_test_glue.c" "" "-fno-unwind-tables,-fno-asynchronous-unwind-tables"
+    grep -Eq '\[cas\] cstub=.*dep_glue\.c HIT ' "$DP/test_app.trace" || fail "pionc test app must HIT dep_glue.c"
+    grep -Eq '\[cas\] cstub=.*ext_glue\.c HIT ' "$DP/test_app.trace" || fail "pionc test app must HIT ext_glue.c"
+    [ "$(cas_key_for "$DP/test_app.trace" "app_glue.c")" = "$KEY_APP_DBG" ] || fail "pionc test app app_glue.c key must match dev build"
+    # pionc test --deps (dev) on app runs dep_own and keeps dep_glue.c / ext_glue.c / app_glue.c on the same CAS keys.
+    rm -f "$OL/log"
+    PION_CACHE_DIR="$CAS_DP" PION_CAS_TRACE=1 CC="$OL/drv/cc" "$PIONC" test --deps --dev --json "$DP/app" >"$DP/test_app_deps.json" 2>"$DP/test_app_deps.trace" || fail "dep c_sources pionc test --deps app"
+    olvl_src "$OL/log" "dep_glue.c" __ABSENT__ ""
+    olvl_src "$OL/log" "ext_glue.c" __ABSENT__ ""
+    grep -Eq '\[cas\] cstub=.*dep_glue\.c HIT ' "$DP/test_app_deps.trace" || fail "pionc test --deps app must HIT dep_glue.c"
+    grep -Eq '\[cas\] cstub=.*ext_glue\.c HIT ' "$DP/test_app_deps.trace" || fail "pionc test --deps app must HIT ext_glue.c"
+    [ "$(cas_key_for "$DP/test_app_deps.trace" "app_glue.c")" = "$KEY_APP_DBG" ] || fail "pionc test --deps app app_glue.c key must match dev build"
+    python3 -S - "$DP/test_app_deps.json" <<'PYEOF' || fail "pionc test --deps app did not run dep_own: $(cat "$DP/test_app_deps.json" 2>/dev/null)"
+import json, sys
+d = json.load(open(sys.argv[1]))
+if not d.get("ok"):
+    print(("not ok", d), file=sys.stderr)
+    sys.exit(1)
+found = False
+def walk(x):
+    global found
+    if isinstance(x, dict):
+        if x.get("name") == "dep_own":
+            st = x.get("status")
+            if st in ("pass", "passed", None) and x.get("ok", True):
+                found = True
+        for v in x.values():
+            walk(v)
+    elif isinstance(x, list):
+        for v in x:
+            walk(v)
+walk(d)
+if not found:
+    print(("dep_own missing or failed", d), file=sys.stderr)
+    sys.exit(1)
+PYEOF
+    # pionc test (dev) on dep itself keeps dep's own c_sources unoptimized.
+    rm -f "$OL/log"
+    PION_CACHE_DIR="$CAS_DP" CC="$OL/drv/cc" "$PIONC" test --dev "$DP/dep" >/dev/null 2>&1 || fail "dep c_sources pionc test dep"
+    olvl_src "$OL/log" "dep_glue.c" "" "-fno-unwind-tables,-fno-asynchronous-unwind-tables"
+    # Downstream [link.dep.dep] cc_flags = ["-O0"] overrides dependency default -Os in both build and test.
+    rm -f "$OL/log"
+    PION_CACHE_DIR="$CAS_DP" PION_CAS_TRACE=1 CC="$OL/drv/cc" "$PIONC" build -o "$DP/app_o0_bin" "$DP/app_o0" >/dev/null 2>"$DP/o0.trace" || fail "app_o0 build"
+    olvl_src "$OL/log" "dep_glue.c" -O0 -Os
+    KEY_DEP_O0="$(cas_key_for "$DP/o0.trace" "dep_glue.c")"
+    [ "$KEY_DEP_O0" != "$KEY_DEP_DBG" ] || fail "app_o0 dep_glue.c CAS key must differ from default -Os key"
+    rm -f "$OL/log"
+    PION_CACHE_DIR="$CAS_DP" PION_CAS_TRACE=1 CC="$OL/drv/cc" "$PIONC" test --dev "$DP/app_o0" >/dev/null 2>"$DP/o0_test.trace" || fail "app_o0 test"
+    olvl_src "$OL/log" "dep_glue.c" __ABSENT__ ""
+    grep -Eq '\[cas\] cstub=.*dep_glue\.c HIT ' "$DP/o0_test.trace" || fail "app_o0 test must HIT -O0 dep_glue.c"
+    [ "$(cas_key_for "$DP/o0_test.trace" "dep_glue.c")" = "$KEY_DEP_O0" ] || fail "app_o0 test dep_glue.c CAS key must match o0 build"
+    for n in cl clang-cl; do
+      rm -f "$OL/log.$n"
+      PION_CACHE_DIR="$DP/cas_$n" CC="$OL/drv/$n" CXX="$OL/drv/$n" "$PIONC" build -o "$DP/x_$n" "$DP/app" >/dev/null 2>&1 || true
+      olvl_src "$OL/log.$n" "dep_glue.c" /O1 "-fno-unwind-tables,-fno-asynchronous-unwind-tables"
+      olvl_src "$OL/log.$n" "ext_glue.c" /O1 "-fno-unwind-tables,-fno-asynchronous-unwind-tables"
+      olvl_src "$OL/log.$n" "app_glue.c" "" "-fno-unwind-tables,-fno-asynchronous-unwind-tables"
+      # Mixed CC (MSVC-style) + CXX (GNU-style) on a dependency with both .cc and .c:
+      # .cc must get -Os (never /O1), .c must get /O1 and no unwind flags.
+      for cmd in "build --jobs 1 -o $DP/mx_$n" "test --dev --jobs 1"; do
+        rm -f "$OL/log.$n" "$OL/log.mix_cxx.$n"
+        # shellcheck disable=SC2086
+        PION_CACHE_DIR="$DP/cas_mix_${n}_$(echo "$cmd" | cut -d' ' -f1)" OL_CXX_LOG="$OL/log.mix_cxx.$n" CC="$OL/drv/$n" CXX="$OL/drv/cxx" "$PIONC" $cmd "$DP/mix_app" >/dev/null 2>&1 || true
+        olvl_src "$OL/log.mix_cxx.$n" "m.cc" -Os "/O1,-fno-unwind-tables,-fno-asynchronous-unwind-tables"
+        olvl_src "$OL/log.$n" "m.c" /O1 "-fno-unwind-tables,-fno-asynchronous-unwind-tables"
+      done
+      # Leading driver argument ("cl /nologo" / "clang-cl /nologo") must still skip unwind flags on amd64_win.
+      rm -f "$OL/log.$n"
+      PION_CACHE_DIR="$DP/cas_nologo_$n" CC="$OL/drv/$n /nologo" CXX="$OL/drv/$n /nologo" "$PIONC" build --target amd64_win -o "$DP/x_nologo_$n" "$DP/app" >/dev/null 2>&1 || true
+      olvl_src "$OL/log.$n" "dep_glue.c" /O1 "-fno-unwind-tables,-fno-asynchronous-unwind-tables" "/nologo"
+    done
+    echo "[PASS] dependency c_sources share release defaults (-Os / /O1 + unwind) and CAS keys across dev, --release, and test; root/tested keep dev; [link.dep.<pkg>] -O0 wins; mixed CC/CXX and cl /nologo handled"
+    ) || exit 1
     # Android ELF targets keep per-function and per-data sections in their
     # resolved runtime C flags (even though they take the legacy fallback in
     # drv_rt_resolve_cflags); Apple targets do not.

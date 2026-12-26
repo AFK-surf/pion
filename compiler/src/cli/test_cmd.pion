@@ -6696,12 +6696,33 @@ fn drv_cstub_fail_with_cleanup(
 }
 
 ///|
-/// The optimization level of `c_sources` (SPEC.md §6.1): `--release` builds
-/// them for size, `-Os` (`/O1` for `cl.exe` / `clang-cl`, which have no
-/// `-Os`: `/O1` is their "minimize size"), unless the package's `cc_flags`
-/// name a level (`-O*` / `/O*`: a package with hot C loops asks for `-O2` /
-/// `-O3` there). Debug builds add none (fastest compile, plain frames). The
-/// flag is part of every C object's cache key.
+/// Whether `node` is an external dependency (`git|` or `std|`, even after a
+/// `dev[0-9]*|` disambiguation prefix): those always compile with release
+/// `c_sources` defaults (`-Os` / `/O1` and target unwind flags), even if a
+/// caller ever marks them selected.
+fn drv_cstub_is_ext_dep(node : PkgNodeInput) -> Bool {
+  drv_is_git_source_id(drv_strip_dev_source_id_prefix(node.source_id))
+}
+
+///|
+/// Effective release flag for a package's `c_sources` default optimization
+/// and unwind-table switches: dependencies (non-root in `build`/`run`,
+/// non-tested, depended on by another selected package, or external in `test`,
+/// and `[link.dep.*]` dependency variants) share release defaults across dev
+/// and `--release` so they run fast and hit the same CAS object key.
+fn drv_cstub_eff_release(release : Bool, is_dep : Bool) -> Bool {
+  release || is_dep
+}
+
+///|
+/// The optimization level of `c_sources` (SPEC.md §6): `--release` builds
+/// and dependency packages in dev builds (`eff_rel = release || is_dep`)
+/// compile them for size, `-Os` (`/O1` for `cl.exe` / `clang-cl`, which have no
+/// `-Os`: `/O1` is their "minimize size"), unless effective `cc_flags` (own or
+/// `[link.dep.<pkg>]`) name a level (`-O*` / `/O*`: e.g. `-O2` / `-O3` for hot
+/// C loops, or `-O0` to keep debug codegen). Dev builds of the root or tested
+/// package add none (fastest compile, plain frames). The flag is part of every
+/// C object's cache key.
 fn drv_cstub_push_default_opt(
   world : World,
   cc_flags : Array[String],
@@ -6722,7 +6743,8 @@ fn drv_cstub_push_default_opt(
 }
 
 ///|
-/// Release builds compile plain C `c_sources` (`.c`; never C++ / ObjC++,
+/// Release builds and dependency packages in dev builds (`eff_rel = release ||
+/// is_dep`) compile plain C `c_sources` (`.c`; never C++ / ObjC++,
 /// whose exceptions and `@try` need the tables) without unwind tables, with
 /// exactly the unwind flags `scripts/build-runtime.sh` gives the runtime for
 /// this target (read from `drv_rt_target_cflags`, its mirror that
@@ -6732,7 +6754,7 @@ fn drv_cstub_push_default_opt(
 /// the MSVC ABI and on ARM64 the linkers drop them, and SEH keeps the tables.
 /// Not for targets the runtime table does not cover (iOS, Android), and not
 /// when the package's `cc_flags` mention unwind tables or a sanitizer
-/// (`-fsanitize=`: its reports unwind). Nothing else reads these tables: the
+/// (`-fsanitize`: its reports unwind). Nothing else reads these tables: the
 /// profiler walks frame pointers (`runtime/pion_prof.c`), no std C glue
 /// throws, cancels threads or longjmps, and QBE code and the runtime carry
 /// none. Part of the C object's cache key like every flag.
@@ -6745,11 +6767,11 @@ fn drv_cstub_push_default_unwind(
   qbe_target : String,
   user_cc_flags : Array[String],
 ) -> Unit {
-  if !release ||
-    !drv_ends_with(src_path, ".c") ||
-    qbe_target == "arm64_win" ||
-    drv_is_cl_exe_driver(compiler) ||
-    drv_is_clang_cl_driver(compiler) {
+  if !release || !drv_ends_with(src_path, ".c") || qbe_target == "arm64_win" {
+    return
+  }
+  let exe = drv_cc_exe(world, compiler)
+  if drv_is_cl_exe_driver(exe) || drv_is_clang_cl_driver(exe) {
     return
   }
   for f in user_cc_flags {
@@ -6873,18 +6895,6 @@ fn drv_cstub_queue_group(
   if c_sources.length() == 0 {
     return Ok(false)
   }
-  let cc_flags : Array[String] = []
-  let mut i = 0
-  while i < base_cc_flags.length() {
-    cc_flags.push(base_cc_flags[i])
-    i = i + 1
-  }
-  drv_cstub_push_default_opt(world, cc_flags, release, user_has_opt, cc_bin)
-  i = 0
-  while i < user_cc_flags.length() {
-    cc_flags.push(user_cc_flags[i])
-    i = i + 1
-  }
   let node_env_fp = sys_env_fp + drv_git_trees_key(world, node.dir, user_cc_flags)
   let mut any_cxx = false
   let mut si = 0
@@ -6906,8 +6916,14 @@ fn drv_cstub_queue_group(
     )
     let eff_cc_flags : Array[String] = []
     let mut efi = 0
-    while efi < cc_flags.length() {
-      eff_cc_flags.push(cc_flags[efi])
+    while efi < base_cc_flags.length() {
+      eff_cc_flags.push(base_cc_flags[efi])
+      efi = efi + 1
+    }
+    drv_cstub_push_default_opt(world, eff_cc_flags, release, user_has_opt, compiler)
+    efi = 0
+    while efi < user_cc_flags.length() {
+      eff_cc_flags.push(user_cc_flags[efi])
       efi = efi + 1
     }
     let sec_flags = drv_c_source_section_flags(compiler, qbe_target, user_cc_flags)
@@ -7172,14 +7188,29 @@ fn drv_plan_test_c_sources(
   let mut made_obj_dir = false
   let n = topo_order.length()
   let needs_default : Array[Bool] = []
+  let has_consumer : Array[Bool] = []
   let mut has_dep_flags = false
   let mut k = 0
   while k < n {
     needs_default.push(true)
+    has_consumer.push(false)
     if need_cstub[k] && nodes[topo_order[k]].link_dep_cc_flags.length() > 0 {
       has_dep_flags = true
     }
     k = k + 1
+  }
+  // A package `tu` in another selected package's test closure (`tu != tk`) is
+  // linked as a dependency, so its production `c_sources` keep release defaults
+  // even when `tu` is also selected (e.g. `pionc test --deps`).
+  let mut hsi = 0
+  while hsi < sel_tks.length() {
+    let tk = sel_tks[hsi]
+    for tu in sel_clos[hsi] {
+      if tu != tk {
+        has_consumer[tu] = true
+      }
+    }
+    hsi = hsi + 1
   }
   // `[link.dep.*]`: the flags each selected package's own closure gives each
   // of its dependencies (`dj_*`); a dependency's own objects are compiled only
@@ -7279,6 +7310,10 @@ fn drv_plan_test_c_sources(
         if base_c_sources.length() > 0 && needs_default[k] {
           let cstub_objs : Array[String] = []
           let cstub_keys : Array[String] = []
+          // Production c_sources of dependencies (non-tested, referenced in
+          // another selected package's test closure, or external) use release
+          // defaults so build/run/test share the same CAS key; standalone tested
+          // local packages keep dev defaults.
           match drv_cstub_queue_group(
             world,
             node,
@@ -7289,7 +7324,7 @@ fn drv_plan_test_c_sources(
             user_has_opt,
             base_cc_flags,
             qbe_target,
-            release,
+            drv_cstub_eff_release(release, !need_test_cstub[k] || has_consumer[k] || drv_cstub_is_ext_dep(node)),
             cc_bin,
             cxx_bin,
             rt_inc_dirs,
@@ -7413,6 +7448,7 @@ fn drv_plan_test_c_sources(
         pkg_cstub_cxx.push(false)
         let vobjs : Array[String] = []
         let vkeys : Array[String] = []
+        // Dependency variant (`tu != tk`): share release defaults across dev and --release.
         match drv_cstub_queue_group(
           world,
           node,
@@ -7423,7 +7459,7 @@ fn drv_plan_test_c_sources(
           vhas_opt,
           base_cc_flags,
           qbe_target,
-          release,
+          drv_cstub_eff_release(release, true),
           cc_bin,
           cxx_bin,
           rt_inc_dirs,
