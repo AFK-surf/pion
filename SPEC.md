@@ -1239,6 +1239,9 @@ bench "bench name" {
         What a function value returns counts as outside the lock, and so does any object it was given, from that call on, unless the function is a closure written inside the callback.
       - *Closures*: a closure that captures a guarded value may be called or passed to a named function, but not stored outside, returned or spawned.
         What a parameter of a closure refers to counts as outside the lock, whatever its type: `o.with(fn(b) { b.m = v })` is rejected like `o.m = v`.
+        A parameter that is itself a function counts as holding part of the guarded value as well, since its type does not say what it captured: the closure may call it and pass it on, but not let it out of the lock, whatever it is given.
+        So `let h = fn(k : () -> Unit) { q.push(k) }` is rejected in the callback, while a closure written before the lock is taken may keep such a `k`, and is only given functions without a guarded value.
+        A closure written in the callback of an outer lock is like any other function to the value of a lock taken after that: it cannot be given a part of it, neither in a direct call nor by a named function (`app(w, h)`).
         A part of the guarded value, or an object that is also put into it, can be stored in a parameter only when every call that may run the closure shows where that parameter comes from:
         the call has a non-`Send` receiver or argument, and each of them is either part of the value guarded by that same lock, or was made in the callback and is held by nothing outside.
         So `v.each(fn(x) { x.next = Some(v) })` is legal, and a call with no such value besides the closure is not.

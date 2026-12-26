@@ -289,6 +289,9 @@ Mutex: a bare `m.lock()` on a `Mutex[T]` whose `T` is `!Send` (a mutable referen
   - *passes it to the function value ...*, *a value whose type is not clear*: call a named function, or annotate the type of the local.
   - A bare `Ptr` that is wrapped after it was used is moved into its handle: `Db::{ p: move p }`, or `wrap(move p)`.
 - For stores out of a lock callback, directly, through a local that is stored outside, or through a function that receives both, store a `Send` field, scalar or immutable snapshot with `Send` elements.
+- For a function that a closure in the callback is given and keeps (`let h = fn(k : () -> Unit) { q.push(k) }`): the type of `k` does not say whether it captured part of the guarded value, so it may not leave the lock.
+  Call `k` in the closure, store the function where it is made (`q.push(fn() { show(n) })` with a `Send` `n`), or write `h` before the lock is taken.
+- For a closure from the callback of an outer lock that is given part of an inner lock's value (`outer.with_lock(fn(v) { let h = fn(b) { ... }; inner.with_lock(fn(w) { app(w, h) }) })`), write it in the inner callback.
 - For a store into a parameter of a closure (`o.with(fn(b) { b.m = v })`), the report points at the stored value, and names the lock and the call that may pass an object from outside it.
   Store `Send` data there (`b.count = v.length()`, `b.names = v.to_imm()`, or entry by entry when the elements are `Send`), or take the value out of the lock first (`let old = m.replace(Map::new()); o.with(fn(b) { b.m = old })`).
   If the closure is meant for parts of the guarded value, pass the call only parts of it and new objects: move an unrelated outside argument, such as a counter array, into the closure as a capture, and give a call without any argument the guarded object it works on.

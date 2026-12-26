@@ -1597,6 +1597,9 @@ let REG_LOCAL : Int = 4
 struct RegNode {
   /// Locks (`1 << k`) whose guarded value it is, or may hold a part of.
   mut borrow_lock_mask : Int
+  /// Locks whose guarded value it may hold a part of in a function that a closure is given: no
+  /// type tells what that captured. It can be called and passed on, but not leave the lock.
+  mut given_lock_mask : Int
   /// Locks whose guarded value changes when it is changed in place.
   mut in_lock_mask : Int
   /// Shallowest scope of a binding that may hold it: `-1` for top-level state.
@@ -1610,7 +1613,9 @@ struct RegNode {
   /// A copy whose elements are all `Send`: it shares nothing with what it was copied from.
   detached : Bool
   /// For a closure literal, the locks its parameters were checked against; else `-1`.
-  clo_locks : Int
+  mut clo_locks : Int
+  /// It is a parameter of a closure, and a function.
+  mut fn_param : Bool
   /// Locks whose guarded value it is really part of; `in_lock_mask` also has those that the
   /// parameter of a closure may only be part of, by its type.
   mut owner_mask : Int
@@ -1752,6 +1757,7 @@ struct RegionState {
 fn reg_new(st : RegionState, link~ : Bool = false, ext~ : Bool = false, detached~ : Bool = false, clo_locks~ : Int = -1) -> Int {
   st.nodes.push(RegNode::{
     borrow_lock_mask: 0,
+    given_lock_mask: 0,
     in_lock_mask: 0,
     escaped_below_depth: REG_INF,
     has_external_nonsend: ext,
@@ -1759,6 +1765,7 @@ fn reg_new(st : RegionState, link~ : Bool = false, ext~ : Bool = false, detached
     part: false,
     detached: detached,
     clo_locks: clo_locks,
+    fn_param: false,
     owner_mask: 0,
     param_mask: 0L,
     fed: 0,
@@ -1783,7 +1790,7 @@ fn reg_settle(st : RegionState, work : Array[Int]) -> Bool {
     let mut k = 0
     while k < st.lock_depths.length() {
       if (st.active_locks & (1 << k)) != 0 && reg_link_store(
-        false, false, n.escaped_below_depth < st.lock_depths[k], (n.borrow_lock_mask & (1 << k)) != 0,
+        false, false, n.escaped_below_depth < st.lock_depths[k], (reg_holds(st, id) & (1 << k)) != 0,
         false, false, false,
       ) != 0 { ok = false }
       k = k + 1
@@ -1811,8 +1818,10 @@ fn reg_settle(st : RegionState, work : Array[Int]) -> Bool {
     }
     for p in n.parents {
       let pn = st.nodes[p]
-      if (n.borrow_lock_mask & pn.borrow_lock_mask.lnot()) != 0 || (n.has_external_nonsend && !pn.has_external_nonsend) {
+      if (n.borrow_lock_mask & pn.borrow_lock_mask.lnot()) != 0 || (n.given_lock_mask & pn.given_lock_mask.lnot()) != 0 ||
+        (n.has_external_nonsend && !pn.has_external_nonsend) {
         pn.borrow_lock_mask = pn.borrow_lock_mask | n.borrow_lock_mask
+        pn.given_lock_mask = pn.given_lock_mask | n.given_lock_mask
         pn.has_external_nonsend = pn.has_external_nonsend || n.has_external_nonsend
         st.ver = st.ver + 1
         work.push(p)
@@ -1883,7 +1892,7 @@ fn reg_each(st : RegionState, r : Int, all : Bool, f : (Int) -> Unit) -> Unit {
 ///|
 /// Locks (`1 << k`) the value of `e` may hold a part of.
 fn region_expr_locks(tc : TypeChecker, env : Env, st : RegionState, e : Expr) -> Int {
-  match reg_of(tc, env, st, e) { Some(r) => st.nodes[r / 8].borrow_lock_mask & st.active_locks; None => 0 }
+  match reg_of(tc, env, st, e) { Some(r) => reg_holds(st, r / 8) & st.active_locks; None => 0 }
 }
 
 ///|
@@ -2109,14 +2118,17 @@ fn region_leave_lock(tc : TypeChecker, env : Env, st : RegionState) -> Unit {
   let _ = st.lock_depths.pop()
   for n in st.nodes {
     n.borrow_lock_mask = n.borrow_lock_mask & bit.lnot()
+    n.given_lock_mask = n.given_lock_mask & bit.lnot()
+    if n.clo_locks > 0 { n.clo_locks = n.clo_locks & bit.lnot() }
     n.in_lock_mask = n.in_lock_mask & bit.lnot()
     n.owner_mask = n.owner_mask & bit.lnot()
   }
 }
 
 ///|
-/// A nested closure may be given any part of a guarded value its parameters can be, and
-/// anything from outside. Returns its index in `st.clos`; its results go to `st.ret`.
+/// A nested closure may be given any part of a guarded value its parameters can be, a function
+/// that captured one, and anything from outside. Returns its index in `st.clos`; its results go
+/// to `st.ret`.
 fn region_enter_closure(tc : TypeChecker, env : Env, st : RegionState, params : Array[Param], tys : Array[Ty]) -> Int {
   st.log.push(EvBlock(0))
   let from = st.log.length()
@@ -2143,6 +2155,10 @@ fn region_enter_closure(tc : TypeChecker, env : Env, st : RegionState, params : 
       }
       let n = st.nodes[r / 8]
       n.param_mask = 1L << reg_min(clo, REG_CLO_BITS)
+      if tys[i] is TFn(_, _) {
+        n.fn_param = true
+        n.given_lock_mask = st.active_locks
+      }
       st.clos[clo].params.push(r / 8)
       st.clos[clo].param_tys.push(tys[i])
       st.clos[clo].param_at.push(i)
@@ -2499,7 +2515,7 @@ fn region_link_store(
     }
   }
   if locks != 0 && !region_check_inward(tc, env, st, locks, rhs, value, t, into is Some(_), keep_move=keep_move) { return false }
-  let borrow = reg_borrow(st, rhs)
+  let borrow = reg_holds(st, rhs / 8)
   let mut ok = true
   for id in targets {
     let mut k = 0
@@ -2513,17 +2529,7 @@ fn region_link_store(
   }
   if ok { for id in targets { ok = reg_edge(st, id * 8, rhs) && ok } }
   region_debts(tc, st, expr_span(value))
-  if !ok {
-    tc_err(
-      tc,
-      expr_span(value),
-      "E_NOT_SEND",
-      "cannot store this non-Send value from a Mutex callback outside the lock",
-      "Send",
-      ty_to_string(t),
-      "store only Send data from the guarded value, such as a scalar, Send field or immutable snapshot",
-    )
-  }
+  if !ok { region_out_err(tc, st, expr_span(value), rhs / 8, ty_to_string(t)) }
   ok
 }
 
@@ -2602,7 +2608,7 @@ fn region_check_replace(tc : TypeChecker, env : Env, st : RegionState, es : Arra
     }
     reg_each(st, r, true, fn(id) {
       let n = st.nodes[id]
-      if n.clo_locks >= 0 && (n.borrow_lock_mask & lock) != 0 { bad = true }
+      if (n.clo_locks >= 0 && (n.borrow_lock_mask & lock) != 0) || (n.given_lock_mask & lock) != 0 { bad = true }
     })
   }
   if bad {
