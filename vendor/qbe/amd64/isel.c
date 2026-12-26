@@ -1484,6 +1484,115 @@ foldoperandloads(Fn *fn)
 		}
 	}
 }
+
+/* For a private xor/or reduction, carry the unshifted bits through
+ * the loop. The old accumulator at every step is seed op (raw >> k).
+ * Both entry edges use zero for raw, so skipping the loop also returns
+ * seed. On amd64 this saves a shift and often a copy per iteration.
+ * See QbeAmd64ShiftReduction.lean for the fold invariant. */
+static void
+shiftreduction(Fn *fn, Blk *b, Blk *exit, Phi *p)
+{
+	Tmp *t;
+	Use *u;
+	Phi *q;
+	Ins *op, *shr;
+	Ref seed, next, v, k, result, shifted;
+	uint back, from, side;
+	int cls = p->cls;
+
+	if (KBASE(cls) || p->narg != 2 || isreg(p->to)
+	|| fn->tmp[p->to.val].ndef != 1 || fn->tmp[p->to.val].nuse != 1)
+		return;
+	back = phiargn(p, b);
+	if (back >= 2 || p->blk[!back] == exit)
+		return;
+	seed = p->arg[!back];
+	next = p->arg[back];
+	if (rtype(next) != RTmp || isreg(next)
+	|| !((rtype(seed) == RTmp && !isreg(seed))
+	|| (rtype(seed) == RCon && fn->con[seed.val].type == CBits)))
+		return;
+	/* Only the back edge and the exit may observe the update. */
+	t = &fn->tmp[next.val];
+	op = t->def;
+	if (!op || t->bid != b->id || t->ndef != 1 || t->nuse != 2
+	|| (op->op != Oxor && op->op != Oor) || op->cls != cls)
+		return;
+	u = &t->use[t->use[0].bid == b->id];
+	if (u->type != UPhi || u->bid != exit->id)
+		return;
+	q = u->u.phi;
+	if (q->cls != cls || q->narg != 2 || isreg(q->to)
+	|| fn->tmp[q->to.val].ndef != 1)
+		return;
+	from = phiargn(q, b);
+	if (from >= 2 || !req(q->arg[from], next)
+	|| q->blk[!from] != p->blk[!back] || !req(q->arg[!from], seed))
+		return;
+	side = req(op->arg[0], p->to);
+	v = op->arg[side];
+	if (!req(op->arg[!side], p->to) || rtype(v) != RTmp || isreg(v))
+		return;
+	t = &fn->tmp[v.val];
+	shr = t->def;
+	if (!shr || t->bid != b->id || t->ndef != 1 || t->nuse != 1
+	|| shr->op != Oshr || shr->cls != cls
+	|| rtype(shr->arg[0]) != RTmp || isreg(shr->arg[0]))
+		return;
+	k = shr->arg[1];
+	if (rtype(k) != RCon || fn->con[k.val].type != CBits
+	|| fn->con[k.val].bits.i <= 0 || fn->con[k.val].bits.i >= (cls == Kw ? 32 : 64))
+		return;
+
+	/* Reuse the dead shift's name for the raw result phi. Emit
+	 * backwards, as in sel(), leaving uses of the final value alone. */
+	p->arg[!back] = q->arg[!from] = CON_Z;
+	op->arg[side] = shr->arg[0];
+	*shr = (Ins){.op = Onop};
+	result = q->to;
+	q->to = v;
+	shifted = result;
+	if (!is_zero_cbits(seed, cls, fn)) {
+		shifted = newtmp("isel", cls, fn);
+		emit(op->op, cls, result, shifted, seed);
+	}
+	emit(Oshr, cls, shifted, v, k);
+}
+
+static void
+selectreductions(Fn *fn)
+{
+	Blk *b, *exit;
+	Phi *p;
+	uint n;
+	int changed = 0;
+
+	for (b=fn->start; b; b=b->link) {
+		if (!b->phi || b->npred != 2 || b->jmp.type != Jjnz
+		|| (b->s1 == b) == (b->s2 == b))
+			continue;
+		exit = b->s1 == b ? b->s2 : b->s1;
+		if (!exit->phi || exit->npred != 2)
+			continue;
+		curi = &insb[NIns];
+		for (p=b->phi; p; p=p->link)
+			shiftreduction(fn, b, exit, p);
+		n = &insb[NIns] - curi;
+		if (n) {
+			/* The two predecessors are b and its entry. The exit
+			 * cannot itself be another self-loop. */
+			vgrow(&exit->ins, exit->nins + n);
+			icpy(exit->ins + n, exit->ins, exit->nins);
+			icpy(exit->ins, curi, n);
+			exit->nins += n;
+			changed = 1;
+		}
+	}
+	if (changed)
+		filluse(fn);
+}
+
 void
 amd64_isel(Fn *fn)
 {
@@ -1495,6 +1604,8 @@ amd64_isel(Fn *fn)
 	int n, al, maxa = 1;
 	int64_t sz;
 	AddrNums num;
+
+	selectreductions(fn);
 
 	/* assign slots to fast allocs */
 	b = fn->start;

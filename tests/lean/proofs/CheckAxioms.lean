@@ -31,6 +31,7 @@ import PionProofs.QbeAmd64FpOpts
 import PionProofs.QbeJtblEdgeSpill
 import PionProofs.QbeColdBootstrapSpeedOpts
 import PionProofs.QbeCountedLoopUnroll
+import PionProofs.QbeAmd64ShiftReduction
 import PionProofs.QbeJtblIdxAndWideCmp
 import PionProofs.QbeAmd64FpRhsLoadFold
 import PionProofs.QbeWin64XmmCalleeSaved
@@ -748,6 +749,8 @@ import PionProofs.BorrowCertProofs
 #print axioms PionQbeCountedLoopUnroll.renamedRead
 #print axioms PionQbeCountedLoopUnroll.budget_bound
 #print axioms PionQbeCountedLoopUnroll.budget_step
+#print axioms PionQbeAmd64ShiftReduction.xorReduction
+#print axioms PionQbeAmd64ShiftReduction.orReduction
 #print axioms PionQbeJtblIdxAndWideCmp.keepLive
 #print axioms PionQbeJtblIdxAndWideCmp.dispatchEq
 #print axioms PionQbeJtblIdxAndWideCmp.normalizeWord

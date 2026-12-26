@@ -123,6 +123,7 @@ done
 echo "[PASS] K1(a) negative controls: 3 positive + $NEG_CNT negative cases rejected (cross-target ops, per-target op/class, Ocall slot/mem, Oswap rglob/slot)"
 
 python3 "$DIR/check_abi.py" "$QBE" "$FIX" --self-test amd64_sysv arm64 amd64_win arm64_win
+python3 "$DIR/shift_reduction.py" "$QBE" "$TMP" "$CC_BIN"
 
 # Post-rega whole-block deduplication (dedup_blocks) + cascading merge_jmp_tails:
 # verify on amd64_sysv and arm64 under -K (qbe_check_fn) that identical conditional
