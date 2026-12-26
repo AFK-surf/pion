@@ -1205,6 +1205,42 @@ test "p6c: stdlib String/Bytes/Math/World IO typechecking and capability/Send gu
 }
 
 ///|
+test "a value that `\\{...}` or `==` does not take is told what would make it so" {
+  let head =
+    #|struct Point { x : Int }
+    #|struct Money { cents : Int }
+    #|fn Money::to_string(self : Money) -> String { self.cents.to_string() }
+    #|struct Cell { mut v : Int }
+    #|fn Cell::get(self : Cell) -> Int { self.v }
+    #|enum Tab { Home(Int)  Search }
+  let shown : Array[(String, String)] = [
+    ("Option[Int]", "an `Option` may hold nothing: write `\\{v.unwrap_or(...)}`, or `match` on it first"),
+    ("() -> Int", "call it: `\\{v()}`"),
+    ("(Int) -> Int", "call it: `\\{v(...)}`"),
+    ("Byte", "write `\\{v.to_int()}`"),
+    ("(Int, Int)", "write its parts, `\\{v.0}` and so on"),
+    ("Array[String]", "write `\\{v.join(\", \")}`"),
+    ("Array[Int]", "write its items one by one, or `\\{fmt::show_array(v)}` (std package `fmt`)"),
+    ("Money", "write `\\{v.to_string()}`"),
+    ("Cell", "write what it holds, `\\{v.get()}`"),
+    ("Point", "write one of its fields, or add `#derive(Show)` to `Point` and write `\\{fmt::show(v)}` (std package `fmt`)"),
+  ]
+  for c in shown {
+    let (_, j, ds) = check_one(head + "\nfn f(v : " + c.0 + ") -> String { \"n: \\{v}\" }")
+    assert_true(ds.length() == 1 && ds[0].fixit == c.1, c.0 + ": " + j)
+  }
+  let compared : Array[(String, String)] = [
+    ("Point", "add `#derive(Eq)` to `Point` or implement `Eq` for it"),
+    ("Tab", "add `#derive(Eq)` to `Tab` or implement `Eq` for it, or use `match` to tell its cases apart"),
+    ("Array[Tab]", "add `#derive(Eq)` to `Tab` (inside `Array[Tab]`) or implement `Eq` for it"),
+  ]
+  for c in compared {
+    let (_, j, ds) = check_one(head + "\nfn f(a : " + c.0 + ", b : " + c.0 + ") -> Bool { a == b }")
+    assert_true(ds.length() == 1 && ds[0].fixit == c.1, c.0 + ": " + j)
+  }
+}
+
+///|
 test "p7a_ergonomics_try_for_interp_and_methods" {
   let ok_src =
     "fn get_res(ok : Bool) -> Result[String, String] {\n" +
@@ -3184,6 +3220,40 @@ fn expect_default_type_mismatch(src : String) -> Diagnostic {
   let (ok, json, ds) = check_one(src)
   assert_true(!ok && ds.length() == 1 && ds[0].code == "E_TYPE_MISMATCH", json)
   ds[0]
+}
+
+///|
+test "an unknown named argument is told the names the function takes" {
+  let head = "fn button(gap : Int, label~ : String, disabled~ : Bool = false, tip? : String) -> Unit { let _ = (gap, label, disabled, tip) }\nfn plain(n : Int) -> Unit { let _ = n }\n"
+  let all = "named arguments of `button`: `label`, `disabled`, `tip`"
+  let cases = [
+    ("button(1, label=\"a\", title=\"b\")", all),
+    ("button(1, label=\"a\", disable=true)", "did you mean `disabled`? " + all),
+    ("button(1, label=\"a\", gap=2)", "`gap` is positional: pass its value in its place, without `gap=`"),
+    ("plain(1, size=2)", "`plain` takes no named arguments"),
+  ]
+  for c in cases {
+    let (call, want) = c
+    let (ok, json, diags) = check_one(head + "fn f() -> Unit { " + call + " }\n")
+    assert_true(!ok && diags.length() == 1 && str_contains(diags[0].message, "unknown named argument"), json)
+    assert_true(diags[0].fixit == want, json)
+  }
+}
+
+///|
+test "a wrong argument passed by name is reported by its name" {
+  let head = "fn h(w : Int, gap~ : Int, tip? : String) -> Int { let _ = tip; w + gap }\nfn g[T](x : T, y~ : T) -> T { let _ = x; y }\n"
+  let cases = [
+    ("let _ = h(1, gap=\"b\")", "argument `gap` type mismatch in call to `h`"),
+    ("let _ = h(1, gap=2, tip=3)", "argument `tip` type mismatch in call to `h`"),
+    ("let _ = h(\"a\", gap=2)", "argument 1 type mismatch in call to `h`"),
+    ("let _ = g(1, y=\"b\")", "argument `y` type mismatch in call to `g`"),
+  ]
+  for c in cases {
+    let (stmt, want) = c
+    let (ok, json, diags) = check_one(head + "fn f() -> Unit { " + stmt + " }\n")
+    assert_true(!ok && diags.length() == 1 && diags[0].message == want, json)
+  }
 }
 
 ///|
@@ -5815,6 +5885,26 @@ test "p74a: E_UNKNOWN_VARIANT on local/cross-pkg/Option/Result/match/is + Enum::
     let j = check_result_to_json(cr.diagnostics)
     assert_true(str_contains(j, "E_UNKNOWN_VARIANT"), "case " + ci.to_string() + ": " + j)
     ci = ci + 1
+  }
+}
+
+///|
+test "E_UNKNOWN_VARIANT names the variants there are, and the nearest, in every form" {
+  let head = "enum Along { Start; Middle; End }\nfn set(a : Along) -> Unit { let _ = a }\n"
+  let all = "variants of `Along`: `Start`, `Middle`, `End`"
+  let cases = [
+    ("fn f() -> Unit { set(Along::Center) }", all),
+    ("fn f() -> Unit { set(.Center) }", all),
+    ("fn f(a : Along) -> Bool { a is Center }", all),
+    ("fn f() -> Unit { set(Along::Strt) }", "did you mean `Start`? " + all),
+    ("fn f() -> Unit { set(.Strt) }", "did you mean `Start`? " + all),
+    ("fn f(a : Along) -> Int { match a { Strt => 1, _ => 0 } }", "did you mean `Start`? " + all),
+  ]
+  for c in cases {
+    let (src, want) = c
+    let (ok, json, diags) = check_one(head + src + "\n")
+    assert_true(!ok && diags.length() == 1 && diags[0].code == "E_UNKNOWN_VARIANT", json)
+    assert_true(diags[0].fixit == want, json)
   }
 }
 
@@ -22156,6 +22246,35 @@ test "E_PARSE cascade suppression: broken file drops downstream type errors whil
     n = n + 1
   }
   assert_true(!ok5 && saw_mut_err && saw_into_err, "distinct same-span parser errors must both survive: " + j5)
+}
+
+///|
+test "an unknown method is told what Pion has for it, or every method there is" {
+  let head = "fn f(s : String, xs : Array[Int], m : Map[String, Int], sb : StringBuilder) -> Unit {\n  let _ = (s, xs, m, sb)\n  "
+  let cases = [
+    ("let _ = s.has_prefix(\"a\")", "did you mean `starts_with`?"),
+    ("let _ = s.parse_int()", "did you mean `to_int`? (returns `Option[Int]`)"),
+    ("let _ = s.char_at(0)", "use `.code_unit_at(i)` for a byte as `Int`, or `.slice(i, i + 1)` for a `String`"),
+    ("let _ = s.to_lower()", "Pion `String` has no case conversion; write its bytes, changed, into a `StringBuilder` with `.write_byte(b)`"),
+    ("xs.set(0, 1)", "write `arr[i] = value`"),
+    ("let _ = xs.last()", "write `arr[arr.length() - 1]` (it traps on an empty array)"),
+    ("let _ = xs.any(fn(x) { x > 1 })", "Pion arrays use explicit `for x in arr` loops instead of iterator chains"),
+    ("let _ = xs.find(fn(x) { x > 1 })", "did you mean `index_of`? (returns `Option[Int]`; it takes a value: write a `for i, x in arr` loop to test a condition)"),
+    ("let _ = m.values()", "write `for k in m.keys()` with `m.get(k)`"),
+    ("let _ = xs.slice(0, 1)", "an `Array` has no slices: write `for i in start..<end { part.push(arr[i]) }`"),
+    ("sb.push_char('a')", "did you mean `write_char`?"),
+    ("for c in s { let _ = c }", "write `for i in 0..<s.length()` with `s.code_unit_at(i)`: a `String` is UTF-8 bytes"),
+    ("for b in s.to_bytes() { let _ = b }", "write `for i in 0..<x.length()` with `x[i]`"),
+    ("for k in m { let _ = k }", "write `for k in m.keys()` with `m.get(k)`"),
+  ]
+  for c in cases {
+    let (stmt, want) = c
+    let (ok, json, diags) = check_one(head + stmt + "\n}\n")
+    assert_true(!ok && diags.length() == 1 && diags[0].fixit == want, json)
+  }
+  // The list is whole: it does not end before the method that is meant.
+  let (_, json, diags) = check_one(head + "let _ = s.as_number()\n}\n")
+  assert_true(diags.length() == 1 && diags[0].fixit.ends_with("`to_string`, `trim`, `view`"), json)
 }
 
 ///|

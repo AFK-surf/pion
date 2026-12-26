@@ -63,11 +63,11 @@ fn check_dot_variant_expr(
             tc_err(
               tc,
               sp,
-              "E_TYPE_MISMATCH",
+              "E_UNKNOWN_VARIANT",
               "enum `" + ename + "` has no variant `" + vname + "`",
               "valid variant of `" + ename + "`",
               "." + vname,
-              "check the variant name on enum `" + ename + "`",
+              tc_unknown_variant_hint(ename, einfo, vname),
             )
             if tc.record_types {
               qt_record_call(tc, env, sp, "EDotVariant", "", "unresolved", [], [], TError)
@@ -1654,7 +1654,7 @@ fn check_call_expr(
         "cannot call undefined function `" + name + "`",
         "function",
         name,
-        "define `fn " + name + "` before calling it",
+        if tc.closure_lets.contains(name) { closure_self_hint(name) } else { tc_unknown_fn_hint(tc, env, name) },
       )
       if tc.record_types {
         qt_record_call(tc, env, sp, "ECall", "", "unresolved", [], [], TError)
@@ -2581,7 +2581,7 @@ fn check_call_expr(
         "unknown static function `" + key + "`",
         "defined function",
         key,
-        "check `" + key + "` spelling",
+        tc_unknown_path_hint(tc, qual, mem),
       )
       if tc.record_types {
         qt_record_call(tc, env, sp, "ECall", "", "unresolved", [], [], TError)
@@ -2743,9 +2743,11 @@ fn check_field_expr(
             }
             i = i + 1
           }
-          let fix_hint = match find_closest_name(field_name, sinfo.field_names, 2) {
+          let method_hint = tc_method_value_hint(tc, env, oty, obj, field_name)
+          let near = if method_hint is Some(_) { None } else { find_closest_name(field_name, sinfo.field_names, 2) }
+          let fix_hint = match near {
             Some(best) => "did you mean `" + best + "`?"
-            None => "check field name on `" + sname + "`"
+            None => method_hint.unwrap_or("check field name on `" + sname + "`")
           }
           tc_err(
             tc,
@@ -2756,7 +2758,7 @@ fn check_field_expr(
             field_name,
             fix_hint,
           )
-          match find_closest_name(field_name, sinfo.field_names, 2) {
+          match near {
             Some(best) => {
               let msp = tc_member_name_span(tc, sp)
               tc_add_edit(tc, TextEdit::{
@@ -2782,7 +2784,7 @@ fn check_field_expr(
         "cannot access field `" + field_name + "` on `" + ty_to_string(oty) + "`",
         "struct",
         ty_to_string(oty),
-        "access fields only on struct values",
+        tc_method_value_hint(tc, env, oty, obj, field_name).unwrap_or("access fields only on struct values"),
       )
       TError
     }
@@ -4954,6 +4956,41 @@ fn check_try_expr(
 }
 
 ///|
+/// `e` as it is written, where that is a name or a field of one.
+fn interp_value_text(e : Expr) -> String {
+  match e {
+    EIdent(n, _) => n
+    EField(o, f, _) => interp_value_text(o) + "." + f
+    _ => "<value>"
+  }
+}
+
+///|
+/// How a value of a type that `"\{...}"` does not take is written so that it does.
+fn interp_fixit(tc : TypeChecker, e : Expr, t : Ty) -> String {
+  let v = interp_value_text(e)
+  match t {
+    TOption(_) => "an `Option` may hold nothing: write `\\{" + v + ".unwrap_or(...)}`, or `match` on it first"
+    TFn(ps, _) => "call it: `\\{" + v + (if ps.length() == 0 { "()}`" } else { "(...)}`" })
+    TByte => "write `\\{" + v + ".to_int()}`"
+    TTuple(_) => "write its parts, `\\{" + v + ".0}` and so on"
+    TArray(TString) => "write `\\{" + v + ".join(\", \")}`"
+    TArray(_) => "write its items one by one, or `\\{fmt::show_array(" + v + ")}` (std package `fmt`)"
+    TStruct(n, _) | TEnum(n, _) => {
+      let ms = tc_collect_user_method_names(tc, t)
+      if ms.contains("to_string") {
+        "write `\\{" + v + ".to_string()}`"
+      } else if ms.contains("get") {
+        "write what it holds, `\\{" + v + ".get()}`"
+      } else {
+        "write one of its fields, or add `#derive(Show)` to `" + n + "` and write `\\{fmt::show(" + v + ")}` (std package `fmt`)"
+      }
+    }
+    _ => "convert the value to `String` before interpolating"
+  }
+}
+
+///|
 /// `check_expr_inner` arm for `EInterp`, outlined so the dispatcher keeps a small
 /// stack frame (deep `else if` / nested-expression recursion re-enters it per level).
 fn check_interp_expr(
@@ -4980,7 +5017,7 @@ fn check_interp_expr(
         "`",
         "String, Int, Int64, Double, Bool, or Char",
         ty_to_string(pty),
-        "convert the value to `String` before interpolating",
+        interp_fixit(tc, parts[i], pty),
       )
     }
     i = i + 1
@@ -5847,6 +5884,8 @@ fn check_package_with_imports_mapped_plan_qt(
     late_again: false,
     late_pass: false,
     late_decls: 0,
+    closure_lets: [],
+    no_else_lets: Map([]),
     closure_param_refine: Map([]),
     pending_gcalls: [],
     unres_closures: [],
@@ -6054,7 +6093,8 @@ fn check_package_with_imports_mapped_plan_qt(
             "unknown imported package `" + imp.path + "`",
             "declared dependency in pion.toml",
             imp.path,
-            "add `" + imp.path + " = { path = \"...\" }` to `[dependencies]` in `pion.toml`",
+            "add `" + imp.path + " = { std = true }` (standard library) or `" + imp.path +
+            " = { path = \"...\" }` to `[dependencies]` in `pion.toml`; a file checked by itself has no dependencies: check its package's directory",
           )
       }
       ii = ii + 1
@@ -8348,7 +8388,7 @@ fn tc_check_pass3_and_finish(
                   "function `" + fd.name + "` body type does not match declared return type",
                   ty_to_string(finfo.ret_ty),
                   ty_to_string(body_ty),
-                  "return a value of type `" + ty_to_string(finfo.ret_ty) + "`",
+                  tc_tail_hint(tc, env, fd.body, "return a value of type `" + ty_to_string(finfo.ret_ty) + "`"),
                 )
                 match fd.ret_ty {
                   TyMissing(_) => ()
@@ -8662,7 +8702,7 @@ fn tc_check_pass3_and_finish(
                         "` body type does not match declared return type",
                         ty_to_string(finfo.ret_ty),
                         ty_to_string(body_ty),
-                        "return a value of type `" + ty_to_string(finfo.ret_ty) + "`",
+                        tc_tail_hint(tc, env, md.body, "return a value of type `" + ty_to_string(finfo.ret_ty) + "`"),
                       )
                     }
                     tc_finish_move_fixes(tc, env, md.params, md_stmts, decl_mark.diags)

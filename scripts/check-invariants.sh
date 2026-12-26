@@ -74,6 +74,7 @@ HOTSPOT_LIMITS = {
     "core/call_unique.pion": 2400,
     "core/fn_facts*.pion": 820,
     "core/mg_edges.pion": 230,
+    "core/name_hint.pion": 260,
     "core/owner_names.pion": 280,
     "core/pkg_asks.pion": 540,
     "core/pkg_check.pion": 220,
