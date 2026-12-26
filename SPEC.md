@@ -705,6 +705,7 @@ bench "bench name" {
   with a did-you-mean hint for a near miss such as `#thread_locl`), a `#` or `#!` without a name, arguments on an attribute that takes none (`#verify(...)`, `#no_io(...)`, ...), a bare `#derive`, and the inner form of a declaration-only attribute (`#!into`, `#!derive(...)`, `#!verify_opaque`, `#![wasm_import(...)]`, `#![thread_local]`) are `E_PARSE` (the `(...)` argument list is consumed so no follow-on errors are reported);
   an unknown Rust-style `#[foo]` / `#![foo]` is `E_HABIT_RUST_ATTR` (§5). This holds at the top level, before `impl` blocks and on `impl` methods;
   a `#` anywhere else (struct fields, enum variants, trait method signatures, statements) is an ordinary parse error.
+  `#![renamed("old", "new")]` (this form only, any number in any file of the package) is below, under **Renamed names**.
   A line-1 `#!...` shebang (§3.1) is not an attribute.
   `#derive(...)` takes only `Eq`, `Json`, `Show` and `FromTree` (also comma-separated, also `#[derive(...)]`): any other name is `E_DERIVE_UNKNOWN` (a did-you-mean hint for a near miss such as `#derive(Jsn)`;
   a name that adds nothing, `Clone` / `Copy` / `Debug` — `Debug` is written out of habit and nothing reads it unless the type is formatted, which is `Show` — or one meaning a derive the list already has, carries a fix-it saying to remove it (compilers before this diagnostic ignored it, so removing it keeps the program's behaviour) and no edit, since in some layouts a removal glues the tokens around it (`true#derive(Clone)pub struct`);
@@ -712,6 +713,14 @@ bench "bench name" {
   that edit is given only for an attribute written on one line as `#derive(` or `#[derive(`, names, commas and blanks, `)` (and `]`), with no stray `)`, `]` or `,` after it;
   any other layout (across lines, a comment inside, unclosed) keeps the diagnostic with no edit;
   any other name keeps no edit and the fix-it lists the derives there are), and `#derive(...)` (`Eq` included) on anything but a `struct` / `enum` is `E_DERIVE_UNKNOWN` too — unknown derive names, and `#derive(Eq)` above a function, `let` or `impl`, used to be ignored silently (behaviour change). The only attribute a struct field or an enum variant takes is `#json(...)` (see **Derives** below).
+- **Renamed names**: `#![renamed("old", "new")]` says what something public of the package is called now.
+  The old name is a function, type or constant (`"Badge"`), a variant, field or method (`"Kind::Ghost"`), or an argument (`"Tag(variant)"`, `"Size::area(by)"`);
+  the new one is the name alone (`"Tag"`, `"Plain"`, `"kind"`), and for a function, type or constant it may be a member of a type (`"Kind::Plain"`).
+  Nothing keeps the old name: an importer that uses it gets the error for an unknown name as before, whose fix-it then says "`Badge` is called `Tag` now" and whose `"machine"` edit writes the new name, in the closing tag of an element too.
+  A path with spaces in it and a `pub use` get the fix-it alone, and `variant~` a `"maybe"` edit to `kind=variant`.
+  In its own package a row is `E_DUP_DEF` while the old name is still declared or when another row gives it another new name, and `E_TYPE_MISMATCH` when the package has no such public new name.
+  Traits and names that went to another package have no row.
+  The rows are in the package's stub; they change no generated code.
 - **`#thread_local let`**: `#thread_local` (or `#[thread_local]`) above a top-level `[pub] let` gives every OS thread its own binding.
   The initializer runs lazily, on the thread's first read (not at package init and never itself in the constant init order), at most once per thread.
   A read is a call of the initializer for ordering: a top-level `let` that reads the binding, directly or through functions, is initialized after everything the initializer reads, and `let A = TL` with `TL`'s initializer reading `A` is `E_CONST_CYCLE`;
@@ -2877,6 +2886,7 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
   - `E_TYPE_MISMATCH` (return type, `"maybe"`) — a function body whose type contradicts the declared return type: rewrites the declared return type to the body's type, after which the callers may need edits.
   - `E_TYPE_MISMATCH` (arity, `"maybe"`) — too many arguments: deletes the extra ones; too few: appends a type-default placeholder for each missing parameter (`0`, `""`, `false`, ...).
   - `E_TYPE_MISMATCH` (unknown field, `"maybe"`) — replaces a misspelt field with the closest declared field when it is unique and within Levenshtein distance 2.
+  - `E_TYPE_MISMATCH` / `E_UNKNOWN_VARIANT` (a name the library renamed, `"machine"`) — writes the new name (§3.2 **Renamed names**).
   - `E_NON_EXHAUSTIVE` (`"maybe"`) — inserts the missing `match` arms (`panic`-bodied) before the first arm.
   - `E_PRIVATE_SYMBOL` (`"maybe"`) — inserts `pub ` at the target declaration.
   - `E_TRAIT_NOT_IMPLEMENTED` (`"maybe"`) — appends an `impl Trait for Type { ... }` skeleton (every trait method with its signature, `panic("todo")` bodies) after the type's declaration (generic bounds and `dyn Trait` conversions).

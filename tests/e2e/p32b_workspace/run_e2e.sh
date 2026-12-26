@@ -1396,6 +1396,21 @@ if grep -rq '^pub fn hidden' "$GFIX/cache"; then
   exit 1
 fi
 
+# 6f3. A library gives something a new name (`#![renamed(...)]`): an app that
+# checked clean against the old one is told the new name, and `--fix` writes it.
+RFIX="$TMP_DIR/renamed"
+mkdir -p "$RFIX/kit/src" "$RFIX/app/src"
+printf '[package]\nname = "kit"\nversion = "0.1.0"\n' > "$RFIX/kit/pion.toml"
+printf 'pub fn badge(variant~ : Int) -> Int { variant }\n' > "$RFIX/kit/src/lib.pion"
+printf '[package]\nname = "rapp"\nversion = "0.1.0"\n\n[dependencies]\nkit = { path = "../kit" }\n' > "$RFIX/app/pion.toml"
+printf 'import "kit" as ui\npub fn f() -> Int { ui::badge(variant=2) }\n' > "$RFIX/app/src/lib.pion"
+PION_CACHE_DIR="$TMP_DIR/pc_renamed" "$PIONC" check "$RFIX/app" >/dev/null || { echo "FAIL: renamed: the app before" >&2; exit 1; }
+printf '#![renamed("badge", "tag")]\n#![renamed("tag(variant)", "kind")]\npub fn tag(kind~ : Int) -> Int { kind }\n' > "$RFIX/kit/src/lib.pion"
+RFIX_OUT="$(PION_CACHE_DIR="$TMP_DIR/pc_renamed" "$PIONC" check --json "$RFIX/app" || true)"
+printf '%s' "$RFIX_OUT" | grep -q '`badge` is called `tag` now' || { echo "FAIL: renamed: the new name is not said: $RFIX_OUT" >&2; exit 1; }
+RFIX_OUT="$(PION_CACHE_DIR="$TMP_DIR/pc_renamed" "$PIONC" check --fix --json "$RFIX/app")" || { echo "FAIL: renamed: --fix: $RFIX_OUT" >&2; exit 1; }
+grep -q '^pub fn f() -> Int { ui::tag(kind=2) }' "$RFIX/app/src/lib.pion" || { echo "FAIL: renamed: --fix wrote $(cat "$RFIX/app/src/lib.pion")" >&2; exit 1; }
+
 # 6g. Filtered transitive dependency CLI slot ordering (`-p base -p ext ws/aa ext ws/bb`
 # emits `base` before `ext`; `-p bb -p ext ws/aa ext ws/bb` emits `ext` before `base`).
 FLT_WS="$TMP_DIR/flt_slot_ws"

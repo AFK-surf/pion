@@ -49,6 +49,7 @@ pub struct Parser {
   mut has_move_or_spawn : Bool
   mut has_owner_decl : Bool
   member_spans : Array[(Span, Span)]
+  renames : Array[(String, String, Span)]
   mut last_err_suppressed : Bool
   /// An inner rule may report at EOF, then diagnose an earlier token as it unwinds.
   mut eof_diagnosed : Bool
@@ -121,6 +122,7 @@ fn parser_new(
     has_move_or_spawn: false,
     has_owner_decl: false,
     member_spans: [],
+    renames: [],
     last_err_suppressed: false,
     eof_diagnosed: false,
     eof_open: None,
@@ -829,6 +831,15 @@ fn p_match_kind_colon(p : Parser) -> Bool {
 fn p_match_kind_coloncolon(p : Parser) -> Bool {
   match p_peek_kind(p) {
     TColonColon => {
+      let name = p.tokens[p.pos - 1]
+      let at = p.tokens[p.pos].pos_nl
+      let after = p.tokens[p.pos + 1].pos_nl
+      let line = raw_tok_line(name.pos_nl)
+      if raw_tok_line(after) != line ||
+        raw_tok_col(at) != raw_tok_col(name.pos_nl) + name.val_str.length() ||
+        raw_tok_col(after) != raw_tok_col(at) + 2 {
+        p.member_spans.push((span_new(p.file, line, 0), EMPTY_SPAN))
+      }
       p_skip(p)
       true
     }
@@ -3249,8 +3260,10 @@ fn p_parse_impl_decl(
       )
     }
   }
+  let target_sp = p_peek_span(p)
   let mut target_type = p_expect_ident(p, "target type name")
   if p_match_kind_coloncolon(p) {
+    p.member_spans.push((start_span, target_sp))
     let mem = p_expect_ident(p, "type name after `::`")
     target_type = target_type + "::" + mem
   }
@@ -3306,7 +3319,7 @@ fn p_parse_impl_decl(
             "remove `#json(...)`",
           )
         }
-        if m_attrs.file_no_io || m_attrs.file_verify || m_attrs.forbid_unsafe || m_attrs.has_unsafe_attr {
+        if m_attrs.file_no_io || m_attrs.file_verify || m_attrs.file_renamed || m_attrs.forbid_unsafe || m_attrs.has_unsafe_attr {
           p_err(
             p,
             m_attrs.file_attr_span,
@@ -4846,6 +4859,7 @@ fn p_parse_pattern_open(p : Parser) -> Pattern {
     }
     TDot => {
       p_skip(p)
+      p.member_spans.push((tok_span, p_peek_span(p)))
       let vname = p_expect_ident(p, "variant name after `.`")
       let sub = p_parse_pattern_args(p)
       PVariant("", vname, sub, true, tok_span)
@@ -5399,8 +5413,10 @@ fn p_parse_jsx_element(p : Parser, start_span : Span) -> Expr {
         _ => ()
       }
       if closed_header {
+        let close_sp = p_peek_span(p)
         let ca = p_expect_ident(p, "closing JSX tag name")
         let close_name = if p_match_kind_coloncolon(p) {
+          p.member_spans.push((start_span, close_sp))
           let cb = p_expect_ident(p, "closing JSX component name after `::`")
           ca + "::" + cb
         } else {
@@ -6297,6 +6313,7 @@ pub struct DeclAttrs {
   /// File-level inner attribute `#![no_io]` / `#![render_thread]`.
   file_no_io : Bool
   forbid_unsafe : Bool
+  file_renamed : Bool
   unsafe_check : UnsafeCheck
   has_unsafe_attr : Bool
   /// Span of the last file-level inner attribute (`#![verify]` / `#![no_io]`).
@@ -6341,6 +6358,7 @@ fn p_parse_decl_attrs(p : Parser) -> DeclAttrs {
   let mut file_verify = false
   let mut file_no_io = false
   let mut forbid_unsafe = false
+  let mut file_renamed = false
   let mut unsafe_check = UnsafeAllow
   let mut has_unsafe_attr = false
   let mut file_attr_span = EMPTY_SPAN
@@ -6387,7 +6405,8 @@ fn p_parse_decl_attrs(p : Parser) -> DeclAttrs {
           attr_name == "forbid_unsafe" ||
           attr_name == "warn_unsafe" ||
           attr_name == "deny_unsafe" ||
-          attr_name == "allow_unsafe"
+          attr_name == "allow_unsafe" ||
+          attr_name == "renamed"
         // Fail closed: an attribute that is not applied must never be ignored
         // silently (a misspelt `#thread_locl` would otherwise compile as if absent).
         // Rust-style `#[...]` / `#![...]` with an unknown name keep their
@@ -6413,6 +6432,7 @@ fn p_parse_decl_attrs(p : Parser) -> DeclAttrs {
           let shown = hash_txt + attr_name
           let hint = match find_closest_name(attr_name, p_supported_attr_names(), 2) {
             Some(c) => "did you mean `#" + c + "`? otherwise remove `" + shown + "`"
+            None if attr_name == "deprecated" => "write `#![renamed(\"old\", \"new\")]` where the old name is gone, or a `///|` comment"
             None => "remove `" + shown + "` or use a supported Pion attribute"
           }
           p_err(
@@ -6453,6 +6473,20 @@ fn p_parse_decl_attrs(p : Parser) -> DeclAttrs {
           p_skip(p)
           p_skip_semis(p)
           continue
+        }
+        if attr_name == "renamed" {
+          if is_inner && has_bracket && p_peek_kind(p) is TLParen && p_peek_kind_at(p, 1) is TStringLit &&
+            p_peek_kind_at(p, 2) is TComma && p_peek_kind_at(p, 3) is TStringLit &&
+            p_peek_kind_at(p, 4) is TRParen && p_peek_kind_at(p, 5) is TRBracket {
+            p.renames.push((p_peek_val_at(p, 1), p_peek_val_at(p, 3), hash_sp))
+            file_renamed = true
+            file_attr_span = hash_sp
+            for _ in 0..<5 { p_skip(p) }
+          } else {
+            attr_bad = true
+            p_err(p, hash_sp, "`renamed` is a file attribute with an old and a new name",
+              "`#![renamed(\"old\", \"new\")]`", "`" + hash_txt + "renamed`", "write `#![renamed(\"old\", \"new\")]`")
+          }
         }
         if attr_name == "forbid_unsafe" || attr_name == "warn_unsafe" || attr_name == "deny_unsafe" || attr_name == "allow_unsafe" {
           if !(is_inner && has_bracket && p_peek_kind(p) is TRBracket) {
@@ -6821,6 +6855,7 @@ fn p_parse_decl_attrs(p : Parser) -> DeclAttrs {
     file_verify: file_verify,
     file_no_io: file_no_io,
     forbid_unsafe: forbid_unsafe,
+    file_renamed: file_renamed,
     unsafe_check: unsafe_check,
     has_unsafe_attr: has_unsafe_attr,
     file_attr_span: file_attr_span,
@@ -7551,6 +7586,7 @@ fn parse_source_nest_limit(
     uses.clear()
     decls.clear()
     p.member_spans.clear()
+    p.renames.clear()
     diagnostics = []
     let mut di = 0
     while di <= p.nest_overflow_diag {
@@ -7568,6 +7604,7 @@ fn parse_source_nest_limit(
       stub_locs: lex_res.stub_locs,
       unsafe_blocks: match skip { Some(s) => { for k in p.unsafe_blocks.keys() { s.unsafe_blocks.set(k, true) }; s.unsafe_blocks }; None => p.unsafe_blocks },
       forbid_unsafe: forbid_unsafe,
+      renames: p.renames,
       unsafe_check: if has_unsafe_attr { unsafe_check } else { UnsafeDeny },
       src_decls: [],
       handle_mask: p.handle_mask | handle_mark_at(source, 0),
