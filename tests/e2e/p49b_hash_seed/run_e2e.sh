@@ -2,7 +2,7 @@
 set -eu
 
 ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)"
-PIONC="${PIONC:-$ROOT_DIR/out/pionc2}"
+PIONC="${1:-${PIONC:-$ROOT_DIR/out/pionc2}}"
 CC="${CC:-cc}"
 
 if [ ! -x "$PIONC" ]; then

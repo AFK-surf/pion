@@ -8,8 +8,8 @@
 #     4. Upstream private/non-inlined fn body edit -> downstream CAS HIT, updated runtime output
 set -eu
 
-PIONC="${1:-./out/pionc2}"
-ROOT_DIR="$(pwd)"
+ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)"
+PIONC="${1:-${PIONC:-$ROOT_DIR/out/pionc2}}"
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/pion_p50c_e2e.XXXXXX")"
 trap 'rm -rf "$TMP_DIR"' EXIT
 

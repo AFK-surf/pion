@@ -2,7 +2,8 @@
 set -eu
 
 ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)"
-PIONC="${PIONC:-$ROOT_DIR/out/pionc2}"
+PIONC="${1:-${PIONC:-$ROOT_DIR/out/pionc2}}"
+RT_LIB="${PION_RT_LIB:-$ROOT_DIR/out/libpionrt.a}"
 CC="${CC:-cc}"
 
 if [ ! -x "$PIONC" ]; then
@@ -145,7 +146,9 @@ static void case_strbuf_push_overflow(void) {
 }
 
 static void case_strbuf_to_str_trunc(void) {
-    PionStrBuf sb = { (int64_t)0x100000005LL, (int64_t)0x100000005LL, NULL };
+    /* Non-NULL data is required: pion_str_from_cstr(NULL, len) returns "" by contract. */
+    static char dummy[] = "x";
+    PionStrBuf sb = { (int64_t)0x100000005LL, (int64_t)0x100000005LL, dummy };
     (void)pion_strbuf_to_str(&sb);
 }
 
@@ -174,7 +177,7 @@ int main(void) {
 }
 EOF
 
-"$CC" -std=c11 -O2 -I"$ROOT_DIR/runtime" "$TMP_DIR/whitebox.c" "$ROOT_DIR/out/libpionrt.a" -lm -lpthread -o "$TMP_DIR/whitebox"
+"$CC" -std=c11 -O2 -I"$ROOT_DIR/runtime" "$TMP_DIR/whitebox.c" "$RT_LIB" -lm -lpthread -o "$TMP_DIR/whitebox"
 "$TMP_DIR/whitebox"
 
 echo "PASS: p54b_container_overflow"

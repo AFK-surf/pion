@@ -279,6 +279,9 @@ EOF
     CCC_OVERRIDE_OPTIONS CL _CL_ MACOSX_DEPLOYMENT_TARGET PION_QBE PION_RT_LIB \
     PION_RT_SIMD_LIB PION_RT_PROF_LIB PION_SRC PION_STD_DIR PION_TARGET \
     PION_CSTUB_HASH_SYS_HDRS || true
+  # macOS: compile for the version the bundle was built for, not the host's.
+  _minos="$(sed -n 's/.*macos_minos=//p' "$OBJ_DIR/manifest.tsv")"
+  if [ -n "$_minos" ]; then export MACOSX_DEPLOYMENT_TARGET="$_minos"; fi
   export PION_CACHE_DIR="$TMP_DIR/cas_all10"
   export PION_NO_PREBUILT_STD_C=1
   export BYTE_OUT_DIR="$TMP_DIR/byte_out"
