@@ -1,4 +1,4 @@
-// Checks the generated pages against their sources. Used by site/run_e2e.sh.
+// Checks the generated page against its sources. Used by site/run_e2e.sh.
 //   node site/check_page.mjs <dist> <site dir> <tool outputs dir>
 // Fails (exit 1) when anything a page says drifts from where it was measured or written.
 import fs from 'fs';
@@ -9,7 +9,6 @@ const root = path.join(siteDir, '..');
 const read = (...p) => fs.readFileSync(path.join(...p), 'utf8');
 const json = (...p) => JSON.parse(read(...p));
 const home = read(dist, 'index.html');
-const invar = read(dist, 'invar/index.html');
 const fails = [];
 const fail = (msg) => fails.push(msg);
 
@@ -121,45 +120,35 @@ const text = (s) => unescape(s.replace(/<[^>]*>/g, ''));
   if (!/^== world\/fs_read/.test(read(toolsDir, 'docs-fs_read.txt'))) fail('pionc docs fs_read no longer starts with == world/fs_read');
 }
 
-// 5. Words: everything said in English is said in Chinese, and neither page sets a middle dot or an em dash.
-for (const [name, html] of [['/', home], ['/invar/', invar]]) {
-  if (/[·—]/.test(html)) fail(`${name} has a middle dot or an em dash`);
-  const body = html.slice(html.indexOf('<body>')).replace(/<script>[\s\S]*?<\/script>/g, '');
+// 5. Words: everything said in English is said in Chinese, and nothing sets a middle dot or an em dash.
+{
+  if (/[·—]/.test(home)) fail('the page has a middle dot or an em dash');
+  const body = home.slice(home.indexOf('<body>')).replace(/<script>[\s\S]*?<\/script>/g, '');
   for (const [, attrs, inner] of body.matchAll(/<(?:p|h1|h2|summary|td|th)\b([^>]*)>([^<]+)</g)) {
-    if (/[a-z]{3}/i.test(inner) && !/data-zh=/.test(attrs) && !/id="cli"|class="cmd"/.test(attrs) && !/scope="col"/.test(attrs)) fail(`${name} says ${JSON.stringify(inner.trim())} in English alone`);
+    if (/[a-z]{3}/i.test(inner) && !/data-zh=/.test(attrs) && !/id="cli"|class="cmd"/.test(attrs) && !/scope="col"/.test(attrs)) fail(`the page says ${JSON.stringify(inner.trim())} in English alone`);
   }
   for (const [, attrs, inner] of body.matchAll(/<(?:div|span|b)\b([^>]*)>([^<]+)</g)) {
-    if (/^[^A-Z]*[A-Z]?[a-z]+ [a-z]/.test(inner) && !/data-zh=/.test(attrs)) fail(`${name} draws ${JSON.stringify(inner.trim())} in English alone`);
+    if (/^[^A-Z]*[A-Z]?[a-z]+ [a-z]/.test(inner) && !/data-zh=/.test(attrs)) fail(`the page draws ${JSON.stringify(inner.trim())} in English alone`);
   }
-  for (const [, zh] of html.matchAll(/data-zh="([^"]*)"/g)) if (!zh.trim()) fail(`${name} has an empty Chinese text`);
+  for (const [, zh] of home.matchAll(/data-zh="([^"]*)"/g)) if (!zh.trim()) fail('the page has an empty Chinese text');
 }
 
-// 6. Files: every one a page names is in the build, and every one in web/assets and web/mocks is used.
+// 6. Files: every one the page names is in the build, and every one in web/assets and web/mocks is used.
 {
-  const pages = [['', home], ['invar', invar]];
   const used = new Set();
-  for (const [dir, html] of pages) {
-    for (const [, u] of html.matchAll(/(?:src|href)="(\.{1,2}\/[^"?#]*)/g)) {
-      const f = path.join(dist, dir, u);
-      const file = u.endsWith('/') ? path.join(f, 'index.html') : f;
-      if (!fs.existsSync(file)) fail(`${dir || '/'} names ${u}, which is not in the build`);
-      used.add(path.basename(file));
-    }
-    // Also what only the other language, the dark look or a playing clip asks for.
-    const more = [...html.matchAll(/data-shot="([^"]+)"/g), ...html.matchAll(/\.\/assets\/([\w.-]+)/g)];
-    for (const [, f] of more) {
-      if (!fs.existsSync(path.join(dist, 'assets', f))) fail(`${dir || '/'} names ${f}, which is not in the build`);
-      used.add(f);
-    }
-    // The picture a link is shown with: asked for whole, from outside, and as big as the page says.
-    const say = (k) => html.match(new RegExp(`<meta property="og:image${k}" content="([^"]+)">`))?.[1] ?? '';
-    const pic = say('').match(/^https:\/\/pion\.run\/assets\/([\w-]+\.png)(?:\?v=\d+)?$/)?.[1];
-    if (!pic || !fs.existsSync(path.join(dist, 'assets', pic))) fail(`${dir || '/'} has no link picture in the build`);
-    else {
-      const b = fs.readFileSync(path.join(dist, 'assets', pic));
-      if (`${b.readUInt32BE(16)}x${b.readUInt32BE(20)}` !== `${say(':width')}x${say(':height')}`) fail(`${pic} is not as big as ${dir || '/'} says`);
-      used.add(pic);
-    }
+  // Also what only the other language, the dark look, a phone or a playing clip asks for.
+  for (const [, u] of [...home.matchAll(/(?:src|href)="\.\/([^"?#]*)/g), ...home.matchAll(/\.\/(assets\/[\w.-]+)/g)]) {
+    if (!fs.existsSync(path.join(dist, u || 'index.html'))) fail(`the page names ${u}, which is not in the build`);
+    used.add(path.basename(u));
+  }
+  // The picture a link is shown with: asked for whole, from outside, and as big as the page says.
+  const say = (k) => home.match(new RegExp(`<meta property="og:image${k}" content="([^"]+)">`))?.[1] ?? '';
+  const pic = say('').match(/^https:\/\/pion\.run\/assets\/([\w-]+\.png)(?:\?v=\d+)?$/)?.[1];
+  if (!pic || !fs.existsSync(path.join(dist, 'assets', pic))) fail('the page has no link picture in the build');
+  else {
+    const b = fs.readFileSync(path.join(dist, 'assets', pic));
+    if (`${b.readUInt32BE(16)}x${b.readUInt32BE(20)}` !== `${say(':width')}x${say(':height')}`) fail(`${pic} is not as big as the page says`);
+    used.add(pic);
   }
   for (const [, f] of read(dist, 'styles.css').matchAll(/assets\/([^)"']+)/g)) used.add(f);
   for (const f of fs.readdirSync(path.join(siteDir, 'web/assets'))) {
@@ -171,8 +160,15 @@ for (const [name, html] of [['/', home], ['/invar/', invar]]) {
   }
 }
 
+// 7. Invar: every way to it leads to its own site, and its components come from there.
+{
+  const to = [...home.matchAll(/<a [^>]*href="([^"]*)"[^>]*>(?:<span[^>]*>)?(?:Meet )?Invar</g)].map((m) => m[1]);
+  if (to.length !== 3 || to.some((u) => u !== 'https://invar.style/')) fail(`the ways to Invar lead to ${JSON.stringify(to)}`);
+  if (!home.includes('<iframe data-src="https://invar.style/?wall=warm-paper"')) fail('the page does not frame the components of Invar UI');
+}
+
 if (fails.length) {
   for (const f of fails) console.error(`FAIL: ${f}`);
   process.exit(1);
 }
-console.log('PASS: the pages match their sources (race, table, package count, README agent section, install command, both languages, files)');
+console.log('PASS: the page matches its sources (race, table, package count, README agent section, install command, both languages, files)');
