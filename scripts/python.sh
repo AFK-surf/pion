@@ -31,3 +31,8 @@ pion_python_init() {
 now_ms() {
   "$PION_PY3" -c 'import sys, time; sys.stdout.write(str(int(time.time()*1000)))'
 }
+
+# Whether two files hold the same bytes. An installation has Python; MSYS2 brings no cmp.
+pion_same_file() {
+  "$PION_PY3" -c 'import filecmp, sys; sys.exit(not filecmp.cmp(sys.argv[1], sys.argv[2], shallow=False))' "$1" "$2"
+}

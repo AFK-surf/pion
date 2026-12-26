@@ -264,7 +264,7 @@ if command -v shasum >/dev/null 2>&1; then
 else
   SHA_CMD="sha256sum"
 fi
-if cmp -s "$OUT_DIR/stage1.ssa" "$OUT_DIR/stage2.ssa"; then
+if pion_same_file "$OUT_DIR/stage1.ssa" "$OUT_DIR/stage2.ssa"; then
   $SHA_CMD "$OUT_DIR/stage1.ssa" "$OUT_DIR/stage2.ssa"
   echo "SSA fixed-point (Stage 1 == Stage 2): BIT-FOR-BIT IDENTICAL"
 else
@@ -277,7 +277,10 @@ else
     "$COMPILER_DIR/src/core" \
     "$COMPILER_DIR/src/cli"
   $SHA_CMD "$OUT_DIR/stage2.ssa" "$OUT_DIR/stage3.ssa"
-  cmp "$OUT_DIR/stage2.ssa" "$OUT_DIR/stage3.ssa"
+  if ! pion_same_file "$OUT_DIR/stage2.ssa" "$OUT_DIR/stage3.ssa"; then
+    echo "FAIL: Stage 2 and Stage 3 emit different SSA" >&2
+    exit 1
+  fi
   echo "SSA fixed-point (Stage 2 == Stage 3): BIT-FOR-BIT IDENTICAL"
 fi
 
@@ -402,7 +405,10 @@ cp "$ROOT_DIR/tests/frontend/sig_v1.pion" "$SIG_DIR/mod.pion"
 "$PIONC2" emit-sig "$SIG_DIR/mod.pion" > "$SIG_DIR/v1.pionsig"
 cp "$ROOT_DIR/tests/frontend/sig_v2.pion" "$SIG_DIR/mod.pion"
 "$PIONC2" emit-sig "$SIG_DIR/mod.pion" > "$SIG_DIR/v2.pionsig"
-cmp "$SIG_DIR/v1.pionsig" "$SIG_DIR/v2.pionsig"
+if ! pion_same_file "$SIG_DIR/v1.pionsig" "$SIG_DIR/v2.pionsig"; then
+  echo "FAIL: emit-sig differs for a change of bodies alone" >&2
+  exit 1
+fi
 echo "pionc2 emit-sig byte-for-byte stability: PASS"
 
 echo "=== [8/9] Standalone pionc2 Gate: All E2E Tests (hello / adt_generics / multicore_bench / contracts) ==="

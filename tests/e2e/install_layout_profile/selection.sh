@@ -50,14 +50,20 @@ case "$1" in
 esac
 while [ "$#" -gt 0 ]; do
   case "$1" in
-    --emit-ssa) echo ssa > "$2" ;;
+    --emit-ssa) echo "ssa ${SSA_OF:+$0}" > "$2" ;;
     -o) cp "$0" "$2"; echo '# built' >> "$2" ;;
   esac
   shift
 done
 DRIVER
 chmod +x "$CC" "$work/bin/uname"
-install() { sh scripts/install.sh --prefix "$work/tc" "$@" > "$work/log" || { cat "$work/log"; fail install; }; }
+# What the installation may not need, since MSYS2 brings none of it.
+mkdir "$work/without"
+for f in cmp diff; do
+  printf '#!/bin/sh\nexit 127\n' > "$work/without/$f"
+  chmod +x "$work/without/$f"
+done
+install() { PATH="$work/without:$PATH" sh scripts/install.sh --prefix "$work/tc" "$@" > "$work/log" || { cat "$work/log"; fail install; }; }
 package() {
   rc=0
   STAGED="$work/staged" sh scripts/package-release.sh > "$work/log" || rc=$?
@@ -144,6 +150,8 @@ install
 cmp "$work/good" "$work/tc/bin/pionc.exe" || fail 'replaced release reused'
 if DOCTOR_RC=1 sh scripts/build-release.sh > "$work/log" 2>&1; then fail 'failed doctor accepted'; fi
 [ ! -e out/.release-rev ] || fail 'failed release kept its stamp'
+if SSA_OF=binary sh scripts/build-release.sh > "$work/log" 2>&1; then fail 'a release without a fixed point accepted'; fi
+grep -q 'emits different SSA' "$work/log" || { cat "$work/log"; fail 'no word of the missing fixed point'; }
 echo '# dirty' >> scripts/bootstrap.sh
 install
 git checkout -- scripts/bootstrap.sh
