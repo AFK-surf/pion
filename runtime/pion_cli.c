@@ -3202,13 +3202,17 @@ int32_t pion_cli_wait_worker(int64_t pid) {
     return 1;
 }
 
-/* A close-on-exec pipe as `(read_fd << 32) | write_fd`, or -1. Created while
- * single-threaded, so no concurrent spawn can inherit it (macOS has no
- * pipe2). With `nonblock_write`, a write into a full pipe fails instead of
+/* A close-on-exec pipe as `(read_fd << 32) | write_fd`, or -1. No concurrent
+ * spawn can inherit it: Linux sets the flag with the pipe, and macOS, which has
+ * no pipe2, spawns with POSIX_SPAWN_CLOEXEC_DEFAULT. With `nonblock_write`, a write into a full pipe fails instead of
  * waiting for a reader. */
 int64_t pion_cli_pipe(int32_t nonblock_write) {
     int fds[2];
+#ifdef __linux__
+    if (pipe2(fds, O_CLOEXEC) != 0) return -1;
+#else
     if (pipe(fds) != 0) return -1;
+#endif
     if (fcntl(fds[0], F_SETFD, FD_CLOEXEC) != 0 || fcntl(fds[1], F_SETFD, FD_CLOEXEC) != 0) {
         close(fds[0]);
         close(fds[1]);
@@ -3835,6 +3839,9 @@ static uint8_t *pion_cli_exec_core_posix(const char *argv_blob, int64_t argv_len
     if (!argv_blob || argv_len <= 0 || argv_blob[argv_len - 1] != '\0') return NULL;
     if (stdin_len < 0) stdin_len = 0;
     if (stdin_len > 0 && !stdin_data) return NULL;
+    /* A descriptor the child keeps under the same number (a test batch's claim pipe). */
+    const int keep_fd = capture >> 8;
+    capture &= 255;
     const int echo = capture == 6;
     if (echo) capture = 2;
     size_t argc = 0;
@@ -3938,6 +3945,11 @@ static uint8_t *pion_cli_exec_core_posix(const char *argv_blob, int64_t argv_len
             int fl = fcntl(fd, F_GETFD);
             if (fl >= 0 && !(fl & FD_CLOEXEC)) frc = posix_spawn_file_actions_addinherit_np(&fa, fd);
         }
+#endif
+#ifdef __APPLE__
+        if (keep_fd > 2 && frc == 0) frc = posix_spawn_file_actions_addinherit_np(&fa, keep_fd);
+#else
+        if (keep_fd > 2 && frc == 0) frc = posix_spawn_file_actions_adddup2(&fa, keep_fd, keep_fd);
 #endif
         if (timeout_ms > 0) {
             sflags |= POSIX_SPAWN_SETPGROUP;
