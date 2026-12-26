@@ -527,6 +527,7 @@ compiler/
   - `String`: UTF-8 bytes (`length()` / `code_unit_at` count bytes);
     `"..."` holds any UTF-8 text kept byte-for-byte, with escapes `\n`, `\r`, `\t`, `\\`, `\"`, `\0`, `\xHH` (exactly the one byte `0xHH`;
     `\x80`..`\xFF` may make the value non-UTF-8), and `\u{H...}` (1–6 hex digits encoded as standard UTF-8 for Unicode scalars `0x0..=0x10FFFF` excluding surrogates);
+    `\` before any other ASCII character but `'` is `E_PARSE`, which for `\(name)` says that a value is written `\{name}`;
     the two never alias each other or literal text — `"\u{E0A9}"` and a literal `U+E0A9` are the 3 bytes `EE 82 A9`, `"\xA9"` is the 1 byte `A9`, and every Private Use scalar keeps its UTF-8 bytes;
     `"..."`, `'...'` and `b'...'` literals never span a physical line — a `\` directly before a newline does not escape it, the literal is reported as unterminated and lexing resumes on the next line (use `\n` or `#|` raw strings);
     string interpolation `"...\{expr}..."` supporting `String`, `StrView`, `Int`, `Int64`, `UInt`, `UInt64`, `Int8`, `Double`, `Float`, `Bool`, `Char` (plain strings without `\{` remain zero-allocation `.rodata` immortal strings). `String::trim()` trims ASCII whitespace (`' '`, `'\t'`, `'\n'`, `'\r'`);
@@ -2911,7 +2912,8 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
     - `E_HABIT_JS_CONST` — `const x = ...` at top level or statement position (`"machine"` edit `const` → `let`).
     - `E_HABIT_JS_FUNCTION` — `function foo(...)` or `function(...) { ... }` (`"machine"` edit `function` → `fn`).
     - `E_HABIT_STRICT_EQ` — `===` / `!==` (`"machine"` edit → `==` / `!=`).
-    - `E_HABIT_ARROW_FN` — `(...) => { ... }` / `(...) => expr` / `x => { ... }` outside `match` and JSX (`"machine"` edits on `(...) => { ... }`).
+    - `E_HABIT_ARROW_FN` — `(...) => { ... }` / `(...) => expr` / `x => { ... }` outside `match` and JSX (`"machine"` edits on `(...) => { ... }`;
+      `"maybe"` on `name=>{ ... }`, the form of a tag, in the arguments of a call, for `name=fn() { ... }`).
     - `E_HABIT_MOONBIT_PKG` — MoonBit `@pkg.name` (`"machine"` edit → `pkg::name`).
   - See `docs/diagnostics.md` for executable `before`/`after` examples of every core and `E_HABIT_*` diagnostic code (automatically verified by `compiler/src/core/diagnostics_doc_test.pion`).
 
@@ -3413,7 +3415,7 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
   - `L_UNUSED_LOCAL` (`"machine"` edit renaming single `SLet` `name` → `_name` only when `_name` does not appear anywhere in the enclosing top-level declaration or package-level `consts`/`fns`): local binding (`SLet`, `SLetTuple`, `SForRange`, `SForIn`, `match`/`is` `PIdent`) is never referenced;
     `_`-prefixed names and all parameters are exempt.
   - `L_UNUSED_MUT` (`"machine"` edit deleting `"mut "`): local `let mut` binding is never reassigned, passed as `mut <place>`, or used as receiver of a `mut self` method.
-  - `L_UNREACHABLE_CODE` (no edit): statement following a statically diverging statement (`return`, `break`, `continue`, `TNever`/`never_calls` expression, all-diverging `if`/`match`, or diverging block);
+  - `L_UNREACHABLE_CODE` (no edit): statement following a statically diverging statement (`return`, `break`, `continue`, `TNever`/`never_calls` expression, all-diverging `if`/`match`, or diverging block), a `match` arm below an arm without a guard whose pattern matches every value (`_`, a small-letter name, a tuple of these), or the `else` of an `if` whose whole condition is `is` / `if let` with such a pattern;
     reported once per unreachable run.
     Loops (`while`/`for`) and `guard` are never treated as unconditionally diverging.
   - `L_SELF_ASSIGN` (no edit): `lhs = rhs` where both sides are syntactically identical pure `EIdent`/`EField` chains (`x = x`, `self.pos = self.pos`);
