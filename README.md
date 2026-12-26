@@ -30,6 +30,8 @@ pionc doctor
 pionc init demo && cd demo && pionc check && pionc test --json && pionc run
 ```
 
+Source installs skip the compiler unit test suite by default (the bootstrap, fixed-point proof, smoke gates, and `pionc doctor` still run); pass `--test` to `scripts/install.sh` to run it.
+
 Look up syntax, built-ins, or error codes offline with `pionc docs <topic|symbol>` (or `pionc docs search <words>`), and search/install ecosystem packages with `pionc search` / `pionc add`.
 
 ## Language Tour

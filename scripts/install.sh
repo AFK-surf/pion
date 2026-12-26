@@ -1,10 +1,12 @@
 #!/bin/sh
 # Install the relocatable Pion toolchain to PREFIX (default: $HOME/.pion).
-# Usage: sh scripts/install.sh [--prefix <dir>] [--no-bootstrap]
+# Usage: sh scripts/install.sh [--prefix <dir>] [--no-bootstrap] [--test]
 #   Installs the release compiler: bootstraps when out/ is missing or stale, then builds
 #   out/pionc_release[.exe] from the bootstrapped compiler with scripts/build-pionc-release.sh
 #   (the one official build of an installed or packaged pionc, so every official path has the
-#   same `cache_fp.front`). --no-bootstrap does not bootstrap from the seed: it installs an
+#   same `cache_fp.front`). Source installs skip the compiler unit test suite by default
+#   (bootstrap, fixed-point proof, smoke gates, and `pionc doctor` still run); pass --test
+#   to run it. --no-bootstrap does not bootstrap from the seed: it installs an
 #   existing out/pionc_release[.exe], or builds it the same way from the available bootstrapped
 #   out/pionc* first. PIONC=<path> installs that compiler binary as it is (the caller's choice,
 #   outside that promise).
@@ -15,6 +17,8 @@ ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 OUT_DIR="$ROOT_DIR/out"
 PREFIX="${HOME:-/tmp}/.pion"
 NO_BOOTSTRAP=0
+RUN_TESTS=0
+RAN_CORE_TESTS=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -31,8 +35,12 @@ while [ $# -gt 0 ]; do
       NO_BOOTSTRAP=1
       shift
       ;;
+    --test)
+      RUN_TESTS=1
+      shift
+      ;;
     -h|--help)
-      echo "usage: sh scripts/install.sh [--prefix <dir>] [--no-bootstrap]"
+      echo "usage: sh scripts/install.sh [--prefix <dir>] [--no-bootstrap] [--test]"
       exit 0
       ;;
     *)
@@ -41,6 +49,11 @@ while [ $# -gt 0 ]; do
       ;;
   esac
 done
+
+if [ "$NO_BOOTSTRAP" -eq 1 ] && [ "$RUN_TESTS" -eq 1 ]; then
+  echo "error: --test cannot be combined with --no-bootstrap" >&2
+  exit 1
+fi
 
 UNAME_S=$(uname -s)
 EXE_EXT=""
@@ -64,16 +77,30 @@ if ! PIONC_BIN=$(pion_select "$mode"); then
     sh "$ROOT_DIR/scripts/build-release.sh"
     PIONC_BIN="$RELEASE_BIN"
   else
+    BS_ARGS="--no-bench"
+    if [ "$RUN_TESTS" -eq 0 ]; then
+      BS_ARGS="$BS_ARGS --no-tests"
+    fi
     if [ "$UNAME_S" = Linux ]; then
       CC="${CC:-cc}" sh "$ROOT_DIR/scripts/build-runtime.sh" --out-dir "$OUT_DIR" --cli
       CC="${CC:-cc}" sh "$ROOT_DIR/scripts/build-prof-rt.sh" --out-dir "$OUT_DIR" --optional
-      PION_SKIP_RT_TEST=1 CC="${CC:-cc}" sh "$ROOT_DIR/scripts/bootstrap.sh" --no-bench
+      # shellcheck disable=SC2086
+      PION_SKIP_RT_TEST=1 CC="${CC:-cc}" sh "$ROOT_DIR/scripts/bootstrap.sh" $BS_ARGS
     else
-      sh "$ROOT_DIR/scripts/bootstrap.sh" --no-bench
+      # shellcheck disable=SC2086
+      sh "$ROOT_DIR/scripts/bootstrap.sh" $BS_ARGS
       sh "$ROOT_DIR/scripts/build-prof-rt.sh" --out-dir "$OUT_DIR" --optional
+    fi
+    if [ "$RUN_TESTS" -eq 1 ]; then
+      RAN_CORE_TESTS=1
     fi
     PIONC_BIN="$OUT_DIR/pionc2"
   fi
+fi
+
+if [ "$RUN_TESTS" -eq 1 ] && [ "$RAN_CORE_TESTS" -eq 0 ]; then
+  sh "$ROOT_DIR/scripts/core-test.sh" "$PIONC_BIN"
+  RAN_CORE_TESTS=1
 fi
 
 if [ -z "${PIONC:-}" ] && [ "$PIONC_BIN" != "$RELEASE_BIN" ]; then
