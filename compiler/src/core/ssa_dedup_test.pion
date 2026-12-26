@@ -671,3 +671,271 @@ test "ssa_dedup: many functions keep address identity and external Bloom hits" {
   assert_true(!out.contains("$local511") && out.contains("call $local0(l %x)"), "direct call folds")
   assert_true(out.contains("call $ext8816(l %r)"), "external symbol unchanged")
 }
+
+///|
+fn sd_test_make_n_inst_body(n : Int, diff_at : Int, diff_op : String, add_noise : Bool) -> String {
+  let sb = StringBuilder()
+  sb.write_string("@entry\n")
+  let mut i = 0
+  while i < n {
+    if add_noise && i % 3 == 0 {
+      sb.write_string(" # comment " + i.to_string() + "\n\n")
+    }
+    let op = if i == diff_at { diff_op } else { "add" }
+    let rhs = if i % 2 == 0 { "1" } else { "2" }
+    sb.write_string(" %t" + i.to_string() + " =w " + op + " %x, " + rhs)
+    if add_noise && i % 4 == 1 {
+      sb.write_string(" # inline")
+    }
+    sb.write_string("\n")
+    i = i + 1
+  }
+  sb.write_string(" ret %t" + (n - 1).to_string() + "\n")
+  sb.to_string()
+}
+
+///|
+test "ssa_dedup: prefix cascade parity with comments, blanks, and late diffs" {
+  // Resumed plain step matches full qh bucket key across 16 -> 48 -> full.
+  let plain = sd_test_make_n_inst_body(60, -1, "", false)
+  let noisy = sd_test_make_n_inst_body(60, -1, "", true)
+  let h0 = sd_sig_key("w", ["w"])
+  let (hp1, pp1, bp1, ip1) = sd_bucket_key_plain_step(h0, 0, 0, plain, 0, plain.length(), 16)
+  let (hq1, pq1, bq1, iq1) = sd_bucket_key_qh_step(h0, 0, 0, noisy, 0, noisy.length(), 16)
+  assert_eq(sd_bucket_key_finalize(hp1, bp1, ip1), sd_bucket_key_finalize(hq1, bq1, iq1))
+  let (hp2, pp2, bp2, ip2) = sd_bucket_key_plain_step(hp1, bp1, ip1, plain, pp1, plain.length(), 48)
+  let (hq2, pq2, bq2, iq2) = sd_bucket_key_qh_step(hq1, bq1, iq1, noisy, pq1, noisy.length(), 48)
+  assert_eq(sd_bucket_key_finalize(hp2, bp2, ip2), sd_bucket_key_finalize(hq2, bq2, iq2))
+  let (hp3, _, bp3, ip3) = sd_bucket_key_plain_step(hp2, bp2, ip2, plain, pp2, plain.length(), 0)
+  let (hq3, _, bq3, iq3) = sd_bucket_key_qh_step(hq2, bq2, iq2, noisy, pq2, noisy.length(), 0)
+  assert_eq(sd_bucket_key_finalize(hp3, bp3, ip3), sd_bucket_key("w", ["w"], plain, 0, plain.length(), false))
+  assert_eq(sd_bucket_key_finalize(hq3, bq3, iq3), sd_bucket_key("w", ["w"], noisy, 0, noisy.length(), true))
+
+  let ssa =
+    "function w $p_same_a(w %x) {\n" + plain + "}\n" +
+    "function w $p_same_b(w %x) {\n" + noisy + "}\n" +
+    "function w $p_diff20(w %x) {\n" + sd_test_make_n_inst_body(60, 19, "sub", false) + "}\n" +
+    "function w $p_diff55(w %x) {\n" + sd_test_make_n_inst_body(60, 54, "mul", false) + "}\n" +
+    "function w $p_uniq_sig(w %x, w %y) {\n@e\n ret %x\n}\n" +
+    "export function w $use(w %x) {\n@e\n" +
+    " %a =w call $p_same_a(w %x)\n" +
+    " %b =w call $p_same_b(w %x)\n" +
+    " %c =w call $p_diff20(w %x)\n" +
+    " %d =w call $p_diff55(w %x)\n" +
+    " %u =w call $p_uniq_sig(w %x, w %x)\n" +
+    " ret %a\n}\n"
+  let out = dedup_pion_native_ssa(ssa)
+  assert_true(out.contains("function w $p_same_a("), "canon kept")
+  assert_true(!out.contains("function w $p_same_b("), "noisy clone past 48 lines folds")
+  assert_true(out.contains("call $p_same_a(w %x)") && !out.contains("call $p_same_b("), "call rewritten")
+  assert_true(out.contains("function w $p_diff20("), "diff at line 20 kept")
+  assert_true(out.contains("function w $p_diff55("), "diff at line 55 kept")
+  assert_true(out.contains("function w $p_uniq_sig("), "unique sig kept")
+}
+
+///|
+test "ssa_dedup: empty body folds with comment-only body and late forbidden op stays protected" {
+  let empty_vs_comment =
+    "function $empty_a() {\n}\n" +
+    "function $empty_b() {\n\n  # nothing\n}\n" +
+    "export function $use() {\n@e\n  call $empty_a()\n  call $empty_b()\n  ret\n}\n"
+  let out_empty = dedup_pion_native_ssa(empty_vs_comment)
+  assert_true(!out_empty.contains("function $empty_b("), "comment-only body folds into empty body:\n" + out_empty)
+  assert_true(!out_empty.contains("call $empty_b()"), "call to empty_b rewritten:\n" + out_empty)
+
+  let forb_body = sd_test_make_n_inst_body(52, 50, "vastart", false)
+  let metrics = [0L]
+  let forb_ssa =
+    "function w $f_a(w %x) {\n" + forb_body + "}\n" +
+    "function w $f_b(w %x) {\n" + forb_body + "}\n" +
+    "export function w $use(w %x) {\n@e\n  %a =w call $f_a(w %x)\n  %b =w call $f_b(w %x)\n  ret %a\n}\n"
+  let out_forb = dedup_pion_native_ssa_metrics(forb_ssa, metrics)
+  assert_eq(out_forb, forb_ssa)
+  // 3 funcs + 0 round inspections (colliding forbidden fns never enter bucket_cnt).
+  assert_eq(metrics[0], 3L)
+}
+
+///|
+test "ssa_dedup: p67 prefix filter, short/mixed names, and raw fast-path lexer boundaries" {
+  let body = "@e\n %r =w add %x, 1\n ret %r\n"
+  let raw =
+    "section \".rodata\" data $s_q = { b \"hello $pion_fn_q_b and } fake\" }\n" +
+    "data $s_u = { l $pion_fn_u_b }\n" +
+    "data $s_adj = { l 0$pion_fn_adj_b }\n" +
+    "data $s_fadj = { l d_0.0$pion_fn_fadj_b }\n" +
+    "data $s_qs = { l $\"pion_fn_qs_b\" }\n" +
+    "data $s_ml = { b \"line1\n} $pion_fn_ml_b\nline2\" }\n"
+  let fns =
+    "function w $pion_fn_q_a(w %x) {\n" + body + "}\n" +
+    "function w $pion_fn_q_b(w %x) {\n" + body + "}\n" +
+    "function w $pion_fn_u_b(w %x) {\n" + body + "}\n" +
+    "function w $pion_fn_adj_b(w %x) {\n" + body + "}\n" +
+    "function w $pion_fn_fadj_b(w %x) {\n" + body + "}\n" +
+    "function w $pion_fn_qs_b(w %x) {\n" + body + "}\n" +
+    "function w $pion_fn_ml_b(w %x) {\n" + body + "}\n" +
+    "function w $p_s(w %x) {\n" + body + "}\n" +
+    "function w $main(w %x) {\n" + body + "}\n" +
+    "export function w $use(w %x) {\n@e\n" +
+    " %1 =w call $pion_rc_dec(w %x)\n" +
+    " %2 =w call $pion_fn_q_b(w %x)\n" +
+    " %3 =w call $pion_fn_u_b(w %x)\n" +
+    " %4 =w call $pion_fn_adj_b(w %x)\n" +
+    " %5 =w call $pion_fn_fadj_b(w %x)\n" +
+    " %6 =w call $pion_fn_qs_b(w %x)\n" +
+    " %7 =w call $pion_fn_ml_b(w %x)\n" +
+    " %8 =w call $p_s(w %x)\n" +
+    " %9 =w call $main(w %x)\n" +
+    " ret %2\n}\n"
+  let out = dedup_pion_native_ssa(raw + fns)
+  // Quoted-only and multi-line-quoted mentions must NOT block folding.
+  assert_true(!out.contains("function w $pion_fn_q_b("), "quoted mention does not protect:\n" + out)
+  assert_true(out.contains("b \"hello $pion_fn_q_b and } fake\""), "quoted payload untouched:\n" + out)
+  assert_true(!out.contains("function w $pion_fn_ml_b("), "multiline quoted mention does not protect:\n" + out)
+  // Unquoted, adjacent numeric/float, and quoted-ident mentions MUST protect.
+  assert_true(out.contains("function w $pion_fn_u_b("), "unquoted data ref protects")
+  assert_true(out.contains("function w $pion_fn_adj_b("), "0$fn protects")
+  assert_true(out.contains("function w $pion_fn_fadj_b("), "d_0.0$fn protects")
+  assert_true(out.contains("function w $pion_fn_qs_b("), "$\"fn\" protects")
+  // Short same-prefix ($p_s) and $main must still participate correctly (fold into q_a).
+  assert_true(!out.contains("function w $p_s("), "short same-c1 fn folds:\n" + out)
+  assert_true(out.contains("function w $main("), "$main is protected by sd_is_protected_sym")
+  assert_true(out.contains("call $pion_rc_dec(w %x)"), "external call untouched")
+
+  // All `p*` functions len >= 8 so fn_p67_state['p'] == 1 is active:
+  // direct call folds, copy/address-taken stays protected, external untouched.
+  let p67_ssa =
+    "function w $pion_fn_ok_a(w %x) {\n" + body + "}\n" +
+    "function w $pion_fn_ok_b(w %x) {\n" + body + "}\n" +
+    "function w $pion_fn_tk_b(w %x) {\n" + body + "}\n" +
+    "export function w $use(w %x) {\n@e\n" +
+    " %e =w call $pion_rc_dec(w %x)\n" +
+    " %a =w call $pion_fn_ok_a(w %x)\n" +
+    " %b =w call $pion_fn_ok_b(w %x)\n" +
+    " %p =l copy $pion_fn_tk_b\n" +
+    " ret %a\n}\n"
+  let p67_out = dedup_pion_native_ssa(p67_ssa)
+  assert_true(!p67_out.contains("function w $pion_fn_ok_b("), "p67 active: direct call folds:\n" + p67_out)
+  assert_true(p67_out.contains("function w $pion_fn_tk_b("), "p67 active: copy protects:\n" + p67_out)
+  assert_true(p67_out.contains("call $pion_rc_dec(w %x)"), "p67 active: external untouched")
+}
+
+///|
+test "ssa_dedup: R2 regressions (escaped multiline quote, export vtable fallback, comment barrier, colon type)" {
+  let body = "@e\n %r =w add %x, 1\n ret %r\n"
+
+  // P0-1: multiline quoted continuation containing `\"` before `, l $b }`.
+  let p01_raw = "data $s = { b \"a\nb\\\"c\", l $b }\n"
+  let p01_ssa =
+    p01_raw +
+    "function w $a(w %x) {\n" + body + "}\n" +
+    "function w $b(w %x) {\n" + body + "}\n" +
+    "export function w $use(w %x) {\n@e\n %r =w call $b(w %x)\n ret %r\n}\n"
+  let p01_out = dedup_pion_native_ssa(p01_ssa)
+  assert_true(p01_out.contains("function w $b("), "P0-1: escaped quote continuation must protect $b:\n" + p01_out)
+  assert_true(p01_out.contains("call $b(w %x)"), "P0-1: call to $b must remain:\n" + p01_out)
+
+  // P0-2: standalone `export\n` before `$pion_vtable_*` with fast-path fallback (`0$` and `$"`).
+  let p02_raw =
+    "export\n" +
+    "data $pion_vtable_t1 = { l 0$pion_clo_a, l $pion_clo_b }\n" +
+    "export\n" +
+    "data $pion_vtable_t2 = { l $\"other\", l $pion_clo_c, l $pion_clo_d }\n"
+  let p02_ssa =
+    p02_raw +
+    "function w $pion_clo_a(w %x) {\n" + body + "}\n" +
+    "function w $pion_clo_b(w %x) {\n" + body + "}\n" +
+    "function w $pion_clo_c(w %x) {\n" + body + "}\n" +
+    "function w $pion_clo_d(w %x) {\n" + body + "}\n" +
+    "export function w $use(w %x) {\n@e\n %1 =w call $pion_clo_b(w %x)\n %2 =w call $pion_clo_d(w %x)\n %3 =w add %1, %2\n ret %3\n}\n"
+  let p02_out = dedup_pion_native_ssa(p02_ssa)
+  assert_true(p02_out.contains("function w $pion_clo_a("), "P0-2: $pion_clo_a kept:\n" + p02_out)
+  assert_true(p02_out.contains("function w $pion_clo_b("), "P0-2: $pion_clo_b kept after 0$ fallback:\n" + p02_out)
+  assert_true(p02_out.contains("function w $pion_clo_c("), "P0-2: $pion_clo_c kept after $\" fallback:\n" + p02_out)
+  assert_true(p02_out.contains("function w $pion_clo_d("), "P0-2: $pion_clo_d kept after $\" fallback:\n" + p02_out)
+
+  // P1-1: pure `# comment` line between `$pion_alloc` and `storel $pion_clo_b, %p` clears alloc dst.
+  let p11_ssa =
+    "function w $pion_clo_x(w %x) {\n" + body + "}\n" +
+    "function w $pion_clo_y(w %x) {\n" + body + "}\n" +
+    "export function l $make() {\n@e\n" +
+    " %p =l call $pion_alloc(w 16, w 6, w 0)\n" +
+    " # comment barrier\n" +
+    " storel $pion_clo_y, %p\n" +
+    " ret %p\n}\n"
+  let p11_out = dedup_pion_native_ssa(p11_ssa)
+  assert_true(p11_out.contains("function w $pion_clo_y("), "P1-1: comment barrier must protect $pion_clo_y:\n" + p11_out)
+
+  // P1-2: `type :s_T$a` vs `:s_T$b` in `sd_fingerprint` must not misparse `s_` as float or `$a` as `@SELF`.
+  // Share return signature `w (l)` so they collide in `sd_sig_key` and must be separated by `sd_fingerprint`.
+  let p12_ssa =
+    "type :s_T$a = { w }\n" +
+    "type :s_T$b = { w }\n" +
+    "function w $a(l %fn) {\n@e\n %p =:s_T$a call %fn()\n %x =w loadw %p\n ret %x\n}\n" +
+    "function w $b(l %fn) {\n@e\n %p =:s_T$b call %fn()\n %x =w loadw %p\n ret %x\n}\n" +
+    "function w $a2(l %fn) {\n@e\n %p =:s_T$a call %fn()\n %x =w loadw %p\n ret %x\n}\n" +
+    "function w $b2(l %fn) {\n@e\n %p =:s_T$b call %fn()\n %x =w loadw %p\n ret %x\n}\n" +
+    "export function w $use(l %fn) {\n@e\n" +
+    " %1 =w call $a(l %fn)\n" +
+    " %2 =w call $b(l %fn)\n" +
+    " %3 =w call $a2(l %fn)\n" +
+    " %4 =w call $b2(l %fn)\n" +
+    " ret %1\n}\n"
+  let p12_out = dedup_pion_native_ssa(p12_ssa)
+  assert_true(p12_out.contains("function w $a("), "P1-2: $a kept")
+  assert_true(p12_out.contains("function w $b("), "P1-2: $b must not fold into $a:\n" + p12_out)
+  assert_true(!p12_out.contains("function w $a2("), "P1-2: $a2 folds into $a")
+  assert_true(!p12_out.contains("function w $b2("), "P1-2: $b2 folds into $b")
+}
+
+///|
+test "ssa_dedup: P2 dynamic bloom FP, 16->17 param dedup, short ext call, and dual-ref dedup" {
+  // 16 vs 17 param duplicate checking (lazy Map allocation at index 16).
+  let p16 = "function w $ok16(w %p0, w %p1, w %p2, w %p3, w %p4, w %p5, w %p6, w %p7, w %p8, w %p9, w %p10, w %p11, w %p12, w %p13, w %p14, w %p15) {\n@e\n ret %p0\n}\n"
+  let (ok16, _, _, _, tys16, _) = sd_parse_fn_header(p16, 0, p16.index_of("\n"))
+  assert_true(ok16 && tys16.length() == 16, "16 distinct params accepted")
+  let p17_dup = "function w $dup17(w %p0, w %p1, w %p2, w %p3, w %p4, w %p5, w %p6, w %p7, w %p8, w %p9, w %p10, w %p11, w %p12, w %p13, w %p14, w %p15, w %p15) {\n@e\n ret %p0\n}\n"
+  let (ok17_dup, _, _, _, _, _) = sd_parse_fn_header(p17_dup, 0, p17_dup.index_of("\n"))
+  assert_true(!ok17_dup, "17th duplicate param rejected")
+  let p17_ok = "function w $ok17(w %p0, w %p1, w %p2, w %p3, w %p4, w %p5, w %p6, w %p7, w %p8, w %p9, w %p10, w %p11, w %p12, w %p13, w %p14, w %p15, w %p16) {\n@e\n ret %p0\n}\n"
+  let (ok17, _, _, _, tys17, _) = sd_parse_fn_header(p17_ok, 0, p17_ok.index_of("\n"))
+  assert_true(ok17 && tys17.length() == 17, "17 distinct params accepted")
+
+  // Dynamic Bloom FP hitting `sd_fn_ht_lookup` cleanly + short external `$p1(...)` before real ref.
+  let sb = StringBuilder()
+  let mut i = 0
+  while i < 512 {
+    sb.write_string("function l $local" + i.to_string() + "(l %x) {\n@start\n ret %x\n}\n")
+    i = i + 1
+  }
+  sb.write_string(
+    "export function l $use(l %x) {\n@entry\n" +
+    " %e =l call $l1xzb0pb(l %x)\n" +
+    " %r =l call $local511(l %x)\n" +
+    " ret %r\n}\n",
+  )
+  let out_fp = dedup_pion_native_ssa(sb.to_string())
+  assert_true(out_fp.contains("call $l1xzb0pb(l %x)"), "dynamic bloom FP external unchanged")
+  assert_true(!out_fp.contains("$local511") && out_fp.contains("call $local0(l %x)"), "direct call still folds")
+
+  // Short external `$p1` adjacent to real `$pion_fn_x` ref + dual-ref (`fn_ref_head` and `ref_funcs`) same round.
+  let body = "@e\n %r =w add %x, 1\n ret %r\n"
+  let dual_ssa =
+    "function w $pion_fn_x(w %x) {\n" + body + "}\n" +
+    "function w $pion_fn_y(w %x) {\n" + body + "}\n" +
+    "function w $pion_fn_z(w %x) {\n" + body + "}\n" +
+    "function w $caller(w %x) {\n@e\n # ref_funcs path\n" +
+    " %1 =w call $pion_fn_z(w %x)\n ret %1\n}\n" +
+    "function w $caller_b(w %x) {\n@e\n" +
+    " %1 =w call $pion_fn_z(w %x)\n ret %1\n}\n" +
+    "export function w $use(w %x) {\n@e\n" +
+    " %s =w call $p1(l $pion_fn_x)\n" +
+    " %a =w call $caller(w %x)\n" +
+    " %b =w call $caller_b(w %x)\n" +
+    " %t =w add %a, %b\n ret %t\n}\n"
+  let dual_out = dedup_pion_native_ssa(dual_ssa)
+  assert_true(dual_out.contains("call $p1(l $pion_fn_x)"), "short external kept")
+  assert_true(dual_out.contains("function w $pion_fn_x("), "ref after short external protects $pion_fn_x")
+  assert_true(dual_out.contains("function w $pion_fn_y("), "canonical $pion_fn_y kept")
+  assert_true(!dual_out.contains("function w $pion_fn_z("), "identical $pion_fn_z folds into $pion_fn_y")
+  assert_true(!dual_out.contains("function w $caller_b("), "caller_b folds after multi-round rewrite:\n" + dual_out)
+}

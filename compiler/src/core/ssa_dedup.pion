@@ -174,6 +174,26 @@ fn sd_bloom_may_contain(bloom : Array[Int], h : Int64) -> Bool {
 }
 
 ///|
+fn sd_bloom_add_mask(bloom : Array[Int], h : Int64, mask : Int) -> Unit {
+  let b1 = h.to_int() & mask
+  let b2 = (h >> 24L).to_int() & mask
+  let w1 = b1 >> 5
+  let w2 = b2 >> 5
+  bloom[w1] = bloom[w1] | (1 << (b1 & 31))
+  bloom[w2] = bloom[w2] | (1 << (b2 & 31))
+}
+
+///|
+fn sd_bloom_may_contain_mask(bloom : Array[Int], h : Int64, mask : Int) -> Bool {
+  let b1 = h.to_int() & mask
+  if (bloom[b1 >> 5] & (1 << (b1 & 31))) == 0 {
+    return false
+  }
+  let b2 = (h >> 24L).to_int() & mask
+  (bloom[b2 >> 5] & (1 << (b2 & 31))) != 0
+}
+
+///|
 fn sd_strip_comment_end(s : String, start : Int, end : Int) -> Int {
   let mut in_quote = false
   let mut escaped = false
@@ -276,42 +296,69 @@ fn sd_is_standalone_linkage_line(s : String, line_start : Int, line_end : Int) -
     return false
   }
   let c0 = s.code_unit_at(ts)
-  // Only `export`, `weak`, `thread`, `common`, `section` can start a standalone linkage line.
-  if c0 != 101 && c0 != 119 && c0 != 116 && c0 != 99 && c0 != 115 {
-    return false
-  }
-  let cend = sd_strip_comment_end(s, ts, line_end)
-  let mut te = cend
-  while te > ts {
-    let c = s.code_unit_at(te - 1)
-    if c != 32 && c != 9 && c != 13 {
-      break
+  // Only `section`, `export`, `weak`, `thread`, `common` can start a standalone linkage line.
+  // Check `section` first because `.rodata` data lines start with `s`.
+  let mut kw_len = 0
+  if c0 == 115 {
+    if ts + 7 <= line_end &&
+    s.code_unit_at(ts + 1) == 101 &&
+    s.code_unit_at(ts + 2) == 99 &&
+    s.code_unit_at(ts + 3) == 116 &&
+    s.code_unit_at(ts + 4) == 105 &&
+    s.code_unit_at(ts + 5) == 111 &&
+    s.code_unit_at(ts + 6) == 110 {
+      kw_len = 7
     }
-    te = te - 1
-  }
-  if te <= ts {
+  } else if c0 == 101 {
+    if ts + 6 <= line_end &&
+    s.code_unit_at(ts + 1) == 120 &&
+    s.code_unit_at(ts + 2) == 112 &&
+    s.code_unit_at(ts + 3) == 111 &&
+    s.code_unit_at(ts + 4) == 114 &&
+    s.code_unit_at(ts + 5) == 116 {
+      kw_len = 6
+    }
+  } else if c0 == 119 {
+    if ts + 4 <= line_end &&
+    s.code_unit_at(ts + 1) == 101 &&
+    s.code_unit_at(ts + 2) == 97 &&
+    s.code_unit_at(ts + 3) == 107 {
+      kw_len = 4
+    }
+  } else if c0 == 116 {
+    if ts + 6 <= line_end &&
+    s.code_unit_at(ts + 1) == 104 &&
+    s.code_unit_at(ts + 2) == 114 &&
+    s.code_unit_at(ts + 3) == 101 &&
+    s.code_unit_at(ts + 4) == 97 &&
+    s.code_unit_at(ts + 5) == 100 {
+      kw_len = 6
+    }
+  } else if c0 == 99 {
+    if ts + 6 <= line_end &&
+    s.code_unit_at(ts + 1) == 111 &&
+    s.code_unit_at(ts + 2) == 109 &&
+    s.code_unit_at(ts + 3) == 109 &&
+    s.code_unit_at(ts + 4) == 111 &&
+    s.code_unit_at(ts + 5) == 110 {
+      kw_len = 6
+    }
+  } else {
     return false
   }
-  let kw_match =
-  (irc_slice_starts_with(s, ts, te, "export") &&
-    (te == ts + 6 || !sd_is_ident_char(s.code_unit_at(ts + 6)))) ||
-  (irc_slice_starts_with(s, ts, te, "weak") &&
-    (te == ts + 4 || !sd_is_ident_char(s.code_unit_at(ts + 4)))) ||
-  (irc_slice_starts_with(s, ts, te, "thread") &&
-    (te == ts + 6 || !sd_is_ident_char(s.code_unit_at(ts + 6)))) ||
-  (irc_slice_starts_with(s, ts, te, "common") &&
-    (te == ts + 6 || !sd_is_ident_char(s.code_unit_at(ts + 6)))) ||
-  (irc_slice_starts_with(s, ts, te, "section") &&
-    (te == ts + 7 || !sd_is_ident_char(s.code_unit_at(ts + 7))))
-  if !kw_match {
+  if kw_len == 0 {
     return false
   }
-  // If the same line already begins a `data` / `type` / `function` definition,
-  // linkage does not carry over to the following line.
-  let mut i = ts
+  let kw_end = ts + kw_len
+  if kw_end < line_end && sd_is_ident_char(s.code_unit_at(kw_end)) {
+    return false
+  }
+  // Single pass: stop at the first unquoted `#`, or return false immediately
+  // once `data` / `type` / `function` appears on the same line.
+  let mut i = kw_end
   let mut in_quote = false
   let mut escaped = false
-  while i < te {
+  while i < line_end {
     let c = s.code_unit_at(i)
     if in_quote {
       if escaped {
@@ -325,19 +372,33 @@ fn sd_is_standalone_linkage_line(s : String, line_start : Int, line_end : Int) -
     } else if c == 34 {
       in_quote = true
       i = i + 1
+    } else if c == 35 {
+      break
     } else if sd_is_ident_char(c) {
       let s0 = i
       i = i + 1
-      while i < te && sd_is_ident_char(s.code_unit_at(i)) {
+      while i < line_end && sd_is_ident_char(s.code_unit_at(i)) {
         i = i + 1
       }
       let tlen = i - s0
-      if tlen == 4 || tlen == 8 {
-        if irc_slice_starts_with(s, s0, i, "data") ||
-        irc_slice_starts_with(s, s0, i, "type") ||
-        irc_slice_starts_with(s, s0, i, "function") {
+      if tlen == 4 {
+        let k0 = s.code_unit_at(s0)
+        if k0 == 100 &&
+        s.code_unit_at(s0 + 1) == 97 &&
+        s.code_unit_at(s0 + 2) == 116 &&
+        s.code_unit_at(s0 + 3) == 97 {
           return false
         }
+        if k0 == 116 &&
+        s.code_unit_at(s0 + 1) == 121 &&
+        s.code_unit_at(s0 + 2) == 112 &&
+        s.code_unit_at(s0 + 3) == 101 {
+          return false
+        }
+      } else if tlen == 8 &&
+      s.code_unit_at(s0) == 102 &&
+      irc_slice_starts_with(s, s0, i, "function") {
+        return false
       }
     } else {
       i = i + 1
@@ -419,7 +480,11 @@ fn sd_parse_fn_header(
 ) -> (Bool, Bool, String, String, Array[String], Array[String]) {
   let empty_tys : Array[String] = []
   let empty_names : Array[String] = []
-  let cend = sd_strip_comment_end(hdr_line, lo, hi)
+  let cend = if hdr_line.view(lo, hi).index_of_byte(b'#') >= 0 {
+    sd_strip_comment_end(hdr_line, lo, hi)
+  } else {
+    hi
+  }
   let mut s = lo
   while s < cend && irc_is_ws(hdr_line.code_unit_at(s)) {
     s = s + 1
@@ -508,7 +573,7 @@ fn sd_parse_fn_header(
 
   let param_tys : Array[String] = []
   let param_names : Array[String] = []
-  let seen_params : Map[String, Bool] = Map::new()
+  let mut seen_params_opt : Option[Map[String, Bool]] = None
   let ps = lp + 1
   let pe = e - 1
   let mut cur = ps
@@ -540,10 +605,34 @@ fn sd_parse_fn_header(
       if !sd_is_valid_abi_tok(ty_tok) || !sd_is_valid_param_name(nm_tok) {
         return (false, false, "", "", empty_tys, empty_names)
       }
-      if seen_params.contains(nm_tok) {
-        return (false, false, "", "", empty_tys, empty_names)
+      let plen = param_names.length()
+      if plen < 16 {
+        let mut pj = 0
+        while pj < plen {
+          if param_names[pj] == nm_tok {
+            return (false, false, "", "", empty_tys, empty_names)
+          }
+          pj = pj + 1
+        }
+      } else {
+        let seen_params = match seen_params_opt {
+          Some(m) => m
+          None => {
+            let m : Map[String, Bool] = Map::new()
+            let mut pj = 0
+            while pj < plen {
+              m.set(param_names[pj], true)
+              pj = pj + 1
+            }
+            seen_params_opt = Some(m)
+            m
+          }
+        }
+        if seen_params.contains(nm_tok) {
+          return (false, false, "", "", empty_tys, empty_names)
+        }
+        seen_params.set(nm_tok, true)
       }
-      seen_params.set(nm_tok, true)
       param_tys.push(ty_tok)
       param_names.push(nm_tok)
       if comma >= pe {
@@ -555,17 +644,7 @@ fn sd_parse_fn_header(
   (true, is_export, ret_abi, name, param_tys, param_names)
 }
 
-///|
-/// Structural bucket hash invariant under `%temp` renaming, `@label` renaming,
-/// and `$sym` operand rewriting. Guaranteed: `fp(A) == fp(B) => bkey(A) == bkey(B)`.
-fn sd_bucket_key(
-  ret_abi : String,
-  param_tys : Array[String],
-  body : String,
-  lo : Int,
-  n : Int,
-  body_has_qh : Bool,
-) -> Int64 {
+fn sd_sig_key(ret_abi : String, param_tys : Array[String]) -> Int64 {
   let mut h : Int64 = SD_FNV_OFFSET
   h = sd_fnv_mix_str(h, ret_abi)
   h = (h ^ param_tys.length().to_int64()) * SD_FNV_PRIME
@@ -574,29 +653,207 @@ fn sd_bucket_key(
     h = sd_fnv_mix_str(h, param_tys[pi])
     pi = pi + 1
   }
+  h
+}
+
+///|
+/// Resumable plain-body structural bucket hash step (no quotes, no comments).
+/// Advances through at most `max_lines` total non-empty lines (`blk_cnt +
+/// inst_cnt >= max_lines`, or to `n` when `max_lines <= 0`). Fast-paths
+/// Pion's common line prefixes (1-space indent, `@label`, single-char ABI
+/// type + space) and uses `memchr` (`index_of_byte('\n')`) to skip operands.
+fn sd_bucket_key_plain_step(
+  h0 : Int64,
+  blk_cnt0 : Int,
+  inst_cnt0 : Int,
+  body : String,
+  lo : Int,
+  n : Int,
+  max_lines : Int,
+) -> (Int64, Int, Int, Int) {
+  let prime = SD_FNV_PRIME
+  let mut h = h0
+  let mut blk_cnt = blk_cnt0
+  let mut inst_cnt = inst_cnt0
   let mut pos = lo
-  let mut blk_cnt = 0
-  let mut inst_cnt = 0
   while pos < n {
-    let mut eol = pos
-    let cend = if body_has_qh {
-      let mut has_qh = false
-      while eol < n {
-        let b = body.code_unit_at(eol)
-        if b == 10 {
+    let mut s = pos
+    let cw = body.code_unit_at(s)
+    if cw == 32 {
+      s = s + 1
+      if s < n {
+        let cw2 = body.code_unit_at(s)
+        if cw2 == 32 || cw2 == 9 || cw2 == 13 {
+          s = s + 1
+          while s < n {
+            let c = body.code_unit_at(s)
+            if c != 32 && c != 9 && c != 13 {
+              break
+            }
+            s = s + 1
+          }
+        }
+      }
+    } else if cw == 9 || cw == 13 {
+      s = s + 1
+      while s < n {
+        let c = body.code_unit_at(s)
+        if c != 32 && c != 9 && c != 13 {
           break
         }
-        if b == 34 || b == 35 {
-          has_qh = true
-        }
-        eol = eol + 1
+        s = s + 1
       }
-      if has_qh { sd_strip_comment_end(body, pos, eol) } else { eol }
-    } else {
-      // On plain lines only the prefix matters. Stop at LF while parsing
-      // that prefix and skip the operands with one bounded search below.
-      n
     }
+    let mut eol = s
+    let mut counted = false
+    if s < n {
+      let c0 = body.code_unit_at(s)
+      if c0 != 10 {
+        counted = true
+        if c0 == 64 {
+          blk_cnt = blk_cnt + 1
+          h = (h ^ 1L) * prime
+        } else {
+          inst_cnt = inst_cnt + 1
+          h = (h ^ 2L) * prime
+          let mut op_s = s
+          if c0 == 37 {
+            let mut eq = s + 1
+            while eq < n {
+              let c = body.code_unit_at(eq)
+              if c == 61 || c == 10 {
+                break
+              }
+              eq = eq + 1
+            }
+            if eq < n && body.code_unit_at(eq) == 61 {
+              h = (h ^ 61L) * prime
+              let mut ts = eq + 1
+              if ts < n {
+                let tw = body.code_unit_at(ts)
+                if tw == 32 || tw == 9 || tw == 13 {
+                  ts = ts + 1
+                  while ts < n {
+                    let c = body.code_unit_at(ts)
+                    if c != 32 && c != 9 && c != 13 {
+                      break
+                    }
+                    ts = ts + 1
+                  }
+                }
+              }
+              if ts + 1 < n && body.code_unit_at(ts + 1) == 32 {
+                let tc = body.code_unit_at(ts)
+                if tc != 32 && tc != 9 && tc != 13 && tc != 10 {
+                  h = (h ^ tc.to_int64()) * prime
+                  h = (h ^ 32L) * prime
+                  op_s = ts + 2
+                } else {
+                  h = (h ^ 32L) * prime
+                  op_s = ts
+                }
+              } else {
+                let mut te = ts
+                while te < n {
+                  let c = body.code_unit_at(te)
+                  if c == 32 || c == 9 || c == 13 || c == 10 {
+                    break
+                  }
+                  h = (h ^ c.to_int64()) * prime
+                  te = te + 1
+                }
+                h = (h ^ 32L) * prime
+                op_s = te
+              }
+              if op_s < n {
+                let ow = body.code_unit_at(op_s)
+                if ow == 32 || ow == 9 || ow == 13 {
+                  op_s = op_s + 1
+                  while op_s < n {
+                    let c = body.code_unit_at(op_s)
+                    if c != 32 && c != 9 && c != 13 {
+                      break
+                    }
+                    op_s = op_s + 1
+                  }
+                }
+              }
+            }
+          }
+          let mut op_e = op_s
+          while op_e < n {
+            let c = body.code_unit_at(op_e)
+            if !((c >= 97 && c <= 122) ||
+              (c >= 48 && c <= 57) ||
+              c == 95 ||
+              (c >= 65 && c <= 90) ||
+              c == 46 ||
+              c == 36) {
+              break
+            }
+            h = (h ^ c.to_int64()) * prime
+            op_e = op_e + 1
+          }
+          eol = op_e
+          h = (h ^ 10L) * prime
+        }
+      }
+    }
+    if eol < n && body.code_unit_at(eol) != 10 {
+      let k = body.view(eol, n).index_of_byte(b'\n')
+      eol = if k < 0 { n } else { eol + k }
+    }
+    pos = if eol < n { eol + 1 } else { n }
+    if counted && max_lines > 0 && blk_cnt + inst_cnt >= max_lines {
+      break
+    }
+  }
+  (h, pos, blk_cnt, inst_cnt)
+}
+
+///|
+fn sd_bucket_key_finalize(h : Int64, blk_cnt : Int, inst_cnt : Int) -> Int64 {
+  let prime = SD_FNV_PRIME
+  let h1 = (h ^ blk_cnt.to_int64()) * prime
+  (h1 ^ inst_cnt.to_int64()) * prime
+}
+
+///|
+fn sd_bucket_key_plain(h0 : Int64, body : String, lo : Int, n : Int) -> Int64 {
+  let (h, _, blk_cnt, inst_cnt) = sd_bucket_key_plain_step(
+    h0, 0, 0, body, lo, n, 0,
+  )
+  sd_bucket_key_finalize(h, blk_cnt, inst_cnt)
+}
+
+///|
+fn sd_bucket_key_qh_step(
+  h0 : Int64,
+  blk_cnt0 : Int,
+  inst_cnt0 : Int,
+  body : String,
+  lo : Int,
+  n : Int,
+  max_lines : Int,
+) -> (Int64, Int, Int, Int) {
+  let mut h = h0
+  let mut pos = lo
+  let mut blk_cnt = blk_cnt0
+  let mut inst_cnt = inst_cnt0
+  while pos < n {
+    let mut eol = pos
+    let mut has_qh = false
+    while eol < n {
+      let b = body.code_unit_at(eol)
+      if b == 10 {
+        break
+      }
+      if b == 34 || b == 35 {
+        has_qh = true
+      }
+      eol = eol + 1
+    }
+    let cend = if has_qh { sd_strip_comment_end(body, pos, eol) } else { eol }
     let mut s = pos
     while s < cend {
       let c = body.code_unit_at(s)
@@ -605,8 +862,9 @@ fn sd_bucket_key(
       }
       s = s + 1
     }
-    if !body_has_qh { eol = s }
+    let mut counted = false
     if s < cend && body.code_unit_at(s) != 10 {
+      counted = true
       let c0 = body.code_unit_at(s)
       if c0 == 64 {
         blk_cnt = blk_cnt + 1
@@ -668,20 +926,42 @@ fn sd_bucket_key(
           h = (h ^ c.to_int64()) * 1099511628211L
           op_e = op_e + 1
         }
-        if !body_has_qh {
-          eol = op_e
-        }
         h = (h ^ 10L) * 1099511628211L
       }
     }
-    if !body_has_qh && eol < n {
-      let k = body.view(eol, n).index_of_byte(b'\n')
-      eol = if k < 0 { n } else { eol + k }
-    }
     pos = if eol < n { eol + 1 } else { n }
+    if counted && max_lines > 0 && blk_cnt + inst_cnt >= max_lines {
+      break
+    }
   }
-  h = (h ^ blk_cnt.to_int64()) * 1099511628211L
-  (h ^ inst_cnt.to_int64()) * 1099511628211L
+  (h, pos, blk_cnt, inst_cnt)
+}
+
+///|
+fn sd_bucket_key_qh(h0 : Int64, body : String, lo : Int, n : Int) -> Int64 {
+  let (h, _, blk_cnt, inst_cnt) = sd_bucket_key_qh_step(
+    h0, 0, 0, body, lo, n, 0,
+  )
+  sd_bucket_key_finalize(h, blk_cnt, inst_cnt)
+}
+
+///|
+/// Structural bucket hash invariant under `%temp` renaming, `@label` renaming,
+/// and `$sym` operand rewriting. Guaranteed: `fp(A) == fp(B) => bkey(A) == bkey(B)`.
+fn sd_bucket_key(
+  ret_abi : String,
+  param_tys : Array[String],
+  body : String,
+  lo : Int,
+  n : Int,
+  body_has_qh : Bool,
+) -> Int64 {
+  let h0 = sd_sig_key(ret_abi, param_tys)
+  if body_has_qh {
+    sd_bucket_key_qh(h0, body, lo, n)
+  } else {
+    sd_bucket_key_plain(h0, body, lo, n)
+  }
 }
 
 ///|
@@ -1007,6 +1287,14 @@ fn sd_fingerprint(ssa : String, f : SdFunc) -> String {
           } else {
             sb.write_string(tok)
           }
+        } else if c == 58 {
+          prev_ws = false
+          let r0 = i
+          i = i + 1
+          while i < e && sd_is_ident_char(body.code_unit_at(i)) {
+            i = i + 1
+          }
+          sb.write_substring(body, r0, i)
         } else if (c == 100 || c == 115) && i + 1 < e && body.code_unit_at(i + 1) == 95 {
           prev_ws = false
           let r0 = i
@@ -1026,7 +1314,7 @@ fn sd_fingerprint(ssa : String, f : SdFunc) -> String {
           i = i + 1
           while i < e {
             let nc = body.code_unit_at(i)
-            if nc == 34 || nc == 37 || nc == 64 || nc == 36 || irc_is_ws(nc) || sd_is_alpha_start(nc) {
+            if nc == 34 || nc == 37 || nc == 64 || nc == 36 || nc == 58 || irc_is_ws(nc) || sd_is_alpha_start(nc) {
               break
             }
             i = i + 1
@@ -1319,6 +1607,7 @@ fn sd_scan_unsafe_addrs(
   allow_pion_internal_addrs : Bool,
   fn_names : Map[String, Int],
   fn_bloom : Array[Int],
+  fn_bloom_mask : Int,
   unsafe_addrs : Map[String, Bool],
   cur_idx : Int,
   refs : Map[String, Array[Int]],
@@ -1331,243 +1620,396 @@ fn sd_scan_unsafe_addrs(
   let mut raw_pending_linkage = false
   let mut last_clo_alloc_dst = ""
 
+  let mut next_bs = if is_raw_seg {
+    let k = text.view(lo, n).index_of_byte(b'\\')
+    if k < 0 { -1 } else { lo + k }
+  } else {
+    -1
+  }
+  let mut next_hash = if is_raw_seg {
+    let k = text.view(lo, n).index_of_byte(b'#')
+    if k < 0 { -1 } else { lo + k }
+  } else {
+    -1
+  }
+
   while pos < n {
     let line_start = pos
-    let mut eol = pos
-    let mut has_dollar = false
-    let mut has_qh = false
-    let mut has_brace = false
-    while eol < n {
-      let b = text.code_unit_at(eol)
-      if b == 10 {
-        break
-      }
-      if b == 36 {
-        has_dollar = true
-      } else if b == 34 || b == 35 {
-        has_qh = true
-      } else if b == 123 || b == 125 {
-        has_brace = true
-      }
-      eol = eol + 1
-    }
+    let eol_k = text.view(pos, n).index_of_byte(b'\n')
+    let eol = if eol_k < 0 { n } else { pos + eol_k }
     let next_pos = if eol < n { eol + 1 } else { n }
-    if !has_dollar && !has_qh && !has_brace && !in_quote {
-      if is_raw_seg && brace_depth == 0 && !sd_line_is_blank_or_comment(text, line_start, eol) {
-        if sd_is_standalone_linkage_line(text, line_start, eol) {
-          raw_pending_linkage = true
+    let in_quote_at_start = in_quote
+
+    let line_has_bs = if is_raw_seg {
+      if next_bs >= 0 && next_bs < line_start {
+        let k = text.view(line_start, n).index_of_byte(b'\\')
+        next_bs = if k < 0 { -1 } else { line_start + k }
+      }
+      next_bs >= 0 && next_bs < eol
+    } else {
+      false
+    }
+    let line_has_hash = if is_raw_seg {
+      if next_hash >= 0 && next_hash < line_start {
+        let k = text.view(line_start, n).index_of_byte(b'#')
+        next_hash = if k < 0 { -1 } else { line_start + k }
+      }
+      next_hash >= 0 && next_hash < eol
+    } else {
+      text.view(line_start, eol).index_of_byte(b'#') >= 0
+    }
+
+    // Determine leading non-whitespace start once per line (when not inside a
+    // multi-line string), and for raw segments classify linkage / `in_safe_data`
+    // strictly once per physical line so fast-path fallbacks never re-evaluate
+    // or lose `raw_pending_linkage`.
+    let mut ts = line_start
+    if !in_quote_at_start {
+      while ts < eol {
+        let ws_c = text.code_unit_at(ts)
+        if ws_c != 32 && ws_c != 9 && ws_c != 13 {
+          break
+        }
+        ts = ts + 1
+      }
+      if ts >= eol {
+        pos = next_pos
+        continue
+      }
+      if is_raw_seg && brace_depth == 0 && text.code_unit_at(ts) != 35 {
+        let c0 = text.code_unit_at(ts)
+        if c0 == 115 || c0 == 101 || c0 == 119 || c0 == 116 || c0 == 99 {
+          raw_pending_linkage = sd_is_standalone_linkage_line(text, ts, eol)
+          in_safe_data = false
         } else {
+          if allow_pion_internal_addrs &&
+          !raw_pending_linkage &&
+          c0 == 100 &&
+          ts + 4 < eol &&
+          text.code_unit_at(ts + 1) == 97 &&
+          text.code_unit_at(ts + 2) == 116 &&
+          text.code_unit_at(ts + 3) == 97 &&
+          irc_is_ws(text.code_unit_at(ts + 4)) {
+            let lim = if line_has_hash { sd_strip_comment_end(text, ts, eol) } else { eol }
+            let mut k = ts + 4
+            while k < lim && irc_is_ws(text.code_unit_at(k)) {
+              k = k + 1
+            }
+            in_safe_data =
+            (irc_slice_starts_with(text, k, lim, "$__pion_clo_env_") &&
+              !irc_slice_starts_with(text, k, lim, "$__pion_clo_env_fn_")) ||
+            irc_slice_starts_with(text, k, lim, "$pion_vtable_")
+          } else {
+            in_safe_data = false
+          }
           raw_pending_linkage = false
         }
       }
-      if !is_raw_seg && !sd_line_is_blank_or_comment(text, line_start, eol) {
-        last_clo_alloc_dst = ""
-      }
-      pos = next_pos
-      continue
     }
 
-    let cend = if in_quote || !has_qh { eol } else { sd_strip_comment_end(text, line_start, eol) }
-    let mut ts = line_start
-    if !in_quote {
-      while ts < cend && irc_is_ws(text.code_unit_at(ts)) {
-        ts = ts + 1
-      }
-    }
-    let mut te = cend
-    if !in_quote {
-      while te > ts && irc_is_ws(text.code_unit_at(te - 1)) {
-        te = te - 1
-      }
-    }
-
-    if is_raw_seg && !in_quote && brace_depth == 0 && te > ts {
-      if sd_is_standalone_linkage_line(text, line_start, eol) {
-        raw_pending_linkage = true
-        in_safe_data = false
-      } else {
-        if allow_pion_internal_addrs &&
-        !raw_pending_linkage &&
-        irc_slice_starts_with(text, ts, te, "data") &&
-        te > ts + 4 &&
-        irc_is_ws(text.code_unit_at(ts + 4)) {
-          let mut k = ts + 4
-          while k < te && irc_is_ws(text.code_unit_at(k)) {
-            k = k + 1
+    // Fast `memchr` path for raw lines free of `\` and `#`: skip quoted
+    // payloads with `index_of_byte('"')`, and only inspect unquoted spans
+    // that contain `$` or braces. On `in_safe_data`, adjacent-token `$`, or
+    // `$"`, fall back to the slow byte lexer for this entire physical line
+    // (never re-entering the fast path mid-line).
+    if is_raw_seg && !line_has_bs && !line_has_hash && !in_safe_data {
+      let save_quote = in_quote
+      let save_depth = brace_depth
+      let mut u = if in_quote { line_start } else { ts }
+      let mut fallback = false
+      let mut fast_te = -1
+      while u < eol {
+        if in_quote {
+          let qk = text.view(u, eol).index_of_byte(b'"')
+          if qk < 0 {
+            u = eol
+            break
           }
-          in_safe_data =
-          (irc_slice_starts_with(text, k, te, "$__pion_clo_env_") &&
-            !irc_slice_starts_with(text, k, te, "$__pion_clo_env_fn_")) ||
-          irc_slice_starts_with(text, k, te, "$pion_vtable_")
+          in_quote = false
+          u = u + qk + 1
         } else {
+          let qk = text.view(u, eol).index_of_byte(b'"')
+          let u1 = if qk < 0 { eol } else { u + qk }
+          if u1 > u {
+            let span = text.view(u, u1)
+            let dk = span.index_of_byte(b'$')
+            if dk >= 0 {
+              let mut p = u + dk
+              while p < u1 {
+                if p > ts {
+                  let prev = text.code_unit_at(p - 1)
+                  if sd_is_ident_char(prev) || prev == 37 || prev == 64 || prev == 58 {
+                    fallback = true
+                    break
+                  }
+                }
+                if p + 1 < eol && text.code_unit_at(p + 1) == 34 {
+                  fallback = true
+                  break
+                }
+                let s0 = p
+                let mut h : Int64 = (SD_FNV_OFFSET ^ 36L) * SD_FNV_PRIME
+                p = p + 1
+                while p < u1 {
+                  let nc = text.code_unit_at(p)
+                  if !((nc >= 97 && nc <= 122) ||
+                    (nc >= 48 && nc <= 57) ||
+                    nc == 95 ||
+                    (nc >= 65 && nc <= 90) ||
+                    nc == 46 ||
+                    nc == 36) {
+                    break
+                  }
+                  h = (h ^ nc.to_int64()) * 1099511628211L
+                  p = p + 1
+                }
+                if p > s0 + 1 && sd_bloom_may_contain_mask(fn_bloom, h, fn_bloom_mask) {
+                  let sym = text.slice(s0, p)
+                  if fn_names.contains(sym) {
+                    if fast_te < 0 {
+                      fast_te = eol
+                      while fast_te > ts && irc_is_ws(text.code_unit_at(fast_te - 1)) {
+                        fast_te = fast_te - 1
+                      }
+                    }
+                    sd_record_sym_use(
+                      text,
+                      ts,
+                      fast_te,
+                      s0,
+                      p,
+                      sym,
+                      true,
+                      false,
+                      allow_pion_internal_addrs,
+                      last_clo_alloc_dst,
+                      unsafe_addrs,
+                      cur_idx,
+                      refs,
+                    )
+                  }
+                }
+                if p < u1 {
+                  let nk = text.view(p, u1).index_of_byte(b'$')
+                  if nk < 0 {
+                    break
+                  }
+                  p = p + nk
+                }
+              }
+              if fallback {
+                break
+              }
+            }
+            let lb = span.index_of_byte(b'{')
+            let rb = span.index_of_byte(b'}')
+            if lb >= 0 || rb >= 0 {
+              if lb >= 0 && rb < 0 {
+                let mut bp = u + lb
+                while bp < u1 {
+                  brace_depth = brace_depth + 1
+                  let nk = if bp + 1 < u1 { text.view(bp + 1, u1).index_of_byte(b'{') } else { -1 }
+                  if nk < 0 { break }
+                  bp = bp + 1 + nk
+                }
+              } else if rb >= 0 && lb < 0 {
+                let mut bp = u + rb
+                while bp < u1 {
+                  if brace_depth > 0 { brace_depth = brace_depth - 1 }
+                  let nk = if bp + 1 < u1 { text.view(bp + 1, u1).index_of_byte(b'}') } else { -1 }
+                  if nk < 0 { break }
+                  bp = bp + 1 + nk
+                }
+              } else {
+                let mut bp = u + (if lb < rb { lb } else { rb })
+                while bp < u1 {
+                  let bc = text.code_unit_at(bp)
+                  if bc == 123 {
+                    brace_depth = brace_depth + 1
+                  } else if bc == 125 && brace_depth > 0 {
+                    brace_depth = brace_depth - 1
+                  }
+                  bp = bp + 1
+                }
+              }
+            }
+          }
+          if qk < 0 {
+            break
+          }
+          in_quote = true
+          u = u1 + 1
+        }
+      }
+      if !fallback {
+        if brace_depth == 0 {
           in_safe_data = false
         }
-        raw_pending_linkage = false
+        pos = next_pos
+        continue
       }
+      in_quote = save_quote
+      brace_depth = save_depth
     }
 
-    // Fast path for plain lines with `$` and no quotes, comments, or braces:
-    // jump directly to `$` and skip non-module symbols via `fn_bloom`.
-    let mut need_full_lex = in_quote || has_qh || has_brace
-    if !need_full_lex && has_dollar {
-      let mut p = ts
-      while p < te {
-        if text.code_unit_at(p) != 36 {
-          p = p + 1
-          continue
-        }
-        if p > ts {
-          let prev = text.code_unit_at(p - 1)
-          if sd_is_ident_char(prev) || prev == 37 || prev == 64 || prev == 58 {
-            need_full_lex = true
-            break
-          }
-        }
-        let s0 = p
-        let mut h : Int64 = (SD_FNV_OFFSET ^ 36L) * SD_FNV_PRIME
-        p = p + 1
-        while p < te {
-          let nc = text.code_unit_at(p)
-          if !sd_is_ident_char(nc) {
-            break
-          }
-          h = (h ^ nc.to_int64()) * 1099511628211L
-          p = p + 1
-        }
-        if p > s0 + 1 && sd_bloom_may_contain(fn_bloom, h) {
-          let sym = text.slice(s0, p)
-          if fn_names.contains(sym) {
-            sd_record_sym_use(
-              text,
-              ts,
-              te,
-              s0,
-              p,
-              sym,
-              is_raw_seg,
-              in_safe_data,
-              allow_pion_internal_addrs,
-              last_clo_alloc_dst,
-              unsafe_addrs,
-              cur_idx,
-              refs,
-            )
-          }
-        }
-      }
-    }
-
-    if need_full_lex {
-      let mut i = if in_quote { line_start } else { ts }
-      let lim = if in_quote { eol } else { te }
-      while i < lim {
-        let c = text.code_unit_at(i)
-        if in_quote {
-          if escaped {
-            escaped = false
-          } else if c == 92 {
-            escaped = true
-          } else if c == 34 {
-            in_quote = false
-          }
-          i = i + 1
+    // Slow byte lexer owns the entire physical line `[line_start, eol)`.
+    // Line bounds `(cend, lts, lte)` are computed lazily once per line.
+    let mut i = if in_quote_at_start { line_start } else { ts }
+    let mut bounds_ready = false
+    let mut cend = eol
+    let mut lts = if in_quote_at_start { line_start } else { ts }
+    let mut lte = eol
+    let mut saw_hash = false
+    while i < eol {
+      let c = text.code_unit_at(i)
+      if in_quote {
+        if escaped {
+          escaped = false
+        } else if c == 92 {
+          escaped = true
         } else if c == 34 {
-          in_quote = true
-          i = i + 1
-        } else if c == 35 {
-          break
-        } else if c == 123 {
-          brace_depth = brace_depth + 1
-          i = i + 1
-        } else if c == 125 {
-          if brace_depth > 0 {
-            brace_depth = brace_depth - 1
-          }
-          if brace_depth == 0 {
-            in_safe_data = false
-          }
-          i = i + 1
-        } else if c == 37 || c == 64 || c == 58 {
-          i = i + 1
-          while i < lim && sd_is_ident_char(text.code_unit_at(i)) {
-            i = i + 1
-          }
-        } else if (c == 100 || c == 115) && i + 1 < lim && text.code_unit_at(i + 1) == 95 {
-          i = sd_skip_float_tok(text, i, lim)
-        } else if sd_is_alpha_start(c) {
-          i = i + 1
-          while i < lim && sd_is_ident_char(text.code_unit_at(i)) {
-            i = i + 1
-          }
-        } else if c == 36 {
-          if i + 1 < lim && text.code_unit_at(i + 1) == 34 {
-            let q0 = i + 2
-            let mut qi = q0
-            let mut q_esc = false
-            let mut has_bs = false
-            while qi < lim {
-              let qc = text.code_unit_at(qi)
-              if q_esc {
-                q_esc = false
-              } else if qc == 92 {
-                q_esc = true
-                has_bs = true
-              } else if qc == 34 {
-                break
-              }
-              qi = qi + 1
-            }
-            if has_bs || qi >= lim {
-              return true
-            }
-            let qname = "$" + sd_slice(text, q0, qi)
-            unsafe_addrs.set(qname, true)
-            i = qi + 1
-          } else {
-            let s0 = i
-            let mut h : Int64 = (SD_FNV_OFFSET ^ 36L) * SD_FNV_PRIME
-            i = i + 1
-            while i < lim {
-              let nc = text.code_unit_at(i)
-              if !sd_is_ident_char(nc) {
-                break
-              }
-              h = (h ^ nc.to_int64()) * 1099511628211L
-              i = i + 1
-            }
-            if i > s0 + 1 && sd_bloom_may_contain(fn_bloom, h) {
-              let sym = text.slice(s0, i)
-              if fn_names.contains(sym) {
-                sd_record_sym_use(
-                  text,
-                  ts,
-                  te,
-                  s0,
-                  i,
-                  sym,
-                  is_raw_seg,
-                  in_safe_data,
-                  allow_pion_internal_addrs,
-                  last_clo_alloc_dst,
-                  unsafe_addrs,
-                  cur_idx,
-                  refs,
-                )
-              }
-            }
-          }
-        } else {
+          in_quote = false
+        }
+        i = i + 1
+      } else if c == 34 {
+        in_quote = true
+        i = i + 1
+      } else if c == 35 {
+        saw_hash = true
+        cend = i
+        break
+      } else if c == 123 {
+        brace_depth = brace_depth + 1
+        i = i + 1
+      } else if c == 125 {
+        if brace_depth > 0 {
+          brace_depth = brace_depth - 1
+        }
+        if brace_depth == 0 {
+          in_safe_data = false
+        }
+        i = i + 1
+      } else if c == 37 || c == 64 || c == 58 {
+        i = i + 1
+        while i < eol && sd_is_ident_char(text.code_unit_at(i)) {
           i = i + 1
         }
+      } else if (c == 100 || c == 115) && i + 1 < eol && text.code_unit_at(i + 1) == 95 {
+        i = sd_skip_float_tok(text, i, eol)
+      } else if sd_is_alpha_start(c) {
+        i = i + 1
+        while i < eol && sd_is_ident_char(text.code_unit_at(i)) {
+          i = i + 1
+        }
+      } else if c == 36 {
+        if i + 1 < eol && text.code_unit_at(i + 1) == 34 {
+          let q0 = i + 2
+          let mut qi = q0
+          let mut q_esc = false
+          let mut has_bs = false
+          let mut closed = false
+          while qi < eol {
+            let qc = text.code_unit_at(qi)
+            if q_esc {
+              q_esc = false
+            } else if qc == 92 {
+              q_esc = true
+              has_bs = true
+            } else if qc == 34 {
+              closed = true
+              break
+            }
+            qi = qi + 1
+          }
+          if has_bs || !closed {
+            return true
+          }
+          let qname = "$" + sd_slice(text, q0, qi)
+          unsafe_addrs.set(qname, true)
+          i = qi + 1
+        } else {
+          let s0 = i
+          let mut h : Int64 = (SD_FNV_OFFSET ^ 36L) * SD_FNV_PRIME
+          i = i + 1
+          while i < eol {
+            let nc = text.code_unit_at(i)
+            if !((nc >= 97 && nc <= 122) ||
+              (nc >= 48 && nc <= 57) ||
+              nc == 95 ||
+              (nc >= 65 && nc <= 90) ||
+              nc == 46 ||
+              nc == 36) {
+              break
+            }
+            h = (h ^ nc.to_int64()) * 1099511628211L
+            i = i + 1
+          }
+          if i > s0 + 1 && sd_bloom_may_contain_mask(fn_bloom, h, fn_bloom_mask) {
+            let sym = text.slice(s0, i)
+            if fn_names.contains(sym) {
+              if !bounds_ready {
+                cend = if !in_quote_at_start && line_has_hash { sd_strip_comment_end(text, line_start, eol) } else { eol }
+                lts = if in_quote_at_start { line_start } else { ts }
+                lte = cend
+                if !in_quote_at_start {
+                  while lte > lts && irc_is_ws(text.code_unit_at(lte - 1)) {
+                    lte = lte - 1
+                  }
+                }
+                bounds_ready = true
+              }
+              sd_record_sym_use(
+                text,
+                lts,
+                lte,
+                s0,
+                i,
+                sym,
+                is_raw_seg,
+                in_safe_data,
+                allow_pion_internal_addrs,
+                last_clo_alloc_dst,
+                unsafe_addrs,
+                cur_idx,
+                refs,
+              )
+            }
+          }
+        }
+      } else {
+        i = i + 1
       }
+    }
+    if in_quote && escaped {
+      escaped = false
     }
     if brace_depth == 0 {
       in_safe_data = false
     }
-    if allow_pion_internal_addrs && !is_raw_seg && !in_quote && te > ts {
-      last_clo_alloc_dst = sd_extract_clo_alloc_dst(text, ts, te)
-    } else if !is_raw_seg {
-      last_clo_alloc_dst = ""
+    if !is_raw_seg {
+      if !in_quote_at_start && !in_quote {
+        if !bounds_ready {
+          if !saw_hash {
+            cend = eol
+          }
+          lts = ts
+          lte = cend
+          while lte > lts && irc_is_ws(text.code_unit_at(lte - 1)) {
+            lte = lte - 1
+          }
+        }
+        if lte > lts {
+          last_clo_alloc_dst = if allow_pion_internal_addrs {
+            sd_extract_clo_alloc_dst(text, lts, lte)
+          } else {
+            ""
+          }
+        } else if saw_hash {
+          last_clo_alloc_dst = ""
+        }
+      } else {
+        last_clo_alloc_dst = ""
+      }
     }
     pos = next_pos
   }
@@ -1585,12 +2027,13 @@ fn sd_fn_ht_lookup(
   fn_ht_names : Array[String],
   fn_ht_hashes : Array[Int64],
 ) -> Int {
+  let len = hi - lo
   let mut slot = h.to_int() & fn_ht_mask
   while fn_ht[slot] >= 0 {
     let idx = fn_ht[slot]
     if fn_ht_hashes[idx] == h {
       let name = fn_ht_names[idx]
-      if irc_ranges_eq(text, lo, hi, name, 0, name.length()) { return idx }
+      if name.length() == len && text.view(lo, hi).eq_str(name) { return idx }
     }
     slot = (slot + 1) & fn_ht_mask
   }
@@ -1610,10 +2053,18 @@ fn sd_scan_unsafe_addrs_plain_fn(
   allow_pion_internal_addrs : Bool,
   fn_names : Map[String, Int],
   fn_bloom : Array[Int],
+  fn_bloom_mask : Int,
+  fn_p67_state : Array[Int],
+  fn_p67_bloom : Array[Int],
   fn_ht : Array[Int],
   fn_ht_mask : Int,
   fn_ht_names : Array[String],
   fn_ht_hashes : Array[Int64],
+  fn_unsafe : Array[Bool],
+  fn_ref_head : Array[Int],
+  fn_ref_last : Array[Int],
+  ref_node_fi : Array[Int],
+  ref_node_next : Array[Int],
   unsafe_addrs : Map[String, Bool],
   cur_idx : Int,
   refs : Map[String, Array[Int]],
@@ -1627,19 +2078,50 @@ fn sd_scan_unsafe_addrs_plain_fn(
     p = p + k
     if p > lo {
       let prev = text.code_unit_at(p - 1)
-      if sd_is_ident_char(prev) || prev == 37 || prev == 64 || prev == 58 {
-        return sd_scan_unsafe_addrs(
-          text,
-          lo,
-          n,
-          false,
-          allow_pion_internal_addrs,
-          fn_names,
-          fn_bloom,
-          unsafe_addrs,
-          cur_idx,
-          refs,
-        )
+      if prev != 32 && prev != 44 && prev != 40 && prev != 61 && prev != 10 {
+        if sd_is_ident_char(prev) || prev == 37 || prev == 64 || prev == 58 {
+          return sd_scan_unsafe_addrs(
+            text,
+            lo,
+            n,
+            false,
+            allow_pion_internal_addrs,
+            fn_names,
+            fn_bloom,
+            fn_bloom_mask,
+            unsafe_addrs,
+            cur_idx,
+            refs,
+          )
+        }
+      }
+    }
+    if p + 1 >= n {
+      break
+    }
+    let c1 = text.code_unit_at(p + 1)
+    if c1 < 128 {
+      let st = fn_p67_state[c1]
+      if st < 0 {
+        p = p + 1
+        continue
+      }
+      if st > 0 {
+        if p + 7 >= n {
+          p = p + 1
+          continue
+        }
+        let c6 = text.code_unit_at(p + 6)
+        let c7 = text.code_unit_at(p + 7)
+        if c6 >= 128 || c7 >= 128 {
+          p = p + 1
+          continue
+        }
+        let ph = ((c1 * 131 + c6) * 131 + c7) & 8191
+        if (fn_p67_bloom[ph >> 5] & (1 << (ph & 31))) == 0 {
+          p = p + 1
+          continue
+        }
       }
     }
     let s0 = p
@@ -1648,8 +2130,8 @@ fn sd_scan_unsafe_addrs_plain_fn(
     while p < n {
       let nc = text.code_unit_at(p)
       if !((nc >= 97 && nc <= 122) ||
-        (nc >= 48 && nc <= 57) ||
         nc == 95 ||
+        (nc >= 48 && nc <= 57) ||
         (nc >= 65 && nc <= 90) ||
         nc == 46 ||
         nc == 36) {
@@ -1658,63 +2140,83 @@ fn sd_scan_unsafe_addrs_plain_fn(
       h = (h ^ nc.to_int64()) * 1099511628211L
       p = p + 1
     }
-    if p > s0 + 1 && sd_bloom_may_contain(fn_bloom, h) {
+    if p > s0 + 1 && sd_bloom_may_contain_mask(fn_bloom, h, fn_bloom_mask) {
       let hit_idx = sd_fn_ht_lookup(text, s0, p, h, fn_ht, fn_ht_mask, fn_ht_names, fn_ht_hashes)
       if hit_idx >= 0 {
-        let sym = fn_ht_names[hit_idx]
-        sd_ref_push(refs, sym, cur_idx)
-        if !unsafe_addrs.contains(sym) {
-          let mut ls = s0
-          while ls > lo && text.code_unit_at(ls - 1) != 10 {
-            ls = ls - 1
-          }
-          let mut le = p
-          while le < n && text.code_unit_at(le) != 10 {
-            le = le + 1
-          }
-          let mut ts = ls
-          while ts < le && irc_is_ws(text.code_unit_at(ts)) {
-            ts = ts + 1
-          }
-          let mut te = le
-          while te > ts && irc_is_ws(text.code_unit_at(te - 1)) {
-            te = te - 1
-          }
-          let safe_use = if sd_is_direct_call_sym(text, ts, te, s0, p) {
-            true
-          } else if !allow_pion_internal_addrs {
-            false
-          } else {
-            // Walk back past blank/whitespace-only lines to the nearest preceding
-            // non-empty line, matching `sd_scan_unsafe_addrs` (which preserves
-            // `last_clo_alloc_dst` across blank lines; `!body_has_qh` guarantees
-            // there are no `#` comment lines here).
-            let mut last_clo_alloc_dst = ""
-            let mut cur_ls = ls
-            while cur_ls > lo {
-              let prev_le = cur_ls - 1
-              let mut prev_ls = prev_le
-              while prev_ls > lo && text.code_unit_at(prev_ls - 1) != 10 {
-                prev_ls = prev_ls - 1
-              }
-              let mut pts = prev_ls
-              while pts < prev_le && irc_is_ws(text.code_unit_at(pts)) {
-                pts = pts + 1
-              }
-              let mut pte = prev_le
-              while pte > pts && irc_is_ws(text.code_unit_at(pte - 1)) {
-                pte = pte - 1
-              }
-              if pte > pts {
-                last_clo_alloc_dst = sd_extract_clo_alloc_dst(text, pts, pte)
-                break
-              }
-              cur_ls = prev_ls
+        if fn_ref_last[hit_idx] != cur_idx {
+          fn_ref_last[hit_idx] = cur_idx
+          ref_node_fi.push(cur_idx)
+          ref_node_next.push(fn_ref_head[hit_idx])
+          fn_ref_head[hit_idx] = ref_node_fi.length() - 1
+        }
+        if !fn_unsafe[hit_idx] {
+          let fast_call = p < n &&
+            text.code_unit_at(p) == 40 &&
+            s0 >= lo + 5 &&
+            text.code_unit_at(s0 - 1) == 32 &&
+            text.code_unit_at(s0 - 2) == 108 &&
+            text.code_unit_at(s0 - 3) == 108 &&
+            text.code_unit_at(s0 - 4) == 97 &&
+            text.code_unit_at(s0 - 5) == 99 &&
+            (s0 == lo + 5 ||
+              text.code_unit_at(s0 - 6) == 32 ||
+              text.code_unit_at(s0 - 6) == 9 ||
+              text.code_unit_at(s0 - 6) == 10)
+          if !fast_call {
+            let mut ls = s0
+            while ls > lo && text.code_unit_at(ls - 1) != 10 {
+              ls = ls - 1
             }
-            sd_is_safe_internal_fn_use(text, ts, te, s0, p, sym, last_clo_alloc_dst)
-          }
-          if !safe_use {
-            unsafe_addrs.set(sym, true)
+            let mut le = p
+            while le < n && text.code_unit_at(le) != 10 {
+              le = le + 1
+            }
+            let mut ts = ls
+            while ts < le && irc_is_ws(text.code_unit_at(ts)) {
+              ts = ts + 1
+            }
+            let mut te = le
+            while te > ts && irc_is_ws(text.code_unit_at(te - 1)) {
+              te = te - 1
+            }
+            let sym = fn_ht_names[hit_idx]
+            let safe_use = if sd_is_direct_call_sym(text, ts, te, s0, p) {
+              true
+            } else if !allow_pion_internal_addrs {
+              false
+            } else {
+              // Walk back past blank/whitespace-only lines to the nearest preceding
+              // non-empty line, matching `sd_scan_unsafe_addrs` (which preserves
+              // `last_clo_alloc_dst` across blank lines; `!body_has_qh` guarantees
+              // there are no `#` comment lines here).
+              let mut last_clo_alloc_dst = ""
+              let mut cur_ls = ls
+              while cur_ls > lo {
+                let prev_le = cur_ls - 1
+                let mut prev_ls = prev_le
+                while prev_ls > lo && text.code_unit_at(prev_ls - 1) != 10 {
+                  prev_ls = prev_ls - 1
+                }
+                let mut pts = prev_ls
+                while pts < prev_le && irc_is_ws(text.code_unit_at(pts)) {
+                  pts = pts + 1
+                }
+                let mut pte = prev_le
+                while pte > pts && irc_is_ws(text.code_unit_at(pte - 1)) {
+                  pte = pte - 1
+                }
+                if pte > pts {
+                  last_clo_alloc_dst = sd_extract_clo_alloc_dst(text, pts, pte)
+                  break
+                }
+                cur_ls = prev_ls
+              }
+              sd_is_safe_internal_fn_use(text, ts, te, s0, p, sym, last_clo_alloc_dst)
+            }
+            if !safe_use {
+              fn_unsafe[hit_idx] = true
+              unsafe_addrs.set(sym, true)
+            }
           }
         }
       }
@@ -1850,12 +2352,11 @@ fn sd_rewrite_syms(
   let mut out_opt : Option[StringBuilder] = None
   let mut i = 0
   while i < n {
-    while i < n && text.code_unit_at(i) != 36 {
-      i = i + 1
-    }
-    if i >= n {
+    let k = text.view(i, n).index_of_byte(b'$')
+    if k < 0 {
       break
     }
+    i = i + k
     if i > 0 {
       let prev = text.code_unit_at(i - 1)
       if sd_is_ident_char(prev) || prev == 37 || prev == 64 || prev == 58 {
@@ -1867,7 +2368,12 @@ fn sd_rewrite_syms(
     i = i + 1
     while i < n {
       let nc = text.code_unit_at(i)
-      if !sd_is_ident_char(nc) {
+      if !((nc >= 97 && nc <= 122) ||
+        (nc >= 48 && nc <= 57) ||
+        nc == 95 ||
+        (nc >= 65 && nc <= 90) ||
+        nc == 46 ||
+        nc == 36) {
         break
       }
       h = (h ^ nc.to_int64()) * 1099511628211L
@@ -1880,7 +2386,7 @@ fn sd_rewrite_syms(
           let out = match out_opt {
             Some(sb) => sb
             None => {
-              let sb = StringBuilder()
+              let sb = StringBuilder::with_capacity(n)
               out_opt = Some(sb)
               sb
             }
@@ -2034,7 +2540,6 @@ fn dedup_native_ssa_impl(
       let mut close_end = n
       let mut fn_end = n
       let mut body_has_qh = false
-      let mut check_ops = false
       let mut has_dollar = false
       let mut has_unclean = in_quote || brace_depth != 1 || n_braces != 1
       let fast_ls = if !has_unclean {
@@ -2067,15 +2572,6 @@ fn dedup_native_ssa_impl(
             plain = false
           } else if b == 123 || b == 125 {
             plain = false
-          } else if (b == 118 || b == 100) && le + 2 < n {
-            // Only vaa[r...], vas[t...] or dbg[...] can start a forbidden
-            // token. A hit in a string or comment just requests a lexical check.
-            let b1 = ssa.code_unit_at(le + 1)
-            let b2 = ssa.code_unit_at(le + 2)
-            if (b == 118 && b1 == 97 && (b2 == 97 || b2 == 115)) ||
-              (b == 100 && b1 == 98 && b2 == 103) {
-              check_ops = true
-            }
           }
           le = le + 1
         }
@@ -2139,16 +2635,11 @@ fn dedup_native_ssa_impl(
               end: line_start,
             })
           }
-          // Never fold into exports (ELF interposition). Only local candidates
-          // need the forbidden-token walk or structural bucket hash.
+          // Never fold into exports (ELF interposition). Forbidden-op scanning
+          // (`vaarg`/`vastart`/`dbgloc`/`dbgfile`) is deferred until a function
+          // survives signature and coarse-bucket filtering (`coarse_cnt > 1`),
+          // before inserting into `bucket_cnt` (preserving `metrics[0]` exactly).
           let local_target = !is_export && !sd_is_protected_sym(fname)
-          if local_target && fast_ls >= 0 {
-            check_ops = simd_find_str(ssa, body_start, body_end, "vaa") >= 0 ||
-              simd_find_str(ssa, body_start, body_end, "vas") >= 0 ||
-              simd_find_str(ssa, body_start, body_end, "dbg") >= 0
-          }
-          let eligible_target = local_target &&
-            !(check_ops && sd_body_range_has_forbidden_op(ssa, body_start, body_end))
           let prev_cnt = match fn_name_count.get(fname) {
             Some(c) => c
             None => 0
@@ -2165,8 +2656,8 @@ fn dedup_native_ssa_impl(
             body_override: "",
             body_has_qh: body_has_qh,
             has_dollar: has_dollar,
-            eligible_drop: eligible_target,
-            eligible_target: eligible_target,
+            eligible_drop: local_target,
+            eligible_target: local_target,
             bkey: 0L,
             cached_fp: "",
             dropped: false,
@@ -2202,17 +2693,27 @@ fn dedup_native_ssa_impl(
     return ssa
   }
 
-  let fn_bloom = sd_bloom_new()
+  let mut bloom_words = 1024
+  while bloom_words < funcs.length() && bloom_words < 8192 {
+    bloom_words = bloom_words * 2
+  }
+  let fn_bloom_mask = bloom_words * 32 - 1
+  let fn_bloom = Array::make(bloom_words, 0)
   let mut cap = 1
   while cap < 2 * funcs.length() + 1 { cap = cap * 2 }
   let fn_ht = Array::make(cap, -1)
   let fn_ht_mask = cap - 1
   let fn_ht_names : Array[String] = []
   let fn_ht_hashes : Array[Int64] = []
+  // General `(c1, c6, c7)` prefix filter for defined functions starting with
+  // ASCII byte `c1` when every such symbol has length >= 8 and ASCII bytes 6..7
+  // (`-1`: none defined, `0`: unfilterable, `1`: filter via `fn_p67_bloom`).
+  let fn_p67_state = Array::make(128, -1)
+  let fn_p67_bloom = Array::make(256, 0)
   for f in funcs {
     let nm = f.name
     let h = sd_fnv_sym(nm)
-    sd_bloom_add_hash(fn_bloom, h)
+    sd_bloom_add_mask(fn_bloom, h, fn_bloom_mask)
     let mut slot = h.to_int() & fn_ht_mask
     while fn_ht[slot] >= 0 {
       let prev = fn_ht[slot]
@@ -2223,11 +2724,40 @@ fn dedup_native_ssa_impl(
       fn_ht[slot] = fn_ht_names.length()
       fn_ht_names.push(nm)
       fn_ht_hashes.push(h)
+      let nmlen = nm.length()
+      if nmlen >= 2 {
+        let c1 = nm.code_unit_at(1)
+        if c1 < 128 {
+          if nmlen < 8 {
+            fn_p67_state[c1] = 0
+          } else {
+            let c6 = nm.code_unit_at(6)
+            let c7 = nm.code_unit_at(7)
+            if c6 < 128 && c7 < 128 {
+              if fn_p67_state[c1] < 0 {
+                fn_p67_state[c1] = 1
+              }
+              let ph = ((c1 * 131 + c6) * 131 + c7) & 8191
+              let pw = ph >> 5
+              fn_p67_bloom[pw] = fn_p67_bloom[pw] | (1 << (ph & 31))
+            } else {
+              fn_p67_state[c1] = 0
+            }
+          }
+        }
+      }
     }
   }
+  let n_ht = fn_ht_names.length()
+  let fn_unsafe = Array::make(n_ht, false)
+  let fn_ref_head = Array::make(n_ht, -1)
+  let fn_ref_last = Array::make(n_ht, -1)
+  let ref_node_fi : Array[Int] = []
+  let ref_node_next : Array[Int] = []
 
   // Protect any function whose address is observably taken or referenced via `$"..."`,
-  // while building reverse caller indices `ref_funcs` and `ref_raw_segs` in the same pass.
+  // while building reverse caller indices `ref_funcs` / `fn_ref_head` and `ref_raw_segs`
+  // in the same pass.
   let unsafe_addrs : Map[String, Bool] = Map::new()
   let ref_funcs : Map[String, Array[Int]] = Map::new()
   let ref_raw_segs : Map[String, Array[Int]] = Map::new()
@@ -2245,10 +2775,18 @@ fn dedup_native_ssa_impl(
             allow_pion_internal_addrs,
             fn_name_count,
             fn_bloom,
+            fn_bloom_mask,
+            fn_p67_state,
+            fn_p67_bloom,
             fn_ht,
             fn_ht_mask,
             fn_ht_names,
             fn_ht_hashes,
+            fn_unsafe,
+            fn_ref_head,
+            fn_ref_last,
+            ref_node_fi,
+            ref_node_next,
             unsafe_addrs,
             seg.fn_idx,
             ref_funcs,
@@ -2262,6 +2800,7 @@ fn dedup_native_ssa_impl(
             allow_pion_internal_addrs,
             fn_name_count,
             fn_bloom,
+            fn_bloom_mask,
             unsafe_addrs,
             seg.fn_idx,
             ref_funcs,
@@ -2280,6 +2819,7 @@ fn dedup_native_ssa_impl(
         allow_pion_internal_addrs,
         fn_name_count,
         fn_bloom,
+        fn_bloom_mask,
         unsafe_addrs,
         si_scan,
         ref_raw_segs,
@@ -2299,46 +2839,138 @@ fn dedup_native_ssa_impl(
     fi = fi + 1
   }
 
-  let coarse_cnt : Map[Int64, Int] = Map::new()
+  let nfuncs = funcs.length()
+  let raw_h = Array::make(nfuncs, 0L)
+  let cur_pos = Array::make(nfuncs, 0)
+  let blk_cnts = Array::make(nfuncs, 0)
+  let inst_cnts = Array::make(nfuncs, 0)
+  let mut prev_cnt : Map[Int64, Int] = Map::new()
   fi = 0
-  while fi < funcs.length() {
+  while fi < nfuncs {
     let f = funcs[fi]
-    let dup_name = match fn_name_count.get(f.name) {
-      Some(c) => c > 1
-      None => false
-    }
-    if f.eligible_target && !dup_name {
-      f.bkey = sd_bucket_key(f.ret_abi, f.param_tys, ssa, f.body_start, f.body_end, f.body_has_qh)
-      let prev = match coarse_cnt.get(f.bkey) {
-        Some(c) => c
-        None => 0
+    if f.eligible_target {
+      let dup_name = match fn_name_count.get(f.name) {
+        Some(c) => c > 1
+        None => false
       }
-      coarse_cnt.set(f.bkey, prev + 1)
+      if dup_name {
+        f.eligible_drop = false
+        f.eligible_target = false
+      } else {
+        let sk = sd_sig_key(f.ret_abi, f.param_tys)
+        f.bkey = sk
+        raw_h[fi] = sk
+        cur_pos[fi] = f.body_start
+        let prev = match prev_cnt.get(sk) {
+          Some(c) => c
+          None => 0
+        }
+        prev_cnt.set(sk, prev + 1)
+      }
     }
     fi = fi + 1
   }
 
+  // Resumable prefix-K structural bucket cascade: refine only surviving
+  // multi-member buckets at 16, 48, then full non-empty body lines without
+  // re-scanning earlier lines. Soundness holds across blank/comment lines
+  // because both `plain` and `qh` steps count only post-strip non-empty lines
+  // and mix `(blk_cnt, inst_cnt)` identically on finalization.
+  let stage_limits = [16, 48, 0]
+  let mut stg = 0
+  while stg < stage_limits.length() {
+    let max_lines = stage_limits[stg]
+    let next_cnt : Map[Int64, Int] = Map::new()
+    fi = 0
+    while fi < nfuncs {
+      let f = funcs[fi]
+      if f.eligible_target {
+        let sc = match prev_cnt.get(f.bkey) {
+          Some(c) => c
+          None => 0
+        }
+        if sc > 1 {
+          let p0 = cur_pos[fi]
+          if p0 < f.body_end {
+            let (h1, p1, b1, i1) = if f.body_has_qh {
+              sd_bucket_key_qh_step(
+                raw_h[fi],
+                blk_cnts[fi],
+                inst_cnts[fi],
+                ssa,
+                p0,
+                f.body_end,
+                max_lines,
+              )
+            } else {
+              sd_bucket_key_plain_step(
+                raw_h[fi],
+                blk_cnts[fi],
+                inst_cnts[fi],
+                ssa,
+                p0,
+                f.body_end,
+                max_lines,
+              )
+            }
+            raw_h[fi] = h1
+            cur_pos[fi] = p1
+            blk_cnts[fi] = b1
+            inst_cnts[fi] = i1
+            f.bkey = sd_bucket_key_finalize(h1, b1, i1)
+          } else if stg == 0 {
+            f.bkey = sd_bucket_key_finalize(raw_h[fi], 0, 0)
+          }
+          let prev = match next_cnt.get(f.bkey) {
+            Some(c) => c
+            None => 0
+          }
+          next_cnt.set(f.bkey, prev + 1)
+        } else {
+          f.eligible_drop = false
+          f.eligible_target = false
+        }
+      }
+      fi = fi + 1
+    }
+    prev_cnt = next_cnt
+    stg = stg + 1
+  }
+  let coarse_cnt = prev_cnt
+
   let bucket_cnt : Map[Int64, Int] = Map::new()
   fi = 0
-  while fi < funcs.length() {
+  while fi < nfuncs {
     let f = funcs[fi]
-    let dup_name = match fn_name_count.get(f.name) {
-      Some(c) => c > 1
-      None => false
-    }
-    if f.eligible_target && !dup_name {
+    if f.eligible_target {
       let cc = match coarse_cnt.get(f.bkey) {
         Some(c) => c
         None => 0
       }
       if cc > 1 {
-        let rk = sd_bucket_mix_literals(f.bkey, ssa, f.body_start, f.body_end, f.body_has_qh)
-        f.bkey = rk
-        let prev = match bucket_cnt.get(rk) {
-          Some(c) => c
-          None => 0
+        let has_forb = if f.body_has_qh {
+          sd_body_range_has_forbidden_op(ssa, f.body_start, f.body_end)
+        } else {
+          (simd_find_str(ssa, f.body_start, f.body_end, "vaa") >= 0 ||
+            simd_find_str(ssa, f.body_start, f.body_end, "vas") >= 0 ||
+            simd_find_str(ssa, f.body_start, f.body_end, "dbg") >= 0) &&
+          sd_body_range_has_forbidden_op(ssa, f.body_start, f.body_end)
         }
-        bucket_cnt.set(rk, prev + 1)
+        if has_forb {
+          f.eligible_drop = false
+          f.eligible_target = false
+        } else {
+          let rk = sd_bucket_mix_literals(f.bkey, ssa, f.body_start, f.body_end, f.body_has_qh)
+          f.bkey = rk
+          let prev = match bucket_cnt.get(rk) {
+            Some(c) => c
+            None => 0
+          }
+          bucket_cnt.set(rk, prev + 1)
+        }
+      } else {
+        f.eligible_drop = false
+        f.eligible_target = false
       }
     }
     fi = fi + 1
@@ -2437,6 +3069,46 @@ fn dedup_native_ssa_impl(
     let mut mi = 0
     while mi < round_merged.length() {
       let old_sym = round_merged[mi]
+      let old_id = sd_fn_ht_lookup(
+        old_sym,
+        0,
+        old_sym.length(),
+        sd_fnv_sym(old_sym),
+        fn_ht,
+        fn_ht_mask,
+        fn_ht_names,
+        fn_ht_hashes,
+      )
+      if old_id >= 0 {
+        let mut node = fn_ref_head[old_id]
+        while node >= 0 {
+          let ufi = ref_node_fi[node]
+          if touched_round[ufi] != round {
+            touched_round[ufi] = round
+            let uf = funcs[ufi]
+            if !uf.dropped && uf.has_dollar {
+              if track_metrics {
+                fn_scans = fn_scans + 1L
+              }
+              let (nb, chg) = sd_rewrite_syms(
+                sd_current_body(ssa, uf),
+                uf.body_has_qh,
+                round_aliases,
+                round_bloom,
+                ufi,
+                ref_funcs,
+              )
+              if chg {
+                uf.body_override = nb
+                uf.cached_fp = ""
+                uf.dirty = true
+                next_dirty.push(ufi)
+              }
+            }
+          }
+          node = ref_node_next[node]
+        }
+      }
       match ref_funcs.get(old_sym) {
         Some(users) => {
           let mut ui = 0
