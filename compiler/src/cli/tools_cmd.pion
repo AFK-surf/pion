@@ -5499,6 +5499,26 @@ fn drv_mixed_targets(
 }
 
 ///|
+/// A file checked by itself sees no dependencies, though its package may have
+/// the one it imports: the fix-it names the package to check instead.
+fn drv_name_package_of_file(world : World, diags : Array[Diagnostic]) -> Unit {
+  for i in 0..<diags.length() {
+    let d = diags[i]
+    if d.code == "E_UNKNOWN_PACKAGE" {
+      let (dir, _) = drv_split_dir_base(world, d.file)
+      let (up, base) = drv_split_dir_base(world, dir)
+      let root = if base == "src" || base == "tests" { up } else { dir }
+      if fs_exists(world, drv_join_path(root, "pion.toml")) {
+        diags[i] = Diagnostic::{
+          ..d,
+          fixit: "check its package, `pionc check " + root + "`: a file checked by itself has no dependencies",
+        }
+      }
+    }
+  }
+}
+
+///|
 fn drv_collect_check_diags(
   world : World,
   targets : Array[String],
@@ -5513,6 +5533,7 @@ fn drv_collect_check_diags(
   unchecked_tests_out : Array[Int],
   all_workspace~ : Bool = false,
   unlisted_out~ : Array[DrvUnlisted] = [],
+  unread_out~ : Array[String] = [],
 ) -> Result[Array[Diagnostic], String] {
   let manifest_dirs : Array[String] = []
   let packages : Array[String] = []
@@ -5694,6 +5715,7 @@ fn drv_collect_check_diags(
             let sel = drv_check_pkg_tests_local(tn) &&
               drv_check_pkg_selected(tn, only_pkgs, exclude_pkgs)
             test_sel.push(include_tests && sel)
+            if sel { drv_append_unread_source_dirs(world, tn.dir, unread_out) }
             if !include_tests && sel {
               unchecked = unchecked +
                 drv_count_test_sources_for(world, tn.dir, tn.target_rules, active_target)
@@ -6024,6 +6046,7 @@ fn drv_collect_check_diags(
       drv_add_unchecked_tests(unchecked_tests_out, unchecked)
       if !include_tests || cr.diagnostics.length() > 0 || t_paths.length() == loaded.paths.length() {
         let _ = drv_append_unsafe_warnings(cr.diagnostics, cr.tc)
+        drv_name_package_of_file(world, cr.diagnostics)
         return Ok(cr.diagnostics)
       }
       let (cr_t, _) = drv_tc(world, Some(fn() { drv_embed_env_manifestless(world, targets, false, Map([]), false) }), None, fn() {

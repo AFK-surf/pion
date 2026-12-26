@@ -229,6 +229,49 @@ fn docs_search(idx : Array[DocsEntry], words : Array[String], topic : String) ->
 }
 
 ///|
+/// What to suggest when no entry has every word: at most five that have the most
+/// of them, those named by one first and diagnostic codes last. An entry that
+/// has half of them or fewer counts only when a word is its key or alias.
+fn docs_nearest(idx : Array[DocsEntry], words : Array[String]) -> Array[String] {
+  let keys : Array[String] = []
+  let scores : Array[Int] = []
+  for e in idx {
+    if e.topic != "" {
+      let head = docs_head(e)
+      let body = drv_join_char(e.body, "\n")
+      let mut held = 0
+      let mut score = 0
+      let mut named = false
+      for w in words {
+        let is_name = e.names.contains(w) || e.names.contains(drv_ascii_lower(w))
+        named = named || is_name
+        if is_name || docs_lower_has(head, [w]) {
+          held = held + 1
+          score = score + if is_name { 103 } else if e.topic != "errors" { 102 } else { 101 }
+        } else if docs_lower_has(body, [w]) {
+          held = held + 1
+          score = score + 100
+        }
+      }
+      let mut at = scores.length()
+      while at > 0 && scores[at - 1] < score {
+        at = at - 1
+      }
+      if at < 5 && (named || held * 2 > words.length()) {
+        scores.insert(at, score)
+        keys.insert(at, e.topic + "/" + e.key)
+      }
+    }
+  }
+  let mut n = 0
+  while n < scores.length() && n < 5 && scores[n] / 100 == scores[0] / 100 {
+    n = n + 1
+  }
+  keys.truncate(n)
+  keys
+}
+
+///|
 fn docs_jstrs(xs : Array[String], from : Int) -> String {
   let parts : Array[String] = []
   let mut i = from
@@ -269,6 +312,11 @@ fn docs_print(
       }
       i = i + 1
     }
+    if sugg.length() == 0 {
+      let parts : Array[String] = []
+      docs_push_words(parts, query.replace("::", " "))
+      sugg.extend(docs_nearest(idx, parts))
+    }
     let code = "E_DOCS_NOT_FOUND"
     let msg = "no docs entry matches `" + query + "`"
     if as_json {
@@ -281,7 +329,7 @@ fn docs_print(
       io_eprintln(
         world,
         "error[" + code + "]: " + drv_term_safe(msg) +
-        (if sugg.length() > 0 { "\ndid you mean: " + drv_join_char(sugg, ", ") } else { "" }) +
+        (if sugg.length() > 0 { "\ndid you mean: " + drv_join_char(sugg, ", ") + " (`pionc docs " + sugg[0] + "`)" } else { "" }) +
         "\ntopics: " + drv_join_char(topics, ", ") + " (or `pionc docs search <words>`)",
       )
     }
@@ -415,6 +463,15 @@ fn drv_run_docs_cmd(world : World, args : Array[String]) -> Int {
       if limit > 0 { limit } else { 30 },
       as_json,
     )
+  }
+  // `topic/key`, as suggestions are printed.
+  if words.length() == 1 && !has_topic {
+    let cut = drv_find_substr(words[0], "/", 0)
+    if cut > 0 && cut + 1 < words[0].length() && docs_is_topic(idx, slice_str(words[0], 0, cut)) {
+      topic = slice_str(words[0], 0, cut)
+      has_topic = true
+      words[0] = slice_str(words[0], cut + 1, words[0].length())
+    }
   }
   if has_words && words.length() == 0 {
     // Only blank words were given: nothing to look up, and nothing to suggest.

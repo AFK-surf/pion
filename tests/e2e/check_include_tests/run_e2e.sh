@@ -420,4 +420,29 @@ cmp sibling.pion "$TMP/sibling"
 cmp good.pion "$TMP/want"
 echo "mutex: restored failed preview, kept sibling diagnostic and fixed quoted slashes"
 
+# 16. What a check does not read is said: `.pion` files in a directory below
+# `src/` (not in a package of its own), and the dependencies of a file checked
+# by itself.
+mkdir -p "$TMP/deep/app/src/parts" "$TMP/deep/app/src/own" "$TMP/deep/app/src/img" "$TMP/deep/dep/src"
+printf '[package]\nname = "app"\nversion = "0.1.0"\n\n[dependencies]\ndep = { path = "../dep" }\n' > "$TMP/deep/app/pion.toml"
+printf '[package]\nname = "dep"\nversion = "0.1.0"\n' > "$TMP/deep/dep/pion.toml"
+printf 'pub fn one() -> Int { 1 }\n' > "$TMP/deep/dep/src/dep.pion"
+printf 'import "dep"\npub fn a() -> Int { dep::one() }\n' > "$TMP/deep/app/src/a.pion"
+printf 'pub fn b() -> Int { 2 }\n' > "$TMP/deep/app/src/parts/b.pion"
+printf '[package]\nname = "own"\nversion = "0.1.0"\n' > "$TMP/deep/app/src/own/pion.toml"
+printf 'pub fn c() -> Int { 3 }\n' > "$TMP/deep/app/src/own/c.pion"
+: > "$TMP/deep/app/src/img/x.png"
+cd "$TMP/deep"
+run 0 "$PIONC" check app
+[ "$OUT" = '{"ok":true,"diagnostics":[],"unread_dirs":["'"$TMP"'/deep/app/src/parts"]}' ] || fail "unread: $OUT"
+has "$ERR" 'note: the .pion files in '"$TMP"'/deep/app/src/parts are not read'
+run 0 "$PIONC" check --json app
+[ -z "$ERR" ] || fail "--json prints a note: $ERR"
+run 1 "$PIONC" check app/src/a.pion
+has "$OUT" '`pionc check app`: a file checked by itself has no dependencies'
+rm -r app/src/parts
+run 0 "$PIONC" check app
+[ "$OUT" = '{"ok":true,"diagnostics":[]}' ] || fail "nothing unread: $OUT"
+echo "unread directories and a file's package are named"
+
 echo "PASS: check_include_tests"

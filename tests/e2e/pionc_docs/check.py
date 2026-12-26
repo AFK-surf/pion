@@ -318,6 +318,21 @@ check("docs unknown option", rc == 1 and j.get("ok") is False and j.get("code") 
 rc, out, err = run("docs", "NoSuchThing_xyz")
 check("docs miss text", rc == 1 and "error[E_DOCS_NOT_FOUND]" in err, err)
 
+# 6a. A miss names the nearest entries, and a suggestion is looked up as it is printed.
+for q, want in ((["search", "string", "trim", "split", "lower"], "builtins/String"),
+                (["search", "closure", "capture", "variable"], "syntax/closures"),
+                (["search", "struct", "literal"], "types/struct"),
+                (["Array::map"], "builtins/Array")):
+    rc, j = docs_json(*q)
+    sugg = j.get("suggestions") or [""]
+    check(f"docs {' '.join(q)}: suggests {want} first", rc == 1 and sugg[0] == want, j)
+    rc, j = docs_json(sugg[0])
+    check(f"docs {sugg[0]}", rc == 0 and keys(j) == [want], j)
+rc, j = docs_json("search", "zzqqxx", "yyqqzz")
+check("docs search miss with nothing near", rc == 1 and j.get("suggestions") == [], j)
+rc, j = docs_json("jsx")
+check("docs jsx", rc == 0 and keys(j) == ["syntax/tags"], j)
+
 # 6b. Review round 2 regressions: blank words, --topic "", Type::method parsing, search forms.
 rc, j = docs_json("  World")
 check("docs '  World' (leading spaces)", rc == 0 and keys(j) == ["world/World"], j)

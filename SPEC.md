@@ -2845,6 +2845,9 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
   `--fix` takes it too and then applies edits in test files.
 - `unchecked_test_files` (optional, present only when non-zero, never affecting `ok` or the exit code): how many `*_test.pion` files those packages and directories have that this run did not check (without `--include-tests` all of them, with it those left out because the sources of their package or test closure have errors);
   without `--json` a `note:` line on stderr says the same.
+- `unread_dirs` (optional, present only when there are any, never affecting `ok` or the exit code): `["..."]`, the directories directly below the `src/` of a checked package that hold `.pion` files and no `pion.toml`.
+  Their files are in no package (one has the files of its root and of `src/`);
+  without `--json` a `note:` line on stderr names each.
 - `unlisted_projects` (optional, only with `--workspace` and when there are any, never affecting `ok` or the exit code): `[{"workspace":"<absolute root>","count":N,"dirs":["..."]}]`, the projects below the workspace that the command did not load.
   A project counts when git tracks its `pion.toml` and the file exists, and it is neither a member nor a package loaded as a `path` dependency of one.
   `dirs` holds the first 20 in byte order of their `pion.toml` paths, relative to `workspace`; `count` is the number of all.
@@ -3348,6 +3351,7 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
 ### 5.4 `pionc doc [-p/--pkg/--package <name>]... [--filter <substr>] [--target <t>] [--json] [path...]`
 - `{"packages":[{"name":"json","items":[{"kind":"use|struct|enum|trait|impl|extern_fn|fn|const","name":"...","sig":"...","file":"...","line":3}]}]}` — one entry per package (workspace: dependencies first);
   `impl` items are always listed, everything else only when `pub`.
+  - A parameter's default stands in `sig` as it is written (`gap~: Int = GAP`), a closure whose body is more than one short expression as `fn(v) { ... }`, and `<expr>` for what else is longer than 60 bytes.
   - When a `pub use` re-export resolves to an item in a loaded dependency package (including chained `pub use`), JSON adds `"target_sig":"..."` and text appends `  // -> <target_sig>`.
   - When an item (or a `pub use` target) has a `///` doc comment immediately above it (skipping `#...` attributes and bare `///|` separators), JSON adds `"doc":"..."` with the first non-empty doc line and text appends it inline (`// <doc>`, or `| <doc>` after `-> <target_sig>`). Both optional JSON fields are omitted when empty.
 - Filtering: repeatable `-p` / `--pkg` / `--package` selects packages by declared name or canonical ID (and in workspace mode parses only the selected packages plus their transitive dependencies;
@@ -3788,6 +3792,7 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
   `<topic> [<heading>...]` lists that topic's entries, keeping those whose key, aliases and title contain every heading word (ASCII case-insensitive);
   any other `<symbol>` is matched exactly against keys and aliases (case-sensitive first, then ASCII case-insensitive), and `Type::method` (`Array::push`) resolves to the `builtins` entry of `Type` when the type checker lists that method;
   when nothing matches (and `--topic` is absent or `std`), `<pkg>::<name>` or a bare `<name>` exported by a std package returns one entry per such package, key `<pkg>::<name>`, whose body is the `pionc doc` (§5.4) line of every declaration of `<name>` (a function, a type, or a `<name>::` method) read at run time from the toolchain's `std` directory (found as `pionc doc` finds it: `$PION_SRC/std`, then `share/pion/std` or `std` beside the executable's parent), or `signatures: unavailable (...)` when there is none;
+  `<topic>/<key>`, as suggestions are printed, is looked up as `<key>` under that topic;
   `search <words...>` or `--search "<words>"` keeps the entries whose topic, key, aliases, title and body contain every word (ASCII case-insensitive AND), key/alias/title hits first.
   `--topic <t>` restricts a symbol or search lookup to one topic.
   `--limit <n>` caps the entries returned (search default 30);
@@ -3795,6 +3800,7 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
 - **Output**: text, or with `--json` one object: a listing is `{"ok":true,"mode":"list","bytes":N,"entries":N,"examples":[...],"topics":[{"name","title","entries"}]}` (`bytes` is the index text size);
   a lookup is `{"ok":true,"mode":"topic|symbol|search","query":"...","topic":"...","total":N,"count":N,"truncated":false,"entries":[{"topic","key","aliases":[...],"spec","title","body"}]}` (`spec` is `""` when absent, `total` counts matches before `--limit`). Nothing found exits `1` with `{"ok":false,"code":"E_DOCS_NOT_FOUND","error":"...","query":"...","suggestions":["topic/key",...],"topics":[...]}` (text mode: `error[E_DOCS_NOT_FOUND]: ...` plus suggestions on stderr). Arguments are split at spaces and empty words are dropped, so `pionc docs "search verify float"` equals `pionc docs search verify float`;
   arguments that are all blank are a miss with no suggestions.
+  Where no entry has every word, the suggestions are those that have the most of them.
   A leading `search` word starts a search unless it is the only word under `--topic` (`pionc docs --topic cli search` looks up the symbol `search`);
   `--search` words are added after the positional ones.
 
