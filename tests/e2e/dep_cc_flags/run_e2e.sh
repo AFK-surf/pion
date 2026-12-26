@@ -593,4 +593,128 @@ grep -q 'ord_c/csrc/val\.c HIT key='"$k_build" "$TMP_DIR/ord_ws.trace" ||
   fail "workspace test did not HIT build CAS key $k_build"
 echo "(8) unrelated dev_deps never flips [link.dep.*] order across build/test -p/test --deps/test (key=$k_build, ord_root=102, ord_a=1, ord_root_dev build=9 test=109) -> OK"
 
+# 9. Canonical test closure link order: an unrelated `dev_deps` edge
+# (`left` -> `right`) must never flip weak-symbol link order or the `testbin`
+# CAS key across `build`, `test app`, `test -p app`, `test --deps app`, and
+# workspace `test`.
+WS_LINK="$TMP_DIR/ws_link"
+CAS_LINK="$TMP_DIR/cas_link"
+mkdir -p "$WS_LINK/base/src" "$WS_LINK/left/src" "$WS_LINK/right/src" "$WS_LINK/app/src" "$CAS_LINK"
+wf > "$WS_LINK/pion.toml" <<'EOF'
+[workspace]
+members = ["left", "right", "app", "base"]
+EOF
+wf > "$WS_LINK/base/pion.toml" <<'EOF'
+[package]
+name = "base"
+version = "0.1.0"
+
+[link]
+c_sources = ["base.c"]
+EOF
+wf > "$WS_LINK/base/base.c" <<'EOF'
+#include <stdint.h>
+extern int64_t weak_marker(void);
+#ifndef EXTRA
+#define EXTRA 0
+#endif
+int64_t get_marker(void) { return weak_marker() + EXTRA; }
+EOF
+wf > "$WS_LINK/base/src/lib.pion" <<'EOF'
+extern "C" fn get_marker() -> Int64
+pub fn value() -> Int64 { unsafe { get_marker() } }
+EOF
+wf > "$WS_LINK/left/pion.toml" <<'EOF'
+[package]
+name = "left"
+version = "0.1.0"
+
+[dependencies]
+base = { path = "../base" }
+
+[dev-dependencies]
+right = { path = "../right" }
+
+[link]
+c_sources = ["left.c"]
+EOF
+wf > "$WS_LINK/left/left.c" <<'EOF'
+#include <stdint.h>
+__attribute__((weak,noinline)) int64_t weak_marker(void) { return 11; }
+EOF
+wf > "$WS_LINK/left/src/lib.pion" <<'EOF'
+import "base"
+pub fn value() -> Int64 { base::value() }
+EOF
+wf > "$WS_LINK/right/pion.toml" <<'EOF'
+[package]
+name = "right"
+version = "0.1.0"
+
+[dependencies]
+base = { path = "../base" }
+
+[link]
+c_sources = ["right.c"]
+EOF
+wf > "$WS_LINK/right/right.c" <<'EOF'
+#include <stdint.h>
+__attribute__((weak,noinline)) int64_t weak_marker(void) { return 22; }
+EOF
+wf > "$WS_LINK/right/src/lib.pion" <<'EOF'
+import "base"
+pub fn value() -> Int64 { base::value() }
+EOF
+wf > "$WS_LINK/app/pion.toml" <<'EOF'
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+left = { path = "../left" }
+right = { path = "../right" }
+
+[link.dep.base]
+cc_flags = ["-DEXTRA=1000"]
+EOF
+wf > "$WS_LINK/app/src/main.pion" <<'EOF'
+import "right"
+import "left"
+pub fn value() -> Int64 { left::value() }
+fn main(world : World) -> Unit { io_println(world, value().to_string()) }
+EOF
+wf > "$WS_LINK/app/src/app_test.pion" <<'EOF'
+test "expect_build" { debug_assert(value() == 1011L, "actual " + value().to_string()) }
+EOF
+PION_CACHE_DIR="$CAS_LINK" PION_CAS_TRACE=1 "$PIONC" build -o "$TMP_DIR/link_app.bin" "$WS_LINK/app" \
+  > "$TMP_DIR/link_b.out" 2> "$TMP_DIR/link_b.trace" || {
+    cat "$TMP_DIR/link_b.out" "$TMP_DIR/link_b.trace" >&2
+    fail "build ws_link/app"
+  }
+[ "$("$TMP_DIR/link_app.bin")" = "1011" ] || fail "build ws_link/app printed $("$TMP_DIR/link_app.bin"), want 1011"
+link_run_test() {
+  _tag="$1"
+  shift
+  PION_CACHE_DIR="$CAS_LINK" PION_CAS_TRACE=1 PION_NO_TEST_CACHE=1 "$PIONC" test --json --jobs 1 "$@" \
+    > "$TMP_DIR/$_tag.json" 2> "$TMP_DIR/$_tag.trace" || {
+      cat "$TMP_DIR/$_tag.json" "$TMP_DIR/$_tag.trace" >&2
+      fail "ws_link test $* ($_tag)"
+    }
+  python3 -S - "$TMP_DIR/$_tag.json" <<'PYEOF'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["ok"] is True and d["total"] == 1 and d["passed"] == 1 and d["failed"] == 0, d
+PYEOF
+  sed -n 's|^\[cas\] test=app [A-Z]* bin=\([0-9a-f]*\).*|\1|p' "$TMP_DIR/$_tag.trace" | head -n 1
+}
+lk_plain="$(link_run_test lk_plain "$WS_LINK/app")"
+lk_p="$(link_run_test lk_p -p app "$WS_LINK")"
+lk_deps="$(link_run_test lk_deps --deps "$WS_LINK/app")"
+lk_ws="$(link_run_test lk_ws "$WS_LINK")"
+[ -n "$lk_plain" ] || fail "missing test=app bin key for plain ws_link test"
+[ "$lk_p" = "$lk_plain" ] || fail "ws_link test -p bin key $lk_p != plain $lk_plain"
+[ "$lk_deps" = "$lk_plain" ] || fail "ws_link test --deps bin key $lk_deps != plain $lk_plain"
+[ "$lk_ws" = "$lk_plain" ] || fail "ws_link workspace test bin key $lk_ws != plain $lk_plain"
+echo "(9) unrelated dev_deps never flips closure link order or testbin key across build/test/test -p/test --deps/workspace test (bin=$lk_plain, result=1011) -> OK"
+
 echo "PASS (dep_cc_flags)"

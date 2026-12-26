@@ -3511,11 +3511,20 @@ test "cstub link.dep flags order ignores unrelated dev_deps and caller order" {
     mk("z", ["c"], [], ["-DVAL=77"]),
   ]
   // Polluted test order puts b before a because of a's dev_deps=[b].
+  let test_order = [0, 2, 1, 3, 4]
+  let test_trans = drv_trans_deps(nodes, test_order)
+  assert_eq(test_trans.prod_fallback, false)
+  assert_eq(test_trans.topo[3], [0, 2, 1])
+  assert_eq(test_trans.topo_names[3], ["c", "a", "b"])
+  let root_clos = drv_test_closure(nodes, test_order, test_trans, 3)
+  assert_eq(root_clos, [0, 2, 1])
+  let eff_test = root_clos.copy()
+  eff_test.push(3)
   let f_test : Array[String] = []
   let ho_test = drv_cstub_append_dep_flags(
     nodes,
-    [0, 2, 1, 3, 4],
-    [true, true, true, true, false],
+    test_order,
+    eff_test,
     3,
     0,
     "linux",
@@ -3531,7 +3540,7 @@ test "cstub link.dep flags order ignores unrelated dev_deps and caller order" {
   let ho_build = drv_cstub_append_dep_flags(
     nodes,
     [0, 1, 2, 3],
-    [true, true, true, true],
+    [0, 1, 2, 3],
     -1,
     0,
     "linux",
@@ -3543,11 +3552,17 @@ test "cstub link.dep flags order ignores unrelated dev_deps and caller order" {
   assert_eq(f_build, f_test)
 
   // When a itself is under test, its own dev_deps=[b] places b before a.
+  let a_self_order = [0, 2, 1, 3]
+  let a_self_trans = drv_trans_deps(nodes, a_self_order)
+  let a_self_clos = drv_test_closure(nodes, a_self_order, a_self_trans, 2)
+  assert_eq(a_self_clos, [0, 1])
+  let eff_a_self = a_self_clos.copy()
+  eff_a_self.push(2)
   let f_a_self : Array[String] = []
   let ho_a_self = drv_cstub_append_dep_flags(
     nodes,
-    [0, 2, 1, 3],
-    [true, true, true, false],
+    a_self_order,
+    eff_a_self,
     2,
     0,
     "linux",
@@ -3558,27 +3573,37 @@ test "cstub link.dep flags order ignores unrelated dev_deps and caller order" {
   assert_eq(ho_a_self, true)
   assert_eq(f_a_self, ["-O2", "-DVAL=2", "-O0", "-DVAL=1"])
 
-  // Non-topological caller order where dev_root (with dev_deps) precedes target.
+  // Tested root whose name sorts before its dev_dep still overrides last,
+  // and `drv_test_closure` falls back to canonical `topo_sort_packages` when
+  // `prod_fallback` is true or `prod_topo_idxs` is absent.
   let nodes2 = [
     mk("c", [], [], []),
-    mk("a", ["c"], [], ["-O0", "-DVAL=1"]),
-    mk("b", ["c"], [], ["-O2", "-DVAL=2"]),
-    mk("root", ["a"], ["b"], ["-DVAL=9"]),
+    mk("m", ["c"], [], ["-O0", "-DVAL=1"]),
+    mk("b_dev", ["c"], [], ["-O2", "-DVAL=2"]),
+    mk("a_root", ["m"], ["b_dev"], ["-DVAL=9"]),
   ]
-  let f_non_topo : Array[String] = []
-  let ho_non_topo = drv_cstub_append_dep_flags(
+  let n2_order = [0, 2, 1, 3]
+  let n2_trans = drv_trans_deps(nodes2, n2_order)
+  assert_eq(drv_test_closure(nodes2, n2_order, n2_trans, 3), [0, 1, 2])
+  let n2_fb = DrvTrans::{ ..n2_trans, prod_topo_idxs: [], prod_fallback: true }
+  let n2_fb_clos = drv_test_closure(nodes2, n2_order, n2_fb, 3)
+  assert_eq(n2_fb_clos, [0, 1, 2])
+  let eff_n2 = n2_fb_clos.copy()
+  eff_n2.push(3)
+  let f_n2 : Array[String] = []
+  let ho_n2 = drv_cstub_append_dep_flags(
     nodes2,
-    [3, 2, 0, 1],
-    [true, true, true, true],
+    n2_order,
+    eff_n2,
+    3,
     0,
-    2,
     "linux",
     "amd64_sysv",
-    f_non_topo,
+    f_n2,
     false,
   )
-  assert_eq(ho_non_topo, true)
-  assert_eq(f_non_topo, ["-O0", "-DVAL=1", "-O2", "-DVAL=2", "-DVAL=9"])
+  assert_eq(ho_n2, true)
+  assert_eq(f_n2, ["-O2", "-DVAL=2", "-O0", "-DVAL=1", "-DVAL=9"])
 
   // Non-root dev_deps edge directly to target does not make it a consumer.
   let nodes3 = [
@@ -3587,11 +3612,15 @@ test "cstub link.dep flags order ignores unrelated dev_deps and caller order" {
     mk("b", ["c"], [], ["-DVAL=2"]),
     mk("root", ["a", "b"], [], []),
   ]
+  let n3_order = [0, 1, 2, 3]
+  let n3_trans = drv_trans_deps(nodes3, n3_order)
+  let eff_n3 = drv_test_closure(nodes3, n3_order, n3_trans, 3).copy()
+  eff_n3.push(3)
   let f_no_dev_leak : Array[String] = []
   let ho_no_dev_leak = drv_cstub_append_dep_flags(
     nodes3,
-    [0, 1, 2, 3],
-    [true, true, true, true],
+    n3_order,
+    eff_n3,
     3,
     0,
     "linux",
