@@ -1,6 +1,7 @@
 #!/bin/sh
 set -eu
 
+NO_TESTS=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --no-bench)
@@ -8,8 +9,12 @@ while [ $# -gt 0 ]; do
       export PION_SKIP_BENCH
       shift
       ;;
+    --no-tests)
+      NO_TESTS=1
+      shift
+      ;;
     -h|--help)
-      echo "usage: sh scripts/bootstrap.sh [--no-bench]"
+      echo "usage: sh scripts/bootstrap.sh [--no-bench] [--no-tests]"
       exit 0
       ;;
     *)
@@ -284,6 +289,9 @@ echo "=== [6/9] Standalone pionc2 Gate: Compiler Unit Tests (pionc2 test compile
 if [ "${PION_DEFER_CORE_TEST:-0}" = "1" ]; then
   # verify-all.sh runs scripts/core-test.sh in its parallel pool instead.
   CORE_TEST_SUMMARY="deferred to the caller (PION_DEFER_CORE_TEST=1)"
+  echo "Compiler unit tests: $CORE_TEST_SUMMARY"
+elif [ "$NO_TESTS" -eq 1 ]; then
+  CORE_TEST_SUMMARY="skipped (--no-tests)"
   echo "Compiler unit tests: $CORE_TEST_SUMMARY"
 else
   CORE_TEST_SUMMARY=$(sh "$ROOT_DIR/scripts/core-test.sh" "$PIONC2")
