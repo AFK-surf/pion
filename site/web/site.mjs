@@ -83,7 +83,9 @@ for (const sec of $$('.work')) {
     where.textContent = zh() ? d.zhWhere : d.where;
     const a = go.firstElementChild;
     a.href = d.href;
-    a.firstElementChild.textContent = zh() ? `打开 ${tabs[at].textContent}` : `Open ${tabs[at].textContent}`;
+    const name = tabs[at].textContent;
+    // (a space only between Chinese and Latin)
+    a.firstElementChild.textContent = zh() ? `打开${/^[!-~]/.test(name) ? ' ' : ''}${name}` : `Open ${name}`;
   };
   // A product's window is in the page already, its pictures are not: they are fetched as it is pointed at or chosen.
   const load = (scene) => Promise.all($$('img', scene).map((img) => { img.loading = 'eager'; return img.decode().catch(() => {}); }));
