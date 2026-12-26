@@ -164,103 +164,20 @@ fn trim_ows(s : String) -> String {
   }
 }
 
-/// A chunk size: one or more hex digits, at most 7 of them significant
-/// (leading zeros are `1*HEXDIG` too, RFC 9112 §7.1, and servers send them:
-/// Google's front ends write `00000001`), so the value stays below 2^28.
-fn hex_value(s : String) -> Option[Int] {
-  let t = trim_ows(s)
-  if t.length() == 0 {
-    return None
-  }
-  let mut v = 0
-  let mut digits = 0
-  let mut i = 0
-  while i < t.length() {
-    let h = hex_nibble(t.code_unit_at(i))
-    if h < 0 {
-      return None
-    }
-    if v != 0 || h != 0 {
-      digits = digits + 1
-      if digits > 7 {
-        return None
-      }
-    }
-    v = v * 16 + h
-    i = i + 1
-  }
-  Some(v)
-}
-
-/// The line of `s` starting at `from` (without `\r\n`/`\n`) and the offset
-/// after it, or `None` while the line is incomplete.
-fn line_at(s : String, from : Int) -> Option[(String, Int)] {
-  let n = s.length()
-  let mut end = from
-  while end < n {
-    if s.code_unit_at(end) == 10 {
-      let cut = if end > from && s.code_unit_at(end - 1) == 13 { end - 1 } else { end }
-      return Some((s.slice(from, cut), end + 1))
-    }
-    end = end + 1
-  }
-  None
-}
-
 /// Decodes a `Transfer-Encoding: chunked` body at the start of `rest`: the body
 /// and the bytes consumed (through the trailer section). Incomplete input is
 /// `Err("incomplete chunked body")`.
 pub fn decode_chunked(rest : String) -> Result[(String, Int), String] {
   let sb = StringBuilder()
-  let mut pos = 0
-  let mut total = 0
-  while true {
-    let (line, next) = match line_at(rest, pos) {
-      Some(l) => l
-      None => return Err("incomplete chunked body")
-    }
-    let semi = line.index_of(";")
-    let size_s = if semi >= 0 { line.slice(0, semi) } else { line }
-    let size = match hex_value(size_s) {
-      Some(n) => n
-      None => return Err("invalid chunk size `" + line + "`")
-    }
-    pos = next
-    if size == 0 {
-      while true {
-        match line_at(rest, pos) {
-          Some(tl) => {
-            pos = tl.1
-            if tl.0.length() == 0 {
-              break
-            }
-          }
-          None => return Err("incomplete chunked body")
-        }
-      }
-      return Ok((sb.to_string(), pos))
-    }
-    total = total + size
-    if total > MAX_MESSAGE_BYTES {
-      return Err("chunked body too large")
-    }
-    if pos + size > rest.length() {
-      return Err("incomplete chunked body")
-    }
-    sb.write_string(rest.slice(pos, pos + size))
-    pos = pos + size
-    if pos < rest.length() && rest.code_unit_at(pos) == 13 {
-      pos = pos + 1
-    }
-    if pos >= rest.length() {
-      return Err("incomplete chunked body")
-    }
-    if rest.code_unit_at(pos) != 10 {
-      return Err("missing CRLF after chunk data")
-    }
-    pos = pos + 1
+  let st = chunked_framing_new()
+  let r = chunked_framing_feed_to(st, rest, 0, Some(sb))
+  if r == 1 {
+    return Ok((sb.to_string(), st.consumed))
   }
-  Err("incomplete chunked body")
+  if r == 0 {
+    return Err("incomplete chunked body")
+  }
+  Err(chunked_error_from(st, rest, 0, "incomplete chunked body"))
 }
 
 fn is_chunked(headers : Map[String, String]) -> Bool {
@@ -595,7 +512,8 @@ fn skip_blank_lines(buf : String) -> Int {
 }
 
 /// Incremental O(N) chunked transfer-encoding framing state machine.
-/// States: 0=SIZE_LINE, 1=DATA, 2=DATA_CRLF, 3=TRAILERS, 4=ERROR, 5=DONE.
+/// States: 0=SIZE_LINE, 1=DATA, 2=DATA_CRLF, 3=TRAILERS, 4=ERR_SIZE/META,
+/// 5=DONE, 6=ERR_TOO_LARGE, 7=ERR_DATA_CRLF.
 /// Accepts the exact same wire grammar as `decode_chunked`.
 struct ChunkedFraming {
   mut state : Int
@@ -659,7 +577,7 @@ fn chunked_framing_feed_to(
     if st.state == 5 {
       return 1
     }
-    if st.state == 4 {
+    if st.state >= 4 {
       return -1
     }
     if st.state == 1 {
@@ -713,7 +631,7 @@ fn chunked_framing_feed_to(
           if st.limit >= 0 {
             st.total_body = st.total_body + st.size_acc
             if st.total_body > st.limit {
-              st.state = 4
+              st.state = 6
               return -1
             }
           }
@@ -770,7 +688,7 @@ fn chunked_framing_feed_to(
         st.seen_cr = false
         st.hex_digits = 0
       } else {
-        st.state = 4
+        st.state = 7
         return -1
       }
     } else if st.state == 3 {
@@ -794,7 +712,7 @@ fn chunked_framing_feed_to(
   }
   if st.state == 5 {
     1
-  } else if st.state == 4 {
+  } else if st.state >= 4 {
     -1
   } else {
     0
@@ -853,16 +771,36 @@ fn head_error_message(head : String, is_request : Bool) -> String {
   }
 }
 
-fn chunked_error_message(body : String) -> String {
-  match decode_chunked(body) {
-    Err(e) =>
-    if e == "incomplete chunked body" {
-      "invalid chunked framing"
-    } else {
-      e
-    }
-    Ok(_) => "invalid chunked framing"
+fn chunked_error_from(
+  st : ChunkedFraming,
+  s : String,
+  from : Int,
+  on_incomplete : String,
+) -> String {
+  if st.state == 6 {
+    return "chunked body too large"
   }
+  if st.state == 7 {
+    return "missing CRLF after chunk data"
+  }
+  let n = s.length()
+  let mut pos = from + st.consumed - 1
+  if pos < from {
+    pos = from
+  }
+  let mut ls = pos
+  while ls > from && s.code_unit_at(ls - 1) != 10 {
+    ls = ls - 1
+  }
+  let mut le = pos
+  while le < n && s.code_unit_at(le) != 10 {
+    le = le + 1
+  }
+  if le >= n {
+    return on_incomplete
+  }
+  let cut = if le > ls && s.code_unit_at(le - 1) == 13 { le - 1 } else { le }
+  "invalid chunk size `" + s.slice(ls, cut) + "`"
 }
 
 /// Absolute end offset of the first complete message in `buf` starting at `from`,
@@ -1044,7 +982,7 @@ pub fn http_framer_feed(f : HttpFramer, chunk : String) -> HttpFrameStep {
               f.completed = true
               return HttpFrameStep::Complete(buf.slice(start, end), tail)
             } else if cf < 0 {
-              let msg = chunked_error_message(buf.slice(ba, buf.length()))
+              let msg = chunked_error_from(f.chunked, buf, ba, "invalid chunked framing")
               f.err_msg = msg
               return HttpFrameStep::Error(msg)
             }
@@ -1073,7 +1011,7 @@ pub fn http_framer_feed(f : HttpFramer, chunk : String) -> HttpFrameStep {
       return HttpFrameStep::Complete(buf.slice(f.msg_start, end), tail)
     } else if cf < 0 {
       let buf = f.sb.to_string()
-      let msg = chunked_error_message(buf.slice(f.body_at, buf.length()))
+      let msg = chunked_error_from(f.chunked, buf, f.body_at, "invalid chunked framing")
       f.err_msg = msg
       return HttpFrameStep::Error(msg)
     }
@@ -1277,54 +1215,15 @@ fn conn_advance(conn : HttpConn, next_off : Int) -> Unit {
 /// client that sends nothing, or a byte now and then: a public server uses
 /// `conn_read_request_timeout`.
 pub fn conn_read_request(w : World, conn : HttpConn) -> Result[Option[HttpRequest], String] {
-  if conn.off < conn.buf.length() {
-    let (exp, body_at) = inspect_http_framing_from(conn.buf, conn.off, true)
-    if exp >= 0 {
-      let start = skip_blank_lines_from(conn.buf, conn.off)
-      if exp - start > MAX_MESSAGE_BYTES {
-        return Err("request too large")
-      }
-      if conn.buf.length() >= exp {
-        let raw = conn.buf.slice(start, exp)
-        let req = parse_request(raw)?
-        conn_advance(conn, exp)
-        return Ok(Some(req))
-      }
-    } else if exp == -4 {
-      let start = skip_blank_lines_from(conn.buf, conn.off)
-      return Err(head_error_message(conn.buf.slice(start, body_at), true))
-    } else if exp == -2 {
-      let st = chunked_framing_new()
-      let r = chunked_framing_feed(st, conn.buf, body_at)
-      if r == 1 {
-        let start = skip_blank_lines_from(conn.buf, conn.off)
-        let end = body_at + st.consumed
-        if end - start > MAX_MESSAGE_BYTES {
-          return Err("request too large")
-        }
-        let raw = conn.buf.slice(start, end)
-        let req = parse_request(raw)?
-        conn_advance(conn, end)
-        return Ok(Some(req))
-      } else if r < 0 {
-        return Err(chunked_error_message(conn.buf.slice(body_at, conn.buf.length())))
-      }
-    }
-  }
-  match stream_http_message(w, conn.fd, conn.buf, conn.off, true)? {
-    HttpStreamResult::EofEmpty => {
-      conn.buf = ""
-      conn.off = 0
-      Ok(None)
-    }
-    HttpStreamResult::EofTruncated(_) => Err("connection closed mid-request")
-    HttpStreamResult::Complete(raw, tail) => {
+  match conn_buffered_raw(conn, true)? {
+    Some((raw, end)) => {
       let req = parse_request(raw)?
-      conn.buf = tail
-      conn.off = 0
-      Ok(Some(req))
+      conn_advance(conn, end)
+      return Ok(Some(req))
     }
+    None => ()
   }
+  conn_finish_request(conn, stream_http_message(w, conn.fd, conn.buf, conn.off, true)?)
 }
 
 /// `conn_read_request` with `timeout_ms` (`<= 0`: no limit) from the call to the
@@ -1335,8 +1234,13 @@ pub fn conn_read_request_timeout(w : World, conn : HttpConn, timeout_ms : Int) -
   if timeout_ms <= 0 {
     return conn_read_request(w, conn)
   }
-  if conn_buffered_request(conn)? is Some(req) {
-    return Ok(Some(req))
+  match conn_buffered_raw(conn, true)? {
+    Some((raw, end)) => {
+      let req = parse_request(raw)?
+      conn_advance(conn, end)
+      return Ok(Some(req))
+    }
+    None => ()
   }
   let until = clock_monotonic_us() + timeout_ms.to_int64() * 1000L
   let fd = conn.fd
@@ -1353,38 +1257,31 @@ pub fn conn_read_request_timeout(w : World, conn : HttpConn, timeout_ms : Int) -
   conn_finish_request(conn, r?)
 }
 
-fn conn_buffered_request(conn : HttpConn) -> Result[Option[HttpRequest], String] {
+fn conn_buffered_raw(conn : HttpConn, is_request : Bool) -> Result[Option[(String, Int)], String] {
   if conn.off < conn.buf.length() {
-    let (exp, body_at) = inspect_http_framing_from(conn.buf, conn.off, true)
+    let (exp, body_at) = inspect_http_framing_from(conn.buf, conn.off, is_request)
+    let start = if is_request { skip_blank_lines_from(conn.buf, conn.off) } else { conn.off }
+    let too_large = if is_request { "request too large" } else { "response too large" }
     if exp >= 0 {
-      let start = skip_blank_lines_from(conn.buf, conn.off)
       if exp - start > MAX_MESSAGE_BYTES {
-        return Err("request too large")
+        return Err(too_large)
       }
       if conn.buf.length() >= exp {
-        let raw = conn.buf.slice(start, exp)
-        let req = parse_request(raw)?
-        conn_advance(conn, exp)
-        return Ok(Some(req))
+        return Ok(Some((conn.buf.slice(start, exp), exp)))
       }
     } else if exp == -4 {
-      let start = skip_blank_lines_from(conn.buf, conn.off)
-      return Err(head_error_message(conn.buf.slice(start, body_at), true))
+      return Err(head_error_message(conn.buf.slice(start, body_at), is_request))
     } else if exp == -2 {
       let st = chunked_framing_new()
       let r = chunked_framing_feed(st, conn.buf, body_at)
       if r == 1 {
-        let start = skip_blank_lines_from(conn.buf, conn.off)
         let end = body_at + st.consumed
         if end - start > MAX_MESSAGE_BYTES {
-          return Err("request too large")
+          return Err(too_large)
         }
-        let raw = conn.buf.slice(start, end)
-        let req = parse_request(raw)?
-        conn_advance(conn, end)
-        return Ok(Some(req))
+        return Ok(Some((conn.buf.slice(start, end), end)))
       } else if r < 0 {
-        return Err(chunked_error_message(conn.buf.slice(body_at, conn.buf.length())))
+        return Err(chunked_error_from(st, conn.buf, body_at, "invalid chunked framing"))
       }
     }
   }
@@ -1411,36 +1308,13 @@ fn conn_finish_request(conn : HttpConn, res : HttpStreamResult) -> Result[Option
 /// Next response on the connection (a response without `content-length` or
 /// chunking runs until the server closes). Callers should close `conn` after any `Err`.
 pub fn conn_read_response(w : World, conn : HttpConn) -> Result[HttpResponse, String] {
-  if conn.off < conn.buf.length() {
-    let (exp, body_at) = inspect_http_framing_from(conn.buf, conn.off, false)
-    if exp >= 0 {
-      if exp - conn.off > MAX_MESSAGE_BYTES {
-        return Err("response too large")
-      }
-      if conn.buf.length() >= exp {
-        let raw = conn.buf.slice(conn.off, exp)
-        let resp = parse_response(raw)?
-        conn_advance(conn, exp)
-        return Ok(resp)
-      }
-    } else if exp == -4 {
-      return Err(head_error_message(conn.buf.slice(conn.off, body_at), false))
-    } else if exp == -2 {
-      let st = chunked_framing_new()
-      let r = chunked_framing_feed(st, conn.buf, body_at)
-      if r == 1 {
-        let end = body_at + st.consumed
-        if end - conn.off > MAX_MESSAGE_BYTES {
-          return Err("response too large")
-        }
-        let raw = conn.buf.slice(conn.off, end)
-        let resp = parse_response(raw)?
-        conn_advance(conn, end)
-        return Ok(resp)
-      } else if r < 0 {
-        return Err(chunked_error_message(conn.buf.slice(body_at, conn.buf.length())))
-      }
+  match conn_buffered_raw(conn, false)? {
+    Some((raw, end)) => {
+      let resp = parse_response(raw)?
+      conn_advance(conn, end)
+      return Ok(resp)
     }
+    None => ()
   }
   match stream_http_message(w, conn.fd, conn.buf, conn.off, false)? {
     HttpStreamResult::EofEmpty => Err("connection closed before response")

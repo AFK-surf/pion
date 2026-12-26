@@ -186,6 +186,13 @@ test "chunked transfer-encoding responses" {
     "incomplete chunked body", "truncated chunk")
   assert(resp_err("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabcX\r\n0\r\n\r\n") ==
     "missing CRLF after chunk data", "chunk overrun")
+  assert(decode_chunked("zz") == Err("incomplete chunked body"), "unterminated invalid size")
+  assert(decode_chunked("3\r\nabc\r\nzz") == Err("incomplete chunked body"), "unterminated second size")
+  assert(decode_chunked("5\r\nhello\r\n\r\n") == Err("invalid chunk size ``"), "empty chunk size line")
+  assert(decode_chunked("\r\r\n") == Err("invalid chunk size `\r`"), "double-CR size line")
+  assert(decode_chunked("10000005\r\n") == Err("invalid chunk size `10000005`"), "8 sig hex digits msg")
+  assert(decode_chunked("1\r\nX\r\n800001\r\n") == Err("chunked body too large"), "oversized chunked body")
+  assert(decode_chunked("3\r\nabc\rX") == Err("missing CRLF after chunk data"), "bad CR terminator")
   match decode_chunked("4\r\nWiki\r\n0\r\n\r\nREST") {
     Ok(r) => { assert(r.0 == "Wiki" && r.1 == 14, "decode_chunked consumed " + r.1.to_string()) }
     Err(e) => { assert(false, e) }
@@ -369,6 +376,40 @@ test "HttpFramer streaming, pipelined stop, EOF modes, and bounds" {
     si = si + 1
   }
   assert(smug_errored, "1-byte framer must error on leading CR chunk")
+
+  // Multi-chunk framer error classification matches decode_chunked across calls.
+  let f_mc_sz = http_framer_new(true)
+  assert(
+    http_framer_feed(f_mc_sz, "POST /a HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n") ==
+    HttpFrameStep::NeedMore,
+    "multi-chunk prefix waits",
+  )
+  assert(
+    http_framer_feed(f_mc_sz, "zz\r\n") == HttpFrameStep::Error("invalid chunk size `zz`"),
+    "multi-chunk bad size error",
+  )
+  let f_mc_inc = http_framer_new(true)
+  assert(
+    http_framer_feed(f_mc_inc, "POST /a HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nzz") ==
+    HttpFrameStep::Error("invalid chunked framing"),
+    "unterminated bad size in framer",
+  )
+  let f_mc_crlf = http_framer_new(true)
+  assert(
+    http_framer_feed(f_mc_crlf, "POST /a HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc") ==
+    HttpFrameStep::NeedMore,
+    "multi-chunk data waits",
+  )
+  assert(
+    http_framer_feed(f_mc_crlf, "\rX") == HttpFrameStep::Error("missing CRLF after chunk data"),
+    "multi-chunk bad terminator",
+  )
+  let f_mc_big = http_framer_new(true)
+  assert(
+    http_framer_feed(f_mc_big, "POST /a HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n800001\r\n") ==
+    HttpFrameStep::Error("chunked body too large"),
+    "framer oversized chunked body",
+  )
 
   // Double-CR trailer line `\r\r\n` is NOT an empty trailer line (matches decode_chunked line_at).
   let st_cr = chunked_framing_new()
