@@ -34,7 +34,6 @@ if (!lean.includes(def.trim())) { console.error("FAIL: site/data/code/clamp.lean
 
 for f in \
   index.html \
-  styles.css \
   site.mjs \
   _headers \
   _redirects \

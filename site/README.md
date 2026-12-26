@@ -34,18 +34,17 @@ One near-white ground, one weight of one typeface, four columns. The first colum
 
 One colour, the brand's blue (`--blue`): Pion's own row in the race and column in the table, keywords in code, focus, selected text, and a detail in a product's drawing. Everything else is gray.
 
-What moves, for the most part on `cubic-bezier(.65, 0, .35, 1)`, and none of it under `prefers-reduced-motion`:
+Nothing comes in: the page is there as it opens and as it is read down. What moves, for the most part on `cubic-bezier(.65, 0, .35, 1)`, and none of it under `prefers-reduced-motion`:
 
-- the title settles and its second half fades to gray, and lines are drawn as they scroll in (CSS scroll-driven animation);
 - the race plays five copies of a 50,000-line project being built, at the speed it was measured;
 - a product or a piece of code is uncovered over the last one;
-- the components of Invar UI come over their picture, and a change of language crossfades.
+- a change of language crossfades.
 
 ## Where things are
 
 - `web/index.html`: the page's template. An element holds its English; `data-zh` holds its Chinese.
 - `web/styles.css`, `web/site.mjs`: the style, and the script for language, the race, the lists, the components and copying.
-- `src/main.pion`: fills `__NAME__` in the template (one left over fails the build), and writes `_headers` and `_redirects`. The style and the script are asked for with `?v=<hash>`, so they may be cached for good.
+- `src/main.pion`: fills `__NAME__` in the template (one left over fails the build), and writes `_headers` and `_redirects`. The style is written into the page, so that its first paint waits for one answer; the script is asked for with `?v=<hash>`, so it may be cached for good.
 - `src/figures.pion`: the race and the table, from `../benchmarks/results/{ci-loop.linux-x86_64,v2-sizes.darwin-arm64,classic.linux-x86_64}.json` and `data/builds.json` (the 50,000-line builds, as the root README tells them). A source that lacks a figure fails the build.
 - `src/showcase.pion`: the products in `data/showcase.json`.
 - `src/code.pion`, `data/code/`: the code on the page, and what the compiler answers to `race.pion` (`pionc check --json`) and `clamp.pion` (`pionc extract-lean`). `run_e2e.sh` asks this compiler again and compares.
