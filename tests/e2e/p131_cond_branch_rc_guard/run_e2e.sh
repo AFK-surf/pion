@@ -7,7 +7,8 @@
 # with String fields, StrView over a fresh String, a left operand that
 # leaves itself, handles that an earlier `is` of the condition bound, `?` on an
 # `Option[Unit]`, results returned from within a loop, `match` arms that write
-# over the place they took a value from, and arms whose guard only compares.
+# over the place they took a value from, arms whose guard only compares, and
+# last steps of a function that write over the place they read.
 # For dev and --release, each build in its own empty PION_CACHE_DIR: exact
 # stdout, exit status 0 and empty stderr natively, with an AddressSanitizer
 # runtime (LeakSanitizer on Linux) and on Wasm32.
