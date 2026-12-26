@@ -38,6 +38,25 @@ fn reg_borrow(st : RegionState, r : Int) -> Int {
 }
 
 ///|
+/// Locks whose guarded value node `id` may hold a part of, also in a function that a closure is given.
+fn reg_holds(st : RegionState, id : Int) -> Int {
+  st.nodes[id].borrow_lock_mask | st.nodes[id].given_lock_mask
+}
+
+///|
+/// Reports that node `id`, of the type `found`, would take part of a guarded value out of the lock.
+fn region_out_err(tc : TypeChecker, st : RegionState, sp : Span, id : Int, found : String) -> Unit {
+  tc_err(
+    tc, sp, "E_NOT_SEND", "cannot store this non-Send value from a Mutex callback outside the lock", "Send", found,
+    if (st.nodes[id].given_lock_mask & st.nodes[id].borrow_lock_mask.lnot() & st.active_locks) != 0 {
+      "a function that a closure is given may hold part of the guarded value: call it before the lock is released, or write the closure that keeps it before the lock is taken"
+    } else {
+      "store only Send data from the guarded value, such as a scalar, Send field or immutable snapshot"
+    },
+  )
+}
+
+///|
 /// The bodies of the closures that code given `roots` can call.
 fn reg_bodies(st : RegionState, roots : Array[Int]) -> Array[RegBlock] {
   let out : Array[RegBlock] = []
@@ -138,33 +157,26 @@ fn region_redo(tc : TypeChecker, env : Env, st : RegionState, i : Int) -> Int {
 }
 
 ///|
+/// `dst`, the result of the call at `sp`, may hold each of `from`.
+fn region_give_ret(tc : TypeChecker, st : RegionState, dst : Int, from : Array[Int], sp : Span, found : String) -> Unit {
+  let outside = dst / 8 == reg_outside(st) / 8
+  let mut bad = -1
+  for r in from {
+    let ok = if outside { (reg_holds(st, r / 8) & st.active_locks) == 0 } else { reg_edge(st, dst, reg_part(r)) }
+    if !ok && bad < 0 { bad = r / 8 }
+  }
+  let before = tc.diagnostics.length()
+  region_debts(tc, st, sp)
+  if bad >= 0 && tc.diagnostics.length() == before { region_out_err(tc, st, sp, bad, found) }
+}
+
+///|
 /// Connects results of closures reachable from `roots` to `ret`.
 fn region_run_ret(tc : TypeChecker, st : RegionState, roots : Array[Int], ret : Option[Int], sp : Span) -> Unit {
   if ret is Some(dst) {
-    let mut ok = true
-    let outside = dst / 8 == reg_outside(st) / 8
-    for r in roots {
-      for x in reg_returns(st, r) {
-        if outside {
-          if reg_borrow(st, x) != 0 { ok = false }
-        } else {
-          ok = reg_edge(st, dst, reg_part(x)) && ok
-        }
-      }
-    }
-    let before = tc.diagnostics.length()
-    region_debts(tc, st, sp)
-    if !ok && tc.diagnostics.length() == before {
-      tc_err(
-        tc,
-        sp,
-        "E_NOT_SEND",
-        "cannot store this non-Send value from a Mutex callback outside the lock",
-        "Send",
-        "non-Send",
-        "store only Send data from the guarded value, such as a scalar, Send field or immutable snapshot",
-      )
-    }
+    let from : Array[Int] = []
+    for r in roots { for x in reg_returns(st, r) { from.push(x) } }
+    region_give_ret(tc, st, dst, from, sp, "non-Send")
   }
 }
 

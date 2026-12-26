@@ -399,23 +399,25 @@ fn reg_owners(st : RegionState, r : Int) -> Int {
 
 ///|
 /// Whether the call `c` is given, or is of, a value that may reach any object outside the lock
-/// and keep any that it gets there. What is part of a guarded value does not: `check_mutex_value`
-/// let nothing in that could.
-fn region_call_open(tc : TypeChecker, st : RegionState, c : RegCall) -> Bool {
+/// and keep any that it gets there: the index of that argument, the number of arguments if it is
+/// another value or not the only one, or `-1`. What is part of a guarded value does not:
+/// `check_mutex_value` let nothing in that could.
+fn region_call_open(tc : TypeChecker, st : RegionState, c : RegCall) -> Int {
   match c.callee {
-    Some(f) if reg_owners(st, f) == 0 && !reg_known_fn(tc, st, f) => return true
-    None if c.kind is RcValue(_) => return true
+    Some(f) if reg_owners(st, f) == 0 && !reg_known_fn(tc, st, f) => return c.refs.length()
+    None if c.kind is RcValue(_) => return c.refs.length()
     _ => ()
   }
-  for ref in c.refs {
-    match ref {
+  let mut open = -1
+  for i in 0..<c.refs.length() {
+    match c.refs[i] {
       Some(v) if reg_holds_fn(tc, st, v.ty) && !(v.ty is TFn(_, _) && reg_known_fn(tc, st, v.at)) => {
-        if reg_owners(st, v.at) == 0 { return true }
+        if reg_owners(st, v.at) == 0 { open = if open < 0 { i } else { c.refs.length() } }
       }
       _ => ()
     }
   }
-  false
+  open
 }
 
 ///|
@@ -438,8 +440,11 @@ fn region_call_set(tc : TypeChecker, st : RegionState, c : RegCall, open : Bool)
 }
 
 ///|
-/// The callee may store what argument `i` reaches in all else it reaches.
-fn region_call_links(tc : TypeChecker, env : Env, st : RegionState, c : RegCall, sets : Array[Array[RegSeen]], i : Int) -> Bool {
+/// The callee may store what argument `i` reaches in all else it reaches. `alone`: only that
+/// argument, a function, makes the call open (`region_call_open`), and it does not get itself.
+fn region_call_links(
+  tc : TypeChecker, env : Env, st : RegionState, c : RegCall, sets : Array[Array[RegSeen]], i : Int, alone : Bool,
+) -> Bool {
   let mut value = c.e
   let mut t = c.t
   let mut own = 0
@@ -458,7 +463,7 @@ fn region_call_links(tc : TypeChecker, env : Env, st : RegionState, c : RegCall,
     for j in 0..<sets.length() {
       // What a closure parameter holds of a guarded value is a debt of the closure: every call
       // of it passes part of that value (`region_debts`).
-      if j == i && y.root && st.nodes[id].param_mask != 0L { continue }
+      if y.root && ((j == i && st.nodes[id].param_mask != 0L) || (alone && j == c.args.length())) { continue }
       let into : Array[Int] = []
       let mut locks = 0
       for x in sets[j] {
@@ -487,7 +492,8 @@ fn reg_captured(st : RegionState, r : Int, out : Array[Int]) -> Unit {
     if seen.contains(id) { continue }
     seen.set(id, true)
     let n = st.nodes[id]
-    if n.clo >= 0 { continue }
+    // What `k()` returns for a parameter `k` is from outside, or is what `reg_returns` adds.
+    if n.clo >= 0 || n.fn_param { continue }
     if (n.owner_mask & st.active_locks) == 0 && (n.link || n.clo == REG_CLO_UNKNOWN) {
       for x in n.children { if n.link { work.push(x) } else { out.push(x * 8) } }
     } else {
@@ -508,7 +514,8 @@ fn region_args_at(tc : TypeChecker, env : Env, st : RegionState, call : RegCall,
   // What the arguments hold before the call: it may leave a guarded value in a new one.
   let held : Array[Int] = []
   for r in refs { held.push(match r { Some(v) => reg_borrow(st, v.at); None => 0 }) }
-  let open = region_call_open(tc, st, call)
+  let open_by = region_call_open(tc, st, call)
+  let open = open_by >= 0
   // The locks whose values it may be given: one that is part of a guarded value may have the
   // rest of that value.
   let safe = if open {
@@ -522,8 +529,15 @@ fn region_args_at(tc : TypeChecker, env : Env, st : RegionState, call : RegCall,
     }
   }
   let kept = region_feed(tc, env, st, args, refs, open, c, e)
+  // A closure written before a lock was taken is like any other function to what that guards.
+  let mut checked = -1
   match kept {
-    Some(k) => { for q in k.clos { if !call.clos.contains(q) { call.clos.push(q) } } }
+    Some(k) => {
+      for q in k.clos {
+        checked = checked & st.nodes[st.clos[q].node].clo_locks
+        if !call.clos.contains(q) { call.clos.push(q) }
+      }
+    }
     None => ()
   }
   // All of the set before any of these stores: what another argument brings along has a type
@@ -534,7 +548,8 @@ fn region_args_at(tc : TypeChecker, env : Env, st : RegionState, call : RegCall,
     return Some(reg_new(st))
   }
   for i in 0..<sets.length() {
-    if i < args.length() && (held[i] & safe.lnot()) != 0 {
+    let given = if i < args.length() && refs[i] is Some(v) { reg_holds(st, v.at / 8) & st.active_locks } else { 0 }
+    if i < args.length() && ((held[i] & safe.lnot()) | (given & checked.lnot())) != 0 {
       tc_err(
         tc,
         expr_span(args[i]),
@@ -546,7 +561,8 @@ fn region_args_at(tc : TypeChecker, env : Env, st : RegionState, call : RegCall,
       )
       return Some(reg_new(st))
     }
-    if !region_call_links(tc, env, st, call, sets, i) { return Some(reg_new(st)) }
+    let alone = open_by == i && i < args.length() && refs[i] is Some(v) && v.ty is TFn(_, _)
+    if !region_call_links(tc, env, st, call, sets, i, alone) { return Some(reg_new(st)) }
   }
   for set in sets {
     for x in set {
@@ -593,30 +609,7 @@ fn region_args_at(tc : TypeChecker, env : Env, st : RegionState, call : RegCall,
   }
   if kind is RcValue(_) && open { shared.push(reg_outside(st)) }
   if st.now >= 0 {
-    if call.ret is Some(ret) {
-      let mut ok = true
-      let outside = ret / 8 == reg_outside(st) / 8
-      for r in shared {
-        if outside {
-          if reg_borrow(st, r) != 0 { ok = false }
-        } else {
-          ok = reg_edge(st, ret, reg_part(r)) && ok
-        }
-      }
-      let before = tc.diagnostics.length()
-      region_debts(tc, st, expr_span(e))
-      if !ok && tc.diagnostics.length() == before {
-        tc_err(
-          tc,
-          expr_span(e),
-          "E_NOT_SEND",
-          "cannot store this non-Send value from a Mutex callback outside the lock",
-          "Send",
-          ty_to_string(t),
-          "store only Send data from the guarded value, such as a scalar, Send field or immutable snapshot",
-        )
-      }
-    }
+    if call.ret is Some(ret) { region_give_ret(tc, st, ret, shared, expr_span(e), ty_to_string(t)) }
     return call.ret
   }
   // A function in the result need not be one that the call was given, and may capture any argument.
@@ -627,7 +620,7 @@ fn region_args_at(tc : TypeChecker, env : Env, st : RegionState, call : RegCall,
   }
   let ret = region_result(st, shared, fresh)
   call.ret = Some(ret)
-  call.had = st.nodes[ret / 8].borrow_lock_mask & st.active_locks
+  call.had = reg_holds(st, ret / 8) & st.active_locks
   Some(ret)
 }
 
@@ -663,7 +656,7 @@ fn region_ask_calls(tc : TypeChecker, st : RegionState, locks : Int) -> Unit {
     let sp = expr_span(c.e)
     let asks : Array[MgLockAsk] = []
     for s in c.seen {
-      if (st.nodes[s.0].borrow_lock_mask & locks) == 0 || c.asked.contains(s.1) { continue }
+      if (reg_holds(st, s.0) & locks) == 0 || c.asked.contains(s.1) { continue }
       c.asked.push(s.1)
       match c.refs[s.1] { Some(v) => asks.push(MgLockAsk::{ ty: v.ty, at: sp, kind: MgAskKeep }); None => () }
     }
@@ -679,7 +672,7 @@ fn region_ask_calls(tc : TypeChecker, st : RegionState, locks : Int) -> Unit {
         }
       }
     }
-    let made = match c.ret { Some(r) => (st.nodes[r / 8].borrow_lock_mask & c.had.lnot() & locks) != 0; None => false }
+    let made = match c.ret { Some(r) => (reg_holds(st, r / 8) & c.had.lnot() & locks) != 0; None => false }
     if asks.length() + taken.length() == 0 && !made { continue }
     let key = span_idx_intern_base(tc.span_idx, sp)
     let entry = match mg_lock_call_at(tc, key) {
