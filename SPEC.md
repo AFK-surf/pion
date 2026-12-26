@@ -1248,7 +1248,8 @@ bench "bench name" {
     in a plain `if` / `while` / `guard` condition it is released before the branch runs, and when `e is P` fails, the temporaries of `e` and everything earlier patterns of the `&&` chain bound are released before the `else` branch runs.
     This covers every value that may keep a `Strong` alive: types that contain one, and closures, `dyn Trait` values and type parameters, which may hide one.
     The step of a C-style `for` still runs before the locals of the body are released.
-    In a package that uses the handles or imports one that does, a type argument that may keep a `Strong` alive gets `_ZH` before its tag in the instance name (`observe__mono__ZH_ZD`), so neither a canonical class nor a weak instance of the same name built by another package mixes bodies with and without these release points.
+    In a package that uses the handles or imports one that does, the name of a generic instance starts its type arguments with `_ZG` (`observe__mono__ZG_Int`), since its body may hold closures and temporaries of its own: a weak instance of the same name built by another package never mixes bodies with and without these release points.
+    There a type argument that may keep a `Strong` alive also gets `_ZH` before its tag (`observe__mono__ZG__ZH_ZD`), so no canonical class mixes them either.
     Packages that neither use the handles nor import a package that does are compiled exactly as if they did not exist;
     `.pionsig`, `.pionstub` and the per-file stubs of incremental builds record the use as a `// @pion-uses-handles <mask>` comment line.
   - Both types are `!Send`, and since every handle of a cell reads the same unsynchronized block, `move` does not lift that (`E_NOT_SEND`):
