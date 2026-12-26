@@ -2110,6 +2110,44 @@ jobs:
           "$($p.Id)" | Set-Content -NoNewline -Encoding ascii (Join-Path $t 'checkout.pid')
           "checkout started in the background (Windows PID $($p.Id))"
 
+      # The MSYS2 shell runs emulated here, and the image's runtime can lose it. Since Cygwin 3.6.4 a
+      # signal (every child that ends sends one) is delivered by single-stepping the thread; when the
+      # step takes longer than 10 ms the shell dies without a word (0x80000004 or a fault) or hangs,
+      # and whoever started it may even read exit code 0 (git-for-windows/git#6595,
+      # git-for-windows/msys2-runtime#151). 3.6.3 is the last one without that, with the same API
+      # (0.357). On this runner 43 of 46 busy shells were lost with 3.6.12, each to a few hundred
+      # signals, and none of 72 with 3.6.3 to 761,264.
+      # It comes before every MSYS2 program, so nothing has the library open, and it fails open: the
+      # image's own stays. Remove it once the image has a runtime with the fix.
+      - name: Put in the last MSYS2 runtime that does not lose shells (3.6.3)
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          $dll = 'C:\msys64\usr\bin\msys-2.0.dll'
+          $file = 'msys2-runtime-3.6.3-6-x86_64.pkg.tar.zst'
+          $sha = '175db3ccb64040363825a3e6c756095f9d279df70d88a190402640a25a29ed4c'
+          $tmp = 'C:\msys64\tmp\runtime' # on the drive of $dll: Replace renames
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          try {
+            $was = (Get-Item $dll).VersionInfo.ProductVersion
+            if ($was -notlike '3.6.*') { throw "the image has $was now, which this step does not know" }
+            New-Item -ItemType Directory -Force $tmp | Out-Null
+            $ok = $false
+            foreach ($server in 'repo.msys2.org', 'mirror.msys2.org') {
+              C:\Windows\System32\curl.exe -fsSL --connect-timeout 5 --max-time 10 -o "$tmp\$file" "https://$server/msys/x86_64/$file"
+              $ok = $LASTEXITCODE -eq 0 -and (Get-FileHash "$tmp\$file").Hash -eq $sha
+              if ($ok) { break }
+            }
+            if (-not $ok) { throw "no server gave $file with its SHA-256" }
+            C:\Windows\System32\tar.exe -xf "$tmp\$file" -C $tmp usr/bin/msys-2.0.dll
+            if ($LASTEXITCODE -ne 0) { throw "tar failed ($LASTEXITCODE)" }
+            [IO.File]::Replace("$tmp\usr\bin\msys-2.0.dll", $dll, "$dll.image")
+            "MSYS2 runtime: $((Get-Item $dll).VersionInfo.ProductVersion) in place of $was ($($sw.ElapsedMilliseconds) ms)"
+          } catch {
+            "::warning title=MSYS2 runtime::The image's own stays, whose shells may die with 0x80000004: $($_.Exception.Message)"
+          }
+          exit 0 # else the step ends with what curl or tar returned
+
       - uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2
         with:
           msystem: CLANGARM64
@@ -2130,9 +2168,8 @@ jobs:
           restore-keys: |
             msys2-clangarm64-v1-clang
 
-      # In native PowerShell, not `msys2 {0}`: the MSYS2 bash (x64, emulated here) can die without
-      # a word with 0x80000004 when child processes exit, most likely when many do on a busy
-      # machine (git-for-windows/git#6595). No MSYS2 shell runs here, except inside pacman when a
+      # In native PowerShell, not `msys2 {0}`: with the image's own runtime (see above) that shell can
+      # die when many children end on a busy machine. None runs here, except inside pacman when a
       # package is missing.
       - name: Ensure CLANGARM64 toolchain (clang, lld, llvm-tools, gzip, diffutils)
         shell: pwsh
