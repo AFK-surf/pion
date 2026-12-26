@@ -43,6 +43,58 @@ fn drv_cstub_scan_skip_blanks(b : Bytes, i : Int, step : Int) -> Int {
 }
 
 ///|
+/// Skips horizontal blanks and non-nested `/* ... */` block comments (matching
+/// C translation phase 3, where the first `*/` closes a comment even if `/*`
+/// appears inside it). Returns `-1` on an unclosed `/*` comment.
+fn drv_cstub_scan_skip_fwd(b : Bytes, i : Int) -> Int {
+  let n = b.length()
+  let mut p = i
+  while p < n {
+    let c = drv_cstub_scan_at(b, p)
+    if drv_cstub_scan_is_blank(c) {
+      p = p + 1
+    } else if c == 47 && drv_cstub_scan_at(b, p + 1) == 42 {
+      let close = simd_find_bytes(b, p + 2, n, "*/".to_bytes())
+      if close < 0 {
+        return -1
+      }
+      p = close + 2
+    } else {
+      break
+    }
+  }
+  p
+}
+
+///|
+/// Parses a preprocessor `#` or `%:` directive starting just after its
+/// introducer, recording literal `#include` / `#include_next` / `#import`
+/// operands (or setting `scan.computed`) across non-nested block comments.
+fn drv_cstub_scan_directive_at(b : Bytes, after_hash : Int, scan : DrvCstubScan) -> Unit {
+  let q = drv_cstub_scan_skip_fwd(b, after_hash)
+  if q < 0 {
+    scan.computed = true
+    return
+  }
+  let w = drv_cstub_scan_word_at(b, q)
+  if w != "include" && w != "include_next" && w != "import" {
+    return
+  }
+  let arg = drv_cstub_scan_skip_fwd(b, q + w.length())
+  if arg < 0 {
+    scan.computed = true
+    return
+  }
+  match drv_cstub_scan_literal(b, arg) {
+    Some(l) => scan.includes.push(l)
+    None => {
+      let c = drv_cstub_scan_at(b, arg)
+      scan.computed = scan.computed || drv_cstub_scan_is_word(c) || c == 47
+    }
+  }
+}
+
+///|
 /// `"name"` or `<name>` at `i`, closed on the same line.
 fn drv_cstub_scan_literal(b : Bytes, i : Int) -> Option[(String, Bool)] {
   let open = drv_cstub_scan_at(b, i)
@@ -520,12 +572,17 @@ fn drv_cstub_scan_source(raw : Bytes) -> DrvCstubScan {
   let scan = DrvCstubScan::{ text: b, reason: "", asm: false, includes: [], computed: false, has_includes: [], aliases: [] }
   let n = b.length()
   let has = fn(word : String) -> Bool { simd_find_bytes(b, 0, n, word.to_bytes()) >= 0 }
-  // A trigraph backslash, `#embed`, and pragmas that name a file.
+  // Trigraph line splice / `#`, `#embed`, and pragmas that name a file.
   if has("??/") ||
+  has("??=") ||
   drv_cstub_scan_has_directive(b, "#", "embed") ||
   drv_cstub_scan_has_directive(b, "GCC", "dependency") ||
   has("include_alias") {
     scan.reason = "directive"
+    return scan
+  }
+  if has("__TIMESTAMP__") {
+    scan.reason = "timestamp"
     return scan
   }
   // `__has_embed`, `__has_include_next`, and a name that is put together.
@@ -551,23 +608,21 @@ fn drv_cstub_scan_source(raw : Bytes) -> DrvCstubScan {
     scan.reason = "has_include"
     return scan
   }
-  let needle = "include".to_bytes()
-  p = simd_find_bytes(b, 0, n, needle)
+  let hash_needle = "#".to_bytes()
+  p = simd_find_bytes(b, 0, n, hash_needle)
   while p >= 0 {
-    if drv_cstub_scan_at(b, drv_cstub_scan_skip_blanks(b, p - 1, -1)) == 35 {
-      let mut e = p + 7
-      if drv_cstub_scan_at(b, e) == 95 {
-        e = e + 5 // `include_next`
-      }
-      match drv_cstub_scan_literal(b, drv_cstub_scan_skip_blanks(b, e, 1)) {
-        Some(l) => scan.includes.push(l)
-        None => {
-          let c = drv_cstub_scan_at(b, drv_cstub_scan_skip_blanks(b, e, 1))
-          scan.computed = scan.computed || drv_cstub_scan_is_word(c) || c == 47
-        }
-      }
+    if drv_cstub_scan_at(b, p + 1) == 35 {
+      p = simd_find_bytes(b, p + 2, n, hash_needle)
+      continue
     }
-    p = simd_find_bytes(b, p + 7, n, needle)
+    drv_cstub_scan_directive_at(b, p + 1, scan)
+    p = simd_find_bytes(b, p + 1, n, hash_needle)
+  }
+  let dig_needle = "%:".to_bytes()
+  p = simd_find_bytes(b, 0, n, dig_needle)
+  while p >= 0 {
+    drv_cstub_scan_directive_at(b, p + 2, scan)
+    p = simd_find_bytes(b, p + 2, n, dig_needle)
   }
   scan.asm = drv_cstub_scan_has_asm(b)
   scan
@@ -755,7 +810,8 @@ fn drv_cstub_asm_hides_input(world : World, src : String, argv : Array[String], 
 
 ///|
 /// Whether a compile flag is known to read no file that the depfile leaves
-/// out, and to add no header directory but `-I`, `-isystem` and `-iquote`:
+/// out, and to add no header directory but `-I`, `-isystem`, `-iquote` and
+/// `-idirafter`:
 /// how many arguments it takes, itself included, or 0.
 fn drv_cstub_known_flag(fl : String, is_cl : Bool) -> Int {
   let any = fn(s : String, pre : Array[String]) -> Bool {
@@ -768,6 +824,9 @@ fn drv_cstub_known_flag(fl : String, is_cl : Bool) -> Int {
   }
   if is_cl && (drv_starts_with(fl, "/") || drv_starts_with(fl, "-")) {
     let s = slice_str(fl, 1, fl.length())
+    if drv_starts_with(s, "idirafter") {
+      return 0
+    }
     match s {
       "I" | "D" | "U" => return 2
       "c" | "J" | "TC" | "TP" | "MT" | "MD" | "MTd" | "MDd" | "Z7" | "Zi" | "Zl" | "nologo" | "utf-8" | "bigobj" | "sdl" | "Brepro" | "Qpar" =>
@@ -778,7 +837,7 @@ fn drv_cstub_known_flag(fl : String, is_cl : Bool) -> Int {
       // Header directories and macros are only read from flags that are not
       // wrapped: `/I`, `/D`.
       let inner = slice_str(s, 6, s.length())
-      return if !any(inner, ["-I", "-isystem", "-iquote", "-D", "-U"]) && drv_cstub_known_flag(inner, false) == 1 { 1 } else { 0 }
+      return if !any(inner, ["-I", "-isystem", "-iquote", "-idirafter", "-D", "-U"]) && drv_cstub_known_flag(inner, false) == 1 { 1 } else { 0 }
     }
     if any(
       s,
@@ -795,7 +854,7 @@ fn drv_cstub_known_flag(fl : String, is_cl : Bool) -> Int {
     }
   }
   match fl {
-    "-I" | "-isystem" | "-iquote" | "-include" | "-imacros" | "-D" | "-U" | "-arch" | "-target" | "--param" => return 2
+    "-I" | "-isystem" | "-iquote" | "-idirafter" | "-include" | "-imacros" | "-D" | "-U" | "-arch" | "-target" | "--param" => return 2
     "-c" | "-w" | "-ansi" | "-pipe" | "-pthread" | "-undef" | "-nostdinc" | "-nostdinc++" |
     "-no-canonical-prefixes" | "-Qunused-arguments" | "-traditional-cpp" => return 1
     _ => ()
@@ -840,7 +899,7 @@ fn drv_cstub_known_flag(fl : String, is_cl : Bool) -> Int {
   if drv_starts_with(fl, "-m") {
     return if fl == "-mllvm" || simd_find_str(fl, 0, fl.length(), "/") >= 0 { 0 } else { 1 }
   }
-  if any(fl, ["-I", "-isystem", "-iquote", "-D", "-U", "-O", "-g", "-std=", "-stdlib=", "--target=", "--param=", "-W", "-pedantic", "-l", "-L"]) {
+  if any(fl, ["-I", "-isystem", "-iquote", "-idirafter", "-D", "-U", "-O", "-g", "-std=", "-stdlib=", "--target=", "--param=", "-W", "-pedantic", "-l", "-L"]) {
     1
   } else {
     0
@@ -861,11 +920,21 @@ fn drv_cstub_unknown_flag(argv : Array[String], own_argc : Int, is_cl : Bool, de
       continue
     }
     if own && (fl == "-isysroot" || fl == "--sysroot") {
+      if i + 1 < argv.length() - 2 && drv_starts_with(argv[i + 1], "@") {
+        return argv[i + 1]
+      }
       i = i + 2
       continue
     }
     let n = drv_cstub_known_flag(fl, is_cl)
     if n == 0 || i + n > argv.length() - 2 {
+      return fl
+    }
+    if n == 2 && drv_starts_with(argv[i + 1], "@") {
+      return argv[i + 1]
+    }
+    if (fl == "-idirafter" && !drv_is_host_abs_path(argv[i + 1])) ||
+    (drv_starts_with(fl, "-idirafter") && fl.length() > 10 && !drv_is_host_abs_path(slice_str(fl, 10, fl.length()))) {
       return fl
     }
     let add = fn(d : String) -> Unit {
@@ -929,13 +998,13 @@ fn drv_cstub_ask_search(
     let fl = argv_head[i]
     let body = if clang_cl && drv_starts_with(fl, "/") { "-" + slice_str(fl, 1, fl.length()) } else { fl }
     let two = body == "-D" || body == "-U" || body == "-include" || body == "-imacros"
-    let dir_two = body == "-I" || body == "-isystem" || body == "-iquote"
+    let dir_two = body == "-I" || body == "-isystem" || body == "-iquote" || body == "-idirafter"
     if two || (clean && dir_two) {
       i = i + 1
     } else if i > 0 &&
     (drv_starts_with(body, "-D") ||
       drv_starts_with(body, "-U") ||
-      (clean && (drv_starts_with(body, "-I") || drv_starts_with(body, "-isystem") || drv_starts_with(body, "-iquote")))) {
+      (clean && (drv_starts_with(body, "-I") || drv_starts_with(body, "-isystem") || drv_starts_with(body, "-iquote") || drv_starts_with(body, "-idirafter")))) {
       ()
     } else {
       argv.push(fl)
@@ -1135,6 +1204,603 @@ fn drv_cstub_hidden_tag() -> String {
 }
 
 ///|
+/// Whether `cc_head` (skipping the executable) or `flags` carries a debug flag
+/// that can embed the compilation working directory (`DW_AT_comp_dir`, COFF
+/// debug paths) in the object.
+fn drv_cstub_has_debug_flag(cc_head : Array[String], flags : Array[String]) -> Bool {
+  let is_dbg = fn(fl : String) -> Bool {
+    (fl != "-g0" && drv_starts_with(fl, "-g")) ||
+    fl == "/Z7" || fl == "/Zi" || fl == "-Z7" || fl == "-Zi" ||
+    ((drv_starts_with(fl, "/clang:-g") || drv_starts_with(fl, "-clang:-g")) &&
+      fl != "/clang:-g0" && fl != "-clang:-g0")
+  }
+  let mut i = 1
+  while i < cc_head.length() {
+    if is_dbg(cc_head[i]) {
+      return true
+    }
+    i = i + 1
+  }
+  for fl in flags {
+    if is_dbg(fl) {
+      return true
+    }
+  }
+  false
+}
+
+///|
+/// Whether `cc_head` (skipping the executable) or `flags` reference a
+/// relative (or empty) header-search path that depends on cwd.
+fn drv_cstub_args_have_rel_search(cc_head : Array[String], flags : Array[String]) -> Bool {
+  let check_args = fn(args : Array[String], start : Int) -> Bool {
+    let mut i = start
+    while i < args.length() {
+      let fl = args[i]
+      if fl == "-I" || fl == "/I" || fl == "-isystem" || fl == "-iquote" || fl == "-idirafter" || fl == "-include" || fl == "-imacros" || fl == "-isysroot" || fl == "--sysroot" {
+        if i + 1 >= args.length() || !drv_is_host_abs_path(args[i + 1]) {
+          return true
+        }
+        i = i + 2
+        continue
+      }
+      match drv_cstub_inc_flag_split(fl) {
+        Some((_, dir)) => if !drv_is_host_abs_path(dir) { return true }
+        None =>
+        if drv_starts_with(fl, "-include") && fl.length() > 8 && !drv_starts_with(fl, "-include-") {
+          if !drv_is_host_abs_path(slice_str(fl, 8, fl.length())) { return true }
+        } else if drv_starts_with(fl, "-imacros") && fl.length() > 8 {
+          if !drv_is_host_abs_path(slice_str(fl, 8, fl.length())) { return true }
+        } else if drv_starts_with(fl, "--sysroot=") {
+          if !drv_is_host_abs_path(slice_str(fl, 10, fl.length())) { return true }
+        }
+      }
+      i = i + 1
+    }
+    false
+  }
+  check_args(cc_head, 1) || check_args(flags, 0)
+}
+
+///|
+/// Whether `cc_head` (skipping the executable), `flags`, or the compiler
+/// header-search environment variables reference a relative (or empty) path
+/// that depends on the compilation working directory.
+fn drv_cstub_has_rel_search(world : World, cc_head : Array[String], flags : Array[String]) -> Bool {
+  if drv_cstub_args_have_rel_search(cc_head, flags) {
+    return true
+  }
+  let sep = if (unsafe { c_cli_is_windows() }) != 0 { 59 } else { 58 }
+  for k in ["CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "OBJC_INCLUDE_PATH", "OBJCPLUS_INCLUDE_PATH", "INCLUDE", "EXTERNAL_INCLUDE"] {
+    let v = drv_env_str(world, k)
+    if v != "" {
+      for part in drv_split_char(v, sep) {
+        if part == "" || !drv_is_host_abs_path(part) {
+          return true
+        }
+      }
+    }
+  }
+  false
+}
+
+///|
+/// Whether `raw_p` is an explicit host-absolute path that overlaps (equals,
+/// sits inside, or encloses) any directory root in `roots`. When
+/// `encloses_only` is true, only strict ancestors of a root match (leaving
+/// `cc_flags = ["-Iinc"]` and `["-I."]` relocatable).
+fn drv_cstub_path_touches_roots(world : World, raw_p : String, roots : Array[String], encloses_only : Bool) -> Bool {
+  if !drv_is_host_abs_path(raw_p) {
+    return false
+  }
+  let p_lex = drv_strip_trailing_slash(drv_cstub_norm_seps(drv_cstub_abs_lexical_path(world, raw_p)))
+  let p_fold = drv_strip_trailing_slash(drv_cstub_norm_seps(drv_normalize_path(p_lex)))
+  let p_canon = drv_strip_trailing_slash(drv_cstub_norm_seps(drv_cstub_canon_path(world, raw_p)))
+  let matches = fn(a : String, b : String) -> Bool {
+    if a.length() == 0 || b.length() == 0 {
+      return false
+    }
+    if encloses_only {
+      drv_cstub_path_has_prefix(b, drv_cstub_prefix_slash(a))
+    } else {
+      drv_cstub_path_eq(a, b) ||
+      drv_cstub_path_has_prefix(a, drv_cstub_prefix_slash(b)) ||
+      drv_cstub_path_has_prefix(b, drv_cstub_prefix_slash(a))
+    }
+  }
+  for r in roots {
+    if matches(p_lex, r) || matches(p_fold, r) || matches(p_canon, r) {
+      return true
+    }
+  }
+  false
+}
+
+///|
+/// Strips one leading `/clang:` or `-clang:` wrapper if present.
+fn drv_cstub_unwrap_clang_flag(fl : String) -> String {
+  if drv_starts_with(fl, "/clang:") || drv_starts_with(fl, "-clang:") {
+    slice_str(fl, 7, fl.length())
+  } else {
+    fl
+  }
+}
+
+///|
+/// Extracts the LHS source-root path from `-f{file,debug,macro}-prefix-map=OLD=NEW`.
+fn drv_cstub_prefix_map_lhs(fl : String) -> String {
+  for pre in ["-ffile-prefix-map=", "-fdebug-prefix-map=", "-fmacro-prefix-map="] {
+    if drv_starts_with(fl, pre) {
+      let rest = slice_str(fl, pre.length(), fl.length())
+      let eq = simd_find_str(rest, 0, rest.length(), "=")
+      return if eq > 0 { slice_str(rest, 0, eq) } else { "" }
+    }
+  }
+  ""
+}
+
+///|
+/// Whether `cc_head[1..]`, include env vars, or non-relocated path flags in
+/// `eff_cc_flags` (`-include`, `-imacros`, `-isysroot`, `--sysroot`,
+/// `-f*-prefix-map=`) name an explicit host-absolute path overlapping `pkg_dir`
+/// or `rt_inc_dirs`. When true, `-ffile-prefix-map` / `scope:reloc` must not
+/// share entries across distinct checkouts.
+fn drv_cstub_has_fixed_pkg_path(
+  world : World,
+  pkg_dir : String,
+  rt_inc_dirs : Array[String],
+  cc_head : Array[String],
+  eff_cc_flags : Array[String],
+) -> Bool {
+  let roots : Array[String] = []
+  let add_root = fn(d : String) -> Unit {
+    if d.length() == 0 {
+      return
+    }
+    let lx = drv_strip_trailing_slash(drv_cstub_norm_seps(drv_cstub_abs_lexical_path(world, d)))
+    if lx.length() > 0 && !roots.contains(lx) {
+      roots.push(lx)
+    }
+    let cn = drv_strip_trailing_slash(drv_cstub_norm_seps(drv_cstub_canon_path(world, d)))
+    if cn.length() > 0 && !roots.contains(cn) {
+      roots.push(cn)
+    }
+  }
+  add_root(pkg_dir)
+  for rd in rt_inc_dirs {
+    add_root(rd)
+  }
+  if roots.length() == 0 {
+    return false
+  }
+  let check_args = fn(args : Array[String], start : Int, all_flags : Bool) -> Bool {
+    let mut i = start
+    while i < args.length() {
+      let fl = drv_cstub_unwrap_clang_flag(args[i])
+      let is_inc_two = fl == "-I" || fl == "/I" || fl == "-isystem" || fl == "-iquote"
+      let is_after_two = fl == "-idirafter"
+      let is_fix_two = fl == "-include" || fl == "-imacros" || fl == "-isysroot" || fl == "--sysroot"
+      if is_fix_two || is_after_two || is_inc_two {
+        let enc_only = !all_flags && is_inc_two
+        if i + 1 < args.length() && drv_cstub_path_touches_roots(world, args[i + 1], roots, enc_only) {
+          return true
+        }
+        i = i + 2
+        continue
+      }
+      match drv_cstub_inc_flag_split(fl) {
+        Some((tag, dir)) =>
+        if drv_cstub_path_touches_roots(world, dir, roots, !all_flags && tag != "-idirafter") {
+          return true
+        }
+        None => ()
+      }
+      if all_flags && drv_is_host_abs_path(fl) && drv_cstub_path_touches_roots(world, fl, roots, false) {
+        return true
+      }
+      if drv_starts_with(fl, "-include") && fl.length() > 8 && !drv_starts_with(fl, "-include-") {
+        if drv_cstub_path_touches_roots(world, slice_str(fl, 8, fl.length()), roots, false) {
+          return true
+        }
+      } else if drv_starts_with(fl, "-imacros") && fl.length() > 8 {
+        if drv_cstub_path_touches_roots(world, slice_str(fl, 8, fl.length()), roots, false) {
+          return true
+        }
+      } else if drv_starts_with(fl, "--sysroot=") {
+        if drv_cstub_path_touches_roots(world, slice_str(fl, 10, fl.length()), roots, false) {
+          return true
+        }
+      } else {
+        let lhs = drv_cstub_prefix_map_lhs(fl)
+        if lhs != "" && drv_cstub_path_touches_roots(world, lhs, roots, false) {
+          return true
+        }
+      }
+      i = i + 1
+    }
+    false
+  }
+  if check_args(cc_head, 1, true) || check_args(eff_cc_flags, 0, false) {
+    return true
+  }
+  let sep = if (unsafe { c_cli_is_windows() }) != 0 { 59 } else { 58 }
+  for k in ["CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "OBJC_INCLUDE_PATH", "OBJCPLUS_INCLUDE_PATH", "INCLUDE", "EXTERNAL_INCLUDE"] {
+    let v = drv_env_str(world, k)
+    if v != "" {
+      for part in drv_split_char(v, sep) {
+        if part != "" && drv_cstub_path_touches_roots(world, part, roots, false) {
+          return true
+        }
+      }
+    }
+  }
+  false
+}
+
+///|
+/// True for manifest hashed-rule entries (`cand:`, `sdir:`, `srel:`) formatted
+/// as `<5-char tag><64 lowercase hex>:<path>`.
+fn drv_cstub_is_hashed_rule(l : String) -> Bool {
+  drv_starts_with(l, "cand:") || drv_starts_with(l, "sdir:") || drv_starts_with(l, "srel:")
+}
+
+///|
+fn drv_cstub_sdir_target(
+  world : World,
+  map_root : String,
+  rt_inc_dirs : Array[String],
+  lex : String,
+  try_rel : Bool,
+) -> Option[(String, Bool)] {
+  let kind = drv_lstat_kind(lex)
+  if kind == 0 {
+    return None
+  }
+  let (target, is_path) = match drv_cstub_realpath_strict(lex) {
+    Some(cn) => (cn, true)
+    None =>
+    if kind == 3 {
+      match drv_fs_readlink(lex) {
+        Some(t) => ("broken:" + t, false)
+        None => ("broken", false)
+      }
+    } else {
+      ("unstat", false)
+    }
+  }
+  if try_rel && is_path {
+    let (m, bad) = drv_cstub_key_path_checked(world, map_root, rt_inc_dirs, target)
+    if !bad && (m == "." || drv_starts_with(m, "./") || drv_starts_with(m, "__pion_rt_")) {
+      return Some((m, true))
+    }
+  }
+  Some((target, false))
+}
+
+///|
+/// Appends `sdir:<64hex>:<path>` or `srel:<64hex>:<path>` rules to `out_absent`
+/// (when relocatable) or `absent` (when non-relocatable) for every existing
+/// explicit search directory (or broken symlink) in `argv_head[1..]` and
+/// include env vars, keeping absent directories tracked purely via `absent:`
+/// so creating an absent `-I` dir triggers `SHADOW by=` on all OSes (including
+/// macOS `/var -> /private/var`). Returns the resulting `reloc` flag.
+fn drv_cstub_append_sdir_rules(
+  world : World,
+  reloc_in : Bool,
+  map_root : String,
+  rt_inc_dirs : Array[String],
+  argv_head : Array[String],
+  out_absent : Array[String],
+  absent : Array[String],
+) -> Bool {
+  let lexes : Array[String] = []
+  let seen : Map[String, Bool] = Map([])
+  let add_dir = fn(raw_d : String) -> Unit {
+    if raw_d.length() == 0 {
+      return
+    }
+    let lex = drv_strip_trailing_slash(drv_cstub_norm_seps(drv_cstub_abs_lexical_path(world, raw_d)))
+    if lex.length() == 0 || seen.contains(lex) {
+      return
+    }
+    seen.set(lex, true)
+    lexes.push(lex)
+  }
+  let mut i = 1
+  while i < argv_head.length() {
+    let fl = drv_cstub_unwrap_clang_flag(argv_head[i])
+    if (fl == "-I" || fl == "/I" || fl == "-iquote" || fl == "-isystem" || fl == "-idirafter") &&
+    i + 1 < argv_head.length() {
+      add_dir(argv_head[i + 1])
+      i = i + 2
+      continue
+    }
+    match drv_cstub_inc_flag_split(fl) {
+      Some((_, dir)) => add_dir(dir)
+      None => ()
+    }
+    i = i + 1
+  }
+  let sep = if (unsafe { c_cli_is_windows() }) != 0 { 59 } else { 58 }
+  for k in ["CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "OBJC_INCLUDE_PATH", "OBJCPLUS_INCLUDE_PATH", "INCLUDE", "EXTERNAL_INCLUDE"] {
+    let v = drv_env_str(world, k)
+    if v != "" {
+      for part in drv_split_char(v, sep) {
+        if part != "" {
+          add_dir(part)
+        }
+      }
+    }
+  }
+  let fill = fn(use_rel : Bool, dst : Array[String]) -> Bool {
+    let added : Array[String] = []
+    for lex in lexes {
+      match drv_cstub_sdir_target(world, map_root, rt_inc_dirs, lex, use_rel) {
+        None => ()
+        Some((tgt, tgt_rel)) =>
+        if use_rel {
+          let (kl, bad) = drv_cstub_key_path_checked(world, map_root, rt_inc_dirs, lex)
+          if bad {
+            return false
+          }
+          let is_srel = tgt_rel && (kl == "." || drv_starts_with(kl, "./") || drv_starts_with(kl, "__pion_rt_"))
+          let (tag, hval) = if is_srel {
+            ("srel:", tgt)
+          } else {
+            let abs_tgt = match drv_cstub_sdir_target(world, map_root, rt_inc_dirs, lex, false) {
+              Some((t, _)) => t
+              None => tgt
+            }
+            ("sdir:", abs_tgt)
+          }
+          added.push(tag + drv_sha256_str(hval) + ":" + kl)
+        } else {
+          added.push("sdir:" + drv_sha256_str(tgt) + ":" + lex)
+        }
+      }
+    }
+    drv_push_all_str(dst, added)
+    true
+  }
+  if reloc_in && fill(true, out_absent) {
+    return true
+  }
+  let _ = fill(false, absent)
+  false
+}
+
+///|
+fn drv_cstub_path_in(paths : Array[String], target : String) -> Bool {
+  for p in paths {
+    if drv_cstub_path_eq(p, target) {
+      return true
+    }
+  }
+  false
+}
+
+///|
+/// Builds a `cand:<64hex>:<path>` manifest rule hashing an existing
+/// non-immutable shadow/symlink candidate header without forcing it into the
+/// depfile alias check (so unchanged Homebrew symlinks continue to hit).
+fn drv_cstub_cand_rule(cand : String) -> Option[String] {
+  match drv_cas_sha256_file_uncached(cand) {
+    Some(hv) => Some("cand:" + hv + ":" + cand)
+    None => None
+  }
+}
+
+///|
+fn drv_cstub_cand_is_valid(l : String) -> Bool {
+  if !drv_cstub_is_hashed_rule(l) || l.length() <= 70 || str_code_at(l, 69) != 58 {
+    return false
+  }
+  let mut i = 5
+  while i < 69 {
+    let c = str_code_at(l, i)
+    if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102)) {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+///|
+fn drv_cstub_cand_stale(
+  world : World,
+  map_root : String,
+  rt_inc_dirs : Array[String],
+  cand : String,
+  file_hash_memo : Map[String, String],
+) -> Bool {
+  if !drv_cstub_cand_is_valid(cand) {
+    return true
+  }
+  let want = slice_str(cand, 5, 69)
+  let path = slice_str(cand, 70, cand.length())
+  if drv_starts_with(cand, "cand:") {
+    return match drv_sha256_file(path, file_hash_memo) {
+      Some(got) => got != want
+      None => true
+    }
+  }
+  let is_rel = drv_starts_with(cand, "srel:")
+  match drv_cstub_sdir_target(world, map_root, rt_inc_dirs, path, is_rel) {
+    Some((tgt, tgt_rel)) =>
+    if is_rel && !tgt_rel { true } else { drv_sha256_str(tgt) != want }
+    None => true
+  }
+}
+
+///|
+/// Whether `b` holds a quoted or angle-bracketed literal starting with a
+/// host-absolute path (used conservatively when `computed` includes exist).
+fn drv_cstub_bytes_has_abs_lit(b : Bytes) -> Bool {
+  let n = b.length()
+  let mut i = 0
+  while i + 1 < n {
+    let c = b[i].to_int() & 255
+    if c == 34 || c == 60 {
+      let c1 = b[i + 1].to_int() & 255
+      if c1 == 47 {
+        return true
+      }
+      if (unsafe { c_cli_is_windows() }) != 0 {
+        if c1 == 92 && i + 2 < n && (b[i + 2].to_int() & 255) == 92 {
+          return true
+        }
+        if i + 3 < n &&
+        ((c1 >= 65 && c1 <= 90) || (c1 >= 97 && c1 <= 122)) &&
+        (b[i + 2].to_int() & 255) == 58 &&
+        ((b[i + 3].to_int() & 255) == 47 || (b[i + 3].to_int() & 255) == 92) {
+          return true
+        }
+      }
+    }
+    i = i + 1
+  }
+  false
+}
+
+///|
+/// Appends the current working directory to the cstub base key environment
+/// fingerprint when debug flags or relative search paths make the compile
+/// depend on cwd.
+fn drv_cstub_cwd_key(world : World, cwd_dep : Bool) -> String {
+  if cwd_dep {
+    "|cwd:" + drv_cstub_abs_lexical_path(world, ".")
+  } else {
+    ""
+  }
+}
+
+///|
+/// Conservative check for `__TIMESTAMP__` assembled by macro token pasting
+/// across the source, non-system headers, and `-D` definitions: SIMD pre-filter
+/// on words containing `'P'` that are substrings of `"__TIMESTAMP__"`, then a
+/// 14-bit reachability DP over all word substrings of `"__TIMESTAMP__"`.
+fn drv_cstub_scans_may_paste_timestamp(scans : Array[DrvCstubScan]) -> Bool {
+  let is_ts_byte = fn(c : Int) -> Bool {
+    c == 95 || c == 84 || c == 73 || c == 77 || c == 69 || c == 83 || c == 65 || c == 80
+  }
+  let target = "__TIMESTAMP__".to_bytes()
+  let p_needle = "P".to_bytes()
+  let mut has_p = false
+  for scan in scans {
+    let b = scan.text
+    let n = b.length()
+    let mut p = simd_find_bytes(b, 0, n, p_needle)
+    while p >= 0 {
+      let mut ws = p
+      while ws > 0 && drv_cstub_scan_is_word(drv_cstub_scan_at(b, ws - 1)) {
+        ws = ws - 1
+      }
+      let mut we = p + 1
+      while we < n && drv_cstub_scan_is_word(drv_cstub_scan_at(b, we)) {
+        we = we + 1
+      }
+      if we - ws <= 13 {
+        let mut ok = true
+        let mut k = ws
+        while k < we {
+          if !is_ts_byte(drv_cstub_scan_at(b, k)) {
+            ok = false
+            break
+          }
+          k = k + 1
+        }
+        if ok && simd_find_bytes(target, 0, 13, b.slice(ws, we)) >= 0 {
+          has_p = true
+          break
+        }
+      }
+      p = simd_find_bytes(b, we, n, p_needle)
+    }
+    if has_p {
+      break
+    }
+  }
+  if !has_p {
+    return false
+  }
+  let edges = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+  for scan in scans {
+    let b = scan.text
+    let n = b.length()
+    let mut i = 0
+    while i < n {
+      let c = b[i].to_int() & 255
+      if !drv_cstub_scan_is_word(c) {
+        i = i + 1
+        continue
+      }
+      let ws = i
+      let mut ok = is_ts_byte(c)
+      i = i + 1
+      while i < n {
+        let c2 = b[i].to_int() & 255
+        if !drv_cstub_scan_is_word(c2) {
+          break
+        }
+        if !is_ts_byte(c2) {
+          ok = false
+        }
+        i = i + 1
+      }
+      let len = i - ws
+      if ok && len > 0 && len <= 13 {
+        let mut pos = 0
+        while pos + len <= 13 {
+          let mut eq = true
+          let mut k = 0
+          while k < len {
+            if b[ws + k] != target[pos + k] {
+              eq = false
+              break
+            }
+            k = k + 1
+          }
+          if eq {
+            edges[pos] = edges[pos] | (1 << (pos + len))
+          }
+          pos = pos + 1
+        }
+      }
+    }
+  }
+  let mut dp = 1
+  let mut i = 0
+  while i < 13 {
+    if (dp & (1 << i)) != 0 {
+      dp = dp | edges[i]
+    }
+    i = i + 1
+  }
+  (dp & (1 << 13)) != 0
+}
+
+///|
+/// Pre-lookup check mirroring `drv_cstub_unknown_input` so uncacheable flags
+/// (e.g. relative `-idirafter`, `-idirafter @dir.rsp`, bare `-idirafter` in CL
+/// mode) and environment overrides (`COMPILER_PATH`, `GCC_EXEC_PREFIX`,
+/// `CCC_OVERRIDE_OPTIONS`, CL/`_CL_`) bypass `try_hit` as well as publishing.
+fn drv_cstub_pre_lookup_uncacheable(
+  world : World,
+  cc_head : Array[String],
+  base_len : Int,
+  eff_cc_flags : Array[String],
+  is_cl : Bool,
+) -> String {
+  let probe = cc_head.copy()
+  drv_push_all_str(probe, eff_cc_flags)
+  probe.push("-c")
+  probe.push("")
+  let defs = StringBuilder()
+  drv_cstub_unknown_input(world, probe, cc_head.length() + base_len, is_cl, defs)
+}
+
+///|
 /// Why a compile may read what no depfile lists by its flags and environment
 /// alone, or `""`. `defs` gets the `-D` flags as C.
 fn drv_cstub_unknown_input(
@@ -1176,6 +1842,7 @@ fn drv_cstub_hidden_inputs(
   own_headers : Array[String],
   out_found : Array[String],
   out_absent : Array[String],
+  out_has_abs : Array[Bool],
 ) -> String {
   // GCC reads `<header>.gch` in place of a header, and then leaves the header
   // out of the depfile.
@@ -1274,6 +1941,49 @@ fn drv_cstub_hidden_inputs(
   if piece == 2 {
     return "has_include"
   }
+  if drv_cstub_scans_may_paste_timestamp(scans) {
+    return "timestamp"
+  }
+  let mut has_once_or_import = false
+  for scan in scans {
+    if drv_cstub_bytes_has_once_or_import(scan.text) {
+      has_once_or_import = true
+      break
+    }
+  }
+  let seen_hashes : Map[String, String] = Map([])
+  let alias_seen : Map[String, Bool] = Map([])
+  let alias_key = fn(lp : String) -> String {
+    if (unsafe { c_cli_is_windows() }) != 0 {
+      drv_ascii_lower(lp)
+    } else {
+      lp
+    }
+  }
+  if has_once_or_import {
+    if computed {
+      return "header_alias"
+    }
+    let mut t_i = 0
+    let total_targets = files.length() + own_headers.length()
+    while t_i < total_targets {
+      let raw_p = if t_i < files.length() { files[t_i] } else { own_headers[t_i - files.length()] }
+      let lp = drv_cstub_abs_lexical_path(world, raw_p)
+      alias_seen.set(alias_key(lp), true)
+      match drv_cas_sha256_file_uncached(lp) {
+        Some(h) =>
+        match seen_hashes.get(h) {
+          Some(prev) =>
+          if !drv_cstub_path_eq(prev, lp) {
+            return "header_alias"
+          }
+          None => seen_hashes.set(h, lp)
+        }
+        None => return "header_alias"
+      }
+      t_i = t_i + 1
+    }
+  }
   if gch && computed && drv_cstub_misses_header(world, argv, out_found) {
     return "pch"
   }
@@ -1287,10 +1997,50 @@ fn drv_cstub_hidden_inputs(
     }
     ai = ai + 1
   }
+  if out_has_abs.length() > 0 {
+    for scan in scans {
+      for inc in scan.includes {
+        if drv_is_host_abs_path(inc.0) {
+          out_has_abs[0] = true
+          break
+        }
+      }
+      if out_has_abs[0] {
+        break
+      }
+      for inc in scan.has_includes {
+        if drv_is_host_abs_path(inc.0) {
+          out_has_abs[0] = true
+          break
+        }
+      }
+      if out_has_abs[0] {
+        break
+      }
+      if computed && drv_cstub_bytes_has_abs_lit(scan.text) {
+        out_has_abs[0] = true
+        break
+      }
+    }
+  }
   if has_asm {
     let why = drv_cstub_asm_hides_input(world, files[0], argv, is_cl)
     if why != "" {
       return why
+    }
+  }
+  if has_once_or_import {
+    let mut fi_i = 1
+    while fi_i < argv.length() - 2 {
+      if argv[fi_i] == "-include" || argv[fi_i] == "-imacros" {
+        for cand in candidates(argv[fi_i + 1], drv_cstub_abs_lexical_path(world, ".")) {
+          if drv_cstub_check_alias_cand(world, cand, seen_hashes, alias_seen) {
+            return "header_alias"
+          }
+        }
+        fi_i = fi_i + 1
+      }
+      fi_i = fi_i + 1
     }
   }
   let gch_seen : Map[String, Bool] = Map([])
@@ -1314,6 +2064,15 @@ fn drv_cstub_hidden_inputs(
           return "pch"
         }
         out_absent.push(f + ".gch")
+      }
+    }
+    if has_once_or_import {
+      for inc in scan.includes {
+        for h in candidates(inc.0, dir) {
+          if drv_cstub_check_alias_cand(world, h, seen_hashes, alias_seen) {
+            return "header_alias"
+          }
+        }
       }
     }
     for inc in scan.has_includes {
@@ -1352,4 +2111,220 @@ fn drv_cstub_misses_header(world : World, argv : Array[String], deps : Array[Str
     }
     _ => true
   }
+}
+
+///|
+/// Returns the first line of `s` trimmed of surrounding whitespace.
+fn drv_cstub_first_line(s : String) -> String {
+  let nl = simd_find_str(s, 0, s.length(), "\n")
+  (if nl >= 0 { slice_str(s, 0, nl) } else { s }).trim()
+}
+
+///|
+/// Resolves a git metadata path (`gitdir:` or `commondir`) against `base`
+/// when relative, then canonicalizes it.
+fn drv_cstub_resolve_git_path(world : World, base : String, raw : String) -> String {
+  let t = raw.trim()
+  if t.length() == 0 {
+    return ""
+  }
+  let joined = if drv_is_host_abs_path(t) { t } else { drv_join_path(base, t) }
+  drv_cstub_canon_path(world, joined)
+}
+
+///|
+/// Computes the `cstub-v7` package key component:
+/// - `std|` and `git|` dependencies use prefix-stripped `source_id`.
+/// - Local packages inside a git repository (main checkout, linked worktree,
+///   or submodule) use `declared_name|git:<sha256(common_dir)>:<rel>` so
+///   consumers at different depths and linked worktrees share objects while
+///   distinct directories and repositories remain isolated.
+/// - Non-git standalone directories keep `node.name` (`canon_id`).
+fn drv_cstub_pkg_key(world : World, node : PkgNodeInput) -> String {
+  let sid = drv_strip_dev_source_id_prefix(node.source_id)
+  if drv_starts_with(sid, "std|") || drv_is_git_source_id(sid) {
+    return sid
+  }
+  let canon_dir = drv_cstub_canon_path(world, node.dir)
+  if canon_dir.length() == 0 {
+    return node.name
+  }
+  let mut cur = canon_dir
+  while cur.length() > 0 {
+    let dotgit = drv_join_path(cur, ".git")
+    let kind = drv_lstat_kind(dotgit)
+    if kind == 2 || kind == 1 {
+      let common_dir = if kind == 2 {
+        drv_cstub_canon_path(world, dotgit)
+      } else {
+        match fs_read(world, dotgit) {
+          Ok(t) => {
+            let line = drv_cstub_first_line(t)
+            if !drv_starts_with(line, "gitdir:") {
+              return node.name
+            }
+            let gd = drv_cstub_resolve_git_path(world, cur, slice_str(line, 7, line.length()))
+            if gd.length() == 0 {
+              return node.name
+            }
+            let cd_file = drv_join_path(gd, "commondir")
+            if drv_lstat_kind(cd_file) == 1 {
+              match fs_read(world, cd_file) {
+                Ok(ct) => {
+                  let cd = drv_cstub_resolve_git_path(world, gd, drv_cstub_first_line(ct))
+                  if cd.length() == 0 { gd } else { cd }
+                }
+                Err(_) => gd
+              }
+            } else {
+              gd
+            }
+          }
+          Err(_) => return node.name
+        }
+      }
+      if common_dir.length() == 0 {
+        return node.name
+      }
+      let rel = if drv_cstub_path_eq(canon_dir, cur) {
+        "."
+      } else {
+        let pref = drv_cstub_prefix_slash(cur)
+        if drv_starts_with(canon_dir, pref) {
+          drv_cstub_norm_seps(slice_str(canon_dir, pref.length(), canon_dir.length()))
+        } else {
+          return node.name
+        }
+      }
+      let decl = if node.declared_name.length() > 0 { node.declared_name } else { node.name }
+      return decl + "|git:" + drv_sha256_str(common_dir) + ":" + rel
+    }
+    if drv_is_fs_root_dir(cur) {
+      break
+    }
+    let next = drv_parent_dir_norm(cur)
+    if next.length() == 0 || drv_cstub_path_eq(next, cur) {
+      break
+    }
+    cur = next
+  }
+  node.name
+}
+
+///|
+/// Checks one existing candidate header against `seen_hashes`; returns `true`
+/// when hashing fails or a distinct lexical path shares an existing digest.
+fn drv_cstub_check_alias_cand(
+  world : World,
+  h : String,
+  seen_hashes : Map[String, String],
+  alias_seen : Map[String, Bool],
+) -> Bool {
+  let hlp = drv_cstub_abs_lexical_path(world, h)
+  let hk = if (unsafe { c_cli_is_windows() }) != 0 { drv_ascii_lower(hlp) } else { hlp }
+  if alias_seen.contains(hk) {
+    return false
+  }
+  alias_seen.set(hk, true)
+  if !fs_exists(world, hlp) || fs_is_dir(world, hlp) {
+    return false
+  }
+  match drv_cas_sha256_file_uncached(hlp) {
+    Some(hv) =>
+    match seen_hashes.get(hv) {
+      Some(prev) => !drv_cstub_path_eq(prev, hlp)
+      None => false
+    }
+    None => true
+  }
+}
+
+///|
+/// Whether unspliced source/header bytes contain `"once"`, `"Pragma"`, or
+/// `"import"` (covering `#pragma once`, `_Pragma("once")`, `_Pragma("on" "ce")`,
+/// and `#import`).
+fn drv_cstub_bytes_has_once_or_import(b : Bytes) -> Bool {
+  let n = b.length()
+  simd_find_bytes(b, 0, n, "once".to_bytes()) >= 0 ||
+  simd_find_bytes(b, 0, n, "Pragma".to_bytes()) >= 0 ||
+  simd_find_bytes(b, 0, n, "import".to_bytes()) >= 0
+}
+
+///|
+/// Returns `true` when `src_path` or `abs_hdrs` contains two distinct lexical
+/// paths sharing a SHA-256 digest that either resolve to the same physical file
+/// identity (symlink/hardlink) or contain `"once"`/`"Pragma"`/`"import"` after
+/// unsplicing (so GCC `#pragma once` content/mtime deduplication or `#import`
+/// cannot mis-hit across packages). Only runs extra checks on duplicate hashes.
+fn drv_cstub_hdrs_have_alias(
+  world : World,
+  src_path : String,
+  abs_hdrs : Array[String],
+  file_hash_memo : Map[String, String],
+) -> Bool {
+  let first_by_hash : Map[String, String] = Map([])
+  let dup_groups : Map[String, Array[String]] = Map([])
+  let dup_hashes : Array[String] = []
+  let total = 1 + abs_hdrs.length()
+  let mut i = 0
+  while i < total {
+    let p = if i == 0 { src_path } else { abs_hdrs[i - 1] }
+    let lp = drv_cstub_abs_lexical_path(world, p)
+    let h = match drv_sha256_file(p, file_hash_memo) {
+      Some(v) => v
+      None => return true
+    }
+    match first_by_hash.get(h) {
+      None => first_by_hash.set(h, lp)
+      Some(prev) =>
+      if !drv_cstub_path_eq(prev, lp) {
+        match dup_groups.get(h) {
+          Some(grp) => {
+            let mut seen = false
+            for g in grp {
+              if drv_cstub_path_eq(g, lp) {
+                seen = true
+                break
+              }
+            }
+            if !seen {
+              grp.push(lp)
+            }
+          }
+          None => {
+            dup_groups.set(h, [prev, lp])
+            dup_hashes.push(h)
+          }
+        }
+      }
+    }
+    i = i + 1
+  }
+  for h in dup_hashes {
+    match dup_groups.get(h) {
+      Some(grp) => {
+        let ids : Map[String, Bool] = Map([])
+        for lp in grp {
+          match drv_cli_lpath_identity(drv_cstub_canon_path(world, lp)) {
+            Some(id) =>
+            if ids.contains(id) {
+              return true
+            } else {
+              ids.set(id, true)
+            }
+            None => return true
+          }
+        }
+        match fs_read_bytes(world, grp[0]) {
+          Ok(raw) =>
+          if drv_cstub_bytes_has_once_or_import(drv_cstub_scan_unsplice(raw)) {
+            return true
+          }
+          Err(_) => return true
+        }
+      }
+      None => ()
+    }
+  }
+  false
 }

@@ -339,16 +339,19 @@ fn drv_compute_self_image_fp(world : World, tag : String) -> String {
 }
 
 ///|
-fn drv_normalize_path(path_in : String) -> String {
-  // A Windows drive path (`C:`, `C:/...`, `C:\...`): `\` is a separator too
-  // and the drive root `C:/` is never popped.
+fn drv_normalize_path_ex(path_in : String, is_win : Bool) -> String {
+  // A Windows drive path (`C:`, `C:/...`, `C:\...`) or UNC path
+  // (`\\server\share\...`, or `//server/share/...` on Windows): `\` is a
+  // separator too, `C:/` is never popped, and `..` cannot pop above `share`.
   let mut path = path_in
   let mut root = ""
-  if drv_is_drive_abs(path_in) {
-    root = slice_str(path_in, 0, 2) + "/"
+  let mut min_parts = 0
+  let unc_bs = drv_starts_with(path_in, "\\\\")
+  let unc_sl = is_win && path_in.length() >= 3 && str_code_at(path_in, 0) == 47 && str_code_at(path_in, 1) == 47 && str_code_at(path_in, 2) != 47
+  let conv_bs = fn(from : Int) -> String {
     let rb = StringBuilder()
-    let mut run = 2
-    let mut q = 2
+    let mut run = from
+    let mut q = from
     while q < path_in.length() {
       if str_code_at(path_in, q) == 92 {
         rb.write_string(slice_str(path_in, run, q))
@@ -358,7 +361,17 @@ fn drv_normalize_path(path_in : String) -> String {
       q = q + 1
     }
     rb.write_string(slice_str(path_in, run, path_in.length()))
-    path = "/" + rb.to_string()
+    rb.to_string()
+  }
+  if drv_is_drive_abs(path_in) {
+    root = slice_str(path_in, 0, 2) + "/"
+    path = "/" + conv_bs(2)
+  } else if unc_bs || unc_sl {
+    root = "//"
+    min_parts = 2
+    path = "/" + conv_bs(2)
+  } else if is_win {
+    path = conv_bs(0)
   }
   let is_abs = path.length() > 0 && str_code_at(path, 0) == 47
   let parts : Array[String] = []
@@ -373,7 +386,7 @@ fn drv_normalize_path(path_in : String) -> String {
       if seg.length() == 0 || seg == "." {
         ()
       } else if seg == ".." {
-        if parts.length() > 0 && parts[parts.length() - 1] != ".." {
+        if parts.length() > min_parts && parts[parts.length() - 1] != ".." {
           let _ = parts.pop()
         } else if !is_abs {
           parts.push("..")
@@ -404,6 +417,11 @@ fn drv_normalize_path(path_in : String) -> String {
   } else {
     res
   }
+}
+
+///|
+fn drv_normalize_path(path_in : String) -> String {
+  drv_normalize_path_ex(path_in, (unsafe { c_cli_is_windows() }) != 0)
 }
 
 ///|
@@ -8123,7 +8141,18 @@ fn drv_parent_dir_norm(cur : String) -> String {
 
 ///|
 fn drv_is_fs_root_dir(cur : String) -> Bool {
-  cur == "/" || (cur.length() == 3 && str_code_at(cur, 1) == 58 && str_code_at(cur, 2) == 47)
+  if cur == "/" || (cur.length() == 3 && str_code_at(cur, 1) == 58 && str_code_at(cur, 2) == 47) {
+    return true
+  }
+  if cur.length() >= 3 && str_code_at(cur, 0) == 47 && str_code_at(cur, 1) == 47 && str_code_at(cur, 2) != 47 {
+    let s1 = simd_find_str(cur, 2, cur.length(), "/")
+    if s1 < 0 {
+      return true
+    }
+    let s2 = simd_find_str(cur, s1 + 1, cur.length(), "/")
+    return s2 < 0 || s2 == cur.length() - 1
+  }
+  false
 }
 
 ///|

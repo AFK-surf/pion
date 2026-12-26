@@ -2461,18 +2461,23 @@ fn drv_check_test_norun_out_overlap(
 }
 
 ///|
-fn drv_is_host_abs_path(p : String) -> Bool {
+fn drv_is_host_abs_path_ex(p : String, is_win : Bool) -> Bool {
   if p.length() == 0 {
     return false
   }
-  if (unsafe { c_cli_is_windows() }) != 0 {
-    drv_is_drive_abs(p) ||
+  if is_win {
+    (drv_is_drive_abs(p) && p.length() >= 3) ||
       (p.length() >= 2 &&
         ((str_code_at(p, 0) == 92 && str_code_at(p, 1) == 92) ||
           (str_code_at(p, 0) == 47 && str_code_at(p, 1) == 47)))
   } else {
     str_code_at(p, 0) == 47
   }
+}
+
+///|
+fn drv_is_host_abs_path(p : String) -> Bool {
+  drv_is_host_abs_path_ex(p, (unsafe { c_cli_is_windows() }) != 0)
 }
 
 ///|
@@ -6896,6 +6901,7 @@ fn drv_cstub_queue_group(
     return Ok(false)
   }
   let node_env_fp = sys_env_fp + drv_git_trees_key(world, node.dir, user_cc_flags)
+  let cstub_pkg = drv_cstub_pkg_key(world, node)
   let mut any_cxx = false
   let mut si = 0
   while si < c_sources.length() {
@@ -6937,7 +6943,11 @@ fn drv_cstub_queue_group(
       Some(h) => h
       None => return Err("failed to read c_source " + src_path)
     }
-    let map_root = drv_cstub_path_map(world, qbe_target, compiler, family, major, node.dir, src_path, eff_cc_flags)
+    let cc_head = drv_cc_head(world, qbe_target, compiler, is_cxx)
+    let is_cl_exe = drv_is_cl_exe_driver(compiler)
+    let cwd_dep = drv_cstub_has_debug_flag(cc_head, eff_cc_flags) || drv_cstub_has_rel_search(world, cc_head, eff_cc_flags)
+    let no_reloc = cwd_dep || drv_cstub_has_fixed_pkg_path(world, node.dir, rt_inc_dirs, cc_head, eff_cc_flags)
+    let map_root = drv_cstub_path_map(world, qbe_target, compiler, family, major, node.dir, src_path, eff_cc_flags, no_reloc)
     let norm_src = drv_cstub_canon_path(world, src_path)
     let search_dirs = drv_cstub_collect_search_dirs(
       world,
@@ -6945,35 +6955,39 @@ fn drv_cstub_queue_group(
       eff_cc_flags,
       rt_inc_dirs,
     )
+    let pre_why = drv_cstub_pre_lookup_uncacheable(world, cc_head, base_cc_flags.length(), eff_cc_flags, is_cl_exe || drv_is_clang_cl_driver(cc_head[0]))
+    let eff_env_fp = node_env_fp + drv_cstub_cwd_key(world, cwd_dep)
     let key_src = drv_cstub_key_src(world, map_root, src_path, norm_src)
     let key_eff_cc_flags = drv_cstub_key_cc_flags(world, map_root, key_src, rt_inc_dirs, eff_cc_flags)
     let key_rt_inc_dirs_joined = drv_cstub_key_rt_inc_dirs_joined(world, map_root, key_src, rt_inc_dirs)
     let base_key = drv_cstub_base_key(
       qbe_target,
-      node.name,
+      cstub_pkg,
       drv_cc_identity(world, qbe_target, compiler, is_cxx),
       cc_ver_fp,
-      node_env_fp,
+      eff_env_fp,
       key_eff_cc_flags,
       key_rt_inc_dirs_joined,
       key_src,
       src_hash,
     )
     let mut hit_final_key = ""
-    match drv_cstub_try_hit(world, cache_dir, src_path, key_src, map_root, rt_inc_dirs, base_key, trace_cas, file_hash_memo, absent_memo, out_consumed) {
-      Some(fk) => {
-        let obj_path = cache_dir + "/obj/cstub_" + fk + ".o"
-        if drv_cas_pin_and_verify(
-          world,
-          cache_dir,
-          pin,
-          ["cstub_" + fk, drv_cstub_dep_key(base_key, key_src)],
-          [obj_path],
-        ) {
-          hit_final_key = fk
+    if pre_why == "" {
+      match drv_cstub_try_hit(world, cache_dir, src_path, key_src, map_root, rt_inc_dirs, base_key, trace_cas, file_hash_memo, absent_memo, out_consumed) {
+        Some(fk) => {
+          let obj_path = cache_dir + "/obj/cstub_" + fk + ".o"
+          if drv_cas_pin_and_verify(
+            world,
+            cache_dir,
+            pin,
+            ["cstub_" + fk, drv_cstub_dep_key(base_key, key_src)],
+            [obj_path],
+          ) {
+            hit_final_key = fk
+          }
         }
+        None => ()
       }
-      None => ()
     }
     if hit_final_key.length() > 0 {
       let obj_path = cache_dir + "/obj/cstub_" + hit_final_key + ".o"
@@ -6986,7 +7000,9 @@ fn drv_cstub_queue_group(
       out_objs.push(obj_path)
       out_keys.push("cstub_" + hit_final_key)
     } else {
-      let mi = match seen_miss_base.get(drv_cstub_dep_key(base_key, key_src)) {
+      let miss_dedup_key = base_key + "\n" + src_path + "\n" + node.dir + "\n" + cas_pack_str_list(eff_cc_flags)
+      let prev_mi = if pre_why == "" { seen_miss_base.get(miss_dedup_key) } else { None }
+      let mi = match prev_mi {
         Some(idx) => idx
         None => {
           // Snapshot ancestor identities strictly BEFORE pre_hash_ms and
@@ -7004,18 +7020,20 @@ fn drv_cstub_queue_group(
           let compile_key_rt_joined = drv_cstub_key_rt_inc_dirs_joined(world, map_root, compile_key_src, rt_inc_dirs)
           let compile_base_key = drv_cstub_base_key(
             qbe_target,
-            node.name,
+            cstub_pkg,
             drv_cc_identity(world, qbe_target, compiler, is_cxx),
             cc_ver_fp,
-            node_env_fp,
+            eff_env_fp,
             compile_key_cc_flags,
             compile_key_rt_joined,
             compile_key_src,
             compile_src_hash,
           )
           let idx = misses.length()
-          seen_miss_base.set(drv_cstub_dep_key(base_key, key_src), idx)
-          let argv : Array[String] = drv_cc_head(world, qbe_target, compiler, is_cxx)
+          if pre_why == "" {
+            seen_miss_base.set(miss_dedup_key, idx)
+          }
+          let argv : Array[String] = cc_head.copy()
           let own_argc = argv.length() + base_cc_flags.length()
           let mut fi = 0
           while fi < eff_cc_flags.length() {
@@ -7039,7 +7057,7 @@ fn drv_cstub_queue_group(
             compile_norm_src: compile_norm_src,
             compile_src_hash: compile_src_hash,
             compile_base_key: compile_base_key,
-            is_cl_exe: drv_is_cl_exe_driver(compiler),
+            is_cl_exe: is_cl_exe,
             obj_tmp: "",
             dep_tmp: "",
             pre_hash_ms: compile_pre_hash_ms,

@@ -3683,17 +3683,16 @@ fn drv_sha256_file(path : String, memo : Map[String, String]) -> Option[String] 
 /// normalizes `\` -> `/` on Windows, and collapses redundant `//` and `/./`,
 /// while PRESERVING `..` segments and symlinks verbatim so OS filesystem
 /// resolution is never altered when a symlinked directory precedes `..`.
-fn drv_cstub_abs_lexical_path(world : World, raw_path : String) -> String {
-  let mut p = raw_path
-  if (unsafe { c_cli_is_windows() }) != 0 || drv_is_drive_abs(p) {
+fn drv_cstub_abs_lexical_path_ex(cwd : String, raw_path : String, is_win : Bool) -> String {
+  let norm_bs = fn(s : String) -> String {
     let sb = StringBuilder()
-    let n = p.length()
+    let n = s.length()
     let mut run = 0
     let mut i = 0
     while i < n {
-      if str_code_at(p, i) == 92 {
+      if str_code_at(s, i) == 92 {
         if i > run {
-          sb.write_string(slice_str(p, run, i))
+          sb.write_string(slice_str(s, run, i))
         }
         sb.write_char('/')
         run = i + 1
@@ -3701,33 +3700,21 @@ fn drv_cstub_abs_lexical_path(world : World, raw_path : String) -> String {
       i = i + 1
     }
     if n > run {
-      sb.write_string(slice_str(p, run, n))
+      sb.write_string(slice_str(s, run, n))
     }
-    p = sb.to_string()
+    sb.to_string()
   }
-  if p.length() == 0 || (str_code_at(p, 0) != 47 && !drv_is_drive_abs(p)) {
-    let cwd = drv_cwd(world)
-    if cwd.length() > 0 && (str_code_at(cwd, 0) == 47 || drv_is_drive_abs(cwd)) {
+  let mut p = raw_path
+  let unc_bs = drv_starts_with(p, "\\\\")
+  if is_win || drv_is_drive_abs(p) || unc_bs {
+    p = norm_bs(p)
+  }
+  let is_unc = unc_bs || (is_win && p.length() >= 2 && str_code_at(p, 0) == 47 && str_code_at(p, 1) == 47)
+  if p.length() == 0 || (str_code_at(p, 0) != 47 && !(drv_is_drive_abs(p) && p.length() >= 3)) {
+    if cwd.length() > 0 && (str_code_at(cwd, 0) == 47 || (drv_is_drive_abs(cwd) && cwd.length() >= 3)) {
       p = drv_join_path(cwd, p)
-      if (unsafe { c_cli_is_windows() }) != 0 || drv_is_drive_abs(p) {
-        let sb2 = StringBuilder()
-        let n2 = p.length()
-        let mut run2 = 0
-        let mut i2 = 0
-        while i2 < n2 {
-          if str_code_at(p, i2) == 92 {
-            if i2 > run2 {
-              sb2.write_string(slice_str(p, run2, i2))
-            }
-            sb2.write_char('/')
-            run2 = i2 + 1
-          }
-          i2 = i2 + 1
-        }
-        if n2 > run2 {
-          sb2.write_string(slice_str(p, run2, n2))
-        }
-        p = sb2.to_string()
+      if is_win || drv_is_drive_abs(p) || drv_starts_with(p, "\\\\") {
+        p = norm_bs(p)
       }
     }
   }
@@ -3735,6 +3722,9 @@ fn drv_cstub_abs_lexical_path(world : World, raw_path : String) -> String {
   let mut body = p
   if drv_is_drive_abs(p) {
     root = slice_str(p, 0, 2) + "/"
+    body = slice_str(p, 2, p.length())
+  } else if is_unc || (is_win && p.length() >= 2 && str_code_at(p, 0) == 47 && str_code_at(p, 1) == 47) {
+    root = "//"
     body = slice_str(p, 2, p.length())
   } else if p.length() > 0 && str_code_at(p, 0) == 47 {
     root = "/"
@@ -3765,6 +3755,13 @@ fn drv_cstub_abs_lexical_path(world : World, raw_path : String) -> String {
     j = j + 1
   }
   out.to_string()
+}
+
+///|
+fn drv_cstub_abs_lexical_path(world : World, raw_path : String) -> String {
+  let is_win = (unsafe { c_cli_is_windows() }) != 0
+  let need_cwd = raw_path.length() == 0 || (str_code_at(raw_path, 0) != 47 && !(drv_is_drive_abs(raw_path) && raw_path.length() >= 3) && !drv_starts_with(raw_path, "\\\\"))
+  drv_cstub_abs_lexical_path_ex(if need_cwd { drv_cwd(world) } else { "" }, raw_path, is_win)
 }
 
 ///|
