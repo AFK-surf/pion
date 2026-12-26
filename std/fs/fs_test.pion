@@ -46,6 +46,10 @@ extern "C" fn c_test_set_null_dacl(path : Ptr) -> Int = "pion_fs_test_set_null_d
 
 extern "C" fn c_test_unprotect_dacl(path : Ptr) -> Int = "pion_fs_test_unprotect_dacl"
 
+extern "C" fn c_test_owner_is_token_user(path : Ptr) -> Int = "pion_fs_test_owner_is_token_user"
+
+extern "C" fn c_test_set_owner_token_owner(path : Ptr) -> Int = "pion_fs_test_set_owner_token_owner"
+
 extern "C" fn c_test_other_user_read_check(
   parent_dir : Ptr,
   public_file : Ptr,
@@ -5064,6 +5068,21 @@ test "owner-only permissions create private DACLs and reject widened access" (w 
   must(set_permissions(w, hardened, 384), "set_permissions 0600")
   must(check_owner_only(w, hardened), "hardened file is owner-only")
   if is_windows() {
+    // Private objects must be owned by TokenUser (not BUILTIN\Administrators under elevated tokens)
+    // so non-elevated shells and Git Bash pass check_owner_only.
+    check(unsafe { c_test_owner_is_token_user(priv_file.as_cstr()) } == 0, "0600 file owner is TokenUser")
+    check(unsafe { c_test_owner_is_token_user(priv_dir.as_cstr()) } == 0, "0700 dir owner is TokenUser")
+    check(unsafe { c_test_owner_is_token_user(inside_file.as_cstr()) } == 0, "file in 0700 dir owner is TokenUser")
+    check(unsafe { c_test_owner_is_token_user(hardened.as_cstr()) } == 0, "hardened file owner is TokenUser")
+    let admin_owned_dir = join(root, "admin-owned-dir")
+    check(must(create_dir_mode(w, admin_owned_dir, 448), "create admin-owned-dir"), "created admin-owned-dir")
+    let so_rc = unsafe { c_test_set_owner_token_owner(admin_owned_dir.as_cstr()) }
+    check(so_rc == 0 || so_rc == 1, "set owner to TokenOwner rc=" + so_rc.to_string())
+    if so_rc == 0 {
+      must(set_permissions(w, admin_owned_dir, 448), "normalize owner via set_permissions 0700")
+      check(unsafe { c_test_owner_is_token_user(admin_owned_dir.as_cstr()) } == 0, "normalized dir owner is TokenUser")
+      must(check_owner_only(w, admin_owned_dir), "normalized dir passes check_owner_only")
+    }
     // Widened DACL (Users read) must be rejected and readable by another standard user.
     let loosened = join(root, "loosened.txt")
     let lf = must(open(w, loosened, priv_opts), "create loosened file")

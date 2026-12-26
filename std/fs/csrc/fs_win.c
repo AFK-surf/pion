@@ -2265,8 +2265,8 @@ int32_t pion_fs_std_symlink(const char *target, int32_t tlen, const char *link, 
 
 /* POSIX mode -> Windows read-only attribute (from owner write bit `0o200`)
  * and, when no group/other bits are set (`(mode & 0o077) == 0`), a protected
- * owner-only DACL (`D:P(A;;GA;;;<UserSid>)(A;;GA;;;SY)` for files, with `OICI`
- * for directories). Follows a final link, as chmod(2) does. */
+ * owner-only SD (`O:<UserSid>D:P(A;;GA;;;<UserSid>)(A;;GA;;;SY)` for files, with
+ * `OICI` for directories). Follows a final link, as chmod(2) does. */
 int32_t pion_fs_std_chmod(const char *path, int32_t len, int32_t mode, char *err_buf, int32_t err_cap) {
     WCHAR *wp = wpath(path, len, err_buf, err_cap);
     if (!wp) return -1;
@@ -2276,10 +2276,19 @@ int32_t pion_fs_std_chmod(const char *path, int32_t len, int32_t mode, char *err
         return -1;
     }
     int want_private = (mode & 077) == 0;
-    DWORD access = FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | (want_private ? (READ_CONTROL | WRITE_DAC) : 0);
+    int has_write_owner = want_private;
+    DWORD access = FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES |
+                   (want_private ? (READ_CONTROL | WRITE_DAC | WRITE_OWNER) : 0);
     HANDLE h = CreateFileW(wp, access,
                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
                            FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (h == INVALID_HANDLE_VALUE && want_private && GetLastError() == ERROR_ACCESS_DENIED) {
+        has_write_owner = 0;
+        access = FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | READ_CONTROL | WRITE_DAC;
+        h = CreateFileW(wp, access,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+                        FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    }
     if (h == INVALID_HANDLE_VALUE) {
         DWORD e = GetLastError();
         set_win_err(err_buf, err_cap, "open failed", e);
@@ -2297,7 +2306,7 @@ int32_t pion_fs_std_chmod(const char *path, int32_t len, int32_t mode, char *err
         DWORD a = bi.FileAttributes;
         if (want_private) {
             DWORD se = 0;
-            if (!pion_win_sddl_apply_handle(h, (a & FILE_ATTRIBUTE_DIRECTORY) != 0, &se)) {
+            if (!pion_win_sddl_apply_handle(h, (a & FILE_ATTRIBUTE_DIRECTORY) != 0, has_write_owner, &se)) {
                 set_win_err(err_buf, err_cap, "set owner-only DACL failed", se);
                 rc = -1;
             }
