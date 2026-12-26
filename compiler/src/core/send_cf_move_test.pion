@@ -505,3 +505,287 @@ test "C+F review regressions: P0-1 sibling asks, P1-2 pure cross class, P1-3 ver
     "  let _ = keep.length()\n}\n",
   )
 }
+
+///|
+fn cf_expect_codes(label : String, src : String, codes : Array[String]) -> Unit {
+  let (ds, js) = cf_check(src)
+  let mut same = ds.length() == codes.length()
+  if same {
+    for i in 0..<codes.length() {
+      if ds[i].code != codes[i] { same = false }
+    }
+  }
+  assert_true(same, label + ": unexpected diagnostics " + js)
+}
+
+///|
+fn cf_expect_only(label : String, src : String, code : String) -> Unit {
+  cf_expect_codes(label, src, [code])
+}
+
+///|
+test "reverse and deferred type checking preserves uniqueness ordering" {
+  let hdr =
+    #|struct Box { mut n : Int }
+    #|struct Wrap { inner : Box }
+    #|fn alias_int(keep : Array[Box], b : Box) -> Int { keep.push(b); 0 }
+    #|fn alias_bool(keep : Array[Box], b : Box) -> Bool { keep.push(b); true }
+    #|fn rd(x : Int) -> Result[Int, String] { Ok(x) }
+    #|fn eq_bool_ok(x : Bool) -> Result[Bool, String] { Ok(x) }
+    #|fn box_ok(m : Mutex[Box]) -> Result[Int, String] { ignore(m); Ok(0) }
+    #|fn move_ok(out : Array[Mutex[Box]], move b : Box) -> Result[Int, String] { out.push(Mutex::new(move b)); Ok(0) }
+    #|fn move_wrap_ok(out : Array[Mutex[Wrap]], move w : Wrap) -> Result[Int, String] { out.push(Mutex::new(move w)); Ok(0) }
+    #|fn move_int(out : Array[Mutex[Box]], move b : Box) -> Int { out.push(Mutex::new(move b)); 1 }
+    #|fn take_box(move b : Box) -> Int { b.n }
+    #|fn run_pair[T](f : (T) -> Unit, x : T, m : Mutex[Box]) -> Unit { f(x); ignore(m) }
+    #|fn pair_arr[T](xs : Array[T], x : T, m : Mutex[Array[T]]) -> Unit { xs.push(x); ignore(m) }
+    #|fn tri[T](f : (T) -> Unit, a : Int, g : (T) -> Unit, x : T) -> Unit { f(x); ignore(a); g(x) }
+    #|fn tri_e[T](f : (T) -> Unit, a : Int, c : Int, x : T) -> Unit { f(x); ignore(a); ignore(c) }
+    #|fn tri2[T](a : Int, c : Int, f : (T) -> Unit, x : T) -> Unit { ignore(a); ignore(c); f(x) }
+    #|fn borrow_int(b : Box) -> Int { b.n }
+    #|struct Runner {}
+    #|fn Runner::run_pair[T](self : Runner, f : (T) -> Unit, x : T, m : Mutex[Box]) -> Unit { ignore(self); f(x); ignore(m) }
+    #|fn Runner::pair_arr[T](self : Runner, xs : Array[T], x : T, m : Mutex[Array[T]]) -> Unit { ignore(self); xs.push(x); ignore(m) }
+    #|fn Runner::tri[T](self : Runner, f : (T) -> Unit, a : Int, g : (T) -> Unit, x : T) -> Unit { ignore(self); f(x); ignore(a); g(x) }
+    #|fn Runner::tri_e[T](self : Runner, f : (T) -> Unit, a : Int, c : Int, x : T) -> Unit { ignore(self); f(x); ignore(a); ignore(c) }
+    #|
+  // 1. [Bypass repro on base 669aa931] Binary lhs_needs_rhs: ==, !=, nested == (outer and inner), pending array index +, Mutex::new(move b)
+  cf_expect_only(
+    "bin == Ok(alias) vs move_ok",
+    hdr + "pub fn f() -> Unit { let keep : Array[Box] = []; let out : Array[Mutex[Box]] = []; let b = Box::{ n: 1 }; ignore(Ok(alias_int(keep, b)) == move_ok(out, move b)) }\n",
+    "E_NOT_SEND",
+  )
+  cf_expect_only(
+    "bin != Ok(alias) vs move_ok",
+    hdr + "pub fn f() -> Unit { let keep : Array[Box] = []; let out : Array[Mutex[Box]] = []; let b = Box::{ n: 1 }; ignore(Ok(alias_int(keep, b)) != move_ok(out, move b)) }\n",
+    "E_NOT_SEND",
+  )
+  cf_expect_only(
+    "bin == Ok(alias) vs box_ok(Mutex::new(move b))",
+    hdr + "pub fn f() -> Unit { let keep : Array[Box] = []; let b = Box::{ n: 1 }; ignore(Ok(alias_int(keep, b)) == box_ok(Mutex::new(move b))) }\n",
+    "E_NOT_SEND",
+  )
+  cf_expect_only(
+    "bin == nested Ok(alias_bool) vs eq_bool_ok(Ok(1) == move_ok)",
+    hdr + "pub fn f() -> Unit { let keep : Array[Box] = []; let out : Array[Mutex[Box]] = []; let b = Box::{ n: 1 }; ignore(Ok(alias_bool(keep, b)) == eq_bool_ok(Ok(1) == move_ok(out, move b))) }\n",
+    "E_NOT_SEND",
+  )
+  cf_expect_only(
+    "bin == nested inner Ok(alias) vs move_ok",
+    hdr + "pub fn f() -> Unit { let keep : Array[Box] = []; let out : Array[Mutex[Box]] = []; let b = Box::{ n: 1 }; ignore(Ok(true) == eq_bool_ok(Ok(alias_int(keep, b)) == move_ok(out, move b))) }\n",
+    "E_NOT_SEND",
+  )
+  cf_expect_only(
+    "bin + pending arr index alias vs move_int",
+    hdr + "pub fn f() -> Unit { let keep : Array[Box] = []; let out : Array[Mutex[Box]] = []; let a = []; let b = Box::{ n: 1 }; ignore(a[alias_int(keep, b)] + move_int(out, move b)) }\n",
+    "E_NOT_SEND",
+  )
+  cf_expect_only(
+    "physical_equal Ok(alias) vs move_ok",
+    hdr + "pub fn f() -> Unit { let keep : Array[Box] = []; let out : Array[Mutex[Box]] = []; let b = Box::{ n: 1 }; ignore(physical_equal(Ok(alias_int(keep, b)), move_ok(out, move b))) }\n",
+    "E_NOT_SEND",
+  )
+  // 2. [Bypass repro on base 669aa931] Generic fn/method defer_flags: closure and pending array
+  cf_expect_only(
+    "fn defer closure alias vs Mutex::new(move b)",
+    hdr + "pub fn f() -> Unit { let b = Box::{ n: 1 }; run_pair(fn(x) { b.n = x }, 999, Mutex::new(move b)) }\n",
+    "E_NOT_SEND",
+  )
+  cf_expect_only(
+    "fn defer pending arr vs Mutex::new(move xs)",
+    hdr + "pub fn f() -> Unit { let xs = []; pair_arr(xs, 1, Mutex::new(move xs)) }\n",
+    "E_NOT_SEND",
+  )
+  cf_expect_only(
+    "method defer closure alias vs Mutex::new(move b)",
+    hdr + "pub fn f() -> Unit { let r = Runner::{}; let b = Box::{ n: 1 }; r.run_pair(fn(x) { b.n = x }, 999, Mutex::new(move b)) }\n",
+    "E_NOT_SEND",
+  )
+  cf_expect_only(
+    "method defer pending arr vs Mutex::new(move xs)",
+    hdr + "pub fn f() -> Unit { let r = Runner::{}; let xs = []; r.pair_arr(xs, 1, Mutex::new(move xs)) }\n",
+    "E_NOT_SEND",
+  )
+  // 3. [Regression guards] Ternary interleave (defer0, eager1, defer2/eager2):
+  // Note: non-once closures bump uniq_repeat_depth, so moving an outer non-Send value inside
+  // a deferred closure is always rejected; these cases verify eager1 invalidation is preserved
+  // past pass 1 and into post-call state (and protects eager2).
+  cf_expect_only(
+    "fn tri (defer0, alias, defer2) then move b",
+    hdr + "pub fn f() -> Unit { let keep : Array[Box] = []; let b = Box::{ n: 1 }; tri(fn(x) { ignore(x) }, alias_int(keep, b), fn(y) { ignore(y) }, 1); ignore(Mutex::new(move b)) }\n",
+    "E_NOT_SEND",
+  )
+  cf_expect_only(
+    "method tri (defer0, alias, defer2) then move b",
+    hdr + "pub fn f() -> Unit { let r = Runner::{}; let keep : Array[Box] = []; let b = Box::{ n: 1 }; r.tri(fn(x) { ignore(x) }, alias_int(keep, b), fn(y) { ignore(y) }, 1); ignore(Mutex::new(move b)) }\n",
+    "E_NOT_SEND",
+  )
+  cf_expect_only(
+    "fn tri_e (defer0_read, alias, eager2_move)",
+    hdr + "pub fn f() -> Unit { let keep : Array[Box] = []; let out : Array[Mutex[Box]] = []; let b = Box::{ n: 1 }; tri_e(fn(x) { ignore(x); ignore(b.n) }, alias_int(keep, b), move_int(out, move b), 1) }\n",
+    "E_NOT_SEND",
+  )
+  cf_expect_only(
+    "method tri_e (defer0_read, alias, eager2_move)",
+    hdr + "pub fn f() -> Unit { let r = Runner::{}; let keep : Array[Box] = []; let out : Array[Mutex[Box]] = []; let b = Box::{ n: 1 }; r.tri_e(fn(x) { ignore(x); ignore(b.n) }, alias_int(keep, b), move_int(out, move b), 1) }\n",
+    "E_NOT_SEND",
+  )
+  // 4. [Regression guards] Move before later use still rejected by move checker
+  cf_expect_only(
+    "bin == Ok(move) vs move_ok",
+    hdr + "pub fn f() -> Unit { let out : Array[Mutex[Box]] = []; let b = Box::{ n: 1 }; ignore(Ok(take_box(move b)) == move_ok(out, move b)) }\n",
+    "E_USE_AFTER_MOVE",
+  )
+  // Non-once deferred closure also bumps repeat_depth, so Mutex::new(move b) reports E_NOT_SEND
+  // alongside E_USE_AFTER_MOVE at the subsequent eager alias_int(keep, b).
+  cf_expect_codes(
+    "fn tri (defer0_move, alias, defer2)",
+    hdr + "pub fn f() -> Unit { let keep : Array[Box] = []; let b = Box::{ n: 1 }; tri(fn(x) { ignore(x); ignore(Mutex::new(move b)) }, alias_int(keep, b), fn(y) { ignore(y) }, 1) }\n",
+    ["E_NOT_SEND", "E_USE_AFTER_MOVE"],
+  )
+  // 5. Legal non-conflicting usages must stay accepted
+  cf_expect_ok(
+    "bin == Ok(move) vs ok_val",
+    hdr + "pub fn f() -> Unit { let ok_val : Result[Int, String] = Ok(0); let b = Box::{ n: 1 }; ignore(Ok(take_box(move b)) == ok_val) }\n",
+  )
+  cf_expect_ok(
+    "bin == Ok(b.n) vs ok_val keeps b unique",
+    hdr + "pub fn f() -> Unit { let ok_val : Result[Int, String] = Ok(1); let b = Box::{ n: 1 }; ignore(Ok(b.n) == ok_val); ignore(Mutex::new(move b)) }\n",
+  )
+  cf_expect_ok(
+    "bin == Ok(b.n) vs ok_val after borrow_int keeps b unique",
+    hdr + "pub fn f() -> Unit { let ok_val : Result[Int, String] = Ok(1); let b = Box::{ n: 1 }; ignore(borrow_int(b)); ignore(Ok(b.n) == ok_val); ignore(Mutex::new(move b)) }\n",
+  )
+  cf_expect_ok(
+    "bin + pending arr index b.n vs 1 keeps b unique",
+    hdr + "pub fn f() -> Unit { let a = []; let b = Box::{ n: 0 }; ignore(a[b.n] + 1); ignore(Mutex::new(move b)) }\n",
+  )
+  cf_expect_ok(
+    "physical_equal Ok(b.n) vs ok_val keeps b unique",
+    hdr + "pub fn f() -> Unit { let ok_val : Result[Int, String] = Ok(1); let b = Box::{ n: 1 }; ignore(physical_equal(Ok(b.n), ok_val)); ignore(Mutex::new(move b)) }\n",
+  )
+  cf_expect_ok(
+    "fn tri (defer0, b.n, defer2) keeps b unique",
+    hdr + "pub fn f() -> Unit { let b = Box::{ n: 1 }; tri(fn(x) { ignore(x) }, b.n, fn(y) { ignore(y) }, 1); ignore(Mutex::new(move b)) }\n",
+  )
+  cf_expect_ok(
+    "method tri (defer0, b.n, defer2) keeps b unique",
+    hdr + "pub fn f() -> Unit { let r = Runner::{}; let b = Box::{ n: 1 }; r.tri(fn(x) { ignore(x) }, b.n, fn(y) { ignore(y) }, 1); ignore(Mutex::new(move b)) }\n",
+  )
+  // 6. [Regression guards] Uniqueness-ask isolation and replay across reverse checking
+  cf_expect_only(
+    "bin == Ok(b.n) vs alias+move after borrow_int",
+    hdr + "pub fn f() -> Unit { let keep : Array[Box] = []; let out : Array[Mutex[Box]] = []; let b = Box::{ n: 1 }; ignore(borrow_int(b)); ignore(Ok(b.n) == { let _ = alias_int(keep, b); move_ok(out, move b) }) }\n",
+    "E_NOT_SEND",
+  )
+  cf_expect_only(
+    "bin == Ok(a.n) vs Ok(use_later) preserves rhs ask",
+    hdr + "pub fn f() -> Unit { let keep : Array[Box] = []; let a = Box::{ n: 1 }; let b = Box::{ n: 2 }; ignore(Ok(a.n) == Ok(use_later(keep, b))); ignore(Mutex::new(move b)) }\nfn use_later(keep : Array[Box], b : Box) -> Int { keep.push(b); 0 }\n",
+    "E_NOT_SEND",
+  )
+  // 7. [R3 bypass repros on R2 8b883f6d] Reassignment during reverse/deferred check must not restore uniqueness,
+  // reference fields and `let y = move b` must stay blocked when pre-invalidated.
+  cf_expect_only(
+    "H1: bin == Ok(reassign) vs rd(alias) then Mutex::new(move b)",
+    hdr + "pub fn f() -> Unit { let keep : Array[Box] = []; let mut b = Box::{ n: 1 }; keep.push(b); ignore(Ok({ b = Box::{ n: 2 }; 0 }) == rd(alias_int(keep, b))); ignore(Mutex::new(move b)) }\n",
+    "E_NOT_SEND",
+  )
+  cf_expect_only(
+    "H8: bin == Ok(move_int) vs rd(reassign)",
+    hdr + "pub fn f() -> Unit { let keep : Array[Box] = []; let out : Array[Mutex[Box]] = []; let mut b = Box::{ n: 1 }; keep.push(b); ignore(Ok(move_int(out, move b)) == rd({ b = Box::{ n: 2 }; 0 })) }\n",
+    "E_NOT_SEND",
+  )
+  cf_expect_only(
+    "H8p: physical_equal Ok(move_int) vs rd(reassign)",
+    hdr + "pub fn f() -> Unit { let keep : Array[Box] = []; let out : Array[Mutex[Box]] = []; let mut b = Box::{ n: 1 }; keep.push(b); ignore(physical_equal(Ok(move_int(out, move b)), rd({ b = Box::{ n: 2 }; 0 }))) }\n",
+    "E_NOT_SEND",
+  )
+  cf_expect_only(
+    "H8i: pending a[move_int] + reassign",
+    hdr + "pub fn f() -> Unit { let keep : Array[Box] = []; let out : Array[Mutex[Box]] = []; let a = []; let mut b = Box::{ n: 1 }; keep.push(b); ignore(a[move_int(out, move b)] + { b = Box::{ n: 2 }; 0 }) }\n",
+    "E_NOT_SEND",
+  )
+  cf_expect_only(
+    "H2: bin == Ok(closure captures b.n) vs reassign + move_ok",
+    hdr + "pub fn f() -> Unit { let hold : Array[() -> Int] = []; let out : Array[Mutex[Box]] = []; let mut b = Box::{ n: 1 }; ignore(Ok({ hold.push(fn() { b.n }); 0 }) == { b = Box::{ n: 2 }; move_ok(out, move b) }) }\n",
+    "E_NOT_SEND",
+  )
+  cf_expect_only(
+    "H3: fn tri_e (defer closure, reassign, eager move_int)",
+    hdr + "pub fn f() -> Unit { let out : Array[Mutex[Box]] = []; let mut b = Box::{ n: 1 }; tri_e(fn(x) { b.n = x }, { b = Box::{ n: 2 }; 1 }, move_int(out, move b), 1) }\n",
+    "E_NOT_SEND",
+  )
+  cf_expect_only(
+    "H3m: method tri_e (defer closure, reassign, eager move_int)",
+    hdr + "pub fn f() -> Unit { let r = Runner::{}; let out : Array[Mutex[Box]] = []; let mut b = Box::{ n: 1 }; r.tri_e(fn(x) { b.n = x }, { b = Box::{ n: 2 }; 1 }, move_int(out, move b), 1) }\n",
+    "E_NOT_SEND",
+  )
+  cf_expect_only(
+    "ref field: bin == Ok(alias(w.inner)) vs move_wrap_ok",
+    hdr + "pub fn f() -> Unit { let keep : Array[Box] = []; let out : Array[Mutex[Wrap]] = []; let w = Wrap::{ inner: Box::{ n: 1 } }; ignore(Ok(alias_int(keep, w.inner)) == move_wrap_ok(out, move w)) }\n",
+    "E_NOT_SEND",
+  )
+  cf_expect_only(
+    "let y = move b cannot bypass pre-invalidation",
+    hdr + "pub fn f() -> Unit { let keep : Array[Box] = []; let out : Array[Mutex[Box]] = []; let b = Box::{ n: 1 }; ignore(Ok(alias_int(keep, b)) == { let y = move b; move_ok(out, move y) }) }\n",
+    "E_NOT_SEND",
+  )
+  // 8. [R3 false-positive fixes] Non-aliasing pure Send field reads, read-only methods, and leading eager args stay accepted.
+  cf_expect_ok(
+    "FPa: bin == Ok(b.n) vs move_ok(out, move b)",
+    hdr + "pub fn f() -> Unit { let out : Array[Mutex[Box]] = []; let b = Box::{ n: 1 }; ignore(Ok(b.n) == move_ok(out, move b)) }\n",
+  )
+  cf_expect_ok(
+    "FPb: bin != Ok(xs.length()) vs rd(xs.length()) then Mutex::new(move xs)",
+    hdr + "pub fn f() -> Unit { let out : Array[Mutex[Array[Int]]] = []; let xs = [1, 2]; if Ok(xs.length()) != rd(xs.length()) { return }; out.push(Mutex::new(move xs)) }\n",
+  )
+  cf_expect_ok(
+    "FP1: bin == Ok(b.n) vs rd(b.n) then Mutex::new(move b)",
+    hdr + "pub fn f() -> Unit { let b = Box::{ n: 1 }; ignore(Ok(b.n) == rd(b.n)); ignore(Mutex::new(move b)) }\n",
+  )
+  cf_expect_ok(
+    "FP4: physical_equal(Ok(b.n), rd(b.n)) then Mutex::new(move b)",
+    hdr + "pub fn f() -> Unit { let b = Box::{ n: 1 }; ignore(physical_equal(Ok(b.n), rd(b.n))); ignore(Mutex::new(move b)) }\n",
+  )
+  cf_expect_ok(
+    "FP6: pending a[b.n] + b.n then Mutex::new(move b)",
+    hdr + "pub fn f() -> Unit { let a = []; let b = Box::{ n: 0 }; ignore(a[b.n] + b.n); ignore(Mutex::new(move b)) }\n",
+  )
+  cf_expect_ok(
+    "E1: [None, Some(b.n)] == [Some(b.n)] then Mutex::new(move b)",
+    hdr + "pub fn f() -> Unit { let b = Box::{ n: 1 }; ignore([None, Some(b.n)] == [Some(b.n)]); ignore(Mutex::new(move b)) }\n",
+  )
+  cf_expect_ok(
+    "E2: (None, b.n) == (Some(1), b.n) then Mutex::new(move b)",
+    hdr + "pub fn f() -> Unit { let b = Box::{ n: 1 }; ignore((None, b.n) == (Some(1), b.n)); ignore(Mutex::new(move b)) }\n",
+  )
+  cf_expect_ok(
+    "FPc: tri2 leading eager alias + reassign before deferred closure",
+    hdr + "pub fn f() -> Unit { let keep : Array[Box] = []; let mut b = Box::{ n: 1 }; tri2(alias_int(keep, b), { b = Box::{ n: 2 }; 1 }, fn(x) { ignore(x) }, 1); ignore(Mutex::new(move b)) }\n",
+  )
+  // 9. [R4 UniqSnap stale-reference fixes] infer_refine_binding replaces env.sc.binds[slot];
+  // UniqSnap must read/write env.sc.binds[slot] directly instead of caching VarBinding refs.
+  cf_expect_only(
+    "R4 P0-a: bin == Ok(xs.push) vs rd(closure captures xs.length) then Mutex::new(move xs)",
+    hdr + "pub fn f() -> Unit { let hold : Array[() -> Int] = []; let xs = []; ignore(Ok({ xs.push(1); 0 }) == rd({ hold.push(fn() { xs.length() }); 0 })); ignore(Mutex::new(move xs)) }\n",
+    "E_NOT_SEND",
+  )
+  cf_expect_only(
+    "R4 P0-b: physical_equal Ok(xs.push) vs rd(closure captures xs.length) then Mutex::new(move xs)",
+    hdr + "pub fn f() -> Unit { let hold : Array[() -> Int] = []; let xs = []; ignore(physical_equal(Ok({ xs.push(1); 0 }), rd({ hold.push(fn() { xs.length() }); 0 }))); ignore(Mutex::new(move xs)) }\n",
+    "E_NOT_SEND",
+  )
+  cf_expect_ok(
+    "R4 P1-a: bin == Ok(xs.length) vs rd(xs.push) then Mutex::new(move xs)",
+    hdr + "pub fn f() -> Unit { let xs = []; ignore(Ok(xs.length()) == rd({ xs.push(1); 1 })); ignore(Mutex::new(move xs)) }\n",
+  )
+  cf_expect_ok(
+    "R4 P1-b: pending a[0] + a.push then Mutex::new(move a)",
+    hdr + "pub fn f() -> Unit { let a = []; ignore(a[0] + { a.push(1); 1 }); ignore(Mutex::new(move a)) }\n",
+  )
+  cf_expect_only(
+    "R4 P2-1: if branch captures xs.length while else refines xs via push",
+    hdr + "pub fn f(q : Bool, hold : Array[() -> Int]) -> Unit { let xs = []; if q { hold.push(fn() { xs.length() }) } else { xs.push(1) }; ignore(Mutex::new(move xs)) }\n",
+    "E_NOT_SEND",
+  )
+}

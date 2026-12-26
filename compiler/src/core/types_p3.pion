@@ -2060,7 +2060,7 @@ fn alias_path_unique(env : Env, path : Array[String]) -> Bool {
     Some(slot) => {
       if env.loop_preserved_unique.contains(slot) { return true }
       let b = env.sc.binds[slot]
-      b.is_unique && !b.is_weak && b.repeat_depth >= env.uniq_repeat_depth
+      uniq_usable(env, b) && !b.is_weak
     }
     None => false
   }
@@ -5160,6 +5160,7 @@ fn make_default_arg_env(
         init_span: empty_sp,
         init_end_col: 0,
         is_unique: false,
+        uniq_pre_inv: 0,
         is_weak: false,
         is_send_clo: false,
         is_escaped: false,
@@ -8682,6 +8683,10 @@ fn check_fn_call(
       cei = cei + 1
     }
   }
+  let (first_defer_ci, last_eager_ci) = uniq_defer_bounds(check_order, defer_flags, default_flags)
+  let uniq_out_of_order = has_deferred && first_defer_ci < last_eager_ci
+  let mut uniq_defer : Option[UniqOrder] = None
+  let mut uniq_defer_active = false
   let mut pass = 0
   while pass < 2 {
     if pass == 1 && !has_deferred {
@@ -8692,9 +8697,22 @@ fn check_fn_call(
       let i = check_order[ci]
       let is_def = i < default_flags.length() && default_flags[i]
       let defer_cl = i < defer_flags.length() && defer_flags[i]
-      if (pass == 0 && defer_cl) || (pass == 1 && !defer_cl) {
+      if pass == 0 && defer_cl {
+        if uniq_out_of_order && ci == first_defer_ci {
+          env.branch_depth = env.branch_depth + 1
+          uniq_defer_active = true
+          uniq_defer = uniq_order_new(env, check_order.length())
+        }
+        let _ = uniq_order_pre_inv(tc, env, uniq_defer, resolved_args[i])
         ci = ci + 1
         continue
+      }
+      if pass == 1 && !defer_cl {
+        ci = ci + 1
+        continue
+      }
+      if pass == 1 {
+        uniq_order_restore_for_step(env, uniq_defer, ci)
       }
       let p_is_into = !is_def && param_is_into_at(finfo.decl.params, i)
     let raw_i = if use_named {
@@ -8969,9 +8987,19 @@ fn check_fn_call(
       }
       qt_tx_commit(tc)
     }
+    if !is_def {
+      uniq_order_finish_step(env, uniq_defer, ci)
+    }
     ci = ci + 1
   }
+  if pass == 0 {
+    uniq_order_end_pass0(env, uniq_defer)
+  }
   pass = pass + 1
+  }
+  uniq_order_commit(env, uniq_defer)
+  if uniq_defer_active {
+    env.branch_depth = env.branch_depth - 1
   }
   let recheck_mark = tc.diagnostics.length()
   if has_tp {
@@ -10013,6 +10041,7 @@ struct CheckBinaryFrame {
   rhs : Expr
   span : Span
   mut operand_ty : Ty
+  uniq_rev : Option[UniqOrder]
 }
 
 ///|
@@ -10079,6 +10108,8 @@ fn check_binary_chain(
               }) &&
               expr_is_pending_arr_index(tc, env, lhs))
           if lhs_needs_rhs {
+            let urev = uniq_rev_begin(tc, env, lhs)
+            env.branch_depth = env.branch_depth + 1
             frames.push(CheckBinaryFrame::{
               state: 2,
               op: op,
@@ -10086,6 +10117,7 @@ fn check_binary_chain(
               rhs: rhs,
               span: sp,
               operand_ty: TError,
+              uniq_rev: urev,
             })
             cur = rhs
             cur_exp = None
@@ -10097,6 +10129,7 @@ fn check_binary_chain(
               rhs: rhs,
               span: sp,
               operand_ty: TError,
+              uniq_rev: None,
             })
             cur = lhs
             cur_exp = lhs_exp
@@ -10159,12 +10192,15 @@ fn check_binary_chain(
       }
       has_val = true
     } else if st == 2 {
+      uniq_rev_mid(env, frame.uniq_rev, rhs)
       frame.state = 3
       frame.operand_ty = cur_ty
       cur = lhs
       cur_exp = Some(cur_ty)
       has_val = false
     } else {
+      uniq_rev_end(env, frame.uniq_rev, lhs)
+      env.branch_depth = env.branch_depth - 1
       let rty = frame.operand_ty
       let lty = cur_ty
       let _ = frames.pop()
@@ -11131,7 +11167,6 @@ fn expr_is_known_pure_send(tc : TypeChecker, env : Env, e : Expr) -> Bool {
 /// The unique bindings before a branch, which of them some branch gave up, and
 /// what is to be asked for them: at the start, and in any branch.
 struct UniqSnap {
-  bs : Array[VarBinding]
   slots : Array[Int]
   inv : Array[Bool]
   asks : Array[Option[Array[UniqAsk]]]
@@ -11140,18 +11175,22 @@ struct UniqSnap {
 
 ///|
 fn uniq_snapshot_active(env : Env) -> Option[UniqSnap] {
+  uniq_snapshot_below(env, env.sc.binds.length())
+}
+
+///|
+fn uniq_snapshot_below(env : Env, limit : Int) -> Option[UniqSnap] {
   if !env.track_unique { return None }
-  let bs : Array[VarBinding] = []
   let inv : Array[Bool] = []
   let has_ut = match env.uc { Some(ut) => ut.asks.length() > 0; None => false }
   let slots : Array[Int] = []
   let asks : Array[Option[Array[UniqAsk]]] = []
   let binds = env.sc.binds
+  let cap = if limit < binds.length() { limit } else { binds.length() }
   let mut si = 0
-  while si < binds.length() {
+  while si < cap {
     let b = binds[si]
     if b.is_unique {
-      bs.push(b)
       inv.push(false)
       slots.push(si)
       if has_ut {
@@ -11160,10 +11199,10 @@ fn uniq_snapshot_active(env : Env) -> Option[UniqSnap] {
     }
     si = si + 1
   }
-  if bs.length() == 0 {
+  if slots.length() == 0 {
     None
   } else {
-    Some(UniqSnap::{ bs: bs, slots: slots, inv: inv, asks: asks, all: if has_ut { asks.copy() } else { [] } })
+    Some(UniqSnap::{ slots: slots, inv: inv, asks: asks, all: if has_ut { asks.copy() } else { [] } })
   }
 }
 
@@ -11173,22 +11212,24 @@ fn uniq_branch_record_and_restore(env : Env, snapshot : Option[UniqSnap], restor
     Some(value) => value
     None => return
   }
-  let (bs, inv) = (s.bs, s.inv)
+  let (slots, inv) = (s.slots, s.inv)
+  let binds = env.sc.binds
   let ut_opt = match env.uc { Some(ut) if ut.asks.length() > 0 => Some(ut); _ => None }
   let mut i = 0
-  while i < bs.length() {
-    if !bs[i].is_unique {
+  while i < slots.length() {
+    let slot = slots[i]
+    let b = binds[slot]
+    if !b.is_unique {
       inv[i] = true
     }
     match ut_opt {
       Some(ut) => {
-        let slot = s.slots[i]
         match ut.asks.get(slot) {
           Some(now) => {
             let base = if i < s.asks.length() { s.asks[i] } else { None }
             let base_len = match base { Some(xs) => xs.length(); None => 0 }
             if now.length() != base_len {
-              while s.all.length() < bs.length() { s.all.push(None) }
+              while s.all.length() < slots.length() { s.all.push(None) }
               let all = match s.all[i] { Some(xs) => xs.copy(); None => [] }
               for a in now { if !uc_asked(all, a) { all.push(a) } }
               s.all[i] = Some(all)
@@ -11206,7 +11247,7 @@ fn uniq_branch_record_and_restore(env : Env, snapshot : Option[UniqSnap], restor
       None => ()
     }
     if restore {
-      bs[i].is_unique = true
+      b.is_unique = true
     }
     i = i + 1
   }
@@ -11218,22 +11259,568 @@ fn uniq_branch_commit(env : Env, snapshot : Option[UniqSnap]) -> Unit {
     Some(value) => value
     None => return
   }
-  let (bs, inv) = (s.bs, s.inv)
+  let (slots, inv) = (s.slots, s.inv)
+  let binds = env.sc.binds
   let has_all = s.all.length() > 0 && env.uc is Some(_)
   let mut i = 0
-  while i < bs.length() {
+  while i < slots.length() {
     if inv[i] {
-      bs[i].is_unique = false
+      binds[slots[i]].is_unique = false
     }
     if has_all && i < s.all.length() {
       let base_len = if i < s.asks.length() { match s.asks[i] { Some(xs) => xs.length(); None => 0 } } else { 0 }
       match s.all[i] {
-        Some(xs) if xs.length() != base_len => uc_track(env).asks.set(s.slots[i], xs)
+        Some(xs) if xs.length() != base_len => uc_track(env).asks.set(slots[i], xs)
         _ => ()
       }
     }
     i = i + 1
   }
+}
+
+///|
+/// Whether `b` is currently usable as a uniquely owned value (neither aliased,
+/// pre-invalidated by an enclosing out-of-order check, nor from an outer loop/closure).
+fn uniq_usable(env : Env, b : VarBinding) -> Bool {
+  b.is_unique && b.uniq_pre_inv == 0 && b.repeat_depth >= env.uniq_repeat_depth
+}
+
+///|
+/// Returns `(first_defer_ci, last_eager_ci)` in `check_order` (ignoring default args).
+/// Only when `first_defer_ci < last_eager_ci` does a generic call evaluate out of source order.
+fn uniq_defer_bounds(
+  check_order : Array[Int],
+  defer_flags : Array[Bool],
+  default_flags : Array[Bool],
+) -> (Int, Int) {
+  let n = check_order.length()
+  let mut first_defer = n
+  let mut last_eager = -1
+  let mut ci = 0
+  while ci < n {
+    let i = check_order[ci]
+    let is_def = i < default_flags.length() && default_flags[i]
+    if !is_def {
+      let defer_cl = i < defer_flags.length() && defer_flags[i]
+      if defer_cl {
+        if first_defer == n {
+          first_defer = ci
+        }
+      } else {
+        last_eager = ci
+      }
+    }
+    ci = ci + 1
+  }
+  (first_defer, last_eager)
+}
+
+///|
+/// Records uniqueness asks added by a single source-order step (`step`) on `slot`.
+struct UniqStepAsk {
+  step : Int
+  slot : Int
+  asks : Array[UniqAsk]
+}
+
+///|
+/// Tracks uniqueness pre-invalidation (`pre_cnt`) and per-step real invalidations when
+/// subexpressions are type-checked out of runtime evaluation order
+/// (`check_binary_chain` `lhs_needs_rhs`, `physical_equal`, and generic call
+/// `defer_flags`). `first_inv[bi]` holds the earliest source-order step index
+/// (`0..n_steps-1`, or `n_steps` if none) whose real evaluation invalidated `env.sc.binds[snap.slots[bi]]`.
+struct UniqOrder {
+  snap : UniqSnap
+  n_steps : Int
+  first_inv : Array[Int]
+  pre_cnt : Array[Int]
+  step_asks : Array[UniqStepAsk]
+}
+
+///|
+fn uniq_field_ty(tc : TypeChecker, oty : Ty, field : String) -> Option[Ty] {
+  match oty {
+    TTuple(elems) => {
+      let idx = parse_tuple_index(field)
+      if idx >= 0 && idx < elems.length() {
+        Some(elems[idx])
+      } else {
+        None
+      }
+    }
+    TStruct(name, args) =>
+      match tc_lookup_struct_info(tc, name) {
+        Some(si) => {
+          let mut i = 0
+          while i < si.field_names.length() {
+            if si.field_names[i] == field && i < si.field_tys.length() {
+              return Some(subst_ty(si.field_tys[i], make_subst(si.decl.type_params, args)))
+            }
+            i = i + 1
+          }
+          None
+        }
+        None => None
+      }
+    _ => None
+  }
+}
+
+///|
+/// Whether `e` is a non-closure field-read chain rooted at an outer binding whose final
+/// field type is purely immutable and `Send` (so reading it cannot alias or escape the root).
+fn uniq_pure_field_chain_ok(
+  tc : TypeChecker,
+  env : Env,
+  e : Expr,
+  locals : Map[String, Bool],
+) -> Bool {
+  let fields : Array[String] = []
+  let mut cur = e
+  while true {
+    match cur {
+      EField(inner, fname, _) => {
+        fields.push(fname)
+        cur = inner
+      }
+      _ => break
+    }
+  }
+  if fields.length() == 0 {
+    return false
+  }
+  let name = match cur {
+    EIdent(n, _) => n
+    _ => return false
+  }
+  if locals.contains(name) {
+    return true
+  }
+  let mut ty = match env_lookup(env, name) {
+    Some(b) => b.ty
+    None => return false
+  }
+  let mut i = fields.length() - 1
+  while i >= 0 {
+    match uniq_field_ty(tc, ty, fields[i]) {
+      Some(ft) => ty = ft
+      None => return false
+    }
+    i = i - 1
+  }
+  ty_is_pure_immut_send(tc, ty)
+}
+
+///|
+fn uniq_pre_inv_ident(env : Env, st : UniqOrder, name : String, locals : Map[String, Bool]) -> Bool {
+  if locals.contains(name) {
+    return false
+  }
+  match env.sc.vars.get(name) {
+    Some(slot) => {
+      let mut bi = 0
+      while bi < st.snap.slots.length() {
+        if st.snap.slots[bi] == slot {
+          let b = env.sc.binds[slot]
+          st.pre_cnt[bi] = st.pre_cnt[bi] + 1
+          b.uniq_pre_inv = b.uniq_pre_inv + 1
+          return true
+        }
+        bi = bi + 1
+      }
+      false
+    }
+    None => false
+  }
+}
+
+///|
+fn uniq_mark_pre_inv_stmts(
+  tc : TypeChecker,
+  env : Env,
+  st : UniqOrder,
+  stmts : Array[Stmt],
+  locals : Map[String, Bool],
+  no_pure : Bool,
+) -> Bool {
+  let mut any = false
+  let mut i = 0
+  while i < stmts.length() {
+    match stmts[i] {
+      SSkipped(_) => panic(BODY_LEFT_OUT)
+      SLet(name, _, _, init, _) => {
+        if uniq_mark_pre_inv_expr(tc, env, st, init, locals, no_pure) { any = true }
+        locals.set(name, true)
+      }
+      SLetTuple(names, _, init, _) => {
+        if uniq_mark_pre_inv_expr(tc, env, st, init, locals, no_pure) { any = true }
+        for nm in names {
+          if nm != "_" { locals.set(nm, true) }
+        }
+      }
+      SAssign(lhs, rhs, _) | SCompoundAssign(_, lhs, rhs, _) => {
+        if uniq_mark_pre_inv_expr(tc, env, st, lhs, locals, true) { any = true }
+        if uniq_mark_pre_inv_expr(tc, env, st, rhs, locals, no_pure) { any = true }
+      }
+      SGuard(cond, else_body, _) => {
+        if uniq_mark_pre_inv_expr(tc, env, st, cond, locals, no_pure) { any = true }
+        let else_locals = locals.copy()
+        if uniq_mark_pre_inv_stmts(tc, env, st, else_body, else_locals, no_pure) { any = true }
+        collect_cond_is_locals(cond, locals)
+      }
+      SWhile(cond, body, _) => {
+        let body_locals = locals.copy()
+        if uniq_mark_pre_inv_expr(tc, env, st, cond, body_locals, no_pure) { any = true }
+        collect_cond_is_locals(cond, body_locals)
+        if uniq_mark_pre_inv_stmts(tc, env, st, body, body_locals, no_pure) { any = true }
+      }
+      SBenchLoop(body, _) => {
+        let body_locals = locals.copy()
+        if uniq_mark_pre_inv_stmts(tc, env, st, body, body_locals, no_pure) { any = true }
+      }
+      SFor(init_s, cond, step_s, body, _) => {
+        let for_locals = locals.copy()
+        if uniq_mark_pre_inv_stmts(tc, env, st, [init_s], for_locals, no_pure) { any = true }
+        if uniq_mark_pre_inv_expr(tc, env, st, cond, for_locals, no_pure) { any = true }
+        if uniq_mark_pre_inv_stmts(tc, env, st, [step_s], for_locals, no_pure) { any = true }
+        let body_locals = for_locals.copy()
+        if uniq_mark_pre_inv_stmts(tc, env, st, body, body_locals, no_pure) { any = true }
+      }
+      SForRange(vname, start_e, end_e, _, body, _) => {
+        if uniq_mark_pre_inv_expr(tc, env, st, start_e, locals, no_pure) { any = true }
+        if uniq_mark_pre_inv_expr(tc, env, st, end_e, locals, no_pure) { any = true }
+        let inner_locals = locals.copy()
+        inner_locals.set(vname, true)
+        if uniq_mark_pre_inv_stmts(tc, env, st, body, inner_locals, no_pure) { any = true }
+      }
+      SForIn(idx_name, vname, iter_e, body, _) => {
+        if uniq_mark_pre_inv_expr(tc, env, st, iter_e, locals, no_pure) { any = true }
+        let inner_locals = locals.copy()
+        if idx_name != "" && idx_name != "_" { inner_locals.set(idx_name, true) }
+        inner_locals.set(vname, true)
+        if uniq_mark_pre_inv_stmts(tc, env, st, body, inner_locals, no_pure) { any = true }
+      }
+      SReturn(opt, _) =>
+        match opt {
+          Some(e) => if uniq_mark_pre_inv_expr(tc, env, st, e, locals, no_pure) { any = true }
+          None => ()
+        }
+      SBreak(_) | SContinue(_) => ()
+      SDebugAssert(c, m, _) => {
+        if uniq_mark_pre_inv_expr(tc, env, st, c, locals, no_pure) { any = true }
+        if uniq_mark_pre_inv_expr(tc, env, st, m, locals, no_pure) { any = true }
+      }
+      SExpr(e, _) => if uniq_mark_pre_inv_expr(tc, env, st, e, locals, no_pure) { any = true }
+    }
+    i = i + 1
+  }
+  any
+}
+
+///|
+fn uniq_mark_pre_inv_expr(
+  tc : TypeChecker,
+  env : Env,
+  st : UniqOrder,
+  e : Expr,
+  locals : Map[String, Bool],
+  no_pure : Bool,
+) -> Bool {
+  match e {
+    EInt(_, _) | EInt64(_, _) | EUInt(_, _) | EUInt64(_, _) | EDouble(_, _) | EFloat(_, _) | EBool(_, _) => false
+    EByte(_, _) | EChar(_, _) | EString(_, _) | EUnit(_) | EPath(_, _, _) => false
+    EIdent(name, _) => uniq_pre_inv_ident(env, st, name, locals)
+    EMove(inner, _) =>
+      match inner {
+        EIdent(_, _) => false
+        _ => uniq_mark_pre_inv_expr(tc, env, st, inner, locals, true)
+      }
+    EUnary(_, inner, _) | EAs(inner, _, _) | ETry(inner, _) | ENamedArg(_, _, inner, _) =>
+      uniq_mark_pre_inv_expr(tc, env, st, inner, locals, no_pure)
+    EMutArg(inner, _) => uniq_mark_pre_inv_expr(tc, env, st, inner, locals, true)
+    EBinary(op, l, r, _) =>
+      if op == "&&" && expr_has_is(l) {
+        let and_locals = locals.copy()
+        let a = uniq_mark_pre_inv_expr(tc, env, st, l, and_locals, no_pure)
+        collect_cond_is_locals(l, and_locals)
+        let b = uniq_mark_pre_inv_expr(tc, env, st, r, and_locals, no_pure)
+        a || b
+      } else {
+        let a = uniq_mark_pre_inv_expr(tc, env, st, l, locals, no_pure)
+        let b = uniq_mark_pre_inv_expr(tc, env, st, r, locals, no_pure)
+        a || b
+      }
+    ECall(callee, args, _) => {
+      let mut any = uniq_mark_pre_inv_expr(tc, env, st, callee, locals, no_pure)
+      for a in args {
+        if uniq_mark_pre_inv_expr(tc, env, st, a, locals, no_pure) { any = true }
+      }
+      any
+    }
+    EField(obj, _, _) =>
+      if !no_pure && uniq_pure_field_chain_ok(tc, env, e, locals) {
+        false
+      } else {
+        uniq_mark_pre_inv_expr(tc, env, st, obj, locals, no_pure)
+      }
+    EMethodCall(obj, _, args, _) => {
+      let mut any = uniq_mark_pre_inv_expr(tc, env, st, obj, locals, no_pure)
+      for a in args {
+        if uniq_mark_pre_inv_expr(tc, env, st, a, locals, no_pure) { any = true }
+      }
+      any
+    }
+    EIndex(obj, idx, _) => {
+      let a = uniq_mark_pre_inv_expr(tc, env, st, obj, locals, no_pure)
+      let b = uniq_mark_pre_inv_expr(tc, env, st, idx, locals, no_pure)
+      a || b
+    }
+    EArrayLit(elems, _) | ETuple(elems, _) | EInterp(elems, _) | EDotVariant(_, elems, _) => {
+      let mut any = false
+      for el in elems {
+        if uniq_mark_pre_inv_expr(tc, env, st, el, locals, no_pure) { any = true }
+      }
+      any
+    }
+    EStructLit(_, spread_opt, fields, _) => {
+      let mut any = match spread_opt {
+        Some(base) => uniq_mark_pre_inv_expr(tc, env, st, base, locals, no_pure)
+        None => false
+      }
+      for f in fields {
+        if uniq_mark_pre_inv_expr(tc, env, st, f.value, locals, no_pure) { any = true }
+      }
+      any
+    }
+    EBlock(stmts, _) => uniq_mark_pre_inv_stmts(tc, env, st, stmts, locals.copy(), no_pure)
+    EIf(cond, then_s, else_opt, _) => {
+      let then_locals = locals.copy()
+      let mut any = uniq_mark_pre_inv_expr(tc, env, st, cond, then_locals, no_pure)
+      collect_cond_is_locals(cond, then_locals)
+      if uniq_mark_pre_inv_stmts(tc, env, st, then_s, then_locals, no_pure) { any = true }
+      match else_opt {
+        Some(el) => if uniq_mark_pre_inv_expr(tc, env, st, el, locals, no_pure) { any = true }
+        None => ()
+      }
+      any
+    }
+    EMatch(scrut, arms, _) => {
+      let mut any = uniq_mark_pre_inv_expr(tc, env, st, scrut, locals, no_pure)
+      for arm in arms {
+        let arm_locals = locals.copy()
+        collect_pat_bindings(arm.pat, arm_locals)
+        match arm.guard_expr {
+          Some(ge) => {
+            if uniq_mark_pre_inv_expr(tc, env, st, ge, arm_locals, no_pure) { any = true }
+            collect_cond_is_locals(ge, arm_locals)
+          }
+          None => ()
+        }
+        if uniq_mark_pre_inv_expr(tc, env, st, arm.body, arm_locals, no_pure) { any = true }
+      }
+      any
+    }
+    EIs(scrut, _, _) => uniq_mark_pre_inv_expr(tc, env, st, scrut, locals, no_pure)
+    EClosure(params, _, body, _) => {
+      let inner_locals = locals.copy()
+      for p in params {
+        inner_locals.set(p.name, true)
+      }
+      uniq_mark_pre_inv_stmts(tc, env, st, body, inner_locals, true)
+    }
+    EScope(w, f, _) | ESpawn(w, f, _) => {
+      let a = uniq_mark_pre_inv_expr(tc, env, st, w, locals, no_pure)
+      let b = uniq_mark_pre_inv_expr(tc, env, st, f, locals, no_pure)
+      a || b
+    }
+  }
+}
+
+///|
+fn uniq_order_new(env : Env, n_steps : Int) -> Option[UniqOrder] {
+  let snap = match uniq_snapshot_active(env) {
+    Some(s) => s
+    None => return None
+  }
+  let n = snap.slots.length()
+  let first_inv : Array[Int] = []
+  let pre_cnt : Array[Int] = []
+  let mut i = 0
+  while i < n {
+    first_inv.push(n_steps)
+    pre_cnt.push(0)
+    if i < snap.asks.length() {
+      match snap.asks[i] {
+        Some(xs) => snap.asks[i] = Some(xs.copy())
+        None => ()
+      }
+    }
+    i = i + 1
+  }
+  Some(UniqOrder::{ snap: snap, n_steps: n_steps, first_inv: first_inv, pre_cnt: pre_cnt, step_asks: [] })
+}
+
+///|
+fn uniq_order_pre_inv(tc : TypeChecker, env : Env, st_opt : Option[UniqOrder], e : Expr) -> Bool {
+  let st = match st_opt {
+    Some(v) => v
+    None => return false
+  }
+  uniq_mark_pre_inv_expr(tc, env, st, e, Map([]), false)
+}
+
+///|
+fn uniq_order_end_pass0(env : Env, st_opt : Option[UniqOrder]) -> Unit {
+  let st = match st_opt {
+    Some(v) => v
+    None => return
+  }
+  let binds = env.sc.binds
+  let slots = st.snap.slots
+  let mut bi = 0
+  while bi < slots.length() {
+    let cnt = st.pre_cnt[bi]
+    if cnt > 0 {
+      let b = binds[slots[bi]]
+      b.uniq_pre_inv = b.uniq_pre_inv - cnt
+      st.pre_cnt[bi] = 0
+    }
+    bi = bi + 1
+  }
+}
+
+///|
+fn uniq_order_finish_step(env : Env, st_opt : Option[UniqOrder], step : Int) -> Unit {
+  let st = match st_opt {
+    Some(v) => v
+    None => return
+  }
+  let s = st.snap
+  let binds = env.sc.binds
+  let n = s.slots.length()
+  let mut bi = 0
+  while bi < n {
+    if !binds[s.slots[bi]].is_unique && step < st.first_inv[bi] {
+      st.first_inv[bi] = step
+    }
+    bi = bi + 1
+  }
+  match env.uc {
+    Some(ut) if ut.asks.length() > 0 => {
+      let mut ai = 0
+      while ai < n {
+        let slot = s.slots[ai]
+        match ut.asks.get(slot) {
+          Some(now) => {
+            let base = if ai < s.asks.length() { s.asks[ai] } else { None }
+            let added : Array[UniqAsk] = []
+            for a in now {
+              let in_base = match base {
+                Some(xs) => uc_asked(xs, a)
+                None => false
+              }
+              if !in_base && !uc_asked(added, a) {
+                added.push(a)
+              }
+            }
+            if added.length() > 0 {
+              st.step_asks.push(UniqStepAsk::{ step: step, slot: slot, asks: added })
+            }
+          }
+          None => ()
+        }
+        ai = ai + 1
+      }
+    }
+    _ => ()
+  }
+}
+
+///|
+fn uniq_order_restore_asks(env : Env, st : UniqOrder, up_to : Int) -> Unit {
+  let s = st.snap
+  if s.asks.length() == 0 && st.step_asks.length() == 0 {
+    return
+  }
+  match env.uc {
+    None => return
+    Some(ut) => {
+      let mut i = 0
+      while i < s.slots.length() {
+        let slot = s.slots[i]
+        let base = if i < s.asks.length() { s.asks[i] } else { None }
+        match base {
+          Some(xs) => ut.asks.set(slot, xs.copy())
+          None => ut.asks.remove(slot)
+        }
+        i = i + 1
+      }
+      for sa in st.step_asks {
+        if sa.step < up_to {
+          let cur = match ut.asks.get(sa.slot) {
+            Some(xs) => xs.copy()
+            None => []
+          }
+          for a in sa.asks {
+            if !uc_asked(cur, a) {
+              cur.push(a)
+            }
+          }
+          ut.asks.set(sa.slot, cur)
+        }
+      }
+    }
+  }
+}
+
+///|
+fn uniq_order_restore_for_step(env : Env, st_opt : Option[UniqOrder], step : Int) -> Unit {
+  let st = match st_opt {
+    Some(v) => v
+    None => return
+  }
+  let binds = env.sc.binds
+  let slots = st.snap.slots
+  let mut bi = 0
+  while bi < slots.length() {
+    binds[slots[bi]].is_unique = st.first_inv[bi] >= step
+    bi = bi + 1
+  }
+  uniq_order_restore_asks(env, st, step)
+}
+
+///|
+fn uniq_order_commit(env : Env, st_opt : Option[UniqOrder]) -> Unit {
+  let st = match st_opt {
+    Some(v) => v
+    None => return
+  }
+  uniq_order_restore_for_step(env, st_opt, st.n_steps)
+}
+
+///|
+fn uniq_rev_begin(tc : TypeChecker, env : Env, lhs : Expr) -> Option[UniqOrder] {
+  let st = match uniq_order_new(env, 2) {
+    Some(v) => v
+    None => return None
+  }
+  if !uniq_order_pre_inv(tc, env, Some(st), lhs) {
+    return None
+  }
+  Some(st)
+}
+
+///|
+fn uniq_rev_mid(env : Env, st_opt : Option[UniqOrder], _rhs : Expr) -> Unit {
+  uniq_order_finish_step(env, st_opt, 1)
+  uniq_order_end_pass0(env, st_opt)
+  uniq_order_restore_for_step(env, st_opt, 0)
+}
+
+///|
+fn uniq_rev_end(env : Env, st_opt : Option[UniqOrder], _lhs : Expr) -> Unit {
+  uniq_order_finish_step(env, st_opt, 0)
+  uniq_order_commit(env, st_opt)
 }
 
 ///|
@@ -12775,7 +13362,7 @@ fn loop_enter_flat_unique(
       Some(slot) => {
         if env.loop_preserved_unique.contains(slot) { continue }
         let b = env.sc.binds[slot]
-        if b.is_unique && !b.is_weak && b.repeat_depth >= env.uniq_repeat_depth && ty_is_flat_verify_unique(tc, b.ty) {
+        if uniq_usable(env, b) && !b.is_weak && ty_is_flat_verify_unique(tc, b.ty) {
           let targets = [name]
           let cond_ok = match cond {
             Some(c) => flat_expr_safe(tc, Some(env), known_tys, c, targets, false, "", locals)
@@ -13134,7 +13721,7 @@ fn check_expr_slow(
             uc_settle(tc, env, mb)
             if !mb.is_unique { tc.uniq_lost = uc_lost_of(env, mb) }
             u_weak = mb.is_weak
-            u_move_was_u = mb.is_unique && mb.repeat_depth >= env.uniq_repeat_depth
+            u_move_was_u = uniq_usable(env, mb)
             u_move_was_sc = mb.is_send_clo
           }
           None => ()
@@ -13161,7 +13748,7 @@ fn check_expr_slow(
               let cap_pure_send = !cb.is_mut && ty_is_pure_immut_send(tc, cb.ty)
               if !cap_pure_send {
                 u_clo_pure_send = false
-                if !(caps[ci].is_moved && !cb.is_mut && cb.is_unique && cb.repeat_depth >= env.uniq_repeat_depth) {
+                if !(caps[ci].is_moved && !cb.is_mut && uniq_usable(env, cb)) {
                   u_clo_all_owned = false
                 }
               }
@@ -13317,14 +13904,14 @@ fn check_expr_slow(
         match env_lookup(env, name) {
           Some(b) => {
             env.last_expr_send_clo = b.is_send_clo
-            if b.is_unique {
+            if b.is_unique && b.uniq_pre_inv == 0 {
               uc_settle(tc, env, b)
             }
             match env.region_st {
-              Some(st) => st.ident_unique = b.is_unique
+              Some(st) => st.ident_unique = b.is_unique && b.uniq_pre_inv == 0
               None => ()
             }
-            env.last_ident_move_ok = b.is_unique && b.repeat_depth >= env.uniq_repeat_depth
+            env.last_ident_move_ok = uniq_usable(env, b)
             env.last_ident_move_sc = b.is_send_clo && b.repeat_depth >= env.uniq_repeat_depth
             b.is_unique = false
           }

@@ -1170,12 +1170,17 @@ fn check_call_expr(
           _ => args[1]
         }
         let (ta, tb) = if expr_needs_rhs_ty_hint(tc, Some(env), a0) {
+          let urev = uniq_rev_begin(tc, env, a0)
+          env.branch_depth = env.branch_depth + 1
           let tb0 = check_expr(tc, env, a1, None)
+          uniq_rev_mid(env, urev, a1)
           let exp_a : Option[Ty] = match tb0 {
             TError => None
             _ => Some(tb0)
           }
           let ta0 = check_expr(tc, env, a0, exp_a)
+          uniq_rev_end(env, urev, a0)
+          env.branch_depth = env.branch_depth - 1
           (ta0, tb0)
         } else {
           let ta0 = check_expr(tc, env, a0, None)
@@ -3658,6 +3663,7 @@ fn check_if_expr(
   sp : Span,
   expected : Option[Ty],
 ) -> Ty {
+  let if_u_limit = env.sc.binds.length()
   env_push(env)
   let cty = check_cond_with_bindings(tc, env, cond)
   if !ty_compat(TBool, cty) {
@@ -3671,7 +3677,7 @@ fn check_if_expr(
       tc_shadow_hint(env, cond, TBool, "use a `Bool` condition"),
     )
   }
-  let if_u_snapshot = uniq_snapshot_active(env)
+  let if_u_snapshot = uniq_snapshot_below(env, if_u_limit)
   env.branch_depth = env.branch_depth + 1
   let then_ty = match else_opt {
     None => check_stmts_ex(tc, env, then_stmts, None, false)
@@ -3853,7 +3859,7 @@ fn check_match_expr(
               Some(ab) => {
                 uc_settle(tc, env, ab)
                 if ab.is_weak { arms_weak = true }
-                ab.is_unique
+                ab.is_unique && ab.uniq_pre_inv == 0
               }
               None => false
             }
@@ -4593,7 +4599,7 @@ fn check_spawn_expr(
               // Linear ownership transfer into spawned thread requires either `Send`
               // (or a Send-only closure) or uniquely owned local at the same loop/closure depth.
               if !is_send_ty(tc, b.ty, []) && !b.is_send_clo &&
-                !(b.is_unique && b.repeat_depth >= env.uniq_repeat_depth) {
+                !(uniq_usable(env, b)) {
                 tc_err(
                   tc,
                   cap.span,
@@ -4666,7 +4672,7 @@ fn check_spawn_expr(
               Some(fb) => {
                 uc_settle(tc, env, fb)
                 if !is_send_ty(tc, fb.ty, []) && !fb.is_send_clo &&
-                  !(fb.is_unique && fb.repeat_depth >= env.uniq_repeat_depth) {
+                  !(uniq_usable(env, fb)) {
                   tc_err(
                     tc,
                     fsp,
