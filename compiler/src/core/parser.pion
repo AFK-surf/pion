@@ -1009,6 +1009,21 @@ fn p_looks_like_angle_type_args(p : Parser) -> Bool {
 }
 
 ///|
+/// `[T : Eq]` on a `struct` or `enum`: the bound is read over, with one error.
+fn p_reject_type_bound(p : Parser, name : String) -> Unit {
+  let sp = p_advance_span(p)
+  while p_peek_kind(p) is TIdent || p_peek_kind(p) is TColonColon || p_peek_kind(p) is TPlus { p_skip(p) }
+  p_err(
+    p,
+    sp,
+    "the type parameter `" + name + "` of a `struct` or `enum` takes no bound",
+    "`" + name + "`",
+    "`" + name + " : ...`",
+    "write `" + name + "` here and the bound on the functions that need it: `fn f[" + name + " : ...](...)`",
+  )
+}
+
+///|
 fn p_parse_type_params(p : Parser) -> Array[String] {
   let params : Array[String] = []
   if !p_match_kind_lbracket(p) {
@@ -1084,6 +1099,7 @@ fn p_parse_type_params(p : Parser) -> Array[String] {
       _ => {
         let name = p_expect_ident(p, "type parameter")
         params.push(name)
+        if p_peek_kind(p) is TColon { p_reject_type_bound(p, name) }
         if !p_match_kind_comma(p) {
           if !p_match_kind_rbracket(p) && !p_list_eof(p, TRBracket) {
             let tok = p_peek(p)
@@ -1112,6 +1128,22 @@ fn p_parse_type_expr(p : Parser) -> TypeExpr {
   let t = p_parse_type_expr_open(p)
   p_nest_leave(p)
   t
+}
+
+///|
+/// `Int[]`, as other languages write `Array[Int]`; it is not `Int`.
+fn p_err_postfix_array(p : Parser, name : String, sp : Span, end : Span) -> TypeExpr {
+  let want = "Array[" + name + "]"
+  p_err(
+    p,
+    sp,
+    "an array of `" + name + "` is written `" + want + "`",
+    "`" + want + "`",
+    "`" + name + "[]`",
+    "write `" + want + "`",
+  )
+  p_add_edit(p, text_edit_replace(sp.file, sp.line, sp.col, end.line, end.col + 1, want, "maybe"))
+  TyName("Array", [TyName(name, [], sp)], sp)
 }
 
 ///|
@@ -1173,8 +1205,14 @@ fn p_parse_type_expr_open(p : Parser) -> TypeExpr {
         while !p_list_eof(p, TRBracket) {
           match p_peek_kind(p) {
             TRBracket => {
-              p_skip(p)
-              break
+              let end = p_advance_span(p)
+              // The `]` after a last comma; and `Array[]`, which is told that it
+              // wants an argument (`E_ARITY_MISMATCH`).
+              if args.length() > 0 || full_name == "Array" || full_name == "Option" || full_name == "Result" ||
+                full_name == "Map" {
+                break
+              }
+              return p_err_postfix_array(p, full_name, tok_span, end)
             }
             _ => {
               args.push(p_parse_type_expr(p))
@@ -4269,6 +4307,48 @@ fn p_parse_unary_operand(p : Parser) -> Expr {
 }
 
 ///|
+/// `gap: 8` or `gap~=8` in a call: the token at `sp` becomes `repl`.
+fn p_err_label(p : Parser, sp : Span, name : String, found : String, repl : String) -> Unit {
+  p_err(
+    p,
+    sp,
+    "an argument is passed by its name with `=`",
+    "`" + name + "=...`",
+    "`" + name + found + "...`",
+    "write `" + name + "=...`",
+  )
+  p_add_edit(p, text_edit_replace(sp.file, sp.line, sp.col, sp.line, sp.col + 1, repl, "maybe"))
+}
+
+///|
+/// `on_press=>{ save() }`, the form of a tag, as an argument of a call: `=>` and
+/// `{` follow the name as in a tag, and the block does not read the name, as the
+/// body of an arrow function `x=>{ x + 1 }` does.
+fn p_is_tag_handler(p : Parser, name : String) -> Bool {
+  let sp = p_peek_span(p)
+  if !(p_peek_kind_at(p, 2) is TLBrace) ||
+    p.tokens[p.pos + 1].pos_nl != raw_pack_pos(sp.line, sp.col + name.length(), false) {
+    return false
+  }
+  let mut depth = 0
+  let mut i = 2
+  while true {
+    match p_peek_kind_at(p, i) {
+      TLBrace => depth = depth + 1
+      TRBrace => {
+        depth = depth - 1
+        if depth == 0 { return true }
+      }
+      TIdent => if p_peek_val_at(p, i) == name { return false }
+      TEof => return false
+      _ => ()
+    }
+    i = i + 1
+  }
+  false
+}
+
+///|
 fn p_parse_arg_list(p : Parser) -> Array[Expr] {
   let args : Array[Expr] = []
   p_expect_lparen(p)
@@ -4293,10 +4373,40 @@ fn p_parse_arg_list(p : Parser) -> Array[Expr] {
               }
               TTilde => {
                 let sp = p_advance_span(p)
-                p_skip(p)
-                args.push(
-                  ENamedArg(arg_name, false, EIdent(arg_name, sp), sp),
+                let tilde = p_advance_span(p)
+                if p_peek_kind(p) is TEq {
+                  // `gap~ = 8` is how a parameter is declared.
+                  p_err_label(p, tilde, arg_name, "~=", "")
+                  p_skip(p)
+                  args.push(ENamedArg(arg_name, false, p_parse_expr(p), sp))
+                } else {
+                  args.push(
+                    ENamedArg(arg_name, false, EIdent(arg_name, sp), sp),
+                  )
+                }
+                true
+              }
+              TFatArrow if p_is_tag_handler(p, arg_name) => {
+                let sp = p_advance_span(p)
+                let arrow = p_advance_span(p)
+                p_err_code(
+                  p,
+                  sp,
+                  "E_HABIT_ARROW_FN",
+                  "`" + arg_name + "=>{ ... }` passes a closure in a tag, not in a call",
+                  "`" + arg_name + "=fn() { ... }`",
+                  "`" + arg_name + "=>{ ... }`",
+                  "write `" + arg_name + "=fn() { ... }`",
                 )
+                p_add_edit(p, text_edit_replace(arrow.file, arrow.line, arrow.col, arrow.line, arrow.col + 2, "=fn() ", "maybe"))
+                let body = p_parse_block_stmts(p)
+                args.push(ENamedArg(arg_name, false, EClosure([], TyMissing(sp), body, sp), sp))
+                true
+              }
+              TColon => {
+                let sp = p_advance_span(p)
+                p_err_label(p, p_advance_span(p), arg_name, ":", "=")
+                args.push(ENamedArg(arg_name, false, p_parse_expr(p), sp))
                 true
               }
               TQuestion =>
@@ -4432,6 +4542,35 @@ fn p_parse_postfix_tail(p : Parser, init_expr : Expr, start : Int) -> Expr {
 pub struct StructLitParsed {
   spread : Option[Expr]
   fields : Array[FieldInit]
+}
+
+///|
+/// `Point { x: 1 }`, as other languages write `Point::{ x: 1 }`: no block begins
+/// with `x :`. `word` is the last word of `name`, just read; `{` comes next.
+fn p_parse_bare_struct_lit(p : Parser, name : String, word : String, sp : Span) -> Option[Expr] {
+  if !(is_upper_start(word) &&
+    p_peek_kind_at(p, 1) is TIdent &&
+    p_peek_kind_at(p, 2) is TColon) {
+    return None
+  }
+  p_err(
+    p,
+    sp,
+    "the fields of `" + name + "` are written after `::`",
+    "`" + name + "::{ ... }`",
+    "`" + name + " { ... }`",
+    "write `" + name + "::{ ... }`",
+  )
+  let brace = p_peek_span(p)
+  let last = p.tokens[p.pos - 1].pos_nl
+  if brace.line == raw_tok_line(last) {
+    p_add_edit(
+      p,
+      text_edit_replace(sp.file, brace.line, raw_tok_col(last) + word.length(), brace.line, brace.col, "::", "machine"),
+    )
+  }
+  let f = p_parse_struct_lit_fields(p)
+  Some(EStructLit(name, f.spread, f.fields, sp))
 }
 
 ///|
@@ -5118,15 +5257,26 @@ fn p_parse_jsx_element(p : Parser, start_span : Span) -> Expr {
               }
               _ => {
                 let bad = p_peek(p)
+                let is_fn = p_peek_kind(p) is TKwFn
                 p_err(
                   p,
                   bad.span,
                   "expected string literal or `{expr}` for JSX attribute `" + aname + "`",
                   "string literal or `{expr}`",
                   bad.raw,
-                  "write `" + aname + "=\"...\"` or `" + aname + "={expr}`",
+                  if is_fn {
+                    "write `" + aname + "=>{ ... }`, or `" + aname + "={fn(...) { ... }}` for a closure that takes arguments"
+                  } else {
+                    "write `" + aname + "=\"...\"` or `" + aname + "={expr}`"
+                  },
                 )
-                EUnit(bad.span)
+                // The value is read as if it stood in braces, so that the rest
+                // of the tag is not reported word by word.
+                match p_peek_kind(p) {
+                  TKwFn | TIdent | TIntLit | TInt64Lit | TDoubleLit | TBoolTrue | TBoolFalse | TDot | TLBracket | TLParen =>
+                    p_parse_postfix_expr(p)
+                  _ => EUnit(bad.span)
+                }
               }
             }
             p_jsx_restore_stack(p, saved)
@@ -5871,12 +6021,24 @@ fn p_parse_primary_expr(p : Parser) -> Expr {
               if name == "Mutex" && mem == "new" {
                 p.has_move_or_spawn = true
               }
-              EPath(name, mem, sp)
+              let lit = if p_peek_kind(p) is TLBrace {
+                p_parse_bare_struct_lit(p, name + "::" + mem, mem, sp)
+              } else {
+                None
+              }
+              match lit {
+                Some(e) => e
+                None => EPath(name, mem, sp)
+              }
             }
           }
         }
       } else {
-        EIdent(name, sp)
+        let lit = if p_peek_kind(p) is TLBrace { p_parse_bare_struct_lit(p, name, name, sp) } else { None }
+        match lit {
+          Some(e) => e
+          None => EIdent(name, sp)
+        }
       }
     }
     _ => {

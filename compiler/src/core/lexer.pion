@@ -1201,6 +1201,36 @@ fn lex_stub_loc(cx : LexCtx, pos : Int) -> Int {
 }
 
 ///|
+/// `\` at `pos` before an ASCII character that no escape has: the text would
+/// lose its `\` in silence. `\(name)` is how Swift writes `\{name}`.
+fn lex_unknown_escape(source : String, pos : Int, sp : Span) -> Diagnostic {
+  let esc = source.slice(pos, pos + 2)
+  let mut end = pos + 2
+  while end < source.length() && is_ident_part(source.code_unit_at(end)) {
+    end = end + 1
+  }
+  let is_name = esc == "\\(" && end > pos + 2 && end < source.length() && source.code_unit_at(end) == 41
+  let name = if is_name { source.slice(pos + 2, end) } else { "..." }
+  let d = diag_new(
+    sp,
+    "E_PARSE",
+    "unknown escape `" + esc + "` in a string",
+    "`\\n`, `\\r`, `\\t`, `\\\\`, `\\\"`, `\\0`, `\\xHH`, `\\u{...}` or `\\{...}`",
+    esc,
+    if esc == "\\(" {
+      "a value in a string is written `\\{" + name + "}`"
+    } else {
+      "write `\\\\` for a backslash, or leave it out"
+    },
+  )
+  if is_name {
+    let to = sp.col + 3 + name.length()
+    d.edits.push(text_edit_replace(sp.file, sp.line, sp.col, sp.line, to, "\\{" + name + "}", "maybe"))
+  }
+  d
+}
+
+///|
 fn lex_raw_impl(file : String, source : String, record_spans : Bool, skip~ : Option[SkipFile] = None, only~ : Option[SkippedBody] = None) -> RawLexResult {
   let utf8 = host_str_is_utf8()
   let is_stub = file.ends_with(".pionstub")
@@ -1922,6 +1952,7 @@ fn lex_punct(cx : LexCtx, ch : Int, start_pos : Int, start_line : Int, start_col
           pos = ures.next_pos
         } else {
           let un = str_scalar_len(source, pos + 1, utf8)
+          if un == 1 && next_c != 39 { diags.push(lex_unknown_escape(source, pos, span_new(file, line, col))) }
           sb.write_char(str_scalar_at(source, pos + 1, utf8).unsafe_to_char())
           pos = pos + 1 + un
           col = col + 1 + un
@@ -2064,6 +2095,7 @@ fn lex_punct(cx : LexCtx, ch : Int, start_pos : Int, start_line : Int, start_col
             pos = ures.next_pos
           } else {
             let un = str_scalar_len(source, pos + 1, utf8)
+            if un == 1 && next_c != 39 { diags.push(lex_unknown_escape(source, pos, span_new(file, line, col))) }
             sb.write_char(str_scalar_at(source, pos + 1, utf8).unsafe_to_char())
             pos = pos + 1 + un
             col = col + 1 + un

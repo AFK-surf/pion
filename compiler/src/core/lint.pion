@@ -3189,6 +3189,44 @@ fn lint_walk_exprs(ctx : LintDeclCtx, es : Array[Expr]) -> Unit {
 }
 
 ///|
+/// `_`, a small-letter name (it is new here, whatever it is called) and a tuple
+/// of these match every value.
+fn lint_pat_always_matches(p : Pattern) -> Bool {
+  match p {
+    PWild(_) => true
+    PIdent(n, _) => !is_upper_start(n)
+    PTuple(ps, _) => {
+      for x in ps {
+        if !lint_pat_always_matches(x) { return false }
+      }
+      true
+    }
+    _ => false
+  }
+}
+
+///|
+/// Rule 5 for what stands after a pattern that always matches, at `sp`: `what`,
+/// the arm below it or the `else`.
+fn lint_note_never_reached(ctx : LintDeclCtx, p : Pattern, what : String, sp : Span, fixit : String) -> Unit {
+  let name = match p {
+    PWild(_) => "_"
+    PIdent(n, _) => n
+    _ => "(...)"
+  }
+  ctx.out.push(
+    diag_new(
+      sp,
+      "L_UNREACHABLE_CODE",
+      "this " + what + " never runs: `" + name + "` before it matches every value",
+      "reachable " + what,
+      "unreachable " + what,
+      if name == "_" { "put the `_` arm last" } else { fixit },
+    ),
+  )
+}
+
+///|
 fn lint_walk_expr(ctx : LintDeclCtx, e : Expr) -> Array[Int] {
   match e {
     EInt(_, _) => ctx.no_caps
@@ -3307,6 +3345,19 @@ fn lint_walk_expr(ctx : LintDeclCtx, e : Expr) -> Array[Int] {
     ETuple(es, _) => lint_walk_exprs_union(ctx, es)
     EBlock(stmts, _) => lint_walk_block(ctx, stmts)
     EIf(cond, then_s, else_opt, _) => {
+      match cond {
+        EIs(_, pat, _) =>
+          if lint_pat_always_matches(pat) && else_opt is Some(ee) {
+            lint_note_never_reached(
+              ctx,
+              pat,
+              "`else`",
+              expr_span(ee),
+              "write `if let Some(x) = ...` to test an `Option`; a small-letter name alone matches every value",
+            )
+          }
+        _ => ()
+      }
       lint_walk_expr(ctx, cond)
       let pre_had = ctx.retained_caps.length() > 0
       let pre_map = if pre_had {
@@ -3345,6 +3396,21 @@ fn lint_walk_expr(ctx : LintDeclCtx, e : Expr) -> Array[Int] {
       }
     }
     EMatch(scrut, arms, _) => {
+      for k, arm in arms {
+        if k + 1 < arms.length() &&
+          arm.guard_expr is None &&
+          (arm.or_group == 0 || arm.or_group != arms[k + 1].or_group) &&
+          lint_pat_always_matches(arm.pat) {
+          lint_note_never_reached(
+            ctx,
+            arm.pat,
+            "arm",
+            arms[k + 1].span,
+            "a small-letter name in a pattern is new and matches every value: name the case, or compare in a guard, `_ if x == name => ...`",
+          )
+          break
+        }
+      }
       lint_walk_expr(ctx, scrut)
       let pre_had = ctx.retained_caps.length() > 0
       let pre_map = if pre_had {

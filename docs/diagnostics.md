@@ -1232,6 +1232,14 @@ For example, if a function ends in `{ f(`, finish the arguments and add `)` befo
 The diagnostic points to the end of the file and names the innermost missing delimiter.
 There is no automatic edit because more arguments, elements or statements may be missing too.
 
+### Unknown escape in a string (`E_PARSE`)
+
+A backslash before an ASCII character that no escape has used to be dropped: `"\d+"` was `d+`, and `"Hello \(name)"` printed `Hello (name)`.
+
+- For a value in the text, write `\{name}`. The attached edit does this for a plain name. It is `"maybe"` because the text could be meant as it stands.
+- For a backslash in the text, write `\\`: `"\\d+"`.
+- For the text as it was, leave the backslash out: `"d+"`, `"Hello (name)"`.
+
 ### Reserved keyword used as a name (`E_PARSE`)
 
 `scope`, `type`, `match`, `guard`, `val` and the other keywords of `SPEC.md` §3.1 cannot name a parameter, a local, a loop variable or a field.
@@ -1255,6 +1263,12 @@ After `if unsafe { a } else { b }` the head has no body left, and the diagnostic
 
 - For a variable of that name, write `if (unsafe) { a } else { b }`. The attached edit does this. It is `"maybe"` because the body could be missing instead.
 - For an unsafe block as the condition, add the body: `if unsafe { ready(p) } { a } else { b }`.
+
+### Array type written `T[]` (`E_PARSE`)
+
+`Int[]` used to be read as `Int`, so `fn first(xs : Int[]) -> Int { xs }` compiled and took one number.
+Write `Array[Int]`, as the attached edit does, or `Int` where one value was meant.
+The edit is `"maybe"` because it changes the type of what compiled before.
 
 ### E_PARSE: nesting budget
 
@@ -1425,6 +1439,7 @@ pub fn double(x : Int) -> Int {
 A statement appears after a statically diverging statement (`return`, `break`, `continue`, `panic`, or diverging block).
 
 Any `Never`-returning call such as `panic`/`abort`, or an all-diverging `if`/`match`/block, also makes subsequent statements unreachable.
+So does a pattern that matches every value: a small-letter name in a pattern is new, whatever else has that name, so in `match tab { home => ... search => ... }` only the first arm runs, and in `if let x = user { ... } else { ... }` the `else` never does. Write `_ if tab == home => ...` and `if let Some(x) = user`.
 
 ```pion before
 pub fn f(x : Int) -> Int {

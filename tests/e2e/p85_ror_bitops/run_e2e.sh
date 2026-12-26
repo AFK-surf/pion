@@ -201,7 +201,7 @@ cat > "$TMP_DIR/bad_arity.pion" <<'EOF'
 struct Pair { a : Int }
 fn Pair::sum(self : Pair, x : Int, y : Int) -> Int { self.a + x + y }
 pub fn main() -> Int {
-  let p = Pair { a: 1 }
+  let p = Pair::{ a: 1 }
   p.sum(2)
 }
 EOF

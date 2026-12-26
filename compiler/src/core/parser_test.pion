@@ -399,3 +399,65 @@ test "unsafe blocks need no parentheses in heads" {
     assert_true(ds[0].edits.length() == 1 && ds[0].edits[0].replacement == "(unsafe)", src)
   }
 }
+
+///|
+test "parser recovery: labels, records, attributes and arrays as other languages write them" {
+  let head =
+  #|struct Opt { value : String }
+  #|fn f(o : Int, gap~ : Int = 3) -> Int { o + gap }
+  #|fn all(xs : Array[Opt]) -> Int { xs.length() }
+  #|fn Card(title~ : String, on_press~ : () -> Unit) -> Unit { let _ = title  on_press() }
+  let cases : Array[(String, String, String)] = [
+    ("fn g() -> Int { f(1, gap: 8) }", "write `gap=...`", "="),
+    ("fn g() -> Int { f(1, gap~=8) }", "write `gap=...`", ""),
+    ("fn g() -> Int { all([Opt { value: \"a\" }]) }", "write `Opt::{ ... }`", "::"),
+    ("fn g(xs : Opt[]) -> Int { all(xs) }", "write `Array[Opt]`", "Array[Opt]"),
+    ("fn g(name : String) { <Card title=name on_press={fn() { }} /> }", "write `title=\"...\"` or `title={expr}`", ""),
+    (
+      "fn g() { <Card title=\"a\" on_press=fn() { let _ = 1 } /> }",
+      "write `on_press=>{ ... }`, or `on_press={fn(...) { ... }}` for a closure that takes arguments",
+      "",
+    ),
+  ]
+  for c in cases {
+    // One error each: what follows is read as it was meant.
+    let (_, json, ds) = check_one(head + "\n" + c.0)
+    assert_true(ds.length() == 1, json)
+    assert_eq(ds[0].code, "E_PARSE")
+    assert_eq(ds[0].fixit, c.1)
+    let repl = if ds[0].edits.length() == 0 { "" } else { ds[0].edits[0].replacement }
+    assert_eq(repl, c.2)
+  }
+  // A last comma before the `]` is no `Pair[]`.
+  let (_, json, ds) = check_one("struct Pair[A, B] { a : A  b : B }\nfn g(p : Pair[\n  Int,\n  Int,\n]) -> Int { p.a }")
+  assert_true(ds.length() == 0, json)
+}
+
+///|
+test "parser recovery: `name=>{ ... }` in a call, bounds on a type, `case` before a variant" {
+  let head = "fn Button(label~ : String, on_press~ : () -> Unit) -> Unit { let _ = label  on_press() }\nfn each(xs : Array[Int], f : (Int) -> Int) -> Int { f(xs[0]) }\n"
+  let cases = [
+    ("fn g(save : () -> Unit) -> Unit { Button(label=\"a\", on_press=>{ save() }) }", "E_HABIT_ARROW_FN", "write `on_press=fn() { ... }`", "=fn() "),
+    // An arrow function reads its parameter, or stands apart from it.
+    ("fn g() -> Int { each([1], x=>{ x + 1 }) }", "E_HABIT_ARROW_FN", "replace `x => ...` with `fn(x) { ... }`", ""),
+    ("fn g() -> Int { each([1], x => { 1 }) }", "E_HABIT_ARROW_FN", "replace `x => ...` with `fn(x) { ... }`", ""),
+    (
+      "struct Keep[T : Eq + ui::Show, U] { v : T  u : U }\nfn g(k : Keep[Int, Int]) -> Int { k.v }",
+      "E_PARSE",
+      "write `T` here and the bound on the functions that need it: `fn f[T : ...](...)`",
+      "",
+    ),
+    ("enum Tab { case Home\n case Search(Int)\n case Other }", "E_DUP_DEF", "write the variants without `case`: `enum Tab { A, B(Int) }`", ""),
+  ]
+  for c in cases {
+    let (src, code, fixit, repl) = c
+    let (_, json, ds) = check_one(head + src)
+    assert_true(ds.length() == 1, json)
+    assert_eq(ds[0].code, code)
+    assert_eq(ds[0].fixit, fixit)
+    assert_eq(if ds[0].edits.length() == 0 { "" } else { ds[0].edits[0].replacement }, repl)
+  }
+  // A variant may be called `case`.
+  let (ok, json, _) = check_one("enum Letter { case, title }\nfn g() -> Letter { Letter::case }")
+  assert_true(ok, json)
+}
