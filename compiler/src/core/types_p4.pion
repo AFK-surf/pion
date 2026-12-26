@@ -460,34 +460,9 @@ fn check_unary_expr(
     TBool
   } else if op == "-" {
     op_tparams_record(tc, env, "num", ity)
-    let neg_ok = match ity {
-      TInt
-      | TInt64
-      | TUInt
-      | TUInt64
-      | TDouble
-      | TFloat
-      | TByte
-      | TInt8
-      | TParam(_)
-      | TError
-      | TNever => true
-      _ => false
-    }
-    if !neg_ok {
-      tc_err(
-        tc,
-        sp,
-        "E_TYPE_MISMATCH",
-        "unary `-` is not supported on `" + ty_to_string(ity) + "`",
-        "numeric type",
-        ty_to_string(ity),
-        "apply `-` to a numeric expression",
-      )
-      TError
-    } else {
-      ity
-    }
+    if op_ty_satisfies(tc, "num", ity) { return ity }
+    tc_operand_err(tc, sp, "unary `-`", "num", ity, "apply `-` to a numeric expression")
+    TError
   } else {
     ity
   }
@@ -508,6 +483,7 @@ fn check_call_expr(
   match callee {
     EIdent(name, _) => {
       if name == "StringBuilder" {
+        let _ = tc_builtin_arity(tc, env, name, args, sp, 0, "StringBuilder()")
         return TStringBuilder
       }
       if name == "Map" {
@@ -540,8 +516,9 @@ fn check_call_expr(
           tc.extern_fns.contains(name)
       }
       if !has_user_callee {
-      if is_world_builtin(name) {
-        return check_world_builtin_call(tc, env, name, args, sp)
+      match world_builtin_sig(name) {
+        Some((params, ret)) => return check_world_builtin_call(tc, env, name, params, ret, args, sp)
+        None => ()
       }
       if name == "sha256_hex" {
         if tc_builtin_arity(tc, env, name, args, sp, 1, "sha256_hex(s : String)") {
@@ -1244,10 +1221,14 @@ fn check_call_expr(
         return TDouble
       }
       if name == "abort" || name == "panic" {
-        let mut i = 0
-        while i < args.length() {
-          let _ = check_expr(tc, env, args[i], None)
-          i = i + 1
+        if args.length() > 1 {
+          let _ = tc_builtin_arity(tc, env, name, args, sp, 1, name + "(message)")
+        } else if args.length() == 1 {
+          let mty = check_expr(tc, env, args[0], Some(TString))
+          if !ty_compat(TString, mty) {
+            tc_builtin_arg_err(tc, args[0], 0, name, TString, mty)
+            tc_add_panic_arg_edit(tc, args[0], mty, sp)
+          }
         }
         tc_mark_never_call(tc, sp)
         return TNever
@@ -1606,73 +1587,15 @@ fn check_call_expr(
       if str_arr_contains(env.type_params, qual) {
         return check_tparam_static_call(tc, env, qual, mem, args, qsp, sp)
       }
-      if qual == "Double" && mem == "from_bits" {
-        if args.length() >= 1 {
-          let bty = check_expr(tc, env, args[0], Some(TInt64))
-          if !ty_compat(TInt64, bty) {
-            tc_err(
-              tc,
-              expr_span(args[0]),
-              "E_TYPE_MISMATCH",
-              "`Double::from_bits` expects `Int64`",
-              "Int64",
-              ty_to_string(bty),
-              "pass an `Int64` bit pattern",
-            )
-          }
+      let is_float = qual == "Float" || qual == "Float32"
+      if (qual == "Double" && mem == "from_bits") || (is_float && (mem == "from_double" || mem == "from_int" || mem == "from_bits")) {
+        let from = if !is_float { TInt64 } else if mem == "from_double" { TDouble } else { TInt }
+        if args.length() == 1 {
+          let _ = tc_check_role_arg(tc, env, args[0], from, qual, mem, "argument")
+        } else {
+          let _ = tc_builtin_arity(tc, env, qual + "::" + mem, args, sp, 1, qual + "::" + mem + "(" + ty_to_string(from) + ")")
         }
-        return TDouble
-      }
-      if (qual == "Float" || qual == "Float32") && mem == "from_double" {
-        if args.length() >= 1 {
-          let dty = check_expr(tc, env, args[0], Some(TDouble))
-          if !ty_compat(TDouble, dty) {
-            tc_err(
-              tc,
-              expr_span(args[0]),
-              "E_TYPE_MISMATCH",
-              "`Float::from_double` expects `Double`",
-              "Double",
-              ty_to_string(dty),
-              "pass a `Double` value",
-            )
-          }
-        }
-        return TFloat
-      }
-      if (qual == "Float" || qual == "Float32") && mem == "from_int" {
-        if args.length() >= 1 {
-          let ity = check_expr(tc, env, args[0], Some(TInt))
-          if !ty_compat(TInt, ity) {
-            tc_err(
-              tc,
-              expr_span(args[0]),
-              "E_TYPE_MISMATCH",
-              "`Float::from_int` expects `Int`",
-              "Int",
-              ty_to_string(ity),
-              "pass an `Int` value",
-            )
-          }
-        }
-        return TFloat
-      }
-      if (qual == "Float" || qual == "Float32") && mem == "from_bits" {
-        if args.length() >= 1 {
-          let bty = check_expr(tc, env, args[0], Some(TInt))
-          if !ty_compat(TInt, bty) {
-            tc_err(
-              tc,
-              expr_span(args[0]),
-              "E_TYPE_MISMATCH",
-              "`Float::from_bits` expects `Int`",
-              "Int",
-              ty_to_string(bty),
-              "pass an `Int` bit pattern",
-            )
-          }
-        }
-        return TFloat
+        return if is_float { TFloat } else { TDouble }
       }
       if qual == "StringBuilder" && mem == "new" {
         let had_named = check_builtin_no_named_args(tc, env, args, "StringBuilder::new")
@@ -1930,63 +1853,21 @@ fn check_call_expr(
           _ => TArray(TError)
         }
       }
-      if qual == "Array" && mem == "make" {
+      if mem == "make" && (qual == "Array" || qual == "FixedArray" || qual == "ImmArray") {
         let exp_elem : Option[Ty] = match expected {
-          Some(TArray(e)) => Some(e)
+          Some(TArray(e)) if qual == "Array" => Some(e)
+          Some(TFixedArray(e)) if qual == "FixedArray" => Some(e)
+          Some(TImmArray(e)) if qual == "ImmArray" => Some(e)
           _ => None
         }
-        if args.length() >= 1 {
-          let lty = check_expr(tc, env, args[0], Some(TInt))
-          if !ty_compat(TInt, lty) {
-            tc_err(
-              tc,
-              expr_span(args[0]),
-              "E_TYPE_MISMATCH",
-              "`Array::make` length must be `Int`",
-              "Int",
-              ty_to_string(lty),
-              "pass an `Int` length",
-            )
-          }
-        }
-        let ety = if args.length() >= 2 {
+        let ety = if args.length() == 2 {
+          let _ = tc_check_role_arg(tc, env, args[0], TInt, qual, mem, "length")
           check_expr(tc, env, args[1], exp_elem)
         } else {
-          match exp_elem {
-            Some(e) => e
-            None => TError
-          }
+          let _ = tc_builtin_arity(tc, env, qual + "::make", args, sp, 2, qual + "::make(length, value)")
+          exp_elem.unwrap_or(TError)
         }
-        return TArray(ety)
-      }
-      if qual == "FixedArray" && mem == "make" {
-        let exp_elem : Option[Ty] = match expected {
-          Some(TFixedArray(e)) => Some(e)
-          _ => None
-        }
-        if args.length() >= 1 {
-          let lty = check_expr(tc, env, args[0], Some(TInt))
-          if !ty_compat(TInt, lty) {
-            tc_err(
-              tc,
-              expr_span(args[0]),
-              "E_TYPE_MISMATCH",
-              "`FixedArray::make` length must be `Int`",
-              "Int",
-              ty_to_string(lty),
-              "pass an `Int` length",
-            )
-          }
-        }
-        let ety = if args.length() >= 2 {
-          check_expr(tc, env, args[1], exp_elem)
-        } else {
-          match exp_elem {
-            Some(e) => e
-            None => TError
-          }
-        }
-        return TFixedArray(ety)
+        return if qual == "Array" { TArray(ety) } else if qual == "FixedArray" { TFixedArray(ety) } else { TImmArray(ety) }
       }
       if qual == "FixedArray" && mem == "makei" {
         let exp_elem : Option[Ty] = match expected {
@@ -2026,37 +1907,34 @@ fn check_call_expr(
         }
         return TFixedArray(ety)
       }
-      if qual == "FixedArray" && mem == "from_array" {
-        let exp_arr : Option[Ty] = match expected {
-          Some(TFixedArray(e)) => Some(TArray(e))
+      if mem == "from_array" && (qual == "FixedArray" || qual == "ImmArray") {
+        let exp_elem : Option[Ty] = match expected {
+          Some(TFixedArray(e)) if qual == "FixedArray" => Some(e)
+          Some(TImmArray(e)) if qual == "ImmArray" => Some(e)
           _ => None
         }
-        let ety = if args.length() >= 1 {
-          let aty = check_expr(tc, env, args[0], exp_arr)
-          match aty {
-            TArray(e) => e
-            TError =>
-              match expected {
-                Some(TFixedArray(e)) => e
-                _ => TError
-              }
-            _ => {
+        let mut ety = exp_elem.unwrap_or(TError)
+        if args.length() == 1 {
+          match check_expr(tc, env, args[0], match exp_elem { Some(e) => Some(TArray(e)); None => None }) {
+            TArray(e) => ety = e
+            TError => ()
+            aty => {
+              ety = TError
               tc_err(
                 tc,
                 expr_span(args[0]),
                 "E_TYPE_MISMATCH",
-                "`FixedArray::from_array` expects `Array[T]`",
+                "`" + qual + "::from_array` expects `Array[T]`",
                 "Array[T]",
                 ty_to_string(aty),
                 "pass an `Array[T]` value",
               )
-              TError
             }
           }
         } else {
-          TError
+          let _ = tc_builtin_arity(tc, env, qual + "::from_array", args, sp, 1, qual + "::from_array(array)")
         }
-        return TFixedArray(ety)
+        return if qual == "FixedArray" { TFixedArray(ety) } else { TImmArray(ety) }
       }
       if qual == "ImmArray" && mem == "new" {
         if args.length() != 0 {
@@ -2074,89 +1952,6 @@ fn check_call_expr(
           Some(TImmArray(e)) => TImmArray(e)
           _ => TImmArray(TError)
         }
-      }
-      if qual == "ImmArray" && mem == "make" {
-        let exp_elem : Option[Ty] = match expected {
-          Some(TImmArray(e)) => Some(e)
-          _ => None
-        }
-        if args.length() != 2 {
-          tc_err(
-            tc,
-            sp,
-            "E_ARITY_MISMATCH",
-            "`ImmArray::make` expects 2 arguments, found " + args.length().to_string(),
-            "2 args",
-            args.length().to_string() + " args",
-            "call `ImmArray::make(len, val)` with length and initial value",
-          )
-        }
-        if args.length() >= 1 {
-          let lty = check_expr(tc, env, args[0], Some(TInt))
-          if !ty_compat(TInt, lty) {
-            tc_err(
-              tc,
-              expr_span(args[0]),
-              "E_TYPE_MISMATCH",
-              "`ImmArray::make` length must be `Int`",
-              "Int",
-              ty_to_string(lty),
-              "pass an `Int` length",
-            )
-          }
-        }
-        let ety = if args.length() >= 2 {
-          check_expr(tc, env, args[1], exp_elem)
-        } else {
-          match exp_elem {
-            Some(e) => e
-            None => TError
-          }
-        }
-        return TImmArray(ety)
-      }
-      if qual == "ImmArray" && mem == "from_array" {
-        let exp_arr : Option[Ty] = match expected {
-          Some(TImmArray(e)) => Some(TArray(e))
-          _ => None
-        }
-        if args.length() != 1 {
-          tc_err(
-            tc,
-            sp,
-            "E_ARITY_MISMATCH",
-            "`ImmArray::from_array` expects 1 argument, found " + args.length().to_string(),
-            "1 arg",
-            args.length().to_string() + " args",
-            "call `ImmArray::from_array(arr)` with 1 `Array[T]` argument",
-          )
-        }
-        let ety = if args.length() >= 1 {
-          let aty = check_expr(tc, env, args[0], exp_arr)
-          match aty {
-            TArray(e) => e
-            TError =>
-              match expected {
-                Some(TImmArray(e)) => e
-                _ => TError
-              }
-            _ => {
-              tc_err(
-                tc,
-                expr_span(args[0]),
-                "E_TYPE_MISMATCH",
-                "`ImmArray::from_array` expects `Array[T]`",
-                "Array[T]",
-                ty_to_string(aty),
-                "pass an `Array[T]` value",
-              )
-              TError
-            }
-          }
-        } else {
-          TError
-        }
-        return TImmArray(ety)
       }
       if qual == "Channel" && mem == "new" {
         let had_named = check_builtin_no_named_args(tc, env, args, "Channel::new")
@@ -2897,19 +2692,8 @@ fn check_index_expr(
     infer_clear_pending_for_err(tc, env, non_idx_pending_name)
   }
   if pending_arr_name != "" {
-    let ity = check_expr(tc, env, idx, Some(TInt))
+    tc_check_index(tc, env, oty, idx, sp)
     env.uniq_last_recv_ty = oty
-    if !ty_compat(TInt, ity) {
-      tc_err(
-        tc,
-        sp,
-        "E_TYPE_MISMATCH",
-        "array index must be `Int`",
-        "Int",
-        ty_to_string(ity),
-        "use an `Int` index",
-      )
-    }
     match expected {
       Some(et) =>
         if !ty_has_unresolved(et) && !ty_contains_never(et) {
@@ -2939,18 +2723,7 @@ fn check_index_expr(
     }
     TArray(elem) | TFixedArray(elem) | TImmArray(elem) => {
       tc_let_infer_set(tc, sp, LI_TAG_IDX_OBJ, oty)
-      let ity = check_expr(tc, env, idx, Some(TInt))
-      if !ty_compat(TInt, ity) {
-        tc_err(
-          tc,
-          sp,
-          "E_TYPE_MISMATCH",
-          "array index must be `Int`",
-          "Int",
-          ty_to_string(ity),
-          "use an `Int` index",
-        )
-      }
+      tc_check_index(tc, env, oty, idx, sp)
       elem
     }
     TMap(kty, vty) => {
@@ -2971,12 +2744,12 @@ fn check_index_expr(
     }
     TString | TStrView => {
       tc_let_infer_set(tc, sp, LI_TAG_IDX_OBJ, oty)
-      let _ = check_expr(tc, env, idx, Some(TInt))
+      tc_check_index(tc, env, oty, idx, sp)
       TInt
     }
     TBytes | TImmBytes | TBytesView | TImmBytesView => {
       tc_let_infer_set(tc, sp, LI_TAG_IDX_OBJ, oty)
-      let _ = check_expr(tc, env, idx, Some(TInt))
+      tc_check_index(tc, env, oty, idx, sp)
       TByte
     }
     _ => {
@@ -4737,7 +4510,9 @@ fn check_as_expr(
       ity
     }
     _ => {
-      let ity = check_expr(tc, env, inner, if rty is TStrong(_) || rty is TWeak(_) { Some(rty) } else { None })
+      // To a number or `Ptr` it converts; any other type is the value's own, which `as` names.
+      let names = !ty_is_cast_scalar(rty) && !(rty is TPtr)
+      let ity = check_expr(tc, env, inner, if names { Some(rty) } else { None })
       if rty is TPtr && (ity is TInt || ity is TInt64 || ity is TUInt || ity is TUInt64) {
         tc_require_unsafe(tc, env, sp, "pointer_cast", "integer as Ptr")
       }
@@ -4779,6 +4554,7 @@ fn check_as_expr(
         } else if (ty_is_cast_scalar(ity) && ty_is_cast_scalar(rty)) ||
           ty_is_valid_ptr_cast(ity, rty) ||
           ty_compat(rty, ity) {
+          if names { tc_refine_fn_values(tc, env, inner, rty, "cannot cast this value to `" + ty_to_string(rty) + "`") }
           rty
         } else {
           tc_err(

@@ -7416,78 +7416,144 @@ fn ty_ast_size(t : Ty) -> Int {
 }
 
 ///|
-fn is_world_builtin(name : String) -> Bool {
-  name == "io_print" ||
-  name == "io_println" ||
-  name == "io_eprintln" ||
-  name == "io_read_line" ||
-  name == "fs_read" ||
-  name == "fs_read_if_exists" ||
-  name == "fs_write" ||
-  name == "fs_read_bytes" ||
-  name == "fs_read_bytes_if_exists" ||
-  name == "fs_write_bytes" ||
-  name == "fs_append" ||
-  name == "fs_mtime_ms" ||
-  name == "fs_exists" ||
-  name == "fs_is_dir" ||
-  name == "fs_mkdir_p" ||
-  name == "fs_list_dir" ||
-  name == "fs_remove" ||
-  name == "fs_remove_if_exists" ||
-  name == "fs_rename" ||
-  name == "fs_size" ||
-  name == "fs_lstat" ||
-  name == "fs_readlink" ||
-  name == "fs_symlink" ||
-  name == "fs_chmod" ||
-  name == "fs_read_range_nofollow" ||
-  name == "clock_now_ms" ||
-  name == "proc_exec" ||
-  name == "proc_exec_capture" ||
-  name == "proc_exec_capture_bytes" ||
-  name == "env_get" ||
-  name == "args_get" ||
-  name == "world_args" ||
-  name == "world_argc" ||
-  name == "world_argv"
-}
-
-///|
-/// The type of argument `i`, counted after the `World`, of the built-in `name`.
-fn world_builtin_param_ty(name : String, i : Int) -> Ty {
-  if name.starts_with("proc_exec") {
-    TArray(TString)
-  } else if name == "world_argv" || (name == "fs_chmod" && i == 1) || (name == "fs_read_range_nofollow" && i == 2) {
-    TInt
-  } else if name == "fs_read_range_nofollow" && i > 0 {
-    TInt64
-  } else if name == "fs_write_bytes" && i == 1 {
-    TBytes
-  } else {
-    TString
+/// What the `World` built-in `name` takes after the `World`, and what it returns.
+fn world_builtin_sig(name : String) -> Option[(Array[Ty], Ty)] {
+  match name {
+    "io_print" | "io_println" | "io_eprintln" => Some(([TString], TUnit))
+    "io_read_line" => Some(([], TOption(TString)))
+    "fs_read" | "fs_lstat" | "fs_readlink" => Some(([TString], TResult(TString, TString)))
+    "fs_read_if_exists" => Some(([TString], TResult(TOption(TString), TString)))
+    "fs_read_bytes" => Some(([TString], TResult(TBytes, TString)))
+    "fs_read_bytes_if_exists" => Some(([TString], TResult(TOption(TBytes), TString)))
+    "fs_read_range_nofollow" => Some(([TString, TInt64, TInt, TInt64], TResult(TBytes, TString)))
+    "fs_write" | "fs_append" => Some(([TString, TString], TResult(TUnit, TString)))
+    "fs_write_bytes" => Some(([TString, TBytes], TResult(TUnit, TString)))
+    "fs_mtime_ms" | "fs_size" => Some(([TString], TInt64))
+    "fs_exists" | "fs_is_dir" | "fs_mkdir_p" | "fs_remove" => Some(([TString], TBool))
+    "fs_remove_if_exists" => Some(([TString], TResult(TBool, TString)))
+    "fs_rename" | "fs_symlink" => Some(([TString, TString], TBool))
+    "fs_chmod" => Some(([TString, TInt], TBool))
+    "fs_list_dir" => Some(([TString], TArray(TString)))
+    "clock_now_ms" => Some(([], TInt64))
+    "proc_exec" => Some(([TArray(TString)], TInt))
+    "proc_exec_capture" => Some(([TArray(TString)], TResult(TString, TString)))
+    "proc_exec_capture_bytes" => Some(([TArray(TString)], TResult(TBytes, TString)))
+    "env_get" => Some(([TString], TOption(TString)))
+    "args_get" | "world_args" => Some(([], TArray(TString)))
+    "world_argc" => Some(([], TInt))
+    "world_argv" => Some(([TInt], TString))
+    _ => None
   }
 }
 
 ///|
+fn is_world_builtin(name : String) -> Bool { world_builtin_sig(name) is Some(_) }
+
+///|
+/// Whether `x.to_string()` is the text of an `x` of type `t`.
+fn tc_has_to_string(tc : TypeChecker, t : Ty) -> Bool {
+  match t {
+    TStruct(n, _) | TEnum(n, _) => tc.methods.get(n + "::to_string") is Some(m) && m.param_tys.length() == 1 && m.ret_ty is TString && !m.decl.is_unsafe
+    _ => tc_builtin_method_names(t).contains("to_string")
+  }
+}
+
+///|
+/// Reports argument `i` of the built-in `name`, which is a `got` where it takes a `want`.
+fn tc_builtin_arg_err(tc : TypeChecker, arg : Expr, i : Int, name : String, want : Ty, got : Ty) -> Unit {
+  let w = ty_to_string(want)
+  let text = want is TString && tc_has_to_string(tc, got)
+  tc_err(
+    tc,
+    expr_span(arg),
+    "E_TYPE_MISMATCH",
+    "argument " + (i + 1).to_string() + " of `" + name + "` expects `" + w + "`",
+    w,
+    ty_to_string(got),
+    if text { "write `" + interp_value_text(arg) + ".to_string()`" } else { "pass a `" + w + "` value" },
+  )
+}
+
+///|
+/// `panic(e)` with an `e` that is no `String` used to compile and to stop like `panic()`. The edit
+/// writes `panic(e.to_string())` where `e : got` has that text, and what it did where it has none.
+fn tc_add_panic_arg_edit(tc : TypeChecker, e : Expr, got : Ty, sp : Span) -> Unit {
+  let end = if e is EIdent(_, _) || e is EField(_, _, _) { expr_end_col(e) } else { -1 }
+  if end > 0 && tc_has_to_string(tc, got) {
+    tc_add_edit(tc, text_edit_insert(expr_span(e), end - expr_span(e).col, ".to_string()"))
+  } else if end > 0 && expr_span(e).line == sp.line && expr_name_col(e) == sp.col + 1 {
+    tc_add_edit(tc, text_edit_replace(sp.file, sp.line, sp.col + 1, sp.line, end, "", "machine"))
+  }
+}
+
+///|
+/// The column where `a` or `a.b.c`, written on one line, starts; -1 for anything else.
+fn expr_name_col(e : Expr) -> Int {
+  match e {
+    EIdent(_, sp) => sp.col
+    EField(o, _, sp) => if expr_span(o).line == sp.line { expr_name_col(o) } else { -1 }
+    _ => -1
+  }
+}
+
+///|
+/// Checks the argument of the built-in `recv::name` that is its `role` and must be a `want`.
+fn tc_check_role_arg(tc : TypeChecker, env : Env, arg : Expr, want : Ty, recv : String, name : String, role : String) -> Ty {
+  let got = check_expr(tc, env, arg, Some(want))
+  if !ty_compat(want, got) {
+    let w = ty_to_string(want)
+    tc_err(tc, expr_span(arg), "E_TYPE_MISMATCH", "`" + recv + "::" + name + "` expects `" + w + "` " + role, w, ty_to_string(got), "pass the " + role + " as `" + w + "`")
+  }
+  got
+}
+
+///|
+/// Checks the bounds of `method_name`, which cuts a string or a byte buffer.
+fn tc_check_range_args(tc : TypeChecker, env : Env, recv_ty : Ty, method_name : String, args : Array[Expr], sp : Span, params : Option[Array[Ty]]) -> Unit {
+  if tc_method_arity(tc, env, recv_ty, method_name, args, sp, tc_method_params2(params, TInt, TInt), "start, end") {
+    let _ = tc_check_role_arg(tc, env, args[0], TInt, ty_base_name(recv_ty), method_name, "start")
+    let _ = tc_check_role_arg(tc, env, args[1], TInt, ty_base_name(recv_ty), method_name, "end")
+  }
+}
+
+///|
+/// Checks the index of a value of type `oty`: an array, a string or a byte buffer.
+fn tc_check_index(tc : TypeChecker, env : Env, oty : Ty, idx : Expr, sp : Span) -> Unit {
+  let ity = check_expr(tc, env, idx, Some(TInt))
+  if !ty_compat(TInt, ity) {
+    let what = match oty {
+      TString | TStrView => "string"
+      TBytes | TImmBytes | TBytesView | TImmBytesView => "byte"
+      _ => "array"
+    }
+    tc_err(tc, sp, "E_TYPE_MISMATCH", what + " index must be `Int`", "Int", ty_to_string(ity), "use an `Int` index")
+  }
+}
+
+///|
+/// A call of the built-in `name`, which takes `params` after the `World` and returns `ret`. The
+/// `World` may be left out where one is in scope.
 fn check_world_builtin_call(
   tc : TypeChecker,
   env : Env,
   name : String,
+  params : Array[Ty],
+  ret : Ty,
   args : Array[Expr],
   sp : Span,
 ) -> Ty {
-  let arg_tys : Array[Ty] = []
-  let mut i = 0
-  while i < args.length() {
-    arg_tys.push(check_expr(tc, env, args[i], None))
-    i = i + 1
-  }
+  let mut off = if args.length() > params.length() { 1 } else { 0 }
   let mut has_world_arg = false
-  if arg_tys.length() > 0 {
-    match arg_tys[0] {
-      TWorld => has_world_arg = true
-      _ => ()
+  for i, arg in args {
+    let want = if i < off { TWorld } else if i - off < params.length() { params[i - off] } else { TError }
+    let aty = check_expr(tc, env, arg, Some(want))
+    if i == 0 && aty is TWorld {
+      has_world_arg = true
+      off = 1
+    } else if aty is TError {
+      if i >= off { tc_refine_fn_values(tc, env, arg, want, "in the argument of `" + name + "`") }
+    } else if !ty_compat(want, aty) && !(want is TBytes && aty is TImmBytes) && (i >= off || env.has_world) {
+      tc_builtin_arg_err(tc, arg, i, name, want, aty)
     }
   }
   if env.in_no_io {
@@ -7507,156 +7573,14 @@ fn check_world_builtin_call(
       tc_add_edit(tc, text_edit_insert_maybe(env.fn_lparen_span, 1, ins))
     }
   }
-  let offset = if has_world_arg { 1 } else { 0 }
-  for ai, aty in arg_tys {
-    if aty is TError && ai >= offset {
-      tc_refine_fn_values(tc, env, args[ai], world_builtin_param_ty(name, ai - offset), "in the argument of `" + name + "`")
-    }
+  let n = params.length()
+  if args.length() - off != n {
+    let call = StringBuilder::new()
+    call.write_string(name + "(world")
+    for p in params { call.write_string(", " + ty_to_string(p)) }
+    tc_builtin_arity_error(tc, name, args.length(), sp, n + off, call.to_string() + ")")
   }
-  if name == "io_print" || name == "io_println" || name == "io_eprintln" {
-    if arg_tys.length() > offset && !ty_compat(TString, arg_tys[offset]) {
-      tc_err(
-        tc,
-        sp,
-        "E_TYPE_MISMATCH",
-        "`" + name + "` expects `String` argument",
-        "String",
-        ty_to_string(arg_tys[offset]),
-        "pass a `String` value",
-      )
-    }
-    TUnit
-  } else if name == "io_read_line" {
-    TOption(TString)
-  } else if name == "fs_read" || name == "fs_lstat" || name == "fs_readlink" {
-    TResult(TString, TString)
-  } else if name == "fs_read_if_exists" {
-    TResult(TOption(TString), TString)
-  } else if name == "fs_read_bytes_if_exists" {
-    TResult(TOption(TBytes), TString)
-  } else if name == "fs_remove_if_exists" {
-    TResult(TBool, TString)
-  } else if name == "fs_write" || name == "fs_append" {
-    TResult(TUnit, TString)
-  } else if name == "fs_read_bytes" {
-    TResult(TBytes, TString)
-  } else if name == "fs_read_range_nofollow" {
-    if arg_tys.length() > offset && !ty_compat(TString, arg_tys[offset]) {
-      tc_err(
-        tc,
-        sp,
-        "E_TYPE_MISMATCH",
-        "`fs_read_range_nofollow` expects `String` path argument",
-        "String",
-        ty_to_string(arg_tys[offset]),
-        "pass a `String` path",
-      )
-    }
-    if arg_tys.length() > offset + 1 && !ty_compat(TInt64, arg_tys[offset + 1]) {
-      tc_err(
-        tc,
-        sp,
-        "E_TYPE_MISMATCH",
-        "`fs_read_range_nofollow` expects `Int64` offset argument",
-        "Int64",
-        ty_to_string(arg_tys[offset + 1]),
-        "pass an `Int64` offset",
-      )
-    }
-    if arg_tys.length() > offset + 2 && !ty_compat(TInt, arg_tys[offset + 2]) {
-      tc_err(
-        tc,
-        sp,
-        "E_TYPE_MISMATCH",
-        "`fs_read_range_nofollow` expects `Int` length argument",
-        "Int",
-        ty_to_string(arg_tys[offset + 2]),
-        "pass an `Int` length",
-      )
-    }
-    if arg_tys.length() > offset + 3 && !ty_compat(TInt64, arg_tys[offset + 3]) {
-      tc_err(
-        tc,
-        sp,
-        "E_TYPE_MISMATCH",
-        "`fs_read_range_nofollow` expects `Int64` expected_size argument",
-        "Int64",
-        ty_to_string(arg_tys[offset + 3]),
-        "pass an `Int64` expected_size",
-      )
-    }
-    TResult(TBytes, TString)
-  } else if name == "fs_write_bytes" {
-    if arg_tys.length() > offset + 1 && !ty_compat(TBytes, arg_tys[offset + 1]) && !ty_compat(TImmBytes, arg_tys[offset + 1]) {
-      tc_err(
-        tc,
-        sp,
-        "E_TYPE_MISMATCH",
-        "`fs_write_bytes` expects `Bytes` data argument",
-        "Bytes",
-        ty_to_string(arg_tys[offset + 1]),
-        "pass a `Bytes` value",
-      )
-    }
-    TResult(TUnit, TString)
-  } else if name == "fs_mtime_ms" {
-    TInt64
-  } else if name == "fs_exists" || name == "fs_is_dir" || name == "fs_mkdir_p" || name == "fs_remove" || name == "fs_rename" || name == "fs_symlink" {
-    TBool
-  } else if name == "fs_chmod" {
-    if arg_tys.length() > offset + 1 && !ty_compat(TInt, arg_tys[offset + 1]) {
-      tc_err(
-        tc,
-        sp,
-        "E_TYPE_MISMATCH",
-        "`fs_chmod` expects `Int` mode argument",
-        "Int",
-        ty_to_string(arg_tys[offset + 1]),
-        "pass an `Int` mode",
-      )
-    }
-    TBool
-  } else if name == "fs_size" {
-    TInt64
-  } else if name == "fs_list_dir" || name == "args_get" || name == "world_args" {
-    TArray(TString)
-  } else if name == "clock_now_ms" {
-    TInt64
-  } else if name == "proc_exec" || name == "world_argc" {
-    TInt
-  } else if name == "proc_exec_capture" {
-    if arg_tys.length() > offset && !ty_compat(TArray(TString), arg_tys[offset]) {
-      tc_err(
-        tc,
-        sp,
-        "E_TYPE_MISMATCH",
-        "`proc_exec_capture` expects `Array[String]` argv argument",
-        "Array[String]",
-        ty_to_string(arg_tys[offset]),
-        "pass an `Array[String]`",
-      )
-    }
-    TResult(TString, TString)
-  } else if name == "proc_exec_capture_bytes" {
-    if arg_tys.length() > offset && !ty_compat(TArray(TString), arg_tys[offset]) {
-      tc_err(
-        tc,
-        sp,
-        "E_TYPE_MISMATCH",
-        "`proc_exec_capture_bytes` expects `Array[String]` argv argument",
-        "Array[String]",
-        ty_to_string(arg_tys[offset]),
-        "pass an `Array[String]`",
-      )
-    }
-    TResult(TBytes, TString)
-  } else if name == "world_argv" {
-    TString
-  } else if name == "env_get" {
-    TOption(TString)
-  } else {
-    TUnit
-  }
+  ret
 }
 
 ///|
@@ -8429,15 +8353,12 @@ fn check_method_call(
       }
       if method_name == "code_unit_at" {
         if tc_method_arity(tc, env, recv_ty, method_name, args, sp, tc_method_params1(params, TInt), "index") {
-          let _ = check_expr(tc, env, args[0], Some(TInt))
+          let _ = tc_check_role_arg(tc, env, args[0], TInt, ty_base_name(recv_ty), method_name, "index")
         }
         return TInt
       }
       if method_name == "slice" {
-        if tc_method_arity(tc, env, recv_ty, method_name, args, sp, tc_method_params2(params, TInt, TInt), "start, end") {
-          let _ = check_expr(tc, env, args[0], Some(TInt))
-          let _ = check_expr(tc, env, args[1], Some(TInt))
-        }
+        tc_check_range_args(tc, env, recv_ty, method_name, args, sp, params)
         return TString
       }
       if method_name == "starts_with" ||
@@ -8582,10 +8503,7 @@ fn check_method_call(
         return TStrView
       }
       if method_name == "view" {
-        if tc_method_arity(tc, env, recv_ty, method_name, args, sp, tc_method_params2(params, TInt, TInt), "start, end") {
-          let _ = check_expr(tc, env, args[0], Some(TInt))
-          let _ = check_expr(tc, env, args[1], Some(TInt))
-        }
+        tc_check_range_args(tc, env, recv_ty, method_name, args, sp, params)
         return TStrView
       }
     }
@@ -8790,10 +8708,7 @@ fn check_method_call(
         return TInt
       }
       if method_name == "slice" {
-        if tc_method_arity(tc, env, recv_ty, method_name, args, sp, tc_method_params2(params, TInt, TInt), "start, end") {
-          let _ = check_expr(tc, env, args[0], Some(TInt))
-          let _ = check_expr(tc, env, args[1], Some(TInt))
-        }
+        tc_check_range_args(tc, env, recv_ty, method_name, args, sp, params)
         return TBytes
       }
       if method_name == "concat" {
@@ -9053,10 +8968,7 @@ fn check_method_call(
         return TBytesView
       }
       if method_name == "view" {
-        if tc_method_arity(tc, env, recv_ty, method_name, args, sp, tc_method_params2(params, TInt, TInt), "start, end") {
-          let _ = check_expr(tc, env, args[0], Some(TInt))
-          let _ = check_expr(tc, env, args[1], Some(TInt))
-        }
+        tc_check_range_args(tc, env, recv_ty, method_name, args, sp, params)
         return TBytesView
       }
       if method_name == "is_empty" {
@@ -9082,10 +8994,7 @@ fn check_method_call(
         return TImmBytes
       }
       if method_name == "slice" {
-        if tc_method_arity(tc, env, recv_ty, method_name, args, sp, tc_method_params2(params, TInt, TInt), "start, end") {
-          let _ = check_expr(tc, env, args[0], Some(TInt))
-          let _ = check_expr(tc, env, args[1], Some(TInt))
-        }
+        tc_check_range_args(tc, env, recv_ty, method_name, args, sp, params)
         return TImmBytes
       }
       if method_name == "concat" {
@@ -9145,10 +9054,7 @@ fn check_method_call(
         return TImmBytesView
       }
       if method_name == "view" {
-        if tc_method_arity(tc, env, recv_ty, method_name, args, sp, tc_method_params2(params, TInt, TInt), "start, end") {
-          let _ = check_expr(tc, env, args[0], Some(TInt))
-          let _ = check_expr(tc, env, args[1], Some(TInt))
-        }
+        tc_check_range_args(tc, env, recv_ty, method_name, args, sp, params)
         return TImmBytesView
       }
     }
@@ -9163,15 +9069,12 @@ fn check_method_call(
       }
       if method_name == "code_unit_at" {
         if tc_method_arity(tc, env, recv_ty, method_name, args, sp, tc_method_params1(params, TInt), "index") {
-          let _ = check_expr(tc, env, args[0], Some(TInt))
+          let _ = tc_check_role_arg(tc, env, args[0], TInt, ty_base_name(recv_ty), method_name, "index")
         }
         return TInt
       }
       if method_name == "subview" {
-        if tc_method_arity(tc, env, recv_ty, method_name, args, sp, tc_method_params2(params, TInt, TInt), "start, end") {
-          let _ = check_expr(tc, env, args[0], Some(TInt))
-          let _ = check_expr(tc, env, args[1], Some(TInt))
-        }
+        tc_check_range_args(tc, env, recv_ty, method_name, args, sp, params)
         return TStrView
       }
       if method_name == "trim" {
@@ -9350,10 +9253,7 @@ fn check_method_call(
         return TUnit
       }
       if method_name == "subview" {
-        if tc_method_arity(tc, env, recv_ty, method_name, args, sp, tc_method_params2(params, TInt, TInt), "start, end") {
-          let _ = check_expr(tc, env, args[0], Some(TInt))
-          let _ = check_expr(tc, env, args[1], Some(TInt))
-        }
+        tc_check_range_args(tc, env, recv_ty, method_name, args, sp, params)
         return if is_imm_bv { TImmBytesView } else { TBytesView }
       }
       if method_name == "to_bytes" {
@@ -10080,19 +9980,12 @@ fn check_method_call(
         }
         return TUnit
       }
-      if method_name == "get" {
+      if method_name == "get" || method_name == "contains" || method_name == "remove" {
         if tc_method_arity(tc, env, recv_ty, method_name, args, sp, tc_method_params1(params, kty), "key") {
-          let ak = check_expr(tc, env, args[0], Some(kty))
+          let ak = tc_check_role_arg(tc, env, args[0], kty, "Map", method_name, "key")
           tc_refine_map_key(tc, env, obj, recv_ty, ak, TError)
         }
-        return TOption(vty)
-      }
-      if method_name == "contains" || method_name == "remove" {
-        if tc_method_arity(tc, env, recv_ty, method_name, args, sp, tc_method_params1(params, kty), "key") {
-          let ak = check_expr(tc, env, args[0], Some(kty))
-          tc_refine_map_key(tc, env, obj, recv_ty, ak, TError)
-        }
-        return if method_name == "contains" { TBool } else { TUnit }
+        return if method_name == "get" { TOption(vty) } else if method_name == "contains" { TBool } else { TUnit }
       }
       if method_name == "keys" {
         check_no_args(tc, env, method_name, args, sp)
@@ -10500,13 +10393,13 @@ fn check_method_call(
       }
       if method_name == "store" {
         if tc_method_arity(tc, env, recv_ty, method_name, args, sp, tc_method_params1(params, TInt), "value") {
-          let _ = check_expr(tc, env, args[0], Some(TInt))
+          let _ = tc_check_role_arg(tc, env, args[0], TInt, "AtomicInt", method_name, "value")
         }
         return TUnit
       }
       if method_name == "fetch_add" {
         if tc_method_arity(tc, env, recv_ty, method_name, args, sp, tc_method_params1(params, TInt), "delta") {
-          let _ = check_expr(tc, env, args[0], Some(TInt))
+          let _ = tc_check_role_arg(tc, env, args[0], TInt, "AtomicInt", method_name, "delta")
         }
         return TInt
       }

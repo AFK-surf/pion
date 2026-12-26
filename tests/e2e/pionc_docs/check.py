@@ -240,9 +240,9 @@ check("docs #verify", rc == 0 and keys(j) == ["verify/#verify"], j)
 rc, j = docs_json("World")
 check("docs World", rc == 0 and keys(j) == ["world/World"] and "fs_read" in j["entries"][0]["body"], j)
 gen = runpy.run_path(str(root / "scripts/gen-docs-index.py"))
-builtins = gen["world_builtins"](gen["read"](gen["TYPES"]))
-summary = "World-gated builtins (first argument `world`): " + " ".join(builtins)
-check("World summary preserves builtin order", summary in j["entries"][0]["body"].splitlines(), j)
+builtins = gen["world_builtin_sigs"](gen["read"](gen["TYPES"]))
+summary = [x.partition(": ")[2].split() for x in j["entries"][0]["body"].splitlines() if x.startswith("World-gated builtins ")]
+check("World summary lists every builtin once", [sorted(x) for x in summary] == [sorted(builtins)], j)
 for sym in ("clock_monotonic_us", "fs_mmap_ro", "fs_write_atomic_bytes"):
     rc, j = docs_json(sym)
     check(f"docs {sym}", rc == 0 and keys(j) == ["world/os-primitives"] and sym in j["entries"][0]["body"], j)

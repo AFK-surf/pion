@@ -25,6 +25,15 @@ Common causes include a function body returning a different type than its declar
 - `m.with_lock(fn() { ... })`: take the guarded value, `fn(v : T) { ... }` (`_v` when unused).
 - `FixedArray::makei(n, fn() { ... })`: take the index, `fn(i : Int) -> T { ... }` (`_i` when unused).
 
+`E_TYPE_MISMATCH` is also emitted when a built-in operation gets a value of another type than it takes: an argument, an index, a bound, a map key, or an operand of `<<` and `>>`. Only `panic(e)` and `abort(e)` have an automatic edit, because anywhere else the text or the number of a value may not be what belongs there. Write instead:
+
+- `panic(e)` where `e` is no `String`: `panic(e.to_string())`, the field with the text (`panic(e.message)`), or a `match` that says what went wrong. `check --fix` writes the first where `e` has that method, else `panic()`: the call used to stop like that, without a word of `e`.
+- `io_println(w, n)`, `fs_write(w, path, n)`: `n.to_string()` for a number; for bytes `fs_write_bytes(w, path, b)`.
+- `s.slice(a, b)`, `b[i]` with an `Int64`: `i.to_int()`.
+- `m.get(k)`: the key in the type the map holds. A `struct` is not the tuple of its fields: `m.get((k.a, k.b))`.
+- `x << n` where `x` is no integer: convert first, `x.to_int() << n`.
+- `Some(a, b)`, `Ok(a, b)`: one value, `Some((a, b))`. The second used to be dropped.
+
 `E_TYPE_MISMATCH` is also emitted when `Array::contains`, `Array::index_of`, `FixedArray::contains`, `FixedArray::index_of`, `ImmArray::contains`, or `ImmArray::index_of` is called on a non-`Eq` element type (such as a struct or payload enum without `#derive(Eq)` / `impl Eq`, a function type, or a `Map`). There is no automatic edit because value equality semantics are user-defined; add `#derive(Eq)` or `impl Eq` on your type, or write an explicit loop comparing the desired fields or matching variants.
 
 ```pion before
@@ -53,6 +62,7 @@ For a built-in method, count only the arguments inside the parentheses. Supply m
 - Use `m.set(key, value)` to store a value, and `m.get(key)`, `m.contains(key)` or `m.remove(key)` for a single key.
 - Supply both bounds to `s.slice(start, end)`, `s.view(start, end)` and `v.subview(start, end)`. To view the whole string or byte buffer use `.as_view()`. Use `s.trim()` or `s.trim(chars=chars)` for trimming.
 - Pass one value to a builder's `write_string`, `write_char`, `write_byte`, `write_bytes` or `write_builder`. Use `sb.write_substring(s, start, end)` for a range.
+- Use `panic(message)` or `panic()`, `StringBuilder()` with no argument, and `io_println(w, text)` with one text: join several with `+` or write `"\{a} \{b}"`, and an empty line as `io_println(w, "")`. The values after the first used to be ignored.
 - Use `n.to_string()` for decimal or `n.to_string(radix=16)` for hexadecimal. Use `m.unlock()` to release a mutex or `m.unlock(value)` to store and release. For an atomic integer use `a.load()`, `a.store(value)` or `a.fetch_add(delta)`.
 
 ```pion before

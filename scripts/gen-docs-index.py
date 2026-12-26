@@ -5,8 +5,7 @@ Sources (single source of truth, nothing is copied by hand):
   docs/pionc-docs.md              curated topics and entries
   docs/diagnostics.md             first paragraph of every `### E_*` / `L_*` section
   compiler/src/core/types.pion    built-in method lists (`check_method_call`,
-                                  `check_int_bitop_method`) and `World` builtins
-                                  (`is_world_builtin`)
+                                  `check_int_bitop_method`)
   compiler/src/core/qbe_p2.pion   binary write suffixes from `bytes_read_ret_ty`
   compiler/src/core/weak.pion     `Strong` / `Weak` constructors
   compiler/src/cli/main.pion      `drv_usage_text()` usage lines
@@ -16,9 +15,9 @@ Sources (single source of truth, nothing is copied by hand):
   std/<pkg>/*.pion                every `pub` name of each standard-library package
   README.md                       checked, not read: its `std/<pkg>` list must carry the
                                   same summaries (`readme_std_lines`)
-  compiler/src/core/types.pion    the return type of every `World` builtin
-                                  (`check_world_builtin_call`), checked against the
-                                  curated signatures of `world-builtins`
+  compiler/src/core/types.pion    the parameter and return types of every `World` builtin
+                                  (`world_builtin_sig`), checked against the curated
+                                  signatures of `world-builtins`
 
 Usage:
   python3 scripts/gen-docs-index.py          # rewrite the module
@@ -142,13 +141,6 @@ def check_tc_builtin_method_names(types_src: str, expected: dict[str, list[str]]
             )
 
 
-def world_builtins(types_src: str) -> list[str]:
-    names = re.findall(r'name == "(\w+)"', "\n".join(fn_body(types_src, "is_world_builtin", TYPES)))
-    if len(names) < 10:
-        raise DocsError(f"{TYPES}: `is_world_builtin` list not found")
-    return names
-
-
 def usage_lines(main_src: str) -> list[str]:
     body = "\n".join(fn_body(main_src, "drv_usage_text", MAIN))
     out = []
@@ -187,41 +179,20 @@ def diag_sections(md: str) -> list[tuple[str, str]]:
     return out
 
 
-def world_builtin_returns(types_src: str) -> dict[str, str]:
-    """`World` builtin -> the Pion return type `check_world_builtin_call` gives it."""
-    body = fn_body(types_src, "check_world_builtin_call", TYPES)
-    out: dict[str, str] = {}
-    names: list[str] = []
-    last = ""
-    for line in body:
-        m = re.match(r"^  (?:\} else )?if (name == .*) \{$", line)
+def world_builtin_sigs(types_src: str) -> dict[str, tuple[list[str], str]]:
+    """`World` builtin -> the Pion types `world_builtin_sig` gives its parameters and its result."""
+    out: dict[str, tuple[list[str], str]] = {}
+    for line in fn_body(types_src, "world_builtin_sig", TYPES):
+        m = re.fullmatch(r'    ("\w+"(?: \| "\w+")*) => Some\(\(\[(.*)\], (.+)\)\)', line)
         if m:
-            for n in names:
-                out[n] = last
-            names = re.findall(r'name == "(\w+)"', m.group(1))
-            last = ""
-            continue
-        if re.match(r"^  \}( else \{)?$", line):
-            for n in names:
-                out[n] = last
-            names = []
-            continue
-        t = line.strip()
-        if re.fullmatch(r"T[A-Za-z0-9(), ]*", t):
-            last = t
-    for n in names:
-        out[n] = last
-    return {n: ty_to_pion(t) for n, t in out.items() if t}
+            sig = (ty_args_to_pion(m.group(2)), ty_to_pion(m.group(3)))
+            out.update((name, sig) for name in re.findall(r"\w+", m.group(1)))
+    if len(out) < 10:
+        raise DocsError(f"{TYPES}: signatures of `world_builtin_sig` not found")
+    return out
 
 
-def ty_to_pion(t: str) -> str:
-    t = t.strip()
-    m = re.fullmatch(r"T(\w+?)(?:\((.*)\))?", t)
-    if not m:
-        raise DocsError(f"{TYPES}: cannot read type `{t}`")
-    name, inner = m.group(1), m.group(2)
-    if inner is None:
-        return name
+def ty_args_to_pion(inner: str) -> list[str]:
     parts, depth, cur = [], 0, ""
     for ch in inner:
         if ch == "," and depth == 0:
@@ -231,8 +202,16 @@ def ty_to_pion(t: str) -> str:
         depth += ch == "("
         depth -= ch == ")"
         cur += ch
-    parts.append(cur)
-    return name + "[" + ", ".join(ty_to_pion(x) for x in parts) + "]"
+    return [ty_to_pion(x) for x in parts + [cur] if x]
+
+
+def ty_to_pion(t: str) -> str:
+    t = t.strip()
+    m = re.fullmatch(r"T(\w+?)(?:\((.*)\))?", t)
+    if not m:
+        raise DocsError(f"{TYPES}: cannot read type `{t}`")
+    name, inner = m.group(1), m.group(2)
+    return name if inner is None else name + "[" + ", ".join(ty_args_to_pion(inner)) + "]"
 
 
 def head_outside_code(text: str) -> str:
@@ -394,13 +373,12 @@ def build() -> tuple[str, dict]:
     main_src = read(MAIN)
     methods = builtin_methods(types_src)
     check_tc_builtin_method_names(types_src, methods)
-    wb = world_builtins(types_src)
     usage = usage_lines(main_src)
     codes = emitted_codes()
     diag = diag_sections(read(DIAG_MD))
     spec_text = read(SPEC)
     specs = spec_sections(spec_text)
-    wret = world_builtin_returns(types_src)
+    wsigs = world_builtin_sigs(types_src)
     stdp = std_packages(spec_text)
     check_readme_std(stdp)
 
@@ -463,14 +441,6 @@ def build() -> tuple[str, dict]:
     if unclaimed:
         raise DocsError(f"{CURATED}: usage lines not owned by exactly one `cli` entry: " + "; ".join(unclaimed))
 
-    # world: append the World-gated builtin list.
-    for e in entries:
-        if e.topic == "world" and e.key == "World":
-            e.body.append("World-gated builtins (first argument `world`): " + " ".join(wb))
-            break
-    else:
-        raise DocsError(f"{CURATED}: missing `world` entry `World`")
-
     # world: `world-builtins` lists `name(params) -> Ret | description`, one line per
     # builtin; it becomes one entry per builtin (key = name, title = signature).
     agg = next((e for e in entries if e.topic == "world" and e.key == "world-builtins"), None)
@@ -482,18 +452,29 @@ def build() -> tuple[str, dict]:
         if not m:
             raise DocsError(f"{agg.origin}: `{line}` is not `name(params) -> Ret | description`")
         name, params, ret, desc = m.groups()
-        if name not in wb:
-            raise DocsError(f"{agg.origin}: `{name}` is not a `World` builtin (`is_world_builtin`)")
-        if not params.startswith("world"):
+        if name not in wsigs:
+            raise DocsError(f"{agg.origin}: `{name}` is not a `World` builtin (`world_builtin_sig`)")
+        first, *rest = params.split(", ")
+        if first != "world":
             raise DocsError(f"{agg.origin}: `{name}` must take `world` first")
-        if wret.get(name) != ret:
-            raise DocsError(f"{agg.origin}: `{name}` returns `{wret.get(name)}` (check_world_builtin_call), not `{ret}`")
+        if ([p.partition(" : ")[2] for p in rest], ret) != wsigs[name]:
+            want = ", ".join(["world"] + wsigs[name][0])
+            raise DocsError(f"{agg.origin}: `{name}` is `({want}) -> {wsigs[name][1]}` (`world_builtin_sig`), not `({params}) -> {ret}`")
         expanded.append(Entry("world", name, [], agg.ref, f"{name}({params}) -> {ret}", [desc], agg.origin))
-    missing_wb = sorted(set(wb) - {e.key for e in expanded})
+    wb = [e.key for e in expanded]
+    missing_wb = sorted(set(wsigs) - set(wb))
     if missing_wb:
         raise DocsError(f"{agg.origin}: no signature for `World` builtin(s): " + ", ".join(missing_wb))
     i = entries.index(agg)
     entries[i:i + 1] = expanded
+
+    # world: append the World-gated builtin list.
+    for e in entries:
+        if e.topic == "world" and e.key == "World":
+            e.body.append("World-gated builtins (first argument `world`): " + " ".join(wb))
+            break
+    else:
+        raise DocsError(f"{CURATED}: missing `world` entry `World`")
 
     # std: one generated entry per standard-library package.
     if any(e.topic == "std" for e in entries):
