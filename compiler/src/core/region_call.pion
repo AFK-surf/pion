@@ -105,7 +105,8 @@ fn region_call(
       kind = RcValue(reg_clo_locks(st, f))
     }
   }
-  region_args(tc, env, st, args, kind, c, e, t, fresh)
+  let keeps = kind is RcNamed && uc_site(tc, env, callee) is UsC(ei, _) && uc_c_callback(ei)
+  region_args(tc, env, st, args, kind, c, e, t, fresh, keeps=keeps)
 }
 
 ///|
@@ -140,7 +141,7 @@ fn reg_returns(st : RegionState, r : Int) -> Array[Int] {
 /// is `Send`. `c` is the region of the called function value.
 fn region_args(
   tc : TypeChecker, env : Env, st : RegionState, args : Array[Expr], kind : RegCallee, c : Option[Int], e : Expr, t : Ty,
-  fresh : Bool,
+  fresh : Bool, keeps~ : Bool = false,
 ) -> Option[Int] {
   let mut kind = kind
   let refs : Array[Option[RegVal]] = []
@@ -148,7 +149,11 @@ fn region_args(
   for a in args {
     let v = reg_val(tc, env, st, a)
     refs.push(v)
-    match v { Some(x) => held.push(x.at); None => () }
+    if v is Some(x) {
+      held.push(x.at)
+      // C can keep a closure whose captures only get a guarded value on a later iteration.
+      if keeps && x.ty is TFn(_, _) && !region_link_store(tc, env, st, reg_outside(st), x.at, a, x.ty) { return None }
+    }
   }
   match kind {
     RcBuiltin(RbUnknown) if held.length() > 0 =>
@@ -218,10 +223,7 @@ struct RegSeen {
 ///|
 /// `reg_parts` of an interned type.
 fn reg_parts_of(tc : TypeChecker, st : RegionState, id : Int) -> RegParts {
-  match st.parts_of.get(id) {
-    Some(p) => return p
-    None => ()
-  }
+  if st.parts_of.get(id) is Some(p) { return p }
   let ids : Map[Int, Bool] = Map([])
   let opaque = ty_nonsend_parts_id(tc, st.intern, match st.intern.nodes[id] { ITFn(_, r) => r; _ => id }, ids)
   if st.intern.nodes[id] is ITFn(_, _) { ids.set(id, true) }
@@ -233,10 +235,7 @@ fn reg_parts_of(tc : TypeChecker, st : RegionState, id : Int) -> RegParts {
 ///|
 /// The types of what can be stored in a value of type `id` itself, not in something it holds.
 fn reg_own_slots(tc : TypeChecker, st : RegionState, id : Int) -> RegParts {
-  match st.slots_of.get(id) {
-    Some(p) => return p
-    None => ()
-  }
+  if st.slots_of.get(id) is Some(p) { return p }
   let ids : Map[Int, Bool] = Map([])
   let part = fn(x : Int) -> Bool { ty_nonsend_parts_id(tc, st.intern, x, ids) }
   let opaque = match st.intern.nodes[id] {
@@ -658,7 +657,7 @@ fn region_ask_calls(tc : TypeChecker, st : RegionState, locks : Int) -> Unit {
     for s in c.seen {
       if (reg_holds(st, s.0) & locks) == 0 || c.asked.contains(s.1) { continue }
       c.asked.push(s.1)
-      match c.refs[s.1] { Some(v) => asks.push(MgLockAsk::{ ty: v.ty, at: sp, kind: MgAskKeep }); None => () }
+      match c.refs[s.1] { Some(v) => asks.push(MgLockAsk::{ ty: v.ty, at: sp, kind: MgAskKeep, arg: s.1 }); None => () }
     }
     let taken : Array[MgLockAsk] = []
     for q in c.clos {
@@ -668,7 +667,7 @@ fn region_ask_calls(tc : TypeChecker, st : RegionState, locks : Int) -> Unit {
         let n = st.nodes[clo.params[i]]
         // One that keeps nothing and is kept by nothing is only read.
         if n.children.length() + n.parents.length() > 0 {
-          taken.push(MgLockAsk::{ ty: clo.param_tys[i], at, kind: MgAskSupply })
+          taken.push(MgLockAsk::{ ty: clo.param_tys[i], at, kind: MgAskSupply, arg: -1 })
         }
       }
     }
@@ -703,7 +702,7 @@ fn region_ask_calls(tc : TypeChecker, st : RegionState, locks : Int) -> Unit {
       for a in res { kept.push(a) }
       entry.asks = kept
     }
-    if made && !has_made { entry.asks.push(MgLockAsk::{ ty: c.t, at: sp, kind: MgAskResult }) }
+    if made && !has_made { entry.asks.push(MgLockAsk::{ ty: c.t, at: sp, kind: MgAskResult, arg: -1 }) }
     tc.cur_decl_has_mg_boundary = true
     tc.mg_lock_calls.set(key, entry)
   }

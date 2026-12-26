@@ -757,6 +757,7 @@ fn mg_pkg_has_potential_taint(pkg : Package, tc : TypeChecker) -> Bool {
           if mg_decl_class(tc, cd.name, for_frontend=true) != 0 || (cd.is_thread_local && mg_const_is_nonsend(tc, cd.name)) {
             return true
           }
+        DExternFn(ed) if tc.extern_fns.get(ed.name) is Some(ei) && uc_c_callback(ei) => return true
         DFn(fd) if fd.type_bounds.length() > 0 => return true
         DImpl(id) => {
           if id.type_bounds.length() > 0 { return true }
@@ -1737,7 +1738,7 @@ fn mg_build_top_defs(tc : TypeChecker) -> Map[String, MgTopDef] {
   while efi < efkeys.length() {
     let nm = efkeys[efi]
     match tc.extern_fns.get(nm) {
-      Some(einfo) if einfo.decl.has_body =>
+      Some(einfo) if einfo.decl.has_body || uc_c_callback(einfo) =>
         match out.get(nm) {
           Some(prev) =>
             out.set(nm, MgTopDef::{ bits: prev.bits | MG_TOP_FN, c_key: prev.c_key, f_key: "f:" + nm })
@@ -3710,6 +3711,49 @@ fn mg_mark_ext_derived(
 }
 
 ///|
+/// Which arguments could reach a closure kept by C. Reuse the proof for
+/// a later move to distinguish passing a snapshot from capturing the input.
+/// A handle can lend its pointer even then. A move has its own transfer
+/// check, and a Scope cannot be captured.
+fn mg_callback_args(tc : TypeChecker, key : String) -> Int64 {
+  let (tag, name) = mg_split_first_colon(key)
+  let info = match tag {
+    "f" => tc.fns.get(name)
+    "m" => tc.methods.get(name)
+    _ => None
+  }
+  let fi = match info { Some(fi) => fi; None => return -1L }
+  // A returned function can itself be the C import.
+  if uc_has_fn(tc, fi.ret_ty) { return -1L }
+  let mut args = 0L
+  for i, t in fi.param_tys {
+    if fi.decl.params[i].is_move || t is TScope || t is TOption(TScope) { continue }
+    if !ty_has_tparam(t) && is_send_ty_quick(tc, t) { continue }
+    if i >= 63 { return -1L }
+    if !tc.in_pass3 || uc_holds_ptr(tc, t) || !fact_holds(tc, name + ":u" + i.to_string()) {
+      args = args | (1L << i.to_int64())
+    }
+  }
+  args
+}
+
+///|
+/// Only a direct call can rule out one argument when another is kept.
+fn mg_callback_reads(tc : TypeChecker, callbacks : MgTaint, e : Expr, arg : Int) -> Bool {
+  if arg < 0 { return false }
+  let (target, args) = match e {
+    ECall(EIdent(n, _), args, _) => (uc_fn(tc, n), args)
+    ECall(EPath(q, n, _), args, _) => (uc_path(tc, q, n), args)
+    _ => return false
+  }
+  let cal = match target { Some(c) => c; None => return false }
+  let key = match cal.ip { Some(ip) => "ext:" + ip.name + ":f:" + cal.key; None => "f:" + cal.key }
+  let mask = callbacks.origins.get(key).unwrap_or("").to_int64().unwrap_or(-1L)
+  let i = uc_slot(cal.fi.decl.params, 0, args, arg)
+  i >= 0 && i < 63 && (mask & (1L << i.to_int64())) == 0L
+}
+
+///|
 /// Propagates a set of origins over the declaration dependency graph.
 fn mg_propagate_origins(
   paths : MgTaint,
@@ -3718,6 +3762,7 @@ fn mg_propagate_origins(
   impl_by_key : Map[String, (String, String, String)],
   method_by_key : Map[String, String],
   pub_nodes : Map[String, Bool],
+  callbacks~ : Option[TypeChecker] = None,
 ) -> Unit {
   let mut wi = 0
   while wi < worklist.length() {
@@ -3762,7 +3807,14 @@ fn mg_propagate_origins(
         let mut ci = 0
         while ci < callers.length() {
           let caller = callers[ci]
-          mg_propagate(paths, worklist, cur, caller, orig)
+          if callbacks is Some(tc) {
+            if !paths.origins.contains(caller) {
+              let mask = mg_callback_args(tc, caller)
+              if mask != 0L { mg_propagate(paths, worklist, cur, caller, mask.to_string()) }
+            }
+          } else {
+            mg_propagate(paths, worklist, cur, caller, orig)
+          }
           ci = ci + 1
         }
       }
@@ -3787,6 +3839,9 @@ struct MgLockAsk {
   ty : Ty
   at : Span
   kind : MgLockAskKind
+  /// Argument of a direct call, if known. Other arguments may reach C even
+  /// when this one is only read.
+  arg : Int
 }
 
 ///|
@@ -3956,13 +4011,18 @@ fn mg_lock_escape(
   pub_nodes : Map[String, Bool],
 ) -> Option[(Ty, String, Map[String, String])] {
   let mut reached = false
-  for from in roots { reached = reached || from.origins.contains(key) }
+  for from in roots {
+    if !from.origins.contains(key) { continue }
+    if from.kind == "cb" && tys.length() > 0 { return Some((tys[0], "cb:", from.via)) }
+    reached = true
+  }
   if !reached { return None }
   let st = region_state_new(tc)
   for t in tys {
     let holders = MgTaint::{ origins: Map([]), via: Map([]), tls_only: false, kind: "lk" }
     let work : Array[String] = []
     for from in roots {
+      if from.kind == "cb" { continue }
       let ks = from.origins.keys()
       sig_sort_strs_fast(ks)
       for k in ks {
@@ -4009,7 +4069,7 @@ fn mg_report_lock_call(
   tc : TypeChecker, sp : Span, t : Ty, origin : String, via : Map[String, String], key : String, inst~ : String = "",
   kind~ : MgLockAskKind = MgAskKeep,
 ) -> Unit {
-  let state = if origin == "" { "`#thread_local` state" } else { mg_format_any_thread_origin(tc, origin) }
+  let state = if origin == "cb:" { "a C import taking a closure" } else if origin == "" { "`#thread_local` state" } else { mg_format_any_thread_origin(tc, origin) }
   let (what, fix) = match kind {
     MgAskResult => (
       "cannot store part of a value guarded by a `Mutex` in what this call returns: it may come from " + state,
@@ -4025,7 +4085,11 @@ fn mg_report_lock_call(
       } else {
         "cannot use this type here: `" + inst + "` passes part of a value guarded by a `Mutex` to its trait method, which reaches "
       }) + state + ", which could keep it past the lock",
-      "pass only Send data from the guarded value, or guard that state with a `Mutex` too",
+      if origin == "cb:" {
+        "read a Send value under the lock first, then capture only that value in the closure passed to C"
+      } else {
+        "pass only Send data from the guarded value, or guard that state with a `Mutex` too"
+      },
     )
   }
   tc_err(
@@ -4063,6 +4127,17 @@ fn tc_check_mut_globals_concurrency(
       tls_work.push(key)
     }
   }
+  // Only the lock check treats an imported callback as a possible store.
+  // A callback origin holds the argument mask, also exported in the stub
+  // key so changing which argument is kept invalidates the caller.
+  let callbacks = MgTaint::{ origins: Map([]), via: Map([]), tls_only: false, kind: "cb" }
+  let cb_work : Array[String] = []
+  for n in tc.extern_fns.keys() {
+    if tc.extern_fns.get(n) is Some(ei) && uc_c_callback(ei) {
+      callbacks.origins.set("f:" + n, "-1")
+      cb_work.push("f:" + n)
+    }
+  }
   let mut has_imported_marks = false
   let mut ii = 0
   while ii < tc.all_imported_pkg_names.length() {
@@ -4077,7 +4152,7 @@ fn tc_check_mut_globals_concurrency(
     ii = ii + 1
   }
   if mut_globals.length() == 0 &&
-  tls_work.length() == 0 &&
+  tls_work.length() == 0 && cb_work.length() == 0 &&
   !has_imported_marks &&
   tc.dyn_method_calls.length() == 0 &&
   tc.tparam_trait_calls.length() == 0 &&
@@ -4131,6 +4206,11 @@ fn tc_check_mut_globals_concurrency(
               }
               imported_dyn_edges.push((rhs_dmk, lhs_key))
             }
+          } else if starts_with_str(ek, "cb:") {
+            let (mask, symbol) = mg_split_first_colon(slice_str(ek, 3, ek.length()))
+            let extk = "ext:" + ip.name + ":" + symbol
+            callbacks.origins.set(extk, mask)
+            cb_work.push(extk)
           } else if starts_with_str(ek, "tls:") {
             let extk = "ext:" + ip.name + ":" + slice_str(ek, 4, ek.length())
             if !tls_paths.origins.contains(extk) {
@@ -4185,7 +4265,9 @@ fn tc_check_mut_globals_concurrency(
 
   let sb = mg_shadow_buf_new(tc, mg_build_top_defs(tc))
   // First the checked files alone, if that may do.
-  let mut some = mg_may_keep(pkg, tc, check_file, cached_peff, edges_out)
+  // What a C callback might keep depends on argument flow even when the
+  // calls did not change, so the edge rows alone cannot settle it.
+  let mut some = cb_work.length() == 0 && mg_may_keep(pkg, tc, check_file, cached_peff, edges_out)
   let mut fi = 0
   while fi < pkg.files.length() || some {
     if fi == pkg.files.length() {
@@ -4246,6 +4328,7 @@ fn tc_check_mut_globals_concurrency(
           node_keys.push(key)
           node_edges.push(edges)
         }
+        DExternFn(ed) if !ed.has_body && ed.is_pub => pub_nodes.set("f:" + ed.name, true)
         DExternFn(ed) if ed.has_body => {
           let key = "f:" + ed.name
           if ed.is_pub {
@@ -4793,13 +4876,25 @@ fn tc_check_mut_globals_concurrency(
   let paths = MgTaint::{ origins: tainted, via: Map([]), tls_only: false, kind: "sp" }
   mg_propagate_origins(paths, seed_work, rev_edges, impl_by_key, method_by_key, pub_nodes)
   mg_propagate_origins(tls_paths, tls_work, rev_edges, impl_by_key, method_by_key, pub_nodes)
-  let roots = [paths, tls_paths]
+  let globals = [paths, tls_paths]
+  let roots = globals.copy()
+  if cb_work.length() > 0 {
+    sig_sort_strs_fast(cb_work)
+    mg_propagate_origins(callbacks, cb_work, rev_edges, impl_by_key, method_by_key, pub_nodes, callbacks=Some(tc))
+    for key in cb_work {
+      if pub_nodes.contains(key) { tc.mut_global_exports.set("cb:" + callbacks.origins.get(key).unwrap_or("-1") + ":" + key, "") }
+    }
+    roots.push(callbacks)
+  }
   for i in 0..lock_calls.length() {
+    let call = lock_calls[i]
     let key = "lock:" + i.to_string()
     let mut kept_err = false
-    for ask in lock_calls[i].asks {
+    for ask in call.asks {
       if !(ask.kind is MgAskKeep) { continue }
-      match mg_lock_escape(tc, key, [ask.ty], roots, rev_edges, impl_by_key, method_by_key, pub_nodes) {
+      let mut sources = roots
+      if callbacks.origins.contains(key) && mg_callback_reads(tc, callbacks, call.call, ask.arg) { sources = globals }
+      match mg_lock_escape(tc, key, [ask.ty], sources, rev_edges, impl_by_key, method_by_key, pub_nodes) {
         Some((_, origin, via)) => {
           mg_report_lock_call(tc, ask.at, ask.ty, origin, via, key, kind=MgAskKeep)
           kept_err = true
@@ -4810,9 +4905,9 @@ fn tc_check_mut_globals_concurrency(
     }
     if kept_err { continue }
     let mut sup_err = false
-    for ask in lock_calls[i].asks {
+    for ask in call.asks {
       if ask.kind is MgAskKeep || (sup_err && ask.kind is MgAskSupply) { continue }
-      match mg_lock_escape(tc, key, [ask.ty], roots, rev_edges, impl_by_key, method_by_key, pub_nodes) {
+      match mg_lock_escape(tc, key, [ask.ty], globals, rev_edges, impl_by_key, method_by_key, pub_nodes) {
         Some((_, origin, via)) => {
           mg_report_lock_call(tc, ask.at, ask.ty, origin, via, key, kind=ask.kind)
           if ask.kind is MgAskSupply { sup_err = true }

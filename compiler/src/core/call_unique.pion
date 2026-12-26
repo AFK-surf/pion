@@ -21,7 +21,8 @@
 //
 // `extern "C"` functions are trusted with the `Ptr` of a handle: the object
 // belongs to C. The address of a `Bytes` or an array is another matter: nothing
-// in the declaration says that C lets go of it, so it counts as kept.
+// in the declaration says that C lets go of it, so it counts as kept. C can
+// also retain a Pion closure, including any handles it captures.
 
 ///|
 /// A function or method whose body can be read; `ip` is its package, `None` for
@@ -415,11 +416,9 @@ fn uc_bound(t : UcTypes, n : String) -> Option[UcName] {
   if !t.b.scanned {
     t.b.scanned = true
     let fi = t.b.fi
-    let mut i = 0
-    while i < fi.decl.params.length() {
-      uc_bind(t, fi.decl.params[i].name, if i < fi.param_tys.length() { Some(fi.param_tys[i]) } else { None }, None, None, fi.decl.params[i].is_mut)
-      match fi.decl.params[i].default_expr { Some(e) => uc_scan(t, e); None => () }
-      i = i + 1
+    for i, p in fi.decl.params {
+      uc_bind(t, p.name, if i < fi.param_tys.length() { Some(fi.param_tys[i]) } else { None }, None, None, p.is_mut)
+      if p.default_expr is Some(e) { uc_scan(t, e) }
     }
     uc_scan_stmts(t, body_at(fi.decl))
     t.b.limit = t.b.names.length()
@@ -915,19 +914,24 @@ fn uc_c_text(name : String, param : String) -> String {
 }
 
 ///|
+/// Even a single argument may carry a handle to C inside its environment.
+fn uc_c_callback(ei : ExternFnInfo) -> Bool {
+  if ei.decl.has_body { return false }
+  for t in ei.param_tys { if t is TFn(_, _) { return true } }
+  false
+}
+
+///|
 /// `ei` is called with parts of `x`.
 fn uf_extern(c : UcFlow, ei : ExternFnInfo, name : String, args : Array[Expr], hot : Array[Bool]) -> Bool {
   if ei.decl.has_body { return uf_fail(c, "passes it to `" + name + "`") }
-  if c.handle { return false }
-  let mut ai = 0
-  while ai < args.length() {
-    if hot[ai] {
-      let slot = uc_slot(ei.decl.params, 0, args, ai)
-      if slot < 0 || slot >= ei.decl.params.length() { return uf_fail(c, "passes its address to the C function `" + name + "`") }
-      if c.why == "" { c.c_param = ei.decl.name + "." + ei.decl.params[slot].name }
-      return uf_fail(c, uc_c_text(name, ei.decl.params[slot].name))
-    }
-    ai = ai + 1
+  for ai, carries in hot {
+    if !carries { continue }
+    let slot = uc_slot(ei.decl.params, 0, args, ai)
+    if slot < 0 || slot >= ei.decl.params.length() { return uf_fail(c, "passes its address to the C function `" + name + "`") }
+    if c.handle && !(ei.param_tys[slot] is TFn(_, _)) { continue }
+    if c.why == "" { c.c_param = ei.decl.name + "." + ei.decl.params[slot].name }
+    return uf_fail(c, uc_c_text(name, ei.decl.params[slot].name))
   }
   false
 }
@@ -1207,6 +1211,8 @@ struct UcWrites {
   tc : TypeChecker
   t : UcTypes
   fd : FnDecl
+  stmts : Array[Stmt]
+  mut free_names : Option[Map[String, Bool]]
   mut why : String
   mut via : Option[(UcCallee, String)]
 }
@@ -1340,20 +1346,38 @@ fn ug_method(c : UcWrites, x : Expr, m : String, args : Array[Expr]) -> Option[T
 }
 
 ///|
+/// Resolve shadowing once on a name clash. In `let keep = keep` the RHS still names the import.
+fn ug_uses_callback(c : UcWrites, n : String, ei : ExternFnInfo) -> Bool {
+  if !uc_c_callback(ei) { return false }
+  if uc_bound(c.t, n) is None { return true }
+  if c.free_names is Some(names) { return names.contains(n) }
+  let locals : Map[String, Bool] = Map([])
+  let refs : Array[CaptureInfo] = []
+  for p in c.fd.params {
+    if p.default_expr is Some(e) { collect_expr_captures(e, locals, refs) }
+    locals.set(p.name, true)
+  }
+  collect_stmts_captures(c.stmts, locals, refs)
+  let names : Map[String, Bool] = Map([])
+  for r in refs { names.set(r.name, true) }
+  c.free_names = Some(names)
+  names.contains(n)
+}
+
+///|
 fn ug(c : UcWrites, e : Expr) -> Unit {
   if c.why != "" { return }
   let tc = c.tc
-  match ug_place(c, e) {
-    Some((n, t)) => {
-      if !(t is Some(x) && ug_harmless(tc, x)) { ug_fail(c, "can write to the top-level `" + n + "`") }
-      return
-    }
-    None => ()
+  if ug_place(c, e) is Some((n, t)) {
+    if !(t is Some(x) && ug_harmless(tc, x)) { ug_fail(c, "can write to the top-level `" + n + "`") }
+    return
   }
   match e {
     EIdent(n, _) =>
       if tc.fns.contains(n) && !uc_is_param(c.fd, n) {
         match uc_fn(tc, n) { Some(cal) => ug_callee(c, cal); None => ug_fail(c, "calls `" + n + "`") }
+      } else if tc.extern_fns.get(n) is Some(ei) && ug_uses_callback(c, n, ei) {
+        ug_fail(c, "calls `" + n + "`")
       }
     EPath(q, m, _) => ug_path(c, q, m)
     EMove(x, _) | EUnary(_, x, _) | EField(x, _, _) | ENamedArg(_, _, x, _) | EMutArg(x, _) | EIs(x, _, _) => ug(c, x)
@@ -1401,7 +1425,7 @@ fn ug(c : UcWrites, e : Expr) -> Unit {
         EIdent("c_fn_ptr", _) if !tc.fns.contains("c_fn_ptr") => return
         EIdent(n, _) if !tc.fns.contains(n) && !tc.consts.contains(n) =>
           match tc.extern_fns.get(n) {
-            Some(ei) => if ei.decl.has_body { ug_fail(c, "calls `" + n + "`") } else { ug_c_args(c, n, args) }
+            Some(ei) => if ei.decl.has_body || ug_uses_callback(c, n, ei) { ug_fail(c, "calls `" + n + "`") } else { ug_c_args(c, n, args) }
             None =>
               if n == "ptr_write_ptr" && !(args.length() > 0 && ug_is_cell(c, args[0])) {
                 ug_fail(c, "writes a pointer to memory with `ptr_write_ptr`")
@@ -1479,7 +1503,7 @@ fn ug_path(c : UcWrites, q : String, m : String) -> Unit {
   match resolve_pkg_for_lookup(tc, q, false) {
     Some(ip) =>
       match ip.tc.extern_fns.get(m) {
-        Some(ei) => if ei.decl.has_body { ug_fail(c, "calls `" + q + "::" + m + "`") }
+        Some(ei) => if ei.decl.has_body || uc_c_callback(ei) { ug_fail(c, "calls `" + q + "::" + m + "`") }
         None => ug_fail(c, "calls `" + q + "::" + m + "`")
       }
     None => if !mg_is_builtin_ty_name(q) { ug_fail(c, "calls `" + q + "::" + m + "`") }
@@ -1566,12 +1590,13 @@ fn uc_takes_no_ptr(tc : TypeChecker, fi : FnInfo) -> Bool {
 
 ///|
 fn uc_writes(tc : TypeChecker, fi : FnInfo) -> UcWrites {
-  let c = UcWrites::{ tc: tc, t: uc_types(tc, fi), fd: fi.decl, why: "", via: None }
+  let stmts = body_at(fi.decl)
+  let c = UcWrites::{ tc, t: uc_types(tc, fi), fd: fi.decl, stmts, free_names: None, why: "", via: None }
   for p in fi.decl.params {
     if p.is_into { ug_into(c) }
-    match p.default_expr { Some(de) => ug(c, de); None => () }
+    if p.default_expr is Some(de) { ug(c, de) }
   }
-  ug_stmts(c, body_at(fi.decl))
+  ug_stmts(c, stmts)
   c
 }
 
@@ -1587,13 +1612,10 @@ fn uc_sig_why(tc : TypeChecker, cal : UcCallee, slot : Int) -> String {
   if uc_holds_ptr(ctc, fi.ret_ty) {
     return "it returns a `" + ty_to_string(fi.ret_ty) + "`, which can hold a pointer made from it"
   }
-  let mut i = 0
-  while i < fi.param_tys.length() {
-    let t = fi.param_tys[i]
+  for i, t in fi.param_tys {
     if (if i == slot { !(t is TParam(_) || t is TPtr) && uc_takes_ptr(ctc, t) } else { uc_ptr_ty(ctc, t, 2, []) }) {
       return "a pointer made from it can be stored through parameter `" + fi.decl.params[i].name + " : " + ty_to_string(t) + "`"
     }
-    i = i + 1
   }
   ""
 }
@@ -2278,13 +2300,16 @@ fn uc_can_stash_unsafe(tc : TypeChecker, t : Ty, visiting : Array[String]) -> Bo
 }
 
 ///|
-/// Whether no top-level `let` of the package, or of any it uses, has a place a
-/// `Ptr` could be written to: then no function without open caller-supplied code
-/// can store a `Ptr` in top-level state (`*:g`).
+/// Whether this package and its dependencies have no top-level place to
+/// store a `Ptr` and no C import that could keep a closure containing it.
+/// If so, only caller-supplied code might keep it (`*:g`).
 fn uc_pkg_quiet(tc : TypeChecker) -> Bool {
   if tc.fn_facts.quiet == 0 {
     let mut quiet = true
     let has_unsafe = !tc.fn_facts.pkg_forbid_unsafe
+    for n in tc.extern_fns.keys() {
+      if tc.extern_fns.get(n) is Some(ei) && uc_c_callback(ei) { quiet = false; break }
+    }
     for n in tc.consts.keys() {
       match tc.consts.get(n) {
         Some(t) if (if has_unsafe { uc_can_stash_unsafe(tc, t, []) } else { uc_takes_ptr(tc, t) }) => { quiet = false; break }
