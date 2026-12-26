@@ -6655,8 +6655,12 @@ static void test_embed_read_hardlink_race_apple(const char *croot) {
         assert(bh);
         int64_t hn = -9, hml = -9;
         memcpy(&hn, bh, sizeof(hn));
+        if (hn != hl_len_a) {
+            fprintf(stderr, "hardlink race A failed at iter %d: hn=%lld (want %lld)\n",
+                    iter, (long long)hn, (long long)hl_len_a);
+            assert(hn == hl_len_a);
+        }
         memcpy(&hml, (char *)bh + sizeof(int64_t), sizeof(hml));
-        assert(hn == hl_len_a);
         assert(memcmp((char *)bh + 2 * sizeof(int64_t), hl_pay_a, (size_t)hl_len_a) == 0);
         assert(hml > 0);
         char *hmeta = (char *)malloc((size_t)hml + 1u);
@@ -6668,8 +6672,164 @@ static void test_embed_read_hardlink_race_apple(const char *croot) {
         free(hmeta);
         free(bh);
     }
+
+    /* Sub-case A2: under concurrent sibling hardlink reads, verify:
+     *   - in-root symlink to hardlink succeeds and reports hl_a
+     *   - out-of-root symlink is rejected with -3
+     *   - dotdot path back into root succeeds and reports hl_a */
+    char hl_sub[768], hl_sym_in[768], hl_sym_out[768], hl_dotdot[800];
+    assert(snprintf(hl_sub, sizeof(hl_sub), "%s/sub", hl_pkg_a) > 0);
+    assert(snprintf(hl_sym_in, sizeof(hl_sym_in), "%s/sym_in.txt", hl_pkg_a) > 0);
+    assert(snprintf(hl_sym_out, sizeof(hl_sym_out), "%s/sym_out.txt", hl_pkg_a) > 0);
+    assert(snprintf(hl_dotdot, sizeof(hl_dotdot), "%s/sub/../hl.txt", hl_pkg_a) > 0);
+    assert(mkdir(hl_sub, 0700) == 0);
+    assert(symlink("hl.txt", hl_sym_in) == 0);
+    assert(symlink("../hl_other/hl.txt", hl_sym_out) == 0);
+    for (int iter = 0; iter < 500; iter++) {
+        void *bh = pion_cli_embed_read_with_fp(hl_sym_in, hl_pkg_a, 64, 0);
+        assert(bh);
+        int64_t hn = -9, hml = -9;
+        memcpy(&hn, bh, sizeof(hn));
+        if (hn != hl_len_a) {
+            fprintf(stderr, "hardlink sym_in failed at iter %d: hn=%lld (want %lld)\n",
+                    iter, (long long)hn, (long long)hl_len_a);
+            assert(hn == hl_len_a);
+        }
+        memcpy(&hml, (char *)bh + sizeof(int64_t), sizeof(hml));
+        assert(memcmp((char *)bh + 2 * sizeof(int64_t), hl_pay_a, (size_t)hl_len_a) == 0);
+        assert(hml > 0);
+        char *hmeta = (char *)malloc((size_t)hml + 1u);
+        assert(hmeta);
+        memcpy(hmeta, (char *)bh + 2 * sizeof(int64_t) + hn, (size_t)hml);
+        hmeta[hml] = '\0';
+        char *hnl = strchr(hmeta, '\n');
+        assert(hnl && hmeta[0] == 's' && hmeta[1] == ':' && strcmp(hnl + 1, hl_a) == 0);
+        free(hmeta);
+        free(bh);
+
+        bh = pion_cli_embed_read_with_fp(hl_sym_out, hl_pkg_a, 64, 0);
+        assert(bh);
+        hn = -9;
+        memcpy(&hn, bh, sizeof(hn));
+        if (hn != -3) {
+            fprintf(stderr, "hardlink sym_out failed at iter %d: hn=%lld (want -3)\n",
+                    iter, (long long)hn);
+            assert(hn == -3);
+        }
+        free(bh);
+
+        bh = pion_cli_embed_read_with_fp(hl_dotdot, hl_pkg_a, 64, 0);
+        assert(bh);
+        hn = -9; hml = -9;
+        memcpy(&hn, bh, sizeof(hn));
+        if (hn != hl_len_a) {
+            fprintf(stderr, "hardlink dotdot failed at iter %d: hn=%lld (want %lld)\n",
+                    iter, (long long)hn, (long long)hl_len_a);
+            assert(hn == hl_len_a);
+        }
+        memcpy(&hml, (char *)bh + sizeof(int64_t), sizeof(hml));
+        assert(memcmp((char *)bh + 2 * sizeof(int64_t), hl_pay_a, (size_t)hl_len_a) == 0);
+        assert(hml > 0);
+        hmeta = (char *)malloc((size_t)hml + 1u);
+        assert(hmeta);
+        memcpy(hmeta, (char *)bh + 2 * sizeof(int64_t) + hn, (size_t)hml);
+        hmeta[hml] = '\0';
+        hnl = strchr(hmeta, '\n');
+        assert(hnl && hmeta[0] == 's' && hmeta[1] == ':' && strcmp(hnl + 1, hl_a) == 0);
+        free(hmeta);
+        free(bh);
+    }
+    assert(unlink(hl_sym_in) == 0);
+    assert(unlink(hl_sym_out) == 0);
+    assert(rmdir(hl_sub) == 0);
+
     atomic_store_explicit(&arg_a.stop, 1, memory_order_relaxed);
     assert(pthread_join(thr_a, NULL) == 0);
+
+    /* Sub-case A2b: concurrent opens of the IN-ROOT hardlink alias must not
+     * let sym_out.txt slip through via F_GETPATH reporting the in-root name. */
+    {
+        PionEmbedHardlinkRaceArg arg_in;
+        arg_in.src_path = hl_other;
+        arg_in.other_path = hl_a;
+        atomic_init(&arg_in.stop, 0);
+        pthread_t thr_in;
+        assert(pthread_create(&thr_in, NULL, pion_test_embed_open_loop, &arg_in) == 0);
+        assert(symlink("hl.txt", hl_sym_in) == 0);
+        assert(symlink("../hl_other/hl.txt", hl_sym_out) == 0);
+        for (int iter = 0; iter < 2000; iter++) {
+            void *bh = pion_cli_embed_read_with_fp(hl_sym_in, hl_pkg_a, 64, 0);
+            assert(bh);
+            int64_t hn = -9;
+            memcpy(&hn, bh, sizeof(hn));
+            if (hn != hl_len_a) {
+                fprintf(stderr, "hardlink in-root opener sym_in failed at iter %d: hn=%lld (want %lld)\n",
+                        iter, (long long)hn, (long long)hl_len_a);
+                assert(hn == hl_len_a);
+            }
+            free(bh);
+
+            bh = pion_cli_embed_read_with_fp(hl_sym_out, hl_pkg_a, 64, 0);
+            assert(bh);
+            hn = -9;
+            memcpy(&hn, bh, sizeof(hn));
+            if (hn != -3) {
+                fprintf(stderr, "hardlink in-root opener sym_out failed at iter %d: hn=%lld (want -3)\n",
+                        iter, (long long)hn);
+                assert(hn == -3);
+            }
+            free(bh);
+        }
+        assert(unlink(hl_sym_in) == 0);
+        assert(unlink(hl_sym_out) == 0);
+        atomic_store_explicit(&arg_in.stop, 1, memory_order_relaxed);
+        assert(pthread_join(thr_in, NULL) == 0);
+    }
+
+    /* Sub-case A2c: on a case-insensitive volume, opening a hardlinked file
+     * with different letter case (HL.TXT) under concurrent sibling reads must
+     * still report the on-disk leaf name (hl.txt). */
+    {
+        char hl_a_upper[768];
+        assert(snprintf(hl_a_upper, sizeof(hl_a_upper), "%s/HL.TXT", hl_pkg_a) > 0);
+        struct stat st_lo, st_up;
+        if (stat(hl_a, &st_lo) == 0 && stat(hl_a_upper, &st_up) == 0 &&
+            st_lo.st_dev == st_up.st_dev && st_lo.st_ino == st_up.st_ino) {
+            PionEmbedHardlinkRaceArg arg_ci;
+            arg_ci.src_path = hl_a;
+            arg_ci.other_path = hl_other;
+            atomic_init(&arg_ci.stop, 0);
+            pthread_t thr_ci;
+            assert(pthread_create(&thr_ci, NULL, pion_test_embed_open_loop, &arg_ci) == 0);
+            for (int iter = 0; iter < 1000; iter++) {
+                void *bh = pion_cli_embed_read_with_fp(hl_a_upper, hl_pkg_a, 64, 0);
+                assert(bh);
+                int64_t hn = -9, hml = -9;
+                memcpy(&hn, bh, sizeof(hn));
+                if (hn != hl_len_a) {
+                    fprintf(stderr, "hardlink ci HL.TXT failed at iter %d: hn=%lld (want %lld)\n",
+                            iter, (long long)hn, (long long)hl_len_a);
+                    assert(hn == hl_len_a);
+                }
+                memcpy(&hml, (char *)bh + sizeof(int64_t), sizeof(hml));
+                assert(hml > 0);
+                char *hmeta = (char *)malloc((size_t)hml + 1u);
+                assert(hmeta);
+                memcpy(hmeta, (char *)bh + 2 * sizeof(int64_t) + hn, (size_t)hml);
+                hmeta[hml] = '\0';
+                char *hnl = strchr(hmeta, '\n');
+                if (!(hnl && hmeta[0] == 's' && hmeta[1] == ':' && strcmp(hnl + 1, hl_a) == 0)) {
+                    fprintf(stderr, "hardlink ci HL.TXT wrong path at iter %d: got '%s' (want '%s')\n",
+                            iter, hnl ? (hnl + 1) : "(none)", hl_a);
+                    assert(0);
+                }
+                free(hmeta);
+                free(bh);
+            }
+            atomic_store_explicit(&arg_ci.stop, 1, memory_order_relaxed);
+            assert(pthread_join(thr_ci, NULL) == 0);
+        }
+    }
 
     /* Sub-case B: concurrent link -> open -> unlink of sibling alias. */
     static const char hl_pay_b[] = "hardlink-b";
@@ -6690,8 +6850,12 @@ static void test_embed_read_hardlink_race_apple(const char *croot) {
         assert(bh);
         int64_t hn = -9, hml = -9;
         memcpy(&hn, bh, sizeof(hn));
+        if (hn != hl_len_b) {
+            fprintf(stderr, "hardlink race B failed at iter %d: hn=%lld (want %lld)\n",
+                    iter, (long long)hn, (long long)hl_len_b);
+            assert(hn == hl_len_b);
+        }
         memcpy(&hml, (char *)bh + sizeof(int64_t), sizeof(hml));
-        assert(hn == hl_len_b);
         assert(memcmp((char *)bh + 2 * sizeof(int64_t), hl_pay_b, (size_t)hl_len_b) == 0);
         if (hml > 0) {
             char *hmeta = (char *)malloc((size_t)hml + 1u);
