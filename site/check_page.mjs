@@ -60,12 +60,18 @@ const text = (s) => unescape(s.replace(/<[^>]*>/g, ''));
   if (JSON.stringify(got) !== JSON.stringify(want)) fail(`the table says ${JSON.stringify(got)}, the results say ${JSON.stringify(want)}`);
 }
 
-// 2. How many packages there are, in both languages.
+// 2. How many packages there are, in both languages, and which ones the rows name.
 {
   const { catalog } = json(siteDir, 'data/packages.json');
   const n = catalog.packages.length;
   if (catalog.package_count !== n) fail(`catalog snapshot: package_count ${catalog.package_count}, list ${n}`);
-  if (!home.includes(`>${n} of them, all written in Pion`) || !home.includes(`"有 ${n} 个，`)) fail(`the questions do not say ${n} packages in English and Chinese`);
+  if (!home.includes(`<strong>${n} packages, all written in Pion`) || !home.includes(`<strong>${n} 个现成的包`)) fail(`the packages section does not say ${n} packages in English and Chinese`);
+  // Each row names packages of one category, and every category has its row.
+  const category = new Map(catalog.packages.map((p) => [p.name, p.category]));
+  const rows = [...(home.match(/id="packages">[\s\S]*?<\/section>/) || [''])[0].matchAll(/<dt[^>]*>([^<]*)<\/dt><dd>([^<]*)<\/dd>/g)].map(([, name, list]) => [name, [...new Set(list.split(', ').map((p) => category.get(p) || `no package ${p}`))]]);
+  for (const [name, of] of rows) if (of.length !== 1 || of[0].startsWith('no package')) fail(`the packages row ${JSON.stringify(name)} mixes or misses: ${of.join(', ')}`);
+  const shown = JSON.stringify(rows.map(([, of]) => of[0]).sort()), all = JSON.stringify([...new Set(category.values())].sort());
+  if (shown !== all) fail(`the packages rows show ${shown}, the catalog has ${all}`);
 }
 
 // 3. What the page hands over: the README's "For agents" section, the prompt and the install command.
