@@ -939,11 +939,49 @@ fn j_move(n : Int) -> Int {
   ok * 1000 + body[0].to_int() + (other[0].to_int() - 0x77)
 }
 
+// k. mid-block `return match (a, b)` over a packed (Int, Int) pair in a normal
+//    2-word `sret` Result holding an RC `Bytes` payload
+fn k_helper(a : Int, b : Int, n : Int) -> Result[(Bytes, Int, Int), String] {
+  if a > 0 {
+    return match (a, b) {
+      (1, 2) => Ok((make_buf(n, b'\\x42'), a, b))
+      _ => Err("bad")
+    }
+  }
+  Err("zero")
+}
+
+fn k_sret_mid_return_match_pair(n : Int) -> Int {
+  let r = k_helper(1, 2, n)
+  let other = make_buf(n, b'\\x77')
+  match r { Ok((buf, a, b)) => 1000 + buf[0].to_int() + (a + b - 3) + (other[0].to_int() - 0x77); Err(_) => 0 }
+}
+
+// l. mid-block `return match (a, b)` over an unpacked (Int64, Int64) pair in a
+//    4-word wide-sret Result[(Int64, Int64, Int64), String] (6003cd5c / #1613)
+fn l_helper(a : Int64, b : Int64, n : Int) -> Result[(Int64, Int64, Int64), String] {
+  if a > 0L {
+    return match (a, b) {
+      (1L, 2L) => Ok((a, b, n.to_int64() + 2L))
+      _ => Err("bad")
+    }
+  }
+  Err("zero")
+}
+
+fn l_wide_sret_mid_return_match_pair(n : Int) -> Int {
+  let r = l_helper(1L, 2L, n)
+  let other = make_buf(n, b'\\x77')
+  match r { Ok((a, b, c)) => 1000 + c.to_int() + (a + b - 3L).to_int() + (other[0].to_int() - 0x77); Err(_) => 0 }
+}
+
 pub fn main(w : World) -> Int {
   io_println(w, "g=" + g_tuple_part(64).to_string())
   io_println(w, "h=" + h_closure(64).to_string())
   io_println(w, "i=" + i_pair(64).to_string())
   io_println(w, "j=" + j_move(64).to_string())
+  io_println(w, "k=" + k_sret_mid_return_match_pair(64).to_string())
+  io_println(w, "l=" + l_wide_sret_mid_return_match_pair(64).to_string())
   0
 }
 """
@@ -1118,7 +1156,7 @@ def main(argv: List[str]) -> int:
             os.makedirs(fam_dir, exist_ok=True)
             with open(os.path.join(fam_dir, "f000.pion"), "w", encoding="utf-8") as fh:
                 fh.write(OWNED_ANCHOR_SRC)
-            print("owned_anchor 4 1")
+            print("owned_anchor 6 1")
             continue
         pre, spec_fn, emit_fn = FAMILY_DEFS[fam]
         all_specs = spec_fn()

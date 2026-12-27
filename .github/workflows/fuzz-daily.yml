@@ -1,0 +1,142 @@
+name: fuzz-daily
+
+# Once a day, run the multi-seed differential PIR oracle and all 7 RC lifetime
+# adversarial shape families (plus the owned_anchor regression) on Linux x86_64
+# with AddressSanitizer free_fill_byte=221 enabled, against the newest `main`
+# commit that has a published linux-x86_64 toolchain.
+#
+# Not on the merge path (no pull_request, merge_group, or push triggers) and
+# not a required check: a red run is surfaced to maintainers by the patrol
+# watching failed default-branch runs, with deterministic seed repro commands
+# written to $GITHUB_STEP_SUMMARY.
+on:
+  schedule:
+    - cron: '37 4 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fuzz-daily
+  cancel-in-progress: false
+
+jobs:
+  fuzz-daily:
+    name: Daily differential oracle & RC shape fuzz (Linux x86_64, ASan)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - name: Record job start
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      # Pick the newest main commit with a published linux-x86_64 toolchain;
+      # check out that commit under at-rev/ so libpionrt_asan.a matches the
+      # toolchain's runtime ABI while the fuzz driver and shape generator stay
+      # those of HEAD.
+      - name: Pick the newest main commit with a published toolchain
+        id: rev
+        run: python3 scripts/ci-published-rev.py --platform linux-x86_64 --limit 30
+
+      - name: Check out that commit under at-rev/
+        if: ${{ steps.rev.outputs.rev != '' }}
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          ref: ${{ steps.rev.outputs.rev }}
+          path: at-rev
+
+      - name: Fetch its published Pion toolchain
+        id: pion
+        if: ${{ steps.rev.outputs.rev != '' }}
+        uses: ./.github/actions/setup-pion
+        with:
+          mode: fetch
+          pion-rev: ${{ steps.rev.outputs.rev }}
+          add-to-path: "false"
+
+      - name: Build ASan runtime and run daily fuzz (pir_diff_oracle + 7 RC shape families)
+        shell: bash
+        env:
+          REV: ${{ steps.rev.outputs.rev }}
+          NOTE: ${{ steps.rev.outputs.note }}
+          HIT: ${{ steps.pion.outputs.toolchain-hit }}
+          PUB_PIONC: ${{ steps.pion.outputs.pionc }}
+          MISS: ${{ steps.pion.outputs.miss-reason }}
+        run: |
+          set -euo pipefail
+          if [ -z "$REV" ]; then
+            case "$NOTE" in
+              "no answer"*) echo "::warning title=published toolchain unknown::$NOTE" ;;
+              *) echo "::error title=no published toolchain::$NOTE"; exit 1 ;;
+            esac
+            exit 0
+          fi
+          if [ "$HIT" != "true" ]; then
+            LOG="$RUNNER_TEMP/smoke.log"
+            rc=0
+            sh scripts/ci-published-toolchain-smoke.sh --miss "$MISS" > "$LOG" 2>&1 || rc=$?
+            cat "$LOG"
+            if [ "$rc" -ne 0 ]; then
+              python3 scripts/ci-failure-summary.py "fuzz-daily toolchain fetch (linux-x86_64, ${REV})" "$LOG" >> "$GITHUB_STEP_SUMMARY"
+              exit "$rc"
+            fi
+            printf '%s\n' "- fuzz-daily not run: the toolchain of ${REV} did not download ($MISS)" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          export CC="${CC:-cc}"
+          echo "CC=$CC ($($CC --version | head -n 1))"
+          ASAN_LIB="$RUNNER_TEMP/libpionrt_asan.a"
+          SAN_SCRIPT="at-rev/scripts/san-rt.sh"
+          [ -f "$SAN_SCRIPT" ] || SAN_SCRIPT="scripts/san-rt.sh"
+          echo "Building ASan runtime via $SAN_SCRIPT -> $ASAN_LIB"
+          sh "$SAN_SCRIPT" address "$ASAN_LIB"
+          test -s "$ASAN_LIB"
+
+          NUM_SEEDS=8
+          START_SEED=$(( $(date -u +%s) / 86400 * NUM_SEEDS ))
+          CASES=24
+          LOG="$RUNNER_TEMP/fuzz-daily.log"
+          export PION_RT_ASAN_LIB="$ASAN_LIB"
+          export PION_FUZZ_SHAPES=1
+          export PION_REQUIRE_SANITIZERS=1
+
+          echo "Starting fuzz-daily: rev=${REV} start_seed=${START_SEED} num_seeds=${NUM_SEEDS} cases=${CASES}"
+          rc=0
+          sh scripts/fuzz-pir-oracle.sh "$PUB_PIONC" "$NUM_SEEDS" "$START_SEED" "$CASES" 2>&1 | tee "$LOG" || rc=$?
+          if [ "$rc" -ne 0 ]; then
+            FAIL_SEED=$(grep '^\[SEED [0-9]*\] repro:' "$LOG" | tail -n 1 | awk '{print $2}' | tr -d ']' || true)
+            REPRO_SEED="${FAIL_SEED:-$START_SEED}"
+            {
+              python3 scripts/ci-failure-summary.py "fuzz-daily (linux-x86_64, ${REV}, seed=${START_SEED}..$((START_SEED + NUM_SEEDS - 1)), cases=${CASES})" "$LOG"
+              echo "### Repro"
+              echo ""
+              echo '```sh'
+              echo "CC=${CC} PION_FUZZ_SHAPES=1 PION_REQUIRE_SANITIZERS=1 sh scripts/fuzz-pir-oracle.sh <pionc> 1 ${REPRO_SEED} ${CASES}"
+              echo "python3 scripts/fuzz-rc-shapes.py --seed ${REPRO_SEED} --cases ${CASES} --out <dir>"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit "$rc"
+          fi
+          grep -q 'modes=dev,rel,asan-dev,asan-rel' "$LOG" || {
+            echo "::error title=fuzz-daily ASan missing::expected modes=dev,rel,asan-dev,asan-rel in fuzz-pir-oracle.sh output"
+            exit 1
+          }
+          {
+            echo "- fuzz-daily (${REV}): passed \`${NUM_SEEDS}\` seeds (\`${START_SEED}..$((START_SEED + NUM_SEEDS - 1))\`, \`cases=${CASES}\`, \`cc=${CC}\`, \`modes=dev,rel,asan-dev,asan-rel\`)."
+            tail -n 1 "$LOG" | sed 's/^/- /'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Check 60s duration target
+        if: always()
+        run: |
+          ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
+          echo "Job fuzz-daily duration: ${ELAPSED}s"
+          if [ "$ELAPSED" -gt 60 ]; then
+            echo "::warning title=CI duration > 60s::fuzz-daily took ${ELAPSED}s (target <= 60s, hard timeout 180s)"
+          fi
