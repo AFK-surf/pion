@@ -297,10 +297,19 @@ case "$HOST_TARGET" in
   *)
     OL="$TMP_DIR/optlvl"
     mkdir -p "$OL/drv" "$OL/own/csrc" "$OL/plain/csrc"
+    # A shell may split a long argument list across writes (at 1024 bytes
+    # on macOS). Give each compiler process its own file, then concatenate
+    # after the build so concurrent C and C++ commands cannot interleave.
+    collect_cc_log() {
+      for part in "$1".part.*; do
+        [ -f "$part" ] || continue
+        cat "$part" >> "$1" && rm "$part" || fail "collect compiler log $part"
+      done
+    }
     REAL_CC="$(command -v cc)"
     cat > "$OL/drv/cc" <<CCEOF
 #!/bin/sh
-case " \$* " in *" -c "*) echo "\$*" >> "$OL/log" ;; esac
+case " \$* " in *" -c "*) printf '%s\n' "\$*" >> "$OL/log.part.\$\$" ;; esac
 exec "$REAL_CC" "\$@"
 CCEOF
     # A cl.exe / clang-cl stand-in: answers the version probe, logs a
@@ -309,7 +318,7 @@ CCEOF
       cat > "$OL/drv/$n" <<CLEOF
 #!/bin/sh
 [ \$# = 0 ] && { echo "Microsoft (R) C/C++ Optimizing Compiler Version 19.40.0 for x64" >&2; exit 0; }
-echo "\$*" >> "$OL/log.$n"
+printf '%s\n' "\$*" >> "$OL/log.$n.part.\$\$"
 exit 1
 CLEOF
     done
@@ -322,6 +331,7 @@ CLEOF
     printf '[package]\nname = "plain"\nversion = "0.1.0"\n\n[link]\nc_sources = ["csrc/glue.c"]\n' > "$OL/plain/pion.toml"
     # olvl <log> <the one -O*/ /O* flag of every glue.c compile, "" for none> <flag never present> [<flag always present>]
     olvl() {
+      collect_cc_log "$1"
       python3 -S - "$@" <<'PYEOF' || fail "c_sources optimization level ($1): $(head -3 "$1" 2>/dev/null)"
 import sys
 log, want, never = sys.argv[1], sys.argv[2], sys.argv[3]
@@ -373,13 +383,14 @@ PYEOF
 #!/bin/sh
 [ \$# = 0 ] && exit 0
 [ "\$1" = version ] && { echo 0.17.1; exit 0; }
-case " \$* " in *" -c "*) echo "\$*" >> "\$MX_LOG" ;; esac
+case " \$* " in *" -c "*) printf '%s\n' "\$*" >> "\$MX_LOG.part.\$\$" ;; esac
 exit 1
 FCEOF
     chmod +x "$OL/drv/fakecc"
     ln -s fakecc "$OL/drv/zig"
     python3 -S - "$PIONC" "$MX" "$OL/drv/fakecc" "$HOST_TARGET" <<'PYEOF' || fail "c_sources unwind-table matrix"
 import os, subprocess, sys
+from pathlib import Path
 pionc, template, fake, host = sys.argv[1:5]
 UNW = {"linux": ["-fno-unwind-tables", "-fno-asynchronous-unwind-tables"], "apple": ["-fno-asynchronous-unwind-tables"]}
 UNW["mingw"] = UNW["linux"]
@@ -409,7 +420,8 @@ def check(row):
     subprocess.run([pionc, "build"] + margs + targs + ["-o", os.path.join(mx, "o"), mx], env=env,
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     seen, probes = {}, {}
-    for line in open(log) if os.path.exists(log) else []:
+    parts = Path(mx).glob("log.part.*")
+    for line in (line for part in parts for line in part.read_text().splitlines()):
         t = line.split()
         src = next((x for x in t if x.endswith(("g.c", "x.cc", "y.mm"))), None)
         if src:
@@ -439,7 +451,7 @@ PYEOF
     [ -n "$REAL_CXX" ] || fail "missing C++ compiler for mixed CC/CXX regression"
     cat > "$OL/drv/cxx" <<CXXEOF
 #!/bin/sh
-case " \$* " in *" -c "*) echo "\$*" >> "\$OL_CXX_LOG" ;; esac
+case " \$* " in *" -c "*) printf '%s\n' "\$*" >> "\$OL_CXX_LOG.part.\$\$" ;; esac
 exec "$REAL_CXX" "\$@"
 CXXEOF
     chmod +x "$OL/drv/cxx"
@@ -470,6 +482,7 @@ CXXEOF
     printf 'test "mix_own" { assert(mix_dep::mix_val() == 7, "mix") }\n' > "$DP/mix_app/src/mix_test.pion"
     printf '[package]\nname = "mix_app"\nversion = "0.1.0"\n\n[dependencies]\nmix_dep = { path = "../mix_dep" }\n' > "$DP/mix_app/pion.toml"
     olvl_src() {
+      collect_cc_log "$1"
       python3 -S - "$@" <<'PYEOF' || fail "dep c_sources flags ($1 $2): $(cat "$1" 2>/dev/null)"
 import os, sys
 log, pat, want, never = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
@@ -772,14 +785,14 @@ exec "$ZIG" cc -target "$FOREIGN_TRIPLE" "\$@"
 EOF_CC
     cat > "$TMP_DIR/renamed-zig" <<EOF_ZIG
 #!/bin/sh
-echo "\$*" >> "$TMP_DIR/ar.log"
+printf '%s\n' "\$*" >> "$TMP_DIR/ar.log.part.\$\$"
 exec "$ZIG" "\$@"
 EOF_ZIG
     chmod +x "$TMP_DIR/wrapped-cc" "$TMP_DIR/renamed-zig"
     echo 'pub fn main(world : World) -> Int { 0 }' > "$TMP_DIR/wrapped.pion"
     CC="$TMP_DIR/wrapped-cc" PION_ZIG="$TMP_DIR/renamed-zig" "$PIONC" build --target "$FOREIGN" \
       --emit-staticlib "$TMP_DIR/wrapped.a" "$TMP_DIR/wrapped.pion"
-    grep -q '^ar --format=gnu rcsD ' "$TMP_DIR/ar.log" || fail "wrapped CC did not use Zig ar"
+    grep -q '^ar --format=gnu rcsD ' "$TMP_DIR/ar.log".part.* || fail "wrapped CC did not use Zig ar"
     "$ZIG" ar t "$TMP_DIR/wrapped.a" | grep -q '\.o$' || fail "no ELF member in wrapped.a"
     ;;
 esac
