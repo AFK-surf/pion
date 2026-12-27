@@ -62,6 +62,7 @@ The images of two builds differ when only their `-o` basename differs (the Darwi
 | CAS | fingerprint missing the QBE / runtime content (#248) | `tests/e2e/cas_semantic_fp` |
 | CAS | binary caches reused across embedded linker directives (#604) | `tests/e2e/test_norun_and_dep_cache` |
 | Effects | data races on mutable top-level bindings across threads (#521); `#feff` gaps for const-pattern custom `Eq` and `#thread_local` reads | `tests/e2e/mut_global_workspace`, `tests/e2e/fsum_stat_cache`, `compiler/src/core/mut_global_test.pion` |
+| Effects | a function handed over by `move`, a method of a type parameter, an `#into` converter or an `Eq::equal` could share an object that a `Mutex` guards with `#thread_local` state | `compiler/src/core/region_later_test.pion` |
 | Borrows | `mut` RC fields not pinned across closure calls (#479); `Bytes::take_imm` borrow elision across `Mutex::update` (#510) | `tests/e2e/p31a_ergonomics`, `tests/e2e/p94_imm_array` |
 | Lean | extracted names / types shadowed or lost (#332, #354, #361, #520) | `tests/lean/pr3_soundness`, `tests/lean/diff` (in `scripts/test-lean.sh`) |
 

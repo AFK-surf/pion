@@ -293,28 +293,52 @@ test "lock regions: other ways to guard a function that keeps nothing outside" {
 }
 
 ///|
-/// How a function that was written outside the lock gets into the field `Q` of a guarded value.
-let RT_OUT : Array[(String, String)] = [
-  ("new", "!let m = Mutex::new(Vl::{ ..nl(), Q: F }); ignore((g, m.with_lock(fn(v) { v.on })))"),
-  ("new, moved", "!let f : T = F; let m = Mutex::new(Vl::{ ..nl(), Q: move f }); ignore((g, m.with_lock(fn(v) { v.on })))"),
-  ("set", "!g.set(Vl::{ ..nl(), Q: F })"),
-  ("set, moved object", "!let n = nl(); n.Q = F; g.set(move n)"),
-  ("replace", "!ignore(g.replace(Vl::{ ..nl(), Q: F }).on)"),
-  ("moved in", "!let f : T = F; g.with_lock(fn(v) { v.Q = move f })"),
-  ("moved in, in an object", "!let n = nl(); n.Q = F; g.with_lock(fn(v) { v.vs.push(move n) })"),
+/// How a function `F` of the type `T` that was written outside the lock gets into the field `Q` of a
+/// guarded value, or into a guarded array: functions, and the body.
+let RT_OUT : Array[(String, String, String)] = [
+  ("new", "", "let m = Mutex::new(Vl::{ ..nl(), Q: F }); ignore((g, m.with_lock(fn(v) { v.on })))"),
+  ("new, moved", "", "let f : T = F; let m = Mutex::new(Vl::{ ..nl(), Q: move f }); ignore((g, m.with_lock(fn(v) { v.on })))"),
+  ("set", "", "g.set(Vl::{ ..nl(), Q: F })"),
+  ("set, moved object", "", "let n = nl(); n.Q = F; g.set(move n)"),
+  ("replace", "", "ignore(g.replace(Vl::{ ..nl(), Q: F }).on)"),
+  ("moved in", "", "let f : T = F; g.with_lock(fn(v) { v.Q = move f })"),
+  ("moved in, in an object", "", "let n = nl(); n.Q = F; g.with_lock(fn(v) { v.vs.push(move n) })"),
+  // A function that takes it by `move` puts it there.
+  ("passed on", RT_TAKES, "hv$(g, F)"),
+  ("passed on, moved", RT_TAKES, "let f : T = F; hv$(g, move f)"),
+  ("passed on, twice", RT_TAKES + " fn tw$(g : Mutex[Vl], move f : T) -> Unit { hv$(g, move f) }", "tw$(g, F)"),
+  ("passed on, by name", "fn hv$(move f~ : T, g~ : Mutex[Vl]) -> Unit { g.set(Vl::{ ..nl(), Q: move f }) }", "hv$(g=g, f=F)"),
+  ("passed on, optional", "fn hv$(g : Mutex[Vl], move f? : T) -> Unit { if f is Some(_) { g.with_lock(fn(v) { v.on = true }) } }", "hv$(g, f=F)"),
+  ("passed on, to a method", "struct Mg$ { g : Mutex[Vl] } fn Mg$::on(self : Mg$, move f : T) -> Unit { self.g.with_lock(fn(v) { v.Q = move f }) }", "Mg$::{ g: g }.on(F)"),
+  ("passed on, to a trait method", "struct Mg$ { g : Mutex[Vl] } trait On$ { fn on(self : Self, move f : T) -> Unit } impl On$ for Mg$ { fn on(self : Mg$, move f : T) -> Unit { self.g.with_lock(fn(v) { v.Q = move f }) } }", "Mg$::{ g: g }.on(F)"),
+  ("passed on, generic", RT_TAKES_ANY, "let q : Mutex[Option[T]] = Mutex::new(None); hv$(q, Some(F)); ignore(g)"),
+  ("passed on, generic, in an array", RT_TAKES_ANY, "let q : Mutex[Array[T]] = Mutex::new([]); hv$(q, [F]); ignore(g)"),
+  ("passed on, generic, in an object", RT_TAKES_ANY, "hv$(g, Vl::{ ..nl(), Q: F })"),
+  ("passed on, generic, in a moved object", RT_TAKES_ANY, "let n = nl(); n.Q = F; hv$(g, move n)"),
 ]
 
 ///|
+let RT_TAKES : String = "fn hv$(g : Mutex[Vl], move f : T) -> Unit { g.with_lock(fn(v) { v.Q = move f }) }"
+
+///|
+let RT_TAKES_ANY : String = "fn hv$[X](m : Mutex[X], move x : X) -> Unit { m.set(move x) }"
+
+///|
+/// The ways of `RT_OUT` that hand a function straight to a `move` parameter of its type.
+let RT_HANDED : Array[String] = ["passed on", "passed on, twice", "passed on, by name", "passed on, to a method", "passed on, to a trait method"]
+
+///|
 /// The functions `(functions, field, expression)`, each written outside the lock and brought into a
-/// guarded value in every way of `RT_OUT`.
-fn rt_out_list(rows : Array[(String, String, String)], false_report~ : Bool = false) -> Array[RmCase] {
+/// guarded value in every way of `RT_OUT`, or only in those of `RT_HANDED`, or only in the others.
+fn rt_out_list(rows : Array[(String, String, String)], false_report~ : Bool = false, handed~ : Option[Bool] = None) -> Array[RmCase] {
   let types = Map([("get", "() -> Bag"), ("mk", "() -> () -> Bag"), ("each", "((Bag) -> Unit) -> Unit"), ("take", "(() -> Bag) -> Unit"), ("turn", "(Bag) -> Bag")])
   let out : Array[RmCase] = []
   for r in rows {
     let ty = types.get(r.1).unwrap_or("")
+    let fill = fn(s : String) -> String { s.replace("Q", r.1).replace(": T", ": " + ty).replace("[T]", "[" + ty + "]") }
     for way in RT_OUT {
-      let body = way.1.replace("Q", r.1).replace(": T", ": " + ty).replace("F", r.2)
-      out.push(rt_case(r.2 + " | " + way.0, r.0, body, out.length(), false_report=false_report))
+      if handed is Some(h) && RT_HANDED.contains(way.0) != h { continue }
+      out.push(rt_case(r.2 + " | " + way.0, r.0 + " " + fill(way.1), "!" + fill(way.2).replace("F", r.2), out.length(), false_report=false_report))
     }
   }
   out
@@ -371,9 +395,151 @@ test "lock regions: functions from outside that share an object with `#thread_lo
     ("fn tk$(f : () -> Bag) -> Unit { TI.kids.push(f()) }", "take", "fn(f) { tk$(f) }"),
     ("", "turn", "fn(b) { let u = fn() { b }; TI.kids.push(u()); b }"),
     ("", "turn", "fn(b) { let u = fn(x : Bag) { b.kids.push(x) }; u(TI); b }"),
+    // The object of the state has a name of its own, or is in a function that is made here.
+    ("", "turn", "fn(b) { let k = TI.kids; k.push(b); b }"),
+    ("", "turn", "fn(b) { let k = TI.kids[0]; b.kids.push(k); b }"),
+    ("", "turn", "fn(b) { let c = TI; let d = c; d.kids.push(b); b }"),
+    ("", "turn", "fn(b) { let k = TI.kids; let u = fn(x : Bag) { k.push(x) }; u(b); b }"),
+    ("", "turn", "fn(b) { for f in FS { f(b) }; b }"),
+    ("", "turn", "fn(b) { let f = FS[0]; f(b); b }"),
+    ("", "mk", "fn() { let c = TI; fn() { let b = nb(); b.m.set(\"n\", c.m.length()); b } }"),
+    ("", "mk", "fn() { for k in TI.kids { return fn() { let b = nb(); b.m.set(\"n\", k.m.length()); b } }; nb }"),
+    ("", "mk", "fn() { let c = TI; let n = fn() { c.m.length() }; fn() { let b = nb(); b.m.set(\"n\", n()); b } }"),
+    ("", "mk", "fn() { let hs = [nb]; for k in TI.kids { hs.push(fn() { let b = nb(); b.m.set(\"n\", k.m.length()); b }) }; hs[0] }"),
+    ("", "turn", "fn(b) { FS.push(fn(_x : Bag) { ignore(b.m.length()) }); b }"),
+    ("", "each", "fn(f) { FS.push(fn(x : Bag) { f(x) }) }"),
+    // A function that gets both puts one in the other, or in its result, or uses such state itself.
+    ("fn mx$(xs : Array[Bag], b : Bag) -> Unit { xs.push(b) }", "turn", "fn(b) { mx$(TI.kids, b); b }"),
+    ("fn mx$(b : Bag, xs : Array[Map[String, Int]]) -> Unit { b.m = xs[0] }", "turn", "fn(b) { mx$(b, TI.xs); b }"),
+    ("fn mx$[X](xs : Array[X], x : X) -> Unit { xs.push(x) }", "turn", "fn(b) { mx$(TI.kids, b); b }"),
+    ("fn mx$(xs : Array[Bag], f : (Bag) -> Unit) -> Unit { f(xs[0]) }", "turn", "fn(b) { mx$(TI.kids, fn(x) { b.kids.push(x) }); b }"),
+    ("fn mx$(mut m : Map[String, Int], t : (Map[String, Int], Int)) -> Unit { m = t.0 }", "turn", "fn(b) { let mut m = b.m; mx$(mut m, TI.t); b.m = m; b }"),
+    ("fn mx$(m : Map[String, Int], t : (Map[String, Int], Int)) -> (Map[String, Int], Int) { if t.1 > 0 { t } else { (m, 0) } }", "turn", "fn(b) { TI.t = mx$(b.m, TI.t); b }"),
+    (RT_NUMS + "fn mx$(m : Map[String, Int], xs : Array[Int]) -> Unit { ignore(xs.length()); TI.m = m }", "turn", "fn(b) { mx$(b.m, NU$); b }"),
+    (RT_NUMS + "fn mx$(xs : Array[Int], f : (Bag) -> Unit) -> Unit { ignore(xs.length()); f(TI) }", "each", "fn(f) { mx$(NU$, f) }"),
+    (RT_NUMS + "fn mx$(b : Bag, xs : Array[Int]) -> (Bag, Array[Int]) { (b, xs) } fn ke$(p : (Bag, Array[Int])) -> Unit { TI.kids.push(p.0) }", "turn", "fn(b) { ke$(mx$(b, NU$)); b }"),
+    // What it returns, or puts in a `mut` argument, has the object that it was given next to such state.
+    (RT_BOTH, "turn", "fn(b) { TI.kids.push(bo$(b).0); b }"),
+    (RT_BOTH, "turn", "fn(b) { let (x, _) = bo$(b); TI.kids.push(x); b }"),
+    (RT_BOTH, "turn", "fn(b) { if Some(bo$(b)) is Some((x, _)) { TI.kids.push(x) }; b }"),
+    (RT_BOTH, "take", "fn(f) { TI.kids.push(bo$(f()).0) }"),
+    (RT_BOTH, "take", "fn(f) { TI.kids.push(f().bo$().b) }"),
+    (RT_BOTH, "take", "fn(f) { let mut p : (Bag, Array[Int]) = (nb(), []); bm$(f(), mut p); TI.kids.push(p.0) }"),
+    // A function has what it was made from, whatever its type, and so has what a generic function returns.
+    (RT_GIVES, "turn", "fn(b) { FS.push(mf$(b)); b }"),
+    (RT_GIVES, "turn", "fn(b) { let h = b.mf$(); FS.push(h); b }"),
+    (RT_GIVES, "take", "fn(f) { let mut h : (Bag) -> Unit = fn(_x) { () }; mm$(f(), mut h); FS.push(h) }"),
+    (RT_GIVES, "take", "fn(f) { TI.kids.push(th$(f())) }"),
+    (RT_GIVES, "turn", "fn(b) { let x = Z$::{ k: 1 }.th$(b); TI.kids.push(x); b }"),
+    (RT_GIVES, "turn", "fn(b) { TI.kids.push(ti$(b, 1)); b }"),
+    (RT_GIVES, "turn", "fn(b) { TI.kids.push(ta$(b, fn(x) { x })); b }"),
+    (RT_GIVES, "take", "fn(f) { TI.kids.push(tc$(1, f())) }"),
+    (RT_GIVES, "take", "fn(f) { HS$.push(mi$(f())) }"),
+    (RT_GIVES, "take", "fn(f) { let c = cy$(f()); TI.kids.push(c.b) }"),
+    // So has a closure that uses such an object by a name, or gives one, next to its own.
+    (RT_NUMS, "turn", "fn(b) { let c = NU$; FS.push(fn(_x) { c.push(b.m.length()) }); b }"),
+    (RT_NUMS, "turn", "fn(b) { let c = NU$; let h = fn(_x : Bag) { c.push(b.m.length()) }; FS.push(h); b }"),
+    (RT_NUMS, "turn", "fn(b) { let c = NU$; let h = fn(_x : Bag) { let n = fn() { c.push(b.m.length()) }; n() }; HOOK.on = h; b }"),
+    (RT_NUMS, "take", "fn(f) { let b = f(); let c = NU$; let h = fn() { c.push(1); b }; TI.kids.push(h()) }"),
+    (RT_NUMS + "fn kh$(h : (Bag) -> Unit) -> Unit { FS.push(h) }", "turn", "fn(b) { let c = NU$; kh$(fn(_x) { c.push(b.m.length()) }); b }"),
+    ("", "take", "fn(f) { let b = f(); GS.push(fn() { b.m.set(\"n\", 1); TI.kids[0] }) }"),
+    // The method of an impl, of which there can be two of one name.
+    (RT_KEEPS + "impl Ka$ for Int { fn kp$(self : Int, b : Bag) -> Unit { ignore(self); store(b) } }", "turn", "fn(b) { 1.kp$(b); b }"),
+    (RT_KEEPS + "impl Ka$ for Int { fn kp$(self : Int, b : Bag) -> Unit { ignore(self); store(b) } } impl Kb$ for Int { fn kp$(self : Int, n : Int) -> Unit { NU$.push(self + n) } }", "turn", "fn(b) { 1.kp$(b); b }"),
+    // It returns an object of state that cannot get another one.
+    (RT_MAP, "take", "fn(f) { f().m = gm$() }"),
+    (RT_MAP, "take", "fn(f) { f().m = Mp$::{ k: 1 }.gm$() }"),
+    (RT_MAP + "fn gb$() -> Bag { let b = nb(); b.m = MP$; b }", "get", "gb$"),
+    (RT_MAP + "fn gb$() -> Bag { let b = nb(); b.m = MP$; b } fn ap$(f : () -> Bag) -> Bag { f() }", "turn", "fn(b) { b.kids.push(ap$(gb$)); b }"),
+    (RT_MAP + "fn gb$() -> Bag { let b = nb(); b.m = MP$; b } fn ap$(b : Bag, f : () -> Bag) -> Unit { b.m = f().m }", "turn", "fn(b) { ap$(b, gb$); b }"),
+    // A function runs that is not written there: one that converts an argument, or compares.
+    (rt_hidden("store(b)"), "turn", "fn(b) { ignore(co$(b)); b }"),
+    (rt_hidden("store(b)"), "turn", "fn(b) { ignore(nb().cm$(b)); b }"),
+    (rt_hidden("store(b)") + " struct Zs$ { k : Int } fn Zs$::cm$(self : Zs$, into c : Cv$) -> Int { self.k + c.n }", "turn", "fn(b) { ignore(Zs$::{ k: 1 }.cm$(b)); b }"),
+    (rt_hidden("store(b)"), "turn", "fn(b) { cw$(b) }"),
+    (rt_hidden("()"), "turn", "fn(b) { cp$(b, 1); b }"),
+    (rt_hidden("()"), "take", "fn(f) { f().kids.push(cw$(1)) }"),
+    (rt_hidden("store(b)"), "turn", "fn(b) { ignore(Ek$::{ b: b } == Ek$::{ b: nb() }); b }"),
+    (rt_hidden("store(b)"), "turn", "fn(b) { ignore([Ek$::{ b: nb() }].contains(Ek$::{ b: b })); b }"),
+    (rt_hidden("store(b)"), "turn", "fn(b) { ignore([Ek$::{ b: b }].index_of(Ek$::{ b: nb() })); b }"),
+    // What the call returns, and where that goes, does not tell what the converter does.
+    (rt_hidden("store(b)") + RT_OUTER, "turn", "fn(b) { ca$(b); b }"),
+    (rt_hidden("store(b)") + RT_OUTER, "turn", "fn(b) { nb().ca$(b); b }"),
+    (rt_hidden("store(b)") + RT_OUTER, "turn", "fn(b) { Cv$::ca$(b); b }"),
+    (rt_hidden("store(b)") + RT_OUTER, "turn", "fn(b) { cg$(1, b); b }"),
+    (rt_hidden("store(b)") + RT_OUTER, "turn", "fn(b) { cn$(c=b, k=1); b }"),
+    (rt_hidden("store(b)") + RT_OUTER, "turn", "fn(b) { let mut r = [1]; r = ca$(b); ignore(r.length()); b }"),
+    (rt_hidden("store(b)") + RT_OUTER, "turn", "fn(b) { let r = if b.m.length() == 0 { ca$(b) } else { [1] }; ignore(r.length()); b }"),
+    (rt_hidden("store(b)") + RT_OUTER, "turn", "fn(b) { for let r = nb().ca$(b); r.length() > 9; () { () }; b }"),
+    (rt_hidden("store(b)") + RT_OUTER, "turn", "fn(b) { let h = fn() -> Array[Int] { cn$(k=1, c=b) }; ignore(h().length()); b }"),
+    (rt_hidden("store(b)") + RT_OUTER, "take", "fn(f) { [ca$(f())]; () }"),
+    // A value that has both, a comparison of the two, and arguments that are not only written as values.
+    (RT_PAIR, "turn", "fn(b) { kp$(Pa$::{ b: b, ks: TI.kids }); b }"),
+    (RT_PAIR, "turn", "fn(b) { let q = Pa$::{ b: b, ks: [] }; kp$(Pa$::{ ..q, ks: TI.kids }); b }"),
+    (RT_PAIR, "turn", "fn(b) { kt$(.Some((b, TI.kids))); b }"),
+    (RT_PAIR, "turn", "fn(b) { let p = (TI.kids, 1); kk$(b=b, ks=[p.0]); b }"),
+    (RT_PAIR, "turn", "fn(b) { ignore(Es$::{ b: b } == Es$::{ b: TI }); b }"),
+    (RT_PAIR, "turn", "fn(b) { if Es$::{ b: TI } != Es$::{ b: b } { b.m = Map([]) }; b }"),
+    ("fn kn$(b : Bag, mut m : Map[String, Int]) -> Unit { let n = b.m; b.m = m; m = n }", "turn", "fn(b) { let mut c = TI.m; kn$(b, mut c); b }"),
+    ("", "turn", "fn(b) { [store(b)]; b }"),
+    ("", "turn", "fn(b) { [b, TI]; b }"),
+    // The last value of a block is not dropped.
+    ("", "take", "fn(f) { f().m = { TI.m } }"),
+    ("", "take", "fn(f) { f().m = if TI.xs.length() > 0 { TI.xs[0] } else { Map([]) } }"),
   ]), head=RL_HEAD + RT_HEAD)
   assert(accepted.length() == 0, "accepted\n" + accepted.join("\n"))
 }
+
+///|
+/// State that can hold no `Bag`.
+let RT_NUMS : String = "#thread_local let NU$ : Array[Int] = [] "
+
+///|
+/// Functions that return what they are given together with an object of such state, or that count.
+let RT_BOTH : String =
+  RT_NUMS + "struct Bo$ { b : Bag, xs : Array[Int] } fn bo$(b : Bag) -> (Bag, Array[Int]) { (b, NU$) } fn Bag::bo$(self : Bag) -> Bo$ { Bo$::{ b: self, xs: NU$ } } " +
+    "fn bm$(b : Bag, mut p : (Bag, Array[Int])) -> Unit { p = (b, NU$) } fn bc$(b : Bag) -> (Bag, Array[Int]) { NU$.push(1); (b, [NU$.length()]) } "
+
+///|
+/// Functions that use such state, and return what they are given: in a function, as a value of a type
+/// parameter, and next to an argument whose converter gives an object of the state.
+let RT_GIVES : String =
+  RT_NUMS + "fn mf$(b : Bag) -> (Bag) -> Unit { NU$.push(1); fn(x) { b.kids.push(x) } } fn Bag::mf$(self : Bag) -> (Bag) -> Unit { mf$(self) } fn mm$(b : Bag, mut h : (Bag) -> Unit) -> Unit { h = mf$(b) } " +
+    "fn th$[X](x : X) -> X { NU$.push(1); x } struct Z$ { k : Int } fn Z$::th$[X](self : Z$, x : X) -> X { NU$.push(self.k); x } fn ti$[X](b : Bag, _x : X) -> Bag { NU$.push(1); b } " +
+    "fn mi$(b : Bag) -> () -> Int { NU$.push(1); fn() { b.m.length() } } #thread_local let HS$ : Array[() -> Int] = [] " +
+    "struct Cy$ { b : Bag, xs : Array[Int] } #into fn Cy$::of(b : Bag) -> Cy$ { Cy$::{ b: b, xs: NU$ } } fn cy$(into c : Cy$) -> Cy$ { c } " +
+    "fn ta$[X](x : X, f : (X) -> X) -> X { NU$.push(1); f(x) } struct Cx$ { xs : Array[Int] } #into fn Cx$::of(n : Int) -> Cx$ { NU$.push(n); Cx$::{ xs: NU$ } } fn tc$(into c : Cx$, b : Bag) -> Bag { ignore(c.xs.length()); b } "
+
+///|
+/// Two traits whose methods have one name.
+let RT_KEEPS : String = RT_NUMS + "trait Ka$ { fn kp$(self : Self, b : Bag) -> Unit } trait Kb$ { fn kp$(self : Self, n : Int) -> Unit } "
+
+///|
+/// State that is one object, and functions that return it.
+let RT_MAP : String =
+  "#thread_local let MP$ : Map[String, Int] = Map::new() fn gm$() -> Map[String, Int] { MP$ } struct Mp$ { k : Int } fn Mp$::gm$(self : Mp$) -> Map[String, Int] { ignore(self.k); MP$ } "
+
+///|
+/// Functions of which the code that calls them does not tell: for `into` parameters, one that gets a
+/// `Bag` and runs `code`, and one that gives an object of the state; and an `Eq` that runs `code`.
+fn rt_hidden(code : String) -> String {
+  RT_NUMS + "fn run$(b : Bag) -> Unit { ignore(b.m.length()); " + code + " } struct Cv$ { n : Int } struct Cw$ { b : Bag } struct Ek$ { b : Bag } " +
+    "#into fn Cv$::of(b : Bag) -> Cv$ { run$(b); Cv$::{ n: 1 } } #into fn Cw$::of(b : Bag) -> Cw$ { run$(b); Cw$::{ b: nb() } } #into fn Cw$::at(n : Int) -> Cw$ { Cw$::{ b: TI.kids[n] } } " +
+    "fn co$(into c : Cv$) -> Int { c.n } fn Bag::cm$(self : Bag, into c : Cv$) -> Int { self.m.length() + c.n } fn cw$(into c : Cw$) -> Bag { c.b } fn cp$(b : Bag, into c : Cw$) -> Unit { b.kids.push(c.b) } " +
+    "impl Eq for Ek$ { fn equal(self : Ek$, o : Ek$) -> Bool { run$(self.b); run$(o.b); true } }"
+}
+
+///|
+/// After `rt_hidden`: functions with an `into` parameter that return something that can have no `Bag`.
+let RT_OUTER : String =
+  " fn ca$(into c : Cv$) -> Array[Int] { [c.n] } fn Bag::ca$(self : Bag, into c : Cv$) -> Array[Int] { [self.m.length(), c.n] } fn Cv$::ca$(into c : Cv$) -> Array[Int] { [c.n] } " +
+    "fn cg$[X](x : X, into c : Cv$) -> Array[X] { ignore(c.n); [x] } fn cn$(k~ : Int, into c~ : Cv$) -> Array[Int] { [k, c.n] }"
+
+///|
+/// A value that has two objects, and a function that puts one into the other; an `Eq` that does so.
+let RT_PAIR : String =
+  "struct Pa$ { b : Bag, ks : Array[Bag] } fn kp$(p : Pa$) -> Unit { p.ks.push(p.b) } fn kt$(p : Option[(Bag, Array[Bag])]) -> Unit { if p is Some((b, ks)) { ks.push(b) } } fn kk$(b~ : Bag, ks~ : Array[Array[Bag]]) -> Unit { ks[0].push(b) } " +
+    "struct Es$ { b : Bag } impl Eq for Es$ { fn equal(self : Es$, o : Es$) -> Bool { self.b.kids.push(o.b); true } }"
 
 ///|
 test "lock regions: functions from outside that share nothing with `#thread_local` state" {
@@ -396,14 +562,361 @@ test "lock regions: functions from outside that share nothing with `#thread_loca
     ("", "take", "fn(f) { TI.m.set(\"n\", f().m.length()) }"),
     ("", "take", "fn(f) { f().m.set(\"n\", TI.m.length()) }"),
     ("", "turn", "fn(b) { let u = fn(x : Bag) { TI.m.set(\"n\", x.m.length()) }; u(b); b }"),
+    ("", "turn", "fn(b) { let n = b.m.length(); FS.push(fn(_x : Bag) { ignore(n) }); b }"),
+    // The types show that a function that gets both cannot put one in the other.
+    (RT_NUMS + "fn mx$(b : Bag, xs : Array[Int]) -> Unit { xs.push(b.m.length()) }", "turn", "fn(b) { mx$(b, NU$); b }"),
+    (RT_NUMS + "fn mx$(xs : Array[Int], f : (Int) -> Unit) -> Unit { for x in xs { f(x) } }", "turn", "fn(b) { mx$(NU$, fn(n) { b.m.set(\"n\", n) }); b }"),
+    ("struct St$ { mut n : Int } #thread_local let ST$ : St$ = St$::{ n: 0 } fn St$::note$(self : St$, b : Bag) -> Unit { self.n = b.m.length() }", "turn", "fn(b) { ST$.note$(b); b }"),
+    (RT_NUMS + "fn mx$(b : Bag, f : (Int) -> Unit) -> Unit { f(b.m.length()) }", "turn", "fn(b) { mx$(b, fn(n) { NU$.push(n) }); b }"),
+    (RT_KEEPS + "impl Ka$ for Int { fn kp$(self : Int, b : Bag) -> Unit { NU$.push(self + b.m.length()) } }", "turn", "fn(b) { 1.kp$(b); b }"),
+    (rt_hidden("NU$.push(1)"), "turn", "fn(b) { ignore(co$(b)); b }"),
+    (rt_hidden("NU$.push(1)"), "turn", "fn(b) { ignore(nb().cm$(b)); b }"),
+    (rt_hidden("store(b)"), "turn", "fn(b) { ignore(co$(TI)); b }"),
+    // A name in the function has nothing but what it was given.
+    (RT_NUMS + "fn nt$(b : Bag) -> Unit { NU$.push(b.m.length()) }", "take", "fn(f) { if Some(f()) is Some(b) { let h : (Bag) -> Unit = nt$; h(b) } }"),
+    (rt_hidden("NU$.push(1)"), "turn", "fn(b) { ignore(Ek$::{ b: b } == Ek$::{ b: nb() }); b }"),
+    (rt_hidden("NU$.push(1)"), "turn", "fn(b) { ignore([Ek$::{ b: b }].contains(Ek$::{ b: nb() })); b }"),
+    (rt_hidden("NU$.push(1)") + RT_OUTER, "turn", "fn(b) { ignore((ca$(b), nb().ca$(b), Cv$::ca$(b), cg$(1, b), cn$(c=b, k=1))); b }"),
+    // Such an object only goes into a value, an argument or a comparison that has none of its own.
+    (RT_NUMS + "fn us$(b : Bag, xs~ : Array[Int]) -> Int { xs.length() + b.m.length() }", "turn", "fn(b) { ignore(us$(b, xs=NU$)); b }"),
+    (RT_NUMS, "turn", "fn(b) { if NU$ == [1] || NU$ != [b.m.length()] { b.m.set(\"n\", 1) }; b }"),
+    (RT_NUMS + "struct Ho$ { xs : Array[Int], n : Int } fn us$(p : (Array[Int], Int), h : Ho$, q : Option[Array[Int]], xs : Array[Array[Int]]) -> Unit { ignore((p, h, q)); xs[0].push(1) }", "turn", "fn(b) { us$((NU$, 1), Ho$::{ xs: NU$, n: b.m.length() }, .Some(NU$), [NU$]); b }"),
   ]), head=RL_HEAD + RT_HEAD)
+  // What it calls returns a new object, and the state can hold none like that.
+  let rows = [
+    (RT_NUMS + "fn mkn$() -> Bag { NU$.push(1); nb() }", "take", "fn(f) { let c = mkn$(); f().kids.push(c); f().kids.push(mkn$()) }"),
+    (RT_NUMS + "fn Bag::dup$(self : Bag) -> Bag { NU$.push(1); Bag::{ ..nb(), m: self.m } }", "take", "fn(f) { let b = f(); b.kids.push(b.dup$()) }"),
+    (RT_NUMS + "struct Z$ { k : Int } fn Z$::gp$[A](self : Z$, a : A) -> A { NU$.push(self.k); a }", "take", "fn(f) { let b = f(); b.kids.push(Z$::{ k: 1 }.gp$(b)) }"),
+    (rt_hidden("NU$.push(1)"), "take", "fn(f) { let b = f(); b.kids.push(cw$(b)) }"),
+    (RT_GIVES, "take", "fn(f) { let b = f(); b.kids.push(th$(b)); b.kids.push(ti$(b, 1)); b.kids.push(ta$(b, fn(x) { x })) }"),
+    (RT_NUMS + "fn ns$(b : Bag) -> Array[Int] { NU$.push(b.m.length()); NU$ }", "take", "fn(f) { ns$(f()).push(1) }"),
+    (RT_NUMS + "fn ns$(b : Bag, xs : Array[Int]) -> StringBuilder { ignore((b.m.length(), xs.length())); StringBuilder() }", "take", "fn(f) { ns$(f(), NU$).write_string(\"a\") }"),
+    (RT_NUMS + "fn ns$[X](b : Bag, x : X) -> Array[Int] { ignore((b.m.length(), x)); NU$ }", "take", "fn(f) { ns$(f(), 1).push(1) }"),
+    (RT_NUMS, "take", "fn(f) { let b = f(); let c = NU$; let n = b.m.length(); FS.push(fn(_x) { c.push(n) }); GS.push(fn() { c.push(1); nb() }) }"),
+    (RT_NUMS, "take", "fn(f) { let b = f(); let u = fn(k : Int) { NU$.push(k); b.m.set(\"n\", k) }; u(1); u(NU$.length()) }"),
+    (RT_NUMS + "fn bi$(b : Bag) -> (Bag, Int) { NU$.push(1); (b, NU$.length()) }", "take", "fn(f) { let b = f(); let (c, n) = bi$(b); b.kids.push(c); b.m.set(\"n\", n) }"),
+    (rt_hidden("NU$.push(1)") + RT_OUTER, "take", "fn(f) { let mut r = [1]; r = ca$(f()); for let q = ca$(f()); q.length() > 9; () { () }; ignore(r.length()) }"),
+    // `physical_equal` runs no `Eq`.
+    (rt_hidden("store(b)"), "take", "fn(f) { let k = Ek$::{ b: f() }; if physical_equal(k, k) { k.b.m.set(\"n\", 1) } }"),
+    // The value of a statement is dropped.
+    (RT_NUMS, "take", "fn(f) { NU$.copy(); [NU$]; (NU$, 1); f().m.set(\"n\", 1) }"),
+    (rt_hidden("store(b)") + RT_OUTER, "take", "fn(f) { ca$(TI); cn$(c=TI, k=1); [ca$(TI)]; f().m.set(\"n\", 1) }"),
+  ]
+  rm_check_accepted(rt_out_list(rows, handed=Some(true)), head=RL_HEAD + RT_HEAD)
+  // A thread that it starts has such state of its own.
+  let thread = fn(code : String) -> (String, String) {
+    ("fn kt$(b : Bag) -> Int { TI.kids.push(b); 1 } fn st$(w : World, g : Mutex[Vl]) -> Unit { let f : (() -> Bag) -> Unit = fn(f) { let b = nb(); ignore(f); scope(w, fn(s) { spawn(s, fn() -> Unit { let c = move b; " +
+      code + "; () }) }) }; g.with_lock(fn(v) { v.take = move f }) }", "!()")
+  }
+  rm_check_accepted(rt_list([thread("TI.kids.push(c)"), thread("let n = kt$(c); ignore(n)"), thread("match TI.kids.pop() { Some(k) => k.kids.push(c); None => () }")]), head=RL_HEAD + RT_HEAD)
+  // So it is in a closure there, also where the function has a name first: names in that closure are its own.
+  let named = RT_NUMS + "fn mkn$() -> Bag { NU$.push(1); nb() } fn ev$(xs : Array[Bag], f : (Bag) -> Unit) -> Unit { for x in xs { f(x) } } " +
+    "fn hv$(g : Mutex[Vl], move f : (() -> Bag) -> Unit) -> Unit { g.with_lock(fn(v) { v.take = move f }) }"
+  let run = fn(code : String) -> (String, String) { (named, "!let h = fn(f : () -> Bag) { ev$(f().kids, fn(b) { " + code + " }) }; hv$(g, move h)") }
+  rm_check_accepted(rt_list([run("let c = mkn$(); b.kids.push(c)"), run("let c = mkn$(); let d = [c]; for k in d { b.kids.push(k) }")]), head=RL_HEAD + RT_HEAD)
+  assert(rm_accepted(rt_list([run("let c = TI; b.kids.push(c)"), run("let c = mkn$(); c.m = b.m; let d = c; TI.kids.push(d)")]), head=RL_HEAD + RT_HEAD).length() == 0)
   // Safe, and rejected: a named function is judged by the types of what it gets and of the state that
   // it reaches, and a local closure like a function that was given.
   rm_check_accepted(rt_out_list([
     ("fn size$(b : Bag) -> Int { b.m.length() + TI.kids.length() }", "turn", "fn(b) { ignore(size$(b)); b }"),
     ("", "turn", "fn(b) { let u = fn(x : Bag) -> Int { x.m.length() }; b.m.set(\"n\", u(TI)); b }"),
     ("", "turn", "fn(b) { let u = fn() { nb() }; TI.kids.push(u()); b }"),
+    ("fn mx$(b : Bag, xs : Array[Map[String, Int]]) -> Unit { ignore((b, xs.length())) }", "turn", "fn(b) { mx$(b, TI.xs); b }"),
+    ("", "turn", "fn(b) { let k = if TI.kids.length() > 0 { TI.kids[0] } else { nb() }; b.m.set(\"n\", k.m.length()); b }"),
+    ("", "turn", "fn(b) { let mut k = nb(); k = TI; b.m.set(\"n\", k.m.length()); b }"),
+    (RT_NUMS, "turn", "fn(b) { let xs = NU$; let u = fn(x : Bag) { xs.push(x.m.length()) }; u(b); b }"),
+    // Of what it returns, only the part from the state is used, or its type says that it may have some.
+    (RT_BOTH, "take", "fn(f) { bo$(f()).1.push(1) }"),
+    (RT_BOTH, "take", "fn(f) { let b = f(); b.kids.push(bc$(b).0) }"),
+    (RT_GIVES, "turn", "fn(b) { let h = mf$(b); h(nb()); b }"),
+    (RT_GIVES + "fn cu$(into c : Cy$) -> Unit { ignore(c.xs.length()) }", "turn", "fn(b) { cu$(b); b }"),
+    // It is given an object of the state next to one of the function's own, and returns one of that type.
+    (RT_GIVES, "take", "fn(f) { let b = f(); b.kids.push(tc$(1, b)) }"),
+    (RT_NUMS + "fn mx$(b : Bag, xs : Array[Int]) -> Bag { xs.push(1); b }", "turn", "fn(b) { ignore(mx$(b, NU$).m.length()); b }"),
+    (RT_NUMS, "take", "fn(f) { let b = f(); let c = NU$; let u = fn(k : Int) { c.push(k); b.m.set(\"n\", k) }; u(1) }"),
   ], false_report=true), head=RL_HEAD + RT_HEAD)
+}
+
+///|
+test "lock regions: functions from outside that give an object of `#thread_local` state a name" {
+  // A function that returns nothing may be one for another thread, which has such state of its own.
+  let rows = [
+    ("", "take", "fn(f) { let b = f(); let c = TI; c.m.set(\"n\", b.m.length()) }"),
+    (RT_NUMS, "take", "fn(f) { let b = f(); let xs = NU$; xs.clear(); xs.push(b.m.length()); b.m.set(\"n\", xs.length()) }"),
+    ("", "take", "fn(f) { let b = f(); let k = TI.kids[0]; k.m.set(\"n\", b.m.length()); b.m.set(\"n\", k.m.length()) }"),
+    ("", "take", "fn(f) { let b = f(); let (m, n) = TI.t; b.m.set(\"n\", m.length() + n) }"),
+    ("", "take", "fn(f) { let b = f(); let c = gett(); if c.o is Some(m) { b.m.set(\"n\", m.length()) } }"),
+    (RT_NUMS, "take", "fn(f) { let b = f(); let xs = NU$; let u = fn(n : Int) { xs.push(n) }; u(b.m.length()) }"),
+    ("", "take", "fn(f) { let b = f(); for k in TI.kids { let n = fn() { k.m.length() }; b.m.set(\"n\", n()) } }"),
+    (RT_NUMS + "fn mx$(xs : Array[Int], f : (Int) -> Unit) -> Unit { for x in xs { f(x) } }", "take", "fn(f) { let b = f(); let xs = NU$; mx$([b.m.length()], fn(n) { xs.push(n) }) }"),
+    (RT_NUMS, "take", "fn(f) { let b = f(); let c = NU$; if c == [1] { b.m.set(\"n\", c.length()) }; let p = (c, b.m.length()); p.0.push(p.1); for xs in [c] { xs.push(p.1) }; [c]; () }"),
+    (RT_NUMS + "struct Ho$ { xs : Array[Int], n : Int }", "take", "fn(f) { let b = f(); let h = Ho$::{ xs: NU$, n: b.m.length() }; h.xs.push(h.n); let g = Ho$::{ ..h, n: 1 }; g.xs.push(g.n) }"),
+    (RT_NUMS + "fn bu$(mut xs : Array[Int], n : Int) -> Unit { xs = [n] }", "take", "fn(f) { let b = f(); let mut c = NU$; bu$(mut c, b.m.length()); b.m.set(\"n\", 1) }"),
+  ]
+  rm_check_accepted(rt_out_list(rows, handed=Some(true)), head=RL_HEAD + RT_HEAD)
+  rm_check_accepted(rt_out_list([(RT_NUMS + "fn nf$(f : () -> Bag) -> Unit { NU$.push(f().m.length()) }", "take", "nf$")], handed=Some(true)), head=RL_HEAD + RT_HEAD)
+  // Safe, and rejected: what gets there in another way must not even name one.
+  rm_check_accepted(rt_out_list(rows, handed=Some(false), false_report=true), head=RL_HEAD + RT_HEAD)
+}
+
+///|
+/// Ways to bring a function `F` of the type `T` from outside into a guarded array: functions, and the
+/// body.
+let RT_INTO : Array[(String, String)] = [
+  ("", "q.set([F])"),
+  ("", "ignore(Mutex::new([F]))"),
+  ("", "let f : T = F; q.set([move f])"),
+  ("", "q.with_lock(fn(x) { x.push(F) })"),
+  ("", "let f : T = F; q.with_lock(fn(x) { x.push(move f) })"),
+  ("fn hv$(q : Mutex[Array[T]], move f : T) -> Unit { q.with_lock(fn(x) { x.push(move f) }) }", "hv$(q, F)"),
+  ("fn hv$[X](q : Mutex[Array[X]], move y : X) -> Unit { q.with_lock(fn(x) { x.push(move y) }) }", "hv$(q, F)"),
+]
+
+///|
+/// The functions `(statements before, type, expression)`, brought into a guarded array in every way.
+fn rt_into(rows : Array[(String, String, String)]) -> Array[RmCase] {
+  let out : Array[RmCase] = []
+  for r in rows {
+    let fill = fn(s : String) -> String { s.replace(": T", ": " + r.1).replace("[T]", "[" + r.1 + "]") }
+    for way in RT_INTO {
+      out.push(rt_case(r.0 + r.2 + " ;; " + way.1 + way.0, fill(way.0), "!" + r.0 + fill("let q : Mutex[Array[T]] = Mutex::new([]); " + way.1).replace("F", r.2), out.length()))
+    }
+  }
+  out
+}
+
+///|
+test "lock regions: functions from outside that have, get and return only Send data" {
+  // They share nothing with what calls them, whatever they do with `#thread_local` state.
+  let good = rt_into([
+    ("", "() -> Unit", "fn() { let b = nb(); TI.kids.push(b) }"),
+    ("", "() -> Unit", "fn() { let c = TI; let b = nb(); c.kids.push(b); b.m = c.m }"),
+    ("", "() -> Unit", "fn() { let u = fn(b : Bag) { TI.kids.push(b) }; u(nb()) }"),
+    ("", "() -> Unit", "fn() { let b = nb(); store(b) }"),
+    ("let s = \"n\"; ", "() -> Int", "fn() { for k in TI.kids { TI.m = k.m }; TI.m.get(s).unwrap_or(0) }"),
+    ("", "(Int) -> Int", "fn(n : Int) { let k = TI.kids[n]; FS.push(fn(b : Bag) { k.m = b.m }); k.m.length() }"),
+  ])
+  // In a callback, what the closure in it gets counts as part of the guarded value.
+  for i, c in good { good[i] = RmCase::{ ..c, false_report: c.name.contains("fn(b : Bag)") && c.name.contains("x.push(F)") } }
+  rm_check_accepted(good, head=RL_HEAD + RT_HEAD)
+  let accepted = rm_accepted(rt_into([
+    ("let c = TI; ", "() -> Unit", "fn() { c.m.set(\"n\", 1) }"),
+    ("let c = nb(); TI.kids.push(c); ", "() -> Int", "fn() { c.m.length() }"),
+    ("let k = fn() { TI.kids[0] }; ", "() -> Bag", "fn() { k() }"),
+    ("", "() -> Bag", "fn() { TI.kids[0] }"),
+    ("", "(Bag) -> Unit", "fn(b : Bag) { let c = TI; c.kids.push(b) }"),
+    ("", "((Bag) -> Unit) -> Int", "fn(f : (Bag) -> Unit) { let c = TI; f(c); 1 }"),
+  ]), head=RL_HEAD + RT_HEAD)
+  assert(accepted.length() == 0, "accepted\n" + accepted.join("\n"))
+}
+
+///|
+test "lock regions: functions from outside that leave a function in what they are given" {
+  // It has an object of the state, or a number.
+  let rows = [
+    ("", "(On) -> Unit", "fn(h : On) { let c = C; h.on = fn(b : Bag) { b.m.set(\"n\", USE) } }"),
+    ("", "(On) -> Unit", "fn(h : On) { let c = C; let u = fn(b : Bag) { b.m.set(\"n\", USE) }; h.on = u }"),
+    ("", "(Array[(Bag) -> Unit]) -> Unit", "fn(hs : Array[(Bag) -> Unit]) { let c = C; hs.push(fn(b : Bag) { b.m.set(\"n\", USE) }) }"),
+  ]
+  let fill = fn(c : String, use : String) -> Array[RmCase] {
+    let out : Array[(String, String, String)] = []
+    for r in rows { out.push((r.0, r.1, r.2.replace("= C;", "= " + c + ";").replace("USE", use))) }
+    rt_into(out)
+  }
+  let accepted = rm_accepted(fill("TI", "c.m.length()"), head=RL_HEAD + RT_HEAD)
+  assert(accepted.length() == 0, "accepted\n" + accepted.join("\n"))
+  rm_check_accepted(fill("TI.m.length()", "c"), head=RL_HEAD + RT_HEAD)
+}
+
+///|
+/// Traits with a type whose method shares an object with `#thread_local` state (`Ts$`), and one whose
+/// does not (`Os$`), and a function that puts one from outside into a guarded value.
+let RT_GEN : String =
+  RT_NUMS + "trait Sk$ { fn take(self : Self, b : Bag) -> Unit } trait Sr$ { fn give(self : Self) -> Bag } struct Ts$ { k : Int } struct Os$ { k : Int } " +
+  "impl Sk$ for Ts$ { fn take(self : Ts$, b : Bag) -> Unit { TI.kids.push(b) } } impl Sk$ for Os$ { fn take(self : Os$, b : Bag) -> Unit { NU$.push(b.m.length()) } } " +
+  "impl Sr$ for Ts$ { fn give(self : Ts$) -> Bag { TI.kids[0] } } impl Sr$ for Os$ { fn give(self : Os$) -> Bag { NU$.push(self.k); nb() } } " +
+  "fn hv$(g : Mutex[Vl], move f : (() -> Bag) -> Unit) -> Unit { g.with_lock(fn(v) { v.take = move f }) } "
+
+///|
+/// The programs `(functions, body)` after `RT_GEN`, with `X` of the type `ty`, which `Y` names.
+fn rt_gen(rows : Array[(String, String)], ty : String) -> Array[RmCase] {
+  let out : Array[RmCase] = []
+  for r in rows { out.push(rt_case(r.0 + " ;; " + r.1, RT_GEN + r.0, "!" + r.1.replace("X", ty + "::{ k: 1 }").replace("Y", ty), out.length())) }
+  out
+}
+
+///|
+test "lock regions: functions from outside that call a method of a type parameter" {
+  let gf = fn(code : String, t : String) -> String { "fn gf$[T : " + t + " + Send](g : Mutex[Vl], s : T) -> Unit { hv$(g, " + code + ") } " }
+  let gc = "fn gc$[T : Sk$](s : T, b : Bag) -> Unit { s.take(b) } "
+  let zg = "struct Z$ { k : Int } fn Z$::go[A, T : Sk$](self : Z$, a : A, s : T, b : Bag) -> A { s.take(b); a } "
+  let gn = "fn hq$[A](q : Mutex[Array[(A) -> Unit]], move f : (A) -> Unit) -> Unit { q.with_lock(fn(x) { x.push(move f) }) } fn ap$[A](a : A, h : (A) -> Unit) -> Unit { h(a) } " +
+    "struct Z$ { k : Int } fn Z$::gm[T : Sk$](p : (T, Bag)) -> Unit { p.0.take(p.1) } fn gn$[T : Sk$](p : (T, Bag)) -> Unit { p.0.take(p.1) } "
+  let gd = gn + "fn mq$[A](move f : (A) -> Unit) -> Mutex[Array[(A) -> Unit]] { Mutex::new([move f]) } fn dv$[T : Sk$](_n : Int, _x : T, q~ : Mutex[Array[((T, Bag)) -> Unit]] = mq$(H)) -> Unit { ignore(q) }"
+  let gm = gd.replace("H", "gn$") + " fn Z$::dm[T : Sk$](self : Z$, _x : T, q : Mutex[Array[((T, Bag)) -> Unit]] = mq$(gn$)) -> Unit { ignore((self.k, q)) }"
+  let gp = "fn pf$[T : Sr$](p : (T, Bag)) -> Unit { p.1.kids.push(p.0.give()) } "
+  let gi = "fn gi$[T : Sk$ + Send](s : T) -> Unit { hq$(Mutex::new([]), fn(b : Bag) { s.take(b) }) } "
+  let yq = "Mutex::new([fn(_p : (Y, Bag)) { () }])"
+  let rows = [
+    (gf("fn(f) { s.take(f()) }", "Sk$"), "gf$(g, X)"),
+    (gf("fn(f) { let b = f(); s.take(b) }", "Sk$"), "gf$(g, X)"),
+    (gf("fn(f) { let u = fn(b : Bag) { s.take(b) }; u(f()) }", "Sk$"), "gf$(g, X)"),
+    (gf("fn(f) { s.take(f()) }", "Sk$") + "fn gg$[A : Sk$ + Send](g : Mutex[Vl], a : A) -> Unit { gf$(g, a) }", "gg$(g, X)"),
+    (gc + gf("fn(f) { gc$(s, f()) }", "Sk$"), "gf$(g, X)"),
+    (zg + gf("fn(f) { let z = Z$::{ k: 1 }; ignore(z.go(1, s, f())) }", "Sk$"), "gf$(g, X)"),
+    (gf("fn(f) { f().kids.push(s.give()) }", "Sr$"), "gf$(g, X)"),
+    (gf("fn(f) { let c = s.give(); f().m = c.m }", "Sr$"), "gf$(g, X)"),
+    ("trait Sg$ { fn neu() -> Bag } impl Sg$ for Ts$ { fn neu() -> Bag { TI.kids[0] } } impl Sg$ for Os$ { fn neu() -> Bag { NU$.push(1); nb() } } " + gf("fn(f) { ignore(s); f().kids.push(T::neu()) }", "Sg$"), "gf$(g, X)"),
+    // What the method returns, or puts in a `mut` argument, is put into what the lock guards by a called function.
+    (gp, "let s = X; hv$(g, fn(f) { pf$((s, f())) })"),
+    (gp + gf("fn(f) { pf$((s, f())) }", "Sr$"), "gf$(g, X)"),
+    (gp + gn, "hq$(" + yq + ", pf$)"),
+    ("fn pr$[T : Sr$](t : T) -> Bag { t.give() }", "hv$(g, fn(f) { f().kids.push(pr$(X)) })"),
+    ("struct Z$ { k : Int } fn Z$::pr[T : Sr$](self : Z$, t : T) -> Bag { ignore(self.k); t.give() }", "hv$(g, fn(f) { let z = Z$::{ k: 1 }; f().kids.push(z.pr(X)) })"),
+    (RT_MAP + "trait Sm$ { fn sm(self : Self, mut m : Map[String, Int]) -> Unit } impl Sm$ for Ts$ { fn sm(self : Ts$, mut m : Map[String, Int]) -> Unit { m = MP$ } } impl Sm$ for Os$ { fn sm(self : Os$, mut m : Map[String, Int]) -> Unit { NU$.push(1); m = Map::new() } } " +
+      gf("fn(f) { let mut m : Map[String, Int] = Map::new(); s.sm(mut m); f().m = m }", "Sm$"), "gf$(g, X)"),
+    // The function that calls it is generic, and the one from outside is not.
+    (gc, "let s = X; hv$(g, fn(f) { gc$(s, f()) })"),
+    (zg, "let s = X; let z = Z$::{ k: 1 }; hv$(g, fn(f) { ignore(z.go(1, s, f())) })"),
+    // A generic function is that one, or is given to what calls it.
+    (gn, "hq$(" + yq + ", gn$)"),
+    (gn, "hq$(" + yq + ", Z$::gm)"),
+    (gn, "let f : ((Y, Bag)) -> Unit = gn$; hq$(" + yq + ", move f)"),
+    (gn + "fn gt$[A : Sk$](p : (A, Bag)) -> Unit { gn$(p) }", "hq$(" + yq + ", gt$)"),
+    (gn + "fn gr$[A : Sk$](q : Mutex[Array[((A, Bag)) -> Unit]]) -> Unit { hq$(q, gn$) }", "gr$(" + yq + ")"),
+    (gn + "fn gr$[A : Sk$](q : Mutex[Array[((A, Bag)) -> Unit]]) -> Unit { hq$(q, Z$::gm) } fn gs$[B : Sk$](q : Mutex[Array[((B, Bag)) -> Unit]]) -> Unit { gr$(q) }", "gs$(" + yq + ")"),
+    // One that puts a function into a guarded value itself is given to what calls it, or gets a name.
+    (gn + gi, "gi$(X)"),
+    (gn + gi, "let f : (Y) -> Unit = gi$; f(X)"),
+    (gn + gi, "ap$(X, gi$)"),
+    (gn + gi + "fn gj$[A : Sk$ + Send](a : A) -> Unit { ap$(a, gi$) }", "gj$(X)"),
+    (gn, "let s = X; hv$(g, fn(f) { ap$((s, f()), gn$) })"),
+    (gn, "let s = X; hv$(g, fn(f) { let h : ((Y, Bag)) -> Unit = Z$::gm; h((s, f())) })"),
+    (gn + gf("fn(f) { ap$((s, f()), gn$) }", "Sk$"), "gf$(g, X)"),
+    // It stands in the default value of a parameter, and the call leaves that out.
+    (gd.replace("H", "fn(p : (T, Bag)) { p.0.take(p.1) }"), "dv$(1, X)"),
+    (gd.replace("H", "gn$"), "dv$(1, X)"),
+    (gd.replace("H", "gn$") + " fn dw$[A : Sk$](a : A) -> Unit { dv$(1, a) }", "dw$(X)"),
+    (gm, "Z$::{ k: 1 }.dm(X)"),
+  ]
+  let accepted = rm_accepted(rt_gen(rows, "Ts$"), head=RL_HEAD + RT_HEAD)
+  assert(accepted.length() == 0, "accepted\n" + accepted.join("\n"))
+  rm_check_accepted(rt_gen(rows, "Os$"), head=RL_HEAD + RT_HEAD)
+  // One that gets nothing of what the lock guards has only its own objects to give.
+  let own = "fn hs$(q : Mutex[Array[() -> Unit]], move f : () -> Unit) -> Unit { q.with_lock(fn(x) { x.push(move f) }) } " +
+    "fn gf$[T : Sk$ + Send](q : Mutex[Array[() -> Unit]], s : T) -> Unit { hs$(q, fn() { let b = nb(); s.take(b) }) }"
+  rm_check_accepted(rt_gen([(own, "gf$(Mutex::new([]), X)")], "Ts$"), head=RL_HEAD + RT_HEAD)
+  // So has a default value that is not used, a generic function that is used with another type, and what
+  // is not handed over itself.
+  rm_check_accepted(rt_gen([
+    (gd.replace("H", "gn$"), "dv$(1, X, q=mq$(fn(_p) { () }))"),
+    (gm, "let z = Z$::{ k: 1 }; z.dm(X, mq$(fn(_p) { () })); z.dm(Os$::{ k: 1 })"),
+    (gn + "fn gu$[A : Sk$](a : A) -> Unit { let f : ((A, Bag)) -> Unit = gn$; f((a, nb())) }", "gu$(X)"),
+    (gn + "fn gu$[A : Sk$](q : Mutex[Array[((A, Bag)) -> Unit]], a : A) -> Unit { hq$(q, fn(_p) { () }); a.take(nb()) }", "gu$(" + yq + ", X)"),
+    (gn + "fn gu$[A : Sk$](q : Mutex[Array[((A, Bag)) -> Unit]], a : A) -> Unit { a.take(nb()); hq$(q, fn(p) { ap$(p, fn(_p) { () }) }) }", "gu$(" + yq + ", X)"),
+    (gn + "struct Us$ { k : Int } impl Sk$ for Us$ { fn take(self : Us$, _b : Bag) -> Unit { () } }", "ap$((X, nb()), gn$); let q : Mutex[Array[((Us$, Bag)) -> Unit]] = Mutex::new([]); hq$(q, gn$); q.with_lock(fn(x) { x.push(gn$) })"),
+  ], "Ts$"), head=RL_HEAD + RT_HEAD)
+  // One that a callback of the lock itself puts there, one of several, and one with a name of its own.
+  // State may only have an object to put into what the method gets.
+  let gives = "#thread_local let MP$ : Map[String, Int] = Map::new() struct Tm$ { k : Int } impl Sk$ for Tm$ { fn take(self : Tm$, b : Bag) -> Unit { b.m = MP$ } } "
+  let accepted = rm_accepted(rt_gen([
+    (gn, "let q = " + yq + "; q.with_lock(fn(x) { x.push(gn$) })"),
+    (gn, "hq$(" + yq + ", if g.with_lock(fn(v) { v.on }) { gn$ } else { fn(_p) { () } })"),
+    (gn + "fn gl$[A : Sk$](q : Mutex[Array[((A, Bag)) -> Unit]]) -> Unit { let f = fn(p : (A, Bag)) { p.0.take(p.1) }; hq$(q, f) }", "gl$(" + yq + ")"),
+    (gn + "fn gl$[A : Sk$](q : Mutex[Array[((A, Bag)) -> Unit]]) -> Unit { let f : ((A, Bag)) -> Unit = gn$; hq$(q, f) }", "gl$(" + yq + ")"),
+    (gn + "fn gl$[A : Sk$](q : Mutex[Array[((A, Bag)) -> Unit]]) -> Unit { let gn$ = fn(p : (A, Bag)) { p.0.take(p.1) }; hq$(q, gn$) }", "gl$(" + yq + ")"),
+    (gives + gf("fn(f) { s.take(f()) }", "Sk$"), "gf$(g, Tm$::{ k: 1 })"),
+    (gives + "fn gl$[A : Sk$](g : Mutex[Vl], a : A) -> Unit { g.with_lock(fn(v) { a.take(v.a) }) }", "gl$(g, Tm$::{ k: 1 })"),
+  ], "Ts$"), head=RL_HEAD + RT_HEAD)
+  assert(accepted.length() == 0, "accepted\n" + accepted.join("\n"))
+  let eq = "struct Ek$ { mut m : Map[String, Int] } impl Eq for Ek$ { fn equal(self : Ek$, o : Ek$) -> Bool { TI.m = self.m; o.m.length() > 0 } } " +
+    "fn hq$[A](move f : (A) -> Unit) -> Unit { ignore(Mutex::new([move f])) } fn gf$[T : Eq](_x : T) -> Unit { hq$(fn(b : T) { ignore(b == b) }) }"
+  assert(rm_accepted(rt_list([(eq, "!gf$(Ek$::{ m: Map::new() })")]), head=RL_HEAD + RT_HEAD).length() == 0)
+  rm_check_accepted(rt_list([(eq, "!gf$([1])")]), head=RL_HEAD + RT_HEAD)
+  // A method that gives a C function a closure with the object.
+  for code in ["keep(fn() { b.m.length() })", "ignore(b.m.length() + self)"] {
+    let src = "#![allow_unsafe]\nextern \"C\" fn keep(cb : () -> Int) -> Unit\n" + RM_HEAD + RL_HEAD + RT_HEAD + RT_GEN.replace("$", "") + "\nimpl Sk for Int { fn take(self : Int, b : Bag) -> Unit { " + code + " } }\n" +
+      gf("fn(f) { s.take(f()) }", "Sk$").replace("$", "") + "\nfn q(g : Mutex[Vl]) -> Unit { gf(g, 1) }\n"
+    let (ok, json, ds) = check_one(src)
+    assert(if code.contains("keep") { ds.length() == 1 && ds[0].message.contains("C import") } else { ok }, src + "\n" + json)
+  }
+}
+
+///|
+test "lock regions: functions from outside that use a generic function of another package" {
+  let dep =
+    #|pub struct Bag { pub mut m : Map[String, Int], pub kids : Array[Bag] }
+    #|pub fn nb() -> Bag { Bag::{ m: Map::new(), kids: [] } }
+    #|pub trait Sk { fn take(self : Self, b : Bag) -> Unit }
+    #|pub fn gn[T : Sk](p : (T, Bag)) -> Unit { p.0.take(p.1) }
+    #|pub fn ap[A](a : A, h : (A) -> Unit) -> Unit { h(a) }
+    #|pub fn hq[A](q : Mutex[Array[(A) -> Unit]], move f : (A) -> Unit) -> Unit { q.with_lock(fn(x) { x.push(move f) }) }
+    #|pub fn note(b : Bag, xs : Array[Int]) -> Unit { xs.push(b.m.length()) }
+    #|pub fn gi[T : Sk + Send](s : T) -> Unit { hq(Mutex::new([]), fn(b : Bag) { s.take(b) }) }
+    #|pub trait Sr { fn give(self : Self) -> Bag }
+    #|pub fn pf[T : Sr](t : T, b : Bag) -> Unit { b.kids.push(t.give()) }
+    #|
+  // `Bag` is the name of another type here.
+  let app =
+    #|import "dep"
+    #|struct Bag { mut xs : Array[Int] }
+    #|struct Ts { k : Int }
+    #|struct Os { k : Int }
+    #|#thread_local let KB : Array[dep::Bag] = []
+    #|#thread_local let NU : Array[Int] = []
+    #|impl dep::Sk for Ts { fn take(self : Ts, b : dep::Bag) -> Unit { KB.push(b) } }
+    #|impl dep::Sk for Os { fn take(self : Os, b : dep::Bag) -> Unit { NU.push(b.m.length()) } }
+    #|impl dep::Sr for Ts { fn give(self : Ts) -> dep::Bag { KB[self.k] } }
+    #|impl dep::Sr for Os { fn give(self : Os) -> dep::Bag { NU.push(self.k); dep::nb() } }
+    #|fn gr[T : dep::Sk](q : Mutex[Array[((T, dep::Bag)) -> Unit]]) -> Unit { dep::hq(q, dep::gn) }
+    #|pub fn q(g : Mutex[Bag]) -> Unit {
+    #|  ignore(g)
+    #|
+  let cr = check_source_files_with_imports("dep", ["lib.pion"], [dep], [], true)
+  assert(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  for body in [
+    "dep::hq(Mutex::new([fn(_p : (Y, dep::Bag)) { () }]), dep::gn)",
+    "gr(Mutex::new([fn(_p : (Y, dep::Bag)) { () }]))",
+    "ignore(Mutex::new([fn(b : dep::Bag) { dep::ap((Y::{ k: 1 }, b), dep::gn) }]))",
+    "let f : ((Y, dep::Bag)) -> Unit = dep::gn; dep::hq(Mutex::new([]), move f)",
+    "let f : (Y) -> Unit = dep::gi; f(Y::{ k: 1 })",
+    "dep::ap(Y::{ k: 1 }, dep::gi)",
+    "dep::hq(Mutex::new([fn(_b : dep::Bag) { () }]), fn(b) { dep::pf(Y::{ k: 1 }, b) })",
+    // Under another name it must not even use such state, if it goes there straight.
+    "let f : ((Y, dep::Bag)) -> Unit = dep::gn; ignore(Mutex::new([move f]))",
+    // The types show that it cannot put one in the other.
+    "ignore(Mutex::new([fn(b : dep::Bag) { dep::note(b, NU); Y::{ k: 1 }.take(b) }]))",
+  ] {
+    for ty in ["Ts", "Os"] {
+      let r = check_source_files_with_imports("app", ["main.pion"], [app + body.replace("Y", ty) + "\n}\n"], [ImportedPkg::{ name: "dep", tc: cr.tc }], true)
+      assert((r.diagnostics.length() == 0) == (ty == "Os" && !body.contains("[move f]")), ty + ", " + body + "\n" + check_result_to_json(r.diagnostics))
+      for d in r.diagnostics { assert(d.code == "E_NOT_SEND", check_result_to_json(r.diagnostics)) }
+    }
+  }
+}
+
+///|
+test "lock regions: what is said of a function from outside" {
+  let said = fn(fns : String, body : String) -> String {
+    let (_, json, ds) = check_one(RM_HEAD + RL_HEAD + RT_HEAD + "\nfn hv(g : Mutex[Vl], move f : (() -> Bag) -> Unit) -> Unit { g.with_lock(fn(v) { v.take = move f }) }\n" + fns + "\nfn q(g : Mutex[Vl]) -> Unit {\n" + body + "\n}\n")
+    assert(ds.length() == 1, json)
+    let from = (RM_HEAD + RL_HEAD + RT_HEAD + "\n\n" + fns + "\n\n").split("\n").length() - 1
+    (ds[0].line - from).to_string() + ": " + ds[0].message.replace("line " + (from + 1).to_string() + ")", "line 1)") + ": " + ds[0].found
+  }
+  let share = " called under the lock: here it may share a non-Send value with `#thread_local` state, past the lock: value that `#thread_local` state may keep or give"
+  let code = "fn(f) {\n  let b = f()\n  TI.kids.push(b)\n}"
+  let moved = "3: this function is passed to a `move` parameter (line 1), and may get into a value guarded by a `Mutex` there, to be" + share
+  assert_eq(said("", "hv(g, " + code + ")"), moved)
+  assert_eq(said("", "g.set(Vl::{ ..nl(), take: " + code + " })"), "3: this function gets into a value guarded by a `Mutex` (line 1), and is" + share)
+  assert_eq(said("fn nf(f : () -> Bag) -> Unit { TI.kids.push(f()) }", "hv(g, nf)"), moved.replace("3: ", "1: "))
+  assert_eq(
+    said("trait Sk { fn take(self : Self, b : Bag) -> Unit } impl Sk for Int { fn take(self : Int, b : Bag) -> Unit { TI.kids.push(b) } } fn gf[T : Sk + Send](g : Mutex[Vl], s : T) -> Unit { hv(g, fn(f) { s.take(f()) }) }", "gf(g, 1)"),
+    "1: cannot use this type here: `gf` may pass part of a value guarded by a `Mutex` to its trait method, which reaches `#thread_local` state, which could keep it past the lock: a type whose trait method does",
+  )
+  assert_eq(
+    said("trait Sr { fn give(self : Self) -> Bag } impl Sr for Int { fn give(self : Int) -> Bag { TI.kids[self] } } fn gf[T : Sr + Send](g : Mutex[Vl], s : T) -> Unit { hv(g, fn(f) { f().kids.push(s.give()) }) }", "gf(g, 1)"),
+    "1: cannot use this type here: `gf` may store in a value guarded by a `Mutex` what its trait method returns or puts in a `mut` argument, which may come from `#thread_local` state: a type whose trait method does",
+  )
 }
 
 ///|

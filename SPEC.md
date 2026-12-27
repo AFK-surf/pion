@@ -747,6 +747,7 @@ bench "bench name" {
   it does not combine with any other declaration attribute such as `#verify`, `#verify_opaque`, `#no_io` / `#render_thread`, `#any_thread`, `#derive`, `#into` or `#wasm_import`, while a file-level `#![no_io]` still applies to it). A pure Wasm32 initializer that reads one is never dropped as dead code.
   - **Types and threads**: any type is allowed, including `!Send` values and `Strong[T]` / `Weak[T]` (§3.3: they never cross a thread). A `spawn` body or a function passed to a `move` function parameter with a `Send` return type (named function, closure literal, or immutable local bound to one) may read the binding — it touches only the running thread's own copy, so it is not a mutable shared global (`E_NOT_SEND`) — unless the initializer itself reads or calls into shared mutable top-level state, which is reported as for any other mutable global;
     A `!Send` value derived from the binding on the current thread cannot be transferred to a worker, to a `move` parameter (including a generic `move x : T` or a `move` function parameter returning `!Send`), or into a `Channel` or `Mutex`, even through a call returning the value (including a closure returned by a call).
+    Nor may a function that is passed to a `move` parameter share a `!Send` object that it is given or returns with the binding, since the parameter may put it into a `Mutex` (§3.4).
     The frontend follows dependencies on mutable thread-local bindings to conservatively identify results that could retain an alias.
     A worker's thread-local objects keep owner-thread (non-atomic) reference counting.
   - **Restrictions**: reading the binding in a `#verify` function is `E_VERIFY_UNSUPPORTED` (and `pionc extract-lean` rejects one reached through a constant with `E_EXTRACT_UNSUPPORTED`);
@@ -1227,8 +1228,16 @@ bench "bench name" {
       A plain local binding of a mutable payload could retain an alias after the store and requires an explicit `move` when uniqueness is established.
       An unconstrained type parameter gets no exemption.
       A function that gets into the mutex with such a value, written there or taken from a local, also by a pattern or out of a container, is called under the lock later, on any thread.
+      One that is passed to a `move` parameter counts as such a function too, since the parameter may put it there (§3.4).
       So it must not use mutable top-level state that is not `Send`, nor share a non-`Send` object with `#thread_local` state: neither keep there what it is given or returns, nor take from there what it returns, stores in what it is given, or passes to a function that it is given.
       A function that it calls does this for it, also when that puts such an object in a `mut` argument.
+      So does an `Eq::equal` written in the program that a comparison runs (`==`, `!=`, `contains`, `index_of`), and an `#into` converter.
+      A called function counts as sharing an object when it uses state that can hold one of a type that it is given or returns, or when what it returns may have an object that it was given next to one of that state.
+      A function that it returns may have anything.
+      A value that is made from such an object and one of that state, and a closure that uses both, the latter by a local name, count as sharing the two.
+      So does a call that is given both when, by the types, something in one argument can get into another, or into what the call returns.
+      An `if`, a `match`, a block, or an assignment to a local variable that has an object of that state for its value counts as sharing it.
+      A method of a type parameter counts by the same types, and is checked where the generic function is used with a concrete type, also when that function is itself the one that gets into the mutex, or stands in the default value of a parameter that a call leaves out.
       `Mutex::new(Job::{ run: fn(b) { SEEN.push(b) } })` is rejected, and `fn(b) { COUNT.push(b.m.length()) }` in its place is legal.
     - `m.set(v)` stores `v` (deep-frozen): if the calling thread already holds `m` (via `m.lock()` or `m.with_lock(...)`), it updates the guarded value in place without re-locking;
       otherwise it acquires `m`, swaps in `v`, releases `m`, and drops the previous value outside the lock (so standalone `m.set(v)` is memory-safe and data-race-free, equivalent to `m.update(fn(_) { v })`).
@@ -1690,6 +1699,8 @@ this ABI is part of `PION_COMPILER_ABI_REV` `pionc-v0.17`.
   It is not owned when a later parameter's default mentions it, or when its type can hide a `Ptr`, a function value or a `dyn Trait`.
 - A `move f : (A) -> R` parameter may be run on several threads: the caller passes a named function or a closure (literal or immutable local bound to one) whose captures are all `Send` (including `move` function parameters and other `Send`-only closures);
   the body may capture `f` inside `spawn` or pass it to another `move` function parameter without `move`.
+  It may also put `f` into a value that a `Mutex` guards, so the function must not share a non-`Send` object that it is given or returns with `#thread_local` state, as one that is given to `Mutex::new` (§3.3).
+  With `fn on_bag(move f : (Bag) -> Unit) -> Unit { HOOKS.with_lock(fn(v) { v.push(move f) }) }`, `on_bag(fn(b) { SEEN.push(b) })` is rejected, and `on_bag(fn(b) { COUNT.push(b.m.length()) })` is legal.
 - **Generics**: in `fn wrap[T](move v : T) -> Mutex[T] { Mutex::new(move v) }` the caller proves the same for the instantiated `T`, including that it is no alias of thread-local or mutable top-level state reached through a trait method of `T`.
 - A function with `move` parameters cannot be used as a first-class value (`E_TYPE_MISMATCH`), and a trait with `move` parameters is not object-safe for `dyn`, since a function type does not carry the callers' obligation;
   an `impl` method's `move` markers must match its trait's, and `Eq::equal`, which `==` calls, takes none (`E_TRAIT_METHOD_SIGNATURE`).
