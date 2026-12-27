@@ -5370,6 +5370,7 @@ These operations leave the embedded `pion-prov-v1` schema unchanged.
 Plain Pion packages that ship with the toolchain and are imported through `pion.toml` as `<name> = { std = true }` (§6;
 inside this repository `path` dependencies work too);
 each has `*_test.pion` tests and is `pionc fmt --check` clean.
+OpenHarmony / HarmonyOS (`[link.ohos]`) builds the C of Linux: what an entry below says of Linux / Android holds there too, unless it names OpenHarmony.
 
 - **`std/json`**: JSON values, parser and serializer, and the streaming API `#derive(Json)` targets (§3.2 **Derives**).
   - **Entry points**:
@@ -6061,7 +6062,7 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
     Windows `SHGetKnownFolderPath(FOLDERID_Profile, KF_FLAG_DONT_VERIFY, ...)` + `CoTaskMemFree` resolved once via `InitOnceExecuteOnce` + `LoadLibraryExW(..., LOAD_LIBRARY_SEARCH_SYSTEM32)` / `GetProcAddress` on `shell32.dll` and `ole32.dll` (zero static imports).
     Returns `NotFound` when neither yields a non-empty path;
     `home_dir` keeps its pure environment-variable contract.
-  - System information: `os_name() -> String` (pure, compile target: `"linux"` / `"macos"` / `"windows"` / `"ios"` / `"android"`), `arch() -> String` (pure: `"x86_64"` / `"aarch64"` / `"riscv64"`), `os_version(w) -> Result[String, IoError]` (macOS / iOS `sysctlbyname("kern.osproductversion")`, e.g. `"15.2"`, falling back to `uname` release;
+  - System information: `os_name() -> String` (pure, compile target: `"linux"` / `"macos"` / `"windows"` / `"ios"` / `"android"` / `"ohos"`), `arch() -> String` (pure: `"x86_64"` / `"aarch64"` / `"riscv64"`), `os_version(w) -> Result[String, IoError]` (macOS / iOS `sysctlbyname("kern.osproductversion")`, e.g. `"15.2"`, falling back to `uname` release;
     Linux / Android `uname` release, the kernel version;
     Windows `"<major>.<minor>.<build>"` from `RtlGetVersion`, looked up with `GetProcAddress(GetModuleHandleW(L"ntdll.dll"))` so the import table does not grow), `hostname(w) -> Result[String, IoError]` (`gethostname` / `GetComputerNameExW(ComputerNameDnsHostname)`), `cpu_count(w) -> Int` (≥ 1: Linux / Android `sched_getaffinity` + `CPU_COUNT`, falling back to `sysconf(_SC_NPROCESSORS_ONLN)`, which macOS / iOS use;
     Windows the popcount of `GetProcessAffinityMask` with one processor group, else `GetActiveProcessorCount(ALL_PROCESSOR_GROUPS)`;
@@ -6097,7 +6098,7 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
   - Wasm32: `std/os` has no C glue for `wasm32`;
     target-info APIs (`is_windows() -> false`, `os_name() -> "wasm32"`, `arch() -> "wasm32"`, `cpu_count(w) -> 1`) are compiled in pure Pion via `[targets]` (`target_wasm.pion`) with zero `pion_os_*` host imports, and allocator APIs (`trim_memory`, `trim_thread_memory`, `allocator_stats`, `budget_counters`, `allocator_slab_class_stats`, `allocator_slab_sample`) use the standard `pion_rt` Wasm host imports.
     Any other `os` function a module calls is a `pion_rt` host import (`pion_os_*`) that the standard host bridges do not provide, so instantiation fails with a `LinkError` unless the embedder supplies it.
-    iOS / Android link `os_posix.c` (`[link.ios]` / `[link.android]`).
+    iOS / Android / OpenHarmony link `os_posix.c` (`[link.ios]` / `[link.android]` / `[link.ohos]`).
   - Supervisor contract (a CLI that runs a child while holding a resource, e.g. a lock released over HTTP): `install_terminate_handler`, then `child_spawn_inherit`, then loop on `child_try_wait` + `wait_terminated(w, <poll ms>)` (or, without polling, `proc::start` + `proc::child_wait_event`, see §7 `std/proc`);
     on a signal, give the child a grace period (on POSIX a terminal Ctrl+C or a process-group signal already reached it,
     on Windows the console event did) and `child_terminate_tree` if it is still running, `child_wait` + `child_close`, release the resource,
@@ -6513,7 +6514,7 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
   - `try_exists(w, path) -> Result[Bool, IoError]` (Rust `Path::try_exists`) follows symbolic links like `stat`: `Ok(true)` when it succeeds, `Ok(false)` only for `NotFound` (a dangling link included);
     every other failure — `PermissionDenied` below an unreadable directory, `FilesystemLoop`, `NotADirectory` for a path through a file, `InvalidInput` — is `Err`, never a guessed `false`.
     It asks as `try_stat` does and builds no `Metadata`.
-  - Temporary files: `temp_dir(w) -> String` (`$TMPDIR` without trailing `/`, else `/tmp`, Android `/data/local/tmp`;
+  - Temporary files: `temp_dir(w) -> String` (`$TMPDIR` without trailing `/`, else `/tmp`, Android and OpenHarmony `/data/local/tmp`;
     Windows `GetTempPath2W` resolved at run time, else `GetTempPathW`, trailing `\` removed;
     not checked for existence). `create_temp(w, dir, pattern) -> Result[File, IoError]` (Go `os.CreateTemp`): `dir == ""` means `temp_dir`, the last `*` of `pattern` is replaced by a random decimal string (appended when there is none;
     a separator in `pattern` is `Err`), and the file is created read-write with `create_new` and mode `0o600`, retrying on collisions;
@@ -6799,6 +6800,9 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
   one per thread, while `Regex` stays immutable and `Send`).
   `compile` records the literal every match starts with: a pattern that is only that literal is searched with `simd_find_str` / `simd_find_bytes` alone, `is_match` of a pattern that can match empty after its literal (`fn[ ]+` = `fn ` + `[ ]*`) is one literal search, and otherwise the VM jumps to the next occurrence of the literal whenever it has no live thread — still linear in the input.
 - **`std/tls`**: System-native TLS 1.2/1.3 client and server with zero OpenSSL dependency on macOS, iOS, Android, and Windows and no link-time OpenSSL dependency on Linux (the system `libssl` is loaded at run time), implemented via platform-conditional `[link.linux]` / `[link.macos]` / `[link.ios]` / `[link.android]` / `[link.windows]` C shims in `std/tls/csrc/` (`+0 B` in `libpionrt.a`):
+  - **OpenHarmony**: the OpenSSL backend of Linux.
+    The OpenSSL of the system is not open to applications, so an app that uses TLS ships `libssl.so.3` and `libcrypto.so.3` beside its own `.so`;
+    without them every entry returns the `Err` of a Linux host that has none.
   - **macOS**: Apple `Network.framework` + `Security.framework` + `CoreFoundation` (`csrc/tls_macos.c`, `-fblocks`), **opened on first use, not linked**: a program that imports `std/tls` but never uses TLS starts like one that does not (no framework mapped before `main`). The first TLS entry point `dlopen`s the three frameworks by absolute path (`/System/Library/Frameworks/<X>.framework/<X>`) and resolves the 106 symbols the file uses (94 functions, 12 data symbols) into a table whose pointer types are `__typeof__(&symbol)` from the SDK headers — no prototype is written by hand;
     `#define symbol (*p_symbol)` after every SDK header routes the rest of the file through it.
     The table is filled in a loop over one row per symbol (name, framework, slot), 464 code bytes.

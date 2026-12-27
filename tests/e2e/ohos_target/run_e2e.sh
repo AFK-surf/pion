@@ -77,12 +77,12 @@ wf > "$FAKE/llvm/bin/clang" <<X
 #!/bin/sh
 printf '%s\n' "\$*" >> "$T/cc.log"
 case " \$* " in *" --version "*) echo "OHOS clang version 15.0.4"; exit 0 ;; esac
+case "\$*" in *x86_64-linux-ohos*) o=ohos_x64 ;; *) o=ohos_arm64 ;; esac
 out=
 while [ \$# -gt 0 ]; do
   [ "\$1" != -o ] || out=\$2
   shift
 done
-case "\$*" in *x86_64-linux-ohos*) o=ohos_x64 ;; *) o=ohos_arm64 ;; esac
 [ -z "\$out" ] || cp "$T/\$o.o" "\$out"
 X
 cp "$FAKE/llvm/bin/clang" "$FAKE/llvm/bin/clang++"

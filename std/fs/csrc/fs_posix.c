@@ -1164,11 +1164,11 @@ int64_t pion_fs_std_copy_file(const char *src, int32_t slen, const char *dst, in
 /* ---- temp / random / canonical path ------------------------------------ */
 
 /* malloc'd temporary directory: `$TMPDIR` (trailing `/` removed) or `/tmp`
- * (`/data/local/tmp` on Android). */
+ * (`/data/local/tmp` on Android and OpenHarmony). */
 char *pion_fs_std_temp_dir(void) {
     const char *t = getenv("TMPDIR");
     if (!t || !*t) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(__OHOS__)
         t = "/data/local/tmp";
 #else
         t = "/tmp";
