@@ -6759,10 +6759,9 @@ PION_MINSIZE void pion_scope_end(void *scope_ptr) {
     pion_rc_dec(s);
 }
 
-/* Channel. Under the lock a receiver waits only on an empty channel,
- * a sender only on a full one. A send hands its value straight to the
- * oldest receiver. Removing a value admits a waiting sender immediately.
- * A woken thread has no further work to do for the other waiters. */
+/* Channel. A parked receiver normally wakes to compete for buffered
+ * work. A spinner or a single-slot receiver takes the oldest value by
+ * direct handoff. A full ring can have waiters on both sides. */
 #ifdef PION_CHAN_TEST_GAPS
 #include "test_chan.h"
 #define PION_CHAN_GAP(at) pion_test_chan_gap(at)
@@ -6773,7 +6772,7 @@ PION_MINSIZE void pion_scope_end(void *scope_ptr) {
 #define PION_CHAN_CELLS   16
 #define PION_CHAN_SPIN_US 20
 enum { PION_CHAN_RECV = 0, PION_CHAN_SEND = 1 };
-enum { PION_CHAN_WAITING = -1 };
+enum { PION_CHAN_WAITING = -1, PION_CHAN_LOOK = 2 };
 
 #if defined(_WIN32)
 #define pion_chan_relax() YieldProcessor()
@@ -6853,8 +6852,8 @@ typedef struct PionChannel {
     int64_t most;
     int64_t head;
     int64_t count;
-    int32_t closed;
-    int32_t objects;
+    uint8_t closed, objects;
+    uint8_t crowd; /* overlapping multi-slot receiver waits, protected by mu */
     int64_t cells[];
 } PionChannel;
 
@@ -6938,6 +6937,18 @@ static PION_ALWAYS_INLINE void pion_chan_ring_bell(PionChanBell b) {
 #define PION_CHAN_NOW() pion_clock_monotonic_us()
 #endif
 
+/* Charge both interrupted sleeps and time spent returning to the ring.
+ * Only convert elapsed time to milliseconds, carrying the fraction. */
+static PION_NOINLINE PION_MINSIZE_WHOLE int pion_chan_time_left(PionChanTimer *t) {
+    int64_t now = PION_CHAN_NOW();
+    uint64_t us = t->sub_us;
+    if (now > t->prev_us) us += (uint64_t)now - (uint64_t)t->prev_us;
+    t->prev_us = now;
+    t->sub_us = (uint32_t)(us % 1000);
+    t->rem_ms -= (int64_t)(us / 1000);
+    return t->rem_ms > 0;
+}
+
 /* The portable caller holds the bed lock and has already checked got. */
 static PION_MINSIZE_WHOLE int pion_chan_sleep_timed(PionChanTimer *t, PionChanWaiter *w) {
     /* Keep even INT64_MAX in ms. Only the next bounded chunk becomes us. */
@@ -6970,14 +6981,7 @@ static PION_MINSIZE_WHOLE int pion_chan_sleep_timed(PionChanTimer *t, PionChanWa
     (void)pthread_cond_timedwait(&w->bed->cv, &w->bed->mu, &dl);
 #endif
 #endif
-    /* Accumulate fractions of a millisecond across interruptions. */
-    int64_t now = PION_CHAN_NOW();
-    uint64_t us = t->sub_us;
-    if (now > t->prev_us) us += (uint64_t)now - (uint64_t)t->prev_us;
-    t->prev_us = now;
-    t->sub_us = (uint32_t)(us % 1000);
-    t->rem_ms -= (int64_t)(us / 1000);
-    return t->rem_ms > 0;
+    return pion_chan_time_left(t);
 }
 
 static PION_ALWAYS_INLINE int pion_chan_sleep(PionChanWaiter *w, PionChanTimer *t) {
@@ -7007,7 +7011,7 @@ static PION_NOINLINE PION_MINSIZE_WHOLE void pion_chan_unlock_slow(PionChannel *
 #define pion_chan_unlock_slow(c) pion_chan_mu_unlock(&(c)->mu)
 #endif
 
-static PION_ALWAYS_INLINE void pion_chan_unlock_ring(PionChannel *c, PionChanBell pending) {
+static PION_NOINLINE PION_MINSIZE_WHOLE void pion_chan_unlock_ring(PionChannel *c, PionChanBell pending) {
     pion_chan_mu_unlock(&c->mu);
     if (__builtin_expect(pending != 0, 0)) pion_chan_ring_bell(pending);
 }
@@ -7034,14 +7038,7 @@ static PION_NOINLINE PION_MINSIZE_BULK void pion_chan_grow(PionChannel *c) {
     c->room = nroom;
 }
 
-static PION_ALWAYS_INLINE void pion_chan_put_in(PionChannel *c, int64_t v) {
-    int64_t at = c->head + c->count;
-    ++c->count;
-    if (at >= c->room) at -= c->room;
-    c->at[at] = v;
-}
-
-static PION_ALWAYS_INLINE int64_t pion_chan_take_out(PionChannel *c) {
+static PION_NOINLINE PION_MINSIZE_WHOLE int64_t pion_chan_take_out(PionChannel *c) {
     int64_t v = c->at[c->head];
     if (++c->head == c->room) c->head = 0;
     c->count--;
@@ -7073,12 +7070,32 @@ static PION_NOINLINE PION_MINSIZE_WHOLE PionChanBell pion_chan_wake(
     return pending;
 }
 
+/* A multi-slot ring can fill with receivers still queued. Notify one
+ * for every insertion, including a refill from a blocked sender. */
+static PION_NOINLINE PION_MINSIZE_WHOLE PionChanBell pion_chan_put_in(
+    PionChannel *c, int64_t v, PionChanBell pending) {
+    if (c->objects) pion_rc_inc((void *)(uintptr_t)v);
+    int64_t at = c->head + c->count;
+    ++c->count;
+    if (at >= c->room) at -= c->room;
+    c->at[at] = v;
+    PionChanWaiter *w = c->first[PION_CHAN_RECV];
+    if (w) {
+        int32_t got = PION_CHAN_LOOK;
+        /* A spinner can take the value now. Handing off the only slot
+         * also keeps the next sender from having to wait for space. */
+        if (w->up || c->most == 1) {
+            w->v = pion_chan_take_out(c);
+            got = 1;
+        }
+        pending = pion_chan_wake(&c->first[PION_CHAN_RECV], got, pending);
+    }
+    return pending;
+}
+
 static PION_NOINLINE PION_MINSIZE_WHOLE PionChanBell pion_chan_let_in(
     PionChannel *c, PionChanBell pending) {
-    /* A queued sender fits in the slot just freed by recv or drain. */
-    int64_t v = c->first[PION_CHAN_SEND]->v;
-    if (c->objects) pion_rc_inc((void *)(uintptr_t)v);
-    pion_chan_put_in(c, v);
+    pending = pion_chan_put_in(c, c->first[PION_CHAN_SEND]->v, pending);
     return pion_chan_wake(&c->first[PION_CHAN_SEND], 1, pending);
 }
 
@@ -7168,26 +7185,30 @@ static PION_ALWAYS_INLINE void pion_chan_look_on(PionChannel *c, PionChanWaiter 
 #endif /* native or MC_SPIN */
 
 /* Called with c->mu held; queues a stack waiter, unlocks c->mu, spins/sleeps,
- * and returns 1 (delivered), 0 (closed), or -1 (timeout). */
+ * and returns 1 (delivered), 0 (closed), -1 (timeout), or LOOK (retry). */
 static PION_NOINLINE PION_MINSIZE_WHOLE int32_t pion_chan_wait_locked(
     PionChannel *c, int side, int64_t val,
     PionChanTimer *timer, int64_t *out_val) {
-    int spin = pion_chan_may_spin();
+    PionChanWaiter *first = c->first[side];
     PionChanWaiter w;
     w.v = val;
-    w.up = (uint8_t)spin;
-#ifndef PION_CHAN_FUTEX
-    w.bed = spin ? NULL : pion_chan_bed_pool(NULL);
-#endif
     atomic_store_explicit(&w.got, PION_CHAN_WAITING, memory_order_relaxed);
-    PionChanWaiter *first = c->first[side];
     if (first) {
+        if (side == PION_CHAN_RECV) c->crowd = c->most > 1;
         w.next = first;
         w.before = first->before;
         first->before = first->before->next = &w;
     } else {
         c->first[side] = w.next = w.before = &w;
     }
+    /* Once multi-slot receivers have overlapped, let active workers run. */
+    int spin = 0;
+    if (side == PION_CHAN_SEND || !c->crowd) spin = pion_chan_may_spin();
+    else PION_CHAN_GAP(CHAN_CROWDED);
+    w.up = (uint8_t)spin;
+#ifndef PION_CHAN_FUTEX
+    w.bed = spin ? NULL : pion_chan_bed_pool(NULL);
+#endif
     PION_CHAN_GAP(CHAN_QUEUED);
     pion_chan_mu_unlock(&c->mu);
 
@@ -7195,7 +7216,6 @@ static PION_NOINLINE PION_MINSIZE_WHOLE int32_t pion_chan_wait_locked(
     int32_t got = atomic_load_explicit(&w.got, memory_order_acquire);
     if (got == PION_CHAN_WAITING) {
         pion_slab_idle();
-        if (timer) timer->prev_us = PION_CHAN_NOW();
         for (;;) {
             PION_CHAN_GAP(CHAN_BEFORE_PARK);
             int more = pion_chan_sleep(&w, timer);
@@ -7252,8 +7272,7 @@ PION_MINSIZE void *pion_chan_new(int64_t cap, int32_t elem_is_obj) {
 static PION_NOINLINE PION_MINSIZE_WHOLE int32_t pion_chan_send_impl(
     void *ch_ptr, int64_t val, int nonblock) {
     PionChannel *c = (PionChannel *)ch_ptr;
-    int is_obj = c->objects;
-    if (is_obj) pion_rc_freeze((void *)(uintptr_t)val);
+    if (c->objects) pion_rc_freeze((void *)(uintptr_t)val);
     PionChanBell pending = 0;
     pion_chan_mu_lock(&c->mu);
     int32_t result;
@@ -7261,14 +7280,7 @@ static PION_NOINLINE PION_MINSIZE_WHOLE int32_t pion_chan_send_impl(
         result = 0;
     } else if (__builtin_expect(c->count < c->most, 1)) {
         if (__builtin_expect(c->count == c->room, 0)) pion_chan_grow(c);
-        if (is_obj) pion_rc_inc((void *)(uintptr_t)val);
-        PionChanWaiter *w = c->first[PION_CHAN_RECV];
-        if (w) {
-            w->v = val;
-            pending = pion_chan_wake(&c->first[PION_CHAN_RECV], 1, 0);
-        } else {
-            pion_chan_put_in(c, val);
-        }
+        pending = pion_chan_put_in(c, val, 0);
         result = 1;
     } else if (nonblock) {
         result = -1;
@@ -7287,10 +7299,10 @@ PION_MINSIZE_WHOLE int32_t pion_chan_try_send(void *ch_ptr, int64_t val) {
     return pion_chan_send_impl(ch_ptr, val, 1);
 }
 
-static PION_NOINLINE PION_MINSIZE_WHOLE int32_t pion_chan_recv_impl(
-    PionChannel *c, int64_t *out_val, PionChanTimer *timer) {
+/* Called with the lock held. Polls take this path without a timer. */
+static PION_NOINLINE PION_MINSIZE_WHOLE int32_t pion_chan_recv_now(
+    PionChannel *c, int64_t *out_val) {
     PionChanBell pending = 0;
-    pion_chan_mu_lock(&c->mu);
     if (__builtin_expect(c->count > 0, 1)) {
         int64_t v = pion_chan_take_out(c);
         if (c->first[PION_CHAN_SEND]) pending = pion_chan_let_in(c, 0);
@@ -7298,12 +7310,21 @@ static PION_NOINLINE PION_MINSIZE_WHOLE int32_t pion_chan_recv_impl(
         if (out_val) *out_val = v;
         return 1;
     }
-    int closed = c->closed;
-    if (closed || (timer && timer->rem_ms <= 0)) {
-        pion_chan_unlock_slow(c);
-        return closed ? 0 : -1;
+    int result = c->closed ? 0 : -1;
+    pion_chan_unlock_slow(c);
+    return result;
+}
+
+static PION_NOINLINE PION_MINSIZE_WHOLE int32_t pion_chan_recv_impl(
+    PionChannel *c, int64_t *out_val, PionChanTimer *timer) {
+    for (;;) {
+        pion_chan_mu_lock(&c->mu);
+        if (c->count || c->closed) break;
+        if (timer && !pion_chan_time_left(timer)) break;
+        int32_t got = pion_chan_wait_locked(c, PION_CHAN_RECV, 0, timer, out_val);
+        if (got != PION_CHAN_LOOK) return got;
     }
-    return pion_chan_wait_locked(c, PION_CHAN_RECV, 0, timer, out_val);
+    return pion_chan_recv_now(c, out_val);
 }
 
 PION_MINSIZE_WHOLE int32_t pion_chan_recv(void *ch_ptr, int64_t *out_val) {
@@ -7311,7 +7332,18 @@ PION_MINSIZE_WHOLE int32_t pion_chan_recv(void *ch_ptr, int64_t *out_val) {
 }
 
 PION_MINSIZE_WHOLE int32_t pion_chan_recv_timeout(void *ch_ptr, int64_t timeout_ms, int64_t *out_val) {
-    PionChanTimer timer = {.rem_ms = timeout_ms, .wait = pion_chan_sleep_timed};
+    if (timeout_ms <= 0) {
+        PionChannel *c = ch_ptr;
+        pion_chan_mu_lock(&c->mu);
+        return pion_chan_recv_now(c, out_val);
+    }
+    PionChanTimer timer;
+    /* No clock reading can exceed INT64_MAX, so the first call to
+     * time_left establishes the start time without consuming the budget. */
+    timer.prev_us = INT64_MAX;
+    timer.rem_ms = timeout_ms;
+    timer.sub_us = 0;
+    timer.wait = pion_chan_sleep_timed;
     return pion_chan_recv_impl(ch_ptr, out_val, &timer);
 }
 
@@ -7366,8 +7398,11 @@ PION_MINSIZE void pion_chan_close(void *ch_ptr) {
     PionChanBell pending = 0;
     pion_chan_mu_lock(&c->mu);
     c->closed = 1;
+    /* A receiver may still find a buffered value after close. */
+    int got = c->count ? PION_CHAN_LOOK : 0;
     for (int side = PION_CHAN_RECV; side <= PION_CHAN_SEND; ++side) {
-        while (c->first[side]) pending = pion_chan_wake(&c->first[side], 0, pending);
+        while (c->first[side]) pending = pion_chan_wake(&c->first[side], got, pending);
+        got = 0;
     }
     pion_chan_unlock_ring(c, pending);
 }

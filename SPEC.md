@@ -1194,8 +1194,17 @@ bench "bench name" {
       `recv_via` allocates an 8-byte output slot (or writes directly into a non-escaping stack `Result[T, Int64]` for scalar or RC `T`, or into an outer wide `Result[Option[T], E]` slot for scalar `T`) and emits a direct call `rc = c_sym(ctx, ch, out_slot)`.
       Only when `rc == 0` does `recv_via` treat `*out_slot` as an initialized value of type `T` transferring one reference/scalar ownership into `Ok(val)`;
       when `rc != 0`, `*out_slot` is never read and never RC-dropped, and `Err(rc)` preserves the full 64-bit status code.
-    - **Native handoff trade-off**: when `send` and `recv` meet on a native multithreaded `Channel`, the runtime uses a brief user-space spin plus direct handoff to cut wakeup latency.
-      This significantly lowers p99 latency and total CPU under non-oversubscribed and high-concurrency short-connection service workloads, at the cost of extra user-space spin instructions in heavily oversubscribed short-task pools or single-threaded idle microbenchmarks.
+    - On native targets a send hands the oldest value directly to the first waiting receiver if it is still spinning or the channel has only one slot.
+      A single slot is then free for the next send, but a batch can take longer to finish if the receiver that owns a value is slow to resume.
+      In a [single-slot burst test](benchmarks/results/channel-burst.linux-arm64.json) with eight 200 µs jobs on four Linux ARM64 CPUs, the median paired change in batch completion time from `62a32f47` was −7.07% at p90 but +10.37% at p50 and +13.52% at p99.
+      On eight CPUs the same test measured −9.85% at p90.
+      Otherwise the value stays in the buffer and one waiting receiver, if any, wakes to check it.
+      The first receiver to reach the buffer takes its oldest value, so a running worker can pick up more work while a woken thread waits for CPU time.
+      A timed receiver that misses the value waits again with its remaining time.
+      Refilling a slot from a blocked sender also wakes a waiting receiver, and closing the channel wakes both senders and receivers.
+      Brief spinning can avoid a kernel wakeup but consumes CPU time.
+      Once two receive waits overlap on a multi-slot or unbounded channel, subsequent receive waits on that channel skip spinning for its lifetime, even if only one receiver remains.
+      Sends and single-slot receives keep their adaptive spin policy.
   - `Mutex::new(v)`, `m.with_lock(fn(v : T) -> R { ... })` / `m.lock()` + `m.set(v)` + `m.unlock()` / `m.unlock(v)`, `m.update(fn(v : T) -> T { ... })`, `m.replace_with(fn(v : T) -> (T, R) { ... })`, `m.replace(v)`
     - The callback of `with_lock` takes exactly the guarded value: another parameter count or parameter type, or a value that is not a function, is `E_TYPE_MISMATCH` at the callback, as for `update` and `replace_with`.
     - `Mutex::new(v)`, `m.set(v)`, `m.replace(v)` and `m.unlock(v)` accept `Send` values or a freshly constructed or explicitly moved uniquely owned value.
@@ -2473,8 +2482,10 @@ A runtime built as one object (`pionc`'s MSVC runtime object) compiles them into
 - `int32_t pion_chan_try_send(void *ch, int64_t val);` (1 sent, 0 closed, -1 open and full, retains objects only on success)
 - `int32_t pion_chan_recv(void *ch, int64_t *out_val);` (returns 1 if received, 0 if closed & empty)
 - `int32_t pion_chan_recv_timeout(void *ch, int64_t timeout_ms, int64_t *out_val);` (`Channel::try_recv() -> Result[Option[T], Unit]` passes `timeout_ms = 0`;
-  `Channel::recv_timeout(ms : Int64) -> Result[Option[T], Unit]` waits with a monotonic clock — retaining exact millisecond remainder and chunking waits at `<= 2^31-1` ms so every positive `Int64` up to `INT64_MAX` never overflows or truncates on Linux, macOS, or Windows — and wakes immediately on `send` or `close`;
-  returns `1` → `Ok(Some(v))`, `0` → `Ok(None)` when closed & empty, `-1` → `Err(())` when open & empty/timed out;
+  `Channel::recv_timeout(ms : Int64) -> Result[Option[T], Unit]` measures elapsed time on a monotonic clock, carrying fractional milliseconds across interruptions and retries after another receiver takes a buffered value.
+  On Linux, macOS and Windows it waits in chunks of at most `2^31-1` ms so every positive `Int64` up to `INT64_MAX` fits without overflow or truncation.
+  A send can wake one receiver and close wakes all waiters.
+  The function returns `1` → `Ok(Some(v))`, `0` → `Ok(None)` when closed & empty, `-1` → `Err(())` when open & empty/timed out.
   `ms <= 0` is non-blocking.
   On single-threaded Wasm32 hosts, buffered values (`Ok(Some(v))`), closed channels (`Ok(None)`), and `ms <= 0` (`try_recv()`) work on every host;
   a positive `ms` on an open empty channel waits via `Atomics.wait` on hosts that allow synchronous blocking (Node / Web Workers) and traps immediately without busy-waiting on hosts where `Atomics.wait` is unavailable or disallowed such as the browser main thread.)

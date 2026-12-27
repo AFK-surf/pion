@@ -124,8 +124,8 @@ typedef struct {
     McWaiter *head;
 } McCond;
 
-#ifdef MC_DRAIN
-/* Each blocked sender borrows a different bed. */
+#if defined(MC_DRAIN) || defined(MC_REPARK)
+/* Count actual parks, after a waiter has been registered with its bed. */
 static _Atomic unsigned mc_registrations;
 #endif
 
@@ -142,7 +142,7 @@ static void mc_cv_wait(McCond *cv, pthread_mutex_t *mu) {
     pthread_mutex_lock(&cv->mu);
     waiter.next = cv->head;
     cv->head = &waiter;
-#ifdef MC_DRAIN
+#if defined(MC_DRAIN) || defined(MC_REPARK)
     atomic_fetch_add_explicit(&mc_registrations, 1, memory_order_release);
 #endif
     pthread_mutex_unlock(&cv->mu);

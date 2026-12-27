@@ -25,9 +25,15 @@ typedef struct {
 } Call;
 
 /* Set the callback before starting workers and clear it after joining them.
- * CHAN_QUEUED runs under the channel lock and must never block. */
+ * CHAN_CROWDED and CHAN_QUEUED run under the lock and must never block. */
 static void (*pause_at)(int);
 static _Atomic int waiting, parks;
+static _Thread_local int64_t clock_us;
+
+int64_t pion_test_chan_now(void) {
+    return clock_us ? clock_us : pion_clock_monotonic_us();
+}
+
 void pion_test_chan_gap(int at) {
     if (at == CHAN_QUEUED) ++waiting;
     if (at == CHAN_RETURNING) --waiting;
@@ -75,25 +81,128 @@ static void hold_next(int at) {
     pause_at = hold_once;
 }
 
-/* A delayed first receiver must not delay delivery to the next one. */
-static void t_in_time(void) {
-    void *ch = pion_chan_new(4, 0);
-    Call a = {.ch = ch}, b = {.ch = ch, .ms = INT64_MAX};
-    hold_next(CHAN_RETURNING);
-    pthread_t first = start(receive_one, &a);
-    while (waiting != 1) sched_yield();
-    pthread_t second = start(receive_one, &b);
-    while (waiting != 2) sched_yield();
-    assert(pion_chan_send(ch, 1) == 1);
-    while (!held) sched_yield();
-    assert(pion_chan_send(ch, 2) == 1);
-    join(second);
-    assert(b.result == 1 && b.value == 2);
-    release = 1;
-    join(first);
-    assert(a.result == 1 && a.value == 1);
+/* After two receivers overlapped, feed a lone receiver as it parks.
+ * Observe the channel policy independently of CPU affinity and the
+ * calling thread's own adaptive spin backoff. */
+static void *solo_ch;
+static int skipped;
+static void feed_solo(int at) {
+    if (at == CHAN_CROWDED) ++skipped;
+    if (at == CHAN_BEFORE_PARK) assert(pion_chan_send(solo_ch, 7) == 1);
+}
+
+static void check_solo_waits(void *ch) {
+    solo_ch = ch;
+    skipped = 0;
+    pause_at = feed_solo;
+    /* Later single waits must not re-enable spinning on this channel. */
+    for (int i = 1; i <= 128; ++i) {
+        int64_t v = -1;
+        assert(pion_chan_recv(ch, &v) == 1 && v == 7);
+        assert(skipped == i);
+    }
     pause_at = NULL;
-    pion_rc_dec(ch);
+}
+
+/* Hold the first receiver past the point where it stops spinning. The
+ * other receiver must be able to take the oldest value, even on close. */
+static void t_in_time(void) {
+    for (int closes = 0; closes <= 1; ++closes) {
+        void *ch = pion_chan_new(4, 0);
+        Call a = {.ch = ch}, b = {.ch = ch, .ms = INT64_MAX};
+        hold_next(CHAN_BEFORE_PARK);
+        pthread_t first = start(receive_one, &a);
+        while (!held) sched_yield();
+        pthread_t second = start(receive_one, &b);
+        while (waiting != 2) sched_yield();
+        assert(pion_chan_send(ch, 1) == 1);
+        if (closes) pion_chan_close(ch);
+        else assert(pion_chan_send(ch, 2) == 1);
+        join(second);
+        assert(b.result == 1 && b.value == 1);
+        release = 1;
+        join(first);
+        assert(a.result == !closes && a.value == (closes ? 0 : 2));
+        pause_at = NULL;
+        if (!closes) check_solo_waits(ch);
+        pion_rc_dec(ch);
+    }
+}
+
+static void hold_pair(int at) {
+    if (at == CHAN_BEFORE_PARK && ++held <= 2) {
+        while (!release) sched_yield();
+    }
+}
+
+/* Hold the two receivers woken by sends 1 and 2. A third receiver and
+ * a sender are then queued on opposite sides of a full ring. Either
+ * close or admitting the sender must wake both, without help from the
+ * first two receivers. */
+static void t_full(void) {
+    for (int closes = 0; closes <= 1; ++closes) {
+        void *ch = pion_chan_new(2, 0);
+        Call a = {.ch = ch}, b = {.ch = ch}, r = {.ch = ch};
+        Call s = {.ch = ch, .value = 3};
+        held = release = 0;
+        pause_at = hold_pair;
+        pthread_t first = start(receive_one, &a);
+        pthread_t second = start(receive_one, &b);
+        while (held != 2) sched_yield();
+        pthread_t third = start(receive_one, &r);
+        while (waiting != 3) sched_yield();
+        assert(pion_chan_try_send(ch, 1) == 1);
+        assert(pion_chan_try_send(ch, 2) == 1);
+        assert(pion_chan_try_send(ch, 3) == -1);
+        pthread_t sender = start(send_one, &s);
+        while (waiting != 4) sched_yield();
+        if (closes) {
+            pion_chan_close(ch);
+        } else {
+            int64_t v = -1;
+            assert(pion_chan_recv_timeout(ch, 0, &v) == 1 && v == 1);
+        }
+        join(sender);
+        join(third);
+        assert(s.result == !closes);
+        assert(r.result == 1 && r.value == (closes ? 1 : 2));
+        if (!closes) pion_chan_close(ch);
+        release = 1;
+        join(first);
+        join(second);
+        assert(a.result + b.result == 1 && a.value + b.value == (closes ? 2 : 3));
+        pause_at = NULL;
+        pion_rc_dec(ch);
+    }
+}
+
+/* Force a send and a competing poll between each registration and park.
+ * Time passes both in the wait and on the way back to the ring. */
+static void *timed_ch;
+static int attempts;
+static void steal(int at) {
+    if (at == CHAN_BEFORE_PARK) {
+        assert(attempts < 3);
+        int64_t v = -1;
+        assert(pion_chan_send(timed_ch, ++attempts) == 1);
+        assert(pion_chan_recv_timeout(timed_ch, 0, &v) == 1 && v == attempts);
+        clock_us += attempts == 1 ? 1250 : 250;
+    } else if (at == CHAN_RETURNING) {
+        clock_us += attempts == 3 ? 50 : 100;
+    }
+}
+
+static void t_timeout_after_steal(void) {
+    timed_ch = pion_chan_new(2, 0);
+    clock_us = 1;
+    attempts = 0;
+    pause_at = steal;
+    int64_t v = -5;
+    assert(pion_chan_recv_timeout(timed_ch, 2, &v) == -1);
+    assert(attempts == 3 && clock_us == 2001 && !waiting && v == -5);
+    pause_at = NULL;
+    clock_us = 0;
+    pion_rc_dec(timed_ch);
 }
 
 /* The timer expired but the waiter has not taken the lock to unlink yet. */
@@ -201,7 +310,7 @@ static void t_signal(void) {
     pion_rc_dec(ch);
 }
 
-static void t_called_in_turn(void) {
+static void t_each_once(void) {
     enum { N = 12 };
     void *ch = pion_chan_new(N, 0);
     Call a[N];
@@ -212,10 +321,13 @@ static void t_called_in_turn(void) {
         while (waiting != i + 1) sched_yield();
     }
     for (int i = 0; i < N; ++i) assert(pion_chan_send(ch, i) == 1);
+    unsigned seen = 0;
     for (int i = 0; i < N; ++i) {
         join(t[i]);
-        assert(a[i].result == 1 && a[i].value == i);
+        assert(a[i].result == 1 && a[i].value >= 0 && a[i].value < N);
+        seen |= 1u << a[i].value;
     }
+    assert(seen == (1u << N) - 1);
     pion_rc_dec(ch);
 }
 
@@ -328,13 +440,15 @@ static void t_batch(int cap) {
 void pion_test_chan_gaps(void) {
     assert(!waiting);
     t_in_time();
+    t_full();
+    t_timeout_after_steal();
     t_just_then();
 #ifdef __linux__
     t_timeout_once();
     t_stack_gone();
 #endif
     t_signal();
-    t_called_in_turn();
+    t_each_once();
     t_all_woken();
     t_drain();
     t_batch(1);
