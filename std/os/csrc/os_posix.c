@@ -707,6 +707,8 @@ char *pion_os_user_home_dir(char *err_buf, int32_t err_cap) {
 int32_t pion_os_name_id(void) {
 #if defined(__ANDROID__)
     return 3;
+#elif defined(__OHOS__)
+    return 5;
 #elif defined(__APPLE__)
 #if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
     return 2;
