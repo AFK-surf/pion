@@ -84,6 +84,9 @@ test "unique after a call: a function with a C pointer is the one that runs" {
     let (ok, json, ds) = run(case.0, case.1, case.2, case.3)
     assert(!ok && ds.length() == 1 && ds[0].code == "E_NOT_SEND", case.0 + case.2 + "\n" + json)
   }
+  // A variant that has the name of a built-in function holds what it is given.
+  let held = check_one(on + head + "enum Ev { ptr_is_null(Ptr), No }\nlet EVS : Array[Ev] = []\nfn give() -> Mutex[H] { let v = mk(); EVS.push(Ev::ptr_is_null(v.p)); Mutex::new(move v) }\n")
+  assert(held.2.length() == 1 && held.2[0].code == "E_NOT_SEND", held.1)
   // It is the built-in one as well when a package is imported under the name of the type.
   let dep = cu_import(cu_check("dep", [("lib.pion", on + "pub extern \"C\" fn make(n : Int, p : Ptr) -> Int\n")], []))
   for case in [
@@ -104,8 +107,9 @@ test "unique after a call: a function with a C pointer is the one that runs" {
   for case in [
     ("fn put(p : Ptr) -> Int { if ptr_is_null(p) { 1 } else { 2 } }", ", put : Int", more + "put(q) + put", ", 1"),
     (put, "", more + "if ptr_is_null(q) { 1 } else { 2 }", ""),
-    // The variant, and the parameter, convert nothing.
+    // The variant, `Some`, and the parameter convert nothing.
     (into + "enum Low { No(Hr); Yes }\nfn Low::No(into e : E) -> Int { e.n }", "", "if Low::No(Hr::{ h: h }) is No(r) && ptr_is_null(r.h.p) { 1 } else { 2 }", ""),
+    (into + "fn Some(into e : E) -> Int { e.n }", "", "if Some(Hr::{ h: h }) is Some(r) && ptr_is_null(r.h.p) { 1 } else { 2 }", ""),
     (into + "fn put(into e : E) -> Int { e.n }\nfn id[T](x : T) -> T { x }", ", put : (Int) -> Int", "if ptr_is_null(h.p) { put(id(1)) } else { 2 }", ", fn(k) { k }"),
   ] {
     let (ok, json, _) = run(case.0, case.1, case.2, case.3)
@@ -137,7 +141,7 @@ test "unique after a call: the type of an `if` is that of the branches that are 
 test "unique after a call: a type read off a body is the checker's" {
   let head = "#![allow_unsafe]\nstruct Bag { mut n : Int }\nstruct E { n : Int }\nstruct Own { f : (Int) -> Bag }\nenum Low { No(Bag); Yes }\ntrait Mk { fn mk(b : Bag) -> Self }\nfn Own::f(self : Own, n : Int) -> Int { ignore(self); n }\n" +
     // Each of these has the name of something that goes first, but the one of `ptr_addr`.
-    "fn put(n : Int) -> Bag { Bag::{ n: n } }\nfn keep(b : Bag) -> Int { b.n }\nlet keep : (Bag) -> Bag = fn(b : Bag) -> Bag { b }\nfn Low::No(b : Bag) -> Int { b.n }\nfn E::mk(b : Bag) -> Int { b.n }\nfn Ok(b : Bag) -> Int { b.n }\nfn ptr_addr(b : Bag) -> Bag { b }\nfn Array::push(self : Array[Bag], b : Bag) -> Bag { ignore(self.length()); b }\n"
+    "fn put(n : Int) -> Bag { Bag::{ n: n } }\nfn keep(b : Bag) -> Int { b.n }\nlet keep : (Bag) -> Bag = fn(b : Bag) -> Bag { b }\nfn Low::No(b : Bag) -> Int { b.n }\nfn E::mk(b : Bag) -> Int { b.n }\nfn Ok(b : Bag) -> Int { b.n }\nfn ptr_addr(b : Bag) -> Bag { b }\nfn Array::push(self : Array[Bag], b : Bag) -> Bag { ignore(self.length()); b }\nextern \"C\" fn cf(n : Int) -> Int\nlet abort : (Bag) -> Bag = fn(b) { b }\ntrait Nw { fn new(n : Int) -> Self }\n"
   let cases = [
     ("Bag", "if c { return } else { b }", true),
     ("Bag", "if c { panic() } else { b }", true),
@@ -147,7 +151,7 @@ test "unique after a call: a type read off a body is the checker's" {
     ("() -> Bag", "if c { fn() -> Bag { b } } else { stop }", false),
     ("Bag", "{ let k = b; k }", true),
     ("Bag", "q(1)", true),
-    ("Bag", "put(1)", false),
+    ("Bag", "put(1)", true),
     ("Bag", "keep(b)", false),
     ("Low", "Low::No(b)", false),
     ("E", "E::mk(b)", false),
@@ -163,10 +167,16 @@ test "unique after a call: a type read off a body is the checker's" {
     ("StrView", "v.trim()", true),
     ("Option[Bag]", "m.get(\"a\")", true),
     ("Array[String]", "m.keys()", true),
+    ("StringBuilder", "StringBuilder()", true),
+    ("StringBuilder", "StringBuilder::new()", true),
+    ("Int", "cf(1)", true),
+    ("Bag", "abort(b)", false),
+    // `Bytes` is a type parameter.
+    ("Bytes", "Bytes::new(1)", false),
   ]
   let sb = StringBuilder()
   sb.write_string(head)
-  for i, case in cases { sb.write_string("fn t" + i.to_string() + "[E : Mk](b : Bag, c : Bool, put : Int, q : (Int) -> Bag, stop : () -> Never, Map : (Array[(Int, Bag)]) -> Bag, bs : Array[Bag], xs : Array[Int], s : String, v : StrView, o : Own, m : Map[String, Bag]) -> Unit { let r : " + case.0 + " = " + case.1 + "; ignore((r, put)) }\n") }
+  for i, case in cases { sb.write_string("fn t" + i.to_string() + "[E : Mk, Bytes : Nw](b : Bag, c : Bool, put : Int, q : (Int) -> Bag, stop : () -> Never, Map : (Array[(Int, Bag)]) -> Bag, bs : Array[Bag], xs : Array[Int], s : String, v : StrView, o : Own, m : Map[String, Bag]) -> Unit { let r : " + case.0 + " = " + case.1 + "; ignore((r, put)) }\n") }
   let cr = check_package_full(Package::{ name: "cn", files: ff_files([sb.to_string()]) })
   assert(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
   for i, case in cases {

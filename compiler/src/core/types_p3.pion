@@ -1863,13 +1863,13 @@ fn collect_alias_paths(
 }
 
 ///|
-/// Whether `callee` builds a variant: a local, a top-level `let` and a function
-/// come before a variant of the same name.
+/// Whether `callee` builds a variant: a local and a top-level `let` that are functions, and a
+/// declared function, come before a variant of the same name.
 fn alias_constructor(tc : TypeChecker, env : Env, callee : Expr) -> Bool {
   match callee {
     EIdent(n, _) =>
       (n == "Some" || n == "Ok" || n == "Err" || tc.variant_to_enum.contains(n)) &&
-        env_lookup(env, n) is None && !tc.consts.contains(n) && !tc.fns.contains(n) && !tc.extern_fns.contains(n)
+        !call_is_local(env, n) && call_is_builtin(tc, n)
     EPath(q, m, _) => !str_arr_contains(env.type_params, q) && path_is_variant_ctor(tc, q, m, env.in_default_arg)
     _ => false
   }
@@ -3855,11 +3855,7 @@ fn tc_refine_fn_values_ex(
       match tc_let_infer_get(tc, call_sp, LI_TAG_GCALL) {
         Some(_) => {
           let callee_fi : Option[FnInfo] = match callee {
-            EIdent(n, _) =>
-              match env_lookup(env, n) {
-                Some(_) => None
-                None => tc.fns.get(n)
-              }
+            EIdent(n, _) => tc.fns.get(n)
             EPath(_, _, _) => tc_generic_fn_ref(tc, env, callee)
             _ => None
           }
@@ -13028,27 +13024,25 @@ fn flat_call_arg_allowed(
   args : Array[Expr],
   arg_idx : Int,
   targets : Array[String],
+  locals : Array[String],
 ) -> Bool {
   match callee {
     EIdent(fn_name, _) => {
       match env {
-        Some(e) if env_lookup(e, fn_name) is Some(_) => return false
+        Some(e) if call_is_local(e, fn_name) => return false
         _ => ()
       }
       match tc.fns.get(fn_name) {
-        Some(fi) => {
+        Some(fi) if call_is_decl(tc, fn_name) => {
           let slot = flat_resolve_arg_param_slot(fi.decl.params, args, arg_idx, targets)
           if slot < 0 { return false }
           flat_verify_callee_preserves_slot(tc, fn_name, fi, slot) || fn_preserves_flat_arg(tc, fn_name, slot)
         }
-        None => false
+        _ => false
       }
     }
     EPath(q, m, _) => {
-      match env {
-        Some(e) if str_arr_contains(e.type_params, q) => return false
-        _ => ()
-      }
+      if str_arr_contains(locals, q) || uc_path_is_ctor(tc, q, m) { return false }
       match resolve_pkg_for_lookup(tc, q, false) {
         Some(_) => false
         None => {
@@ -13154,7 +13148,7 @@ fn flat_expr_safe(
         ai = ai + 1
       }
       if direct_idx >= 0 {
-        if !flat_call_arg_allowed(tc, env, callee, args, direct_idx, targets) { return false }
+        if !flat_call_arg_allowed(tc, env, callee, args, direct_idx, targets, locals) { return false }
         ai = 0
         while ai < args.length() {
           if ai != direct_idx {
@@ -13408,15 +13402,12 @@ fn flat_expr_is_fresh_init(
     }
     ECall(callee, args, _) => {
       let callee_ok = match callee {
-        EPath(q, m, _) => {
-          !tc_is_imported_pkg_alias(tc, q) && (
-            (q == "Bytes" && m == "new") ||
-              (q == "StringBuilder" && (m == "new" || m == "with_capacity")) ||
-              (q == "Array" && (m == "new" || m == "with_capacity")) ||
-              (q == "FixedArray" && (m == "make" || m == "from_array"))
-          )
-        }
-        EIdent(fn_name, _) if !str_arr_contains(locals, fn_name) => fn_returns_fresh(tc, fn_name)
+        EPath(q, m, _) if !str_arr_contains(locals, q) =>
+          (q == "Bytes" && m == "new") ||
+            (q == "StringBuilder" && (m == "new" || m == "with_capacity")) ||
+            (q == "Array" && (m == "new" || m == "with_capacity")) ||
+            (q == "FixedArray" && (m == "make" || m == "from_array"))
+        EIdent(fn_name, _) if !str_arr_contains(locals, fn_name) && call_is_decl(tc, fn_name) => fn_returns_fresh(tc, fn_name)
         _ => false
       }
       if !callee_ok { return false }
@@ -13451,7 +13442,8 @@ fn flat_body_returns_fresh(
     _ => false
   }
   if ret_name == "" && !may_be_direct { return false }
-  let locals : Array[String] = []
+  // A path `T::m` of a type parameter is nothing that these rules know.
+  let locals = fd.type_params.copy()
   for p in fd.params { locals.push(p.name) }
   if may_be_direct {
     let prefix_locals = locals.copy()
@@ -13654,7 +13646,7 @@ fn loop_enter_flat_unique(
 ) -> Option[Array[Int]] {
   let added : Array[Int] = []
   let known_tys : Map[String, Ty] = Map([])
-  let locals : Array[String] = []
+  let locals = env.type_params.copy()
   for k in env.sc.vars.keys() {
     locals.push(k)
     match env.sc.vars.get(k) {
@@ -13721,7 +13713,7 @@ fn uniq_call_preserves_arg(
   ret_ty : Ty,
 ) -> Bool {
   match callee {
-    EIdent(cname, _) if env_lookup(env, cname) is None =>
+    EIdent(cname, _) if !call_is_local(env, cname) && call_is_decl(tc, cname) =>
       match tc.fns.get(cname) {
         Some(fi) => {
           let dn = flat_direct_arg_name(args[arg_idx])
@@ -13737,7 +13729,7 @@ fn uniq_call_preserves_arg(
   }
   match callee {
     EIdent(n, _) => {
-      if env_lookup(env, n) is Some(_) || tc.fns.contains(n) || tc.extern_fns.contains(n) || tc.consts.contains(n) { return false }
+      if call_is_local(env, n) || !call_is_builtin(tc, n) { return false }
       if uc_builtin_borrows(n) { return true }
     }
     _ => ()
@@ -13826,17 +13818,13 @@ fn uniq_call_returns_fresh(
     return builtin_alloc_is_fresh(tc, callee, args, ret_ty) || (match callee {
       // The default arguments of an imported function name that package's symbols.
       EPath(q, m, _) => !env.in_default_arg && !tc.in_imported_default_arg && path_returns_fresh(tc, q, m, ret_ty)
-      EIdent(fn_name, _) if env_lookup(env, fn_name) is None =>
+      EIdent(fn_name, _) if !call_is_local(env, fn_name) && call_is_decl(tc, fn_name) =>
         fn_returns_fresh(tc, fn_name)
       _ => false
     })
   }
   let is_direct_fn = match callee {
-    EIdent(name, _) =>
-      match env_lookup(env, name) {
-        None => !tc.consts.contains(name)
-        Some(_) => false
-      }
+    EIdent(name, _) => !call_is_local(env, name) && !call_is_let(tc, name)
     EPath(_, _, _) => true
     _ => false
   }
@@ -14142,7 +14130,7 @@ fn check_expr_slow(
           let an = uc_arg_name(tc, env, args[ai])
           if an != "" {
             match env_lookup(env, an) {
-              Some(ab) if ab.is_unique && !ty_is_pure_immut_send(tc, ab.ty) && !uniq_expr_mentions_ident(callee, an) => {
+              Some(ab) if ab.is_unique && !ty_is_pure_immut_send(tc, ab.ty) && (callee is EIdent(_, _) || !uniq_expr_mentions_ident(callee, an)) => {
                 let mut dup = false
                 let mut aj = 0
                 while aj < args.length() {
@@ -14396,7 +14384,7 @@ fn check_expr_slow(
         } else {
           let strict_fresh = uniq_call_returns_fresh(tc, env, callee, args, ty, u_children_fresh, strict=true)
           u_weak = env.track_verify_alias && !strict_fresh && !(match callee {
-            EIdent(cn, _) => u_children_fresh && env_lookup(env, cn) is None && fn_relays_payload(tc, cn)
+            EIdent(cn, _) => u_children_fresh && !call_is_local(env, cn) && call_is_decl(tc, cn) && fn_relays_payload(tc, cn)
             _ => false
           })
           if strict_fresh {
@@ -14631,9 +14619,10 @@ fn tc_record_fallback_target_at(tc : TypeChecker, env : Env, expr : Expr, k : In
       if !tc.call_targets.contains(k) {
         match callee {
           EIdent(n, _) =>
-            match env_lookup(env, n) {
-              Some(_) => tc.call_targets.set(k, "closure::" + n)
-              None => tc.call_targets.set(k, "builtin::" + n)
+            match call_local(env, n) {
+              Some(local) => tc.call_targets.set(k, (if local || call_is_let(tc, n) { "closure::" } else { "builtin::" }) + n)
+              // The next check of this code knows the type.
+              None => ()
             }
           EPath(q, m, _) => tc.call_targets.set(k, "builtin::" + q + "::" + m)
           _ => tc.call_targets.set(k, "closure::<expr>")
@@ -14947,6 +14936,10 @@ fn check_ident_expr(
       return b.ty
     }
     None => ()
+  }
+  // What a default argument of another package names without a path is the language's.
+  if tc.in_imported_default_arg && name == "None" {
+    return check_variant_ctor(tc, env, "Option", "None", [], expected, sp)
   }
   match tc.consts.get(name) {
     Some(cty) => return cty

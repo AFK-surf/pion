@@ -1,25 +1,71 @@
 ///|
 // =============================================================================
-// Which function a call in a body runs
+// Which function a name leads to
 // =============================================================================
 //
-// What `fn_facts.pion` asks about a body can come before the body is checked. The
-// callee is looked for in the order of `check_call_expr`. A name that could be two
-// things here is taken for neither: `None` is never a reason to accept a body.
+// The one place that decides it: for `check_call_expr`, and for every check that asks
+// what a call runs. In a call `name(…)`, `Map` and `StringBuilder` are the language's;
+// else it is a local variable that is a function (`call_local`: open until its type is
+// known), a top-level `let` that is one (`call_is_let`), `Some`, `Ok` or `Err`, a declared
+// function (`call_is_decl`), and last a built-in function or a variant (`call_is_builtin`;
+// of the name `assert` first the variant). The call looks past a variable and a `let` of
+// another type. Read as a value, `name` is whatever variable or `let` has it, else the
+// function, else a variant.
+//
+// In a call `Q::m(…)` a type parameter `Q` comes first (every caller asks for it), then a
+// built-in function or a variant (`uc_path_is_ctor`), what a package imported as `Q`
+// declares, `fn Q::m` and the static method of an `impl` (`uc_path`), and last the method
+// of a trait `Q` (`tc_settled_fn`). A type or an import that has the name `Strong` or
+// `Weak` comes before the built-in one (`tc_is_weak_builtin_name`).
+//
+// A walk without an `Env` asks `mg_callee_sh`, `mg_path_keys` and `mg_import_kind`. Code
+// generation goes by what the check of the call has recorded (`RM_TAG_CALL_NONLOCAL`,
+// `RM_TAG_CTOR`, `call_targets`) and by the functions here.
 
 ///|
-/// `n(…)` makes a value of the language, also when the package has a function `n`. A
-/// top-level `let` goes before `Some`, `Ok` and `Err`.
-fn uc_is_ctor(tc : TypeChecker, n : String) -> Bool {
-  n == "Map" || n == "StringBuilder" || ((n == "Some" || n == "Ok" || n == "Err") && !tc.consts.contains(n))
+/// Whether `name(…)` runs a local variable: `None` while the type that says so is not known.
+fn call_local(env : Env, name : String) -> Option[Bool] {
+  match env_lookup(env, name) {
+    Some(b) if name != "Map" && name != "StringBuilder" => if b.ty is TError { None } else { Some(b.ty is TFn(_, _)) }
+    _ => Some(false)
+  }
 }
 
 ///|
-/// The package's function `n(…)` runs when no local is called `n`: a top-level
-/// `let` of that name goes first.
+fn call_is_local(env : Env, name : String) -> Bool { call_local(env, name) is Some(true) }
+
+///|
+fn call_is_let(tc : TypeChecker, name : String) -> Bool {
+  tc.consts.get(name) is Some(TFn(_, _)) && !tc.in_imported_default_arg && name != "Map" && name != "StringBuilder"
+}
+
+///|
+fn call_is_decl(tc : TypeChecker, name : String) -> Bool {
+  (tc.fns.contains(name) || tc.extern_fns.contains(name)) && !tc.in_imported_default_arg && !call_is_let(tc, name) && !call_is_ctor(name)
+}
+
+///|
+fn call_is_builtin(tc : TypeChecker, name : String) -> Bool { !call_is_decl(tc, name) && !call_is_let(tc, name) }
+
+///|
+/// `name(…)` makes a value of the language, unless a variable or a `let` is that function.
+fn call_is_ctor(name : String) -> Bool { name == "Map" || name == "StringBuilder" || name == "Some" || name == "Ok" || name == "Err" }
+
+///|
+/// Whether the top-level value `name` is a function without captures.
+fn tc_is_named_thread_fn(tc : TypeChecker, name : String) -> Bool {
+  tc.static_clo_consts.contains(name) || (!tc.consts.contains(name) && (tc.fns.contains(name) || tc.extern_fns.contains(name)))
+}
+
+///|
+// What `fn_facts.pion` asks about a body can come before the body is checked. The
+// functions below give the callee then. A name that could be two things is taken for
+// neither: `None` is never a reason to accept a body.
+
+///|
+/// The package's function that `n(…)` runs when no local variable is one.
 fn uc_fn(tc : TypeChecker, n : String) -> Option[UcCallee] {
-  if uc_is_ctor(tc, n) || tc.consts.contains(n) { return None }
-  match tc.fns.get(n) { Some(fi) if !fi.is_imported => Some(UcCallee::{ ip: None, key: n, fi: fi }); _ => None }
+  match tc.fns.get(n) { Some(fi) if !fi.is_imported && call_is_decl(tc, n) => Some(UcCallee::{ ip: None, key: n, fi: fi }); _ => None }
 }
 
 ///|
@@ -45,24 +91,78 @@ fn uc_path(tc : TypeChecker, q : String, m : String) -> Option[UcCallee] {
 }
 
 ///|
-/// What `n(…)` returns when it runs the parameter `n`. A `let` is not in sight
-/// everywhere, and one that is no function hides none.
+/// Whether `n` is declared at the top level too, so that its first binding in a body counts as a second one.
+fn uc_clash(t : UcTypes, n : String) -> Bool {
+  !uc_is_param(t.b.fi.decl, n) && (t.tc.consts.contains(n) || t.tc.fns.contains(n) || t.tc.extern_fns.contains(n))
+}
+
+///|
+/// Whether a local variable `n` may be a function.
+fn uc_local_fn(t : UcTypes, n : String) -> Bool {
+  let b = match uc_bound(t, n) { Some(b) => b; None => return false }
+  if b.count > (if uc_clash(t, n) { 2 } else { 1 }) { return true }
+  match uc_bound_ty(t, b, n) { Some(ty) => ty is TFn(_, _); None => true }
+}
+
+///|
+/// Whether the local variable `n` is a function wherever it is in sight.
+fn uc_sure_fn(t : UcTypes, n : String) -> Bool {
+  match uc_bound(t, n) {
+    Some(b) if b.count == (if uc_clash(t, n) { 2 } else { 1 }) => uc_bound_ty(t, b, n) is Some(TFn(_, _)) || (match b.init {
+      Some(EClosure(_, _, _, _)) => true
+      Some(EIdent(f, _)) => !t.tc.consts.contains(f) && (t.tc.fns.contains(f) || t.tc.extern_fns.contains(f)) && (f == n || uc_bound(t, f) is None)
+      _ => false
+    })
+    _ => false
+  }
+}
+
+///|
+/// What `n(…)` returns when it runs the parameter `n`. A `let` is not in sight everywhere.
 fn uc_param_ret(t : UcTypes, n : String) -> Option[Ty] {
   match uc_name_ty(t, n) { Some(TFn(_, r)) if uc_is_param(t.b.fi.decl, n) => Some(r); _ => None }
 }
 
 ///|
-/// The compiler's own function that `callee(…)` runs, `""` when the name is
-/// something else's in the body or the package.
+/// The compiler's own function that `callee(…)` runs, `""` for any other.
 fn uc_builtin(t : UcTypes, callee : Expr) -> String {
-  match callee {
-    EIdent(n, _) if uc_bound(t, n) is None && uc_is_free(t.tc, n) => n
-    _ => ""
-  }
+  match callee { EIdent(n, _) if call_is_builtin(t.tc, n) && !uc_local_fn(t, n) => n; _ => "" }
 }
 
 ///|
-/// Nothing in the package is called `n`.
-fn uc_is_free(tc : TypeChecker, n : String) -> Bool {
-  !tc.fns.contains(n) && !tc.consts.contains(n) && !tc.extern_fns.contains(n)
+/// What is called at `callee`, as far as its body can be looked at.
+enum UcSite {
+  UsUser(UcCallee)
+  UsC(ExternFnInfo, String)
+  UsBuiltin(String)
+  UsOther(String)
+}
+
+///|
+fn uc_site(tc : TypeChecker, env : Env, callee : Expr) -> UcSite {
+  // The default arguments of an imported function name that package's symbols.
+  if env.in_default_arg || tc.in_imported_default_arg { return UsOther("a function in a default argument") }
+  match callee {
+    EIdent(n, _) => {
+      if call_is_local(env, n) || call_is_let(tc, n) { return UsOther("the function value `" + n + "`") }
+      if call_is_builtin(tc, n) { return UsBuiltin(n) }
+      match uc_fn(tc, n) { Some(cal) => return UsUser(cal); None => () }
+      match tc.extern_fns.get(n) { Some(ei) if !ei.decl.has_body => UsC(ei, n); _ => UsOther("`" + n + "`") }
+    }
+    EPath(q, m, _) => {
+      if str_arr_contains(env.type_params, q) { return UsOther("`" + q + "::" + m + "`") }
+      // A variant can have the name of a built-in function.
+      if uc_path_is_ctor(tc, q, m) { return UsBuiltin("") }
+      match uc_path(tc, q, m) { Some(cal) => return UsUser(cal); None => () }
+      match resolve_pkg_for_lookup(tc, q, false) {
+        Some(ip) =>
+          match ip.tc.extern_fns.get(m) {
+            Some(ei) if !ei.decl.has_body => UsC(ei, m)
+            _ => UsOther("`" + q + "::" + m + "`")
+          }
+        None => UsOther("`" + q + "::" + m + "`")
+      }
+    }
+    _ => UsOther("a function value")
+  }
 }

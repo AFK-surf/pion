@@ -312,10 +312,8 @@ fn uc_bind(t : UcTypes, n : String, ty : Option[Ty], def : Option[UcDef], init :
   match t.b.names.get(n) {
     Some(x) => { x.count = x.count + 1; if is_mut { x.is_mut = true } }
     None => {
-      let clash = !uc_is_param(t.b.fi.decl, n) &&
-        (t.tc.consts.contains(n) || t.tc.fns.contains(n) || t.tc.extern_fns.contains(n))
       t.b.names.set(n, UcName::{
-        count: if clash { 2 } else { 1 },
+        count: if uc_clash(t, n) { 2 } else { 1 },
         ty: ty, def: def, init: init, is_mut: is_mut, reassigned: false, order: t.b.names.length(),
       })
     }
@@ -536,7 +534,11 @@ fn uc_pats_ty(tc : TypeChecker, subs : Array[Pattern], ts : Array[Ty], n : Strin
 
 ///|
 fn uc_name_ty(t : UcTypes, n : String) -> Option[Ty] {
-  let b = match uc_once(t, n) { Some(b) if b.order < t.b.limit => b; _ => return None }
+  match uc_once(t, n) { Some(b) if b.order < t.b.limit => uc_bound_ty(t, b, n); _ => None }
+}
+
+///|
+fn uc_bound_ty(t : UcTypes, b : UcName, n : String) -> Option[Ty] {
   if b.ty is Some(_) { return b.ty }
   let def = match b.def { Some(d) => d; None => return None }
   b.def = None
@@ -605,22 +607,24 @@ fn uc_ty(t : UcTypes, e : Expr) -> Option[Ty] {
     ECall(c, _, _) =>
       match c {
         EIdent(n, _) =>
-          if uc_is_ctor(tc, n) {
-            if n == "StringBuilder" { Some(TStringBuilder) } else { None }
-          } else if uc_bound(t, n) is Some(_) {
+          if n == "StringBuilder" {
+            Some(TStringBuilder)
+          } else if call_is_ctor(n) {
+            None
+          } else if uc_local_fn(t, n) {
             uc_param_ret(t, n)
-          } else if tc.fns.contains(n) || tc.consts.contains(n) {
-            match uc_fn(tc, n) { Some(cal) => uc_ret_ty(cal); None => None }
+          } else if call_is_decl(tc, n) {
+            match uc_fn(tc, n) { Some(cal) => uc_ret_ty(cal); None => match tc.extern_fns.get(n) { Some(ei) => Some(ei.ret_ty); None => None } }
+          } else if call_is_let(tc, n) {
+            None
           } else {
-            match tc.extern_fns.get(n) {
-              Some(ei) => Some(ei.ret_ty)
-              None => match rt_prim_info(n) { Some(p) => Some(p.ret_ty); None => match n { "ptr_addr" => Some(TInt64); "panic" | "abort" => Some(TNever); _ => None } }
-            }
+            match rt_prim_info(n) { Some(p) => Some(p.ret_ty); None => match n { "ptr_addr" => Some(TInt64); "panic" | "abort" => Some(TNever); _ => None } }
           }
+        EPath(q, _, _) if str_arr_contains(t.b.fi.decl.type_params, q) => None
         EPath(q, m, _) =>
-          if (q == "Bytes" || q == "StringBuilder" || q == "AtomicInt") && (m == "new" || (m == "with_capacity" && q == "StringBuilder")) && !tc_is_imported_pkg_alias(tc, q) {
+          if (q == "Bytes" || q == "StringBuilder" || q == "AtomicInt") && (m == "new" || (m == "with_capacity" && q == "StringBuilder")) {
             Some(if q == "Bytes" { TBytes } else if q == "AtomicInt" { TAtomicInt } else { TStringBuilder })
-          } else if str_arr_contains(t.b.fi.decl.type_params, q) || uc_path_is_ctor(tc, q, m) {
+          } else if uc_path_is_ctor(tc, q, m) {
             None
           } else {
             match uc_path(tc, q, m) {
@@ -759,12 +763,17 @@ fn uf_is_literal(c : UcFlow, e : Expr) -> Bool {
     ENamedArg(_, _, x, _) | EMove(x, _) => uf_is_literal(c, x)
     EArrayLit(es, _) | ETuple(es, _) => uf_fresh_all(c, es)
     EStructLit(_, None, fields, _) => { for f in fields { if !uf_fresh_sub(c, f.value) { return false } }; true }
-    ECall(EIdent(n, _), args, _) => (n == "Map" || n == "StringBuilder") && !c.tc.fns.contains(n) && uf_fresh_all(c, args)
-    ECall(EPath(q, m, _), args, _) =>
-      (m == "new" || (m == "with_capacity" && q != "Bytes")) && (q == "Array" || q == "Bytes" || q == "Map" || q == "StringBuilder") &&
-        !tc_is_imported_pkg_alias(c.tc, q) && uf_fresh_all(c, args)
+    ECall(EIdent(n, _), args, _) => (n == "Map" || n == "StringBuilder") && uf_fresh_all(c, args)
+    ECall(EPath(q, m, _), args, _) => uf_is_empty_new(c, q, m) && uf_fresh_all(c, args)
     _ => false
   }
+}
+
+///|
+/// Whether `q::m(…)` makes an empty container.
+fn uf_is_empty_new(c : UcFlow, q : String, m : String) -> Bool {
+  (m == "new" || (m == "with_capacity" && q != "Bytes")) && (q == "Array" || q == "Bytes" || q == "Map" || q == "StringBuilder") &&
+    !str_arr_contains(c.t.b.fi.decl.type_params, q)
 }
 
 ///|
@@ -944,16 +953,17 @@ fn uf_call(c : UcFlow, callee : Expr, args : Array[Expr]) -> Bool {
   for a in args { let h = uf(c, a); hot.push(h); if h { any = true } }
   match callee {
     EIdent(n, _) => {
-      if uc_bound(c.t, n) is Some(_) {
+      if uc_local_fn(c.t, n) {
         if any { return uf_fail(c, "passes it to the function value `" + n + "`") }
         if c.taint.contains(n) { return uf_fail(c, "calls a function it holds") }
         return false
       }
       if !any { return false }
-      if uc_is_ctor(tc, n) { return true }
-      match uc_fn(tc, n) { Some(cal) => return uf_user(c, cal, 0, args, hot); None => () }
-      match tc.extern_fns.get(n) { Some(ei) => return uf_extern(c, ei, n, args, hot); None => () }
-      if tc.fns.contains(n) || tc.consts.contains(n) { return uf_fail(c, "passes it to `" + n + "`") }
+      if call_is_let(tc, n) { return uf_fail(c, "passes it to `" + n + "`") }
+      if call_is_decl(tc, n) {
+        match uc_fn(tc, n) { Some(cal) => return uf_user(c, cal, 0, args, hot); None => () }
+        return match tc.extern_fns.get(n) { Some(ei) => uf_extern(c, ei, n, args, hot); None => uf_fail(c, "passes it to `" + n + "`") }
+      }
       if n == "bytes_data_ptr" || n == "array_data_ptr" || n == "fixed_array_data_ptr" { return true }
       if n == "ptr_is_null" || n == "ptr_addr" || n == "panic" || uc_builtin_borrows(n) { return false }
       match rt_prim_info(n) {
@@ -966,7 +976,7 @@ fn uf_call(c : UcFlow, callee : Expr, args : Array[Expr]) -> Bool {
         }
         None => ()
       }
-      if tc.variant_to_enum.contains(n) { return true }
+      if tc.variant_to_enum.contains(n) || call_is_ctor(n) { return true }
       uf_fail(c, "passes it to `" + n + "`")
     }
     EPath(q, m, _) => {
@@ -1052,8 +1062,7 @@ fn uf_plain_arg(c : UcFlow, e : Expr) -> Bool {
     }
     // A callback runs on `x` while the caller waits; its body was walked.
     EClosure(_, _, _, _) => false
-    ECall(EPath(q, m, _), args, _) if (m == "new" || (m == "with_capacity" && q != "Bytes")) && (q == "Bytes" || q == "Array" || q == "StringBuilder") =>
-      !tc_is_imported_pkg_alias(c.tc, q) && args.length() <= 1
+    ECall(EPath(q, m, _), args, _) if q != "Map" && uf_is_empty_new(c, q, m) => args.length() <= 1
     _ => uf_sendable(c, e)
   }
 }
@@ -1349,9 +1358,10 @@ fn ug_method(c : UcWrites, x : Expr, m : String, args : Array[Expr]) -> Option[T
 
 ///|
 /// Resolve shadowing once on a name clash. In `let keep = keep` the RHS still names the import.
-fn ug_uses_callback(c : UcWrites, n : String, ei : ExternFnInfo) -> Bool {
+/// A call of `n` runs the import too where a local variable `n` is in sight that is no function.
+fn ug_uses_callback(c : UcWrites, n : String, ei : ExternFnInfo, called~ : Bool = false) -> Bool {
   if !uc_c_callback(ei) { return false }
-  if uc_bound(c.t, n) is None { return true }
+  if !uc_local_fn(c.t, n) || (called && !uc_sure_fn(c.t, n)) { return true }
   if c.free_names is Some(names) { return names.contains(n) }
   let locals : Map[String, Bool] = Map([])
   let refs : Array[CaptureInfo] = []
@@ -1431,24 +1441,20 @@ fn ug(c : UcWrites, e : Expr) -> Unit {
       match callee {
         // C calls it, on whatever it was given: the author of the binding answers for that.
         EIdent("c_fn_ptr", _) if uc_builtin(c.t, callee) != "" => return
-        EIdent(n, _) if !tc.fns.contains(n) && !tc.consts.contains(n) =>
+        EIdent(n, _) if uc_param_ret(c.t, n) is Some(_) => ()
+        EIdent(n, _) if call_is_let(tc, n) => ug_fail(c, "calls `" + n + "`")
+        EIdent(n, _) if call_is_decl(tc, n) =>
           match tc.extern_fns.get(n) {
-            Some(ei) => if ei.decl.has_body || ug_uses_callback(c, n, ei) { ug_fail(c, "calls `" + n + "`") } else { ug_c_args(c, n, args) }
-            None =>
-              if n == "ptr_write_ptr" && !(args.length() > 0 && ug_is_cell(c, args[0])) {
-                ug_fail(c, "writes a pointer to memory with `ptr_write_ptr`")
-              } else if n == "ptr_addr" {
-                ug_fail(c, "makes a number from a pointer with `ptr_addr`")
-              }
+            Some(ei) => if ei.decl.has_body || ug_uses_callback(c, n, ei, called=true) { ug_fail(c, "calls `" + n + "`") } else { ug_c_args(c, n, args) }
+            None => match uc_fn(tc, n) { Some(cal) => ug_callee(c, cal); None => ug_fail(c, "calls `" + n + "`") }
           }
-        // A parameter that is no function hides none.
-        EIdent(n, _) if uc_is_param(c.fd, n) =>
-          match uc_name_ty(c.t, n) {
-            Some(TFn(_, _)) => ()
-            Some(_) if uc_fn(tc, n) is Some(cal) => ug_callee(c, cal)
-            _ => ug_fail(c, "calls `" + n + "`")
+        EIdent(n, _) =>
+          if n == "ptr_write_ptr" && !(args.length() > 0 && ug_is_cell(c, args[0])) {
+            ug_fail(c, "writes a pointer to memory with `ptr_write_ptr`")
+          } else if n == "ptr_addr" {
+            ug_fail(c, "makes a number from a pointer with `ptr_addr`")
           }
-        EPath(_, n, _) => { ug(c, callee); ug_c_args(c, n, args) }
+        EPath(q, n, _) => { ug_path(c, q, n); ug_c_args(c, n, args) }
         _ => ug(c, callee)
       }
       ug_all(c, args)
@@ -1644,46 +1650,6 @@ enum UniqLost {
   LostText(String)
   /// The fact did not hold; the text is worked out only for an error.
   LostAsk(UniqAsk)
-}
-
-///|
-/// What is called at `callee`, as far as its body can be looked at.
-enum UcSite {
-  UsUser(UcCallee)
-  UsC(ExternFnInfo, String)
-  UsBuiltin(String)
-  UsOther(String)
-}
-
-///|
-fn uc_site(tc : TypeChecker, env : Env, callee : Expr) -> UcSite {
-  // The default arguments of an imported function name that package's symbols.
-  if env.in_default_arg || tc.in_imported_default_arg { return UsOther("a function in a default argument") }
-  match callee {
-    EIdent(n, _) => {
-      if env_lookup(env, n) is Some(_) { return UsOther("the function value `" + n + "`") }
-      match uc_fn(tc, n) { Some(cal) => return UsUser(cal); None => () }
-      match tc.extern_fns.get(n) {
-        Some(ei) if !ei.decl.has_body => UsC(ei, n)
-        Some(_) => UsOther("`" + n + "`")
-        None => if tc.fns.contains(n) || tc.consts.contains(n) { UsOther("`" + n + "`") } else { UsBuiltin(n) }
-      }
-    }
-    EPath(q, m, _) => {
-      if str_arr_contains(env.type_params, q) { return UsOther("`" + q + "::" + m + "`") }
-      if uc_path_is_ctor(tc, q, m) { return UsBuiltin(m) }
-      match uc_path(tc, q, m) { Some(cal) => return UsUser(cal); None => () }
-      match resolve_pkg_for_lookup(tc, q, false) {
-        Some(ip) =>
-          match ip.tc.extern_fns.get(m) {
-            Some(ei) if !ei.decl.has_body => UsC(ei, m)
-            _ => UsOther("`" + q + "::" + m + "`")
-          }
-        None => UsOther("`" + q + "::" + m + "`")
-      }
-    }
-    _ => UsOther("a function value")
-  }
 }
 
 ///|
@@ -1886,7 +1852,7 @@ fn uc_keeps(tc : TypeChecker, env : Env, b : VarBinding, cal : UcCallee, slot : 
 fn uc_c_arg_ok(tc : TypeChecker, env : Env, e : Expr) -> Bool {
   match e {
     ENamedArg(_, _, x, _) => uc_c_arg_ok(tc, env, x)
-    ECall(EIdent(n, _), ds, _) if env_lookup(env, n) is None && uc_is_free(tc, n) =>
+    ECall(EIdent(n, _), ds, _) if !call_is_local(env, n) && call_is_builtin(tc, n) =>
       n == "ptr_null" || n == "c_fn_ptr" || ((n == "bytes_data_ptr" || n == "array_data_ptr" || n == "fixed_array_data_ptr") && ds.length() == 1 && match ds[0] {
         EIdent(bn, _) => env_lookup(env, bn) is Some(_)
         EField(x, _, _) | EIndex(x, _, _) => { let rn = uf_root(x); rn != "" && env_lookup(env, rn) is Some(_) }

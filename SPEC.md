@@ -1692,6 +1692,15 @@ bench "bench name" {
 - Evaluation: arguments (named ones included, also for trait-method calls) are evaluated left to right as written, then omitted default / optional arguments in parameter order;
   each default parameter expression is evaluated in the callee's package and generic context with only prior parameters (`0 .. p - 1`) in scope (never capturing caller locals);
   a `mut` argument's place is read at its position (the container and index of `a[i]`, or the object owning the field of `o.f`, are evaluated once, there, and the write-back targets that same element or field), and after the call returns every `mut` place is assigned the final value in argument order.
+  A call `f(x)` looks for `f` among the local variables that are functions, then among the top-level `let`s that are, then among the declared functions, then among the built-in ones, and last among the variants.
+  `Some`, `Ok` and `Err` come before a declared function of that name, a variant named `assert` before the built-in function, and `Map` and `StringBuilder` before everything.
+  The call passes over a variable of another type, here and in every check of what it runs: `let size = size(x); size(y)` calls the function twice.
+  Read as a value, `f` and `pkg::f` are the variable or top-level `let` of that name before the function, and either comes before the `None` of the language.
+  The call `pkg::f(x)` runs the function before the `let`.
+  In a call `Q::m(x)`, a type parameter named `Q` comes before everything else.
+  Then come a built-in function of that path (`Array::make`), a variant of an enum `Q`, what the package imported as `Q` declares, a function `fn Q::m` or a static method of an `impl` for `Q`, and last the method `m` of a trait `Q`.
+  A type or an import that is named `Strong` or `Weak` comes before the built-in `Strong::new` and `Weak::empty`.
+  Where an enum `Q` declares no `m` at all, the call is `E_UNKNOWN_VARIANT`, whatever is imported as `Q`.
   A local function value that is called is read before the arguments and runs after them, so none of them may `move` it: `g(eat(move g))` is `E_USE_AFTER_MOVE`.
 
 **ABI.** A `mut` parameter is passed as `l`: a pointer to a 64-bit value slot (uniform heap-slot encoding: `Int`/`UInt` as sign/zero-extended `l`, `Double` as `d` bits, objects as `PionObj*`) whose value is owned by the caller side.

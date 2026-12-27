@@ -1,0 +1,315 @@
+///|
+// What the code of a program calls. A name can be declared in several ways at once; each use of it must have the code
+// it has where only the declaration that it means is called so.
+
+///|
+/// The names: one that nothing but its declarations gives a meaning, and those of the language, each with a use of what
+/// the language has.
+let CC_NAMES : Array[(String, String)] = [
+  ("keep", ""),
+  ("ignore", "{ <N>(n); 1 }"),
+  ("black_box", "<N>(n) + 1"),
+  ("assert", "{ <N>(n > 0); 2 }"),
+  ("physical_equal", "(if <N>([n], [n]) { 3 } else { 4 })"),
+  ("Some", "(if <N>(n) is Some(k) { k } else { 5 })"),
+  ("Ok", "{ let r : Result[Int, Int] = <N>(n); if r is Ok(k) { k } else { 6 } }"),
+  ("Err", "{ let r : Result[Int, Int] = <N>(n); if r is Err(k) { k } else { 7 } }"),
+  ("None", "{ let o : Option[Int] = <N>; if o is Some(k) { k } else { 9 } }"),
+  ("Map", "{ let m : Map[Int, Int] = <N>([(n, 2)]); m.length() }"),
+  ("StringBuilder", "{ let b = <N>(); b.write_string(\"ab\"); b.length() }"),
+]
+
+///|
+/// What declares `<N>`, under a letter: the last two in a function.
+let CC_DECLS : Array[(String, String)] = [
+  ("T", "pub let <N> : (Int) -> Int = fn(x) { x + 2000 }\n"),
+  ("t", "pub let <N> : Int = 6\n"),
+  ("F", "pub fn <N>(x : Int) -> Int { x + 3000 }\n"),
+  ("X", "pub extern \"C\" fn <N>(x : Int) -> Int\n"),
+  ("V", "pub enum Vq { <N>(Int), Zz }\n"),
+  ("L", "let <N> = fn(x : Int) -> Int { x + 1000 }; "),
+  ("l", "let <N> = 5; "),
+]
+
+///|
+/// The letter of what the name means in a call or as a value, behind `path` or by itself, where `has` declares it: `*`
+/// for what the language has, and `""` for nothing.
+fn cc_means(name : String, has : String, call : Bool, path : String) -> String {
+  let order = if path != "" { if call { "FXTV" } else { "TtFX" } } else if !call { if name == "None" { "LlTtFX*" } else { "LlTtFX" } } else {
+    match name {
+      "None" => "LTFX"
+      "Map" | "StringBuilder" => "*"
+      "Some" | "Ok" | "Err" => "LT*"
+      // A variant comes before this one built-in function.
+      "assert" => "LTFXV*"
+      "keep" => "LTFXV"
+      _ => "LTFX*"
+    }
+  }
+  for i in 0..<order.length() {
+    let c = slice_str(order, i, i + 1)
+    if c == "*" || has.contains(c) { return c }
+  }
+  ""
+}
+
+///|
+/// A name with its declarations, called differently by what they are to a use of it.
+struct CcNames {
+  row : (String, String)
+  has : String
+  path : String
+  /// What a call means, what a value means, and the others.
+  call : String
+  read : String
+  other : String
+}
+
+///|
+/// The declarations that stand in a function, or those outside.
+fn CcNames::decls(self : CcNames, inside : Bool) -> String {
+  let call = cc_means(self.row.0, self.has, true, self.path)
+  let read = cc_means(self.row.0, self.has, false, self.path)
+  let out = StringBuilder::new()
+  for d in CC_DECLS {
+    if self.has.contains(d.0) && inside == (d.0 == "L" || d.0 == "l") {
+      out.write_string(d.1.replace("<N>", if d.0 == call { self.call } else if d.0 == read { self.read } else { self.other }))
+    }
+  }
+  out.to_string()
+}
+
+///|
+/// The name as a value, if it means a function: else some other one.
+fn CcNames::taken(self : CcNames) -> String {
+  let read = cc_means(self.row.0, self.has, false, self.path)
+  match read {
+    "L" | "T" | "F" | "X" => self.path + (if read == cc_means(self.row.0, self.has, true, self.path) { self.call } else { self.read })
+    _ => "fn(n) { n }"
+  }
+}
+
+///|
+/// An `Int` made of a call and a value of the name, from the number `n`.
+fn CcNames::uses(self : CcNames) -> String {
+  let call = cc_means(self.row.0, self.has, true, self.path)
+  let read = cc_means(self.row.0, self.has, false, self.path)
+  let called = match call {
+    "*" => self.row.1.replace("<N>", self.row.0)
+    "" => "0"
+    "V" => "(if <N>(n) is " + self.path + "Vq::Zz { 0 } else { 8 })"
+    _ => "<N>(n)"
+  }
+  let taken = match read {
+    "" => "0"
+    "*" => self.row.1.replace("<N>", self.row.0)
+    "l" | "t" => "<N>"
+    _ => "ap(<N>) + { let h = <N>; h(n) } + (if n > 0 { <N> } else { <N> })(n) + ([<N>][0])(n)"
+  }
+  called.replace("<N>", self.path + self.call) + " + " + taken.replace("<N>", self.path + (if read == call { self.call } else { self.read }))
+}
+
+///|
+let CC_HEAD : String = "#![allow_unsafe]\npub fn ap(f : (Int) -> Int) -> Int { f(-7) }\n"
+
+///|
+/// The code of the package `app`, which imports `up` unless that is empty.
+fn cc_code(up : String, app : String, release : Array[Bool]) -> String {
+  let deps : Array[ImportedPkg] = []
+  if up != "" {
+    let cr = check_source_files_with_imports("up", ["up.pion"], [up], [], true)
+    assert(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics) + "\n" + up)
+    deps.push(imported_pkg_new("up", cr.tc))
+  }
+  let cr = check_source_files_with_imports("app", ["main.pion"], [app], deps, true)
+  assert(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics) + "\n" + up + app)
+  let out = StringBuilder::new()
+  for r in release { out.write_string(emit_qbe_package_multi(cr.pkg, cr.tc, r, false, if up == "" { [] } else { ["up"] }).ssa) }
+  out.to_string()
+}
+
+///|
+/// `src` gives the same code when what the calls mean, what the values mean and the rest are called by names of their
+/// own, instead of `name`.
+fn cc_same(name : String, release : Array[Bool], src : (String, String, String) -> (String, String)) -> Unit {
+  let (up, app) = src(name, name, name)
+  let (up2, app2) = src("kq", "kr", "zq")
+  let got = cc_code(up, app, release)
+  let want = cc_code(up2, app2, release).replace("kq", name).replace("kr", name).replace("zq", name)
+  assert(got == want, up + app + got + "\nis not\n" + up2 + app2 + want)
+}
+
+///|
+/// Every set of declarations of `name`: local ones, if `inside`, and others.
+fn cc_sets(name : String, inside : Bool) -> Array[String] {
+  let of_lang = name == "Map" || name == "StringBuilder" || name == "Some" || name == "Ok" || name == "Err" || name == "None"
+  let out : Array[String] = []
+  for a in (if inside { ["", "L", "l"] } else { [""] }) {
+    for b in ["", "T", "t"] {
+      for c in ["", "F", "X"] {
+        for d in (if of_lang { [""] } else { ["", "V"] }) { out.push(a + b + c + d) }
+      }
+    }
+  }
+  out
+}
+
+///|
+test "names: a use of a name has the code of what it means" {
+  for row in CC_NAMES {
+    for has in cc_sets(row.0, true) {
+      cc_same(row.0, [false, true], fn(call, read, other) {
+        let names = CcNames::{ row, has, path: "", call, read, other }
+        ("", CC_HEAD + names.decls(false) + "pub fn run(n : Int) -> Int { " + names.decls(true) + names.uses() + " }\n")
+      })
+    }
+  }
+}
+
+///|
+/// What the package that uses `up` declares under the name itself.
+let CC_OWN : Array[String] = ["", "LF", "lT", "t", "V"]
+
+///|
+test "names: a path has the code of what the other package has" {
+  for row in CC_NAMES {
+    let sets = cc_sets(row.0, false)
+    for has in sets {
+      if has == "" { continue }
+      for own in CC_OWN {
+        if own == "V" && !sets.contains("V") { continue }
+        cc_same(row.0, [false, true], fn(call, read, other) {
+          let names = CcNames::{ row, has, path: "up::", call, read, other }
+          let mine = CcNames::{ ..names, has: own, call: other, read: other }
+          ("#![allow_unsafe]\n" + names.decls(false), "import \"up\"\n" + CC_HEAD + mine.decls(false) + "pub fn run(n : Int) -> Int { " + mine.decls(true) + names.uses() + " }\n")
+        })
+      }
+    }
+  }
+}
+
+///|
+test "names: code of another package means what it means there" {
+  for row in CC_NAMES {
+    let sets = cc_sets(row.0, false)
+    for has in sets {
+      for own in CC_OWN {
+        if own == "V" && !sets.contains("V") { continue }
+        // Where a variant has the name of a built-in function, more is compiled into other functions.
+        cc_same(row.0, if has.contains("V") { [false] } else { [false, true] }, fn(call, read, other) {
+          let names = CcNames::{ row, has, path: "", call, read, other }
+          let mine = CcNames::{ ..names, has: own, call: other, read: other }
+          let uses = names.uses()
+          (CC_HEAD + names.decls(false) + "pub fn arg(n : Int, k~ : Int = " + uses + ") -> Int { n + k }\npub fn gen[Q](_q : Q, n : Int) -> Int { " + uses + " }\n" +
+            "pub fn clo[Q](_q : Q, n : Int, k~ : (Int) -> Int = fn(n) { " + uses + " }) -> Int { k(n) }\npub fn itself(n : Int, k~ : (Int) -> Int = " + names.taken() + ") -> Int { k(n) }\n",
+            "import \"up\"\n" + mine.decls(false) + "pub fn run(n : Int) -> Int { " + mine.decls(true) + "up::arg(n) + up::gen(\"\", n) + up::clo(\"\", n) + up::itself(n) }\n")
+        })
+      }
+    }
+  }
+}
+
+///|
+/// The two names of a path: one that the language does not know, and those it does, each with a use of what it has.
+let CC_PATHS : Array[(String, String, String)] = [
+  ("Qt", "mk", ""),
+  ("Option", "Some", "(if <Q>::<M>(n) is Some(k) { k } else { 5 })"),
+  ("Array", "make", "<Q>::<M>(2, n).length()"),
+  ("Bytes", "new", "<Q>::<M>(n).length()"),
+  ("Strong", "new", "<Q>::<M>([n]).get().length()"),
+]
+
+///|
+/// What declares `<Q>::<M>`, or one of its names, under a letter. The last ones stand in the package that is imported as `<Q>`.
+let CC_PATH_DECLS : Array[(String, String)] = [
+  ("s", "struct <Q> { a : Int }\n"),
+  ("e", "enum <Q> { Ab(Int), Zz }\n"),
+  ("E", "enum <Q> { <M>(Int), Zz }\n"),
+  ("G", "fn <Q>::<M>(n : Int) -> Int { n + 100 }\n"),
+  ("I", "impl Mk for <Q> { fn <M>(n : Int) -> Int { n + 200 } }\n"),
+  ("R", "trait <Q> { fn <M>(self : Self) -> Int }\nimpl <Q> for Int { fn <M>(self : Self) -> Int { self + 300 } }\n"),
+  ("F", "pub fn <M>(n : Int) -> Int { n + 400 }\n"),
+  ("X", "pub extern \"C\" fn <M>(n : Int) -> Int\n"),
+  ("T", "pub let <M> : (Int) -> Int = fn(n) { n + 500 }\n"),
+  ("V", "pub enum Vq { <M>(Int), Zz }\n"),
+]
+
+///|
+fn cc_path_src(q : String, m : String, has : String, means : String, lang : String) -> (String, String) {
+  let put = fn(s : String) -> String { s.replace("<Q>", q).replace("<M>", m) }
+  let up = StringBuilder::new()
+  let app = StringBuilder::new()
+  for d in CC_PATH_DECLS {
+    if has.contains(d.0) { (if "FXTV".contains(d.0) { up } else { app }).write_string(put(d.1)) }
+  }
+  let imported = has.contains("0") || up.length() > 0
+  let use = match means {
+    "*" => lang
+    "E" | "V" => "sink(<Q>::<M>(n))"
+    _ => "<Q>::<M>(n)"
+  }
+  let head = "#![allow_unsafe]\n" + (if imported { "import \"up\" as <Q>\n" } else { "" }) + "trait Mk { fn <M>(n : Int) -> Int }\nimpl Mk for Int { fn <M>(n : Int) -> Int { n + 600 } }\nfn sink[A](a : A) -> Int { ignore(a); 7 }\n"
+  let run = if has.contains("P") { "fn run[<Q> : Mk](_q : <Q>, n : Int) -> Int { " + use + " }\npub fn go(n : Int) -> Int { run(1, n) }\n" } else { "fn run(n : Int) -> Int { " + use + " }\npub fn go(n : Int) -> Int { run(n) }\n" }
+  (if imported { "#![allow_unsafe]\n" + up.to_string() + "pub fn none() -> Int { 1 }\n" } else { "" }, put(head) + app.to_string() + put(run))
+}
+
+///|
+/// The letter of what `<Q>::<M>(…)` runs, `*` for what the language has, and `""` where that is an error.
+fn cc_path_means(q : String, has : String) -> String {
+  let of = fn(order : String) -> String {
+    for i in 0..<order.length() {
+      let c = slice_str(order, i, i + 1)
+      if has.contains(c) { return c }
+    }
+    ""
+  }
+  if has.contains("P") { return "P" }
+  // Only before `Strong` and `Weak` come a type and an import of that name.
+  if q != "Qt" && (q != "Strong" || of("seE0FXTV") == "") { return "*" }
+  // An enum has the variants and functions that it declares.
+  if has.contains("e") && of("GI") == "" { return "" }
+  of("EFXTVGIR")
+}
+
+///|
+/// The functions `go` and `run` in `ssa`.
+fn cc_run(ssa : String) -> String {
+  let out = StringBuilder::new()
+  let mut at = p18_find_from(ssa, "function ", 0)
+  while at >= 0 {
+    let end = p18_find_from(ssa, "\n}", at)
+    let name = slice_str(ssa, at, p18_find_from(ssa, "(", at))
+    if name.contains("_fn_go") || name.contains("_fn_run") { out.write_string(slice_str(ssa, at, end)) }
+    at = p18_find_from(ssa, "function ", end)
+  }
+  // An instance has another symbol where its body could use a lock.
+  out.to_string().replace("__mono__ZG_", "__mono_")
+}
+
+///|
+test "names: a path call has the code of what comes first" {
+  for row in CC_PATHS {
+    let (q, m, lang) = row
+    // A name of the language's other than `Strong` and `Weak` cannot be that of a type.
+    for own in (if lang == "" || q == "Strong" { ["", "s", "e", "E", "sG", "eG", "EG", "sI", "eI", "sGI", "R"] } else { ["", "R"] }) {
+      for up in ["", "0", "F", "X", "T", "V", "FT", "XV"] {
+        for p in ["", "P"] {
+          let means = cc_path_means(q, p + own + up)
+          let (dep, app) = cc_path_src(q, m, p + own + up, means, lang)
+          if means == "" {
+            let got = cn_errors_with(dep, app)
+            assert(got.contains("E_UNKNOWN_VARIANT:") == own.contains("e") && got != "", got + "for\n" + app)
+            continue
+          }
+          // By itself: a function needs its type.
+          let alone = if means == "*" { "" } else if means == "G" || means == "I" { slice_str(own, 0, 1) + means } else { means }
+          let plain = if means == "*" { q } else { "K" + slice_str(q, 1, q.length()) }
+          let (dep2, app2) = cc_path_src(plain, m, alone, means, lang)
+          let got = cc_run(cc_code(dep, app, [false, true]))
+          let want = cc_run(cc_code(dep2, app2, [false, true])).replace(plain, q)
+          assert(got == want, dep + app + got + "\nis not\n" + dep2 + app2 + want)
+        }
+      }
+    }
+  }
+}
