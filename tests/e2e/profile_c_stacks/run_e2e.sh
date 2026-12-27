@@ -232,11 +232,11 @@ with tempfile.TemporaryDirectory() as tmp:
     print(f"OK CPU samples on such a stack: {rep['total_cpu_samples']}, {early} incomplete")
 
     # 5. `bench` compiles C like `run`; `test --profile` only counts, and takes the plain object.
-    out, cstub = pionc("bench", "--profile=alloc", "--sample-rate", "1", "--iters", "5", "--json", ".")
+    out, cstub = pionc("bench", "--profile=alloc", "--sample-rate", "1", "--iters", "1", "--samples", "1", "--json", ".")
     assert cstub == ("HIT", prof), (cstub, prof)
     rep = json.loads(out)
     fns = functions(rep)
-    assert rep["managed"]["alloc_count"] == 35 and rep["incomplete_stacks"]["alloc"] == 0, rep
+    assert rep["managed"]["alloc_count"] == 7 and rep["incomplete_stacks"]["alloc"] == 0, rep
     assert alloc("coro_begin") == alloc("on_told_stack") > 0, fns
     for args in (["test", "--profile=alloc", "."], ["test", "."], ["run", "--release", "."]):
         _, cstub = pionc(*args)

@@ -44,10 +44,11 @@ void pion_prof_thread_init(void);
  * new stack, before anybody may free the one that was left or run on it. In between
  * both count, so a sample in the middle of a switch has its callers too.
  *
- * [lo, hi) is the stack the thread goes to; NULL, NULL is the one it began on. *old_lo and
- * *old_hi (each may be NULL) get the one it is on, in the same way, to be given to the
- * switch back. The first function on a stack [lo, hi) must be entered with a frame
- * pointer of 0: a walk that ends with it is whole, and any other counts as incomplete.
+ * [lo, hi) is the stack the thread goes to; NULL, NULL is the one it began on, and so are
+ * the bounds of that one. *old_lo and *old_hi (each may be NULL) get the one it is on,
+ * NULL, NULL for the one it began on, to be given to the switch back. The first function
+ * on a stack [lo, hi) must be entered with a frame pointer of 0: a walk that ends with it
+ * is whole, and any other counts as incomplete.
  *
  * They do nothing while nothing is profiled, nor on Windows. Only the profiling runtime
  * has them, so a call stands in an #ifdef PION_PROF: `pionc build|run|bench --profile`
