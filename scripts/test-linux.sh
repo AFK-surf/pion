@@ -1193,6 +1193,8 @@ PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p85_bytes_bce/run_e2e.sh" "$PIONC"  # 
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p110_fnval_flat_and_is_shadow/run_e2e.sh" "$PIONC"  # shard 1
 # `[link.dep.<pkg>]` cc_flags for a dependency's c_sources (common / <os> / <target>, consumer-relative -I, transitive), one shared CAS with no cross-talk, `pionc test -p` with no sibling leak.
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/dep_cc_flags/run_e2e.sh" "$PIONC"  # shard 0
+# C whose own variables take more than the guard below a stack stops at that guard (C and C++ of the root package, a dependency, `[link.test]`; dev and `--release`), unless `cc_flags` turn it off.
+PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/c_stack_guard/run_e2e.sh" "$PIONC"  # shard 1
 # C of packages under `--profile`: callers behind a C function, a stack that C switches to (with all its callers if C tells of it, else counted as incomplete), and C objects with cache keys of their own.
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/profile_c_stacks/run_e2e.sh" "$PIONC"  # shard 1
 # Toolchain-bundled precompiled std C objects: empty-cache PREBUILT hit (0 cc -c) and silent fallback on env/flag/source/header/object mismatch.

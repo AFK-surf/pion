@@ -6842,6 +6842,47 @@ fn drv_cstub_push_default_unwind(
 }
 
 ///|
+/// Compiles C so that a function stops at the guard below its stack however
+/// much its own variables take (SPEC.md §6). Else it moves the stack pointer
+/// past the guard in one step and writes into whatever lies there. With
+/// `-fstack-clash-protection` it touches a large frame page by page. Linux and
+/// Android only: for macOS, iOS devices and Windows the compilers do the like
+/// by themselves. The flag comes before the package's own, so
+/// `-fno-stack-clash-protection` there turns it off. A compiler that does not
+/// know it for the target gets none, since it would fail or call the flag
+/// unused: GCC before 8, Clang before 11 (ARM64: 18, RISC-V: 20). Nor does
+/// assembly, or C with `-fstack-check`, which GCC would drop for it.
+fn drv_cstub_push_stack_probes(
+  world : World,
+  eff_cc_flags : Array[String],
+  src_path : String,
+  compiler : String,
+  qbe_target : String,
+  family : String,
+  major : Int,
+  user_cc_flags : Array[String],
+) -> Unit {
+  let os = drv_target_os(qbe_target)
+  if (os != "linux" && os != "android") || drv_ends_with(src_path, ".s") || drv_ends_with(src_path, ".S") {
+    return
+  }
+  let known = match family {
+    "gcc" => major >= 8
+    "clang" => major >= (match qbe_target { "arm64" | "android_arm64" => 18, "rv64" => 20, _ => 11 })
+    _ => drv_is_zig_cc(world, compiler)
+  }
+  if !known {
+    return
+  }
+  for f in user_cc_flags {
+    if drv_starts_with(f, "-fstack-check") {
+      return
+    }
+  }
+  eff_cc_flags.push("-fstack-clash-protection")
+}
+
+///|
 /// What `build`, `run` and `bench` add to a package's `cc_flags` under
 /// `--profile` (SPEC.md §4.3). Behind a C function a walk goes on only if that
 /// kept a frame pointer (on ARM64 a leaf needs a flag of its own), and C that
@@ -6993,6 +7034,7 @@ fn drv_cstub_queue_group(
       eff_cc_flags.push(base_cc_flags[efi])
       efi = efi + 1
     }
+    drv_cstub_push_stack_probes(world, eff_cc_flags, src_path, compiler, qbe_target, family, major, user_cc_flags)
     drv_cstub_push_default_opt(world, eff_cc_flags, release, user_has_opt, compiler)
     efi = 0
     while efi < user_cc_flags.length() {

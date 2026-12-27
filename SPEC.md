@@ -394,7 +394,8 @@ This spec is the **single source of truth** shared by `runtime/`, `vendor/qbe/`,
      Of the Windows targets only `amd64_win` with the MinGW ABI gets them (the Linux pair), because GNU ld keeps every function that has a `.pdata` entry, used or not;
      the MSVC ABI and `arm64_win` keep `.pdata` / `.xdata` for SEH.
      A MinGW package whose C functions must be unwound through (a crash handler's stack, a C++ exception or a `longjmp` across them) sets `cc_flags = ["-funwind-tables"]`.
-     The flag is part of each C object's cache key.
+     On Linux and Android every compile of C, in dev builds too, gets `-fstack-clash-protection`, so that a function with very large variables stops at the guard below its stack (§6).
+     Each of these flags is part of the C object's cache key.
    - **Release backend** (`--release`): the same embedded QBE pipeline (no LLVM, no separate optimizing toolchain) with release-mode IL, stripping `debug_assert`.
    - **Encapsulation, field mutability, enum methods & scoped testing**:
      - Struct fields are immutable by default unless declared `mut`; assigning (`=` / `+=` / etc.) or taking a `mut` argument of a non-`mut` struct field is a type error (`E_TYPE_MISMATCH`).
@@ -4182,6 +4183,13 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
     default optimization is chosen per source using that source's selected driver (`$CXX` / `c++` for `.cc`/`.cpp`/`.mm`, `$CC` / `cc` for `.c`/`.m`), so mixed `CC`/`CXX` pairs never pass MSVC `/O1` to a GNU-style C++ driver.
     Those same `--release` and dependency compiles also pass plain C (`.c`, never C++ / ObjC++) the runtime's target unwind-table flags (`scripts/build-runtime.sh`: Linux and MinGW `amd64_win` `-fno-unwind-tables -fno-asynchronous-unwind-tables`, macOS `-fno-asynchronous-unwind-tables`), except when the source's driver executable is `cl.exe` / `clang-cl`, on MSVC ABI Windows or `arm64_win`, on targets outside the runtime table (iOS, Android), or when effective `cc_flags` mention `unwind-tables` or a flag starting with `-fsanitize`.
     Dev builds of the root package, standalone local packages under `pionc test` (no consumer in another selected package's test closure), and all `[link.test] c_sources` add neither default.
+    On Linux and Android every source but assembly (`.s`, `.S`) gets `-fstack-clash-protection` in front of the effective `cc_flags`, in every mode, dependencies and `[link.test] c_sources` included.
+    A function whose own variables do not fit into the rest of its stack then stops at the guard below it with a signal, as any other overflow does, however large they are, instead of stepping over that guard and writing into memory of somebody else.
+    This adds a few instructions for each page of variables and for each array of variable length; functions without either stay nearly as they were.
+    The flag is left out where the compiler does not know it for the target (GCC before 8, Clang before 11, on ARM64 before 18, on RISC-V before 20) and when the effective `cc_flags` have a `-fstack-check` flag, since GCC takes one of the two;
+    `cc_flags = ["-fno-stack-clash-protection"]` turns it off.
+    GCC for ARM64 counts on a guard of 64 KiB, which glibc gives every thread, and GCC for RISC-V before 15 checks only `alloca` and arrays of variable length.
+    For macOS and iOS devices Apple's Clang does the like by itself (`___chkstk_darwin`), for Windows every compiler does (`__chkstk`, `___chkstk_ms`); nothing does for the iOS simulator.
     `pionc build|run|bench --profile` adds frame pointers and `-DPION_PROF=1` behind the effective `cc_flags` (§4.3).
     Because dependency packages share those defaults across dev and `--release`, they hit the same `cstub` CAS object without recompiling when switching modes, provided the remaining cache inputs match and the object is cacheable.
     Objects are written atomically to `$PION_CACHE_DIR/obj/cstub_<final_key>.o` (LRU-tracked,
