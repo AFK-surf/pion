@@ -31,14 +31,16 @@ extern void pion_rc_dec(void *p);
 
 static pthread_mutex_t g_bm_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_bm_cv = PTHREAD_COND_INITIALIZER;
-static int64_t g_bm_buf[16];
+static pthread_cond_t g_bm_space = PTHREAD_COND_INITIALIZER;
+static int64_t g_bm_buf[64];
 static int g_bm_head, g_bm_count;
 
 int64_t via_c_bsend(int64_t ctx, void *ch, int64_t v) {
   (void)ch;
   pthread_mutex_lock(&g_bm_mu);
+  while (g_bm_count == 64) pthread_cond_wait(&g_bm_space, &g_bm_mu);
   if (ctx & 1) pion_rc_inc((void *)v);
-  g_bm_buf[(g_bm_head + g_bm_count++) % 16] = v;
+  g_bm_buf[(g_bm_head + g_bm_count++) % 64] = v;
   pthread_cond_signal(&g_bm_cv);
   pthread_mutex_unlock(&g_bm_mu);
   return 0;
@@ -50,8 +52,9 @@ int64_t via_c_brecv(int64_t ctx, void *ch, int64_t *out) {
   pthread_mutex_lock(&g_bm_mu);
   while (g_bm_count == 0) pthread_cond_wait(&g_bm_cv, &g_bm_mu);
   *out = g_bm_buf[g_bm_head];
-  g_bm_head = (g_bm_head + 1) % 16;
+  g_bm_head = (g_bm_head + 1) % 64;
   g_bm_count--;
+  pthread_cond_signal(&g_bm_space);
   pthread_mutex_unlock(&g_bm_mu);
   return 0;
 }
@@ -242,6 +245,135 @@ impl ViaSource for ViaPort {
   }
 }
 
+val struct Small4 {
+  a : Byte
+  b : Byte
+}
+
+fn recv_small4_ret(ch : Channel[Small4], ctx : Int64) -> Result[Option[Small4], Int64] {
+  match unsafe { ch.recv_via(c_fn_ptr(vialib::ext_recv), ctx) } {
+    Ok(v) => Ok(Some(v))
+    Err(ms) => if ms == -7L { Ok(None) } else { Err(ms) }
+  }
+}
+
+enum Color {
+  Red
+  Green
+  Blue
+}
+
+enum MsgKind {
+  Empty
+  Ping
+  Data(Int)
+}
+
+fn recv_str_ret(ch : Channel[String], ctx : Int64) -> Result[Option[String], String] {
+  match unsafe { ch.recv_via(c_fn_ptr(vialib::ext_recv), ctx) } {
+    Ok(s) => Ok(Some(s))
+    Err(ms) => if ms == -7L { Ok(None) } else { Err("str-err-" + ms.to_string()) }
+  }
+}
+
+fn recv_int_ret(ch : Channel[Int], ctx : Int64) -> Result[Option[Int], String] {
+  match unsafe { ch.recv_via(c_fn_ptr(vialib::ext_recv), ctx) } {
+    Ok(v) => Ok(Some(v))
+    Err(ms) => if ms == -7L { Ok(None) } else { Err("int-err-" + ms.to_string()) }
+  }
+}
+
+fn recv_str_inline_err(ch : Channel[String], ctx : Int64) -> Int {
+  let r : Result[Option[String], String] = match unsafe { ch.recv_via(c_fn_ptr(vialib::ext_recv), ctx) } {
+    Ok(s) => Ok(Some(s))
+    Err(ms) => if ms == -7L { Ok(None) } else { Err("inline-err-" + ms.to_string()) }
+  }
+  match r {
+    Ok(Some(s)) => s.length()
+    Ok(None) => -100
+    Err(e) => e.length()
+  }
+}
+
+fn recv_int_inline_err(ch : Channel[Int], ctx : Int64) -> Int {
+  let r : Result[Option[Int], String] = match unsafe { ch.recv_via(c_fn_ptr(vialib::ext_recv), ctx) } {
+    Ok(v) => Ok(Some(v))
+    Err(ms) => if ms == -7L { Ok(None) } else { Err("ierr-" + ms.to_string()) }
+  }
+  match r {
+    Ok(Some(v)) => v
+    Ok(None) => -100
+    Err(e) => e.length()
+  }
+}
+
+fn recv_str_take_ret(io : vialib::Io, ch : Channel[String]) -> Result[Option[String], Int64] {
+  io.take(ch)
+}
+
+fn recv_bool_ret(ch : Channel[Bool], ctx : Int64) -> Result[Option[Bool], Int64] {
+  match unsafe { ch.recv_via(c_fn_ptr(vialib::ext_recv), ctx) } {
+    Ok(v) => Ok(Some(v))
+    Err(ms) => if ms == -7L { Ok(None) } else { Err(ms) }
+  }
+}
+
+fn recv_float_ret(ch : Channel[Float], ctx : Int64) -> Result[Option[Float], Int64] {
+  match unsafe { ch.recv_via(c_fn_ptr(vialib::ext_recv), ctx) } {
+    Ok(v) => Ok(Some(v))
+    Err(ms) => if ms == -7L { Ok(None) } else { Err(ms) }
+  }
+}
+
+fn recv_uint_ret(ch : Channel[UInt], ctx : Int64) -> Result[Option[UInt], Int64] {
+  match unsafe { ch.recv_via(c_fn_ptr(vialib::ext_recv), ctx) } {
+    Ok(v) => Ok(Some(v))
+    Err(ms) => if ms == -7L { Ok(None) } else { Err(ms) }
+  }
+}
+
+fn recv_byte_ret(ch : Channel[Byte], ctx : Int64) -> Result[Option[Byte], Int64] {
+  match unsafe { ch.recv_via(c_fn_ptr(vialib::ext_recv), ctx) } {
+    Ok(v) => Ok(Some(v))
+    Err(ms) => if ms == -7L { Ok(None) } else { Err(ms) }
+  }
+}
+
+fn recv_i8_ret(ch : Channel[Int8], ctx : Int64) -> Result[Option[Int8], Int64] {
+  match unsafe { ch.recv_via(c_fn_ptr(vialib::ext_recv), ctx) } {
+    Ok(v) => Ok(Some(v))
+    Err(ms) => if ms == -7L { Ok(None) } else { Err(ms) }
+  }
+}
+
+fn recv_char_ret(ch : Channel[Char], ctx : Int64) -> Result[Option[Char], Int64] {
+  match unsafe { ch.recv_via(c_fn_ptr(vialib::ext_recv), ctx) } {
+    Ok(v) => Ok(Some(v))
+    Err(ms) => if ms == -7L { Ok(None) } else { Err(ms) }
+  }
+}
+
+fn recv_kind_ret(ch : Channel[MsgKind], ctx : Int64) -> Result[Option[MsgKind], Int64] {
+  match unsafe { ch.recv_via(c_fn_ptr(vialib::ext_recv), ctx) } {
+    Ok(v) => Ok(Some(v))
+    Err(ms) => if ms == -7L { Ok(None) } else { Err(ms) }
+  }
+}
+
+fn recv_color_ret(ch : Channel[Color], ctx : Int64) -> Result[Option[Color], Int64] {
+  match unsafe { ch.recv_via(c_fn_ptr(vialib::ext_recv), ctx) } {
+    Ok(v) => Ok(Some(v))
+    Err(ms) => if ms == -7L { Ok(None) } else { Err(ms) }
+  }
+}
+
+fn take_str_mt(ch : Channel[String]) -> Result[Option[String], Int64] {
+  match unsafe { ch.recv_via(c_fn_ptr(vialib::ext_brecv), 1L) } {
+    Ok(s) => Ok(Some(s))
+    Err(ms) => Err(ms)
+  }
+}
+
 pub fn main(w : World) -> Int {
   unsafe { vialib::via_reset(0, 0) }
   unsafe { vialib::via_reset(1, 1) }
@@ -349,6 +481,135 @@ pub fn main(w : World) -> Int {
   let nlen = 12345.to_string().length()
   let ctx_m = match nlen { 0 => 2L; _ => 3L }
   check(unsafe { ci64.send_via(c_fn_ptr(vialib::ext_echo), ctx_m, if nlen > 99 { 1L } else { 7L }) } == 307L, "if/match args")
+
+  // 7. 1-word Option[T] fusion: String (null-niche, RC), Int/UInt/Bool/Byte/Int8/Char/Float (packed),
+  //    RC Err(String), non-niche non-unit enum, unit enum fallback, inline loops, borrow->owned push.
+  unsafe { vialib::via_reset(0, 0) }
+  unsafe { vialib::via_reset(1, 1) }
+  let io_s = vialib::Io::{ raw: 1L }
+  let saved_s : Array[String] = []
+  let mut s_i = 0
+  while s_i < 16 {
+    let payload = "fused-" + s_i.to_string() + "-msg"
+    check(io_s.put(cs, payload) is Ok(_), "fused put str")
+    s_i = s_i + 1
+  }
+  let mut s_acc = 0
+  let mut s_cnt = 0
+  while s_cnt < 16 && io_s.take(cs) is Ok(Some(got)) {
+    s_acc = s_acc + got.length()
+    if s_cnt % 4 == 0 { saved_s.push(got) }
+    s_cnt = s_cnt + 1
+  }
+  check(s_cnt == 16 && s_acc > 160 && saved_s.length() == 4, "fused str loop")
+  check(saved_s[0] == "fused-0-msg" && saved_s[3] == "fused-12-msg", "fused str saved")
+  check(match recv_str_take_ret(io_s, cs) { Err(rc) => rc == -7L; _ => false }, "fused str take_ret -7")
+  check(match recv_str_ret(cs, 1L) { Ok(None) => true; _ => false }, "str ret Ok(None)")
+  unsafe { vialib::via_set_force_rc(1, 42L) }
+  check(match recv_str_ret(cs, 1L) { Err(e) => e == "str-err-42"; _ => false }, "str ret Err(String)")
+  check(recv_str_inline_err(cs, 1L) == 13, "str inline Err(String)")
+  unsafe { vialib::via_set_force_rc(1, 0L) }
+  check(recv_str_inline_err(cs, 1L) == -100, "str inline Ok(None)")
+  let s_one = "ret-one-" + 777.to_string()
+  check(unsafe { cs.send_via(c_fn_ptr(vialib::ext_send), 1L, s_one) } == 0L, "str ret send")
+  check(match recv_str_ret(cs, 1L) { Ok(Some(got)) => got == "ret-one-777"; _ => false }, "str ret Ok(Some)")
+  check(unsafe { cs.send_via(c_fn_ptr(vialib::ext_send), 1L, "inl-str-" + 888.to_string()) } == 0L, "str inl send")
+  check(recv_str_inline_err(cs, 1L) == 11, "str inline Ok(Some)")
+
+  // Int (including 0, -1, INT_MIN, INT_MAX) in ret, inline, and Io::take loop
+  let int_vals : Array[Int] = [0, -1, -2147483648, 2147483647, 42]
+  for iv in int_vals {
+    check(io.put(ci, iv) is Ok(_), "put int")
+  }
+  let mut iv_idx = 0
+  while iv_idx < int_vals.length() && io.take(ci) is Ok(Some(gv)) {
+    check(gv == int_vals[iv_idx], "fused int loop val")
+    iv_idx = iv_idx + 1
+  }
+  check(iv_idx == int_vals.length(), "fused int loop count")
+  check(match recv_int_ret(ci, 0L) { Ok(None) => true; _ => false }, "int ret Ok(None)")
+  unsafe { vialib::via_set_force_rc(0, 99L) }
+  check(match recv_int_ret(ci, 0L) { Err(e) => e == "int-err-99"; _ => false }, "int ret Err(String)")
+  check(recv_int_inline_err(ci, 0L) == 7, "int inline Err(String)")
+  unsafe { vialib::via_set_force_rc(0, 0L) }
+  check(recv_int_inline_err(ci, 0L) == -100, "int inline Ok(None)")
+  check(unsafe { ci.send_via(c_fn_ptr(vialib::ext_send), 0L, -2147483648) } == 0L, "int min send")
+  check(match recv_int_ret(ci, 0L) { Ok(Some(v)) => v == -2147483648; _ => false }, "int min ret")
+  check(unsafe { ci.send_via(c_fn_ptr(vialib::ext_send), 0L, -1) } == 0L, "int -1 send")
+  check(recv_int_inline_err(ci, 0L) == -1, "int -1 inline")
+
+  // UInt, Bool, Byte, Int8, Char, Float
+  let cu32 : Channel[UInt] = Channel::new(4)
+  check(unsafe { cu32.send_via(c_fn_ptr(vialib::ext_send), 0L, 4294967295U) } == 0L, "send uint max")
+  check(match recv_uint_ret(cu32, 0L) { Ok(Some(v)) => v == 4294967295U; _ => false }, "recv uint max")
+  let cb : Channel[Bool] = Channel::new(4)
+  check(unsafe { cb.send_via(c_fn_ptr(vialib::ext_send), 0L, false) } == 0L, "send false")
+  check(match recv_bool_ret(cb, 0L) { Ok(Some(false)) => true; _ => false }, "recv false")
+  check(unsafe { cb.send_via(c_fn_ptr(vialib::ext_send), 0L, true) } == 0L, "send true")
+  check(match recv_bool_ret(cb, 0L) { Ok(Some(true)) => true; _ => false }, "recv true")
+  check(match recv_bool_ret(cb, 0L) { Ok(None) => true; _ => false }, "recv bool none")
+  let cby : Channel[Byte] = Channel::new(4)
+  check(unsafe { cby.send_via(c_fn_ptr(vialib::ext_send), 0L, (255).to_byte()) } == 0L, "send byte 255")
+  check(match recv_byte_ret(cby, 0L) { Ok(Some(v)) => v.to_int() == 255; _ => false }, "recv byte 255")
+  let ci8 : Channel[Int8] = Channel::new(4)
+  check(unsafe { ci8.send_via(c_fn_ptr(vialib::ext_send), 0L, (-128).to_int8()) } == 0L, "send i8 -128")
+  check(match recv_i8_ret(ci8, 0L) { Ok(Some(v)) => v.to_int() == -128; _ => false }, "recv i8 -128")
+  let cch : Channel[Char] = Channel::new(4)
+  check(unsafe { cch.send_via(c_fn_ptr(vialib::ext_send), 0L, 'Z') } == 0L, "send char")
+  check(match recv_char_ret(cch, 0L) { Ok(Some(v)) => v == 'Z'; _ => false }, "recv char")
+  let cf : Channel[Float] = Channel::new(4)
+  let fval : Float = (3.25).to_float()
+  check(unsafe { cf.send_via(c_fn_ptr(vialib::ext_send), 0L, fval) } == 0L, "send float")
+  check(match recv_float_ret(cf, 0L) { Ok(Some(v)) => v == fval; _ => false }, "recv float")
+  check(io.put(cf, (-12.5).to_float()) is Ok(_), "put float loop")
+  check(match io.take(cf) { Ok(Some(v)) => v == (-12.5).to_float(); _ => false }, "take float loop")
+  let cs4 : Channel[Small4] = Channel::new(4)
+  check(unsafe { cs4.send_via(c_fn_ptr(vialib::ext_send), 0L, Small4::{ a: (13).to_byte(), b: (251).to_byte() }) } == 0L, "send small4")
+  check(match recv_small4_ret(cs4, 0L) { Ok(Some(v)) => v.a.to_int() == 13 && v.b.to_int() == 251; _ => false }, "recv small4")
+  check(match recv_small4_ret(cs4, 0L) { Ok(None) => true; _ => false }, "recv small4 none")
+
+  // Non-niche non-unit enum (mode 0) & unit-only enum (excluded fallback)
+  let ck : Channel[MsgKind] = Channel::new(4)
+  check(unsafe { ck.send_via(c_fn_ptr(vialib::ext_send), 1L, MsgKind::Ping) } == 0L, "send enum unit var")
+  check(match recv_kind_ret(ck, 1L) { Ok(Some(MsgKind::Ping)) => true; _ => false }, "recv enum unit var")
+  check(unsafe { ck.send_via(c_fn_ptr(vialib::ext_send), 1L, MsgKind::Data(77)) } == 0L, "send enum data var")
+  check(match recv_kind_ret(ck, 1L) { Ok(Some(MsgKind::Data(77))) => true; _ => false }, "recv enum data var")
+  check(match recv_kind_ret(ck, 1L) { Ok(None) => true; _ => false }, "recv enum none")
+  let cc : Channel[Color] = Channel::new(4)
+  check(unsafe { cc.send_via(c_fn_ptr(vialib::ext_send), 0L, Color::Green) } == 0L, "send unit enum")
+  check(match recv_color_ret(cc, 0L) { Ok(Some(Color::Green)) => true; _ => false }, "recv unit enum")
+  check(match recv_color_ret(cc, 0L) { Ok(None) => true; _ => false }, "recv unit enum none")
+
+  // High-concurrency two-thread Channel[String] send_via / fused recv_via (both ret & inline)
+  let cmt : Channel[String] = Channel::new(4)
+  let mt_done : Channel[Int] = Channel::new(4)
+  scope(w, fn(s : Scope) {
+    spawn(s, fn() {
+      let mut got_n = 0
+      let mut len_sum = 0
+      while got_n < 1000 && take_str_mt(cmt) is Ok(Some(msg)) {
+        len_sum = len_sum + msg.length()
+        got_n = got_n + 1
+      }
+      while got_n < 2000 && (match unsafe { cmt.recv_via(c_fn_ptr(vialib::ext_brecv), 1L) } {
+        Ok(m) => Ok(Some(m))
+        Err(ms) => Err(ms)
+      }) is Ok(Some(msg2)) {
+        len_sum = len_sum + msg2.length()
+        got_n = got_n + 1
+      }
+      let _ = mt_done.send(if got_n == 2000 { len_sum } else { -got_n })
+    })
+    let mut k2 = 0
+    let mut exp_sum = 0
+    while k2 < 2000 {
+      let m = "mt-" + k2.to_string() + "-payload"
+      exp_sum = exp_sum + m.length()
+      check(unsafe { cmt.send_via(c_fn_ptr(vialib::ext_bsend), 1L, m) } == 0L, "mt send str")
+      k2 = k2 + 1
+    }
+    check(mt_done.recv().unwrap_or(-1) == exp_sum, "mt recv str sum")
+  })
   0
 }
 EOF
