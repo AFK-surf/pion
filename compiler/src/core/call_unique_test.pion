@@ -589,6 +589,51 @@ test "a function value that an argument of its own call moves" {
 }
 
 ///|
+/// An assignment finds what it writes to first and writes last: its index and its value cannot give that away.
+test "unique in an assignment to a part of a local" {
+  let head = "struct Bag { mut n : Int }\nstruct Box { mut b : Bag }\nstruct Opt[T] { mut v : Option[T] }\nfn bag() -> Bag { Bag::{ n: 1 } }\nfn eat(b : Bag) -> Int { b.n }\nfn take(move a : Array[Int]) -> Int { a[0] }\n"
+  let held = "` may be reachable elsewhere: the same statement still uses it after this `move`"
+  let shared = "unaliased local"
+  for case in [
+    ("let x = bag(); x.n = { ignore(ch.send(move x)); 1 }", held),
+    ("let x = bag(); x.n += { ignore(ch.send(move x)); 1 }", held),
+    ("let x = Box::{ b: bag() }; x.b = { ignore(Mutex::new(move x)); bag() }", held),
+    ("let x = Box::{ b: bag() }; x.b.n = { ignore(Mutex::new(move x)); 1 }", shared),
+    ("let x = bag(); x.n = if n > 0 { ignore(ch.send(move x)); 1 } else { 2 }", held),
+    ("let x = bag(); x.n = { let y = move x; ignore(ch.send(move y)); 1 }", shared),
+    ("let x = bag(); scope(w, fn(s) { x.n = { spawn(s, fn() { let y = move x; y.n = 2 }); 1 } })", held),
+    ("let a = [1]; a[0] = { ignore(ca.send(move a)); 1 }", held),
+    ("let a = [1]; a[{ ignore(ca.send(move a)); 0 }] = 1", held),
+    ("let a = [1]; a[0] += take(move a)", held),
+    ("let a = []; a[0] = { a.push(1); ignore(ca.send(move a)); 1 }", held),
+    ("let m = Map([]); m[\"a\"] = { ignore(Mutex::new(move m)); 1 }", held),
+    ("let m : Map[String, Int] = Map([]); m[{ ignore(Mutex::new(move m)); \"a\" }] = 1", held),
+    ("let o = Opt::{ v: None }; o.v = { ignore(Mutex::new(move o)); Some(1) }", held),
+    // Only the second check of the function finds the type of `o`.
+    ("let mut r = Err(1); while n > 0 { let o = Opt::{ v: None }; o.v = match r { Ok(b) => { b.n = 2; ignore(Mutex::new(move o)); Some(b) }; Err(_) => None }; r = Ok(bag()) }", held),
+    // It writes to the object from before.
+    ("let mut x = bag(); x.n = { ignore(ch.send(move x)); x = bag(); 1 }", held),
+    ("let mut a = [1]; a[0] += { ignore(ca.send(move a)); a = [2]; 1 }", held),
+    // It crosses before or after the assignment, or something else does.
+    ("let x = bag(); x.n = 2; x.n += eat(bag()); ignore(ch.send(move x))", ""),
+    ("let a = [1, 2]; a[a[0]] = a[1] + 1; a[0] += 1; ignore(ca.send(move a))", ""),
+    ("let a = []; a[0] = 1; ignore(ca.send(move a)); let m = Map([]); m[\"a\"] = 1; ignore(Mutex::new(move m))", ""),
+    ("let x = bag(); let y = bag(); x.n = { y.n = 2; ignore(ch.send(move y)); 1 }; ignore(ch.send(move x))", ""),
+    ("let mut x = bag(); x = { ignore(ch.send(move x)); bag() }; ignore(ch.send(move x))", ""),
+    ("let x = bag(); x.n = { let x = bag(); ignore(ch.send(move x)); 1 }; ignore(ch.send(move x))", ""),
+    // No other thread gets it.
+    ("let x = bag(); x.n = eat(move x)", ""),
+  ] {
+    let (ok, json, ds) = check_one(head + "fn f(w : World, ch : Channel[Bag], ca : Channel[Array[Int]], n : Int) -> Unit {\nignore((w, ch, ca, n))\n" + case.0 + " }\n")
+    if case.1 == "" {
+      assert(ok, case.0 + "\n" + json)
+    } else {
+      assert(ds.length() == 1 && ds[0].code == "E_NOT_SEND" && ds[0].fixit.contains(case.1), case.0 + "\n" + json)
+    }
+  }
+}
+
+///|
 /// Whole functions, `@` standing for the package of the declarations.
 fn cu_lines() -> Array[(Bool, String)] {
   [

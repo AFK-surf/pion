@@ -12021,6 +12021,21 @@ fn uniq_restore_ident(env : Env, name : String, old_u : Bool) -> Unit {
 }
 
 ///|
+/// An assignment finds the object it writes to first and writes last: until `uniq_unhold`, the local `name` of that object
+/// is in use, and what is computed in between cannot give it away.
+fn uniq_hold(env : Env, name : String) -> Option[VarBinding] {
+  if !env.track_unique || name.length() == 0 { return None }
+  let held = env_lookup(env, name)
+  if held is Some(b) { b.uniq_pre_inv = b.uniq_pre_inv + 1 }
+  held
+}
+
+///|
+fn uniq_unhold(held : Option[VarBinding]) -> Unit {
+  if held is Some(b) { b.uniq_pre_inv = b.uniq_pre_inv - 1 }
+}
+
+///|
 fn uniq_invalidate_place(env : Env, e : Expr) -> Unit {
   match e {
     EIdent(n, _) => env_set_unique(env, n, false)
@@ -12028,6 +12043,24 @@ fn uniq_invalidate_place(env : Env, e : Expr) -> Unit {
     EField(inner, _, _) | EIndex(inner, _, _) => uniq_invalidate_place(env, inner)
     _ => ()
   }
+}
+
+///|
+/// Checks `rhs`, which an assignment stores in `lhs`, a part of `obj`. `held`: the local of `obj`, in use until it is written.
+fn check_stored(
+  tc : TypeChecker,
+  env : Env,
+  lhs : Expr,
+  obj : Expr,
+  rhs : Expr,
+  want : Option[Ty],
+  held : Option[VarBinding],
+) -> Ty {
+  let rty = check_expr(tc, env, rhs, want)
+  uniq_unhold(held)
+  check_mutex_store(tc, env, lhs, rhs, rty, assign=true)
+  uniq_note_stored(env, obj)
+  rty
 }
 
 ///|
@@ -13892,7 +13925,7 @@ fn check_expr_slow(
         match env_lookup(env, mn) {
           Some(mb) => {
             uc_settle(tc, env, mb)
-            if !mb.is_unique { tc.uniq_lost = uc_lost_of(env, mb) }
+            if !uniq_usable(env, mb) { tc.uniq_lost = uc_lost_of(env, mb) }
             u_weak = mb.is_weak
             u_move_was_u = uniq_usable(env, mb)
             u_move_was_sc = mb.is_send_clo
