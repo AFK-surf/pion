@@ -1,7 +1,7 @@
 ///|
 // Generated programs for functions that a closure written in a lock callback is given. No type
-// tells what such a function captured, so it counts as holding part of the guarded value: the
-// closure may call it and pass it on, but not let it out of the lock.
+// tells what such a function captured, so what the closure does with it is judged for what each
+// call of it passes: it may call that and pass it on, but not let part of the guarded value out.
 
 ///|
 /// After `RM_HEAD`.
@@ -20,7 +20,11 @@ let RP_HEAD : String =
   #|fn run(k : () -> Unit) -> Unit { k() }
   #|fn keep(k : () -> Unit) -> Unit { Q.push(k) }
   #|fn push_in(q : Array[() -> Unit], k : () -> Unit) -> Unit { q.push(k) }
+  #|fn set_f(h : Held, k : () -> Unit) -> Unit { h.f = k }
+  #|fn touch(b : Bag, k : () -> Unit) -> Unit { b.xs.push(Map::new()); k() }
+  #|fn fill(rs : Array[Rare], k : () -> Rare) -> Unit { rs.push(k()) }
   #|fn call(k : () -> Unit, h : (() -> Unit) -> Unit) -> Unit { h(k) }
+  #|fn lend(b : Bag, h : (() -> Unit) -> Unit) -> Unit { h(fn() { b.xs = [] }) }
   #|trait Keep { fn keep_it(self : Self, k : () -> Unit) -> Unit }
   #|impl Keep for Int { fn keep_it(self : Int, k : () -> Unit) -> Unit { ignore(self); Q.push(k) } }
   #|
@@ -36,6 +40,7 @@ let RP_OUT : Array[String] = [
   "keep(k)",
   "keep(fn() { k(); k() })",
   "push_in(q, k)",
+  "set_f(o, k)",
   "f(k)",
   "d.keep_it(k)",
   "Q.push(idt(k))",
@@ -57,6 +62,9 @@ let RP_IN : Array[String] = [
   "k(); k()",
   "run(k)",
   "run(fn() { k() })",
+  // No `Bag` can hold it.
+  "touch(b, k); touch(b, k)",
+  "let l = nb(); touch(l, k); b.xs = l.xs",
   "let j = fn() { k() }; j()",
   "let j = fn(i : () -> Unit) { i() }; j(k)",
   "let a = [k, k]; for j in a { j() }",
@@ -66,47 +74,47 @@ let RP_IN : Array[String] = [
 ]
 
 ///|
-/// How a closure that does `B` gets the function `X`, and whether that is rejected for any `B`.
-let RP_GIVE : Array[(String, Bool)] = [
-  ("let h = fn(k : () -> Unit) { B }; h(X)", false),
-  ("(fn(k : () -> Unit) { B })(X)", false),
-  ("let x = X; let h = fn(k : () -> Unit) { B }; h(x)", false),
-  ("let h = fn(k : () -> Unit) { B }; h(none); h(X)", false),
-  ("let h = fn(k : () -> Unit) { B }; let h2 = fn(j : () -> Unit) { h(j) }; h2(X)", false),
-  ("let h = fn(k : () -> Unit) { B }; let h2 = fn(j : () -> Unit) { h(fn() { j() }) }; h2(X)", false),
-  ("let h = if c { fn(k : () -> Unit) { B } } else { fn(k : () -> Unit) { k() } }; h(X)", false),
-  ("let h = fn(k : () -> Unit) { B }; let mut x = none; for i in 0..<2 { ignore(i); h(x); x = X }", true),
-  ("call(X, fn(k) { B })", false),
-  ("let hs = [fn(k : () -> Unit) { B }]; for h in hs { h(X) }", true),
+/// How a closure that does `B` gets the function `X`.
+let RP_GIVE : Array[String] = [
+  "let h = fn(k : () -> Unit) { B }; h(X)",
+  "(fn(k : () -> Unit) { B })(X)",
+  "let x = X; let h = fn(k : () -> Unit) { B }; h(x)",
+  "let h = fn(k : () -> Unit) { B }; h(none); h(X)",
+  "let h = fn(k : () -> Unit) { B }; let h2 = fn(j : () -> Unit) { h(j) }; h2(X)",
+  "let h = fn(k : () -> Unit) { B }; let h2 = fn(j : () -> Unit) { h(fn() { j() }) }; h2(X)",
+  "let h = if c { fn(k : () -> Unit) { B } } else { fn(k : () -> Unit) { k() } }; h(X)",
+  "let h = fn(k : () -> Unit) { B }; let mut x = none; for i in 0..<2 { ignore(i); h(x); x = X }",
+  "call(X, fn(k) { B })",
+  "let hs = [fn(k : () -> Unit) { B }]; for h in hs { h(X) }",
 ]
 
 ///|
 /// A program for each of `bodies`, the code of a callback for the guarded value `v`. That is a
 /// `Rare`, since what the closures here get can be no part of one by its type: what rejects a
 /// program is the rule on functions.
-fn rp_cases(bodies : Array[(String, Bool)]) -> Array[RmCase] {
+fn rp_cases(bodies : Array[String], false_report~ : (String) -> Bool = fn(_x) { false }) -> Array[RmCase] {
   let out : Array[RmCase] = []
   for x in bodies {
-    let head = "\npub fn q" + out.length().to_string() + "(g : Mutex[Rare], gr : Mutex[Rare], g2 : Mutex[Bag], g3 : Mutex[Pair], g4 : Mutex[Pair], gh : Mutex[Hook], q : Array[() -> Unit], f : (() -> Unit) -> Unit, d : dyn Keep, o : Held, b : Bag, c : Bool) -> () -> Unit { "
-    let body = if x.0.starts_with("g3.") { x.0 } else { "g.with_lock(fn(v) { " + x.0 + " })" }
+    let head = "\npub fn q" + out.length().to_string() + "(g : Mutex[Rare], gr : Mutex[Rare], g2 : Mutex[Bag], g3 : Mutex[Pair], g4 : Mutex[Pair], gh : Mutex[Hook], q : Array[() -> Unit], f : (() -> Unit) -> Unit, d : dyn Keep, o : Held, b : Bag, rs : Array[Rare], c : Bool) -> () -> Unit { "
+    let body = if x.starts_with("g3.") { x } else { "g.with_lock(fn(v) { " + x + " })" }
     out.push(RmCase::{
-      name: x.0,
-      src: head + "let mut slot = none; let before = fn(k : () -> Unit) { q.push(k) }; " + body + "; ignore((q, f, d, o, b, c, gr, g2, g3, g4, gh, before)); slot }\n",
-      false_report: x.1,
+      name: x,
+      src: head + "let mut slot = none; let before = fn(k : () -> Unit) { q.push(k) }; " + body + "; ignore((q, f, d, o, b, rs, c, gr, g2, g3, g4, gh, before)); slot }\n",
+      false_report: false_report(x),
     })
   }
   out
 }
 
 ///|
-fn rp_given(uses : Array[String], x : String) -> Array[(String, Bool)] {
-  let out : Array[(String, Bool)] = []
-  for g in RP_GIVE { for b in uses { out.push((g.0.replace("B", b).replace("X", x), g.1)) } }
+fn rp_given(uses : Array[String], x : String) -> Array[String] {
+  let out : Array[String] = []
+  for g in RP_GIVE { for b in uses { out.push(g.replace("B", b).replace("X", x)) } }
   out
 }
 
 ///|
-fn rp_rejects(bodies : Array[(String, Bool)]) -> Unit {
+fn rp_rejects(bodies : Array[String]) -> Unit {
   let accepted = rm_accepted(rp_cases(bodies), head=RP_HEAD)
   assert(accepted.length() == 0, "accepted:\n" + accepted.join("\n"))
 }
@@ -118,44 +126,47 @@ test "lock regions: a closure that lets out the function it is given" {
 
 ///|
 test "lock regions: a closure that keeps inside the function it is given" {
-  rm_check_accepted(rp_cases(rp_given(RP_IN, "fn() { v.xs = [] }")), head=RP_HEAD)
+  // `call` may do anything with what it gives the closure: that has both of what the call was given, so
+  // it may have part of the guarded value. The closure may call it by itself, but not pass it on.
+  let passed_on = fn(x : String) -> Bool { x.starts_with("call(") && !x.contains("fn(k) { k()") }
+  rm_check_accepted(rp_cases(rp_given(RP_IN, "fn() { v.xs = [] }"), false_report=passed_on), head=RP_HEAD)
 }
 
 ///|
-/// Other places, and whether a safe program is rejected.
-let RP_MORE_IN : Array[(String, Bool)] = [
-  // What a closure is given is not known where that is written.
-  ("let h = fn(k : () -> Unit) { Q.push(k) }; h(none)", true),
-  ("let n = v.xs.length(); let h = fn(k : () -> Unit) { Q.push(k) }; h(fn() { ignore(n) })", true),
-  ("let n = v.xs.length(); before(fn() { ignore(n) })", false),
-  ("let n = v.xs.length(); push_in(q, fn() { ignore(n) })", false),
-  ("let n = v.xs.length(); q.push(fn() { ignore(n) })", false),
-  ("g2.with_lock(fn(w) { let h = fn(b : Bag) { ignore(b.xs.length()) }; app(w, h) })", false),
-  ("let h = fn(b : Bag) { ignore(b.xs.length()) }; g2.with_lock(fn(w) { app(w, h) })", true),
-  ("let h = fn(k : () -> Unit) -> () -> Unit { k }; (h(fn() { v.xs = [] }))()", true),
-  ("let h = fn(k : () -> Unit) -> () -> Unit { k }; ignore(gr.replace_with(fn(w) { (w, h(none)) }))", false),
-  ("ignore(gr.replace_with(fn(w) { let h = fn(k : () -> Unit) -> () -> Unit { k }; (w, h(none)) }))", true),
-  ("ignore(gr.replace_with(fn(w) { let h = fn(k : () -> Unit) -> () -> Unit { k }; ignore(w); (Rare::{ xs: [] }, h(none)) }))", true),
-  ("let i = fn(j : () -> Unit) { j() }; gr.with_lock(fn(w) { let h = fn(k : () -> Unit) { i(k) }; h(none); ignore(w) })", true),
+/// Other places.
+let RP_MORE_IN : Array[String] = [
+  // What it is given holds no part of the guarded value.
+  "let h = fn(k : () -> Unit) { Q.push(k) }; h(none)",
+  "let n = v.xs.length(); let h = fn(k : () -> Unit) { Q.push(k) }; h(fn() { ignore(n) })",
+  "let n = v.xs.length(); before(fn() { ignore(n) })",
+  "let n = v.xs.length(); push_in(q, fn() { ignore(n) })",
+  "let n = v.xs.length(); q.push(fn() { ignore(n) })",
+  "g2.with_lock(fn(w) { let h = fn(b : Bag) { ignore(b.xs.length()) }; app(w, h) })",
+  "let h = fn(b : Bag) { ignore(b.xs.length()) }; g2.with_lock(fn(w) { app(w, h) })",
+  "let h = fn(k : () -> Unit) -> () -> Unit { k }; (h(fn() { v.xs = [] }))()",
+  "let h = fn(k : () -> Unit) -> () -> Unit { k }; ignore(gr.replace_with(fn(w) { (w, h(none)) }))",
+  "ignore(gr.replace_with(fn(w) { let h = fn(k : () -> Unit) -> () -> Unit { k }; (w, h(none)) }))",
+  "ignore(gr.replace_with(fn(w) { let h = fn(k : () -> Unit) -> () -> Unit { k }; ignore(w); (Rare::{ xs: [] }, h(none)) }))",
+  "let i = fn(j : () -> Unit) { j() }; gr.with_lock(fn(w) { let h = fn(k : () -> Unit) { i(k) }; h(none); ignore(w) })",
   // What a function returns is not the function.
-  ("let h = fn(k : () -> Map[String, Int]) { b.m = k() }; h(fn() { Map::new() })", false),
-  // The functions in an object are not looked at one by one.
-  ("let r = Runner::{ r: fn(j : () -> Unit) { j() } }; let h = fn(k : () -> Unit) { r.go(k) }; h(none)", true),
-  ("let s = Own::{ f: fn(x : Own) { ignore(x.r.xs.length()) }, r: Rare::{ xs: [] } }; give_self(s); s.r = v", true),
+  "let h = fn(k : () -> Map[String, Int]) { b.m = k() }; h(fn() { Map::new() })",
+  "let r = Runner::{ r: fn(j : () -> Unit) { j() } }; let h = fn(k : () -> Unit) { r.go(k) }; h(none)",
+  "let s = Own::{ f: fn(x : Own) { ignore(x.r.xs.length()) }, r: Rare::{ xs: [] } }; give_self(s); s.r = v",
 ]
 
 ///|
-let RP_MORE_OUT : Array[(String, Bool)] = [
-  ("before(fn() { v.xs = [] })", false),
-  ("call(fn() { v.xs = [] }, before)", false),
-  ("let h = fn(k : () -> Unit) -> () -> Unit { k }; Q.push(h(fn() { v.xs = [] }))", false),
-  ("let h = fn(k : () -> Unit) -> () -> Unit { k }; slot = h(fn() { v.xs = [] })", false),
-  ("let h = fn(k : () -> Unit) -> Held { Held::{ f: k } }; HS.push(h(fn() { v.xs = [] }))", false),
-  ("g2.update(fn(w) { let h = fn(k : () -> Unit) { Q.push(k) }; h(fn() { w.xs = [] }); w })", false),
-  ("let h = fn(k : () -> Unit) { Q.push(k) }; g2.with_lock(fn(w) { call(fn() { w.xs = [] }, h) })", false),
-  ("gh.with_lock(fn(w) { (w.on)(fn() { b.xs = [] }) })", false),
+let RP_MORE_OUT : Array[String] = [
+  "before(fn() { v.xs = [] })",
+  "call(fn() { v.xs = [] }, before)",
+  "let h = fn(k : () -> Unit) -> () -> Unit { k }; Q.push(h(fn() { v.xs = [] }))",
+  "let h = fn(k : () -> Unit) -> () -> Unit { k }; slot = h(fn() { v.xs = [] })",
+  "let h = fn(k : () -> Unit) -> Held { Held::{ f: k } }; HS.push(h(fn() { v.xs = [] }))",
+  "g2.update(fn(w) { let h = fn(k : () -> Unit) { Q.push(k) }; h(fn() { w.xs = [] }); w })",
+  "let h = fn(k : () -> Unit) { Q.push(k) }; g2.with_lock(fn(w) { call(fn() { w.xs = [] }, h) })",
+  "gh.with_lock(fn(w) { (w.on)(fn() { b.xs = [] }) })",
+  "let h = fn(k : () -> Rare) { fill(rs, k) }; h(fn() { v })",
   // `x` is in `Q` when `r` starts to return what it is given.
-  ("let mut r = fn(_k : () -> Unit) -> () -> Unit { none }; let mut x = none; let u = fn() { x = r(none) }; u(); Q.push(fn() { x() }); r = fn(k : () -> Unit) -> () -> Unit { k }; u()", false),
+  "let mut r = fn(_k : () -> Unit) -> () -> Unit { none }; let mut x = none; let u = fn() { x = r(fn() { v.xs = [] }) }; u(); Q.push(fn() { x() }); r = fn(k : () -> Unit) -> () -> Unit { k }; u()",
 ]
 
 ///|
@@ -165,32 +176,30 @@ test "lock regions: other ways of a function that a closure is given" {
 }
 
 ///|
-/// How the closure `h` gets the `Bag` `X` of the `Pair` `P`, and whether that is rejected
-/// whatever `h` does with it.
-let RP_CALL : Array[(String, Bool)] = [
-  ("h(X)", false),
-  ("app(X, h)", false),
-  ("X.with(h)", false),
-  ("X.wi(h)", false),
-  ("appg(X, h)", false),
-  ("viaf(P.xs, fn() { X }, h)", false),
-  ("P.via(fn() { X }, h)", false),
-  ("let j = h; app(X, j)", false),
-  ("let c = Cb::{ f: h }; (c.f)(X)", true),
-  ("app(X, fn(b : Bag) { h(b) })", true),
+/// How the closure `h` gets the `Bag` `X` of the `Pair` `P`.
+let RP_CALL : Array[String] = [
+  "h(X)",
+  "app(X, h)",
+  "X.with(h)",
+  "X.wi(h)",
+  "appg(X, h)",
+  "viaf(P.xs, fn() { X }, h)",
+  "P.via(fn() { X }, h)",
+  "let j = h; app(X, j)",
+  "let c = Cb::{ f: h }; (c.f)(X)",
 ]
 
 ///|
 /// A closure written in the callback of `g3`, for `v`, keeps in `a`, which outlives the lock of
 /// `g4`, what it gets by one of `RP_CALL` in the callback of that, for `w`.
-fn rp_nested(x : String, set_h : String) -> Array[(String, Bool)] {
-  let out : Array[(String, Bool)] = []
-  for c in RP_CALL {
-    let call = c.0.replace("X", x + ".b").replace("P", x)
-    out.push((
+fn rp_nested(x : String, set_h : String, calls~ : Array[String] = RP_CALL) -> Array[String] {
+  let out : Array[String] = []
+  for c in calls {
+    let call = c.replace("X", x + ".b").replace("P", x)
+    out.push(
       "g3.with_lock(fn(v) { let a : Array[Bag] = []; let mut h = fn(b : Bag) { ignore(b.xs.length()) }; " + set_h +
-      "; g4.with_lock(fn(w) { " + call + "; ignore(w.xs.length()) }); ignore((v.xs, a)) })", c.1,
-    ))
+      "; g4.with_lock(fn(w) { " + call + "; ignore(w.xs.length()) }); ignore((v.xs, a)) })",
+    )
   }
   out
 }
@@ -199,22 +208,31 @@ fn rp_nested(x : String, set_h : String) -> Array[(String, Bool)] {
 test "lock regions: a closure from before the innermost lock was taken" {
   let keep = "h = fn(b : Bag) { a.push(b) }"
   rp_rejects(rp_nested("w", keep))
+  rp_rejects(rp_nested("w", keep, calls=["app(X, fn(b : Bag) { h(b) })"]))
   // The lock taken in between was the second one then, as the one of `w` is later.
   rp_rejects(rp_nested("w", "gr.with_lock(fn(n) { n.xs = []; " + keep + " })"))
   rm_check_accepted(rp_cases(rp_nested("v", keep)), head=RP_HEAD)
+  // One that only reads what it is given may have part of the later one.
+  rm_check_accepted(rp_cases(rp_nested("w", "h = fn(b : Bag) { ignore(b.m.length() + a.length()) }")), head=RP_HEAD)
 }
 
 ///|
 test "lock regions: the report on a function that a closure lets out says what to do" {
   let report = fn(body : String) -> (Bool, String, Array[Diagnostic]) {
-    check_one(RM_HEAD + RP_HEAD + "pub fn q(g : Mutex[Bag], o : Bag) -> Unit { g.with_lock(fn(v) { " + body + " }) }\n")
+    check_one(RM_HEAD + RP_HEAD + "pub fn q(g : Mutex[Bag], g2 : Mutex[Bag], o : Bag) -> Unit { g.with_lock(fn(v) { " + body + " }); ignore(g2) }\n")
   }
   let told = fn(body : String) -> String { report(body).1 }
-  let advice = "call it before the lock is released, or write the closure that keeps it before the lock is taken"
-  assert(told("let h = fn(k : () -> Unit) { Q.push(k) }; h(none)").contains(advice))
-  assert(told("let h = fn(k : () -> Unit) { let a = [k]; Q.push(a[0]) }; h(none)").contains(advice))
+  let own = "fn() { v.xs = [] }"
+  // Where the function is passed, when that is what makes the difference.
+  let kept = told("let h = fn(k : () -> Unit) { Q.push(k) }; h(" + own + ")")
+  assert(kept.contains("the closure keeps it outside the lock") && kept.contains("call the function in the closure instead"), kept)
+  assert(told("let h = fn(k : () -> Unit) { let a = [k]; Q.push(a[0]) }; h(" + own + ")").contains("the closure keeps it outside the lock"))
+  assert(told("let h = fn(k : () -> Unit) -> () -> Unit { k }; Q.push(h(" + own + "))").contains("a function that a closure was given is in there"))
+  assert(told("lend(v, fn(k) { Q.push(k) })").contains("this closure may be given a function that holds part of a value guarded by a `Mutex`"))
+  let early = report("let h = fn(b : Bag) { b.m = Map::new() }; g2.with_lock(fn(w) { h(w) })").1
+  assert(early.contains("it was written before the lock was taken") && early.contains("inside the callback of that lock"), early)
   // What was refused is not in `Q` for the calls after it.
-  assert_eq(report("let h = fn(k : () -> Unit) { Q.push(k); Q.push(none) }; h(none)").2.length(), 1)
+  assert_eq(report("let h = fn(k : () -> Unit) { Q.push(k); Q.push(none) }; h(" + own + "); h(none)").2.length(), 1)
   let data = told("o.m = v.m")
-  assert(data.contains("store only Send data from the guarded value") && !data.contains(advice))
+  assert(data.contains("store only Send data from the guarded value") && !data.contains("a function that a closure was given"), data)
 }

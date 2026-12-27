@@ -848,31 +848,31 @@ struct TyIntern {
 
 ///|
 fn ty_intern_new() -> TyIntern {
-  TyIntern::{
-    key_to_id: Map([]),
-    nodes: [],
-    quots: [],
-    send_st: send_state_new(),
+  TyIntern::{ key_to_id: Map([]), nodes: [], quots: [], send_st: send_state_new() }
+}
+
+///|
+fn ty_intern_add(intern : TyIntern, key : String, node : InternTy, quot : Ty) -> Int {
+  if intern.key_to_id.get(key) is Some(id) { return id }
+  let id = intern.nodes.length()
+  intern.key_to_id.set(key, id)
+  intern.nodes.push(node)
+  intern.quots.push(quot)
+  id
+}
+
+///|
+/// The id of `node`, a type that is `Send` if `like` is: that is made of the quotients of its parts.
+fn ty_intern_node(tc : TypeChecker, intern : TyIntern, key : String, node : InternTy, like : Ty) -> Int {
+  match intern.key_to_id.get(key) {
+    Some(id) => id
+    None => ty_intern_add(intern, key, node, send_abstract_arg_with_state(tc, like, intern.send_st))
   }
 }
 
 ///|
-fn ty_intern_add(
-  intern : TyIntern,
-  key : String,
-  node : InternTy,
-  quot : Ty,
-) -> Int {
-  match intern.key_to_id.get(key) {
-    Some(id) => id
-    None => {
-      let id = intern.nodes.length()
-      intern.key_to_id.set(key, id)
-      intern.nodes.push(node)
-      intern.quots.push(quot)
-      id
-    }
-  }
+fn ty_intern_leaf(tc : TypeChecker, intern : TyIntern, key : String, disp : String, t : Ty) -> Int {
+  match intern.key_to_id.get(key) { Some(id) => id; None => ty_intern_node(tc, intern, key, ITLeaf(key, disp), t) }
 }
 
 ///|
@@ -880,51 +880,31 @@ fn ty_intern_ids_key(prefix : String, ids : Array[Int]) -> String {
   let sb = StringBuilder()
   sb.write_string(prefix)
   sb.write_string(ids.length().to_string())
-  let mut i = 0
-  while i < ids.length() {
+  for id in ids {
     sb.write_string(",")
-    sb.write_string(ids[i].to_string())
-    i = i + 1
+    sb.write_string(id.to_string())
   }
   sb.write_string(")")
   sb.to_string()
 }
 
 ///|
+/// Each of `ts` interned.
+fn ty_intern_all(tc : TypeChecker, intern : TyIntern, ts : Array[Ty], subst : Map[String, Int]) -> Array[Int] {
+  let ids : Array[Int] = Array::with_capacity(ts.length())
+  for t in ts { ids.push(ty_intern_ty(tc, intern, t, subst)) }
+  ids
+}
+
+///|
 fn ty_intern_quots(intern : TyIntern, ids : Array[Int]) -> Array[Ty] {
   let out : Array[Ty] = Array::with_capacity(ids.length())
-  let mut i = 0
-  while i < ids.length() {
-    out.push(intern.quots[ids[i]])
-    i = i + 1
-  }
+  for id in ids { out.push(intern.quots[id]) }
   out
 }
 
 ///|
-fn ty_intern_leaf(
-  tc : TypeChecker,
-  intern : TyIntern,
-  key : String,
-  disp : String,
-  t : Ty,
-) -> Int {
-  match intern.key_to_id.get(key) {
-    Some(id) => id
-    None => {
-      let q = send_abstract_arg_with_state(tc, t, intern.send_st)
-      ty_intern_add(intern, key, ITLeaf(key, disp), q)
-    }
-  }
-}
-
-///|
-fn ty_intern_ty(
-  tc : TypeChecker,
-  intern : TyIntern,
-  t : Ty,
-  subst : Map[String, Int],
-) -> Int {
+fn ty_intern_ty(tc : TypeChecker, intern : TyIntern, t : Ty, subst : Map[String, Int]) -> Int {
   match t {
     TInt => ty_intern_leaf(tc, intern, "i", "Int", t)
     TInt64 => ty_intern_leaf(tc, intern, "i64", "Int64", t)
@@ -953,197 +933,46 @@ fn ty_intern_ty(
     TParam(name) =>
       match subst.get(name) {
         Some(id) => id
-        None => {
-          let key = "p(" + name.length().to_string() + ":" + name + ")"
-          ty_intern_add(intern, key, ITParam(name), TPtr)
-        }
+        None => ty_intern_add(intern, "p(" + name.length().to_string() + ":" + name + ")", ITParam(name), TPtr)
       }
-    TDynTrait(name) => {
-      let key = "dyn(" + name.length().to_string() + ":" + name + ")"
-      ty_intern_add(intern, key, ITDyn(name), TPtr)
-    }
-    TArray(e) => {
-      let eid = ty_intern_ty(tc, intern, e, subst)
-      let key = "a(" + eid.to_string() + ")"
-      match intern.key_to_id.get(key) {
-        Some(id) => id
-        None => {
-          let q = send_abstract_arg_with_state(tc, TArray(intern.quots[eid]), intern.send_st)
-          ty_intern_add(intern, key, ITUnary("Array", eid), q)
-        }
+    TDynTrait(name) => ty_intern_add(intern, "dyn(" + name.length().to_string() + ":" + name + ")", ITDyn(name), TPtr)
+    TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) | TChannel(e) | TMutex(e) | TStrong(e) | TWeak(e) => {
+      let id = ty_intern_ty(tc, intern, e, subst)
+      let q = intern.quots[id]
+      let (name, like) = match t {
+        TArray(_) => ("Array", TArray(q))
+        TFixedArray(_) => ("FixedArray", TFixedArray(q))
+        TImmArray(_) => ("ImmArray", TImmArray(q))
+        TOption(_) => ("Option", TOption(q))
+        TChannel(_) => ("Channel", TChannel(q))
+        TMutex(_) => ("Mutex", TMutex(q))
+        TStrong(_) => ("Strong", TPtr)
+        _ => ("Weak", TPtr)
       }
+      ty_intern_node(tc, intern, name + "(" + id.to_string() + ")", ITUnary(name, id), like)
     }
-    TFixedArray(e) => {
-      let eid = ty_intern_ty(tc, intern, e, subst)
-      let key = "fa(" + eid.to_string() + ")"
-      match intern.key_to_id.get(key) {
-        Some(id) => id
-        None => {
-          let q = send_abstract_arg_with_state(tc, TFixedArray(intern.quots[eid]), intern.send_st)
-          ty_intern_add(intern, key, ITUnary("FixedArray", eid), q)
-        }
-      }
-    }
-    TImmArray(e) => {
-      let eid = ty_intern_ty(tc, intern, e, subst)
-      let key = "ia(" + eid.to_string() + ")"
-      match intern.key_to_id.get(key) {
-        Some(id) => id
-        None => {
-          let q = send_abstract_arg_with_state(tc, TImmArray(intern.quots[eid]), intern.send_st)
-          ty_intern_add(intern, key, ITUnary("ImmArray", eid), q)
-        }
-      }
-    }
-    TOption(e) => {
-      let eid = ty_intern_ty(tc, intern, e, subst)
-      let key = "o(" + eid.to_string() + ")"
-      match intern.key_to_id.get(key) {
-        Some(id) => id
-        None => {
-          let q = send_abstract_arg_with_state(tc, TOption(intern.quots[eid]), intern.send_st)
-          ty_intern_add(intern, key, ITUnary("Option", eid), q)
-        }
-      }
-    }
-    TChannel(e) => {
-      let eid = ty_intern_ty(tc, intern, e, subst)
-      let key = "ch(" + eid.to_string() + ")"
-      match intern.key_to_id.get(key) {
-        Some(id) => id
-        None => {
-          let q = send_abstract_arg_with_state(tc, TChannel(intern.quots[eid]), intern.send_st)
-          ty_intern_add(intern, key, ITUnary("Channel", eid), q)
-        }
-      }
-    }
-    TMutex(e) => {
-      let eid = ty_intern_ty(tc, intern, e, subst)
-      let key = "mx(" + eid.to_string() + ")"
-      match intern.key_to_id.get(key) {
-        Some(id) => id
-        None => {
-          let q = send_abstract_arg_with_state(tc, TMutex(intern.quots[eid]), intern.send_st)
-          ty_intern_add(intern, key, ITUnary("Mutex", eid), q)
-        }
-      }
-    }
-    TStrong(e) => {
-      let eid = ty_intern_ty(tc, intern, e, subst)
-      let key = "st(" + eid.to_string() + ")"
-      ty_intern_add(intern, key, ITUnary("Strong", eid), TPtr)
-    }
-    TWeak(e) => {
-      let eid = ty_intern_ty(tc, intern, e, subst)
-      let key = "wk(" + eid.to_string() + ")"
-      ty_intern_add(intern, key, ITUnary("Weak", eid), TPtr)
-    }
-    TResult(a, b) => {
-      let aid = ty_intern_ty(tc, intern, a, subst)
-      let bid = ty_intern_ty(tc, intern, b, subst)
-      let key = "r(" + aid.to_string() + "," + bid.to_string() + ")"
-      match intern.key_to_id.get(key) {
-        Some(id) => id
-        None => {
-          let q = send_abstract_arg_with_state(
-            tc,
-            TResult(intern.quots[aid], intern.quots[bid]),
-            intern.send_st,
-          )
-          ty_intern_add(intern, key, ITBinary("Result", aid, bid), q)
-        }
-      }
-    }
-    TMap(a, b) => {
-      let aid = ty_intern_ty(tc, intern, a, subst)
-      let bid = ty_intern_ty(tc, intern, b, subst)
-      let key = "m(" + aid.to_string() + "," + bid.to_string() + ")"
-      match intern.key_to_id.get(key) {
-        Some(id) => id
-        None => {
-          let q = send_abstract_arg_with_state(
-            tc,
-            TMap(intern.quots[aid], intern.quots[bid]),
-            intern.send_st,
-          )
-          ty_intern_add(intern, key, ITBinary("Map", aid, bid), q)
-        }
-      }
+    TResult(a, b) | TMap(a, b) => {
+      let ids = ty_intern_all(tc, intern, [a, b], subst)
+      let qs = ty_intern_quots(intern, ids)
+      let (name, like) = if t is TMap(_, _) { ("Map", TMap(qs[0], qs[1])) } else { ("Result", TResult(qs[0], qs[1])) }
+      ty_intern_node(tc, intern, ty_intern_ids_key(name + "(", ids), ITBinary(name, ids[0], ids[1]), like)
     }
     TTuple(es) => {
-      let eids : Array[Int] = Array::with_capacity(es.length())
-      let mut i = 0
-      while i < es.length() {
-        eids.push(ty_intern_ty(tc, intern, es[i], subst))
-        i = i + 1
-      }
-      let key = ty_intern_ids_key("tu(", eids)
-      match intern.key_to_id.get(key) {
-        Some(id) => id
-        None => {
-          let q = send_abstract_arg_with_state(
-            tc,
-            TTuple(ty_intern_quots(intern, eids)),
-            intern.send_st,
-          )
-          ty_intern_add(intern, key, ITTuple(eids), q)
-        }
-      }
+      let ids = ty_intern_all(tc, intern, es, subst)
+      ty_intern_node(tc, intern, ty_intern_ids_key("tu(", ids), ITTuple(ids), TTuple(ty_intern_quots(intern, ids)))
     }
     TFn(ps, r) => {
-      let pids : Array[Int] = Array::with_capacity(ps.length())
-      let mut i = 0
-      while i < ps.length() {
-        pids.push(ty_intern_ty(tc, intern, ps[i], subst))
-        i = i + 1
-      }
+      let ids = ty_intern_all(tc, intern, ps, subst)
       let rid = ty_intern_ty(tc, intern, r, subst)
-      let key = ty_intern_ids_key("fn(" + rid.to_string() + ";", pids)
-      ty_intern_add(intern, key, ITFn(pids, rid), TPtr)
+      ty_intern_add(intern, ty_intern_ids_key("fn(" + rid.to_string() + ";", ids), ITFn(ids, rid), TPtr)
     }
-    TStruct(name, args) => {
-      let canon = eq_canonical_nominal_name(tc, true, name)
-      let aids : Array[Int] = Array::with_capacity(args.length())
-      let mut i = 0
-      while i < args.length() {
-        aids.push(ty_intern_ty(tc, intern, args[i], subst))
-        i = i + 1
-      }
-      let prefix = "s(" + canon.length().to_string() + ":" + canon + ";"
-      let key = ty_intern_ids_key(prefix, aids)
-      match intern.key_to_id.get(key) {
-        Some(id) => id
-        None => {
-          let q = send_abstract_arg_with_state(
-            tc,
-            TStruct(canon, ty_intern_quots(intern, aids)),
-            intern.send_st,
-          )
-          ty_intern_add(intern, key, ITStruct(canon, aids), q)
-        }
-      }
-    }
-    TEnum(name, args) => {
-      let canon = eq_canonical_nominal_name(tc, false, name)
-      let aids : Array[Int] = Array::with_capacity(args.length())
-      let mut i = 0
-      while i < args.length() {
-        aids.push(ty_intern_ty(tc, intern, args[i], subst))
-        i = i + 1
-      }
-      let prefix = "e(" + canon.length().to_string() + ":" + canon + ";"
-      let key = ty_intern_ids_key(prefix, aids)
-      match intern.key_to_id.get(key) {
-        Some(id) => id
-        None => {
-          let q = send_abstract_arg_with_state(
-            tc,
-            TEnum(canon, ty_intern_quots(intern, aids)),
-            intern.send_st,
-          )
-          ty_intern_add(intern, key, ITEnum(canon, aids), q)
-        }
-      }
+    TStruct(name, args) | TEnum(name, args) => {
+      let is_struct = t is TStruct(_, _)
+      let canon = eq_canonical_nominal_name(tc, is_struct, name)
+      let ids = ty_intern_all(tc, intern, args, subst)
+      let qs = ty_intern_quots(intern, ids)
+      let (tag, node, like) = if is_struct { ("s(", ITStruct(canon, ids), TStruct(canon, qs)) } else { ("e(", ITEnum(canon, ids), TEnum(canon, qs)) }
+      ty_intern_node(tc, intern, ty_intern_ids_key(tag + canon.length().to_string() + ":" + canon + ";", ids), node, like)
     }
   }
 }
@@ -1159,26 +988,29 @@ fn ty_intern_is_send(intern : TyIntern, id : Int) -> Bool {
 ///|
 fn make_subst_ids(tparams : Array[String], aids : Array[Int]) -> Map[String, Int] {
   let out : Map[String, Int] = Map([])
-  let mut i = 0
-  while i < tparams.length() && i < aids.length() {
-    out.set(tparams[i], aids[i])
-    i = i + 1
-  }
+  for i in 0..<tparams.length() { if i < aids.length() { out.set(tparams[i], aids[i]) } }
   out
 }
 
 ///|
 fn ty_intern_write_capped(sb : StringBuilder, s : String, mut rem : Int) -> Unit {
-  if rem <= 0 {
-    return
+  if rem <= 0 { return }
+  sb.write_string(if s.length() > rem { "..." } else { s })
+  rem = if s.length() > rem { -1 } else { rem - s.length() }
+}
+
+///|
+/// The types `ids` between `open` and `close`.
+fn ty_intern_disp_all(
+  intern : TyIntern, open : String, ids : Array[Int], close : String, sb : StringBuilder, mut rem : Int,
+) -> Unit {
+  ty_intern_write_capped(sb, open, mut rem)
+  for i in 0..<ids.length() {
+    if rem <= 0 { break }
+    if i > 0 { ty_intern_write_capped(sb, ", ", mut rem) }
+    ty_intern_disp_buf(intern, ids[i], sb, mut rem)
   }
-  if s.length() > rem {
-    sb.write_string("...")
-    rem = -1
-  } else {
-    sb.write_string(s)
-    rem = rem - s.length()
-  }
+  ty_intern_write_capped(sb, close, mut rem)
 }
 
 ///|
@@ -1191,61 +1023,21 @@ fn ty_intern_disp_buf(intern : TyIntern, id : Int, sb : StringBuilder, mut rem :
     return
   }
   match intern.nodes[id] {
-    ITLeaf(_, disp) => ty_intern_write_capped(sb, disp, mut rem)
-    ITParam(name) => ty_intern_write_capped(sb, name, mut rem)
+    ITLeaf(_, name) | ITParam(name) => ty_intern_write_capped(sb, name, mut rem)
     ITDyn(name) => ty_intern_write_capped(sb, "dyn " + name, mut rem)
-    ITUnary(cname, eid) => {
-      ty_intern_write_capped(sb, cname + "[", mut rem)
-      ty_intern_disp_buf(intern, eid, sb, mut rem)
-      ty_intern_write_capped(sb, "]", mut rem)
-    }
-    ITBinary(cname, aid, bid) => {
-      ty_intern_write_capped(sb, cname + "[", mut rem)
-      ty_intern_disp_buf(intern, aid, sb, mut rem)
-      ty_intern_write_capped(sb, ", ", mut rem)
-      ty_intern_disp_buf(intern, bid, sb, mut rem)
-      ty_intern_write_capped(sb, "]", mut rem)
-    }
-    ITTuple(eids) => {
-      ty_intern_write_capped(sb, "(", mut rem)
-      let mut i = 0
-      while i < eids.length() && rem > 0 {
-        if i > 0 {
-          ty_intern_write_capped(sb, ", ", mut rem)
-        }
-        ty_intern_disp_buf(intern, eids[i], sb, mut rem)
-        i = i + 1
-      }
-      ty_intern_write_capped(sb, ")", mut rem)
-    }
-    ITFn(pids, rid) => {
-      ty_intern_write_capped(sb, "(", mut rem)
-      let mut i = 0
-      while i < pids.length() && rem > 0 {
-        if i > 0 {
-          ty_intern_write_capped(sb, ", ", mut rem)
-        }
-        ty_intern_disp_buf(intern, pids[i], sb, mut rem)
-        i = i + 1
-      }
-      ty_intern_write_capped(sb, ") -> ", mut rem)
+    ITUnary(name, a) => ty_intern_disp_all(intern, name + "[", [a], "]", sb, mut rem)
+    ITBinary(name, a, b) => ty_intern_disp_all(intern, name + "[", [a, b], "]", sb, mut rem)
+    ITTuple(ids) => ty_intern_disp_all(intern, "(", ids, ")", sb, mut rem)
+    ITFn(ids, rid) => {
+      ty_intern_disp_all(intern, "(", ids, ") -> ", sb, mut rem)
       ty_intern_disp_buf(intern, rid, sb, mut rem)
     }
-    ITStruct(name, aids) | ITEnum(name, aids) => {
-      ty_intern_write_capped(sb, name, mut rem)
-      if aids.length() > 0 {
-        ty_intern_write_capped(sb, "[", mut rem)
-        let mut i = 0
-        while i < aids.length() && rem > 0 {
-          if i > 0 {
-            ty_intern_write_capped(sb, ", ", mut rem)
-          }
-          ty_intern_disp_buf(intern, aids[i], sb, mut rem)
-          i = i + 1
-        }
-        ty_intern_write_capped(sb, "]", mut rem)
+    ITStruct(name, ids) | ITEnum(name, ids) =>
+      if ids.length() == 0 {
+        ty_intern_write_capped(sb, name, mut rem)
+      } else {
+        ty_intern_disp_all(intern, name + "[", ids, "]", sb, mut rem)
       }
-    }
   }
 }
 
@@ -1262,80 +1054,48 @@ fn ty_intern_display(intern : TyIntern, id : Int) -> String {
 /// `id` is built from (itself included), following containers, tuples, `Option` /
 /// `Result` and struct / enum fields without flattening DAG-shared type arguments.
 /// Returns true when one of them is opaque: a function, `dyn Trait`, type
-/// parameter, `Ptr` or handle, which may reach anything.
-fn ty_nonsend_parts_id(
-  tc : TypeChecker,
-  intern : TyIntern,
-  id : Int,
-  out : Map[Int, Bool],
-) -> Bool {
-  if ty_intern_is_send(intern, id) {
-    return false
-  }
-  match intern.nodes[id] {
-    ITFn(_, _) | ITDyn(_) | ITParam(_) | ITLeaf("ptr", _) | ITUnary("Strong", _) | ITUnary("Weak", _) =>
-      return true
-    _ => ()
-  }
-  if out.contains(id) {
-    return false
-  }
-  if out.length() > TY_NONSEND_MAX_PARTS {
-    // Too wide or deep to follow: assume it may reach anything (fail closed).
-    return true
-  }
+/// parameter, `Ptr` or handle, which may reach anything. It stops there, unless
+/// `rest` asks for the others too.
+fn ty_nonsend_parts_id(tc : TypeChecker, intern : TyIntern, id : Int, out : Map[Int, Bool], rest~ : Bool = false) -> Bool {
+  if ty_intern_is_send(intern, id) { return false }
+  let node = intern.nodes[id]
+  if node is ITFn(_, _) || node is ITDyn(_) || node is ITParam(_) || node is ITLeaf("ptr", _) || node is ITUnary("Strong", _) || node is ITUnary("Weak", _) { return true }
+  if out.contains(id) { return false }
+  // Too wide or deep to follow: assume it may reach anything (fail closed).
+  if out.length() > TY_NONSEND_MAX_PARTS { return true }
   out.set(id, true)
-  match intern.nodes[id] {
-    ITLeaf("bv", _) => {
-      let bid = ty_intern_ty(tc, intern, TBytes, Map([]))
-      out.set(bid, true)
-      false
-    }
-    ITUnary(_, eid) => ty_nonsend_parts_id(tc, intern, eid, out)
-    ITBinary(_, aid, bid) =>
-      ty_nonsend_parts_id(tc, intern, aid, out) || ty_nonsend_parts_id(tc, intern, bid, out)
-    ITTuple(eids) => {
-      for eid in eids {
-        if ty_nonsend_parts_id(tc, intern, eid, out) {
-          return true
-        }
+  let parts : Array[Int] = match node {
+    ITUnary(_, a) => [a]
+    ITBinary(_, a, b) => [a, b]
+    ITTuple(ids) => ids
+    ITStruct(name, ids) =>
+      match tc_lookup_struct_info(tc, name) {
+        Some(si) => ty_intern_all(tc, intern, si.field_tys, make_subst_ids(si.decl.type_params, ids))
+        None => return true
       }
-      false
-    }
-    ITStruct(canon, aids) =>
-      match tc_lookup_struct_info(tc, canon) {
-        Some(si) => {
-          let subst = make_subst_ids(si.decl.type_params, aids)
-          for f in si.field_tys {
-            let fid = ty_intern_ty(tc, intern, f, subst)
-            if ty_nonsend_parts_id(tc, intern, fid, out) {
-              return true
-            }
-          }
-          false
-        }
-        None => true
-      }
-    ITEnum(canon, aids) =>
-      match tc_lookup_enum_info_qualified(tc, canon) {
+    ITEnum(name, ids) =>
+      match tc_lookup_enum_info_qualified(tc, name) {
         Some(ei) => {
-          let subst = make_subst_ids(ei.decl.type_params, aids)
-          for v in ei.variants {
-            for f in v.field_tys {
-              let fid = ty_intern_ty(tc, intern, f, subst)
-              if ty_nonsend_parts_id(tc, intern, fid, out) {
-                return true
-              }
-            }
-          }
-          false
+          let subst = make_subst_ids(ei.decl.type_params, ids)
+          let all : Array[Int] = []
+          for v in ei.variants { all.extend(ty_intern_all(tc, intern, v.field_tys, subst)) }
+          all
         }
-        None => true
+        None => return true
       }
+    ITLeaf("bv", _) => [ty_intern_ty(tc, intern, TBytes, Map([]))]
     // A `Scope` keeps only what is spawned in it, which is checked there.
-    ITLeaf(k, _) => k != "sc" && !reg_leaf_known(k)
-    ITParam(_) | ITDyn(_) | ITFn(_, _) => true
+    ITLeaf(k, _) => return k != "sc" && !reg_leaf_known(k)
+    _ => return true
   }
+  let mut opaque = false
+  for part in parts {
+    if ty_nonsend_parts_id(tc, intern, part, out, rest=rest) {
+      if !rest { return true }
+      opaque = true
+    }
+  }
+  opaque
 }
 
 ///|
@@ -1389,10 +1149,7 @@ fn check_mutex_callback(
 ) -> Ty {
   let needs_check = !is_send_ty(tc, elem, []) || (ty_has_unresolved(elem) && !(elem is TError))
   let is_lit = e is EClosure(_, _, _, _)
-  match env.region_st {
-    Some(st) => st.last_ret = None
-    None => ()
-  }
+  if env.region_st is Some(st) { st.last_ret = None }
   env.next_mutex_callback = is_lit && needs_check
   env.next_mutex_store = if env.next_mutex_callback { store } else { MsNone }
   env.next_clo_once = is_lit
@@ -1439,17 +1196,10 @@ fn mutex_tail_expr(stmts : Array[Stmt]) -> Option[Expr] {
 fn mutex_each_leaf(e : Expr, f : (Expr) -> Unit) -> Unit {
   match e {
     EIf(_, body, Some(other), _) => {
-      match mutex_tail_expr(body) {
-        Some(tail) => mutex_each_leaf(tail, f)
-        None => ()
-      }
+      if mutex_tail_expr(body) is Some(tail) { mutex_each_leaf(tail, f) }
       mutex_each_leaf(other, f)
     }
-    EBlock(body, _) =>
-      match mutex_tail_expr(body) {
-        Some(tail) => mutex_each_leaf(tail, f)
-        None => ()
-      }
+    EBlock(body, _) => if mutex_tail_expr(body) is Some(tail) { mutex_each_leaf(tail, f) }
     EMatch(_, arms, _) => {
       for arm in arms { mutex_each_leaf(arm.body, f) }
     }
@@ -1478,10 +1228,7 @@ fn mutex_mark_store_returns(e : Expr, rets : MutexReturns) -> Unit {
 /// value (its result), so there the guarded parameter's escape is judged at the pair.
 fn check_mutex_store_result(tc : TypeChecker, env : Env, e : Expr, ty : Ty, rets : MutexReturns) -> Unit {
   let key = span_key(expr_span(e))
-  let kind = match rets.leaves.get(key) {
-    Some(k) => k
-    None => return
-  }
+  let kind = match rets.leaves.get(key) { Some(k) => k; None => return }
   match kind {
     MlValue | MlParam => {
       if !is_send_ty(tc, ty, []) { mg_mark_store_return(tc, expr_span(e), rets.store) }
@@ -1501,55 +1248,38 @@ fn check_mutex_store_result(tc : TypeChecker, env : Env, e : Expr, ty : Ty, rets
           }
         }
       }
-      let _ = check_mutex_value(tc, env, e, ty)
+      if !check_mutex_value(tc, env, e, ty) && rets.store is MsUpdate && env.region_st is Some(st) { region_new_value(tc, env, st, e) }
     }
     MlPair =>
-      match e {
-        ETuple(es, _) => {
-          let escaped = mutex_param_escaped(env, rets.param)
-          let mut keeps = false
-          mutex_each_leaf(es[0], fn(v : Expr) -> Unit {
-            if !(rets.leaves.get(span_key(expr_span(v))) is Some(MlParam)) { return }
-            keeps = true
-            if escaped {
-              tc_err(
-                tc,
-                expr_span(v),
-                "E_NOT_SEND",
-                MUTEX_ALIAS_DIAG,
-                "uniquely owned value or Send",
-                "guarded value captured by a closure",
-                "do not capture the guarded value in a closure that can outlive the callback, or return a fresh value",
-              )
-            }
-          })
-          match env.region_st {
-            Some(st) if !(escaped && keeps) => {
-              let r = reg_of(tc, env, st, es[1])
-              let old = !keeps && !escaped && es[1] is EIdent(name, _) && name == rets.param &&
-                env_lookup_depth(env, name) == rets.depth
-              let taken = match r { Some(x) => (x & REG_FRESH) != 0 && !reg_shares(st, x, -1); None => true }
-              if !(old || taken) { rets.takes = false }
-              region_check_replace(tc, env, st, es, keeps)
-            }
-            _ => ()
+      if e is ETuple(es, _) {
+        let escaped = mutex_param_escaped(env, rets.param)
+        let mut keeps = false
+        mutex_each_leaf(es[0], fn(v : Expr) -> Unit {
+          if !(rets.leaves.get(span_key(expr_span(v))) is Some(MlParam)) { return }
+          keeps = true
+          if escaped {
+            tc_err(
+              tc, expr_span(v), "E_NOT_SEND", MUTEX_ALIAS_DIAG, "uniquely owned value or Send", "guarded value captured by a closure",
+              "do not capture the guarded value in a closure that can outlive the callback, or return a fresh value",
+            )
           }
+        })
+        if env.region_st is Some(st) && !(escaped && keeps) {
+          let r = reg_of(tc, env, st, es[1])
+          let old = !keeps && !escaped && es[1] is EIdent(name, _) && name == rets.param && env_lookup_depth(env, name) == rets.depth
+          let taken = match r { Some(x) => (x & REG_FRESH) != 0 && !reg_shares(st, x, -1); None => true }
+          if !(old || taken) { rets.takes = false }
+          region_check_replace(tc, env, st, es, keeps)
+          mutex_each_leaf(es[0], fn(v : Expr) -> Unit { region_new_value(tc, env, st, v) })
         }
-        _ => ()
       }
     MlOpaque =>
-      match ty {
-        TTuple(ts) if ts.length() == 2 =>
-          tc_err(
-            tc,
-            expr_span(e),
-            "E_NOT_SEND",
-            "`Mutex::replace_with` on a non-Send payload must return a pair literal",
-            "`(new_value, result)`",
-            ty_to_string(ty),
-            "write the pair where it is returned, so that its new value can be checked for unique ownership",
-          )
-        _ => ()
+      if ty is TTuple(ts) && ts.length() == 2 {
+        tc_err(
+          tc, expr_span(e), "E_NOT_SEND", "`Mutex::replace_with` on a non-Send payload must return a pair literal",
+          "`(new_value, result)`", ty_to_string(ty),
+          "write the pair where it is returned, so that its new value can be checked for unique ownership",
+        )
       }
   }
 }
@@ -1582,23 +1312,22 @@ fn mutex_param_escaped(env : Env, name : String) -> Bool {
 // about where they come from. `param_mask` follows what the closure stores into them, and an
 // object that is also part of a lock's value (`owner_mask`) becomes a debt of that closure
 // (`RegDebt`): it is only paid by calls whose other values all come from that lock, or are
-// new and held by nobody outside (`region_feed`).
+// new and held by nobody outside (`region_feed`). A parameter that is a function is a link to
+// what the calls pass for it (`reg_pass`): what the closure does with it is judged for each.
 
 /// `escaped_below_depth` of a value no outer place holds.
 let REG_INF : Int = 1000000
 /// A value is referred to as `node * 8 + flags`. Nothing else owns it:
 let REG_FRESH : Int = 1
-/// it is some part of the node, reached by a projection:
+/// it is some part of the node, reached by a projection.
 let REG_VIEW : Int = 2
-/// it is a local of the innermost callback that nothing aliased before this use.
-let REG_LOCAL : Int = 4
 
 ///|
 struct RegNode {
   /// Locks (`1 << k`) whose guarded value it is, or may hold a part of.
   mut borrow_lock_mask : Int
-  /// Locks whose guarded value it may hold a part of in a function that a closure is given: no
-  /// type tells what that captured. It can be called and passed on, but not leave the lock.
+  /// Locks whose guarded value is part of what was passed for the parameter it is, or for one
+  /// that it holds. What the closure does with that is judged for what was passed (`reg_pass`).
   mut given_lock_mask : Int
   /// Locks whose guarded value changes when it is changed in place.
   mut in_lock_mask : Int
@@ -1614,8 +1343,9 @@ struct RegNode {
   detached : Bool
   /// For a closure literal, the locks its parameters were checked against; else `-1`.
   mut clo_locks : Int
-  /// It is a parameter of a closure, and a function.
-  mut fn_param : Bool
+  /// For a parameter of a closure, the scope of its binding: what is declared further out may
+  /// hold it after the call. Else `REG_INF`.
+  mut param_depth : Int
   /// Locks whose guarded value it is really part of; `in_lock_mask` also has those that the
   /// parameter of a closure may only be part of, by its type.
   mut owner_mask : Int
@@ -1628,11 +1358,25 @@ struct RegNode {
   mut clo : Int
   /// Its type, interned. While that is not settled, it may be of any.
   mut ty : Option[Int]
-  /// `REG_WHOLE`, `REG_LITERAL`, or `REG_FILLED`.
+  /// `REG_WHOLE`, `REG_LITERAL`, or `REG_MADE`.
   mut filled : Int
+  /// A function that a call made may have run while it had this: what else that had may be in there.
+  mut loose : Bool
   children : Array[Int]
   parents : Array[Int]
 }
+
+/// `RegNode.filled`: it stands for all that a value of its type may hold,
+let REG_WHOLE : Int = -2
+/// for one container alone,
+let REG_LITERAL : Int = -1
+/// for the objects in a value where what else a call or a closure put there has nodes, and so have
+/// the functions in there (`region_args_at`, `region_feed`),
+let REG_MADE : Int = 0
+/// in what a call made (`region_made`), for the objects that can have no function (code can put these where none gets),
+let REG_CLOSED : Int = 1
+/// or for the others.
+let REG_OPEN : Int = 2
 
 /// `fed`: some call may pass a value from outside every lock.
 let REG_FED_OUTSIDE : Int = 0x3FFF_FFFF
@@ -1657,8 +1401,6 @@ struct RegClo {
   param_tys : Array[Ty]
   param_at : Array[Int]
   debts : Array[RegDebt]
-  /// What it passes to a function that one of its parameters is or holds.
-  given : Array[RegGiven]
   /// Where its results go, and whether they can hold what it captures.
   ret : Int
   mut ret_holds : Bool
@@ -1666,16 +1408,11 @@ struct RegClo {
   mut node : Int
   /// The call that may pass it a value from elsewhere, for the report.
   mut call : String
+  /// The callback calls it itself, not only code that is given it.
+  mut direct : Bool
   /// Its events in `RegionState.log`.
   from : Int
   mut to : Int
-}
-
-///|
-struct RegGiven {
-  reg : Int
-  ty : Ty
-  value : Expr
 }
 
 ///|
@@ -1713,8 +1450,24 @@ struct RegionState {
   clos : Array[RegClo]
   /// Calls of named functions and `dyn` methods, for `region_ask_calls`.
   calls : Array[RegCall]
+  /// The functions named or written here, by node, for the same.
+  fns : Array[(Int, Expr)]
+  /// The node that a `move` into a lock gives to a value, the one it had, and the `move`.
+  moved : Map[Int, (Int, Expr)]
   /// The closure whose body was checked last.
   mut last_clo : Int
+  /// A parameter of a closure that is no function, and what was passed for it: only for a
+  /// closure from before the lock was taken. The others hold by their type for any call.
+  passes : Array[(Int, Int)]
+  /// Of such a parameter, the new objects that calls may pass for it (`reg_pass_made`). And the
+  /// edges to these from what holds the parameter, if there is no other reason for them, with
+  /// the bit of the closure.
+  made_for : Map[Int, Array[Int]]
+  as_param : Map[Int64, Int64]
+  /// Of a function that a call made: what those of that call share, all that they have (`region_env`).
+  envs : Map[Int, Int]
+  /// Links made by `reg_as`, by node and type.
+  views : Map[Int64, Int]
   /// Found by `reg_settle` for `region_debts`: closures that left a part of a lock's value in
   /// a parameter, and closure nodes that got a new `fed`.
   shared : Array[(Int64, Int)]
@@ -1742,12 +1495,11 @@ struct RegionState {
   /// `reg_parts_of` and `reg_own_slots`, once computed.
   parts_of : Map[Int, RegParts]
   slots_of : Map[Int, RegParts]
+  shown : Map[Int64, RegShown]
   /// Reports made before the callback.
   errors : Int
   /// Some node has a type that is not settled.
   mut untyped : Bool
-  /// The identifier just checked was uniquely owned until this use.
-  mut ident_unique : Bool
   /// Where the current callback's results go, and those of the lock callback checked last.
   mut ret : Option[Int]
   mut last_ret : Option[Int]
@@ -1756,58 +1508,46 @@ struct RegionState {
 ///|
 fn reg_new(st : RegionState, link~ : Bool = false, ext~ : Bool = false, detached~ : Bool = false, clo_locks~ : Int = -1) -> Int {
   st.nodes.push(RegNode::{
-    borrow_lock_mask: 0,
-    given_lock_mask: 0,
-    in_lock_mask: 0,
-    escaped_below_depth: REG_INF,
-    has_external_nonsend: ext,
-    link: link,
-    part: false,
-    detached: detached,
-    clo_locks: clo_locks,
-    fn_param: false,
-    owner_mask: 0,
-    param_mask: 0L,
-    fed: 0,
-    clo: -1,
-    ty: None,
-    filled: REG_WHOLE,
-    children: [],
-    parents: [],
+    borrow_lock_mask: 0, given_lock_mask: 0, in_lock_mask: 0, owner_mask: 0, param_mask: 0L, escaped_below_depth: REG_INF,
+    param_depth: REG_INF, has_external_nonsend: ext, link, part: false, detached, clo_locks, fed: 0, clo: -1, ty: None,
+    filled: REG_WHOLE, loose: false, children: [], parents: [],
   })
   (st.nodes.length() - 1) * 8
 }
 
 ///|
 /// Carries facts from the nodes in `work` along their edges: what a node may hold goes up
-/// to its containers, where it may end up goes down to its parts. Returns false when a
-/// value borrowed from a lock is reachable from outside its callback.
-fn reg_settle(st : RegionState, work : Array[Int]) -> Bool {
+/// to its containers, where it may end up goes down to its parts. False when a value borrowed from
+/// a lock is reachable from outside its callback. `edge`: only that between the two in `work` is new.
+fn reg_settle(st : RegionState, work : Array[Int], edge~ : Bool = false) -> Bool {
   let mut ok = true
+  let new = if edge { work.copy() } else { [] }
+  let mut left = new.length()
   while work.pop() is Some(id) {
     let n = st.nodes[id]
+    let (down, up) = if left == 0 { (n.children, n.parents) } else if id == new[0] { ([new[1]], []) } else { ([], [new[0]]) }
+    if left > 0 { left = left - 1 }
     n.borrow_lock_mask = n.borrow_lock_mask | n.in_lock_mask
-    let mut k = 0
-    while k < st.lock_depths.length() {
-      if (st.active_locks & (1 << k)) != 0 && reg_link_store(
-        false, false, n.escaped_below_depth < st.lock_depths[k], (reg_holds(st, id) & (1 << k)) != 0,
-        false, false, false,
-      ) != 0 { ok = false }
-      k = k + 1
-    }
+    ok = ok && !reg_lets_out(st, n, n.escaped_below_depth, id)
     let owners = n.owner_mask & st.active_locks
     if n.param_mask != 0L && owners != 0 { st.shared.push((n.param_mask, owners)) }
     // Calling a closure calls none of those it captures, unless it returns one.
     let fed = if n.clo >= 0 && !st.clos[n.clo].ret_holds { 0 } else { n.fed }
-    for c in (if n.detached { [] } else { n.children }) {
+    let depth = reg_depth(n)
+    for c in (if n.detached { [] } else { down }) {
       let cn = st.nodes[c]
-      if n.escaped_below_depth < cn.escaped_below_depth || (n.in_lock_mask & cn.in_lock_mask.lnot()) != 0 ||
-        (n.owner_mask & cn.owner_mask.lnot()) != 0 || (n.param_mask & cn.param_mask) != n.param_mask ||
-        (fed & cn.fed.lnot()) != 0 {
-        cn.escaped_below_depth = reg_min(cn.escaped_below_depth, n.escaped_below_depth)
-        cn.in_lock_mask = cn.in_lock_mask | n.in_lock_mask
+      // That a parameter may be guarded says nothing about what a call passes for it.
+      let bits = if st.as_param.length() == 0 { 0L } else { st.as_param.get(reg_pair(id, c)).unwrap_or(0L) }
+      let in_lock = if bits != 0L { n.owner_mask } else { n.in_lock_mask }
+      let param_mask = n.param_mask & bits.lnot()
+      if depth < cn.escaped_below_depth || (in_lock & cn.in_lock_mask.lnot()) != 0 ||
+        (n.owner_mask & cn.owner_mask.lnot()) != 0 || (param_mask & cn.param_mask) != param_mask ||
+        (fed & cn.fed.lnot()) != 0 || (n.loose && !cn.loose) {
+        cn.escaped_below_depth = reg_min(cn.escaped_below_depth, depth)
+        cn.in_lock_mask = cn.in_lock_mask | in_lock
         cn.owner_mask = cn.owner_mask | n.owner_mask
-        cn.param_mask = cn.param_mask | n.param_mask
+        cn.param_mask = cn.param_mask | param_mask
+        cn.loose = cn.loose || n.loose
         if (fed & cn.fed.lnot()) != 0 {
           cn.fed = cn.fed | fed
           if cn.clo >= 0 { st.refed.push(c) }
@@ -1816,19 +1556,46 @@ fn reg_settle(st : RegionState, work : Array[Int]) -> Bool {
         work.push(c)
       }
     }
-    for p in n.parents {
+    for p in up {
       let pn = st.nodes[p]
-      if (n.borrow_lock_mask & pn.borrow_lock_mask.lnot()) != 0 || (n.given_lock_mask & pn.given_lock_mask.lnot()) != 0 ||
+      let is_param = pn.link && pn.param_depth < REG_INF
+      let borrow = if is_param { 0 } else { n.borrow_lock_mask }
+      let given = if is_param { reg_holds(st, id) } else { n.given_lock_mask }
+      if (borrow & pn.borrow_lock_mask.lnot()) != 0 || (given & pn.given_lock_mask.lnot()) != 0 ||
         (n.has_external_nonsend && !pn.has_external_nonsend) {
-        pn.borrow_lock_mask = pn.borrow_lock_mask | n.borrow_lock_mask
-        pn.given_lock_mask = pn.given_lock_mask | n.given_lock_mask
+        pn.borrow_lock_mask = pn.borrow_lock_mask | borrow
+        pn.given_lock_mask = pn.given_lock_mask | given
         pn.has_external_nonsend = pn.has_external_nonsend || n.has_external_nonsend
         st.ver = st.ver + 1
         work.push(p)
       }
     }
+    for x in st.passes {
+      let (p, a) = x
+      let (pn, an) = (st.nodes[p], st.nodes[a])
+      if a == id && (reg_holds(st, id) & pn.given_lock_mask.lnot()) != 0 {
+        pn.given_lock_mask = pn.given_lock_mask | reg_holds(st, id)
+        st.ver = st.ver + 1
+        work.push(p)
+      }
+      if p == id && n.escaped_below_depth < reg_min(n.param_depth, an.escaped_below_depth) {
+        an.escaped_below_depth = n.escaped_below_depth
+        st.ver = st.ver + 1
+        work.push(a)
+      }
+    }
   }
   ok
+}
+
+///|
+/// `r` is part of the values of `locks` from now on. False if that is an error.
+fn reg_own(st : RegionState, r : Int, locks : Int) -> Bool {
+  let n = st.nodes[r / 8]
+  if (locks & (n.owner_mask & n.in_lock_mask).lnot()) != 0 { st.ver = st.ver + 1 }
+  n.owner_mask = n.owner_mask | locks
+  n.in_lock_mask = n.in_lock_mask | locks
+  reg_settle(st, [r / 8])
 }
 
 ///|
@@ -1837,7 +1604,40 @@ fn reg_min(a : Int, b : Int) -> Int {
 }
 
 ///|
-fn reg_edge(st : RegionState, from : Int, to : Int) -> Bool {
+/// `escaped_below_depth` of what a node holds: what a function parameter is lives longer than
+/// the scope of that.
+fn reg_depth(n : RegNode) -> Int {
+  if n.link && n.escaped_below_depth >= n.param_depth { REG_INF } else { n.escaped_below_depth }
+}
+
+///|
+/// Whether node `t` holds part of a guarded value that `n`, declared at `depth`, must not get. What a
+/// function had that ran (`RegNode.loose`), that may have left anywhere outside.
+fn reg_lets_out(st : RegionState, n : RegNode, depth : Int, t : Int) -> Bool {
+  let depth = if n.loose && (n.owner_mask & st.active_locks) == 0 { -1 } else { depth }
+  let borrow = st.nodes[t].borrow_lock_mask & st.active_locks
+  for k in 0..<st.lock_depths.length() {
+    if reg_link_store(false, false, depth < st.lock_depths[k], (borrow & (1 << k)) != 0, false, false, false) != 0 { return true }
+  }
+  false
+}
+
+///|
+/// The bit in `param_mask` of the closure that has node `p` as a parameter.
+fn reg_param_bit(st : RegionState, p : Int) -> Int64 {
+  for q in 0..<st.clos.length() { if st.clos[q].params.contains(p) { return 1L << reg_min(q, REG_CLO_BITS) } }
+  0L
+}
+
+///|
+fn reg_pair(f : Int, t : Int) -> Int64 {
+  f.to_int64() * 4294967296L + t.to_int64()
+}
+
+///|
+/// `from` may hold `to` from now on. False if that lets part of a guarded value out of its lock:
+/// it is not noted then, for what follows to be judged without it.
+fn reg_edge(st : RegionState, from : Int, to : Int, as_param~ : Int64 = 0L) -> Bool {
   let f = from / 8
   let t = to / 8
   let n = st.nodes[f]
@@ -1846,12 +1646,21 @@ fn reg_edge(st : RegionState, from : Int, to : Int) -> Bool {
     st.ver = st.ver + 1
   }
   if f == t { return true }
+  let mut ok = true
   if !n.children.contains(t) {
+    if reg_lets_out(st, n, reg_depth(n), t) { return false }
     n.children.push(t)
     st.nodes[t].parents.push(f)
     st.ver = st.ver + 1
+    if as_param != 0L { st.as_param.set(reg_pair(f, t), as_param) }
+    for m in st.made_for.get(t).unwrap_or([]) { ok = reg_edge(st, from, m * 8, as_param=reg_param_bit(st, t)) && ok }
+    for m in st.made_for.get(f).unwrap_or([]) { ok = reg_made_edge(st, f, m, to) && ok }
+  } else if st.as_param.get(reg_pair(f, t)) is Some(bits) && (bits & as_param) != bits {
+    // Two reasons for it.
+    if as_param == 0L { st.as_param.remove(reg_pair(f, t)) } else { st.as_param.set(reg_pair(f, t), bits & as_param) }
+    st.ver = st.ver + 1
   }
-  reg_settle(st, [f, t])
+  reg_settle(st, [f, t], edge=true) && ok
 }
 
 ///|
@@ -1863,11 +1672,11 @@ fn reg_group(st : RegionState, refs : Array[Int], link~ : Bool = false, detached
 }
 
 ///|
-/// A new value made of `refs`. It is as unaliased as they are.
+/// A new value made of `refs`.
 fn reg_build(st : RegionState, refs : Array[Int]) -> Int {
   let r = reg_group(st, refs)
-  for x in refs { if (x & (REG_FRESH | REG_LOCAL)) == 0 { return r } }
-  r | REG_LOCAL
+  st.nodes[r / 8].filled = REG_LITERAL
+  r
 }
 
 ///|
@@ -1890,27 +1699,209 @@ fn reg_each(st : RegionState, r : Int, all : Bool, f : (Int) -> Unit) -> Unit {
 }
 
 ///|
-/// Locks (`1 << k`) the value of `e` may hold a part of.
-fn region_expr_locks(tc : TypeChecker, env : Env, st : RegionState, e : Expr) -> Int {
-  match reg_of(tc, env, st, e) { Some(r) => reg_holds(st, r / 8) & st.active_locks; None => 0 }
+/// The objects that a store of a value of type `t` in `dst` may change: `dst` itself or, if that
+/// is some part of a node, those among its parts whose type can take such a value, or a part of it.
+fn reg_targets(tc : TypeChecker, st : RegionState, dst : Int, t : Ty) -> Array[Int] {
+  let out : Array[Int] = []
+  let all : Array[Int] = []
+  let stored = reg_parts(tc, st, t)
+  let seen : Map[Int64, Bool] = Map([])
+  // The type by which it is reached, if that is known, shows what may be in there.
+  let work = [(reg_strip(dst), -1)]
+  while work.pop() is Some((x, as_ty)) {
+    if seen.contains(reg_pair(as_ty + 1, x)) { continue }
+    seen.set(reg_pair(as_ty + 1, x), true)
+    let id = x / 8
+    let n = st.nodes[id]
+    let part = (x & REG_VIEW) != 0 || (n.link && n.part)
+    // What a function captured has nodes of its own.
+    if !n.link && n.clo == -1 && !out.contains(id) {
+      all.push(id)
+      if !part || reg_parts_meet(reg_shown(tc, st, id, as_ty).slots, stored) { out.push(id) }
+    }
+    if n.detached || !(n.link || part) { continue }
+    let ty = match n.ty { Some(ty) if n.link && n.part && (as_ty < 0 || reg_narrows(tc, st, as_ty, ty)) => ty; _ => as_ty }
+    for c in n.children { work.push((c * 8 + (if part { REG_VIEW } else { 0 }), ty)) }
+  }
+  // It goes somewhere: if the types show no place for it, any of them may be that.
+  if out.length() > 0 { out } else { all }
+}
+
+///|
+/// Visits each node in `work` once, and what it holds, if `f` says so. `f` may add others to `work`.
+fn reg_walk(st : RegionState, work : Array[Int], f : (Int, RegNode) -> Bool) -> Unit {
+  let seen : Map[Int, Bool] = Map([])
+  while work.pop() is Some(id) {
+    if seen.contains(id) { continue }
+    seen.set(id, true)
+    let n = st.nodes[id]
+    if f(id, n) { for c in n.children { work.push(c) } }
+  }
+}
+
+///|
+/// Whether `r` is a variable that was made here, not part of something.
+fn reg_is_slot(st : RegionState, r : Int) -> Bool {
+  st.nodes[r / 8].link && (r & REG_VIEW) == 0
 }
 
 ///|
 /// Whether `r` holds an object of a value guarded by one of `locks`, rather than a detached copy.
 fn reg_shares(st : RegionState, r : Int, locks : Int) -> Bool {
-  let n = st.nodes[r / 8]
-  if n.detached || (n.borrow_lock_mask & locks) == 0 { return (n.in_lock_mask & locks) != 0 }
-  if (n.in_lock_mask & locks) != 0 { return true }
-  let seen : Map[Int, Bool] = Map([])
-  let work = [r / 8]
-  while work.pop() is Some(id) {
-    if seen.contains(id) { continue }
+  let mut found = false
+  if ((st.nodes[r / 8].borrow_lock_mask | st.nodes[r / 8].in_lock_mask) & locks) != 0 {
+    reg_walk(st, [r / 8], fn(_, n) {
+      found = found || (n.in_lock_mask & locks) != 0
+      !found && !n.detached
+    })
+  }
+  found
+}
+
+///|
+/// The functions that a value may be or hold: closures written in this callback (`RegionState.clos`),
+/// and nodes, of those that are part of a guarded value, and of those that nothing is known of.
+struct RegFns {
+  clos : Array[Int]
+  owned : Array[Int]
+  open : Array[Int]
+}
+
+///|
+/// The functions that `r` may be, or, with `inside`, all that code can call that is given `r`: also
+/// what closures return. What an unknown one captured, only that itself can call.
+fn reg_fns(tc : TypeChecker, st : RegionState, r : Option[Int], inside~ : Bool = false) -> RegFns {
+  let out = RegFns::{ clos: [], owned: [], open: [] }
+  let work = match r { Some(r) => [r / 8]; None => [] }
+  reg_walk(st, work, fn(id, n) {
+    if n.clo >= 0 {
+      out.clos.push(n.clo)
+      if inside && st.clos[n.clo].ret_holds { work.push(st.clos[n.clo].ret / 8) }
+      return false
+    }
+    // There is none in what shows only by such a type (`reg_as`).
+    let none = n.ty is Some(ty) && !(st.intern.nodes[ty] is ITFn(_, _)) && !reg_parts_of(tc, st, ty).opaque
+    if !n.link && (n.owner_mask & st.active_locks) != 0 {
+      out.owned.push(id)
+      return !n.detached
+    }
+    if !n.link && (n.clo == REG_CLO_UNKNOWN || (!none && n.filled == REG_WHOLE)) { out.open.push(id) }
+    n.clo == -1 && !none && !n.detached
+  })
+  out
+}
+
+///|
+/// The results of the closures that a function value `r` may be or hold.
+fn reg_returns(st : RegionState, r : Int) -> Array[Int] {
+  let out : Array[Int] = []
+  if st.clos.length() == 0 { return out }
+  reg_walk(st, [r / 8], fn(_, n) {
+    if n.clo >= 0 && st.clos[n.clo].ret_holds { out.push(st.clos[n.clo].ret) }
+    n.clo < 0
+  })
+  out
+}
+
+///|
+/// Whether `r` holds part of a guarded value for certain, not only by its type.
+fn reg_owned(st : RegionState, r : Int) -> Bool {
+  let mut owned = false
+  reg_each(st, r, true, fn(id) { owned = owned || (st.nodes[id].owner_mask & st.active_locks) != 0 })
+  owned
+}
+
+///|
+/// Locks (`1 << k`) for which code given `refs` may get at an object from elsewhere: neither
+/// part of that lock's value, nor made in its callback and held by nobody outside.
+fn reg_elsewhere(st : RegionState, refs : Array[Int]) -> Int {
+  let outer = if st.lock_depths.length() > 0 { st.lock_depths[0] } else { 0 }
+  let mut owners = 0
+  let mut depth = REG_INF
+  let work : Array[Int] = []
+  for r in refs { work.push(r / 8) }
+  reg_walk(st, work, fn(_, n) {
+    let own = n.owner_mask & st.active_locks
+    owners = owners | own
+    if own != 0 { return false }
+    let keeps = n.clo >= 0 && !st.clos[n.clo].ret_holds
+    if !keeps || n.escaped_below_depth < outer { depth = reg_min(depth, n.escaped_below_depth) }
+    if n.clo >= 0 && !keeps { work.push(st.clos[n.clo].ret / 8) }
+    !keeps && !n.detached
+  })
+  if depth < outer || (owners & (owners - 1)) != 0 || reg_apart(st, refs) { return REG_FED_OUTSIDE }
+  let mut bad = if owners == 0 { 0 } else { REG_FED_OUTSIDE & owners.lnot() }
+  for k in 0..<st.lock_depths.length() { if (st.active_locks & (1 << k)) != 0 && depth < st.lock_depths[k] { bad = bad | (1 << k) } }
+  bad
+}
+
+///|
+/// Whether a function that ran had a part of `refs`, but is not in there with all that it had: that
+/// may be anywhere in this part by now, or this in that.
+fn reg_apart(st : RegionState, refs : Array[Int]) -> Bool {
+  if st.envs.length() == 0 { return false }
+  let (seen, up) : (Map[Int, Bool], Array[Int]) = (Map([]), [])
+  let work : Array[Int] = []
+  for r in refs { work.push(r / 8) }
+  reg_walk(st, work, fn(id, n) {
     seen.set(id, true)
-    let m = st.nodes[id]
-    if (m.in_lock_mask & locks) != 0 { return true }
-    if !m.detached { for c in m.children { work.push(c) } }
+    let own = (n.owner_mask & st.active_locks) != 0
+    if n.loose && !own { up.push(id) }
+    !own && !n.detached
+  })
+  while up.pop() is Some(id) {
+    for p in st.nodes[id].parents {
+      let n = st.nodes[p]
+      if !n.loose || seen.contains(p) || (n.owner_mask & st.active_locks) != 0 { continue }
+      if st.envs.contains(p) { return true }
+      seen.set(p, true)
+      up.push(p)
+    }
   }
   false
+}
+
+///|
+/// What the closures `clos` captured, and all that this leads to.
+fn reg_kept(st : RegionState, clos : Array[Int]) -> Map[Int, Bool] {
+  let kept : Map[Int, Bool] = Map([])
+  let work : Array[Int] = []
+  for q in clos { if st.clos[q].node >= 0 { work.extend(st.nodes[st.clos[q].node].children) } }
+  reg_walk(st, work, fn(id, n) {
+    kept.set(id, true)
+    !n.detached
+  })
+  kept
+}
+
+///|
+/// What those that pass an object to one of the closures `clos` find in there of `x`, which that
+/// left in the parameter. An object that is made anew each time that the closure runs, and that
+/// nobody else has, is only the functions and shared objects in there, but for the parameters. `kept`:
+/// `reg_kept` of `clos`.
+fn reg_left(st : RegionState, clos : Array[Int], kept : Map[Int, Bool], x : Int) -> Array[Int] {
+  let lock_depth = if st.lock_depths.length() > 0 { st.lock_depths[0] } else { 0 }
+  let out : Array[Int] = []
+  let seen : Map[Int, Bool] = Map([])
+  // With the link by which it is there, if that shows only a part of it (`reg_as`).
+  let work = [(x / 8, x / 8)]
+  while work.pop() is Some((id, by)) {
+    if seen.contains(id) && id == by { continue }
+    seen.set(id, true)
+    let n = st.nodes[id]
+    let mut own = false
+    let mut shared = n.clo != -1 || (n.owner_mask & st.active_locks) != 0 || n.escaped_below_depth < lock_depth || kept.contains(id) ||
+      (n.has_external_nonsend && n.param_depth < REG_INF)
+    for q in clos {
+      own = own || st.clos[q].params.contains(id)
+      shared = shared || ((n.param_mask & (1L << reg_min(q, REG_CLO_BITS))) != 0L && st.clos[q].ret_holds)
+    }
+    if own { continue }
+    if shared { out.push(by * 8) } else if !n.detached {
+      for c in n.children { work.push((c, if n.link && n.part && n.ty is Some(_) { id } else { c })) }
+    }
+  }
+  out
 }
 
 ///|
@@ -1934,65 +1925,34 @@ fn reg_ty_id(tc : TypeChecker, st : RegionState, t : Ty) -> Int {
 }
 
 ///|
+/// `reg_parts` of an interned type.
+fn reg_parts_of(tc : TypeChecker, st : RegionState, id : Int) -> RegParts {
+  if st.parts_of.get(id) is Some(p) { return p }
+  let ids : Map[Int, Bool] = Map([])
+  let opaque = ty_nonsend_parts_id(tc, st.intern, match st.intern.nodes[id] { ITFn(_, r) => r; _ => id }, ids, rest=true)
+  if st.intern.nodes[id] is ITFn(_, _) { ids.set(id, true) }
+  let p = RegParts::{ ids, opaque }
+  st.parts_of.set(id, p)
+  p
+}
+
+///|
 /// The non-`Send` types a value of type `t` can hand over: for a function, what it returns.
 fn reg_parts(tc : TypeChecker, st : RegionState, t : Ty) -> RegParts {
   reg_parts_of(tc, st, reg_ty_id(tc, st, t))
 }
 
 ///|
-/// Whether a value of type `t` may be or hold a function value.
-fn reg_holds_fn(tc : TypeChecker, st : RegionState, t : Ty) -> Bool {
-  t is TFn(_, _) || reg_parts(tc, st, t).opaque
+/// Whether all in a value of type `t` can be in one of type `of` too.
+fn reg_narrows(tc : TypeChecker, st : RegionState, of : Int, t : Int) -> Bool {
+  let parts = reg_parts_of(tc, st, of)
+  parts.opaque || parts.ids.contains(t)
 }
 
 ///|
-/// Collects the types that can be stored into a value of type `id` in place: elements of
-/// its containers and its `mut` fields. Returns true when something in it is opaque.
-fn reg_slots_id(tc : TypeChecker, intern : TyIntern, id : Int, out : Map[Int, Bool], seen : Map[Int, Bool]) -> Bool {
-  if ty_intern_is_send(intern, id) || seen.contains(id) { return false }
-  if seen.length() > TY_NONSEND_MAX_PARTS { return true }
-  seen.set(id, true)
-  match intern.nodes[id] {
-    ITUnary("Array", e) | ITUnary("FixedArray", e) => ty_nonsend_parts_id(tc, intern, e, out)
-    ITBinary("Map", a, b) => ty_nonsend_parts_id(tc, intern, a, out) || ty_nonsend_parts_id(tc, intern, b, out)
-    ITUnary("ImmArray", e) | ITUnary("Option", e) => reg_slots_id(tc, intern, e, out, seen)
-    ITBinary(_, a, b) => reg_slots_id(tc, intern, a, out, seen) || reg_slots_id(tc, intern, b, out, seen)
-    ITTuple(es) => {
-      for e in es { if reg_slots_id(tc, intern, e, out, seen) { return true } }
-      false
-    }
-    ITStruct(name, aids) =>
-      match tc_lookup_struct_info(tc, name) {
-        Some(si) => {
-          let subst = make_subst_ids(si.decl.type_params, aids)
-          let mut i = 0
-          while i < si.field_tys.length() {
-            let fid = ty_intern_ty(tc, intern, si.field_tys[i], subst)
-            if (if si.field_muts[i] { ty_nonsend_parts_id(tc, intern, fid, out) } else { reg_slots_id(tc, intern, fid, out, seen) }) {
-              return true
-            }
-            i = i + 1
-          }
-          false
-        }
-        None => true
-      }
-    ITEnum(name, aids) =>
-      match tc_lookup_enum_info_qualified(tc, name) {
-        Some(ei) => {
-          let subst = make_subst_ids(ei.decl.type_params, aids)
-          for v in ei.variants {
-            for t in v.field_tys {
-              if reg_slots_id(tc, intern, ty_intern_ty(tc, intern, t, subst), out, seen) { return true }
-            }
-          }
-          false
-        }
-        None => true
-      }
-    ITLeaf(k, _) => !reg_leaf_known(k)
-    _ => true
-  }
+/// Whether a value of type `t` may be or hold a function value.
+fn reg_holds_fn(tc : TypeChecker, st : RegionState, t : Ty) -> Bool {
+  t is TFn(_, _) || reg_parts(tc, st, t).opaque
 }
 
 ///|
@@ -2013,68 +1973,140 @@ fn reg_parts_meet(a : RegParts, b : RegParts) -> Bool {
 }
 
 ///|
-/// Whether code that is given `dst` can leave a `src` (or a part of it) in it. `whole`:
-/// `dst` is passed as `mut`, so it can be replaced itself.
-fn reg_may_hold(tc : TypeChecker, st : RegionState, dst : Ty, src : Ty, whole : Bool) -> Bool {
-  let slots = if whole { reg_parts(tc, st, dst) } else { reg_slots(tc, st, dst) }
+/// Whether code that is given `dst` can leave a `src` (or a part of it) in it.
+fn reg_may_hold(tc : TypeChecker, st : RegionState, dst : Ty, src : Ty) -> Bool {
+  let slots = reg_slots(tc, st, dst)
   (slots.opaque || slots.ids.length() > 0) && reg_parts_meet(slots, reg_parts(tc, st, src))
+}
+
+///|
+/// The types that are in any of `all`.
+fn reg_union(all : Array[RegParts]) -> RegParts {
+  let ids : Map[Int, Bool] = Map([])
+  let mut opaque = false
+  for p in all {
+    for id in p.ids.keys() { ids.set(id, true) }
+    opaque = opaque || p.opaque
+  }
+  RegParts::{ ids, opaque }
+}
+
+///|
+/// The types that are in both.
+fn reg_common(a : RegParts, b : RegParts) -> RegParts {
+  if a.opaque { return b }
+  if b.opaque { return a }
+  let ids : Map[Int, Bool] = Map([])
+  for id in a.ids.keys() { if b.ids.contains(id) { ids.set(id, true) } }
+  RegParts::{ ids, opaque: false }
+}
+
+///|
+/// The types of what can be stored in a value of type `id` itself, not in something it holds.
+fn reg_own_slots(tc : TypeChecker, st : RegionState, id : Int) -> RegParts {
+  if st.slots_of.get(id) is Some(p) { return p }
+  let ids : Map[Int, Bool] = Map([])
+  let mut opaque = false
+  let mut stored : Array[Int] = []
+  match st.intern.nodes[id] {
+    ITUnary("Array", e) | ITUnary("FixedArray", e) => stored = [e]
+    ITBinary("Map", a, b) => stored = [a, b]
+    ITUnary("ImmArray", _) | ITUnary("Option", _) | ITBinary(_, _, _) | ITTuple(_) | ITEnum(_, _) => ()
+    // What a function keeps is what it is called with.
+    ITFn(ps, _) => stored = ps
+    ITLeaf(k, _) => opaque = !reg_leaf_known(k)
+    ITStruct(name, ids) =>
+      match tc_lookup_struct_info(tc, name) {
+        Some(si) => { for i, t in ty_intern_all(tc, st.intern, si.field_tys, make_subst_ids(si.decl.type_params, ids)) { if si.field_muts[i] { stored.push(t) } } }
+        None => opaque = true
+      }
+    _ => opaque = true
+  }
+  for x in stored { opaque = ty_nonsend_parts_id(tc, st.intern, x, ids) || opaque }
+  let p = RegParts::{ ids, opaque }
+  st.slots_of.set(id, p)
+  p
+}
+
+///|
+/// The types of what can be stored in place in objects of the types in `parts`.
+fn reg_slots_of(tc : TypeChecker, st : RegionState, parts : RegParts) -> RegParts {
+  if parts.opaque { return parts }
+  let all : Array[RegParts] = []
+  for id in parts.ids.keys() { all.push(reg_own_slots(tc, st, id)) }
+  reg_union(all)
+}
+
+///|
+/// The types of the objects that a node stands for, and of what can be stored in place in these.
+struct RegShown {
+  parts : RegParts
+  slots : RegParts
+}
+
+///|
+/// That of node `id`, as far as it shows by the type `as_ty`, or, with `-1`, all.
+fn reg_shown(tc : TypeChecker, st : RegionState, id : Int, as_ty : Int) -> RegShown {
+  let n = st.nodes[id]
+  let ty = n.ty.unwrap_or(-1)
+  let key = reg_pair(as_ty + 1, ty * 8 + (if n.clo != -1 { 7 } else { n.filled - REG_WHOLE }))
+  if st.shown.get(key) is Some(s) { return s }
+  let any = ty < 0 || (n.clo == -1 && st.intern.nodes[ty] is ITFn(_, _))
+  let mut own = RegParts::{ ids: Map(if any || (n.clo == -1 && n.filled == REG_CLOSED) { [] } else { [(ty, true)] }), opaque: any }
+  if !any && n.clo == -1 && n.filled != REG_LITERAL {
+    let all = reg_parts_of(tc, st, ty)
+    if n.filled <= REG_MADE || all.ids.length() > TY_NONSEND_MAX_PARTS { own = all } else {
+      for x in all.ids.keys() { if reg_parts_of(tc, st, x).opaque == (n.filled == REG_OPEN) { own.ids.set(x, true) } }
+    }
+  }
+  let parts = if as_ty < 0 { own } else { reg_common(own, reg_parts_of(tc, st, as_ty)) }
+  let s = RegShown::{ parts, slots: reg_slots_of(tc, st, parts) }
+  st.shown.set(key, s)
+  s
 }
 
 ///|
 /// The non-`Send` types that can be stored into a value of type `t` in place.
 fn reg_slots(tc : TypeChecker, st : RegionState, t : Ty) -> RegParts {
-  let ids : Map[Int, Bool] = Map([])
-  let opaque = reg_slots_id(tc, st.intern, reg_ty_id(tc, st, t), ids, Map([]))
-  RegParts::{ ids, opaque }
+  let parts = reg_parts(tc, st, t)
+  reg_slots_of(tc, st, if t is TFn(_, _) { RegParts::{ ids: parts.ids, opaque: true } } else { parts })
+}
+
+///|
+/// The types of what a value of type `t` brings along: for a function, what it returns, and
+/// what it can leave in what it is given.
+fn reg_gives(tc : TypeChecker, st : RegionState, t : Ty) -> RegParts {
+  let all = [reg_parts(tc, st, t)]
+  if t is TFn(ps, _) { for x in ps { if !reg_is_send(tc, st, x) { all.push(reg_slots(tc, st, x)) } } }
+  reg_union(all)
+}
+
+///|
+/// The types of what code that has a value of type `t` can put in there: in what is stored in
+/// place, and in what a function gets, as nothing shows what that does with it.
+fn reg_takes(tc : TypeChecker, st : RegionState, t : Ty) -> RegParts {
+  let (ps, r) = match t { TFn(ps, r) => (ps, r); _ => return reg_slots(tc, st, t) }
+  let all = [reg_own_slots(tc, st, reg_ty_id(tc, st, TFn(ps, r)))]
+  if !reg_is_send(tc, st, r) { all.push(reg_takes(tc, st, r)) }
+  reg_union(all)
 }
 
 ///|
 fn region_state_new(tc : TypeChecker) -> RegionState {
   RegionState::{
-    nodes: [],
-    lock_depths: [],
-    lock_parts: [],
-    lock_names: [],
-    lock_stack: [],
-    active_locks: 0,
-    clos: [],
-    calls: [],
-    last_clo: -1,
-    shared: [],
-    refed: [],
-    feeding: false,
-    log: [],
-    now: -1,
-    running: [],
-    in_repeat: 0,
-    quiet: false,
-    ver: 0,
-    ran: Map([]),
-    stopped: false,
-    exprs: Map([]),
-    var_reg: Map([]),
-    intern: ty_intern_new(),
-    parts_of: Map([]),
-    slots_of: Map([]),
-    errors: tc.diagnostics.length(),
-    untyped: false,
-    ident_unique: false,
-    ret: None,
-    last_ret: None,
+    nodes: [], lock_depths: [], lock_parts: [], lock_names: [], lock_stack: [], active_locks: 0, clos: [], calls: [], fns: [],
+    moved: Map([]), last_clo: -1, passes: [], made_for: Map([]), as_param: Map([]), envs: Map([]), views: Map([]), shared: [],
+    refed: [], feeding: false, log: [], now: -1, running: [], in_repeat: 0, quiet: false, ver: 0, ran: Map([]), stopped: false,
+    exprs: Map([]), var_reg: Map([]), intern: ty_intern_new(), parts_of: Map([]), slots_of: Map([]), shown: Map([]),
+    errors: tc.diagnostics.length(), untyped: false, ret: None, last_ret: None,
   }
 }
 
 ///|
 /// Enters the callback of a lock on a non-`Send` value: `name` is the guarded parameter.
 fn region_enter_lock(tc : TypeChecker, env : Env, name : String, t : Ty, sp~ : Span = EMPTY_SPAN) -> Unit {
-  let st = match env.region_st {
-    Some(s) => s
-    None => {
-      let s = region_state_new(tc)
-      env.region_st = Some(s)
-      s
-    }
-  }
+  if env.region_st is None { env.region_st = Some(region_state_new(tc)) }
+  let st = match env.region_st { Some(st) => st; None => return }
   let k = st.lock_depths.length()
   if k >= 30 {
     tc_err(tc, sp, "E_NOT_SEND", "too many nested or repeated `Mutex` callbacks in one lock", "at most 30", "more than 30", "move some `Mutex` callbacks into separate functions")
@@ -2083,7 +2115,9 @@ fn region_enter_lock(tc : TypeChecker, env : Env, name : String, t : Ty, sp~ : S
     return
   }
   st.lock_depths.push(env_depth(env) - 1)
-  st.lock_parts.push(reg_parts(tc, st, t))
+  let parts = reg_parts(tc, st, t)
+  // A function may have captured anything.
+  st.lock_parts.push(RegParts::{ ids: parts.ids, opaque: parts.opaque || t is TFn(_, _) })
   st.lock_names.push(name)
   st.lock_stack.push(k)
   st.active_locks = st.active_locks | (1 << k)
@@ -2091,8 +2125,7 @@ fn region_enter_lock(tc : TypeChecker, env : Env, name : String, t : Ty, sp~ : S
   st.ver = st.ver + 1
   let r = reg_new(st)
   reg_typed(tc, st, r, t)
-  st.nodes[r / 8].in_lock_mask = 1 << k
-  st.nodes[r / 8].owner_mask = 1 << k
+  let _ = reg_own(st, r, 1 << k)
   region_bind(tc, env, st, name, Some(r), false)
   st.ret = Some(reg_new(st, link=true))
 }
@@ -2103,7 +2136,8 @@ fn region_leave_lock(tc : TypeChecker, env : Env, st : RegionState) -> Unit {
   let k = match st.lock_stack.pop() { Some(k) => k; None => -1 }
   if k < 0 { return }
   let bit = 1 << k
-  region_ask_calls(tc, st, bit)
+  region_later(tc, env, st, k)
+  region_ask_calls(tc, st, k)
   st.active_locks = st.active_locks & bit.lnot()
   if st.lock_stack.length() == 0 {
     env.region_st = None
@@ -2126,8 +2160,8 @@ fn region_leave_lock(tc : TypeChecker, env : Env, st : RegionState) -> Unit {
 }
 
 ///|
-/// A nested closure may be given any part of a guarded value its parameters can be, a function
-/// that captured one, and anything from outside. Returns its index in `st.clos`; its results go
+/// A nested closure may be given any part of a guarded value its parameters can be, and anything
+/// from outside; for a function, see `reg_pass`. Returns its index in `st.clos`; its results go
 /// to `st.ret`.
 fn region_enter_closure(tc : TypeChecker, env : Env, st : RegionState, params : Array[Param], tys : Array[Ty]) -> Int {
   st.log.push(EvBlock(0))
@@ -2137,34 +2171,26 @@ fn region_enter_closure(tc : TypeChecker, env : Env, st : RegionState, params : 
   st.ret = Some(ret)
   let clo = st.clos.length()
   st.clos.push(RegClo::{
-    params: [], param_tys: [], param_at: [], debts: [], given: [], ret, ret_holds: false, node: -1, call: "",
+    params: [], param_tys: [], param_at: [], debts: [], ret, ret_holds: false, node: -1, call: "", direct: false,
     from, to: 0,
   })
-  let mut i = 0
-  while i < params.length() {
-    if !reg_is_send(tc, st, tys[i]) {
-      let r = reg_new(st, ext=true)
+  for i in 0..<params.length() {
+    if reg_is_send(tc, st, tys[i]) { continue }
+    let r = reg_new(st, link=tys[i] is TFn(_, _), ext=true)
+    let n = st.nodes[r / 8]
+    if n.link { n.ty = Some(reg_ty_id(tc, st, tys[i])) } else {
       reg_typed(tc, st, r, tys[i])
       let parts = reg_parts(tc, st, tys[i])
-      let mut k = 0
-      while k < st.lock_parts.length() {
-        if (st.active_locks & (1 << k)) != 0 && reg_parts_meet(parts, st.lock_parts[k]) {
-          st.nodes[r / 8].in_lock_mask = st.nodes[r / 8].in_lock_mask | (1 << k)
-        }
-        k = k + 1
+      for k in 0..<st.lock_parts.length() {
+        if (st.active_locks & (1 << k)) != 0 && reg_parts_meet(parts, st.lock_parts[k]) { n.in_lock_mask = n.in_lock_mask | (1 << k) }
       }
-      let n = st.nodes[r / 8]
       n.param_mask = 1L << reg_min(clo, REG_CLO_BITS)
-      if tys[i] is TFn(_, _) {
-        n.fn_param = true
-        n.given_lock_mask = st.active_locks
-      }
-      st.clos[clo].params.push(r / 8)
-      st.clos[clo].param_tys.push(tys[i])
-      st.clos[clo].param_at.push(i)
-      region_bind(tc, env, st, params[i].name, Some(r), false)
     }
-    i = i + 1
+    st.clos[clo].params.push(r / 8)
+    st.clos[clo].param_tys.push(tys[i])
+    st.clos[clo].param_at.push(i)
+    region_bind(tc, env, st, params[i].name, Some(r), false)
+    n.param_depth = n.escaped_below_depth
   }
   clo
 }
@@ -2172,10 +2198,7 @@ fn region_enter_closure(tc : TypeChecker, env : Env, st : RegionState, params : 
 ///|
 /// Binds the innermost `name`, just defined, to `r`. A `mut` one is a slot of its own.
 fn region_bind(tc : TypeChecker, env : Env, st : RegionState, name : String, r : Option[Int], is_mut : Bool) -> Unit {
-  let b = match env_lookup(env, name) {
-    Some(b) => b
-    None => return
-  }
+  let b = match env_lookup(env, name) { Some(b) => b; None => return }
   let depth = env_lookup_depth(env, name)
   let key = name + "#" + depth.to_string()
   if reg_is_send(tc, st, b.ty) {
@@ -2192,13 +2215,9 @@ fn region_bind(tc : TypeChecker, env : Env, st : RegionState, name : String, r :
 
 ///|
 fn region_bind_expr(tc : TypeChecker, env : Env, name : String, init : Expr, is_mut~ : Bool = false, part~ : Bool = false) -> Unit {
-  match env.region_st {
-    Some(st) => {
-      let r = reg_of(tc, env, st, init)
-      region_bind(tc, env, st, name, if part { match r { Some(x) => Some(x | REG_VIEW); None => None } } else { r }, is_mut)
-    }
-    None => ()
-  }
+  let st = match env.region_st { Some(st) => st; None => return }
+  let r = match reg_of(tc, env, st, init) { Some(x) if part => Some(x | REG_VIEW); r => r }
+  region_bind(tc, env, st, name, r, is_mut)
 }
 
 ///|
@@ -2213,31 +2232,22 @@ fn region_bind_pattern(tc : TypeChecker, env : Env, p : Pattern, scrut : Expr) -
 /// Region of a binding or a top-level constant; `None` if it is `Send`. A binding made before
 /// the callback gets its node at its first use.
 fn reg_var(tc : TypeChecker, env : Env, st : RegionState, name : String) -> Option[Int] {
-  match env_lookup(env, name) {
-    Some(b) => {
-      if reg_is_send(tc, st, b.ty) { return None }
-      let depth = env_lookup_depth(env, name)
-      let key = name + "#" + depth.to_string()
-      match st.var_reg.get(key) {
-        Some(r) => {
-          reg_learn(tc, st, r, b.ty)
-          Some(r)
-        }
-        None => {
-          let r = reg_new(st, ext=true)
-          reg_typed(tc, st, r, b.ty)
-          st.nodes[r / 8].escaped_below_depth = depth
-          st.var_reg.set(key, r)
-          Some(r)
-        }
-      }
-    }
-    None =>
-      match tc.consts.get(name) {
-        Some(t) if reg_is_send(tc, st, t) => None
-        _ => Some(reg_top_level(st, name))
-      }
+  let b = match env_lookup(env, name) {
+    Some(b) => b
+    None => return if tc.consts.get(name) is Some(t) && reg_is_send(tc, st, t) { None } else { Some(reg_top_level(st, name)) }
   }
+  if reg_is_send(tc, st, b.ty) { return None }
+  let depth = env_lookup_depth(env, name)
+  let key = name + "#" + depth.to_string()
+  if st.var_reg.get(key) is Some(r) {
+    reg_learn(tc, st, r, b.ty)
+    return Some(r)
+  }
+  let r = reg_new(st, ext=true)
+  reg_typed(tc, st, r, b.ty)
+  st.nodes[r / 8].escaped_below_depth = depth
+  st.var_reg.set(key, r)
+  Some(r)
 }
 
 ///|
@@ -2268,21 +2278,47 @@ fn reg_learn(tc : TypeChecker, st : RegionState, r : Int, t : Ty) -> Unit {
 ///|
 fn reg_top_level(st : RegionState, name : String) -> Int {
   let key = "@" + name
-  match st.var_reg.get(key) {
-    Some(r) => r
-    None => {
-      let r = reg_new(st, ext=true)
-      st.nodes[r / 8].escaped_below_depth = -1
-      st.var_reg.set(key, r)
-      r
-    }
-  }
+  if st.var_reg.get(key) is Some(r) { return r }
+  let r = reg_new(st, ext=true)
+  st.nodes[r / 8].escaped_below_depth = -1
+  st.var_reg.set(key, r)
+  r
 }
 
 ///|
 /// `r` without what is known of its owners.
 fn reg_strip(r : Int) -> Int {
-  r & (REG_FRESH | REG_LOCAL).lnot()
+  r & REG_FRESH.lnot()
+}
+
+///|
+/// `r` as what a container gets that takes it as a value of type `t`: a link that lets others in
+/// there see no more than such a value can lead to, if the object itself may have more.
+fn reg_as(tc : TypeChecker, st : RegionState, r : Int, t : Ty) -> Int {
+  reg_as_id(tc, st, r, reg_ty_id(tc, st, t))
+}
+
+///|
+/// `reg_as` for an interned type.
+fn reg_as_id(tc : TypeChecker, st : RegionState, r : Int, ty : Int) -> Int {
+  let id = r / 8
+  let n = st.nodes[id]
+  let parts = reg_parts_of(tc, st, ty)
+  if parts.opaque || n.detached || n.clo != -1 || (n.link && !n.part) { return r }
+  if !n.link {
+    let own = reg_shown(tc, st, id, -1).parts
+    let mut more = own.opaque
+    for x in own.ids.keys() { more = more || !parts.ids.contains(x) }
+    if !more { return r }
+  }
+  if n.link && n.ty == Some(ty) { return r }
+  let key = reg_pair(id, ty)
+  if st.views.get(key) is Some(w) { return w }
+  let w = reg_new(st, link=true)
+  st.nodes[w / 8].ty = Some(ty)
+  st.views.set(key, w)
+  let _ = reg_edge(st, w, id * 8 + REG_VIEW)
+  w
 }
 
 ///|
@@ -2349,26 +2385,20 @@ fn reg_of(tc : TypeChecker, env : Env, st : RegionState, e : Expr) -> Option[Int
 /// The regions of those of `es` that may not be `Send`.
 fn reg_refs(tc : TypeChecker, env : Env, st : RegionState, es : Array[Expr]) -> Array[Int] {
   let refs : Array[Int] = []
-  for e in es { match reg_of(tc, env, st, e) { Some(r) => refs.push(r); None => () } }
+  for e in es { match reg_val(tc, env, st, e) { Some(v) => refs.push(reg_as(tc, st, v.at, v.ty)); None => () } }
   refs
 }
 
 ///|
 /// The region of what a block evaluates to; `None` too when it never does.
 fn reg_tail(tc : TypeChecker, env : Env, st : RegionState, body : Array[Stmt]) -> Option[Int] {
-  match mutex_tail_expr(body) {
-    Some(tail) => reg_of(tc, env, st, tail)
-    None => None
-  }
+  match mutex_tail_expr(body) { Some(tail) => reg_of(tc, env, st, tail); None => None }
 }
 
 ///|
 /// The callback or closure being checked may return `r`.
 fn region_returns(st : RegionState, r : Option[Int]) -> Unit {
-  match (st.ret, r) {
-    (Some(ret), Some(x)) => { let _ = reg_edge(st, ret, x) }
-    _ => ()
-  }
+  if st.ret is Some(ret) && r is Some(x) { let _ = reg_edge(st, ret, x) }
 }
 
 ///|
@@ -2376,24 +2406,16 @@ fn region_returns(st : RegionState, r : Option[Int]) -> Unit {
 fn region_record(tc : TypeChecker, env : Env, st : RegionState, e : Expr, t : Ty) -> Unit {
   let key = span_idx_intern_base(tc.span_idx, expr_span(e))
   let from = st.nodes.length()
-  let unique = st.ident_unique
-  st.ident_unique = false
-  match e {
-    // The error of `x?` is a result of the closure too.
-    ETry(x, _) =>
-      match reg_val(tc, env, st, x) {
-        Some(v) =>
-          if (match v.ty { TOption(_) => false; TResult(_, err) => !reg_is_send(tc, st, err); _ => true }) {
-            region_returns(st, Some(reg_part(v.at)))
-          }
-        _ => ()
-      }
-    _ => ()
+  // The error of `x?` is a result of the closure too.
+  if e is ETry(x, _) && reg_val(tc, env, st, x) is Some(v) &&
+    (match v.ty { TOption(_) => false; TResult(_, err) => !reg_is_send(tc, st, err); _ => true }) {
+    region_returns(st, Some(reg_part(v.at)))
   }
   if reg_is_send(tc, st, t) {
     match e {
       EMethodCall(obj, m, args, sp) => { let _ = region_method(tc, env, st, obj, m, args, sp, e, t, true) }
       ECall(callee, args, sp) => { let _ = region_call(tc, env, st, callee, args, sp, e, t, true) }
+      EScope(_, f, _) => { let _ = region_run(tc, env, st, f, e, t, true) }
       _ => ()
     }
     st.exprs.set(key, ReSend)
@@ -2404,28 +2426,30 @@ fn region_record(tc : TypeChecker, env : Env, st : RegionState, e : Expr, t : Ty
   let mut r = match e {
     EIdent(name, _) =>
       if env_lookup(env, name) is Some(_) {
-        let v = reg_held(st, reg_var(tc, env, st, name))
-        let top = st.lock_stack[st.lock_stack.length() - 1]
-        if unique && top >= 0 && env_lookup_depth(env, name) >= st.lock_depths[top] { v | REG_LOCAL } else { v }
+        reg_held(st, reg_var(tc, env, st, name))
       } else if tc.consts.contains(name) {
         reg_top_level(st, name)
       } else if t is TFn(_, _) {
-        reg_unknown_fn(st)
+        reg_named_fn(st, e)
       } else if uniq_is_nullary_variant(tc, env, e, t) {
-        reg_new(st)
+        reg_build(st, [])
       } else {
         reg_outside(st)
       }
     EPath(q, m, sp) =>
       if rm_contains(tc.resolved_method_calls, sp, RM_TAG_CTOR) {
-        reg_new(st)
+        reg_build(st, [])
       } else if t is TFn(_, _) && expr_is_named_thread_fn(tc, q, m) {
-        reg_unknown_fn(st)
+        reg_named_fn(st, e)
       } else {
         reg_top_level(st, q + "::" + m)
       }
-    // A moved value nobody else holds leaves its binding.
-    EMove(x, _) if fresh && (st.nodes[of(x) / 8].borrow_lock_mask & st.active_locks) == 0 => reg_new(st)
+    // A moved value from outside the lock that nobody else holds leaves its binding.
+    EMove(x, _) if fresh && reg_from_outside(st, of(x)) && (reg_holds(st, of(x) / 8) & st.active_locks) == 0 => {
+      let r = reg_new(st)
+      st.moved.set(r / 8, (of(x) / 8, e))
+      r
+    }
     EMove(x, _) | EAs(x, _, _) | ENamedArg(_, _, x, _) | EMutArg(x, _) => reg_strip(of(x))
     ETry(x, _) | EField(x, _, _) | EIndex(x, _, _) =>
       match reg_of(tc, env, st, x) { Some(v) => reg_part(v); None => reg_outside(st) }
@@ -2433,10 +2457,7 @@ fn region_record(tc : TypeChecker, env : Env, st : RegionState, e : Expr, t : Ty
     EStructLit(_, spread, fields, _) => {
       let es : Array[Expr] = []
       for f in fields { es.push(f.value) }
-      match spread {
-        Some(base) => es.push(base)
-        None => ()
-      }
+      if spread is Some(base) { es.push(base) }
       reg_build(st, reg_refs(tc, env, st, es))
     }
     EBlock(body, _) => reg_either(st, [reg_tail(tc, env, st, body)])
@@ -2449,11 +2470,10 @@ fn region_record(tc : TypeChecker, env : Env, st : RegionState, e : Expr, t : Ty
     EClosure(params, _, body, sp) => {
       let refs : Array[Int] = []
       for name in closure_cached_capture_names(tc, sp, params, body) {
-        if env_lookup(env, name) is Some(_) {
-          match reg_var(tc, env, st, name) { Some(x) => refs.push(x); None => () }
-        }
+        if env_lookup(env, name) is Some(_) && reg_var(tc, env, st, name) is Some(x) { refs.push(x) }
       }
       let c = reg_group(st, refs, clo_locks=st.active_locks)
+      st.fns.push((c / 8, e))
       let n = st.nodes[c / 8]
       for x in refs { n.borrow_lock_mask = n.borrow_lock_mask | st.nodes[x / 8].in_lock_mask }
       if st.last_clo >= 0 {
@@ -2462,11 +2482,8 @@ fn region_record(tc : TypeChecker, env : Env, st : RegionState, e : Expr, t : Ty
         clo.node = c / 8
         clo.ret_holds = match t { TFn(_, ret) => !reg_is_send(tc, st, ret); _ => true }
         // The body may have settled what a parameter is.
-        match t {
-          TFn(ps, _) => {
-            for i in 0..<clo.param_at.length() { if clo.param_at[i] < ps.length() { clo.param_tys[i] = ps[clo.param_at[i]] } }
-          }
-          _ => ()
+        if t is TFn(ps, _) {
+          for i in 0..<clo.param_at.length() { if clo.param_at[i] < ps.length() { clo.param_tys[i] = ps[clo.param_at[i]] } }
         }
         st.last_clo = -1
       } else {
@@ -2476,6 +2493,7 @@ fn region_record(tc : TypeChecker, env : Env, st : RegionState, e : Expr, t : Ty
     }
     EMethodCall(obj, m, args, sp) => reg_held(st, region_method(tc, env, st, obj, m, args, sp, e, t, fresh))
     ECall(callee, args, sp) => reg_held(st, region_call(tc, env, st, callee, args, sp, e, t, fresh))
+    EScope(_, f, _) => reg_held(st, region_run(tc, env, st, f, e, t, fresh))
     // Every other expression is `Send`, or not known here.
     _ => reg_outside(st)
   }
@@ -2495,57 +2513,53 @@ fn reg_either(st : RegionState, refs : Array[Option[Int]]) -> Int {
 }
 
 ///|
-/// `dst` may hold `rhs` (the value of `value`) from now on. Reports `E_NOT_SEND` and returns
-/// false when that would let a guarded value out of its lock, or put a value that someone
-/// else can still reach into one. `slot`: `dst` is a binding being assigned, not changed.
-/// `into`: the objects that may change, when `dst` is given to a function (`reg_given`).
+/// `dst` may hold `rhs` (the value of `value`) from now on. Reports `E_NOT_SEND`, and is false, when
+/// that would let a guarded value out of its lock, or put one that others can still reach into it.
+/// `slot`: `dst` is a binding being assigned, not changed. `into`: the objects that may change, when a
+/// call may store it (`region_call_links`), and `held` what these get, if it is not just `rhs`. `made`:
+/// `value` is that call, which got `rhs` in an object of its own: top-level state in there is asked about.
 fn region_link_store(
   tc : TypeChecker, env : Env, st : RegionState, dst : Int, rhs : Int, value : Expr, t : Ty, slot~ : Bool = false,
-  into~ : Option[Array[Int]] = None, keep_move~ : Bool = false,
+  into~ : Option[Array[Int]] = None, held~ : Int = -1, made~ : Bool = false, keep_move~ : Bool = false,
 ) -> Bool {
   if !slot { reg_log(st, EvStore(dst, rhs, value, t, env.last_expr_fresh, env.last_expr_send_clo)) }
-  let targets = match into { Some(ids) => ids; None => [] }
-  if into is None { if slot { targets.push(dst / 8) } else { reg_each(st, dst, false, fn(id) { targets.push(id) }) } }
+  let targets = match into { Some(ids) => ids; None => if slot { [dst / 8] } else { reg_targets(tc, st, dst, t) } }
   let mut locks = 0
   if !slot {
     for id in targets {
+      let n = st.nodes[id]
       // One that got this value before was checked then; by now it holds the value itself.
-      if st.now >= 0 && (id == rhs / 8 || st.nodes[id].children.contains(rhs / 8)) { continue }
-      locks = locks | (st.nodes[id].in_lock_mask & st.active_locks)
+      if st.now >= 0 && (id == rhs / 8 || n.children.contains(rhs / 8)) { continue }
+      locks = locks | ((n.in_lock_mask | (if n.param_depth < REG_INF { n.given_lock_mask } else { 0 })) & st.active_locks)
     }
   }
-  if locks != 0 && !region_check_inward(tc, env, st, locks, rhs, value, t, into is Some(_), keep_move=keep_move) { return false }
-  let borrow = reg_holds(st, rhs / 8)
+  if locks != 0 {
+    if !made { mg_mark_expr_boundary(tc, expr_span(match value { ENamedArg(_, _, x, _) => x; _ => value }), MG_INWARD_LOCK_TAG, 7) }
+    if !region_check_inward(tc, env, st, locks, rhs, value, t, into is Some(_), keep_move=keep_move) { return false }
+  }
   let mut ok = true
-  for id in targets {
-    let mut k = 0
-    while k < st.lock_depths.length() {
-      if (st.active_locks & (1 << k)) != 0 && reg_link_store(
-        false, false, st.nodes[id].escaped_below_depth < st.lock_depths[k], (borrow & (1 << k)) != 0,
-        false, false, false,
-      ) != 0 { ok = false }
-      k = k + 1
-    }
-  }
-  if ok { for id in targets { ok = reg_edge(st, id * 8, rhs) && ok } }
+  for id in targets { ok = ok && !reg_lets_out(st, st.nodes[id], st.nodes[id].escaped_below_depth, rhs / 8) }
+  let held = if held >= 0 { held } else if slot { rhs } else { reg_as(tc, st, rhs, t) }
+  if ok { for id in targets { ok = reg_edge(st, id * 8, held) && ok } }
   region_debts(tc, st, expr_span(value))
   if !ok { region_out_err(tc, st, expr_span(value), rhs / 8, ty_to_string(t)) }
   ok
 }
 
 ///|
-/// A value put into a guarded one must come from that same value, or be owned by nobody else.
+/// A value put into a guarded one must come from that same value, or be new or made in the
+/// callback: nobody outside may have an object in there.
 fn region_check_inward(
   tc : TypeChecker, env : Env, st : RegionState, locks : Int, rhs : Int, value : Expr, t : Ty, by_call : Bool,
   keep_move~ : Bool = false,
 ) -> Bool {
-  mg_mark_expr_boundary(tc, expr_span(match value { ENamedArg(_, _, x, _) => x; _ => value }), MG_INWARD_LOCK_TAG, 7)
   let fresh = env.last_expr_fresh
   let send_clo = env.last_expr_send_clo
   let move_ok = env.last_ident_move_ok
   let n = st.nodes[rhs / 8]
-  let same_guard = (locks & (locks - 1)) == 0 && (n.borrow_lock_mask & st.active_locks) == locks && !n.has_external_nonsend && (!keep_move || uniq_ty_no_ptr_or_opaque(tc, t, [], allow_fn=true))
-  let reg_fresh = !reg_shares(st, rhs, st.active_locks) && ((rhs & REG_FRESH) != 0 || ((rhs & REG_LOCAL) != 0 && (n.borrow_lock_mask & st.active_locks) == 0))
+  let same_guard = (locks & (locks - 1)) == 0 && (!keep_move || uniq_ty_no_ptr_or_opaque(tc, t, [], allow_fn=true)) &&
+    (if (n.owner_mask & st.active_locks) == locks && !n.link { true } else { (n.borrow_lock_mask & st.active_locks) == locks && !n.has_external_nonsend && !reg_apart(st, [rhs]) })
+  let reg_fresh = !reg_shares(st, rhs, st.active_locks) && ((rhs & REG_FRESH) != 0 || (reg_elsewhere(st, [rhs]) & locks) == 0)
   env.last_expr_fresh = reg_fresh || (keep_move && fresh && !reg_shares(st, rhs, st.active_locks))
   if !keep_move {
     env.last_expr_send_clo = false
@@ -2562,10 +2576,7 @@ fn region_check_inward(
 /// Checks a store of `value` into `dst`, whose method is called or, with `assign`, which is
 /// the assigned place itself.
 fn check_mutex_store(tc : TypeChecker, env : Env, dst : Expr, value : Expr, t : Ty, assign~ : Bool = false) -> Unit {
-  let st = match env.region_st {
-    Some(st) => st
-    None => return
-  }
+  let st = match env.region_st { Some(st) => st; None => return }
   if reg_is_send(tc, st, t) { return }
   let d = match dst {
     EIdent(name, _) if assign => reg_var(tc, env, st, name)
@@ -2589,20 +2600,14 @@ fn region_check_replace(tc : TypeChecker, env : Env, st : RegionState, es : Arra
   let r = match reg_of(tc, env, st, es[1]) { Some(r) => r; None => return }
   let mut bad = false
   if keeps {
-    let ret_shares = (region_expr_locks(tc, env, st, es[1]) & lock) != 0
-    bad = reg_check_replace_with_leaf(true, true, false, ret_shares) != 0
+    bad = reg_check_replace_with_leaf(true, true, false, (reg_holds(st, r / 8) & st.active_locks & lock) != 0) != 0
   } else {
     let new_shares = match reg_of(tc, env, st, es[0]) { Some(v) => reg_shares(st, v, lock); None => false }
     // The stored leaf's freshness was checked when it was visited.
     if reg_check_replace_with_leaf(false, new_shares, true, false) != 0 &&
       !tc_has_diag_at_span_since(tc, 0, expr_span(es[0])) {
       tc_err(
-        tc,
-        expr_span(es[0]),
-        "E_NOT_SEND",
-        MUTEX_ALIAS_DIAG,
-        "uniquely owned value or Send",
-        "part of the guarded value",
+        tc, expr_span(es[0]), "E_NOT_SEND", MUTEX_ALIAS_DIAG, "uniquely owned value or Send", "part of the guarded value",
         "return a fresh value, or keep the guarded parameter itself as the new value",
       )
     }
@@ -2622,6 +2627,24 @@ fn region_check_replace(tc : TypeChecker, env : Env, st : RegionState, es : Arra
 }
 
 ///|
+/// Whether the value `r` was there before the innermost lock was taken.
+fn reg_from_outside(st : RegionState, r : Int) -> Bool {
+  let mut i = st.lock_stack.length()
+  while i > 0 {
+    i = i - 1
+    if st.lock_stack[i] >= 0 { return st.nodes[r / 8].escaped_below_depth < st.lock_depths[st.lock_stack[i]] }
+  }
+  true
+}
+
+///|
+/// `e`, which the innermost lock callback returns, is what that lock guards from then on.
+fn region_new_value(tc : TypeChecker, env : Env, st : RegionState, e : Expr) -> Unit {
+  let top = st.lock_stack[st.lock_stack.length() - 1]
+  if top >= 0 && reg_of(tc, env, st, e) is Some(r) { let _ = reg_own(st, r, 1 << top) }
+}
+
+///|
 /// `with_lock` / `replace_with` release the lock when their callback returns, so the
 /// result they hand out must not reach the guarded value. A non-`Send` result is
 /// rejected when it is opaque (a closure, `dyn Trait`, type parameter or `Ptr` may
@@ -2630,31 +2653,19 @@ fn region_check_replace(tc : TypeChecker, env : Env, st : RegionState, es : Arra
 fn check_with_lock_ret(
   tc : TypeChecker, elem : Ty, ret : Ty, sp : Span, method_name : String, fresh_copy~ : Bool = false,
 ) -> Unit {
-  match ret {
-    TError => return
-    _ => ()
-  }
-  if is_send_ty(tc, ret, []) ||
-    check_weak_stays_local(tc, ret, sp, "`Mutex::" + method_name + "` cannot return this value") {
-    return
-  }
+  if ret is TError || is_send_ty(tc, ret, []) ||
+    check_weak_stays_local(tc, ret, sp, "`Mutex::" + method_name + "` cannot return this value") { return }
   let intern = ty_intern_new()
-  let empty : Map[String, Int] = Map([])
-  let ret_id = ty_intern_ty(tc, intern, ret, empty)
-  let elem_id = ty_intern_ty(tc, intern, elem, empty)
-  let rp : Map[Int, Bool] = Map([])
-  let ep : Map[Int, Bool] = Map([])
+  let ret_id = ty_intern_ty(tc, intern, ret, Map([]))
+  let (rp, ep) : (Map[Int, Bool], Map[Int, Bool]) = (Map([]), Map([]))
   let opaque = ty_nonsend_parts_id(tc, intern, ret_id, rp)
   // An opaque guarded value (type parameter, closure, ...) may reach any type.
-  let elem_opaque = ty_nonsend_parts_id(tc, intern, elem_id, ep)
+  let elem_opaque = ty_nonsend_parts_id(tc, intern, ty_intern_ty(tc, intern, elem, Map([])), ep)
   let mut shared = ""
   for id in rp.keys() {
-    if ep.contains(id) {
-      let cand = ty_intern_display(intern, id)
-      if shared == "" || cand < shared {
-        shared = cand
-      }
-    }
+    if !ep.contains(id) { continue }
+    let cand = ty_intern_display(intern, id)
+    if shared == "" || cand < shared { shared = cand }
   }
   if opaque || elem_opaque || (shared != "" && !fresh_copy) {
     mutex_ret_err(tc, sp, method_name, shared, opaque || elem_opaque, ty_intern_display(intern, ret_id))
@@ -2664,18 +2675,12 @@ fn check_with_lock_ret(
 ///|
 fn mutex_ret_err(tc : TypeChecker, sp : Span, method_name : String, shared : String, captures : Bool, found : String) -> Unit {
   tc_err(
-    tc,
-    sp,
-    "E_NOT_SEND",
-    "`Mutex::" + method_name + "` returns a non-`Send` value that may be " +
-    (if captures { "or capture " } else { "" }) +
-    "part of the locked value" +
-    (if shared != "" { " (`" + shared + "`)" } else { "" }) +
-    ", which would escape the lock",
-    "Send",
-    found,
+    tc, sp, "E_NOT_SEND",
+    "`Mutex::" + method_name + "` returns a non-`Send` value that may be " + (if captures { "or capture " } else { "" }) +
+      "part of the locked value" + (if shared != "" { " (`" + shared + "`)" } else { "" }) + ", which would escape the lock",
+    "Send", found,
     "return only `Send` data from `" + method_name + "`: a scalar or `Send` field (e.g. `v.length()`), or an immutable snapshot such as `v.to_imm()`; a `.copy()` keeps the container's type and is rejected too" +
-    (if method_name == "replace_with" { "; to take the whole value out, put a new one in its place: `(new_value, v)`" } else { "" }),
+      (if method_name == "replace_with" { "; to take the whole value out, put a new one in its place: `(new_value, v)`" } else { "" }),
   )
 }
 
