@@ -37,8 +37,16 @@ fail() {
   echo "FAIL (prebuilt): $*" >&2
   exit 1
 }
+CR="$(printf '\r')"
+UNAME_S="$(uname -s)"
 has() { # <text> <what> <needle>...; Windows ends its lines with CR LF
-  _t="$(printf '%s' "$1" | tr -d '\r')"; _w=$2; shift 2
+  _t="$1"; _w=$2; shift 2
+  while :; do
+    case "$_t" in
+      *"$CR"*) _t="${_t%%"$CR"*}${_t#*"$CR"}" ;;
+      *) break ;;
+    esac
+  done
   for _n in "$@"; do
     case "$_t" in *"$_n"*) ;; *) fail "$_w: no \`$_n\` in: $_t" ;; esac
   done
@@ -66,7 +74,7 @@ __declspec(dllexport)
 int zv(void) { return VAL; }
 EOF
 printf 'int zv(void);\n#define ZV_BASE 1000\n' > "$P/include/zv.h"
-case "$(uname -s)" in
+case "$UNAME_S" in
   Darwin)
     SHIP=libzv.1.dylib
     $CC -shared -DVAL=7 -install_name "@rpath/$SHIP" -o "$P/lib/libzv.1.2.dylib" "$W/z.c"
@@ -123,7 +131,6 @@ PY
 # Shell-builtin file read / directory checks (avoid MSYS2 forks on Windows).
 first_line() { _fl=""; IFS= read -r _fl < "$1" || true; printf '%s\n' "${_fl%$CR}"; }
 first_line_eq() { _fl=""; IFS= read -r _fl < "$1" || true; [ "${_fl%$CR}" = "$2" ]; }
-CR="$(printf '\r')"
 count_dir_into() {
   _cd_n=0
   for _cd_f in "$2"/*; do
@@ -212,16 +219,20 @@ def write(name, data):
 # changed: the index follows, as long as the footer says.
 with open(os.path.join(tmp, "full.txz"), "rb") as f:
     xz = f.read()
-write("half.txz", xz[:len(xz) // 2])
+half = xz[:len(xz) // 2]
+write("half.txz", half)
 at = len(xz) - 13 - (int.from_bytes(xz[-8:-4], "little") + 1) * 4
-write("sum.txz", xz[:at] + bytes([xz[at] ^ 1]) + xz[at + 1:])
+sum_bad = xz[:at] + bytes([xz[at] ^ 1]) + xz[at + 1:]
+write("sum.txz", sum_bad)
 write("x86.txz", lzma.compress(lzma.decompress(xz), filters=[{"id": lzma.FILTER_X86}, {"id": lzma.FILTER_LZMA2}]))
+print(hashlib.sha256(half).hexdigest())
+print(hashlib.sha256(sum_bad).hexdigest())
 PY
 )"
-{ IFS= read -r FULL; IFS= read -r STAT; IFS= read -r FLAT; } <<EOF
+{ IFS= read -r FULL; IFS= read -r STAT; IFS= read -r FLAT; IFS= read -r HALF_SHA; IFS= read -r SUM_SHA; } <<EOF
 $_init_shas
 EOF
-FULL="${FULL%$CR}"; STAT="${STAT%$CR}"; FLAT="${FLAT%$CR}"
+FULL="${FULL%$CR}"; STAT="${STAT%$CR}"; FLAT="${FLAT%$CR}"; HALF_SHA="${HALF_SHA%$CR}"; SUM_SHA="${SUM_SHA%$CR}"
 
 # --- zl: its own bundled copy (value 1) unless a prebuilt is linked ---
 lib_toml() { # <prebuilt sections>: zl's manifest
@@ -238,6 +249,16 @@ EOF
 section() { # <name> <target> <file> <sha256> [objects]
   printf '\n[prebuilt.%s.%s]\nurl = "%s/%s"\nsha256 = "%s"\n' "$1" "$2" "$URL" "$3" "$4"
   [ $# -lt 5 ] || printf 'objects = ["%s"]\n' "$5"
+}
+section_into() { # <var> <name> <target> <file> <sha256> [objects]
+  _sec_var=$1; shift
+  _sec_val="
+[prebuilt.$1.$2]
+url = \"$URL/$3\"
+sha256 = \"$4\""
+  [ $# -lt 5 ] || _sec_val="${_sec_val}
+objects = [\"$5\"]"
+  eval "$_sec_var=\$_sec_val"
 }
 app_toml() { # <extra lines>
   wf > "$W/app/pion.toml" <<EOF
@@ -312,14 +333,16 @@ lib_toml ""
 out plain
 [ "$("$W/out/plain/app")" = 1 ] || fail "plain build"
 # The section alone changes nothing.
-lib_toml "$(section full "$HOST" full.txz "$FULL")"
+section_into _s_full full "$HOST" full.txz "$FULL"
+lib_toml "$_s_full"
 out section
 same_linked_image "$W/out/plain/app" "$W/out/section/app" || fail "an unselected prebuilt changed the program"
 dir_names_into _dn_sec "$W/out/section"
 dir_names_into _dn_pln "$W/out/plain"
 [ "$_dn_sec" = "$_dn_pln" ] || fail "an unselected prebuilt placed files"
 choose none
-lib_toml "$(section default "$HOST" full.txz "$FULL")"
+section_into _s_def default "$HOST" full.txz "$FULL"
+lib_toml "$_s_def"
 out none
 same_linked_image "$W/out/plain/app" "$W/out/none/app" || fail "prebuilt = \"none\" changed the program"
 app_toml ""
@@ -328,10 +351,12 @@ nocurl "$PIONC" check "$W/app" > /dev/null || fail "check"
 [ ! -d "$PION_CACHE_DIR/prebuilt" ] || fail "an unselected prebuilt reached the cache"
 LIBS='libs = ["zv"]'
 # The header comes from the sources: the archive of `flat` has none.
+section_into _s_def default "$HOST" full.txz "$FULL"
+section_into _s_flat flat "$HOST" flat.tgz "$FLAT" libzv.a
 lib_toml "$LIBS
 cc_flags = [\"-I../pk/include\"]
-$(section default "$HOST" full.txz "$FULL")
-$(section flat "$HOST" flat.tgz "$FLAT" libzv.a)"
+$_s_def
+$_s_flat"
 # The first download: the user's options for `tar` do not reach it, and nobody
 # asks for `xz`.
 [ "$(PATH="$W/noxz:$PATH" TAR_OPTIONS=--strip-components=1 TAR_READER_OPTIONS=hdrcharset=nosuch "$PIONC" run "$W/app" 2> "$W/log")" = 1007 ] || { cat "$W/log" >&2; fail "\`default\` is not used by itself, or TAR_OPTIONS or TAR_READER_OPTIONS counts, or a .tar.xz takes \`xz\`"; }
@@ -344,8 +369,9 @@ prebuilt = \"flat\""
 [ "$("$PIONC" run "$W/app" 2> "$W/log")" = 1009 ] || { cat "$W/log" >&2; fail "the exact target does not win over the plain section, or an archive of one file"; }
 
 echo "[2/6] build, run and test"
+section_into _s_full full "$HOST" full.txz "$FULL"
 lib_toml "$LIBS
-$(section full "$HOST" full.txz "$FULL")"
+$_s_full"
 choose full
 list_tree_into before "$W" app zl
 [ "$("$PIONC" run "$W/app" 2> /dev/null)" = 1007 ] || fail "run"
@@ -367,9 +393,11 @@ mkdir -p "$W/both"
 cp -R "$P/include" "$P/lib" "$P/licenses" "$W/both/"
 (cd "$W/both/lib" && { ar rcs libzv.a "$W/z.o" 2> /dev/null || llvm-ar rcs libzv.a "$W/z.o"; })
 tar_sha_into BOTH "$TMP_DIR/both.tgz" "$W/both" include lib licenses
+section_into _s_still still "$HOST" both.tgz "$BOTH" lib/libzv.a
+section_into _s_mov moving "$HOST" both.tgz "$BOTH"
 lib_toml "$LIBS
-$(section still "$HOST" both.tgz "$BOTH" lib/libzv.a)
-$(section moving "$HOST" both.tgz "$BOTH")"
+$_s_still
+$_s_mov"
 T="$W/out/turn"
 turn() { "$PIONC" build "$W/app" -o "${2:-$T}/app" 2> "$W/log" || { cat "$W/log" >&2; fail "$1"; }; }
 # Unchanged files are told by their state (0: also those just written).
@@ -382,7 +410,7 @@ done
 [ $WIN = 1 ] || ls "$PION_CACHE_DIR/hstat" | grep -q '^prebuilt-' || fail "the state of the placed files is not kept"
 # One changed after it was placed, as `codesign` does, stays while the library
 # is the same (the second time by the kept state), and once it is another.
-if [ "$(uname -s)" = Darwin ]; then
+if [ "$UNAME_S" = Darwin ]; then
   codesign -f -s - -i com.example.changed "$T/$SHIP" 2> "$W/log" || { cat "$W/log" >&2; fail "codesign of the library"; }
 else
   printf x >> "$T/$SHIP"
@@ -400,8 +428,9 @@ cp -R "$W/both" "$W/next"
 printf next >> "$W/next/lib/$SHIP"
 echo "the next licence" > "$W/next/licenses/Z.txt"
 tar_sha_into NEXT_SHA "$TMP_DIR/next.tgz" "$W/next" include lib licenses
+section_into _s_mov_next moving "$HOST" next.tgz "$NEXT_SHA"
 lib_toml "$LIBS
-$(section moving "$HOST" next.tgz "$NEXT_SHA")"
+$_s_mov_next"
 if err="$("$PIONC" build "$W/app" -o "$T/app" 2>&1)"; then fail "another library over a changed one: built"; fi
 has "$err" "another library over a changed one" 'error[E_PREBUILT_FETCH]' "$SHIP" "changed since"
 file_is "$T/$SHIP" "$W/mine.keep" || fail "a changed library was replaced by another"
@@ -416,8 +445,9 @@ first_line_eq "$T/licenses/zl/Z.txt" "the next licence" && file_is "$T/$SHIP" "$
 rm "$T/app"
 "$PIONC" build "$W/app" -o "$T/other" 2> "$W/log" || { cat "$W/log" >&2; fail "a second program with the same library"; }
 turn "the first program again"
+section_into _s_mov moving "$HOST" both.tgz "$BOTH"
 lib_toml "$LIBS
-$(section moving "$HOST" both.tgz "$BOTH")"
+$_s_mov"
 other() { # <what> <needle>...: the second program with another version is an error
   _o=$1; shift
   if err="$("$PIONC" build "$W/app" -o "$T/other" 2>&1)"; then fail "$_o: built"; fi
@@ -457,8 +487,9 @@ if err="$("$PIONC" build "$W/app" -o "$V/app" 2>&1)"; then fail "a link without 
 has "$err" "a link without a library" zv_nosuch
 file_is "$V/$SHIP" "$W/old_v.keep" && first_line_eq "$V/licenses/zl/Z.txt" "the licence" || fail "a failed link replaced the library"
 # A program that no longer uses it is not in the way of another version.
+section_into _s_mov moving "$HOST" both.tgz "$BOTH"
 lib_toml "$LIBS
-$(section moving "$HOST" both.tgz "$BOTH")"
+$_s_mov"
 choose moving
 "$PIONC" build "$W/app" -o "$V/other" 2> "$W/log" || { cat "$W/log" >&2; fail "a second program there"; }
 choose none
@@ -561,8 +592,9 @@ prebuilt = "moving"'
   lib_toml "$FIRST"
 fi
 unset PION_TEST_STAT_RACY_MS
+section_into _s_full full "$HOST" full.txz "$FULL"
 lib_toml "$LIBS
-$(section full "$HOST" full.txz "$FULL")"
+$_s_full"
 choose full
 mkdir -p "$W/out/js"
 echo '[{"package":"old"}]' > "$W/out/js/app-$HOST.prebuilt.json"
@@ -571,7 +603,7 @@ has "$json" "build --json" '"prebuilt":[{"package":"zl","name":"full","kind":"pr
 count_dir_into _cd_js "$W/out/js"
 [ "$_cd_js" = 3 ] || fail "build --json left files: $(dir_names "$W/out/js")"
 
-if [ "$(uname -s)" = Darwin ]; then
+if [ "$UNAME_S" = Darwin ]; then
   # In a bundle: code beside the program, the licences in the resources.
   B="$W/out/T.app/Contents"
   mkdir -p "$B/MacOS"
@@ -584,8 +616,9 @@ $SHIP" ] || fail "bundle: $(find "$B")"
 fi
 
 echo "[3/6] objects"
+section_into _s_stat stat "$HOST" stat.tgz "$STAT" zv-1.2/libzv.a
 lib_toml "$LIBS
-$(section stat "$HOST" stat.tgz "$STAT" zv-1.2/libzv.a)"
+$_s_stat"
 choose stat
 "$PIONC" build "$W/app" -o "$W/out/obj/app" 2> /dev/null || fail "objects"
 [ "$("$W/out/obj/app")" = 1009 ] || fail "objects: value"
@@ -601,8 +634,9 @@ cp "$TMP_DIR/stat.tgz" "$TMP_DIR/keep.tgz"
 $CC -c -fPIC -DVAL=11 -o "$W/z.o" "$W/z.c" 2> /dev/null || $CC -c -DVAL=11 -o "$W/z.o" "$W/z.c"
 (cd "$W" && { ar rcs "$S/libzv.a" z.o 2> /dev/null || llvm-ar rcs "$S/libzv.a" z.o; })
 tar_sha_into STAT_11 "$TMP_DIR/stat.tgz" "$W/st" zv-1.2
+section_into _s_stat11 stat "$HOST" stat.tgz "$STAT_11" zv-1.2/libzv.a
 lib_toml "$LIBS
-$(section stat "$HOST" stat.tgz "$STAT_11" zv-1.2/libzv.a)"
+$_s_stat11"
 has "$(affected)" "only sha256 changed" '"passed":1'
 mv "$TMP_DIR/keep.tgz" "$TMP_DIR/stat.tgz"
 
@@ -640,8 +674,9 @@ err="$("$PIONC" check "$W/app" 2>&1)" || fail "unknown package beside dev-depend
 has "$err" "unknown package beside dev-dependencies" 'note: ' 'written for `zll`' '[dev-dependencies]'
 if err="$("$PIONC" test "$W/app" 2>&1)"; then fail "test with an unknown package: passed"; fi
 has "$err" "test with an unknown package" 'E_PREBUILT_SELECT' 'written for `zll`'
+section_into _s_other full "$OTHER" full.txz "$FULL"
 lib_toml "$LIBS
-$(section full "$OTHER" full.txz "$FULL")"
+$_s_other"
 choose full
 bad "no package for the target" 'error[E_PREBUILT_SELECT]' "[prebuilt.full.$HOST]\` (it has: full.$OTHER)" "
 [link.dep.zl.$HOST]
@@ -682,8 +717,9 @@ if [ $WIN = 0 ]; then
   if err="$(PATH="$W/none" "$PIONC" build "$W/app" -o "$W/out/bad/app" 2>&1)"; then fail "no curl: built"; fi
   has "$err" "no curl" "\`curl\`, which is not on PATH"
 fi
+section_into _s_miss_obj stat "$HOST" stat.tgz "$STAT" zv-1.2/libother.a
 lib_toml "$LIBS
-$(section stat "$HOST" stat.tgz "$STAT" zv-1.2/libother.a)"
+$_s_miss_obj"
 choose stat
 bad "missing object" "\`zv-1.2/libother.a\`" "it has: " "zv-1.2/libzv.a"
 if [ $WIN = 0 ]; then
@@ -747,7 +783,7 @@ $(section full "$HOST" esc2.tgz "$E")"
   for id in "" /opt/zv/lib/$SHIP; do
     rm -rf "$W/id"
     mkdir -p "$W/id/lib"
-    if [ "$(uname -s)" = Darwin ]; then
+    if [ "$UNAME_S" = Darwin ]; then
       id="${id:-libzv.dylib}"
       $CC -shared -DVAL=7 -install_name "$id" -o "$W/id/lib/libzv.dylib" "$W/z.c"
       want="install name \`$id\`"; like="@rpath/libzv.dylib"
@@ -960,8 +996,17 @@ refused() { # <what> <needle>...: the build beside the program's own pion.toml f
   done
 }
 use() { # <archive> [objects]
+  case "$1" in
+    full.txz) _u_sha="$FULL" ;;
+    stat.tgz) _u_sha="$STAT" ;;
+    flat.tgz) _u_sha="$FLAT" ;;
+    half.txz) _u_sha="$HALF_SHA" ;;
+    sum.txz)  _u_sha="$SUM_SHA" ;;
+    *) sha_into _u_sha "$TMP_DIR/$1" ;;
+  esac
+  section_into _u_sec full "$HOST" "$1" "$_u_sha" ${2:+"$2"}
   lib_toml "$LIBS
-$(section full "$HOST" "$1" "$(sha "$TMP_DIR/$1")" ${2:+"$2"})"
+$_u_sec"
 }
 use full.txz
 for p in $BY; do
@@ -978,12 +1023,13 @@ BY=app
 for a in half sum; do
   use $a.txz
   refused "$a.txz" 'error[E_PREBUILT_FETCH]' "$URL/$a.txz" "is cut off or damaged inside, though its SHA-256 is right"
-  kept="$PION_CACHE_DIR/prebuilt/$(sha "$TMP_DIR/$a.txz")"
+  if [ "$a" = half ]; then _k_sha="$HALF_SHA"; else _k_sha="$SUM_SHA"; fi
+  kept="$PION_CACHE_DIR/prebuilt/$_k_sha"
   [ ! -e "$kept" ] && [ ! -e "$kept.part" ] || fail "$a.txz: something was kept"
 done
 if [ $WIN = 0 ]; then
   # One that `pionc` leaves to `tar`.
-  if [ "$(uname -s)" = Darwin ] || command -v xz > /dev/null; then
+  if [ "$UNAME_S" = Darwin ] || command -v xz > /dev/null; then
     use x86.txz
     "$PIONC" build "$W/app" -o "$W/out/x86/app" 2> "$W/log" || { cat "$W/log" >&2; fail "a .tar.xz with another filter"; }
     [ "$("$W/out/x86/app")" = 1007 ] || fail "a .tar.xz with another filter: value"
@@ -1003,7 +1049,7 @@ if [ $WIN = 0 ]; then
   # The name inside becomes the name of a file.
   rm -rf "$W/id"
   mkdir -p "$W/id/lib"
-  if [ "$(uname -s)" = Darwin ]; then
+  if [ "$UNAME_S" = Darwin ]; then
     $CC -shared -DVAL=7 -install_name @rpath/zv.so.toml -o "$W/id/lib/libzv.dylib" "$W/z.c"
   else
     $CC -shared -fPIC -DVAL=7 -Wl,-soname,zv.so.toml -o "$W/id/lib/libzv.so" "$W/z.c"
@@ -1059,7 +1105,7 @@ PY
   for BY in app far; do
     use big.tgz
     # bsdtar unpacks no more than what the archive says.
-    [ $BY = app ] || [ "$(uname -s)" = Darwin ] || use sparse.tgz
+    [ $BY = app ] || [ "$UNAME_S" = Darwin ] || use sparse.tgz
     refused "a large archive" 'error[E_PREBUILT_FETCH]' "unpacks to more than 4 MB" PION_PREBUILT_MAX_MB
   done
   BY=app
@@ -1079,7 +1125,7 @@ sha256 = \"$Z\""
   if err="$(PATH="$W/fake3:$PATH" "$PIONC" build "$W/app" -o "$W/out/bad/app" 2>&1)"; then fail "old curl: built"; fi
   has "$err" "old curl" "is larger than 1 MB"
   unset PION_PREBUILT_MAX_MB
-  if [ "$(uname -s)" = Darwin ]; then
+  if [ "$UNAME_S" = Darwin ]; then
     # Of a universal library the name for the target counts, not the first.
     if [ "$HOST" = arm64_apple ]; then A=arm64 B=x86_64; else A=x86_64 B=arm64; fi
     rm -rf "$W/id"
@@ -1094,8 +1140,9 @@ sha256 = \"$Z\""
     [ "$("$W/out/uni/app")" = 1007 ] || fail "a universal library: value"
   fi
 fi
+section_into _s_full full "$HOST" full.txz "$FULL"
 lib_toml "$LIBS
-$(section full "$HOST" full.txz "$FULL")"
+$_s_full"
 wf > "$W/mid/pion.toml" <<'EOF'
 [package]
 name = "mid"
@@ -1108,9 +1155,11 @@ zl = { path = "../zl" }
 prebuilt = "full"
 EOF
 printf 'import "zl"\npub fn v() -> Int64 { zl::value() }\n' > "$W/mid/src/lib.pion"
+section_into _s_full full "$HOST" full.txz "$FULL"
+section_into _s_stat stat "$HOST" stat.tgz "$STAT" zv-1.2/libzv.a
 lib_toml "$LIBS
-$(section full "$HOST" full.txz "$FULL")
-$(section stat "$HOST" stat.tgz "$STAT" zv-1.2/libzv.a)"
+$_s_full
+$_s_stat"
 app_toml 'mid = { path = "../mid" }
 [link.dep.zl]
 prebuilt = "stat"'
@@ -1124,8 +1173,9 @@ if [ $WIN = 0 ]; then
   [ -f "$W/out/fixed/licenses/zl/Foo::Bar.3" ] || fail "a licence with a colon in its name"
   "$PIONC" cache clear > /dev/null || fail "cache clear with read-only directories"
   [ ! -d "$PION_CACHE_DIR/prebuilt/$(sha "$TMP_DIR/fixed.tgz")" ] || fail "read-only directories stay in the cache"
+  section_into _s_full full "$HOST" full.txz "$FULL"
   lib_toml "$LIBS
-$(section full "$HOST" full.txz "$FULL")"
+$_s_full"
 fi
 
 echo "[5/6] shared cache"
@@ -1163,9 +1213,11 @@ if [ $WIN = 0 ]; then
   export PION_CACHE_MAX_KB=1
   "$PIONC" build "$W/app" -o "$W/out/room/app" 2> /dev/null || fail "build over the budget"
   [ -d "$PION_CACHE_DIR/prebuilt/$FULL" ] || fail "a build without a download emptied the cache"
+  section_into _s_full full "$HOST" full.txz "$FULL"
+  section_into _s_stat stat "$HOST" stat.tgz "$STAT" zv-1.2/libzv.a
   lib_toml "$LIBS
-$(section full "$HOST" full.txz "$FULL")
-$(section stat "$HOST" stat.tgz "$STAT" zv-1.2/libzv.a)"
+$_s_full
+$_s_stat"
   choose stat
   "$PIONC" build "$W/app" -o "$W/out/room/app" 2> /dev/null || fail "build with a download"
   [ "$(ls "$PION_CACHE_DIR/prebuilt" | grep -c '^[0-9a-f]*$')" = 1 ] && [ -d "$PION_CACHE_DIR/prebuilt/$STAT" ] || fail "a download did not make room: $(ls "$PION_CACHE_DIR/prebuilt")"
@@ -1187,8 +1239,9 @@ $(section stat "$HOST" stat.tgz "$STAT" zv-1.2/libzv.a)"
   "$PIONC" cache clear > /dev/null
   "$PIONC" fetch "$W/ws/c" > /dev/null 2>&1 || fail "fetch in a member"
   [ ! -d "$PION_CACHE_DIR/prebuilt/$FULL" ] || fail "fetch in a member took another's"
+  section_into _s_full full "$HOST" full.txz "$FULL"
   lib_toml "$LIBS
-$(section full "$HOST" full.txz "$FULL")"
+$_s_full"
   choose full
 fi
 PION_CACHE_MAX_KB=1 "$PIONC" cache prune > /dev/null || fail "prune"

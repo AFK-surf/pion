@@ -423,6 +423,11 @@ def build_package(a):
             "PION_QBE": sh_path(os.path.join(out_dir, "qbe" + exe)),
             "PION_RT_LIB": sh_path(os.path.join(out_dir, "libpionrt.a")),
         })
+        # Reuse the prebuilt std C objects when this job's bootstrap already produced them.
+        std_c_target = _SP.TOOLCHAIN_TARGETS.get(plat, "")
+        std_c_dir = os.path.join(out_dir, "std-c-obj", std_c_target) if std_c_target else ""
+        if std_c_dir and os.path.isfile(os.path.join(std_c_dir, "manifest.tsv")):
+            pe["PION_STD_C_OBJS"] = sh_path(std_c_dir)
         for k in ("PION_TARGET", "PION_SRC", "PION_REGISTRY"):
             pe.pop(k, None)
         if plat == "windows-x86_64":
