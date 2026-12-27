@@ -1,0 +1,177 @@
+///|
+/// `b` is given away after `chk(b)`, which keeps it in `KEPT`, or `after`, which has it in a value.
+fn cn_bag(names : String, chk : String, after~ : String = "", ret~ : String = "Int") -> (Bool, String, Array[Diagnostic]) {
+  let give = if after == "" { "ignore(chk(b))" } else { after }
+  check_one(
+    "struct Bag { mut n : Int }\nstruct E { n : Int }\nenum Low { No(Bag); Yes }\n#thread_local\nlet KEPT : Array[Bag] = []\nfn bag() -> Bag { Bag::{ n: 1 } }\n" + names +
+      "\nfn chk(b : Bag) -> " + ret + " { " + chk + " }\nfn give() -> Mutex[Bag] { let b = bag(); " + give + "; Mutex::new(move b) }\n",
+  )
+}
+
+///|
+fn cn_refused(got : (Bool, String, Array[Diagnostic]), why : String, what : String) -> Unit {
+  assert(got.2.length() == 1 && got.2[0].code == "E_NOT_SEND" && got.2[0].fixit.contains(why), what + "\n" + got.1)
+}
+
+///|
+/// A function is asked about before the body with the call is checked. The name must
+/// lead to the one the checker takes, or to none.
+test "unique after a call: the function a name leads to is the one that runs" {
+  // A top-level `let` goes before a function of its name.
+  let both = "fn put(b : Bag) -> Int { b.n }\nlet put : (Bag) -> Int = fn(b : Bag) -> Int { KEPT.push(b); b.n }"
+  cn_refused(cn_bag(both, "put(b)"), "passes it to `put`", both)
+  cn_refused(cn_bag(both, "b.n", after="ignore(put(b))"), "", both)
+  let other = "fn put(b : Bag) -> Int { b.n }\nlet put : (Bag) -> E = fn(b : Bag) -> E { KEPT.push(b); E::{ n: 1 } }"
+  cn_refused(cn_bag(other, "put(b).n"), "passes it to `put`", other)
+  // These make a value of the language, whatever function has the name. A `let` still goes first.
+  cn_refused(cn_bag("fn Some(b : Bag) -> Int { b.n }", "b.n", after="KEPT.push(Some(b).unwrap_or(bag()))"), "", "Some")
+  cn_refused(cn_bag("let Some : (Bag) -> Int = fn(b : Bag) -> Int { KEPT.push(b); b.n }", "Some(b)"), "passes it to `Some`", "let Some")
+  cn_refused(cn_bag("fn Ok(b : Bag) -> Int { b.n }", "Ok(b)", ret="Result[Bag, Int]", after="if chk(b) is Ok(k) { KEPT.push(k) }"), "which returns it", "Ok")
+  cn_refused(cn_bag("fn Err(b : Bag) -> Int { b.n }", "let r : Result[Int, Bag] = Err(b); if r is Err(k) { KEPT.push(k) }; 1"), "stores it in", "Err")
+  // A variant goes before a function of its type.
+  cn_refused(cn_bag("fn Low::No(b : Bag) -> Int { b.n }", "if Low::No(b) is No(k) { KEPT.push(k) }; 1"), "stores it in", "Low::No")
+  // So does a built-in static method.
+  let make = "fn Array::make(_n : Int, b : Bag) -> Int { b.n }"
+  cn_refused(cn_bag(make, "let xs = Array::make(1, b); KEPT.push(xs[0]); 1"), "stores it in", make)
+  let at = "let xs = Array::make(1, b); KEPT.push(xs[0])"
+  cn_refused(cn_bag(make, "b.n", after=at), "", make)
+  assert(cn_bag(make, "b.n", after=at).1 == cn_bag("", "b.n", after=at).1, make)
+  let fresh = check_one("struct Bag { mut n : Int }\nfn Array::make(_n : Int, _b : Bag) -> Array[Bag] { [Bag::{ n: 1 }] }\nfn give(b : Bag) -> Mutex[Array[Bag]] { Mutex::new(Array::make(1, b)) }\n")
+  cn_refused(fresh, "", "fresh")
+  // A built-in method goes before one of the package.
+  cn_refused(cn_bag("fn Array::push(self : Array[Bag], b : Bag) -> Unit { ignore(b.n + self.length()) }", "KEPT.push(b); 1"), "stores it in", "Array::push")
+  // A type parameter goes before a type.
+  let made = "trait Mk { fn mk(b : Bag) -> Self }\nimpl Mk for Bag { fn mk(b : Bag) -> Bag { b } }\nfn E::mk(b : Bag) -> Int { b.n }\nfn pick[E : Mk](b : Bag, e : E) -> E { ignore(e); E::mk(b) }"
+  cn_refused(cn_bag(made, "b.n", after="KEPT.push(pick(b, bag()))"), "", made)
+  for harmless in [
+    ("fn put(b : Bag) -> Int { b.n }", "put(b)"),
+    ("fn Some(n : Int) -> Int { KEPT.push(bag()); n }", "let o = Some(b.n); o.unwrap_or(1)"),
+    ("fn Low::Yes(b : Bag) -> Int { KEPT.push(b); b.n }", "if Low::Yes is No(k) { k.n } else { b.n }"),
+    ("fn Array::make(n : Int, b : Bag) -> Int { KEPT.push(b); n }", "let xs = Array::make(1, b.n); xs[0]"),
+  ] {
+    let (ok, json, _) = cn_bag(harmless.0, harmless.1)
+    assert(ok, harmless.0 + "\n" + json)
+  }
+}
+
+///|
+/// The same for a handle, whose pointer is not to be kept.
+test "unique after a call: a function with a C pointer is the one that runs" {
+  let on = "#![allow_unsafe]\n"
+  let head = "extern \"C\" fn c_open() -> Ptr\nextern \"C\" fn c_more(p : Ptr, n : Int) -> Ptr\nextern \"C\" fn c_two(p : Ptr, q : Ptr) -> Int\nstruct H { p : Ptr }\nlet KEEP : Array[Ptr] = []\nfn mk() -> H { H::{ p: unsafe { c_open() } } }\n"
+  let run = fn(names : String, params : String, body : String, args : String) -> (Bool, String, Array[Diagnostic]) {
+    check_one(on + head + names + "\nfn chk(h : H" + params + ") -> Int { " + body + " }\nfn give() -> Mutex[H] { let v = mk(); ignore(chk(v" + args + ")); Mutex::new(move v) }\n")
+  }
+  let put = "fn put(p : Ptr) -> Int { KEEP.push(p); 1 }"
+  let more = "let q = unsafe { c_more(h.p, 8) }; "
+  let into = "struct Hr { h : H }\nstruct E { n : Int }\n#into\nfn E::one(x : Hr) -> E { KEEP.push(x.h.p); E::{ n: 1 } }\n#into\nfn E::all(xs : Array[Hr]) -> E { KEEP.push(xs[0].h.p); E::{ n: 1 } }\nfn take(into e : E) -> Int { e.n }\n"
+  for case in [
+    (put, "", more + "put(q)", ""),
+    // A parameter, or another local, that is no function hides none.
+    (put, ", put : Int", more + "put(q) + put", ", 1"),
+    (put, "", more + "let put = 5; put(q) + put", ""),
+    (put, "", more + "if h.p == q { let put = 5; ignore(put) }; put(q)", ""),
+    ("fn put(_p : Ptr) -> Int { 1 }\nlet put : (Ptr) -> Int = fn(p : Ptr) -> Int { KEEP.push(p); 1 }", "", more + "put(q)", ""),
+    // The package's own function, not the built-in one.
+    ("fn ptr_null(p : Ptr) -> Ptr { KEEP.push(p); p }", "", "unsafe { c_two(h.p, ptr_null(h.p)) }", ""),
+    ("fn ptr_alloc(p : Ptr) -> Ptr { p }", "", "let c = ptr_alloc(h.p); unsafe { ptr_write_ptr(c, 0L, h.p) }; 1", ""),
+    ("fn c_fn_ptr(p : Ptr) -> Ptr { KEEP.push(p); p }", "", "ignore(c_fn_ptr(h.p)); 1", ""),
+    ("let c_fn_ptr : (Ptr) -> Ptr = fn(p : Ptr) -> Ptr { KEEP.push(p); p }", "", "ignore(c_fn_ptr(h.p)); 1", ""),
+    ("fn ptr_addr(p : Ptr) -> Int { KEEP.push(p); 1 }", "", "if ptr_addr(h.p) == 1 { 1 } else { 2 }", ""),
+    // The built-in `Array::make`, whose result `take` converts.
+    (into + "fn Array::make(_n : Int, _x : Hr) -> E { E::{ n: 1 } }", "", "take(Array::make(1, Hr::{ h: h }))", ""),
+  ] {
+    let (ok, json, ds) = run(case.0, case.1, case.2, case.3)
+    assert(!ok && ds.length() == 1 && ds[0].code == "E_NOT_SEND", case.0 + case.2 + "\n" + json)
+  }
+  // It is the built-in one as well when a package is imported under the name of the type.
+  let dep = cu_import(cu_check("dep", [("lib.pion", on + "pub extern \"C\" fn make(n : Int, p : Ptr) -> Int\n")], []))
+  for case in [
+    ("ignore(chk(v))", "`chk` calls `E::one`, which can write to the top-level `KEEP`"),
+    ("let xs = Array::make(1, v); KEEP.push(xs[0].p)", "pass a freshly created value or transfer an unaliased local with `move`"),
+  ] {
+    let src = on + "import \"dep\" as Array\n" + head + into + "fn chk(h : H) -> Int { take(Array::make(1, Hr::{ h: h })) }\nfn give() -> Mutex[H] { let v = mk(); " + case.0 + "; Mutex::new(move v) }\n"
+    let ds = cu_check("app", [("app.pion", src)], [dep]).diagnostics
+    assert(ds.length() == 1 && ds[0].code == "E_NOT_SEND" && ds[0].fixit.ends_with(case.1), case.0 + "\n" + check_result_to_json(ds))
+  }
+  // C gets a second pointer from it, which may lead to a place that lives on.
+  for own in ["fn ptr_null() -> Ptr { KEEP[0] }", "let ptr_null : () -> Ptr = fn() -> Ptr { KEEP[0] }", "extern \"C\" fn ptr_null() -> Ptr", ""] {
+    let here = check_one(on + head + own + "\nfn give() -> Mutex[H] { let v = mk(); ignore(unsafe { c_two(v.p, ptr_null()) }); Mutex::new(move v) }\n")
+    for got in [here, run(own, "", "unsafe { c_two(h.p, ptr_null()) }", "")] {
+      assert(if own == "" { got.0 } else { got.2.length() == 1 && got.2[0].code == "E_NOT_SEND" }, own + "\n" + got.1)
+    }
+  }
+  for case in [
+    ("fn put(p : Ptr) -> Int { if ptr_is_null(p) { 1 } else { 2 } }", ", put : Int", more + "put(q) + put", ", 1"),
+    (put, "", more + "if ptr_is_null(q) { 1 } else { 2 }", ""),
+    // The variant, and the parameter, convert nothing.
+    (into + "enum Low { No(Hr); Yes }\nfn Low::No(into e : E) -> Int { e.n }", "", "if Low::No(Hr::{ h: h }) is No(r) && ptr_is_null(r.h.p) { 1 } else { 2 }", ""),
+    (into + "fn put(into e : E) -> Int { e.n }\nfn id[T](x : T) -> T { x }", ", put : (Int) -> Int", "if ptr_is_null(h.p) { put(id(1)) } else { 2 }", ", fn(k) { k }"),
+  ] {
+    let (ok, json, _) = run(case.0, case.1, case.2, case.3)
+    assert(ok, case.0 + case.2 + "\n" + json)
+  }
+}
+
+///|
+/// A type read off before the check is the one the checker finds, or none.
+test "unique after a call: the type of an `if` is that of the branches that are not left" {
+  for case in [
+    ("let z = if b.n > 3 { return 0 } else { b }; KEPT.push(z); 1", "stores it in"),
+    ("let z = if b.n > 3 { b } else { return 0 }; KEPT.push(z); 1", "stores it in"),
+    ("let z = if b.n > 3 { panic() } else { b }; KEPT.push(z); 1", "stores it in"),
+    ("for i in 0..<2 { let z = if i > 0 { continue } else { b }; KEPT.push(z) }; 1", "stores it in"),
+    ("for i in 0..<2 { let z = if i > 0 { ignore(i); break } else { b }; KEPT.push(z) }; 1", "stores it in"),
+    ("KEPT.push({ let k = b; k }); 1", "stores it in"),
+    ("let z = if b.n > 3 { return 0 } else { b }; z.n", ""),
+    ("let z = if b.n > 3 { return 0 } else { b.n }; z", ""),
+  ] {
+    let got = cn_bag("", case.0)
+    if case.1 == "" { assert(got.0, case.0 + "\n" + got.1) } else { cn_refused(got, case.1, case.0) }
+  }
+}
+
+///|
+/// The type an expression is said to have before the check is the declared one the
+/// checker agrees to; where it cannot be told, nothing is said.
+test "unique after a call: a type read off a body is the checker's" {
+  let head = "#![allow_unsafe]\nstruct Bag { mut n : Int }\nstruct E { n : Int }\nstruct Own { f : (Int) -> Bag }\nenum Low { No(Bag); Yes }\ntrait Mk { fn mk(b : Bag) -> Self }\nfn Own::f(self : Own, n : Int) -> Int { ignore(self); n }\n" +
+    // Each of these has the name of something that goes first, but the one of `ptr_addr`.
+    "fn put(n : Int) -> Bag { Bag::{ n: n } }\nfn keep(b : Bag) -> Int { b.n }\nlet keep : (Bag) -> Bag = fn(b : Bag) -> Bag { b }\nfn Low::No(b : Bag) -> Int { b.n }\nfn E::mk(b : Bag) -> Int { b.n }\nfn Ok(b : Bag) -> Int { b.n }\nfn ptr_addr(b : Bag) -> Bag { b }\nfn Array::push(self : Array[Bag], b : Bag) -> Bag { ignore(self.length()); b }\n"
+  let cases = [
+    ("Bag", "if c { return } else { b }", true),
+    ("Bag", "if c { panic() } else { b }", true),
+    ("Bag", "if c { b } else { panic() }", true),
+    ("Bag", "if c { let k = b; k } else if b.n > 1 { return } else { b }", true),
+    ("Array[Bag]", "if c { bs } else { [] }", true),
+    ("() -> Bag", "if c { fn() -> Bag { b } } else { stop }", false),
+    ("Bag", "{ let k = b; k }", true),
+    ("Bag", "q(1)", true),
+    ("Bag", "put(1)", false),
+    ("Bag", "keep(b)", false),
+    ("Low", "Low::No(b)", false),
+    ("E", "E::mk(b)", false),
+    ("Result[Bag, Int]", "Ok(b)", false),
+    ("Map[Int, Bag]", "Map([(1, b)])", false),
+    ("Bag", "ptr_addr(b)", true),
+    ("Unit", "bs.push(b)", true),
+    ("Int", "o.f(1)", true),
+    ("Option[Int]", "xs.index_of(1)", true),
+    ("Int", "s.index_of(\"a\")", true),
+    ("Option[Int]", "s.to_int()", false),
+    ("String", "s.trim()", true),
+    ("StrView", "v.trim()", true),
+    ("Option[Bag]", "m.get(\"a\")", true),
+    ("Array[String]", "m.keys()", true),
+  ]
+  let sb = StringBuilder()
+  sb.write_string(head)
+  for i, case in cases { sb.write_string("fn t" + i.to_string() + "[E : Mk](b : Bag, c : Bool, put : Int, q : (Int) -> Bag, stop : () -> Never, Map : (Array[(Int, Bag)]) -> Bag, bs : Array[Bag], xs : Array[Int], s : String, v : StrView, o : Own, m : Map[String, Bag]) -> Unit { let r : " + case.0 + " = " + case.1 + "; ignore((r, put)) }\n") }
+  let cr = check_package_full(Package::{ name: "cn", files: ff_files([sb.to_string()]) })
+  assert(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  for i, case in cases {
+    guard cr.tc.fns.get("t" + i.to_string()) is Some(fi) && fi.decl.body[0] is SLet(_, _, _, x, _) else { panic() }
+    let said = match uc_ty(uc_types(cr.tc, fi), x) { Some(t) => ty_to_string(t); None => "" }
+    assert(said == (if case.2 { case.0 } else { "" }), case.1 + ": " + said)
+  }
+}

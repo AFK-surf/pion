@@ -71,26 +71,6 @@ fn uc_method(tc : TypeChecker, rty : Ty, m : String) -> Option[UcCallee] {
 }
 
 ///|
-/// The function `q::m` calls. `q` is not a type parameter.
-fn uc_path(tc : TypeChecker, q : String, m : String) -> Option[UcCallee] {
-  let (alias_name, sub) = qual_pair(q)
-  let (pkg, key) = if alias_name != "" { (alias_name, sub + "::" + m) } else { (q, m) }
-  match resolve_pkg_for_lookup(tc, pkg, false) {
-    Some(ip) =>
-      match (if alias_name != "" { ip.tc.methods.get(key) } else { ip.tc.fns.get(key) }) {
-        Some(fi) if !fi.is_imported => Some(UcCallee::{ ip: Some(ip), key: key, fi: fi })
-        _ => None
-      }
-    None => uc_method_key(tc, q + "::" + m)
-  }
-}
-
-///|
-fn uc_fn(tc : TypeChecker, n : String) -> Option[UcCallee] {
-  match tc.fns.get(n) { Some(fi) if !fi.is_imported => Some(UcCallee::{ ip: None, key: n, fi: fi }); _ => None }
-}
-
-///|
 fn uc_owner(tc : TypeChecker, cal : UcCallee) -> TypeChecker {
   match cal.ip { Some(ip) => ip.tc; None => tc }
 }
@@ -573,7 +553,8 @@ fn uc_name_ty(t : UcTypes, n : String) -> Option[Ty] {
 
 
 ///|
-/// Type of `e` as far as it can be read off without checking the body.
+/// Type of `e` as far as it can be read off without checking the body: the one the
+/// checker finds, or `None`. Only a number may turn out to be of another number type.
 fn uc_ty(t : UcTypes, e : Expr) -> Option[Ty] {
   let tc = t.tc
   match e {
@@ -591,8 +572,9 @@ fn uc_ty(t : UcTypes, e : Expr) -> Option[Ty] {
     EIdent(n, _) => if uc_bound(t, n) is Some(_) { uc_name_ty(t, n) } else { tc.consts.get(n) }
     EPath(q, m, _) =>
       match resolve_pkg_for_lookup(tc, q, false) {
-        Some(ip) => match ip.tc.consts.get(m) { Some(c) => Some(qualify_imported_ty(ip.name, c)); None => None }
-        None => None
+        Some(ip) if !tc_enum_has_variant(tc, q, m) =>
+          match ip.tc.consts.get(m) { Some(c) => Some(qualify_imported_ty(ip.name, c)); None => None }
+        _ => None
       }
     EMove(x, _) | ENamedArg(_, _, x, _) | EMutArg(x, _) => uc_ty(t, x)
     EUnary(op, x, _) => if op == "!" { Some(TBool) } else { uc_ty(t, x) }
@@ -623,21 +605,23 @@ fn uc_ty(t : UcTypes, e : Expr) -> Option[Ty] {
     ECall(c, _, _) =>
       match c {
         EIdent(n, _) =>
-          if uc_bound(t, n) is Some(_) {
-            match uc_name_ty(t, n) { Some(TFn(_, r)) => Some(r); _ => None }
+          if uc_is_ctor(tc, n) {
+            if n == "StringBuilder" { Some(TStringBuilder) } else { None }
+          } else if uc_bound(t, n) is Some(_) {
+            uc_param_ret(t, n)
+          } else if tc.fns.contains(n) || tc.consts.contains(n) {
+            match uc_fn(tc, n) { Some(cal) => uc_ret_ty(cal); None => None }
           } else {
-            match uc_fn(tc, n) {
-              Some(cal) => uc_ret_ty(cal)
-              None =>
-                match tc.extern_fns.get(n) {
-                  Some(ei) => Some(ei.ret_ty)
-                  None => match rt_prim_info(n) { Some(p) => Some(p.ret_ty); None => if n == "StringBuilder" { Some(TStringBuilder) } else if n == "ptr_addr" { Some(TInt64) } else { None } }
-                }
+            match tc.extern_fns.get(n) {
+              Some(ei) => Some(ei.ret_ty)
+              None => match rt_prim_info(n) { Some(p) => Some(p.ret_ty); None => match n { "ptr_addr" => Some(TInt64); "panic" | "abort" => Some(TNever); _ => None } }
             }
           }
         EPath(q, m, _) =>
           if (q == "Bytes" || q == "StringBuilder" || q == "AtomicInt") && (m == "new" || (m == "with_capacity" && q == "StringBuilder")) && !tc_is_imported_pkg_alias(tc, q) {
             Some(if q == "Bytes" { TBytes } else if q == "AtomicInt" { TAtomicInt } else { TStringBuilder })
+          } else if str_arr_contains(t.b.fi.decl.type_params, q) || uc_path_is_ctor(tc, q, m) {
+            None
           } else {
             match uc_path(tc, q, m) {
               Some(cal) => uc_ret_ty(cal)
@@ -651,8 +635,19 @@ fn uc_ty(t : UcTypes, e : Expr) -> Option[Ty] {
         Some(rty) => match uc_method(tc, rty, m) { Some(cal) => uc_ret_ty(cal); None => uc_builtin_ret(rty, m) }
         None => None
       }
-    EBlock(stmts, _) => match agg_tail(stmts) { Some(x) => uc_ty(t, x); None => None }
-    EIf(_, yes, Some(_), _) => match agg_tail(yes) { Some(x) => uc_ty(t, x); None => None }
+    EBlock(stmts, _) => uc_block_ty(t, stmts)
+    // The second branch has to fit the first, unless that one is left.
+    EIf(_, yes, Some(no), _) => match uc_block_ty(t, yes) { Some(TNever) => uc_ty(t, no); ty => ty }
+    _ => None
+  }
+}
+
+///|
+fn uc_block_ty(t : UcTypes, stmts : Array[Stmt]) -> Option[Ty] {
+  if stmts.length() == 0 { return None }
+  match stmts[stmts.length() - 1] {
+    SExpr(x, _) => uc_ty(t, x)
+    SReturn(_, _) | SBreak(_) | SContinue(_) => Some(TNever)
     _ => None
   }
 }
@@ -671,9 +666,11 @@ fn uc_extern_ret(tc : TypeChecker, q : String, m : String) -> Option[Ty] {
 fn uc_builtin_ret(rty : Ty, m : String) -> Option[Ty] {
   if !tc_builtin_method_names(rty).contains(m) && !is_bytes_read_method(m) { return None }
   match m {
+    "index_of" if !(rty is TString) => Some(TOption(TInt))
+    "to_int" | "to_int64" | "to_double" if rty is TString || rty is TStrView => None
     "length" | "index_of" | "code_unit_at" | "load" | "fetch_add" => Some(TInt)
     "is_empty" | "contains" | "starts_with" | "ends_with" | "is_some" | "is_none" | "is_ok" | "is_err" => Some(TBool)
-    "to_string" | "trim" | "join" => Some(TString)
+    "to_string" | "join" => Some(TString)
     "to_int" => Some(TInt)
     "to_int64" => Some(TInt64)
     "to_byte" => Some(TByte)
@@ -681,8 +678,7 @@ fn uc_builtin_ret(rty : Ty, m : String) -> Option[Ty] {
     "clear" | "push" | "set" | "insert" | "truncate" | "reverse" | "swap" | "sort" | "fill" | "store" | "reset" | "extend" => Some(TUnit)
     "to_imm" | "take_imm" =>
       match rty { TBytes => Some(TImmBytes); TArray(e) | TFixedArray(e) => Some(TImmArray(e)); _ => None }
-    "copy" => Some(rty)
-    "slice" | "concat" => Some(rty)
+    "copy" | "trim" | "slice" | "concat" => Some(rty)
     "get" => match rty { TMap(_, v) => Some(TOption(v)); TStrong(x) => Some(x); _ => None }
     "keys" => match rty { TMap(k, _) => Some(TArray(k)); _ => None }
     _ => if rty is TBytes { bytes_read_ret_ty(m) } else { None }
@@ -710,11 +706,13 @@ struct UcFlow {
   mut c_param : String
   /// A `return` hands out a part of `x`.
   mut out : Bool
+  /// What the function, or the closure the walk is in, returns.
+  mut ret : Option[Ty]
 }
 
 ///|
 fn uf_new(tc : TypeChecker, t : UcTypes, x : String, handle : Bool) -> UcFlow {
-  UcFlow::{ tc: tc, t: t, x: x, handle: handle, taint: Map([(x, true)]), grew: false, why: "", via: None, c_param: "", out: false }
+  UcFlow::{ tc: tc, t: t, x: x, handle: handle, taint: Map([(x, true)]), grew: false, why: "", via: None, c_param: "", out: false, ret: Some(t.b.fi.ret_ty) }
 }
 
 ///|
@@ -826,7 +824,7 @@ fn uf(c : UcFlow, e : Expr) -> Bool {
     ETry(x, _) => {
       let v = uf(c, x)
       if v { c.out = true }
-      v
+      v && uf_try(c, x)
     }
     EArrayLit(es, _) | ETuple(es, _) | EDotVariant(_, es, _) => uf_all(c, es)
     EInterp(es, _) => { let _ = uf_all(c, es); false }
@@ -852,11 +850,13 @@ fn uf(c : UcFlow, e : Expr) -> Bool {
       }
       any
     }
-    EClosure(_, _, body, _) => {
+    EClosure(_, ret, body, _) => {
       // What it returns, its caller has: whoever holds the closure holds `x`.
-      let out = c.out
+      let (out, outer) = (c.out, c.ret)
+      c.ret = uc_type_expr(tc, c.t.b.fi.decl.type_params, ret)
       let _ = uf_block(c, body)
       c.out = out
+      c.ret = outer
       let names : Array[String] = c.taint.keys()
       flat_stmts_mention_any(body, names)
     }
@@ -950,6 +950,7 @@ fn uf_call(c : UcFlow, callee : Expr, args : Array[Expr]) -> Bool {
         return false
       }
       if !any { return false }
+      if uc_is_ctor(tc, n) { return true }
       match uc_fn(tc, n) { Some(cal) => return uf_user(c, cal, 0, args, hot); None => () }
       match tc.extern_fns.get(n) { Some(ei) => return uf_extern(c, ei, n, args, hot); None => () }
       if tc.fns.contains(n) || tc.consts.contains(n) { return uf_fail(c, "passes it to `" + n + "`") }
@@ -965,13 +966,13 @@ fn uf_call(c : UcFlow, callee : Expr, args : Array[Expr]) -> Bool {
         }
         None => ()
       }
-      if tc.variant_to_enum.contains(n) || n == "Some" || n == "Ok" || n == "Err" || n == "Map" { return true }
+      if tc.variant_to_enum.contains(n) { return true }
       uf_fail(c, "passes it to `" + n + "`")
     }
     EPath(q, m, _) => {
       if !any { return false }
       if str_arr_contains(c.t.b.fi.decl.type_params, q) { return uf_fail(c, "passes it to `" + q + "::" + m + "`") }
-      if path_is_variant_ctor(tc, q, m, false) { return true }
+      if uc_path_is_ctor(tc, q, m) { return true }
       match uc_path(tc, q, m) { Some(cal) => return uf_user(c, cal, 0, args, hot); None => () }
       match resolve_pkg_for_lookup(tc, q, false) {
         Some(ip) =>
@@ -981,7 +982,6 @@ fn uf_call(c : UcFlow, callee : Expr, args : Array[Expr]) -> Bool {
           }
         None => ()
       }
-      if tc_is_builtin_static_path(tc, q, m) { return true }
       uf_fail(c, "passes it to `" + q + "::" + m + "`")
     }
     _ => {
@@ -1214,6 +1214,7 @@ struct UcWrites {
   fd : FnDecl
   stmts : Array[Stmt]
   mut free_names : Option[Map[String, Bool]]
+  mut ret : Option[Ty]
   mut why : String
   mut via : Option[(UcCallee, String)]
 }
@@ -1339,7 +1340,7 @@ fn ug_method(c : UcWrites, x : Expr, m : String, args : Array[Expr]) -> Option[T
   match known {
     Some(rty) =>
       match uc_method(tc, rty, m) {
-        Some(cal) => { ug_callee(c, cal); uc_ret_ty(cal) }
+        Some(cal) => { ug_callee(c, cal); ug_into_args(c, cal, 1, args); uc_ret_ty(cal) }
         None => { ug_builtin_method(c, rty, m); uc_builtin_ret(rty, m) }
       }
     None => { ug_fail(c, "calls `." + m + "()` on a value whose type is not clear before the body is checked"); None }
@@ -1388,7 +1389,7 @@ fn ug(c : UcWrites, e : Expr) -> Unit {
     }
     ETry(x, _) => {
       ug(c, x)
-      ug_into(c)
+      if c.why == "" && into_at_try(c.t, c.ret, x) is Some((src, dst)) { ug_into(c, src, dst) }
     }
     EBinary(op, l, r, _) => {
       let compares = op == "==" || op == "!="
@@ -1407,7 +1408,13 @@ fn ug(c : UcWrites, e : Expr) -> Unit {
       match base { Some(b) => ug(c, b); None => () }
       for f in fields { ug(c, f.value) }
     }
-    EBlock(stmts, _) | EClosure(_, _, stmts, _) => ug_stmts(c, stmts)
+    EBlock(stmts, _) => ug_stmts(c, stmts)
+    EClosure(_, ret, stmts, _) => {
+      let outer = c.ret
+      c.ret = uc_type_expr(tc, c.fd.type_params, ret)
+      ug_stmts(c, stmts)
+      c.ret = outer
+    }
     EIf(cond, yes, no, _) => {
       ug(c, cond)
       ug_stmts(c, yes)
@@ -1423,7 +1430,7 @@ fn ug(c : UcWrites, e : Expr) -> Unit {
     ECall(callee, args, _) => {
       match callee {
         // C calls it, on whatever it was given: the author of the binding answers for that.
-        EIdent("c_fn_ptr", _) if !tc.fns.contains("c_fn_ptr") => return
+        EIdent("c_fn_ptr", _) if uc_builtin(c.t, callee) != "" => return
         EIdent(n, _) if !tc.fns.contains(n) && !tc.consts.contains(n) =>
           match tc.extern_fns.get(n) {
             Some(ei) => if ei.decl.has_body || ug_uses_callback(c, n, ei) { ug_fail(c, "calls `" + n + "`") } else { ug_c_args(c, n, args) }
@@ -1434,10 +1441,23 @@ fn ug(c : UcWrites, e : Expr) -> Unit {
                 ug_fail(c, "makes a number from a pointer with `ptr_addr`")
               }
           }
+        // A parameter that is no function hides none.
+        EIdent(n, _) if uc_is_param(c.fd, n) =>
+          match uc_name_ty(c.t, n) {
+            Some(TFn(_, _)) => ()
+            Some(_) if uc_fn(tc, n) is Some(cal) => ug_callee(c, cal)
+            _ => ug_fail(c, "calls `" + n + "`")
+          }
         EPath(_, n, _) => { ug(c, callee); ug_c_args(c, n, args) }
         _ => ug(c, callee)
       }
       ug_all(c, args)
+      if c.why == "" && (match callee {
+        // Not when it is a parameter that runs.
+        EIdent(n, _) if uc_param_ret(c.t, n) is None => uc_fn(tc, n)
+        EPath(q, m, _) => uc_path(tc, q, m)
+        _ => None
+      }) is Some(cal) { ug_into_args(c, cal, 0, args) }
     }
     EMethodCall(x, m, args, _) => { let _ = ug_method(c, x, m, args) }
     _ => ()
@@ -1448,7 +1468,7 @@ fn ug(c : UcWrites, e : Expr) -> Unit {
 /// `p` of `ptr_addr(p)`, which a comparison does not keep; else `e`.
 fn ug_addr_of(c : UcWrites, e : Expr) -> Expr {
   match e {
-    ECall(EIdent("ptr_addr", _), args, _) if args.length() == 1 && !c.tc.fns.contains("ptr_addr") => args[0]
+    ECall(f, args, _) if args.length() == 1 && uc_builtin(c.t, f) == "ptr_addr" => args[0]
     _ => e
   }
 }
@@ -1460,7 +1480,7 @@ fn ug_is_cell(c : UcWrites, e : Expr) -> Bool {
     EIdent(n, _) =>
       !c.tc.consts.contains(n) && (match uc_once(c.t, n) {
         Some(b) if !b.is_mut && !b.reassigned =>
-          match b.init { Some(ECall(EIdent("ptr_alloc", _), _, _)) => true; _ => false }
+          match b.init { Some(ECall(f, _, _)) => uc_builtin(c.t, f) == "ptr_alloc"; _ => false }
         _ => false
       })
     _ => false
@@ -1486,8 +1506,10 @@ fn ug_c_args(c : UcWrites, name : String, args : Array[Expr]) -> Unit {
   for a in args {
     let x = match a { ENamedArg(_, _, x, _) => x; x => x }
     let made = ug_is_cell(c, x) || match x {
-      ECall(EIdent(n, _), ds, _) if !c.tc.fns.contains(n) =>
+      ECall(f, ds, _) => {
+        let n = uc_builtin(c.t, f)
         n == "ptr_null" || n == "c_fn_ptr" || ((n == "bytes_data_ptr" || n == "array_data_ptr" || n == "fixed_array_data_ptr") && ds.length() == 1 && ug_buf_local(c, ds[0], 0))
+      }
       _ => false
     }
     if !made && (match uc_ty(c.t, x) { Some(t) => t is TPtr; None => true }) { ptrs = ptrs + 1 }
@@ -1500,7 +1522,7 @@ fn ug_c_args(c : UcWrites, name : String, args : Array[Expr]) -> Unit {
 fn ug_path(c : UcWrites, q : String, m : String) -> Unit {
   let tc = c.tc
   if str_arr_contains(c.fd.type_params, q) { return ug_fail(c, "calls `" + q + "::" + m + "`") }
-  if path_is_variant_ctor(tc, q, m, false) { return }
+  if uc_path_is_ctor(tc, q, m) { return }
   match uc_path(tc, q, m) { Some(cal) => return ug_callee(c, cal); None => () }
   match resolve_pkg_for_lookup(tc, q, false) {
     Some(ip) =>
@@ -1508,7 +1530,7 @@ fn ug_path(c : UcWrites, q : String, m : String) -> Unit {
         Some(ei) => if ei.decl.has_body || uc_c_callback(ei) { ug_fail(c, "calls `" + q + "::" + m + "`") }
         None => ug_fail(c, "calls `" + q + "::" + m + "`")
       }
-    None => if !tc_is_builtin_static_path(tc, q, m) { ug_fail(c, "calls `" + q + "::" + m + "`") }
+    None => ug_fail(c, "calls `" + q + "::" + m + "`")
   }
 }
 
@@ -1528,11 +1550,6 @@ fn ug_builtin_method(c : UcWrites, rty : Ty, m : String) -> Unit {
 fn ug_eq(c : UcWrites, l : Expr, r : Expr) -> Unit {
   let known = match uc_ty(c.t, l) { Some(t) => Some(t); None => uc_ty(c.t, r) }
   if !(known is Some(t) && uc_eq_is_builtin(c.tc, t, [])) { ug_fail(c, "compares values whose `==` may be user-defined") }
-}
-
-///|
-fn ug_into(c : UcWrites) -> Unit {
-  if tc_has_impure_into_fn(c.tc) { ug_fail(c, "may convert an error with a user-defined function") }
 }
 
 ///|
@@ -1593,9 +1610,8 @@ fn uc_takes_no_ptr(tc : TypeChecker, fi : FnInfo) -> Bool {
 ///|
 fn uc_writes(tc : TypeChecker, fi : FnInfo) -> UcWrites {
   let stmts = body_at(fi.decl)
-  let c = UcWrites::{ tc, t: uc_types(tc, fi), fd: fi.decl, stmts, free_names: None, why: "", via: None }
+  let c = UcWrites::{ tc, t: uc_types(tc, fi), fd: fi.decl, stmts, free_names: None, ret: Some(fi.ret_ty), why: "", via: None }
   for p in fi.decl.params {
-    if p.is_into { ug_into(c) }
     if p.default_expr is Some(de) { ug(c, de) }
   }
   ug_stmts(c, stmts)
@@ -1655,7 +1671,7 @@ fn uc_site(tc : TypeChecker, env : Env, callee : Expr) -> UcSite {
     }
     EPath(q, m, _) => {
       if str_arr_contains(env.type_params, q) { return UsOther("`" + q + "::" + m + "`") }
-      if path_is_variant_ctor(tc, q, m, false) { return UsBuiltin(m) }
+      if uc_path_is_ctor(tc, q, m) { return UsBuiltin(m) }
       match uc_path(tc, q, m) { Some(cal) => return UsUser(cal); None => () }
       match resolve_pkg_for_lookup(tc, q, false) {
         Some(ip) =>
@@ -1663,7 +1679,7 @@ fn uc_site(tc : TypeChecker, env : Env, callee : Expr) -> UcSite {
             Some(ei) if !ei.decl.has_body => UsC(ei, m)
             _ => UsOther("`" + q + "::" + m + "`")
           }
-        None => if tc_is_builtin_static_path(tc, q, m) { UsBuiltin(m) } else { UsOther("`" + q + "::" + m + "`") }
+        None => UsOther("`" + q + "::" + m + "`")
       }
     }
     _ => UsOther("a function value")
@@ -1870,7 +1886,7 @@ fn uc_keeps(tc : TypeChecker, env : Env, b : VarBinding, cal : UcCallee, slot : 
 fn uc_c_arg_ok(tc : TypeChecker, env : Env, e : Expr) -> Bool {
   match e {
     ENamedArg(_, _, x, _) => uc_c_arg_ok(tc, env, x)
-    ECall(EIdent(n, _), ds, _) if env_lookup(env, n) is None && !tc.fns.contains(n) =>
+    ECall(EIdent(n, _), ds, _) if env_lookup(env, n) is None && uc_is_free(tc, n) =>
       n == "ptr_null" || n == "c_fn_ptr" || ((n == "bytes_data_ptr" || n == "array_data_ptr" || n == "fixed_array_data_ptr") && ds.length() == 1 && match ds[0] {
         EIdent(bn, _) => env_lookup(env, bn) is Some(_)
         EField(x, _, _) | EIndex(x, _, _) => { let rn = uf_root(x); rn != "" && env_lookup(env, rn) is Some(_) }
