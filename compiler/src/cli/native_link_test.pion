@@ -2230,6 +2230,7 @@ test "Apple ld reproducible -Wl flags in nativebin CAS whitelist and reach compl
     "-Wl,-objc_stubs_fast",
     "-Wl,-reproducible",
     "-Wl,-reproducible,-objc_stubs_small,-dead_strip",
+    "-Wl,-interposable",
   ]
   for ok_flag in apple_ok_flags {
     if !drv_flag_is_safe_for_bin_cache(ok_flag, false, true) {
@@ -2248,6 +2249,7 @@ test "Apple ld reproducible -Wl flags in nativebin CAS whitelist and reach compl
     "-Wl,-oso_prefix,/tmp",
     "-Wl,-objc_stubs_small,/tmp/foo",
     "-Wl,-reproducible,/tmp/x",
+    "-Wl,-interposable_list",
     "-Xlinker",
   ] {
     if drv_flag_is_safe_for_bin_cache(bad_flag, false, true) {
@@ -2260,6 +2262,7 @@ test "Apple ld reproducible -Wl flags in nativebin CAS whitelist and reach compl
       "-Wl,-objc_stubs_small",
       "-Wl,-objc_stubs_fast",
       "-Wl,-reproducible",
+      "-Wl,-interposable",
     ] {
       let opts = drv_link_opts_empty()
       opts.flags.push(apple_flag)
@@ -2310,6 +2313,36 @@ test "Apple ld reproducible -Wl flags in nativebin CAS whitelist and reach compl
         panic("expected incomplete reach link inputs for " + bad_apple_flag)
       }
     }
+  })
+}
+
+///|
+test "a link with --wrap is cached, under a key of its own for each symbol" (w : World) {
+  for is_win in [false, true] {
+    for ok in ["-Wl,--wrap=one", "-Wl,--wrap,_two", "-Wl,--gc-sections,--wrap=one,--wrap,t2"] {
+      if !drv_flag_is_safe_for_bin_cache(ok, is_win, false) { panic("rejected: " + ok) }
+    }
+    // `lld-link` has no `-z`: it would link `now.obj`, which no key knows of.
+    for elf in ["-Wl,-z,now", "-Wl,--wrap=one,-z,now", "-Wl,-z,now,--wrap,one"] {
+      if drv_flag_is_safe_for_bin_cache(elf, is_win, false) == is_win { panic("only for ELF: " + elf) }
+    }
+    // Only a symbol. With a line break in it one flag could have the key of two.
+    for bad in [
+      "-Wl,--wrap", "-Wl,--wrap=", "-Wl,--wrap,", "-Wl,--wrap=@a.rsp", "-Wl,--wrap,@a.rsp", "-Wl,--wrap=/tmp/a", "-Wl,--wrap,a.o",
+      "-Wl,--wrap,one,/tmp/a.o", "-Wl,--wrap=one,-T,a.ld", "-Wl,--wrap=one\n-Wl", "-Wl,--wrap,one\n-Wl", "-Wl,--wrapper=one", "--wrap=one", "-Wl,-z,one",
+      "-fuse-ld=lld\n-s",
+    ] {
+      if drv_flag_is_safe_for_bin_cache(bad, is_win, false) { panic("accepted: " + bad) }
+    }
+  }
+  let one = drv_link_opts_empty()
+  one.flags.push("-Wl,--wrap=one")
+  let two = drv_link_opts_empty()
+  two.flags.push("-Wl,--wrap=two")
+  nl_test_with_env(w, [], ["LIBRARY_PATH", "LD_RUN_PATH"], fn() {
+    let reason = drv_bin_cache_bypass_reason(w, "amd64_sysv", one)
+    if reason != "" || drv_reach_link_inputs_incomplete(w, "amd64_sysv", one) { panic("bypassed: " + reason) }
+    if drv_link_opts_key(w, "amd64_sysv", one) == drv_link_opts_key(w, "amd64_sysv", two) { panic("one key for two symbols") }
   })
 }
 
