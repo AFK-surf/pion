@@ -115,6 +115,7 @@ HOTSPOT_LIMITS = {
     "core/call_unique.pion": 2400,
     "core/fn_facts*.pion": 820,
     "core/mg_edges.pion": 230,
+    "core/mut_global*.pion": 6400,
     "core/name_hint.pion": 260,
     "core/owner_names.pion": 280,
     "core/pkg_asks.pion": 540,
@@ -182,7 +183,6 @@ LEGACY_UNGATED_PION_FILES = frozenset({
     "core/lint_mutex.pion",
     "core/lint_purity.pion",
     "core/manifest.pion",
-    "core/mut_global.pion",
     "core/mutarg.pion",
     "core/mutex_fix.pion",
     "core/parser.pion",
@@ -2434,6 +2434,60 @@ def run_self_test() -> int:
                 return 1
             for p in created:
                 os.remove(p)
+
+        # Case 16b: HOTSPOT_LIMITS core/mut_global*.pion boundary (single file,
+        # split mut_global_part.pion merged into family budget, _test.pion exempt).
+        mg_dir = os.path.join(tmp, "compiler", "src", "core")
+        mg_f = os.path.join(mg_dir, "mut_global.pion")
+        mg_part_f = os.path.join(mg_dir, "mut_global_part.pion")
+        mg_test_f = os.path.join(mg_dir, "mut_global_test.pion")
+        mg_pat = "core/mut_global*.pion"
+        mg_limit = 6400
+        with open(mg_f, "w") as f:
+            f.write("\n" * 6130)
+        with open(mg_test_f, "w") as f:
+            f.write("\n" * 500)
+        warns = []
+        errs = check_repo(tmp, warnings=warns)
+        if any(f"[loc-budget] compiler/src/{mg_pat}" in e for e in errs) or any("mut_global" in w for w in warns):
+            print(f"FAIL self-test: {mg_pat} at 6130 non-test LOC (+500 test) must pass quietly: errs={errs} warns={warns}", file=sys.stderr)
+            return 1
+        with open(mg_f, "w") as f:
+            f.write("\n" * mg_limit)
+        warns = []
+        errs = check_repo(tmp, warnings=warns)
+        if (
+            any(f"[loc-budget] compiler/src/{mg_pat}" in e for e in errs)
+            or not any(f"[loc-budget] compiler/src/{mg_pat} headroom < {LOW_HEADROOM_WARN} ({mg_limit} / {mg_limit}, headroom=0)" in w for w in warns)
+        ):
+            print(f"FAIL self-test: single {mg_pat} at exact limit {mg_limit} must pass with headroom=0 warning: errs={errs} warns={warns}", file=sys.stderr)
+            return 1
+        with open(mg_f, "a") as f:
+            f.write("\n")
+        errs = check_repo(tmp)
+        if not any(f"[loc-budget] compiler/src/{mg_pat} is {mg_limit + 1} non-test LOC (limit <= {mg_limit})" in e for e in errs):
+            print(f"FAIL self-test: failed to catch single {mg_pat} {mg_limit + 1} LOC overflow: {errs}", file=sys.stderr)
+            return 1
+        with open(mg_f, "w") as f:
+            f.write("\n" * 6000)
+        with open(mg_part_f, "w") as f:
+            f.write("\n" * 400)
+        warns = []
+        errs = check_repo(tmp, warnings=warns)
+        if (
+            any(f"[loc-budget] compiler/src/{mg_pat}" in e for e in errs)
+            or not any(f"[loc-budget] compiler/src/{mg_pat} headroom < {LOW_HEADROOM_WARN} ({mg_limit} / {mg_limit}, headroom=0)" in w for w in warns)
+        ):
+            print(f"FAIL self-test: split {mg_pat} at exact limit {mg_limit} (+500 test) must pass with headroom=0 warning: errs={errs} warns={warns}", file=sys.stderr)
+            return 1
+        with open(mg_part_f, "a") as f:
+            f.write("\n")
+        errs = check_repo(tmp)
+        if not any(f"[loc-budget] compiler/src/{mg_pat} is {mg_limit + 1} non-test LOC (limit <= {mg_limit})" in e for e in errs):
+            print(f"FAIL self-test: failed to catch split {mg_pat} {mg_limit + 1} LOC overflow: {errs}", file=sys.stderr)
+            return 1
+        for p_rm in (mg_f, mg_part_f, mg_test_f):
+            os.remove(p_rm)
 
         # Case 17: std/tls/csrc/tls_macos.c LOC ceiling (4400 pass with headroom=0 warning, 4401 fail).
         tls_dir = os.path.join(tmp, "std", "tls", "csrc")
