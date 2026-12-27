@@ -87,6 +87,8 @@ int main(void) {
     assert(pion_mutex_try_lock(scalar, &out) == 1 && out == 1);
     out = 2;
     assert(pion_mutex_try_lock(scalar, &out) == -1 && out == 2);
+    pion_mutex_set_held(scalar, 4);
+    assert(pion_mutex_try_lock(scalar, &out) == -1 && out == 2);
     pion_mutex_set_and_unlock(scalar, 3);
     assert(pion_mutex_lock(scalar) == 3);
     pion_mutex_unlock(scalar);
