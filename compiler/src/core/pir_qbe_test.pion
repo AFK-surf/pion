@@ -17579,3 +17579,218 @@ test "channel_recv_via_1word_opt_fusion" {
     "loop_u must fuse mode 2 in 24 B stack:\n" + lu,
   )
 }
+
+///|
+enum RbVal {
+  RbNum(Int)
+  RbPair(Int, String)
+  RbBig(Int, Int, String)
+}
+
+///|
+struct RbElem {
+  x : Int
+  y : Int
+}
+
+///|
+fn rb_helper(k : Int, tag : String) -> Result[RbVal, String] {
+  match k {
+    0 => Ok(RbVal::RbNum(tag.length()))
+    1 => Ok(RbVal::RbPair(k, tag + ":p"))
+    2 => Ok(RbVal::RbBig(k, k + 1, tag + ":b"))
+    _ => Err("err:" + tag + ":" + k.to_string())
+  }
+}
+
+///|
+fn rb_tuple(go : Bool, a : Option[Int], b : Option[Int], tag : String) -> Result[RbVal, String] {
+  if go {
+    return match (a, b) {
+      (Some(x), Some(y)) =>
+        match x {
+          0 => rb_helper(y, tag + ":a")
+          1 => rb_helper(y + 1, tag + ":b")
+          _ => Err("e1:" + tag + ":" + x.to_string())
+        }
+      (Some(x), None) => Err("e2:" + tag + ":" + x.to_string())
+      (None, Some(y)) => rb_helper(y, tag + ":c")
+      (None, None) => Err("e3:" + tag)
+    }
+  }
+  Err("skip:" + tag)
+}
+
+///|
+fn rb_mut_switch(go : Bool, bump : Bool, k : Int, mode : Int, tag : String) -> Result[RbVal, String] {
+  let mut op = k
+  if bump { op = op + 1 }
+  if go {
+    return match op {
+      0 =>
+        match mode {
+          0 => rb_helper(0, tag + ":m0")
+          _ => rb_helper(1, tag + ":m1")
+        }
+      1 => rb_helper(1, tag + ":s1")
+      2 => rb_helper(2, tag + ":s2")
+      3 => rb_helper(3, tag + ":s3")
+      _ => Err("mo:" + tag + ":" + op.to_string())
+    }
+  }
+  Err("skip:" + tag)
+}
+
+///|
+fn rb_flat_if(go : Bool, arr : Array[RbElem], idx : Int, tag : String) -> Result[RbVal, String] {
+  if go {
+    let elem = arr[idx]
+    return if elem.x > 0 {
+      match elem.y {
+        0 => rb_helper(elem.x, tag + ":f0")
+        _ => Err("f1:" + tag + ":" + elem.y.to_string())
+      }
+    } else {
+      Err("f2:" + tag + ":" + elem.x.to_string())
+    }
+  }
+  Err("skip:" + tag)
+}
+
+///|
+fn rb_check_res(r : Result[RbVal, String], want : String) -> Unit {
+  let got = match r {
+    Ok(RbVal::RbNum(n)) => "N:" + n.to_string()
+    Ok(RbVal::RbPair(a, s)) => "P:" + a.to_string() + ":" + s
+    Ok(RbVal::RbBig(a, b, s)) => "B:" + a.to_string() + ":" + b.to_string() + ":" + s
+    Err(e) => "E:" + e
+  }
+  assert_eq(got, want)
+}
+
+///|
+test "return if and return match keep noescape sret slots off phi" {
+  // Runtime verification of all 3 shapes with RC arms and heap-allocated Err strings.
+  rb_check_res(rb_tuple(true, Some(0), Some(2), "t0"), "B:2:3:t0:a:b")
+  rb_check_res(rb_tuple(true, Some(1), Some(0), "t1"), "P:1:t1:b:p")
+  rb_check_res(rb_tuple(true, Some(9), Some(0), "t2"), "E:e1:t2:9")
+  rb_check_res(rb_tuple(true, Some(4), None, "t3"), "E:e2:t3:4")
+  rb_check_res(rb_tuple(true, None, Some(3), "t4"), "E:err:t4:c:3")
+  rb_check_res(rb_tuple(true, None, None, "t5"), "E:e3:t5")
+  rb_check_res(rb_tuple(false, None, None, "t6"), "E:skip:t6")
+  rb_check_res(rb_mut_switch(true, false, 0, 0, "m0"), "N:5")
+  rb_check_res(rb_mut_switch(true, false, 0, 1, "m1"), "P:1:m1:m1:p")
+  rb_check_res(rb_mut_switch(true, true, 0, 0, "m2"), "P:1:m2:s1:p")
+  rb_check_res(rb_mut_switch(true, false, 2, 0, "m3"), "B:2:3:m3:s2:b")
+  rb_check_res(rb_mut_switch(true, false, 3, 0, "m4"), "E:err:m4:s3:3")
+  rb_check_res(rb_mut_switch(true, false, 7, 0, "m5"), "E:mo:m5:7")
+  let arr = [RbElem::{ x: 2, y: 0 }, RbElem::{ x: 3, y: 1 }, RbElem::{ x: -1, y: 0 }]
+  rb_check_res(rb_flat_if(true, arr, 0, "f0"), "B:2:3:f0:f0:b")
+  rb_check_res(rb_flat_if(true, arr, 1, "f1"), "E:f1:f1:1")
+  rb_check_res(rb_flat_if(true, arr, 2, "f2"), "E:f2:f2:-1")
+  rb_check_res(rb_flat_if(false, arr, 0, "f3"), "E:skip:f3")
+  // SSA verification across dev and release.
+  let src =
+    #|extern "C" fn via_recv(ctx : Int64, ch : Ptr, out : Ptr) -> Int64 = "via_recv"
+    #|pub enum RbVal { RbNum(Int); RbPair(Int, String); RbBig(Int, Int, String) }
+    #|pub struct RbElem { x : Int; y : Int }
+    #|pub fn rb_helper(k : Int, tag : String) -> Result[RbVal, String] {
+    #|  match k {
+    #|    0 => Ok(RbVal::RbNum(tag.length()))
+    #|    1 => Ok(RbVal::RbPair(k, tag + ":p"))
+    #|    2 => Ok(RbVal::RbBig(k, k + 1, tag + ":b"))
+    #|    _ => Err("err:" + tag + ":" + k.to_string())
+    #|  }
+    #|}
+    #|pub fn rb_tuple(go : Bool, a : Option[Int], b : Option[Int], tag : String) -> Result[RbVal, String] {
+    #|  if go {
+    #|    return match (a, b) {
+    #|      (Some(x), Some(y)) =>
+    #|        match x {
+    #|          0 => rb_helper(y, tag + ":a")
+    #|          1 => rb_helper(y + 1, tag + ":b")
+    #|          _ => Err("e1:" + tag + ":" + x.to_string())
+    #|        }
+    #|      (Some(x), None) => Err("e2:" + tag + ":" + x.to_string())
+    #|      (None, Some(y)) => rb_helper(y, tag + ":c")
+    #|      (None, None) => Err("e3:" + tag)
+    #|    }
+    #|  }
+    #|  Err("skip:" + tag)
+    #|}
+    #|pub fn rb_mut_switch(go : Bool, bump : Bool, k : Int, mode : Int, tag : String) -> Result[RbVal, String] {
+    #|  let mut op = k
+    #|  if bump { op = op + 1 }
+    #|  if go {
+    #|    return match op {
+    #|      0 =>
+    #|        match mode {
+    #|          0 => rb_helper(0, tag + ":m0")
+    #|          _ => rb_helper(1, tag + ":m1")
+    #|        }
+    #|      1 => rb_helper(1, tag + ":s1")
+    #|      2 => rb_helper(2, tag + ":s2")
+    #|      3 => rb_helper(3, tag + ":s3")
+    #|      _ => Err("mo:" + tag + ":" + op.to_string())
+    #|    }
+    #|  }
+    #|  Err("skip:" + tag)
+    #|}
+    #|pub fn rb_flat_if(go : Bool, arr : Array[RbElem], idx : Int, tag : String) -> Result[RbVal, String] {
+    #|  if go {
+    #|    let elem = arr[idx]
+    #|    return if elem.x > 0 {
+    #|      match elem.y {
+    #|        0 => rb_helper(elem.x, tag + ":f0")
+    #|        _ => Err("f1:" + tag + ":" + elem.y.to_string())
+    #|      }
+    #|    } else {
+    #|      Err("f2:" + tag + ":" + elem.x.to_string())
+    #|    }
+    #|  }
+    #|  Err("skip:" + tag)
+    #|}
+    #|pub fn rb_recv_match(go : Bool, ch : Channel[UInt64], tag : String) -> Result[Option[UInt64], String] {
+    #|  if go {
+    #|    return match unsafe { ch.recv_via(c_fn_ptr(via_recv), 0L) } {
+    #|      Ok(v) => Ok(Some(v))
+    #|      Err(ms) => if ms == 0L { Ok(None) } else { Err("rv:" + tag + ":" + ms.to_string()) }
+    #|    }
+    #|  }
+    #|  Err("skip:" + tag)
+    #|}
+  let check_alloc_phi = fn(fn_ssa : String, label : String) -> Unit {
+    let allocs : Map[String, Bool] = Map([])
+    for line in fn_ssa.split("\n") {
+      let t = line.trim()
+      if t.contains(" =l alloc8 ") {
+        allocs.set(t.split(" =l alloc8 ")[0], true)
+      }
+    }
+    for line in fn_ssa.split("\n") {
+      let t = line.trim()
+      if t.contains(" phi ") {
+        for raw_tok in t.split(" ") {
+          let tok = if raw_tok.ends_with(",") { raw_tok.slice(0, raw_tok.length() - 1) } else { raw_tok }
+          assert_true(
+            !allocs.contains(tok),
+            label + " alloc8 " + tok + " flows into phi:\n" + t + "\n" + fn_ssa,
+          )
+        }
+      }
+    }
+  }
+  let cr = check_source_files_full("ret_branch_noesc", ["rb.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  for is_rel in [false, true] {
+    let ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, is_rel, "").ssa
+    let mode = if is_rel { "release" } else { "dev" }
+    for fname in ["rb_tuple", "rb_mut_switch", "rb_flat_if", "rb_recv_match"] {
+      let f = pir_test_extract_fn_ssa(ssa, "_fn_" + fname + "(")
+      assert_true(f.length() > 0 && f.contains("%__sret"), mode + " missing " + fname + ":\n" + f)
+      check_alloc_phi(f, mode + " " + fname)
+    }
+    let ft = pir_test_extract_fn_ssa(ssa, "_fn_rb_tuple(")
+    assert_true(!ft.contains("$pion_box"), mode + " rb_tuple must not box tuple:\n" + ft)
+  }
+}
