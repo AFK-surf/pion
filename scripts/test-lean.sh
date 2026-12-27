@@ -2,8 +2,8 @@
 set -eu
 
 # Lean 4 extraction gate (`pionc extract-lean`, SPEC §3.5 / §5.5). Not part of
-# verify-all.sh / test-linux.sh: it needs elan with Lean v4.36.0-rc2, the
-# Aeneas Lean backend (AeneasVerif/aeneas @ 1dc8ad31b1, `backends/lean`) and
+# verify-all.sh / test-linux.sh: it needs elan with Lean v4.36.0, the
+# Aeneas Lean backend (AeneasVerif/aeneas @ 2e3d448828, `backends/lean`) and
 # its mathlib build.
 #
 #   1. extract the packages of tests/lean/extract-pkgs.txt (vlib,
@@ -67,7 +67,7 @@ else
   trap 'rm -rf "$WORK"' EXIT
 fi
 PROJ="$WORK/proj"
-AENEAS_REV=1dc8ad31b1
+AENEAS_REV=2e3d448828
 BC_OUT="$WORK/borrow_cert"
 
 if [ "$MODE" != --gates-only ]; then
