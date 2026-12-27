@@ -65,3 +65,279 @@ test "drv_exec_wasm_opt appends SIGSEGV hint on exit 139 without probing --help"
     Err(msg) => assert_eq(msg, "exit 139: fallback segv\n" + hint)
   }
 }
+
+///|
+fn test_strip_dollar(sym : String) -> String {
+  if sym.length() > 0 && sym.code_unit_at(0) == 36 {
+    slice_str(sym, 1, sym.length())
+  } else {
+    sym
+  }
+}
+
+///|
+fn test_syms_rows(text : String) -> Array[Array[String]] {
+  let rows : Array[Array[String]] = []
+  for line in text.split("\n") {
+    if line.length() > 0 {
+      rows.push(line.split("\t"))
+    }
+  }
+  rows
+}
+
+///|
+fn test_find_sym_row(rows : Array[Array[String]], pretty : String) -> Option[Array[String]] {
+  for r in rows {
+    if r.length() >= 3 && r[1] == pretty {
+      return Some(r)
+    }
+  }
+  None
+}
+
+///|
+test "drv_ensure_syms_from_sources emits exact DImpl symbols and kinds" (w : World) {
+  let d = match drv_mktemp_dir_near(w, drv_temp_dir(w) + "/dimpl-syms") {
+    Ok(v) => v
+    Err(e) => panic(e)
+  }
+  let src_common =
+    #|struct Box { v : Int }
+    #|trait Show { fn show(self : Self) -> String }
+    #|trait T_T { fn a_M2_p(self : Self) -> Int }
+    #|trait T_M2_x { fn same__mono_Int(self : Self) -> Int }
+    #|struct X_M5 { v : Int }
+    #|struct B__mono_Int { v : Int }
+    #|impl Show for Box {
+    #|  fn show(self : Box) -> String { "b" }
+    #|}
+    #|impl Eq for Box {
+    #|  fn equal(self : Box, other : Box) -> Bool { self.v == other.v }
+    #|}
+    #|impl T_T for X_M5 {
+    #|  fn a_M2_p(self : X_M5) -> Int { self.v }
+    #|}
+    #|impl T_M2_x for B__mono_Int {
+    #|  fn same__mono_Int(self : B__mono_Int) -> Int { self.v }
+    #|}
+  let src_generic =
+    #|struct Box { v : Int }
+    #|struct Pair[T] { v : T }
+    #|trait Show { fn show(self : Self) -> String }
+    #|impl Show for Box {
+    #|  fn show(self : Box) -> String { "b" }
+    #|  fn skip_gen[T](self : Box, x : T) -> T { x }
+    #|}
+    #|impl[T] Show for Pair[T] {
+    #|  fn show(self : Pair[T]) -> String { "p" }
+    #|}
+
+  // 1-2, 4, 7: single-package (multi_pkg = false), builtin Eq, escapes, parity.
+  let p_single = d + "/single.syms"
+  drv_ensure_syms_from_sources(w, "nm", ["a.pion"], [src_common], p_single, false)
+  let rows_s = test_syms_rows(fs_read(w, p_single).unwrap_or(""))
+  let (cr_s, _) = drv_tc(w, None, None, fn() {
+    check_source_files_with_imports("nm", ["a.pion"], [src_common], [], false)
+  })
+  assert_true(cr_s.diagnostics.length() == 0, check_result_to_json(cr_s.diagnostics))
+  let g_s = qbe_new(cr_s.tc, false, false)
+  assert_eq(rows_s.length(), 4)
+  for pair in [
+    ("Box::show", qbe_impl_method_sym(g_s, "nm", "Show", "Box", "show"), "pion_impl_Show_Box_show"),
+    ("Box::equal", qbe_impl_method_sym(g_s, "nm", "Eq", "Box", "equal"), "pion_builtin_eq_Box"),
+    ("X_M5::a_M2_p", qbe_impl_method_sym(g_s, "nm", "T_T", "X_M5", "a_M2_p"), "pion_impl_0_0P4_T_uT_N5_X_uM5_M8_a_uM2_up"),
+    ("B__mono_Int::same__mono_Int", qbe_impl_method_sym(g_s, "nm", "T_M2_x", "B__mono_Int", "same__mono_Int"), "pion_impl_0_0P8_T_uM2_ux_N14_B_u_umono_uInt_M17_same_u_umono_uInt"),
+  ] {
+    let row = match test_find_sym_row(rows_s, pair.0) {
+      Some(r) => r
+      None => panic("missing row for " + pair.0)
+    }
+    assert_eq(row[0], test_strip_dollar(pair.1))
+    assert_eq(row[0], pair.2)
+    assert_eq(row[2], "impl")
+  }
+
+  // 6: generic impl and generic method inside non-generic impl are skipped.
+  let p_gen = d + "/generic.syms"
+  drv_ensure_syms_from_sources(w, "nm", ["g.pion"], [src_generic], p_gen, false)
+  let rows_g = test_syms_rows(fs_read(w, p_gen).unwrap_or(""))
+  assert_eq(rows_g.length(), 1)
+  assert_eq(rows_g[0][0], "pion_impl_Show_Box_show")
+  assert_eq(rows_g[0][2], "impl")
+  assert_true(test_find_sym_row(rows_g, "Box::skip_gen") is None, "generic impl method must be skipped")
+  assert_true(test_find_sym_row(rows_g, "Pair::show") is None, "generic impl must be skipped")
+
+  // 3: user-defined trait Eq in a later file of the same package (multi_pkg = false).
+  let src_eq_impl =
+    #|struct Box { v : Int }
+    #|impl Eq for Box {
+    #|  fn equal(self : Box, other : Box) -> Bool { self.v == other.v }
+    #|}
+  let src_eq_trait = "trait Eq { fn equal(self : Self, other : Self) -> Bool }"
+  let p_local_eq = d + "/local_eq.syms"
+  drv_ensure_syms_from_sources(w, "nm", ["impl.pion", "trait.pion"], [src_eq_impl, src_eq_trait], p_local_eq, false)
+  let rows_eq = test_syms_rows(fs_read(w, p_local_eq).unwrap_or(""))
+  let (cr_eq, _) = drv_tc(w, None, None, fn() {
+    check_source_files_with_imports("nm", ["impl.pion", "trait.pion"], [src_eq_impl, src_eq_trait], [], false)
+  })
+  assert_true(cr_eq.diagnostics.length() == 0, check_result_to_json(cr_eq.diagnostics))
+  let g_eq = qbe_new(cr_eq.tc, false, false)
+  assert_eq(rows_eq.length(), 1)
+  assert_eq(rows_eq[0][0], test_strip_dollar(qbe_impl_method_sym(g_eq, "nm", "Eq", "Box", "equal")))
+  assert_eq(rows_eq[0][0], "pion_impl_Eq_Box_equal")
+  assert_eq(rows_eq[0][1], "Box::equal")
+  assert_eq(rows_eq[0][2], "impl")
+
+  // 5, 7: multi_pkg = true (plain package name + package name containing '_'), parity.
+  let p_multi = d + "/multi.syms"
+  drv_ensure_syms_from_sources(w, "nm", ["a.pion"], [src_common], p_multi, true)
+  let rows_m = test_syms_rows(fs_read(w, p_multi).unwrap_or(""))
+  let (cr_m, _) = drv_tc(w, None, None, fn() {
+    check_source_files_with_imports("nm", ["a.pion"], [src_common], [], true)
+  })
+  assert_true(cr_m.diagnostics.length() == 0, check_result_to_json(cr_m.diagnostics))
+  let g_m = qbe_new(cr_m.tc, false, false)
+  assert_eq(rows_m.length(), 4)
+  for pair in [
+    ("Box::show", qbe_impl_method_sym(g_m, "nm", "Show", "Box", "show")),
+    ("Box::equal", qbe_impl_method_sym(g_m, "nm", "Eq", "Box", "equal")),
+    ("X_M5::a_M2_p", qbe_impl_method_sym(g_m, "nm", "T_T", "X_M5", "a_M2_p")),
+    ("B__mono_Int::same__mono_Int", qbe_impl_method_sym(g_m, "nm", "T_M2_x", "B__mono_Int", "same__mono_Int")),
+  ] {
+    let row = match test_find_sym_row(rows_m, pair.0) {
+      Some(r) => r
+      None => panic("missing multi row for " + pair.0)
+    }
+    assert_eq(row[0], test_strip_dollar(pair.1))
+    assert_eq(row[2], "impl")
+  }
+  let p_multi_us = d + "/multi_us.syms"
+  drv_ensure_syms_from_sources(w, "my_pkg", ["impl.pion", "trait.pion"], [src_eq_impl, src_eq_trait], p_multi_us, true)
+  let rows_mus = test_syms_rows(fs_read(w, p_multi_us).unwrap_or(""))
+  let (cr_mus, _) = drv_tc(w, None, None, fn() {
+    check_source_files_with_imports("my_pkg", ["impl.pion", "trait.pion"], [src_eq_impl, src_eq_trait], [], true)
+  })
+  assert_true(cr_mus.diagnostics.length() == 0, check_result_to_json(cr_mus.diagnostics))
+  let g_mus = qbe_new(cr_mus.tc, false, false)
+  assert_eq(rows_mus.length(), 1)
+  assert_eq(rows_mus[0][0], test_strip_dollar(qbe_impl_method_sym(g_mus, "my_pkg", "Eq", "Box", "equal")))
+  assert_eq(rows_mus[0][2], "impl")
+
+  // Local vs foreign package qualifier stripping (syntax scan).
+  let src_qual =
+    #|impl nm::Show for nm::Box {
+    #|  fn show(self : nm::Box) -> String { "l" }
+    #|}
+    #|impl other::Show for other::Item {
+    #|  fn show(self : other::Item) -> String { "f" }
+    #|}
+    #|impl Eq for other::Item {
+    #|  fn equal(self : other::Item, other : other::Item) -> Bool { true }
+    #|}
+  let p_qual = d + "/qual.syms"
+  drv_ensure_syms_from_sources(w, "nm", ["q.pion"], [src_qual], p_qual, true)
+  let rows_q = test_syms_rows(fs_read(w, p_qual).unwrap_or(""))
+  drv_rm_rf(w, d)
+  assert_eq(rows_q.length(), 3)
+  assert_eq(rows_q[0][0], "pion_pkg_nm_impl_Show_Box_show")
+  assert_eq(rows_q[0][2], "impl")
+  assert_eq(rows_q[1][0], test_strip_dollar(qbe_format_impl_method_sym("pkg_nm_", "other::Show", "other::Item", "show")))
+  assert_eq(rows_q[1][2], "impl")
+  assert_eq(rows_q[2][0], "pion_pkg_nm_builtin_eq_other__Item")
+  assert_eq(rows_q[2][2], "impl")
+}
+
+///|
+test "drv_ensure_syms_from_sources_ex preserves cross-file local trait Eq" (w : World) {
+  let d = match drv_mktemp_dir_near(w, drv_temp_dir(w) + "/dimpl-syms-fb") {
+    Ok(v) => v
+    Err(e) => panic(e)
+  }
+  let src_eq_impl =
+    #|struct Box { v : Int }
+    #|impl Eq for Box {
+    #|  fn equal(self : Box, other : Box) -> Bool { self.v == other.v }
+    #|}
+  let src_eq_trait = "trait Eq { fn equal(self : Self, other : Self) -> Bool }"
+  assert_true(drv_sources_have_local_eq(["impl.pion", "trait.pion"], [src_eq_impl, src_eq_trait]), "expected cross-file trait Eq")
+  assert_true(!drv_sources_have_local_eq(["impl.pion"], [src_eq_impl]), "expected no local trait Eq in impl-only source")
+
+  let p_fb_local = d + "/fb_local.syms"
+  let p_fb_builtin = d + "/fb_builtin.syms"
+  drv_ensure_syms_from_sources_ex(w, "nm", ["impl.pion"], [src_eq_impl], p_fb_local, false, true)
+  drv_ensure_syms_from_sources_ex(w, "nm", ["impl.pion"], [src_eq_impl], p_fb_builtin, false, false)
+  let rows_local = test_syms_rows(fs_read(w, p_fb_local).unwrap_or(""))
+  let rows_builtin = test_syms_rows(fs_read(w, p_fb_builtin).unwrap_or(""))
+  drv_rm_rf(w, d)
+
+  assert_eq(rows_local.length(), 1)
+  assert_eq(rows_local[0][0], "pion_impl_Eq_Box_equal")
+  assert_eq(rows_local[0][1], "Box::equal")
+  assert_eq(rows_local[0][2], "impl")
+  assert_eq(rows_builtin.length(), 1)
+  assert_eq(rows_builtin[0][0], "pion_builtin_eq_Box")
+  assert_eq(rows_builtin[0][1], "Box::equal")
+  assert_eq(rows_builtin[0][2], "impl")
+}
+
+///|
+test "drv_cas_pin_and_verify_ex pins empty and nonempty syms against eviction" (w : World) {
+  let d = match drv_mktemp_dir_near(w, drv_temp_dir(w) + "/dimpl-syms-pin") {
+    Ok(v) => v
+    Err(e) => panic(e)
+  }
+  let _ = fs_mkdir_p(w, d + "/ssa")
+  let k_empty = sha256_hex("unit-syms-empty")
+  let k_nonempty = sha256_hex("unit-syms-nonempty")
+  let k_unpinned = sha256_hex("unit-syms-unpinned")
+  let k_missing = sha256_hex("unit-syms-missing")
+  let p_empty = d + "/ssa/" + k_empty + ".syms"
+  let p_nonempty = d + "/ssa/" + k_nonempty + ".syms"
+  let p_unpinned = d + "/ssa/" + k_unpinned + ".syms"
+  let p_missing = d + "/ssa/" + k_missing + ".syms"
+  if fs_write(w, p_empty, "") is Err(e) ||
+  fs_write(w, p_nonempty, "pion_impl_Show_Box_show\tBox::show\timpl\tnm\ta.pion\t1\n") is Err(e) ||
+  fs_write(w, p_unpinned, "pion_impl_Show_Other_show\tOther::show\timpl\tnm\tb.pion\t1\n") is Err(e) {
+    drv_rm_rf(w, d)
+    panic("cannot write syms fixtures")
+  }
+  let pin = drv_cas_pin_open(w, d)
+  assert_true(pin.lock_handle >= 0L, "expected live CAS pin lock")
+  let ok_both = drv_cas_pin_and_verify_ex(w, d, pin, [k_empty, k_nonempty], [p_empty, p_nonempty], true)
+  let ok_nonempty_only = drv_cas_pin_and_verify_ex(w, d, pin, [k_empty], [p_empty], false)
+  let ok_missing = drv_cas_pin_and_verify_ex(w, d, pin, [k_missing], [p_missing], true)
+  let protected : Array[String] = []
+  drv_cas_collect_peer_pins(w, d, "", protected)
+  let mut saw_empty = false
+  let mut saw_nonempty = false
+  let mut saw_unpinned = false
+  for pk in protected {
+    if pk == k_empty { saw_empty = true }
+    if pk == k_nonempty { saw_nonempty = true }
+    if pk == k_unpinned { saw_unpinned = true }
+  }
+  let entries : Array[CasEntry] = [
+    CasEntry::{ key: k_empty, bytes: 100L, last_access_ms: 1L },
+    CasEntry::{ key: k_nonempty, bytes: 100L, last_access_ms: 2L },
+    CasEntry::{ key: k_unpinned, bytes: 100L, last_access_ms: 3L },
+  ]
+  let (_, evicted_ok, failed_ev) = drv_cas_evict_to_budget(w, d, entries, 100L, 50L, protected)
+  let empty_kept = fs_exists(w, p_empty)
+  let nonempty_kept = fs_exists(w, p_nonempty)
+  let unpinned_kept = fs_exists(w, p_unpinned)
+  drv_cas_pin_close(w, pin)
+  drv_rm_rf(w, d)
+
+  assert_true(ok_both, "allow_empty=true must accept empty and nonempty .syms")
+  assert_true(!ok_nonempty_only, "allow_empty=false must reject 0-byte .syms")
+  assert_true(!ok_missing, "allow_empty=true must reject missing .syms")
+  assert_true(saw_empty, "expected empty .syms key in peer pins")
+  assert_true(saw_nonempty, "expected nonempty .syms key in peer pins")
+  assert_true(!saw_unpinned, "unexpected unpinned .syms key in peer pins")
+  assert_eq(evicted_ok, 1)
+  assert_eq(failed_ev.length(), 0)
+  assert_true(empty_kept, "pinned empty .syms must survive eviction")
+  assert_true(nonempty_kept, "pinned nonempty .syms must survive eviction")
+  assert_true(!unpinned_kept, "unpinned .syms must be evicted")
+}

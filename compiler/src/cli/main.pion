@@ -2718,17 +2718,38 @@ fn drv_resolve_prof_rt_lib_pinned(
 }
 
 ///|
+/// Returns true if any parsed file in `(paths, sources)` declares a user
+/// `trait Eq` (used to distinguish local `trait Eq` from `@builtin:Eq`).
+fn drv_sources_have_local_eq(paths : Array[String], sources : Array[String]) -> Bool {
+  let mut fi = 0
+  while fi < paths.length() && fi < sources.length() {
+    let f = parse_source(paths[fi], sources[fi]).file
+    let mut di = 0
+    while di < f.decls.length() {
+      match f.decls[di] {
+        DTrait(td) => if td.name == "Eq" { return true }
+        _ => ()
+      }
+      di = di + 1
+    }
+    fi = fi + 1
+  }
+  false
+}
+
+///|
 /// Ensures a `.syms` sidecar exists for a cached compilation unit (for example
 /// when `--release` populated the CAS `.o` earlier and a subsequent
 /// `--profile=alloc` hits the same `.o` key). Pure syntax scan: < 1 ms, zero
 /// codegen, exact `raw_sym\tpretty\tkind\tpkg\tfile\tline` format.
-fn drv_ensure_syms_from_sources(
+fn drv_ensure_syms_from_sources_ex(
   world : World,
   pkg_name : String,
   paths : Array[String],
   sources : Array[String],
   syms_path : String,
   multi_pkg : Bool,
+  extra_local_eq : Bool,
 ) -> Unit {
   if syms_path.length() == 0 || fs_exists(world, syms_path) {
     return
@@ -2739,10 +2760,27 @@ fn drv_ensure_syms_from_sources(
     ""
   }
   let sb = StringBuilder()
+  let parsed : Array[SourceFile] = []
+  let mut has_local_eq = extra_local_eq
   let mut fi = 0
   while fi < paths.length() && fi < sources.length() {
-    let pr = parse_source(paths[fi], sources[fi])
-    let f = pr.file
+    let f = parse_source(paths[fi], sources[fi]).file
+    if !has_local_eq {
+      let mut di = 0
+      while di < f.decls.length() {
+        match f.decls[di] {
+          DTrait(td) => if td.name == "Eq" { has_local_eq = true }
+          _ => ()
+        }
+        di = di + 1
+      }
+    }
+    parsed.push(f)
+    fi = fi + 1
+  }
+  fi = 0
+  while fi < parsed.length() {
+    let f = parsed[fi]
     let mut di = 0
     while di < f.decls.length() {
       match f.decls[di] {
@@ -2782,18 +2820,31 @@ fn drv_ensure_syms_from_sources(
           let mut mi = 0
           while mi < id.methods.length() {
             let m = id.methods[mi]
-            let pretty = id.target_type + "::" + m.name
-            let raw = "pion_" + pkg_pfx + "m_" + qbe_mangle_pair(id.target_type, m.name)
-            sb.write_string(raw)
-            sb.write_char('\t')
-            sb.write_string(pretty)
-            sb.write_string("\tmethod\t")
-            sb.write_string(pkg_name)
-            sb.write_char('\t')
-            sb.write_string(m.span.file)
-            sb.write_char('\t')
-            sb.write_string(m.span.line.to_string())
-            sb.write_char('\n')
+            if id.type_params.length() == 0 && m.type_params.length() == 0 {
+              let tr = if id.trait_name == "Eq" && !has_local_eq {
+                "@builtin:Eq"
+              } else {
+                qbe_strip_impl_pkg(pkg_name, id.trait_name)
+              }
+              let ty = qbe_strip_impl_pkg(pkg_name, id.target_type)
+              let sym = qbe_format_impl_method_sym(pkg_pfx, tr, ty, m.name)
+              let raw = if sym.length() > 0 && sym.code_unit_at(0) == 36 {
+                slice_str(sym, 1, sym.length())
+              } else {
+                sym
+              }
+              let pretty = id.target_type + "::" + m.name
+              sb.write_string(raw)
+              sb.write_char('\t')
+              sb.write_string(pretty)
+              sb.write_string("\timpl\t")
+              sb.write_string(pkg_name)
+              sb.write_char('\t')
+              sb.write_string(m.span.file)
+              sb.write_char('\t')
+              sb.write_string(m.span.line.to_string())
+              sb.write_char('\n')
+            }
             mi = mi + 1
           }
         }
@@ -2805,6 +2856,18 @@ fn drv_ensure_syms_from_sources(
   }
   let txt = sb.to_string()
   let _ = drv_write_cas_text_atomic(world, syms_path, txt)
+}
+
+///|
+fn drv_ensure_syms_from_sources(
+  world : World,
+  pkg_name : String,
+  paths : Array[String],
+  sources : Array[String],
+  syms_path : String,
+  multi_pkg : Bool,
+) -> Unit {
+  drv_ensure_syms_from_sources_ex(world, pkg_name, paths, sources, syms_path, multi_pkg, false)
 }
 
 ///|
