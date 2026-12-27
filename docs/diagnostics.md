@@ -295,10 +295,11 @@ Mutex: a bare `m.lock()` on a `Mutex[T]` whose `T` is `!Send` (a mutable referen
   - *passes its address to parameter `dst` of the C function `c_read`*: a C declaration does not say that C lets go of the address. Make the value that crosses the thread after the call, from `Send` data or a copy (`buf.slice(0, buf.length())`).
   - A C import can keep a closure and its captures, even through a local function value or a struct field. Keep a captured handle on its owning thread, or read the `Send` data you need first and capture that instead.
   - *which is in another package ...*: bodies of other packages are not inspected for unique ownership (only signature rules, `// @pion-fresh`, and the package-level `// @pion-fact * g` header for packages with no top-level `Ptr` state, excluding calls that reach a C import taking a closure per `// @pion-mut-global cb:...`, apply). Move the handle or value into a `Mutex` before calling it, pass a copy, or wrap the operation in the same package.
-  - *it is the result of `f` ...*: return a value built in `f`, not a field of an argument; copy the field if both are needed.
+  - *it is the result of `f` ...*: return a value built in `f`, not a field of an argument; copy the field if both are needed. If `f` also stores what it returns, in the guard of an arm above or in a call beside it, store a copy.
   - *has it as a parameter that holds function values*: pass the fields the function needs instead of the whole value, or make the call after the value reached its lock.
   - *passes it to the function value ...*, *a value whose type is not clear*: call a named function, or annotate the type of the local.
   - *it is called on line 12, and a call may share what it holds*: `x` is a function value. The call can have returned a part of what `x` captured, kept its argument, or passed either to a function that stored it, and the type of `x` does not say. Give the lock or the thread a function of its own (`Mutex::new(make())`), or make the call where it goes (`m.with_lock(fn(f) { ... f() ... })`, or in the thread, after `move x`). A closure written in place that captures only `Send` values may be called and sent.
+  - *the guard of an earlier arm uses it*: the arms of a `match` take the same value apart, and a guard above stored it, passed it on or put it in a closure before this arm was tried. Let the guard only read it, or give it a copy.
   - *the same statement still uses it after this `move`*: the `move` is in the index or the value of an assignment to a part of `x`, or beside another use of `x` in one expression. Move `x` in a later statement.
   - A bare `Ptr` that is wrapped after it was used is moved into its handle: `Db::{ p: move p }`, or `wrap(move p)`.
 - For stores out of a lock callback, directly, through a local that is stored outside, or through a function that receives both, store a `Send` field, scalar or immutable snapshot with `Send` elements.
@@ -440,6 +441,7 @@ A local is used after `move` gave its value away, so another thread or owner may
 - A later statement, or a later pass of a loop, uses it: make that use first, or give each side a value of its own.
 - An argument moves the function value that is called (`g(eat(move g))`): the call comes after its arguments. Give the argument a function value of its own.
 - `move` is on a plain argument, which nothing takes over: leave it out.
+- The guard of a `match` arm moves a part of the value, and an arm below uses it, under any name (`Some(b) if eat(move b) => ..; Some(c) => c.n`): the guard ran before that arm was tried. Move it in the body of an arm (`Some(b) => if fits(b) { eat(move b) } else { b.n }`).
 
 ```pion before
 struct Bag { mut n : Int }
@@ -747,6 +749,8 @@ pub fn ok() -> Int {
 ### E_VERIFY_BORROW_ESCAPE
 
 A `#verify` function returns or stores a read-only borrowed `Unique` parameter (such as `Array[Int]`), letting the borrow escape. Return a scalar/copy value or construct a fresh owned value instead.
+
+In the guard of a `match` arm the names of its pattern are read-only as well: when the guard fails, the arms below take the same value apart again. Move or change it in the body of the arm (`Some(c) => if c.length() > 3 { c.push(1); .. } else { .. }`), or let the guard work on a copy (`c.copy()`).
 
 ```pion before
 #verify

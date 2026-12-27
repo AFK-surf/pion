@@ -333,9 +333,9 @@ fn agg_scan_fn(fd : FnDecl, tail : Expr) -> AggScan {
 }
 
 ///|
-/// One value under construction: `moves` are the locals it takes over (each
-/// once) and their types, `rest` every expression evaluated on the way that is
-/// not part of the value.
+/// One value under construction: `moves` are the names it takes over (each once)
+/// and their types. By the narrow rules, `rest` is every expression evaluated on
+/// the way that is not part of the value.
 struct AggFresh {
   tc : TypeChecker
   body : Array[Stmt]
@@ -349,9 +349,17 @@ struct AggFresh {
   /// out of a new one count too, and what one thread may read while another does
   /// may come from anywhere.
   wide : Option[UcTypes]
-  /// Parts of a new value a pattern took out, each free to move once.
-  owned : Map[String, Ty]
+  /// The value that a pattern took a name out of: a part of a new one is free to
+  /// move once.
+  parts : Map[String, AggWhole]
   note : UcNote
+}
+
+///|
+/// Whether `value` is new is asked when the first part of it moves.
+struct AggWhole {
+  value : Expr
+  mut is_new : Bool
 }
 
 ///|
@@ -389,11 +397,11 @@ fn agg_built_at(
   at : Int, e : Expr, ty : Ty, wide : Option[UcTypes], note : UcNote,
 ) -> Bool {
   let c = AggFresh::{
-    tc: tc, body: body, params: params, names: names, at: at, moves: Map([]), rest: [], wide: wide, owned: Map([]), note: note,
+    tc: tc, body: body, params: params, names: names, at: at, moves: Map([]), rest: [], wide: wide, parts: Map([]), note: note,
   }
   if !agg_built(c, e, ty) { return false }
   if c.moves.length() == 0 { return true }
-  match wide { Some(t) => return agg_rest_lets_go(c, t); None => () }
+  match wide { Some(t) => return agg_moves_let_go(c, t); None => () }
   let flat : Array[String] = []
   let other : Array[String] = []
   let known = agg_known_tys(c)
@@ -465,7 +473,7 @@ fn agg_built(c : AggFresh, e : Expr, ty : Ty) -> Bool {
   if agg_is_leaf(c, ty) { c.rest.push(e); return true }
   match e {
     EIdent(n, _) | EMove(EIdent(n, _), _) =>
-      if c.owned.contains(n) && c.names.get(n) is Some(1) && !c.moves.contains(n) {
+      if c.names.get(n) is Some(1) && !c.moves.contains(n) && c.parts.get(n) is Some(whole) && agg_whole_is_new(c, whole) {
         c.moves.set(n, ty)
         true
       } else if c.names.contains(n) {
@@ -490,22 +498,13 @@ fn agg_built(c : AggFresh, e : Expr, ty : Ty) -> Bool {
     EBlock(stmts, sp) => agg_block_built(c, stmts, ty, sp)
     EIf(cond, yes, Some(no), sp) => agg_if_built(c, cond, yes, no, ty, sp)
     EMatch(x, arms, _) => {
-      let had = c.moves.keys()
-      let noted = c.note.why != ""
       c.rest.push(x)
-      if agg_arms_built(c, arms, ty) { return true }
-      let xt = match c.wide { Some(t) => match uc_ty(t, x) { Some(xt) => xt; None => return false }; None => return false }
-      if c.owned.length() > 16 { return false }
-      // The reason, if there is one, is in the second try.
-      if !noted { c.note.why = ""; c.note.via = None; c.note.c_param = "" }
-      for n in c.moves.keys() { if !had.contains(n) { c.moves.remove(n) } }
-      if !agg_built(c, x, xt) { return false }
-      for arm in arms {
-        let ns : Array[String] = []
-        mg_pat_collect_names(arm.pat, ns)
-        for n in ns { c.owned.set(n, xt) }
-      }
-      agg_arms_built(c, arms, ty)
+      let pats : Array[Pattern] = []
+      for arm in arms { pats.push(arm.pat) }
+      agg_take_apart(c, x, pats)
+      if !agg_arms_built(c, arms, ty) { return false }
+      agg_guards_too(c, arms, ty)
+      true
     }
     ETry(x, _) =>
       match c.wide {
@@ -676,7 +675,8 @@ fn builtin_alloc_is_fresh(tc : TypeChecker, callee : Expr, args : Array[Expr], t
 ///|
 /// Local `n` can be moved into the value: declared once, at the top level,
 /// before statement `at` and from a fresh value, never named after it, and in
-/// between only used in ways that keep no reference to it.
+/// between only used in ways that keep no reference to it (`agg_moves_let_go`
+/// says so by the wide rules).
 fn agg_local_moves(c : AggFresh, n : String, ty : Ty) -> Bool {
   if c.at < 0 || c.moves.contains(n) || !(c.names.get(n) is Some(1)) { return false }
   let mut i = 0
@@ -688,8 +688,8 @@ fn agg_local_moves(c : AggFresh, n : String, ty : Ty) -> Bool {
           return false
         }
         let between = agg_stmts(c.body, i + 1, c.at)
-        let ok = if c.wide is Some(t) {
-          agg_lets_go(c, t, between, n)
+        let ok = if c.wide is Some(_) {
+          true
         } else if ty_is_flat_verify_unique(c.tc, ty) {
           let known = agg_known_tys(c)
           known.set(n, ty)

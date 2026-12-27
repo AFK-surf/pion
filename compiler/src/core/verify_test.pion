@@ -371,6 +371,30 @@ test "verify: short-circuit && / || and match guard fallthrough dataflow" {
 }
 
 ///|
+/// The arms below take the same value apart again: in Lean from the start, in the
+/// program with what the guard did to it.
+test "verify: a guard only reads what its pattern binds" {
+  for case in [
+    ("Some([1]) { Some(c) if { a = c; false } => 0; Some(d) => { let mut e = d; e[0] = 9; a.length() }; None => 0 }", "escape of `c`"),
+    ("Some([1]) { Some(c) if { let z = c; z.length() > 9 } => 0; Some(d) => d.length(); None => 0 }", "escape of `c`"),
+    ("Some([1]) { Some(c) if { c.push(5); false } => 0; Some(d) => d.length(); None => 0 }", "write to read-only `c`"),
+    ("([1], 2) { (c, 2) if { c[0] = 7; false } => 0; (d, _) => d[0] }", "write to read-only `c`"),
+    ("[1] { c if { c.push(5); false } => 0; d => d.length() }", "write to read-only `c`"),
+    // Reads, copies, and changes once the arm is taken.
+    ("Some([1]) { Some(c) if c.length() > 5 || c[0] == a.length() => { c.push(1); a = c; a.length() }; Some(d) => { d[0] = 9; d[0] }; None => 0 }", ""),
+    ("Some([1]) { Some(c) if { let mut z = c.copy(); z.push(2); z.length() > 5 } => c.length(); Some(d) => d.length(); None => 0 }", ""),
+    ("Some([1]) { Some(c) if { a.push(2); false } => c.length(); Some(d) => d.length() + a.length(); None => 0 }", ""),
+  ] {
+    let j = vt_json("#verify\nfn f() -> Int { let mut a : Array[Int] = []; match " + case.0 + " }\n")
+    if case.1 == "" {
+      assert(j == "{\"ok\":true,\"diagnostics\":[]}", case.0 + ": " + j)
+    } else {
+      assert(vt_count(j, "\"code\":") == 1 && vt_count(j, "E_VERIFY_BORROW_ESCAPE") == 1 && vt_count(j, case.1) == 1 && vt_count(j, "a guard can only read what its pattern binds") == 1, case.0 + ": " + j)
+    }
+  }
+}
+
+///|
 test "verify: compound escape, non-place scrutinee/writes, unwrap_or, shadow pin" {
   let bad_if_scrut =
     #|#verify

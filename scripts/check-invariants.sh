@@ -803,7 +803,7 @@ BODY_READS = {
     # and `#edges`, and a file is checked again, or on demand, before its code is made.
     "check": {"mg_find_mut_globals": 4, "tc_check_mut_globals_concurrency": 4, "mg_check_boundary_decls": 4, "verify_check_fn": 1,
               "verify_body_is_closed_pure": 1, "flat_body_returns_fresh": 1, "flat_body_preserves_param": 1,
-              "uc_bound": 1, "uc_defer_fresh": 1, "uc_fn_fresh_why": 1, "uc_param_flow": 1, "uc_writes": 1,
+              "uc_bound": 1, "uc_defer_fresh": 1, "uc_fn_fresh_why": 1, "agg_moves_let_go": 1, "uc_param_flow": 1, "uc_writes": 1,
               "check_package_with_imports_mapped_plan_qt": 1, "tc_check_pass3_and_finish": 22, "qualify_fn_info": 1},
     # `body_skip.pion`: the way to a body that was left out, and the row it is left out by,
     # which follows from the text of its file.
@@ -816,7 +816,7 @@ BODY_READS = {
 # or an extern function, or of one found small enough to be inlined), or tell from its
 # being left out that it is not one of those.
 BODY_FIELD = {fn for group in ("own", "generic", "door", "lean") for fn in BODY_READS[group]} | {
-    "pir_resolve_citem", "fn_ret_may_pass", "agg_scan_fn", "agg_local_moves", "fn_relays_payload", "agg_top_let",
+    "pir_resolve_citem", "fn_ret_may_pass", "agg_scan_fn", "agg_local_moves", "agg_moves_let_go", "fn_relays_payload", "agg_top_let",
     "sig_compute_borrow_effect_with_acc", "xpkg_fn_is_inlinable_priv_leaf_view", "xpkg_fn_inline_cost_tc",
     "xpkg_fn_is_inlinable_priv_leaf_tc", "xpkg_fn_is_inlinable_view", "xpkg_fn_is_inlinable_tc", "impl_inline_result_ok",
     "lg_fn_binds_strong", "mg_find_mut_globals",
