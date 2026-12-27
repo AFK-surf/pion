@@ -217,7 +217,8 @@ test "wasm_compact_hot_reorder_sync_and_determinism" {
   let hot_idx = match names.get("hot_target") { Some(k) => k; None => 9999 }
   let ind_idx = match names.get("hot_indirect") { Some(k) => k; None => 9999 }
   let cold0_idx = match names.get("cold0") { Some(k) => k; None => 9999 }
-  wp_assert(hot_idx < 128 && hot_idx < ind_idx && ind_idx < cold0_idx, "hot funcs promoted into 1-byte LEB128 slots in weight order")
+  let cold149_idx = match names.get("cold149") { Some(k) => k; None => -1 }
+  wp_assert(cold0_idx < cold149_idx && cold149_idx < ind_idx && ind_idx < hot_idx, "ordinary user funcs preserve exact original relative order")
   assert_eq(match exps.get("hot_target") { Some(k) => k; None => -1 }, hot_idx)
   assert_eq(match exps.get("hot_indirect") { Some(k) => k; None => -1 }, ind_idx)
   assert_eq(match exps.get("cold0") { Some(k) => k; None => -1 }, cold0_idx)
@@ -386,4 +387,318 @@ test "wasm_compact_custom_imports_preserve_rc_inc_slot127" {
     Some(d4) => wp_assert(d4 > inc_idx, "drop4 registered strictly after pion_rc_inc")
     None => ()
   }
+}
+
+///| Read function type indices from section 3 (in module defined-function order).
+fn wp_read_func_type_idxs(bs : Bytes) -> Array[Int] {
+  let out : Array[Int] = []
+  let mut p = 8
+  while p < bs.length() {
+    let (len, start) = wp_read_u32(bs, p + 1)
+    if bs[p].to_int() == 3 {
+      let (cnt, cstart) = wp_read_u32(bs, start)
+      let mut q = cstart
+      let mut i = 0
+      while i < cnt {
+        let (tidx, next) = wp_read_u32(bs, q)
+        out.push(tidx)
+        q = next
+        i = i + 1
+      }
+    }
+    p = start + len
+  }
+  out
+}
+
+
+fn wp_make_compact_stream(
+  names : Array[String], exps : Array[Bool], rets : Array[Int],
+  pars : Array[Array[Int]], exts : Array[Bool], refs : Array[Int],
+) -> WasmStreamReady {
+  let empty_fi = wasm_fmap_int_empty()
+  WasmStreamReady::{
+    datas: [], aliases: Map([]), slot_drop_masks: Map([]),
+    slot_is_extra: exts, slot_ref: refs, f_names: names, f_exps: exps,
+    f_ret_tys: rets, f_param_tys: pars, outlined_overrides: Map([]),
+    extra_funcs: [], cfg_cache: Map([]), has_explicit_roots: false,
+    units_imm: ImmArray::from_array([]),
+    fidx: WasmLiveFuncIdx::{
+      f_unit: ImmArray::from_array([]), f_name: ImmArray::from_array([]),
+      f_exp: ImmArray::from_array([]), f_ha: ImmArray::from_array([]),
+      f_hb: ImmArray::from_array([]), f_ba: ImmArray::from_array([]),
+      f_bb: ImmArray::from_array([]), dead_icp: empty_fi, idempotent_inits: empty_fi,
+    },
+    aliases_fmap: wasm_fmap_str_empty(),
+  }
+}
+
+///| Only internal `__pion_rtw2_*` helpers move (with boundary win guards); user functions keep exact order.
+test "wasm_compact_preserve_locality_and_promote_rtw2" {
+  let n = 16500
+  let base = 120
+  let cap1 = 128 - base
+  let names : Array[String] = []
+  let exps : Array[Bool] = []
+  let rets : Array[Int] = []
+  let pars : Array[Array[Int]] = []
+  let exts : Array[Bool] = []
+  let refs : Array[Int] = []
+  let counts = Array::make(n, 0)
+  let defs : Map[String, Int] = Map([])
+  let mut i = 0
+  while i < n {
+    let nm = if i == 16490 {
+      "__pion_rtw2_stk_box2"
+    } else if i == 16491 {
+      "__pion_rtw2_arr_push_slow"
+    } else if i == 16492 {
+      "__pion_rtw2_cold"
+    } else if i == 16493 {
+      "__pion_rtw2_drop2"
+    } else {
+      "u" + i.to_string()
+    }
+    names.push(nm)
+    exps.push(i == 16493)
+    rets.push(WASM_TY_VOID)
+    pars.push([])
+    exts.push(false)
+    refs.push(i)
+    defs.set(nm, i)
+    i = i + 1
+  }
+  // User slots at 126..127 (fi = 6, 7) are hotter (20) than warm helper (3), colder than hot helper (500).
+  counts[cap1 - 2] = 20
+  counts[cap1 - 1] = 20
+  counts[500] = 999
+  counts[16490] = 500
+  counts[16491] = 3
+  counts[16492] = 1
+  counts[16493] = 999
+  let stream = wp_make_compact_stream(names, exps, rets, pars, exts, refs)
+  wasm_compact_reorder_stream(stream, defs, counts, base)
+  // Hot internal helper promoted into 1-byte zone; warm internal helper enters 2-byte zone without displacing u7.
+  assert_eq(stream.f_names[0], "__pion_rtw2_stk_box2")
+  assert_eq(match defs.get("__pion_rtw2_stk_box2") { Some(k) => k; None => -1 }, 0)
+  // u0..u6 stay in 1-byte zone (slots 1..7, gidx 121..127); u7 shifts to slot 8 (displaced by count-500 helper);
+  // warm helper (count 3 <= u6's 20) enters 2-byte zone at slot cap1 + 1 (9) without displacing u6.
+  assert_eq(match defs.get("u6") { Some(k) => k; None => -1 }, 7)
+  assert_eq(match defs.get("u7") { Some(k) => k; None => -1 }, 8)
+  assert_eq(stream.f_names[cap1 + 1], "__pion_rtw2_arr_push_slow")
+  assert_eq(match defs.get("__pion_rtw2_arr_push_slow") { Some(k) => k; None => -1 }, cap1 + 1)
+  // Cold and exported __pion_rtw2_* helpers stay unmoved.
+  wp_assert(match defs.get("__pion_rtw2_cold") { Some(k) => k > 16384 - base; None => false }, "cold rtw2 stays")
+  wp_assert(match defs.get("__pion_rtw2_drop2") { Some(k) => k > 16384 - base; None => false }, "exported rtw2 stays")
+  // Every single ordinary user function strictly preserves its original relative order (u500 stays between u499 and u501).
+  let mut prev = -1
+  let mut u_idx = 0
+  while u_idx < 16490 {
+    let pos = match defs.get("u" + u_idx.to_string()) { Some(k) => k; None => -1 }
+    wp_assert(pos > prev, "user order strictly preserved")
+    prev = pos
+    u_idx = u_idx + 1
+  }
+  // When user_fn_base >= 128 (cap1 == 0), hot tail helper promotes to slot 0 (<16384).
+  let n2 = 16400
+  let nm2 : Array[String] = []; let ex2 = Array::make(n2, false); let rt2 = Array::make(n2, WASM_TY_VOID)
+  let pr2 : Array[Array[Int]] = []; let et2 = Array::make(n2, false); let rf2 : Array[Int] = []
+  let ct2 = Array::make(n2, 0); let df2 : Map[String, Int] = Map([])
+  i = 0
+  while i < n2 {
+    let s = if i == n2 - 1 { "__pion_rtw2_tail" } else { "v" + i.to_string() }
+    nm2.push(s); pr2.push([]); rf2.push(i); df2.set(s, i)
+    i = i + 1
+  }
+  ct2[n2 - 1] = 5
+  let st2 = wp_make_compact_stream(nm2, ex2, rt2, pr2, et2, rf2)
+  wasm_compact_reorder_stream(st2, df2, ct2, 128)
+  assert_eq(st2.f_names[0], "__pion_rtw2_tail")
+  assert_eq(st2.f_names[1], "v0")
+}
+
+///| Helper: emit a distinct SSA signature using bit k over parameter types (0=w, 1=l).
+fn wp_distinct_sig_params(k : Int, arity : Int) -> String {
+  let sb = StringBuilder::new()
+  let mut j = 0
+  while j < arity {
+    if j > 0 { sb.write_string(", ") }
+    let ty = if ((k >> j) & 1) == 0 { "w" } else { "l" }
+    sb.write_string(ty + " %p" + j.to_string())
+    j = j + 1
+  }
+  sb.to_string()
+}
+
+///| Pre-interning user sigs before dropN keeps the 128th distinct signature at typeidx 127.
+test "wasm_compact_typeidx_boundary_127_preserved" {
+  let probe_sb = StringBuilder::new()
+  probe_sb.write_string("export function $p(l %a, l %b, l %c, l %d) {\n@entry\n")
+  let mut i = 0
+  while i < 24 {
+    probe_sb.write_string(" call $pion_rc_dec(l %a)\n call $pion_rc_dec(l %b)\n")
+    probe_sb.write_string(" call $pion_rc_dec(l %c)\n call $pion_rc_dec(l %d)\n")
+    i = i + 1
+  }
+  probe_sb.write_string(" ret\n}\n")
+  let probe_bs = emit_wasm_from_ssa_opts(probe_sb.to_string(), true)
+  let probe_names = wp_read_name_map(probe_bs)
+  let probe_types = wp_read_func_type_idxs(probe_bs)
+  let mut p_imps = 0
+  let mut pi = 8
+  while pi < probe_bs.length() {
+    let (len, start) = wp_read_u32(probe_bs, pi + 1)
+    if probe_bs[pi].to_int() == 2 {
+      let (cnt, _) = wp_read_u32(probe_bs, start)
+      p_imps = cnt
+    }
+    pi = start + len
+  }
+  let mut max_pre = -1
+  let p_drop4 = match probe_names.get("__pion_rtw2_drop4") { Some(k) => k; None => -1 }
+  wp_assert(p_drop4 >= p_imps, "probe emitted drop4")
+  let p_user = match probe_names.get("p") { Some(k) => k; None => -1 }
+  let mut ti = 0
+  while ti < p_user - p_imps {
+    if ti != p_drop4 - p_imps && probe_types[ti] > max_pre { max_pre = probe_types[ti] }
+    ti = ti + 1
+  }
+  let base_types = max_pre + 1
+  let need_before = 127 - base_types
+  wp_assert(need_before > 0 && need_before < 128, "reasonable base_types")
+  let sb = StringBuilder::new()
+  // 5-param host guarantees drop4's (l,l,l,l)->v signature is brand new.
+  sb.write_string("export function $drop_host(l %a, l %b, l %c, l %d, w %e) {\n@entry\n")
+  i = 0
+  while i < 24 {
+    sb.write_string(" call $pion_rc_dec(l %a)\n call $pion_rc_dec(l %b)\n")
+    sb.write_string(" call $pion_rc_dec(l %c)\n call $pion_rc_dec(l %d)\n")
+    i = i + 1
+  }
+  sb.write_string(" ret\n}\n")
+  i = 0
+  while i < need_before - 1 {
+    sb.write_string("export function $sig" + i.to_string() + "(" + wp_distinct_sig_params(i, 8) + ") {\n@entry\n ret\n}\n")
+    i = i + 1
+  }
+  let target_params = wp_distinct_sig_params(0, 9)
+  i = 0
+  while i < 100 {
+    sb.write_string("export function $t" + i.to_string() + "(" + target_params + ") {\n@entry\n ret\n}\n")
+    i = i + 1
+  }
+  let out = emit_wasm_from_ssa_opts(sb.to_string(), true)
+  let onames = wp_read_name_map(out)
+  let otypes = wp_read_func_type_idxs(out)
+  let mut oimps = 0
+  pi = 8
+  while pi < out.length() {
+    let (len, start) = wp_read_u32(out, pi + 1)
+    if out[pi].to_int() == 2 {
+      let (cnt, _) = wp_read_u32(out, start)
+      oimps = cnt
+    }
+    pi = start + len
+  }
+  let d4 = match onames.get("__pion_rtw2_drop4") { Some(k) => k; None => -1 }
+  wp_assert(d4 >= oimps, "drop4 emitted in boundary test")
+  assert_eq(otypes[d4 - oimps], 128)
+  i = 0
+  while i < 100 {
+    let tf = match onames.get("t" + i.to_string()) { Some(k) => k; None => -1 }
+    wp_assert(tf >= oimps, "t func present")
+    assert_eq(otypes[tf - oimps], 127)
+    i = i + 1
+  }
+}
+
+fn wp_run_cut2_case(
+  n : Int, base : Int, helpers : Array[(Int, String, Int)], extra_counts : Array[(Int, Int)],
+) -> (WasmStreamReady, Map[String, Int]) {
+  let names : Array[String] = []
+  let exps = Array::make(n, false)
+  let rets = Array::make(n, WASM_TY_VOID)
+  let pars : Array[Array[Int]] = []
+  let exts = Array::make(n, false)
+  let refs : Array[Int] = []
+  let counts = Array::make(n, 0)
+  let defs : Map[String, Int] = Map([])
+  let mut i = 0
+  while i < n {
+    names.push("u" + i.to_string())
+    pars.push([])
+    refs.push(i)
+    defs.set("u" + i.to_string(), i)
+    i = i + 1
+  }
+  for item in extra_counts {
+    let (idx, c) = item
+    counts[idx] = c
+  }
+  for h in helpers {
+    let (idx, nm, c) = h
+    defs.remove(names[idx])
+    names[idx] = nm
+    counts[idx] = c
+    defs.set(nm, idx)
+  }
+  let stream = wp_make_compact_stream(names, exps, rets, pars, exts, refs)
+  wasm_compact_reorder_stream(stream, defs, counts, base)
+  (stream, defs)
+}
+
+///| Regression for cut2 cursor tracking across 16383->16384 and dual-crossing rt_hi cost.
+test "wasm_compact_cut2_cursor_and_dual_crossing" {
+  let n = 16400
+  let base = 120
+  let cap1 = 128 - base
+  let hot_u = [(5, 1000), (6, 1000), (7, 1000), (16262, 100), (16260, 0)]
+  // Subcase 1a: a(16263) & b(16261) enter rt_hi; c(16399, count=50 <= 100) must be rejected.
+  let (s1a, d1a) = wp_run_cut2_case(
+    n, base, [(16263, "__pion_rtw2_a", 3000), (16261, "__pion_rtw2_b", 2000), (16399, "__pion_rtw2_c", 50)], hot_u,
+  )
+  assert_eq(s1a.f_names[0], "__pion_rtw2_a")
+  assert_eq(s1a.f_names[1], "__pion_rtw2_b")
+  assert_eq(match d1a.get("__pion_rtw2_c") { Some(k) => k; None => -1 }, 16399)
+  assert_eq(match d1a.get("u16262") { Some(k) => k; None => -1 }, 16263)
+  // Subcase 1b: c(16399, count=150 > 100) enters rt_lo; u16262 moves to 16384; new cut2 is 16260.
+  let (s1b, d1b) = wp_run_cut2_case(
+    n, base, [(16263, "__pion_rtw2_a", 3000), (16261, "__pion_rtw2_b", 2000), (16399, "__pion_rtw2_c", 150)], hot_u,
+  )
+  assert_eq(s1b.f_names[cap1 + 2], "__pion_rtw2_c")
+  assert_eq(match d1b.get("u16262") { Some(k) => k; None => -1 }, 16264)
+  assert_eq(match d1b.get("u16260") { Some(k) => k; None => -1 }, 16263)
+  // Subcase 1c: 4th helper d(16398, count=2 > counts[16260]=0) promotes via updated cut2=16260.
+  let (s1c, d1c) = wp_run_cut2_case(
+    n, base,
+    [(16263, "__pion_rtw2_a", 3000), (16261, "__pion_rtw2_b", 2000), (16399, "__pion_rtw2_c", 150), (16398, "__pion_rtw2_d", 2)],
+    hot_u,
+  )
+  assert_eq(s1c.f_names[cap1 + 3], "__pion_rtw2_d")
+  assert_eq(match d1c.get("u16260") { Some(k) => k; None => -1 }, 16264)
+  assert_eq(match d1c.get("u16262") { Some(k) => k; None => -1 }, 16265)
+  assert_eq(match d1c.get("u16259") { Some(k) => k; None => -1 }, 16263)
+  // Subcase 1d: when counts[16260]=5 and counts[16259]=0, d(16398, count=4) must be rejected (proves cut2==16260).
+  let (_, d1d) = wp_run_cut2_case(
+    n, base,
+    [(16263, "__pion_rtw2_a", 3000), (16261, "__pion_rtw2_b", 2000), (16399, "__pion_rtw2_c", 150), (16398, "__pion_rtw2_d", 4)],
+    [(5, 1000), (6, 1000), (7, 1000), (16262, 100), (16260, 5), (16259, 0)],
+  )
+  assert_eq(match d1d.get("__pion_rtw2_d") { Some(k) => k; None => -1 }, 16399)
+  assert_eq(match d1d.get("u16260") { Some(k) => k; None => -1 }, 16263)
+  assert_eq(match d1d.get("u16262") { Some(k) => k; None => -1 }, 16264)
+  // Subcase 2a: from3 into rt_hi dual-crossing guard rejects 2*5=10 <= 4+100.
+  let (_, d2a) = wp_run_cut2_case(
+    n, base, [(16399, "__pion_rtw2_x", 5)], [(7, 4), (16263, 100)],
+  )
+  assert_eq(match d2a.get("__pion_rtw2_x") { Some(k) => k; None => -1 }, 16399)
+  assert_eq(match d2a.get("u7") { Some(k) => k; None => -1 }, 7)
+  assert_eq(match d2a.get("u16263") { Some(k) => k; None => -1 }, 16263)
+  // Subcase 2b: positive counterpart 2*53=106 > 4+100 promotes x into rt_hi even though 53 <= 100.
+  let (s2b, d2b) = wp_run_cut2_case(
+    n, base, [(16399, "__pion_rtw2_x", 53)], [(7, 4), (16263, 100)],
+  )
+  assert_eq(s2b.f_names[0], "__pion_rtw2_x")
+  assert_eq(match d2b.get("u7") { Some(k) => k; None => -1 }, 8)
+  assert_eq(match d2b.get("u16263") { Some(k) => k; None => -1 }, 16264)
 }
