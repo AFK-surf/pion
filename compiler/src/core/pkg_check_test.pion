@@ -948,3 +948,167 @@ test "package check: what globals the package reaches is kept only while the cha
     if back != "" { pc_eq("back from " + to + ": " + pc_globals(after, from_web), "back from " + to + ": " + back) }
   }
 }
+
+///|
+test "package check: sliced extern C fn body is checked on demand" {
+  let dep_cr = check_source_files_with_imports("dep", ["dep.pion"], ["pub fn helper() -> Int { 42 }\n"], [], true)
+  pc_eq(check_result_to_json(dep_cr.diagnostics), PC_CLEAN)
+  let dep = imported_pkg_new("dep", dep_cr.tc)
+  let file_a =
+    #|import "dep"
+    #|pub extern "C" fn export_cb() -> Int { dep::helper() }
+    #|pub fn other_in_a() -> Int { 1 }
+  let srcs = [file_a + "\n", "pub fn from_b() -> Int { 2 }\n"]
+  let was = pc_whole(srcs, [dep])
+  pc_eq(was.json, PC_CLEAN)
+  let changed = [false, true]
+  let (cr, _) = match pc_again("pc", pc_near(srcs, changed, was.rows), [dep], ["dep"], ["dep"], changed, was.rows) {
+    Some(x) => x
+    None => panic("not settled")
+  }
+  let rest = pkg_rest_new(cr, pkg_check_files(changed, was.rows))
+  assert_true(!rest.have[0] && rest.have[1], "expected only file B checked")
+  let other_sp = match cr.pkg.files[0].decls[1] {
+    DFn(fd) if fd.name == "other_in_a" => fd.span
+    _ => panic("expected other_in_a at decl 1")
+  }
+  let other_idx = span_idx_intern_base(cr.tc.span_idx, other_sp)
+  let gs = qbe_pkg_groups(cr.pkg, cr.tc, true, "amd64_sysv", embed_table_empty(), rest=Some(rest))
+  let slices = qbe_pkg_slices(gs, 0, sizes=PkgSliceSizes::{ min: 1, max: 1, unit: 0 })
+  let mut found = false
+  for s in slices {
+    if s.segs.length() == 1 && s.segs[0].file == 0 && s.segs[0].hi - s.segs[0].lo == 1 {
+      match cr.pkg.files[0].decls[s.segs[0].lo] {
+        DExternFn(ed) if ed.name == "export_cb" && ed.has_body => {
+          found = true
+          let ed_idx = span_idx_intern_base(cr.tc.span_idx, ed.span)
+          assert_true(!cr.tc.pir_checked_fns.contains(ed_idx), "export_cb checked before slice emit")
+          assert_true(!cr.tc.pir_checked_fns.contains(other_idx), "other_in_a checked before slice emit")
+          let res = emit_qbe_package_multi_entry_target_opts_syms(
+            cr.pkg, cr.tc, true, false, [], false, "amd64_sysv", "", false, 0, false,
+            groups=Some(gs), unit=0, slice=Some(s),
+          )
+          pc_eq(res.error_json, "")
+          assert_true(res.ssa.contains("export function ") && res.ssa.contains(" $export_cb("), res.ssa)
+          assert_true(!res.ssa.contains(qbe_ext_fn_sym("pc", "other_in_a") + "("), res.ssa)
+          assert_true(pkg_rest_ok(rest), "rest not ok")
+          assert_true(!rest.have[0], "file A should not be whole-file checked")
+          assert_true(rest.done.contains(span_key(ed.span)), "export_cb not recorded in rest.done")
+          assert_true(!rest.done.contains(span_key(other_sp)), "other_in_a should not be in rest.done")
+          assert_true(cr.tc.pir_checked_fns.contains(ed_idx), "export_cb not checked by slice emit")
+          assert_true(!cr.tc.pir_checked_fns.contains(other_idx), "other_in_a should not be checked by export_cb slice")
+          // Re-requesting the same extern fn must be deduplicated via `rest.done`,
+          // both on repeat single-decl requests and during a later whole-file check.
+          cr.tc.pir_checked_fns.remove(ed_idx)
+          pkg_rest_need_span(rest, ed.span)
+          assert_true(!cr.tc.pir_checked_fns.contains(ed_idx), "export_cb was re-checked on repeat request")
+          pkg_rest_need(rest, ["f0.pion"])
+          assert_true(rest.have[0], "file A should be marked checked after pkg_rest_need")
+          assert_true(cr.tc.pir_checked_fns.contains(other_idx), "other_in_a was not checked by pkg_rest_need")
+          assert_true(!cr.tc.pir_checked_fns.contains(ed_idx), "export_cb was re-checked by pkg_rest_need")
+          assert_true(pkg_rest_ok(rest), "rest not ok after whole-file check")
+        }
+        _ => ()
+      }
+    }
+  }
+  assert_true(found, "did not find slice for export_cb")
+}
+
+///|
+test "package check: sliced mixed impl non-generic method is checked on demand" {
+  let dep_cr = check_source_files_with_imports("dep", ["dep.pion"], ["pub fn helper() -> Int { 42 }\n"], [], true)
+  pc_eq(check_result_to_json(dep_cr.diagnostics), PC_CLEAN)
+  let dep = imported_pkg_new("dep", dep_cr.tc)
+  let file_a =
+    #|import "dep"
+    #|impl Tr for S {
+    #|  fn f(self : S) -> Int { dep::helper() }
+    #|  fn spare[T](self : S) -> Int { 0 }
+    #|}
+  let file_b =
+    #|pub fn from_b() -> Int { 2 }
+    #|pub struct S { pub n : Int }
+    #|pub trait Tr {
+    #|  fn f(self) -> Int
+    #|}
+  let srcs = [file_a + "\n", file_b + "\n"]
+  let was = pc_whole(srcs, [dep])
+  pc_eq(was.json, PC_CLEAN)
+  let changed = [false, true]
+  let (cr, _) = match pc_again("pc", pc_near(srcs, changed, was.rows), [dep], ["dep"], ["dep"], changed, was.rows) {
+    Some(x) => x
+    None => panic("not settled")
+  }
+  let rest = pkg_rest_new(cr, pkg_check_files(changed, was.rows))
+  assert_true(!rest.have[0] && rest.have[1], "expected only file B checked")
+  let f_sp = match cr.pkg.files[0].decls[0] {
+    DImpl(id) if id.methods.length() == 2 && id.methods[0].name == "f" => id.methods[0].span
+    _ => panic("expected mixed impl at decl 0")
+  }
+  let f_idx = span_idx_intern_base(cr.tc.span_idx, f_sp)
+  assert_true(!cr.tc.pir_checked_fns.contains(f_idx), "f checked before slice emit")
+  let gs = qbe_pkg_groups(cr.pkg, cr.tc, true, "amd64_sysv", embed_table_empty(), rest=Some(rest))
+  let slices = qbe_pkg_slices(gs, 0, sizes=PkgSliceSizes::{ min: 1, max: 1, unit: 0 })
+  let mut found = false
+  for s in slices {
+    if s.segs.length() == 1 && s.segs[0].file == 0 && s.segs[0].hi - s.segs[0].lo == 1 {
+      match cr.pkg.files[0].decls[s.segs[0].lo] {
+        DImpl(id) if id.trait_name == "Tr" && id.target_type == "S" => {
+          found = true
+          let res = emit_qbe_package_multi_entry_target_opts_syms(
+            cr.pkg, cr.tc, true, false, [], false, "amd64_sysv", "", false, 0, false,
+            groups=Some(gs), unit=0, slice=Some(s),
+          )
+          pc_eq(res.error_json, "")
+          let f_sym = qbe_format_impl_method_sym(qbe_pkg_prefix_for("pc", true), "Tr", "S", "f")
+          assert_true(res.ssa.contains("function ") && res.ssa.contains(" " + f_sym + "("), res.ssa)
+          assert_true(pkg_rest_ok(rest), "rest not ok")
+          assert_true(!rest.have[0], "file A should not be whole-file checked")
+          assert_true(rest.done.contains(span_key(f_sp)), "f not recorded in rest.done")
+          assert_true(cr.tc.pir_checked_fns.contains(f_idx), "f not checked by slice emit")
+        }
+        _ => ()
+      }
+    }
+  }
+  assert_true(found, "did not find slice for mixed impl")
+}
+
+///|
+test "package check: on-demand late inference fails closed" {
+  let file_a =
+    #|pub extern "C" fn cb() -> Int { let mut r = Ok(1); r = Err(2); 0 }
+    #|fn same[T](a : T, b : T) -> Bool { a == b }
+  let srcs = [file_a + "\n", "pub fn from_b() -> Int { 2 }\n"]
+  let was = pc_whole(srcs, [])
+  pc_eq(was.json, PC_CLEAN)
+  let changed = [false, true]
+  let (cr, _) = match pc_again("pc", pc_near(srcs, changed, was.rows), [], [], [], changed, was.rows) {
+    Some(x) => x
+    None => panic("not settled")
+  }
+  let rest = pkg_rest_new(cr, pkg_check_files(changed, was.rows))
+  assert_true(!rest.have[0] && rest.have[1], "expected only file B checked")
+  let gs = qbe_pkg_groups(cr.pkg, cr.tc, true, "amd64_sysv", embed_table_empty(), rest=Some(rest))
+  let slices = qbe_pkg_slices(gs, 0, sizes=PkgSliceSizes::{ min: 1, max: 1, unit: 0 })
+  let mut found = false
+  for s in slices {
+    if s.segs.length() == 1 && s.segs[0].file == 0 && s.segs[0].hi - s.segs[0].lo == 1 {
+      match cr.pkg.files[0].decls[s.segs[0].lo] {
+        DExternFn(ed) if ed.name == "cb" && ed.has_body => {
+          found = true
+          let lates0 = cr.tc.late_decls
+          let _ = emit_qbe_package_multi_entry_target_opts_syms(
+            cr.pkg, cr.tc, true, false, [], false, "amd64_sysv", "", false, 0, false,
+            groups=Some(gs), unit=0, slice=Some(s),
+          )
+          assert_true(cr.tc.late_decls > lates0, "expected late_decls to increment")
+          assert_true(!pkg_rest_ok(rest), "expected rest to fail closed after late inference")
+        }
+        _ => ()
+      }
+    }
+  }
+  assert_true(found, "did not find slice for cb")
+}
