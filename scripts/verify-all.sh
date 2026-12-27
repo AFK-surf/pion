@@ -3,8 +3,24 @@ set -eu
 
 export PATH="/opt/homebrew/bin:/usr/bin:/bin:$PATH"
 
-# Bypass macOS /usr/bin/{cc,clang,ar,strip,ld,git} xcrun shims (~17ms/call).
-if [ "$(uname -s)" = "Darwin" ]; then
+_ORIG_PATH="$PATH"
+_ORIG_SDKROOT_SET="${SDKROOT+1}"
+_ORIG_SDKROOT="${SDKROOT-}"
+_ORIG_CPATH_SET="${CPATH+1}"
+_ORIG_CPATH="${CPATH-}"
+_ORIG_LIBPATH_SET="${LIBRARY_PATH+1}"
+_ORIG_LIBPATH="${LIBRARY_PATH-}"
+_IS_E2E_ENTRY=0
+for _arg in "$@"; do
+  case "$_arg" in
+    --e2e-only|--e2e-offloaded|--group) _IS_E2E_ENTRY=1; break ;;
+  esac
+done
+
+# Bypass macOS /usr/bin/{cc,clang,ar,strip,ld,git} xcrun shims (~17ms/call)
+# during bootstrap only: exporting SDKROOT disables prebuilt std-c-obj
+# (compiler/src/cli/std_prebuilt.pion blocks SDKROOT and CPATH).
+if [ "$(uname -s)" = "Darwin" ] && [ "$_IS_E2E_ENTRY" -eq 0 ]; then
   _xc_dirs=""
   for _xc_tool in clang git; do
     _xc_p="$(xcrun --find "$_xc_tool" 2>/dev/null || true)"
@@ -51,6 +67,12 @@ if [ "${1:-}" = "--group" ]; then
       # remaining unit tests, init scaffold, ioerr spec check, and doc --json
       # inside one python3 -S process (shared PION_CACHE_DIR: CAS uses flock +
       # atomic no-clobber rename + pin files).
+      _PION_SH_HAD_SDKROOT="$_ORIG_SDKROOT_SET" \
+      _PION_SH_VAL_SDKROOT="$_ORIG_SDKROOT" \
+      _PION_SH_HAD_CPATH="$_ORIG_CPATH_SET" \
+      _PION_SH_VAL_CPATH="$_ORIG_CPATH" \
+      _PION_SH_HAD_LIBRARY_PATH="$_ORIG_LIBPATH_SET" \
+      _PION_SH_VAL_LIBRARY_PATH="$_ORIG_LIBPATH" \
       python3 -S - "$ROOT_DIR" "$PIONC2" "$G_TMP" "$STD_UNIT" "$STD_DOC" <<'PYEOF'
 import json
 import os
@@ -63,6 +85,17 @@ root_dir, pionc2, g_tmp, std_unit_raw, std_doc_raw = sys.argv[1:6]
 std_unit = std_unit_raw.replace("\r", "").split()
 std_doc = std_doc_raw.replace("\r", "").split()
 base_env = os.environ.copy()
+# macOS /usr/bin/python3 is an xcrun shim that injects or rewrites SDKROOT,
+# CPATH, and LIBRARY_PATH; restore the parent shell's exact values on Darwin so
+# std-c-obj hits when unset and caller-supplied values survive verbatim.
+for _k in ("SDKROOT", "CPATH", "LIBRARY_PATH"):
+    _had = base_env.pop("_PION_SH_HAD_" + _k, "")
+    _val = base_env.pop("_PION_SH_VAL_" + _k, "")
+    if sys.platform == "darwin":
+        if _had:
+            base_env[_k] = _val
+        else:
+            base_env.pop(_k, None)
 
 def run_cmd(cmd, extra_env=None):
     env = base_env if not extra_env else {**base_env, **extra_env}
@@ -433,8 +466,9 @@ TSAN_PID=""
 ASAN_PID=""
 SMOKE_PID=""
 PROF_PID=""
+STD_C_PID=""
 cleanup_verify() {
-  bg_kill "$TSAN_PID" "$ASAN_PID" "$SMOKE_PID" "$PROF_PID"
+  bg_kill "$TSAN_PID" "$ASAN_PID" "$SMOKE_PID" "$PROF_PID" "$STD_C_PID"
   rm -rf "$RT_LOG_DIR"
 }
 trap cleanup_verify EXIT
@@ -471,6 +505,16 @@ bg_start "$RT_LOG_DIR/asan.log" sh "$ROOT_DIR/scripts/test-runtime.sh" --step as
 ASAN_PID="$BG_PID"
 bg_start "$RT_LOG_DIR/smoke.log" sh "$ROOT_DIR/scripts/test-runtime.sh" --step smoke
 SMOKE_PID="$BG_PID"
+# Build std C objects once beside libpionrt.a (as a released toolchain carries them)
+# so E2E suites reuse them instead of recompiling them in every fresh cache.
+# scripts/ci-toolchain.py also reuses them via PION_STD_C_OBJS during staging.
+rm -rf "$OUT_DIR/std-c-obj"
+bg_start "$RT_LOG_DIR/std_c.log" env ROOT_DIR="$ROOT_DIR" CC="${CC:-clang}" \
+  MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-12.0}" sh -euc '
+  sh "$ROOT_DIR/scripts/build-std-c-objs.sh" --out-dir "$1"
+  { "$CC" --version; as --version 2>/dev/null || true; } > "$1/lib/std-c-obj/built-with"
+' std_c "$RT_LOG_DIR/std_c"
+STD_C_PID="$BG_PID"
 
 echo "=== [2/6] 9/9 Pure-Pion Fixed-Point Self-Hosting Bootstrap (seed -> pionc0 -> pionc1 -> pionc2, core tests and multicore bench deferred) ==="
 PION_BENCH_ONLY=0 PION_STAGE0_ONLY=0 PION_SKIP_RT_TEST=1 PION_SKIP_QBE_BUILD=1 PION_DEFER_CORE_TEST=1 PION_SKIP_BENCH=1 \
@@ -552,6 +596,15 @@ if ! bg_join "$PROF_PID" "$RT_LOG_DIR/prof.log"; then
   echo "FAIL: profiler build or sanitizer prebuild" >&2
 fi
 PROF_PID=""
+if ! bg_join "$STD_C_PID" "$RT_LOG_DIR/std_c.log"; then
+  RT_FAIL=1
+  echo "FAIL: prebuilt std C objects build" >&2
+fi
+STD_C_PID=""
+if [ "$RT_FAIL" -eq 0 ]; then
+  rm -rf "$OUT_DIR/std-c-obj"
+  mv "$RT_LOG_DIR/std_c/lib/std-c-obj" "$OUT_DIR/std-c-obj"
+fi
 if [ "$RT_FAIL" -ne 0 ]; then
   exit 1
 fi
@@ -608,6 +661,11 @@ else
 fi
 
 echo "=== [4-6/6] Parallel Test Runner, E2E Suites, Cross ELF64 .o & Flagship Dogfood ==="
+# Restore pre-bootstrap PATH/SDKROOT before E2E so std_prebuilt.pion can reuse out/std-c-obj.
+if [ "$MODE" = "full" ] && [ "$(uname -s)" = "Darwin" ]; then
+  export PATH="$_ORIG_PATH"
+  if [ -z "$_ORIG_SDKROOT_SET" ]; then unset SDKROOT; else export SDKROOT="$_ORIG_SDKROOT"; fi
+fi
 # Independent test groups, E2E suites, dogfood apps and flagship TLS/SQLite tests
 # (each in its own mktemp -d + CAS, ephemeral ports, nothing written to the source
 # tree or out/) run concurrently; see scripts/run-e2e-parallel.sh.

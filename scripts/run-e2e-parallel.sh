@@ -49,9 +49,35 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-exec python3 -c '
+# macOS /usr/bin/python3 is an xcrun shim that injects or rewrites SDKROOT,
+# CPATH, and LIBRARY_PATH into child processes; SDKROOT and CPATH disable
+# prebuilt std-c-obj (compiler/src/cli/std_prebuilt.pion). Restore the parent
+# shell's exact values on Darwin (and drop helper vars on every platform).
+_PION_SH_HAD_SDKROOT="${SDKROOT+1}"
+_PION_SH_VAL_SDKROOT="${SDKROOT-}"
+_PION_SH_HAD_CPATH="${CPATH+1}"
+_PION_SH_VAL_CPATH="${CPATH-}"
+_PION_SH_HAD_LIBRARY_PATH="${LIBRARY_PATH+1}"
+_PION_SH_VAL_LIBRARY_PATH="${LIBRARY_PATH-}"
+exec env \
+  _PION_SH_HAD_SDKROOT="$_PION_SH_HAD_SDKROOT" \
+  _PION_SH_VAL_SDKROOT="$_PION_SH_VAL_SDKROOT" \
+  _PION_SH_HAD_CPATH="$_PION_SH_HAD_CPATH" \
+  _PION_SH_VAL_CPATH="$_PION_SH_VAL_CPATH" \
+  _PION_SH_HAD_LIBRARY_PATH="$_PION_SH_HAD_LIBRARY_PATH" \
+  _PION_SH_VAL_LIBRARY_PATH="$_PION_SH_VAL_LIBRARY_PATH" \
+  python3 -c '
 import hashlib, os, re, shutil, signal, subprocess, sys, tempfile, threading, time
 from concurrent.futures import ThreadPoolExecutor
+
+for _k in ("SDKROOT", "CPATH", "LIBRARY_PATH"):
+    _had = os.environ.pop("_PION_SH_HAD_" + _k, "")
+    _val = os.environ.pop("_PION_SH_VAL_" + _k, "")
+    if sys.platform == "darwin":
+        if _had:
+            os.environ[_k] = _val
+        else:
+            os.environ.pop(_k, None)
 
 def usable_cpus():
     try:
