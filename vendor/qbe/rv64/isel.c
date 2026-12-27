@@ -31,6 +31,13 @@ fixarg(Ref *r, int k, Ins *i, Fn *fn)
 		c = &fn->con[r0.val];
 		if (c->type == CAddr && memarg(r, op, i))
 			break;
+		if (c->type == CBits && immarg(r, op, i))
+		if (INRANGE(op, Osar, Oshl)) {
+			/* the count is taken modulo the width, and
+			 * as rejects one outside of it */
+			r1 = getcon(c->bits.i & (KWIDE(i->cls) ? 63 : 31), fn);
+			break;
+		}
 		if (KBASE(k) == 0)
 		if (c->type == CBits && immarg(r, op, i))
 		if (-2048 <= c->bits.i && c->bits.i < 2048)
