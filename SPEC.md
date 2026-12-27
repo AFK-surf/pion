@@ -1530,6 +1530,8 @@ bench "bench name" {
   - Unary `-` requires a numeric type (`Int`, `Int64`, `UInt`, `UInt64`, `Double`, `Float`, `Byte`, `Int8`);
     non-numeric operands (including `String`, `Bool`, structs, enums, containers, `Unit`) are rejected with `E_TYPE_MISMATCH`.
   - `<<` and `>>` require an integer type (`Int`, `Int64`, `UInt`, `UInt64`, `Byte`, `Int8`) on the left, and as the count an `Int` or a value of the type on the left.
+    The count is taken modulo 32 for `Int` and `UInt`, and modulo 64 for `Int64`, `UInt64`, `Byte` and `Int8`, on every target (`b << 8` is `0` for a `Byte`).
+    In `#verify` functions a count outside the type's width panics instead (§3.4).
     Other operands are rejected with `E_TYPE_MISMATCH`.
   - The index in `x[i]` is an `Int`, and in `m[k]` a key of the map `m`; another type is rejected with `E_TYPE_MISMATCH`.
   - Ordering operators `<`, `<=`, `>`, `>=` are defined only on numeric types, `Bool`, `Char`, `String`, `StrView`, and unboxed payload-less `enum`s (compared by variant tag, including across packages);

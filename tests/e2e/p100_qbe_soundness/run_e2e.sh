@@ -915,6 +915,59 @@ if command -v riscv64-linux-gnu-gcc >/dev/null 2>&1 && command -v qemu-riscv64 >
   echo "p100 umulh rv64 QEMU execution ok"
 fi
 
+# Constant shift counts outside the width are taken modulo it; as
+# rejects such an immediate on rv64, so the lowering must reduce it.
+wf > "$TMP_DIR/shcount.ssa" <<'SSA'
+export function w $shw(w %a) {
+@start
+	%x =w shl %a, 33
+	%y =w shr %a, -1
+	%z =w sar %a, 35
+	%r =w xor %x, %y
+	%r =w xor %r, %z
+	ret %r
+}
+export function l $shl(l %a) {
+@start
+	%x =l shl %a, 65
+	%y =l shr %a, -1
+	%z =l sar %a, 4096
+	%r =l xor %x, %y
+	%r =l xor %r, %z
+	ret %r
+}
+SSA
+wf > "$TMP_DIR/shcount_drv.c" <<'C'
+#include <stdint.h>
+#include <stdio.h>
+int32_t shw(int32_t);
+int64_t shl(int64_t);
+int main(void) {
+	int32_t a = (int32_t)0x80000005;
+	int64_t b = (int64_t)0x8000000000000005;
+	int32_t rw = (int32_t)((uint32_t)a << 1 ^ (uint32_t)a >> 31) ^ a >> 3;
+	int64_t rl = (int64_t)((uint64_t)b << 1 ^ (uint64_t)b >> 63) ^ b;
+	if (shw(a) != rw || shl(b) != rl) { printf("FAIL shift counts\n"); return 1; }
+	return 0;
+}
+C
+"$QBE" -t rv64 -o "$TMP_DIR/shcount_rv64.s" "$TMP_DIR/shcount.ssa"
+python3 -S - "$TMP_DIR/shcount_rv64.s" <<'PY'
+import re, sys
+asm = open(sys.argv[1]).read()
+got = re.findall(r'(?m)^\s*(s(?:ll|rl|ra)w?) \w+, \w+, (-?\d+)$', asm)
+want = [("sllw", "1"), ("srlw", "31"), ("sraw", "3"), ("sll", "1"), ("srl", "63"), ("sra", "0")]
+assert sorted(got) == sorted(want), f"rv64 shift counts: {got}\n{asm}"
+PY
+"$QBE" -o "$TMP_DIR/shcount_host.s" "$TMP_DIR/shcount.ssa"
+cc "$TMP_DIR/shcount_host.s" "$TMP_DIR/shcount_drv.c" -o "$TMP_DIR/shcount_host"
+"$TMP_DIR/shcount_host"
+if command -v riscv64-linux-gnu-gcc >/dev/null 2>&1 && command -v qemu-riscv64 >/dev/null 2>&1; then
+  riscv64-linux-gnu-gcc -static "$TMP_DIR/shcount_rv64.s" "$TMP_DIR/shcount_drv.c" -o "$TMP_DIR/shcount_rv64"
+  qemu-riscv64 "$TMP_DIR/shcount_rv64"
+  echo "p100 shift counts rv64 QEMU execution ok"
+fi
+
 wf > "$TMP_DIR/umulh_e2e.pion" <<'PION'
 fn next_u64(s : UInt64) -> UInt64 {
   let mut z = s + 0x9E3779B97F4A7C15UL
