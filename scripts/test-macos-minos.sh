@@ -4,7 +4,7 @@ set -eu
 cd "$(dirname "$0")/.."
 check() { python3 scripts/check-macos-minos.py "$@"; }
 check 12.0 out/qbe out/pionc2 out/libpionrt.a out/libpionrt_cli.a \
-  out/libpionrt_prof.a out/libpionrt_cli_prof.a out/libpionrt_simd.a
+  out/libpionrt_prof.a out/libpionrt_cli_prof.a out/libpionrt_simd.a out/std-c-obj/*/*.o
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
