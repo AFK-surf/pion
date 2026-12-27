@@ -3260,6 +3260,52 @@ test "a wrong argument passed by name is reported by its name" {
 }
 
 ///|
+test "what is wrong in a default value is reported once, not again by every call" {
+  // (declarations with the default in line 1, a call that leaves it out, the report)
+  let cases = [
+    ("fn f(n~ : Int = \"a\") -> Int { n }", "f()", 17, "default value type mismatch for parameter `n` of `f`"),
+    ("fn S::m(self : S, n~ : Int = \"a\") -> Int { self.v + n }", "S::{ v: 1 }.m()", 30,
+      "default value type mismatch for parameter `n` of `m`"),
+    ("fn f[T](x : T, y~ : T = 5) -> T { let _ = x; y }", "f(\"b\")", 25,
+      "default value type mismatch for parameter `y` of `f`"),
+    ("fn f(n~ : Int = miss) -> Int { n }", "f()", 17, "undefined identifier `miss`"),
+    ("fn S::m(self : S, n~ : Int = miss) -> Int { self.v + n }", "S::{ v: 1 }.m()", 30, "undefined identifier `miss`"),
+    ("fn f(n~ : Int = 1 + \"a\") -> Int { n }", "f()", 19, "binary operator `+` operand type mismatch"),
+    ("fn f(g~ : (Int) -> Int = fn(x) { x + miss }) -> Int { g(1) }", "f()", 38, "undefined identifier `miss`"),
+    // a default that leaves out the default of another call
+    ("fn g(n~ : Int = miss) -> Int { n } fn f(k~ : Int = g()) -> Int { k }", "f()", 17, "undefined identifier `miss`"),
+  ]
+  for c in cases {
+    let (head, call, col, want) = c
+    let src = head +
+      "\nstruct S { v : Int }\nlet top : Int = { ignore(" + call + "); 1 }\n" +
+      "fn a() -> Unit { ignore(" + call + "); ignore(" + call + ") }\nfn b() -> Unit { ignore(" + call + ") }\n"
+    let (_, json, ds) = check_one(src)
+    assert_true(ds.length() == 1 && ds[0].line == 1 && ds[0].col == col && ds[0].message == want, head + "\n" + json)
+  }
+  // Every edit is kept, once, whichever of the reports carries it; what differs stays.
+  let d = check_one("fn f(n~ : Int = miss) -> Int { n }").2[0]
+  let with_edit = fn(text : String) -> Diagnostic {
+    Diagnostic::{ ..d, edits: [text_edit_insert(span_new("test.pion", 1, 17), 0, text)] }
+  }
+  let found = [d, Diagnostic::{ ..d, found: "other" }, with_edit("x"), with_edit("y"), with_edit("x"), d]
+  let ds = diags_once(Package::{ name: "t", files: [] }, found, [])
+  assert_true(ds.length() == 2 && ds[0].edits.length() == 2 && ds[1].found == "other", check_result_to_json(ds))
+  // What is wrong in a default value of another package is that package's to report: only its
+  // check calls `E` by that name, that of a call says `dep::E`.
+  let dep = check_source_files_with_imports("dep", ["dep.pion"], [
+    "pub enum E { A }\npub fn f(e~ : E = E::Nop, n~ : Int = miss) -> Int { ignore(e); n }\n",
+  ], [], true)
+  let app = check_source_files_with_imports("app", ["app.pion"], [
+    "import \"dep\"\nfn a() -> Int { dep::f() + dep::f(n=\"a\") }\nfn b() -> Int { dep::f(e=dep::E::A) }\n",
+  ], [ImportedPkg::{ name: "dep", tc: dep.tc }], true)
+  assert_true(
+    dep.diagnostics.length() == 2 && app.diagnostics.length() == 1 && app.diagnostics[0].file == "app.pion",
+    check_result_to_json(dep.diagnostics) + check_result_to_json(app.diagnostics),
+  )
+}
+
+///|
 test "optional parameter defaults explain Option and suggest labeled defaults" {
   let optional = expect_default_type_mismatch(
     #|fn f(silent? : Bool = false) -> Option[Bool] { silent }
