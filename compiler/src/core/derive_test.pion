@@ -765,3 +765,65 @@ test "derive: stubs and .pionsig carry FromTree and entry; its pub structs expor
   let priv_one = "import \"json\"\n#derive(FromTree)\nstruct S {\n  a : Int\n}\n"
   assert_true(!pkg_exports_internals(dt_pkg(["lib.pion"], [priv_one]), true), priv_one)
 }
+
+///|
+test "derive: a Json provider opts into compact reads only with all three signatures" {
+  let provider =
+  #|pub trait WriteJson {
+  #|  write_json(self : Self, sb : StringBuilder) -> Unit
+  #|}
+  #|pub trait FromJson {
+  #|  fn read_json(r : Reader) -> Result[Self, DecodeError]
+  #|}
+  #|pub struct Reader {
+  #|  n : Int
+  #|}
+  #|pub struct DecodeError {
+  #|  n : Int
+  #|}
+  #|impl WriteJson for Int {
+  #|  fn write_json(self : Int, sb : StringBuilder) -> Unit { sb.write_string(self.to_string()) }
+  #|}
+  #|impl FromJson for Int {
+  #|  fn read_json(r : Reader) -> Result[Int, DecodeError] { Ok(r.n) }
+  #|}
+  #|pub fn Reader::begin_object(self : Reader) -> Result[Unit, DecodeError] { Ok(()) }
+  #|pub fn Reader::next_key(self : Reader) -> Result[Bool, DecodeError] { Ok(false) }
+  #|pub fn Reader::key_is(self : Reader, k : String) -> Bool { false }
+  #|pub fn Reader::skip_value(self : Reader) -> Result[Unit, DecodeError] { Ok(()) }
+  #|pub fn Reader::duplicate_key(self : Reader) -> DecodeError { DecodeError::{ n: self.n } }
+  #|pub fn Reader::missing_key(self : Reader, k : String) -> DecodeError { DecodeError::{ n: self.n } }
+  #|pub fn key_error(e : DecodeError, k : String) -> DecodeError { e }
+  let src = "import \"compat\" as j\n\n#derive(Json)\npub struct Item {\n  pub count : Int\n}\n"
+  let check = fn(methods : String, compact : Bool) {
+    let p = check_source_files_with_imports("compat", ["lib.pion"], [provider + "\n" + methods], [], true)
+    assert_true(p.diagnostics.length() == 0, check_result_to_json(p.diagnostics))
+    let r = check_source_files_with_imports("app", ["item.pion"], [src], [imported_pkg_new("compat", p.tc)], true)
+    assert_true(r.diagnostics.length() == 0, check_result_to_json(r.diagnostics))
+    assert_true(dv_json_field_helpers(r.tc, r.pkg.files[0], "j") == compact, methods)
+  }
+  check("", false)
+  check("pub fn Reader::next_derived_key(self : Reader) -> Int { 0 }", false)
+  // Parameter names other than self, including the type parameter, may vary.
+  let all =
+  #|pub fn Reader::next_derived_key(self : Reader, ks : String, req : UInt64, prev : Int, mut cur : Int, mut seen : UInt64, mut err : Option[DecodeError]) -> Int { panic() }
+  #|pub fn Reader::read_derived_field[U : FromJson](self : Reader, mut err : Option[DecodeError], zero : U) -> U { panic() }
+  #|pub fn Reader::read_derived_option[V : FromJson](self : Reader, mut err : Option[DecodeError], key : String) -> Option[V] { panic() }
+  check(all, true)
+  for change in [
+    ("self : Reader, ks", "r : Reader, ks"),
+    ("req : UInt64", "req : Int"),
+    ("mut cur", "cur"),
+    ("mut err : Option[DecodeError], zero", "mut err : Option[Int], zero"),
+    ("zero : U", "zero : Int"),
+    ("[U : FromJson]", "[U]"),
+    ("[V : FromJson]", "[V : WriteJson]"),
+    ("[V : FromJson]", "[V : FromJson, X]"),
+    ("key : String", "key~ : String"),
+    ("-> Option[V]", "-> V"),
+    ("pub fn Reader::read_derived_field", "pub unsafe fn Reader::read_derived_field"),
+    ("pub fn Reader::read_derived_option", "fn Reader::read_derived_option"),
+  ] {
+    check(all.replace(change.0, change.1), false)
+  }
+}

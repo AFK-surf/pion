@@ -5436,6 +5436,25 @@ OpenHarmony / HarmonyOS (`[link.ohos]`) builds the C of Linux: what an entry bel
     the derived decoder then reads the object again for the payload (internally tagged: the payload's decoder, which skips the tag as an unknown key, or for a `Map[String, V]` payload a loop that leaves it out;
     adjacently tagged: the `content` key, in any order with the tag and other keys, `Missing` when absent, `Duplicate` when repeated, and for a payload-less variant `null` or no `content` at all).
     `write_tagged_object(sb, head, body)` writes `body`, a JSON object (surrounding whitespace allowed), with `head` (`{"<tag>":"<key>"`, already escaped) put in front of its first key, and panics when `body` is not an object.
+  - **Derived struct readers**. The compiler can share the object loop across structs when the provider exports all three optional `Reader` methods with the signatures below.
+    It keeps the ordinary streaming calls for other providers, structs with a type parameter named `Option`, structs with no fields on the wire and keys longer than 16,383 UTF-8 bytes.
+    - `pub fn Reader::next_derived_key(self : Reader, keys : String, required : UInt64, previous : Int, mut cursor : Int, mut seen : UInt64, mut error : Option[DecodeError]) -> Int` reads the next known key, validating and skipping unknown values.
+      Start each object with `previous = -1`, `cursor = 0`, `seen = 0UL` and `error = None`.
+      The first call opens the object.
+      Each call returns the zero-based field number or `-1` at the end of the object or on error.
+      After reading a field, pass its number as `previous` and reuse the cursor, mask and error slot for that object.
+      The key table lists non-skipped fields in declaration order, each prefixed by its UTF-8 byte length in two base-128 digits, high digit first.
+      The `UInt64` mask `seen` tracks duplicates among the first 64 fields, including explicit nulls.
+      The `required` mask selects fields to check for absence before the first default is evaluated.
+      Generated code checks later fields and evaluates defaults in declaration order.
+      On failure it stores the first error in `error`.
+    - `pub fn Reader::read_derived_field[T : FromJson](self : Reader, mut error : Option[DecodeError], zero : T) -> T` reads a built-in scalar or string and returns `zero` on error.
+      When calling this method by hand, use only decoders that preserve the current `key()` because the method reads it after a failure.
+      A nested object can change `key()`, so save the field key before decoding a nested value and use it with `key_error`.
+    - `pub fn Reader::read_derived_option[T : FromJson](self : Reader, mut error : Option[DecodeError], key : String) -> Option[T]` reads `null` as `None` and other values as `Some(T)`, retaining the supplied key for errors in nested objects.
+      On failure it returns `None`.
+    - On failure both field methods store a `DecodeError` in `error` with the field key prepended to its path.
+      The next call to `next_derived_key` then stops without consuming another token and the decoder returns that error.
   - **Trees**: `pub trait TreeNode` is what `#derive(FromTree)` (§3.2 **Derives**) reads from; a program implements it for the JSON tree it keeps, and `JsonValue` implements it.
     An object or array is read by place: `places()`, `has_place(i)` (an object may have gaps, like the slots of a hash map), `key_at(i)`, `node_at(i)`;
     besides there are `is_object`, `is_array`, `child(key)`, `as_string`, `as_bool`, `as_int64` (without the fraction, `None` out of range), `as_double` and `is_same(other)`.
