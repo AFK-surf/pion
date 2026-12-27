@@ -401,10 +401,29 @@ static BOOL WINAPI on_console_ctrl(DWORD type) {
     return TRUE;
 }
 
+/* Shared with runtime/pion_rt.c and std/proc so handler registration cannot
+ * slip above std/proc's temporary CTRL_C_EVENT guard while IgnoreCtrlC is
+ * cleared for ConPTY child creation. on_console_ctrl never acquires it. */
+extern void pion_win_spawn_lock(void);
+extern void pion_win_spawn_unlock(void);
+
+/* Test-only arm/event fired right before ctrl_once takes pion_win_spawn_lock. */
+static volatile LONG g_test_ctrl_at_lock_armed = 0;
+static HANDLE g_test_ctrl_at_lock = NULL;
+
 static BOOL CALLBACK ctrl_once(PINIT_ONCE once, PVOID param, PVOID *ctx) {
     (void)once; (void)param; (void)ctx;
-    if (!SetConsoleCtrlHandler(on_console_ctrl, TRUE)) {
-        g_ctrl_err = GetLastError();
+    if (g_test_ctrl_at_lock_armed &&
+        InterlockedCompareExchange(&g_test_ctrl_at_lock_armed, 0, 1) == 1 &&
+        g_test_ctrl_at_lock) {
+        SetEvent(g_test_ctrl_at_lock);
+    }
+    pion_win_spawn_lock();
+    BOOL ok = SetConsoleCtrlHandler(on_console_ctrl, TRUE);
+    DWORD err = ok ? 0 : GetLastError();
+    pion_win_spawn_unlock();
+    if (!ok) {
+        g_ctrl_err = err;
         return FALSE;
     }
     return TRUE;
@@ -1114,6 +1133,37 @@ int32_t pion_os_test_stdout_closed_pipe(int32_t on) {
     if (g_saved_stdout < 0 || _dup2(g_saved_stdout, 1) != 0) return -1;
     _close(g_saved_stdout);
     g_saved_stdout = -1;
+    return 0;
+}
+
+/* Test hooks (not part of the Pion API): signal when ctrl_once is about to
+ * acquire pion_win_spawn_lock so std/proc/e2e can test lock serialization
+ * deterministically without sleeps. */
+int32_t pion_os_test_ctrl_lock_arm(void) {
+    if (!g_test_ctrl_at_lock) {
+        g_test_ctrl_at_lock = CreateEventW(NULL, TRUE, FALSE, NULL);
+        if (!g_test_ctrl_at_lock) return -1;
+    } else {
+        ResetEvent(g_test_ctrl_at_lock);
+    }
+    InterlockedExchange(&g_test_ctrl_at_lock_armed, 1);
+    return 0;
+}
+
+int32_t pion_os_test_ctrl_lock_wait(int32_t timeout_ms) {
+    if (!g_test_ctrl_at_lock) return -1;
+    DWORD wr = WaitForSingleObject(g_test_ctrl_at_lock, timeout_ms < 0 ? INFINITE : (DWORD)timeout_ms);
+    if (wr == WAIT_OBJECT_0) return 1;
+    if (wr == WAIT_TIMEOUT) return 0;
+    return -1;
+}
+
+int32_t pion_os_test_ctrl_lock_cleanup(void) {
+    InterlockedExchange(&g_test_ctrl_at_lock_armed, 0);
+    if (g_test_ctrl_at_lock) {
+        CloseHandle(g_test_ctrl_at_lock);
+        g_test_ctrl_at_lock = NULL;
+    }
     return 0;
 }
 

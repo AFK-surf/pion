@@ -2858,6 +2858,56 @@ int32_t pion_proc_test_set_sigint_ignored(int32_t ignore) {
     return old.sa_handler == SIG_IGN ? 1 : 0;
 }
 
+/* Test hook (not part of the Pion API): Windows ConsoleFlags probe (-1 here). */
+int32_t pion_proc_test_ignores_ctrl_c(void) {
+    return -1;
+}
+
+/* Test hook (not part of the Pion API): Windows console probe (-1 here). */
+int32_t pion_proc_test_has_console(void) {
+    return -1;
+}
+
+/* Test hook (not part of the Pion API): Windows FreeConsole (-1 here). */
+int32_t pion_proc_test_free_console(void) {
+    return -1;
+}
+
+/* Test hooks (not part of the Pion API): Windows private-console Ctrl+C race (-1 here). */
+int32_t pion_proc_test_alloc_private_console(void) {
+    return -1;
+}
+
+int32_t pion_proc_test_send_ctrl_c_self(void) {
+    return -1;
+}
+
+int32_t pion_proc_test_ctrlc_pause_arm(void) {
+    return -1;
+}
+
+int32_t pion_proc_test_ctrlc_pause_wait(int32_t timeout_ms) {
+    (void)timeout_ms;
+    return -1;
+}
+
+int32_t pion_proc_test_ctrlc_guard_wait(int32_t timeout_ms) {
+    (void)timeout_ms;
+    return -1;
+}
+
+int32_t pion_proc_test_ctrlc_pause_wait_ok(void) {
+    return -1;
+}
+
+int32_t pion_proc_test_ctrlc_pause_release(void) {
+    return -1;
+}
+
+int32_t pion_proc_test_ctrlc_pause_cleanup(void) {
+    return -1;
+}
+
 /* Test hook: wait for a read to hold its stream before closing. */
 int32_t pion_proc_test_reading(int64_t h) {
     PionProc *p = slot_acquire(h);

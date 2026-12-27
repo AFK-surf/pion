@@ -458,6 +458,12 @@ static int g_pw_handler_on = 0; /* on_pw_ctrl registered; under g_cs */
  * (-1: none). */
 static volatile LONG g_pw_test_event = -1;
 
+/* Shared with runtime/pion_rt.c and std/proc so handler registration cannot
+ * slip above std/proc's temporary CTRL_C_EVENT guard while IgnoreCtrlC is
+ * cleared for ConPTY child creation. on_pw_ctrl never acquires it. */
+extern void pion_win_spawn_lock(void);
+extern void pion_win_spawn_unlock(void);
+
 static int pw_wake_reader(HANDLE in) {
     INPUT_RECORD rec;
     memset(&rec, 0, sizeof(rec));
@@ -575,7 +581,11 @@ char *pion_term_read_password(const char *prompt, char *err_buf, int32_t err_cap
     }
     /* Registered while IDLE (rule (2)); may still be on from a read that
      * ended with close / logoff / shutdown. */
-    if (!g_pw_handler_on && SetConsoleCtrlHandler(on_pw_ctrl, TRUE)) g_pw_handler_on = 1;
+    if (!g_pw_handler_on) {
+        pion_win_spawn_lock();
+        if (SetConsoleCtrlHandler(on_pw_ctrl, TRUE)) g_pw_handler_on = 1;
+        pion_win_spawn_unlock();
+    }
     AcquireSRWLockExclusive(&g_pw_lock);
     g_pw_in = in;
     g_pw_mode = mode;

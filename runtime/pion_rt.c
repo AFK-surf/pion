@@ -8998,6 +8998,8 @@ PION_IO_FN static char *pion_win_build_cmdline(PionArray *arr, size_t *len_out) 
  * only across setup, never across read()/wait. */
 #ifdef _WIN32
 static SRWLOCK g_pion_spawn_lock = SRWLOCK_INIT;
+PION_IO_FN void pion_win_spawn_lock(void) { AcquireSRWLockExclusive(&g_pion_spawn_lock); }
+PION_IO_FN void pion_win_spawn_unlock(void) { ReleaseSRWLockExclusive(&g_pion_spawn_lock); }
 #else
 #if !defined(__linux__) || !defined(SOCK_CLOEXEC)
 static PION_NOINLINE PION_IO_FN void pion_set_cloexec(int fd) {

@@ -29,6 +29,36 @@ extern "C" fn c_fail_setpgid(on : Int) -> Int = "pion_proc_test_fail_setpgid"
 
 extern "C" fn c_last_failed_pid() -> Int = "pion_proc_test_last_failed_pid"
 
+extern "C" fn c_set_sigint_ignored(ignore : Int) -> Int = "pion_proc_test_set_sigint_ignored"
+
+extern "C" fn c_ignores_ctrl_c() -> Int = "pion_proc_test_ignores_ctrl_c"
+
+extern "C" fn c_has_console() -> Int = "pion_proc_test_has_console"
+
+extern "C" fn c_free_console() -> Int = "pion_proc_test_free_console"
+
+extern "C" fn c_alloc_private_console() -> Int = "pion_proc_test_alloc_private_console"
+
+extern "C" fn c_send_ctrl_c_self() -> Int = "pion_proc_test_send_ctrl_c_self"
+
+extern "C" fn c_ctrlc_pause_arm() -> Int = "pion_proc_test_ctrlc_pause_arm"
+
+extern "C" fn c_ctrlc_pause_wait(timeout_ms : Int) -> Int = "pion_proc_test_ctrlc_pause_wait"
+
+extern "C" fn c_ctrlc_guard_wait(timeout_ms : Int) -> Int = "pion_proc_test_ctrlc_guard_wait"
+
+extern "C" fn c_ctrlc_pause_wait_ok() -> Int = "pion_proc_test_ctrlc_pause_wait_ok"
+
+extern "C" fn c_ctrlc_pause_release() -> Int = "pion_proc_test_ctrlc_pause_release"
+
+extern "C" fn c_ctrlc_pause_cleanup() -> Int = "pion_proc_test_ctrlc_pause_cleanup"
+
+extern "C" fn c_os_ctrl_lock_arm() -> Int = "pion_os_test_ctrl_lock_arm"
+
+extern "C" fn c_os_ctrl_lock_wait(timeout_ms : Int) -> Int = "pion_os_test_ctrl_lock_wait"
+
+extern "C" fn c_os_ctrl_lock_cleanup() -> Int = "pion_os_test_ctrl_lock_cleanup"
+
 fn check(cond : Bool, what : String) -> Unit {
   if !cond {
     panic("proc e2e FAIL: " + what)
@@ -942,9 +972,468 @@ fn closed_std_v2(w : World, tmp : String) -> Unit {
   check(read_text(w, f) == "NOISY-STDOUT-MUST-NOT-LEAK\n", "start stdout file with fd 0/1 closed")
 }
 
+fn pty_cleanup(w : World, p : proc::PtyChild) -> Unit {
+  let _ = proc::pty_kill_tree(w, p)
+  let stop = proc::deadline_after(w, 5000)
+  while proc::monotonic_ms(w) < stop {
+    match proc::pty_try_wait(w, p) {
+      Ok(Some(_)) => break
+      Ok(None) => {
+        let _ = proc::pty_read_timeout(w, p, 4096, 50)
+      }
+      Err(_) => break
+    }
+  }
+  proc::pty_close(w, p)
+}
+
+fn pty_wait_for(w : World, p : proc::PtyChild, initial : String, needle : String, from : Int, timeout_ms : Int) -> Result[String, String] {
+  let sb = StringBuilder()
+  sb.write_string(initial)
+  let deadline = proc::deadline_after(w, timeout_ms)
+  while true {
+    let cur = sb.to_string()
+    if cur.slice(from, cur.length()).contains(needle) {
+      return Ok(cur)
+    }
+    let left = (deadline - proc::monotonic_ms(w)).to_int()
+    if left <= 0 {
+      return Err("timeout waiting for " + needle + "; output:\n" + cur.slice(from, cur.length()))
+    }
+    let step = if left > 500 { 500 } else { left }
+    match proc::pty_read_timeout(w, p, 4096, step) {
+      Ok(proc::ReadChunk::Data(b)) => sb.write_string(b.to_string())
+      Ok(proc::ReadChunk::Timeout) => ()
+      Ok(proc::ReadChunk::Eof) => {
+        let after = sb.to_string()
+        if after.slice(from, after.length()).contains(needle) {
+          return Ok(after)
+        }
+        return Err("eof waiting for " + needle + "; output:\n" + after.slice(from, after.length()))
+      }
+      Err(e) => return Err("pty_read_timeout waiting for " + needle + ": " + e.message)
+    }
+  }
+  Err("unreachable")
+}
+
+fn pty_wait_for_exit(w : World, p : proc::PtyChild, timeout_ms : Int) -> Result[proc::ExitStatus, String] {
+  let deadline = proc::deadline_after(w, timeout_ms)
+  while true {
+    match proc::pty_try_wait(w, p) {
+      Ok(Some(st)) => return Ok(st)
+      Ok(None) => ()
+      Err(e) => return Err("pty_try_wait: " + e.message)
+    }
+    let left = (deadline - proc::monotonic_ms(w)).to_int()
+    if left <= 0 {
+      return Err("timeout waiting for PTY child to exit")
+    }
+    let step = if left > 50 { 50 } else { left }
+    let _ = proc::pty_read_timeout(w, p, 4096, step)
+  }
+  Err("unreachable")
+}
+
+// 8b. (Windows) pty_spawn clears an inherited IgnoreCtrlC policy only for the
+// ConPTY child (with a temporary CTRL_C_EVENT guard protecting the parent) and
+// restores the caller's policy immediately afterwards, serialized with built-in
+// proc_exec* spawns via the shared runtime lock. Tested from:
+// - a CREATE_NEW_PROCESS_GROUP parent (direct child + interactive cmd.exe);
+// - a parent that explicitly called SetConsoleCtrlHandler(NULL, TRUE);
+// - a console-less parent (FreeConsole() after CREATE_NEW_PROCESS_GROUP);
+// - concurrent std/proc::pty_spawn racing built-in proc_exec_capture.
+fn check_win_pty_ctrlc(w : World, tmp : String) -> Unit {
+  if !os::is_windows() {
+    return
+  }
+  let oo = proc::OutputOptions::{ ..proc::output_options(), timeout_ms: 45000 }
+  let g_opts = proc::SpawnOptions::{ ..proc::spawn_options(), new_process_group: true }
+  let g = match proc::output(w, argv_self(w, ["pty-ctrlc-parent", tmp, "group"]), g_opts, oo) {
+    Ok(r) => r
+    Err(e) => panic("output pty-ctrlc-parent group: " + e.message)
+  }
+  let g_out = g.stdout.to_string().replace("\r", "")
+  let g_err = g.stderr.to_string().replace("\r", "")
+  check(g.status.success() && g_out.contains("pty-ctrlc ok group"), "pty-ctrlc-parent group (" + g.status.shell_code().to_string() + "): " + g_out + g_err)
+
+  let ex = match proc::output(w, argv_self(w, ["pty-ctrlc-parent", tmp, "explicit"]), proc::spawn_options(), oo) {
+    Ok(r) => r
+    Err(e) => panic("output pty-ctrlc-parent explicit: " + e.message)
+  }
+  let e_out = ex.stdout.to_string().replace("\r", "")
+  let e_err = ex.stderr.to_string().replace("\r", "")
+  check(ex.status.success() && e_out.contains("pty-ctrlc ok explicit"), "pty-ctrlc-parent explicit (" + ex.status.shell_code().to_string() + "): " + e_out + e_err)
+
+  let det = match proc::output(w, argv_self(w, ["pty-ctrlc-parent", tmp, "detached"]), g_opts, oo) {
+    Ok(r) => r
+    Err(e) => panic("output pty-ctrlc-parent detached: " + e.message)
+  }
+  let d_out = det.stdout.to_string().replace("\r", "")
+  let d_err = det.stderr.to_string().replace("\r", "")
+  check(det.status.success() && d_out.contains("pty-ctrlc ok detached"), "pty-ctrlc-parent detached (" + det.status.shell_code().to_string() + "): " + d_out + d_err)
+
+  let conc = match proc::output(w, argv_self(w, ["pty-ctrlc-parent", tmp, "concurrent"]), g_opts, oo) {
+    Ok(r) => r
+    Err(e) => panic("output pty-ctrlc-parent concurrent: " + e.message)
+  }
+  let c_out = conc.stdout.to_string().replace("\r", "")
+  let c_err = conc.stderr.to_string().replace("\r", "")
+  check(conc.status.success() && c_out.contains("pty-ctrlc ok concurrent"), "pty-ctrlc-parent concurrent (" + conc.status.shell_code().to_string() + "): " + c_out + c_err)
+
+  let race = match proc::output(w, argv_self(w, ["pty-ctrlc-parent", tmp, "race-handler"]), g_opts, oo) {
+    Ok(r) => r
+    Err(e) => panic("output pty-ctrlc-parent race-handler: " + e.message)
+  }
+  let r_out = race.stdout.to_string().replace("\r", "")
+  let r_err = race.stderr.to_string().replace("\r", "")
+  check(race.status.success() && r_out.contains("pty-ctrlc ok race-handler"), "pty-ctrlc-parent race-handler (" + race.status.shell_code().to_string() + "): " + r_out + r_err)
+}
+
+fn run_direct_pty_ctrlc(w : World, exe : String, pid_file : String, label : String) -> (Int, String, String, proc::ExitStatus) {
+  let p = match proc::pty_spawn(w, [exe, "wait-ctrlc", pid_file], 120, 30, proc::spawn_options()) {
+    Ok(x) => x
+    Err(e) => return (-1, "", "pty_spawn direct (" + label + "): " + e.message, proc::ExitStatus::Exited(-1))
+  }
+  let still = unsafe { c_ignores_ctrl_c() }
+  let mut err = ""
+  let mut out = ""
+  match pty_wait_for(w, p, "", "CTRLC_CHILD_READY", 0, 10000) {
+    Ok(s) => out = s
+    Err(e) => err = e
+  }
+  let mut status = proc::ExitStatus::Exited(0)
+  if err == "" {
+    match proc::pty_write_str(w, p, "\u{3}") {
+      Ok(_) => match pty_wait_for_exit(w, p, 10000) {
+        Ok(st) => status = st
+        Err(e) => err = e
+      }
+      Err(e) => err = "pty_write_str Ctrl+C: " + e.message
+    }
+  }
+  if err != "" {
+    pty_cleanup(w, p)
+  } else {
+    proc::pty_close(w, p)
+  }
+  (still, out, err, status)
+}
+
+fn pty_ctrlc_concurrent(w : World, exe : String, tmp : String) -> Int {
+  let before = unsafe { c_ignores_ctrl_c() }
+  check(before == 1, "concurrent parent starts ignoring Ctrl+C, got " + before.to_string())
+  let pty_done = AtomicInt::new(0)
+  let res_ch : Channel[String] = Channel::new(4)
+  let rounds = 8
+  scope(w, fn(sc : Scope) -> Unit {
+    spawn(sc, fn() -> Unit {
+      let mut i = 0
+      while i < rounds {
+        let pid_file = tmp + "/pty_ctrlc_conc_" + i.to_string() + ".pid"
+        let (still, out, err, status) = run_direct_pty_ctrlc(w, exe, pid_file, "conc-" + i.to_string())
+        if still != 1 {
+          pty_done.store(1)
+          let _ = res_ch.send("pty iter " + i.to_string() + ": parent ignores=" + still.to_string() + " err=" + err)
+          return
+        }
+        if err != "" {
+          pty_done.store(1)
+          let _ = res_ch.send("pty iter " + i.to_string() + ": " + err)
+          return
+        }
+        if !out.contains("CHILD_IGNORES=0") {
+          pty_done.store(1)
+          let _ = res_ch.send("pty iter " + i.to_string() + ": child inherited IgnoreCtrlC: " + out)
+          return
+        }
+        if status.code() != Some(-1073741510) {
+          pty_done.store(1)
+          let _ = res_ch.send("pty iter " + i.to_string() + ": unexpected exit " + status.code().unwrap_or(0).to_string())
+          return
+        }
+        i = i + 1
+      }
+      pty_done.store(1)
+      let _ = res_ch.send("pty ok")
+    })
+    spawn(sc, fn() -> Unit {
+      let mut i = 0
+      while i < rounds || (pty_done.load() == 0 && i < 64) {
+        match proc_exec_capture(w, [exe, "print-ignores"]) {
+          Ok(s) => {
+            if !s.contains("CHILD_IGNORES=1") || s.contains("CHILD_IGNORES=0") {
+              let _ = res_ch.send("exec iter " + i.to_string() + ": unexpected child policy: " + s)
+              return
+            }
+          }
+          Err(e) => {
+            let _ = res_ch.send("exec iter " + i.to_string() + ": " + e)
+            return
+          }
+        }
+        i = i + 1
+      }
+      let _ = res_ch.send("exec ok")
+    })
+  })
+  let r1 = res_ch.recv().unwrap_or("missing result 1")
+  let r2 = res_ch.recv().unwrap_or("missing result 2")
+  check(r1 == "pty ok" || r1 == "exec ok", "concurrent check 1: " + r1)
+  check(r2 == "pty ok" || r2 == "exec ok", "concurrent check 2: " + r2)
+  check(r1 != r2, "concurrent checks returned distinct workers: " + r1 + ", " + r2)
+  check(unsafe { c_ignores_ctrl_c() } == 1, "concurrent parent still ignores Ctrl+C after scope")
+  io_println(w, "pty-ctrlc ok concurrent")
+  0
+}
+
+fn pty_ctrlc_race_handler(w : World, exe : String, tmp : String) -> Int {
+  // Isolate onto a fresh private console before ever sending CTRL_C_EVENT(0).
+  check(unsafe { c_alloc_private_console() } == 0, "FreeConsole + AllocConsole succeeded")
+  check(unsafe { c_set_sigint_ignored(1) } >= 0, "set_sigint_ignored(1) in private console")
+  check(unsafe { c_ignores_ctrl_c() } == 1, "private console starts with IgnoreCtrlC=1")
+  check(unsafe { c_ctrlc_pause_arm() } == 0, "arm ctrlc pause hook")
+  check(unsafe { c_os_ctrl_lock_arm() } == 0, "arm os ctrl lock hook")
+
+  let pid_file = tmp + "/pty_ctrlc_race.pid"
+  let pty_res_ch : Channel[String] = Channel::new(2)
+  let os_res_ch : Channel[String] = Channel::new(2)
+  let os_done = AtomicInt::new(0)
+  let mut entered = 0
+  let mut os_at_lock = 0
+  let mut guard_hit = 0
+  let mut os_blocked = false
+  let mut send_rc = -1
+  let mut term_during = -1
+  let mut rel_rc = -1
+
+  scope(w, fn(sc : Scope) -> Unit {
+    spawn(sc, fn() -> Unit {
+      let (still, out, err, status) = run_direct_pty_ctrlc(w, exe, pid_file, "race-handler")
+      if still != 1 {
+        let _ = pty_res_ch.send("parent ignores=" + still.to_string() + " err=" + err)
+      } else if err != "" {
+        let _ = pty_res_ch.send(err)
+      } else if !out.contains("CHILD_IGNORES=0") {
+        let _ = pty_res_ch.send("child inherited IgnoreCtrlC: " + out)
+      } else if status.code() != Some(-1073741510) {
+        let _ = pty_res_ch.send("unexpected exit: " + status.code().unwrap_or(0).to_string())
+      } else {
+        let _ = pty_res_ch.send("pty ok")
+      }
+    })
+    entered = unsafe { c_ctrlc_pause_wait(10000) }
+    if entered == 1 {
+      spawn(sc, fn() -> Unit {
+        let r = os::install_terminate_handler(w)
+        os_done.store(1)
+        match r {
+          Ok(_) => {
+            let _ = os_res_ch.send("os ok")
+          }
+          Err(e) => {
+            let _ = os_res_ch.send("install_terminate_handler: " + e.message)
+          }
+        }
+      })
+      os_at_lock = unsafe { c_os_ctrl_lock_wait(10000) }
+      if os_at_lock == 1 {
+        send_rc = unsafe { c_send_ctrl_c_self() }
+        if send_rc == 0 {
+          guard_hit = unsafe { c_ctrlc_guard_wait(10000) }
+        }
+        os_blocked = os_done.load() == 0
+        term_during = os::terminated_signal(w)
+      }
+    } else {
+      let _ = os_res_ch.send("skipped: pty_spawn never entered pause window")
+    }
+    rel_rc = unsafe { c_ctrlc_pause_release() }
+  })
+
+  let wait_ok = unsafe { c_ctrlc_pause_wait_ok() }
+  let pty_res = pty_res_ch.recv().unwrap_or("missing pty result")
+  let os_res = os_res_ch.recv().unwrap_or("missing os result")
+  let _ = unsafe { c_ctrlc_pause_cleanup() }
+  let _ = unsafe { c_os_ctrl_lock_cleanup() }
+
+  check(entered == 1, "pty_spawn paused inside clear window, got " + entered.to_string())
+  check(os_at_lock == 1, "install_terminate_handler reached pion_win_spawn_lock, got " + os_at_lock.to_string())
+  check(send_rc == 0, "GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0) on private console succeeded")
+  check(guard_hit == 1, "temporary CTRL_C_EVENT guard handled CTRL_C_EVENT, got " + guard_hit.to_string())
+  check(os_blocked, "install_terminate_handler must block on pion_win_spawn_lock during clear window")
+  check(term_during == 0, "CTRL_C_EVENT during clear window must not hit std/os handler, got " + term_during.to_string())
+  check(rel_rc == 0, "release ctrlc pause hook succeeded")
+  check(wait_ok == 1, "pause hook released before timeout, got " + wait_ok.to_string())
+  check(pty_res == "pty ok", "race-handler pty: " + pty_res)
+  check(os_res == "os ok", "race-handler os: " + os_res)
+  check(os::terminated_signal(w) == 0, "terminated_signal stays 0 after race-handler")
+  check(unsafe { c_ignores_ctrl_c() } == 1, "parent IgnoreCtrlC stays 1 after race-handler")
+  io_println(w, "pty-ctrlc ok race-handler")
+  0
+}
+
+fn pty_ctrlc_parent(w : World, tmp : String, kind : String) -> Int {
+  if !os::is_windows() {
+    return 2
+  }
+  let exe = self_exe(w)
+  if kind == "concurrent" {
+    return pty_ctrlc_concurrent(w, exe, tmp)
+  }
+  if kind == "race-handler" {
+    return pty_ctrlc_race_handler(w, exe, tmp)
+  }
+  let explicit = kind == "explicit"
+  let mut was = 0
+  if explicit {
+    was = unsafe { c_set_sigint_ignored(1) }
+    check(was >= 0, "set_sigint_ignored(1) succeeded")
+  }
+  if kind == "detached" {
+    check(unsafe { c_free_console() } == 0, "FreeConsole succeeded")
+    check(unsafe { c_has_console() } == 0, "detached parent has no console")
+    if unsafe { c_ignores_ctrl_c() } != 1 {
+      let _ = unsafe { c_set_sigint_ignored(1) }
+    }
+  }
+  let before = unsafe { c_ignores_ctrl_c() }
+  if before != 1 {
+    if explicit {
+      let restored = unsafe { c_set_sigint_ignored(was) }
+      check(restored >= 0, "restore set_sigint_ignored(" + was.to_string() + ") succeeded")
+    }
+    check(false, "parent starts ignoring Ctrl+C (" + kind + "), got " + before.to_string())
+  }
+
+  let pid_file_a = tmp + "/pty_ctrlc_" + kind + "_a.pid"
+  let (still_after_direct, out_a, err_a, status_a) = run_direct_pty_ctrlc(w, exe, pid_file_a, kind)
+  if explicit {
+    let restored = unsafe { c_set_sigint_ignored(was) }
+    check(restored >= 0, "restore set_sigint_ignored(" + was.to_string() + ") succeeded")
+  }
+  check(still_after_direct == 1, "parent still ignores Ctrl+C after direct pty_spawn (" + kind + "), got " + still_after_direct.to_string())
+  check(err_a == "", "direct ConPTY Ctrl+C (" + kind + "): " + err_a)
+  check(out_a.contains("CHILD_IGNORES=0"), "direct ConPTY child must not ignore Ctrl+C (" + kind + "): " + out_a)
+  check(status_a.code() == Some(-1073741510), "direct ConPTY child exited by STATUS_CONTROL_C_EXIT (" + kind + "), got " + status_a.code().unwrap_or(0).to_string())
+  match fs_read(w, pid_file_a) {
+    Ok(s) => {
+      let cpid_a = s.replace("\r", "").trim().to_int().unwrap_or(0)
+      if cpid_a > 0 {
+        check(proc::pid_wait_exit(w, cpid_a, 5000) is Ok(true), "direct ConPTY child exited (" + kind + ")")
+      }
+    }
+    Err(_) => ()
+  }
+
+  if kind == "group" {
+    let pid_file_b = tmp + "/pty_ctrlc_cmd.pid"
+    let opts = proc::SpawnOptions::{ ..proc::spawn_options() }
+    opts.env_set.set("PROMPT", "PION_P$G")
+    opts.env_set.set("PION_AFTER", "PION_AFTER_OK")
+    let p2 = match proc::pty_spawn(w, ["cmd.exe", "/d"], 120, 30, opts) {
+      Ok(x) => x
+      Err(e) => panic("pty_spawn cmd.exe: " + e.message)
+    }
+    let still_after_cmd = unsafe { c_ignores_ctrl_c() }
+    let mut err_b = ""
+    let mut buf = ""
+    let mut pos = 0
+    let mut child_ready_slice = ""
+    let mut cmd_status = proc::ExitStatus::Exited(-1)
+    match pty_wait_for(w, p2, buf, "PION_P>", pos, 10000) {
+      Ok(s) => {
+        buf = s
+        pos = buf.length()
+      }
+      Err(e) => err_b = "initial prompt: " + e
+    }
+    if err_b == "" {
+      let cmd_line = "\"" + exe + "\" wait-ctrlc \"" + pid_file_b + "\"\r\n"
+      match proc::pty_write_str(w, p2, cmd_line) {
+        Ok(_) => match pty_wait_for(w, p2, buf, "CTRLC_CHILD_READY", pos, 10000) {
+          Ok(s) => {
+            buf = s
+            child_ready_slice = buf.slice(pos, buf.length())
+            pos = buf.length()
+          }
+          Err(e) => err_b = "child ready: " + e
+        }
+        Err(e) => err_b = "write cmd_line: " + e.message
+      }
+    }
+    let mut cpid_b = 0
+    if err_b == "" {
+      match fs_read(w, pid_file_b) {
+        Ok(s) => {
+          cpid_b = s.replace("\r", "").trim().to_int().unwrap_or(0)
+          if cpid_b <= 0 {
+            err_b = "missing wait-ctrlc pid in " + pid_file_b
+          } else if !child_ready_slice.contains("CHILD_IGNORES=0") {
+            err_b = "foreground cmd child inherited IgnoreCtrlC: " + child_ready_slice
+          }
+        }
+        Err(e) => err_b = "read wait-ctrlc pid: " + e
+      }
+    }
+    if err_b == "" {
+      match proc::pty_write_str(w, p2, "\u{3}") {
+        Ok(_) => match proc::pid_wait_exit(w, cpid_b, 10000) {
+          Ok(true) => ()
+          Ok(false) => err_b = "foreground child did not exit within 10 s after Ctrl+C"
+          Err(e) => err_b = "pid_wait_exit(cmd child): " + e.message
+        }
+        Err(e) => err_b = "write Ctrl+C to cmd: " + e.message
+      }
+    }
+    if err_b == "" {
+      match pty_wait_for(w, p2, buf, "PION_P>", pos, 10000) {
+        Ok(s) => {
+          buf = s
+          pos = buf.length()
+        }
+        Err(e) => err_b = "prompt after Ctrl+C: " + e
+      }
+    }
+    if err_b == "" {
+      match proc::pty_write_str(w, p2, "echo %PION_AFTER%\r\n") {
+        Ok(_) => match pty_wait_for(w, p2, buf, "PION_AFTER_OK", pos, 10000) {
+          Ok(s) => {
+            buf = s
+            pos = buf.length()
+          }
+          Err(e) => err_b = "follow-up command after Ctrl+C: " + e
+        }
+        Err(e) => err_b = "write follow-up command: " + e.message
+      }
+    }
+    if err_b == "" {
+      match proc::pty_write_str(w, p2, "exit 0\r\n") {
+        Ok(_) => match pty_wait_for_exit(w, p2, 10000) {
+          Ok(st) => cmd_status = st
+          Err(e) => err_b = e
+        }
+        Err(e) => err_b = "write exit 0: " + e.message
+      }
+    }
+    if err_b != "" {
+      pty_cleanup(w, p2)
+    } else {
+      proc::pty_close(w, p2)
+    }
+    check(still_after_cmd == 1, "parent still ignores Ctrl+C after cmd pty_spawn, got " + still_after_cmd.to_string())
+    check(err_b == "", "interactive cmd ConPTY Ctrl+C: " + err_b)
+    check(cmd_status.code() == Some(0), "interactive cmd exited 0 after follow-up command, got " + cmd_status.code().unwrap_or(-1).to_string())
+  }
+
+  io_println(w, "pty-ctrlc ok " + kind)
+  0
+}
+
 fn drive(w : World, tmp : String) -> Unit {
   check_closed_std(w, tmp)
   check_child_signals(w, tmp)
+  check_win_pty_ctrlc(w, tmp)
   check_output(w, tmp)
   check_shell_codes(w, tmp)
   let we = must_out(w, argv_self(w, ["wait-events"]), proc::output_options())
@@ -1118,6 +1607,23 @@ pub fn main(w : World) -> Int {
   }
   if mode == "tree" {
     return tree(w, args[2], args.length() > 3 && args[3] == "blast")
+  }
+  if mode == "pty-ctrlc-parent" {
+    return pty_ctrlc_parent(w, args[2], args[3])
+  }
+  if mode == "print-ignores" {
+    io_println(w, "CHILD_IGNORES=" + unsafe { c_ignores_ctrl_c() }.to_string())
+    return 0
+  }
+  if mode == "wait-ctrlc" {
+    check(fs_write(w, args[2], os::pid(w).to_string()) is Ok(_), "write wait-ctrlc pid")
+    io_println(w, "CHILD_IGNORES=" + unsafe { c_ignores_ctrl_c() }.to_string() + " CTRLC_CHILD_READY")
+    let mut idle = 0
+    while idle < 60 {
+      sleep_ms(w, 500)
+      idle = idle + 1
+    }
+    return 42
   }
   if mode == "sleep-forever" {
     let mut idle = 0

@@ -1054,6 +1054,20 @@ int32_t pion_os_test_stdout_closed_pipe(int32_t on) {
     return 0;
 }
 
+/* Test hooks (not part of the Pion API): Windows ctrl_once lock probe (-1 here). */
+int32_t pion_os_test_ctrl_lock_arm(void) {
+    return -1;
+}
+
+int32_t pion_os_test_ctrl_lock_wait(int32_t timeout_ms) {
+    (void)timeout_ms;
+    return -1;
+}
+
+int32_t pion_os_test_ctrl_lock_cleanup(void) {
+    return -1;
+}
+
 /* ---- environ ------------------------------------------------------------ */
 
 #if defined(__APPLE__)
