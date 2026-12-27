@@ -101,6 +101,8 @@ This spec is the **single source of truth** shared by `runtime/`, `vendor/qbe/`,
      - **Unique ownership after a call.** A local `x` passed to a function or method (as an argument or as the receiver) is still uniquely owned afterwards only when the body proves it, and a call is never judged more leniently than its body written in place:
        the callee must not keep `x` or a non-`Send` part of it (a top-level or `#thread_local` `let`, another parameter, a closure that is kept), must not return it, and must not put a value into it that something else may reach.
        What is not proved counts as shared: function values, a value holding one passed to a call, `dyn Trait` and trait methods, functions that call each other, bodied `extern "C" fn`s, parameters after the 63rd, and functions in another package.
+       The `#into` function that a `?` or an argument for an `into` parameter runs (§3.4) is a function the body calls, with the value it converts;
+       where the types are only known once the body is checked, that is every `#into` function that fits what is known, and a generic one fits even if a bound, or a type parameter that would have to be two types at once, rules it out in the end.
        A local function value is no longer uniquely owned once it was called: its type does not say whether it keeps what it is given, returns a part of what it captured, or passes one to a function it holds, which may store it.
        The call reads it before the arguments run, so it is shared in them already.
        A local closure that captures only `Send` values may still cross.

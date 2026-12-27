@@ -1,0 +1,178 @@
+///|
+let IN_HEAD : String =
+  #|struct Bag { mut n : Int }
+  #|struct Cell { mut b : Bag }
+  #|struct Keeps { b : Bag, o : Cell }
+  #|struct Looks { b : Bag }
+  #|enum Low { No(String) }
+  #|struct Wrap[T] { v : T, to : Array[T] }
+  #|struct E { n : Int }
+  #|struct F { n : Int }
+  #|struct G { n : Int }
+  #|trait Sink { fn put(self : Self) -> Unit }
+  #|impl Sink for Keeps { fn put(self : Keeps) -> Unit { self.o.b = self.b } }
+  #|fn bag() -> Bag { Bag::{ n: 1 } }
+  #|fn fail(e : Keeps) -> Result[Int, Keeps] { Err(e) }
+  #|#into
+  #|fn E::of_keeps(e : Keeps) -> E { e.o.b = e.b; E::{ n: 1 } }
+  #|#into
+  #|fn Keeps::to_f(self : Keeps) -> F { let o = self.o; o.b = self.b; F::{ n: 1 } }
+  #|#into
+  #|fn E::of_looks(e : Looks) -> E { E::{ n: e.b.n } }
+  #|#into
+  #|fn E::of_low(_e : Low) -> E { E::{ n: 0 } }
+  #|#into
+  #|fn E::of_wrap[T](e : Wrap[T]) -> E { e.to.push(e.v); E::{ n: 1 } }
+  #|#into
+  #|fn E::of_pair[T](e : (T, Array[T])) -> E { e.1.push(e.0); E::{ n: 1 } }
+  #|#into
+  #|fn E::of_fn[T](f : () -> Wrap[T]) -> E { E::{ n: f().to.length() } }
+  #|#into
+  #|fn G::of_any[T : Sink](e : T) -> G { e.put(); G::{ n: 1 } }
+  #|
+
+///|
+/// `x?` hands the error to the `#into` function its two types ask for.
+test "unique after a call: a `?` runs the conversion of its error" {
+  let of_keeps = "it is passed to `chk` on line 33, which converts it at a `?` with `E::of_keeps`, which stores it in `e`"
+  let r = "let r : Result[Int, Keeps] = Err(Keeps::{ b: b, o: o }); Ok(r?)"
+  for case in [
+    ("E", r, of_keeps),
+    ("F", r, "which converts it at a `?` with `Keeps::to_f`, which stores it in `o`"),
+    ("E", "Ok(fail(Keeps::{ b: b, o: o })?)", "which passes it to `fail`, which returns it, or a part of it"),
+    ("E", "let e = Keeps::{ b: b, o: o }; let r : Result[Int, Keeps] = if o.b.n > 3 { Ok(1) } else { Err(e) }; ignore(r?); Ok(1)", of_keeps),
+    ("E", "let r : Result[Int, Wrap[Bag]] = Err(Wrap::{ v: b, to: [] }); Ok(r?)", "which converts it at a `?` with `E::of_wrap`, which stores it in `e`"),
+    ("E", "let r : Result[Int, (Bag, Array[Bag])] = Err((b, [])); Ok(r?)", "which converts it at a `?` with `E::of_pair`, which calls `.push()` on a value whose type is not clear before the body is checked"),
+    ("E", "let r : Result[Int, () -> Wrap[Bag]] = Err(fn() { Wrap::{ v: b, to: [] } }); Ok(r?)", "which converts it at a `?` with `E::of_fn`, which has it as a parameter that holds function values, which are not looked into"),
+    ("G", r, "which converts it at a `?` with `G::of_any`, which calls `.put()`, which is not looked into"),
+    ("E", "let r : Result[Int, Looks] = Err(Looks::{ b: b }); Ok(r?)", ""),
+    // The same type is not converted.
+    ("G", "let r : Result[Bag, G] = Ok(b); let z = r?; Ok(z.n)", ""),
+    ("E", "let r : Result[Bag, Low] = Ok(b); let z = r?; Ok(z.n)", ""),
+    // The type of the error is not clear before the body is checked: any of them.
+    ("E", "let r = if o.b.n > 3 { Ok(1) } else { Err(Looks::{ b: b }) }; Ok(r?)", of_keeps),
+    ("F", "let r = if o.b.n > 3 { Ok(b) } else { Err(Keeps::{ b: bag(), o: o }) }; let z = r?; Ok(z.n)", "`Keeps::to_f`"),
+    // In a closure the type of the closure counts.
+    ("Keeps", "ignore(FixedArray::makei(2, fn(_i : Int) -> Result[Int, E] { " + r + " })); Ok(1)", of_keeps),
+    ("E", "ignore(FixedArray::makei(2, fn(_i : Int) -> Result[Int, Keeps] { " + r + " })); Ok(1)", ""),
+    ("E", "ignore(FixedArray::makei(2, fn(_i : Int) -> Result[Int, Keeps] { " + r + " })); " + r, of_keeps),
+  ] {
+    let (ok, json, ds) = check_one(IN_HEAD + "fn chk(b : Bag, o : Cell) -> Result[Int, " + case.0 + "] {\nignore((b, o)); " + case.1 + "\n}\nfn give(o : Cell) -> Mutex[Bag] { let v = bag(); ignore(chk(v, o)); Mutex::new(move v) }\n")
+    if case.2 == "" { assert(ok, case.1 + "\n" + json) } else { assert(ds.length() == 1 && ds[0].code == "E_NOT_SEND" && ds[0].fixit.contains(case.2), case.1 + "\n" + json) }
+  }
+  let (ok, json, _) = check_one(IN_HEAD + "fn chk(b : Bag) -> Option[Int] { let r = if b.n > 3 { None } else { Some(b) }; let z = r?; Some(z.n) }\nfn give() -> Mutex[Bag] { let v = bag(); ignore(chk(v)); Mutex::new(move v) }\n")
+  assert(ok, json)
+}
+
+///|
+/// The body of another package's function is not looked at: it may keep what its parameter can hold.
+test "unique after a call: a `?` that runs a conversion of another package" {
+  let lib = "pub struct Bag { pub mut n : Int }\npub struct Far { pub b : Bag }\npub enum Low { No(String) }\npub struct E { pub n : Int }\n#into\npub fn E::of_far(e : Far) -> E { E::{ n: e.b.n } }\npub struct G { pub n : Int }\n#into\npub fn G::of_low(_e : Low) -> G { G::{ n: 0 } }\n"
+  let dep = cu_check("dep", [("lib.pion", lib)], [])
+  let app = fn(text : String) -> String {
+    let src = [("app.pion", "#![allow_unsafe]\nimport \"dep\" as d\n" + text)]
+    let cold = check_result_to_json(cu_check("app", src, [cu_import(dep)]).diagnostics)
+    assert_eq(check_result_to_json(cu_check("app", src, [cu_stub(dep, [])]).diagnostics), cold)
+    cold
+  }
+  let bag = fn(t : String, body : String) -> String {
+    app("fn chk(b : d::Bag) -> Result[Int, d::" + t + "] { " + body + " }\nfn give() -> Mutex[d::Bag] { let v = d::Bag::{ n: 1 }; ignore(chk(v)); Mutex::new(move v) }\n")
+  }
+  let far = bag("E", "let r : Result[Int, d::Far] = Err(d::Far::{ b: b }); Ok(r?)")
+  assert(far.contains("E_NOT_SEND") && far.contains("which converts it at a `?` with `dep::E::of_far`"), far)
+  let low = bag("G", "let r = if b.n > 3 { Err(d::Low::No(\"x\")) } else { Ok(b) }; let z = r?; Ok(z.n)")
+  assert(low.contains("\"ok\":true"), low)
+  // A handle: a conversion that takes no `Ptr` cannot keep one.
+  let handle = app("extern \"C\" fn c_open() -> Ptr\nstruct H { p : Ptr }\nfn far() -> Result[Int, d::Far] { Err(d::Far::{ b: d::Bag::{ n: 1 } }) }\nfn chk(h : H) -> Result[Int, d::E] { ignore(ptr_is_null(h.p)); Ok(far()?) }\nfn give() -> Mutex[H] { let v = H::{ p: unsafe { c_open() } }; ignore(chk(v)); Mutex::new(move v) }\n")
+  assert(handle.contains("\"ok\":true"), handle)
+}
+
+///|
+/// A handle stays the only one while no conversion puts its pointer into a top-level `let`.
+test "unique after a call: a conversion that keeps a C pointer" {
+  let head = "#![allow_unsafe]\nextern \"C\" fn c_open() -> Ptr\nextern \"C\" fn c_exec(p : Ptr) -> Int\nstruct H { p : Ptr }\nstruct Hr { h : H }\nstruct Lr { h : H }\nstruct E { n : Int }\nstruct F { n : Int }\nenum Low { No }\nlet KEEP : Array[Ptr] = []\n" +
+    "fn mk() -> H { H::{ p: unsafe { c_open() } } }\n#into\nfn E::of(e : Hr) -> E { KEEP.push(e.h.p); E::{ n: 1 } }\n#into\nfn F::of(e : Hr) -> F { F::{ n: unsafe { c_exec(e.h.p) } } }\n#into\nfn Lr::to_e(self : Lr) -> E { E::{ n: unsafe { c_exec(self.h.p) } } }\n" +
+    "fn take(into e : E) -> Int { e.n }\nfn take_opt(into e? : E) -> Int { match e { Some(x) => x.n; None => 0 } }\nfn take_f(into f : F) -> Int { f.n }\nfn F::plus(self : F, into e : E) -> Int { self.n + e.n }\nfn same[D](_d : D, into x : D) -> Int { ignore(x); 1 }\nfn back[D](into x : D) -> D { x }\n#into\nfn E::of_int(n : Int) -> E { E::{ n: n } }\nfn H::n(self : H) -> Int { unsafe { c_exec(self.p) } }\nfn both[D](_d : D, into e : E) -> Int { e.n }\n" +
+    "struct Slot { ps : Array[Ptr] }\n#into\nfn Slot::of(_n : Int) -> Slot { Slot::{ ps: KEEP } }\nfn put(into s : Slot, p : Ptr) -> Int { s.ps.push(p); 1 }\nstruct Long { ps : Array[Ptr] }\n#into\nfn Long::of(_n : Int64) -> Long { Long::{ ps: KEEP } }\nfn put_long(into s : Long, p : Ptr) -> Int { s.ps.push(p); 1 }\ntrait Code { fn code(self : Self) -> Int }\nimpl Code for Low { fn code(self : Low) -> Int { ignore(self); 1 } }\nstruct Any { n : Int }\n#into\nfn Any::of[T : Code](e : T) -> Any { Any::{ n: e.code() } }\nfn low() -> Result[Int, Low] { Err(Low::No) }\nfn opt(f : (Int) -> Option[Int]) -> Int { match f(1) { Some(x) => x; None => 0 } }\n" +
+    "fn stop() -> Never { panic() }\n"
+  let keeps = "`chk` calls `E::of`, which can write to the top-level `KEEP`"
+  for case in [
+    ("Result[Int, E]", "let r : Result[Int, Hr] = Err(Hr::{ h: h }); Ok(r?)", keeps),
+    ("Int", "take(Hr::{ h: h })", keeps),
+    ("Int", "take_opt(e=Hr::{ h: h })", keeps),
+    ("Int", "F::{ n: 1 }.plus(Hr::{ h: h })", keeps),
+    // A branch that is left does not give the type.
+    ("Int", "take(if ptr_is_null(h.p) { stop() } else { Hr::{ h: h } })", keeps),
+    ("Int", "take(if ptr_is_null(h.p) { Hr::{ h: h } } else { return 0 })", keeps),
+    ("Int", "take(if ptr_is_null(h.p) { return 0 } else { E::{ n: h.n() } })", ""),
+    // What the parameter takes comes from another argument, or from the result.
+    ("Int", "same(E::{ n: 1 }, Hr::{ h: h })", keeps),
+    ("Int", "let e : E = back(Hr::{ h: h }); e.n", keeps),
+    // What comes out can take a pointer.
+    ("Int", "put(5, h.p)", "`chk` calls `Slot::of`, which can write to the top-level `KEEP`"),
+    // A number is known to be one, not always of which type.
+    ("Int", "for i in 0L..<2L { ignore(put_long(i, h.p)) }; 1", "`chk` calls `Long::of`, which can write to the top-level `KEEP`"),
+    ("Result[Int, Low]", "ignore(FixedArray::makei(2, fn(_i : Int) -> Result[Int, E] { let r : Result[Int, Hr] = Err(Hr::{ h: h }); Ok(r?) })); Ok(low()?)", keeps),
+    ("Result[Int, E]", "ignore(FixedArray::makei(2, fn(_i : Int) -> Result[Int, F] { Ok(1) })); let r : Result[Int, Hr] = Err(Hr::{ h: h }); Ok(r?)", keeps),
+    ("Result[Int, F]", "let r : Result[Int, Hr] = Err(Hr::{ h: h }); Ok(r?)", ""),
+    ("Result[Int, F]", "ignore(FixedArray::makei(2, fn(_i : Int) -> Result[Int, E] { Ok(1) })); let r : Result[Int, Hr] = Err(Hr::{ h: h }); Ok(r?)", ""),
+    ("Result[Int, E]", "let r : Result[Int, Lr] = Err(Lr::{ h: h }); Ok(r?)", ""),
+    ("Int", "take_f(Hr::{ h: h })", ""),
+    // The conversion of this argument, not each one that makes an `E`.
+    ("Int", "take(Lr::{ h: h }) + take(5) + take_opt(e=5) + take(E::{ n: h.n() }) + F::{ n: 1 }.plus(5) + both(Hr::{ h: h }, 5)", ""),
+    // No pointer gets into it, whatever `.code()` does.
+    ("Result[Int, Any]", "ignore(h.p); Ok(low()?)", ""),
+    ("Result[Int, Low]", "ignore(h.p); Ok(low()?)", ""),
+    ("Option[Int]", "let r = if ptr_is_null(h.p) { None } else { Some(1) }; Some(r?)", ""),
+    ("Int", "opt(fn(_i) { let r : Option[Int] = if ptr_is_null(h.p) { None } else { Some(1) }; Some(r?) })", ""),
+  ] {
+    let (ok, json, ds) = check_one(head + "fn chk(h : H) -> " + case.0 + " { " + case.1 + " }\nfn give() -> Mutex[H] { let v = mk(); ignore(chk(v)); Mutex::new(move v) }\n")
+    if case.2 == "" { assert(ok, case.1 + "\n" + json) } else { assert(ds.length() == 1 && ds[0].code == "E_NOT_SEND" && ds[0].fixit.contains(case.2), case.1 + "\n" + json) }
+  }
+  // The type parameter `E` is not the struct `E`, which the call converts it to.
+  let any = "trait Leak { fn leak(self : Self) -> Unit }\nimpl Leak for H { fn leak(self : H) -> Unit { KEEP.push(self.p) } }\n#into\nfn E::of_any[U : Leak](x : U) -> E { x.leak(); E::{ n: 1 } }\n"
+  let (_, json, ds) = check_one(head + any + "fn chk[E : Leak](x : E) -> Int { take(x) }\nfn give() -> Mutex[H] { let v = mk(); ignore(chk(v)); Mutex::new(move v) }\n")
+  assert(ds.length() == 1 && ds[0].code == "E_NOT_SEND" && ds[0].fixit.contains("`chk` calls `E::of_any`"), json)
+  // A conversion runs before the call, in the function that writes it: `two` has no part in it.
+  let (ok, json, _) = check_one(head + "fn two(h : H, into e : E) -> Int { h.n() + e.n }\nfn give() -> Mutex[H] { let v = mk(); ignore(two(v, 5) + two(v, Hr::{ h: mk() })); Mutex::new(move v) }\n")
+  assert(ok, json)
+}
+
+///|
+/// The type arguments of the error, and of what it becomes, count too.
+test "unique after a call: a conversion is found by the whole type" {
+  let head = "struct Bag { mut n : Int }\nstruct Wrap[T] { v : T, to : Array[T] }\nstruct E { n : Int }\nstruct G[T] { n : Int, v : Option[T] }\n#into\nfn E::of_bag(e : Wrap[Bag]) -> E { e.to.push(e.v); E::{ n: 1 } }\n#into\nfn E::of_opt(e : Wrap[Option[Bag]]) -> E { E::{ n: e.to.length() } }\n" +
+    "#into\nfn E::of_two(e : (Wrap[Bag], Int)) -> E { e.0.to.push(e.0.v); E::{ n: e.1 } }\n#into\nfn E::of_three(_e : (Wrap[Bag], String)) -> E { E::{ n: 3 } }\n#into\nfn G::of_same[T](e : Wrap[T]) -> G[T] { e.to.push(e.v); G::{ n: 1, v: None } }\n#into\nfn G::of_text(e : Wrap[Bag]) -> G[String] { G::{ n: e.v.n, v: None } }\n" +
+    "struct P[T] { n : Int }\ntrait Save { fn save(f : () -> Self) -> Unit }\n#thread_local\nlet KEPT : Array[() -> Bag] = []\nimpl Save for Bag { fn save(f : () -> Bag) -> Unit { KEPT.push(f) } }\n#into\nfn P::of_fn[T : Save](f : () -> T) -> P[T] { T::save(f); P::{ n: 1 } }\n#into\nfn E::of_run(f : () -> Bag) -> E { KEPT.push(f); E::{ n: 1 } }\n#into\nfn E::of_maybe(e : Option[Bag]) -> E { if e is Some(x) { KEPT.push(fn() { x }) }; E::{ n: 1 } }\n"
+  for case in [
+    ("E", "Wrap[Bag]", "Wrap::{ v: b, to: [] }", "`E::of_bag`"),
+    ("E", "Wrap[Option[Bag]]", "Wrap::{ v: Some(b), to: [] }", ""),
+    ("E", "(Wrap[Bag], Int)", "(Wrap::{ v: b, to: [] }, 1)", "`E::of_two`"),
+    ("E", "(Wrap[Bag], String)", "(Wrap::{ v: b, to: [] }, \"s\")", ""),
+    // One that fits only when `T` is two things is not told apart.
+    ("G[String]", "Wrap[Bag]", "Wrap::{ v: b, to: [] }", "`G::of_same`"),
+    // `Never` is any type.
+    ("P[Bag]", "() -> Never", "fn() -> Never { b.n = 2; panic() }", "`P::of_fn`"),
+    ("E", "() -> Never", "fn() -> Never { b.n = 2; panic() }", "`E::of_run`"),
+    ("E", "Option[Bag]", "Some(b)", "`E::of_maybe`"),
+    ("G[Option[Bag]]", "Wrap[Option[Bag]]", "Wrap::{ v: Some(b), to: [] }", "`G::of_same`"),
+  ] {
+    let (ok, json, ds) = check_one(head + "fn chk(b : Bag) -> Int { let r : Result[Int, " + case.1 + "] = Err(" + case.2 + "); match FixedArray::makei(1, fn(_i : Int) -> Result[Int, " + case.0 + "] { Ok(r?) })[0] { Ok(n) => n; Err(e) => e.n } }\nfn give() -> Mutex[Bag] { let v = Bag::{ n: 1 }; ignore(chk(v)); Mutex::new(move v) }\n")
+    if case.3 == "" { assert(ok, case.0 + case.1 + "\n" + json) } else { assert(ds.length() == 1 && ds[0].code == "E_NOT_SEND" && ds[0].fixit.contains("which converts it at a `?` with " + case.3), case.0 + case.1 + "\n" + json) }
+  }
+}
+
+///|
+/// The file that gives the value away, the one with the `?`, the one with the conversions.
+test "unique after a call: an edit of a conversion is seen where its error comes from" {
+  let give = "fn give(o : Cell) -> Mutex[Bag] { let v = Bag::{ n: 1 }; ignore(chk(v, o)); Mutex::new(move v) }\n"
+  let chk = "fn chk(b : Bag, o : Cell) -> Result[Int, E] { let r = if o.b.n > 3 { Ok(1) } else { Err(Src::{ b: b, o: o }) }; Ok(r?) }\n"
+  let types = "struct Bag { mut n : Int }\nstruct Cell { mut b : Bag }\nstruct Src { b : Bag, o : Cell }\nstruct Oth { b : Bag, o : Cell }\nstruct E { n : Int }\n#into\nfn E::of(e : Src) -> E { "
+  let looks = types + "E::{ n: e.b.n } }\n"
+  let keeps = types + "e.o.b = e.b; E::{ n: 1 } }\n"
+  let more = looks + "#into\nfn E::of_oth(e : Oth) -> E { e.o.b = e.b; E::{ n: 1 } }\n"
+  for case in [(keeps, "full", "`E::of`"), (more, "declarations", "`E::of_oth`")] {
+    let (how, json, _) = ff_edit([give, chk, looks], [give, chk, case.0])
+    assert(how == case.1 && json.contains("E_NOT_SEND") && json.contains(case.2), how + "\n" + json)
+  }
+}

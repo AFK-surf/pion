@@ -1,0 +1,131 @@
+///|
+// =============================================================================
+// The user-defined `#into` functions a conversion may run
+// =============================================================================
+//
+// `x?` and an argument for an `into` parameter call such a function without
+// naming it. Which one it is comes out when the call is checked. What
+// `fn_facts.pion` asks about a body can come before that, so it looks at every
+// function whose types fit; a type that is not clear fits all of them.
+
+///|
+/// All of them, own and imported: a conversion looks for one in `tc.method_names`.
+fn into_fn_names(tc : TypeChecker) -> Array[String] {
+  let n = tc.method_names.length()
+  match tc.fn_facts.into_fns.get(n) { Some(names) => return names; None => () }
+  let names : Array[String] = []
+  for k in tc.method_names {
+    if tc.methods.get(k) is Some(fi) && fi.decl.is_into && fi.param_tys.length() == 1 { names.push(k) }
+  }
+  tc.fn_facts.into_fns.set(n, names)
+  names
+}
+
+///|
+/// Those that may make a `dst` of a `src`. A value that has the type already is not
+/// converted.
+fn into_fns_for(tc : TypeChecker, src : Option[Ty], dst : Option[Ty]) -> Array[String] {
+  let out : Array[String] = []
+  if src is Some(a) && dst is Some(b) && ty_exact_eq(a, b) && !ty_has_unresolved(a) { return out }
+  for k in into_fn_names(tc) {
+    if tc.methods.get(k) is Some(fi) && into_fits(fi.param_tys[0], src) && into_fits(fi.ret_ty, dst) { out.push(k) }
+  }
+  out
+}
+
+///|
+fn into_fits(p : Ty, t : Option[Ty]) -> Bool {
+  match t { Some(x) => into_may_be(p, x); None => true }
+}
+
+///|
+/// Whether a `t` can be what a signature calls `p`: the two are built alike. A type
+/// parameter of `p` stands for anything, also for two things at once. `Never` and a
+/// type that is not known go with all, a number with every number: see `uc_ty`. So
+/// this holds for all that `resolve_into_conversion` takes, in whatever order it
+/// finds out what the type parameters are.
+fn into_may_be(p : Ty, t : Ty) -> Bool {
+  match (p, t) {
+    (TParam(_), _) | (TError, _) | (TNever, _) | (_, TError) | (_, TNever) => true
+    (TArray(a), TArray(b)) | (TFixedArray(a), TFixedArray(b)) | (TImmArray(a), TImmArray(b)) => into_may_be(a, b)
+    (TOption(a), TOption(b)) | (TChannel(a), TChannel(b)) | (TMutex(a), TMutex(b)) => into_may_be(a, b)
+    (TStrong(a), TStrong(b)) | (TWeak(a), TWeak(b)) => into_may_be(a, b)
+    (TResult(a, c), TResult(b, d)) | (TMap(a, c), TMap(b, d)) => into_may_be(a, b) && into_may_be(c, d)
+    (TTuple(xs), TTuple(ys)) => into_all_may_be(xs, ys)
+    (TStruct(n, xs), TStruct(m, ys)) | (TEnum(n, xs), TEnum(m, ys)) => n == m && into_all_may_be(xs, ys)
+    (TFn(xs, r), TFn(ys, q)) => into_all_may_be(xs, ys) && into_may_be(r, q)
+    _ => ty_exact_eq(p, t) || (ty_is_cast_scalar(p) && ty_is_cast_scalar(t))
+  }
+}
+
+///|
+fn into_all_may_be(ps : Array[Ty], ts : Array[Ty]) -> Bool {
+  if ps.length() != ts.length() { return false }
+  for i, p in ps { if !into_may_be(p, ts[i]) { return false } }
+  true
+}
+
+///|
+/// What `x?` converts, and to what; `None` when it converts nothing, as on an
+/// `Option`. `ret` is the result type of the function, or closure, it is in.
+fn into_at_try(t : UcTypes, ret : Option[Ty], x : Expr) -> Option[(Option[Ty], Option[Ty])] {
+  let src = match uc_ty(t, x) { Some(TOption(_)) => return None; Some(TResult(_, e)) => Some(e); _ => None }
+  let dst = match ret { Some(TResult(_, e)) => Some(e); Some(_) => return None; None => None }
+  Some((src, dst))
+}
+
+///|
+/// For `u<index>`: `x?`, whose error holds a part of the parameter, may give it
+/// to one of these.
+fn uf_try(c : UcFlow, x : Expr) -> Bool {
+  let tys = match into_at_try(c.t, c.ret, x) { Some(tys) => tys; None => return true }
+  for k in into_fns_for(c.tc, tys.0, tys.1) {
+    match uc_method_key(c.tc, k) {
+      Some(cal) =>
+        if !ty_is_pure_immut_send(uc_owner(c.tc, cal), cal.fi.param_tys[0]) && !uf_lets_go(c, cal, 0) {
+          if c.via is Some(_) { c.why = "converts it at a `?` with `" + uc_name(c.tc, cal) + "`" }
+          return false
+        }
+      None => return uf_fail(c, "may convert it with `" + k + "`")
+    }
+  }
+  true
+}
+
+///|
+/// For `g`: a conversion of a `src` to a `dst`. Without a `Ptr` in either, it has
+/// none of the caller's to store.
+fn ug_into(c : UcWrites, src : Option[Ty], dst : Option[Ty]) -> Unit {
+  if src is Some(a) && dst is Some(b) && !uc_holds_ptr(c.tc, a) && ug_harmless(c.tc, b) { return }
+  for k in into_fns_for(c.tc, src, dst) {
+    match uc_method_key(c.tc, k) { Some(cal) => ug_callee(c, cal); None => ug_fail(c, "calls `" + k + "`") }
+  }
+}
+
+///|
+/// The type of parameter `k` of `cal` as this package names it. What the caller
+/// decides, its type parameters, is not known here.
+fn into_param_ty(cal : UcCallee, k : Int) -> Ty {
+  let t = subst_ty_mask_unbound(cal.fi.param_tys[k], cal.fi.decl.type_params, Map([]))
+  match cal.ip { Some(ip) => qualify_imported_ty(ip.name, t); None => t }
+}
+
+///|
+/// For `g`: the arguments a call to `cal` converts for its `into` parameters.
+/// `off` is that of `uc_slot`.
+fn ug_into_args(c : UcWrites, cal : UcCallee, off : Int, args : Array[Expr]) -> Unit {
+  if c.why != "" { return }
+  let ps = cal.fi.decl.params
+  let mut any = false
+  for p in ps { if p.is_into { any = true } }
+  if !any { return }
+  for i, x in args {
+    let k = uc_slot(ps, off, args, i)
+    if k >= 0 && !ps[k].is_into { continue }
+    let src = uc_ty(c.t, x)
+    let dst = if k < 0 { None } else { Some(into_param_ty(cal, k)) }
+    ug_into(c, src, dst)
+    // `into p? : T` takes a `T` too.
+    if dst is Some(TOption(t)) { ug_into(c, src, Some(t)) }
+  }
+}
