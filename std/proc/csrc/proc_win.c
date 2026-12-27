@@ -32,10 +32,26 @@
 #define PROC_THREAD_ATTRIBUTE_JOB_LIST 0x0002000D
 #endif
 
+#define PION_CONSOLE_IGNORE_CTRL_C 0x1u
+
 typedef void *PionHPCON;
 typedef HRESULT (WINAPI *PionCreatePseudoConsoleFn)(COORD, HANDLE, HANDLE, DWORD, PionHPCON *);
 typedef HRESULT (WINAPI *PionResizePseudoConsoleFn)(PionHPCON, COORD);
 typedef void (WINAPI *PionClosePseudoConsoleFn)(PionHPCON);
+typedef LONG (WINAPI *PionNtQueryInformationProcessFn)(
+    HANDLE ProcessHandle,
+    ULONG ProcessInformationClass,
+    PVOID ProcessInformation,
+    ULONG ProcessInformationLength,
+    PULONG ReturnLength);
+
+typedef struct {
+    PVOID reserved1;
+    PVOID peb_base_address;
+    PVOID reserved2[2];
+    ULONG_PTR unique_process_id;
+    PVOID reserved3;
+} PionProcessBasicInfo;
 
 #define PION_PROC_MAX_SLOTS 1024
 
@@ -73,9 +89,26 @@ static CRITICAL_SECTION g_table_cs;
 static PionProcSlot g_slots[PION_PROC_MAX_SLOTS];
 static volatile LONG g_pipe_seq = 0;
 
+/* Shared with runtime/pion_rt.c's built-in pion_world_exec* spawns so
+ * temporary IgnoreCtrlC clearing for ConPTY never leaks into concurrent
+ * non-PTY children launched via proc_exec* or concurrent control-handler
+ * registrations. */
+extern void pion_win_spawn_lock(void);
+extern void pion_win_spawn_unlock(void);
+
+/* Test-only pause hook state (non-Pion API, zero overhead when unarmed). */
+static volatile LONG g_test_ctrlc_arm = 0;
+static HANDLE g_test_ctrlc_entered = NULL;
+static HANDLE g_test_ctrlc_release = NULL;
+static HANDLE g_test_ctrlc_guard_hit = NULL;
+static volatile LONG g_test_ctrlc_guard_armed = 0;
+static volatile LONG g_test_ctrlc_wait_ok = 0;
+static volatile LONG g_private_console_ok = 0;
+
 static PionCreatePseudoConsoleFn g_create_conpty = NULL;
 static PionResizePseudoConsoleFn g_resize_conpty = NULL;
 static PionClosePseudoConsoleFn g_close_conpty = NULL;
+static PionNtQueryInformationProcessFn g_nt_query_info_process = NULL;
 
 static BOOL CALLBACK pion_proc_win_init(PINIT_ONCE once, PVOID param, PVOID *ctx) {
     (void)once; (void)param; (void)ctx;
@@ -86,11 +119,97 @@ static BOOL CALLBACK pion_proc_win_init(PINIT_ONCE once, PVOID param, PVOID *ctx
         g_resize_conpty = (PionResizePseudoConsoleFn)(void *)GetProcAddress(k32, "ResizePseudoConsole");
         g_close_conpty = (PionClosePseudoConsoleFn)(void *)GetProcAddress(k32, "ClosePseudoConsole");
     }
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    if (ntdll) {
+        g_nt_query_info_process = (PionNtQueryInformationProcessFn)(void *)GetProcAddress(ntdll, "NtQueryInformationProcess");
+    }
     return TRUE;
 }
 
 static void ensure_init(void) {
     InitOnceExecuteOnce(&g_init_once, pion_proc_win_init, NULL, NULL);
+}
+
+/* Read-only probe of RTL_USER_PROCESS_PARAMETERS.ConsoleFlags bit 0
+ * (CONSOLE_IGNORE_CTRL_C = 0x1) via NtQueryInformationProcess, compatible with
+ * MinGW and MSVC on x86_64 and ARM64 (and 32-bit x86) without relying on
+ * header-specific winternl.h fields. Never writes to the PEB. */
+static int win_current_ignores_ctrl_c(void) {
+    if (!g_nt_query_info_process) return 0;
+    if (sizeof(void *) != 4 && sizeof(void *) != 8) return 0;
+    PionProcessBasicInfo pbi;
+    memset(&pbi, 0, sizeof(pbi));
+    ULONG ret_len = 0;
+    /* ProcessBasicInformation = 0 */
+    LONG status = g_nt_query_info_process(
+        GetCurrentProcess(), 0, &pbi, (ULONG)sizeof(pbi), &ret_len);
+    if (status < 0 || !pbi.peb_base_address) return 0;
+
+    const size_t params_off = (sizeof(void *) == 8) ? 0x20u : 0x10u;
+    const size_t cflags_off = (sizeof(void *) == 8) ? 0x18u : 0x14u;
+    const unsigned char *peb = (const unsigned char *)pbi.peb_base_address;
+    const unsigned char *params = NULL;
+    memcpy(&params, peb + params_off, sizeof(params));
+    if (!params) return 0;
+
+    ULONG console_flags = 0;
+    memcpy(&console_flags, params + cflags_off, sizeof(console_flags));
+    return (console_flags & PION_CONSOLE_IGNORE_CTRL_C) != 0 ? 1 : 0;
+}
+
+/* Temporary CTRL_C_EVENT guard held only while IgnoreCtrlC is cleared for
+ * ConPTY child creation so a console Ctrl+C during CreateProcessW (or after a
+ * failed restore) cannot terminate the parent process. Handler routines are
+ * not inherited across CreateProcessW. */
+static BOOL WINAPI win_ignore_ctrlc_guard(DWORD ctrl_type) {
+    if (ctrl_type != CTRL_C_EVENT) return FALSE;
+    if (g_test_ctrlc_guard_armed &&
+        InterlockedCompareExchange(&g_test_ctrlc_guard_armed, 1, 1) == 1 &&
+        g_test_ctrlc_guard_hit) {
+        SetEvent(g_test_ctrlc_guard_hit);
+    }
+    return TRUE;
+}
+
+/* Serializes CreateProcessW with runtime/pion_rt.c's built-in
+ * pion_world_exec* spawns via pion_win_spawn_lock/unlock so concurrent
+ * non-PTY spawns never observe a temporarily cleared IgnoreCtrlC bit.
+ * Uses only SetConsoleCtrlHandler; never writes to the PEB directly. */
+static BOOL win_call_create_process(
+    LPCWSTR app_name, LPWSTR cmd_line, BOOL b_inherit, DWORD cflags,
+    LPVOID env_block, LPCWSTR wcwd, LPSTARTUPINFOW si,
+    PROCESS_INFORMATION *pi, int reset_ctrl_c) {
+    ensure_init();
+    pion_win_spawn_lock();
+    int guard_installed = 0;
+    int cleared = 0;
+    if (reset_ctrl_c && win_current_ignores_ctrl_c()) {
+        guard_installed = SetConsoleCtrlHandler(win_ignore_ctrlc_guard, TRUE) ? 1 : 0;
+        if (guard_installed) {
+            cleared = SetConsoleCtrlHandler(NULL, FALSE) ? 1 : 0;
+        }
+    }
+    if (cleared && g_test_ctrlc_arm && InterlockedCompareExchange(&g_test_ctrlc_arm, 0, 1) == 1) {
+        if (g_test_ctrlc_entered) SetEvent(g_test_ctrlc_entered);
+        if (g_test_ctrlc_release) {
+            DWORD wr = WaitForSingleObject(g_test_ctrlc_release, 5000);
+            InterlockedExchange(&g_test_ctrlc_wait_ok, wr == WAIT_OBJECT_0 ? 1 : 0);
+        }
+    }
+    BOOL ok = CreateProcessW(
+        app_name, cmd_line, NULL, NULL, b_inherit, cflags,
+        env_block, wcwd, si, pi);
+    DWORD ce = ok ? 0 : GetLastError();
+    BOOL restored = FALSE;
+    if (cleared) {
+        restored = SetConsoleCtrlHandler(NULL, TRUE);
+    }
+    if (guard_installed && (!cleared || restored)) {
+        (void)SetConsoleCtrlHandler(win_ignore_ctrlc_guard, FALSE);
+    }
+    pion_win_spawn_unlock();
+    if (!ok) SetLastError(ce);
+    return ok;
 }
 
 /* Every fallible call fills `err_buf`, an std/ioerr error record
@@ -1094,7 +1213,7 @@ static int win_create_process_with_job(
     const HANDLE std_h[3], int set_std_handles,
     DWORD base_cflags,
     WCHAR *env_block, WCHAR *wcwd,
-    HANDLE *io_job, int kill_group_on_reap,
+    HANDLE *io_job, int kill_group_on_reap, int reset_ctrl_c,
     PROCESS_INFORMATION *pi,
     int *out_job_bind_mode,
     int *out_attr_failed, int *out_job_failed, DWORD *out_err) {
@@ -1153,10 +1272,10 @@ static int win_create_process_with_job(
     BOOL b_inherit = (n_inherit > 0) ? TRUE : FALSE;
     int need_suspend = (job != NULL && !job_in_list);
     int tried_suspended = 0;
-    BOOL ok = CreateProcessW(
-        app_name, cmd_line, NULL, NULL, b_inherit,
+    BOOL ok = win_call_create_process(
+        app_name, cmd_line, b_inherit,
         cflags | (need_suspend ? CREATE_SUSPENDED : 0),
-        env_block, wcwd, &siex.StartupInfo, pi);
+        env_block, wcwd, &siex.StartupInfo, pi, reset_ctrl_c);
     DWORD ce = ok ? 0 : GetLastError();
     if (ok) {
         tried_suspended = need_suspend;
@@ -1185,10 +1304,10 @@ static int win_create_process_with_job(
         siex.lpAttributeList = attr_list;
         siex.StartupInfo.cb = attr_list ? sizeof(siex) : sizeof(siex.StartupInfo);
         cflags = base_cflags | (attr_list ? EXTENDED_STARTUPINFO_PRESENT : 0);
-        ok = CreateProcessW(
-            app_name, cmd_retry ? cmd_retry : cmd_line, NULL, NULL, b_inherit,
+        ok = win_call_create_process(
+            app_name, cmd_retry ? cmd_retry : cmd_line, b_inherit,
             cflags | CREATE_SUSPENDED,
-            env_block, wcwd, &siex.StartupInfo, pi);
+            env_block, wcwd, &siex.StartupInfo, pi, reset_ctrl_c);
         ce = ok ? 0 : GetLastError();
         tried_suspended = ok ? 1 : 0;
     }
@@ -1199,7 +1318,7 @@ static int win_create_process_with_job(
         } else {
             /* Fallback (UpdateProcThreadAttribute or CreateProcessW rejected
              * JOB_LIST): assign immediately with no intervening
-             * free/CloseHandle/unlock. */
+             * free/CloseHandle (the spawn lock is already released). */
             BOOL assigned = AssignProcessToJobObject(job, pi->hProcess);
             DWORD je = assigned ? 0 : GetLastError();
             if (!assigned) {
@@ -1331,7 +1450,7 @@ static int win_launch(
     int ok = win_create_process_with_job(
         app_name, cmd_line, inherit_list, n_inherit, NULL,
         std_h, n_inherit > 0 ? 1 : 0, base_cflags,
-        env_block, wcwd, use_job ? &job : NULL, kill_group_on_reap,
+        env_block, wcwd, use_job ? &job : NULL, kill_group_on_reap, 0,
         pi, &job_bind_mode, &attr_failed, &job_failed, &ce);
 
     for (int i = 0; i < 3; i++) if (std_h[i]) CloseHandle(std_h[i]);
@@ -1578,7 +1697,10 @@ int64_t pion_proc_pty_spawn(
      * parent with redirected pipes (e.g., CI runners / daemons) cannot leak
      * non-console stdio handles into the child and bypass the pseudo-console.
      * Bind the child atomically into `job` via PROC_THREAD_ATTRIBUTE_JOB_LIST
-     * alongside PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE. */
+     * alongside PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE. Also clear an inherited
+     * IgnoreCtrlC flag for the ConPTY child alone (reset_ctrl_c = 1) and
+     * restore the caller's policy before unlocking the shared spawn lock so
+     * \x03 interrupts foreground commands as on POSIX PTYs. */
     const HANDLE null_std[3] = {NULL, NULL, NULL};
     PROCESS_INFORMATION pi;
     memset(&pi, 0, sizeof(pi));
@@ -1587,7 +1709,7 @@ int64_t pion_proc_pty_spawn(
     int ok = win_create_process_with_job(
         app_name, cmd_line, NULL, 0, hpc, null_std, 1,
         CREATE_UNICODE_ENVIRONMENT, env_block, wcwd,
-        &job, kill_group_on_reap != 0, &pi, &job_bind_mode, &attr_failed, &job_failed, &ce);
+        &job, kill_group_on_reap != 0, 1, &pi, &job_bind_mode, &attr_failed, &job_failed, &ce);
 
     CloseHandle(pty_in_rd);
     CloseHandle(pty_out_wr);
@@ -2068,7 +2190,9 @@ int32_t pion_proc_exec_replace(
     const int32_t kinds[3] = {in_kind, out_kind, err_kind};
     const char *const paths[3] = {in_path, out_path, err_path};
     (void)fflush(NULL);
+    pion_win_spawn_lock();
     BOOL handler = SetConsoleCtrlHandler(exec_ctrl_handler, TRUE);
+    pion_win_spawn_unlock();
     PROCESS_INFORMATION pi;
     HANDLE parent[3];
     if (!win_launch(argv, argc, cwd, env_set_keys, env_set_vals, env_set_count,
@@ -2306,16 +2430,123 @@ char *pion_proc_look_path(const char *name, int32_t name_len, char *err_buf, int
     return out;
 }
 
-/* Test hooks (not part of the Pion API). `_set_sigint_ignored`: POSIX only
- * (-1 here). `_job_query`: what = 0, the BasicLimitInformation.LimitFlags of
- * a child's Job Object; what = 1, the number of processes running in it;
- * what = 2, the PID of a process in it other than the child itself (0 when
- * there is none yet) (-1 without a job); what = 3, how the child was bound to
- * its Job Object (0 = none, 1 = atomic PROC_THREAD_ATTRIBUTE_JOB_LIST,
- * 2 = CREATE_SUSPENDED + AssignProcessToJobObject). */
+/* Test hooks (not part of the Pion API). `_set_sigint_ignored`: set this
+ * process's IgnoreCtrlC policy via SetConsoleCtrlHandler(NULL, ...) and
+ * return whether it was ignored before (-1 on error). `_ignores_ctrl_c`:
+ * read-only probe of ConsoleFlags bit 0. `_has_console`: 1 if attached to a
+ * console (GetConsoleCP() != 0), 0 otherwise. `_job_query`: what = 0, the
+ * BasicLimitInformation.LimitFlags of a child's Job Object; what = 1, the
+ * number of processes running in it; what = 2, the PID of a process in it
+ * other than the child itself (0 when there is none yet) (-1 without a job);
+ * what = 3, how the child was bound to its Job Object (0 = none, 1 = atomic
+ * PROC_THREAD_ATTRIBUTE_JOB_LIST, 2 = CREATE_SUSPENDED +
+ * AssignProcessToJobObject). */
 int32_t pion_proc_test_set_sigint_ignored(int32_t ignore) {
-    (void)ignore;
+    ensure_init();
+    pion_win_spawn_lock();
+    int32_t was = win_current_ignores_ctrl_c();
+    BOOL ok = SetConsoleCtrlHandler(NULL, ignore ? TRUE : FALSE);
+    pion_win_spawn_unlock();
+    return ok ? was : -1;
+}
+
+int32_t pion_proc_test_ignores_ctrl_c(void) {
+    ensure_init();
+    pion_win_spawn_lock();
+    int32_t ignores = win_current_ignores_ctrl_c();
+    pion_win_spawn_unlock();
+    return ignores;
+}
+
+int32_t pion_proc_test_has_console(void) {
+    return GetConsoleCP() != 0 ? 1 : 0;
+}
+
+int32_t pion_proc_test_free_console(void) {
+    InterlockedExchange(&g_private_console_ok, 0);
+    return FreeConsole() ? 0 : -1;
+}
+
+int32_t pion_proc_test_alloc_private_console(void) {
+    InterlockedExchange(&g_private_console_ok, 0);
+    if (!FreeConsole()) return -1;
+    if (!AllocConsole()) return -1;
+    InterlockedExchange(&g_private_console_ok, 1);
+    return 0;
+}
+
+int32_t pion_proc_test_send_ctrl_c_self(void) {
+    if (InterlockedCompareExchange(&g_private_console_ok, 1, 1) != 1) return -1;
+    return GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0) ? 0 : -1;
+}
+
+int32_t pion_proc_test_ctrlc_pause_arm(void) {
+    if (!g_test_ctrlc_entered) {
+        g_test_ctrlc_entered = CreateEventW(NULL, TRUE, FALSE, NULL);
+        if (!g_test_ctrlc_entered) return -1;
+    } else {
+        ResetEvent(g_test_ctrlc_entered);
+    }
+    if (!g_test_ctrlc_release) {
+        g_test_ctrlc_release = CreateEventW(NULL, TRUE, FALSE, NULL);
+        if (!g_test_ctrlc_release) return -1;
+    } else {
+        ResetEvent(g_test_ctrlc_release);
+    }
+    if (!g_test_ctrlc_guard_hit) {
+        g_test_ctrlc_guard_hit = CreateEventW(NULL, TRUE, FALSE, NULL);
+        if (!g_test_ctrlc_guard_hit) return -1;
+    } else {
+        ResetEvent(g_test_ctrlc_guard_hit);
+    }
+    InterlockedExchange(&g_test_ctrlc_wait_ok, 0);
+    InterlockedExchange(&g_test_ctrlc_guard_armed, 1);
+    InterlockedExchange(&g_test_ctrlc_arm, 1);
+    return 0;
+}
+
+int32_t pion_proc_test_ctrlc_pause_wait(int32_t timeout_ms) {
+    if (!g_test_ctrlc_entered) return -1;
+    DWORD wr = WaitForSingleObject(g_test_ctrlc_entered, timeout_ms < 0 ? INFINITE : (DWORD)timeout_ms);
+    if (wr == WAIT_OBJECT_0) return 1;
+    if (wr == WAIT_TIMEOUT) return 0;
     return -1;
+}
+
+int32_t pion_proc_test_ctrlc_guard_wait(int32_t timeout_ms) {
+    if (!g_test_ctrlc_guard_hit) return -1;
+    DWORD wr = WaitForSingleObject(g_test_ctrlc_guard_hit, timeout_ms < 0 ? INFINITE : (DWORD)timeout_ms);
+    if (wr == WAIT_OBJECT_0) return 1;
+    if (wr == WAIT_TIMEOUT) return 0;
+    return -1;
+}
+
+int32_t pion_proc_test_ctrlc_pause_wait_ok(void) {
+    return (int32_t)InterlockedCompareExchange(&g_test_ctrlc_wait_ok, 0, 0);
+}
+
+int32_t pion_proc_test_ctrlc_pause_release(void) {
+    if (!g_test_ctrlc_release) return -1;
+    return SetEvent(g_test_ctrlc_release) ? 0 : -1;
+}
+
+int32_t pion_proc_test_ctrlc_pause_cleanup(void) {
+    InterlockedExchange(&g_test_ctrlc_arm, 0);
+    InterlockedExchange(&g_test_ctrlc_guard_armed, 0);
+    if (g_test_ctrlc_release) {
+        (void)SetEvent(g_test_ctrlc_release);
+        CloseHandle(g_test_ctrlc_release);
+        g_test_ctrlc_release = NULL;
+    }
+    if (g_test_ctrlc_entered) {
+        CloseHandle(g_test_ctrlc_entered);
+        g_test_ctrlc_entered = NULL;
+    }
+    if (g_test_ctrlc_guard_hit) {
+        CloseHandle(g_test_ctrlc_guard_hit);
+        g_test_ctrlc_guard_hit = NULL;
+    }
+    return 0;
 }
 
 /* Test hook: wait for a read to hold its stream before closing. */
