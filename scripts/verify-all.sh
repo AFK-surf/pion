@@ -1080,6 +1080,9 @@ sh "$ROOT_DIR/tests/e2e/p31c_jsx_dot/run_e2e.sh" "$PIONC2"
 # C-style `for x = init; cond; step` loop-scoped fresh binding (dev, --release, wasm32, ASan).
 # offload S: `for` init scoping semantics, native == Wasm32 (run_e2e.sh:1-10); ASan is a by-the-way memory check
 sh "$ROOT_DIR/tests/e2e/for_init_scoping/run_e2e.sh" "$PIONC2"
+# C of packages under `--profile`: callers behind a C function, a stack that C switches to, and C objects with cache keys of their own.
+# offload S: the flags and keys that pionc gives this C and what the report says of incomplete stacks (run_e2e.sh:2-14); how macOS samples and walks such a stack is what runtime/test_prof.c checks above
+sh "$ROOT_DIR/tests/e2e/profile_c_stacks/run_e2e.sh" "$PIONC2"
 E2E
 unset PION_OFFLOAD_ONLY
 case "$MODE" in

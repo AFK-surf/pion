@@ -27,9 +27,9 @@ printf '%s\n' "$asm" | awk -v entry="$entry" '
     /^_[^[:space:]]+:$/ || /^[[:xdigit:]]+ <.*>:$/ {
         handler = $0 ~ entry "(:|>|\\.)"
         if (handler) found = 1
-        sampler = handler || /pion_prof_(signal_stack|extract_(pc|fp_sp)|record_cpu(_stack)?|strip_pac|mix64)/
+        sampler = handler || /pion_prof_(signal_stack|find_stack|walk|count_walk|extract_(pc|fp_sp)|record_cpu(_stack)?|strip_pac|mix64)/
         # what runs while the thread is stopped, and what binds its imports
-        stopped = handler || /pion_prof_(signal_stack|thread_runs)/
+        stopped = handler || /pion_prof_(signal_stack|find_stack|walk|thread_runs)/
         binder = /pion_prof_sample_bind/
         next
     }

@@ -58,6 +58,12 @@ void pion_prof_pause(void) {}
 void pion_prof_resume(void) {}
 void pion_prof_reset(void) {}
 void pion_prof_thread_init(void) {}
+void pion_prof_stack_switch(const void *lo, const void *hi, const void **old_lo, const void **old_hi) {
+    (void)lo; (void)hi;
+    if (old_lo) *old_lo = NULL;
+    if (old_hi) *old_hi = NULL;
+}
+void pion_prof_stack_switched(void) {}
 void pion_prof_on_alloc(void *obj, uint32_t payload_size, size_t alloc_bytes,
                         uint16_t type_tag, void *drop_fn, int is_large) {
     (void)obj; (void)payload_size; (void)alloc_bytes;
@@ -110,6 +116,10 @@ void pion_prof_hook_entries(uint64_t out[4]) {
 void pion_prof_flush_for_test(void (*after_ctrl_unlock)(void)) {
     (void)after_ctrl_unlock;
 }
+int pion_prof_stack_at_for_test(const void *sp, const void **lo, const void **hi) {
+    (void)sp; (void)lo; (void)hi;
+    return 0;
+}
 int32_t pion_rt_budget_counters(int64_t *out, int32_t count) {
     if (out && count > 0) memset(out, 0, (size_t)count * sizeof(int64_t));
     return 0;
@@ -161,7 +171,7 @@ int32_t pion_rt_budget_counters(int64_t *out, int32_t count) {
 #define PION_PROF_SITE_RC_DEC   3u
 /* Deepest call stack kept per sample (frames[0] = sampled PC / innermost
  * caller). Deeper stacks keep their innermost frames and are counted in
- * `cpu_stack_truncated` / `stack_truncated`. Frames live in shared pools sized
+ * PionProfNotWhole.truncated. Frames live in shared pools sized
  * by what was actually captured, so the depth limit costs no per-entry memory. */
 #define PION_PROF_MAX_FRAMES    128u
 /* Distinct alloc / RC / backing stacks kept (`PION_PROF_MAX_STACKS`, clamped
@@ -184,6 +194,16 @@ typedef enum {
     PION_STACK_ALLOC_RT = 4,
     PION_STACK_RC_RT    = 5
 } PionProfStackKind;
+
+/* How the walk of a stack ended: at its outermost frame, at the depth limit, or
+ * before both, where it could not go on. */
+typedef enum { PION_WALK_WHOLE, PION_WALK_TRUNCATED, PION_WALK_INCOMPLETE } PionProfWalkEnd;
+
+/* Stacks that lack their outer frames, by the reason. */
+typedef struct {
+    _Atomic uint64_t truncated;
+    _Atomic uint64_t incomplete;
+} PionProfNotWhole;
 
 typedef struct {
     _Atomic uintptr_t pc;
@@ -255,7 +275,7 @@ static _Atomic uint64_t g_cpu_dropped = 0;
  * claimed (0 -> 1) by CAS, its frames are bump-allocated from g_cpu_frames,
  * filled, then published (2); readers only use published slots. Overflow of
  * either table is counted in g_cpu_stack_dropped, which turns cpu_stack_mode
- * back to pc_only (cumulative times would be incomplete). Both are zero-filled
+ * to pc_only (cumulative times would be too small). Both are zero-filled
  * BSS: only the pages that samples actually touch become resident. */
 #define PION_PROF_CPU_STACKS      8192u
 #define PION_PROF_CPU_STACK_MASK  (PION_PROF_CPU_STACKS - 1u)
@@ -271,7 +291,7 @@ static PionProfCpuStack g_cpu_stacks[PION_PROF_CPU_STACKS];
 static uintptr_t g_cpu_frames[PION_PROF_CPU_FRAME_POOL];
 static _Atomic uint32_t g_cpu_frames_used = 0;
 static _Atomic uint64_t g_cpu_stack_dropped = 0;
-static _Atomic uint64_t g_cpu_stack_truncated = 0;
+static PionProfNotWhole g_cpu_not_whole;
 static _Atomic int g_prof_active = 0;
 static _Atomic int g_in_handler = 0;
 
@@ -384,8 +404,8 @@ static size_t g_stack_bucket_cap = 0;
 static uintptr_t *g_stack_frames = NULL; /* frames of g_stacks, by frame_off */
 static uint32_t g_stack_frames_len = 0;
 static uint32_t g_stack_frames_cap = 0;
-static _Atomic uint64_t g_alloc_stack_truncated = 0; /* alloc + backing */
-static _Atomic uint64_t g_rc_stack_truncated = 0;
+static PionProfNotWhole g_alloc_not_whole; /* alloc + backing */
+static PionProfNotWhole g_rc_not_whole;
 
 /* Retained live-object table */
 static pthread_mutex_t g_retained_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -394,25 +414,47 @@ static size_t g_retained_cap = 0;
 static size_t g_retained_len = 0;
 static size_t g_retained_used = 0;
 
-/* SIGPROF looks up the interrupted SP without calling pthread or touching TLS
- * (including dyld's lazy TLV resolver). Only the owning thread publishes and
- * retires a claimed slot. The sequence prevents accepting mixed bounds when
- * a slot is reused: low two bits encode vacant (0), changing (1), or ready
- * (2). Sequentially consistent accesses bracket every bounds snapshot. */
+/* The stack [lo, hi). `end` is where the record of its outermost frame lies, or 0 if
+ * all that is known of it is that the frame pointer saved there is 0. */
+typedef struct {
+    uintptr_t lo;
+    uintptr_t hi;
+    uintptr_t end;
+} PionProfStackRange;
+
+/* The stacks where a CPU sample may find a thread. SIGPROF looks up the
+ * interrupted SP here without calling pthread or touching TLS (including dyld's
+ * lazy TLV resolver). A slot has two ranges: the stack its thread runs on and,
+ * while it switches to another one, the stack it leaves. Only that thread writes.
+ *
+ * The low two bits of `state` say which ranges count, the rest how often it has
+ * changed. A range is written only while it does not count, with release, and
+ * whoever reads one looks at `state` again behind it: if that is no longer the
+ * same, what was read may belong to two stacks and is dropped. */
 #define PION_PROF_THREAD_STACKS 128u
 typedef struct {
-    _Atomic uintptr_t seq;
-    _Atomic uintptr_t lo;
-    _Atomic uintptr_t hi;
+    _Atomic int taken;
+    unsigned current; /* the range of the stack the thread runs on (its own business) */
+    _Atomic uintptr_t state;
+    struct {
+        _Atomic uintptr_t lo;
+        _Atomic uintptr_t hi;
+        _Atomic uintptr_t end;
+    } range[2];
 } PionProfThreadStack;
 static PionProfThreadStack g_thread_stacks[PION_PROF_THREAD_STACKS];
 static pthread_key_t g_thread_stack_key;
 static pthread_once_t g_thread_stack_once = PTHREAD_ONCE_INIT;
 static int g_thread_stack_key_ready;
 
-static _Thread_local uintptr_t tls_stack_lo;
-static _Thread_local uintptr_t tls_stack_hi;
-static _Thread_local int tls_stack_ready;
+/* What a thread knows of its stacks. */
+static _Thread_local struct {
+    PionProfStackRange on;     /* the one it runs on */
+    PionProfStackRange own;    /* the one it began on */
+    PionProfThreadStack *slot; /* NULL if no CPU samples are taken, all slots were
+                                * taken, or it is ending and has given its own back */
+    int ready;
+} tls_stacks;
 static _Thread_local int tls_prof_in_hook;
 
 /* ============================================================================
@@ -431,6 +473,52 @@ static inline uintptr_t pion_prof_strip_pac(uintptr_t addr) {
     return x30;
 #endif
     return addr;
+}
+
+/* A walk along the saved frame pointers of a stack, outwards. It reads only words
+ * in [lo, hi), and each frame record has to be aligned and to lie above the one
+ * before: so it ends, and never leaves mapped memory, whatever a frame pointer
+ * holds. */
+typedef struct {
+    uintptr_t fp;     /* next frame record */
+    uintptr_t lo;     /* moves up behind each record */
+    uintptr_t hi;
+    uintptr_t at;     /* the last one that was read, or 0 */
+} PionProfWalk;
+
+/* The return address in the next frame record, 0 at the end of the walk. */
+static inline uintptr_t pion_prof_walk_up(PionProfWalk *w) {
+    uintptr_t fp = w->fp;
+    if ((fp & (sizeof(uintptr_t) - 1u)) != 0 || fp < w->lo || fp >= w->hi ||
+        w->hi - fp < 2u * sizeof(uintptr_t)) return 0;
+    const uintptr_t *record = (const uintptr_t *)fp;
+    w->fp = record[0];
+    w->lo = fp + 1u;
+    w->at = fp;
+    return pion_prof_strip_pac(record[1]);
+}
+
+/* Walks a stack with that `end` and puts its callers into out[n..max), without the
+ * first `skip`. Returns how many `out` has then. */
+static inline uint16_t pion_prof_walk(PionProfWalk w, uintptr_t end, int skip, uintptr_t *out,
+                                      uint16_t n, uint16_t max, PionProfWalkEnd *how) {
+    uintptr_t caller;
+    while ((caller = pion_prof_walk_up(&w)) != 0) {
+        if (skip-- > 0) continue;
+        if (n == max) {
+            *how = PION_WALK_TRUNCATED;
+            return n;
+        }
+        out[n++] = caller > 1u ? (caller - 1u) : caller;
+    }
+    int whole = w.at != 0 && (end != 0 ? w.at == end : w.fp == 0);
+    *how = whole ? PION_WALK_WHOLE : PION_WALK_INCOMPLETE;
+    return n;
+}
+
+static inline void pion_prof_count_walk(PionProfNotWhole *n, PionProfWalkEnd how) {
+    if (how == PION_WALK_TRUNCATED) atomic_fetch_add_explicit(&n->truncated, 1, memory_order_relaxed);
+    if (how == PION_WALK_INCOMPLETE) atomic_fetch_add_explicit(&n->incomplete, 1, memory_order_relaxed);
 }
 
 static inline uint64_t pion_prof_mix64(uint64_t x) {
@@ -679,47 +767,39 @@ static inline void pion_prof_extract_fp_sp(const PionProfRegs *uc, uintptr_t *fp
 #endif
 }
 
+/* Finds the stack that `sp` lies on. Of two that both hold it (one made of memory
+ * on the other) it is the smaller. */
+static inline PionProfStackRange pion_prof_find_stack(uintptr_t sp) {
+    PionProfStackRange found = {0, 0, 0};
+    for (unsigned i = 0; i < PION_PROF_THREAD_STACKS && found.hi == 0; i++) {
+        PionProfThreadStack *slot = &g_thread_stacks[i];
+        uintptr_t state = atomic_load_explicit(&slot->state, memory_order_acquire);
+        for (unsigned k = 0; k < 2u; k++) {
+            if ((state & ((uintptr_t)1u << k)) == 0) continue;
+            PionProfStackRange r;
+            r.lo = atomic_load_explicit(&slot->range[k].lo, memory_order_acquire);
+            r.hi = atomic_load_explicit(&slot->range[k].hi, memory_order_acquire);
+            r.end = atomic_load_explicit(&slot->range[k].end, memory_order_acquire);
+            if (r.lo <= sp && sp < r.hi && (found.hi == 0 || r.hi - r.lo < found.hi - found.lo) &&
+                atomic_load_explicit(&slot->state, memory_order_relaxed) == state) found = r;
+        }
+    }
+    return found;
+}
+
 /* Async-signal-safe frame-pointer walk of the interrupted thread. Only reads
- * words inside [sp, stack top): the live part of the stack, always mapped. Each
- * frame record must be aligned and strictly above the previous one. A frameless
- * leaf or a sample in a prologue shows as its caller's caller (the immediate
- * caller is skipped); a thread with unknown bounds yields only frames[0]. Sets
- * *cut when deeper frames are left out. */
+ * words inside [sp, stack top): the live part of the stack, always mapped. A
+ * frameless leaf or a sample in a prologue shows as its caller's caller (the
+ * immediate caller is skipped); a thread on a stack with unknown bounds yields
+ * only frames[0]. */
 static uint16_t pion_prof_signal_stack(const PionProfRegs *uc, uintptr_t pc, uintptr_t *out,
-                                       uint16_t *cut) {
+                                       PionProfWalkEnd *how) {
     out[0] = pc;
     uintptr_t fp, sp;
     pion_prof_extract_fp_sp(uc, &fp, &sp);
-    uintptr_t hi = 0;
-    for (unsigned i = 0; i < PION_PROF_THREAD_STACKS; i++) {
-        PionProfThreadStack *slot = &g_thread_stacks[i];
-        uintptr_t seq = atomic_load(&slot->seq);
-        if ((seq & 3u) != 2u) continue;
-        uintptr_t top = atomic_load(&slot->hi);
-        uintptr_t lo = atomic_load(&slot->lo);
-        if (lo <= sp && sp < top && atomic_load(&slot->seq) == seq) {
-            hi = top;
-            break;
-        }
-    }
-    if (hi == 0 || hi - sp < 2u * sizeof(uintptr_t)) return 1;
-    uintptr_t hi_lim = hi - 2u * sizeof(uintptr_t);
-    uint16_t n = 1;
-    while (fp != 0) {
-        if ((fp & (sizeof(uintptr_t) - 1u)) != 0 || fp < sp || fp > hi_lim) break;
-        const uintptr_t *pair = (const uintptr_t *)fp;
-        uintptr_t next_fp = pair[0];
-        uintptr_t ra = pion_prof_strip_pac(pair[1]);
-        if (ra == 0) break;
-        if (n == PION_PROF_MAX_FRAMES) {
-            *cut = 1;
-            break;
-        }
-        out[n++] = ra > 1u ? (ra - 1u) : ra;
-        if (next_fp <= fp) break;
-        fp = next_fp;
-    }
-    return n;
+    PionProfStackRange on = pion_prof_find_stack(sp);
+    PionProfWalk w = {.fp = fp, .lo = sp, .hi = on.hi};
+    return pion_prof_walk(w, on.end, 0, out, 1, PION_PROF_MAX_FRAMES, how);
 }
 
 static void pion_prof_record_cpu_stack(const uintptr_t *frames, uint16_t depth) {
@@ -771,8 +851,8 @@ static void pion_prof_record_cpu_stack(const uintptr_t *frames, uint16_t depth) 
 }
 
 /* Counts one sample; frames[0] is the sampled PC. */
-static void pion_prof_record_cpu(const uintptr_t *frames, uint16_t depth, uint16_t cut) {
-    if (cut) atomic_fetch_add_explicit(&g_cpu_stack_truncated, 1, memory_order_relaxed);
+static void pion_prof_record_cpu(const uintptr_t *frames, uint16_t depth, PionProfWalkEnd how) {
+    pion_prof_count_walk(&g_cpu_not_whole, how);
     uintptr_t pc = frames[0];
     uint32_t idx = (uint32_t)pion_prof_mix64((uint64_t)pc) & PION_PROF_CPU_MASK;
     int stored = 0;
@@ -880,7 +960,8 @@ static int pion_prof_after_syscall(uintptr_t pc) {
  *
  * Out of line: runtime/test_prof_signal.sh checks its machine code. */
 __attribute__((noinline))
-static uint16_t pion_prof_sample_thread(mach_port_t port, uint64_t *cpu_ns, uintptr_t *frames, uint16_t *cut) {
+static uint16_t pion_prof_sample_thread(mach_port_t port, uint64_t *cpu_ns, uintptr_t *frames,
+                                        PionProfWalkEnd *how) {
     uint16_t depth = 0;
     uintptr_t pc = 0;
     if (thread_suspend(port) != KERN_SUCCESS) return 0;
@@ -890,7 +971,7 @@ static uint16_t pion_prof_sample_thread(mach_port_t port, uint64_t *cpu_ns, uint
     if (thread_get_state(port, PION_PROF_REGS_FLAVOR, (thread_state_t)&regs, &n) == KERN_SUCCESS) {
         pc = pion_prof_extract_pc(&regs);
         (void)pion_prof_thread_runs(port, cpu_ns);
-        if (pc != 0) depth = pion_prof_signal_stack(&regs, pc, frames, cut);
+        if (pc != 0) depth = pion_prof_signal_stack(&regs, pc, frames, how);
     }
     (void)thread_resume(port);
     if (depth != 0 && *cpu_ns == seen_ns && pion_prof_after_syscall(pc)) depth = 0;
@@ -966,10 +1047,11 @@ static void pion_prof_sample_threads(uint64_t period_ns) {
         if (samples < g_look_cores && port != self && port != snap && pion_prof_thread_runs(port, &cpu_ns)) {
             PionProfQuota *q = pion_prof_quota(port, cpu_ns);
             if (q->samples < (cpu_ns - q->start_ns) / period_ns + PION_PROF_QUOTA_SPARE) {
-                uint16_t cut = 0, depth = pion_prof_sample_thread(port, &cpu_ns, frames, &cut);
+                PionProfWalkEnd how;
+                uint16_t depth = pion_prof_sample_thread(port, &cpu_ns, frames, &how);
                 q->last_ns = cpu_ns;
                 if (depth != 0) {
-                    pion_prof_record_cpu(frames, depth, cut);
+                    pion_prof_record_cpu(frames, depth, how);
                     q->samples++;
                     samples++;
                 }
@@ -1098,9 +1180,9 @@ static void pion_prof_sigprof_handler(int sig, siginfo_t *info, void *uctx) {
     uintptr_t pc = pion_prof_extract_pc((const ucontext_t *)uctx);
     if (pc != 0) {
         uintptr_t frames[PION_PROF_MAX_FRAMES];
-        uint16_t cut = 0;
-        uint16_t depth = pion_prof_signal_stack((const ucontext_t *)uctx, pc, frames, &cut);
-        pion_prof_record_cpu(frames, depth, cut);
+        PionProfWalkEnd how;
+        uint16_t depth = pion_prof_signal_stack((const ucontext_t *)uctx, pc, frames, &how);
+        pion_prof_record_cpu(frames, depth, how);
     }
     atomic_fetch_sub_explicit(&g_in_handler, 1, memory_order_release);
 }
@@ -1172,48 +1254,73 @@ static void pion_prof_cpu_stop_locked(void) {
 
 static void pion_prof_thread_exit(void *value) {
     PionProfThreadStack *slot = value;
-    uintptr_t generation = atomic_load(&slot->seq) & ~(uintptr_t)3u;
-    atomic_store(&slot->seq, generation + 1u);
-    atomic_store(&slot->hi, 0);
-    atomic_store(&slot->lo, 0);
-    atomic_store(&slot->seq, generation + 4u);
+    tls_stacks.slot = NULL;
+    uintptr_t state = atomic_load_explicit(&slot->state, memory_order_relaxed);
+    atomic_store_explicit(&slot->state, (state | 3u) + 1u, memory_order_release);
+    atomic_store_explicit(&slot->taken, 0, memory_order_release);
 }
 
 static void pion_prof_make_thread_stack_key(void) {
     g_thread_stack_key_ready = pthread_key_create(&g_thread_stack_key, pion_prof_thread_exit) == 0;
 }
 
-static void pion_prof_publish_thread_stack(void) {
+static void pion_prof_claim_thread_slot(void) {
     if (pthread_once(&g_thread_stack_once, pion_prof_make_thread_stack_key) != 0 ||
         !g_thread_stack_key_ready) return;
     for (unsigned i = 0; i < PION_PROF_THREAD_STACKS; i++) {
         PionProfThreadStack *slot = &g_thread_stacks[i];
-        uintptr_t seq = atomic_load(&slot->seq);
-        if ((seq & 3u) != 0u ||
-            !atomic_compare_exchange_strong(&slot->seq, &seq, seq + 1u)) continue;
-        if (pthread_setspecific(g_thread_stack_key, slot) != 0) {
-            pion_prof_thread_exit(slot);
-            return;
-        }
-        atomic_store(&slot->lo, tls_stack_lo);
-        atomic_store(&slot->hi, tls_stack_hi);
-        atomic_store(&slot->seq, seq + 2u);
+        int taken = 0;
+        if (!atomic_compare_exchange_strong_explicit(&slot->taken, &taken, 1,
+                                                     memory_order_acquire, memory_order_relaxed)) continue;
+        tls_stacks.slot = slot;
+        if (pthread_setspecific(g_thread_stack_key, slot) != 0) pion_prof_thread_exit(slot);
         return;
     }
+}
+
+/* Makes tls_stacks.on the range that counts, and with it, if `leaving`, the one so far. */
+static void pion_prof_publish_stack(int leaving) {
+    PionProfThreadStack *slot = tls_stacks.slot;
+    if (slot == NULL) return;
+    uintptr_t state = atomic_load_explicit(&slot->state, memory_order_relaxed);
+    uintptr_t before = state & ((uintptr_t)1u << slot->current);
+    unsigned to = slot->current ^ 1u;
+    /* The range to be written still counts if nobody told the end of the last switch. */
+    state = (state | 3u) + 1u;
+    atomic_store_explicit(&slot->state, state | before, memory_order_release);
+    atomic_store_explicit(&slot->range[to].lo, tls_stacks.on.lo, memory_order_release);
+    atomic_store_explicit(&slot->range[to].hi, tls_stacks.on.hi, memory_order_release);
+    atomic_store_explicit(&slot->range[to].end, tls_stacks.on.end, memory_order_release);
+    state += 4u;
+    atomic_store_explicit(&slot->state, state | ((uintptr_t)1u << to) | (leaving ? before : 0u),
+                          memory_order_release);
+    slot->current = to;
+}
+
+/* The thread runs on the stack it began on. Where a walk of it ends is learned here by
+ * one: the outermost frames are the C library's, and on x86-64 Linux those mostly have
+ * no frame pointers, so that the last one saved is not 0 but anything. */
+static void pion_prof_on_own_stack(void) {
+    PionProfWalk w = {.fp = (uintptr_t)__builtin_frame_address(0),
+                      .lo = tls_stacks.own.lo, .hi = tls_stacks.own.hi};
+    while (pion_prof_walk_up(&w) != 0) {}
+    tls_stacks.own.end = w.at;
+    tls_stacks.on = tls_stacks.own;
+    pion_prof_publish_stack(0);
 }
 
 void pion_prof_thread_init(void) {
     /* Before pion_prof_init (from an earlier constructor of the program) there
      * is nothing to register with yet: leave it to the call made there. */
-    if (tls_stack_ready || g_modes == 0u) return;
+    if (tls_stacks.ready || g_modes == 0u) return;
 #if defined(__linux__)
     pthread_attr_t attr;
     if (pthread_getattr_np(pthread_self(), &attr) == 0) {
         void *addr = NULL;
         size_t sz = 0;
         if (pthread_attr_getstack(&attr, &addr, &sz) == 0 && addr != NULL && sz > 0) {
-            tls_stack_lo = (uintptr_t)addr;
-            tls_stack_hi = tls_stack_lo + (uintptr_t)sz;
+            tls_stacks.own.lo = (uintptr_t)addr;
+            tls_stacks.own.hi = tls_stacks.own.lo + (uintptr_t)sz;
         }
         pthread_attr_destroy(&attr);
     }
@@ -1222,52 +1329,48 @@ void pion_prof_thread_init(void) {
     void *top = pthread_get_stackaddr_np(self);
     size_t sz = pthread_get_stacksize_np(self);
     if (top != NULL && sz > 0) {
-        tls_stack_hi = (uintptr_t)top;
-        tls_stack_lo = tls_stack_hi - (uintptr_t)sz;
+        tls_stacks.own.hi = (uintptr_t)top;
+        tls_stacks.own.lo = tls_stacks.own.hi - (uintptr_t)sz;
     }
 #endif
-    tls_stack_ready = 1;
-    if ((g_modes & PION_PROF_CPU) && tls_stack_lo != 0 && tls_stack_lo < tls_stack_hi) {
-        pion_prof_publish_thread_stack();
-    }
+    tls_stacks.ready = 1;
+    if (g_modes & PION_PROF_CPU) pion_prof_claim_thread_slot();
+    pion_prof_on_own_stack();
+}
+
+void pion_prof_stack_switch(const void *lo, const void *hi, const void **old_lo, const void **old_hi) {
+    pion_prof_thread_init();
+    int own = tls_stacks.on.lo == tls_stacks.own.lo;
+    if (old_lo) *old_lo = own ? NULL : (const void *)tls_stacks.on.lo;
+    if (old_hi) *old_hi = own ? NULL : (const void *)tls_stacks.on.hi;
+    if (lo == NULL) tls_stacks.on = tls_stacks.own;
+    else tls_stacks.on = (PionProfStackRange){(uintptr_t)lo, (uintptr_t)hi, 0};
+    pion_prof_publish_stack(1);
+}
+
+void pion_prof_stack_switched(void) {
+    PionProfThreadStack *slot = tls_stacks.slot;
+    if (slot == NULL) return;
+    uintptr_t state = atomic_load_explicit(&slot->state, memory_order_relaxed);
+    atomic_store_explicit(&slot->state, ((state | 3u) + 1u) | ((uintptr_t)1u << slot->current),
+                          memory_order_release);
+}
+
+int pion_prof_stack_at_for_test(const void *sp, const void **lo, const void **hi) {
+    PionProfStackRange r = pion_prof_find_stack((uintptr_t)sp);
+    *lo = (const void *)r.lo;
+    *hi = (const void *)r.hi;
+    return r.hi != 0;
 }
 
 static uint16_t pion_prof_capture_stack(uintptr_t *out, uint16_t max_frames, int skip,
-                                        _Atomic uint64_t *truncated) {
-    if (!tls_stack_ready) {
-        pion_prof_thread_init();
-    }
-    uintptr_t lo = tls_stack_lo;
-    uintptr_t hi = tls_stack_hi;
-    if (lo == 0 || hi <= lo || hi - lo < 2u * sizeof(uintptr_t)) {
-        return 0;
-    }
-    uintptr_t hi_lim = hi - 2u * sizeof(uintptr_t);
-#if defined(__GNUC__) || defined(__clang__)
-    uintptr_t fp = (uintptr_t)__builtin_frame_address(0);
-#else
-    uintptr_t fp = 0;
-#endif
-    uint16_t count = 0;
-    int step = 0;
-    while (fp != 0) {
-        if ((fp & (sizeof(uintptr_t) - 1u)) != 0) break;
-        if (fp < lo || fp > hi_lim) break;
-        const uintptr_t *pair = (const uintptr_t *)fp;
-        uintptr_t next_fp = pair[0];
-        uintptr_t lr = pion_prof_strip_pac(pair[1]);
-        if (lr == 0) break;
-        if (step >= skip) {
-            if (count == max_frames) {
-                atomic_fetch_add_explicit(truncated, 1, memory_order_relaxed);
-                break;
-            }
-            out[count++] = lr > 1u ? (lr - 1u) : lr;
-        }
-        if (next_fp <= fp) break;
-        fp = next_fp;
-        step++;
-    }
+                                        PionProfNotWhole *not_whole) {
+    pion_prof_thread_init();
+    PionProfWalk w = {.fp = (uintptr_t)__builtin_frame_address(0),
+                      .lo = tls_stacks.on.lo, .hi = tls_stacks.on.hi};
+    PionProfWalkEnd how;
+    uint16_t count = pion_prof_walk(w, tls_stacks.on.end, skip, out, 0, max_frames, &how);
+    pion_prof_count_walk(not_whole, how);
     return count;
 }
 
@@ -1822,7 +1925,7 @@ void pion_prof_on_alloc(void *obj, uint32_t payload_size, size_t alloc_bytes,
         if (!g_counters_only && (g_sample_rate <= 1 || (seq % g_sample_rate) == 0)) {
             uintptr_t frames[PION_PROF_MAX_FRAMES];
             uint16_t depth = pion_prof_capture_stack(frames, PION_PROF_MAX_FRAMES, 1,
-                                                 &g_alloc_stack_truncated);
+                                                 &g_alloc_not_whole);
             uint32_t kind = prof_sid != 0ULL ? PION_STACK_ALLOC : PION_STACK_ALLOC_RT;
             if (g_retained_enabled == 2) {
                 /* Record the stack and add the object under one g_retained_mu
@@ -1909,7 +2012,7 @@ void pion_prof_on_backing_alloc(void *ptr, size_t bytes) {
     if (!g_counters_only && (g_sample_rate <= 1 || (seq % g_sample_rate) == 0)) {
         uintptr_t frames[PION_PROF_MAX_FRAMES];
         uint16_t depth = pion_prof_capture_stack(frames, PION_PROF_MAX_FRAMES, 1,
-                                                 &g_alloc_stack_truncated);
+                                                 &g_alloc_not_whole);
         (void)pion_prof_record_stack(PION_STACK_BACKING, 0u, 1, (uint64_t)bytes, frames, depth);
     }
     tls_prof_in_hook = 0;
@@ -1944,7 +2047,7 @@ void pion_prof_on_backing_realloc(int had_old, size_t old_bytes,
     if (!g_counters_only && (g_sample_rate <= 1 || (seq % g_sample_rate) == 0)) {
         uintptr_t frames[PION_PROF_MAX_FRAMES];
         uint16_t depth = pion_prof_capture_stack(frames, PION_PROF_MAX_FRAMES, 1,
-                                                 &g_alloc_stack_truncated);
+                                                 &g_alloc_not_whole);
         (void)pion_prof_record_stack(PION_STACK_BACKING, 0u, 1, (uint64_t)new_bytes, frames, depth);
     }
     tls_prof_in_hook = 0;
@@ -1976,7 +2079,7 @@ void pion_prof_on_rc_inc(uint16_t type_tag, int is_atomic, int is_immortal) {
     if (!g_counters_only && (g_sample_rate <= 1 || (seq % g_sample_rate) == 0)) {
         uintptr_t frames[PION_PROF_MAX_FRAMES];
         uint16_t depth = pion_prof_capture_stack(frames, PION_PROF_MAX_FRAMES, 1,
-                                                 &g_rc_stack_truncated);
+                                                 &g_rc_not_whole);
         (void)pion_prof_record_stack(prof_sid != 0ULL ? PION_STACK_RC : PION_STACK_RC_RT,
                                      tid, 1, 0, frames, depth);
     }
@@ -2009,7 +2112,7 @@ void pion_prof_on_rc_dec(uint16_t type_tag, int is_atomic, int is_immortal) {
     if (!g_counters_only && (g_sample_rate <= 1 || (seq % g_sample_rate) == 0)) {
         uintptr_t frames[PION_PROF_MAX_FRAMES];
         uint16_t depth = pion_prof_capture_stack(frames, PION_PROF_MAX_FRAMES, 1,
-                                                 &g_rc_stack_truncated);
+                                                 &g_rc_not_whole);
         (void)pion_prof_record_stack(prof_sid != 0ULL ? PION_STACK_RC : PION_STACK_RC_RT,
                                      tid, 1, 0, frames, depth);
     }
@@ -2094,6 +2197,9 @@ void pion_prof_init(void) {
     int expected = 0;
     if (!atomic_compare_exchange_strong_explicit(&g_init_done, &expected, 1,
                                                  memory_order_acq_rel, memory_order_acquire)) {
+        /* From main (pion_world_init). The first call came from what runs the
+         * constructors: a walk ended there with another return address. */
+        if (tls_stacks.ready && tls_stacks.on.lo == tls_stacks.own.lo) pion_prof_on_own_stack();
         return;
     }
     tls_prof_in_hook = 1;
@@ -2259,9 +2365,11 @@ void pion_prof_reset(void) {
     }
     atomic_store_explicit(&g_cpu_frames_used, 0, memory_order_relaxed);
     atomic_store_explicit(&g_cpu_stack_dropped, 0, memory_order_relaxed);
-    atomic_store_explicit(&g_cpu_stack_truncated, 0, memory_order_relaxed);
-    atomic_store_explicit(&g_alloc_stack_truncated, 0, memory_order_relaxed);
-    atomic_store_explicit(&g_rc_stack_truncated, 0, memory_order_relaxed);
+    PionProfNotWhole *not_whole[] = {&g_cpu_not_whole, &g_alloc_not_whole, &g_rc_not_whole};
+    for (int i = 0; i < 3; i++) {
+        atomic_store_explicit(&not_whole[i]->truncated, 0, memory_order_relaxed);
+        atomic_store_explicit(&not_whole[i]->incomplete, 0, memory_order_relaxed);
+    }
 
     for (uint32_t i = 0; i < PION_PROF_MAX_TAGS; i++) {
         atomic_store_explicit(&g_tags[i].alloc_count, 0, memory_order_relaxed);
@@ -2420,6 +2528,11 @@ static int pion_prof_write_report(const char *path, const char *prev, PionProfTi
     uint64_t dropped_rc = atomic_load_explicit(&g_dropped_rc, memory_order_relaxed);
     uint64_t dropped_sites = atomic_load_explicit(&g_site_dropped, memory_order_relaxed);
     int ret_trunc = atomic_load_explicit(&g_retained_truncated, memory_order_relaxed);
+    uint64_t incomplete_cpu = atomic_load_explicit(&g_cpu_not_whole.incomplete, memory_order_relaxed);
+    const char *cpu_stack_mode = "full";
+    if (incomplete_cpu != 0) cpu_stack_mode = "partial";
+    if ((g_modes & PION_PROF_CPU) == 0 ||
+        atomic_load_explicit(&g_cpu_stack_dropped, memory_order_relaxed) != 0) cpu_stack_mode = "pc_only";
 
     uint64_t res_bytes = atomic_load_explicit(&g_reserved_bytes, memory_order_relaxed);
     uint64_t peak_res_bytes = atomic_load_explicit(&g_peak_reserved_bytes, memory_order_relaxed);
@@ -2437,16 +2550,17 @@ static int pion_prof_write_report(const char *path, const char *prev, PionProfTi
             " dropped_alloc=%" PRIu64 " dropped_rc=%" PRIu64
             " dropped_sites=%" PRIu64
             " retained_truncated=%d truncated_cpu=%" PRIu64
-            " truncated_alloc=%" PRIu64 " truncated_rc=%" PRIu64 "\n",
-            pion_prof_target_name(), g_modes, pion_prof_build_modes,
-            ((g_modes & PION_PROF_CPU) != 0 &&
-             atomic_load_explicit(&g_cpu_stack_dropped, memory_order_relaxed) == 0) ? "full" : "pc_only",
+            " truncated_alloc=%" PRIu64 " truncated_rc=%" PRIu64
+            " incomplete_cpu=%" PRIu64 " incomplete_alloc=%" PRIu64 " incomplete_rc=%" PRIu64 "\n",
+            pion_prof_target_name(), g_modes, pion_prof_build_modes, cpu_stack_mode,
             g_sample_rate, g_hz, g_retained_enabled ? 1 : 0,
             t.wall_us, t.cpu_us, peak_rss_kb,
             dropped_cpu, dropped_alloc, dropped_rc, dropped_sites, ret_trunc,
-            atomic_load_explicit(&g_cpu_stack_truncated, memory_order_relaxed),
-            atomic_load_explicit(&g_alloc_stack_truncated, memory_order_relaxed),
-            atomic_load_explicit(&g_rc_stack_truncated, memory_order_relaxed));
+            atomic_load_explicit(&g_cpu_not_whole.truncated, memory_order_relaxed),
+            atomic_load_explicit(&g_alloc_not_whole.truncated, memory_order_relaxed),
+            atomic_load_explicit(&g_rc_not_whole.truncated, memory_order_relaxed), incomplete_cpu,
+            atomic_load_explicit(&g_alloc_not_whole.incomplete, memory_order_relaxed),
+            atomic_load_explicit(&g_rc_not_whole.incomplete, memory_order_relaxed));
     fprintf(f,
             "META reserved_bytes=%" PRIu64 " peak_reserved_bytes=%" PRIu64
             " backing_alloc_bytes=%" PRIu64 " backing_alloc_count=%" PRIu64

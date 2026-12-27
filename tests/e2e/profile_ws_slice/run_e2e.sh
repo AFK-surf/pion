@@ -276,7 +276,8 @@ pub fn main(_world : World) -> Int {{
         json_out=True,
     )
     cpu_data = json.loads(cpu_json_out)
-    assert cpu_data["cpu_stack_mode"] == "full", cpu_data
+    # `full` says that no stack of a sample ended early (one in the C library may).
+    assert cpu_data["cpu_stack_mode"] == ("partial" if cpu_data["incomplete_stacks"]["cpu"] else "full"), cpu_data
     assert cpu_data["total_cpu_samples"] >= 1, cpu_data
     print(f"OK cpu runtime attribution: samples={cpu_data['total_cpu_samples']}")
 

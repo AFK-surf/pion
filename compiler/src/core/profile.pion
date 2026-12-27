@@ -130,6 +130,9 @@ pub struct ProfRaw {
   truncated_cpu : Int64
   truncated_alloc : Int64
   truncated_rc : Int64
+  incomplete_cpu : Int64
+  incomplete_alloc : Int64
+  incomplete_rc : Int64
   reserved_bytes : Int64
   peak_reserved_bytes : Int64
   backing_alloc_bytes : Int64
@@ -267,6 +270,7 @@ pub struct ProfReport {
   retained_truncated : Bool
   dropped_samples : ProfDropped
   truncated_stacks : ProfDropped
+  incomplete_stacks : ProfDropped
   observed_cpu_interval_us : Int64
   wall_ms : Double
   cpu_ms : Double
@@ -778,6 +782,9 @@ pub fn prof_parse_raw(raw : String) -> Result[ProfRaw, String] {
   let mut truncated_cpu = 0L
   let mut truncated_alloc = 0L
   let mut truncated_rc = 0L
+  let mut incomplete_cpu = 0L
+  let mut incomplete_alloc = 0L
+  let mut incomplete_rc = 0L
   let mut reserved_bytes = 0L
   let mut peak_reserved_bytes = 0L
   let mut backing_alloc_bytes = 0L
@@ -859,6 +866,12 @@ pub fn prof_parse_raw(raw : String) -> Result[ProfRaw, String] {
             match prof_parse_i64(v) { Some(x) => truncated_alloc = x; None => () }
           } else if k == "truncated_rc" {
             match prof_parse_i64(v) { Some(x) => truncated_rc = x; None => () }
+          } else if k == "incomplete_cpu" {
+            match prof_parse_i64(v) { Some(x) => incomplete_cpu = x; None => () }
+          } else if k == "incomplete_alloc" {
+            match prof_parse_i64(v) { Some(x) => incomplete_alloc = x; None => () }
+          } else if k == "incomplete_rc" {
+            match prof_parse_i64(v) { Some(x) => incomplete_rc = x; None => () }
           } else if k == "reserved_bytes" {
             match prof_parse_i64(v) { Some(x) => reserved_bytes = x; None => () }
           } else if k == "peak_reserved_bytes" {
@@ -1009,6 +1022,9 @@ pub fn prof_parse_raw(raw : String) -> Result[ProfRaw, String] {
     truncated_cpu: truncated_cpu,
     truncated_alloc: truncated_alloc,
     truncated_rc: truncated_rc,
+    incomplete_cpu: incomplete_cpu,
+    incomplete_alloc: incomplete_alloc,
+    incomplete_rc: incomplete_rc,
     reserved_bytes: reserved_bytes,
     peak_reserved_bytes: peak_reserved_bytes,
     backing_alloc_bytes: backing_alloc_bytes,
@@ -2478,7 +2494,7 @@ pub fn prof_build_report(
     let a = accs[ai]
     let dm = demangle_symbol_with_sidecar(a.raw_sym, sidecar)
     let self_pct = prof_pct_i64(a.self_cpu_samples, total_cpu_samples)
-    let cum_pct : Option[Double] = if cpu_stack_mode == "full" && a.has_cum_cpu {
+    let cum_pct : Option[Double] = if cpu_stack_mode != "pc_only" && a.has_cum_cpu {
       Some(prof_pct_i64(a.cum_cpu_samples, total_cpu_samples))
     } else {
       None
@@ -2912,6 +2928,11 @@ pub fn prof_build_report(
       alloc: raw.truncated_alloc,
       rc: raw.truncated_rc,
     },
+    incomplete_stacks: ProfDropped::{
+      cpu: raw.incomplete_cpu,
+      alloc: raw.incomplete_alloc,
+      rc: raw.incomplete_rc,
+    },
     observed_cpu_interval_us: observed_interval_us,
     wall_ms: raw.wall_us.to_double() / 1000.0,
     cpu_ms: raw.cpu_us.to_double() / 1000.0,
@@ -3023,6 +3044,12 @@ pub fn prof_report_to_json(rep : ProfReport, top_n : Int, sort_by : String) -> S
   sb.write_string(rep.truncated_stacks.alloc.to_string())
   sb.write_string(",\"rc\":")
   sb.write_string(rep.truncated_stacks.rc.to_string())
+  sb.write_string("},\"incomplete_stacks\":{\"cpu\":")
+  sb.write_string(rep.incomplete_stacks.cpu.to_string())
+  sb.write_string(",\"alloc\":")
+  sb.write_string(rep.incomplete_stacks.alloc.to_string())
+  sb.write_string(",\"rc\":")
+  sb.write_string(rep.incomplete_stacks.rc.to_string())
   sb.write_string("},\"observed_cpu_interval_us\":")
   sb.write_string(rep.observed_cpu_interval_us.to_string())
   sb.write_string(",\"wall_ms\":")
@@ -3383,6 +3410,14 @@ pub fn prof_report_to_text(rep : ProfReport, top_n : Int, sort_by : String) -> S
     sb.write_string(rep.truncated_stacks.alloc.to_string())
     sb.write_string("/")
     sb.write_string(rep.truncated_stacks.rc.to_string())
+  }
+  if rep.incomplete_stacks.cpu + rep.incomplete_stacks.alloc + rep.incomplete_stacks.rc > 0L {
+    sb.write_string("  incomplete_stacks=")
+    sb.write_string(rep.incomplete_stacks.cpu.to_string())
+    sb.write_string("/")
+    sb.write_string(rep.incomplete_stacks.alloc.to_string())
+    sb.write_string("/")
+    sb.write_string(rep.incomplete_stacks.rc.to_string())
   }
   if rep.dropped_sites > 0L {
     sb.write_string("  dropped_sites=")
@@ -4156,6 +4191,9 @@ pub fn prof_parse_report_json(json : String) -> Result[ProfReport, String] {
   let mut trunc_cpu = 0L
   let mut trunc_alloc = 0L
   let mut trunc_rc = 0L
+  let mut inc_cpu = 0L
+  let mut inc_alloc = 0L
+  let mut inc_rc = 0L
   let mut observed_cpu_interval_us = 0L
   let mut wall_ms = 0.0
   let mut cpu_ms = 0.0
@@ -4243,8 +4281,7 @@ pub fn prof_parse_report_json(json : String) -> Result[ProfReport, String] {
       match prof_json_parse_i64(json, pos, n) { Some(v) => total_cpu_samples = v; None => return Err("invalid total_cpu_samples") }
     } else if k == "observed_cpu_interval_us" {
       match prof_json_parse_i64(json, pos, n) { Some(v) => observed_cpu_interval_us = v; None => return Err("invalid observed_cpu_interval_us") }
-    } else if k == "dropped_samples" || k == "truncated_stacks" {
-      let is_trunc = k == "truncated_stacks"
+    } else if k == "dropped_samples" || k == "truncated_stacks" || k == "incomplete_stacks" {
       if !prof_json_expect_char(json, pos, n, 123) { return Err("invalid dropped_samples") }
       cas_json_skip_ws(json, pos, n)
       if pos[0] < n && str_code_at(json, pos[0]) == 125 {
@@ -4255,8 +4292,10 @@ pub fn prof_parse_report_json(json : String) -> Result[ProfReport, String] {
           let dk = match prof_json_parse_string(json, pos, n) { Some(s) => s; None => return Err("invalid dropped_samples key") }
           if !prof_json_expect_char(json, pos, n, 58) { return Err("invalid dropped_samples :") }
           let dv = match prof_json_parse_i64(json, pos, n) { Some(v) => v; None => return Err("invalid dropped_samples val") }
-          if is_trunc {
+          if k == "truncated_stacks" {
             if dk == "cpu" { trunc_cpu = dv } else if dk == "alloc" { trunc_alloc = dv } else if dk == "rc" { trunc_rc = dv }
+          } else if k == "incomplete_stacks" {
+            if dk == "cpu" { inc_cpu = dv } else if dk == "alloc" { inc_alloc = dv } else if dk == "rc" { inc_rc = dv }
           } else if dk == "cpu" { drop_cpu = dv } else if dk == "alloc" { drop_alloc = dv } else if dk == "rc" { drop_rc = dv }
           cas_json_skip_ws(json, pos, n)
           if pos[0] < n && str_code_at(json, pos[0]) == 44 { pos[0] = pos[0] + 1 }
@@ -4551,6 +4590,7 @@ pub fn prof_parse_report_json(json : String) -> Result[ProfReport, String] {
     retained_truncated: retained_truncated,
     dropped_samples: ProfDropped::{ cpu: drop_cpu, alloc: drop_alloc, rc: drop_rc },
     truncated_stacks: ProfDropped::{ cpu: trunc_cpu, alloc: trunc_alloc, rc: trunc_rc },
+    incomplete_stacks: ProfDropped::{ cpu: inc_cpu, alloc: inc_alloc, rc: inc_rc },
     observed_cpu_interval_us: observed_cpu_interval_us,
     wall_ms: wall_ms,
     cpu_ms: cpu_ms,

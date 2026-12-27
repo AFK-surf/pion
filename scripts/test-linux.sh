@@ -1193,6 +1193,8 @@ PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p85_bytes_bce/run_e2e.sh" "$PIONC"  # 
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p110_fnval_flat_and_is_shadow/run_e2e.sh" "$PIONC"  # shard 1
 # `[link.dep.<pkg>]` cc_flags for a dependency's c_sources (common / <os> / <target>, consumer-relative -I, transitive), one shared CAS with no cross-talk, `pionc test -p` with no sibling leak.
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/dep_cc_flags/run_e2e.sh" "$PIONC"  # shard 0
+# C of packages under `--profile`: callers behind a C function, a stack that C switches to (with all its callers if C tells of it, else counted as incomplete), and C objects with cache keys of their own.
+PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/profile_c_stacks/run_e2e.sh" "$PIONC"  # shard 1
 # Toolchain-bundled precompiled std C objects: empty-cache PREBUILT hit (0 cc -c) and silent fallback on env/flag/source/header/object mismatch.
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/prebuilt_std_c_obj/run_e2e.sh" "$PIONC"  # shard 1
 # Prebuilt native libraries (`[prebuilt.*]`, `[link.dep.<pkg>] prebuilt`): selection, placing beside the program, `objects`, failures, shared cache and `cache prune`, authorization (local `file://` archives).
