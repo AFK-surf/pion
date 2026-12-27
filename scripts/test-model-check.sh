@@ -126,6 +126,7 @@ check_mutex() {
     run_case mutex-reentry mc_mutex 0 -DPION_TP_CACHE=0 -DMC_REENTRY
     run_case mutant-3 mc_mutex 3 -DPION_TP_CACHE=0
     run_case mutex mc_mutex 0 -DPION_TP_CACHE=0
+    run_case mutex-try-lock mc_mutex 0 -DPION_TP_CACHE=0 -DMC_TRY_LOCK
 }
 check_channel() {
     # The three suites can spare one more worker for the two-by-two transfer

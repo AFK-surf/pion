@@ -6542,6 +6542,7 @@ typedef HANDLE pion_thread_t;
 #define pion_mu_init(m)      InitializeSRWLock(m)
 #define pion_mu_destroy(m)   ((void)(m))
 #define pion_mu_lock(m)      AcquireSRWLockExclusive(m)
+#define pion_mu_try_lock(m)  (TryAcquireSRWLockExclusive(m) != 0)
 #define pion_mu_unlock(m)    ReleaseSRWLockExclusive(m)
 #define pion_cv_init(c)      InitializeConditionVariable(c)
 #define pion_cv_destroy(c)   ((void)(c))
@@ -6559,6 +6560,7 @@ typedef pthread_t pion_thread_t;
 #define pion_mu_init(m)      pthread_mutex_init((m), NULL)
 #define pion_mu_destroy(m)   pthread_mutex_destroy(m)
 #define pion_mu_lock(m)      pthread_mutex_lock(m)
+#define pion_mu_try_lock(m)  (pthread_mutex_trylock(m) == 0)
 #define pion_mu_unlock(m)    pthread_mutex_unlock(m)
 #if defined(PION_MODEL_CHECK) && defined(__GENMC__)
 #define pion_cv_init(c)      mc_cv_init(c)
@@ -7412,10 +7414,11 @@ typedef struct PionMutex {
     pion_mu_t mu;
     int64_t val;
     int32_t val_is_obj;
-    /* Non-zero tid of the thread holding mu via pion_mutex_lock, or 0.
+    /* Non-zero tid holding mu via pion_mutex_lock or pion_mutex_try_lock, or 0.
      * Fits in the 4-byte tail padding after val_is_obj (0 B struct growth). */
     _Atomic uint32_t owner_tid;
 } PionMutex;
+_Static_assert(offsetof(PionMutex, mu) == 0, "PionMutex.mu must be first");
 
 PION_MINSIZE static void pion_mutex_drop(void *payload) {
     PionMutex *m = (PionMutex *)payload;
@@ -7461,6 +7464,29 @@ PION_HOT int64_t pion_mutex_lock(void *m_ptr) {
     pion_mu_lock(&m->mu);
     atomic_store_explicit(&m->owner_tid, self, memory_order_relaxed);
     return m->val;
+}
+
+/* pion_mutex_lock for a native library whose tasks share a thread and must
+ * not put it to sleep. 1: locked, *out_val is the value (out_val may be NULL).
+ * 0: held elsewhere. -1: held under the caller's own tid, where
+ * pion_mutex_lock would abort. Neither failure changes *out_val. */
+PION_HOT int32_t pion_mutex_try_lock(void *m_ptr, int64_t *out_val) {
+    PionMutex *m = (PionMutex *)m_ptr;
+    uint32_t self = pion_mutex_tid_fast();
+    uint32_t owner = atomic_load_explicit(&m->owner_tid, memory_order_relaxed);
+    /* The system try-lock reports both reentry and contention as busy.
+     * Check the tid to distinguish them and avoid writing a busy lock. */
+    if (owner != 0u) {
+        return owner == self ? -1 : 0;
+    }
+    if (!pion_mu_try_lock(&m->mu)) {
+        return 0;
+    }
+    atomic_store_explicit(&m->owner_tid, self, memory_order_relaxed);
+    if (out_val) {
+        *out_val = m->val;
+    }
+    return 1;
 }
 
 static PION_NOINLINE PION_MINSIZE_WHOLE void pion_mutex_set_impl(void *m_ptr, int64_t new_val, int unlock) {

@@ -19,7 +19,19 @@ static void *replace(void *arg) {
     uintptr_t id = (uintptr_t)arg;
     mc_worker(id);
     uint64_t *next = values[id];
+#ifdef MC_TRY_LOCK
+    /* Try once, then let the blocking lock guarantee progress on contention. */
+    int64_t value = -1;
+    int32_t result = pion_mutex_try_lock(mutex, &value);
+    assert(result == 0 || result == 1);
+    if (!result) {
+        assert(value == -1);
+        value = pion_mutex_lock(mutex);
+    }
+    uint64_t *old = (void *)(intptr_t)value;
+#else
     uint64_t *old = (void *)(intptr_t)pion_mutex_lock(mutex);
+#endif
     uintptr_t previous_id = *old;
     pion_rc_inc(old);
     pion_mutex_set_and_unlock(mutex, (int64_t)(intptr_t)next);
@@ -70,6 +82,13 @@ int main(void) {
     assert(pion_mutex_lock(scalar) == 0);
     pion_mutex_set_and_unlock(scalar, 1);
     assert(pion_mutex_lock(scalar) == 1);
+    pion_mutex_unlock(scalar);
+    int64_t out = 0;
+    assert(pion_mutex_try_lock(scalar, &out) == 1 && out == 1);
+    out = 2;
+    assert(pion_mutex_try_lock(scalar, &out) == -1 && out == 2);
+    pion_mutex_set_and_unlock(scalar, 3);
+    assert(pion_mutex_lock(scalar) == 3);
     pion_mutex_unlock(scalar);
     pion_rc_dec(scalar);
 

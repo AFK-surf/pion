@@ -1192,6 +1192,7 @@ bench "bench name" {
       The first argument must be written directly as `c_fn_ptr(ext_fn)` naming an in-scope non-variadic `extern "C" fn` (local or imported `pkg::ext_fn`) with exact signature `(Int64, Ptr, Int64) -> Int64` for `send_via` or `(Int64, Ptr, Ptr) -> Int64` for `recv_via` (otherwise `E_TYPE_MISMATCH`).
       The second argument is `ctx : Int64`.
       `send_via` enforces the same `Send`, unique-ownership, `move`, and deep-freeze rules on `v : T` as `send`,
+      deep-freezes `v` before the call, so the C callee need not freeze it again,
       emits a direct C symbol call `rc = c_sym(ctx, ch, v_bits)` borrowing `ch` and `v`
       (the C callee retains `v` only when it actually takes/enqueues it),
       and returns the full 64-bit `rc` verbatim (`0` = delivered; on non-zero, a borrowed `v` retains its normal lifetime while a `move v` is consumed at the call and dropped once).
@@ -2503,6 +2504,14 @@ A runtime built as one object (`pionc`'s MSVC runtime object) compiles them into
 - `void    pion_chan_close(void *ch);`
 - `void*   pion_mutex_new(int64_t init_val, int32_t val_is_obj);`
 - `int64_t pion_mutex_lock(void *m);` (aborts with `mutex reentry` when the calling thread already holds `m`; Wasm32 traps when `m` is locked)
+- `int32_t pion_mutex_try_lock(void *m, int64_t *out_val);` (native only, for libraries that run several tasks on one thread.
+  Tries once without waiting for the lock.
+  Returns `1` on success with the same ownership and borrowed value as `pion_mutex_lock`, `0` if busy, or `-1` if held under the caller's own tid, where `pion_mutex_lock` would abort.
+  Only success writes the value to `*out_val`, and `out_val` may be `NULL`.
+  A return of `0` provides no memory ordering.
+  A scheduler that parks a task must register the wait and retry before sleeping, with synchronization between registration and the unlocker's wake check.
+  Tasks sharing a tid get `-1` for a lock held by any of them.
+  A task with its own tid (`pion_rc_set_tid`) gets `-1` only for a lock it holds itself.)
 - `void    pion_mutex_set(void *m, int64_t new_val);`
 - `void    pion_mutex_set_and_unlock(void *m, int64_t new_val);` (stores `new_val`, releases the lock, then drops the old value, so its destructor runs outside the lock;
   aborts when the calling thread does not hold `m`)

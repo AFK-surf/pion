@@ -353,6 +353,7 @@ int32_t  pion_chan_try_drain(void *ch, void *dst_arr, int64_t max_n);
 void     pion_chan_close(void *ch);
 void*    pion_mutex_new(int64_t init_val, int32_t val_is_obj);
 int64_t  pion_mutex_lock(void *m);
+int32_t  pion_mutex_try_lock(void *m, int64_t *out_val); /* 1 = locked, 0 = held elsewhere, -1 = held by the caller's tid */
 void     pion_mutex_set(void *m, int64_t new_val);
 void     pion_mutex_set_and_unlock(void *m, int64_t new_val);
 void     pion_mutex_unlock(void *m);
