@@ -134,7 +134,8 @@ pub fn pkg_rest_ok(r : PkgRest) -> Bool { r.ok && skipped_ok(r.cr.pkg.files) }
 fn pkg_rest_skips(r : PkgRest, d : Decl) -> Bool {
   match d {
     DFn(fd) => pkg_rest_skips_fn(r, fd)
-    DImpl(id) => impl_decl_is_generic(id)
+    DExternFn(ed) if ed.has_body => pkg_rest_skips_span(r, ed.span)
+    DImpl(id) => id.type_params.length() > 0
     DConst(_) => true
     DTrait(_) => true
     _ => r.only is Some(_)
@@ -142,13 +143,18 @@ fn pkg_rest_skips(r : PkgRest, d : Decl) -> Bool {
 }
 
 ///|
+fn pkg_rest_skips_span(r : PkgRest, sp0 : Span) -> Bool {
+  match r.only {
+    Some(sp) if sp.line == sp0.line && sp.col == sp0.col => { r.met = true; false }
+    Some(_) => true
+    None => r.done.length() > 0 && r.done.contains(span_key(sp0))
+  }
+}
+
+///|
 fn pkg_rest_skips_fn(r : PkgRest, fd : FnDecl) -> Bool {
   if fd.type_params.length() > 0 { return true }
-  match r.only {
-    Some(sp) if sp.line == fd.span.line && sp.col == fd.span.col => { r.met = true; false }
-    Some(_) => true
-    None => r.done.length() > 0 && r.done.contains(span_key(fd.span))
-  }
+  pkg_rest_skips_span(r, fd.span)
 }
 
 ///|
@@ -170,33 +176,40 @@ fn pkg_rest_need(r : PkgRest, paths : Array[String]) -> Unit {
 }
 
 ///|
-/// The body of `fd` is needed.
-fn pkg_rest_need_fn(r : PkgRest, fd : FnDecl) -> Unit {
-  if fd.type_params.length() > 0 { return }
-  match r.index.get(fd.span.file) {
+/// The body at `sp` is needed.
+fn pkg_rest_need_span(r : PkgRest, sp : Span) -> Unit {
+  match r.index.get(sp.file) {
     Some(i) if !r.have[i] => {
-      let key = span_key(fd.span)
+      let key = span_key(sp)
       if r.done.contains(key) { return }
       r.done.set(key, true)
       let now = Array::make(r.have.length(), false)
       now[i] = true
-      r.only = Some(fd.span)
+      r.only = Some(sp)
       r.met = false
       pkg_rest_check(r, now)
       r.only = None
-      if !r.met { pkg_rest_need(r, [fd.span.file]) }
+      if !r.met { pkg_rest_need(r, [sp.file]) }
     }
     _ => ()
   }
 }
 
 ///|
+/// The body of `fd` is needed.
+fn pkg_rest_need_fn(r : PkgRest, fd : FnDecl) -> Unit {
+  if fd.type_params.length() > 0 { return }
+  pkg_rest_need_span(r, fd.span)
+}
+
+///|
 fn pkg_rest_check(r : PkgRest, now : Array[Bool]) -> Unit {
   let tc = r.cr.tc
   let embeds = tc.embed_reqs.length()
+  let lates = tc.late_decls
   // Every generic body has been checked: what the uses so far ask for is settled.
   tc.eq_uses.truncate(0)
   tc.generic_call_sites.truncate(0)
   let _ = tc_check_pass3_and_finish(r.cr.pkg, tc, now, false, false, None, Map([]), [], false, true, rest=Some(r))
-  if tc.diagnostics.length() > 0 || tc.fn_facts.missing || tc.embed_reqs.length() != embeds { r.ok = false }
+  if tc.diagnostics.length() > 0 || tc.fn_facts.missing || tc.embed_reqs.length() != embeds || tc.late_decls != lates { r.ok = false }
 }
