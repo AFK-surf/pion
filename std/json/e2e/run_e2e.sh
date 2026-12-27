@@ -243,7 +243,7 @@ fi
 
 # --- 2) across packages -------------------------------------------------------
 # Every package directory of sections 2 and 3, made by one mkdir.
-mkdir -p "$W/xp/lib" "$W/xp/b" "$W/xp/c" "$W/xp/app/src" "$W/xp/tiny" "$W/xp/tapp/src" \
+mkdir -p "$W/xp/aaa" "$W/xp/lib" "$W/xp/b" "$W/xp/c" "$W/xp/app/src" "$W/xp/tiny" "$W/xp/tapp/src" \
   "$W/xp/dlib" "$W/xp/dapp/src" "$W/xp/dstub/src" "$W/xp/alt" "$W/xp/plib" "$W/xp/papp/src" \
   "$W/xp/alt2" "$W/xp/qlib" "$W/xp/qlibapp/src" "$W/xp/glib" "$W/xp/glibapp/src" \
   "$W/xp/trlib" "$W/xp/trmid" "$W/xp/trapp/src" \
@@ -282,7 +282,36 @@ write_toml() {
     for d in "$@"; do printf '%s = { path = "../%s" }\n' "$d" "$d"; done
   } > "$W/xp/$name/pion.toml"
 }
-write_toml lib
+# `lib` depends on `aaa`, which no file imports and which comes before json and
+# fmt. Its traits give `Int` and `String` methods with the names of the codecs;
+# derived code means the ones of json and fmt.
+put "$W/xp/aaa/pion.toml" <<'EOF'
+[package]
+name = "aaa"
+version = "0.1.0"
+EOF
+put "$W/xp/aaa/aaa.pion" <<'EOF'
+pub trait Put { fn write_json(self : Self, sb : StringBuilder) -> Unit }
+impl Put for Int { fn write_json(self : Int, sb : StringBuilder) -> Unit { sb.write_string("aaa") } }
+impl Put for String { fn write_json(self : String, sb : StringBuilder) -> Unit { sb.write_string("aaa") } }
+pub trait Say { fn show(mut self : Self, sb : StringBuilder) -> Unit }
+impl Say for Int { fn show(mut self : Int, sb : StringBuilder) -> Unit { sb.write_string("aaa") } }
+impl Say for String { fn show(mut self : String, sb : StringBuilder) -> Unit { sb.write_string("aaa") } }
+pub trait Take { fn read_json(n : Int) -> Self }
+impl Take for Int { fn read_json(n : Int) -> Int { n } }
+pub trait Take2 { fn read_json(n : Int) -> Self }
+impl Take2 for Int { fn read_json(n : Int) -> Int { n } }
+EOF
+put "$W/xp/lib/pion.toml" <<'EOF'
+[package]
+name = "lib"
+version = "0.1.0"
+
+[dependencies]
+aaa = { path = "../aaa" }
+json = { std = true }
+fmt = { std = true }
+EOF
 put "$W/xp/lib/lib.pion" <<'EOF'
 import "json"
 import "fmt"

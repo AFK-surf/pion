@@ -893,6 +893,7 @@ bench "bench name" {
     `ImmArray[E]` has the JSON form and the errors of `Array[E]`: it is decoded as one, whose buffer `take_imm` then hands over.
     The field's codec is called by name (`v.write_json(sb)`, `E::read_json(r)`), so a type with hand-written inherent methods of the derived signatures, `fn E::write_json(self : E, sb : StringBuilder) -> Unit` and `fn E::read_json(r : <alias>::Reader) -> Result[E, <alias>::DecodeError]`, is a field type of any derived one, which uses those methods;
     without the two impls such a type still cannot be passed where a `WriteJson` / `FromJson` bound is required (the provider's functions for `Option[E]`, `Array[E]`, `ImmArray[E]` and `Map[String, E]` with an argument-free `E` have one).
+    Where another trait, of any package in the program, gives the type a method with the name of a codec too, the provider's is called.
     `Float`, `Bytes` / `ImmBytes` / `BytesView` / `ImmBytesView`, `FixedArray`, `Map` with non-`String` keys, functions and `dyn` values are `E_DERIVE_UNSUPPORTED` under `#derive(Json)` (fix-it: the representable alternative);
     `#derive(Show)` takes every type that has `Show`.
   - **JSON shape**: an object with the fields in declaration order;
