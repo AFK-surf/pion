@@ -48,6 +48,11 @@ import PionProofs.WaveAA3Drops
 import PionProofs.WaveAA2InlineRc
 import PionProofs.WaveAA1Wasm
 import PionProofs.BorrowCertProofs
+import PionProofs.SemDataRace
+import PionProofs.SemExpose
+import PionProofs.SemExternTrace
+import PionProofs.SemFailKinds
+import PionProofs.SemInsertionSort
 
 #print axioms PionProofs.CodecP.pack_unpack_roundtrip
 #print axioms PionProofs.CodecP.pack_rejects_invalid
@@ -1040,3 +1045,99 @@ import PionProofs.BorrowCertProofs
 #print axioms PionProofs.RegionCert.reg_link_store_no_outward_escape
 #print axioms PionProofs.RegionCert.reg_link_store_no_inward_alias
 #print axioms PionProofs.RegionCert.reg_replace_with_linear_conservation
+#print axioms PionLean.Sem.Examples.frac_read_and_write_example
+#print axioms PionLean.Sem.Examples.racyWrites_can_race
+#print axioms PionLean.Sem.Examples.racyWrites_cannot_verify
+#print axioms PionLean.Sem.Examples.newlock_spec
+#print axioms PionLean.Sem.Examples.acquire_spec
+#print axioms PionLean.Sem.Examples.release_spec
+#print axioms PionLean.Sem.Examples.isLock_proofmode_no_unfold
+#print axioms PionLean.Sem.Examples.spawn_spec
+#print axioms PionLean.Sem.Examples.join_spec
+#print axioms PionLean.Sem.Examples.worker1_wp
+#print axioms PionLean.Sem.Examples.worker2_wp
+#print axioms PionLean.Sem.Examples.twoThreadCounter_wp
+#print axioms PionLean.Sem.Examples.twoThreadCounter_adequate
+#print axioms PionLean.Sem.Examples.racyExposedWrites_can_race
+#print axioms PionLean.Sem.Examples.racyExposedWrites_cannot_verify
+#print axioms PionLean.Sem.Examples.exposedReadTwice_can_differ
+#print axioms PionLean.Sem.Examples.exposedReadTwice_cannot_prove_equal
+#print axioms PionLean.Sem.Examples.exposeSiblingProg_wp
+#print axioms PionLean.Sem.Examples.bufReadFirstByte_wp
+#print axioms PionLean.Sem.Examples.bufReadFirstByte_adequate
+#print axioms PionLean.Sem.Examples.extRef_can_return_new_loc
+#print axioms PionLean.Sem.Examples.extRef_cannot_prove_same_loc
+#print axioms PionLean.Sem.Examples.extRef_twp
+#print axioms PionLean.Sem.Examples.lendBufWriteRead_wp
+#print axioms PionLean.Sem.Examples.lendBufWriteRead_adequate
+#print axioms PionLean.Sem.Examples.lendBufConcurrentRead_can_stick
+#print axioms PionLean.Sem.Examples.lendBufConcurrentRead_cannot_verify
+#print axioms PionLean.Sem.Examples.unexposedExtArg_can_stick
+#print axioms PionLean.Sem.Examples.unexposedExtArg_cannot_verify
+#print axioms PionLean.Sem.Examples.exposeBuf16_can_return_same_loc
+#print axioms PionLean.Sem.Examples.exposeBuf16_cannot_prove_ne_buf
+#print axioms PionLean.Sem.Examples.lendMemcpyProg_wp
+#print axioms PionLean.Sem.Examples.lendMemcpyProg_adequate
+#print axioms PionLean.Sem.Examples.readClockTwice_can_differ
+#print axioms PionLean.Sem.Examples.readClockTwice_cannot_prove_equal
+#print axioms PionLean.Sem.Examples.nestedExtCallback_can_trace_ABBA
+#print axioms PionLean.Sem.Examples.nestedExtCallback_trace_wp
+#print axioms PionLean.Sem.Examples.nestedExtCallback_trace_adequate
+#print axioms PionLean.Sem.Examples.callbackMutatesUnexposed_can_return_2
+#print axioms PionLean.Sem.Examples.callbackMutatesUnexposed_cannot_prove_1
+#print axioms PionLean.Sem.Examples.syncCallbackUsesCallerResource_wp
+#print axioms PionLean.Sem.Examples.syncCallbackUsesCallerResource_adequate
+#print axioms PionLean.Sem.Examples.registerUnlinkedCb_can_stick
+#print axioms PionLean.Sem.Examples.registerUnlinkedCb_cannot_verify
+#print axioms PionLean.Sem.Examples.userdataCallback_wp
+#print axioms PionLean.Sem.Examples.userdataCallback_adequate
+#print axioms PionLean.Sem.Examples.appendLog_trace_wp
+#print axioms PionLean.Sem.Examples.appendLog_trace_adequate
+#print axioms PionLean.Sem.Examples.panic_ne_ub
+#print axioms PionLean.Sem.Examples.divI32_zero_is_ub
+#print axioms PionLean.Sem.Examples.divI32_min_neg_one_is_ub
+#print axioms PionLean.Sem.Examples.remI32_min_neg_one_is_ub
+#print axioms PionLean.Sem.ubE_stuck
+#print axioms PionLean.Sem.panicE_not_stuck
+#print axioms PionLean.Sem.Examples.safe_div_42_6
+#print axioms PionLean.Sem.Examples.maybePanicProg_wp
+#print axioms PionLean.Sem.Examples.maybePanicProg_not_stuck
+#print axioms PionLean.Sem.Examples.maybePanicProg_cannot_twp
+#print axioms PionLean.Sem.Examples.countdownLoop_twp
+#print axioms PionLean.Sem.Examples.countdownLoop_total_adequate
+#print axioms PionLean.Sem.Examples.countdownLoop_terminates_with_0
+#print axioms PionLean.Sem.Examples.countdownLoop_extendedGF_adequate
+#print axioms PionLean.Sem.Examples.arrLen_twp
+#print axioms PionLean.Sem.Examples.arrGet_twp
+#print axioms PionLean.Sem.Examples.arrSwap_twp
+#print axioms PionLean.Sem.Examples.insertion_sort_inner_twp
+#print axioms PionLean.Sem.Examples.insertion_sort_twp
+#print axioms PionLean.Sem.Examples.insertion_sort_twp_framed
+#print axioms PionLean.Sem.Examples.insertion_sort_adequate
+#print axioms PionLean.Sem.Examples.lendReadWrite_noopReturn_reachable
+#print axioms PionLean.Sem.Examples.lendReadWrite_badInitialShape_stuck
+#print axioms PionLean.Sem.Examples.lendFalseAsTrue_stuck
+#print axioms PionLean.Sem.wp_cas_exposed
+#print axioms PionLean.Sem.instAtomicChoose
+#print axioms PionLean.Sem.Examples.casExposed_matchExpected_illegalDesired_stuck
+#print axioms PionLean.Sem.Examples.anyThreadCallback_can_interleave
+#print axioms PionLean.Sem.Examples.extNoRet_can_invoke_syncCallback
+#print axioms PionLean.Sem.Examples.chooseM_two_outcomes_reachable
+#print axioms PionLean.Sem.Examples.chooseM_unsat_stuck
+#print axioms PionLean.Sem.Examples.chooseM_pion_step_twp
+#print axioms PionLean.Sem.Examples.chooseM_pion_step_wp
+#print axioms PionLean.Sem.pion_init_empty
+#print axioms PionLean.Sem.pion_adequate
+#print axioms PionLean.Sem.pion_trace_invariant_adequacy
+#print axioms PionLean.Sem.pion_result_of_wp
+#print axioms PionLean.Sem.pion_not_stuck_of_wp
+#print axioms PionLean.Sem.pion_total_adequate
+#print axioms PionLean.Sem.pion_terminates_with_result
+#print axioms PionLean.Sem.wp_extDriver
+#print axioms PionLean.Sem.wp_registerCb_anyThread
+#print axioms PionLean.Sem.wp_extNoRet_fupd
+#print axioms PionLean.Sem.wp_extNoRet_cb_fupd
+#print axioms PionLean.Sem.twp_choose
+#print axioms PionLean.Sem.wp_choose
+#print axioms PionLean.Sem.twpM_choose
+#print axioms PionLean.Sem.wpM_choose

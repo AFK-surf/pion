@@ -1747,6 +1747,15 @@ Types are classified as **Forbidden** (`World`, `Ptr`, `Scope`, `Channel`, `Mute
 
 `pionc extract-lean` (§5.5) translates the `#verify` closure of a checked workspace into Lean 4 on top of `Aeneas.Std` and the thin `PionLean` library (`lean/`, Lean `v4.36.0`, Aeneas `2e3d448828`). Ordinary compilation never runs it and gains no syntax for it.
 
+- **Heap semantics library** (`lean/PionLean/Sem.lean` and `lean/PionLean/Sem/`): an operational semantics of Pion with a heap, threads, external calls and callbacks, over Aeneas interaction trees, with an Iris program logic on top.
+  `pionc extract-lean` does not generate code for it yet, and `lean/PionLean.lean` does not import it: a proof that needs it imports `PionLean.Sem`.
+  - `Value` holds the first-order heap values and the `Codec` between them and Lean types; `Lang` the steps of a program.
+    A plain read or write takes two steps, so two threads racing on one cell can reach a stuck state; undefined behaviour is stuck, while a panic records `.abort` and is not.
+  - `Logic` holds the partial and total weakest preconditions (`WP`, `TWP`) and their rules, `Tactics` the typed heap operations and the `pion_bind` / `pion_step` tactics.
+  - `Adequacy` turns a proof into a statement without Iris: no undefined behaviour in any execution, an invariant of the external call trace at every reachable state, or termination with a result.
+  - Memory given to C is `expose`d for good (C may change it at any time from then on) or lent for one call (`lend`).
+    What the model trusts about C is listed at the top of `Lang.lean`.
+  - Examples, including programs that must not verify, are `tests/lean/proofs/Sem*.lean`; `CheckAxioms.lean` lists their theorems.
 - **Closure.** Every `#verify` function, method and `impl` method (non-`#verify_opaque`) of the extracted packages, plus everything they reach: called `#verify` functions (any package), `#verify impl` dictionaries passed for trait bounds, the structs / enums / traits / constants they mention, and called `#verify_opaque` / `extern "C"` functions (as axioms only).
 - **Pion-LLBC** (`compiler/src/core/llbc.pion`): a structured IR built from the AST and the ResolvedInfo side tables.
   Pure expression trees (literals, variables, wrapping arithmetic, comparisons, field / tuple reads, constructors) and monadic steps (calls, `/ % << >>`, indexing, `?`, `mut` arguments) are separated in strict left-to-right order (a pure operand is copied when a later operand may write it);
