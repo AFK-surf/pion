@@ -17794,3 +17794,214 @@ test "return if and return match keep noescape sret slots off phi" {
     assert_true(!ft.contains("$pion_box"), mode + " rb_tuple must not box tuple:\n" + ft)
   }
 }
+
+///|
+test "l_ret_pair_at boundary cases and returning-dest sentinel" {
+  let empty_blk = LBlock::{ stmts: [], tail: None }
+  let res_ty = TResult(TInt, TString)
+  let if_s = LSIf(l_bool(true), empty_blk, empty_blk, "d_if", res_ty)
+  let if_empty_d = LSIf(l_bool(true), empty_blk, empty_blk, "", res_ty)
+  let m_s = LSMatch(l_unit(), TUnit, [], "d_m", res_ty)
+  let ret_if = LSReturn(LVar("d_if", TResult(TInt, TString)))
+  let ret_m = LSReturn(LVar("d_m", TResult(TInt, TString)))
+  let ret_empty = LSReturn(LVar("", res_ty))
+  let ret_other = LSReturn(LVar("other", res_ty))
+  let ret_lit = LSReturn(LLit("int", "1", TInt))
+  let let_s = LSLet("d_if", res_ty, l_unit())
+  // Hits: LSIf and LSMatch paired with matching LSReturn(LVar).
+  match l_ret_pair_at([if_s, ret_if], 0, 2) {
+    Some((d, t, rty)) => assert_true(d == "d_if" && ty_compat_eq(t, res_ty) && ty_compat_eq(rty, res_ty), "LSIf hit mismatch")
+    None => assert_true(false, "expected LSIf pair hit")
+  }
+  match l_ret_pair_at([let_s, m_s, ret_m], 1, 3) {
+    Some((d, t, rty)) => assert_true(d == "d_m" && ty_compat_eq(t, res_ty) && ty_compat_eq(rty, res_ty), "LSMatch hit mismatch")
+    None => assert_true(false, "expected LSMatch pair hit")
+  }
+  // Misses: empty dest, name mismatch, non-LVar return, non-branch producer, non-return consumer, bounds.
+  assert_true(l_ret_pair_at([if_empty_d, ret_empty], 0, 2) is None, "empty dest must miss")
+  assert_true(l_ret_pair_at([if_s, ret_other], 0, 2) is None, "name mismatch must miss")
+  assert_true(l_ret_pair_at([if_s, ret_lit], 0, 2) is None, "non-LVar return must miss")
+  assert_true(l_ret_pair_at([let_s, ret_if], 0, 2) is None, "non-branch producer must miss")
+  assert_true(l_ret_pair_at([if_s, let_s], 0, 2) is None, "non-return consumer must miss")
+  assert_true(l_ret_pair_at([if_s, ret_if], -1, 2) is None, "negative index must miss")
+  assert_true(l_ret_pair_at([if_s, ret_if], 0, 1) is None, "limit boundary must miss")
+  assert_true(l_ret_pair_at([if_s, ret_if], 1, 5) is None, "oversized limit must miss")
+  // Sentinel propagation: `copy_ret=true` marks `"!" + dest` for LSIf/LSMatch return pairs and forward tail.
+  let s_src =
+    #|pub fn sent_pair(go : Bool, c : Bool) -> Result[Int, String] {
+    #|  if go {
+    #|    return if c {
+    #|      let ok_v = Ok(1)
+    #|      ok_v
+    #|    } else {
+    #|      let err_v = Err("e")
+    #|      err_v
+    #|    }
+    #|  }
+    #|  Err("skip")
+    #|}
+    #|pub fn sent_match_pair(go : Bool, c : Bool) -> Result[Int, String] {
+    #|  if go {
+    #|    return match c {
+    #|      true => {
+    #|        let ok_v = Ok(2)
+    #|        ok_v
+    #|      }
+    #|      false => {
+    #|        let err_v = Err("m")
+    #|        err_v
+    #|      }
+    #|    }
+    #|  }
+    #|  Err("skip")
+    #|}
+    #|pub fn sent_forward(c : Bool) -> Result[Int, String] {
+    #|  let r = if c {
+    #|    let ok_v : Result[Int, String] = Ok(3)
+    #|    ok_v
+    #|  } else {
+    #|    let err_v : Result[Int, String] = Err("f")
+    #|    err_v
+    #|  }
+    #|  r
+    #|}
+  let cr = check_source_files_full("ret_pair_sent", ["rps.pion"], [s_src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let lg = pir_lg_new(cr.tc, false)
+  let g = qbe_new(cr.tc, false, false)
+  let find_fn = fn(nm : String) -> LFnDef {
+    for k in cr.tc.fns.keys() {
+      if k == nm || k.ends_with("::" + nm) {
+        match cr.tc.fns.get(k) {
+          Some(fi) => return lg_lower_fn(lg, cr.tc, "fn:" + k, nm, fi)
+          None => ()
+        }
+      }
+    }
+    panic("missing fn " + nm)
+  }
+  let fp = find_fn("sent_pair")
+  let pair_dest = match fp.body.stmts[0] {
+    LSIf(_, tb, _, _, _) => match l_ret_pair_at(tb.stmts, 0, tb.stmts.length()) { Some((d, _, _)) => d; None => "" }
+    _ => ""
+  }
+  assert_true(pair_dest.length() > 0, "sent_pair must lower to LSIf+LSReturn pair")
+  let aggs_pair = pir_collect_noescape_local_aggs(g, lg, fp.body, Map([]), true, ret_ty=fp.ret_ty)
+  assert_true(aggs_pair.contains("!" + pair_dest), "sent_pair must mark !" + pair_dest)
+  let aggs_pair_noret = pir_collect_noescape_local_aggs(g, lg, fp.body, Map([]), false, ret_ty=fp.ret_ty)
+  assert_true(!aggs_pair_noret.contains("!" + pair_dest), "copy_ret=false must not mark !" + pair_dest)
+  let fm = find_fn("sent_match_pair")
+  let match_dest = match fm.body.stmts[0] {
+    LSIf(_, tb, _, _, _) => match l_ret_pair_at(tb.stmts, 0, tb.stmts.length()) { Some((d, _, _)) => d; None => "" }
+    _ => ""
+  }
+  assert_true(match_dest.length() > 0, "sent_match_pair must lower to LSMatch+LSReturn pair")
+  let aggs_match = pir_collect_noescape_local_aggs(g, lg, fm.body, Map([]), true, ret_ty=fm.ret_ty)
+  assert_true(aggs_match.contains("!" + match_dest), "sent_match_pair must mark !" + match_dest)
+  let ff = find_fn("sent_forward")
+  let fwd_dest = match ff.body.tail { Some(LVar(v, _)) => v; _ => "" }
+  assert_true(fwd_dest.length() > 0, "sent_forward must have tail LVar")
+  let aggs_fwd = pir_collect_noescape_local_aggs(g, lg, ff.body, Map([]), true, ret_ty=ff.ret_ty)
+  assert_true(aggs_fwd.contains("!" + fwd_dest), "sent_forward must mark !" + fwd_dest)
+  let aggs_fwd_noret = pir_collect_noescape_local_aggs(g, lg, ff.body, Map([]), false, ret_ty=ff.ret_ty)
+  assert_true(!aggs_fwd_noret.contains("!" + fwd_dest), "copy_ret=false must not mark !" + fwd_dest)
+}
+
+///|
+test "returning-dest sentinel ignores duplicate defs across branches and closures" {
+  let src =
+    #|pub fn sib_same_dest(c : Bool, c2 : Bool) -> Result[Int, String] {
+    #|  if c {
+    #|    let x : Result[Int, String] = if c2 { Ok(1) } else { Err("a") }
+    #|    let _ = x
+    #|    return Err("done")
+    #|  } else {
+    #|    let x : Result[Int, String] = if c2 {
+    #|      let o : Result[Int, String] = Ok(2)
+    #|      o
+    #|    } else {
+    #|      let e : Result[Int, String] = Err("b")
+    #|      e
+    #|    }
+    #|    x
+    #|  }
+    #|}
+    #|pub fn lock_same_dest(c : Bool, c2 : Bool, m : Mutex[Int]) -> Result[Int, String] {
+    #|  if c {
+    #|    let r : Result[Int, String] = if c2 {
+    #|      let o : Result[Int, String] = Ok(1)
+    #|      o
+    #|    } else {
+    #|      let e : Result[Int, String] = Err("e")
+    #|      e
+    #|    }
+    #|    return r
+    #|  }
+    #|  let v = m.with_lock(fn(n : Int) -> Int {
+    #|    let r = if n > 0 {
+    #|      return if n > 1 { 10 } else { 20 }
+    #|    } else {
+    #|      0
+    #|    }
+    #|    r
+    #|  })
+    #|  Ok(v)
+    #|}
+  let cr = check_source_files_full("ret_pair_dup", ["rpd.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, false, "").ssa
+  let fsib = pir_test_extract_fn_ssa(ssa, "_fn_sib_same_dest(")
+  assert_true(fsib.length() > 0 && fsib.contains("%__sret"), "sib_same_dest must emit sret SSA:\n" + fsib)
+  let flock = pir_test_extract_fn_ssa(ssa, "_fn_lock_same_dest(")
+  assert_true(flock.length() > 0 && flock.contains("%__sret"), "lock_same_dest must emit sret SSA:\n" + flock)
+  // Synthetic duplicate-dest LBlock: sibling non-returning LSIf and returning pair share `dest = "x"`.
+  let res_ty = TResult(TInt, TString)
+  let ok_blk = LBlock::{ stmts: [LSLet("o", res_ty, LCtor("Result", "Ok", [LLit("int", "1", TInt)], res_ty))], tail: Some(LVar("o", res_ty)) }
+  let err_blk = LBlock::{ stmts: [LSLet("e", res_ty, LCtor("Result", "Err", [LLit("string", "e", TString)], res_ty))], tail: Some(LVar("e", res_ty)) }
+  let ret_if = LSIf(LVar("c2", TBool), ok_blk, err_blk, "x", res_ty)
+  let nonret_if = LSIf(LVar("c2", TBool), LBlock::{ stmts: [], tail: Some(LCtor("Result", "Ok", [LLit("int", "2", TInt)], res_ty)) }, err_blk, "x", res_ty)
+  let dup_blk = LBlock::{
+    stmts: [
+      LSIf(LVar("c", TBool), LBlock::{ stmts: [nonret_if], tail: Some(LCtor("Result", "Err", [LLit("string", "d", TString)], res_ty)) }, LBlock::{ stmts: [ret_if, LSReturn(LVar("x", res_ty))], tail: None }, "", TUnit),
+    ],
+    tail: None,
+  }
+  let lg = pir_lg_new(cr.tc, false)
+  let g = qbe_new(cr.tc, false, false)
+  let aggs_sib = pir_collect_noescape_local_aggs(g, lg, dup_blk, Map([]), true, ret_ty=res_ty)
+  assert_true(!aggs_sib.contains("!x"), "duplicate sibling dest x must not set !x")
+  // Synthetic closure-colliding LBlock: LClosure defines `dest = "r"` matching outer returning pair `dest = "r"`.
+  let clo_blk = LBlock::{ stmts: [LSIf(LVar("c2", TBool), LBlock::{ stmts: [], tail: Some(LLit("int", "1", TInt)) }, LBlock::{ stmts: [], tail: Some(LLit("int", "2", TInt)) }, "r", TInt)], tail: Some(LVar("r", TInt)) }
+  let clo_call = LSCall("cv", TInt, CBuiltin("Pion.Mutex.with_lock"), [AVal(LVar("m", TInt)), AVal(LClosure([("n", TInt)], TInt, [], clo_blk, EMPTY_SPAN, TInt))], [], false, EMPTY_SPAN)
+  let clo_outer = LBlock::{
+    stmts: [
+      clo_call,
+      LSIf(LVar("c", TBool), ok_blk, err_blk, "r", res_ty),
+      LSReturn(LVar("r", res_ty)),
+    ],
+    tail: None,
+  }
+  let aggs_clo = pir_collect_noescape_local_aggs(g, lg, clo_outer, Map([]), true, ret_ty=res_ty)
+  assert_true(!aggs_clo.contains("!r"), "closure-colliding dest r must not set !r")
+}
+
+///|
+test "returning-dest sentinel skipped inside inlined closure body" {
+  let cr = check_source_files_full("ret_pair_inl", ["rpi.pion"], ["pub fn dummy() -> Int { 0 }"])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let g = qbe_new(cr.tc, false, false)
+  let f = LFnDef::{
+    key: "inl", pkg: "ret_pair_inl", lean_name: "inl", type_params: [], bounds: [], eq_tparams: [],
+    params: [], ret_ty: TInt, body: LBlock::{ stmts: [], tail: None }, var_tys: Map([]), var_spans: Map([]), callees: [], has_debug_assert: false,
+  }
+  let pe = pir_new_emit(g, lg_new([]), f, false, false, Map([]), Map([]), Map([]), Map([]), Map([]), EMPTY_SPAN, [])
+  pe.noescape_local_aggs = Map([("!r", true)])
+  pe.ssa_vals.set("c", "%c")
+  g.inline_ret_lbl = "@inline_end"
+  pir_push_rc_scope(pe)
+  qbe_emit_lbl(g, "@start")
+  let blk = LBlock::{ stmts: [], tail: Some(LLit("int", "1", TInt)) }
+  pir_emit_stmt(pe, LSIf(LVar("c", TBool), blk, blk, "r", TInt))
+  pir_emit_stmt(pe, LSMatch(LVar("c", TBool), TBool, [LArm::{ pat: LPWild, body: blk }], "r", TInt))
+  pir_pop_rc_scope_skip(pe, [])
+}
