@@ -17039,7 +17039,195 @@ static void test_panic_hook(void) {
     panic_hook_case("cleared", 3, "", "pion panic at hook_file.pion:77: hook_msg\n");
     printf("[PASS] pion_set_panic_hook: (msg, file, line), oob text and extremes, NULL args, nested panic, NULL clears; SIGABRT\n");
 }
+
+static void expect_len_panic_fork(const char *name, void (*fn)(void)) {
+    int errp[2];
+    assert(pipe(errp) == 0);
+    fflush(stdout);
+    fflush(stderr);
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        close(errp[0]);
+        if (dup2(errp[1], 2) < 0) _exit(90);
+        close(errp[1]);
+        fn();
+        _exit(0);
+    }
+    close(errp[1]);
+    char ebuf[512];
+    panic_hook_read_all(errp[0], ebuf, sizeof(ebuf));
+    int st = 0;
+    pid_t w;
+    while ((w = waitpid(pid, &st, 0)) < 0 && errno == EINTR) {}
+    assert(w == pid);
+    if (!(WIFSIGNALED(st) && WTERMSIG(st) == SIGABRT) || !strstr(ebuf, "exceeds maximum")) {
+        fprintf(stderr, "FAIL %s: status=0x%x stderr='%s'\n", name, st, ebuf);
+        exit(1);
+    }
+}
+
+static void case_join_sep_overflow(void) {
+    struct { int64_t len; char data[8]; } fake_sep = { (int64_t)0x30000000LL, "s" };
+    int64_t elems[4] = { 0, 0, 0, 0 };
+    PionArray fake_arr = { 4, 4, 0, 8, elems };
+    (void)pion_arr_join(&fake_arr, &fake_sep);
+}
+
+static void case_join_elem_overflow(void) {
+    struct { int64_t len; char data[8]; } fake_a = { (int64_t)0x40000000LL, "a" };
+    struct { int64_t len; char data[8]; } fake_b = { (int64_t)0x40000000LL, "b" };
+    int64_t elems[2] = { (int64_t)(uintptr_t)&fake_a, (int64_t)(uintptr_t)&fake_b };
+    PionArray fake_arr = { 2, 2, 0, 8, elems };
+    (void)pion_arr_join(&fake_arr, NULL);
+}
+
+static void case_join_sep_plus_elem_overflow(void) {
+    struct { int64_t len; char data[8]; } fake_a = { (int64_t)0x40000000LL, "a" };
+    struct { int64_t len; char data[8]; } fake_b = { (int64_t)0x3FFFFFEFLL, "b" };
+    void *sep = pion_str_from_cstr("ab", 2);
+    int64_t elems[2] = { (int64_t)(uintptr_t)&fake_a, (int64_t)(uintptr_t)&fake_b };
+    PionArray fake_arr = { 2, 2, 0, 8, elems };
+    (void)pion_arr_join(&fake_arr, sep);
+}
+
+static void case_replace_grow_overflow(void) {
+    void *s = pion_str_from_cstr("aa", 2);
+    void *from = pion_str_from_cstr("a", 1);
+    struct { int64_t len; char data[8]; } fake_to = { (int64_t)0x40000000LL, "x" };
+    (void)pion_str_replace(s, from, &fake_to);
+}
+
+static void case_replace_single_overflow(void) {
+    void *s = pion_str_from_cstr("a", 1);
+    void *from = pion_str_from_cstr("a", 1);
+    struct { int64_t len; char data[8]; } fake_to = { (int64_t)0x7FFFFFF0LL, "x" };
+    (void)pion_str_replace(s, from, &fake_to);
+}
+
+static void case_replace_src_len_overflow(void) {
+    struct { int64_t len; char data[8]; } fake_s = { (int64_t)0x7FFFFFF0LL, "a" };
+    void *from = pion_str_from_cstr("a", 1);
+    void *to = pion_str_from_cstr("b", 1);
+    (void)pion_str_replace(&fake_s, from, to);
+}
 #endif
+
+static void assert_str_eq_cstr_dec(void *got, const char *want) {
+    void *exp = pion_str_from_cstr(want, -1);
+    assert(pion_str_eq(got, exp) == 1);
+    pion_rc_dec(got);
+    pion_rc_dec(exp);
+}
+
+static void test_join_replace_presum(void) {
+    void *empty = pion_str_from_cstr("", 0);
+    void *comma = pion_str_from_cstr(",", 1);
+    void *sep = pion_str_from_cstr("--", 2);
+    void *s_hi = pion_str_from_cstr("hi", 2);
+    void *s_a = pion_str_from_cstr("a", 1);
+    void *s_b = pion_str_from_cstr("b", 1);
+
+    /* pion_arr_join: NULL, empty, single element (NULL, empty, non-empty zero-copy) */
+    assert(pion_arr_join(NULL, sep) == empty);
+    void *a = pion_arr_new(4, 1);
+    assert(pion_arr_join(a, sep) == empty);
+
+    pion_arr_push(a, 0);
+    assert(pion_arr_join(a, sep) == empty);
+    pion_arr_clear(a);
+
+    pion_arr_push(a, (int64_t)(uintptr_t)empty);
+    assert(pion_arr_join(a, sep) == empty);
+    pion_arr_clear(a);
+
+    pion_arr_push(a, (int64_t)(uintptr_t)s_hi);
+    void *j_one = pion_arr_join(a, sep);
+    assert(j_one == s_hi);
+    pion_rc_dec(j_one);
+
+    /* multi-element with NULL elements, empty/NULL sep, total==0, total==1 */
+    pion_arr_push(a, 0);
+    pion_arr_push(a, (int64_t)(uintptr_t)s_b);
+    assert_str_eq_cstr_dec(pion_arr_join(a, sep), "hi----b");
+    assert_str_eq_cstr_dec(pion_arr_join(a, empty), "hib");
+    assert_str_eq_cstr_dec(pion_arr_join(a, NULL), "hib");
+
+    pion_arr_clear(a);
+    pion_arr_push(a, 0);
+    pion_arr_push(a, (int64_t)(uintptr_t)empty);
+    assert(pion_arr_join(a, empty) == empty);
+    assert(pion_arr_join(a, NULL) == empty);
+    assert_str_eq_cstr_dec(pion_arr_join(a, comma), ",");
+
+    pion_arr_clear(a);
+    pion_arr_push(a, 0);
+    pion_arr_push(a, (int64_t)(uintptr_t)s_a);
+    assert_str_eq_cstr_dec(pion_arr_join(a, empty), "a");
+
+    pion_arr_clear(a);
+    pion_arr_push(a, (int64_t)(uintptr_t)s_a);
+    pion_arr_push(a, 0);
+    assert_str_eq_cstr_dec(pion_arr_join(a, comma), "a,");
+
+    pion_rc_dec(a);
+
+    /* pion_str_replace: NULL, no-match, single/multi, shorter/equal/longer, empty/NULL to, full, overlap, self */
+    assert(pion_str_replace(NULL, s_a, s_b) == empty);
+    void *src = pion_str_from_cstr("ababa", 5);
+    void *r_null_from = pion_str_replace(src, NULL, s_b);
+    assert(r_null_from == src);
+    pion_rc_dec(r_null_from);
+    void *r_miss = pion_str_replace(src, comma, s_b);
+    assert(r_miss == src);
+    pion_rc_dec(r_miss);
+    void *p_bab = pion_str_from_cstr("bab", 3);
+    assert_str_eq_cstr_dec(pion_str_replace(src, p_bab, s_b), "aba");
+    void *p_ab = pion_str_from_cstr("ab", 2);
+    void *p_xy = pion_str_from_cstr("XY", 2);
+    void *p_xyz = pion_str_from_cstr("XYZ", 3);
+    void *p_x = pion_str_from_cstr("X", 1);
+    assert_str_eq_cstr_dec(pion_str_replace(src, p_ab, p_x), "XXa");
+    assert_str_eq_cstr_dec(pion_str_replace(src, p_ab, p_xy), "XYXYa");
+    assert_str_eq_cstr_dec(pion_str_replace(src, p_ab, p_xyz), "XYZXYZa");
+    assert_str_eq_cstr_dec(pion_str_replace(src, p_ab, empty), "a");
+    assert_str_eq_cstr_dec(pion_str_replace(src, p_ab, NULL), "a");
+    assert(pion_str_replace(s_a, s_a, empty) == empty);
+    assert(pion_str_replace(s_a, s_a, NULL) == empty);
+    assert_str_eq_cstr_dec(pion_str_replace(s_a, s_a, p_xyz), "XYZ");
+    void *aaa = pion_str_from_cstr("aaa", 3);
+    void *aa = pion_str_from_cstr("aa", 2);
+    assert_str_eq_cstr_dec(pion_str_replace(aaa, aa, s_b), "ba");
+    void *aaaa = pion_str_from_cstr("aaaa", 4);
+    assert_str_eq_cstr_dec(pion_str_replace(aaaa, aa, s_b), "bb");
+    assert_str_eq_cstr_dec(pion_str_replace(src, s_a, src), "ababababababababa");
+
+    pion_rc_dec(p_bab);
+    pion_rc_dec(aaaa);
+    pion_rc_dec(aa);
+    pion_rc_dec(aaa);
+    pion_rc_dec(p_x);
+    pion_rc_dec(p_xyz);
+    pion_rc_dec(p_xy);
+    pion_rc_dec(p_ab);
+    pion_rc_dec(src);
+    pion_rc_dec(s_b);
+    pion_rc_dec(s_a);
+    pion_rc_dec(s_hi);
+    pion_rc_dec(sep);
+    pion_rc_dec(comma);
+    pion_rc_dec(empty);
+
+#ifndef _WIN32
+    expect_len_panic_fork("join_sep_overflow", case_join_sep_overflow);
+    expect_len_panic_fork("join_elem_overflow", case_join_elem_overflow);
+    expect_len_panic_fork("join_sep_plus_elem_overflow", case_join_sep_plus_elem_overflow);
+    expect_len_panic_fork("replace_grow_overflow", case_replace_grow_overflow);
+    expect_len_panic_fork("replace_single_overflow", case_replace_single_overflow);
+    expect_len_panic_fork("replace_src_len_overflow", case_replace_src_len_overflow);
+#endif
+    printf("[PASS] join_replace_presum\n");
+}
 
 static void test_immortal_str_hdr(void *obj, int64_t expected_len, unsigned char expected_byte) {
     assert(obj != NULL);
@@ -17728,6 +17916,7 @@ int main(int argc, char **argv) {
     test_mt_trim_unlocked_syscalls_stress();
     test_mt_slab_trim_adversarial_stress();
     test_budget_counters_stub();
+    test_join_replace_presum();
 #ifndef _WIN32
     test_print_line_single_write();
     test_panic_hook();
