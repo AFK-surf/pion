@@ -137,9 +137,17 @@ cat <<'EOF' > "$WIN_CSTUB_PAR_WS/par_lib/csrc/c1.c"
 int32_t par_c1(void) { return PAR_BASE + 1; }
 EOF
 cat <<'EOF' > "$WIN_CSTUB_PAR_WS/par_lib/csrc/c2.c"
+#include <pthread.h>
 #include <stdint.h>
 #include "par_hdr.h"
-int32_t par_c2(void) { return PAR_BASE + 2; }
+static _Thread_local int32_t own = 1;
+static void *run(void *out) { own = 2; *(int32_t *)out = PAR_BASE + own; return NULL; }
+int32_t par_c2(void) {
+  pthread_t t;
+  int32_t got = 0;
+  if (pthread_create(&t, NULL, run, &got) != 0 || pthread_join(t, NULL) != 0) return -1;
+  return own == 1 ? got : -1;
+}
 EOF
 cat <<'EOF' > "$WIN_CSTUB_PAR_WS/par_lib/csrc/p1.cpp"
 #include <cstdint>
@@ -149,7 +157,10 @@ EOF
 cat <<'EOF' > "$WIN_CSTUB_PAR_WS/par_lib/csrc/p2.cpp"
 #include <cstdint>
 #include "par_hdr.h"
-extern "C" int32_t par_p2(void) { return PAR_BASE + 4; }
+struct Thrown { int32_t n; };
+extern "C" int32_t par_p2(void) {
+  try { throw Thrown{4}; } catch (const Thrown &t) { return PAR_BASE + t.n; }
+}
 EOF
 cat <<'EOF' > "$WIN_CSTUB_PAR_WS/par_lib/pion.toml"
 [package]
@@ -158,6 +169,7 @@ version = "0.1.0"
 
 [link]
 c_sources = ["csrc/c1.c", "csrc/c2.c", "csrc/p1.cpp", "csrc/p2.cpp"]
+libs = ["pthread"]
 EOF
 cat <<'EOF' > "$WIN_CSTUB_PAR_WS/par_lib/src/lib.pion"
 extern "C" fn par_c1() -> Int = "par_c1"
@@ -212,6 +224,12 @@ if grep -q "(local:" "$TMP_DIR/win_cstub_par_1.trace"; then
   cat "$TMP_DIR/win_cstub_par_1.trace" >&2
   exit 1
 fi
+# Its thread and its C++ exception come with it: nobody has the DLLs of MinGW but who has MinGW.
+"$PIONC" diag deps --allow-system "$TMP_DIR/win_cstub_par_1.exe" >"$TMP_DIR/win_cstub_par_deps.out" 2>&1 || {
+  echo "FAIL: WIN_CSTUB_PAR program needs a DLL that is not the system's:" >&2
+  cat "$TMP_DIR/win_cstub_par_deps.out" >&2
+  exit 1
+}
 WIN_PAR_CS_OBJS_1="$(count_cstub_objects "$WIN_CSTUB_PAR_CAS")"
 if [ "$WIN_PAR_CS_OBJS_1" != "5" ]; then
   echo "FAIL: WIN_CSTUB_PAR cold expected 5 cstub_*.o, got $WIN_PAR_CS_OBJS_1" >&2

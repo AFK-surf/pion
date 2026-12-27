@@ -375,9 +375,120 @@ fn drv_flag_names_missing_dir(world : World, flag : String, sdk : String) -> Boo
 }
 
 ///|
+/// What this process knows already of `drv_win_static_rt`, by the question asked:
+/// every link and the key of every link want it.
+let DRV_WIN_STATIC_RT_MEMO : Mutex[Map[String, Bool]] = Mutex::new(Map::new())
+
+///|
+/// Whether a MinGW link takes the compiler's own libraries, those that the driver
+/// adds by itself, from the static ones (`drv_push_gnu_link_tail`): the program
+/// then starts on a machine without that compiler. Else GCC before 16, whose
+/// thread-locals go through `libwinpthread-1.dll`, has every program need that (the
+/// runtime has some), and C++ needs `libstdc++-6.dll` and `libgcc_s_seh-1.dll`, or
+/// `libc++.dll` and `libunwind.dll`.
+///
+/// Not with Zig, whose own libraries are static anyway, nor with `-static`, which
+/// says it of all libraries, nor with `-shared-libgcc`, by which a package asks for
+/// the DLLs, nor with a compiler without a static `libpthread.a`, whose links would
+/// fail. Only the driver knows where that lies, and it looks below the sysroot. It
+/// is asked once: the path goes to `<cache>/ccver/` and counts for as long as the
+/// file is there. Whoever has none is asked by each process, and so is a program
+/// that runs the compiler (`env gcc`), since it does not tell which one that is.
+fn drv_win_static_rt(
+  world : World,
+  cache_dir : String,
+  qbe_target : String,
+  sysroot : String,
+  driver : String,
+  opts : DrvLinkOpts,
+) -> Bool {
+  if !drv_target_is_windows(qbe_target) ||
+    drv_is_zig_cc(world, driver) ||
+    drv_is_windows_msvc_cc(world, qbe_target, driver) {
+    return false
+  }
+  let argv = drv_cc_head(world, qbe_target, driver, opts.has_cxx)
+  for flag in ["-shared-libgcc", "-static"] {
+    if argv.contains(flag) || opts.flags.contains(flag) {
+      return false
+    }
+  }
+  let runs_another = argv.length() > 1 && !drv_starts_with(argv[1], "-")
+  argv.extend(drv_target_cc_flags(world, qbe_target, sysroot))
+  let tag = "win-libpthread-v1|" +
+    drv_join_char(argv, "\u{1f}") +
+    "|lp=" +
+    drv_env_str(world, "LIBRARY_PATH") +
+    "|gep=" +
+    drv_env_str(world, "GCC_EXEC_PREFIX")
+  let asked = tag + "|path=" + drv_env_str(world, "PATH")
+  match DRV_WIN_STATIC_RT_MEMO.with_lock(fn(m : Map[String, Bool]) -> Option[Bool] { m.get(asked) }) {
+    Some(known) => return known
+    None => ()
+  }
+  let exe = argv[0]
+  let disk_path = if runs_another {
+    ""
+  } else {
+    drv_cstub_cc_version_disk_key_tagged(world, cache_dir, exe, tag)
+  }
+  let is_lib = fn(p : String) -> Bool { drv_has_path_sep(p) && fs_exists(world, p) && !fs_is_dir(world, p) }
+  let mut has = match drv_ccver_disk_read(world, disk_path) {
+    Some(lib) => is_lib(lib)
+    None => false
+  }
+  if !has {
+    argv.push("-print-file-name=libpthread.a")
+    // A driver that does not find the file says its name again, without a path.
+    let (rc, out) = drv_exec_env(argv, "", 3)
+    let lib = drv_trim_ws(out)
+    has = rc == 0 && is_lib(lib)
+    if has {
+      drv_ccver_disk_write(world, cache_dir, exe, tag, disk_path, lib)
+    }
+  }
+  let answer = has
+  DRV_WIN_STATIC_RT_MEMO.with_lock(fn(m : Map[String, Bool]) -> Unit { m.set(asked, answer) })
+  has
+}
+
+///|
+/// Appends the packages' `libs`. With `win_static_rt` (`drv_win_static_rt`) those
+/// that are the compiler's own come from the static ones as well, or they would
+/// ask for the DLLs before the tail can say otherwise; all others are looked for
+/// as ever, their import library first.
+fn drv_push_link_libs(
+  argv : Array[String],
+  libs : Array[String],
+  driver : String,
+  is_win_msvc : Bool,
+  win_static_rt : Bool,
+) -> Unit {
+  for lib in libs {
+    if is_win_msvc {
+      if lib != "m" && lib != "pthread" {
+        argv.push(if drv_is_clang_cl_driver(driver) { lib + ".lib" } else { "-l" + lib })
+      }
+    } else if win_static_rt && (lib == "pthread" || lib == "winpthread" || drv_is_cxx_lib(lib)) {
+      argv.push("-Wl,-Bstatic")
+      argv.push("-l" + lib)
+      argv.push("-Wl,-Bdynamic")
+    } else {
+      argv.push("-l" + lib)
+    }
+  }
+}
+
+///|
 /// Appends the GNU-style (non-Apple, non-MSVC) tail: user flags, runtime
 /// archive rescan, libm, and platform default libraries (`-lws2_32` with
 /// optional 16 MB Windows stack reserve for executables, or `-lpthread`).
+/// With `win_static_rt` (`drv_win_static_rt`) a MinGW link ends in `-Bstatic`:
+/// what the driver adds by itself comes behind all of this, so that is said to
+/// its libraries alone. `-lgcc_s` names the DLL even then, hence `-static-libgcc`.
+/// `-static-libstdc++` goes, wherever it stands: with it the driver puts
+/// `-Bstatic -lstdc++ -Bdynamic` behind all of this, and the DLL of winpthreads,
+/// which comes next, is back.
 fn drv_push_gnu_link_tail(
   world : World,
   argv : Array[String],
@@ -386,6 +497,7 @@ fn drv_push_gnu_link_tail(
   rt_is_archive : Bool,
   opts : DrvLinkOpts,
   win_stack_reserve : Bool,
+  win_static_rt~ : Bool = false,
 ) -> Unit {
   let is_apple = drv_target_is_apple(qbe_target)
   let sdk = if is_apple { drv_link_sdk(world, argv, opts.flags) } else { "" }
@@ -405,6 +517,14 @@ fn drv_push_gnu_link_tail(
         // MinGW-w64 defaults the main thread to a 1 MB stack (macOS/Linux: 8 MB);
         // deep recursion (e.g. self-hosting 43K lines) needs 16 MB.
         argv.push("-Wl,--stack,16777216")
+      }
+      if win_static_rt {
+        let mut i = 0
+        while i < argv.length() {
+          if argv[i] == "-static-libstdc++" { let _ = argv.remove(i) } else { i = i + 1 }
+        }
+        argv.push("-static-libgcc")
+        argv.push("-Wl,-Bstatic")
       }
     } else if !drv_target_is_android(qbe_target) && !drv_target_is_ohos(qbe_target) {
       argv.push("-lpthread")
@@ -780,6 +900,7 @@ fn drv_build_cc_link_argv(
   has_objc_stubs_small : Bool,
   has_reproducible : Bool,
   oso_prefix : String,
+  win_static_rt~ : Bool = false,
 ) -> (Array[String], String) {
   let ld_argv : Array[String] = drv_cc_head(world, qbe_target, driver, opts.has_cxx)
   let tflags = drv_target_cc_flags(world, qbe_target, sysroot)
@@ -861,18 +982,7 @@ fn drv_build_cc_link_argv(
   if drv_link_wants_gnu_hash(qbe_target, opts.flags) {
     ld_argv.push("-Wl,--hash-style=gnu")
   }
-  let mut li = 0
-  while li < opts.libs.length() {
-    let lib = opts.libs[li]
-    if !is_win_msvc || (lib != "m" && lib != "pthread") {
-      if is_win_msvc && drv_is_clang_cl_driver(driver) {
-        ld_argv.push(lib + ".lib")
-      } else {
-        ld_argv.push("-l" + lib)
-      }
-    }
-    li = li + 1
-  }
+  drv_push_link_libs(ld_argv, opts.libs, driver, is_win_msvc, win_static_rt)
   if is_win_msvc {
     let t_flags = drv_win_msvc_link_flags(
       world,
@@ -885,7 +995,7 @@ fn drv_build_cc_link_argv(
     if prov_path != "" { t_flags.push("-Wl,/INCLUDE:pion_prov_anchor") }
     drv_push_msvc_link_tail(ld_argv, driver, t_flags, final_bin)
   } else {
-    drv_push_gnu_link_tail(world, ld_argv, qbe_target, rt_lib, drv_file_is_archive(world, rt_lib), opts, true)
+    drv_push_gnu_link_tail(world, ld_argv, qbe_target, rt_lib, drv_file_is_archive(world, rt_lib), opts, true, win_static_rt=win_static_rt)
     ld_argv.push("-o")
     ld_argv.push(final_bin)
   }
@@ -910,6 +1020,7 @@ fn drv_build_shared_link_argv(
   has_objc_stubs_small : Bool,
   has_reproducible : Bool,
   oso_prefix : String,
+  win_static_rt~ : Bool = false,
 ) -> (Array[String], String) {
   let ld_argv : Array[String] = drv_cc_head(world, qbe_target, driver, opts.has_cxx)
   if drv_is_zig_cc(world, driver) {
@@ -1003,18 +1114,7 @@ fn drv_build_shared_link_argv(
       fwi = fwi + 1
     }
   }
-  let mut li = 0
-  while li < opts.libs.length() {
-    let lib = opts.libs[li]
-    if !is_win_msvc || (lib != "m" && lib != "pthread") {
-      if is_win_msvc && drv_is_clang_cl_driver(driver) {
-        ld_argv.push(lib + ".lib")
-      } else {
-        ld_argv.push("-l" + lib)
-      }
-    }
-    li = li + 1
-  }
+  drv_push_link_libs(ld_argv, opts.libs, driver, is_win_msvc, win_static_rt)
   if is_win_msvc {
     let t_flags = drv_win_msvc_link_flags(
       world,
@@ -1027,7 +1127,7 @@ fn drv_build_shared_link_argv(
     if prov_path != "" { t_flags.push("-Wl,/INCLUDE:pion_prov_anchor") }
     drv_push_msvc_link_tail(ld_argv, driver, t_flags, out_path)
   } else {
-    drv_push_gnu_link_tail(world, ld_argv, qbe_target, rt_lib, drv_file_is_archive(world, rt_lib), opts, false)
+    drv_push_gnu_link_tail(world, ld_argv, qbe_target, rt_lib, drv_file_is_archive(world, rt_lib), opts, false, win_static_rt=win_static_rt)
     ld_argv.push("-o")
     ld_argv.push(out_path)
   }

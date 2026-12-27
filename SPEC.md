@@ -4280,6 +4280,13 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
     The CAS link key records that rescan under a stable placeholder for the runtime path (the runtime's content, archive or object, is keyed on its own).
     Linux ELF links default to a content-derived `-Wl,--build-id=sha1` for fast image identity and symbol lookup.
     Windows MinGW links disable PE timestamps with `-Wl,--no-insert-timestamp` (Zig already omits them), and MSVC ABI links use `/Brepro` and `/PDBALTPATH:%_PDB%` to omit the directory from embedded PDB paths.
+    Windows MinGW links end in `-static-libgcc -Wl,-Bstatic`, so that the libraries which the driver adds by itself are its static ones and the program starts on a machine without that compiler.
+    Otherwise every program needs `libwinpthread-1.dll` with GCC before 16, whose thread-locals go through it (the runtime has some), and C++ needs `libstdc++-6.dll` and `libgcc_s_seh-1.dll` (with llvm-mingw `libc++.dll` and `libunwind.dll`).
+    In `libs`, `pthread`, `winpthread`, `stdc++` and `c++` are linked in the same way (`-Wl,-Bstatic -l<lib> -Wl,-Bdynamic`);
+    every other library is still looked for as an import library first, and `flags` stay as written.
+    Only `-static-libstdc++` goes, in `flags` and `CXX`: it asks for nothing more, and with it the driver would take the DLL of winpthreads again.
+    These words are left out for Zig, whose own libraries are static anyway, with `-static` in `flags` or the driver, which says it of all libraries, with `-shared-libgcc` there (C++ whose exceptions cross into a C++ DLL wants that), and for a driver without a static `libpthread.a`.
+    The driver is asked for the latter once (`-print-file-name=libpthread.a`), and the path it names is kept in `<cache>/ccver/` and counts for as long as the file is there.
     For macOS executables, `pionc build` passes `-final_output` to ld64 to set the ad-hoc identifier independently of the output basename and keeps the content-derived `LC_UUID` required by recent dyld.
     The default identifier is `pion.bin.<root_pkg>` using the CAS-safe package stem (up to 64 characters, unsafe characters replaced by underscores).
     `--sign-id <id>` overrides it with a nonempty ASCII identifier containing only letters, digits, dots, underscores and hyphens, with no leading hyphen.
