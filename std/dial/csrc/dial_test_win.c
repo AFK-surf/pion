@@ -111,6 +111,18 @@ void pion_dial_test_close(int32_t fd) {
     if (fd >= 0) closesocket((SOCKET)(uintptr_t)(uint32_t)fd);
 }
 
+/* A thread that gets no processor until its attempt has an answer and the
+ * fallback delay is over. */
+static void hold_thread(int64_t s) {
+    fd_set w, e;
+    FD_ZERO(&w);
+    FD_ZERO(&e);
+    FD_SET((SOCKET)s, &w);
+    FD_SET((SOCKET)s, &e);
+    (void)select(0, NULL, &w, &e, NULL);
+    Sleep(DIAL_FALLBACK_MS + 50);
+}
+
 int64_t pion_dial_test_connect_spec(const char *spec, int32_t timeout_ms, int32_t *err, int32_t *started) {
     wsa_init();
     DialTarget t[16];
@@ -123,6 +135,10 @@ int64_t pion_dial_test_connect_spec(const char *spec, int32_t timeout_ms, int32_
     for (char *tok = strtok_s(buf, ",", &save); tok && n < 16; tok = strtok_s(NULL, ",", &save)) {
         res[n] = NULL;
         memset(&t[n], 0, sizeof(t[n]));
+        if (strncmp(tok, "held@", 5) == 0) {
+            t[n].begun = hold_thread;
+            tok += 5;
+        }
         if (strcmp(tok, "bh") == 0) {
             t[n].blackhole = 1;
             t[n].family = AF_INET;

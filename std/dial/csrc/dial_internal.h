@@ -40,13 +40,16 @@ void pion_dial_local_listener_close(int64_t listener_handle);
 /* At most this many connects in flight at once. */
 #define DIAL_MAX_INFLIGHT 8
 
-/* One address to try. `blackhole` (tests only): an attempt that never
- * completes (a listening socket stands in for a connect whose SYN is lost). */
+/* One address to try. Tests only: `blackhole`, an attempt that never completes
+ * (a listening socket stands in for a connect whose SYN is lost), and `begun`,
+ * called with the socket right after its attempt began: there a test keeps the
+ * dialling thread from going on. */
 typedef struct {
     const void *addr; /* struct sockaddr * */
     int addr_len;
     int family;
     int blackhole;
+    void (*begun)(int64_t fd);
 } DialTarget;
 
 /* Outcome of pion_dial_connect_targets. */
@@ -66,7 +69,10 @@ int64_t pion_dial_now_us(void);
 /* Connects to the first of `t` (already ordered) that answers, starting the
  * next one DIAL_FALLBACK_MS after the previous or as soon as one fails, every
  * attempt bounded only by `deadline_us` (pion_dial_now_us() time; 0 = none).
- * No attempt starts at or after the deadline. Returns the connected socket
+ * No attempt starts at or after the deadline. The clock alone decides nothing:
+ * the attempts in flight are asked before the next one starts and before the
+ * dial times out, since one may have connected while this thread was held up.
+ * Returns the connected socket
  * (blocking, TCP_NODELAY for TCP, close-on-exec / non-inheritable; every other
  * attempt closed) or -1 with `r` filled: every target failed -> `err` is the
  * first target's error, even when the last failure arrived after the

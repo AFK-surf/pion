@@ -17,6 +17,7 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -124,8 +125,17 @@ void pion_dial_test_close(int32_t fd) {
     if (fd >= 0) close(fd);
 }
 
+/* A thread that gets no processor until its attempt has an answer and the
+ * fallback delay is over. */
+static void hold_thread(int64_t fd) {
+    struct pollfd p = {(int)fd, POLLOUT, 0};
+    (void)poll(&p, 1, -1);
+    (void)poll(NULL, 0, DIAL_FALLBACK_MS + 50);
+}
+
 /* `spec`: comma-separated targets, each `bh` (a black hole), `ip:port` or
- * `[ip6]:port`, tried in the given order (no interleaving). Returns the
+ * `[ip6]:port`, tried in the given order (no interleaving); `held@` before an
+ * address holds the thread up right after that attempt began. Returns the
  * socket, -2 on timeout, -1 on failure; `*err` the first failure's errno. */
 int64_t pion_dial_test_connect_spec(const char *spec, int32_t timeout_ms, int32_t *err, int32_t *started) {
     DialTarget t[16];
@@ -137,6 +147,10 @@ int64_t pion_dial_test_connect_spec(const char *spec, int32_t timeout_ms, int32_
     for (char *tok = strtok(buf, ","); tok && n < 16; tok = strtok(NULL, ",")) {
         res[n] = NULL;
         memset(&t[n], 0, sizeof(t[n]));
+        if (strncmp(tok, "held@", 5) == 0) {
+            t[n].begun = hold_thread;
+            tok += 5;
+        }
         if (strcmp(tok, "bh") == 0) {
             t[n].blackhole = 1;
             t[n].family = AF_INET;

@@ -6,6 +6,12 @@
 # before the client falls back to 127.0.0.1, on every connection. So on
 # Windows a listener binds both loopback addresses, ::1 and 127.0.0.1, on one
 # port; elsewhere it binds 127.0.0.1 only, as before. Never a wildcard address.
+#
+# A client that dials a name with two addresses may connect to both: when the
+# first has not answered for a while it tries the second beside it, takes
+# whichever is up first and closes the other (Happy Eyeballs, RFC 8305). The
+# tests count connections, so where there are two addresses accept() passes over
+# one that is closed before its client, which speaks first in TLS, said anything.
 import select
 import socket
 import sys
@@ -27,12 +33,28 @@ class LoopbackListener:
         return self.socks[0].getsockname()
 
     def accept(self):
-        ready, _, _ = select.select(self.socks, [], [], self.timeout)
-        if not ready:
-            raise socket.timeout("timed out")
-        c, a = ready[0].accept()
-        c.setblocking(True)
-        return c, a
+        while True:
+            ready, _, _ = select.select(self.socks, [], [], self.timeout)
+            if not ready:
+                raise socket.timeout("timed out")
+            c, a = ready[0].accept()
+            c.setblocking(True)
+            if len(self.socks) == 1 or self._says_something(c):
+                return c, a
+            c.close()
+            print("loopback: passed over a connection from port %d, closed before its first byte" % a[1], file=sys.stderr, flush=True)
+
+    def _says_something(self, c):
+        try:
+            c.settimeout(self.timeout)
+            said = c.recv(1, socket.MSG_PEEK)
+            c.settimeout(None)
+            return said != b""
+        except socket.timeout:
+            c.close()
+            raise
+        except OSError:  # reset
+            return False
 
     def close(self):
         for s in self.socks:
