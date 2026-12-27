@@ -10,8 +10,10 @@
 #include <math.h>
 
 /* Cold, size-optimized and without unwind entries, as in pion_rt.c. */
-#if defined(__clang__)
+#if defined(__clang__) && (__clang_major__ >= 16 || defined(__APPLE__))
 #define PION_MATH_FN __attribute__((minsize, nouwtable))
+#elif defined(__clang__)
+#define PION_MATH_FN __attribute__((minsize))
 #else
 #define PION_MATH_FN __attribute__((optimize("Os")))
 #endif

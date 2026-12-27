@@ -20,7 +20,7 @@ import garden_patch
 LIMIT = garden_patch.LIMIT
 TARGETS = ("arm64_apple", "amd64_apple", "amd64_sysv", "amd64_win", "arm64_win",
            "arm64", "rv64", "ios_arm64", "ios_sim_arm64", "android_arm64",
-           "android_x64", "wasm32")
+           "android_x64", "ohos_arm64", "ohos_x64", "wasm32")
 LINKERS = ("bfd", "lld", "mold", "ld64", "link", "lld-link")
 SHA = r"[0-9a-f]{64}"
 REV = r"[0-9a-f]{40}|" + SHA

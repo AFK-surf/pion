@@ -245,7 +245,7 @@ Run `pionc --help` or `pionc docs cli` for every flag.
 
 ## Targets, Standard Library & Ecosystem
 
-- **Targets**: macOS (`arm64_apple`, `amd64_apple`), Linux (`amd64_sysv`, `arm64`, `rv64`), Windows (`amd64_win`, `arm64_win`), iOS (`ios_arm64`, `ios_sim_arm64`), Android (`android_arm64`, `android_x64`), and Web (`wasm32` + `runtime/pion_wasm_rt_web.mjs` + `--wasm-plugin`).
+- **Targets**: macOS (`arm64_apple`, `amd64_apple`), Linux (`amd64_sysv`, `arm64`, `rv64`), Windows (`amd64_win`, `arm64_win`), iOS (`ios_arm64`, `ios_sim_arm64`), Android (`android_arm64`, `android_x64`), HarmonyOS / OpenHarmony (`ohos_arm64`, `ohos_x64`), and Web (`wasm32` + `runtime/pion_wasm_rt_web.mjs` + `--wasm-plugin`).
 - **Standard library (`std/`)**: ships with `pionc` (`fs = { std = true }` in `pion.toml`, never pinned in `pion.lock`); `pionc docs std` lists the packages with these same summaries and `pionc docs fs::read_file` shows one signature.
   - `std/cmdtest`: End-to-end tests of command-line programs from `test "name" (w : World)` blocks.
   - `std/dial`: TCP and Unix-domain socket connections with a deadline.

@@ -99,10 +99,10 @@ extern char **environ;
 #endif
 #define PION_MINSIZE_OS
 #define PION_HOT
-/* C never unwinds: drop per-function unwind entries (Darwin arm64 emits 32 B of
- * __compact_unwind per function even with -fno-asynchronous-unwind-tables, ~8 KB
- * here). Backtraces (lldb, ASan/TSan) walk frame pointers, which arm64 always keeps. */
+/* C never unwinds: no per-function unwind entries (why, and since which clang: at the pop). */
+#if __clang_major__ >= 16 || defined(__APPLE__)
 #pragma clang attribute push (__attribute__((nouwtable)), apply_to = hasType(functionType))
+#endif
 #else
 /* GCC >= 12 x86_64 matches Clang minsize with optimize("Oz"); arm64 keeps Os. */
 #if defined(__GNUC__) && __GNUC__ >= 12 && defined(__x86_64__)
@@ -243,10 +243,10 @@ typedef struct PionOnceFrame { uint32_t *guard; struct PionOnceFrame *up; } Pion
 
 /* #thread_local slot; st: 0 unset, 1 initializing, 2 scalar, 3 object. */
 typedef struct PionTlSlot { uint64_t val; uint64_t st; } PionTlSlot;
-/* Lock-free hardware thread-pointer -> PionThreadTLS cache (Android arm64 .so
- * avoids Bionic's global-dynamic tlsdesc_resolver_dynamic on hot paths). */
+/* Lock-free hardware thread-pointer -> PionThreadTLS cache (Android arm64 .so avoids Bionic's
+ * global-dynamic tlsdesc_resolver_dynamic on hot paths, OpenHarmony's __emutls_get_address). */
 #ifndef PION_TP_CACHE
-#if defined(__ANDROID__) && defined(__aarch64__)
+#if (defined(__ANDROID__) || defined(__OHOS__)) && defined(__aarch64__)
 #define PION_TP_CACHE 1
 #else
 #define PION_TP_CACHE 0
@@ -438,7 +438,7 @@ static PION_NOINLINE PION_COLD PION_MINSIZE PION_SEC_BASE void pion_heap_uncharg
  * end, where Windows .pdata and .eh_frame lookups find the next function and
  * stack walks stop. The asm after do_abort() keeps that call from becoming a
  * tail jump, which would drop this frame. */
-static _Atomic(PionPanicHook) g_pion_panic_hook = NULL;
+static _Atomic(PionPanicHook) g_pion_panic_hook;
 
 PION_MINSIZE void pion_set_panic_hook(PionPanicHook hook) {
     atomic_store_explicit(&g_pion_panic_hook, hook, memory_order_release);
@@ -10376,7 +10376,11 @@ PION_IO_FN int32_t pion_tcp_read_nb(void *w_ptr, int32_t fd, void *sb_ptr, int32
 
 #endif /* !PION_RT_CORE_ONLY */
 
-#if defined(__clang__)
+/* Darwin arm64 emits 32 B of __compact_unwind per function even with
+ * -fno-asynchronous-unwind-tables, ~8 KB here. Backtraces (lldb, ASan/TSan) walk
+ * frame pointers, which arm64 always keeps. Clang takes `nouwtable` in this
+ * pragma since 16 (OpenHarmony's SDK ships 15). */
+#if defined(__clang__) && (__clang_major__ >= 16 || defined(__APPLE__))
 #pragma clang attribute pop
 #endif
 
