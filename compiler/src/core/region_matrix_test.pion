@@ -5,8 +5,8 @@
 // All 1,680 combinations of the tables below run, another 1,920 for how the object is
 // obtained and what it passes through first, 196 for where a closure is that returns it, and
 // 392 that call a closure which a function returned.
-// Not generated: other packages, `update` and `replace_with` callbacks, two nested locks
-// around one closure, more than one store, and an object that passes through two functions.
+// Not generated there: other packages, two nested locks around one closure, more than one store,
+// and an object that passes through two functions.
 
 /// Where the object comes from: name, expression, whether only the code in the lock can reach it.
 let RM_FROM : Array[(String, String, Bool)] = [
@@ -142,7 +142,7 @@ fn rm_accepted(cases : Array[RmCase], head~ : String = "") -> Array[String] {
     let (_, json, ds) = check_one(src.to_string())
     let bad : Map[Int, Bool] = Map::new()
     for d in ds {
-      assert(d.code == "E_NOT_SEND" && d.line >= first, json)
+      assert(d.code == "E_NOT_SEND" && d.line >= first, d.code + " in line " + d.line.to_string() + ": " + d.message + "\n" + json)
       bad.set((d.line - first) / 2, true)
     }
     if ds.length() == 0 { break }
@@ -172,9 +172,6 @@ fn rm_check_accepted(cases : Array[RmCase], head~ : String = "") -> Unit {
 fn rm_false_report(from : String, inside : Bool, call : String, returned : Bool, wrapped : Bool) -> Bool {
   // A function that gets a guarded value next to one from outside may store one in the other.
   if wrapped { return !inside }
-  // A parameter of a local closure, or a field, may be any function.
-  if call == "local" && returned { return true }
-  if call == "in a field" { return true }
   // The receiver may keep a closure that captures, or returns, a value from outside.
   returned && !inside && (call == "method" || call == "trait method")
 }
@@ -266,8 +263,7 @@ fn rm_got_false_report(from : String, store : String, pass : String, wrapped : B
   // Here a function value or `dyn` may be any, also one that returns top-level state.
   if store != "copy" { return true }
   // A copy counts as part of the guarded value, except in what a closure parameter refers to.
-  let by_value = from == "argument" || from == "function value" || from == "dyn method" || from == "new, function value" || from == "new, dyn method"
-  !(by_value && pass.ends_with("closure"))
+  !pass.ends_with("closure")
 }
 
 ///|
@@ -333,18 +329,14 @@ fn rm_held_cases(want : Bool, wrapped : Bool) -> (String, Array[RmCase]) {
           } else {
             "\n" + q + code + " }) }\n"
           },
-          false_report: want && !wrapped && rm_hold_hides(hold_name),
+          // Nobody may run a function that a call made once it may have part of the guarded value.
+          false_report: want && !wrapped && hold_name == "result of a function",
         })
       }
     }
   }
   (head, out)
 }
-
-///|
-/// Only the literal itself tells what a closure has. One in a field, in a container or returned
-/// by a function counts as any function: it can reach any object outside the lock, and keep any.
-fn rm_hold_hides(hold : String) -> Bool { hold != "argument" && hold != "closure" }
 
 ///|
 /// Where the function value `H`, the result of a function that captures its argument, is when it
@@ -399,6 +391,7 @@ fn rm_result_cases(want : Bool, wrapped : Bool) -> (String, Array[RmCase]) {
               } else {
                 "\n" + q + code + " }) }\n"
               },
+              // The function is one that a call made.
               false_report: want && !wrapped,
             })
           }
@@ -488,4 +481,221 @@ test "lock regions: generated programs that store in another object when they ru
   let accepted = rm_accepted(rm_again_cases(false))
   assert(accepted.length() == 0, "accepted:\n" + accepted.join("\n"))
   rm_check_accepted(rm_again_cases(true))
+}
+
+///|
+/// After `RM_HEAD`. Functions that run a function given to them, each with another array: a new
+/// one, one that they return, or a top-level or `#thread_local` one. The guarded value of the
+/// programs is a `Vp` named `v`, which holds a function of its own.
+let RN_HEAD : String =
+  #|struct Vp { mut a : Bag, mut b : Bag, mut put : (Array[Bag]) -> Unit, mut mk : () -> Bag, mut use : (Bag) -> Unit }
+  #|fn np() -> Vp { Vp::{ a: nb(), b: nb(), put: fn(_d) {}, mk: nb, use: fn(_b) {} } }
+  #|let LG : Array[Bag] = []
+  #|#thread_local let LT : Array[Bag] = []
+  #|fn collect(f : (Array[Bag]) -> Unit) -> Array[Bag] { let d : Array[Bag] = []; f(d); d }
+  #|fn feed_new(f : (Array[Bag]) -> Unit) -> Unit { f([]) }
+  #|fn feed_top(f : (Array[Bag]) -> Unit) -> Unit { f(LG) }
+  #|fn feed_tls(f : (Array[Bag]) -> Unit) -> Unit { f(LT) }
+  #|trait Feed { fn feed(self : Self, f : (Array[Bag]) -> Unit) -> Unit }
+  #|struct FeedNew { n : Int }
+  #|struct FeedTls { n : Int }
+  #|impl Feed for FeedNew { fn feed(self : FeedNew, f : (Array[Bag]) -> Unit) -> Unit { ignore(self.n); f([]) } }
+  #|impl Feed for FeedTls { fn feed(self : FeedTls, f : (Array[Bag]) -> Unit) -> Unit { ignore(self.n); f(LT) } }
+  #|fn feed_by[T : Feed](t : T, f : (Array[Bag]) -> Unit) -> Unit { t.feed(f) }
+  #|
+
+///|
+/// A `body` that starts with `!` takes the lock itself.
+fn rn_case(name : String, body : String, i : Int, false_report : Bool) -> RmCase {
+  let body = if body.starts_with("!") { body.slice(1, body.length()) } else { "g.with_lock(fn(v) { " + body + " })" }
+  RmCase::{ name, src: "\npub fn q" + i.to_string() + "(world : World, g : Mutex[Vp], o : Bag) -> Unit { " + body + "; ignore((world, o)) }\n", false_report }
+}
+
+///|
+/// Where the function is that puts a part `v.a` of the guarded value in the array it is given:
+/// name, code before, expression. `PUT` stands for its closure.
+let RN_FN : Array[(String, String, String)] = [
+  ("literal", "", "PUT"),
+  ("local", "let f = PUT; ", "f"),
+  ("field of a local", "let w = np(); w.put = PUT; ", "w.put"),
+  ("field of the value", "v.put = PUT; ", "v.put"),
+  ("field, set by another callback", "", "v.put"),
+  ("captures a variable that is set later", "let mut x = nb(); let f = fn(d : Array[Bag]) { d.push(x) }; x = v.a; ", "f"),
+]
+
+///|
+/// Who runs the function `FN` with which array, and what then happens to that: name, code, whether
+/// the part of the guarded value gets outside.
+let RN_RUN : Array[(String, String, Bool)] = [
+  ("outside array", "(FN)(o.kids)", true),
+  ("new array, taken out", "let c : Array[Bag] = []; (FN)(c); o.kids.push(c[0])", true),
+  ("array from a function, taken out", "o.kids.push(collect(FN)[0])", true),
+  ("array from a function, stored outside", "o.kids = collect(FN)", true),
+  ("top-level array", "feed_top(FN)", true),
+  ("thread-local array", "feed_tls(FN)", true),
+  ("thread-local array, trait", "feed_by(FeedTls::{ n: 1 }, FN)", true),
+  ("scope, outside array", "scope(world, fn(_s) { (FN)(o.kids) })", true),
+  ("scope, new array, taken out", "let c : Array[Bag] = []; scope(world, fn(_s) { (FN)(c) }); o.kids.push(c[0])", true),
+  ("new array", "let c : Array[Bag] = []; (FN)(c); ignore(c.length())", false),
+  ("new array, put in", "let c : Array[Bag] = []; (FN)(c); v.b.kids.push(c[0])", false),
+  ("array of the value", "(FN)(v.b.kids)", false),
+  ("array from a function", "ignore(collect(FN).length())", false),
+  ("array from a function, put in", "v.b.kids.push(collect(FN)[0])", false),
+  ("array that a function makes", "feed_new(FN)", false),
+  ("array that a function makes, trait", "feed_by(FeedNew::{ n: 1 }, FN)", false),
+  ("scope, array of the value", "scope(world, fn(_s) { (FN)(v.b.kids) })", false),
+  ("scope, new array, put in", "let c : Array[Bag] = []; scope(world, fn(_s) { (FN)(c) }); v.b.kids.push(c[0])", false),
+]
+
+///|
+/// The lock call around `BODY`.
+let RN_LOCK : Array[(String, String)] = [
+  ("with_lock", "g.with_lock(fn(v) { BODY })"),
+  ("update", "g.update(fn(v) { BODY; v })"),
+  ("replace_with", "ignore(g.replace_with(fn(v) { BODY; (v, 0) }))"),
+]
+
+///|
+/// Lock calls that hand on what `collect` returned: the call, what it hands on, code, whether that
+/// gets outside.
+let RN_HAND : Array[(String, String, String, Bool)] = [
+  ("replace_with", "array from a function, result", "o.kids = g.replace_with(fn(v) { BEFORE(v, collect(FN)) })", true),
+  ("replace_with", "array from a function, element of the result", "let l = g.replace_with(fn(v) { BEFORE(v, collect(FN)) }); o.kids.push(l[0])", true),
+  ("with_lock", "array from a function, result", "o.kids = g.with_lock(fn(v) { BEFOREcollect(FN) })", true),
+  ("replace_with", "array from a function, length as the result", "ignore(g.replace_with(fn(v) { BEFORE(v, collect(FN).length()) }))", false),
+  ("replace_with", "array from a function, in the new value", "ignore(g.replace_with(fn(v) { BEFORE(Vp::{ ..v, b: collect(FN)[0] }, 0) }))", false),
+  ("update", "array from a function, in the new value", "g.update(fn(v) { BEFOREVp::{ ..v, b: collect(FN)[0] } })", false),
+]
+
+///|
+/// Safe programs that are rejected all the same: to shorten.
+fn rn_false_report(from : String, run : String, lock : String) -> Bool {
+  let earlier = from == "field, set by another callback"
+  // A call that gets nothing but a closure does not show what it passes to it.
+  if run.contains("a function") && !earlier && from != "field of the value" { return true }
+  // What `np()` made counts as one object: a function that is put in there may be any that it made.
+  if from == "field of a local" { return true }
+  // `replace_with` takes no value back that a closure written in its callback has.
+  if lock == "replace_with" && !earlier && !from.starts_with("captures") { return true }
+  lock == "replace_with" && run.ends_with("in the new value")
+}
+
+///|
+/// The programs to accept (`want`) or to reject.
+fn rn_cases(want : Bool) -> Array[RmCase] {
+  let out : Array[RmCase] = []
+  let put = "fn(d : Array[Bag]) { d.push(v.a) }"
+  for f in RN_FN {
+    let (fn_name, before, form) = f
+    let first = if fn_name == "field, set by another callback" { "g.with_lock(fn(v) { v.put = " + put + " }); " } else { "" }
+    for run in RN_RUN {
+      if run.2 == want { continue }
+      for lock in RN_LOCK {
+        let code = first + lock.1.replace("BODY", before + run.1.replace("FN", form)).replace("PUT", put)
+        out.push(rn_case(fn_name + " | " + run.0 + " | " + lock.0, "!" + code, out.length(), want && rn_false_report(fn_name, run.0, lock.0)))
+      }
+    }
+    for hand in RN_HAND {
+      if hand.3 == want { continue }
+      let code = first + hand.2.replace("BEFORE", before).replace("FN", form).replace("PUT", put)
+      out.push(rn_case(fn_name + " | " + hand.1 + " | " + hand.0, "!" + code, out.length(), want && rn_false_report(fn_name, hand.1, hand.0)))
+    }
+  }
+  out
+}
+
+///|
+test "lock regions: generated programs that run a function on an array that gets outside" {
+  let accepted = rm_accepted(rn_cases(false), head=RN_HEAD)
+  assert(accepted.length() == 0, "accepted:\n" + accepted.join("\n"))
+}
+
+///|
+test "lock regions: generated programs that run a function on an array that stays inside" {
+  rm_check_accepted(rn_cases(true), head=RN_HEAD)
+}
+
+///|
+/// What the two variables of a closure are set to after it was written: name, the one that it
+/// stores in, the one that it stores, whether that shares the guarded value with the outside.
+let RN_PAIR : Array[(String, String, String, Bool)] = [
+  ("out", "o", "v.a", true),
+  ("out, top-level", "GI", "v.a", true),
+  ("in", "v.a", "o", true),
+  ("in, thread-local", "v.a", "TI", true),
+  ("in, from a function", "v.a", "getg()", true),
+  ("inside", "v.a", "v.b", false),
+  ("new, in", "v.a", "nb()", false),
+  ("into a new one", "nb()", "v.a", false),
+  ("outside", "o", "nb()", false),
+]
+
+///|
+/// What the closure does with them, `STORE`.
+let RN_STORE : Array[(String, String)] = [
+  ("push", "dst.kids.push(src)"),
+  ("field", "dst.m = src.m"),
+  ("function", "put(dst, src.m)"),
+]
+
+///|
+/// How the closure is run after `SET`.
+let RN_LATER : Array[(String, String)] = [
+  ("called", "let u = fn() { STORE }; SET; u()"),
+  ("scope", "let u = fn(_s : Scope) { STORE }; SET; scope(world, u)"),
+  ("in a scope", "let u = fn() { STORE }; SET; scope(world, fn(_s) { u() })"),
+  ("scope, before and after", "let u = fn(_s : Scope) { STORE }; scope(world, u); SET; scope(world, u)"),
+  ("scope, in a loop", "for i in 0..<2 { scope(world, fn(_s) { STORE }); SET; ignore(i) }"),
+  ("scope, in a scope", "scope(world, fn(_s) { let u = fn(_t : Scope) { STORE }; SET; scope(world, u) })"),
+  ("function", "let u = fn() { STORE }; SET; rep(u)"),
+  ("another lock", "let u = fn(_n : Int) { STORE }; SET; Mutex::new(0).with_lock(u)"),
+]
+
+///|
+fn rn_later_cases(want : Bool) -> Array[RmCase] {
+  let out : Array[RmCase] = []
+  for pair in RN_PAIR {
+    let (pair_name, dst, src, shares) = pair
+    if shares == want { continue }
+    for store in RN_STORE {
+      for later in RN_LATER {
+        let code = "let mut dst = nb(); let mut src = nb(); " + later.1.replace("STORE", store.1).replace("SET", "dst = " + dst + "; src = " + src)
+        out.push(rn_case(pair_name + " | " + store.0 + " | " + later.0, code, out.length(), false))
+      }
+    }
+  }
+  out
+}
+
+///|
+test "lock regions: generated programs that set the variables of a closure before it runs" {
+  let accepted = rm_accepted(rn_later_cases(false), head=RN_HEAD)
+  assert(accepted.length() == 0, "accepted:\n" + accepted.join("\n"))
+  rm_check_accepted(rn_later_cases(true), head=RN_HEAD)
+}
+
+///|
+test "lock regions: programs of v0.2.0 that share a guarded value past the lock" {
+  let put = "g.with_lock(fn(v) { v.put = fn(d) { d.push(v.b) } }); "
+  let cases : Array[RmCase] = []
+  for c in [
+    ("a closure given to scope takes the value out", "let mut to : Array[Bag] = []; let mut x = nb(); let u = fn(_s : Scope) { to.push(x) }; to = o.kids; x = v.a; scope(world, u)"),
+    ("a closure given to scope puts an outside object in", "let mut to = nb(); let mut x = nb(); let u = fn(_s : Scope) { to.kids.push(x) }; to = v.a; x = o; scope(world, u)"),
+    ("a scope in a loop", "let mut to : Array[Bag] = []; let mut x = nb(); for i in 0..<2 { scope(world, fn(_s) { to.push(x) }); to = o.kids; x = v.a; ignore(i) }"),
+    ("a function gives the guarded one a new array and returns it", "!" + put + "g.with_lock(fn(v) { let got = collect(v.put); o.kids.push(got[0]) })"),
+    ("the same, as the result of replace_with", "!" + put + "let got = g.replace_with(fn(v) { (v, collect(v.put)) }); o.kids.push(got[0])"),
+    ("a closure is given a function", "let h = fn(_x : Array[Int], k : (Array[Bag]) -> Unit) { o.kids.push(collect(k)[0]) }; h([], fn(d) { d.push(v.a) })"),
+    ("a function gives the guarded one a top-level array", "!" + put + "g.with_lock(fn(v) { feed_top(v.put) })"),
+    ("a function gives the guarded one a thread-local array", "!" + put + "g.with_lock(fn(v) { feed_tls(v.put) })"),
+    ("a generic function does", "!" + put + "g.with_lock(fn(v) { feed_by(FeedTls::{ n: 1 }, v.put) })"),
+    ("a closure is given a function and calls one that does", "let h = fn(_x : Array[Int], k : (Array[Bag]) -> Unit) { feed_tls(k) }; h([], fn(d) { d.push(v.a) })"),
+    ("a function from outside keeps what it returns", "!let m = Mutex::new(Vp::{ ..np(), mk: fn() { let x = nb(); LT.push(x); x } }); m.with_lock(fn(v) { v.b = (v.mk)() }); ignore(g)"),
+    ("a function from outside keeps what it is given", "!let m = Mutex::new(Vp::{ ..np(), use: fn(b) { LT.push(b) } }); m.with_lock(fn(v) { (v.use)(v.b) }); ignore(g)"),
+    // Two threads could change the object at once.
+    ("another thread is given the lock", "!g.with_lock(fn(v) { let h = fn(_x : Array[Int], k : (Array[Bag]) -> Unit) { o.kids.push(collect(k)[0]) }; h([], fn(d) { d.push(v.a) }) }); scope(world, fn(s) { spawn(s, fn() { g.with_lock(fn(v) { v.a.m.set(\"n\", 1) }) }); o.kids[0].m.clear() })"),
+  ] {
+    cases.push(rn_case(c.0, c.1, cases.length(), false))
+  }
+  let accepted = rm_accepted(cases, head=RN_HEAD)
+  assert(accepted.length() == 0, "accepted:\n" + accepted.join("\n"))
 }

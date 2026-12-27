@@ -1215,6 +1215,10 @@ bench "bench name" {
     - `Mutex::new(v)`, `m.set(v)`, `m.replace(v)` and `m.unlock(v)` accept `Send` values or a freshly constructed or explicitly moved uniquely owned value.
       A plain local binding of a mutable payload could retain an alias after the store and requires an explicit `move` when uniqueness is established.
       An unconstrained type parameter gets no exemption.
+      A function that gets into the mutex with such a value, written there or taken from a local, also by a pattern or out of a container, is called under the lock later, on any thread.
+      So it must not use mutable top-level state that is not `Send`, nor share a non-`Send` object with `#thread_local` state: neither keep there what it is given or returns, nor take from there what it returns, stores in what it is given, or passes to a function that it is given.
+      A function that it calls does this for it, also when that puts such an object in a `mut` argument.
+      `Mutex::new(Job::{ run: fn(b) { SEEN.push(b) } })` is rejected, and `fn(b) { COUNT.push(b.m.length()) }` in its place is legal.
     - `m.set(v)` stores `v` (deep-frozen): if the calling thread already holds `m` (via `m.lock()` or `m.with_lock(...)`), it updates the guarded value in place without re-locking;
       otherwise it acquires `m`, swaps in `v`, releases `m`, and drops the previous value outside the lock (so standalone `m.set(v)` is memory-safe and data-race-free, equivalent to `m.update(fn(_) { v })`).
       Inside `with_lock` / `update` / `replace_with` the callback keeps its own reference to the value it was given until it returns, so a `set` there (direct, through an alias or in a called function) never frees that value under it.
@@ -1254,15 +1258,20 @@ bench "bench name" {
         Choosing between an outer value and a guarded one (`let x = if c { outer } else { v }`) is legal, and does not make `outer` guarded; storing `x` outside is not.
       - *Inward*: a non-`Send` value stored into the guarded value must be a part of that same value (`match q.pop() { Some(x) => q.push(x); None => () }`), or satisfy the ownership and thread-transfer checks of `Mutex::new`: freshly constructed, or moved while uniquely owned.
         The callback runs once, so it can `move` in a local declared before it or a `move` parameter (§3.4).
-        A local of the callback that nothing else holds can be stored without `move`, also inside a new value (`v.cur = Some(n)`);
+        A local that may be an object of mutable top-level or `#thread_local` state can only be moved in if it does not get into the guarded value and takes in no part of it.
+        An object made in the callback can be stored without `move`, also under a second name or inside a new value (`v.cur = Some(n)`), as long as nothing outside the lock holds it or a part of it;
         from then on it counts as guarded, so what is stored into it later is checked too.
+        A function that gets into the guarded value, by itself or in an object, must not reach an object outside the lock: neither one that it captured, nor mutable top-level or `#thread_local` state.
+        Later callbacks call it, so what it returns counts as part of the guarded value and must not be held outside the lock as well: `v.make = fn() { let b = new_bag(); LAST.push(b); b }` is rejected.
+        A function that it is given counts as holding part of the guarded value: calling it is legal, and keeping it outside is not.
         A part of one mutex's value cannot be stored into another's.
       - *Calls*: a named function or method may receive guarded values.
         The call counts as storing any object that its arguments reach in any other one that they reach, whenever their types allow it: the receiver has a mutable slot (a container element, a `mut` field, or the variable itself for a `mut` argument) of a non-`Send` type that also occurs in the stored object's type.
         It makes no difference whether they are separate arguments or parts of one: `link((v, o))`, `link([v, o])` and `link(Pair::{ a: v, b: o })` are rejected like `link(v, o)`.
         An argument reaches what a closure in it returns, not what the closure only captures.
         Only a closure literal written inside the callback shows what it can reach.
-        Any other function value (a named function used as a value, the result of a call, a parameter, a field, an element of a container), a `dyn Trait` value, a value of a type parameter, and a value of a type that holds one of these, counts as able to reach any object outside the lock and to keep any object it is given.
+        Any other function value (a named function used as a value, a parameter, a field, an element of a container), a `dyn Trait` value, a value of a type parameter, and a value of a type that holds one of these, counts as able to reach any object outside the lock and to keep any object it is given.
+        One that a call in the callback may have made is the exception: see *Closures*.
         So a call that is given such a value together with a part of the guarded value is rejected: `run(make_sink(o), v)`, `run(Hook::{ f: make_sink(o) }, v)`.
         One that is itself part of the guarded value counts as able to reach the rest of that value only, since what is put into a `Mutex` is checked for this: `(v.hook)(v.a)` is legal, `(v.hook)(o)` is not.
         A type that is not settled yet at the call counts as any type.
@@ -1270,16 +1279,27 @@ bench "bench name" {
         Any other comparison only reads.
         This holds from the call on: `link(t, o)` with two new or outside objects is legal, and `t.m = v` after it is rejected.
         A guarded argument whose type can be kept by mutable top-level state the function uses is rejected too, also when that state is in another package, or is reached through a function value given to the call or through `==`, and also when the guarded value is stored in the argument only after the call (`keep(t); t.m = v`).
-        For a trait method of a type parameter this is checked where the generic function is used with a concrete type.
+        So is a guarded argument that can take in an object which such state has: `fn fill(b : Bag) { b.m = CACHE.m }` with `fill(v)`.
         A non-`Send` result counts as holding every argument it shares a non-`Send` type with, unless the call is proved to return a fresh value (the `E_VERIFY_ALIASING` rules, §3.4): then it holds none of them, so a copy made from fresh parts can be stored outside.
         When part of the guarded value is stored in the result of a named function, that function must not reach mutable top-level or `#thread_local` state that can hold a value of the result's type: `fn shared() -> Bag { CACHE }` with `shared().m = v` is rejected.
+        The other way round, what a named function returns, leaves in an argument or passes to a closure may get into the guarded value (`v.a = shared()`) only if the function reaches no such state that has an object which can be in there, and for a function that it made, no such state at all.
+        Neither is asked of a call that is proved to return a fresh value, about its result.
         The same goes for a `dyn Trait` method, for what a call returns after it was given such a result (`id(shared()).m = v`), and for a function that is given a container of it.
+        For a trait method of a type parameter all this is checked where the generic function is used with a concrete type; for what the method returns or passes on, any such state counts.
         What a function value returns counts as outside the lock, and so does any object it was given, from that call on, unless the function is a closure written inside the callback.
       - *Closures*: a closure that captures a guarded value may be called or passed to a named function, but not stored outside, returned or spawned.
         What a parameter of a closure refers to counts as outside the lock, whatever its type: `o.with(fn(b) { b.m = v })` is rejected like `o.m = v`.
-        A parameter that is itself a function counts as holding part of the guarded value as well, since its type does not say what it captured: the closure may call it and pass it on, but not let it out of the lock, whatever it is given.
-        So `let h = fn(k : () -> Unit) { q.push(k) }` is rejected in the callback, while a closure written before the lock is taken may keep such a `k`, and is only given functions without a guarded value.
-        A closure written in the callback of an outer lock is like any other function to the value of a lock taken after that: it cannot be given a part of it, neither in a direct call nor by a named function (`app(w, h)`).
+        A parameter that is itself a function is what the calls of the closure pass for it, since its type does not say what it captured.
+        What the closure does with it, in that call or in a later one, is checked for each of them: after `let h = fn(k : () -> Unit) { q.push(k) }`, `h(fn() { show(n) })` is legal, and `h(fn() { v.clear() })` is rejected.
+        In a container, such as `Array[() -> Unit]`, a function that is given counts as holding part of the guarded value.
+        A function that a call may have made, and gave to a closure, returned, or left in a container or a `mut` argument, counts as holding all that the call was given or made, and what is stored in that or passed to such a function later.
+        It can be put into the guarded value when all of that can: `let h = reader(v.a); v.h = h` is legal.
+        When it may hold part of a guarded value, it can only be called, or passed to code that could call it, if it is in that value itself: without the store, `h()` is rejected, and so is `f(v.a)` after `let f = setter(o)`.
+        A closure that is given one may call it in its own body with `Send` arguments, for a `Send` result, as the code that runs the closure could just then: `each(v.xs, fn(x, stop) { if x == 0 { stop() } })` is legal.
+        That holds for a closure which the callback does not also call by itself.
+        Once it may have been called, all that it holds counts as mixed up: nothing of that gets into a guarded value without the function, and no part of such a value into any of that.
+        So after `let (set, get) = cell(); set(new_bag())`, `v.b = get()` is rejected.
+        A closure written in the callback of an outer lock may be given part of the value of a lock taken after that, by a direct call or a named function (`app(w, h)`), if it neither keeps that nor stores anything in it.
         A part of the guarded value, or an object that is also put into it, can be stored in a parameter only when every call that may run the closure shows where that parameter comes from:
         the call has a non-`Send` receiver or argument, and each of them is either part of the value guarded by that same lock, or was made in the callback and is held by nothing outside.
         So `v.each(fn(x) { x.next = Some(v) })` is legal, and a call with no such value besides the closure is not.

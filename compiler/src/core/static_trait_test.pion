@@ -445,3 +445,41 @@ test "static trait methods: T::m reaching a thread boundary through locals and c
   assert_true(!ok2, json2)
   assert_true(str_contains(json2, "across a thread boundary in `via_send`"), json2)
 }
+
+///|
+test "static trait methods: a local that carries T::m keeps it when its name is bound again in an inner scope" {
+  let again = [
+    "{ let f = 0; ignore(f) }",
+    "{ let (f, _g) = (0, 1); ignore(f) }",
+    "if true { let f = fn() { () }; f() }",
+    "ignore({ let f = 0; f })",
+    "for i in 0..<1 { let f = i; ignore(f) }",
+    "for let mut f = 0; f < 1; f = f + 1 { () }",
+    "for f in [fn() { () }] { f() }",
+    "while true { let f = 1; ignore(f); break }",
+    "while Some(1) is Some(f) { ignore(f); break }",
+    "match 1 { 1 => { let f = 0; ignore(f) }; _ => () }",
+    "match Some(fn() { () }) { Some(f) => f(); None => () }",
+    "match 1 { 1 if Some(1) is Some(f) => ignore(f); _ => () }",
+    "if Some(1) is Some(f) { ignore(f) }",
+    "ignore(Some(1) is Some(f) && f == 1)",
+    "let k = fn(f : Int) { ignore(f) }; k(1)",
+    "let k = fn() { let f = 0; ignore(f) }; k()",
+  ]
+  let src = StringBuilder::new()
+  src.write_string("let LOG : Array[Int] = []\npub trait Mk { fn mk() -> Self }\nimpl Mk for Int { fn mk() -> Int { LOG.push(1); LOG.length() } }\nimpl Mk for String { fn mk() -> String { \"clean\" } }\n")
+  let calls = StringBuilder::new()
+  let want : Array[String] = []
+  for i, inner in again {
+    let n = i.to_string()
+    src.write_string("fn sp" + n + "[T : Mk](w : World, _w : T) -> Unit { let f = fn() { let _ : T = T::mk() }; " + inner + "; scope(w, fn(s) { spawn(s, f) }) }\n")
+    src.write_string("fn mu" + n + "[T : Mk](_w : T) -> Unit { let f = fn() { let _ : T = T::mk() }; " + inner + "; let m = Mutex::new(f); ignore(m) }\n")
+    calls.write_string("  sp" + n + "(w, 1); mu" + n + "(1)\n  sp" + n + "(w, \"a\"); mu" + n + "(\"a\")\n")
+    let line = (4 + 2 * again.length() + 1 + 2 * i + 1).to_string()
+    want.push("E_NOT_SEND@" + line + ",E_NOT_SEND@" + line)
+  }
+  src.write_string("fn main(w : World) -> Unit {\n" + calls.to_string() + "}\n")
+  let (_, json, diags) = check_one(src.to_string())
+  assert_eq(st_codes(diags).join(","), want.join(","))
+  assert_true(diags.length() == 2 * again.length(), json)
+}

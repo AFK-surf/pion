@@ -301,9 +301,25 @@ Mutex: a bare `m.lock()` on a `Mutex[T]` whose `T` is `!Send` (a mutable referen
   - A bare `Ptr` that is wrapped after it was used is moved into its handle: `Db::{ p: move p }`, or `wrap(move p)`.
 - For stores out of a lock callback, directly, through a local that is stored outside, or through a function that receives both, store a `Send` field, scalar or immutable snapshot with `Send` elements.
 - For a C import that takes a closure, read a `Send` value under the lock before building the closure. For example, use `let n = v.length(); keep(fn() { n })` in place of `keep(fn() { v.length() })`.
-- For a function that a closure in the callback is given and keeps (`let h = fn(k : () -> Unit) { q.push(k) }`): the type of `k` does not say whether it captured part of the guarded value, so it may not leave the lock.
-  Call `k` in the closure, store the function where it is made (`q.push(fn() { show(n) })` with a `Send` `n`), or write `h` before the lock is taken.
-- For a closure from the callback of an outer lock that is given part of an inner lock's value (`outer.with_lock(fn(v) { let h = fn(b) { ... }; inner.with_lock(fn(w) { app(w, h) }) })`), write it in the inner callback.
+- For a function that holds part of the guarded value and is passed to a closure that keeps it (`let h = fn(k : () -> Unit) { q.push(k) }; h(fn() { v.clear() })`), the report points at the function that is passed.
+  Call `k` in the closure instead of keeping it, or pass a function that captures only `Send` data (`let n = v.length(); h(fn() { show(n) })`).
+- For "this closure may be given a function that holds part of a value guarded by a `Mutex`, and keeps that outside the lock": the call may make `k` from the part of the guarded value that it is given (`with_undo(v.a, fn(k) { HOOKS.push(k) })`), and later callbacks may pass any function of theirs to a closure that is in the value (`v.each = fn(k) { HOOKS.push(k) }`).
+  Keep only `Send` data outside the lock. A closure in the value can call `k` instead (`v.each = fn(k) { k() }`).
+- For "cannot call this function value: it may hold part of a value guarded by a `Mutex`, and may leave it outside the lock" (`let h = reader(v.a); h()`, `with_undo(v.a, fn(k) { run(k) })`), and for part of the guarded value that is passed to such a function (`let f = setter(new_bag()); f(v.a)`): a called function made it, and what it does is not looked at.
+  Write the function in the callback (`let h = fn() { v.a.m.length() }; h()`), or call a named one with what it needs (`size(v.a)`).
+  One that holds nothing from outside can also be put into the guarded value first (`v.h = h; h()`).
+  A closure that is given such a function may call it, with only `Send` arguments and for a `Send` result (`with_undo(v.a, fn(k) { k() })`, `each(v.ns, fn(n, stop) { if n == 0 { stop() } })`), but not pass it on, nor call it in a closure of its own.
+  That does not hold for a closure that the callback also calls by itself (`let u = fn(k : () -> Unit) { k() }; with_undo(v.a, u); u(none)`): write a second one for that.
+- For an object that such a function returned (`let (set, get) = cell(); set(new_bag()); v.b = get()`, "value may be aliased"): once one of them was called, nothing shows any more which of their objects hold which.
+  Make the object in the callback, or put the functions into the guarded value before the first call (`v.f = set; v.get = get; set(new_bag()); v.b = get()`).
+- For "this function gets into a value guarded by a `Mutex` ..., and is called under the lock: here it may share a non-Send value with `#thread_local` state" (`Mutex::new(Job::{ run: fn(b) { SEEN.push(b) } })`): the function is written outside the lock, and what it is given and what it returns is guarded when it is called.
+  Keep only `Send` data in the state (`SEEN_IDS.push(b.id)`), and return a new object instead of one that the state has.
+  A called function that puts one in a `mut` argument (`fn reset(mut m : Map[String, Int]) -> Unit { m = CACHE.m }`, with `let mut m = b.m; reset(mut m); b.m = m`) takes it from there, too.
+  A named function that gets such an object counts as keeping it when it uses state that could, also if it only reads (`fn size(b : Bag) -> Int { b.m.length() + SEEN.length() }`): pass it the `Send` data that it needs.
+- For "what this function returns may get into a value guarded by a `Mutex`, which has the function, but may also be held outside the lock" (`v.make = fn() { let b = new_bag(); LAST.push(b); b }`): return an object that nothing else has, and keep only `Send` data of it outside (`LAST_ID.store(b.id)`).
+  All that one closure returns counts as one object, so `let f = fn() { new_bag() }; v.make = f; out.m = f().m` is reported too: use `new_bag().m` for the store outside.
+  So is a closure that returns what a function value returned (`let mk = new_bag; v.make = fn() { mk() }`): call the function by its name.
+- For a closure from the callback of an outer lock that is given part of an inner lock's value and stores something in it (`outer.with_lock(fn(v) { let h = fn(b) { b.m = ... }; inner.with_lock(fn(w) { h(w) }) })`), write it in the inner callback.
 - For a store into a parameter of a closure (`o.with(fn(b) { b.m = v })`), the report points at the stored value, and names the lock and the call that may pass an object from outside it.
   Store `Send` data there (`b.count = v.length()`, `b.names = v.to_imm()`, or entry by entry when the elements are `Send`), or take the value out of the lock first (`let old = m.replace(Map::new()); o.with(fn(b) { b.m = old })`).
   If the closure is meant for parts of the guarded value, pass the call only parts of it and new objects: move an unrelated outside argument, such as a counter array, into the closure as a capture, and give a call without any argument the guarded object it works on.
@@ -312,9 +328,14 @@ Mutex: a bare `m.lock()` on a `Mutex[T]` whose `T` is `!Send` (a mutable referen
   For a value that holds the closure and the object it runs on (`let r = Run::{ b: v.b, f: fn(b) { b.m = v.a.m } }; r.go()`), give the object to the call (`v.b.with(fn(b) { b.m = v.a.m })`).
 - For a store into what a function returns (`let b = cached(); b.m = v`), where that function reaches a mutable top-level `let` or `#thread_local` that can hold such an object, make a new object in the callback (`let b = Bag::{ m: v }`), or store only `Send` data in the result.
 - For a store into what a function value returns (`let make = new_bag; make().m = v`), call the function by its name, or use a closure written in the callback (`let make = fn() { new_bag() }`).
+- For "cannot store an object that this call returns, puts in a `mut` argument or passes to a closure in a value guarded by a `Mutex`" (`v.a = cached()`), the called function reaches a mutable top-level `let` or `#thread_local` that has such an object, and code outside the lock could still use that one.
+  Call a function that makes a new object and does not reach such state (`v.a = new_bag()`), and fill the object with `Send` data from the state: `let c = cached(); for k in c.m.keys() { v.a.m.set(k, c.m.get(k).unwrap_or(0)) }`.
+- For "which could share an object with it past the lock", the called function gets a part of the guarded value that can take in an object of such state (`fn fill(xs : Array[Leaf]) { xs.push(CFG.leaf) }`, `fill(v)`).
+  Read the state first, and pass the function the `Send` data that it needs.
 - For "this call may store this non-Send value in one guarded by a `Mutex`", the reported argument comes from outside the lock, and the call could leave it in the part of the guarded value that it is also given.
   When the argument is a function value or holds one (`apply(v.a, make_sink(o))`, `v.a.with(hook)`), pass a closure written in the callback that does the work with `Send` data (`v.a.with(fn(b) { b.count = n })`), or call the named function in one (`v.a.with(fn(b) { show(b) })`).
   To keep a function in the guarded value, assign it in the callback itself (`v.hook = fn(b) { ... }`), not through a helper that also gets `v`.
+  If the type of the guarded value holds a function, this is also said of a call that makes an object in which a closure then puts what it is given (`fn(b) { let row = new_row(); row.items.push(b) }`): make the object in the closure itself (`Row::{ items: [] }`), or use a loop instead of the closure.
 - For a guarded value passed along with a function value, a `dyn Trait` value or a struct that holds one, keep that value outside the call: call the function on what the callback returns, or take the payload out with `replace` first.
 - For a comparison (`v.a == o`, `v.xs.contains(o)`) of a type that has an `Eq::equal` of your own somewhere inside: that function gets both sides and could keep one in the other, so compare `Send` parts (`v.a.id == o.id`), derive `Eq` instead of writing it, or compare with a new object made in the callback.
 - For a report that ends in "when this code runs again", the place (`c`, `t.f`, `xs[i]`) refers to another object by the next round of the loop or the next call of the closure (`for .. { c.m = v; c = o }`).
@@ -332,7 +353,9 @@ Mutex: a bare `m.lock()` on a `Mutex[T]` whose `T` is `!Send` (a mutable referen
 - For a trait method or `==` that keeps its argument in a mutable top-level `let`, reported where a generic function that locks is used with that type, keep a `Send` snapshot there instead.
 - For a function that keeps its argument in a mutable top-level `let`, keep a `Send` snapshot there instead.
 - For a generic channel sender or mutex writer, perform the transfer where the payload type is known to be `Send` or use a payload that is independently proven to be uniquely owned. If the type argument contains a `Strong` or `Weak`, keep it on its original thread and pass plain data such as an ID to the generic call.
-- For a value derived from a mutable `#thread_local` binding, compute `Send` data before the transfer or read the binding on the receiving thread.
+- For a value derived from a mutable `#thread_local` binding, compute `Send` data before the transfer or read the binding on the receiving thread. A copy (`NUMS.copy()`, or `x.copy()` after `if cached() is Some(x)`) counts as derived: put plain data in an array made here, `let xs : Array[Int] = []; xs.extend(NUMS)`.
+  `move` does not help there, since the binding still has the object.
+  For a local moved into a lock callback (`let x = cached(); m.with_lock(fn(v) { let y = move x; y.kids.push(v.a) })`), use a new object and fill it with `Send` data: `let c = new_bag(); for k in x.m.keys() { c.m.set(k, x.m.get(k).unwrap_or(0)) }`.
 
 `pionc check --fix` can migrate a nonempty same-block pair on a stable path, with the `let v = m.lock()` and `m.unlock(...)` statements each on its own line.
 It keeps the body and trailing comments, uses `update` for `unlock(value)`, and can return one simple `Send` binding through `with_lock` for `unlock()`.

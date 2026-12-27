@@ -1,0 +1,483 @@
+///|
+// Generated programs for the other direction: whether an object, or a function, that gets into a
+// guarded value is reached from outside the lock. Whether a program is accepted follows from
+// where the object comes from, or from what the function does, not from the way it gets in. What
+// a called function makes gets a part of the guarded value, too.
+
+///|
+/// After `RM_HEAD` and `RL_HEAD`. The guarded value of the programs is a `Vo` named `v`.
+let RI_HEAD : String =
+  #|struct Vo { mut f : (Bag) -> Unit, mut on : On, mut a : Bag, mut b : Bag, mut d : dyn Act }
+  #|trait Act { fn act(self : Self, b : Bag) -> Unit }
+  #|impl Act for Bag { fn act(self : Bag, b : Bag) -> Unit { self.kids.push(b) } }
+  #|impl Act for On { fn act(self : On, b : Bag) -> Unit { (self.on)(b) } }
+  #|fn dyn_bag(b : Bag) -> dyn Act { b }
+  #|fn dyn_on(c : On) -> dyn Act { c }
+  #|fn nv() -> Vo { Vo::{ f: read, on: On::{ on: read }, a: nb(), b: nb(), d: dyn_bag(nb()) } }
+  #|fn turn_f(mut f : (Bag) -> Unit, g : (Bag) -> Unit) -> Unit { f = g }
+  #|let PLAIN : Array[Bag] = []
+  #|fn add_plain() -> Map[String, Int] { PLAIN.push(nb()); Map::new() }
+  #|fn adder(b : Bag) -> (Array[Bag]) -> Unit { fn(xs) { xs.push(b) } }
+  #|#thread_local let ADD : (Array[Bag]) -> Unit = adder(nb())
+  #|#thread_local let GET : () -> Bag = later(nb())
+  #|
+
+///|
+/// `fns` are functions of this program alone; `$` stands for its number. A `body` that starts
+/// with `!` takes the lock itself.
+fn ri_case(name : String, fns : String, body : String, i : Int, false_report : Bool) -> RmCase {
+  let body = if body.starts_with("!") { body.slice(1, body.length()) } else { "g.with_lock(fn(v) { " + body + " })" }
+  RmCase::{
+    name,
+    src: (fns + "\npub fn q$(g : Mutex[Vo], o : Bag) -> Unit { " + body + "; ignore((g, o)) }\n").replace("$", i.to_string()),
+    false_report,
+  }
+}
+
+///|
+/// The programs `(functions, body)`, named by both.
+fn ri_list(rows : Array[(String, String)], false_report~ : Bool = false) -> Array[RmCase] {
+  let out : Array[RmCase] = []
+  for r in rows { out.push(ri_case(r.0 + " ;; " + r.1, r.0, r.1, out.length(), false_report)) }
+  out
+}
+
+///|
+/// An object: name, expression, whether only the code in the lock can reach it.
+let RI_FROM : Array[(String, String, Bool)] = [
+  ("argument", "o", false),
+  ("top-level", "GI", false),
+  ("thread-local", "TI", false),
+  ("function", "getg()", false),
+  ("function, thread-local", "gett()", false),
+  ("new", "nb()", true),
+  ("same lock", "v.b", true),
+]
+
+///|
+/// How the object `X` gets into the guarded value.
+let RI_IN : Array[(String, String)] = [
+  ("field", "v.a = X"),
+  ("element", "v.a.kids.push(X)"),
+  ("part of it", "v.a.m = X.m"),
+  ("variable", "let x = X; v.a = x"),
+  ("variable, assigned later", "let mut x = nb(); x = X; v.a = x"),
+  ("in a new object", "let t = nb(); t.kids.push(X); v.a = t"),
+  ("in a new object with two names", "let t = nb(); let w = [t]; t.kids.push(X); v.a = w[0]"),
+  ("in an object that is there", "let t = nb(); v.a = t; t.kids.push(X)"),
+  ("in an object that is there with two names", "let t = nb(); let w = [t]; v.a = t; w[0].kids.push(X)"),
+  ("generic function", "v.a = idt(X)"),
+  ("`mut` argument", "let mut x = nb(); turn(mut x, X); v.a = x"),
+  ("array", "for x in [X] { v.a = x }"),
+  ("Option", "v.a.o = Some(X.m)"),
+  ("loop", "let mut x = nb(); for i in 0..<2 { v.a = x; x = X; ignore(i) }"),
+  ("closure", "let h = fn() { v.a = X }; h()"),
+  ("closure that returns it", "let h = fn() { X }; v.a = h()"),
+  ("closure that changes a variable", "let mut x = nb(); let h = fn() { x = X }; h(); v.a = x"),
+  ("closure parameter", "let h = fn(x : Bag) { v.a = x }; h(X)"),
+  ("callback", "app(X, fn(x) { v.a = x })"),
+]
+
+///|
+/// A function: name, expression, whether the guarded value may hold it.
+let RI_FN : Array[(String, String, Bool)] = [
+  ("named, keeps", "store", false),
+  ("closure, keeps", "fn(b : Bag) { KB.push(b) }", false),
+  ("closure, plain state", "fn(b : Bag) { b.m = GI.m }", false),
+  ("closure, object from outside", "fn(b : Bag) { b.m = o.m }", false),
+  ("of top-level state", "hook()", false),
+  ("named, reads", "read", true),
+  ("closure, new object", "fn(b : Bag) { b.m = Map::new() }", true),
+  ("closure, part of the value", "fn(b : Bag) { b.m = v.a.m }", true),
+  ("part of the value", "v.f", true),
+]
+
+///|
+/// How the function `F` gets into the guarded value.
+let RI_FN_IN : Array[(String, String)] = [
+  ("field", "v.f = F"),
+  ("variable", "let f = F; v.f = f"),
+  ("variable, assigned later", "let mut f = read; f = F; v.f = f"),
+  ("in a new object", "v.on = On::{ on: F }"),
+  ("in a new object with two names", "let c = On::{ on: read }; let w = [c]; c.on = F; v.on = w[0]"),
+  ("in an object that is there", "let c = On::{ on: read }; v.on = c; c.on = F"),
+  ("in an object that is there with two names", "let c = On::{ on: read }; let w = [c]; v.on = c; w[0].on = F"),
+  ("called by another", "let k = F; v.f = fn(b : Bag) { k(b) }"),
+  ("`mut` argument", "let mut f = read; turn_f(mut f, F); v.f = f"),
+  ("array", "for f in [F] { v.f = f }"),
+  ("loop", "let mut f = read; for i in 0..<2 { v.f = f; f = F; ignore(i) }"),
+  ("closure that returns it", "let h = fn() { F }; v.f = h()"),
+  ("closure that changes a variable", "let mut f = read; let h = fn() { f = F }; h(); v.f = f"),
+  ("closure parameter", "let h = fn(k : (Bag) -> Unit) { v.f = k }; h(F)"),
+  ("callback", "pass(F, fn(k) { v.f = k })"),
+]
+
+///|
+/// What a called function makes: name, expression, whether nothing outside has it or a part of it.
+let RI_MAKE : Array[(String, String, Bool)] = [
+  ("top-level", "GI", false),
+  ("thread-local", "TI", false),
+  ("new", "nb()", true),
+  ("new, kept", "{ let t = nb(); KB.push(t); t }", false),
+  ("new, with a part of state", "{ let t = nb(); t.m = TI.m; t }", false),
+  ("new, with a copy of that", "{ let t = nb(); t.m = TI.m.copy(); t }", true),
+  ("new, kept by a function", "{ let t = nb(); HOOK.on = fn(x) { t.kids.push(x) }; t }", false),
+]
+
+///|
+/// How the caller gets it: name, the function, whose body has `S` where it makes it, what the
+/// caller does first, and its expression for it.
+let RI_OUT : Array[(String, String, String, String)] = [
+  ("returned", "fn h$() -> Bag { S }", "", "h$()"),
+  ("returned in an object", "fn h$() -> Array[Bag] { [S] }", "", "h$()[0]"),
+  ("returned by another", "fn j$() -> Bag { S } fn h$() -> Bag { j$() }", "", "h$()"),
+  ("returned by a function", "fn h$() -> () -> Bag { let t = S; fn() { t } }", "", "h$()()"),
+  ("made by a function", "fn h$() -> () -> Bag { fn() { S } }", "", "h$()()"),
+  ("`mut` argument", "fn h$(mut x : Bag) -> Unit { x = S }", "let mut x = nb(); h$(mut x); ", "x"),
+  ("left in an object", "fn h$(xs : Array[Bag]) -> Unit { xs.push(S) }", "let xs : Array[Bag] = []; h$(xs); ", "xs[0]"),
+  ("given to a closure", "fn h$(k : (Bag) -> Unit) -> Unit { k(S) }", "let mut x = nb(); h$(fn(p) { x = p }); ", "x"),
+]
+
+///|
+/// The same for a function that a called function makes.
+let RI_MAKE_FN : Array[(String, String, Bool)] = [
+  ("named, keeps", "store", false),
+  ("closure, keeps", "fn(b) { KB.push(b) }", false),
+  ("closure, plain state", "fn(b) { b.m = GI.m }", false),
+  ("closure, object that is known", "{ let t = nb(); KB.push(t); fn(b) { b.m = t.m } }", false),
+  ("of top-level state", "HOOK.on", false),
+  ("named, reads", "read", true),
+  ("closure, new object", "{ let t = nb(); fn(b) { b.m = t.m } }", true),
+]
+
+///|
+let RI_OUT_FN : Array[(String, String, String, String)] = [
+  ("returned", "fn h$() -> (Bag) -> Unit { S }", "", "h$()"),
+  ("returned in an object", "fn h$() -> On { On::{ on: S } }", "", "h$().on"),
+  ("returned by another", "fn j$() -> (Bag) -> Unit { S } fn h$() -> (Bag) -> Unit { j$() }", "", "h$()"),
+  ("`mut` argument", "fn h$(mut f : (Bag) -> Unit) -> Unit { f = S }", "let mut f = read; h$(mut f); ", "f"),
+  ("left in an object", "fn h$(c : On) -> Unit { c.on = S }", "let c = On::{ on: read }; h$(c); ", "c.on"),
+  ("given to a closure", "fn h$(k : ((Bag) -> Unit) -> Unit) -> Unit { k(S) }", "let mut f = read; h$(fn(p) { f = p }); ", "f"),
+]
+
+///|
+/// Safe programs that are rejected all the same, by object or function and by how the name of the
+/// way starts. No guarded value is shared in them, so this is a list to shorten.
+let RI_FALSE : Array[(String, String)] = [
+  // An object that a closure is given counts as one from outside.
+  ("new", "closure parameter"),
+  ("new", "callback"),
+  ("same lock", "closure parameter"),
+  ("same lock", "callback"),
+  ("closure, part of the value", "callback"),
+  ("made: new", "given to a closure"),
+  // A call that is given nothing but functions, or that has a `mut` variable of a function type.
+  ("named, reads", "callback"),
+  ("named, reads", "`mut` argument"),
+  ("closure, new object", "`mut` argument"),
+  ("closure, part of the value", "`mut` argument"),
+  ("part of the value", "`mut` argument"),
+  ("made: named, reads", "`mut` argument"),
+  ("made: named, reads", "left in an object"),
+  ("made: closure, new object", "`mut` argument"),
+  ("made: closure, new object", "left in an object"),
+  // What a function that a call made returns may still be in that function, which stays outside.
+  ("made: new", "returned by a function"),
+  ("made: new", "made by a function"),
+  // The function that a closure captures may be any.
+  ("named, reads", "called by another"),
+  ("part of the value", "called by another"),
+  // A function that changes what it returns may have put anything of such state in there.
+  ("made: new, with a copy of that", ""),
+]
+
+///|
+/// The programs to accept (`want`) or to reject.
+fn ri_cases(want : Bool) -> Array[RmCase] {
+  let out : Array[RmCase] = []
+  let add = fn(from : String, way : String, fns : String, body : String) {
+    let mut false_report = false
+    for r in RI_FALSE { if want && r.0 == from && way.starts_with(r.1) { false_report = true } }
+    out.push(ri_case(from + " | " + way, fns, body, out.length(), false_report))
+  }
+  for x in RI_FROM { if x.2 == want { for way in RI_IN { add(x.0, way.0, "", way.1.replace("X", x.1)) } } }
+  for f in RI_FN { if f.2 == want { for way in RI_FN_IN { add(f.0, way.0, "", way.1.replace("F", f.1)) } } }
+  for made in RI_MAKE {
+    if made.2 != want { continue }
+    for way in RI_OUT {
+      for into in ["v.a = X", "v.a.kids.push(X)", "v.a.m = X.m", "let d = nb(); v.a = d; d.kids.push(X)", "X.m = v.a.m"] {
+        add("made: " + made.0, way.0 + " | " + into, way.1.replace("S", made.1), way.2 + into.replace("X", way.3))
+      }
+    }
+  }
+  for made in RI_MAKE_FN {
+    if made.2 != want { continue }
+    for way in RI_OUT_FN {
+      for into in ["v.f = X", "v.on = On::{ on: X }", "let d = On::{ on: read }; v.on = d; d.on = X"] {
+        add("made: " + made.0, way.0 + " | " + into, way.1.replace("S", made.1), way.2 + into.replace("X", way.3))
+      }
+    }
+  }
+  out
+}
+
+///|
+test "lock regions: generated programs that let something outside into a guarded value" {
+  let accepted = rm_accepted(ri_cases(false), head=RL_HEAD + RI_HEAD)
+  assert(accepted.length() == 0, "accepted:\n" + accepted.join("\n"))
+}
+
+///|
+test "lock regions: generated programs that let only new objects into a guarded value" {
+  rm_check_accepted(ri_cases(true), head=RL_HEAD + RI_HEAD)
+}
+
+///|
+test "lock regions: other ways of something outside into a guarded value, or of the value out" {
+  let accepted = rm_accepted(ri_list([
+    // State that is itself a function hands out what it captured.
+    ("fn h$() -> Array[Bag] { let xs : Array[Bag] = []; ADD(xs); xs }", "v.a.kids = h$()"),
+    ("fn h$(mut xs : Array[Bag]) -> Unit { let ys : Array[Bag] = []; ADD(ys); xs = ys }", "let mut y : Array[Bag] = []; h$(mut y); v.a.kids = y"),
+    ("fn h$(k : (Array[Bag]) -> Unit) -> Unit { let xs : Array[Bag] = []; ADD(xs); k(xs) }", "h$(fn(p) { v.a.kids = p })"),
+    ("fn h$(xs : Array[Bag]) -> Unit { ADD(xs) }", "h$(v.a.kids)"),
+    ("fn h$() -> Bag { GET() }", "v.a = h$()"),
+    ("fn h$() -> Bag { GET() }", "h$().m = v.a.m"),
+    // The default value of a parameter.
+    ("fn h$(b : Bag, m : Map[String, Int] = TI.m) -> Unit { b.m = m }", "h$(v.a)"),
+    ("fn h$(b : Bag, k : (Bag) -> Unit = fn(x) { KB.push(x) }) -> Unit { k(b) }", "h$(v.a)"),
+    ("fn h$(m : Map[String, Int] = TI.m) -> Bag { let t = nb(); t.m = m; t }", "v.a = h$()"),
+    // A function that a call made is called.
+    ("fn h$() -> (Bag) -> Unit { fn(x) { x.m = TI.m } }", "let k = h$(); k(v.a)"),
+    ("fn h$() -> (Bag) -> Unit { fn(x) { x.m = TI.m } }", "let k = h$(); let t = nb(); k(t); v.a = t"),
+    ("fn h$() -> (Bag) -> Unit { fn(x) { KB.push(x) } }", "let k = h$(); let t = nb(); v.a = t; k(t)"),
+    // A call changes a part of an object, before or after that gets there.
+    ("fn h$(mut m : Map[String, Int]) -> Unit { m = TI.m }", "let mut y = nb(); h$(mut y.m); v.a = y"),
+    ("fn h$(mut m : Map[String, Int]) -> Unit { m = TI.m }", "let mut y = v.a; h$(mut y.m)"),
+    ("fn h$(b : Bag) -> Unit { b.m = TI.m }", "let t = nb(); h$(t); v.a = t"),
+    ("fn h$(b : Bag) -> Unit { b.m = TI.m }", "let t = nb(); v.a = t; h$(t)"),
+    ("fn h$(b : Bag) -> Unit { b.m = TI.m }", "h$(v.a)"),
+    // A call that is given a new object may return another one.
+    ("fn h$(b : Bag) -> Bag { if b.m.length() > 0 { b } else { TI } }", "v.a = h$(nb())"),
+    ("fn h$(b : Bag) -> Bag { if b.m.length() > 0 { b } else { TI } }", "h$(nb()).m = v.a.m"),
+    ("fn h$(m : Map[String, Int]) -> Array[Bag] { ignore(m.length()); KB }", "let x = h$(Map::new()); x.push(v.b)"),
+    // `dyn` values, made of an object that has another name.
+    ("", "v.d = dyn_bag(o)"),
+    ("", "let t = nb(); let d = dyn_bag(t); o.kids.push(t); v.d = d"),
+    ("", "let t = nb(); let d = dyn_bag(t); v.d = d; t.kids.push(o)"),
+    ("", "let c = On::{ on: read }; let d = dyn_on(c); c.on = store; v.d = d"),
+    ("", "let c = On::{ on: read }; let d = dyn_on(c); v.d = d; c.on = store"),
+    ("fn h$() -> dyn Act { dyn_bag(TI) }", "v.d = h$()"),
+    ("fn h$(mut d : dyn Act) -> Unit { d = dyn_bag(TI) }", "let mut d = dyn_bag(nb()); h$(mut d); v.d = d"),
+    // A closure gets there that calls a function which changes plain top-level state.
+    ("", "v.f = fn(x) { x.m = add_plain() }"),
+    ("", "let c = On::{ on: read }; let w = [c]; c.on = fn(x) { x.m = add_plain() }; v.on = w[0]"),
+    ("fn h$(c : On, k : (Bag) -> Unit) -> Unit { c.on = k }", "h$(v.on, fn(x) { x.m = add_plain() })"),
+    // What the callback of `update` or `replace_with` returns is the guarded value from then on.
+    ("fn h$() -> Vo { let w = nv(); w.a = TI; w }", "!g.update(fn(_v) { h$() })"),
+    ("fn h$(mut b : Bag) -> Unit { b = TI }", "!g.update(fn(_v) { let mut y = nb(); h$(mut y); let w = nv(); w.a = y; w })"),
+    ("", "!g.update(fn(v) { v.a = gett(); v })"),
+    ("", "!let w = nv(); g.update(fn(_v) { w }); w.a = o"),
+    ("", "!let w = nv(); w.a = o; ignore(g.replace_with(fn(_v) { (w, 1) }))"),
+    // A `mut` variable of a function type from outside, and a part of the guarded value.
+    ("fn h$(b : Bag, mut k : (Int) -> Unit) -> Unit { ignore(b); k = fn(_i) { () } }", "!let mut q = fn(_i : Int) { () }; g.with_lock(fn(v) { h$(v.a, mut q) })"),
+    ("fn h$(b : Bag, mut k : (Int) -> Unit) -> Unit { k = fn(i) { b.m.set(\"a\", i) } }", "!let mut q = fn(_i : Int) { () }; g.with_lock(fn(v) { h$(v.a, mut q) }); q(1)"),
+  ]), head=RL_HEAD + RI_HEAD)
+  assert(accepted.length() == 0, "accepted:\n" + accepted.join("\n"))
+}
+
+///|
+test "lock regions: other ways of only new objects into a guarded value" {
+  rm_check_accepted(ri_list([
+    ("fn h$(b : Bag, m : Map[String, Int] = Map::new()) -> Unit { b.m = m }", "h$(v.a)"),
+    ("fn h$(b : Bag, k : (Bag) -> Unit = fn(x) { ignore(x.m.length()) }) -> Unit { k(b) }", "h$(v.a)"),
+    ("fn h$(m : Map[String, Int] = Map::new()) -> Bag { let t = nb(); t.m = m; t }", "v.a = h$(); v.b = h$(Map::new())"),
+    ("fn h$(mut m : Map[String, Int]) -> Unit { m = Map::new() }", "let mut y = nb(); h$(mut y.m); v.a = y; let mut z = v.b; h$(mut z.m)"),
+    ("fn h$(b : Bag) -> Unit { b.m = Map::new() }", "let t = nb(); h$(t); v.a = t; h$(t); h$(v.a)"),
+    ("fn h$(b : Bag) -> Bag { if b.m.length() > 0 { b } else { nb() } }", "v.a = h$(nb()); h$(nb()).m = v.a.m; h$(v.a).m = v.b.m"),
+    ("fn h$(b : Bag, m : Map[String, Int]) -> Map[String, Int] { b.m = m; b.m }", "v.a.m = h$(v.b, h$(v.b, Map::new()))"),
+    ("fn h$() -> Bag { ignore(KB.length()); nb() }", "v.a = h$(); h$().m = v.a.m"),
+    ("fn h$(b : Bag) -> Map[String, Int] { b.m }", "v.b.m = h$(v.a); let x = v.b; let y = x; v.a = y"),
+    ("", "v.d = dyn_bag(nb()); let t = nb(); v.d = dyn_bag(t); t.kids.push(v.b)"),
+    ("fn h$() -> dyn Act { dyn_bag(nb()) }", "v.d = h$()"),
+    ("", "v.f = fn(x) { x.m = Map::new(); x.kids.push(nb()) }"),
+    ("fn h$(c : On, k : (Bag) -> Unit) -> Unit { c.on = k }", "h$(v.on, fn(x) { x.m = Map::new() })"),
+    ("fn h$() -> Vo { nv() }", "!g.update(fn(_v) { h$() })"),
+    ("fn h$(mut b : Bag) -> Unit { b = nb() }", "!g.update(fn(_v) { let mut y = nb(); h$(mut y); let w = nv(); w.a = y; w })"),
+    ("", "!let w = nv(); g.update(fn(_v) { move w })"),
+  ]), head=RL_HEAD + RI_HEAD)
+  // A function that a call made runs, or an object that one made gets a function, before that is in the guarded value.
+  rm_check_accepted(ri_list([
+    ("fn h$() -> (Bag) -> Unit { fn(x) { x.m = Map::new() } }", "let k = h$(); k(v.a); let t = nb(); k(t); v.a = t; v.f = k"),
+    ("fn h$() -> On { On::{ on: read } }", "let c = h$(); let d = dyn_on(c); c.on = fn(x) { x.m = Map::new() }; v.d = d"),
+  ], false_report=true), head=RL_HEAD + RI_HEAD)
+}
+
+///|
+/// After `RL_HEAD` and `RI_HEAD`: the methods of `Good` make new objects, those of `Bad` use
+/// top-level state.
+let RI_TRAIT : String =
+  #|trait Mk {
+  #|  fn neu() -> Bag
+  #|  fn fill(mut b : Bag) -> Unit
+  #|  fn each(k : (Bag) -> Unit) -> Unit
+  #|  fn mkf() -> (Bag) -> Unit
+  #|  fn put(b : Bag) -> Unit
+  #|}
+  #|struct Good { n : Int }
+  #|struct Bad { n : Int }
+  #|impl Mk for Good {
+  #|  fn neu() -> Bag { nb() }
+  #|  fn fill(mut b : Bag) -> Unit { b = nb() }
+  #|  fn each(k : (Bag) -> Unit) -> Unit { k(nb()) }
+  #|  fn mkf() -> (Bag) -> Unit { fn(b) { b.m = Map::new() } }
+  #|  fn put(b : Bag) -> Unit { b.m = Map::new() }
+  #|}
+  #|impl Mk for Bad {
+  #|  fn neu() -> Bag { TI }
+  #|  fn fill(mut b : Bag) -> Unit { b = TI }
+  #|  fn each(k : (Bag) -> Unit) -> Unit { k(TI) }
+  #|  fn mkf() -> (Bag) -> Unit { fn(b) { b.m = TI.m } }
+  #|  fn put(b : Bag) -> Unit { b.m = TI.m }
+  #|}
+  #|
+
+///|
+test "lock regions: a trait method of a type parameter is judged for each type that a program uses" {
+  let (good, bad) : (Array[RmCase], Array[RmCase]) = ([], [])
+  for body in [
+    "v.a = T::neu()",
+    "let x = T::neu(); v.a.kids.push(x)",
+    "let t = nb(); v.a = t; t.kids.push(T::neu())",
+    "T::neu().m = v.a.m",
+    "let mut x = nb(); T::fill(mut x); v.a = x",
+    "let mut x = nb(); T::fill(mut x); x.m = v.a.m",
+    "T::each(fn(p) { p.m = v.a.m })",
+    "v.f = T::mkf()",
+    "T::mkf()(v.a)",
+    "let k = T::mkf(); let t = nb(); k(t); v.a = t",
+    "T::put(v.a)",
+    "let t = nb(); T::put(t); v.a = t",
+  ] {
+    let f = "fn r$[T : Mk](g : Mutex[Vo], t : T) -> Unit { g.with_lock(fn(v) { " + body + " }); ignore(t) }"
+    let g = f + " fn s$[T : Mk](g : Mutex[Vo], t : T) -> Unit { r$(g, t) }"
+    for how in [(f, "!r$(g, X::{ n: 1 })"), (g, "!s$(g, X::{ n: 1 })")] {
+      // A call that is given nothing but a function (see `RI_FALSE`), or one of a function that a call made.
+      let false_report = body.contains("T::each") || body.contains("T::mkf()(") || body.contains("k(t)")
+      good.push(ri_case(body, how.0, how.1.replace("X", "Good"), good.length(), false_report))
+      bad.push(ri_case(body, how.0, how.1.replace("X", "Bad"), bad.length(), false))
+    }
+  }
+  let accepted = rm_accepted(bad, head=RL_HEAD + RI_HEAD + RI_TRAIT)
+  assert(accepted.length() == 0, "accepted:\n" + accepted.join("\n"))
+  rm_check_accepted(good, head=RL_HEAD + RI_HEAD + RI_TRAIT)
+}
+
+///|
+test "lock regions: what a function of another package makes is judged as one of this package" {
+  let dep =
+    #|pub struct Bag { pub mut m : Map[String, Int], pub mut kids : Array[Bag] }
+    #|#thread_local let TI : Bag = nb()
+    #|#thread_local let GET : () -> Bag = later(nb())
+    #|fn later(b : Bag) -> () -> Bag { fn() { b } }
+    #|pub fn nb() -> Bag { Bag::{ m: Map::new(), kids: [] } }
+    #|pub fn give() -> Bag { TI }
+    #|pub fn get() -> Bag { GET() }
+    #|pub fn make() -> Bag { ignore(TI.m.length()); nb() }
+    #|pub fn fill(mut b : Bag) -> Unit { b = TI }
+    #|pub fn clear(mut b : Bag) -> Unit { b = nb() }
+    #|pub fn each(k : (Bag) -> Unit) -> Unit { k(TI) }
+    #|pub fn put(b : Bag) -> Unit { b.m = TI.m }
+    #|pub trait Mk { fn neu() -> Bag }
+    #|pub fn run[T : Mk](g : Mutex[Array[Bag]], t : T) -> Unit { g.with_lock(fn(v) { v.push(T::neu()) }); ignore(t) }
+    #|
+  let head =
+    #|import "dep"
+    #|#thread_local let MINE : dep::Bag = dep::nb()
+    #|struct Good { n : Int }
+    #|struct Bad { n : Int }
+    #|impl dep::Mk for Good { fn neu() -> dep::Bag { dep::nb() } }
+    #|impl dep::Mk for Bad { fn neu() -> dep::Bag { MINE } }
+    #|
+  for stub in [false, true] {
+    let cr = check_source_files_with_imports("dep", ["lib.pion"], [dep], [], true)
+    assert(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+    let mut tc = cr.tc
+    if stub {
+      let text = emit_pion_stub_ex_tc(cr.pkg, cr.tc, "", "")
+      let sr = check_source_files_with_imports("dep", ["dep.pionstub"], [text], [], true)
+      assert(sr.diagnostics.length() == 0, check_result_to_json(sr.diagnostics))
+      tc = sr.tc
+    }
+    for case in [
+      ("g.with_lock(fn(v) { v.push(dep::give()) })", false),
+      ("g.with_lock(fn(v) { v.push(dep::get()) })", false),
+      ("g.with_lock(fn(v) { v.push(dep::make()) })", true),
+      ("g.with_lock(fn(v) { dep::give().m = v[0].m })", false),
+      ("g.with_lock(fn(v) { dep::get().m = v[0].m })", false),
+      ("g.with_lock(fn(v) { dep::make().m = v[0].m })", true),
+      ("g.with_lock(fn(v) { let mut b = dep::nb(); dep::fill(mut b); v.push(b) })", false),
+      ("g.with_lock(fn(v) { let mut b = dep::nb(); dep::clear(mut b); v.push(b) })", true),
+      ("g.with_lock(fn(v) { dep::each(fn(b) { v.push(b) }) })", false),
+      ("g.with_lock(fn(v) { dep::put(v[0]) })", false),
+      ("g.with_lock(fn(v) { let b = dep::nb(); v.push(b); dep::put(b) })", false),
+      ("dep::run(g, Good::{ n: 1 })", true),
+      ("dep::run(g, Bad::{ n: 1 })", false),
+    ] {
+      let (body, want) = case
+      let r = check_source_files_with_imports("app", ["main.pion"], [head + "pub fn q(g : Mutex[Array[dep::Bag]]) -> Unit { " + body + " }\n"], [ImportedPkg::{ name: "dep", tc }], true)
+      assert((r.diagnostics.length() == 0) == want, "stub: " + stub.to_string() + ", " + body + "\n" + check_result_to_json(r.diagnostics))
+      for d in r.diagnostics { assert(d.code == "E_NOT_SEND", check_result_to_json(r.diagnostics)) }
+    }
+  }
+}
+
+///|
+test "lock regions: one report for each thing that gets in or out" {
+  for case in [
+    ("", "v.a = gett()", "store an object that this call returns"),
+    ("", "let x = gett(); v.a = x; v.b = x", "store an object that this call returns"),
+    ("", "gett().m = v.a.m", "in what this call returns"),
+    ("", "v.f = store", "may alias `#thread_local` state"),
+    ("", "v.f = fn(x) { x.m = add_plain() }", "access mutable top-level"),
+    ("", "let k = fn(x : Bag) { KB.push(x) }; let c = On::{ on: k }; v.on = c", "outside the lock"),
+    // The function may be of either call.
+    ("fn h$(n : Int) -> (Bag) -> Unit { fn(x) { x.m.set(\"n\", n); KB.push(x) } }", "let mut k = h$(1); if v.a.m.length() > 0 { k = h$(2) }; k(v.a)", "Mutex callback to a function value"),
+    ("fn h$(b : Bag, mut k : (Int) -> Unit) -> Unit { k = fn(i) { b.m.set(\"a\", i) } }", "!let mut q = fn(_i : Int) { () }; g.with_lock(fn(v) { h$(v.a, mut q) }); q(1)", "outside the lock"),
+  ] {
+    let (fns, body, what) = case
+    let (_, json, ds) = check_one(RM_HEAD + RL_HEAD + RI_HEAD + ri_case("", fns, body, 0, false).src)
+    assert(ds.length() == 1 && ds[0].message.contains(what), body + "\n" + json)
+  }
+}
+
+///|
+test "lock regions: state that has an object and cannot get another one is exported as `hold:=`" {
+  let dep =
+    #|pub struct Leaf { pub mut n : Int }
+    #|struct Cfg { leaf : Leaf }
+    #|let CFG : Cfg = Cfg::{ leaf: Leaf::{ n: 0 } }
+    #|pub fn leaf() -> Leaf { CFG.leaf }
+    #|pub fn other() -> Leaf { ignore(CFG.leaf.n); Leaf::{ n: 1 } }
+    #|pub fn note(x : Leaf) -> Unit { CFG.leaf.n = x.n }
+    #|
+  for stub in [false, true] {
+    let cr = check_source_files_with_imports("dep", ["lib.pion"], [dep], [], true)
+    assert(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+    let mut tc = cr.tc
+    if stub {
+      let text = emit_pion_stub_ex_tc(cr.pkg, cr.tc, "", "")
+      let sr = check_source_files_with_imports("dep", ["dep.pionstub"], [text], [], true)
+      assert(sr.diagnostics.length() == 0, check_result_to_json(sr.diagnostics))
+      tc = sr.tc
+    }
+    let keys : Array[String] = []
+    for k in tc.mut_global_exports.keys() { if k.starts_with("hold:") { keys.push(k) } }
+    sig_sort_strs_fast(keys)
+    assert(keys.join(" ") == "hold: hold:=dep::Cfg[] hold:=dep::Leaf[]", "stub: " + stub.to_string() + ", " + keys.join(" "))
+    for case in [("v.push(dep::leaf())", false), ("v.push(dep::other())", true), ("dep::note(v[0])", true)] {
+      let (body, want) = case
+      let r = check_source_files_with_imports("app", ["main.pion"], ["import \"dep\"\npub fn q(g : Mutex[Array[dep::Leaf]]) -> Unit { g.with_lock(fn(v) { " + body + " }) }\n"], [ImportedPkg::{ name: "dep", tc }], true)
+      assert((r.diagnostics.length() == 0) == want, "stub: " + stub.to_string() + ", " + body + "\n" + check_result_to_json(r.diagnostics))
+    }
+  }
+}
