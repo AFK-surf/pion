@@ -5621,9 +5621,10 @@ fn pir_try_emit_tuple_pair_fused(
   s1 : LStmt,
   stmts : Array[LStmt],
   next_idx : Int,
+  limit : Int,
   tail : Option[LExpr],
   mention_cache : Array[Map[String, Int]],
-) -> Bool {
+) -> Int {
   let g = pe.g
   // Pattern 1: `LSLet(tmp, TTuple(es), LTuple(elems, _))` + `LSMatch(LVar(tmp, _), ...)`
   match (s0, s1) {
@@ -5635,8 +5636,18 @@ fn pir_try_emit_tuple_pair_fused(
       pir_arms_all_tuple_or_wild(arms, elems.length()) &&
       !pir_stmt_mentions_var(LSMatch(l_unit(), TUnit, arms, "", TUnit), tmp) &&
       pir_block_last_mention_cached(stmts, next_idx, tail, tmp, mention_cache) < 0 => {
-      pir_emit_stmt(pe, LSMatch(LTuple(elems, et), tty, arms, dest, ty))
-      return true
+      let mstmt = LSMatch(LTuple(elems, et), tty, arms, dest, ty)
+      if next_idx < limit && g.inline_ret_lbl.length() == 0 {
+        match stmts[next_idx] {
+          LSReturn(LVar(tn, rty)) if dest.length() > 0 && tn == dest => {
+            pir_emit_block_returning(pe, LBlock::{ stmts: [mstmt], tail: Some(LVar(tn, rty)) })
+            return 3
+          }
+          _ => ()
+        }
+      }
+      pir_emit_stmt(pe, mstmt)
+      return 2
     }
     _ => ()
   }
@@ -5652,11 +5663,11 @@ fn pir_try_emit_tuple_pair_fused(
       match rhs {
         LTuple(elems, _) if elems.length() == es.length() => {
           pir_emit_tuple_bind_direct(pe, elems, names, tys)
-          return true
+          return 2
         }
         LIte(_, _, _, TTuple(_)) => {
           pir_emit_stmt(pe, LSLetTuple(names, tys, rhs))
-          return true
+          return 2
         }
         _ => ()
       }
@@ -5677,11 +5688,11 @@ fn pir_try_emit_tuple_pair_fused(
       pir_emit_branch_into_tuple_slots(pe, s0, es, elem_slots)
       qbe_drop_dead_match_scrutinee(pe, s0, stmts, next_idx, tail, mention_cache)
       pir_emit_tuple_bind_from_slots(pe, elem_slots, es, names, tys)
-      return true
+      return 2
     }
     _ => ()
   }
-  false
+  0
 }
 
 ///|
@@ -5982,12 +5993,16 @@ fn pir_emit_stmts_seq(
     // Fusion 1: zero-box `sret` tuple call immediately destructured by `LSLetTuple`,
     // and zero-alloc tuple `match` / `if`-tuple destructuring.
     if i + 1 < limit {
-      if qbe_try_emit_chan_recv_via_match_into(pe, stmts[i], stmts[i + 1], false, stmts, i + 2, tail, mention_cache) ||
-        pir_try_emit_sret_tuple_let_fused(pe, stmts[i], stmts[i + 1], stmts, i + 2, tail, mention_cache) ||
-        pir_try_emit_tuple_pair_fused(pe, stmts[i], stmts[i + 1], stmts, i + 2, tail, mention_cache) {
-        i = i + 2
-        continue
+      let ret_match_after = g.inline_ret_lbl.length() == 0 && i + 2 < limit && (match (stmts[i + 1], stmts[i + 2]) {
+        (LSMatch(_, _, _, d, _), LSReturn(LVar(tn, _))) => d.length() > 0 && tn == d
+        _ => false
+      })
+      if (!ret_match_after && qbe_try_emit_chan_recv_via_match_into(pe, stmts[i], stmts[i + 1], false, stmts, i + 2, tail, mention_cache)) ||
+        pir_try_emit_sret_tuple_let_fused(pe, stmts[i], stmts[i + 1], stmts, i + 2, tail, mention_cache) {
+        i = i + 2; continue
       }
+      let tstep = pir_try_emit_tuple_pair_fused(pe, stmts[i], stmts[i + 1], stmts, i + 2, limit, tail, mention_cache)
+      if tstep > 0 { i = i + tstep; continue }
     }
     // Fusion 2/3/4 (including `borrow_oi_ptr_region` fallback): gated by `pir_borrow_enabled`
     // (`PION_J2_DISABLE=pir_borrow`, bit 512 on `QbeGen.j2_disable_mask`).
@@ -6064,11 +6079,19 @@ fn pir_emit_stmts_seq(
                       }
                     }
                     pe.flat_elem_ptrs.set(tmp, ep)
-                    pir_emit_stmt(pe, stmts[i + 1])
+                    let mut fstep = 2
+                    if g.inline_ret_lbl.length() == 0 && i + 2 < limit {
+                      match (stmts[i + 1], stmts[i + 2]) {
+                        (LSIf(_, _, _, d, _), LSReturn(LVar(tn, rty))) | (LSMatch(_, _, _, d, _), LSReturn(LVar(tn, rty))) if d.length() > 0 && tn == d => {
+                          pir_emit_block_returning(pe, LBlock::{ stmts: [stmts[i + 1]], tail: Some(LVar(tn, rty)) }); fstep = 3
+                        }
+                        _ => pir_emit_stmt(pe, stmts[i + 1])
+                      }
+                    } else { pir_emit_stmt(pe, stmts[i + 1]) }
                     pe.flat_elem_ptrs.remove(tmp)
                     pir_clear_ephemeral_borrows(pe, slot_pins)
                     if !is_next_ret && !g.block_term { pir_drop_temps(pe, arr_temps) }
-                    did_flat_peep = true; i = i + 2
+                    did_flat_peep = true; i = i + fstep
                   } else if last_u == i + 2 && pir_try_emit_flat_pair_call(pe, stmts, i, limit, tail, tmp, args, flat_ty, stride, last_u, mention_cache, pir_seq_cache(mut borrow_oi_defs), pir_seq_cache(mut borrow_oi_effs)) {
                     did_flat_peep = true; i = i + 3
                   }
@@ -6263,6 +6286,7 @@ fn pir_emit_stmts_seq(
           !pe.mut_vars.contains(aname) &&
           pe.mut_vars.contains(src) &&
           !pe.noescape_local_aggs.contains(dest) &&
+          !(pe.is_sret && g.inline_ret_lbl.length() == 0 && i + 2 < limit && (match stmts[i + 2] { LSReturn(LVar(tn, _)) => dest.length() > 0 && tn == dest; _ => false })) &&
           pir_block_last_mention_cached(stmts, i + 2, tail, aname, mention_cache) < 0 &&
           !pir_block_mentions_from(tb.stmts, 0, tb.tail, aname) =>
           if pir_try_emit_int_switch_with_alias(pe, cond, tb, eb, dest, ity, aname, src) {
