@@ -5637,13 +5637,10 @@ fn pir_try_emit_tuple_pair_fused(
       !pir_stmt_mentions_var(LSMatch(l_unit(), TUnit, arms, "", TUnit), tmp) &&
       pir_block_last_mention_cached(stmts, next_idx, tail, tmp, mention_cache) < 0 => {
       let mstmt = LSMatch(LTuple(elems, et), tty, arms, dest, ty)
-      if next_idx < limit && g.inline_ret_lbl.length() == 0 {
-        match stmts[next_idx] {
-          LSReturn(LVar(tn, rty)) if dest.length() > 0 && tn == dest => {
-            pir_emit_block_returning(pe, LBlock::{ stmts: [mstmt], tail: Some(LVar(tn, rty)) })
-            return 3
-          }
-          _ => ()
+      if g.inline_ret_lbl.length() == 0 {
+        match l_ret_pair_at(stmts, next_idx - 1, limit) {
+          Some((tn, _, rty)) => { pir_emit_block_returning(pe, LBlock::{ stmts: [mstmt], tail: Some(LVar(tn, rty)) }); return 3 }
+          None => ()
         }
       }
       pir_emit_stmt(pe, mstmt)
@@ -5993,10 +5990,7 @@ fn pir_emit_stmts_seq(
     // Fusion 1: zero-box `sret` tuple call immediately destructured by `LSLetTuple`,
     // and zero-alloc tuple `match` / `if`-tuple destructuring.
     if i + 1 < limit {
-      let ret_match_after = g.inline_ret_lbl.length() == 0 && i + 2 < limit && (match (stmts[i + 1], stmts[i + 2]) {
-        (LSMatch(_, _, _, d, _), LSReturn(LVar(tn, _))) => d.length() > 0 && tn == d
-        _ => false
-      })
+      let ret_match_after = pe.is_sret && g.inline_ret_lbl.length() == 0 && (l_ret_pair_at(stmts, i + 1, limit) is Some(_))
       if (!ret_match_after && qbe_try_emit_chan_recv_via_match_into(pe, stmts[i], stmts[i + 1], false, stmts, i + 2, tail, mention_cache)) ||
         pir_try_emit_sret_tuple_let_fused(pe, stmts[i], stmts[i + 1], stmts, i + 2, tail, mention_cache) {
         i = i + 2; continue
@@ -6080,14 +6074,10 @@ fn pir_emit_stmts_seq(
                     }
                     pe.flat_elem_ptrs.set(tmp, ep)
                     let mut fstep = 2
-                    if g.inline_ret_lbl.length() == 0 && i + 2 < limit {
-                      match (stmts[i + 1], stmts[i + 2]) {
-                        (LSIf(_, _, _, d, _), LSReturn(LVar(tn, rty))) | (LSMatch(_, _, _, d, _), LSReturn(LVar(tn, rty))) if d.length() > 0 && tn == d => {
-                          pir_emit_block_returning(pe, LBlock::{ stmts: [stmts[i + 1]], tail: Some(LVar(tn, rty)) }); fstep = 3
-                        }
-                        _ => pir_emit_stmt(pe, stmts[i + 1])
-                      }
-                    } else { pir_emit_stmt(pe, stmts[i + 1]) }
+                    match (if g.inline_ret_lbl.length() == 0 { l_ret_pair_at(stmts, i + 1, limit) } else { None }) {
+                      Some((tn, _, rty)) => { pir_emit_block_returning(pe, LBlock::{ stmts: [stmts[i + 1]], tail: Some(LVar(tn, rty)) }); fstep = 3 }
+                      None => pir_emit_stmt(pe, stmts[i + 1])
+                    }
                     pe.flat_elem_ptrs.remove(tmp)
                     pir_clear_ephemeral_borrows(pe, slot_pins)
                     if !is_next_ret && !g.block_term { pir_drop_temps(pe, arr_temps) }
@@ -6275,18 +6265,18 @@ fn pir_emit_stmts_seq(
             continue
           }
         // `return if … else …`: each branch returns what it gives, as at the end of the function.
-        (LSIf(_, _, _, dest, _), LSReturn(LVar(tn, rty))) | (LSMatch(_, _, _, dest, _), LSReturn(LVar(tn, rty))) if g.inline_ret_lbl.length() == 0 && tn == dest => {
-          pir_emit_block_returning(pe, LBlock::{ stmts: [stmts[i]], tail: Some(LVar(tn, rty)) })
-          i = i + 2
-          continue
-        }
+        (LSIf(_, _, _, _, _), _) | (LSMatch(_, _, _, _, _), _) if g.inline_ret_lbl.length() == 0 =>
+          match l_ret_pair_at(stmts, i, limit) {
+            Some((tn, _, rty)) => { pir_emit_block_returning(pe, LBlock::{ stmts: [stmts[i]], tail: Some(LVar(tn, rty)) }); i = i + 2; continue }
+            None => ()
+          }
         (LSLet(aname, aty, LVar(src, sty)), LSIf(cond, tb, eb, dest, ity)) if aname != src &&
           pir_is_switch_int_ty(aty) &&
           ty_compat_eq(aty, sty) &&
           !pe.mut_vars.contains(aname) &&
           pe.mut_vars.contains(src) &&
           !pe.noescape_local_aggs.contains(dest) &&
-          !(pe.is_sret && g.inline_ret_lbl.length() == 0 && i + 2 < limit && (match stmts[i + 2] { LSReturn(LVar(tn, _)) => dest.length() > 0 && tn == dest; _ => false })) &&
+          !(pe.is_sret && g.inline_ret_lbl.length() == 0 && (l_ret_pair_at(stmts, i + 1, limit) is Some(_))) &&
           pir_block_last_mention_cached(stmts, i + 2, tail, aname, mention_cache) < 0 &&
           !pir_block_mentions_from(tb.stmts, 0, tb.tail, aname) =>
           if pir_try_emit_int_switch_with_alias(pe, cond, tb, eb, dest, ity, aname, src) {
@@ -7007,6 +6997,7 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "", defer_r
       }
     }
     LSIf(cond, tb, eb, dest, ty) => {
+      if g.inline_ret_lbl.length() == 0 && dest.length() > 0 && pe.noescape_local_aggs.contains("!" + dest) { panic("pir internal error: returning LSIf dest in pir_emit_stmt: " + dest) }
       pir_clear_oob_cache(pe)
       let (if_stk, if_bytes) = qbe_match_pod_stk_slot(pe, dest, ty, true)
       let has_pod = if_stk.length() > 0
@@ -7081,6 +7072,7 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "", defer_r
       }
     }
     LSMatch(scrut, sty, arms, dest, ty) => {
+      if g.inline_ret_lbl.length() == 0 && dest.length() > 0 && pe.noescape_local_aggs.contains("!" + dest) { panic("pir internal error: returning LSMatch dest in pir_emit_stmt: " + dest) }
       pir_clear_oob_cache(pe)
       let pod = qbe_match_pod_stk_slot(pe, dest, ty, false).1 > 0
       let immut_dest = dest.length() > 0 && !pe.mut_vars.contains(dest) && !g.boxed_mut_vars.contains(dest)
