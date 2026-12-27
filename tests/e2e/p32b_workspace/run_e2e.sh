@@ -1411,6 +1411,26 @@ printf '%s' "$RFIX_OUT" | grep -q '`badge` is called `tag` now' || { echo "FAIL:
 RFIX_OUT="$(PION_CACHE_DIR="$TMP_DIR/pc_renamed" "$PIONC" check --fix --json "$RFIX/app")" || { echo "FAIL: renamed: --fix: $RFIX_OUT" >&2; exit 1; }
 grep -q '^pub fn f() -> Int { ui::tag(kind=2) }' "$RFIX/app/src/lib.pion" || { echo "FAIL: renamed: --fix wrote $(cat "$RFIX/app/src/lib.pion")" >&2; exit 1; }
 
+# 6f4. What is wrong in a default value is listed once, at the default and in the names of
+# its package, though every package that leaves the argument out finds it again.
+DFL_WS="$TMP_DIR/default_ws"
+mkdir -p "$DFL_WS/base/src" "$DFL_WS/m1/src" "$DFL_WS/m2/src"
+printf '[workspace]\nmembers = ["base", "m1", "m2"]\n' > "$DFL_WS/pion.toml"
+printf '[package]\nname = "dbase"\nversion = "0.1.0"\n' > "$DFL_WS/base/pion.toml"
+printf 'pub enum Kind { Plain }\npub fn show(k~ : Kind = Kind::Nop, n~ : Int = missing) -> Int { ignore(k); n }\n' > "$DFL_WS/base/src/lib.pion"
+for m in m1 m2; do
+  printf '[package]\nname = "%s"\nversion = "0.1.0"\n\n[dependencies]\ndbase = { path = "../base" }\n' "$m" > "$DFL_WS/$m/pion.toml"
+  printf 'import "dbase"\npub fn %s() -> Int { dbase::show() + dbase::show() }\n' "$m" > "$DFL_WS/$m/src/lib.pion"
+done
+for how in "--jobs 1" "--jobs 4" --fix; do
+  # shellcheck disable=SC2086
+  DFL_OUT="$(PION_CACHE_DIR="$TMP_DIR/pc_default" "$PIONC" check $how --json "$DFL_WS" || true)"
+  [ "$(printf '%s\n' "$DFL_OUT" | grep -o '"message":"[^"]*"' | tr '\n' ' ')" = '"message":"enum `Kind` has no variant `Nop`" "message":"undefined identifier `missing`" ' ] || {
+    echo "FAIL: two wrong default values, check $how: $DFL_OUT" >&2
+    exit 1
+  }
+done
+
 # 6g. Filtered transitive dependency CLI slot ordering (`-p base -p ext ws/aa ext ws/bb`
 # emits `base` before `ext`; `-p bb -p ext ws/aa ext ws/bb` emits `ext` before `base`).
 FLT_WS="$TMP_DIR/flt_slot_ws"

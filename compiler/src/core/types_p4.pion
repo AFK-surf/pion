@@ -7729,6 +7729,22 @@ fn tc_default_val_mismatch_fix(p : Param, pty : Ty, dty : Ty) -> String {
 }
 
 ///|
+/// Reports `def`, the default value of parameter `i`, which is not of the parameter's type. The
+/// check of the declaration and that of a call without the argument say it alike (`diags_once`).
+fn tc_err_default_ty(tc : TypeChecker, decl : FnDecl, i : Int, def : Expr, want : Ty, got : Ty) -> Unit {
+  let p = decl.params[i]
+  tc_err(
+    tc,
+    expr_span(def),
+    "E_TYPE_MISMATCH",
+    "default value type mismatch for parameter `" + p.name + "` of `" + decl.name + "`",
+    ty_to_string(want),
+    ty_to_string(got),
+    tc_default_val_mismatch_fix(p, want, got),
+  )
+}
+
+///|
 fn tc_empty_const_plan() -> ConstInitPlan {
   ConstInitPlan::{
     order: [],
@@ -7821,7 +7837,7 @@ pub fn tc_finish_post_p3_serial(
   }
   let cr = CheckedPackage::{ pkg: pkg, tc: tc, diagnostics: tc.diagnostics }
   mf_attach(cr, sources, parse_diags, imported, dep_aliases, dep_targets)
-  tc_append_non_parse_diags(pkg, parse_diags, tc.diagnostics)
+  tc_append_non_parse_diags(pkg, parse_diags, tc.diagnostics, imported)
   parse_diags
 }
 
@@ -8092,21 +8108,7 @@ fn tc_check_pass3_and_finish(
                     let dty = check_expr(tc, env, def, Some(finfo.param_tys[pi]))
                     env.track_unique = false
                     env.in_default_expr = saved_in_def_expr
-                    if !ty_compat(finfo.param_tys[pi], dty) {
-                      tc_err(
-                        tc,
-                        expr_span(def),
-                        "E_TYPE_MISMATCH",
-                        "default value type mismatch for parameter `" +
-                        fd.params[pi].name +
-                        "` of `" +
-                        fd.name +
-                        "`",
-                        ty_to_string(finfo.param_tys[pi]),
-                        ty_to_string(dty),
-                        tc_default_val_mismatch_fix(fd.params[pi], finfo.param_tys[pi], dty),
-                      )
-                    }
+                    if !ty_compat(finfo.param_tys[pi], dty) { tc_err_default_ty(tc, fd, pi, def, finfo.param_tys[pi], dty) }
                   }
                   None => ()
                 }
@@ -8416,21 +8418,7 @@ fn tc_check_pass3_and_finish(
                           let dty = check_expr(tc, env, def, Some(finfo.param_tys[pi]))
                           env.track_unique = false
                           env.in_default_expr = saved_in_def_expr
-                          if !ty_compat(finfo.param_tys[pi], dty) {
-                            tc_err(
-                              tc,
-                              expr_span(def),
-                              "E_TYPE_MISMATCH",
-                              "default value type mismatch for parameter `" +
-                              md.params[pi].name +
-                              "` of `" +
-                              md.name +
-                              "`",
-                              ty_to_string(finfo.param_tys[pi]),
-                              ty_to_string(dty),
-                              tc_default_val_mismatch_fix(md.params[pi], finfo.param_tys[pi], dty),
-                            )
-                          }
+                          if !ty_compat(finfo.param_tys[pi], dty) { tc_err_default_ty(tc, md, pi, def, finfo.param_tys[pi], dty) }
                         }
                         None => ()
                       }
@@ -8916,6 +8904,44 @@ fn tc_decl_start_line(d : Decl) -> Int {
 }
 
 ///|
+/// `found`, each report once, with the edits of its repeats. A call without the argument has the
+/// default value checked again, which finds what the check of the declaration found. If that is in
+/// another package, whose check has told it, it is left out here (the names in it may differ).
+fn diags_once(pkg : Package, found : Array[Diagnostic], imported : Array[ImportedPkg]) -> Array[Diagnostic] {
+  if found.length() == 0 { return found }
+  let place = fn(d : Diagnostic) -> String { [d.file, d.line.to_string(), d.col.to_string(), d.code].join("\n") }
+  let told : Map[String, Bool] = Map([])
+  for ip in imported {
+    for d in ip.tc.diagnostics { told.set(place(d), true) }
+  }
+  let own : Map[String, Bool] = Map([])
+  for f in pkg.files { own.set(f.path, true) }
+  let at : Map[String, Int] = Map([])
+  let had : Map[String, Bool] = Map([])
+  let out : Array[Diagnostic] = []
+  for d in found {
+    if told.contains(place(d)) && !own.contains(d.file) { continue }
+    let key = [place(d), d.message, d.expected, d.found].join("\n")
+    let i = match at.get(key) {
+      Some(i) => i
+      None => {
+        at.set(key, out.length())
+        out.push(Diagnostic::{ ..d, edits: [] })
+        out.length() - 1
+      }
+    }
+    for e in d.edits {
+      let edit = key + "\n" + tc_edit_key(e)
+      if !had.contains(edit) {
+        had.set(edit, true)
+        out[i].edits.push(e)
+      }
+    }
+  }
+  out
+}
+
+///|
 /// Appends type-checker diagnostics onto `all_diags`, suppressing noisy
 /// cascading type errors within the enclosing top-level declaration line range
 /// of each `E_PARSE` syntax error. Unaffected sibling declarations in the same
@@ -8924,8 +8950,10 @@ fn tc_decl_start_line(d : Decl) -> Int {
 fn tc_append_non_parse_diags(
   pkg : Package,
   all_diags : Array[Diagnostic],
-  tc_diags : Array[Diagnostic],
+  found : Array[Diagnostic],
+  imported : Array[ImportedPkg],
 ) -> Unit {
+  let tc_diags = diags_once(pkg, found, imported)
   let parse_by_file : Map[String, Array[Int]] = Map([])
   let mut has_parse_err = false
   let mut i = 0
@@ -9087,7 +9115,7 @@ fn check_source_files_with_imports_mapped_plan(
       parse_diags=all_diags, post_diag_cuts=post_diag_cuts)
   } else if cr.diagnostics.length() > 0 {
     mf_attach(cr, sources, all_diags, imported, dep_aliases, dep_targets)
-    tc_append_non_parse_diags(pkg, all_diags, cr.diagnostics)
+    tc_append_non_parse_diags(pkg, all_diags, cr.diagnostics, imported)
   }
   match on_phase {
     Some(observe) => observe("typecheck")
@@ -9171,7 +9199,7 @@ pub fn check_source_files_with_imports_mapped_dep(
     Map([]),
     true,
   )
-  tc_append_non_parse_diags(pkg, all_diags, cr.diagnostics)
+  tc_append_non_parse_diags(pkg, all_diags, cr.diagnostics, imported)
   CheckedPackage::{ pkg: pkg, tc: cr.tc, diagnostics: all_diags }
 }
 
@@ -9215,7 +9243,7 @@ pub fn check_source_files_with_imports_types(
     qt_filter_files,
     false,
   )
-  tc_append_non_parse_diags(pkg, all_diags, cr.diagnostics)
+  tc_append_non_parse_diags(pkg, all_diags, cr.diagnostics, imported)
   CheckedPackage::{ pkg: pkg, tc: cr.tc, diagnostics: all_diags }
 }
 
@@ -9247,7 +9275,7 @@ pub fn check_parsed_files_with_imports_mapped(
     record_analyze,
     None,
   )
-  tc_append_non_parse_diags(pkg, all_diags, cr.diagnostics)
+  tc_append_non_parse_diags(pkg, all_diags, cr.diagnostics, imported)
   CheckedPackage::{ pkg: pkg, tc: cr.tc, diagnostics: all_diags }
 }
 
@@ -9284,7 +9312,7 @@ pub fn check_parsed_files_with_imports_types(
     qt_filter_files,
     false,
   )
-  tc_append_non_parse_diags(pkg, all_diags, cr.diagnostics)
+  tc_append_non_parse_diags(pkg, all_diags, cr.diagnostics, imported)
   CheckedPackage::{ pkg: pkg, tc: cr.tc, diagnostics: all_diags }
 }
 
@@ -9327,7 +9355,7 @@ pub fn check_parsed_files_with_imports_selective(
     generic_decls_only=true,
     mg_edges=mg_edges,
   )
-  tc_append_non_parse_diags(pkg, all_diags, cr.diagnostics)
+  tc_append_non_parse_diags(pkg, all_diags, cr.diagnostics, imported)
   CheckedPackage::{ pkg: pkg, tc: cr.tc, diagnostics: all_diags }
 }
 
