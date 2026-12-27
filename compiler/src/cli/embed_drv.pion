@@ -331,14 +331,9 @@ fn drv_embed_emb_text(k0 : String, reqs_text : String) -> String {
 }
 
 ///|
-/// The request list `obj/K0.emb` records, or `None` when it is missing, of
-/// another version, bound to another key, truncated or altered: all of which
-/// are a plain miss (the next compilation writes it again).
-fn drv_embed_read_emb(world : World, cache_dir : String, k0 : String) -> Option[String] {
-  let text = match fs_read_if_exists(world, drv_embed_emb_path(cache_dir, k0)) {
-    Ok(Some(t)) => t
-    _ => return None
-  }
+/// Validates `obj/K0.emb` text (version, bound `k0`, line count, SHA-256) and
+/// returns its request body, or `None` when malformed, mismatched or empty.
+fn drv_embed_parse_emb_text(k0 : String, text : String) -> Option[String] {
   let nl = drv_find_substr(text, "\n", 0)
   if nl < 0 {
     return None
@@ -352,6 +347,18 @@ fn drv_embed_read_emb(world : World, cache_dir : String, k0 : String) -> Option[
     return None
   }
   Some(body)
+}
+
+///|
+/// The request list `obj/K0.emb` records, or `None` when it is missing, of
+/// another version, bound to another key, truncated or altered: all of which
+/// are a plain miss (the next compilation writes it again).
+fn drv_embed_read_emb(world : World, cache_dir : String, k0 : String) -> Option[String] {
+  let text = match fs_read_if_exists(world, drv_embed_emb_path(cache_dir, k0)) {
+    Ok(Some(t)) => t
+    _ => return None
+  }
+  drv_embed_parse_emb_text(k0, text)
 }
 
 ///|
@@ -403,6 +410,42 @@ fn drv_embed_parse_reqs(env : DrvEmbedEnv, body : String, paths : Array[String])
 }
 
 ///|
+/// Resolves a validated request list body against the current `env` and
+/// `paths` without reading or writing shared CAS.
+fn drv_embed_redirect_body(
+  world : World,
+  k0 : String,
+  env : DrvEmbedEnv,
+  paths : Array[String],
+  body : String,
+) -> Option[(String, EmbedResolved)] {
+  let reqs = match drv_embed_parse_reqs(env, body, paths) {
+    Some(r) => r
+    None => return None
+  }
+  let res = drv_embed_resolve(world, env, reqs)
+  if res.reqs_text != body {
+    return None
+  }
+  Some((drv_embed_k1(k0, res.digest), res))
+}
+
+///|
+/// Validates `.emb` text and resolves its request list without touching shared CAS.
+fn drv_embed_redirect_from_text(
+  world : World,
+  k0 : String,
+  env : DrvEmbedEnv,
+  paths : Array[String],
+  text : String,
+) -> Option[(String, EmbedResolved)] {
+  match drv_embed_parse_emb_text(k0, text) {
+    Some(body) => drv_embed_redirect_body(world, k0, env, paths, body)
+    None => None
+  }
+}
+
+///|
 /// The `K1` a package whose `K0` missed is stored under: `None` when it has
 /// no valid `obj/K0.emb` (no requests, or never compiled), else the resolution
 /// of its recorded requests (diagnostics included: a file deleted since the
@@ -423,15 +466,7 @@ fn drv_embed_redirect(
     Some(p) => drv_cas_pin_add(p, k0)
     None => ()
   }
-  let reqs = match drv_embed_parse_reqs(env, body, paths) {
-    Some(r) => r
-    None => return None
-  }
-  let res = drv_embed_resolve(world, env, reqs)
-  if res.reqs_text != body {
-    return None
-  }
-  Some((drv_embed_k1(k0, res.digest), res))
+  drv_embed_redirect_body(world, k0, env, paths, body)
 }
 
 ///|
@@ -475,16 +510,41 @@ fn drv_embed_compile(
       if res.reqs_text.length() > 0 {
         // Atomic (temporary file + rename); recorded under `K0` in the CAS
         // index like any artifact (`drv_cas_key_files`: `obj/<K0>.emb`).
-        let _ = fs_mkdir_p(world, cache_dir + "/obj")
         let emb = drv_embed_emb_text(k0, res.reqs_text)
-        if drv_write_cas_text_atomic(world, drv_embed_emb_path(cache_dir, k0), emb) {
-          match pin {
-            Some(p) => {
-              drv_cas_pin_add(p, k0)
-              drv_cas_record_and_evict_pinned(world, cache_dir, k0, emb.length().to_int64(), p)
+        let dst = drv_embed_emb_path(cache_dir, k0)
+        let published = match pin {
+          Some(p) =>
+            if p.lock_handle < 0L {
+              false
+            } else {
+              let _ = fs_mkdir_p(world, cache_dir + "/obj")
+              let tmp = drv_tmp_path(dst, drv_tmp_tag(world, k0))
+              match fs_write(world, tmp, emb) {
+                Ok(_) =>
+                  if drv_cas_publish_file_pinned(world, cache_dir, p, [k0], tmp, dst) {
+                    drv_cas_record_and_evict_pinned(world, cache_dir, k0, emb.length().to_int64(), p)
+                    true
+                  } else {
+                    let _ = fs_remove(world, tmp)
+                    false
+                  }
+                Err(_) => {
+                  let _ = fs_remove(world, tmp)
+                  false
+                }
+              }
             }
-            None => drv_cas_record_and_evict(world, cache_dir, k0, emb.length().to_int64())
+          None => {
+            let _ = fs_mkdir_p(world, cache_dir + "/obj")
+            if drv_write_cas_text_atomic(world, dst, emb) {
+              drv_cas_record_and_evict(world, cache_dir, k0, emb.length().to_int64())
+              true
+            } else {
+              false
+            }
           }
+        }
+        if published {
           // Test hook: hold here, requests recorded and artifacts not yet built.
           drv_test_fifo_pause(world, "PION_TEST_CAS_SF_EMB_PAUSE")
         }
@@ -537,26 +597,116 @@ fn drv_embed_blob_objs(
     Err(e) => return Err(e)
     Ok(f) => if direct { f.front } else { f.host }
   }
-  let _ = fs_mkdir_p(world, cache_dir + "/obj")
+  let neg_lock = match pin {
+    Some(p) => p.lock_handle < 0L
+    None => false
+  }
+  if !neg_lock {
+    let _ = fs_mkdir_p(world, cache_dir + "/obj")
+  }
+  let keys : Array[String] = []
+  let objs : Array[String] = []
   let mut i = 0
   while i < shas.length() {
-    let sha = shas[i]
-    let key = embed_blob_obj_key(blob_fp, sha, qbe_target, ver, seh, direct)
-    let obj = cache_dir + "/obj/" + key + ".o"
-    match pin {
-      Some(p) => drv_cas_pin_add(p, key)
-      None => ()
+    let key = embed_blob_obj_key(blob_fp, shas[i], qbe_target, ver, seh, direct)
+    keys.push(key)
+    objs.push(cache_dir + "/obj/" + key + ".o")
+    i = i + 1
+  }
+  let priv : Map[String, String] = Map([])
+  let hits : Array[Bool] = match pin {
+    Some(p) if p.lock_handle >= 0L => {
+      let arr = drv_cas_pin_and_verify_batch(world, cache_dir, p, keys, objs)
+      let mut hi = 0
+      while hi < arr.length() {
+        if arr[hi] {
+          arr[hi] = match drv_lstat_regular_size(world, objs[hi]) {
+            Some(sz) if sz >= 64L => true
+            _ => false
+          }
+        }
+        hi = hi + 1
+      }
+      arr
     }
-    if !drv_is_nonempty_regular_file(world, obj) {
+    Some(p) => {
+      let arr : Array[Bool] = []
+      let mut hi = 0
+      while hi < objs.length() {
+        let ok = match drv_read_chunk_meta(world, cache_dir, keys[hi]) {
+          Some((exp_sz, exp_sha)) =>
+            match drv_stage_private_obj_copy_verified(
+              world,
+              p,
+              objs[hi],
+              keys[hi] + ".o",
+              exp_sz,
+              exp_sha,
+            ) {
+              Some(priv_p) => {
+                priv.set(objs[hi], priv_p)
+                true
+              }
+              None => false
+            }
+          None => false
+        }
+        arr.push(ok)
+        hi = hi + 1
+      }
+      arr
+    }
+    None => {
+      let arr : Array[Bool] = []
+      let mut hi = 0
+      while hi < objs.length() {
+        arr.push(drv_is_nonempty_regular_file(world, objs[hi]))
+        hi = hi + 1
+      }
+      arr
+    }
+  }
+  let miss_keys : Array[String] = []
+  let miss_tmps : Array[String] = []
+  let miss_objs : Array[String] = []
+  let mut miss_stage_dir = ""
+  i = 0
+  while i < shas.length() {
+    if !hits[i] {
+      let sha = shas[i]
+      let key = keys[i]
+      let obj = objs[i]
       let bytes = match res.blob_bytes.get(sha) {
         Some(b) => b
-        None => return Err("E_EMBED_INTERNAL: no bytes for the embedded blob " + sha)
+        None => {
+          drv_remove_files(world, miss_tmps, 0)
+          return Err("E_EMBED_INTERNAL: no bytes for the embedded blob " + sha)
+        }
+      }
+      let stage_obj = match pin {
+        Some(p) if p.lock_handle < 0L => {
+          if miss_stage_dir.length() == 0 {
+            match drv_cas_pin_priv_obj_dir(world, p) {
+              Ok(pd) => miss_stage_dir = pd
+              Err(e) => {
+                drv_remove_files(world, miss_tmps, 0)
+                return Err(e)
+              }
+            }
+          }
+          miss_stage_dir + "/" + key + ".o"
+        }
+        _ => obj
       }
       let tag = drv_tmp_tag(world, key)
-      let ssa = drv_tmp_path(obj + ".ssa", tag)
-      let tmp = drv_tmp_path(obj, tag)
+      let ssa = drv_tmp_path(stage_obj + ".ssa", tag)
+      let tmp = drv_tmp_path(stage_obj, tag)
       match fs_write(world, ssa, embed_blob_qbe_data(sha, bytes)) {
-        Err(e) => return Err("failed to write " + ssa + ": " + e)
+        Err(e) => {
+          let _ = fs_remove(world, ssa)
+          drv_remove_files(world, miss_tmps, 0)
+          return Err("failed to write " + ssa + ": " + e)
+        }
         Ok(_) => ()
       }
       let rc = if direct {
@@ -580,14 +730,60 @@ fn drv_embed_blob_objs(
       let _ = fs_remove(world, ssa)
       if rc != 0 {
         let _ = fs_remove(world, tmp)
+        drv_remove_files(world, miss_tmps, 0)
         return Err("failed to build the data object of an embedded file (sha256 " + sha + "): exit code " + rc.to_string())
       }
-      if !drv_publish_tmp(world, tmp, obj, true) {
-        return Err("failed to publish " + obj)
-      }
-      drv_cas_record_and_evict(world, cache_dir, key, fs_size(world, obj))
+      miss_keys.push(key)
+      miss_tmps.push(tmp)
+      miss_objs.push(obj)
     }
-    out.push(obj)
+    i = i + 1
+  }
+  if miss_tmps.length() > 0 {
+    match pin {
+      Some(p) =>
+        match drv_publish_unit_objs_pinned(world, miss_tmps, miss_objs, pin=Some(p), priv_objs_out=Some(priv)) {
+          Err(e) => return Err(e)
+          Ok(shared_ok) =>
+            if shared_ok {
+              let new_keys : Array[String] = []
+              let new_sizes : Array[Int64] = []
+              let mut j = 0
+              while j < miss_keys.length() {
+                if !priv.contains(miss_objs[j]) {
+                  new_keys.push(miss_keys[j])
+                  new_sizes.push(drv_cas_key_disk_bytes(world, cache_dir, miss_keys[j]))
+                }
+                j = j + 1
+              }
+              if new_keys.length() > 0 {
+                drv_cas_record_batch_and_evict_pinned(world, cache_dir, new_keys, new_sizes, p)
+              }
+            }
+        }
+      None => {
+        let new_keys : Array[String] = []
+        let new_sizes : Array[Int64] = []
+        let mut j = 0
+        while j < miss_tmps.length() {
+          if !drv_publish_tmp(world, miss_tmps[j], miss_objs[j], true) {
+            drv_remove_files(world, miss_tmps, j + 1)
+            return Err("failed to publish " + miss_objs[j])
+          }
+          new_keys.push(miss_keys[j])
+          new_sizes.push(drv_cas_key_disk_bytes(world, cache_dir, miss_keys[j]))
+          j = j + 1
+        }
+        drv_cas_record_batch_and_evict(world, cache_dir, new_keys, new_sizes)
+      }
+    }
+  }
+  i = 0
+  while i < objs.length() {
+    match priv.get(objs[i]) {
+      Some(priv_p) => out.push(priv_p)
+      None => out.push(objs[i])
+    }
     i = i + 1
   }
   Ok(out)
@@ -722,10 +918,10 @@ fn drv_embed_set_nodes(nodes : Array[PkgNodeInput], defines : Map[String, String
 }
 
 ///|
-/// CAS key of a blob data object path `<cache>/obj/<key>.o`.
+/// CAS key of a blob data object path `<cache>/obj/<key>.o`, or "" for a
+/// private-stage fallback path outside `obj/`.
 fn drv_embed_obj_key_of(obj : String) -> String {
-  let base = drv_path_basename(obj)
-  if drv_ends_with(base, ".o") { slice_str(base, 0, base.length() - 2) } else { base }
+  drv_cas_obj_key_from_path(obj)
 }
 
 ///|
@@ -958,6 +1154,20 @@ fn drv_embed_diag_lt(p : Diagnostic, q : Diagnostic) -> Bool {
 }
 
 ///|
+/// Canonical `<key>.o` basename when `p` is a cached or private-stage CAS
+/// object (`drv_is_cas_hex_key` + `.o`), or `""` otherwise.
+fn drv_embed_blob_basename(p : String) -> String {
+  let base = drv_path_basename(p)
+  if drv_ends_with(base, ".o") {
+    let stem = slice_str(base, 0, base.length() - 2)
+    if drv_is_cas_hex_key(stem) {
+      return base
+    }
+  }
+  ""
+}
+
+///|
 /// The one place blob data objects join a link: `objs` (with their CAS
 /// `keys`, parallel, or none) without repeated paths, then the data object of
 /// every blob of `parts` not already among them. Two packages embedding the
@@ -976,12 +1186,17 @@ fn drv_embed_link_inputs(
 ) -> Result[(Array[String], Array[String]), String] {
   let with_keys = keys.length() == objs.length()
   let seen : Map[String, Bool] = Map([])
+  let seen_base : Map[String, Bool] = Map([])
   let o2 : Array[String] = []
   let k2 : Array[String] = []
   let mut i = 0
   while i < objs.length() {
-    if !seen.contains(objs[i]) {
+    let b = drv_embed_blob_basename(objs[i])
+    if !seen.contains(objs[i]) && (b.length() == 0 || !seen_base.contains(b)) {
       seen.set(objs[i], true)
+      if b.length() > 0 {
+        seen_base.set(b, true)
+      }
       o2.push(objs[i])
       if with_keys {
         k2.push(keys[i])
@@ -998,8 +1213,12 @@ fn drv_embed_link_inputs(
     Ok(bo) => {
       i = 0
       while i < bo.length() {
-        if !seen.contains(bo[i]) {
+        let b = drv_embed_blob_basename(bo[i])
+        if !seen.contains(bo[i]) && (b.length() == 0 || !seen_base.contains(b)) {
           seen.set(bo[i], true)
+          if b.length() > 0 {
+            seen_base.set(b, true)
+          }
           o2.push(bo[i])
           if with_keys {
             k2.push(drv_embed_obj_key_of(bo[i]))

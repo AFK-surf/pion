@@ -1459,3 +1459,78 @@ test "drv_inline_rc_ssa expands slot_set-only >1MB module identically across job
     assert_true(outj == out1, "drv_inline_rc_ssa parity mismatch for jobs=" + jobs.to_string())
   }
 }
+
+///|
+test "drv_ws_dedup_pion_groups deduplicates canonical blob basename across shared and private paths" (w : World) {
+  let d = cas_batch_test_dir(w)
+  let shared = d + "/obj"
+  let priv = d + "/priv"
+  let _ = fs_mkdir_p(w, shared)
+  let _ = fs_mkdir_p(w, priv)
+  let k_key = sha256_hex("ws-dedup-k")
+  let b_key = sha256_hex("ws-dedup-b")
+  let t_key = sha256_hex("ws-dedup-t")
+  let shared_k = shared + "/" + k_key + ".o"
+  let priv_k = priv + "/" + k_key + ".o"
+  let shared_b = shared + "/" + b_key + ".o"
+  let shared_t = shared + "/" + t_key + ".o"
+  for pair in [(shared_k, "K"), (priv_k, "K"), (shared_b, "B"), (shared_t, "T")] {
+    let (p, body) = pair
+    if fs_write(w, p, body) is Err(e) {
+      drv_rm_rf(w, d)
+      panic("failed to write " + p + ": " + e)
+    }
+  }
+  let sids = ["pkg0", "pkg1"]
+  let (objs_mixed, groups_mixed) = drv_ws_dedup_pion_groups(
+    sids,
+    [[shared_k], [priv_k, shared_b]],
+    ["", ""],
+    true,
+  )
+  let (objs_shared, groups_shared) = drv_ws_dedup_pion_groups(
+    sids,
+    [[shared_k], [shared_k, shared_b]],
+    ["", ""],
+    true,
+  )
+  let qbe_target = drv_host_native_target(w)
+  let apple_tools = drv_probe_apple_tools(w, qbe_target)
+  let with_tail : Array[String] = []
+  for p in objs_mixed { with_tail.push(p) }
+  with_tail.push(shared_t)
+  let link_res = drv_embed_link_inputs(w, d, qbe_target, apple_tools, "", [], None, with_tail, [])
+  let prov_res = match link_res {
+    Ok((merged, _)) => (Ok(merged), drv_prov_layer1_files(w, merged, groups_mixed, cache_dir=d))
+    Err(e) => (Err(e), Err(e))
+  }
+  drv_rm_rf(w, d)
+
+  assert_eq(groups_mixed.length(), 2)
+  assert_eq(groups_mixed[0].0, "pkg0")
+  assert_eq(groups_mixed[0].1, 1)
+  assert_eq(groups_mixed[1].0, "pkg1")
+  assert_eq(groups_mixed[1].1, 1)
+  assert_eq(groups_shared.length(), 2)
+  assert_eq(groups_shared[0].1, 1)
+  assert_eq(groups_shared[1].1, 1)
+  assert_eq(objs_mixed.length(), 2)
+  assert_eq(objs_mixed[0], shared_k)
+  assert_eq(objs_mixed[1], shared_b)
+  assert_eq(objs_shared.length(), 2)
+  assert_eq(objs_shared[0], shared_k)
+  assert_eq(objs_shared[1], shared_b)
+  match prov_res.0 {
+    Ok(merged) => {
+      assert_eq(merged.length(), 3)
+      assert_eq(merged[0], shared_k)
+      assert_eq(merged[1], shared_b)
+      assert_eq(merged[2], shared_t)
+    }
+    Err(e) => panic("drv_embed_link_inputs failed: " + e)
+  }
+  match prov_res.1 {
+    Ok(_) => ()
+    Err(e) => panic("drv_prov_layer1_files failed: " + e)
+  }
+}

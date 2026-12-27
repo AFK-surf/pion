@@ -1040,5 +1040,270 @@ else
   fail "tables"
 fi
 PY_PID=""
+
+# --- 12. negative-lock cold CAS parallel K1 handoff (fork pool + subprocess workers) ---
+python3 -S - "$PY_PIONC" "$PY_TMP" <<'PY' || fail "negative-lock parallel K1 handoff"
+import glob, json, os, subprocess, sys
+
+pionc, tmp = sys.argv[1], sys.argv[2]
+EXE = ".exe" if os.name == "nt" else ""
+root = os.path.join(tmp, "neg_lock_par")
+pad = "".join(f"// pad line {i:03d}: keep package source bytes well above 2048\n" for i in range(45))
+
+def write(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", newline="\n") as f:
+        f.write(text)
+
+def writeb(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb") as f:
+        f.write(data)
+
+def toml(name, deps=""):
+    return f'[package]\nname = "{name}"\nversion = "1.0.0"\n' + (f"\n[dependencies]\n{deps}" if deps else "")
+
+for m, txt, raw in [("p1", "alpha-embed", b"\x00\x01P1"), ("p2", "beta-embed", b"\x02\x03P2")]:
+    write(os.path.join(root, m, "pion.toml"), toml(m))
+    write(os.path.join(root, m, "src", f"{m}.txt"), txt)
+    writeb(os.path.join(root, m, "src", f"{m}.bin"), raw)
+    write(
+        os.path.join(root, m, "src", "lib.pion"),
+        pad
+        + f'let TXT : String = include_str("{m}.txt")\n'
+        + f'let RAW : ImmBytes = include_bytes("{m}.bin")\n'
+        + 'pub fn embed_val() -> String {\n  TXT + ":" + RAW.length().to_string()\n}\n',
+    )
+
+app = os.path.join(root, "app")
+write(os.path.join(app, "pion.toml"), toml("app", 'p1 = { path = "../p1" }\np2 = { path = "../p2" }\n'))
+write(
+    os.path.join(app, "src", "main.pion"),
+    'import "p1"\nimport "p2"\n\npub fn main(world : World) -> Int {\n  io_println(world, p1::embed_val() + "|" + p2::embed_val())\n  0\n}\n',
+)
+
+modes = [("subproc", {"PION_NO_FORK_EMIT": "1", "PION_WS_PAR_MIN_PKG_BYTES": "0"})]
+if os.name != "nt":
+    modes.insert(0, ("fork", {}))
+
+for mode_name, extra in modes:
+    cas = os.path.join(root, f"cas_{mode_name}")
+    os.makedirs(cas, exist_ok=True)
+    # Block only cache/pins with a regular file so pin.lock_handle < 0 while
+    # the rest of the CAS remains writable.
+    with open(os.path.join(cas, "pins"), "w", newline="\n") as f:
+        f.write("not-a-dir\n")
+    out = os.path.join(root, f"bin_{mode_name}{EXE}")
+    diag = os.path.join(root, f"diag_{mode_name}.json")
+    env = dict(os.environ, PION_CACHE_DIR=cas, PION_STRICT_PARALLEL="1")
+    for k in ("PION_NO_FORK_EMIT", "PION_WS_PAR_MIN_PKG_BYTES", "PION_WS_PAR_MAX_ANC_BYTES", "PION_TEST_WS_PRE_PUBLISH_BARRIER"):
+        env.pop(k, None)
+    env.update(extra)
+    p = subprocess.run(
+        [pionc, "build", "--jobs", "2", f"--diag-compile={diag}", "-o", out, app],
+        capture_output=True, encoding="utf-8", errors="replace", env=env, timeout=300,
+    )
+    if p.returncode != 0:
+        raise SystemExit(f"{mode_name}: build failed rc={p.returncode}: {p.stdout}{p.stderr}")
+    run_p = subprocess.run([out], capture_output=True, encoding="utf-8", errors="replace", timeout=120)
+    got = run_p.stdout.replace("\r", "")
+    want = "alpha-embed:4|beta-embed:4\n"
+    if run_p.returncode != 0 or got != want:
+        raise SystemExit(f"{mode_name}: run rc={run_p.returncode} got={got!r} want={want!r}")
+    embs = glob.glob(os.path.join(cas, "obj", "*.emb"))
+    if embs:
+        raise SystemExit(f"{mode_name}: negative-lock wrote shared .emb files: {embs!r}")
+    diag_obj = json.load(open(diag, encoding="utf-8"))
+    ws_mode = json.dumps(diag_obj)
+    expect_mode = "ws_fork_pool" if mode_name == "fork" else "ws_workers"
+    if expect_mode not in ws_mode:
+        raise SystemExit(f"{mode_name}: expected {expect_mode} in diag, got {ws_mode[:400]}")
+
+print("embed_build_info negative-lock cold CAS parallel K1 handoff: " + ", ".join(m for m, _ in modes))
+PY
+
+# --- 12b. positive-lock tight-quota parallel K1 handoff (fork pool + subprocess workers) ---
+if [ "$FIFO_OK" = 1 ]; then
+python3 -S - "$PY_PIONC" "$PY_TMP" <<'PY' || fail "positive-lock tight-quota parallel K1 handoff"
+import glob, json, os, select, subprocess, sys, threading, time
+
+pionc, tmp = sys.argv[1], sys.argv[2]
+EXE = ".exe" if os.name == "nt" else ""
+root = os.path.join(tmp, "pos_lock_quota_par")
+pad = "".join(f"// pad line {i:03d}: keep package source bytes well above 2048\n" for i in range(20))
+
+def write(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", newline="\n") as f:
+        f.write(text)
+
+def toml(name, deps=""):
+    return f'[package]\nname = "{name}"\nversion = "1.0.0"\n' + (f"\n[dependencies]\n{deps}" if deps else "")
+
+N_ITEMS = 24
+expected_parts = []
+for m in ("q1", "q2"):
+    write(os.path.join(root, m, "pion.toml"), toml(m))
+    lets = []
+    names = []
+    total_len = 0
+    for i in range(N_ITEMS):
+        fname = f"embed_item_{i:02d}_padding_name.txt"
+        val = f"{m}_{i:02d}"
+        write(os.path.join(root, m, "src", fname), val)
+        lets.append(f'let S{i:02d} : String = include_str("{fname}")')
+        names.append(f"S{i:02d}")
+        total_len += len(val)
+    expected_parts.append(f"{m}_00:{m}_{N_ITEMS - 1:02d}:{total_len}")
+    items_csv = ", ".join(names)
+    lib = (
+        pad
+        + "\n".join(lets)
+        + "\n\npub fn embed_val() -> String {\n"
+        + f"  let items : Array[String] = [{items_csv}]\n"
+        + "  let mut n = 0\n"
+        + "  for s in items {\n"
+        + "    n = n + s.length()\n"
+        + "  }\n"
+        + '  items[0] + ":" + items[items.length() - 1] + ":" + n.to_string()\n'
+        + "}\n"
+    )
+    write(os.path.join(root, m, "src", "lib.pion"), lib)
+
+app = os.path.join(root, "app")
+write(os.path.join(app, "pion.toml"), toml("app", 'q1 = { path = "../q1" }\nq2 = { path = "../q2" }\n'))
+write(
+    os.path.join(app, "src", "main.pion"),
+    'import "q1"\nimport "q2"\n\npub fn main(world : World) -> Int {\n  io_println(world, q1::embed_val() + "|" + q2::embed_val())\n  0\n}\n',
+)
+want = "|".join(expected_parts) + "\n"
+
+modes = [
+    ("fork", {}),
+    ("subproc", {"PION_NO_FORK_EMIT": "1", "PION_WS_PAR_MIN_PKG_BYTES": "0"}),
+]
+
+for mode_name, extra in modes:
+    cas = os.path.join(root, f"cas_{mode_name}")
+    bdir = os.path.join(root, f"barrier_{mode_name}")
+    os.makedirs(cas, exist_ok=True)
+    os.makedirs(bdir, exist_ok=True)
+    ready_fifo = os.path.join(bdir, "ready.fifo")
+    release_fifo = os.path.join(bdir, "release.fifo")
+    os.mkfifo(ready_fifo)
+    os.mkfifo(release_fifo)
+
+    out = os.path.join(root, f"bin_{mode_name}{EXE}")
+    diag = os.path.join(root, f"diag_{mode_name}.json")
+    env = dict(
+        os.environ,
+        PION_CACHE_DIR=cas,
+        PION_CACHE_MAX_KB="1",
+        PION_STRICT_PARALLEL="1",
+        PION_TEST_CAS_SF_EMB_PAUSE=bdir,
+    )
+    for k in ("PION_NO_FORK_EMIT", "PION_WS_PAR_MIN_PKG_BYTES", "PION_WS_PAR_MAX_ANC_BYTES", "PION_TEST_WS_PRE_PUBLISH_BARRIER"):
+        env.pop(k, None)
+    env.update(extra)
+
+    ready_fd = os.open(ready_fifo, os.O_RDWR)
+    stop_evt = threading.Event()
+    release_evt = threading.Event()
+
+    def unblocker():
+        release_evt.wait()
+        while not stop_evt.is_set():
+            fd = -1
+            try:
+                fd = os.open(release_fifo, os.O_WRONLY)
+                os.write(fd, b"go\n")
+            except OSError:
+                pass
+            finally:
+                if fd >= 0:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+
+    t = threading.Thread(target=unblocker, daemon=True)
+    t.start()
+
+    p = subprocess.Popen(
+        [pionc, "build", "--jobs", "2", f"--diag-compile={diag}", "-o", out, app],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8", errors="replace", env=env,
+    )
+    try:
+        buf = b""
+        ready_lines = []
+        deadline = time.monotonic() + 60.0
+        while len(ready_lines) < 2:
+            if p.poll() is not None:
+                early_out, early_err = p.communicate(timeout=10)
+                raise SystemExit(
+                    f"{mode_name}: build exited early rc={p.returncode} before 2 workers reached ready.fifo "
+                    f"(got {ready_lines!r}): {early_out}{early_err}"
+                )
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise SystemExit(f"{mode_name}: timed out waiting for 2 workers at ready.fifo (got {ready_lines!r})")
+            r, _, _ = select.select([ready_fd], [], [], min(rem, 0.5))
+            if not r:
+                continue
+            chunk = os.read(ready_fd, 4096)
+            if chunk:
+                buf += chunk
+                while b"\n" in buf:
+                    ln, buf = buf.split(b"\n", 1)
+                    if ln:
+                        ready_lines.append(ln.decode("utf-8", "replace"))
+        embs_at_barrier = sorted(glob.glob(os.path.join(cas, "obj", "*.emb")))
+        if len(embs_at_barrier) != 1:
+            raise SystemExit(f"{mode_name}: expected 1 .emb at barrier (eviction premise), got {embs_at_barrier!r}")
+        release_evt.set()
+        stdout, stderr = p.communicate(timeout=300)
+    finally:
+        # 1. Release any worker blocked on release.fifo while writer keeps running.
+        release_evt.set()
+        # 2. Drain/reap this build process before stopping the release writer.
+        if p.poll() is None:
+            try:
+                p.communicate(timeout=10)
+            except subprocess.TimeoutExpired:
+                p.terminate()
+                try:
+                    p.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                    p.wait(timeout=5)
+        # 3. Stop writer thread, wake pending O_WRONLY, join, and close ready_fd.
+        stop_evt.set()
+        for _ in range(200):
+            if not t.is_alive():
+                break
+            try:
+                rfd = os.open(release_fifo, os.O_RDONLY | os.O_NONBLOCK)
+                os.close(rfd)
+            except OSError:
+                pass
+            t.join(0.01)
+        os.close(ready_fd)
+
+    if p.returncode != 0:
+        raise SystemExit(f"{mode_name}: build failed rc={p.returncode}: {stdout}{stderr}")
+    run_p = subprocess.run([out], capture_output=True, encoding="utf-8", errors="replace", timeout=120)
+    got = run_p.stdout.replace("\r", "")
+    if run_p.returncode != 0 or got != want:
+        raise SystemExit(f"{mode_name}: run rc={run_p.returncode} got={got!r} want={want!r}")
+    diag_obj = json.load(open(diag, encoding="utf-8"))
+    ws_mode = json.dumps(diag_obj)
+    expect_mode = "ws_fork_pool" if mode_name == "fork" else "ws_workers"
+    if expect_mode not in ws_mode:
+        raise SystemExit(f"{mode_name}: expected {expect_mode} in diag, got {ws_mode[:400]}")
+
+print("embed_build_info positive-lock tight-quota parallel K1 handoff: fork, subproc")
+PY
+fi
+
 [ "$HAVE_NODE" = 1 ] || echo "SKIP: embed_build_info Wasm32 rows (node not found)"
 echo "embed_build_info: all ok"

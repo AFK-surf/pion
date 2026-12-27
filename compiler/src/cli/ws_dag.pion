@@ -70,6 +70,39 @@ fn drv_ws_syms_alt_path(cache_dir : String, is_wasm : Bool, emit_syms : Bool, mk
 }
 
 ///|
+/// Deduplicates per-package objects by full path and canonical `<key>.o` basename
+/// so `drv_embed_link_objs` never shortens the Pion prefix after `pion_groups`.
+fn drv_ws_dedup_pion_groups(
+  source_ids : Array[String],
+  obj_lists : Array[Array[String]],
+  fallback_paths : Array[String],
+  include_entry : Bool,
+) -> (Array[String], Array[(String, Int)]) {
+  let obj_paths : Array[String] = []
+  let pion_groups : Array[(String, Int)] = []
+  let linked : Map[String, Bool] = Map([])
+  let linked_base : Map[String, Bool] = Map([])
+  let n = source_ids.length()
+  let mut k = 0
+  while k < n {
+    if k == n - 1 && !include_entry { k = k + 1; continue }
+    let olist = obj_lists[k]
+    let first_obj = obj_paths.length()
+    for op in if olist.length() > 0 { olist } else { [fallback_paths[k]] } {
+      let b = drv_embed_blob_basename(op)
+      if !linked.contains(op) && (b.length() == 0 || !linked_base.contains(b)) {
+        linked.set(op, true)
+        if b.length() > 0 { linked_base.set(b, true) }
+        obj_paths.push(op)
+      }
+    }
+    pion_groups.push((source_ids[k], obj_paths.length() - first_obj))
+    k = k + 1
+  }
+  (obj_paths, pion_groups)
+}
+
+///|
 fn drv_ws_check_entry_init(
   world : World,
   tc : TypeChecker,
@@ -629,6 +662,7 @@ fn drv_ws_write_pkg_spec(
   init_symbol~ : String = "",
   embed_k0~ : String = "",
   embed_key~ : String = "",
+  can_publish_emb~ : Bool = true,
   monos_path~ : String = "", elig_paths~ : Array[String] = [],
   embed_pre~ : String = "",
   reach_key~ : String = "",
@@ -690,6 +724,7 @@ fn drv_ws_write_pkg_spec(
     // Compile-time builtins (`embed_drv.pion`) of the package compiled.
     let enode = nodes[topo_order[pkg_topo_idx]]
     sb.write_string("EMBED\t" + embed_k0 + "\t" + embed_key + "\t" + (if enode.embed_inline { "1" } else { "0" }) + "\n")
+    drv_ws_spec_flag(sb, "EMBED_NO_PUBLISH", !can_publish_emb)
     if embed_pre.length() > 0 {
       // The `K0` redirect's resolution (`embed_res_pack`, hex): reused by
       // the worker, which reads no embedded file again. (Known waste: it
@@ -1568,6 +1603,7 @@ fn drv_run_ws_pkg_worker(world : World, args : Array[String]) -> Int {
   let mut embed_k0 = ""
   let mut embed_key = ""
   let mut embed_inline = false
+  let mut embed_can_publish = true
   let mut embed_version : Option[String] = None
   let mut embed_pre = embed_resolved_empty()
   let embed_defines : Map[String, String] = Map([])
@@ -1635,6 +1671,7 @@ fn drv_run_ws_pkg_worker(world : World, args : Array[String]) -> Int {
             embed_inline = parts[3] == "1"
           }
           "EMBED_PRE" => embed_pre = drv_ws_spec_decode_embed_pre(v)
+          "EMBED_NO_PUBLISH" => embed_can_publish = v != "1"
           "EMBED_VERSION" => embed_version = Some(drv_ws_spec_unescape(v))
           "EMBED_DEFINE" if parts.length() >= 3 => embed_defines.set(v, drv_ws_spec_unescape(parts[2]))
           "BAD_CHUNK" => bad_chunks.set(v, true)
@@ -1739,7 +1776,8 @@ fn drv_run_ws_pkg_worker(world : World, args : Array[String]) -> Int {
   }
   let mut embed_tbl = embed_table_empty()
   if embed_k0.length() > 0 {
-    match drv_embed_compile(world, drv_resolve_cache_dir(world), embed_k0, embed_key, w_res) {
+    let w_emb_pin : Option[DrvCasPinSession] = if embed_can_publish { None } else { Some(drv_cas_pin_none()) }
+    match drv_embed_compile(world, drv_resolve_cache_dir(world), embed_k0, embed_key, w_res, pin=w_emb_pin) {
       Err(e) => {
         let _ = drv_ws_write_worker_result(world, result_path, "ERR\n" + e)
         return 2
@@ -1755,8 +1793,9 @@ fn drv_run_ws_pkg_worker(world : World, args : Array[String]) -> Int {
         }
         // First compilation since the sources changed: the artifacts belong
         // under `K1`, which only the parent can re-point (it then dispatches
-        // the package again under `K1`; exit 87, no result).
+        // the package again under `K1`; exit 87 with EMBED_EMB request record).
         if k != embed_key {
+          let _ = drv_ws_write_worker_result(world, result_path, "EMBED_EMB\n" + drv_embed_emb_text(embed_k0, res.reqs_text))
           return 87
         }
         embed_tbl = res.table
@@ -2654,6 +2693,7 @@ fn drv_ws_fork_worker_loop(
   n : Int,
   compiler_fp : String,
   use_ext_simd : Bool,
+  can_publish_emb~ : Bool = true,
 ) -> Int {
   let mut barrier_done = false
   let fork_mono_cache : Map[String, Array[String]] = Map([])
@@ -2745,6 +2785,7 @@ fn drv_ws_fork_worker_loop(
     let node = nodes[topo_order[idx]]
     let is_entry = !is_lib_only && idx == n - 1
     let mut embed_k1 = ""
+    let mut embed_reqs_hex = ""
     let mut base_key = key
     let mut stub_path = cache_dir + "/sig/" + key + ".pionstub"
     let mut syms_path = if emit_syms {
@@ -2786,7 +2827,8 @@ fn drv_ws_fork_worker_loop(
     let mut embed_tbl = embed_table_empty()
     let mut embed_failed = false
     if k0.length() > 0 {
-      match drv_embed_compile(world, cache_dir, k0, key, c_res) {
+      let c_emb_pin : Option[DrvCasPinSession] = if can_publish_emb { None } else { Some(drv_cas_pin_none()) }
+      match drv_embed_compile(world, cache_dir, k0, key, c_res, pin=c_emb_pin) {
         Err(e) => {
           embed_failed = true
           if !finish_notify("ERR\n" + e) {
@@ -2804,6 +2846,7 @@ fn drv_ws_fork_worker_loop(
             key = k
             base_key = k
             embed_k1 = k
+            embed_reqs_hex = embed_hex_encode(res.reqs_text)
             sig_path = cache_dir + "/sig/" + k + ".pionsig"
             stub_path = cache_dir + "/sig/" + k + ".pionstub"
             syms_path = if emit_syms { cache_dir + "/ssa/" + k + ".syms" } else { "" }
@@ -2835,7 +2878,10 @@ fn drv_ws_fork_worker_loop(
     if parent_pid > 0L && (unsafe { c_cli_is_windows() }) == 0 && (unsafe { c_cli_getppid() }) != parent_pid {
       return 1
     }
-    let embed_line = if embed_k1.length() > 0 { "EMBED_K1\t" + embed_k1 + "\n" } else { "" }
+    let embed_line = if embed_k1.length() > 0 {
+      "EMBED_K1\t" + embed_k1 + "\n" +
+      (if embed_reqs_hex.length() > 0 { "EMBED_REQS_HEX\t" + embed_reqs_hex + "\n" } else { "" })
+    } else { "" }
     // Stage early stubs outside `cache/sig/<K0>` until emit determines
     // whether the package belongs under `K0` or `K_ext`/`K_scalar`. A stub that rests
     // on an earlier check waits for the emission, which may still find it wrong.
@@ -4582,7 +4628,24 @@ fn drv_ws_run_dag_ex(
             embed_ok = true
           } else {
             let node = nodes[topo_order[idx]]
-            match drv_embed_redirect(world, cache_dir, pkg_k0[idx], drv_embed_env_node(world, node), node.paths, pin=Some(pin)) {
+            let e_env = drv_embed_env_node(world, node)
+            let mut redir = if pin.lock_handle >= 0L {
+              drv_embed_redirect(world, cache_dir, pkg_k0[idx], e_env, node.paths, pin=Some(pin))
+            } else { None }
+            if redir is None {
+              for rln in drv_split_lines(txt) {
+                if drv_starts_with(rln, "EMBED_REQS_HEX\t") && rln.length() > 15 {
+                  if embed_hex_decode(slice_str(rln, 15, rln.length())) is Some(body) {
+                    redir = drv_embed_redirect_body(world, pkg_k0[idx], e_env, node.paths, body)
+                  }
+                  break
+                }
+              }
+            }
+            if redir is None && pin.lock_handle < 0L {
+              redir = drv_embed_redirect(world, cache_dir, pkg_k0[idx], e_env, node.paths, pin=Some(pin))
+            }
+            match redir {
               Some((rk1, res)) if rk1 == ek1 && res.diags.length() == 0 => {
                 pkg_embed[idx] = res
                 pkg_base_keys[idx] = ek1
@@ -4641,7 +4704,22 @@ fn drv_ws_run_dag_ex(
       // (`embed_drv.pion`): build it again under its `K1`, still under its
       // `K0` single-flight lock (the lock is always the package's `K0`).
       let enode = nodes[topo_order[idx]]
-      match drv_embed_redirect(world, cache_dir, pkg_k0[idx], drv_embed_env_node(world, enode), enode.paths, pin=Some(pin)) {
+      let e_env = drv_embed_env_node(world, enode)
+      let mut redir = if pin.lock_handle >= 0L {
+        drv_embed_redirect(world, cache_dir, pkg_k0[idx], e_env, enode.paths, pin=Some(pin))
+      } else { None }
+      if redir is None {
+        match fs_read_if_exists(world, res_path) {
+          Ok(Some(txt)) if drv_starts_with(txt, "EMBED_EMB\n") =>
+            redir = drv_embed_redirect_from_text(world, pkg_k0[idx], e_env, enode.paths, slice_str(txt, 10, txt.length()))
+          _ => ()
+        }
+      }
+      if redir is None && pin.lock_handle < 0L {
+        redir = drv_embed_redirect(world, cache_dir, pkg_k0[idx], e_env, enode.paths, pin=Some(pin))
+      }
+      let _ = fs_remove(world, res_path)
+      match redir {
         // A failed resolution never crosses to a worker: the package fails here.
         Some((_, res)) if res.diags.length() > 0 => {
           mark_pkg_failed(idx, check_result_to_json(drv_annotate_split_pkg_diags(nodes, res.diags)))
@@ -4739,7 +4817,7 @@ fn drv_ws_run_dag_ex(
           let mut wli = 1
           while parse_ok && wli < w_lines.length() - 1 {
             let ln = w_lines[wli]
-            if drv_starts_with(ln, "METRICS\t") || drv_starts_with(ln, "EMBED_K1\t") || drv_starts_with(ln, "SIMD_KEY\t") {
+            if drv_starts_with(ln, "METRICS\t") || drv_starts_with(ln, "EMBED_K1\t") || drv_starts_with(ln, "EMBED_REQS_HEX\t") || drv_starts_with(ln, "SIMD_KEY\t") {
               ()
             } else if drv_starts_with(ln, "NATIVE_SINGLE\t") {
               let cols = drv_ws_split_tab(ln)
@@ -5270,6 +5348,7 @@ fn drv_ws_run_dag_ex(
           n,
           compiler_fp,
           use_ext_simd,
+          can_publish_emb=pin.lock_handle >= 0L,
         )
         unsafe { c_cli_exit_worker(rc) }
       }
@@ -5950,6 +6029,7 @@ fn drv_ws_run_dag_ex(
         elig_paths=drv_monos_elig_paths(elig_ancs[idx], monos_paths),
         embed_k0=pkg_k0[idx],
         embed_key=key,
+        can_publish_emb=pin.lock_handle >= 0L,
         embed_pre=if pkg_embed[idx].reqs_text.length() > 0 { embed_res_pack(pkg_embed[idx]) } else { "" },
         reach_key=if want_reach && !is_wasm { key } else { "" },
         simd_key=pkg_simd_key(pkg_base_keys[idx]), reuse_env=pkg_reuse_env(idx),
@@ -7470,28 +7550,14 @@ fn drv_build_nodes_objects_entry(
     Ok(_) => ()
   }
   drv_diag_ws_close(diag, diag_ws, nodes, topo.order)
-  let pion_groups : Array[(String, Int)] = []
-  // Units of the same generic instances (or of none) share one object, in one
-  // package or across two. It is linked once and counts for the first package.
-  let linked : Map[String, Bool] = Map([])
+  let pkg_source_ids : Array[String] = []
   k = 0
   while k < n {
-    let is_entry = k == n - 1
-    if is_entry && !include_entry {
-      k = k + 1
-      continue
-    }
-    let olist = dag.pkg_obj_lists[k]
-    let first_obj = obj_paths.length()
-    for op in if olist.length() > 0 { olist } else { [dag.pkg_obj_paths[k]] } {
-      if !linked.contains(op) {
-        linked.set(op, true)
-        obj_paths.push(op)
-      }
-    }
-    pion_groups.push((nodes[topo.order[k]].source_id, obj_paths.length() - first_obj))
+    pkg_source_ids.push(nodes[topo.order[k]].source_id)
     k = k + 1
   }
+  let (dedup_objs, pion_groups) = drv_ws_dedup_pion_groups(pkg_source_ids, dag.pkg_obj_lists, dag.pkg_obj_paths, include_entry)
+  for op in dedup_objs { obj_paths.push(op) }
   // Data objects of the packages' compile-time blobs (`embed_drv.pion`).
   if !skip_link_inputs {
     let embed_started = drv_diag_now(world, diag)
