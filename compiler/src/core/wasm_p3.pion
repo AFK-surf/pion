@@ -2511,6 +2511,9 @@ pub struct WasmModCtxSend {
   func_sig_idxs : ImmArray[Int]
   plugin_abi : Bool
   trap_panic_mask : Int
+  drop2_idx : Int
+  drop3_idx : Int
+  drop4_idx : Int
 }
 
 ///|
@@ -2944,6 +2947,9 @@ fn wasm_snapshot_ctx_with_data(ctx : WasmModCtx, pre_data_addrs : WasmFMapInt) -
     func_sig_idxs: ImmArray::from_array(ctx.func_sig_idxs),
     plugin_abi: ctx.plugin_abi,
     trap_panic_mask: ctx.trap_panic_mask,
+    drop2_idx: ctx.drop2_idx,
+    drop3_idx: ctx.drop3_idx,
+    drop4_idx: ctx.drop4_idx,
   }
 }
 
@@ -2983,6 +2989,9 @@ fn wasm_rebuild_ctx(s : WasmModCtxSend) -> WasmModCtx {
     func_sig_idxs: [],
     plugin_abi: s.plugin_abi,
     trap_panic_mask: s.trap_panic_mask,
+    drop2_idx: s.drop2_idx,
+    drop3_idx: s.drop3_idx,
+    drop4_idx: s.drop4_idx,
     frozen: Some(s),
   }
 }
@@ -6432,6 +6441,9 @@ pub fn emit_wasm_from_ssa_units_prof_flags_checked_par(
     func_sig_idxs: [],
     plugin_abi: plugin_abi,
     trap_panic_mask: 0,
+    drop2_idx: -1,
+    drop3_idx: -1,
+    drop4_idx: -1,
     frozen: None,
   }
 
@@ -8579,7 +8591,56 @@ pub fn emit_wasm_from_ssa_units_prof_flags_checked_par(
       ci_rm = ci_rm + 1
     }
   }
+  let pre_user_base = num_imports + internal_sig_idxs.length()
+  let compact_counts = Array::make(n_funcs, 0)
+  let rc_runs : Array[Int] = []
+  let allow_drop = uses_rc_dec && !prof_rc && !prof_alloc && rc_dec_internal_idx >= 0 &&
+    !internal_def_set.contains("pion_rc_dec") && !custom_imports.contains("pion_rc_dec")
+  let max_drop_pad = if allow_drop { 3 } else { 0 }
+  let need_scan = allow_drop || (n_funcs > 1 && wasm_u32_len(pre_user_base) != wasm_u32_len(pre_user_base + n_funcs - 1 + max_drop_pad))
+  if need_scan {
+    let mut cfi = 0
+    while cfi < n_funcs {
+      let r = stream.slot_ref[cfi]
+      if stream.slot_is_extra[cfi] {
+        wasm_compact_scan_func(stream.extra_funcs[r], internal_def_set, stream.aliases, compact_counts, rc_runs, allow_drop)
+      } else {
+        match stream.outlined_overrides.get(r) {
+          Some(ofn) => wasm_compact_scan_func(ofn, internal_def_set, stream.aliases, compact_counts, rc_runs, allow_drop)
+          None => wasm_compact_scan_span(safe_units[idx_live.f_unit[r]], idx_live.f_ba[r], idx_live.f_bb[r], internal_def_set, stream.aliases, idx_live.dead_icp_names, compact_counts, rc_runs, allow_drop)
+        }
+      }
+      cfi = cfi + 1
+    }
+    wasm_compact_add_ref_weights(stream, internal_def_set, addr_taken_syms, compact_counts)
+  }
+  let (plan_d2, plan_d3, plan_d4) = if allow_drop {
+    wasm_compact_plan_drops(rc_runs, rc_dec_internal_idx, pre_user_base, effective_emit_names, compact_counts)
+  } else {
+    (false, false, false)
+  }
+  let use_drop4 = plan_d4 && !internal_def_set.contains("__pion_rtw2_drop4") && !custom_imports.contains("__pion_rtw2_drop4")
+  let use_drop3 = plan_d3 && !internal_def_set.contains("__pion_rtw2_drop3") && !custom_imports.contains("__pion_rtw2_drop3")
+  let use_drop2 = plan_d2 && !internal_def_set.contains("__pion_rtw2_drop2") && !custom_imports.contains("__pion_rtw2_drop2")
+  if use_drop4 {
+    ctx.drop4_idx = num_imports + internal_sig_idxs.length()
+    internal_sig_idxs.push(wasm_intern_sig(ctx, [WASM_TY_I64, WASM_TY_I64, WASM_TY_I64, WASM_TY_I64], WASM_TY_VOID))
+    def_func_names.push("__pion_rtw2_drop4")
+  }
+  if use_drop3 {
+    ctx.drop3_idx = num_imports + internal_sig_idxs.length()
+    internal_sig_idxs.push(wasm_intern_sig(ctx, [WASM_TY_I64, WASM_TY_I64, WASM_TY_I64], WASM_TY_VOID))
+    def_func_names.push("__pion_rtw2_drop3")
+  }
+  if use_drop2 {
+    ctx.drop2_idx = num_imports + internal_sig_idxs.length()
+    internal_sig_idxs.push(wasm_intern_sig(ctx, [WASM_TY_I64, WASM_TY_I64], WASM_TY_VOID))
+    def_func_names.push("__pion_rtw2_drop2")
+  }
   let user_fn_base = num_imports + internal_sig_idxs.length()
+  if n_funcs > 1 && wasm_u32_len(user_fn_base) != wasm_u32_len(user_fn_base + n_funcs - 1) {
+    wasm_compact_reorder_stream(stream, internal_def_set, compact_counts)
+  }
   fi = 0
   while fi < n_funcs {
     let fname = stream.f_names[fi]
@@ -9593,6 +9654,15 @@ pub fn emit_wasm_from_ssa_units_prof_flags_checked_par(
       def_func_names.push("__pion_wasm_start")
       user_code_bodies.push(wasm_int_array_to_bytes(start_body))
     }
+  }
+  if use_drop4 {
+    code_bodies.push(wasm_build_drop_n_body(rc_dec_internal_idx, 4))
+  }
+  if use_drop3 {
+    code_bodies.push(wasm_build_drop_n_body(rc_dec_internal_idx, 3))
+  }
+  if use_drop2 {
+    code_bodies.push(wasm_build_drop_n_body(rc_dec_internal_idx, 2))
   }
 
   // 7. Assemble Wasm32 binary module
