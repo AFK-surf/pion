@@ -1730,7 +1730,7 @@ Types are classified as **Forbidden** (`World`, `Ptr`, `Scope`, `Channel`, `Mute
 
 ### 3.5 Lean 4 Extraction (`pionc extract-lean`, Pion-LLBC)
 
-`pionc extract-lean` (§5.5) translates the `#verify` closure of a checked workspace into Lean 4 on top of `Aeneas.Std` and the thin `PionLean` library (`lean/`, Lean `v4.36.0-rc2`, Aeneas `1dc8ad31b1`). Ordinary compilation never runs it and gains no syntax for it.
+`pionc extract-lean` (§5.5) translates the `#verify` closure of a checked workspace into Lean 4 on top of `Aeneas.Std` and the thin `PionLean` library (`lean/`, Lean `v4.36.0`, Aeneas `2e3d448828`). Ordinary compilation never runs it and gains no syntax for it.
 
 - **Closure.** Every `#verify` function, method and `impl` method (non-`#verify_opaque`) of the extracted packages, plus everything they reach: called `#verify` functions (any package), `#verify impl` dictionaries passed for trait bounds, the structs / enums / traits / constants they mention, and called `#verify_opaque` / `extern "C"` functions (as axioms only).
 - **Pion-LLBC** (`compiler/src/core/llbc.pion`): a structured IR built from the AST and the ResolvedInfo side tables.
