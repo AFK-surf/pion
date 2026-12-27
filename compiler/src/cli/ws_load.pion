@@ -449,11 +449,120 @@ fn drv_detect_manifest_dir(world : World, target : String) -> Option[String] {
 }
 
 ///|
+struct DrvSrcDir {
+  abs_dir : String
+  rel_prefix : String
+  entries : Array[String]
+}
+
+///|
+/// Recursively lists real subdirectories under `src_dir` in preorder (files in
+/// each directory in byte order, then recursing into its subdirectories in byte
+/// order; SwiftPM-style physical grouping within one flat package namespace).
+/// Stops before entering any directory containing `pion.toml`, skips `.`-prefixed
+/// hidden entries, follows a symlink only for `src_dir` itself, and never follows
+/// nested symlink directories or Windows reparse points (`drv_lstat_kind == 2`).
+/// When `snaps_out` is set, records `(abs_dir, snapshot)` for every inspected
+/// directory (including `"<absent>"` when missing/non-dir and stopped sub-packages).
+fn drv_walk_src_dirs(
+  world : World,
+  src_dir : String,
+  snaps_out~ : Option[Array[(String, String)]] = None,
+) -> Array[DrvSrcDir] {
+  let out : Array[DrvSrcDir] = []
+  if !fs_is_dir(world, src_dir) {
+    if snaps_out is Some(snaps) {
+      snaps.push((src_dir, "<absent>"))
+    }
+    return out
+  }
+  drv_walk_src_dirs_rec(world, src_dir, "src/", out, snaps_out)
+  out
+}
+
+///|
+/// Splits a directory listing (already sorted in byte order by `fs_list_dir`)
+/// for recursive `src/` traversal:
+/// - `sub_names`: non-hidden real subdirectories (`drv_lstat_kind == 2`),
+///   including directories whose names end in `.pion`.
+/// - `file_entries`: non-hidden `.pion` entries that are not directories
+///   (and not symlinks to directories).
+/// When `pion.toml` is present, stops and returns `(true, [], [])`.
+fn drv_partition_src_dir_entries(
+  world : World,
+  abs_dir : String,
+  entries : Array[String],
+) -> (Bool, Array[String], Array[String]) {
+  let sub_names : Array[String] = []
+  let file_entries : Array[String] = []
+  if drv_str_arr_contains(entries, "pion.toml") {
+    return (true, sub_names, file_entries)
+  }
+  let mut i = 0
+  while i < entries.length() {
+    let name = entries[i]
+    if name.length() > 0 && str_code_at(name, 0) != 46 {
+      let full = drv_join_path(abs_dir, name)
+      let kind = drv_lstat_kind(full)
+      if kind == 2 {
+        sub_names.push(name)
+      } else if drv_ends_with(name, ".pion") && (kind == 1 || !fs_is_dir(world, full)) {
+        file_entries.push(name)
+      }
+    }
+    i = i + 1
+  }
+  (false, sub_names, file_entries)
+}
+
+///|
+fn drv_walk_src_dirs_rec(
+  world : World,
+  cur_abs : String,
+  cur_rel : String,
+  out : Array[DrvSrcDir],
+  snaps_out : Option[Array[(String, String)]],
+) -> Unit {
+  // `fs_list_dir` (`pion_world_fs_list_dir`) returns byte-order sorted names on all platforms.
+  let entries = fs_list_dir(world, cur_abs)
+  let (is_subpkg, sub_names, file_entries) = drv_partition_src_dir_entries(world, cur_abs, entries)
+  if snaps_out is Some(snaps) {
+    let snap = if is_subpkg {
+      drv_lint_snapshot_entries(entries)
+    } else {
+      drv_lint_snapshot_entries_with_subdirs(file_entries, sub_names)
+    }
+    snaps.push((cur_abs, snap))
+  }
+  if is_subpkg {
+    return
+  }
+  out.push(DrvSrcDir::{
+    abs_dir: cur_abs,
+    rel_prefix: cur_rel,
+    entries: file_entries,
+  })
+  let mut si = 0
+  while si < sub_names.length() {
+    let sname = sub_names[si]
+    drv_walk_src_dirs_rec(
+      world,
+      drv_join_path(cur_abs, sname),
+      cur_rel + sname + "/",
+      out,
+      snaps_out,
+    )
+    si = si + 1
+  }
+}
+
+///|
 struct DrvSrcPair {
   paths : Array[String]
   sources : Array[String]
   root_dir_snap : String
   src_dir_snap : String
+  extra_src_snaps : Array[(String, String)]
 }
 
 ///|
@@ -490,6 +599,7 @@ fn drv_load_pkg_dir_sources_for(
   let paths : Array[String] = []
   let sources : Array[String] = []
   let entries = fs_list_dir(world, pkg_dir)
+  drv_sort_strings(entries)
   let root_dir_snap = if capture_snaps {
     drv_lint_snapshot_entries(entries)
   } else {
@@ -513,18 +623,31 @@ fn drv_load_pkg_dir_sources_for(
     i = i + 1
   }
   let src_dir = drv_join_path(pkg_dir, "src")
+  let src_snaps : Array[(String, String)] = []
+  let src_dirs = drv_walk_src_dirs(
+    world,
+    src_dir,
+    snaps_out=if capture_snaps { Some(src_snaps) } else { None },
+  )
   let mut src_dir_snap = if capture_snaps { "<absent>" } else { "" }
-  if fs_is_dir(world, src_dir) {
-    let sentries = fs_list_dir(world, src_dir)
-    if capture_snaps {
-      src_dir_snap = drv_lint_snapshot_entries(sentries)
+  let extra_src_snaps : Array[(String, String)] = []
+  if capture_snaps && src_snaps.length() > 0 {
+    src_dir_snap = src_snaps[0].1
+    let mut si = 1
+    while si < src_snaps.length() {
+      extra_src_snaps.push(src_snaps[si])
+      si = si + 1
     }
+  }
+  let mut di = 0
+  while di < src_dirs.length() {
+    let sd = src_dirs[di]
     let mut j = 0
-    while j < sentries.length() {
-      let name = sentries[j]
+    while j < sd.entries.length() {
+      let name = sd.entries[j]
       if drv_is_source_file(name) &&
-        manifest_target_file_active(target_rules, "src/" + name, active_target) {
-        let fpath = drv_join_path(src_dir, name)
+        manifest_target_file_active(target_rules, sd.rel_prefix + name, active_target) {
+        let fpath = drv_join_path(sd.abs_dir, name)
         if skip_read {
           paths.push(fpath)
         } else {
@@ -536,12 +659,14 @@ fn drv_load_pkg_dir_sources_for(
       }
       j = j + 1
     }
+    di = di + 1
   }
   Ok(DrvSrcPair::{
     paths: paths,
     sources: sources,
     root_dir_snap: root_dir_snap,
     src_dir_snap: src_dir_snap,
+    extra_src_snaps: extra_src_snaps,
   })
 }
 
@@ -6440,6 +6565,8 @@ fn drv_load_dep_edges(
   capture_snaps : Bool,
   via_dev : Bool,
   lazy_sources~ : Bool = false,
+  rec_scanned_dirs~ : Option[Array[String]] = None,
+  rec_dir_snapshots~ : Option[Map[String, String]] = None,
 ) -> Result[Unit, String] {
   // `{ workspace = true }` inherits from the workspace that encloses *this*
   // package, not the consumer's: an external path/git package belonging to its
@@ -6664,6 +6791,8 @@ fn drv_load_dep_edges(
       capture_snaps,
       via_dev,
       lazy_sources=lazy_sources,
+      rec_scanned_dirs=rec_scanned_dirs,
+      rec_dir_snapshots=rec_dir_snapshots,
     ) {
       Err(e) => return Err(e)
       Ok(cid) => cid
@@ -6707,6 +6836,8 @@ fn drv_load_workspace_dfs(
   capture_snaps : Bool,
   via_dev : Bool,
   lazy_sources~ : Bool = false,
+  rec_scanned_dirs~ : Option[Array[String]] = None,
+  rec_dir_snapshots~ : Option[Map[String, String]] = None,
 ) -> Result[String, String] {
   let display_dir = drv_normalize_path(drv_abs_path(world, pkg_dir))
   let norm_dir = drv_canon_dir_cached(world, ctx.canon_memo, pkg_dir)
@@ -6835,6 +6966,8 @@ fn drv_load_workspace_dfs(
     capture_snaps,
     via_dev,
     lazy_sources=lazy_sources,
+    rec_scanned_dirs=rec_scanned_dirs,
+    rec_dir_snapshots=rec_dir_snapshots,
   )
   // `[dev-dependencies]` edges are resolved after the whole production graph
   // (`drv_load_dev_pending`), and only for local packages reachable through
@@ -6892,14 +7025,23 @@ fn drv_load_workspace_dfs(
       Err(e) => return Err(e)
       Ok(_) => ()
     }
-    match drv_lint_record_dir_snap_value(
-      scanned_dirs,
-      dir_snapshots,
-      drv_join_path(display_dir, "src"),
-      loaded_src.src_dir_snap,
-    ) {
-      Err(e) => return Err(e)
-      Ok(_) => ()
+    let src_dir_p = drv_join_path(display_dir, "src")
+    if rec_scanned_dirs is Some(rsd) && rec_dir_snapshots is Some(rsn) {
+      match drv_lint_record_dir_snap_value(rsd, rsn, src_dir_p, loaded_src.src_dir_snap) {
+        Err(e) => return Err(e)
+        Ok(_) => ()
+      }
+    }
+    let mut esi = 0
+    while esi < loaded_src.extra_src_snaps.length() {
+      let (sdir, ssnap) = loaded_src.extra_src_snaps[esi]
+      if rec_scanned_dirs is Some(rsd) && rec_dir_snapshots is Some(rsn) {
+        match drv_lint_record_dir_snap_value(rsd, rsn, sdir, ssnap) {
+          Err(e) => return Err(e)
+          Ok(_) => ()
+        }
+      }
+      esi = esi + 1
     }
   }
   out.push(PkgNodeInput::{
@@ -6989,6 +7131,8 @@ struct DrvWsLoad {
   manifest_texts : Map[String, String]
   scanned_dirs : Array[String]
   dir_snapshots : Map[String, String]
+  rec_scanned_dirs : Array[String]
+  rec_dir_snapshots : Map[String, String]
   native_deps_requiring_approval : Array[DrvNativeDepFinding]
 }
 
@@ -8633,6 +8777,8 @@ fn drv_load_workspace_core_ex(
   let manifest_texts : Map[String, String] = Map([])
   let scanned_dirs : Array[String] = []
   let dir_snapshots : Map[String, String] = Map([])
+  let rec_scanned_dirs : Array[String] = []
+  let rec_dir_snapshots : Map[String, String] = Map([])
   manifest_texts.set(root_mf_path, root_mf_txt)
   match enclosing_ws {
     Some(ws) => {
@@ -8930,6 +9076,8 @@ fn drv_load_workspace_core_ex(
       no_write_lock,
       false,
       lazy_sources=lazy_sources,
+      rec_scanned_dirs=Some(rec_scanned_dirs),
+      rec_dir_snapshots=Some(rec_dir_snapshots),
     )
   }
   if explicit_roots.length() > 0 {
@@ -9001,6 +9149,8 @@ fn drv_load_workspace_core_ex(
       no_write_lock,
       true,
       lazy_sources=lazy_sources,
+      rec_scanned_dirs=Some(rec_scanned_dirs),
+      rec_dir_snapshots=Some(rec_dir_snapshots),
     )
     ctx.load_chain.clear()
     match edges {
@@ -9160,6 +9310,8 @@ fn drv_load_workspace_core_ex(
     manifest_texts: manifest_texts,
     scanned_dirs: scanned_dirs,
     dir_snapshots: dir_snapshots,
+    rec_scanned_dirs: rec_scanned_dirs,
+    rec_dir_snapshots: rec_dir_snapshots,
     native_deps_requiring_approval: native_deps_requiring_approval,
   })
 }
