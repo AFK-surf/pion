@@ -23193,6 +23193,55 @@ test "pir_mono: weak function on multi_pkg/unit_mode native, local on single-pkg
 }
 
 ///|
+test "a function named like an instance of a generic one has a symbol of its own" {
+  let src =
+    #|pub struct Box { n : Int }
+    #|pub trait Tally { fn same__mono_Int(self : Self, n : Int) -> Int }
+    #|impl Tally for Box { fn same__mono_Int(self : Box, n : Int) -> Int { if n == 0 { self.n } else { self.same__mono_Int(1, 1, n) } } }
+    #|pub fn same[T](a : T, b : T, n : Int) -> Int { if n == 0 { 0 } else if a == b { 1 + same(a, b, n - 1) } else { 2 } }
+    #|pub fn same__mono_Int(a : Int, b : Int, n : Int) -> Int { if n == 0 { 0 } else if a == b { 3 + same__mono_Int(a, b, n - 1) } else { 4 } }
+    #|pub fn Box::same[T](self : Box, a : T, b : T, n : Int) -> Int { if n == 0 { self.n } else if a == b { 1 + self.same(a, b, n - 1) } else { 2 } }
+    #|pub fn Box::same__mono_Int(self : Box, a : Int, b : Int, n : Int) -> Int { if n == 0 { self.n } else if a == b { 3 + self.same__mono_Int(a, b, n - 1) } else { 4 } }
+    #|pub fn all(n : Int) -> Int {
+    #|  let b = Box::{ n }
+    #|  same(1, 1, n) + same__mono_Int(1, 1, n) + b.same(1, 1, n) + b.same__mono_Int(1, 1, n)
+    #|}
+  let cr = check_source_files_with_imports("nm", ["nm.pion"], [src], [], true)
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let ssa = emit_qbe_package_multi(cr.pkg, cr.tc, false, true, []).ssa
+  for p in [
+    ("$pion_pkg_nm_fn_same__mono_Int", "nm::same[Int]"),
+    ("$pion_pkg_nm_fn_0U_same_u_umono_uInt", "nm::same__mono_Int"),
+    ("$pion_pkg_nm_m_Box__same__mono_Int", "nm::Box::same[Int]"),
+    ("$pion_pkg_nm_m_0P3_Box_N17_same_u_umono_uInt", "nm::Box::same__mono_Int"),
+    ("$pion_pkg_nm_impl_0_Tally__Box_M17_same_u_umono_uInt", "nm::Tally for Box::same__mono_Int"),
+  ] {
+    assert_eq(ssa.split("function w " + p.0 + "(").length(), 2)
+    assert_eq(demangle_symbol(p.0).pretty, p.1)
+  }
+}
+
+///|
+test "a symbol reads back as the one function or method it stands for" {
+  let g = qbe_new(check_source_files_with_imports("nm", ["nm.pion"], [""], [], true).tc, false, false)
+  let names = ["pick", "pick_", "_pick", "pick__mono", "pick__mono_Int", "_", "_mono", "_mono_Int", "mono", "mono_Int", "monotone", "Model", "X", "X_M5", "M2_p", "up", "M3_abc"]
+  for n in names {
+    let syms = [(qbe_local_fn_sym(g, n), "nm::" + n)]
+    for t in names {
+      syms.push((qbe_local_method_sym(g, t, n), "nm::" + t + "::" + n))
+      syms.push((qbe_impl_method_sym(g, "nm", t, "Box", n), "nm::" + t + " for Box::" + n))
+      syms.push((qbe_impl_method_sym(g, "nm", "Tally", t, n), "nm::Tally for " + t + "::" + n))
+    }
+    for s in syms {
+      assert_eq(demangle_symbol(s.0).pretty, s.1)
+      assert_eq(demangle_symbol(qbe_mono_sym_head(g, s.0) + "_Int").pretty, s.1 + "[Int]")
+    }
+  }
+  assert_eq(qbe_local_method_sym(g, "Font", "monotone"), "$pion_pkg_nm_m_Font__monotone")
+  assert_eq(qbe_impl_method_sym(g, "nm", "T_T", "X", "M2_p"), "$pion_pkg_nm_impl_0_T_T__X_M5_M2_up")
+}
+
+///|
 test "wasm weak function: first definition shared across units, never an export, private helpers stay per unit" {
   let left =
     #|function w $helper(w %x) {
