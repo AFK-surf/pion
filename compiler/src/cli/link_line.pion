@@ -333,10 +333,47 @@ fn drv_flags_wl_last_on(flags : Array[String], on : String, off : String) -> Boo
 }
 
 ///|
+/// The SDK that Apple's `ld` looks into before the system: the one that `flags`
+/// or the `cc` line `argv` names, else that of `SDKROOT`, by which `clang` goes
+/// then. "" when nothing says, and `clang` takes Xcode's.
+fn drv_link_sdk(world : World, argv : Array[String], flags : Array[String]) -> String {
+  for args in [flags, argv] {
+    let mut i = args.length() - 2
+    while i >= 0 {
+      if args[i] == "-isysroot" {
+        return args[i + 1]
+      }
+      i = i - 1
+    }
+  }
+  drv_env_str(world, "SDKROOT")
+}
+
+///|
+/// Whether `flag` is a `-L<dir>` of a directory that is neither in the system nor
+/// in `sdk`. Apple's `ld` warns about each of them, on every link (`search path
+/// '..' not found`), but a package has to name all the places where a library may
+/// lie, Homebrew's two for one. What Xcode's SDK has lies below `/System` and
+/// `/usr` (`/usr/local` excepted), and nothing there counts as missing.
+fn drv_flag_names_missing_dir(world : World, flag : String, sdk : String) -> Bool {
+  if !drv_starts_with(flag, "-L/") {
+    return false
+  }
+  let dir = slice_str(flag, 2, flag.length())
+  let below = dir + "/"
+  if drv_starts_with(below, "/System/") ||
+    (drv_starts_with(below, "/usr/") && !drv_starts_with(below, "/usr/local/")) {
+    return false
+  }
+  !fs_exists(world, dir) && (sdk == "" || !fs_exists(world, sdk + dir))
+}
+
+///|
 /// Appends the GNU-style (non-Apple, non-MSVC) tail: user flags, runtime
 /// archive rescan, libm, and platform default libraries (`-lws2_32` with
 /// optional 16 MB Windows stack reserve for executables, or `-lpthread`).
 fn drv_push_gnu_link_tail(
+  world : World,
   argv : Array[String],
   qbe_target : String,
   rt_lib : String,
@@ -344,12 +381,16 @@ fn drv_push_gnu_link_tail(
   opts : DrvLinkOpts,
   win_stack_reserve : Bool,
 ) -> Unit {
+  let is_apple = drv_target_is_apple(qbe_target)
+  let sdk = if is_apple { drv_link_sdk(world, argv, opts.flags) } else { "" }
   let mut fli = 0
   while fli < opts.flags.length() {
-    argv.push(opts.flags[fli])
+    if !(is_apple && drv_flag_names_missing_dir(world, opts.flags[fli], sdk)) {
+      argv.push(opts.flags[fli])
+    }
     fli = fli + 1
   }
-  if !drv_target_is_apple(qbe_target) {
+  if !is_apple {
     drv_push_rt_rescan(argv, qbe_target, rt_lib, rt_is_archive, opts)
     drv_push_libm(argv, qbe_target, opts.flags)
     if drv_target_is_windows(qbe_target) {
@@ -838,7 +879,7 @@ fn drv_build_cc_link_argv(
     if prov_path != "" { t_flags.push("-Wl,/INCLUDE:pion_prov_anchor") }
     drv_push_msvc_link_tail(ld_argv, driver, t_flags, final_bin)
   } else {
-    drv_push_gnu_link_tail(ld_argv, qbe_target, rt_lib, drv_file_is_archive(world, rt_lib), opts, true)
+    drv_push_gnu_link_tail(world, ld_argv, qbe_target, rt_lib, drv_file_is_archive(world, rt_lib), opts, true)
     ld_argv.push("-o")
     ld_argv.push(final_bin)
   }
@@ -980,7 +1021,7 @@ fn drv_build_shared_link_argv(
     if prov_path != "" { t_flags.push("-Wl,/INCLUDE:pion_prov_anchor") }
     drv_push_msvc_link_tail(ld_argv, driver, t_flags, out_path)
   } else {
-    drv_push_gnu_link_tail(ld_argv, qbe_target, rt_lib, drv_file_is_archive(world, rt_lib), opts, false)
+    drv_push_gnu_link_tail(world, ld_argv, qbe_target, rt_lib, drv_file_is_archive(world, rt_lib), opts, false)
     ld_argv.push("-o")
     ld_argv.push(out_path)
   }
