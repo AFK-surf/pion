@@ -816,6 +816,42 @@ test "unique after a call: a result keeps no name behind" {
 }
 
 ///|
+/// `Ok(0)` leaves the type of `acc` open: the callback is checked a second time once it is known. With that type written
+/// it is checked once, and the answer must be the same.
+test "unique in a callback that is checked twice" {
+  let head = "struct Bag { mut n : Int }\nstruct Cell { mut b : Bag }\nfn bag() -> Bag { Bag::{ n: 1 } }\nfn keep(o : Cell, b : Bag) -> Int { o.b = b; 1 }\nfn get(o : Cell) -> () -> Bag { fn() { o.b } }\n" +
+    "struct L { xs : Array[Int] }\nfn L::fold[B](self : L, z : B, k : (B, Int) -> B) -> B { fold(self.xs, z, k) }\n" +
+    "fn fold[A, B](xs : Array[A], z : B, k : (B, A) -> B) -> B { let mut r = z; for x in xs { r = k(r, x) }; r }\nfn each(xs : Array[Int], k : (Int) -> Int) -> Unit { for x in xs { ignore(k(x)) } }\n"
+  let kept = "`b` may be reachable elsewhere: it is passed to `keep` on line 14, which stores it in `o`"
+  for case in [
+    ("m.with_lock(fn(_v) { o.b = b })", "value may be aliased"),
+    ("ignore(m.replace_with(fn(v) { o.b = b; (v, 1) }))", "value may be aliased"),
+    ("scope(w, fn(_s) { o.b = b })", "value may be aliased"),
+    ("ignore(FixedArray::makei(2, fn(_i : Int) { b }))", "value may be aliased"),
+    ("m.with_lock(fn(_v) { ignore(keep(o, b)) })", kept),
+    ("ignore(FixedArray::makei(2, fn(i : Int) { i + keep(o, b) }))", kept),
+    ("ignore(FixedArray::makei(2, fn(i : Int) { ignore(m.with_lock(fn(v) { v + keep(o, b) })); i }))", kept),
+    ("ignore(FixedArray::makei(2, fn(_i : Int) { g() })); ignore(Mutex::new(move g))", "`g` may be reachable elsewhere: it is called on line 14"),
+    ("match acc { Err(e) => { let h = fn() -> Unit { e.n = 2 }; scope(w, fn(s) { spawn(s, fn() { h() }) }) }; Ok(_) => () }", "cannot capture non-Send value `h` inside `spawn`"),
+    ("match acc { Err(e) => { let h = fn() -> Unit { e.n = 2 }; each(xs, fn(y) { scope(w, fn(s) { spawn(s, fn() { h() }) }); y }) }; Ok(_) => () }", "cannot capture non-Send value `h` inside `spawn`"),
+    // Only looked at.
+    ("ignore(m.with_lock(fn(v) { v + b.n }))", ""),
+    ("ignore(FixedArray::makei(2, fn(i : Int) { i + m.with_lock(fn(v) { v + b.n }) }))", ""),
+  ] {
+    for call in ["fold(xs, ", "L::{ xs: xs }.fold("] {
+      let check = fn(z : String, start : String) -> (Bool, String, Array[Diagnostic]) {
+        check_one(head + "fn f(w : World, o : Cell, m : Mutex[Int], xs : Array[Int]) -> Unit {\nignore((w, o, m)); let z" + z + "; ignore(" + call + start + ",\nfn(acc, x) {\nlet b = bag(); let g = get(Cell::{ b: bag() }); ignore(acc)\n" + case.0 +
+          "\nignore(Mutex::new(move b))\nif x > 9 { Err(bag()) } else { Ok(x) } }))\n}\n")
+      }
+      let (ok, open, ds) = check(" = 0", "Ok(z)")
+      let typed = check(" : Result[Int, Bag] = Ok(0)", "z").1
+      assert(open == typed, case.0 + "\n" + open + "\n" + typed)
+      if case.1 == "" { assert(ok, case.0 + "\n" + open) } else { assert(ds.length() == 1 && ds[0].code == "E_NOT_SEND" && (ds[0].message + ds[0].fixit).contains(case.1), case.0 + "\n" + open) }
+    }
+  }
+}
+
+///|
 test "unique after a call: order, branches and handles tied to a thread" {
   let more = "\npub fn each(h : H) -> Int { c_each(h.p, c_fn_ptr(on_row)) }\npub fn c_filled(n : Int) -> Bytes { let b = Bytes::new(n); ignore(c_fill(bytes_data_ptr(b), 1L)); b }\n"
   for q in ["", "dep::"] {

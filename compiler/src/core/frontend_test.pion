@@ -17896,6 +17896,16 @@ test "issue60_nested_closure_check_cache_linear_and_sound" {
   let cr20_loc = check_source_files("nested20_local_vec", ["nested20_local_vec.pion"], [sb_loc.to_string()])
   assert_true(cr20_loc.diagnostics.length() == 0, check_result_to_json(cr20_loc.diagnostics))
 
+  // 1d. A closure over a value whose type only the second check of the callback knows, used in every callback below.
+  let mut errs = "\n"
+  for i in 0..<20 { errs = errs + "    g\{i}()\n" }
+  for i in 0..<20 {
+    let k = 19 - i
+    errs = "  ignore(fold(xs, Ok(0), fn(acc\{k}, x\{k}) {\n    if acc\{k} is Err(e\{k}) {\n    let g\{k} = fn() -> Unit { e\{k}.n = 2 }\n" + errs + "    }\n    if x\{k} > 9 { Err(Bag::{ n: 1 }) } else { Ok(x\{k}) } }))\n"
+  }
+  let (errs_ok, errs_json, _) = check_one("struct Bag { mut n : Int }\nfn fold[A, B](xs : Array[A], z : B, k : (B, A) -> B) -> B { let mut r = z; for x in xs { r = k(r, x) }; r }\nfn f(xs : Array[Int]) -> Unit {\n" + errs + "}\n")
+  assert(errs_ok, errs_json)
+
   // 2. Soundness: inner closure capturing outer unannotated param `p0` (whose type changes
   //    TError -> Int on outer retry) must miss the stale cache entry and re-check with `p0 : Int`.
   let cap_ok_src =
@@ -17989,6 +17999,124 @@ test "issue60_nested_closure_check_cache_linear_and_sound" {
   #|}
   let cr_unres = check_source_files("unres", ["unres.pion"], [unres_src])
   assert_true(cr_unres.diagnostics.length() == 0, check_result_to_json(cr_unres.diagnostics))
+}
+
+///|
+/// A callback in a callback, and `inner` in both; `call` starts the call of `fold`. Written with `open`, the values they
+/// start from do not say what `Err` holds: each callback is checked a second time once that is known.
+fn ft_callback_in_callback(call : String, ty : String, made : String, inner : String, open : Bool) -> String {
+  let (z, start) = if open { ("0", "Ok(z)") } else { ("{ let t : Result[Int, " + ty + "] = Ok(0); t }", "z") }
+  let src =
+  #|struct Bag { mut n : Int, name : String }
+  #|trait Tr { fn tr(self : Self) -> Int }
+  #|impl Tr for Bag { fn tr(self : Bag) -> Int { self.n + 7 } }
+  #|fn Bag::get(self : Bag) -> Int { self.n }
+  #|fn show[T : Tr](x : T) -> Int { x.tr() }
+  #|fn none[T]() -> Array[T] { [] }
+  #|fn fold[A, B](xs : Array[A], z : B, k : (B, A) -> B) -> B { let mut r = z; for x in xs { r = k(r, x) }; r }
+  #|struct L { xs : Array[Int] }
+  #|fn L::fold[B](self : L, z : B, k : (B, Int) -> B) -> B { fold(self.xs, z, k) }
+  #|fn f(xs : Array[Int]) -> Unit {
+  #|  let l = L::{ xs: xs }
+  #|  let z = Z
+  #|  let outer = CALLSTART,
+  #|    fn(acc, x) {
+  #|      if acc is Err(e) {
+  #|        let nested = CALLSTART,
+  #|          fn(p, y) {
+  #|            if p is Err(q) {
+  #|              let r = if y > 2 { e } else { q }
+  #|              INNER
+  #|            }
+  #|            if y > 9 { Err(MADE) } else { Ok(y) }
+  #|          })
+  #|        ignore(nested)
+  #|      }
+  #|      if x > 9 { Err(MADE) } else { Ok(x) }
+  #|    })
+  #|  ignore(outer)
+  #|}
+  src.replace("= Z", "= " + z).replace("CALL", call).replace("START", start).replace("INNER", inner).replace("MADE", made)
+}
+
+///|
+test "a callback in a callback: the last check of its closures knows every type" {
+  let bag = "Bag::{ n: 1, name: \"n\" }"
+  let (free, method) = ("fold(xs, ", "l.fold(")
+  for case in [
+    (free, "Bag", bag, "r.get() + q.get()"),
+    (method, "Bag", bag, "r.get() + q.get()"),
+    (free, "Bag", bag, "show(r) + show(q)"),
+    (free, "Bag", bag, "{ let t = (q, r); t.0.n + t.1.n }"),
+    (method, "(Int, String)", "(1, \"t\")", "{ let (a, b) = q; a + b.length() + r.0 }"),
+    (method, "Array[String]", "[\"a\"]", "(q[0] + r[0]).length()"),
+  ] {
+    let closures = fn(open : Bool) -> Array[String] {
+      let ssa = t_w1_ssa(ft_callback_in_callback(case.0, case.1, case.2, "let h = fn() -> Int { " + case.3 + " }; ignore(h())", open), false, "amd64_sysv")
+      let out : Array[String] = []
+      let mut at = p18_find_from(ssa, "function l $pion_clo_", 0)
+      while at >= 0 {
+        out.push(slice_str(ssa, at, p18_find_from(ssa, "\n}", at)))
+        at = p18_find_from(ssa, "function l $pion_clo_", at + 1)
+      }
+      out
+    }
+    let (open, typed) = (closures(true), closures(false))
+    // The third is the callback around the others: it makes the value the inner one starts from.
+    assert(open.length() == 3 && typed.length() == 3, case.3)
+    for i in 0..<2 { assert(open[i] == typed[i], case.0 + case.3 + "\n" + open[i] + "\n" + typed[i]) }
+  }
+  // An error that is only certain at the end of the declaration.
+  for lost in [(free, "none().length()"), (method, "none().length()"), (free, "{ let g = fn() { [] }; g().length() }")] {
+    let inner = "let h = fn() -> Int { " + lost.1 + " }; ignore((h(), r))"
+    let open = check_one(ft_callback_in_callback(lost.0, "Bag", bag, inner, true)).1
+    let typed = check_one(ft_callback_in_callback(lost.0, "Bag", bag, inner, false)).1
+    assert(open == typed && open.contains("E_MISSING_TYPE"), inner + "\n" + open + "\n" + typed)
+  }
+}
+
+///|
+/// What the first check of a callback reports is dropped for the second one: each edit must be there again, on its own error.
+test "a callback in a callback: its errors keep their edits" {
+  let bag = "Bag::{ n: 1, name: \"n\" }"
+  let give = "let b = MADE; ignore(Mutex::new(b))"
+  for call in ["fold(xs, ", "l.fold("] {
+    for case in [
+      // In the callback's own statements, and in a closure.
+      ("ignore(xs.len())", "length"),
+      ("let h = fn() -> Int { xs.len() }; ignore(h())", "length"),
+      ("let h = fn() -> Int { q.name.len() + r.nn }; ignore(h())", "length"),
+      ("let t = 1; let h = fn() -> Unit { t = 2 }; h()", "mut "),
+      ("let h = fn() -> Unit { " + give + " }; h()", "move "),
+      // Only the second check knows that `r` is not `Send`: the `move ` belongs to the error after that one.
+      ("let ch : Channel[Bag] = Channel::new(1); ignore(ch.send(r)); " + give, "move "),
+      // The error is there before the callback that is checked twice.
+      (give + "; ignore(fold(xs, Ok(0), fn(c, v) { ignore(c); if v > 9 { Err(\"e\") } else { Ok(v) } }))", "move "),
+    ] {
+      let open = check_one(ft_callback_in_callback(call, "Bag", bag, case.0, true)).1
+      let typed = check_one(ft_callback_in_callback(call, "Bag", bag, case.0, false)).1
+      let edit = "\"replacement\":\"" + case.1 + "\",\"applicability\":\"machine\""
+      assert(open == typed && open.contains(edit), call + case.0 + "\n" + open + "\n" + typed)
+    }
+  }
+  // Nothing says what the outer `Err` holds, so the first check of that callback is the last: it has `h` from the cache,
+  // with its edit, which `t = 3` does not get a second time.
+  let src =
+  #|fn fold[A, B](xs : Array[A], z : B, k : (B, A) -> B) -> B { let mut r = z; for x in xs { r = k(r, x) }; r }
+  #|fn f(xs : Array[Int]) -> Unit {
+  #|  let t = 1
+  #|  ignore(fold(xs, Ok(0), fn(acc, x) {
+  #|    ignore(fold(xs, Ok(0), fn(p, y) {
+  #|      let h = fn() -> Unit { t = 2 }
+  #|      h()
+  #|      if y > 9 { Err("e") } else { Ok(y) }
+  #|    }))
+  #|    Ok(x)
+  #|  }))
+  #|  t = 3
+  #|}
+  let (_, json, ds) = check_one(src)
+  assert(ds.length() == 2 && ds[0].edits.length() == 1 && ds[1].edits.length() == 0, json)
 }
 
 ///|

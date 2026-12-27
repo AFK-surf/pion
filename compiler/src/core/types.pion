@@ -1156,7 +1156,7 @@ pub struct TypeChecker {
   qt_expr_tys : Map[String, QtExprRec]
   qt_call_infos : Map[String, QtCallRec]
   qt_bindings : Map[String, QtBindRec]
-  /// Nesting depth of active generic-callback two-pass closure checks that may retry.
+  /// Nesting depth of the first checks of generic callbacks that may be checked a second time.
   mut closure_retry_depth : Int
   /// Memoized outer capture names per closure `span_idx`.
   mut closure_capture_names : Map[Int64, Array[String]]
@@ -3834,6 +3834,20 @@ fn emit_private_err(
 /// What makes an edit distinct in `tc.edit_keys`.
 fn tc_edit_key(e : TextEdit) -> String {
   e.file + ":" + e.line.to_string() + ":" + e.col.to_string() + ":" + e.end_line.to_string() + ":" + e.end_col.to_string() + ":" + e.replacement
+}
+
+///|
+/// Drops the diagnostics from the `mark`-th on, for the same code is checked again, with
+/// what they registered: their edits and, in `env` (unless that check gets a new one), the
+/// places where a `move ` may be missing.
+fn tc_drop_diags(tc : TypeChecker, mark : Int, env~ : Option[Env] = None) -> Unit {
+  for k in mark..<tc.diagnostics.length() {
+    for e in tc.diagnostics[k].edits { tc.edit_keys.remove(tc_edit_key(e)) }
+  }
+  tc.diagnostics.truncate(mark)
+  if env is Some(e) && e.move_fix_cands is Some(cs) {
+    while cs.length() > 0 && cs[cs.length() - 1].diag_idx >= mark { ignore(cs.pop()) }
+  }
 }
 
 ///|
@@ -10856,6 +10870,9 @@ fn check_method_call(
                 facts, p_idx,
                 formal=ty_at(minfo.param_tys, p_idx),
               )
+              if track_cl_retry {
+                tc.closure_retry_depth = tc.closure_retry_depth - 1
+              }
               tc_exit_default_arg_scope(tc, saved_def_scope)
               if !is_def {
                 if i < fnval_exp.length() { fnval_exp[i] = tc_fnval_exp_key(arg_exp) }
@@ -10894,9 +10911,7 @@ fn check_method_call(
                 if has_tp { unify_tparams_m(minfo.param_tys[p_idx], eff_aty, subst, subst_modes, 1) }
                 if unbound_param_tps.length() > 0 && any_tparam_now_concrete(unbound_param_tps, subst) {
                   qt_tx_rollback(tc, qt_mark)
-                  while tc.diagnostics.length() > diag_mark {
-                    let _ = tc.diagnostics.pop()
-                  }
+                  tc_drop_diags(tc, diag_mark, env=Some(env))
                   while tc.unres_closures.length() > unres_clo_mark {
                     let _ = tc.unres_closures.pop()
                   }
@@ -10977,9 +10992,6 @@ fn check_method_call(
                     }
                   }
                   if has_tp { unify_tparams_m(minfo.param_tys[p_idx], eff_aty, subst, subst_modes, 1) }
-                }
-                if track_cl_retry {
-                  tc.closure_retry_depth = tc.closure_retry_depth - 1
                 }
                 let pty = subst_ty(minfo.param_tys[p_idx], subst)
                 let defer_fnval_err = !is_def &&
