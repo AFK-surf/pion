@@ -881,6 +881,73 @@ test "apple reproducible linker flag helpers and argv ordering" (w : World) {
 }
 
 ///|
+test "an Apple link leaves out -L of a directory that is not there" (w : World) {
+  let d = cas_batch_test_dir(w)
+  let gone = ["-L/pionc-no-such-dir", "-L/pionc-no-such-dir/lib", "-L/usr/local/pionc-no-such-dir"]
+  // The SDK may have what lies below /usr and /System; in any other form it is
+  // the program's own business.
+  let kept = [
+    "-L" + d,
+    "-L/usr/pionc-no-such-dir",
+    "-L/System/pionc-no-such-dir",
+    "-Lpionc-no-such-dir",
+    "-L",
+    "/pionc-no-such-dir",
+    "-Wl,-L/pionc-no-such-dir",
+  ]
+  let opts = drv_link_opts_empty()
+  drv_push_all_str(opts.flags, gone)
+  drv_push_all_str(opts.flags, kept)
+  let argv : Array[String] = []
+  drv_push_gnu_link_tail(w, argv, "arm64_apple", "/rt/libx.a", true, opts, true)
+  if drv_join_char(argv, " ") != drv_join_char(kept, " ") {
+    panic("unexpected flags of an Apple link: " + drv_join_char(argv, " "))
+  }
+  let (exe, _) = drv_build_cc_link_argv(
+    w, "arm64_apple", "clang", false, "", ["/o/a.o"], "/rt/libx.a", opts, "", "", "/o/out", "", false, false, "",
+  )
+  let (lib, _) = drv_build_shared_link_argv(
+    w, "arm64_apple", "clang", false, "", ["/o/a.o"], "/rt/libx.a", opts, "", "", "/o/out.dylib", false, false, "",
+  )
+  let (elf, _) = drv_build_cc_link_argv(
+    w, "amd64_sysv", "cc", false, "", ["/o/a.o"], "/rt/libx.a", opts, "", "", "/o/out", "", false, false, "",
+  )
+  for flag in gone {
+    if nl_test_has_arg(exe, flag) || nl_test_has_arg(lib, flag) || !nl_test_has_arg(elf, flag) {
+      panic("only Apple links leave out " + flag)
+    }
+  }
+  if !nl_test_has_arg(exe, "-L" + d) || !nl_test_has_arg(lib, "-L" + d) {
+    panic("an Apple link lost the directory that is there")
+  }
+  // `ld` looks into the SDK first: what only that one has is there too.
+  let _ = fs_mkdir_p(w, d + "/sdk/pionc-no-such-dir/lib")
+  let _ = fs_mkdir_p(w, d + "/other")
+  let saved = env_get(w, "SDKROOT")
+  drv_setenv("SDKROOT", d + "/sdk")
+  for case in [("arm64_apple", "/sdk", true), ("ios_arm64", "/sdk", true), ("arm64_apple", "", true), ("arm64_apple", "/other", false)] {
+    let (target, root, has) = case
+    let sysroot = if root == "" { "" } else { d + root }
+    let (argv, _) = drv_build_cc_link_argv(
+      w, target, "clang", false, sysroot, ["/o/a.o"], "/rt/libx.a", opts, "", "", "/o/out", "", false, false, "",
+    )
+    if nl_test_has_arg(argv, gone[0]) != has || nl_test_has_arg(argv, gone[1]) != has || nl_test_has_arg(argv, gone[2]) {
+      panic("what the SDK has: " + target + " " + root + ": " + drv_join_char(argv, " "))
+    }
+  }
+  ws_test_restore_env("SDKROOT", saved)
+  let own = drv_link_opts_empty()
+  drv_push_all_str(own.flags, [gone[1], "-isysroot", d + "/sdk", gone[2]])
+  let (argv, _) = drv_build_cc_link_argv(
+    w, "arm64_apple", "clang", false, d + "/other", ["/o/a.o"], "/rt/libx.a", own, "", "", "/o/out", "", false, false, "",
+  )
+  drv_rm_rf(w, d)
+  if !nl_test_has_arg(argv, gone[1]) || nl_test_has_arg(argv, gone[2]) {
+    panic("the SDK that the flags name: " + drv_join_char(argv, " "))
+  }
+}
+
+///|
 test "direct Apple ld argv" (w : World) {
   let d = cas_batch_test_dir(w)
   let bin = d + "/tc/usr/bin"
