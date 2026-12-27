@@ -25,22 +25,60 @@ def same_change(head, queued):
     if tree and tree == queued["commit"]["tree"]["sha"]:
         return True
 
-    def patches(commit):
-        # Missing patches (binary or truncated diffs) cannot prove a change.
-        files = commit["files"]
-        if not files or len(files) >= 3000 or any(not f.get("patch") for f in files):
-            raise ValueError("incomplete patch for " + commit["sha"])
+    def changed_lines(patch, sha):
         # Compare the changed lines only, in any order: the queue rebases, which moves the
         # line numbers and function names of `@@` headers, the context and, among equal
         # lines, which of them the diff marks.
-        rows = [(f["filename"], f.get("status") or "", f.get("previous_filename") or "",
-                 sorted(line for line in f["patch"].split("\n") if line[:1] in ("+", "-")))
-                for f in files]
-        if not all(row[3] for row in rows):
-            raise ValueError("patch without changed lines for " + commit["sha"])
-        return sorted(rows)
+        lines = sorted(line for line in patch.split("\n") if line[:1] in ("+", "-"))
+        if not lines:
+            raise ValueError("patch without changed lines for " + sha)
+        return lines
 
-    return patches(head) == patches(queued)
+    def blob_sha_ok(value):
+        return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{40}", value) is not None
+
+    def entries(commit):
+        sha = commit["sha"]
+        files = commit["files"]
+        if not files or len(files) >= 3000:
+            raise ValueError("incomplete file list for " + sha)
+        by_key = {}
+        for f in files:
+            key = (f["filename"], f.get("status") or "", f.get("previous_filename") or "")
+            if key in by_key:
+                raise ValueError("duplicate file entry for " + sha)
+            patch = f.get("patch")
+            if patch:
+                lines = changed_lines(patch, sha)
+            elif key[1] in ("added", "removed") and blob_sha_ok(f.get("sha")):
+                # GitHub omits patches for large added/removed files; for these statuses
+                # the Git blob SHA uniquely identifies every byte and survives rebases.
+                lines = None
+            else:
+                # Missing patches on modified/renamed entries (or invalid blob SHAs)
+                # cannot prove equality.
+                raise ValueError("incomplete patch for " + sha)
+            by_key[key] = (lines, f.get("sha"))
+        return sorted(by_key.items())
+
+    head_entries = entries(head)
+    queued_entries = entries(queued)
+    if [key for key, _ in head_entries] != [key for key, _ in queued_entries]:
+        return False
+
+    pair_equal = []
+    for (_, (lh, sh)), (_, (lq, sq)) in zip(head_entries, queued_entries):
+        if lh is not None and lq is not None:
+            pair_equal.append(lh == lq)
+        else:
+            # At least one side lacked a patch, so entries() already proved status is
+            # "added" or "removed" and that side carries a valid lowercase 40-hex blob sha.
+            if not blob_sha_ok(sh):
+                raise ValueError("incomplete patch for " + head["sha"])
+            if not blob_sha_ok(sq):
+                raise ValueError("incomplete patch for " + queued["sha"])
+            pair_equal.append(sh == sq)
+    return all(pair_equal)
 
 
 def was_queued(head, queued, head_seen, run_created):
@@ -467,6 +505,93 @@ def self_test():
         if actual != expected:
             sys.exit("[FAIL] %s: %s" % (name, actual))
 
+    # Large added/removed files omit `patch` in the GitHub commits API (e.g. #1641).
+    def with_files(tree, files, sha=None):
+        return {"sha": sha or tree, "commit": {"tree": {"sha": tree}}, "files": files}
+
+    sha1, sha2 = "1" * 40, "2" * 40
+    large_add = {"filename": "scripts/big.py", "status": "added", "patch": None, "sha": sha1}
+    large_add_other = dict(large_add, sha=sha2)
+    large_add_patched = dict(large_add, patch="@@ -0,0 +1 @@\n+x")
+    large_add_patched_other = dict(large_add_other, patch="@@ -0,0 +1 @@\n+y")
+    large_rm = {"filename": "scripts/big.py", "status": "removed", "patch": None, "sha": sha1}
+    large_rm_other = dict(large_rm, sha=sha2)
+    large_mod = {"filename": "scripts/big.py", "status": "modified", "patch": None, "sha": sha1}
+    large_cases = [
+        ("large added, same sha",
+         with_files("LA1", [large_add], "h1"), with_files("LA2", [large_add], "q1"), after, True),
+        ("large added, diff sha",
+         with_files("LA1", [large_add], "h1"), with_files("LA2", [large_add_other], "q1"), after, False),
+        ("large added, head patched queued none, same sha",
+         with_files("LA1", [large_add_patched], "h1"), with_files("LA2", [large_add], "q1"), after, True),
+        ("large added, head none queued patched, same sha",
+         with_files("LA1", [large_add], "h1"), with_files("LA2", [large_add_patched], "q1"), after, True),
+        ("large added, head patched queued none, diff sha",
+         with_files("LA1", [large_add_patched], "h1"), with_files("LA2", [large_add_other], "q1"), after, False),
+        ("large added, head none queued patched, diff sha",
+         with_files("LA1", [large_add], "h1"), with_files("LA2", [large_add_patched_other], "q1"), after, False),
+        ("large removed, same sha",
+         with_files("LR1", [large_rm], "h1"), with_files("LR2", [large_rm], "q1"), after, True),
+        ("large removed, diff sha",
+         with_files("LR1", [large_rm], "h1"), with_files("LR2", [large_rm_other], "q1"), after, False),
+        ("large added, missing sha",
+         with_files("LE1", [{"filename": "scripts/big.py", "status": "added", "patch": None}], "h1"),
+         with_files("LE2", [large_add], "q1"), after, "incomplete patch for h1"),
+        ("large added, queued invalid sha",
+         with_files("LE1", [large_add], "h1"),
+         with_files("LE2", [dict(large_add, sha="1" * 39)], "q1"), after, "incomplete patch for q1"),
+        ("large added, uppercase sha",
+         with_files("LE1", [dict(large_add, sha="A" * 40)], "h1"),
+         with_files("LE2", [large_add], "q1"), after, "incomplete patch for h1"),
+        ("large added, sha with newline",
+         with_files("LE1", [dict(large_add, sha=sha1 + "\n")], "h1"),
+         with_files("LE2", [large_add], "q1"), after, "incomplete patch for h1"),
+        ("modified without patch despite valid sha",
+         with_files("LM1", [large_mod], "h1"), with_files("LM2", [large_mod], "q1"), after, "incomplete patch for h1"),
+        ("empty files list",
+         with_files("EF1", [], "h1"), with_files("EF2", [large_add], "q1"), after, "incomplete file list for h1"),
+        ("duplicate file key",
+         with_files("DK1", [large_add, large_add], "h1"), with_files("DK2", [large_add], "q1"), after,
+         "duplicate file entry for h1"),
+        ("mismatch then uncomparable modified file",
+         with_files("MM1", [large_add, dict(large_mod, filename="scripts/other.py")], "h1"),
+         with_files("MM2", [large_add_other,
+                            {"filename": "scripts/other.py", "status": "modified", "patch": "@@ -1 +1 @@\n+z"}], "q1"),
+         after, "incomplete patch for h1"),
+        ("mismatch then patched added file missing sha",
+         with_files("MS1", [large_add,
+                            {"filename": "scripts/other.py", "status": "added", "patch": "@@ -0,0 +1 @@\n+z"}], "h1"),
+         with_files("MS2", [large_add_other,
+                            {"filename": "scripts/other.py", "status": "added", "patch": None, "sha": sha1}], "q1"),
+         after, "incomplete patch for h1"),
+        ("renamed binary modified without patch",
+         with_files("RB1", [{"filename": "new.bin", "status": "modified", "patch": None, "sha": sha1}], "h1"),
+         with_files("RB2", [{"filename": "old.bin", "status": "modified", "patch": None, "sha": sha1}], "q1"),
+         after, "incomplete patch for h1"),
+        ("partial overlap with modified without patch",
+         with_files("PO1", [{"filename": "a.txt", "status": "modified", "patch": "@@ -1 +1 @@\n+z"},
+                            {"filename": "old.bin", "status": "modified", "patch": None, "sha": sha1}], "h1"),
+         with_files("PO2", [{"filename": "a.txt", "status": "modified", "patch": "@@ -1 +1 @@\n+z"},
+                            {"filename": "new.bin", "status": "modified", "patch": None, "sha": sha1}], "q1"),
+         after, "incomplete patch for h1"),
+        ("disjoint added without sha",
+         with_files("DA1", [{"filename": "scripts/big.py", "status": "added", "patch": None}], "h1"),
+         with_files("DA2", [{"filename": "std/tls/a.pion", "status": "modified", "patch": "@@ -1 +1 @@\n+z"}], "q1"),
+         after, "incomplete patch for h1"),
+    ]
+    for name, mine, theirs, seen, expected in large_cases:
+        try:
+            actual = was_queued(mine, theirs, seen, queued_at)
+        except ValueError as exc:
+            actual = str(exc)
+        if actual != expected:
+            sys.exit("[FAIL] %s: %r" % (name, actual))
+    disjoint_left = with_files("DJ1", [large_add], "h1")
+    disjoint_right = with_files("DJ2", [{"filename": "std/tls/a.pion", "status": "modified",
+                                         "patch": "@@ -1 +1 @@\n+z"}], "q1")
+    if same_change(disjoint_left, disjoint_right) is not False:
+        sys.exit("[FAIL] disjoint large added vs modified")
+
     if decide(["run", "retry"], [starved()], {"lane": 117})[0]:
         sys.exit("[FAIL] platform-starved second retry")
     missing = starved()
@@ -618,8 +743,9 @@ def self_test():
     _, why = decide_upstream_fix(fix, evidence(head_runs=head_runs()[:1]))
     if mac + " (push, then add/re-add label ci:macos)" not in why:
         sys.exit("[FAIL] missing macOS job named: " + why)
-    print("[PASS] ci-requeue-check: %d cases" % (len(cases) + len(queue) + len(starvation) + 1 +
-                                                len(post_complete) + 1 + len(upstream) + 1 + len(hints) + 1))
+    print("[PASS] ci-requeue-check: %d cases" % (len(cases) + len(queue) + len(large_cases) + 1 +
+                                                len(starvation) + 1 + len(post_complete) + 1 +
+                                                len(upstream) + 1 + len(hints) + 1))
 
 
 def main():
