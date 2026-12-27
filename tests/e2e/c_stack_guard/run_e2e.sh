@@ -218,7 +218,7 @@ with tempfile.TemporaryDirectory() as tmp:
     off = "-fno-stack-clash-protection"
     for cc, cxx in (("cc", "c++"), ("clang", "clang++")):
         # A Clang that is not there, or that does not know the flag for this processor (ARM64 before 18).
-        if cc == "clang" and (not shutil.which(cxx) or subprocess.run(
+        if cc == "clang" and (not (shutil.which(cc) and shutil.which(cxx)) or subprocess.run(
                 [cc, "-Werror", "-fstack-clash-protection", "-x", "c", "-c", "-", "-o", str(d / "x.o")], input=b"", capture_output=True).returncode):
             print("SKIP clang")
             continue

@@ -2788,8 +2788,8 @@ Windows packages do not yet (a known difference): they carry `share/pion/runtime
   Retained mode holds managed allocation and retirement hooks during the write so live objects and their stacks agree.
 - **Stacks a program switches to** (fibers, coroutines; Native POSIX): a walk needs the bounds of the stack it is on, and by itself the profiler knows only the one a thread began on.
   C that switches stacks says so twice: `void pion_prof_stack_switch(const void *lo, const void *hi, const void **old_lo, const void **old_hi)` right before the jump, and `void pion_prof_stack_switched(void)` as the first thing behind it, on the new stack.
-  `[lo, hi)` is the stack the thread goes to, and `NULL, NULL` the one it began on.
-  `*old_lo` and `*old_hi` (each may be `NULL`) get the one it leaves in the same form, to be given to the switch back.
+  `[lo, hi)` is the stack the thread goes to, and `NULL, NULL` the one it began on (its bounds do as well).
+  `*old_lo` and `*old_hi` (each may be `NULL`) get the one it leaves, `NULL, NULL` for the one it began on, to be given to the switch back.
   In between both stacks count, so a sample in the middle of a switch finds its bounds.
   The first function on such a stack is entered with a frame pointer of `0`, which is where a walk of it ends.
   The runtime knows of no fiber library: on a stack nobody told of, a stack walk is incomplete (below).
@@ -4189,7 +4189,7 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
     On Linux and Android every source but assembly (`.s`, `.S`) gets `-fstack-clash-protection` in front of the effective `cc_flags`, in every mode, dependencies and `[link.test] c_sources` included.
     A function whose own variables do not fit into the rest of its stack then stops at the guard below it with a signal, as any other overflow does, however large they are, instead of stepping over that guard and writing into memory of somebody else.
     This adds a few instructions for each page of variables and for each array of variable length; functions without either stay nearly as they were.
-    The flag is left out where the compiler does not know it for the target (GCC before 8, Clang before 11, on ARM64 before 18, on RISC-V before 20) and when the effective `cc_flags` have a `-fstack-check` flag, since GCC takes one of the two;
+    The flag is left out where the compiler does not know it for the target (GCC before 8, Clang before 11, on ARM64 before 18, on RISC-V before 20) and when the effective `cc_flags` turn on `-fstack-check`, since GCC takes one of the two;
     `cc_flags = ["-fno-stack-clash-protection"]` turns it off.
     GCC for ARM64 counts on a guard of 64 KiB, which glibc gives every thread, and GCC for RISC-V before 15 checks only `alloca` and arrays of variable length.
     For macOS and iOS devices Apple's Clang does the like by itself (`___chkstk_darwin`), for Windows every compiler does (`__chkstk`, `___chkstk_ms`); nothing does for the iOS simulator.

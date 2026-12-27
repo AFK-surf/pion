@@ -767,8 +767,10 @@ static inline void pion_prof_extract_fp_sp(const PionProfRegs *uc, uintptr_t *fp
 #endif
 }
 
-/* Finds the stack that `sp` lies on. Of two that both hold it (one made of memory
- * on the other) it is the smaller. */
+/* Finds the stack that `sp` lies on. Of a thread's two that both hold it (one made of
+ * memory on the other) it is the smaller. One made of memory on another thread's stack
+ * may be taken for that whole stack: a walk stays in mapped memory all the same, and
+ * counts as incomplete. */
 static inline PionProfStackRange pion_prof_find_stack(uintptr_t sp) {
     PionProfStackRange found = {0, 0, 0};
     for (unsigned i = 0; i < PION_PROF_THREAD_STACKS && found.hi == 0; i++) {
@@ -1338,12 +1340,17 @@ void pion_prof_thread_init(void) {
     pion_prof_on_own_stack();
 }
 
+/* Whether `hi` is the upper end of the stack the thread began on. No other stack ends
+ * there, since the thread's first frames lie right below it. A program may have been
+ * told of another lower end: the main thread's goes by RLIMIT_STACK. */
+static int pion_prof_is_own(uintptr_t hi) { return hi == tls_stacks.own.hi; }
+
 void pion_prof_stack_switch(const void *lo, const void *hi, const void **old_lo, const void **old_hi) {
     pion_prof_thread_init();
-    int own = tls_stacks.on.lo == tls_stacks.own.lo;
+    int own = pion_prof_is_own(tls_stacks.on.hi);
     if (old_lo) *old_lo = own ? NULL : (const void *)tls_stacks.on.lo;
     if (old_hi) *old_hi = own ? NULL : (const void *)tls_stacks.on.hi;
-    if (lo == NULL) tls_stacks.on = tls_stacks.own;
+    if (lo == NULL || pion_prof_is_own((uintptr_t)hi)) tls_stacks.on = tls_stacks.own;
     else tls_stacks.on = (PionProfStackRange){(uintptr_t)lo, (uintptr_t)hi, 0};
     pion_prof_publish_stack(1);
 }
@@ -2199,7 +2206,7 @@ void pion_prof_init(void) {
                                                  memory_order_acq_rel, memory_order_acquire)) {
         /* From main (pion_world_init). The first call came from what runs the
          * constructors: a walk ended there with another return address. */
-        if (tls_stacks.ready && tls_stacks.on.lo == tls_stacks.own.lo) pion_prof_on_own_stack();
+        if (tls_stacks.ready && pion_prof_is_own(tls_stacks.on.hi)) pion_prof_on_own_stack();
         return;
     }
     tls_prof_in_hook = 1;

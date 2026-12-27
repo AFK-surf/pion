@@ -1207,6 +1207,25 @@ SPIN_LOOP_FN static void on_own_stack(void) {
     g_spin_sink += 7;
 }
 
+/* Whoever switches may know the bounds of the thread's own stack and give those, the lower
+ * one maybe from before RLIMIT_STACK was changed. */
+SPIN_LOOP_FN static void on_own_by_bounds(void) {
+    const void *lo = NULL, *hi = NULL, *left_lo = &lo, *left_hi = &lo;
+    assert(pion_prof_stack_at_for_test(__builtin_frame_address(0), &lo, &hi));
+    pion_prof_stack_switch((const char *)lo + 4096, hi, NULL, NULL);
+    pion_prof_stack_switched();
+    sample_here();
+    pion_prof_stack_switch(lo, hi, &left_lo, &left_hi);
+    pion_prof_stack_switched();
+    assert(left_lo == NULL && left_hi == NULL);
+    /* One made of its lower part is another one. */
+    pion_prof_stack_switch(lo, (const char *)lo + SWITCH_STACK, NULL, NULL);
+    pion_prof_stack_switch(NULL, NULL, &left_lo, &left_hi);
+    pion_prof_stack_switched();
+    assert(left_lo == lo && left_hi == (const char *)lo + SWITCH_STACK);
+    g_spin_sink += 14;
+}
+
 static void *own_stack_of_thread(void *arg) {
     pion_prof_thread_init(); /* as the threads of a Pion program do */
     on_own_stack();
@@ -1221,6 +1240,7 @@ static int run_sub_stacks(void) {
     g_stack_c = g_stack_b + SWITCH_STACK;
     sample_only_here();
     on_own_stack();
+    on_own_by_bounds();
     pthread_t t;
     assert(pthread_create(&t, NULL, own_stack_of_thread, NULL) == 0);
     assert(pthread_join(t, NULL) == 0);
@@ -2498,14 +2518,15 @@ int main(int argc, char **argv) {
              on_b = COUNT_STACKS(path, &p, "cpu", WHOLE, sample_here, on_stack_b, first, NULL),
              on_c = COUNT_STACKS(path, &p, "cpu", WHOLE, sample_here, on_stack_c, first, NULL),
              on_own = COUNT_STACKS(path, &p, "cpu", INNER, sample_here, on_own_stack),
+             by_bounds = COUNT_STACKS(path, &p, "cpu", INNER, sample_here, on_own_by_bounds),
              here = COUNT_STACKS(path, &p, "cpu", INNER, sample_here, (void (*)(void))visit),
              there = COUNT_STACKS(path, &p, "cpu", WHOLE, sample_here, first, NULL);
     printf("[7g] samples on three stacks that call each other: %" PRIu64 ", %" PRIu64 ", %" PRIu64 ", on the thread's own: %" PRIu64
-           ", in the middle of a switch: %" PRIu64 " + %" PRIu64 ", %" PRIu64 " of %" PRIu64 " incomplete",
-           on_a, on_b, on_c, on_own, here, there, p.incomplete_cpu, p.cpu_samples);
+           " + %" PRIu64 ", in the middle of a switch: %" PRIu64 " + %" PRIu64 ", %" PRIu64 " of %" PRIu64 " incomplete",
+           on_a, on_b, on_c, on_own, by_bounds, here, there, p.incomplete_cpu, p.cpu_samples);
     fflush(stdout);
     assert(SAMPLED(on_a, 4) && SAMPLED(on_b, 4) && SAMPLED(on_c, 2) && SAMPLED(on_own, 4));
-    assert(SAMPLED(here, 4) && SAMPLED(there, 4) && SAMPLED(p.cpu_samples, 22));
+    assert(SAMPLED(by_bounds, 1) && SAMPLED(here, 4) && SAMPLED(there, 4) && SAMPLED(p.cpu_samples, 23));
     assert(p.cpu_stack_known && p.incomplete_cpu * 50u <= p.cpu_samples);
     unlink(path);
     run_child(argv[0], "--sub-lost-stacks", path, "1", "10000", "1", "0", 0);
