@@ -10251,6 +10251,100 @@ static void test_mt_set_tid(void) {
     printf("[PASS] mt_set_tid (a task goes on at another thread with what it made)\n");
 }
 
+/* pion_mutex_try_lock never waits, says who is in the way, and leaves *out_val
+ * alone unless it got the lock. */
+#define TRY_LOCK_KEPT INT64_C(0x5a5a5a5a5a5a5a5a)
+
+static void try_lock_says(void *mu, int32_t want, int64_t val) {
+    int64_t out = TRY_LOCK_KEPT;
+    int32_t got = pion_mutex_try_lock(mu, &out);
+    assert(got == want);
+    assert(out == (want == 1 ? val : TRY_LOCK_KEPT));
+}
+
+static void test_mutex_try_lock(const char *phase) {
+    void *mu = pion_mutex_new(7, 0);
+    try_lock_says(mu, 1, 7);
+    try_lock_says(mu, -1, 0);
+    pion_mutex_set(mu, 8); /* knows its owner, or this would wait for itself */
+    pion_mutex_unlock(mu);
+    assert(pion_mutex_lock(mu) == 8);
+    try_lock_says(mu, -1, 0);
+    pion_mutex_set_and_unlock(mu, 9);
+    assert(pion_mutex_try_lock(mu, NULL) == 1);
+    pion_mutex_unlock(mu);
+    try_lock_says(mu, 1, 9);
+    pion_mutex_unlock(mu);
+    pion_rc_dec(mu);
+    printf("[PASS] mutex_try_lock (%s)\n", phase);
+}
+
+static void try_lock_refused(void *mu) { try_lock_says(mu, 0, 0); }
+
+static void try_lock_gets(void *mu) {
+    try_lock_says(mu, 1, 10);
+    pion_mutex_set_and_unlock(mu, 0);
+}
+
+enum { TRY_LOCK_THREADS = 4, TRY_LOCK_ROUNDS = 2000 };
+
+static void try_lock_counts(void *mu) {
+    for (int i = 0; i < TRY_LOCK_ROUNDS; i++) {
+        int64_t v = 0;
+        int32_t got;
+        while ((got = pion_mutex_try_lock(mu, &v)) != 1) {
+            assert(got == 0);
+            rt_test_yield();
+        }
+        pion_mutex_set_and_unlock(mu, v + 1);
+    }
+}
+
+static void try_lock_on(void (*fn)(void *), int threads, void *mu) {
+    void *sc = pion_scope_begin();
+    for (int i = 0; i < threads; i++) pion_scope_spawn(sc, fn, mu);
+    pion_scope_end(sc);
+}
+
+static void test_mt_mutex_try_lock(void) {
+    test_mutex_try_lock("mt");
+    void *mu = pion_mutex_new(10, 0);
+    /* Held by another thread. Were it to wait, the scope would never end. */
+    (void)pion_mutex_lock(mu);
+    try_lock_on(try_lock_refused, 1, mu);
+    pion_mutex_unlock(mu);
+    /* The same where that thread has not yet said that it is the owner: only
+     * the lock inside is held, which is the first member. */
+#ifdef _WIN32
+    AcquireSRWLockExclusive((SRWLOCK *)mu);
+    try_lock_on(try_lock_refused, 1, mu);
+    ReleaseSRWLockExclusive((SRWLOCK *)mu);
+#else
+    assert(pthread_mutex_lock((pthread_mutex_t *)mu) == 0);
+    try_lock_on(try_lock_refused, 1, mu);
+    assert(pthread_mutex_unlock((pthread_mutex_t *)mu) == 0);
+#endif
+    try_lock_on(try_lock_gets, 1, mu);
+    try_lock_on(try_lock_counts, TRY_LOCK_THREADS, mu);
+    const int64_t all = (int64_t)TRY_LOCK_THREADS * TRY_LOCK_ROUNDS;
+    /* Two tasks of this thread, each with a tid of its own. */
+    uint64_t one = pion_rc_new_tid(), two = pion_rc_new_tid();
+    pion_rc_set_tid(one);
+    try_lock_says(mu, 1, all);
+    pion_rc_set_tid(two);
+    try_lock_says(mu, 0, 0);
+    pion_rc_set_tid(one);
+    try_lock_says(mu, -1, 0);
+    pion_mutex_unlock(mu);
+    pion_rc_set_tid(two);
+    try_lock_says(mu, 1, all);
+    pion_mutex_unlock(mu);
+    pion_rc_set_tid(0);
+    pion_rc_dec(mu);
+    printf("[PASS] mt_mutex_try_lock (another thread, %d threads x %d rounds, two tasks of one thread)\n",
+        (int)TRY_LOCK_THREADS, (int)TRY_LOCK_ROUNDS);
+}
+
 static void test_mt_deep_freeze_and_tls_hotpaths(void) {
     /* 1. Build 300k-node list on main thread, send through Channel (triggers pion_rc_freeze),
      *    receive and destroy on worker thread (triggers pion_destroy worklist in MT). */
@@ -17843,6 +17937,7 @@ int main(int argc, char **argv) {
     test_st_slab_parent_first_reuse();
     test_st_frozen_array_med_trim_drop();
     test_st_med32k_cache_cap();
+    test_mutex_try_lock("st");
 
     test_st_deferred_immortal_setup();
     test_st_frozen_slab_recycle();
@@ -17886,6 +17981,7 @@ int main(int argc, char **argv) {
     test_mt_poll_wakeup_and_tcp_half_close(argc, argv);
     test_mt_deep_freeze_and_tls_hotpaths();
     test_mt_set_tid();
+    test_mt_mutex_try_lock();
     test_w4_slab_raw_realloc_tiers();
     test_w3_rt_refactors(argc, argv);
     test_mt_slab_exit_handoff();
