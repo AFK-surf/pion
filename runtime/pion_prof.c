@@ -2199,6 +2199,20 @@ static void pion_prof_atexit_cb(void) {
     pion_prof_flush();
 }
 
+/* The decimal number `s` begins with, INT64_MAX if it is larger; `*end` (may be NULL)
+ * gets what follows it. No strtol: with _GNU_SOURCE the headers of glibc 2.38 and later
+ * turn that into __isoc23_strtol, and what was built with them does not link or start
+ * where glibc is older. */
+static int64_t pion_prof_number(const char *s, const char **end) {
+    int64_t n = 0;
+    for (; *s >= '0' && *s <= '9'; s++) {
+        int digit = *s - '0';
+        n = n > (INT64_MAX - digit) / 10 ? INT64_MAX : n * 10 + digit;
+    }
+    if (end) *end = s;
+    return n;
+}
+
 __attribute__((constructor))
 void pion_prof_init(void) {
     int expected = 0;
@@ -2228,37 +2242,40 @@ void pion_prof_init(void) {
         g_counters_only = 0;
         strcpy(g_out_template, out);
         const char *sec = getenv("PION_PROF_SNAPSHOT_SEC");
-        if (sec && *sec && sec[strspn(sec, "0123456789")] == '\0') {
-            unsigned long n = strtoul(sec, NULL, 10);
-            g_snap_sec = n > 86400 ? 86400 : (int)n;
+        if (sec && *sec) {
+            const char *end;
+            int64_t n = pion_prof_number(sec, &end);
+            if (*end == '\0') g_snap_sec = n > 86400 ? 86400 : (int)n;
         }
         uint32_t modes = PION_PROF_CPU | PION_PROF_ALLOC;
         if (modes_s && modes_s[0] != '\0') {
-            char *end;
-            long m = strtol(modes_s, &end, 10);
-            if (*end == '\0' && m >= PION_PROF_NONE && m <= PION_PROF_ALL) modes = (uint32_t)m;
+            const char *end;
+            int64_t m = pion_prof_number(modes_s, &end);
+            if (*end == '\0' && m <= PION_PROF_ALL) modes = (uint32_t)m;
         }
         g_modes = modes;
         if (hz_s && hz_s[0] != '\0') {
-            long h = strtol(hz_s, NULL, 10);
+            int64_t h = pion_prof_number(hz_s, NULL);
             if (h >= 10 && h <= 10000) g_hz = (uint32_t)h;
         }
         if (sr_s && sr_s[0] != '\0') {
-            long sr = strtol(sr_s, NULL, 10);
+            int64_t sr = pion_prof_number(sr_s, NULL);
             if (sr >= 1) g_sample_rate = (uint64_t)sr;
         }
         g_retained_enabled = !ret_s ? 0
                            : strcmp(ret_s, "1") == 0 ? 1
                            : strcmp(ret_s, "sampled") == 0 ? 2 : 0;
-        if (ms_s && *ms_s && strlen(ms_s) <= 10 && ms_s[strspn(ms_s, "0123456789")] == '\0') {
-            unsigned long long n = strtoull(ms_s, NULL, 10);
-            g_max_stacks = n < PION_PROF_MAX_STACKS_MIN ? PION_PROF_MAX_STACKS_MIN
-                         : n > PION_PROF_MAX_STACKS_MAX ? PION_PROF_MAX_STACKS_MAX
-                         : (uint32_t)n;
+        if (ms_s && *ms_s && strlen(ms_s) <= 10) {
+            const char *end;
+            int64_t n = pion_prof_number(ms_s, &end);
+            if (*end == '\0')
+                g_max_stacks = n < PION_PROF_MAX_STACKS_MIN ? PION_PROF_MAX_STACKS_MIN
+                             : n > PION_PROF_MAX_STACKS_MAX ? PION_PROF_MAX_STACKS_MAX
+                             : (uint32_t)n;
         }
     } else if (have_modes_only) {
-        char *end;
-        long m = strtol(modes_s, &end, 10);
+        const char *end;
+        int64_t m = pion_prof_number(modes_s, &end);
         if (*end == '\0' && m > PION_PROF_NONE && m <= PION_PROF_ALL &&
             ((uint32_t)m & (PION_PROF_ALLOC | PION_PROF_RC)) != 0u) {
             g_out_template[0] = '\0';

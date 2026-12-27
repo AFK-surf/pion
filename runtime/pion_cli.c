@@ -3157,7 +3157,8 @@ int64_t pion_cli_fork_worker(void) {
         p = strchr(p + 1, ' ');
         field++;
     }
-    if (!p || strtol(p + 1, NULL, 10) != 1) return -1;
+    /* No strtol: it would need glibc 2.38 (pion_prof_number in pion_prof.c says why). */
+    if (!p || strncmp(p, " 1 ", 3) != 0) return -1;
 #elif defined(__APPLE__)
     /* The same check through Mach (counts the parent-watch thread too). */
     thread_act_array_t ths = NULL;
