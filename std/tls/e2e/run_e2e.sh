@@ -261,7 +261,7 @@ for _ in range(count):
     if path == "/echo" and method == "POST":
         out = body
     else:
-        out = json.dumps({"version": s.version(), "sni": seen["sni"], "cipher": s.cipher()[0], "alpn": s.selected_alpn_protocol() or ""}).encode()
+        out = json.dumps({"version": s.version(), "sni": seen["sni"], "cipher": s.cipher()[0], "alpn": s.selected_alpn_protocol() or "", "reused": "1" if s.session_reused else "0"}).encode()
     s.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n" % len(out) + out)
     try:
         s.unwrap()

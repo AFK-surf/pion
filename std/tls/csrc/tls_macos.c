@@ -1879,58 +1879,42 @@ static void stop_relay(PionMacConn *c) {
   c->has_relay = 0;
 }
 
-static void populate_tls_metadata(PionMacConn *c) {
+typedef struct {
+  int ok, tx_rec_overhead;
+  char protocol[32], cipher[64], peer_sni[256], alpn[256];
+} PionTlsMeta;
+
+static void read_tls_metadata(nw_connection_t conn, PionTlsMeta *m) {
+  m->ok = 0; m->tx_rec_overhead = -1;
   nw_protocol_definition_t tls_def = nw_protocol_copy_tls_definition();
-  if (!tls_def) {
-    return;
-  }
-  nw_protocol_metadata_t meta = nw_connection_copy_protocol_metadata(c->conn, tls_def);
+  if (!tls_def) return;
+  nw_protocol_metadata_t meta = nw_connection_copy_protocol_metadata(conn, tls_def);
   nw_release(tls_def);
-  if (!meta) {
-    return;
-  }
+  if (!meta) return;
   sec_protocol_metadata_t sec_meta = nw_tls_copy_sec_protocol_metadata(meta);
   nw_release(meta);
-  if (!sec_meta) {
-    return;
-  }
+  if (!sec_meta) return;
   tls_protocol_version_t ver = sec_protocol_metadata_get_negotiated_tls_protocol_version(sec_meta);
-  if (ver == tls_protocol_version_TLSv13) {
-    copy_cstr("TLSv1.3", c->protocol, (int32_t)sizeof(c->protocol));
-  } else if (ver == tls_protocol_version_TLSv12) {
-    copy_cstr("TLSv1.2", c->protocol, (int32_t)sizeof(c->protocol));
-  } else {
-    snprintf(c->protocol, sizeof(c->protocol), "TLS(0x%04x)", (unsigned int)ver);
-  }
+  if (ver == tls_protocol_version_TLSv13) { copy_cstr("TLSv1.3", m->protocol, (int32_t)sizeof(m->protocol)); m->tx_rec_overhead = 17; }
+  else if (ver == tls_protocol_version_TLSv12) copy_cstr("TLSv1.2", m->protocol, (int32_t)sizeof(m->protocol));
+  else snprintf(m->protocol, sizeof(m->protocol), "TLS(0x%04x)", (unsigned int)ver);
   tls_ciphersuite_t cs = sec_protocol_metadata_get_negotiated_tls_ciphersuite(sec_meta);
-  if (ver == tls_protocol_version_TLSv13) {
-    /* 1-byte inner content type + 16-byte AEAD tag (no record padding). */
-    c->tx_rec_overhead = 17;
-  } else if (ver == tls_protocol_version_TLSv12) {
-    uint16_t cs_id = (uint16_t)cs;
-    if (cs_id == 0xCCA8 || cs_id == 0xCCA9) {
-      /* TLS 1.2 ChaCha20-Poly1305: 16-byte AEAD tag. */
-      c->tx_rec_overhead = 16;
-    } else if (cs_id == 0xC02F || cs_id == 0xC030 ||
-               cs_id == 0xC02B || cs_id == 0xC02C ||
-               cs_id == 0x009C || cs_id == 0x009D) {
-      /* TLS 1.2 AES-GCM: 8-byte explicit nonce + 16-byte tag. */
-      c->tx_rec_overhead = 24;
-    } else {
-      c->tx_rec_overhead = -1;
-    }
-  } else {
-    c->tx_rec_overhead = -1;
+  if (ver == tls_protocol_version_TLSv12) {
+    uint16_t id = (uint16_t)cs;
+    /* 1.3: 1B inner type + 16B tag (no record padding); 1.2 ChaCha20: 16B tag; AES-GCM: 8B explicit nonce + 16B tag. */
+    m->tx_rec_overhead = (id == 0xCCA8 || id == 0xCCA9) ? 16 :
+        (id == 0xC02F || id == 0xC030 || id == 0xC02B || id == 0xC02C || id == 0x009C || id == 0x009D) ? 24 : -1;
   }
   char fb[64];
-  copy_cstr(ciphersuite_name(cs, fb, sizeof(fb)), c->cipher, (int32_t)sizeof(c->cipher));
+  copy_cstr(ciphersuite_name(cs, fb, sizeof(fb)), m->cipher, (int32_t)sizeof(m->cipher));
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
   const char *sni = sec_protocol_metadata_get_server_name(sec_meta);
   const char *alpn = sec_protocol_metadata_get_negotiated_protocol(sec_meta);
 #pragma clang diagnostic pop
-  copy_cstr(sni ? sni : "", c->peer_sni, (int32_t)sizeof(c->peer_sni));
-  copy_cstr(alpn ? alpn : "", c->alpn, (int32_t)sizeof(c->alpn));
+  copy_cstr(sni ? sni : "", m->peer_sni, (int32_t)sizeof(m->peer_sni));
+  copy_cstr(alpn ? alpn : "", m->alpn, (int32_t)sizeof(m->alpn));
+  m->ok = 1;
   sec_release(sec_meta);
 }
 
@@ -2333,6 +2317,15 @@ static void attach_state_handler(PionMacConn *c) {
   nw_connection_set_state_changed_handler(c->conn, ^(nw_connection_state_t state, nw_error_t error) {
     nw_framer_t pass_fr = NULL;
     struct PionMacFrState *pass_fs = NULL;
+    PionTlsMeta md = {0};
+    md.tx_rec_overhead = -1;
+    if (state == nw_connection_state_ready) {
+      pthread_mutex_lock(&c->mu);
+      int need_md = !c->hs_done && !c->closing;
+      pthread_mutex_unlock(&c->mu);
+      /* Read on c->queue without c->mu held (avoid lock-order inversion). */
+      if (need_md) read_tls_metadata(c->conn, &md);
+    }
     pthread_mutex_lock(&c->mu);
 #ifdef PION_TLS_TEST
     if (__atomic_load_n(&g_diag_on, __ATOMIC_RELAXED)) {
@@ -2356,8 +2349,14 @@ static void attach_state_handler(PionMacConn *c) {
         pass_fs = c->fr;
       }
       if (!c->hs_done) {
-        c->hs_done = 1;
-        c->hs_ok = 1;
+        if (md.ok) {
+          memcpy(c->protocol, md.protocol, sizeof(c->protocol));
+          memcpy(c->cipher, md.cipher, sizeof(c->cipher));
+          memcpy(c->peer_sni, md.peer_sni, sizeof(c->peer_sni));
+          memcpy(c->alpn, md.alpn, sizeof(c->alpn));
+          c->tx_rec_overhead = md.tx_rec_overhead;
+        }
+        c->hs_done = 1; c->hs_ok = 1;
         pthread_cond_broadcast(&c->cv);
       }
     } else if (state == nw_connection_state_waiting) {
@@ -2635,7 +2634,6 @@ static PionMacConn *macos_client_connect_endpoint(
     return NULL;
   }
 
-  populate_tls_metadata(c);
   c->wake_token = pion_tls_wake_reg_add(c);
   if (c->wake_token == 0) {
     set_err(err_buf, err_cap, "out of memory");
@@ -4308,7 +4306,6 @@ static void *accept_on(PionMacListener *l, char *sni_buf, int32_t sni_cap, char 
     return NULL;
   }
 
-  populate_tls_metadata(c);
   c->wake_token = pion_tls_wake_reg_add(c);
   if (c->wake_token == 0) {
     set_err(err_buf, err_cap, "out of memory");
