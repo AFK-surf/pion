@@ -80,12 +80,14 @@ fn CcNames::decls(self : CcNames, inside : Bool) -> String {
 }
 
 ///|
-/// The name as a value, if it means a function: else some other one.
-fn CcNames::taken(self : CcNames) -> String {
+/// A function with a default argument that is the name as a value, if there is one.
+fn CcNames::itself(self : CcNames) -> String {
   let read = cc_means(self.row.0, self.has, false, self.path)
+  let name = self.path + (if read == cc_means(self.row.0, self.has, true, self.path) { self.call } else { self.read })
   match read {
-    "L" | "T" | "F" | "X" => self.path + (if read == cc_means(self.row.0, self.has, true, self.path) { self.call } else { self.read })
-    _ => "fn(n) { n }"
+    "T" | "F" | "X" => "pub fn itself(n : Int, k~ : (Int) -> Int = " + name + ") -> Int { k(n) }\n"
+    "t" => "pub fn itself(n : Int, k~ : Int = " + name + ") -> Int { n + k }\n"
+    _ => "pub fn itself(n : Int) -> Int { n }\n"
   }
 }
 
@@ -181,7 +183,8 @@ test "names: a path has the code of what the other package has" {
         cc_same(row.0, [false, true], fn(call, read, other) {
           let names = CcNames::{ row, has, path: "up::", call, read, other }
           let mine = CcNames::{ ..names, has: own, call: other, read: other }
-          ("#![allow_unsafe]\n" + names.decls(false), "import \"up\"\n" + CC_HEAD + mine.decls(false) + "pub fn run(n : Int) -> Int { " + mine.decls(true) + names.uses() + " }\n")
+          ("#![allow_unsafe]\n" + names.decls(false), "import \"up\"\n" + CC_HEAD + mine.decls(false) + names.itself() +
+            "pub fn run(n : Int) -> Int { " + mine.decls(true) + names.uses() + " + itself(n) }\n")
         })
       }
     }
@@ -201,7 +204,7 @@ test "names: code of another package means what it means there" {
           let mine = CcNames::{ ..names, has: own, call: other, read: other }
           let uses = names.uses()
           (CC_HEAD + names.decls(false) + "pub fn arg(n : Int, k~ : Int = " + uses + ") -> Int { n + k }\npub fn gen[Q](_q : Q, n : Int) -> Int { " + uses + " }\n" +
-            "pub fn clo[Q](_q : Q, n : Int, k~ : (Int) -> Int = fn(n) { " + uses + " }) -> Int { k(n) }\npub fn itself(n : Int, k~ : (Int) -> Int = " + names.taken() + ") -> Int { k(n) }\n",
+            "pub fn clo[Q](_q : Q, n : Int, k~ : (Int) -> Int = fn(n) { " + uses + " }) -> Int { k(n) }\n" + names.itself(),
             "import \"up\"\n" + mine.decls(false) + "pub fn run(n : Int) -> Int { " + mine.decls(true) + "up::arg(n) + up::gen(\"\", n) + up::clo(\"\", n) + up::itself(n) }\n")
         })
       }
@@ -311,5 +314,17 @@ test "names: a path call has the code of what comes first" {
         }
       }
     }
+  }
+}
+
+///|
+test "names: a `let` that is a function is in no Lean model, whatever its name" {
+  for name in ["keep", "panic", "abort", "ignore", "assert", "physical_equal", "black_box", "Some"] {
+    let src = "let " + name + " : (Int) -> Int = fn(n) { n + 1 }\n#verify\nfn run(n : Int) -> Int { " + name + "(n) }\n"
+    let cr = check_source_files_with_imports("lt", ["lt.pion"], [src], [], false)
+    assert(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics) + "\n" + src)
+    let ds : Array[Diagnostic] = []
+    ignore(lean_extract([llbc_input_new("lt", cr.pkg, cr.tc, true)], ds))
+    assert(cn_codes(ds) == "E_EXTRACT_UNSUPPORTED:3 ", check_result_to_json(ds) + "\n" + src)
   }
 }

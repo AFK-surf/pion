@@ -337,6 +337,22 @@ test "names: what else has the name of what keeps a pointer" {
     let got = cn_errors(src)
     assert(got == "E_NOT_SEND:10 ", got + "for\n" + src)
   }
+  // A C function that gets a closure, and a local variable of its name: no function, one in places only, or perhaps another.
+  let quiet = "fn quiet(f : () -> Int) -> Unit { ignore(f()) } "
+  for row in [
+    ("", "let cbk = 1; ignore(cbk + 1); ignore(bump(h.p))", false),
+    ("", "let cbk = 1; ignore(cbk); <C>", true),
+    ("", "let cbk : Option[Int] = None; ignore(cbk); <C>", true),
+    ("", "let cbk = fn(f : () -> Int) { ignore(f()) }; <C>", false),
+    ("", "let cbk = fn(f : () -> Int) { ignore(f()) }; { let cbk = 1; ignore(cbk); <C> }", true),
+    (quiet, "let cbk = quiet; <C>", false),
+    (quiet, "let quiet = 1; let cbk = quiet; ignore(cbk); <C>", true),
+    ("let quiet : Int = 1 " + quiet, "let cbk = quiet; ignore(cbk); <C>", true),
+  ] {
+    let src = head + row.0 + "fn hold(h : Hd) -> Unit { " + row.1.replace("<C>", "cbk(fn() { bump(h.p) })") + " }" + run.replace("<X>", "")
+    let got = cn_errors(src)
+    assert(got == (if row.2 { "E_NOT_SEND:10 " } else { "" }), got + "for\n" + src)
+  }
   // The same calls where the pointer was made.
   for row in [
     ("", "", false),
@@ -522,6 +538,14 @@ test "names: what else has the name of a function that a `#verify` function gets
     let j = vt_agg("#verify\nfn S::m(mut self : S, m : Map[Int, Bytes]) -> Int { m.length() }\n" + decl, "s.m(Map([(1, pat(1))]))")
     assert(vt_count(j, "\"code\"") == 1 && j.contains("E_VERIFY_ALIASING"), j)
   }
+  // A `let` that is a function is not the built-in of its name, and only gets to see its argument.
+  for row in [
+    ("let physical_equal : (Int, Int) -> Bool = fn(a, b) { a == b }", "if physical_equal(1, 2) { 1 } else { 2 }"),
+    ("let size : (Bytes) -> Int = fn(b) { b.length() }", "let d = pat(3); size(d) + d.length()"),
+  ] {
+    let j = vt_agg(row.0, row.1)
+    assert(j.contains("\"ok\":true"), j)
+  }
   // A built-in function and a variant hold what they get, whatever the package declares under that name.
   for row in [
     ("U::size", "let mut k = 0", "U::size(1, d)", true),
@@ -684,11 +708,18 @@ test "names: what a generic function returns is new, whatever a method of its ty
 }
 
 ///|
+/// The package `up`, which may import `base`.
+fn cn_up(up : String, base~ : String = "") -> ImportedPkg {
+  let deps : Array[ImportedPkg] = if base == "" { [] } else { [ImportedPkg::{ name: "base", tc: check_source_files_with_imports("base", ["base.pion"], [base], [], true).tc }] }
+  let cr = check_source_files_with_imports("up", ["up.pion"], [up], deps, true)
+  assert(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics) + "\n" + up)
+  ImportedPkg::{ name: "up", tc: cr.tc }
+}
+
+///|
 /// Checks `src` in a package that may import `up`.
-fn cn_errors_with(up : String, src : String) -> String {
-  let cr = check_source_files_with_imports("up", ["up.pion"], [up], [], true)
-  assert(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
-  cn_codes(check_source_files_with_imports("app", ["main.pion"], [src], [ImportedPkg::{ name: "up", tc: cr.tc }], true).diagnostics)
+fn cn_errors_with(up : String, src : String, base~ : String = "") -> String {
+  cn_codes(check_source_files_with_imports("app", ["main.pion"], [src], [cn_up(up, base=base)], true).diagnostics)
 }
 
 ///|
@@ -697,6 +728,87 @@ test "names: a default argument of another package means what that package says"
   for decl in ["", "let ptr_null : (Int) -> Int = fn(n) { n }", "fn ptr_null(n : Int) -> Int { n }"] {
     let got = cn_errors_with(up, "import \"up\"\n" + decl + "\npub fn q() -> Int { up::f() }\n")
     assert(got == "", got + "for\n" + decl)
+  }
+  // Names that another thing has too, one with another type, and what makes the value.
+  let mk = "pub trait Mk { fn num() -> Int }\nimpl Mk for Int { fn num() -> Int { 7 } }\n"
+  let text = "pub fn f(n : Int) -> String { n.to_string() }\n"
+  let num = "pub fn num() -> String { \"x\" }\n"
+  for row in [
+    ("pub enum E { None, Zz }\npub fn go(x~ : Option[Int] = None) -> Bool { x is Some(_) }", "go()", ""),
+    ("pub enum E { Map, Zz }\npub fn go(x~ : E = Map) -> Bool { x is E::Map }", "go()", ""),
+    ("pub enum E { StringBuilder, Zz }\npub fn go(x~ : E = StringBuilder) -> Bool { x is E::StringBuilder }", "go()", ""),
+    // A local variable that is a function, and one that is not.
+    (text + "pub fn go(k~ : Int = { let f = fn(n : Int) -> Int { n }; f(2) }) -> Bool { k > 1 }", "go()", ""),
+    (text + "pub fn go(k~ : ((Int) -> Int) -> Int = fn(f) { f(2) }) -> Bool { k(fn(n) { n }) > 1 }", "go()", ""),
+    (text + "pub fn go(f : (Int) -> Int, k~ : Int = f(2)) -> Bool { k > 1 }", "go(fn(n) { n })", ""),
+    (text + "pub fn go(k~ : String = { let f = 1; f(2) + f.to_string() }) -> Bool { k == \"\" }", "go()", ""),
+    (text + "pub fn go(k~ : (Int) -> String = fn(f) { f(f) }) -> Bool { k(2) == \"\" }", "go()", ""),
+    (text + "pub fn go(f : Int, k~ : String = f(f)) -> Bool { k == \"\" }", "go(2)", ""),
+    // The method of a type parameter.
+    (mk + "pub struct P { a : Int }\n" + num.replace("num", "P::num") + "pub fn go[P : Mk](q : P, k~ : Int = P::num()) -> Bool { ignore(q); k > 1 }", "go(1)", ""),
+    ("import \"base\" as P\n" + mk + "pub fn go[P : Mk](q : P, k~ : Int = P::num()) -> Bool { ignore(q); k > 1 }", "go(1)", num),
+    // What a third package has.
+    ("import \"base\" as Bs\npub fn go(k~ : Int = Bs::one) -> Bool { k > 1 }", "go()", "pub let one : Int = 4\n"),
+    ("import \"base\" as Bs\npub fn go(k~ : Int = Bs::one(4)) -> Bool { k > 1 }", "go()", "pub let one : (Int) -> Int = fn(n) { n }\n"),
+  ] {
+    let got = cn_errors_with(row.0 + "\n", "import \"up\"\npub fn q() -> Bool { up::" + row.1 + " }\n", base=row.2)
+    assert(got == "", got + "for\n" + row.2 + row.0)
+  }
+}
+
+///|
+test "names: a new value from a package that has a variant and something else of its name" {
+  let head = "pub struct Bag { pub mut n : Int }\npub enum E { Kb, Ko(Int), Has(Bag) }\nlet KEPT : Array[E] = [E::Has(Bag::{ n: 1 })]\n"
+  for row in [
+    // What the package has too, the value, and whether it is the variant.
+    ("", "up::Kb", true),
+    ("pub let Kb : E = E::Has(Bag::{ n: 1 })\n", "up::Kb", false),
+    ("", "up::Ko(0)", true),
+    ("pub let Ko : Int = 1\n", "up::Ko(0)", true),
+    ("pub let Ko : (Int) -> E = fn(n) { KEPT[n] }\n", "up::Ko(0)", false),
+    ("pub fn Ko(n : Int) -> E { KEPT[n] }\n", "up::Ko(0)", false),
+  ] {
+    let cr = check_source_files_with_imports("app", ["main.pion"], ["import \"up\"\npub fn mk() -> up::E { " + row.1 + " }\n"], [cn_up(head + row.0)], true)
+    assert(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics) + "\n" + row.0)
+    assert(fn_returns_fresh(cr.tc, "mk") == row.2, row.1 + " with " + row.0)
+  }
+}
+
+///|
+test "names: what a thread runs, next to something else of that name" {
+  let gh = "let GH : Array[Int] = []\n"
+  let put = gh + "pub let put : (Int) -> Int = fn(n) { <T>n }\npub fn put(n : Int) -> Int { <F>n }\n"
+  let in_let = put.replace("<T>", "GH.push(n); ").replace("<F>", "")
+  let in_fn = put.replace("<T>", "").replace("<F>", "GH.push(n); ")
+  let num = "fn num(n : Int, k~ : Int = { GH.push(1); 1 }) -> Int { n + k }\n"
+  let gen = "trait Mk { fn num(n : Int) -> Int }\nimpl Mk for Int { fn num(n : Int) -> Int { n } }\nfn go[<P> : Mk](_p : <P>) -> Int { <P>::num(1) }\n"
+  for row in [
+    // What `up` and the package have, the code in the thread, and whether that reaches the state.
+    ("pub let Kb : Array[Int] = []\npub enum E { Kb(Int), Zz }\n", "", "ignore(up::Kb(1))", false),
+    ("pub let Kb : Array[Int] = []\npub enum E { Kb(Int), Zz }\n", "", "ignore(up::Kb.length())", true),
+    // The language's, whatever function has the name.
+    ("", gh + "fn Some(n : Int) -> Unit { GH.push(n) }\nfn go() -> Option[Int] { Some(1) }\n", "ignore(go())", false),
+    ("", gh + "fn Map(n : Int) -> Unit { GH.push(n) }\nfn go() -> Map[Int, Int] { Map([(1, 2)]) }\n", "ignore(go())", false),
+    // What is imported, before the function of a type.
+    ("pub fn put(n : Int) -> Int { n }\n", gh + "struct Up { a : Int }\nfn Up::put(n : Int) -> Int { GH.push(n); n }\n", "ignore(Up::put(1))", false),
+    ("pub fn put(n : Int) -> Int { n }\n", gh + "struct Up { a : Int }\nfn Up::put(n : Int) -> Int { GH.push(n); n }\nfn go() -> Int { Up::put(1) }\n", "ignore(go())", false),
+    (gh + "pub fn put(n : Int) -> Int { GH.push(n); n }\n", "struct Up { a : Int }\nfn Up::put(n : Int) -> Int { n }\n", "ignore(Up::put(1))", true),
+    // The `let` is read and the function is called, whichever comes first.
+    (in_fn, "fn one() -> Int { let g = up::put; g(1) }\nfn two() -> Int { up::put(1) }\n", "ignore(one()); ignore(two())", true),
+    (in_fn, "fn one() -> Int { let g = up::put; g(1) + up::put(1) }\n", "ignore(one())", true),
+    (in_let, "fn one() -> Int { up::put(1) }\nfn two() -> Int { let g = up::put; g(1) }\n", "ignore(one()); ignore(two())", true),
+    (in_let, "pub fn one() -> Int { let g = up::put; g(1) }\nfn two() -> Int { up::put(1) }\n", "ignore(two())", false),
+    (in_fn, "pub fn one() -> Int { up::put(1) }\nfn two() -> Int { let g = up::put; g(1) }\n", "ignore(two())", false),
+    // The method of the type parameter, which has no default argument.
+    ("", gh + "struct Own { a : Int }\nfn Own::" + num.replace("fn ", "") + gen.replace("<P>", "Own"), "ignore(go(1))", false),
+    (gh + "pub " + num, gen.replace("<P>", "Up"), "ignore(go(1))", false),
+    ("", gh + "struct Own { a : Int }\nfn Own::" + num.replace("fn ", "") + "fn go() -> Int { Own::num(1) }\n", "ignore(go())", true),
+  ] {
+    let (up, decls, code, bad) = row
+    let name = if (decls + code).contains("Up::") { "Up" } else { "up" }
+    let app = (if up == "" { "" } else { "import \"up\" as " + name + "\n" }) + decls + "pub fn q(w : World) -> Unit { scope(w, fn(s) { spawn(s, fn() -> Unit { " + code + " }) }) }\n"
+    let got = if up == "" { cn_errors(app) } else { cn_errors_with(up, app) }
+    assert(got == (if bad { "E_NOT_SEND:" + (app.split("\n").length() - 1).to_string() + " " } else { "" }), got + "for\n" + up + app)
   }
 }
 
