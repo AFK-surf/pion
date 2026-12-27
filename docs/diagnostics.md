@@ -298,6 +298,7 @@ Mutex: a bare `m.lock()` on a `Mutex[T]` whose `T` is `!Send` (a mutable referen
   - *it is the result of `f` ...*: return a value built in `f`, not a field of an argument; copy the field if both are needed.
   - *has it as a parameter that holds function values*: pass the fields the function needs instead of the whole value, or make the call after the value reached its lock.
   - *passes it to the function value ...*, *a value whose type is not clear*: call a named function, or annotate the type of the local.
+  - *it is called on line 12, and a call may share what it holds*: `x` is a function value. The call can have returned a part of what `x` captured, kept its argument, or passed either to a function that stored it, and the type of `x` does not say. Give the lock or the thread a function of its own (`Mutex::new(make())`), or make the call where it goes (`m.with_lock(fn(f) { ... f() ... })`, or in the thread, after `move x`). A closure written in place that captures only `Send` values may be called and sent.
   - A bare `Ptr` that is wrapped after it was used is moved into its handle: `Db::{ p: move p }`, or `wrap(move p)`.
 - For stores out of a lock callback, directly, through a local that is stored outside, or through a function that receives both, store a `Send` field, scalar or immutable snapshot with `Send` elements.
 - For a C import that takes a closure, read a `Send` value under the lock before building the closure. For example, use `let n = v.length(); keep(fn() { n })` in place of `keep(fn() { v.length() })`.
@@ -428,6 +429,37 @@ pub fn run(world : World) -> Unit {
     start(s, 1)
     start(s, 2)
   })
+}
+```
+
+### E_USE_AFTER_MOVE
+
+A local is used after `move` gave its value away, so another thread or owner may already be changing it. What to write instead:
+
+- A later statement, or a later pass of a loop, uses it: make that use first, or give each side a value of its own.
+- An argument moves the function value that is called (`g(eat(move g))`): the call comes after its arguments. Give the argument a function value of its own.
+- `move` is on a plain argument, which nothing takes over: leave it out.
+
+```pion before
+struct Bag { mut n : Int }
+
+fn count(b : Bag) -> (Int) -> Int { fn(k) { b.n = b.n + k; b.n } }
+
+pub fn run(ch : Channel[(Int) -> Int]) -> Int {
+  let g = count(Bag::{ n: 0 })
+  g(if ch.send(move g) { 1 } else { 0 })
+}
+```
+
+```pion after
+struct Bag { mut n : Int }
+
+fn count(b : Bag) -> (Int) -> Int { fn(k) { b.n = b.n + k; b.n } }
+
+pub fn run(ch : Channel[(Int) -> Int]) -> Int {
+  let g = count(Bag::{ n: 0 })
+  let h = count(Bag::{ n: 0 })
+  g(if ch.send(move h) { 1 } else { 0 })
 }
 ```
 
