@@ -1393,61 +1393,29 @@ fn mg_add_slot_targ_edges(
 }
 
 ///|
-fn mg_add_omitted_default_edges(
-  tc : TypeChecker,
-  params : Array[Param],
-  args : Array[Expr],
-  sp : Span,
-  param_start : Int,
-  dprefix : String,
-  edges : Array[String],
-  for_summary : Bool,
-) -> Unit {
-  let mut has_any_default = false
-  let mut pi = param_start
-  while pi < params.length() {
-    if params[pi].default_expr is Some(_) {
-      has_any_default = true
-      break
-    }
-    pi = pi + 1
-  }
-  if !has_any_default {
-    return
-  }
+/// The parameters with a default value for which the call at `sp` gives no argument.
+fn mg_omitted_defaults(tc : TypeChecker, params : Array[Param], args : Array[Expr], sp : Span, param_start : Int) -> Array[Int] {
+  let out : Array[Int] = []
+  let supplied : Array[Bool] = []
   match tc_call_arg_order_get(tc, sp) {
     Some(order) if order.length() + param_start == params.length() => {
-      pi = param_start
-      while pi < params.length() {
-        if params[pi].default_expr is Some(_) && order[pi - param_start] < 0 {
-          let dkey = dprefix + "#" + pi.to_string()
-          edges.push(dkey)
-          mg_add_slot_targ_edges(tc, dkey, sp, edges, for_summary)
-        }
-        pi = pi + 1
+      for pi in param_start..<params.length() {
+        if params[pi].default_expr is Some(_) && order[pi - param_start] < 0 { out.push(pi) }
       }
-      return
+      return out
     }
     _ => ()
   }
-  let supplied : Array[Bool] = []
-  let mut si = 0
-  while si < params.length() {
-    supplied.push(si < param_start)
-    si = si + 1
-  }
+  for si in 0..<params.length() { supplied.push(si < param_start) }
   let mut next_pos = param_start
-  let mut ai = 0
-  while ai < args.length() {
-    match args[ai] {
+  for arg in args {
+    match arg {
       ENamedArg(label, _, _, _) => {
-        let mut pj = param_start
-        while pj < params.length() {
+        for pj in param_start..<params.length() {
           if params[pj].name == label {
             supplied[pj] = true
             break
           }
-          pj = pj + 1
         }
       }
       _ => {
@@ -1460,17 +1428,17 @@ fn mg_add_omitted_default_edges(
         }
       }
     }
-    ai = ai + 1
   }
-  pi = param_start
-  while pi < params.length() {
-    if params[pi].default_expr is Some(_) && !supplied[pi] {
-      let dkey = dprefix + "#" + pi.to_string()
-      edges.push(dkey)
-      mg_add_slot_targ_edges(tc, dkey, sp, edges, for_summary)
-    }
-    pi = pi + 1
+  for pi in param_start..<params.length() {
+    if params[pi].default_expr is Some(_) && !supplied[pi] { out.push(pi) }
   }
+  out
+}
+
+///|
+/// The node that the default values of `fn_key` belong to, before `#` and the parameter.
+fn mg_default_key(pkg_name : String, fn_key : String) -> String {
+  (if pkg_name.length() > 0 { "ext:" + pkg_name + ":d:" } else { "d:" }) + fn_key
 }
 
 ///|
@@ -1488,12 +1456,11 @@ fn mg_add_resolved_fn_default_edges(
   if !fi.has_default {
     return
   }
-  let dprefix = if pkg_name.length() > 0 {
-    "ext:" + pkg_name + ":d:" + fn_key
-  } else {
-    "d:" + fn_key
+  for pi in mg_omitted_defaults(tc, fi.decl.params, args, sp, param_start) {
+    let dkey = mg_default_key(pkg_name, fn_key) + "#" + pi.to_string()
+    edges.push(dkey)
+    mg_add_slot_targ_edges(tc, dkey, sp, edges, for_summary)
   }
-  mg_add_omitted_default_edges(tc, fi.decl.params, args, sp, param_start, dprefix, edges, for_summary)
 }
 
 ///|
@@ -1643,6 +1610,21 @@ fn mg_add_call_targ_edges(
 }
 
 ///|
+/// The types that the generic function which `e` names as a value is used with.
+fn mg_fn_val_targs(tc : TypeChecker, e : Expr) -> Option[Array[Ty]] {
+  if tc.call_type_args.length() == 0 { return None }
+  tc.call_type_args.get(span_idx_lookup_base(tc.span_idx, expr_span(e)) | 1L)
+}
+
+///|
+/// What it needs of them.
+fn mg_add_fn_val_edges(tc : TypeChecker, e : Expr, sh : Map[String, Int], edges : Array[String], for_summary : Bool) -> Unit {
+  if mg_fn_val_targs(tc, e) is Some(targs) && mg_resolve_call_fn_info(tc, e, sh) is Some((pkg, fn_key, _)) {
+    mg_add_slot_targ_edges_from_targs(tc, (if pkg.length() > 0 { "ext:" + pkg + ":" } else { "" }) + fn_key, targs, edges, for_summary)
+  }
+}
+
+///|
 fn mg_add_method_targ_edges(
   tc : TypeChecker,
   sp : Span,
@@ -1666,11 +1648,14 @@ struct MgTaint {
   /// The part of it that leads to state which can keep what is in a value of one of the first types,
   /// has what can get in there, or has what a variable of one of the second can be.
   mut holding : (Array[Ty], Array[Ty]) -> MgTaint
+  /// For such a part: whether something in a value of one of the types can get into one of another, or
+  /// be in what a variable of one of the second is. All of it may.
+  mut mixes : Bool
 }
 
 ///|
 fn mg_taint(kind : String, tls_only~ : Bool = false, origins~ : Map[String, String] = Map([])) -> MgTaint {
-  MgTaint::{ kind, origins, via: Map([]), tls_only, holding: fn(_tys : Array[Ty], _places : Array[Ty]) -> MgTaint { mg_taint("") } }
+  MgTaint::{ kind, origins, via: Map([]), tls_only, holding: fn(_tys : Array[Ty], _places : Array[Ty]) -> MgTaint { mg_taint("") }, mixes: true }
 }
 
 ///|
@@ -1784,6 +1769,9 @@ struct MgShadowBuf {
   ltp : Map[String, Array[String]]
   /// The same for what an `is` pattern takes apart, by the place of the `is`.
   is_got : Map[Int64, Array[String]]
+  /// Whether the code of a function is looked at that a `move` parameter gets, and that may be called
+  /// under a lock there with something not `Send`.
+  mut moved : Bool
 }
 
 ///|
@@ -1835,7 +1823,7 @@ fn mg_shadow_buf_new(tc : TypeChecker, top_defs : Map[String, MgTopDef]) -> MgSh
     }
   }
   MgShadowBuf::{
-    lock_edges: Map([]), sh: Map([]), stk: [], oversized: false, top_defs: top_defs, ltp: Map([]), is_got: Map([]),
+    lock_edges: Map([]), sh: Map([]), stk: [], oversized: false, top_defs: top_defs, ltp: Map([]), is_got: Map([]), moved: false,
     call_into_lc: lc, call_into_lc_all: all, rm_cache: Map([]), path_cache: Map([]),
   }
 }
@@ -1978,6 +1966,13 @@ fn mg_shadow_buf_reset(sb : MgShadowBuf) -> Unit {
 }
 
 ///|
+fn mg_collect_fn_val(tc : TypeChecker, e : Expr, sb : MgShadowBuf, edges : Array[String]) -> Unit {
+  let start = edges.length()
+  mg_add_fn_val_edges(tc, e, sb.sh, edges, true)
+  if sb.moved { mg_add_lk_edges(edges, edges, start) }
+}
+
+///|
 fn mg_collect_edges_expr(
   tc : TypeChecker,
   e : Expr,
@@ -1995,7 +1990,11 @@ fn mg_collect_edges_expr(
   let boundary = mg_boundary_at(tc, base)
   let boundary_kind = boundary & MG_CALL_KIND_MASK
   let is_deferred_move_clo = (boundary & (MG_MOVE_FN_PARAM_BIT | MG_STORE_RETURN_BIT)) == MG_MOVE_FN_PARAM_BIT &&
-    (match e { EClosure(_, _, _, _) | EMove(EClosure(_, _, _, _), _) => true; _ => false })
+    (match e {
+      EClosure(_, _, _, _) | EMove(EClosure(_, _, _, _), _) | EPath(_, _, _) => true
+      EIdent(name, _) => sb.top_defs.contains(name) && !mg_is_shadowed(sh, name)
+      _ => false
+    })
   if is_deferred_move_clo && sb.ltp.length() > 0 {
     let e0 = match e { EMove(sub, _) => sub; _ => e }
     if e0 is EClosure(params, _, body, _) {
@@ -2012,6 +2011,8 @@ fn mg_collect_edges_expr(
     }
   }
   let return_start = if mg_expr_boundary(boundary, e) != "" { edges.length() } else { -1 }
+  let moved = sb.moved
+  sb.moved = (moved || is_deferred_move_clo) && !(e is EClosure(_, _, _, _) && mg_is_send_only_fn(tc, e))
   match e {
     EIdent(name, _) => {
       mg_emit_local_tp_edges(sb, name, edges)
@@ -2024,12 +2025,14 @@ fn mg_collect_edges_expr(
           if (td.bits & MG_TOP_FN) != 0 {
             edges.push(td.f_key)
           }
+          if (td.bits & MG_TOP_FN_META) != 0 { mg_collect_fn_val(tc, e, sb, edges) }
         }
         None => ()
       }
     }
     EPath(qual, mem, _) => {
       for edge in mg_path_edges(tc, sb, qual, mem) { edges.push(edge) }
+      mg_collect_fn_val(tc, e, sb, edges)
     }
     ECall(callee, args, sp) => {
       let lock = mg_lock_call_at(tc, base)
@@ -2146,6 +2149,7 @@ fn mg_collect_edges_expr(
       if sb.call_into_lc_all || sb.call_into_lc.contains(mg_line_col(sp.line, sp.col)) {
         mg_add_call_into_edges(tc, args, sp, edges)
       }
+      if sb.moved { mg_add_lk_edges(edges, edges, c_start) }
       let mut i = 0
       let runs = if lock is Some(_) {
         let items : Array[String] = []
@@ -2171,6 +2175,7 @@ fn mg_collect_edges_expr(
       let mut m_start = edges.length()
       mg_collect_edges_expr(tc, obj, sb, edges, unchecked_file)
       if lock is Some(_) && !mg_is_fn_val(tc, obj) { m_start = edges.length() }
+      let own_start = edges.length()
       let need_eq_here = tc.has_eq_op_infer && li_eq_op_method_name(m)
       let need_method_lookup =
         unchecked_file ||
@@ -2237,6 +2242,7 @@ fn mg_collect_edges_expr(
       if sb.call_into_lc_all || sb.call_into_lc.contains(mg_line_col(sp.line, sp.col)) {
         mg_add_call_into_edges(tc, args, sp, edges)
       }
+      if sb.moved { mg_add_lk_edges(edges, edges, own_start) }
       let args_start = edges.length()
       let runs = if lock is Some(_) {
         let items : Array[String] = []
@@ -2293,6 +2299,8 @@ fn mg_collect_edges_expr(
           let runs : Array[String] = []
           mg_push_edges(runs, edges, start)
           mg_add_lock_edges(sb, base, c, runs, edges)
+        } else if sb.moved {
+          mg_add_lk_edges(edges, edges, start)
         }
       }
       mg_collect_edges_expr(tc, l, sb, edges, unchecked_file)
@@ -2383,6 +2391,7 @@ fn mg_collect_edges_expr(
   if return_start >= 0 {
     mg_promote_boundary_tp_edges(edges, return_start, !is_deferred_move_clo)
   }
+  sb.moved = moved
 }
 
 ///|
@@ -2514,8 +2523,8 @@ struct MgLocals {
   /// after its scope: that of a block, say.
   used : Map[Int64, (Option[String], Option[(String, Span)])]
   /// What is looked at: `1` what gets into a `Mutex`, `2` the code of a function in there, or `4` only
-  /// what values in that lead to; `3` what gets there in a callback, where functions are checked by
-  /// themselves (`region_later`).
+  /// what values in that lead to, and `5` which variables around it that code uses; `3` what gets there
+  /// in a callback, where functions are checked by themselves (`region_later`).
   mut into_lock : Int
 }
 
@@ -2544,7 +2553,8 @@ fn mg_mask_push(
   name : String,
 ) -> Unit {
   saved.push((name, tl.taint.get(name)))
-  tl.taint.remove(name)
+  // What gets into a variable of such code later is found where it does.
+  if mg_in_code(tl) || tl.into_lock == 5 { tl.taint.set(name, "") } else { tl.taint.remove(name) }
   mg_shadow_push(sh, name)
 }
 
@@ -2602,13 +2612,16 @@ fn mg_find_taint_in_expr(
       }
     } else if tainted.tls_only && deferred {
       None
+    } else if into > 0 {
+      mg_find_named(tc, e, sh, tainted, tainted_locals)
     } else {
       match mg_find_symbol(tainted, "c:" + name, sp) {
         Some(hit) => Some(hit)
-        None => mg_find_symbol(tainted, "f:" + name, sp)
+        None => match mg_find_symbol(tainted, "f:" + name, sp) { None => mg_find_fn_val(tc, e, sh, tainted); hit => hit }
       }
     }
     EPath(_, _, _) if tainted.tls_only && deferred => None
+    EPath(_, _, _) if into > 0 => mg_find_named(tc, e, sh, tainted, tainted_locals)
     EPath(qual, mem, sp) =>
     match mg_resolve_pkg_alias(tc, qual) {
       Some(ip) =>
@@ -2617,6 +2630,7 @@ fn mg_find_taint_in_expr(
         None =>
           match mg_find_symbol(tainted, "ext:" + ip.name + ":f:" + mem, sp) {
             None if tc.methods.contains(qual + "::" + mem) => mg_find_symbol(tainted, "m:" + qual + "::" + mem, sp)
+            None => mg_find_fn_val(tc, e, sh, tainted)
             hit => hit
           }
       }
@@ -2639,33 +2653,14 @@ fn mg_find_taint_in_expr(
         }
         match mg_find_symbol(tainted, "m:" + qual + "::" + mem, sp) {
           Some(hit) => Some(hit)
-          None => mg_find_symbol(tainted, "i:" + qual + "::" + mem, sp)
+          None => match mg_find_symbol(tainted, "i:" + qual + "::" + mem, sp) { None => mg_find_fn_val(tc, e, sh, tainted); hit => hit }
         }
       }
     }
-    ECall(callee, args, sp) => {
+    ECall(_, args, _) => {
       let judged = if deferred && !tainted.tls_only { None } else { mg_lock_judged(tc, e) }
       if judged == Some(true) { return None }
-      if judged is None {
-        match mg_find_taint_in_expr(tc, callee, sh, tainted, tainted_locals, deferred || !tainted.tls_only, as_callee=true) {
-          Some(hit) => return Some(hit)
-          None => ()
-        }
-      }
-      if judged is None && (!tainted.tls_only || !deferred) {
-        let extra : Array[String] = []
-        if callee is EPath(_, _, _) {
-          mg_add_method_edges(tc, sp, "", extra, false)
-        }
-        mg_add_call_targ_edges(tc, callee, sh, sp, extra, false)
-        mg_add_call_default_edges(tc, callee, sh, args, sp, extra, false)
-        mg_add_eq_op_edges(tc, sp, extra, false)
-        mg_add_call_into_edges(tc, args, sp, extra)
-        match mg_find_first_tainted_edge(extra, tainted, sp) {
-          Some(hit) => return Some(hit)
-          None => ()
-        }
-      }
+      if judged is None && mg_find_run(tc, e, sh, tainted, tainted_locals, deferred) is Some(hit) { return Some(hit) }
       let mut i = 0
       while i < args.length() {
         match mg_find_taint_in_expr(tc, args[i], sh, tainted, tainted_locals, deferred) {
@@ -2676,25 +2671,14 @@ fn mg_find_taint_in_expr(
       }
       None
     }
-    EMethodCall(obj, m, args, sp) => {
+    EMethodCall(obj, _, args, _) => {
       let judged = if deferred && !tainted.tls_only { None } else { mg_lock_judged(tc, e) }
       if judged == Some(true) { return None }
       match mg_find_taint_in_expr(tc, obj, sh, tainted, tainted_locals, deferred) {
         Some(hit) => return Some(hit)
         None => ()
       }
-      if judged is None && (!tainted.tls_only || !deferred) {
-        let extra : Array[String] = []
-        mg_add_method_edges(tc, sp, m, extra, false)
-        mg_add_method_targ_edges(tc, sp, extra, false)
-        mg_add_method_default_edges(tc, sp, args, extra, false)
-        mg_add_eq_op_edges(tc, sp, extra, false)
-        mg_add_call_into_edges(tc, args, sp, extra)
-        match mg_find_first_tainted_edge(extra, tainted, sp) {
-          Some(hit) => return Some(hit)
-          None => ()
-        }
-      }
+      if judged is None && mg_find_run(tc, e, sh, tainted, tainted_locals, deferred) is Some(hit) { return Some(hit) }
       let mut i = 0
       while i < args.length() {
         match mg_find_taint_in_expr(tc, args[i], sh, tainted, tainted_locals, deferred) {
@@ -2728,13 +2712,8 @@ fn mg_find_taint_in_expr(
     EUnary(_, sub, _) | EField(sub, _, _) | EIs(sub, _, _) | EMove(sub, _) | EAs(sub, _, _) | ENamedArg(_, _, sub, _) | EMutArg(sub, _) =>
     mg_find_taint_in_expr(tc, sub, sh, tainted, tainted_locals, deferred)
     EBinary(op, l, r, sp) => {
-      if (op == "==" || op == "!=") && (!tainted.tls_only || !deferred) {
-        let extra : Array[String] = []
-        mg_add_eq_op_edges(tc, sp, extra, false)
-        match mg_find_first_tainted_edge(extra, tainted, sp) {
-          Some(hit) => return Some(hit)
-          None => ()
-        }
+      if (op == "==" || op == "!=") && (!tainted.tls_only || !deferred) && mg_find_eq(tc, sp, tainted, tainted_locals) is Some(hit) {
+        return Some(hit)
       }
       match mg_find_taint_in_expr(tc, l, sh, tainted, tainted_locals, deferred) {
         Some(hit) => return Some(hit)
@@ -2801,10 +2780,8 @@ fn mg_find_taint_in_expr(
       }
     }
     EMatch(scrut, arms, _) => {
-      let code = mg_in_code(tainted_locals)
-      if into == 2 && mg_find_share(tc, scrut, sh, tainted, tainted_locals) is Some(hit) { return Some(hit) }
-      let from = if code && mg_expr_is_send_ty(tc, scrut) { None } else { mg_find_taint_in_expr(tc, scrut, sh, tainted, tainted_locals, deferred) }
-      if from is Some(_) && !code { return from }
+      let (own, from) = mg_find_bound(tc, scrut, sh, tainted, tainted_locals, deferred)
+      if own is Some(_) { return own }
       let mut i = 0
       while i < arms.length() {
         let pnames : Array[String] = []
@@ -2830,13 +2807,19 @@ fn mg_find_taint_in_expr(
       }
       None
     }
+    EClosure(_, _, _, _) if tainted.tls_only && mg_is_send_only_fn(tc, e) => None
     EClosure(params, _, body, _) => {
       let saved : Array[(String, Option[String])] = []
       for cp in params { mg_mask_push(sh, tainted_locals, saved, cp.name) }
       // One written in a callback that puts it there is checked by itself (`region_later`).
       let judged = into > 0 && (mg_boundary_at(tc, span_idx_lookup_base(tc.span_idx, expr_span(e))) & MG_INWARD_LOCK_BIT) != 0
       tainted_locals.into_lock = if judged { 0 } else if into == 1 { 2 } else { into }
-      let hit = mg_find_taint_in_stmts(tc, body, sh, tainted, tainted_locals, deferred || !tainted.tls_only)
+      let mut hit = mg_find_taint_in_stmts(tc, body, sh, tainted, tainted_locals, deferred || !tainted.tls_only)
+      if hit is None && (into == 4 || (into == 2 && !as_callee)) {
+        // The function has what it uses of the variables around it.
+        tainted_locals.into_lock = 5
+        hit = mg_find_taint_in_stmts(tc, body, sh, tainted, tainted_locals, true)
+      }
       tainted_locals.into_lock = into
       mg_mask_unwind(sh, tainted_locals, saved)
       hit
@@ -2859,13 +2842,13 @@ fn mg_find_taint_in_stmts(
   let mut i = 0
   while i < stmts.length() && hit is None {
     match stmts[i] {
-      SLet(name, _, _, init, _) => {
-        hit = mg_find_taint_in_expr(tc, init, sh, tainted, tainted_locals, deferred)
-        mg_mask_push(sh, tainted_locals, saved, name)
-      }
-      SLetTuple(names, _, init, _) => {
-        hit = mg_find_taint_in_expr(tc, init, sh, tainted, tainted_locals, deferred)
-        for nm in names { mg_mask_push(sh, tainted_locals, saved, nm) }
+      SLet(_, _, _, init, _) | SLetTuple(_, _, init, _) => {
+        let (own, from) = mg_find_bound(tc, init, sh, tainted, tainted_locals, deferred)
+        hit = own
+        for nm in match stmts[i] { SLet(name, _, _, _, _) => [name]; SLetTuple(names, _, _, _) => names; _ => [] } {
+          mg_mask_push(sh, tainted_locals, saved, nm)
+          if from is Some((key, _)) { tainted_locals.taint.set(nm, key) }
+        }
       }
       SAssign(lhs, rhs, _) | SCompoundAssign(_, lhs, rhs, _) => {
         hit = mg_find_taint_in_expr(tc, lhs, sh, tainted, tainted_locals, deferred)
@@ -2927,13 +2910,13 @@ fn mg_find_taint_in_stmts(
         mg_mask_unwind(sh, tainted_locals, fsaved)
       }
       SForIn(k, v, iter, body, _) => {
-        hit = mg_find_taint_in_expr(tc, iter, sh, tainted, tainted_locals, deferred)
+        let (own, from) = mg_find_bound(tc, iter, sh, tainted, tainted_locals, deferred)
+        hit = own
         let fsaved : Array[(String, Option[String])] = []
         for nm in [k, v] {
           mg_mask_push(sh, tainted_locals, fsaved, nm)
-          if hit is Some((key, _)) { tainted_locals.taint.set(nm, key) }
+          if from is Some((key, _)) { tainted_locals.taint.set(nm, key) }
         }
-        if mg_in_code(tainted_locals) { hit = if tainted_locals.into_lock == 2 { mg_find_share(tc, iter, sh, tainted, tainted_locals) } else { None } }
         if hit is None {
           hit = mg_find_taint_in_stmts(tc, body, sh, tainted, tainted_locals, deferred)
         }
@@ -2950,6 +2933,8 @@ fn mg_find_taint_in_stmts(
           hit = mg_find_taint_in_expr(tc, b, sh, tainted, tainted_locals, deferred)
         }
       }
+      // The value of a statement is dropped, unless it is the last one.
+      SExpr(e, _) if tainted_locals.into_lock == 2 && !deferred && i + 1 < stmts.length() => hit = mg_find_share(tc, e, sh, tainted, tainted_locals)
       SExpr(e, _) => hit = mg_find_taint_in_expr(tc, e, sh, tainted, tainted_locals, deferred)
       _ => ()
     }
@@ -2957,6 +2942,118 @@ fn mg_find_taint_in_stmts(
   }
   mg_mask_unwind(sh, tainted_locals, saved)
   hit
+}
+
+///|
+/// Where the generic function that `e` names leads to such state for the types it is used with.
+fn mg_find_fn_val(tc : TypeChecker, e : Expr, sh : Map[String, Int], tainted : MgTaint) -> Option[(String, Span)] {
+  let extra : Array[String] = []
+  mg_add_fn_val_edges(tc, e, sh, extra, false)
+  if extra.length() == 0 { None } else { mg_find_first_tainted_edge(extra, tainted, expr_span(e)) }
+}
+
+///|
+/// Where what `e` names leads to such state, in a value that gets into a `Mutex` or the code of a
+/// function there. A function matters if it can share what it is given or returns.
+fn mg_find_named(tc : TypeChecker, e : Expr, sh : Map[String, Int], tainted : MgTaint, tl : MgLocals) -> Option[(String, Span)] {
+  let into = tl.into_lock
+  let part = mg_sharing(tainted, mg_resolve_call_fn_info(tc, e, sh), mg_fn_val_targs(tc, e), result=true)
+  tl.into_lock = 0
+  let hit = mg_find_taint_in_expr(tc, e, sh, part, tl, false, as_callee=true)
+  tl.into_lock = into
+  hit
+}
+
+///|
+/// Where what the comparison at `sp`, by an operator or a built-in method, runs leads to such state.
+fn mg_find_eq(tc : TypeChecker, sp : Span, tainted : MgTaint, tl : MgLocals) -> Option[(String, Span)] {
+  let extra : Array[String] = []
+  mg_add_eq_op_edges(tc, sp, extra, false)
+  if extra.length() == 0 { return None }
+  let part = match tc_let_infer_get(tc, sp, LI_TAG_EQ_OP) {
+    Some(ty) if tl.into_lock > 0 => mg_part_with(tainted, [ty], [])
+    _ => tainted
+  }
+  mg_find_first_tainted_edge(extra, part, sp)
+}
+
+///|
+/// Where the function leads to such state that converts the argument `i` of the call at `sp`.
+fn mg_find_conv(tc : TypeChecker, i : Int, sp : Span, tainted : MgTaint, tl : MgLocals) -> Option[(String, Span)] {
+  if tc.call_into_convs.length() == 0 { return None }
+  match tc.call_into_convs.get(span_key(sp) + "#" + i.to_string()) {
+    Some(conv) => {
+      let extra : Array[String] = []
+      mg_add_into_conv_edges(tc, conv, extra)
+      let part = if tl.into_lock == 0 { tainted } else {
+        mg_sharing(tainted, mg_resolve_method_key(tc, conv.qual + "::" + conv.name), None, result=true)
+      }
+      mg_find_first_tainted_edge(extra, part, sp)
+    }
+    None => None
+  }
+}
+
+///|
+/// Where what the call `e` runs leads to such state by itself, whatever it is given: the function,
+/// what converts an argument for it, and a comparison. Each has types of its own.
+fn mg_find_run(
+  tc : TypeChecker, e : Expr, sh : Map[String, Int], tainted : MgTaint, tl : MgLocals, deferred : Bool,
+) -> Option[(String, Span)] {
+  let (callee, args, sp) = match e {
+    ECall(f, args, sp) => (Some(f), args, sp)
+    EMethodCall(_, _, args, sp) => (None, args, sp)
+    _ => return None
+  }
+  let part = if tl.into_lock == 0 { tainted } else {
+    let info = match callee { Some(f) => mg_resolve_call_fn_info(tc, f, sh); None => mg_called_method(tc, sp) }
+    mg_sharing(tainted, info, tc_call_type_args_get(tc, sp), result=true)
+  }
+  if mg_find_callee(tc, e, sh, part, tl, deferred) is Some(hit) { return Some(hit) }
+  if tainted.tls_only && deferred { return None }
+  for i in 0..<args.length() { if mg_find_conv(tc, i, sp, tainted, tl) is Some(hit) { return Some(hit) } }
+  mg_find_eq(tc, sp, tainted, tl)
+}
+
+///|
+/// Where the function that the call `e` runs leads to `tainted`, which is what it can share of such
+/// state by what it is given and returns: itself, a method of a type argument, or a default value.
+fn mg_find_callee(
+  tc : TypeChecker, e : Expr, sh : Map[String, Int], tainted : MgTaint, tl : MgLocals, deferred : Bool,
+) -> Option[(String, Span)] {
+  if e is ECall(f, _, _) {
+    match mg_find_taint_in_expr(tc, f, sh, tainted, tl, deferred || !tainted.tls_only, as_callee=true) {
+      Some(hit) => return Some(hit)
+      None => ()
+    }
+  }
+  if tainted.tls_only && deferred { return None }
+  let extra : Array[String] = []
+  match e {
+    ECall(f, args, sp) => {
+      if f is EPath(_, _, _) { mg_add_method_edges(tc, sp, "", extra, false) }
+      mg_add_call_targ_edges(tc, f, sh, sp, extra, false)
+      mg_add_call_default_edges(tc, f, sh, args, sp, extra, false)
+    }
+    EMethodCall(_, m, args, sp) => {
+      mg_add_method_edges(tc, sp, m, extra, false)
+      mg_add_method_targ_edges(tc, sp, extra, false)
+      mg_add_method_default_edges(tc, sp, args, extra, false)
+    }
+    _ => ()
+  }
+  if extra.length() == 0 { None } else { mg_find_first_tainted_edge(extra, tainted, expr_span(e)) }
+}
+
+///|
+/// Where `e` itself is a hit, and what names lead to that get parts of it. In the code of a function
+/// that gets into a `Mutex` only sharing is a hit, unless another thread runs that code (`deferred`).
+fn mg_find_bound(
+  tc : TypeChecker, e : Expr, sh : Map[String, Int], tainted : MgTaint, tl : MgLocals, deferred : Bool,
+) -> (Option[(String, Span)], Option[(String, Span)]) {
+  if !mg_in_code(tl) || deferred { return (mg_find_taint_in_expr(tc, e, sh, tainted, tl, deferred), None) }
+  let own = if tl.into_lock == 2 { mg_find_share(tc, e, sh, tainted, tl) } else { None }
+  (own, if own is Some(_) || mg_expr_is_send_ty(tc, e) { None } else { mg_leads_to(tc, e, sh, tainted, tl) })
 }
 
 ///|
@@ -3012,22 +3109,66 @@ fn mg_may_be_given(tc : TypeChecker, e : Expr, sh : Map[String, Int]) -> Bool {
       false
     }
     EField(o, _, _) | EIndex(o, _, _) | EMove(o, _) | ENamedArg(_, _, o, _) => mg_may_be_given(tc, o, sh)
+    EClosure(_, _, _, sp) => !(tc.mg_fn_vals.get(span_idx_lookup_base(tc.span_idx, sp) | 2L) == Some(""))
     _ => true
   }
 }
 
 ///|
+/// Whether the closure at `sp` has something that is not `Send` and does not lead to such state.
+fn mg_clo_has_own(tc : TypeChecker, sp : Span, sh : Map[String, Int], tl : MgLocals) -> Bool {
+  match tc.mg_fn_vals.get(span_idx_lookup_base(tc.span_idx, sp) | 2L) {
+    Some("") => false
+    Some(names) => {
+      for n in names.split(" ") { if mg_had(tc, n, sp, sh, tl).0 is None { return true } }
+      false
+    }
+    None => true
+  }
+}
+
+///|
+/// The function that the method call at `sp` runs, also one of an impl, if no other impl for that type
+/// has a method of the name.
+fn mg_called_method(tc : TypeChecker, sp : Span) -> Option[(String, String, FnInfo)] {
+  let mut found = mg_resolve_method_fn_info(tc, sp)
+  if found is None && rm_get(tc.resolved_method_calls, sp, RM_TAG_BARE) is Some(rm) {
+    let (ty, m) = mg_split_last_qual(rm)
+    for k in tc.impls_by_target.get(ty).unwrap_or([]) {
+      if tc.impls.get(k) is Some(ii) && ii.methods.get(m) is Some(fi) {
+        if found is Some(_) { return None }
+        found = Some(("", "i:" + rm, fi))
+      }
+    }
+  }
+  found
+}
+
+///|
 /// Where a function that callbacks of a `Mutex` call shares an object with thread-local state in
-/// `e`, of which only something `Send` is used: what such a function is given and returns is guarded.
-/// A call shares what it is given, with state that can hold it. Reading a `Send` value is fine.
+/// `e`, of which only something `Send` is used, or nothing: what such a function is given and returns
+/// is guarded. A call shares what it is given, with state that can hold it, and what one that is given
+/// both can put into the other. So does a value that has both. Reading a `Send` value is fine.
 fn mg_find_share(
   tc : TypeChecker, e : Expr, sh : Map[String, Int], tainted : MgTaint, tl : MgLocals,
 ) -> Option[(String, Span)] {
   let edges : Array[String] = []
   let (given, info) = match e {
     EIdent(_, _) | EPath(_, _, _) => return None
-    EField(o, _, _) | EIs(o, _, _) => return mg_find_share(tc, o, sh, tainted, tl)
+    EField(o, _, _) | EIs(o, _, _) | ENamedArg(_, _, o, _) | EMutArg(o, _) => return mg_find_share(tc, o, sh, tainted, tl)
+    EClosure(_, _, _, sp) => {
+      let hit = mg_find_taint_in_expr(tc, e, sh, tainted, tl, false, as_callee=true)
+      // It keeps the two in one value.
+      return if hit is None && mg_clo_has_own(tc, sp, sh, tl) { mg_leads_to(tc, e, sh, tainted, tl) } else { hit }
+    }
     EIndex(o, i, _) => ([o, i], None)
+    EBinary(op, l, r, _) if op == "==" || op == "!=" => ([l, r], None)
+    EArrayLit(xs, _) | ETuple(xs, _) | EDotVariant(_, xs, _) => (xs, None)
+    EStructLit(_, spread, fs, _) => {
+      let xs = match spread { Some(s) => [s]; None => [] }
+      for f in fs { xs.push(f.value) }
+      (xs, None)
+    }
     ECall(f, args, _) => {
       if mg_find_share(tc, f, sh, tainted, tl) is Some(hit) { return Some(hit) }
       (args, mg_resolve_call_fn_info(tc, f, sh))
@@ -3036,39 +3177,86 @@ fn mg_find_share(
       mg_add_method_edges(tc, sp, m, edges, false)
       let xs = [o]
       for a in args { xs.push(a) }
-      (xs, mg_resolve_method_fn_info(tc, sp))
+      (xs, mg_called_method(tc, sp))
     }
     _ => return mg_find_taint_in_expr(tc, e, sh, tainted, tl, false, as_callee=true)
   }
-  let mut mine = e is ECall(f, _, _) && mg_calls_value(f, sh)
+  let mut mine = false
   let mut theirs : Option[(String, Span)] = None
-  for x in given {
+  // A function value that is called may put what it is given into what it has.
+  if e is ECall(f, _, _) && mg_calls_value(f, sh) {
+    theirs = mg_leads_to(tc, f, sh, tainted, tl)
+    mine = theirs is None
+  }
+  let first = if e is EMethodCall(_, _, _, _) { 1 } else { 0 }
+  let runs = first == 1 || e is ECall(_, _, _)
+  for i, x in given {
     if mg_find_share(tc, x, sh, tainted, tl) is Some(hit) { return Some(hit) }
-    if mg_expr_is_send_ty(tc, x) && !(x is EClosure(_, _, _, _)) { continue }
-    match mg_leads_to(tc, x, sh, tainted, tl) {
-      Some(hit) => theirs = Some(hit)
-      None => mine = mine || mg_may_be_given(tc, x, sh)
+    let mut own = false
+    if !mg_expr_is_send_ty(tc, x) {
+      match mg_leads_to(tc, x, sh, tainted, tl) { Some(hit) => theirs = Some(hit); None => own = mg_may_be_given(tc, x, sh) }
+    }
+    mine = mine || own
+    // The function that converts it is given it too, and may give something of that state.
+    if runs && mg_find_conv(tc, i - first, expr_span(e), tainted, tl) is Some(hit) {
+      if own { return Some(hit) }
+      theirs = Some(hit)
     }
   }
-  if !mine || theirs is Some(_) || (e is EMethodCall(_, _, _, _) && edges.length() == 0) { return if mine { theirs } else { None } }
-  let mut tys = [TDynTrait("?")]
-  let places : Array[Ty] = []
-  if info is Some((pkg, _, fi)) {
-    tys = if pkg == "" { fi.param_tys.copy() } else { qualify_imported_ty_arr_cow(pkg, fi.param_tys).copy() }
-    // The code called may put something else in a variable that is passed as `mut`.
-    for i, p in fi.decl.params { if p.is_mut { places.push(tys[i]) } }
-    // A closure given to it is called with values of its parameter types.
-    for t in tys.copy() { if t is TFn(ps, _) { for p in ps { tys.push(p) } } }
+  if !mine { return None }
+  if !(e is ECall(_, _, _)) && edges.length() == 0 {
+    return if theirs is None { mg_find_eq(tc, expr_span(e), tainted, tl) } else { theirs }
   }
-  mg_leads_to(tc, e, sh, (tainted.holding)(tys, places), tl)
+  let targs = tc_call_type_args_get(tc, expr_span(e))
+  let part = mg_sharing(tainted, info, targs)
+  if theirs is Some(_) && part.mixes { return theirs }
+  // What it returns may have what it was given next to something of that state.
+  if !mg_expr_is_send_ty(tc, e) && mg_sharing(tainted, info, targs, result=true).mixes {
+    if mg_leads_to(tc, e, sh, tainted, tl) is Some(hit) { return Some(hit) }
+  }
+  mg_find_callee(tc, e, sh, part, tl, false)
+}
+
+///|
+/// The types `tys` of the function `info`, as code sees them that uses it with the types `targs`.
+fn mg_seen_tys(info : (String, String, FnInfo), tys : Array[Ty], targs : Option[Array[Ty]]) -> Array[Ty] {
+  let (pkg, _, fi) = info
+  let out = (if pkg == "" { tys } else { qualify_imported_ty_arr_cow(pkg, tys) }).copy()
+  if fi.decl.type_params.length() > 0 && targs is Some(ts) {
+    let of = make_subst(fi.decl.type_params, ts)
+    for i in 0..<out.length() { out[i] = subst_ty(out[i], of) }
+  }
+  out
+}
+
+///|
+/// The part of `tainted` that may share something with what the function `info` is given, or returns;
+/// all of it for one that is not known.
+fn mg_sharing(
+  tainted : MgTaint, info : Option[(String, String, FnInfo)], targs : Option[Array[Ty]], result~ : Bool = false,
+) -> MgTaint {
+  let f = match info { Some(f) => f; None => return tainted }
+  let (tys, places) : (Array[Ty], Array[Ty]) = (mg_seen_tys(f, f.2.param_tys, targs), [])
+  // The code called may put something else in a variable that is passed as `mut`.
+  for i, p in f.2.decl.params { if p.is_mut { places.push(tys[i]) } }
+  if result { places.push(mg_seen_tys(f, [f.2.ret_ty], targs)[0]) }
+  mg_part_with(tainted, tys, places)
+}
+
+///|
+/// The part of `tainted` that may share something with values of the types `tys`, or may be in ones of
+/// `places`; all of it, if it is such a part.
+fn mg_part_with(tainted : MgTaint, tys : Array[Ty], places : Array[Ty]) -> MgTaint {
+  if tainted.kind == "lk" { tainted } else { (tainted.holding)(tys, places) }
 }
 
 ///|
 /// What `e` leads to, in which nothing is shared by itself (`mg_find_share`).
 fn mg_leads_to(tc : TypeChecker, e : Expr, sh : Map[String, Int], tainted : MgTaint, tl : MgLocals) -> Option[(String, Span)] {
+  let into = tl.into_lock
   tl.into_lock = 4
   let hit = mg_find_taint_in_expr(tc, e, sh, tainted, tl, false, as_callee=true)
-  tl.into_lock = 2
+  tl.into_lock = into
   hit
 }
 
@@ -3414,7 +3602,7 @@ fn mg_check_into_lock(tc : TypeChecker, e : Expr, sh : Map[String, Int], tainted
   if mg_expr_is_send_ty(tc, e) { return }
   match mg_find_taint_in_expr(tc, e, sh, tainted, tl, false) {
     Some((key, sp)) => mg_report_tainted_key(tc, sp, tainted, key, into, passing=true)
-    None => mg_report_later(tc, e, sh, tainted, tl, 1)
+    None => mg_report_later(tc, e, mg_find_later(tc, e, sh, tainted, tl, 1))
   }
 }
 
@@ -3431,16 +3619,27 @@ fn mg_find_later(
 }
 
 ///|
-/// Reports where that is, once.
-fn mg_report_later(tc : TypeChecker, e : Expr, sh : Map[String, Int], tainted : MgTaint, tl : MgLocals, into : Int) -> Unit {
-  match mg_find_later(tc, e, sh, tainted, tl, into) {
+/// The same for `e`, which a `move` parameter or a variable gets: the function called may put it in
+/// a `Mutex`. A named function may use such state, and only shares with it when called.
+fn mg_find_moved(tc : TypeChecker, e : Expr, sh : Map[String, Int], tainted : MgTaint, tl : MgLocals) -> Option[(String, Span)] {
+  match e {
+    EIdent(n, sp) if mg_is_shadowed(sh, n) => mg_had(tc, n, sp, sh, tl).1
+    _ => mg_find_later(tc, e, sh, tainted, tl, 1)
+  }
+}
+
+///|
+/// Reports `hit`, where the function `e` does that, once.
+fn mg_report_later(tc : TypeChecker, e : Expr, hit : Option[(String, Span)], moved~ : Bool = false) -> Unit {
+  match hit {
     Some((_, sp)) if !tc_has_diag_at_span_since(tc, 0, sp) =>
       tc_err(
         tc,
         sp,
         "E_NOT_SEND",
-        "this function gets into a value guarded by a `Mutex` (line " + expr_span(e).line.to_string() +
-          "), and is called under the lock: here it may share a non-Send value with `#thread_local` state, past the lock",
+        "this function " + (if moved { "is passed to a `move` parameter (line " } else { "gets into a value guarded by a `Mutex` (line " }) +
+          expr_span(e).line.to_string() + (if moved { "), and may get into a value guarded by a `Mutex` there, to be" } else { "), and is" }) +
+          " called under the lock: here it may share a non-Send value with `#thread_local` state, past the lock",
         "a function that shares only Send data with `#thread_local` state",
         "value that `#thread_local` state may keep or give",
         "store only Send data in that state, or guard it with a `Mutex` too",
@@ -3459,7 +3658,7 @@ fn mg_had(
   if tl.used.length() > 0 && key is None && share is None {
     return tl.used.get(span_idx_lookup_base(tc.span_idx, sp)).unwrap_or((None, None))
   }
-  (key, share)
+  (if key == Some("") { None } else { key }, share)
 }
 
 ///|
@@ -3467,15 +3666,13 @@ fn mg_had(
 fn mg_share_key(sh : Map[String, Int], name : String) -> String { name + "#" + sh.get(name).unwrap_or(0).to_string() }
 
 ///|
-/// The state that a variable leads to which gets a part of `e`, or else such a function in there.
+/// The state that a variable leads to which gets a part of `e`, and such a function in there.
 fn mg_got(
   tc : TypeChecker, e : Expr, sh : Map[String, Int], tainted : MgTaint, tl : MgLocals,
 ) -> (Option[String], Option[(String, Span)]) {
   if mg_expr_is_send_ty(tc, e) { return (None, None) }
-  match mg_find_taint_in_expr(tc, e, sh, tainted, tl, false) {
-    Some((key, _)) => (Some(key), None)
-    None => (None, mg_find_later(tc, e, sh, tainted, tl, 1))
-  }
+  let key = match mg_find_taint_in_expr(tc, e, sh, tainted, tl, false) { Some((key, _)) => Some(key); None => None }
+  (key, mg_find_moved(tc, e, sh, tainted, tl))
 }
 
 ///|
@@ -3535,10 +3732,12 @@ fn mg_check_boundaries_expr(
   let boundary_kind = boundary & MG_CALL_KIND_MASK
   let own_boundary = mg_expr_boundary(boundary, e)
   if own_boundary != "" && !mg_expr_is_send_ty(tc, e) {
-    let move_param_tls = tainted.tls_only &&
-      (boundary & MG_STORE_RETURN_BIT) == 0 && (boundary & MG_MOVE_FN_PARAM_BIT) != 0
-    if !(move_param_tls && mg_expr_is_tls_thread_fn(tc, e, sh, tainted_locals)) {
-      let e0 = match e { EMove(sub, _) => sub; _ => e }
+    let moved = (boundary & (MG_STORE_RETURN_BIT | MG_MOVE_PARAM_BIT)) == MG_MOVE_PARAM_BIT
+    let move_param_tls = tainted.tls_only && moved && (boundary & MG_MOVE_FN_PARAM_BIT) != 0
+    let e0 = match e { EMove(sub, _) => sub; _ => e }
+    if move_param_tls && mg_expr_is_tls_thread_fn(tc, e, sh, tainted_locals) {
+      mg_report_later(tc, e0, mg_find_moved(tc, e0, sh, tainted, tainted_locals), moved=true)
+    } else {
       let deferred = move_param_tls && (e0 is EClosure(_, _, _, _))
       let inward = (boundary & MG_INWARD_LOCK_BIT) != 0
       let own = if inward { mg_find_taint_in_expr(tc, e0, sh, tainted, mg_locals(), deferred) } else { None }
@@ -3546,7 +3745,8 @@ fn mg_check_boundaries_expr(
         Some((key, hsp)) if !inward || mg_inward_is_new(tc, tainted_locals, key, hsp, own is Some(_) || e is EMove(_, _)) =>
           mg_report_tainted_key(tc, hsp, tainted, key, own_boundary, passing=true)
         None if inward || (boundary & MG_STORE_RETURN_BIT) != 0 =>
-          mg_report_later(tc, e0, sh, tainted, tainted_locals, 3)
+          mg_report_later(tc, e0, mg_find_later(tc, e0, sh, tainted, tainted_locals, 3))
+        None if moved => mg_report_later(tc, e0, mg_find_moved(tc, e0, sh, tainted, tainted_locals), moved=true)
         _ => ()
       }
     }
@@ -3579,7 +3779,7 @@ fn mg_check_boundaries_expr(
         i = i + 1
       }
       if tc.mg_tp_obligs.length() > 0 {
-        mg_check_spawn_obligs(tc, mg_resolve_method_fn_info(tc, sp), sp, tainted)
+        mg_check_spawn_obligs(tc, mg_resolve_method_fn_info(tc, sp), tc_call_type_args_get(tc, sp), Some((args, 1)), sp, tainted)
       }
       let bkind = boundary_kind
       let vix = if m == "send_via" { 2 } else { 0 }
@@ -3607,7 +3807,7 @@ fn mg_check_boundaries_expr(
         i = i + 1
       }
       if tc.mg_tp_obligs.length() > 0 {
-        mg_check_spawn_obligs(tc, mg_resolve_call_fn_info(tc, callee, sh), sp, tainted)
+        mg_check_spawn_obligs(tc, mg_resolve_call_fn_info(tc, callee, sh), tc_call_type_args_get(tc, sp), Some((args, 0)), sp, tainted)
       }
       if boundary_kind == 4 && args.length() >= 1 {
         mg_check_into_lock(tc, args[0], sh, tainted, tainted_locals, "`Mutex::new`")
@@ -3681,6 +3881,8 @@ fn mg_check_boundaries_expr(
       let had = mg_had(tc, name, sp, sh, tainted_locals)
       if had.0 is Some(_) || had.1 is Some(_) { tainted_locals.used.set(span_idx_lookup_base(tc.span_idx, sp), had) }
     }
+    EIdent(_, sp) | EPath(_, _, sp) if tc.mg_tp_obligs.length() > 0 =>
+      mg_check_spawn_obligs(tc, mg_resolve_call_fn_info(tc, e, sh), mg_fn_val_targs(tc, e), None, sp, tainted)
     EClosure(params, _, body, _) => {
       let saved : Array[(String, Option[String])] = []
       for p in params { mg_bind([p.name], (None, None), sh, tainted_locals, saved) }
@@ -4117,6 +4319,27 @@ fn mg_lock_call_at(tc : TypeChecker, base : Int64) -> Option[MgLockCall] {
 }
 
 ///|
+/// Notes with `| 2L` which variables around it the closure `e` of type `t` uses that are not `Send`
+/// (`shared`), with `| 1L` an empty text if there are none and it gets and returns only `Send` data too.
+fn mg_note_clo(tc : TypeChecker, e : Expr, t : Ty, shared : Array[String]) -> Unit {
+  let key = span_idx_intern_base(tc.span_idx, expr_span(e))
+  let mut only = shared.length() == 0
+  if t is TFn(ps, r) {
+    only = only && is_send_ty(tc, r, [])
+    for p in ps { only = only && is_send_ty(tc, p, []) }
+  }
+  tc.mg_fn_vals.set(key | 2L, shared.join(" "))
+  tc.mg_fn_vals.set(key | 1L, if only { "" } else { "-" })
+}
+
+///|
+/// Whether the closure `e` has, gets and returns only `Send` data. It then shares no object with what
+/// calls it, whatever it does with the state of the thread it runs on.
+fn mg_is_send_only_fn(tc : TypeChecker, e : Expr) -> Bool {
+  tc.mg_fn_vals.length() > 0 && tc.mg_fn_vals.get(span_idx_lookup_base(tc.span_idx, expr_span(e)) | 1L) == Some("")
+}
+
+///|
 /// Whether `e`, in a `Mutex` callback, may bring a function value that code which is given it can
 /// call. A closure literal does not: it is checked by itself.
 fn mg_is_fn_val(tc : TypeChecker, e : Expr) -> Bool {
@@ -4130,21 +4353,21 @@ fn mg_push_edges(out : Array[String], edges : Array[String], start : Int) -> Uni
 }
 
 ///|
-/// `runs` is what the call `c` runs. What that needs of a type parameter becomes an obligation
-/// (`lk_`) of the enclosing function, checked where it is instantiated.
+/// `runs` is what the call `c` runs.
 fn mg_add_lock_edges(sb : MgShadowBuf, base : Int64, c : MgLockCall, runs : Array[String], edges : Array[String]) -> Unit {
   sb.lock_edges.set(base, runs)
-  // `lk_` is about the types of what the trait method is given. What is asked about an object or
-  // function from it, or about what that got, is asked of all state, as if it went to a thread.
-  let mut rest = false
-  for a in c.asks { rest = rest || a.arg < 0 }
-  for e in runs {
-    if !starts_with_str(e, "tpc:") && !starts_with_str(e, "tpf:") { continue }
-    edges.push("lk_" + e)
-    if rest {
-      edges.push("sp_" + e)
-      edges.push("mv_" + e)
-    }
+  mg_add_lk_edges(edges, runs, 0)
+}
+
+///|
+/// Adds to `edges` what `runs` needs, from `start` on, of a type parameter as an obligation (`lk_`) of
+/// the enclosing function, checked where it is instantiated: about the types of what the trait method is
+/// given and gives.
+fn mg_add_lk_edges(edges : Array[String], runs : Array[String], start : Int) -> Unit {
+  let end = runs.length()
+  for i in start..<end {
+    let e = runs[i]
+    if starts_with_str(e, "tpc:") || starts_with_str(e, "tpf:") { edges.push("lk_" + e) }
   }
 }
 
@@ -4246,13 +4469,19 @@ fn mg_is_dep_export(k : String) -> Bool {
 }
 
 ///|
+/// What a value of type `t` may have in it that code hands out. The type of a function does not tell
+/// what it has captured, or what its code uses.
+fn mg_given_parts(tc : TypeChecker, st : RegionState, t : Ty) -> RegParts {
+  if t is TFn(_, _) { RegParts::{ ids: Map([]), opaque: true } } else { reg_parts(tc, st, t) }
+}
+
+///|
 /// Whether the top-level state behind a taint root can keep a value of type `t`, or, to `take`
 /// something from there, has what can be in one (`MgAskGive`) or be put in one. Unknown state can.
 fn mg_seed_may_hold(tc : TypeChecker, st : RegionState, key : String, t : Ty, kind : MgLockAskKind) -> Bool {
   let into = match kind {
     MgAskTake => reg_takes(tc, st, t)
-    // Its type does not tell what a function has captured, or what its code uses.
-    MgAskGive if t is TFn(_, _) => RegParts::{ ids: Map([]), opaque: true }
+    MgAskGive => mg_given_parts(tc, st, t)
     _ => reg_parts(tc, st, t)
   }
   let take = kind is MgAskTake || kind is MgAskGive
@@ -4350,9 +4579,10 @@ fn mg_holders(
 }
 
 ///|
-/// Parameter types of `<trait>::<method>` in the impl for `targ`: what that method is given.
-fn mg_oblig_param_tys(tc : TypeChecker, tm : String, targ : Ty) -> Array[Ty] {
-  if tm == "@builtin:Eq::equal" { return [targ] }
+/// Parameter types of `<trait>::<method>` in the impl for `targ`: what that method is given. Then the
+/// types of what it returns, or puts in a `mut` argument.
+fn mg_oblig_param_tys(tc : TypeChecker, tm : String, targ : Ty) -> (Array[Ty], Array[Ty]) {
+  if tm == "@builtin:Eq::equal" { return ([targ], []) }
   let (ctr, mn) = mg_split_last_qual(tm)
   for k in tc.impls_by_target.get(mg_canon_ty_base(tc, targ)).unwrap_or([]) {
     match tc.impls.get(k) {
@@ -4362,14 +4592,16 @@ fn mg_oblig_param_tys(tc : TypeChecker, tm : String, targ : Ty) -> Array[Ty] {
             // A closure given to the method is called with values of its parameter types.
             let tys = fi.param_tys.copy()
             for t in fi.param_tys { if t is TFn(ps, _) { for p in ps { tys.push(p) } } }
-            return tys
+            let places = [fi.ret_ty]
+            for i, p in fi.decl.params { if p.is_mut { places.push(fi.param_tys[i]) } }
+            return (tys, places)
           }
           None => ()
         }
       _ => ()
     }
   }
-  [TDynTrait("?")]
+  ([TDynTrait("?")], [TDynTrait("?")])
 }
 
 ///|
@@ -4383,6 +4615,10 @@ fn mg_report_lock_call(
       "cannot store part of a value guarded by a `Mutex` in what this call returns: it may come from " + state,
       "store only Send data in the result, or call a function that makes a new object and does not reach such state",
     )
+    MgAskGive if inst != "" => (
+      "cannot use this type here: `" + inst + "` may store in a value guarded by a `Mutex` what its trait method returns or puts in a `mut` argument, which may come from " + state,
+      "use a type whose method makes a new object and does not reach such state",
+    )
     MgAskGive => (
       "cannot store an object that this call returns, puts in a `mut` argument or passes to a closure in a value guarded by a `Mutex`: it may come from " + state,
       "call a function that makes a new object and does not reach such state, or store only Send data from the object",
@@ -4395,7 +4631,7 @@ fn mg_report_lock_call(
       (if inst == "" {
         "cannot pass part of a value guarded by a `Mutex` to a function that reaches "
       } else {
-        "cannot use this type here: `" + inst + "` passes part of a value guarded by a `Mutex` to its trait method, which reaches "
+        "cannot use this type here: `" + inst + "` may pass part of a value guarded by a `Mutex` to its trait method, which reaches "
       }) + state + (if kind is MgAskTake { ", which could share an object with it past the lock" } else { ", which could keep it past the lock" }),
       if origin == "cb:" {
         "read a Send value under the lock first, then capture only that value in the closure passed to C"
@@ -4410,7 +4646,7 @@ fn mg_report_lock_call(
     "E_NOT_SEND",
     what + mg_chain_suffix(tc, via, key),
     "Send, or a function that does not reach such state",
-    ty_to_string(t),
+    if inst == "" { ty_to_string(t) } else { "a type whose trait method does" },
     fix,
   )
 }
@@ -5198,6 +5434,12 @@ fn tc_check_mut_globals_concurrency(
     let key = join_strs(ids, " ")
     if held.get(key) is Some(h) { return h }
     let h = mg_holders(tc, st, asks, [tls_paths], rev_edges, impl_by_key, method_by_key, pub_nodes, tls_only=true)
+    h.mixes = false
+    for i, b in tys {
+      let from = reg_gives(tc, st, b)
+      for j, a in tys { h.mixes = h.mixes || (i != j && reg_parts_meet(reg_takes(tc, st, a), from)) }
+      for p in places { h.mixes = h.mixes || reg_parts_meet(mg_given_parts(tc, st, p), from) }
+    }
     held.set(key, h)
     h
   }
@@ -5230,8 +5472,8 @@ fn tc_check_mut_globals_concurrency(
       }
     }
   }
-  // `lk:<node>`: a trait method, run on part of a guarded value for some instantiation, that can
-  // keep it, or, with `lt:`, put something in there.
+  // `lt:<node>`: a trait method, run on part of a guarded value for some instantiation, that can
+  // keep it, or, with `li:`, put something in there; with `lg:`, one that can return something.
   let lk_paths = mg_taint("lk")
   let lk_seen : Map[String, Bool] = Map([])
   for inst in tp_insts {
@@ -5242,12 +5484,11 @@ fn tc_check_mut_globals_concurrency(
       for e in es {
         if lk_seen.contains(e) { continue }
         lk_seen.set(e, true)
-        let tys = mg_oblig_param_tys(tc, tm, targ)
-        for ask in [MgAskKeep, MgAskTake] {
-          let take = ask is MgAskTake
-          match mg_lock_escape(tc, e, tys, if take { globals } else { roots }, rev_edges, impl_by_key, method_by_key, pub_nodes, ask) {
+        let (tys, places) = mg_oblig_param_tys(tc, tm, targ)
+        for ask in [MgAskKeep, MgAskTake, MgAskGive] {
+          match mg_lock_escape(tc, e, if ask is MgAskGive { places } else { tys }, if ask is MgAskKeep { roots } else { globals }, rev_edges, impl_by_key, method_by_key, pub_nodes, ask) {
             Some((_, origin, via)) => {
-              lk_paths.origins.set((if take { "lt:" } else { "lk:" }) + e, origin)
+              lk_paths.origins.set("l" + mg_ask_tag(ask) + ":" + e, origin)
               for k in via.keys() { if !lk_paths.via.contains(k) { lk_paths.via.set(k, via.get(k).unwrap_or("")) } }
               break
             }
@@ -5782,11 +6023,7 @@ fn mg_add_oblig_edges(tc : TypeChecker, tm : String, targ : Ty, edges : Array[St
 ///|
 /// The `it:Trait|Type|m` (and custom `==`) nodes that a concrete instantiation
 /// of generic callee `callee_full` runs inside the callee's own `spawn`.
-fn mg_add_spawn_oblig_edges(tc : TypeChecker, callee_full : String, sp : Span, edges : Array[String], kind~ : String = "sp") -> Unit {
-  let targs = match tc_call_type_args_get(tc, sp) {
-    Some(ts) => ts
-    None => return
-  }
+fn mg_add_spawn_oblig_edges(tc : TypeChecker, callee_full : String, targs : Array[Ty], edges : Array[String], kind : String) -> Unit {
   let mut i = 0
   while i < targs.length() {
     match targs[i] {
@@ -5802,23 +6039,30 @@ fn mg_add_spawn_oblig_edges(tc : TypeChecker, callee_full : String, sp : Span, e
 }
 
 ///|
-/// A concrete call of a generic fn / method whose own `spawn` runs a trait
-/// method of the instantiated type that reaches a mutable global.
+/// A generic fn / method, used at `sp` with `targs`, whose own `spawn` runs a trait method of one of them
+/// that reaches a mutable global. A call says what it gives: its arguments, and the parameter of the first.
 fn mg_check_spawn_obligs(
   tc : TypeChecker,
   resolved : Option[(String, String, FnInfo)],
+  targs : Option[Array[Ty]],
+  call : Option[(Array[Expr], Int)],
   sp : Span,
   tainted : MgTaint,
 ) -> Unit {
   match resolved {
-    Some((pkg_name, fn_key, fi)) if fi.decl.type_params.length() > 0 => {
+    Some((pkg_name, fn_key, fi)) if fi.decl.type_params.length() > 0 && targs is Some(ts) => {
       let callee_full = if pkg_name.length() > 0 { "ext:" + pkg_name + ":" + fn_key } else { fn_key }
       let extra : Array[String] = []
-      mg_add_spawn_oblig_edges(tc, callee_full, sp, extra, kind=tainted.kind)
+      mg_add_spawn_oblig_edges(tc, callee_full, ts, extra, tainted.kind)
+      if fi.has_default && call is Some((args, first)) {
+        for pi in mg_omitted_defaults(tc, fi.decl.params, args, sp, first) {
+          mg_add_spawn_oblig_edges(tc, mg_default_key(pkg_name, fn_key) + "#" + pi.to_string(), ts, extra, tainted.kind)
+        }
+      }
       if tainted.kind == "lk" {
         for e in extra {
-          for kind in [MgAskKeep, MgAskTake] {
-            match tainted.origins.get((if kind is MgAskTake { "lt:" } else { "lk:" }) + e) {
+          for kind in [MgAskKeep, MgAskTake, MgAskGive] {
+            match tainted.origins.get("l" + mg_ask_tag(kind) + ":" + e) {
               Some(origin) => {
                 mg_report_lock_call(tc, sp, TError, origin, tainted.via, e, inst=fi.decl.name, kind=kind)
                 return
