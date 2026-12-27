@@ -39,11 +39,23 @@ void tls_e2e_close_limits(int32_t stall_ms, int32_t max_waiting, int32_t answer_
 /* Opt-in per-process diagnostics dumped only when `duplex` fails. */
 void pion_tls_test_diag_enable(void);
 void pion_tls_test_diag_dump(int32_t code);
+int32_t pion_tls_test_wait_relay_eof(int32_t timeout_ms);
+void pion_tls_test_arm_ready_hold(void);
+int32_t pion_tls_test_check_defer_order(int32_t need_ready);
 void tls_e2e_diag_enable(void) {
   pion_tls_test_diag_enable();
 }
 void tls_e2e_diag_dump(int32_t code) {
   pion_tls_test_diag_dump(code);
+}
+int32_t tls_e2e_wait_relay_eof(int32_t timeout_ms) {
+  return pion_tls_test_wait_relay_eof(timeout_ms);
+}
+void tls_e2e_arm_ready_hold(void) {
+  pion_tls_test_arm_ready_hold();
+}
+int32_t tls_e2e_check_defer_order(int32_t need_ready) {
+  return pion_tls_test_check_defer_order(need_ready);
 }
 #else
 int32_t tls_e2e_close_limit(int32_t ms) {
@@ -60,5 +72,14 @@ void tls_e2e_close_limits(int32_t stall_ms, int32_t max_waiting, int32_t answer_
 void tls_e2e_diag_enable(void) {}
 void tls_e2e_diag_dump(int32_t code) {
   (void)code;
+}
+int32_t tls_e2e_wait_relay_eof(int32_t timeout_ms) {
+  (void)timeout_ms;
+  return 0;
+}
+void tls_e2e_arm_ready_hold(void) {}
+int32_t tls_e2e_check_defer_order(int32_t need_ready) {
+  (void)need_ready;
+  return 0;
 }
 #endif

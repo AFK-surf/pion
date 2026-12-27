@@ -744,6 +744,49 @@ def early(raw, child, mode, name, version, split, last=0):
     child.stdin.write(b"\n")
     child.stdin.flush()
 
+def defer_case(raw, child, pieces, version, kind):
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.maximum_version = version
+    ctx.load_cert_chain(cert, key)
+    inp, out = ssl.MemoryBIO(), ssl.MemoryBIO()
+    s = ctx.wrap_bio(inp, out, server_side=True)
+    while True:
+        try:
+            s.do_handshake()
+            break
+        except ssl.SSLWantReadError:
+            if out.pending:
+                raw.sendall(out.read())
+            b = raw.recv(65536)
+            inp.write(b) if b else inp.write_eof()
+    settled(s)
+    s.write(piece * pieces)
+    payload = out.read()
+    if kind in ("lag_fin", "ready_fin"):
+        try:
+            s.unwrap()
+        except ssl.SSLWantReadError:
+            pass
+        cn = out.read()
+        if not cn:
+            sys.exit("defer_case(%s): unwrap produced no close_notify bytes" % kind)
+        payload += cn
+        raw.settimeout(10)
+        raw.sendall(payload)
+        raw.shutdown(socket.SHUT_WR)
+        if kind == "lag_fin":
+            child.stdin.write(b"\n")
+            child.stdin.flush()
+        child.stdin.close()
+        return
+    elif kind == "fin_trunc":
+        payload += b"\x17\x03\x03\x00\x20\xaa\xaa\xaa\xaa\xaa"
+    raw.settimeout(10)
+    raw.sendall(payload)
+    arrived(raw)
+    raw.shutdown(socket.SHUT_WR)
+    child.stdin.close()
+
 def half(raw, total):
     s, run = answer(raw, 1)
     raw.shutdown(socket.SHUT_WR)
@@ -837,6 +880,18 @@ if sys.platform == "darwin":
     # end, as `late` expects. TLS 1.2 tells them apart.
     jobs += [(mode, 256, "2 bytes in the last record, no close_notify", version, lambda data, end: [data], 2)
              for version, mode in zip(versions, ("late", "cut") if ssl.HAS_TLSv1_3 else ("cut",))]
+    # Deferred SHUT_WR regressions: (1) lagged client read after peer sends 1 piece
+    # (fits loopback buffers) + close_notify + half-close FIN; (2) same arriving
+    # after nw_connection_state_ready and before established=1; (3) clean FIN without
+    # close_notify (whole or mid-record) must yield all bytes + Eof/UnexpectedEof
+    # promptly (< 2 s).
+    for version in versions:
+        jobs += [
+            ("lagfin", 1, "lagged close_notify+FIN", version, "lag_fin"),
+            ("readyfin", 1, "ready before established close_notify+FIN", version, "ready_fin"),
+            ("fineof", 3, "FIN without close_notify", version, "fin_nocn"),
+            ("fineof", 3, "FIN truncated mid-record", version, "fin_trunc"),
+        ]
 for mode, pieces, *how in jobs:
     what = mode + (" (%s)" % how[0] if how else " %d" % pieces)
     t0 = time.monotonic()
@@ -853,6 +908,8 @@ for mode, pieces, *how in jobs:
                 child.stdin.close()
                 child.wait(timeout=60)
                 raw.close()
+            elif how and isinstance(how[2], str):
+                defer_case(raw, child, pieces, how[1], how[2])
             elif how:
                 early(raw, child, mode, *how)
             else:
@@ -900,7 +957,64 @@ for mode, pieces, *how in jobs:
         if child.poll() is None:
             child.kill()
             child.wait()
+        try:
+            raw.close()
+        except Exception:
+            pass
     print("std/tls duplex %s: %d bytes, %.2f s" % (what, total, time.monotonic() - t0), flush=True)
+if sys.platform == "darwin":
+    def recv_exact(sock, n):
+        buf = bytearray()
+        while len(buf) < n:
+            b = sock.recv(n - len(buf))
+            if not b:
+                sys.exit("FAIL: std/tls hshalf: EOF reading ClientHello (%d/%d)" % (len(buf), n))
+            buf.extend(b)
+        return bytes(buf)
+
+    def recv_client_hello(sock):
+        hs = bytearray()
+        hs_need = None
+        while hs_need is None or len(hs) < hs_need:
+            hdr = recv_exact(sock, 5)
+            rtype, rlen = hdr[0], int.from_bytes(hdr[3:5], "big")
+            if rtype != 22 or rlen == 0:
+                sys.exit("FAIL: std/tls hshalf: unexpected TLS record type=%d len=%d" % (rtype, rlen))
+            hs.extend(recv_exact(sock, rlen))
+            if hs_need is None and len(hs) >= 4:
+                if hs[0] != 1:
+                    sys.exit("FAIL: std/tls hshalf: expected ClientHello (1), got %d" % hs[0])
+                hs_need = 4 + int.from_bytes(hs[1:4], "big")
+
+    # Handshake peer write half-close (keep read side open) must fail cleanly
+    # without hanging (timeout_ms=0) or reporting timeout (timeout_ms=500), and
+    # leave the caller's socket flags and write side usable.
+    for tmo in (0, 500):
+        t0 = time.monotonic()
+        child = subprocess.Popen([exe, "hshalf", str(srv.getsockname()[1]), str(tmo)], env=env)
+        raw = None
+        try:
+            raw = srv.accept()[0]
+            raw.settimeout(5)
+            recv_client_hello(raw)
+            raw.shutdown(socket.SHUT_WR)
+            tail = bytearray()
+            while True:
+                b = raw.recv(64)
+                if not b:
+                    break
+                tail.extend(b)
+            if child.wait(timeout=10) != 0:
+                sys.exit("FAIL: std/tls hshalf timeout=%d" % tmo)
+            if bytes(tail) != b"ok":
+                sys.exit("FAIL: std/tls hshalf timeout=%d: expected b'ok', got %r" % (tmo, bytes(tail)))
+        finally:
+            if raw is not None:
+                raw.close()
+            if child.poll() is None:
+                child.kill()
+                child.wait()
+        print("std/tls duplex hshalf timeout=%d: %.2f s" % (tmo, time.monotonic() - t0), flush=True)
 for version, names in done.items():
     print("[SUMMARY] std/tls duplex ok, negotiated %s: %s" % (version, "; ".join(names)))
 PYEOF

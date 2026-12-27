@@ -1252,9 +1252,48 @@ fn duplex_write(world : World, c : tls::TlsConn, piece : Bytes, pieces : Int) ->
 ///   torn   as `cut`, with only half of the answer.
 extern "C" fn c_diag_enable() -> Unit = "tls_e2e_diag_enable"
 extern "C" fn c_diag_dump(code : Int) -> Unit = "tls_e2e_diag_dump"
+extern "C" fn c_wait_relay_eof(timeout_ms : Int) -> Int = "tls_e2e_wait_relay_eof"
+extern "C" fn c_arm_ready_hold() -> Unit = "tls_e2e_arm_ready_hold"
+extern "C" fn c_check_defer_order(need_ready : Int) -> Int = "tls_e2e_check_defer_order"
+
+fn hs_halfclose(world : World, port : Int, timeout_ms : Int) -> Result[Unit, String] {
+  let cfg = tls::TlsConfig::{ ..tls::tls_config_default(), connect_timeout_ms: timeout_ms }
+  let fd = tcp_connect(world, "127.0.0.1", port)
+  if fd < 0 {
+    return Err("connect failed")
+  }
+  let before = unsafe { c_fd_flags(fd) }
+  let t0 = clock_monotonic_us()
+  match tls::tls_wrap_fd_with(world, fd, "localhost", port, cfg) {
+    Ok(c) => {
+      tls::tls_close(world, c)
+      Err("hshalf(" + timeout_ms.to_string() + "): handshake succeeded after peer half-close")
+    }
+    Err(e) => {
+      let ms = (clock_monotonic_us() - t0) / 1000L
+      let after = unsafe { c_fd_flags(fd) }
+      let sent = tcp_write(world, fd, "ok")
+      tcp_close(world, fd)
+      if e.contains("timed out") {
+        return Err("hshalf(" + timeout_ms.to_string() + "): reported timeout instead of peer close: " + e)
+      }
+      if before != after {
+        return Err("hshalf(" + timeout_ms.to_string() + "): flags " + before.to_string() + " -> " + after.to_string())
+      }
+      if sent != 2 {
+        return Err("hshalf(" + timeout_ms.to_string() + "): write after failed wrap returned " + sent.to_string())
+      }
+      io_println(world, "hshalf timeout=" + timeout_ms.to_string() + ": err in " + ms.to_string() + " ms, flags=" + after.to_string() + ", wrote 2B ok: " + e)
+      Ok(())
+    }
+  }
+}
 
 fn duplex(world : World, port : Int, mode : String, pieces : Int) -> Result[Unit, String] {
   unsafe { c_diag_enable() }
+  if mode == "readyfin" {
+    unsafe { c_arm_ready_hold() }
+  }
   let cfg = tls::TlsConfig::{ ..tls::tls_config_default(), connect_timeout_ms: 10000, write_timeout_ms: 10000 }
   let fd = tcp_connect(world, "127.0.0.1", port)
   if fd < 0 {
@@ -1286,8 +1325,56 @@ fn duplex(world : World, port : Int, mode : String, pieces : Int) -> Result[Unit
   if mode == "slow" {
     let _ = io_read_line(world)
   }
+  if mode == "lagfin" {
+    let _ = io_read_line(world)
+    let wr = unsafe { c_wait_relay_eof(10000) }
+    if wr != 0 {
+      unsafe { c_diag_dump(7) }
+      return Err("lagfin: wait_relay_eof failed (" + wr.to_string() + ")")
+    }
+  }
   if mode == "late" {
     sleep_ms(world, 50)
+  }
+  if mode == "fineof" {
+    match duplex_read(world, c, piece, pieces) {
+      Ok(_) => ()
+      Err(e) => {
+        unsafe { c_diag_dump(1) }
+        return Err(e)
+      }
+    }
+    let t_end = clock_monotonic_us()
+    match tls::tls_read_bytes_result(world, c, 64, 5000) {
+      tls::TlsReadResult::Eof => ()
+      tls::TlsReadResult::Error(e) => match tls::tls_last_io_error(world, c, e) {
+        Some(io) if io.kind == ioerr::ErrorKind::UnexpectedEof => ()
+        _ => {
+          unsafe { c_diag_dump(3) }
+          return Err("fineof: unexpected error: " + e)
+        }
+      }
+      tls::TlsReadResult::Data(b) => {
+        unsafe { c_diag_dump(4) }
+        return Err("fineof: " + b.length().to_string() + " bytes after the last one")
+      }
+      tls::TlsReadResult::Timeout => {
+        unsafe { c_diag_dump(5) }
+        return Err("fineof: timed out waiting for EOF")
+      }
+      tls::TlsReadResult::Woken => {
+        unsafe { c_diag_dump(6) }
+        return Err("fineof: read unexpectedly woken")
+      }
+    }
+    let end_ms = (clock_monotonic_us() - t_end) / 1000L
+    if end_ms >= 2000L {
+      return Err("fineof: EOF took " + end_ms.to_string() + " ms (expected < 2000 ms)")
+    }
+    tls::tls_close(world, c)
+    let ms = (clock_monotonic_us() - t0) / 1000L
+    io_println(world, "duplex fineof: " + (pieces * piece.length()).to_string() + " bytes ok in " + ms.to_string() + " ms (eof " + end_ms.to_string() + " ms)")
+    return Ok(())
   }
   if mode == "torn" {
     let mut got = 0
@@ -1337,6 +1424,14 @@ fn duplex(world : World, port : Int, mode : String, pieces : Int) -> Result[Unit
     duplex_write(world, c, piece, pieces)?
     // The peer has no way left to say here that it has everything.
     let _ = io_read_line(world)
+  }
+  if mode == "lagfin" || mode == "readyfin" {
+    let ord = unsafe { c_check_defer_order(if mode == "readyfin" { 1 } else { 0 }) }
+    if ord != 0 {
+      unsafe { c_diag_dump(8) }
+      tls::tls_close(world, c)
+      return Err(mode + ": defer order check failed (" + ord.to_string() + ")")
+    }
   }
   tls::tls_close(world, c)
   let ms = (clock_monotonic_us() - t0) / 1000L
@@ -1587,6 +1682,15 @@ pub fn main(world : World) -> Int {
       Ok(_) => return 0
       Err(e) => {
         io_eprintln(world, "tls duplex FAILED: " + e)
+        return 1
+      }
+    }
+  }
+  if args.length() == 4 && args[1] == "hshalf" {
+    match hs_halfclose(world, parse_port(args[2]), parse_port(args[3])) {
+      Ok(_) => return 0
+      Err(e) => {
+        io_eprintln(world, "tls hshalf FAILED: " + e)
         return 1
       }
     }
