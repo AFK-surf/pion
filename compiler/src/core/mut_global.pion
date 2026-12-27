@@ -89,6 +89,15 @@ fn mg_is_shadowed(sh : Map[String, Int], name : String) -> Bool {
 }
 
 ///|
+/// `sh` as the call of `f` at `sp` sees it, which looks past a local variable of that name that is no function.
+fn mg_callee_sh(tc : TypeChecker, f : Expr, sp : Span, sh : Map[String, Int]) -> Map[String, Int] {
+  match f {
+    EIdent(n, _) if mg_is_shadowed(sh, n) && rm_contains(tc.resolved_method_calls, sp, RM_TAG_CALL_NONLOCAL) => Map([])
+    _ => sh
+  }
+}
+
+///|
 // Keep pattern-binding walks in sync across `mg_pat_collect_names`,
 // `mg_ro_push_pat`, and `mg_shadow_buf_push_pat`.
 fn mg_pat_collect_names(p : Pattern, out : Array[String]) -> Unit {
@@ -1251,14 +1260,34 @@ fn mg_resolve_method_key(
 }
 
 ///|
+/// Whether the call at `sp` runs a trait method of a type parameter, whatever else has the name before its `::`.
+fn mg_is_tparam_call(tc : TypeChecker, sp : Span) -> Bool {
+  tc.tparam_trait_calls.length() > 0 && tc.tparam_trait_calls.contains(span_idx_lookup_base(tc.span_idx, sp))
+}
+
+///|
+/// What `pkg::mem` is in the package `ip`: `c` a `let`, `f` a function, or `""`. Both can have the name: a call runs the
+/// function, and passes over a `let` that is none; a value is the `let`.
+fn mg_import_kind(ip : ImportedPkg, mem : String, called : Bool) -> String {
+  let is_fn = ip.tc.fns.contains(mem) || ip.tc.extern_fns.contains(mem)
+  match ip.tc.consts.get(mem) {
+    Some(t) if !called || (!is_fn && t is TFn(_, _)) => "c"
+    _ => if is_fn { "f" } else { "" }
+  }
+}
+
+///|
+/// The declared function that `callee` names, called at `sp` or, without it, as a value.
 fn mg_resolve_call_fn_info(
   tc : TypeChecker,
   callee : Expr,
   sh : Map[String, Int],
+  sp~ : Option[Span] = None,
 ) -> Option[(String, String, FnInfo)] {
+  let sh = match sp { Some(sp) => mg_callee_sh(tc, callee, sp, sh); None => sh }
   match callee {
     EIdent(name, _) =>
-    if mg_is_shadowed(sh, name) {
+    if mg_is_shadowed(sh, name) || (if sp is None { tc.consts.contains(name) } else { !call_is_decl(tc, name) }) {
       None
     } else {
       match tc.fns.get(name) {
@@ -1266,14 +1295,13 @@ fn mg_resolve_call_fn_info(
         None => None
       }
     }
-    EPath(qual, mem, _) =>
-    match mg_resolve_pkg_alias(tc, qual) {
-      Some(ip) =>
-      match ip.tc.fns.get(mem) {
-        Some(fi) => Some((ip.name, "f:" + mem, fi))
-        None => None
+    EPath(_, _, _) if sp is Some(sp) && mg_is_tparam_call(tc, sp) => None
+    EPath(qual, mem, _) => {
+      if mg_resolve_pkg_alias(tc, qual) is Some(ip) {
+        let kind = mg_import_kind(ip, mem, sp is Some(_))
+        if kind != "" { return match ip.tc.fns.get(mem) { Some(fi) if kind == "f" => Some((ip.name, "f:" + mem, fi)); _ => None } }
       }
-      None => mg_resolve_method_key(tc, qual + "::" + mem)
+      mg_resolve_method_key(tc, qual + "::" + mem)
     }
     _ => None
   }
@@ -1479,7 +1507,7 @@ fn mg_add_call_default_edges(
   edges : Array[String],
   for_summary : Bool,
 ) -> Unit {
-  match mg_resolve_call_fn_info(tc, callee, sh) {
+  match mg_resolve_call_fn_info(tc, callee, sh, sp=Some(sp)) {
     Some((pkg_name, fn_key, fi)) =>
     mg_add_resolved_fn_default_edges(tc, pkg_name, fn_key, fi, args, sp, 0, edges, for_summary)
     None => ()
@@ -1584,7 +1612,7 @@ fn mg_add_call_targ_edges(
   edges : Array[String],
   for_summary : Bool,
 ) -> Unit {
-  match mg_resolve_call_fn_info(tc, callee, sh) {
+  match mg_resolve_call_fn_info(tc, callee, sh, sp=Some(sp)) {
     Some((pkg_name, fn_key, fi)) =>
     mg_add_resolved_fn_targ_edges(tc, pkg_name, fn_key, fi, sp, edges, for_summary)
     None =>
@@ -1683,65 +1711,35 @@ fn mg_find_first_tainted_edge(
 }
 
 ///|
-let MG_TOP_CONST : Int = 1
-
-///|
-let MG_TOP_FN : Int = 2
-
-///|
-let MG_TOP_FN_META : Int = 4
-
-///|
+/// What a top-level name is, read as a value and called: a `let` (`c:`), a function (`f:`), or nothing
+/// that matters.
 struct MgTopDef {
-  bits : Int
-  c_key : String
-  f_key : String
+  value : String
+  called : String
+  /// The function has type parameters or default values.
+  meta : Bool
 }
 
 ///|
 fn mg_build_top_defs(tc : TypeChecker) -> Map[String, MgTopDef] {
   let out : Map[String, MgTopDef] = Map([])
-  let ckeys = tc.consts.keys()
-  let mut ci = 0
-  while ci < ckeys.length() {
-    let nm = ckeys[ci]
-    out.set(nm, MgTopDef::{ bits: MG_TOP_CONST, c_key: "c:" + nm, f_key: "" })
-    ci = ci + 1
+  for nm in tc.consts.keys() {
+    let key = "c:" + nm
+    out.set(nm, MgTopDef::{ value: key, called: if call_is_let(tc, nm) { key } else { "" }, meta: false })
   }
-  let fkeys = tc.fns.keys()
-  let mut fi = 0
-  while fi < fkeys.length() {
-    let nm = fkeys[fi]
-    let fbits = match tc.fns.get(nm) {
-      Some(info) =>
-      if info.decl.type_params.length() > 0 || info.has_default {
-        MG_TOP_FN | MG_TOP_FN_META
-      } else {
-        MG_TOP_FN
-      }
-      None => MG_TOP_FN
-    }
+  let add = fn(nm : String, meta : Bool) -> Unit {
+    let key = "f:" + nm
+    let called = if call_is_decl(tc, nm) { key } else { "" }
     match out.get(nm) {
-      Some(prev) =>
-      out.set(nm, MgTopDef::{ bits: prev.bits | fbits, c_key: prev.c_key, f_key: "f:" + nm })
-      None => out.set(nm, MgTopDef::{ bits: fbits, c_key: "", f_key: "f:" + nm })
+      Some(d) => if d.called == "" { out.set(nm, MgTopDef::{ ..d, called, meta }) }
+      None => out.set(nm, MgTopDef::{ value: key, called, meta })
     }
-    fi = fi + 1
   }
-  let efkeys = tc.extern_fns.keys()
-  let mut efi = 0
-  while efi < efkeys.length() {
-    let nm = efkeys[efi]
-    match tc.extern_fns.get(nm) {
-      Some(einfo) if einfo.decl.has_body || uc_c_callback(einfo) =>
-        match out.get(nm) {
-          Some(prev) =>
-            out.set(nm, MgTopDef::{ bits: prev.bits | MG_TOP_FN, c_key: prev.c_key, f_key: "f:" + nm })
-          None => out.set(nm, MgTopDef::{ bits: MG_TOP_FN, c_key: "", f_key: "f:" + nm })
-        }
-      _ => ()
-    }
-    efi = efi + 1
+  for nm in tc.fns.keys() {
+    if tc.fns.get(nm) is Some(info) { add(nm, info.decl.type_params.length() > 0 || info.has_default) }
+  }
+  for nm in tc.extern_fns.keys() {
+    if tc.extern_fns.get(nm) is Some(ei) && (ei.decl.has_body || uc_c_callback(ei)) { add(nm, false) }
   }
   out
 }
@@ -1835,38 +1833,29 @@ fn mg_shadow_buf_new(tc : TypeChecker, top_defs : Map[String, MgTopDef]) -> MgSh
 }
 
 ///|
-fn mg_path_edges(tc : TypeChecker, sb : MgShadowBuf, qual : String, mem : String) -> Array[String] {
-  let key = qual + "\n" + mem
+/// The keys of what `qual::mem` is, read as a value or `called`: of an import first, then of a type.
+fn mg_path_keys(tc : TypeChecker, qual : String, mem : String, called : Bool) -> Array[String] {
+  let keys : Array[String] = []
+  if mg_resolve_pkg_alias(tc, qual) is Some(ip) {
+    let kind = mg_import_kind(ip, mem, called)
+    if kind != "" { keys.push("ext:" + ip.name + ":" + kind + ":" + mem); return keys }
+  }
+  let (p1, ty_part) = mg_split_first_qual(qual)
+  if p1.length() > 0 && ty_part.length() > 0 && mg_resolve_pkg_alias(tc, p1) is Some(ip) {
+    keys.push("ext:" + ip.name + ":m:" + ty_part + "::" + mem)
+    keys.push("ext:" + ip.name + ":i:" + ty_part + "::" + mem)
+  }
+  let own = tc.structs.contains(qual) || tc.enums.contains(qual)
+  if own || tc.methods.contains(qual + "::" + mem) { keys.push("m:" + qual + "::" + mem) }
+  if own || (!tc_is_builtin_static_path(tc, qual, mem) && tc_impl_method_kind(tc, qual, mem) != 0) { keys.push("i:" + qual + "::" + mem) }
+  keys
+}
+
+///|
+fn mg_path_edges(tc : TypeChecker, sb : MgShadowBuf, qual : String, mem : String, called : Bool) -> Array[String] {
+  let key = qual + (if called { "\n(" } else { "\n" }) + mem
   if sb.path_cache.get(key) is Some(hit) { return hit }
-  let edges : Array[String] = []
-  match mg_resolve_pkg_alias(tc, qual) {
-    Some(ip) => {
-      edges.push("ext:" + ip.name + ":c:" + mem)
-      edges.push("ext:" + ip.name + ":f:" + mem)
-    }
-    None => {
-      let (p1, ty_part) = mg_split_first_qual(qual)
-      if p1.length() > 0 && ty_part.length() > 0 {
-        match mg_resolve_pkg_alias(tc, p1) {
-          Some(ip) => {
-            edges.push("ext:" + ip.name + ":m:" + ty_part + "::" + mem)
-            edges.push("ext:" + ip.name + ":i:" + ty_part + "::" + mem)
-          }
-          None => ()
-        }
-      }
-      if tc.structs.contains(qual) || tc.enums.contains(qual) {
-        edges.push("m:" + qual + "::" + mem)
-        edges.push("i:" + qual + "::" + mem)
-      }
-    }
-  }
-  if tc.methods.contains(qual + "::" + mem) && !edges.contains("m:" + qual + "::" + mem) {
-    edges.push("m:" + qual + "::" + mem)
-  }
-  if !tc_is_builtin_static_path(tc, qual, mem) && tc_impl_method_kind(tc, qual, mem) != 0 && !edges.contains("i:" + qual + "::" + mem) {
-    edges.push("i:" + qual + "::" + mem)
-  }
+  let edges = mg_path_keys(tc, qual, mem, called)
   sb.path_cache.set(key, edges)
   edges
 }
@@ -2025,19 +2014,14 @@ fn mg_collect_edges_expr(
       match sb.top_defs.get(name) {
         Some(td) =>
         if sh.length() == 0 || !mg_is_shadowed(sh, name) {
-          if (td.bits & MG_TOP_CONST) != 0 {
-            edges.push(td.c_key)
-          }
-          if (td.bits & MG_TOP_FN) != 0 {
-            edges.push(td.f_key)
-          }
-          if (td.bits & MG_TOP_FN_META) != 0 { mg_collect_fn_val(tc, e, sb, edges) }
+          edges.push(td.value)
+          if td.meta { mg_collect_fn_val(tc, e, sb, edges) }
         }
         None => ()
       }
     }
     EPath(qual, mem, _) => {
-      for edge in mg_path_edges(tc, sb, qual, mem) { edges.push(edge) }
+      for edge in mg_path_edges(tc, sb, qual, mem, false) { edges.push(edge) }
       mg_collect_fn_val(tc, e, sb, edges)
     }
     ECall(callee, args, sp) => {
@@ -2051,16 +2035,11 @@ fn mg_collect_edges_expr(
           let mut fn_key = ""
           match sb.top_defs.get(name) {
             Some(td) =>
-            if sh.length() == 0 || !mg_is_shadowed(sh, name) || rm_contains(tc.resolved_method_calls, sp, RM_TAG_CALL_NONLOCAL) {
-              if (td.bits & MG_TOP_CONST) != 0 {
-                edges.push(td.c_key)
-              }
-              if (td.bits & MG_TOP_FN) != 0 {
-                edges.push(td.f_key)
-              }
-              if (td.bits & MG_TOP_FN_META) != 0 {
+            if td.called != "" && (sh.length() == 0 || !mg_is_shadowed(mg_callee_sh(tc, callee, sp, sh), name)) {
+              edges.push(td.called)
+              if td.meta {
                 need_fn_meta = true
-                fn_key = td.f_key
+                fn_key = td.called
               }
             }
             None => ()
@@ -2091,10 +2070,13 @@ fn mg_collect_edges_expr(
           }
         }
         _ => {
-          mg_collect_edges_expr(tc, callee, sb, edges, unchecked_file)
-          // Static trait method call `T::m(...)` / `Type::m(...)`.
-          if callee is EPath(_, _, _) {
-            mg_add_method_edges(tc, sp, "", edges, false)
+          match callee {
+            EPath(qual, mem, _) => {
+              if !mg_is_tparam_call(tc, sp) { for edge in mg_path_edges(tc, sb, qual, mem, true) { edges.push(edge) } }
+              // Static trait method call `T::m(...)` / `Type::m(...)`.
+              mg_add_method_edges(tc, sp, "", edges, false)
+            }
+            _ => mg_collect_edges_expr(tc, callee, sb, edges, unchecked_file)
           }
           let need_targs = tc.call_type_args.length() > 0
           let need_def = tc.has_any_default_param
@@ -2104,7 +2086,7 @@ fn mg_collect_edges_expr(
             let targs_opt = if need_targs && base >= 0L { tc.call_type_args.get(base) } else { None }
             let has_targs = targs_opt is Some(_)
             if has_targs || need_def {
-              match mg_resolve_call_fn_info(tc, callee, sh) {
+              match mg_resolve_call_fn_info(tc, callee, sh, sp=Some(sp)) {
                 Some((pkg_name, fn_key, fi)) => {
                   match targs_opt {
                     Some(targs) if fi.decl.type_params.length() > 0 => {
@@ -2623,48 +2605,13 @@ fn mg_find_taint_in_expr(
     } else if into > 0 {
       mg_find_named(tc, e, sh, tainted, tainted_locals)
     } else {
-      match mg_find_symbol(tainted, "c:" + name, sp) {
-        Some(hit) => Some(hit)
-        None => match mg_find_symbol(tainted, "f:" + name, sp) { None => mg_find_fn_val(tc, e, sh, tainted); hit => hit }
-      }
+      let key = (if tc.consts.contains(name) { "c:" } else { "f:" }) + name
+      match mg_find_symbol(tainted, key, sp) { None => mg_find_fn_val(tc, e, sh, tainted); hit => hit }
     }
     EPath(_, _, _) if tainted.tls_only && deferred => None
     EPath(_, _, _) if into > 0 => mg_find_named(tc, e, sh, tainted, tainted_locals)
     EPath(qual, mem, sp) =>
-    match mg_resolve_pkg_alias(tc, qual) {
-      Some(ip) =>
-      match mg_find_symbol(tainted, "ext:" + ip.name + ":c:" + mem, sp) {
-        Some(hit) => Some(hit)
-        None =>
-          match mg_find_symbol(tainted, "ext:" + ip.name + ":f:" + mem, sp) {
-            None if tc.methods.contains(qual + "::" + mem) => mg_find_symbol(tainted, "m:" + qual + "::" + mem, sp)
-            None => mg_find_fn_val(tc, e, sh, tainted)
-            hit => hit
-          }
-      }
-      None => {
-        let (p1, ty_part) = mg_split_first_qual(qual)
-        if p1.length() > 0 && ty_part.length() > 0 {
-          match mg_resolve_pkg_alias(tc, p1) {
-            Some(ip) => {
-              match mg_find_symbol(tainted, "ext:" + ip.name + ":m:" + ty_part + "::" + mem, sp) {
-                Some(hit) => return Some(hit)
-                None => ()
-              }
-              match mg_find_symbol(tainted, "ext:" + ip.name + ":i:" + ty_part + "::" + mem, sp) {
-                Some(hit) => return Some(hit)
-                None => ()
-              }
-            }
-            None => ()
-          }
-        }
-        match mg_find_symbol(tainted, "m:" + qual + "::" + mem, sp) {
-          Some(hit) => Some(hit)
-          None => match mg_find_symbol(tainted, "i:" + qual + "::" + mem, sp) { None => mg_find_fn_val(tc, e, sh, tainted); hit => hit }
-        }
-      }
-    }
+    match mg_find_first_tainted_edge(mg_path_keys(tc, qual, mem, false), tainted, sp) { None => mg_find_fn_val(tc, e, sh, tainted); hit => hit }
     ECall(_, args, _) => {
       let judged = if deferred && !tainted.tls_only { None } else { mg_lock_judged(tc, e) }
       if judged == Some(true) { return None }
@@ -3024,12 +2971,22 @@ fn mg_find_run(
 }
 
 ///|
+/// The keys of the declared function, or the top-level `let`, that the call of the name `f` at `sp` runs.
+fn mg_called_keys(tc : TypeChecker, f : Expr, sp : Span) -> Array[String] {
+  match f {
+    EIdent(n, _) => if call_is_let(tc, n) { ["c:" + n] } else if call_is_decl(tc, n) { ["f:" + n] } else { [] }
+    EPath(q, m, _) if !mg_is_tparam_call(tc, sp) => mg_path_keys(tc, q, m, true)
+    _ => []
+  }
+}
+
+///|
 /// Where the function that the call `e` runs leads to `tainted`, which is what it can share of such
 /// state by what it is given and returns: itself, a method of a type argument, or a default value.
 fn mg_find_callee(
   tc : TypeChecker, e : Expr, sh : Map[String, Int], tainted : MgTaint, tl : MgLocals, deferred : Bool,
 ) -> Option[(String, Span)] {
-  if e is ECall(f, _, _) {
+  if e is ECall(f, _, sp) && mg_calls_value(tc, f, sp, sh) {
     match mg_find_taint_in_expr(tc, f, sh, tainted, tl, deferred || !tainted.tls_only, as_callee=true) {
       Some(hit) => return Some(hit)
       None => ()
@@ -3039,6 +2996,7 @@ fn mg_find_callee(
   let extra : Array[String] = []
   match e {
     ECall(f, args, sp) => {
+      if !mg_calls_value(tc, f, sp, sh) && mg_find_first_tainted_edge(mg_called_keys(tc, f, sp), tainted, expr_span(f)) is Some(hit) { return Some(hit) }
       if f is EPath(_, _, _) { mg_add_method_edges(tc, sp, "", extra, false) }
       mg_add_call_targ_edges(tc, f, sh, sp, extra, false)
       mg_add_call_default_edges(tc, f, sh, args, sp, extra, false)
@@ -3097,8 +3055,8 @@ fn mg_enter_is(
 
 ///|
 /// Whether the called `f` is a function value: one that was given, or has something that was.
-fn mg_calls_value(f : Expr, sh : Map[String, Int]) -> Bool {
-  match f { EIdent(n, _) => mg_is_shadowed(sh, n); EPath(_, _, _) => false; _ => true }
+fn mg_calls_value(tc : TypeChecker, f : Expr, sp : Span, sh : Map[String, Int]) -> Bool {
+  match f { EIdent(n, _) => mg_is_shadowed(mg_callee_sh(tc, f, sp, sh), n); EPath(_, _, _) => false; _ => true }
 }
 
 ///|
@@ -3110,7 +3068,7 @@ fn mg_may_be_given(tc : TypeChecker, e : Expr, sh : Map[String, Int]) -> Bool {
     EIdent(n, _) => mg_is_shadowed(sh, n)
     EPath(_, _, _) => false
     EArrayLit(xs, _) | ETuple(xs, _) | EDotVariant(_, xs, _) => any(xs)
-    ECall(f, xs, _) => mg_calls_value(f, sh) || any(xs)
+    ECall(f, xs, sp) => mg_calls_value(tc, f, sp, sh) || any(xs)
     EMethodCall(o, _, xs, _) => mg_may_be_given(tc, o, sh) || any(xs)
     EStructLit(_, None, fs, _) => {
       for f in fs { if mg_may_be_given(tc, f.value, sh) { return true } }
@@ -3156,7 +3114,7 @@ fn mg_called_method(tc : TypeChecker, sp : Span) -> Option[(String, String, FnIn
 ///|
 /// The function that the call of `f` at `sp` runs. `Trait::m(x)` names a trait, not the function.
 fn mg_called_fn(tc : TypeChecker, f : Expr, sp : Span, sh : Map[String, Int]) -> Option[(String, String, FnInfo)] {
-  if f is EPath(_, _, _) && tc_settled_fn(tc, sp) is Some(hit) { Some(hit) } else { mg_resolve_call_fn_info(tc, f, sh) }
+  if f is EPath(_, _, _) && tc_settled_fn(tc, sp) is Some(hit) { Some(hit) } else { mg_resolve_call_fn_info(tc, f, sh, sp=Some(sp)) }
 }
 
 ///|
@@ -3199,7 +3157,7 @@ fn mg_find_share(
   let mut mine = false
   let mut theirs : Option[(String, Span)] = None
   // A function value that is called may put what it is given into what it has.
-  if e is ECall(f, _, _) && mg_calls_value(f, sh) {
+  if e is ECall(f, _, sp) && mg_calls_value(tc, f, sp, sh) {
     theirs = mg_leads_to(tc, f, sh, tainted, tl)
     mine = theirs is None
   }
@@ -3822,7 +3780,7 @@ fn mg_check_boundaries_expr(
         i = i + 1
       }
       if tc.mg_tp_obligs.length() > 0 {
-        mg_check_spawn_obligs(tc, mg_resolve_call_fn_info(tc, callee, sh), tc_call_type_args_get(tc, sp), Some((args, 0)), sp, tainted)
+        mg_check_spawn_obligs(tc, mg_resolve_call_fn_info(tc, callee, sh, sp=Some(sp)), tc_call_type_args_get(tc, sp), Some((args, 0)), sp, tainted)
       }
       if boundary_kind == 4 && args.length() >= 1 {
         mg_check_into_lock(tc, args[0], sh, tainted, tainted_locals, "`Mutex::new`")

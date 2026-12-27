@@ -30,9 +30,9 @@ let THREAD_MARK : String = "// @pion-fact "
 let EVERY_FN : String = "*"
 
 ///|
-/// Whether calling `q::m` builds a variant, resolved in the order
+/// Whether calling `q::m`, or reading it as a value, gives a variant, resolved in the order
 /// `check_call_expr` uses: a static method of an enum is not a constructor.
-fn path_is_variant_ctor(tc : TypeChecker, q : String, m : String, allow_transitive : Bool) -> Bool {
+fn path_is_variant_ctor(tc : TypeChecker, q : String, m : String, allow_transitive : Bool, called~ : Bool = true) -> Bool {
   if q == "Option" { return m == "Some" || m == "None" }
   if q == "Result" { return m == "Ok" || m == "Err" }
   if !tc_is_imported_pkg_alias(tc, q) && tc_enum_has_variant(tc, q, m) { return true }
@@ -45,8 +45,7 @@ fn path_is_variant_ctor(tc : TypeChecker, q : String, m : String, allow_transiti
   }
   match resolve_pkg_for_lookup(tc, q, allow_transitive) {
     Some(ipkg) =>
-      !ipkg.tc.fns.contains(m) && !ipkg.tc.extern_fns.contains(m) && !ipkg.tc.consts.contains(m) &&
-        ipkg.tc.variant_to_enum.contains(m)
+      ipkg.tc.variant_to_enum.contains(m) && mg_import_kind(ipkg, m, called) == ""
     None => false
   }
 }
@@ -482,7 +481,7 @@ fn agg_built(c : AggFresh, e : Expr, ty : Ty) -> Bool {
         !tc.consts.contains(n) && (match agg_variant_tys(tc, ty, n) { Some(ts) => ts.length() == 0; None => false })
       }
     EPath(q, m, _) =>
-      path_is_variant_ctor(tc, q, m, false) &&
+      path_is_variant_ctor(tc, q, m, false, called=false) &&
         (match agg_variant_tys(tc, ty, m) { Some(ts) => ts.length() == 0; None => false })
     EDotVariant(m, es, _) => match agg_variant_tys(tc, ty, m) { Some(ts) => agg_built_all(c, es, ts); None => false }
     EArrayLit(es, _) =>
@@ -624,14 +623,14 @@ fn agg_call_built(c : AggFresh, callee : Expr, args : Array[Expr], ty : Ty) -> B
   match callee {
     EIdent(n, _) => {
       if n == "StringBuilder" || n == "Map" { return builtin_alloc_is_fresh(tc, callee, args, ty) }
-      if c.names.contains(n) || tc.consts.contains(n) || tc.extern_fns.contains(n) { return false }
+      if c.names.contains(n) || call_is_let(tc, n) || tc.extern_fns.contains(n) { return false }
       match tc.fns.get(n) {
-        Some(fi) => {
+        Some(fi) if call_is_decl(tc, n) => {
           for a in args { c.rest.push(a) }
           if c.wide is Some(_) && !(fi.ret_ty is TNever) { return match uc_fn(tc, n) { Some(cal) => agg_callee_fresh(c, cal, ty); None => false } }
           return fi.ret_ty is TNever || (ty_to_string(fi.ret_ty) == ty_to_string(ty) && fn_returns_fresh(tc, n))
         }
-        None => ()
+        _ => ()
       }
       if n == "panic" || n == "abort" {
         for a in args { c.rest.push(a) }
@@ -640,6 +639,8 @@ fn agg_call_built(c : AggFresh, callee : Expr, args : Array[Expr], ty : Ty) -> B
       match agg_variant_tys(tc, ty, n) { Some(ts) => agg_built_all(c, args, ts); None => false }
     }
     EPath(q, m, _) => {
+      // Fact `r` is asked for functions without type parameters only.
+      if c.wide is Some(t) && str_arr_contains(t.b.fi.decl.type_params, q) { return false }
       if path_is_variant_ctor(tc, q, m, false) {
         return match agg_variant_tys(tc, ty, m) { Some(ts) => agg_built_all(c, args, ts); None => false }
       }
@@ -659,7 +660,7 @@ fn builtin_alloc_is_fresh(tc : TypeChecker, callee : Expr, args : Array[Expr], t
     EIdent("StringBuilder", _) => ty is TStringBuilder
     EIdent("Map", _) =>
       ty is TMap(_, _) && args.length() == 1 && (match args[0] { EArrayLit(es, _) => es.length() == 0; _ => false })
-    EPath(q, m, _) if !tc_is_imported_pkg_alias(tc, q) =>
+    EPath(q, m, _) =>
       match ty {
         TBytes => q == "Bytes" && m == "new"
         TStringBuilder => q == "StringBuilder" && (m == "new" || m == "with_capacity")
@@ -749,7 +750,7 @@ fn fn_relays_payload(tc : TypeChecker, name : String) -> Bool {
 ///|
 fn agg_diverges(tc : TypeChecker, e : Expr) -> Bool {
   match e {
-    ECall(EIdent(n, _), _, _) => (n == "panic" || n == "abort") && !tc.fns.contains(n)
+    ECall(EIdent(n, _), _, _) => (n == "panic" || n == "abort") && call_is_builtin(tc, n)
     EBlock(stmts, _) if stmts.length() == 1 => match stmts[0] { SExpr(x, _) => agg_diverges(tc, x); _ => false }
     _ => false
   }

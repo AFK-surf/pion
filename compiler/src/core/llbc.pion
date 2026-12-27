@@ -1675,16 +1675,12 @@ fn lb_expr(b : LB, e : Expr) -> LExpr {
       match lb_resolved_ctor(b, ty, m, sp) {
         Some(ek) => LCtor(ek, m, [], ty)
         None =>
-          match lb_const_item(b, q, m) {
+          match lb_named_value(b, q, m, ty, sp) {
             Some(r) => r
-            None =>
-              match lb_fn_ref_as_closure(b, q, m, ty, sp) {
-                Some(clo) => clo
-                None => {
-                  lb_err(b, sp, "unsupported path `" + q + "::" + m + "`", q + "::" + m)
-                  l_unit()
-                }
-              }
+            None => {
+              lb_err(b, sp, "unsupported path `" + q + "::" + m + "`", q + "::" + m)
+              l_unit()
+            }
           }
       }
     }
@@ -1875,16 +1871,21 @@ fn lb_ident(b : LB, n : String, e : Expr, sp : Span) -> LExpr {
     Some(ek) => return LCtor(ek, n, [], ty)
     None => ()
   }
-  match lb_const_item(b, "", n) {
+  match lb_named_value(b, "", n, ty, sp) {
     Some(r) => r
-    None =>
-      match lb_fn_ref_as_closure(b, "", n, ty, sp) {
-        Some(clo) => clo
-        None => {
-          lb_err(b, sp, "unsupported reference to `" + n + "`", n)
-          l_unit()
-        }
-      }
+    None => {
+      lb_err(b, sp, "unsupported reference to `" + n + "`", n)
+      l_unit()
+    }
+  }
+}
+
+///|
+/// What a top-level name (`f` or `pkg::f`) is as a value: the `let`, and only then the function.
+fn lb_named_value(b : LB, q : String, n : String, ty : Ty, sp : Span) -> Option[LExpr] {
+  match lb_const_item(b, q, n) {
+    None => lb_fn_ref_as_closure(b, q, n, ty, sp)
+    r => r
   }
 }
 
@@ -3226,9 +3227,9 @@ fn lb_call_user(
             b.type_subst = subst
             let want_fn = pir && (match slot_tys[k] { TFn(_, _) => true; _ => false })
             let direct = match d {
-              EIdent("None", _) if !param_bindings.contains("None") => Some(LCtor("Option", "None", [], slot_tys[k]))
-              EIdent(dn, dsp) if want_fn && dn != "None" && !param_bindings.contains(dn) => lb_fn_ref_as_closure(b, "", dn, slot_tys[k], dsp)
-              EPath(dq, dm, dsp) if want_fn => lb_fn_ref_as_closure(b, dq, dm, slot_tys[k], dsp)
+              EIdent("None", _) if !want_fn && !param_bindings.contains("None") && !def_tc.consts.contains("None") => Some(LCtor("Option", "None", [], slot_tys[k]))
+              EIdent(dn, dsp) if want_fn && !param_bindings.contains(dn) => lb_named_value(b, "", dn, slot_tys[k], dsp)
+              EPath(dq, dm, dsp) if want_fn => lb_named_value(b, dq, dm, slot_tys[k], dsp)
               _ => None
             }
             let dv0 = lb_refine_empty_init(match direct { Some(v) => v; None => lb_expr(b, d) }, slot_tys[k])
@@ -3376,6 +3377,7 @@ fn lb_call(b : LB, e : Expr) -> LExpr {
     return l_unit()
   }
   // Builtin statics and free builtins.
+  let is_builtin = target.length() == 0 || drv_l_starts_with(target, "builtin::")
   match callee {
     EPath(q, m, _) =>
       if (q == "Array" ||
@@ -3386,13 +3388,13 @@ fn lb_call(b : LB, e : Expr) -> LExpr {
         q == "Map" ||
         q == "Double" ||
         (pir &&
-          (q == "Float" || q == "Float32" || q == "Channel" || q == "Mutex" || q == "AtomicInt" || is_weak_static_path(q, m)))) &&
+          (q == "Float" || q == "Float32" || q == "Channel" || q == "Mutex" || q == "AtomicInt" || (is_weak_static_path(q, m) && tc_is_weak_builtin_name(b.tc, q))))) &&
         !b.tc.fns.contains(q + "::" + m) &&
-        (target.length() == 0 || drv_l_starts_with(target, "builtin::")) {
+        is_builtin {
         return lb_builtin_static(b, q, m, raw_args, ty, sp)
       }
     EIdent(n, _) =>
-      if !b.tc.fns.contains(n) && !b.tc.extern_fns.contains(n) {
+      if is_builtin && call_is_builtin(b.tc, n) {
         if n == "StringBuilder" {
           return LPure("Pion.StringBuilder.new", [], TStringBuilder)
         }
@@ -3487,9 +3489,6 @@ fn lb_call(b : LB, e : Expr) -> LExpr {
         }
         if n == "debug_assert" {
           b.has_debug_assert = true
-        }
-        let pir_user_callee = pir && lb_has_user_callee(b, n, target, is_nonlocal_call)
-        if n == "debug_assert" && !pir_user_callee {
           if pir {
             if b.g.pir_release {
               return l_unit()
@@ -3511,7 +3510,7 @@ fn lb_call(b : LB, e : Expr) -> LExpr {
           }
           return l_unit()
         }
-        if n == "assert" && !lb_has_user_callee(b, n, target, is_nonlocal_call) && !b.tc.variant_to_enum.contains(n) {
+        if n == "assert" {
           if raw_args.length() != 1 && raw_args.length() != 2 {
             lb_err(b, sp, "unsupported assert arity", "assert")
             return l_unit()
@@ -3558,7 +3557,7 @@ fn lb_call(b : LB, e : Expr) -> LExpr {
           lb_emit(b, LSIf(c, LBlock::{ stmts: [], tail: None }, else_blk, "", TUnit))
           return l_unit()
         }
-        if (n == "panic" || n == "abort") && !pir_user_callee {
+        if n == "panic" || n == "abort" {
           if pir {
             if raw_args.length() == 0 {
               lb_emit(b, LSPanic("panic", sp))
@@ -3583,11 +3582,11 @@ fn lb_call(b : LB, e : Expr) -> LExpr {
           lb_emit(b, LSPanic("panic", sp))
           return l_unit()
         }
-        if n == "ignore" && !pir_user_callee {
+        if n == "ignore" {
           for v in lb_exprs(b, raw_args) { lb_discard(b, v) }
           return l_unit()
         }
-        if pir && !pir_user_callee {
+        if pir {
           if n == "c_fn_ptr" && raw_args.length() >= 1 {
             let c_sym = match raw_args[0] {
               EIdent(tname, _) =>
@@ -3681,8 +3680,8 @@ fn lb_call(b : LB, e : Expr) -> LExpr {
   let ext : Option[(String, ExternFnInfo)] = match callee {
     EIdent(n, _) =>
       match b.tc.extern_fns.get(n) {
-        Some(ei) => Some((b.pkg, ei))
-        None =>
+        Some(ei) if !call_is_let(b.tc, n) => Some((b.pkg, ei))
+        _ =>
           if pir && q_prefix.length() > 0 {
             match lookup_imported_pkg_transitive(b.tc, q_prefix) {
               Some(ip) =>
@@ -3696,7 +3695,7 @@ fn lb_call(b : LB, e : Expr) -> LExpr {
             None
           }
       }
-    EPath(q, m, _) =>
+    EPath(q, m, _) if lb_tc_trait_at(b.tc, sp) == "" =>
       match resolve_alias_pkg(b.tc, q) {
         Some(ip) =>
           match ip.tc.extern_fns.get(m) {

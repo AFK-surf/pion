@@ -2098,22 +2098,9 @@ fn shift_rhs_ty_hint(tc : TypeChecker, env : Env, e : Expr) -> Option[Ty] {
     EUnary(_, x, _) => shift_rhs_ty_hint(tc, env, x)
     EAs(_, ty_e, _) => Some(resolve_type_expr(tc, ty_e, env.type_params))
     ECall(EIdent(fnm, _), _, _) =>
-      match env_lookup(env, fnm) {
-        Some(b) =>
-          match b.ty {
-            TFn(_, rty) => Some(rty)
-            _ => None
-          }
-        None =>
-          match tc.fns.get(fnm) {
-            Some(fi) =>
-              if fi.decl.type_params.length() == 0 {
-                Some(fi.ret_ty)
-              } else {
-                None
-              }
-            None => None
-          }
+      match (match env_lookup(env, fnm) { Some(b) if b.ty is TFn(_, _) => Some(b.ty); _ => tc.consts.get(fnm) }) {
+        Some(TFn(_, rty)) => Some(rty)
+        _ => match tc.fns.get(fnm) { Some(fi) if fi.decl.type_params.length() == 0 => Some(fi.ret_ty); _ => None }
       }
     EBinary(bop, l, r, _) =>
       if bop == "<<" || bop == ">>" {
@@ -2403,17 +2390,7 @@ fn qualify_imported_path(
   }
   match resolve_alias_pkg(ipkg.tc, qual) {
     Some(dep) => {
-      let dep_has_mem = if is_call {
-        dep.tc.fns.contains(mem) ||
-        dep.tc.extern_fns.contains(mem) ||
-        dep.tc.variant_to_enum.contains(mem)
-      } else {
-        dep.tc.consts.contains(mem) ||
-        dep.tc.fns.contains(mem) ||
-        dep.tc.extern_fns.contains(mem) ||
-        dep.tc.variant_to_enum.contains(mem)
-      }
-      if dep_has_mem {
+      if dep.tc.consts.contains(mem) || dep.tc.fns.contains(mem) || dep.tc.extern_fns.contains(mem) || dep.tc.variant_to_enum.contains(mem) {
         return EPath("@canon:" + dep.name, mem, sp)
       }
     }
@@ -2603,15 +2580,11 @@ fn qualify_imported_expr(
   match e {
     EIdent(name, sp) =>
       if !str_arr_contains(bound, name) &&
-        name != "Some" &&
-        name != "None" &&
-        name != "Ok" &&
-        name != "Err" &&
         (
           ipkg.tc.consts.contains(name) ||
           ipkg.tc.fns.contains(name) ||
           ipkg.tc.extern_fns.contains(name) ||
-          ipkg.tc.variant_to_enum.contains(name)
+          (ipkg.tc.variant_to_enum.contains(name) && name != "None" && !call_is_ctor(name))
         ) {
         EPath("@canon:" + ipkg.name, name, sp)
       } else {
@@ -2654,28 +2627,17 @@ fn qualify_imported_expr(
       }
     ECall(callee, args, sp) => {
       let qc = match callee {
-        EPath(qual, mem, psp) => qualify_imported_path(ipkg, qual, mem, psp, true)
+        // A type parameter comes before everything else of its name.
+        EPath(qual, mem, psp) =>
+          if str_arr_contains(tparams, qual) { callee } else { qualify_imported_path(ipkg, qual, mem, psp, true) }
         EIdent(cname, csp) => {
-          let is_pkg_const_fn = match ipkg.tc.consts.get(cname) {
-            Some(TFn(_, _)) => true
-            _ => false
+          let rm = ipkg.tc.resolved_method_calls
+          // What is left is a local variable, or the language's: also where the package has something else of that name.
+          let own = if rm_contains(rm, sp, RM_TAG_CTOR) { !call_is_ctor(cname) } else {
+            (call_is_let(ipkg.tc, cname) || call_is_decl(ipkg.tc, cname)) &&
+              (!str_arr_contains(bound, cname) || rm_contains(rm, sp, RM_TAG_CALL_PKG))
           }
-          let has_pkg_callable = ipkg.tc.fns.contains(cname) ||
-            ipkg.tc.extern_fns.contains(cname) ||
-            is_pkg_const_fn
-          if has_pkg_callable &&
-            (rm_contains(ipkg.tc.resolved_method_calls, sp, RM_TAG_CALL_PKG) ||
-              !str_arr_contains(bound, cname)) {
-            EPath("@canon:" + ipkg.name, cname, csp)
-          } else if rm_contains(ipkg.tc.resolved_method_calls, sp, RM_TAG_CTOR) &&
-            cname != "Some" &&
-            cname != "Ok" &&
-            cname != "Err" &&
-            ipkg.tc.variant_to_enum.contains(cname) {
-            EPath("@canon:" + ipkg.name, cname, csp)
-          } else {
-            qualify_imported_expr(ipkg, callee, bound, tparams)
-          }
+          if own { EPath("@canon:" + ipkg.name, cname, csp) } else { callee }
         }
         _ => qualify_imported_expr(ipkg, callee, bound, tparams)
       }
@@ -11517,7 +11479,7 @@ fn tc_resolve_c_fn_ptr(tc : TypeChecker, env : Env, target : Expr) -> Option[Ext
 fn tc_check_chan_via_head(tc : TypeChecker, env : Env, mname : String, fn_arg : Expr, ctx_arg : Expr, is_send : Bool) -> Unit {
   let want_sig = if is_send { "extern \"C\" fn(Int64, Ptr, Int64) -> Int64" } else { "extern \"C\" fn(Int64, Ptr, Ptr) -> Int64" }
   match fn_arg {
-    ECall(EIdent("c_fn_ptr", _), cargs, _) if !tc.fns.contains("c_fn_ptr") && env_lookup(env, "c_fn_ptr") is None && cargs.length() == 1 =>
+    ECall(EIdent("c_fn_ptr", _), cargs, _) if !call_is_local(env, "c_fn_ptr") && call_is_builtin(tc, "c_fn_ptr") && cargs.length() == 1 =>
       match tc_resolve_c_fn_ptr(tc, env, cargs[0]) {
         Some(ei) => {
           let arg2_ok = if is_send { ei.param_tys.length() == 3 && ei.param_tys[2] is TInt64 } else { ei.param_tys.length() == 3 && ei.param_tys[2] is TPtr }
