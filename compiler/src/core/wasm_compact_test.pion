@@ -225,170 +225,6 @@ test "wasm_compact_hot_reorder_sync_and_determinism" {
   wp_assert(elems.length() == 1 && elems[0] == ind_idx, "element table index matches reordered name")
 }
 
-///| Count occurrences of `call <fidx>` (0x10 <uleb(fidx)>) inside Code section (id=10).
-fn wp_count_direct_calls(bs : Bytes, target : Int) -> Int {
-  let mut cnt = 0
-  let mut p = 8
-  while p < bs.length() {
-    let (len, start) = wp_read_u32(bs, p + 1)
-    if bs[p].to_int() == 10 {
-      let end = start + len
-      let mut q = start
-      while q + 1 < end {
-        if bs[q].to_int() == 0x10 {
-          let (fidx, _) = wp_read_u32(bs, q + 1)
-          if fidx == target {
-            cnt = cnt + 1
-          }
-        }
-        q = q + 1
-      }
-    }
-    p = start + len
-  }
-  cnt
-}
-
-///|
-test "wasm_compact_drop_batch_plan_and_threshold" {
-  assert_eq(wasm_compact_plan_drops([], 3, 5, false, []), (false, false, false))
-  assert_eq(wasm_compact_plan_drops([3, 5, 5, 6, 11], 3, 5, false, []), (false, false, false))
-  assert_eq(wasm_compact_plan_drops([3, 5, 5, 6, 11], 3, 5, true, []), (false, false, false))
-  assert_eq(wasm_compact_plan_drops(Array::make(20, 4), 3, 5, false, []), (false, false, true))
-  assert_eq(wasm_compact_plan_drops(Array::make(24, 6), 3, 5, false, []), (true, false, true))
-  assert_eq(wasm_compact_plan_drops(Array::make(6, 4), 3, 5, false, []), (false, false, false))
-  assert_eq(wasm_compact_plan_drops(Array::make(20, 4), 3, 127, false, [100, 1]), (false, false, false))
-  let small_sb = StringBuilder::new()
-  small_sb.write_string("export function $drop_small(l %a, l %b) {\n@entry\n")
-  small_sb.write_string(" call $pion_rc_dec(l %a)\n call $pion_rc_dec(l %b)\n")
-  small_sb.write_string(" call $pion_rc_dec(l %a)\n call $pion_rc_dec(l %b)\n ret\n}\n")
-  let small_names = wp_read_name_map(emit_wasm_from_ssa_opts(small_sb.to_string(), true))
-  wp_assert(!small_names.contains("__pion_rtw2_drop2") && !small_names.contains("__pion_rtw2_drop3") &&
-    !small_names.contains("__pion_rtw2_drop4"), "small module skips dropN helpers")
-  let big_sb = StringBuilder::new()
-  big_sb.write_string("export function $drop_big(l %p0, l %p1, l %p2, l %p3) {\n@entry\n")
-  let mut i = 0
-  while i < 20 {
-    big_sb.write_string(" call $pion_rc_dec(l %p0)\n call $pion_rc_dec(l %p1)\n")
-    big_sb.write_string(" call $pion_rc_dec(l %p2)\n call $pion_rc_dec(l %p3)\n")
-    i = i + 1
-  }
-  big_sb.write_string(" %lv =l loadl %p0\n call $pion_rc_dec(l %p1)\n call $pion_rc_dec(l %lv)\n ret\n}\n")
-  let big_ssa = big_sb.to_string()
-  let big_named = emit_wasm_from_ssa_opts(big_ssa, true)
-  let big_names = wp_read_name_map(big_named)
-  let drop4_idx = match big_names.get("__pion_rtw2_drop4") { Some(k) => k; None => -1 }
-  wp_assert(drop4_idx >= 0, "large module emits __pion_rtw2_drop4")
-  assert_eq(wp_count_direct_calls(big_named, drop4_idx), 20)
-  let big_strip = emit_wasm_from_ssa_opts(big_ssa, false)
-  wp_assert(big_strip.length() > 8 && big_strip.length() < big_named.length(), "stripped smaller than named")
-  wp_assert(wp_count_direct_calls(big_strip, drop4_idx) == 20, "stripped keeps all 20 drop4 calls")
-}
-
-///| User-defined `__pion_rtw2_drop2` (e.g. via `--entry-symbol`) must never be targeted
-/// by drop batching, and `WASM_PROF_RC` must disable drop helper injection entirely.
-test "wasm_compact_drop_name_collision_and_prof_guard" {
-  let sb = StringBuilder::new()
-  sb.write_string("export function w $__pion_rtw2_drop2(w %argc, l %argv) {\n@entry\n ret 0\n}\n")
-  sb.write_string("export function $caller(l %a, l %b) {\n@entry\n")
-  sb.write_string(" call $pion_rc_dec(l %a)\n call $pion_rc_dec(l %b)\n")
-  sb.write_string(" ret\n}\n")
-  let ssa_small = sb.to_string()
-  let named_small = emit_wasm_from_ssa_opts(ssa_small, true)
-  let names_small = wp_read_name_map(named_small)
-  let user_d2 = match names_small.get("__pion_rtw2_drop2") { Some(k) => k; None => -1 }
-  wp_assert(user_d2 >= 0, "user __pion_rtw2_drop2 present")
-  assert_eq(wp_count_direct_calls(named_small, user_d2), 0)
-
-  let big_sb = StringBuilder::new()
-  big_sb.write_string("export function w $__pion_rtw2_drop2(w %argc, l %argv) {\n@entry\n ret 0\n}\n")
-  big_sb.write_string("export function $caller_big(l %a, l %b) {\n@entry\n")
-  let mut i = 0
-  while i < 32 {
-    big_sb.write_string(" call $pion_rc_dec(l %a)\n call $pion_rc_dec(l %b)\n %sep" + i.to_string() + " =w add 1, 2\n")
-    i = i + 1
-  }
-  big_sb.write_string(" ret\n}\n")
-  let ssa_big = big_sb.to_string()
-  let named_big = emit_wasm_from_ssa_opts(ssa_big, true)
-  let names_big = wp_read_name_map(named_big)
-  let user_d2_big = match names_big.get("__pion_rtw2_drop2") { Some(k) => k; None => -1 }
-  wp_assert(user_d2_big >= 0, "user __pion_rtw2_drop2 present in large module")
-  assert_eq(wp_count_direct_calls(named_big, user_d2_big), 0)
-
-  let prof_sb = StringBuilder::new()
-  prof_sb.write_string("export function $prof_big(l %p0, l %p1, l %p2, l %p3) {\n@entry\n")
-  let mut j = 0
-  while j < 20 {
-    prof_sb.write_string(" call $pion_rc_dec(l %p0)\n call $pion_rc_dec(l %p1)\n")
-    prof_sb.write_string(" call $pion_rc_dec(l %p2)\n call $pion_rc_dec(l %p3)\n")
-    j = j + 1
-  }
-  prof_sb.write_string(" ret\n}\n")
-  let prof_names = wp_read_name_map(emit_wasm_from_ssa_prof_flags(prof_sb.to_string(), true, WASM_PROF_RC, 0))
-  wp_assert(!prof_names.contains("__pion_rtw2_drop2") && !prof_names.contains("__pion_rtw2_drop3") &&
-    !prof_names.contains("__pion_rtw2_drop4"), "prof_rc disables dropN injection")
-}
-
-///| Pure forwarded `copy` chains safely batch into `drop2`, while non-copy `WASM_RF_FWD` stays unbatched.
-test "wasm_compact_pure_copy_fwd_batches_and_skips_non_copy_fwd" {
-  let sb = StringBuilder::new()
-  sb.write_string("export function $pure_copy(l %a, l %b) {\n@entry\n")
-  let mut i = 0
-  while i < 32 {
-    let id = i.to_string()
-    sb.write_string(" %x" + id + " =l copy %b\n")
-    sb.write_string(" call $pion_rc_dec(l %a)\n call $pion_rc_dec(l %x" + id + ")\n")
-    i = i + 1
-  }
-  sb.write_string(" %nc =l add %b, 0\n call $pion_rc_dec(l %a)\n call $pion_rc_dec(l %nc)\n")
-  sb.write_string(" ret\n}\n")
-  let named = emit_wasm_from_ssa_opts(sb.to_string(), true)
-  let names = wp_read_name_map(named)
-  let d2 = match names.get("__pion_rtw2_drop2") { Some(k) => k; None => -1 }
-  wp_assert(d2 >= 0, "pure copy FWD enables __pion_rtw2_drop2")
-  assert_eq(wp_count_direct_calls(named, d2), 32)
-}
-
-///| Drop helpers register after built-in runtime helpers so `pion_rc_inc` is never pushed past 127.
-test "wasm_compact_custom_imports_preserve_rc_inc_slot127" {
-  let sb = StringBuilder::new()
-  let mut i = 0
-  while i < 126 {
-    let id = i.to_string()
-    sb.write_string("# pion_wasm_import $imp" + id + " \"env\" \"f" + id + "\" () -> v\n")
-    i = i + 1
-  }
-  sb.write_string("export function $use_all(l %p0, l %p1, l %p2, l %p3) {\n@entry\n")
-  i = 0
-  while i < 126 {
-    sb.write_string(" call $imp" + i.to_string() + "()\n")
-    i = i + 1
-  }
-  i = 0
-  while i < 100 {
-    sb.write_string(" call $pion_rc_inc(l %p0)\n")
-    i = i + 1
-  }
-  i = 0
-  while i < 12 {
-    sb.write_string(" call $pion_rc_dec(l %p0)\n call $pion_rc_dec(l %p1)\n")
-    sb.write_string(" call $pion_rc_dec(l %p2)\n call $pion_rc_dec(l %p3)\n")
-    i = i + 1
-  }
-  sb.write_string(" ret\n}\n")
-  let named = emit_wasm_from_ssa_opts(sb.to_string(), true)
-  let names = wp_read_name_map(named)
-  let dec_idx = match names.get("pion_rc_dec") { Some(k) => k; None => -1 }
-  let inc_idx = match names.get("pion_rc_inc") { Some(k) => k; None => -1 }
-  wp_assert(dec_idx >= 0 && inc_idx > dec_idx, "rc_dec and rc_inc emitted in built-in order")
-  wp_assert(inc_idx == dec_idx + 1, "dropN never inserted between pion_rc_dec and pion_rc_inc")
-  match names.get("__pion_rtw2_drop4") {
-    Some(d4) => wp_assert(d4 > inc_idx, "drop4 registered strictly after pion_rc_inc")
-    None => ()
-  }
-}
-
 ///| Read function type indices from section 3 (in module defined-function order).
 fn wp_read_func_type_idxs(bs : Bytes) -> Array[Int] {
   let out : Array[Int] = []
@@ -455,7 +291,7 @@ test "wasm_compact_preserve_locality_and_promote_rtw2" {
     } else if i == 16492 {
       "__pion_rtw2_cold"
     } else if i == 16493 {
-      "__pion_rtw2_drop2"
+      "__pion_rtw2_exp"
     } else {
       "u" + i.to_string()
     }
@@ -489,7 +325,7 @@ test "wasm_compact_preserve_locality_and_promote_rtw2" {
   assert_eq(match defs.get("__pion_rtw2_arr_push_slow") { Some(k) => k; None => -1 }, cap1 + 1)
   // Cold and exported __pion_rtw2_* helpers stay unmoved.
   wp_assert(match defs.get("__pion_rtw2_cold") { Some(k) => k > 16384 - base; None => false }, "cold rtw2 stays")
-  wp_assert(match defs.get("__pion_rtw2_drop2") { Some(k) => k > 16384 - base; None => false }, "exported rtw2 stays")
+  wp_assert(match defs.get("__pion_rtw2_exp") { Some(k) => k > 16384 - base; None => false }, "exported rtw2 stays")
   // Every single ordinary user function strictly preserves its original relative order (u500 stays between u499 and u501).
   let mut prev = -1
   let mut u_idx = 0
@@ -530,17 +366,10 @@ fn wp_distinct_sig_params(k : Int, arity : Int) -> String {
   sb.to_string()
 }
 
-///| Pre-interning user sigs before dropN keeps the 128th distinct signature at typeidx 127.
+///| Pre-interning user sigs before rtw2 slot promotion keeps the 128th distinct signature at typeidx 127.
 test "wasm_compact_typeidx_boundary_127_preserved" {
   let probe_sb = StringBuilder::new()
-  probe_sb.write_string("export function $p(l %a, l %b, l %c, l %d) {\n@entry\n")
-  let mut i = 0
-  while i < 24 {
-    probe_sb.write_string(" call $pion_rc_dec(l %a)\n call $pion_rc_dec(l %b)\n")
-    probe_sb.write_string(" call $pion_rc_dec(l %c)\n call $pion_rc_dec(l %d)\n")
-    i = i + 1
-  }
-  probe_sb.write_string(" ret\n}\n")
+  probe_sb.write_string("export function $p(w %a) {\n@entry\n ret\n}\n")
   let probe_bs = emit_wasm_from_ssa_opts(probe_sb.to_string(), true)
   let probe_names = wp_read_name_map(probe_bs)
   let probe_types = wp_read_func_type_idxs(probe_bs)
@@ -555,30 +384,24 @@ test "wasm_compact_typeidx_boundary_127_preserved" {
     pi = start + len
   }
   let mut max_pre = -1
-  let p_drop4 = match probe_names.get("__pion_rtw2_drop4") { Some(k) => k; None => -1 }
-  wp_assert(p_drop4 >= p_imps, "probe emitted drop4")
   let p_user = match probe_names.get("p") { Some(k) => k; None => -1 }
+  wp_assert(p_user >= p_imps, "probe emitted user func")
   let mut ti = 0
   while ti < p_user - p_imps {
-    if ti != p_drop4 - p_imps && probe_types[ti] > max_pre { max_pre = probe_types[ti] }
+    if probe_types[ti] > max_pre { max_pre = probe_types[ti] }
     ti = ti + 1
   }
   let base_types = max_pre + 1
   let need_before = 127 - base_types
   wp_assert(need_before > 0 && need_before < 128, "reasonable base_types")
   let sb = StringBuilder::new()
-  // 5-param host guarantees drop4's (l,l,l,l)->v signature is brand new.
-  sb.write_string("export function $drop_host(l %a, l %b, l %c, l %d, w %e) {\n@entry\n")
-  i = 0
-  while i < 24 {
-    sb.write_string(" call $pion_rc_dec(l %a)\n call $pion_rc_dec(l %b)\n")
-    sb.write_string(" call $pion_rc_dec(l %c)\n call $pion_rc_dec(l %d)\n")
-    i = i + 1
-  }
-  sb.write_string(" ret\n}\n")
-  i = 0
-  while i < need_before - 1 {
-    sb.write_string("export function $sig" + i.to_string() + "(" + wp_distinct_sig_params(i, 8) + ") {\n@entry\n ret\n}\n")
+  let mut i = 0
+  while i < need_before {
+    sb.write_string("export function $sig" + i.to_string() + "(" + wp_distinct_sig_params(i, 8) + ") {\n@entry\n")
+    if i < 40 {
+      sb.write_string(" call $__pion_rtw2_hot_sig(w 0, w 0, w 0, w 0, w 0, w 0, w 0, w 0, w 0, w 0)\n")
+    }
+    sb.write_string(" ret\n}\n")
     i = i + 1
   }
   let target_params = wp_distinct_sig_params(0, 9)
@@ -587,6 +410,8 @@ test "wasm_compact_typeidx_boundary_127_preserved" {
     sb.write_string("export function $t" + i.to_string() + "(" + target_params + ") {\n@entry\n ret\n}\n")
     i = i + 1
   }
+  // Unique 10-param internal helper promoted into slot < 128 must not push t* past typeidx 127.
+  sb.write_string("function $__pion_rtw2_hot_sig(" + wp_distinct_sig_params(0, 10) + ") {\n@entry\n ret\n}\n")
   let out = emit_wasm_from_ssa_opts(sb.to_string(), true)
   let onames = wp_read_name_map(out)
   let otypes = wp_read_func_type_idxs(out)
@@ -600,9 +425,9 @@ test "wasm_compact_typeidx_boundary_127_preserved" {
     }
     pi = start + len
   }
-  let d4 = match onames.get("__pion_rtw2_drop4") { Some(k) => k; None => -1 }
-  wp_assert(d4 >= oimps, "drop4 emitted in boundary test")
-  assert_eq(otypes[d4 - oimps], 128)
+  let hidx = match onames.get("__pion_rtw2_hot_sig") { Some(k) => k; None => -1 }
+  wp_assert(hidx >= oimps && hidx < 128, "hot rtw2 helper promoted into 1-byte zone")
+  assert_eq(otypes[hidx - oimps], 128)
   i = 0
   while i < 100 {
     let tf = match onames.get("t" + i.to_string()) { Some(k) => k; None => -1 }
