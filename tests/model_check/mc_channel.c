@@ -1,7 +1,10 @@
-#if defined(MC_HANDOFF) || defined(MC_EXPIRE)
+#if defined(MC_REPARK) || defined(MC_LOOK_TIMEOUT) || defined(MC_LOOK_CLOSE)
+#define MC_LOOK
+#endif
+#if defined(MC_LOOK) || defined(MC_HANDOFF) || defined(MC_EXPIRE)
 #define PION_CHAN_TEST_GAPS
 #endif
-#ifdef MC_EXPIRE
+#if defined(MC_LOOK_TIMEOUT) || defined(MC_EXPIRE)
 static _Thread_local int clock_us;
 #define PION_CHAN_NOW() clock_us
 #endif
@@ -85,21 +88,16 @@ static void *send_one(void *arg) {
     return NULL;
 }
 
-#if defined(MC_HANDOFF) || defined(MC_EXPIRE)
+#ifdef PION_CHAN_TEST_GAPS
 static _Atomic int ready;
-#ifdef MC_HANDOFF
-static _Atomic int resume;
-#else
 static int result;
+#ifndef MC_EXPIRE
+static _Atomic int resume;
+static int parks;
 #endif
 
 void pion_test_chan_gap(int at) {
-#ifdef MC_HANDOFF
-    if (at == CHAN_BEFORE_PARK) {
-        ready = 1;
-        while (!resume) {}
-    }
-#else
+#ifdef MC_EXPIRE
     /* An early wake leaves half a millisecond for the second wait. */
     if (at == CHAN_BEFORE_PARK) {
         assert(clock_us < 1000);
@@ -109,18 +107,49 @@ void pion_test_chan_gap(int at) {
         assert(clock_us == 1000);
         ready = 1;
     }
+#else
+    if (at == CHAN_BEFORE_PARK) {
+        ready = ++parks;
+#ifdef MC_LOOK_TIMEOUT
+        if (parks > 2) {
+            /* An early return at 1999 us leaves one microsecond. */
+            assert(parks <= 4);
+            clock_us = parks == 3 ? 1999 : 2000;
+            return;
+        }
+        while (resume < parks) {}
+#else
+        if (parks == 1) while (!resume) {}
+#endif
+    }
+#ifdef MC_LOOK_TIMEOUT
+    /* Include time outside the OS wait, even if got was already set. */
+    if (at == CHAN_RETURNING && parks <= 2) clock_us += parks == 1 ? 1250 : 500;
+    if (at == CHAN_TIMED_OUT) assert(clock_us == 2000);
+#endif
 #endif
 }
 
 static void *recv_one(void *arg) {
     mc_worker((uintptr_t)arg);
     int64_t v = -1;
-#ifdef MC_HANDOFF
-    assert(pion_chan_recv(chan, &v) == 1 && v == 1);
-#else
+#ifdef MC_EXPIRE
     result = pion_chan_recv_timeout(chan, 1, &v);
     assert(result == -1 || result == MC_EXPIRE);
     assert(v == (result == 1 ? 1 : -1));
+#elif defined(MC_LOOK_TIMEOUT)
+    result = pion_chan_recv_timeout(chan, 2, &v);
+    assert(result == -1 && v == -1 && parks == 4 && clock_us == 2000);
+#else
+    result = pion_chan_recv(chan, &v);
+#ifdef MC_REPARK
+    assert(result == 1 && v == 2);
+#elif defined(MC_LOOK_CLOSE)
+    assert(result == 0 || result == 1);
+    assert(v == (result ? 1 : -1));
+#else
+    assert(result == 1 && v == 1);
+#endif
 #endif
     mc_thread_cleanup();
     return NULL;
@@ -154,19 +183,16 @@ int main(void) {
     assert(pion_chan_recv(chan, &v) == 1 && v == 1);
     mc_join(a);
     pion_chan_close(chan);
-#elif defined(MC_HANDOFF) || defined(MC_EXPIRE)
+#elif defined(PION_CHAN_TEST_GAPS)
+#ifdef MC_LOOK
+    chan = pion_chan_new(2, 0); /* One send leaves room for another. */
+#else
     chan = pion_chan_new(1, 0);
+#endif
     mc_phase_threads(1);
     pthread_t r = mc_start(recv_one, 1);
     while (!ready) {}
-#ifdef MC_HANDOFF
-    /* The oldest waiter owns the value before it resumes. */
-    assert(pion_chan_send(chan, 1) == 1);
-    int64_t v = -1;
-    assert(pion_chan_recv_timeout(chan, 0, &v) == -1 && v == -1);
-    resume = 1;
-    mc_join(r);
-#else
+#ifdef MC_EXPIRE
     /* Race an expired receiver for the channel lock. A send that loses
      * the race must leave its value in the ring, exactly once. */
     if (MC_EXPIRE) assert(pion_chan_send(chan, 1) == 1);
@@ -176,6 +202,38 @@ int main(void) {
         int64_t v;
         assert(pion_chan_recv_timeout(chan, 0, &v) == 1 && v == 1);
     }
+#else
+    assert(pion_chan_send(chan, 1) == 1);
+    int64_t v = -1;
+#ifdef MC_HANDOFF
+    /* The send filled the ring. The waiter already owns the value. */
+    assert(pion_chan_recv_timeout(chan, 0, &v) == -1 && v == -1);
+    resume = 1;
+    mc_join(r);
+#elif defined(MC_LOOK_CLOSE)
+    /* Race the awakened receiver back to the still-buffered value. */
+    resume = 1;
+    pion_chan_close(chan);
+    int polled = pion_chan_recv_timeout(chan, 0, &v);
+    mc_join(r);
+    assert(polled == 1 - result && v == (polled ? 1 : -1));
+#else
+    /* Take the value before the receiver returns to the ring. */
+    assert(pion_chan_recv_timeout(chan, 0, &v) == 1 && v == 1);
+    resume = 1;
+#if defined(MC_REPARK) && defined(__GENMC__)
+    /* Wait for the real condition-variable registration on the retry. */
+    while (!atomic_load_explicit(&mc_registrations, memory_order_acquire)) {}
+#else
+    while (ready < 2) {}
+#endif
+    assert(pion_chan_send(chan, 2) == 1);
+#ifdef MC_LOOK_TIMEOUT
+    assert(pion_chan_recv_timeout(chan, 0, &v) == 1 && v == 2);
+    resume = 2;
+#endif
+    mc_join(r);
+#endif
 #endif
     assert(!chan->count && !chan->first[PION_CHAN_RECV]);
     pion_chan_close(chan);

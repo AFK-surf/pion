@@ -128,13 +128,22 @@ check_mutex() {
     run_case mutex mc_mutex 0 -DPION_TP_CACHE=0
 }
 check_channel() {
+    # The three suites can spare one more worker for the two-by-two transfer
+    # on machines with at least four CPUs.
+    genmc_opts=--disable-function-inliner
+    if [ "$cpus" -gt 3 ]; then genmc_opts="$genmc_opts --nthreads=2"; fi
     run_case channel-open mc_channel 0 -DPION_TP_CACHE=0 -DMC_CAPACITY=1 -DMC_OPEN_XFER
+    genmc_opts=--disable-function-inliner
     run_case channel-cap-1 mc_channel 0 -DPION_TP_CACHE=0 -DMC_CAPACITY=1
     run_case channel-cap-2 mc_channel 0 -DPION_TP_CACHE=0 -DMC_CAPACITY=2
 }
 check_channel_edges() {
+    genmc_opts=--disable-function-inliner
     run_case channel-spin mc_channel 0 -DPION_TP_CACHE=0 -DMC_SPIN
     run_case channel-handoff mc_channel 0 -DPION_TP_CACHE=0 -DMC_HANDOFF
+    run_case channel-repark mc_channel 0 -DPION_TP_CACHE=0 -DMC_REPARK
+    run_case channel-look-timeout mc_channel 0 -DPION_TP_CACHE=0 -DMC_LOOK_TIMEOUT
+    run_case channel-look-close mc_channel 0 -DPION_TP_CACHE=0 -DMC_LOOK_CLOSE
     run_case channel-timeout-send mc_channel 0 -DPION_TP_CACHE=0 -DMC_EXPIRE=1
     run_case channel-timeout-close mc_channel 0 -DPION_TP_CACHE=0 -DMC_EXPIRE=0
     run_case channel-drain-cap-1 mc_channel 0 -DPION_TP_CACHE=0 -DMC_DRAIN -DMC_CAPACITY=1
@@ -185,6 +194,7 @@ case "$max_jobs" in
     ''|*[!0-9]*) max_jobs=2 ;;
 esac
 [ "$max_jobs" -ge 1 ] || max_jobs=1
+cpus=$max_jobs
 [ "$max_jobs" -le 3 ] || max_jobs=3
 
 # Start heavier suites first for balanced makespan; print in fixed order below.
