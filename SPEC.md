@@ -2782,6 +2782,17 @@ Windows packages do not yet (a known difference): they carry `share/pion/runtime
   With `NULL` or an empty path, the previous `<PION_PROF_OUT>.snap` moves to `.snap.prev` on a best-effort basis before the new `.snap` is published.
   The call returns `0` on success and `-1` on error, reentry, disabled profiling, after a terminal flush or on Windows.
   Retained mode holds managed allocation and retirement hooks during the write so live objects and their stacks agree.
+- **Stacks a program switches to** (fibers, coroutines; Native POSIX): a walk needs the bounds of the stack it is on, and by itself the profiler knows only the one a thread began on.
+  C that switches stacks says so twice: `void pion_prof_stack_switch(const void *lo, const void *hi, const void **old_lo, const void **old_hi)` right before the jump, and `void pion_prof_stack_switched(void)` as the first thing behind it, on the new stack.
+  `[lo, hi)` is the stack the thread goes to, and `NULL, NULL` the one it began on.
+  `*old_lo` and `*old_hi` (each may be `NULL`) get the one it leaves in the same form, to be given to the switch back.
+  In between both stacks count, so a sample in the middle of a switch finds its bounds.
+  The first function on such a stack is entered with a frame pointer of `0`, which is where a walk of it ends.
+  The runtime knows of no fiber library: on a stack nobody told of, a stack walk is incomplete (below).
+- **C of packages under `--profile`**: `pionc build|run|bench --profile` compiles every `c_sources` entry with `-fno-omit-frame-pointer` (on ARM64 also `-mno-omit-leaf-frame-pointer`, without which C compilers keep no frame record in a leaf) and `-DPION_PROF=1` behind its effective `cc_flags`.
+  So walks go on behind C functions, and C calls the two functions above under `#ifdef PION_PROF`: only `libpionrt_prof.a` has them.
+  The flags are part of the object's cache key, so these objects and those of a build without `--profile` never stand in for each other.
+  `pionc test --profile` only counts and records no stack: it compiles C like any other test.
 - **Environment** (read once by `pion_prof_init`, then `unsetenv`'d unless `PION_PROF_INHERIT=1`, so child processes never clobber the parent's output):
   - `PION_PROF_OUT=<path>` — enables profiling; raw profile written via temp file + atomic rename.
     On native POSIX targets, `%p` expands to the current process ID in decimal and `%%` to a literal `%` in both final and default snapshot paths.
@@ -2804,7 +2815,7 @@ Windows packages do not yet (a known difference): they carry `share/pion/runtime
     the table grows on demand, and events past the limit count in `dropped_alloc` / `dropped_rc`.
     Before a stack is looked up, blocks of 1 to 4 frames repeated back to back (recursion, direct or mutual) are folded to one copy, so a recursion takes one stack whatever its depth.
   - `PION_PROF_INHERIT=0|1` — keep the variables for child processes (default `0`).
-- **CPU sampling walks frame-pointer stacks on Native (`cpu_stack_mode: "full"`)**: on Linux a `SIGPROF` handler, on macOS a sampler thread of the profiler, reads the PC of the running thread (arm64 PAC stripped) into a static lock-free 65,536-slot open-addressing PC table (self time;
+- **CPU sampling walks frame-pointer stacks on Native**: on Linux a `SIGPROF` handler, on macOS a sampler thread of the profiler, reads the PC of the running thread (arm64 PAC stripped) into a static lock-free 65,536-slot open-addressing PC table (self time;
   linear probe ≤ 32, overflow counted in `dropped_cpu`) and walks the interrupted frame-pointer chain (≤ 128 frames, return addresses PAC stripped, `- 1`) into a static lock-free 8,192-slot stack table whose frames are bump-allocated from a static 524,288-frame pool (`STACK cpu 0 <count> 0 <frames>`, `frames[0]` = the PC;
   both are zero-filled BSS, resident only as far as samples touch them). It never allocates or locks.
   macOS does not sample by signal: the kernel hands an `ITIMER_PROF` signal to a thread only when that thread next enters the kernel, so a computing thread's samples piled up on the instructions that touch fresh pages.
@@ -2825,11 +2836,20 @@ Windows packages do not yet (a known difference): they carry `share/pion/runtime
   A look asks every thread of the process, so its cost grows with their number: with 64 sleeping threads the sampler used about 5% of a core at 997 Hz and 50% at 10 kHz.
   A deeper stack keeps its innermost 128 frames and is counted in `truncated_cpu` (alloc/RC/backing stacks likewise keep 128 frames and count in `truncated_alloc` / `truncated_rc`). `pion_prof_pause` / `pion_prof_resume` only gate recording: the timer keeps running across them (re-arming it restarts the period,
   which left windows shorter than one kernel tick unsampled). The walk reads only aligned, strictly ascending frame records inside `[sp, stack top)` of the sampled thread,
-  which is always mapped: threads that ran `pion_prof_thread_init` publish their stack bounds into a fixed 128-slot lock-free atomic sequence table (`g_thread_stacks`,
-  retired on thread exit via a `pthread_key_t` destructor), so the walk looks up `[lo, hi)` by `sp` without touching TLS or calling `pthread_*` on either Linux or macOS (an unregistered/foreign thread or table overflow yields only `frames[0]`,
+  which is always mapped: threads that ran `pion_prof_thread_init` publish their stack bounds into a fixed 128-slot lock-free atomic table (`g_thread_stacks`,
+  retired on thread exit via a `pthread_key_t` destructor), so the walk looks up `[lo, hi)` by `sp` without touching TLS or calling `pthread_*` on either Linux or macOS (an unregistered/foreign thread, a stack nobody told of or table overflow yields only `frames[0]`,
   and Apple `arm64e` strips PAC from observed frame pointers via `ptrauth_strip` before range validation). Every function on a stack gets that stack's samples once (recursion is not double counted) as `cum_cpu_pct`. A sample in a frameless function or in a prologue keeps that function's own PC (`frames[0]`), but the walk skips its immediate caller and goes on at the caller's caller;
   a function that left through a tail jump is no longer on the stack, so neither the samples of what it jumped to nor the allocations made after the jump count to it (QBE omits the frame record only as described above: an x86-64 leaf, or a function without stack slots or callee-saved registers whose every call is a tail call;
-  `libpionrt_prof.a` is built with `-fno-omit-frame-pointer`). When the stack table or its frame pool overflows, `cpu_stack_mode` reports `"pc_only"` and `cum_cpu_pct` is `null` (cumulative times would be incomplete), as it is when CPU sampling is off.
+  `libpionrt_prof.a` is built with `-fno-omit-frame-pointer`).
+  A slot holds the stack its thread runs on and, during a switch, the one it leaves.
+  Its state word says which of the two count and changes with each update;
+  bounds are written only while they do not count, and a reader drops what it read when the state is another one afterwards, so it never joins the bounds of two stacks.
+- **Whole, truncated and incomplete stacks** (CPU, alloc, RC and backing alike): a walk is whole when it ended where the stack begins, which is the outermost frame record of the stack a thread began on, or a frame pointer of `0` on one it was told of.
+  One that stopped at 128 frames counts in `truncated_*`, and one that ended before both in `incomplete_*`: on a stack with unknown bounds, at a function that used the frame pointer for something else (C libraries mostly are built that way), or in the first and last instructions of a thread or of a stack.
+  Either way the innermost frames are kept, and only the callers beyond them miss that sample.
+  Of allocations and RC operations those count whose stack was taken (1 in `PION_PROF_SAMPLE_RATE`).
+  `cpu_stack_mode` is `"full"` if no CPU sample was incomplete and `"partial"` if some were; `incomplete_cpu` says how many, and `cum_cpu_pct` is given in both.
+  When the CPU stack table or its frame pool overflows it is `"pc_only"` and `cum_cpu_pct` is `null` (cumulative times would be too small), as it is when CPU sampling is off.
   Wasm32 CPU profiles come from `node --cpu-prof` and carry full stacks (`cpu_stack_mode: "full"`).
 - **Exact accounting domains** (non-overlapping): `managed` (RC objects: one alloc hook on successful allocation, one retire hook in `pion_destroy` after `drop` and before the slot is reused), `backing` (raw buffers: slab raw alloc/free and the `realloc` branches of array/string-builder growth, attributed by synchronous caller frame such as `pion_arr_grow`, `pion_map_grow`, `pion_strbuf_grow`;
   read-only `mmap` `Bytes` excluded), `reserved` (OS memory held by the allocator: slab chunks, medium cache, large objects → `reserved_bytes` / `peak_reserved_bytes`), and `rc` (`rc_inc`, `rc_dec`, `rc_atomic_inc`, `rc_atomic_dec`, `rc_destroy`, `rc_immortal` per type tag). Alloc/RC stacks are captured synchronously (outside signal context) by a frame-pointer walk validated against the thread's real stack bounds;
@@ -3751,7 +3771,7 @@ Its diagnostics are therefore not all the work there is: fix the sources and aud
 - **Raw format `PIONPROF 1`** (line-oriented text, identical for Native C and Wasm32 JS):
   ```text
   PIONPROF 1
-  META target=<t> modes=<mask> build_modes=<mask> cpu_stack_mode=<pc_only|full> sample_rate=<N> hz=<H> retained=<0|1> wall_us=<u64> cpu_us=<u64> peak_rss_kb=<u64> dropped_cpu=<u64> dropped_alloc=<u64> dropped_rc=<u64> retained_truncated=<0|1> truncated_cpu=<u64> truncated_alloc=<u64> truncated_rc=<u64>
+  META target=<t> modes=<mask> build_modes=<mask> cpu_stack_mode=<pc_only|partial|full> sample_rate=<N> hz=<H> retained=<0|1> wall_us=<u64> cpu_us=<u64> peak_rss_kb=<u64> dropped_cpu=<u64> dropped_alloc=<u64> dropped_rc=<u64> dropped_sites=<u64> retained_truncated=<0|1> truncated_cpu=<u64> truncated_alloc=<u64> truncated_rc=<u64> incomplete_cpu=<u64> incomplete_alloc=<u64> incomplete_rc=<u64>
   META reserved_bytes=<u64> peak_reserved_bytes=<u64> backing_alloc_bytes=<u64> backing_alloc_count=<u64> backing_free_bytes=<u64> backing_inuse_bytes=<u64> hw_counters_ok=<0|1> hw_instructions=<u64> hw_cycles=<u64>
   ANCHOR <hex_runtime_addr> pion_prof_anchor
   BIN <executable_path>
@@ -3765,6 +3785,7 @@ Its diagnostics are therefore not all the work there is: fix the sources and aud
     `STACK alloc` / `STACK rc` carry a site id.
     `top_functions[]` counts both kinds alike, so reports without site attribution are unchanged;
     Wasm32 writes only `alloc` / `rc`. Readers that predate the two kinds count nothing for their lines.
+  - Raw files without `incomplete_*` (older runtimes, Wasm32) read as `0`.
   - `hw_counters_ok` / `hw_instructions` / `hw_cycles`: user-space instructions retired and CPU cycles over the same active window as `wall_us` / `cpu_us` (paused and reset with it, so `--prof-win` counts only `bench_loop`). Linux reads them with `perf_event_open` (`PERF_TYPE_HARDWARE`, `PERF_COUNT_HW_INSTRUCTIONS` / `PERF_COUNT_HW_CPU_CYCLES`, `exclude_kernel` / `exclude_hv`, opened once by `pion_prof_init` on the initial thread with `inherit`, so threads it spawns are added when they exit);
     macOS reads `proc_pid_rusage(RUSAGE_INFO_V4)` `ri_instructions` / `ri_cycles` (whole process). Where they cannot be read (no PMU in a VM or container, `perf_event_paranoid`, seccomp, Windows and other platforms) the runtime silently writes `hw_counters_ok=0 hw_instructions=0 hw_cycles=0` and nothing else changes (no output, exit code unaffected). Raw files without these fields (older runtimes, Wasm32) read as unavailable.
   - Native frames and function-pointer / `PION_FLAG_DROP_OPS` `<drop_fn>` entries are hex PCs, symbolized offline from the executable's ELF64 `.symtab` / Mach-O `LC_SYMTAB` using the load slide `ANCHOR address − symtab address of pion_prof_anchor` (uniform for PIE, non-PIE and Mach-O executables);
@@ -3778,7 +3799,7 @@ Its diagnostics are therefore not all the work there is: fix the sources and aud
   ```json
   {"schema_version":1,"target":"amd64_sysv","modes":3,"build_modes":3,"cpu_stack_mode":"full",
    "rc_partial":false,"sample_rate":1,"effective_cpu_interval_us":1003,"retained":false,"retained_truncated":false,
-   "dropped_samples":{"cpu":0,"alloc":0,"rc":0},"truncated_stacks":{"cpu":0,"alloc":0,"rc":0},"observed_cpu_interval_us":1002,"wall_ms":412.7,"cpu_ms":409.9,"hw_instructions":1650000000,"hw_cycles":1520000000,"peak_rss_kb":5320,"total_cpu_samples":409,
+   "dropped_samples":{"cpu":0,"alloc":0,"rc":0},"truncated_stacks":{"cpu":0,"alloc":0,"rc":0},"incomplete_stacks":{"cpu":0,"alloc":0,"rc":0},"observed_cpu_interval_us":1002,"wall_ms":412.7,"cpu_ms":409.9,"hw_instructions":1650000000,"hw_cycles":1520000000,"peak_rss_kb":5320,"total_cpu_samples":409,
    "managed":{"alloc_bytes":0,"alloc_count":0,"free_bytes":0,"free_count":0,"inuse_bytes":0,"inuse_count":0},
    "backing":{"alloc_bytes":0,"alloc_count":0,"free_bytes":0,"inuse_bytes":0},
    "allocator":{"reserved_bytes":0,"peak_reserved_bytes":0},
@@ -3804,12 +3825,14 @@ Its diagnostics are therefore not all the work there is: fix the sources and aud
   ```
   - Honesty fields: `modes` (requested) vs `build_modes` (compiled);
     `rc_partial: true` when `rc` was requested but the binary inlines RC (RC counts are then incomplete);
-    `cpu_stack_mode` (`"pc_only"` ⇒ `cum_cpu_pct` is `null`: CPU sampling off or the native stack table overflowed);
+    `cpu_stack_mode` (`"partial"` ⇒ some CPU samples lack callers, `incomplete_stacks.cpu` of them;
+    `"pc_only"` ⇒ `cum_cpu_pct` is `null`: CPU sampling off or the native stack table overflowed);
     `sample_rate` (stack sampling only — domain and per-tag totals are exact);
     `effective_cpu_interval_us` (`1000000 / hz`, the period asked for) vs `observed_cpu_interval_us` (`cpu_us / total_cpu_samples` on Native, the period the OS delivered;
     `0` without native CPU samples);
     `dropped_samples` (table overflow);
     `truncated_stacks` (samples whose stack was deeper than 128 frames: their outermost callers miss those samples in `cum_*`);
+    `incomplete_stacks` (samples whose walk ended before the stack began, §4.3: the callers beyond that point miss those samples in `cum_*`);
     `retained_truncated`;
     `hw_instructions` / `hw_cycles` are integers only when the hardware counters were read (`hw_counters_ok=1`) and `null` otherwise — never a `0` standing in for "unavailable" (text summary: `hw_counters=n/a`).
   - The four memory domains never overlap: `managed` (RC objects), `backing` (raw buffers behind arrays, maps, strings and string builders), `allocator` (OS memory reserved by the allocator), `rc` (operation counts). `by_type_tag[]` splits `managed` + RC counts by runtime type tag (`String`, `Bytes`, `Array`, `Struct`, `Enum`, `Closure`, `Map`, `Channel`, `Mutex`, `Atomic`, `StrBuf`, `Scope`, `World`, else `Tag(<n>)`);
@@ -4156,6 +4179,7 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
     default optimization is chosen per source using that source's selected driver (`$CXX` / `c++` for `.cc`/`.cpp`/`.mm`, `$CC` / `cc` for `.c`/`.m`), so mixed `CC`/`CXX` pairs never pass MSVC `/O1` to a GNU-style C++ driver.
     Those same `--release` and dependency compiles also pass plain C (`.c`, never C++ / ObjC++) the runtime's target unwind-table flags (`scripts/build-runtime.sh`: Linux and MinGW `amd64_win` `-fno-unwind-tables -fno-asynchronous-unwind-tables`, macOS `-fno-asynchronous-unwind-tables`), except when the source's driver executable is `cl.exe` / `clang-cl`, on MSVC ABI Windows or `arm64_win`, on targets outside the runtime table (iOS, Android), or when effective `cc_flags` mention `unwind-tables` or a flag starting with `-fsanitize`.
     Dev builds of the root package, standalone local packages under `pionc test` (no consumer in another selected package's test closure), and all `[link.test] c_sources` add neither default.
+    `pionc build|run|bench --profile` adds frame pointers and `-DPION_PROF=1` behind the effective `cc_flags` (§4.3).
     Because dependency packages share those defaults across dev and `--release`, they hit the same `cstub` CAS object without recompiling when switching modes, provided the remaining cache inputs match and the object is cacheable.
     Objects are written atomically to `$PION_CACHE_DIR/obj/cstub_<final_key>.o` (LRU-tracked,
     zero source-tree pollution, published under `index.tsv.lock` after pinning so concurrent evictors cannot race cold publishes) using two-layer `cstub-v6` ccache Direct Mode: `base_key = sha256("cstub-v6|" + target + "|" + pkg_name + "|" + compiler + "|" + cc_ver_fp + "|" + sys_env_fp + "|" + pack(eff_cc_flags) + "|" + rt_inc_dirs + "|" + norm_src + "|" + sha256_bytes(src))`,
@@ -4253,7 +4277,7 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
     Pion objects of std packages therefore hit across std locations (worktrees, installs), while their `c_sources` (`csrc/`) objects follow the `cstub-v6` rule with a separate dependency manifest per source location.
     Packaged toolchains (`scripts/package-release.sh`, via `scripts/build-std-c-objs.sh`) also bundle precompiled production std C objects under `lib/std-c-obj/<target>/` with a `v1` TSV manifest (`target=<t>\tabi=<abi>\tmacos_minos=<m>` followed by `std/<pkg>/<rel_c>\t<flags_sig>\t<inputs_sha256>\t<obj_name>\t<obj_sha256>`).
     On Linux ELF, `scripts/build-std-c-objs.sh` builds with `-std=gnu11` and verifies with `readelf -sW` that neither `__isoc23_*` nor any `GLIBC` symbol newer than `GLIBC_2.36` is referenced.
-    When compiling a production std `.c` source with release defaults (`eff_rel`, not `[link.test]`, no `[link.dep.<pkg>]` overrides, no `PION_NO_PREBUILT_STD_C=1`, no `PION_CSTUB_HASH_SYS_HDRS`, no custom C toolchain/include/sysroot/libc environment, macOS `MACOSX_DEPLOYMENT_TARGET` unset or `>= macos_minos`, matching target/ABI including MSVC detection via `drv_is_windows_msvc_cc`, matching raw `cc_flags`, no subdirectories under the hashed `csrc/` directories, matching SHA-256 over the `.c` file plus `std/<pkg>/csrc/*.h`, `std/ioerr/csrc/*.h` and `runtime/pion_rt.h`, and matching `.o` SHA-256),
+    When compiling a production std `.c` source with release defaults (`eff_rel`, not `[link.test]`, no `[link.dep.<pkg>]` overrides, no `--profile`, no `PION_NO_PREBUILT_STD_C=1`, no `PION_CSTUB_HASH_SYS_HDRS`, no custom C toolchain/include/sysroot/libc environment, macOS `MACOSX_DEPLOYMENT_TARGET` unset or `>= macos_minos`, matching target/ABI including MSVC detection via `drv_is_windows_msvc_cc`, matching raw `cc_flags`, no subdirectories under the hashed `csrc/` directories, matching SHA-256 over the `.c` file plus `std/<pkg>/csrc/*.h`, `std/ioerr/csrc/*.h` and `runtime/pion_rt.h`, and matching `.o` SHA-256),
     `pionc` reuses the bundled `.o` directly (keyed as `stdprebuilt_<obj_sha256>`, logged as `[cas] cstub=<src> PREBUILT key=<prefix16>` under `PION_CAS_TRACE=1`) and skips `cc --version` and `cc -c`;
     any mismatch falls back silently to compiling with `cc`.
   - **`pion.lock`**: std dependencies are never written to it (no network, no rev, no content hash), so `--locked` / `--offline` builds keep working with the same lock after a toolchain upgrade;
@@ -4991,6 +5015,7 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
   After linking, copying outputs, or completing all test child processes, post-run eviction releases the process's own pin, refreshes `last_access_ms` on all keys used by the run, and trims total bytes exceeding `$PION_CACHE_MAX_MB` (default 2048 MB) down to the 80% watermark while never evicting keys pinned by active concurrent `pionc` processes or returned output `keep_keys`.
 - **Profiler & bench CAS isolation (§4.3, §5.8, §5.9)**:
   - Native `.ssa` / `.o` keys add `NO_INLINE_RC=1` **only** when `(prof_mask & PION_PROF_RC) != 0` (also forwarded to workspace worker specs). `--profile=cpu` and `--profile=alloc` reuse the regular `--release` `.ssa` / `.o` entries byte-for-byte and only relink against `libpionrt_prof.a`.
+  - C objects of packages (`cstub_<key>.o`) under `pionc build|run|bench --profile` are compiled with flags of their own (§4.3), which their keys hold like all others: a build with `--profile` and one without never share one.
   - Linked binary keys (`nativebin:` for `pionc build|run --profile`, `benchbin:` for `pionc bench` runners) include `prof_mask` and the content SHA-256 of the linked `libpionrt_prof.a` (never its size alone). `benchbin:` keys wrap the full `nativebin:` link key (options, toolchain context) and apply the same fail-closed eligibility (plus no locally kept C object);
     an ineligible bench runner is linked privately and never published.
     A bench runner SSA of at least 4 MiB that the `objs-v2` chunk plan cuts into more than one chunk compiles its chunks with up to `--jobs` QBE workers into the runner's private staging directory and links from them;

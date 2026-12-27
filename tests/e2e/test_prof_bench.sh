@@ -173,7 +173,8 @@ printf '%s' "$CPU_JSON" | python3 -S -c '
 import json, sys
 d = json.load(sys.stdin)
 assert d["schema_version"] == 1, d
-assert d["cpu_stack_mode"] == "full", d["cpu_stack_mode"]
+# `full` says that no stack of a sample ended early (one in the C library may).
+assert d["cpu_stack_mode"] == ("partial" if d["incomplete_stacks"]["cpu"] else "full"), (d["cpu_stack_mode"], d["incomplete_stacks"])
 assert d.get("alloc_reasons", []) == [] and d.get("rc_reasons", []) == [], "cpu-only profile must not emit site attribution: %s" % (d,)
 total_samples = sum(f["self_cpu_samples"] for f in d["top_functions"])
 assert total_samples >= 1, "expected cpu_samples >= 1, got %d" % (total_samples,)
@@ -181,7 +182,7 @@ assert total_samples >= 1, "expected cpu_samples >= 1, got %d" % (total_samples,
 # cumulative share covers its self share (never exact stacks: CI-stable).
 for f in d["top_functions"]:
     if f["self_cpu_samples"] > 0:
-        assert f["cum_cpu_pct"] is not None, "expected cum_cpu_pct in full mode, got %s" % (f,)
+        assert f["cum_cpu_pct"] is not None, "expected cum_cpu_pct in %s mode, got %s" % (d["cpu_stack_mode"], f)
         assert f["cum_cpu_pct"] + 1e-9 >= f["self_cpu_pct"], "cum < self: %s" % (f,)
 top_name = d["top_functions"][0]["name"] if d["top_functions"] else "none"
 print("OK cpu: stack_mode=%s samples=%d top=%s" % (d["cpu_stack_mode"], total_samples, top_name))
@@ -943,7 +944,8 @@ python3 -S - "$DEEP_JSON" <<'PY'
 import json, sys
 d = json.loads(sys.argv[1])
 assert d["effective_cpu_interval_us"] == 2000, "PION_PROF_HZ=500 ignored: %s" % d["effective_cpu_interval_us"]
-assert d["cpu_stack_mode"] == "full", d["cpu_stack_mode"]
+# `full` says that no stack of a sample ended early (one in the C library may).
+assert d["cpu_stack_mode"] == ("partial" if d["incomplete_stacks"]["cpu"] else "full"), (d["cpu_stack_mode"], d["incomplete_stacks"])
 assert d.get("alloc_reasons", []) == [] and d.get("rc_reasons", []) == [], "cpu-only profile must not emit site attribution: %s" % (d,)
 assert d["truncated_stacks"]["cpu"] == 0, d["truncated_stacks"]
 assert d["total_cpu_samples"] >= 1 and d["observed_cpu_interval_us"] >= 1, d

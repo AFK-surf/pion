@@ -5,6 +5,7 @@
 #      for fs_posix.c with 0 cc -c invocations on std C sources.
 #   3. Every mismatch falls back silently to compiling with cc:
 #      PION_NO_PREBUILT_STD_C=1, custom CC, CFLAGS, [link.dep.fs] cc_flags,
+#      --profile (its C has frame pointers and PION_PROF),
 #      tampered std/fs/csrc/fs_posix.c, tampered std/ioerr/csrc/pion_ioerr.h,
 #      and a corrupted bundled .o file.
 #
@@ -124,7 +125,7 @@ run_case() {
     export PION_CAS_TRACE=1
     export PATH="$TMP_DIR/bin:$PATH"
     for _kv in "$@"; do export "$_kv"; done
-    "$TC/bin/pionc" build -o "$TMP_DIR/out_$_tag" "$_app"
+    "$TC/bin/pionc" build ${BUILD_FLAGS:-} -o "$TMP_DIR/out_$_tag" "$_app"
   ) > "$TMP_DIR/$_tag.out" 2> "$TMP_DIR/$_tag.trace" || {
     cat "$TMP_DIR/$_tag.out" "$TMP_DIR/$_tag.trace" >&2
     fail "$_tag: build failed"
@@ -187,6 +188,14 @@ cc_flags = ["-DPION_TEST_OVERRIDE=1"]
 EOF
 cp "$APP/src/main.pion" "$APP_DEP/src/main.pion"
 run_case depflag MISS "$APP_DEP"
+if grep -q -- '-DPION_PROF' "$CC_LOG"; then fail "depflag: a plain build got the flags of --profile"; fi
+
+# --profile: frame pointers and PION_PROF.
+run_case profile MISS "$APP" "BUILD_FLAGS=--profile"
+grep -q -- ' -fno-omit-frame-pointer .*-DPION_PROF=1 .*-c .*fs_posix\.c' "$CC_LOG" || {
+  cat "$CC_LOG" >&2
+  fail "profile: fs_posix.c was compiled without the flags of --profile"
+}
 
 # 3c. Modified std .c, package header, std/ioerr header, and std pion.toml cc_flags.
 STD_MOD="$TMP_DIR/std_mod"
@@ -224,7 +233,7 @@ cp "$OBJ_DIR/fs_fs_posix.o" "$TMP_DIR/fs_fs_posix.o.bak"
 printf 'corrupt' >> "$OBJ_DIR/fs_fs_posix.o"
 run_case corrupt MISS "$APP"
 mv "$TMP_DIR/fs_fs_posix.o.bak" "$OBJ_DIR/fs_fs_posix.o"
-echo "(3) all fallback guards (env/CC/CFLAGS/CPATH/C_INCLUDE_PATH/hash_sys/dep.fs/mod .c/pkg .h/ioerr .h/cc_flags/csrc subdir/corrupt .o) -> OK"
+echo "(3) all fallback guards (env/CC/CFLAGS/CPATH/C_INCLUDE_PATH/hash_sys/dep.fs/--profile/mod .c/pkg .h/ioerr .h/cc_flags/csrc subdir/corrupt .o) -> OK"
 
 # 4. Byte-identical parity: all 10 production std C `.o` files built live via
 # PION_NO_PREBUILT_STD_C=1 (--emit-cdylib passes -fPIC on POSIX, matching

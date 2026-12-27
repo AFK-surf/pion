@@ -45,6 +45,8 @@ int main(void) {
 #if defined(__APPLE__)
 #include <dlfcn.h>
 #include <mach/mach.h>
+#else
+#include <sys/syscall.h>
 #endif
 
 /* ============================================================================
@@ -74,7 +76,7 @@ typedef struct {
     uint64_t modes;
     uint64_t cpu_samples;
     uint64_t cpu_pc_lines;
-    int cpu_stack_full;
+    int cpu_stack_known; /* cpu_stack_mode is not pc_only */
     uint64_t dropped_cpu;
     uint64_t cpu_us;
     uint64_t wall_us;
@@ -84,6 +86,9 @@ typedef struct {
     uint64_t stack_cpu_leaf_only_samples; /* in stacks of one frame */
     uint64_t stack_cpu_full_depth_samples; /* in stacks of the most frames kept */
     uint64_t truncated_cpu;
+    uint64_t incomplete_cpu;
+    uint64_t incomplete_alloc;
+    uint64_t incomplete_rc;
     uint64_t stack_cpu_leaf_unknown; /* frames[0] not among the CPU_PC pcs */
     uintptr_t cpu_pcs[4096];
     uint64_t cpu_pc_counts[4096];
@@ -158,9 +163,14 @@ static void parse_prof_file(const char *path, ParsedProf *out) {
         if (strncmp(line, "META target=", 12) == 0) {
             out->saw_meta1 = 1;
             assert(parse_u64_kv(line, " modes=", &out->modes));
-            assert(strstr(line, "cpu_stack_mode=pc_only") != NULL ||
-                   strstr(line, "cpu_stack_mode=full") != NULL);
-            out->cpu_stack_full = strstr(line, "cpu_stack_mode=full") != NULL;
+            assert(parse_u64_kv(line, " incomplete_cpu=", &out->incomplete_cpu));
+            assert(parse_u64_kv(line, " incomplete_alloc=", &out->incomplete_alloc));
+            assert(parse_u64_kv(line, " incomplete_rc=", &out->incomplete_rc));
+            /* full: not one stack of a sample ended early. */
+            out->cpu_stack_known = strstr(line, " cpu_stack_mode=pc_only ") == NULL;
+            if (out->cpu_stack_known) {
+                assert(strstr(line, out->incomplete_cpu ? " cpu_stack_mode=partial " : " cpu_stack_mode=full ") != NULL);
+            }
             const char *dc = strstr(line, "dropped_cpu=");
             if (dc) out->dropped_cpu = strtoull(dc + 12, NULL, 10);
             assert(parse_u64_kv(line, "truncated_cpu=", &out->truncated_cpu));
@@ -1025,6 +1035,315 @@ static int run_sub_foreign_cpu(void) {
     }
     pion_prof_flush();
     return 0;
+}
+
+/* ============================================================================
+ * Stacks that a program switches to (fibers, coroutines)
+ * ============================================================================ */
+
+enum { SWITCH_STACK = 65536 };
+
+/* sample_here takes a sample of itself: on Linux exactly one, by a signal that comes as
+ * its own system call returns; on macOS it computes for some 10 ms, which are many.
+ * sample_without_fp does it, on Linux alone, where the frame pointer means something
+ * else, as in a C library that was built without. */
+#if defined(__APPLE__)
+SPIN_LOOP_FN static void sample_here(void) {
+    for (int i = 0; i < FAULT_SPIN * 100; i++) g_spin_sink = g_spin_sink * 31u + (uint64_t)i;
+}
+SPIN_LOOP_FN static void sample_without_fp(void) { g_spin_sink += 12; }
+enum { SAMPLES_WITHOUT_FP = 0 };
+#else
+static inline __attribute__((always_inline)) void signal_with_fp(uintptr_t fp) {
+    long pid = getpid(), tid = syscall(SYS_gettid);
+#if defined(__x86_64__)
+    long r = SYS_tgkill;
+    register uintptr_t r9 __asm__("r9") = fp;
+    __asm__ volatile("movq %%rbp, %%r8\n\tmovq %%r9, %%rbp\n\tsyscall\n\tmovq %%r8, %%rbp"
+                     : "+a"(r)
+                     : "r"(r9), "D"(pid), "S"(tid), "d"((long)SIGPROF)
+                     : "rcx", "r8", "r11", "cc", "memory");
+#else
+    register long r __asm__("x0") = pid;
+    register long x1 __asm__("x1") = tid;
+    register long x2 __asm__("x2") = SIGPROF;
+    register long x8 __asm__("x8") = SYS_tgkill;
+    register uintptr_t x10 __asm__("x10") = fp;
+    __asm__ volatile("mov x9, x29\n\tmov x29, x10\n\tsvc #0\n\tmov x29, x9"
+                     : "+r"(r)
+                     : "r"(x1), "r"(x2), "r"(x8), "r"(x10)
+                     : "x9", "cc", "memory");
+#endif
+    assert(r == 0);
+}
+SPIN_LOOP_FN static void sample_here(void) { signal_with_fp((uintptr_t)__builtin_frame_address(0)); }
+SPIN_LOOP_FN static void sample_without_fp(void) { signal_with_fp(0); }
+enum { SAMPLES_WITHOUT_FP = 2 };
+#endif
+
+/* Only the samples of sample_here: no timer, and nothing from before. */
+static void sample_only_here(void) {
+#if !defined(__APPLE__)
+    struct itimerval zero;
+    memset(&zero, 0, sizeof(zero));
+    assert(setitimer(ITIMER_PROF, &zero, NULL) == 0);
+#endif
+    pion_prof_reset();
+}
+
+/* Calls fn(arg) on the stack that ends at `top`, with `fp` as the frame pointer. */
+__attribute__((noinline))
+static void call_on(char *top, uintptr_t fp, void (*fn)(void *), void *arg) {
+#if defined(__x86_64__)
+    __asm__ volatile(
+        "movq %%rsp, %%rbx\n\tmovq %%rbp, %%r12\n\t"
+        "movq %%rax, %%rsp\n\tmovq %%rcx, %%rbp\n\t"
+        "callq *%%rdx\n\t"
+        "movq %%r12, %%rbp\n\tmovq %%rbx, %%rsp"
+        : "+a"(top), "+c"(fp), "+d"(fn), "+D"(arg)
+        :: "rbx", "r12", "rsi", "r8", "r9", "r10", "r11", "cc", "memory", "xmm0", "xmm1", "xmm2",
+           "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11", "xmm12",
+           "xmm13", "xmm14", "xmm15");
+#else
+    register void *x0 __asm__("x0") = arg;
+    register char *x1 __asm__("x1") = top;
+    register uintptr_t x2 __asm__("x2") = fp;
+    register void (*x3)(void *) __asm__("x3") = fn;
+    __asm__ volatile(
+        "mov x19, sp\n\tmov x20, x29\n\t"
+        "mov sp, x1\n\tmov x29, x2\n\t"
+        "blr x3\n\t"
+        "mov x29, x20\n\tmov sp, x19"
+        : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3)
+        :: "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17",
+#if !defined(__APPLE__)
+           "x18",
+#endif
+           "x19", "x20", "x30", "cc", "memory", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7",
+           "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20",
+           "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31");
+#endif
+}
+
+/* A call on another stack, and what the profiler hears of it. */
+enum { UNTOLD, TOLD, TOLD_AND_SAMPLED_IN_BETWEEN };
+typedef struct {
+    char *lo;
+    void (*body)(void);
+    int tell;
+    uintptr_t fp; /* what the first function on the stack finds as its frame pointer */
+    const void *old_lo;
+    const void *old_hi;
+} Visit;
+
+SPIN_LOOP_FN static void visit_begins(void *arg) {
+    Visit *v = arg;
+    if (v->tell == TOLD_AND_SAMPLED_IN_BETWEEN) sample_here();
+    if (v->tell) pion_prof_stack_switched();
+    v->body();
+    if (v->tell) pion_prof_stack_switch(v->old_lo, v->old_hi, NULL, NULL);
+    if (v->tell == TOLD_AND_SAMPLED_IN_BETWEEN) sample_here();
+    g_spin_sink += 11;
+}
+
+SPIN_LOOP_FN static void visit(Visit *v) {
+    if (v->tell) pion_prof_stack_switch(v->lo, v->lo + SWITCH_STACK, &v->old_lo, &v->old_hi);
+    if (v->tell == TOLD_AND_SAMPLED_IN_BETWEEN) sample_here();
+    call_on(v->lo + SWITCH_STACK, v->fp, visit_begins, v);
+    if (v->tell == TOLD_AND_SAMPLED_IN_BETWEEN) sample_here();
+    if (v->tell) pion_prof_stack_switched();
+}
+
+static char *switch_stacks(int n) {
+    char *at = mmap(NULL, (size_t)n * SWITCH_STACK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    assert(at != MAP_FAILED);
+    return at;
+}
+
+static char *g_stack_a, *g_stack_b, *g_stack_c;
+
+/* Each adds something of its own, or the compiler makes one function of two, and it
+ * does so last, or sample_here would take the place of its caller. */
+SPIN_LOOP_FN static void on_stack_c(void) {
+    sample_here();
+    g_spin_sink += 1;
+}
+
+SPIN_LOOP_FN static void on_stack_b(void) {
+    sample_here();
+    visit(&(Visit){.lo = g_stack_c, .body = on_stack_c, .tell = TOLD});
+    sample_here();
+    g_spin_sink += 2;
+}
+
+SPIN_LOOP_FN static void on_stack_a(void) {
+    sample_here();
+    visit(&(Visit){.lo = g_stack_b, .body = on_stack_b, .tell = TOLD});
+    sample_here();
+    g_spin_sink += 3;
+}
+
+SPIN_LOOP_FN static void nothing(void) { g_spin_sink += 4; }
+
+SPIN_LOOP_FN static void on_untold_stack(void) {
+    sample_here();
+    g_spin_sink += 5;
+}
+
+SPIN_LOOP_FN static void on_endless_stack(void) {
+    sample_here();
+    g_spin_sink += 6;
+}
+
+SPIN_LOOP_FN static void on_stack_without_fp(void) {
+    sample_without_fp();
+    g_spin_sink += 13;
+}
+
+SPIN_LOOP_FN static void on_own_stack(void) {
+    sample_here();
+    visit(&(Visit){.lo = g_stack_a, .body = on_stack_a, .tell = TOLD});
+    sample_here();
+    g_spin_sink += 7;
+}
+
+static void *own_stack_of_thread(void *arg) {
+    pion_prof_thread_init(); /* as the threads of a Pion program do */
+    on_own_stack();
+    return arg;
+}
+
+/* The last one is made of memory on the stack of the thread. */
+static int run_sub_stacks(void) {
+    _Alignas(16) char inner[SWITCH_STACK];
+    g_stack_a = switch_stacks(3);
+    g_stack_b = g_stack_a + SWITCH_STACK;
+    g_stack_c = g_stack_b + SWITCH_STACK;
+    sample_only_here();
+    on_own_stack();
+    pthread_t t;
+    assert(pthread_create(&t, NULL, own_stack_of_thread, NULL) == 0);
+    assert(pthread_join(t, NULL) == 0);
+    visit(&(Visit){.lo = g_stack_a, .body = nothing, .tell = TOLD_AND_SAMPLED_IN_BETWEEN});
+    visit(&(Visit){.lo = inner, .body = nothing, .tell = TOLD_AND_SAMPLED_IN_BETWEEN});
+    pion_prof_pause();
+    return 0;
+}
+
+/* One that nobody told of, though it was told of the time before, one like that made of
+ * memory on the thread's own, one whose first function finds something else than 0 as
+ * its frame pointer, and two samples where there is no frame pointer. */
+static int run_sub_lost_stacks(void) {
+    _Alignas(16) char inner[SWITCH_STACK];
+    g_stack_a = switch_stacks(1);
+    visit(&(Visit){.lo = g_stack_a, .body = on_untold_stack, .tell = UNTOLD}); /* before the reset */
+    sample_only_here();
+    visit(&(Visit){.lo = g_stack_a, .body = nothing, .tell = TOLD});
+    visit(&(Visit){.lo = g_stack_a, .body = on_untold_stack, .tell = UNTOLD});
+    visit(&(Visit){.lo = inner, .body = on_untold_stack, .tell = UNTOLD});
+    visit(&(Visit){.lo = g_stack_a, .body = on_endless_stack, .tell = TOLD, .fp = 24});
+    visit(&(Visit){.lo = g_stack_a, .body = on_stack_without_fp, .tell = TOLD});
+    sample_without_fp();
+    pion_prof_pause();
+    return 0;
+}
+
+/* The bounds of a stack must never be read as a mix of two. The main thread goes back
+ * and forth between the first and the third of three stacks side by side, for the
+ * profiler alone, while another one looks up an address on the middle one, its own: bounds
+ * from the first to the third would hold that too, and the main thread's are looked at
+ * first. */
+enum { MIX_LOOKS = 20000000, MIX_SWITCHES = 1000 };
+static _Atomic int g_mix_switches, g_mix_over;
+
+static void *look_up_middle_stack(void *arg) {
+    char *middle = (char *)arg + SWITCH_STACK;
+    pion_prof_stack_switch(middle, middle + SWITCH_STACK, NULL, NULL);
+    pion_prof_stack_switched();
+    for (int i = 0; i < MIX_LOOKS || g_mix_switches < MIX_SWITCHES; i++) {
+        const void *lo, *hi;
+        assert(pion_prof_stack_at_for_test(middle + SWITCH_STACK / 2, &lo, &hi));
+        assert(lo == middle && hi == middle + SWITCH_STACK);
+    }
+    g_mix_over = 1;
+    return NULL;
+}
+
+static int run_sub_mixed_stacks(void) {
+    char *first = switch_stacks(3), *third = first + 2 * SWITCH_STACK;
+    pthread_t t;
+    assert(pthread_create(&t, NULL, look_up_middle_stack, first) == 0);
+    /* Two ranges take turns, so each stack comes twice in a row: else a range would
+     * get the same one each time. Every other four switches nobody says that they are
+     * over, and the next one has to do without. */
+    for (unsigned i = 0; !g_mix_over; i++) {
+        char *lo = (i + 1u) & 2u ? third : first;
+        pion_prof_stack_switch(lo, lo + SWITCH_STACK, NULL, NULL);
+        if (i & 4u) pion_prof_stack_switched();
+        if (g_mix_switches < MIX_SWITCHES) g_mix_switches++;
+    }
+    assert(pthread_join(t, NULL) == 0);
+    return 0;
+}
+
+/* An allocation finds its callers on such a stack as well. */
+static void *g_alloc_kept;
+
+SPIN_LOOP_FN static void alloc_on_told_stack(void) {
+    g_alloc_kept = pion_str_from_cstr("on a stack of the program here", 30);
+    g_spin_sink += 9;
+}
+
+SPIN_LOOP_FN static void alloc_on_untold_stack(void) {
+    g_alloc_kept = pion_str_from_cstr("on a stack that nobody told of", 30);
+    g_spin_sink += 10;
+}
+
+static int run_sub_alloc_stacks(void) {
+    g_stack_a = switch_stacks(1);
+    void *first = pion_str_from_cstr("so that the next two find room", 30);
+    pion_prof_reset();
+    visit(&(Visit){.lo = g_stack_a, .body = alloc_on_told_stack, .tell = TOLD});
+    pion_rc_dec(g_alloc_kept);
+    visit(&(Visit){.lo = g_stack_a, .body = alloc_on_untold_stack, .tell = UNTOLD});
+    pion_rc_dec(g_alloc_kept);
+    pion_rc_dec(first);
+    return 0;
+}
+
+/* Counts the events in the stacks of `kind` that go through these functions (NULL: any
+ * code). WHOLE: they are all its frames. INNER: they are its innermost ones, and more
+ * lie behind them. OUTER: they are its outermost ones. */
+enum { WHOLE, INNER, OUTER };
+#define COUNT_STACKS(path, p, kind, how, ...) \
+    count_stacks(path, p, kind, how, (void (*const[])(void)){__VA_ARGS__}, \
+                 (int)(sizeof((void (*const[])(void)){__VA_ARGS__}) / sizeof(void (*)(void))))
+
+static uint64_t count_stacks(const char *path, const ParsedProf *p, const char *kind, int how,
+                             void (*const *fns)(void), int n) {
+    FILE *f = fopen(path, "rb");
+    assert(f != NULL);
+    char line[8192];
+    uint64_t total = 0;
+    while (fgets(line, sizeof(line), f)) {
+        char of[32];
+        unsigned long long count;
+        int at = 0;
+        if (sscanf(line, "STACK %31s %*u %llu %*u %n", of, &count, &at) != 2 || at == 0 || strcmp(of, kind) != 0) continue;
+        uintptr_t frames[128];
+        int depth = 0;
+        for (char *c = line + at; depth < 128 && *c == '0'; c += (*c == ',')) frames[depth++] = (uintptr_t)strtoull(c, &c, 16);
+        if (how == WHOLE ? depth != n : how == INNER ? depth <= n : depth < n) continue;
+        const uintptr_t *from = how == OUTER ? frames + (depth - n) : frames;
+        int same = 1;
+        for (int i = 0; i < n && same; i++) {
+            uintptr_t lo = p->anchor_addr + ((uintptr_t)fns[i] - (uintptr_t)pion_prof_anchor);
+            same = fns[i] == NULL || from[i] - lo < SPIN_CODE_BYTES;
+        }
+        if (same) total += (uint64_t)count;
+    }
+    fclose(f);
+    return total;
 }
 
 static int run_sub_modes_off(void) {
@@ -1964,6 +2283,7 @@ static void run_child_no_out(const char *self, const char *sub, const char *mode
 }
 
 int main(int argc, char **argv) {
+    pion_prof_init(); /* as the main of a Pion program does */
     if (argc == 2) {
         if (getenv("PION_TEST_SNAP_DIR")) {
             alarm(15);
@@ -1995,6 +2315,10 @@ int main(int argc, char **argv) {
         if (strcmp(argv[1], "--sub-told") == 0) return run_sub_told();
         if (strcmp(argv[1], "--sub-short-windows") == 0) return run_sub_short_windows();
 #endif
+        if (strcmp(argv[1], "--sub-stacks") == 0) return run_sub_stacks();
+        if (strcmp(argv[1], "--sub-lost-stacks") == 0) return run_sub_lost_stacks();
+        if (strcmp(argv[1], "--sub-mixed-stacks") == 0) return run_sub_mixed_stacks();
+        if (strcmp(argv[1], "--sub-alloc-stacks") == 0) return run_sub_alloc_stacks();
         if (strcmp(argv[1], "--sub-modes-off") == 0) return run_sub_modes_off();
         if (strcmp(argv[1], "--sub-retained-window") == 0) return run_sub_retained_window();
         if (strcmp(argv[1], "--sub-slab-trim") == 0) return run_sub_slab_trim();
@@ -2083,8 +2407,9 @@ int main(int argc, char **argv) {
     assert(p.cpu_pc_lines >= 1 && p.cpu_samples >= 1);
     /* Frame-pointer call stacks: every sample is in exactly one CPU stack whose
      * leaf is its PC (CPU_PC lines precede STACK lines), and the sampled loop
-     * (run_sub_cpu, called from main) yields stacks deeper than the leaf. */
-    assert(p.cpu_stack_full);
+     * (run_sub_cpu, called from main) yields stacks deeper than the leaf. Not all
+     * are complete: the C library may use the frame pointer for something else. */
+    assert(p.cpu_stack_known);
     if (p.dropped_cpu == 0) assert(p.stack_cpu_samples == p.cpu_samples);
     assert(p.stack_cpu_lines >= 1);
     if (p.cpu_pc_lines <= 4096) assert(p.stack_cpu_leaf_unknown == 0);
@@ -2137,7 +2462,7 @@ int main(int argc, char **argv) {
     unlink(path);
     run_child(argv[0], "--sub-foreign-cpu", path, "1", "4000", "1", "0", 0);
     parse_prof_file(path, &p);
-    assert(p.cpu_stack_full && p.dropped_cpu == 0);
+    assert(p.cpu_stack_known && p.dropped_cpu == 0);
     printf("[7/10] 4 kHz CPU samples of short-lived foreign threads (%" PRIu64
            " single-frame samples, %" PRIu64 " us of CPU time)", p.stack_cpu_leaf_only_samples, p.cpu_us);
     fflush(stdout);
@@ -2146,9 +2471,66 @@ int main(int argc, char **argv) {
     /* The registered main thread is sampled too, and looks come late when other
      * programs keep the cores busy: far below the 2048 of an idle machine. */
     assert(p.stack_cpu_leaf_only_samples >= FOREIGN_LANES * FOREIGN_ROUNDS / 8);
+    assert(p.incomplete_cpu >= p.stack_cpu_leaf_only_samples);
 #else
     assert(p.cpu_samples >= FOREIGN_LANES * FOREIGN_ROUNDS && p.stack_cpu_max_depth == 1);
+    assert(p.incomplete_cpu == p.cpu_samples);
 #endif
+    unlink(path);
+    printf(": PASS\n");
+
+    /* Stacks that the program switches to: every place on them, and in the middle of a
+     * switch, shows all its callers up to the first function there. On Linux the
+     * samples are counted: one for each time sample_here runs. On macOS up to 2 % of them
+     * may lack their callers, those as a thread begins or ends and those before the first
+     * function of a stack has made its frame; each place has some 4 %. */
+#if defined(__APPLE__)
+#define SAMPLED(n, times) ((n) >= 1)
+#else
+#define SAMPLED(n, times) ((n) == (times))
+#endif
+    snprintf(path, sizeof(path), "/tmp/pion_prof_t7s_%ld.raw", (long)getpid());
+    unlink(path);
+    run_child(argv[0], "--sub-stacks", path, "1", "10000", "1", "0", 0);
+    parse_prof_file(path, &p);
+    void (*first)(void) = (void (*)(void))visit_begins;
+    uint64_t on_a = COUNT_STACKS(path, &p, "cpu", WHOLE, sample_here, on_stack_a, first, NULL),
+             on_b = COUNT_STACKS(path, &p, "cpu", WHOLE, sample_here, on_stack_b, first, NULL),
+             on_c = COUNT_STACKS(path, &p, "cpu", WHOLE, sample_here, on_stack_c, first, NULL),
+             on_own = COUNT_STACKS(path, &p, "cpu", INNER, sample_here, on_own_stack),
+             here = COUNT_STACKS(path, &p, "cpu", INNER, sample_here, (void (*)(void))visit),
+             there = COUNT_STACKS(path, &p, "cpu", WHOLE, sample_here, first, NULL);
+    printf("[7g] samples on three stacks that call each other: %" PRIu64 ", %" PRIu64 ", %" PRIu64 ", on the thread's own: %" PRIu64
+           ", in the middle of a switch: %" PRIu64 " + %" PRIu64 ", %" PRIu64 " of %" PRIu64 " incomplete",
+           on_a, on_b, on_c, on_own, here, there, p.incomplete_cpu, p.cpu_samples);
+    fflush(stdout);
+    assert(SAMPLED(on_a, 4) && SAMPLED(on_b, 4) && SAMPLED(on_c, 2) && SAMPLED(on_own, 4));
+    assert(SAMPLED(here, 4) && SAMPLED(there, 4) && SAMPLED(p.cpu_samples, 22));
+    assert(p.cpu_stack_known && p.incomplete_cpu * 50u <= p.cpu_samples);
+    unlink(path);
+    run_child(argv[0], "--sub-lost-stacks", path, "1", "10000", "1", "0", 0);
+    parse_prof_file(path, &p);
+    uint64_t untold = COUNT_STACKS(path, &p, "cpu", WHOLE, sample_here),
+             untold_inner = COUNT_STACKS(path, &p, "cpu", WHOLE, sample_here, on_untold_stack, first, NULL),
+             endless = COUNT_STACKS(path, &p, "cpu", WHOLE, sample_here, on_endless_stack, first, NULL),
+             no_fp = COUNT_STACKS(path, &p, "cpu", WHOLE, sample_without_fp);
+    printf("; told of by nobody: %" PRIu64 " + %" PRIu64 ", without an end: %" PRIu64 ", without a frame pointer: %" PRIu64
+           ", %" PRIu64 " of %" PRIu64 " incomplete", untold, untold_inner, endless, no_fp, p.incomplete_cpu, p.cpu_samples);
+    fflush(stdout);
+    assert(SAMPLED(untold, 1) && SAMPLED(untold_inner, 1) && SAMPLED(endless, 1) && SAMPLED(p.cpu_samples, 5));
+    assert(no_fp == SAMPLES_WITHOUT_FP);
+    assert((p.incomplete_cpu - (untold + untold_inner + endless + no_fp)) * 50u <= p.cpu_samples);
+    unlink(path);
+    run_child(argv[0], "--sub-mixed-stacks", path, "1", "10", "1", "0", 0);
+    unlink(path);
+    printf("; bounds looked up beside a thread that switches: never a mix");
+    run_child(argv[0], "--sub-alloc-stacks", path, "2", "10", "1", "0", 0);
+    parse_prof_file(path, &p);
+    uint64_t told_allocs = COUNT_STACKS(path, &p, "alloc_rt", OUTER, alloc_on_told_stack, first, NULL);
+    printf("; allocations: %" PRIu64 " with its callers, %" PRIu64 " of %" PRIu64 " incomplete",
+           told_allocs, p.incomplete_alloc, p.tag_alloc_cnt[PION_TAG_STRING]);
+    fflush(stdout);
+    assert(told_allocs == 1 && p.incomplete_alloc == 1 && p.tag_alloc_cnt[PION_TAG_STRING] == 2);
     unlink(path);
     printf(": PASS\n");
 

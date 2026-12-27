@@ -37,6 +37,24 @@ void pion_prof_resume(void);
 void pion_prof_reset(void);
 void pion_prof_thread_init(void);
 
+/* For code that runs on stacks of its own (fibers, coroutines). A walk needs the
+ * bounds of a stack, and by itself the profiler knows only those of the one a
+ * thread began on. So whoever switches says so twice: pion_prof_stack_switch right
+ * before the jump, and pion_prof_stack_switched as the first thing behind it, on the
+ * new stack, before anybody may free the one that was left or run on it. In between
+ * both count, so a sample in the middle of a switch has its callers too.
+ *
+ * [lo, hi) is the stack the thread goes to; NULL, NULL is the one it began on. *old_lo and
+ * *old_hi (each may be NULL) get the one it is on, in the same way, to be given to the
+ * switch back. The first function on a stack [lo, hi) must be entered with a frame
+ * pointer of 0: a walk that ends with it is whole, and any other counts as incomplete.
+ *
+ * They do nothing while nothing is profiled, nor on Windows. Only the profiling runtime
+ * has them, so a call stands in an #ifdef PION_PROF: `pionc build|run|bench --profile`
+ * compiles the C of packages with -DPION_PROF=1, and nothing else does. */
+void pion_prof_stack_switch(const void *lo, const void *hi, const void **old_lo, const void **old_hi);
+void pion_prof_stack_switched(void);
+
 /* Internal runtime hooks (invoked from pion_rt.c only under #ifdef PION_PROF) */
 void pion_prof_on_alloc(void *obj, uint32_t payload_size, size_t alloc_bytes,
                         uint16_t type_tag, void *drop_fn, int is_large);
@@ -80,6 +98,10 @@ void pion_prof_hook_entries(uint64_t out[4]);
  * own thread once it has paused and released its control lock, before it opens
  * the report (the retained table stays locked in retained mode). No-op on Windows. */
 void pion_prof_flush_for_test(void (*after_ctrl_unlock)(void));
+
+/* Test-only: the bounds of the stack where a CPU sample with this stack pointer
+ * looks for its callers. Returns 0 if it is on none that the profiler knows. */
+int pion_prof_stack_at_for_test(const void *sp, const void **lo, const void **hi);
 
 #ifdef __cplusplus
 }
