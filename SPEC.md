@@ -1272,7 +1272,9 @@ bench "bench name" {
       Wasm32 traps at the inner lock too (a `spawn` body runs there at the `spawn` call, so one that locks a mutex its spawner holds traps as well).
     - `m.unlock(v)` stores `v` (deep-frozen, checked exactly like `m.set(v)`) and releases the lock in one runtime call (`pion_mutex_set_and_unlock`);
       `m.unlock()` only releases it.
+      When references must be dropped before the release, `m.unlock(v)` stores with `pion_mutex_set_held` and releases with `pion_mutex_unlock`.
       Calling `m.unlock()` or `m.unlock(v)` when the calling thread does not hold `m` traps on both native and Wasm32.
+      It does so at once, without storing `v` or waiting for the thread that holds `m`, so a host that catches the Wasm32 trap and calls the instance again reads the old value.
       `m.update(f)` locks, calls `f` on the current value, stores its result (deep-frozen) with `pion_mutex_set`, drops all callback-held references before releasing the lock with `pion_mutex_unlock`, and returns `Unit`.
       For a non-`Send` payload the callback must be a closure literal.
       Each return path must return the original guarded parameter without escaping it, a newly constructed value whose non-`Send` parts all belong to that same guarded value or fresh callback locals (checked and linked into the lock region as an inward store, still subject to cross-thread type and mutable-global boundary checks), or a replacement that satisfies the ownership and thread-transfer checks of `Mutex::new`.
@@ -2596,6 +2598,7 @@ A runtime built as one object (`pionc`'s MSVC runtime object) compiles them into
 - `void    pion_mutex_set(void *m, int64_t new_val);`
 - `void    pion_mutex_set_and_unlock(void *m, int64_t new_val);` (stores `new_val`, releases the lock, then drops the old value, so its destructor runs outside the lock;
   aborts when the calling thread does not hold `m`)
+- `void    pion_mutex_set_held(void *m, int64_t new_val);` (stores `new_val` and keeps the lock; aborts when the calling thread does not hold `m`)
 - `void    pion_mutex_unlock(void *m);`
 - `void*   pion_atomic_new(int64_t init_val);`
 - `int64_t pion_atomic_load(void *a);`

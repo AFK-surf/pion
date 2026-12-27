@@ -229,6 +229,82 @@ if command -v node >/dev/null 2>&1; then
   inset_check wasm32 "$(PION_CACHE_DIR="$CAS_DIR/inset_w" "$PIONC" run --target wasm32 "$TMP_DIR/inset.pion")"
 fi
 
+# `m.unlock(v)` of a counted value by a thread that does not hold `m` aborts at once: it
+# neither waits for the holder nor stores `v`. The holder lets go only after a time-out,
+# which a correct build never reaches.
+cat > "$TMP_DIR/unheld.pion" <<'EOF'
+pub fn main(world : World) -> Int {
+  let m : Mutex[String] = Mutex::new("a" + 1.to_string())
+  let held : Channel[Int] = Channel::new(1)
+  let never : Channel[Int] = Channel::new(1)
+  scope(world, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      ignore(m.lock())
+      ignore(held.send(1))
+      ignore(never.recv_timeout(20000L))
+      io_println(world, "UNHELD waited for the holder")
+      m.unlock()
+    })
+    ignore(held.recv())
+    m.unlock("b" + 2.to_string())
+    io_println(world, "UNHELD stored")
+  })
+  0
+}
+EOF
+PION_CACHE_DIR="$CAS_DIR/unheld" "$PIONC" build --release -o "$TMP_DIR/unheld" "$TMP_DIR/unheld.pion"
+if UNHELD=$("$TMP_DIR/unheld" 2>&1); then
+  echo "FAIL: unlock(v) without the lock returned: $UNHELD" >&2
+  exit 1
+fi
+case "$UNHELD" in
+  *UNHELD*) echo "FAIL: unlock(v) without the lock: $UNHELD" >&2; exit 1 ;;
+  *"mutex not held"*) echo "unlock(v) without the lock -> aborts at once" ;;
+  *) echo "FAIL: unlock(v) without the lock, unexpected output: $UNHELD" >&2; exit 1 ;;
+esac
+
+# On Wasm32 the host may catch that trap and call the instance again: the value is the old one.
+if command -v node >/dev/null 2>&1; then
+  cat > "$TMP_DIR/unheld_w.pion" <<'EOF'
+let M : Mutex[String] = Mutex::new("a")
+
+pub extern "C" fn size() -> Int = "size" { M.with_lock(fn(v : String) -> Int { v.length() }) }
+
+pub extern "C" fn put(n : Int) -> Unit = "put" { M.unlock("b" + n.to_string()) }
+
+pub extern "C" fn lock_put(n : Int) -> Unit = "lock_put" {
+  ignore(M.lock())
+  M.unlock("b" + n.to_string())
+}
+
+pub fn main(_world : World) -> Int { 0 }
+EOF
+  for PROF in "" alloc rc; do
+    PION_CACHE_DIR="$CAS_DIR/unheld_w" "$PIONC" build --target wasm32 ${PROF:+--profile=$PROF} \
+      -o "$TMP_DIR/unheld_w$PROF.wasm" "$TMP_DIR/unheld_w.pion"
+  done
+  node --input-type=module -e '
+    import fs from "node:fs";
+    import { pathToFileURL } from "node:url";
+    const [dir, ...rts] = process.argv.slice(1);
+    for (const path of rts) for (const prof of ["", "alloc", "rc"]) {
+      const { createPionRuntime } = await import(pathToFileURL(path).href);
+      const rt = createPionRuntime({});
+      const { instance } = await WebAssembly.instantiate(fs.readFileSync(`${dir}/unheld_w${prof}.wasm`), rt.imports);
+      const e = instance.exports, what = `${path.split("/").pop()} ${prof || "plain"}`;
+      rt.bindExports(e);
+      const first = e.size();
+      let trap = null;
+      try { e.put(22); } catch (err) { trap = err; }
+      const after = e.size();
+      e.lock_put(333);
+      if (first !== 1 || !(trap instanceof WebAssembly.RuntimeError) || after !== 1 || e.size() !== 4)
+        throw new Error(`${what}: ${first}, ${trap}, ${after}, ${e.size()}`);
+      console.log(`unlock(v) without the lock wasm32 (${what}) -> traps, value kept`);
+    }
+  ' "$TMP_DIR" "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$ROOT_DIR/runtime/pion_wasm_rt_web.mjs"
+fi
+
 # `m.replace_with(f)`: each call hands out exactly the value it replaced, under
 # contention and on every return path, and a `set` in the callback keeps it alive.
 cat > "$TMP_DIR/replace.pion" <<'EOF'

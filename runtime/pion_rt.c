@@ -7489,6 +7489,7 @@ PION_HOT int32_t pion_mutex_try_lock(void *m_ptr, int64_t *out_val) {
     return 1;
 }
 
+/* unlock: 0 no; 1 yes, the caller must hold the mutex; 2 no, but the caller must hold it. */
 static PION_NOINLINE PION_MINSIZE_WHOLE void pion_mutex_set_impl(void *m_ptr, int64_t new_val, int unlock) {
     PionMutex *m = (PionMutex *)m_ptr;
     int owned = (atomic_load_explicit(&m->owner_tid, memory_order_relaxed) == (uint32_t)pion_cur_tid());
@@ -7507,7 +7508,7 @@ static PION_NOINLINE PION_MINSIZE_WHOLE void pion_mutex_set_impl(void *m_ptr, in
         old_val = m->val;
     }
     m->val = new_val;
-    if (unlock) {
+    if (unlock == 1) {
 #if !defined(PION_MODEL_CHECK) || MC_MUTANT != 3
         atomic_store_explicit(&m->owner_tid, 0u, memory_order_relaxed);
 #endif
@@ -7526,6 +7527,13 @@ PION_MINSIZE_WHOLE void pion_mutex_set(void *m_ptr, int64_t new_val) {
 
 PION_MINSIZE_WHOLE void pion_mutex_set_and_unlock(void *m_ptr, int64_t new_val) {
     pion_mutex_set_impl(m_ptr, new_val, 1);
+}
+
+/* The store of `m.unlock(v)` when references are dropped between it and the
+ * release: like the release, it aborts unless the caller holds the mutex,
+ * instead of waiting for it. */
+PION_MINSIZE_WHOLE void pion_mutex_set_held(void *m_ptr, int64_t new_val) {
+    pion_mutex_set_impl(m_ptr, new_val, 2);
 }
 
 PION_HOT void pion_mutex_unlock(void *m_ptr) {
