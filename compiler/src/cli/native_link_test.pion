@@ -948,6 +948,168 @@ test "an Apple link leaves out -L of a directory that is not there" (w : World) 
 }
 
 ///|
+test "a MinGW link takes the compiler's own libraries from the static ones" (w : World) {
+  let opts = drv_link_opts_empty()
+  for lib in ["foo", "pthread", "stdc++", "bar", "winpthread", "c++"] {
+    drv_push_link_lib(opts, lib)
+  }
+  opts.flags.push("-static-libstdc++")
+  opts.flags.push("-lown")
+  let own = fn(lib : String) -> String { "-Wl,-Bstatic -l" + lib + " -Wl,-Bdynamic" }
+  let static_libs = "-lfoo " + own("pthread") + " " + own("stdc++") + " -lbar " + own("winpthread") + " " + own("c++")
+  for case in [("amd64_win", true), ("amd64_win", false), ("amd64_sysv", false)] {
+    let (target, static_rt) = case
+    let (exe, _) = drv_build_cc_link_argv(
+      w, target, "g++ -static-libstdc++", false, "", ["/o/a.o"], "/rt/libx.a", opts, "", "", "/o/out", "", false, false, "", win_static_rt=static_rt,
+    )
+    let (lib, _) = drv_build_shared_link_argv(
+      w, target, "gcc", false, "", ["/o/a.o"], "/rt/libx.a", opts, "", "", "/o/out", false, false, "", win_static_rt=static_rt,
+    )
+    let libs = if static_rt { static_libs } else { "-lfoo -lpthread -lstdc++ -lbar -lwinpthread -lc++" }
+    let last = if static_rt { " -static-libgcc -Wl,-Bstatic" } else { "" }
+    let flags = if static_rt { " -lown" } else { " -static-libstdc++ -lown" }
+    let (exe_tail, lib_tail) = if target == "amd64_win" {
+      (flags + " -lm -lws2_32 -Wl,--stack,16777216" + last, flags + " -lm -lws2_32" + last)
+    } else {
+      let t = flags + " -Wl,--as-needed -lm -Wl,--no-as-needed -lpthread"
+      (t, t)
+    }
+    for pair in [(exe, exe_tail), (lib, lib_tail)] {
+      let (argv, tail) = pair
+      let line = drv_join_char(argv, " ")
+      if !drv_ends_with(line, " " + libs + tail + " -o /o/out") {
+        panic("the end of the link line for " + target + ": " + line)
+      }
+      if static_rt == line.contains("-static-libstdc++") {
+        panic("the link line for " + target + ": " + line)
+      }
+    }
+  }
+}
+
+///|
+test "which MinGW links take the compiler's own libraries from the static ones" (w : World) {
+  // A script plays the compiler, so not on Windows.
+  if (unsafe { c_cli_is_windows() }) != 0 {
+    return
+  }
+  let saved_abi = env_get(w, "PION_WIN_ABI")
+  let saved_cc = env_get(w, "CC")
+  drv_unsetenv("PION_WIN_ABI")
+  let d = cas_batch_test_dir(w)
+  let (cc, cas, lib) = (d + "/x86_64-w64-mingw32-gcc", d + "/cas", d + "/libpthread.a")
+  let _ = fs_write(
+    w,
+    cc,
+    "#!/bin/sh\necho \"$*\" >>'" +
+    d +
+    "/asked'\ncase \"$*\" in\n*-dumpmachine) echo x86_64-w64-mingw32 ;;\n*--sysroot=/none*) echo libpthread.a ;;\n*-print-file-name=*) ls '" +
+    lib +
+    "' 2>/dev/null || echo libpthread.a ;;\nesac\n",
+  )
+  let (rc, out) = drv_exec_env(["chmod", "755", cc], "", 2)
+  if rc != 0 {
+    panic("chmod: " + out)
+  }
+  let empty = drv_link_opts_empty()
+  let shared = drv_link_opts_empty()
+  shared.flags.push("-shared-libgcc")
+  let all_static = drv_link_opts_empty()
+  all_static.flags.push("-static")
+  let asked = fn() -> Int {
+    let mut n = 0
+    for line in drv_split_lines(fs_read(w, d + "/asked").unwrap_or("")) {
+      if drv_ends_with(line, "-print-file-name=libpthread.a") {
+        n = n + 1
+      }
+    }
+    n
+  }
+  // Without the library, then with it: the words behind the name make it another compiler, and so does a sysroot.
+  let without = drv_win_static_rt(w, cas, "amd64_win", "", cc + " -m64", empty)
+  let _ = fs_write(w, lib, "!<arch>\n")
+  let mut has = true
+  for _i in 0..<3 {
+    has = has && drv_win_static_rt(w, cas, "amd64_win", "", cc, empty)
+  }
+  if drv_win_static_rt(w, cas, "amd64_win", "/none", cc, empty) || asked() != 3 {
+    panic("another sysroot has libraries of its own")
+  }
+  drv_setenv("CC", cc)
+  let key = drv_effective_link_context_key(w, cas, "amd64_win", "", empty, Map([]))
+  let key_shared = drv_effective_link_context_key(w, cas, "amd64_win", "", shared, Map([]))
+  let key_none = drv_effective_link_context_key(w, cas, "amd64_win", "/none", empty, Map([]))
+  if without || !has || asked() != 3 {
+    panic("asked " + asked().to_string() + " times, without the library " + without.to_string() + ", with it " + has.to_string())
+  }
+  if !key.contains("-static-libgcc,-Wl,-Bstatic") || key_shared.contains("-Bstatic") || key_none.contains("-Bstatic") {
+    panic("the key of a link: " + key + " and " + key_shared + " and " + key_none)
+  }
+  for case in [("", shared), (" -shared-libgcc", empty), ("", all_static), (" -static", empty)] {
+    let (words, opts) = case
+    if drv_win_static_rt(w, cas, "amd64_win", "", cc + words, opts) {
+      panic("this link keeps the libraries it had: " + words + " " + drv_join_char(opts.flags, " "))
+    }
+  }
+  if drv_win_static_rt(w, cas, "amd64_win", "", "zig cc", empty) || drv_win_static_rt(w, cas, "amd64_sysv", "", cc, empty) {
+    panic("a link by Zig or for Linux keeps the libraries it had")
+  }
+  drv_setenv("PION_WIN_ABI", "msvc")
+  if drv_win_static_rt(w, cas, "amd64_win", "", cc, empty) || asked() != 3 {
+    panic("a link for MSVC keeps the libraries it had")
+  }
+  nl_test_restore_env("CC", saved_cc)
+  nl_test_restore_env("PION_WIN_ABI", saved_abi)
+  drv_rm_rf(w, d)
+}
+
+///|
+test "where a MinGW compiler has its static libraries is kept for other processes" (w : World) {
+  // Any real compiler that has a static `libpthread.a` will do. On Windows it is
+  // MinGW's, which is started as `gcc` and is `gcc.exe`.
+  let saved_abi = env_get(w, "PION_WIN_ABI")
+  drv_unsetenv("PION_WIN_ABI")
+  let d = cas_batch_test_dir(w)
+  let (cas, other) = (d + "/cas", d + "/libpthread.a")
+  let _ = fs_write(w, other, "!<arch>\n")
+  let is_win = (unsafe { c_cli_is_windows() }) != 0
+  let cc = if is_win { drv_resolve_cc_driver(w, "amd64_win", false) } else { "cc" }
+  // Each asks as a process of its own would.
+  let ask = fn(driver : String) -> Bool {
+    DRV_WIN_STATIC_RT_MEMO.with_lock(fn(m : Map[String, Bool]) -> Unit { m.clear() })
+    drv_win_static_rt(w, cas, "amd64_win", "", driver, drv_link_opts_empty())
+  }
+  let answers = fn() -> Array[String] {
+    if fs_is_dir(w, cas + "/ccver") { fs_list_dir(w, cas + "/ccver") } else { [] }
+  }
+  // Which compiler `env` runs, its name does not say.
+  let _ = ask("env " + cc)
+  if answers().length() != 0 {
+    panic("kept what `env` was asked")
+  }
+  if ask(cc) {
+    let files = answers()
+    if files.length() != 1 {
+      panic("kept " + files.length().to_string() + " answers of " + cc)
+    }
+    let kept = cas + "/ccver/" + files[0]
+    let said = fs_read(w, kept).unwrap_or("")
+    let _ = fs_write(w, kept, other)
+    if !ask(cc) || fs_read(w, kept).unwrap_or("") != other {
+      panic("a path that was kept is asked for again")
+    }
+    let _ = fs_remove(w, other)
+    if !ask(cc) || fs_read(w, kept).unwrap_or("") != said {
+      panic("a path of a file that is gone still counts")
+    }
+  } else if is_win && drv_find_tool_path(w, cc) != "" && !drv_is_windows_msvc_cc(w, "amd64_win", cc) {
+    panic(cc + " of MinGW has no static libpthread.a")
+  }
+  nl_test_restore_env("PION_WIN_ABI", saved_abi)
+  drv_rm_rf(w, d)
+}
+
+///|
 test "direct Apple ld argv" (w : World) {
   let d = cas_batch_test_dir(w)
   let bin = d + "/tc/usr/bin"
