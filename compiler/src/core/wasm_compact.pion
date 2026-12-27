@@ -152,42 +152,49 @@ fn wasm_compact_add_ref_weights(
   }
 }
 
-///| Reorder stream slots by descending `counts` (already weighted); ties keep slot order.
+///| Promote only internal `__pion_rtw2_*` helpers to low LEB128 slots; keep all user order intact.
 fn wasm_compact_reorder_stream(
-  stream : WasmStreamReady,
-  defs : Map[String, Int],
-  counts : Array[Int],
+  stream : WasmStreamReady, defs : Map[String, Int], counts : Array[Int], user_fn_base : Int,
 ) -> Unit {
   let n = stream.f_names.length()
   if n <= 1 || counts.length() != n { return }
+  let cap1 = if user_fn_base < 128 { 128 - user_fn_base } else { 0 }
+  let rt : Array[Int] = []; let mut fi = 0
+  while fi < n {
+    let c = counts[fi]; let gidx = user_fn_base + fi
+    if stream.f_names[fi].starts_with("__pion_rtw2_") && !stream.f_exps[fi] &&
+      ((gidx >= 16384 && c >= 2) || (cap1 > 0 && gidx >= 128 && c >= 4)) { rt.push(fi) }
+    fi = fi + 1
+  }
+  if rt.length() == 0 { return }
+  if rt.length() > 1 { wasm_sort_order_desc(rt, counts) }
+  let picked = Array::make(n, false); let rt_hi : Array[Int] = []; let rt_lo : Array[Int] = []
+  let mut cut2 = if user_fn_base + n > 16384 { 16383 - user_fn_base } else { n }
+  for x in rt {
+    let d1 = cap1 - 1 - rt_hi.length(); let from3 = x > cut2
+    let hi_gain = if from3 { counts[x] + counts[x] } else { counts[x] }
+    let hi_cost = if d1 >= 0 && d1 < n { counts[d1] + (if from3 && cut2 >= cap1 && cut2 < n { counts[cut2] } else { 0 }) } else { 0 }
+    if cap1 > 0 && d1 >= 0 && d1 < n && (!from3 || cut2 >= cap1) && hi_gain > hi_cost {
+      rt_hi.push(x); picked[x] = true
+      if from3 || x == cut2 { cut2 = cut2 - 1; while cut2 >= 0 && picked[cut2] { cut2 = cut2 - 1 } }
+    } else if from3 && cut2 >= cap1 && cut2 < n && counts[x] > counts[cut2] {
+      rt_lo.push(x); picked[x] = true
+      cut2 = cut2 - 1; while cut2 >= 0 && picked[cut2] { cut2 = cut2 - 1 }
+    }
+  }
+  if rt_hi.length() == 0 && rt_lo.length() == 0 { return }
   let order : Array[Int] = []
-  let mut fi = 0
-  while fi < n { order.push(fi); fi = fi + 1 }
-  wasm_sort_order_desc(order, counts)
-  let mut any_swap = false
-  fi = 0
-  while fi < n {
-    if order[fi] != fi { any_swap = true; break }
-    fi = fi + 1
-  }
-  if !any_swap { return }
-  let old_names : Array[String] = []; let old_exps : Array[Bool] = []; let old_ret : Array[Int] = []
-  let old_par : Array[Array[Int]] = []; let old_ext : Array[Bool] = []; let old_ref : Array[Int] = []
-  fi = 0
-  while fi < n {
-    old_names.push(stream.f_names[fi]); old_exps.push(stream.f_exps[fi])
-    old_ret.push(stream.f_ret_tys[fi]); old_par.push(stream.f_param_tys[fi])
-    old_ext.push(stream.slot_is_extra[fi]); old_ref.push(stream.slot_ref[fi])
-    fi = fi + 1
-  }
-  defs.clear()
-  fi = 0
+  for x in rt_hi { order.push(x) }; fi = 0
+  while fi < cap1 && fi < n { if !picked[fi] { order.push(fi) }; fi = fi + 1 }
+  for x in rt_lo { order.push(x) }
+  while fi < n { if !picked[fi] { order.push(fi) }; fi = fi + 1 }
+  let on = stream.f_names.copy(); let oe = stream.f_exps.copy(); let or_ = stream.f_ret_tys.copy()
+  let op = stream.f_param_tys.copy(); let ox = stream.slot_is_extra.copy(); let of_ = stream.slot_ref.copy()
+  defs.clear(); fi = 0
   while fi < n {
     let s = order[fi]
-    stream.f_names[fi] = old_names[s]; stream.f_exps[fi] = old_exps[s]
-    stream.f_ret_tys[fi] = old_ret[s]; stream.f_param_tys[fi] = old_par[s]
-    stream.slot_is_extra[fi] = old_ext[s]; stream.slot_ref[fi] = old_ref[s]
-    defs.set(old_names[s], fi)
-    fi = fi + 1
+    stream.f_names[fi] = on[s]; stream.f_exps[fi] = oe[s]; stream.f_ret_tys[fi] = or_[s]
+    stream.f_param_tys[fi] = op[s]; stream.slot_is_extra[fi] = ox[s]; stream.slot_ref[fi] = of_[s]
+    defs.set(on[s], fi); fi = fi + 1
   }
 }
