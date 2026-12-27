@@ -379,3 +379,216 @@ for want in "BAD-WAIT" "FAIL: wait-any bad" "[BG_TIME] wait-any bad:"; do
   case "$OUT" in *"$want"*) ;; *) fail "case 5b output lacks '$want': $OUT" ;; esac
 done
 echo "[PASS] bg-tasks: bg_task_count and bg_task_wait_any drain steps and fail closed"
+
+# 6. Windows Job Object grace poll in scripts/bg-lib.sh: execute the extracted
+#    _bg_py against a stubbed kernel32 and virtual monotonic clock so transient
+#    ActiveProcesses > 0 after WaitForSingleObject does not emit a false [WARN],
+#    while genuine stragglers past the 250 ms grace still warn and get reaped.
+python3 -S - "$ROOT_DIR/scripts/bg-lib.sh" <<'PYEOF'
+import ctypes, ctypes.wintypes, io, os, re, shlex, shutil, subprocess, sys, time, types
+
+txt = open(sys.argv[1], encoding="utf-8").read()
+m = re.search(r"_bg_py='\n(.*?)\n'\n", txt, re.S)
+assert m, "missing _bg_py in scripts/bg-lib.sh"
+bg_py_code = compile(m.group(1), sys.argv[1] + ":_bg_py", "exec")
+
+
+def run_case(name, pre_queries, post_queries, exit_rc=0):
+    events = []
+    clock = [100.0]
+    terminated = [False]
+    pre_idx = [0]
+    post_idx = [0]
+
+    def fake_monotonic():
+        return clock[0]
+
+    def fake_sleep(dt):
+        events.append(("sleep", round(dt, 4)))
+        clock[0] += dt
+
+    def fake_time():
+        raise AssertionError(f"{name}: _bg_py must use time.monotonic(), not time.time()")
+
+    class _Fn:
+        def __init__(self, impl):
+            self._impl = impl
+            self.argtypes = None
+            self.restype = None
+
+        def __call__(self, *args):
+            return self._impl(*args)
+
+    class _FakeK32:
+        def __init__(self):
+            self.CreateJobObjectW = _Fn(lambda _sa, _nm: 111)
+            self.SetInformationJobObject = _Fn(lambda _j, _cls, _info, _sz: 1)
+            self.GetCurrentProcess = _Fn(lambda: 10)
+            self.DuplicateHandle = _Fn(self._dup)
+            self.CreateProcessW = _Fn(self._create_proc)
+            self.AssignProcessToJobObject = _Fn(lambda _j, _p: 1)
+            self.ResumeThread = _Fn(lambda _t: 1)
+            self.WaitForSingleObject = _Fn(lambda _p, _ms: 0)
+            self.GetExitCodeProcess = _Fn(self._exit_code)
+            self.QueryInformationJobObject = _Fn(self._query_job)
+            self.TerminateJobObject = _Fn(self._terminate_job)
+            self.TerminateProcess = _Fn(lambda _p, _c: 1)
+            self.CloseHandle = _Fn(self._close)
+
+        def _dup(self, _sp, _sh, _tp, dst_ptr, _acc, _inh, _opt):
+            dst_ptr._obj.value = 789
+            return 1
+
+        def _create_proc(self, _app, _cmd, _pa, _ta, _inh, _fl, _env, _cwd, _si, pi_ptr):
+            pi = pi_ptr._obj
+            pi.hProcess = 222
+            pi.hThread = 333
+            pi.dwProcessId = 444
+            pi.dwThreadId = 555
+            return 1
+
+        def _exit_code(self, _p, rc_ptr):
+            rc_ptr._obj.value = exit_rc
+            return 1
+
+        def _query_job(self, job, info_class, acct_ptr, _sz, _ret):
+            assert job == 111 and info_class == 1, (job, info_class)
+            if not terminated[0]:
+                idx = min(pre_idx[0], len(pre_queries) - 1)
+                pre_idx[0] += 1
+                res = pre_queries[idx]
+                events.append(("pre_query", res))
+            else:
+                idx = min(post_idx[0], len(post_queries) - 1)
+                post_idx[0] += 1
+                res = post_queries[idx]
+                events.append(("post_query", res))
+            if res is None:
+                return 0
+            active, total, user, kernel = res
+            acct = acct_ptr._obj
+            acct.ActiveProcesses = active
+            acct.TotalProcesses = total
+            acct.TotalUserTime = user
+            acct.TotalKernelTime = kernel
+            return 1
+
+        def _terminate_job(self, job, code):
+            assert job == 111 and code == 1, (job, code)
+            terminated[0] = True
+            events.append(("terminate", job, code, err_buf.getvalue()))
+            return 1
+
+        def _close(self, h):
+            if h == 111:
+                events.append(("close_job", h))
+            return 1
+
+    err_buf = io.StringIO()
+    saved = (
+        sys.platform, sys.argv, sys.stderr,
+        os.open, os.close, shutil.which,
+        time.monotonic, time.sleep, time.time,
+        getattr(ctypes, "WinDLL", None), hasattr(ctypes, "WinDLL"),
+        getattr(ctypes, "get_last_error", None), hasattr(ctypes, "get_last_error"),
+        sys.modules.get("msvcrt"), "msvcrt" in sys.modules,
+    )
+    fake_msvcrt = types.ModuleType("msvcrt")
+    fake_msvcrt.get_osfhandle = lambda fd: fd
+    try:
+        sys.platform = "win32"
+        sys.argv = ["bg", "true"]
+        sys.stderr = err_buf
+        os.open = lambda _p, _f: 9
+        os.close = lambda _fd: None
+        shutil.which = lambda _cmd: None
+        time.monotonic = fake_monotonic
+        time.sleep = fake_sleep
+        time.time = fake_time
+        ctypes.WinDLL = lambda _name, use_last_error=False: _FakeK32()
+        ctypes.get_last_error = lambda: 0
+        sys.modules["msvcrt"] = fake_msvcrt
+        rc = None
+        try:
+            exec(bg_py_code, {"__name__": "__main__"})
+        except SystemExit as exc:
+            rc = exc.code
+    finally:
+        (
+            sys.platform, sys.argv, sys.stderr,
+            os.open, os.close, shutil.which,
+            time.monotonic, time.sleep, time.time,
+            old_windll, had_windll, old_gle, had_gle,
+            old_msvcrt, had_msvcrt,
+        ) = saved
+        if had_windll:
+            ctypes.WinDLL = old_windll
+        else:
+            delattr(ctypes, "WinDLL")
+        if had_gle:
+            ctypes.get_last_error = old_gle
+        else:
+            delattr(ctypes, "get_last_error")
+        if had_msvcrt:
+            sys.modules["msvcrt"] = old_msvcrt
+        else:
+            sys.modules.pop("msvcrt", None)
+
+    assert rc == exit_rc, f"{name}: rc={rc}, want {exit_rc}"
+    assert ("close_job", 111) in events, f"{name}: job handle not closed: {events}"
+    return err_buf.getvalue(), events, clock[0] - 100.0
+
+
+# 6a. First query already 0: no grace sleep, no [WARN], [BG_CPU] emitted before terminate.
+err, ev, dt = run_case("immediate_zero", [(0, 1, 10_000_000, 2_000_000)], [(0, 1, 10_000_000, 2_000_000)], exit_rc=0)
+assert err == "[BG_CPU] user=1.0s kernel=0.2s processes=1\n", f"immediate_zero stderr: {err!r}"
+assert dt == 0.0 and not any(e[0] == "sleep" for e in ev), f"immediate_zero slept: {ev}"
+term = [e for e in ev if e[0] == "terminate"]
+assert len(term) == 1 and term[0][3] == err, f"immediate_zero terminate: {ev}"
+
+# 6b. Transient ActiveProcesses=1 clears on second query: 0 [WARN], final acct reported.
+err, ev, dt = run_case(
+    "transient_clears",
+    [(1, 1, 1_000_000, 0), (0, 2, 3_000_000, 1_000_000)],
+    [(0, 2, 3_000_000, 1_000_000)],
+    exit_rc=7,
+)
+assert err == "[BG_CPU] user=0.3s kernel=0.1s processes=2\n", f"transient_clears stderr: {err!r}"
+assert "[WARN]" not in err, f"transient_clears warned: {err!r}"
+sleeps = [e[1] for e in ev if e[0] == "sleep"]
+assert sleeps == [0.01], f"transient_clears sleeps: {sleeps}"
+term = [e for e in ev if e[0] == "terminate"]
+assert len(term) == 1 and term[0][3] == err, f"transient_clears terminate: {ev}"
+
+# 6c. Genuine straggler persists past 250 ms grace: [WARN] emitted, TerminateJobObject reaps it.
+err, ev, dt = run_case(
+    "straggler_reaped",
+    [(1, 2, 2_000_000, 1_000_000)],
+    [(1, 2, 2_000_000, 1_000_000), (0, 2, 2_000_000, 1_000_000)],
+    exit_rc=3,
+)
+want_err = (
+    "[BG_CPU] user=0.2s kernel=0.1s processes=2\n"
+    "[WARN] bg-lib: reaping 1 straggler Windows job process(es)\n"
+)
+assert err == want_err, f"straggler_reaped stderr: {err!r}"
+term_idx = next(i for i, e in enumerate(ev) if e[0] == "terminate")
+pre_sleeps = [e[1] for e in ev[:term_idx] if e[0] == "sleep"]
+post_sleeps = [e[1] for e in ev[term_idx:] if e[0] == "sleep"]
+assert all(s == 0.01 for s in pre_sleeps) and 0.249 <= sum(pre_sleeps) <= 0.27, f"straggler grace sleeps: {pre_sleeps}"
+assert post_sleeps == [0.02], f"straggler post-terminate sleeps: {post_sleeps}"
+assert ev[term_idx][3] == want_err, f"straggler warning not flushed before terminate: {ev[term_idx]!r}"
+
+# 6d. QueryInformationJobObject fails on first call: no output, still terminates job.
+err, ev, dt = run_case("first_query_fails", [None], [None], exit_rc=0)
+assert err == "", f"first_query_fails stderr: {err!r}"
+assert dt == 0.0 and any(e[0] == "terminate" for e in ev), f"first_query_fails events: {ev}"
+
+# 6e. QueryInformationJobObject fails during grace: no stale output, still terminates job.
+err, ev, dt = run_case("grace_query_fails", [(1, 1, 5_000_000, 0), None], [None], exit_rc=5)
+assert err == "", f"grace_query_fails stderr: {err!r}"
+sleeps = [e[1] for e in ev if e[0] == "sleep"]
+assert sleeps == [0.01] and any(e[0] == "terminate" for e in ev), f"grace_query_fails events: {ev}"
+
+print("[PASS] bg-lib Windows job grace: transient ActiveProcesses cleared without WARN; stragglers warned and reaped; query failures safe")
+PYEOF

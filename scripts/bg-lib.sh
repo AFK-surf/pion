@@ -254,15 +254,24 @@ if not k32.GetExitCodeProcess(pi.hProcess, ctypes.byref(rc_dw)):
 k32.CloseHandle(pi.hProcess)
 rc = rc_dw.value
 acct = _ACCT()
-if k32.QueryInformationJobObject(job, 1, ctypes.byref(acct), ctypes.sizeof(acct), None):
+queried = bool(k32.QueryInformationJobObject(job, 1, ctypes.byref(acct), ctypes.sizeof(acct), None))
+# Windows can signal pi.hProcess before Job Object ActiveProcesses drops to 0.
+if queried and acct.ActiveProcesses > 0:
+    grace = time.monotonic() + 0.25
+    while acct.ActiveProcesses > 0 and time.monotonic() < grace:
+        time.sleep(0.01)
+        queried = bool(k32.QueryInformationJobObject(job, 1, ctypes.byref(acct), ctypes.sizeof(acct), None))
+        if not queried:
+            break
+if queried:
     sys.stderr.write("[BG_CPU] user=%.1fs kernel=%.1fs processes=%d\n" % (
         acct.TotalUserTime / 1e7, acct.TotalKernelTime / 1e7, acct.TotalProcesses))
     if acct.ActiveProcesses > 0:
         sys.stderr.write("[WARN] bg-lib: reaping %d straggler Windows job process(es)\n" % acct.ActiveProcesses)
     sys.stderr.flush()
 k32.TerminateJobObject(job, 1)
-deadline = time.time() + 2.0
-while time.time() < deadline:
+deadline = time.monotonic() + 2.0
+while time.monotonic() < deadline:
     if not k32.QueryInformationJobObject(job, 1, ctypes.byref(acct), ctypes.sizeof(acct), None):
         break
     if acct.ActiveProcesses == 0:
