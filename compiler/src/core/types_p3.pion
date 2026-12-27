@@ -8997,6 +8997,9 @@ fn check_fn_call(
         facts, i,
         formal=ty_at(finfo.param_tys, i),
       )
+      if track_cl_retry {
+        tc.closure_retry_depth = tc.closure_retry_depth - 1
+      }
       tc_exit_default_arg_scope(tc, saved_def_scope)
       if !is_def {
         if i < fnval_exp.length() { fnval_exp[i] = tc_fnval_exp_key(arg_exp) }
@@ -9035,9 +9038,7 @@ fn check_fn_call(
         if has_tp { unify_tparams_m(finfo.param_tys[i], eff_aty, subst, subst_modes, 1) }
         if unbound_param_tps.length() > 0 && any_tparam_now_concrete(unbound_param_tps, subst) {
           qt_tx_rollback(tc, qt_mark)
-          while tc.diagnostics.length() > diag_mark {
-            let _ = tc.diagnostics.pop()
-          }
+          tc_drop_diags(tc, diag_mark, env=Some(env))
           while tc.unres_closures.length() > unres_clo_mark {
             let _ = tc.unres_closures.pop()
           }
@@ -9104,9 +9105,6 @@ fn check_fn_call(
             }
           }
           if has_tp { unify_tparams_m(finfo.param_tys[i], eff_aty, subst, subst_modes, 1) }
-        }
-        if track_cl_retry {
-          tc.closure_retry_depth = tc.closure_retry_depth - 1
         }
         let err_masked = match eff_aty {
           TError => true
@@ -10592,15 +10590,14 @@ fn closure_cached_capture_names(
 }
 
 ///|
-/// Builds the cache key for checking `EClosure` during two-pass generic-callback retries.
+/// Builds the cache key for checking `EClosure` during the first check of a generic callback around it.
 ///
-/// Side-table invariant: in two-pass generic call inference, attempt 1 (with `TError`-masked
-/// expected type) always runs before attempt 2 (with concrete expected type). When an outer
-/// retry revisits a nested closure, attempt 1 hits its cached entry (replaying rollback-sensitive
-/// `diagnostics`, `eq_uses` and `op_tparams` without overwriting side tables) and
-/// attempt 2 hits its cached entry, so the last real body check that wrote side tables
-/// (`expr_tys`, `call_targets`, `let_infer`, `resolved_method_calls`, `closure_infer`,
-/// `analyze_closure_captures`) matches the final concrete cache key.
+/// Callbacks in callbacks would be checked twice each, so 2^n times. A first check only has to find types, and these
+/// depend on what is in the key. What else a check of the body finds does not: who owns the captured locals afterwards,
+/// what is reported at the end of the declaration, and what is recorded for the lowering (`expr_tys`, `call_targets`,
+/// `let_infer`, `resolved_method_calls`, `closure_infer`, ...), where the last check of the body counts. So the second
+/// check of a callback takes nothing from the cache: every closure in it is checked once more. (A callback that gets no
+/// second check, because its types stay unknown, is an error.)
 fn closure_build_cache_key(
   tc : TypeChecker,
   env : Env,
@@ -10696,10 +10693,9 @@ fn closure_replay_cache_entry(
   sp : Span,
   entry : ClosureCheckCacheEntry,
 ) -> Ty {
-  let mut di = 0
-  while di < entry.diags.length() {
-    tc.diagnostics.push(entry.diags[di])
-    di = di + 1
+  for d in entry.diags {
+    tc.diagnostics.push(Diagnostic::{ ..d, edits: [] })
+    for e in d.edits { tc_add_edit(tc, e) }
   }
   let mut ei = 0
   while ei < entry.eq_uses.length() {
