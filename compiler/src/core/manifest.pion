@@ -1534,13 +1534,102 @@ pub fn elf_fast_ld_link_flags(fuse_flag : String, is_zig : Bool) -> Array[String
 }
 
 ///|
+/// The linker that a flag picks: `-fuse-ld=<name>`, or clang-cl's
+/// `/clang:-fuse-ld=<name>`.
+fn mf_fuse_ld(flag : String) -> Option[String] {
+  let f = if mf_is_handed_on(flag) { slice_str(flag, 7, flag.length()) } else { flag }
+  if mf_starts_with(f, "-fuse-ld=") { Some(slice_str(f, 9, f.length())) } else { None }
+}
+
+///|
+fn mf_is_handed_on(flag : String) -> Bool {
+  mf_starts_with(flag, "/clang:") || mf_starts_with(flag, "-clang:")
+}
+
+///|
+/// Whether an MSVC link runs `lld-link`, by its flags: the last `-fuse-ld=`
+/// names it (in any case, by a path, with `.exe` or a version), or there is
+/// none and `win_translate_msvc_flags_ex` adds `-fuse-ld=lld`. clang-cl reads
+/// what `/clang:` hands on behind all other flags.
+pub fn msvc_flags_pick_lld(flags : Array[String]) -> Bool {
+  let mut picked = "lld"
+  let mut handed_on = false
+  let mut i = 0
+  while i < flags.length() {
+    let late = mf_is_handed_on(flags[i])
+    match mf_fuse_ld(flags[i]) {
+      Some(name) => if late || !handed_on {
+        picked = name
+        handed_on = late
+      }
+      None => ()
+    }
+    i = i + mf_flag_items(flags[i])
+  }
+  let mut at = picked.length()
+  while at > 0 && str_code_at(picked, at - 1) != 47 && str_code_at(picked, at - 1) != 92 {
+    at = at - 1
+  }
+  mf_starts_with(mf_ascii_upper(slice_str(picked, at, picked.length())), "LLD")
+}
+
+///|
+/// 2 for `-Xlinker`: what follows it is the linker's, whatever it looks like.
+fn mf_flag_items(flag : String) -> Int {
+  if flag == "-Xlinker" { 2 } else { 1 }
+}
+
+///|
+/// How many items of a `-Wl,` list GNU ld's `--wrap=<sym>` (1) or
+/// `--wrap,<sym>` (2) takes at `i`; 0 when there is another option, or no
+/// symbol.
+fn mf_wrap_items(items : Array[String], i : Int) -> Int {
+  if mf_starts_with(items[i], "--wrap=") && items[i].length() > 7 {
+    1
+  } else if items[i] == "--wrap" && i + 1 < items.length() && items[i + 1] != "" {
+    2
+  } else {
+    0
+  }
+}
+
+///|
+/// The symbol that the option at `i` names, when `mf_wrap_items` found one.
+fn mf_wrap_symbol(items : Array[String], i : Int) -> String {
+  if items[i] == "--wrap" { items[i + 1] } else { slice_str(items[i], 7, items[i].length()) }
+}
+
+///|
+/// The symbols that `-Wl,--wrap=<sym>` and `-Wl,--wrap,<sym>` name, in order.
+/// `link.exe` has no such option, so it links them without their wrappers.
+pub fn link_flags_wrapped_symbols(flags : Array[String]) -> Array[String] {
+  let out : Array[String] = []
+  let mut i = 0
+  while i < flags.length() {
+    if mf_starts_with(flags[i], "-Wl,") {
+      let items = mf_split_commas(slice_str(flags[i], 4, flags[i].length()))
+      let mut k = 0
+      while k < items.length() {
+        let n = mf_wrap_items(items, k)
+        if n > 0 { out.push(mf_wrap_symbol(items, k)) }
+        k = k + (if n > 0 { n } else { 1 })
+      }
+    }
+    i = i + mf_flag_items(flags[i])
+  }
+  out
+}
+
+///|
 /// Translates GCC/MinGW-style link flags into Clang Windows MSVC target flags,
 /// ensuring `-fuse-ld=lld` (unless another `-fuse-ld=` is present), `-lws2_32`,
-/// `/OPT:REF`, `/OPT:SAFEICF` (or `/OPT:NOICF` when `safe_icf` is false or
+/// `/OPT:REF`, `/OPT:SAFEICF` (or `/OPT:NOICF` when `is_lld_link` is false or
 /// `no_icf`/`no_gc` is true, preventing `lld-link` from defaulting to unsafe
 /// `/OPT:ICF` on both executables and DLLs), and (for executables)
 /// `-Wl,/STACK:16777216` plus `/INCREMENTAL:NO` (unless overridden or
 /// incompatible with explicit `/INCREMENTAL`), without `-lm` or `-lpthread`.
+/// `--wrap` becomes `lld-link`'s `-wrap:<sym>`; for `link.exe`, which has
+/// nothing like it, it is left out.
 pub fn win_translate_msvc_flags(
   flags : Array[String],
   is_cdylib : Bool,
@@ -1552,7 +1641,7 @@ pub fn win_translate_msvc_flags(
 pub fn win_translate_msvc_flags_ex(
   flags : Array[String],
   is_cdylib : Bool,
-  safe_icf : Bool,
+  is_lld_link : Bool,
   no_gc : Bool,
   no_icf : Bool,
 ) -> Array[String] {
@@ -1613,7 +1702,7 @@ pub fn win_translate_msvc_flags_ex(
     } else if fl == "-lm" || fl == "-lpthread" {
       ()
     } else {
-      if mf_starts_with(fl, "-fuse-ld=") {
+      if mf_fuse_ld(fl) is Some(_) {
         has_fuse_ld = true
         out.push(fl)
       } else {
@@ -1642,7 +1731,13 @@ pub fn win_translate_msvc_flags_ex(
         while ti < toks.length() {
           let tok = toks[ti]
           let rtok = raw_toks[ti]
-          if has_wl && tok == "--STACK" && ti + 1 < raw_toks.length() {
+          let wrap_items = if has_wl { mf_wrap_items(raw_toks, ti) } else { 0 }
+          if wrap_items > 0 {
+            saw_msvc_link_opt = true
+            in_opt = false
+            if is_lld_link { expanded.push("-Wl,-wrap:" + mf_wrap_symbol(raw_toks, ti)) }
+            ti = ti + wrap_items - 1
+          } else if has_wl && tok == "--STACK" && ti + 1 < raw_toks.length() {
             has_stack = true
             saw_msvc_link_opt = true
             in_opt = false
@@ -1753,7 +1848,7 @@ pub fn win_translate_msvc_flags_ex(
     }
   }
   if !has_opt_icf {
-    if !user_enabled_incremental && safe_icf && !no_icf && !eff_no_gc {
+    if !user_enabled_incremental && is_lld_link && !no_icf && !eff_no_gc {
       out.push("-Wl,/OPT:SAFEICF")
     } else {
       out.push("-Wl,/OPT:NOICF")

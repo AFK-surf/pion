@@ -641,6 +641,84 @@ test "Windows MSVC /OPT:REF /OPT:SAFEICF defaults, guardrails, tail order, and C
 }
 
 ///|
+test "Windows MSVC --wrap goes to lld-link, and link.exe leaves it out with one warning" (w : World) {
+  let opts = drv_link_opts_empty()
+  opts.libs.push("foo")
+  opts.flags.push("-Wl,--wrap=one")
+  opts.flags.push("-Wl,--wrap,two")
+  let exe = fn(driver : String) -> Array[String] {
+    let (argv, _) = drv_build_cc_link_argv(
+      w, "amd64_win", driver, true, "", ["a.o"], "rt.a", opts, "", "", "out.exe", "", false, false, "",
+    )
+    argv
+  }
+  let dll = fn(driver : String) -> Array[String] {
+    let (argv, _) = drv_build_shared_link_argv(
+      w, "amd64_win", driver, true, "", ["a.o"], "rt.a", opts, "", "", "out.dll", false, false, "",
+    )
+    argv
+  }
+  let warning = fn(driver : String) -> String { drv_msvc_unwrapped_warning(w, "amd64_win", driver, opts.flags) }
+  let wraps = fn(argv : Array[String]) -> Array[String] {
+    let out : Array[String] = []
+    // Not the program itself: "wrap" may be a part of its path.
+    let mut i = 1
+    while i < argv.length() {
+      if drv_find_substr(argv[i], "wrap", 0) >= 0 { out.push(argv[i]) }
+      i = i + 1
+    }
+    out
+  }
+  let want = "warning: link.exe has no `--wrap`, so calls to these symbols go past their wrappers (link with lld-link instead): one, two"
+  // Through lld-link with `wrapped`, or through link.exe without its wrappers and with the warning.
+  let check = fn(driver : String, wrapped : Array[String]) -> Unit {
+    if wraps(exe(driver)) != wrapped || wraps(dll(driver)) != wrapped ||
+      warning(driver) != (if wrapped.length() > 0 { "" } else { want }) {
+      panic(driver + " " + opts.flags.join(" ") + ": " + exe(driver).join(" ") + "; " + dll(driver).join(" ") + "; " + warning(driver))
+    }
+  }
+  let for_clang = ["-Wl,-wrap:one", "-Wl,-wrap:two"]
+  let for_cl = ["-wrap:one", "-wrap:two"]
+
+  // The program may lie in a directory with a space, or have arguments of its own.
+  let dir = cas_batch_test_dir(w)
+  let _ = fs_mkdir_p(w, dir + "/a wrap")
+  for name in ["cl.exe", "clang-cl.exe"] {
+    if fs_write(w, dir + "/a wrap/" + name, "") is Err(e) { panic(e) }
+  }
+  check("clang", for_clang)
+  for driver in ["cl.exe", "cl.exe /nologo", dir + "/a wrap/cl.exe"] { check(driver, []) }
+  for driver in ["clang-cl.exe", "clang-cl.exe /nologo", dir + "/a wrap/clang-cl.exe"] {
+    check(driver, for_cl)
+    for argv in [exe(driver), dll(driver)] {
+      let at = nl_test_arg_index(argv, "/link")
+      if at < 0 || nl_test_arg_index(argv, "-wrap:one") < at || !argv.contains("foo.lib") { panic(argv.join(" ")) }
+    }
+  }
+  drv_rm_rf(w, dir)
+
+  // In `CC` only one behind `/clang:` counts, since pionc names a linker behind each plain one.
+  check("clang -fuse-ld=link", for_clang)
+  check("clang-cl.exe -fuse-ld=link", for_cl)
+  check("clang-cl.exe /clang:-fuse-ld=link", [])
+
+  // Of several `-fuse-ld=`, also behind the `--wrap`, the last one counts, and one behind `/clang:` before all others.
+  opts.flags.push("-fuse-ld=link")
+  check("clang", [])
+  check("clang -fuse-ld=lld", [])
+  check("clang-cl.exe /clang:-fuse-ld=lld", for_cl)
+  opts.flags.push("-fuse-ld=C:/LLVM/bin/LLD-LINK.exe")
+  check("clang", for_clang)
+  check("clang-cl.exe", for_cl)
+  opts.flags.push("/clang:-fuse-ld=link")
+  opts.flags.push("-fuse-ld=lld")
+  check("clang-cl.exe", [])
+  check("clang-cl.exe /clang:-fuse-ld=lld", [])
+
+  if drv_msvc_unwrapped_warning(w, "amd64_win", "cl.exe", ["-Wl,/DEBUG", "-lfoo"]) != "" { panic("a warning without --wrap") }
+}
+
+///|
 test "apple reproducible linker flag helpers and argv ordering" (w : World) {
   // Exact token matching for -Xlinker and -Wl, lists (bare flags and path substrings ignored).
   if drv_flags_has_reproducible(["-reproducible"]) ||

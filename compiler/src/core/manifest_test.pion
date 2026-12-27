@@ -936,14 +936,14 @@ test "p31b: win_translate_msvc_flags and win_derive_cxx_from_cc" {
     "bare /OPT:SAFEICF normalized without duplicate",
   )
 
-  // safe_icf=false / no_icf=true / no_gc=true / -Wl,--no-gc-sections guardrails
+  // is_lld_link=false / no_icf=true / no_gc=true / -Wl,--no-gc-sections guardrails
   let t14 = win_translate_msvc_flags_ex([], false, false, false, false)
   mf_check(
     t14.length() == 6 &&
     t14[3] == "-Wl,/OPT:REF" &&
     t14[4] == "-Wl,/OPT:NOICF" &&
     t14[5] == "-Wl,/INCREMENTAL:NO",
-    "safe_icf=false emits /OPT:NOICF",
+    "is_lld_link=false emits /OPT:NOICF",
   )
   let t15 = win_translate_msvc_flags_ex([], false, true, false, true)
   mf_check(
@@ -1010,6 +1010,56 @@ test "p31b: win_translate_msvc_flags and win_derive_cxx_from_cc" {
     t22[2] == "-Wl,/OPT:ICF" &&
     t22[6] == "-Wl,/OPT:NOREF",
     "-Xlinker /INCREMENTAL + explicit /OPT:ICF respects /OPT:ICF and still adds /OPT:NOREF",
+  )
+
+  // `--wrap` in both spellings, alone or among others: `-wrap:` for lld-link, nothing for link.exe
+  let wraps = [
+    "-Wl,--wrap=one", "-Wl,/DEBUG,--wrap,Two,--wrap=three,/MAP", "-Wl,/OPT:REF,--wrap,ICF",
+  ]
+  mf_check(
+    win_translate_msvc_flags(wraps, true) == [
+      "-Wl,-wrap:one", "-Wl,/DEBUG", "-Wl,-wrap:Two", "-Wl,-wrap:three", "-Wl,/MAP", "-Wl,/OPT:REF", "-Wl,-wrap:ICF",
+      "-fuse-ld=lld", "-lws2_32", "-Wl,/OPT:SAFEICF",
+    ],
+    "--wrap becomes lld-link's -wrap: with the symbol as it was written",
+  )
+  mf_check(
+    win_translate_msvc_flags_ex(wraps, true, false, false, false) == [
+      "-Wl,/DEBUG", "-Wl,/MAP", "-Wl,/OPT:REF", "-fuse-ld=lld", "-lws2_32", "-Wl,/OPT:NOICF",
+    ],
+    "is_lld_link=false leaves --wrap out and keeps what stands beside it",
+  )
+  mf_check(
+    link_flags_wrapped_symbols(wraps) == ["one", "Two", "three", "ICF"] &&
+    link_flags_wrapped_symbols(["--wrap=a", "-Wl,--wrap", "-Wl,--wrapper=b", "-lwrap"]).length() == 0,
+    "link_flags_wrapped_symbols names what `-Wl,--wrap` wraps, in order",
+  )
+  let unnamed = ["-Wl,--wrap=", "-Wl,/DEBUG,--wrap,", "-Xlinker", "-Wl,--wrap=one"]
+  mf_check(
+    link_flags_wrapped_symbols(unnamed).length() == 0 &&
+    win_translate_msvc_flags(unnamed, true) == [
+      "-Wl,--wrap=", "-Wl,/DEBUG", "-Wl,--wrap", "-Wl,", "-Xlinker", "-Wl,--wrap=one",
+      "-fuse-ld=lld", "-lws2_32", "-Wl,/OPT:REF", "-Wl,/OPT:SAFEICF",
+    ],
+    "--wrap without a symbol, and what stands behind -Xlinker, stay as they are",
+  )
+
+  // Which linker an MSVC link runs
+  let lld : Array[Array[String]] = [
+    [], ["-fuse-ld=lld"], ["-fuse-ld=LLD"], ["-fuse-ld=lld-link.exe"], ["-fuse-ld=lld-link-19"],
+    ["-fuse-ld=C:/LLVM/bin/lld-link.exe"], ["-fuse-ld=C:\\LLVM\\bin\\LLD-LINK.EXE"],
+    ["-fuse-ld=link", "-fuse-ld=lld"], ["/clang:-fuse-ld=lld", "-fuse-ld=link"], ["-Xlinker", "-fuse-ld=link"],
+  ]
+  for flags in lld { mf_check(msvc_flags_pick_lld(flags), "lld-link by: " + flags.join(" ")) }
+  let link : Array[Array[String]] = [
+    ["-fuse-ld=link"], ["-fuse-ld=LINK.EXE"], ["-fuse-ld="], ["-fuse-ld=C:/lld/link.exe"], ["-fuse-ld=lld", "-fuse-ld=link"],
+    ["/clang:-fuse-ld=link", "-fuse-ld=lld"], ["/clang:-fuse-ld=lld", "-clang:-fuse-ld=link"],
+  ]
+  for flags in link { mf_check(!msvc_flags_pick_lld(flags), "link.exe by: " + flags.join(" ")) }
+  mf_check(
+    win_translate_msvc_flags_ex(["/clang:-fuse-ld=link"], true, false, false, false) ==
+    ["/clang:-fuse-ld=link", "-lws2_32", "-Wl,/OPT:REF", "-Wl,/OPT:NOICF"],
+    "no -fuse-ld=lld beside /clang:-fuse-ld=",
   )
 
   // CC -> CXX derivation on Windows

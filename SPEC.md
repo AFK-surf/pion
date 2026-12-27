@@ -315,6 +315,11 @@ This spec is the **single source of truth** shared by `runtime/`, `vendor/qbe/`,
        MSVC `link.exe` / `cl.exe` (which lack `/OPT:SAFEICF`), `--profile`, `PION_NO_ICF=1`, and `-Wl,--no-gc-sections` (which also translates to `/OPT:NOREF`) emit `/OPT:NOICF` instead.
        Explicit `/OPT:...` (including `/OPT:SAFEICF`, `/OPT:ICF`, `/OPT:NOICF`, `/OPT:NOREF`, `/OPT:ICF=<n>`) flags are respected without conflict.
        Explicit `/INCREMENTAL` (without `:NO`) omits `/INCREMENTAL:NO` and defaults unspecified `/OPT:*` options to `/OPT:NOREF` and `/OPT:NOICF` so `lld-link` neither warns about REF disabling incremental linking nor falls back to unsafe ICF.
+       `-Wl,--wrap=<sym>` and `-Wl,--wrap,<sym>` become `lld-link`'s `-wrap:<sym>`.
+       A link runs `lld-link` when its last `-fuse-ld=` names a file that begins with `lld` in any case (`LLD`, `C:\LLVM\bin\lld-link.exe`), or when it has none;
+       `clang-cl` reads `/clang:-fuse-ld=` behind every plain one, also when it stands in `CC`;
+       a plain one in `CC` has no say, since the package's or the `-fuse-ld=lld` that `pionc` adds comes behind it.
+       MSVC `link.exe` / `cl.exe` have nothing like `--wrap`: there `pionc` leaves it out, and each link that runs prints one warning on stderr, `--json` or not, naming the symbols whose calls go past their wrappers.
        The effective flags are hashed into the CAS link key.
        `amd64_win` code follows the Microsoft x64 ABI: `xmm6`–`xmm15` (all 128 bits) and `rbx rbp rdi rsi r12`–`r15` are callee-saved, `%rsp` is 16-byte aligned after every prologue, and the prologue order (pushes, one allocation, `leaq 112(%rsp), %rbp` when `%rbp` is the frame register, `movups` xmm saves) is the one the unwind codes describe.
        `%rbp` is the frame register of a function with a variable argument list or a dynamic allocation, and of any function whose stack accesses get shorter by more bytes than the register costs: `off-112(%rbp)` needs no SIB byte and keeps a one-byte displacement up to offset 239, where `off(%rsp)` stops at 127.
