@@ -64,7 +64,11 @@ PION_CACHE_DIR="$TMP_DIR/cas" "$PIONC" build --release -o "$TMP_DIR/overflow" "$
 
 for mode in replace join strbuf_cap bytes_new arr_cap; do
     set +e
-    "$TMP_DIR/overflow" "$mode" > "$TMP_DIR/$mode.out" 2> "$TMP_DIR/$mode.err"
+    if [ "$(uname -s)" = "Linux" ] && { [ "$mode" = "replace" ] || [ "$mode" = "join" ]; }; then
+        (ulimit -v 1048576 && "$TMP_DIR/overflow" "$mode") > "$TMP_DIR/$mode.out" 2> "$TMP_DIR/$mode.err"
+    else
+        "$TMP_DIR/overflow" "$mode" > "$TMP_DIR/$mode.out" 2> "$TMP_DIR/$mode.err"
+    fi
     rc=$?
     set -e
     if [ "$rc" -eq 0 ] || [ "$rc" -eq 139 ]; then

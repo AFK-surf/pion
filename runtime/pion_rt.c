@@ -5163,6 +5163,17 @@ PION_MINSIZE void *pion_str_replace(void *s, void *from, void *to) {
         pion_rc_inc(ss);
         return ss;
     }
+    int64_t grow = (to ? ((PionString *)to)->len : 0) - fl;
+    /* Count first only when the result could pass the limit at all, so that an over-long one
+     * is refused before anything is written. Hits and lengths are < 2^31: no overflow. */
+    if (grow > 0 && sl / fl * grow > PION_MAX_CONTAINER_LEN - sl) {
+        int64_t total = sl;
+        for (const char *p = hit; p; p = pion_memmem(p, (int64_t)(ss->data + sl - p), sf->data, fl)) {
+            total += grow;
+            p += fl;
+        }
+        if (total > PION_MAX_CONTAINER_LEN) pion_die_len();
+    }
     void *sb = pion_strbuf_new(sl);
     int64_t pos = 0;
     do {
@@ -6079,15 +6090,37 @@ PION_MINSIZE void pion_arr_reverse(void *a_ptr) {
 
 PION_MINSIZE void *pion_arr_join(void *a_ptr, void *sep_ptr) {
     PionArray *a = (PionArray *)a_ptr;
-    if (!a || a->len <= 0) return pion_empty_str();
-    void *sb = pion_strbuf_new(64);
-    for (int64_t i = 0; i < a->len; i++) {
-        if (i > 0) pion_strbuf_push_str(sb, sep_ptr);
-        pion_strbuf_push_str(sb, (void *)(uintptr_t)a->data[i]);
+    int64_t n = a ? a->len : 0;
+    if (n <= 0) return pion_empty_str();
+    PionString *s = (PionString *)(uintptr_t)a->data[0];
+    if (n == 1 && s) {
+        pion_rc_inc(s);
+        return s;
     }
-    void *out = pion_strbuf_to_str(sb);
-    pion_rc_dec(sb);
-    return out;
+    const PionString *sep = (const PionString *)sep_ptr;
+    int64_t pl = sep ? sep->len : 0;
+    /* n and every length are at most PION_MAX_CONTAINER_LEN (< 2^31), so the sum stays
+     * below 2^63 and pion_str_alloc_checked rejects a total over the limit. */
+    int64_t total = (n - 1) * pl;
+    for (int64_t i = 0; i < n; i++) {
+        s = (PionString *)(uintptr_t)a->data[i];
+        if (s) total += s->len;
+    }
+    if (total == 0) return pion_empty_str();
+    PionString *out = pion_str_alloc_checked(total);
+    char *dst = out->data;
+    for (int64_t i = 0;;) {
+        s = (PionString *)(uintptr_t)a->data[i];
+        if (s) {
+            pion_copy_small(dst, s->data, (size_t)s->len);
+            dst += s->len;
+        }
+        if (++i == n) return out;
+        if (pl) {
+            pion_copy_small(dst, sep->data, (size_t)pl);
+            dst += pl;
+        }
+    }
 }
 
 static PION_MINSIZE int pion_cmp_i64_qsort(const void *pa, const void *pb) {
