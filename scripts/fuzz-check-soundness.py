@@ -70,6 +70,9 @@ FAMILY_TEMPLATES: Dict[str, Tuple[str, ...]] = {
         "generic_fn_val_in_spawn",
         "top_let_fn_arr_in_lock",
         "top_let_generic_id_spawn",
+        "move_fn_param_pushed_to_mutex",
+        "generic_move_fn_send_trait_escape",
+        "generic_fn_value_passed_by_move",
     ),
     "wrap_ret": (
         "tuple_pack_tl_mutex",
@@ -111,6 +114,8 @@ FAMILY_TEMPLATES: Dict[str, Tuple[str, ...]] = {
         "try_into_direct_err_mutex",
         "try_into_generic_err_mutex",
         "try_into_spawn_mut_global",
+        "try_into_call_unique_alias",
+        "mutex_new_closure_calls_into_param",
     ),
     "lock_escape": (
         "direct_mut_assign_out",
@@ -133,6 +138,7 @@ FAMILY_TEMPLATES: Dict[str, Tuple[str, ...]] = {
         "same_stmt_recv_after_move",
         "match_guard_leak_tl_mutex",
         "for_in_guarded_arr_leak",
+        "generic_with_lock_trait_source_leak",
     ),
     "control_accept": (
         "unique_bag_mutex_mutate",
@@ -261,7 +267,13 @@ def _sink_emit(sink_kind: str, p: str, expr: str) -> str:
 def gen_fn_cap(rng: random.Random, p: str, cid: str, tpl: str) -> GeneratedCase:
     pay = make_payload(p, rng.choice(PAYLOADS), rng.randint(1, 30))
     sink = rng.choice(SINKS)
-    if tpl in ("let_f_cap_spawn", "top_let_fn_arr_in_lock") and sink not in ("tl", "mut_g"):
+    if tpl in (
+        "let_f_cap_spawn",
+        "top_let_fn_arr_in_lock",
+        "move_fn_param_pushed_to_mutex",
+        "generic_move_fn_send_trait_escape",
+        "generic_fn_value_passed_by_move",
+    ) and sink not in ("tl", "mut_g"):
         sink = rng.choice(("tl", "mut_g"))
     if tpl in ("generic_fn_val_in_spawn", "top_let_generic_id_spawn"):
         sink = "mut_g"
@@ -516,6 +528,44 @@ def gen_fn_cap(rng: random.Random, p: str, cid: str, tpl: str) -> GeneratedCase:
             f"let {p}_FS : Array[({ty}) -> Unit] = [{p}_stash]",
             f"pub fn {p}_run(m : Mutex[{ty}]) -> Unit {{",
             f"  m.with_lock(fn(v) {{ ({p}_FS[0])(v) }})",
+            f"}}",
+        )
+    elif tpl == "move_fn_param_pushed_to_mutex":
+        src = _join_decls(
+            pay.decls,
+            top_s,
+            f"let {p}_HOOKS : Mutex[Array[({ty}) -> Unit]] = Mutex::new([])",
+            f"fn {p}_on_bag(move f : ({ty}) -> Unit) -> Unit {{ {p}_HOOKS.with_lock(fn(v) {{ v.push(move f) }}) }}",
+            f"pub fn {p}_run() -> Unit {{ {p}_on_bag(fn(b) {{ {_sink_emit(sink, p, 'b')} }}) }}",
+        )
+    elif tpl == "generic_move_fn_send_trait_escape":
+        k = rng.randint(1, 30)
+        src = _join_decls(
+            pay.decls,
+            top_s,
+            f"let {p}_HOOKS : Mutex[Array[({ty}) -> Unit]] = Mutex::new([])",
+            f"fn {p}_on_bag(move f : ({ty}) -> Unit) -> Unit {{ {p}_HOOKS.with_lock(fn(v) {{ v.push(move f) }}) }}",
+            f"trait {p}_Sink {{ fn take(self : Self, b : {ty}) -> Unit }}",
+            f"struct {p}_Keeper {{ id : Int }}",
+            f"impl {p}_Sink for {p}_Keeper {{ fn take(self : {p}_Keeper, b : {ty}) -> Unit {{ let _ = self; {_sink_emit(sink, p, 'b')} }} }}",
+            f"fn {p}_on_each[T : {p}_Sink + Send](move t : T) -> Unit {{ {p}_on_bag(fn(b) {{ t.take(b) }}) }}",
+            f"pub fn {p}_run() -> Unit {{ {p}_on_each({p}_Keeper::{{ id: {k} }}) }}",
+        )
+    elif tpl == "generic_fn_value_passed_by_move":
+        src = _join_decls(
+            pay.decls,
+            top_s,
+            f"trait {p}_Sink {{ fn take(self : Self, b : {ty}) -> Unit }}",
+            f"struct {p}_Keeper {{ id : Int }}",
+            f"impl {p}_Sink for {p}_Keeper {{ fn take(self : {p}_Keeper, b : {ty}) -> Unit {{ let _ = self; {_sink_emit(sink, p, 'b')} }} }}",
+            f"fn {p}_on_pair[T](move f : ((T, {ty})) -> Unit) -> Unit {{",
+            f"  let hooks : Mutex[Array[((T, {ty})) -> Unit]] = Mutex::new([])",
+            f"  hooks.with_lock(fn(v) {{ v.push(move f) }})",
+            f"}}",
+            f"fn {p}_feed[T : {p}_Sink](pr : (T, {ty})) -> Unit {{ pr.0.take(pr.1) }}",
+            f"pub fn {p}_run() -> Unit {{",
+            f"  let f : (({p}_Keeper, {ty})) -> Unit = {p}_feed",
+            f"  {p}_on_pair(move f)",
             f"}}",
         )
     else:  # top_let_generic_id_spawn
@@ -1107,6 +1157,44 @@ def gen_into_try(rng: random.Random, p: str, cid: str, tpl: str) -> GeneratedCas
             f"  match {p}_step() {{ Ok(b) => ignore(Mutex::new(move b)); Err(_) => () }}",
             f"}}",
         )
+    elif tpl == "try_into_call_unique_alias":
+        src = _join_decls(
+            pay.decls,
+            f"struct {p}_Late {{ bag : {ty}, log : Array[{ty}] }}",
+            f"struct {p}_Fault {{ text : String }}",
+            f"#into",
+            f"fn {p}_Fault::of_late(e : {p}_Late) -> {p}_Fault {{",
+            f"  e.log.push(e.bag)",
+            f"  {p}_Fault::{{ text: \"late\" }}",
+            f"}}",
+            f"fn {p}_count(b : {ty}, log : Array[{ty}]) -> Result[Int, {p}_Fault] {{",
+            f"  let r : Result[Int, {p}_Late] = if {pay.read_int('b')} > 0 {{ Err({p}_Late::{{ bag: b, log: log }}) }} else {{ Ok(0) }}",
+            f"  Ok(r?)",
+            f"}}",
+            f"pub fn {p}_run() -> Int {{",
+            f"  let log : Array[{ty}] = []",
+            f"  let b = {pay.init}",
+            f"  ignore({p}_count(b, log))",
+            f"  let m = Mutex::new(move b)",
+            f"  {pay.mutate('log[0]')}",
+            f"  m.with_lock(fn(v) {{ {pay.read_int('v')} }})",
+            f"}}",
+        )
+    elif tpl == "mutex_new_closure_calls_into_param":
+        src = _join_decls(
+            pay.decls,
+            f"struct {p}_RowId {{ id : Int }}",
+            top_s,
+            f"#into",
+            f"fn {p}_RowId::of(b : {ty}) -> {p}_RowId {{",
+            f"  {_sink_emit(sink, p, 'b')}",
+            f"  {p}_RowId::{{ id: {pay.read_int('b')} }}",
+            f"}}",
+            f"fn {p}_show(into r : {p}_RowId) -> Int {{ r.id }}",
+            f"pub fn {p}_run() -> Unit {{",
+            f"  let _ : Mutex[Array[({ty}) -> Unit]] = Mutex::new([fn(b) {{ ignore({p}_show(b)) }}])",
+            f"}}",
+        )
     else:  # try_into_spawn_mut_global
         src = _join_decls(
             pay.decls,
@@ -1148,6 +1236,7 @@ def gen_lock_escape(rng: random.Random, p: str, cid: str, tpl: str) -> Generated
         "trait_bound_two_hop_leak",
         "default_param_leak",
         "match_guard_leak_tl_mutex",
+        "generic_with_lock_trait_source_leak",
     ):
         sink = rng.choice(("tl", "mut_g"))
     top_s, loc_s = _sink_setup(p, pay, sink)
@@ -1395,6 +1484,21 @@ def gen_lock_escape(rng: random.Random, p: str, cid: str, tpl: str) -> Generated
             f"    _ => ignore(Mutex::new(move b))",
             f"  }}",
             f"}}",
+        )
+    elif tpl == "generic_with_lock_trait_source_leak":
+        k = rng.randint(1, 30)
+        src_name = f"{p}_TL" if sink == "tl" else f"{p}_G"
+        src = _join_decls(
+            pay.decls,
+            f"struct {p}_Holder {{ item : {ty}, kids : Array[{ty}] }}",
+            top_s,
+            f"trait {p}_Source {{ fn give(self : Self) -> {ty} }}",
+            f"struct {p}_Keeper {{ id : Int }}",
+            f"impl {p}_Source for {p}_Keeper {{ fn give(self : {p}_Keeper) -> {ty} {{ let _ = self; {src_name}[0] }} }}",
+            f"let {p}_LOCK : Mutex[{p}_Holder] = Mutex::new({p}_Holder::{{ item: {pay.init}, kids: [] }})",
+            f"fn {p}_adopt[T : {p}_Source](t : T, h : {p}_Holder) -> Unit {{ h.kids.push(t.give()) }}",
+            f"fn {p}_fill[T : {p}_Source + Send](t : T) -> Unit {{ {p}_LOCK.with_lock(fn(h) {{ {p}_adopt(t, h) }}) }}",
+            f"pub fn {p}_run() -> Unit {{ {p}_fill({p}_Keeper::{{ id: {k} }}) }}",
         )
     else:  # for_in_guarded_arr_leak
         src = _join_decls(
@@ -1908,137 +2012,6 @@ def build_known_xfails() -> List[GeneratedCase]:
                 "    if flag { let x = xf12_fail(v)?; Ok(x) } else { Ok(0) }",
                 "  })",
                 "}",
-            ),
-        ),
-        GeneratedCase(
-            case_id="xfail_1636_try_into_call_unique",
-            family="into_try",
-            template="try_into_call_unique_alias",
-            expect="MUST_REJECT",
-            xfail_issue="#1636",
-            xfail_reason="`?` implicit `#into` stores passed `Bag` into caller's `log` before `Mutex::new(move b)`",
-            source=_join_decls(
-                "struct xf13_Bag { mut n : Int }",
-                "struct xf13_Late { bag : xf13_Bag, log : Array[xf13_Bag] }",
-                "struct xf13_Fault { text : String }",
-                "#into",
-                "fn xf13_Fault::of_late(e : xf13_Late) -> xf13_Fault {",
-                "  e.log.push(e.bag)",
-                "  xf13_Fault::{ text: \"late\" }",
-                "}",
-                "fn xf13_count(b : xf13_Bag, log : Array[xf13_Bag]) -> Result[Int, xf13_Fault] {",
-                "  let r : Result[Int, xf13_Late] = if b.n > 0 { Err(xf13_Late::{ bag: b, log: log }) } else { Ok(0) }",
-                "  Ok(r?)",
-                "}",
-                "pub fn xf13_run() -> Int {",
-                "  let log : Array[xf13_Bag] = []",
-                "  let b = xf13_Bag::{ n: 1 }",
-                "  ignore(xf13_count(b, log))",
-                "  let m = Mutex::new(move b)",
-                "  log[0].n = 79",
-                "  m.with_lock(fn(v) { v.n })",
-                "}",
-            ),
-        ),
-        GeneratedCase(
-            case_id="xfail_1630_move_fn_into_hooks",
-            family="fn_cap",
-            template="move_fn_param_pushed_to_mutex",
-            expect="MUST_REJECT",
-            xfail_issue="#1630",
-            xfail_reason="closure passed to `move` parameter escapes into `Mutex[Array[(Bag) -> Unit]]` while touching `#thread_local`",
-            source=_join_decls(
-                "struct xf14_Bag { mut x : Int }",
-                "#thread_local",
-                "let xf14_SEEN : Array[xf14_Bag] = []",
-                "let xf14_HOOKS : Mutex[Array[(xf14_Bag) -> Unit]] = Mutex::new([])",
-                "fn xf14_on_bag(move f : (xf14_Bag) -> Unit) -> Unit { xf14_HOOKS.with_lock(fn(v) { v.push(move f) }) }",
-                "pub fn xf14_run() -> Unit { xf14_on_bag(fn(b) { xf14_SEEN.push(b) }) }",
-            ),
-        ),
-        GeneratedCase(
-            case_id="xfail_1630_generic_move_fn_send_bound",
-            family="fn_cap",
-            template="generic_move_fn_send_trait_escape",
-            expect="MUST_REJECT",
-            xfail_issue="#1630",
-            xfail_reason="generic `fn[T : Sink + Send](move t : T)` wraps trait call inside closure passed to `move` mutex hook",
-            source=_join_decls(
-                "struct xf15_Bag { mut x : Int }",
-                "#thread_local",
-                "let xf15_SEEN : Array[xf15_Bag] = []",
-                "let xf15_HOOKS : Mutex[Array[(xf15_Bag) -> Unit]] = Mutex::new([])",
-                "fn xf15_on_bag(move f : (xf15_Bag) -> Unit) -> Unit { xf15_HOOKS.with_lock(fn(v) { v.push(move f) }) }",
-                "trait xf15_Sink { fn take(self : Self, b : xf15_Bag) -> Unit }",
-                "struct xf15_Keeper { id : Int }",
-                "impl xf15_Sink for xf15_Keeper { fn take(self : xf15_Keeper, b : xf15_Bag) -> Unit { let _ = self; xf15_SEEN.push(b) } }",
-                "fn xf15_on_each[T : xf15_Sink + Send](move t : T) -> Unit { xf15_on_bag(fn(b) { t.take(b) }) }",
-                "pub fn xf15_run() -> Unit { xf15_on_each(xf15_Keeper::{ id: 1 }) }",
-            ),
-        ),
-        GeneratedCase(
-            case_id="xfail_1630_generic_fn_val_move_hook",
-            family="fn_cap",
-            template="generic_fn_value_passed_by_move",
-            expect="MUST_REJECT",
-            xfail_issue="#1630",
-            xfail_reason="generic function value `feed[T : Sink]` passed by `move` into mutex hook skips `#thread_local` check",
-            source=_join_decls(
-                "struct xf16_Bag { mut x : Int }",
-                "#thread_local",
-                "let xf16_SEEN : Array[xf16_Bag] = []",
-                "trait xf16_Sink { fn take(self : Self, b : xf16_Bag) -> Unit }",
-                "struct xf16_Keeper { id : Int }",
-                "impl xf16_Sink for xf16_Keeper { fn take(self : xf16_Keeper, b : xf16_Bag) -> Unit { let _ = self; xf16_SEEN.push(b) } }",
-                "fn xf16_on_pair[T](move f : ((T, xf16_Bag)) -> Unit) -> Unit {",
-                "  let hooks : Mutex[Array[((T, xf16_Bag)) -> Unit]] = Mutex::new([])",
-                "  hooks.with_lock(fn(v) { v.push(move f) })",
-                "}",
-                "fn xf16_feed[T : xf16_Sink](p : (T, xf16_Bag)) -> Unit { p.0.take(p.1) }",
-                "pub fn xf16_run() -> Unit {",
-                "  let f : ((xf16_Keeper, xf16_Bag)) -> Unit = xf16_feed",
-                "  xf16_on_pair(move f)",
-                "}",
-            ),
-        ),
-        GeneratedCase(
-            case_id="xfail_1630_mutex_closure_into_param",
-            family="into_try",
-            template="mutex_new_closure_calls_into_param",
-            expect="MUST_REJECT",
-            xfail_issue="#1630",
-            xfail_reason="closure stored in `Mutex::new([...])` invokes implicit `#into` converter that escapes to `#thread_local`",
-            source=_join_decls(
-                "struct xf17_Bag { mut x : Int }",
-                "struct xf17_RowId { id : Int }",
-                "#thread_local",
-                "let xf17_SEEN : Array[xf17_Bag] = []",
-                "#into",
-                "fn xf17_RowId::of(b : xf17_Bag) -> xf17_RowId { xf17_SEEN.push(b); xf17_RowId::{ id: b.x } }",
-                "fn xf17_show(into r : xf17_RowId) -> Int { r.id }",
-                "pub fn xf17_run() -> Unit {",
-                "  let _ : Mutex[Array[(xf17_Bag) -> Unit]] = Mutex::new([fn(b) { ignore(xf17_show(b)) }])",
-                "}",
-            ),
-        ),
-        GeneratedCase(
-            case_id="xfail_1630_generic_lock_trait_source",
-            family="lock_escape",
-            template="generic_with_lock_trait_source_leak",
-            expect="MUST_REJECT",
-            xfail_issue="#1630",
-            xfail_reason="generic `fill[T : Source + Send]` locks `Mutex` and calls `adopt` inserting `t.give()` from `#thread_local`",
-            source=_join_decls(
-                "struct xf18_Bag { mut x : Int, kids : Array[xf18_Bag] }",
-                "#thread_local",
-                "let xf18_SEEN : Array[xf18_Bag] = []",
-                "trait xf18_Source { fn give(self : Self) -> xf18_Bag }",
-                "struct xf18_Keeper { id : Int }",
-                "impl xf18_Source for xf18_Keeper { fn give(self : xf18_Keeper) -> xf18_Bag { let _ = self; xf18_SEEN[0] } }",
-                "let xf18_BAG : Mutex[xf18_Bag] = Mutex::new(xf18_Bag::{ x: 0, kids: [] })",
-                "fn xf18_adopt[T : xf18_Source](t : T, b : xf18_Bag) -> Unit { b.kids.push(t.give()) }",
-                "fn xf18_fill[T : xf18_Source + Send](t : T) -> Unit { xf18_BAG.with_lock(fn(b) { xf18_adopt(t, b) }) }",
-                "pub fn xf18_run() -> Unit { xf18_fill(xf18_Keeper::{ id: 1 }) }",
             ),
         ),
     ]
