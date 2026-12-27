@@ -34,7 +34,7 @@ case "$PIONC" in
   /*|[A-Za-z]:/*) ;;
   *) PIONC="$(pwd)/$PIONC" ;;
 esac
-TMP="$(mktemp -d)"
+TMP="$(cd "$(mktemp -d)" && pwd -P)"
 trap 'rm -rf "$TMP"' EXIT
 export PION_CACHE_DIR="$TMP/cas"
 export PION_REGISTRY=off
