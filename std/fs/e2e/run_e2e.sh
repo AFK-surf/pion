@@ -42,10 +42,46 @@ expect_eq() {
   fi
 }
 
+CR="$(printf '\r')"
+UNAME_S="$(uname -s)"
 IS_WIN=0
-case "$(uname -s)" in
+case "$UNAME_S" in
   MINGW*|MSYS*|CYGWIN*) IS_WIN=1 ;;
 esac
+strip_cr_into() { # <var> <text>
+  _sc="$2"
+  while :; do
+    case "$_sc" in
+      *"$CR"*) _sc="${_sc%%"$CR"*}${_sc#*"$CR"}" ;;
+      *) break ;;
+    esac
+  done
+  eval "$1=\$_sc"
+}
+strip_cr() { strip_cr_into _sc_out "$1"; printf '%s\n' "$_sc_out"; }
+read_lf_into() { # <var> <file>
+  _rf=""; _rf_first=1
+  while IFS= read -r _rl || [ -n "$_rl" ]; do
+    _rl="${_rl%"$CR"}"
+    if [ "$_rf_first" -eq 1 ]; then _rf="$_rl"; _rf_first=0; else _rf="$_rf
+$_rl"; fi
+  done < "$2"
+  eval "$1=\$_rf"
+}
+WIN_ROOT_W="$ROOT_DIR"
+WIN_ROOT_M="$ROOT_DIR"
+WIN_TMP_W="$TMP_DIR"
+WIN_TMP_M="$TMP_DIR"
+HAVE_CYGPATH=0
+if [ "$IS_WIN" = 1 ] && command -v cygpath >/dev/null 2>&1; then
+  HAVE_CYGPATH=1
+  _nl='
+'
+  _wp="$(cygpath -w "$ROOT_DIR" "$TMP_DIR")"
+  WIN_ROOT_W="${_wp%%"$_nl"*}"; WIN_TMP_W="${_wp#*"$_nl"}"
+  _mp="$(cygpath -m "$ROOT_DIR" "$TMP_DIR")"
+  WIN_ROOT_M="${_mp%%"$_nl"*}"; WIN_TMP_M="${_mp#*"$_nl"}"
+fi
 
 # Native allocation profiling is supported on Linux and macOS.
 if [ "$IS_WIN" = 0 ]; then
@@ -75,7 +111,8 @@ fi
 
 W="$TMP_DIR/w"
 mkdir "$W"
-FIXTURE=$("$APP" mkfixture "$W" | tr -d '\r')
+FIXTURE=$("$APP" mkfixture "$W")
+strip_cr_into FIXTURE "$FIXTURE"
 LINKS=1
 case "$FIXTURE" in
   "fixture ok") ;;
@@ -100,23 +137,25 @@ else
 fi
 
 # Inspect the opened handle. Junctions do not require symlink privilege.
-expect_eq "nofollow file" "$("$APP" nofollow "$W/tree/a.txt" | tr -d '\r')" "f"
-expect_eq "nofollow directory" "$("$APP" nofollow "$W/tree" | tr -d '\r')" "d"
+expect_eq "nofollow file" "$(strip_cr "$("$APP" nofollow "$W/tree/a.txt")")" "f"
+expect_eq "nofollow directory" "$(strip_cr "$("$APP" nofollow "$W/tree")")" "d"
 if [ "$LINKS" = 1 ]; then
-  expect_eq "nofollow symlink" "$("$APP" nofollow "$W/tree/$SUB/to-outside" | tr -d '\r')" "filesystem_loop"
+  expect_eq "nofollow symlink" "$(strip_cr "$("$APP" nofollow "$W/tree/$SUB/to-outside")")" "filesystem_loop"
 fi
 if [ "$IS_WIN" = 1 ]; then
-  if command -v cygpath >/dev/null 2>&1; then
-    JUNC_W=$(cygpath -w "$W/junction")
-    TREE_W=$(cygpath -w "$W/tree")
+  if [ "$HAVE_CYGPATH" = 1 ]; then
+    JUNC_W="$WIN_TMP_W\\w\\junction"
+    TREE_W="$WIN_TMP_W\\w\\tree"
   else
     JUNC_W=$(python3 -S -c 'import os, sys; print(os.path.abspath(sys.argv[1]))' "$W/junction")
     TREE_W=$(python3 -S -c 'import os, sys; print(os.path.abspath(sys.argv[1]))' "$W/tree")
   fi
   MSYS_NO_PATHCONV=1 cmd.exe /c mklink /J "$JUNC_W" "$TREE_W" >/dev/null
-  OUT=$("$APP" nofollow "$W/junction" | tr -d '\r')
+  OUT=$("$APP" nofollow "$W/junction")
+  strip_cr_into OUT "$OUT"
   # Pass the trailing backslash verbatim, without MSYS argument conversion.
-  TRAILING=$(MSYS_NO_PATHCONV=1 "$APP" nofollow "$JUNC_W\\" | tr -d '\r')
+  TRAILING=$(MSYS_NO_PATHCONV=1 "$APP" nofollow "$JUNC_W\\")
+  strip_cr_into TRAILING "$TRAILING"
   MSYS_NO_PATHCONV=1 cmd.exe /c rmdir "$JUNC_W" >/dev/null
   expect_eq "nofollow junction" "$OUT" "filesystem_loop"
   expect_eq "nofollow junction with trailing separator" "$TRAILING" "filesystem_loop"
@@ -129,8 +168,8 @@ fi
 W2="$TMP_DIR/w2"
 mkdir "$W2"
 "$APP" mkfixture "$W2" > /dev/null
-expect_eq "copy_all" "$("$APP" cpa "$W2/tree" "$W2/copy" | tr -d '\r')" "cpa ok"
-expect_eq "copy_all tree" "$("$APP" find "$W2/copy" | tr -d '\r')" "$FIND_PLAIN"
+expect_eq "copy_all" "$(strip_cr "$("$APP" cpa "$W2/tree" "$W2/copy")")" "cpa ok"
+expect_eq "copy_all tree" "$(strip_cr "$("$APP" find "$W2/copy")")" "$FIND_PLAIN"
 for F in a.txt empty ro.txt "$SUB/b.txt" "$SUB/deep/c.txt"; do
   cmp "$W2/tree/$F" "$W2/copy/$F" || fail "copy_all content of $F"
 done
@@ -143,12 +182,12 @@ fi
 set +e
 "$APP" cpa "$W2/tree" "$W2/copy" > "$W2/cpa.out"; RC=$?
 set -e
-OUT=$(tr -d '\r' < "$W2/cpa.out")
+read_lf_into OUT "$W2/cpa.out"
 expect_eq "copy_all again" "$OUT (rc=$RC)" "cpa error: already_exists (rc=5)"
 set +e
 "$APP" cpa "$W2/tree" "$W2/tree/$SUB/inner" > "$W2/cpa.out"; RC=$?
 set -e
-OUT=$(tr -d '\r' < "$W2/cpa.out")
+read_lf_into OUT "$W2/cpa.out"
 expect_eq "copy_all into itself" "$OUT (rc=$RC)" "cpa error: invalid_input (rc=5)"
 [ ! -e "$W2/tree/$SUB/inner" ] || fail "copy_all into itself created something"
 
@@ -159,7 +198,7 @@ expect_eq "copy_all into itself" "$OUT (rc=$RC)" "cpa error: invalid_input (rc=5
 #    bit kept).
 mkdir "$W2/inbox"
 printf 'move me' > "$W2/m1.txt"
-expect_eq "mv same fs" "$("$APP" mv "$W2/m1.txt" "$W2/inbox" | tr -d '\r')" "mv: renamed"
+expect_eq "mv same fs" "$(strip_cr "$("$APP" mv "$W2/m1.txt" "$W2/inbox")")" "mv: renamed"
 [ ! -e "$W2/m1.txt" ] && [ "$(cat "$W2/inbox/m1.txt")" = "move me" ] || fail "mv same fs result"
 XDEV=0
 if [ "$IS_WIN" = 0 ] && [ -d /dev/shm ] && [ -w /dev/shm ]; then
@@ -169,11 +208,11 @@ if [ "$IS_WIN" = 0 ] && [ -d /dev/shm ] && [ -w /dev/shm ]; then
   fi
 fi
 if [ "$XDEV" = 1 ]; then
-  expect_eq "mv file across devices" "$("$APP" mv "$W2/inbox/m1.txt" "$SHM_DIR" | tr -d '\r')" "mv: copied across devices"
+  expect_eq "mv file across devices" "$(strip_cr "$("$APP" mv "$W2/inbox/m1.txt" "$SHM_DIR")")" "mv: copied across devices"
   [ ! -e "$W2/inbox/m1.txt" ] && [ "$(cat "$SHM_DIR/m1.txt")" = "move me" ] || fail "mv file across devices result"
-  expect_eq "mv tree across devices" "$("$APP" mv "$W2/copy" "$SHM_DIR" | tr -d '\r')" "mv: copied across devices"
+  expect_eq "mv tree across devices" "$(strip_cr "$("$APP" mv "$W2/copy" "$SHM_DIR")")" "mv: copied across devices"
   [ ! -e "$W2/copy" ] || fail "mv tree across devices left the source"
-  expect_eq "mv tree across devices: tree" "$("$APP" find "$SHM_DIR/copy" | tr -d '\r')" "$FIND_PLAIN"
+  expect_eq "mv tree across devices: tree" "$(strip_cr "$("$APP" find "$SHM_DIR/copy")")" "$FIND_PLAIN"
   [ "$(readlink "$SHM_DIR/copy/$SUB/to-outside")" = "$W2/outside" ] || fail "mv across devices: link target"
   [ -w "$SHM_DIR/copy/ro.txt" ] && [ "$(id -u)" != 0 ] && fail "mv across devices lost the read-only bit"
   echo "std/fs e2e: mv across devices RAN ($TMP_DIR -> /dev/shm)"
@@ -189,7 +228,9 @@ P1=$!
 P2=$!
 wait "$P1" || fail "mkdirp-race 1 exited non-zero"
 wait "$P2" || fail "mkdirp-race 2 exited non-zero"
-expect_eq "mkdirp race" "$(tr -d '\r' < "$W2/race1.out") $(tr -d '\r' < "$W2/race2.out")" "mkdirp ok mkdirp ok"
+read_lf_into _r1 "$W2/race1.out"
+read_lf_into _r2 "$W2/race2.out"
+expect_eq "mkdirp race" "$_r1 $_r2" "mkdirp ok mkdirp ok"
 [ -d "$W2/race/29/29" ] || fail "mkdirp race tree"
 
 # 10. write_atomic: two writers replacing one file 20 times each while a
@@ -216,7 +257,10 @@ while [ "$ROUND" -lt "$STRESS" ]; do
   "$APP" atomic-read "$W2/atomic/state" 40 > "$W2/ar.out" || fail "atomic reader failed (round $ROUND)"
   wait "$P1" || fail "atomic writer 1 (round $ROUND)"
   wait "$P2" || fail "atomic writer 2 (round $ROUND)"
-  expect_eq "write_atomic race (round $ROUND)" "$(tr -d '\r' < "$W2/aw1.out") $(tr -d '\r' < "$W2/aw2.out") $(tr -d '\r' < "$W2/ar.out")" "writer 1 ok writer 2 ok reader ok 40"
+  read_lf_into _aw1 "$W2/aw1.out"
+  read_lf_into _aw2 "$W2/aw2.out"
+  read_lf_into _ar "$W2/ar.out"
+  expect_eq "write_atomic race (round $ROUND)" "$_aw1 $_aw2 $_ar" "writer 1 ok writer 2 ok reader ok 40"
   expect_eq "write_atomic leaves no temporary (round $ROUND)" "$(ls -A "$W2/atomic")" "state"
   ROUND=$((ROUND + 1))
 done
@@ -272,8 +316,8 @@ fi
 if [ "$IS_WIN" = 1 ]; then
   T0=$(date +%s)
   APP_W=$APP
-  if command -v cygpath >/dev/null 2>&1; then
-    APP_W=$(cygpath -w "$APP")
+  if [ "$HAVE_CYGPATH" = 1 ]; then
+    APP_W="$WIN_TMP_W\\fs_e2e.exe"
   fi
   python3 -S "$ROOT_DIR/std/fs/e2e/pipe_server.py" "$APP_W" || fail "named pipe client (details above)"
   echo "std/fs e2e: named pipe client: $(( $(date +%s) - T0 ))s"
@@ -294,9 +338,9 @@ PION_FS_E2E_APP="$APP" sh "$ROOT_DIR/std/fs/e2e/map_stress.sh" "$PIONC"
 #      Python pool so Windows avoids 18 serial MSYS2 subshell forks.
 APP_MISUSE="$APP"
 TMP_MISUSE="$TMP_DIR"
-if [ "$IS_WIN" = 1 ] && command -v cygpath >/dev/null 2>&1; then
-  APP_MISUSE=$(cygpath -w "$APP")
-  TMP_MISUSE=$(cygpath -w "$TMP_DIR")
+if [ "$HAVE_CYGPATH" = 1 ]; then
+  APP_MISUSE="$WIN_TMP_W\\fs_e2e.exe"
+  TMP_MISUSE="$WIN_TMP_W"
 fi
 python3 -S - "$APP_MISUSE" "$TMP_MISUSE" <<'PY' || fail "map-misuse checks"
 import concurrent.futures as cf, os, subprocess, sys
@@ -370,134 +414,117 @@ if errs:
 PY
 echo "[SUMMARY] std/fs shared mapping: 36 misuses refused"
 
-# 16c. Compile-time negative checks: MapView is !Send (cannot be captured by
-#      spawn or sent through a Channel).
-NEG_ROOT="$ROOT_DIR"
-if [ "$IS_WIN" = 1 ] && command -v cygpath >/dev/null 2>&1; then
-  NEG_ROOT=$(cygpath -m "$ROOT_DIR")
-fi
-for NEG in spawn chan; do
-  NEG_DIR="$TMP_DIR/neg_view_$NEG"
-  NEG_DIR_ARG="$NEG_DIR"
-  if [ "$IS_WIN" = 1 ] && command -v cygpath >/dev/null 2>&1; then
-    NEG_DIR_ARG=$(cygpath -m "$NEG_DIR")
-  fi
-  mkdir -p "$NEG_DIR/src"
-  printf '[package]\nname = "neg_view_%s"\nversion = "0.1.0"\n\n[dependencies]\nfs = { path = "%s/std/fs" }\n' "$NEG" "$NEG_ROOT" > "$NEG_DIR/pion.toml"
-  if [ "$NEG" = spawn ]; then
-    cat > "$NEG_DIR/src/main.pion" <<'PION'
-import "fs"
+# 16c-16d. Compile-time negative checks in one bounded Python pool (avoids
+#          5 serial MSYS2 bash check invocations and their fixture forks).
+#          - MapView is !Send (cannot be captured by spawn or sent via Channel).
+#          - MapView and SharedMap fields are private (E_PRIVATE_FIELD).
+python3 -S - "$PIONC" "$WIN_TMP_M" "$WIN_ROOT_M" <<'PY' || fail "MapView/SharedMap compile-time checks"
+import concurrent.futures as cf, os, subprocess, sys
 
-pub fn main(w : World) -> Int {
-  let m = match fs::map_anonymous(w, 4096) {
+pionc, tmp, root = sys.argv[1], sys.argv[2], sys.argv[3].replace("\\", "/")
+cases = [
+    ("neg_view_spawn", "E_NOT_SEND", "MapView !Send check (spawn)", f'''import "fs"
+
+pub fn main(w : World) -> Int {{
+  let m = match fs::map_anonymous(w, 4096) {{
     Ok(m) => m
     Err(e) => panic(e.message)
-  }
+  }}
   let v = fs::pin_map(w, m)
-  scope(w, fn(s : Scope) -> Unit {
-    spawn(s, fn() -> Unit {
+  scope(w, fn(s : Scope) -> Unit {{
+    spawn(s, fn() -> Unit {{
       let _ = v.load_u32(0)
-    })
-  })
+    }})
+  }})
   let _ = fs::unpin_map(w, v)
   let _ = fs::unmap(w, m)
   0
-}
-PION
-  else
-    cat > "$NEG_DIR/src/main.pion" <<'PION'
-import "fs"
+}}
+'''),
+    ("neg_view_chan", "E_NOT_SEND", "MapView !Send check (chan)", f'''import "fs"
 
-pub fn main(w : World) -> Int {
-  let m = match fs::map_anonymous(w, 4096) {
+pub fn main(w : World) -> Int {{
+  let m = match fs::map_anonymous(w, 4096) {{
     Ok(m) => m
     Err(e) => panic(e.message)
-  }
+  }}
   let v = fs::pin_map(w, m)
   let ch : Channel[fs::MapView] = Channel::new(1)
   let _ = ch.send(v)
   let _ = fs::unpin_map(w, v)
   let _ = fs::unmap(w, m)
   0
-}
-PION
-  fi
-  NEG_OUT=$("$PIONC" check --json "$NEG_DIR_ARG" 2>&1) && fail "MapView !Send check ($NEG) unexpectedly succeeded: $NEG_OUT"
-  case "$NEG_OUT" in
-    *"E_NOT_SEND"*) ;;
-    *) fail "MapView !Send check ($NEG) failed without E_NOT_SEND diagnostic: $NEG_OUT" ;;
-  esac
-done
-echo "[SUMMARY] std/fs shared mapping: MapView !Send compile-time checks refused (spawn, channel)"
+}}
+'''),
+    ("neg_priv_mutate_len", "E_PRIVATE_FIELD", "MapView/SharedMap privacy check (mutate_len)", f'''import "fs"
 
-# 16d. Compile-time negative checks: MapView and SharedMap fields are private
-#      (cannot be mutated, constructed, or updated from outside std/fs).
-for NEG in mutate_len construct_view update_map; do
-  NEG_DIR="$TMP_DIR/neg_priv_$NEG"
-  NEG_DIR_ARG="$NEG_DIR"
-  if [ "$IS_WIN" = 1 ] && command -v cygpath >/dev/null 2>&1; then
-    NEG_DIR_ARG=$(cygpath -m "$NEG_DIR")
-  fi
-  mkdir -p "$NEG_DIR/src"
-  printf '[package]\nname = "neg_priv_%s"\nversion = "0.1.0"\n\n[dependencies]\nfs = { path = "%s/std/fs" }\n' "$NEG" "$NEG_ROOT" > "$NEG_DIR/pion.toml"
-  if [ "$NEG" = mutate_len ]; then
-    cat > "$NEG_DIR/src/main.pion" <<'PION'
-import "fs"
-
-pub fn main(w : World) -> Int {
-  let m = match fs::map_anonymous(w, 4096) {
+pub fn main(w : World) -> Int {{
+  let m = match fs::map_anonymous(w, 4096) {{
     Ok(m) => m
     Err(e) => panic(e.message)
-  }
+  }}
   let v = fs::pin_map(w, m)
   v.len = 4096
   let _ = fs::unpin_map(w, v)
   let _ = fs::unmap(w, m)
   0
-}
-PION
-  elif [ "$NEG" = construct_view ]; then
-    cat > "$NEG_DIR/src/main.pion" <<'PION'
-import "fs"
+}}
+'''),
+    ("neg_priv_construct_view", "E_PRIVATE_FIELD", "MapView/SharedMap privacy check (construct_view)", f'''import "fs"
 
-pub fn main(w : World) -> Int {
+pub fn main(w : World) -> Int {{
   let _ = w
-  let v = fs::MapView::{ addr: 0L, len: 4, orig_len: 4, ctrl: 0L }
+  let v = fs::MapView::{{ addr: 0L, len: 4, orig_len: 4, ctrl: 0L }}
   let _ = v.length()
   0
-}
-PION
-  else
-    cat > "$NEG_DIR/src/main.pion" <<'PION'
-import "fs"
+}}
+'''),
+    ("neg_priv_update_map", "E_PRIVATE_FIELD", "MapView/SharedMap privacy check (update_map)", f'''import "fs"
 
-pub fn main(w : World) -> Int {
-  let m = match fs::map_anonymous(w, 4096) {
+pub fn main(w : World) -> Int {{
+  let m = match fs::map_anonymous(w, 4096) {{
     Ok(m) => m
     Err(e) => panic(e.message)
-  }
-  let m2 = fs::SharedMap::{ ..m, len: 1000000 }
+  }}
+  let m2 = fs::SharedMap::{{ ..m, len: 1000000 }}
   let _ = fs::unmap(w, m2)
   let _ = fs::unmap(w, m)
   0
-}
-PION
-  fi
-  NEG_OUT=$("$PIONC" check --json "$NEG_DIR_ARG" 2>&1) && fail "MapView/SharedMap privacy check ($NEG) unexpectedly succeeded: $NEG_OUT"
-  case "$NEG_OUT" in
-    *"E_PRIVATE_FIELD"*) ;;
-    *) fail "MapView/SharedMap privacy check ($NEG) failed without E_PRIVATE_FIELD diagnostic: $NEG_OUT" ;;
-  esac
-done
+}}
+'''),
+]
+
+def run_neg(item):
+    pkg, want, label, src = item
+    d = os.path.join(tmp, pkg)
+    os.makedirs(os.path.join(d, "src"), exist_ok=True)
+    with open(os.path.join(d, "pion.toml"), "w", encoding="utf-8", newline="\n") as f:
+        f.write(f'[package]\nname = "{pkg}"\nversion = "0.1.0"\n\n[dependencies]\nfs = {{ path = "{root}/std/fs" }}\n')
+    with open(os.path.join(d, "src", "main.pion"), "w", encoding="utf-8", newline="\n") as f:
+        f.write(src)
+    r = subprocess.run([pionc, "check", "--json", d], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    out = r.stdout.decode("utf-8", "replace")
+    if r.returncode == 0:
+        return f"{label} unexpectedly succeeded: {out}"
+    if want not in out:
+        return f"{label} failed without {want} diagnostic: {out}"
+    return None
+
+workers = min(4, os.cpu_count() or 1)
+with cf.ThreadPoolExecutor(max_workers=workers) as pool:
+    errs = [e for e in pool.map(run_neg, cases) if e]
+if errs:
+    sys.stderr.write("\n".join(errs) + "\n")
+    sys.exit(1)
+PY
+echo "[SUMMARY] std/fs shared mapping: MapView !Send compile-time checks refused (spawn, channel)"
 echo "[SUMMARY] std/fs shared mapping: MapView/SharedMap E_PRIVATE_FIELD compile-time checks refused (mutate_len, construct_view, update_map)"
 
 # 16e. Cross-package --release inlining, non-forwarding, and multi-threaded spin-wait
 #      for MapView::{load_u32, store_u32, load_u16, store_u16}.
+NEG_ROOT="$WIN_ROOT_M"
 XPKG_DIR="$TMP_DIR/map_xpkg"
-XPKG_DIR_ARG="$XPKG_DIR"
-if [ "$IS_WIN" = 1 ] && command -v cygpath >/dev/null 2>&1; then
-  XPKG_DIR_ARG=$(cygpath -m "$XPKG_DIR")
-fi
+XPKG_DIR_ARG="$WIN_TMP_M/map_xpkg"
 mkdir -p "$XPKG_DIR/src"
 printf '[package]\nname = "map_xpkg"\nversion = "0.1.0"\n\n[dependencies]\nfs = { path = "%s/std/fs" }\n' "$NEG_ROOT" > "$XPKG_DIR/pion.toml"
 cat > "$XPKG_DIR/src/main.pion" <<'PION'
@@ -622,7 +649,8 @@ assert "storevw" in b32 and "loadvuw" in b32 and "pion_fs_std_map_" not in b32, 
 b16 = fn_body("same_fn_u16")
 assert "storevh" in b16 and "loadvuh" in b16 and "pion_fs_std_map_" not in b16, b16
 PY
-SPIN_OUT=$("$TMP_DIR/map_xpkg.exe" | tr -d '\r')
+SPIN_OUT=$("$TMP_DIR/map_xpkg.exe")
+strip_cr_into SPIN_OUT "$SPIN_OUT"
 expect_eq "map_xpkg spin-wait" "$SPIN_OUT" "spin ok"
 echo "[SUMMARY] std/fs shared mapping: MapView --release cross-package inline (0 hot-path calls, anti-forwarding, u32/u16 spin-wait)"
 
@@ -667,7 +695,7 @@ sections() {
   "$PIONC" build --release -o "$TMP_DIR/$1.exe" "$TMP_DIR/$1/use" >&2
   _size=size
   command -v size >/dev/null 2>&1 || _size=llvm-size
-  if [ "$(uname -s)" = Darwin ]; then
+  if [ "$UNAME_S" = Darwin ]; then
     "$_size" -m "$TMP_DIR/$1.exe" | awk '$1 == "Section" { printf "%s %s ", $2, $3 } END { printf "\n" }'
   else
     "$_size" -B "$TMP_DIR/$1.exe" | awk 'NR == 2 { print "text", $1, "data", $2, "bss", $3 }'
@@ -687,7 +715,7 @@ LEAN=""
 IFS= read -r WITH < "$TMP_DIR/sec_with.out" || true
 IFS= read -r LEAN < "$TMP_DIR/sec_lean.out" || true
 [ -n "$WITH" ] || fail "no section sizes"
-if [ "$(uname -s)" = Darwin ]; then
+if [ "$UNAME_S" = Darwin ]; then
   expect_eq "sections of a program without mappings" "$WITH" "$LEAN"
 else
   # Removing dead mapping functions from fs_win.c/fs_posix.c can shift GCC's

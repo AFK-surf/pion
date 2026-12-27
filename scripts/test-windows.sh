@@ -445,6 +445,16 @@ S3_SIZE="$(wc -c < "$TMP_DIR/pionc_win_s3.exe" | tr -d ' ')"
 seg_mark "[4/5] Stage 3"
 echo "Windows ${WIN_ARCH} native self-host Stage 3: build=$((T_S3_1 - T_S3_0))ms, binary=${S3_SIZE} bytes"
 
+# The C of std once, beside the runtime as a released toolchain carries it: pionc takes
+# these objects for release-flag C, so the E2E suites, many with an empty cache of their
+# own, do not compile the same ten files again. scripts/ci-toolchain.py also reuses them
+# via PION_STD_C_OBJS instead of rebuilding them during packaging.
+rm -rf "$OUT_DIR/std-c-obj"
+bg_task std_c "prebuilt std C objects" env ROOT_DIR="$ROOT_DIR" CC="$CC" sh -euc '
+  sh "$ROOT_DIR/scripts/build-std-c-objs.sh" --out-dir "$1" --target "$2"
+  { "$CC" --version; as --version 2>/dev/null || true; } > "$1/lib/std-c-obj/built-with"
+' std_c "$TMP_DIR/std_c" "$WIN_QBE_T"
+
 bg_task s3_smoke "Stage 3 smoke" env PION_CACHE_DIR="$TMP_DIR/cas_s3_smoke" PION_FS_TRISTATE_DIR="$TMP_DIR/s3_smoke_fs" sh -euc '
   ROOT_DIR="$1"
   TMP_DIR="$2"
@@ -516,6 +526,10 @@ echo "[PASS] Windows ${WIN_ARCH} (${WIN_QBE_T}) Native Self-Hosting Fixed-Point 
 
 cp "$TMP_DIR/pionc_win_s4.exe" "$OUT_DIR/pionc_win.exe"
 PIONC="$OUT_DIR/pionc_win.exe"
+
+bg_task_join std_c
+rm -rf "$OUT_DIR/std-c-obj"
+mv "$TMP_DIR/std_c/lib/std-c-obj" "$OUT_DIR/std-c-obj"
 
 # The fixed-point compiler is final. Stage privately while required checks
 # and the post command run, leaving the upload decision to the workflow.

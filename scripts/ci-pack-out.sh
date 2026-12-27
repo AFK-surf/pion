@@ -34,7 +34,7 @@ pack_out() {
       optional="libpionrt_asan.a libpionrt_asan.a.cc libpionrt_tsan.a libpionrt_tsan.a.cc libpionrt_prof.a libpionrt_cli_prof.a qbe-san"
       ;;
     windows)
-      required="pionc_win.exe qbe.exe libpionrt.a libpionrt_cli.a libpionrt_simd.a"
+      required="pionc_win.exe qbe.exe libpionrt.a libpionrt_cli.a libpionrt_simd.a std-c-obj"
       optional="libpionrt_prof.a libpionrt_cli_prof.a"
       ;;
     *)
@@ -182,7 +182,7 @@ self_test() {
     "linux_stage.ssa pionc_linux.o pion_rt.o pion_io.o test_rt_linux libpionrt_hooks_linux.a"
 
   check_platform windows \
-    "pionc_win.exe qbe.exe libpionrt.a libpionrt_cli.a libpionrt_simd.a" \
+    "pionc_win.exe qbe.exe libpionrt.a libpionrt_cli.a libpionrt_simd.a std-c-obj" \
     "libpionrt_prof.a libpionrt_cli_prof.a" \
     "pion_rt.o pion_io.o pion_cli.o qbe-build/main.o"
 

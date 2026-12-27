@@ -1079,7 +1079,8 @@ EOF
 # Distinct `.pionsig` contents naming `$2` in cache `$1` (files are keyed by
 # their inputs, not their contents).
 n_sigs() {
-  for f in $(grep -l "@pion-derive-provider $2|Show=" "$1"/sig/*.pionsig 2>/dev/null); do cksum < "$f"; done | sort -u | wc -l | tr -d ' '
+  _ns=$(for f in $(grep -l "@pion-derive-provider $2|Show=" "$1"/sig/*.pionsig 2>/dev/null); do cksum < "$f"; done | sort -u | wc -l)
+  printf '%s\n' "$((_ns))"
 }
 # provider_swap <lib> <type> <app expression>: alias rename, then provider swap.
 provider_swap() {
@@ -1258,8 +1259,20 @@ for r in [{"id": 1, "files": {"src/main.pion": bad}}, {"id": 2, "files": {"src/m
 EOF
 OUT=$("$PIONC" check --server "$P" < "$W/srv.in")
 [ "$(printf '%s\n' "$OUT" | grep -c 'E_DERIVE_UNSUPPORTED')" = "2" ] || fail "check --server overlays: $OUT"
-expect "$(printf '%s\n' "$OUT" | sed -n 3p)" '"id":3,"ok":true' "check --server fixed overlay"
-expect "$(printf '%s\n' "$OUT" | sed -n 4p)" '"id":4,"ok":true' "check --server baseline"
+line_n_into() { # <var> <text> <1-based n>
+  _ln_i=0; _ln_res=""
+  while IFS= read -r _ln_s || [ -n "$_ln_s" ]; do
+    _ln_i=$((_ln_i + 1))
+    if [ "$_ln_i" -eq "$3" ]; then _ln_res="$_ln_s"; break; fi
+  done <<EOF
+$2
+EOF
+  eval "$1=\$_ln_res"
+}
+line_n_into _srv_l3 "$OUT" 3
+line_n_into _srv_l4 "$OUT" 4
+expect "$_srv_l3" '"id":3,"ok":true' "check --server fixed overlay"
+expect "$_srv_l4" '"id":4,"ok":true' "check --server baseline"
 OUT_NOFILE=$(printf '%s' "$OUT" | strip_json_files)
 expect_not "$OUT_NOFILE" 'E_DUP_DEF' "check --server never duplicates derived impls"
 
