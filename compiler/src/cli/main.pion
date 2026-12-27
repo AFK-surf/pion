@@ -390,9 +390,9 @@ fn drv_is_test_source_file(name : String) -> Bool {
 }
 
 ///|
-/// Appends the package's `*_test.pion` files (in `dir`, `dir/src`, and `dir/tests`
-/// when `dir/tests` is not itself a nested package with `pion.toml`), which only
-/// `pionc test` compiles.
+/// Appends the package's `*_test.pion` files (in `dir`, recursively in `dir/src`,
+/// and in `dir/tests` when `dir/tests` is not itself a nested package with
+/// `pion.toml`), which only `pionc test` compiles.
 fn drv_append_test_sources_for(
   world : World,
   dir : String,
@@ -403,27 +403,33 @@ fn drv_append_test_sources_for(
   unsafe_policy~ : UnsafePolicy = unsafe_policy_default(),
 ) -> Result[Unit, String] {
   let unsafe_suffix = manifest_unsafe_suffix(unsafe_policy, true)
-  let dirs : Array[String] = [dir]
-  let rel_prefixes : Array[String] = [""]
-  let src_dir = drv_join_path(dir, "src")
-  if fs_is_dir(world, src_dir) {
-    dirs.push(src_dir)
-    rel_prefixes.push("src/")
+  let root_entries = fs_list_dir(world, dir)
+  drv_sort_strings(root_entries)
+  let scan_dirs : Array[DrvSrcDir] = [
+    DrvSrcDir::{ abs_dir: dir, rel_prefix: "", entries: root_entries },
+  ]
+  let src_dirs = drv_walk_src_dirs(world, drv_join_path(dir, "src"))
+  let mut si = 0
+  while si < src_dirs.length() {
+    scan_dirs.push(src_dirs[si])
+    si = si + 1
   }
   let tests_dir = drv_join_path(dir, "tests")
   if fs_is_dir(world, tests_dir) && !fs_exists(world, drv_join_path(tests_dir, "pion.toml")) {
-    dirs.push(tests_dir)
-    rel_prefixes.push("tests/")
+    let tentries = fs_list_dir(world, tests_dir)
+    drv_sort_strings(tentries)
+    scan_dirs.push(DrvSrcDir::{ abs_dir: tests_dir, rel_prefix: "tests/", entries: tentries })
   }
   let mut di = 0
-  while di < dirs.length() {
-    let entries = fs_list_dir(world, dirs[di])
+  while di < scan_dirs.length() {
+    let sd = scan_dirs[di]
     let mut i = 0
-    while i < entries.length() {
-      if drv_is_test_source_file(entries[i]) {
-        let rel = rel_prefixes[di] + entries[i]
+    while i < sd.entries.length() {
+      let name = sd.entries[i]
+      if drv_is_test_source_file(name) {
+        let rel = sd.rel_prefix + name
         if manifest_target_file_active(target_rules, rel, active_target) {
-          let fpath = drv_join_path(dirs[di], entries[i])
+          let fpath = drv_join_path(sd.abs_dir, name)
           match fs_read(world, fpath) {
             Err(msg) => return Err("failed to read " + fpath + ": " + msg)
             Ok(content) => {
@@ -442,8 +448,8 @@ fn drv_append_test_sources_for(
 
 ///|
 /// Same as `drv_append_test_sources_for`, but snapshots each enumerated directory
-/// (`dir`, `dir/src`, `dir/tests`) from the exact `fs_list_dir` result (or
-/// `"<absent>"` when missing) so `pionc lint` has zero post-load re-list gap.
+/// (`dir`, `dir/src` recursively, `dir/tests`) from the exact `fs_list_dir` result
+/// (or `"<absent>"` when missing) so `pionc lint` has zero post-load re-list gap.
 fn drv_append_test_sources_for_snap(
   world : World,
   dir : String,
@@ -453,41 +459,77 @@ fn drv_append_test_sources_for_snap(
   sources : Array[String],
   scanned_dirs : Array[String],
   dir_snapshots : Map[String, String],
+  rec_scanned_dirs~ : Option[Array[String]] = None,
+  rec_dir_snapshots~ : Option[Map[String, String]] = None,
 ) -> Result[Unit, String] {
-  let check_dirs : Array[String] = [
+  let root_entries = fs_list_dir(world, dir)
+  drv_sort_strings(root_entries)
+  match drv_lint_record_dir_snap_value(
+    scanned_dirs,
+    dir_snapshots,
     dir,
-    drv_join_path(dir, "src"),
-    drv_join_path(dir, "tests"),
+    drv_lint_snapshot_entries(root_entries),
+  ) {
+    Err(e) => return Err(e)
+    Ok(_) => ()
+  }
+  let scan_dirs : Array[DrvSrcDir] = [
+    DrvSrcDir::{ abs_dir: dir, rel_prefix: "", entries: root_entries },
   ]
-  let rel_prefixes : Array[String] = ["", "src/", "tests/"]
-  let mut di = 0
-  while di < check_dirs.length() {
-    let cur_dir = check_dirs[di]
-    if di > 0 && !fs_is_dir(world, cur_dir) {
-      match drv_lint_record_dir_snap_value(scanned_dirs, dir_snapshots, cur_dir, "<absent>") {
-        Err(e) => return Err(e)
-        Ok(_) => ()
-      }
-      di = di + 1
-      continue
+  let src_snaps : Array[(String, String)] = []
+  let src_dirs = drv_walk_src_dirs(world, drv_join_path(dir, "src"), snaps_out=Some(src_snaps))
+  let mut si = 0
+  while si < src_snaps.length() {
+    let (sdir, ssnap) = src_snaps[si]
+    let rec_res = if rec_scanned_dirs is Some(rsd) && rec_dir_snapshots is Some(rsn) {
+      drv_lint_record_dir_snap_value(rsd, rsn, sdir, ssnap)
+    } else {
+      drv_lint_record_dir_snap_value(scanned_dirs, dir_snapshots, sdir, ssnap)
     }
-    let entries = fs_list_dir(world, cur_dir)
-    let snap = drv_lint_snapshot_entries(entries)
-    match drv_lint_record_dir_snap_value(scanned_dirs, dir_snapshots, cur_dir, snap) {
+    match rec_res {
       Err(e) => return Err(e)
       Ok(_) => ()
     }
-    // Skip nested `tests/pion.toml` sub-package using the exact same `entries`.
-    if di == 2 && drv_str_arr_contains(entries, "pion.toml") {
-      di = di + 1
-      continue
+    si = si + 1
+  }
+  si = 0
+  while si < src_dirs.length() {
+    scan_dirs.push(src_dirs[si])
+    si = si + 1
+  }
+  let tests_dir = drv_join_path(dir, "tests")
+  if !fs_is_dir(world, tests_dir) {
+    match drv_lint_record_dir_snap_value(scanned_dirs, dir_snapshots, tests_dir, "<absent>") {
+      Err(e) => return Err(e)
+      Ok(_) => ()
     }
+  } else {
+    let tentries = fs_list_dir(world, tests_dir)
+    drv_sort_strings(tentries)
+    match drv_lint_record_dir_snap_value(
+      scanned_dirs,
+      dir_snapshots,
+      tests_dir,
+      drv_lint_snapshot_entries(tentries),
+    ) {
+      Err(e) => return Err(e)
+      Ok(_) => ()
+    }
+    // Skip nested `tests/pion.toml` sub-package using the exact same `tentries`.
+    if !drv_str_arr_contains(tentries, "pion.toml") {
+      scan_dirs.push(DrvSrcDir::{ abs_dir: tests_dir, rel_prefix: "tests/", entries: tentries })
+    }
+  }
+  let mut di = 0
+  while di < scan_dirs.length() {
+    let sd = scan_dirs[di]
     let mut i = 0
-    while i < entries.length() {
-      if drv_is_test_source_file(entries[i]) {
-        let rel = rel_prefixes[di] + entries[i]
+    while i < sd.entries.length() {
+      let name = sd.entries[i]
+      if drv_is_test_source_file(name) {
+        let rel = sd.rel_prefix + name
         if manifest_target_file_active(target_rules, rel, active_target) {
-          let fpath = drv_join_path(cur_dir, entries[i])
+          let fpath = drv_join_path(sd.abs_dir, name)
           match fs_read(world, fpath) {
             Err(msg) => return Err("failed to read " + fpath + ": " + msg)
             Ok(content) => {
@@ -513,26 +555,32 @@ fn drv_count_test_sources_for(
   target_rules : Map[String, Array[String]],
   active_target : String,
 ) -> Int {
-  let dirs : Array[String] = [dir]
-  let rel_prefixes : Array[String] = [""]
-  let src_dir = drv_join_path(dir, "src")
-  if fs_is_dir(world, src_dir) {
-    dirs.push(src_dir)
-    rel_prefixes.push("src/")
+  let root_entries = fs_list_dir(world, dir)
+  drv_sort_strings(root_entries)
+  let scan_dirs : Array[DrvSrcDir] = [
+    DrvSrcDir::{ abs_dir: dir, rel_prefix: "", entries: root_entries },
+  ]
+  let src_dirs = drv_walk_src_dirs(world, drv_join_path(dir, "src"))
+  let mut si = 0
+  while si < src_dirs.length() {
+    scan_dirs.push(src_dirs[si])
+    si = si + 1
   }
   let tests_dir = drv_join_path(dir, "tests")
   if fs_is_dir(world, tests_dir) && !fs_exists(world, drv_join_path(tests_dir, "pion.toml")) {
-    dirs.push(tests_dir)
-    rel_prefixes.push("tests/")
+    let tentries = fs_list_dir(world, tests_dir)
+    drv_sort_strings(tentries)
+    scan_dirs.push(DrvSrcDir::{ abs_dir: tests_dir, rel_prefix: "tests/", entries: tentries })
   }
   let mut count = 0
   let mut di = 0
-  while di < dirs.length() {
-    let entries = fs_list_dir(world, dirs[di])
+  while di < scan_dirs.length() {
+    let sd = scan_dirs[di]
     let mut i = 0
-    while i < entries.length() {
-      if drv_is_test_source_file(entries[i]) &&
-        manifest_target_file_active(target_rules, rel_prefixes[di] + entries[i], active_target) {
+    while i < sd.entries.length() {
+      let name = sd.entries[i]
+      if drv_is_test_source_file(name) &&
+        manifest_target_file_active(target_rules, sd.rel_prefix + name, active_target) {
         count = count + 1
       }
       i = i + 1
@@ -540,32 +588,6 @@ fn drv_count_test_sources_for(
     di = di + 1
   }
   count
-}
-
-///|
-/// Adds the directories below `dir/src` that hold `.pion` files: a package is the
-/// files of its root and of `src/`, so nothing reads these. One with a
-/// `pion.toml` is a package of its own.
-fn drv_append_unread_source_dirs(world : World, dir : String, out : Array[String]) -> Unit {
-  let src_dir = drv_join_path(dir, "src")
-  if !fs_is_dir(world, src_dir) {
-    return
-  }
-  for name in fs_list_dir(world, src_dir) {
-    let sub = drv_join_path(src_dir, name)
-    if name.starts_with(".") || drv_ends_with(name, ".pion") || !fs_is_dir(world, sub) {
-      continue
-    }
-    let entries = fs_list_dir(world, sub)
-    if !entries.contains("pion.toml") {
-      for e in entries {
-        if drv_ends_with(e, ".pion") {
-          out.push(sub)
-          break
-        }
-      }
-    }
-  }
 }
 
 ///|
@@ -7541,6 +7563,7 @@ fn drv_load_targets_with_snaps(
   targets : Array[String],
   scanned_dirs : Array[String],
   dir_snapshots : Map[String, String],
+  owners_out~ : Option[Map[String, Array[(String, String)]]] = None,
 ) -> Result[DrvLoaded, String] {
   if targets.length() == 0 {
     return Err("no input files specified")
@@ -7575,6 +7598,9 @@ fn drv_load_targets_with_snaps(
             Ok(content) => {
               paths.push(fpath)
               sources.push(content)
+              if owners_out is Some(om) {
+                drv_lint_push_owner(world, om, fpath, target)
+              }
             }
           }
         }
@@ -10678,7 +10704,6 @@ fn drv_main_dispatch(world : World, exit_keep : Array[PreparedPackage]) -> Int {
     let check_warnings : Array[String] = []
     let unchecked_tests : Array[Int] = []
     let unlisted : Array[DrvUnlisted] = []
-    let unread : Array[String] = []
     match drv_collect_check_diags(
       world,
       targets,
@@ -10693,7 +10718,6 @@ fn drv_main_dispatch(world : World, exit_keep : Array[PreparedPackage]) -> Int {
       unchecked_tests,
       all_workspace=all_workspace,
       unlisted_out=unlisted,
-      unread_out=unread,
     ) {
       Err(msg) => return drv_cmd_fail(world, as_json, msg)
       Ok(all_diags) => {
@@ -10727,15 +10751,8 @@ fn drv_main_dispatch(world : World, exit_keep : Array[PreparedPackage]) -> Int {
         }
         if !as_json {
           drv_note_unlisted(world, "check", unlisted)
-          for d in unread {
-            io_eprintln(
-              world,
-              "note: the .pion files in " + d +
-              " are not read: a package is the files of its root and its `src/`, not of directories below; move them up, or give the directory a `pion.toml` of its own",
-            )
-          }
         }
-        io_println(world, drv_json_with_unlisted(drv_json_with_unread(out_json, unread), unlisted))
+        io_println(world, drv_json_with_unlisted(out_json, unlisted))
         if errors.length() > 0 {
           return 1
         }

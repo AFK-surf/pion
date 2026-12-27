@@ -592,8 +592,9 @@ EOF
 SYM_CALL_OUT="$("$PIONC" lint --json "$SYM_CALL_PKG")"
 [ "$SYM_CALL_OUT" = '{"ok":true,"diagnostics":[]}' ] || { echo "FAIL: symlink caller regression: $SYM_CALL_OUT" >&2; exit 1; }
 
-# Nested sub-package caller regression: outer/lib.pion calling nested `src/nested.pion` (when `src/pion.toml`
-# exists) must type-check identically to `pionc check` (0 spurious E_*) without linting nested.
+# Nested sub-package boundary regression: when `src/pion.toml` exists, `src/` is
+# an independent sub-package, so neither `pionc check` nor `pionc lint` reads
+# `src/nested.pion` (both report undefined `nested_dirty`, with no `L_UNUSED_MUT`).
 OUTER_CALL_PKG="$TMP_DIR/outer_call_pkg"
 mkdir -p "$OUTER_CALL_PKG/src"
 wf > "$OUTER_CALL_PKG/pion.toml" <<'EOF'
@@ -617,9 +618,16 @@ pub fn nested_dirty() -> Int {
   unused_mut
 }
 EOF
+set +e
 "$PIONC" check "$OUTER_CALL_PKG" >/dev/null
+OUTER_CHK_RC=$?
 OUTER_CALL_OUT="$("$PIONC" lint --json "$OUTER_CALL_PKG")"
-[ "$OUTER_CALL_OUT" = '{"ok":true,"diagnostics":[]}' ] || { echo "FAIL: nested caller regression: $OUTER_CALL_OUT" >&2; exit 1; }
+OUTER_LINT_RC=$?
+set -e
+[ "$OUTER_CHK_RC" -ne 0 ] || { echo "FAIL: expected check to stop at src/pion.toml" >&2; exit 1; }
+[ "$OUTER_LINT_RC" -ne 0 ] || { echo "FAIL: expected lint to stop at src/pion.toml" >&2; exit 1; }
+printf '%s' "$OUTER_CALL_OUT" | grep -q 'nested_dirty' || { echo "FAIL: expected undefined nested_dirty: $OUTER_CALL_OUT" >&2; exit 1; }
+! printf '%s' "$OUTER_CALL_OUT" | grep -q 'L_UNUSED_MUT' || { echo "FAIL: nested src/pion.toml leaked L_UNUSED_MUT: $OUTER_CALL_OUT" >&2; exit 1; }
 
 # Normal writable package file with E_TYPE_MISMATCH must retain machine edits.
 OWN_E_PKG="$TMP_DIR/own_e_pkg"
@@ -859,7 +867,7 @@ version = "0.1.0"
 EOF
 wf > "$NEST_SYNC_PKG/lib.pion" <<'EOF'
 pub fn call_f() -> Int {
-  nested_f()
+  1
 }
 EOF
 wf > "$NEST_SYNC_PKG/src/f.pion" <<'EOF'
@@ -966,6 +974,39 @@ try:
     assert isinstance(d.get("error"), str) and len(d["error"]) > 0, f"expected non-empty error, got {d}"
     after_f = open(src_f, "r", encoding="utf-8").read()
     assert after_f == orig_f, f"src/f.pion was modified despite concurrent ownership change!\nBEFORE:\n{orig_f}\nAFTER:\n{after_f}"
+
+    # (c) Concurrent subdirectory creation inside flat `src/` during `lint --fix` must abort.
+    os.remove(os.path.join(pkg_dir, "src", "pion.toml"))
+    fcntl.flock(lock_fd, fcntl.LOCK_EX)
+    proc = subprocess.Popen(
+        [pionc, "lint", "--fix", "--json", pkg_dir],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+    )
+    deadline = time.monotonic() + 30.0
+    opened = False
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            out, err = proc.communicate()
+            raise AssertionError(f"pionc exited early before waiting on lock (c): rc={proc.returncode} out={out} err={err}")
+        if proc_has_lock_open(proc.pid, lock_path):
+            opened = True
+            break
+        time.sleep(0.01)
+    assert opened, "timed out waiting for pionc to block on lint-fix.lock (c)"
+    sub_added = os.path.join(pkg_dir, "src", "added_sub")
+    os.mkdir(sub_added)
+    with open(os.path.join(sub_added, "extra.pion"), "w", encoding="utf-8") as ef:
+        ef.write("pub fn extra() -> Int { 2 }\n")
+    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+    out, err = proc.communicate(timeout=30)
+    assert proc.returncode == 1, f"expected exit 1 on concurrent src/added_sub creation, got {proc.returncode}: out={out} err={err}"
+    d = json.loads(out)
+    assert d.get("ok") is False and d.get("fixed") == 0 and d.get("files") == [], f"unexpected concurrent subdir result: {d}"
+    assert "directory contents changed" in d.get("error", ""), f"unexpected error: {d}"
+    assert open(src_f, "r", encoding="utf-8").read() == orig_f, "source file mutated after concurrent src/added_sub"
 finally:
     if proc is not None and proc.poll() is None:
         proc.kill()
@@ -2037,5 +2078,243 @@ finally:
         pass
     os.close(lock_fd)
 PYEOF
+
+# Symlinked package root must still succeed under `pionc lint --fix`.
+SYM_ROOT_REAL="$TMP_DIR/sym_root_real"
+SYM_ROOT_LINK="$TMP_DIR/sym_root_link"
+mkdir -p "$SYM_ROOT_REAL/src"
+wf > "$SYM_ROOT_REAL/pion.toml" <<'EOF'
+[package]
+name = "sym_root_pkg"
+version = "0.1.0"
+EOF
+wf > "$SYM_ROOT_REAL/src/main.pion" <<'EOF'
+pub fn f() -> Int {
+  let mut x = 1
+  x
+}
+EOF
+ln -s "$SYM_ROOT_REAL" "$SYM_ROOT_LINK"
+SYM_ROOT_OUT="$("$PIONC" lint --fix --json "$SYM_ROOT_LINK")"
+printf '%s' "$SYM_ROOT_OUT" | grep -q '"ok":true' || { echo "FAIL: symlink root lint --fix ok: $SYM_ROOT_OUT" >&2; exit 1; }
+printf '%s' "$SYM_ROOT_OUT" | grep -q '"fixed":1' || { echo "FAIL: symlink root lint --fix fixed: $SYM_ROOT_OUT" >&2; exit 1; }
+
+# P1-1: `outer/src -> child/src` (where `outer/child/pion.toml` exists) must NOT
+# allow `pionc lint --fix outer` to edit `outer/child/src/deep/a.pion`.
+P11_OUTER="$TMP_DIR/p11_outer"
+P11_CHILD="$P11_OUTER/child"
+mkdir -p "$P11_CHILD/src/deep"
+wf > "$P11_OUTER/pion.toml" <<'EOF'
+[package]
+name = "p11_outer"
+version = "0.1.0"
+EOF
+wf > "$P11_CHILD/pion.toml" <<'EOF'
+[package]
+name = "p11_child"
+version = "0.1.0"
+EOF
+wf > "$P11_CHILD/src/deep/a.pion" <<'EOF'
+pub fn a() -> Int {
+  let mut unused = 1
+  unused
+}
+EOF
+cp "$P11_CHILD/src/deep/a.pion" "$TMP_DIR/p11_orig.pion"
+ln -s "$P11_CHILD/src" "$P11_OUTER/src"
+P11_OUT="$("$PIONC" lint --fix --json "$P11_OUTER")"
+printf '%s' "$P11_OUT" | grep -q '"ok":true' || { echo "FAIL: P1-1 ok: $P11_OUT" >&2; exit 1; }
+printf '%s' "$P11_OUT" | grep -q '"fixed":0' || { echo "FAIL: P1-1 fixed: $P11_OUT" >&2; exit 1; }
+cmp -s "$P11_CHILD/src/deep/a.pion" "$TMP_DIR/p11_orig.pion" || { echo "FAIL: P1-1 modified child sub-package file! out=$P11_OUT" >&2; exit 1; }
+
+# P1-2: manifestless directory target `d/src -> ../shared` must NOT allow
+# `lint --fix --wrap-unsafe` to edit external `shared/sub/t_test.pion`.
+P12_ROOT="$TMP_DIR/p12_root"
+P12_D="$P12_ROOT/d"
+P12_SHARED="$P12_ROOT/shared"
+mkdir -p "$P12_D" "$P12_SHARED/sub"
+wf > "$P12_D/main.pion" <<'EOF'
+unsafe fn raw(x : Int) -> Int { x }
+EOF
+wf > "$P12_SHARED/sub/t_test.pion" <<'EOF'
+test "t" { let _ = raw(1) }
+EOF
+cp "$P12_SHARED/sub/t_test.pion" "$TMP_DIR/p12_orig.pion"
+ln -s "../shared" "$P12_D/src"
+P12_RC=0
+P12_OUT="$("$PIONC" lint --fix --wrap-unsafe --json "$P12_D")" || P12_RC=$?
+[ "$P12_RC" -eq 1 ] || { echo "FAIL: P1-2 rc=$P12_RC out=$P12_OUT" >&2; exit 1; }
+printf '%s' "$P12_OUT" | grep -q '"ok":false' || { echo "FAIL: P1-2 ok: $P12_OUT" >&2; exit 1; }
+printf '%s' "$P12_OUT" | grep -q '"fixed":0' || { echo "FAIL: P1-2 fixed: $P12_OUT" >&2; exit 1; }
+printf '%s' "$P12_OUT" | grep -q '"files":\[\]' || { echo "FAIL: P1-2 files: $P12_OUT" >&2; exit 1; }
+printf '%s' "$P12_OUT" | grep -q '"code":"E_UNSAFE_REQUIRED"' || { echo "FAIL: P1-2 diag: $P12_OUT" >&2; exit 1; }
+cmp -s "$P12_SHARED/sub/t_test.pion" "$TMP_DIR/p12_orig.pion" || { echo "FAIL: P1-2 modified external shared/sub/t_test.pion! out=$P12_OUT" >&2; exit 1; }
+
+# Regression 3: PION_CACHE_DIR inside a manifestless directory target must not
+# trigger `directory contents changed` when `lint --fix` creates `d/cache/`.
+REG3_D="$TMP_DIR/reg3_d"
+mkdir -p "$REG3_D"
+wf > "$REG3_D/a.pion" <<'EOF'
+pub fn f() -> Int {
+  let mut x = 1
+  x
+}
+EOF
+REG3_OUT="$(PION_CACHE_DIR="$REG3_D/cache" "$PIONC" lint --fix --json "$REG3_D")"
+printf '%s' "$REG3_OUT" | grep -q '"ok":true' || { echo "FAIL: reg3 cache-in-dir ok: $REG3_OUT" >&2; exit 1; }
+printf '%s' "$REG3_OUT" | grep -q '"fixed":1' || { echo "FAIL: reg3 cache-in-dir fixed: $REG3_OUT" >&2; exit 1; }
+
+# Minor 1: inactive `[targets]` rule pointing inside `src/` sub-package (`src/pion.toml`)
+# must be skipped without reading or failing on syntax errors inside `src/b.pion`.
+MIN1_APP="$TMP_DIR/min1_app"
+mkdir -p "$MIN1_APP/src"
+wf > "$MIN1_APP/pion.toml" <<'EOF'
+[package]
+name = "min1_app"
+version = "0.1.0"
+
+[targets]
+"src/b.pion" = ["wasm32"]
+EOF
+wf > "$MIN1_APP/main.pion" <<'EOF'
+unsafe fn raw(x : Int) -> Int { x }
+pub fn ok() -> Int { raw(1) }
+EOF
+wf > "$MIN1_APP/src/pion.toml" <<'EOF'
+[package]
+name = "min1_sub"
+version = "0.1.0"
+EOF
+wf > "$MIN1_APP/src/b.pion" <<'EOF'
+invalid syntax !!!
+EOF
+MIN1_OUT="$("$PIONC" lint --fix --wrap-unsafe --json "$MIN1_APP")"
+printf '%s' "$MIN1_OUT" | grep -q '"ok":true' || { echo "FAIL: minor1 inactive subpkg target: $MIN1_OUT" >&2; exit 1; }
+printf '%s' "$MIN1_OUT" | grep -q '"fixed":1' || { echo "FAIL: minor1 wrap-unsafe fixed: $MIN1_OUT" >&2; exit 1; }
+
+# P2-1: overlapping directory targets `d d/src` must keep flat and recursive
+# snapshots disjoint so `lint --fix --wrap-unsafe` commits cleanly under lock.
+P21_D="$TMP_DIR/p21_d"
+mkdir -p "$P21_D/src/sub"
+wf > "$P21_D/main.pion" <<'EOF'
+unsafe fn raw(x : Int) -> Int { x }
+pub fn ok() -> Int { raw(1) }
+EOF
+P21_OUT="$("$PIONC" lint --fix --wrap-unsafe --json "$P21_D" "$P21_D/src")"
+printf '%s' "$P21_OUT" | grep -q '"ok":true' || { echo "FAIL: P2-1 overlapping dirs ok: $P21_OUT" >&2; exit 1; }
+printf '%s' "$P21_OUT" | grep -q '"fixed":1' || { echo "FAIL: P2-1 overlapping dirs fixed: $P21_OUT" >&2; exit 1; }
+
+# P2-2 + P2-3: `. d` and `d .` (where `d -> ../shared`) must both discover
+# `d/a.pion` with owner `d` regardless of argument order.
+P22_ORDER_A="$TMP_DIR/p22_order_a"
+P22_SH_A="$TMP_DIR/p22_sh_a"
+mkdir -p "$P22_ORDER_A" "$P22_SH_A"
+wf > "$P22_SH_A/a.pion" <<'EOF'
+pub fn f() -> Int {
+  let mut x = 1
+  x
+}
+EOF
+ln -s "$P22_SH_A" "$P22_ORDER_A/d"
+P22_OUT_A="$(cd "$P22_ORDER_A" && "$PIONC" lint --fix --json . d)"
+printf '%s' "$P22_OUT_A" | grep -q '"ok":true' || { echo "FAIL: P2-2 (. d) ok: $P22_OUT_A" >&2; exit 1; }
+printf '%s' "$P22_OUT_A" | grep -q '"fixed":1' || { echo "FAIL: P2-2 (. d) fixed: $P22_OUT_A" >&2; exit 1; }
+
+P22_ORDER_B="$TMP_DIR/p22_order_b"
+P22_SH_B="$TMP_DIR/p22_sh_b"
+mkdir -p "$P22_ORDER_B" "$P22_SH_B"
+wf > "$P22_SH_B/a.pion" <<'EOF'
+pub fn f() -> Int {
+  let mut x = 1
+  x
+}
+EOF
+ln -s "$P22_SH_B" "$P22_ORDER_B/d"
+P22_OUT_B="$(cd "$P22_ORDER_B" && "$PIONC" lint --fix --json d .)"
+printf '%s' "$P22_OUT_B" | grep -q '"ok":true' || { echo "FAIL: P2-2 (d .) ok: $P22_OUT_B" >&2; exit 1; }
+printf '%s' "$P22_OUT_B" | grep -q '"fixed":1' || { echo "FAIL: P2-2 (d .) fixed: $P22_OUT_B" >&2; exit 1; }
+
+# R5 P2-1: multi-directory discovery preserves all (cand_fp, owner_dir) candidates
+# keyed by canonical file path so `d d/src/sub`, `d/src/sub d`, `d shared/sub`,
+# and `shared/sub d` all pick the valid owner regardless of CLI order.
+for pair in "d:d/src/sub" "d/src/sub:d" "d:shared/sub" "shared/sub:d"; do
+  TAG="$(printf '%s' "$pair" | tr '/:' '_')"
+  A="${pair%%:*}"
+  B="${pair#*:}"
+  R5_ROOT="$TMP_DIR/r5_multi_$TAG"
+  mkdir -p "$R5_ROOT/d" "$R5_ROOT/shared/sub"
+  wf > "$R5_ROOT/d/main.pion" <<'EOF'
+unsafe fn raw(x : Int) -> Int { x }
+EOF
+  wf > "$R5_ROOT/shared/sub/t_test.pion" <<'EOF'
+test "t" { let _ = raw(1) }
+EOF
+  ln -s "../shared" "$R5_ROOT/d/src"
+  R5_OUT="$(cd "$R5_ROOT" && "$PIONC" lint --fix --wrap-unsafe --json "$A" "$B")"
+  printf '%s' "$R5_OUT" | grep -q '"ok":true' || { echo "FAIL: R5 multi ($A $B) ok: $R5_OUT" >&2; exit 1; }
+  printf '%s' "$R5_OUT" | grep -q '"fixed":1' || { echo "FAIL: R5 multi ($A $B) fixed: $R5_OUT" >&2; exit 1; }
+done
+
+# R5 P2-2: do not lexically fold `link/..` via `drv_abs_path` before filesystem checks.
+R5_REAL="$TMP_DIR/r5_link_real"
+R5_WORK="$TMP_DIR/r5_link_work"
+mkdir -p "$R5_REAL/child" "$R5_WORK"
+wf > "$R5_REAL/a.pion" <<'EOF'
+pub fn f() -> Int {
+  let mut x = 1
+  x
+}
+EOF
+ln -s "$R5_REAL/child" "$R5_WORK/link"
+R5_LINK_OUT="$(cd "$R5_WORK" && "$PIONC" lint --fix --json link/..)"
+printf '%s' "$R5_LINK_OUT" | grep -q '"ok":true' || { echo "FAIL: R5 link/.. ok: $R5_LINK_OUT" >&2; exit 1; }
+printf '%s' "$R5_LINK_OUT" | grep -q '"fixed":1' || { echo "FAIL: R5 link/.. fixed: $R5_LINK_OUT" >&2; exit 1; }
+
+# R6 Repro A: atomic `(cand_fp, owner_dir)` selection prevents cross-pairing
+# `./src/sub/t_test.pion` with `../shared/sub` when `shared/sub/src/pion.toml` exists.
+for pair in ".:../shared/sub" "../shared/sub:."; do
+  TAG="$(printf '%s' "$pair" | tr '/.:' '_')"
+  A="${pair%%:*}"
+  B="${pair#*:}"
+  R6A_ROOT="$TMP_DIR/r6_repro_a_$TAG"
+  mkdir -p "$R6A_ROOT/d" "$R6A_ROOT/shared/sub/src"
+  wf > "$R6A_ROOT/d/main.pion" <<'EOF'
+unsafe fn raw(x : Int) -> Int { x }
+EOF
+  wf > "$R6A_ROOT/shared/sub/t_test.pion" <<'EOF'
+test "t" { let _ = raw(1) }
+EOF
+  wf > "$R6A_ROOT/shared/sub/src/pion.toml" <<'EOF'
+[package]
+name = "sub_inner"
+version = "0.1.0"
+EOF
+  ln -s "../shared" "$R6A_ROOT/d/src"
+  R6A_OUT="$(cd "$R6A_ROOT/d" && "$PIONC" lint --fix --wrap-unsafe --json "$A" "$B")"
+  printf '%s' "$R6A_OUT" | grep -q '"ok":true' || { echo "FAIL: R6 Repro A ($A $B) ok: $R6A_OUT" >&2; exit 1; }
+  printf '%s' "$R6A_OUT" | grep -q '"fixed":1' || { echo "FAIL: R6 Repro A ($A $B) fixed: $R6A_OUT" >&2; exit 1; }
+done
+
+# R6 Repro B: atomic `(cand_fp, owner_dir)` selection prevents pairing regular
+# `d/src/sub/t_test.pion` (outside `d`) with symlink `shared/alias_test.pion`.
+R6B_ROOT="$TMP_DIR/r6_repro_b"
+mkdir -p "$R6B_ROOT/d" "$R6B_ROOT/shared/sub"
+wf > "$R6B_ROOT/d/main.pion" <<'EOF'
+unsafe fn raw(x : Int) -> Int { x }
+EOF
+wf > "$R6B_ROOT/shared/sub/t_test.pion" <<'EOF'
+test "t" { let _ = raw(1) }
+EOF
+cp "$R6B_ROOT/shared/sub/t_test.pion" "$TMP_DIR/r6b_orig.pion"
+ln -s "../shared" "$R6B_ROOT/d/src"
+ln -s "sub/t_test.pion" "$R6B_ROOT/shared/alias_test.pion"
+R6B_RC=0
+R6B_OUT="$(cd "$R6B_ROOT" && "$PIONC" lint --fix --wrap-unsafe --json d shared)" || R6B_RC=$?
+[ "$R6B_RC" -eq 1 ] || { echo "FAIL: R6 Repro B rc=$R6B_RC out=$R6B_OUT" >&2; exit 1; }
+printf '%s' "$R6B_OUT" | grep -q '"ok":false' || { echo "FAIL: R6 Repro B ok: $R6B_OUT" >&2; exit 1; }
+printf '%s' "$R6B_OUT" | grep -q '"fixed":0' || { echo "FAIL: R6 Repro B fixed: $R6B_OUT" >&2; exit 1; }
+printf '%s' "$R6B_OUT" | grep -q '"files":\[\]' || { echo "FAIL: R6 Repro B files: $R6B_OUT" >&2; exit 1; }
+printf '%s' "$R6B_OUT" | grep -q '"code":"E_UNSAFE_REQUIRED"' || { echo "FAIL: R6 Repro B diag: $R6B_OUT" >&2; exit 1; }
+cmp -s "$R6B_ROOT/shared/sub/t_test.pion" "$TMP_DIR/r6b_orig.pion" || { echo "FAIL: R6 Repro B modified shared/sub/t_test.pion! out=$R6B_OUT" >&2; exit 1; }
 
 echo "[PASS] pionc_lint E2E: single-file, 2-round --fix + idempotency, fmt-clean, E_* fail-fast, workspace/dep isolation, *_test.pion, [targets], [verify] 10000-line, symlink guards, alternating alias, rollback, prod/test isolation, cross-target safety, read-only pion.lock, CLI guards, examples/, dogfood, debug_assert side-effect gate, antifootgun rules, opt-in diagnostic-only L_DEBUG_ASSERT_IN_TEST"

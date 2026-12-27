@@ -986,3 +986,302 @@ test "posix exec ends with its child while what it left keeps writing" (w : Worl
     assert(rc == 3 && raw.length() <= 8193, "rc \{rc}, \{raw.length()} bytes")
   }
 }
+
+///|
+test "drv_walk_src_dirs recursively collects src subdirs with stop boundaries and deterministic order" (w : World) {
+  let tmp = cas_batch_test_dir(w)
+  let pkg = drv_join_path(tmp, "pkg")
+  let src = drv_join_path(pkg, "src")
+  let _ = fs_mkdir_p(w, drv_join_path(src, "b/deep"))
+  let _ = fs_mkdir_p(w, drv_join_path(src, "a"))
+  let _ = fs_mkdir_p(w, drv_join_path(src, "subpkg/inner"))
+  let _ = fs_mkdir_p(w, drv_join_path(src, ".hidden"))
+  let _ = fs_mkdir_p(w, drv_join_path(pkg, "examples"))
+  let _ = fs_mkdir_p(w, drv_join_path(pkg, "tests"))
+  ws_fixture_write(w, drv_join_path(pkg, "pion.toml"), "[package]\nname = \"pkg\"\nversion = \"0.1.0\"\n")
+  ws_fixture_write(w, drv_join_path(pkg, "root.pion"), "pub fn r() -> Int { 1 }\n")
+  ws_fixture_write(w, drv_join_path(pkg, "examples/ex.pion"), "invalid syntax !!!\n")
+  ws_fixture_write(w, drv_join_path(src, "top.pion"), "pub fn t() -> Int { 2 }\n")
+  ws_fixture_write(w, drv_join_path(src, "a/util.pion"), "pub fn ua() -> Int { 3 }\n")
+  ws_fixture_write(w, drv_join_path(src, "a/a_test.pion"), "test \"a\" { assert(true, \"ok\") }\n")
+  ws_fixture_write(w, drv_join_path(src, "b/util.pion"), "pub fn ub() -> Int { 4 }\n")
+  ws_fixture_write(w, drv_join_path(src, "b/deep/y.pion"), "pub fn yd() -> Int { ua() + ub() }\n")
+  ws_fixture_write(w, drv_join_path(src, "b/deep/y_test.pion"), "test \"y\" { assert(true, \"ok\") }\n")
+  ws_fixture_write(w, drv_join_path(src, "subpkg/pion.toml"), "[package]\nname = \"subpkg\"\nversion = \"0.1.0\"\n")
+  ws_fixture_write(w, drv_join_path(src, "subpkg/bad.pion"), "invalid syntax !!!\n")
+  ws_fixture_write(w, drv_join_path(src, "subpkg/inner/bad_test.pion"), "invalid syntax !!!\n")
+  ws_fixture_write(w, drv_join_path(src, ".hidden/bad.pion"), "invalid syntax !!!\n")
+  ws_fixture_write(w, drv_join_path(src, ".hidden/bad_test.pion"), "invalid syntax !!!\n")
+  ws_fixture_write(w, drv_join_path(pkg, "tests/t_test.pion"), "test \"t\" { assert(true, \"ok\") }\n")
+  let has_symlink = if (unsafe { c_cli_is_windows() }) == 0 {
+    fs_symlink(w, "..", drv_join_path(src, "loop"))
+  } else {
+    false
+  }
+  if has_symlink {
+    assert_eq(drv_lstat_kind(drv_join_path(src, "loop")), 3)
+  }
+
+  let snaps : Array[(String, String)] = []
+  let walked = drv_walk_src_dirs(w, src, snaps_out=Some(snaps))
+  let rels : Array[String] = []
+  for d in walked {
+    rels.push(d.rel_prefix)
+  }
+  assert_eq(rels.join(","), "src/,src/a/,src/b/,src/b/deep/")
+
+  let loaded = match drv_load_pkg_dir_sources_for(w, pkg, Map([]), "", true) {
+    Ok(v) => v
+    Err(e) => {
+      drv_rm_rf(w, tmp)
+      panic("drv_load_pkg_dir_sources_for failed: " + e)
+    }
+  }
+  let got_rels : Array[String] = []
+  for p in loaded.paths {
+    got_rels.push(pkg_rebase_rel_path(pkg, p))
+  }
+  assert_eq(got_rels.join(","), "root.pion,src/top.pion,src/a/util.pion,src/b/util.pion,src/b/deep/y.pion")
+  assert(loaded.src_dir_snap.contains("a/"), loaded.src_dir_snap)
+  assert(loaded.src_dir_snap.contains("b/"), loaded.src_dir_snap)
+  assert(loaded.src_dir_snap.contains("subpkg/"), loaded.src_dir_snap)
+  assert(!loaded.src_dir_snap.contains(".hidden"), loaded.src_dir_snap)
+  assert(!loaded.src_dir_snap.contains("loop"), loaded.src_dir_snap)
+  assert(loaded.extra_src_snaps.length() == 4, "expected a, b, b/deep, subpkg snaps")
+
+  // Target filtering matches full relative path under `src/`.
+  let rules : Map[String, Array[String]] = Map([])
+  rules.set("src/b/deep/y.pion", ["wasm32"])
+  let native_loaded = match drv_load_pkg_dir_sources_for(w, pkg, rules, "arm64_apple", false) {
+    Ok(v) => v
+    Err(e) => {
+      drv_rm_rf(w, tmp)
+      panic("native filtered load failed: " + e)
+    }
+  }
+  let native_rels : Array[String] = []
+  for p in native_loaded.paths {
+    native_rels.push(pkg_rebase_rel_path(pkg, p))
+  }
+  assert_eq(native_rels.join(","), "root.pion,src/top.pion,src/a/util.pion,src/b/util.pion")
+
+  // Test discovery, snapshot, and counting agree on nested `src/**/*_test.pion`.
+  let tpaths : Array[String] = []
+  let tsrcs : Array[String] = []
+  match drv_append_test_sources_for(w, pkg, Map([]), "", tpaths, tsrcs) {
+    Ok(_) => ()
+    Err(e) => {
+      drv_rm_rf(w, tmp)
+      panic("drv_append_test_sources_for failed: " + e)
+    }
+  }
+  let trels : Array[String] = []
+  for p in tpaths {
+    trels.push(pkg_rebase_rel_path(pkg, p))
+  }
+  assert_eq(trels.join(","), "src/a/a_test.pion,src/b/deep/y_test.pion,tests/t_test.pion")
+  assert_eq(drv_count_test_sources_for(w, pkg, Map([]), ""), 3)
+  let t_scanned : Array[String] = []
+  let t_snaps : Map[String, String] = Map([])
+  let tpaths2 : Array[String] = []
+  let tsrcs2 : Array[String] = []
+  match drv_append_test_sources_for_snap(w, pkg, Map([]), "", tpaths2, tsrcs2, t_scanned, t_snaps) {
+    Ok(_) => ()
+    Err(e) => {
+      drv_rm_rf(w, tmp)
+      panic("drv_append_test_sources_for_snap failed: " + e)
+    }
+  }
+  assert_eq(tpaths2.length(), 3)
+  assert(t_snaps.contains(drv_join_path(src, "b/deep")), "expected snapshot for src/b/deep")
+
+  // Ownership rejects files beneath any ancestor `pion.toml` inside `src/`.
+  let pkg_canon = drv_canon_dir(w, pkg)
+  assert_eq(drv_lint_file_owned_by_pkg(w, drv_join_path(src, "b/deep/y.pion"), pkg, pkg_canon, [pkg_canon]), true)
+  assert_eq(drv_lint_file_owned_by_pkg(w, drv_join_path(src, "subpkg/bad.pion"), pkg, pkg_canon, [pkg_canon]), false)
+  assert_eq(drv_lint_file_owned_by_pkg(w, drv_join_path(src, "subpkg/inner/bad_test.pion"), pkg, pkg_canon, [pkg_canon]), false)
+
+  // `drv_name_package_of_file` walks upward across nested `src/` subdirectories,
+  // and stays empty outside package-owned paths (`examples/`, `tests/sub/`,
+  // `src/.hidden/`, `src/<symlink>/`).
+  let _ = fs_mkdir_p(w, drv_join_path(pkg, "tests/sub"))
+  ws_fixture_write(w, drv_join_path(pkg, "tests/sub/x.pion"), "pub fn ts() -> Int { 1 }\n")
+  ws_fixture_write(w, drv_join_path(src, ".hidden/x.pion"), "pub fn hx() -> Int { 1 }\n")
+  let mk_unk = fn(path : String) -> Diagnostic {
+    Diagnostic::{
+      file: path,
+      line: 1,
+      col: 1,
+      code: "E_UNKNOWN_PACKAGE",
+      message: "unknown package `dep`",
+      expected: "",
+      found: "",
+      fixit: "",
+      edits: [],
+    }
+  }
+  let diags : Array[Diagnostic] = [
+    mk_unk(drv_join_path(src, "b/deep/y.pion")),
+    mk_unk(drv_join_path(pkg, "examples/ex.pion")),
+    mk_unk(drv_join_path(pkg, "tests/sub/x.pion")),
+    mk_unk(drv_join_path(src, ".hidden/x.pion")),
+  ]
+  if has_symlink {
+    diags.push(mk_unk(drv_join_path(src, "loop/x.pion")))
+  }
+  drv_name_package_of_file(w, diags)
+  assert(diags[0].fixit.contains("pionc check " + pkg), "diags[0] fixit: " + diags[0].fixit)
+  assert(diags[1].fixit == "", "diags[1] examples fixit: " + diags[1].fixit)
+  assert(diags[2].fixit == "", "diags[2] tests/sub fixit: " + diags[2].fixit)
+  assert(diags[3].fixit == "", "diags[3] .hidden fixit: " + diags[3].fixit)
+  if has_symlink {
+    assert(diags[4].fixit == "", "diags[4] loop symlink fixit: " + diags[4].fixit)
+  }
+
+  // Snapshot: flat snapshot ignores subdirs (so `d/cache/` cannot abort lint --fix),
+  // while recursive snapshot detects creating a new subdir inside a flat `src/`.
+  let flat_src = drv_join_path(tmp, "flat_src")
+  let _ = fs_mkdir_p(w, flat_src)
+  ws_fixture_write(w, drv_join_path(flat_src, "only.pion"), "pub fn f() -> Int { 1 }\n")
+  let snap_before_flat = drv_lint_snapshot_pion_dir(w, flat_src)
+  let snap_before_rec = drv_lint_snapshot_pion_dir_recursive(w, flat_src)
+  assert_eq(snap_before_flat, "only.pion")
+  assert_eq(snap_before_rec, "only.pion")
+  let _ = fs_mkdir_p(w, drv_join_path(flat_src, "added"))
+  assert_eq(drv_lint_snapshot_pion_dir(w, flat_src), "only.pion")
+  assert_eq(drv_lint_snapshot_pion_dir_recursive(w, flat_src), "added/\nonly.pion")
+
+  // `src/pion.toml` itself stops traversal immediately (no files owned by parent).
+  let self_sub = drv_join_path(tmp, "self_sub")
+  let self_src = drv_join_path(self_sub, "src")
+  let _ = fs_mkdir_p(w, drv_join_path(self_src, "nested"))
+  ws_fixture_write(w, drv_join_path(self_sub, "pion.toml"), "[package]\nname = \"self_sub\"\nversion = \"0.1.0\"\n")
+  ws_fixture_write(w, drv_join_path(self_src, "pion.toml"), "[package]\nname = \"inner\"\nversion = \"0.1.0\"\n")
+  ws_fixture_write(w, drv_join_path(self_src, "a.pion"), "invalid syntax !!!\n")
+  ws_fixture_write(w, drv_join_path(self_src, "nested/b.pion"), "invalid syntax !!!\n")
+  let self_loaded = match drv_load_pkg_dir_sources_for(w, self_sub, Map([]), "", true) {
+    Ok(v) => v
+    Err(e) => {
+      drv_rm_rf(w, tmp)
+      panic("self_sub load failed: " + e)
+    }
+  }
+  assert_eq(self_loaded.paths.length(), 0)
+  assert_eq(self_loaded.src_dir_snap, "a.pion\npion.toml")
+  assert_eq(self_loaded.extra_src_snaps.length(), 0)
+
+  // Regression 5: a real directory named `*.pion` is recursed (never read as a file
+  // or double-listed in snapshots), and a symlink-to-dir named `*.pion` is skipped.
+  let dotp = drv_join_path(tmp, "dotp")
+  let dotp_grp = drv_join_path(dotp, "src/group")
+  let _ = fs_mkdir_p(w, drv_join_path(dotp_grp, "generated.pion"))
+  ws_fixture_write(w, drv_join_path(dotp, "pion.toml"), "[package]\nname = \"dotp\"\nversion = \"0.1.0\"\n")
+  ws_fixture_write(w, drv_join_path(dotp_grp, "generated.pion/part.pion"), "pub fn gp() -> Int { 9 }\n")
+  let has_dotp_sym = if (unsafe { c_cli_is_windows() }) == 0 {
+    fs_symlink(w, "..", drv_join_path(dotp_grp, "loop.pion"))
+  } else {
+    false
+  }
+  let dotp_loaded = match drv_load_pkg_dir_sources_for(w, dotp, Map([]), "", true) {
+    Ok(v) => v
+    Err(e) => {
+      drv_rm_rf(w, tmp)
+      panic("dotp load failed: " + e)
+    }
+  }
+  let dotp_rels : Array[String] = []
+  for p in dotp_loaded.paths {
+    dotp_rels.push(pkg_rebase_rel_path(dotp, p))
+  }
+  assert_eq(dotp_rels.join(","), "src/group/generated.pion/part.pion")
+  assert_eq(drv_lint_snapshot_pion_dir_recursive(w, dotp_grp), "generated.pion/")
+  if has_dotp_sym {
+    assert_eq(drv_lstat_kind(drv_join_path(dotp_grp, "loop.pion")), 3)
+  }
+
+  // Regression 4 (N1): symlinked package roots, `app/src -> ../child`, and backslash paths.
+  if (unsafe { c_cli_is_windows() }) == 0 {
+    let ws_r = drv_join_path(tmp, "ws_r")
+    let ext_pkg = drv_join_path(tmp, "ext_pkg")
+    let _ = fs_mkdir_p(w, ws_r)
+    let _ = fs_mkdir_p(w, drv_join_path(ext_pkg, "src/sub"))
+    ws_fixture_write(w, drv_join_path(ws_r, "pion.toml"), "[workspace]\nmembers = []\n")
+    ws_fixture_write(w, drv_join_path(ext_pkg, "pion.toml"), "[package]\nname = \"ext\"\nversion = \"0.1.0\"\n")
+    ws_fixture_write(w, drv_join_path(ext_pkg, "src/sub/a.pion"), "import \"dep\"\n")
+    assert(fs_symlink(w, ext_pkg, drv_join_path(ws_r, "link")), "symlink ws_r/link")
+    let d_ws = [mk_unk(drv_join_path(ws_r, "link/src/sub/a.pion"))]
+    drv_name_package_of_file(w, d_ws)
+    assert(d_ws[0].fixit.contains("pionc check " + drv_join_path(ws_r, "link")), "ws/link fixit: " + d_ws[0].fixit)
+
+    let app_r = drv_join_path(tmp, "app_r")
+    let child_r = drv_join_path(tmp, "child_r")
+    let _ = fs_mkdir_p(w, app_r)
+    let _ = fs_mkdir_p(w, child_r)
+    ws_fixture_write(w, drv_join_path(app_r, "pion.toml"), "[package]\nname = \"app_r\"\nversion = \"0.1.0\"\n")
+    ws_fixture_write(w, drv_join_path(child_r, "pion.toml"), "[package]\nname = \"child_r\"\nversion = \"0.1.0\"\n")
+    ws_fixture_write(w, drv_join_path(child_r, "a.pion"), "import \"dep\"\n")
+    assert(fs_symlink(w, child_r, drv_join_path(app_r, "src")), "symlink app_r/src")
+    let d_app = [mk_unk(drv_join_path(app_r, "src/a.pion"))]
+    drv_name_package_of_file(w, d_app)
+    assert(d_app[0].fixit.contains("pionc check " + drv_join_path(app_r, "src")), "app/src fixit: " + d_app[0].fixit)
+
+    // P1-1 unit check: `outer/src -> outer/child/src` must not be owned by `outer`.
+    let out_p = drv_join_path(tmp, "out_p")
+    let ch_p = drv_join_path(out_p, "child")
+    let _ = fs_mkdir_p(w, drv_join_path(ch_p, "src/deep"))
+    ws_fixture_write(w, drv_join_path(out_p, "pion.toml"), "[package]\nname = \"out_p\"\nversion = \"0.1.0\"\n")
+    ws_fixture_write(w, drv_join_path(ch_p, "pion.toml"), "[package]\nname = \"ch_p\"\nversion = \"0.1.0\"\n")
+    ws_fixture_write(w, drv_join_path(ch_p, "src/deep/a.pion"), "pub fn a() -> Int { 1 }\n")
+    assert(fs_symlink(w, drv_join_path(ch_p, "src"), drv_join_path(out_p, "src")), "symlink out_p/src")
+    let out_canon = drv_canon_dir(w, out_p)
+    assert_eq(drv_lint_file_owned_by_pkg(w, drv_join_path(out_p, "src/deep/a.pion"), out_p, out_canon, [out_canon]), false)
+  }
+  // Host-conditional backslash normalization in `drv_slash_host` / `drv_lint_rel_to_pkg`.
+  assert_eq(drv_slash_host("C:\\app\\src\\sub", true), "C:/app/src/sub")
+  assert_eq(drv_slash_host("a\\b/src/sub", false), "a\\b/src/sub")
+  assert_eq(drv_lint_rel_to_pkg("d/src/a.pion", "d/"), "src/a.pion")
+  assert_eq(drv_lint_rel_to_pkg("d/src/a.pion", "d"), "src/a.pion")
+  if (unsafe { c_cli_is_windows() }) != 0 {
+    assert_eq(drv_file_dir_in_pkg(w, pkg + "\\src\\b\\deep", pkg), true)
+    assert_eq(drv_lint_rel_to_pkg("d\\src\\a.pion", "d\\"), "src/a.pion")
+  } else {
+    assert_eq(drv_file_dir_in_pkg(w, pkg + "\\src\\b\\deep", pkg), false)
+  }
+  drv_rm_rf(w, tmp)
+}
+
+///|
+test "standalone_extra_tests collects nested src test files and detects subdir change" (w : World) {
+  let d = tools_cmd_test_dir(w)
+  let _ = fs_mkdir_p(w, drv_join_path(d, "src/sub"))
+  ws_fixture_write(w, drv_join_path(d, "root.pion"), "pub fn ok() -> Bool { true }\n")
+  ws_fixture_write(w, drv_join_path(d, "src/sub/a_test.pion"), "test \"ok\" { assert(ok(), \"ok\") }\n")
+  let scanned_dirs : Array[String] = []
+  let dir_snapshots : Map[String, String] = Map([])
+  match drv_load_targets_with_snaps(w, [d], scanned_dirs, dir_snapshots) {
+    Ok(_) => ()
+    Err(e) => {
+      drv_rm_rf(w, d)
+      panic("drv_load_targets_with_snaps failed: " + e)
+    }
+  }
+  match drv_lint_collect_standalone_extra_tests(w, [d], scanned_dirs, dir_snapshots) {
+    Err(e) => {
+      drv_rm_rf(w, d)
+      panic("expected Ok for nested standalone test, got: " + e)
+    }
+    Ok((paths, _)) => {
+      assert_eq(paths.length(), 1)
+      assert_eq(pkg_rebase_rel_path(d, paths[0]), "src/sub/a_test.pion")
+    }
+  }
+  let _ = fs_mkdir_p(w, drv_join_path(d, "src/sub/newdir"))
+  match drv_lint_collect_standalone_extra_tests(w, [d], scanned_dirs, dir_snapshots) {
+    Ok(_) => {
+      drv_rm_rf(w, d)
+      panic("expected Err after creating src/sub/newdir")
+    }
+    Err(msg) => assert(msg.contains("directory contents changed"), "unexpected error: " + msg)
+  }
+  drv_rm_rf(w, d)
+}

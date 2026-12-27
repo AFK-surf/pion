@@ -819,9 +819,12 @@ bench "bench name" {
     `return` inside `bench_loop` (outside a nested closure), and `break`/`continue` that would leave `bench_loop` itself (i.e. not inside an inner `while`/`for` loop), are `E_BENCH_LOOP_CONTROL_FLOW`. `bench_loop` is rejected in `#verify` / Lean extraction.
   - Top-level `let` constants used by a bench are initialized once and (except mutable `!Send` globals, §1) immortalized (`pion_rc_immortalize`), so RC operations on them are not real RC traffic;
     build per-iteration fixtures in setup instead (see `BEST_PRACTICES.md` §6).
-- Files named `*_test.pion` (in the package root, `src/`, or `tests/` when `tests/` does not contain its own `pion.toml`) belong to their package only under `pionc test` (the root package of a workspace, or a directory target);
+- Files named `*_test.pion` (in the package root, recursively under `src/`, or in `tests/` when `tests/` does not contain its own `pion.toml`) belong to their package only under `pionc test` (the root package of a workspace, or a directory target);
   `check`, `build`, `run` and `bench` skip them, so `bench` blocks belong in non-`*_test.pion` package files (e.g. `*_bench.pion`).
   Only these files may `import` the package's `[dev-dependencies]` (§6).
+  A package's source files are `<pkg_dir>/*.pion` and `<pkg_dir>/src/**/*.pion` in one flat package namespace (SwiftPM-style physical grouping; no submodule hierarchy is created).
+  Traversal under `src/` stops before entering any directory (including `src/` itself) that contains `pion.toml`, skips `.`-prefixed hidden entries, follows a symlink only for `src/` itself (never for nested subdirectories or Windows reparse points), and runs in preorder (files in each directory in byte order, then recursing into its subdirectories in byte order).
+  Other subdirectories directly under `<pkg_dir>/` are not scanned recursively.
 - A struct field may be written `pub name : Type` (MoonBit compatibility); the fields of a `pub struct` are always visible to importers.
 - **Built-in method parameters**. A direct call to a built-in method must supply exactly the declared number of arguments, excluding the receiver.
   A missing or extra argument reports `E_ARITY_MISMATCH` at the call, and the checker still visits the argument expressions.
@@ -2996,9 +2999,6 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
   `--fix` takes it too and then applies edits in test files.
 - `unchecked_test_files` (optional, present only when non-zero, never affecting `ok` or the exit code): how many `*_test.pion` files those packages and directories have that this run did not check (without `--include-tests` all of them, with it those left out because the sources of their package or test closure have errors);
   without `--json` a `note:` line on stderr says the same.
-- `unread_dirs` (optional, present only when there are any, never affecting `ok` or the exit code): `["..."]`, the directories directly below the `src/` of a checked package that hold `.pion` files and no `pion.toml`.
-  Their files are in no package (one has the files of its root and of `src/`);
-  without `--json` a `note:` line on stderr names each.
 - `unlisted_projects` (optional, only with `--workspace` and when there are any, never affecting `ok` or the exit code): `[{"workspace":"<absolute root>","count":N,"dirs":["..."]}]`, the projects below the workspace that the command did not load.
   A project counts when git tracks its `pion.toml` and the file exists, and it is neither a member nor a package loaded as a `path` dependency of one.
   `dirs` holds the first 20 in byte order of their `pion.toml` paths, relative to `workspace`; `count` is the number of all.
@@ -3116,7 +3116,8 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
   }
   ```
   - Inputs: a single `pion.toml` package or workspace root, or one or more manifestless `.pion` files or directories analyzed as one package.
-    A single manifestless directory with `src/` reads its root and `src/` files;
+    A single manifestless directory with `src/` reads its root and `src/` files recursively (stopping before `pion.toml` subdirectories, hidden entries, and nested symlink directories or Windows reparse points;
+    `src/` itself follows a symlink);
     several manifestless directories read their own files only, not `src/`.
     Several inputs of which any holds a `pion.toml` are refused (exit `1`, `{"ok":false,"error":"..."}` under `--json`) rather than merged across manifests;
     so is an input that fails to load (for example a `path` dependency whose directory is missing).
@@ -3547,7 +3548,7 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
   Default `pionc lint` without `--rule` never enables opt-in rules.
 - **Target & package selection**:
   - Single file, flat file list, or directory without `pion.toml`: loads and lints the given files directly (same as `pionc check`).
-    When `--rule L_DEBUG_ASSERT_IN_TEST` is enabled, directory targets without `pion.toml` also discover `*_test.pion` files in `<dir>`, `<dir>/src`, and `<dir>/tests`, skipping nested `src/pion.toml` and `tests/pion.toml` sub-packages, solely to emit diagnostic-only `L_DEBUG_ASSERT_IN_TEST` findings (no `"machine"` edits).
+    When `--rule L_DEBUG_ASSERT_IN_TEST` is enabled, directory targets without `pion.toml` also discover `*_test.pion` files in `<dir>`, recursively under `<dir>/src`, and in `<dir>/tests`, skipping nested `pion.toml` sub-packages (including under `src/**`), hidden entries, and nested symlink directories or Windows reparse points (`src/` itself follows a symlink), solely to emit diagnostic-only `L_DEBUG_ASSERT_IN_TEST` findings (no `"machine"` edits).
   - No positional target: defaults to `"."` when `pion.toml` or `src/` exists.
   - Manifest root (single package or `[workspace]`): loads the dependency graph with `--locked`/`--offline`/`--target` in lockfile read-only mode (neither `pionc lint` nor `pionc lint --fix` ever creates or modifies `pion.lock`), then selects packages strictly by `--no-deps` canonical directory semantics (`[workspace]` root → expanded `default-members` when declared, else all `members`, with hybrid roots including themselves unless `default-members` omits `"."`;
     `--workspace` overrides `default-members` to load and lint all `members` (elevating from any member subdirectory to the enclosing workspace root, and failing closed on standalone packages without an enclosing `[workspace]` or bare file targets);
@@ -3571,7 +3572,7 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
   accumulates non-overlapping edits in memory across up to 3 rounds with full production + test verification on every round,
   aborts with 0 disk writes (`fixed: 0, files: []`) if any round produces `E_*` or detects read-set drift across rounds,
   acquires the CAS-directory exclusive commit lock (`$PION_CACHE_DIR/lint-fix.lock`, failing closed if the lock cannot be acquired), verifies the full read set (selected files, manifests, `pion.lock`,
-  loaded dependencies, the content of `include_str`/`include_bytes` files, load-time directory snapshots including nested `src/pion.toml` / `tests/pion.toml` presence,
+  loaded dependencies, the content of `include_str`/`include_bytes` files, load-time directory snapshots (including non-hidden real subdirectories under `src/` and nested `src/**/pion.toml` / `tests/pion.toml` presence),
   and per-file package ownership re-checked under the lock) is unchanged on disk before committing atomically, and checks rollback results on partial failure.
   Re-running `--fix` on a clean/fixed package is strictly idempotent (`fixed: 0`).
 - **Mandatory `L_*` diagnostic codes**:
