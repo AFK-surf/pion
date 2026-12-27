@@ -131,6 +131,14 @@ fi
 rm -f "$WORK_DIR/map.o"
 PREFIX_FLAG="$MAP_FLAG=$ROOT_DIR=."
 
+# On Linux pionc gives C this flag wherever the compiler knows it for the target
+# (SPEC.md §6), so try it instead of repeating the list of versions.
+# shellcheck disable=SC2086
+if [ "$IS_LINUX" -eq 1 ] && $CC -Werror -fstack-clash-protection -x c -c - -o "$WORK_DIR/probes.o" </dev/null 2>/dev/null; then
+  CFLAGS_BASE="$CFLAGS_BASE -fstack-clash-protection"
+fi
+rm -f "$WORK_DIR/probes.o"
+
 STAGE_OBJ_DIR="$WORK_DIR/stage"
 mkdir -p "$STAGE_OBJ_DIR"
 

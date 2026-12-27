@@ -3566,6 +3566,45 @@ test "cstub dependency classification and default opt/unwind flags" (w : World) 
 }
 
 ///|
+test "cstub: which compiles touch a large frame page by page" (w : World) {
+  let probes = fn(src : String, cc : String, target : String, family : String, major : Int, own : Array[String]) -> Bool {
+    let flags = ["-fPIC"]
+    drv_cstub_push_stack_probes(w, flags, src, cc, target, family, major, own)
+    let got = flags.length() == 2
+    assert_eq(flags, if got { ["-fPIC", "-fstack-clash-protection"] } else { ["-fPIC"] })
+    got
+  }
+  let on = fn(target : String, family : String, major : Int) -> Bool { probes("/x/a.c", "cc", target, family, major, []) }
+  // The first version of each compiler that knows the flag for the target.
+  for c in [
+    ("amd64_sysv", "gcc", 8), ("arm64", "gcc", 8), ("rv64", "gcc", 8), ("amd64_sysv", "clang", 11), ("arm64", "clang", 18),
+    ("rv64", "clang", 20), ("android_x64", "clang", 11), ("android_arm64", "clang", 18),
+  ] {
+    debug_assert(!on(c.0, c.1, c.2 - 1), "\{c.0} \{c.1} \{c.2 - 1}")
+    debug_assert(on(c.0, c.1, c.2), "\{c.0} \{c.1} \{c.2}")
+    debug_assert(on(c.0, c.1, c.2 + 9), "\{c.0} \{c.1} \{c.2 + 9}")
+  }
+  // Elsewhere the compilers do it by themselves.
+  for target in ["arm64_apple", "amd64_apple", "ios_arm64", "ios_sim_arm64", "amd64_win", "arm64_win"] {
+    debug_assert(!on(target, "clang", 21) && !on(target, "gcc", 15), target)
+  }
+  // Zig has a version of its own, and nobody knows what another compiler takes.
+  debug_assert(probes("/x/a.c", "zig cc", "arm64", "other", 0, []), "zig cc")
+  debug_assert(!probes("/x/a.c", "tcc", "amd64_sysv", "other", 0, []), "tcc")
+  // C++ as well as C, but no assembly.
+  debug_assert(probes("/x/a.cpp", "c++", "amd64_sysv", "gcc", 14, []), "C++")
+  debug_assert(!probes("/x/a.s", "cc", "amd64_sysv", "gcc", 14, []) && !probes("/x/a.S", "cc", "amd64_sysv", "gcc", 14, []), "assembly")
+  // What a package says for itself: its flags come later, and GCC takes only one of the two ways to check.
+  debug_assert(probes("/x/a.c", "cc", "amd64_sysv", "gcc", 14, ["-O2", "-fno-stack-clash-protection"]), "its own flag wins")
+  debug_assert(!probes("/x/a.c", "cc", "amd64_sysv", "gcc", 14, ["-fstack-check"]), "-fstack-check")
+  debug_assert(!probes("/x/a.c", "cc", "amd64_sysv", "gcc", 14, ["-O2", "-fstack-check=specific"]), "-fstack-check=specific")
+  // Neither keeps an object out of the cache.
+  for f in ["-fstack-clash-protection", "-fno-stack-clash-protection"] {
+    assert_eq(drv_cstub_known_flag(f, false), 1)
+  }
+}
+
+///|
 test "cstub link.dep flags order ignores unrelated dev_deps and caller order" {
   let mk = fn(
     name : String,

@@ -360,7 +360,9 @@ PYEOF
     # only release builds of plain C get the runtime's flags
     # (scripts/build-runtime.sh: Linux and x86_64 MinGW -fno-unwind-tables
     # -fno-asynchronous-unwind-tables, macOS -fno-asynchronous-unwind-tables),
-    # and none for the MSVC ABI and Windows ARM64.
+    # and none for the MSVC ABI and Windows ARM64. -fstack-clash-protection is in
+    # every compile by Zig for Linux and in no other one: Windows compilers do
+    # the like by themselves, and nobody knows the host's stand-in.
     MX="$OL/mx"
     mkdir -p "$MX/csrc"
     printf 'int mx_c(void) { return 1; }\n' > "$MX/csrc/g.c"
@@ -375,6 +377,7 @@ case " \$* " in *" -c "*) echo "\$*" >> "\$MX_LOG" ;; esac
 exit 1
 FCEOF
     chmod +x "$OL/drv/fakecc"
+    ln -s fakecc "$OL/drv/zig"
     python3 -S - "$PIONC" "$MX" "$OL/drv/fakecc" "$HOST_TARGET" <<'PYEOF' || fail "c_sources unwind-table matrix"
 import os, subprocess, sys
 pionc, template, fake, host = sys.argv[1:5]
@@ -398,23 +401,25 @@ def check(row):
         '[package]\nname = "mx"\nversion = "0.1.0"\n\n[link]\nc_sources = ["csrc/g.c", "csrc/x.cc", "csrc/y.mm"]\n'
         + ("cc_flags = [%s]\n" % flags if own else ""))
     log = os.path.join(mx, "log")
-    env = dict(os.environ, MX_LOG=log, PION_ZIG=fake, PION_CACHE_DIR=os.path.join(mx, "cas"))
+    env = dict(os.environ, MX_LOG=log, PION_ZIG=os.path.join(os.path.dirname(fake), "zig"), PION_CACHE_DIR=os.path.join(mx, "cas"))
     if tname == "host":
         env.update(CC=fake, CXX=fake)
     if " " in tname:
         env.update(CC=fake, CXX=fake, PION_WIN_ABI=tname.split()[1])
     subprocess.run([pionc, "build"] + margs + targs + ["-o", os.path.join(mx, "o"), mx], env=env,
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    seen = {}
+    seen, probes = {}, {}
     for line in open(log) if os.path.exists(log) else []:
         t = line.split()
         src = next((x for x in t if x.endswith(("g.c", "x.cc", "y.mm"))), None)
         if src:
             seen[os.path.basename(src)] = [x for x in t if "unwind-tables" in x and x not in own]
+            probes[os.path.basename(src)] = t.count("-fstack-clash-protection")
     for src, lang in (("g.c", "C"), ("x.cc", "C++"), ("y.mm", "ObjC++")):
         assert src in seen, (tname, mname, src, "not compiled")
         want = UNW.get(tkind, []) if (lang == "C" and margs and not own) else []
         assert seen[src] == want, (tname, mname, lang, seen[src], want)
+        assert probes[src] == (1 if tkind == "linux" and tname != "host" else 0), (tname, mname, lang, "stack probes", probes[src])
     return len(seen)
 
 cases = [(t, m) for t in targets for m in modes if t[0] == "host" or "--profile" not in m[1]]
