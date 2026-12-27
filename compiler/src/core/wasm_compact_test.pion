@@ -87,3 +87,303 @@ test "wasm_compact_linked_runs" {
     }
   }
 }
+
+///| Read function name subsection (section 0, name, subsection 1) into a Map.
+fn wp_read_name_map(bs : Bytes) -> Map[String, Int] {
+  let out : Map[String, Int] = Map([])
+  let mut p = 8
+  while p < bs.length() {
+    let (len, start) = wp_read_u32(bs, p + 1)
+    let end = start + len
+    if bs[p].to_int() == 0 {
+      let (mlen, mstart) = wp_read_u32(bs, start)
+      if mlen == 4 && bs[mstart].to_int() == 110 && bs[mstart + 1].to_int() == 97 &&
+        bs[mstart + 2].to_int() == 109 && bs[mstart + 3].to_int() == 101 {
+        let mut q = mstart + mlen
+        while q < end {
+          let sub_id = bs[q].to_int()
+          let (slen, sstart) = wp_read_u32(bs, q + 1)
+          if sub_id == 1 {
+            let (cnt, cstart) = wp_read_u32(bs, sstart)
+            let mut r = cstart
+            let mut i = 0
+            while i < cnt {
+              let (fidx, fstart) = wp_read_u32(bs, r)
+              let (nlen, nstart) = wp_read_u32(bs, fstart)
+              let sb = StringBuilder::new()
+              let mut j = 0
+              while j < nlen {
+                sb.write_char(bs[nstart + j].to_int().unsafe_to_char())
+                j = j + 1
+              }
+              out.set(sb.to_string(), fidx)
+              r = nstart + nlen
+              i = i + 1
+            }
+          }
+          q = sstart + slen
+        }
+      }
+    }
+    p = end
+  }
+  out
+}
+
+///| Read function export indices from section 7.
+fn wp_read_fn_exports(bs : Bytes) -> Map[String, Int] {
+  let out : Map[String, Int] = Map([])
+  let mut p = 8
+  while p < bs.length() {
+    let (len, start) = wp_read_u32(bs, p + 1)
+    if bs[p].to_int() == 7 {
+      let (cnt, cstart) = wp_read_u32(bs, start)
+      let mut q = cstart
+      let mut i = 0
+      while i < cnt {
+        let (nlen, nstart) = wp_read_u32(bs, q)
+        let sb = StringBuilder::new()
+        let mut j = 0
+        while j < nlen {
+          sb.write_char(bs[nstart + j].to_int().unsafe_to_char())
+          j = j + 1
+        }
+        let kind = bs[nstart + nlen].to_int()
+        let (idx, next) = wp_read_u32(bs, nstart + nlen + 1)
+        if kind == 0 {
+          out.set(sb.to_string(), idx)
+        }
+        q = next
+        i = i + 1
+      }
+    }
+    p = start + len
+  }
+  out
+}
+
+///| Read active table-0 element function indices from section 9.
+fn wp_read_elem_fns(bs : Bytes) -> Array[Int] {
+  let out : Array[Int] = []
+  let mut p = 8
+  while p < bs.length() {
+    let (len, start) = wp_read_u32(bs, p + 1)
+    if bs[p].to_int() == 9 {
+      let (_, q0) = wp_read_u32(bs, start)
+      let mut q = q0 + 1
+      while q < start + len && bs[q].to_int() != 0x0B {
+        q = q + 1
+      }
+      let (cnt, r0) = wp_read_u32(bs, q + 1)
+      let mut r = r0
+      let mut i = 0
+      while i < cnt {
+        let (fidx, next) = wp_read_u32(bs, r)
+        out.push(fidx)
+        r = next
+        i = i + 1
+      }
+    }
+    p = start + len
+  }
+  out
+}
+
+///|
+test "wasm_compact_hot_reorder_sync_and_determinism" {
+  let sb = StringBuilder::new()
+  let mut i = 0
+  while i < 150 {
+    let id = i.to_string()
+    sb.write_string("export function w $cold" + id + "(w %x) {\n@entry\n")
+    if i < 40 {
+      sb.write_string(" %h =w call $hot_target(w %x)\n ret %h\n}\n")
+    } else if i == 40 {
+      sb.write_string(" %h =w call $hot_indirect(w %x)\n %p =l copy $hot_indirect\n %r =w call %p(w %h)\n ret %r\n}\n")
+    } else {
+      sb.write_string(" %r =w add %x, " + id + "\n ret %r\n}\n")
+    }
+    i = i + 1
+  }
+  sb.write_string("export function w $hot_indirect(w %x) {\n@entry\n %r =w add %x, 7\n ret %r\n}\n")
+  sb.write_string("export function w $hot_target(w %x) {\n@entry\n %r =w add %x, 42\n ret %r\n}\n")
+  let ssa = sb.to_string()
+  let b1 = emit_wasm_from_ssa_opts(ssa, true)
+  let b2 = emit_wasm_from_ssa_opts(ssa, true)
+  wp_assert(b1.length() > 8 && wp_bytes_eq(b1, b2), "deterministic reorder output")
+  let names = wp_read_name_map(b1)
+  let exps = wp_read_fn_exports(b1)
+  let elems = wp_read_elem_fns(b1)
+  let hot_idx = match names.get("hot_target") { Some(k) => k; None => 9999 }
+  let ind_idx = match names.get("hot_indirect") { Some(k) => k; None => 9999 }
+  let cold0_idx = match names.get("cold0") { Some(k) => k; None => 9999 }
+  wp_assert(hot_idx < 128 && hot_idx < ind_idx && ind_idx < cold0_idx, "hot funcs promoted into 1-byte LEB128 slots in weight order")
+  assert_eq(match exps.get("hot_target") { Some(k) => k; None => -1 }, hot_idx)
+  assert_eq(match exps.get("hot_indirect") { Some(k) => k; None => -1 }, ind_idx)
+  assert_eq(match exps.get("cold0") { Some(k) => k; None => -1 }, cold0_idx)
+  wp_assert(elems.length() == 1 && elems[0] == ind_idx, "element table index matches reordered name")
+}
+
+///| Count occurrences of `call <fidx>` (0x10 <uleb(fidx)>) inside Code section (id=10).
+fn wp_count_direct_calls(bs : Bytes, target : Int) -> Int {
+  let mut cnt = 0
+  let mut p = 8
+  while p < bs.length() {
+    let (len, start) = wp_read_u32(bs, p + 1)
+    if bs[p].to_int() == 10 {
+      let end = start + len
+      let mut q = start
+      while q + 1 < end {
+        if bs[q].to_int() == 0x10 {
+          let (fidx, _) = wp_read_u32(bs, q + 1)
+          if fidx == target {
+            cnt = cnt + 1
+          }
+        }
+        q = q + 1
+      }
+    }
+    p = start + len
+  }
+  cnt
+}
+
+///|
+test "wasm_compact_drop_batch_plan_and_threshold" {
+  assert_eq(wasm_compact_plan_drops([], 3, 5, false, []), (false, false, false))
+  assert_eq(wasm_compact_plan_drops([3, 5, 5, 6, 11], 3, 5, false, []), (false, false, false))
+  assert_eq(wasm_compact_plan_drops([3, 5, 5, 6, 11], 3, 5, true, []), (false, false, false))
+  assert_eq(wasm_compact_plan_drops(Array::make(20, 4), 3, 5, false, []), (false, false, true))
+  assert_eq(wasm_compact_plan_drops(Array::make(24, 6), 3, 5, false, []), (true, false, true))
+  assert_eq(wasm_compact_plan_drops(Array::make(6, 4), 3, 5, false, []), (false, false, false))
+  assert_eq(wasm_compact_plan_drops(Array::make(20, 4), 3, 127, false, [100, 1]), (false, false, false))
+  let small_sb = StringBuilder::new()
+  small_sb.write_string("export function $drop_small(l %a, l %b) {\n@entry\n")
+  small_sb.write_string(" call $pion_rc_dec(l %a)\n call $pion_rc_dec(l %b)\n")
+  small_sb.write_string(" call $pion_rc_dec(l %a)\n call $pion_rc_dec(l %b)\n ret\n}\n")
+  let small_names = wp_read_name_map(emit_wasm_from_ssa_opts(small_sb.to_string(), true))
+  wp_assert(!small_names.contains("__pion_rtw2_drop2") && !small_names.contains("__pion_rtw2_drop3") &&
+    !small_names.contains("__pion_rtw2_drop4"), "small module skips dropN helpers")
+  let big_sb = StringBuilder::new()
+  big_sb.write_string("export function $drop_big(l %p0, l %p1, l %p2, l %p3) {\n@entry\n")
+  let mut i = 0
+  while i < 20 {
+    big_sb.write_string(" call $pion_rc_dec(l %p0)\n call $pion_rc_dec(l %p1)\n")
+    big_sb.write_string(" call $pion_rc_dec(l %p2)\n call $pion_rc_dec(l %p3)\n")
+    i = i + 1
+  }
+  big_sb.write_string(" %lv =l loadl %p0\n call $pion_rc_dec(l %p1)\n call $pion_rc_dec(l %lv)\n ret\n}\n")
+  let big_ssa = big_sb.to_string()
+  let big_named = emit_wasm_from_ssa_opts(big_ssa, true)
+  let big_names = wp_read_name_map(big_named)
+  let drop4_idx = match big_names.get("__pion_rtw2_drop4") { Some(k) => k; None => -1 }
+  wp_assert(drop4_idx >= 0, "large module emits __pion_rtw2_drop4")
+  assert_eq(wp_count_direct_calls(big_named, drop4_idx), 20)
+  let big_strip = emit_wasm_from_ssa_opts(big_ssa, false)
+  wp_assert(big_strip.length() > 8 && big_strip.length() < big_named.length(), "stripped smaller than named")
+  wp_assert(wp_count_direct_calls(big_strip, drop4_idx) == 20, "stripped keeps all 20 drop4 calls")
+}
+
+///| User-defined `__pion_rtw2_drop2` (e.g. via `--entry-symbol`) must never be targeted
+/// by drop batching, and `WASM_PROF_RC` must disable drop helper injection entirely.
+test "wasm_compact_drop_name_collision_and_prof_guard" {
+  let sb = StringBuilder::new()
+  sb.write_string("export function w $__pion_rtw2_drop2(w %argc, l %argv) {\n@entry\n ret 0\n}\n")
+  sb.write_string("export function $caller(l %a, l %b) {\n@entry\n")
+  sb.write_string(" call $pion_rc_dec(l %a)\n call $pion_rc_dec(l %b)\n")
+  sb.write_string(" ret\n}\n")
+  let ssa_small = sb.to_string()
+  let named_small = emit_wasm_from_ssa_opts(ssa_small, true)
+  let names_small = wp_read_name_map(named_small)
+  let user_d2 = match names_small.get("__pion_rtw2_drop2") { Some(k) => k; None => -1 }
+  wp_assert(user_d2 >= 0, "user __pion_rtw2_drop2 present")
+  assert_eq(wp_count_direct_calls(named_small, user_d2), 0)
+
+  let big_sb = StringBuilder::new()
+  big_sb.write_string("export function w $__pion_rtw2_drop2(w %argc, l %argv) {\n@entry\n ret 0\n}\n")
+  big_sb.write_string("export function $caller_big(l %a, l %b) {\n@entry\n")
+  let mut i = 0
+  while i < 32 {
+    big_sb.write_string(" call $pion_rc_dec(l %a)\n call $pion_rc_dec(l %b)\n %sep" + i.to_string() + " =w add 1, 2\n")
+    i = i + 1
+  }
+  big_sb.write_string(" ret\n}\n")
+  let ssa_big = big_sb.to_string()
+  let named_big = emit_wasm_from_ssa_opts(ssa_big, true)
+  let names_big = wp_read_name_map(named_big)
+  let user_d2_big = match names_big.get("__pion_rtw2_drop2") { Some(k) => k; None => -1 }
+  wp_assert(user_d2_big >= 0, "user __pion_rtw2_drop2 present in large module")
+  assert_eq(wp_count_direct_calls(named_big, user_d2_big), 0)
+
+  let prof_sb = StringBuilder::new()
+  prof_sb.write_string("export function $prof_big(l %p0, l %p1, l %p2, l %p3) {\n@entry\n")
+  let mut j = 0
+  while j < 20 {
+    prof_sb.write_string(" call $pion_rc_dec(l %p0)\n call $pion_rc_dec(l %p1)\n")
+    prof_sb.write_string(" call $pion_rc_dec(l %p2)\n call $pion_rc_dec(l %p3)\n")
+    j = j + 1
+  }
+  prof_sb.write_string(" ret\n}\n")
+  let prof_names = wp_read_name_map(emit_wasm_from_ssa_prof_flags(prof_sb.to_string(), true, WASM_PROF_RC, 0))
+  wp_assert(!prof_names.contains("__pion_rtw2_drop2") && !prof_names.contains("__pion_rtw2_drop3") &&
+    !prof_names.contains("__pion_rtw2_drop4"), "prof_rc disables dropN injection")
+}
+
+///| Pure forwarded `copy` chains safely batch into `drop2`, while non-copy `WASM_RF_FWD` stays unbatched.
+test "wasm_compact_pure_copy_fwd_batches_and_skips_non_copy_fwd" {
+  let sb = StringBuilder::new()
+  sb.write_string("export function $pure_copy(l %a, l %b) {\n@entry\n")
+  let mut i = 0
+  while i < 32 {
+    let id = i.to_string()
+    sb.write_string(" %x" + id + " =l copy %b\n")
+    sb.write_string(" call $pion_rc_dec(l %a)\n call $pion_rc_dec(l %x" + id + ")\n")
+    i = i + 1
+  }
+  sb.write_string(" %nc =l add %b, 0\n call $pion_rc_dec(l %a)\n call $pion_rc_dec(l %nc)\n")
+  sb.write_string(" ret\n}\n")
+  let named = emit_wasm_from_ssa_opts(sb.to_string(), true)
+  let names = wp_read_name_map(named)
+  let d2 = match names.get("__pion_rtw2_drop2") { Some(k) => k; None => -1 }
+  wp_assert(d2 >= 0, "pure copy FWD enables __pion_rtw2_drop2")
+  assert_eq(wp_count_direct_calls(named, d2), 32)
+}
+
+///| Drop helpers register after built-in runtime helpers so `pion_rc_inc` is never pushed past 127.
+test "wasm_compact_custom_imports_preserve_rc_inc_slot127" {
+  let sb = StringBuilder::new()
+  let mut i = 0
+  while i < 126 {
+    let id = i.to_string()
+    sb.write_string("# pion_wasm_import $imp" + id + " \"env\" \"f" + id + "\" () -> v\n")
+    i = i + 1
+  }
+  sb.write_string("export function $use_all(l %p0, l %p1, l %p2, l %p3) {\n@entry\n")
+  i = 0
+  while i < 126 {
+    sb.write_string(" call $imp" + i.to_string() + "()\n")
+    i = i + 1
+  }
+  i = 0
+  while i < 100 {
+    sb.write_string(" call $pion_rc_inc(l %p0)\n")
+    i = i + 1
+  }
+  i = 0
+  while i < 12 {
+    sb.write_string(" call $pion_rc_dec(l %p0)\n call $pion_rc_dec(l %p1)\n")
+    sb.write_string(" call $pion_rc_dec(l %p2)\n call $pion_rc_dec(l %p3)\n")
+    i = i + 1
+  }
+  sb.write_string(" ret\n}\n")
+  let named = emit_wasm_from_ssa_opts(sb.to_string(), true)
+  let names = wp_read_name_map(named)
+  let dec_idx = match names.get("pion_rc_dec") { Some(k) => k; None => -1 }
+  let inc_idx = match names.get("pion_rc_inc") { Some(k) => k; None => -1 }
+  wp_assert(dec_idx >= 0 && inc_idx > dec_idx, "rc_dec and rc_inc emitted in built-in order")
+  wp_assert(inc_idx == dec_idx + 1, "dropN never inserted between pion_rc_dec and pion_rc_inc")
+  match names.get("__pion_rtw2_drop4") {
+    Some(d4) => wp_assert(d4 > inc_idx, "drop4 registered strictly after pion_rc_inc")
+    None => ()
+  }
+}
