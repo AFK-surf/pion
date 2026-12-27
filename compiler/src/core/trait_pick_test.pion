@@ -1,0 +1,346 @@
+///| Which trait a method call means when impls of several traits give the type that
+///| method (`trait_pick.pion`), and the edit that makes it say so (`trait_call_fix.pion`).
+
+///|
+/// The packages the calls below may import. `m` on an `Int` gives a value of another type in
+/// each, so the type of a call tells whose it is. The trait of `hid` is private. `one` and `two`
+/// import what they are made of and export nothing of it.
+fn tp_deps(names : String) -> Array[ImportedPkg] {
+  let lib = fn(name : String, text : String, imported : Array[ImportedPkg]) -> ImportedPkg { cu_import(cu_check(name, [(name + ".pion", text)], imported)) }
+  let tr = fn(name : String, tr : String, ty : String, v : String) -> ImportedPkg {
+    lib(name, (if name == "hid" { "" } else { "pub " }) + "trait " + tr + " { fn m(self : Self) -> " + ty + "; fn mk() -> " + ty + " }\nimpl " + tr + " for Int { fn m(self : Int) -> " + ty + " { ignore(self); " + v + " }\n fn mk() -> " + ty + " { " + v + " } }\n", [])
+  }
+  let near = tr("near", "Near", "String", "\"n\"")
+  let far = tr("far", "Far", "Bool", "true")
+  let also = tr("also", "Also", "Double", "1.5")
+  let hid = tr("hid", "Hid", "Char", "'h'")
+  let out : Array[ImportedPkg] = []
+  for n in names.split(" ") {
+    match n {
+      "near" => out.push(near)
+      "far" => out.push(far)
+      "also" => out.push(also)
+      "hid" => out.push(hid)
+      "one" => out.push(lib("one", "import \"far\" as far\npub fn one() -> Bool { 1.m() }\n", [far]))
+      "two" => out.push(lib("two", "import \"far\" as far\nimport \"also\" as also\npub fn two(x : Int) -> Bool { far::Far::m(x) }\n", [far, also]))
+      _ => out.push(lib("again", "import \"far\" as far\npub use far::Far as Again\npub fn again() -> Int { 1 }\n", [far]))
+    }
+  }
+  out
+}
+
+///|
+/// The traits that the file can name go before those of the rest of the program.
+test "same-named trait methods: the ones a file can name go first" {
+  let own = "trait Own { fn m(self : Self) -> Int; fn mk() -> Int }\nimpl Own for Int { fn m(self : Int) -> Int { self }\n fn mk() -> Int { 1 } }\n"
+  for case in [
+    // What the program is made of, what the file imports, and the type of the call or its traits.
+    ("near one", "near", "", "String", ""),
+    ("near two", "near", "", "String", ""),
+    ("far near", "far", "", "Bool", ""),
+    ("one", "one", "", "Bool", ""),
+    ("one near", "one", "", "", "far::Far, near::Near"),
+    ("two", "two", "", "", "also::Also, far::Far"),
+    ("near far", "near far", "", "", "far::Far, near::Near"),
+    ("near two", "", own, "Int", ""),
+    ("near two", "near", own, "", "Own, near::Near"),
+    // Exported again under another name.
+    ("again near", "again", "", "Bool", ""),
+    ("again near", "again near", "", "", "again::Again, near::Near"),
+    ("hid", "hid", "", "Char", ""),
+    ("hid near", "hid near", "", "String", ""),
+  ] {
+    let mut head = ""
+    for n in case.1.split(" ") { if n != "" { head = head + "import \"" + n + "\" as " + n + "\n" } }
+    for call in ["5.m()", "Int::mk()"] {
+      let ty = if case.3 == "" { "Int" } else { case.3 }
+      let cr = cu_check("app", [("app.pion", head + case.2 + "fn f() -> " + ty + " { " + call + " }\n")], tp_deps(case.0))
+      let json = check_result_to_json(cr.diagnostics)
+      let what = case.0 + " / " + case.1 + " / " + call + "\n" + json
+      if case.4 == "" { assert(cr.diagnostics.length() == 0, what) } else {
+        assert(cr.diagnostics[0].code == "E_AMBIGUOUS_TRAIT_METHOD" && cr.diagnostics[0].message.contains(case.4), what)
+      }
+    }
+  }
+}
+
+///|
+/// A method counts where the call can run it, and a trait once.
+test "same-named trait methods: what counts" {
+  let head = "import \"far\" as far\nimport \"again\" as again\nstruct S { v : Int }\ntrait One { fn m(self : Self) -> Int }\ntrait Two { fn m() -> Bool }\nimpl One for S { fn m(self : S) -> Int { self.v } }\nimpl Two for S { fn m() -> Bool { true } }\n"
+  for body in [
+    // `One::m` is called on a value, `Two::m` on the type.
+    "fn f(s : S) -> Bool { s.m() > 0 && S::m() }",
+    "fn f[T : Two + One](x : T) -> Bool { x.m() > 0 && T::m() }",
+    "fn f[T : One + Two](x : T) -> Bool { x.m() > 0 && T::m() }",
+    // Two names of one trait.
+    "fn f[T : again::Again + far::Far](x : T) -> Bool { x.m() }",
+    // The `equal` of `Eq` is only run by `==`.
+    "trait Near { fn equal(self : Self, o : Self) -> Int }\nimpl Eq for S { fn equal(self : S, o : S) -> Bool { self.v == o.v } }\nimpl Near for S { fn equal(self : S, o : S) -> Int { o.v } }\nfn f(s : S) -> Bool { s == s && s.equal(s) > 0 }",
+  ] {
+    let cr = cu_check("app", [("app.pion", head + body + "\n")], tp_deps("again far"))
+    assert(cr.diagnostics.length() == 0, body + "\n" + check_result_to_json(cr.diagnostics))
+  }
+  // A type parameter has the methods of its bounds, not those of a type of its name.
+  let (_, json, ds) = check_one("struct T { v : Int }\ntrait One { fn m(self : Self) -> Int }\nimpl One for T { fn m(self : T) -> Int { self.v } }\nfn f[T](x : T) -> Int { x.m() }\n")
+  assert(ds.length() == 1 && ds[0].message == "unknown method `m` on type `T`" && ds[0].fixit.contains("add one that declares `m`") && ds[0].edits.length() == 0, json)
+}
+
+///|
+/// What one file imports says nothing about the calls in another.
+test "same-named trait methods: each file for itself, from source and from a stub" {
+  let deps = tp_deps("near far")
+  let files = [("a.pion", "import \"near\" as nr\npub trait Own { fn own(self : Self) -> String }\nimpl Own for Int { fn own(self : Int) -> String { self.to_string() } }\npub fn n(x~ : Int, s~ : String = nr::Near::m(5) + Own::own(5)) -> String { ignore(x); s }\npub fn a(x~ : Int, s~ : String = 5.m()) -> String { ignore(x); s + 5.m() + Int::mk() }\npub fn ga[T](x : T) -> String { ignore(x); 5.m() }\n"),
+    ("b.pion", "import \"far\" as far\npub fn b(x~ : Int, s~ : Bool = 5.m()) -> Bool { ignore(x); s && 5.m() && Int::mk() }\npub fn gb[T](x : T) -> Bool { ignore(x); 5.m() }\n"),
+    ("c.pion", "pub fn c(x : Int) -> Int { x }\npub fn d(x : Int) -> Int { x }\n")]
+  let lib = cu_check("lib", files, deps)
+  assert(lib.diagnostics.length() == 0, check_result_to_json(lib.diagnostics))
+  let app = "import \"lib\" as lib\nfn f() -> String { lib::a(x=1) + lib::n(x=1) + lib::ga(1) }\nfn g() -> Bool { lib::b(x=1) && lib::gb(1) }\n"
+  for l in [cu_import(lib), cu_stub(lib, deps)] {
+    let cr = cu_check("app", [("app.pion", app)], [l])
+    assert(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  }
+  let wrong = cu_check("lib", [files[0], ("b.pion", files[1].1 + "fn e() -> String { 5.m() }\n")], deps)
+  assert(wrong.diagnostics.length() == 1 && wrong.diagnostics[0].code == "E_TYPE_MISMATCH", check_result_to_json(wrong.diagnostics))
+}
+
+///|
+let TP_TWO : String =
+  #|struct S { mut v : Int }
+  #|struct Bag { mut xs : Array[S], mut s : S }
+  #|trait Left { fn tag(self : Self) -> Int; fn add(self : Self, n : Int, w~ : Int) -> Int; fn bump(mut self : Self) -> Unit; fn lab(a~ : Self, n : Int) -> Int; fn me(self : Self) -> Self; fn by(self : Self) -> (Int) -> Int }
+  #|trait Right { fn tag(self : Self) -> Int; fn add(self : Self, n : Int, w~ : Int) -> Int; fn bump(mut self : Self) -> Unit; fn lab(a~ : Self, n : Int) -> Int; fn me(self : Self) -> Self; fn by(self : Self) -> (Int) -> Int }
+  #|impl Left for S {
+  #|  fn tag(self : S) -> Int { self.v }
+  #|  fn add(self : S, n : Int, w~ : Int) -> Int { self.v + n + w }
+  #|  fn bump(mut self : S) -> Unit { self.v = self.v + 1 }
+  #|  fn lab(a~ : S, n : Int) -> Int { a.v + n }
+  #|  fn me(self : S) -> S { self }
+  #|  fn by(self : S) -> (Int) -> Int { let v = self.v; fn(n) { n + v } }
+  #|  fn more(self : S) -> Int { self.v }
+  #|}
+  #|impl Right for S {
+  #|  fn tag(self : S) -> Int { 0 - self.v }
+  #|  fn add(self : S, n : Int, w~ : Int) -> Int { n - self.v - w }
+  #|  fn bump(mut self : S) -> Unit { self.v = self.v - 1 }
+  #|  fn lab(a~ : S, n : Int) -> Int { a.v - n }
+  #|  fn me(self : S) -> S { self }
+  #|  fn by(self : S) -> (Int) -> Int { let v = self.v; fn(n) { n - v } }
+  #|  fn more(self : S) -> Int { 0 - self.v }
+  #|}
+  #|fn mk(v : Int) -> S { S::{ v: v } }
+  #|
+
+///|
+/// The edit names the trait whose method the call has run so far.
+test "same-named trait methods: the edit writes the call it has been" {
+  let fix = fn(body : String, sig : String) -> String {
+    let mut src = TP_TWO + sig + " {\n" + body + "\n}\n"
+    let mut round = 0
+    while round < 4 {
+      let (ok, json, ds) = check_one(src)
+      if ok { return src.split(sig + " {\n")[1].split("\n}\n")[0] }
+      let edits : Array[TextEdit] = []
+      for d in ds {
+        assert(d.code == "E_AMBIGUOUS_TRAIT_METHOD", json)
+        for e in d.edits { assert_eq(e.applicability, "machine"); edits.push(e) }
+      }
+      if edits.length() == 0 { return json }
+      src = apply_edits(src, "test.pion", edits)
+      round = round + 1
+    }
+    "not settled:\n" + src
+  }
+  let on_s = "fn f(s : S, mut m : S, mut b : Bag) -> Int"
+  for case in [
+    ("s.tag()", "Left::tag(s)"),
+    ("s.tag( )", "Left::tag(s )"),
+    ("s.tag  ()", "Left::tag(s)"),
+    ("s\n    .tag()", "Left::tag(s)"),
+    ("s.more()", "Left::more(s)"),
+    ("s.add(1, w=2)", "Left::add(s, 1, w=2)"),
+    ("s\n    // a note\n    .add(\n    1,\n    w=2,\n  )", "Left::add(s\n    // a note\n    ,\n    1,\n    w=2,\n  )"),
+    ("m.bump(); b.xs[1].bump(); 1", "Left::bump(mut m); Left::bump(mut b.xs[1]); 1"),
+    ("s.lab(4)", "Left::lab(a=s, 4)"),
+    ("s.me().tag()", "Left::tag(Left::me(s))"),
+    ("0 - s.tag() * 2 - mk(\"a//b\".length()).tag()", "0 - Left::tag(s) * 2 - Left::tag(mk(\"a//b\".length()))"),
+    ("(if s.tag() > 0 { s } else { m }).tag()", "Left::tag((if Left::tag(s) > 0 { s } else { m }))"),
+    ("\"\\{s.tag()} and \\{s.add(1, w=s.tag())}\".length()", "\"\\{Left::tag(s)} and \\{Left::add(s, 1, w=Left::tag(s))}\".length()"),
+    ("let g = fn(k : S) { k.tag() }; g(s)", "let g = fn(k : S) { Left::tag(k) }; g(s)"),
+  ] {
+    let got = fix("  " + case.0, on_s)
+    assert(got == "  " + case.1, case.0 + "\n" + got)
+  }
+  // The bound that comes first is what a generic function has called.
+  assert_eq(fix("  x.tag() + y.add(1, w=2)", "fn g[T : Right + Left](x : T, y : T) -> Int"), "  Right::tag(x) + Right::add(y, 1, w=2)")
+  let bounds = check_one(TP_TWO + "fn g[T : Right + Left](x : T) -> Int { x.tag() }\n").1
+  assert(bounds.contains("more than one trait: Left, Right"), bounds)
+  // `1 |> s.by()` hands the `1` to what `s.by()` returns.
+  let piped = fix("  1 |> s.by()", on_s)
+  assert(piped.contains("E_AMBIGUOUS_TRAIT_METHOD") && piped.contains("write `Left::by(x, ..)`"), piped)
+  // Here `Left` is a type parameter.
+  let hidden = fix("  ignore(k); s.tag()", "fn h[Left](k : Left, s : S) -> Int")
+  assert(hidden.contains("`Left` names something else here"), hidden)
+  // `Option::m` would be a variant, and the text of a `#|` line goes to its end.
+  let more = "struct S { v : Int }\ntrait Option { fn m(self : Self) -> Int }\ntrait Other { fn m(self : Self) -> Int }\nimpl Option for S { fn m(self : S) -> Int { self.v } }\nimpl Other for S { fn m(self : S) -> Int { 0 - self.v } }\nimpl Other for String { fn m(self : String) -> Int { self.length() } }\ntrait Third { fn m(self : Self) -> Int }\nimpl Third for String { fn m(self : String) -> Int { 0 - self.length() } }\n"
+  let (_, opt, ds) = check_one(more + "fn f(s : S) -> Int { s.m() }\n")
+  assert(opt.contains("`Option` names something else here") && ds[0].edits.length() == 0, opt)
+  let text = more + "fn f() -> Int {\n  let n =\n    #|x y\n    .m()\n  n\n}\n"
+  let (_, _, lines) = check_one(text)
+  let named = apply_edits(text, "test.pion", lines[0].edits)
+  assert(named.contains("Other::m(#|x y\n    )\n") && check_one(named).0, named)
+  // A package goes before a trait.
+  let far = cu_check("app", [("app.pion", "import \"far\" as Left\n" + TP_TWO + "fn f(s : S) -> Int { s.tag() }\n")], tp_deps("far")).diagnostics
+  assert(far.length() == 1 && far[0].fixit.contains("`Left` names something else here") && far[0].edits.length() == 0, check_result_to_json(far))
+  // What it has run is of a trait that this file cannot name: no edit keeps that.
+  let gone = cu_check("app", [("app.pion", "import \"near\" as near\nimport \"also\" as also\nfn f() -> Unit { ignore(5.m()) }\n"), ("b.pion", "import \"far\" as far\n")], tp_deps("far near also")).diagnostics
+  let said = check_result_to_json(gone)
+  assert(gone.length() == 1 && gone[0].message.contains("more than one trait: also::Also, near::Near") && gone[0].edits.length() == 0, said)
+  assert(gone[0].fixit.contains("write `Trait::m(x, ..)` with the one of these that is meant") && gone[0].fixit.contains("run the one of `far::Far` so far"), said)
+  // Where a file does not parse, nothing says where `s` begins.
+  let (_, broken, all) = check_one(TP_TWO + "fn f(s : S) -> Int { s.tag() }\nfn g() -> Int { let = 3; 1 }\n")
+  for d in all { assert(d.edits.length() == 0, broken) }
+  assert(broken.contains("E_AMBIGUOUS_TRAIT_METHOD") && broken.contains("E_PARSE"), broken)
+}
+
+///|
+test "same-named trait methods: `Trait::m(x)` calls the impl of the type of `x`" {
+  let head = TP_TWO + "trait Other { fn other(self : Self) -> Int }\ntrait Make { fn make(n : Int) -> Self; fn plus(a : Self, b : Self) -> Self }\nimpl Make for S { fn make(n : Int) -> S { S::{ v: n } }\n fn plus(a : S, b : S) -> S { S::{ v: a.v + b.v } } }\n"
+  for body in [
+    "fn f(s : S) -> Int { Left::tag(s) + Right::tag(s) + Left::more(s) + Left::add(s, 1, w=2) + Right::add(s, w=1, 2) + Left::lab(a=s, 1) + Left::lab(s, 1) }",
+    "fn f(mut s : S, mut b : Bag) -> Unit { Left::bump(mut s); Right::bump(mut b.xs[0]) }",
+    "fn f(s : S) -> S { Make::plus(s, Make::plus(s, s)) }",
+    "fn f[T : Left + Right](x : T, mut y : T) -> Int { Right::bump(mut y); Left::tag(x) - Right::tag(y) + Left::lab(a=x, 1) }",
+    "fn f[Left](x : Left, s : S) -> Int { ignore(x); Right::tag(s) }",
+    "fn f(s : S) -> Int { (s |> Left::tag()) + (s |> Left::add(1, w=2)) }",
+  ] {
+    let (ok, json, _) = check_one(head + body + "\n")
+    assert(ok, body + "\n" + json)
+  }
+  for case in [
+    ("fn f() -> Int { Left::tag() }", "E_ARITY_MISMATCH", ""),
+    ("fn f(s : S) -> Int { Left::tag(s, 1) }", "E_ARITY_MISMATCH", ""),
+    ("fn f(s : S) -> Int { Left::nope(s) }", "", "nope"),
+    ("fn f(s : S) -> Int { Left::tag(x=s) }", "E_TYPE_MISMATCH", "write the value first: `Left::tag(x, ..)`"),
+    ("fn f(s : S) -> Int { Other::other(s) }", "E_TRAIT_NOT_IMPLEMENTED", "type `S` does not implement trait `Other`"),
+    ("fn f() -> Int { Left::tag([1]) }", "E_TRAIT_NOT_IMPLEMENTED", "`Array[Int]` does not implement trait `Left`"),
+    ("fn f[T : Left](x : T) -> Int { Right::tag(x) }", "E_TRAIT_NOT_IMPLEMENTED", "add the bound `Right` to `T`"),
+    ("fn f[T : Left](x : T) -> Int { Left::more(x) }", "E_TYPE_MISMATCH", "trait `Left` does not declare `more`"),
+    ("fn f(x : dyn Other) -> Int { Other::other(x) }", "E_TYPE_MISMATCH", "write `x.other(..)`"),
+    ("fn f(s : S) -> S { ignore(s); Make::make(1) }", "E_TYPE_MISMATCH", "call it on the type: `Type::make(..)`"),
+    ("fn f(s : S) -> Unit { Left::bump(s) }", "E_TYPE_MISMATCH", "`mut`"),
+    ("fn f(mut s : S) -> Int { Left::tag(mut s) }", "E_TYPE_MISMATCH", "`mut`"),
+    ("fn f(mut s : S) -> Int { Left::more(mut s) }", "E_TYPE_MISMATCH", "remove `mut` before this argument"),
+    ("fn f(xs : Array[Int], g : (S) -> Int) -> Int { ignore(g); f(xs, Left::tag) }", "E_TYPE_MISMATCH", "wrap it in a closure: `fn(x) { Left::tag(x) }`"),
+  ] {
+    let (ok, json, ds) = check_one(head + case.0 + "\n")
+    assert(!ok && ds.length() == 1 && (case.1 == "" || ds[0].code == case.1) && json.contains(case.2), case.0 + "\n" + json)
+  }
+}
+
+///|
+/// Of a method that only impls have, the impl for the type of `x` says how `x` is given to it.
+test "same-named trait methods: `Trait::m(x)` for a method that the trait does not declare" {
+  let head = "struct Bag { mut n : Int }\nstruct A { b : Bag }\nstruct B { b : Bag }\ntrait T { fn m(self : Self) -> Int }\n"
+  let plain = "impl T for A { fn m(self : A) -> Int { 1 }\n  fn own(a~ : A) -> Int { a.b.n } }\n"
+  let moved = "impl T for B { fn m(self : B) -> Int { 2 }\n  fn own(move b~ : B) -> Int { ignore(Mutex::new(move b)); 1 } }\n"
+  for impls in [plain + moved, moved + plain] {
+    for case in [
+      ("fn f(a : A) -> Int { T::own(a) + a.b.n }", ""),
+      ("fn f(a : A, b : B) -> Int { ignore(b); T::own(a) }", ""),
+      ("fn f(b : B) -> Int { T::own(b) }", "E_NOT_SEND"),
+      ("fn f(g : Bag) -> Int { let b = B::{ b: g }; T::own(move b) }", "E_NOT_SEND"),
+      ("fn f(n : Int) -> Int { let b = B::{ b: Bag::{ n: n } }; T::own(move b) }", ""),
+      ("fn f(n : Int) -> Int { T::own(b=B::{ b: Bag::{ n: n } }) }", ""),
+      ("fn f(a : A) -> Int { T::own(a=a) }", ""),
+      ("fn f(a : A) -> Int { T::own(b=a) }", "E_TYPE_MISMATCH"),
+    ] {
+      let (ok, json, ds) = check_one(head + impls + case.0 + "\n")
+      assert(if case.1 == "" { ok } else { ds.length() == 1 && ds[0].code == case.1 }, case.0 + "\n" + impls + json)
+    }
+  }
+}
+
+///|
+/// An impl or a trait that another file adds is seen in the file with the call.
+test "same-named trait methods: an edit of another file" {
+  let use = "fn f(s : S) -> Int { s.get() }\n"
+  let one = "struct S { v : Int }\ntrait A { fn get(self : Self) -> Int }\nimpl A for S { fn get(self : S) -> Int { self.v } }\n"
+  let two = one + "trait B { fn get(self : Self) -> Int }\nimpl B for S { fn get(self : S) -> Int { 0 - self.v } }\n"
+  let (_, json, _) = ff_edit([use, one], [use, two])
+  assert(json.contains("E_AMBIGUOUS_TRAIT_METHOD") && json.contains("A, B"), json)
+}
+
+///|
+/// The import that says which trait a call means is used, though the call does not name it.
+test "same-named trait methods: the import that decides is not unused" {
+  let lint = fn(imports : String, deps : Array[ImportedPkg], body : String) -> String {
+    let mut head = ""
+    for n in imports.split(" ") { head = head + "import \"" + n + "\" as " + n + "\n" }
+    check_result_to_json(lint_source_files_with_imports("app", ["app.pion"], [head + body + "\n"], deps, false))
+  }
+  for call in ["pub fn f() -> Unit { ignore(5.m()) }", "pub fn f() -> Unit { ignore(Int::mk()) }"] {
+    assert_eq(lint("near", tp_deps("near one"), call), "{\"ok\":true,\"diagnostics\":[]}")
+    // Without it the call means the same.
+    let one = lint("near", tp_deps("near"), call)
+    assert(one.contains("L_UNUSED_IMPORT"), one)
+  }
+  // Each of two imports decides a call.
+  let two = tp_deps("near one")
+  for t in [("pal", "Pal"), ("quo", "Quo")] {
+    let text = "pub trait " + t.1 + " { fn q(self : Self) -> Int }\nimpl " + t.1 + " for Int { fn q(self : Int) -> Int { self } }\n"
+    two.push(cu_import(cu_check(t.0, [(t.0 + ".pion", text)], [])))
+  }
+  for calls in ["(5.m(), 5.q())", "(5.q(), 5.m())"] {
+    assert_eq(lint("near pal", two, "pub fn f() -> Unit { ignore(" + calls + ") }"), "{\"ok\":true,\"diagnostics\":[]}")
+  }
+  // The call names the trait, by the name that another package gives it.
+  let named = lint("again far", tp_deps("again far near"), "pub fn f() -> Bool { again::Again::m(5) }")
+  assert(named.contains("L_UNUSED_IMPORT") && named.contains("`far`"), named)
+  // The bound says which trait, by the name that another package gives it.
+  let bound = lint("again far", tp_deps("again far"), "pub fn f[T : again::Again](x : T) -> Bool { x.m() }")
+  assert(bound.contains("L_UNUSED_IMPORT") && bound.contains("`far`"), bound)
+}
+
+///|
+/// What a call that names its trait does is what that impl does, not the other methods of the name.
+test "same-named trait methods: a call under a lock and in a thread" {
+  let head = "struct Bag { mut n : Int }\nstruct Os { k : Int }\n#thread_local\nlet KEPT : Array[Bag] = []\n#thread_local\nlet NUMS : Array[Int] = []\nlet LOG : Array[Int] = []\ntrait Take { fn go(self : Self, b : Bag) -> Unit }\ntrait Grab { fn go(self : Self, b : Bag) -> Unit }\n"
+  let go = fn(name : String, body : String) -> String { "fn " + name + "(self : Os, b : Bag) -> Unit { ignore(self); " + body + " }" }
+  for case in [
+    // Which of the type's own method, `Take` and `Grab` does the harm, and the call.
+    ("own", "Take", true),
+    ("own", "Grab", true),
+    ("Take", "Take", false),
+    ("Take", "Grab", true),
+    ("Grab", "Take", true),
+    ("Grab", "Grab", false),
+  ] {
+    for own in [true, false] {
+      if !own && case.0 == "own" { continue }
+      for at in [("KEPT.push(b)", "fn f(o : Os) -> Unit { ignore(o); ignore(Mutex::new([fn(b : Bag) { ", "Os::{ k: 1 }, b) }])) }"), ("LOG.push(b.n)", "fn f(w : World, o : Os) -> Unit { scope(w, fn(s : Scope) -> Unit { spawn(s, fn() { ", "o, Bag::{ n: 1 }) }) }) }")] {
+        let body = fn(who : String) -> String { if who == case.0 { at.0 } else { "NUMS.push(b.n)" } }
+        let text = head + (if own { go("Os::go", body("own")) + "\n" } else { "" }) + "impl Take for Os { " + go("go", body("Take")) + " }\nimpl Grab for Os { " + go("go", body("Grab")) + " }\n" + at.1 + case.1 + "::go(" + at.2 + "\n"
+        let (ok, json, ds) = check_one(text)
+        assert(ok == case.2 && (ok || ds[0].code == "E_NOT_SEND"), text + json)
+      }
+    }
+  }
+  // A function that the thread runs calls the one that the file imports.
+  let log = cu_import(cu_check("log", [("log.pion", "let LOG : Array[Int] = []\npub trait Log { fn go(self : Self) -> Int }\nimpl Log for Int { fn go(self : Int) -> Int { LOG.push(self); LOG.length() } }\n")], []))
+  let pure = cu_import(cu_check("pure", [("pure.pion", "pub trait Pure { fn go(self : Self) -> Int }\nimpl Pure for Int { fn go(self : Int) -> Int { self } }\n")], []))
+  for case in [("pure", true), ("log", false)] {
+    let app = "import \"" + case.0 + "\" as it\nfn run(n : Int) -> Int { n.go() }\nfn f(w : World) -> Unit { scope(w, fn(s : Scope) -> Unit { spawn(s, fn() { ignore(run(1)) }) }) }\n"
+    let ds = cu_check("app", [("app.pion", app), ("b.pion", "import \"pure\" as pure\nimport \"log\" as log\n")], [log, pure]).diagnostics
+    assert((ds.length() == 0) == case.1 && (case.1 || ds[0].code == "E_NOT_SEND"), case.0 + check_result_to_json(ds))
+  }
+  // The same when the imports of the file say which trait it is, in a function that gets into the lock:
+  // it is given a `Bag` there, and `go` puts one in `KEPT`, or something else.
+  let base = cu_import(cu_check("base", [("base.pion", "pub struct Bag { pub mut n : Int }\n")], []))
+  let grab = cu_import(cu_check("grab", [("grab.pion", "import \"base\" as b\npub trait Grab { fn go(self : Self, x : b::Bag) -> Unit }\nimpl Grab for Int { fn go(self : Int, x : b::Bag) -> Unit { x.n = self } }\n")], [base]))
+  for case in [("Array[Int]", "KEPT.push([x.n])", true), ("b::Bag", "KEPT.push(x)", false)] {
+    let app = "import \"base\" as b\n#thread_local\nlet KEPT : Array[" + case.0 + "] = []\ntrait Take { fn go(self : Self, x : b::Bag) -> Unit }\nimpl Take for Int { fn go(self : Int, x : b::Bag) -> Unit { x.n = self; " + case.1 + " } }\nstruct Hook { mut on : (b::Bag) -> Unit }\nfn f(m : Mutex[Hook]) -> Unit { m.set(Hook::{ on: fn(x) { 1.go(x) } }) }\n"
+    let ds = cu_check("app", [("app.pion", app)], [base, grab]).diagnostics
+    assert((ds.length() == 0) == case.2 && (case.2 || ds[0].code == "E_NOT_SEND"), case.1 + check_result_to_json(ds))
+  }
+}

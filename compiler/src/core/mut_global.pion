@@ -867,6 +867,12 @@ fn mg_add_method_edges(
       if starts_with_str(rm, "__builtin__::") || starts_with_str(rm, "@field::") {
         return
       }
+      // Its trait is known, though the type may have an `m` of its own or of another one.
+      if tc.resolved_trait_methods.get(span_idx_lookup_base(tc.span_idx, sp)) is Some(tr) {
+        let (t, name) = mg_split_last_qual(rm)
+        edges.push("it:" + tr + "|" + t + "|" + name)
+        return
+      }
       edges.push("m:" + rm)
       edges.push("i:" + rm)
       mg_add_impl_trait_edges(tc, rm, edges)
@@ -2209,7 +2215,9 @@ fn mg_collect_edges_expr(
             if !handled_dyn_or_tp && (tc.resolved_method_calls.has_user_bare || unchecked_file) {
               match rm_get_base(tc.resolved_method_calls, base, RM_TAG_BARE) {
                 Some(rm) => {
-                  if !starts_with_str(rm, "__builtin__::") && !starts_with_str(rm, "@field::") {
+                  if tc.resolved_trait_methods.contains(base) {
+                    mg_add_method_edges(tc, sp, m, edges, false)
+                  } else if !starts_with_str(rm, "__builtin__::") && !starts_with_str(rm, "@field::") {
                     let entry = mg_rm_entry(tc, sb, rm)
                     for edge in entry.edges { edges.push(edge) }
                     if entry.needs_meta { meta = entry.meta }
@@ -3006,7 +3014,7 @@ fn mg_find_run(
     _ => return None
   }
   let part = if tl.into_lock == 0 { tainted } else {
-    let info = match callee { Some(f) => mg_resolve_call_fn_info(tc, f, sh); None => mg_called_method(tc, sp) }
+    let info = match callee { Some(f) => mg_called_fn(tc, f, sp, sh); None => mg_called_method(tc, sp) }
     mg_sharing(tainted, info, tc_call_type_args_get(tc, sp), result=true)
   }
   if mg_find_callee(tc, e, sh, part, tl, deferred) is Some(hit) { return Some(hit) }
@@ -3131,6 +3139,7 @@ fn mg_clo_has_own(tc : TypeChecker, sp : Span, sh : Map[String, Int], tl : MgLoc
 /// The function that the method call at `sp` runs, also one of an impl, if no other impl for that type
 /// has a method of the name.
 fn mg_called_method(tc : TypeChecker, sp : Span) -> Option[(String, String, FnInfo)] {
+  if tc_settled_fn(tc, sp) is Some(hit) { return Some(hit) }
   let mut found = mg_resolve_method_fn_info(tc, sp)
   if found is None && rm_get(tc.resolved_method_calls, sp, RM_TAG_BARE) is Some(rm) {
     let (ty, m) = mg_split_last_qual(rm)
@@ -3142,6 +3151,12 @@ fn mg_called_method(tc : TypeChecker, sp : Span) -> Option[(String, String, FnIn
     }
   }
   found
+}
+
+///|
+/// The function that the call of `f` at `sp` runs. `Trait::m(x)` names a trait, not the function.
+fn mg_called_fn(tc : TypeChecker, f : Expr, sp : Span, sh : Map[String, Int]) -> Option[(String, String, FnInfo)] {
+  if f is EPath(_, _, _) && tc_settled_fn(tc, sp) is Some(hit) { Some(hit) } else { mg_resolve_call_fn_info(tc, f, sh) }
 }
 
 ///|
@@ -3169,9 +3184,9 @@ fn mg_find_share(
       for f in fs { xs.push(f.value) }
       (xs, None)
     }
-    ECall(f, args, _) => {
+    ECall(f, args, sp) => {
       if mg_find_share(tc, f, sh, tainted, tl) is Some(hit) { return Some(hit) }
-      (args, mg_resolve_call_fn_info(tc, f, sh))
+      (args, mg_called_fn(tc, f, sp, sh))
     }
     EMethodCall(o, m, args, sp) => {
       mg_add_method_edges(tc, sp, m, edges, false)

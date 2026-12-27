@@ -1019,12 +1019,17 @@ pub struct TypeChecker {
   span_idx : SpanIndex
   /// `span_idx` of a method call on a `TParam` with trait bounds -> canonical bound trait name.
   mut resolved_trait_methods : Map[Int64, String]
+  /// For each file the imports that say which of several traits a call in it means, though the
+  /// call does not name them.
+  imports_of_calls : Map[String, Array[String]]
   /// `span_idx` of a codec call in `#derive` code -> canonical name of the provider's trait.
   codec_traits : Map[Int64, String]
   /// Dedup keys of machine-applicable edits already attached.
   edit_keys : Map[String, Bool]
   /// Allocated only on a bare non-Send lock error, indexed by its dot.
   mut lock_sites : Option[Map[String, Int]]
+  /// `span_key` of a method call that several traits may mean -> `tcf_head` of its edit.
+  mut trait_call_heads : Option[Map[String, String]]
   /// Sparse dot-span -> member-ident-span map for `. <ws> ident` edits.
   member_spans : Map[Int64, Span]
   /// `impl Trait for T` declarations whose target was refused (`span_key` of the
@@ -2334,7 +2339,7 @@ fn qualify_imported_path(
             !dep.tc.methods.contains(qp.name + "::" + mem)
           None => false
         }
-        if dep_has_enum_mem || dep.tc.methods.contains(qp.name + "::" + mem) {
+        if dep_has_enum_mem || dep.tc.methods.contains(qp.name + "::" + mem) || dep.tc.traits.contains(qp.name) {
           return EPath("@canon:" + dep.name + "::" + qp.name, mem, sp)
         }
       }
@@ -2416,7 +2421,8 @@ fn qualify_imported_path(
   }
   if ipkg.tc.methods.contains(qual + "::" + mem) ||
     ipkg.tc.enums.contains(qual) ||
-    ipkg.tc.structs.contains(qual) {
+    ipkg.tc.structs.contains(qual) ||
+    ipkg.tc.traits.contains(qual) {
     return EPath("@canon:" + ipkg.name + "::" + qual, mem, sp)
   }
   EPath(qual, mem, sp)
@@ -11316,111 +11322,28 @@ fn check_method_call(
         }
         None => ()
       }
-    TParam(tp_name) => {
-      match env.type_bounds.get(tp_name) {
-        Some(bound_traits) => {
-          let self_subst : Map[String, Ty] = Map([])
-          self_subst.set("Self", TParam(tp_name))
-          let mut bi = 0
-          while bi < bound_traits.length() {
-            match lookup_trait(tc, bound_traits[bi]) {
-              Some(tinfo) => {
-                let mut mi = 0
-                while mi < tinfo.methods.length() {
-                  let tm = tinfo.methods[mi]
-                  // A static method (`T::m(...)`) is not a candidate for `t.m(...)`.
-                  if tm.name == method_name && trait_method_has_recv(tinfo, mi) {
-                    let tm_ptys : Array[Ty] = []
-                    let mut pi = 0
-                    while pi < tm.param_tys.length() {
-                      tm_ptys.push(subst_ty(tm.param_tys[pi], self_subst))
-                      pi = pi + 1
-                    }
-                    check_trait_call_args(tc, env, tinfo.decl.methods[mi].params, tm_ptys, 1, args, bound_traits[bi] + "::" + method_name, sp, recv=Some(obj), recv_pre=recv_pre, tparam_bound=true, is_unsafe=tinfo.decl.methods[mi].is_unsafe)
-                    let c_bound_tr = canon_trait_name(tc, bound_traits[bi])
-                    let sp_base = span_idx_intern_base(tc.span_idx, sp)
-                    tc.resolved_trait_methods.set(sp_base, c_bound_tr)
-                    tc.tparam_trait_calls.set(sp_base, tp_name + "|" + c_bound_tr + "::" + method_name)
-                    if env.in_verify || tc.record_analyze || env.record_pir_tys {
-                      tc_set_call_target(
-                        tc,
-                        sp,
-                        bound_traits[bi] + "::" + tp_name + "::" + method_name,
-                      )
-                    }
-                    let subst_rt = subst_ty(tm.ret_ty, self_subst)
-                    match subst_rt {
-                      TNever => tc_mark_never_call(tc, sp)
-                      _ => ()
-                    }
-                    if tc.record_types {
-                      let ptys : Array[Ty] = []
-                      let mut pi = 1
-                      while pi < tm.param_tys.length() {
-                        ptys.push(subst_ty(tm.param_tys[pi], self_subst))
-                        pi = pi + 1
-                      }
-                      qt_record_call(
-                        tc,
-                        env,
-                        sp,
-                        "EMethodCall",
-                        bound_traits[bi] + "::" + tp_name + "::" + method_name,
-                        "trait_method",
-                        [],
-                        ptys,
-                        subst_rt,
-                      )
-                    }
-                    return subst_rt
-                  }
-                  mi = mi + 1
-                }
-              }
-              None => ()
-            }
-            bi = bi + 1
+    TParam(tp) =>
+      match tc_pick_bound(tc, env, tp, method_name) {
+        Some(p) => {
+          let c_trait = canon_trait_name(tc, p.bound)
+          if p.rivals != "" {
+            tc_err_which_trait(tc, env, sp, recv_ty, p.info.decl.methods[p.at].params, method_name, c_trait, p.rivals)
           }
+          return check_bound_call(tc, env, tp, p, args, sp, "EMethodCall", 1, recv=Some(obj), recv_pre=recv_pre)
         }
         None => ()
       }
-    }
     _ => ()
   }
-  let codec = tc_codec_trait(tc, sp)
-  match find_impl_method(tc, recv_ty, method_name, want=codec) {
-    Some(minfo) => {
-      let itrait = find_impl_trait_name(tc, recv_ty, method_name, want=codec)
-      if codec != "" && itrait != find_impl_trait_name(tc, recv_ty, method_name) {
-        tc.resolved_trait_methods.set(span_idx_intern_base(tc.span_idx, sp), canon_trait_name(tc, itrait))
+  match if recv_ty is TParam(_) { None } else { tc_pick_impl(tc, ty_base_name(recv_ty), method_name, sp) } {
+    Some(p) => {
+      let c_trait = canon_trait_name(tc, p.impl_of.trait_name)
+      if p.rivals != "" {
+        let params = tc_trait_method_params(tc, p.impl_of.trait_name, method_name, p.info.decl.params)
+        tc_err_which_trait(tc, env, sp, recv_ty, params, method_name, c_trait, p.rivals)
       }
-      let itarget = itrait + "::" + ty_base_name(recv_ty) + "::" + method_name
-      let tparams = tc_trait_method_params(tc, itrait, method_name, minfo.decl.params)
-      let impl_subst : Map[String, Ty] = Map([])
-      if minfo.param_tys.length() > 0 {
-        unify_tparams_m(minfo.param_tys[0], recv_ty, impl_subst, Map([]), 1)
-      }
-      let impl_ptys : Array[Ty] = []
-      for p in minfo.param_tys { impl_ptys.push(subst_ty(p, impl_subst)) }
-      check_trait_call_args(tc, env, tparams, impl_ptys, 1, args, itarget, sp, recv=Some(obj), known=Some(minfo), recv_pre=recv_pre)
-      rm_set(tc.resolved_method_calls, sp, RM_TAG_BARE, ty_base_name(recv_ty) + "::" + method_name)
-      if fn_statically_diverges(minfo) {
-        tc_mark_never_call(tc, sp)
-      }
-      tc_check_verify_callee(tc, env, minfo.decl, itarget, sp)
-      if env.in_verify || tc.record_analyze || env.record_pir_tys {
-        tc_set_call_target(tc, sp, itarget)
-      }
-      if tc.record_types {
-        let ptys : Array[Ty] = []
-        let mut pi = 1
-        while pi < minfo.param_tys.length() {
-          ptys.push(minfo.param_tys[pi])
-          pi = pi + 1
-        }
-        qt_record_call(tc, env, sp, "EMethodCall", itarget, "trait_method", [], ptys, minfo.ret_ty)
-      }
-      return minfo.ret_ty
+      if p.several { tc.resolved_trait_methods.set(span_idx_intern_base(tc.span_idx, sp), c_trait) }
+      return check_impl_call(tc, env, p, method_name, args, sp, "EMethodCall", 1, recv=Some(obj), recv_pre=recv_pre)
     }
     None => ()
   }

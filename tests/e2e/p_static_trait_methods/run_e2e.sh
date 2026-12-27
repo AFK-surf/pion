@@ -17,6 +17,11 @@
 #   4. `check --fix` leaves a static method called on a value (path-call
 #      fix-it, no edit) and an impl first parameter named against the trait
 #      (no edit) unchanged.
+#   5. which trait `x.m(...)` / `Type::m(...)` means when several give the type
+#      an `m`: the traits a file can name first, file by file (from sources and
+#      from the `.pionstub`); `Trait::m(x, ...)`, also past an own or built-in
+#      `m`; the order in which top-level `let`s that run such methods start.
+#      `check --fix` turns an ambiguous call into the one it has been.
 set -eu
 
 PIONC="${1:?usage: run_e2e.sh <pionc>}"
@@ -75,7 +80,7 @@ parity() {
 }
 
 # 1 + 2: single package and cross-package workspace.
-cp -R "$HERE/single" "$HERE/ws" "$HERE/mgws" "$HERE/spws" "$TMP_DIR/"
+cp -R "$HERE/single" "$HERE/ws" "$HERE/mgws" "$HERE/spws" "$HERE/pick" "$TMP_DIR/"
 parity single "$TMP_DIR/single/main.pion" "$HERE/single/expected.txt"
 parity ws "$TMP_DIR/ws/app" "$HERE/ws/expected.txt"
 # `pionc-v0.45`: a static impl method returns through `%__sret`; a receiver
@@ -132,5 +137,13 @@ ds = json.load(sys.stdin)["diagnostics"]
 print(sum(1 for d in ds if "call it by path" in d["fixit"] and "Int::mk(" in d["fixit"] and not d.get("edits")))')
 [ "$n" = "3" ] || { echo "FAIL: fix/dot.pion: expected 3 path-call fix-its without edits, got $n" >&2; exit 1; }
 
-echo "[SUMMARY] p_static_trait_methods: single + 3-package workspace native/wasm32 dev+release (static impl methods through %__sret)$( [ "$HAVE_ASAN" = "1" ] && echo " + ASan/LSan") parity, mut_global E_NOT_SEND 8/8 (incl. spawn inside generic fns), check --fix leaves static dot-calls and receiver renames alone"
+# 5: methods of the same name from impls of several traits. `aaa` is a dependency
+# that only `mid/src/b.pion` imports, and comes first in every order of packages.
+parity pick "$TMP_DIR/pick/app" "$HERE/pick/expected.txt"
+"$PIONC" check "$TMP_DIR/fix/two.pion" >/dev/null 2>&1 && { echo "FAIL: fix/two.pion must not check before --fix" >&2; exit 1; }
+"$PIONC" check --fix "$TMP_DIR/fix/two.pion" >/dev/null
+out=$("$PIONC" run "$TMP_DIR/fix/two.pion")
+[ "$out" = "2 5" ] || { echo "FAIL: fix/two.pion after --fix: expected '2 5', got '$out'" >&2; exit 1; }
+
+echo "[SUMMARY] p_static_trait_methods: single + 3-package workspace native/wasm32 dev+release (static impl methods through %__sret)$( [ "$HAVE_ASAN" = "1" ] && echo " + ASan/LSan") parity, mut_global E_NOT_SEND 8/8 (incl. spawn inside generic fns), check --fix leaves static dot-calls and receiver renames alone, same-named methods of several traits: 4-package workspace parity, check --fix keeps what the calls run"
 echo "PASS: p_static_trait_methods"

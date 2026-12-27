@@ -1,0 +1,77 @@
+///|
+// =============================================================================
+// The edit that makes a method call name its trait
+// =============================================================================
+//
+// `x.m(a)` that may mean the `m` of several traits becomes `Trait::m(x, a)`, the one it has
+// run so far. No expression says where `x` begins, so a file with such a call is parsed
+// once more, and the parser notes it.
+
+///|
+/// What comes in front of `x` in a call at `sp` of the `m` of the trait `tr` on `x`, which
+/// goes to the parameter `self_param`. `""` if nothing there means the trait.
+fn tcf_head(tc : TypeChecker, env : Env, sp : Span, tr : String, m : String, self_param : Param) -> String {
+  let name = tc_trait_in_file(tc, tr, sp.file)
+  let hidden = env.type_params.contains(name) || tc_builtin_ty_by_name(name) is Some(_) ||
+    tc.file_import_aliases.get(sp.file) is Some(aliases) && aliases.contains(name)
+  if name == "" || hidden { return "" }
+  name + "::" + m + "(" + (if self_param.label_kind != 0 { self_param.name + "=" } else { "" }) +
+    (if self_param.is_mut { "mut " } else { "" })
+}
+
+///|
+/// Gives each report of such a call its edit. A file with a syntax error gets none.
+fn tcf_attach(cr : CheckedPackage, sources : Array[String]) -> Unit {
+  guard cr.tc.trait_call_heads is Some(heads) && cr.pkg.files.length() == sources.length() else { return }
+  for i, file in cr.pkg.files {
+    let wanted : Map[Int64, Span] = Map([])
+    let reports : Map[Int64, Int] = Map([])
+    for k, d in cr.diagnostics {
+      let sp = span_new(d.file, d.line, d.col)
+      if d.file == file.path && d.code == "E_AMBIGUOUS_TRAIT_METHOD" && heads.contains(span_key(sp)) {
+        wanted.set(stub_loc_key(d.line, d.col), sp)
+        reports.set(stub_loc_key(d.line, d.col), k)
+      }
+    }
+    if wanted.length() == 0 { continue }
+    let trace = ParseEditRanges::{ wanted, ranges: Map([]), bin_starts: [] }
+    let parsed = parse_source_nest_limit(file.path, sources[i], PARSE_NEST_LIMIT, edit_ranges=Some(trace))
+    if parsed.diagnostics.length() > 0 { continue }
+    let starts = lint_line_starts(sources[i])
+    for key in trace.ranges.keys() {
+      guard wanted.get(key) is Some(sp) && heads.get(span_key(sp)) is Some(head) else { continue }
+      if tcf_edit(sources[i], starts, trace, key, sp, head) is Some(e) { tc_add_edit_at(cr.tc, reports.get(key).unwrap_or(-1), e) }
+    }
+  }
+}
+
+///|
+fn tcf_edit(src : String, starts : Array[Int], trace : ParseEditRanges, key : Int64, sp : Span, head : String) -> Option[TextEdit] {
+  guard trace.ranges.get(key) is Some(r) else { return None }
+  let dot_of = fn(s : Span) -> Int { starts[s.line - 1] + s.col - 1 }
+  let dot = dot_of(sp)
+  // `y |> x.m(a)` passes `y` to what `x.m(a)` returns, `y |> Trait::m(x, a)` to `m`.
+  if r.piped { return None }
+  // A call in `x` that needs an edit too goes first: this one would write over it.
+  for other in trace.ranges.keys() {
+    if trace.ranges.get(other) is Some(o) && trace.wanted.get(other) is Some(at) && o.start >= r.start && dot_of(at) < dot { return None }
+  }
+  let mut open = dot + 1
+  if open < src.length() && !is_ident_start(src.code_unit_at(open)) { return None }
+  while open < src.length() && is_ident_part(src.code_unit_at(open)) { open = open + 1 }
+  open = lint_skip_ws_and_comments(src, open)
+  if open >= src.length() || src.code_unit_at(open) != 40 { return None }
+  let next = lint_skip_ws_and_comments(src, open + 1)
+  if next >= src.length() { return None }
+  let mut end = dot
+  while end > r.start && src.code_unit_at(end - 1) <= 32 { end = end - 1 }
+  // A comment or a `#|` line goes to the end of its line.
+  let mut line = end
+  while line > r.start && src.code_unit_at(line - 1) != 10 { line = line - 1 }
+  let last = slice_str(src, line, end)
+  if last.contains("//") || last.contains("#|") { end = dot }
+  let sep = if src.code_unit_at(next) == 41 { "" } else if src.code_unit_at(open + 1) <= 32 { "," } else { ", " }
+  let hi = lint_offset_to_line_col(starts, open + 1)
+  let lo = lint_offset_to_line_col(starts, r.start)
+  Some(text_edit_replace(sp.file, lo.line, lo.col, hi.line, hi.col, head + slice_str(src, r.start, end) + sep, "machine"))
+}

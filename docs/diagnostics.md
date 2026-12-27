@@ -244,35 +244,75 @@ impl Take for S {
 
 ### E_AMBIGUOUS_TRAIT_METHOD
 
-A static trait method call `T::m(...)` or `Type::m(...)` matches `m` in more than one trait bound or `impl`.
+A call `x.m(...)`, `T::m(...)` or `Type::m(...)` may mean the `m` of more than one trait.
 
-For a type parameter `T`, `T::m(...)` matches a static method `m` declared by more than one trait bound of `T` (or, for `Type::m(...)`, by more than one `impl Trait for Type`), so the callee is ambiguous. Rename one of the methods, or call it from a helper generic over a single bound.
+Impls of several traits give the type an `m`, or several bounds give one to the type parameter. The traits that the file can name count first: those of its own package and of its imports. The error is reported when more than one of them has an `m`, or when none has and more than one trait in the rest of the program does (`SPEC.md` §3.2, **Which trait a call means**). A method call like this used to run the method of the impl that was read first, so another dependency could change which one that was.
+
+- `x.m(...)`: write `Trait::m(x, ...)`, with `mut x` for a `mut self` method. `--fix` writes the trait whose method the call has run so far; if you mean the other one, name that.
+- `y |> x.m(...)` gets no edit, since `y` goes to what `x.m(...)` returns: write the call out, `Trait::m(x, ...)(y)`.
+- The file cannot name the trait: import its package and write `pkg::Trait::m(x, ...)`.
+- In code that `#derive` generates, a field has its `show` (or `write_json`, `read_json`) from two other traits and not from the package the derive takes it from: give the type of the field that one, with a `#derive` of its own or an `impl`.
+- `T::m(...)` or `Type::m(...)`, a method without a value to call it on: call it from a function with one bound (`fn zero[T : Zero]() -> T { T::make() }`), or rename one of the methods.
 
 ```pion before
-trait Zero {
-  fn make() -> Self
+struct Pipe {
+  bore : Int
+  wall : Int
 }
 
-trait One {
-  fn make() -> Self
+trait Inside {
+  fn width(self : Self) -> Int
 }
 
-fn pick[T: Zero + One]() -> T {
-  T::make()
+trait Outside {
+  fn width(self : Self) -> Int
+}
+
+impl Inside for Pipe {
+  fn width(self : Pipe) -> Int {
+    self.bore
+  }
+}
+
+impl Outside for Pipe {
+  fn width(self : Pipe) -> Int {
+    self.bore + self.wall * 2
+  }
+}
+
+fn flow(p : Pipe) -> Int {
+  p.width() * 3
 }
 ```
 
 ```pion after
-trait Zero {
-  fn zero() -> Self
+struct Pipe {
+  bore : Int
+  wall : Int
 }
 
-trait One {
-  fn one() -> Self
+trait Inside {
+  fn width(self : Self) -> Int
 }
 
-fn pick[T: Zero + One]() -> T {
-  T::zero()
+trait Outside {
+  fn width(self : Self) -> Int
+}
+
+impl Inside for Pipe {
+  fn width(self : Pipe) -> Int {
+    self.bore
+  }
+}
+
+impl Outside for Pipe {
+  fn width(self : Pipe) -> Int {
+    self.bore + self.wall * 2
+  }
+}
+
+fn flow(p : Pipe) -> Int {
+  Inside::width(p) * 3
 }
 ```
 
@@ -1307,6 +1347,8 @@ pub fn unwrap_pos(x : Int) -> Int {
 
 Top-level `let` bindings in a package cannot form a cyclic initialization dependency (directly or through same-package direct function calls).
 
+A trait method called on a type parameter, `x.m()` or `T::m()`, counts as every method `m` of the package. If only the `m` of another type reads the `let`, call `m` on the type itself, or compute the value in a function that runs later.
+
 ```pion before
 let A : Int = get_b()
 let B : Int = A + 1
@@ -1468,7 +1510,7 @@ pub fn fb() -> Int {
 
 ### L_UNUSED_IMPORT
 
-A file declares an `import` whose alias is never referenced in that file (or duplicates an existing `import` in the same file).
+A file declares an `import` whose alias is never referenced in that file (or duplicates an existing `import` in the same file). An import is also used when it settles which trait a method call in the file means (`SPEC.md` §3.2, **Which trait a call means**).
 
 ```pion before
 // @pkg dep
@@ -1871,7 +1913,7 @@ pub fn count(m : Map[String, Int]) -> Int {
 
 A `trait` implementation for a built-in type defines a method whose name collides with a built-in method on that type.
 
-Applies to built-in types (`Int`, `Float`, `Double`, `String`, `Bytes`, etc.) and built-in method names such as `min`, `max`, `clamp`, `compare`, `abs`, `to_string`, or `length`. Because built-in methods always take precedence on direct calls (`x.compare(y)`) while generic `[T : Trait]` calls dispatch to the trait `impl`, the two call forms can silently diverge or fail with unexpected arity/type errors. Pure single-expression forwarding impls (`self.<m>(params...)` in parameter order, or `self` for `String::to_string`) are exempt. Rename non-forwarding trait methods to avoid colliding with the built-in method name.
+Applies to built-in types (`Int`, `Float`, `Double`, `String`, `Bytes`, etc.) and built-in method names such as `min`, `max`, `clamp`, `compare`, `abs`, `to_string`, or `length`. Because built-in methods always take precedence on direct calls (`x.compare(y)`) while generic `[T : Trait]` calls dispatch to the trait `impl`, the two call forms can silently diverge or fail with unexpected arity/type errors. Pure single-expression forwarding impls (`self.<m>(params...)` in parameter order, or `self` for `String::to_string`) are exempt. Rename non-forwarding trait methods to avoid colliding with the built-in method name. `Trait::m(x, ...)` calls the method of the impl even where `x.m(...)` calls the built-in one.
 
 ```pion before
 trait CustomOrd {

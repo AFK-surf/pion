@@ -661,43 +661,6 @@ fn tc_codec_trait(tc : TypeChecker, sp : Span) -> String {
 }
 
 ///|
-/// The impl method `x.<method_name>(...)` calls: that of trait `want` if the type has it, the first one otherwise.
-fn find_impl_method(
-  tc : TypeChecker,
-  recv_ty : Ty,
-  method_name : String,
-  want~ : String = "",
-) -> Option[FnInfo] {
-  let mut first : Option[FnInfo] = None
-  let tname = ty_base_name(recv_ty)
-  tc.scale_impl_steps = tc.scale_impl_steps + 1L
-  match tc.impls_by_target.get(tname) {
-    Some(keys) => {
-      let mut i = 0
-      while i < keys.length() {
-        tc.scale_impl_steps = tc.scale_impl_steps + 1L
-        match tc.impls.get(keys[i]) {
-          Some(ii) =>
-            if ii.trait_name != "@builtin:Eq" && ii.target_type == tname {
-              match ii.methods.get(method_name) {
-                Some(fi) if impl_method_has_recv(tc, ii, method_name, fi) => {
-                  if want == "" || canon_trait_name(tc, ii.trait_name) == want { return Some(fi) }
-                  if first is None { first = Some(fi) }
-                }
-                _ => ()
-              }
-            }
-          None => ()
-        }
-        i = i + 1
-      }
-    }
-    None => ()
-  }
-  first
-}
-
-///|
 fn check_extern_fn_call(
   tc : TypeChecker,
   env : Env,
@@ -3349,9 +3312,9 @@ fn tc_qualify_local_name(tc : TypeChecker, name : String) -> String {
 }
 
 ///|
-/// Parameters of the method `recv.m(...)` resolves to (inherent, trait impl,
-/// or trait bound of a type parameter), receiver included.
-fn method_params_for(tc : TypeChecker, env : Env, recv_ty : Ty, m : String, want~ : String = "") -> Option[Array[Param]] {
+/// Parameters of the method `recv.m(...)` at `sp` resolves to (inherent, trait
+/// impl, or trait bound of a type parameter), receiver included.
+fn method_params_for(tc : TypeChecker, env : Env, recv_ty : Ty, m : String, sp : Span) -> Option[Array[Param]] {
   match recv_ty {
     TStruct(sname, _) | TEnum(sname, _) => {
       match tc.methods.get(sname + "::" + m) {
@@ -3374,34 +3337,10 @@ fn method_params_for(tc : TypeChecker, env : Env, recv_ty : Ty, m : String, want
       }
     }
     TParam(tp) =>
-      match env.type_bounds.get(tp) {
-        Some(trs) => {
-          let mut bi = 0
-          while bi < trs.length() {
-            match lookup_trait(tc, trs[bi]) {
-              Some(tinfo) => {
-                let mut mi = 0
-                while mi < tinfo.decl.methods.length() {
-                  if tinfo.decl.methods[mi].name == m {
-                    return Some(tinfo.decl.methods[mi].params)
-                  }
-                  mi = mi + 1
-                }
-              }
-              None => ()
-            }
-            bi = bi + 1
-          }
-          return None
-        }
-        None => ()
-      }
+      return match tc_pick_bound(tc, env, tp, m) { Some(p) => Some(p.info.decl.methods[p.at].params); None => None }
     _ => ()
   }
-  match find_impl_method(tc, recv_ty, m, want~) {
-    Some(fi) => Some(fi.decl.params)
-    None => None
-  }
+  match tc_pick_impl(tc, ty_base_name(recv_ty), m, sp) { Some(p) => Some(p.info.decl.params); None => None }
 }
 
 ///|
@@ -4674,32 +4613,6 @@ fn tc_check_fn_value_params(tc : TypeChecker, fd : FnDecl, name : String, sp : S
       "call `" + name + "(...)` directly, or wrap it in a closure that calls it",
     )
   }
-}
-
-///|
-fn find_impl_trait_name(tc : TypeChecker, recv_ty : Ty, method_name : String, want~ : String = "") -> String {
-  let mut first = ""
-  let tname = ty_base_name(recv_ty)
-  tc.scale_impl_steps = tc.scale_impl_steps + 1L
-  match tc.impls_by_target.get(tname) {
-    Some(keys) => {
-      let mut i = 0
-      while i < keys.length() {
-        tc.scale_impl_steps = tc.scale_impl_steps + 1L
-        match tc.impls.get(keys[i]) {
-          Some(ii) =>
-            if ii.target_type == tname && (match ii.methods.get(method_name) { Some(fi) => impl_method_has_recv(tc, ii, method_name, fi); None => false }) {
-              if want == "" || canon_trait_name(tc, ii.trait_name) == want { return ii.trait_name }
-              if first == "" { first = ii.trait_name }
-            }
-          None => ()
-        }
-        i = i + 1
-      }
-    }
-    None => ()
-  }
-  first
 }
 
 ///|
@@ -9426,9 +9339,9 @@ fn tc_numeric_arg_hint(tname : String) -> String {
 
 ///|
 fn tc_builtin_shadow_note(tc : TypeChecker, recv_ty : Ty, method_name : String) -> String {
-  match find_impl_method(tc, recv_ty, method_name) {
-    Some(_) => {
-      let tr = find_impl_trait_name(tc, recv_ty, method_name)
+  match tc_pick_impl(tc, ty_base_name(recv_ty), method_name, span_new("", 0, 0)) {
+    Some(p) => {
+      let tr = p.impl_of.trait_name
       " (note: built-in `" +
       ty_to_string(recv_ty) +
       "::" +
@@ -10024,6 +9937,7 @@ fn tc_unknown_method_hint(
   if alias_hint != "" {
     return (alias_hint, alias_repl, alias_app)
   }
+  if recv_ty is TParam(tp) { return ("`" + tp + "` has the methods of its bounds: add one that declares `" + method_name + "`, or check the name", "", "") }
   let is_builtin = tc_is_builtin_method_recv(recv_ty)
   let cands : Array[String] = if is_builtin {
     let base = tc_builtin_method_names(recv_ty)
@@ -15287,13 +15201,13 @@ fn check_path_expr(
     None => ()
   }
   // A trait method is callable by path (`T::m(...)` / `Type::m(...)`) when
-  // static, on a value when it takes `self`; never a value by path.
+  // static, on a value or as `Trait::m(x, ...)` when it takes `self`; never a value by path.
   let tm_kind = if str_arr_contains(env.type_params, qual) {
     tc_bounds_method_kind(tc, env, qual, mem)
   } else {
     match tc_static_qual_ty(tc, qual) {
       Some(t) => tc_impl_method_kind(tc, ty_base_name(t), mem)
-      None => 0
+      None => if lookup_trait(tc, qual) is Some(ti) && trait_method_index(ti, mem) >= 0 { 3 } else { 0 }
     }
   }
   if tm_kind == 1 {
@@ -15308,12 +15222,12 @@ fn check_path_expr(
     )
     return TError
   }
-  if tm_kind == 2 {
+  if tm_kind >= 2 {
     tc_err(
       tc,
       sp,
       "E_TYPE_MISMATCH",
-      "static trait method `" + key + "` is not a first-class function value",
+      (if tm_kind == 3 { "" } else { "static " }) + "trait method `" + key + "` is not a first-class function value",
       "a call `" + key + "(...)`",
       key,
       "call it, or wrap it in a closure: `fn(x) { " + key + "(x) }`",
