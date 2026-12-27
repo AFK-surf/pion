@@ -1,0 +1,789 @@
+///|
+fn embed_test_res_blobs(items : Array[(String, String)]) -> EmbedResolved {
+  let out = embed_resolved_empty()
+  let mut i = 0
+  while i < items.length() {
+    let (sha, bytes) = items[i]
+    out.blob_bytes.set(sha, bytes)
+    i = i + 1
+  }
+  out
+}
+
+///|
+fn embed_test_index_has(w : World, cache_dir : String, key : String) -> Bool {
+  match drv_cas_read_index(w, cache_dir + "/index.tsv") {
+    Some(entries) => {
+      let mut i = 0
+      while i < entries.length() {
+        if entries[i].key == key {
+          return true
+        }
+        i = i + 1
+      }
+      false
+    }
+    None => false
+  }
+}
+
+///|
+fn embed_test_pin_has(w : World, pin : DrvCasPinSession, key : String) -> Bool {
+  match fs_read_if_exists(w, pin.data_path) {
+    Ok(Some(txt)) => {
+      let lines = drv_split_lines(txt)
+      let mut i = 0
+      while i < lines.length() {
+        if lines[i] == key {
+          return true
+        }
+        i = i + 1
+      }
+      false
+    }
+    _ => false
+  }
+}
+
+///|
+fn embed_test_write_pad_obj(w : World, cache_dir : String, key : String, tag : String) -> String {
+  let _ = fs_mkdir_p(w, cache_dir + "/obj")
+  let p = cache_dir + "/obj/" + key + ".o"
+  let mut body = tag
+  while body.length() < 256 {
+    body = body + tag
+  }
+  if fs_write(w, p, body) is Err(e) {
+    panic("failed to write test obj " + p + ": " + e)
+  }
+  p
+}
+
+///|
+fn embed_test_blob_key(
+  w : World,
+  qbe_target : String,
+  apple_tools : AppleTools,
+  sha : String,
+) -> String {
+  let ver = drv_qbe_apple_ver(w, qbe_target, apple_tools)
+  let direct = drv_direct_obj_target(w, qbe_target)
+  let qbe_bin = drv_resolve_qbe_bin(w)
+  let seh = drv_win_seh(w, qbe_target)
+  let blob_fp = match drv_compute_compiler_fps(w, qbe_bin, "", qbe_target, "", direct) {
+    Ok(f) => if direct { f.front } else { f.host }
+    Err(e) => panic("drv_compute_compiler_fps failed: " + e)
+  }
+  embed_blob_obj_key(blob_fp, sha, qbe_target, ver, seh, direct)
+}
+
+///|
+fn embed_test_sha_file(path : String) -> String {
+  match drv_cas_sha256_file_uncached(path) {
+    Some(h) => h
+    None => panic("failed to hash " + path)
+  }
+}
+
+///|
+fn embed_test_read_exact(w : World, path : String) -> String {
+  match fs_read(w, path) {
+    Ok(s) => s
+    Err(e) => panic("failed to read " + path + ": " + e)
+  }
+}
+
+///|
+test "embed blob HIT is pinned and flushed before concurrent peer eviction" (w : World) {
+  let d = cas_batch_test_dir(w)
+  let qbe_target = drv_host_native_target(w)
+  let apple_tools = drv_probe_apple_tools(w, qbe_target)
+  let b_norm = "hello-embed-pin-test"
+  let b_empty = ""
+  let sha_norm = sha256_hex(b_norm)
+  let sha_empty = sha256_hex(b_empty)
+  let k_norm = embed_test_blob_key(w, qbe_target, apple_tools, sha_norm)
+  let k_empty = embed_test_blob_key(w, qbe_target, apple_tools, sha_empty)
+  let res = embed_test_res_blobs([(sha_norm, b_norm), (sha_empty, b_empty)])
+
+  let pin1 = drv_cas_pin_open(w, d)
+  assert_true(pin1.lock_handle >= 0L, "expected live CAS pin lock for seed build")
+  let built_objs = match drv_embed_blob_objs(w, d, qbe_target, apple_tools, "", res, Some(pin1)) {
+    Ok(v) => v
+    Err(e) => {
+      drv_cas_pin_close(w, pin1)
+      drv_rm_rf(w, d)
+      panic("seed drv_embed_blob_objs failed: " + e)
+    }
+  }
+  drv_cas_pin_close(w, pin1)
+  assert_eq(built_objs.length(), 2)
+  let obj_norm = d + "/obj/" + k_norm + ".o"
+  let obj_empty = d + "/obj/" + k_empty + ".o"
+  let sz_norm = fs_size(w, obj_norm)
+  let sz_empty = fs_size(w, obj_empty)
+  assert_true(sz_norm >= 64L, "normal blob object must be >= 64 bytes")
+  assert_true(sz_empty >= 64L, "empty blob object must be >= 64 bytes")
+  assert_true(embed_test_index_has(w, d, k_norm), "normal blob must be indexed")
+  assert_true(embed_test_index_has(w, d, k_empty), "empty blob must be indexed")
+  let sha_file_norm = embed_test_sha_file(obj_norm)
+  let sha_file_empty = embed_test_sha_file(obj_empty)
+
+  let k_victim = sha256_hex("embed-hit-victim")
+  let p_victim = embed_test_write_pad_obj(w, d, k_victim, "V")
+
+  // Open a fresh pin session, HIT both blobs, and do NOT flush manually.
+  let pin2 = drv_cas_pin_open(w, d)
+  assert_true(pin2.lock_handle >= 0L, "expected live CAS pin lock for HIT")
+  let hit_objs = match drv_embed_blob_objs(w, d, qbe_target, apple_tools, "", res, Some(pin2)) {
+    Ok(v) => v
+    Err(e) => {
+      drv_cas_pin_close(w, pin2)
+      drv_rm_rf(w, d)
+      panic("HIT drv_embed_blob_objs failed: " + e)
+    }
+  }
+  let lk = drv_cas_index_lock(w, d)
+  assert_true(lk >= 0L, "expected index.tsv.lock for peer eviction")
+  let protected : Array[String] = []
+  drv_cas_collect_peer_pins(w, d, "", protected)
+  let mut saw_norm = false
+  let mut saw_empty = false
+  for pk in protected {
+    if pk == k_norm { saw_norm = true }
+    if pk == k_empty { saw_empty = true }
+  }
+  let entries : Array[CasEntry] = [
+    CasEntry::{ key: k_norm, bytes: sz_norm, last_access_ms: 1L },
+    CasEntry::{ key: k_empty, bytes: sz_empty, last_access_ms: 2L },
+    CasEntry::{ key: k_victim, bytes: 256L, last_access_ms: 3L },
+  ]
+  let (_, evicted_ok, failed_ev) = drv_cas_evict_to_budget(w, d, entries, 100L, 1L, protected)
+  unsafe { c_fs_unlock(lk) }
+  let norm_kept = fs_exists(w, obj_norm)
+  let empty_kept = fs_exists(w, obj_empty)
+  let victim_kept = fs_exists(w, p_victim)
+  let norm_after = if norm_kept { embed_test_sha_file(obj_norm) } else { "" }
+  let empty_after = if empty_kept { embed_test_sha_file(obj_empty) } else { "" }
+  drv_cas_pin_close(w, pin2)
+  drv_rm_rf(w, d)
+
+  assert_eq(hit_objs.length(), 2)
+  assert_true(saw_norm, "HIT normal blob key must be flushed into peer pins")
+  assert_true(saw_empty, "HIT empty blob key must be flushed into peer pins")
+  assert_eq(evicted_ok, 1)
+  assert_eq(failed_ev.length(), 0)
+  assert_true(!victim_kept, "unpinned victim must be evicted")
+  assert_true(norm_kept, "HIT normal blob .o must survive peer eviction")
+  assert_true(empty_kept, "HIT empty blob .o must survive peer eviction")
+  assert_eq(norm_after, sha_file_norm)
+  assert_eq(empty_after, sha_file_empty)
+}
+
+///|
+test "embed blob MISS preserves unflushed pin keys and records batch under tight budget" (w : World) {
+  let d = cas_batch_test_dir(w)
+  let qbe_target = drv_host_native_target(w)
+  let apple_tools = drv_probe_apple_tools(w, qbe_target)
+  let b1 = "embed-miss-one"
+  let b2 = "embed-miss-two"
+  let sha1 = sha256_hex(b1)
+  let sha2 = sha256_hex(b2)
+  let k1 = embed_test_blob_key(w, qbe_target, apple_tools, sha1)
+  let k2 = embed_test_blob_key(w, qbe_target, apple_tools, sha2)
+  let res = embed_test_res_blobs([(sha1, b1), (sha2, b2)])
+
+  let k_other = sha256_hex("embed-miss-unflushed-other")
+  let p_other = embed_test_write_pad_obj(w, d, k_other, "O")
+  let k_victim = sha256_hex("embed-miss-victim")
+  let p_victim = embed_test_write_pad_obj(w, d, k_victim, "W")
+  let seed_entries : Array[CasEntry] = [
+    CasEntry::{ key: k_other, bytes: 256L, last_access_ms: 1L },
+    CasEntry::{ key: k_victim, bytes: 256L, last_access_ms: 2L },
+  ]
+  if fs_write(w, d + "/index.tsv", cas_format_index(seed_entries)) is Err(e) {
+    drv_rm_rf(w, d)
+    panic("failed to write seed index.tsv: " + e)
+  }
+
+  let pin = drv_cas_pin_open(w, d)
+  assert_true(pin.lock_handle >= 0L, "expected live CAS pin lock")
+  drv_cas_pin_add(pin, k_other)
+  let unflushed_before = !embed_test_pin_has(w, pin, k_other)
+
+  let prev_kb = env_get(w, "PION_CACHE_MAX_KB")
+  drv_setenv("PION_CACHE_MAX_KB", "1")
+  let miss_res = drv_embed_blob_objs(w, d, qbe_target, apple_tools, "", res, Some(pin))
+  match prev_kb { Some(v) => drv_setenv("PION_CACHE_MAX_KB", v); None => drv_unsetenv("PION_CACHE_MAX_KB") }
+
+  let miss_objs = match miss_res {
+    Ok(v) => v
+    Err(e) => {
+      drv_cas_pin_close(w, pin)
+      drv_rm_rf(w, d)
+      panic("MISS drv_embed_blob_objs failed: " + e)
+    }
+  }
+  let other_kept = fs_exists(w, p_other)
+  let victim_kept = fs_exists(w, p_victim)
+  let obj1_kept = fs_exists(w, d + "/obj/" + k1 + ".o")
+  let obj2_kept = fs_exists(w, d + "/obj/" + k2 + ".o")
+  let idx_other = embed_test_index_has(w, d, k_other)
+  let idx_k1 = embed_test_index_has(w, d, k1)
+  let idx_k2 = embed_test_index_has(w, d, k2)
+  let idx_victim = embed_test_index_has(w, d, k_victim)
+  let pin_other = embed_test_pin_has(w, pin, k_other)
+  let pin_k1 = embed_test_pin_has(w, pin, k1)
+  let pin_k2 = embed_test_pin_has(w, pin, k2)
+  drv_cas_pin_close(w, pin)
+  drv_rm_rf(w, d)
+
+  assert_true(unflushed_before, "premise: k_other must start unflushed in memory")
+  assert_eq(miss_objs.length(), 2)
+  assert_true(other_kept, "unflushed pin key k_other must not be self-evicted")
+  assert_true(obj1_kept, "new blob 1 must survive batch eviction")
+  assert_true(obj2_kept, "new blob 2 must survive batch eviction")
+  assert_true(!victim_kept, "unpinned victim must be evicted under 1 KB budget")
+  assert_true(idx_other, "k_other must remain in index.tsv")
+  assert_true(idx_k1, "new blob 1 must be recorded in index.tsv")
+  assert_true(idx_k2, "new blob 2 must be recorded in index.tsv")
+  assert_true(!idx_victim, "victim must be dropped from index.tsv")
+  assert_true(pin_other, "k_other must be flushed into pin.data_path")
+  assert_true(pin_k1, "new blob 1 must be flushed into pin.data_path")
+  assert_true(pin_k2, "new blob 2 must be flushed into pin.data_path")
+}
+
+///|
+test "embed blob MISS falls back to private stage when pin lock_handle is negative" (w : World) {
+  let d = cas_batch_test_dir(w)
+  let qbe_target = drv_host_native_target(w)
+  let apple_tools = drv_probe_apple_tools(w, qbe_target)
+  let b = "embed-unpinned-private-stage"
+  let sha = sha256_hex(b)
+  let key = embed_test_blob_key(w, qbe_target, apple_tools, sha)
+  let shared_obj = d + "/obj/" + key + ".o"
+  let res = embed_test_res_blobs([(sha, b)])
+  let unpinned = DrvCasPinSession::{ ..drv_cas_pin_none(), cache_dir: d }
+
+  let (objs, keys) = match drv_embed_link_inputs(w, d, qbe_target, apple_tools, "", [res], Some(unpinned), [], []) {
+    Ok(v) => v
+    Err(e) => {
+      drv_cas_pin_close(w, unpinned)
+      drv_rm_rf(w, d)
+      panic("unpinned drv_embed_link_inputs failed: " + e)
+    }
+  }
+  let priv_exists = objs.length() == 1 && fs_size(w, objs[0]) >= 64L
+  let shared_exists = fs_exists(w, shared_obj)
+  let in_shared_obj_dir = objs.length() == 1 && drv_starts_with(objs[0], d + "/obj/")
+  drv_cas_pin_close(w, unpinned)
+  drv_rm_rf(w, d)
+
+  assert_eq(objs.length(), 1)
+  assert_eq(keys.length(), 1)
+  assert_true(priv_exists, "private fallback blob .o must exist and be >= 64 bytes")
+  assert_true(!shared_exists, "unpinned MISS must not publish into shared cache obj/")
+  assert_true(!in_shared_obj_dir, "returned path must be in private stage, not cache obj/")
+  assert_eq(keys[0], "")
+}
+
+///|
+test "drv_embed_compile publishes .emb pinned and skips shared CAS when unpinned" (w : World) {
+  let d = cas_batch_test_dir(w)
+  let reqs_text = "0\t61\t62\t1\t1\t1\t1\n"
+  let digest = sha256_hex("emb-compile-digest")
+  let res = EmbedResolved::{
+    ..embed_resolved_empty(),
+    reqs_text: reqs_text,
+    digest: digest,
+  }
+
+  let k0 = sha256_hex("emb-compile-pinned")
+  let k_victim = sha256_hex("emb-compile-victim")
+  let p_victim = embed_test_write_pad_obj(w, d, k_victim, "E")
+  let pin = drv_cas_pin_open(w, d)
+  assert_true(pin.lock_handle >= 0L, "expected live CAS pin lock")
+  let compiled_key = match drv_embed_compile(w, d, k0, k0, res, pin=Some(pin)) {
+    Ok((k, _)) => k
+    Err(e) => {
+      drv_cas_pin_close(w, pin)
+      drv_rm_rf(w, d)
+      panic("pinned drv_embed_compile failed: " + e)
+    }
+  }
+  let emb_path = drv_embed_emb_path(d, k0)
+  let emb_want = drv_embed_emb_text(k0, reqs_text)
+  let emb_before = if fs_exists(w, emb_path) { embed_test_read_exact(w, emb_path) } else { "" }
+  let in_pin = embed_test_pin_has(w, pin, k0)
+  let in_idx = embed_test_index_has(w, d, k0)
+  let lk = drv_cas_index_lock(w, d)
+  assert_true(lk >= 0L, "expected index.tsv.lock for peer eviction")
+  let protected : Array[String] = []
+  drv_cas_collect_peer_pins(w, d, "", protected)
+  let entries : Array[CasEntry] = [
+    CasEntry::{ key: k0, bytes: emb_want.length().to_int64(), last_access_ms: 1L },
+    CasEntry::{ key: k_victim, bytes: 256L, last_access_ms: 2L },
+  ]
+  let (_, evicted_ok, failed_ev) = drv_cas_evict_to_budget(w, d, entries, 100L, 1L, protected)
+  unsafe { c_fs_unlock(lk) }
+  let emb_kept = fs_exists(w, emb_path)
+  let emb_after = if emb_kept { embed_test_read_exact(w, emb_path) } else { "" }
+  let victim_kept = fs_exists(w, p_victim)
+  drv_cas_pin_close(w, pin)
+
+  let k0_u = sha256_hex("emb-compile-unpinned")
+  let unpinned = DrvCasPinSession::{ ..drv_cas_pin_none(), cache_dir: d }
+  let unpinned_key = match drv_embed_compile(w, d, k0_u, k0_u, res, pin=Some(unpinned)) {
+    Ok((k, _)) => k
+    Err(e) => {
+      drv_rm_rf(w, d)
+      panic("unpinned drv_embed_compile failed: " + e)
+    }
+  }
+  let unpinned_emb_exists = fs_exists(w, drv_embed_emb_path(d, k0_u))
+  drv_rm_rf(w, d)
+
+  assert_eq(compiled_key, drv_embed_k1(k0, digest))
+  assert_eq(emb_before, emb_want)
+  assert_true(in_pin, "published .emb key must be flushed into pin.data_path")
+  assert_true(in_idx, "published .emb key must be recorded in index.tsv")
+  assert_eq(evicted_ok, 1)
+  assert_eq(failed_ev.length(), 0)
+  assert_true(!victim_kept, "unpinned victim must be evicted")
+  assert_true(emb_kept, "pinned .emb must survive max_bytes=1 peer eviction")
+  assert_eq(emb_after, emb_want)
+  assert_eq(unpinned_key, drv_embed_k1(k0_u, digest))
+  assert_true(!unpinned_emb_exists, "unpinned drv_embed_compile must not write shared .emb")
+}
+
+///|
+test "embed blob HIT under negative lock stages verified private copy surviving eviction" (w : World) {
+  let d = cas_batch_test_dir(w)
+  let qbe_target = drv_host_native_target(w)
+  let apple_tools = drv_probe_apple_tools(w, qbe_target)
+  let b = "embed-neg-lock-hit-private"
+  let sha = sha256_hex(b)
+  let key = embed_test_blob_key(w, qbe_target, apple_tools, sha)
+  let shared_obj = d + "/obj/" + key + ".o"
+  let shared_meta = d + "/obj/" + key + ".cmeta"
+  let res = embed_test_res_blobs([(sha, b)])
+
+  let pin1 = drv_cas_pin_open(w, d)
+  assert_true(pin1.lock_handle >= 0L, "expected live CAS pin lock for seed build")
+  let seed = match drv_embed_blob_objs(w, d, qbe_target, apple_tools, "", res, Some(pin1)) {
+    Ok(v) => v
+    Err(e) => {
+      drv_cas_pin_close(w, pin1)
+      drv_rm_rf(w, d)
+      panic("seed drv_embed_blob_objs failed: " + e)
+    }
+  }
+  drv_cas_pin_close(w, pin1)
+  assert_eq(seed.length(), 1)
+  let orig_sha = embed_test_sha_file(shared_obj)
+
+  let unpinned = DrvCasPinSession::{ ..drv_cas_pin_none(), cache_dir: d }
+  let (objs, keys) = match drv_embed_link_inputs(w, d, qbe_target, apple_tools, "", [res], Some(unpinned), [], []) {
+    Ok(v) => v
+    Err(e) => {
+      drv_cas_pin_close(w, unpinned)
+      drv_rm_rf(w, d)
+      panic("negative-lock HIT drv_embed_link_inputs failed: " + e)
+    }
+  }
+  let _ = fs_remove(w, shared_obj)
+  let _ = fs_remove(w, shared_meta)
+  let shared_removed = !fs_exists(w, shared_obj)
+  let priv_exists = objs.length() == 1 && fs_size(w, objs[0]) >= 64L
+  let in_shared_obj_dir = objs.length() == 1 && drv_starts_with(objs[0], d + "/obj/")
+  let priv_sha = if priv_exists { embed_test_sha_file(objs[0]) } else { "" }
+  drv_cas_pin_close(w, unpinned)
+
+  // Re-seed shared obj + corrupt .cmeta SHA so negative-lock HIT degrades to
+  // private MISS rebuild and produces the exact original object digest.
+  let pin2 = drv_cas_pin_open(w, d)
+  assert_true(pin2.lock_handle >= 0L, "expected live CAS pin lock for corrupt-.cmeta re-seed")
+  let reseed = match drv_embed_blob_objs(w, d, qbe_target, apple_tools, "", res, Some(pin2)) {
+    Ok(v) => v
+    Err(e) => {
+      drv_cas_pin_close(w, pin2)
+      drv_rm_rf(w, d)
+      panic("re-seed drv_embed_blob_objs failed: " + e)
+    }
+  }
+  drv_cas_pin_close(w, pin2)
+  assert_eq(reseed.length(), 1)
+  let shared_sz = fs_size(w, shared_obj)
+  let wrong_sha = sha256_hex("corrupt-cmeta-wrong-sha")
+  assert_true(wrong_sha != orig_sha, "premise: wrong_sha must differ from orig_sha")
+  assert_true(drv_write_chunk_meta_at(w, shared_meta, key, shared_sz, wrong_sha), "premise: corrupt .cmeta write must succeed")
+
+  let unpinned2 = DrvCasPinSession::{ ..drv_cas_pin_none(), cache_dir: d }
+  let (rb_objs, rb_keys) = match drv_embed_link_inputs(w, d, qbe_target, apple_tools, "", [res], Some(unpinned2), [], []) {
+    Ok(v) => v
+    Err(e) => {
+      drv_cas_pin_close(w, unpinned2)
+      drv_rm_rf(w, d)
+      panic("corrupt-.cmeta negative-lock HIT rebuild failed: " + e)
+    }
+  }
+  let rb_in_shared = rb_objs.length() == 1 && drv_starts_with(rb_objs[0], d + "/obj/")
+  let rb_exists = rb_objs.length() == 1 && fs_size(w, rb_objs[0]) >= 64L
+  let rb_sha = if rb_exists { embed_test_sha_file(rb_objs[0]) } else { "" }
+  drv_cas_pin_close(w, unpinned2)
+
+  // Restore valid .cmeta (orig_sha), verify it reads back, then tamper one byte
+  // of shared_obj at the same length so negative-lock HIT SHA check rejects the
+  // dirty .o and rebuilds privately.
+  assert_true(drv_write_chunk_meta_at(w, shared_meta, key, shared_sz, orig_sha), "premise: restore valid .cmeta must succeed")
+  match drv_read_chunk_meta(w, d, key) {
+    Some((msz, msha)) => {
+      assert_eq(msz, shared_sz)
+      assert_eq(msha, orig_sha)
+    }
+    None => {
+      drv_rm_rf(w, d)
+      panic("premise: restored .cmeta must be readable")
+    }
+  }
+  let dirty_bytes = match fs_read_bytes(w, shared_obj) {
+    Ok(v) => v
+    Err(e) => {
+      drv_rm_rf(w, d)
+      panic("failed to read shared_obj for same-size tamper: " + e)
+    }
+  }
+  let orig_obj_sz = dirty_bytes.length().to_int64()
+  let tamper_off = dirty_bytes.length() / 2
+  let cur_b = dirty_bytes[tamper_off]
+  dirty_bytes[tamper_off] = if cur_b == 0.to_byte() { 1.to_byte() } else { 0.to_byte() }
+  if fs_write_bytes(w, shared_obj, dirty_bytes) is Err(e) {
+    drv_rm_rf(w, d)
+    panic("failed to write tampered shared_obj: " + e)
+  }
+  let tampered_sz = fs_size(w, shared_obj)
+  let tampered_sha = embed_test_sha_file(shared_obj)
+  assert_true(tampered_sz == orig_obj_sz, "premise: tampered shared_obj must preserve exact byte size")
+  assert_true(tampered_sha != orig_sha, "premise: tampered shared_obj must change SHA-256")
+
+  let unpinned3 = DrvCasPinSession::{ ..drv_cas_pin_none(), cache_dir: d }
+  let (tm_objs, tm_keys) = match drv_embed_link_inputs(w, d, qbe_target, apple_tools, "", [res], Some(unpinned3), [], []) {
+    Ok(v) => v
+    Err(e) => {
+      drv_cas_pin_close(w, unpinned3)
+      drv_rm_rf(w, d)
+      panic("same-size tampered .o negative-lock HIT rebuild failed: " + e)
+    }
+  }
+  let tm_in_shared = tm_objs.length() == 1 && drv_starts_with(tm_objs[0], d + "/obj/")
+  let tm_exists = tm_objs.length() == 1 && fs_size(w, tm_objs[0]) >= 64L
+  let tm_sha = if tm_exists { embed_test_sha_file(tm_objs[0]) } else { "" }
+  drv_cas_pin_close(w, unpinned3)
+  drv_rm_rf(w, d)
+
+  assert_eq(objs.length(), 1)
+  assert_eq(keys.length(), 1)
+  assert_true(shared_removed, "premise: shared obj must be evicted after HIT")
+  assert_true(!in_shared_obj_dir, "negative-lock HIT must return a private copy, not cache obj/")
+  assert_true(priv_exists, "negative-lock HIT private copy must survive shared eviction")
+  assert_eq(priv_sha, orig_sha)
+  assert_eq(keys[0], "")
+  assert_eq(rb_objs.length(), 1)
+  assert_eq(rb_keys.length(), 1)
+  assert_true(!rb_in_shared, "corrupt-.cmeta negative-lock fallback must return private rebuilt obj")
+  assert_true(rb_exists, "corrupt-.cmeta negative-lock rebuilt obj must exist and be >= 64 bytes")
+  assert_eq(rb_sha, orig_sha)
+  assert_eq(rb_keys[0], "")
+  assert_eq(tm_objs.length(), 1)
+  assert_eq(tm_keys.length(), 1)
+  assert_true(!tm_in_shared, "same-size tampered-.o negative-lock fallback must return private rebuilt obj")
+  assert_true(tm_exists, "same-size tampered-.o negative-lock rebuilt obj must exist and be >= 64 bytes")
+  assert_eq(tm_sha, orig_sha)
+  assert_eq(tm_keys[0], "")
+}
+
+///|
+test "embed blob MISS succeeds when cache obj path is an unwritable regular file" (w : World) {
+  let d = cas_batch_test_dir(w)
+  let qbe_target = drv_host_native_target(w)
+  let apple_tools = drv_probe_apple_tools(w, qbe_target)
+  let obj_blocker = d + "/obj"
+  if fs_write(w, obj_blocker, "blocker") is Err(e) {
+    drv_rm_rf(w, d)
+    panic("failed to write obj blocker file: " + e)
+  }
+  let b = "embed-neg-lock-readonly-obj"
+  let sha = sha256_hex(b)
+  let res = embed_test_res_blobs([(sha, b)])
+  let unpinned = DrvCasPinSession::{ ..drv_cas_pin_none(), cache_dir: d }
+
+  let (objs, keys) = match drv_embed_link_inputs(w, d, qbe_target, apple_tools, "", [res], Some(unpinned), [], []) {
+    Ok(v) => v
+    Err(e) => {
+      drv_cas_pin_close(w, unpinned)
+      drv_rm_rf(w, d)
+      panic("negative-lock MISS with blocked obj path failed: " + e)
+    }
+  }
+  let priv_exists = objs.length() == 1 && fs_size(w, objs[0]) >= 64L
+  let in_shared_obj_dir = objs.length() == 1 && drv_starts_with(objs[0], d + "/obj/")
+  let blocker_intact = drv_is_regular_file(obj_blocker) && embed_test_read_exact(w, obj_blocker) == "blocker"
+  drv_cas_pin_close(w, unpinned)
+  drv_rm_rf(w, d)
+
+  assert_eq(objs.length(), 1)
+  assert_eq(keys.length(), 1)
+  assert_true(priv_exists, "private MISS object must exist and be >= 64 bytes")
+  assert_true(!in_shared_obj_dir, "returned path must be in private stage")
+  assert_true(blocker_intact, "cache obj blocker file must remain untouched")
+  assert_eq(keys[0], "")
+}
+
+///|
+test "drv_embed_link_inputs deduplicates same blob key across private and shared paths" (w : World) {
+  let d = cas_batch_test_dir(w)
+  let qbe_target = drv_host_native_target(w)
+  let apple_tools = drv_probe_apple_tools(w, qbe_target)
+  let b = "embed-dedup-priv-and-shared"
+  let sha = sha256_hex(b)
+  let key = embed_test_blob_key(w, qbe_target, apple_tools, sha)
+  let shared_obj = d + "/obj/" + key + ".o"
+  let res = embed_test_res_blobs([(sha, b)])
+
+  let pin1 = drv_cas_pin_open(w, d)
+  assert_true(pin1.lock_handle >= 0L, "expected live CAS pin lock for seed build")
+  let seed = match drv_embed_blob_objs(w, d, qbe_target, apple_tools, "", res, Some(pin1)) {
+    Ok(v) => v
+    Err(e) => {
+      drv_cas_pin_close(w, pin1)
+      drv_rm_rf(w, d)
+      panic("seed drv_embed_blob_objs failed: " + e)
+    }
+  }
+  drv_cas_pin_close(w, pin1)
+  assert_eq(seed.length(), 1)
+  assert_true(fs_exists(w, shared_obj), "premise: shared obj must exist")
+
+  let priv_dir = d + "/priv_other"
+  let _ = fs_mkdir_p(w, priv_dir)
+  let priv_p = priv_dir + "/" + key + ".o"
+  if drv_copy_file(w, shared_obj, priv_p) is Err(e) {
+    drv_rm_rf(w, d)
+    panic("failed to stage independent private copy: " + e)
+  }
+  assert_true(!drv_starts_with(priv_p, d + "/obj/"), "premise: priv_p must be outside cache obj/")
+
+  let pin2 = drv_cas_pin_open(w, d)
+  assert_true(pin2.lock_handle >= 0L, "expected live CAS pin lock for dedup call")
+  let (merged_objs, merged_keys) = match drv_embed_link_inputs(w, d, qbe_target, apple_tools, "", [res], Some(pin2), [priv_p], [""]) {
+    Ok(v) => v
+    Err(e) => {
+      drv_cas_pin_close(w, pin2)
+      drv_rm_rf(w, d)
+      panic("dedup drv_embed_link_inputs failed: " + e)
+    }
+  }
+  drv_cas_pin_close(w, pin2)
+  drv_rm_rf(w, d)
+
+  assert_eq(merged_objs.length(), 1)
+  assert_eq(merged_objs[0], priv_p)
+  assert_eq(merged_keys.length(), 1)
+  assert_eq(merged_keys[0], "")
+}
+
+///|
+test "drv_embed_compile with negative lock skips writing .emb and does not evict existing entries" (w : World) {
+  let d = cas_batch_test_dir(w)
+  let k_existing = sha256_hex("emb-compile-existing-entry")
+  let _ = fs_mkdir_p(w, d + "/obj")
+  let p_existing = d + "/obj/" + k_existing + ".o"
+  let mut pad = "K"
+  while pad.length() < 2048 {
+    pad = pad + pad
+  }
+  if fs_write(w, p_existing, pad) is Err(e) {
+    drv_rm_rf(w, d)
+    panic("failed to write 2048 B victim obj: " + e)
+  }
+  let seed_entries : Array[CasEntry] = [
+    CasEntry::{ key: k_existing, bytes: pad.length().to_int64(), last_access_ms: 1L },
+  ]
+  if fs_write(w, d + "/index.tsv", cas_format_index(seed_entries)) is Err(e) {
+    drv_rm_rf(w, d)
+    panic("failed to write seed index.tsv: " + e)
+  }
+  let idx_before = embed_test_read_exact(w, d + "/index.tsv")
+  let reqs_text = "0\t61\t62\t1\t1\t1\t1\n"
+  let digest = sha256_hex("emb-compile-no-evict-digest")
+  let k0_u = sha256_hex("emb-compile-worker-neg-lock")
+  let k0_pos = sha256_hex("emb-compile-worker-none-pos-control")
+  let res = EmbedResolved::{
+    ..embed_resolved_empty(),
+    reqs_text: reqs_text,
+    digest: digest,
+  }
+
+  let prev_kb = env_get(w, "PION_CACHE_MAX_KB")
+  drv_setenv("PION_CACHE_MAX_KB", "1")
+  let comp_res = drv_embed_compile(w, d, k0_u, k0_u, res, pin=Some(drv_cas_pin_none()))
+  let idx_after = embed_test_read_exact(w, d + "/index.tsv")
+  let emb_exists = fs_exists(w, drv_embed_emb_path(d, k0_u))
+  let existing_kept = fs_exists(w, p_existing)
+  let existing_indexed = embed_test_index_has(w, d, k_existing)
+
+  // Positive control: pin=None under the same 1 KB budget evicts the 2048 B victim.
+  let pos_res = drv_embed_compile(w, d, k0_pos, k0_pos, res, pin=None)
+  match prev_kb { Some(v) => drv_setenv("PION_CACHE_MAX_KB", v); None => drv_unsetenv("PION_CACHE_MAX_KB") }
+
+  let compiled_key = match comp_res {
+    Ok((k, _)) => k
+    Err(e) => {
+      drv_rm_rf(w, d)
+      panic("negative-lock drv_embed_compile failed: " + e)
+    }
+  }
+  let pos_key = match pos_res {
+    Ok((k, _)) => k
+    Err(e) => {
+      drv_rm_rf(w, d)
+      panic("positive-control drv_embed_compile failed: " + e)
+    }
+  }
+  let pos_evicted = !fs_exists(w, p_existing)
+  let pos_idx_dropped = !embed_test_index_has(w, d, k_existing)
+  drv_rm_rf(w, d)
+
+  assert_eq(compiled_key, drv_embed_k1(k0_u, digest))
+  assert_true(!emb_exists, "negative-lock drv_embed_compile must not write shared .emb")
+  assert_true(existing_kept, "negative-lock drv_embed_compile must not evict existing CAS entry")
+  assert_true(existing_indexed, "existing CAS entry must remain indexed")
+  assert_eq(idx_after, idx_before)
+  assert_true(!idx_after.contains(k0_u), "negative-lock index.tsv must not record k0_u")
+  assert_eq(pos_key, drv_embed_k1(k0_pos, digest))
+  assert_true(pos_evicted, "positive control: pin=None under 1 KB must evict 2048 B victim")
+  assert_true(pos_idx_dropped, "positive control: victim must drop from index.tsv")
+}
+
+///|
+test "embed blob batch pin barrier rebuilds only evicted object and keeps sorted order" (w : World) {
+  if unsafe { c_cli_is_windows() } != 0 {
+    return
+  }
+  let d = cas_batch_test_dir(w)
+  let qbe_target = drv_host_native_target(w)
+  let apple_tools = drv_probe_apple_tools(w, qbe_target)
+  let b1 = "embed-barrier-one"
+  let b2 = "embed-barrier-two"
+  let sha1 = sha256_hex(b1)
+  let sha2 = sha256_hex(b2)
+  let k1 = embed_test_blob_key(w, qbe_target, apple_tools, sha1)
+  let k2 = embed_test_blob_key(w, qbe_target, apple_tools, sha2)
+  let res = embed_test_res_blobs([(sha1, b1), (sha2, b2)])
+  let (k_evict, k_keep) = if drv_str_lt(sha1, sha2) { (k1, k2) } else { (k2, k1) }
+  let obj_evict = d + "/obj/" + k_evict + ".o"
+  let meta_evict = d + "/obj/" + k_evict + ".cmeta"
+  let obj_keep = d + "/obj/" + k_keep + ".o"
+
+  let pin1 = drv_cas_pin_open(w, d)
+  assert_true(pin1.lock_handle >= 0L, "expected live CAS pin lock for seed build")
+  let seed = match drv_embed_blob_objs(w, d, qbe_target, apple_tools, "", res, Some(pin1)) {
+    Ok(v) => v
+    Err(e) => {
+      drv_cas_pin_close(w, pin1)
+      drv_rm_rf(w, d)
+      panic("seed drv_embed_blob_objs failed: " + e)
+    }
+  }
+  drv_cas_pin_close(w, pin1)
+  assert_eq(seed.length(), 2)
+  let orig_evict_sha = embed_test_sha_file(obj_evict)
+
+  // Replace the surviving entry with a >=64 B sentinel so a HIT vs rebuild is
+  // distinguishable without relying on timestamps or filesystem metadata.
+  let sentinel = "KEEP-SENTINEL-KEEP-SENTINEL-KEEP-SENTINEL-KEEP-SENTINEL-KEEP-SENTINEL-00"
+  if fs_write(w, obj_keep, sentinel) is Err(e) {
+    drv_rm_rf(w, d)
+    panic("failed to write keep sentinel: " + e)
+  }
+
+  let bar = d + "/bar"
+  let _ = fs_mkdir_p(w, bar)
+  let ready_fifo = bar + "/ready.fifo"
+  let release_fifo = bar + "/release.fifo"
+  prov_drv_test_mkfifo(w, ready_fifo)
+  prov_drv_test_mkfifo(w, release_fifo)
+
+  let pin2 = drv_cas_pin_open(w, d)
+  assert_true(pin2.lock_handle >= 0L, "expected live CAS pin lock for barrier run")
+  let prev_bar = env_get(w, "PION_TEST_CAS_BATCH_PIN_BARRIER")
+  let prev_pfx = env_get(w, "PION_TEST_CAS_BATCH_PIN_PREFIX")
+  drv_setenv("PION_TEST_CAS_BATCH_PIN_BARRIER", bar)
+  drv_setenv("PION_TEST_CAS_BATCH_PIN_PREFIX", "")
+
+  let res_ch : Channel[String] = Channel::new(1)
+  let evict_lk_ok = AtomicInt::new(0)
+  let evict_removed_ok = AtomicInt::new(0)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let _ = fs_read(w, ready_fifo)
+      let ev_lk = drv_cas_index_lock(w, d)
+      if ev_lk >= 0L {
+        let _ = fs_remove(w, obj_evict)
+        let _ = fs_remove(w, meta_evict)
+        if !fs_exists(w, obj_evict) {
+          evict_removed_ok.store(1)
+        }
+        unsafe { c_fs_unlock(ev_lk) }
+        evict_lk_ok.store(1)
+      }
+      let _ = fs_write(w, release_fifo, "go\n")
+    })
+    match drv_embed_blob_objs(w, d, qbe_target, apple_tools, "", res, Some(pin2)) {
+      Ok(v) => { let _ = res_ch.send("O" + drv_pack_str_list(v)) }
+      Err(e) => { let _ = res_ch.send("E" + e) }
+    }
+  })
+  match prev_bar { Some(v) => drv_setenv("PION_TEST_CAS_BATCH_PIN_BARRIER", v); None => drv_unsetenv("PION_TEST_CAS_BATCH_PIN_BARRIER") }
+  match prev_pfx { Some(v) => drv_setenv("PION_TEST_CAS_BATCH_PIN_PREFIX", v); None => drv_unsetenv("PION_TEST_CAS_BATCH_PIN_PREFIX") }
+
+  let got = match res_ch.recv() {
+    Some(msg) =>
+    if drv_starts_with(msg, "O") {
+      drv_unpack_str_list(slice_str(msg, 1, msg.length()))
+    } else {
+      drv_cas_pin_close(w, pin2)
+      drv_rm_rf(w, d)
+      panic("barrier drv_embed_blob_objs failed: " + slice_str(msg, 1, msg.length()))
+    }
+    None => {
+      drv_cas_pin_close(w, pin2)
+      drv_rm_rf(w, d)
+      panic("barrier drv_embed_blob_objs produced no result")
+    }
+  }
+  let evict_sz = fs_size(w, obj_evict)
+  let keep_body = if fs_exists(w, obj_keep) { embed_test_read_exact(w, obj_keep) } else { "" }
+  let evict_body = if fs_exists(w, obj_evict) { embed_test_read_exact(w, obj_evict) } else { "" }
+  let evict_sha_after = if fs_exists(w, obj_evict) { embed_test_sha_file(obj_evict) } else { "" }
+  let evict_idx = embed_test_index_has(w, d, k_evict)
+  let evict_pin = embed_test_pin_has(w, pin2, k_evict)
+  let keep_pin = embed_test_pin_has(w, pin2, k_keep)
+  let saw_evict_lk = evict_lk_ok.load() == 1
+  let saw_evict_removed = evict_removed_ok.load() == 1
+  drv_cas_pin_close(w, pin2)
+  drv_rm_rf(w, d)
+
+  assert_true(saw_evict_lk, "peer eviction thread must acquire index.tsv.lock at barrier")
+  assert_true(saw_evict_removed, "peer eviction thread must confirm obj_evict deleted before unlock")
+  assert_eq(got.length(), 2)
+  assert_eq(got[0], obj_evict)
+  assert_eq(got[1], obj_keep)
+  assert_true(evict_sz >= 64L, "evicted blob must be rebuilt cleanly")
+  assert_true(evict_body != sentinel, "rebuilt blob must contain object data")
+  assert_eq(evict_sha_after, orig_evict_sha)
+  assert_eq(keep_body, sentinel)
+  assert_true(evict_idx, "rebuilt blob must be recorded in index.tsv")
+  assert_true(evict_pin, "rebuilt blob must be flushed into pin.data_path")
+  assert_true(keep_pin, "HIT blob must remain flushed into pin.data_path")
+}
