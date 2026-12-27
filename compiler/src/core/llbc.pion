@@ -327,6 +327,8 @@ struct LG {
   diags : Array[Diagnostic]
   pir_mode : Bool
   pir_release : Bool
+  /// The output is for `extract-lean --heap`, which covers every build mode.
+  mut for_lean : Bool
   // All input enum tables are final before lowering. Cache successful
   // lookups per LG so repeated patterns need no more package/name slices.
   mut enum_by_global_name : Map[String, EnumInfo]
@@ -363,6 +365,7 @@ fn lg_new(inputs : Array[LlbcInput]) -> LG {
     diags: [],
     pir_mode: false,
     pir_release: false,
+    for_lean: false,
     enum_by_global_name: Map([]),
     empty_mentions: [],
     empty_targs: [],
@@ -3891,6 +3894,11 @@ fn lb_call(b : LB, e : Expr) -> LExpr {
       EPath(q, m, _) if target.length() == 0 => "unresolved qualified_call qual=" + q + " mem=" + m
       _ => "unsupported call target `" + target + "`"
     }
+    if b.g.for_lean && raw_args.length() <= 1 && starts_with_str(target, "builtin::") && embed_builtin_kind(slice_str(target, 9, target.length())) >= 0 {
+      let vs = [LLit("string", target, TString)]
+      vs.extend(lb_exprs(b, raw_args))
+      return LPure("Pion.Embed", vs, ty)
+    }
     lb_err(b, sp, emsg, target)
     return l_unit()
   }
@@ -6110,6 +6118,19 @@ fn l_break_block() -> LBlock {
 /// PIR `debug_assert(cond, msg)`: a literal message is static, any other is evaluated.
 fn lb_debug_assert(b : LB, cond : Expr, msg : Expr, sp : Span) -> Unit {
   b.has_debug_assert = true
+  if b.g.for_lean {
+    // Only some builds have it.
+    lb_open(b)
+    // A comparison of the condition can run code of the program, and does so before the message.
+    let c = lb_let_fresh(b, "__t", TBool, lb_expr(b, cond))
+    let m = lb_let_fresh(b, "__t", TString, lb_expr(b, msg))
+    lb_open(b)
+    lb_ucall(b, "Pion.Panic", l_avals([LVar(m, TString)]), sp)
+    let fails = lb_close(b, None)
+    lb_emit(b, LSIf(LVar(c, TBool), LBlock::{ stmts: [], tail: None }, fails, "", TUnit))
+    lb_emit(b, LSIf(LPure("Pion.DebugBuild", [], TBool), lb_close(b, None), LBlock::{ stmts: [], tail: None }, "", TUnit))
+    return
+  }
   match msg {
     EString(s, _) => lb_emit(b, LSAssert(lb_expr(b, cond), s, sp))
     _ => lb_ucall(b, "Pion.DebugAssert", l_avals(lb_exprs(b, [cond, msg])), sp)

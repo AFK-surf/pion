@@ -1,0 +1,3023 @@
+///| The Lean 4 emitter over the heap semantics (`lean/PionLean/Sem`, SPEC §3.5):
+///| every function of a package, from the IR that code generation starts from
+///| (`LFnDef` in `pir_mode`, before any optimization), one Lean definition each.
+///|
+///|   - A body is a `do` block of `PionM`, statement by statement: a `mut` local is
+///|     `let mut`, `loop` is `for _ in forever do`, and `break` / `continue` /
+///|     `return` are Lean's own.
+///|   - What an expression does to the heap is bound by `let r ← ..` lines before the
+///|     statement, in evaluation order; the rest is a pure term.
+///|   - A `mut` parameter is a local whose last value is returned after the result.
+///|   - Calls between mutually recursive functions go through the code table
+///|     (`callT`): `partial_fixpoint` does not scale to bodies of this size.
+
+///|
+/// What an item cannot say yet (each reason once) and the types it mentions.
+struct SmUse {
+  why : Array[String]
+  tys : Array[Int]
+}
+
+///|
+/// One function or constant to extract.
+struct SmItem {
+  key : String
+  pkg : Int
+  lean : String
+  type_params : Array[String]
+  lower : () -> Option[LFnDef]
+  use : SmUse
+  mut lfn : Option[LFnDef]
+  mut deps : Array[Int]
+  mut scc : Int
+  mut recursive : Bool
+  /// It and all it reaches have a Lean form.
+  mut closed : Bool
+  /// What keeps it from that when it is not in the item itself.
+  mut needs : String
+  /// A constant that is made once, before the program starts, by `.init`: every constant but those
+  /// whose value is written out (`sm_is_plain_const`). The name is the address that the value is
+  /// (`sm_is_cell`), or that of a cell with the value.
+  mut cell : Bool
+  /// It is marked `#verify`: its integer divisions and shifts check their operands.
+  checked : Bool
+  /// An `extern "C" fn` with a body: whether C may call it from any thread.
+  mut exported : Option[Bool]
+  /// Functions reached through values, so without needing their definitions first.
+  mut soft : Array[Int]
+  /// It is also a function value or the body of one: it has an entry in the code table.
+  mut coded : Bool
+  /// How many parameters are part of the function's value: those for the bounds and, of the
+  /// body of a closure, what it captured. Those of them that are variables both sides write
+  /// (their cells are captured).
+  captured : Int
+  boxed : Map[String, Ty]
+  /// The bounds `T : Trait`: a parameter each, before the others, for the implementation.
+  bounds : Array[LBound]
+}
+
+///|
+/// A struct (one variant) or an enum.
+struct SmType {
+  pkg : Int
+  lean : String
+  type_params : Array[String]
+  is_struct : Bool
+  /// A plain struct with a `mut` field: its values are addresses of cells.
+  is_obj : Bool
+  /// `==` compares fields.
+  derive_eq : Bool
+  variants : Array[(String, Array[String], Array[Ty])]
+  use : SmUse
+  mut scc : Int
+  mut closed : Bool
+}
+
+///|
+/// `impl trait_key for type` of package `pkg`.
+struct SmImpl {
+  pkg : String
+  /// Its name before those of its methods in the code table.
+  id : String
+  /// The names it has for the parameters of the type, and their bounds.
+  type_params : Array[String]
+  bounds : Array[LBound]
+  methods : Array[Int]
+}
+
+///|
+struct SmG {
+  inputs : Array[LlbcInput]
+  items : Array[SmItem]
+  idx : Map[String, Int]
+  types : Array[SmType]
+  type_idx : Map[String, Int]
+  lgs : Array[LG]
+  /// `trait|type` to its implementations: two packages that do not import each other may have one each.
+  impls : Map[String, Array[SmImpl]]
+  /// The C name of an `extern "C" fn` with a body to its key and whether it is `#any_thread`.
+  csyms : Map[String, (String, Bool)]
+}
+
+///|
+pub struct LeanSemPkg {
+  name : String
+  /// How many functions and constants the modules define.
+  items : Int
+  /// The type declarations, and the packages whose types they use.
+  types : String
+  type_deps : Array[String]
+  modules : Array[LeanSemModule]
+  /// The steps that make the constants which are not written out, in order.
+  inits : Array[String]
+  /// The functions that C can call by name (the `extern "C" fn`s with a body), and those of them
+  /// that it can call from any thread. `.export` tells the semantics of one.
+  exports : Array[String]
+  thread_exports : Array[String]
+  /// The packages that its files import, and those that they import and so on, and itself: those a
+  /// program starts with, in the order in which it makes their constants.
+  uses : Array[String]
+}
+
+///|
+/// A part of a package's definitions, small enough to be checked by itself.
+pub struct LeanSemModule {
+  content : String
+  /// The modules it uses: package and number.
+  deps : Array[(String, Int)]
+  /// The packages whose types it uses.
+  type_deps : Array[String]
+}
+
+///|
+pub struct LeanSemResult {
+  pkgs : Array[LeanSemPkg]
+  /// What has no Lean form, and why. Empty if that keeps nothing of the extracted packages out.
+  missing : Array[(String, String)]
+}
+
+///|
+/// The state of one body.
+struct SmX {
+  g : SmG
+  item : SmItem
+  /// The lines of the innermost buffer being written.
+  mut out : Array[String]
+  /// Locals that are assigned after they are declared.
+  muts : Map[String, Bool]
+  declared : Map[String, Bool]
+  used : Map[String, Bool]
+  mut next : Int
+  mut_params : Array[String]
+  ret_unit : Bool
+  /// Variables that live in a cell because a closure captures them and they are assigned.
+  boxed : Map[String, Ty]
+  vars : Map[String, Ty]
+  mut closures : Int
+}
+
+///|
+fn sm_no(x : SmX, why : String) -> String {
+  l_push_unique(x.item.use.why, why)
+  "?"
+}
+
+///|
+/// Names that mean something else in the output: library names it uses unqualified, and
+/// what Lean generates next to a type.
+fn sm_reserved() -> Array[String] {
+  [
+    "Px", "Pt", "PionLean", "Aeneas", "Pion", "Rt", "Str", "Addr", "Obj", "Arr", "Dict", "Flt", "Ptr", "Dyn", "Byte",
+    "Codec", "Val", "Expr", "PionM", "ClosVal", "I8", "I32", "I64", "U8", "U32", "U64", "Bool", "Char", "Unit", "Option",
+    "Sum", "List", "Nat", "Int", "String", "Type", "true", "false", "forever", "pure", "some", "none", "decide",
+    "unreachableM", "panicM", "ubM", "ubE", "liftVal", "callT", "callClos", "callImpl", "chooseM", "extT", "discard", "decodeM", "dField", "ClosId", "iShl", "iShr", "uShl", "uShr", "iDiv", "iRem", "uDiv",
+    "uRem", "rec", "recOn", "casesOn", "below", "brecOn", "noConfusion", "noConfusionType", "mk",
+    "toCtorIdx", "ctorIdx", "ctorElim", "ctorElimType", "sizeOf_spec", "ndrec", "ndrecOn", "ext", "ext_iff", "injEq", "inj", "code", "body", "init", "codes", "export", "exports", "threads", "start", "table",
+  ]
+}
+
+///|
+/// Reserved, or a name that a definition's own parts get: `fn0` is the first closure of a function.
+fn sm_is_reserved(n : String) -> Bool {
+  if str_arr_contains(sm_reserved(), n) { return true }
+  if n.length() < 3 || !n.starts_with("fn") { return false }
+  for i in 2..<n.length() {
+    let c = str_code_at(n, i)
+    if c < 48 || c > 57 { return false }
+  }
+  true
+}
+
+///|
+/// `n` in Lean. Different names stay different: a reserved one gets a `_`, and so does one that
+/// is reserved but for the `_`s at its end.
+fn sm_name(n : String) -> String {
+  let mut stem = n.length()
+  while stem > 0 && str_code_at(n, stem - 1) == 95 { stem = stem - 1 }
+  if sm_is_reserved(slice_str(n, 0, stem)) { return n + "_" }
+  let mut plain = n.length() > 0
+  for i in 0..<n.length() {
+    let c = str_code_at(n, i)
+    let letter = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+    if !letter && (i == 0 || c < 48 || c > 57) { plain = false }
+  }
+  if plain { lean_ident(n) } else { "«" + n + "»" }
+}
+
+///|
+/// Type parameter `n`. No name of the program or of the output ends in `'`, so none hides it.
+fn sm_tparam(n : String) -> String {
+  let s = sm_name(n)
+  if s.ends_with("»") { "«" + n + "'»" } else { s + "'" }
+}
+
+///|
+fn sm_path(parts : Array[String]) -> String {
+  let sb = StringBuilder()
+  for p in parts {
+    for q in p.split("::") {
+      if sb.length() > 0 { sb.write_string(".") }
+      sb.write_string(sm_name(q))
+    }
+  }
+  sb.to_string()
+}
+
+///|
+/// The namespace of what `Px` has of package `name`.
+pub fn lean_sem_ns(name : String) -> String { "Px." + sm_path([name]) }
+
+///|
+/// The name of the module that a package's files are under, as `import` takes it: a file's name can be
+/// `two words.pion`.
+pub fn lean_sem_module(name : String) -> String {
+  let m = lean_module_name(name)
+  for i in 0..<m.length() {
+    let c = str_code_at(m, i)
+    if !((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || (c >= 48 && c <= 57)) { return "«" + m + "»" }
+  }
+  m
+}
+
+///|
+/// The type item of `pkg::Name`.
+fn sm_type(g : SmG, n : String) -> Option[Int] {
+  if g.type_idx.get(n) is Some(i) { return Some(i) }
+  let q = split_qual_name(n)
+  let mut pi = 0
+  while pi < g.inputs.length() && g.inputs[pi].name != q.prefix { pi = pi + 1 }
+  if pi == g.inputs.length() { return None }
+  let tc = g.inputs[pi].tc
+  let vs : Array[(String, Array[String], Array[Ty])] = []
+  let gq = fn(ts : Array[Ty]) -> Array[Ty] {
+    let out : Array[Ty] = []
+    for t in ts { out.push(l_gq_ty(q.prefix, t)) }
+    out
+  }
+  let mut is_struct = true
+  let mut is_obj = false
+  let mut derive_eq = false
+  let mut tps : Array[String] = []
+  if tc.structs.get(q.name) is Some(si) {
+    is_obj = !si.decl.is_val && si.field_muts.contains(true)
+    derive_eq = si.decl.derive_eq
+    tps = si.decl.type_params
+    vs.push(("mk", si.field_names, gq(si.field_tys)))
+  } else if tc.enums.get(q.name) is Some(ei) {
+    is_struct = false
+    derive_eq = ei.decl.derive_eq
+    tps = ei.decl.type_params
+    for v in ei.variants { vs.push((v.name, [], gq(v.field_tys))) }
+  } else {
+    return None
+  }
+  let i = g.types.length()
+  g.type_idx.set(n, i)
+  g.types.push(SmType::{
+    pkg: pi, lean: "Pt." + sm_path([q.prefix, q.name]), type_params: tps, is_struct: is_struct, is_obj: is_obj,
+    derive_eq: derive_eq, variants: vs, use: SmUse::{ why: [], tys: [] }, scc: -1, closed: false,
+  })
+  Some(i)
+}
+
+///|
+fn sm_ty(x : SmX, t : Ty) -> String { sm_ty_in(x.g, x.item.use, t, false) }
+
+///|
+/// `t` in Lean. In a type declaration (`decl`) an address does not say what it points to.
+fn sm_ty_in(g : SmG, u : SmUse, t : Ty, decl : Bool) -> String {
+  match t {
+    TInt => "I32"
+    TInt64 => "I64"
+    TUInt => "U32"
+    TUInt64 => "U64"
+    TByte => "U8"
+    TInt8 => "I8"
+    TBool => "Bool"
+    TChar => "Char"
+    TDouble => "Pion.Double"
+    TFloat => "Flt"
+    TString | TStrView => "Str"
+    TUnit | TNever | TWorld => "Unit"
+    TPtr => "Ptr"
+    TBytesView => "Rt.BytesView"
+    TFn(_, _) => "ClosVal"
+    TDynTrait(_) => "Dyn"
+    TOption(e) => "(Option " + sm_ty_in(g, u, e, decl) + ")"
+    TResult(a, b) => "(Sum " + sm_ty_in(g, u, a, decl) + " " + sm_ty_in(g, u, b, decl) + ")"
+    TTuple(es) => "(" + sm_join(sm_map(es, fn(e) { sm_ty_in(g, u, e, decl) }), " × ") + ")"
+    TImmArray(e) => "(List " + sm_ty_in(g, u, e, decl) + ")"
+    TImmBytes | TImmBytesView => "(List U8)"
+    TArray(e) | TFixedArray(e) => if decl { "Addr" } else { "(Arr " + sm_ty_in(g, u, e, false) + ")" }
+    TMap(k, v) => if decl { "Addr" } else { "(Dict " + sm_ty_in(g, u, k, false) + " " + sm_ty_in(g, u, v, false) + ")" }
+    TStringBuilder | TBytes | TAtomicInt | TMutex(_) | TChannel(_) | TStrong(_) | TWeak(_) | TScope => "Addr"
+    TParam(n) => sm_tparam(n)
+    TStruct(n, args) | TEnum(n, args) =>
+      match sm_type(g, n) {
+        Some(i) => {
+          if g.types[i].is_obj {
+            if decl { return "Addr" }
+            return "(Obj " + sm_named_ty(g, u, i, args, false) + ")"
+          }
+          sm_named_ty(g, u, i, args, decl)
+        }
+        None => { l_push_unique(u.why, "type unknown: " + n); "?" }
+      }
+    // Nothing says it, as of the error side of an `Ok`, so that no value is there; `Widen` gives
+    // each use of it the type that this one wants.
+    TError => "Rt.Nothing"
+  }
+}
+
+///|
+/// The struct or enum itself (what the cell holds, for one that lives in a cell).
+fn sm_named_ty(g : SmG, u : SmUse, i : Int, args : Array[Ty], decl : Bool) -> String {
+  if !u.tys.contains(i) { u.tys.push(i) }
+  if args.length() == 0 { return g.types[i].lean }
+  "(" + g.types[i].lean + " " + sm_join(sm_map(args, fn(a) { sm_ty_in(g, u, a, decl) }), " ") + ")"
+}
+
+///|
+fn sm_struct_ty(x : SmX, t : Ty) -> Option[(Int, String)] {
+  match t {
+    TStruct(n, args) | TEnum(n, args) =>
+      match sm_type(x.g, n) { Some(i) => Some((i, sm_named_ty(x.g, x.item.use, i, args, false))); None => None }
+    _ => None
+  }
+}
+
+///|
+/// Whether `ok` holds for `t` and, through values, for all it is made of. No for a type whose
+/// parts are ever larger instances of it (`Nest[(T, T)]` in `Nest[T]`).
+fn sm_all(g : SmG, t : Ty, seen : Array[String], ok : (Ty, Option[Int]) -> Bool) -> Bool {
+  let each = fn(ts : Array[Ty]) -> Bool {
+    for e in ts { if !sm_all(g, e, seen, ok) { return false } }
+    true
+  }
+  match t {
+    TOption(e) | TImmArray(e) => ok(t, None) && sm_all(g, e, seen, ok)
+    TResult(a, b) => ok(t, None) && each([a, b])
+    TTuple(es) => ok(t, None) && each(es)
+    TStruct(n, args) | TEnum(n, args) =>
+      match sm_type(g, n) {
+        Some(i) => {
+          if !ok(t, Some(i)) { return false }
+          if g.types[i].is_obj { return each(args) }
+          let id = ty_to_string(t)
+          if seen.contains(id) { return true }
+          if id.length() > 4096 { return false }
+          seen.push(id)
+          let sub = make_subst(g.types[i].type_params, args)
+          for v in g.types[i].variants { for f in v.2 { if !each([subst_ty(f, sub)]) { return false } } }
+          true
+        }
+        None => false
+      }
+    _ => ok(t, None)
+  }
+}
+
+///|
+fn sm_ty_kind(t : Ty) -> String {
+  match t {
+    TStruct(_, _) => "struct"
+    TEnum(_, _) => "enum"
+    TFn(_, _) => "closure"
+    TArray(_) => "Array"
+    TFixedArray(_) => "FixedArray"
+    TImmArray(_) => "ImmArray"
+    TMap(_, _) => "Map"
+    TChannel(_) => "Channel"
+    TMutex(_) => "Mutex"
+    TStrong(_) => "Strong"
+    TWeak(_) => "Weak"
+    TDynTrait(_) => "dyn"
+    TError => "unknown"
+    _ => ty_to_string(t)
+  }
+}
+
+///|
+fn sm_map[T](xs : Array[T], f : (T) -> String) -> Array[String] {
+  let out : Array[String] = []
+  for x in xs { out.push(f(x)) }
+  out
+}
+
+///|
+fn sm_join(xs : Array[String], sep : String) -> String {
+  let sb = StringBuilder()
+  for i, s in xs {
+    if i > 0 { sb.write_string(sep) }
+    sb.write_string(s)
+  }
+  sb.to_string()
+}
+
+///|
+/// An enum without payloads, which has `<`, and `==` even when it does not derive `Eq`.
+fn sm_is_unit_enum(t : SmType) -> Bool {
+  if t.is_struct { return false }
+  for v in t.variants { if v.2.length() > 0 { return false } }
+  true
+}
+
+///|
+/// `==` on `t` is equality of its values. A part that has no type has no values either.
+fn sm_plain_eq(g : SmG, t : Ty) -> Bool {
+  sm_all(g, t, [], fn(e, i) {
+    match e {
+      TInt | TInt64 | TUInt | TUInt64 | TByte | TInt8 | TBool | TChar | TUnit | TString | TStrView | TImmBytes | TImmBytesView | TOption(_) | TTuple(_) | TImmArray(_) | TError => true
+      TStruct(_, _) | TEnum(_, _) => match i { Some(k) => (g.types[k].derive_eq || sm_is_unit_enum(g.types[k]) && !g.impls.contains(sm_eq_trait() + "|" + l_target_gname(e))) && !g.types[k].is_obj; None => false }
+      TParam(_) => false
+      _ => false
+    }
+  })
+}
+
+///|
+/// Conversions and bit operations on scalars that `PionLean/Basic.lean` defines as total functions.
+fn sm_pure_fns() -> Array[String] {
+  [
+    "Pion.I32.abs", "Pion.I32.lnot", "Pion.I32.rotate_left", "Pion.I32.rotate_right", "Pion.I32.to_int",
+    "Pion.I32.to_int64", "Pion.I32.to_uint", "Pion.I32.reinterpret_as_uint", "Pion.I32.to_byte",
+    "Pion.I64.abs", "Pion.I64.lnot", "Pion.I64.rotate_left", "Pion.I64.rotate_right", "Pion.I64.to_int",
+    "Pion.I64.to_int64", "Pion.I64.to_uint64", "Pion.I64.reinterpret_as_uint64",
+    "Pion.U32.to_int", "Pion.U32.reinterpret_as_int", "Pion.U32.to_uint", "Pion.U32.to_int64",
+    "Pion.U32.to_uint64", "Pion.U32.lnot", "Pion.U32.rotate_left", "Pion.U32.rotate_right",
+    "Pion.U64.to_int", "Pion.U64.to_uint", "Pion.U64.to_int64", "Pion.U64.reinterpret_as_int64",
+    "Pion.U64.to_uint64", "Pion.U64.lnot", "Pion.U64.rotate_left", "Pion.U64.rotate_right", "Pion.U64.mul_hi",
+    "Pion.U8.to_int", "Pion.U8.to_int64", "Pion.I8.abs", "Pion.I8.to_int8", "Pion.I8.to_int",
+    "Pion.I8.to_int64", "Pion.I8.to_uint", "Pion.I8.to_uint64", "Pion.I8.to_byte",
+  ]
+}
+
+///|
+fn sm_fresh(x : SmX) -> String {
+  let mut n = "r" + x.next.to_string()
+  x.next = x.next + 1
+  while x.used.contains(n) {
+    n = "r" + x.next.to_string()
+    x.next = x.next + 1
+  }
+  n
+}
+
+///|
+/// Writes into a buffer of its own what `f` writes, and returns it with `f`'s result.
+fn sm_sub(x : SmX, f : () -> String) -> (Array[String], String) {
+  let saved = x.out
+  x.out = []
+  let v = f()
+  let lines = x.out
+  x.out = saved
+  (lines, v)
+}
+
+///|
+/// `if c then a else b` where evaluating `a` or `b` may take steps.
+fn sm_ite(x : SmX, ind : Int, c : String, a : (Int) -> String, b : (Int) -> String, t : Ty) -> String {
+  let (la, va) = sm_sub(x, fn() { a(ind + 2) })
+  let (lb, vb) = sm_sub(x, fn() { b(ind + 2) })
+  if la.length() == 0 && lb.length() == 0 { return "(if " + c + " then " + va + " else " + vb + ")" }
+  let r = sm_fresh(x)
+  ln_line(x.out, ind, "let " + r + " : " + sm_ty(x, t) + " ← if " + c + " then do")
+  x.out.extend(la)
+  ln_line(x.out, ind + 2, "pure " + va)
+  ln_line(x.out, ind + 1, "else do")
+  x.out.extend(lb)
+  ln_line(x.out, ind + 2, "pure " + vb)
+  r
+}
+
+///|
+fn sm_args(x : SmX, ind : Int, es : Array[LExpr]) -> String {
+  let sb = StringBuilder()
+  for e in es {
+    sb.write_string(" ")
+    sb.write_string(sm_expr(x, ind, e))
+  }
+  sb.to_string()
+}
+
+///|
+/// Binds the step `v` of type `t` and returns the variable.
+fn sm_step(x : SmX, ind : Int, t : Ty, v : String) -> String {
+  let r = sm_fresh(x)
+  ln_line(x.out, ind, "let " + r + " : " + sm_ty(x, t) + " ← " + v)
+  r
+}
+
+///|
+fn sm_str_lit(s : String) -> String {
+  if str_is_valid_utf8(s) { return "(Str.lit " + lean_string_lit(s) + ")" }
+  let bs : Array[String] = []
+  for i in 0..<s.length() { bs.push(str_code_at(s, i).to_string() + "#u8") }
+  "(Str.mk [" + sm_join(bs, ", ") + "])"
+}
+
+///|
+/// Text that is `v` as a `Double` is `v as Float` as a `Float`: `v` is not where that rounds to even
+/// (halfway between two of them) and no number below the normal ones.
+fn sm_rounds_once(v : Double) -> Bool {
+  v == 0.0 || (v as Float).to_double() == v || (v.abs() > 1.2e-38 && (v.to_bits() & 0x1FFFFFFFL) != 0x10000000L)
+}
+
+///|
+/// The value of `e` as a Lean term that needs no parentheses around it.
+fn sm_expr(x : SmX, ind : Int, e : LExpr) -> String {
+  match e {
+    LVar(n, t) => sm_var(x, ind, n, t)
+    LLit(kind, text, t) =>
+      match t {
+        TBool => text
+        TInt | TInt64 | TUInt | TUInt64 | TByte | TInt8 | TChar => ln_lit(kind, text, t)
+        TString => sm_str_lit(text)
+        TDouble =>
+          match text.replace("_", "").to_double() {
+            Some(v) => "(Pion.Double.from_bits " + ln_lit("int64", v.to_bits().to_string(), TInt64) + ")"
+            None => sm_no(x, "literal Double")
+          }
+        TFloat if text.replace("_", "").trim("f").to_double() is Some(v) && sm_rounds_once(v) => "(Flt.mk ⟨" + (v as Float).reinterpret_as_uint().to_string() + "#32⟩)"
+        TFloat => "(Rt.prim Flt \"literal(String) -> Float\" [Codec.encode " + sm_str_lit(text.replace("_", "").trim("f")) + "])"
+        TUnit | TNever => "()"
+        _ => sm_no(x, "literal " + kind + " " + text + " " + ty_to_string(t) + " in " + x.item.key)
+      }
+    LBin(op, a, b, t) => sm_bin(x, ind, op, a, b, t)
+    LUn(op, a, t) => {
+      let v = sm_expr(x, ind, a)
+      if op == "!" {
+        "(!" + v + ")"
+      } else if op == "-" && t is TByte {
+        "(Pion.U8.sub 0#u8 " + v + ")"
+      } else if op == "-" && l_is_int_ty(t) {
+        "(" + l_scalar_ns(t) + ".neg " + v + ")"
+      } else if op == "-" && (match t { TDouble | TFloat => true; _ => false }) {
+        (if t is TDouble { "(Rt.dNeg " } else { "(Rt.fNeg " }) + v + ")"
+      } else {
+        sm_no(x, "operator " + op + " " + sm_ty_kind(t) + " " + ty_to_string(t) + " in " + x.item.key)
+      }
+    }
+    LTupleGet(a, i, TTuple(es)) => ln_tuple_get(sm_expr(x, ind, a), i, es.length())
+    LField(o, f, st, _) => sm_field(x, ind, sm_expr(x, ind, o), f, st)
+    LStruct(_, vals, t) =>
+      match sm_struct_ty(x, t) {
+        Some((i, ty)) => {
+          let v = "(" + x.g.types[i].lean + ".mk" + sm_args(x, ind, vals) + " : " + ty + ")"
+          if x.g.types[i].is_obj { sm_step(x, ind, t, "Rt.alloc " + ty + " " + v) } else { v }
+        }
+        None => sm_no(x, "type unknown: struct " + sm_ty_kind(t))
+      }
+    LCtor("Option", v, args, t) =>
+      if v == "Some" { "(some" + sm_args(x, ind, args) + " : " + sm_ty(x, t) + ")" } else { "(none : " + sm_ty(x, t) + ")" }
+    LCtor("Result", v, args, t) =>
+      "(" + (if v == "Ok" { "Sum.inl" } else { "Sum.inr" }) + (if args.length() == 0 { " ()" } else { sm_args(x, ind, args) }) + " : " + sm_ty(x, t) + ")"
+    LCtor(_, v, args, t) =>
+      match sm_struct_ty(x, t) {
+        Some((i, ty)) => "(" + x.g.types[i].lean + "." + sm_name(v) + sm_args(x, ind, args) + " : " + ty + ")"
+        None => sm_no(x, "type unknown: enum " + sm_ty_kind(t))
+      }
+    LTuple(es, _) => "(" + sm_join(sm_map(es, fn(a) { sm_expr(x, ind, a) }), ", ") + ")"
+    LArrayLit(es, t) => {
+      let et = sm_ty(x, l_elem_ty(t))
+      let v = "[" + sm_join(sm_map(es, fn(a) { sm_expr(x, ind, a) }), ", ") + "]"
+      match t {
+        TImmArray(_) => "(" + v + " : List " + et + ")"
+        TArray(_) | TFixedArray(_) => sm_step(x, ind, t, "Rt.Array.lit " + et + " " + v)
+        _ => sm_no(x, "literal [..] of type " + ty_to_string(t) + " in " + x.item.key)
+      }
+    }
+    LPure(f, args, _) if starts_with_str(f, "Pion.Dyn.box:") => {
+      let v = args[0]
+      let o = sm_expr(x, ind, v)
+      "(Dyn.mk " + sm_impl(x, slice_str(f, 13, f.length()), l_expr_ty(v), x.item.type_params.length() == 0) + " (Codec.encode " + o + "))"
+    }
+    LPure(f, args, t) => {
+      let vs = sm_map(args, fn(a) { sm_expr(x, ind, a) })
+      match sm_builtin(x, ind, f, vs, sm_map_ty(args), t) {
+        Some((v, step)) => if step { sm_step(x, ind, t, v) } else { "(" + v + ")" }
+        None => sm_no(x, f)
+      }
+    }
+    LIte(c, a, b, t) =>
+      sm_ite(x, ind, sm_expr(x, ind, c), fn(i) { sm_expr(x, i, a) }, fn(i) { sm_expr(x, i, b) }, t)
+    LConstRef(key, t) =>
+      if sm_is_cell(x.g, t) {
+        sm_ref(x, key)
+      } else if x.g.idx.get(key) is Some(i) && !x.g.items[i].cell {
+        sm_step(x, ind, t, sm_ref(x, key))
+      } else {
+        sm_step(x, ind, t, "Rt.load " + sm_ty(x, t) + " " + sm_ref(x, key))
+      }
+    LTupleGet(a, _, _) => sm_no(x, "type unknown: tuple " + sm_ty_kind(l_expr_ty(a)))
+    LClosure(ps, ret, caps, body, _, _) => sm_closure(x, ps, ret, caps, body)
+    LFnRef(key, _, t) => {
+      let mut env : Array[String] = []
+      if x.g.idx.get(key) is Some(i) && x.g.items[i].bounds.length() > 0 && x.g.items[i].lower() is Some(f) {
+        let sub : Map[String, Ty] = Map([])
+        unify_tparams(TFn(sm_param_tys(f), f.ret_ty), t, sub)
+        let args : Array[Ty] = []
+        for p in x.g.items[i].type_params { args.push(match sub.get(p) { Some(a) => a; None => TUnit }) }
+        env = sm_dicts(x, x.g.items[i].bounds, x.g.items[i].type_params, args)
+      }
+      sm_code_of(x, key, env)
+    }
+  }
+}
+
+///|
+/// What C must keep to when it calls a function of this type, and gets back from it.
+fn sm_fn_shape(x : SmX, ps : Array[Ty], ret : Ty) -> Option[String] {
+  let oks : Array[String] = []
+  for p in ps { if p is TFn(qs, r) && sm_flat(x.g, TTuple([r, TTuple(qs)])) { oks.push("Rt.handleOk") } else if sm_flat(x.g, p) { oks.push("Codec.retOk " + sm_ty(x, p)) } else { return None } }
+  if sm_flat(x.g, ret) { Some("[" + sm_join(oks, ", ") + "] (Codec.retOk " + sm_ty(x, ret) + ")") } else { None }
+}
+
+///|
+/// How C may call `f`: the shape of its parameters and result, and which parameters are functions.
+fn sm_c_entry(x : SmX, f : LFnDef) -> Option[String] {
+  match sm_fn_shape(x, sm_param_tys(f), f.ret_ty) {
+    Some(sh) => Some(sh + " " + sm_map_ty_bool(sm_param_tys(f), fn(t) { t is TFn(_, _) }))
+    None => None
+  }
+}
+
+///|
+fn sm_map_ty_bool(ts : Array[Ty], f : (Ty) -> Bool) -> String {
+  let out : Array[String] = []
+  for t in ts { out.push(if f(t) { "true" } else { "false" }) }
+  "[" + sm_join(out, ", ") + "]"
+}
+
+///|
+fn sm_fn_params(t : Ty) -> Array[Ty] { match t { TFn(ps, _) => ps; _ => [] } }
+
+///|
+fn sm_param_tys(f : LFnDef) -> Array[Ty] {
+  let out : Array[Ty] = []
+  for p in f.params { out.push(p.ty) }
+  out
+}
+
+///|
+fn sm_var(x : SmX, ind : Int, n : String, t : Ty) -> String {
+  if x.boxed.contains(n) { sm_step(x, ind, t, "Rt.load " + sm_ty(x, t) + " " + sm_name(n)) } else { sm_name(n) }
+}
+
+///|
+/// `t` with the parts that are not known taken from `u`.
+fn sm_fill(t : Ty, u : Ty) -> Ty {
+  match (t, u) {
+    (TError, _) => u
+    (TOption(a), TOption(b)) => TOption(sm_fill(a, b))
+    (TArray(a), TArray(b)) => TArray(sm_fill(a, b))
+    (TFixedArray(a), TFixedArray(b)) => TFixedArray(sm_fill(a, b))
+    (TImmArray(a), TImmArray(b)) => TImmArray(sm_fill(a, b))
+    (TResult(a, c), TResult(b, d)) => TResult(sm_fill(a, b), sm_fill(c, d))
+    (TMap(a, c), TMap(b, d)) => TMap(sm_fill(a, b), sm_fill(c, d))
+    (TTuple(a), TTuple(b)) if a.length() == b.length() => { let out : Array[Ty] = []; for i, e in a { out.push(sm_fill(e, b[i])) }; TTuple(out) }
+    _ => t
+  }
+}
+
+///|
+/// The result type `t` of `b` with what the values that it returns say of it.
+fn sm_ret_ty(b : LBlock, t : Ty) -> Ty {
+  if !ty_has_unresolved(t) { return t }
+  let mut t = t
+  for s in b.stmts {
+    match s {
+      LSReturn(e) => t = sm_fill(t, l_expr_ty(e))
+      LSIf(_, a, c, _, _) => { t = sm_ret_ty(a, t); t = sm_ret_ty(c, t) }
+      LSMatch(_, _, arms, _, _) => { for arm in arms { t = sm_ret_ty(arm.body, t) } }
+      LSLoop(c) => t = sm_ret_ty(c, t)
+      _ => ()
+    }
+  }
+  if b.tail is Some(e) { sm_fill(t, l_expr_ty(e)) } else { t }
+}
+
+///|
+/// A closure is the name of its code and what it captured. The code is an item of its own.
+fn sm_closure(x : SmX, params : Array[(String, Ty)], ret : Ty, caps : Array[(String, Ty)], body : LBlock) -> String {
+  let key = x.item.key + "#" + x.closures.to_string()
+  let lean = x.item.lean + ".fn" + x.closures.to_string()
+  x.closures = x.closures + 1
+  if !x.g.idx.contains(key) {
+    let ps : Array[LParam] = []
+    let boxed : Map[String, Ty] = Map([])
+    for c in caps {
+      ps.push(LParam::{ name: c.0, ty: c.1, is_mut: false })
+      if x.boxed.get(c.0) is Some(t) { boxed.set(c.0, t) }
+    }
+    for p in params { ps.push(LParam::{ name: p.0, ty: p.1, is_mut: false }) }
+    let f = LFnDef::{
+      key: key, pkg: "", lean_name: "", type_params: x.item.type_params, bounds: [], eq_tparams: [], params: ps, ret_ty: sm_ret_ty(body, ret),
+      body: body, var_tys: x.vars, var_spans: Map([]), callees: [], has_debug_assert: false,
+    }
+    sm_add(x.g, key, x.item.pkg, lean, x.item.type_params, x.item.bounds, false, caps.length(), boxed, fn() { Some(f) })
+  }
+  let env : Array[String] = []
+  for b in x.item.bounds { env.push("Rt.dict " + sm_dict_name(b.tparam, b.trait_key)) }
+  for c in caps { env.push("Codec.encode " + sm_name(c.0)) }
+  sm_code_of(x, key, env)
+}
+
+///|
+fn sm_dict_name(tp : String, tk : String) -> String { "«" + tp + " : " + tk + "»" }
+
+///|
+/// The implementation of `tk` for `t`: the name before those of its methods in the code table,
+/// and the implementations that it needs itself for the parameters of `t`.
+fn sm_dict(x : SmX, tk : String, t : Ty) -> String {
+  match t {
+    TParam(tp) => {
+      for b in x.item.bounds { if b.tparam == tp && b.trait_key == tk { return sm_dict_name(tp, tk) } }
+      sm_no(x, "the bound `" + tp + " : " + tk + "`, which " + x.item.key + " needs and does not state")
+    }
+    _ if tk == sm_eq_trait() => sm_eq_impl(x, t)
+    _ => sm_impl(x, tk, t, false)
+  }
+}
+
+///|
+/// The implementation of `tk` for `t`, whose methods are all called by name from now on. Of several
+/// it is the one that this package sees (`here`). Where a generic function gets it or asks for it
+/// there is no such answer: one compiled instance serves every package that uses it.
+fn sm_impl(x : SmX, tk : String, t : Ty, here : Bool) -> String {
+  let key = tk + "|" + l_target_gname(t)
+  let all = x.g.impls.get(key).unwrap_or([])
+  let tc = x.g.inputs[x.item.pkg].tc
+  let sees = if all.length() == 1 { all[0].pkg } else {
+    match tc.impls.get(l_local_name(tc.pkg_name, tk) + "::" + l_local_name(tc.pkg_name, l_target_gname(t))) { Some(ii) if here => ii.pkg_name; _ => "" }
+  }
+  for im in all {
+    if im.pkg != sees { continue }
+    let args = match t { TStruct(_, args) | TEnum(_, args) => args; _ => [] }
+    for i in im.methods {
+      x.g.items[i].coded = true
+      if !x.item.soft.contains(i) { x.item.soft.push(i) }
+    }
+    return "(ClosVal.mk " + lean_string_lit(im.id) + " [" + sm_join(sm_dicts(x, im.bounds, im.type_params, args), ", ") + "])"
+  }
+  if all.length() < 2 { return sm_no(x, "implementation " + key + " of " + ty_to_string(t)) }
+  sm_no(x, "a type parameter, or a trait object in a generic function, for which `" + tk + "` of " + ty_to_string(t) + " is wanted: " + sm_join(sm_map_impl(all), " and ") + " each implement it")
+}
+
+///|
+fn sm_map_impl(ims : Array[SmImpl]) -> Array[String] {
+  let out : Array[String] = []
+  for im in ims { out.push("`" + im.pkg + "`") }
+  out
+}
+
+///|
+/// The parameters of `bounds`, each once, and the types they are.
+fn sm_bound_params(bounds : Array[LBound]) -> Array[String] {
+  let out : Array[String] = []
+  for b in bounds { l_push_unique(out, b.tparam) }
+  out
+}
+
+///|
+fn sm_bound_tys(bounds : Array[LBound]) -> Array[Ty] {
+  let out : Array[Ty] = []
+  for p in sm_bound_params(bounds) { out.push(TParam(p)) }
+  out
+}
+
+///|
+/// The implementations for `bounds` when the type parameters `tps` are `args`, encoded.
+fn sm_dicts(x : SmX, bounds : Array[LBound], tps : Array[String], args : Array[Ty]) -> Array[String] {
+  let out : Array[String] = []
+  for b in bounds {
+    for j, p in tps { if p == b.tparam && j < args.length() { out.push("Rt.dict " + sm_dict(x, b.trait_key, args[j])) } }
+  }
+  out
+}
+
+///|
+/// The type of a call's result when `outs` come back with it.
+fn sm_out_ty(x : SmX, t : Ty, outs : Array[Ty]) -> String {
+  let ts : Array[String] = []
+  match t { TUnit | TNever => (); _ => ts.push(sm_ty(x, t)) }
+  for o in outs { ts.push(sm_ty(x, o)) }
+  if ts.length() == 0 { "Unit" } else { "(" + sm_join(ts, " × ") + ")" }
+}
+
+///|
+/// The function value with the code of item `key`.
+fn sm_code_of(x : SmX, key : String, env : Array[String]) -> String {
+  match x.g.idx.get(key) {
+    Some(i) => {
+      x.g.items[i].coded = true
+      if !x.item.soft.contains(i) { x.item.soft.push(i) }
+      "(ClosVal.mk " + lean_string_lit(key) + " [" + sm_join(env, ", ") + "])"
+    }
+    None => sm_no(x, if starts_with_str(key, "extern:") { "extern function value" } else { "function value " + sm_key_kind(key) })
+  }
+}
+
+///|
+fn sm_map_ty(es : Array[LExpr]) -> Array[Ty] {
+  let out : Array[Ty] = []
+  for e in es { out.push(l_expr_ty(e)) }
+  out
+}
+
+///|
+/// Field `f` of `o`, a value of struct type `st`.
+fn sm_field(x : SmX, ind : Int, o : String, f : String, st : Ty) -> String {
+  match sm_struct_ty(x, st) {
+    Some((i, ty)) => {
+      if !x.g.types[i].is_obj { return o + "." + sm_name(f) }
+      let r = sm_fresh(x)
+      ln_line(x.out, ind, "let " + r + " ← Rt.load " + ty + " " + o)
+      r + "." + sm_name(f)
+    }
+    None => sm_no(x, "type unknown: field " + f + " of " + sm_ty_kind(st))
+  }
+}
+
+///|
+/// `n.path := v`: written into the last cell on the way, or else into the variable.
+fn sm_set_field(x : SmX, ind : Int, n : String, path : Array[String], tys : Array[Ty], v : String) -> Unit {
+  let mut cell = -1
+  for k, t in tys {
+    if sm_struct_ty(x, t) is Some((i, _)) && x.g.types[i].is_obj { cell = k }
+  }
+  let root = if tys.length() > 0 { sm_var(x, ind, n, tys[0]) } else { sm_name(n) }
+  let mut o = root
+  for k in 0..<cell { o = sm_field(x, ind, o, path[k], tys[k]) }
+  let mut whole = o
+  let mut ty = ""
+  if cell >= 0 && sm_struct_ty(x, tys[cell]) is Some((_, t)) {
+    ty = t
+    whole = sm_fresh(x)
+    ln_line(x.out, ind, "let " + whole + " ← Rt.load " + ty + " " + o)
+  }
+  let from = if cell >= 0 { cell } else { 0 }
+  let parts : Array[String] = []
+  for k in from..<path.length() { parts.push(sm_name(path[k])) }
+  let new = "{ " + whole + " with " + sm_join(parts, ".") + " := " + v + " }"
+  if cell >= 0 { ln_line(x.out, ind, "Rt.store " + ty + " " + o + " " + new) } else { sm_bind(x, ind, n, tys[0], false, new) }
+}
+
+///|
+/// A value of `t` has no identity: two evaluations of one constant cannot be told apart.
+fn sm_by_value(g : SmG, t : Ty) -> Bool {
+  sm_all(g, t, [], fn(e, i) {
+    match e {
+      TArray(_) | TFixedArray(_) | TMap(_, _) | TStringBuilder | TBytes | TAtomicInt | TMutex(_) | TChannel(_) | TStrong(_) | TWeak(_) | TPtr | TScope
+      | TFn(_, _) | TDynTrait(_) | TBytesView | TParam(_) | TError => false
+      TStruct(_, _) => match i { Some(k) => !g.types[k].is_obj; None => false }
+      _ => true
+    }
+  })
+}
+
+///|
+/// A value of `t` may be, or have in it, a function.
+fn sm_has_fn(g : SmG, t : Ty) -> Bool {
+  !sm_all(g, t, [], fn(e, _) { match e { TFn(_, _) | TDynTrait(_) | TParam(_) => false; _ => true } })
+}
+
+///|
+/// Says of each constant whether it is made once and kept, or written out where it is used.
+fn sm_const_cells(g : SmG) -> Unit {
+  let plain : Map[Int, Bool] = Map([])
+  for i in 0..<g.items.length() {
+    if g.items[i].key.starts_with("const:") { g.items[i].cell = !sm_is_plain_const(g, i, plain) }
+  }
+}
+
+///|
+/// Constant `i` is made of literals: computing it takes no step, cannot fail and reads nothing that
+/// changes, so it does not matter when that is done, nor how often.
+fn sm_is_plain_const(g : SmG, i : Int, seen : Map[Int, Bool]) -> Bool {
+  if seen.get(i) is Some(r) { return r }
+  seen.set(i, false)
+  let it = g.items[i]
+  it.lfn = it.lower()
+  let lfn = match it.lfn { Some(f) => f; None => return false }
+  let ex = fn(e : LExpr) -> Bool { sm_is_plain_expr(g, e, seen) }
+  let mut ok = sm_by_value(g, lfn.ret_ty)
+  for s in lfn.body.stmts {
+    let r = match s {
+      LSLet(_, _, e) => ex(e)
+      LSCall(_, _, CBuiltin(b), args, _, _, _) => {
+        let mut plain = b.contains(".sh")
+        for a in args { plain = plain && (match a { AVal(e) => ex(e); AMut(_) => false }) }
+        plain
+      }
+      _ => false
+    }
+    ok = ok && r
+  }
+  ok = ok && (match lfn.body.tail { Some(e) => ex(e); None => false })
+  seen.set(i, ok)
+  ok
+}
+
+///|
+fn sm_is_plain_expr(g : SmG, e : LExpr, seen : Map[Int, Bool]) -> Bool {
+  let all = fn(es : Array[LExpr]) -> Bool {
+    for x in es { if !sm_is_plain_expr(g, x, seen) { return false } }
+    true
+  }
+  match e {
+    LVar(_, _) | LLit(_, _, _) => true
+    LBin(op, a, b, _) => {
+      let t = l_expr_ty(a)
+      (if op == "==" || op == "!=" { sm_plain_eq(g, t) } else { !(t is TString && op == "+") }) && all([a, b])
+    }
+    LUn(_, a, _) | LTupleGet(a, _, _) => all([a])
+    LTuple(es, _) | LCtor(_, _, es, _) => all(es)
+    LArrayLit(es, TImmArray(_)) => all(es)
+    LStruct(_, es, t) | LField(_, _, t, _) if sm_is_cell(g, t) => false
+    LStruct(_, es, _) => all(es)
+    LField(a, _, _, _) => all([a])
+    LIte(c, a, b, _) => all([c, a, b])
+    LPure(f, es, _) => (f == "Pion.Embed" || f == "Pion.Cast" || str_arr_contains(sm_pure_fns(), f) || f.ends_with(".from_bits") || f == "Pion.ImmBytes.from_string") && all(es)
+    LConstRef(key, _) => g.idx.get(key) is Some(i) && sm_is_plain_const(g, i, seen)
+    _ => false
+  }
+}
+
+///|
+/// A value of `t` is the address of a cell.
+fn sm_is_cell(g : SmG, t : Ty) -> Bool {
+  match t {
+    TArray(_) | TFixedArray(_) | TMap(_, _) | TStringBuilder | TBytes | TAtomicInt | TMutex(_) | TChannel(_) | TStrong(_) | TWeak(_) | TScope => true
+    TStruct(n, _) => match sm_type(g, n) { Some(i) => g.types[i].is_obj; None => false }
+    _ => false
+  }
+}
+
+///|
+fn sm_bin(x : SmX, ind : Int, op : String, a : LExpr, b : LExpr, t : Ty) -> String {
+  let l = sm_expr(x, ind, a)
+  if op == "&&" || op == "||" {
+    let (lines, r) = sm_sub(x, fn() { sm_expr(x, ind + 2, b) })
+    if lines.length() == 0 { return "(" + l + " " + op + " " + r + ")" }
+    return if op == "&&" {
+      sm_ite(x, ind, l, fn(_) { x.out.extend(lines); r }, fn(_) { "false" }, TBool)
+    } else {
+      sm_ite(x, ind, l, fn(_) { "true" }, fn(_) { x.out.extend(lines); r }, TBool)
+    }
+  }
+  let r = sm_expr(x, ind, b)
+  let cmp = ln_is_cmp(op) || op == "==" || op == "!="
+  let (ta, tb) = (l_expr_ty(a), l_expr_ty(b))
+  let t = if cmp { sm_merge(ta, tb) } else { t }
+  let l = if cmp { sm_as(x, l, ta, t) } else { l }
+  let r = if cmp { sm_as(x, r, tb, t) } else { r }
+  if op == "==" || op == "!=" {
+    let whole = match t {
+      TBytesView => Some("Rt.BytesView.beq " + l + " " + r)
+      TArray(e) | TFixedArray(e) if sm_plain_eq(x.g, e) => Some("Rt.Array.beq " + sm_ty(x, e) + " " + l + " " + r)
+      TBytes => Some("Rt.Bytes.beq " + l + " " + r)
+      _ => None
+    }
+    if whole is Some(w) {
+      let v = sm_step(x, ind, TBool, w)
+      return if op == "==" { v } else { "(!" + v + ")" }
+    }
+    match t {
+      TInt | TInt64 | TUInt | TUInt64 | TByte | TInt8 | TBool | TChar => return "(" + l + " " + op + " " + r + ")"
+      _ => if sm_plain_eq(x.g, t) { return (if op == "==" { "(" } else { "(!" }) + "Rt.eq " + l + " " + r + ")" }
+    }
+    if !(match t { TDouble | TFloat => true; _ => false }) {
+      let v = sm_step(x, ind, TBool, sm_eq(x, t, l, r))
+      return if op == "==" { v } else { "(!" + v + ")" }
+    }
+  }
+  if ln_is_cmp(op) {
+    if l_is_int_ty(t) || t is TChar { return "(decide (" + l + " " + op + " " + r + "))" }
+    if t is TBool { return "(decide (Rt.boolToInt " + l + " " + op + " Rt.boolToInt " + r + "))" }
+    if sm_struct_ty(x, t) is Some((i, _)) && sm_is_unit_enum(x.g.types[i]) {
+      let f = x.g.types[i].lean + ".ctorIdx "
+      return "(decide (" + f + l + " " + op + " " + f + r + "))"
+    }
+    if t is TString || t is TStrView {
+      return match op {
+        "<" => "(Rt.String.lt " + l + " " + r + ")"
+        ">" => "(Rt.String.lt " + r + " " + l + ")"
+        "<=" => "(!Rt.String.lt " + r + " " + l + ")"
+        _ => "(!Rt.String.lt " + l + " " + r + ")"
+      }
+    }
+  }
+  if op == "+" && t is TString { return sm_step(x, ind, TString, "Rt.String.concat " + l + " " + r) }
+  if match t { TDouble | TFloat => true; _ => false } {
+    if cmp { return sm_fp_cmp(t, op, l, r) }
+    return "(Rt.prim " + sm_ty(x, t) + " " + lean_string_lit(sm_prim_name(op, [t, t], t)) + " [Codec.encode " + l + ", Codec.encode " + r + "])"
+  }
+  let f = ln_arith_fn(op)
+  if f.length() > 0 && l_is_int_ty(t) { return "(" + l_scalar_ns(t) + "." + f + " " + l + " " + r + ")" }
+  sm_no(x, "operator " + op + " " + sm_ty_kind(t) + " " + ty_to_string(t) + " in " + x.item.key)
+}
+
+///|
+/// The type of which `a` and `b`, one type but for the parts that have none, say each what they can.
+fn sm_merge(a : Ty, b : Ty) -> Ty {
+  let each = fn(xs : Array[Ty], ys : Array[Ty]) -> Array[Ty] {
+    let out : Array[Ty] = []
+    for i, e in xs { out.push(if i < ys.length() { sm_merge(e, ys[i]) } else { e }) }
+    out
+  }
+  match (a, b) {
+    (TError, _) => b
+    (TOption(x), TOption(y)) => TOption(sm_merge(x, y))
+    (TArray(x), TArray(y)) => TArray(sm_merge(x, y))
+    (TFixedArray(x), TFixedArray(y)) => TFixedArray(sm_merge(x, y))
+    (TImmArray(x), TImmArray(y)) => TImmArray(sm_merge(x, y))
+    (TResult(x, e), TResult(y, f)) => TResult(sm_merge(x, y), sm_merge(e, f))
+    (TTuple(xs), TTuple(ys)) => TTuple(each(xs, ys))
+    (TStruct(n, xs), TStruct(_, ys)) => TStruct(n, each(xs, ys))
+    (TEnum(n, xs), TEnum(_, ys)) => TEnum(n, each(xs, ys))
+    _ => a
+  }
+}
+
+///|
+/// `v`, of type `from`, as a value of `to`, which says more of the same type.
+fn sm_as(x : SmX, v : String, from : Ty, to : Ty) -> String {
+  if ty_to_string(from) == ty_to_string(to) { v } else { "(" + v + " : " + sm_ty(x, to) + ")" }
+}
+
+///|
+/// `l op r` on `Double` or `Float`.
+fn sm_fp_cmp(t : Ty, op : String, l : String, r : String) -> String {
+  let key = fn(v : String) -> String { " (Rt." + (if t is TDouble { "d" } else { "f" }) + "Key " + v + ")" }
+  let (l, r) = (key(l), key(r))
+  match op {
+    "<" => "(Rt.fpLt" + l + r + ")"
+    ">" => "(Rt.fpLt" + r + l + ")"
+    "<=" => "(Rt.fpLe" + l + r + ")"
+    ">=" => "(Rt.fpLe" + r + l + ")"
+    "==" => "(Rt.fpEq" + l + r + ")"
+    _ => "(!Rt.fpEq" + l + r + ")"
+  }
+}
+
+///|
+/// The built-in trait `Eq`, whose method is `equal`.
+fn sm_eq_trait() -> String { "@builtin:Eq" }
+
+///|
+/// `==` on `t` as a function.
+fn sm_eq_fn(x : SmX, t : Ty) -> String { "(fun x y => " + sm_eq(x, t, "x", "y") + ")" }
+
+///|
+/// The step that computes `l == r`.
+fn sm_eq(x : SmX, t : Ty, l : String, r : String) -> String {
+  if sm_plain_eq(x.g, t) { return "pure (Rt.eq " + l + " " + r + ")" }
+  let each = fn(e : Ty) -> String { sm_eq_fn(x, e) }
+  match t {
+    TDouble | TFloat => "pure " + sm_fp_cmp(t, "==", l, r)
+    TPtr => "pure (Rt.eq " + l + " " + r + ")"
+    TBytesView => "Rt.BytesView.beq " + l + " " + r
+    TBytes => "Rt.Bytes.beq " + l + " " + r
+    TArray(e) | TFixedArray(e) => "Rt.Array.beqBy " + sm_ty(x, e) + " " + each(e) + " " + l + " " + r
+    TImmArray(e) => "Rt.eqList " + each(e) + " " + l + " " + r
+    TOption(e) => "Rt.eqOption " + each(e) + " " + l + " " + r
+    TResult(a, b) => "Rt.eqSum " + each(a) + " " + each(b) + " " + l + " " + r
+    TTuple(es) if es.length() > 1 => {
+      let mut f = each(es[es.length() - 1])
+      for k in 1..<es.length() { f = "(Rt.eqPair " + each(es[es.length() - 1 - k]) + " " + f + ")" }
+      f + " " + l + " " + r
+    }
+    TParam(_) | TStruct(_, _) | TEnum(_, _) =>
+      "callImpl Bool " + sm_dict(x, sm_eq_trait(), t) + " \"equal\" [Codec.encode " + l + ", Codec.encode " + r + "]"
+    _ => sm_no(x, "operator == " + sm_ty_kind(t))
+  }
+}
+
+///|
+/// The implementation of `Eq` for `t`. One that nobody wrote is made here: the parts of a
+/// `#derive(Eq)` type are compared in order, and any other type is compared as a whole.
+fn sm_eq_impl(x : SmX, t : Ty) -> String {
+  if sm_plain_eq(x.g, t) { return "(ClosVal.mk \"=\" [])" }
+  let own = sm_eq_trait() + "|" + l_target_gname(t)
+  if x.g.impls.contains(own) { return sm_impl(x, sm_eq_trait(), t, true) }
+  // Each package has its own: two that both need it may not know of each other.
+  let name = "==|" + ty_to_string(t) + "|" + x.g.inputs[x.item.pkg].name
+  let key = "implfn:" + name + "|equal"
+  let bounds : Array[LBound] = []
+  sm_eq_bounds(x.g, t, [], bounds)
+  if !x.g.idx.contains(key) {
+    let body = match sm_eq_body(x, t) { Some(b) => b; None => return sm_no(x, "Eq of " + ty_to_string(t)) }
+    let all : Array[String] = []
+    sm_ty_params(t, all)
+    let f = LFnDef::{
+      key: key, pkg: "", lean_name: "", type_params: [], bounds: [], eq_tparams: [],
+      params: [LParam::{ name: "a", ty: t, is_mut: false }, LParam::{ name: "b", ty: t, is_mut: false }], ret_ty: TBool,
+      body: body, var_tys: Map([]), var_spans: Map([]), callees: [], has_debug_assert: false,
+    }
+    sm_add(x.g, key, x.item.pkg, "Px." + sm_path([x.g.inputs[x.item.pkg].name, "== of " + ty_to_string(t).replace("::", ".")]), all, bounds, false, 0, Map([]), fn() { Some(f) })
+  }
+  match x.g.idx.get(key) {
+    Some(i) => {
+      x.g.items[i].coded = true
+      if !x.item.soft.contains(i) { x.item.soft.push(i) }
+    }
+    None => ()
+  }
+  "(ClosVal.mk " + lean_string_lit(name) + " [" + sm_join(sm_dicts(x, bounds, sm_bound_params(bounds), sm_bound_tys(bounds)), ", ") + "])"
+}
+
+///|
+/// The type parameters named in `t`.
+fn sm_ty_params(t : Ty, out : Array[String]) -> Unit {
+  match t {
+    TParam(p) => l_push_unique(out, p)
+    TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) => sm_ty_params(e, out)
+    TResult(a, b) | TMap(a, b) => { sm_ty_params(a, out); sm_ty_params(b, out) }
+    TTuple(es) | TStruct(_, es) | TEnum(_, es) => { for e in es { sm_ty_params(e, out) } }
+    _ => ()
+  }
+}
+
+///|
+fn sm_need(out : Array[LBound], p : String, tk : String) -> Unit {
+  for b in out { if b.tparam == p && b.trait_key == tk { return } }
+  out.push(LBound::{ tparam: p, trait_key: tk })
+}
+
+///|
+/// What the equality of `t` needs of the type parameters in it: `Eq` where it compares values of
+/// one, and the bounds of every `impl Eq` on the way.
+fn sm_eq_bounds(g : SmG, t : Ty, seen : Array[String], out : Array[LBound]) -> Unit {
+  let each = fn(ts : Array[Ty]) { for e in ts { sm_eq_bounds(g, e, seen, out) } }
+  match t {
+    TParam(p) => sm_need(out, p, sm_eq_trait())
+    TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) => each([e])
+    TResult(a, b) => each([a, b])
+    TTuple(es) => each(es)
+    TStruct(n, args) | TEnum(n, args) => {
+      let id = ty_to_string(t)
+      if seen.contains(id) { return }
+      seen.push(id)
+      if g.impls.get(sm_eq_trait() + "|" + l_target_gname(t)) is Some(ims) {
+        for b in ims[0].bounds {
+          for j, p in ims[0].type_params {
+            if p != b.tparam || j >= args.length() { continue }
+            if b.trait_key == sm_eq_trait() { each([args[j]]) } else if args[j] is TParam(q) { sm_need(out, q, b.trait_key) }
+          }
+        }
+      } else if sm_type(g, n) is Some(i) {
+        let sub = make_subst(g.types[i].type_params, args)
+        for v in g.types[i].variants { for f in v.2 { each([subst_ty(f, sub)]) } }
+      }
+    }
+    _ => ()
+  }
+}
+
+///|
+/// `a == b` for `t`, part by part.
+fn sm_eq_body(x : SmX, t : Ty) -> Option[LBlock] {
+  let all = fn(l : Array[LExpr], r : Array[LExpr], ts : Array[Ty]) -> LExpr {
+    let mut e = LLit("bool", "true", TBool)
+    for k, ft in ts {
+      let c = LBin("==", l[k], r[k], ft)
+      e = if k == 0 { c } else { LBin("&&", e, c, TBool) }
+    }
+    e
+  }
+  let (a, b) = (LVar("a", t), LVar("b", t))
+  match t {
+    TStruct(n, args) | TEnum(n, args) => {
+      let i = match sm_type(x.g, n) { Some(i) => i; None => return None }
+      let ty = x.g.types[i]
+      if !ty.derive_eq { return None }
+      let sub = make_subst(ty.type_params, args)
+      if ty.is_struct {
+        let l : Array[LExpr] = []
+        let r : Array[LExpr] = []
+        let ts : Array[Ty] = []
+        for k, f in ty.variants[0].1 {
+          let ft = subst_ty(ty.variants[0].2[k], sub)
+          l.push(LField(a, f, t, ft))
+          r.push(LField(b, f, t, ft))
+          ts.push(ft)
+        }
+        return Some(LBlock::{ stmts: [], tail: Some(all(l, r, ts)) })
+      }
+      let arms : Array[LArm] = []
+      for v in ty.variants {
+        let l : Array[LExpr] = []
+        let r : Array[LExpr] = []
+        let ts : Array[Ty] = []
+        let ps : Array[LPat] = []
+        let qs : Array[LPat] = []
+        for k, vt in v.2 {
+          let ft = subst_ty(vt, sub)
+          l.push(LVar("a" + k.to_string(), ft))
+          r.push(LVar("b" + k.to_string(), ft))
+          ps.push(LPVar("a" + k.to_string(), ft))
+          qs.push(LPVar("b" + k.to_string(), ft))
+          ts.push(ft)
+        }
+        let same = [LArm::{ pat: LPCtor(n, v.0, qs), body: LBlock::{ stmts: [], tail: Some(all(l, r, ts)) } }]
+        if ty.variants.length() > 1 {
+          same.push(LArm::{ pat: LPWild, body: LBlock::{ stmts: [], tail: Some(LLit("bool", "false", TBool)) } })
+        }
+        arms.push(LArm::{ pat: LPCtor(n, v.0, ps), body: LBlock::{ stmts: [LSMatch(b, t, same, "same", TBool)], tail: Some(LVar("same", TBool)) } })
+      }
+      Some(LBlock::{ stmts: [LSMatch(a, t, arms, "same", TBool)], tail: Some(LVar("same", TBool)) })
+    }
+    // Its implementation is a parameter of the code.
+    TParam(_) => None
+    _ => Some(LBlock::{ stmts: [], tail: Some(LBin("==", a, b, t)) })
+  }
+}
+
+///|
+/// The Lean name of `key`, which becomes a dependency.
+fn sm_ref(x : SmX, key : String) -> String {
+  match x.g.idx.get(key) {
+    Some(i) => {
+      if !x.item.deps.contains(i) { x.item.deps.push(i) }
+      x.g.items[i].lean
+    }
+    None => sm_no(x, if starts_with_str(key, "extern:") { "extern call" } else { "callee " + sm_key_kind(key) })
+  }
+}
+
+///|
+fn sm_key_kind(key : String) -> String {
+  key.split(":")[0]
+}
+
+///|
+/// Division, remainder and shifts: the term, and whether it is a step. In a `#verify` function
+/// they panic where the result would depend on the target.
+fn sm_int_builtin(x : SmX, ind : Int, f : String, args : Array[String]) -> Option[(String, Bool)] {
+  let parts = f.split(".")
+  if parts.length() != 3 || args.length() != 2 { return None }
+  let signed = match parts[1] {
+    "I32" | "I64" | "I8" => true
+    "U32" | "U64" | "U8" => false
+    _ => return None
+  }
+  let p = if signed { "i" } else { "u" }
+  let m = if parts[1] == "I32" || parts[1] == "U32" { "32" } else { "64" }
+  let shift = parts[2].starts_with("sh")
+  if x.item.checked && shift {
+    let bits = match parts[1] { "I8" | "U8" => "8"; _ => m }
+    ln_line(x.out, ind, "Rt.checkShift " + bits + " " + args[1] + ".bv")
+  } else if x.item.checked && (parts[2] == "div" || parts[2] == "rem") {
+    ln_line(x.out, ind, "Rt." + p + "CheckDiv " + args[0] + " " + args[1])
+  }
+  match parts[2] {
+    "div" => Some((p + "Div " + args[0] + " " + args[1], true))
+    "rem" => Some((p + "Rem " + args[0] + " " + args[1], true))
+    "shl" | "shl_i32" => Some((p + "Shl " + m + " " + args[0] + " " + args[1] + ".bv", false))
+    "shr" | "shr_i32" => Some((p + "Shr " + m + " " + args[0] + " " + args[1] + ".bv", false))
+    _ => None
+  }
+}
+
+///|
+/// The arguments `a` of builtin `f` with one type wherever its signature has one: `[Ok(1)]` and
+/// `Err("no")` in `xs.contains(e)` each know a part of it.
+fn sm_same_types(x : SmX, f : String, a : Array[String], tys : Array[Ty]) -> (Array[String], Array[Ty]) {
+  let mut open_ = false
+  for t in tys { if ty_has_unresolved(t) { open_ = true } }
+  let elem = match f.split(".") { ps if ps.length() == 3 => if str_arr_contains(["contains", "index_of", "push", "fill"], ps[2]) { 1 } else if ps[2] == "set" || ps[2] == "insert" { 2 } else { 0 }; _ => 0 }
+  if !open_ || a.length() < 2 { return (a, tys) }
+  let all = tys.copy()
+  match tys[0] {
+    _ if f == "Pion.PhysicalEqual" => { all[0] = sm_merge(tys[0], tys[1]); all[1] = all[0] }
+    TArray(e) | TFixedArray(e) | TImmArray(e) => {
+      let of = fn(t : Ty, e : Ty) -> Ty { match t { TArray(_) => TArray(e); TFixedArray(_) => TFixedArray(e); TImmArray(_) => TImmArray(e); _ => t } }
+      let k = if elem > 0 { elem } else { 1 }
+      if k >= tys.length() { return (a, tys) }
+      let t = sm_merge(e, if elem > 0 { tys[k] } else { l_elem_ty(tys[k]) })
+      all[0] = of(tys[0], t)
+      all[k] = if elem > 0 { t } else { of(tys[k], t) }
+    }
+    _ => return (a, tys)
+  }
+  let out : Array[String] = []
+  for i, v in a { out.push(sm_as(x, v, tys[i], all[i])) }
+  (out, all)
+}
+
+///|
+/// The builtin `f` on `a`: the term, and whether it is a step. `None`: it has no Lean form.
+fn sm_builtin(x : SmX, ind : Int, f : String, a : Array[String], tys : Array[Ty], ret : Ty) -> Option[(String, Bool)] {
+  let (a, tys) = sm_same_types(x, f, a, tys)
+  if str_arr_contains(sm_pure_fns(), f) { return Some((f + sm_spaced(a), false)) }
+  if sm_int_builtin(x, ind, f, a) is Some(r) { return Some(r) }
+  let parts = f.split(".")
+  // The name of a C function may have dots in it.
+  let c_fn = f.starts_with("Pion.CFnPtr.")
+  if parts.length() != 3 && !c_fn {
+    return match f {
+      "Pion.Panic" => if a.length() >= 1 { Some(("panicM (Str.show " + a[0] + ")", true)) } else { None }
+      "Pion.Scope" => if tys[1] is TFn(ps, _) && ps.length() == 1 { Some(("Rt.scope " + a[1], true)) } else { None }
+      "Pion.Spawn" => Some(("Rt.spawn " + a[0] + " " + a[1], true))
+      "Pion.PhysicalEqual" =>
+        match tys[0] {
+          TPtr => sm_ext(x, ind, "==", a, tys, ret)
+          TInt | TInt64 | TUInt | TUInt64 | TByte | TInt8 | TBool | TChar | TUnit | TDouble | TFloat => Some(("Rt.eq" + sm_spaced(a), false))
+          t => if sm_is_cell(x.g, t) { Some(("Rt.eq" + sm_spaced(a), false)) } else { Some(("Rt.sameObject" + (if sm_has_fn(x.g, t) { "F" } else { "" }) + sm_spaced(a), true)) }
+        }
+      "Pion.BlackBox" => Some((a[0], false))
+      "Pion.DebugBuild" => Some(("chooseM Bool fun _ => True", true))
+      "Pion.Cast" => sm_cast(x, ind, a[0], tys[0], ret)
+      "Pion.Sha256Hex" => sm_prim(x, ind, f, a, tys, ret)
+      // What it gives depends on the package, on the file it stands in and on how the package is
+      // built. It is all of the constant `item`, so the name of that says which one it is.
+      "Pion.Embed" => sm_prim(x, ind, f + " " + x.item.key, a, tys, ret)
+      "Pion.FsMmapRo" | "Pion.FsWriteAtomicBytes" => sm_ext(x, ind, f, a, tys, ret)
+      _ => None
+    }
+  }
+  // Code generation reads from `Bytes` and `ImmBytes` with the same functions.
+  let ns = if parts[1] == "Bytes" && tys.length() > 0 && (match tys[0] { TImmBytes | TImmBytesView => true; _ => false }) { "ImmBytes" } else { parts[1] }
+  let m = if c_fn { f.slice("Pion.CFnPtr.".length(), f.length()) } else { parts[2] }
+  let n = a.length()
+  let step = fn(s : String) -> Option[(String, Bool)] { Some((s, true)) }
+  let pure_ = fn(s : String) -> Option[(String, Bool)] { Some((s, false)) }
+  let all = sm_spaced(a)
+  let is_in = fn(names : String) -> Bool { str_arr_contains(names.split(" "), m) }
+  match ns {
+    "Array" | "FixedArray" => {
+      if n == 0 || is_in("make makei with_capacity") {
+        let e = " " + sm_ty(x, l_elem_ty(ret))
+        if m == "makei" { return step("Rt.Array.makei" + e + all) }
+        return if is_in("new make with_capacity") { step("Rt.Array." + m + e + all) } else { None }
+      }
+      let et = l_elem_ty(tys[0])
+      let e = " " + sm_ty(x, et)
+      if is_in("length is_empty get set push pop remove insert clear truncate reverse swap fill extend copy to_imm take_imm") {
+        return if m == "extend" && !(tys[1] is TArray(_)) { None } else { step("Rt.Array." + m + e + all) }
+      }
+      if is_in("contains index_of") {
+        return step("Rt.Array." + m + (if sm_plain_eq(x.g, et) { "" } else { "By" }) + e + (if sm_plain_eq(x.g, et) { "" } else { " " + sm_eq_fn(x, et) }) + all)
+      }
+      if m == "blit_to" { return step("Rt.Array.blit_to" + e + all) }
+      if m == "sort" {
+        return match et {
+          TString => step("Rt.Array.sort Str (fun a b => !Rt.String.lt b a)" + all)
+          _ => if l_is_int_ty(et) { step("Rt.Array.sort" + e + " (fun a b => decide (a ≤ b))" + all) } else { None }
+        }
+      }
+      if m == "from_array" { return step("Rt.Array.copy" + e + all) }
+      if m == "join" && et is TString { return step("Rt.String.join" + all) }
+      None
+    }
+    "ImmArray" | "ImmBytes" | "ImmBytesView" => {
+      if m == "new" && n == 0 { return pure_("[] : " + sm_ty(x, ret)) }
+      if n == 0 { return None }
+      if m == "concat" { return step("Rt.fits (" + a[0] + " ++ " + a[1] + ")") }
+      let et = match tys[0] { TImmBytes | TImmBytesView => TByte; t => l_elem_ty(t) }
+      if is_in("length is_empty") { return pure_("Rt.ImmArray." + m + all) }
+      if is_in("contains index_of") {
+        return if sm_plain_eq(x.g, et) { pure_("Rt.ImmArray." + m + all) } else { step("Rt.ImmArray." + m + "By " + sm_eq_fn(x, et) + all) }
+      }
+      if is_in("get make") { return step("Rt.ImmArray." + m + all) }
+      if m == "from_array" { return step("Rt.Array.to_imm " + sm_ty(x, et) + all) }
+      if m == "to_bytes" || m == "to_array" && ret is TBytes { return step("Rt.Bytes.lit" + all) }
+      if m == "to_array" { return step("Rt.Array.lit " + sm_ty(x, et) + all) }
+      if m == "copy" { return pure_(a[0]) }
+      if m == "to_string" { return pure_("Str.mk" + all) }
+      if starts_with_str(m, "read_") { return sm_bytes_io(m, a[0], a, ret) }
+      if m == "blit_to" { return step("Rt.Bytes.blit" + all) }
+      if is_in("as_view to_imm_bytes") { return pure_(a[0]) }
+      if m == "slice" { return pure_("Rt.clampSlice" + all) }
+      if m == "slice_to_string" { return pure_("Str.mk (Rt.clampSlice" + all + ")") }
+      if is_in("view subview") { return step("Rt.slice" + all) }
+      if m == "from_string" { return pure_(a[0] + ".bytes") }
+      None
+    }
+    "Map" => {
+      let t = if is_in("new with_capacity") { ret } else if n > 0 { tys[0] } else { TError }
+      match t {
+        TMap(k, v) => {
+          // The types a key can have are those whose equality is that of their values.
+          if m == "remove" && !(ret is TUnit) { return None }
+          if is_in("new with_capacity length is_empty get index_get contains set remove clear copy keys") {
+            return step("Rt.Map." + m + " " + sm_ty(x, k) + " " + sm_ty(x, v) + all)
+          }
+          None
+        }
+        _ => None
+      }
+    }
+    "StringBuilder" => {
+      if is_in("new with_capacity write_string write_char write_byte write_substring write_builder length is_empty clear to_string") {
+        if m == "write_builder" { return step("Rt.StringBuilder.write_builder" + all) }
+        return if m == "write_string" && !(match tys[1] { TString | TStrView => true; _ => false }) { None } else { step("Rt.StringBuilder." + m + all) }
+      }
+      if m == "write_bytes" {
+        return match tys[1] {
+          TBytes => step("Rt.StringBuilder.write_bytes" + all)
+          TImmBytes | TImmBytesView => step("Rt.StringBuilder.append" + all)
+          TBytesView => step("Rt.StringBuilder.append " + a[0] + " " + sm_step(x, ind, TImmBytes, "Rt.BytesView.bytes " + a[1]))
+          _ => None
+        }
+      }
+      if m == "write_double" { return step("Rt.StringBuilder.write_double " + a[0] + " (Rt.prim Str " + lean_string_lit(sm_prim_name("Pion.Double.to_string", [TDouble], TString)) + " [Codec.encode " + a[1] + "])") }
+      if m == "reset" { return step("Rt.StringBuilder.clear" + all) }
+      if m == "take_imm_bytes" { return step("Rt.StringBuilder.take_imm_bytes" + all) }
+      if is_in("take_bytes") { return step("Rt.StringBuilder.take_bytes" + all) }
+      if m == "to_bytes" { return step("Rt.String.to_bytes " + sm_step(x, ind, TString, "Rt.StringBuilder.to_string " + a[0])) }
+      None
+    }
+    "Bytes" => {
+      if is_in("new length is_empty get set copy to_string to_imm slice slice_to_string") { return step("Rt.Bytes." + m + all) }
+      if m == "take_imm" { return step("Rt.Bytes.take_imm" + all) }
+      if m == "as_view" { return step("Rt.BytesView.ofBytes" + all) }
+      if m == "view" { return step("Rt.BytesView.subview " + sm_step(x, ind, TBytesView, "Rt.BytesView.ofBytes " + a[0]) + " " + a[1] + " " + a[2]) }
+      if m == "concat" { return step("Rt.Bytes.concat" + all) }
+      if m == "copy_from_fixed_array" { return step("Rt.Bytes.copy_from_array" + all) }
+      if is_in("blit_to copy_from_string") { return step("Rt.Bytes." + m + all) }
+      if starts_with_str(m, "write_") { return sm_bytes_io(m, a[0], a, tys[2]) }
+      if starts_with_str(m, "read_") { return sm_bytes_io(m, sm_step(x, ind, TImmBytes, "Rt.Bytes.to_imm " + a[0]), a, ret) }
+      None
+    }
+    "BytesView" => {
+      if is_in("length is_empty") { return pure_("Rt.BytesView." + m + all) }
+      if m == "subview" { return step("Rt.BytesView.subview" + all) }
+      if n == 0 { return None }
+      let v = sm_step(x, ind, TImmBytes, "Rt.BytesView.bytes " + a[0])
+      if m == "get" { return step("Rt.nth " + v + " " + a[1]) }
+      if m == "to_string" { return pure_("Str.mk " + v) }
+      if m == "to_bytes" { return step("Rt.Bytes.lit " + v) }
+      if m == "blit_to" { return step("Rt.Bytes.blit " + v + " " + sm_join([a[1], a[2], a[3], a[4]], " ")) }
+      if starts_with_str(m, "read_") { return sm_bytes_io(m, v, a, ret) }
+      None
+    }
+    "String" | "StrView" => {
+      if is_in("length is_empty contains starts_with ends_with to_int to_int64 index_of_byte") { return pure_("Rt.String." + m + all) }
+      if is_in("get byte_at") {
+        return match ret {
+          TByte => step("Rt.nth " + a[0] + ".bytes " + a[1])
+          TInt => step("Rt.String.code_unit_at" + all)
+          _ => None
+        }
+      }
+      if m == "trim" { return if n == 1 { pure_("Rt.String.trim" + all) } else { sm_prim(x, ind, f, a, tys, ret) } }
+      if m == "index_of" && ret is TInt { return pure_("Rt.String.index_of" + all) }
+      if is_in("code_unit_at slice split replace to_bytes") { return step("Rt.String." + m + all) }
+      if is_in("view subview") { return step("Rt.String.slice" + all) }
+      if is_in("to_string as_view copy") && n == 1 { return pure_(a[0]) }
+      if is_in("eq_str eq") { return pure_("Rt.eq" + all) }
+      if m == "to_double" { return sm_prim(x, ind, f, a, tys, ret) }
+      if m == "as_cstr" { return sm_ext(x, ind, f, a, tys, ret) }
+      None
+    }
+    "I32" | "I64" | "I8" | "U32" | "U64" | "U8" => {
+      if m == "to_string" && n == 1 { return pure_("Rt.String.ofInt " + a[0] + ".val") }
+      if m == "reinterpret_as_double" { return pure_("Pion.Double.mk" + all) }
+      if m == "reinterpret_as_float" { return pure_("Flt.mk" + all) }
+      if m == "to_string_radix" && n == 2 { return step("Rt.toRadix " + a[0] + ".val " + a[1]) }
+      if f == "Pion.I32.unsafe_to_char" { return step("Rt.toChar" + all) }
+      if m == "count_ones" { return pure_("Rt.countOnes " + a[0] + ".bv") }
+      if m == "leading_zeros" { return pure_("Rt.leadingZeros " + a[0] + ".bv") }
+      if m == "trailing_zeros" { return pure_("Rt.trailingZeros " + a[0] + ".bv") }
+      if is_in("to_double to_float") { return sm_prim(x, ind, f, a, tys, ret) }
+      if starts_with_str(m, "to_") && n == 1 && l_is_int_ty(ret) { return sm_cast(x, ind, a[0], tys[0], ret) }
+      None
+    }
+    "Bool" => if m == "to_string" { pure_("Rt.String.ofBool" + all) } else if m == "to_int" { pure_("Rt.boolToInt" + all) } else if m == "to_uint64" { sm_cast(x, ind, a[0], TBool, TUInt64) } else { None }
+    "Char" => if m == "to_string" { pure_("Rt.String.ofChar" + all) } else if m == "to_int" { pure_("Rt.charToInt" + all) } else { None }
+    "Option" => if m == "is_some" { pure_("Option.isSome" + all) } else if m == "is_none" { pure_("Option.isNone" + all) } else if m == "unwrap_or" { sm_unwrap_or(x, "Rt.unwrapOr", a, tys, ret) } else { None }
+    "Res" => if m == "is_ok" { pure_("Sum.isLeft" + all) } else if m == "is_err" { pure_("Sum.isRight" + all) } else if m == "unwrap_or" { sm_unwrap_or(x, "Rt.resUnwrapOr", a, tys, ret) } else { None }
+    "Double" | "Float" | "F64" | "F32" | "Math" => {
+      let double = ns == "Double"
+      if double || ns == "Float" {
+        let key = fn(v : String) -> String { (if double { "(Rt.dKey " } else { "(Rt.fKey " }) + v + ")" }
+        let inf = if double { "0x7FF0000000000000" } else { "0x7F800000" }
+        if m == "from_bits" { return pure_((if double { "Pion.Double.mk" } else { "Flt.mk" }) + " ⟨" + a[0] + ".bv⟩") }
+        if m == "to_bits" || m.starts_with("reinterpret_as_") && l_is_int_ty(ret) { return Some(("⟨" + a[0] + ".bits.bv⟩ : " + sm_ty(x, ret), false)) }
+        if m == "is_nan" { return pure_("Option.isNone " + key(a[0])) }
+        if m == "is_inf" { return pure_("Rt.fpInf " + inf + " " + key(a[0])) }
+        if m == "is_finite" { return pure_("Option.any (fun k => !Rt.fpInf " + inf + " (some k)) " + key(a[0])) }
+        if m == "compare" { return pure_("Rt.fpCmp " + key(a[0]) + " " + key(a[1])) }
+      }
+      sm_prim(x, ind, f, a, tys, ret)
+    }
+    "World" => sm_ext(x, ind, f, a, tys, ret)
+    "RtPrim" => {
+      if m.starts_with("simd_") { return sm_simd(x, ind, f, m, a, tys, ret) }
+      if m == "bytes_copy_to_ptr" {
+        guard sm_bytes_of(x, ind, a[0], tys[0]) is Some(b) else { return None }
+        ln_line(x.out, ind, "Rt.checkCopy " + b + sm_spaced([a[1], a[2], a[3]]))
+      }
+      sm_ext(x, ind, f, a, tys, ret)
+    }
+    "CFnPtr" =>
+      match x.g.csyms.get(m) {
+        Some((key, any)) => {
+          let ed = match x.g.items[x.g.idx.get(key).unwrap_or(0)].lower() { Some(l) => l; None => return None }
+          match sm_c_entry(x, ed) { Some(e) => step("Rt.Ptr.ofCFn " + (if any { "true " } else { "false " }) + e + " " + sm_code_of(x, key, [])); None => None }
+        }
+        None => sm_ext(x, ind, f, a, tys, ret)
+      }
+    "Ptr" =>
+      if m == "null" { pure_("Rt.Ptr.null") } else if m == "is_null" { pure_("Rt.Ptr.is_null" + all) } else if m == "bytes_data_ptr" {
+        step("Rt.Ptr.bytes_data_ptr" + all)
+      } else if is_in("array_data_ptr fixed_array_data_ptr") {
+        // C sees what is in the array now and later: an element that is or has an object or a function
+        // would be C's too. Of functions it can be said which they are if nothing is stored later.
+        let e = l_elem_ty(tys[0])
+        let sh = match e { TFn(ps, r) if sm_literal_for_c(x, a[0]) => sm_fn_shape(x, ps, r); _ => None }
+        match sh {
+          Some(sh) => step("Rt.Ptr.clos_data_ptr " + sh + " " + sm_map_ty_bool(sm_fn_params(e), fn(t) { t is TFn(_, _) }) + all)
+          None => if sm_flat(x.g, e) { step("Rt.Ptr.array_data_ptr " + sm_ty(x, e) + all) } else { Some((sm_no(x, "the address of the elements of an array of " + sm_ty_kind(e)), true)) }
+        }
+      } else { sm_ext(x, ind, f, a, tys, ret) }
+    "AtomicInt" => if (n == 0 || tys[n - 1] is TInt || m == "load") && is_in("new load store fetch_add") { step("Rt.AtomicInt." + m + all) } else { None }
+    "Mutex" =>
+      match if m == "new" { ret } else { tys[0] } {
+        TMutex(t) => {
+          let e = " " + sm_ty(x, t)
+          if is_in("with_lock replace_with") { return step("Rt.Mutex." + m + e + " " + sm_ty(x, ret) + all) }
+          if is_in("new lock update replace set") || m == "unlock" {
+            if m == "unlock" && n == 2 { return step("Rt.Mutex.unlock_with" + e + all) }
+            step("Rt.Mutex." + m + (if m == "unlock" { "" } else { e }) + all) } else { None }
+        }
+        _ => None
+      }
+    "Channel" =>
+      match if m == "new" { ret } else { tys[0] } {
+        TChannel(t) => {
+          if is_in("send_via recv_via") {
+            // C can change an object that it has, and make another.
+            return if sm_flat(x.g, t) { step("Rt.Channel." + m + " " + sm_ty(x, t) + all) } else { Some((sm_no(x, "Channel." + m + " of " + sm_ty_kind(t)), true)) }
+          }
+          if !is_in("new send try_send recv try_recv recv_timeout close try_drain") { return None }
+          let call = "Rt.Channel." + m + " " + sm_ty(x, t) + all
+          step(if m == "send" && !(ret is TBool) { "discard <| " + call } else { call })
+        }
+        _ => None
+      }
+    "Strong" | "Weak" => {
+      let e = match if is_in("new empty") { ret } else { tys[0] } { TStrong(t) | TWeak(t) => sm_ty(x, t); _ => return None }
+      if m == "downgrade" { return pure_("Rt.Strong.downgrade" + all) }
+      if is_in("new get empty upgrade is_alive") { step("Rt." + ns + "." + m + " " + e + all) } else { None }
+    }
+    _ => None
+  }
+}
+
+///|
+/// The bytes of `v`, which has one of the types that hold some.
+fn sm_bytes_of(x : SmX, ind : Int, v : String, t : Ty) -> Option[String] {
+  match t {
+    TBytes => Some(sm_step(x, ind, TImmBytes, "Rt.Bytes.to_imm " + v))
+    TBytesView => Some(sm_step(x, ind, TImmBytes, "Rt.BytesView.bytes " + v))
+    TImmBytes | TImmBytesView => Some(v)
+    TString | TStrView => Some(v + ".bytes")
+    _ => None
+  }
+}
+
+///|
+/// `simd_*`: the searches are described, and of the others only what they may change.
+fn sm_simd(x : SmX, ind : Int, f : String, m : String, a : Array[String], tys : Array[Ty], ret : Ty) -> Option[(String, Bool)] {
+  if m == "simd_count_ones_u64" {
+    return Some(("Rt.Simd.count_ones " + sm_step(x, ind, TImmArray(TUInt64), "Rt.Array.to_imm U64 " + a[0]) + " " + a[1] + " " + a[2], true))
+  }
+  if m.starts_with("simd_find_") || m == "simd_mismatch_bytes" || m == "simd_cmp_bytes" || m == "simd_count_chars_bytes" {
+    let args : Array[String] = []
+    for i, v in a {
+      args.push(if tys[i] is TInt { v } else { match sm_bytes_of(x, ind, v, tys[i]) { Some(b) => b; None => return None } })
+    }
+    let op = match m { "simd_find_bytes" | "simd_find_str" => "find"; _ => m.replace("simd_", "").replace("_bytes", "").replace("_str", "") }
+    return Some(("Rt.Simd." + op + sm_spaced(args), true))
+  }
+  ln_line(x.out, ind, "Rt.mayPanic " + lean_string_lit(f))
+  sm_ext(x, ind, f, a, tys, ret)
+}
+
+///|
+/// `read_u16_le` and the like on the bytes `xs`, and `write_..` on the `Bytes` `xs`;
+/// `t` is the type of the value.
+fn sm_bytes_io(m : String, xs : String, a : Array[String], t : Ty) -> Option[(String, Bool)] {
+  let p = m.split("_")
+  if p.length() < 2 { return None }
+  let n = match slice_str(p[1], 1, p[1].length()) { "8" => 1; "16" => 2; "32" => 4; "64" => 8; _ => return None }
+  let be = if p.length() == 3 && p[2] == "be" { " true " } else { " false " }
+  if p[0] == "write" {
+    let bits = match t { TDouble | TFloat => ".bits.bv"; _ => ".bv" }
+    return Some(("Rt.Bytes.wr " + n.to_string() + be + xs + " " + a[1] + " " + a[2] + bits, true))
+  }
+  let at = " " + n.to_string() + be + xs + " " + a[1]
+  let signed = starts_with_str(p[1], "i")
+  match t {
+    TInt => Some((if signed { "Rt.Bytes.rdS .I32" } else { "Rt.Bytes.rdZ .I32" } + at, true))
+    TInt8 => Some(("Rt.Bytes.rdS .I8" + at, true))
+    TInt64 => Some((if signed { "Rt.Bytes.rdS .I64" } else { "Rt.Bytes.rdZ .I64" } + at, true))
+    TByte => Some(("Rt.Bytes.rdU .U8" + at, true))
+    TUInt => Some(("Rt.Bytes.rdU .U32" + at, true))
+    TUInt64 => Some(("Rt.Bytes.rdU .U64" + at, true))
+    TFloat => Some(("Flt.mk <$> Rt.Bytes.rdU .U32" + at, true))
+    TDouble => Some(("Pion.Double.mk <$> Rt.Bytes.rdU .U64" + at, true))
+    _ => None
+  }
+}
+
+///|
+/// `v as to`: integers keep their low bits, and floating point is not described.
+fn sm_cast(x : SmX, ind : Int, v : String, from : Ty, to : Ty) -> Option[(String, Bool)] {
+  let float = fn(t : Ty) -> Bool { match t { TDouble | TFloat => true; _ => false } }
+  if float(from) || float(to) { return sm_prim(x, ind, "as", [v], [from], to) }
+  if from is TPtr || to is TPtr { return sm_prim(x, ind, "as", [v], [from], to) }
+  if to is TBool {
+    return match from {
+      TBool => Some((v, false))
+      TChar => Some(("(" + v + ").toNat != 0", false))
+      _ => Some((v + ".bv != 0", false))
+    }
+  }
+  if to is TChar {
+    return match from {
+      TChar => Some((v, false))
+      TBool => Some(("Rt.castChar (Rt.boolToInt " + v + ").val", false))
+      _ => Some(("Rt.castChar " + v + ".val", false))
+    }
+  }
+  let bits = match to {
+    TInt | TUInt => "32"
+    TInt64 | TUInt64 => "64"
+    TInt8 | TByte => "8"
+    _ => return None
+  }
+  let w = match from {
+    TInt | TInt64 | TInt8 => ".bv.signExtend "
+    TUInt | TUInt64 | TByte => ".bv.setWidth "
+    TChar => return sm_cast(x, ind, "(Rt.charToInt " + v + ")", TInt, to)
+    TBool => return sm_cast(x, ind, "(Rt.boolToInt " + v + ")", TInt, to)
+    _ => return None
+  }
+  Some(("⟨" + v + w + bits + "⟩ : " + sm_ty(x, to), false))
+}
+
+///|
+/// A value that C can be given as it is.
+fn sm_flat(g : SmG, t : Ty) -> Bool {
+  sm_all(g, t, [], fn(e, _) { e is TPtr || sm_by_value(g, e) || (match e { TTuple(_) | TOption(_) | TResult(_, _) | TImmArray(_) => true; _ => false }) })
+}
+
+///|
+/// `a[0].unwrap_or(a[1])`. A receiver that is known to hold nothing does not say what is in it.
+fn sm_unwrap_or(x : SmX, f : String, a : Array[String], tys : Array[Ty], ret : Ty) -> Option[(String, Bool)] {
+  let t = sm_merge(ret, tys[1])
+  let from = match tys[0] { TResult(_, e) => TResult(t, e); _ => TOption(t) }
+  Some((f + " " + sm_as(x, a[0], tys[0], from) + " " + sm_as(x, a[1], tys[1], t), false))
+}
+
+///|
+/// `f` with its types: an `Int` and a `UInt` can have the same bits.
+fn sm_prim_name(f : String, tys : Array[Ty], ret : Ty) -> String {
+  f + "(" + sm_join(sm_map_tys(tys, ty_to_string), ", ") + ") -> " + ty_to_string(ret)
+}
+
+///|
+fn sm_map_tys(ts : Array[Ty], f : (Ty) -> String) -> Array[String] {
+  let out : Array[String] = []
+  for t in ts { out.push(f(t)) }
+  out
+}
+
+///|
+/// `f` gives a value that depends on its arguments alone, and which one is not described.
+fn sm_prim(x : SmX, ind : Int, f : String, a : Array[String], tys : Array[Ty], ret : Ty) -> Option[(String, Bool)] {
+  let args : Array[String] = []
+  for i, v in a {
+    match tys[i] {
+      TBytes => args.push("Codec.encode " + sm_step(x, ind, TImmBytes, "Rt.Bytes.to_imm " + v))
+      t => if sm_flat(x.g, t) { args.push("Codec.encode " + v) } else { return None }
+    }
+  }
+  if !sm_flat(x.g, ret) { return None }
+  Some(("Rt.prim " + sm_ty(x, ret) + " " + lean_string_lit(sm_prim_name(f, tys, ret)) + " [" + sm_join(args, ", ") + "]", false))
+}
+
+///|
+/// A call of the C function `f`.
+fn sm_ext(x : SmX, ind : Int, f : String, a : Array[String], tys : Array[Ty], ret : Ty) -> Option[(String, Bool)] {
+  let mode = if starts_with_str(f, "Pion.World.") || starts_with_str(f, "Pion.RtPrim.tcp_write") || f == "Pion.RtPrim.bytes_copy_to_ptr" || f == "Pion.FsWriteAtomicBytes" { ".readOnly " } else { ".readWrite " }
+  let args : Array[String] = []
+  let lend : Array[String] = []
+  for i, v in a {
+    let t = tys[i]
+    if t is TWorld { continue }
+    match t {
+      TBytes => {
+        let l = sm_fresh(x)
+        ln_line(x.out, ind, "let " + l + " ← Rt.lendBytes " + mode + v)
+        lend.push(l)
+      }
+      TArray(e) | TFixedArray(e) => if sm_flat(x.g, e) { lend.push("Rt.lendArr " + sm_ty(x, e) + " " + mode + v) } else { return None }
+      TStringBuilder => lend.push("Rt.lendStr " + mode + v)
+      TFn(_, _) => {
+        let h = sm_fresh(x)
+        ln_line(x.out, ind, "let " + h + " ← Rt.giveClos " + v)
+        args.push(h)
+        continue
+      }
+      _ => ()
+    }
+    args.push("Codec.encode " + v)
+  }
+  let tail = lean_string_lit(f) + " [" + sm_join(args, ", ") + "]" + (match lend.length() { 0 => ""; 1 => " [" + lend[0] + "]"; _ => " (Rt.lends [" + sm_join(lend, ", ") + "])" })
+  if ret is TNever { return Some(("Rt.extNoRet Unit " + tail, true)) }
+  let d = sm_content_ty(ret)
+  if !sm_flat(x.g, d) { return None }
+  let conv = { let c = sm_content_in(x, ret); if f == "Pion.FsMmapRo" { c.replace("Rt.Bytes.lit", "Rt.Bytes.mapped") } else { c } }
+  let call = "extT " + sm_ty(x, d) + " " + tail
+  if conv == "pure" { return Some((call, true)) }
+  Some((conv + " " + sm_step(x, ind, d, call), true))
+}
+
+///|
+/// `t` with the content of each container in its place.
+fn sm_content_ty(t : Ty) -> Ty {
+  match t {
+    TArray(e) | TFixedArray(e) => TImmArray(sm_content_ty(e))
+    TBytes => TImmBytes
+    TOption(e) => TOption(sm_content_ty(e))
+    TResult(a, b) => TResult(sm_content_ty(a), sm_content_ty(b))
+    TTuple(es) => { let out : Array[Ty] = []; for e in es { out.push(sm_content_ty(e)) }; TTuple(out) }
+    _ => t
+  }
+}
+
+///|
+/// The function from `sm_content_ty(t)` to `t` that makes the containers.
+fn sm_content_in(x : SmX, t : Ty) -> String {
+  match t {
+    TArray(e) | TFixedArray(e) => {
+      let f = sm_content_in(x, e)
+      if f == "pure" { "Rt.Array.lit " + sm_ty(x, e) } else { "Rt.inArr " + sm_ty(x, e) + " (" + f + ")" }
+    }
+    TBytes => "Rt.Bytes.lit"
+    TOption(e) => { let f = sm_content_in(x, e); if f == "pure" { f } else { "Rt.inOption (" + f + ")" } }
+    TResult(a, b) => {
+      let (f, h) = (sm_content_in(x, a), sm_content_in(x, b))
+      if f == "pure" && h == "pure" { f } else { "Rt.inSum (" + f + ") (" + h + ")" }
+    }
+    TTuple(es) => {
+      let mut out = sm_content_in(x, es[es.length() - 1])
+      for k in 1..<es.length() {
+        let f = sm_content_in(x, es[es.length() - 1 - k])
+        out = if f == "pure" && out == "pure" { "pure" } else { "Rt.inPair (" + f + ") (" + out + ")" }
+      }
+      out
+    }
+    _ => "pure"
+  }
+}
+
+///|
+fn sm_spaced(a : Array[String]) -> String {
+  let sb = StringBuilder()
+  for s in a { sb.write_string(" "); sb.write_string(s) }
+  sb.to_string()
+}
+
+///|
+fn sm_paren(e : String) -> String {
+  if e.contains(" ") && !e.starts_with("(") { "(" + e + ")" } else { e }
+}
+
+///|
+fn sm_bind(x : SmX, ind : Int, n : String, t : Ty, step : Bool, v : String) -> Unit {
+  if x.boxed.contains(n) {
+    let e = if step { sm_step(x, ind, t, v) } else { v }
+    let ty = sm_ty(x, t)
+    if x.declared.contains(n) {
+      ln_line(x.out, ind, "Rt.store " + ty + " " + sm_name(n) + " " + sm_paren(e))
+    } else {
+      x.declared.set(n, true)
+      ln_line(x.out, ind, "let " + sm_name(n) + " ← Rt.alloc " + ty + " " + sm_paren(e))
+    }
+    return
+  }
+  let arrow = if step { " ← " } else { " := " }
+  if x.declared.contains(n) {
+    ln_line(x.out, ind, sm_name(n) + arrow + v)
+  } else {
+    x.declared.set(n, true)
+    ln_line(x.out, ind, (if x.muts.contains(n) { "let mut " } else { "let " }) + sm_name(n) + " : " + sm_ty(x, t) + arrow + v)
+  }
+}
+
+///|
+fn sm_call(x : SmX, ind : Int, d : String, t : Ty, c : LCallee, args : Array[LArg], outs : Array[String]) -> Unit {
+  let vs : Array[String] = []
+  let mut_tys : Array[Ty] = []
+  let tys : Array[Ty] = []
+  for a in args {
+    match a { AVal(v) | AMut(v) => tys.push(l_expr_ty(v)) }
+    match a {
+      AVal(v) => vs.push(sm_expr(x, ind, v))
+      AMut(v) => { vs.push(sm_expr(x, ind, v)); mut_tys.push(l_expr_ty(v)) }
+    }
+  }
+  let mut step = true
+  let call = match c {
+    CItem(key, _, _) if starts_with_str(key, "ext:") && !x.g.idx.contains(key) =>
+      match sm_ext(x, ind, slice_str(key, 4, key.length()), vs, tys, t) {
+        Some((s, _)) => s
+        None => sm_no(x, "extern arguments")
+      }
+    CItem(key, targs, _) => {
+      let mut f = sm_ref(x, key)
+      if x.g.idx.get(key) is Some(i) {
+        for j, p in x.g.items[i].type_params {
+          if j < targs.length() { f = f + " (" + sm_tparam(p) + " := " + sm_ty(x, targs[j]) + ")" }
+        }
+      }
+      if x.g.idx.get(key) is Some(i) {
+        for b in x.g.items[i].bounds {
+          for j, p in x.g.items[i].type_params {
+            if p == b.tparam && j < targs.length() { f = f + " " + sm_dict(x, b.trait_key, targs[j]) }
+          }
+        }
+      }
+      f + (if vs.length() > 0 { " " + sm_join(vs, " ") } else { "" })
+    }
+    CBuiltin(f) if starts_with_str(f, "Pion.Dyn.call:") => {
+      let args : Array[String] = [vs[0] + ".obj"]
+      for i, v in vs { if i > 0 { args.push("Codec.encode " + v) } }
+      "callImpl " + sm_out_ty(x, t, mut_tys) + " " + vs[0] + ".impl " + lean_string_lit(slice_str(f, f.index_of("|") + 1, f.length())) + " [" + sm_join(args, ", ") + "]"
+    }
+    CBuiltin(f) =>
+      match sm_builtin(x, ind, f, vs, tys, t) {
+        Some((s, st)) => { step = st; s }
+        None => sm_no(x, f)
+      }
+    CConst(key) => {
+      let own = "tl:" + slice_str(key, 6, key.length())
+      "Rt.threadLocal " + sm_ty(x, t) + " " + lean_string_lit(own) + " " + sm_ref(x, own)
+    }
+    CDictMethod(d, m) =>
+      "callImpl " + sm_out_ty(x, t, mut_tys) + " " + (match d { LDParam(tp, tk) => sm_dict_name(tp, tk); LDImpl(_, _) => sm_no(x, "implementation unknown") }) + " " + lean_string_lit(m) + " [" + sm_join(sm_map(vs, fn(v) { "Codec.encode " + v }), ", ") + "]"
+    CClosure(f) => {
+      let c = sm_expr(x, ind, f)
+      "callClos " + sm_ty(x, t) + " " + c + " [" + sm_join(sm_map(vs, fn(v) { "Codec.encode " + v }), ", ") + "]"
+    }
+  }
+  if outs.length() == 0 {
+    if d.length() > 0 {
+      sm_bind(x, ind, d, t, step, call)
+    } else {
+      // The arguments are computed by now, and a value that nobody takes is nothing to do.
+      if step { ln_line(x.out, ind, (if t is TUnit { "" } else if t is TNever { "let _ : Unit ← " } else { "let _ ← " }) + call) }
+    }
+    return
+  }
+  let r = sm_fresh(x)
+  ln_line(x.out, ind, "let " + r + " ← " + call)
+  let has = (match t { TUnit | TNever => false; _ => true })
+  let n = outs.length() + (if has { 1 } else { 0 })
+  // The `mut` arguments are written before the result: `x = f(mut x)` ends with the result.
+  for i, o in outs {
+    let ot = if i < mut_tys.length() { mut_tys[i] } else { TError }
+    sm_bind(x, ind, o, ot, false, ln_tuple_get(r, if has { i + 1 } else { i }, n))
+  }
+  if d.length() > 0 { sm_bind(x, ind, d, t, false, ln_tuple_get(r, 0, n)) }
+}
+
+///|
+/// Where a block's value goes.
+enum SmEnd {
+  /// It has none.
+  SmUnit
+  /// It is the value of the `do` block.
+  SmValue
+  /// The function's result.
+  SmRet
+}
+
+///|
+fn sm_ret(x : SmX, ind : Int, v : String) -> String {
+  if x.mut_params.length() == 0 { return v }
+  let parts : Array[String] = if x.ret_unit { [] } else { [v] }
+  for p in x.mut_params { parts.push(match x.boxed.get(p) { Some(t) => sm_var(x, ind, p, t); None => sm_name(p) }) }
+  ln_tuple(parts)
+}
+
+///|
+/// A function that assigns more variables than this keeps them in cells: Lean carries `let mut`
+/// variables through every loop and branch, and takes minutes for a function with hundreds.
+let SM_MAX_MUT : Int = 100
+
+///|
+/// How many calls make a part of their own (`sm_block`).
+let SM_PART : Int = 64
+
+///|
+fn sm_is_plain_call(s : LStmt) -> Bool {
+  match s {
+    LSCall(d, t, _, _, outs, _, _) => d.length() == 0 && outs.length() == 0 && !(t is TNever)
+    _ => false
+  }
+}
+
+///|
+/// Emits `b`; false when control does not reach its end.
+fn sm_block(x : SmX, ind : Int, b : LBlock, end : SmEnd) -> Bool {
+  let from = x.out.length()
+  let mut part = 0
+  for k, s in b.stmts {
+    // Lean takes time in the square of the number of steps in a row: a long row of calls
+    // whose results nobody uses is written in parts.
+    if part > 0 {
+      part = part - 1
+      let _ = sm_stmt(x, ind + 1, s)
+      if part == 0 { ln_line(x.out, ind + 1, "pure ())") }
+      continue
+    }
+    if sm_is_plain_call(s) && k + SM_PART <= b.stmts.length() {
+      let mut n = 1
+      while n < SM_PART && sm_is_plain_call(b.stmts[k + n]) { n = n + 1 }
+      if n == SM_PART {
+        ln_line(x.out, ind, "(do")
+        let _ = sm_stmt(x, ind + 1, s)
+        part = SM_PART - 1
+        continue
+      }
+    }
+    if k < b.stmts.length() - 1 || b.tail is Some(_) {
+      if sm_go_on(x, ind, s, b, k + 1, end) is Some(goes) { return goes }
+    }
+    if !sm_stmt(x, ind, s) { return false }
+  }
+  match end {
+    SmUnit => {
+      if b.tail is Some(v) { let _ = sm_expr(x, ind, v) }
+      if x.out.length() == from { ln_line(x.out, ind, "pure ()") }
+    }
+    SmValue | SmRet => {
+      let v = match b.tail { Some(e) => sm_expr(x, ind, e); None => "()" }
+      let r = if end is SmRet { sm_ret(x, ind, v) } else { v }
+      ln_line(x.out, ind, "pure " + r)
+    }
+  }
+  true
+}
+
+///|
+/// Control never goes on after `s`.
+fn sm_leaves(s : LStmt) -> Bool {
+  match s {
+    LSCall(_, TNever, _, _, _, _, _) => true
+    LSIf(_, a, e, _, _) => sm_block_leaves(a) && sm_block_leaves(e)
+    LSMatch(_, _, arms, _, _) => {
+      for a in arms { if !sm_block_leaves(a.body) { return false } }
+      arms.length() > 0
+    }
+    _ => ln_stmt_diverges(s)
+  }
+}
+
+///|
+fn sm_block_leaves(b : LBlock) -> Bool {
+  for s in b.stmts { if sm_leaves(s) { return true } }
+  false
+}
+
+///|
+/// Where only one branch of `s` goes on, the rest of its block (from `at`) is written in that
+/// branch, in the same column when it is the last: Lean's `do` needs time exponential in the
+/// number of `if .. then return ..` that have the rest after them.
+fn sm_go_on(x : SmX, ind : Int, s : LStmt, b : LBlock, at : Int, end : SmEnd) -> Option[Bool] {
+  let (bodies, d, t) = match s {
+    LSIf(_, a, e, d, t) => ([a, e], d, t)
+    LSMatch(_, _, arms, d, t) => (sm_map_arms(arms), d, t)
+    _ => return None
+  }
+  let mut one = -1
+  for k, e in bodies {
+    if !sm_block_leaves(e) {
+      if one >= 0 { return None }
+      one = k
+    }
+  }
+  if one < 0 || bodies.length() < 2 { return None }
+  let stmts : Array[LStmt] = []
+  stmts.extend(bodies[one].stmts)
+  match bodies[one].tail {
+    Some(v) => if d.length() > 0 { stmts.push(if x.declared.contains(d) { LSAssign(d, v) } else { LSLet(d, t, v) }) }
+    None => ()
+  }
+  for k in at..<b.stmts.length() { stmts.push(b.stmts[k]) }
+  let rest = LBlock::{ stmts: stmts, tail: b.tail }
+  match s {
+    LSIf(c, a, e, _, _) => {
+      let cv = sm_expr(x, ind, c)
+      ln_line(x.out, ind, "if " + (if one == 1 { cv } else { "(!" + cv + ")" }) + " then")
+      let _ = sm_block(x, ind + 1, if one == 1 { a } else { e }, SmUnit)
+      ln_line(x.out, ind, "else")
+      Some(sm_block(x, ind, rest, end))
+    }
+    LSMatch(v, _, arms, _, _) => {
+      let cv = sm_expr(x, ind, v)
+      ln_line(x.out, ind, "match " + cv + " with")
+      let mut goes = false
+      for k, arm in arms {
+        let col = if k == one && k == arms.length() - 1 { ind } else { ind + 1 }
+        sm_arm(x, ind, col, arm)
+        if k == one { goes = sm_block(x, col, rest, end) } else { let _ = sm_block(x, col, arm.body, SmUnit) }
+      }
+      Some(goes)
+    }
+    _ => None
+  }
+}
+
+///|
+fn sm_map_arms(arms : Array[LArm]) -> Array[LBlock] {
+  let out : Array[LBlock] = []
+  for a in arms { out.push(a.body) }
+  out
+}
+
+///|
+/// `| pattern =>`, and its variables bound again where they are assigned.
+fn sm_arm(x : SmX, ind : Int, col : Int, arm : LArm) -> Unit {
+  let vars : Array[String] = []
+  sm_pat_vars(arm.pat, vars)
+  let p = match arm.pat { LPOr(ps) => sm_pats(x, ps, " | "); p => sm_pat(x, p) }
+  ln_line(x.out, ind, "| " + p + " =>")
+  sm_rebind(x, col, vars)
+}
+
+///|
+fn sm_pat(x : SmX, p : LPat) -> String {
+  match p {
+    LPWild => "_"
+    LPVar(n, _) => { x.declared.set(n, true); sm_name(n) }
+    LPBool(b) => if b { "true" } else { "false" }
+    LPCtor("Option", v, ps) =>
+      if v == "Some" { "(some " + sm_pats(x, ps, " ") + ")" } else { "none" }
+    LPCtor("Result", v, ps) =>
+      "(" + (if v == "Ok" { "Sum.inl " } else { "Sum.inr " }) + (if ps.length() == 0 { "_" } else { sm_pats(x, ps, " ") }) + ")"
+    LPCtor(ek, v, ps) =>
+      match sm_type(x.g, ek) {
+        Some(i) => "(" + x.g.types[i].lean + "." + sm_name(v) + (if ps.length() > 0 { " " } else { "" }) + sm_pats(x, ps, " ") + ")"
+        None => sm_no(x, "type unknown")
+      }
+    LPTuple(ps) => "(" + sm_pats(x, ps, ", ") + ")"
+    LPOr(ps) => "(" + sm_pats(x, ps, " | ") + ")"
+  }
+}
+
+///|
+fn sm_pats(x : SmX, ps : Array[LPat], sep : String) -> String {
+  sm_join(sm_map(ps, fn(p) { sm_pat(x, p) }), sep)
+}
+
+///|
+fn sm_pat_vars(p : LPat, out : Array[String]) -> Unit {
+  match p {
+    LPVar(n, _) => out.push(n)
+    LPCtor(_, _, ps) | LPTuple(ps) | LPOr(ps) => { for q in ps { sm_pat_vars(q, out) } }
+    _ => ()
+  }
+}
+
+///|
+/// Pattern variables and parameters are immutable in Lean: those assigned later are bound again.
+fn sm_rebind(x : SmX, ind : Int, names : Array[String]) -> Unit {
+  for n in names {
+    if x.boxed.get(n) is Some(t) {
+      ln_line(x.out, ind, "let " + sm_name(n) + " ← Rt.alloc " + sm_ty(x, t) + " " + sm_name(n))
+    } else if x.muts.contains(n) { ln_line(x.out, ind, "let mut " + sm_name(n) + " := " + sm_name(n)) }
+  }
+}
+
+///|
+/// Emits `s`; false when control does not go on after it.
+fn sm_stmt(x : SmX, ind : Int, s : LStmt) -> Bool {
+  match s {
+    LSLet(n, t, v) => { let e = sm_expr(x, ind, v); sm_bind(x, ind, n, t, false, e) }
+    LSAssign(_, LLit("null", _, _)) => () // the variable lets go of its value
+    LSAssign(n, v) => { let e = sm_expr(x, ind, v); sm_bind(x, ind, n, l_expr_ty(v), false, e) }
+    LSLetTuple(ns, ts, v) => {
+      let r = sm_fresh(x)
+      let e = sm_expr(x, ind, v)
+      ln_line(x.out, ind, "let " + r + " := " + e)
+      for i, n in ns { sm_bind(x, ind, n, ts[i], false, ln_tuple_get(r, i, ns.length())) }
+    }
+    LSSetField(n, _, path, tys, v) => { let e = sm_expr(x, ind, v); sm_set_field(x, ind, n, path, tys, e) }
+    LSCall(d, t, c, args, outs, _, _) => {
+      sm_call(x, ind, d, t, c, args, outs)
+      if t is TNever {
+        ln_line(x.out, ind, "unreachableM")
+        return false
+      }
+    }
+    LSIf(c, a, b, d, t) => {
+      let cv = sm_expr(x, ind, c)
+      return sm_branches(x, ind, d, t, "if " + cv + " then", [("", [], a), ("else", [], b)], sm_leaves(s))
+    }
+    LSMatch(v, _, arms, d, t) => {
+      let cv = sm_expr(x, ind, v)
+      let bs : Array[(String, Array[String], LBlock)] = []
+      for arm in arms {
+        let vars : Array[String] = []
+        sm_pat_vars(arm.pat, vars)
+        let p = match arm.pat { LPOr(ps) => sm_pats(x, ps, " | "); p => sm_pat(x, p) }
+        bs.push(("| " + p + " =>", vars, arm.body))
+      }
+      return sm_branches(x, ind, d, t, "match " + cv + " with", bs, sm_leaves(s))
+    }
+    LSLoop(body) => {
+      ln_line(x.out, ind, "for _ in forever do")
+      let _ = sm_block(x, ind + 1, body, SmUnit)
+      if !ln_has_break(body) {
+        ln_line(x.out, ind, "unreachableM")
+        return false
+      }
+    }
+    LSBreak => { ln_line(x.out, ind, "break"); return false }
+    LSContinue => { ln_line(x.out, ind, "continue"); return false }
+    LSReturn(v) => {
+      let e = sm_expr(x, ind, v)
+      let r = sm_ret(x, ind, e)
+      ln_line(x.out, ind, "return " + r)
+      return false
+    }
+    LSPanic(m, _) => {
+      ln_line(x.out, ind, "panicM (Str.show " + sm_str_lit(m) + ")")
+      return false
+    }
+    LSAssert(c, m, _) => {
+      let cv = sm_expr(x, ind, c)
+      ln_line(x.out, ind, "if !" + cv + " then")
+      ln_line(x.out, ind + 1, "panicM (Str.show " + sm_str_lit(m) + ")")
+    }
+    LSToElse(_) => { let _ = sm_no(x, "shared else") }
+  }
+  true
+}
+
+///|
+/// `if` and `match`: `head`, then each branch under its own line (`""`: right under `head`).
+fn sm_branches(x : SmX, ind : Int, d : String, t : Ty, head : String, bs : Array[(String, Array[String], LBlock)], diverges : Bool) -> Bool {
+  let valued = d.length() > 0 && !diverges
+  let col = if valued { ind + 1 } else { ind }
+  let boxed = valued && x.boxed.contains(d)
+  let to = if boxed { sm_fresh(x) } else { sm_name(d) }
+  if valued {
+    if !boxed { x.declared.set(d, true) }
+    ln_line(x.out, ind, (if x.muts.contains(d) && !boxed { "let mut " } else { "let " }) + to + " : " + sm_ty(x, t) + " ← " + head)
+  } else {
+    ln_line(x.out, ind, head)
+  }
+  for br in bs {
+    let (label, vars, b) = br
+    if label.length() > 0 { ln_line(x.out, col, label) }
+    sm_rebind(x, col + 1, vars)
+    let _ = sm_block(x, col + 1, b, if valued { SmValue } else { SmUnit })
+  }
+  if boxed { sm_bind(x, ind, d, t, false, to) }
+  !diverges
+}
+
+///|
+/// The locals of `b` that are assigned after their declaration (`out`), and those that a
+/// closure captures (`caps`).
+fn sm_assigned(g : SmG, b : LBlock, out : Map[String, Bool], caps : Map[String, Ty]) -> Unit {
+  let ex = fn(e : LExpr) -> Unit { sm_captured(g, e, out, caps) }
+  for s in b.stmts {
+    match s {
+      LSLet(_, _, e) | LSLetTuple(_, _, e) | LSReturn(e) | LSAssert(e, _, _) => ex(e)
+      LSAssign(_, LLit("null", _, _)) => ()
+      LSAssign(n, e) => { ex(e); out.set(n, true) }
+      LSSetField(n, _, _, tys, e) => {
+        ex(e)
+        let mut cell = false
+        for t in tys { if sm_is_cell(g, t) { cell = true } }
+        if !cell { out.set(n, true) }
+      }
+      LSCall(d, _, c, args, outs, assign, _) => {
+        if c is CClosure(f) { ex(f) }
+        for a in args { match a { AVal(e) | AMut(e) => ex(e) } }
+        if assign { out.set(d, true) }
+        for o in outs { out.set(o, true) }
+      }
+      LSIf(c, a, e, _, _) => { ex(c); sm_assigned(g, a, out, caps); sm_assigned(g, e, out, caps) }
+      LSMatch(c, _, arms, _, _) => { ex(c); for arm in arms { sm_assigned(g, arm.body, out, caps) } }
+      LSLoop(body) => sm_assigned(g, body, out, caps)
+      _ => ()
+    }
+  }
+  if b.tail is Some(e) { ex(e) }
+}
+
+///|
+/// The variable `v` of the function is made by an array literal and nothing else, and is used for
+/// nothing but its address.
+fn sm_literal_for_c(x : SmX, v : String) -> Bool {
+  let body = match x.item.lfn { Some(lfn) => lfn.body; None => return false }
+  for n in x.vars.keys() { if sm_name(n) == v { return sm_lets(body, n) == 1 && sm_only_for_c(body, n) } }
+  false
+}
+
+///|
+/// How often `b` declares `n` with a `let`.
+fn sm_lets(b : LBlock, n : String) -> Int {
+  let mut k = 0
+  for s in b.stmts {
+    match s {
+      LSLet(d, _, _) => if d == n { k = k + 1 }
+      LSIf(_, a, e, _, _) => k = k + sm_lets(a, n) + sm_lets(e, n)
+      LSMatch(_, _, arms, _, _) => { for arm in arms { k = k + sm_lets(arm.body, n) } }
+      LSLoop(body) => k = k + sm_lets(body, n)
+      _ => ()
+    }
+  }
+  k
+}
+
+///|
+fn sm_only_for_c(b : LBlock, n : String) -> Bool {
+  let no = fn(e : LExpr) -> Bool { !sm_mentions(e, n) }
+  let sub = fn(b : LBlock) -> Bool { sm_only_for_c(b, n) }
+  for s in b.stmts {
+    let ok = match s {
+      LSLet(d, _, e) => (d != n || e is LArrayLit(_, _)) && no(e)
+      LSLetTuple(ds, _, e) => !str_arr_contains(ds, n) && no(e)
+      LSReturn(e) | LSAssert(e, _, _) => no(e)
+      LSAssign(d, e) => d != n && no(e)
+      LSSetField(d, _, _, _, e) => d != n && no(e)
+      LSCall(d, _, c, args, outs, _, _) => {
+        let mut ok = d != n && !str_arr_contains(outs, n) && (match c { CClosure(f) => no(f); _ => true })
+        let ptr = match c { CBuiltin(f) => f.ends_with("array_data_ptr"); _ => false }
+        for a in args { match a { AVal(LVar(_, _)) if ptr => (); AVal(e) | AMut(e) => if !no(e) { ok = false } } }
+        ok
+      }
+      LSIf(c, a, e, _, _) => no(c) && sub(a) && sub(e)
+      LSMatch(c, _, arms, _, _) => {
+        let mut ok = no(c)
+        for arm in arms { if !sub(arm.body) { ok = false } }
+        ok
+      }
+      LSLoop(body) => sub(body)
+      _ => true
+    }
+    if !ok { return false }
+  }
+  match b.tail { Some(e) => no(e); None => true }
+}
+
+///|
+fn sm_mentions(e : LExpr, n : String) -> Bool {
+  match e {
+    LVar(v, _) => v == n
+    LBin(_, a, b, _) => sm_mentions(a, n) || sm_mentions(b, n)
+    LUn(_, a, _) | LField(a, _, _, _) | LTupleGet(a, _, _) => sm_mentions(a, n)
+    LCtor(_, _, es, _) | LStruct(_, es, _) | LTuple(es, _) | LArrayLit(es, _) | LPure(_, es, _) => { for a in es { if sm_mentions(a, n) { return true } }; false }
+    LIte(c, a, b, _) => sm_mentions(c, n) || sm_mentions(a, n) || sm_mentions(b, n)
+    LClosure(_, _, cs, _, _, _) => { for c in cs { if c.0 == n { return true } }; false }
+    _ => false
+  }
+}
+
+///|
+fn sm_captured(g : SmG, e : LExpr, out : Map[String, Bool], caps : Map[String, Ty]) -> Unit {
+  let ex = fn(e : LExpr) -> Unit { sm_captured(g, e, out, caps) }
+  match e {
+    LBin(_, a, b, _) => { ex(a); ex(b) }
+    LUn(_, a, _) | LField(a, _, _, _) | LTupleGet(a, _, _) => ex(a)
+    LCtor(_, _, es, _) | LStruct(_, es, _) | LTuple(es, _) | LArrayLit(es, _) | LPure(_, es, _) => { for a in es { ex(a) } }
+    LIte(c, a, b, _) => { ex(c); ex(a); ex(b) }
+    LClosure(_, _, cs, body, _, _) => {
+      for c in cs { caps.set(c.0, c.1) }
+      sm_assigned(g, body, out, caps)
+    }
+    _ => ()
+  }
+}
+
+///|
+/// A list pattern. Lean takes the notation `[a, b, ..]` for one only while it is short.
+fn sm_list_pat(vs : Array[String]) -> String {
+  if vs.length() < 16 { "[" + sm_join(vs, ", ") + "]" } else { sm_join(vs, " :: ") + " :: []" }
+}
+
+///|
+/// The definition of `it` (two for one of a recursive group: `f`, a call through the code
+/// table, goes to `stubs`).
+fn sm_emit_fn(g : SmG, it : SmItem, stubs : Array[String], out : Array[String]) -> Unit {
+  let lfn = match it.lfn { Some(f) => f; None => return }
+  let muts : Map[String, Bool] = Map([])
+  let caps : Map[String, Ty] = Map([])
+  sm_assigned(g, lfn.body, muts, caps)
+  for p in lfn.params { if p.is_mut { muts.set(p.name, true) } }
+  let boxed = it.boxed.copy()
+  for n in caps.keys() { if muts.contains(n) && caps.get(n) is Some(t) { boxed.set(n, t) } }
+  if muts.length() > SM_MAX_MUT { for n in muts.keys() { if lfn.var_tys.get(n) is Some(t) { boxed.set(n, t) } } }
+  let mut_params : Array[String] = []
+  let used : Map[String, Bool] = Map([])
+  for k in lfn.var_tys.keys() { used.set(k, true) }
+  let ps = StringBuilder()
+  let names : Array[String] = []
+  let x = SmX::{
+    g: g, item: it, out: [], muts: muts, declared: Map([]), used: used, next: 1,
+    mut_params: mut_params, ret_unit: (match lfn.ret_ty { TUnit | TNever => true; _ => false }),
+    boxed: boxed, vars: lfn.var_tys, closures: 0,
+  }
+  for tp in it.type_params { ps.write_string(" {" + sm_tparam(tp) + " : Type} [Codec " + sm_tparam(tp) + "]") }
+  let rets : Array[String] = if x.ret_unit { [] } else { [sm_ty(x, lfn.ret_ty)] }
+  let own : Array[String] = []
+  let encs : Array[String] = []
+  for b in it.bounds {
+    let n = b.tparam + " : " + b.trait_key
+    names.push(n)
+    ps.write_string(" («" + n + "» : ClosVal)")
+    encs.push("Rt.dict «" + n + "»")
+  }
+  for p in lfn.params {
+    encs.push("Codec.encode " + sm_name(p.name))
+    x.declared.set(p.name, true)
+    names.push(p.name)
+    if !it.boxed.contains(p.name) { own.push(p.name) }
+    let t = if it.boxed.contains(p.name) { "Addr" } else { sm_ty(x, p.ty) }
+    ps.write_string(" (" + sm_name(p.name) + " : " + t + ")")
+    if p.is_mut { mut_params.push(p.name); rets.push(t) }
+  }
+  let ret = if rets.length() == 0 { "Unit" } else { "(" + sm_join(rets, " × ") + ")" }
+  let sig = ps.to_string() + " : PionM " + ret
+  sm_rebind(x, 1, own)
+  let _ = sm_block(x, 1, lfn.body, SmRet)
+  if it.recursive {
+    stubs.push("def " + it.lean + sig + " :=")
+    let env : Array[String] = []
+    let args : Array[String] = []
+    for i, e in encs { if i < it.captured { env.push(e) } else { args.push(e) } }
+    stubs.push("  callT _ " + lean_string_lit(it.key) + " [" + sm_join(env, ", ") + "] [" + sm_join(args, ", ") + "]")
+    stubs.push("")
+  }
+  if it.cell {
+    out.push("opaque " + it.lean + " : Addr")
+    out.push("")
+  }
+  out.push("def " + it.lean + (if it.recursive { ".body" } else if it.cell { ".init" } else { "" }) + sig + " := do")
+  out.extend(x.out)
+  out.push("")
+  if it.recursive || it.coded {
+    // Of a generic function there is one code, on encoded values.
+    let vs = sm_map(names, fn(n) { "«v " + n + "»" })
+    let env : Array[String] = []
+    let args : Array[String] = []
+    for i, v in vs { if i < it.captured { env.push(v) } else { args.push(v) } }
+    let f = StringBuilder()
+    f.write_string(it.lean + (if it.recursive { ".body" } else { "" }))
+    for tp in it.type_params { f.write_string(" (" + sm_tparam(tp) + " := Val)") }
+    for n in names { f.write_string(" «a " + n + "»") }
+    out.push("def " + it.lean + ".code : List Val → List Val → Expr")
+    out.push("  | " + sm_list_pat(env) + ", " + sm_list_pat(args) + " => do")
+    for i, v in vs { out.push("    let «a " + names[i] + "» ← " + (if i < it.bounds.length() { "Rt.dictM " } else { "decodeM _ " }) + v) }
+    out.push("    liftVal (" + f.to_string() + ")")
+    out.push("  | _, _ => ubE .typeError")
+    out.push("")
+  }
+  if it.exported is Some(_) {
+    match sm_c_entry(x, lfn) {
+      Some(e) => {
+        out.push("def " + it.lean + ".export (anyThread : Bool) : PionM Unit :=")
+        out.push("  Rt.Ptr.register anyThread " + e + " (ClosVal.mk " + lean_string_lit(it.key) + " [])")
+        out.push("")
+      }
+      None => l_push_unique(it.use.why, "C can call it, with a parameter or a result that is not a value")
+    }
+  }
+}
+
+///|
+fn sm_add(g : SmG, key : String, pkg : Int, lean : String, tps : Array[String], bounds : Array[LBound], checked : Bool, captured : Int, boxed : Map[String, Ty], lower : () -> Option[LFnDef]) -> Unit {
+  if g.idx.contains(key) { return }
+  g.idx.set(key, g.items.length())
+  g.items.push(SmItem::{
+    key: key, pkg: pkg, lean: lean, type_params: tps, lower: lower, use: SmUse::{ why: [], tys: [] }, bounds: bounds,
+    cell: false, checked: checked, exported: None, soft: [], coded: false, captured: bounds.length() + captured, boxed: boxed, lfn: None, deps: [], scc: -1, recursive: false, closed: false, needs: "",
+  })
+}
+
+///|
+/// The bounds `bs` of a function or an implementation, `Eq` included. A parameter that `fds` compare
+/// with `==` has that bound without saying so.
+fn sm_bounds(tc : TypeChecker, bs : Array[TypeBound], fds : Array[FnDecl]) -> Array[LBound] {
+  let out : Array[LBound] = []
+  let eqs : Array[LBound] = []
+  for b in bs {
+    for t in b.traits {
+      match canon_trait_name(tc, t) {
+        "@builtin:Send" => ()
+        n if n == sm_eq_trait() => eqs.push(LBound::{ tparam: b.param, trait_key: n })
+        n => out.push(LBound::{ tparam: b.param, trait_key: l_gq(tc.pkg_name, n) })
+      }
+    }
+  }
+  out.extend(eqs)
+  for f in fds {
+    for p in tc.eq_tparams.get(span_key(f.span)).unwrap_or([]) {
+      let mut has = false
+      for b in out { if b.tparam == p && b.trait_key == sm_eq_trait() { has = true } }
+      if !has { out.push(LBound::{ tparam: p, trait_key: sm_eq_trait() }) }
+    }
+  }
+  out
+}
+
+///|
+/// Every function, method and constant with a body.
+fn sm_collect(g : SmG, inputs : Array[LlbcInput]) -> Unit {
+  for pi, inp in inputs {
+    let tc = inp.tc
+    let lg = pir_lg_new(tc, false)
+    lg.for_lean = true
+    g.lgs.push(lg)
+    for f in inp.pkg.files {
+      for d in f.decls {
+        match d {
+          DFn(fd) => {
+            let item = if fd.receiver_type.length() > 0 { fd.receiver_type + "::" + fd.name } else { fd.name }
+            if sig_feff_finfo(tc, item) is Some(fi) {
+              let key = sig_feff_auth_key(tc, item)
+              sm_add(g, key, pi, "Px." + sm_path([inp.name, item]), fd.type_params, sm_bounds(tc, fd.type_bounds, [fd]), fd.is_verify, 0, Map([]), fn() {
+                pir_lower_fn_subst(lg, tc, fd, fi, Map([]), key)
+              })
+            }
+          }
+          DImpl(id) => {
+            let tps : Array[String] = []
+            for a in id.target_type_args { if a is TyName(n, _, _) { tps.push(n) } }
+            for ik in tc.impls.keys() {
+              let ii = match tc.impls.get(ik) { Some(v) => v; None => continue }
+              if span_key(ii.decl.span) != span_key(id.span) { continue }
+              // The names that the checker resolved: `x::Leaf` may be written with an alias.
+              let nominal = l_gq(tc.pkg_name, ii.target_type)
+              let target = if sm_type(g, nominal) is Some(_) { nominal } else { ii.target_type }
+              let name = (if ii.trait_name == sm_eq_trait() { ii.trait_name } else { l_gq(tc.pkg_name, ii.trait_name) }) + "|" + target
+              // A trait may have no methods.
+              let bounds = sm_bounds(tc, id.type_bounds, id.methods)
+              let ms : Array[Int] = []
+              let ims = g.impls.get(name).unwrap_or([])
+              ims.push(SmImpl::{ pkg: ii.pkg_name, id: ii.pkg_name + "|" + name, type_params: tps, bounds: bounds, methods: ms })
+              g.impls.set(name, ims)
+              for md in id.methods {
+                if ii.methods.get(md.name) is Some(fi) {
+                  let key = "implfn:" + ii.pkg_name + "|" + name + "|" + md.name
+                  sm_add(g, key, pi, "Px." + sm_path([inp.name, ii.trait_name.replace("::", ".") + " for " + ii.target_type.replace("::", "."), md.name]), id.type_params, bounds, md.is_verify, 0, Map([]), fn() {
+                    pir_lower_fn_subst(lg, tc, md, fi, Map([]), key, outer=bounds)
+                  })
+                  if g.idx.get(key) is Some(i) && !ms.contains(i) { ms.push(i) }
+                }
+              }
+              break
+            }
+          }
+          DExternFn(ed) if ed.has_body =>
+            if tc.extern_fns.get(ed.name) is Some(ei) {
+              let key = "ext:" + tc.pkg_name + "::" + ed.name
+              let ps : Array[String] = []
+              for p in ed.params { ps.push(p.name) }
+              g.csyms.set(ed.c_symbol, (key, ed.any_thread))
+              sm_add(g, key, pi, "Px." + sm_path([inp.name, ed.name]), [], [], false, 0, Map([]), fn() {
+                pir_lower_stmts_fn(lg, tc, ed.name, ed.body, ps, ei.param_tys, ei.ret_ty)
+              })
+              if g.idx.get(key) is Some(i) {
+                g.items[i].exported = Some(ed.any_thread)
+                g.items[i].coded = true
+              }
+            }
+          DConst(cd) =>
+            if tc.consts.get(cd.name) is Some(ct) {
+              // A function can have the same name, and `let` is no name.
+              let path = if sig_feff_finfo(tc, cd.name) is Some(_) || tc.extern_fns.contains(cd.name) { [inp.name, cd.name, "let"] } else { [inp.name, cd.name] }
+              // Of a `#thread_local` binding this is the function that computes a thread's value.
+              sm_add(g, (if cd.is_thread_local { "tl:" } else { "const:" }) + tc.pkg_name + "::" + cd.name, pi, "Px." + sm_path(path), [], [], false, 0, Map([]), fn() {
+                pir_lower_expr_fn(lg, tc, cd.name, cd.value, ct)
+              })
+            }
+          _ => ()
+        }
+      }
+    }
+  }
+}
+
+///|
+/// Extracts every function of `inputs` (upstream first) that has a Lean form.
+pub fn lean_sem_extract(inputs : Array[LlbcInput]) -> LeanSemResult {
+  let g = SmG::{ inputs: inputs, items: [], idx: Map([]), types: [], type_idx: Map([]), lgs: [], impls: Map([]), csyms: Map([]) }
+  sm_collect(g, inputs)
+  sm_const_cells(g)
+  let adj : Array[Array[Int]] = []
+  let mut at = 0
+  while at < g.items.length() {
+    // Emitting a function adds the closures in it.
+    let it = g.items[at]
+    at = at + 1
+    if it.lfn is None { it.lfn = it.lower() }
+    if it.lfn is None { l_push_unique(it.use.why, "not lowered: " + pir_lower_diag_msg(g.lgs[it.pkg])) }
+    sm_emit_fn(g, it, [], [])
+    adj.push(it.deps)
+  }
+  let sccs = ln_sccs(adj)
+  for si, comp in sccs {
+    let rec = comp.length() > 1 || ln_self_loop(adj, comp[0])
+    for i in comp { g.items[i].scc = si; g.items[i].recursive = rec }
+  }
+  let ttext = sm_emit_types(g)
+  for it in g.items {
+    it.closed = it.use.why.length() == 0
+    for j in it.use.tys { if !g.types[j].closed { sm_open(it, "type " + g.types[j].lean + ": " + sm_type_why(g, j, [])) } }
+  }
+  let mut again = true
+  while again {
+    again = false
+    for it in g.items {
+      if !it.closed { continue }
+      for js in [it.deps, it.soft] {
+        for j in js { if it.closed && !g.items[j].closed { sm_open(it, if g.items[j].needs.length() > 0 { g.items[j].needs } else { g.items[j].key + ": " + g.items[j].use.why[0] }); again = true } }
+      }
+    }
+  }
+  let modules = sm_layout(g, sccs)
+  sm_result(g, inputs, modules, ttext)
+}
+
+///|
+/// `it` has no Lean form because of `needs`: an item or a type that it reaches, and what that lacks.
+fn sm_open(it : SmItem, needs : String) -> Unit {
+  if it.closed { it.closed = false; it.needs = needs }
+}
+
+///|
+/// Why type `i` has no Lean form.
+fn sm_type_why(g : SmG, i : Int, seen : Array[Int]) -> String {
+  let t = g.types[i]
+  if t.use.why.length() > 0 { return t.use.why[0] }
+  seen.push(i)
+  for j in t.use.tys { if !g.types[j].closed && !seen.contains(j) { return "type " + g.types[j].lean + ": " + sm_type_why(g, j, seen) } }
+  "it refers to a type that has none"
+}
+
+///|
+/// A definition, or the call through the code table that stands for a recursive function
+/// where it is used.
+struct SmUnit {
+  item : Int
+  lines : Array[String]
+  deps : Array[Int]
+  level : Int
+  /// It has the entry of the code table.
+  code : Bool
+  mut module : Int
+}
+
+///|
+/// Writes the functions that have a Lean form, now that it is known which are recursive and
+/// which are function values, and divides them into modules. What a function uses is on a
+/// lower level, so the modules of one level do not depend on each other.
+fn sm_layout(g : SmG, sccs : Array[Array[Int]]) -> Array[Array[LeanSemModule]] {
+  let units : Array[SmUnit] = []
+  // The unit that defines the name of each item.
+  let of_item = Array::make(g.items.length(), -1)
+  let mut top = 0
+  let add = fn(i : Int, lines : Array[String], deps : Array[Int], code : Bool) -> Int {
+    let mut level = 0
+    for d in deps { if units[d].level >= level { level = units[d].level + 1 } }
+    units.push(SmUnit::{ item: i, lines: lines, deps: deps, level: level, code: code, module: -1 })
+    units.length() - 1
+  }
+  for comp in sccs {
+    if !g.items[comp[0]].closed { continue }
+    let bodies : Array[Array[String]] = []
+    for i in comp {
+      let stub : Array[String] = []
+      let body : Array[String] = []
+      sm_emit_fn(g, g.items[i], stub, body)
+      bodies.push(body)
+      if g.items[i].recursive { of_item[i] = add(i, stub, [], false) }
+    }
+    for k, i in comp {
+      let deps : Array[Int] = []
+      for j in g.items[i].deps { deps.push(of_item[j]) }
+      let u = add(i, bodies[k], deps, g.items[i].recursive || g.items[i].coded)
+      if !g.items[i].recursive { of_item[i] = u }
+    }
+  }
+  for u in units { if u.level >= top { top = u.level + 1 } }
+  let out : Array[Array[LeanSemModule]] = []
+  for _ in g.inputs { out.push([]) }
+  // Per package, the units of the module being filled and their number of lines.
+  let open : Array[Array[Int]] = []
+  let size = Array::make(g.inputs.length(), 0)
+  for _ in g.inputs { open.push([]) }
+  let by_level : Array[Array[Int]] = []
+  for _ in 0..<top { by_level.push([]) }
+  for i, u in units { by_level[u.level].push(i) }
+  let close = fn(p : Int) -> Unit {
+    if open[p].length() == 0 { return }
+    out[p].push(sm_module(g, units, p, out[p].length(), open[p]))
+    open[p] = []
+    size[p] = 0
+  }
+  for level in by_level {
+    for i in level {
+      let p = g.items[units[i].item].pkg
+      if size[p] > 0 && size[p] + units[i].lines.length() > SM_MODULE_LINES { close(p) }
+      units[i].module = out[p].length()
+      open[p].push(i)
+      size[p] = size[p] + units[i].lines.length()
+    }
+    // A small rest goes on with the next level.
+    for p in 0..<out.length() { if size[p] > SM_MODULE_LINES / 4 { close(p) } }
+  }
+  for p in 0..<out.length() { close(p) }
+  out
+}
+
+///|
+/// Lean takes about 10 s for this many lines of definitions.
+let SM_MODULE_LINES : Int = 4000
+
+///|
+fn sm_module(g : SmG, units : Array[SmUnit], p : Int, n : Int, us : Array[Int]) -> LeanSemModule {
+  let deps : Array[(String, Int)] = []
+  let tdeps : Array[String] = []
+  let lines : Array[String] = []
+  let codes : Array[String] = []
+  let seen : Map[String, Bool] = Map([])
+  for i in us {
+    let u = units[i]
+    let it = g.items[u.item]
+    lines.extend(u.lines)
+    if u.code { codes.push("(" + lean_string_lit(it.key) + ", " + it.lean + ".code)") }
+    for j in it.use.tys { l_push_unique(tdeps, g.inputs[g.types[j].pkg].name) }
+    for d in u.deps {
+      let q = g.items[units[d].item].pkg
+      let m = units[d].module
+      let k = q.to_string() + " " + m.to_string()
+      if (q != p || m != n) && !seen.contains(k) { seen.set(k, true); deps.push((g.inputs[q].name, m)) }
+    }
+  }
+  lines.push("def Px." + sm_path([g.inputs[p].name]) + ".«codes " + n.to_string() + "» : List (ClosId × (List Val → List Val → Expr)) :=")
+  lines.push("  [" + sm_join(codes, ",\n   ") + "]")
+  lines.push("")
+  LeanSemModule::{ content: sm_join(lines, "\n"), deps: deps, type_deps: tdeps }
+}
+
+///|
+/// How the values of one recursive group of types are encoded: the group, and the types
+/// built from it (`Option[T]`, `(T, Int)`, ..) that need functions of their own.
+struct SmCodec {
+  g : SmG
+  u : SmUse
+  scc : Int
+  base : String
+  args : String
+  aux : Array[Ty]
+}
+
+///|
+/// `t` in a declaration names a type of the group. An argument counts, whether or not a value of it
+/// is there: the declaration and the `Codec` of a generic type are those of its arguments too.
+fn sm_rec(c : SmCodec, t : Ty) -> Bool {
+  let any = fn(ts : Array[Ty]) -> Bool { for e in ts { if sm_rec(c, e) { return true } }; false }
+  match t {
+    TOption(e) | TImmArray(e) => sm_rec(c, e)
+    TResult(a, b) => any([a, b])
+    TTuple(es) => any(es)
+    TStruct(n, args) | TEnum(n, args) =>
+      match sm_type(c.g, n) {
+        Some(i) => !c.g.types[i].is_obj && (c.g.types[i].scc == c.scc || any(args))
+        None => false
+      }
+    _ => false
+  }
+}
+
+///|
+/// The function `what` (`enc`, `dec`, `law`) for `t`, which is `sm_rec`.
+fn sm_codec_fn(c : SmCodec, what : String, t : Ty) -> String {
+  match t {
+    TStruct(n, args) | TEnum(n, args) if sm_type(c.g, n) is Some(i) && c.g.types[i].scc == c.scc => {
+      for j, a in args { if !(a is TParam(p) && p == c.g.types[i].type_params[j]) { l_push_unique(c.u.why, "recursion with other type arguments") } }
+      return c.g.types[i].lean + "." + what + "'"
+    }
+    _ => ()
+  }
+  for i, a in c.aux { if ty_to_string(a) == ty_to_string(t) { return c.base + "." + what + "'" + i.to_string() } }
+  c.aux.push(t)
+  c.base + "." + what + "'" + (c.aux.length() - 1).to_string()
+}
+
+///|
+/// The declaration of the types `ts` (indices) and their codecs.
+fn sm_emit_type_group(g : SmG, ts : Array[Int], recursive : Bool, out : Array[String]) -> Unit {
+  let t0 = g.types[ts[0]]
+  let tps = StringBuilder()
+  let targs = StringBuilder()
+  for p in t0.type_params {
+    tps.write_string(" (" + sm_tparam(p) + " : Type)")
+    targs.write_string(" " + sm_tparam(p))
+  }
+  if ts.length() > 1 { out.push("mutual") }
+  for i in ts {
+    let t = g.types[i]
+    if t.is_struct {
+      out.push("structure " + t.lean + tps.to_string() + " where")
+      let (_, names, tys) = t.variants[0]
+      for k, n in names { out.push("  " + sm_name(n) + " : " + sm_ty_in(g, t.use, tys[k], true)) }
+    } else {
+      out.push("inductive " + t.lean + tps.to_string() + " where")
+      for v in t.variants {
+        let sb = StringBuilder()
+        for k, ft in v.2 { sb.write_string(" (a" + k.to_string() + " : " + sm_ty_in(g, t.use, ft, true) + ")") }
+        out.push("  | " + sm_name(v.0) + sb.to_string())
+      }
+    }
+  }
+  if ts.length() > 1 { out.push("end") }
+  out.push("")
+  let binders = StringBuilder()
+  for p in t0.type_params { binders.write_string(" {" + sm_tparam(p) + " : Type} [Codec " + sm_tparam(p) + "]") }
+  let c = SmCodec::{ g: g, u: t0.use, scc: t0.scc, base: t0.lean, args: targs.to_string(), aux: [] }
+  let enc : Array[String] = []
+  let dec : Array[String] = []
+  let law : Array[String] = []
+  let b = binders.to_string()
+  for i in ts {
+    let t = g.types[i]
+    let ty = t.lean + c.args
+    enc.push("def " + t.lean + ".enc'" + b + " : " + ty + " → Val")
+    dec.push("def " + t.lean + ".dec'" + b + " : Val → Option (" + ty + ")")
+    law.push("theorem " + t.lean + ".law'" + b + " : ∀ x : " + ty + ", " + t.lean + ".dec' (" + t.lean + ".enc' x) = some x")
+    if !recursive {
+      sm_codec_flat(g, t, c.args, enc, dec, law)
+      continue
+    }
+    for k, v in t.variants {
+      sm_codec_case(c, t.lean + "." + (if t.is_struct { "mk" } else { sm_name(v.0) }), t.lean, k, lean_string_lit(t.lean), v.2, recursive, enc, dec, law)
+    }
+    dec.push("  | _ => none")
+  }
+  let mut k = 0
+  while k < c.aux.length() {
+    sm_codec_aux(c, k, b, enc, dec, law)
+    k = k + 1
+  }
+  let group = ts.length() + c.aux.length() > 1
+  for part in [enc, dec, law] {
+    if group { out.push("mutual") }
+    out.extend(part)
+    if group { out.push("end") }
+    out.push("")
+  }
+  for i in ts {
+    let n = g.types[i].lean
+    out.push("instance " + n + ".codec'" + b + " : Codec (" + n + c.args + ") := ⟨" + n + ".enc', " + n + ".dec', " + n + ".law', _, fun _ _ h => h⟩")
+  }
+  out.push("")
+}
+
+///|
+/// The functions of a type that does not contain itself, which take time in proportion to
+/// its size: a struct may have hundreds of fields, an enum hundreds of variants.
+fn sm_codec_flat(g : SmG, t : SmType, args : String, enc : Array[String], dec : Array[String], law : Array[String]) -> Unit {
+  if t.variants.length() == 0 { enc.push("  | x => nomatch x"); law.push("  | x => nomatch x") }
+  let mut plain = true
+  let ctors : Array[String] = []
+  for v in t.variants {
+    if v.2.length() > 0 { plain = false }
+    ctors.push(t.lean + "." + (if t.is_struct { "mk" } else { sm_name(v.0) }))
+  }
+  let cases : Array[String] = []
+  for k, v in t.variants {
+    let vars = StringBuilder()
+    let es : Array[String] = []
+    let d = StringBuilder()
+    for i, ft in v.2 {
+      let a = "a" + i.to_string()
+      vars.write_string(" " + a)
+      es.push("Codec.encode " + a)
+      d.write_string("dField fs fun (" + a + " : " + sm_ty_in(g, t.use, ft, true) + ") fs => ")
+    }
+    let x = ctors[k] + vars.to_string()
+    enc.push("  | " + x + " => .ctor " + lean_string_lit(t.lean) + " " + k.to_string() + " [" + sm_join(es, ", ") + "]")
+    cases.push(d.to_string() + "some (" + x + ")")
+    law.push("  | " + x + " => " + (if v.2.length() == 0 { "rfl" } else { "by simp (maxSteps := 10000000) only [" + t.lean + ".enc', " + t.lean + ".dec', dField_cons]" }))
+  }
+  if t.is_struct {
+    dec.push("  | .ctor _ _ fs => " + cases[0])
+  } else if plain {
+    dec.push("  | .ctor _ k _ => ([" + sm_join(ctors, ", ") + "] : List (" + t.lean + args + "))[k]?")
+  } else {
+    dec.push("  | .ctor _ k fs => match k with")
+    for k, e in cases { dec.push("    | " + k.to_string() + " => " + e) }
+    dec.push("    | _ => none")
+  }
+  dec.push("  | _ => none")
+}
+
+///|
+/// One constructor `ctor` with fields `tys`, as variant `k` of the functions of `f`.
+fn sm_codec_case(c : SmCodec, ctor : String, f : String, k : Int, id : String, tys : Array[Ty], recursive : Bool, enc : Array[String], dec : Array[String], law : Array[String]) -> Unit {
+  let vars = StringBuilder()
+  let lawvars = StringBuilder()
+  let es : Array[String] = []
+  let ps : Array[String] = []
+  let ds = StringBuilder()
+  let lemmas = StringBuilder()
+  let mut plain = false
+  for i, t in tys {
+    let a = "a" + i.to_string()
+    vars.write_string(" " + a)
+    ps.push(a)
+    if recursive && sm_rec(c, t) {
+      es.push(sm_codec_fn(c, "enc", t) + " " + a)
+      ds.write_string(" (← " + sm_codec_fn(c, "dec", t) + " " + a + ")")
+      lemmas.write_string(", " + sm_codec_fn(c, "law", t) + " " + a)
+      lawvars.write_string(" " + a)
+    } else {
+      es.push("Codec.encode " + a)
+      ds.write_string(" (← Codec.decode " + a + ")")
+      lawvars.write_string(" _")
+      plain = true
+    }
+  }
+  enc.push("  | " + ctor + vars.to_string() + " => .ctor " + id + " " + k.to_string() + " [" + sm_join(es, ", ") + "]")
+  dec.push("  | .ctor _ " + k.to_string() + " [" + sm_join(ps, ", ") + "] => " + (if tys.length() == 0 { "some " + ctor } else { "do return " + ctor + ds.to_string() }))
+  law.push("  | " + ctor + lawvars.to_string() + " => by simp [" + f + ".enc', " + f + ".dec'" + (if plain { ", Codec.decode_encode" } else { "" }) + lemmas.to_string() + "]")
+}
+
+///|
+/// The functions of auxiliary type `k`, encoded as its `Codec` instance does.
+fn sm_codec_aux(c : SmCodec, k : Int, b : String, enc : Array[String], dec : Array[String], law : Array[String]) -> Unit {
+  let t = c.aux[k]
+  let n = k.to_string()
+  let (e, d, l) = (c.base + ".enc'" + n, c.base + ".dec'" + n, c.base + ".law'" + n)
+  let ty = sm_ty_in(c.g, c.u, t, true)
+  let sub = fn(what : String, s : Ty) -> String {
+    if sm_rec(c, s) { sm_codec_fn(c, what, s) } else if what == "enc" { "Codec.encode" } else if what == "dec" { "Codec.decode" } else { "" }
+  }
+  let lem = fn(s : Ty, v : String) -> String { if sm_rec(c, s) { ", " + sm_codec_fn(c, "law", s) + " " + v } else { ", Codec.decode_encode" } }
+  enc.push("def " + e + b + " : " + ty + " → Val")
+  dec.push("def " + d + b + " : Val → Option " + ty)
+  law.push("theorem " + l + b + " : ∀ x : " + ty + ", " + d + " (" + e + " x) = some x")
+  match t {
+    TOption(s) => {
+      enc.push("  | none => .ctor \"Option\" 0 []")
+      enc.push("  | some x => .ctor \"Option\" 1 [" + sub("enc", s) + " x]")
+      dec.push("  | .ctor _ 0 [] => some none")
+      dec.push("  | .ctor _ 1 [a] => do return some (← " + sub("dec", s) + " a)")
+      dec.push("  | _ => none")
+      law.push("  | none => by simp [" + e + ", " + d + "]")
+      law.push("  | some x => by simp [" + e + ", " + d + lem(s, "x") + "]")
+    }
+    TResult(s, r) => {
+      enc.push("  | .inl x => .ctor \"Sum\" 0 [" + sub("enc", s) + " x]")
+      enc.push("  | .inr x => .ctor \"Sum\" 1 [" + sub("enc", r) + " x]")
+      dec.push("  | .ctor _ 0 [a] => do return .inl (← " + sub("dec", s) + " a)")
+      dec.push("  | .ctor _ 1 [a] => do return .inr (← " + sub("dec", r) + " a)")
+      dec.push("  | _ => none")
+      law.push("  | .inl x => by simp [" + e + ", " + d + lem(s, "x") + "]")
+      law.push("  | .inr x => by simp [" + e + ", " + d + lem(r, "x") + "]")
+    }
+    TTuple(ss) => {
+      let (s, r) = if ss.length() == 2 { (ss[0], ss[1]) } else { (ss[0], TTuple(ss.copy())) }
+      let rest = match r { TTuple(rs) if ss.length() > 2 => { let _ = rs.remove(0); TTuple(rs) } ; o => o }
+      enc.push("  | (x, y) => .ctor \"Pair\" 0 [" + sub("enc", s) + " x, " + sub("enc", rest) + " y]")
+      dec.push("  | .ctor _ _ [a, b] => do return (← " + sub("dec", s) + " a, ← " + sub("dec", rest) + " b)")
+      dec.push("  | _ => none")
+      law.push("  | (x, y) => by simp [" + e + ", " + d + lem(s, "x") + lem(rest, "y") + "]")
+    }
+    TImmArray(s) => {
+      enc.push("  | xs => .arr (" + e + "s xs)")
+      dec.push("  | .arr xs => " + d + "s xs")
+      dec.push("  | _ => none")
+      law.push("  | xs => by simp [" + e + ", " + d + ", " + l + "s xs]")
+      enc.push("def " + e + "s" + b + " : " + ty + " → List Val")
+      enc.push("  | [] => []")
+      enc.push("  | x :: xs => " + sub("enc", s) + " x :: " + e + "s xs")
+      dec.push("def " + d + "s" + b + " : List Val → Option " + ty)
+      dec.push("  | [] => some []")
+      dec.push("  | x :: xs => do return (← " + sub("dec", s) + " x) :: (← " + d + "s xs)")
+      law.push("theorem " + l + "s" + b + " : ∀ x : " + ty + ", " + d + "s (" + e + "s x) = some x")
+      law.push("  | [] => by simp [" + e + "s, " + d + "s]")
+      law.push("  | x :: xs => by simp [" + e + "s, " + d + "s" + lem(s, "x") + ", " + l + "s xs]")
+    }
+    _ => l_push_unique(c.u.why, "recursion through " + sm_ty_kind(t))
+  }
+}
+
+///|
+/// The type declarations of each package, dependencies first.
+fn sm_emit_types(g : SmG) -> Array[Array[String]] {
+  // Naming the types of the fields adds those types to `g.types`.
+  let mut i = 0
+  let adj : Array[Array[Int]] = []
+  while i < g.types.length() {
+    let t = g.types[i]
+    for v in t.variants { for ft in v.2 { let _ = sm_ty_in(g, t.use, ft, true) } }
+    adj.push(t.use.tys)
+    i = i + 1
+  }
+  let text : Array[Array[String]] = []
+  for _ in g.inputs { text.push([]) }
+  let sccs = ln_sccs(adj)
+  for si, comp in sccs { for k in comp { g.types[k].scc = si } }
+  for comp in sccs {
+    let lines : Array[String] = []
+    sm_emit_type_group(g, comp, comp.length() > 1 || ln_self_loop(adj, comp[0]), lines)
+    let mut ok = true
+    for k in comp {
+      let t = g.types[k]
+      if t.use.why.length() > 0 { ok = false }
+      if comp.length() > 1 && t.type_params.length() > 0 { l_push_unique(t.use.why, "mutually recursive generic types"); ok = false }
+      for j in t.use.tys { if g.types[j].scc != t.scc && !g.types[j].closed { ok = false } }
+    }
+    if ok {
+      for k in comp { g.types[k].closed = true }
+      text[g.types[comp[0]].pkg].extend(lines)
+    }
+  }
+  text
+}
+
+///|
+/// The steps that make the constants of a package, in the order that the compiled program has
+/// (`TypeChecker.const_init_order`).
+fn sm_inits(g : SmG, inp : LlbcInput) -> Array[String] {
+  let out : Array[String] = []
+  let names = inp.tc.const_init_order.copy()
+  for f in inp.pkg.files { for d in f.decls { if d is DConst(cd) { l_push_unique(names, cd.name) } } }
+  for n in names {
+    let it = match g.idx.get("const:" + inp.tc.pkg_name + "::" + n) { Some(i) => g.items[i]; None => continue }
+    if !it.cell { continue }
+    let whole = match it.lfn { Some(f) => sm_is_cell(g, f.ret_ty); None => false }
+    out.push((if whole { "Rt.initCell " } else { "Rt.initSlot " }) + it.lean + " " + it.lean + ".init")
+  }
+  out
+}
+
+///|
+fn sm_exports(g : SmG, pi : Int, threads : Bool) -> Array[String] {
+  let out : Array[String] = []
+  for it in g.items { if it.pkg == pi && it.exported is Some(any) && (any || !threads) { out.push(it.lean + ".export") } }
+  out
+}
+
+///|
+/// Package `pi` and those that it reaches through imports, dependencies first.
+fn sm_uses(inputs : Array[LlbcInput], pi : Int) -> Array[String] {
+  let used : Map[String, Bool] = Map([(inputs[pi].name, true)])
+  let out : Array[String] = []
+  for back in 0..=pi {
+    let inp = inputs[pi - back]
+    if !used.contains(inp.name) { continue }
+    out.push(inp.name)
+    for a in inp.tc.import_aliases.keys() { used.set(inp.tc.import_aliases[a], true) }
+    // Files of one package can give one name to different packages.
+    for f in inp.tc.file_import_aliases.keys() {
+      let al = inp.tc.file_import_aliases[f]
+      for a in al.keys() { used.set(al[a], true) }
+    }
+  }
+  out.reverse()
+  out
+}
+
+///|
+fn sm_result(g : SmG, inputs : Array[LlbcInput], modules : Array[Array[LeanSemModule]], ttext : Array[Array[String]]) -> LeanSemResult {
+  let pkgs : Array[LeanSemPkg] = []
+  let missing : Array[(String, String)] = []
+  let mut whole = true
+  for pi, inp in inputs {
+    let tdeps : Array[String] = []
+    for ty in g.types {
+      if ty.pkg == pi && ty.closed { for j in ty.use.tys { if g.types[j].pkg != pi { l_push_unique(tdeps, inputs[g.types[j].pkg].name) } } }
+    }
+    let mut items = 0
+    for it in g.items {
+      if it.pkg != pi { continue }
+      // Every package in the output is started, and C can call what it exports.
+      if it.closed { items = items + 1 } else if inp.seed || it.exported is Some(_) || it.cell { whole = false }
+      for w in it.use.why { missing.push((it.key, w)) }
+      if it.needs.length() > 0 { missing.push((it.key, "it needs " + it.needs)) }
+    }
+    pkgs.push(LeanSemPkg::{ name: inp.name, items: items, types: sm_join(ttext[pi], "\n"), type_deps: tdeps, modules: modules[pi], inits: sm_inits(g, inp),
+      exports: sm_exports(g, pi, false), thread_exports: sm_exports(g, pi, true), uses: sm_uses(inputs, pi) })
+  }
+  for t in g.types {
+    for w in t.use.why { missing.push(("type " + t.lean, w)) }
+  }
+  LeanSemResult::{ pkgs: pkgs, missing: if whole { [] } else { missing } }
+}

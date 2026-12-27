@@ -36,9 +36,39 @@ inductive Val : Type 0 where
   | clos (id : ClosId) (env : List Val)
   deriving Inhabited
 
+/-- Relational shape on an exposed heap cell: `R v v'` means foreign C code
+    may mutate the cell's value from `v` to `v'`. Exposed cells require `R` to
+    be reflexive and transitive (`ShapeRel.IsPreorder R`). -/
+abbrev ShapeRel : Type 0 := Val → Val → Prop
+
+/-- Reflexivity and transitivity required of every exposed cell's shape relation. -/
+def ShapeRel.IsPreorder (R : ShapeRel) : Prop :=
+  (∀ v, R v v) ∧ (∀ a b c, R a b → R b c → R a c)
+
+/-- Lift a unary shape predicate `P : Val → Prop` to a reflexive, transitive
+    relation `ShapeRel`: C may change any value satisfying `P` to another value
+    satisfying `P`, and otherwise can only leave it unchanged. -/
+def predShape (P : Val → Prop) : ShapeRel :=
+  fun v v' => v = v' ∨ (P v ∧ P v')
+
+theorem predShape_isPreorder (P : Val → Prop) : ShapeRel.IsPreorder (predShape P) := by
+  refine ⟨fun _ => Or.inl rfl, fun a b c hab hbc => ?_⟩
+  rcases hab with rfl | ⟨ha, hb⟩
+  · exact hbc
+  · rcases hbc with rfl | ⟨_, hc⟩
+    · exact Or.inr ⟨ha, hb⟩
+    · exact Or.inr ⟨ha, hc⟩
+
+theorem predShape_apply {P : Val → Prop} {v v' : Val} (hv : P v) (hr : predShape P v v') :
+    P v' := by
+  rcases hr with rfl | ⟨_, hv'⟩
+  · exact hv
+  · exact hv'
+
 /-- Exposure-and-shape relation passed to `Codec.retOk`, `CallbackEntry`, and
-    `checkRet`: `expRel l sh` means location `l` is exposed with a shape implying
-    `sh` (or, at `extRet`, is a lent location whose returned value satisfies `sh`). -/
+    `checkRet`: `expRel l P` means location `l` is exposed and every value reachable
+    from its current value via its shape relation satisfies `P` (or, at `extRet`,
+    is an unexposed lent location whose returned value satisfies `P`). -/
 abbrev ExpRel := Loc → (Val → Prop) → Prop
 
 /- Collect all heap locations syntactically contained inside a value or list of values. -/
@@ -174,8 +204,8 @@ instance : Codec String where
   decode_encode _ := rfl
 
 instance : Codec Pion.Double where
-  encode d := .bits 64 d.bits.bv
-  decode | .bits 64 b => some ⟨⟨b⟩⟩ | _ => none
+  encode d := .ctor "Double" 0 [.bits 64 d.bits.bv]
+  decode | .ctor "Double" 0 [.bits 64 b] => some ⟨⟨b⟩⟩ | _ => none
   decode_encode _ := rfl
 
 instance {α : Type 0} [Codec α] : Codec (Ref α) where
@@ -297,6 +327,43 @@ instance {α : Type 0} [Codec α] : Codec (List α) where
 /-- Shape predicate for a fixed-length byte array (`List Aeneas.Std.U8` of length `n`). -/
 def byteArrayShape (n : Nat) (v : Val) : Prop :=
   ∃ bs : List Aeneas.Std.U8, bs.length = n ∧ v = Codec.encode bs
+
+/-- Relational shape for a Pion `Array[α]` / `Bytes` whose element count is
+    preserved by C mutations: if the cell currently holds `xs : List α`, C may
+    mutate it only to a `List α` of the SAME length; if Pion later pushes or pops
+    (changing the length), C must preserve the NEW length. -/
+def sameArrLenShape (α : Type 0) [Codec α] : ShapeRel :=
+  fun v v' => v = v' ∨
+    ∃ xs ys : List α, xs.length = ys.length ∧ v = Codec.encode xs ∧ v' = Codec.encode ys
+
+theorem sameArrLenShape_isPreorder (α : Type 0) [Codec α] :
+    ShapeRel.IsPreorder (sameArrLenShape α) := by
+  refine ⟨fun _ => Or.inl rfl, fun a b c hab hbc => ?_⟩
+  rcases hab with rfl | ⟨xs, ys, hlen1, rfl, rfl⟩
+  · exact hbc
+  · rcases hbc with rfl | ⟨ys', zs, hlen2, heq, rfl⟩
+    · exact Or.inr ⟨xs, ys, hlen1, rfl, rfl⟩
+    · have hy : ys = ys' := by
+        have hd := congrArg (Codec.decode (α := List α)) heq
+        simp only [Codec.decode_encode, Option.some.injEq] at hd
+        exact hd
+      subst hy
+      exact Or.inr ⟨xs, zs, hlen1.trans hlen2, rfl, rfl⟩
+
+theorem sameArrLenShape_apply {α : Type 0} [Codec α] {xs : List α} {v' : Val}
+    (hr : sameArrLenShape α (Codec.encode xs) v') :
+    ∃ ys : List α, ys.length = xs.length ∧ v' = Codec.encode ys := by
+  rcases hr with rfl | ⟨xs', ys, hlen, heq, rfl⟩
+  · exact ⟨xs, rfl, rfl⟩
+  · have hx : xs = xs' := by
+      have hd := congrArg (Codec.decode (α := List α)) heq
+      simp only [Codec.decode_encode, Option.some.injEq] at hd
+      exact hd
+    subst hx
+    exact ⟨ys, hlen.symm, rfl⟩
+
+/-- Relational shape for a byte array (`List U8`) preserving current length. -/
+abbrev sameByteArrayLenShape : ShapeRel := sameArrLenShape Aeneas.Std.U8
 
 theorem byteArray_locs_nil (bs : List Aeneas.Std.U8) :
     (Codec.encode bs).locs = [] := by

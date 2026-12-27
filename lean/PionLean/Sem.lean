@@ -7,4 +7,6 @@ import PionLean.Sem.Value
 import PionLean.Sem.Lang
 import PionLean.Sem.Logic
 import PionLean.Sem.Tactics
+import PionLean.Sem.Extract
+import PionLean.Sem.Rt
 import PionLean.Sem.Adequacy

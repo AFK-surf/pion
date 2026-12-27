@@ -3,9 +3,11 @@ Iris-free adequacy theorems for Pion's operational semantics.
 All entry points are polymorphic over any ghost-functor bundle `GF` satisfying
 `[PionGpreS .hasLC GF]` (with `PionS` as the default concrete instance), so proofs
 using additional user ghost state can export plain Lean conclusions directly.
-Provides safety + postcondition (`pion_adequate`), every-step external trace
-invariants (`pion_trace_invariant_adequacy`), and strong normalization + result
-termination adequacy (`pion_total_adequate`, `pion_terminates_with_result`).
+Provides safety + postcondition (`pion_adequate`, `pion_adequate_tid`), every-step
+external trace invariants (`pion_trace_invariant_adequacy`,
+`pion_trace_invariant_adequacy_tid`), and strong normalization + result termination
+adequacy (`pion_total_adequate`, `pion_total_adequate_tid`,
+`pion_terminates_with_result`).
 -/
 
 import Iris.ProgramLogic.Adequacy
@@ -24,13 +26,14 @@ open Iris.Std Iris.Algebra
     `invGS` and `ct` remain definitionally transparent for adequacy proofs. -/
 abbrev mkPionGS {GF : BundledGFunctors} [hPre : PionGpreS .hasLC GF]
     (hInv : InvGS_gen .hasLC GF)
-    (γh γr γw γe γt γcb : GName) (ct : CodeTable) : PionGS .hasLC GF where
+    (γh γr γw γe γt γcb γtid : GName) (ct : CodeTable) : PionGS .hasLC GF where
   invGS := hInv
   heapG := hPre.heapG
   readG := hPre.readG
   exposedG := hPre.exposedG
   traceG := hPre.traceG
   cbG := hPre.cbG
+  tidG := hPre.tidG
   tokenG := hPre.tokenG
   heapName := γh
   readName := γr
@@ -38,38 +41,57 @@ abbrev mkPionGS {GF : BundledGFunctors} [hPre : PionGpreS .hasLC GF]
   exposedName := γe
   traceName := γt
   cbName := γcb
+  tidName := γtid
   ct := ct
 
-/-- Initialize `PionGS` for any `[PionGpreS .hasLC GF]` from an empty heap and
-    empty callback list, yielding `stateInterp`, `traceIs t0`, and `noCallbacks`. -/
+/-- Initialize `PionGS` for any `[PionGpreS .hasLC GF]` from an empty heap, empty
+    callback list, and `nextTid = 0`, yielding `stateInterp`, `traceIs t0`,
+    `noCallbacks`, and the main thread's exclusive `tidToken 0`. -/
 theorem pion_init_empty {GF : BundledGFunctors} [hPre : PionGpreS .hasLC GF]
     (hInv : InvGS_gen .hasLC GF) (t0 : Trace) (ct : CodeTable) :
-    ⊢ |==> ∃ (γh γr γw γe γt γcb : GName),
-        @stateInterp _ _ _ (@instPionStateInterp .hasLC GF (mkPionGS hInv γh γr γw γe γt γcb ct))
-          ⟨∅, t0, [], ct⟩ 0 [] 0 ∗
-        @traceIs .hasLC GF (mkPionGS hInv γh γr γw γe γt γcb ct) t0 ∗
-        @noCallbacks .hasLC GF (mkPionGS hInv γh γr γw γe γt γcb ct) := by
-  let : GhostMapG GF Nat (Option Val) PionMapF := hPre.heapG
-  let : GhostMapG GF Nat (Loc × DFrac × Option Val) PionMapF := hPre.readG
-  let : GhostMapG GF Nat (Val → Prop) PionMapF := hPre.exposedG
+    ⊢ |==> ∃ (γh γr γw γe γt γcb γtid : GName),
+        @stateInterp _ _ _ (@instPionStateInterp .hasLC GF (mkPionGS hInv γh γr γw γe γt γcb γtid ct))
+          ⟨∅, t0, [], ct, 0⟩ 0 [] 0 ∗
+        @traceIs .hasLC GF (mkPionGS hInv γh γr γw γe γt γcb γtid ct) t0 ∗
+        @noCallbacks .hasLC GF (mkPionGS hInv γh γr γw γe γt γcb γtid ct) ∗
+        @tidToken .hasLC GF (mkPionGS hInv γh γr γw γe γt γcb γtid ct) 0 := by
+  let : GhostMapG GF Nat HeapSlot PionMapF := hPre.heapG
+  let : GhostMapG GF Nat (Loc × DFrac × HeapSlot) PionMapF := hPre.readG
+  let : GhostMapG GF Nat ShapeRel PionMapF := hPre.exposedG
   let : GhostMapG GF Nat Trace PionMapF := hPre.traceG
   let : GhostMapG GF Nat (List CallbackEntry) PionMapF := hPre.cbG
+  let : GhostMapG GF Nat Unit PionMapF := hPre.tidG
   let : TokenG GF := hPre.tokenG
-  imod ghost_map_alloc_empty (GF := GF) (K := Nat) (V := Option Val) (H := PionMapF) with ⟨%γh, Hgh⟩
-  imod ghost_map_alloc_empty (GF := GF) (K := Nat) (V := Loc × DFrac × Option Val) (H := PionMapF) with ⟨%γr, HrA⟩
-  imod ghost_map_alloc_empty (GF := GF) (K := Nat) (V := Option Val) (H := PionMapF) with ⟨%γw, HwA⟩
-  imod ghost_map_alloc_empty (GF := GF) (K := Nat) (V := Val → Prop) (H := PionMapF) with ⟨%γe, HexpA⟩
+  imod ghost_map_alloc_empty (GF := GF) (K := Nat) (V := HeapSlot) (H := PionMapF) with ⟨%γh, Hgh⟩
+  imod ghost_map_alloc_empty (GF := GF) (K := Nat) (V := Loc × DFrac × HeapSlot) (H := PionMapF) with ⟨%γr, HrA⟩
+  imod ghost_map_alloc_empty (GF := GF) (K := Nat) (V := HeapSlot) (H := PionMapF) with ⟨%γw, HwA⟩
+  imod ghost_map_alloc_empty (GF := GF) (K := Nat) (V := ShapeRel) (H := PionMapF) with ⟨%γe, HexpA⟩
   imod ghost_map_alloc_empty (GF := GF) (K := Nat) (V := Trace) (H := PionMapF) with ⟨%γt, HtrA⟩
   imod ghost_map_alloc_empty (GF := GF) (K := Nat) (V := List CallbackEntry) (H := PionMapF) with ⟨%γcb, HcbA⟩
+  imod ghost_map_alloc_empty (GF := GF) (K := Nat) (V := Unit) (H := PionMapF) with ⟨%γtid, HtidA⟩
   imod ghost_map_insert 0 t0 (LawfulPartialMap.get?_empty (M := PionMapF) 0) $$ HtrA with ⟨HtrA, Htr⟩
   imod ghost_map_insert 0 ([] : List CallbackEntry) (LawfulPartialMap.get?_empty (M := PionMapF) 0) $$ HcbA
     with ⟨HcbA, Hcb⟩
+  imod ghost_map_insert 0 () (LawfulPartialMap.get?_empty (M := PionMapF) 0) $$ HtidA
+    with ⟨HtidA, Htid0⟩
   imodintro
-  iexists γh, γr, γw, γe, γt, γcb
-  isplitl [HtrA HcbA Hgh HrA HwA HexpA]
+  iexists γh, γr, γw, γe, γt, γcb, γtid
+  isplitl [HtrA HcbA HtidA Hgh HrA HwA HexpA]
   · isimp [stateInterp]
     isplitr; · ipureintro; rfl
     iframe HtrA HcbA
+    isplitl [HtidA]
+    · iexists (Iris.Std.insert (∅ : PionMapF Unit) 0 ())
+      isplitr
+      · ipureintro
+        intro t
+        by_cases ht : t = 0
+        · subst ht; rw [LawfulPartialMap.get?_insert_eq rfl]; simp
+        · rw [LawfulPartialMap.get?_insert_ne (Ne.symm ht), LawfulPartialMap.get?_empty]
+          constructor
+          · intro h; cases h
+          · intro h; omega
+      · iexact HtidA
     iexists ∅, ∅, ∅, ∅
     isplitr
     · ipureintro
@@ -84,9 +106,30 @@ theorem pion_init_empty {GF : BundledGFunctors} [hPre : PionGpreS .hasLC GF]
     · iapply BigSepM.bigSepM_empty.mpr; itrivial
   · isplitl [Htr]
     · unfold traceIs; iexact Htr
+    isplitl [Hcb]
     · unfold noCallbacks cbListIs; iexact Hcb
+    · unfold tidToken tidOwned; iexact Htid0
 
 /-! ## 2. Iris-free safety, trace-invariant, and termination adequacy theorems -/
+
+/-- Safety + postcondition adequacy handing the main thread's exclusive `tidToken 0`. -/
+theorem pion_adequate_tid {GF : BundledGFunctors} [PionGpreS .hasLC GF]
+    (e : Expr) (t0 : Trace) (ct : CodeTable) (φ : Val → Prop)
+    (Hwp : ∀ [hGS : PionGS .hasLC GF], hGS.ct = ct →
+      @traceIs .hasLC GF hGS t0 ∗ @noCallbacks .hasLC GF hGS ∗ @tidToken .hasLC GF hGS 0 ⊢
+        iprop(WP e @ Stuckness.NotStuck ; ⊤ {{ v, ⌜φ v⌝ }})) :
+    adequate .NotStuck e ⟨∅, t0, [], ct, 0⟩ (fun v _ => φ v) := by
+  refine wp_adequacy (GF := GF) .NotStuck e ⟨∅, t0, [], ct, 0⟩ φ ?_
+  intro hInv κs
+  imod pion_init_empty (GF := GF) hInv t0 ct
+    with ⟨%γh, %γr, %γw, %γe, %γt, %γcb, %γtid, Hinterp, Htr, Hcb, Htid0⟩
+  let hGS := mkPionGS (GF := GF) hInv γh γr γw γe γt γcb γtid ct
+  imodintro
+  iexists (fun σ' _ => @stateInterp _ _ _ (@instPionStateInterp .hasLC GF hGS) σ' 0 [] 0),
+          (fun _ => iprop(True))
+  isplitl [Hinterp]
+  · iexact Hinterp
+  · iapply Hwp rfl $$ [$Htr $Hcb $Htid0]
 
 /-- Standard safety + postcondition adequacy for any `[PionGpreS .hasLC GF]`. -/
 theorem pion_adequate {GF : BundledGFunctors} [PionGpreS .hasLC GF]
@@ -94,30 +137,21 @@ theorem pion_adequate {GF : BundledGFunctors} [PionGpreS .hasLC GF]
     (Hwp : ∀ [hGS : PionGS .hasLC GF], hGS.ct = ct →
       @traceIs .hasLC GF hGS t0 ∗ @noCallbacks .hasLC GF hGS ⊢
         iprop(WP e @ Stuckness.NotStuck ; ⊤ {{ v, ⌜φ v⌝ }})) :
-    adequate .NotStuck e ⟨∅, t0, [], ct⟩ (fun v _ => φ v) := by
-  refine wp_adequacy (GF := GF) .NotStuck e ⟨∅, t0, [], ct⟩ φ ?_
-  intro hInv κs
-  imod pion_init_empty (GF := GF) hInv t0 ct with ⟨%γh, %γr, %γw, %γe, %γt, %γcb, Hinterp, Htr, Hcb⟩
-  let hGS := mkPionGS (GF := GF) hInv γh γr γw γe γt γcb ct
-  imodintro
-  iexists (fun σ' _ => @stateInterp _ _ _ (@instPionStateInterp .hasLC GF hGS) σ' 0 [] 0),
-          (fun _ => iprop(True))
-  isplitl [Hinterp]
-  · iexact Hinterp
-  · iapply Hwp rfl $$ [$Htr $Hcb]
+    adequate .NotStuck e ⟨∅, t0, [], ct, 0⟩ (fun v _ => φ v) :=
+  pion_adequate_tid (GF := GF) e t0 ct φ fun hct => by
+    iintro ⟨Htr, Hcb, _⟩
+    iapply Hwp hct $$ [$Htr $Hcb]
 
-/-- Every-step Iris-free trace-invariant adequacy for any `[PionGpreS .hasLC GF]`:
-    at EVERY reachable intermediate configuration `(t2, σ₂)`, both `NotStuck` and
-    `P σ₂.trace` hold. -/
-theorem pion_trace_invariant_adequacy {GF : BundledGFunctors} [PionGpreS .hasLC GF]
+/-- Every-step trace-invariant adequacy handing the main thread's exclusive `tidToken 0`. -/
+theorem pion_trace_invariant_adequacy_tid {GF : BundledGFunctors} [PionGpreS .hasLC GF]
     (e : Expr) (t0 : Trace) (ct : CodeTable) (P : Trace → Prop)
     (Hwp : ∀ [hGS : PionGS .hasLC GF], hGS.ct = ct →
-      @traceIs .hasLC GF hGS t0 ∗ @noCallbacks .hasLC GF hGS ⊢
+      @traceIs .hasLC GF hGS t0 ∗ @noCallbacks .hasLC GF hGS ∗ @tidToken .hasLC GF hGS 0 ⊢
         |={⊤}=> ∃ (N : Namespace) (R : Trace → IProp GF),
           inv N (iprop(∃ t : Trace, @traceIs .hasLC GF hGS t ∗ ⌜P t⌝ ∗ R t)) ∗
           iprop(WP e @ Stuckness.NotStuck ; ⊤ {{ _v, True }}))
     {t2 : List Expr} {σ₂ : PionState}
-    (hsteps : ([e], ⟨∅, t0, [], ct⟩) -·->ₜₚ* (t2, σ₂)) :
+    (hsteps : ([e], ⟨∅, t0, [], ct, 0⟩) -·->ₜₚ* (t2, σ₂)) :
     (∀ e2 ∈ t2, PrimStep.NotStuck (e2, σ₂)) ∧ P σ₂.trace := by
   obtain ⟨n, κs, hnsteps⟩ := (Language.erasedStep_nSteps _ _).mp hsteps
   have hκnil : κs = [] := by
@@ -126,11 +160,12 @@ theorem pion_trace_invariant_adequacy {GF : BundledGFunctors} [PionGpreS .hasLC 
     | cons x _ => exact Empty.elim x
   subst hκnil
   refine wp_strong_adequacy_gen (GF := GF) (hlc := .hasLC) .NotStuck
-    [e] ⟨∅, t0, [], ct⟩ n [] t2 σ₂ _ (fun _ => 0) ?_ hnsteps
+    [e] ⟨∅, t0, [], ct, 0⟩ n [] t2 σ₂ _ (fun _ => 0) ?_ hnsteps
   intro hInv
-  imod pion_init_empty (GF := GF) hInv t0 ct with ⟨%γh, %γr, %γw, %γe, %γt, %γcb, Hinterp, Htr, Hcb⟩
-  let hGS := mkPionGS (GF := GF) hInv γh γr γw γe γt γcb ct
-  imod Hwp rfl $$ [$Htr $Hcb] with ⟨%N, %R, #Hinv, He⟩
+  imod pion_init_empty (GF := GF) hInv t0 ct
+    with ⟨%γh, %γr, %γw, %γe, %γt, %γcb, %γtid, Hinterp, Htr, Hcb, Htid0⟩
+  let hGS := mkPionGS (GF := GF) hInv γh γr γw γe γt γcb γtid ct
+  imod Hwp rfl $$ [$Htr $Hcb $Htid0] with ⟨%N, %R, #Hinv, He⟩
   imodintro
   iexists (fun σ' _ _ _ => @stateInterp _ _ _ (@instPionStateInterp .hasLC GF hGS) σ' 0 [] 0),
           [fun _ => iprop(True)],
@@ -166,6 +201,21 @@ theorem pion_trace_invariant_adequacy {GF : BundledGFunctors} [PionGpreS .hasLC 
     ipureintro
     exact ⟨fun e2 he2 => hns e2 rfl he2, HtrEq.symm ▸ hP⟩
 
+/-- Every-step Iris-free trace-invariant adequacy for any `[PionGpreS .hasLC GF]`. -/
+theorem pion_trace_invariant_adequacy {GF : BundledGFunctors} [PionGpreS .hasLC GF]
+    (e : Expr) (t0 : Trace) (ct : CodeTable) (P : Trace → Prop)
+    (Hwp : ∀ [hGS : PionGS .hasLC GF], hGS.ct = ct →
+      @traceIs .hasLC GF hGS t0 ∗ @noCallbacks .hasLC GF hGS ⊢
+        |={⊤}=> ∃ (N : Namespace) (R : Trace → IProp GF),
+          inv N (iprop(∃ t : Trace, @traceIs .hasLC GF hGS t ∗ ⌜P t⌝ ∗ R t)) ∗
+          iprop(WP e @ Stuckness.NotStuck ; ⊤ {{ _v, True }}))
+    {t2 : List Expr} {σ₂ : PionState}
+    (hsteps : ([e], ⟨∅, t0, [], ct, 0⟩) -·->ₜₚ* (t2, σ₂)) :
+    (∀ e2 ∈ t2, PrimStep.NotStuck (e2, σ₂)) ∧ P σ₂.trace :=
+  pion_trace_invariant_adequacy_tid (GF := GF) e t0 ct P (fun hct => by
+    iintro ⟨Htr, Hcb, _⟩
+    iapply Hwp hct $$ [$Htr $Hcb]) hsteps
+
 /-- Convenience corollary: every terminating execution returns a value satisfying `φ`. -/
 theorem pion_result_of_wp {GF : BundledGFunctors} [PionGpreS .hasLC GF]
     (e : Expr) (t0 : Trace) (ct : CodeTable) (φ : Val → Prop)
@@ -173,7 +223,7 @@ theorem pion_result_of_wp {GF : BundledGFunctors} [PionGpreS .hasLC GF]
       @traceIs .hasLC GF hGS t0 ∗ @noCallbacks .hasLC GF hGS ⊢
         iprop(WP e @ Stuckness.NotStuck ; ⊤ {{ v, ⌜φ v⌝ }}))
     {v : Val} {t2' : List Expr} {σ₂ : PionState}
-    (hsteps : ([e], ⟨∅, t0, [], ct⟩) -·->ₜₚ* (ITree.ret v :: t2', σ₂)) :
+    (hsteps : ([e], ⟨∅, t0, [], ct, 0⟩) -·->ₜₚ* (ITree.ret v :: t2', σ₂)) :
     φ v :=
   (pion_adequate (GF := GF) e t0 ct φ Hwp).adequate_result t2' σ₂ v hsteps
 
@@ -184,27 +234,26 @@ theorem pion_not_stuck_of_wp {GF : BundledGFunctors} [PionGpreS .hasLC GF]
       @traceIs .hasLC GF hGS t0 ∗ @noCallbacks .hasLC GF hGS ⊢
         iprop(WP e @ Stuckness.NotStuck ; ⊤ {{ _v, True }}))
     {t2 : List Expr} {σ₂ : PionState} {e2 : Expr}
-    (hsteps : ([e], ⟨∅, t0, [], ct⟩) -·->ₜₚ* (t2, σ₂)) (hmem : e2 ∈ t2) :
+    (hsteps : ([e], ⟨∅, t0, [], ct, 0⟩) -·->ₜₚ* (t2, σ₂)) (hmem : e2 ∈ t2) :
     PrimStep.NotStuck (e2, σ₂) :=
   (pion_adequate (GF := GF) e t0 ct (fun _ => True) Hwp).adequate_not_stuck t2 σ₂ e2 rfl hsteps hmem
 
-/-- Iris-free termination + safety + postcondition adequacy from `TWP` for any
-    `[PionGpreS .hasLC GF]`: exports strong normalization under `Language.ErasedStep`,
-    every-step `NotStuck`, and postcondition `φ` on termination. -/
-theorem pion_total_adequate {GF : BundledGFunctors} [PionGpreS .hasLC GF]
+/-- Total adequacy from `TWP` handing the main thread's exclusive `tidToken 0`. -/
+theorem pion_total_adequate_tid {GF : BundledGFunctors} [PionGpreS .hasLC GF]
     (e : Expr) (t0 : Trace) (ct : CodeTable) (φ : Val → Prop)
     (Htwp : ∀ [hGS : PionGS .hasLC GF], hGS.ct = ct →
-      @traceIs .hasLC GF hGS t0 ∗ @noCallbacks .hasLC GF hGS ⊢
+      @traceIs .hasLC GF hGS t0 ∗ @noCallbacks .hasLC GF hGS ∗ @tidToken .hasLC GF hGS 0 ⊢
         iprop(WP e @ Stuckness.NotStuck ; ⊤ [{ v, ⌜φ v⌝ }])) :
-    Relation.StronglyNormalizing Language.ErasedStep ([e], ⟨∅, t0, [], ct⟩) ∧
-    (∀ t2 σ₂ e2, ([e], ⟨∅, t0, [], ct⟩) -·->ₜₚ* (t2, σ₂) → e2 ∈ t2 → PrimStep.NotStuck (e2, σ₂)) ∧
-    (∀ v t2' σ₂, ([e], ⟨∅, t0, [], ct⟩) -·->ₜₚ* (ITree.ret v :: t2', σ₂) → φ v) := by
-  have hsn : Relation.StronglyNormalizing Language.ErasedStep ([e], ⟨∅, t0, [], ct⟩) := by
-    refine twp_total (GF := GF) (hlc := .hasLC) .NotStuck e ⟨∅, t0, [], ct⟩
+    Relation.StronglyNormalizing Language.ErasedStep ([e], ⟨∅, t0, [], ct, 0⟩) ∧
+    (∀ t2 σ₂ e2, ([e], ⟨∅, t0, [], ct, 0⟩) -·->ₜₚ* (t2, σ₂) → e2 ∈ t2 → PrimStep.NotStuck (e2, σ₂)) ∧
+    (∀ v t2' σ₂, ([e], ⟨∅, t0, [], ct, 0⟩) -·->ₜₚ* (ITree.ret v :: t2', σ₂) → φ v) := by
+  have hsn : Relation.StronglyNormalizing Language.ErasedStep ([e], ⟨∅, t0, [], ct, 0⟩) := by
+    refine twp_total (GF := GF) (hlc := .hasLC) .NotStuck e ⟨∅, t0, [], ct, 0⟩
       (fun _ => iprop(True)) 0 0 ?_
     intro hInv
-    imod pion_init_empty (GF := GF) hInv t0 ct with ⟨%γh, %γr, %γw, %γe, %γt, %γcb, Hinterp, Htr, Hcb⟩
-    let hGS := mkPionGS (GF := GF) hInv γh γr γw γe γt γcb ct
+    imod pion_init_empty (GF := GF) hInv t0 ct
+      with ⟨%γh, %γr, %γw, %γe, %γt, %γcb, %γtid, Hinterp, Htr, Hcb, Htid0⟩
+    let hGS := mkPionGS (GF := GF) hInv γh γr γw γe γt γcb γtid ct
     imodintro
     iexists (fun σ' _ _ _ => @stateInterp _ _ _ (@instPionStateInterp .hasLC GF hGS) σ' 0 [] 0),
             (fun _ => 0),
@@ -213,16 +262,30 @@ theorem pion_total_adequate {GF : BundledGFunctors} [PionGpreS .hasLC GF]
     isplitl [Hinterp]
     · iexact Hinterp
     iintro -
-    iapply twp.wand $$ [Htr Hcb]
-    · iapply Htwp rfl $$ [$Htr $Hcb]
+    iapply twp.wand $$ [Htr Hcb Htid0]
+    · iapply Htwp rfl $$ [$Htr $Hcb $Htid0]
     iintro %_ _; itrivial
-  have hadeq := pion_adequate (GF := GF) e t0 ct φ fun hct => by
+  have hadeq := pion_adequate_tid (GF := GF) e t0 ct φ fun hct => by
     iintro H
     iapply twp.to_wp
     iapply Htwp hct $$ H
   exact ⟨hsn,
     fun t2 σ₂ e2 hsteps hmem => hadeq.adequate_not_stuck t2 σ₂ e2 rfl hsteps hmem,
     fun v t2' σ₂ hsteps => hadeq.adequate_result t2' σ₂ v hsteps⟩
+
+/-- Iris-free termination + safety + postcondition adequacy from `TWP` for any
+    `[PionGpreS .hasLC GF]`. -/
+theorem pion_total_adequate {GF : BundledGFunctors} [PionGpreS .hasLC GF]
+    (e : Expr) (t0 : Trace) (ct : CodeTable) (φ : Val → Prop)
+    (Htwp : ∀ [hGS : PionGS .hasLC GF], hGS.ct = ct →
+      @traceIs .hasLC GF hGS t0 ∗ @noCallbacks .hasLC GF hGS ⊢
+        iprop(WP e @ Stuckness.NotStuck ; ⊤ [{ v, ⌜φ v⌝ }])) :
+    Relation.StronglyNormalizing Language.ErasedStep ([e], ⟨∅, t0, [], ct, 0⟩) ∧
+    (∀ t2 σ₂ e2, ([e], ⟨∅, t0, [], ct, 0⟩) -·->ₜₚ* (t2, σ₂) → e2 ∈ t2 → PrimStep.NotStuck (e2, σ₂)) ∧
+    (∀ v t2' σ₂, ([e], ⟨∅, t0, [], ct, 0⟩) -·->ₜₚ* (ITree.ret v :: t2', σ₂) → φ v) :=
+  pion_total_adequate_tid (GF := GF) e t0 ct φ fun hct => by
+    iintro ⟨Htr, Hcb, _⟩
+    iapply Htwp hct $$ [$Htr $Hcb]
 
 /-- Direct termination corollary: from `TWP`, execution always reaches a terminal
     value configuration in finitely many steps whose return value satisfies `φ`. -/
@@ -232,13 +295,13 @@ theorem pion_terminates_with_result {GF : BundledGFunctors} [PionGpreS .hasLC GF
       @traceIs .hasLC GF hGS t0 ∗ @noCallbacks .hasLC GF hGS ⊢
         iprop(WP e @ Stuckness.NotStuck ; ⊤ [{ v, ⌜φ v⌝ }])) :
     ∃ (v : Val) (t2' : List Expr) (σ₂ : PionState),
-      ([e], ⟨∅, t0, [], ct⟩) -·->ₜₚ* (ITree.ret v :: t2', σ₂) ∧
+      ([e], ⟨∅, t0, [], ct, 0⟩) -·->ₜₚ* (ITree.ret v :: t2', σ₂) ∧
       (∀ e' ∈ t2', ∃ v', toVal e' = some v') ∧
       φ v := by
   obtain ⟨hsn, hns, hres⟩ := pion_total_adequate (GF := GF) e t0 ct φ Htwp
   have hex : ∀ ρ, Relation.StronglyNormalizing Language.ErasedStep ρ →
-      ([e], ⟨∅, t0, [], ct⟩) -·->ₜₚ* ρ →
-      ∃ ρ_fin, ([e], ⟨∅, t0, [], ct⟩) -·->ₜₚ* ρ_fin ∧
+      ([e], ⟨∅, t0, [], ct, 0⟩) -·->ₜₚ* ρ →
+      ∃ ρ_fin, ([e], ⟨∅, t0, [], ct, 0⟩) -·->ₜₚ* ρ_fin ∧
         ∀ ρ', ¬ (ρ_fin -·->ₜₚ ρ') := by
     intro ρ hacc
     induction hacc with

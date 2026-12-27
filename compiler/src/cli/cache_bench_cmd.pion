@@ -3627,7 +3627,82 @@ fn drv_extract_lean_write_and_report(
 }
 
 ///|
-/// `pionc extract-lean --out <dir> [--pkg <name>|--package <name>|-p <name>]... [--locked] [--offline] [--json] [path]` (SPEC §5.5):
+/// `extract-lean --heap`: the emitter that will replace the `#verify` one (`lean_sem.pion`).
+/// Writes `Pt/<Pkg>.lean` (types), `Px/<Pkg>/M<n>.lean` (functions) and `Px/<Pkg>.lean`, or nothing if a
+/// function has no Lean form.
+fn drv_extract_lean_heap(world : World, out_dir : String, as_json : Bool, inputs : Array[LlbcInput]) -> Int {
+  let res = lean_sem_extract(inputs)
+  if res.missing.length() > 0 {
+    let msgs = StringBuilder()
+    for i, m in res.missing { msgs.write_string((if i > 0 { "\n" } else { "" }) + m.0 + ": " + m.1) }
+    return drv_cmd_fail_code(world, as_json, "E_EXTRACT_UNSUPPORTED", msgs.to_string())
+  }
+  let _ = fs_mkdir_p(world, drv_join_path(out_dir, "Px"))
+  let _ = fs_mkdir_p(world, drv_join_path(out_dir, "Pt"))
+  let done : Array[String] = []
+  for p in res.pkgs {
+    let m = lean_module_name(p.name)
+    let imp = fn(ns : String, ps : Array[String]) -> String {
+      let sb = StringBuilder()
+      for d in ps { sb.write_string("import " + ns + "." + lean_sem_module(d) + "\n") }
+      sb.to_string()
+    }
+    let head = "\nset_option maxRecDepth 100000\nset_option maxHeartbeats 0\nset_option match.ignoreUnusedAlts true\nset_option linter.unusedVariables false\nset_option linter.unusedSimpArgs false\n\nnoncomputable section\nopen PionLean.Sem\nopen Aeneas.Std hiding Str\n\n"
+    let name = fn(q : String, k : Int) -> String { lean_sem_module(q) + ".M" + k.to_string() }
+    let files = [("Pt/" + m + ".lean", "import PionLean.Sem.Rt\n" + imp("Pt", p.type_deps) + head + p.types)]
+    let all = StringBuilder()
+    let ns = lean_sem_ns(p.name)
+    all.write_string("import PionLean.Sem.Rt\n")
+    for q in p.uses { if q != p.name { all.write_string("import Px." + lean_sem_module(q) + "\n") } }
+    let codes = StringBuilder()
+    for k, d in p.modules {
+      let sb = StringBuilder()
+      sb.write_string("import PionLean.Sem.Rt\n" + imp("Pt", d.type_deps))
+      for u in d.deps { sb.write_string("import Px." + name(u.0, u.1) + "\n") }
+      sb.write_string(head)
+      sb.write_string(d.content)
+      files.push(("Px/" + m + "/M" + k.to_string() + ".lean", sb.to_string()))
+      all.write_string("import Px." + name(p.name, k) + "\n")
+      codes.write_string((if k > 0 { " ++\n  " } else { "" }) + lean_sem_ns(p.name) + ".«codes " + k.to_string() + "»")
+    }
+    all.write_string(head)
+    all.write_string("/-- The entries of the code table that this package has. -/\ndef " + ns + ".codes : List (ClosId × (List Val → List Val → Expr)) :=\n  " + (if p.modules.length() == 0 { "[]" } else { codes.to_string() }) + "\n")
+    let steps = fn(name : String, doc : String, of : Array[String], arg : String) {
+      all.write_string("\n/-- " + doc + " -/\ndef " + ns + "." + name + " : PionM Unit := do\n")
+      for i in of { all.write_string("  " + i + arg + "\n") }
+      all.write_string("  pure ()\n")
+    }
+    steps("exports", "C can call these functions of the package by name.", p.exports, " false")
+    steps("init", "Makes the constants of the package.", p.inits, "")
+    steps("threads", "C can call these from threads of its own.", p.thread_exports, " true")
+    let each = fn(name : String) -> Array[String] {
+      let out : Array[String] = []
+      for q in p.uses { out.push(lean_sem_ns(q) + "." + name) }
+      out
+    }
+    let start = ["Rt.init"]
+    for name in ["exports", "init", "threads"] { start.extend(each(name)) }
+    steps("start", "What runs before `main` in a program whose main package this is.", start, "")
+    all.write_string("\n/-- The code table of that program. -/\ndef " + ns + ".table : CodeTable :=\n  Rt.tableOf (Rt.codes ++ " + each("codes").join(" ++ ") + ")\n")
+    files.push(("Px/" + m + ".lean", all.to_string()))
+    let _ = fs_mkdir_p(world, drv_join_path(out_dir, "Px/" + m))
+    for f in files {
+      if !drv_write_text_atomic(world, drv_join_path(out_dir, f.0), f.1) {
+        return drv_cmd_fail(world, as_json, "failed to write " + f.0)
+      }
+    }
+    if as_json {
+      done.push("{\"name\":" + drv_json_q(p.name) + ",\"items\":" + p.items.to_string() + "}")
+    } else {
+      io_println(world, "extracted " + p.name + " -> " + drv_join_path(out_dir, "Px/" + m) + " (items=" + p.items.to_string() + ")")
+    }
+  }
+  if as_json { io_println(world, "{\"ok\":true,\"out\":" + drv_json_q(out_dir) + ",\"packages\":[" + done.join(",") + "]}") }
+  0
+}
+
+///|
+/// `pionc extract-lean --out <dir> [--heap] [--pkg <name>|--package <name>|-p <name>]... [--locked] [--offline] [--json] [path]` (SPEC §5.5):
 /// type-checks (including the `#verify` rules) a file, package directory or
 /// workspace, builds the Pion-LLBC of its `#verify` closure and writes one
 /// `<out>/<Pkg>/{Types,Funs,FunsExternal_Template}.lean` set per extracted
@@ -3643,6 +3718,7 @@ fn drv_run_extract_lean_cmd(world : World, args : Array[String]) -> Int {
     ji = ji + 1
   }
   let mut locked = false
+  let mut heap = false
   let mut offline = false
   let mut out_dir = ""
   let only_pkgs : Array[String] = []
@@ -3656,6 +3732,8 @@ fn drv_run_extract_lean_cmd(world : World, args : Array[String]) -> Int {
       show_help = true
     } else if a == "--json" {
       as_json = true
+    } else if a == "--heap" {
+      heap = true
     } else if a == "--locked" {
       locked = true
     } else if a == "--offline" {
@@ -3971,11 +4049,11 @@ fn drv_run_extract_lean_cmd(world : World, args : Array[String]) -> Int {
             }
             cache_key = sha256_hex(ksb.to_string())
             match drv_extract_lean_cache_probe(world, cache_dir, pin, cache_key, trace_cas) {
-              Some(cached_outs) => {
+              Some(cached_outs) if !heap => {
                 drv_cas_pin_close(world, pin)
                 return drv_extract_lean_write_and_report(world, out_dir, as_json, cached_outs)
               }
-              None => ()
+              _ => ()
             }
             let imported : Array[ImportedPkg] = []
             k = 0
@@ -4006,7 +4084,7 @@ fn drv_run_extract_lean_cmd(world : World, args : Array[String]) -> Int {
                   node.dep_aliases,
                   mapped_deps,
                   true,
-                  false,
+                  heap,
                 )
               })
               let mut di = 0
@@ -4059,14 +4137,14 @@ fn drv_run_extract_lean_cmd(world : World, args : Array[String]) -> Int {
         }
         cache_key = sha256_hex(ksb.to_string())
         match drv_extract_lean_cache_probe(world, cache_dir, pin, cache_key, trace_cas) {
-          Some(cached_outs) => {
+          Some(cached_outs) if !heap => {
             drv_cas_pin_close(world, pin)
             return drv_extract_lean_write_and_report(world, out_dir, as_json, cached_outs)
           }
-          None => ()
+          _ => ()
         }
         let cr = drv_tc_types(fn() {
-          check_source_files_full(loaded.pkg_name, loaded.paths, loaded.sources)
+          check_source_files_with_imports_mapped(loaded.pkg_name, loaded.paths, loaded.sources, [], [], [], false, heap)
         })
         let mut di = 0
         while di < cr.diagnostics.length() {
@@ -4081,6 +4159,10 @@ fn drv_run_extract_lean_cmd(world : World, args : Array[String]) -> Int {
     drv_cas_pin_close(world, pin)
     drv_print_extract_diags(world, as_json, diags)
     return 1
+  }
+  if heap {
+    drv_cas_pin_close(world, pin)
+    return drv_extract_lean_heap(world, out_dir, as_json, inputs)
   }
   let outs = lean_extract(inputs, diags)
   if diags.length() > 0 {
