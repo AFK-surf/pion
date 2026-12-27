@@ -103,6 +103,22 @@ class Protection(unittest.TestCase):
                     self.assertRaises(ValueError):
                 p.production_keys()
 
+    def test_formal_proofs_producer(self):
+        git = p.git
+        formal = git("show", "HEAD:.github/workflows/formal-proofs.yml").decode()
+        self.assertEqual(formal.count("key: " + p.LEAN_PROOF), 1)
+        self.assertEqual(formal.count("key: " + p.LEAN_CAS), 1)
+        self.assertEqual(formal.count("key: " + p.GENMC), 2)
+        genmc_head, genmc_tail = formal.rsplit("key: " + p.GENMC, 1)
+        for bad in (formal.replace("key: " + p.LEAN_PROOF, "key: lean-proof-v5-"),
+                    formal.replace("key: " + p.LEAN_CAS, "key: lean-pion-cas-v2-"),
+                    formal.replace("key: " + p.GENMC, "key: genmc-noble-arm64-", 1),
+                    genmc_head + "key: genmc-noble-arm64-" + genmc_tail):
+            self.assertNotEqual(bad, formal)
+            with patch.object(p, "git", side_effect=lambda *a: bad.encode() if a[-1].endswith("/formal-proofs.yml") else git(*a)), \
+                    self.assertRaises(ValueError):
+                p.production_keys()
+
     def test_pages(self):
         rows = [entry(i, "unknown") for i in range(1, 103)]
         data = listing(rows)
@@ -274,7 +290,7 @@ class Protection(unittest.TestCase):
             self.rows[i] = entry(i, p.QBE_LINUX + f"{i:064x}-" + "1" * 16,
                                  created_at=f"2026-12-{i:02d}T00:00:00Z")
         self.rows[12] = entry(12, p.QBE_LINUX + "e" * 63 + "-" + "1" * 16)
-        # lean-proof-v3: keep newest 2 complete generations.
+        # lean-proof-v4: keep newest 2 complete generations; retired lean-proof-v3 is pruned first.
         lp_pre = p.LEAN_PROOF + "1" * 64 + "-" + "2" * 64 + "-Linux-X64-v4.4.0-" + "3" * 40 + "-"
         for i in range(13, 16):
             self.rows[i] = entry(i, lp_pre + f"{i:064x}",
@@ -292,10 +308,18 @@ class Protection(unittest.TestCase):
             self.rows[i] = entry(i, gm_pre + f"{i:040x}",
                                  created_at=f"2026-12-{i - 10:02d}T00:00:00Z")
         self.rows[24] = entry(24, gm_pre + "short")
+        retired_v3 = "lean-proof-v3-" + "1" * 64 + "-" + "2" * 64 + "-Linux-X64-v4.4.0-" + "3" * 40 + "-"
+        self.rows[25] = entry(25, retired_v3 + "5" * 64)
+        self.rows[26] = entry(26, retired_v3 + "bad")
+        self.rows[27] = entry(27, retired_v3 + "6" * 64, last_accessed_at=NEW)
+        self.rows[28] = entry(28, retired_v3 + "7" * 64, ref="refs/pull/1/merge")
         candidates, keep = p.plan(self.rows, self.keys, CUTOFF)
-        self.assertEqual(set(candidates), {7, 8, 9, 13, 17, 21})
+        self.assertEqual(candidates[:2], [7, 25])
+        self.assertEqual(set(candidates), {7, 8, 9, 13, 17, 21, 25})
         self.assertTrue({10, 11, 14, 15, 18, 19, 22, 23} <= keep.keys())
-        for bad in (12, 16, 20, 24):
+        self.assertEqual(keep[27], "recent")
+        self.assertEqual(keep[28], "other ref")
+        for bad in (12, 16, 20, 24, 26):
             self.assertEqual(keep[bad], "outside allowlist")
 
     def test_concurrent_change(self):

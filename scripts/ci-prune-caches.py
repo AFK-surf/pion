@@ -36,7 +36,7 @@ QBE_SAN = "qbe-san-linux-"
 QBE_SAN_PRODUCERS = tuple(QBE_SAN + arch + "-v1-${{ hashFiles('vendor/qbe/**', 'scripts/build-qbe-san.sh') }}-"
                           for arch in ("x86_64", "arm64"))
 QBE_SAN_KEY = re.compile(re.escape(QBE_SAN) + "(x86_64|arm64)-v1-(" + HEX + r")-[0-9a-f]{16}")
-LEAN_PROOF = "lean-proof-v3-"
+LEAN_PROOF = "lean-proof-v4-"
 LEAN_PROOF_KEY = re.compile(
     re.escape(LEAN_PROOF) + HEX + "-" + HEX
     + r"-([A-Za-z0-9]+-[A-Za-z0-9]+)-v[0-9.]+-[0-9a-f]{40}-(" + HEX + r")")
@@ -52,7 +52,8 @@ RETIRED = re.compile(
     + r"|msys2-(?:ucrt64|clangarm64)-v1-(?:gcc|clang)"
     + r"|cross-zig-0\.17\.1-linux-(?:(?:x64|arm64)-dist-v4|(?:x64|x64-e2e|arm64)-v3)"
     + r"|cross-zig-0\.17\.1-linux-x64-prep-v5-" + HEX + r"-(?:full|part)-[0-9a-f]{16}"
-    + r"|pion-site-tc-linux-x64-" + HEX)
+    + r"|pion-site-tc-linux-x64-" + HEX
+    + r"|lean-proof-v3-" + HEX + "-" + HEX + r"-[A-Za-z0-9]+-[A-Za-z0-9]+-v[0-9.]+-[0-9a-f]{40}-" + HEX)
 ROLLING = re.compile(re.escape(ZIG) + "(" + "|".join(LANES) + ")-v5-("
                      + HEX + r")-(?:(full|part)-)?[0-9a-f]{16}")
 
@@ -71,6 +72,7 @@ def production_keys():
     ci = git("show", "HEAD:.github/workflows/ci.yml").decode()
     macos = git("show", "HEAD:.github/workflows/macos-lanes.yml").decode()
     site = git("show", "HEAD:.github/workflows/site.yml").decode()
+    formal = git("show", "HEAD:.github/workflows/formal-proofs.yml").decode()
     block = ci.split("PION_CACHE_PREFIXES: |\n")
     require(len(block) == 2, "missing or duplicate producer list")
     lines = re.findall(r"^            (\S.*)$", block[1].split("          REPO:", 1)[0], re.M)
@@ -93,6 +95,11 @@ def production_keys():
         require(re.search(r"uses: actions/cache/save@[0-9a-f]+\b(?:(?!\n      - ).)*?\n\s+with:.*?\n\s+key:\s*"
                           + re.escape(producer + "${{ steps.qbe_san_key.outputs.h }}"), ci, re.S) is not None,
                 "unknown sanitized QBE producer")
+    for action, prefix, label in (("restore", GENMC, "GenMC"), ("save", GENMC, "GenMC"),
+                                  ("restore", LEAN_PROOF, "Lean proof"), ("restore", LEAN_CAS, "Lean CAS")):
+        require(re.search(
+            r"uses: actions/cache/" + action + r"@[0-9a-f]+\b(?:(?!\n      - ).)*?\n\s+with:(?:(?!\n      - ).)*?\n\s+key:\s*"
+            + re.escape(prefix), formal, re.S) is not None, f"unknown {label} producer")
 
     def expand(match):
         # hashFiles folds raw SHA-256 digests in the producer's input order.
