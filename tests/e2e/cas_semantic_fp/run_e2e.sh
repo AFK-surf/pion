@@ -202,10 +202,13 @@ echo "(1) same sources, other images: check / package / unit / Wasm32 keys HIT, 
 
 # Start (10)'s two profiling runtime builds (cc1 then cc2, sequential so C2 hits
 # C1's --profile=alloc package entries cleanly) now, overlapping (2)..(8) and SELF_PID.
+# The fake compilers of (10) and (11) switch the optimizer off (pion_rt.c also asks for it
+# per function): those checks read which entries miss and hit, never the code, and it is
+# four fifths of the cost of the two runtimes they build twice each.
 REAL_CC="$(command -v cc)"
 mkdir -p "$T/cc1" "$T/cc2"
 for V in 1 2; do
-  printf '#!/bin/sh\nif [ "${1:-}" = "--version" ]; then echo "e2e fake cc %s"; exit 0; fi\nexec "%s" "$@"\n' "$V" "$REAL_CC" > "$T/cc$V/cc"
+  printf '#!/bin/sh\nif [ "${1:-}" = "--version" ]; then echo "e2e fake cc %s"; exit 0; fi\nexec "%s" "$@" -O0 "-Doptimize(x)=unused"\n' "$V" "$REAL_CC" > "$T/cc$V/cc"
   chmod +x "$T/cc$V/cc"
 done
 ccrun_prof() {
@@ -500,7 +503,7 @@ PION
 for V in 1 2; do
   NB="$T/ndk$V/toolchains/llvm/prebuilt/linux-x86_64/bin"
   mkdir -p "$NB"
-  printf '#!/bin/sh\nif [ "${1:-}" = "--version" ]; then echo "e2e fake Android clang r%s"; exit 0; fi\nA=""\nfor a in "$@"; do case "$a" in --target=*|--sysroot=*) ;; *) A="$A $a" ;; esac; done\nexec "%s" $A\n' "$V" "$REAL_CC" > "$NB/x86_64-linux-android24-clang"
+  printf '#!/bin/sh\nif [ "${1:-}" = "--version" ]; then echo "e2e fake Android clang r%s"; exit 0; fi\nA=""\nfor a in "$@"; do case "$a" in --target=*|--sysroot=*) ;; *) A="$A $a" ;; esac; done\nexec "%s" $A -O0 "-Doptimize(x)=unused"\n' "$V" "$REAL_CC" > "$NB/x86_64-linux-android24-clang"
   chmod +x "$NB/x86_64-linux-android24-clang"
 done
 ndkrun() {

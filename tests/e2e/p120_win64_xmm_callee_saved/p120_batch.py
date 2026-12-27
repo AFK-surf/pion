@@ -508,8 +508,8 @@ def _static(pool, p120_dir, tmp, qbe, pionc, root, clang, skip_seed, san_qbe, ru
     write(j('seh_main.pion'), b'pub fn main(world : World) -> Int {\n  io_println(world, "seh")\n  0\n}\n')
 
     # 3. Real programs and the other backends. The 3 release benchmarks always
-    # run (and give section 4 its inputs); the 54 MB seed is skipped on
-    # Windows PE unless PION_P120_ALL=1 (run_e2e.sh decides).
+    # run (and give section 4 its inputs); run_e2e.sh decides whether the
+    # 54 MB seed runs here (P120_SKIP_SEED, Windows PE, PION_P120_ALL).
     run_seed = skip_seed != '1'
     if run_seed:
         seed_ssa = j('seed.ssa')

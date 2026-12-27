@@ -30,7 +30,7 @@ pack_out() {
       optional="libpionrt_asan.a libpionrt_asan.a.cc libpionrt_tsan.a libpionrt_tsan.a.cc libpionrt_prof.a libpionrt_cli_prof.a qbe-san"
       ;;
     linux)
-      required="pionc_linux qbe qbe-build libpionrt.a libpionrt_cli.a libpionrt_simd.a bench_load bench_measure"
+      required="pionc_linux qbe qbe-build libpionrt.a libpionrt_cli.a libpionrt_simd.a std-c-obj bench_load bench_measure"
       optional="libpionrt_asan.a libpionrt_asan.a.cc libpionrt_tsan.a libpionrt_tsan.a.cc libpionrt_prof.a libpionrt_cli_prof.a qbe-san"
       ;;
     windows)
@@ -108,6 +108,9 @@ self_test() {
         printf 'obj\n' > "$d/qbe-san/obj/main.c.o"
       elif [ "$f" = "qbe-build" ]; then
         printf 'isel-obj\n' > "$d/qbe-build/arm64/isel.o"
+      elif [ "$f" = "std-c-obj" ]; then
+        mkdir -p "$d/std-c-obj/arm64"
+        printf 'v1\n' > "$d/std-c-obj/arm64/manifest.tsv"
       else
         printf 'data-%s\n' "$f" > "$d/$f"
       fi
@@ -126,6 +129,8 @@ self_test() {
         printf '%s\n' "$listing" | grep -qx 'out/qbe-san/obj/main.c.o' || { echo "FAIL (self-test $plat): missing out/qbe-san/obj/main.c.o" >&2; exit 1; }
       elif [ "$f" = "qbe-build" ]; then
         printf '%s\n' "$listing" | grep -qx 'out/qbe-build/arm64/isel.o' || { echo "FAIL (self-test $plat): missing out/qbe-build/arm64/isel.o" >&2; exit 1; }
+      elif [ "$f" = "std-c-obj" ]; then
+        printf '%s\n' "$listing" | grep -qx 'out/std-c-obj/arm64/manifest.tsv' || { echo "FAIL (self-test $plat): missing out/std-c-obj/arm64/manifest.tsv" >&2; exit 1; }
       else
         printf '%s\n' "$listing" | grep -qx "out/$f" || { echo "FAIL (self-test $plat): missing out/$f" >&2; exit 1; }
       fi
@@ -144,6 +149,9 @@ self_test() {
       if [ "$f" = "qbe-build" ]; then
         mkdir -p "$d_min/qbe-build/arm64"
         printf 'isel-obj\n' > "$d_min/qbe-build/arm64/isel.o"
+      elif [ "$f" = "std-c-obj" ]; then
+        mkdir -p "$d_min/std-c-obj/arm64"
+        printf 'v1\n' > "$d_min/std-c-obj/arm64/manifest.tsv"
       else
         printf 'data-%s\n' "$f" > "$d_min/$f"
       fi
@@ -169,7 +177,7 @@ self_test() {
     "stage1.ssa stage2.ssa stage3.ssa pionc0 pionc1 pionc3 test_rt_asan test_rt_asan.dSYM/dwarf"
 
   check_platform linux \
-    "pionc_linux qbe qbe-build libpionrt.a libpionrt_cli.a libpionrt_simd.a bench_load bench_measure" \
+    "pionc_linux qbe qbe-build libpionrt.a libpionrt_cli.a libpionrt_simd.a std-c-obj bench_load bench_measure" \
     "libpionrt_asan.a libpionrt_asan.a.cc libpionrt_tsan.a libpionrt_tsan.a.cc libpionrt_prof.a libpionrt_cli_prof.a qbe-san" \
     "linux_stage.ssa pionc_linux.o pion_rt.o pion_io.o test_rt_linux libpionrt_hooks_linux.a"
 

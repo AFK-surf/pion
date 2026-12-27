@@ -32,7 +32,15 @@ echo "=== E2E: prebuilt std C objects ==="
 # Package using the given pionc and its sibling qbe / runtime archives.
 OUT_DIR="$(dirname -- "$PIONC")"
 if [ ! -s "$OUT_DIR/qbe" ] && [ -s "$ROOT_DIR/out/qbe" ]; then OUT_DIR="$ROOT_DIR/out"; fi
-PIONC="$PIONC" PION_QBE="$OUT_DIR/qbe" PION_RT_LIB="$OUT_DIR/libpionrt.a" \
+# The objects scripts/test-linux.sh built once for every suite, if cc and as are still the
+# ones that made them: package those, so (4) compares the very objects the suites link.
+# Otherwise the package compiles its own, as p32a_toolchain's always does.
+STD_C_OBJS=""
+if [ -s "$OUT_DIR/std-c-obj/built-with" ] &&
+   { cc --version; as --version; } 2>/dev/null | cmp -s - "$OUT_DIR/std-c-obj/built-with"; then
+  STD_C_OBJS="$(ls -d "$OUT_DIR"/std-c-obj/*/)"
+fi
+PIONC="$PIONC" PION_QBE="$OUT_DIR/qbe" PION_RT_LIB="$OUT_DIR/libpionrt.a" PION_STD_C_OBJS="${STD_C_OBJS%/}" \
   PION_RT_SIMD_LIB="$OUT_DIR/libpionrt_simd.a" PION_RT_PROF_LIB="$OUT_DIR/libpionrt_prof.a" \
   sh "$ROOT_DIR/scripts/package-release.sh" "$TMP_DIR/dist" > "$TMP_DIR/pkg.log" 2>&1 || {
     cat "$TMP_DIR/pkg.log" >&2
@@ -60,6 +68,7 @@ REAL_CC="$(command -v cc)"
 cat > "$TMP_DIR/bin/cc" <<EOF
 #!/bin/sh
 echo "\$*" >> "$CC_LOG"
+case " \$* " in *" -c "*) [ -z "\${LAST_C_OPT:-}" ] || set -- "\$@" "\$LAST_C_OPT" ;; esac
 "$REAL_CC" "\$@"
 rc=\$?
 if [ "\$rc" -eq 0 ] && [ -n "\${BYTE_OUT_DIR:-}" ]; then
@@ -113,6 +122,10 @@ run_case() {
   shift 3
   _cas="$TMP_DIR/cas_$_tag"
   mkdir -p "$_cas"
+  # The first case has an empty cache; the others start from what it left, the Pion
+  # packages and an executable with the prebuilt object, neither of which may be used
+  # in place of the C compile each of them expects.
+  [ "$_tag" = clean ] || cp -R "$TMP_DIR/cas_clean/." "$_cas/"
   : > "$CC_LOG"
   (
     unset CC PION_CC PION_ZIG CFLAGS CPATH C_INCLUDE_PATH OBJC_INCLUDE_PATH \
@@ -123,6 +136,10 @@ run_case() {
     export PION_CACHE_DIR="$_cas"
     export PION_CAS_TRACE=1
     export PATH="$TMP_DIR/bin:$PATH"
+    # Whether pionc compiles is decided before the wrapper runs, and no case looks at
+    # the machine code: skip the optimizer, most of the cost of the fallback compiles.
+    # (4) compares objects byte for byte and does not come through here.
+    export LAST_C_OPT=-O0
     for _kv in "$@"; do export "$_kv"; done
     "$TC/bin/pionc" build -o "$TMP_DIR/out_$_tag" "$_app"
   ) > "$TMP_DIR/$_tag.out" 2> "$TMP_DIR/$_tag.trace" || {
