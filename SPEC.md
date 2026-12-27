@@ -101,6 +101,9 @@ This spec is the **single source of truth** shared by `runtime/`, `vendor/qbe/`,
      - **Unique ownership after a call.** A local `x` passed to a function or method (as an argument or as the receiver) is still uniquely owned afterwards only when the body proves it, and a call is never judged more leniently than its body written in place:
        the callee must not keep `x` or a non-`Send` part of it (a top-level or `#thread_local` `let`, another parameter, a closure that is kept), must not return it, and must not put a value into it that something else may reach.
        What is not proved counts as shared: function values, a value holding one passed to a call, `dyn Trait` and trait methods, functions that call each other, bodied `extern "C" fn`s, parameters after the 63rd, and functions in another package.
+       A local function value is no longer uniquely owned once it was called: its type does not say whether it keeps what it is given, returns a part of what it captured, or passes one to a function it holds, which may store it.
+       The call reads it before the arguments run, so it is shared in them already.
+       A local closure that captures only `Send` values may still cross.
        Bodies of other packages are not inspected: only what the signature settles, the package-level `// @pion-fact * g` header (the package and its imports have no top-level `let` that can hold a `Ptr`, nor any mutable or `Ptr`-bearing top-level `let` unless `#![forbid_unsafe]` is set, for calls without open caller-supplied code that do not reach a C import taking a closure per `// @pion-mut-global cb:...`), or `// @pion-fresh` for a fresh return value, holds.
        Calls that prove it leave `x` uniquely owned in structs, containers and methods alike within the same package.
        The body is looked at only when `x` later reaches a thread boundary, for the function as it was resolved at the call.
@@ -1621,6 +1624,7 @@ bench "bench name" {
 - Evaluation: arguments (named ones included, also for trait-method calls) are evaluated left to right as written, then omitted default / optional arguments in parameter order;
   each default parameter expression is evaluated in the callee's package and generic context with only prior parameters (`0 .. p - 1`) in scope (never capturing caller locals);
   a `mut` argument's place is read at its position (the container and index of `a[i]`, or the object owning the field of `o.f`, are evaluated once, there, and the write-back targets that same element or field), and after the call returns every `mut` place is assigned the final value in argument order.
+  A local function value that is called is read before the arguments and runs after them, so none of them may `move` it: `g(eat(move g))` is `E_USE_AFTER_MOVE`.
 
 **ABI.** A `mut` parameter is passed as `l`: a pointer to a 64-bit value slot (uniform heap-slot encoding: `Int`/`UInt` as sign/zero-extended `l`, `Double` as `d` bits, objects as `PionObj*`) whose value is owned by the caller side.
 The caller moves the place's current value into a fresh `alloc8 8` slot, passes its address, and after the call assigns the slot's value back to the place (ordinary assignment semantics, so cells, fields and bounds-checked elements behave as `place = v`).

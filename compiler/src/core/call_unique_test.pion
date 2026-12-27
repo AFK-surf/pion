@@ -500,6 +500,95 @@ test "unique after a call: a function value's result is not known to be new" {
 }
 
 ///|
+/// What a call of a function value does cannot be seen: `case.0` calls `g` on line 19, or does not.
+test "unique after a call: a local function value that was called may be shared" {
+  let head = "struct Bag { mut n : Int }\nstruct Cell { mut b : Bag }\nstruct Keep { mut f : () -> Unit }\n#thread_local\nlet SEEN : Array[Bag] = []\nlet LOG : Array[Bag] = []\n" +
+    "fn made() -> Bag { Bag::{ n: 1 } }\nfn cell() -> Cell { Cell::{ b: made() } }\n" +
+    "fn get(c : Cell) -> () -> Bag { fn() { c.b } }\nfn put(c : Cell) -> (Bag) -> Unit { fn(b) { c.b = b } }\nfn swap(c : Cell) -> (Bag) -> Bag { fn(b) { let o = c.b; c.b = b; o } }\n" +
+    "fn count(c : Cell) -> () -> Int { fn() { c.b.n = c.b.n + 1; c.b.n } }\nfn each(c : Cell) -> ((Bag) -> Unit) -> Unit { fn(k) { k(c.b) } }\nfn from(c : Cell) -> (() -> Bag) -> Unit { fn(k) { c.b = k() } }\n" +
+    "fn later() -> (() -> Unit) -> Unit { let s = Keep::{ f: fn() { () } }; fn(k) { (s.f)(); s.f = k } }\nfn with(c : Cell, k : (Bag) -> Unit) -> () -> Unit { fn() { k(c.b) } }\n" +
+    "fn logger(w : World) -> (String) -> Unit { fn(s) { io_println(w, s) } }\n"
+  let called = "`g` may be reachable elsewhere: it is called on line 19, and a call may share what it holds"
+  for case in [
+    // What it returns is still held here.
+    ("let g = get(cell()); let b = g(); ignore(Mutex::new(move g)); b.n = 1", called),
+    ("let g = get(cell()); let b = g(); ignore(ch.send(move g)); b.n = 1", called),
+    ("let g = get(cell()); let b = g(); scope(w, fn(s) { spawn(s, fn() { let f = move g; f().n = 1 }); b.n = 2 })", called),
+    ("let g = swap(cell()); ignore(g(x)); ignore(Mutex::new(move g))", called),
+    ("let b = made(); let g = fn() { move b }; let c = g(); ignore(Mutex::new(move g)); c.n = 1", called),
+    ("let g = get(cell()); let b = g(); let h = move g; ignore(Mutex::new(move h)); b.n = 1", "transfer an unaliased local"),
+    // On one way, in a loop, or in a closure that runs at once.
+    ("let g = get(cell()); let b = if x.n > 0 { g() } else { x }; ignore(Mutex::new(move g)); b.n = 1", called),
+    ("let g = get(cell()); let b = match x.n { 0 => g(), _ => x }; ignore(Mutex::new(move g)); b.n = 1", called),
+    ("let g = get(cell()); let mut b = x; for _i in 0..<2 { b = g() }; ignore(Mutex::new(move g)); b.n = 1", called),
+    ("let g = get(cell()); m.with_lock(fn(_v) { o.b = g() }); ignore(Mutex::new(move g))", called),
+    // It has what it was given, which is still held here too.
+    ("let g = put(cell()); let b = made(); g(b); ignore(Mutex::new(move g)); b.n = 1", called),
+    // A function that it is given gets a part of what it holds, or puts in what others hold.
+    ("let g = each(cell()); g(fn(b) { SEEN.push(b) }); ignore(Mutex::new(move g)); SEEN[0].n = 1", called),
+    ("let g = from(cell()); g(fn() { SEEN[0] }); ignore(Mutex::new(move g)); SEEN[0].n = 1", called),
+    // It keeps the function, which another thread then runs.
+    ("let g = later(); g(fn() { LOG.push(made()) }); ignore(Mutex::new(move g)); LOG.push(made())", called),
+    // It has a function that stores what it gets, or does so itself: its type does not tell.
+    ("let g = with(cell(), fn(b) { SEEN.push(b) }); g(); ignore(ch0.send(move g)); SEEN[0].n = 1", called),
+    ("let c = cell(); let g = fn() { let d = move c; SEEN.push(d.b) }; g(); ignore(ch0.send(move g)); SEEN[0].n = 1", called),
+    // Harmless, but nothing shows it.
+    ("let g = count(cell()); let n = g(); ignore(Mutex::new(move g)); ignore(n)", called),
+    ("let g = logger(w); g(\"a\"); ignore(Mutex::new(move g))", called),
+    // The call has read it before its arguments run, so assigning it there does not help.
+    ("let mut g = swap(cell()); ignore(g({ ignore(Mutex::new(move g)); g = swap(cell()); x }))", called),
+    ("let mut g = swap(cell()); ignore(g({ let h = move g; g = swap(cell()); ignore(Mutex::new(move h)); x }))", "transfer an unaliased local"),
+    // It was not called before, or not the one that crosses.
+    ("let g = with(cell(), fn(b) { SEEN.push(b) }); ignore(ch0.send(move g))", ""),
+    ("let g = count(cell()); let m = Mutex::new(move g); ignore(m.with_lock(fn(f) { f() + f() }))", ""),
+    ("let g = count(cell()); scope(w, fn(s) { spawn(s, fn() { let f = move g; ignore(f() + f()) }) })", ""),
+    ("let mut g = get(cell()); let b = g(); g = get(cell()); ignore(Mutex::new(move g)); b.n = 1", ""),
+    ("let g = get(cell()); let b = g(); { let g = get(cell()); ignore(Mutex::new(move g)) }; b.n = 1", ""),
+    ("let mut g = swap(cell()); let b = g({ g = swap(cell()); x }); ignore(Mutex::new(move g)); b.n = 1", ""),
+    ("let made = made(); let b = made(); ignore(Mutex::new(move made)); b.n = 1", ""),
+    // All that it holds may be used by several threads.
+    ("let q = Mutex::new(1); let g = fn() { ignore(q); made() }; let b = g(); ignore(Mutex::new(move g)); b.n = 1", ""),
+  ] {
+    let (ok, json, ds) = check_one(head + "fn f(w : World, x : Bag, o : Cell, m : Mutex[Int], ch : Channel[() -> Bag], ch0 : Channel[() -> Unit]) -> Unit {\n" + case.0 + "\nignore((w, x, o, m, ch, ch0)) }\n")
+    if case.1 == "" {
+      assert(ok, case.0 + "\n" + json)
+    } else {
+      assert(ds.length() == 1 && ds[0].code == "E_NOT_SEND" && ds[0].fixit.contains(case.1), case.0 + "\n" + json)
+    }
+  }
+}
+
+///|
+/// A call comes after its arguments, so none of them may move the function value that is called.
+test "a function value that an argument of its own call moves" {
+  let head = "struct Bag { mut n : Int }\nfn count(b : Bag) -> (Int) -> Int { fn(k) { b.n = b.n + k; b.n } }\nfn eat(g : (Int) -> Int) -> Int { g(1) }\nfn made() -> (Int) -> Int { count(Bag::{ n: 0 }) }\n"
+  let moved = "E_USE_AFTER_MOVE "
+  for case in [
+    ("let g = made(); g({ ignore(ch.send(move g)); 1 })", "E_NOT_SEND " + moved),
+    ("let g = made(); g(eat(move g))", moved),
+    ("let g = made(); (g)(eat(move g))", moved),
+    ("let g = made(); eat(move g) |> g", moved),
+    ("let g = made(); g(if n > 0 { eat(move g) } else { 1 })", moved),
+    ("let g = made(); g(1 + g(eat(move g)))", moved + moved),
+    ("let g = made(); let k = fn() { g(eat(move g)) }; k()", moved),
+    ("p(eat(move p))", moved),
+    ("let g = made(); let h = made(); h(g(eat(move h)))", moved),
+    // Moved before, or after it was called.
+    ("let g = made(); let r = eat(move g); g(r)", moved),
+    ("let g = made(); let r = g(1); r + eat(move g)", ""),
+    ("let g = made(); g(1) + eat(move g)", ""),
+    ("let g = made(); let h = made(); h(eat(move g))", ""),
+    ("let g = made(); g(if n > 0 { return eat(move g) } else { 1 })", ""),
+    ("let g = made(); g({ let g = made(); eat(move g) })", ""),
+  ] {
+    let (_, json, ds) = check_one(head + "fn f(ch : Channel[(Int) -> Int], n : Int, p : (Int) -> Int) -> Int {\nignore((ch, n, p))\n" + case.0 + " }\n")
+    let mut codes = ""
+    for d in ds { codes = codes + d.code + " " }
+    assert(codes == case.1, case.0 + "\n" + json)
+  }
+}
+
+///|
 /// Whole functions, `@` standing for the package of the declarations.
 fn cu_lines() -> Array[(Bool, String)] {
   [

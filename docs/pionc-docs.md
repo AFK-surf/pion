@@ -267,7 +267,6 @@ Bad ranges panic; `_bytes` takes ImmBytes.
 ### E_UNKNOWN_TRAIT | - | §3.2 | Unknown/unimported trait
 ### E_UNKNOWN_VARIANT | - | §3.2 | Unknown enum variant
 ### E_UNSUPPORTED_TARGET | - | §4.2 | Feature only supported on native targets
-### E_USE_AFTER_MOVE | moved | §1 | Used after `move`; copy first
 ### E_DOCS_NOT_FOUND | - | §5.11 | No doc hit; try `pionc docs search <word>`
 ### E_WASM_IMPORT_CONFLICT | - | §4.4 | Conflicting `#wasm_import` for symbol
 ### E_EXTRACT_UNSUPPORTED | - | §3.5 | Not Lean-extractable (closures, interp, `as`, unmodelled builtins)
