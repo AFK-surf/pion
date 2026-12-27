@@ -4950,6 +4950,22 @@ fn drv_build_targets_with_pin_pools(
       }
       let all_obj_ok = pin.lock_handle >= 0L &&
         drv_cas_pin_and_verify(world, cache_dir, pin, flat_keys, flat_files)
+      let all_syms_ok = if !emit_syms {
+        true
+      } else if pin.lock_handle < 0L {
+        false
+      } else {
+        let cand_syms_keys : Array[String] = []
+        let cand_syms_paths : Array[String] = []
+        let mut si = 0
+        while si < cand_obj_idxs.length() {
+          let sk = unit_keys[cand_obj_idxs[si]]
+          cand_syms_keys.push(sk)
+          cand_syms_paths.push(cache_dir + "/ssa/" + sk + ".syms")
+          si = si + 1
+        }
+        drv_cas_pin_and_verify_ex(world, cache_dir, pin, cand_syms_keys, cand_syms_paths, true)
+      }
       let mut ci = 0
       while ci < cand_obj_idxs.length() {
         let uidx = cand_obj_idxs[ci]
@@ -4963,7 +4979,16 @@ fn drv_build_targets_with_pin_pools(
         // A profiled build recompiles a unit cached without its `.syms` sidecar
         // (by a plain `--release` build of the same key) once.
         let man_ok = drv_verify_manifest_chunks(world, cache_dir, cand_mans[ci], unit_sha_memo, unit_osha_updated, unit_bad_chunks)
-        let syms_ok = !emit_syms || drv_is_regular_file(cache_dir + "/ssa/" + unit_keys[uidx] + ".syms")
+        let syms_p = cache_dir + "/ssa/" + unit_keys[uidx] + ".syms"
+        let syms_ok = if !emit_syms || all_syms_ok {
+          true
+        } else if pin.lock_handle < 0L {
+          drv_is_regular_file(syms_p)
+        } else if !ok_o || !man_ok {
+          false
+        } else {
+          drv_cas_pin_and_verify_ex(world, cache_dir, pin, [unit_keys[uidx]], [syms_p], true)
+        }
         if ok_o && man_ok && !syms_ok {
           unit_syms_missing[uidx] = true
         }
@@ -5053,11 +5078,17 @@ fn drv_build_targets_with_pin_pools(
     for k in unit_keys { unit_ssa_paths.push(unit_ssa_path(k)) }
     let unit_syms_paths : Array[String] = []
     if emit_syms {
+      let mut checked_pkg_local_eq = false
+      let mut pkg_local_eq = false
       let mut usi = 0
       while usi < unit_keys.length() {
         let usp = cache_dir + "/ssa/" + unit_keys[usi] + ".syms"
         if !is_miss[usi] && !fs_exists(world, usp) && usi < paths.length() && usi < sources.length() {
-          drv_ensure_syms_from_sources(world, pkg_name, [paths[usi]], [sources[usi]], usp, false)
+          if !checked_pkg_local_eq {
+            pkg_local_eq = drv_sources_have_local_eq(paths, sources)
+            checked_pkg_local_eq = true
+          }
+          drv_ensure_syms_from_sources_ex(world, pkg_name, [paths[usi]], [sources[usi]], usp, false, pkg_local_eq)
         }
         unit_syms_paths.push(usp)
         usi = usi + 1
