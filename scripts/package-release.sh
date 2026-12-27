@@ -7,6 +7,7 @@
 # Usage: sh scripts/package-release.sh [out_dir]
 # PION_MACOS_MINOS_MAX: require a macOS deployment version at most this high
 # on the unpacked toolchain and the demo it links (mandatory for official builds).
+# On Linux nothing in the package may need a glibc newer than GLIBC_MAX.
 set -eu
 
 ROOT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
@@ -255,6 +256,30 @@ MINOS_MAX=""
 if [ "$OS_NAME" = darwin ] && [ -n "${PION_MACOS_MINOS_MAX:-}" ]; then
   MINOS_MAX="$PION_MACOS_MINOS_MAX"
   (cd "$EXTRACTED" && python3 "$ROOT_DIR/scripts/check-macos-minos.py" "$MINOS_MAX" bin/* lib/libpionrt*.a lib/std-c-obj/*/*.o)
+fi
+
+# Linux: the programs have to start, and the archives to link, where glibc is older than
+# here, and nothing else tells when they do not: with _GNU_SOURCE the headers of glibc 2.38
+# turn `strtol` into a function that no older one has. 2.34 is as low as a build on a newer
+# glibc gets (scripts/build-std-c-objs.sh checks the objects of std for the same).
+GLIBC_MAX=2.34
+if [ "$OS_NAME" = linux ]; then
+  echo 'int main(void) { return 0; }' > "$VERIFY_DIR/whole.c"
+  for lib in "$EXTRACTED"/lib/libpionrt*.a; do
+    # An archive does not say of which version a function is: link all that is in it.
+    ${CC:-cc} "$VERIFY_DIR/whole.c" -Wl,--whole-archive "$lib" -Wl,--no-whole-archive \
+      -Wl,--unresolved-symbols=ignore-in-object-files -lm -lpthread -ldl -o "$VERIFY_DIR/$(basename "$lib").whole"
+  done
+  for f in "$EXTRACTED"/bin/* "$VERIFY_DIR"/*.whole; do
+    if ! "$EXTRACTED/bin/pionc" diag deps "$f" --max-glibc "$GLIBC_MAX" > "$VERIFY_DIR/deps.out" 2>&1; then
+      cat "$VERIFY_DIR/deps.out" >&2
+      newer=$(sed -n 's/.*glibc_too_new: \([^ ]*\).*/\1/p' "$VERIFY_DIR/deps.out")
+      [ -z "$newer" ] || nm -D "$f" | grep -F "@$newer" >&2 || true
+      echo "FAIL: ${f#"$VERIFY_DIR/"} needs a newer glibc than $GLIBC_MAX" >&2
+      exit 1
+    fi
+  done
+  echo "Linux programs and archives need no glibc newer than $GLIBC_MAX"
 fi
 
 # Windows: the shipped executables may import only Windows system DLLs (no

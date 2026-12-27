@@ -346,13 +346,13 @@ PYEOF
 
 if [ "$IS_LINUX" -eq 1 ]; then
   if ! command -v readelf >/dev/null 2>&1; then
-    echo "FAIL: readelf is required on Linux to verify <= GLIBC_2.36 compatibility" >&2
+    echo "FAIL: readelf is required on Linux to verify <= GLIBC_2.34 compatibility" >&2
     exit 1
   fi
   for obj in "$STAGE_OBJ_DIR"/*.o; do
-    BAD_OBJ=$(readelf -sW "$obj" | grep -E 'GLIBC_(2\.(3[7-9]|[4-9][0-9])|[3-9])|UND[[:space:]]+__isoc23_' || true)
+    BAD_OBJ=$(readelf -sW "$obj" | grep -E 'GLIBC_(2\.(3[5-9]|[4-9][0-9])|[3-9])|UND[[:space:]]+__isoc23_' || true)
     if [ -n "$BAD_OBJ" ]; then
-      echo "FAIL: disallowed glibc > 2.36 or __isoc23 symbol in $obj:" >&2
+      echo "FAIL: disallowed glibc > 2.34 or __isoc23 symbol in $obj:" >&2
       printf '%s\n' "$BAD_OBJ" >&2
       exit 1
     fi
@@ -364,14 +364,14 @@ if [ "$IS_LINUX" -eq 1 ]; then
   $CC "$WORK_DIR/check_main.c" -Wl,--whole-archive "$STAGE_OBJ_DIR"/*.o -Wl,--no-whole-archive \
     -Wl,--allow-shlib-undefined -Wl,--unresolved-symbols=ignore-in-object-files \
     -lm -lpthread -ldl -o "$WORK_DIR/check_glibc"
-  BAD_LINK=$(readelf -sW "$WORK_DIR/check_glibc" | grep -E 'GLIBC_(2\.(3[7-9]|[4-9][0-9])|[3-9])' || true)
+  BAD_LINK=$(readelf -sW "$WORK_DIR/check_glibc" | grep -E 'GLIBC_(2\.(3[5-9]|[4-9][0-9])|[3-9])' || true)
   if [ -n "$BAD_LINK" ]; then
-    echo "FAIL: linked std C objects require glibc > 2.36:" >&2
+    echo "FAIL: linked std C objects require glibc > 2.34:" >&2
     printf '%s\n' "$BAD_LINK" >&2
     exit 1
   fi
   MAX_GLIBC=$(readelf -sW "$WORK_DIR/check_glibc" | grep -oE 'GLIBC_[0-9.]+' | sort -uV | tail -n 1 || true)
-  echo "Verified std C objects ELF symbols: max ${MAX_GLIBC:-none} (<= GLIBC_2.36), no __isoc23_*"
+  echo "Verified std C objects ELF symbols: max ${MAX_GLIBC:-none} (<= GLIBC_2.34), no __isoc23_*"
 fi
 
 DEST_DIR="$OUT_DIR/lib/std-c-obj/$TARGET"

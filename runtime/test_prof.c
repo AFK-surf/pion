@@ -74,6 +74,7 @@ typedef struct {
     uint64_t hw_instructions;
     uint64_t hw_cycles;
     uint64_t modes;
+    uint64_t hz;
     uint64_t cpu_samples;
     uint64_t cpu_pc_lines;
     int cpu_stack_known; /* cpu_stack_mode is not pc_only */
@@ -163,6 +164,7 @@ static void parse_prof_file(const char *path, ParsedProf *out) {
         if (strncmp(line, "META target=", 12) == 0) {
             out->saw_meta1 = 1;
             assert(parse_u64_kv(line, " modes=", &out->modes));
+            assert(parse_u64_kv(line, " hz=", &out->hz));
             assert(parse_u64_kv(line, " incomplete_cpu=", &out->incomplete_cpu));
             assert(parse_u64_kv(line, " incomplete_alloc=", &out->incomplete_alloc));
             assert(parse_u64_kv(line, " incomplete_rc=", &out->incomplete_rc));
@@ -2166,10 +2168,12 @@ static ParsedProf run_chain(const char *self, const char *max_stacks) {
     snprintf(path, sizeof(path), "/tmp/pion_prof_chain_%ld.raw", (long)getpid());
     unlink(path);
     g_child_max_stacks = max_stacks;
-    run_child(self, "--sub-chain", path, "2", "997", "1", "0", 0);
+    /* 2^64 + 100 Hz: out of range, and not 100. */
+    run_child(self, "--sub-chain", path, "2", "18446744073709551716", "1", "0", 0);
     g_child_max_stacks = NULL;
     parse_prof_file(path, &p);
     unlink(path);
+    assert(p.hz == 997);
     assert(p.tag_alloc_cnt[PION_TAG_STRUCT] == CHAIN_PATHS);
     assert(p.tag_free_cnt[PION_TAG_STRUCT] == CHAIN_PATHS);
     return p;
