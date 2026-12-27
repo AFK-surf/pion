@@ -4314,7 +4314,7 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
     Linux ELF links default to a content-derived `-Wl,--build-id=sha1` for fast image identity and symbol lookup.
     Windows MinGW links disable PE timestamps with `-Wl,--no-insert-timestamp` (Zig already omits them), and MSVC ABI links use `/Brepro` and `/PDBALTPATH:%_PDB%` to omit the directory from embedded PDB paths.
     Windows MinGW links end in `-static-libgcc -Wl,-Bstatic`, so that the libraries which the driver adds by itself are its static ones and the program starts on a machine without that compiler.
-    Otherwise every program needs `libwinpthread-1.dll` with GCC before 16, whose thread-locals go through it (the runtime has some), and C++ needs `libstdc++-6.dll` and `libgcc_s_seh-1.dll` (with llvm-mingw `libc++.dll` and `libunwind.dll`).
+    Otherwise every program needs `libwinpthread-1.dll` with a GCC before 16 built for posix threads (`gcc -v` names the model), whose thread-locals go through it (the runtime has some), and C++ needs `libstdc++-6.dll` and `libgcc_s_seh-1.dll` with every GCC (with llvm-mingw `libc++.dll` and `libunwind.dll`).
     In `libs`, `pthread`, `winpthread`, `stdc++` and `c++` are linked in the same way (`-Wl,-Bstatic -l<lib> -Wl,-Bdynamic`);
     every other library is still looked for as an import library first, and `flags` stay as written.
     Only `-static-libstdc++` goes, in `flags` and `CXX`: it asks for nothing more, and with it the driver would take the DLL of winpthreads again.
@@ -4583,7 +4583,7 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
   verified against the target object format before linking ahead of `libpionrt.a`. When `check`, `build`, `run`, `test`, `fmt`,
   or `doc` is invoked without a path argument and the current directory contains `pion.toml` or `src/`,
   the target defaults to `"."`. `pionc --help` / `-h` / `help` prints full usage to stdout and exits `0`;
-  `pionc --version` / `-V` / `version` prints `pionc 0.2.0 (<host_target>, abi <abi_rev>, self-hosted) git_rev=... compiler_id=... qbe_src_id=...` (or `{"version":"0.2.0","target":"...","abi_rev":"...","git_rev":"...","compiler_id":"...","qbe_src_id":"..."}` with `--json`, where `abi_rev` comes from `pion_compiler_abi_rev()`).
+  `pionc --version` / `-V` / `version` prints `pionc 0.2.1 (<host_target>, abi <abi_rev>, self-hosted) git_rev=... compiler_id=... qbe_src_id=...` (or `{"version":"0.2.1","target":"...","abi_rev":"...","git_rev":"...","compiler_id":"...","qbe_src_id":"..."}` with `--json`, where `abi_rev` comes from `pion_compiler_abi_rev()`).
   `git_rev` defaults to the empty string so unrelated commits leave the compiler image and its `host_fp` cache entries unchanged.
   `.github/workflows/release.yml` passes `PION_EMBED_GIT_REV=1` to `scripts/build-release.sh` to embed a clean checkout's full lowercase Git HEAD (40 or 64 hexadecimal digits).
   For a manual release, run `PION_EMBED_GIT_REV=1 sh scripts/build-release.sh`.
