@@ -2314,6 +2314,10 @@ fn check_call_expr(
         Some(t) => return t
         None => ()
       }
+      match check_trait_path_call(tc, env, qual, mem, args, qsp, sp) {
+        Some(t) => return t
+        None => ()
+      }
       tc_err(
         tc,
         sp,
@@ -2645,7 +2649,7 @@ fn check_method_call_expr(
   match oty {
     TError => ()
     _ =>
-      match method_params_for(tc, env, oty, method_name, want=tc_codec_trait(tc, sp)) {
+      match method_params_for(tc, env, oty, method_name, sp) {
         Some(mps) =>
           if mps.length() > 0 && mps[0].is_mut {
             let root = if recv_pre { alias_borrow_root(obj) } else { "" }
@@ -5664,9 +5668,11 @@ fn check_package_with_imports_mapped_plan_qt(
     eq_uses: [],
     span_idx: span_idx,
     resolved_trait_methods: Map([]),
+    imports_of_calls: Map([]),
     codec_traits: Map([]),
     edit_keys: Map([]),
     lock_sites: None,
+    trait_call_heads: None,
     member_spans: Map([]),
     rejected_impls: Map([]),
     let_infer: Map([]),
@@ -5905,6 +5911,7 @@ fn check_package_with_imports_mapped_plan_qt(
       }
       ii = ii + 1
     }
+    tc_enter_stub_imports(tc, f)
     fi_imp = fi_imp + 1
   }
   tc_build_canon_display_map(tc)
@@ -7266,6 +7273,7 @@ fn check_package_with_imports_mapped_plan_qt(
             mi = mi + 1
           }
           if !target_rejected {
+            if c_target != id.target_type { rm_set(tc.resolved_method_calls, id.span, RM_TAG_ST, c_target) }
             tc_register_impl(
               tc,
               impl_key,
@@ -7846,6 +7854,7 @@ pub fn tc_finish_post_p3_serial(
     tc.diagnostics.push(late[i])
   }
   let cr = CheckedPackage::{ pkg: pkg, tc: tc, diagnostics: tc.diagnostics }
+  tcf_attach(cr, sources)
   mf_attach(cr, sources, parse_diags, imported, dep_aliases, dep_targets)
   tc_append_non_parse_diags(pkg, parse_diags, tc.diagnostics, imported)
   parse_diags
@@ -9124,6 +9133,7 @@ fn check_source_files_with_imports_mapped_plan(
     let _ = tc_finish_post_p3_serial(pkg, cr.tc, sources, imported, dep_aliases, dep_targets,
       parse_diags=all_diags, post_diag_cuts=post_diag_cuts)
   } else if cr.diagnostics.length() > 0 {
+    tcf_attach(cr, sources)
     mf_attach(cr, sources, all_diags, imported, dep_aliases, dep_targets)
     tc_append_non_parse_diags(pkg, all_diags, cr.diagnostics, imported)
   }
@@ -9442,7 +9452,8 @@ fn tc_trait_method_params(tc : TypeChecker, tname : String, mem : String, fallba
 
 ///|
 /// Checks the arguments `args` of a trait method call against the trait's
-/// declared parameters from `offset` (1 after a receiver), whatever the
+/// declared parameters from `offset` (1 after a receiver; `first`: the type of
+/// the first argument, checked already, and `recv_pre` for it), whatever the
 /// receiver (impl, bound, `dyn`): named / punned arguments, defaults and
 /// `opt?` resolve as in a function call, and a call writing every parameter
 /// positionally passes them in order (labels included). `ptys` are the
@@ -9462,6 +9473,7 @@ fn check_trait_call_args(
   recv_pre~ : Bool = false,
   tparam_bound~ : Bool = false,
   is_unsafe~ : Bool = false,
+  first~ : Option[(Expr, Ty)] = None,
 ) -> Unit {
   if is_unsafe || (match known { Some(fi) => fi.decl.is_unsafe; None => false }) {
     tc_require_unsafe(tc, env, sp, "unsafe_call", name)
@@ -9510,7 +9522,7 @@ fn check_trait_call_args(
     Some(info) => alias_facts(env, info.decl)
     None => if check_bound && env.track_verify_alias { Some(Map([])) } else { None }
   }
-  match recv { Some(obj) => alias_record_receiver(env, facts, obj, recv_pre); None => () }
+  match (recv, first) { (Some(x), _) | (_, Some((x, _))) => alias_record_receiver(env, facts, x, recv_pre); _ => () }
   let mut ai = 0
   while ai < args.length() {
     let pk = arg_slot[ai]
@@ -9526,7 +9538,10 @@ fn check_trait_call_args(
     } else {
       None
     }
-    let aty = check_alias_call_arg(tc, env, param_at(params, pk), inner, exp, name, facts, pk, formal=ty_at(ptys, pk))
+    let aty = match first {
+      Some((_, t)) if ai == 0 => t
+      _ => check_alias_call_arg(tc, env, param_at(params, pk), inner, exp, name, facts, pk, formal=ty_at(ptys, pk))
+    }
     match exp {
       Some(pty) =>
         if !ty_compat(pty, aty) || (param_is_mut_at(params, pk) && !ty_compat(aty, pty)) {
@@ -9698,29 +9713,61 @@ fn check_tparam_static_call(
       return TError
     }
   }
-  let tm = tinfo.methods[mi]
-  let self_subst : Map[String, Ty] = Map([])
-  self_subst.set("Self", TParam(tp_name))
-  let ptys : Array[Ty] = []
-  let mut pi = 0
-  while pi < tm.param_tys.length() {
-    ptys.push(subst_ty(tm.param_tys[pi], self_subst))
-    pi = pi + 1
-  }
-  check_trait_call_args(tc, env, tinfo.decl.methods[mi].params, ptys, 0, args, bound + "::" + mem, sp, tparam_bound=true, is_unsafe=tinfo.decl.methods[mi].is_unsafe)
-  let c_trait = canon_trait_name(tc, bound)
-  let target = bound + "::" + tp_name + "::" + mem
-  tc.tparam_trait_calls.set(span_idx_intern_base(tc.span_idx, sp), tp_name + "|" + c_trait + "::" + mem)
-  tc_record_static_trait_call(tc, env, TParam(tp_name), c_trait, target, qsp, sp)
-  let rt = subst_ty(tm.ret_ty, self_subst)
-  match rt {
-    TNever => tc_mark_never_call(tc, sp)
-    _ => ()
-  }
-  if tc.record_types {
-    qt_record_call(tc, env, sp, "ECall", target, "trait_method", [], ptys, rt)
-  }
+  let rt = check_bound_call(tc, env, tp_name, BoundPick::{ bound, info: tinfo, at: mi, rivals: "" }, args, sp, "ECall", 0)
+  tc_record_static_trait_call(tc, env, TParam(tp_name), canon_trait_name(tc, bound), bound + "::" + tp_name + "::" + mem, qsp, sp)
   rt
+}
+
+///|
+/// Checks a call of a trait method on a value of the type parameter `tp`, or on `tp`
+/// itself: its bound `p` has the method. `offset` is 1 for `x.m(..)`, whose receiver is `recv`.
+fn check_bound_call(
+  tc : TypeChecker, env : Env, tp : String, p : BoundPick, args : Array[Expr], sp : Span, kind : String, offset : Int,
+  recv~ : Option[Expr] = None, recv_pre~ : Bool = false, first~ : Option[(Expr, Ty)] = None,
+) -> Ty {
+  let (tm, decl) = (p.info.methods[p.at], p.info.decl.methods[p.at])
+  let self_subst : Map[String, Ty] = Map([])
+  self_subst.set("Self", TParam(tp))
+  let ptys : Array[Ty] = []
+  for t in tm.param_tys { ptys.push(subst_ty(t, self_subst)) }
+  check_trait_call_args(tc, env, decl.params, ptys, offset, args, p.bound + "::" + tm.name, sp,
+    recv=recv, recv_pre=recv_pre, tparam_bound=true, is_unsafe=decl.is_unsafe, first=first)
+  let c_trait = canon_trait_name(tc, p.bound)
+  let target = p.bound + "::" + tp + "::" + tm.name
+  let key = span_idx_intern_base(tc.span_idx, sp)
+  tc.resolved_trait_methods.set(key, c_trait)
+  tc.tparam_trait_calls.set(key, tp + "|" + c_trait + "::" + tm.name)
+  if recv is None { rm_set(tc.resolved_method_calls, sp, RM_TAG_BARE, "." + tm.name) }
+  if env.in_verify || tc.record_analyze || env.record_pir_tys { tc_set_call_target(tc, sp, target) }
+  let rt = subst_ty(tm.ret_ty, self_subst)
+  if rt is TNever { tc_mark_never_call(tc, sp) }
+  if tc.record_types { tc_record_trait_call(tc, env, sp, kind, target, ptys, offset, rt) }
+  rt
+}
+
+///|
+/// Checks a call of the impl method `p`; `offset`, `recv`: as for `check_bound_call`.
+fn check_impl_call(
+  tc : TypeChecker, env : Env, p : TraitPick, m : String, args : Array[Expr], sp : Span, kind : String, offset : Int,
+  recv~ : Option[Expr] = None, recv_pre~ : Bool = false, first~ : Option[(Expr, Ty)] = None,
+) -> Ty {
+  let (ii, fi) = (p.impl_of, p.info)
+  let target = ii.trait_name + "::" + ii.target_type + "::" + m
+  check_trait_call_args(tc, env, tc_trait_method_params(tc, ii.trait_name, m, fi.decl.params), fi.param_tys, offset, args, target, sp,
+    recv=recv, known=Some(fi), recv_pre=recv_pre, first=first)
+  rm_set(tc.resolved_method_calls, sp, RM_TAG_BARE, ii.target_type + "::" + m)
+  if fn_statically_diverges(fi) { tc_mark_never_call(tc, sp) }
+  tc_check_verify_callee(tc, env, fi.decl, target, sp)
+  if env.in_verify || tc.record_analyze || env.record_pir_tys { tc_set_call_target(tc, sp, target) }
+  if tc.record_types { tc_record_trait_call(tc, env, sp, kind, target, fi.param_tys, offset, fi.ret_ty) }
+  fi.ret_ty
+}
+
+///|
+fn tc_record_trait_call(tc : TypeChecker, env : Env, sp : Span, kind : String, target : String, ptys : Array[Ty], offset : Int, ret : Ty) -> Unit {
+  let ps : Array[Ty] = []
+  for i, t in ptys { if i >= offset { ps.push(t) } }
+  qt_record_call(tc, env, sp, kind, target, "trait_method", [], ps, ret)
 }
 
 ///|
@@ -9774,61 +9821,26 @@ fn check_impl_static_call(
     None => return None
   }
   let tname = ty_base_name(self_ty)
-  let codec = tc_codec_trait(tc, sp)
-  let mut hit : Option[(ImplInfo, FnInfo)] = None
-  let mut rival = ""
-  let mut self_trait = ""
-  match tc.impls_by_target.get(tname) {
-    Some(keys) => {
-      let mut i = 0
-      while i < keys.length() {
-        match tc.impls.get(keys[i]) {
-          Some(ii) =>
-            if ii.trait_name != "@builtin:Eq" && ii.target_type == tname {
-              match ii.methods.get(mem) {
-                Some(fi) if impl_method_takes_self(tc, ii, mem, fi) => if self_trait == "" { self_trait = ii.trait_name }
-                Some(fi) if codec != "" && canon_trait_name(tc, ii.trait_name) == codec => {
-                  hit = Some((ii, fi))
-                  rival = ""
-                  break
-                }
-                Some(fi) =>
-                  match hit {
-                    Some((prev, _)) =>
-                      if rival == "" && canon_trait_name(tc, prev.trait_name) != canon_trait_name(tc, ii.trait_name) {
-                        rival = ii.trait_name
-                      }
-                    None => hit = Some((ii, fi))
-                  }
-                None => ()
-              }
-            }
-          None => ()
-        }
-        i = i + 1
-      }
+  let p = match tc_pick_impl(tc, tname, mem, sp, stat=true) {
+    Some(p) => p
+    None => {
+      // One that takes `self`?
+      guard tc_pick_impl(tc, tname, mem, sp) is Some(p) else { return None }
+      tc_err_static_self_method(tc, sp, qual, p.impl_of.trait_name, mem)
+      return Some(TError)
     }
-    None => ()
   }
-  let (ii, minfo) = match hit {
-    Some((prev, _)) if rival != "" => {
-      tc_err(
-        tc,
-        sp,
-        "E_AMBIGUOUS_TRAIT_METHOD",
-        "static method `" + qual + "::" + mem + "` is implemented by both `impl " + prev.trait_name + "` and `impl " + rival + "`",
-        "one impl of `" + tname + "` declaring `" + mem + "`",
-        prev.trait_name + ", " + rival,
-        "rename one of the trait methods, or call it through a generic bound `T : " + rival + "`",
-      )
-      return Some(TError)
-    }
-    Some(h) => h
-    None if self_trait != "" => {
-      tc_err_static_self_method(tc, sp, qual, self_trait, mem)
-      return Some(TError)
-    }
-    None => return None
+  if p.rivals != "" {
+    tc_err(
+      tc,
+      sp,
+      "E_AMBIGUOUS_TRAIT_METHOD",
+      "static method `" + qual + "::" + mem + "` is implemented for more than one trait: " + p.rivals,
+      "one impl of `" + tname + "` declaring `" + mem + "`",
+      p.rivals,
+      "rename one of the trait methods, or call it through a generic bound: `fn f[T : Trait](..) { T::" + mem + "(..) }`",
+    )
+    return Some(TError)
   }
   let (q_prefix, q_name) = qual_pair(tname)
   if q_prefix.length() > 0 {
@@ -9840,25 +9852,124 @@ fn check_impl_static_call(
       None => ()
     }
   }
-  let target = ii.trait_name + "::" + tname + "::" + mem
-  check_trait_call_args(tc, env, tc_trait_method_params(tc, ii.trait_name, mem, minfo.decl.params), minfo.param_tys, 0, args, target, sp, known=Some(minfo))
-  let rt = minfo.ret_ty
-  tc_check_verify_callee(tc, env, minfo.decl, target, sp)
-  if env.in_verify || tc.record_analyze || env.record_pir_tys {
-    tc_set_call_target(tc, sp, target)
-  }
-  if fn_statically_diverges(minfo) {
-    tc_mark_never_call(tc, sp)
-  }
-  if tc.record_types {
-    // `query types` reports it like `T::m(...)`, not as a plain fn call.
-    qt_record_call(tc, env, sp, "ECall", target, "trait_method", [], minfo.param_tys, rt)
-  }
-  rm_set(tc.resolved_method_calls, sp, RM_TAG_BARE, tname + "::" + mem)
-  tc_record_static_trait_call(tc, env, self_ty, canon_trait_name(tc, ii.trait_name), target, qsp, sp)
+  let rt = check_impl_call(tc, env, p, mem, args, sp, "ECall", 0)
+  tc_record_static_trait_call(tc, env, self_ty, canon_trait_name(tc, p.impl_of.trait_name), p.impl_of.trait_name + "::" + tname + "::" + mem, qsp, sp)
   Some(rt)
 }
 
+
+///|
+/// `Trait::m(x, args)`: the `m` of that trait on the value `x`, by the impl of its type or
+/// the bound of its type parameter. `None` when `qual` names no trait.
+fn check_trait_path_call(
+  tc : TypeChecker,
+  env : Env,
+  qual : String,
+  mem : String,
+  args : Array[Expr],
+  qsp : Span,
+  sp : Span,
+) -> Option[Ty] {
+  let found = lookup_source_trait_ex(tc, qual, qsp, env.in_default_arg)
+  let info = match found.info {
+    Some(ti) => ti
+    None if found.errored => {
+      tc_check_arg_values(tc, env, args, 0)
+      return Some(TError)
+    }
+    None => return None
+  }
+  let name = qual + "::" + mem
+  let at = trait_method_index(info, mem)
+  let c_trait = canon_trait_name(tc, found.canon_name)
+  // A method that the trait does not declare may be in impls of it.
+  let (params, ptys) = if at >= 0 { (info.decl.methods[at].params, info.methods[at].param_tys) } else {
+    match tc_undeclared_method(tc, c_trait, mem) { Some(fi) => (fi.decl.params, fi.param_tys); None => return None }
+  }
+  if at >= 0 && !trait_method_has_recv(info, at) {
+    tc_err(tc, sp, "E_TYPE_MISMATCH", "static method `" + name + "` is not called on a value, so nothing says which impl of `" + qual + "` it is",
+      "a type before `::" + mem + "`", "the trait `" + qual + "`",
+      "call it on the type: `Type::" + mem + "(..)`, or `T::" + mem + "(..)` for a type parameter `T : " + qual + "`")
+    tc_check_arg_values(tc, env, args, 0)
+    return Some(TError)
+  }
+  if args.length() == 0 {
+    check_trait_call_args(tc, env, params, ptys, 0, args, name, sp)
+    return Some(TError)
+  }
+  let (label, x, label_sp) = match args[0] { ENamedArg(n, _, v, nsp) => (n, v, nsp); v => ("", v, sp) }
+  let misnamed = fn(self_param : Param) -> Bool {
+    if label == "" || label == self_param.name { return false }
+    tc_err(tc, label_sp, "E_TYPE_MISMATCH", "the first argument of `" + name + "` is the value whose type has the impl", "a value of that type first", "`" + label + "=..`",
+      "write the value first: `" + name + "(x, ..)`")
+    true
+  }
+  if at >= 0 && misnamed(params[0]) {
+    tc_check_arg_values(tc, env, args, 0)
+    return Some(TError)
+  }
+  let place = match x { EMutArg(p, _) => p; e => e }
+  let root = if env.track_verify_alias { alias_borrow_root(place) } else { "" }
+  let pre = root != "" && alias_path_unique(env, mut_place_path(place))
+  // What a method that the trait does not declare does with `x`, only the impl for its type says.
+  let p0 = if at >= 0 { params[0] } else { Param::{ ..params[0], is_mut: x is EMutArg(_, _), is_move: false } }
+  let ty = check_call_arg(tc, env, Some(p0), x, None, name)
+  let proof = pre || (env.track_verify_alias && root == "" && env.last_expr_fresh && !env.last_expr_weak)
+  let tname = ty_base_name(ty)
+  let found_impl = if ty is TParam(_) { None } else { tc.impls.get(c_trait + "::" + tname) }
+  let found_fn = match found_impl { Some(ii) => tc_impl_fn_for(tc, ii, tname, mem, false); None => None }
+  if at < 0 && found_fn is Some(fi) && fi.decl.params[0].is_move { check_move_arg(tc, env, x, fi.decl.params[0], TError, ty, name) }
+  let first = Some((place, ty))
+  match ty {
+    TError | TNever => ()
+    TDynTrait(_) =>
+      tc_err(tc, sp, "E_TYPE_MISMATCH", "`" + name + "` is called on a `" + ty_to_string(ty) + "`, whose impl is known only when the program runs",
+        "`x." + mem + "(..)`", "`" + name + "(x, ..)`", "a `dyn` value has the methods of one trait: write `x." + mem + "(..)`")
+    TParam(tp) if at < 0 =>
+      tc_err(tc, sp, "E_TYPE_MISMATCH", "trait `" + qual + "` does not declare `" + mem + "`: some of its impls have it, and a bound on `" + tp + "` does not promise it",
+        "a method that `" + qual + "` declares", "`" + mem + "`", "declare `" + mem + "` in `" + qual + "`, or call it on a value of a type whose impl has it")
+    TParam(tp) => {
+      for b in env.type_bounds.get(tp).unwrap_or([]) {
+        if canon_trait_name(tc, b) == c_trait {
+          let rt = check_bound_call(tc, env, tp, BoundPick::{ bound: b, info, at, rivals: "" }, args, sp, "ECall", 0, recv_pre=proof, first=first)
+          tc_record_static_trait_call(tc, env, ty, c_trait, b + "::" + tp + "::" + mem, qsp, sp)
+          return Some(rt)
+        }
+      }
+      tc_err(tc, sp, "E_TRAIT_NOT_IMPLEMENTED", "type parameter `" + tp + "` has no bound `" + qual + "`, so `" + name + "` cannot be called on it",
+        tp + " : " + qual, tp, "add the bound `" + qual + "` to `" + tp + "`")
+    }
+    _ =>
+      match (found_impl, found_fn) {
+        (Some(ii), Some(fi)) => {
+          if at >= 0 || (fi.decl.params[0].is_mut == p0.is_mut && !misnamed(fi.decl.params[0])) {
+            let p = TraitPick::{ impl_of: ii, info: fi, several: true, rivals: "" }
+            let rt = check_impl_call(tc, env, p, mem, args, sp, "ECall", 0, recv_pre=proof, first=first)
+            tc_record_static_trait_call(tc, env, ty, c_trait, ii.trait_name + "::" + tname + "::" + mem, qsp, sp)
+            return Some(rt)
+          }
+          if fi.decl.params[0].is_mut != p0.is_mut {
+            let (want, got) = if p0.is_mut { ("plain argument", "`mut` argument") } else { ("`mut` argument", "plain argument") }
+            tc_err(tc, expr_span(x), "E_TYPE_MISMATCH", "`" + name + "` of `" + ty_to_string(ty) + "` takes a " + want, want, got,
+              if p0.is_mut { "remove `mut` before this argument" } else { "write `mut` before this argument: a variable, or a part of one" })
+          }
+        }
+        (Some(_), None) =>
+          // A missing method that the trait declares is reported at the impl.
+          if at < 0 {
+            tc_err(tc, sp, "E_TYPE_MISMATCH", "`impl " + qual + " for " + ty_to_string(ty) + "` has no `" + mem + "`, and `" + qual + "` does not declare it",
+              "a method of that impl", "`" + mem + "`", "declare `" + mem + "` in `" + qual + "`, or add it to this impl")
+          }
+        (None, _) => {
+          let (fix, _) = tc_missing_impl_fixit(tc, qual, ty)
+          tc_err(tc, sp, "E_TRAIT_NOT_IMPLEMENTED", "type `" + ty_to_string(ty) + "` does not implement trait `" + qual + "`, so `" + name + "` cannot be called on it",
+            "impl " + qual + " for " + ty_to_string(ty), ty_to_string(ty), fix)
+        }
+      }
+  }
+  tc_check_arg_values(tc, env, args, 1)
+  Some(TError)
+}
 
 ///|
 /// The user-trait impl methods `mem` of `<tname>`: 0 none, 1 only methods

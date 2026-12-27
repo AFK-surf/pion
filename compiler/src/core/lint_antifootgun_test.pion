@@ -993,6 +993,40 @@ test "lint: debug_assert takes the impl of a static call from the named type" {
 }
 
 ///|
+test "lint: debug_assert takes the impl of `Trait::m(x)` from the type of `x`" {
+  let dep =
+  #|pub trait Tool { fn check(self : Self, w : World) -> Bool }
+  #|impl Tool for Int { fn check(self : Int, w : World) -> Bool { fs_exists(w, self.to_string()) } }
+  #|impl Tool for String { fn check(self : String, w : World) -> Bool { fs_write(w, self, "x").is_ok() } }
+  #|pub trait Also { fn check(self : Self, w : World) -> Bool }
+  #|impl Also for String { fn check(self : String, w : World) -> Bool { fs_exists(w, self) } }
+  let app =
+  #|import "dep"
+  #|pub fn run(w : World, n : Int, p : String) -> Unit {
+  #|  debug_assert(dep::Tool::check(n, w))
+  #|  debug_assert(dep::Tool::check(p, w))
+  #|  debug_assert(dep::Also::check(p, w))
+  #|}
+  lt_da_expect(lt_da_lint([("dep", [dep + lt_da_pad()]), ("app", [app])], []), [4])
+  // The imports of the file say whose `check` this is.
+  let calls = "import \"dep\"\npub fn run(w : World, p : String) -> Unit {\n  debug_assert(p.check(w))\n}\n"
+  let other = "import \"far\"\npub fn other() -> Int { far::pad_a() }\n"
+  let writes = "pub trait Writes { fn check(self : Self, w : World) -> Bool }\nimpl Writes for String { fn check(self : String, w : World) -> Bool { fs_write(w, self, \"x\").is_ok() } }\n" + lt_da_pad()
+  let reads = "pub trait Reads { fn check(self : Self, w : World) -> Bool }\nimpl Reads for String { fn check(self : String, w : World) -> Bool { fs_exists(w, self) } }\n" + lt_da_pad()
+  lt_da_expect(lt_da_lint([("dep", [writes]), ("far", [reads]), ("app", [calls, other])], []), [3])
+  lt_da_expect(lt_da_lint([("far", [writes]), ("dep", [reads]), ("app", [calls, other])], []), [])
+  // And for a struct that the package gives both.
+  let impl_of = fn(tr : String, body : String) -> String { "impl " + tr + " for Os { fn check(self : Os, w : World) -> Bool { " + body + " } }\n" }
+  let write = "fs_write(w, self.p, \"x\").is_ok()"
+  let read = "fs_exists(w, self.p)"
+  for case in [(write, read, [5]), (read, write, [])] {
+    let near = "import \"dep\"\nstruct Os { p : String }\n" + impl_of("dep::Writes", case.0) + "pub fn run(w : World, p : String) -> Unit {\n  debug_assert(Os::{ p: p }.check(w))\n}\n"
+    let away = other.replace("pub fn", impl_of("far::Reads", case.1) + "pub fn")
+    lt_da_expect(lt_da_lint([("dep", [writes]), ("far", [reads]), ("app", [near, away])], []), case.2)
+  }
+}
+
+///|
 test "lint: debug_assert counts global writes of the linted package's own impls" {
   let app =
   #|let counter : AtomicInt = AtomicInt::new(0)
@@ -1012,6 +1046,8 @@ test "lint: debug_assert counts global writes of the linted package's own impls"
   #|trait Right { fn clear(self : Self) -> Bool }
   #|impl Left for String { fn clear(self : String) -> Unit { counter.store(self.length()) } }
   #|impl Right for String { fn clear(self : String) -> Bool { self == "" } }
+  #|fn Box::clear(self : Box) -> Bool { counter.store(self.n); true }
+  #|impl Right for Box { fn clear(self : Box) -> Bool { self.n == 0 } }
   #|pub fn run(i : Int, s : String) -> Unit {
   #|  let b = Box::{ n: i }
   #|  debug_assert(i.reset() == ())
@@ -1020,10 +1056,12 @@ test "lint: debug_assert counts global writes of the linted package's own impls"
   #|  debug_assert(b.next() == 0)
   #|  debug_assert(i.peek() == 0)
   #|  debug_assert(b.peek() == 0)
-  #|  debug_assert(s.clear() == ())
+  #|  debug_assert(Left::clear(s) == ())
+  #|  debug_assert(Right::clear(s))
+  #|  debug_assert(Right::clear(b))
+  #|  debug_assert(b.clear())
   #|}
-  // `clear` could be either `impl`: its name speaks for a write.
-  lt_da_expect(lt_da_lint([("app", [app])], []), [20, 21, 22, 23, 26])
+  lt_da_expect(lt_da_lint([("app", [app])], []), [22, 23, 24, 25, 28, 31])
 }
 
 ///|

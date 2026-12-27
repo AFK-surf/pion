@@ -4296,6 +4296,8 @@ pub fn generic_body_digest(f : SourceFile) -> String {
     embed_lets: Map([]),
     verify: false,
     in_default: false,
+    by_file: Map([]),
+    by_file_used: false,
   }
   let text = emit_file_stub_with_syms(SourceFile::{ ..f, decls: gdecls }, None, Map([]), Map([]), false, loc, StringBuilder(), None)
   cas_sha256_hex("pion-generic-body-v1\n" + text)
@@ -4371,8 +4373,7 @@ fn emit_file_sig_entries_impl(
         let mut mi = 0
         while mi < id.methods.length() {
           let md = id.methods[mi]
-          let mkey = id.target_type + "::" + md.name
-          sig_emit_fn_dep_line(sb, mkey, md, resolved_methods, has_tc, fn_scratch)
+          sig_emit_fn_dep_line(sb, sig_impl_key(resolved_methods, id, md.name), md, resolved_methods, has_tc, fn_scratch)
           write_feff_effect_line(
             sb,
             "#feff ",
@@ -5736,6 +5737,10 @@ struct StubLocCtx {
   mut verify : Bool
   /// Writing a default argument, whose nodes `stub_pos.pion` finds by position.
   mut in_default : Bool
+  /// Methods whose calls mean what the imports of their file say (`tc_methods_by_file`).
+  by_file : Map[String, Bool]
+  /// Whether one of them was written.
+  mut by_file_used : Bool
 }
 
 ///|
@@ -5754,6 +5759,8 @@ fn stub_loc_disabled() -> StubLocCtx {
     embed_lets: Map([]),
     verify: false,
     in_default: false,
+    by_file: Map([]),
+    by_file_used: false,
   }
 }
 
@@ -6002,6 +6009,7 @@ fn stub_write_expr_loc(sb : StringBuilder, loc : StubLocCtx, e : Expr) -> Unit {
           if cname == "panic" || cname == "abort" || cname == "debug_assert" || cname == "assert" {
             stub_write_loc(sb, loc, sp)
           }
+        EPath(_, mname, _) => stub_write_file_of_call(sb, loc, mname, sp)
         _ => ()
       }
       sb.write_string("(")
@@ -6017,6 +6025,7 @@ fn stub_write_expr_loc(sb : StringBuilder, loc : StubLocCtx, e : Expr) -> Unit {
     }
     EMethodCall(recv, mname, args, sp) => {
       stub_write_postfix_recv(sb, loc, recv, false)
+      stub_write_file_of_call(sb, loc, mname, sp)
       sb.write_string(".")
       sb.write_string(mname)
       sb.write_string("(")
@@ -7662,6 +7671,8 @@ fn stub_pre_mg(
     },
     verify: false,
     in_default: false,
+    by_file: match tc_opt { Some(tc) if pkg.files.length() > 1 => tc_methods_by_file(tc); _ => Map([]) },
+    by_file_used: false,
   }
   let names = StringBuilder()
   let hidden = StringBuilder()
@@ -7674,6 +7685,7 @@ fn stub_pre_mg(
   while fi < pkg.files.length() {
     let sf = rx_rewrite_file_aliases(pkg.files[fi], file_stub_renames[fi])
     body.write_string(emit_file_stub_with_syms(sf, Some(syms), keep_priv_fns, keep_priv_consts, true, loc, hidden, lookup, exports_internals=exp_int, names=names))
+    sb.write_string(stub_imports_line(loc, sf.path, file_aliases[fi]))
     fi = fi + 1
   }
   if names.length() > 0 { sb.write_string(NAMES_MARK + names.to_string() + "\n") }

@@ -128,6 +128,7 @@ HOTSPOT_LIMITS = {
     "core/sig_p3.pion": 8640,
     "core/sig*.pion": 26950,
     "core/stub_keep.pion": 340,
+    "core/trait_pick.pion": 290,
     "core/types*.pion": 50000,
     "core/ty_summary.pion": 970,
     "core/verify*.pion": 3230,

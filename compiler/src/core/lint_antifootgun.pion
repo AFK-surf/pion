@@ -2079,8 +2079,8 @@ fn da_name_in(pkg : String, n : String) -> String {
 
 ///|
 /// The `impl Trait for ty` method `m` that `tc` sees for a nominal type, when
-/// there is exactly one: declaring package, unique key and signature.
-fn da_find_impl(tc : TypeChecker, ty : String, m : String) -> Option[(String, String, FnInfo)] {
+/// there is exactly one (of the trait `tr`, if given): declaring package, unique key and signature.
+fn da_find_impl(tc : TypeChecker, ty : String, m : String, tr : String) -> Option[(String, String, FnInfo)] {
   let keys = match tc.impls_by_target.get(ty) {
     Some(ks) => ks
     None => return None
@@ -2088,7 +2088,7 @@ fn da_find_impl(tc : TypeChecker, ty : String, m : String) -> Option[(String, St
   let mut found : Option[(String, String, FnInfo)] = None
   for k in keys {
     match tc.impls.get(k) {
-      Some(ii) =>
+      Some(ii) if tr == "" || canon_trait_name(tc, ii.trait_name) == tr =>
       match ii.methods.get(m) {
         Some(fi) => {
           if found is Some(_) { return None }
@@ -2098,7 +2098,7 @@ fn da_find_impl(tc : TypeChecker, ty : String, m : String) -> Option[(String, St
         }
         None => ()
       }
-      None => ()
+      _ => ()
     }
   }
   found
@@ -2233,24 +2233,24 @@ fn da_call(
 
 ///|
 /// Call of method `m` on nominal type `ty` (as `d.env.tc` names it):
-/// inherent, else the one `impl` that declares it.
-fn da_type_call(d : DaCtx, ty : String, m : String, recv : Option[Expr], args : Array[Expr], sp : Span) -> Unit {
+/// inherent, else the one `impl` that declares it. With `tr`, that of the trait.
+fn da_type_call(d : DaCtx, ty : String, m : String, recv : Option[Expr], args : Array[Expr], sp : Span, tr~ : String = "") -> Unit {
   match pur_type_owner(d.env, ty) {
-    Some((owner, name, _)) =>
+    Some((owner, name, _)) if tr == "" =>
     if owner.methods.contains(name + "::" + m) {
       da_call(d, owner, name + "::" + m, recv, args, sp)
       return
     }
-    None => ()
+    _ => ()
   }
-  match da_find_impl(d.env.tc, ty, m) {
+  match da_find_impl(d.env.tc, ty, m, tr) {
     Some((pkg, key, fi)) => {
       let writes = if pkg == d.env.tc.pkg_name {
         da_fn_mutates(d, d.env.tc, key, fi)
       } else {
         let target = da_name_in(pkg, ty)
         da_dep_writes(d, d.env.tc, fi, pkg, key, fn(dep : TypeChecker) {
-          match da_find_impl(dep, target, m) {
+          match da_find_impl(dep, target, m, da_name_in(pkg, tr)) {
             Some((p, k, dfi)) if p == pkg && k == key => Some(dfi)
             _ => None
           }
@@ -2334,8 +2334,25 @@ fn da_is_readonly_world_prim(n : String) -> Bool {
 fn da_impl_call(d : DaCtx, ty : Option[Ty], m : String, recv : Option[Expr], args : Array[Expr], sp : Span) -> Unit {
   match (ty, tc_call_target_get(d.env.tc, sp)) {
     (Some(TParam(_)), _) | (Some(TDynTrait(_)), _) => ()
-    (Some(t), Some(target)) if !starts_with_str(target, "builtin::") => da_type_call(d, ty_base_name(t), m, recv, args, sp)
+    (Some(t), Some(target)) if !starts_with_str(target, "builtin::") => da_type_call(d, ty_base_name(t), m, recv, args, sp, tr=da_settled_trait(d.env.tc, sp))
     _ => ()
+  }
+}
+
+///|
+/// The trait whose method the call at `sp` runs, where impls of several give the type one.
+fn da_settled_trait(tc : TypeChecker, sp : Span) -> String {
+  tc.resolved_trait_methods.get(span_idx_lookup_base(tc.span_idx, sp)).unwrap_or("")
+}
+
+///|
+/// `Trait::m(x, ..)`.
+fn da_trait_call(d : DaCtx, tr : String, m : String, args : Array[Expr], sp : Span) -> Unit {
+  if args.length() == 0 { return }
+  let x = match args[0] { ENamedArg(_, _, v, _) | EMutArg(v, _) => v; v => v }
+  match pur_ty(d.env, x) {
+    None | Some(TParam(_)) => ()
+    Some(t) => da_type_call(d, ty_base_name(t), m, None, args, sp, tr=tr)
   }
 }
 
@@ -2386,7 +2403,7 @@ fn da_expr(d : DaCtx, e : Expr) -> Unit {
         match da_alias_pkg(tc, qp.prefix, sp.file) {
           Some(ip) => {
             let (def, name) = da_reexport(ip, qp.name)
-            da_type_call(d, def.name + "::" + name, m, None, args, sp)
+            if def.tc.traits.contains(name) { da_trait_call(d, def.name + "::" + name, m, args, sp) } else { da_type_call(d, def.name + "::" + name, m, None, args, sp) }
           }
           None => ()
         }
@@ -2399,7 +2416,7 @@ fn da_expr(d : DaCtx, e : Expr) -> Unit {
           None => {
             let named = tc_builtin_ty_by_name(q)
             if named is None {
-              da_type_call(d, q, m, None, args, sp)
+              if tc.traits.contains(q) { da_trait_call(d, q, m, args, sp) } else { da_type_call(d, q, m, None, args, sp) }
             } else {
               if args.length() > 0 {
                 da_builtin(d, args[0], m, args, 1)
@@ -2412,7 +2429,7 @@ fn da_expr(d : DaCtx, e : Expr) -> Unit {
     }
     EMethodCall(obj, m, args, sp) =>
     match pur_ty(ctx, obj) {
-      Some(TStruct(n, _)) | Some(TEnum(n, _)) => da_type_call(d, n, m, Some(obj), args, sp)
+      Some(TStruct(n, _)) | Some(TEnum(n, _)) => da_type_call(d, n, m, Some(obj), args, sp, tr=da_settled_trait(tc, sp))
       ty => {
         da_builtin(d, obj, m, args, 0)
         da_impl_call(d, ty, m, Some(obj), args, sp)

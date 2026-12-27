@@ -687,7 +687,10 @@ impl Name for TypeName {
 // over-approximated as reachable whenever the escaping call runs or any
 // unpacked payload or projected field of that constant is invoked, including
 // through the parameter or method receiver it is passed as and the element of a
-// `for` loop over it; `dyn`/FFI/cross-package callbacks follow source order). Cycles in
+// `for` loop over it; a trait method called on a type parameter, `x.m()` or
+// `T::m()`, counts as every method `m` of the package; `dyn`/FFI/cross-package
+// callbacks, and trait methods called by a generic function of another package,
+// follow source order). Cycles in
 // this static dependency graph are rejected at type-check time with
 // `E_CONST_CYCLE` naming the full cycle chain, and cold/hot incremental CAS
 // builds always agree on initialization order and cycle diagnostics (the
@@ -841,7 +844,7 @@ bench "bench name" {
   `panic` and `abort` take one `String` or nothing.
   `Some`, `Ok` and `Err` hold one value (`Some((a, b))` for two) and `None` holds none; another number is `E_TYPE_MISMATCH`, as for a variant of any other `enum`.
 - **Trait method parameters**: labeled (`w~`) and optional (`opt?`, an `Option[T]` inside the impl) parameters of a trait method are declared once, in the `trait`, the single source of truth for every call.
-  Every call path (`x.m(...)` on a concrete or built-in type, on `T : Trait` and on `dyn Trait`, and the static `T::m(...)` / `Type::m(...)`) resolves its arguments against the trait's declaration as a function call does: named and punned arguments, `opt=v` / `opt?=o`, an omitted `opt?` passed as `None` of its type, and `E_TYPE_MISMATCH` for unknown, duplicate, missing or extra arguments.
+  Every call path (`x.m(...)` on a concrete or built-in type, on `T : Trait` and on `dyn Trait`, `Trait::m(x, ...)`, and the static `T::m(...)` / `Type::m(...)`) resolves its arguments against the trait's declaration as a function call does: named and punned arguments, `opt=v` / `opt?=o`, an omitted `opt?` passed as `None` of its type, and `E_TYPE_MISMATCH` for unknown, duplicate, missing or extra arguments.
   A call that writes every parameter positionally still passes them in declaration order, labels included.
   A trait method with only plain parameters called with another number of arguments is `E_ARITY_MISMATCH` on every path.
   No trait method parameter takes a default, not even a literal (`E_TRAIT_METHOD_SIGNATURE` at the trait declaration):
@@ -864,6 +867,22 @@ bench "bench name" {
   no edit, since renaming the parameter alone could leave or rebind the body's uses of the old name), so `Type::m(...)`, `T::m(...)` and `x.m(...)` classify every impl's method alike.
   `into` is not allowed on trait method parameters (`E_TRAIT_METHOD_SIGNATURE`).
   As for functions this costs nothing at run time: every call site passes every argument (Native, Wasm32 and `pionc extract-lean` alike).
+- **Which trait a call means**: `x.m(...)` and `Type::m(...)` name no trait, and impls of several traits may give the type of `x`, or `Type`, an `m`.
+  A built-in or inherent `m` goes before all of them.
+  Otherwise the traits count that the file can name: those of its own package, and those that a package it imports declares or exports again (`pub use`).
+  Only when none of these has an `m` for the type, the traits of every other package of the program count.
+  If one is left, the call runs its method.
+  Two or more are `E_AMBIGUOUS_TRAIT_METHOD`, with their names in alphabetical order.
+  So no package, whether the program gets it as a dependency or another file imports it, makes a call run the method of another trait than the only one its file can name.
+  For a value of a type parameter the traits are its bounds: two of them with an `m` (`T : A + B`) are `E_AMBIGUOUS_TRAIT_METHOD`.
+  A default argument is settled in the file that declares it, wherever it is left out.
+  An import that settles a call this way is used (`L_UNUSED_IMPORT`), though the call does not write its name.
+  - `Trait::m(x, ...)`, also `pkg::Trait::m(x, ...)`, names the trait: it runs the `m` of the impl of that trait for the type of `x`, or of the bound `Trait` of its type parameter, even where `x.m(...)` runs a built-in or inherent `m` or is ambiguous.
+    `x` is the first argument, and the rest follows the declaration in the trait (trait method parameters above): `Trait::m(mut x)` for a `mut self` method, `Trait::m(a=x, 1)` or `Trait::m(x, 1)` for a first parameter `a~ : Self`.
+    An `m` that the trait does not declare is called the same way on a type whose impl of the trait has it.
+    A type without the impl, or a type parameter without the bound, is `E_TRAIT_NOT_IMPLEMENTED`;
+    a value of type `dyn Trait` (write `x.m(...)`) and a method that is not called on a value (write `Type::m(...)`) are `E_TYPE_MISMATCH`.
+    A type parameter called `Trait` goes first, and so does a function `m` of a package that is imported as `Trait`.
 - **Static trait methods**: a trait method whose first parameter is not `self` (`fn parse_arg(s : String) -> Option[Self]`, `fn zero() -> Self`, `fn add(a : Self, b : Self) -> Self`) is called by path (`T::m(...)` / `Type::m(...)`);
   one whose first parameter is of type `Self` (`add`) can also still be called on a value (`x.add(y)`), the others (`parse_arg`, `zero`) cannot.
   This is decided by the trait's declaration alone, for a concrete receiver (`5.m()`) and a type parameter's bound alike, whatever the impl's parameter types:
@@ -877,7 +896,8 @@ bench "bench name" {
     no bound declaring it is `E_TYPE_MISMATCH`;
     a method whose first parameter is `self` is `E_TYPE_MISMATCH` ("takes `self` and is not a static method": call it on a value).
   - `Type::m(args)` on a built-in (`Int::parse_arg`), local or imported (`pkg::Type::m`, also through a `pub use` alias) struct or enum calls the `m` of its `impl Trait for Type` (local or from any imported package) when the type has no inherent `Type::m` (inherent methods and enum variants win);
-    two impls of the type declaring `m` is `E_AMBIGUOUS_TRAIT_METHOD`, a `self` method is `E_TYPE_MISMATCH` as above.
+    of the impls of several traits the one counts that the file can name, as for a method call (**Which trait a call means**), and two or more left are `E_AMBIGUOUS_TRAIT_METHOD`;
+    a `self` method is `E_TYPE_MISMATCH` as above.
   - Code generation is monomorphized: Native and Wasm32 (dev / `--release`, per-package units and `.pionstub` generic bodies) call the concrete impl method directly.
     `#verify` / `pionc extract-lean` passes the trait dictionary;
     a static method is a dictionary field without a receiver (`seed : Result Self`, `weight : I64 → Result I64`) and an impl whose methods are all static still gets its target as `Self`.
@@ -885,7 +905,7 @@ bench "bench name" {
   - `mut_global`: a mutable top-level `let` reached through `T::m` (per instantiation) or `Type::m` (including an impl declared by an imported package for a built-in or foreign type) is `E_NOT_SEND` across `spawn`, like a method call.
     When the `spawn` is inside the generic fn itself (`fn f[T : Mk](...) { ... spawn(s, fn() { T::mk() }) }`, also through generic helpers and generic forwarding, across packages via `.pionstub` `sp_dep:` marks), the obligation is checked at every concrete instantiation: `f(w, 1)` is `E_NOT_SEND` ("across a thread boundary in `f` ..., instantiated here") when `impl Mk for Int` reaches a mutable global.
     The same holds for every thread-crossing boundary inside the generic fn (`spawn`, `Channel::send`, `Mutex::new` / `set` / `unlock`) and for values reaching it through locals: a closure calling `T::m` bound to a local (`let f = fn() { T::mk() }; spawn(s, f)`), reassigned to one, pushed into a local container, moved (`(move f)()`) or called from another local closure (`let g = fn() { f() }`).
-  - A trait method is never a first-class function value by path: a static `T::m` / `Type::m` without a call is `E_TYPE_MISMATCH` (wrap it in a closure `fn(x) { T::m(x) }`), one taking `self` is `E_TYPE_MISMATCH` (call it on a value: `value.m(...)`). Because `dyn Trait` requires `self : Self` first in every method, a trait with a static method (one whose first parameter is of type `Self` included) is not object-safe (`E_TYPE_MISMATCH`).
+  - A trait method is never a first-class function value by path: a static `T::m` / `Type::m` or a `Trait::m` without a call is `E_TYPE_MISMATCH` (wrap it in a closure `fn(x) { T::m(x) }`), one taking `self` is `E_TYPE_MISMATCH` (call it on a value: `value.m(...)`). Because `dyn Trait` requires `self : Self` first in every method, a trait with a static method (one whose first parameter is of type `Self` included) is not object-safe (`E_TYPE_MISMATCH`).
 - **Derives (`#derive(Json)`, `#derive(Show)`, `#derive(FromTree)`)**: a `struct` or `enum` (generic or not) marked `#derive(Json)` gets an encoder and a decoder, `#derive(Show)` a debug renderer;
   a non-generic `struct` marked `#derive(FromTree)` gets a reader of JSON trees that are already in memory (**FromTree** below).
   They are ordinary declarations synthesized in front of type checking (after import aliases and `pub use` references are resolved, before any declaration is registered), then checked, monomorphized and compiled — native and Wasm32 — exactly like hand-written ones;
@@ -909,6 +929,7 @@ bench "bench name" {
     The field's codec is called by name (`v.write_json(sb)`, `E::read_json(r)`), so a type with hand-written inherent methods of the derived signatures, `fn E::write_json(self : E, sb : StringBuilder) -> Unit` and `fn E::read_json(r : <alias>::Reader) -> Result[E, <alias>::DecodeError]`, is a field type of any derived one, which uses those methods;
     without the two impls such a type still cannot be passed where a `WriteJson` / `FromJson` bound is required (the provider's functions for `Option[E]`, `Array[E]`, `ImmArray[E]` and `Map[String, E]` with an argument-free `E` have one).
     Where another trait, of any package in the program, gives the type a method with the name of a codec too, the provider's is called.
+    A type without the provider's that has one from other traits is called as the file would call it (**Which trait a call means**).
     `Float`, `Bytes` / `ImmBytes` / `BytesView` / `ImmBytesView`, `FixedArray`, `Map` with non-`String` keys, functions and `dyn` values are `E_DERIVE_UNSUPPORTED` under `#derive(Json)` (fix-it: the representable alternative);
     `#derive(Show)` takes every type that has `Show`.
   - **JSON shape**: an object with the fields in declaration order;
@@ -3053,6 +3074,8 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
   - `E_PRIVATE_SYMBOL` (`"maybe"`) — inserts `pub ` at the target declaration.
   - `E_TRAIT_NOT_IMPLEMENTED` (`"maybe"`) — appends an `impl Trait for Type { ... }` skeleton (every trait method with its signature, `panic("todo")` bodies) after the type's declaration (generic bounds and `dyn Trait` conversions).
   - `E_TRAIT_METHOD_SIGNATURE` (`"machine"`) — rewrites the impl method's return type to the trait's.
+  - `E_AMBIGUOUS_TRAIT_METHOD` (a method call `x.m(...)`, `"machine"`) — writes `Trait::m(x, ...)`, with the trait whose method the call ran when the compiler still took the first impl it had read.
+    There is none for `y |> x.m(...)`, where `y` goes to what `x.m(...)` returns, where the file has no name for that trait, or where the name means something else.
   - `E_NOT_SEND` (bare non-`Send` mutex lock, `"machine"`) — `check --fix` can replace an isolated `let v = m.lock()` and the matching `m.unlock()` in the same block with `m.with_lock(fn(v) { ... })`, or `m.unlock(value)` with `m.update(fn(v) { ...; value })`.
     The nonempty body stays in place, including its comments.
     A discarded non-`Unit` tail gets an explicit `()`.
@@ -4676,7 +4699,8 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
   importers leave its `init_consts` out of theirs and out of `main`.
   It follows the same `.pionstub`-only parsing rule, its absence fails closed (the call stays), and since it changes importers' code `drv_stub_hash` hashes it.
   Last come `// @pion-derive-imports <Type>|<alias>,...` lines (sorted aliases, `.pionstub`-only, kept on round-trip, hashed): for a `#derive(Json|Show|FromTree)` type of a multi-file package whose file has fewer imports than the merged stub, they list that file's import aliases (after the stub's alias renames), and the stub's re-expansion picks the provider among those only, so a sibling file importing another provider package is not `E_DERIVE_AMBIGUOUS_PROVIDER`;
-  single-file packages and packages without such types get none.
+  a line `<file>.pion|<alias>,...` lists those of a file of a multi-file package in which the imports say which trait a carried call means (**Which trait a call means**), and a `/*@loc*/` directive in front of the call names that file;
+  single-file packages and packages without such types or calls get none.
   `// @pion-pos <file index> <item> ...` lines, one per production source file that needs one (the index counts the files in the order the check key hashes them, so a shared stub names no path), record where diagnostics about the package point:
   `<kind>:<name>@<line>:<col>` for each private function or method (`f`), struct (`s`), enum (`e`) and trait (`t`), and `d:<function>#<parameter>@<positions>` for every node of a default-argument expression, parents first (`<line>:<col>`, or `<col>` alone on the line of the node before).
   A node is found by its position in the stub, so the stub keeps the parentheses that tell a statement from the expression it starts with (`(f(1))`);
@@ -4698,6 +4722,7 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
   `PION_STRICT_STUB=1` checks freshly emitted stubs without altering normal CAS keys, so gate runs should use a fresh `PION_CACHE_DIR`.
   Position directives: a `.pionstub` carries a `/*@loc <line> ["<file>"]*/` directive in front of the nodes whose source position non-`--profile` code generation can write:
   `panic` / `abort` / `assert` / `debug_assert` calls and `debug_assert` statements, and the binary and compound-assignment `/ % << >>` that `#verify` checks (in `#verify` / `#verify_opaque` bodies, and in every default-argument and `#json(default = ...)` expression, which expand into their callers), skipping width-independent safe integer literal right-hand sides (`1 <= d < 128` for `/ %`, `0 <= d < 8` for `<< >>`).
+  In a multi-file package the calls `x.m(...)` and `Type::m(...)` get one too when some type has an `m` from impls of several traits that are not all the package's own.
   Of the positions an importer takes from an upstream's `.pionstub` into non-`--profile` code, code generation is the only reader, through one function (`qbe_resolve_loc`): a node of an upstream stub maps through its directive (a `#derive`-synthesized span through its origin column), and a stub node without one is the compiler error `E_INTERNAL_STUB_LOC`, never its stub line (a lowering-synthesized node without a source span, such as a dead `panic("unreachable")` branch, reads none);
   a node of an upstream read from its sources (cold builds, `--profile`) is named after its most specific owning package root, matching its directive.
   So an edit that moves no marked node of a carried body (a comment or a line above a generic function that reports no position, below every reported position, or in a non-generic body) keeps the stub, and with it every importer's key.

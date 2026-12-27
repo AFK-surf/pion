@@ -1,0 +1,260 @@
+///|
+// =============================================================================
+// Which trait a method call means
+// =============================================================================
+//
+// `x.m(..)` and `Type::m(..)` do not name a trait. When impls of several traits
+// give the type an `m`, those traits count that the file can name: the traits
+// of its own package and of the packages it imports. If there is none, those of
+// every other package the program is made of. More than one left is an error,
+// and `Trait::m(x, ..)` says which one is meant.
+
+///|
+/// What such a call runs.
+struct TraitPick {
+  impl_of : ImplInfo
+  info : FnInfo
+  /// Other traits have an `m` too, so the code generator has to be told this one.
+  several : Bool
+  /// The traits that the call may mean, if that is more than one.
+  rivals : String
+}
+
+///|
+/// How `file` can write the trait `tr` (a canonical name): also as what a package it
+/// imports exports again. `""` if it cannot.
+fn tc_trait_in_file(tc : TypeChecker, tr : String, file : String) -> String {
+  if !has_qual_sep(tr) { return tr }
+  let (pkg, name) = qual_pair(tr)
+  if tc_visible_alias_for_pkg(tc, pkg, file) is Some(al) && lookup_imported_pkg_transitive(tc, pkg) is Some(ip) &&
+    ip.tc.traits.get(name) is Some(ti) && ti.decl.is_pub { return al + "::" + name }
+  let mut best = ""
+  guard tc.file_import_aliases.get(file) is Some(aliases) else { return best }
+  for al in aliases.keys() {
+    guard aliases.get(al) is Some(p) && tc.imported_pkgs.get(p) is Some(ip) else { continue }
+    for n in ip.tc.reexport_names {
+      if ip.tc.reexports.get(n) is Some(t) && t.kind == "trait" && t.pkg == pkg && t.name == name {
+        let s = al + "::" + n
+        if best == "" || s < best { best = s }
+      }
+    }
+  }
+  best
+}
+
+///|
+/// The `m` of `ii`, if a call on a value of type `tname` finds it or, with `stat`, one on the type.
+fn tc_impl_fn_for(tc : TypeChecker, ii : ImplInfo, tname : String, m : String, stat : Bool) -> Option[FnInfo] {
+  if ii.trait_name == "@builtin:Eq" || ii.target_type != tname { return None }
+  match ii.methods.get(m) {
+    Some(fi) if (if stat { !impl_method_takes_self(tc, ii, m, fi) } else { impl_method_has_recv(tc, ii, m, fi) }) => Some(fi)
+    _ => None
+  }
+}
+
+///|
+/// The impl method that the call of `m` at `sp` runs, on a value of type `tname` or, with
+/// `stat`, on the type. With `rivals` it is the one that comes first.
+fn tc_pick_impl(tc : TypeChecker, tname : String, m : String, sp : Span, stat~ : Bool = false) -> Option[TraitPick] {
+  tc.scale_impl_steps = tc.scale_impl_steps + 1L
+  guard tc.impls_by_target.get(tname) is Some(keys) else { return None }
+  let codec = tc_codec_trait(tc, sp)
+  let mut first : Option[TraitPick] = None
+  let mut several = false
+  for k in keys {
+    tc.scale_impl_steps = tc.scale_impl_steps + 1L
+    if tc.impls.get(k) is Some(ii) && tc_impl_fn_for(tc, ii, tname, m, stat) is Some(fi) {
+      if codec != "" && canon_trait_name(tc, ii.trait_name) == codec {
+        return Some(TraitPick::{ impl_of: ii, info: fi, several: first is Some(_), rivals: "" })
+      }
+      if first is None { first = Some(TraitPick::{ impl_of: ii, info: fi, several: false, rivals: "" }) } else { several = true }
+    }
+  }
+  match first {
+    Some(p) if several => Some(tc_pick_of_several(tc, keys, tname, m, sp, stat, p))
+    _ => first
+  }
+}
+
+///|
+/// An `m` that is called on a value, of an impl of the trait `tr`, which does not declare it.
+fn tc_undeclared_method(tc : TypeChecker, tr : String, m : String) -> Option[FnInfo] {
+  for k in tc.impls.keys() {
+    if tc.impls.get(k) is Some(ii) && ii.methods.get(m) is Some(fi) && canon_trait_name(tc, ii.trait_name) == tr &&
+      impl_method_has_recv(tc, ii, m, fi) { return Some(fi) }
+  }
+  None
+}
+
+///|
+fn tc_pick_of_several(
+  tc : TypeChecker, keys : Array[String], tname : String, m : String, sp : Span, stat : Bool, first : TraitPick,
+) -> TraitPick {
+  let mut pick = TraitPick::{ ..first, several: true }
+  let home = if tc.in_imported_default_arg { tc_home_pick(tc, m, sp, stat) } else { "" }
+  let file = tc_file_of_call(tc, sp)
+  let near : Array[String] = []
+  let far : Array[String] = []
+  for k in keys {
+    if tc.impls.get(k) is Some(ii) && tc_impl_fn_for(tc, ii, tname, m, stat) is Some(fi) {
+      let tr = canon_trait_name(tc, ii.trait_name)
+      if tr == home { return TraitPick::{ impl_of: ii, info: fi, several: true, rivals: "" } }
+      match tc_trait_in_file(tc, tr, file) {
+        "" => far.push(tr)
+        name => {
+          if near.length() == 0 { pick = TraitPick::{ impl_of: ii, info: fi, several: true, rivals: "" } }
+          near.push(name)
+        }
+      }
+    }
+  }
+  if near.length() == 1 {
+    let (al, _) = qual_pair(near[0])
+    if al != "" { match tc.imports_of_calls.get(file) { Some(xs) => xs.push(al); None => tc.imports_of_calls.set(file, [al]) } }
+    return pick
+  }
+  let left = if near.length() > 0 { near } else { far }
+  left.sort()
+  TraitPick::{ ..first, several: true, rivals: left.join(", ") }
+}
+
+///|
+/// The impl method that the call at `sp` runs (as `mg_called_fn` says it), if the code or the
+/// check has settled which of several traits is meant.
+fn tc_settled_fn(tc : TypeChecker, sp : Span) -> Option[(String, String, FnInfo)] {
+  guard rm_get(tc.resolved_method_calls, sp, RM_TAG_BARE) is Some(rm) &&
+    tc.resolved_trait_methods.get(span_idx_lookup_base(tc.span_idx, sp)) is Some(tr) else { return None }
+  let (ty, m) = mg_split_last_qual(rm)
+  match tc.impls.get(tr + "::" + ty) {
+    Some(ii) if ii.methods.get(m) is Some(fi) => Some(("", "i:" + rm, fi))
+    _ => None
+  }
+}
+
+///|
+/// The trait whose `m` an imported default argument calls at `sp`, a canonical name. The
+/// package it is from has settled that.
+fn tc_home_pick(tc : TypeChecker, m : String, sp : Span, stat : Bool) -> String {
+  for name in tc.all_imported_pkgs.keys() {
+    guard tc.all_imported_pkgs.get(name) is Some(ip) && rm_get(ip.tc.resolved_method_calls, sp, RM_TAG_BARE) is Some(target) else { continue }
+    let (tname, _) = mg_split_last_qual(target)
+    guard tc_pick_impl(ip.tc, tname, m, sp, stat=stat) is Some(p) else { return "" }
+    let tr = canon_trait_name(ip.tc, p.impl_of.trait_name)
+    return if has_qual_sep(tr) || ip.name == tc.pkg_name { tr } else { ip.name + "::" + tr }
+  }
+  ""
+}
+
+///|
+/// The file the call at `sp` was written in. A stub is made of all the files of its
+/// package, and says it in front of the calls for which it matters.
+fn tc_file_of_call(tc : TypeChecker, sp : Span) -> String {
+  if sp.file.ends_with(".pionstub") && tc.stub_locs.get(stub_loc_key(sp.line, sp.col)) is Some(at) { at.file } else { sp.file }
+}
+
+///|
+/// Those calls are of a method that some type has from impls of several traits, not all of
+/// them the package's own.
+fn tc_methods_by_file(tc : TypeChecker) -> Map[String, Bool] {
+  let out : Map[String, Bool] = Map([])
+  for ty in tc.impls_by_target.keys() {
+    guard tc.impls_by_target.get(ty) is Some(keys) && keys.length() > 1 else { continue }
+    let first : Map[String, String] = Map([])
+    for k in keys {
+      guard tc.impls.get(k) is Some(ii) && ii.trait_name != "@builtin:Eq" else { continue }
+      let tr = canon_trait_name(tc, ii.trait_name)
+      for m in ii.methods.keys() {
+        match first.get(m) {
+          Some(t) => if has_qual_sep(t) || has_qual_sep(tr) { out.set(m, true) }
+          None => first.set(m, tr)
+        }
+      }
+    }
+  }
+  out
+}
+
+///|
+fn stub_write_file_of_call(sb : StringBuilder, loc : StubLocCtx, m : String, sp : Span) -> Unit {
+  if loc.by_file.length() > 0 && loc.by_file.contains(m) {
+    loc.by_file_used = true
+    stub_write_loc(sb, loc, sp)
+  }
+}
+
+///|
+/// The line that says what the file `path` imports, once a call in it needs that.
+fn stub_imports_line(loc : StubLocCtx, path : String, aliases : Array[String]) -> String {
+  if !loc.by_file_used { return "" }
+  loc.by_file_used = false
+  DERIVE_IMPORTS_MARK + qbe_sanitize_source_path_raw(path, loc.pkg_name, loc.pkg_root, loc.pkg_cwd, true) + "|" + aliases.join(",") + "\n"
+}
+
+///|
+fn tc_enter_stub_imports(tc : TypeChecker, f : SourceFile) -> Unit {
+  for line in f.stub_derive_imports {
+    let cut = line.index_of("|")
+    if cut < 0 || !slice_str(line, 0, cut).ends_with(".pion") { continue }
+    guard tc.file_import_aliases.get(f.path) is Some(all) else { return }
+    let some : Map[String, String] = Map([])
+    for al in slice_str(line, cut + 1, line.length()).split(",") { if all.get(al) is Some(p) { some.set(al, p) } }
+    tc.file_import_aliases.set(slice_str(line, 0, cut), some)
+  }
+}
+
+///|
+/// The bound of a type parameter that the call of `m` on a value of it runs.
+struct BoundPick {
+  bound : String
+  info : TraitInfo
+  /// Where `m` is in the trait.
+  at : Int
+  rivals : String
+}
+
+///|
+fn tc_pick_bound(tc : TypeChecker, env : Env, tp : String, m : String) -> Option[BoundPick] {
+  guard env.type_bounds.get(tp) is Some(bounds) else { return None }
+  let mut hit : Option[BoundPick] = None
+  let rivals : Array[String] = []
+  for b in bounds {
+    guard lookup_trait(tc, b) is Some(ti) else { continue }
+    let at = trait_method_index(ti, m)
+    if at < 0 || !trait_method_has_recv(ti, at) { continue }
+    match hit {
+      None => hit = Some(BoundPick::{ bound: b, info: ti, at, rivals: "" })
+      Some(h) => if canon_trait_name(tc, h.bound) != canon_trait_name(tc, b) {
+        if rivals.length() == 0 { rivals.push(h.bound) }
+        rivals.push(b)
+      }
+    }
+  }
+  rivals.sort()
+  match hit { Some(h) if rivals.length() > 0 => Some(BoundPick::{ ..h, rivals: rivals.join(", ") }); _ => hit }
+}
+
+///|
+/// Reports that the `m` called at `sp` on a value of type `ty` may be that of several traits.
+/// The check goes on with the trait `tr`, whose `m` has the parameters `params`.
+fn tc_err_which_trait(
+  tc : TypeChecker, env : Env, sp : Span, ty : Ty, params : Array[Param], m : String, tr : String, rivals : String,
+) -> Unit {
+  let name = tc_trait_in_file(tc, tr, sp.file)
+  let head = tcf_head(tc, env, sp, tr, m, params[0])
+  if head != "" {
+    let heads = tc.trait_call_heads.unwrap_or(Map([]))
+    heads.set(span_key(sp), head)
+    tc.trait_call_heads = Some(heads)
+  }
+  let fix = if name == "" && !rivals.split(", ").contains(tr) {
+    "write `Trait::" + m + "(x, ..)` with the one of these that is meant; this call has run the one of `" + tr + "` so far, which this file cannot name before it imports its package"
+  } else if name == "" {
+    "import the package of the trait that is meant and write `pkg::Trait::" + m + "(x, ..)`; this call has run the one of `" + tr + "` so far"
+  } else if head == "" {
+    "`" + name + "` names something else here: rename that and write `" + name + "::" + m + "(x, ..)`, the one this call has run so far"
+  } else {
+    "write `" + head + "x, ..)`: that is the one this call has run so far"
+  }
+  tc_err(tc, sp, "E_AMBIGUOUS_TRAIT_METHOD", "`" + m + "` of `" + ty_to_string(ty) + "` is a method of more than one trait: " + rivals,
+    "a call that names the trait", "`." + m + "(..)`", fix)
+}
