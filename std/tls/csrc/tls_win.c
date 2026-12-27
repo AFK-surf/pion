@@ -859,7 +859,8 @@ static int win_handshake_loop(
           if (n == 0) c->last_io_kind = PION_IOERR_UNEXPECTED_EOF;
           else win_io_error(c, werr);
         }
-        set_err(err_buf, err_cap, "TLS handshake with %s failed: peer closed", host ? host : "");
+        if (n == 0) set_err(err_buf, err_cap, "TLS handshake with %s failed: peer closed", host ? host : "");
+        else set_err(err_buf, err_cap, "TLS handshake with %s failed: receive error (WSA %d)", host ? host : "", werr);
         return 0;
       }
       c->enc_len += (size_t)n;

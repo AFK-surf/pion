@@ -893,6 +893,7 @@ static int start_attempt(const DialTarget *t, SOCKET *out, DWORD *err) {
         closesocket(s);
         return -1;
     }
+    if (t->begun) t->begun((int64_t)s);
     *out = s;
     return 0;
 }
@@ -941,8 +942,10 @@ int64_t pion_dial_connect_targets(const DialTarget *t, size_t n, int64_t deadlin
     for (;;) {
         /* Start attempts: the first at once, then one per fallback delay or
          * as soon as none is in flight (a failure frees the turn). The clock
-         * is read again before every start: a run of attempts that fail at
-         * once must not outlive the deadline. */
+         * is read again after every start: a run of attempts that fail at once
+         * must not outlive the deadline, and one that is under way has its
+         * whole delay from then on. So the wait below asks it before the next
+         * one may start, however long this thread was held up meanwhile. */
         int64_t now = now_us();
         while (winner == INVALID_SOCKET && next < n && active < DIAL_MAX_INFLIGHT && (active == 0 || now >= next_start)) {
             if (deadline && now >= deadline) break;
@@ -950,6 +953,7 @@ int64_t pion_dial_connect_targets(const DialTarget *t, size_t n, int64_t deadlin
             DWORD e = 0;
             int st = start_attempt(&t[next], &s, &e);
             r->started++;
+            now = now_us();
             if (st == 1) {
                 winner = s;
             } else if (st == 0) {
@@ -962,17 +966,16 @@ int64_t pion_dial_connect_targets(const DialTarget *t, size_t n, int64_t deadlin
                 next_start = now; /* failed at once: the next may start now */
             }
             next++;
-            now = now_us();
         }
         if (winner != INVALID_SOCKET) break;
         /* Every target tried and failed: the first one's error, whatever the
          * clock says now. */
         if (active == 0 && next >= n) break;
-        if (deadline && now >= deadline) {
+        int late = deadline && now >= deadline;
+        if (active == 0) { /* only the deadline keeps a target from its turn */
             r->timed_out = 1;
             break;
         }
-        if (active == 0) continue;
         /* Microseconds, so select (which takes them) never returns early. */
         int64_t wait_us = -1;
         if (next < n && active < DIAL_MAX_INFLIGHT) wait_us = next_start > now ? next_start - now : 0;
@@ -1004,7 +1007,11 @@ int64_t pion_dial_connect_targets(const DialTarget *t, size_t n, int64_t deadlin
             if (next >= n) break;
             continue;
         }
-        if (sr == 0) continue;
+        if (sr == 0) {
+            if (!late) continue;
+            r->timed_out = 1; /* asked after the deadline, and none has an answer */
+            break;
+        }
         size_t keep = 0;
         for (size_t k = 0; k < active; k++) {
             int ready = FD_ISSET(socks[k], &wfds) || FD_ISSET(socks[k], &efds);
