@@ -634,6 +634,70 @@ test "unique in an assignment to a part of a local" {
 }
 
 ///|
+/// The guard of an arm runs on the same value that the arms below it take apart again, under any name.
+test "unique in the arms below a guard" {
+  let head = "struct Bag { mut n : Int }\nstruct Cell { mut b : Bag }\nenum En { One(Bag), Two(Bag, Int), Nest(Option[Bag]) }\nlet ONE : Int = 1\nlet UNO : Int = 1\n" +
+    "fn bag() -> Bag { Bag::{ n: 1 } }\nfn nb(k : Int) -> Option[Bag] { if k > 0 { Some(bag()) } else { None } }\nfn bi(k : Int) -> (Bag, Int) { (bag(), k) }\nfn two() -> (Bag, Bag) { (bag(), bag()) }\nfn en(k : Int) -> En { En::Two(bag(), k) }\n" +
+    "fn keep(o : Cell, b : Bag) -> Bool { o.b = b; false }\nfn eat(o : Cell, move b : Bag) -> Bool { o.b = b; false }\nfn look(b : Bag) -> Bool { b.n > 3 }\n"
+  let kept = "it is passed to `keep` on line 16, which stores it in `o`"
+  let used = "the guard of an earlier arm uses it"
+  let moved = "the guard on line 16 moved it (`move b`) before this arm was tried"
+  for case in [
+    ("nb(k) { Some(b) if keep(o, b) => (); Some(c) => ignore(ch.send(move c)); None => () }", kept),
+    ("nb(k) { Some(b) if k > 3 && !keep(o, b) => (); Some(b) => ignore(ch.send(move b)); None => () }", kept),
+    ("nb(k) { Some(b) if keep(o, b) => (); v => ignore(Mutex::new(move v)) }", kept),
+    ("nb(k) { Some(a) if keep(o, a) => (); Some(b) if ch.send(move b) => (); None => (); _ => () }", kept),
+    ("nb(k) { v if { all.push(v); false } => (); Some(c) => ignore(ch.send(move c)); None => () }", used),
+    ("nb(k) { Some(a) if { o.b = a; false } => (); Some(b) if ch.send(move b) => (); None => (); _ => () }", used),
+    ("nb(k) { Some(b) if { o.b = b; false } => (); None => (); Some(c) if k > 1 => (); Some(c) => ignore(ch.send(move c)) }", used),
+    ("two() { (b, _) if keep(o, b) => (); v => ignore(Mutex::new(move v)) }", kept),
+    ("en(k) { En::Nest(Some(b)) if keep(o, b) => (); En::Nest(x) => ignore(Mutex::new(move x)); _ => () }", kept),
+    ("nb(k) { Some(b) if keep(o, b) && nb(1) is Some(b) && look(b) => (); Some(c) => ignore(ch.send(move c)); None => () }", used),
+    ("nb(k) { Some(b) if eat(o, move b) => (); Some(c) => c.n = 1; None => () }", moved),
+    ("nb(k) { Some(b) if !ch.send(move b) => (); Some(b) => b.n = 1; None => () }", moved),
+    ("nb(k) { Some(b) if ch.send(move b) && k > 3 => (); Some(c) => c.n = 1; None => () }", moved),
+    ("nb(k) { Some(b) if ch.try_send(move b) is Err(_) => (); Some(c) => c.n = 1; None => () }", moved),
+    ("nb(k) { Some(b) if eat(o, move b) => (); v => ignore(Mutex::new(move v)) }", moved),
+    ("bi(k) { (b, ONE) if eat(o, move b) => (); (b, UNO) => b.n = 1; _ => () }", moved),
+    ("bi(k) { (b, 1) if eat(o, move b) => (); (b, 0x1) => b.n = 1; _ => () }", moved),
+    ("(bag(), 'a') { (b, 'a') if eat(o, move b) => (); (b, '\\u{61}') => b.n = 1; _ => () }", moved),
+    // It only looked at it, or the value came back: the channel was closed.
+    ("nb(k) { Some(b) if look(b) || b.n == k => (); Some(c) => ignore(ch.send(move c)); None => () }", ""),
+    ("two() { (b, _) if look(b) => (); v => ignore(Mutex::new(move v)) }", ""),
+    ("nb(k) { Some(b) if ch.send(move b) => (); Some(b) => b.n = 1; None => () }", ""),
+    ("nb(k) { Some(b) if k > 3 && ch.send(move b) => (); Some(b) => ignore(ch.send(move b)); None => () }", ""),
+    ("nb(k) { Some(b) if k > 3 || ch.send(move b) => (); Some(b) => b.n = 1; None => () }", ""),
+    ("nb(k) { Some(b) if ch.send(move b) || k > 3 => (); Some(b) => b.n = 1; None => () }", ""),
+    ("nb(k) { Some(b) if ch.try_send(move b) is Ok(true) => (); Some(b) => b.n = 1; None => () }", ""),
+    // No value matches both patterns, or no arm below names it.
+    ("bi(k) { (b, 0) | (b, 1) if eat(o, move b) => (); (b, 2) => b.n = 1; _ => () }", ""),
+    ("(bag(), 'a') { (b, 'a') if eat(o, move b) => (); (b, '\\x62') => b.n = 1; _ => () }", ""),
+    ("en(k) { En::One(b) if keep(o, b) => (); En::Two(b, _) => ignore(ch.send(move b)); _ => () }", ""),
+    ("nb(k) { Some(b) if eat(o, move b) => (); _ => () }", ""),
+    ("nb(k) { Some(all) if eat(o, move all) => (); _ => ignore(all) }", ""),
+    ("nb(k) { None if { o.b = bag(); false } => (); Some(b) => ignore(ch.send(move b)); None => () }", ""),
+  ] {
+    let (ok, json, ds) = check_one(head + "fn f(o : Cell, all : Array[Option[Bag]], ch : Channel[Bag], k : Int) -> Unit {\nignore((o, all, ch, k))\nmatch " + case.0 + " }\n")
+    if case.1 == "" {
+      assert(ok, case.0 + "\n" + json)
+    } else {
+      assert(ds.length() == 1 && ds[0].code == (if case.1 == moved { "E_USE_AFTER_MOVE" } else { "E_NOT_SEND" }) && ds[0].fixit.contains(case.1), case.0 + "\n" + json)
+    }
+  }
+  // `move` is only proposed where no arm below needs the value.
+  for case in [("ch.send(b)", 1), ("eat(o, b)", 0)] {
+    let (_, json, ds) = check_one(head + "fn f(o : Cell, ch : Channel[Bag]) -> Unit { ignore((o, ch)); match nb(1) { Some(b) if " + case.0 + " => (); Some(c) => c.n = 1; None => () } }\n")
+    assert(ds.length() == 1 && ds[0].code == "E_NOT_SEND" && ds[0].edits.length() == case.1, json)
+  }
+  // The same holds for `mut` arguments of `#verify`, where a value that was passed to a function counts as shared.
+  for case in [("c.n > 3", true), ("look(c)", false), ("{ o.xs = c.xs; false }", false)] {
+    let (ok, json, ds) = check_one("struct P { mut xs : Array[Int], n : Int }\nfn look(p : P) -> Bool { p.n > 3 }\n#verify\nfn bump(mut a : Array[Int], b : Array[Int]) -> Unit { a[0] = b[0] }\n" +
+      "fn f(o : P) -> Unit { match Some(P::{ xs: [1], n: 1 }) { Some(c) if " + case.0 + " => (); Some(d) => { let mut e = move d; bump(mut e.xs, o.xs) }; None => () } }\n")
+    assert(ok == case.1 && (ok || ds.length() == 1 && ds[0].code == "E_VERIFY_ALIASING"), case.0 + "\n" + json)
+  }
+}
+
+///|
 /// Whole functions, `@` standing for the package of the declarations.
 fn cu_lines() -> Array[(Bool, String)] {
   [
@@ -694,6 +758,61 @@ fn cu_lines() -> Array[(Bool, String)] {
     (false, "() -> Unit { let d = @mk(); let t = @tied(d); ignore(Mutex::new(move d)); ignore(t) }"),
     (true, "() -> Unit { let d = @mk(); let t = @tied(d); ignore(t); ignore(t.p) }"),
   ]
+}
+
+///|
+/// What a function's result takes over is followed through the rest of its body.
+test "unique after a call: a result keeps no name behind" {
+  let head = "struct Bag { mut n : Int, mut next : Option[Bag] }\nstruct Cell { mut b : Bag }\n" +
+    "fn bag() -> Bag { Bag::{ n: 1, next: None } }\nfn nb(k : Int) -> Option[Bag] { if k > 0 { Some(bag()) } else { None } }\nfn two() -> (Bag, Bag) { (bag(), bag()) }\n" +
+    "fn res(k : Int) -> Result[Bag, Bag] { if k > 0 { Ok(bag()) } else { Err(bag()) } }\nfn fun(k : Int) -> Option[() -> Int] { let b = bag(); if k > 0 { Some(fn() { b.n }) } else { None } }\n" +
+    "fn keep(o : Cell, b : Bag) -> Bool { o.b = b; false }\nfn Cell::keep(self : Cell, b : Bag) -> Bool { self.b = b; false }\nfn look(b : Bag) -> Bool { b.n > 3 }\n" +
+    "fn swap(o : Cell, b : Bag) -> Bag { o.b = b; bag() }\nfn Bag::into(self : Bag, o : Cell) -> Bag { o.b = self; bag() }\nfn Bag::twin(self : Bag) -> Bag { Bag::{ n: self.n, next: None } }\n"
+  let kept = "its body passes it to `keep`, which stores it in `o`"
+  let stored = "its body stores it in `o`"
+  let mut deep = "bag()"
+  for i in 0..<30 { deep = "match nb(k) { Some(b\{i}) if look(b\{i}) => b\{i}; Some(c\{i}) => \{if i == 0 { "c0" } else { deep }}; None => bag() }" }
+  for case in [
+    ("Bag", "match nb(k) { Some(b) if keep(o, b) => bag(); Some(c) => c; None => bag() }", kept),
+    ("Bag", "match nb(k) { Some(b) if { o.b = b; false } => bag(); Some(c) => c; None => bag() }", stored),
+    ("Bag", "match nb(k) { Some(b) if o.keep(b) => bag(); Some(c) => c; None => bag() }", "its body passes it to `Cell::keep`, which stores it in `self`"),
+    ("Bag", "let r = match nb(k) { Some(b) if keep(o, b) => bag(); Some(c) => c; None => bag() }\nr", kept),
+    ("Bag", "if k > 3 { return match nb(k) { Some(b) if keep(o, b) => bag(); Some(c) => c; None => bag() } }\nbag()", kept),
+    ("Bag", "match nb(k) { Some(a) if keep(o, a) => bag(); Some(b) if look(b) => bag(); Some(c) => c; None => bag() }", kept),
+    ("Option[Bag]", "match nb(k) { Some(b) if keep(o, b) => None; c => c }", kept),
+    ("Option[Bag]", "match nb(k) { Some(b) if keep(o, b) => None; Some(c) => Some(move c); None => None }", kept),
+    ("Cell", "match nb(k) { Some(b) if keep(o, b) => Cell::{ b: bag() }; Some(c) => Cell::{ b: c }; None => Cell::{ b: bag() } }", kept),
+    ("(Bag, Bag)", "match two() { (b, _) if keep(o, b) => two(); v => v }", kept),
+    ("Bag", "match two() { v if { o.b = v.0; false } => bag(); (c, _) => c }", stored),
+    ("Bag", "if nb(k) is Some(c) && !keep(o, c) { c } else { bag() }", kept),
+    // Something of another owner's goes into it.
+    ("Bag", "match nb(k) { Some(b) if { b.next = Some(o.b); false } => bag(); Some(c) => c; None => bag() }", "its body puts a value into it that may be shared"),
+    // Without a guard: another name of it, an arm that does not return it, a call beside it.
+    ("Option[Bag]", "let v = nb(k)\nmatch v { Some(b) if keep(o, b) => None; _ => v }", kept),
+    ("Option[Bag]", "let v = nb(k)\nif v is Some(b) && keep(o, b) { None } else { v }", kept),
+    ("Bag", "let v = two()\nmatch v { (b, _) if keep(o, b) => bag(); (c, _) => c }", kept),
+    ("Bag", "match nb(k) { Some(b) => match nb(1) { Some(q) if keep(o, b) => q; _ => b }; None => bag() }", kept),
+    ("(Bag, Option[Bag])", "let v = nb(k)\n(match v { Some(b) => { o.b = b; bag() }; None => bag() }, v)", stored),
+    ("(Bag, Bag)", "let v = bag()\n(swap(o, v), v)", "its body passes it to `swap`, which stores it in `o`"),
+    ("(Bag, Bag)", "let v = bag()\n(v.into(o), v)", "its body passes it to `Bag::into`, which stores it in `o`"),
+    ("(Bag, Int)", "let v = bag()\nlet z = v\nlet r = (v, 1)\nignore(keep(o, z))\nr", kept),
+    ("() -> Int", "match fun(k) { Some(g) if g() > 3 => g; Some(h) => h; None => fn() { 0 } }", "whose body does not prove it new"),
+    // Only looked at, or another part than the one that leaves.
+    ("Bag", "match nb(k) { Some(b) if look(b) || b.n == k => bag(); Some(c) => c; None => bag() }", ""),
+    ("Bag", "if nb(k) is Some(c) { c } else { bag() }", ""),
+    ("Bag", "if nb(k) is Some(c) && look(c) { c } else { bag() }", ""),
+    ("Bag", "match nb(k) { Some(c) if k > 3 => c; Some(b) if keep(o, b) => bag(); _ => bag() }", ""),
+    ("Bag", "match two() { (b, _) if keep(o, b) => bag(); (_, c) => c }", ""),
+    ("Bag", "match res(k) { Ok(b) if keep(o, b) => bag(); Err(e) => e; Ok(_) => bag() }", ""),
+    ("(Bag, Bag, Int)", "let v = bag()\nlet z = v\nignore(look(z))\n(v.twin(), v, v.n)", ""),
+    ("Bag", deep, ""),
+  ] {
+    let (ok, json, ds) = check_one(head + "fn f(o : Cell, k : Int) -> " + case.0 + " {\nignore((o, k))\n" + case.1 + "\n}\nfn g(o : Cell) -> Unit { let v = f(o, 1); ignore(Mutex::new(move v)) }\n")
+    if case.2 == "" { assert(ok, case.1 + "\n" + json) } else { assert(ds.length() == 1 && ds[0].code == "E_NOT_SEND" && ds[0].fixit.contains(case.2), case.1 + "\n" + json) }
+  }
+  // A closure may share what it holds when it is called, but only with what the function was given.
+  let (ok, json, _) = check_one(head + "fn f(k : Int) -> () -> Int { match fun(k) { Some(g) if g() > 3 => g; Some(h) => h; None => fn() { 0 } } }\nfn g() -> Unit { let v = f(1); ignore(Mutex::new(move v)) }\n")
+  assert(ok, json)
 }
 
 ///|

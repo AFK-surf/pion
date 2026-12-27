@@ -29,10 +29,15 @@ let vk_plain : Int = 3
 let vk_mut_view : Int = 4
 
 ///|
+/// A name of an arm's pattern while the arm's guard runs: read-only like
+/// `vk_borrowed`, since later arms take the same value apart again.
+let vk_guard : Int = 5
+
+///|
 struct VBind {
   id : Int
   ty : Ty
-  kind : Int
+  mut kind : Int
   is_mut : Bool
 }
 
@@ -2560,6 +2565,15 @@ fn v_place_root(e : Expr) -> String {
 }
 
 ///|
+fn v_read_only_fix(b : VBind, root : String, fix : String) -> String {
+  if b.kind == vk_guard {
+    "a guard can only read what its pattern binds: the arms below get the same value. Do this in the body of the arm, or with a copy (`" + root + ".copy()`)"
+  } else {
+    fix
+  }
+}
+
+///|
 /// A `Unique` value flows into a new owner (binding, field, element, return).
 fn v_consume(ctx : VCtx, e : Expr) -> Unit {
   let root = v_place_root(e)
@@ -2574,7 +2588,7 @@ fn v_consume(ctx : VCtx, e : Expr) -> Unit {
     None => ()
     Some(b) => {
       let sp = expr_span(e)
-      if b.kind == vk_borrowed {
+      if b.kind == vk_borrowed || b.kind == vk_guard {
         v_err(
           ctx,
           sp,
@@ -2582,7 +2596,7 @@ fn v_consume(ctx : VCtx, e : Expr) -> Unit {
           "read-only `Unique` value `" + root + "` cannot escape (stored, returned, or bound by `let`) in `#verify` function `" + ctx.fn_name + "`",
           "read / pass on read-only",
           "escape of `" + root + "`",
-          "use `" + root + ".copy()` to take an owned copy, or declare the parameter `mut`",
+          v_read_only_fix(b, root, "use `" + root + ".copy()` to take an owned copy, or declare the parameter `mut`"),
         )
       } else if b.kind == vk_mut_param || b.kind == vk_mut_view {
         v_err(
@@ -2644,7 +2658,7 @@ fn v_check_write(ctx : VCtx, lhs : Expr) -> Unit {
   match v_lookup(ctx, root) {
     Some(b) => {
       v_pin_check(ctx, b.id, root, expr_span(lhs), "modify")
-      if b.kind == vk_borrowed {
+      if b.kind == vk_borrowed || b.kind == vk_guard {
         v_err(
           ctx,
           expr_span(lhs),
@@ -2652,7 +2666,7 @@ fn v_check_write(ctx : VCtx, lhs : Expr) -> Unit {
           "cannot write through read-only `Unique` value `" + root + "` in `#verify` function `" + ctx.fn_name + "`",
           "`mut` parameter or owned local",
           "write to read-only `" + root + "`",
-          "declare the parameter `mut " + root + " : ...` and pass `mut` at call sites",
+          v_read_only_fix(b, root, "declare the parameter `mut " + root + " : ...` and pass `mut` at call sites"),
         )
       }
     }
@@ -2758,6 +2772,18 @@ fn v_bind_pattern(ctx : VCtx, pat : Pattern, kind : Int) -> Bool {
     }
     _ => false
   }
+}
+
+///|
+/// The names of `pat`, just bound, that own a part of the value it matched.
+fn v_pattern_owners(ctx : VCtx, pat : Pattern) -> Array[VBind] {
+  let names : Array[String] = []
+  recheck_pat_bindings(pat, names)
+  let out : Array[VBind] = []
+  for n in names {
+    if v_lookup(ctx, n) is Some(b) && b.kind == vk_local && v_is_unique(ctx, b.ty) { out.push(b) }
+  }
+  out
 }
 
 ///|
@@ -3397,7 +3423,10 @@ fn v_expr(ctx : VCtx, e : Expr, consume : Bool) -> Unit {
         }
         match arms[i].guard_expr {
           Some(g) => {
+            let owners = v_pattern_owners(ctx, arms[i].pat)
+            for b in owners { b.kind = vk_guard }
             let (mg_false, dg_false) = v_cond(ctx, g, true)
+            for b in owners { b.kind = vk_local }
             // A false guard falls through to later arms with its moves intact.
             if !dg_false {
               v_union_into(m_fall, mg_false)

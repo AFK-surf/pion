@@ -7089,6 +7089,8 @@ struct MoveState {
   closure_moved_stack : Array[Map[String, Span]]
   closure_scope_depth : Array[Int]
   reported_spans : Map[String, Bool]
+  /// The place of a `move` in the guard of an arm, and the name it moves: later arms name the same value anew.
+  guard_moves : Map[String, String]
   mut probe_move_key : String
   mut probe_hit : Bool
   mut probe_failed : Bool
@@ -7107,6 +7109,7 @@ fn move_state_new() -> MoveState {
     closure_moved_stack: [],
     closure_scope_depth: [],
     reported_spans: Map([]),
+    guard_moves: Map([]),
     probe_move_key: "",
     probe_hit: false,
     probe_failed: false,
@@ -7123,7 +7126,12 @@ fn env_binding_depth(env : Env, name : String) -> Int {
 /// top down to `target_len` (inclusive), removing inner definitions and
 /// restoring shadowed outer moved bindings.
 fn moved_snapshot_to_depth(env : Env, target_len : Int) -> Map[String, Span] {
-  let out = moved_clone(env.moved)
+  moved_map_to_depth(env, env.moved, target_len)
+}
+
+///|
+fn moved_map_to_depth(env : Env, moved : Map[String, Span], target_len : Int) -> Map[String, Span] {
+  let out = moved_clone(moved)
   let mut idx = env_depth(env) - 1
   while idx >= target_len && idx >= 0 {
     if out.length() > 0 {
@@ -7208,6 +7216,11 @@ fn ms_err_moved(
     return
   }
   ms.reported_spans.set(key, true)
+  let hint = match ms.env.moved.get(name) {
+    Some(msp) if ms.guard_moves.get(span_key(msp)) is Some(n) =>
+      "the guard on line " + msp.line.to_string() + " moved it (`move " + n + "`) before this arm was tried; move it in the body of an arm, or do not use it in a later one"
+    _ => hint
+  }
   tc_err(
     tc,
     sp,
@@ -7217,6 +7230,29 @@ fn ms_err_moved(
     "moved variable `" + name + "`",
     hint,
   )
+}
+
+///|
+/// The places of the `x` in `ch.send(move x)` that no one got when `e` is false: the channel was closed or full.
+fn ms_unsent(tc : TypeChecker, e : Expr, out : Array[String]) -> Unit {
+  let (call, name) = match e {
+    EBinary("&&", _, r, _) => return ms_unsent(tc, r, out)
+    EBinary("||", l, r, _) => {
+      ms_unsent(tc, l, out)
+      return ms_unsent(tc, r, out)
+    }
+    EIs(x, PVariant(_, "Ok", ps, _, _), _) if ps.length() == 1 && ps[0] is PBool(true, _) => (x, "try_send")
+    _ => (e, "send")
+  }
+  match call {
+    EMethodCall(_, m, args, msp) if m == name && args.length() == 1 &&
+      rm_get(tc.resolved_method_calls, msp, RM_TAG_BARE).unwrap_or("") == "__builtin__::" + name =>
+      match args[0] {
+        EMove(EIdent(_, isp), _) | EIdent(_, isp) => out.push(span_key(isp))
+        _ => ()
+      }
+    _ => ()
+  }
 }
 
 ///|
@@ -8041,6 +8077,8 @@ fn tc_check_moves_in_expr(
         let mut entry_live = true
         let mut any_arm_live = false
         let mut merged : Map[String, Span] = Map([])
+        // What a failed guard moved, by the name it has in that arm's pattern.
+        let given : Array[(Pattern, String, Span)] = []
         let mut ai = 0
         while ai < arms.length() {
           let arm = arms[ai]
@@ -8050,17 +8088,32 @@ fn tc_check_moves_in_expr(
           }
           moved_set_from(ms.env.moved, entry)
           ms.diverged = false
-          let match_outer_depth = env_depth(ms.env)
           env_push(ms.env)
           let pbs : Array[String] = []
           recheck_pat_bindings(arm.pat, pbs)
           tc_define_move_bindings(ms.env, pbs)
+          for g in given {
+            for n in pat_names_again(tc, g.0, g.1, arm.pat) {
+              ms.env.moved.set(n, g.2)
+              ms.guard_moves.set(span_key(g.2), g.1)
+            }
+          }
           let irref = ms_pat_is_irrefutable(arm.pat)
           match arm.guard_expr {
             Some(ge) => {
-              let g_false : Map[String, Span] = Map([])
+              let arm_false : Map[String, Span] = Map([])
               let g_false_live : Array[Bool] = [false]
-              tc_check_moves_in_cond(tc, ms, ge, match_outer_depth, g_false, g_false_live)
+              tc_check_moves_in_cond(tc, ms, ge, env_depth(ms.env), arm_false, g_false_live)
+              if arm_false.length() > 0 {
+                let unsent : Array[String] = []
+                ms_unsent(tc, ge, unsent)
+                for n in pbs {
+                  if arm_false.get(n) is Some(msp) && !str_arr_contains(unsent, span_key(msp)) {
+                    given.push((arm.pat, n, msp))
+                  }
+                }
+              }
+              let g_false = moved_map_to_depth(ms.env, arm_false, env_depth(ms.env) - 1)
               if irref {
                 if g_false_live[0] {
                   entry = g_false
@@ -8507,33 +8560,58 @@ fn tc_decl_send_tparams(fd : FnDecl) -> Array[String] {
 
 ///|
 fn agg_if_built(c : AggFresh, cond : Expr, yes : Array[Stmt], no : Expr, ty : Ty, sp : Span) -> Bool {
-  let had = c.moves.keys()
-  let noted = c.note.why != ""
-  let rest_len = c.rest.length()
   c.rest.push(cond)
-  if agg_block_built(c, yes, ty, sp) && agg_built(c, no, ty) { return true }
-  let t = match c.wide { Some(t) => t; None => return false }
-  if c.owned.length() > 16 { return false }
-  let (scrut, pat, tail_cond) = match cond {
-    EIs(x, p, _) => (x, p, None)
-    EBinary("&&", EIs(x, p, _), r, _) => (x, p, Some(r))
-    _ => return false
+  match cond {
+    EIs(x, p, _) | EBinary("&&", EIs(x, p, _), _, _) => agg_take_apart(c, x, [p])
+    _ => ()
   }
-  let ns : Array[String] = []
-  mg_pat_collect_names(pat, ns)
-  if ns.length() != 1 { return false }
-  let xt = match uc_ty(t, scrut) { Some(xt) => xt; None => return false }
-  if !noted { c.note.why = ""; c.note.via = None; c.note.c_param = "" }
-  for n in c.moves.keys() { if !had.contains(n) { c.moves.remove(n) } }
-  c.rest.truncate(rest_len)
-  if !agg_built(c, scrut, xt) { return false }
-  match tail_cond { Some(r) => c.rest.push(r); None => () }
-  let bound = ns[0]
-  let had_owned = c.owned.get(bound)
-  c.owned.set(bound, xt)
-  let ok_yes = agg_block_built(c, yes, ty, sp)
-  match had_owned { Some(prev) => c.owned.set(bound, prev); None => c.owned.remove(bound) }
-  ok_yes && agg_built(c, no, ty)
+  agg_block_built(c, yes, ty, sp) && agg_built(c, no, ty)
+}
+
+///|
+/// `pats` are matched against `value`.
+fn agg_take_apart(c : AggFresh, value : Expr, pats : Array[Pattern]) -> Unit {
+  if c.wide is None { return }
+  let whole = AggWhole::{ value: value, is_new: false }
+  let names : Array[String] = []
+  for p in pats { mg_pat_collect_names(p, names) }
+  for n in names { c.parts.set(n, whole) }
+}
+
+///|
+fn agg_whole_is_new(c : AggFresh, whole : AggWhole) -> Bool {
+  if !whole.is_new && c.wide is Some(t) && uc_ty(t, whole.value) is Some(ty) { whole.is_new = agg_built(c, whole.value, ty) }
+  whole.is_new
+}
+
+///|
+/// What an arm moved, the guards above it had as well, by the names of their own
+/// arms: these must let go of it too.
+fn agg_guards_too(c : AggFresh, arms : Array[MatchArm], ty : Ty) -> Unit {
+  if c.wide is None || c.moves.length() == 0 { return }
+  for j, arm in arms {
+    if arm.guard_expr is None { continue }
+    let names : Array[String] = []
+    mg_pat_collect_names(arm.pat, names)
+    for name in names {
+      let below : Array[String] = []
+      for i in (j + 1)..<arms.length() { pat_same_part(arm.pat, name, arms[i].pat, below) }
+      for n in below { if c.moves.contains(n) { c.moves.set(name, ty) } }
+    }
+  }
+}
+
+///|
+/// From where a moved name got its part on, the function keeps nothing of it
+/// under any name and puts nothing into it that others have.
+fn agg_moves_let_go(c : AggFresh, t : UcTypes) -> Bool {
+  let body = c.body
+  for n in c.moves.keys() {
+    let mut from = if c.at < 0 { 0 } else { c.at }
+    if !c.parts.contains(n) { for i, st in body { if st is SLet(ln, _, _, _, _) && ln == n { from = i + 1 } } }
+    if !agg_lets_go(c, t, agg_stmts(body, from, body.length()), n) { return false }
+  }
+  true
 }
 
 ///|
@@ -12033,6 +12111,120 @@ fn uniq_hold(env : Env, name : String) -> Option[VarBinding] {
 ///|
 fn uniq_unhold(held : Option[VarBinding]) -> Unit {
   if held is Some(b) { b.uniq_pre_inv = b.uniq_pre_inv - 1 }
+}
+
+///|
+/// The names of pattern `q` that stand for what `name` is in `p`, for a part of it or for a value it is a part of, when
+/// one value can match both patterns.
+fn pat_names_again(tc : TypeChecker, p : Pattern, name : String, q : Pattern) -> Array[String] {
+  let out : Array[String] = []
+  if !pats_apart(tc, p, q) { pat_same_part(p, name, q, out) }
+  out
+}
+
+///|
+fn pat_same_part(p : Pattern, name : String, q : Pattern, out : Array[String]) -> Unit {
+  match (p, q) {
+    (PIdent(n, _), _) => if n == name { recheck_pat_bindings(q, out) }
+    (_, PIdent(_, _)) => {
+      let names : Array[String] = []
+      recheck_pat_bindings(p, names)
+      if str_arr_contains(names, name) { recheck_pat_bindings(q, out) }
+    }
+    // No constant has parts: two names are two variants.
+    (PVariant(_, v, ps, _, _), PVariant(_, u, qs, _, _)) if v != u && ps.length() > 0 && qs.length() > 0 => ()
+    (PVariant(_, _, ps, _, _), PVariant(_, _, qs, _, _)) | (PTuple(ps, _), PTuple(qs, _)) => {
+      for i, x in ps { if i < qs.length() { pat_same_part(x, name, qs[i], out) } }
+    }
+    _ => ()
+  }
+}
+
+///|
+/// Whether no value matches both `p` and `q`, as far as they show it.
+fn pats_apart(tc : TypeChecker, p : Pattern, q : Pattern) -> Bool {
+  match (p, q) {
+    (PBool(a, _), PBool(b, _)) => a != b
+    (PString(a, _), PString(b, _)) => a != b
+    // Equal values have the same last byte, whatever their type and however they are written.
+    (PInt(a, _), PInt(b, _)) => l_int_text(a, TByte, false) != l_int_text(b, TByte, false)
+    (PChar(a, _), PChar(b, _)) => (qbe_parse_char_lit(a) & 255) != (qbe_parse_char_lit(b) & 255)
+    (PVariant(_, v, _, _, sp), PVariant(_, u, _, _, tp)) if v != u =>
+      !rm_contains(tc.resolved_method_calls, sp, RM_TAG_PAT_CONST) && !rm_contains(tc.resolved_method_calls, tp, RM_TAG_PAT_CONST)
+    (PVariant(_, _, ps, _, _), PVariant(_, _, qs, _, _)) | (PTuple(ps, _), PTuple(qs, _)) => {
+      for i, x in ps { if i < qs.length() && pats_apart(tc, x, qs[i]) { return true } }
+      false
+    }
+    _ => false
+  }
+}
+
+///|
+/// A name that an arm of a `match` on a new value gave to a part of it, and what the guard of the arm did to it: it let go
+/// of it (`lost`), or it did not as long as the facts in `asks` hold.
+struct GuardUse {
+  pat : Pattern
+  name : String
+  lost : Option[UniqLost]
+  asks : Option[Array[UniqAsk]]
+  weak : Bool
+}
+
+///|
+/// A guard is about to run on the names that `pat` just bound; `uniq_guard_leave` says what it did to them. A name that is
+/// not the only owner of its part is watched as if it was, but cannot cross.
+fn uniq_guard_enter(tc : TypeChecker, env : Env, pat : Pattern) -> Array[(VarBinding, Int, Bool)] {
+  let names : Array[String] = []
+  recheck_pat_bindings(pat, names)
+  let out : Array[(VarBinding, Int, Bool)] = []
+  for n in names {
+    if env_lookup(env, n) is Some(b) && !ty_is_pure_immut_send(tc, b.ty) {
+      out.push((b, uc_slot_of(env, b), b.is_unique))
+      if !b.is_unique {
+        b.is_unique = true
+        b.uniq_pre_inv = b.uniq_pre_inv - UNIQ_WATCHED
+      }
+    }
+  }
+  out
+}
+
+///|
+let UNIQ_WATCHED : Int = 1048576
+
+///|
+fn uniq_guard_leave(env : Env, pat : Pattern, watched : Array[(VarBinding, Int, Bool)], uses : Array[GuardUse]) -> Unit {
+  for w in watched {
+    let (b, slot, was) = w
+    // A pattern in the guard may have given the name to another value.
+    let same = physical_equal(env.sc.binds[slot], b)
+    let (lost, asks) = match env.uc { Some(ut) if same => (ut.lost.get(slot), ut.asks.get(slot)); _ => (None, None) }
+    if !b.is_unique || !same {
+      uses.push(GuardUse::{ pat: pat, name: b.name, lost: Some(lost.unwrap_or(LostText("the guard of an earlier arm uses it"))), asks: None, weak: true })
+    } else if asks is Some(_) || b.is_weak {
+      uses.push(GuardUse::{ pat: pat, name: b.name, lost: None, asks: asks, weak: b.is_weak })
+    }
+    if !was {
+      b.is_unique = false
+      b.uniq_pre_inv = b.uniq_pre_inv + UNIQ_WATCHED
+    }
+  }
+}
+
+///|
+/// The names `pat` just bound stand for parts of a value that the guards in `uses` had before.
+fn uniq_after_guards(tc : TypeChecker, env : Env, pat : Pattern, uses : Array[GuardUse]) -> Unit {
+  for u in uses {
+    for n in pat_names_again(tc, u.pat, u.name, pat) {
+      if env_lookup(env, n) is Some(b) && b.is_unique {
+        if u.weak { b.is_weak = true }
+        match u.lost {
+          Some(l) => { b.is_unique = false; uc_track(env).lost.set(uc_slot_of(env, b), l) }
+          None => uc_bind_asks(env, b, u.asks)
+        }
+      }
+    }
+  }
 }
 
 ///|
