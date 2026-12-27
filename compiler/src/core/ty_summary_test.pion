@@ -1,0 +1,56 @@
+///| What `ty_is_plain` answers, by constructor and through declarations.
+test "ty_is_plain: every constructor, alone and inside others" {
+  let cr = check_source_files_with_imports("plain", ["p.pion"], ["fn f() -> Int { 1 }\n"], [], true)
+  let plain : Array[Ty] = [
+    TInt, TInt64, TUInt, TUInt64, TDouble, TBool, TByte, TInt8, TChar, TString, TStrView, TUnit, TNever,
+    TImmBytes, TImmBytesView,
+  ]
+  let not_plain : Array[Ty] = [
+    TArray(TInt), TFixedArray(TInt), TBytes, TBytesView, TStringBuilder, TMap(TInt, TInt), TWorld, TPtr, TScope,
+    TAtomicInt, TChannel(TInt), TMutex(TInt), TStrong(TInt), TWeak(TInt), TFn([TInt], TInt), TDynTrait("Any"),
+    TFloat, TError, TParam("T"), TStruct("Missing", []), TEnum("Missing", []),
+  ]
+  for t in plain {
+    assert_true(ty_is_plain(cr.tc, t), ty_to_string(t))
+    assert_true(ty_is_plain(cr.tc, TImmArray(TOption(TTuple([TInt, TResult(TString, t)])))), "inside: " + ty_to_string(t))
+  }
+  for t in not_plain {
+    assert_true(!ty_is_plain(cr.tc, t), ty_to_string(t))
+    assert_true(!ty_is_plain(cr.tc, TImmArray(TOption(TTuple([TInt, TResult(TString, t)])))), "inside: " + ty_to_string(t))
+  }
+}
+
+///|
+test "ty_is_plain: through declarations, type arguments and cycles" {
+  let src =
+  "struct P { a : Int, b : String }\n" + "struct M { mut a : Int }\n" + "struct HoldsM { p : P, m : M }\n" +
+  "struct Box[T] { v : T }\n" + "struct Phantom[T] { n : Int }\n" + "enum Tree { Leaf, Node(Tree, P, Tree) }\n" +
+  "enum Bad { End, Step(BadS) }\n" + "struct BadS { next : Bad, xs : Array[Int] }\n" +
+  "struct Late { u : Int }\n" + "struct HoldsLate { l : Late }\n"
+  let cr = check_source_files_with_imports("plain_decl", ["p.pion"], [src], [], true)
+  assert_true(cr.tc.in_pass3, "summaries are recorded in Pass 3")
+  // Asked twice: the second answer comes from the record.
+  for _ in 0..<2 {
+    assert_true(ty_is_plain(cr.tc, TStruct("P", [])), "P")
+    assert_true(!ty_is_plain(cr.tc, TStruct("M", [])), "a `mut` field")
+    assert_true(!ty_is_plain(cr.tc, TStruct("HoldsM", [])), "a `mut` field further down")
+    assert_true(ty_is_plain(cr.tc, TStruct("Box", [TStruct("P", [])])), "Box[P]")
+    assert_true(!ty_is_plain(cr.tc, TStruct("Box", [TStruct("M", [])])), "Box[M]")
+    assert_true(!ty_is_plain(cr.tc, TStruct("Box", [TFloat])), "Box[Float]")
+    assert_true(!ty_is_plain(cr.tc, TStruct("Box", [])), "a missing argument")
+    assert_true(ty_is_plain(cr.tc, TStruct("Phantom", [TArray(TInt)])), "an argument no field holds")
+    assert_true(ty_is_plain(cr.tc, TEnum("Tree", [])), "Tree")
+    assert_true(!ty_is_plain(cr.tc, TEnum("Bad", [])), "Bad")
+    assert_true(!ty_is_plain(cr.tc, TStruct("BadS", [])), "BadS")
+  }
+  // A type not registered yet is not plain, and that answer is not kept.
+  match cr.tc.structs.get("Late") {
+    Some(si) => {
+      let _ = cr.tc.structs.remove("Late")
+      assert_true(!ty_is_plain(cr.tc, TStruct("HoldsLate", [])), "HoldsLate before Late is there")
+      cr.tc.structs.set("Late", si)
+      assert_true(ty_is_plain(cr.tc, TStruct("HoldsLate", [])), "HoldsLate after")
+    }
+    None => panic("Late")
+  }
+}

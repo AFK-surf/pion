@@ -129,7 +129,8 @@ HOTSPOT_LIMITS = {
     "core/sig*.pion": 26950,
     "core/stub_keep.pion": 340,
     "core/types*.pion": 50000,
-    "core/verify*.pion": 4200,
+    "core/ty_summary.pion": 970,
+    "core/verify*.pion": 3230,
     "core/weak*.pion": 3400,
 }
 
@@ -2085,7 +2086,8 @@ def run_self_test() -> int:
             ("core/sig*.pion", {"core/sig.pion": 8000, "core/sig_p2.pion": 9500, "core/sig_p3.pion": 8400,
                                 "core/sig_extra.pion": 1050, "core/sig_test.pion": 1}),
             ("core/types*.pion", {"core/types.pion": 30000, "core/types_p2.pion": 20000, "core/types_test.pion": 1}),
-            ("core/verify*.pion", {"core/verify.pion": 4000, "core/verify_p2.pion": 200, "core/verify_test.pion": 1}),
+            ("core/ty_summary.pion", {"core/ty_summary.pion": 970}),
+            ("core/verify*.pion", {"core/verify.pion": 3030, "core/verify_p2.pion": 200, "core/verify_test.pion": 1}),
             ("core/weak*.pion", {"core/weak.pion": 3000, "core/weak_p2.pion": 400, "core/weak_test.pion": 1}),
         ):
             paths = []

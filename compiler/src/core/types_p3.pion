@@ -2494,7 +2494,7 @@ fn collect_mutable_heap_tags(
       true
     }
     TStruct(name, args) => {
-      if ty_args_all_prim_leaf(args) && ty_is_pure_immut_send(tc, t) && !is_verify_forbidden_ty(tc, t) {
+      if ty_args_all_prim_leaf(args) && ty_is_plain(tc, t) {
         return true
       }
       let key = tc_eq_ty_key(t)
@@ -2527,7 +2527,7 @@ fn collect_mutable_heap_tags(
       }
     }
     TEnum(name, args) => {
-      if ty_args_all_prim_leaf(args) && ty_is_pure_immut_send(tc, t) && !is_verify_forbidden_ty(tc, t) {
+      if ty_args_all_prim_leaf(args) && ty_is_plain(tc, t) {
         return true
       }
       let key = tc_eq_ty_key(t)
@@ -2561,13 +2561,13 @@ fn tys_cannot_alias(tc : TypeChecker, ty_i : Ty, ty_j : Ty) -> Bool {
     return false
   }
   let tags_i : Map[String, Bool] = Map([])
-  let ok_i = (ty_is_pure_immut_send(tc, ty_i) && !is_verify_forbidden_ty(tc, ty_i)) ||
+  let ok_i = ty_is_plain(tc, ty_i) ||
     collect_mutable_heap_tags(tc, ty_i, tags_i, [])
   if !ok_i {
     return false
   }
   let tags_j : Map[String, Bool] = Map([])
-  let ok_j = (ty_is_pure_immut_send(tc, ty_j) && !is_verify_forbidden_ty(tc, ty_j)) ||
+  let ok_j = ty_is_plain(tc, ty_j) ||
     collect_mutable_heap_tags(tc, ty_j, tags_j, [])
   if !ok_j {
     return false
@@ -6730,7 +6730,7 @@ fn tc_check_type_bounds(
                     ty_to_string(concrete_ty),
                     eq_failure_fixit(tc, concrete_ty),
                   )
-                } else if env.in_verify && !decl.is_verify_opaque && v_has_custom_eq_in(tc, concrete_ty, []) {
+                } else if env.in_verify && !decl.is_verify_opaque && ty_has_custom_eq(tc, concrete_ty) {
                   tc_err(
                     tc,
                     sp,
@@ -12531,16 +12531,10 @@ fn uniq_ty_no_ptr_or_opaque(tc : TypeChecker, t : Ty, visiting : Array[String], 
 }
 
 ///|
-///|
-fn ty_has_fn_ty(tc : TypeChecker, t : Ty, _visiting : Array[String]) -> Bool {
-  !v_l0_ok_mode(tc, 3, t, false)
-}
-
-///|
-fn ty_is_flat_verify_unique(tc : TypeChecker, t : Ty) -> Bool {
+fn ty_is_flat_unique(tc : TypeChecker, t : Ty) -> Bool {
   match t {
     TBytes | TStringBuilder => true
-    TArray(et) | TFixedArray(et) => is_verify_copy_ty(tc, et) && !ty_has_fn_ty(tc, et, [])
+    TArray(et) | TFixedArray(et) => ty_is_plain(tc, et)
     _ => false
   }
 }
@@ -12560,13 +12554,13 @@ fn flat_method_is_non_view_for_ty(tc : TypeChecker, rty : Ty, mname : String) ->
         mname == "write_char" || mname == "write_double" || mname == "write_bytes" ||
         mname == "write_builder" || mname == "to_string" || mname == "to_bytes" ||
         mname == "take_bytes" || mname == "take_imm_bytes"
-    TArray(et) if is_verify_copy_ty(tc, et) && !ty_has_fn_ty(tc, et, []) =>
+    TArray(et) if ty_is_plain(tc, et) =>
       mname == "length" || mname == "is_empty" || mname == "clear" || mname == "truncate" ||
         mname == "reverse" || mname == "swap" || mname == "join" ||
         mname == "contains" || mname == "index_of" || mname == "sort" ||
         mname == "push" || mname == "insert" || mname == "pop" || mname == "remove" ||
         mname == "copy" || mname == "extend" || mname == "to_imm" || mname == "take_imm"
-    TFixedArray(et) if is_verify_copy_ty(tc, et) && !ty_has_fn_ty(tc, et, []) =>
+    TFixedArray(et) if ty_is_plain(tc, et) =>
       mname == "length" || mname == "is_empty" || mname == "swap" ||
         mname == "contains" || mname == "index_of" || mname == "fill" ||
         mname == "copy" || mname == "to_imm" || mname == "blit_to"
@@ -12578,7 +12572,7 @@ fn flat_method_is_non_view_for_ty(tc : TypeChecker, rty : Ty, mname : String) ->
 fn flat_ty_is_builtin_blit_recv(tc : TypeChecker, rty : Ty) -> Bool {
   match rty {
     TBytes | TBytesView | TImmBytes | TImmBytesView => true
-    TFixedArray(et) => is_verify_copy_ty(tc, et) && !ty_has_fn_ty(tc, et, [])
+    TFixedArray(et) => ty_is_plain(tc, et)
     _ => false
   }
 }
@@ -13084,8 +13078,7 @@ fn flat_verify_callee_preserves_slot(
   slot : Int,
 ) -> Bool {
   if callee_tc.from_stub || fi.is_imported || !fi.decl.is_verify || fi.decl.is_verify_opaque ||
-    fi.decl.type_params.length() > 0 || !is_verify_copy_ty(callee_tc, fi.ret_ty) ||
-    ty_has_fn_ty(callee_tc, fi.ret_ty, []) {
+    fi.decl.type_params.length() > 0 || !ty_is_plain(callee_tc, fi.ret_ty) {
     return false
   }
   let target_ty = if slot >= 0 && slot < fi.param_tys.length() { fi.param_tys[slot] } else { return false }
@@ -13098,7 +13091,7 @@ fn flat_verify_callee_preserves_slot(
   while pk < fi.decl.params.length() {
     if pk != slot && fi.decl.params[pk].is_mut {
       let pty_k = if pk < fi.param_tys.length() { fi.param_tys[pk] } else { TError }
-      if !(is_verify_copy_ty(callee_tc, pty_k) || ty_is_flat_verify_unique(callee_tc, pty_k) ||
+      if !(ty_is_plain(callee_tc, pty_k) || ty_is_flat_unique(callee_tc, pty_k) ||
         tys_cannot_alias(callee_tc, pty_k, target_ty)) {
         return false
       }
@@ -13504,7 +13497,7 @@ fn flat_expr_is_fresh_init(
               (q == "FixedArray" && (m == "make" || m == "from_array"))
           )
         }
-        EIdent(fn_name, _) if !str_arr_contains(locals, fn_name) => fn_returns_verify_fresh(tc, fn_name)
+        EIdent(fn_name, _) if !str_arr_contains(locals, fn_name) => fn_returns_fresh(tc, fn_name)
         _ => false
       }
       if !callee_ok { return false }
@@ -13695,7 +13688,7 @@ fn fn_has_self(fd : FnDecl) -> Bool {
 ///|
 /// Whether the package function or static method (`Type::name`) `name` returns
 /// a value whose mutable storage nothing else reaches and no two parts share.
-fn fn_returns_verify_fresh(tc : TypeChecker, name : String) -> Bool {
+fn fn_returns_fresh(tc : TypeChecker, name : String) -> Bool {
   let info = match tc.fns.get(name) {
     Some(fi) => fi
     None => match tc.methods.get(name) { Some(mi) => mi; None => return false }
@@ -13707,7 +13700,7 @@ fn fn_returns_verify_fresh(tc : TypeChecker, name : String) -> Bool {
 ///|
 fn fn_body_returns_fresh(tc : TypeChecker, info : FnInfo) -> Bool {
   let params = fn_known_param_tys(info)
-  ((ty_is_flat_verify_unique(tc, info.ret_ty) && flat_body_returns_fresh(tc, info.decl, params, info.ret_ty)) ||
+  ((ty_is_flat_unique(tc, info.ret_ty) && flat_body_returns_fresh(tc, info.decl, params, info.ret_ty)) ||
     agg_fn_returns_fresh(tc, info.decl, params, info.ret_ty, None, uc_note_new())) && !fn_hides_callee(tc, info.decl)
 }
 
@@ -13718,9 +13711,9 @@ fn fn_preserves_flat_arg(tc : TypeChecker, name : String, idx : Int) -> Bool {
     None => return false
   }
   if idx < 0 || idx >= 63 || info.is_imported || info.decl.type_params.length() > 0 ||
-    !is_verify_copy_ty(tc, info.ret_ty) || ty_has_fn_ty(tc, info.ret_ty, []) ||
+    !ty_is_plain(tc, info.ret_ty) ||
     idx >= info.param_tys.length() || idx >= info.decl.params.length() ||
-    !ty_is_flat_verify_unique(tc, info.param_tys[idx]) {
+    !ty_is_flat_unique(tc, info.param_tys[idx]) {
     return false
   }
   fact_holds(tc, name + ":k" + idx.to_string())
@@ -13756,7 +13749,7 @@ fn loop_enter_flat_unique(
       Some(slot) => {
         if env.loop_preserved_unique.contains(slot) { continue }
         let b = env.sc.binds[slot]
-        if uniq_usable(env, b) && !b.is_weak && ty_is_flat_verify_unique(tc, b.ty) {
+        if uniq_usable(env, b) && !b.is_weak && ty_is_flat_unique(tc, b.ty) {
           let targets = [name]
           let cond_ok = match cond {
             Some(c) => flat_expr_safe(tc, Some(env), known_tys, c, targets, false, "", locals)
@@ -13915,7 +13908,7 @@ fn uniq_call_returns_fresh(
       // The default arguments of an imported function name that package's symbols.
       EPath(q, m, _) => !env.in_default_arg && !tc.in_imported_default_arg && path_returns_fresh(tc, q, m, ret_ty)
       EIdent(fn_name, _) if env_lookup(env, fn_name) is None =>
-        fn_returns_verify_fresh(tc, fn_name)
+        fn_returns_fresh(tc, fn_name)
       _ => false
     })
   }
@@ -14375,7 +14368,7 @@ fn check_expr_slow(
         if mname == "blit_to" && u_saved_r_name.length() > 0 && u_saved_r_u {
           let builtin_blit_recv = match env.uniq_last_recv_ty {
             TBytes | TBytesView | TImmBytes | TImmBytesView => true
-            TFixedArray(et) => is_verify_copy_ty(tc, et) && !ty_has_fn_ty(tc, et, [])
+            TFixedArray(et) => ty_is_plain(tc, et)
             _ => false
           }
           if builtin_blit_recv {
@@ -14434,7 +14427,7 @@ fn check_expr_slow(
             TArray(et) | TFixedArray(et) | TMap(_, et) => ty_is_pure_immut_send(tc, et)
             _ => false
           }
-          if flat_copy && ty_is_flat_verify_unique(tc, ty) {
+          if flat_copy && ty_is_flat_unique(tc, ty) {
             env.children_weak = false
           }
           flat_copy

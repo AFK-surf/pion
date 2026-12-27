@@ -474,6 +474,7 @@ compiler/
       parser.pion
       sig.pion             # .pionsig serializer/deserializer
       types.pion           # Type checker + exhaustive match + Send + World capability + `mut` arguments + ResolvedInfo side tables
+      ty_summary.pion      # What a declared type holds (plain data, functions, custom `Eq`): one summary per declaration
       verify.pion          # `#verify` static rules (move / borrow / escape / closure / forbidden types)
       llbc.pion            # Pion-LLBC: desugared verification IR of the `#verify` closure (§3.5)
       lean.pion            # functional lowering + Lean 4 emitter of `pionc extract-lean` (§3.5)
