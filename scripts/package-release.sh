@@ -130,7 +130,13 @@ done
 # Standard library for `{ std = true }` dependencies (sources + csrc, no tests).
 sh "$ROOT_DIR/scripts/stage-std.sh" "$ROOT_DIR/std" "$STAGE/share/pion/std"
 # Precompiled production std C objects + manifest (zero-cc cold std builds; falls back to cc on any mismatch).
-sh "$ROOT_DIR/scripts/build-std-c-objs.sh" --out-dir "$STAGE"
+# PION_STD_C_OBJS: a `<target>/` directory of them already built from this tree, as PION_RT_LIB names a runtime.
+if [ -n "${PION_STD_C_OBJS:-}" ]; then
+  mkdir -p "$STAGE/lib/std-c-obj"
+  cp -R "$PION_STD_C_OBJS" "$STAGE/lib/std-c-obj/"
+else
+  sh "$ROOT_DIR/scripts/build-std-c-objs.sh" --out-dir "$STAGE"
+fi
 cp "$QBE_LICENSE" "$STAGE/share/pion/licenses/QBE-LICENSE"
 [ -f "$ROOT_DIR/README.md" ] && cp "$ROOT_DIR/README.md" "$STAGE/README.md"
 cp "$LICENSE_FILE" "$STAGE/LICENSE"

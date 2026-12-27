@@ -275,6 +275,7 @@ FP_ASM_PID=""
 K1X_PID=""
 CORE_PID=""
 SAN_BG_PID=""
+STD_C_PID=""
 QBE_PID=""
 CONTRACT_PID=""
 RT_PROF_PID=""
@@ -289,7 +290,7 @@ CC_ADJ_PID=""
 CC_HOOKS_AR_PID=""
 CC_SIMD_PID=""
 cleanup() {
-  bg_kill "$P98_PID" "$FP_ASM_PID" "$K1X_PID" "$CORE_PID" "$SAN_BG_PID" \
+  bg_kill "$P98_PID" "$FP_ASM_PID" "$K1X_PID" "$CORE_PID" "$SAN_BG_PID" "$STD_C_PID" \
     "$QBE_PID" "$CONTRACT_PID" "$RT_PROF_PID" "$PROF_OBJ_PID" "$MATH_PROF_PID" \
     "$CC_PROF_PID" "$CC_RT_PID" "$CC_REAP_PID" "$CC_REAP_TEST_PID" "$CC_HOOKS_PID" "$CC_ADJ_PID" "$CC_HOOKS_AR_PID" "$CC_SIMD_PID"
   rm -rf "$TMP_DIR"
@@ -503,6 +504,18 @@ bg_start "$TMP_DIR/san_rt.log" env ROOT_DIR="$ROOT_DIR" OUT_DIR="$OUT_DIR" CC="$
     printf "%s\n" "${PION_ASAN_RT_LIB:-}" "${PION_TSAN_RT_LIB:-}" "${PION_QBE_SAN:-}" > "$1"
   ' san_rt "$TMP_DIR/san.paths"
 SAN_BG_PID="$BG_PID"
+
+# The C of std once, beside the runtime as a released toolchain carries it: pionc takes
+# these objects for release-flag C, so the E2E suites, most with an empty cache of their
+# own, do not compile the same ten files some 300 times. tests/e2e/prebuilt_std_c_obj
+# compares them byte for byte with what pionc compiles, wherever cc and as are still the
+# ones `built-with` names (the E2E job may run on another runner image).
+rm -rf "$OUT_DIR/std-c-obj"
+bg_start "$TMP_DIR/std_c.log" env ROOT_DIR="$ROOT_DIR" CC="$CC" sh -euc '
+    sh "$ROOT_DIR/scripts/build-std-c-objs.sh" --out-dir "$1"
+    { "$CC" --version; as --version; } > "$1/lib/std-c-obj/built-with"
+  ' std_c "$TMP_DIR/std_c"
+STD_C_PID="$BG_PID"
 
 # The KV load client is plain C: build it while `as` is still reachable.
 "$CC" -O2 -pthread -o "$OUT_DIR/bench_load" "$ROOT_DIR/examples/http_kv_service/bench_load.c"
@@ -728,6 +741,8 @@ PATH="$ORIG_PATH" python3 -S "$ROOT_DIR/scripts/test-provenance.py" "$PIONC"
 # What the Lean gate builds on, extracted for real, against tests/lean/inputs.lock.
 sh "$ROOT_DIR/scripts/lean-lock.sh" "$PIONC" --check
 build_join "$SAN_BG_PID" "$TMP_DIR/san_rt.log" SAN_BG_PID
+build_join "$STD_C_PID" "$TMP_DIR/std_c.log" STD_C_PID
+mv "$TMP_DIR/std_c/lib/std-c-obj" "$OUT_DIR/std-c-obj"
 unset PION_ASAN_RT_LIB PION_RT_ASAN_LIB PION_TSAN_RT_LIB PION_QBE_SAN_DIR PION_QBE_SAN
 {
   IFS= read -r _asan
@@ -897,10 +912,11 @@ else
   fi
 fi
 
-# In split CI (--e2e-only) on x86_64, linux-x86_64-bootstrap already ran sections 1-13
-# of test-setup-pion-ci.sh (PION_SETUP_TEST_SKIP=toolchain); the E2E shard only needs
-# the host contract check against the built pionc (same as macOS verify-all.sh).
-if [ "$MODE" = "e2e" ] && [ "$UNAME_M" = "x86_64" ]; then
+# In split CI (--e2e-only), linux-x86_64-bootstrap already ran every section of
+# test-setup-pion-ci.sh that simulates its environment (PION_SETUP_TEST_SKIP=toolchain and
+# PION_SETUP_TEST_ONLY=toolchain); both E2E lists only need the host contract check against
+# the built pionc (same as macOS verify-all.sh).
+if [ "$MODE" = "e2e" ]; then
   PION_SETUP_E2E_ONLY="host"
   PION_SETUP_E2E_SKIP=""
 else

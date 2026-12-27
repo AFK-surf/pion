@@ -333,16 +333,23 @@ PION
   gen "$_ws_last" "$_ws_early" "$DOLLAR_LOCAL_SYM" "caller" > "$WS_DIR/big_a/src/lib.pion"
 }
 
-# gen.pion: 2250 functions (half private, with their own string data) so the
-# unit's SSA is past the 4 MiB chunk threshold (4.63-4.65 MiB across targets).
+# gen.pion: GEN_FNS functions (half private, with their own string data), all but the
+# first with a literal of GEN_PAD more bytes, so the unit's SSA is past the 4 MiB chunk
+# threshold (4.7 MiB); a MiB of literals takes a quarter of the time a MiB of functions
+# takes to compile. The functions alone are 2.4 MiB: past the 2 MiB from which they get
+# chunks of their own, and enough for two of those (the first closes at a name anchor after
+# 1.5 MiB), so an edit of the first function and one of the last touch different chunks.
+GEN_FNS=1400
+GEN_PAD=1400
 gen() {
-  python3 -S - "$1" "${2:-0}" "${3:-}" "${4:-}" <<'PY'
+  python3 -S - "$1" "${2:-0}" "${3:-}" "${4:-}" "$GEN_FNS" "$GEN_PAD" <<'PY'
 import sys
 last = int(sys.argv[1])
 early = int(sys.argv[2])
 pkg_tag = sys.argv[3]
 dollar_mode = sys.argv[4]
-n = 2250
+n = int(sys.argv[5])
+pad = "." * int(sys.argv[6])
 out = []
 if dollar_mode == "caller":
     # `dollar_sym` is an actual local `data $pion_str_*_hdr` symbol emitted in
@@ -364,7 +371,7 @@ for k in range(n):
     c = last if k == n - 1 else k * 7 + 3
     extra = ""
     nx = ""
-    if k % 200 == 0:
+    if k % 100 == 0:
         nx = f'  let gs = [GA, GB, GC(true)][if x > 1000000000 {{ 1 }} else {{ 0 }}]\n  acc = acc + match gs {{\n    GA => 0\n    GB => {k}\n    GC(true) => 1\n    GC(false) => 2\n  }}\n'
     if k == 0 and early != 0:
         extra = f'  let f = fn(z : Int) -> Int {{ z + {early} }}; let _es = "early_edit_str_{early}"; acc = acc + f(_es.length())\n'
@@ -375,7 +382,7 @@ for k in range(n):
   while i < 6 {{
     acc = (acc * 31 + s.length() + i) % 1000003
     if acc % 7 == 3 {{
-      acc = acc + "pad_{k}".length()
+      acc = acc + "pad_{k}{pad if k else ''}".length()
     }}
     i = i + 1
   }}
@@ -383,7 +390,7 @@ for k in range(n):
 }}
 """)
 # Keep every call and reduction in order without making the dispatcher
-# itself a 2,250-call basic block on every cold compile.
+# itself one basic block of GEN_FNS calls on every cold compile.
 step = 100
 for start in range(0, n, step):
     out.append(f"fn part_{start}(x : Int, initial : Int) -> Int {{\n  let mut t = initial\n")
@@ -417,18 +424,18 @@ PION
 }
 
 expected_ws_out() {
-  python3 -S - "$1" "$2" <<'PY'
+  python3 -S - "$1" "$2" "$GEN_FNS" "$GEN_PAD" <<'PY'
 import sys
-last, early = int(sys.argv[1]), int(sys.argv[2])
+last, early, n, pad = map(int, sys.argv[1:5])
 def gen_all(l, e, mode, x=1):
     t = 0
-    for k in range(2250):
+    for k in range(n):
         s_len = len(f"{mode}_gen_{k}_{x}")
-        c = l if k == 2249 else k * 7 + 3
+        c = l if k == n - 1 else k * 7 + 3
         acc = x + c
         if k == 0 and e != 0:
             acc += len(f"early_edit_str_{e}") + e
-        pad_len = len(f"pad_{k}")
+        pad_len = len(f"pad_{k}") + (pad if k else 0)
         for i in range(6):
             acc = (acc * 31 + s_len + i) % 1000003
             if acc % 7 == 3:

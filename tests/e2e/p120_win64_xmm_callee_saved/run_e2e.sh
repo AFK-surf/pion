@@ -180,12 +180,12 @@ fi
 # `mandelbrot_mt`) always run on every platform (producing the 3 `.ssa`
 # inputs for section 4). Only the 54 MB `pionc-seed.ssa.gz` check (100%
 # host-independent QBE text/assembly validation already covered on Linux
-# x86_64 every PR and merge-queue run) is skipped on Windows PE unless
-# PION_P120_ALL=1.
+# x86_64 every PR and merge-queue run) is skipped, on Windows PE and where the
+# caller sets P120_SKIP_SEED=1 (CI's Linux ARM64 E2E), unless PION_P120_ALL=1.
 SKIP_SEED=0
-if [ "$RUN" = pe ] && [ "${PION_P120_ALL:-0}" != 1 ]; then
+if [ "${PION_P120_ALL:-0}" != 1 ] && { [ "$RUN" = pe ] || [ "${P120_SKIP_SEED:-0}" = 1 ]; }; then
   SKIP_SEED=1
-  echo "NOTE: p120 section 3 (54 MB pionc-seed.ssa.gz) skipped on Windows PE (host-independent QBE checks covered by Linux x86_64; benchmarks still run; set PION_P120_ALL=1 to run all)"
+  echo "NOTE: p120 section 3 (54 MB pionc-seed.ssa.gz) skipped on $HOST_S/$HOST_M (host-independent QBE checks covered by Linux x86_64; benchmarks still run; set PION_P120_ALL=1 to run all)"
 fi
 
 # 1., 2b-direct, 2c (frames, layout), 3., 4., 5.: one Python process; it also
@@ -476,7 +476,7 @@ fi
 python3 -SE "$DIR/p120_batch.py" verify "$@"
 printf '%s' "$DONE"
 if [ "$SKIP_SEED" = 1 ]; then
-  echo "p120 benchmarks (seed skipped on Windows PE): amd64_win frames OK; amd64_sysv without xmm saves; xmm0..xmm5-only code saves nothing; mixed alloc4+alloc8(+alloc16) aligned across all 6 targets"
+  echo "p120 benchmarks (seed skipped on $HOST_S/$HOST_M): amd64_win frames OK; amd64_sysv without xmm saves; xmm0..xmm5-only code saves nothing; mixed alloc4+alloc8(+alloc16) aligned across all 6 targets"
 else
   echo "p120 benchmarks + seed: amd64_win frames OK; amd64_sysv without xmm saves; xmm0..xmm5-only code saves nothing; mixed alloc4+alloc8(+alloc16) aligned across all 6 targets"
 fi
