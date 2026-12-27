@@ -48,7 +48,7 @@ class Schema(unittest.TestCase):
                 repro.parse_manifest(bad)
 
     def test_targets_linkers_and_revisions(self):
-        self.assertEqual(len(repro.TARGETS), 12)
+        self.assertEqual(len(repro.TARGETS), 14)
         for target in repro.TARGETS:
             m = manifest()
             m["target"] = target
