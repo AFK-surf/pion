@@ -130,7 +130,8 @@ pub fn main(w : World) -> Int {
 """)
     # No cc_flags: --release must supply the default optimization level.
     # Also exercise pion_rt_budget_counters from the single-object MSVC runtime
-    # build (`-DPION_RT_WITH_MATH -DPION_RT_WITH_BUDGET_STUB`) without PION_RT_LIB.
+    # build (`-DPION_RT_WITH_MATH -DPION_RT_WITH_BUDGET_STUB`) without PION_RT_LIB,
+    # and `--wrap` with lld-link: main's call goes through `__wrap_msvc_plain_c`.
     write("msvc_plain/plain_c.c", """\
 #include <stdint.h>
 extern int32_t pion_rt_budget_counters(int64_t *out, int32_t count);
@@ -156,6 +157,8 @@ int32_t msvc_plain_c(void) {
   }
   return 99;
 }
+extern int32_t __real_msvc_plain_c(void);
+int32_t __wrap_msvc_plain_c(void) { return 900 + __real_msvc_plain_c(); }
 """)
     write("msvc_plain/pion.toml", """\
 [package]
@@ -164,6 +167,7 @@ version = "0.1.0"
 
 [link]
 c_sources = ["plain_c.c"]
+flags = ["-Wl,--wrap=msvc_plain_c"]
 """)
     write("msvc_plain/src/main.pion", """\
 extern "C" fn msvc_plain_c() -> Int = "msvc_plain_c"
@@ -505,7 +509,7 @@ def check_builds(tmp, root, pionc, qbe, llvm, msvc):
     run_pionc([pionc, "build", "--release", "-o", plain, ws / "msvc_plain"],
               env, plain.with_suffix(".trace"), "release default opt")
     timer("after_build6_release_default_opt")
-    outputs.append((plain, "msvc_plain=99"))
+    outputs.append((plain, "msvc_plain=999"))
     for exe, expected in outputs:
         actual = subprocess.check_output([exe], encoding="utf-8").rstrip("\n")
         if actual != expected:
@@ -572,7 +576,8 @@ class Background:
 def check_driver(tmp, pionc, cc, rt_obj, env, out=sys.stdout, err=sys.stderr):
     """`pionc test --no-run` with `cc` (`cl.exe` or `clang-cl`): C objects are
     reused, by `pionc test` too, and compiled again when a header changes or one
-    that `__has_include` missed appears."""
+    that `__has_include` missed appears. `--wrap` works with clang-cl's lld-link;
+    `cl.exe` links without it and says so."""
     name = cc.stem.lower()
     pkg = tmp / f"win_norun_{name}"
     (pkg / "src").mkdir(parents=True)
@@ -580,16 +585,17 @@ def check_driver(tmp, pionc, cc, rt_obj, env, out=sys.stdout, err=sys.stderr):
     def write(path, text):
         (pkg / path).write_bytes(text.encode("utf-8"))
 
-    write("pion.toml", """\
+    manifest = """\
 [package]
 name = "win_norun"
 version = "0.1.0"
 
 [link]
 c_sources = ["one.c", "two.c", "probe.c"]
-""")
+"""
+    write("pion.toml", manifest)
     write("one.h", "#define ONE 1\n")
-    write("one.c", '#include "one.h"\nint one(void) { return ONE; }\n')
+    write("one.c", '#include "one.h"\nint one(void) { return ONE; }\nint __wrap_two(void) { return 1020; }\n')
     write("two.c", """\
 #include <limits.h>
 #include <stdint.h>
@@ -615,7 +621,7 @@ test "sum" (w : World) { io_println(w, sum()) }
 """)
     env = dict(env, CC=str(cc), PION_RT_LIB=str(rt_obj), PION_CACHE_DIR=str(tmp / f"cas_norun_{name}"))
 
-    def step(case, args, want, total):
+    def step(case, args, want, total, warned=False):
         r = subprocess.run([pionc, "test", *args, pkg], env=env, capture_output=True)
         text = r.stdout.decode("utf-8", "replace")
         trace = r.stderr.decode("utf-8", "replace")
@@ -634,6 +640,8 @@ test "sum" (w : World) { io_println(w, sum()) }
             text = subprocess.check_output([exe, "0"], env=env, encoding="utf-8")
         if f"sum={total}" not in text:
             fail(f"want sum={total}")
+        if trace.count("warning: link.exe has no `--wrap`") != warned:
+            fail(f"want {int(warned)} warning about --wrap")
         print(f"[PASS] WIN_NORUN_CSTUB {name}: {case}: {got[0]} compiled, {got[1]} reused", file=out)
 
     t0 = int(time.time())
@@ -646,7 +654,8 @@ test "sum" (w : World) { io_println(w, sum()) }
     step("header changed", norun, (1, 2), 125)
     write("made.h", "#define MADE 300\n")
     step("header found by __has_include added", norun, (1, 2), 325)
-    step("test after both", [], (0, 3), 325)
+    write("pion.toml", manifest + 'flags = ["-Wl,--wrap=two"]\n')
+    step("test after both, --wrap", [], (0, 3), 325 if name == "cl" else 1325, warned=name == "cl")
     t1 = int(time.time())
     if name == "cl":
         # MSVC cl.exe /Brepro replaces the wall-clock TimeDateStamp with a

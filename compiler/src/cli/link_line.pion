@@ -164,14 +164,14 @@ fn drv_linker_kind(
   if drv_target_is_apple(target) {
     return "ld64"
   }
+  if msvc {
+    return if msvc_flags_pick_lld(flags) { "lld-link" } else { "link" }
+  }
   let mut fuse = fast_ld
   for flag in flags {
     if drv_starts_with(flag, "-fuse-ld=") {
       fuse = flag
     }
-  }
-  if msvc {
-    return if fuse == "" || fuse == "-fuse-ld=lld" || fuse == "-fuse-ld=lld-link" { "lld-link" } else { "link" }
   }
   if fuse == "-fuse-ld=mold" {
     "mold"
@@ -533,12 +533,53 @@ fn drv_push_gnu_link_tail(
 }
 
 ///|
+/// Whether an MSVC link goes through `lld-link`: `cl.exe` always calls
+/// `link.exe`, any other driver what the last `-fuse-ld=` names. The words of
+/// `CC` come first, and behind them always another one: that of `flags`, or
+/// the `-fuse-ld=lld` that flags without one get.
+fn drv_msvc_uses_lld_link(world : World, qbe_target : String, driver : String, flags : Array[String]) -> Bool {
+  let read = drv_cc_words(world, driver)
+  let exe = read.remove(0)
+  read.push("-fuse-ld=lld")
+  for flag in flags { read.push(flag) }
+  !drv_is_cl_exe_driver(exe) && drv_linker_kind(qbe_target, true, false, "", read) == "lld-link"
+}
+
+///|
+fn drv_warn_msvc_unwrapped(
+  world : World,
+  qbe_target : String,
+  driver : String,
+  flags : Array[String],
+) -> Unit {
+  let text = drv_msvc_unwrapped_warning(world, qbe_target, driver, flags)
+  if text != "" { io_eprintln(world, text) }
+}
+
+///|
+/// The warning for a link through `link.exe` that leaves out `--wrap`; `""`
+/// where nothing is left out.
+fn drv_msvc_unwrapped_warning(
+  world : World,
+  qbe_target : String,
+  driver : String,
+  flags : Array[String],
+) -> String {
+  let syms = link_flags_wrapped_symbols(flags)
+  if syms.length() == 0 || drv_msvc_uses_lld_link(world, qbe_target, driver, flags) {
+    return ""
+  }
+  "warning: link.exe has no `--wrap`, so calls to these symbols go past their wrappers (link with lld-link instead): " +
+  syms.join(", ")
+}
+
+///|
 /// Builds translated Windows MSVC link flags for executable and cdylib links
 /// and `drv_effective_link_context_key`. Emits `/OPT:SAFEICF` only when
 /// targeting `lld-link` (never `cl.exe` / MSVC `link.exe`, which lacks
 /// `/OPT:SAFEICF` and whose `/OPT:ICF` ignores `.llvm_addrsig`), and emits
 /// `/OPT:NOICF` under `--profile`, `PION_NO_ICF=1`, `--no-gc-sections`, or
-/// non-lld linkers.
+/// non-lld linkers. The same goes for `--wrap`, which `link.exe` lacks too.
 fn drv_win_msvc_link_flags(
   world : World,
   qbe_target : String,
@@ -551,9 +592,8 @@ fn drv_win_msvc_link_flags(
   let no_icf = profiled ||
     no_gc ||
     drv_env_str(world, "PION_NO_ICF") == "1"
-  let safe_icf = !drv_is_cl_exe_driver(driver) &&
-    drv_linker_kind(qbe_target, true, false, "", opts.flags) == "lld-link"
-  drv_win_translate_msvc_flags_ex(opts.flags, is_cdylib, safe_icf, no_gc, no_icf)
+  let is_lld_link = drv_msvc_uses_lld_link(world, qbe_target, driver, opts.flags)
+  drv_win_translate_msvc_flags_ex(opts.flags, is_cdylib, is_lld_link, no_gc, no_icf)
 }
 
 ///|
@@ -982,7 +1022,8 @@ fn drv_build_cc_link_argv(
   if drv_link_wants_gnu_hash(qbe_target, opts.flags) {
     ld_argv.push("-Wl,--hash-style=gnu")
   }
-  drv_push_link_libs(ld_argv, opts.libs, driver, is_win_msvc, win_static_rt)
+  let cc_exe = if is_win_msvc { drv_cc_exe(world, driver) } else { driver }
+  drv_push_link_libs(ld_argv, opts.libs, cc_exe, is_win_msvc, win_static_rt)
   if is_win_msvc {
     let t_flags = drv_win_msvc_link_flags(
       world,
@@ -993,7 +1034,7 @@ fn drv_build_cc_link_argv(
       drv_rt_lib_is_prof(world, rt_lib),
     )
     if prov_path != "" { t_flags.push("-Wl,/INCLUDE:pion_prov_anchor") }
-    drv_push_msvc_link_tail(ld_argv, driver, t_flags, final_bin)
+    drv_push_msvc_link_tail(ld_argv, cc_exe, t_flags, final_bin)
   } else {
     drv_push_gnu_link_tail(world, ld_argv, qbe_target, rt_lib, drv_file_is_archive(world, rt_lib), opts, true, win_static_rt=win_static_rt)
     ld_argv.push("-o")
@@ -1114,7 +1155,8 @@ fn drv_build_shared_link_argv(
       fwi = fwi + 1
     }
   }
-  drv_push_link_libs(ld_argv, opts.libs, driver, is_win_msvc, win_static_rt)
+  let cc_exe = if is_win_msvc { drv_cc_exe(world, driver) } else { driver }
+  drv_push_link_libs(ld_argv, opts.libs, cc_exe, is_win_msvc, win_static_rt)
   if is_win_msvc {
     let t_flags = drv_win_msvc_link_flags(
       world,
@@ -1125,7 +1167,7 @@ fn drv_build_shared_link_argv(
       drv_rt_lib_is_prof(world, rt_lib),
     )
     if prov_path != "" { t_flags.push("-Wl,/INCLUDE:pion_prov_anchor") }
-    drv_push_msvc_link_tail(ld_argv, driver, t_flags, out_path)
+    drv_push_msvc_link_tail(ld_argv, cc_exe, t_flags, out_path)
   } else {
     drv_push_gnu_link_tail(world, ld_argv, qbe_target, rt_lib, drv_file_is_archive(world, rt_lib), opts, false, win_static_rt=win_static_rt)
     ld_argv.push("-o")
