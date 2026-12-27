@@ -1,8 +1,8 @@
 /-
 Proof-engineering layer for Pion's Iris program logic (`PionLean.Sem`):
-1. Typed `PionM` combinators (`allocM`, `readM`, `writeM`, `chooseM`) built over
-   the `allocE`/`readE`/`writeE`/`chooseE` primitives, together with `twpM`/`wpM`
-   rules.
+1. Typed `PionM` combinators (`allocM`, `readM`, `writeM`, `chooseM`, `rmwM`)
+   built over the primitive effects, together with `twpM`/`wpM` rules (including
+   mask-changing `twpM_rmw_fupd` / `wpM_rmw_fupd` and `tidM`/`tidAtM` bind rules).
 2. Generic typed array representation predicate `arrPtsToFrac` / `arrPtsTo` with
    Iris ProofMode instances (`Timeless`, `Persistent`, `Fractional`, `AsFractional`,
    `CombineSepGives`, `CombineSepAs`).
@@ -58,6 +58,62 @@ def chooseM (α : Type 0) [Codec α] (P : α → Prop) : PionM α :=
     match Codec.decode (α := α) v with
     | some a => ITree.ret a
     | none => ubM .typeError
+
+/-- Typed single-step atomic read-modify-write in `PionM` (wraps `rmwE`).
+    When the cell holds `Codec.encode a` and `f a = some (a', b)`, atomically
+    updates the cell to `Codec.encode a'` and returns `b`; when `f a = none`,
+    spins in place without getting stuck. -/
+def rmwM {α β : Type 0} [Codec α] [Codec β] (r : Ref α) (f : α → Option (α × β)) : PionM β :=
+  (rmwE r.loc fun v =>
+    match Codec.decode (α := α) v with
+    | some a =>
+      match f a with
+      | some (a', b) => some (Codec.encode a', Codec.encode b)
+      | none => none
+    | none => none).bind fun v =>
+    match Codec.decode (α := β) v with
+    | some b => ITree.ret b
+    | none => ubM .typeError
+
+@[simp] theorem bindTid_ubM {α : Type 0} (t : Nat) (k : UBKind) :
+    bindTid t (ubM (α := α) k) = ubM (α := α) k := by
+  unfold ubM failM
+  rw [bindTid_vis_other t _ _ (by intro h; cases h) (by intro _ _ _ h; cases h) (by intro h; cases h)]
+  congr 1; funext e; exact PEmpty.elim e
+
+@[simp] theorem bindTid_allocM {α : Type 0} [Codec α] (t : Nat) (a : α) :
+    bindTid t (allocM a) = allocM a := by
+  unfold allocM
+  rw [bindTid_vis_other t _ _ (by intro h; cases h) (by intro _ _ _ h; cases h) (by intro h; cases h)]
+  congr 1; funext l; exact bindTid_ret t _
+
+@[simp] theorem bindTid_readM {α : Type 0} [Codec α] (t : Nat) (r : Ref α) :
+    bindTid t (readM r) = readM r := by
+  unfold readM
+  rw [bindTid_bind, bindTid_readE]
+  congr 1; funext v
+  cases Codec.decode (α := α) v <;> simp
+
+@[simp] theorem bindTid_writeM {α : Type 0} [Codec α] (t : Nat) (r : Ref α) (a : α) :
+    bindTid t (writeM r a) = writeM r a := by
+  unfold writeM
+  rw [bindTid_bind, bindTid_writeE]
+  congr 1; funext _; exact bindTid_ret t _
+
+@[simp] theorem bindTid_chooseM {α : Type 0} [Codec α] (t : Nat) (P : α → Prop) :
+    bindTid t (chooseM α P) = chooseM α P := by
+  unfold chooseM
+  rw [bindTid_bind, bindTid_chooseE]
+  congr 1; funext v
+  cases Codec.decode (α := α) v <;> simp
+
+@[simp] theorem bindTid_rmwM {α β : Type 0} [Codec α] [Codec β] (t : Nat)
+    (r : Ref α) (f : α → Option (α × β)) :
+    bindTid t (rmwM r f) = rmwM r f := by
+  unfold rmwM
+  rw [bindTid_bind, bindTid_rmwE]
+  congr 1; funext v
+  cases Codec.decode (α := β) v <;> simp
 
 section StepRules
 
@@ -134,6 +190,15 @@ theorem wp_cas_fail_step (l : Loc) (v0 expected desired : Val) (hne : v0 ≠ exp
       WP (casE l expected desired) @ s ; E {{ Φ }} := by
   iintro ⟨Hl, HΦ⟩
   iapply wp_cas_fail l v0 expected desired hne
+  isplitl [Hl]; · inext; iexact Hl
+  iexact HΦ
+
+/-- Frame-friendly `wp_rmw` accepting a non-later `l ↦ v0`. -/
+theorem wp_rmw_step (l : Loc) (f : Val → Option (Val × Val)) (v0 v' r : Val)
+    (hf : f v0 = some (v', r)) :
+    (l ↦ v0) ∗ (▷ (l ↦ v' -∗ Φ r)) ⊢ WP (rmwE l f) @ s ; E {{ Φ }} := by
+  iintro ⟨Hl, HΦ⟩
+  iapply wp_rmw l f v0 v' r hf
   isplitl [Hl]; · inext; iexact Hl
   iexact HΦ
 
@@ -278,6 +343,149 @@ theorem wpM_choose {α : Type 0} [Codec α] (P : α → Prop) (Ψ : α → IProp
   isplitr; · ipureintro; rfl
   iapply HΨ $$ %a %ha
 
+/-! #### Typed `rmwM` and `tidM` / `tidAtM` rules -/
+
+/-- Mask-changing terminating `rmwM` rule (TWP): commits in one atomic step even
+    when the target cell lives inside an Iris invariant. -/
+theorem twpM_rmw_fupd {α β : Type 0} [Codec α] [Codec β]
+    (r : Ref α) (f : α → Option (α × β)) (E2 : CoPset) (Ψ : β → IProp GF) :
+    (|={⊤, E2}=> ∃ (a0 a' : α) (b : β), ⌜f a0 = some (a', b)⌝ ∗
+      (r.loc ↦ Codec.encode a0) ∗ ((r.loc ↦ Codec.encode a') ={E2, ⊤}=∗ Ψ b)) ⊢
+      twpM (rmwM r f) Ψ := by
+  unfold twpM rmwM liftVal
+  rw [itree_bind_assoc]
+  iintro Hupd
+  iapply twp_bind_expr
+  iapply twp_rmw_fupd r.loc _ ⊤ E2
+  imod Hupd with ⟨%a0, %a', %b, %hf, Hr, Hpost⟩
+  imodintro
+  iexists (Codec.encode a0), (Codec.encode a'), (Codec.encode b)
+  isplitr
+  · ipureintro; simp [Codec.decode_encode, hf]
+  iframe Hr
+  iintro Hr'
+  imod Hpost $$ Hr' with HΨ
+  imodintro
+  rw [Codec.decode_encode, itree_ret_bind]
+  iapply twp_value_eq
+  iexists b
+  isplitr; · ipureintro; rfl
+  iexact HΨ
+
+/-- Direct terminating `rmwM` rule (TWP) for an owned unexposed cell. -/
+theorem twpM_rmw {α β : Type 0} [Codec α] [Codec β]
+    (r : Ref α) (f : α → Option (α × β)) (a0 a' : α) (b : β)
+    (hf : f a0 = some (a', b)) (Ψ : β → IProp GF) :
+    (r.loc ↦ Codec.encode a0) ∗ ((r.loc ↦ Codec.encode a') -∗ Ψ b) ⊢
+      twpM (rmwM r f) Ψ := by
+  iintro ⟨Hr, HΨ⟩
+  iapply twpM_rmw_fupd r f ⊤ Ψ
+  imodintro
+  iexists a0, a', b
+  isplitr; · ipureintro; exact hf
+  iframe Hr
+  iintro Hr'; imodintro; iapply HΨ $$ Hr'
+
+/-- Mask-changing partial-correctness `rmwM` rule (WP) supporting BOTH atomic
+    commits (`f a0 = some (a', b)`) and in-place spin-waiting (`f a0 = none`)
+    with linear resource `R` preserved across wait retries. -/
+theorem wpM_rmw_fupd {α β : Type 0} [Codec α] [Codec β]
+    (r : Ref α) (f : α → Option (α × β)) (E2 : CoPset) (R : IProp GF) (Ψ : β → IProp GF) :
+    R ∗
+    (□ (R -∗ |={⊤, E2}=> ∃ a0 : α, (▷ (r.loc ↦ Codec.encode a0)) ∗
+      match f a0 with
+      | some (a', b) => ((r.loc ↦ Codec.encode a') ={E2, ⊤}=∗ Ψ b)
+      | none => ((r.loc ↦ Codec.encode a0) ={E2, ⊤}=∗ R))) ⊢
+      wpM (rmwM r f) Ψ := by
+  unfold wpM rmwM liftVal
+  rw [itree_bind_assoc]
+  iintro ⟨HR, #Hstep⟩
+  iapply wp_bind_expr
+  iapply wp_rmw_fupd r.loc _ ⊤ E2 R
+  isplitl [HR]; · iexact HR
+  iintro !> HR
+  imod Hstep $$ HR with ⟨%a0, Hr, Hbr⟩
+  imodintro
+  iexists (Codec.encode a0)
+  isplitl [Hr]; · iexact Hr
+  simp only [Codec.decode_encode]
+  cases hfa : f a0 with
+  | some ab =>
+    rcases ab with ⟨a', b⟩
+    isimp only [hfa] at Hbr
+    iintro Hr'
+    imod Hbr $$ Hr' with HΨ
+    imodintro
+    rw [Codec.decode_encode, itree_ret_bind]
+    iapply wp_value'
+    iexists b
+    isplitr; · ipureintro; rfl
+    iexact HΨ
+  | none =>
+    isimp only [hfa] at Hbr
+    iexact Hbr
+
+/-- Direct partial-correctness `rmwM` rule (WP) for an owned unexposed cell. -/
+theorem wpM_rmw {α β : Type 0} [Codec α] [Codec β]
+    (r : Ref α) (f : α → Option (α × β)) (a0 a' : α) (b : β)
+    (hf : f a0 = some (a', b)) (Ψ : β → IProp GF) :
+    (r.loc ↦ Codec.encode a0) ∗ (▷ ((r.loc ↦ Codec.encode a') -∗ Ψ b)) ⊢
+      wpM (rmwM r f) Ψ := by
+  unfold wpM rmwM liftVal
+  rw [itree_bind_assoc]
+  iintro ⟨Hr, HΨ⟩
+  iapply wp_bind_expr
+  iapply wp_rmw_step r.loc _ (Codec.encode a0) (Codec.encode a') (Codec.encode b)
+    (by simp [Codec.decode_encode, hf])
+  iframe Hr
+  iintro !> Hr'
+  rw [Codec.decode_encode, itree_ret_bind]
+  iapply wp_value'
+  iexists b
+  isplitr; · ipureintro; rfl
+  iapply HΨ $$ Hr'
+
+/-- Terminating bind rule for `tidAtM t >>= f` (returns `t` in one step without
+    requiring `Codec Nat`). -/
+theorem twpM_tidAt_bind {β : Type 0} [Codec β] (t : Nat) (f : Nat → PionM β) (Ψ : β → IProp GF) :
+    twpM (f t) Ψ ⊢ twpM (tidAtM t >>= f) Ψ := by
+  unfold twpM tidAtM liftVal
+  have hrew : ITree.bind (ITree.vis (E := PionE) (.tid t) ITree.ret >>= f)
+        (fun a => ITree.ret (Codec.encode a)) =
+      ITree.vis (E := PionE) (.tid t) (fun n => ITree.bind (f n) (fun a => ITree.ret (Codec.encode a))) := by
+    change ITree.bind ((ITree.vis (E := PionE) (.tid t) ITree.ret).bind f) _ = _
+    rw [itree_bind_assoc, itree_vis_bind]
+    congr 1; funext n; rw [itree_ret_bind]
+  rw [hrew]
+  iintro Hf
+  iapply twp_tid t
+  iexact Hf
+
+/-- Partial-correctness bind rule for `tidAtM t >>= f`. -/
+theorem wpM_tidAt_bind {β : Type 0} [Codec β] (t : Nat) (f : Nat → PionM β) (Ψ : β → IProp GF) :
+    (▷ wpM (f t) Ψ) ⊢ wpM (tidAtM t >>= f) Ψ := by
+  unfold wpM tidAtM liftVal
+  have hrew : ITree.bind (ITree.vis (E := PionE) (.tid t) ITree.ret >>= f)
+        (fun a => ITree.ret (Codec.encode a)) =
+      ITree.vis (E := PionE) (.tid t) (fun n => ITree.bind (f n) (fun a => ITree.ret (Codec.encode a))) := by
+    change ITree.bind ((ITree.vis (E := PionE) (.tid t) ITree.ret).bind f) _ = _
+    rw [itree_bind_assoc, itree_vis_bind]
+    congr 1; funext n; rw [itree_ret_bind]
+  rw [hrew]
+  iintro Hf
+  iapply wp_tid t
+  iexact Hf
+
+/-- Terminating bind rule for `tidM >>= f` on the main thread (`t = 0`). -/
+theorem twpM_tid_bind {β : Type 0} [Codec β] (f : Nat → PionM β) (Ψ : β → IProp GF) :
+    twpM (f 0) Ψ ⊢ twpM (tidM >>= f) Ψ :=
+  twpM_tidAt_bind 0 f Ψ
+
+/-- Partial-correctness bind rule for `tidM >>= f` on the main thread (`t = 0`). -/
+theorem wpM_tid_bind {β : Type 0} [Codec β] (f : Nat → PionM β) (Ψ : β → IProp GF) :
+    (▷ wpM (f 0) Ψ) ⊢ wpM (tidM >>= f) Ψ :=
+  wpM_tidAt_bind 0 f Ψ
+
 /-! ## 5. Generic array representation predicate `arrPtsToFrac` / `arrPtsTo` + ProofMode instances -/
 
 /-- Fractional representation predicate for a heap-allocated `List α` array. -/
@@ -396,12 +604,16 @@ macro "pion_step" : tactic => `(tactic| (
     | (iapply twpM_write; pion_frame_res)
     | iapply twpM_alloc
     | (iapply twpM_choose; pion_frame_res)
+    | iapply twpM_tid_bind
+    | iapply twpM_tidAt_bind
     | (iapply wpM_arrRead; pion_frame_res)
     | (iapply wpM_read; pion_frame_res)
     | (iapply wpM_arrWrite; pion_frame_res)
     | (iapply wpM_write; pion_frame_res)
     | iapply wpM_alloc
     | (iapply wpM_choose; pion_frame_res)
+    | iapply wpM_tid_bind
+    | iapply wpM_tidAt_bind
     | (iapply twp_alloc)
     | (iapply wp_alloc)
     | (iapply twp_choose; pion_frame_res)

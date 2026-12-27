@@ -463,7 +463,7 @@ end SortProof
     and returns a sorted permutation of `l0`. -/
 theorem insertion_sort_adequate (l0 : List I32) (hlenMax : l0.length ≤ I32_MAX_NAT) :
     ∃ (l' : List I32) (t2 : List Expr) (σ₂ : PionState),
-      ([liftVal (sortAndRead l0)], ⟨∅, [], [], fun _ => none⟩) -·->ₜₚ* (ITree.ret (Codec.encode l') :: t2, σ₂) ∧
+      ([liftVal (sortAndRead l0)], ⟨∅, [], [], fun _ => none, 0⟩) -·->ₜₚ* (ITree.ret (Codec.encode l') :: t2, σ₂) ∧
       l'.length = l0.length ∧ Sorted l' ∧ l'.Perm l0 := by
   obtain ⟨v, t2, σ₂, hsteps, _, hv⟩ :=
     pion_terminates_with_result (GF := PionS) (liftVal (sortAndRead l0)) [] (fun _ => none)

@@ -114,6 +114,7 @@ HOTSPOT_LIMITS = {
     "core/borrow*.pion": 4750,
     "core/call_unique.pion": 2400,
     "core/fn_facts*.pion": 820,
+    "core/lean_sem.pion": 3200,
     "core/mg_edges.pion": 230,
     "core/mut_global*.pion": 6400,
     "core/name_hint.pion": 260,
@@ -811,7 +812,7 @@ BODY_READS = {
     # which follows from the text of its file.
     "door": {"body_at": 5, "body_size": 3, "body_row": 1, "body_may_skip": 3, "bodies_read": 2},
     # Only for Lean.
-    "lean": {"lg_lower_fn": 1, "llbc_build": 2, "lg_propagate_all_eq_tparams": 1},
+    "lean": {"sm_collect": 1, "lg_lower_fn": 1, "llbc_build": 2, "lg_propagate_all_eq_tparams": 1},
 }
 # A build may leave out a body of an unchanged file, so a reader takes it from `body_at`.
 # These read the field: they meet a body only where it is parsed (of a checked, a generic

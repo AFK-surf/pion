@@ -29,6 +29,15 @@ callback arguments/returns, linked-callback enforcement, and trace invariants:
 8. `#any_thread` concurrent callback re-entry witness
    (`anyThreadCallback_can_interleave`) and synchronous callback during a
    non-returning external call (`extNoRet_can_invoke_syncCallback`).
+9. Thread identity (`tid : Nat`) positive + negative witnesses (v7 Item 4):
+   main=0 / sync-callback inherits caller tid / spawned workers receive fresh
+   non-zero even tids (`tidMainSpawnSyncCb_wp`, `tidMainSpawnSyncCb_adequate`),
+   `#any_thread` entries receive odd tids (`tidAnyThread_wp`, `tidAnyThread_adequate`),
+   concrete reuse of the same odd `cTid` across two `#any_thread` entries locking
+   and unlocking an owner-checked bare `rmwE` mutex (`anyThread_can_reuse_same_tid`),
+   plus negative witnesses that `#any_thread` never receives an even tid
+   (`anyThread_never_even_tid`) and consecutive spawns allocate distinct non-zero
+   even tids (`spawn_distinct_even_nonzero_tids`).
 -/
 
 import PionLean.Sem
@@ -51,8 +60,8 @@ def readClockTwice : Expr :=
 /-- Concrete execution where the two clock calls return `1` and `2`, yielding `false`. -/
 theorem readClockTwice_can_differ (ct : CodeTable) :
     ∃ σ₂ : PionState,
-      ([readClockTwice], ⟨∅, [], [], ct⟩) -·->ₜₚ* ([ITree.ret (.bool false)], σ₂) := by
-  let σ0 : PionState := ⟨∅, [], [], ct⟩
+      ([readClockTwice], ⟨∅, [], [], ct, 0⟩) -·->ₜₚ* ([ITree.ret (.bool false)], σ₂) := by
+  let σ0 : PionState := ⟨∅, [], [], ct, 0⟩
   let σ1 : PionState := { σ0 with trace := [.call 0 "clock" [] []] }
   let σ2 : PionState := { σ1 with trace := [.call 0 "clock" [] [], .ret 0 (.bits 32 1#32) []] }
   let σ3 : PionState := { σ2 with trace := [.call 0 "clock" [] [], .ret 0 (.bits 32 1#32) [], .call 1 "clock" [] []] }
@@ -76,7 +85,7 @@ theorem readClockTwice_can_differ (ct : CodeTable) :
   have hstep1 : ([readClockTwice], σ0) -·->ₜₚ ([e1], σ1) := by
     refine ⟨[], ?_⟩
     have hprim : PionPrimStep (readClockTwice, σ0) [] (e1, σ1, []) := by
-      unfold readClockTwice extE; rw [itree_vis_bind]
+      unfold readClockTwice extE extAtE; rw [itree_vis_bind]
       exact PionPrimStep.extStart_step (fnName := "clock") (args := []) (lend := [])
         (k := fun cid => ((extWaitE).bind fun _ => extRetE cid [] (fun _ _ => True)).bind k1)
         (σ := σ0) (by simp) (Val.allLocsList_nil _) (fun _ hm => by cases hm)
@@ -84,8 +93,8 @@ theorem readClockTwice_can_differ (ct : CodeTable) :
   have hstep2 : ([e1], σ1) -·->ₜₚ ([e2], σ1) := by
     refine ⟨[], ?_⟩
     have hprim : PionPrimStep (e1, σ1) [] (e2, σ1, []) := by
-      dsimp only [e1]; rw [itree_bind_assoc]; unfold extWaitE; rw [itree_vis_bind]
-      have h := PionPrimStep.extWait_done_step
+      dsimp only [e1]; rw [itree_bind_assoc]; unfold extWaitE extWaitAtE; rw [itree_vis_bind]
+      have h := PionPrimStep.extWait_done_step (t := 0)
         (k := fun _ => (ITree.ret Val.unit).bind fun _ => e2) (σ := σ1)
       have heq : (ITree.ret (E := PionE) Val.unit).bind (fun _ => e2) = e2 := itree_ret_bind _ _
       rw [← heq]; exact h
@@ -102,7 +111,7 @@ theorem readClockTwice_can_differ (ct : CodeTable) :
   have hstep4 : ([e3], σ2) -·->ₜₚ ([e4], σ3) := by
     refine ⟨[], ?_⟩
     have hprim : PionPrimStep (e3, σ2) [] (e4, σ3, []) := by
-      dsimp only [e3]; unfold extE; rw [itree_vis_bind]
+      dsimp only [e3]; unfold extE extAtE; rw [itree_vis_bind]
       have h := PionPrimStep.extStart_step (fnName := "clock") (args := []) (lend := [])
         (k := fun cid => ((extWaitE).bind fun _ => extRetE cid [] (fun _ _ => True)).bind k2)
         (σ := σ2) (by simp) (Val.allLocsList_nil _) (fun _ hm => by cases hm)
@@ -112,8 +121,8 @@ theorem readClockTwice_can_differ (ct : CodeTable) :
   have hstep5 : ([e4], σ3) -·->ₜₚ ([e5], σ3) := by
     refine ⟨[], ?_⟩
     have hprim : PionPrimStep (e4, σ3) [] (e5, σ3, []) := by
-      dsimp only [e4]; rw [itree_bind_assoc]; unfold extWaitE; rw [itree_vis_bind]
-      have h := PionPrimStep.extWait_done_step
+      dsimp only [e4]; rw [itree_bind_assoc]; unfold extWaitE extWaitAtE; rw [itree_vis_bind]
+      have h := PionPrimStep.extWait_done_step (t := 0)
         (k := fun _ => (ITree.ret Val.unit).bind fun _ => e5) (σ := σ3)
       have heq : (ITree.ret (E := PionE) Val.unit).bind (fun _ => e5) = e5 := itree_ret_bind _ _
       rw [← heq]; exact h
@@ -157,10 +166,10 @@ def nestedExtCallbackProg : Expr :=
     `[.call 0 "A" [] [], .call 1 "B" [] [], .ret 1 .unit [], .ret 0 .unit []]`. -/
 theorem nestedExtCallback_can_trace_ABBA :
     ∃ σ₂ : PionState,
-      ([nestedExtCallbackProg], ⟨∅, [], [], nestedCbCodeTable⟩) -·->ₜₚ*
+      ([nestedExtCallbackProg], ⟨∅, [], [], nestedCbCodeTable, 0⟩) -·->ₜₚ*
         ([ITree.ret .unit], σ₂) ∧
       σ₂.trace = [.call 0 "A" [] [], .call 1 "B" [] [], .ret 1 .unit [], .ret 0 .unit []] := by
-  let σ0 : PionState := ⟨∅, [], [], nestedCbCodeTable⟩
+  let σ0 : PionState := ⟨∅, [], [], nestedCbCodeTable, 0⟩
   let cbB : CallbackEntry := ⟨"cb::callB", [], fun _ _ => True, fun _ _ => True, false⟩
   let σ1 : PionState := { σ0 with callbacks := [cbB] }
   let σ2 : PionState := { σ1 with trace := [.call 0 "A" [] []] }
@@ -170,7 +179,7 @@ theorem nestedExtCallback_can_trace_ABBA :
   let kRetA : Val → Expr := fun _ => extRetE 0 [] (fun _ _ => True)
   let e1 : Expr := extE "A" []
   let e2 : Expr := (extWaitE).bind kRetA
-  let eWaitA_in : Expr := ITree.vis (E := PionE) .extWait (fun _ => (ITree.ret Val.unit).bind kRetA)
+  let eWaitA_in : Expr := ITree.vis (E := PionE) (.extWait 0) (fun _ => (ITree.ret Val.unit).bind kRetA)
   let kCbDone : Val → Expr := fun ret => ITree.vis (E := PionE) (.checkRet (fun _ _ => True) ret) (fun _ => eWaitA_in)
   let e3 : Expr := ((extE "B" []).bind fun _ => ITree.ret Val.unit).bind kCbDone
   let e4 : Expr := ((extWaitE).bind fun _ => extRetE 1 [] (fun _ _ => True)).bind (fun _ => (ITree.ret Val.unit).bind kCbDone)
@@ -194,23 +203,26 @@ theorem nestedExtCallback_can_trace_ABBA :
   have hstep2 : ([e1], σ1) -·->ₜₚ ([e2], σ2) := by
     refine ⟨[], ?_⟩
     have hprim : PionPrimStep (e1, σ1) [] (e2, σ2, []) := by
-      dsimp only [e1, e2, kRetA]; unfold extE
+      dsimp only [e1, e2, kRetA]; unfold extE extAtE
       exact PionPrimStep.extStart_step (fnName := "A") (args := []) (lend := [])
         (σ := σ1) (by simp) (Val.allLocsList_nil _) (fun _ hm => by cases hm)
     simpa using Language.Step.atomic hprim [] []
   have hstep3 : ([e2], σ2) -·->ₜₚ ([e3], σ2) := by
     refine ⟨[], ?_⟩
     have hprim : PionPrimStep (e2, σ2) [] (e3, σ2, []) := by
-      dsimp only [e2, e3, kCbDone, eWaitA_in]; unfold extWaitE; rw [itree_vis_bind]
-      exact PionPrimStep.extWait_cb_step (cb := cbB)
+      dsimp only [e2, e3, kCbDone, eWaitA_in]; unfold extWaitE extWaitAtE; rw [itree_vis_bind]
+      have h := PionPrimStep.extWait_cb_step (t := 0) (cb := cbB)
         (body := fun _ _ => (extE "B" []).bind fun _ => ITree.ret Val.unit) (cbArgs := [])
         (k := fun _ => (ITree.ret Val.unit).bind kRetA) (σ := σ2) (h' := ∅)
         (List.mem_cons_self ..) rfl trivial (Val.allLocsList_nil _) hrel0
+      have hst : ({ σ2 with heap := (∅ : PionMapF Cell) } : PionState) = σ2 := rfl
+      rw [hst, bindTid_zero] at h
+      exact h
     simpa using Language.Step.atomic hprim [] []
   have hstep4 : ([e3], σ2) -·->ₜₚ ([e4], σ3) := by
     refine ⟨[], ?_⟩
     have hprim : PionPrimStep (e3, σ2) [] (e4, σ3, []) := by
-      dsimp only [e3, e4]; rw [itree_bind_assoc]; unfold extE; rw [itree_vis_bind]
+      dsimp only [e3, e4]; rw [itree_bind_assoc]; unfold extE extAtE; rw [itree_vis_bind]
       have h := PionPrimStep.extStart_step (fnName := "B") (args := []) (lend := [])
         (k := fun cid => ((extWaitE).bind fun _ => extRetE cid [] (fun _ _ => True)).bind
           (fun _ => (ITree.ret Val.unit).bind kCbDone))
@@ -221,8 +233,8 @@ theorem nestedExtCallback_can_trace_ABBA :
   have hstep5 : ([e4], σ3) -·->ₜₚ ([e5], σ3) := by
     refine ⟨[], ?_⟩
     have hprim : PionPrimStep (e4, σ3) [] (e5, σ3, []) := by
-      dsimp only [e4]; rw [itree_bind_assoc]; unfold extWaitE; rw [itree_vis_bind]
-      have h := PionPrimStep.extWait_done_step
+      dsimp only [e4]; rw [itree_bind_assoc]; unfold extWaitE extWaitAtE; rw [itree_vis_bind]
+      have h := PionPrimStep.extWait_done_step (t := 0)
         (k := fun _ => (ITree.ret Val.unit).bind fun _ => e5) (σ := σ3)
       have heq : (ITree.ret (E := PionE) Val.unit).bind (fun _ => e5) = e5 := itree_ret_bind _ _
       rw [← heq]; exact h
@@ -249,7 +261,7 @@ theorem nestedExtCallback_can_trace_ABBA :
     refine ⟨[], ?_⟩
     have hprim : PionPrimStep (eWaitA_in, σ4) [] (e7, σ4, []) := by
       dsimp only [eWaitA_in]
-      have h := PionPrimStep.extWait_done_step
+      have h := PionPrimStep.extWait_done_step (t := 0)
         (k := fun _ => (ITree.ret Val.unit).bind kRetA) (σ := σ4)
       have heq : (ITree.ret (E := PionE) Val.unit).bind kRetA = e7 := itree_ret_bind _ _
       rw [← heq]; exact h
@@ -306,25 +318,25 @@ private theorem wp_extStart_fupd_one {hlc : HasLC} {GF : BundledGFunctors} [Pion
     (fnName : String) (args : List Val) (l : Loc) (m : LendMode) (sh : Val → Prop)
     (dq : DFrac) (v : Val) (k : CallId → Expr) (E1 E2 : CoPset) :
     allExposed ((Val.locsList args).filter (fun l' => !(l' ∈ [l]))) ∗
-    (lendPreRes ⟨l, m, sh, dq, v⟩ ∗ lendPreLocsExposed [l] ⟨l, m, sh, dq, v⟩) ∗
+    (lendPreRes (.unexposed l m sh dq v) ∗ lendPreLocsExposed [l] (.unexposed l m sh dq v)) ∗
     (|={E1, E2}=> ∃ t : Trace, ▷ traceIs t ∗
       (▷ ∀ lrcpts : List LendReceiptItem,
-        ⌜LendReceiptsMatchPre [⟨l, m, sh, dq, v⟩] lrcpts⌝ -∗
+        ⌜LendReceiptsMatchPre [.unexposed l m sh dq v] lrcpts⌝ -∗
         traceIs (t ++ [.call (nextCallId t) fnName args [v]]) -∗
         ([∗list] r ∈ lrcpts, lendReceiptRes r) ={E2, E1}=∗
         WP (k (nextCallId t)) @ s ; E1 {{ Φ }})) ⊢
       WP (ITree.vis (E := PionE) (.extStart fnName args [⟨l, m, sh⟩]) k) @ s ; E1 {{ Φ }} := by
-  let lp : LendPre := ⟨l, m, sh, dq, v⟩
+  let lp : LendPre := .unexposed l m sh dq v
   change _ ⊢ WP (ITree.vis (E := PionE) (.extStart fnName args ([lp].map LendPre.toSpec)) k) @ s ; E1 {{ Φ }}
   iintro ⟨#Hargs, ⟨Hlp, #HlpExp⟩, Hupd⟩
-  iapply wp_extStart_fupd fnName args [lp] k E1 E2 (by simp)
-  isplitr; · isimp only [List.map_cons, List.map_nil, lp]; iexact Hargs
+  iapply wp_extStart_fupd fnName args [lp] k E1 E2 (by simp [lp, LendPre.loc])
+  isplitr; · isimp only [List.map_cons, List.map_nil, lp, LendPre.loc]; iexact Hargs
   isplitl [Hlp]
   · iapply BigSepL.bigSepL_cons.mpr
     isplitl [Hlp]
-    · isimp only [List.map_cons, List.map_nil, lp]; iframe Hlp HlpExp
+    · isimp only [List.map_cons, List.map_nil, lp, LendPre.loc]; iframe Hlp HlpExp
     · iapply BigSepL.bigSepL_nil.mpr; itrivial
-  · isimp only [List.map_cons, List.map_nil, lp]; iexact Hupd
+  · isimp only [List.map_cons, List.map_nil, lp, LendPre.unexposedVals, List.filterMap_cons, List.filterMap_nil]; iexact Hupd
 
 /-- Iris verification of `nestedExtCallbackProg`: opens the shared trace invariant
     around atomic `extStart` and `extRet` in BOTH the outer `"A"` call and the
@@ -339,7 +351,7 @@ theorem nestedExtCallback_trace_wp {hlc : HasLC} {GF : BundledGFunctors} [PionGS
   have hCallB : PionGS.ct (hlc := hlc) (GF := GF) "cb::callB" =
       some (fun _ _ => (extE "B" []).bind fun _ => ITree.ret .unit) :=
     hExt "cb::callB" _ rfl
-  have hsat : ExtRetSatisfiable [] (fun _ _ => True) :=
+  have hsat : ∀ unexp, ExtRetSatisfiable [] (fun _ _ => True) unexp := fun _ =>
     extRetSatisfiable_const (by simp) (fun _ hm => by cases hm) ⟨.unit, fun _ => trivial, rfl⟩
   iintro ⟨Htr, Hnocb⟩
   imod token_alloc with ⟨%γPre, HγPre⟩
@@ -365,7 +377,7 @@ theorem nestedExtCallback_trace_wp {hlc : HasLC} {GF : BundledGFunctors} [PionGS
   isplitr
   · iintro !> %cbArgs %expRel _ _ _ Hpre
     iapply wp_bind (K := fun e : Expr => e.bind fun _ => ITree.ret .unit)
-    unfold extE
+    isimp only [extE_def "B"]
     iapply wp_extStart_fupd_nil "B" _ ⊤ (⊤ \ ↑nestedTraceN)
     isplitr; · isimp only [Val.locsList, List.filter_nil]; iapply allExposed_nil; itrivial
     isplitr; · iapply BigSepL.bigSepL_nil.mpr; itrivial
@@ -403,7 +415,7 @@ theorem nestedExtCallback_trace_wp {hlc : HasLC} {GF : BundledGFunctors} [PionGS
         icases Hph2 with (⟨>Hpre2, _⟩ | ⟨>Hpost2, >%hAin2⟩)
         · icombine Hpre' Hpre2 gives %⟨⟩
         · imodintro
-          iapply wp_extRet (nextCallId t1) [] lrcpts (fun _ _ => True) t2 (by simp) hmatch.toSpecs hsat
+          iapply wp_extRet (nextCallId t1) [] lrcpts (fun _ _ => True) t2 (by simp) hmatch.toSpecs (hsat _)
           isplitl [Htr2]; · inext; iexact Htr2
           isplitl [Hlrcpts]; · iexact Hlrcpts
           iintro !> %ret %lentOut %_ %_ _ _ _ _ _ _ Htr2'
@@ -426,7 +438,7 @@ theorem nestedExtCallback_trace_wp {hlc : HasLC} {GF : BundledGFunctors} [PionGS
           isimp only [Val.locs_unit]; iapply allExposed_nil; itrivial
   · iintro !>
     isimp only [ofVal_bind]
-    unfold extE
+    isimp only [extE_def "A"]
     iapply wp_extStart_fupd_nil "A" _ ⊤ (⊤ \ ↑nestedTraceN)
     isplitr; · isimp only [Val.locsList, List.filter_nil]; iapply allExposed_nil; itrivial
     isplitr; · iapply BigSepL.bigSepL_nil.mpr; itrivial
@@ -463,7 +475,7 @@ theorem nestedExtCallback_trace_wp {hlc : HasLC} {GF : BundledGFunctors} [PionGS
         icases Hph2 with (⟨>Hpre2, _⟩ | ⟨>Hpost2, >%hAin2⟩)
         · icombine Hpre' Hpre2 gives %⟨⟩
         · imodintro
-          iapply wp_extRet 0 [] lrcpts (fun _ _ => True) t2 (by simp) hmatch.toSpecs hsat
+          iapply wp_extRet 0 [] lrcpts (fun _ _ => True) t2 (by simp) hmatch.toSpecs (hsat _)
           isplitl [Htr2]; · inext; iexact Htr2
           isplitl [Hlrcpts]; · iexact Hlrcpts
           iintro !> %ret %lentOut %_ %_ _ _ _ _ _ _ Htr2'
@@ -487,7 +499,7 @@ theorem nestedExtCallback_trace_wp {hlc : HasLC} {GF : BundledGFunctors} [PionGS
     `.abort`, and every nested `"B"` call happens strictly after `.call 0 "A" [] []`. -/
 theorem nestedExtCallback_trace_adequate (ct : CodeTable) (hExt : nestedCbCodeTable.Extends ct)
     {t2 : List Expr} {σ₂ : PionState}
-    (hsteps : ([nestedExtCallbackProg], ⟨∅, [], [], ct⟩) -·->ₜₚ* (t2, σ₂)) :
+    (hsteps : ([nestedExtCallbackProg], ⟨∅, [], [], ct, 0⟩) -·->ₜₚ* (t2, σ₂)) :
     (∀ e2 ∈ t2, PrimStep.NotStuck (e2, σ₂)) ∧ NestedABTraceOk σ₂.trace :=
   pion_trace_invariant_adequacy (GF := PionS) nestedExtCallbackProg [] ct NestedABTraceOk
     (fun hct => nestedExtCallback_trace_wp (hct.symm ▸ hExt)) hsteps
@@ -524,10 +536,10 @@ def callbackMutatesUnexposed : Expr :=
     mutating the unexposed counter `c` from `1` to `2`, so the program returns `2`. -/
 theorem callbackMutatesUnexposed_can_return_2 :
     ∃ σ₂ : PionState,
-      ([callbackMutatesUnexposed], ⟨∅, [], [], cbCodeTable⟩) -·->ₜₚ*
+      ([callbackMutatesUnexposed], ⟨∅, [], [], cbCodeTable, 0⟩) -·->ₜₚ*
         ([ITree.ret (.bits 32 2#32)], σ₂) := by
-  let σ0 : PionState := ⟨∅, [], [], cbCodeTable⟩
-  let c1 : Cell := Cell.mk (.bits 32 1#32) .idle false (fun _ => True)
+  let σ0 : PionState := ⟨∅, [], [], cbCodeTable, 0⟩
+  let c1 : Cell := Cell.mk (.bits 32 1#32) .idle false (fun _ _ => True)
   let cWr : Cell := { c1 with lock := .writing }
   let c2 : Cell := { c1 with val := .bits 32 2#32, lock := .idle }
   let c2Rd : Cell := { c2 with lock := .reading 0 }
@@ -551,7 +563,7 @@ theorem callbackMutatesUnexposed_can_return_2 :
     (extE "c_invoke_cb" []).bind kExt
   let e2 : Expr := (extE "c_invoke_cb" []).bind kExt
   let e3 : Expr := ((extWaitE).bind fun _ => extRetE 0 [] (fun _ _ => True)).bind kExt
-  let eWaitIn : Expr := ITree.vis (E := PionE) .extWait (fun _ => (ITree.ret Val.unit).bind kRet0)
+  let eWaitIn : Expr := ITree.vis (E := PionE) (.extWait 0) (fun _ => (ITree.ret Val.unit).bind kRet0)
   let kCbCheck : Val → Expr := fun ret => ITree.vis (E := PionE) (.checkRet (fun _ _ => True) ret) (fun _ => eWaitIn)
   let e4 : Expr := (writeE 0 (.bits 32 2#32)).bind kCbCheck
   let e5 : Expr := (ITree.vis (E := PionE) (.writeFinish 0 (.bits 32 2#32)) (fun _ => ITree.ret Val.unit)).bind kCbCheck
@@ -601,7 +613,7 @@ theorem callbackMutatesUnexposed_can_return_2 :
   have hstep3 : ([e2], σ2) -·->ₜₚ ([e3], σ3) := by
     refine ⟨[], ?_⟩
     have hprim : PionPrimStep (e2, σ2) [] (e3, σ3, []) := by
-      dsimp only [e2, e3]; unfold extE; rw [itree_vis_bind]
+      dsimp only [e2, e3]; unfold extE extAtE; rw [itree_vis_bind]
       exact PionPrimStep.extStart_step (fnName := "c_invoke_cb") (args := []) (lend := [])
         (k := fun cid => ((extWaitE).bind fun _ => extRetE cid [] (fun _ _ => True)).bind kExt)
         (σ := σ2) (by simp) (Val.allLocsList_nil _) (fun _ hm => by cases hm)
@@ -610,11 +622,14 @@ theorem callbackMutatesUnexposed_can_return_2 :
     refine ⟨[], ?_⟩
     have hprim : PionPrimStep (e3, σ3) [] (e4, σ3, []) := by
       dsimp only [e3, e4, kCbCheck, eWaitIn, kRet0]
-      rw [itree_bind_assoc]; unfold extWaitE; rw [itree_vis_bind]
-      exact PionPrimStep.extWait_cb_step (cb := cb)
+      rw [itree_bind_assoc]; unfold extWaitE extWaitAtE; rw [itree_vis_bind]
+      have h := PionPrimStep.extWait_cb_step (t := 0) (cb := cb)
         (body := fun env _ => match env with | [.loc c] => writeE c (.bits 32 2#32) | _ => ubE .typeError)
         (cbArgs := []) (k := fun _ => (ITree.ret Val.unit).bind fun _ => (extRetE 0 [] (fun _ _ => True)).bind kExt)
         (σ := σ3) (h' := h1) (List.mem_cons_self ..) rfl trivial (Val.allLocsList_nil _) hrel1
+      have hst : ({ σ3 with heap := h1 } : PionState) = σ3 := rfl
+      rw [hst, bindTid_zero] at h
+      exact h
     simpa using Language.Step.atomic hprim [] []
   have hstep5 : ([e4], σ3) -·->ₜₚ ([e5], σ4) := by
     refine ⟨[], ?_⟩
@@ -645,7 +660,7 @@ theorem callbackMutatesUnexposed_can_return_2 :
     refine ⟨[], ?_⟩
     have hprim : PionPrimStep (eWaitIn, σ5) [] (e7, σ5, []) := by
       dsimp only [eWaitIn]
-      have h := PionPrimStep.extWait_done_step
+      have h := PionPrimStep.extWait_done_step (t := 0)
         (k := fun _ => (ITree.ret Val.unit).bind kRet0) (σ := σ5)
       have heq : (ITree.ret (E := PionE) Val.unit).bind kRet0 = e7 := itree_ret_bind _ _
       rw [← heq]; exact h
@@ -719,7 +734,7 @@ theorem syncCallbackUsesCallerResource_wp {hlc : HasLC} {GF : BundledGFunctors} 
             | _ => ubE .typeError
         | _ => ubE .typeError) :=
     hExt "cb::inc" _ rfl
-  have hsat : ExtRetSatisfiable [] (fun _ _ => True) :=
+  have hsat : ExtRetSatisfiable [] (fun _ _ => True) (fun l => l ∈ LendPre.unexposedLocs []) :=
     extRetSatisfiable_const (by simp) (fun _ hm => by cases hm) ⟨.unit, fun _ => trivial, rfl⟩
   iintro ⟨Htr, Hnocb⟩
   unfold syncCallbackUsesCallerResource
@@ -761,7 +776,7 @@ theorem syncCallbackUsesCallerResource_wp {hlc : HasLC} {GF : BundledGFunctors} 
     iapply wp_bind (K := fun e : Expr => e.bind fun _ => readE c)
     have hext := fun Φ => wp_ext_cb_fupd (hlc := hlc) (GF := GF) (s := .NotStuck) (Φ := Φ)
       cbResN P "c_foreach" [] (fun _ _ => True) [] ⊤ ⊤ (by simp) hsat
-    simp only [List.map_nil] at hext
+    simp only [List.map_nil, LendPre.unexposedVals, List.filterMap_nil] at hext
     iapply hext
     iframe Hreg
     isplitl [Hc]; · iexists 0#32; iexact Hc
@@ -786,7 +801,7 @@ theorem syncCallbackUsesCallerResource_wp {hlc : HasLC} {GF : BundledGFunctors} 
 
 /-- Iris-free adequacy for `syncCallbackUsesCallerResource`. -/
 theorem syncCallbackUsesCallerResource_adequate (ct : CodeTable) (hExt : cbCodeTable.Extends ct) :
-    adequate .NotStuck syncCallbackUsesCallerResource ⟨∅, [], [], ct⟩
+    adequate .NotStuck syncCallbackUsesCallerResource ⟨∅, [], [], ct, 0⟩
       (fun v _ => Codec.Matches Aeneas.Std.I32 v) :=
   pion_adequate (GF := PionS) syncCallbackUsesCallerResource [] ct (Codec.Matches Aeneas.Std.I32)
     fun hct => syncCallbackUsesCallerResource_wp (hct.symm ▸ hExt) []
@@ -799,7 +814,7 @@ def registerUnlinkedCbProg : Expr :=
 
 /-- In the empty code table (`fun _ => none`), `registerUnlinkedCbProg` has no step and is not a value. -/
 theorem registerUnlinkedCb_can_stick :
-    ¬ PrimStep.NotStuck (registerUnlinkedCbProg, ⟨∅, [], [], fun _ => none⟩) := by
+    ¬ PrimStep.NotStuck (registerUnlinkedCbProg, ⟨∅, [], [], fun _ => none, 0⟩) := by
   rintro (hval | ⟨κ, e', σ', efs, hstep⟩)
   · simp [registerUnlinkedCbProg, registerCbE, toVal_vis] at hval
   · generalize heq : registerUnlinkedCbProg = e at hstep
@@ -817,7 +832,7 @@ theorem registerUnlinkedCb_cannot_verify :
         @traceIs .hasLC PionS hGS [] ∗ @noCallbacks .hasLC PionS hGS ⊢
           iprop(WP registerUnlinkedCbProg @ Stuckness.NotStuck ; ⊤ {{ _v, True }})) := by
   intro hwp
-  have hns : PrimStep.NotStuck (registerUnlinkedCbProg, ⟨∅, [], [], fun _ => none⟩) :=
+  have hns : PrimStep.NotStuck (registerUnlinkedCbProg, ⟨∅, [], [], fun _ => none, 0⟩) :=
     pion_not_stuck_of_wp (GF := PionS) registerUnlinkedCbProg [] (fun _ => none)
       hwp FromMathlib.Relation.ReflTransGen.refl (List.mem_cons_self ..)
   exact registerUnlinkedCb_can_stick hns
@@ -845,7 +860,7 @@ def userdataCallbackProg : Expr :=
   (allocE (Codec.encode (⟨0#32⟩ : Aeneas.Std.I32))).bind fun vud =>
     match vud with
     | .loc ud =>
-      (exposeE ud (Codec.Matches Aeneas.Std.I32)).bind fun _ =>
+      (exposeE ud (predShape (Codec.Matches Aeneas.Std.I32))).bind fun _ =>
         (registerCbE "cb::inc_userdata" []
           (fun expRel args => args = [.loc ud] ∧ Codec.retOk (Ref Aeneas.Std.I32) expRel (.loc ud))
           (fun _ _ => True) false).bind fun _ =>
@@ -853,9 +868,9 @@ def userdataCallbackProg : Expr :=
             readE ud
     | _ => ubE .typeError
 
-/-- Iris proof: `exAcc ud (.own 1)` is handed through `P`; inside the callback,
-    `exposedSubOracle expRel` decodes `userdata` for reading while `wp_write_exposed`
-    checks the cell's real exposed shape `Codec.Matches I32` (never relaxed). -/
+/-- Iris proof: `∃ v0, ⌜Codec.Matches I32 v0⌝ ∗ exAcc ud (.own 1) v0` is handed through `P`;
+    inside the callback, `exposedSubOracle expRel` decodes `userdata` while `wp_write_exposed`
+    updates the snapshot to `n + 1` (checking exposure closure). -/
 theorem userdataCallback_wp {hlc : HasLC} {GF : BundledGFunctors} [PionGS hlc GF]
     (hExt : userdataCbCodeTable.Extends (PionGS.ct (hlc := hlc) (GF := GF))) (t0 : Trace) :
     (traceIs t0 ∗ noCallbacks : IProp GF) ⊢
@@ -868,14 +883,14 @@ theorem userdataCallback_wp {hlc : HasLC} {GF : BundledGFunctors} [PionGS hlc GF
             | none => ubE .typeError
         | _ => ubE .typeError) :=
     hExt "cb::inc_userdata" _ rfl
-  have hsat : ExtRetSatisfiable [] (fun _ _ => True) :=
+  have hsat : ExtRetSatisfiable [] (fun _ _ => True) (fun l => l ∈ LendPre.unexposedLocs []) :=
     extRetSatisfiable_const (by simp) (fun _ hm => by cases hm) ⟨.unit, fun _ => trivial, rfl⟩
   iintro ⟨Htr, Hnocb⟩
   unfold userdataCallbackProg
   iapply wp_bind (K := fun e : Expr => e.bind fun vud =>
     match vud with
     | .loc ud =>
-      (exposeE ud (Codec.Matches Aeneas.Std.I32)).bind fun _ =>
+      (exposeE ud (predShape (Codec.Matches Aeneas.Std.I32))).bind fun _ =>
         (registerCbE "cb::inc_userdata" []
           (fun expRel args => args = [.loc ud] ∧ Codec.retOk (Ref Aeneas.Std.I32) expRel (.loc ud))
           (fun _ _ => True) false).bind fun _ =>
@@ -891,16 +906,16 @@ theorem userdataCallback_wp {hlc : HasLC} {GF : BundledGFunctors} [PionGS hlc GF
       (fun _ _ => True) false).bind fun _ =>
       (extE "c_foreach_ud" [.loc ud]).bind fun _ =>
         readE ud)
-  iapply wp_expose ud (Codec.encode (⟨0#32⟩ : Aeneas.Std.I32)) (Codec.Matches Aeneas.Std.I32)
+  iapply wp_expose ud (Codec.encode (⟨0#32⟩ : Aeneas.Std.I32)) (predShape (Codec.Matches Aeneas.Std.I32))
   isplitl [Hud]; · inext; iexact Hud
-  isplitr; · ipureintro; exact Codec.matches_encode (⟨0#32⟩ : Aeneas.Std.I32)
+  isplitr; · ipureintro; exact predShape_isPreorder _
   isplitr
   · have hlocs : ((Codec.encode (⟨0#32⟩ : Aeneas.Std.I32)).locs).filter (fun l' => !(l' == ud)) = [] := rfl
     isimp only [hlocs]
     iapply allExposed_nil; itrivial
   iintro !> #HudExp HudAcc
   isimp only [ofVal_bind]
-  let P : IProp GF := exAcc ud (.own 1)
+  let P : IProp GF := iprop(∃ v0, ⌜Codec.Matches Aeneas.Std.I32 v0⌝ ∗ exAcc ud (.own 1) v0)
   imod cbRegistry_alloc userdataCbN P $$ Hnocb with #Hreg
   iapply wp_bind (K := fun e : Expr => e.bind fun _ =>
     (extE "c_foreach_ud" [.loc ud]).bind fun _ => readE ud)
@@ -909,32 +924,38 @@ theorem userdataCallback_wp {hlc : HasLC} {GF : BundledGFunctors} [PionGS hlc GF
     (fun _ _ => True) _ hInc
   iframe Hreg
   isplitr
-  · iintro !> %cbArgs %expRel %harg #Horacle _ Hacc
+  · iintro !> %cbArgs %expRel %harg #Horacle _ HaccP
     obtain ⟨rfl, l', hl', hexpRel⟩ := harg
     cases hl'
+    icases HaccP with ⟨%v0, %hv0, Hacc⟩
     isimp only [exposedSubOracle] at Horacle
-    icases Horacle $$ %ud %(Codec.Matches Aeneas.Std.I32) %hexpRel with ⟨%sh', %himp, #HudSub⟩
+    icases Horacle $$ %ud %(Codec.Matches Aeneas.Std.I32) %hexpRel with ⟨%sh', %v_snap, %⟨_, _⟩, #HudSub⟩
+    ihave %hshEq : ⌜predShape (Codec.Matches Aeneas.Std.I32) = sh'⌝ $$ [HudExp HudSub]
+    · iapply exposed_agree ud (predShape (Codec.Matches Aeneas.Std.I32)) sh'
+      iframe HudExp HudSub
+    subst hshEq
     iapply wp_bind (K := fun e : Expr => e.bind fun v =>
       match Codec.decode (α := Aeneas.Std.I32) v with
       | some n => writeE ud (Codec.encode (⟨n.bv + 1#32⟩ : Aeneas.Std.I32))
       | none => ubE .typeError)
-    iapply wp_read_exposed ud (.own 1) sh'
-    iframe HudSub
-    isplitl [Hacc]; · inext; iexact Hacc
-    iintro !> %v %hsh'v _ Hacc
-    isimp only [ofVal_bind]
-    obtain ⟨n, hdec⟩ := Codec.decode_of_matches (himp v hsh'v)
-    rw [hdec]
-    iapply wp_write_exposed ud (Codec.Matches Aeneas.Std.I32) (Codec.encode (⟨n.bv + 1#32⟩ : Aeneas.Std.I32))
+    iapply wp_read_exposed ud (.own 1) v0 (predShape (Codec.Matches Aeneas.Std.I32))
     iframe HudExp
     isplitl [Hacc]; · inext; iexact Hacc
-    isplitr; · ipureintro; exact Codec.matches_encode (⟨n.bv + 1#32⟩ : Aeneas.Std.I32)
+    iintro !> %v %hshv _ Hacc
+    isimp only [ofVal_bind]
+    obtain ⟨n, hdec⟩ := Codec.decode_of_matches (predShape_apply hv0 hshv)
+    rw [hdec]
+    iapply wp_write_exposed ud v0 (Codec.encode (⟨n.bv + 1#32⟩ : Aeneas.Std.I32))
+    isplitl [Hacc]; · inext; iexact Hacc
     isplitr
     · have hlocs : (Codec.encode (⟨n.bv + 1#32⟩ : Aeneas.Std.I32)).locs = [] := rfl
       isimp only [hlocs]
       iapply allExposed_nil; itrivial
     iintro !> Hacc'
-    iframe Hacc'
+    isplitl [Hacc']
+    · iexists (Codec.encode (⟨n.bv + 1#32⟩ : Aeneas.Std.I32))
+      isplitr; · ipureintro; exact Codec.matches_encode (⟨n.bv + 1#32⟩ : Aeneas.Std.I32)
+      iexact Hacc'
     iapply cbRetPost_const (fun _ => trivial)
     isimp only [Val.locs_unit]; iapply allExposed_nil; itrivial
   · iintro !>
@@ -942,17 +963,20 @@ theorem userdataCallback_wp {hlc : HasLC} {GF : BundledGFunctors} [PionGS hlc GF
     iapply wp_bind (K := fun e : Expr => e.bind fun _ => readE ud)
     have hext := fun Φ => wp_ext_cb_fupd (hlc := hlc) (GF := GF) (s := .NotStuck) (Φ := Φ)
       userdataCbN P "c_foreach_ud" [.loc ud] (fun _ _ => True) [] ⊤ ⊤ (by simp) hsat
-    simp only [List.map_nil] at hext
+    simp only [List.map_nil, LendPre.unexposedVals, List.filterMap_nil] at hext
     iapply hext
     iframe Hreg
-    isplitl [HudAcc]; · iexact HudAcc
+    isplitl [HudAcc]
+    · iexists (Codec.encode (⟨0#32⟩ : Aeneas.Std.I32))
+      isplitr; · ipureintro; exact Codec.matches_encode (⟨0#32⟩ : Aeneas.Std.I32)
+      iexact HudAcc
     isplitr
     · have hfilt : (Val.locsList [.loc ud]).filter (fun l => !(l ∈ ([] : List Loc))) = [ud] := rfl
       isimp only [hfilt]
       unfold allExposed
       iapply BigSepL.bigSepL_cons.mpr
       isplitr
-      · iexists (Codec.Matches Aeneas.Std.I32); iexact HudExp
+      · iexists (predShape (Codec.Matches Aeneas.Std.I32)); iexact HudExp
       · iapply BigSepL.bigSepL_nil.mpr; itrivial
     isplitr; · iapply BigSepL.bigSepL_nil.mpr; itrivial
     · imodintro
@@ -962,18 +986,19 @@ theorem userdataCallback_wp {hlc : HasLC} {GF : BundledGFunctors} [PionGS hlc GF
       imodintro; imodintro
       iexists (t0 ++ [.call (nextCallId t0) "c_foreach_ud" [.loc ud] []])
       isplitl [Htr1]; · inext; iexact Htr1
-      iintro %_ %_ %_ %_ %_ _ _ _ _ _ _ _ HaccFinal _
+      iintro %_ %_ %_ %_ %_ _ _ _ _ _ _ _ HaccFinalP _
       imodintro
       isimp only [ofVal_bind]
-      iapply wp_read_exposed ud (.own 1) (Codec.Matches Aeneas.Std.I32)
+      icases HaccFinalP with ⟨%vFinal0, %hvFinal0, HaccFinal⟩
+      iapply wp_read_exposed ud (.own 1) vFinal0 (predShape (Codec.Matches Aeneas.Std.I32))
       iframe HudExp
       isplitl [HaccFinal]; · inext; iexact HaccFinal
-      iintro !> %vFinal %hmatch _ _
-      ipureintro; exact hmatch
+      iintro !> %vFinal %hshFinal _ _
+      ipureintro; exact predShape_apply hvFinal0 hshFinal
 
 /-- Iris-free adequacy for `userdataCallbackProg` (`NotStuck`). -/
 theorem userdataCallback_adequate (ct : CodeTable) (hExt : userdataCbCodeTable.Extends ct) :
-    adequate .NotStuck userdataCallbackProg ⟨∅, [], [], ct⟩
+    adequate .NotStuck userdataCallbackProg ⟨∅, [], [], ct, 0⟩
       (fun v _ => Codec.Matches Aeneas.Std.I32 v) :=
   pion_adequate (GF := PionS) userdataCallbackProg [] ct (Codec.Matches Aeneas.Std.I32)
     fun hct => userdataCallback_wp (hct.symm ▸ hExt) []
@@ -1139,7 +1164,7 @@ theorem appendLog_trace_wp {hlc : HasLC} {GF : BundledGFunctors} [PionGS hlc GF]
         ∃ (N : Namespace) (R : Trace → IProp GF),
           inv N (iprop(∃ t : Trace, traceIs t ∗ ⌜AppendLogTraceOk t⌝ ∗ R t)) ∗
           WP (appendLogProg req) @ Stuckness.NotStuck ; ⊤ {{ _v, True }} := by
-  have hsatFsync : ExtRetSatisfiable [] (Codec.retOk Bool) :=
+  have hsatFsync : ∀ unexp, ExtRetSatisfiable [] (Codec.retOk Bool) unexp := fun _ =>
     extRetSatisfiable_const (by simp) (fun _ hm => by cases hm) ⟨.bool true, fun _ => rfl, rfl⟩
   iintro ⟨Htr, Hnocb⟩
   imod token_alloc with ⟨%γ0, Hγ0⟩
@@ -1181,11 +1206,11 @@ theorem appendLog_trace_wp {hlc : HasLC} {GF : BundledGFunctors} [PionGS hlc GF]
   iintro !> %buf Hbuf
   isimp only [ofVal_bind]
   let spec : LendSpec := ⟨buf, .readOnly, Codec.Matches (List Aeneas.Std.U8)⟩
-  have hsatWrite : ExtRetSatisfiable [spec] (Codec.retOk Aeneas.Std.U64) :=
+  have hsatWrite : ∀ unexp, ExtRetSatisfiable [spec] (Codec.retOk Aeneas.Std.U64) unexp := fun _ =>
     extRetSatisfiable_const (by simp [spec])
       (fun s hs hm => by simp only [List.mem_singleton] at hs; subst hs; cases hm)
       ⟨Codec.encode (⟨0#64⟩ : Aeneas.Std.U64), fun _ => rfl, rfl⟩
-  have hsatSend : ExtRetSatisfiable [spec] (fun _ _ => True) :=
+  have hsatSend : ∀ unexp, ExtRetSatisfiable [spec] (fun _ _ => True) unexp := fun _ =>
     extRetSatisfiable_const (by simp [spec])
       (fun s hs hm => by simp only [List.mem_singleton] at hs; subst hs; cases hm)
       ⟨.unit, fun _ => trivial, rfl⟩
@@ -1249,7 +1274,7 @@ theorem appendLog_trace_wp {hlc : HasLC} {GF : BundledGFunctors} [PionGS hlc GF]
       icases Hph1 with (⟨>H0', _⟩ | ⟨>H1, >%⟨hlen1, hcid1, argsW1, hW1⟩⟩ | ⟨>H1r', _⟩ | ⟨>H2', _⟩ | ⟨>H3', _⟩)
       · icombine H0 H0' gives %⟨⟩
       · imodintro
-        iapply wp_extRet 0 [spec] lrcptsW (Codec.retOk Aeneas.Std.U64) t1 (by simp [spec]) hmatchW.toSpecs hsatWrite
+        iapply wp_extRet 0 [spec] lrcptsW (Codec.retOk Aeneas.Std.U64) t1 (by simp [spec]) hmatchW.toSpecs (hsatWrite _)
         isplitl [Htr1]; · inext; iexact Htr1
         isplitl [HlrcptsW]; · iexact HlrcptsW
         iintro !> %retW %lentOutW %_ %_ %hlenW %hretW _ _ _ HpostW Htr1'
@@ -1285,19 +1310,19 @@ theorem appendLog_trace_wp {hlc : HasLC} {GF : BundledGFunctors} [PionGS hlc GF]
           cases hmatchW with
           | @cons _ rW _ rcptsW' hsrW hnilW =>
             cases hnilW
-            cases lentOutW with
-            | nil => simp at hlenW
-            | cons vW tlW =>
-              cases tlW with
-              | cons _ _ => simp at hlenW
-              | nil =>
-                cases rW with
-                | write _ _ _ => cases hsrW.2.1
-                | read ridW lW dqW vR =>
+            cases rW with
+            | write _ _ _ => cases hsrW.2.1
+            | exposed _ _ => cases hsrW
+            | read ridW lW dqW vR =>
+              cases lentOutW with
+              | nil => simp [List.filter, LendReceiptItem.isUnexposed] at hlenW
+              | cons vW tlW =>
+                cases tlW with
+                | cons _ _ => simp [List.filter, LendReceiptItem.isUnexposed] at hlenW
+                | nil =>
                   obtain ⟨hlW, _, hdqW, hvW⟩ := hsrW
-                  dsimp only at hlW hdqW hvW
                   subst hlW hdqW hvW
-                  isimp only [List.zip_cons_cons] at HpostW
+                  isimp only [List.filter_cons, LendReceiptItem.isUnexposed, ↓reduceIte, List.filter_nil, List.zip_cons_cons] at HpostW
                   icases BigSepL.bigSepL_cons.mp $$ HpostW with ⟨HpostW0, _⟩
                   isimp only [lendPostResAt] at HpostW0
                   icases HpostW0 with ⟨_, Hbuf⟩
@@ -1352,7 +1377,7 @@ theorem appendLog_trace_wp {hlc : HasLC} {GF : BundledGFunctors} [PionGS hlc GF]
                       · icombine H1 H1' gives %⟨⟩
                       · icombine H1r H1r' gives %⟨⟩
                       · imodintro
-                        iapply wp_extRet 1 [] lrcptsF (Codec.retOk Bool) t3 (by simp) hmatchF.toSpecs hsatFsync
+                        iapply wp_extRet 1 [] lrcptsF (Codec.retOk Bool) t3 (by simp) hmatchF.toSpecs (hsatFsync _)
                         isplitl [Htr3]; · inext; iexact Htr3
                         isplitl [HlrcptsF]; · iexact HlrcptsF
                         iintro !> %vok %lentOutF %_ %_ %hlenF %hretF _ _ _ _ Htr3'
@@ -1361,7 +1386,9 @@ theorem appendLog_trace_wp {hlc : HasLC} {GF : BundledGFunctors} [PionGS hlc GF]
                           cases vok with
                           | bool b => simp [Codec.decode] at hdecOk; subst hdecOk; rfl
                           | _ => simp [Codec.decode] at hdecOk
-                        have hlentF_nil : lentOutF = [] := List.eq_nil_of_length_eq_zero (by simpa using hlenF)
+                        have hlentF_nil : lentOutF = [] := by
+                          cases hmatchF
+                          exact List.eq_nil_of_length_eq_zero (by simpa [List.filter] using hlenF)
                         subst hvok_eq hlentF_nil
                         cases okBool with
                         | false =>
@@ -1453,7 +1480,7 @@ theorem appendLog_trace_wp {hlc : HasLC} {GF : BundledGFunctors} [PionGS hlc GF]
                               · icombine H1r H1r' gives %⟨⟩
                               · icombine H2 H2' gives %⟨⟩
                               · imodintro
-                                iapply wp_extRet (nextCallId t4) [spec] lrcptsS (fun _ _ => True) t5 (by simp [spec]) hmatchS.toSpecs hsatSend
+                                iapply wp_extRet (nextCallId t4) [spec] lrcptsS (fun _ _ => True) t5 (by simp [spec]) hmatchS.toSpecs (hsatSend _)
                                 isplitl [Htr5]; · inext; iexact Htr5
                                 isplitl [HlrcptsS]; · iexact HlrcptsS
                                 iintro !> %retS %lentOutS %_ %_ _ _ _ _ _ _ Htr5'
@@ -1506,7 +1533,7 @@ theorem appendLog_trace_wp {hlc : HasLC} {GF : BundledGFunctors} [PionGS hlc GF]
     followed by a successful `"fsync"`. -/
 theorem appendLog_trace_adequate (req : List Aeneas.Std.U8) (ct : CodeTable)
     {t2 : List Expr} {σ₂ : PionState}
-    (hsteps : ([appendLogProg req], ⟨∅, [], [], ct⟩) -·->ₜₚ* (t2, σ₂)) :
+    (hsteps : ([appendLogProg req], ⟨∅, [], [], ct, 0⟩) -·->ₜₚ* (t2, σ₂)) :
     (∀ e2 ∈ t2, PrimStep.NotStuck (e2, σ₂)) ∧ AppendLogTraceOk σ₂.trace :=
   pion_trace_invariant_adequacy (GF := PionS) (appendLogProg req) [] ct AppendLogTraceOk
     (fun _ => appendLog_trace_wp req) hsteps
@@ -1527,15 +1554,15 @@ def anyThreadInterleaveProg : Expr :=
     while neither invocation has returned, producing two adjacent `.call` events. -/
 theorem anyThreadCallback_can_interleave :
     ∃ (t2 : List Expr) (σ₂ : PionState),
-      ([anyThreadInterleaveProg], ⟨∅, [], [], anyThreadInterleaveCodeTable⟩) -·->ₜₚ* (t2, σ₂) ∧
+      ([anyThreadInterleaveProg], ⟨∅, [], [], anyThreadInterleaveCodeTable, 0⟩) -·->ₜₚ* (t2, σ₂) ∧
       σ₂.trace = [.call 0 "cb_work" [] [], .call 1 "cb_work" [] []] := by
-  let σ0 : PionState := ⟨∅, [], [], anyThreadInterleaveCodeTable⟩
+  let σ0 : PionState := ⟨∅, [], [], anyThreadInterleaveCodeTable, 0⟩
   let σ1 : PionState := { σ0 with trace := [.call 0 "cb_work" [] []] }
   let σ2 : PionState := { σ0 with trace := [.call 0 "cb_work" [] [], .call 1 "cb_work" [] []] }
   let eDrv : Expr := extDriverE anyThreadInterleaveCb
-  let eCb : Expr := (extE "cb_work" []).bind fun ret => checkRetE (fun _ v => v = .unit) ret
+  let eCb : Expr := (extAtE 1 "cb_work" []).bind fun ret => checkRetE (fun _ v => v = .unit) ret
   let eCbMid (cid : CallId) : Expr :=
-    ((extWaitE).bind fun _ => extRetE cid [] (fun _ _ => True)).bind
+    ((extWaitAtE 1).bind fun _ => extRetE cid [] (fun _ _ => True)).bind
       fun ret => checkRetE (fun _ v => v = .unit) ret
   have hrel0 : ExtHeapRel (∅ : PionMapF Cell) ∅ :=
     ExtHeapRel.refl_of_wellExposed (fun l _ hg _ => by rw [LawfulPartialMap.get?_empty] at hg; cases hg)
@@ -1548,25 +1575,29 @@ theorem anyThreadCallback_can_interleave :
   have hstep2 : ([ITree.ret Val.unit, eDrv], σ0) -·->ₜₚ ([ITree.ret Val.unit, eDrv, eCb], σ0) := by
     refine ⟨[], ?_⟩
     have hprim := PionPrimStep.extCbLoop_call_step (cb := anyThreadInterleaveCb)
-      (body := fun _ _ => extE "cb_work" []) (cbArgs := [])
+      (body := fun _ _ => extE "cb_work" []) (cbArgs := []) (cTid := 1) (hcOdd := rfl)
       (k := PEmpty.elim) (σ := σ0) (h' := ∅) rfl rfl (by intro l hl; cases hl) hrel0
+    have hst : ({ σ0 with heap := (∅ : PionMapF Cell) } : PionState) = σ0 := rfl
+    rw [hst, bindTid_extE] at hprim
     simpa [eDrv, extDriverE, anyThreadInterleaveCb, eCb] using
       Language.Step.atomic hprim [ITree.ret Val.unit] []
   have hstep3 : ([ITree.ret Val.unit, eDrv, eCb], σ0) -·->ₜₚ
       ([ITree.ret Val.unit, eDrv, eCb, eCb], σ0) := by
     refine ⟨[], ?_⟩
     have hprim := PionPrimStep.extCbLoop_call_step (cb := anyThreadInterleaveCb)
-      (body := fun _ _ => extE "cb_work" []) (cbArgs := [])
+      (body := fun _ _ => extE "cb_work" []) (cbArgs := []) (cTid := 1) (hcOdd := rfl)
       (k := PEmpty.elim) (σ := σ0) (h' := ∅) rfl rfl (by intro l hl; cases hl) hrel0
+    have hst : ({ σ0 with heap := (∅ : PionMapF Cell) } : PionState) = σ0 := rfl
+    rw [hst, bindTid_extE] at hprim
     simpa [eDrv, extDriverE, anyThreadInterleaveCb, eCb] using
       Language.Step.atomic hprim [ITree.ret Val.unit] [eCb]
   have hstep4 : ([ITree.ret Val.unit, eDrv, eCb, eCb], σ0) -·->ₜₚ
       ([ITree.ret Val.unit, eDrv, eCbMid 0, eCb], σ1) := by
     refine ⟨[], ?_⟩
-    have hprim0 : PionPrimStep (extE "cb_work" [], σ0) []
-        ((extWaitE).bind fun _ => extRetE 0 [] (fun _ _ => True), σ1, []) := by
+    have hprim0 : PionPrimStep (extAtE 1 "cb_work" [], σ0) []
+        ((extWaitAtE 1).bind fun _ => extRetE 0 [] (fun _ _ => True), σ1, []) := by
       have h := PionPrimStep.extStart_step (fnName := "cb_work") (args := []) (lend := [])
-        (k := fun cid => (extWaitE).bind fun _ => extRetE cid [] (fun _ _ => True))
+        (k := fun cid => (extWaitAtE 1).bind fun _ => extRetE cid [] (fun _ _ => True))
         (σ := σ0) List.nodup_nil (by intro l hl; cases hl) (by intro s hs; cases hs)
       have hst : ({ σ0 with
           heap := acquireLend σ0.heap []
@@ -1581,10 +1612,10 @@ theorem anyThreadCallback_can_interleave :
   have hstep5 : ([ITree.ret Val.unit, eDrv, eCbMid 0, eCb], σ1) -·->ₜₚ
       ([ITree.ret Val.unit, eDrv, eCbMid 0, eCbMid 1], σ2) := by
     refine ⟨[], ?_⟩
-    have hprim0 : PionPrimStep (extE "cb_work" [], σ1) []
-        ((extWaitE).bind fun _ => extRetE 1 [] (fun _ _ => True), σ2, []) := by
+    have hprim0 : PionPrimStep (extAtE 1 "cb_work" [], σ1) []
+        ((extWaitAtE 1).bind fun _ => extRetE 1 [] (fun _ _ => True), σ2, []) := by
       have h := PionPrimStep.extStart_step (fnName := "cb_work") (args := []) (lend := [])
-        (k := fun cid => (extWaitE).bind fun _ => extRetE cid [] (fun _ _ => True))
+        (k := fun cid => (extWaitAtE 1).bind fun _ => extRetE cid [] (fun _ _ => True))
         (σ := σ1) List.nodup_nil (by intro l hl; cases hl) (by intro s hs; cases hs)
       have hst : ({ σ1 with
           heap := acquireLend σ1.heap []
@@ -1615,9 +1646,9 @@ def extNoRetCbProg : Expr :=
     during its `extWaitE` window before entering `ITree.div`. -/
 theorem extNoRet_can_invoke_syncCallback :
     ∃ (σ₂ : PionState),
-      ([extNoRetCbProg], ⟨∅, [], [], extNoRetCbCodeTable⟩) -·->ₜₚ* ([ITree.div], σ₂) ∧
+      ([extNoRetCbProg], ⟨∅, [], [], extNoRetCbCodeTable, 0⟩) -·->ₜₚ* ([ITree.div], σ₂) ∧
       σ₂.trace = [.call 0 "exit" [] [], .call 1 "on_exit" [] [], .ret 1 .unit []] := by
-  let σ0 : PionState := ⟨∅, [], [], extNoRetCbCodeTable⟩
+  let σ0 : PionState := ⟨∅, [], [], extNoRetCbCodeTable, 0⟩
   let σ1 : PionState := { σ0 with callbacks := [extNoRetCbEntry] }
   let σ2 : PionState := { σ1 with trace := [.call 0 "exit" [] []] }
   let σ3 : PionState := { σ1 with trace := [.call 0 "exit" [] [], .call 1 "on_exit" [] []] }
@@ -1643,16 +1674,18 @@ theorem extNoRet_can_invoke_syncCallback :
     have hprim := PionPrimStep.extStart_step (fnName := "exit") (args := []) (lend := [])
       (k := fun _ => eWaitDiv) (σ := σ1)
       List.nodup_nil (by intro l hl; cases hl) (by intro s hs; cases hs)
-    simpa [extNoRetE, eWaitDiv, kDiv, σ0, σ1, σ2, acquireLend, lendVals, nextCallId, TraceEvent.callId?] using
+    simpa [extNoRetE, extNoRetAtE, eWaitDiv, kDiv, σ0, σ1, σ2, acquireLend, lendVals, nextCallId, TraceEvent.callId?] using
       Language.Step.atomic hprim [] []
   have hstep3 : ([eWaitDiv], σ2) -·->ₜₚ ([(extE "on_exit" []).bind kAfterCb], σ2) := by
     refine ⟨[], ?_⟩
     have hprim0 : PionPrimStep (extWaitE, σ2) []
         ((extE "on_exit" []).bind (fun ret =>
           ITree.vis (E := PionE) (.checkRet (fun _ v => v = .unit) ret) (fun _ => extWaitE)), σ2, []) := by
-      have h := PionPrimStep.extWait_cb_step (cb := extNoRetCbEntry)
+      have h := PionPrimStep.extWait_cb_step (t := 0) (cb := extNoRetCbEntry)
         (body := fun _ _ => extE "on_exit" []) (cbArgs := []) (k := fun _ => ITree.ret Val.unit)
         (σ := σ2) (h' := ∅) (List.mem_cons_self ..) rfl rfl (by intro l hl; cases hl) hrel0
+      have hst : ({ σ2 with heap := (∅ : PionMapF Cell) } : PionState) = σ2 := rfl
+      rw [hst, bindTid_zero] at h
       exact h
     have hprim := Language.Context.primStep_fill (K := fun e : Expr => e.bind kDiv) hprim0
     have hrew : ((extE "on_exit" []).bind fun ret =>
@@ -1679,16 +1712,16 @@ theorem extNoRet_can_invoke_syncCallback :
       rw [hst, hcid] at h
       exact h
     have hprim := Language.Context.primStep_fill (K := fun e : Expr => e.bind kAfterCb) hprim0
-    simpa using Language.Step.atomic hprim [] []
+    simpa [extE, extAtE] using Language.Step.atomic hprim [] []
   have hstep5 : ([((extWaitE).bind fun _ => extRetE 1 [] (fun _ _ => True)).bind kAfterCb], σ3) -·->ₜₚ
       ([(extRetE 1 [] (fun _ _ => True)).bind kAfterCb], σ3) := by
     refine ⟨[], ?_⟩
-    have hprim0 := PionPrimStep.extWait_done_step (k := fun _ => ITree.ret Val.unit) (σ := σ3)
+    have hprim0 := PionPrimStep.extWait_done_step (t := 0) (k := fun _ => ITree.ret Val.unit) (σ := σ3)
     have hprim1 := Language.Context.primStep_fill
       (K := fun e : Expr => e.bind fun _ => extRetE 1 [] (fun _ _ => True)) hprim0
     rw [itree_ret_bind] at hprim1
     have hprim := Language.Context.primStep_fill (K := fun e : Expr => e.bind kAfterCb) hprim1
-    simpa [extWaitE] using Language.Step.atomic hprim [] []
+    simpa [extWaitE, extWaitAtE] using Language.Step.atomic hprim [] []
   have hstep6 : ([(extRetE 1 [] (fun _ _ => True)).bind kAfterCb], σ3) -·->ₜₚ
       ([kAfterCb .unit], σ4) := by
     refine ⟨[], ?_⟩
@@ -1705,12 +1738,413 @@ theorem extNoRet_can_invoke_syncCallback :
     simpa [kAfterCb] using Language.Step.atomic hprim [] []
   have hstep8 : ([eWaitDiv], σ4) -·->ₜₚ ([ITree.div], σ4) := by
     refine ⟨[], ?_⟩
-    have hprim0 := PionPrimStep.extWait_done_step (k := fun _ => ITree.ret Val.unit) (σ := σ4)
+    have hprim0 := PionPrimStep.extWait_done_step (t := 0) (k := fun _ => ITree.ret Val.unit) (σ := σ4)
     have hprim := Language.Context.primStep_fill (K := fun e : Expr => e.bind kDiv) hprim0
     rw [itree_ret_bind] at hprim
-    simpa [eWaitDiv, extWaitE, kDiv] using Language.Step.atomic hprim [] []
+    simpa [eWaitDiv, extWaitE, extWaitAtE, kDiv] using Language.Step.atomic hprim [] []
   exact ⟨σ4,
     ((((((((FromMathlib.Relation.ReflTransGen.refl).tail hstep1).tail hstep2).tail hstep3).tail hstep4).tail hstep5).tail hstep6).tail hstep7).tail hstep8,
     rfl⟩
+
+/-! ## 9. Thread identity (`tid : Nat`) positive + negative witnesses (v7 Item 4) -/
+
+/-- Code table for thread-identity verification:
+    - `"tid::sync_cb"`: synchronous callback inheriting caller's thread ID (checks `tid = 0`),
+      sets the unexposed flag cell `c` to `1#32`.
+    - `"tid::worker"`: spawned worker verifying its own thread ID is non-zero even (`t % 2 = 0 ∧ t ≠ 0`).
+    - `"tid::any_cb"`: `#any_thread` callback verifying its own thread ID is odd (`t % 2 = 1`). -/
+def tidCodeTable : CodeTable
+  | "tid::sync_cb" => some fun env _ =>
+      match env with
+      | [.loc c] =>
+        tidM.bind fun t =>
+          if t == 0 then writeE c (.bits 32 1#32) else ubE .typeError
+      | _ => ubE .typeError
+  | "tid::worker" => some fun _ _ =>
+      tidM.bind fun t =>
+        if t % 2 == 0 && t != 0 then ITree.ret Val.unit else ubE .typeError
+  | "tid::any_cb" => some fun _ _ =>
+      tidM.bind fun t =>
+        if t % 2 == 1 then ITree.ret Val.unit else ubE .typeError
+  | _ => none
+
+def tidSyncCbN : Namespace := ndot nroot "tid_sync_cb"
+
+/-- Main allocates `c := 0`, registers sync callback `"tid::sync_cb"`, spawns two
+    workers `"tid::worker"`, calls `extE "tid_hook" []`, checks main `tidM == 0`,
+    and returns `true`. -/
+def tidMainSpawnSyncCbProg : Expr :=
+  (allocE (.bits 32 0#32)).bind fun vc =>
+    match vc with
+    | .loc c =>
+      (registerCbE "tid::sync_cb" [.loc c] (fun _ _ => True) (fun _ _ => True) false).bind fun _ =>
+        (spawnE "tid::worker" []).bind fun _ =>
+          (spawnE "tid::worker" []).bind fun _ =>
+            (extE "tid_hook" []).bind fun _ =>
+              tidM.bind fun t =>
+                if t == 0 then ITree.ret (.bool true) else ubE .typeError
+    | _ => ubE .typeError
+
+/-- Positive Iris proof covering main `tid = 0`, sync callback inheriting caller `tid = 0`,
+    and two spawned workers receiving fresh non-zero even `tid`s with `tidToken`. -/
+theorem tidMainSpawnSyncCb_wp {hlc : HasLC} {GF : BundledGFunctors} [PionGS hlc GF]
+    (hExt : tidCodeTable.Extends (PionGS.ct (hlc := hlc) (GF := GF))) (t0 : Trace) :
+    (traceIs t0 ∗ noCallbacks ∗ tidToken 0 : IProp GF) ⊢
+      WP tidMainSpawnSyncCbProg @ Stuckness.NotStuck ; ⊤ {{ v, ⌜v = Val.bool true⌝ }} := by
+  have hSyncCb := hExt "tid::sync_cb" _ rfl
+  have hWorker := hExt "tid::worker" _ rfl
+  have hsat : ExtRetSatisfiable [] (fun _ _ => True) (fun l => l ∈ LendPre.unexposedLocs []) :=
+    extRetSatisfiable_const (by simp) (fun _ hm => by cases hm) ⟨.unit, fun _ => trivial, rfl⟩
+  iintro ⟨Htr, Hnocb, _Htid0⟩
+  unfold tidMainSpawnSyncCbProg
+  iapply wp_bind (K := fun e : Expr => e.bind fun vc =>
+    match vc with
+    | .loc c =>
+      (registerCbE "tid::sync_cb" [.loc c] (fun _ _ => True) (fun _ _ => True) false).bind fun _ =>
+        (spawnE "tid::worker" []).bind fun _ =>
+          (spawnE "tid::worker" []).bind fun _ =>
+            (extE "tid_hook" []).bind fun _ =>
+              tidM.bind fun t =>
+                if t == 0 then ITree.ret (.bool true) else ubE .typeError
+    | _ => ubE .typeError)
+  iapply wp_alloc (.bits 32 0#32)
+  iintro !> %c Hc
+  isimp only [ofVal_bind]
+  let P : IProp GF := iprop(∃ n : BitVec 32, c ↦ .bits 32 n)
+  imod cbRegistry_alloc tidSyncCbN P $$ Hnocb with #Hreg
+  iapply wp_bind (K := fun e : Expr => e.bind fun _ =>
+    (spawnE "tid::worker" []).bind fun _ =>
+      (spawnE "tid::worker" []).bind fun _ =>
+        (extE "tid_hook" []).bind fun _ =>
+          tidM.bind fun t =>
+            if t == 0 then ITree.ret (.bool true) else ubE .typeError)
+  iapply wp_registerCb tidSyncCbN P "tid::sync_cb" [.loc c] (fun _ _ => True) (fun _ _ => True) _ hSyncCb
+  iframe Hreg
+  isplitr
+  · iintro !> %cbArgs %expRel _ _ _ HP
+    icases HP with ⟨%n, Hcn⟩
+    dsimp only
+    unfold tidM tidAtM
+    rw [itree_vis_bind]
+    iapply wp_tid 0
+    iintro !>
+    rw [itree_ret_bind]; simp only [beq_self_eq_true, ↓reduceIte]
+    iapply wp_write c (.bits 32 n) (.bits 32 1#32)
+    isplitl [Hcn]; · inext; iexact Hcn
+    iintro !> Hcn'
+    isplitl [Hcn']; · iexists 1#32; iexact Hcn'
+    iapply cbRetPost_const (fun _ => trivial)
+    isimp only [Val.locs_unit]; iapply allExposed_nil; itrivial
+  · iintro !>
+    isimp only [ofVal_bind]
+    -- Spawn worker 1
+    iapply wp_bind (K := fun e : Expr => e.bind fun _ =>
+      (spawnE "tid::worker" []).bind fun _ =>
+        (extE "tid_hook" []).bind fun _ =>
+          tidM.bind fun t =>
+            if t == 0 then ITree.ret (.bool true) else ubE .typeError)
+    iapply wp_spawn hWorker
+    isplitr
+    · inext; iintro %tc %⟨heven, hne⟩ _Htok
+      rw [bindTid_bind, bindTid_tidM]
+      unfold tidAtM
+      rw [itree_vis_bind]
+      iapply wp_tid tc
+      iintro !>
+      rw [itree_ret_bind]
+      have hcond : (tc % 2 == 0 && tc != 0) = true := by simp [heven, hne]
+      rw [hcond]; simp only [↓reduceIte, bindTid_ret]
+      iapply wp_value'; itrivial
+    iintro !>
+    isimp only [ofVal_bind]
+    -- Spawn worker 2
+    iapply wp_bind (K := fun e : Expr => e.bind fun _ =>
+      (extE "tid_hook" []).bind fun _ =>
+        tidM.bind fun t =>
+          if t == 0 then ITree.ret (.bool true) else ubE .typeError)
+    iapply wp_spawn hWorker
+    isplitr
+    · inext; iintro %tc %⟨heven, hne⟩ _Htok
+      rw [bindTid_bind, bindTid_tidM]
+      unfold tidAtM
+      rw [itree_vis_bind]
+      iapply wp_tid tc
+      iintro !>
+      rw [itree_ret_bind]
+      have hcond : (tc % 2 == 0 && tc != 0) = true := by simp [heven, hne]
+      rw [hcond]; simp only [↓reduceIte, bindTid_ret]
+      iapply wp_value'; itrivial
+    iintro !>
+    isimp only [ofVal_bind]
+    -- Call `extE "tid_hook" []`
+    iapply wp_bind (K := fun e : Expr => e.bind fun _ =>
+      tidM.bind fun t =>
+        if t == 0 then ITree.ret (.bool true) else ubE .typeError)
+    have hext := fun Φ => wp_ext_cb_fupd (hlc := hlc) (GF := GF) (s := .NotStuck) (Φ := Φ)
+      tidSyncCbN P "tid_hook" [] (fun _ _ => True) [] ⊤ ⊤ (by simp) hsat
+    simp only [List.map_nil, LendPre.unexposedVals, List.filterMap_nil] at hext
+    iapply hext
+    iframe Hreg
+    isplitl [Hc]; · iexists 0#32; iexact Hc
+    isplitr; · isimp only [Val.locsList, List.filter_nil]; iapply allExposed_nil; itrivial
+    isplitr; · iapply BigSepL.bigSepL_nil.mpr; itrivial
+    · imodintro
+      iexists t0
+      isplitl [Htr]; · inext; iexact Htr
+      iintro Htr1
+      imodintro; imodintro
+      iexists (t0 ++ [.call (nextCallId t0) "tid_hook" [] []])
+      isplitl [Htr1]; · inext; iexact Htr1
+      iintro %_ %_ %_ %_ %_ _ _ _ _ _ _ _ _ _
+      imodintro
+      isimp only [ofVal_bind]
+      unfold tidM tidAtM
+      rw [itree_vis_bind]
+      iapply wp_tid 0
+      iintro !>
+      rw [itree_ret_bind]; simp only [beq_self_eq_true, ↓reduceIte]
+      iapply wp_value'; ipureintro; rfl
+
+/-- Iris-free adequacy for `tidMainSpawnSyncCbProg` via `pion_adequate_tid`. -/
+theorem tidMainSpawnSyncCb_adequate (ct : CodeTable) (hExt : tidCodeTable.Extends ct) :
+    adequate .NotStuck tidMainSpawnSyncCbProg ⟨∅, [], [], ct, 0⟩ (fun v _ => v = Val.bool true) :=
+  pion_adequate_tid (GF := PionS) tidMainSpawnSyncCbProg [] ct (fun v => v = Val.bool true)
+    fun hct => tidMainSpawnSyncCb_wp (hct.symm ▸ hExt) []
+
+/-- `#any_thread` callback verifying its `tidM` is odd. -/
+def tidAnyThreadProg : Expr :=
+  registerCbE "tid::any_cb" [] (fun _ args => args = []) (fun _ v => v = .unit) true
+
+theorem tidAnyThread_wp {hlc : HasLC} {GF : BundledGFunctors} [PionGS hlc GF]
+    (hExt : tidCodeTable.Extends (PionGS.ct (hlc := hlc) (GF := GF))) (t0 : Trace) :
+    (traceIs t0 ∗ noCallbacks : IProp GF) ⊢
+      WP tidAnyThreadProg @ Stuckness.NotStuck ; ⊤ {{ v, ⌜v = Val.unit⌝ }} := by
+  have hAny := hExt "tid::any_cb" _ rfl
+  iintro _
+  unfold tidAnyThreadProg
+  iapply wp_registerCb_anyThread "tid::any_cb" [] (fun _ args => args = []) (fun _ v => v = .unit) _ hAny
+  isplitr
+  · iintro !> %cTid %cbArgs %expRel %hodd _ _ _
+    rw [bindTid_bind, bindTid_tidM]
+    unfold tidAtM
+    rw [itree_vis_bind]
+    iapply wp_tid cTid
+    iintro !>
+    rw [itree_ret_bind]
+    have hcond : (cTid % 2 == 1) = true := by simp [hodd]
+    rw [hcond]; simp only [↓reduceIte, bindTid_ret]
+    iapply wp_value'
+    iapply cbRetPost_const (retShape := fun _ v => v = Val.unit) (fun _ => rfl)
+    isimp only [Val.locs_unit]; iapply allExposed_nil; itrivial
+  · iintro !>; ipureintro; rfl
+
+theorem tidAnyThread_adequate (ct : CodeTable) (hExt : tidCodeTable.Extends ct) :
+    adequate .NotStuck tidAnyThreadProg ⟨∅, [], [], ct, 0⟩ (fun v _ => v = Val.unit) :=
+  pion_adequate (GF := PionS) tidAnyThreadProg [] ct (fun v => v = Val.unit)
+    fun hct => tidAnyThread_wp (hct.symm ▸ hExt) []
+
+/-- Bare owner-checked mutex lock/unlock callbacks sharing a cell `0` holding the
+    owning thread's `U64` tid (`0#64` = unlocked). -/
+def bareMutexLockOp (t : Nat) : Val → Option (Val × Val)
+  | .bits 64 0#64 => some (.bits 64 (BitVec.ofNat 64 t), Val.unit)
+  | _ => none
+
+def bareMutexUnlockOp (t : Nat) : Val → Option (Val × Val)
+  | .bits 64 owner => if owner == BitVec.ofNat 64 t then some (.bits 64 0#64, Val.unit) else none
+  | _ => none
+
+def bareMutexCodeTable : CodeTable
+  | "tid::bare_entry" => some fun env cbArgs =>
+      match env, cbArgs with
+      | [.loc lk], [.bool true] =>
+        tidM.bind fun t => rmwE lk (bareMutexLockOp t)
+      | [.loc lk], [.bool false] =>
+        tidM.bind fun t => rmwE lk (bareMutexUnlockOp t)
+      | _, _ => ubE .typeError
+  | _ => none
+
+/-- Concrete reachability witness for `#any_thread` thread-ID reuse:
+    a single C OS thread (`cTid = 1`, odd) enters `"tid::bare_entry"` once with
+    `true` to lock the bare owner-checked mutex (`0#64 -> 1#64`), then re-enters with
+    the SAME `cTid = 1` and `false` to legally unlock it (`1#64 -> 0#64`). -/
+theorem anyThread_can_reuse_same_tid :
+    let cb : CallbackEntry :=
+      ⟨"tid::bare_entry", [.loc 0], (fun _ args => args = [.bool true] ∨ args = [.bool false]),
+        (fun _ v => v = .unit), true⟩
+    let c0 : Cell := Cell.mk (.bits 64 0#64) .idle false (fun _ _ => True)
+    let σ0 : PionState := ⟨Iris.Std.insert ∅ 0 c0, [], [], bareMutexCodeTable, 0⟩
+    ∃ t2 σ2,
+      ([extDriverE cb], σ0) -·->ₜₚ* (t2, σ2) ∧
+      Iris.Std.get? σ2.heap 0 = some c0 ∧
+      t2 = [extDriverE cb, ITree.ret Val.unit, ITree.ret Val.unit] := by
+  intro cb c0 σ0
+  let c1 : Cell := { c0 with val := .bits 64 1#64 }
+  let σ1 : PionState := { σ0 with heap := Iris.Std.insert σ0.heap 0 c1 }
+  let σ2 : PionState := { σ1 with heap := Iris.Std.insert σ1.heap 0 c0 }
+  let kCheck : Val → Expr := fun ret => checkRetE (fun _ v => v = Val.unit) ret
+  let eLock0 : Expr := ((tidAtM 1).bind fun t => rmwE 0 (bareMutexLockOp t)).bind kCheck
+  let eLock1 : Expr := (rmwE 0 (bareMutexLockOp 1)).bind kCheck
+  let eUnlock0 : Expr := ((tidAtM 1).bind fun t => rmwE 0 (bareMutexUnlockOp t)).bind kCheck
+  let eUnlock1 : Expr := (rmwE 0 (bareMutexUnlockOp 1)).bind kCheck
+  have hrel0 : ExtHeapRel σ0.heap σ0.heap :=
+    ExtHeapRel.refl_of_wellExposed (fun l c hg hexp => by
+      by_cases hl : l = 0
+      · subst hl; rw [LawfulPartialMap.get?_insert_eq rfl] at hg; cases hg; cases hexp
+      · rw [LawfulPartialMap.get?_insert_ne (Ne.symm hl), LawfulPartialMap.get?_empty] at hg; cases hg)
+  have hrel1 : ExtHeapRel σ1.heap σ1.heap :=
+    ExtHeapRel.refl_of_wellExposed (fun l c hg hexp => by
+      by_cases hl : l = 0
+      · subst hl; rw [LawfulPartialMap.get?_insert_eq rfl] at hg; cases hg; cases hexp
+      · dsimp only [σ1, σ0] at hg
+        rw [LawfulPartialMap.get?_insert_ne (Ne.symm hl), LawfulPartialMap.get?_insert_ne (Ne.symm hl),
+            LawfulPartialMap.get?_empty] at hg; cases hg)
+  -- Step 1: entry 1 with cTid = 1 (lock)
+  have hstep1 : ([extDriverE cb], σ0) -·->ₜₚ ([extDriverE cb, eLock0], σ0) := by
+    refine ⟨[], ?_⟩
+    have hprim := PionPrimStep.extCbLoop_call_step (cb := cb)
+      (body := fun env cbArgs => match env, cbArgs with
+        | [.loc lk], [.bool true] => tidM.bind fun t => rmwE lk (bareMutexLockOp t)
+        | [.loc lk], [.bool false] => tidM.bind fun t => rmwE lk (bareMutexUnlockOp t)
+        | _, _ => ubE .typeError)
+      (cbArgs := [.bool true]) (cTid := 1) (hcOdd := rfl) (k := PEmpty.elim) (σ := σ0) (h' := σ0.heap)
+      rfl (Or.inl rfl) (by intro l hl; simp [Val.locsList, Val.locs] at hl) hrel0
+    have hst : ({ σ0 with heap := σ0.heap } : PionState) = σ0 := rfl
+    have hfork : (bindTid 1 (tidM.bind fun t => rmwE 0 (bareMutexLockOp t))).bind kCheck = eLock0 := by
+      rw [bindTid_bind, bindTid_tidM]
+      congr 1; congr 1; funext t; exact bindTid_rmwE 1 0 (bareMutexLockOp t)
+    dsimp only [cb] at hprim
+    rw [hst, hfork] at hprim
+    exact Language.Step.atomic hprim [] []
+  -- Step 2: entry 1 reads tid = 1
+  have hstep2 : ([extDriverE cb, eLock0], σ0) -·->ₜₚ ([extDriverE cb, eLock1], σ0) := by
+    refine ⟨[], ?_⟩
+    have hprim : PionPrimStep (eLock0, σ0) [] (eLock1, σ0, []) := by
+      dsimp only [eLock0, eLock1]; unfold tidAtM
+      rw [itree_bind_assoc, itree_vis_bind]
+      have h := PionPrimStep.tid_step (t := 1)
+        (k := fun n => (ITree.ret n).bind fun t => (rmwE 0 (bareMutexLockOp t)).bind kCheck) (σ := σ0)
+      have heq : (ITree.ret (E := PionE) 1).bind (fun t => (rmwE 0 (bareMutexLockOp t)).bind kCheck) = eLock1 :=
+        itree_ret_bind _ _
+      rw [heq] at h; exact h
+    simpa using Language.Step.atomic hprim [extDriverE cb] []
+  -- Step 3: entry 1 locks cell 0: 0#64 -> 1#64
+  have hstep3 : ([extDriverE cb, eLock1], σ0) -·->ₜₚ ([extDriverE cb, kCheck Val.unit], σ1) := by
+    refine ⟨[], ?_⟩
+    have hprim : PionPrimStep (eLock1, σ0) [] (kCheck Val.unit, σ1, []) := by
+      dsimp only [eLock1]; unfold rmwE; rw [itree_vis_bind]
+      have h := PionPrimStep.rmw_suc_step (l := 0) (f := bareMutexLockOp 1) (c := c0)
+        (v := .bits 64 0#64) (v' := .bits 64 1#64) (r := Val.unit) (k := fun v => (ITree.ret v).bind kCheck) (σ := σ0)
+        (LawfulPartialMap.get?_insert_eq rfl) rfl (fun _ => rfl) (fun he => by cases he) rfl (fun he => by cases he)
+      rw [itree_ret_bind] at h; exact h
+    simpa using Language.Step.atomic hprim [extDriverE cb] []
+  -- Step 4: entry 1 checkRet -> ITree.ret Val.unit
+  have hstep4 : ([extDriverE cb, kCheck Val.unit], σ1) -·->ₜₚ ([extDriverE cb, ITree.ret Val.unit], σ1) := by
+    refine ⟨[], ?_⟩
+    have hprim := PionPrimStep.checkRet_step (retShape := fun _ v => v = Val.unit) (v := Val.unit)
+      (k := fun _ => ITree.ret Val.unit) (σ := σ1) rfl (by intro l hl; cases hl)
+    exact Language.Step.atomic hprim [extDriverE cb] []
+  -- Step 5: entry 2 re-enters with the SAME cTid = 1 (unlock)
+  have hstep5 : ([extDriverE cb, ITree.ret Val.unit], σ1) -·->ₜₚ
+      ([extDriverE cb, ITree.ret Val.unit, eUnlock0], σ1) := by
+    refine ⟨[], ?_⟩
+    have hprim := PionPrimStep.extCbLoop_call_step (cb := cb)
+      (body := fun env cbArgs => match env, cbArgs with
+        | [.loc lk], [.bool true] => tidM.bind fun t => rmwE lk (bareMutexLockOp t)
+        | [.loc lk], [.bool false] => tidM.bind fun t => rmwE lk (bareMutexUnlockOp t)
+        | _, _ => ubE .typeError)
+      (cbArgs := [.bool false]) (cTid := 1) (hcOdd := rfl) (k := PEmpty.elim) (σ := σ1) (h' := σ1.heap)
+      rfl (Or.inr rfl) (by intro l hl; simp [Val.locsList, Val.locs] at hl) hrel1
+    have hst : ({ σ1 with heap := σ1.heap } : PionState) = σ1 := rfl
+    have hfork : (bindTid 1 (tidM.bind fun t => rmwE 0 (bareMutexUnlockOp t))).bind kCheck = eUnlock0 := by
+      rw [bindTid_bind, bindTid_tidM]
+      congr 1; congr 1; funext t; exact bindTid_rmwE 1 0 (bareMutexUnlockOp t)
+    dsimp only [cb] at hprim
+    rw [hst, hfork] at hprim
+    exact Language.Step.atomic hprim [] [ITree.ret Val.unit]
+  -- Step 6: entry 2 reads tid = 1
+  have hstep6 : ([extDriverE cb, ITree.ret Val.unit, eUnlock0], σ1) -·->ₜₚ
+      ([extDriverE cb, ITree.ret Val.unit, eUnlock1], σ1) := by
+    refine ⟨[], ?_⟩
+    have hprim : PionPrimStep (eUnlock0, σ1) [] (eUnlock1, σ1, []) := by
+      dsimp only [eUnlock0, eUnlock1]; unfold tidAtM
+      rw [itree_bind_assoc, itree_vis_bind]
+      have h := PionPrimStep.tid_step (t := 1)
+        (k := fun n => (ITree.ret n).bind fun t => (rmwE 0 (bareMutexUnlockOp t)).bind kCheck) (σ := σ1)
+      have heq : (ITree.ret (E := PionE) 1).bind (fun t => (rmwE 0 (bareMutexUnlockOp t)).bind kCheck) = eUnlock1 :=
+        itree_ret_bind _ _
+      rw [heq] at h; exact h
+    simpa using Language.Step.atomic hprim [extDriverE cb, ITree.ret Val.unit] []
+  -- Step 7: entry 2 unlocks cell 0: 1#64 -> 0#64
+  have hstep7 : ([extDriverE cb, ITree.ret Val.unit, eUnlock1], σ1) -·->ₜₚ
+      ([extDriverE cb, ITree.ret Val.unit, kCheck Val.unit], σ2) := by
+    refine ⟨[], ?_⟩
+    have hprim : PionPrimStep (eUnlock1, σ1) [] (kCheck Val.unit, σ2, []) := by
+      dsimp only [eUnlock1]; unfold rmwE; rw [itree_vis_bind]
+      have h := PionPrimStep.rmw_suc_step (l := 0) (f := bareMutexUnlockOp 1) (c := c1)
+        (v := .bits 64 1#64) (v' := .bits 64 0#64) (r := Val.unit) (k := fun v => (ITree.ret v).bind kCheck) (σ := σ1)
+        (LawfulPartialMap.get?_insert_eq rfl) rfl (fun _ => rfl) (fun he => by cases he) rfl (fun he => by cases he)
+      rw [itree_ret_bind] at h; exact h
+    simpa using Language.Step.atomic hprim [extDriverE cb, ITree.ret Val.unit] []
+  -- Step 8: entry 2 checkRet -> ITree.ret Val.unit
+  have hstep8 : ([extDriverE cb, ITree.ret Val.unit, kCheck Val.unit], σ2) -·->ₜₚ
+      ([extDriverE cb, ITree.ret Val.unit, ITree.ret Val.unit], σ2) := by
+    refine ⟨[], ?_⟩
+    have hprim := PionPrimStep.checkRet_step (retShape := fun _ v => v = Val.unit) (v := Val.unit)
+      (k := fun _ => ITree.ret Val.unit) (σ := σ2) rfl (by intro l hl; cases hl)
+    exact Language.Step.atomic hprim [extDriverE cb, ITree.ret Val.unit] []
+  exact ⟨[extDriverE cb, ITree.ret Val.unit, ITree.ret Val.unit], σ2,
+    ((((((((FromMathlib.Relation.ReflTransGen.refl).tail hstep1).tail hstep2).tail hstep3).tail hstep4).tail hstep5).tail hstep6).tail hstep7).tail hstep8,
+    LawfulPartialMap.get?_insert_eq rfl, rfl⟩
+
+/-- Negative witness: `#any_thread` callback entries can NEVER receive an even
+    thread ID (`0` or any spawned thread's `2 * k`). -/
+theorem anyThread_never_even_tid (cb : CallbackEntry) (σ : PionState)
+    (hct : σ.ct cb.id = some (fun _ _ => tidM.bind fun t => ITree.ret (.bits 64 (BitVec.ofNat 64 t))))
+    (e' : Expr) (σ' : PionState) (efs : List Expr)
+    (hstep : PionPrimStep (extDriverE cb, σ) [] (e', σ', efs)) :
+    efs = [] ∨ ∃ cTid : Nat, cTid % 2 = 1 ∧
+      efs = [((tidAtM cTid).bind fun t => ITree.ret (.bits 64 (BitVec.ofNat 64 t))).bind
+        fun ret => checkRetE cb.retShape ret] := by
+  generalize heq : extDriverE cb = lhs at hstep
+  cases hstep with
+  | extCbLoop_idle_step => exact Or.inl rfl
+  | extCbLoop_call_step hcOdd hct' _ _ _ =>
+    obtain ⟨heq1, _⟩ := ITree.vis_inj heq; cases heq1
+    rw [hct] at hct'; cases hct'
+    right
+    refine ⟨_, hcOdd, ?_⟩
+    rw [bindTid_bind, bindTid_tidM]
+    congr 1; congr 1; congr 1; funext t; exact bindTid_ret _ _
+  | div_step => exact (ITree.vis_ne_div heq).elim
+  | _ => cases (ITree.vis_inj heq).1
+
+/-- Negative/distinctness witness: two consecutive `spawnE` steps allocate distinct
+    non-zero even thread IDs (`2` and `4`), never colliding with main (`0`) or each other. -/
+theorem spawn_distinct_even_nonzero_tids :
+    let ct : CodeTable := fun id => if id == "w" then some (fun _ _ => tidM.bind fun t => ITree.ret (.bits 64 (BitVec.ofNat 64 t))) else none
+    let σ0 : PionState := ⟨∅, [], [], ct, 0⟩
+    ∀ e1 σ1 ef1 e2 σ2 ef2,
+      PionPrimStep ((spawnE "w" []).bind fun _ => spawnE "w" [], σ0) [] (e1, σ1, [ef1]) →
+      PionPrimStep (e1, σ1) [] (e2, σ2, [ef2]) →
+      ef1 = ((tidAtM 2).bind fun t => ITree.ret (.bits 64 (BitVec.ofNat 64 t))) ∧
+      ef2 = ((tidAtM 4).bind fun t => ITree.ret (.bits 64 (BitVec.ofNat 64 t))) := by
+  intro ct σ0 e1 σ1 ef1 e2 σ2 ef2 h1 h2
+  have h1' : PionPrimStep (ITree.vis (E := PionE) (.spawn "w" []) (fun _ => (ITree.ret Val.unit).bind fun _ => spawnE "w" []), σ0) [] (e1, σ1, [ef1]) := by
+    unfold spawnE at h1; rw [itree_vis_bind] at h1; exact h1
+  generalize heq1 : ITree.vis (E := PionE) (.spawn "w" []) (fun _ => (ITree.ret Val.unit).bind fun _ => spawnE "w" []) = lhs1 at h1'
+  cases h1' with
+  | spawn_step hct1 =>
+    obtain ⟨hsp1, hk1⟩ := ITree.vis_inj heq1; cases hsp1; cases hk1
+    simp [σ0, ct] at hct1; subst hct1
+    have he1 : ((ITree.ret (E := PionE) Val.unit).bind fun _ => spawnE "w" []) = spawnE "w" [] := itree_ret_bind _ _
+    rw [he1] at h2
+    generalize heq2 : spawnE "w" [] = lhs2 at h2
+    cases h2 with
+    | spawn_step hct2 =>
+      obtain ⟨hsp2, _⟩ := ITree.vis_inj heq2; cases hsp2
+      simp [σ0, ct] at hct2; subst hct2
+      simp [σ0, bindTid_bind, bindTid_tidM, bindTid_ret]
+    | _ => cases (ITree.vis_inj heq2).1
+  | _ => cases (ITree.vis_inj heq1).1
 
 end PionLean.Sem.Examples

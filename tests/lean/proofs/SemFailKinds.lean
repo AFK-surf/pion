@@ -86,7 +86,7 @@ theorem maybePanicProg_wp {hlc : HasLC} {GF : BundledGFunctors} [PionGS hlc GF]
     for any `b : Bool`. -/
 theorem maybePanicProg_not_stuck (b : Bool) (ct : CodeTable)
     {t2 : List Expr} {σ₂ : PionState} {e2 : Expr}
-    (hsteps : ([maybePanicProg b], ⟨∅, [], [], ct⟩) -·->ₜₚ* (t2, σ₂)) (hmem : e2 ∈ t2) :
+    (hsteps : ([maybePanicProg b], ⟨∅, [], [], ct, 0⟩) -·->ₜₚ* (t2, σ₂)) (hmem : e2 ∈ t2) :
     PrimStep.NotStuck (e2, σ₂) :=
   pion_not_stuck_of_wp (GF := PionS) (maybePanicProg b) [] ct
     (fun _ => by
@@ -103,14 +103,14 @@ theorem maybePanicProg_cannot_twp (ct : CodeTable) :
         @traceIs .hasLC PionS hGS [] ∗ @noCallbacks .hasLC PionS hGS ⊢
           iprop(WP (maybePanicProg true) @ Stuckness.NotStuck ; ⊤ [{ _v, True }])) := by
   intro htwp
-  have hsn : Relation.StronglyNormalizing Language.ErasedStep ([maybePanicProg true], ⟨∅, [], [], ct⟩) :=
+  have hsn : Relation.StronglyNormalizing Language.ErasedStep ([maybePanicProg true], ⟨∅, [], [], ct, 0⟩) :=
     (pion_total_adequate (GF := PionS) (maybePanicProg true) [] ct (fun _ => True)
       (fun hct => by
         iintro H
         iapply twp.wand $$ [H]
         · iapply htwp hct $$ H
         iintro %_ _; ipureintro; trivial)).1
-  let σ0 : PionState := ⟨∅, [], [], ct⟩
+  let σ0 : PionState := ⟨∅, [], [], ct, 0⟩
   let σ1 : PionState := { σ0 with trace := [.abort "boom"] }
   have hstep1 : ([maybePanicProg true], σ0) -·->ₜₚ ([ITree.div], σ1) := by
     refine ⟨[], ?_⟩
@@ -182,10 +182,10 @@ theorem countdownLoop_twp {hlc : HasLC} {GF : BundledGFunctors} [PionGS hlc GF]
     (polymorphic in any `[PionGpreS .hasLC GF]`). -/
 theorem countdownLoop_total_adequate {GF : BundledGFunctors} [PionGpreS .hasLC GF]
     (n : Aeneas.Std.U32) (ct : CodeTable) :
-    Relation.StronglyNormalizing Language.ErasedStep ([liftVal (countdownLoop n)], ⟨∅, [], [], ct⟩) ∧
-    (∀ t2 σ₂ e2, ([liftVal (countdownLoop n)], ⟨∅, [], [], ct⟩) -·->ₜₚ* (t2, σ₂) →
+    Relation.StronglyNormalizing Language.ErasedStep ([liftVal (countdownLoop n)], ⟨∅, [], [], ct, 0⟩) ∧
+    (∀ t2 σ₂ e2, ([liftVal (countdownLoop n)], ⟨∅, [], [], ct, 0⟩) -·->ₜₚ* (t2, σ₂) →
       e2 ∈ t2 → PrimStep.NotStuck (e2, σ₂)) ∧
-    (∀ v t2' σ₂, ([liftVal (countdownLoop n)], ⟨∅, [], [], ct⟩) -·->ₜₚ* (ITree.ret v :: t2', σ₂) →
+    (∀ v t2' σ₂, ([liftVal (countdownLoop n)], ⟨∅, [], [], ct, 0⟩) -·->ₜₚ* (ITree.ret v :: t2', σ₂) →
       v = Codec.encode (⟨0#32⟩ : Aeneas.Std.U32)) :=
   pion_total_adequate (GF := GF) (liftVal (countdownLoop n)) [] ct
     (fun v => v = Codec.encode (⟨0#32⟩ : Aeneas.Std.U32)) fun _ => by
@@ -201,7 +201,7 @@ theorem countdownLoop_total_adequate {GF : BundledGFunctors} [PionGpreS .hasLC G
     steps with result `Codec.encode (0#u32)`. -/
 theorem countdownLoop_terminates_with_0 (n : Aeneas.Std.U32) (ct : CodeTable) :
     ∃ (t2' : List Expr) (σ₂ : PionState),
-      ([liftVal (countdownLoop n)], ⟨∅, [], [], ct⟩) -·->ₜₚ*
+      ([liftVal (countdownLoop n)], ⟨∅, [], [], ct, 0⟩) -·->ₜₚ*
         (ITree.ret (Codec.encode (⟨0#32⟩ : Aeneas.Std.U32)) :: t2', σ₂) := by
   obtain ⟨v, t2', σ₂, hreach, _, hv⟩ :=
     pion_terminates_with_result (GF := PionS) (liftVal (countdownLoop n)) [] ct
@@ -224,7 +224,7 @@ abbrev ExtendedPionS : BundledGFunctors :=
 
 /-- `pion_total_adequate` instantiates cleanly on an extended `GF` (`ExtendedPionS`). -/
 theorem countdownLoop_extendedGF_adequate (n : Aeneas.Std.U32) (ct : CodeTable) :
-    Relation.StronglyNormalizing Language.ErasedStep ([liftVal (countdownLoop n)], ⟨∅, [], [], ct⟩) :=
+    Relation.StronglyNormalizing Language.ErasedStep ([liftVal (countdownLoop n)], ⟨∅, [], [], ct, 0⟩) :=
   (countdownLoop_total_adequate (GF := ExtendedPionS) n ct).1
 
 /-! ## 5. Internal nondeterministic choice (`chooseM`) witnesses & `pion_step` check -/

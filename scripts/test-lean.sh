@@ -10,7 +10,10 @@ set -eu
 #      tests/lean/{algos,codec,captable}, tests/lean/diff/diff_cases, tools/qbe_tv
 #      (the QBE translation validator), tests/lean/pr3_soundness, the borrow
 #      and region certificate kernels under compiler/src/core) into a
-#      throw-away Lake project next to a copy of lean/;
+#      throw-away Lake project next to a copy of lean/, and with `--heap` the
+#      packages of tests/lean/heap/extract.sh;
+#   1b. `extract-lean --heap` of the whole compiler and of every package of std
+#      translates every function (what it writes is not compiled here);
 #   2. `lake build PionLean` and the extracted libraries (0 errors);
 #   3. `lake build PionProofs`: tests/lean/proofs (`sorry`, `admit`, `bv_decide`
 #      and `native_decide` are rejected);
@@ -23,7 +26,9 @@ set -eu
 #      `diff -u` of the two outputs must be empty; the borrow certificate cases
 #      (tests/lean/borrow_cert/gen_cases.py, generated into the work directory)
 #      run natively (appended to the kernel) and in Lean, and each output must
-#      equal the verdicts written in the table;
+#      equal the verdicts written in the table; every `c_*` of
+#      tests/lean/heap/{heap_cases,code} and of diff_cases runs natively and, translated
+#      with `--heap`, in Lean (tests/lean/heap/{exec,runner}.py);
 #   6b. tests/soundness/run_mutations.sh with PION_SOUNDNESS_LEAN_PROJ set to
 #      this project: the Lean contracts of tests/soundness/verify hold, and
 #      every Lean mutant of them is rejected in the theorem it names;
@@ -69,6 +74,8 @@ fi
 PROJ="$WORK/proj"
 AENEAS_REV=2e3d448828
 BC_OUT="$WORK/borrow_cert"
+HEAP="$WORK/heap"
+HEAP_PKGS="$ROOT_DIR/tests/lean/heap/heap_cases $ROOT_DIR/tests/lean/heap/code $ROOT_DIR/tests/lean/diff/diff_cases"
 
 if [ "$MODE" != --gates-only ]; then
 
@@ -131,6 +138,15 @@ for m in Vlib Algos Codec Captable DiffCases QbeTv Pr3Dep Pr3Soundness BorrowCer
     fi
   done
 done
+sh "$ROOT_DIR/tests/lean/heap/extract.sh" "$PIONC" "$HEAP"
+mv "$HEAP/real/Pt" "$HEAP/real/Px" "$PROJ/"
+python3 -I "$ROOT_DIR/tests/lean/heap/exec.py" "$ROOT_DIR" "$HEAP/run" "$PROJ" $HEAP_PKGS
+(
+  cd "$ROOT_DIR"
+  "$PIONC" extract-lean --heap --out "$HEAP/all" compiler/src/core compiler/src/cli
+  for p in std/*/; do "$PIONC" extract-lean --heap --out "$HEAP/all" "$p"; done
+) > "$WORK/heap-all.log" 2>&1 &
+heap_all_pid=$!
 mkdir -p "$PROJ/PionProofs"
 cp "$ROOT_DIR"/tests/lean/proofs/*.lean "$PROJ/PionProofs/"
 cp "$ROOT_DIR/tests/lean/Eval.lean" "$PROJ/Eval.lean"
@@ -139,7 +155,7 @@ cp "$ROOT_DIR/tests/lean/pr3_soundness/Eval.lean" "$PROJ/Pr3Eval.lean"
 rm -rf "$BC_OUT"
 python3 -I "$ROOT_DIR/tests/lean/borrow_cert/gen_cases.py" "$BC_OUT"
 cp "$BC_OUT/BorrowCertEval.lean" "$PROJ/BorrowCertEval.lean"
-for lib in Vlib Algos Codec Captable DiffCases QbeTv Pr3Dep Pr3Soundness BorrowCertCore RegionCertCore PionProofs; do
+for lib in Vlib Algos Codec Captable DiffCases QbeTv Pr3Dep Pr3Soundness BorrowCertCore RegionCertCore PionProofs Pt Px HeapExec; do
   printf '\nlean_lib %s where\n  globs := #[.submodules `%s]\n' "$lib" "$lib" >> "$PROJ/lakefile.lean"
 done
 if grep -rnwE "sorry|admit|bv_decide|native_decide" "$PROJ/PionProofs" >/dev/null; then
@@ -158,7 +174,7 @@ echo "=== [3–4/7] lake build PionLean, extracted libraries and PionProofs ==="
     export LEAN_NUM_THREADS="$LEAN_LAKE_JOBS"
   fi
   rc=0
-  lake build PionLean Vlib Algos Codec Captable DiffCases QbeTv Pr3Dep Pr3Soundness BorrowCertCore RegionCertCore PionProofs || rc=$?
+  lake build PionLean Vlib Algos Codec Captable DiffCases QbeTv Pr3Dep Pr3Soundness BorrowCertCore RegionCertCore PionProofs Pt Px HeapExec || rc=$?
   printf '%s\n' "$rc" > "$WORK/build.status"
 ) 2>&1 | tee "$WORK/build.log"
 RC=$(cat "$WORK/build.status")
@@ -172,6 +188,12 @@ if grep -q "declaration uses .sorry" "$WORK/build.log"; then
   exit 1
 fi
 echo "lake build (extracted libraries, PionProofs): exit 0, 0 errors"
+if ! wait "$heap_all_pid"; then
+  cat "$WORK/heap-all.log" >&2
+  echo "FAIL: pionc extract-lean --heap of the compiler and std" >&2
+  exit 1
+fi
+rm -rf "$HEAP/all"
 
 echo "=== [6/7] #print axioms ==="
 set +e
@@ -252,8 +274,12 @@ for module, body in bodies:
 (proj / "AllEvalCases.lean").write_text("\n".join(combined) + "\n")
 PYEOF
 
+lake env lean HeapCases.lean > "$HEAP/lean.out" 2>&1 &
+heap_eval_pid=$!
 eval_rc=0
 lake env lean AllEvalCases.lean > "$WORK/eval.log" 2>&1 || eval_rc=$?
+heap_eval_rc=0
+wait "$heap_eval_pid" || heap_eval_rc=$?
 build_rc=0
 wait "$diff_pid" || build_rc=1
 wait "$pr3_pid" || build_rc=1
@@ -263,6 +289,10 @@ if [ "$build_rc" != 0 ]; then
 fi
 if [ "$eval_rc" != 0 ]; then
   cat "$WORK/eval.log" >&2
+  exit 1
+fi
+if [ "$heap_eval_rc" != 0 ]; then
+  cat "$HEAP/lean.out" >&2
   exit 1
 fi
 
@@ -383,7 +413,76 @@ if ! diff -u "$BC_OUT/expected.out" "$BC_OUT/lean.out"; then
 fi
 echo "borrow_cert: $(wc -l < "$BC_OUT/expected.out" | tr -d ' ') cases, native and Lean equal the expected verdicts"
 
-echo "=== [7d/7] soundness mutation gate with its Lean tier ==="
+echo "=== [7d/7] extract-lean --heap: native and Lean ==="
+PION_CACHE_DIR="$HEAP/cas" python3 -I "$ROOT_DIR/tests/lean/heap/runner.py" "$PIONC" "$HEAP" "$HEAP/lean.out" $HEAP_PKGS
+
+mkdir -p "$HEAP/neg/dep/src" "$HEAP/neg/root/src"
+printf 'enum Odd[T] { None; Then(T, Even[T]) }\nenum Even[T] { Then(T, Odd[T]) }\nfn note(x : Odd[Int]) -> Int { match x { Odd::None => 0; Odd::Then(n, _) => n } }\n' > "$HEAP/neg/Odd.pion"
+printf 'fn at() -> Int { let a : Array[Array[Int]] = [[1]]; let _ = unsafe { array_data_ptr(a) }; a.length() }\n' > "$HEAP/neg/arrays.pion"
+printf 'struct Mv { mut n : Int }\nfn at() -> Int { let a = [Some(Mv::{ n: 1 })]; let _ = unsafe { array_data_ptr(a) }; a.length() }\n' > "$HEAP/neg/objects.pion"
+printf 'fn at() -> Int { let a : Array[() -> Unit] = [fn() { () }]; let _ = unsafe { array_data_ptr(a) }; a[0] = fn() { panic("b") }; 1 }\n' > "$HEAP/neg/functions.pion"
+printf 'fn at(xs : Array[() -> Unit]) -> Ptr { unsafe { array_data_ptr(xs) } }\nfn two() -> Unit { let z = [fn() { () }]; let _ = at(z); z[0] = fn() { panic("b") } }\n' > "$HEAP/neg/param.pion"
+printf 'fn at() -> Ptr { let z = [fn() { () }]; let f = fn() -> Ptr { unsafe { array_data_ptr(z) } }; z[0] = fn() { panic("b") }; f() }\n' > "$HEAP/neg/captured.pion"
+printf 'fn at(b : Bool, y : Array[() -> Unit]) -> Ptr { let z = if b { y } else { [fn() { () }] }; unsafe { array_data_ptr(z) } }\n' > "$HEAP/neg/branch.pion"
+printf 'unsafe extern "C" fn c_send(io : Int64, ch : Ptr, v : Int64) -> Int64 = "neg_c_send"\nfn at(ch : Channel[Mutex[Int]]) -> Int64 { unsafe { ch.send_via(c_fn_ptr(c_send), 1L, Mutex::new(1)) } }\n' > "$HEAP/neg/send.pion"
+printf 'unsafe extern "C" fn c_recv(io : Int64, ch : Ptr, out : Ptr) -> Int64 = "neg_c_recv"\nfn at[T : Send](ch : Channel[T]) -> Result[T, Int64] { unsafe { ch.recv_via(c_fn_ptr(c_recv), 1L) } }\n' > "$HEAP/neg/recv.pion"
+printf 'fn plus[T](a : T, b : T) -> T { a + b }\nfn at() -> Int { plus(1, 2) }\n' > "$HEAP/neg/plus.pion"
+printf 'fn less[T](a : T, b : T) -> Bool { a < b }\nfn at() -> Bool { less(1, 2) }\n' > "$HEAP/neg/less.pion"
+printf 'struct Phantom[X] { tag : Int }\nenum Sneaky[T] { SEnd(T); SNext(Phantom[Sneaky[Option[T]]]) }\nfn at(x : Sneaky[Int]) -> Int { match x { SEnd(n) => n; SNext(p) => p.tag } }\n' > "$HEAP/neg/sneaky.pion"
+printf 'enum Reset[T] { REnd(T); RNext(Reset[Option[Int]]) }\nfn at(x : Reset[Int]) -> Int { match x { REnd(n) => n; RNext(_) => 0 } }\n' > "$HEAP/neg/reset.pion"
+printf 'fn at() -> Ptr { let z = [fn(xs : Array[Int]) -> Int { xs.length() }]; unsafe { array_data_ptr(z) } }\n' > "$HEAP/neg/takes.pion"
+printf 'fn at() -> Ptr { let z = [fn(f : (Array[Int]) -> Int) -> Int { f([1]) }]; unsafe { array_data_ptr(z) } }\n' > "$HEAP/neg/nested.pion"
+# One compiled instance of `pick` serves both packages, whichever `impl` it has.
+mkdir -p "$HEAP/neg/two/src"
+printf '[package]\nname = "two"\nversion = "0.1.0"\n\n[dependencies]\ndep_p = { path = "%s/tests/lean/heap/dep_p" }\ndep_q = { path = "%s/tests/lean/heap/dep_q" }\ndep_r = { path = "%s/tests/lean/heap/dep_r" }\n' "$ROOT_DIR" "$ROOT_DIR" "$ROOT_DIR" > "$HEAP/neg/two/pion.toml"
+printf 'import "dep_p"\nimport "dep_q"\nimport "dep_r"\nfn pick[T : dep_r::Rank](x : T) -> Int { x.rank() }\nfn at() -> Int { pick(1) + dep_p::ranks(1) + dep_q::ranks(1) }\n' > "$HEAP/neg/two/src/lib.pion"
+# A package that is only imported is part of the program too, with all that C can call in it.
+printf '[package]\nname = "dep"\nversion = "0.1.0"\n' > "$HEAP/neg/dep/pion.toml"
+printf 'extern "C" fn size(xs : Array[Int]) -> Int = "dep_size" { xs.length() }\npub fn one() -> Int { 1 }\n' > "$HEAP/neg/dep/src/lib.pion"
+printf '[package]\nname = "root"\nversion = "0.1.0"\n\n[dependencies]\ndep = { path = "../dep" }\n' > "$HEAP/neg/root/pion.toml"
+printf 'import "dep"\nfn two() -> Int { dep::one() + 1 }\n' > "$HEAP/neg/root/src/lib.pion"
+heap_neg() {
+  # heap_neg <source> <what the message has> [option]..
+  src=$1 want=$2
+  shift 2
+  if NEG_OUT=$("$PIONC" extract-lean --heap --json "$@" --out "$HEAP/neg/out" "$HEAP/neg/$src" 2>&1) || [ -e "$HEAP/neg/out" ] ||
+    ! printf '%s' "$NEG_OUT" | grep -q "E_EXTRACT_UNSUPPORTED.*$want"; then
+    echo "FAIL: expected E_EXTRACT_UNSUPPORTED for $src: $NEG_OUT" >&2
+    exit 1
+  fi
+}
+heap_neg Odd.pion Odd
+heap_neg arrays.pion 'array of Array'
+heap_neg objects.pion 'array of Option'
+heap_neg functions.pion 'array of closure'
+for f in param captured branch; do heap_neg $f.pion 'array of closure'; done
+heap_neg send.pion 'send_via of Mutex'
+heap_neg recv.pion 'recv_via of T'
+heap_neg plus.pion 'operator + T'
+heap_neg less.pion 'operator < T'
+heap_neg sneaky.pion 'recursion through struct'
+heap_neg reset.pion 'recursion with other type arguments'
+heap_neg takes.pion 'array of closure'
+heap_neg nested.pion 'array of closure'
+heap_neg two 'fn:two::at.*`dep_p` and `dep_q` each implement it'
+# What it is that a function has no translation for, also when that is in what it calls.
+heap_neg plus.pion 'fn:plus::at: it needs fn:plus::plus: operator + T'
+heap_neg root dep::size --pkg root
+# Each of two packages that do not know of each other has the comparison it needs.
+for dep in dep_p:DepP dep_q:DepQ; do
+  grep -rqF -- "\"implfn:==|Array[Int]|${dep%:*}|equal\"" "$PROJ/Px/${dep#*:}" || { echo "FAIL: $dep has no == of Array[Int]" >&2; exit 1; }
+done
+printf 'fn at() -> Int { 1 }\n' > "$HEAP/neg/two words.pion"
+"$PIONC" extract-lean --heap --out "$HEAP/words" "$HEAP/neg/two words.pion" > /dev/null
+grep -qxF 'import Px.«Two words».M0' "$HEAP/words/Px/Two words.lean" || { echo "FAIL: import of a file with a space in its name" >&2; exit 1; }
+# What nothing can run: the type of a number is part of what a conversion is, and C may call the
+# functions that it knows by name.
+for want in '"as(Int) -> Double"' '"as(UInt) -> Double"' '"Pion.Embed const:heap_forms::ES(' '"Pion.Embed const:heap_forms::EV(' \
+  'Px.heap_forms.cb_plain.export false' 'Px.heap_forms.cb_any.export true'; do
+  grep -rqF -- "$want" "$PROJ/Px/HeapForms" "$PROJ/Px/HeapForms.lean" || { echo "FAIL: heap_forms has no $want" >&2; exit 1; }
+done
+
+echo "=== [7e/7] soundness mutation gate with its Lean tier ==="
 # tests/soundness/run_mutations.sh against this Lake project: Spec.lean proves
 # the base kernels of tests/soundness/verify, and each Lean mutant must fail in
 # the theorem it names (the other chains run too; test-linux.sh runs them

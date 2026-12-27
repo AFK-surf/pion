@@ -160,7 +160,8 @@ This spec is the **single source of truth** shared by `runtime/`, `vendor/qbe/`,
        The one hazard for host threads is a second thread entering Pion concurrently while the runtime is still in single-threaded mode, regardless of global types (even when every global is wrapped in `Mutex`).
        To start or enter Pion from another thread safely, do one of three things: use `pion_scope_spawn` (`scope`/`spawn`), mark the exported function that spawns the thread with `#any_thread`, or have the thread currently running Pion call `pion_enter_mt()` before spawning the new thread.
        Marking only the worker entry with `#any_thread` is not enough, because the live single-threaded caller still collides with the switch and aborts.
-       Once switched, the process stays in multi-threaded mode permanently, and any other thread that later touches an unlocked mutable `!Send` global aborts (§4.2).
+       Once switched, the process stays in multi-threaded mode permanently, and any other thread that later touches an unlocked mutable `!Send` global that was initialized before the switch aborts (§4.2).
+       One that is initialized after it (`pion_enter_mt()` before the first call into Pion, or a cold start through an `#any_thread` export) belongs to no thread and has no such check: the host itself has to keep two threads from using it at once when one of them changes it (§4.2 (5)).
        Unmarked `extern "C" fn` declarations do not enforce `#any_thread`'s `Send` parameter/return check or entry-point taint check;
        existing thread-crossing boundaries (`spawn`, `Channel::send`, `Mutex::new`) still check transitive access through local bodied `extern "C" fn` definitions (code that previously reached mutable `!Send` top-level state from `spawn` via a local bodied `extern "C" fn` migrates by wrapping the shared state in `Mutex`, `AtomicInt`, `#thread_local`, or an immutable `ImmArray` / `ImmBytes`).
        `#render_thread` remains strictly the `#no_io` zero-`World` alias.
@@ -1793,7 +1794,7 @@ Types are classified as **Forbidden** (`World`, `Ptr`, `Scope`, `Channel`, `Mute
 `pionc extract-lean` (§5.5) translates the `#verify` closure of a checked workspace into Lean 4 on top of `Aeneas.Std` and the thin `PionLean` library (`lean/`, Lean `v4.36.0`, Aeneas `2e3d448828`). Ordinary compilation never runs it and gains no syntax for it.
 
 - **Heap semantics library** (`lean/PionLean/Sem.lean` and `lean/PionLean/Sem/`): an operational semantics of Pion with a heap, threads, external calls and callbacks, over Aeneas interaction trees, with an Iris program logic on top.
-  `pionc extract-lean` does not generate code for it yet, and `lean/PionLean.lean` does not import it: a proof that needs it imports `PionLean.Sem`.
+  `pionc extract-lean --heap` translates to it (below); `lean/PionLean.lean` does not import it: a proof that needs it imports `PionLean.Sem`.
   - `Value` holds the first-order heap values and the `Codec` between them and Lean types; `Lang` the steps of a program.
     A plain read or write takes two steps, so two threads racing on one cell can reach a stuck state; undefined behaviour is stuck, while a panic records `.abort` and is not.
   - `Logic` holds the partial and total weakest preconditions (`WP`, `TWP`) and their rules, `Tactics` the typed heap operations and the `pion_bind` / `pion_step` tactics.
@@ -1801,6 +1802,49 @@ Types are classified as **Forbidden** (`World`, `Ptr`, `Scope`, `Channel`, `Mute
   - Memory given to C is `expose`d for good (C may change it at any time from then on) or lent for one call (`lend`).
     What the model trusts about C is listed at the top of `Lang.lean`.
   - Examples, including programs that must not verify, are `tests/lean/proofs/Sem*.lean`; `CheckAxioms.lean` lists their theorems.
+- **Heap output** (`pionc extract-lean --heap`, `compiler/src/core/lean_sem.pion`): every function, method and constant of the extracted packages and all they reach, whether or not it is marked `#verify`.
+  It will replace the output described in the rest of this section once the proofs in this repository have moved to it.
+  - The input is the IR that code generation starts from, before any optimization; each function is one Lean definition in `PionM`, a `do` block that follows the source statement by statement.
+    A generic function is one definition, with a parameter for each bound and for each type compared with `==`.
+  - `Pt/<Pkg>.lean` holds a package's types with their `Codec` instances, `Px/<Pkg>/M<n>.lean` its functions, and `Px/<Pkg>.lean` what a program is made of.
+    `Px.<pkg>.codes` is the package's part of the code table;
+    `exports` and `threads` say which of its `extern "C" fn`s with a body C may call, and which of them from threads of its own;
+    `init` makes its constants.
+    `Px.<pkg>.table` and `Px.<pkg>.start` are the whole table and all that runs before `main`, for a program whose main package this is.
+    `start` lets C threads call `#any_thread` functions once all constants are made: that C does not do so earlier is trusted.
+    An exported function without `#any_thread` is called only on the thread that runs Pion, while an external call lasts: a host that calls `pion_enter_mt()` itself and then uses such a function from another thread is outside the model, and a proof says nothing about it.
+    A run in which a constant gets another address than the one its name stands for does not go on, so what is proved of `start` is what holds as long as it runs;
+    that a program ends is proved of `main` or another function, from a heap in which the constants are there.
+  - A constant is made once, in the order in which the compiled program makes it, unless its initializer is made of literals only: then it is written out.
+  - `Array`, `FixedArray`, `Bytes`, `StringBuilder`, `Map`, `Mutex`, `Channel`, `AtomicInt`, an object with a `mut` field and a variable that a closure writes are heap cells; all else is a value.
+    A container is one cell, so two threads that use different elements of one array at the same time race.
+  - A function value is a name in the code table and what it captured; calls through one, calls between mutually recursive functions, `spawn` and callbacks from C go through that table.
+  - Outside `#verify` functions `/` and `%` by zero, and the overflow of `MIN / -1`, are undefined behaviour (the target decides), so a proof has to exclude them, and a shift takes its count modulo the width of the machine register.
+    In a `#verify` function they panic, as they do in the compiled program.
+  - A thread has a number: a `Mutex` knows which thread holds it, and a `#thread_local` binding has one value for each.
+    A function that C calls back while a call lasts runs on the thread of that call; an `#any_thread` function may run on any thread of C's.
+  - The C function that `send_via` or `recv_via` calls may take values out of the channel, put any value of the type in, close it, and give any value of the type as the result;
+    that it uses the channel only until it returns is trusted.
+  - Once `array_data_ptr` or `bytes_data_ptr` gave the address of a buffer to C, its contents may change at any time, but not its length.
+  - Left open, so that a proof holds for every outcome: whether `debug_assert` runs, the order of `Map.keys`, whether `Weak.upgrade` finds the object gone, and `physical_equal` of equal values that are not cells, functions without captures among them.
+  - `extern "C"` functions, and `World` methods, are external calls with any result of the declared type; memory whose raw pointer the program takes belongs to C from then on.
+  - Arithmetic of `Double` and `Float` is an unspecified function of its operands, the same one every time;
+    comparison, negation, bits and literals are exact, but for a `Float` literal that would be rounded twice.
+    An unspecified function is told apart by its name and the types of its operands and result; what `include_str` and the like give, by the constant that they are the value of.
+  - Not modelled, and so trusted: running out of memory, stack, threads or file descriptors, and a file that changes while it is mapped.
+  - Where two packages that do not import each other implement one trait for one type, a call or a trait object uses the implementation that its package sees.
+  - `E_EXTRACT_UNSUPPORTED` names each function that has no translation and why, also one that only calls or uses such a function or type (`it needs ..`), and then nothing is written.
+    These are the ones that use generic types that refer to each other, or a type that contains itself as an argument of a generic struct or enum (`struct Chain { next : Option[Box[Chain]] }`, or a `Phantom[Tree[T]]` in `Tree[T]`), or a type that is defined through itself with other type arguments (`Phantom[Sneaky[Option[T]]]` in `Sneaky[T]`);
+    that take the address of the elements of an array whose elements are, or contain, objects or functions, or whose element type is a type parameter;
+    a variable whose only definition is an array literal of functions, and whose only use is that its address is taken, is no such array: C may call the functions in it, if what they take and give is plain values or, for a parameter, functions that take and give plain values;
+    that use `send_via` or `recv_via` on a channel of such elements, or of a type parameter;
+    that use an operator other than `==` and `!=` on values of a type parameter (`fn plus[T](a : T, b : T) -> T { a + b }`), where no trait says what it does;
+    that give a bounded type parameter a type for which two packages of the program implement the trait, or make a trait object of such a type in a generic function;
+    that call an `extern "C" fn` with an argument or a result that C could reach an object through, other than a container of plain values lent for the call;
+    and an `extern "C" fn` with a body that has such a parameter or result.
+  - `scripts/test-lean.sh` checks that the compiler and `std` translate completely, that Lean accepts the output for `heap_cases`, `code` and `heap_forms` of `tests/lean/heap`,
+    and that every `c_*` function of the first two and of `tests/lean/diff/diff_cases` has the same result natively and in Lean.
+    For the latter `tests/lean/heap/exec.py` compiles the same generated code and library against a version of `PionM` that runs.
 - **Closure.** Every `#verify` function, method and `impl` method (non-`#verify_opaque`) of the extracted packages, plus everything they reach: called `#verify` functions (any package), `#verify impl` dictionaries passed for trait bounds, the structs / enums / traits / constants they mention, and called `#verify_opaque` / `extern "C"` functions (as axioms only).
 - **Pion-LLBC** (`compiler/src/core/llbc.pion`): a structured IR built from the AST and the ResolvedInfo side tables.
   Pure expression trees (literals, variables, wrapping arithmetic, comparisons, field / tuple reads, constructors) and monadic steps (calls, `/ % << >>`, indexing, `?`, `mut` arguments) are separated in strict left-to-right order (a pure operand is copied when a later operand may write it);
@@ -1911,10 +1955,10 @@ Types are classified as **Forbidden** (`World`, `Ptr`, `Scope`, `Channel`, `Mute
 - **Where it runs.** `tests/qbe_contract/run.sh <qbe>` (both parts, under a second, no `pionc`) runs in `test-linux.sh` after the QBE smoke test.
   CI sets `PION_QBE_CHECK=1` for the Linux x86_64 and arm64 bootstraps, the Linux E2E and the Windows x86_64 and arm64 bootstraps; macOS jobs do not run it.
   When `vendor/qbe/` changes (`scripts/ci-changes.py`, output `qbe_changed`), the Linux x86_64 bootstrap also runs `qbe -K -t arm64_apple` over the whole compiler's SSA (`PION_QBE_CROSS_CHECK=1`).
-- **Lean inputs lock.** `scripts/lean-lock.sh <pionc>` runs `pionc extract-lean` for the packages of `tests/lean/extract-pkgs.txt` into a temporary directory and hashes, by relative path and content,
-  every file it writes together with `lean/PionLean.lean`, `lean/PionLean/**`, `lean/lakefile.lean`, `lean/lean-toolchain`, `lean/lake-manifest.json`, `tests/lean/**/*.lean`,
+- **Lean inputs lock.** `scripts/lean-lock.sh <pionc>` runs `pionc extract-lean` for the packages of `tests/lean/extract-pkgs.txt` into a temporary directory and `tests/lean/heap/extract.sh`, and hashes, by relative path and content,
+  every file they write together with `lean/PionLean.lean`, `lean/PionLean/**`, `lean/lakefile.lean`, `lean/lean-toolchain`, `lean/lake-manifest.json`, `tests/lean/**/*.lean`,
   `tests/lean/extract-pkgs.txt`, `pion.toml` and `src/**` of the differential runners and negative extraction packages (`tests/lean/diff/native_runner`, `tests/lean/pr3_soundness/native_runner`,
-  `tests/lean/pr3_soundness/neg_sb_write_char`, `tests/lean/pr3_soundness/neg_raw_byte`), the borrow certificate case generator `tests/lean/borrow_cert/gen_cases.py` with its templates `native_cases.pion.in` and `Eval.lean.in`,
+  `tests/lean/pr3_soundness/neg_sb_write_char`, `tests/lean/pr3_soundness/neg_raw_byte`), the borrow certificate case generator `tests/lean/borrow_cert/gen_cases.py` with its templates `native_cases.pion.in` and `Eval.lean.in`, the scripts of `tests/lean/heap`,
   `tests/soundness/verify/**` (the base kernels and `Spec.lean`), `tests/soundness/run_mutations.sh`, `tests/soundness/mutations.py`,
   and `scripts/test-lean.sh` (its `AENEAS_REV`).
   `test-linux.sh` fails unless the fingerprint matches `tests/lean/inputs.lock` and the lock has `status verified`.
@@ -2232,6 +2276,8 @@ All symbols use `pion_` prefix and C calling convention (`arm64_apple` / `amd64_
   top-level initializers never reuse a load;
   as defense in depth, any foreign-thread `pion_rc_inc` / `pion_rc_dec` (or mask form) on an unfrozen object still aborts with `rc on non-owning thread` rather than count it in `shared_rc` and free it under its owner;
   dynamic initialization after `pion_enter_mt()` immortalizes those roots, so exported functions may read them from any thread.
+  That holds for reads alone: `Bytes::take_imm()` empties such a root as it does any other `Bytes`, so a host that calls it through one plain export while another thread uses the same `Bytes` through another (`length()` included) has to synchronize the two.
+  In Pion code no two threads can do so, since `Bytes` is `!Send` and `spawn`, `Channel::send` and `#any_thread` exports are checked for the globals they reach.
   A table that host threads read concurrently after a single-threaded warm-up and `pion_enter_mt()` must therefore be a `Send` binding (`ImmArray`, `ImmBytes`, an immutable struct, ...) or a private read-only `Array[T]` / `FixedArray[T]` / `Bytes` lookup table with a `Send` element type: both are still immortalized and deep-frozen by `pion_enter_mt()`. Foreign non-`scope` threads entering after `pion_enter_mt()` start with lazy `tls->tid == 0` until their first allocation/`pion_tls_mt()` call;
   RC/freeze checks require `cur_tid != 0` so a foreign thread never misidentifies a frozen `owner_tid == 0` object as thread-owned.)
 - `uint64_t pion_tl_get(uint32_t *id_cell, uint64_t (*init_fn)(void), int32_t is_obj);` (`#thread_local let`, §3.2: returns the calling thread's value bits, borrowed.
@@ -3593,7 +3639,7 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
 - Not to be confused with `pionc docs` (§5.11), the built-in language quick reference.
 
 
-### 5.5 `pionc extract-lean --out <dir> [--pkg <name>]... [--locked] [--offline] [--json] [<path>]`
+### 5.5 `pionc extract-lean --out <dir> [--heap] [--pkg <name>]... [--locked] [--offline] [--json] [<path>]`
 - `<path>`: a file, a package directory or a workspace root (default `.` when it has `pion.toml` / `src/`);
   `--out` is required (exit 1 otherwise).
   `--pkg <name>` (`--pkg=<name>`, `--package`, `-p`) may be repeated (preserving order and deduplicating identical names;
@@ -3610,6 +3656,9 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
   Packages whose `lean_module_name` is unique within the extracted subgraph keep their clean declared module name (e.g. `Vlib`), while colliding Lean module names (e.g. two distinct `json` sources or `my_pkg` vs `my__pkg`) are disambiguated using their canonical package ID.
 - JSON output: `{"ok":true,"out":"<dir>","packages":[{"name":"vlib","lean_mod":"Vlib","files":["Vlib/Types.lean",...],"types":N,"funs":N,"externals":["opaque_len",...]}]}` (`types`: structs + enums + traits;
   `funs`: functions + constants + trait dictionaries).
+- `--heap` writes the heap output of §3.5 instead: `<dir>/Pt/<Pkg>.lean`, `<dir>/Px/<Pkg>/M<n>.lean` and `<dir>/Px/<Pkg>.lean` for every extracted package and those it reaches, upstream first.
+  It is not cached.
+  JSON output: `{"ok":true,"out":"<dir>","packages":[{"name":"vlib","items":N},...]}` (`items`: functions, function bodies of closures and constants).
 
 ### 5.6 `pionc lint [--fix [--wrap-unsafe]] [--rule <code>]... [--locked] [--offline] [--target <target>] [--workspace] [--json] [input1 ...]`
 - Built-in independent linter enforcing 20 mandatory, zero-configuration `L_*` rules (no `pion.toml` `[lint]` toggles, no `--disable`/`--allow`/`--max-*` flags, no inline `#allow(...)` suppressions), plus 1 explicit opt-in rule enabled via repeatable `--rule <code>` / `--rule=<code>` (passing an unknown, empty, or missing rule code fails with exit `1`).

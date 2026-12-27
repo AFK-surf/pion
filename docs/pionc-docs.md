@@ -132,7 +132,7 @@ Trait objects; `x as dyn T`; object-safe only; `!Send`.
 Containers/`mut`-field structs are Unique: no use-after-move (`E_VERIFY_MOVE`); non-`mut` params are read-only, use `.copy()` (`E_VERIFY_BORROW_ESCAPE`, `E_VERIFY_MUT_ESCAPE`).
 
 ### extract-lean | extract,lean4,aeneas | §3.5 | Lean 4 extraction
-`pionc extract-lean --out lean_out .` emits Lean 4 (`Aeneas.Std` + `PionLean`). Rejected (`E_EXTRACT_UNSUPPORTED`): closures, interpolation, `as`, unmodelled builtins (`Array::sort`), `Byte`/`Int8` shifts. Gate: `sh scripts/test-lean.sh <pionc>`.
+`pionc extract-lean --out lean_out .` emits Lean 4 (`Aeneas.Std` + `PionLean`). Rejected (`E_EXTRACT_UNSUPPORTED`): closures, interpolation, `as`, unmodelled builtins (`Array::sort`), `Byte`/`Int8` shifts. `--heap`: every function, marked or not, over `PionLean.Sem`. Gate: `sh scripts/test-lean.sh <pionc>`.
 
 ## builtins — Built-in type methods
 
