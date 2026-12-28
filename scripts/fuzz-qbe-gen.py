@@ -6,8 +6,10 @@ import random,sys
 seed=int(sys.argv[1]); N=int(sys.argv[2]); R=random.Random(seed)
 out=[]
 KL=[0,1,-1,2,3,5,7,8,16,31,32,63,64,127,128,255,256,1023,4096,2147483647,-2147483648,4294967295,9223372036854775807,-9223372036854775808]
+KL_EXT=[1234567,2147483647,-2147483648,4294967295,9223372036854775807,-9223372036854775808]
 CW=['ceqw','cnew','csgew','csgtw','cslew','csltw','cugew','cugtw','culew','cultw']
 CL=[c[:-1]+'l' for c in CW]
+CL_EXT=['csltl','cultl','csgtl','cugel','ceql','cnel','csltl','cultl','csgtl','cugel','ceql','cnel','cslel','csgel','culel','cugtl']
 class F:
     def __init__(s,k): s.k=k; s.n=0; s.b=[]; s.l=['%a','%b']; s.w=[]; s.nb=0; s.cur='@start'
     def t(s): s.n+=1; return f'%t{s.n}'
@@ -37,7 +39,17 @@ class F:
             elif op in('shl','shr','sar'): r=f'w {op} {x}, {R.randrange(32)}'
             else: r=f'w {op} {x}, {s.wc()}'
             v=s.t(); s.e(f'{v} ={r}'); s.w.append(v)
+    def extcmp(s,rc=None,before_cmp=None):
+        extop=R.choice(['extuw','extsw'])
+        ev=s.t(); s.e(f'{ev} =l {extop} {s.W()}')
+        if before_cmp is not None: before_cmp()
+        other=s.L() if R.random()<.5 else str(R.choice(KL_EXT if R.random()<.8 else KL))
+        op=R.choice(CL_EXT)
+        a=(ev,other) if R.random()<.5 else (other,ev)
+        if rc is None: rc=R.choice('wl')
+        v=s.t(); s.e(f'{v} ={rc} {op} {a[0]}, {a[1]}'); return v,rc,a
     def cmp(s):
+        if R.random()<.4: return s.extcmp()
         v=s.t()
         k=R.choice('wl')
         if R.random()<.45:
@@ -66,8 +78,21 @@ class F:
         r=s.t(); q=R.random()
         s.e(f'{r} ={kk} '+(f'xor {c}, {n}' if q<.4 else f'xor {n}, {c}' if q<.55 else f'sub {n}, {c}' if q<.9 else f'sub {c}, {n}'))
         (s.l if kk=='l' else s.w).append(r); s.last=(r,kk)
-    def addr(s):
+    def addr(s,sz=1):
         # an address inside the 4096-byte buffer: 2048 + small index*scale + small offset
+        if R.random()<.4:
+            extop=R.choice(['extuw','extsw'])
+            iw=s.t(); s.e(f'{iw} =w and {s.W()}, {R.choice([15,31,63])}')
+            if extop=='extsw':
+                iw2=s.t(); s.e(f'{iw2} =w sub {iw}, 16'); iw=iw2
+            ext=s.t(); s.e(f'{ext} =l {extop} {iw}')
+            base=s.t(); s.e(f'{base} =l add %p, 2048')
+            sh={1:0,2:1,4:2,8:3}[sz]
+            if sz==1 and R.random()<.5: off=ext
+            else: off=s.t(); s.e(f'{off} =l shl {ext}, {sh}')
+            a=s.t()
+            s.e(f'{a} =l add {base}, {off}' if R.random()<.5 else f'{a} =l add {off}, {base}')
+            return a
         i=s.t(); s.e(f'{i} =l and {s.L()}, {R.choice([31,63,15])}')
         base=s.t(); s.e(f'{base} =l add %p, 2048') if R.random()<.6 else s.e(f'{base} =l add $buf, 2048')
         c1=R.randrange(-40,41); j=s.t()
@@ -82,17 +107,38 @@ class F:
         if R.random()<.2: s.l.append(j)
         return R.choice([d,d,d,a])
     def mem(s):
-        a=s.addr()
         if R.random()<.45:
-            op=R.choice(['storeb','storeh','storew','storel']); s.e(f'{op} {s.L() if op=="storel" else s.W()}, {a}')
+            op=R.choice(['storeb','storeh','storew','storel'])
+            sz={'storeb':1,'storeh':2,'storew':4,'storel':8}[op]
+            a=s.addr(sz)
+            s.e(f'{op} {s.L() if op=="storel" else s.W()}, {a}')
         else:
             op,k=R.choice([('loadsb','l'),('loadub','l'),('loadsh','l'),('loaduh','l'),('loadsw','l'),('loaduw','l'),('loadl','l'),('loadsb','w'),('loadub','w'),('loadw','w')])
+            sz={'loadsb':1,'loadub':1,'loadsh':2,'loaduh':2,'loadsw':4,'loaduw':4,'loadw':4,'loadl':8}[op]
+            a=s.addr(sz)
             v=s.t(); s.e(f'{v} ={k} {op} {a}'); (s.l if k=='l' else s.w).append(v)
     def branch(s):
         # jump on a value that a flag-setting instruction has just made
         q=R.random(); s.last=None
-        if q<.35: s.clz()
-        elif q<.6: s.mask()
+        if q<.4:
+            if R.random()<.6:
+                pk=R.choice('wl')
+                acc=s.W() if pk=='w' else s.L()
+                inc=s.t()
+                c,_,_=s.extcmp(rc='w',before_cmp=lambda: s.e(f'{inc} ={pk} add {acc}, 1'))
+                s.nb+=1; n=s.nb
+                x,y=(inc,acc) if R.random()<.5 else (acc,inc)
+                s.b.append(f'\tjnz {c}, @t{n}, @f{n}')
+                s.b.append(f'@t{n}'); s.b.append(f'\tjmp @j{n}')
+                s.b.append(f'@f{n}'); s.b.append(f'\tjmp @j{n}')
+                v=s.t(); s.b.append(f'@j{n}'); s.e(f'{v} ={pk} phi @t{n} {x}, @f{n} {y}')
+                if pk=='l': s.l=[u for u in s.l if u!=acc]+[v]
+                else: s.w=[u for u in s.w if u!=acc]+[v]
+                return
+            c,k,_=s.extcmp(rc='w')
+            s.last=(c,k)
+        elif q<.62: s.clz()
+        elif q<.78: s.mask()
         else:
             k=R.choice('wl'); v=s.t(); op=R.choice(['and','or','xor','add','sub'])
             s.e(f'{v} ={k} {op} '+(f'{s.L()}, {s.lc()}' if k=='l' else f'{s.W()}, {s.wc()}')); (s.l if k=='l' else s.w).append(v); s.last=(v,k)
@@ -131,6 +177,30 @@ class F:
             m=s.t(); s.e(f'{m} =l mul {h}, 1000003'); h=s.t(); s.e(f'{h} =l xor {m}, {v}')
         for v in s.w[-5:]:
             z=s.t(); s.e(f'{z} =l extuw {v}'); m=s.t(); s.e(f'{m} =l mul {h}, 1000003'); h=s.t(); s.e(f'{h} =l xor {m}, {z}')
+        if R.random()<.3:
+            pk=R.choice('wl')
+            acc=h
+            if pk=='w':
+                acc=s.t(); s.e(f'{acc} =w copy {h}')
+            wsrc=s.W()
+            if R.random()<.5:
+                w2=s.t(); s.e(f'{w2} =w xor {wsrc}, {R.choice([1,3,7,255])}'); wsrc=w2
+            ev=s.t(); s.e(f'{ev} =l {R.choice(["extuw","extsw"])} {wsrc}')
+            inc=s.t(); s.e(f'{inc} ={pk} add {acc}, 1')
+            other=s.L() if R.random()<.5 else str(R.choice(KL_EXT))
+            op=R.choice(CL_EXT)
+            a=(ev,other) if R.random()<.5 else (other,ev)
+            c=s.t(); s.e(f'{c} =w {op} {a[0]}, {a[1]}')
+            s.nb+=1; n=s.nb
+            x,y=(inc,acc) if R.random()<.5 else (acc,inc)
+            s.b.append(f'\tjnz {c}, @t{n}, @f{n}')
+            s.b.append(f'@t{n}'); s.b.append(f'\tjmp @j{n}')
+            s.b.append(f'@f{n}'); s.b.append(f'\tjmp @j{n}')
+            r=s.t(); s.b.append(f'@j{n}'); s.e(f'{r} ={pk} phi @t{n} {x}, @f{n} {y}')
+            if pk=='w':
+                h=s.t(); s.e(f'{h} =l extuw {r}')
+            else:
+                h=r
         return f'export function l $f{s.k}(l %a, l %b, l %p) {{\n@start\n'+'\n'.join(s.b)+f'\n\tret {h}\n}}\n'
 for k in range(N): out.append(F(k).done())
 with open(sys.argv[3],'w',encoding='utf-8',newline='\n') as f:
