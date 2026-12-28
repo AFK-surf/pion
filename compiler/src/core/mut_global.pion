@@ -628,20 +628,6 @@ fn mg_find_mut_globals(
 }
 
 ///|
-/// The package that a path in the source calls `alias_name`. For the name of a type, or of a method that was
-/// found, `resolve_decl_pkg`: another package may be imported under it.
-fn mg_resolve_pkg_alias(tc : TypeChecker, alias_name : String) -> Option[ImportedPkg] {
-  match resolve_alias_pkg(tc, alias_name) {
-    Some(ip) => Some(ip)
-    None =>
-    match lookup_imported_pkg_transitive(tc, alias_name) {
-      Some(ip) => Some(ip)
-      None => resolve_decl_pkg(tc, alias_name)
-    }
-  }
-}
-
-///|
 fn mg_split_first_qual(s : String) -> (String, String) {
   let n = s.length()
   let mut i = 0
@@ -1231,16 +1217,9 @@ fn mg_resolve_method_key(
   }
   let (p1, rest1) = mg_split_first_qual(rm)
   if p1.length() > 0 && has_qual_sep(rest1) {
-    match if path { mg_resolve_pkg_alias(tc, p1) } else { resolve_decl_pkg(tc, p1) } {
+    match if path { resolve_pkg_for_lookup(tc, p1, true) } else { resolve_decl_pkg(tc, p1) } {
       Some(ip) =>
-      match ip.tc.methods.get(rest1) {
-        Some(fi) => return Some((ip.name, "m:" + rest1, fi))
-        None =>
-        match tc.methods.get(rm) {
-          Some(fi) => return Some((ip.name, "m:" + rest1, fi))
-          None => return None
-        }
-      }
+      return match ip.tc.methods.get(rest1) { Some(fi) => Some((ip.name, "m:" + rest1, fi)); None => None }
       None => ()
     }
   }
@@ -1288,7 +1267,7 @@ fn mg_resolve_call_fn_info(
     }
     EPath(_, _, _) if sp is Some(sp) && mg_is_tparam_call(tc, sp) => None
     EPath(qual, mem, _) => {
-      if mg_resolve_pkg_alias(tc, qual) is Some(ip) {
+      if resolve_pkg_for_lookup(tc, qual, true) is Some(ip) {
         let kind = mg_import_kind(ip, mem, sp is Some(_))
         if kind != "" { return match ip.tc.fns.get(mem) { Some(fi) if kind == "f" => Some((ip.name, "f:" + mem, fi)); _ => None } }
       }
@@ -1797,14 +1776,16 @@ fn mg_shadow_buf_new(tc : TypeChecker, top_defs : Map[String, MgTopDef]) -> MgSh
 /// The keys of what `qual::mem` is, read as a value or `called`: of an import first, then of a type.
 fn mg_path_keys(tc : TypeChecker, qual : String, mem : String, called : Bool) -> Array[String] {
   let keys : Array[String] = []
-  if mg_resolve_pkg_alias(tc, qual) is Some(ip) {
+  if resolve_pkg_for_lookup(tc, qual, true) is Some(ip) {
     let kind = mg_import_kind(ip, mem, called)
     if kind != "" { keys.push("ext:" + ip.name + ":" + kind + ":" + mem); return keys }
   }
+  let mut qual = qual
   let (p1, ty_part) = mg_split_first_qual(qual)
-  if p1.length() > 0 && ty_part.length() > 0 && mg_resolve_pkg_alias(tc, p1) is Some(ip) {
+  if p1.length() > 0 && ty_part.length() > 0 && resolve_pkg_for_lookup(tc, p1, true) is Some(ip) {
     keys.push("ext:" + ip.name + ":m:" + ty_part + "::" + mem)
     keys.push("ext:" + ip.name + ":i:" + ty_part + "::" + mem)
+    qual = ip.name + "::" + ty_part
   }
   let own = tc.structs.contains(qual) || tc.enums.contains(qual)
   if own || tc.methods.contains(qual + "::" + mem) { keys.push("m:" + qual + "::" + mem) }
@@ -4552,7 +4533,7 @@ fn mg_oblig_param_tys(tc : TypeChecker, tm : String, targ : Ty) -> (Array[Ty], A
   let (ctr, mn) = mg_split_last_qual(tm)
   for k in tc.impls_by_target.get(mg_canon_ty_base(tc, targ)).unwrap_or([]) {
     match tc.impls.get(k) {
-      Some(ii) if canon_trait_name(tc, ii.trait_name) == ctr =>
+      Some(ii) if ii.trait_name == ctr =>
         match ii.methods.get(mn) {
           Some(fi) => {
             // A closure given to the method is called with values of its parameter types.
@@ -5817,7 +5798,7 @@ fn mg_add_impl_trait_edges(tc : TypeChecker, rm : String, edges : Array[String])
         match tc.impls.get(keys[i]) {
           Some(ii) =>
             if ii.trait_name != "@builtin:Eq" && ii.target_type == tname && ii.methods.contains(m) {
-              edges.push("it:" + canon_trait_name(tc, ii.trait_name) + "|" + tname + "|" + m)
+              edges.push("it:" + ii.trait_name + "|" + tname + "|" + m)
             }
           None => ()
         }

@@ -7109,13 +7109,9 @@ fn check_package_with_imports_mapped_plan_qt(
           // struct / enum; an imported one is caught on the resolved type.
           let named_generic = tc_is_builtin_generic_name(id.target_type) ||
             tc_is_weak_builtin_name(tc, id.target_type) ||
-            (match tc.structs.get(id.target_type) {
+            !has_qual_sep(id.target_type) && (match tc.structs.get(id.target_type) {
               Some(si) => si.decl.type_params.length() > 0
-              None => false
-            }) ||
-            (match tc.enums.get(id.target_type) {
-              Some(ei) => ei.decl.type_params.length() > 0
-              None => false
+              None => tc.enums.get(id.target_type) is Some(ei) && ei.decl.type_params.length() > 0
             })
           let target_ty = if named_generic {
             TError
@@ -9432,7 +9428,7 @@ fn tc_err_static_self_method(tc : TypeChecker, sp : Span, qual : String, trait_n
 /// The declared parameters of method `mem` of trait `tname` (the single
 /// source of labels and defaults for every impl), `fallback` when unknown.
 fn tc_trait_method_params(tc : TypeChecker, tname : String, mem : String, fallback : Array[Param]) -> Array[Param] {
-  match lookup_trait_allow_private(tc, canon_trait_name(tc, tname)) {
+  match lookup_trait_allow_private(tc, tname) {
     Some(ti) => {
       let mi = trait_method_index(ti, mem)
       if mi >= 0 && mi < ti.decl.methods.length() { ti.decl.methods[mi].params } else { fallback }
@@ -9647,7 +9643,7 @@ fn check_tparam_static_call(
           } else {
             match hit {
               Some((prev, _, _)) =>
-                if canon_trait_name(tc, prev) != canon_trait_name(tc, bounds[bi]) {
+                if prev != bounds[bi] {
                   tc_err(
                     tc,
                     sp,
@@ -9705,7 +9701,7 @@ fn check_tparam_static_call(
     }
   }
   let rt = check_bound_call(tc, env, tp_name, BoundPick::{ bound, info: tinfo, at: mi, rivals: "" }, args, sp, "ECall", 0)
-  tc_record_static_trait_call(tc, env, TParam(tp_name), canon_trait_name(tc, bound), bound + "::" + tp_name + "::" + mem, qsp, sp)
+  tc_record_static_trait_call(tc, env, TParam(tp_name), bound, bound + "::" + tp_name + "::" + mem, qsp, sp)
   rt
 }
 
@@ -9723,11 +9719,10 @@ fn check_bound_call(
   for t in tm.param_tys { ptys.push(subst_ty(t, self_subst)) }
   check_trait_call_args(tc, env, decl.params, ptys, offset, args, p.bound + "::" + tm.name, sp,
     recv=recv, recv_pre=recv_pre, tparam_bound=true, is_unsafe=decl.is_unsafe, first=first)
-  let c_trait = canon_trait_name(tc, p.bound)
   let target = p.bound + "::" + tp + "::" + tm.name
   let key = span_idx_intern_base(tc.span_idx, sp)
-  tc.resolved_trait_methods.set(key, c_trait)
-  tc.tparam_trait_calls.set(key, tp + "|" + c_trait + "::" + tm.name)
+  tc.resolved_trait_methods.set(key, p.bound)
+  tc.tparam_trait_calls.set(key, tp + "|" + p.bound + "::" + tm.name)
   if recv is None { rm_set(tc.resolved_method_calls, sp, RM_TAG_BARE, "." + tm.name) }
   if env.in_verify || tc.record_analyze || env.record_pir_tys { tc_set_call_target(tc, sp, target) }
   let rt = subst_ty(tm.ret_ty, self_subst)
@@ -9844,7 +9839,7 @@ fn check_impl_static_call(
     }
   }
   let rt = check_impl_call(tc, env, p, mem, args, sp, "ECall", 0)
-  tc_record_static_trait_call(tc, env, self_ty, canon_trait_name(tc, p.impl_of.trait_name), p.impl_of.trait_name + "::" + tname + "::" + mem, qsp, sp)
+  tc_record_static_trait_call(tc, env, self_ty, p.impl_of.trait_name, p.impl_of.trait_name + "::" + tname + "::" + mem, qsp, sp)
   Some(rt)
 }
 
@@ -9872,7 +9867,7 @@ fn check_trait_path_call(
   }
   let name = qual + "::" + mem
   let at = trait_method_index(info, mem)
-  let c_trait = canon_trait_name(tc, found.canon_name)
+  let c_trait = found.canon_name
   // A method that the trait does not declare may be in impls of it.
   let (params, ptys) = if at >= 0 { (info.decl.methods[at].params, info.methods[at].param_tys) } else {
     match tc_undeclared_method(tc, c_trait, mem) { Some(fi) => (fi.decl.params, fi.param_tys); None => return None }
@@ -9921,7 +9916,7 @@ fn check_trait_path_call(
         "a method that `" + qual + "` declares", "`" + mem + "`", "declare `" + mem + "` in `" + qual + "`, or call it on a value of a type whose impl has it")
     TParam(tp) => {
       for b in env.type_bounds.get(tp).unwrap_or([]) {
-        if canon_trait_name(tc, b) == c_trait {
+        if b == c_trait {
           let rt = check_bound_call(tc, env, tp, BoundPick::{ bound: b, info, at, rivals: "" }, args, sp, "ECall", 0, recv_pre=proof, first=first)
           tc_record_static_trait_call(tc, env, ty, c_trait, b + "::" + tp + "::" + mem, qsp, sp)
           return Some(rt)
@@ -10071,7 +10066,7 @@ pub fn trait_method_has_recv(tinfo : TraitInfo, mi : Int) -> Bool {
 /// an impl whose trait is unknown) falls back to `impl_fn_has_recv`.
 pub fn impl_method_has_recv(tc : TypeChecker, ii : ImplInfo, mem : String, fi : FnInfo) -> Bool {
   if ii.trait_name != "@builtin:Eq" {
-    match lookup_trait_allow_private(tc, canon_trait_name(tc, ii.trait_name)) {
+    match lookup_trait_allow_private(tc, ii.trait_name) {
       Some(ti) if trait_method_index(ti, mem) >= 0 => return trait_method_has_recv(ti, trait_method_index(ti, mem))
       _ => ()
     }
