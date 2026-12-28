@@ -1141,6 +1141,8 @@ bench "bench name" {
   - `while cond { ... }` (including `while expr is Pattern { ... }` and `while let Pattern = expr { ... }`)
   - `for i = 0; i < n; i = i + 1 { ... }`, `for i in start..end { ... }` / `for i in start..<end { ... }` (half-open `[start, end)`), `for i in start..=end { ... }` (closed `[start, end]`, overflow-safe), `for x in arr { ... }` and `for i, x in arr { ... }` (`Array[T]`, `FixedArray[T]`, and `ImmArray[T]`). In a C-style `for x = init; cond; step { ... }` whose initializer is a bare identifier assignment, the initializer desugars to a fresh loop-scoped mutable binding `for let mut x = init; cond; step { ... }`: `init` is evaluated in the enclosing scope (so `for x = x + 1; ...` reads the outer `x`), the binding shadows any outer `x` without modifying it, and it goes out of scope when the loop ends.
     Non-identifier initializer targets (`for s.pos = 0; ...`, `for arr[0] = 0; ...`, `for (x) = 0; ...`) and compound-assignment initializers (`for i += 1; ...`) remain ordinary assignments.
+    The `step` clause cannot declare a named variable (`let x = ...` or `let (x, _) = ...`, rejected with `E_TYPE_MISMATCH`);
+    assignments, calls, and wildcard discards such as `let _ = ...` are allowed, and `step` is checked and lowered in its own inner scope so bindings such as `let _ : World = ...` never leak into the loop body.
     Observable semantics of `for [i,] x in arr`:
     1. The iterable expression `arr` is evaluated **once** before the loop starts.
     2. The iteration count is fixed to `init_len = arr.length()` sampled once at loop entry (elements pushed during the loop are not visited).
