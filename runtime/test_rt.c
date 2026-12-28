@@ -12765,6 +12765,40 @@ static void test_mt_local_map_hint(void) {
     printf("[PASS] mt_local_map_hint (4 threads: updates/ABA/arr_drop/int-key/frozen/Mutex)\n");
 }
 
+#ifdef _WIN32
+static DWORD WINAPI mt_arr_drop_map_hint_thread(LPVOID arg) {
+    (void)arg;
+    assert(pion_mt_flag != 0u && pion_cur_tid() > 1u);
+    check_map_hint_sibling_finalizer(1, 1);
+    return 0;
+}
+#else
+static void *mt_arr_drop_map_hint_thread(void *arg) {
+    (void)arg;
+    assert(pion_mt_flag != 0u && pion_cur_tid() > 1u);
+    check_map_hint_sibling_finalizer(1, 1);
+    return NULL;
+}
+#endif
+
+/* Runs after MT mode is active on a fresh worker thread so non-Apple targets
+ * hit pion_arr_drop_mt (and Apple hits pion_arr_drop's MT branch) when a
+ * sibling finalizer repopulates tls->map_hint before a leaf key is freed. */
+static void test_mt_arr_drop_map_hint_sibling_finalizer(void) {
+    assert(pion_mt_flag != 0u);
+#ifdef _WIN32
+    HANDLE th = CreateThread(NULL, 0, mt_arr_drop_map_hint_thread, NULL, 0, NULL);
+    assert(th != NULL);
+    assert(WaitForSingleObject(th, INFINITE) == WAIT_OBJECT_0);
+    CloseHandle(th);
+#else
+    pthread_t th;
+    assert(pthread_create(&th, NULL, mt_arr_drop_map_hint_thread, NULL) == 0);
+    assert(pthread_join(th, NULL) == 0);
+#endif
+    printf("[PASS] mt_arr_drop_map_hint_sibling_finalizer\n");
+}
+
 #ifndef _WIN32
 typedef struct {
     const char *path;
@@ -18565,6 +18599,7 @@ int main(int argc, char **argv) {
     test_bytes_new_zero_page_and_dirty_recycle();
     test_arr_new_zero_flag();
     test_mt_local_map_hint();
+    test_mt_arr_drop_map_hint_sibling_finalizer();
     test_child_checks(argv[0]);
     test_rc_owner_strbuf_take();
     test_zero_copy_fs_read_and_chan_closed(argc, argv);
