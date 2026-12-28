@@ -106,11 +106,13 @@ class Protection(unittest.TestCase):
     def test_formal_proofs_producer(self):
         git = p.git
         formal = git("show", "HEAD:.github/workflows/formal-proofs.yml").decode()
-        self.assertEqual(formal.count("key: " + p.LEAN_PROOF), 1)
+        self.assertEqual(formal.count("key: " + p.LEAN_TOOLCHAIN), 1)
+        self.assertEqual(formal.count("key: " + p.LEAN_BUILD), 1)
         self.assertEqual(formal.count("key: " + p.LEAN_CAS), 1)
         self.assertEqual(formal.count("key: " + p.GENMC), 2)
         genmc_head, genmc_tail = formal.rsplit("key: " + p.GENMC, 1)
-        for bad in (formal.replace("key: " + p.LEAN_PROOF, "key: lean-proof-v5-"),
+        for bad in (formal.replace("key: " + p.LEAN_TOOLCHAIN, "key: lean-toolchain-v2-"),
+                    formal.replace("key: " + p.LEAN_BUILD, "key: lean-build-v2-"),
                     formal.replace("key: " + p.LEAN_CAS, "key: lean-pion-cas-v2-"),
                     formal.replace("key: " + p.GENMC, "key: genmc-noble-arm64-", 1),
                     genmc_head + "key: genmc-noble-arm64-" + genmc_tail):
@@ -268,24 +270,24 @@ class Protection(unittest.TestCase):
         self.assertEqual(set(later_candidates), {7, 41, 42, 43, 44})
         self.assertTrue({50, 51} <= later_keep.keys())
 
-    def test_lean_proof_v4_hard_cap_and_grace(self):
-        # 5 fresh lean-proof-v4 entries (3 aged 2h..3h past 30m grace; 2 newest at 10m/5m kept).
-        lp_pre = p.LEAN_PROOF + "1" * 64 + "-" + "2" * 64 + "-Linux-X64-v4.4.0-" + "3" * 40 + "-"
+    def test_lean_build_v1_hard_cap_and_grace(self):
+        # 5 fresh lean-build-v1 entries (3 aged 2h..3h past 30m grace; 2 newest at 10m/5m kept).
+        lb_pre = p.LEAN_BUILD + "1" * 64 + "-" + "2" * 64 + "-Linux-X64-v4.4.0-" + "3" * 40 + "-"
         fmt = lambda delta: (NOW - delta).strftime("%Y-%m-%dT%H:%M:%SZ")
         for ident, mins in ((40, 180), (41, 150), (42, 120), (43, 10), (44, 5)):
             ts = fmt(p.dt.timedelta(minutes=mins))
-            self.rows[ident] = entry(ident, lp_pre + f"{ident:064x}", created_at=ts, last_accessed_at=ts)
+            self.rows[ident] = entry(ident, lb_pre + f"{ident:064x}", created_at=ts, last_accessed_at=ts)
         # Grace-window checks relative to the two kept newest entries (43, 44).
-        self.rows[50] = entry(50, lp_pre + f"{50:064x}", created_at=fmt(p.dt.timedelta(minutes=29)),
+        self.rows[50] = entry(50, lb_pre + f"{50:064x}", created_at=fmt(p.dt.timedelta(minutes=29)),
                               last_accessed_at=fmt(p.dt.timedelta(minutes=29)))
-        self.rows[51] = entry(51, lp_pre + f"{51:064x}", created_at=OLD,
+        self.rows[51] = entry(51, lb_pre + f"{51:064x}", created_at=OLD,
                               last_accessed_at=fmt(p.dt.timedelta(minutes=15)))
-        self.rows[52] = entry(52, lp_pre + f"{52:064x}", created_at=fmt(p.dt.timedelta(minutes=30)),
+        self.rows[52] = entry(52, lb_pre + f"{52:064x}", created_at=fmt(p.dt.timedelta(minutes=30)),
                               last_accessed_at=fmt(p.dt.timedelta(minutes=30)))
-        self.rows[53] = entry(53, lp_pre + f"{53:064x}", created_at=fmt(p.dt.timedelta(minutes=30, seconds=1)),
+        self.rows[53] = entry(53, lb_pre + f"{53:064x}", created_at=fmt(p.dt.timedelta(minutes=30, seconds=1)),
                               last_accessed_at=fmt(p.dt.timedelta(minutes=30, seconds=1)))
-        self.rows[60] = entry(60, lp_pre + "a" * 64, ref="refs/pull/1/merge", created_at=NEW, last_accessed_at=NEW)
-        self.rows[61] = entry(61, lp_pre + "short", created_at=NEW, last_accessed_at=NEW)
+        self.rows[60] = entry(60, lb_pre + "a" * 64, ref="refs/pull/1/merge", created_at=NEW, last_accessed_at=NEW)
+        self.rows[61] = entry(61, lb_pre + "short", created_at=NEW, last_accessed_at=NEW)
         candidates, keep = p.plan(self.rows, self.keys, CUTOFF, now=NOW)
         self.assertEqual(set(candidates), {7, 40, 41, 42, 53})
         self.assertEqual(keep[50], "recent")
@@ -349,12 +351,19 @@ class Protection(unittest.TestCase):
             self.rows[i] = entry(i, p.QBE_LINUX + f"{i:064x}-" + "1" * 16,
                                  created_at=f"2026-12-{i:02d}T00:00:00Z")
         self.rows[12] = entry(12, p.QBE_LINUX + "e" * 63 + "-" + "1" * 16)
-        # lean-proof-v4: keep newest 2 complete generations; retired lean-proof-v3 is pruned first.
-        lp_pre = p.LEAN_PROOF + "1" * 64 + "-" + "2" * 64 + "-Linux-X64-v4.4.0-" + "3" * 40 + "-"
+        # lean-toolchain-v1: keep newest 2 complete generations + recent + other ref.
+        lt_pre = p.LEAN_TOOLCHAIN + "1" * 64 + "-Linux-X64-v4.4.0-" + "3" * 40 + "-"
+        for i in range(29, 32):
+            self.rows[i] = entry(i, lt_pre + f"{i:064x}",
+                                 created_at=f"2026-12-{i - 20:02d}T00:00:00Z")
+        self.rows[32] = entry(32, lt_pre + "bad")
+        self.rows[33] = entry(33, lt_pre + "8" * 64, last_accessed_at=NEW)
+        # lean-build-v1: keep newest 2 complete generations; retired lean-proof-v3/v4 are pruned first.
+        lb_pre = p.LEAN_BUILD + "1" * 64 + "-" + "2" * 64 + "-Linux-X64-v4.4.0-" + "3" * 40 + "-"
         for i in range(13, 16):
-            self.rows[i] = entry(i, lp_pre + f"{i:064x}",
+            self.rows[i] = entry(i, lb_pre + f"{i:064x}",
                                  created_at=f"2026-12-{i:02d}T00:00:00Z")
-        self.rows[16] = entry(16, lp_pre + "bad")
+        self.rows[16] = entry(16, lb_pre + "bad")
         # lean-pion-cas-v1: keep newest 2 complete generations.
         lc_pre = p.LEAN_CAS + "Linux-X64-" + "4" * 64 + "-"
         for i in range(17, 20):
@@ -368,17 +377,23 @@ class Protection(unittest.TestCase):
                                  created_at=f"2026-12-{i - 10:02d}T00:00:00Z")
         self.rows[24] = entry(24, gm_pre + "short")
         retired_v3 = "lean-proof-v3-" + "1" * 64 + "-" + "2" * 64 + "-Linux-X64-v4.4.0-" + "3" * 40 + "-"
+        retired_v4 = "lean-proof-v4-" + "1" * 64 + "-" + "2" * 64 + "-Linux-X64-v4.4.0-" + "3" * 40 + "-"
         self.rows[25] = entry(25, retired_v3 + "5" * 64)
         self.rows[26] = entry(26, retired_v3 + "bad")
         self.rows[27] = entry(27, retired_v3 + "6" * 64, last_accessed_at=NEW)
         self.rows[28] = entry(28, retired_v3 + "7" * 64, ref="refs/pull/1/merge")
+        self.rows[34] = entry(34, retired_v4 + "9" * 64, last_accessed_at=NEW)
+        self.rows[35] = entry(35, retired_v4 + "a" * 64, ref="refs/pull/1/merge")
         candidates, keep = p.plan(self.rows, self.keys, CUTOFF)
-        self.assertEqual(candidates[:3], [7, 25, 27])
-        self.assertEqual(set(candidates), {7, 8, 9, 13, 17, 21, 25, 27})
-        self.assertTrue({10, 11, 14, 15, 18, 19, 22, 23} <= keep.keys())
+        self.assertEqual(candidates[:4], [7, 25, 27, 34])
+        self.assertEqual(set(candidates), {7, 8, 9, 13, 17, 21, 25, 27, 29, 34})
+        self.assertTrue({10, 11, 14, 15, 18, 19, 22, 23, 30, 31, 33} <= keep.keys())
         self.assertNotIn(27, keep)
+        self.assertNotIn(34, keep)
         self.assertEqual(keep[28], "other ref")
-        for bad in (12, 16, 20, 24, 26):
+        self.assertEqual(keep[35], "other ref")
+        self.assertEqual(keep[33], "recent")
+        for bad in (12, 16, 20, 24, 26, 32):
             self.assertEqual(keep[bad], "outside allowlist")
 
     def test_concurrent_change(self):
@@ -571,7 +586,7 @@ def replay(path):
         assert row["ref"] == p.MAIN
         if p.RETIRED.fullmatch(row["key"]):
             continue
-        if not row["key"].startswith((p.LEAN_CAS, p.LEAN_PROOF)):
+        if not row["key"].startswith((p.LEAN_CAS, p.LEAN_BUILD)):
             assert max(p.timestamp(row[k]) for k in ("created_at", "last_accessed_at")) < CUTOFF
         else:
             assert max(p.timestamp(row[k]) for k in ("created_at", "last_accessed_at")) < NOW - p.LEAN_CAS_GRACE

@@ -7,14 +7,16 @@ on:
     branches: [main]
     paths:
       # Only paths that invalidate the caches saved on main (genmc, qbe,
-      # lean-seed, and the lean-pion-cas restore-keys prefix). PRs and
-      # merge_group still run the full workflow on all relevant paths.
+      # lean-toolchain, lean-build, and the lean-pion-cas restore-keys prefix).
+      # PRs and merge_group still run the full workflow on all relevant paths.
       - '.github/workflows/formal-proofs.yml'
       - 'bootstrap/pionc-seed.ssa.gz'
       - 'lean/lean-toolchain'
       - 'lean/lake-manifest.json'
+      - 'lean/lakefile.lean'
       - 'lean/PionLean.lean'
       - 'lean/PionLean/**'
+      - 'tests/lean/inputs.lock'
       - 'runtime/**'
       - 'scripts/build-qbe.sh'
       - 'vendor/qbe/**'
@@ -397,7 +399,17 @@ jobs:
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ runner.temp }}/lean-seed
-          key: lean-proof-v4-${{ env.LEAN_SEED_SHA256 }}-${{ env.LEAN_PROOFS_SEED_SHA256 }}-${{ runner.os }}-${{ runner.arch }}-${{ env.ELAN_VERSION }}-${{ env.AENEAS_REV }}-${{ hashFiles('lean/lean-toolchain', 'lean/lake-manifest.json', 'lean/PionLean.lean', 'lean/PionLean/**') }}
+          key: lean-toolchain-v1-${{ env.LEAN_SEED_SHA256 }}-${{ runner.os }}-${{ runner.arch }}-${{ env.ELAN_VERSION }}-${{ env.AENEAS_REV }}-${{ hashFiles('lean/lean-toolchain', 'lean/lake-manifest.json') }}
+
+      - name: Restore Lean build cache
+        if: steps.changes.outputs.run == 'true'
+        id: lean-build
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/lean-build
+          key: lean-build-v1-${{ env.LEAN_SEED_SHA256 }}-${{ env.LEAN_PROOFS_SEED_SHA256 }}-${{ runner.os }}-${{ runner.arch }}-${{ env.ELAN_VERSION }}-${{ env.AENEAS_REV }}-${{ hashFiles('lean/lean-toolchain', 'lean/lake-manifest.json', 'lean/lakefile.lean', 'lean/PionLean.lean', 'lean/PionLean/**', 'tests/lean/inputs.lock') }}
+          restore-keys: |
+            lean-build-v1-${{ env.LEAN_SEED_SHA256 }}-${{ env.LEAN_PROOFS_SEED_SHA256 }}-${{ runner.os }}-${{ runner.arch }}-${{ env.ELAN_VERSION }}-${{ env.AENEAS_REV }}-
 
       - name: Restore Pion build cache
         if: steps.changes.outputs.run == 'true'
@@ -412,24 +424,29 @@ jobs:
         if: steps.changes.outputs.run == 'true'
         env:
           LEAN_SEED_CACHE_HIT: ${{ steps.lean-seed.outputs.cache-hit }}
+          LEAN_BUILD_MATCHED: ${{ steps.lean-build.outputs.cache-matched-key }}
           BOOTSTRAP_PIONC: ${{ steps.bootstrap.outputs.pionc }}
           PION_CACHE_DIR: ${{ runner.temp }}/lean-pion-cas
         run: |
           git status --porcelain --untracked-files=all --ignored > "$RUNNER_TEMP/lean-tree.before"
           bin="$RUNNER_TEMP/lean-pion/bin"
           lib="$RUNNER_TEMP/lean-pion/lib"
-          install_lean_seed() {
-            releases=https://github.com/AFK-surf/pion/releases/download
-            seed="$RUNNER_TEMP/lean-seed"
-            upstream=lean-aeneas-seed-linux-x86_64.tar.zst
-            baseline=lean-proofs-baseline-linux-x86_64.tar.zst
+          releases=https://github.com/AFK-surf/pion/releases/download
+          seed="$RUNNER_TEMP/lean-seed"
+          build_dir="$RUNNER_TEMP/lean-build"
+          upstream=lean-aeneas-seed-linux-x86_64.tar.zst
+          baseline=lean-proofs-baseline-linux-x86_64.tar.zst
+
+          install_lean_toolchain() {
             curl -fsSL --retry 1 "$releases/lean-seed-v2/$upstream" -o "$RUNNER_TEMP/$upstream"
             echo "$LEAN_SEED_SHA256  $RUNNER_TEMP/$upstream" | sha256sum -c -
             mkdir -p "$seed"
             tar --zstd -xf "$RUNNER_TEMP/$upstream" -C "$seed"
+          }
+
+          fetch_lean_baseline() {
             curl -fsSL --retry 1 "$releases/lean-seed-v18/$baseline" -o "$RUNNER_TEMP/$baseline"
             echo "$LEAN_PROOFS_SEED_SHA256  $RUNNER_TEMP/$baseline" | sha256sum -c -
-            tar --zstd -xf "$RUNNER_TEMP/$baseline" -C "$seed/build"
           }
 
           build_candidate() {
@@ -452,20 +469,41 @@ jobs:
               "$BOOTSTRAP_PIONC" build -o "$bin/pionc" compiler/src/core compiler/src/cli
           }
 
+          seed_pid=""
+          baseline_pid=""
           if [ "$LEAN_SEED_CACHE_HIT" != true ]; then
-            install_lean_seed &
+            install_lean_toolchain &
             seed_pid=$!
+          fi
+          if [ -z "$LEAN_BUILD_MATCHED" ]; then
+            fetch_lean_baseline &
+            baseline_pid=$!
+          fi
+          if [ -n "$seed_pid" ] || [ -n "$baseline_pid" ]; then
             build_candidate &
             build_pid=$!
             seed_status=0
+            baseline_status=0
             build_status=0
-            wait "$seed_pid" || seed_status=$?
+            if [ -n "$seed_pid" ]; then wait "$seed_pid" || seed_status=$?; fi
+            if [ -n "$baseline_pid" ]; then wait "$baseline_pid" || baseline_status=$?; fi
             wait "$build_pid" || build_status=$?
             [ "$seed_status" -eq 0 ] || exit "$seed_status"
+            [ "$baseline_status" -eq 0 ] || exit "$baseline_status"
             [ "$build_status" -eq 0 ] || exit "$build_status"
           else
             build_candidate
           fi
+          if [ -z "$LEAN_BUILD_MATCHED" ]; then
+            rm -rf "$build_dir"
+            if [ -d "$seed/build" ]; then
+              mv "$seed/build" "$build_dir"
+            else
+              mkdir -p "$build_dir"
+            fi
+            tar --zstd -xf "$RUNNER_TEMP/$baseline" -C "$build_dir"
+          fi
+          rm -rf "$seed/build"
           export PION_QBE="$bin/qbe"
           export PION_RT_LIB="$lib/libpionrt.a"
           export PATH="$ELAN_HOME/bin:$PATH"
@@ -474,7 +512,7 @@ jobs:
           [ "$(cat "$RUNNER_TEMP/lean-seed/aeneas-rev")" = "$AENEAS_REV" ]
           export LEAN_MOVE_SEED=1
           export LEAN_PACKAGES_SEED="$RUNNER_TEMP/lean-seed/packages"
-          export LEAN_BUILD_SEED="$RUNNER_TEMP/lean-seed/build"
+          export LEAN_BUILD_SEED="$build_dir"
           export LEAN_SEED_OVERRIDES="$RUNNER_TEMP/lean-seed/package-overrides.json"
           # Aeneas disables precompiled meta modules when CI is set. The seed
           # was built with those modules enabled.
@@ -492,11 +530,11 @@ jobs:
             ${{ runner.temp }}/lean-qbe-build
           key: qbe-linux-x86_64-v1-${{ hashFiles('vendor/qbe/**', 'scripts/build-qbe.sh') }}-${{ steps.qbe_key.outputs.h }}
 
-      - name: Collect the warmed package cache
+      - name: Collect the warmed toolchain cache
         if: github.ref == 'refs/heads/main' && steps.changes.outputs.run == 'true' && steps.lean-seed.outputs.cache-hit != 'true'
         run: |
+          rm -rf "$RUNNER_TEMP/lean-seed/packages" "$RUNNER_TEMP/lean-seed/build"
           mv "$LEAN_WORK/proj/.lake/packages" "$RUNNER_TEMP/lean-seed/packages"
-          mv "$LEAN_WORK/proj/.lake/build" "$RUNNER_TEMP/lean-seed/build"
 
       - name: Save Lean toolchain and dependencies
         if: github.ref == 'refs/heads/main' && steps.changes.outputs.run == 'true' && steps.lean-seed.outputs.cache-hit != 'true'
@@ -504,6 +542,19 @@ jobs:
         with:
           path: ${{ runner.temp }}/lean-seed
           key: ${{ steps.lean-seed.outputs.cache-primary-key }}
+
+      - name: Collect the warmed Lean build cache
+        if: github.ref == 'refs/heads/main' && steps.changes.outputs.run == 'true' && steps.lean-build.outputs.cache-hit != 'true'
+        run: |
+          rm -rf "$RUNNER_TEMP/lean-build"
+          mv "$LEAN_WORK/proj/.lake/build" "$RUNNER_TEMP/lean-build"
+
+      - name: Save Lean build cache
+        if: github.ref == 'refs/heads/main' && steps.changes.outputs.run == 'true' && steps.lean-build.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/lean-build
+          key: ${{ steps.lean-build.outputs.cache-primary-key }}
 
       - name: Save Pion build cache
         if: github.ref == 'refs/heads/main' && steps.changes.outputs.run == 'true' && steps.pion-cas.outputs.cache-hit != 'true'

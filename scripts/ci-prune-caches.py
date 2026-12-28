@@ -37,9 +37,13 @@ QBE_SAN = "qbe-san-linux-"
 QBE_SAN_PRODUCERS = tuple(QBE_SAN + arch + "-v1-${{ hashFiles('vendor/qbe/**', 'scripts/build-qbe-san.sh') }}-"
                           for arch in ("x86_64", "arm64"))
 QBE_SAN_KEY = re.compile(re.escape(QBE_SAN) + "(x86_64|arm64)-v1-(" + HEX + r")-[0-9a-f]{16}")
-LEAN_PROOF = "lean-proof-v4-"
-LEAN_PROOF_KEY = re.compile(
-    re.escape(LEAN_PROOF) + HEX + "-" + HEX
+LEAN_TOOLCHAIN = "lean-toolchain-v1-"
+LEAN_TOOLCHAIN_KEY = re.compile(
+    re.escape(LEAN_TOOLCHAIN) + HEX
+    + r"-([A-Za-z0-9]+-[A-Za-z0-9]+)-v[0-9.]+-[0-9a-f]{40}-(" + HEX + r")")
+LEAN_BUILD = "lean-build-v1-"
+LEAN_BUILD_KEY = re.compile(
+    re.escape(LEAN_BUILD) + HEX + "-" + HEX
     + r"-([A-Za-z0-9]+-[A-Za-z0-9]+)-v[0-9.]+-[0-9a-f]{40}-(" + HEX + r")")
 LEAN_CAS = "lean-pion-cas-v1-"
 LEAN_CAS_KEY = re.compile(
@@ -55,7 +59,7 @@ RETIRED = re.compile(
     + r"|cross-zig-0\.17\.1-linux-(?:(?:x64|arm64)-dist-v4|(?:x64|x64-e2e|arm64)-v3)"
     + r"|cross-zig-0\.17\.1-linux-x64-prep-v5-" + HEX + r"-(?:full|part)-[0-9a-f]{16}"
     + r"|pion-site-tc-linux-x64-" + HEX
-    + r"|lean-proof-v3-" + HEX + "-" + HEX + r"-[A-Za-z0-9]+-[A-Za-z0-9]+-v[0-9.]+-[0-9a-f]{40}-" + HEX)
+    + r"|lean-proof-v[34]-" + HEX + "-" + HEX + r"-[A-Za-z0-9]+-[A-Za-z0-9]+-v[0-9.]+-[0-9a-f]{40}-" + HEX)
 ROLLING = re.compile(re.escape(ZIG) + "(" + "|".join(LANES) + ")-v5-("
                      + HEX + r")-(?:(full|part)-)?[0-9a-f]{16}")
 
@@ -98,7 +102,9 @@ def production_keys():
                           + re.escape(producer + "${{ steps.qbe_san_key.outputs.h }}"), ci, re.S) is not None,
                 "unknown sanitized QBE producer")
     for action, prefix, label in (("restore", GENMC, "GenMC"), ("save", GENMC, "GenMC"),
-                                  ("restore", LEAN_PROOF, "Lean proof"), ("restore", LEAN_CAS, "Lean CAS")):
+                                  ("restore", LEAN_TOOLCHAIN, "Lean toolchain"),
+                                  ("restore", LEAN_BUILD, "Lean build"),
+                                  ("restore", LEAN_CAS, "Lean CAS")):
         require(re.search(
             r"uses: actions/cache/" + action + r"@[0-9a-f]+\b(?:(?!\n      - ).)*?\n\s+with:(?:(?!\n      - ).)*?\n\s+key:\s*"
             + re.escape(prefix), formal, re.S) is not None, f"unknown {label} producer")
@@ -196,8 +202,10 @@ def plan(rows, producers, cutoff, now=None):
             lane, generation, state = "qbe-linux-x86_64", qlmatch[1], "full"
         elif (qsmatch := QBE_SAN_KEY.fullmatch(key)):
             lane, generation, state = QBE_SAN + qsmatch[1], qsmatch[2], "full"
-        elif (lpmatch := LEAN_PROOF_KEY.fullmatch(key)):
-            lane, generation, state = "lean-proof-" + lpmatch[1], lpmatch[2], "full"
+        elif (ltmatch := LEAN_TOOLCHAIN_KEY.fullmatch(key)):
+            lane, generation, state = "lean-toolchain-" + ltmatch[1], ltmatch[2], "full"
+        elif (lbmatch := LEAN_BUILD_KEY.fullmatch(key)):
+            lane, generation, state = "lean-build-" + lbmatch[1], lbmatch[2], "full"
         elif (lcmatch := LEAN_CAS_KEY.fullmatch(key)):
             lane, generation, state = "lean-pion-cas-" + lcmatch[1], lcmatch[2] + "-" + lcmatch[3], "full"
         elif (gmatch := GENMC_KEY.fullmatch(key)):
@@ -207,12 +215,12 @@ def plan(rows, producers, cutoff, now=None):
         else:
             keep[ident] = "outside allowlist"
             continue
-        # lean-pion-cas and lean-proof churn rapidly on main and restore by exact key
-        # (or prefix fallback for lean-pion-cas); cap both to LEAN_CAS_KEEP newest
-        # entries per (lane, version) while keeping a short grace window so
-        # concurrent PR restores do not hit a cache deleted mid-run.
+        # lean-pion-cas and lean-build churn rapidly on main and restore by exact key
+        # or prefix fallback; cap both to LEAN_CAS_KEEP newest entries per
+        # (lane, version) while keeping a short grace window so concurrent PR
+        # restores do not hit a cache deleted mid-run.
         # Retired keys (priority == 0) never enter the 72h recent hold.
-        if ident not in priority and lane.startswith(("lean-pion-cas-", "lean-proof-")):
+        if ident not in priority and lane.startswith(("lean-pion-cas-", "lean-build-")):
             if now is not None and max(created, accessed) >= now - LEAN_CAS_GRACE:
                 keep.setdefault(ident, "recent")
         elif priority.get(ident) != 0 and max(created, accessed) >= cutoff:
@@ -232,7 +240,7 @@ def plan(rows, producers, cutoff, now=None):
                 complete.setdefault(generation, ident)
                 if latest_full_created is None or created > latest_full_created:
                     latest_full_created = created
-        keep_n = LEAN_CAS_KEEP if lane.startswith(("lean-pion-cas-", "lean-proof-")) else 2
+        keep_n = LEAN_CAS_KEEP if lane.startswith(("lean-pion-cas-", "lean-build-")) else 2
         for ident in list(complete.values())[:keep_n]:
             keep.setdefault(ident, "recent complete generation")
         # A partial fill for an input that never completed can still be resumed,
