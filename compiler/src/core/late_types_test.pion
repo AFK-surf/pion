@@ -375,3 +375,114 @@ test "late types: the half that nothing shows may be passed on, but nothing may 
     assert_true(str_contains(emit_qbe_package_with_tc_target(cr.pkg, cr.tc, release, "").ssa, last), "no code")
   }
 }
+
+///|
+/// `@` is the type of `r` once it is written; without it only something further down shows what `Err` holds, or nothing does.
+test "late types: what a call does is judged once the type it depends on is known" {
+  let decls =
+  #|enum Side { Red; Blue }
+  #|fn side(n : Int) -> Side { if n > 3 { Red } else { Blue } }
+  #|fn apply[T, R](x : T, k : (T) -> R) -> R { k(x) }
+  #|fn take(move s : String) -> Int { s.length() }
+  #|fn keep(n : Int) -> Int { n * 100 }
+  #|fn len(xs : Array[Int]) -> Int { xs.length() }
+  #|#verify
+  #|fn stop(n : Int) -> Never { let _ = n; panic("x") }
+  #|struct Halt { n : Int }
+  #|fn Halt::now(self : Halt) -> Never { panic("\{self.n}") }
+  #|trait Quit { fn quit(self : Self) -> Never }
+  #|struct Key { f : (Int) -> Int }
+  #|fn key() -> Key { Key::{ f: fn(n) { n } } }
+  #|
+  let halt = "fn(n : Int) -> Never { panic(\"\\{n}\") }"
+  for case in [
+    // What the call gives has no type before.
+    ("String", "fn f(n : Int) -> Int { let mut r@ = Ok(4); let mut k = n; for _i in 0..<2 { if r is Err(keep) { k = k + [keep(5)][0] + (keep(5), 1).0 }; r = Err(\"s\") }; k }"),
+    ("String", "fn f(n : Int) -> Int { let mut r@ = Ok(4); let mut k = n; for _i in 0..<2 { if r is Err(keep) { k = k + apply(keep(5), fn(q) { q + 1 }) }; r = Err(\"s\") }; k }"),
+    ("String", "fn f(n : Int) -> Int { let mut r@ = Ok(4); let xs = []; for _i in 0..<2 { if r is Err(keep) { xs.push(keep(n)) }; r = Err(\"s\") }; xs[0] }"),
+    ("String", "fn f(n : Int) -> Bool { let mut r@ = Ok(4); if r is Err(side) { return side(n) == .Red }; r = Err(\"s\"); f(n) }"),
+    // What it is given shows a type.
+    ("String", "fn f(n : Int) -> Int { let mut r@ = Ok(4); let xs = []; if r is Err(keep) { return keep({ xs.push(n); 5 }) }; r = Err(\"s\"); xs.length() }"),
+    ("String", "fn f(n : Int) -> Int { let mut r@ = Ok(4); let xs = []; if r is Err(len) { return len(xs) }; r = Err(\"s\"); n }"),
+    // It may never return.
+    ("String", "fn f(n : Int) -> Int { let mut r@ = Ok(4); let s = \"\\{n}\"; if r is Err(stop) { ignore(take(move s)); stop(5) }; r = Err(\"s\"); s.length() }"),
+    ("(Int) -> Never", "fn f(n : Int) -> Int { let mut r@ = Ok(4); let s = \"\\{n}\"; if r is Err(halt) { ignore(take(move s)); halt(5) }; r = Err(HALT); s.length() }"),
+    ("Halt", "fn f(n : Int) -> Int { let mut r@ = Ok(4); let s = \"\\{n}\"; if r is Err(h) { ignore(take(move s)); h.now() }; r = Err(Halt::{ n }); s.length() }"),
+    ("String", "fn f(n : Int) -> Never { let mut r@ = Ok(4); if r is Err(stop) { stop(n) } else { r = Err(\"s\"); f(n) } }"),
+    ("(Int) -> Never", "impl Quit for Halt { fn quit(self : Halt) -> Never { let mut r@ = Ok(4); if r is Err(halt) { halt(self.n) } else { r = Err(HALT); self.quit() } } }"),
+    ("Halt", "fn f(n : Int) -> Unit { let mut r@ = Ok(4); let g = fn() -> Never { if r is Err(h) { h.now() } else { panic(\"\") } }; r = Err(Halt::{ n }); g() }"),
+    ("String", "fn f(n : Int) -> Int { let mut r@ = Ok(4); if r is Err(stop) { if n > 9 { stop(1) }; guard n > 0 else { stop(5); ignore(n) }; return 1 }; r = Err(\"s\"); n }"),
+    ("Int", "#verify\nfn f(n : Int) -> Int { let mut r@ = Ok(4); let xs : Array[Int] = [n]; if r is Err(stop) { let ys = xs; ys.push(1); assert(stop(5), \"x\") }; r = Err(n); xs.length() }"),
+    ("String", "let c : Int = { let mut r@ = Ok(4); let s = \"a\" + \"b\"; if r is Err(stop) { ignore(take(move s)); stop(5) }; r = Err(\"s\"); s.length() }"),
+    ("String", "test \"t\" { let mut r@ = Ok(4); let s = \"a\" + \"b\"; if r is Err(stop) { ignore(take(move s)); stop(5) }; r = Err(\"s\"); ignore(s) }"),
+  ] {
+    let ssa = fn(ty : String) -> String { t_w1_ssa(decls + case.1.replace("HALT", halt).replace("@", ty), false, "amd64_sysv") }
+    assert(ssa("") == ssa(" : Result[Int, " + case.0 + "]"), case.1)
+  }
+  // What it is given waits for that type too: it may be the first to say what `xs` holds.
+  for given in ["xs", "if xs.length() > 3 { [\"a\"] } else { xs }", "{ xs.push(\"a\"); xs }"] {
+    let ssa = fn(ty : String) -> String {
+      let fold = "fn fold[A, B](xs : Array[A], z : B, k : (B, A) -> B) -> B { let mut r = z; for x in xs { r = k(r, x) }; r }\n"
+      let add = "fn(a : Array[String]) -> Int { a.push(\"b\"); a.length() }"
+      t_w1_ssa(
+        decls + fold + "fn f() -> Int { let xs" + ty + " = []; let r = fold([1, 2], Ok(0), fn(r, _x) { match r { Ok(_) => Err(" + add + "); Err(keep) => Ok(keep(" + given +
+        ")) } }); match r { Ok(n) => n; Err(_) => xs.length() } }",
+        false, "amd64_sysv",
+      )
+    }
+    assert(ssa("") == ssa(" : Array[String]"), given)
+  }
+  // What else is wrong is found again.
+  for case in [
+    ("E_MAP_KEY_TYPE", "Unit", "let s = \"\\{n}\"; ignore(take(move s)); let m = Map([]); m.set(key(), n)"),
+    ("E_MAP_KEY_TYPE", "Unit", "match Some(Map([])) { Some(m) => m.set(key(), n); None => () }"),
+    ("E_MAP_KEY_TYPE", "Unit", "match Some([]) { Some(xs) => xs.push(Map([(key(), n)])); None => () }"),
+    ("E_SCOPE_ESCAPE", "Unit", "scope(w, fn(s : Scope) -> Unit { let xs = []; xs.push(s) })"),
+    ("E_SCOPE_ESCAPE", "Unit", "scope(w, fn(s : Scope) -> Unit { let xs = []; xs.push(s); spawn(s, fn() { () }) })"),
+    ("E_SCOPE_ESCAPE", "Unit", "scope(w, fn(s : Scope) -> Unit { match Some([]) { Some(xs) => xs.push(s); None => () } })"),
+    ("E_SCOPE_ESCAPE", "Unit", "scope(w, fn(s : Scope) -> Unit { match Some(Map([])) { Some(m) => m.set(1, s); None => () } })"),
+    ("E_USE_AFTER_MOVE", "Int", "let s = \"\\{n}\"; ignore(take(move s)); s.length()"),
+    ("E_USE_AFTER_MOVE", "let c : Int =", "let s = \"a\" + \"b\"; ignore(take(move s)); s.length()"),
+    ("E_USE_AFTER_MOVE", "test \"t\"", "let s = \"a\" + \"b\"; ignore(take(move s)); ignore(s)"),
+    ("E_GUARD_ELSE_NOT_DIVERGE", "Unit", "if r is Err(keep) { guard n > 0 else { ignore(keep(5)) }; ignore(n) }"),
+    ("E_TYPE_MISMATCH", "Unit", "let g = fn() -> Never { if r is Err(keep) { ignore(keep(5)) } else { panic(\"\") } }; g()"),
+    ("E_TYPE_MISMATCH", "Never", "if r is Err(keep) { ignore(keep(5)) } else { panic(\"\") }"),
+    ("E_TYPE_MISMATCH", "Unit", "if r is Err(keep) { ignore(keep(\"s\")) }"),
+    // Of two unknown types one is told.
+    ("E_MISSING_TYPE", "Unit", "let xs = []; match None { Some(stop) => stop(n); None => () }; for x in xs { ignore(x) }"),
+  ] {
+    let head = if case.1.contains(" ") { case.1 } else { "fn f(w : World, n : Int) -> " + case.1 }
+    for ty in ["", " : Result[Int, String]"] {
+      let body = " { let mut r" + ty + " = Ok(4); if r is Err(keep) { ignore(keep(5)) }; r = Err(\"s\"); " + case.2 + " }"
+      let (_, json, ds) = check_one(decls + head + body)
+      assert(ds.length() == 1 && ds[0].code == case.0, case.2 + "\n" + json)
+    }
+  }
+  // Nothing shows the type: that alone is wrong, and not told when another error may be why.
+  for case in [
+    ("stop", "fn f(n : Int) -> Never { match None { Some(stop) => stop(n); None => panic(\"\") } }"),
+    ("stop", "impl Quit for Halt { fn quit(self : Halt) -> Never { match None { Some(stop) => stop(self.n); None => panic(\"\") } } }"),
+    ("stop", "fn f(n : Int) -> Unit { let g = fn() -> Never { match None { Some(stop) => stop(n); None => panic(\"\") } }; g() }"),
+    ("stop", "fn f(n : Int) -> Int { match None { Some(stop) => { if n > 9 { stop(1) }; guard n > 0 else { stop(5); ignore(n) }; 1 }; None => 2 } }"),
+    ("stop", "fn f(n : Int) -> Int { let s = \"\\{n}\"; match None { Some(stop) => { ignore(take(move s)); stop(5) }; None => () }; s.length() }"),
+    ("stop", "fn f(n : Int) -> Int { let s = \"\\{n}\"; match Some([]) { Some(xs) => { for stop in xs { ignore(take(move s)); stop(5) } }; None => () }; s.length() }"),
+    ("stop", "#verify\nfn f(n : Int) -> Int { let xs : Array[Int] = [n]; match None { Some(stop) => { let ys = xs; ys.push(1); assert(stop(5), \"x\") }; None => () }; xs.length() }"),
+    ("stop", "let c : Int = { let s = \"a\" + \"b\"; match None { Some(stop) => { ignore(take(move s)); stop(5) }; None => () }; s.length() }"),
+    ("stop", "test \"t\" { let s = \"a\" + \"b\"; match None { Some(stop) => { ignore(take(move s)); stop(5) }; None => () }; ignore(s) }"),
+    ("now", "fn f(n : Int) -> Int { let s = \"\\{n}\"; match None { Some(h) => { ignore(take(move s)); h.now() }; None => () }; s.length() }"),
+    // An assignment that waits for the type itself.
+    ("keep", "fn f(n : Int) -> Int { let mut r = Ok(4); match r { Err(keep) => keep({ r = Err(\"s\"); 5 }); Ok(_) => n } }"),
+    // The call of `f` checks this once more.
+    ("stop", "fn f(n : Int = { let g = fn() -> Never { match None { Some(stop) => stop(5); None => panic(\"\") } }; g() }) -> Int { n }\nfn h() -> Int { f() }"),
+  ] {
+    let (_, json, ds) = check_one(decls + case.1)
+    assert(ds.length() == 1 && ds[0].code == "E_MISSING_TYPE" && ds[0].message.starts_with("cannot call `" + case.0 + "`"), case.1 + "\n" + json)
+    let (_, json, ds) = check_one("fn bad() -> Int { \"x\" }\n" + decls + case.1)
+    assert(ds.length() == 1 && ds[0].line == 1, case.1 + "\n" + json)
+    let (_, json, ds) = check_one(decls + case.1.replace("match ", "nope(); match "))
+    assert(ds.length() == 1 && ds[0].message.contains("`nope`"), case.1 + "\n" + json)
+  }
+  // The type of an element is needed there whatever else is wrong.
+  let (_, json, ds) = check_one("fn f() -> Int { for e in [] { ignore(e.length()) }; nope() }")
+  assert(ds.length() == 2 && ds[0].expected == "known element type", json)
+}

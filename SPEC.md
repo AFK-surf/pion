@@ -1048,7 +1048,8 @@ bench "bench name" {
     The half of an `Option` or `Result` that nothing shows (`None`, the error type of `Ok(4)`) may stay open in a value.
     That value can then be read at several types (`for r in [Ok(4)]`); a container inside it cannot.
     A name for that half (`match Ok(4) { Ok(n) => n; Err(e) => .. }`) may be passed on, captured, or used at a known type (`log(e)`, `e + "!"`), each time at another one.
-    An operation that picks its code by the type of such a name (`e.length()`, `e.code`, `e[0]`, `e == e`, `"\{e}"`, `e?`, `e as Int`, a tuple or variant pattern, a loop over it, a type parameter bounded by a trait other than `Eq` or `Send`) is `E_MISSING_TYPE`, unless a later assignment shows the type (`r = Err("a")` for `let mut r = Ok(4)`).
+    An operation that picks its code by the type of such a name (`e.length()`, `e.code`, `e[0]`, `e(1)`, `e == e`, `"\{e}"`, `e?`, `e as Int`, a tuple or variant pattern, a loop over it, a type parameter bounded by a trait other than `Eq` or `Send`) is `E_MISSING_TYPE`, unless a later assignment shows the type (`r = Err("a")` for `let mut r = Ok(4)`).
+    `e(1)` is such an operation even where a function is called `e`: a call passes over a local that is no function, so what it calls depends on the type.
     All of this is decided by the type checker: code generation never picks a layout for an unknown element type and stops the build instead.
   - An unannotated empty collection (`let xs = []`, `Array::new()`, `Array::with_capacity(cap)`, `ImmArray::new()`, `let m = Map([])`, `Map()`, `Map::new()`, `Map::with_capacity(cap)`,
     including when placed as the tail expression of a block `{ ...; [] }`) or an unannotated binding initialized by an under-constrained generic call or generic struct/container/tuple initializer returning a generic `struct`,

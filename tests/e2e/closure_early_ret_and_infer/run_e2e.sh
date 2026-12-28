@@ -339,6 +339,56 @@ fn check_cps_direct_call_e2e() -> String {
   fa.ran.to_string() + ":" + fb.ran.to_string() + ":" + log[0].to_string() + ":" + item.to_string()
 }
 
+fn keep(n : Int) -> Int {
+  n * 100
+}
+
+fn stop(s : String) -> Never {
+  panic(s)
+}
+
+fn fold_left[A, B](xs : Array[A], init : B, f : (B, A) -> B) -> B {
+  let mut acc = init
+  for x in xs {
+    acc = f(acc, x)
+  }
+  acc
+}
+
+// Locals named like a function, whose types are found late: the calls are theirs.
+fn check_late_local_e2e() -> String {
+  let a = fold_left([1, 2], Ok(0), fn(acc, _x) {
+    match acc {
+      Ok(_) => Err(fn(z : Int) -> Int { z + 1 })
+      Err(keep) => Ok(keep(5))
+    }
+  })
+  let b = fold_left([1, 2], Ok(""), fn(acc, _x) {
+    match acc {
+      Ok(_) => Err(fn(s : String) -> String { s + "!" })
+      Err(stop) => Ok(stop("b"))
+    }
+  })
+  let mut r = Ok(4)
+  let mut c = 0
+  for _i in 0..<2 {
+    match r {
+      Ok(v) => c = c + v
+      Err(keep) => c = c + keep(5)
+    }
+    r = Err(fn(z : Int) -> Int { z + 1 })
+  }
+  let a_out = match a {
+    Ok(n) => n + keep(1)
+    Err(_) => -1
+  }
+  let b_out = match b {
+    Ok(s) => s
+    Err(_) => "none"
+  }
+  a_out.to_string() + ":" + b_out + ":" + c.to_string()
+}
+
 pub fn main(w : World) -> Unit {
   let u = check_unit_pat(true) * 100 + check_unit_pat(false)
   let c1 = wrap_computed(
@@ -371,6 +421,7 @@ pub fn main(w : World) -> Unit {
   let nf = check_nested_fix_cache_e2e()
   let di = check_deferred_infer_e2e()
   let cps = check_cps_direct_call_e2e()
+  let late = check_late_local_e2e()
   let out = "u=" + u.to_string() +
     " c1=" + c1.item.0.to_string() + ":" + c1.item.1.to_string() +
     " c2=" + c2.item.0.to_string() + ":" + c2.item.1.to_string() +
@@ -379,12 +430,13 @@ pub fn main(w : World) -> Unit {
     " f=" + d.to_string() + ":" + fl.to_string() +
     " nf=" + nf.to_string() +
     " di=" + di +
-    " cps=" + cps
+    " cps=" + cps +
+    " late=" + late
   io_println(w, out)
 }
 EOF
 
-EXPECTED="u=1307 c1=1:15 c2=3:27 r=423:425:115 o=hi/none|yes/no|var/vnone f=4:4 nf=145 di=3:ccc:20:a name wanted:4:5 cps=12:15:5:-1"
+EXPECTED="u=1307 c1=1:15 c2=3:27 r=423:425:115 o=hi/none|yes/no|var/vnone f=4:4 nf=145 di=3:ccc:20:a name wanted:4:5 cps=12:15:5:-1 late=106:b!:10"
 
 "$PIONC" build -o "$TMP_DIR/app_dev" "$TMP_DIR/main.pion"
 "$PIONC" build --release -o "$TMP_DIR/app_rel" "$TMP_DIR/main.pion"
