@@ -116,6 +116,7 @@ This spec is the **single source of truth** shared by `runtime/`, `vendor/qbe/`,
          anything the callee can write to through a parameter, the receiver included (another parameter that holds a `Ptr` counts);
          what a callback parameter is given, and what it returns to be written to;
          a top-level or `#thread_local` `let` that the callee, or anything it calls, can write to (reading one, or taking a handle out of one to use it, does not count).
+         A C function that gets more than one `Ptr` could write one of them to where another points, so it counts as writing to such a `let` when it is used as a value (`let g = c_prepare; g(h.p, SLOT.p)`): what it is given there is not looked at.
          `Ptr`, function values, `dyn Trait`, an unconstrained type parameter, `Strong`, `Weak`, `Scope` and every type containing one of them can hold a `Ptr`; `World` cannot.
        - The result of a call is uniquely owned when the body only returns new values, for methods with a non-`Send` receiver, through `Result` and `Option` taken apart with `match`, `if let`, or `?`, and through functions that hand on such a result.
          Of what the result takes over, the body may keep no part under any name, from where it was made to the end of the function:
@@ -127,6 +128,15 @@ This spec is the **single source of truth** shared by `runtime/`, `vendor/qbe/`,
          The same holds for a closure given to a C import and the objects it captures.
          A closure that captures a non-`Send` part of a value guarded by a `Mutex` cannot be passed to C from `with_lock` or `update`.
          Read a `Send` snapshot first and capture that instead.
+       - C that is given a closure counts as `#thread_local` state that can have an object of any type, in every rule on what a function shares with such state (§3.3, §3.4): C may keep the closure, and run it later on that thread.
+         So an object that a function made and gave C a closure over is not new to its caller (`fn make() -> Array[Int] { let a = [1]; keep(fn() { a[0] }); a }`, then `Mutex::new(make())` is rejected),
+         and a function that gets into a `Mutex` cannot give C a closure over an object that it is given or returns (`fn(b) { on_key(fn() { b.id }) }`).
+         A call that gives C only what could go to another thread does not count: `Send` data, functions by their name, and closures over such values (`let n = b.id; on_key(fn() { n })`).
+         A closure may also be given by the name of an immutable local (`let f = fn() { n }; on_key(f)`) or of a `move` parameter, which callers give nothing else (`fn listen(move f : () -> Unit) { on_key(f) }`).
+         What a closure captures that comes from another parameter, a field, a call or a branch is not known, so such a call does count.
+         A closure that captures a `let mut` variable gives C the variable itself, whatever its type is, and so does count (`let n = count; on_key(fn() { n })` gives C a copy).
+         Two kinds of function count whatever they give C: one that is given a handle, because the address in there is data too, and a trait method or an operator that is given part of a guarded value (`b == b`, with an `equal` that calls `on_key`), because its body is not looked at under the lock.
+         Either may leave the closure to a function that gets only `Send` data (`fn listen(id : Int) { on_key(fn() { id }) }`).
        - The error says where the value may be reachable from: the result, the parameter, the top-level `let` or the parameter of the C function, with the calls that lead to it.
        - **What the author of a handle type answers for**, since the compiler does not see into C: C does not keep the pointer for a callback or a thread of its own;
          it does not return the same object twice as if it were new;
@@ -138,7 +148,6 @@ This spec is the **single source of truth** shared by `runtime/`, `vendor/qbe/`,
        - **Declare a C handle as `Ptr`, not as an integer.** An `Int64` that holds an address is `Send` like any number, and nothing here applies to it.
        - **Known to be unsafe**, accepted today although two threads can end up with one object:
          a function that makes a buffer whose address C keeps, called with only new values, `Send` values or handles (`fn make() -> Bytes { let b = Bytes::new(8); ignore(c_keep(bytes_data_ptr(b))); b }` and then `Mutex::new(make())`);
-         a function that creates an object, gives C a closure capturing it and returns the object (`fn make() -> Array[Int] { let a = [1]; keep(fn() { a[0] }); a }`, then `Mutex::new(make())` while C still holds the closure);
          the address of a buffer kept in Pion data by such a function (`fn make() -> (Bytes, Ptr) { let b = Bytes::new(8); (b, bytes_data_ptr(b)) }`, then `let (b, p) = make()` and `Mutex::new(move b)` while `p` stays in use);
          and, more generally, a direct call of a function or method whose receiver and arguments are all new or `Send`, or of a free function given handles besides: its result counts as new without a look at its body.
      - **Mutable top-level `!Send` globals across threads**: accessing a mutable or escaping `!Send` top-level `let` binding from `spawn` — whether directly,
@@ -2866,6 +2875,7 @@ Process `argv`, `env_get`, and subprocesses (`CreateProcessW` for `proc_exec*`;
   The argument is a pointer to a Pion closure object (`void *` on native targets), distinct from the C function pointer returned by `c_fn_ptr`.
   C borrows it for the duration of the call.
   To keep it longer, call `pion_rc_inc(f)` before returning and `pion_rc_dec(f)` after the last use.
+  The checks for threads and locks count on C to do that (§1).
   A captured closure passed to C has a reference-counted header even if C never retains it.
   A named top-level function has an immortal closure object and accepts the same operations.
   To call either from C, export a Pion function such as `extern "C" fn invoke(f : (Int) -> Int, x : Int) -> Int { f(x) }` and pass the object to it.

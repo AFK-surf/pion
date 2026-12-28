@@ -1357,10 +1357,20 @@ fn ug_method(c : UcWrites, x : Expr, m : String, args : Array[Expr]) -> Option[T
 }
 
 ///|
-/// Whether `n` may be the C function `ei`, which gets a closure, and not a local variable of that name: a call passes over
+/// Why the C function `ei` may write a pointer to a top-level `let` when code uses its name `n`, or "". `ug_c_args` looks at
+/// the arguments of a call; those that it gets as a value are not known.
+fn ug_c_why(ei : ExternFnInfo, n : String, called~ : Bool = false) -> String {
+  if ei.decl.has_body || uc_c_callback(ei) { return "calls `" + n + "`" }
+  let mut ptrs = 0
+  for t in ei.param_tys { if t is TPtr { ptrs = ptrs + 1 } }
+  if called || ptrs < 2 { "" } else { "uses the C function `" + n + "`, which gets more than one pointer, as a value" }
+}
+
+///|
+/// Whether `n` may be the C function `ei`, which does that, and not a local variable of that name: a call passes over
 /// a variable that is no function, and in `let keep = keep` the RHS still names the import.
-fn ug_uses_callback(c : UcWrites, n : String, ei : ExternFnInfo, called~ : Bool = false) -> Bool {
-  if !uc_c_callback(ei) { return false }
+fn ug_uses_c(c : UcWrites, n : String, ei : ExternFnInfo, called~ : Bool = false) -> Bool {
+  if ug_c_why(ei, n, called=called) == "" { return false }
   if called && !uc_sure_fn(c.t, n) { return true }
   if c.free_names is Some(names) { return names.contains(n) }
   let locals : Map[String, Bool] = Map([])
@@ -1388,8 +1398,8 @@ fn ug(c : UcWrites, e : Expr) -> Unit {
     EIdent(n, _) =>
       if tc.fns.contains(n) && !uc_is_param(c.fd, n) {
         match uc_fn(tc, n) { Some(cal) => ug_callee(c, cal); None => ug_fail(c, "calls `" + n + "`") }
-      } else if tc.extern_fns.get(n) is Some(ei) && ug_uses_callback(c, n, ei) {
-        ug_fail(c, "calls `" + n + "`")
+      } else if tc.extern_fns.get(n) is Some(ei) && ug_uses_c(c, n, ei) {
+        ug_fail(c, ug_c_why(ei, n))
       }
     EPath(q, m, _) => ug_path(c, q, m)
     EMove(x, _) | EUnary(_, x, _) | EField(x, _, _) | ENamedArg(_, _, x, _) | EMutArg(x, _) | EIs(x, _, _) => ug(c, x)
@@ -1445,7 +1455,7 @@ fn ug(c : UcWrites, e : Expr) -> Unit {
         EIdent(n, _) if call_is_let(tc, n) => ug_fail(c, "calls `" + n + "`")
         EIdent(n, _) if call_is_decl(tc, n) =>
           match tc.extern_fns.get(n) {
-            Some(ei) => if ei.decl.has_body || ug_uses_callback(c, n, ei, called=true) { ug_fail(c, "calls `" + n + "`") } else { ug_c_args(c, n, args) }
+            Some(ei) => if ug_uses_c(c, n, ei, called=true) { ug_fail(c, "calls `" + n + "`") } else { ug_c_args(c, n, args) }
             None => match uc_fn(tc, n) { Some(cal) => ug_callee(c, cal); None => ug_fail(c, "calls `" + n + "`") }
           }
         EIdent(n, _) =>
@@ -1454,7 +1464,7 @@ fn ug(c : UcWrites, e : Expr) -> Unit {
           } else if n == "ptr_addr" {
             ug_fail(c, "makes a number from a pointer with `ptr_addr`")
           }
-        EPath(q, n, _) => { ug_path(c, q, n); ug_c_args(c, n, args) }
+        EPath(q, n, _) => { ug_path(c, q, n, called=true); ug_c_args(c, n, args) }
         _ => ug(c, callee)
       }
       ug_all(c, args)
@@ -1525,7 +1535,7 @@ fn ug_c_args(c : UcWrites, name : String, args : Array[Expr]) -> Unit {
 }
 
 ///|
-fn ug_path(c : UcWrites, q : String, m : String) -> Unit {
+fn ug_path(c : UcWrites, q : String, m : String, called~ : Bool = false) -> Unit {
   let tc = c.tc
   if str_arr_contains(c.fd.type_params, q) { return ug_fail(c, "calls `" + q + "::" + m + "`") }
   if uc_path_is_ctor(tc, q, m) { return }
@@ -1533,7 +1543,7 @@ fn ug_path(c : UcWrites, q : String, m : String) -> Unit {
   match resolve_pkg_for_lookup(tc, q, false) {
     Some(ip) =>
       match ip.tc.extern_fns.get(m) {
-        Some(ei) => if ei.decl.has_body || uc_c_callback(ei) { ug_fail(c, "calls `" + q + "::" + m + "`") }
+        Some(ei) => ug_fail(c, ug_c_why(ei, q + "::" + m, called=called))
         None => ug_fail(c, "calls `" + q + "::" + m + "`")
       }
     None => ug_fail(c, "calls `" + q + "::" + m + "`")

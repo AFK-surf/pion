@@ -1613,12 +1613,18 @@ fn mg_add_method_targ_edges(
 }
 
 ///|
+/// The origin of what leads to C which may keep a closure (`MgTaint.in_c`).
+let MG_IN_C : String = "cb:"
+
+///|
 struct MgTaint {
   /// Obligations of generic functions checked against it: `sp`, `mv` (thread-local) or `lk`.
   kind : String
   origins : Map[String, String]
   via : Map[String, String]
   tls_only : Bool
+  /// It is C which may keep a closure that it gets (`uc_c_callback`), and with it the objects in there.
+  in_c : Bool
   /// The part of it that leads to state which can keep what is in a value of one of the first types,
   /// has what can get in there, or has what a variable of one of the second can be.
   mut holding : (Array[Ty], Array[Ty]) -> MgTaint
@@ -1628,8 +1634,8 @@ struct MgTaint {
 }
 
 ///|
-fn mg_taint(kind : String, tls_only~ : Bool = false, origins~ : Map[String, String] = Map([])) -> MgTaint {
-  MgTaint::{ kind, origins, via: Map([]), tls_only, holding: fn(_tys : Array[Ty], _places : Array[Ty]) -> MgTaint { mg_taint("") }, mixes: true }
+fn mg_taint(kind : String, tls_only~ : Bool = false, in_c~ : Bool = false, origins~ : Map[String, String] = Map([])) -> MgTaint {
+  MgTaint::{ kind, origins, via: Map([]), tls_only, in_c, holding: fn(_tys : Array[Ty], _places : Array[Ty]) -> MgTaint { mg_taint("") }, mixes: true }
 }
 
 ///|
@@ -1986,7 +1992,7 @@ fn mg_collect_edges_expr(
           match sb.top_defs.get(name) {
             Some(td) =>
             if td.called != "" && (sh.length() == 0 || !mg_is_shadowed(mg_callee_sh(tc, callee, sp, sh), name)) {
-              edges.push(td.called)
+              edges.push(mg_c_edge(tc, sp, td.called))
               if td.meta {
                 need_fn_meta = true
                 fn_key = td.called
@@ -2016,7 +2022,7 @@ fn mg_collect_edges_expr(
         _ => {
           match callee {
             EPath(qual, mem, _) => {
-              if !mg_is_tparam_call(tc, sp) { for edge in mg_path_edges(tc, sb, qual, mem, true) { edges.push(edge) } }
+              if !mg_is_tparam_call(tc, sp) { for edge in mg_path_edges(tc, sb, qual, mem, true) { edges.push(mg_c_edge(tc, sp, edge)) } }
               // Static trait method call `T::m(...)` / `Type::m(...)`.
               mg_add_method_edges(tc, sp, "", edges, false)
             }
@@ -2960,7 +2966,7 @@ fn mg_find_callee(
   let extra : Array[String] = []
   match e {
     ECall(f, args, sp) => {
-      if !mg_calls_value(tc, f, sp, sh) && mg_find_first_tainted_edge(mg_called_keys(tc, f, sp), tainted, expr_span(f)) is Some(hit) { return Some(hit) }
+      if !mg_calls_value(tc, f, sp, sh) && !mg_c_gets_data(tc, sp) && mg_find_first_tainted_edge(mg_called_keys(tc, f, sp), tainted, expr_span(f)) is Some(hit) { return Some(hit) }
       if f is EPath(_, _, _) { mg_add_method_edges(tc, sp, "", extra, false) }
       mg_add_call_targ_edges(tc, f, sh, sp, extra, false)
       mg_add_call_default_edges(tc, f, sh, args, sp, extra, false)
@@ -3340,6 +3346,7 @@ fn mg_chain_name(tc : TypeChecker, key : String) -> String {
       let (_, tag, sym) = mg_diag_origin(tc, pkg + "::" + member)
       if tag == "d" { "default arg of " + sym } else { sym }
     }
+    "data" => mg_chain_name(tc, tail)
     _ => "" // Dispatch bridges such as mname, impl_ty and dyn_m.
   }
 }
@@ -3370,6 +3377,14 @@ fn mg_chain_suffix(tc : TypeChecker, via : Map[String, String], start : String, 
 }
 
 ///|
+/// Why a value may be one that C still uses: it was in a closure, or was passed beside one.
+let MG_C_WHY : String = ": C may have kept it, with a closure that it was given"
+
+///|
+/// What to do about that.
+let MG_C_FIX : String = "read a Send value into an immutable local first (`let id = v.id`), and give C a closure that captures only that; a parameter that is passed on to C is written `move f`"
+
+///|
 fn mg_report_tainted_key(
   tc : TypeChecker,
   sp : Span,
@@ -3378,6 +3393,19 @@ fn mg_report_tainted_key(
   boundary : String,
   passing~ : Bool = false,
 ) -> Unit {
+  if tainted.in_c {
+    if tc_has_diag_at_span_since(tc, 0, sp) { return }
+    tc_err(
+      tc,
+      sp,
+      "E_NOT_SEND",
+      "cannot transfer a non-Send value across " + boundary + MG_C_WHY + mg_chain_suffix(tc, tainted.via, key, least=2),
+      "uniquely owned value or Send",
+      "value that C may still use",
+      MG_C_FIX,
+    )
+    return
+  }
   if tainted.tls_only {
     tc_err(
       tc,
@@ -3539,7 +3567,7 @@ fn mg_check_into_lock(tc : TypeChecker, e : Expr, sh : Map[String, Int], tainted
   if mg_expr_is_send_ty(tc, e) { return }
   match mg_find_taint_in_expr(tc, e, sh, tainted, tl, false) {
     Some((key, sp)) => mg_report_tainted_key(tc, sp, tainted, key, into, passing=true)
-    None => mg_report_later(tc, e, mg_find_later(tc, e, sh, tainted, tl, 1))
+    None => mg_report_later(tc, e, tainted, mg_find_later(tc, e, sh, tainted, tl, 1))
   }
 }
 
@@ -3567,19 +3595,23 @@ fn mg_find_moved(tc : TypeChecker, e : Expr, sh : Map[String, Int], tainted : Mg
 
 ///|
 /// Reports `hit`, where the function `e` does that, once.
-fn mg_report_later(tc : TypeChecker, e : Expr, hit : Option[(String, Span)], moved~ : Bool = false) -> Unit {
+fn mg_report_later(tc : TypeChecker, e : Expr, tainted : MgTaint, hit : Option[(String, Span)], moved~ : Bool = false) -> Unit {
   match hit {
-    Some((_, sp)) if !tc_has_diag_at_span_since(tc, 0, sp) =>
+    Some((key, sp)) if !tc_has_diag_at_span_since(tc, 0, sp) =>
       tc_err(
         tc,
         sp,
         "E_NOT_SEND",
         "this function " + (if moved { "is passed to a `move` parameter (line " } else { "gets into a value guarded by a `Mutex` (line " }) +
           expr_span(e).line.to_string() + (if moved { "), and may get into a value guarded by a `Mutex` there, to be" } else { "), and is" }) +
-          " called under the lock: here it may share a non-Send value with `#thread_local` state, past the lock",
-        "a function that shares only Send data with `#thread_local` state",
-        "value that `#thread_local` state may keep or give",
-        "store only Send data in that state, or guard it with a `Mutex` too",
+          " called under the lock: here " + (if tainted.in_c {
+          "C may get a non-Send value with a closure, and use it past the lock" + mg_chain_suffix(tc, tainted.via, key, least=2)
+        } else {
+          "it may share a non-Send value with `#thread_local` state, past the lock"
+        }),
+        if tainted.in_c { "a function that gives C only Send data, also in closures" } else { "a function that shares only Send data with `#thread_local` state" },
+        if tainted.in_c { "value that C may keep" } else { "value that `#thread_local` state may keep or give" },
+        if tainted.in_c { MG_C_FIX } else { "store only Send data in that state, or guard it with a `Mutex` too" },
       )
     _ => ()
   }
@@ -3673,7 +3705,7 @@ fn mg_check_boundaries_expr(
     let move_param_tls = tainted.tls_only && moved && (boundary & MG_MOVE_FN_PARAM_BIT) != 0
     let e0 = match e { EMove(sub, _) => sub; _ => e }
     if move_param_tls && mg_expr_is_tls_thread_fn(tc, e, sh, tainted_locals) {
-      mg_report_later(tc, e0, mg_find_moved(tc, e0, sh, tainted, tainted_locals), moved=true)
+      mg_report_later(tc, e0, tainted, mg_find_moved(tc, e0, sh, tainted, tainted_locals), moved=true)
     } else {
       let deferred = move_param_tls && (e0 is EClosure(_, _, _, _))
       let inward = (boundary & MG_INWARD_LOCK_BIT) != 0
@@ -3682,8 +3714,8 @@ fn mg_check_boundaries_expr(
         Some((key, hsp)) if !inward || mg_inward_is_new(tc, tainted_locals, key, hsp, own is Some(_) || e is EMove(_, _)) =>
           mg_report_tainted_key(tc, hsp, tainted, key, own_boundary, passing=true)
         None if inward || (boundary & MG_STORE_RETURN_BIT) != 0 =>
-          mg_report_later(tc, e0, mg_find_later(tc, e0, sh, tainted, tainted_locals, 3))
-        None if moved => mg_report_later(tc, e0, mg_find_moved(tc, e0, sh, tainted, tainted_locals), moved=true)
+          mg_report_later(tc, e0, tainted, mg_find_later(tc, e0, sh, tainted, tainted_locals, 3))
+        None if moved => mg_report_later(tc, e0, tainted, mg_find_moved(tc, e0, sh, tainted, tainted_locals), moved=true)
         _ => ()
       }
     }
@@ -4280,6 +4312,25 @@ fn mg_note_clo(tc : TypeChecker, e : Expr, t : Ty, shared : Array[String]) -> Un
 }
 
 ///|
+/// Notes with `| 4L` whether a call of a C import at `sp` gives C only `Send` data (`only`), also in closures:
+/// C that keeps them has no object then.
+fn mg_note_c_call(tc : TypeChecker, sp : Span, only : Bool) -> Unit {
+  tc.mg_fn_vals.set(span_idx_intern_base(tc.span_idx, sp) | 4L, if only { "" } else { "-" })
+}
+
+///|
+fn mg_c_gets_data(tc : TypeChecker, sp : Span) -> Bool {
+  tc.mg_fn_vals.length() > 0 && tc.mg_fn_vals.get(span_idx_lookup_base(tc.span_idx, sp) | 4L) == Some("")
+}
+
+///|
+/// The edge of a call at `sp` to `to`. That of C which gets only data (`data:`) leads to C that may keep a
+/// closure (`cb:`), and to no object that C has (`c_has:`).
+fn mg_c_edge(tc : TypeChecker, sp : Span, to : String) -> String {
+  if mg_c_gets_data(tc, sp) { "data:" + to } else { to }
+}
+
+///|
 /// Whether the closure `e` has, gets and returns only `Send` data. It then shares no object with what
 /// calls it, whatever it does with the state of the thread it runs on.
 fn mg_is_send_only_fn(tc : TypeChecker, e : Expr) -> Bool {
@@ -4514,9 +4565,10 @@ fn mg_holders(
     for k in ks {
       if from.via.contains(k) { continue }
       let mut can = false
-      for a in asks { can = can || mg_seed_may_hold(tc, st, k, a.0, a.1) }
+      let origin = from.origins.get(k).unwrap_or("")
+      for a in asks { can = can || mg_seed_may_hold(tc, st, if origin == MG_IN_C { "" } else { k }, a.0, a.1) }
       if can {
-        holders.origins.set(k, if from.tls_only { "" } else { from.origins.get(k).unwrap_or("") })
+        holders.origins.set(k, if from.tls_only && origin != MG_IN_C { "" } else { origin })
         work.push(k)
       }
     }
@@ -4555,22 +4607,24 @@ fn mg_oblig_param_tys(tc : TypeChecker, tm : String, targ : Ty) -> (Array[Ty], A
 fn mg_report_lock_call(
   tc : TypeChecker, sp : Span, t : Ty, origin : String, chain : String, inst~ : String = "", kind~ : MgLockAskKind = MgAskKeep,
 ) -> Unit {
-  let state = if origin == "cb:" { "a C import taking a closure" } else if origin == "" { "`#thread_local` state" } else { mg_format_any_thread_origin(tc, origin) }
+  let in_c = origin == MG_IN_C
+  let state = if in_c { "a C import taking a closure" } else if origin == "" { "`#thread_local` state" } else { mg_format_any_thread_origin(tc, origin) }
+  let from = if in_c { MG_C_WHY } else { ": it may come from " + state }
   let (what, fix) = match kind {
     MgAskResult => (
-      "cannot store part of a value guarded by a `Mutex` in what this call returns: it may come from " + state,
+      "cannot store part of a value guarded by a `Mutex` in what this call returns" + from,
       "store only Send data in the result, or call a function that makes a new object and does not reach such state",
     )
     MgAskGive if inst != "" => (
-      "cannot use this type here: `" + inst + "` may store in a value guarded by a `Mutex` what its trait method returns or puts in a `mut` argument, which may come from " + state,
+      "cannot use this type here: `" + inst + "` may store in a value guarded by a `Mutex` what its trait method returns or puts in a `mut` argument" + (if in_c { from } else { ", which may come from " + state }),
       "use a type whose method makes a new object and does not reach such state",
     )
     MgAskGive => (
-      "cannot store an object that this call returns, puts in a `mut` argument or passes to a closure in a value guarded by a `Mutex`: it may come from " + state,
+      "cannot store an object that this call returns, puts in a `mut` argument or passes to a closure in a value guarded by a `Mutex`" + from,
       "call a function that makes a new object and does not reach such state, or store only Send data from the object",
     )
     MgAskSupply => (
-      "cannot store part of a value guarded by a `Mutex` in a closure parameter that a call may take from " + state,
+      "cannot store part of a value guarded by a `Mutex` in a closure parameter" + (if in_c { from } else { " that a call may take from " + state }),
       "store only Send data in the parameter, or call a function that does not take objects from such state",
     )
     MgAskKeep | MgAskTake => (
@@ -4579,11 +4633,7 @@ fn mg_report_lock_call(
       } else {
         "cannot use this type here: `" + inst + "` may pass part of a value guarded by a `Mutex` to its trait method, which reaches "
       }) + state + (if kind is MgAskTake { ", which could share an object with it past the lock" } else { ", which could keep it past the lock" }),
-      if origin == "cb:" {
-        "read a Send value under the lock first, then capture only that value in the closure passed to C"
-      } else {
-        "pass only Send data from the guarded value, or guard that state with a `Mutex` too"
-      },
+      "pass only Send data from the guarded value, or guard that state with a `Mutex` too",
     )
   }
   tc_err(
@@ -4593,7 +4643,13 @@ fn mg_report_lock_call(
     what + chain,
     "Send, or a function that does not reach such state",
     if inst == "" { ty_to_string(t) } else { "a type whose trait method does" },
-    fix,
+    if !in_c {
+      fix
+    } else if kind is MgAskKeep {
+      "read a Send value under the lock first (`let id = v.id`), and pass only that to the function that gives C a closure"
+    } else {
+      MG_C_FIX
+    },
   )
 }
 
@@ -4626,10 +4682,17 @@ fn tc_check_mut_globals_concurrency(
   // key so changing which argument is kept invalidates the caller.
   let callbacks = mg_taint("cb")
   let cb_work : Array[String] = []
+  // C that keeps a closure has the objects in it, like `#thread_local` state of any type.
+  let c_paths = mg_taint("mv", tls_only=true, in_c=true)
+  let c_work : Array[String] = []
   for n in tc.extern_fns.keys() {
     if tc.extern_fns.get(n) is Some(ei) && uc_c_callback(ei) {
-      callbacks.origins.set("f:" + n, "-1")
-      cb_work.push("f:" + n)
+      for k in ["f:" + n, "data:f:" + n] {
+        callbacks.origins.set(k, "-1")
+        cb_work.push(k)
+      }
+      c_paths.origins.set("f:" + n, MG_IN_C)
+      c_work.push("f:" + n)
     }
   }
   let mut has_imported_marks = false
@@ -4702,9 +4765,14 @@ fn tc_check_mut_globals_concurrency(
             }
           } else if starts_with_str(ek, "cb:") {
             let (mask, symbol) = mg_split_first_colon(slice_str(ek, 3, ek.length()))
-            let extk = "ext:" + ip.name + ":" + symbol
-            callbacks.origins.set(extk, mask)
-            cb_work.push(extk)
+            for k in ["ext:" + ip.name + ":" + symbol, "data:ext:" + ip.name + ":" + symbol] {
+              callbacks.origins.set(k, mask)
+              cb_work.push(k)
+            }
+          } else if starts_with_str(ek, "c_has:") {
+            let extk = "ext:" + ip.name + ":" + slice_str(ek, 6, ek.length())
+            c_paths.origins.set(extk, MG_IN_C)
+            c_work.push(extk)
           } else if starts_with_str(ek, "tls:") {
             let extk = "ext:" + ip.name + ":" + slice_str(ek, 4, ek.length())
             if !tls_paths.origins.contains(extk) {
@@ -5322,27 +5390,32 @@ fn tc_check_mut_globals_concurrency(
   let paths = mg_taint("sp", origins=tainted)
   mg_propagate_origins(paths, seed_work, rev_edges, impl_by_key, method_by_key, pub_nodes)
   mg_propagate_origins(tls_paths, tls_work, rev_edges, impl_by_key, method_by_key, pub_nodes)
-  let (st, held) : (RegionState, Map[String, MgTaint]) = (region_state_new(tc), Map([]))
-  tls_paths.holding = fn(tys : Array[Ty], places : Array[Ty]) -> MgTaint {
-    let asks : Array[(Ty, MgLockAskKind)] = []
-    for t in tys { asks.extend([(t, MgAskKeep), (t, MgAskTake)]) }
-    for t in places { asks.push((t, MgAskGive)) }
-    let ids : Array[String] = [tys.length().to_string()]
-    for a in asks { ids.push(reg_ty_id(tc, st, a.0).to_string()) }
-    let key = join_strs(ids, " ")
-    if held.get(key) is Some(h) { return h }
-    let h = mg_holders(tc, st, asks, [tls_paths], rev_edges, impl_by_key, method_by_key, pub_nodes, tls_only=true)
-    h.mixes = false
-    for i, b in tys {
-      let from = reg_gives(tc, st, b)
-      for j, a in tys { h.mixes = h.mixes || (i != j && reg_parts_meet(reg_takes(tc, st, a), from)) }
-      for p in places { h.mixes = h.mixes || reg_parts_meet(mg_given_parts(tc, st, p), from) }
+  mg_propagate_origins(c_paths, c_work, rev_edges, impl_by_key, method_by_key, pub_nodes)
+  let st = region_state_new(tc)
+  for own in [tls_paths, c_paths] {
+    let held : Map[String, MgTaint] = Map([])
+    own.holding = fn(tys : Array[Ty], places : Array[Ty]) -> MgTaint {
+      let asks : Array[(Ty, MgLockAskKind)] = []
+      for t in tys { asks.extend([(t, MgAskKeep), (t, MgAskTake)]) }
+      for t in places { asks.push((t, MgAskGive)) }
+      let ids : Array[String] = [tys.length().to_string()]
+      for a in asks { ids.push(reg_ty_id(tc, st, a.0).to_string()) }
+      let key = join_strs(ids, " ")
+      if held.get(key) is Some(h) { return h }
+      let h = mg_holders(tc, st, asks, [own], rev_edges, impl_by_key, method_by_key, pub_nodes, tls_only=true)
+      h.mixes = false
+      for i, b in tys {
+        let from = reg_gives(tc, st, b)
+        for j, a in tys { h.mixes = h.mixes || (i != j && reg_parts_meet(reg_takes(tc, st, a), from)) }
+        for p in places { h.mixes = h.mixes || reg_parts_meet(mg_given_parts(tc, st, p), from) }
+      }
+      held.set(key, h)
+      h
     }
-    held.set(key, h)
-    h
   }
-  let globals = [paths, tls_paths]
-  let roots = globals.copy()
+  let own_state = [paths, tls_paths]
+  let globals = [paths, tls_paths, c_paths]
+  let roots = own_state.copy()
   if cb_work.length() > 0 {
     sig_sort_strs_fast(cb_work)
     mg_propagate_origins(callbacks, cb_work, rev_edges, impl_by_key, method_by_key, pub_nodes, callbacks=Some(tc))
@@ -5351,14 +5424,14 @@ fn tc_check_mut_globals_concurrency(
     }
     roots.push(callbacks)
   }
+  for key in c_work { if pub_nodes.contains(key) { tc.mut_global_exports.set("c_has:" + key, "") } }
   let told = tc.diagnostics.length()
   for i in 0..lock_calls.length() {
     let call = lock_calls[i]
     let key = "lock:" + i.to_string()
     for ask in call.asks {
       if call.said && !(ask.kind is MgAskResult) { continue }
-      let mut sources = globals
-      if ask.kind is MgAskKeep && !(callbacks.origins.contains(key) && mg_callback_reads(tc, callbacks, call.call, ask.arg)) { sources = roots }
+      let sources = if !(ask.kind is MgAskKeep) { globals } else if callbacks.origins.contains(key) && mg_callback_reads(tc, callbacks, call.call, ask.arg) { own_state } else { roots }
       match mg_lock_escape(tc, key, [ask.ty], sources, rev_edges, impl_by_key, method_by_key, pub_nodes, ask.kind) {
         Some((_, origin, via)) => {
           // A call of what two of these may have made is one error.
@@ -5559,7 +5632,7 @@ fn tc_check_mut_globals_concurrency(
     }
   }
   if sp_callers.length() > 0 { mg_mark_boundary_decls(pkg, tc, check_file, sp_callers, edges_out is Some(_)) }
-  if tainted.length() == 0 && tls_work.length() == 0 {
+  if tainted.length() == 0 && tls_work.length() == 0 && c_work.length() == 0 {
     return
   }
   fi = 0
@@ -5595,6 +5668,9 @@ fn tc_check_mut_globals_concurrency(
   }
   if tls_work.length() > 0 {
     mg_check_boundary_decls(pkg, tc, check_file, tls_paths)
+  }
+  if c_work.length() > 0 {
+    mg_check_boundary_decls(pkg, tc, check_file, c_paths)
   }
   if lk_paths.origins.length() > 0 {
     mg_check_boundary_decls(pkg, tc, check_file, lk_paths)
