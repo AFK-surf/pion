@@ -622,6 +622,377 @@ fn drv_filter_tests(names : Array[String], filters : Array[String]) -> Array[Int
   out
 }
 
+extern "C" fn c_cli_slot_try_acquire(dir : Ptr, max_slots : Int) -> Int64 = "pion_cli_slot_try_acquire"
+extern "C" fn c_cli_slot_acquire(dir : Ptr, max_slots : Int) -> Int64 = "pion_cli_slot_acquire"
+extern "C" fn c_cli_slot_release(handle : Int64) -> Unit = "pion_cli_slot_release"
+
+///|
+/// Cross-process concurrency slot ceiling shared through `<cache_dir>/slots/`.
+/// Defaults to `clamp(cpu_count, 1, 64)`; `PION_PROC_SLOTS=0` disables it.
+fn drv_proc_slot_max(world : World) -> Int {
+  let env_s = drv_env_str(world, "PION_PROC_SLOTS")
+  if env_s == "0" {
+    return 0
+  }
+  let raw = if env_s.length() > 0 {
+    drv_parse_pos_int(env_s, 0)
+  } else {
+    unsafe { c_cli_cpu_count() }
+  }
+  if raw <= 0 {
+    0
+  } else if raw > 64 {
+    64
+  } else {
+    raw
+  }
+}
+
+///|
+fn drv_acquire_proc_slot(slot_dir : String, slot_max : Int) -> Int64 {
+  if slot_dir.length() == 0 || slot_max <= 0 {
+    return -1L
+  }
+  let d = slot_dir
+  unsafe { c_cli_slot_acquire(drv_cpath(d), slot_max) }
+}
+
+///|
+/// Slot-capped direct-object chunk compiler mirroring `drv_compile_chunk_jobs_digest`,
+/// acquiring a cross-process slot around each leaf `qbe --obj-batch` invocation.
+fn drv_compile_chunk_jobs_slotted(
+  world : World,
+  qbe_bin : String,
+  qbe_target : String,
+  qbe_macos_ver : String,
+  qbe_seh : Bool,
+  ssas : Array[String],
+  sizes : Array[Int],
+  par : Int,
+  digest : Bool,
+  slot_dir : String,
+  slot_max : Int,
+  quiet~ : Bool = false,
+) -> Result[DrvCompiledChunks, String] {
+  if slot_dir.length() == 0 || slot_max <= 0 {
+    return drv_compile_chunk_jobs_digest(
+      world,
+      qbe_bin,
+      qbe_target,
+      qbe_macos_ver,
+      qbe_seh,
+      ssas,
+      sizes,
+      par,
+      drv_qbe_slots(par),
+      digest,
+      quiet=quiet,
+    )
+  }
+  let n = ssas.length()
+  if n == 0 {
+    return Ok(DrvCompiledChunks::{ tmps: [], sizes: [], shas: [] })
+  }
+  let tmps : Array[String] = []
+  let mut i = 0
+  while i < n {
+    tmps.push(ssas[i] + ".o")
+    i = i + 1
+  }
+  let g_idxs = drv_chunk_lpt_groups(sizes, par)
+  let ng = g_idxs.length()
+  let g_ssas : Array[Array[String]] = []
+  let g_tmps : Array[Array[String]] = []
+  let mut g = 0
+  while g < ng {
+    let gs : Array[String] = []
+    let gt : Array[String] = []
+    for x in g_idxs[g] {
+      gs.push(ssas[x])
+      gt.push(tmps[x])
+    }
+    g_ssas.push(gs)
+    g_tmps.push(gt)
+    g = g + 1
+  }
+  let err_ch : Channel[String] = Channel::new(ng + 1)
+  let out_sizes : Array[Int64] = []
+  let out_shas : Array[String] = []
+  if digest {
+    i = 0
+    while i < n {
+      out_sizes.push(0L)
+      out_shas.push("")
+      i = i + 1
+    }
+  }
+  if ng == 1 {
+    let sl = drv_acquire_proc_slot(slot_dir, slot_max)
+    let (rc, detail) = drv_exec_qbe_obj_batches(world, qbe_bin, qbe_target, qbe_macos_ver, qbe_seh, quiet, g_ssas[0], g_tmps[0])
+    if sl >= 0L {
+      unsafe { c_cli_slot_release(sl) }
+    }
+    if rc != 0 {
+      let _ = err_ch.send(drv_tool_err("qbe --obj-batch failed with exit code " + rc.to_string(), detail))
+    } else if digest {
+      i = 0
+      while i < n {
+        let (dsz, dsha) = drv_obj_tmp_digest(world, tmps[i])
+        out_sizes[i] = dsz
+        out_shas[i] = dsha
+        i = i + 1
+      }
+    }
+  } else {
+    let frozen_s : Array[ImmArray[String]] = []
+    let frozen_t : Array[ImmArray[String]] = []
+    let frozen_x : Array[ImmArray[Int]] = []
+    g = 0
+    while g < ng {
+      frozen_s.push(g_ssas[g].to_imm())
+      frozen_t.push(g_tmps[g].to_imm())
+      frozen_x.push(g_idxs[g].to_imm())
+      g = g + 1
+    }
+    let qb = qbe_bin
+    let qt = qbe_target
+    let qmv = qbe_macos_ver
+    let qseh = qbe_seh
+    let sdir = slot_dir
+    let smax = slot_max
+    let digest_ch : Channel[(Int, Int64, String)] = Channel::new(if digest { n + 1 } else { 1 })
+    scope(world, fn(s : Scope) -> Unit {
+      let mut gi = 0
+      while gi < ng {
+        let fs = frozen_s[gi]
+        let ft = frozen_t[gi]
+        let fx = frozen_x[gi]
+        spawn(s, fn() -> Unit {
+          let ls : Array[String] = []
+          let lt : Array[String] = []
+          let mut k = 0
+          while k < fs.length() {
+            ls.push(fs[k])
+            lt.push(ft[k])
+            k = k + 1
+          }
+          let sl = drv_acquire_proc_slot(sdir, smax)
+          let (rc, detail) = drv_exec_qbe_obj_batches(world, qb, qt, qmv, qseh, quiet, ls, lt)
+          if sl >= 0L {
+            unsafe { c_cli_slot_release(sl) }
+          }
+          if rc != 0 {
+            let _ = err_ch.send(drv_tool_err("qbe --obj-batch failed with exit code " + rc.to_string(), detail))
+          } else if digest {
+            k = 0
+            while k < lt.length() {
+              let (dsz, dsha) = drv_obj_tmp_digest(world, lt[k])
+              let _ = digest_ch.send((fx[k], dsz, dsha))
+              k = k + 1
+            }
+          }
+        })
+        gi = gi + 1
+      }
+    })
+    digest_ch.close()
+    while true {
+      match digest_ch.recv() {
+        Some((di, dsz, dsha)) => {
+          out_sizes[di] = dsz
+          out_shas[di] = dsha
+        }
+        None => break
+      }
+    }
+  }
+  drv_remove_files(world, ssas, 0)
+  err_ch.close()
+  match err_ch.recv() {
+    Some(msg) => {
+      drv_remove_files(world, tmps, 0)
+      Err(msg)
+    }
+    None => Ok(DrvCompiledChunks::{ tmps: tmps, sizes: out_sizes, shas: out_shas })
+  }
+}
+
+///|
+/// Slot-capped `qbe` text + assembler fallback chunk pool mirroring
+/// `drv_compile_missed_asm_pool` without modifying `ws_dag*.pion`.
+fn drv_compile_missed_asm_pool_slotted(
+  world : World,
+  qbe_bin : String,
+  qbe_target : String,
+  apple_tools : AppleTools,
+  cc1as_triple : String,
+  sysroot : String,
+  miss_ssa_paths : Array[String],
+  miss_obj_paths : Array[String],
+  eff_jobs : Int,
+  quiet : Bool,
+  slot_dir : String,
+  slot_max : Int,
+  pin~ : Option[DrvCasPinSession] = None,
+  sha_memo~ : Option[Map[String, String]] = None,
+  priv_objs_out~ : Option[Map[String, String]] = None,
+) -> Result[Unit, String] {
+  if slot_dir.length() == 0 || slot_max <= 0 {
+    return drv_compile_missed_asm_pool(
+      world,
+      qbe_bin,
+      qbe_target,
+      apple_tools,
+      cc1as_triple,
+      sysroot,
+      miss_ssa_paths,
+      miss_obj_paths,
+      eff_jobs,
+      quiet,
+      pin=pin,
+      sha_memo=sha_memo,
+      priv_objs_out=priv_objs_out,
+    )
+  }
+  let n_miss = miss_obj_paths.length()
+  if n_miss == 0 {
+    return Ok(())
+  }
+  let (_ssa_sizes, lpt_order) = drv_ws_lpt_order(world, miss_ssa_paths)
+  let qbe_arch = drv_target_qbe_arch(qbe_target)
+  let qbe_seh = drv_win_seh(world, qbe_target)
+  let use_cc1as = apple_tools.ok && qbe_target == "arm64_apple" && sysroot.length() == 0
+  let cc1as_bin = apple_tools.clang_bin
+  let cc1as_tr = cc1as_triple
+  let as_driver = drv_resolve_cc_driver(world, qbe_target, false)
+  let as_flags = drv_target_as_flags(world, qbe_target, sysroot, as_driver).to_imm()
+  let stamp_base = drv_tmp_tag(world, "qbe_miss_asm")
+  let nw = drv_qbe_pool_workers(n_miss, eff_jobs)
+  let work_ch : Channel[(String, String, String)] = Channel::new(n_miss)
+  let err_ch : Channel[String] = Channel::new(n_miss + 1)
+  let aborted = AtomicInt::new(0)
+  let all_tmps : Array[String] = []
+  let all_objs : Array[String] = []
+  for mi in lpt_order {
+    let u_ssa = miss_ssa_paths[mi]
+    let u_obj = miss_obj_paths[mi]
+    let u_asm = drv_tmp_path(u_obj + ".s", stamp_base + "_" + mi.to_string())
+    let u_tmp = drv_tmp_path(u_obj, stamp_base + "_" + mi.to_string())
+    all_tmps.push(u_tmp)
+    all_objs.push(u_obj)
+    let _ = work_ch.send((u_ssa, u_asm, u_tmp))
+  }
+  work_ch.close()
+  let qb = qbe_bin
+  let qa = qbe_arch
+  let qs = qbe_seh
+  let sdir = slot_dir
+  let smax = slot_max
+  scope(world, fn(s : Scope) -> Unit {
+    for _wi in 0..<nw {
+      spawn(s, fn() -> Unit {
+        while true {
+          match work_ch.recv() {
+            None => break
+            Some((u_ssa, u_asm, u_tmp)) => {
+              if aborted.load() != 0 {
+                continue
+              }
+              let q_sl = drv_acquire_proc_slot(sdir, smax)
+              let (rc_qbe, qdetail) = drv_exec_tool(
+                world,
+                drv_qbe_text_argv(qb, qa, qs, u_asm, u_ssa),
+                quiet,
+              )
+              if q_sl >= 0L {
+                unsafe { c_cli_slot_release(q_sl) }
+              }
+              if rc_qbe != 0 {
+                let _ = fs_remove(u_asm)
+                aborted.store(1)
+                let _ = err_ch.send(
+                  drv_tool_err("qbe failed with exit code " + rc_qbe.to_string() + " on " + u_ssa, qdetail),
+                )
+              } else {
+                let a_sl = drv_acquire_proc_slot(sdir, smax)
+                let (rc_as, as_detail) = if use_cc1as {
+                  drv_exec_tool(world, [
+                    cc1as_bin, "-cc1as", "-triple", cc1as_tr, "-filetype", "obj", "-o", u_tmp, u_asm,
+                  ], quiet)
+                } else {
+                  let argv : Array[String] = drv_cc_head(world, qbe_target, as_driver, false)
+                  for fl in as_flags {
+                    if fl.length() > 0 { argv.push(fl) }
+                  }
+                  argv.push("-c")
+                  argv.push("-x")
+                  argv.push("assembler")
+                  argv.push("-o")
+                  argv.push(u_tmp)
+                  argv.push(u_asm)
+                  drv_exec_tool(world, argv, quiet)
+                }
+                if a_sl >= 0L {
+                  unsafe { c_cli_slot_release(a_sl) }
+                }
+                let _ = fs_remove(u_asm)
+                if rc_as != 0 {
+                  let _ = fs_remove(u_tmp)
+                  aborted.store(1)
+                  let _ = err_ch.send(
+                    drv_tool_err("as failed with exit code " + rc_as.to_string() + " on " + u_asm, as_detail),
+                  )
+                }
+              }
+            }
+          }
+        }
+      })
+    }
+  })
+  drv_ws_finish_obj_pool(world, err_ch, all_tmps, all_objs, pin, sha_memo, priv_objs_out)
+}
+
+///|
+/// Per-`bkey` singleflight lock path (`<inflight>/sf_tb_<bkey>.lock`) for cached
+/// `testbin/` executables only; uses the `sf_` prefix so `cache pack-ci` and
+/// stale-lock sweeps reclaim it automatically. Returns `""` for private,
+/// uncached (`uc_`, `uctmp_`), or dedup-subdir outputs.
+fn drv_testbin_sf_lock_path(
+  sf_enabled : Bool,
+  use_priv_tb : Bool,
+  sf_dir : String,
+  tb_dir : String,
+  bin_path : String,
+) -> String {
+  if !sf_enabled || use_priv_tb || sf_dir.length() == 0 || tb_dir.length() == 0 {
+    return ""
+  }
+  let prefix_slash = tb_dir + "/"
+  let prefix_bs = tb_dir + "\\"
+  let start = if drv_starts_with(bin_path, prefix_slash) {
+    prefix_slash.length()
+  } else if drv_starts_with(bin_path, prefix_bs) {
+    prefix_bs.length()
+  } else {
+    return ""
+  }
+  let base = slice_str(bin_path, start, bin_path.length())
+  if base.length() == 0 || base.contains("/") || base.contains("\\") {
+    return ""
+  }
+  if drv_starts_with(base, "uc_") || drv_starts_with(base, "uctmp_") {
+    return ""
+  }
+  sf_dir + "/sf_tb_" + base + ".lock"
+}
+
+///|
+fn drv_test_bin_ready(world : World, obj_path : String, bin_path : String) -> Bool {
+  drv_is_exec_bin_file(world, bin_path) &&
+  (obj_path.length() == 0 || drv_is_nonempty_regular_file(world, obj_path))
+}
+
 ///|
 /// Compiles (when `need_qbe`) and links one test binary, atomically via rename.
 fn drv_build_test_bin(
@@ -642,9 +1013,12 @@ fn drv_build_test_bin(
   deps : Array[String],
   stamp : String,
   quiet : Bool,
+  slot_dir~ : String = "",
+  slot_max~ : Int = 0,
 ) -> Result[Unit, String] {
   if need_qbe {
-    match drv_compile_ssa_to_obj(
+    let q_slot = drv_acquire_proc_slot(slot_dir, slot_max)
+    let q_res = drv_compile_ssa_to_obj(
       world,
       qbe_bin,
       qbe_target,
@@ -657,7 +1031,11 @@ fn drv_build_test_bin(
       obj_path,
       stamp,
       quiet,
-    ) {
+    )
+    if q_slot >= 0L {
+      unsafe { c_cli_slot_release(q_slot) }
+    }
+    match q_res {
       Err(e) => return Err(e)
       Ok(_) => ()
     }
@@ -671,6 +1049,7 @@ fn drv_build_test_bin(
   if obj_path.length() > 0 {
     objs.push(obj_path)
   }
+  let l_slot = drv_acquire_proc_slot(slot_dir, slot_max)
   let linked = drv_link_objects(
     world,
     qbe_target,
@@ -685,6 +1064,9 @@ fn drv_build_test_bin(
     true,
     quiet,
   )
+  if l_slot >= 0L {
+    unsafe { c_cli_slot_release(l_slot) }
+  }
   match linked {
     Err(e) => Err(e)
     Ok(_) => Ok(())
@@ -4003,27 +4385,46 @@ fn drv_exec_test_jobs(
       }
       drv_test_bin_err_text(names, e)
     }
+    let slot_max = if !use_priv_tb { drv_proc_slot_max(world) } else { 0 }
+    let slot_dir = if slot_max > 0 { cache_dir + "/slots" } else { "" }
+    if slot_dir.length() > 0 {
+      let _ = fs_mkdir_p(world, slot_dir)
+    }
     if pending_chunk_builds.length() > 0 && !pipe {
       if shared_chunk_ssas.length() > 0 {
         let qbe_err = if direct_obj {
-          drv_run_chunk_jobs(
+          match drv_compile_chunk_jobs_slotted(
             world,
             qbe_bin,
             qbe_target,
             qbe_macos_ver,
             qbe_seh,
             shared_chunk_ssas,
-            shared_chunk_objs,
             shared_chunk_sizes,
             nw_max,
-            drv_qbe_slots(nw_max),
-            pin=Some(pin),
-            sha_memo=Some(file_hash_memo),
-            priv_objs_out=Some(shared_priv_objs),
+            true,
+            slot_dir,
+            slot_max,
             quiet=as_json,
-          )
+          ) {
+            Err(msg) => msg
+            Ok(c) =>
+              match drv_publish_unit_objs_pinned(
+                world,
+                c.tmps,
+                shared_chunk_objs,
+                pin=Some(pin),
+                sha_memo=Some(file_hash_memo),
+                priv_objs_out=Some(shared_priv_objs),
+                pre_sizes=Some(c.sizes),
+                pre_shas=Some(c.shas),
+              ) {
+                Ok(_) => ""
+                Err(e) => e
+              }
+          }
         } else {
-          let res = drv_compile_missed_asm_pool(
+          let res = drv_compile_missed_asm_pool_slotted(
             world,
             qbe_bin,
             qbe_target,
@@ -4034,6 +4435,8 @@ fn drv_exec_test_jobs(
             shared_chunk_objs,
             nw_max,
             as_json,
+            slot_dir,
+            slot_max,
             pin=Some(pin),
             sha_memo=Some(file_hash_memo),
             priv_objs_out=Some(shared_priv_objs),
@@ -4067,7 +4470,7 @@ fn drv_exec_test_jobs(
       let mut priv_compiled_objs : Array[String] = []
       if priv_chunk_ssas.length() > 0 {
         let priv_res : Result[Array[String], String] = if direct_obj {
-          drv_compile_chunk_jobs(
+          match drv_compile_chunk_jobs_slotted(
             world,
             qbe_bin,
             qbe_target,
@@ -4076,11 +4479,16 @@ fn drv_exec_test_jobs(
             priv_chunk_ssas,
             priv_chunk_sizes,
             nw_max,
-            drv_qbe_slots(nw_max),
+            false,
+            slot_dir,
+            slot_max,
             quiet=as_json,
-          )
+          ) {
+            Err(e) => Err(e)
+            Ok(c) => Ok(c.tmps)
+          }
         } else {
-          let r = drv_compile_missed_asm_pool(
+          let r = drv_compile_missed_asm_pool_slotted(
             world,
             qbe_bin,
             qbe_target,
@@ -4091,6 +4499,8 @@ fn drv_exec_test_jobs(
             priv_chunk_objs,
             nw_max,
             as_json,
+            slot_dir,
+            slot_max,
           )
           drv_remove_files(world, priv_chunk_ssas, 0)
           match r {
@@ -4238,6 +4648,13 @@ fn drv_exec_test_jobs(
     let tr = cc1as_triple
     let rt = rt_lib
     let dobj = direct_obj
+    let tb_sf_enabled = !use_priv_tb && drv_env_str(world, "PION_CAS_SINGLEFLIGHT") != "0"
+    let sf_dir = cache_dir + "/inflight"
+    if tb_sf_enabled {
+      let _ = fs_mkdir_p(world, sf_dir)
+    }
+    let sf_tb_dir = tb_dir
+    let sf_priv_tb = use_priv_tb
     scope(world, fn(s : Scope) -> Unit {
       let mut wi = 0
       while wi < nw {
@@ -4261,7 +4678,11 @@ fn drv_exec_test_jobs(
                     lx.push(cix)
                   }
                 }
+                let c_slot = drv_acquire_proc_slot(slot_dir, slot_max)
                 let (crc, cdetail) = drv_exec_qbe_obj_batches(world, qb, qt, qmv, qseh, as_json, ls, lt)
+                if c_slot >= 0L {
+                  unsafe { c_cli_slot_release(c_slot) }
+                }
                 if crc != 0 {
                   let _ = chunk_err_ch.send(
                     drv_tool_err("qbe --obj-batch failed with exit code " + drv_exit_code_text(crc), cdetail),
@@ -4283,85 +4704,12 @@ fn drv_exec_test_jobs(
               _ => break
             }
           }
-          while true {
-            let mut line = ""
-            match link_ch.try_recv() {
-              Ok(Some(l)) => line = l
-              Ok(None) => break
-              Err(_) if did_chunk =>
-                match link_ch.recv() {
-                  Some(l) => line = l
-                  None => break
-                }
-              Err(_) => {
-                // Nothing to link yet: run a ready unit, else sleep until the
-                // parent queues a link line, a worker queues units, or the
-                // channel closes.
-                match run_ch.try_recv() {
-                  Ok(Some(uitem)) => {
-                    drv_test_pool_run_unit(world, uitem, as_json, abort_json, abort_chunk, job_env, timings, history, run_res_ch, tmarks, split)
-                    continue
-                  }
-                  _ => ()
-                }
-                match link_ch.recv() {
-                  Some(l) => line = l
-                  None => break
-                }
-              }
-            }
-            // An empty line is a wake-up; after a chunked QBE failure the run
-            // returns that error, so the lines still queued are not linked.
-            if line.length() == 0 || abort_chunk.load() != 0 {
-              continue
-            }
-            let f = drv_split_char(line, 9)
-            if f.length() < 19 {
-              let err_idx = if f.length() > 16 && f[16].length() > 0 { f[16] } else { "0" }
-              let _ = err_ch.send(err_idx + "\tmalformed test build spec")
-              if as_json {
-                abort_json.store(1)
-              }
-              if timings {
-                drv_test_pool_mark(tmarks, 1, clock_now_ms(world))
-              }
-              if overlap && builds_remaining.fetch_add(-1) == 1 {
-                run_ch.close()
-              }
-              continue
-            }
-            let orig_bi = f[16]
-            let job_opts = DrvLinkOpts::{
-              provenance: None,
-              libs: drv_split_char(f[4], 31),
-              frameworks: drv_split_char(f[8], 31),
-              search_paths: drv_split_char(f[9], 31),
-              rpaths: drv_split_char(f[10], 31),
-              objects: drv_split_char(f[11], 31),
-              flags: drv_split_char(f[12], 31),
-              has_cxx: f[13] == "1",
-              // Workers only link; cache eligibility was decided by the parent.
-              autolink_unsafe: false,
-            }
-            match drv_build_test_bin(
-              world,
-              tools,
-              qb,
-              qt,
-              dobj,
-              qmv,
-              tr,
-              rt,
-              if f[0] == "-" { "" } else { f[0] },
-              if f[1] == "-" { "" } else { f[1] },
-              f[2],
-              f[3] == "1",
-              job_opts,
-              f[18],
-              drv_split_char(f[5], 31),
-              stamp + "_" + orig_bi,
-              as_json,
-            ) {
+          // Process one build line under optional per-`bkey` singleflight
+          // (`inflight/sf_tb_<bkey>.lock`). Non-blocking callers return `false`
+          // on contention so the worker steals uncontended packages first.
+          // Lock order is strictly `sf_tb_<bkey>` -> `slots/s<i>` -> leaf metadata.
+          let finish_build_line = fn(f : Array[String], orig_bi : String, rename_meta : Bool, res : Result[Unit, String]) -> Unit {
+            match res {
               Err(e) => {
                 let _ = err_ch.send(orig_bi + "\t" + e)
                 if as_json {
@@ -4378,9 +4726,7 @@ fn drv_exec_test_jobs(
                 if timings {
                   drv_test_pool_mark(tmarks, 1, clock_now_ms(world))
                 }
-                // Publish this job's `testmeta` now that its binary is in the CAS:
-                // a run killed later keeps it (adopted into `index.tsv` later).
-                if f.length() > 20 && f[19] != "-" {
+                if rename_meta && f.length() > 20 && f[19] != "-" {
                   let _ = fs_rename(world, f[19], f[20])
                 }
                 if overlap {
@@ -4411,6 +4757,142 @@ fn drv_exec_test_jobs(
                   drv_split_unit(world, split, f[2], f[6], f[15] == "1", as_json, drv_job_env(job_env, f[7]), None, f[7], f[14], history, timings, first_ch)
                 }
               }
+            }
+          }
+          let try_build_line = fn(line : String, blocking : Bool) -> Bool {
+            let f = drv_split_char(line, 9)
+            if f.length() < 19 {
+              let err_idx = if f.length() > 16 && f[16].length() > 0 { f[16] } else { "0" }
+              finish_build_line(f, err_idx, false, Err("malformed test build spec"))
+              return true
+            }
+            let ssa_p = if f[0] == "-" { "" } else { f[0] }
+            let obj_p = if f[1] == "-" { "" } else { f[1] }
+            let bin_p = f[2]
+            let orig_bi = f[16]
+            let lock_p = drv_testbin_sf_lock_path(tb_sf_enabled, sf_priv_tb, sf_dir, sf_tb_dir, bin_p)
+            let mut lk = -1L
+            if lock_p.length() > 0 {
+              let lp_ref = lock_p
+              lk = unsafe { c_fs_trylock(drv_cpath(lp_ref)) }
+              if lk < 0L {
+                if !blocking {
+                  return false
+                }
+                lk = unsafe { c_fs_lock(drv_cpath(lp_ref)) }
+              }
+              if lk >= 0L && drv_test_bin_ready(world, obj_p, bin_p) {
+                if f.length() > 20 && f[19] != "-" {
+                  let _ = fs_rename(world, f[19], f[20])
+                }
+                unsafe { c_fs_unlock(lk) }
+                finish_build_line(f, orig_bi, false, Ok(()))
+                return true
+              }
+            }
+            let job_opts = DrvLinkOpts::{
+              provenance: None,
+              libs: drv_split_char(f[4], 31),
+              frameworks: drv_split_char(f[8], 31),
+              search_paths: drv_split_char(f[9], 31),
+              rpaths: drv_split_char(f[10], 31),
+              objects: drv_split_char(f[11], 31),
+              flags: drv_split_char(f[12], 31),
+              has_cxx: f[13] == "1",
+              // Workers only link; cache eligibility was decided by the parent.
+              autolink_unsafe: false,
+            }
+            let bres = drv_build_test_bin(
+              world,
+              tools,
+              qb,
+              qt,
+              dobj,
+              qmv,
+              tr,
+              rt,
+              ssa_p,
+              obj_p,
+              bin_p,
+              f[3] == "1",
+              job_opts,
+              f[18],
+              drv_split_char(f[5], 31),
+              stamp + "_" + orig_bi,
+              as_json,
+              slot_dir=slot_dir,
+              slot_max=slot_max,
+            )
+            let mut meta_renamed = false
+            if bres is Ok(_) && lk >= 0L && f.length() > 20 && f[19] != "-" {
+              let _ = fs_rename(world, f[19], f[20])
+              meta_renamed = true
+            }
+            if lk >= 0L {
+              unsafe { c_fs_unlock(lk) }
+            }
+            finish_build_line(f, orig_bi, !meta_renamed, bres)
+            true
+          }
+          let deferred : Array[String] = []
+          let drain_deferred_nb = fn() -> Bool {
+            let mut progressed = false
+            let mut di = 0
+            while di < deferred.length() {
+              if abort_chunk.load() != 0 {
+                deferred.clear()
+                return true
+              }
+              if try_build_line(deferred[di], false) {
+                let last = deferred.length() - 1
+                deferred[di] = deferred[last]
+                let _ = deferred.pop()
+                progressed = true
+              } else {
+                di = di + 1
+              }
+            }
+            progressed
+          }
+          while true {
+            let mut line = ""
+            match link_ch.try_recv() {
+              Ok(Some(l)) => line = l
+              Ok(None) => break
+              Err(_) => {
+                if deferred.length() > 0 && drain_deferred_nb() {
+                  continue
+                }
+                if !did_chunk {
+                  match run_ch.try_recv() {
+                    Ok(Some(uitem)) => {
+                      drv_test_pool_run_unit(world, uitem, as_json, abort_json, abort_chunk, job_env, timings, history, run_res_ch, tmarks, split)
+                      continue
+                    }
+                    _ => ()
+                  }
+                }
+                match link_ch.recv() {
+                  Some(l) => line = l
+                  None => break
+                }
+              }
+            }
+            // An empty line is a wake-up; after a chunked QBE failure the run
+            // returns that error, so the lines still queued are not linked.
+            if line.length() == 0 || abort_chunk.load() != 0 {
+              continue
+            }
+            if !try_build_line(line, false) {
+              deferred.push(line)
+            }
+          }
+          while deferred.length() > 0 && abort_chunk.load() == 0 {
+            if !drain_deferred_nb() {
+              let last = deferred.length() - 1
+              let item = deferred[last]
+              let _ = deferred.pop()
+              let _ = try_build_line(item, true)
             }
           }
           if overlap {

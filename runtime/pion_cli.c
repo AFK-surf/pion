@@ -310,6 +310,79 @@ void pion_fs_unlock(int64_t handle) {
     CloseHandle(h);
 }
 
+static char *pion_cli_slot_path(const char *dir, int32_t idx) {
+    size_t n = strlen(dir);
+    char *p = (char *)malloc(n + 32);
+    if (!p) return NULL;
+    snprintf(p, n + 32, "%s/s%d.lock", dir, (int)idx);
+    return p;
+}
+
+static uint32_t pion_cli_slot_start(int32_t n) {
+    static volatile LONG s_slot_cursor = 0;
+    uint32_t c = (uint32_t)(InterlockedIncrement(&s_slot_cursor) - 1);
+    return (c + (uint32_t)GetCurrentProcessId()) % (uint32_t)n;
+}
+
+static int64_t pion_cli_slot_trylock_one(const char *path, int *out_busy) {
+    wchar_t *wp = path ? pion_cli_utf8_to_wide(path, strlen(path)) : NULL;
+    HANDLE h = wp ? CreateFileW(wp, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL)
+                  : INVALID_HANDLE_VALUE;
+    free(wp);
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    OVERLAPPED ov;
+    memset(&ov, 0, sizeof ov);
+    if (!LockFileEx(h, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &ov)) {
+        if (out_busy && GetLastError() == ERROR_LOCK_VIOLATION) *out_busy = 1;
+        CloseHandle(h);
+        return -1;
+    }
+    return (int64_t)(uintptr_t)h & INT64_MAX;
+}
+
+int64_t pion_cli_slot_try_acquire(const char *dir, int32_t max_slots) {
+    if (!dir || !*dir || max_slots <= 0) return -1;
+    int32_t n = max_slots > 64 ? 64 : max_slots;
+    uint32_t start = pion_cli_slot_start(n);
+    for (int32_t i = 0; i < n; i++) {
+        int32_t idx = (int32_t)((start + (uint32_t)i) % (uint32_t)n);
+        char *p = pion_cli_slot_path(dir, idx);
+        if (!p) return -1;
+        int64_t h = pion_cli_slot_trylock_one(p, NULL);
+        free(p);
+        if (h >= 0) return h;
+    }
+    return -1;
+}
+
+int64_t pion_cli_slot_acquire(const char *dir, int32_t max_slots) {
+    if (!dir || !*dir || max_slots <= 0) return -1;
+    int32_t n = max_slots > 64 ? 64 : max_slots;
+    uint32_t start = pion_cli_slot_start(n);
+    int32_t victim = -1;
+    for (int32_t i = 0; i < n; i++) {
+        int32_t idx = (int32_t)((start + (uint32_t)i) % (uint32_t)n);
+        char *p = pion_cli_slot_path(dir, idx);
+        if (!p) return -1;
+        int busy = 0;
+        int64_t h = pion_cli_slot_trylock_one(p, &busy);
+        free(p);
+        if (h >= 0) return h;
+        if (busy && victim < 0) victim = idx;
+    }
+    if (victim < 0) return -1;
+    char *vp = pion_cli_slot_path(dir, victim);
+    if (!vp) return -1;
+    int64_t h = pion_fs_lock(vp);
+    free(vp);
+    return h;
+}
+
+void pion_cli_slot_release(int64_t handle) {
+    pion_fs_unlock(handle);
+}
+
 /* This process's id (unique among live processes; `pionc` temp-file names). */
 int64_t pion_cli_getpid(void) {
     return (int64_t)GetCurrentProcessId();
@@ -2519,6 +2592,74 @@ int64_t pion_fs_lock(const char *path) {
 /* Releases a `pion_fs_trylock` / `pion_fs_lock` handle (the lock file stays). */
 void pion_fs_unlock(int64_t handle) {
     if (handle >= 0) close((int)handle);
+}
+
+static char *pion_cli_slot_path(const char *dir, int32_t idx) {
+    size_t n = strlen(dir);
+    char *p = (char *)malloc(n + 32);
+    if (!p) return NULL;
+    snprintf(p, n + 32, "%s/s%d.lock", dir, (int)idx);
+    return p;
+}
+
+static uint32_t pion_cli_slot_start(int32_t n) {
+    static _Atomic uint32_t s_slot_cursor = 0;
+    uint32_t c = atomic_fetch_add_explicit(&s_slot_cursor, 1, memory_order_relaxed);
+    return (c + (uint32_t)getpid()) % (uint32_t)n;
+}
+
+static int64_t pion_cli_slot_trylock_one(const char *path, int *out_busy) {
+    if (!path || !*path) return -1;
+    int fd = open(path, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+    if (fd < 0) return -1;
+    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        if (out_busy && (errno == EWOULDBLOCK || errno == EAGAIN)) *out_busy = 1;
+        close(fd);
+        return -1;
+    }
+    return (int64_t)fd;
+}
+
+int64_t pion_cli_slot_try_acquire(const char *dir, int32_t max_slots) {
+    if (!dir || !*dir || max_slots <= 0) return -1;
+    int32_t n = max_slots > 64 ? 64 : max_slots;
+    uint32_t start = pion_cli_slot_start(n);
+    for (int32_t i = 0; i < n; i++) {
+        int32_t idx = (int32_t)((start + (uint32_t)i) % (uint32_t)n);
+        char *p = pion_cli_slot_path(dir, idx);
+        if (!p) return -1;
+        int64_t h = pion_cli_slot_trylock_one(p, NULL);
+        free(p);
+        if (h >= 0) return h;
+    }
+    return -1;
+}
+
+int64_t pion_cli_slot_acquire(const char *dir, int32_t max_slots) {
+    if (!dir || !*dir || max_slots <= 0) return -1;
+    int32_t n = max_slots > 64 ? 64 : max_slots;
+    uint32_t start = pion_cli_slot_start(n);
+    int32_t victim = -1;
+    for (int32_t i = 0; i < n; i++) {
+        int32_t idx = (int32_t)((start + (uint32_t)i) % (uint32_t)n);
+        char *p = pion_cli_slot_path(dir, idx);
+        if (!p) return -1;
+        int busy = 0;
+        int64_t h = pion_cli_slot_trylock_one(p, &busy);
+        free(p);
+        if (h >= 0) return h;
+        if (busy && victim < 0) victim = idx;
+    }
+    if (victim < 0) return -1;
+    char *vp = pion_cli_slot_path(dir, victim);
+    if (!vp) return -1;
+    int64_t h = pion_fs_lock(vp);
+    free(vp);
+    return h;
+}
+
+void pion_cli_slot_release(int64_t handle) {
+    pion_fs_unlock(handle);
 }
 
 /* This process's id (unique among live processes; `pionc` temp-file names). */

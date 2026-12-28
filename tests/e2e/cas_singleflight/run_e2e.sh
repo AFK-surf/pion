@@ -748,5 +748,181 @@ finally:
     os.close(held_fd)
 
 print("  Test 5 PASS: --jobs 1 & PION_NO_DIRECT_OBJ=1 bypassed singleflight (0 locks/0 waits); stale >1h unindexed inflight sweep verified")
-print("[SUMMARY] cas_singleflight: 5/5 PASS (per-key singleflight HIT-AFTER-WAIT, SIGKILL recovery, large-ancestor sibling parallel, zero false sharing & per-package release, deferred-.o bypass & stale lock sweep)")
+
+# Test 6: P1 (!pipe big-package chunked compile respects PION_PROC_SLOTS=1 across
+# single-pkg, --no-run, and PION_NO_DIRECT_OBJ=1) + P2-2 (cache prune maps
+# inflight/sf_tb_<file>.lock -> testbin:<file>). Zero sleep: the QBE shim
+# checks that slots/s0.lock exists and is actively flock-held (EWOULDBLOCK).
+print("=== Test 6: !pipe big-package PION_PROC_SLOTS=1 enforcement & sf_tb_ prune mapping ===")
+real_qbe = os.environ.get("PION_QBE") or os.path.join(os.path.dirname(os.path.abspath(PIONC)), "qbe")
+if not os.path.isfile(real_qbe):
+    raise AssertionError(f"Test 6: could not locate real qbe binary at {real_qbe}")
+qbe_shim = os.path.join(TMP, "qbe_slot_shim.py")
+write_file(
+    qbe_shim,
+    "#!/usr/bin/env python3\n"
+    "import errno, fcntl, os, sys\n"
+    "cas = os.environ['PION_CACHE_DIR']\n"
+    "log_p = os.environ['PION_TEST_QBE_LOG']\n"
+    "active_p = os.environ['PION_TEST_QBE_ACTIVE']\n"
+    "real = os.environ['PION_TEST_REAL_QBE']\n"
+    "s0 = os.path.join(cas, 'slots', 's0.lock')\n"
+    "if not os.path.isfile(s0):\n"
+    "    sys.stderr.write(f'FAIL: missing slot lock {s0}\\n')\n"
+    "    sys.exit(97)\n"
+    "fd = os.open(s0, os.O_RDWR)\n"
+    "try:\n"
+    "    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+    "except OSError as e:\n"
+    "    if e.errno not in (errno.EWOULDBLOCK, errno.EAGAIN):\n"
+    "        raise\n"
+    "else:\n"
+    "    fcntl.flock(fd, fcntl.LOCK_UN)\n"
+    "    os.close(fd)\n"
+    "    sys.stderr.write(f'FAIL: slot lock {s0} was NOT held during qbe\\n')\n"
+    "    sys.exit(98)\n"
+    "os.close(fd)\n"
+    "afd = os.open(active_p, os.O_RDWR | os.O_CREAT, 0o600)\n"
+    "try:\n"
+    "    fcntl.flock(afd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+    "except OSError as e:\n"
+    "    if e.errno in (errno.EWOULDBLOCK, errno.EAGAIN):\n"
+    "        sys.stderr.write('FAIL: overlapping qbe execution under PION_PROC_SLOTS=1\\n')\n"
+    "        sys.exit(99)\n"
+    "    raise\n"
+    "os.set_inheritable(afd, True)\n"
+    "lfd = os.open(log_p, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)\n"
+    "os.write(lfd, f'{os.getpid()}\\n'.encode())\n"
+    "os.close(lfd)\n"
+    "os.execv(real, [real] + sys.argv[1:])\n",
+)
+os.chmod(qbe_shim, 0o755)
+
+big_pkg = os.path.join(TMP, "big_slot_pkg")
+write_file(big_pkg + "/pion.toml", '[package]\nname = "big_slot"\nversion = "0.1.0"\n')
+fn_parts = []
+# Generate >4 MiB test SSA so drv_chunk_min_bytes() splits into >=2 chunks (!pipe single-pkg).
+for fi in range(800):
+    stmts = "".join(
+        f"  acc = acc + (if (x + {j}) % 3 == 0 {{ x * {j + 2} }} else {{ {fi * 31 + j} }})\n"
+        for j in range(18)
+    )
+    fn_parts.append(
+        f"pub fn f{fi}(x : Int) -> Int {{\n  let mut acc = x + {fi}\n{stmts}  acc\n}}\n"
+    )
+calls = " + ".join(f"f{fi}(1)" for fi in range(800))
+write_file(big_pkg + "/src/lib.pion", "\n".join(fn_parts))
+write_file(
+    big_pkg + "/src/big_slot_test.pion",
+    f'test "big_slot_ok" {{\n  debug_assert(({calls}) != 0, "nonzero")\n}}\n',
+)
+
+tb_keep_name = None
+cas6_keep = None
+modes6 = [
+    ("single", [], {}),
+    ("no_run", ["--no-run"], {}),
+    ("no_direct_obj", [], {"PION_NO_DIRECT_OBJ": "1"}),
+]
+for mlabel, margs, menv in modes6:
+    cas6 = os.path.join(TMP, f"cas6_{mlabel}")
+    os.makedirs(cas6, exist_ok=True)
+    log6 = os.path.join(TMP, f"qbe6_{mlabel}.log")
+    e6 = dict(os.environ)
+    e6["PION_CACHE_DIR"] = cas6
+    e6["PION_PROC_SLOTS"] = "1"
+    e6["PION_QBE"] = qbe_shim
+    e6["PION_TEST_REAL_QBE"] = real_qbe
+    e6["PION_TEST_QBE_LOG"] = log6
+    e6["PION_TEST_QBE_ACTIVE"] = os.path.join(TMP, f"qbe6_{mlabel}.active.lock")
+    e6.update(menv)
+    p6 = subprocess.run(
+        [PIONC, "test", "--jobs", "4", *margs, big_pkg],
+        env=e6,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    if p6.returncode != 0:
+        raise AssertionError(f"Test 6 ({mlabel}) failed ({p6.returncode}):\nstdout={p6.stdout}\nstderr={p6.stderr}")
+    calls6 = [ln for ln in open(log6, encoding="utf-8") if ln.strip()]
+    assert len(calls6) >= 2, f"Test 6 ({mlabel}): expected >=2 chunked qbe calls, got {len(calls6)}"
+    print(f"  Test 6a ({mlabel}) PASS: {len(calls6)} qbe call(s), all held slots/s0.lock")
+    if mlabel == "single":
+        cas6_keep = cas6
+        idx6 = open(os.path.join(cas6, "index.tsv"), encoding="utf-8").read().splitlines()
+        for ln in idx6:
+            k = ln.split("\t", 1)[0]
+            if k.startswith("testbin:") and not k.endswith(".o") and not k.endswith(".reach") and not k.endswith(".wasm"):
+                tb_keep_name = k[len("testbin:"):]
+                break
+
+assert tb_keep_name and cas6_keep, "Test 6b: failed to find indexed testbin key in index.tsv"
+inf6 = os.path.join(cas6_keep, "inflight")
+os.makedirs(inf6, exist_ok=True)
+tb_indexed_lock = os.path.join(inf6, f"sf_tb_{tb_keep_name}.lock")
+tb_stale_lock = os.path.join(inf6, "sf_tb_00000000000000000000000000000000000000000000000000000000deadbeef.lock")
+for lp in (tb_indexed_lock, tb_stale_lock):
+    open(lp, "w", encoding="utf-8").close()
+    old6 = time.time() - 7500.0
+    os.utime(lp, (old6, old6))
+stamp6 = os.path.join(inf6, ".last_sweep")
+if os.path.exists(stamp6):
+    os.remove(stamp6)
+e6p = dict(os.environ)
+e6p["PION_CACHE_DIR"] = cas6_keep
+p6p = subprocess.run([PIONC, "cache", "prune", "--json"], env=e6p, capture_output=True, text=True, timeout=30)
+if p6p.returncode != 0:
+    raise AssertionError(f"Test 6b cache prune failed ({p6p.returncode}): {p6p.stderr}")
+assert os.path.exists(tb_indexed_lock), f"Test 6b: indexed lock {tb_indexed_lock} was wrongly pruned"
+assert not os.path.exists(tb_stale_lock), f"Test 6b: unindexed stale lock {tb_stale_lock} was NOT pruned"
+print("  Test 6b PASS: cache prune kept indexed sf_tb_<file>.lock and swept unindexed sf_tb_ lock")
+
+# Test 6c: P2-1 (drv_test_bin_ready branch promotes staged testmeta under lk
+# before an earlier-exit --no-run --json failure in another package skips :5244).
+ws6c = os.path.join(TMP, "ws6c")
+cas6c = os.path.join(TMP, "cas6c")
+os.makedirs(cas6c, exist_ok=True)
+write_file(
+    ws6c + "/pion.toml",
+    '[workspace]\nmembers = ["aaa_ok", "zzz_fail"]\n',
+)
+write_file(ws6c + "/aaa_ok/pion.toml", '[package]\nname = "aaa_ok"\nversion = "0.1.0"\n')
+write_file(
+    ws6c + "/aaa_ok/src/ok_test.pion",
+    'test "ok" { debug_assert(1 + 1 == 2, "ok") }\n',
+)
+write_file(ws6c + "/zzz_fail/pion.toml", '[package]\nname = "zzz_fail"\nversion = "0.1.0"\n')
+write_file(
+    ws6c + "/zzz_fail/src/fail_test.pion",
+    'extern "C" fn pion_missing_sym_for_test6c() -> Int = "pion_missing_sym_for_test6c"\n'
+    'test "fail_link" { debug_assert(unsafe { pion_missing_sym_for_test6c() } == 0, "fail") }\n',
+)
+e6c = dict(os.environ)
+e6c["PION_CACHE_DIR"] = cas6c
+p6c_pre = subprocess.run(
+    [PIONC, "test", "--jobs", "1", "--no-run", ws6c + "/aaa_ok"],
+    env=e6c,
+    capture_output=True,
+    text=True,
+    timeout=30,
+)
+if p6c_pre.returncode != 0:
+    raise AssertionError(f"Test 6c prebuild failed ({p6c_pre.returncode}): {p6c_pre.stderr}")
+tm_dir6c = os.path.join(cas6c, "testmeta")
+tm_files6c = sorted(f for f in os.listdir(tm_dir6c) if f.endswith(".tsv"))
+assert len(tm_files6c) == 1, f"Test 6c: expected 1 testmeta file, got {tm_files6c}"
+tm_path6c = os.path.join(tm_dir6c, tm_files6c[0])
+os.remove(tm_path6c)
+p6c = subprocess.run(
+    [PIONC, "test", "--jobs", "1", "--no-run", "--json", ws6c],
+    env=e6c,
+    capture_output=True,
+    text=True,
+    timeout=30,
+)
+assert p6c.returncode != 0, f"Test 6c: expected zzz_fail link error, got rc=0 stdout={p6c.stdout}"
+assert os.path.isfile(tm_path6c), f"Test 6c: testmeta {tm_path6c} was NOT promoted on drv_test_bin_ready before --no-run --json error exit"
+print("  Test 6c PASS: drv_test_bin_ready promoted testmeta before sibling --no-run --json failure exit")
+print("[SUMMARY] cas_singleflight: 6/6 PASS (per-key singleflight HIT-AFTER-WAIT, SIGKILL recovery, large-ancestor sibling parallel, zero false sharing & per-package release, deferred-.o bypass & stale lock sweep, !pipe slot budget + mutual exclusion + sf_tb_ prune + ready testmeta promotion)")
 PYEOF

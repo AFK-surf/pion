@@ -7753,6 +7753,108 @@ static void test_fs_lock_blocking(void) {
     printf("[PASS] fs_lock_blocking (pion_fs_lock excludes trylock and a waiting locker)\n");
 }
 
+static const char *g_slot_dir = NULL;
+static _Atomic int g_slot_started = 0;
+static _Atomic int g_slot_released = 0;
+static _Atomic int g_slot_saw_released = 0;
+
+static void slot_waiter(void *arg) {
+    (void)arg;
+    atomic_store(&g_slot_started, 1);
+    int64_t h = pion_cli_slot_acquire(g_slot_dir, 1);
+    assert(h >= 0);
+    atomic_store(&g_slot_saw_released, atomic_load(&g_slot_released));
+    pion_cli_slot_release(h);
+}
+
+/* Cross-process concurrency slot pool: bounded capacity, fail-open on bad
+ * paths/limits, blocking acquire after release, and kernel auto-release on
+ * child exit (all synchronized deterministically via atomics/pipes, no sleep). */
+static void test_cli_proc_slots(void) {
+    char dir[700], missing[750], f0[750], f1[750];
+    snprintf(dir, sizeof(dir), "%s/pion_slots_%d", pion_test_tmpdir(), pion_test_getpid());
+    snprintf(missing, sizeof(missing), "%s/no_such_dir", dir);
+    snprintf(f0, sizeof(f0), "%s/s0.lock", dir);
+    snprintf(f1, sizeof(f1), "%s/s1.lock", dir);
+    assert(pion_fs_mkdir_excl(dir) == 0);
+
+    /* Fail-open on bad inputs or missing directory. */
+    assert(pion_cli_slot_try_acquire(NULL, 2) == -1);
+    assert(pion_cli_slot_try_acquire("", 2) == -1);
+    assert(pion_cli_slot_try_acquire(dir, 0) == -1);
+    assert(pion_cli_slot_try_acquire(dir, -4) == -1);
+    assert(pion_cli_slot_acquire(missing, 2) == -1);
+    assert(pion_cli_slot_try_acquire(missing, 2) == -1);
+
+    /* Bounded capacity = 2. */
+    int64_t a = pion_cli_slot_try_acquire(dir, 2);
+    int64_t b = pion_cli_slot_try_acquire(dir, 2);
+    assert(a >= 0 && b >= 0);
+    assert(pion_cli_slot_try_acquire(dir, 2) == -1);
+    pion_cli_slot_release(a);
+    int64_t c = pion_cli_slot_try_acquire(dir, 2);
+    assert(c >= 0);
+    assert(pion_cli_slot_try_acquire(dir, 2) == -1);
+    pion_cli_slot_release(b);
+    pion_cli_slot_release(c);
+
+    /* Blocking acquire waits until the sole slot is released. */
+    g_slot_dir = dir;
+    atomic_store(&g_slot_started, 0);
+    atomic_store(&g_slot_released, 0);
+    atomic_store(&g_slot_saw_released, 0);
+    int64_t h = pion_cli_slot_acquire(dir, 1);
+    assert(h >= 0);
+    assert(pion_cli_slot_try_acquire(dir, 1) == -1);
+    void *sc = pion_scope_begin();
+    pion_scope_spawn(sc, slot_waiter, NULL);
+    while (!atomic_load(&g_slot_started)) {
+    }
+    atomic_store(&g_slot_released, 1);
+    pion_cli_slot_release(h);
+    pion_scope_end(sc);
+    assert(atomic_load(&g_slot_saw_released) == 1);
+
+#ifndef _WIN32
+    /* Cross-process exclusion + OS kernel release on child exit. */
+    int p_ready[2], p_go[2];
+    assert(pipe(p_ready) == 0 && pipe(p_go) == 0);
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        close(p_ready[0]);
+        close(p_go[1]);
+        int64_t ch = pion_cli_slot_acquire(dir, 1);
+        if (ch < 0) _exit(2);
+        char tag = 'H';
+        ssize_t nw = write(p_ready[1], &tag, 1);
+        (void)nw;
+        char go = 0;
+        ssize_t nr = read(p_go[0], &go, 1);
+        (void)nr;
+        /* Deliberately do NOT call pion_cli_slot_release: kernel drops flock on exit. */
+        _exit(0);
+    }
+    close(p_ready[1]);
+    close(p_go[0]);
+    char tag = 0;
+    assert(read(p_ready[0], &tag, 1) == 1 && tag == 'H');
+    assert(pion_cli_slot_try_acquire(dir, 1) == -1);
+    close(p_ready[0]);
+    close(p_go[1]);
+    int st = 0;
+    assert(waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    int64_t after = pion_cli_slot_try_acquire(dir, 1);
+    assert(after >= 0);
+    pion_cli_slot_release(after);
+#endif
+
+    remove(f0);
+    remove(f1);
+    assert(pion_fs_rmdir(dir) == 0);
+    printf("[PASS] cli_proc_slots (bounded, fail-open, blocking wait, kernel auto-release)\n");
+}
+
 /* pion_fs_mkdir_excl_status: 0 created, 1 the name is taken (EEXIST /
  * ERROR_ALREADY_EXISTS, a directory or a file), -1 any other failure — so
  * pionc's staging-directory loops retry only a taken name and fail at once on
@@ -18072,6 +18174,7 @@ int main(int argc, char **argv) {
     test_mt_nested_scope();
     test_mt_spawn_stack_8mib();
     test_fs_lock_blocking();
+    test_cli_proc_slots();
     test_mt_cli_next_seq();
     test_mt_slab_stress();
     test_med_cache_and_mt_frozen();
