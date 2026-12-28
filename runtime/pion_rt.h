@@ -145,6 +145,7 @@ uint64_t pion_tl_get(uint32_t *id_cell, uint64_t (*init_fn)(void), int32_t is_ob
 uint64_t pion_cur_tid(void);
 uint64_t pion_rc_new_tid(void);
 void     pion_rc_set_tid(uint64_t tid);
+int32_t  pion_rc_in_drop(void);
 void*    pion_alloc(uint32_t payload_size, uint16_t type_tag, PionDropFn drop_fn);
 /* Release fully free native slab pages visible to this thread and trim its
  * medium-block cache, advancing the cross-thread trim epoch so other live

@@ -2167,7 +2167,7 @@ All symbols use `pion_` prefix and C calling convention (`arm64_apple` / `amd64_
 - `void* pion_alloc(uint32_t payload_size, uint16_t type_tag, PionDropFn drop_fn);`
   `drop_fn` runs in the middle of a release, which keeps the thread's free lists and drop depth across the call and, while the runtime is single-threaded, has already given back the object's slot.
   So it must not allocate Pion objects, must not call `pion_enter_mt()`, and must not wait in a way that lets another task run on its thread or its own task go on at another one (`pion_rc_set_tid`).
-  It may block its thread.
+  It may block its thread (see `pion_rc_in_drop`).
   The 64-bit native runtime defaults to a 16 GiB managed heap soft limit and aborts with `heap limit exceeded` before acquiring more managed backing storage.
   The limit covers live and cached slab, medium and large storage, including container backing buffers and runtime ownership slots.
   Read-only file mappings and `unsafe` pointer allocations are outside this budget.
@@ -2258,6 +2258,9 @@ All symbols use `pion_` prefix and C calling convention (`arm64_apple` / `amd64_
   While the runtime is single-threaded the call does nothing; after that a `tid` of `1`, or one above 2^31 - 1, aborts.
   A task with a tid of its own cannot read a mutable `!Send` top-level binding published statically or while single-threaded (`wrong thread for global`), nor a `#thread_local`, which is the thread's (`#thread_local reentry`).
   A `Mutex` is unlocked on the thread that locked it.)
+- `int32_t pion_rc_in_drop(void);` (native only: returns `1` while the calling OS thread is running a `drop_fn` or draining its drop worklist (`drop.depth > 0`), and `0` otherwise.
+  It reads only the calling OS thread's drop depth without allocating Pion objects or initializing Pion thread state.
+  A library that schedules cooperative tasks with `pion_rc_set_tid` may check it inside wrapped blocking hooks and fall back to blocking the current OS thread when it returns `1`.)
 - `void  pion_enter_mt(void);` (atomically publishes multi-threaded mode `g_pion_mt = 1` (switching, already read as multi-threaded) / `pion_mt_flag = 1`, deep-freezes all single-threaded roots deferred by `pion_rc_immortalize` before marking each root `PION_FLAG_IMMORTAL`, then sets `g_pion_mt = 2` (done), so every immortalized module-level global and its reachable subgraph has `owner_tid == 0` before any second thread starts while children populated during single-threaded execution are only frozen and remain reclaimable if later removed.
   External host threading contract: (1) sequential cross-thread handoffs — e.g. main-thread initialization followed by a single render/worker thread — may continue in single-threaded mode (`tid = 1`, including opaque unfrozen handles and subsequent `scope`/`spawn` launched after handoff) when no Pion frame is live and no `#thread_local` owner remains.
   If a thread has claimed tid `1` through `#thread_local`, the host must join that thread or equivalently synchronize with its full exit before resuming single-threaded work on another thread (§3.2).
