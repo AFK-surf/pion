@@ -1151,6 +1151,7 @@ bench "bench name" {
   a closure is called positionally with every argument, so a labeled (`x~`), optional (`x?`), defaulted (`x : T = d`), `mut` or `into` closure parameter is `E_PARSE`, also in nested closures;
   captures immutable variables by value / biased RC;
   outer `let mut` variables captured by a local non-`spawn` closure are automatically promoted to a shared 1-slot RC heap cell so outer and inner scopes—including nested closures—share live reads and writes with zero manual boxing, while uncaptured `let mut` variables remain zero-overhead stack locals.
+  That cell is one object, which every closure that captures the variable holds, also when the type of the variable is `Send`.
   A non-`spawn` local closure that captures neither outer variables nor enclosing type parameters is hoisted to a static immortal singleton per syntactic creation site — zero heap allocation and zero RC traffic, with identical `physical_equal` object identity across evaluations of the same creation site.
   A top-level `let` of function type bound to a closure literal holds that singleton, so every read of it, in its package or an importer's (its `.pionstub` keeps a `fn(_0, ...) { panic() }` shape witness), is RC-free as well.
   This excludes closures whose return type holds an `Option` or `Result` (through tuples and nested function returns), which may be stored through a reabstraction thunk.
@@ -1317,6 +1318,9 @@ bench "bench name" {
       non-`Send` values that cannot alias `T` (e.g. a captured `Bytes` next to a `Map[Int, (Int, Int)]`) stay legal.
     - Inside a literal `with_lock`, `update` or `replace_with` callback on a non-`Send` payload, the compiler tracks which values may hold which others, and reports `E_NOT_SEND` for a store that crosses the lock in either direction.
       `Send` values (scalars, `String`, `ImmArray` with `Send` elements) are never tracked and can be stored anywhere.
+      But closures that capture a `let mut` variable, or the variable of a C-style `for`, share it, whatever its type, so each of them holds it as an object that was made where it is declared.
+      So `v.f = fn() { n = n + 1 }` is rejected if `n` is declared outside the callback, and after `let mut n = 0` in the callback if a closure outside the lock captures `n` too (`KEPT.push(fn() { show(n) })`).
+      A closure can capture a copy instead (`let at = n`), and the callback itself can read and write such a variable wherever it is declared.
       - *Outward*: the guarded value, a part of it, or a value that holds one cannot be stored into a binding, field, container or top-level state from outside the callback.
         The order of the stores does not matter: `out.push(tmp); tmp.push(v)` is rejected like `tmp.push(v); out.push(tmp)`.
         Choosing between an outer value and a guarded one (`let x = if c { outer } else { v }`) is legal, and does not make `outer` guarded; storing `x` outside is not.
