@@ -26240,3 +26240,147 @@ test "conditional Eq R3 handles deep nesting, wide structs, structural dep Box, 
     _ => assert_true(false, "missing structural dep Box fns")
   }
 }
+
+///|
+test "qbe_scan_stmts_eq_arith covers fn values, index_of, and omitted defaults without bloating plain generics" {
+  let src =
+    #|trait Mark { fn ok(self : Self) -> Bool }
+    #|impl Mark for Int { fn ok(self : Int) -> Bool { self > 5 } }
+    #|struct Box[T] { v : T }
+    #|impl[T : Mark] Eq for Box[T] { fn equal(a : Box[T], b : Box[T]) -> Bool { a.v.ok() == b.v.ok() } }
+    #|struct PlainEq[T] { v : T }
+    #|impl[T] Eq for PlainEq[T] { fn equal(a : PlainEq[T], b : PlainEq[T]) -> Bool { true } }
+    #|#derive(Eq)
+    #|struct Der[T] { v : T }
+    #|struct Pair[T] { a : T, b : T }
+    #|struct S[T] { v : T }
+    #|fn S::same[U](a : U, b : U) -> Bool { a == b }
+    #|fn S::stat_take[U](a : Box[U], b : Box[U], yes : Bool = a == b) -> Bool { yes }
+    #|fn S::m_take[U](self : S[Box[U]], b : Box[U], yes : Bool = self.v == b) -> Bool { yes }
+    #|fn same[U](a : U, b : U) -> Bool { a == b }
+    #|fn add_g[U](a : U, b : U) -> U { a + b }
+    #|fn id_g[U](x : U) -> U { x }
+    #|fn always_true[U](a : U, b : U) -> Bool { true }
+    #|fn apply2[T](f : (T, T) -> Bool, a : T, b : T) -> Bool { f(a, b) }
+    #|fn apply_bin[T](f : (T, T) -> T, a : T, b : T) -> T { f(a, b) }
+    #|fn take_eq[U](a : Box[U], b : Box[U], yes : Bool = a == b) -> Bool { yes }
+    #|fn take_eq_bare[U](a : U, b : U, yes : Bool = a == b) -> Bool { yes }
+    #|fn take_add[U](a : U, b : U, s : U = a + b) -> U { s }
+    #|fn take_fn[U](a : Box[U], b : Box[U], f : (Box[U], Box[U]) -> Bool = same) -> Bool { f(a, b) }
+    #|fn cmp_val[T](a : Box[T], b : Box[T]) -> Bool { let f : (Box[T], Box[T]) -> Bool = same; f(a, b) }
+    #|fn outer_val[V](a : Box[V], b : Box[V]) -> Bool { cmp_val(a, b) }
+    #|fn cmp_plain_eq[T](a : PlainEq[T], b : PlainEq[T]) -> Bool { let f : (PlainEq[T], PlainEq[T]) -> Bool = same; f(a, b) }
+    #|fn cmp_der[T](a : Der[T], b : Der[T]) -> Bool { let f : (Der[T], Der[T]) -> Bool = same; f(a, b) }
+    #|fn cmp_str[T](_x : T, a : String, b : String) -> Bool { let f : (String, String) -> Bool = same; f(a, b) }
+    #|fn cmp_stat[T](a : Box[T], b : Box[T]) -> Bool { let f : (Box[T], Box[T]) -> Bool = S::same; f(a, b) }
+    #|fn cmp_apply[T](a : Box[T], b : Box[T]) -> Bool { apply2(same, a, b) }
+    #|fn cmp_arr[T](a : Box[T], b : Box[T]) -> Bool { let fs : Array[(Box[T], Box[T]) -> Bool] = [same]; fs[0](a, b) }
+    #|fn get_same[T]() -> (T, T) -> Bool { same }
+    #|fn arith_val[T](a : T, b : T) -> T { let f : (T, T) -> T = add_g; f(a, b) }
+    #|fn arith_apply[T](a : T, b : T) -> T { apply_bin(add_g, a, b) }
+    #|fn arith_arr[T](a : T, b : T) -> T { let fs : Array[(T, T) -> T] = [add_g]; fs[0](a, b) }
+    #|fn arr_iof[T](a : Array[Box[T]], x : Box[T]) -> Option[Int] { a.index_of(x) }
+    #|fn farr_iof[T](a : FixedArray[Box[T]], x : Box[T]) -> Option[Int] { a.index_of(x) }
+    #|fn iarr_iof[T](a : ImmArray[Box[T]], x : Box[T]) -> Option[Int] { a.index_of(x) }
+    #|fn def_eq_omit[T](a : Box[T], b : Box[T]) -> Bool { take_eq(a, b) }
+    #|fn def_eq_bare_omit[T](a : Box[T], b : Box[T]) -> Bool { take_eq_bare(a, b) }
+    #|fn def_eq_full[T](a : Box[T], b : Box[T]) -> Bool { take_eq(a, b, false) }
+    #|fn def_eq_named[T](a : Box[T], b : Box[T]) -> Bool { take_eq(a, b, yes=false) }
+    #|fn def_add_omit[T](a : T, b : T) -> T { take_add(a, b) }
+    #|fn def_add_full[T](a : T, b : T) -> T { take_add(a, b, a) }
+    #|fn def_fn_omit[T](a : Box[T], b : Box[T]) -> Bool { take_fn(a, b) }
+    #|fn def_fn_full[T](a : Box[T], b : Box[T]) -> Bool { take_fn(a, b, always_true) }
+    #|fn def_meth_omit[T](s : S[Box[T]], b : Box[T]) -> Bool { s.m_take(b) }
+    #|fn def_meth_full[T](s : S[Box[T]], b : Box[T]) -> Bool { s.m_take(b, false) }
+    #|fn def_stat_omit[T](a : Box[T], b : Box[T]) -> Bool { S::stat_take(a, b) }
+    #|fn def_stat_full[T](a : Box[T], b : Box[T]) -> Bool { S::stat_take(a, b, false) }
+    #|fn plain_id_val[T](x : T) -> T { let f : (T) -> T = id_g; f(x) }
+    #|fn plain_pair_id[T](p : Pair[T]) -> Pair[T] { let f : (Pair[T]) -> Pair[T] = id_g; f(p) }
+    #|fn peq_var[T](physical_equal : T) -> T { physical_equal }
+    #|pub fn main() -> Int {
+    #|  let _ = plain_pair_id(Pair::{ a: 1, b: 2 })
+    #|  let _ = plain_pair_id(Pair::{ a: "a", b: "b" })
+    #|  0
+    #|}
+  let cr = check_source_files_full("eq_arith_fnval", ["main.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let g = qbe_new(cr.tc, false, false)
+  for name in [
+    "cmp_val", "outer_val", "cmp_plain_eq", "cmp_der", "cmp_str", "cmp_stat",
+    "cmp_apply", "cmp_arr", "get_same", "arr_iof", "farr_iof", "iarr_iof",
+    "def_eq_omit", "def_eq_bare_omit", "def_fn_omit", "def_meth_omit", "def_stat_omit",
+  ] {
+    match cr.tc.fns.get(name) {
+      Some(fi) => {
+        assert_true(qbe_fn_body_has_eq(g, fi, ""), "expected has_eq true for " + name)
+        assert_true(!qbe_fn_body_has_arith(g, fi, ""), "expected has_arith false for " + name)
+      }
+      None => assert_true(false, "missing fn " + name)
+    }
+  }
+  for name in ["arith_val", "arith_apply", "arith_arr", "def_add_omit"] {
+    match cr.tc.fns.get(name) {
+      Some(fi) => {
+        assert_true(qbe_fn_body_has_arith(g, fi, ""), "expected has_arith true for " + name)
+        assert_true(!qbe_fn_body_has_eq(g, fi, ""), "expected has_eq false for " + name)
+      }
+      None => assert_true(false, "missing fn " + name)
+    }
+  }
+  for name in [
+    "def_eq_full", "def_eq_named", "def_add_full", "def_fn_full",
+    "def_meth_full", "def_stat_full", "plain_id_val", "plain_pair_id", "peq_var",
+  ] {
+    match cr.tc.fns.get(name) {
+      Some(fi) => {
+        assert_true(!qbe_fn_body_has_eq(g, fi, ""), "expected has_eq false for " + name)
+        assert_true(!qbe_fn_body_has_arith(g, fi, ""), "expected has_arith false for " + name)
+      }
+      None => assert_true(false, "missing fn " + name)
+    }
+  }
+  let ssa = emit_qbe_package_with_tc(cr.pkg, cr.tc, false).ssa
+  assert_true(ssa.contains("plain_pair_id(") && !ssa.contains("plain_pair_id__"), "plain_pair_id keeps poly body without mono bloat")
+  // Cross-package: aliased fn value, static method value, arith fn value, and omitted defaults.
+  let dep_src =
+    #|pub struct S {}
+    #|pub struct P[T] { v : T }
+    #|impl[T] Eq for P[T] { fn equal(a : P[T], b : P[T]) -> Bool { true } }
+    #|fn priv_eq[U](a : U, b : U) -> Bool { a == b }
+    #|pub fn same[U](a : U, b : U) -> Bool { priv_eq(a, b) }
+    #|pub fn S::same[U](a : U, b : U) -> Bool { priv_eq(a, b) }
+    #|pub fn add_g[U](a : U, b : U) -> U { a + b }
+    #|pub fn id_g[U](x : U) -> U { x }
+    #|pub fn take_eq[U](a : P[U], b : P[U], yes : Bool = priv_eq(a, b)) -> Bool { yes }
+  let app_src =
+    #|import "dep" as d
+    #|fn xpkg_val[T](a : T, b : T) -> Bool { let f : (T, T) -> Bool = d::same; f(a, b) }
+    #|fn xpkg_stat[T](a : T, b : T) -> Bool { let f : (T, T) -> Bool = d::S::same; f(a, b) }
+    #|fn xpkg_add[T](a : T, b : T) -> T { let f : (T, T) -> T = d::add_g; f(a, b) }
+    #|fn xpkg_def_omit[T](a : d::P[T], b : d::P[T]) -> Bool { d::take_eq(a, b) }
+    #|fn xpkg_def_full[T](a : d::P[T], b : d::P[T]) -> Bool { d::take_eq(a, b, false) }
+    #|fn xpkg_id[T](x : T) -> T { let f : (T) -> T = d::id_g; f(x) }
+  let dep = check_source_files_with_imports("dep", ["dep.pion"], [dep_src], [], true)
+  let app = check_source_files_with_imports("app", ["app.pion"], [app_src], [imported_pkg_new("dep", dep.tc)], true)
+  assert_true(dep.diagnostics.length() == 0 && app.diagnostics.length() == 0, check_result_to_json(dep.diagnostics) + check_result_to_json(app.diagnostics))
+  let gx = qbe_new(app.tc, false, false)
+  for name in ["xpkg_val", "xpkg_stat", "xpkg_def_omit"] {
+    match app.tc.fns.get(name) {
+      Some(fi) => assert_true(qbe_fn_body_has_eq(gx, fi, ""), "expected xpkg has_eq true for " + name)
+      None => assert_true(false, "missing xpkg fn " + name)
+    }
+  }
+  match app.tc.fns.get("xpkg_add") {
+    Some(fi) => assert_true(qbe_fn_body_has_arith(gx, fi, ""), "expected xpkg has_arith true for xpkg_add")
+    None => assert_true(false, "missing xpkg_add")
+  }
+  for name in ["xpkg_def_full", "xpkg_id"] {
+    match app.tc.fns.get(name) {
+      Some(fi) => {
+        assert_true(!qbe_fn_body_has_eq(gx, fi, ""), "expected xpkg has_eq false for " + name)
+        assert_true(!qbe_fn_body_has_arith(gx, fi, ""), "expected xpkg has_arith false for " + name)
+      }
+      None => assert_true(false, "missing xpkg fn " + name)
+    }
+  }
+}

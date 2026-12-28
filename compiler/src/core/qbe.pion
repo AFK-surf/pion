@@ -3911,15 +3911,10 @@ fn qbe_generic_add_callee_candidate(
 }
 
 ///|
-///|
 fn qbe_generic_add_method_key(
-  g : QbeGen,
-  norm_pkg : String,
-  cur_tc : TypeChecker,
-  mk : String,
-  is_canonical_key : Bool,
-  acc : QbeGenericScanAcc,
-) -> Bool {
+  g : QbeGen, norm_pkg : String, cur_tc : TypeChecker,
+  mk : String, is_canonical_key : Bool, acc : QbeGenericScanAcc,
+) -> Option[(FnInfo, String, TypeChecker)] {
   let qp1 = split_qual_name(mk)
   if qp1.prefix != "" && has_qual_sep(qp1.name) {
     let pkg_qual = qp1.prefix
@@ -3928,13 +3923,13 @@ fn qbe_generic_add_method_key(
       if g.tc.pkg_name != "" && pkg_qual == g.tc.pkg_name {
         if g.tc.methods.get(sub_mk) is Some(mi) {
           qbe_generic_add_callee_candidate(g, "", g.tc, mi, acc)
-          return true
+          return Some((mi, "", g.tc))
         }
       }
-      false
+      None
     }
     let ipkg_opt = if is_canonical_key {
-      if try_self() { return true }
+      if try_self() is Some(r) { return Some(r) }
       lookup_imported_pkg_transitive(g.tc, pkg_qual)
     } else {
       match qbe_generic_resolve_pkg_in_tc(g, norm_pkg, cur_tc, pkg_qual) {
@@ -3942,35 +3937,29 @@ fn qbe_generic_add_method_key(
         None => lookup_imported_pkg_transitive(g.tc, pkg_qual)
       }
     }
-    match ipkg_opt {
-      Some(ipkg) => {
-        let callee_pkg = qbe_norm_mono_pkg(g, ipkg.name)
-        match ipkg.tc.methods.get(sub_mk) {
-          Some(mi) => { qbe_generic_add_callee_candidate(g, callee_pkg, ipkg.tc, mi, acc); return true }
-          None => if !is_canonical_key { return false }
-        }
+    if ipkg_opt is Some(ipkg) {
+      let callee_pkg = qbe_norm_mono_pkg(g, ipkg.name)
+      match ipkg.tc.methods.get(sub_mk) {
+        Some(mi) => { qbe_generic_add_callee_candidate(g, callee_pkg, ipkg.tc, mi, acc); return Some((mi, callee_pkg, ipkg.tc)) }
+        None => if !is_canonical_key { return None }
       }
-      None => ()
     }
-    if !is_canonical_key && try_self() { return true }
+    if !is_canonical_key {
+      if try_self() is Some(r) { return Some(r) }
+    }
   }
   match cur_tc.methods.get(mk) {
-    Some(mi) => {
-      qbe_generic_add_callee_candidate(g, norm_pkg, cur_tc, mi, acc)
-      true
-    }
-    None => false
+    Some(mi) => { qbe_generic_add_callee_candidate(g, norm_pkg, cur_tc, mi, acc); Some((mi, norm_pkg, cur_tc)) }
+    None => None
   }
 }
 
 ///|
 fn qbe_scan_stmts_eq_arith(
-  g : QbeGen,
-  norm_pkg : String,
-  cur_tc : TypeChecker,
-  stmts : Array[Stmt],
-  acc : QbeGenericScanAcc,
+  g : QbeGen, norm_pkg : String, cur_tc : TypeChecker,
+  stmts : Array[Stmt], acc : QbeGenericScanAcc, depth : Int,
 ) -> Unit {
+  if depth > 64 { acc.local_eq = true; acc.local_arith = true; return }
   let ty_of = fn(ex : Expr) {
     let x = match ex { ENamedArg(_, _, y, _) => y; y => y }
     match tc_expr_ty_or_lit(cur_tc, x) {
@@ -3993,12 +3982,21 @@ fn qbe_scan_stmts_eq_arith(
       if cur_tc.call_into_convs.get(sk + i.to_string()) is Some(c) { add_conv(c, if c.kind == 2 { ty_of(args[i]) } else { None }) }
     }
   }
-  let _ = qbe_ast_any_stmts(
-    stmts,
-    0,
-    -1,
-    false,
-    fn(e, _d) {
+  let scan_def = fn(fi : FnInfo, fp : String, ftc : TypeChecker, args : Array[Expr], sp : Span, ps : Int) {
+    if !fi.has_default { return }
+    for pi in mg_omitted_defaults(cur_tc, fi.decl.params, args, sp, ps) {
+      if fi.decl.params[pi].default_expr is Some(de) {
+        qbe_scan_stmts_eq_arith(g, fp, ftc, [SExpr(de, sp)], acc, depth + 1)
+      }
+    }
+  }
+  let resolve_path = fn(qual : String, mem : String) -> Option[(FnInfo, String, TypeChecker)] {
+    if qbe_generic_resolve_pkg_in_tc(g, norm_pkg, cur_tc, qual) is Some(ipkg) {
+      if ipkg.tc.fns.get(mem) is Some(fi) { return Some((fi, qbe_norm_mono_pkg(g, ipkg.name), ipkg.tc)) }
+    }
+    qbe_generic_add_method_key(g, norm_pkg, cur_tc, qual + "::" + mem, false, acc)
+  }
+  let _ = qbe_ast_any_stmts(stmts, 0, -1, false, fn(e, _d) {
       match e {
         EUnary(op, _, _) => if op == "-" { acc.local_arith = true }
         EBinary(op, _, _, _) =>
@@ -4013,60 +4011,36 @@ fn qbe_scan_stmts_eq_arith(
           if tc_try_into_get(cur_tc, sp) is Some(c) {
             add_conv(c, if c.kind == 2 { match ty_of(inner) { Some(TResult(_, et)) => Some(et); _ => None } } else { None })
           }
+        EIdent(cname, _) =>
+          if cur_tc.fns.get(cname) is Some(fi) { qbe_generic_add_callee_candidate(g, norm_pkg, cur_tc, fi, acc) }
+        EPath(qual, mem, _) =>
+          if resolve_path(qual, mem) is Some((fi, fp, ftc)) { qbe_generic_add_callee_candidate(g, fp, ftc, fi, acc) }
         ECall(callee, args, sp) => {
           add_call_into(args, sp)
           match callee {
             EIdent(cname, _) => {
-              if cname == "physical_equal" && !qbe_generic_has_user_callee_in(cur_tc, "physical_equal") {
-                acc.local_eq = true
-              }
-              match cur_tc.fns.get(cname) {
-                Some(fi) => qbe_generic_add_callee_candidate(g, norm_pkg, cur_tc, fi, acc)
-                None => ()
-              }
+              if cname == "physical_equal" && !qbe_generic_has_user_callee_in(cur_tc, "physical_equal") { acc.local_eq = true }
+              if cur_tc.fns.get(cname) is Some(fi) { scan_def(fi, norm_pkg, cur_tc, args, sp, 0) }
             }
-            EPath(qual, mem, _) => {
-              let mut hit_fn = false
-              match qbe_generic_resolve_pkg_in_tc(g, norm_pkg, cur_tc, qual) {
-                Some(ipkg) =>
-                  match ipkg.tc.fns.get(mem) {
-                    Some(fi) => {
-                      hit_fn = true
-                      qbe_generic_add_callee_candidate(
-                        g,
-                        qbe_norm_mono_pkg(g, ipkg.name),
-                        ipkg.tc,
-                        fi,
-                        acc,
-                      )
-                    }
-                    None => ()
-                  }
-                None => ()
-              }
-              if !hit_fn {
-                let _ = qbe_generic_add_method_key(g, norm_pkg, cur_tc, qual + "::" + mem, false, acc)
-              }
-            }
+            EPath(qual, mem, _) => if resolve_path(qual, mem) is Some((fi, fp, ftc)) { scan_def(fi, fp, ftc, args, sp, 0) }
             _ => ()
           }
         }
         EMethodCall(_, mname, args, sp) => {
           add_call_into(args, sp)
-          if mname == "contains" {
-            acc.local_eq = true
-          }
+          if mname == "contains" || mname == "index_of" { acc.local_eq = true }
           let mut resolved = false
-          match rm_get_base(cur_tc.resolved_method_calls, qbe_span_base(g, cur_tc, sp), RM_TAG_BARE) {
-            Some(mk) => resolved = qbe_generic_add_method_key(g, norm_pkg, cur_tc, mk, true, acc)
-            None => ()
+          if rm_get_base(cur_tc.resolved_method_calls, qbe_span_base(g, cur_tc, sp), RM_TAG_BARE) is Some(mk) {
+            if qbe_generic_add_method_key(g, norm_pkg, cur_tc, mk, true, acc) is Some((mi, mp, mtc)) {
+              resolved = true
+              scan_def(mi, mp, mtc, args, sp, 1)
+            }
           }
           if !resolved {
-            let cands = qbe_generic_meth_candidates(g, norm_pkg, cur_tc, mname)
-            let mut ci = 0
-            while ci < cands.length() {
-              let _ = qbe_generic_add_method_key(g, norm_pkg, cur_tc, cands[ci], true, acc)
-              ci = ci + 1
+            for cand in qbe_generic_meth_candidates(g, norm_pkg, cur_tc, mname) {
+              if qbe_generic_add_method_key(g, norm_pkg, cur_tc, cand, true, acc) is Some((mi, mp, mtc)) {
+                scan_def(mi, mp, mtc, args, sp, 1)
+              }
             }
           }
         }
@@ -4074,13 +4048,7 @@ fn qbe_scan_stmts_eq_arith(
       }
       0
     },
-    fn(st, _d) {
-      match st {
-        SCompoundAssign(_, _, _, _) => acc.local_arith = true
-        _ => ()
-      }
-      0
-    },
+    fn(st, _d) { match st { SCompoundAssign(_, _, _, _) => acc.local_arith = true; _ => () }; 0 },
   )
 }
 
@@ -4113,7 +4081,7 @@ fn qbe_ensure_generic_eq_arith(g : QbeGen, finfo : FnInfo, mpkg : String) -> Str
       edges: [],
       edge_seen: Map([]),
     }
-    qbe_scan_stmts_eq_arith(g, node.pkg, cur_tc, node.finfo.decl.body, acc)
+    qbe_scan_stmts_eq_arith(g, node.pkg, cur_tc, node.finfo.decl.body, acc, 0)
     g.generic_has_eq.set(node.key, acc.local_eq)
     g.generic_has_arith.set(node.key, acc.local_arith)
     if acc.local_eq {
