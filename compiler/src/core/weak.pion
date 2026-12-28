@@ -45,32 +45,17 @@ fn p_note_handle_name(p : Parser, name : String) -> Unit {
 /// files were type-checked or on whether bodies were loaded.
 fn pkg_handle_mask(pkg : Package) -> Int {
   let mut mask = 0
-  let mut i = 0
-  while i < pkg.files.length() {
-    mask = mask | pkg.files[i].handle_mask
-    i = i + 1
-  }
-  if mask == 0 {
-    return 0
-  }
-  i = 0
-  while i < pkg.files.length() {
-    let f = pkg.files[i]
-    let mut k = 0
-    while k < f.imports.length() {
-      mask = drop_handle_name(mask, f.imports[k].alias_name)
-      k = k + 1
-    }
-    k = 0
-    while k < f.decls.length() {
-      match f.decls[k] {
+  for f in pkg.files { mask = mask | f.handle_mask }
+  if mask == 0 { return 0 }
+  for f in pkg.files {
+    for im in f.imports { mask = drop_handle_name(mask, im.alias_name) }
+    for d in f.decls {
+      match d {
         DStruct(sd) => mask = drop_handle_name(mask, sd.name)
         DEnum(ed) => mask = drop_handle_name(mask, ed.name)
         _ => ()
       }
-      k = k + 1
     }
-    i = i + 1
   }
   mask
 }
@@ -2397,15 +2382,34 @@ fn region_returns(st : RegionState, r : Option[Int]) -> Unit {
 }
 
 ///|
+/// `e`, which is `x?`, may return the error of `x` from the closure too, or what an `#into` function makes
+/// of that: it runs here, like one that is called.
+fn region_try(tc : TypeChecker, env : Env, st : RegionState, x : Expr, e : Expr) -> Unit {
+  let err = match reg_val(tc, env, st, x) {
+    Some(v) => match v.ty {
+      TOption(_) => None
+      TResult(_, t) if reg_is_send(tc, st, t) => None
+      TResult(_, t) => Some(RegVal::{ at: reg_part(v.at), ty: t })
+      // Its type is not settled yet.
+      t => Some(RegVal::{ at: reg_part(v.at), ty: t })
+    }
+    None => None
+  }
+  let sp = expr_span(e)
+  if tc_try_into_get(tc, sp) is Some(c) {
+    let call = region_call_new(st, [x], [err], RcNamed, None, e, c.target_ty)
+    call.made = method_returns_fresh(tc, c.qual, c.name, c.target_ty)
+    region_call_run(tc, env, st, call, true)
+    region_returns(st, call.ret)
+  } else if err is Some(v) { region_returns(st, Some(v.at)) }
+}
+
+///|
 /// Records the region of `e`, right after its check.
 fn region_record(tc : TypeChecker, env : Env, st : RegionState, e : Expr, t : Ty) -> Unit {
   let key = span_idx_intern_base(tc.span_idx, expr_span(e))
   let from = st.nodes.length()
-  // The error of `x?` is a result of the closure too.
-  if e is ETry(x, _) && reg_val(tc, env, st, x) is Some(v) &&
-    (match v.ty { TOption(_) => false; TResult(_, err) => !reg_is_send(tc, st, err); _ => true }) {
-    region_returns(st, Some(reg_part(v.at)))
-  }
+  if e is ETry(x, _) { region_try(tc, env, st, x, e) }
   if reg_is_send(tc, st, t) {
     match e {
       EMethodCall(obj, m, args, sp) => { let _ = region_method(tc, env, st, obj, m, args, sp, e, t, true) }

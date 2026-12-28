@@ -161,11 +161,18 @@ fn pc_web() -> Array[String] {
   #|pub fn both(mut a : Array[Int], b : Array[Int]) -> Unit { a.push(b[0]) }
   #|#derive(Eq)
   #|pub enum Either { L(Quiet), R(Int) }
+  #|pub struct Box[T] { pub v : T }
+  #|pub struct Note { pub n : Int }
+  #|pub struct Slip { pub n : Int }
+  #|pub enum Hue { Dim; Lit }
+  #|let HUE : Hue = Dim
   let impls =
   #|impl Job for Quiet { fn run(self : Quiet) -> Int { self.n } }
   #|impl Job for Loud { fn run(self : Loud) -> Int { note(self.n) } }
   #|impl Eq for Quiet { fn equal(self : Quiet, other : Quiet) -> Bool { same(self.n, other.n) } }
   #|impl[A : Eq, B] Eq for Pair[A, B] { fn equal(self : Pair[A, B], other : Pair[A, B]) -> Bool { self.a == other.a } }
+  #|impl[T : Job] Eq for Box[T] { fn equal(self : Box[T], other : Box[T]) -> Bool { ignore(other.v); self.v.run() > 0 } }
+  #|impl Eq for Hue { fn equal(self : Hue, other : Hue) -> Bool { ignore((self, other)); true } }
   let leaves =
   #|pub fn note(x : Int) -> Int { x + 1 }
   #|pub fn same(x : Int, y : Int) -> Bool { x == y }
@@ -173,10 +180,17 @@ fn pc_web() -> Array[String] {
   #|pub fn stash(xs : Array[Int]) -> Unit { xs.push(1) }
   #|pub fn made() -> Array[Int] { [1, 2] }
   #|let FN : (Int) -> Int = fn(x : Int) -> Int { note(x) }
+  #|#into pub fn Slip::of(xs : Array[Int]) -> Slip { Slip::{ n: xs.length() } }
   let generic =
   #|pub fn[T : Job] go(x : T) -> Int { x.run() }
   #|pub fn[T : Job] twice(x : T) -> Int { go(x) + go(x) }
   #|pub fn[T : Eq] alike(x : T, y : T) -> Bool { x == y }
+  #|#into pub fn Note::of[T : Job](x : T) -> Note { Note::{ n: x.run() } }
+  #|pub fn told(into n : Note) -> Int { n.n }
+  #|pub fn[T : Job] tell(x : T) -> Int { told(x) }
+  #|pub fn[T] oops(x : T) -> Result[Int, T] { Err(x) }
+  #|pub fn[T : Job] tried(x : T) -> Result[Int, Note] { let n = oops(x)?; Ok(n) }
+  #|pub fn[T : Job] boxed(x : T) -> Bool { let b = Box::{ v: x }; alike(b, b) }
   let crossing =
   #|pub fn[T : Job + Send] straight(s : Scope, x : T) -> Unit { spawn(s, fn() -> Unit { ignore(x.run()) }) }
   #|pub fn[T : Job + Send] held(s : Scope, x : T) -> Unit { let g = fn() -> Unit { ignore(x.run() + go(x)) }; spawn(s, g) }
@@ -185,6 +199,10 @@ fn pc_web() -> Array[String] {
   let user =
   #|import "up"
   #|pub fn quiet_one() -> Int { go(Quiet::{ n: 1 }) }
+  #|pub fn quiet_two() -> Int { tell(Quiet::{ n: 1 }) }
+  #|pub fn quiet_try() -> Bool { tried(Quiet::{ n: 1 }) is Ok(_) }
+  #|pub fn quiet_box() -> Bool { boxed(Quiet::{ n: 1 }) }
+  #|pub fn dim(h : Hue) -> Bool { match Some(h) { Some(HUE) => true; _ => false } }
   #|pub fn pairs() -> Bool { alike(Pair::{ a: Quiet::{ n: 1 }, b: "x" }, Pair::{ a: Quiet::{ n: 2 }, b: "y" }) }
   #|pub fn wraps() -> Bool { Wrap::{ v: Quiet::{ n: 1 } } == Wrap::{ v: Quiet::{ n: 2 } } }
   #|pub fn eithers(x : Either) -> Bool { alike(x, L(Quiet::{ n: 3 })) }
@@ -205,10 +223,12 @@ fn pc_web() -> Array[String] {
   #|pub fn start(w : World) -> Int {
   #|  scope(w, fn(s : Scope) -> Unit {
   #|    spawn(s, fn() -> Unit { ignore(quiet_one()) })
+  #|    spawn(s, fn() -> Unit { ignore((quiet_two(), quiet_try(), quiet_box(), dim(Lit))) })
   #|    off(s, Quiet::{ n: 5 })
   #|  })
   #|  let m = Mutex::new([1])
   #|  m.with_lock(fn(xs : Array[Int]) -> Unit { xs.push(size()); stash(xs) })
+  #|  ignore(m.with_lock(fn(xs : Array[Int]) -> Result[Int, Slip] { let n = oops(xs)?; Ok(n) }) is Ok(_))
   #|  0
   #|}
   [decls + "\n", impls + "\n", leaves + "\n", generic + "\n", crossing + "\n", user + "\n", edge + "\n"]
@@ -260,8 +280,9 @@ test "package check: the edges read back are the ones the bodies have" {
       match d {
         DFn(fd) => {
           tc.cur_send_tparams = tc.fn_send_tparams.get(span_key(fd.span)).unwrap_or([])
-          params(fd.params, "f:" + fd.name)
-          compare("f:" + fd.name, fn(es : Array[String]) -> Unit { mg_collect_edges_stmts(tc, fd.body, sb, es, false) })
+          let key = if fd.receiver_type != "" { "m:" + fd.receiver_type + "::" + fd.name } else { "f:" + fd.name }
+          params(fd.params, key)
+          compare(key, fn(es : Array[String]) -> Unit { mg_collect_edges_stmts(tc, fd.body, sb, es, false) })
         }
         DExternFn(ed) => compare("f:" + ed.name, fn(es : Array[String]) -> Unit { mg_collect_edges_stmts(tc, ed.body, sb, es, false) })
         DImpl(id) => { for md in id.methods {
@@ -355,11 +376,18 @@ fn pc_edits() -> Array[(String, String, Bool)] {
     ("quiet_one() -> Int { go(Quiet::{ n: 1 }) }", "quiet_one() -> Int { through(note) }", true),
     ("quiet_one() -> Int { go(Quiet::{ n: 1 }) }", "quiet_one() -> Int { preset() }", true),
     ("quiet_one() -> Int { go(Quiet::{ n: 1 }) }", "quiet_one() -> Int { up::tally(1) }", true),
+    // The same through a converter, also one that `?` runs, and through a comparison of a type around it.
+    ("quiet_two() -> Int { tell(Quiet::{", "quiet_two() -> Int { tell(Loud::{", true),
+    ("quiet_try() -> Bool { tried(Quiet::{", "quiet_try() -> Bool { tried(Loud::{", true),
+    ("quiet_box() -> Bool { boxed(Quiet::{", "quiet_box() -> Bool { boxed(Loud::{", true),
+    // And through a pattern with a constant.
+    ("ignore((self, other)); true", "ignore((self, other)); note(1) > 0", true),
     ("same(x : Int, y : Int) -> Bool { x == y }", "same(x : Int, y : Int) -> Bool { note(x) == y }", false),
     ("dynamic(x : dyn Job) -> Int { x.run() }", "dynamic(x : dyn Job) -> Int { x.run() + 1 }", false),
     ("eithers(x : Either) -> Bool { alike(x, L(Quiet::{ n: 3 })) }", "eithers(x : Either) -> Bool { alike(1, 2) }", false),
     // What a lock guards gets out, and an argument is no longer apart from the other.
     ("stash(xs : Array[Int]) -> Unit { xs.push(1) }", "stash(xs : Array[Int]) -> Unit { HELD.push(xs) }", true),
+    ("-> Slip { Slip::{ n: xs.length() } }", "-> Slip { HELD.push(xs); Slip::{ n: 1 } }", true),
     ("made() -> Array[Int] { [1, 2] }", "made() -> Array[Int] { TABLE }", true),
     ("made() -> Array[Int] { [1, 2] }", "made() -> Array[Int] { [1, 2, 3] }", false),
     ("xs.push(size())", "xs.push(note(1))", false),
@@ -441,7 +469,7 @@ test "package check: no kind of kept edge can be left out" {
       for e in l.split("\t") { assert_true(!starts_with_str(e, "sp_") && !starts_with_str(e, "mv_") && !starts_with_str(e, "lk_"), l) }
     }
   }
-  for kind in ["c:", "dyn_m:", "eq_e:", "eq_s:", "ext:", "f:", "m: i: it:", "tpc:", "tpf:", "tpi_ty:"] {
+  for kind in ["c:", "dyn_m:", "eq_e:", "eq_s:", "ext:", "f:", "m: i: it:", "tpc:", "tpf:", "tpf:T|?", "tpi_ty:"] {
     let kept = pc_forget(was.cr.tc, was.rows, kind.split(" "))
     let mut seen = false
     for w in wants {

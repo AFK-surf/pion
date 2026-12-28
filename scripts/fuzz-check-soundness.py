@@ -116,6 +116,18 @@ FAMILY_TEMPLATES: Dict[str, Tuple[str, ...]] = {
         "try_into_spawn_mut_global",
         "try_into_call_unique_alias",
         "mutex_new_closure_calls_into_param",
+        "try_into_in_with_lock",
+        "try_into_omitted_ret_with_lock",
+        "try_into_generic_err_with_lock",
+        "try_into_mut_global_with_lock",
+        "try_into_nested_closure_with_lock",
+        "try_into_in_mutex_update",
+        "try_into_fold_with_lock",
+        "try_into_direct_err_with_lock",
+        "try_into_tuple_err_with_lock",
+        "try_into_enum_err_with_lock",
+        "try_into_method_with_lock",
+        "try_into_if_branch_with_lock",
     ),
     "lock_escape": (
         "direct_mut_assign_out",
@@ -952,15 +964,73 @@ def gen_nested_cb(rng: random.Random, p: str, cid: str, tpl: str) -> GeneratedCa
 # =============================================================================
 
 
+def _try_into_under_lock(p: str, pay: PayloadSpec, sink: str, top_s: str, tpl: str) -> str:
+    """`?` under a lock runs an `#into` that stores part of the guarded value outside of it."""
+    ty, err, res = pay.ty, f"{p}_Err", f"Result[Int, {p}_Code]"
+    decl, err_ty, new, part = f"struct {err} {{ buf : {ty} }}", err, f"{err}::{{ buf: b }}", "e.buf"
+    fail, fail_err, call = f"fn {p}_fail(b : {ty})", "", f"{p}_fail(v)?"
+    if tpl == "try_into_generic_err_with_lock":
+        decl, err_ty = f"struct {err}[T] {{ buf : T }}", f"{err}[{ty}]"
+        fail, fail_err = f"fn {p}_fail[T](b : T)", f"{err}[T]"
+    elif tpl == "try_into_tuple_err_with_lock":
+        decl, err_ty, new, part = "", f"(Int, {ty})", "(1, b)", "e.1"
+    elif tpl == "try_into_enum_err_with_lock":
+        decl, new, part = f"enum {err} {{ {p}_Wrap({ty}) }}", f"{p}_Wrap(b)", "b"
+    elif tpl == "try_into_method_with_lock":
+        fail = f"struct {p}_S {{ tag : Int }}\nfn {p}_S::fail(self : {p}_S, b : {ty})"
+        call = f"{p}_S::{{ tag: 1 }}.fail(v)?"
+    elif tpl == "try_into_fold_with_lock":
+        decl += (
+            f"\nfn {p}_fold[T, A](xs : Array[T], init : A, f : (A, T) -> A) -> A {{"
+            f" let mut acc = init; for x in xs {{ acc = f(acc, x) }}; acc }}"
+        )
+    store = _sink_emit(sink, p, part)
+    if tpl == "try_into_enum_err_with_lock":
+        store = f"match e {{ {p}_Wrap(b) => {store} }}"
+
+    get = f"let x = {call}; Ok(x)"
+    body = f"m.with_lock(fn(v) -> {res} {{ {get} }})"
+    if tpl in ("try_into_omitted_ret_with_lock", "try_into_generic_err_with_lock"):
+        body = f"m.with_lock(fn(v) {{ {get} }})"
+    elif tpl == "try_into_nested_closure_with_lock":
+        body = f"m.with_lock(fn(v) {{ let f = fn() -> {res} {{ {get} }}; f() }})"
+    elif tpl == "try_into_in_mutex_update":
+        body = f"let _ = m.update(fn(v) {{ ignore((fn() -> {res} {{ {get} }})() is Ok(_)); v }}); Ok(0)"
+    elif tpl == "try_into_direct_err_with_lock":
+        body = f"m.with_lock(fn(b) -> {res} {{ let r : Result[Int, {err_ty}] = Err({new}); let x = r?; Ok(x) }})"
+    elif tpl == "try_into_if_branch_with_lock":
+        body = f"m.with_lock(fn(v) -> {res} {{ if {pay.read_int('v')} > 0 {{ {get} }} else {{ Ok(0) }} }})"
+    elif tpl == "try_into_fold_with_lock":
+        body = f"m.with_lock(fn(v) -> {res} {{ let a = acc?; let x = {call}; Ok(a + x) }})"
+        body = f"{p}_fold([1, 2], Ok(0), fn(acc : {res}, _i : Int) -> {res} {{ {body} }})"
+    return _join_decls(
+        pay.decls,
+        top_s,
+        decl,
+        f"struct {p}_Code {{ code : Int }}",
+        f"#into",
+        f"fn {p}_Code::from_err(e : {err_ty}) -> {p}_Code {{",
+        f"  {store}",
+        f"  {p}_Code::{{ code: 1 }}",
+        f"}}",
+        f"{fail} -> Result[Int, {fail_err or err_ty}] {{ Err({new}) }}",
+        f"pub fn {p}_run(m : Mutex[{ty}]) -> {res} {{",
+        f"  {body}",
+        f"}}",
+    )
+
+
 def gen_into_try(rng: random.Random, p: str, cid: str, tpl: str) -> GeneratedCase:
     pay = make_payload(p, rng.choice(PAYLOADS), rng.randint(1, 30))
     sink = rng.choice(("tl", "mut_g"))
     ty = pay.ty
-    if tpl == "try_into_spawn_mut_global":
+    if tpl in ("try_into_spawn_mut_global", "try_into_mut_global_with_lock"):
         sink = "mut_g"
     top_s, _ = _sink_setup(p, pay, sink)
 
-    if tpl == "into_param_concrete_mutex":
+    if tpl.endswith("_with_lock") or tpl == "try_into_in_mutex_update":
+        src = _try_into_under_lock(p, pay, sink, top_s, tpl)
+    elif tpl == "into_param_concrete_mutex":
         src = _join_decls(
             pay.decls,
             top_s,
@@ -1697,324 +1767,7 @@ GENERATORS: Dict[str, Callable[[random.Random, str, str, str], GeneratedCase]] =
 
 
 def build_known_xfails() -> List[GeneratedCase]:
-    return [
-        GeneratedCase(
-            case_id="xfail_1636_try_into_with_lock",
-            family="into_try",
-            template="try_into_in_with_lock",
-            expect="MUST_REJECT",
-            xfail_issue="#1636",
-            xfail_reason="`?` implicit `#into` inside `Mutex::with_lock` skips `#thread_local` escape check",
-            source=_join_decls(
-                "#thread_local let xf1_TL : Array[Array[Int]] = []",
-                "struct xf1_E1 { buf : Array[Int] }",
-                "struct xf1_E2 { code : Int }",
-                "#into",
-                "fn xf1_E2::from_e1(e : xf1_E1) -> xf1_E2 {",
-                "  xf1_TL.push(e.buf)",
-                "  xf1_E2::{ code: 1 }",
-                "}",
-                "fn xf1_fail(b : Array[Int]) -> Result[Int, xf1_E1] { Err(xf1_E1::{ buf: b }) }",
-                "pub fn xf1_run(m : Mutex[Array[Int]]) -> Result[Int, xf1_E2] {",
-                "  m.with_lock(fn(v) -> Result[Int, xf1_E2] {",
-                "    let x = xf1_fail(v)?",
-                "    Ok(x)",
-                "  })",
-                "}",
-            ),
-        ),
-        GeneratedCase(
-            case_id="xfail_1636_try_into_omitted_ret_lock",
-            family="into_try",
-            template="try_into_omitted_ret_with_lock",
-            expect="MUST_REJECT",
-            xfail_issue="#1636",
-            xfail_reason="`?` implicit `#into` inside omitted-return `Mutex::with_lock` closure escapes to `#thread_local`",
-            source=_join_decls(
-                "#thread_local let xf2_TL : Array[Array[Int]] = []",
-                "struct xf2_E1 { buf : Array[Int] }",
-                "struct xf2_E2 { code : Int }",
-                "#into",
-                "fn xf2_E2::from_e1(e : xf2_E1) -> xf2_E2 {",
-                "  xf2_TL.push(e.buf)",
-                "  xf2_E2::{ code: 1 }",
-                "}",
-                "fn xf2_fail(b : Array[Int]) -> Result[Int, xf2_E1] { Err(xf2_E1::{ buf: b }) }",
-                "pub fn xf2_run(m : Mutex[Array[Int]]) -> Result[Int, xf2_E2] {",
-                "  m.with_lock(fn(v) {",
-                "    let x = xf2_fail(v)?",
-                "    Ok(x)",
-                "  })",
-                "}",
-            ),
-        ),
-        GeneratedCase(
-            case_id="xfail_1636_try_into_generic_err_lock",
-            family="into_try",
-            template="try_into_generic_err_with_lock",
-            expect="MUST_REJECT",
-            xfail_issue="#1636",
-            xfail_reason="`?` implicit `#into` with generic `E1[T]` inside `Mutex::with_lock` skips escape check",
-            source=_join_decls(
-                "#thread_local let xf3_TL : Array[Array[Int]] = []",
-                "struct xf3_E1[T] { buf : T }",
-                "struct xf3_E2 { code : Int }",
-                "#into",
-                "fn xf3_E2::from_e1(e : xf3_E1[Array[Int]]) -> xf3_E2 {",
-                "  xf3_TL.push(e.buf)",
-                "  xf3_E2::{ code: 1 }",
-                "}",
-                "fn xf3_fail[T](b : T) -> Result[Int, xf3_E1[T]] { Err(xf3_E1::{ buf: b }) }",
-                "pub fn xf3_run(m : Mutex[Array[Int]]) -> Result[Int, xf3_E2] {",
-                "  m.with_lock(fn(v) {",
-                "    let x = xf3_fail(v)?",
-                "    Ok(x)",
-                "  })",
-                "}",
-            ),
-        ),
-        GeneratedCase(
-            case_id="xfail_1636_try_into_mut_global_lock",
-            family="into_try",
-            template="try_into_mut_global_with_lock",
-            expect="MUST_REJECT",
-            xfail_issue="#1636",
-            xfail_reason="`?` implicit `#into` inside `Mutex::with_lock` skips mutable top-level `let G` escape check",
-            source=_join_decls(
-                "let xf4_G : Array[Array[Int]] = []",
-                "struct xf4_E1 { buf : Array[Int] }",
-                "struct xf4_E2 { code : Int }",
-                "#into",
-                "fn xf4_E2::from_e1(e : xf4_E1) -> xf4_E2 {",
-                "  xf4_G.push(e.buf)",
-                "  xf4_E2::{ code: 1 }",
-                "}",
-                "fn xf4_fail(b : Array[Int]) -> Result[Int, xf4_E1] { Err(xf4_E1::{ buf: b }) }",
-                "pub fn xf4_run(m : Mutex[Array[Int]]) -> Result[Int, xf4_E2] {",
-                "  m.with_lock(fn(v) -> Result[Int, xf4_E2] {",
-                "    let x = xf4_fail(v)?",
-                "    Ok(x)",
-                "  })",
-                "}",
-            ),
-        ),
-        GeneratedCase(
-            case_id="xfail_1636_try_into_nested_closure_lock",
-            family="into_try",
-            template="try_into_nested_closure_with_lock",
-            expect="MUST_REJECT",
-            xfail_issue="#1636",
-            xfail_reason="`?` implicit `#into` in nested closure inside `Mutex::with_lock` skips escape check",
-            source=_join_decls(
-                "#thread_local let xf5_TL : Array[Array[Int]] = []",
-                "struct xf5_E1 { buf : Array[Int] }",
-                "struct xf5_E2 { code : Int }",
-                "#into",
-                "fn xf5_E2::from_e1(e : xf5_E1) -> xf5_E2 {",
-                "  xf5_TL.push(e.buf)",
-                "  xf5_E2::{ code: 1 }",
-                "}",
-                "fn xf5_fail(b : Array[Int]) -> Result[Int, xf5_E1] { Err(xf5_E1::{ buf: b }) }",
-                "pub fn xf5_run(m : Mutex[Array[Int]]) -> Result[Int, xf5_E2] {",
-                "  m.with_lock(fn(v) {",
-                "    let f = fn() -> Result[Int, xf5_E2] {",
-                "      let x = xf5_fail(v)?",
-                "      Ok(x)",
-                "    }",
-                "    f()",
-                "  })",
-                "}",
-            ),
-        ),
-        GeneratedCase(
-            case_id="xfail_1636_try_into_mutex_update",
-            family="into_try",
-            template="try_into_in_mutex_update",
-            expect="MUST_REJECT",
-            xfail_issue="#1636",
-            xfail_reason="`?` implicit `#into` in closure inside `Mutex::update` skips escape check",
-            source=_join_decls(
-                "#thread_local let xf6_TL : Array[Array[Int]] = []",
-                "struct xf6_E1 { buf : Array[Int] }",
-                "struct xf6_E2 { code : Int }",
-                "#into",
-                "fn xf6_E2::from_e1(e : xf6_E1) -> xf6_E2 {",
-                "  xf6_TL.push(e.buf)",
-                "  xf6_E2::{ code: 1 }",
-                "}",
-                "fn xf6_fail(b : Array[Int]) -> Result[Int, xf6_E1] { Err(xf6_E1::{ buf: b }) }",
-                "pub fn xf6_run(m : Mutex[Array[Int]]) -> Result[Array[Int], xf6_E2] {",
-                "  let _ = m.update(fn(v) {",
-                "    let r : Result[Int, xf6_E2] = (fn() -> Result[Int, xf6_E2] {",
-                "      let _ = xf6_fail(v)?",
-                "      Ok(0)",
-                "    })()",
-                "    ignore(r)",
-                "    v",
-                "  })",
-                "  Ok([])",
-                "}",
-            ),
-        ),
-        GeneratedCase(
-            case_id="xfail_1636_try_into_fold_with_lock",
-            family="nested_cb",
-            template="try_into_fold_with_lock",
-            expect="MUST_REJECT",
-            xfail_issue="#1636",
-            xfail_reason="`?` implicit `#into` inside `Mutex::with_lock` nested in generic `fold` skips escape check",
-            source=_join_decls(
-                "#thread_local let xf7_TL : Array[Array[Int]] = []",
-                "struct xf7_E1 { buf : Array[Int] }",
-                "struct xf7_E2 { code : Int }",
-                "#into",
-                "fn xf7_E2::from_e1(e : xf7_E1) -> xf7_E2 {",
-                "  xf7_TL.push(e.buf)",
-                "  xf7_E2::{ code: 1 }",
-                "}",
-                "fn xf7_fail(b : Array[Int]) -> Result[Int, xf7_E1] { Err(xf7_E1::{ buf: b }) }",
-                "fn xf7_fold[T, A](xs : Array[T], init : A, f : (A, T) -> A) -> A {",
-                "  let mut acc = init",
-                "  for x in xs { acc = f(acc, x) }",
-                "  acc",
-                "}",
-                "pub fn xf7_run(m : Mutex[Array[Int]]) -> Result[Int, xf7_E2] {",
-                "  xf7_fold([1, 2], Ok(0), fn(acc : Result[Int, xf7_E2], _i : Int) -> Result[Int, xf7_E2] {",
-                "    m.with_lock(fn(v) -> Result[Int, xf7_E2] {",
-                "      let a = acc?",
-                "      let x = xf7_fail(v)?",
-                "      Ok(a + x)",
-                "    })",
-                "  })",
-                "}",
-            ),
-        ),
-        GeneratedCase(
-            case_id="xfail_1636_try_into_direct_err_lock",
-            family="into_try",
-            template="try_into_direct_err_with_lock",
-            expect="MUST_REJECT",
-            xfail_issue="#1636",
-            xfail_reason="`?` implicit `#into` on directly constructed `Err(E1 { buf: v })` inside `Mutex::with_lock` skips escape check",
-            source=_join_decls(
-                "#thread_local let xf8_TL : Array[Array[Int]] = []",
-                "struct xf8_E1 { buf : Array[Int] }",
-                "struct xf8_E2 { code : Int }",
-                "#into",
-                "fn xf8_E2::from_e1(e : xf8_E1) -> xf8_E2 {",
-                "  xf8_TL.push(e.buf)",
-                "  xf8_E2::{ code: 1 }",
-                "}",
-                "pub fn xf8_run(m : Mutex[Array[Int]]) -> Result[Int, xf8_E2] {",
-                "  m.with_lock(fn(v) -> Result[Int, xf8_E2] {",
-                "    let r : Result[Int, xf8_E1] = Err(xf8_E1::{ buf: v })",
-                "    let x = r?",
-                "    Ok(x)",
-                "  })",
-                "}",
-            ),
-        ),
-        GeneratedCase(
-            case_id="xfail_1636_try_into_tuple_err_lock",
-            family="into_try",
-            template="try_into_tuple_err_with_lock",
-            expect="MUST_REJECT",
-            xfail_issue="#1636",
-            xfail_reason="`?` implicit `#into` converting tuple error `(Int, Array[Int])` inside `Mutex::with_lock` skips escape check",
-            source=_join_decls(
-                "#thread_local let xf9_TL : Array[Array[Int]] = []",
-                "struct xf9_E2 { code : Int }",
-                "#into",
-                "fn xf9_E2::from_tup(t : (Int, Array[Int])) -> xf9_E2 {",
-                "  xf9_TL.push(t.1)",
-                "  xf9_E2::{ code: t.0 }",
-                "}",
-                "fn xf9_fail(a : Array[Int]) -> Result[Int, (Int, Array[Int])] { Err((1, a)) }",
-                "pub fn xf9_run(m : Mutex[Array[Int]]) -> Result[Int, xf9_E2] {",
-                "  m.with_lock(fn(v) -> Result[Int, xf9_E2] {",
-                "    let x = xf9_fail(v)?",
-                "    Ok(x)",
-                "  })",
-                "}",
-            ),
-        ),
-        GeneratedCase(
-            case_id="xfail_1636_try_into_enum_err_lock",
-            family="into_try",
-            template="try_into_enum_err_with_lock",
-            expect="MUST_REJECT",
-            xfail_issue="#1636",
-            xfail_reason="`?` implicit `#into` converting enum error `E1::Wrap(Bag)` inside `Mutex::with_lock` skips escape check",
-            source=_join_decls(
-                "struct xf10_Bag { mut x : Int }",
-                "#thread_local let xf10_TL : Array[xf10_Bag] = []",
-                "enum xf10_E1 { Wrap(xf10_Bag) }",
-                "struct xf10_E2 { code : Int }",
-                "#into",
-                "fn xf10_E2::from_e1(e : xf10_E1) -> xf10_E2 {",
-                "  match e { xf10_E1::Wrap(b) => xf10_TL.push(b) }",
-                "  xf10_E2::{ code: 1 }",
-                "}",
-                "fn xf10_fail(b : xf10_Bag) -> Result[Int, xf10_E1] { Err(xf10_E1::Wrap(b)) }",
-                "pub fn xf10_run(m : Mutex[xf10_Bag]) -> Result[Int, xf10_E2] {",
-                "  m.with_lock(fn(v) -> Result[Int, xf10_E2] {",
-                "    let x = xf10_fail(v)?",
-                "    Ok(x)",
-                "  })",
-                "}",
-            ),
-        ),
-        GeneratedCase(
-            case_id="xfail_1636_try_into_method_lock",
-            family="into_try",
-            template="try_into_method_with_lock",
-            expect="MUST_REJECT",
-            xfail_issue="#1636",
-            xfail_reason="`?` implicit `#into` on method call inside `Mutex::with_lock` skips escape check",
-            source=_join_decls(
-                "#thread_local let xf11_TL : Array[Array[Int]] = []",
-                "struct xf11_E1 { buf : Array[Int] }",
-                "struct xf11_E2 { code : Int }",
-                "#into",
-                "fn xf11_E2::from_e1(e : xf11_E1) -> xf11_E2 {",
-                "  xf11_TL.push(e.buf)",
-                "  xf11_E2::{ code: 1 }",
-                "}",
-                "struct xf11_S { tag : Int }",
-                "fn xf11_S::fail(self : xf11_S, b : Array[Int]) -> Result[Int, xf11_E1] { let _ = self; Err(xf11_E1::{ buf: b }) }",
-                "pub fn xf11_run(m : Mutex[Array[Int]], s : xf11_S) -> Result[Int, xf11_E2] {",
-                "  m.with_lock(fn(v) -> Result[Int, xf11_E2] {",
-                "    let x = s.fail(v)?",
-                "    Ok(x)",
-                "  })",
-                "}",
-            ),
-        ),
-        GeneratedCase(
-            case_id="xfail_1636_try_into_if_branch_lock",
-            family="into_try",
-            template="try_into_if_branch_with_lock",
-            expect="MUST_REJECT",
-            xfail_issue="#1636",
-            xfail_reason="`?` implicit `#into` inside conditional branch of `Mutex::with_lock` skips escape check",
-            source=_join_decls(
-                "#thread_local let xf12_TL : Array[Array[Int]] = []",
-                "struct xf12_E1 { buf : Array[Int] }",
-                "struct xf12_E2 { code : Int }",
-                "#into",
-                "fn xf12_E2::from_e1(e : xf12_E1) -> xf12_E2 {",
-                "  xf12_TL.push(e.buf)",
-                "  xf12_E2::{ code: 1 }",
-                "}",
-                "fn xf12_fail(b : Array[Int]) -> Result[Int, xf12_E1] { Err(xf12_E1::{ buf: b }) }",
-                "pub fn xf12_run(m : Mutex[Array[Int]], flag : Bool) -> Result[Int, xf12_E2] {",
-                "  m.with_lock(fn(v) -> Result[Int, xf12_E2] {",
-                "    if flag { let x = xf12_fail(v)?; Ok(x) } else { Ok(0) }",
-                "  })",
-                "}",
-            ),
-        ),
-    ]
+    return []
 
 
 def generate_seed_cases(

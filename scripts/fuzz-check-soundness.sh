@@ -8,7 +8,7 @@
 #   sh scripts/fuzz-check-soundness.sh [flags] <pionc> [num_seeds=5] [start_seed=1] [cases_per_seed=24]
 #
 # Flags (may appear in any order before <pionc>):
-#   --include-known-xfail  Run known unfixed xfail cases (12 cases from #1636)
+#   --include-known-xfail  Run known unfixed xfail cases (none now)
 #   --strict-xfail         Implies --include-known-xfail; exit non-zero if any xfail XPASSes
 #   --exhaustive           Run every template across selected families (default num_seeds=1)
 #   --timeout <sec>        Per-subprocess timeout in seconds (default: 60)
