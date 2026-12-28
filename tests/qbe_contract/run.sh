@@ -1900,6 +1900,7 @@ for target, triple in triples.items():
     bodies = dict(re.findall(r'^_?ux_(\w+):\n(.*?)^/\* end function', asm.read_text(), re.M | re.S))
     for name in ('left', 'right', 'twice', 'sgt', 'select', 'bounds_ret', 'cinc', 'both_ux_ux'):
         assert re.search(r'\bcmp\s+x\d+, w\d+, uxtw\b', bodies[name]), (target, name, bodies[name])
+    assert re.search(r'\bcinc\s+w\d+, w\d+, hi\b', bodies['cinc']), (target, 'cinc', bodies['cinc'])
     assert re.search(r'\bcmp\s+x\d+, w\d+, sxtw\b', bodies['both_sx_ux']), (target, bodies['both_sx_ux'])
     assert 'uxtw' not in bodies['both_sx_ux'], (target, bodies['both_sx_ux'])
     for name in ('ldrb', 'ldrb_comm', 'ldrb_shl0', 'ldrsb_l', 'ldrsb_w', 'strb'):
@@ -1938,7 +1939,7 @@ src.write_text(r'''
 #include <stdlib.h>
 extern int ux_left(uint32_t, int64_t), ux_right(uint32_t, uint64_t), ux_twice(uint32_t);
 extern int ux_sgt(uint32_t, int64_t), ux_select(uint32_t, uint64_t, int, int);
-extern int ux_bounds(uint32_t, uint64_t, int *), ux_bounds_ret(uint32_t, uint64_t, int *), ux_cinc(uint32_t, uint64_t, int);
+extern int ux_bounds(uint32_t, uint64_t, int *), ux_bounds_ret(uint32_t, uint64_t, int *), ux_cinc(int, int, uint32_t, uint64_t);
 extern int ux_ldrb(uint32_t, uint8_t *, int), ux_ldrb_comm(uint32_t, uint8_t *, int);
 extern int ux_ldrb_shl0(uint32_t, uint8_t *, int);
 extern int64_t ux_ldrsb_l(uint32_t, int8_t *);
@@ -1981,7 +1982,7 @@ int main(void) {
     int (*volatile f_twice)(uint64_t) = (int (*)(uint64_t))(void *)ux_twice;
     int (*volatile f_sgt)(uint64_t, int64_t) = (int (*)(uint64_t, int64_t))(void *)ux_sgt;
     int (*volatile f_sel)(uint64_t, uint64_t, int, int) = (int (*)(uint64_t, uint64_t, int, int))(void *)ux_select;
-    int (*volatile f_cinc)(uint64_t, uint64_t, int) = (int (*)(uint64_t, uint64_t, int))(void *)ux_cinc;
+    int (*volatile f_cinc)(int, int, uint64_t, uint64_t) = (int (*)(int, int, uint64_t, uint64_t))(void *)ux_cinc;
     int (*volatile f_bux)(uint64_t, uint64_t) = (int (*)(uint64_t, uint64_t))(void *)ux_both_ux_ux;
     for (int j=0; j<8; ++j) {
         uint64_t raw = vals[j], u = (uint32_t)raw;
@@ -1993,7 +1994,7 @@ int main(void) {
             if (f_sgt(raw, x) != (su > x)) return 3;
             if (f_right(raw, (uint64_t)x) != ((uint64_t)x < u)) return 4;
             if (f_sel(raw, (uint64_t)x, 17, 23) != (u < (uint64_t)x ? 17 : 23)) return 5;
-            if (f_cinc(raw, (uint64_t)x, 40) != (40 + (u < (uint64_t)x))) return 6;
+            if (f_cinc(40, 99, raw, (uint64_t)x) != (40 + (u < (uint64_t)x))) return 6;
         }
         if (f_bux(raw, 0xdeadbeef00000001ULL) != (u < 1ULL)) return 7;
     }
