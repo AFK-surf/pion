@@ -29,7 +29,11 @@ AE = os.path.dirname(HERE)
 ROOT = os.path.dirname(os.path.dirname(AE))
 OUT = os.path.join(ROOT, "out", "agent_eval")
 WORK = os.path.join(OUT, "work")
-PIONC2 = os.path.join(ROOT, "out", "pionc2")
+PIONC = os.environ.get("PIONC") or (
+    os.path.join(ROOT, "out", "pionc")
+    if os.path.exists(os.path.join(ROOT, "out", "pionc"))
+    else os.path.join(ROOT, "out", "pionc2")
+)
 LANGS = ["pion", "moonbit", "rust", "go"]
 
 sys.path.insert(0, HERE)
@@ -41,8 +45,12 @@ def base_env():
     home = env.get("HOME", "")
     env["PATH"] = ":".join([home + "/.moon/bin", home + "/.cargo/bin", "/opt/homebrew/bin",
                             "/usr/local/go/bin", "/usr/bin", "/bin", env.get("PATH", "")])
-    env["PION_QBE"] = os.path.join(ROOT, "out", "qbe")
-    env["PION_RT_LIB"] = os.path.join(ROOT, "out", "libpionrt.a")
+    qbe_default = os.path.join(ROOT, "out", "qbe")
+    rt_default = os.path.join(ROOT, "out", "libpionrt.a")
+    if os.path.exists(qbe_default):
+        env.setdefault("PION_QBE", qbe_default)
+    if os.path.exists(rt_default):
+        env.setdefault("PION_RT_LIB", rt_default)
     env.setdefault("PION_CACHE_DIR", os.path.join(OUT, "pioncas"))
     env["CARGO_TERM_COLOR"] = "never"
     env["NO_COLOR"] = "1"
@@ -104,7 +112,7 @@ def tool_versions():
                       ("clang", ["clang", "--version"])]:
         rc, so, se, _ = run(cmd, ROOT)
         out[name] = (so or se).strip().splitlines()[0] if rc == 0 else "unavailable"
-    out["pionc2_bytes"] = os.path.getsize(PIONC2) if os.path.exists(PIONC2) else None
+    out["pionc_bytes"] = os.path.getsize(PIONC) if os.path.exists(PIONC) else None
     rc, so, _, _ = run(["git", "rev-parse", "--short", "HEAD"], ROOT)
     out["repo_commit"] = so.strip() or os.environ.get("AE_REPO_COMMIT", "unknown (run directory has no .git)")
     out["host"] = os.environ.get("PION_BENCH_HOST", "unknown")
@@ -152,10 +160,10 @@ def lang_run_test(lang, src, workdir):
     """Returns (run_result, test_result) dicts for one implementation."""
     if lang == "pion":
         d = src
-        rc, so, se, ms = run([PIONC2, "run", d], d)
+        rc, so, se, ms = run([PIONC, "run", d], d)
         runr = {"rc": rc, "stdout": so, "stderr": se, "ms": ms}
         # `--deps` tests every local path-dependency package in one pass (SPEC §5.3).
-        trc, tso, tse, tms = run([PIONC2, "test", "--deps", "--json", d], d)
+        trc, tso, tse, tms = run([PIONC, "test", "--deps", "--json", d], d)
         passed = failed = 0
         ok = trc == 0
         try:
@@ -260,13 +268,13 @@ def cmd_dim1(args):
 # ---------------------------------------------------------------------------
 
 CHECK_CMDS = {
-    "pion": lambda d: [PIONC2, "check", "--json", d],
+    "pion": lambda d: [PIONC, "check", "--json", d],
     "moonbit": lambda d: ["moon", "check", "--target", "native", "--output-json"],
     "rust": lambda d: ["cargo", "check", "--offline", "--message-format=json"],
     "go": lambda d: ["go", "build", "-json", "-o", os.devnull, "./..."],
 }
 CHECK_CMD_TEXT = {
-    "pion": "pionc2 check --json <dir>",
+    "pion": "pionc check --json <dir>",
     "moonbit": "moon check --target native --output-json",
     "rust": "cargo check --offline --message-format=json",
     "go": "go build -json -o /dev/null ./...",
@@ -311,15 +319,24 @@ def parse_diags(lang, so, se):
                     has_fixit = True
                     if not FIXIT_TEXT[0]:
                         FIXIT_TEXT[0] = "hint: " + dg.get("fixit")
-                # P17-A: exact `edits` patches are machine-applicable (as rustc's
-                # MachineApplicable suggestions); they win over a prose hint.
+                # SPEC §5.1: only diagnostics whose `edits` are all `applicability == "machine"`
+                # count as MachineApplicable (matching rustc's MachineApplicable); `"maybe"` edits
+                # are still structured fix suggestions, labeled honestly as `maybe`.
                 edits = dg.get("edits") or []
                 if edits:
                     has_fixit = True
-                    if "MachineApplicable" not in FIXIT_TEXT[0]:
+                    all_machine = all(ed.get("applicability") == "machine" for ed in edits)
+                    appl_label = (
+                        "MachineApplicable"
+                        if all_machine
+                        else (next((ed.get("applicability") for ed in edits
+                                    if ed.get("applicability") != "machine"), None) or "Unspecified")
+                    )
+                    if (not FIXIT_TEXT[0] or FIXIT_TEXT[0].startswith("hint: ")
+                            or (all_machine and "MachineApplicable" not in FIXIT_TEXT[0])):
                         ed = edits[0]
-                        FIXIT_TEXT[0] = "edit (MachineApplicable): %s:%d:%d -> %r" % (
-                            os.path.basename(ed.get("file", "")), int(ed.get("line", 0)),
+                        FIXIT_TEXT[0] = "edit (%s): %s:%d:%d -> %r" % (
+                            appl_label, os.path.basename(ed.get("file", "")), int(ed.get("line", 0)),
                             int(ed.get("col", 0)), (ed.get("replacement") or "")[:80])
                 if not first:
                     first = "%s: %s" % (dg.get("code"), dg.get("message"))
@@ -419,23 +436,36 @@ def parse_diags(lang, so, se):
 # patch exactly as emitted, apply it to a scratch copy, run the same check again.
 # ---------------------------------------------------------------------------
 
-def machine_edits(lang, so):
-    """Byte-range patches of the first error diagnostic carrying a machine-applicable fix:
-    [(file, start_byte | (line, col), end_byte | (line, col), replacement)], or [].
-    Pion: every entry of that diagnostic's `edits` (1-based [line:col, end_line:end_col),
-    columns in bytes). Rust: every `MachineApplicable` span of the first child suggestion
-    (multipart suggestions stay together), using rustc's byte_start/byte_end."""
+def diagnostic_edits(lang, so, machine_only=True):
+    """Byte-range patches of the first error diagnostic carrying a structured fix:
+    ([(file, start_byte | (line, col), end_byte | (line, col), replacement)], applicability),
+    or ([], None).
+    When `machine_only` is True, both Pion and Rust require strict machine applicability:
+    - Pion: every entry of the diagnostic's `edits` has `applicability == "machine"` (SPEC §5.1).
+    - Rust: spans with `suggestion_applicability == "MachineApplicable"`.
+    When `machine_only` is False, any structured edit/replacement is accepted (including Pion
+    `"maybe"` and Rust `MaybeIncorrect` / `HasPlaceholders`)."""
     if lang == "pion":
         try:
             j = json.loads(so.strip().splitlines()[-1])
         except (ValueError, IndexError):
-            return []
+            return [], None
         for dg in j.get("diagnostics", []):
             eds = dg.get("edits") or []
-            if eds:
-                return [(e.get("file", ""), (int(e["line"]), int(e["col"])),
-                         (int(e["end_line"]), int(e["end_col"])), e.get("replacement") or "") for e in eds]
-        return []
+            if not eds:
+                continue
+            all_machine = all(e.get("applicability") == "machine" for e in eds)
+            if machine_only and not all_machine:
+                continue
+            appl = (
+                "machine"
+                if all_machine
+                else (next((e.get("applicability") for e in eds if e.get("applicability") != "machine"), None)
+                      or "Unspecified")
+            )
+            return [(e.get("file", ""), (int(e["line"]), int(e["col"])),
+                     (int(e["end_line"]), int(e["end_col"])), e.get("replacement") or "") for e in eds], appl
+        return [], None
     if lang == "rust":
         for line in so.splitlines():
             try:
@@ -449,12 +479,25 @@ def machine_edits(lang, so):
                 continue
             for ch in [msg] + msg.get("children", []):
                 sps = [sp for sp in ch.get("spans", []) if sp.get("suggested_replacement") is not None
-                       and sp.get("suggestion_applicability") == "MachineApplicable"]
+                       and (not machine_only or sp.get("suggestion_applicability") == "MachineApplicable")]
                 if sps:
+                    all_machine = all(sp.get("suggestion_applicability") == "MachineApplicable" for sp in sps)
+                    appl = (
+                        "MachineApplicable"
+                        if all_machine
+                        else (next((sp.get("suggestion_applicability") for sp in sps
+                                    if sp.get("suggestion_applicability") != "MachineApplicable"), None)
+                              or "Unspecified")
+                    )
                     return [(sp["file_name"], int(sp["byte_start"]), int(sp["byte_end"]),
-                             sp["suggested_replacement"]) for sp in sps]
-        return []
-    return []
+                             sp["suggested_replacement"]) for sp in sps], appl
+        return [], None
+    return [], None
+
+
+def machine_edits(lang, so):
+    """Strict machine-applicable patches of the first matching error diagnostic."""
+    return diagnostic_edits(lang, so, machine_only=True)[0]
 
 
 def _byte_offset(data, pos):
@@ -497,6 +540,18 @@ def apply_machine_edits(src, dst, edits):
         with open(path, "wb") as fh:
             fh.write(data)
     return n
+
+
+def _recheck_edits(lang, src, work_sub, edits):
+    fd = os.path.join(WORK, work_sub, lang)
+    cnt = apply_machine_edits(src, fd, edits)
+    frc, fso, fse, _ = run(CHECK_CMDS[lang](fd), fd)
+    ferrs, _, _, _, ffirst = parse_diags(lang, fso, fse)
+    if frc != 0 and ferrs == 0:
+        ferrs = 1  # a failing check that printed no parsable diagnostic still is not clean
+    clean = frc == 0 and ferrs == 0
+    shutil.rmtree(fd, ignore_errors=True)
+    return cnt, clean, ferrs, (None if clean else ffirst[:300])
 
 
 def cmd_dim2(args):
@@ -545,6 +600,8 @@ def cmd_dim2(args):
             consistent = (want_caught is None or want_caught == caught) and matched
             if not consistent:
                 gate_ok = False
+            edits, _ = diagnostic_edits(lang, so, machine_only=True) if caught else ([], None)
+            all_edits, all_appl = diagnostic_edits(lang, so, machine_only=False) if caught else ([], None)
             e = {
                 "present": True,
                 "caught_compile_time": caught,
@@ -558,27 +615,40 @@ def cmd_dim2(args):
                 "structured_json": structured,
                 "has_fixit": has_fixit,
                 "fixit_sample": FIXIT_TEXT[0][:240],
-                "machine_applicable_fix": "MachineApplicable" in FIXIT_TEXT[0],
+                "machine_applicable_fix": bool(edits),
+                "structured_edit_fix": bool(all_edits),
+                "structured_edit_applicability": all_appl,
                 "matches_expectation": consistent,
                 "note": exp.get("note", ""),
                 "applicable": exp.get("applicable", True),
             }
-            edits = machine_edits(lang, so) if caught else []
             e["edit_count"] = len(edits)
             e["edit_recheck_clean"] = None
             e["edit_recheck_errors"] = None
+            e["structured_edit_count"] = len(all_edits)
+            e["structured_edit_recheck_clean"] = None
+            e["structured_edit_recheck_errors"] = None
             if edits:
-                fd = os.path.join(WORK, "dim2_edit", err, lang)
-                e["edit_count"] = apply_machine_edits(d, fd, edits)
-                frc, fso, fse, _ = run(CHECK_CMDS[lang](fd), fd)
-                ferrs = parse_diags(lang, fso, fse)[0]
-                if frc != 0 and ferrs == 0:
-                    ferrs = 1  # a failing check that printed no parsable diagnostic still is not clean
+                cnt, clean, ferrs, ffirst = _recheck_edits(lang, d, os.path.join("dim2_edit", err), edits)
+                e["edit_count"] = cnt
+                e["edit_recheck_clean"] = clean
                 e["edit_recheck_errors"] = ferrs
-                e["edit_recheck_clean"] = frc == 0 and ferrs == 0
-                if not e["edit_recheck_clean"]:
-                    e["edit_recheck_first"] = parse_diags(lang, fso, fse)[4][:300]
-                shutil.rmtree(fd, ignore_errors=True)
+                if ffirst is not None:
+                    e["edit_recheck_first"] = ffirst
+            if all_edits:
+                if all_edits == edits:
+                    e["structured_edit_count"] = e["edit_count"]
+                    e["structured_edit_recheck_clean"] = e["edit_recheck_clean"]
+                    e["structured_edit_recheck_errors"] = e["edit_recheck_errors"]
+                    if "edit_recheck_first" in e:
+                        e["structured_edit_recheck_first"] = e["edit_recheck_first"]
+                else:
+                    cnt, clean, ferrs, ffirst = _recheck_edits(lang, d, os.path.join("dim2_all_edit", err), all_edits)
+                    e["structured_edit_count"] = cnt
+                    e["structured_edit_recheck_clean"] = clean
+                    e["structured_edit_recheck_errors"] = ferrs
+                    if ffirst is not None:
+                        e["structured_edit_recheck_first"] = ffirst
             if lang == "go" and exp.get("race_probe"):
                 rrc, rso, rse, rms = run(["go", "run", "-race", "."], d, timeout=300)
                 e["runtime_race_detector"] = {
@@ -590,10 +660,13 @@ def cmd_dim2(args):
             if not consistent:
                 e["raw_tail"] = (so + se)[-3000:]
             entry[lang] = e
-            print("[dim2] %s %-7s caught=%s errs=%d warns=%d %.0fms %dB json=%s fixit=%s edit=%s ok=%s | %s" % (
+            print("[dim2] %s %-7s caught=%s errs=%d warns=%d %.0fms %dB json=%s fixit=%s mach=%s any=%s(%s) ok=%s | %s" % (
                 err, lang, caught, errors, warnings, e["latency"]["median_ms"], out_bytes, structured,
                 has_fixit, "-" if e["edit_recheck_errors"] is None else
                 ("clean" if e["edit_recheck_clean"] else "recheck:%d" % e["edit_recheck_errors"]),
+                "-" if e["structured_edit_recheck_errors"] is None else
+                ("clean" if e["structured_edit_recheck_clean"] else "recheck:%d" % e["structured_edit_recheck_errors"]),
+                all_appl or "-",
                 consistent, first[:110]), flush=True)
             if not consistent:
                 print((so + se)[-2000:], flush=True)
@@ -609,21 +682,21 @@ def cmd_dim2(args):
 T06 = os.path.join(AE, "tasks", "t06_multi_pkg_refactor")
 
 TEST_CMDS = {
-    # `pionc2 test --deps` runs the root package plus its local path-dependency packages
+    # `pionc test --deps` runs the root package plus its local path-dependency packages
     # in one report, matching cargo --workspace / go ./... / moon test (SPEC §5.3).
-    "pion": lambda d: [PIONC2, "test", "--deps", "--json", d],
+    "pion": lambda d: [PIONC, "test", "--deps", "--json", d],
     "moonbit": lambda d: ["moon", "test", "--target", "native"],
     "rust": lambda d: ["cargo", "test", "-q", "--offline", "--workspace"],
     "go": lambda d: ["go", "test", "./..."],
 }
 CHECK3_CMDS = {
-    "pion": lambda d: [PIONC2, "check", "--json", d],
+    "pion": lambda d: [PIONC, "check", "--json", d],
     "moonbit": lambda d: ["moon", "check", "--target", "native"],
     "rust": lambda d: ["cargo", "check", "-q", "--offline", "--workspace"],
     "go": lambda d: ["go", "vet", "./..."],
 }
 TEST_CMD_TEXT = {
-    "pion": "pionc2 test --deps --json <dir>",
+    "pion": "pionc test --deps --json <dir>",
     "moonbit": "moon test --target native",
     "rust": "cargo test -q --offline --workspace",
     "go": "go test ./...",
@@ -745,21 +818,21 @@ def cmd_dim3(args):
         e = {"full_source_bytes": full["bytes"], "full_source_est_tokens": full["est_tokens_bytes_div4"]}
         if lang == "pion":
             parts = {}
-            for name, cmd in [("doc_json", [PIONC2, "doc", "--json", src]),
+            for name, cmd in [("doc_json", [PIONC, "doc", "--json", src]),
                               # `query` takes the workspace directory itself (every package, P17-B)
-                              ("query_defs_json", [PIONC2, "query", "defs", "--json", src]),
-                              ("query_callers_json", [PIONC2, "query", "callers", "--json", src]),
-                              ("doc_text", [PIONC2, "doc", src])]:
+                              ("query_defs_json", [PIONC, "query", "defs", "--json", src]),
+                              ("query_callers_json", [PIONC, "query", "callers", "--json", src]),
+                              ("doc_text", [PIONC, "doc", src])]:
                 rc, so, se, ms = run(cmd, src)
                 parts[name] = {"rc": rc, "bytes": len(so.encode()), "ms": round(ms, 1)}
-            e["api_tool"] = "pionc2 doc --json"
+            e["api_tool"] = "pionc doc --json"
             e["api_bytes"] = parts["doc_json"]["bytes"]
             e["api_ok"] = parts["doc_json"]["rc"] == 0
             e["extra"] = parts
             stdp = {}
             for pkg in ("std/json", "std/http"):
                 pdir = os.path.join(ROOT, pkg)
-                rc, so, se, ms = run([PIONC2, "doc", "--json", pdir], pdir)
+                rc, so, se, ms = run([PIONC, "doc", "--json", pdir], pdir)
                 stdp[pkg] = {"doc_json_bytes": len(so.encode()), "rc": rc,
                              "source_bytes": metrics.measure_dir(pdir)["bytes"]}
             e["pion_std_packages"] = stdp
