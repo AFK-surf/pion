@@ -18434,3 +18434,126 @@ test "as_cstr pins owning slot, survives unpin/restore, blocks moves, and tracks
     assert_true(t_read >= 0 && t_dec > t_read, mtag + " ac_mk_temp: temp rc_dec must follow read on " + tmp_reg + "\n" + ftmp)
   }
 }
+
+///|
+test "as_cstr hoists non-LVar temporary expressions and skips literals and consts" {
+  let src =
+  #|let G_LIT : String = "global_cstr_0123456789abcdef"
+  #|struct Wrap { s : String }
+  #|extern "C" fn strlen(p : Ptr) -> Int64
+  #|pub fn ac_lbin(i : Int) -> Int64 {
+  #|  let p = unsafe { ("c7_" + i.to_string() + "_0123456789abcdef").as_cstr() }
+  #|  unsafe { strlen(p) }
+  #|}
+  #|pub fn ac_interp(i : Int) -> Int64 {
+  #|  let p = unsafe { "c8_\{i}_0123456789abcdef".as_cstr() }
+  #|  unsafe { strlen(p) }
+  #|}
+  #|pub fn ac_inline(i : Int) -> Int64 {
+  #|  unsafe { strlen(("c9_" + i.to_string() + "_0123456789abcdef").as_cstr()) }
+  #|}
+  #|pub fn ac_arridx(xs : Array[String]) -> Int64 {
+  #|  let p = unsafe { xs[0].as_cstr() }
+  #|  unsafe { strlen(p) }
+  #|}
+  #|pub fn ac_loop(n : Int) -> Int64 {
+  #|  let mut k = 0
+  #|  let mut acc = 0L
+  #|  while k < n {
+  #|    acc = acc + unsafe { strlen(("loop_" + k.to_string() + "_0123456789abcdef").as_cstr()) }
+  #|    k = k + 1
+  #|  }
+  #|  acc
+  #|}
+  #|pub fn ac_lit() -> Int64 {
+  #|  unsafe { strlen("literal_0123456789abcdef".as_cstr()) }
+  #|}
+  #|pub fn ac_const() -> Int64 {
+  #|  unsafe { strlen(G_LIT.as_cstr()) }
+  #|}
+  #|pub fn ac_wrap_tmp(i : Int) -> Int64 {
+  #|  let p = unsafe { (Wrap::{ s: "wrap_" + i.to_string() + "_0123456789abcdef" }).s.as_cstr() }
+  #|  unsafe { strlen(p) }
+  #|}
+  #|pub fn ac_ite_var(i : Int) -> Int64 {
+  #|  let s_keep = "ite_" + i.to_string() + "_0123456789abcdef"
+  #|  let p = unsafe { (if i > 0 { s_keep } else { "fallback" }).as_cstr() }
+  #|  let mut sink = s_keep
+  #|  sink = "overwrite_ite"
+  #|  let _ = sink.length()
+  #|  unsafe { strlen(p) }
+  #|}
+  #|pub fn ac_ite_tmp(i : Int) -> Int64 {
+  #|  let p = unsafe { (if i > 0 { "it1_" + i.to_string() + "_0123456789abcdef" } else { "it2_" + i.to_string() + "_0123456789abcdef" }).as_cstr() }
+  #|  unsafe { strlen(p) }
+  #|}
+  let cr = check_source_files_full("as_cstr_temp", ["act.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let inc = "call $pion_rc_inc"
+  let dec = "call $pion_rc_dec"
+  for is_rel in [false, true] {
+    let raw = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, is_rel, "amd64_sysv").ssa
+    let mtag = if is_rel { "release" } else { "dev" }
+    for fn_name in ["ac_lbin", "ac_inline"] {
+      let fssa = pir_t_extract_fn(raw, fn_name)
+      let tmp_reg = pir_t_assign_lhs_reg(fssa, "call $__pion_str_m")
+      assert_true(tmp_reg.length() > 0, mtag + " " + fn_name + ": missing concat reg\n" + fssa)
+      let use_pos = fssa.index_of("call $strlen(")
+      let dec_pos = fssa.index_of(dec + "(l " + tmp_reg + ")")
+      assert_true(use_pos >= 0 && dec_pos > use_pos, mtag + " " + fn_name + ": rc_dec must follow strlen on " + tmp_reg + "\n" + fssa)
+    }
+    let finterp = pir_t_extract_fn(raw, "ac_interp")
+    let sb_reg = pir_t_assign_lhs_reg(finterp, "call $pion_strbuf_to_str")
+    assert_true(sb_reg.length() > 0, mtag + " ac_interp: missing strbuf_to_str reg\n" + finterp)
+    let i_use = finterp.index_of("call $strlen(")
+    let i_dec = finterp.index_of(dec + "(l " + sb_reg + ")")
+    assert_true(i_use >= 0 && i_dec > i_use, mtag + " ac_interp: rc_dec must follow strlen on " + sb_reg + "\n" + finterp)
+    let farr = pir_t_extract_fn(raw, "ac_arridx")
+    let mut a_reg = ""
+    let inc_pfx = inc + "(l "
+    for line in farr.split("\n") {
+      let t = line.trim()
+      if t.starts_with(inc_pfx) && t.ends_with(")") {
+        a_reg = t.slice(inc_pfx.length(), t.length() - 1)
+        break
+      }
+    }
+    assert_true(a_reg.length() > 0, mtag + " ac_arridx: missing rc_inc reg\n" + farr)
+    let a_inc = farr.index_of(inc_pfx + a_reg + ")")
+    let a_use = farr.index_of("call $strlen(")
+    let a_dec = farr.index_of(dec + "(l " + a_reg + ")")
+    assert_true(a_inc >= 0 && a_use > a_inc && a_dec > a_use, mtag + " ac_arridx: rc_dec must follow strlen on " + a_reg + "\n" + farr)
+    let floop = pir_t_extract_fn(raw, "ac_loop")
+    let l_reg = pir_t_assign_lhs_reg(floop, "call $__pion_str_m")
+    assert_true(l_reg.length() > 0, mtag + " ac_loop: missing concat reg\n" + floop)
+    let l_use = floop.index_of("call $strlen(")
+    let l_dec = floop.index_of(dec + "(l " + l_reg + ")")
+    let l_back = floop.index_of("jmp @wh_c_")
+    assert_true(l_use >= 0 && l_dec > l_use && l_back > l_dec, mtag + " ac_loop: rc_dec must be inside loop body after strlen\n" + floop)
+    for imm_fn in ["ac_lit", "ac_const"] {
+      let fimm = pir_t_extract_fn(raw, imm_fn)
+      assert_true(!fimm.contains(inc) && !fimm.contains(dec), mtag + " " + imm_fn + ": immortal receiver must have zero rc ops\n" + fimm)
+    }
+    let fwrap = pir_t_extract_fn(raw, "ac_wrap_tmp")
+    let w_reg = pir_t_assign_lhs_reg(fwrap, "call $pion_box1(")
+    let s_reg = pir_t_assign_lhs_reg(fwrap, "loadl " + w_reg)
+    assert_true(w_reg.length() > 0 && s_reg.length() > 0, mtag + " ac_wrap_tmp: missing box/field reg\n" + fwrap)
+    let s_inc = fwrap.index_of(inc + "(l " + s_reg + ")")
+    let w_dec = fwrap.index_of(dec + "(l " + w_reg + ")")
+    let w_use = fwrap.index_of("call $strlen(")
+    let s_dec = fwrap.index_of(dec + "(l " + s_reg + ")")
+    assert_true(s_inc >= 0 && w_dec > s_inc && w_use > w_dec && s_dec > w_use, mtag + " ac_wrap_tmp: hoisted field must stay alive across strlen after box drop\n" + fwrap)
+    let fite_v = pir_t_extract_fn(raw, "ac_ite_var")
+    let iv_reg = pir_t_assign_lhs_reg(fite_v, "call $__pion_str_m")
+    assert_true(iv_reg.length() > 0, mtag + " ac_ite_var: missing concat reg\n" + fite_v)
+    let iv_use = fite_v.index_of("call $strlen(")
+    let iv_dec = fite_v.index_of(dec + "(l " + iv_reg + ")")
+    assert_true(fite_v.contains(inc + "(l " + iv_reg + ")") && iv_use >= 0 && iv_dec > iv_use, mtag + " ac_ite_var: rc_dec must follow strlen on " + iv_reg + "\n" + fite_v)
+    let fite_t = pir_t_extract_fn(raw, "ac_ite_tmp")
+    let it_reg = pir_t_assign_lhs_reg(fite_t, "=l phi ")
+    assert_true(it_reg.length() > 0, mtag + " ac_ite_tmp: missing phi reg\n" + fite_t)
+    let it_use = fite_t.index_of("call $strlen(")
+    let it_dec = fite_t.index_of(dec + "(l " + it_reg + ")")
+    assert_true(it_use >= 0 && it_dec > it_use, mtag + " ac_ite_tmp: rc_dec must follow strlen on " + it_reg + "\n" + fite_t)
+  }
+}
