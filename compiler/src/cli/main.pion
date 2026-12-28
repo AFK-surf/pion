@@ -9379,6 +9379,28 @@ fn drv_cas_adopt_unindexed_entries(
 }
 
 ///|
+/// Maps an `inflight/sf_*.lock` filename to its `index.tsv` / pin key.
+/// Test-binary singleflight locks use `sf_tb_<file>.lock` because `:` is
+/// illegal in Windows filenames, and correspond to `testbin:<file>`.
+fn drv_inflight_lock_live_key(name : String) -> String {
+  if !drv_starts_with(name, "sf_") ||
+    !drv_ends_with(name, ".lock") ||
+    name.length() <= 8 {
+    return ""
+  }
+  let raw = slice_str(name, 3, name.length() - 5)
+  if drv_starts_with(raw, "tb_") {
+    if raw.length() > 3 {
+      "testbin:" + slice_str(raw, 3, raw.length())
+    } else {
+      ""
+    }
+  } else {
+    raw
+  }
+}
+
+///|
 /// Sweeps stale `> 1h` singleflight lock files under `$cache_dir/inflight/`
 /// whose keys are no longer indexed in `index.tsv` or actively pinned.
 /// Runs outside `index.tsv.lock`; skips when `force` is false unless at least
@@ -9425,20 +9447,16 @@ fn drv_cas_sweep_stale_inflight(
   i = 0
   while i < entries.length() {
     let name = entries[i]
-    if drv_starts_with(name, "sf_") &&
-      drv_ends_with(name, ".lock") &&
-      name.length() > 8 {
-      let k = slice_str(name, 3, name.length() - 5)
-      if !live.contains(k) {
-        let lp = sf_dir + "/" + name
-        if drv_lstat_kind(lp) == 1 {
-          let mt = fs_mtime_ms(world, lp)
-          if mt > 0L && now_ms - mt > 3600000L {
-            let tlk = unsafe { c_fs_trylock(drv_cpath(lp)) }
-            if tlk >= 0L {
-              unsafe { c_fs_unlock(tlk) }
-              let _ = fs_remove(world, lp)
-            }
+    let k = drv_inflight_lock_live_key(name)
+    if k.length() > 0 && !live.contains(k) {
+      let lp = sf_dir + "/" + name
+      if drv_lstat_kind(lp) == 1 {
+        let mt = fs_mtime_ms(world, lp)
+        if mt > 0L && now_ms - mt > 3600000L {
+          let tlk = unsafe { c_fs_trylock(drv_cpath(lp)) }
+          if tlk >= 0L {
+            unsafe { c_fs_unlock(tlk) }
+            let _ = fs_remove(world, lp)
           }
         }
       }
