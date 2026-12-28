@@ -3363,6 +3363,8 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
     a batch that failed at exit credits none and defers all.
   - `summary` gives test outcome `ok`, final `total`, `passed`, `failed`, `isolated_reruns` (fallback processes only), `build_ms` and `run_ms`.
     An allowed empty selection emits only `run_start` and a successful zero-test `summary`.
+  - Pure-test cache hits (`testres/`) stay active with `--events`, are included in `run_start.packages` and `run_start.total` in report order, and replay immediately after `run_start` (before any child process) as completed `"run"` units (`ok: true`, `failed: 0`, `rerun: 0`;
+    one unit per package by default, or one unit per test under `--isolate` / `PION_TEST_ISOLATE=1`).
 - **Report file** (`--report <path>` or `--report=<path>`) writes the document `--json` prints for the same run, with `"pion_test_report":1` as an added first member and otherwise byte for byte, to a file once at the end of the run, atomically.
   Text output, exit codes and build/run overlap stay as they are without it.
   - Failed tests are in the report like under `--json`.
@@ -3500,7 +3502,7 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
     Selection priority is `fallback` > `added` > `changed` > `always_filter` > unchanged (`skipped`);
     tests selected with reason `always_filter` are not counted as skipped, and matching at least one test bypasses the 0-selected short-circuit.
   - The pure-test result cache (`testres/`, below) also scans and writes `.reach` sidecars on every native package or workspace run that executes tests.
-    With `--no-test-cache` (or `PION_NO_TEST_CACHE=1`), `--no-run`, `--events`, `--target wasm32` or a bare `.pion` target, and without `--write-reach` or `--affected-from`, zero reachability scanning and zero `.reach` sidecar writes occur.
+    With `--no-test-cache` (or `PION_NO_TEST_CACHE=1`), `--no-run`, `--target wasm32` or a bare `.pion` target, and without `--write-reach` or `--affected-from`, zero reachability scanning and zero `.reach` sidecar writes occur.
     Compilation SSA, objects and every linked program are byte-for-byte unchanged either way (sidecars are separate CAS files).
   - **Sidecars (`reach-v1`) and warm-cache rebuild (`reach_missing`)**: when active, each compiled dependency unit/chunk writes `$PION_CACHE_DIR/ssa/<key>.reach` and each test object writes `$PION_CACHE_DIR/testbin/<okey>.reach`, each carrying its bound object key and a full payload SHA-256 checksum.
     Local symbols are scoped by the host-path-independent four-tuple `(stable_pkg_id, logical_unit_id, chunk_idx, kind, sym)` (with test objects in `(stable_pkg_id, "testobj", 0)`).
@@ -3565,7 +3567,7 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
     Every other leaf is impure: the clock (`pion_clock_monotonic_us`), `World` IO (`pion_world_*`), files, sockets, polling, sleep, `scope`/`spawn`, mutexes, channels, atomics, thread-locals (`pion_tl_get`), raw pointers, allocator statistics, panic hooks, reads of a mutable `!Send` top-level global (`pion_rc_mg_load`, so state one test leaves for another is never cached) and any user `extern "C"` symbol.
     When `PION_CAS_TRACE=1` reports `impure > 0`, a separate `[cas] testres-impure=<pkg> reason=<reason>` line names the first impure test's taint cause (`ext:<sym>`, `init:<root>-><cause>`, or `init_missing:<root>`).
     A test is pure when its own SCC is pure, every `init_consts` root its `$main` runs resolves to a pure SCC, and the package links no opaque native code (`c_sources` stubs or `[link]`/`[link.test]` libraries, objects, frameworks, flags or search paths).
-  - **Package gates (fail-closed: the package runs every test)**: `--no-test-cache` / `PION_NO_TEST_CACHE=1`, `--no-run`, `--events`, `--target wasm32`, bare `.pion` targets, unavailable or corrupt `.reach` sidecars, `link_input_incomplete`, opaque native code, `[test] build_bin`, `stub_fallbacks`, a CAS without pins (private test-binary directory), and duplicate test names (`dup_test_name`).
+  - **Package gates (fail-closed: the package runs every test)**: `--no-test-cache` / `PION_NO_TEST_CACHE=1`, `--no-run`, `--target wasm32`, bare `.pion` targets, unavailable or corrupt `.reach` sidecars, `link_input_incomplete`, opaque native code, `[test] build_bin`, `stub_fallbacks`, a CAS without pins (private test-binary directory), and duplicate test names (`dup_test_name`).
   - **Key and entry**: `testres_key = sha256("testres-v1|" + host_fp + "|" + qbe_target + "|" + ("1" | "0" for --release) + "|" + env_fp + "|" + test_fp)`, with `env_fp` and `test_fp` as for `--write-reach`;
     the entry is `$PION_CACHE_DIR/testres/<testres_key>` holding exactly `pass-v1\n` (index key `testres:<testres_key>`), written only for a test that passed in its own batch (never a failure, and never a pass recovered by an isolated rerun).
     It is written in place (never through a symlink): a reader accepts only a regular file with exactly that content, so a torn, truncated or foreign entry is a miss.

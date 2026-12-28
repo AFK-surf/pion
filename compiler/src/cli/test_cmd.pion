@@ -2853,6 +2853,33 @@ fn drv_test_finish_chunk_builds(
 }
 
 ///|
+/// Replays cached `testres/` passes on `--events` as completed `"run"` units.
+fn drv_event_replay_cached(
+  world : World,
+  log : DrvTestEvents,
+  ev_job : Int,
+  idxs : Array[Int],
+  isolate : Bool,
+) -> Unit {
+  if idxs.length() == 0 {
+    return
+  }
+  if isolate {
+    for ti in idxs {
+      let u = drv_event_begin(world, log, ev_job, "run", [ti.to_string()])
+      drv_event_done(world, log, u, 1, 0, 0)
+    }
+    return
+  }
+  let idx_strs : Array[String] = []
+  for ti in idxs {
+    idx_strs.push(ti.to_string())
+  }
+  let u = drv_event_begin(world, log, ev_job, "run", idx_strs)
+  drv_event_done(world, log, u, u.size, 0, 0)
+}
+
+///|
 fn drv_exec_test_jobs(
   world : World,
   jobs_list : Array[DrvTestJob],
@@ -2916,8 +2943,28 @@ fn drv_exec_test_jobs(
   }
   let job_env = ImmArray::from_array(job_env_a)
   let streaming = events_path.length() > 0
+  let isolate_eff = isolate || drv_env_str(world, "PION_TEST_ISOLATE") == "1"
   let diag_link0 = if out_phase_ms.length() >= 3 { clock_now_ms(world) } else { 0L }
   if jobs_list.length() == 0 {
+    let ev_log : Option[DrvTestEvents] = if streaming {
+      let packages : Array[DrvEventPackage] = []
+      for d in testres_done {
+        packages.push(DrvEventPackage::{ label: d.label, names: d.names.to_imm(), count: d.idx.length() })
+      }
+      Some(drv_events_start(world, events_path, build_start, events_incomplete, packages, "native", run_nw, isolate_eff)?)
+    } else {
+      None
+    }
+    match ev_log {
+      Some(log) => {
+        let mut dk = 0
+        while dk < testres_done.length() {
+          drv_event_replay_cached(world, log, dk, testres_done[dk].idx, isolate_eff)
+          dk = dk + 1
+        }
+      }
+      None => ()
+    }
     let _ = emit_done_before(0, 0)
     drv_testres_record(world, pin, [], testres_done)
     if timings && out_phase_ms.length() >= 2 {
@@ -2928,16 +2975,17 @@ fn drv_exec_test_jobs(
     if out_phase_ms.length() >= 3 {
       out_phase_ms[2] = 0L
     }
-    if streaming {
-      let log = drv_events_start(world, events_path, build_start, events_incomplete, [], "native", run_nw, isolate)?
-      let err = drv_events_summary(world, log, out_oks, true)
-      if err.length() > 0 {
-        return Err(err)
+    match ev_log {
+      Some(log) => {
+        let err = drv_events_summary(world, log, out_oks, true)
+        if err.length() > 0 {
+          return Err(err)
+        }
       }
+      None => ()
     }
     return Ok(false)
   }
-  let isolate_eff = isolate || drv_env_str(world, "PION_TEST_ISOLATE") == "1"
   let all_temp_ssa : Array[String] = []
   let mut init_j = 0
   while init_j < jobs_list.length() {
@@ -4841,16 +4889,54 @@ fn drv_exec_test_jobs(
     return Ok(had_build_err)
   }
   let events : Option[DrvTestEvents] = if streaming {
-    let packages : Array[DrvEventPackage] = []
-    for job in jobs_list {
-      packages.push(DrvEventPackage::{ label: job.label, names: job.names.to_imm(), count: job.run_idx.length() })
+    let report_pkgs : Array[DrvEventPackage] = []
+    let exec_pkgs : Array[DrvEventPackage] = []
+    let mut dk = 0
+    let mut jj = 0
+    while jj < jobs_list.length() {
+      while dk < testres_done.length() && testres_done[dk].before_job <= jj {
+        let d = testres_done[dk]
+        report_pkgs.push(DrvEventPackage::{ label: d.label, names: d.names.to_imm(), count: d.idx.length() })
+        dk = dk + 1
+      }
+      let job = jobs_list[jj]
+      let ep = DrvEventPackage::{ label: job.label, names: job.names.to_imm(), count: job.run_idx.length() + job.cached_idx.length() }
+      report_pkgs.push(ep)
+      exec_pkgs.push(ep)
+      jj = jj + 1
     }
-    match drv_events_start(world, events_path, build_start, events_incomplete, packages, "native", run_nw, isolate_eff) {
+    while dk < testres_done.length() {
+      let d = testres_done[dk]
+      report_pkgs.push(DrvEventPackage::{ label: d.label, names: d.names.to_imm(), count: d.idx.length() })
+      dk = dk + 1
+    }
+    for d in testres_done {
+      exec_pkgs.push(DrvEventPackage::{ label: d.label, names: d.names.to_imm(), count: d.idx.length() })
+    }
+    match drv_events_start(world, events_path, build_start, events_incomplete, report_pkgs, "native", run_nw, isolate_eff) {
       Err(e) => {
         drv_remove_temp_files(world, ephemeral_bins)
         return Err(e)
       }
-      Ok(log) => Some(log)
+      Ok(log) => {
+        // Keep `run_start.packages` in report order while matching Phase 2/3 job indices.
+        let exec_log = DrvTestEvents::{ ..log, packages: exec_pkgs.to_imm() }
+        let mut rdk = 0
+        let mut rjj = 0
+        while rjj < jobs_list.length() {
+          while rdk < testres_done.length() && testres_done[rdk].before_job <= rjj {
+            drv_event_replay_cached(world, exec_log, jobs_list.length() + rdk, testres_done[rdk].idx, isolate_eff)
+            rdk = rdk + 1
+          }
+          drv_event_replay_cached(world, exec_log, rjj, jobs_list[rjj].cached_idx, isolate_eff)
+          rjj = rjj + 1
+        }
+        while rdk < testres_done.length() {
+          drv_event_replay_cached(world, exec_log, jobs_list.length() + rdk, testres_done[rdk].idx, isolate_eff)
+          rdk = rdk + 1
+        }
+        Some(exec_log)
+      }
     }
   } else {
     None
@@ -11343,12 +11429,10 @@ fn drv_run_tests_cmd(
   let eff_run_jobs = if run_jobs > 0 { run_jobs } else { jobs }
   let active_target = drv_pick_target(world, target_override)
   let want_reach = drv_reach_active(reach_opts)
-  let streaming0 = events_path.length() > 0
   // `testres/` (cached pure-test passes): native package/workspace runs that
-  // execute tests and report them directly (`--events` streams live results).
+  // execute tests and report them directly (`--events` replays cached hits).
   let want_testres = !reach_opts.no_test_cache &&
     !no_run &&
-    !streaming0 &&
     prof_mask == 0 &&
     !drv_target_is_wasm(drv_pick_target(world, target_override))
   let want_collect = want_reach || want_testres

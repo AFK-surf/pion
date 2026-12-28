@@ -164,7 +164,7 @@ test "after" { debug_assert(true) }
 test "end" { debug_assert(true) }
 ''')
     for jobs in ("1", "4"):
-        run("--events", events, "--jobs", jobs, crash, rc=1)
+        run("--no-test-cache", "--events", events, "--jobs", jobs, crash, rc=1)
         units = check(4, 1)
         assert [(u["phase"], u["indices"], u["passed"], u["failed"], u["rerun"]) for u in units] == [
             ("run", [0, 1, 2, 3], 1, 0, 1), ("continue", [2, 3], 2, 0, 0),
@@ -173,7 +173,7 @@ test "end" { debug_assert(true) }
     # replay queues. A continuation failing immediately isolates its tail.
     more = package("more", (crash / "main.pion").read_text().replace(
         'test "after" { debug_assert(true) }', 'test "after" { panic("again") }'))
-    run("--events", events, "--jobs", "4", more, crash, rc=1)
+    run("--no-test-cache", "--events", events, "--jobs", "4", more, crash, rc=1)
     units = check(8, 3)
     assert sorted(u["rerun"] for u in units if u["phase"] == "continue") == [0, 2], units
     print("Parallel cold/warm, stdout parity, selection, crash/continue/isolate OK")

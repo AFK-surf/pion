@@ -6,8 +6,10 @@
 #   3. Editing one function MISSes only the tests that reach it.
 #   4. `World`, `clock_monotonic_us`, mutable top-level global, `extern "C"`
 #      and failing tests are never cached (`impure=` / no entry).
-#   5. `--no-test-cache` and `PION_NO_TEST_CACHE=1` run everything and write
-#      nothing; `--no-run` and `--events` never consult `testres/`.
+#   5. `--no-test-cache`, `PION_NO_TEST_CACHE=1` and `--no-run` bypass
+#      `testres/` and write nothing; `--events` reads, writes and replays
+#      `testres/` hits with matching NDJSON events (all-hit, `--isolate`,
+#      mixed report order, cold-to-warm, partial failure, and bypass).
 #   6. Multi-round differential: after every single edit, a warm run with
 #      `testres/` prints the same `--json` and text as `--no-test-cache`.
 #   7. `pionc cache` governance: `testres:` rows are indexed, `pack-ci` keeps
@@ -227,7 +229,7 @@ grep -E '^test mixed::' "$TMP_DIR/m2.txt" | sed 's/ \.\.\..*//' > "$TMP_DIR/m2.o
 printf 'test mixed::m_pure\ntest mixed::m_clock\ntest mixed::m_world\ntest mixed::m_mut_global\ntest mixed::m_extern\n' > "$TMP_DIR/want.order"
 cmp -s "$TMP_DIR/m2.order" "$TMP_DIR/want.order" || fail "mixed result order changed"
 
-echo "=== [5/8] --no-test-cache / PION_NO_TEST_CACHE=1 / --no-run / --events bypass testres ==="
+echo "=== [5/8] --no-test-cache / PION_NO_TEST_CACHE=1 / --no-run bypass; --events replays testres ==="
 before="$(n_entries)"
 run_trace "$TMP_DIR/n1.txt" --no-test-cache "$WS/core" || fail "--no-test-cache run"
 reject_line "$TMP_DIR/n1.txt" 'testres=' "--no-test-cache consulted testres"
@@ -241,9 +243,106 @@ expect_line "$TMP_DIR/n1.txt" "[test] bins built=" "--no-test-cache must run the
 reject_line "$TMP_DIR/n2.txt" 'testres=' "PION_NO_TEST_CACHE=1 consulted testres"
 run_trace "$TMP_DIR/n3.txt" --no-run "$WS/core" || fail "--no-run"
 reject_line "$TMP_DIR/n3.txt" 'testres=' "--no-run consulted testres"
-run_trace "$TMP_DIR/n4.txt" --events "$TMP_DIR/ev.jsonl" "$WS/core" || fail "--events"
-reject_line "$TMP_DIR/n4.txt" 'testres=' "--events consulted testres"
+run_trace "$TMP_DIR/n4.txt" --events "$TMP_DIR/ev.jsonl" --no-test-cache "$WS/core" || fail "--events --no-test-cache"
+reject_line "$TMP_DIR/n4.txt" 'testres=' "--events --no-test-cache consulted testres"
 [ "$(n_entries)" = "$before" ] || fail "a bypassed run wrote testres entries"
+
+check_events_py='
+import json, sys
+path, exp_pkgs, exp_total, exp_passed, exp_failed, exp_iso, exp_units = sys.argv[1:]
+exp_pkgs = json.loads(exp_pkgs)
+exp_total, exp_passed, exp_failed = int(exp_total), int(exp_passed), int(exp_failed)
+exp_iso = exp_iso == "1"
+exp_units = json.loads(exp_units)
+raw = open(path, "rb").read()
+assert raw.endswith(b"\n"), raw
+rows = [json.loads(line) for line in raw[:-1].split(b"\n")]
+assert all(type(r["ts_ms"]) is int for r in rows), rows
+first, last = rows[0], rows[-1]
+assert first["event"] == "run_start" and first["target"] == "native", first
+assert first["isolate"] is exp_iso and first["jobs"] > 0, first
+assert first["packages"] == exp_pkgs, (first["packages"], exp_pkgs)
+assert first["total"] == exp_total == last["total"], (first, last)
+assert first["build_ms"] == last["build_ms"] >= 0 and last["run_ms"] >= 0, (first, last)
+assert last["event"] == "summary" and last["ok"] == (exp_failed == 0), last
+assert last["passed"] == exp_passed and last["failed"] == exp_failed, last
+starts, done = {}, {}
+for r in rows[1:-1]:
+    u = r["unit"]
+    assert r["pkg"] in first["packages"], r
+    assert len(r["indices"]) == len(r["tests"]) > 0, r
+    if r["event"] == "unit_start":
+        assert u not in starts, r
+        starts[u] = r
+    else:
+        assert r["event"] == "unit_done" and u not in done, r
+        assert type(r["duration_ms"]) is int and r["duration_ms"] >= 0, r
+        for k in ("pkg", "indices", "tests", "phase"):
+            assert starts[u][k] == r[k], (starts[u], r)
+        assert r["ok"] == (r["passed"] == len(r["tests"])), r
+        done[u] = r
+assert starts.keys() == done.keys(), rows
+assert sum(d["passed"] for d in done.values()) == exp_passed, rows
+assert sum(d["failed"] for d in done.values()) == exp_failed, rows
+assert sum(d["rerun"] for d in done.values()) == last["isolated_reruns"], rows
+got = [(d["phase"], d["pkg"], d["indices"], d["tests"], d["ok"], d["passed"], d["failed"], d["rerun"]) for d in done.values()]
+assert got == [tuple(x) for x in exp_units], (got, exp_units)
+'
+
+# Warm all-hit package with --events: zero links and starts, replayed unit.
+run_trace "$TMP_DIR/ev_hit.txt" --events "$TMP_DIR/ev_hit.jsonl" "$WS/core" || { cat "$TMP_DIR/ev_hit.txt" >&2; fail "--events warm hit"; }
+expect_line "$TMP_DIR/ev_hit.txt" "[cas] testres=core hit=2 miss=0 impure=0" "--events warm hit"
+reject_line "$TMP_DIR/ev_hit.txt" '^\[test\] (bins built|run=)' "--events warm all-hit linked or started a test binary"
+python3 -S -c "$check_events_py" "$TMP_DIR/ev_hit.jsonl" '["core"]' 2 2 0 0 \
+  '[["run","core",[0,1],["core_fib","core_triple"],true,2,0,0]]' || fail "--events warm hit JSONL"
+
+# Warm all-hit with --isolate: one unit per test.
+run_trace "$TMP_DIR/ev_iso.txt" --isolate --events "$TMP_DIR/ev_iso.jsonl" "$WS/core" || { cat "$TMP_DIR/ev_iso.txt" >&2; fail "--events --isolate warm hit"; }
+expect_line "$TMP_DIR/ev_iso.txt" "[cas] testres=core hit=2 miss=0 impure=0" "--events --isolate warm hit"
+reject_line "$TMP_DIR/ev_iso.txt" '^\[test\] (bins built|run=)' "--events --isolate warm all-hit linked or started a test binary"
+python3 -S -c "$check_events_py" "$TMP_DIR/ev_iso.jsonl" '["core"]' 2 2 0 1 \
+  '[["run","core",[0],["core_fib"],true,1,0,0],["run","core",[1],["core_triple"],true,1,0,0]]' || fail "--events --isolate warm hit JSONL"
+
+# Mixed order: all-hit (`core`), partial-hit (`mixed`), all-hit (`app`).
+PION_CAS_TRACE=1 "$PIONC" test --json --events "$TMP_DIR/ev_mix.jsonl" "$WS/core" "$WS/mixed" "$WS/app" > "$TMP_DIR/ev_mix.a.json" 2> "$TMP_DIR/ev_mix.trace" ||
+  { cat "$TMP_DIR/ev_mix.trace" "$TMP_DIR/ev_mix.a.json" >&2; fail "--events mixed workspace"; }
+"$PIONC" test --json --no-test-cache "$WS/core" "$WS/mixed" "$WS/app" > "$TMP_DIR/ev_mix.b.json" 2> /dev/null || fail "--no-test-cache mixed workspace"
+cmp -s "$TMP_DIR/ev_mix.a.json" "$TMP_DIR/ev_mix.b.json" || fail "--events mixed JSON differs from --no-test-cache"
+expect_line "$TMP_DIR/ev_mix.trace" "[cas] testres=core hit=2 miss=0 impure=0" "--events mixed core"
+expect_line "$TMP_DIR/ev_mix.trace" "[cas] testres=mixed hit=1 miss=0 impure=4" "--events mixed mixed"
+expect_line "$TMP_DIR/ev_mix.trace" "[cas] testres=app hit=3 miss=0 impure=0" "--events mixed app"
+python3 -S -c "$check_events_py" "$TMP_DIR/ev_mix.jsonl" '["core","mixed","app"]' 10 10 0 0 \
+  '[["run","core",[0,1],["core_fib","core_triple"],true,2,0,0],["run","mixed",[0],["m_pure"],true,1,0,0],["run","app",[0,1,2],["app_fib","app_triple","app_table"],true,3,0,0],["run","mixed",[1,2,3,4],["m_clock","m_world","m_mut_global","m_extern"],true,4,0,0]]' ||
+  fail "--events mixed JSONL"
+
+# Cold --events writes testres/, second --events hits with zero links/starts.
+EV_COLD_CAS="$TMP_DIR/ev_cold_cas"
+mkdir -p "$EV_COLD_CAS"
+(
+  PION_CACHE_DIR="$EV_COLD_CAS"
+  export PION_CACHE_DIR
+  run_trace "$TMP_DIR/ev_c1.txt" --events "$TMP_DIR/ev_c1.jsonl" "$WS/core" || { cat "$TMP_DIR/ev_c1.txt" >&2; fail "--events cold"; }
+  expect_line "$TMP_DIR/ev_c1.txt" "[cas] testres=core hit=0 miss=2 impure=0" "--events cold"
+  run_trace "$TMP_DIR/ev_c2.txt" --events "$TMP_DIR/ev_c2.jsonl" "$WS/core" || { cat "$TMP_DIR/ev_c2.txt" >&2; fail "--events cold->warm"; }
+  expect_line "$TMP_DIR/ev_c2.txt" "[cas] testres=core hit=2 miss=0 impure=0" "--events cold->warm"
+  reject_line "$TMP_DIR/ev_c2.txt" '^\[test\] (bins built|run=)' "--events cold->warm linked or started a test binary"
+)
+python3 -S -c "$check_events_py" "$TMP_DIR/ev_c2.jsonl" '["core"]' 2 2 0 0 \
+  '[["run","core",[0,1],["core_fib","core_triple"],true,2,0,0]]' || fail "--events cold->warm JSONL"
+
+# Partial hit + failing test under --events: cached test replays, failure runs and is not cached.
+sed 's/fib(n - 1) + fib(n - 2)/fib(n - 1) + fib(n - 2) + 1/' "$TMP_DIR/core_lib.orig" > "$WS/core/lib.pion"
+before="$(n_entries)"
+if run_trace "$TMP_DIR/ev_fail.txt" --events "$TMP_DIR/ev_fail.jsonl" "$WS/core"; then
+  cat "$TMP_DIR/ev_fail.txt" >&2
+  fail "--events broken fib must fail"
+fi
+expect_line "$TMP_DIR/ev_fail.txt" "[cas] testres=core hit=1 miss=1 impure=0" "--events broken fib"
+[ "$(n_entries)" = "$before" ] || fail "--events failing test wrote a testres entry"
+python3 -S -c "$check_events_py" "$TMP_DIR/ev_fail.jsonl" '["core"]' 2 1 1 0 \
+  '[["run","core",[1],["core_triple"],true,1,0,0],["run","core",[0],["core_fib"],false,0,1,0]]' ||
+  fail "--events broken fib JSONL"
+cp "$TMP_DIR/core_lib.orig" "$WS/core/lib.pion"
 
 echo "=== [6/8] multi-round differential: testres vs --no-test-cache ==="
 cp "$WS/app/lib.pion" "$TMP_DIR/app_lib.orig"
