@@ -50,6 +50,7 @@ static const char *pion_test_tmpdir(void) {
 
 #include <arpa/inet.h>
 #include <assert.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
@@ -7155,6 +7156,66 @@ static void test_fs_lstat_kind(void) {
             unlink(p1); rmdir(p2); unlink(p3); unlink(p4); rmdir(ld);
         }
 #endif
+        /* pion_cli_list_dir_kinds: byte-order sorted, kinds, symlink-at-root followed,
+         * and POSIX DT_UNKNOWN -> fstatat(AT_SYMLINK_NOFOLLOW) fallback. */
+        {
+            char ld[640], pZ[700], pa[700], psub[700];
+            snprintf(ld, sizeof(ld), "%s/list_kinds_fast", croot);
+            snprintf(pZ, sizeof(pZ), "%s/Z.pion", ld);
+            snprintf(pa, sizeof(pa), "%s/a.pion", ld);
+            snprintf(psub, sizeof(psub), "%s/sub", ld);
+            assert(pion_fs_mkdir_excl(ld) == 0);
+            char *k0 = pion_cli_list_dir_kinds(ld);
+            assert(k0 && k0[0] == '\0');
+            free(k0);
+            f = fopen(pZ, "wb"); assert(f && fputs("x", f) >= 0); fclose(f);
+            f = fopen(pa, "wb"); assert(f && fputs("y", f) >= 0); fclose(f);
+            assert(pion_fs_mkdir_excl(psub) == 0);
+            char *ks = pion_cli_list_dir_kinds(ld);
+            assert(ks && strcmp(ks, "8:1\tZ.pion\n8:1\ta.pion\n5:2\tsub\n") == 0);
+            free(ks);
+            assert(!pion_cli_list_dir_kinds(pa) && !pion_cli_list_dir_kinds(miss) && !pion_cli_list_dir_kinds(""));
+#ifndef _WIN32
+            extern int32_t pion_cli_dirent_kind(int dfd, const char *name, int32_t d_type);
+            char pf[700], plf[700], pld[700], pbrk[700], ptab[700], plroot[700];
+            snprintf(pf, sizeof(pf), "%s/fifo", ld);
+            snprintf(plf, sizeof(plf), "%s/ln_file.pion", ld);
+            snprintf(pld, sizeof(pld), "%s/ln_dir.pion", ld);
+            snprintf(pbrk, sizeof(pbrk), "%s/broken.pion", ld);
+            snprintf(ptab, sizeof(ptab), "%s/t\tone\n", ld);
+            snprintf(plroot, sizeof(plroot), "%s/list_kinds_root_ln", croot);
+            assert(mkfifo(pf, 0600) == 0 && symlink("a.pion", plf) == 0 &&
+                   symlink("sub", pld) == 0 && symlink("no_such_target", pbrk) == 0 &&
+                   symlink(ld, plroot) == 0);
+            f = fopen(ptab, "wb"); assert(f && fputs("z", f) >= 0); fclose(f);
+            char *k2 = pion_cli_list_dir_kinds(plroot);
+            const char *want =
+                "8:1\tZ.pion\n8:1\ta.pion\n13:3\tbroken.pion\n6:4\tfifo\n"
+                "13:3\tln_dir.pion\n14:3\tln_file.pion\n5:2\tsub\n8:1\tt\tone\n\n";
+            assert(k2 && strcmp(k2, want) == 0);
+            free(k2);
+            int dfd = open(ld, O_RDONLY | O_DIRECTORY);
+            assert(dfd >= 0);
+#ifdef DT_UNKNOWN
+            assert(pion_cli_dirent_kind(dfd, "a.pion", DT_REG) == 1);
+            assert(pion_cli_dirent_kind(dfd, "sub", DT_DIR) == 2);
+            assert(pion_cli_dirent_kind(dfd, "ln_file.pion", DT_LNK) == 3);
+            assert(pion_cli_dirent_kind(dfd, "fifo", DT_FIFO) == 4);
+            assert(pion_cli_dirent_kind(dfd, "a.pion", DT_UNKNOWN) == 1);
+            assert(pion_cli_dirent_kind(dfd, "sub", DT_UNKNOWN) == 2);
+            assert(pion_cli_dirent_kind(dfd, "ln_file.pion", DT_UNKNOWN) == 3);
+            assert(pion_cli_dirent_kind(dfd, "broken.pion", DT_UNKNOWN) == 3);
+            assert(pion_cli_dirent_kind(dfd, "fifo", DT_UNKNOWN) == 4);
+            assert(pion_cli_dirent_kind(dfd, "missing_entry", DT_UNKNOWN) == -1);
+#else
+            assert(pion_cli_dirent_kind(dfd, "a.pion", -1) == 1);
+            assert(pion_cli_dirent_kind(dfd, "missing_entry", -1) == -1);
+#endif
+            close(dfd);
+            unlink(plroot); unlink(ptab); unlink(pbrk); unlink(pld); unlink(plf); unlink(pf);
+#endif
+            remove(pZ); remove(pa); pion_fs_rmdir(psub); pion_fs_rmdir(ld);
+        }
         assert(pion_cli_mem_contains("xinclude_str", 12, "include_") == 1);
         assert(pion_cli_mem_contains("a\0_include_", 11, "include_") == 1);
         assert(pion_cli_mem_contains("include_", 7, "include_") == 0);

@@ -450,6 +450,7 @@ char    *pion_cli_cas_list_bucket_nofollow(const char *cache_dir, const char *bu
 char    *pion_cli_cas_list_bucket_sizes_nofollow(const char *cache_dir, const char *bucket);
 char    *pion_cli_list_dir_exact(const char *path);
 char    *pion_cli_list_dir_stat(const char *dir, int64_t racy_ms);
+char    *pion_cli_list_dir_kinds(const char *dir);
 int32_t  pion_cli_mem_contains(const void *p, int64_t n, const char *needle);
 int32_t  pion_cli_mem_has_nul_sym(const void *p, int64_t n, const char *sym);
 int32_t  pion_cli_cas_unlink_in_bucket_nofollow(const char *cache_dir, const char *bucket, const char *name);
