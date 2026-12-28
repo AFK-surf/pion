@@ -10,8 +10,12 @@ let CK_LIB : String =
   #|pub extern "C" fn at(p : Ptr, cb : () -> Int) -> Unit
   #|pub extern "C" fn copen(cb : () -> Int) -> Ptr
   #|pub struct Handle { pub p : Ptr }
-  #|pub struct Bag { pub mut id : Int, pub kids : Array[Bag], pub ids : Array[Int] }
-  #|pub fn nb() -> Bag { Bag::{ id: 0, kids: [], ids: [] } }
+  #|pub struct Tag { pub mut n : Int }
+  #|pub struct Bag { pub mut id : Int, pub kids : Array[Bag], pub ids : Array[Int], pub tags : Array[Tag] }
+  #|pub fn nb() -> Bag { Bag::{ id: 0, kids: [], ids: [], tags: [] } }
+  #|impl Eq for Bag { fn equal(a : Bag, b : Bag) -> Bool { keep(fn() { a.id }); a.id == b.id } }
+  #|impl Eq for Tag { fn equal(a : Tag, b : Tag) -> Bool { let n = a.n; keep(fn() { n }); n == b.n } }
+  #|pub fn same[X : Eq](a : X, b : X) -> Bool { a == b }
   #|pub fn relay(b : Bag) -> Unit { keep(fn() { b.id }) }
   #|pub fn relay2(b : Bag) -> Unit { relay(b) }
   #|pub fn Bag::relay(self : Bag) -> Unit { keep(fn() { self.id }) }
@@ -74,7 +78,10 @@ fn ck_rows() -> Array[(String, Bool)] {
     ("b.relay()", true),
     ("ignore($second($nb(), b))", true),
     ("$gtake(1, b)", true),
+    ("1.take(b)", true),
     ("let d : dyn $Sk = 1; d.take(b)", true),
+    ("ignore(b == b)", true),
+    ("ignore($same(b, b))", true),
     // It gets an object that C may have.
     ("b.kids.push($mk())", true),
     ("let c = $mk2(); b.kids.push(c)", true),
@@ -91,6 +98,10 @@ fn ck_rows() -> Array[(String, Bool)] {
     ("own_n(b)", false),
     ("$tick(); b.id = 1", false),
     ("$gtake($Cln::{ n: 1 }, b)", false),
+    ("$Cln::{ n: 1 }.take(b)", false),
+    ("ignore(b.tags[0] == b.tags[0])", false),
+    ("ignore(b.tags != b.tags)", false),
+    ("ignore($same(b.tags[0], b.tags[0]))", false),
     ("b.kids.push($mkn())", false),
     ("b.kids.push($gmake($Cln::{ n: 1 }))", false),
     // C gets an object of the code itself.
@@ -237,36 +248,36 @@ test "C that gets a closure may keep it: the report names the calls and says wha
 }
 
 ///|
-test "C that gets a closure may keep it: a handle, trait methods and operators under a lock count whatever C gets" {
+test "C that gets a closure may keep it: the report for a call under a lock says what C must get instead" {
   let own =
-    #|impl Eq for Bag { fn equal(a : Bag, b : Bag) -> Bool { @; a.id == b.id } }
-    #|trait Look { fn look(self : Self, b : Bag) -> Unit }
-    #|impl Look for Int { fn look(self : Int, b : Bag) -> Unit { @; ignore(self + b.id) } }
-    #|fn data(h : Handle) -> Unit { @; ignore(h) }
-  for row in [("nb()", "ignore(b == b)", "Bag::equal"), ("nb()", "1.look(b)", "Int::look"), ("Handle::{ p: copen(fn() { 1 }) }", "data(b)", "data")] {
-    let (value, act, name) = row
-    let code = "#![allow_unsafe]\nfn t() -> Unit { let m = Mutex::new(" + value + "); m.with_lock(fn(b) { " + act + " }) }\n" + CK_LIB + "\n" + own
-    let (_, json, ds) = check_one(code.replace("@", "keep(fn() { 1 })"))
-    assert(ds.length() == 1 && ds[0].line == 2 && ds[0].message.contains("(via `" + name + " -> keep`)"), json)
-    assert(ds[0].fixit.contains("pass only that to the function that gives C a closure"), json)
-    // As the report says.
-    let (ok, text, _) = check_one(code.replace("@", "tick()"))
-    assert(ok, text)
+    #|fn shared(h : Handle) -> Unit { keep(fn() { ptr_addr(h.p).to_int() }) }
+    #|fn address(h : Handle) -> Unit { let n = ptr_addr(h.p).to_int(); keep(fn() { n }) }
+  let handle = "Handle::{ p: copen(fn() { 1 }) }"
+  for row in [("nb()", "ignore(b == b)", "Bag::equal"), ("nb()", "1.take(b)", "Int::take -> relay"), (handle, "shared(b)", "shared"), (handle, "address(b)", "")] {
+    let (value, act, by) = row
+    let (_, json, ds) = check_one("#![allow_unsafe]\nfn t() -> Unit { let m = Mutex::new(" + value + "); m.with_lock(fn(b) { " + act + " }) }\n" + CK_LIB + "\n" + own)
+    // A number is data, also where it is an address.
+    if by == "" { assert(ds.length() == 0, json); continue }
+    assert(ds.length() == 1 && ds[0].line == 2 && ds[0].fixit == MG_C_FIX, json)
+    assert(ds[0].message.ends_with("a C import taking a closure, which could keep it past the lock (via `" + by + " -> keep`)"), json)
   }
 }
 
 ///|
-test "C that gets a closure may keep it: a trait method that a generic function runs under a lock counts in every package" {
-  // C gets no object here, so only what counts whatever C gets can tell (`c_has:`). `SEEN` is state that cannot hold one.
+test "C that gets a closure may keep it: a trait method that a generic function runs under a lock is judged by what C gets, in every package" {
+  // C gets a closure over the object, or over a number of it. `SEEN` is state that cannot hold an object.
   let lib =
     #|#![allow_unsafe]
     #|extern "C" fn keep(cb : () -> Int) -> Unit
     #|pub struct Bag { pub mut id : Int, pub kids : Array[Bag] }
     #|pub fn nb() -> Bag { Bag::{ id: 0, kids: [] } }
-    #|impl Eq for Bag { pub fn equal(a : Bag, b : Bag) -> Bool { let n = a.id; SEEN; keep(fn() { n }); n == b.id } }
+    #|impl Eq for Bag { pub fn equal(a : Bag, b : Bag) -> Bool { SEEN; <<a.id>>; a.id == b.id } }
     #|pub trait Make { fn make(self : Self) -> Bag; fn note(self : Self, b : Bag) -> Unit }
-    #|impl Make for Bag { pub fn make(self : Bag) -> Bag { ignore(self); SEEN; keep(fn() { 1 }); nb() } pub fn note(self : Bag, b : Bag) -> Unit { self.id = b.id } }
-    #|impl Make for Int { pub fn make(self : Int) -> Bag { SEEN; keep(fn() { self }); nb() } pub fn note(self : Int, b : Bag) -> Unit { let n = self + b.id; SEEN; keep(fn() { n }) } }
+    #|impl Make for Bag { pub fn make(self : Bag) -> Bag { SEEN; <<self.id>>; nb() } pub fn note(self : Bag, b : Bag) -> Unit { self.id = b.id } }
+    #|impl Make for Int { pub fn make(self : Int) -> Bag { SEEN; keep(fn() { self }); nb() } pub fn note(self : Int, b : Bag) -> Unit { SEEN; <<self + b.id>> } }
+    #|pub struct Leaf { pub mut n : Int }
+    #|fn other(n : Int) -> Int { let l = Leaf::{ n }; keep(fn() { l.n }); n }
+    #|impl Eq for Leaf { pub fn equal(a : Leaf, b : Leaf) -> Bool { other(a.n) == b.n } }
   let own =
     #|pub fn same[T : Eq](m : Mutex[Array[T]]) -> Bool { m.with_lock(fn(v) { v[0] == v[1] }) }
     #|pub fn first[T : $Make](m : Mutex[Array[T]]) -> Int { m.with_lock(fn(v) { v[0].make().id }) }
@@ -282,38 +293,46 @@ test "C that gets a closure may keep it: a trait method that a generic function 
     #|pub fn told[T : dep::Make + Send](m : Mutex[dep::Bag], t : T) -> Unit { gen::told(m, t) }
   // A package with fewer functions that are not generic has no stub.
   let more = "\npub fn a() -> Int { 1 }\npub fn b() -> Int { 1 }\npub fn c() -> Int { 1 }\npub fn d() -> Int { 1 }\n"
-  for state in ["", "#thread_local let SEEN : Array[Int] = []\n"] {
-    let lib = lib.replace("SEEN;", if state == "" { "" } else { "SEEN.push(1);" }) + "\n" + state
-    let one = cu_check("dep", [("dep.pion", lib)], [])
-    let text = emit_pion_stub_ex_tc(one.pkg, one.tc, "", "")
-    assert_true(text.contains(MUT_GLOBAL_MARK + "cb:") && !text.contains("c_has:") && text.contains(MUT_GLOBAL_MARK + "tls:") == (state != ""), text)
-    let places = [("", "", lib + own.replace("$", ""), [])]
-    let using = "#![allow_unsafe]\nimport \"dep\"\n"
-    for stub in [false, true] {
-      let see = fn(cr : CheckedPackage, deps : Array[ImportedPkg]) -> ImportedPkg { if stub { cu_stub(cr, deps) } else { cu_import(cr) } }
-      let dep = see(one, [])
-      places.push(("dep::", "", using + own.replace("$", "dep::"), [dep]))
-      let gen = see(cu_check("gen", [("gen.pion", "import \"dep\"\n" + own.replace("$", "dep::") + more)], [dep]), [dep])
-      places.push(("dep::", "gen::", using + "import \"gen\"", [dep, gen]))
-      places.push(("dep::", "hop::", using + "import \"hop\"", [dep, gen, see(cu_check("hop", [("hop.pion", hop + more)], [dep, gen]), [dep, gen])]))
-    }
-    for place in places {
-      let (q, g, head, deps) = place
-      for row in [
-        ("ignore(@same(Mutex::new([$nb(), $nb()])))", "Bag::equal"),
-        ("ignore(@first(Mutex::new([$nb()])))", "Bag::make"),
-        ("@told(Mutex::new($nb()), 1)", "Int::note"),
-        // It gets nothing that is guarded, only `Send` data.
-        ("@more(Mutex::new($nb()), 1)", ""),
-      ] {
-        let (body, by) = row
-        let src = head + "\nfn f() -> Unit { " + body.replace("@", g).replace("$", q) + " }"
-        let ds = cu_check("app", [("app.pion", src)], deps).diagnostics
-        let json = state + q + body.replace("@", g) + "\n" + check_result_to_json(ds)
-        // A new object from a function that uses such state counts as part of it, in every package.
-        if by == "" { assert_true(ds.length() == (if state == "" { 0 } else { 1 }), json); continue }
-        assert_true(ds.length() == 1 && ds[0].code == "E_NOT_SEND" && ds[0].line == src.split("\n").length() && ds[0].message.contains("a C import taking a closure"), json)
-        assert_true(ds[0].message.ends_with(", which could keep it past the lock" + (if q == "" { " (via `" + by + " -> keep`)" } else { "" })), json)
+  for how in [("keep(fn() { ", " })", true), ("let n = ", "; keep(fn() { n })", false)] {
+    let (from, to, bad) = how
+    for state in ["", "#thread_local let SEEN : Array[Int] = []\n"] {
+      let lib = lib.replace("<<", from).replace(">>", to).replace("SEEN;", if state == "" { "" } else { "SEEN.push(1);" }) + "\n" + state
+      let one = cu_check("dep", [("dep.pion", lib)], [])
+      let text = emit_pion_stub_ex_tc(one.pkg, one.tc, "", "")
+      for mark in [("cb:-1:i:Bag::equal", true), ("c_has:i:Bag::equal", bad), ("cb:-1:i:Leaf::equal", false), ("c_has:i:Leaf::equal", true), ("tls:", state != "")] {
+        assert_true(text.contains(MUT_GLOBAL_MARK + mark.0) == mark.1, mark.0 + "\n" + text)
+      }
+      let places = [("", "", lib + own.replace("$", ""), [])]
+      let using = "#![allow_unsafe]\nimport \"dep\"\n"
+      for stub in [false, true] {
+        let see = fn(cr : CheckedPackage, deps : Array[ImportedPkg]) -> ImportedPkg { if stub { cu_stub(cr, deps) } else { cu_import(cr) } }
+        let dep = see(one, [])
+        places.push(("dep::", "", using + own.replace("$", "dep::"), [dep]))
+        let gen = see(cu_check("gen", [("gen.pion", "import \"dep\"\n" + own.replace("$", "dep::") + more)], [dep]), [dep])
+        places.push(("dep::", "gen::", using + "import \"gen\"", [dep, gen]))
+        places.push(("dep::", "hop::", using + "import \"hop\"", [dep, gen, see(cu_check("hop", [("hop.pion", hop + more)], [dep, gen]), [dep, gen])]))
+      }
+      for place in places {
+        let (q, g, head, deps) = place
+        for row in [
+          ("ignore(@same(Mutex::new([$nb(), $nb()])))", "Bag::equal"),
+          ("ignore(@first(Mutex::new([$nb()])))", "Bag::make"),
+          ("@told(Mutex::new($nb()), 1)", "Int::note"),
+          // It gets nothing that is guarded, only `Send` data.
+          ("@more(Mutex::new($nb()), 1)", ""),
+          // C gets an object there, but one that has nothing to do with those that are guarded.
+          ("ignore(@same(Mutex::new([$Leaf::{ n: 1 }, $Leaf::{ n: 1 }])))", "other"),
+        ] {
+          let (body, by) = row
+          let src = head + "\nfn f() -> Unit { " + body.replace("@", g).replace("$", q) + " }"
+          let ds = cu_check("app", [("app.pion", src)], deps).diagnostics
+          let json = state + q + body.replace("@", g) + "\n" + check_result_to_json(ds)
+          // A new object from a function that uses such state counts as part of it, in every package.
+          if by == "" { assert_true(ds.length() == (if state == "" { 0 } else { 1 }), json); continue }
+          if !bad || by == "other" { assert_true(ds.length() == 0, json); continue }
+          assert_true(ds.length() == 1 && ds[0].code == "E_NOT_SEND" && ds[0].line == src.split("\n").length() && ds[0].message.contains("a C import taking a closure"), json)
+          assert_true(ds[0].message.ends_with(", which could keep it past the lock" + (if q == "" { " (via `" + by + " -> keep`)" } else { "" })), json)
+        }
       }
     }
   }

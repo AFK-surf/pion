@@ -128,7 +128,7 @@ This spec is the **single source of truth** shared by `runtime/`, `vendor/qbe/`,
          What is in the private fields of a `struct` counts as one, since only functions that got one `Ptr` each can have put it there.
          Such a function also counts when its result gives, other than in a private field, a place for a `Ptr` (an `Array`, a `Map`, a `Channel`, a `mut` field) or a function that can be given one (`let k = dep::later(h.p); k(SLOT)`): the package may have a `Ptr` already.
          It counts when a type parameter has a bound, too, also one that only the result has (`fn get[T : Maker](p : Ptr) -> T`): the caller chose the code that it runs then.
-         What such a function does with a single `Ptr` is not noticed, though it counts where the body is inspected: it may follow that one to another, make a number of it (`ptr_addr`), write it into a `Bytes` (a top-level `let` of its package, or one that it is given), or write the address of that `Bytes` to where it points.
+         What such a function does with a single `Ptr` is not noticed, though it counts where the body is inspected: it may follow that one to another, make a number of it (`ptr_addr`), write it into a `Bytes` or an `Array[Int64]` that it is given, or write the address of one of these to where the `Ptr` points.
          Numbers and bytes that are read from the memory behind a `Ptr` (`ptr_read_i64`, `bytes_from_ptr`) count as numbers and bytes everywhere, also where they are an address.
          `Ptr`, function values, `dyn Trait`, an unconstrained type parameter, `Strong`, `Weak`, `Scope` and every type containing one of them can hold a `Ptr`; `World` cannot.
        - The result of a call is uniquely owned when the body only returns new values, for methods with a non-`Send` receiver, through `Result` and `Option` taken apart with `match`, `if let`, or `?`, and through functions that hand on such a result.
@@ -148,8 +148,9 @@ This spec is the **single source of truth** shared by `runtime/`, `vendor/qbe/`,
          A closure may also be given by the name of an immutable local (`let f = fn() { n }; on_key(f)`) or of a `move` parameter, which callers give nothing else (`fn listen(move f : () -> Unit) { on_key(f) }`).
          What a closure captures that comes from another parameter, a field, a call or a branch is not known, so such a call does count.
          A closure that captures a `let mut` variable gives C the variable itself, whatever its type is, and so does count (`let n = count; on_key(fn() { n })` gives C a copy).
-         Two kinds of function count whatever they give C: one that is given a handle, because the address in there is data too, and a trait method or an operator that is given part of a guarded value (`b == b`, with an `equal` that calls `on_key`), because its body is not looked at under the lock.
-         Either may leave the closure to a function that gets only `Send` data (`fn listen(id : Int) { on_key(fn() { id }) }`).
+         This is the same for every call under a lock, also of a trait method, of an operator (`b == b`, with an `equal` that calls `on_key`) and of a function that is given a handle.
+         A function that is given a handle which is not in a `Mutex` yet counts as keeping it when it gives C any closure, because the address in the handle is data too.
+         It may leave the closure to one that gets only `Send` data (`fn listen(id : Int) { on_key(fn() { id }) }`).
        - The error says where the value may be reachable from: the result, the parameter, the top-level `let` or the parameter of the C function, with the calls that lead to it.
        - **What the author of a handle type answers for**, since the compiler does not see into C: C does not keep the pointer for a callback or a thread of its own;
          it does not return the same object twice as if it were new;
@@ -162,6 +163,7 @@ This spec is the **single source of truth** shared by `runtime/`, `vendor/qbe/`,
        - **Known to be unsafe**, accepted today although two threads can end up with one object:
          a function that makes a buffer whose address C keeps, called with only new values, `Send` values or handles (`fn make() -> Bytes { let b = Bytes::new(8); ignore(c_keep(bytes_data_ptr(b))); b }` and then `Mutex::new(make())`);
          the address of a buffer kept in Pion data by such a function (`fn make() -> (Bytes, Ptr) { let b = Bytes::new(8); (b, bytes_data_ptr(b)) }`, then `let (b, p) = make()` and `Mutex::new(move b)` while `p` stays in use);
+         the address of a guarded object as a number, which is `Send` like any number, and so may leave the lock or get to C there (`m.with_lock(fn(v) { ptr_addr(array_data_ptr(v.a)) })`, `let at = ptr_addr(array_data_ptr(v.a)); on_key(fn() { at })`);
          and, more generally, a direct call of a function or method whose receiver and arguments are all new or `Send`, or of a free function given handles besides: its result counts as new without a look at its body.
      - **Mutable top-level `!Send` globals across threads**: accessing a mutable or escaping `!Send` top-level `let` binding from `spawn` — whether directly,
        through a helper function/method/trait `impl` (including custom `Eq` `==`/`!=` and omitted default-parameter expressions), via a top-level function value (`spawn(s, work)`),
