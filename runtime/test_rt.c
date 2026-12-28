@@ -11722,7 +11722,7 @@ static void test_large_vm_reclaim_and_mt(int argc, char **argv) {
         assert(delta_fp <= (24ULL << 20));
     }
     /* 5. Verify 4-slot best-fit (<=1.5x) hit, >1.5x miss, in-place realloc within
-     *    reused slot, 5th-slot LRU eviction, >16 MiB bypass, and pion_rt_trim() drain. */
+     *    reused slot, 5th-slot LRU eviction, >32 MiB mapping bypass, and pion_rt_trim() drain. */
     {
         pion_rt_trim();
         /* 4 MiB freed -> 3 MiB alloc reuses same 4 MiB slot (<=1.5x best-fit). */
@@ -11805,18 +11805,18 @@ static void test_large_vm_reclaim_and_mt(int argc, char **argv) {
         s16b->data[s16_len] = '\0';
         pion_rc_dec(s16b);
 
-        /* >PION_LVM_SLOT_MAX (16 MiB + 16 KiB payload rounds to 16 MiB + 32 KiB)
+        /* A 32 MiB payload with the size prefix exceeds the mapping limit and
          * must be unmapped immediately on free and never evict a cached slot. */
         pion_rt_trim();
         PionBytes *b16_pin = (PionBytes *)pion_bytes_new(16 * 1024 * 1024);
         uintptr_t p16_pin_addr = (uintptr_t)b16_pin->data;
         pion_rc_dec(b16_pin);
         assert(pion_test_apple_addr_mapped(p16_pin_addr) == 1);
-        PionBytes *b16_over = (PionBytes *)pion_bytes_new((16 * 1024 * 1024) + 16384);
-        uintptr_t p16_over_addr = (uintptr_t)b16_over->data;
-        b16_over->data[0] = 0x42;
-        pion_rc_dec(b16_over);
-        assert(pion_test_apple_addr_mapped(p16_over_addr) == 0);
+        PionBytes *b32_over = (PionBytes *)pion_bytes_new(32 * 1024 * 1024);
+        uintptr_t p32_over_addr = (uintptr_t)b32_over->data;
+        b32_over->data[0] = 0x42;
+        pion_rc_dec(b32_over);
+        assert(pion_test_apple_addr_mapped(p32_over_addr) == 0);
         for (int i = 0; i < 3; i++) {
             PionBytes *filler = (PionBytes *)pion_bytes_new((int64_t)(i + 1) * (1024 * 1024));
             pion_rc_dec(filler);
@@ -13599,7 +13599,7 @@ static void live_stats_mt_worker(void *arg) {
         live_stats(st);
         assert(st[10] >= 4096 && st[12] >= 0);
 #if PION_TEST_LS_LVM
-        assert(st[11] >= 300000);
+        assert(st[11] >= 300000 && st[12] <= 64 * 1024 * 1024);
 #endif
         pion_rc_dec(l);
         pion_rc_dec(m);
@@ -13698,14 +13698,41 @@ static void test_allocator_live_and_large_stats(void) {
     live_stats(st1);
     assert(st1[11] == st0[11] && st1[12] == 0);
 
-    /* 3. Over PION_LVM_SLOT_MAX (16 MiB + 16 KiB): unmapped at once, never cached. */
-    PionBytes *huge = (PionBytes *)pion_bytes_new(20 * 1024 * 1024);
-    huge->data[20 * 1024 * 1024 - 1] = 1;
+    /* 3. A 32 MiB payload plus its prefix is too large to cache. */
+    const int64_t mib = 1024 * 1024;
+    PionBytes *huge = (PionBytes *)pion_bytes_new(32 * mib);
+    huge->data[32 * mib - 1] = 1;
     live_stats(st1);
-    assert(st1[11] - st0[11] == lvm_mapped(20 * 1024 * 1024));
+    assert(st1[11] - st0[11] == lvm_mapped(32 * mib));
     pion_rc_dec(huge);
     live_stats(st2);
     assert(st2[11] == st0[11] && st2[12] == 0);
+
+    /* Two 4K frames fit together. Inserting the second must evict both
+     * smaller blocks even though the fourth slot is still empty. */
+    const int64_t frame = 3840 * 2160 * 4;
+    void *older = pion_bytes_new(4 * mib);
+    void *newer = pion_bytes_new(8 * mib);
+    PionBytes *first = (PionBytes *)pion_bytes_new(frame);
+    PionBytes *last = (PionBytes *)pion_bytes_new(frame);
+    uintptr_t addr = (uintptr_t)last->data;
+    last->data[0] = last->data[frame - 1] = 0xab;
+    pion_rc_dec(older);
+    pion_rc_dec(newer);
+    pion_rc_dec(first);
+    live_stats(st1);
+    assert(st1[12] == lvm_mapped(4 * mib) + lvm_mapped(8 * mib) + lvm_mapped(frame));
+    pion_rc_dec(last);
+    live_stats(st2);
+    assert(st2[11] == st0[11] && st2[12] == 2 * lvm_mapped(frame) && st2[12] <= 64 * mib);
+    PionBytes *hit = (PionBytes *)pion_bytes_new(frame);
+    assert((uintptr_t)hit->data == addr && hit->data[0] == 0 && hit->data[frame - 1] == 0);
+    live_stats(st3);
+    assert(st3[12] == lvm_mapped(frame) && st3[11] - st0[11] == st3[12]);
+    pion_rc_dec(hit);
+    pion_rt_trim();
+    live_stats(st1);
+    assert(st1[11] == st0[11] && st1[12] == 0);
 #else
     /* Slab without large-VM (Windows): medium counters run, large ones stay 0. */
     void *nolvm = pion_bytes_new(512 * 1024);
@@ -13742,7 +13769,7 @@ static void test_allocator_live_and_large_stats(void) {
     assert(st1[10] == st0[10] && st1[11] == st0[11] && st1[12] == 0);
     pion_rt_allocator_stats(big1, 15);
     assert(big1[14] == big0[14]);
-    printf("[PASS] allocator_live_and_large_stats (medium live/cached, large live/cached/reuse/trim%s, >16 MiB uncached, 4-thread churn)\n",
+    printf("[PASS] allocator_live_and_large_stats (medium live/cached, large live/cached/reuse/trim%s, 4K reuse, 64 MiB cap, 4-thread churn)\n",
 #if defined(__linux__) && !defined(PION_TEST_HAS_SAN)
            " + RSS"
 #else
