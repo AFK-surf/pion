@@ -711,9 +711,12 @@ fn lb_expr_ty(b : LB, e : Expr) -> Ty {
 
 ///|
 fn lb_refine_empty_init(v : LExpr, want : Ty) -> LExpr {
-  if ty_has_unresolved(want) {
+  let unres0 = ty_has_unresolved(want)
+  if unres0 && !ty_has_dyn(want) {
     return v
   }
+  let want = if unres0 && ty_has_dyn(want) { ty_fill_unresolved(want, l_expr_ty(v)) } else { want }
+  let unres = if unres0 { ty_has_unresolved(want) } else { false }
   match want {
     TDynTrait(tname) =>
       match l_expr_ty(v) {
@@ -723,11 +726,11 @@ fn lb_refine_empty_init(v : LExpr, want : Ty) -> LExpr {
     _ => ()
   }
   match v {
-    LArrayLit(es, vt) if es.length() == 0 && ty_has_unresolved(vt) =>
-      LArrayLit(es, want)
+    LArrayLit(es, vt) if es.length() == 0 =>
+      if !unres && ty_has_unresolved(vt) { LArrayLit(es, want) } else { v }
     LArrayLit(es, vt) =>
       match want {
-        TArray(et) | TFixedArray(et) | TImmArray(et) if ty_has_unresolved(vt) || ty_has_dyn(et) => {
+        TArray(et) | TFixedArray(et) | TImmArray(et) if (!unres && ty_has_unresolved(vt)) || ty_has_dyn(et) => {
           let out : Array[LExpr] = []
           for elem in es { out.push(lb_refine_empty_init(elem, et)) }
           LArrayLit(out, want)
@@ -747,6 +750,7 @@ fn lb_refine_empty_init(v : LExpr, want : Ty) -> LExpr {
       f == "Pion.Array.make" ||
       f == "Pion.FixedArray.make" ||
       f == "Pion.ImmArray.make") &&
+      !unres &&
       ty_has_unresolved(vt) =>
       if args.length() == 2 &&
         (f == "Pion.Array.make" || f == "Pion.FixedArray.make" || f == "Pion.ImmArray.make") {
@@ -759,11 +763,11 @@ fn lb_refine_empty_init(v : LExpr, want : Ty) -> LExpr {
       } else {
         LPure(f, args, want)
       }
-    LCtor(ek, c, args, vt) if ek == "Option" && c == "None" && args.length() == 0 && ty_has_unresolved(vt) =>
+    LCtor(ek, c, args, vt) if ek == "Option" && c == "None" && args.length() == 0 && !unres && ty_has_unresolved(vt) =>
       LCtor(ek, c, args, want)
     LCtor(ek, c, args, vt) if ek == "Option" && c == "Some" && args.length() == 1 =>
       match want {
-        TOption(inner) if ty_has_unresolved(vt) || ty_has_dyn(inner) =>
+        TOption(inner) if (!unres && ty_has_unresolved(vt)) || ty_has_dyn(inner) =>
           LCtor(ek, c, [lb_refine_empty_init(args[0], inner)], want)
         _ => v
       }
@@ -771,7 +775,7 @@ fn lb_refine_empty_init(v : LExpr, want : Ty) -> LExpr {
       match want {
         TResult(ok_t, err_t) => {
           let at = if c == "Ok" { ok_t } else { err_t }
-          if ty_has_unresolved(vt) || ty_has_dyn(at) {
+          if (!unres && ty_has_unresolved(vt)) || ty_has_dyn(at) {
             LCtor(ek, c, [lb_refine_empty_init(args[0], at)], want)
           } else {
             v
@@ -781,7 +785,7 @@ fn lb_refine_empty_init(v : LExpr, want : Ty) -> LExpr {
       }
     LTuple(es, vt) =>
       match want {
-        TTuple(ws) if ws.length() == es.length() && (ty_has_unresolved(vt) || ty_has_dyn(want)) => {
+        TTuple(ws) if ws.length() == es.length() && ((!unres && ty_has_unresolved(vt)) || ty_has_dyn(want)) => {
           let out : Array[LExpr] = []
           let mut i = 0
           while i < es.length() {
@@ -792,7 +796,7 @@ fn lb_refine_empty_init(v : LExpr, want : Ty) -> LExpr {
         }
         _ => v
       }
-    LIte(c, t, el, vt) if ty_has_unresolved(vt) || ty_has_dyn(want) =>
+    LIte(c, t, el, vt) if (!unres && ty_has_unresolved(vt)) || ty_has_dyn(want) =>
       LIte(c, lb_refine_empty_init(t, want), lb_refine_empty_init(el, want), want)
     _ => v
   }
@@ -1877,10 +1881,12 @@ fn lb_expr(b : LB, e : Expr) -> LExpr {
     }
     EStructLit(_, base, fields, sp) => lb_struct_lit(b, base, fields, e, sp)
     ETuple(es, _) => {
+      let ety = lb_expr_ty(b, e)
       let vs = lb_exprs(b, es)
       let tys : Array[Ty] = []
       for v in vs { tys.push(l_expr_ty(v)) }
-      LTuple(vs, TTuple(tys))
+      let raw = LTuple(vs, TTuple(tys))
+      if ty_has_dyn(ety) { lb_refine_empty_init(raw, ety) } else { raw }
     }
     EBlock(stmts, _) => {
       let ty = lb_expr_ty(b, e)
@@ -3790,6 +3796,16 @@ fn lb_call(b : LB, e : Expr) -> LExpr {
           }
           if rt_bname != "" {
             let vs = lb_exprs(b, raw_args)
+            if rt_bname == "Pion.BlackBox" && vs.length() == 1 {
+              vs[0] = lb_refine_empty_init(vs[0], ty)
+            } else if rt_bname == "Pion.PhysicalEqual" && vs.length() == 2 {
+              let eq_ty = match tc_let_infer_get(b.tc, sp, LI_TAG_EQ_OP) {
+                Some(t) => lb_ty_of(b, t)
+                None => l_expr_ty(vs[0])
+              }
+              vs[0] = lb_refine_empty_init(vs[0], eq_ty)
+              vs[1] = lb_refine_empty_init(vs[1], eq_ty)
+            }
             let args : Array[LArg] = []
             // World builtins called without their `World` take the enclosing one.
             if drv_l_starts_with(rt_bname, "Pion.World.") && !(vs.length() > 0 && l_expr_ty(vs[0]) is TWorld) {
