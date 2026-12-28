@@ -4017,3 +4017,264 @@ test "cstub link.dep flags order ignores unrelated dev_deps and caller order" {
   assert_eq(ho_no_dev_leak, false)
   assert_eq(f_no_dev_leak, ["-DVAL=2"])
 }
+
+///|
+test "cstub: std/ioerr include path relocates across toolchain dirs" (w : World) {
+  nl_test_with_env(w, ["PION_CACHE_DIR", "PION_NO_PREBUILT_STD_C", "PION_SRC"], [], fn() {
+    let d = cas_batch_test_dir(w)
+    let fail = fn(msg : String) -> Unit {
+      drv_rm_rf(w, d)
+      panic(msg)
+    }
+    let cas = d + "/cas"
+    let tc1 = d + "/pion-toolchain-rev-alpha"
+    let tc2 = d + "/pion-toolchain-rev-beta"
+    let _ = fs_mkdir_p(w, cas)
+    drv_setenv("PION_CACHE_DIR", cas)
+    drv_setenv("PION_NO_PREBUILT_STD_C", "1")
+    let rt_h = "#ifndef PION_RT_H\n#define PION_RT_H\nstatic inline int pion_rt_test_ok(void) { return 7; }\n#endif\n"
+    let io_h = "#ifndef PION_IOERR_H\n#define PION_IOERR_H\n#define PION_IOERR_MAGIC 35\nstatic inline const char *pion_ioerr_file(void) { return __FILE__; }\n#endif\n"
+    let stub_c = "#include \"pion_rt.h\"\n#include \"pion_ioerr.h\"\nint pion_os_stub_val(void) { return pion_rt_test_ok() + PION_IOERR_MAGIC; }\nconst char *pion_os_stub_ioerr_file(void) { return pion_ioerr_file(); }\n"
+    let mk_tc = fn(tc : String) -> (PkgNodeInput, String, String) {
+      let rt_dir = tc + "/share/pion/runtime"
+      let io_dir = tc + "/share/pion/std/ioerr/csrc"
+      let os_dir = tc + "/share/pion/std/os"
+      let _ = fs_mkdir_p(w, rt_dir)
+      let _ = fs_mkdir_p(w, io_dir)
+      let _ = fs_mkdir_p(w, os_dir + "/csrc")
+      let _ = fs_write(w, rt_dir + "/pion_rt.h", rt_h)
+      let _ = fs_write(w, io_dir + "/pion_ioerr.h", io_h)
+      let _ = fs_write(w, os_dir + "/csrc/stub.c", stub_c)
+      let rt_lib = rt_dir + "/libpionrt.a"
+      let _ = fs_write(w, rt_lib, "")
+      let spec = LinkSpec::{
+        ..link_spec_empty(),
+        c_sources: ["csrc/stub.c"],
+        cc_flags: ["-I../ioerr/csrc"],
+      }
+      let base = pkg_node_input_new("os", os_dir, [], [], [])
+      let node = PkgNodeInput::{
+        ..base,
+        declared_name: "os",
+        source_id: "std|os",
+        link_common: spec,
+      }
+      (node, rt_lib, io_dir)
+    }
+    let (node1, rt_lib1, io_dir1) = mk_tc(tc1)
+    let (node2, rt_lib2, io_dir2) = mk_tc(tc2)
+    let tgt = drv_host_native_target(w)
+    let pin = drv_cas_pin_open(w, cas)
+    let ver_cache : Map[String, String] = Map([])
+    let fmemo : Map[String, String] = Map([])
+    let amemo : Map[String, Bool] = Map([])
+    let plan1 = match drv_plan_ws_c_sources(w, [node1], [0], tgt, "", false, false, false, rt_lib1, cas, false, ver_cache, fmemo, amemo, pin) {
+      Ok(p) => p
+      Err(e) => {
+        drv_cas_pin_close(w, pin)
+        fail("tc1 plan failed: " + e)
+        panic("unreachable")
+      }
+    }
+    if plan1.misses.length() != 1 {
+      drv_cas_pin_close(w, pin)
+      fail("expected 1 cold miss for tc1, got " + plan1.misses.length().to_string())
+    }
+    let m1 = plan1.misses[0]
+    if drv_find_substr(m1.compile_base_key, tc1, 0) >= 0 {
+      drv_cas_pin_close(w, pin)
+      fail("base_key leaked tc1 path")
+    }
+    let norm_io1 = drv_strip_trailing_slash(drv_cstub_norm_seps(io_dir1))
+    let mut saw_io_map = false
+    let mut inc_io_count = 0
+    for a in m1.argv {
+      if a == "-ffile-prefix-map=" + norm_io1 + "=__pion_ioerr__" ||
+      a == "/clang:-ffile-prefix-map=" + norm_io1 + "=__pion_ioerr__" {
+        saw_io_map = true
+      }
+      if a == "-I" + norm_io1 {
+        inc_io_count = inc_io_count + 1
+      }
+    }
+    if !saw_io_map || inc_io_count != 1 {
+      drv_cas_pin_close(w, pin)
+      fail("unexpected tc1 ioerr flags: map=" + saw_io_map.to_string() + " inc=" + inc_io_count.to_string())
+    }
+    match drv_exec_ws_c_sources(w, plan1, 1) {
+      Ok(_) => ()
+      Err(e) => {
+        drv_cas_pin_close(w, pin)
+        fail("tc1 compile failed: " + e)
+      }
+    }
+    let objs1 : Array[String] = []
+    let keys1 : Array[String] = []
+    let nk1 : Array[String] = []
+    let ns1 : Array[Int64] = []
+    match drv_finish_ws_c_sources(w, plan1, cas, false, objs1, keys1, nk1, ns1, pin) {
+      Ok(_) => ()
+      Err(e) => {
+        drv_cas_pin_close(w, pin)
+        fail("tc1 finish failed: " + e)
+      }
+    }
+    if keys1.length() != 1 || keys1[0].length() == 0 {
+      drv_cas_pin_close(w, pin)
+      fail("tc1 did not publish cstub object")
+    }
+    let deps_path = cas + "/obj/" + drv_cstub_dep_key(m1.compile_base_key, m1.compile_key_src) + ".deps"
+    let deps_txt = match fs_read(w, deps_path) {
+      Ok(t) => t
+      Err(_) => {
+        drv_cas_pin_close(w, pin)
+        fail("missing .deps manifest: " + deps_path)
+        ""
+      }
+    }
+    if !drv_starts_with(deps_txt, "v5\nscope:reloc\n") ||
+    drv_find_substr(deps_txt, "\n__pion_ioerr__/pion_ioerr.h\n", 0) < 0 ||
+    drv_find_substr(deps_txt, "\n__pion_rt_0__/pion_rt.h\n", 0) < 0 ||
+    drv_find_substr(deps_txt, tc1, 0) >= 0 {
+      drv_cas_pin_close(w, pin)
+      fail("unexpected .deps manifest:\n" + deps_txt)
+    }
+    let obj_bytes = match fs_read_bytes(w, objs1[0]) {
+      Ok(b) => b
+      Err(_) => {
+        drv_cas_pin_close(w, pin)
+        fail("failed to read compiled object: " + objs1[0])
+        "".to_bytes()
+      }
+    }
+    let tc1_b = tc1.to_bytes()
+    let io_tok_b = "__pion_ioerr__/pion_ioerr.h".to_bytes()
+    if simd_find_bytes(obj_bytes, 0, obj_bytes.length(), tc1_b) >= 0 {
+      drv_cas_pin_close(w, pin)
+      fail("compiled object leaked tc1 path")
+    }
+    if simd_find_bytes(obj_bytes, 0, obj_bytes.length(), io_tok_b) < 0 {
+      drv_cas_pin_close(w, pin)
+      fail("compiled object did not remap pion_ioerr.h __FILE__ to __pion_ioerr__")
+    }
+    // Remove tc1 completely before checking tc2 hit.
+    drv_rm_rf(w, tc1)
+    let fmemo2 : Map[String, String] = Map([])
+    let amemo2 : Map[String, Bool] = Map([])
+    let plan2 = match drv_plan_ws_c_sources(w, [node2], [0], tgt, "", false, false, false, rt_lib2, cas, false, ver_cache, fmemo2, amemo2, pin) {
+      Ok(p) => p
+      Err(e) => {
+        drv_cas_pin_close(w, pin)
+        fail("tc2 plan failed: " + e)
+        panic("unreachable")
+      }
+    }
+    if plan2.misses.length() != 0 || plan2.slot_keys.length() != 1 || plan2.slot_keys[0] != keys1[0] {
+      drv_cas_pin_close(w, pin)
+      fail("expected tc2 CAS HIT matching tc1 final_key, misses=" + plan2.misses.length().to_string())
+    }
+    // Verify base_key parity explicitly and that changing pion_ioerr.h triggers MISS.
+    let kcf2 = drv_cstub_key_cc_flags(w, node2.dir, "./csrc/stub.c", plan2.rt_inc_dirs, ["-I" + io_dir2])
+    assert_eq(kcf2, ["-I__pion_ioerr__"])
+    let _ = fs_write(w, io_dir2 + "/pion_ioerr.h", io_h + "\n#define PION_IOERR_CHANGED 1\n")
+    let fmemo3 : Map[String, String] = Map([])
+    let amemo3 : Map[String, Bool] = Map([])
+    let plan3 = match drv_plan_ws_c_sources(w, [node2], [0], tgt, "", false, false, false, rt_lib2, cas, false, ver_cache, fmemo3, amemo3, pin) {
+      Ok(p) => p
+      Err(e) => {
+        drv_cas_pin_close(w, pin)
+        fail("tc2 modified plan failed: " + e)
+        panic("unreachable")
+      }
+    }
+    drv_cas_pin_close(w, pin)
+    let misses3 = plan3.misses.length()
+    drv_rm_rf(w, d)
+    if misses3 != 1 {
+      panic("expected MISS after modifying tc2 pion_ioerr.h, got " + misses3.to_string())
+    }
+  })
+}
+
+///|
+test "cstub: __pion_ioerr__ fail-closed, non-pollution, and Windows drive paths" (w : World) {
+  let d = cas_batch_test_dir(w)
+  let tc = d + "/tc"
+  let rt = tc + "/share/pion/runtime"
+  let io_pkg = tc + "/share/pion/std/ioerr"
+  let io_dir = io_pkg + "/csrc"
+  let os_pkg = tc + "/share/pion/std/os"
+  let user_pkg = d + "/user_pkg"
+  let out_dir = d + "/outside"
+  for p in [rt, io_dir, os_pkg, user_pkg, out_dir] {
+    let _ = fs_mkdir_p(w, p)
+  }
+  let _ = fs_write(w, rt + "/pion_rt.h", "/* rt */\n")
+  let _ = fs_write(w, io_dir + "/pion_ioerr.h", "/* ioerr */\n")
+  let _ = fs_write(w, out_dir + "/secret.h", "/* secret */\n")
+  let has_sym = fs_symlink(w, out_dir + "/secret.h", io_dir + "/escape.h")
+  let norm_io = drv_strip_trailing_slash(drv_cstub_norm_seps(io_dir))
+  assert_eq(drv_cstub_ioerr_dir(w, os_pkg, [rt]), Some(norm_io))
+  assert_eq(drv_cstub_ioerr_dir(w, "", [rt]), None)
+  assert_eq(drv_cstub_expand_dep_path(w, os_pkg, [rt], "__pion_ioerr__"), Some(norm_io))
+  assert_eq(drv_cstub_expand_dep_path(w, os_pkg, [rt], "__pion_ioerr__/pion_ioerr.h"), Some(norm_io + "/pion_ioerr.h"))
+  assert_eq(drv_cstub_expand_dep_path(w, os_pkg, [rt], "__pion_ioerr__\\pion_ioerr.h"), Some(norm_io + "/pion_ioerr.h"))
+  assert_eq(drv_cstub_expand_dep_path(w, os_pkg, [rt], "__pion_ioerr__/../secret.h"), None)
+  assert_eq(drv_cstub_expand_dep_path(w, os_pkg, [rt], "__pion_ioerr__\\..\\secret.h"), None)
+  assert_eq(drv_cstub_expand_dep_path(w, os_pkg, [rt], "__pion_ioerr__/"), None)
+  assert_eq(drv_cstub_expand_dep_path(w, os_pkg, [rt], "__pion_ioerr__foo"), None)
+  assert_eq(drv_cstub_expand_dep_path(w, os_pkg, [rt], norm_io + "/../secret.h"), None)
+  assert_eq(drv_cstub_expand_dep_path(w, "", [rt], "__pion_ioerr__/pion_ioerr.h"), None)
+  let (kp_ok, bad_ok) = drv_cstub_key_path_checked(w, os_pkg, [rt], norm_io + "/pion_ioerr.h")
+  assert_eq(kp_ok, "__pion_ioerr__/pion_ioerr.h")
+  assert_eq(bad_ok, false)
+  let (_, bad_dd) = drv_cstub_key_path_checked(w, os_pkg, [rt], norm_io + "/../secret.h")
+  assert_eq(bad_dd, true)
+  let (kp_self, bad_self) = drv_cstub_key_path_checked(w, io_pkg, [rt], norm_io + "/pion_ioerr.h")
+  assert_eq(kp_self, "./csrc/pion_ioerr.h")
+  assert_eq(bad_self, false)
+  if has_sym {
+    assert_eq(drv_cstub_expand_dep_path(w, os_pkg, [rt], "__pion_ioerr__/escape.h"), None)
+    assert_eq(drv_cstub_expand_dep_path(w, os_pkg, [rt], norm_io + "/escape.h"), None)
+    let (_, bad_sym) = drv_cstub_key_path_checked(w, os_pkg, [rt], norm_io + "/escape.h")
+    assert_eq(bad_sym, true)
+    // Symlinked toolchain root (e.g. macOS /var -> /private/var): lexical map_root
+    // with canonical rt_inc_dirs must still resolve the lexical ../ioerr/csrc sibling.
+    let sym_tc = d + "/sym_tc"
+    if fs_symlink(w, tc, sym_tc) {
+      let sym_os = sym_tc + "/share/pion/std/os"
+      let sym_io = drv_strip_trailing_slash(drv_cstub_norm_seps(sym_tc + "/share/pion/std/ioerr/csrc"))
+      let canon_rt = match drv_cstub_realpath_strict(rt) { Some(v) => v, None => rt }
+      assert_eq(drv_cstub_ioerr_dir(w, sym_os, [canon_rt]), Some(sym_io))
+      assert_eq(drv_cstub_key_cc_flags(w, sym_os, "./csrc/a.c", [canon_rt], ["-I" + sym_io]), ["-I__pion_ioerr__"])
+      let (kp_s, bad_s) = drv_cstub_key_path_checked(w, sym_os, [canon_rt], sym_io + "/pion_ioerr.h")
+      assert_eq(kp_s, "__pion_ioerr__/pion_ioerr.h")
+      assert_eq(bad_s, false)
+      let sym_argv : Array[String] = []
+      drv_cstub_append_rt_prefix_maps_and_incs(w, sym_argv, "clang", sym_os, [canon_rt])
+      assert_true(drv_str_arr_contains(sym_argv, "-ffile-prefix-map=" + sym_io + "=__pion_ioerr__"), "missing symlinked ioerr prefix map")
+      assert_true(!drv_str_arr_contains(sym_argv, "-I" + sym_io), "symlinked argv must not include -I<sym_io>")
+    }
+  }
+  assert_eq(drv_cstub_key_cc_flags(w, os_pkg, "./csrc/a.c", [rt], ["-I" + norm_io, "-I", norm_io]), ["-I__pion_ioerr__", "-I", "__pion_ioerr__"])
+  // Normal user packages must get prefix-map only, never `-I<ioerr_dir>`.
+  let user_argv : Array[String] = []
+  drv_cstub_append_rt_prefix_maps_and_incs(w, user_argv, "clang", user_pkg, [rt])
+  assert_true(drv_str_arr_contains(user_argv, "-ffile-prefix-map=" + norm_io + "=__pion_ioerr__"), "missing user ioerr prefix map")
+  assert_true(!drv_str_arr_contains(user_argv, "-I" + norm_io), "user argv must not include -I<ioerr_dir>")
+  // std/ioerr itself is already covered by map_root=.
+  let self_argv : Array[String] = []
+  drv_cstub_append_rt_prefix_maps_and_incs(w, self_argv, "clang", io_pkg, [rt])
+  assert_true(!drv_str_arr_contains(self_argv, "-ffile-prefix-map=" + norm_io + "=__pion_ioerr__"), "redundant self ioerr prefix map")
+  assert_true(!drv_str_arr_contains(self_argv, "-I" + norm_io), "self argv must not include -I<ioerr_dir>")
+  // Windows-style drive paths normalize cleanly through drv_resolve_cc_flag.
+  let w1 = drv_resolve_cc_flag("D:\\a\\_temp\\tc1\\share\\pion\\std\\os", "-I../ioerr/csrc")
+  let w2 = drv_resolve_cc_flag("D:\\a\\_temp\\tc2\\share\\pion\\std\\os", "-I..\\ioerr\\csrc")
+  assert_eq(w1, "-ID:/a/_temp/tc1/share/pion/std/ioerr/csrc")
+  assert_eq(w2, "-ID:/a/_temp/tc2/share/pion/std/ioerr/csrc")
+  assert_true(drv_find_substr(w1, "\\", 0) < 0 && drv_find_substr(w1, "..", 0) < 0, "w1 must have no backslash or ..")
+  drv_rm_rf(w, d)
+  if has_sym == false && (unsafe { c_cli_is_windows() }) == 0 {
+    panic("expected fs_symlink to succeed on POSIX")
+  }
+}

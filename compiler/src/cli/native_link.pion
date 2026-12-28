@@ -896,11 +896,27 @@ fn drv_cstub_try_match_root(
 }
 
 ///|
-/// Relativizes `p` against `map_root` (`./...`) or a mappable `rt_inc_dirs[i]`
-/// containing `pion_rt.h` (`__pion_rt_<i>__/...`). External/system paths stay
-/// absolute with `unsafe = false`. Paths under `map_root`/`rt_inc_dirs[i]` that
-/// contain `..` or escape via symlink return `(pn, true)` so the manifest is
-/// kept non-relocatable (`scope:<src_path>`).
+fn drv_cstub_ioerr_dir(world : World, map_root : String, rt_inc_dirs : Array[String]) -> Option[String] {
+  for rt_dir in rt_inc_dirs {
+    if !drv_cstub_rt_mappable(world, map_root, rt_dir) { continue }
+    let d = drv_strip_trailing_slash(drv_cstub_norm_seps(drv_resolve_rel_path(drv_cstub_rt_dir_abs(world, rt_dir), "../std/ioerr/csrc")))
+    if d == "" || drv_cstub_has_dotdot_any_sep(d) || !fs_exists(world, drv_join_path(d, "pion_ioerr.h")) { continue }
+    let pd = drv_strip_trailing_slash(drv_cstub_norm_seps(drv_resolve_rel_path(map_root, "../ioerr/csrc")))
+    if pd != "" && !drv_cstub_has_dotdot_any_sep(pd) {
+      if (drv_cstub_realpath_strict(d), drv_cstub_realpath_strict(pd)) is (Some(dc), Some(pc)) && drv_cstub_path_eq(pc, dc) { return Some(pd) }
+    }
+    return Some(d)
+  }
+  None
+}
+
+///|
+/// Relativizes `p` against `map_root` (`./...`), a mappable `rt_inc_dirs[i]`
+/// containing `pion_rt.h` (`__pion_rt_<i>__/...`), or its sibling
+/// `../std/ioerr/csrc` containing `pion_ioerr.h` (`__pion_ioerr__/...`).
+/// External/system paths stay absolute with `unsafe = false`. Paths under a
+/// mapped root that contain `..` or escape via symlink return `(pn, true)` so
+/// the manifest is kept non-relocatable (`scope:<src_path>`).
 fn drv_cstub_key_path_checked(
   world : World,
   map_root : String,
@@ -915,17 +931,15 @@ fn drv_cstub_key_path_checked(
   if m_pkg {
     return (pkg_out, pkg_bad)
   }
-  let mut ri = 0
-  while ri < rt_inc_dirs.length() {
+  for ri in 0..<rt_inc_dirs.length() {
     if drv_cstub_rt_mappable(world, map_root, rt_inc_dirs[ri]) {
-      let rt_abs = drv_cstub_rt_dir_abs(world, rt_inc_dirs[ri])
-      let tok = "__pion_rt_" + ri.to_string() + "__"
-      let (m_rt, rt_out, rt_bad) = drv_cstub_try_match_root(world, pn, rt_abs, tok)
-      if m_rt {
-        return (rt_out, rt_bad)
-      }
+      let (m_rt, rt_out, rt_bad) = drv_cstub_try_match_root(world, pn, drv_cstub_rt_dir_abs(world, rt_inc_dirs[ri]), "__pion_rt_" + ri.to_string() + "__")
+      if m_rt { return (rt_out, rt_bad) }
     }
-    ri = ri + 1
+  }
+  if drv_cstub_ioerr_dir(world, map_root, rt_inc_dirs) is Some(id) {
+    let (m_io, io_out, io_bad) = drv_cstub_try_match_root(world, pn, id, "__pion_ioerr__")
+    if m_io { return (io_out, io_bad) }
   }
   (pn, false)
 }
@@ -1025,33 +1039,23 @@ fn drv_cstub_append_rt_prefix_maps_and_incs(
   if map_root != "" {
     argv.push(prefix + "-ffile-prefix-map=" + map_root + "=.")
     let mr = drv_strip_trailing_slash(drv_cstub_norm_seps(map_root))
-    let mut ri = 0
-    while ri < rt_inc_dirs.length() {
-      if drv_cstub_rt_mappable(world, map_root, rt_inc_dirs[ri]) {
-        let rt_abs = drv_cstub_rt_dir_abs(world, rt_inc_dirs[ri])
-        let lex_under_mr = drv_cstub_path_eq(rt_abs, mr) ||
-          drv_cstub_path_has_prefix(rt_abs, drv_cstub_prefix_slash(mr))
-        if !lex_under_mr {
-          let (m_pkg, pkg_out, pkg_bad) = drv_cstub_try_match_root(world, rt_abs, map_root, ".")
-          let target = if m_pkg && !pkg_bad {
-            pkg_out
-          } else {
-            "__pion_rt_" + ri.to_string() + "__"
-          }
-          argv.push(prefix + "-ffile-prefix-map=" + rt_abs + "=" + target)
-        }
+    let map_dir = fn(d : String, tok : String) -> Unit {
+      if !drv_cstub_path_eq(d, mr) && !drv_cstub_path_has_prefix(d, drv_cstub_prefix_slash(mr)) {
+        let (m, out, bad) = drv_cstub_try_match_root(world, d, map_root, ".")
+        argv.push(prefix + "-ffile-prefix-map=" + d + "=" + (if m && !bad { out } else { tok }))
       }
-      ri = ri + 1
+    }
+    for ri in 0..<rt_inc_dirs.length() {
+      if drv_cstub_rt_mappable(world, map_root, rt_inc_dirs[ri]) {
+        map_dir(drv_cstub_rt_dir_abs(world, rt_inc_dirs[ri]), "__pion_rt_" + ri.to_string() + "__")
+      }
+    }
+    if drv_cstub_ioerr_dir(world, map_root, rt_inc_dirs) is Some(id) {
+      map_dir(id, "__pion_ioerr__")
     }
   }
-  let mut ri = 0
-  while ri < rt_inc_dirs.length() {
-    if drv_cstub_rt_mappable(world, map_root, rt_inc_dirs[ri]) {
-      argv.push("-I" + drv_cstub_rt_dir_abs(world, rt_inc_dirs[ri]))
-    } else {
-      argv.push("-I" + rt_inc_dirs[ri])
-    }
-    ri = ri + 1
+  for rt_dir in rt_inc_dirs {
+    argv.push("-I" + (if drv_cstub_rt_mappable(world, map_root, rt_dir) { drv_cstub_rt_dir_abs(world, rt_dir) } else { rt_dir }))
   }
 }
 
@@ -1123,6 +1127,13 @@ fn drv_cstub_expand_dep_path(
     }
     return resolve_under(rt_abs, slice_str(after, 1, after.length()))
   }
+  if raw == "__pion_ioerr__" || drv_starts_with(raw, "__pion_ioerr__/") || drv_starts_with(raw, "__pion_ioerr__\\") {
+    let id = match drv_cstub_ioerr_dir(world, map_root, rt_inc_dirs) { Some(d) => d, None => return None }
+    if raw.length() == 14 {
+      return if drv_cstub_within_canon_root(world, id, id) { Some(id) } else { None }
+    }
+    return resolve_under(id, slice_str(drv_cstub_replace_backslash(raw), 15, raw.length()))
+  }
   let ln = drv_cstub_norm_seps(raw)
   if !drv_starts_with(ln, "/") && !drv_is_drive_abs(ln) {
     return None
@@ -1146,6 +1157,9 @@ fn drv_cstub_expand_dep_path(
       }
     }
     ri = ri + 1
+  }
+  if drv_cstub_ioerr_dir(world, map_root, rt_inc_dirs) is Some(id) && !root_ok(id) {
+    return None
   }
   Some(ln)
 }
