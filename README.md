@@ -207,12 +207,13 @@ Those three programs run for only 30–50 ms each, so their wall times are not a
 
 ### 3. Agent-in-the-Loop Evaluation (`sh benchmarks/agent_eval/run.sh`)
 
-12 engineering tasks and 12 error-class probes per language (`48/48` tasks pass, `48/48` probes verified; `t06` tests all 3 packages across all 4 languages via `pionc2 test --deps`, with unique per-run source edits so Pion/Rust/MoonBit cold binaries are never-launched — Go folds `n+1 - n` to an identical binary; full report in [`benchmarks/agent_eval/SUMMARY.md`](benchmarks/agent_eval/SUMMARY.md)). Shared-host 1-min load was elevated (run in order Pion → MoonBit → Rust → Go; edit loop: ~40 for Pion/MoonBit/Rust, ~95 for Go; 5-worktree phase: 63–95; per-language loads in `results.json`) — compare ratios rather than absolute ms. Best per row in **bold**.
+12 engineering tasks and 12 error-class probes per language (`48/48` tasks pass, `48/48` probes verified; `t06` tests all 3 packages across all 4 languages via `pionc test --deps`, with unique per-run source edits so Pion/Rust/MoonBit cold binaries are never-launched — Go folds `n+1 - n` to an identical binary; full report in [`benchmarks/agent_eval/SUMMARY.md`](benchmarks/agent_eval/SUMMARY.md)). Shared-host 1-min load was elevated (run in order Pion → MoonBit → Rust → Go; edit loop: ~40 for Pion/MoonBit/Rust, ~95 for Go; 5-worktree phase: 63–95; per-language loads in `results.json`) — compare ratios rather than absolute ms. Best per row in **bold**.
 
-| Metric | **Pion (`pionc2`)** | MoonBit | Rust | Go |
+| Metric | **Pion (`pionc`)** | MoonBit | Rust | Go |
 |---|---:|---:|---:|---:|
 | Error classes caught before running (of 12) | **12** | 10 | 10 | 8 |
-| Machine-applicable edits / 1-step clean fixes | **12 / 9** | 0 / 0 | 4 / 2 | 0 / 0 |
+| Machine-applicable edits / 1-step clean fixes (strict: `machine` / `MachineApplicable`) | 3 / 2 | 0 / 0 | **4 / 2** | 0 / 0 |
+| Structured edits (all, incl. `maybe` / `MaybeIncorrect` / `HasPlaceholders`) / 1-step clean fixes | **12 / 9** | 0 / 0 | 7 / 5 | 0 / 0 |
 | Median `check --json` latency (ms) | **10.6** | 75.8 | 126.0 | 228.6 |
 | First (cold) test run, `t06` (3 pkgs, ms) | **459.1** | 2,062.8 | 1,808.5 | 8,235.9 |
 | Private body edit → tests green (ms) | 339.5 | 1,067.0 | 3,497.9 | **247.3** |
@@ -220,7 +221,7 @@ Those three programs run for only 30–50 ms each, so their wall times are not a
 | 5 worktrees check+test concurrently, cold (ms) | **577.8** | 8,052.7 | 4,188.6 | 29,158.3 |
 | Build artifacts inside 5 worktrees (MB) | **0.0** | 42.0 | 63.8 | **0.0** |
 
-3 of Pion's 12 machine edits require a second step (`e07` trait impl body, `e08` locked access inside `Mutex`, `e10` caller passing `world`), and Pion vs Go ordering on single-worktree edit→test loops varies with host load (Go's cached private-body edit loop is faster here than macOS Mach-O relink + ad-hoc launch).
+Edit-applicability rows were re-audited with `pionc v0.2.4` (`5bb3d4d6`), `rustc 1.98.1`, and `go 1.27.5` (all timings and `output_bytes` remain unmodified from the 2026-12-08 `5b744a8` run; `moon` unavailable, retained at 0). Under the strict `applicability == "machine"` / `MachineApplicable` standard, Pion has 3 edits (`e07` needs a second step for the trait impl body; `e11` and `e12` pass in 1 step) and Rust has 4 (`e07` and `e08` need a second step; `e11` and `e12` pass in 1 step). Including non-machine structured edits (`"maybe"`, `MaybeIncorrect`, `HasPlaceholders`), 3 of Pion's 12 edits require a second step (`e07`, `e08` locked access inside `Mutex`, `e10` caller passing `world`) and 2 of Rust's 7 require a second step (`e07`, `e08`). Pion vs Go ordering on single-worktree edit→test loops varies with host load (Go's cached private-body edit loop is faster here than macOS Mach-O relink + ad-hoc launch).
 
 > **More benchmarks & dogfood apps**: see [`benchmarks/README.md`](benchmarks/README.md) (min–max spreads, peak RSS, the work-parity audit, JSON encode/decode against `serde_json` and `encoding/json`, 10k LOC compile, and the dogfood servers `http_event_server`, `http_kv_service`, `pion_station`), [`benchmarks/related_post_gen/README.md`](benchmarks/related_post_gen/README.md), and [`examples/`](examples/).
 
