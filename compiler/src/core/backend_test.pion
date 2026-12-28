@@ -25900,3 +25900,343 @@ test "a Bool from C keeps only its low 8 bits compared with 0" {
     }
   }
 }
+
+///|
+test "conditional Eq skips poly body without bloating plain generic equality" {
+  let src =
+    #|trait Mark { fn ok(self : Self) -> Bool }
+    #|impl Mark for Int { fn ok(self : Int) -> Bool { self > 5 } }
+    #|struct Box[T] { v : T }
+    #|impl[T : Mark] Eq for Box[T] { fn equal(a : Box[T], b : Box[T]) -> Bool { a.v.ok() == b.v.ok() } }
+    #|#derive(Eq)
+    #|struct Outer[U] { inner : Box[U] }
+    #|#derive(Eq)
+    #|enum WrapE[U] { Empty; Full(Box[U]) }
+    #|#derive(Eq)
+    #|struct Pair[T] { a : T, b : T }
+    #|#derive(Eq)
+    #|struct RecOk[T] { v : T, next : Option[RecOk[T]] }
+    #|fn use_map_helper[U](x : U) -> Bool { let m : Map[Int, Int] = Map([]); m.set(1, 2); m.get(1) == Some(2) }
+    #|struct IndBox[T] { v : T }
+    #|impl[T] Eq for IndBox[T] { fn equal(a : IndBox[T], b : IndBox[T]) -> Bool { use_map_helper(a.v) == use_map_helper(b.v) } }
+    #|struct SafeBox[T] { v : T }
+    #|impl[T] Eq for SafeBox[T] { fn equal(a : SafeBox[T], b : SafeBox[T]) -> Bool { true } }
+    #|struct MapBox[T] { v : T }
+    #|impl[T] Eq for MapBox[T] { fn equal(a : MapBox[T], b : MapBox[T]) -> Bool { let m : Map[Int, Int] = Map([]); m.set(1, 2); true } }
+    #|fn assert_eq[U](a : U, b : U) -> Unit { if a != b { abort("ne") } }
+    #|fn assert_ne[U](a : U, b : U) -> Unit { if a == b { abort("eq") } }
+    #|fn cmp[T](a : Box[T], b : Box[T]) -> Bool { a == b }
+    #|fn cmp_ne[T](a : Box[T], b : Box[T]) -> Bool { a != b }
+    #|fn unused_cmp[T](a : Box[T], b : Box[T]) -> Bool { a == b }
+    #|fn wrap[U](x : Box[U], y : Box[U]) -> Bool { cmp(x, y) }
+    #|fn opt_cmp[T](a : Option[Box[T]], b : Option[Box[T]]) -> Bool { a == b }
+    #|fn opt_none_l[T](a : Option[Box[T]]) -> Bool { None == a }
+    #|fn arr_cmp[T](a : Array[Box[T]], b : Array[Box[T]]) -> Bool { a == b }
+    #|fn arr_contains[T](a : Array[Box[T]], x : Box[T]) -> Bool { a.contains(x) }
+    #|fn arr_index_of[T](a : Array[Box[T]], x : Box[T]) -> Option[Int] { a.index_of(x) }
+    #|fn farr_contains[T](a : FixedArray[Box[T]], x : Box[T]) -> Bool { a.contains(x) }
+    #|fn iarr_contains[T](a : ImmArray[Box[T]], x : Box[T]) -> Bool { a.contains(x) }
+    #|fn tup_cmp[T](a : Box[T], b : Box[T]) -> Bool { (a, 1) == (b, 1) }
+    #|fn res_cmp[T](a : Result[Box[T], Int], b : Result[Box[T], Int]) -> Bool { a == b }
+    #|fn outer_cmp[T](a : Outer[T], b : Outer[T]) -> Bool { a == b }
+    #|fn enum_cmp[T](a : WrapE[T], b : WrapE[T]) -> Bool { a == b }
+    #|fn ind_cmp[T](a : IndBox[T], b : IndBox[T]) -> Bool { a == b }
+    #|fn safe_cmp[T](a : SafeBox[T], b : SafeBox[T]) -> Bool { a == b }
+    #|fn map_cmp[T](a : MapBox[T], b : MapBox[T]) -> Bool { a == b }
+    #|fn call_assert_eq[T](a : Box[T], b : Box[T]) -> Unit { assert_eq(a, b) }
+    #|fn call_assert_ne[T](a : Box[T], b : Box[T]) -> Unit { assert_ne(a, b) }
+    #|fn plain_eq[T](a : Pair[T], b : Pair[T]) -> Bool { a == b }
+    #|fn rec_ok_eq[T](a : RecOk[T], b : RecOk[T]) -> Bool { a == b }
+    #|pub fn main(w : World) -> Int {
+    #|  let b7 = Box::{ v: 7 }
+    #|  let b1 = Box::{ v: 1 }
+    #|  let b9 = Box::{ v: 9 }
+    #|  let _ = cmp(b7, b1)
+    #|  let _ = cmp_ne(b7, b1)
+    #|  let _ = wrap(b7, b9)
+    #|  let _ = opt_cmp(Some(b7), Some(b9))
+    #|  let _ = opt_none_l(Some(b7))
+    #|  let _ = arr_cmp([b7], [b9])
+    #|  let _ = arr_contains([b7], b9)
+    #|  let _ = arr_index_of([b7], b9)
+    #|  let _ = tup_cmp(b7, b9)
+    #|  let _ = res_cmp(Ok(b7), Ok(b9))
+    #|  let _ = outer_cmp(Outer::{ inner: b7 }, Outer::{ inner: b9 })
+    #|  let _ = enum_cmp(WrapE::Full(b7), WrapE::Full(b9))
+    #|  let _ = ind_cmp(IndBox::{ v: 7 }, IndBox::{ v: 9 })
+    #|  let _ = safe_cmp(SafeBox::{ v: 7 }, SafeBox::{ v: 1 })
+    #|  let _ = map_cmp(MapBox::{ v: 7 }, MapBox::{ v: 1 })
+    #|  let _ = plain_eq(Pair::{ a: 1, b: 2 }, Pair::{ a: 1, b: 2 })
+    #|  let _ = rec_ok_eq(RecOk::{ v: 1, next: None }, RecOk::{ v: 1, next: None })
+    #|  call_assert_eq(b7, b9)
+    #|  call_assert_ne(b7, b1)
+    #|  0
+    #|}
+  let cr = check_source_files_full("cond_eq_poly", ["main.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let g = qbe_new(cr.tc, false, false)
+  // Caller subst must not hide TParam or poison cached qbe_fn_uses_map answers.
+  g.cur_type_subst.set("T", TInt)
+  for name in [
+    "cmp", "cmp_ne", "unused_cmp", "wrap", "opt_cmp", "opt_none_l",
+    "arr_cmp", "arr_contains", "arr_index_of", "farr_contains", "iarr_contains",
+    "tup_cmp", "res_cmp", "outer_cmp", "enum_cmp", "ind_cmp", "map_cmp",
+    "call_assert_eq", "call_assert_ne",
+  ] {
+    match cr.tc.fns.get(name) {
+      Some(fi) => assert_true(qbe_fn_uses_map(g, fi, ""), "expected true for " + name)
+      None => assert_true(false, "missing fn " + name)
+    }
+  }
+  for name in ["safe_cmp", "plain_eq", "rec_ok_eq"] {
+    match cr.tc.fns.get(name) {
+      Some(fi) => assert_true(!qbe_fn_uses_map(g, fi, ""), "expected false for " + name)
+      None => assert_true(false, "missing fn " + name)
+    }
+  }
+  let ssa = emit_qbe_package_with_tc(cr.pkg, cr.tc, false).ssa
+  assert_true(ssa.contains("plain_eq(") && !ssa.contains("unused_cmp("), "plain_eq keeps poly body, unused_cmp skipped")
+  // Cross-package: dep defines Box[T] + conditional Eq; lib imports dep with alias; app uses both.
+  let dep_src =
+    #|pub trait Mark { fn ok(self : Self) -> Bool }
+    #|impl Mark for Int { fn ok(self : Int) -> Bool { self > 5 } }
+    #|pub struct Box[T] { v : T }
+    #|impl[T : Mark] Eq for Box[T] { fn equal(a : Box[T], b : Box[T]) -> Bool { a.v.ok() == b.v.ok() } }
+  let dep = check_source_files_with_imports("dep", ["dep.pion"], [dep_src], [], true)
+  assert_true(dep.diagnostics.length() == 0, check_result_to_json(dep.diagnostics))
+  let lib_src =
+    #|import "dep" as d
+    #|pub fn cmp_lib[T](a : d::Box[T], b : d::Box[T]) -> Bool { a == b }
+    #|pub fn unused_lib[T](a : d::Box[T], b : d::Box[T]) -> Bool { a == b }
+  let lib = check_source_files_with_imports("lib", ["lib.pion"], [lib_src], [imported_pkg_new("dep", dep.tc)], true)
+  assert_true(lib.diagnostics.length() == 0, check_result_to_json(lib.diagnostics))
+  let app_src =
+    #|import "dep"
+    #|import "lib"
+    #|fn cmp_app[T](a : dep::Box[T], b : dep::Box[T]) -> Bool { a == b }
+    #|pub fn run() -> Bool {
+    #|  let b7 = dep::Box::{ v: 7 }
+    #|  let b9 = dep::Box::{ v: 9 }
+    #|  lib::cmp_lib(b7, b9) && cmp_app(b7, b9)
+    #|}
+  let app = check_source_files_with_imports(
+    "app",
+    ["app.pion"],
+    [app_src],
+    [imported_pkg_new("dep", dep.tc), imported_pkg_new("lib", lib.tc)],
+    true,
+  )
+  assert_true(app.diagnostics.length() == 0, check_result_to_json(app.diagnostics))
+  let gx = qbe_new(app.tc, false, false)
+  match (app.tc.fns.get("cmp_app"), lib.tc.fns.get("cmp_lib"), lib.tc.fns.get("unused_lib")) {
+    (Some(fa), Some(fl), Some(fu)) => {
+      assert_true(qbe_fn_uses_map(gx, fa, ""), "expected true for cmp_app")
+      assert_true(qbe_fn_uses_map(gx, fl, "lib"), "expected true for lib::cmp_lib")
+      assert_true(qbe_fn_uses_map(gx, fu, "lib"), "expected true for lib::unused_lib")
+    }
+    _ => assert_true(false, "missing cross-pkg fns")
+  }
+  let xssa = emit_qbe_package_multi(app.pkg, app.tc, false, false, ["dep", "lib"]).ssa
+  let lssa = emit_qbe_package_multi(lib.pkg, lib.tc, false, false, ["dep"]).ssa
+  assert_true(xssa.contains("run") && !lssa.contains("unused_lib("), "cross-pkg SSA ok")
+}
+
+///|
+test "conditional Eq handles type-arg recursion, into, defaults, user assert_eq, and pkg shadowing" {
+  let src =
+    #|trait Mark { fn ok(self : Self) -> Bool }
+    #|impl Mark for Int { fn ok(self : Int) -> Bool { self > 5 } }
+    #|struct Box[T] { v : T }
+    #|impl[T : Mark] Eq for Box[T] { fn equal(a : Box[T], b : Box[T]) -> Bool { a.v.ok() == b.v.ok() } }
+    #|#derive(Eq)
+    #|struct Pair[T] { a : T, b : T }
+    #|struct Seal[T] { v : T }
+    #|impl[T] Eq for Seal[T] { fn equal(a : Seal[T], b : Seal[T]) -> Bool { true } }
+    #|#derive(Eq)
+    #|struct Slot[A, B] { item : Box[A], tag : B }
+    #|#derive(Eq)
+    #|struct Both[T] { first : Slot[Int, T], second : Slot[T, Int] }
+    #|#derive(Eq)
+    #|enum Flip[A, B] { Leaf(Box[A]); Next(Flip[B, A]) }
+    #|fn assert_eq[U](a : U, b : U) -> Bool { true }
+    #|fn eq_any[U](a : U, b : U) -> Bool { a == b }
+    #|struct Two[T] { a : Box[T], b : Box[T] }
+    #|struct TwoSeal[T] { a : Box[T], b : Box[T] }
+    #|struct TwoAssert[T] { a : Box[T], b : Box[T] }
+    #|struct Verdict[T] { ok : Bool, keep : Box[T] }
+    #|struct VerdictSeal[T] { ok : Bool, keep : Box[T] }
+    #|struct VerdictAssert[T] { ok : Bool, keep : Box[T] }
+    #|#into
+    #|fn Verdict::from_two[T](p : Two[T]) -> Verdict[T] { Verdict::{ ok: p.a == p.b, keep: p.a } }
+    #|#into
+    #|fn VerdictSeal::from_two[T](p : TwoSeal[T]) -> VerdictSeal[T] { VerdictSeal::{ ok: Seal::{ v: p.a } == Seal::{ v: p.b }, keep: p.a } }
+    #|#into
+    #|fn VerdictAssert::from_two[T](p : TwoAssert[T]) -> VerdictAssert[T] { VerdictAssert::{ ok: assert_eq(p.a, p.b), keep: p.a } }
+    #|fn read_v[T](hint : T, into v : Verdict[T]) -> Bool { v.ok }
+    #|fn read_s[T](hint : T, into v : VerdictSeal[T]) -> Bool { v.ok }
+    #|fn read_a[T](hint : T, into v : VerdictAssert[T]) -> Bool { v.ok }
+    #|fn from_err[T](e : Two[T]) -> Result[Unit, Two[T]] { Err(e) }
+    #|fn take_def[U](a : Box[U], b : Box[U], yes : Bool = a == b) -> Bool { yes }
+    #|fn siblings_cmp[T](a : Both[T], b : Both[T]) -> Bool { a == b }
+    #|fn flip_cmp[T](a : Flip[Int, T], b : Flip[Int, T]) -> Bool { a == b }
+    #|fn seal_cmp[T](a : Seal[Box[T]], b : Seal[Box[T]]) -> Bool { a == b }
+    #|fn user_assert_cmp[T](a : Box[T], b : Box[T]) -> Bool { assert_eq(a, b) }
+    #|fn eq_any_cmp[T](a : Box[T], b : Box[T]) -> Bool { eq_any(a, b) }
+    #|fn plain_eq_any[T](a : Pair[T], b : Pair[T]) -> Bool { eq_any(a, b) }
+    #|fn into_arg_cmp[T](hint : T, p : Two[T]) -> Bool { read_v(hint, p) }
+    #|fn into_seal_cmp[T](hint : T, p : TwoSeal[T]) -> Bool { read_s(hint, p) }
+    #|fn into_assert_cmp[T](hint : T, p : TwoAssert[T]) -> Bool { read_a(hint, p) }
+    #|fn into_try_conv[T](p : Two[T]) -> Result[Unit, Verdict[T]] { from_err(p)?; Ok(()) }
+    #|fn def_omit_cmp[T](a : Box[T], b : Box[T]) -> Bool { take_def(a, b) }
+    #|fn def_full_cmp[T](a : Box[T], b : Box[T]) -> Bool { take_def(a, b, false) }
+    #|pub fn main() -> Int { 0 }
+  let cr = check_source_files_full("cond_eq_poly_r2", ["main.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let g = qbe_new(cr.tc, false, false)
+  g.cur_type_subst.set("T", TInt)
+  for name in ["siblings_cmp", "flip_cmp", "eq_any_cmp", "into_arg_cmp", "into_seal_cmp", "into_try_conv", "def_omit_cmp"] {
+    match cr.tc.fns.get(name) {
+      Some(fi) => assert_true(qbe_fn_uses_map(g, fi, ""), "expected true for " + name)
+      None => assert_true(false, "missing fn " + name)
+    }
+    assert_true(g.cur_type_subst.get("T") is Some(TInt) && g.cur_type_subst.length() == 1, "subst clobbered by " + name)
+  }
+  for name in ["seal_cmp", "user_assert_cmp", "plain_eq_any", "into_assert_cmp", "def_full_cmp"] {
+    match cr.tc.fns.get(name) {
+      Some(fi) => assert_true(!qbe_fn_uses_map(g, fi, ""), "expected false for " + name)
+      None => assert_true(false, "missing fn " + name)
+    }
+  }
+  // Cross-package same-name shadowing: unconditional app::Box must not shadow conditional dep::Box.
+  let dep_src =
+    #|pub trait Mark { fn ok(self : Self) -> Bool }
+    #|impl Mark for Int { fn ok(self : Int) -> Bool { self > 5 } }
+    #|pub struct Box[T] { v : T }
+    #|impl[T : Mark] Eq for Box[T] { fn equal(a : Box[T], b : Box[T]) -> Bool { a.v.ok() == b.v.ok() } }
+    #|pub fn eq_in_dep[T](a : Box[T], b : Box[T]) -> Bool { a == b }
+    #|pub fn mk[T](x : T) -> Box[T] { Box::{ v: x } }
+  let app_src =
+    #|import "dep" as d
+    #|struct Box[T] { v : T }
+    #|impl[T] Eq for Box[T] { fn equal(a : Box[T], b : Box[T]) -> Bool { true } }
+    #|pub fn caller[T](x : d::Box[T], y : d::Box[T]) -> Bool { let f : (d::Box[T], d::Box[T]) -> Bool = d::eq_in_dep; f(x, y) }
+  let dep = check_source_files_with_imports("dep", ["dep.pion"], [dep_src], [], true)
+  let app = check_source_files_with_imports("app", ["app.pion"], [app_src], [imported_pkg_new("dep", dep.tc)], true)
+  assert_true(dep.diagnostics.length() == 0 && app.diagnostics.length() == 0, check_result_to_json(dep.diagnostics) + check_result_to_json(app.diagnostics))
+  let gs = qbe_new(app.tc, false, false)
+  match (dep.tc.fns.get("eq_in_dep"), app.tc.fns.get("caller")) {
+    (Some(fd), Some(fa)) => {
+      assert_true(qbe_fn_uses_map(gs, fd, "dep"), "dep::Box shadowed by app::Box")
+      assert_true(qbe_fn_uses_map(gs, fa, ""), "caller must skip poly body")
+    }
+    _ => assert_true(false, "missing shadowed cross-pkg fns")
+  }
+}
+
+///|
+test "conditional Eq R3 handles deep nesting, wide structs, structural dep Box, bare into, and local assert_eq" {
+  let sb = StringBuilder::new()
+  sb.write_string(
+    #|trait Mark { fn ok(self : Self) -> Bool }
+    #|impl Mark for Int { fn ok(self : Int) -> Bool { self > 5 } }
+    #|struct Box[T] { v : T }
+    #|impl[T : Mark] Eq for Box[T] { fn equal(a : Box[T], b : Box[T]) -> Bool { a.v.ok() == b.v.ok() } }
+    #|
+  )
+  for i in 0..<34 {
+    let next = if i == 33 { "Box[T]" } else { "L" + (i + 1).to_string() + "[T]" }
+    sb.write_string("#derive(Eq)\nstruct L" + i.to_string() + "[T] { v : " + next + " }\n")
+  }
+  for i in 0..<66 {
+    let next = if i == 65 { "T" } else { "D" + (i + 1).to_string() + "[T]" }
+    sb.write_string("#derive(Eq)\nstruct D" + i.to_string() + "[T] { v : " + next + " }\n")
+  }
+  for i in 0..<33 {
+    sb.write_string("#derive(Eq)\nstruct P" + i.to_string() + "[T] { x : T }\n")
+  }
+  sb.write_string("#derive(Eq)\nstruct Target[T] { x : Box[T] }\n#derive(Eq)\nstruct Wide[T] { ")
+  for i in 0..<33 {
+    sb.write_string("p" + i.to_string() + " : P" + i.to_string() + "[T], ")
+  }
+  sb.write_string(
+    #|wanted : Target[T] }
+    #|struct Pair[U] { l : U, r : U }
+    #|struct Out[U] { v : U, ok : Bool }
+    #|struct OutM[U] { v : U, ok : Bool }
+    #|struct OutSafe[U] { v : U, ok : Bool }
+    #|#into
+    #|fn Out::from_pair[U](p : Pair[U]) -> Out[U] { Out::{ v: p.l, ok: p.l == p.r } }
+    #|#into
+    #|fn Pair::to_out[U](self : Pair[U]) -> OutM[U] { OutM::{ v: self.l, ok: self.l == self.r } }
+    #|#into
+    #|fn OutSafe::from_pair[U](p : Pair[U]) -> OutSafe[U] { OutSafe::{ v: p.l, ok: true } }
+    #|fn read_s[U](x : U, into o : Out[U]) -> Bool { o.ok }
+    #|fn read_m[U](x : U, into o : OutM[U]) -> Bool { o.ok }
+    #|fn read_safe[U](x : U, into o : OutSafe[U]) -> Bool { o.ok }
+    #|fn fail_p[U](p : Pair[U]) -> Result[Unit, Pair[U]] { Err(p) }
+    #|fn ignore_pair[U](a : U, b : U) -> Bool { true }
+    #|fn deep34_cmp[T](a : L0[T], b : L0[T]) -> Bool { a == b }
+    #|fn over64_cmp[T](a : D0[T], b : D0[T]) -> Bool { a == b }
+    #|fn wide33_cmp[T](a : Wide[T], b : Wide[T]) -> Bool { a == b }
+    #|fn into_bare_s[T](a : Box[T], b : Box[T]) -> Bool { read_s(a, Pair::{ l: a, r: b }) }
+    #|fn into_bare_m[T](a : Box[T], b : Box[T]) -> Bool { read_m(a, Pair::{ l: a, r: b }) }
+    #|fn into_bare_try[T](a : Box[T], b : Box[T]) -> Result[Unit, Out[Box[T]]] { fail_p(Pair::{ l: a, r: b })?; Ok(()) }
+    #|fn into_bare_raw_s[U](a : U, b : U) -> Bool { read_s(a, Pair::{ l: a, r: b }) }
+    #|fn into_bare_raw_m[U](a : U, b : U) -> Bool { read_m(a, Pair::{ l: a, r: b }) }
+    #|fn into_bare_safe[T](a : Box[T], b : Box[T]) -> Bool { read_safe(a, Pair::{ l: a, r: b }) }
+    #|fn local_assert_eq_cmp[T](a : Box[T], b : Box[T]) -> Bool { let assert_eq : (Box[T], Box[T]) -> Bool = ignore_pair; assert_eq(a, b) }
+    #|pub fn main() -> Int { 0 }
+    #|
+  )
+  let cr = check_source_files_full("cond_eq_poly_r3", ["main.pion"], [sb.to_string()])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let g = qbe_new(cr.tc, false, false)
+  for name in ["deep34_cmp", "over64_cmp", "wide33_cmp", "into_bare_s", "into_bare_m", "into_bare_try"] {
+    match cr.tc.fns.get(name) {
+      Some(fi) => assert_true(qbe_fn_uses_map(g, fi, ""), "expected uses_map true for " + name)
+      None => assert_true(false, "missing fn " + name)
+    }
+  }
+  for name in ["into_bare_safe", "local_assert_eq_cmp"] {
+    match cr.tc.fns.get(name) {
+      Some(fi) => assert_true(!qbe_fn_uses_map(g, fi, ""), "expected uses_map false for " + name)
+      None => assert_true(false, "missing fn " + name)
+    }
+  }
+  for name in ["into_bare_s", "into_bare_m", "into_bare_try", "into_bare_raw_s", "into_bare_raw_m"] {
+    match cr.tc.fns.get(name) {
+      Some(fi) => assert_true(qbe_fn_body_has_eq(g, fi, ""), "expected body_has_eq true for " + name)
+      None => assert_true(false, "missing fn " + name)
+    }
+  }
+  match cr.tc.fns.get("into_bare_safe") {
+    Some(fi) => assert_true(!qbe_fn_body_has_eq(g, fi, ""), "expected body_has_eq false for into_bare_safe")
+    None => assert_true(false, "missing fn into_bare_safe")
+  }
+  // Structural dep::Box must not fall back to custom unconditional app::Box.
+  let dep_src =
+    #|pub trait Mark { fn ok(self : Self) -> Bool }
+    #|impl Mark for Int { fn ok(self : Int) -> Bool { self > 5 } }
+    #|pub struct Cell[T] { v : T }
+    #|impl[T : Mark] Eq for Cell[T] { fn equal(a : Cell[T], b : Cell[T]) -> Bool { a.v.ok() == b.v.ok() } }
+    #|#derive(Eq)
+    #|pub struct Box[T] { c : Cell[T] }
+    #|pub fn eq_in_dep[T](a : Box[T], b : Box[T]) -> Bool { a == b }
+    #|pub fn mk[T](v : T) -> Box[T] { Box::{ c: Cell::{ v: v } } }
+  let app_src =
+    #|import "dep" as d
+    #|struct Box[T] { v : T }
+    #|impl[T] Eq for Box[T] { fn equal(a : Box[T], b : Box[T]) -> Bool { true } }
+    #|pub fn caller[T](x : d::Box[T], y : d::Box[T]) -> Bool { let f : (d::Box[T], d::Box[T]) -> Bool = d::eq_in_dep; f(x, y) }
+  let dep = check_source_files_with_imports("dep", ["dep.pion"], [dep_src], [], true)
+  let app = check_source_files_with_imports("app", ["app.pion"], [app_src], [imported_pkg_new("dep", dep.tc)], true)
+  assert_true(dep.diagnostics.length() == 0 && app.diagnostics.length() == 0, check_result_to_json(dep.diagnostics) + check_result_to_json(app.diagnostics))
+  let gs = qbe_new(app.tc, false, false)
+  match (dep.tc.fns.get("eq_in_dep"), app.tc.fns.get("caller")) {
+    (Some(fd), Some(fa)) => {
+      assert_true(qbe_fn_uses_map(gs, fd, "dep"), "structural dep::Box fell back to custom app::Box")
+      assert_true(qbe_fn_uses_map(gs, fa, ""), "caller must skip poly body")
+    }
+    _ => assert_true(false, "missing structural dep Box fns")
+  }
+}
