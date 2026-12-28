@@ -605,6 +605,8 @@ struct LB {
   mut ret_ty : Ty
   mut aborted : Bool
   mut has_debug_assert : Bool
+  tl_seen : Array[String]
+  tl_marks : Array[Int]
 }
 
 ///|
@@ -660,6 +662,8 @@ fn lb_new(g : LG, tc : TypeChecker, fn_name : String, type_params : Array[String
     ret_ty: TUnit,
     aborted: false,
     has_debug_assert: false,
+    tl_seen: [],
+    tl_marks: [],
   }
 }
 
@@ -924,10 +928,15 @@ fn lb_emit(b : LB, s : LStmt) -> Unit {
 ///|
 fn lb_open(b : LB) -> Unit {
   b.blocks.push([])
+  b.tl_marks.push(b.tl_seen.length())
 }
 
 ///|
 fn lb_close(b : LB, tail : Option[LExpr]) -> LBlock {
+  match b.tl_marks.pop() {
+    Some(m) => { while b.tl_seen.length() > m { let _ = b.tl_seen.pop() } }
+    None => ()
+  }
   let stmts = match b.blocks.pop() {
     Some(s) => s
     None => []
@@ -1336,36 +1345,147 @@ fn l_is_pure_builtin_method(tc : TypeChecker, call_sp : Span, m : String, args :
   }
 }
 
+fn l_converts_from(tc : TypeChecker, sp : Span, start : Int, n : Int) -> Bool {
+  if tc.call_into_convs.length() == 0 { return false }
+  let sk = span_key(sp)
+  let mut i = start
+  while i < n {
+    if tc.call_into_convs.contains(sk + "#" + i.to_string()) { return true }
+    i = i + 1
+  }
+  false
+}
+
 ///|
 /// Whether evaluating `e` may mutate heap state (struct `mut` fields, arrays,
 /// maps, etc.) via a non-constructor call (used in `pir_mode` only to snapshot
 /// earlier operands that actually read mutable heap memory).
 fn l_expr_writes_heap(tc : TypeChecker, e : Expr) -> Bool {
+  l_expr_writes_heap_tl(tc, e, [])
+}
+
+///|
+fn l_expr_writes_heap_tl(tc : TypeChecker, e : Expr, tl_seen : Array[String]) -> Bool {
   match e {
     EMethodCall(obj, m, args, sp) =>
       !l_is_pure_builtin_method(tc, sp, m, args) ||
-      l_expr_writes_heap(tc, obj) ||
-      l_exprs_write_heap(tc, args)
+      l_converts_from(tc, sp, 0, args.length()) ||
+      l_expr_writes_heap_tl(tc, obj, tl_seen) ||
+      l_exprs_write_heap_tl(tc, args, tl_seen)
     ECall(callee, args, sp) =>
       !l_is_pure_ctor_callee(tc, sp) ||
-      l_expr_writes_heap(tc, callee) ||
-      l_exprs_write_heap(tc, args)
-    EUnary(_, x, _) | EField(x, _, _) | EIs(x, _, _) | ETry(x, _) | EMove(x, _) | EAs(x, _, _) | ENamedArg(_, _, x, _) =>
-      l_expr_writes_heap(tc, x)
+      l_converts_from(tc, sp, 0, args.length()) ||
+      l_expr_writes_heap_tl(tc, callee, tl_seen) ||
+      l_exprs_write_heap_tl(tc, args, tl_seen)
+    EUnary(_, x, _) | EField(x, _, _) | ETry(x, _) | EMove(x, _) | EAs(x, _, _) | ENamedArg(_, _, x, _) =>
+      l_expr_writes_heap_tl(tc, x, tl_seen)
+    EIs(x, pat, _) =>
+      l_expr_writes_heap_tl(tc, x, tl_seen) ||
+      (tc.has_pat_eq && mg_pat_eqs(tc, pat).length() > 0)
     EBinary(op, x, y, _) =>
-      ((op == "==" || op == "!=") && l_eq_may_call_user(tc, x)) ||
-      l_expr_writes_heap(tc, x) || l_expr_writes_heap(tc, y)
-    EIndex(x, y, _) => l_expr_writes_heap(tc, x) || l_expr_writes_heap(tc, y)
-    EArrayLit(es, _) | ETuple(es, _) | EDotVariant(_, es, _) | EInterp(es, _) =>
-      l_exprs_write_heap(tc, es)
+      ((op == "==" || op == "!=") && (l_eq_may_call_user(tc, x) || l_eq_may_call_user(tc, y))) ||
+      l_expr_writes_heap_tl(tc, x, tl_seen) || l_expr_writes_heap_tl(tc, y, tl_seen)
+    EIndex(x, y, _) => l_expr_writes_heap_tl(tc, x, tl_seen) || l_expr_writes_heap_tl(tc, y, tl_seen)
+    EArrayLit(es, _) | ETuple(es, _) | EInterp(es, _) =>
+      l_exprs_write_heap_tl(tc, es, tl_seen)
+    EDotVariant(_, es, sp) =>
+      l_converts_from(tc, sp, 0, es.length()) || l_exprs_write_heap_tl(tc, es, tl_seen)
     EStructLit(_, base, fs, _) => {
-      if base is Some(x) && l_expr_writes_heap(tc, x) { return true }
+      if base is Some(x) && l_expr_writes_heap_tl(tc, x, tl_seen) { return true }
       for field in fs {
-        if l_expr_writes_heap(tc, field.value) { return true }
+        if l_expr_writes_heap_tl(tc, field.value, tl_seen) { return true }
       }
       false
     }
+    EIdent(n, _) =>
+      tc.thread_local_consts.contains(n) &&
+      (tl_seen.length() == 0 || !str_arr_contains(tl_seen, "const:" + tc.pkg_name + "::" + n))
+    EPath(q, n, _) =>
+      match resolve_pkg_for_lookup(tc, q, false) {
+        Some(ip) =>
+          ip.tc.thread_local_consts.contains(n) &&
+          (tl_seen.length() == 0 || !str_arr_contains(tl_seen, "const:" + ip.name + "::" + n))
+        None => false
+      }
     EBlock(_, _) | EIf(_, _, _, _) | EMatch(_, _, _) | EScope(_, _, _) | ESpawn(_, _, _) => true
+    _ => false
+  }
+}
+
+///|
+fn l_eq_ty_may_call_user(t : Ty) -> Bool {
+  match t {
+    TInt | TUInt | TInt64 | TUInt64 | TByte | TInt8 | TBool | TChar |
+    TDouble | TFloat | TString | TUnit => false
+    _ => true
+  }
+}
+
+///|
+fn l_ty_is_mut_container(t : Ty) -> Bool {
+  match t {
+    TArray(_) | TFixedArray(_) | TMap(_, _) | TBytes | TBytesView |
+    TStringBuilder | TAtomicInt | TMutex(_) | TChannel(_) |
+    TStrong(_) | TWeak(_) => true
+    _ => false
+  }
+}
+
+///|
+/// Whether comparing values of `t` (or any field, payload, or type argument)
+/// may run a user `impl Eq` or an uninstantiated `TParam`.
+fn l_ty_has_user_eq(b : LB, t : Ty, seen : Map[String, Bool], depth : Int) -> Bool {
+  if depth > 64 { return true }
+  match t {
+    TParam(_) => true
+    TStruct(gn, targs) => {
+      let key = "s:" + ty_to_string(t)
+      if seen.contains(key) { return false }
+      seen.set(key, true)
+      let (qp, qn) = qual_pair(gn)
+      if tc_lookup_builtin_eq_impl(b.tc, gn) is Some(_) ||
+        (lg_tc(b.g, qp) is Some(tc) && tc_lookup_builtin_eq_impl(tc, qn) is Some(_)) {
+        return true
+      }
+      for ta in targs { if l_ty_has_user_eq(b, ta, seen, depth + 1) { return true } }
+      if lg_struct(b.g, gn) is Some(si) {
+        let q_prefix = qual_prefix(gn)
+        for ft in si.field_tys {
+          if l_ty_has_user_eq(b, l_inst(si.decl.type_params, targs, l_gq_ty(q_prefix, ft)), seen, depth + 1) {
+            return true
+          }
+        }
+      }
+      false
+    }
+    TEnum(gn, targs) => {
+      let key = "e:" + ty_to_string(t)
+      if seen.contains(key) { return false }
+      seen.set(key, true)
+      let (qp, qn) = qual_pair(gn)
+      if tc_lookup_builtin_eq_impl(b.tc, gn) is Some(_) ||
+        (lg_tc(b.g, qp) is Some(tc) && tc_lookup_builtin_eq_impl(tc, qn) is Some(_)) {
+        return true
+      }
+      for ta in targs { if l_ty_has_user_eq(b, ta, seen, depth + 1) { return true } }
+      if lg_enum(b.g, gn) is Some(ei) {
+        let q_prefix = qual_prefix(gn)
+        for v in ei.variants {
+          for ft in v.field_tys {
+            if l_ty_has_user_eq(b, l_inst(ei.decl.type_params, targs, l_gq_ty(q_prefix, ft)), seen, depth + 1) {
+              return true
+            }
+          }
+        }
+      }
+      false
+    }
+    TOption(e) | TArray(e) | TFixedArray(e) | TImmArray(e) => l_ty_has_user_eq(b, e, seen, depth + 1)
+    TResult(a, c) => l_ty_has_user_eq(b, a, seen, depth + 1) || l_ty_has_user_eq(b, c, seen, depth + 1)
+    TTuple(es) => {
+      for e in es { if l_ty_has_user_eq(b, e, seen, depth + 1) { return true } }
+      false
+    }
     _ => false
   }
 }
@@ -1376,16 +1496,15 @@ fn l_expr_writes_heap(tc : TypeChecker, e : Expr) -> Bool {
 /// `String`, and an operand the checker has no type for.
 fn l_eq_may_call_user(tc : TypeChecker, x : Expr) -> Bool {
   match tc_expr_ty_or_lit(tc, x) {
-    Some(TInt) | Some(TUInt) | Some(TInt64) | Some(TUInt64) | Some(TByte) | Some(TBool) | Some(TChar) |
-    Some(TDouble) | Some(TFloat) | Some(TString) | Some(TUnit) => false
-    _ => true
+    Some(t) => l_eq_ty_may_call_user(t)
+    None => true
   }
 }
 
 ///|
-fn l_exprs_write_heap(tc : TypeChecker, es : Array[Expr]) -> Bool {
+fn l_exprs_write_heap_tl(tc : TypeChecker, es : Array[Expr], tl_seen : Array[String]) -> Bool {
   for e in es {
-    if l_expr_writes_heap(tc, e) { return true }
+    if l_expr_writes_heap_tl(tc, e, tl_seen) { return true }
   }
   false
 }
@@ -1433,14 +1552,16 @@ fn l_lexpr_reads_mut_heap(b : LB, v : LExpr) -> Bool {
       is_mut_field || l_lexpr_reads_mut_heap(b, obj)
     }
     LUn(_, x, _) | LTupleGet(x, _, _) => l_lexpr_reads_mut_heap(b, x)
-    LBin(_, l, r, _) =>
+    LBin(op, l, r, _) =>
+      ((op == "==" || op == "!=") && (l_eq_ty_may_call_user(l_expr_ty(l)) || l_eq_ty_may_call_user(l_expr_ty(r)))) ||
       l_lexpr_reads_mut_heap(b, l) || l_lexpr_reads_mut_heap(b, r)
     LIte(c, t, el, _) =>
       l_lexpr_reads_mut_heap(b, c) ||
       l_lexpr_reads_mut_heap(b, t) ||
       l_lexpr_reads_mut_heap(b, el)
     LPure(pname, args, _) => {
-      if pname.starts_with("Pion.Array.") ||
+      if starts_with_str(pname, "Pion.Eq") ||
+        pname.starts_with("Pion.Array.") ||
         pname.starts_with("Pion.FixedArray.") ||
         pname.starts_with("Pion.Map.") ||
         pname.starts_with("Pion.Bytes.") || pname.starts_with("Pion.ImmBytes.") ||
@@ -1449,7 +1570,7 @@ fn l_lexpr_reads_mut_heap(b : LB, v : LExpr) -> Bool {
         return true
       }
       for arg in args {
-        if l_lexpr_reads_mut_heap(b, arg) { return true }
+        if l_ty_is_mut_container(l_expr_ty(arg)) || l_lexpr_reads_mut_heap(b, arg) { return true }
       }
       false
     }
@@ -1471,7 +1592,7 @@ fn lb_snap_for_expr(b : LB, tc : TypeChecker, v : LExpr, later : Expr) -> LExpr 
   }
   // `later` first: `v` may be the whole left spine of a long `+` chain, so
   // walking it at every level would make the chain quadratic.
-  if b.g.pir_mode && l_expr_writes_heap(tc, later) && l_lexpr_reads_mut_heap(b, v) {
+  if b.g.pir_mode && l_expr_writes_heap_tl(tc, later, b.tl_seen) && l_lexpr_reads_mut_heap(b, v) {
     return lb_snapshot(b, v)
   }
   v
@@ -1576,7 +1697,7 @@ fn l_last_writes(b : LB, es : Array[Expr]) -> (Int, Int) {
     lw = lw - 1
   }
   let mut lh = if b.g.pir_mode { es.length() - 1 } else { -1 }
-  while lh >= 0 && !l_expr_writes_heap(b.tc, es[lh]) {
+  while lh >= 0 && !l_expr_writes_heap_tl(b.tc, es[lh], b.tl_seen) {
     lh = lh - 1
   }
   (lw, lh)
@@ -2024,6 +2145,8 @@ fn lb_lower_closure(b : LB, params : Array[Param], body : Array[Stmt], e : Expr,
     ret_ty: rty,
     aborted: false,
     has_debug_assert: false,
+    tl_seen: [],
+    tl_marks: [],
   }
   ci = 0
   while ci < captures.length() {
@@ -2132,10 +2255,13 @@ fn lb_const_item_canon(b : LB, canon_pkg : String, n : String) -> Option[LExpr] 
           l_push_unique(b.callees, key)
           let ty = lb_ty_of(b, l_gq_ty(pkg, cty))
           // `#thread_local` reads always call the per-thread getter.
-          if !tc.thread_local_consts.contains(n) && (b.g.pir_mode || lg_const_is_pure(b.g, pkg, n)) {
+          let is_tl = tc.thread_local_consts.contains(n)
+          if !is_tl && (b.g.pir_mode || lg_const_is_pure(b.g, pkg, n)) {
             Some(LConstRef(key, ty))
           } else {
-            Some(lb_bcall(b, ty, CConst(key), [], EMPTY_SPAN))
+            let v = lb_bcall(b, ty, CConst(key), [], EMPTY_SPAN)
+            if is_tl { l_push_unique(b.tl_seen, key) }
+            Some(v)
           }
         }
         None => None
@@ -2336,10 +2462,16 @@ fn lb_binary_step(b : LB, op : String, lv0 : LExpr, r : Expr, e : Expr, sp : Spa
   } else { (lv1, rv0) }
   if b.eq_slots.length() > 0 && (op == "==" || op == "!=") {
     if tc_let_infer_get(b.tc, sp, LI_TAG_EQ_OP) is Some(TParam(tp)) && str_arr_contains(b.eq_slots, "eq_" + tp) {
-      return LPure("Pion.Eq" + op + tp, [lv, rv], TBool)
+      let res = LPure("Pion.Eq" + op + tp, [lv, rv], TBool)
+      return if b.g.pir_mode { lb_snapshot(b, res) } else { res }
     }
   }
-  lb_apply_binop(b, op, lv, rv, lb_expr_ty(b, e), sp)
+  let res = lb_apply_binop(b, op, lv, rv, lb_expr_ty(b, e), sp)
+  if b.g.pir_mode && (op == "==" || op == "!=") &&
+    (l_ty_has_user_eq(b, l_expr_ty(lv), Map([]), 0) || l_ty_has_user_eq(b, l_expr_ty(rv), Map([]), 0)) {
+    return lb_snapshot(b, res)
+  }
+  res
 }
 
 ///|
@@ -2374,7 +2506,7 @@ fn lb_struct_lit(
   match base {
     Some(bx) => {
       let local_w = l_exprs_write(b.tc, fexprs)
-      let heap_w = b.g.pir_mode && !local_w && l_exprs_write_heap(b.tc, fexprs)
+      let heap_w = b.g.pir_mode && !local_w && l_exprs_write_heap_tl(b.tc, fexprs, b.tl_seen)
       let v = lb_expr(b, bx)
       let bv = if local_w || (heap_w && l_lexpr_reads_mut_heap(b, v)) {
         lb_snapshot(b, v)
@@ -2562,7 +2694,7 @@ fn lb_snap_place_base(b : LB, pl : LPlace, whole : Bool) -> LPlace {
 /// Snapshots the in-place receiver before `later` when `later` may rebind locals
 /// or mutate heap state.
 fn lb_snap_place_for(b : LB, pl : LPlace, later : Expr, whole : Bool) -> LPlace {
-  if !l_expr_writes(b.tc, later) && !l_expr_writes_heap(b.tc, later) {
+  if !l_expr_writes(b.tc, later) && !l_expr_writes_heap_tl(b.tc, later, b.tl_seen) {
     return pl
   }
   lb_snap_place_base(b, pl, whole)
@@ -2870,7 +3002,15 @@ fn lb_convert_arg(b : LB, prefix : String, i : Int, v : LExpr, sp : Span) -> LEx
 fn lb_exprs_into(b : LB, es : Array[Expr], sp : Span) -> Array[LExpr] {
   let prefix = lb_into_prefix(b.tc, sp)
   let out : Array[LExpr] = []
-  let (lw, lh) = l_last_writes(b, es)
+  let (lw, lh0) = l_last_writes(b, es)
+  let mut lh = lh0
+  if b.g.pir_mode && prefix.length() > 0 {
+    let mut j = es.length() - 1
+    while j > lh {
+      if b.tc.call_into_convs.contains(prefix + j.to_string()) { lh = j; break }
+      j = j - 1
+    }
+  }
   let mut i = 0
   while i < es.length() {
     let v0 = lb_expr(b, es[i])
@@ -2920,7 +3060,7 @@ fn lb_snap_for_args(
     }
     j = start
     while j < args.length() {
-      if l_expr_writes_heap(tc, l_arg_inner(args[j])) {
+      if l_expr_writes_heap_tl(tc, l_arg_inner(args[j]), b.tl_seen) {
         return lb_snapshot(b, v)
       }
       j = j + 1
@@ -3082,7 +3222,7 @@ fn lb_call_user(
           Some(pl0) => {
             let pl = lb_snap_place_base(b, pl0, false)
             let v = lb_place_read(b, pl)
-            recv_val = Some(lb_snap_for_args(b, b.tc, v, raw_args, 0, has_default_writes, has_default_heap))
+            recv_val = Some(lb_snap_for_args(b, b.tc, v, raw_args, 0, has_default_writes, has_default_heap || l_converts_from(b.tc, sp, 0, raw_args.length())))
             recv_place = Some(pl)
           }
           None => {
@@ -3092,7 +3232,7 @@ fn lb_call_user(
         }
       } else {
         let v = lb_expr(b, r)
-        recv_val = Some(lb_snap_for_args(b, b.tc, v, raw_args, 0, has_default_writes, has_default_heap))
+        recv_val = Some(lb_snap_for_args(b, b.tc, v, raw_args, 0, has_default_writes, has_default_heap || l_converts_from(b.tc, sp, 0, raw_args.length())))
       }
     }
     None => ()
@@ -3136,7 +3276,7 @@ fn lb_call_user(
           let pl = lb_snap_place_base(b, pl0, false)
           let v = lb_place_read(b, pl)
           place = Some(pl)
-          lb_snap_for_args(b, b.tc, v, raw_args, ri + 1, has_default_writes, has_default_heap)
+          lb_snap_for_args(b, b.tc, v, raw_args, ri + 1, has_default_writes, has_default_heap || l_converts_from(b.tc, sp, ri + 1, raw_args.length()))
         }
         None => {
           lb_err(b, expr_span(a), "`mut` argument is not a place", "expression")
@@ -3155,7 +3295,7 @@ fn lb_call_user(
       } else {
         v1
       }
-      lb_snap_for_args(b, b.tc, v2, raw_args, ri + 1, has_default_writes, has_default_heap)
+      lb_snap_for_args(b, b.tc, v2, raw_args, ri + 1, has_default_writes, has_default_heap || l_converts_from(b.tc, sp, ri + 1, raw_args.length()))
     }
     match staged {
       Some(buf) => { buf.0.push(value); buf.1.push(place) }
