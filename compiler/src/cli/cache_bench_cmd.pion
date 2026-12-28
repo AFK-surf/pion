@@ -3657,10 +3657,54 @@ fn drv_resolve_ws_pkg_roots(
 }
 
 ///|
+/// The modules `Px/<m>/M<k>.lean` that the last run into `out_dir` wrote for package `name` and this one, with
+/// `count` modules, does not: its `Px/<m>.lean` imports them, and the code table still ends them. Any other
+/// file is somebody's own.
+fn drv_lean_stale(world : World, out_dir : String, name : String, count : Int) -> Array[String] {
+  let out : Array[String] = []
+  let m = lean_sem_file(name)
+  let pre = "import Px." + lean_sem_module(name) + ".M"
+  let index = fs_read(world, drv_join_path(out_dir, "Px/" + m + ".lean")).unwrap_or("")
+  for l in index.split("\n") {
+    if !l.starts_with(pre) { continue }
+    let k = slice_str(l, pre.length(), l.length()).to_int().unwrap_or(-1)
+    if k < count { continue }
+    let f = "Px/" + m + "/M" + k.to_string() + ".lean"
+    let txt = fs_read(world, drv_join_path(out_dir, f)).unwrap_or("")
+    let at = txt.index_of("\ndef " + lean_sem_ns(name) + ".«codes " + k.to_string() + "» :")
+    if at < 0 { continue }
+    let last = slice_str(txt, at + 1, txt.length()).split("\n")
+    let mut n = 1
+    while n < last.length() && (last[n] == "" || last[n].starts_with(" ")) { n = n + 1 }
+    if n == last.length() { out.push(f) }
+  }
+  out
+}
+
+///|
+/// The canonical id of the package that `req` means among `nodes`: the id itself, or a declared name
+/// that only one has.
+fn drv_extract_pkg(nodes : Array[PkgNodeInput], req : String, fix : String) -> Result[String, String] {
+  let named : Array[String] = []
+  for n in nodes {
+    if n.name == req { return Ok(req) }
+    if n.declared_name == req { named.push(n.name) }
+  }
+  if named.length() == 1 { return Ok(named[0]) }
+  if named.length() == 0 { return Err("unknown package `" + req + "`") }
+  Err("ambiguous package `" + req + "` (matches: " + drv_join_comma(named) + "); " + fix)
+}
+
+///|
 /// Writes `Pt/<Pkg>.lean` (types), `Px/<Pkg>/M<n>.lean` (functions) and `Px/<Pkg>.lean`, or nothing if a
 /// function has no Lean form.
-fn drv_extract_lean_write(world : World, out_dir : String, as_json : Bool, inputs : Array[LlbcInput]) -> Int {
-  let res = lean_sem_extract(inputs)
+fn drv_extract_lean_write(world : World, out_dir : String, as_json : Bool, inputs : Array[LlbcInput], asked : Array[String], only : Array[String]) -> Int {
+  let res = lean_sem_extract(inputs, only~)
+  if res.unknown.length() > 0 {
+    let unknown : Array[String] = []
+    for i, n in only { if res.unknown.contains(n) { unknown.push(asked[i]) } }
+    return drv_cmd_fail_code(world, as_json, "E_INVALID_ARGS", "--only: no function or constant is named `" + unknown.join("`, `") + "` (write `pkg::name` or `pkg::Type::name`)")
+  }
   if res.missing.length() > 0 {
     let msgs = StringBuilder()
     for i, m in res.missing { msgs.write_string((if i > 0 { "\n" } else { "" }) + m.0 + ": " + m.1) }
@@ -3668,7 +3712,13 @@ fn drv_extract_lean_write(world : World, out_dir : String, as_json : Bool, input
   }
   let _ = fs_mkdir_p(world, drv_join_path(out_dir, "Px"))
   let _ = fs_mkdir_p(world, drv_join_path(out_dir, "Pt"))
+  // Until all else is written, what was there is still imported: `Px/<m>.lean` goes after the modules of
+  // every package, and then what no longer belongs to them is removed.
+  let stale : Array[String] = []
+  for p in res.pkgs { stale.extend(drv_lean_stale(world, out_dir, p.name, p.modules.length())) }
+  let write = fn(f : (String, String)) -> Bool { drv_write_text_atomic(world, drv_join_path(out_dir, f.0), f.1) }
   let done : Array[String] = []
+  let indexes : Array[(String, String)] = []
   for p in res.pkgs {
     let m = lean_sem_file(p.name)
     let imp = fn(ns : String, ps : Array[String]) -> String {
@@ -3713,25 +3763,25 @@ fn drv_extract_lean_write(world : World, out_dir : String, as_json : Bool, input
     for name in ["exports", "init", "threads"] { start.extend(each(name)) }
     steps("start", "What runs before `main` in a program whose main package this is.", start, "")
     all.write_string("\n/-- The code table of that program. -/\ndef " + ns + ".table : CodeTable :=\n  Rt.tableOf (Rt.codes ++ " + each("codes").join(" ++ ") + ")\n")
-    files.push(("Px/" + m + ".lean", all.to_string()))
+    indexes.push(("Px/" + m + ".lean", all.to_string()))
     let _ = fs_mkdir_p(world, drv_join_path(out_dir, "Px/" + m))
-    for f in files {
-      if !drv_write_text_atomic(world, drv_join_path(out_dir, f.0), f.1) {
-        return drv_cmd_fail(world, as_json, "failed to write " + f.0)
-      }
-    }
-    if as_json {
-      done.push("{\"name\":" + drv_json_q(p.name) + ",\"items\":" + p.items.to_string() + "}")
-    } else {
-      io_println(world, "extracted " + p.name + " -> " + drv_join_path(out_dir, "Px/" + m) + " (items=" + p.items.to_string() + ")")
-    }
+    for f in files { if !write(f) { return drv_cmd_fail(world, as_json, "failed to write " + f.0) } }
+    done.push(
+      if as_json { "{\"name\":" + drv_json_q(p.name) + ",\"items\":" + p.items.to_string() + "}" }
+      else { "extracted " + p.name + " -> " + drv_join_path(out_dir, "Px/" + m) + " (items=" + p.items.to_string() + ")" },
+    )
+  }
+  for f in indexes { if !write(f) { return drv_cmd_fail(world, as_json, "failed to write " + f.0) } }
+  for f in stale {
+    if fs_remove_if_exists(world, drv_join_path(out_dir, f)) is Err(msg) { return drv_cmd_fail(world, as_json, "failed to remove " + f + ": " + msg) }
   }
   if as_json { io_println(world, "{\"ok\":true,\"out\":" + drv_json_q(out_dir) + ",\"packages\":[" + done.join(",") + "]}") }
+  else { for l in done { io_println(world, l) } }
   0
 }
 
 ///|
-/// `pionc extract-lean --out <dir> [--pkg <name>|--package <name>|-p <name>]... [--locked] [--offline] [--json] [path]` (SPEC §5.5):
+/// `pionc extract-lean --out <dir> [--pkg <name>|--package <name>|-p <name>]... [--only <pkg>::<name>]... [--locked] [--offline] [--json] [path]` (SPEC §5.5):
 /// type-checks a file, package directory or workspace and writes the Lean form of each selected package and of the
 /// packages it uses. Nothing is written when any diagnostic is reported.
 fn drv_run_extract_lean_cmd(world : World, args : Array[String]) -> Int {
@@ -3747,6 +3797,7 @@ fn drv_run_extract_lean_cmd(world : World, args : Array[String]) -> Int {
   let mut offline = false
   let mut out_dir = ""
   let only_pkgs : Array[String] = []
+  let only : Array[String] = []
   let seen_only_pkgs : Map[String, Bool] = Map([])
   let targets : Array[String] = []
   let mut show_help = false
@@ -3761,6 +3812,11 @@ fn drv_run_extract_lean_cmd(world : World, args : Array[String]) -> Int {
       locked = true
     } else if a == "--offline" {
       offline = true
+    } else if a == "--only" || drv_starts_with(a, "--only=") {
+      let n = if a != "--only" { slice_str(a, 7, a.length()) } else if i + 1 < args.length() { args[i + 1] } else { "" }
+      if n.length() == 0 || drv_starts_with(n, "-") { return drv_cmd_fail(world, as_json, "--only requires a name") }
+      if a == "--only" { i = i + 1 }
+      only.push(n)
     } else if a == "--out" && i + 1 < args.length() {
       out_dir = args[i + 1]
       i = i + 1
@@ -3831,6 +3887,8 @@ fn drv_run_extract_lean_cmd(world : World, args : Array[String]) -> Int {
     }
   }
   let inputs : Array[LlbcInput] = []
+  // `only` with the names that the packages have in `inputs`.
+  let only_items = only.copy()
   let diags : Array[Diagnostic] = []
   let mut handled = false
   if targets.length() == 1 {
@@ -3896,35 +3954,9 @@ fn drv_run_extract_lean_cmd(world : World, args : Array[String]) -> Int {
               let mut pi = 0
               while pi < only_pkgs.length() {
                 let req = only_pkgs[pi]
-                let mut exact = ""
-                let decl_matches : Array[String] = []
-                let mut qi = 0
-                while qi < nodes.length() {
-                  if nodes[qi].name == req {
-                    exact = nodes[qi].name
-                    break
-                  }
-                  if nodes[qi].declared_name == req {
-                    decl_matches.push(nodes[qi].name)
-                  }
-                  qi = qi + 1
-                }
-                let resolved = if exact.length() > 0 {
-                  exact
-                } else if decl_matches.length() == 1 {
-                  decl_matches[0]
-                } else if decl_matches.length() > 1 {
-                  return drv_cmd_fail(
-                    world,
-                    as_json,
-                    "ambiguous package `" +
-                    req +
-                    "` (matches: " +
-                    drv_join_comma(decl_matches) +
-                    "); pass one of the canonical ids to --pkg",
-                  )
-                } else {
-                  return drv_cmd_fail(world, as_json, "unknown package `" + req + "`")
+                let resolved = match drv_extract_pkg(nodes, req, "pass one of the canonical ids to --pkg") {
+                  Ok(n) => n
+                  Err(msg) => return drv_cmd_fail(world, as_json, msg)
                 }
                 if !target_canons.contains(resolved) {
                   target_canons.set(resolved, true)
@@ -4006,6 +4038,19 @@ fn drv_run_extract_lean_cmd(world : World, args : Array[String]) -> Int {
                 lean_pkg_names.set(node.name, cand)
               }
               ci = ci + 1
+            }
+            // What `--only` calls a package is what `--pkg` does, whatever name its Lean module got.
+            for oi, sel in only {
+              let at = sel.index_of("::")
+              if at < 0 { continue }
+              let canon = match drv_extract_pkg(nodes, slice_str(sel, 0, at), "write one of the canonical ids in --only") {
+                Ok(n) => n
+                Err(msg) => return drv_cmd_fail_code(world, as_json, "E_INVALID_ARGS", "--only " + sel + ": " + msg)
+              }
+              match lean_pkg_names.get(canon) {
+                Some(n) => only_items[oi] = n + slice_str(sel, at, sel.length())
+                None => return drv_cmd_fail_code(world, as_json, "E_INVALID_ARGS", "--only " + sel + ": no package given to --pkg uses `" + canon + "`")
+              }
             }
             // The selected packages, those they depend on first.
             let sel_indices : Array[Int] = []
@@ -4096,7 +4141,7 @@ fn drv_run_extract_lean_cmd(world : World, args : Array[String]) -> Int {
     drv_print_extract_diags(world, as_json, diags)
     return 1
   }
-  drv_extract_lean_write(world, out_dir, as_json, inputs)
+  drv_extract_lean_write(world, out_dir, as_json, inputs, only, only_items)
 }
 
 ///|

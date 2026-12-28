@@ -65,7 +65,7 @@ theorem Pt.qbe_tv.ValGraph.closeNew {H : Heap} {x : _root_.qbe_tv.ValGraph} {a :
       · exact r0.dom l h
       · exact r1.dom l h⟩
 macro_rules | `(tactic| pobj_open $h) => `(tactic| replace $h := Pt.qbe_tv.ValGraph.open $h)
-macro "pclose_ValGraph" : tactic => `(tactic| first
+macro "pclose_qbe_tv_ValGraph" : tactic => `(tactic| first
   | exact Pt.qbe_tv.ValGraph.close (by assumption) (by prep) (by prep) (by assumption) (by assumption) (by assumption)
   | exact Pt.qbe_tv.ValGraph.close1 (by assumption) (by prep) (by prep) (by assumption) (by assumption) (by heap_disj) (by assumption)
   | exact Pt.qbe_tv.ValGraph.close2 (by assumption) (by prep) (by prep) (by assumption) (by assumption) (by heap_disj) (by assumption)
@@ -90,7 +90,7 @@ theorem Pt.qbe_tv.Phi.mk.make {H : Heap} {F2 : Locs} {x0 : Aeneas.Std.I32} {y0 :
   exact by
     intro l h; (try simp only [Locs.or] at h)
     exact h2.dom l h
-macro "pclose_Phi_mk" : tactic => `(tactic| exact Pt.qbe_tv.Phi.mk.make (by peq) (by peq) (by prep))
+macro "pclose_qbe_tv_Phi_mk" : tactic => `(tactic| exact Pt.qbe_tv.Phi.mk.make (by peq) (by peq) (by prep))
 theorem Pt.qbe_tv.Phi.dst.same {H : Heap} {F : Locs} {x : _root_.qbe_tv.Phi} {y : Pt.qbe_tv.Phi} (h : H.rep F x y) : x.dst = y.dst := (by cases x; cases y; exact (Pt.qbe_tv.Phi.mk.inv h).1)
 theorem Pt.qbe_tv.Phi.cls.same {H : Heap} {F : Locs} {x : _root_.qbe_tv.Phi} {y : Pt.qbe_tv.Phi} (h : H.rep F x y) : x.cls = y.cls := (by cases x; cases y; exact (Pt.qbe_tv.Phi.mk.inv h).2.1)
 theorem Pt.qbe_tv.Phi.arms.rep {H : Heap} {F : Locs} {x : _root_.qbe_tv.Phi} {y : Pt.qbe_tv.Phi} (h : H.rep F x y) : H.rep F x.arms y.arms := (by cases x; cases y; exact (Pt.qbe_tv.Phi.mk.inv h).2.2)
@@ -136,35 +136,35 @@ theorem Pt.qbe_tv.Inst.Par.inv {H : Heap} {F : Locs} {x0 : Aeneas.Std.I32} {y0 :
 theorem Pt.qbe_tv.Inst.Par.make {H : Heap}  {x0 : Aeneas.Std.I32} {y0 : _} {x1 : _root_.qbe_tv.Cls} {y1 : _} {x2 : Aeneas.Std.I32} {y2 : _} (h0 : x0 = y0) (h1 : x1 = y1) (h2 : x2 = y2) : H.rep .none (_root_.qbe_tv.Inst.Par x0 x1 x2) (Pt.qbe_tv.Inst.Par y0 y1 y2) := by
   refine ⟨⟨h0, h1, h2⟩, ?_⟩
   exact fun _ h => h.elim
-macro "pclose_Inst_Par" : tactic => `(tactic| exact Pt.qbe_tv.Inst.Par.make (by peq) (by peq) (by peq))
+macro "pclose_qbe_tv_Inst_Par" : tactic => `(tactic| exact Pt.qbe_tv.Inst.Par.make (by peq) (by peq) (by peq))
 theorem Pt.qbe_tv.Inst.Un.inv {H : Heap} {F : Locs} {x0 : Aeneas.Std.I32} {y0 : _} {x1 : _root_.qbe_tv.Cls} {y1 : _} {x2 : _root_.qbe_tv.UnOp} {y2 : _} {x3 : _root_.qbe_tv.Atom} {y3 : _} (h : H.rep F (_root_.qbe_tv.Inst.Un x0 x1 x2 x3) (Pt.qbe_tv.Inst.Un y0 y1 y2 y3)) : x0 = y0 ∧ x1 = y1 ∧ x2 = y2 ∧ x3 = y3 := by
   have ⟨h0, h1, h2, h3⟩ := h.rel
   exact ⟨h0, h1, h2, h3⟩
 theorem Pt.qbe_tv.Inst.Un.make {H : Heap}  {x0 : Aeneas.Std.I32} {y0 : _} {x1 : _root_.qbe_tv.Cls} {y1 : _} {x2 : _root_.qbe_tv.UnOp} {y2 : _} {x3 : _root_.qbe_tv.Atom} {y3 : _} (h0 : x0 = y0) (h1 : x1 = y1) (h2 : x2 = y2) (h3 : x3 = y3) : H.rep .none (_root_.qbe_tv.Inst.Un x0 x1 x2 x3) (Pt.qbe_tv.Inst.Un y0 y1 y2 y3) := by
   refine ⟨⟨h0, h1, h2, h3⟩, ?_⟩
   exact fun _ h => h.elim
-macro "pclose_Inst_Un" : tactic => `(tactic| exact Pt.qbe_tv.Inst.Un.make (by peq) (by peq) (by peq) (by peq))
+macro "pclose_qbe_tv_Inst_Un" : tactic => `(tactic| exact Pt.qbe_tv.Inst.Un.make (by peq) (by peq) (by peq) (by peq))
 theorem Pt.qbe_tv.Inst.Bin.inv {H : Heap} {F : Locs} {x0 : Aeneas.Std.I32} {y0 : _} {x1 : _root_.qbe_tv.Cls} {y1 : _} {x2 : _root_.qbe_tv.BinOp} {y2 : _} {x3 : _root_.qbe_tv.Atom} {y3 : _} {x4 : _root_.qbe_tv.Atom} {y4 : _} (h : H.rep F (_root_.qbe_tv.Inst.Bin x0 x1 x2 x3 x4) (Pt.qbe_tv.Inst.Bin y0 y1 y2 y3 y4)) : x0 = y0 ∧ x1 = y1 ∧ x2 = y2 ∧ x3 = y3 ∧ x4 = y4 := by
   have ⟨h0, h1, h2, h3, h4⟩ := h.rel
   exact ⟨h0, h1, h2, h3, h4⟩
 theorem Pt.qbe_tv.Inst.Bin.make {H : Heap}  {x0 : Aeneas.Std.I32} {y0 : _} {x1 : _root_.qbe_tv.Cls} {y1 : _} {x2 : _root_.qbe_tv.BinOp} {y2 : _} {x3 : _root_.qbe_tv.Atom} {y3 : _} {x4 : _root_.qbe_tv.Atom} {y4 : _} (h0 : x0 = y0) (h1 : x1 = y1) (h2 : x2 = y2) (h3 : x3 = y3) (h4 : x4 = y4) : H.rep .none (_root_.qbe_tv.Inst.Bin x0 x1 x2 x3 x4) (Pt.qbe_tv.Inst.Bin y0 y1 y2 y3 y4) := by
   refine ⟨⟨h0, h1, h2, h3, h4⟩, ?_⟩
   exact fun _ h => h.elim
-macro "pclose_Inst_Bin" : tactic => `(tactic| exact Pt.qbe_tv.Inst.Bin.make (by peq) (by peq) (by peq) (by peq) (by peq))
+macro "pclose_qbe_tv_Inst_Bin" : tactic => `(tactic| exact Pt.qbe_tv.Inst.Bin.make (by peq) (by peq) (by peq) (by peq) (by peq))
 theorem Pt.qbe_tv.Inst.Load.inv {H : Heap} {F : Locs} {x0 : Aeneas.Std.I32} {y0 : _} {x1 : _root_.qbe_tv.Cls} {y1 : _} {x2 : _root_.qbe_tv.MemWidth} {y2 : _} {x3 : Bool} {y3 : _} {x4 : _root_.qbe_tv.Atom} {y4 : _} (h : H.rep F (_root_.qbe_tv.Inst.Load x0 x1 x2 x3 x4) (Pt.qbe_tv.Inst.Load y0 y1 y2 y3 y4)) : x0 = y0 ∧ x1 = y1 ∧ x2 = y2 ∧ x3 = y3 ∧ x4 = y4 := by
   have ⟨h0, h1, h2, h3, h4⟩ := h.rel
   exact ⟨h0, h1, h2, h3, h4⟩
 theorem Pt.qbe_tv.Inst.Load.make {H : Heap}  {x0 : Aeneas.Std.I32} {y0 : _} {x1 : _root_.qbe_tv.Cls} {y1 : _} {x2 : _root_.qbe_tv.MemWidth} {y2 : _} {x3 : Bool} {y3 : _} {x4 : _root_.qbe_tv.Atom} {y4 : _} (h0 : x0 = y0) (h1 : x1 = y1) (h2 : x2 = y2) (h3 : x3 = y3) (h4 : x4 = y4) : H.rep .none (_root_.qbe_tv.Inst.Load x0 x1 x2 x3 x4) (Pt.qbe_tv.Inst.Load y0 y1 y2 y3 y4) := by
   refine ⟨⟨h0, h1, h2, h3, h4⟩, ?_⟩
   exact fun _ h => h.elim
-macro "pclose_Inst_Load" : tactic => `(tactic| exact Pt.qbe_tv.Inst.Load.make (by peq) (by peq) (by peq) (by peq) (by peq))
+macro "pclose_qbe_tv_Inst_Load" : tactic => `(tactic| exact Pt.qbe_tv.Inst.Load.make (by peq) (by peq) (by peq) (by peq) (by peq))
 theorem Pt.qbe_tv.Inst.Store.inv {H : Heap} {F : Locs} {x0 : _root_.qbe_tv.MemWidth} {y0 : _} {x1 : _root_.qbe_tv.Atom} {y1 : _} {x2 : _root_.qbe_tv.Atom} {y2 : _} (h : H.rep F (_root_.qbe_tv.Inst.Store x0 x1 x2) (Pt.qbe_tv.Inst.Store y0 y1 y2)) : x0 = y0 ∧ x1 = y1 ∧ x2 = y2 := by
   have ⟨h0, h1, h2⟩ := h.rel
   exact ⟨h0, h1, h2⟩
 theorem Pt.qbe_tv.Inst.Store.make {H : Heap}  {x0 : _root_.qbe_tv.MemWidth} {y0 : _} {x1 : _root_.qbe_tv.Atom} {y1 : _} {x2 : _root_.qbe_tv.Atom} {y2 : _} (h0 : x0 = y0) (h1 : x1 = y1) (h2 : x2 = y2) : H.rep .none (_root_.qbe_tv.Inst.Store x0 x1 x2) (Pt.qbe_tv.Inst.Store y0 y1 y2) := by
   refine ⟨⟨h0, h1, h2⟩, ?_⟩
   exact fun _ h => h.elim
-macro "pclose_Inst_Store" : tactic => `(tactic| exact Pt.qbe_tv.Inst.Store.make (by peq) (by peq) (by peq))
+macro "pclose_qbe_tv_Inst_Store" : tactic => `(tactic| exact Pt.qbe_tv.Inst.Store.make (by peq) (by peq) (by peq))
 theorem Pt.qbe_tv.Inst.Call.inv {H : Heap} {F : Locs} {x0 : Aeneas.Std.I32} {y0 : _} {x1 : _root_.qbe_tv.Cls} {y1 : _} {x2 : Bool} {y2 : _} {x3 : _root_.qbe_tv.Atom} {y3 : _} {x4 : (Pion.Array _root_.qbe_tv.CallArg)} {y4 : _} (h : H.rep F (_root_.qbe_tv.Inst.Call x0 x1 x2 x3 x4) (Pt.qbe_tv.Inst.Call y0 y1 y2 y3 y4)) : x0 = y0 ∧ x1 = y1 ∧ x2 = y2 ∧ x3 = y3 ∧ H.rep F x4 y4 := by
   have ⟨h0, h1, h2, h3, h4⟩ := h.rel
   exact ⟨h0, h1, h2, h3, ⟨h4, h.dom⟩⟩
@@ -173,21 +173,21 @@ theorem Pt.qbe_tv.Inst.Call.make {H : Heap} {F4 : Locs} {x0 : Aeneas.Std.I32} {y
   exact by
     intro l h; (try simp only [Locs.or] at h)
     exact h4.dom l h
-macro "pclose_Inst_Call" : tactic => `(tactic| exact Pt.qbe_tv.Inst.Call.make (by peq) (by peq) (by peq) (by peq) (by prep))
+macro "pclose_qbe_tv_Inst_Call" : tactic => `(tactic| exact Pt.qbe_tv.Inst.Call.make (by peq) (by peq) (by peq) (by peq) (by prep))
 theorem Pt.qbe_tv.Inst.Alloc.inv {H : Heap} {F : Locs} {x0 : Aeneas.Std.I32} {y0 : _} {x1 : Aeneas.Std.I32} {y1 : _} {x2 : Aeneas.Std.I32} {y2 : _} (h : H.rep F (_root_.qbe_tv.Inst.Alloc x0 x1 x2) (Pt.qbe_tv.Inst.Alloc y0 y1 y2)) : x0 = y0 ∧ x1 = y1 ∧ x2 = y2 := by
   have ⟨h0, h1, h2⟩ := h.rel
   exact ⟨h0, h1, h2⟩
 theorem Pt.qbe_tv.Inst.Alloc.make {H : Heap}  {x0 : Aeneas.Std.I32} {y0 : _} {x1 : Aeneas.Std.I32} {y1 : _} {x2 : Aeneas.Std.I32} {y2 : _} (h0 : x0 = y0) (h1 : x1 = y1) (h2 : x2 = y2) : H.rep .none (_root_.qbe_tv.Inst.Alloc x0 x1 x2) (Pt.qbe_tv.Inst.Alloc y0 y1 y2) := by
   refine ⟨⟨h0, h1, h2⟩, ?_⟩
   exact fun _ h => h.elim
-macro "pclose_Inst_Alloc" : tactic => `(tactic| exact Pt.qbe_tv.Inst.Alloc.make (by peq) (by peq) (by peq))
+macro "pclose_qbe_tv_Inst_Alloc" : tactic => `(tactic| exact Pt.qbe_tv.Inst.Alloc.make (by peq) (by peq) (by peq))
 theorem Pt.qbe_tv.Inst.Sel.inv {H : Heap} {F : Locs} {x0 : Aeneas.Std.I32} {y0 : _} {x1 : _root_.qbe_tv.Cls} {y1 : _} {x2 : _root_.qbe_tv.Atom} {y2 : _} {x3 : _root_.qbe_tv.Atom} {y3 : _} {x4 : _root_.qbe_tv.Atom} {y4 : _} (h : H.rep F (_root_.qbe_tv.Inst.Sel x0 x1 x2 x3 x4) (Pt.qbe_tv.Inst.Sel y0 y1 y2 y3 y4)) : x0 = y0 ∧ x1 = y1 ∧ x2 = y2 ∧ x3 = y3 ∧ x4 = y4 := by
   have ⟨h0, h1, h2, h3, h4⟩ := h.rel
   exact ⟨h0, h1, h2, h3, h4⟩
 theorem Pt.qbe_tv.Inst.Sel.make {H : Heap}  {x0 : Aeneas.Std.I32} {y0 : _} {x1 : _root_.qbe_tv.Cls} {y1 : _} {x2 : _root_.qbe_tv.Atom} {y2 : _} {x3 : _root_.qbe_tv.Atom} {y3 : _} {x4 : _root_.qbe_tv.Atom} {y4 : _} (h0 : x0 = y0) (h1 : x1 = y1) (h2 : x2 = y2) (h3 : x3 = y3) (h4 : x4 = y4) : H.rep .none (_root_.qbe_tv.Inst.Sel x0 x1 x2 x3 x4) (Pt.qbe_tv.Inst.Sel y0 y1 y2 y3 y4) := by
   refine ⟨⟨h0, h1, h2, h3, h4⟩, ?_⟩
   exact fun _ h => h.elim
-macro "pclose_Inst_Sel" : tactic => `(tactic| exact Pt.qbe_tv.Inst.Sel.make (by peq) (by peq) (by peq) (by peq) (by peq))
+macro "pclose_qbe_tv_Inst_Sel" : tactic => `(tactic| exact Pt.qbe_tv.Inst.Sel.make (by peq) (by peq) (by peq) (by peq) (by peq))
 
 instance : Rep _root_.qbe_tv.Block Pt.qbe_tv.Block where
   rel H F x y := match x, y with
@@ -208,7 +208,7 @@ theorem Pt.qbe_tv.Block.mk.make {H : Heap} {F1 F2 : Locs} {x0 : Aeneas.Std.I32} 
   exact by
     intro l h; (try simp only [Locs.or] at h)
     repeat' first | exact h1.dom l h | exact h2.dom l h | rcases h with h | h
-macro "pclose_Block_mk" : tactic => `(tactic| exact Pt.qbe_tv.Block.mk.make (by peq) (by prep) (by prep) (by peq))
+macro "pclose_qbe_tv_Block_mk" : tactic => `(tactic| exact Pt.qbe_tv.Block.mk.make (by peq) (by prep) (by prep) (by peq))
 theorem Pt.qbe_tv.Block.id.same {H : Heap} {F : Locs} {x : _root_.qbe_tv.Block} {y : Pt.qbe_tv.Block} (h : H.rep F x y) : x.id = y.id := (by cases x; cases y; exact (Pt.qbe_tv.Block.mk.inv h).1)
 theorem Pt.qbe_tv.Block.phis.rep {H : Heap} {F : Locs} {x : _root_.qbe_tv.Block} {y : Pt.qbe_tv.Block} (h : H.rep F x y) : H.rep F x.phis y.phis := (by cases x; cases y; exact (Pt.qbe_tv.Block.mk.inv h).2.1)
 theorem Pt.qbe_tv.Block.insts.rep {H : Heap} {F : Locs} {x : _root_.qbe_tv.Block} {y : Pt.qbe_tv.Block} (h : H.rep F x y) : H.rep F x.insts y.insts := (by cases x; cases y; exact (Pt.qbe_tv.Block.mk.inv h).2.2.1)
@@ -233,7 +233,7 @@ theorem Pt.qbe_tv.Func.mk.make {H : Heap} {F2 : Locs} {x0 : Aeneas.Std.I32} {y0 
   exact by
     intro l h; (try simp only [Locs.or] at h)
     exact h2.dom l h
-macro "pclose_Func_mk" : tactic => `(tactic| exact Pt.qbe_tv.Func.mk.make (by peq) (by peq) (by prep))
+macro "pclose_qbe_tv_Func_mk" : tactic => `(tactic| exact Pt.qbe_tv.Func.mk.make (by peq) (by peq) (by prep))
 theorem Pt.qbe_tv.Func.nparams.same {H : Heap} {F : Locs} {x : _root_.qbe_tv.Func} {y : Pt.qbe_tv.Func} (h : H.rep F x y) : x.nparams = y.nparams := (by cases x; cases y; exact (Pt.qbe_tv.Func.mk.inv h).1)
 theorem Pt.qbe_tv.Func.ntemps.same {H : Heap} {F : Locs} {x : _root_.qbe_tv.Func} {y : Pt.qbe_tv.Func} (h : H.rep F x y) : x.ntemps = y.ntemps := (by cases x; cases y; exact (Pt.qbe_tv.Func.mk.inv h).2.1)
 theorem Pt.qbe_tv.Func.blocks.rep {H : Heap} {F : Locs} {x : _root_.qbe_tv.Func} {y : Pt.qbe_tv.Func} (h : H.rep F x y) : H.rep F x.blocks y.blocks := (by cases x; cases y; exact (Pt.qbe_tv.Func.mk.inv h).2.2)
@@ -257,7 +257,7 @@ theorem Pt.qbe_tv.FnInfo.mk.make {H : Heap} {F3 F4 F5 F6 F7 : Locs} {x0 : Aeneas
   exact by
     intro l h; (try simp only [Locs.or] at h)
     repeat' first | exact h3.dom l h | exact h4.dom l h | exact h5.dom l h | exact h6.dom l h | exact h7.dom l h | rcases h with h | h
-macro "pclose_FnInfo_mk" : tactic => `(tactic| exact Pt.qbe_tv.FnInfo.mk.make (by peq) (by peq) (by peq) (by prep) (by prep) (by prep) (by prep) (by prep))
+macro "pclose_qbe_tv_FnInfo_mk" : tactic => `(tactic| exact Pt.qbe_tv.FnInfo.mk.make (by peq) (by peq) (by peq) (by prep) (by prep) (by prep) (by prep) (by prep))
 theorem Pt.qbe_tv.FnInfo.nb.same {H : Heap} {F : Locs} {x : _root_.qbe_tv.FnInfo} {y : Pt.qbe_tv.FnInfo} (h : H.rep F x y) : x.nb = y.nb := (by cases x; cases y; exact (Pt.qbe_tv.FnInfo.mk.inv h).1)
 theorem Pt.qbe_tv.FnInfo.nt.same {H : Heap} {F : Locs} {x : _root_.qbe_tv.FnInfo} {y : Pt.qbe_tv.FnInfo} (h : H.rep F x y) : x.nt = y.nt := (by cases x; cases y; exact (Pt.qbe_tv.FnInfo.mk.inv h).2.1)
 theorem Pt.qbe_tv.FnInfo.ninst.same {H : Heap} {F : Locs} {x : _root_.qbe_tv.FnInfo} {y : Pt.qbe_tv.FnInfo} (h : H.rep F x y) : x.ninst = y.ninst := (by cases x; cases y; exact (Pt.qbe_tv.FnInfo.mk.inv h).2.2.1)
@@ -286,7 +286,7 @@ theorem Pt.qbe_tv.PairCert.mk.make {H : Heap} {F2 F3 : Locs} {x0 : Aeneas.Std.I3
   exact by
     intro l h; (try simp only [Locs.or] at h)
     repeat' first | exact h2.dom l h | exact h3.dom l h | rcases h with h | h
-macro "pclose_PairCert_mk" : tactic => `(tactic| exact Pt.qbe_tv.PairCert.mk.make (by peq) (by peq) (by prep) (by prep) (by peq))
+macro "pclose_qbe_tv_PairCert_mk" : tactic => `(tactic| exact Pt.qbe_tv.PairCert.mk.make (by peq) (by peq) (by prep) (by prep) (by peq))
 theorem Pt.qbe_tv.PairCert.sb.same {H : Heap} {F : Locs} {x : _root_.qbe_tv.PairCert} {y : Pt.qbe_tv.PairCert} (h : H.rep F x y) : x.sb = y.sb := (by cases x; cases y; exact (Pt.qbe_tv.PairCert.mk.inv h).1)
 theorem Pt.qbe_tv.PairCert.tb.same {H : Heap} {F : Locs} {x : _root_.qbe_tv.PairCert} {y : Pt.qbe_tv.PairCert} (h : H.rep F x y) : x.tb = y.tb := (by cases x; cases y; exact (Pt.qbe_tv.PairCert.mk.inv h).2.1)
 theorem Pt.qbe_tv.PairCert.entry.rep {H : Heap} {F : Locs} {x : _root_.qbe_tv.PairCert} {y : Pt.qbe_tv.PairCert} (h : H.rep F x y) : H.rep F x.entry y.entry := (by cases x; cases y; exact (Pt.qbe_tv.PairCert.mk.inv h).2.2.1)
@@ -428,7 +428,7 @@ theorem Pt.qbe_tv.TgtState.closeNew {H : Heap} {x : _root_.qbe_tv.TgtState} {a :
       · exact r18.dom l h
       · exact r20.dom l h⟩
 macro_rules | `(tactic| pobj_open $h) => `(tactic| replace $h := Pt.qbe_tv.TgtState.open $h)
-macro "pclose_TgtState" : tactic => `(tactic| first
+macro "pclose_qbe_tv_TgtState" : tactic => `(tactic| first
   | exact Pt.qbe_tv.TgtState.close (by assumption) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by first | rfl | assumption | (dsimp only; congr 1 <;> first | rfl | assumption)) (by first | rfl | assumption | (dsimp only; congr 1 <;> first | rfl | assumption)) (by assumption) (by assumption) (by assumption)
   | exact Pt.qbe_tv.TgtState.close1 (by assumption) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by first | rfl | assumption | (dsimp only; congr 1 <;> first | rfl | assumption)) (by first | rfl | assumption | (dsimp only; congr 1 <;> first | rfl | assumption)) (by assumption) (by assumption) (by heap_disj) (by assumption)
   | exact Pt.qbe_tv.TgtState.close2 (by assumption) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by first | rfl | assumption | (dsimp only; congr 1 <;> first | rfl | assumption)) (by first | rfl | assumption | (dsimp only; congr 1 <;> first | rfl | assumption)) (by assumption) (by assumption) (by heap_disj) (by assumption)
@@ -470,7 +470,7 @@ theorem Pt.qbe_tv.Cert.mk.make {H : Heap} {F0 F1 F2 F3 F4 F5 F6 F7 F8 : Locs} {x
   exact by
     intro l h; (try simp only [Locs.or] at h)
     repeat' first | exact h0.dom l h | exact h1.dom l h | exact h2.dom l h | exact h3.dom l h | exact h4.dom l h | exact h5.dom l h | exact h6.dom l h | exact h7.dom l h | exact h8.dom l h | rcases h with h | h
-macro "pclose_Cert_mk" : tactic => `(tactic| exact Pt.qbe_tv.Cert.mk.make (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep))
+macro "pclose_qbe_tv_Cert_mk" : tactic => `(tactic| exact Pt.qbe_tv.Cert.mk.make (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep) (by prep))
 theorem Pt.qbe_tv.Cert.vg.rep {H : Heap} {F : Locs} {x : _root_.qbe_tv.Cert} {y : Pt.qbe_tv.Cert} (h : H.rep F x y) : H.rep F x.vg y.vg := (by cases x; cases y; exact (Pt.qbe_tv.Cert.mk.inv h).1)
 theorem Pt.qbe_tv.Cert.svid.rep {H : Heap} {F : Locs} {x : _root_.qbe_tv.Cert} {y : Pt.qbe_tv.Cert} (h : H.rep F x y) : H.rep F x.svid y.svid := (by cases x; cases y; exact (Pt.qbe_tv.Cert.mk.inv h).2.1)
 theorem Pt.qbe_tv.Cert.tvid.rep {H : Heap} {F : Locs} {x : _root_.qbe_tv.Cert} {y : Pt.qbe_tv.Cert} (h : H.rep F x y) : H.rep F x.tvid y.tvid := (by cases x; cases y; exact (Pt.qbe_tv.Cert.mk.inv h).2.2.1)
@@ -506,14 +506,14 @@ theorem Pt.qbe_tv.CertResult.CertOk.make {H : Heap} {F0 : Locs} {x0 : _root_.qbe
   exact by
     intro l h; (try simp only [Locs.or] at h)
     exact h0.dom l h
-macro "pclose_CertResult_CertOk" : tactic => `(tactic| exact Pt.qbe_tv.CertResult.CertOk.make (by prep))
+macro "pclose_qbe_tv_CertResult_CertOk" : tactic => `(tactic| exact Pt.qbe_tv.CertResult.CertOk.make (by prep))
 theorem Pt.qbe_tv.CertResult.CertFail.inv {H : Heap} {F : Locs} {x0 : _root_.qbe_tv.TvFail} {y0 : _} (h : H.rep F (_root_.qbe_tv.CertResult.CertFail x0) (Pt.qbe_tv.CertResult.CertFail y0)) : x0 = y0 := by
   have h0 := h.rel
   exact h0
 theorem Pt.qbe_tv.CertResult.CertFail.make {H : Heap}  {x0 : _root_.qbe_tv.TvFail} {y0 : _} (h0 : x0 = y0) : H.rep .none (_root_.qbe_tv.CertResult.CertFail x0) (Pt.qbe_tv.CertResult.CertFail y0) := by
   refine ⟨h0, ?_⟩
   exact fun _ h => h.elim
-macro "pclose_CertResult_CertFail" : tactic => `(tactic| exact Pt.qbe_tv.CertResult.CertFail.make (by peq))
+macro "pclose_qbe_tv_CertResult_CertFail" : tactic => `(tactic| exact Pt.qbe_tv.CertResult.CertFail.make (by peq))
 
 /-! `eval_bin_const` divides only where `is_safe_div_const` allows it. -/
 namespace PionProofs.QbeTvP

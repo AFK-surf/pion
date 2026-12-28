@@ -1137,7 +1137,111 @@ assert d["ok"] and len(d["packages"]) == 6, d
 mods = re.findall(r"^import Px\.(\w+)$", (px / "App.lean").read_text(), re.M)
 assert len(mods) == 5 == len({m.lower() for m in mods}) and all((px / (m + ".lean")).is_file() for m in mods), mods
 PYEOF
-echo "13. extract-lean --pkg unique resolution, ambiguity error & clean Vlib / disambiguated modules -> OK"
+# `--only` means by a package what `--pkg` does, whatever the module is called and with or without `--pkg`.
+python3 -S - "$PIONC" "$TMP_DIR/lean_col/app" "$TMP_DIR/lean_col_only" "$COL_JSON" <<'PYEOF'
+import json, pathlib, subprocess, sys
+pionc, app, out, d = sys.argv[1], sys.argv[2], pathlib.Path(sys.argv[3]), json.loads(sys.argv[4])
+def run(*opts):
+    subprocess.run(["rm", "-rf", str(out)], check=True)
+    r = subprocess.run([pionc, "extract-lean", "--json", "--out", str(out), *opts, app], capture_output=True, text=True)
+    defs = [l.split()[1] for f in out.glob("Px/*/M*.lean") for l in f.read_text().splitlines() if l.startswith("def ") and "codes" not in l]
+    return r.returncode, defs, r.stdout + r.stderr
+ids = sorted(p["name"] for p in d["packages"] if p["name"].startswith("json"))
+assert len(ids) == 2, d
+for pkg, fn in [("my_pkg", "f1"), ("my__pkg", "f2"), ("mypkg", "f3"), (ids[0], "f"), (ids[1], "f")]:
+    for more in [], ["--pkg", pkg], ["--pkg", "app"]:
+        rc, defs, text = run("--only", f"{pkg}::{fn}", *more)
+        assert rc == 0 and len(defs) == 1 and defs[0].endswith("." + fn), (pkg, more, defs, text)
+for more in [], ["--pkg", ids[0]], ["--pkg", "app"]:
+    rc, _, text = run("--only", "json::f", *more)
+    assert rc == 1 and not out.exists() and all(i in text for i in ids) and "ambiguous" in text, (more, text)
+rc, _, text = run("--only", "mypkg::f3", "--pkg", "my_pkg")
+assert rc == 1 and not out.exists() and "mypkg::f3" in text, text
+rc, _, text = run("--only", "my_pkg::none")
+assert rc == 1 and "`my_pkg::none`" in text, text
+PYEOF
+# `--only` leaves out what the named functions do not reach, also of the constants made at the start.
+lean_pkg only tables use_a 0
+cat > "$TMP_DIR/lean_col/only/src/lib.pion" <<'EOF'
+let A : Array[Int] = [1, 2]
+let B : Array[Int] = [3, 4]
+pub fn use_a() -> Int { A[0] }
+pub fn use_b() -> Int { B[0] }
+EOF
+"$PIONC" extract-lean --only tables::use_a --out "$TMP_DIR/lean_only" "$TMP_DIR/lean_col/only"
+if ! grep -q 'initCell Px.tables.A ' "$TMP_DIR/lean_only/Px/Tables.lean" ||
+  grep -rq 'Px.tables.B\|use_b' "$TMP_DIR/lean_only"; then
+  echo "FAIL: extract-lean --only keeps what tables::use_a does not reach" >&2
+  exit 1
+fi
+# What C may call comes along with a function that calls C, not with one that only compares pointers.
+lean_pkg cbs cbs none 0
+cat > "$TMP_DIR/lean_col/cbs/src/lib.pion" <<'EOF'
+unsafe extern "C" fn poke() -> Unit = "cbs_poke"
+extern "C" fn on_poke() -> Unit = "cbs_on_poke" { () }
+pub unsafe fn same(p : Ptr, q : Ptr) -> Bool { physical_equal(p, q) }
+pub fn run() -> Unit { unsafe { poke() } }
+EOF
+for f in same run; do "$PIONC" extract-lean --only cbs::$f --out "$TMP_DIR/lean_cbs_$f" "$TMP_DIR/lean_col/cbs" > /dev/null; done
+if grep -rq 'on_poke' "$TMP_DIR/lean_cbs_same/Px" || ! grep -rq 'on_poke' "$TMP_DIR/lean_cbs_run/Px"; then
+  echo "FAIL: --only should keep on_poke for cbs::run and leave it out for cbs::same" >&2
+  exit 1
+fi
+# A trait is meant by its last name: the built-in `Eq`, and one that another package calls so.
+lean_pkg eqs eqs none 0
+echo 'pub trait Eq { fn equal(self : Self, b : Self) -> Bool }' > "$TMP_DIR/lean_col/eqs/src/lib.pion"
+lean_pkg eqapp eqapp none 0
+printf '\n[dependencies]\neqs = { path = "../eqs" }\n' >> "$TMP_DIR/lean_col/eqapp/pion.toml"
+cat > "$TMP_DIR/lean_col/eqapp/src/lib.pion" <<'EOF'
+import "eqs"
+pub struct Foo { i : Int }
+impl Eq for Foo { fn equal(a : Foo, b : Foo) -> Bool { a.i == b.i } }
+impl eqs::Eq for Foo { fn equal(self : Foo, b : Foo) -> Bool { self.i > b.i } }
+pub fn other() -> Int { 1 }
+EOF
+"$PIONC" extract-lean --only eqapp::Eq::Foo::equal --out "$TMP_DIR/lean_eq" "$TMP_DIR/lean_col/eqapp" > /dev/null
+if [ "$(grep -c '^def Px.eqapp.*»[.]equal (' "$TMP_DIR/lean_eq/Px/Eqapp/M0.lean")" != 2 ] || grep -q 'other' "$TMP_DIR/lean_eq/Px/Eqapp/M0.lean"; then
+  echo "FAIL: --only eqapp::Eq::Foo::equal should keep both implementations and nothing else" >&2
+  exit 1
+fi
+# A smaller run into the same directory leaves no module of the larger one, and every file of others.
+LEAN_AGAIN="$TMP_DIR/lean_again"
+lean_pkg againapp againapp none 0
+printf '\n[dependencies]\nheap_cases = { path = "%s" }\n' "$ROOT_DIR/tests/lean/heap/heap_cases" >> "$TMP_DIR/lean_col/againapp/pion.toml"
+cat > "$TMP_DIR/lean_col/againapp/src/lib.pion" <<'EOF'
+import "heap_cases"
+pub fn focus() -> String { heap_cases::c_long_tables() }
+EOF
+lean_again() { "$PIONC" extract-lean --pkg againapp "$@" --out "$LEAN_AGAIN" "$TMP_DIR/lean_col/againapp" > /dev/null; }
+lean_again_has() {
+  if [ "$(ls "$LEAN_AGAIN/Px/HeapCases" | LC_ALL=C sort | tr '\n' ' ')" != "$2" ]; then
+    echo "FAIL: extract-lean $1: $(ls "$LEAN_AGAIN/Px/HeapCases")" >&2
+    exit 1
+  fi
+}
+mkdir -p "$LEAN_AGAIN/Px/HeapCases"
+printf '/- It would look like this.\ndef Px.heap_cases.\302\253codes 99\302\273 : List Nat :=\n  []\n-/\n' > "$LEAN_AGAIN/Px/HeapCases/M99.lean"
+for f in Mine M0001 M+1 M98; do echo 'def mine : Bool := true' > "$LEAN_AGAIN/Px/HeapCases/$f.lean"; done
+lean_again --only againapp::focus
+lean_again_has "removed a file it did not write" "M+1.lean M0.lean M0001.lean M98.lean M99.lean Mine.lean "
+lean_again
+[ -f "$LEAN_AGAIN/Px/HeapCases/M1.lean" ] || { echo "FAIL: heap_cases should have more than one module" >&2; exit 1; }
+LEAN_LARGE=$(ls "$LEAN_AGAIN/Px/HeapCases" | LC_ALL=C sort | tr '\n' ' ')
+# One that cannot write the second package leaves the modules of the first, which the old second one imports.
+mv "$LEAN_AGAIN/Pt/Againapp.lean" "$LEAN_AGAIN/keep"
+mkdir "$LEAN_AGAIN/Pt/Againapp.lean"
+if lean_again --only againapp::focus 2> /dev/null; then echo "FAIL: extract-lean that cannot write should fail" >&2; exit 1; fi
+lean_again_has "that cannot write removed a module" "$LEAN_LARGE"
+rmdir "$LEAN_AGAIN/Pt/Againapp.lean"
+mv "$LEAN_AGAIN/keep" "$LEAN_AGAIN/Pt/Againapp.lean"
+lean_again --only againapp::focus
+lean_again_has "kept modules of an earlier run or removed files of others" "M+1.lean M0.lean M0001.lean M98.lean M99.lean Mine.lean "
+# What somebody added to a module is not removed with it.
+lean_again
+printf '\ntheorem mine : 1 + 1 = 2 := rfl\n' >> "$LEAN_AGAIN/Px/HeapCases/M1.lean"
+lean_again --only againapp::focus
+lean_again_has "removed a module with somebody's theorem" "M+1.lean M0.lean M0001.lean M1.lean M98.lean M99.lean Mine.lean "
+echo "13. extract-lean --pkg unique resolution, ambiguity error & clean Vlib / disambiguated modules, --only -> OK"
 
 # ============================================================================
 # 14. Symlinked PION_CACHE_DIR + relative `../model` inside git repos (Astra #1)

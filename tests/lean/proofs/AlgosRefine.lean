@@ -28,7 +28,7 @@ theorem Pt.algos.Point.closeNew {H : Heap} {x : _root_.algos.Point} {a : Addr}  
       · cases h; unfold Heap.at at h0; rw [h0]; exact Option.some_ne_none _
 ⟩
 macro_rules | `(tactic| pobj_open $h) => `(tactic| replace $h := Pt.algos.Point.open $h)
-macro "pclose_Point" : tactic => `(tactic| first
+macro "pclose_algos_Point" : tactic => `(tactic| first
   | exact Pt.algos.Point.close (by assumption) (by first | rfl | assumption | (dsimp only; congr 1 <;> first | rfl | assumption)) (by first | rfl | assumption | (dsimp only; congr 1 <;> first | rfl | assumption)) (by assumption) (by assumption) (by assumption)
   | exact Pt.algos.Point.closeNew (by assumption) (by first | rfl | assumption | (dsimp only; congr 1 <;> first | rfl | assumption)) (by first | rfl | assumption | (dsimp only; congr 1 <;> first | rfl | assumption)))
 
@@ -71,7 +71,7 @@ theorem Pt.algos.Rect.closeNew {H : Heap} {x : _root_.algos.Rect} {a : Addr} {G0
       · exact r1.dom l h
       · exact r2.dom l h⟩
 macro_rules | `(tactic| pobj_open $h) => `(tactic| replace $h := Pt.algos.Rect.open $h)
-macro "pclose_Rect" : tactic => `(tactic| first
+macro "pclose_algos_Rect" : tactic => `(tactic| first
   | exact Pt.algos.Rect.close (by assumption) (by prep) (by prep) (by prep) (by assumption) (by assumption) (by assumption)
   | exact Pt.algos.Rect.close1 (by assumption) (by prep) (by prep) (by prep) (by assumption) (by assumption) (by heap_disj) (by assumption)
   | exact Pt.algos.Rect.close2 (by assumption) (by prep) (by prep) (by prep) (by assumption) (by assumption) (by heap_disj) (by assumption)

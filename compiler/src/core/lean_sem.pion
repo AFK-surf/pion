@@ -33,6 +33,8 @@ struct SmItem {
   mut recursive : Bool
   /// It and all it reaches have a Lean form.
   mut closed : Bool
+  /// Nothing that was asked for reaches it (`only`): it is left out.
+  mut dropped : Bool
   /// What keeps it from that when it is not in the item itself.
   mut needs : String
   /// A constant that is made once, before the program starts, by `.init`: every constant but those
@@ -43,6 +45,8 @@ struct SmItem {
   mut exported : Option[Bool]
   /// Functions reached through values, so without needing their definitions first.
   mut soft : Array[Int]
+  /// It calls a C function that is not the runtime's: while that runs, C can call what the program exports.
+  mut calls_c : Bool
   /// It is also a function value or the body of one: it has an entry in the code table.
   mut coded : Bool
   /// How many parameters are part of the function's value: those for the bounds and, of the
@@ -78,6 +82,9 @@ struct SmG {
   impls : Map[String, Array[SmImpl]]
   /// The C name of an `extern "C" fn` with a body to its key and whether it is `#any_thread`.
   csyms : Map[String, (String, Bool)]
+  /// The items of the declarations that have a name in the source: `pkg::name`, `pkg::Type::name`,
+  /// `pkg::Trait::Type::name`. A function and a constant can have the same.
+  decls : Map[String, Array[Int]]
 }
 
 ///|
@@ -115,6 +122,8 @@ pub struct LeanSemResult {
   pkgs : Array[LeanSemPkg]
   /// What has no Lean form, and why. Empty if that keeps nothing of the extracted packages out.
   missing : Array[(String, String)]
+  /// The names of `only` that no function or constant has.
+  unknown : Array[String]
 }
 
 ///|
@@ -154,6 +163,8 @@ fn sm_reserved() -> Array[String] {
     "unreachableM", "panicM", "ubM", "ubE", "liftVal", "callT", "callClos", "callImpl", "chooseM", "extT", "discard", "decodeM", "dField", "ClosId", "iShl", "iShr", "uShl", "uShr", "iDiv", "iRem", "uDiv",
     "uRem", "rec", "recOn", "casesOn", "below", "brecOn", "noConfusion", "noConfusionType", "mk",
     "toCtorIdx", "ctorIdx", "ctorElim", "ctorElimType", "sizeOf_spec", "ndrec", "ndrecOn", "ext", "ext_iff", "injEq", "inj", "code", "body", "init", "codes", "export", "exports", "threads", "start", "table",
+    // no variable of a pattern: two names at once, or a constructor's
+    "Array", "bind", "instDecidableEqStr", "not_imp_self", "trans", "isFalse", "isTrue", "ofColex", "ofLex", "rfl", "toColex", "toLex",
   ]
 }
 
@@ -403,11 +414,42 @@ fn sm_step(x : SmX, ind : Int, t : Ty, v : String) -> String {
 }
 
 ///|
+/// How long a list of numbers can be before it is written as one number (`sm_words`).
+let SM_LONG_TABLE : Int = 256
+
+///|
+/// The numbers of `ds` (canonical decimal, `l_int_text`) as one hexadecimal number, the first one lowest: Lean reads
+/// each element of a list literal by itself, which takes minutes for the dictionary of a compressor.
+fn sm_words(ds : Array[String], ty : String, bits : Int) -> String {
+  let sb = StringBuilder()
+  sb.write_string("(Rt." + (if ty.starts_with("U") { "words" } else { "swords" }) + " ." + ty + " " + ds.length().to_string() + " 0x")
+  for i in 0..<ds.length() {
+    let v = qbe_parse_int64_lit(ds[ds.length() - 1 - i])
+    for k in 0..<bits / 4 { sb.write_byte(str_code_at("0123456789abcdef", (v >> (bits - 4 - 4 * k)).to_int() & 15).to_byte()) }
+  }
+  sb.write_string(")")
+  sb.to_string()
+}
+
+///|
+/// The elements of an array literal.
+fn sm_list(x : SmX, ind : Int, es : Array[LExpr], t : Ty) -> String {
+  let w = match t { TInt => ("I32", 32); TInt64 => ("I64", 64); TUInt => ("U32", 32); TUInt64 => ("U64", 64); TByte => ("U8", 8); TInt8 => ("I8", 8); _ => ("", 0) }
+  if es.length() > SM_LONG_TABLE && w.1 > 0 {
+    let ds : Array[String] = []
+    for e in es { if e is LLit(_, s, _) { ds.push(s) } else { break } }
+    if ds.length() == es.length() { return sm_words(ds, w.0, w.1) }
+  }
+  "[" + sm_join(sm_map(es, fn(a) { sm_expr(x, ind, a) }), ", ") + "]"
+}
+
+///|
 fn sm_str_lit(s : String) -> String {
   if str_is_valid_utf8(s) { return "(Str.lit " + lean_string_lit(s) + ")" }
   let bs : Array[String] = []
-  for i in 0..<s.length() { bs.push(str_code_at(s, i).to_string() + "#u8") }
-  "(Str.mk [" + sm_join(bs, ", ") + "])"
+  for i in 0..<s.length() { bs.push(str_code_at(s, i).to_string()) }
+  if bs.length() > SM_LONG_TABLE { return "(Str.mk " + sm_words(bs, "U8", 8) + ")" }
+  "(Str.mk [" + sm_join(sm_map(bs, fn(b) { b + "#u8" }), ", ") + "])"
 }
 
 ///|
@@ -479,7 +521,7 @@ fn sm_expr(x : SmX, ind : Int, e : LExpr) -> String {
     LTuple(es, _) => "(" + sm_join(sm_map(es, fn(a) { sm_expr(x, ind, a) }), ", ") + ")"
     LArrayLit(es, t) => {
       let et = sm_ty(x, l_elem_ty(t))
-      let v = "[" + sm_join(sm_map(es, fn(a) { sm_expr(x, ind, a) }), ", ") + "]"
+      let v = sm_list(x, ind, es, l_elem_ty(t))
       match t {
         TImmArray(_) => "(" + v + " : List " + et + ")"
         TArray(_) | TFixedArray(_) => sm_step(x, ind, t, "Rt.Array.lit " + et + " " + v)
@@ -1831,6 +1873,7 @@ fn sm_builtin(x : SmX, ind : Int, f : String, a : Array[String], tys : Array[Ty]
       match if m == "new" { ret } else { tys[0] } {
         TChannel(t) => {
           if is_in("send_via recv_via") {
+            x.item.calls_c = true
             let ty = sm_ty(x, t)
             let how = if sm_flat(x.g, t) && !sm_has_never(x.g, t) { "(Rt.C.anyVal " + ty + ") (fun _ => pure ())" } else { "(Rt.C.anyObj " + sm_c(x, "take", true, t) + ") (Rt.C.drop " + sm_c(x, "give", true, t) + ")" }
             return step("Rt.Channel." + m + " " + ty + " (" + sm_c_name(x, tys[0]) + ") " + how + all)
@@ -1985,7 +2028,7 @@ fn sm_prim(x : SmX, ind : Int, f : String, a : Array[String], tys : Array[Ty], r
 }
 
 ///|
-/// A call of the C function `f`.
+/// A call of the C function `f`, or of a builtin that is described as one.
 fn sm_ext(x : SmX, ind : Int, f : String, a : Array[String], tys : Array[Ty], ret : Ty) -> Option[(String, Bool)] {
   let mode = if starts_with_str(f, "Pion.World.") || starts_with_str(f, "Pion.RtPrim.tcp_write") || f == "Pion.RtPrim.bytes_copy_to_ptr" || f == "Pion.FsWriteAtomicBytes" { ".readOnly " } else { ".readWrite " }
   let args : Array[String] = []
@@ -2025,7 +2068,7 @@ fn sm_ext(x : SmX, ind : Int, f : String, a : Array[String], tys : Array[Ty], re
   let d = sm_content_ty(ret)
   if !sm_flat(x.g, d) { return Some((sm_c(x, "take", false, ret) + " " + returned(TPtr), true)) }
   let conv = { let c = sm_content_in(x, ret); if f == "Pion.FsMmapRo" { c.replace("Rt.Bytes.lit", "Rt.Bytes.mapped") } else { c } }
-  if conv == "pure" { return Some((if done.length() == 0 { "extT " + sm_ty(x, d) + " " + tail } else { "pure " + returned(d) }, true)) }
+  if conv == "pure" { return Some(if done.length() == 0 { ("extT " + sm_ty(x, d) + " " + tail, true) } else { (returned(d), false) }) }
   Some((conv + " " + returned(d), true))
 }
 
@@ -2116,11 +2159,13 @@ fn sm_call(x : SmX, ind : Int, d : String, t : Ty, c : LCallee, args : Array[LAr
   }
   let mut step = true
   let call = match c {
-    CItem(key, _, _) if starts_with_str(key, "ext:") && !x.g.idx.contains(key) =>
+    CItem(key, _, _) if starts_with_str(key, "ext:") && !x.g.idx.contains(key) => {
+      x.item.calls_c = true
       match sm_ext(x, ind, slice_str(key, 4, key.length()), vs, tys, t) {
-        Some((s, _)) => s
+        Some((s, st)) => { step = st; s }
         None => sm_no(x, "extern arguments")
       }
+    }
     CItem(key, targs, _) => {
       let mut f = sm_ref(x, key)
       if x.g.idx.get(key) is Some(i) {
@@ -2168,7 +2213,7 @@ fn sm_call(x : SmX, ind : Int, d : String, t : Ty, c : LCallee, args : Array[LAr
     return
   }
   let r = sm_fresh(x)
-  ln_line(x.out, ind, "let " + r + " ← " + call)
+  ln_line(x.out, ind, "let " + r + (if step { " ← " } else { " := " }) + call)
   let has = (match t { TUnit | TNever => false; _ => true })
   let n = outs.length() + (if has { 1 } else { 0 })
   // The `mut` arguments are written before the result: `x = f(mut x)` ends with the result.
@@ -2620,7 +2665,7 @@ fn sm_add(g : SmG, key : String, pkg : Int, lean : String, tps : Array[String], 
   g.idx.set(key, g.items.length())
   g.items.push(SmItem::{
     key: key, pkg: pkg, lean: lean, type_params: tps, lower: lower, use: SmUse::{ why: [], tys: [] }, bounds: bounds,
-    cell: false, exported: None, soft: [], coded: false, captured: bounds.length() + captured, boxed: boxed, lfn: None, deps: [], scc: -1, recursive: false, closed: false, needs: "",
+    cell: false, exported: None, soft: [], calls_c: false, coded: false, captured: bounds.length() + captured, boxed: boxed, lfn: None, deps: [], scc: -1, recursive: false, closed: false, dropped: false, needs: "",
   })
 }
 
@@ -2655,6 +2700,15 @@ fn sm_bounds(tc : TypeChecker, bs : Array[TypeBound], fds : Array[FnDecl]) -> Ar
 }
 
 ///|
+/// The item `key` is what `name` of package `pkg` means in the source.
+fn sm_decl(g : SmG, key : String, pkg : String, name : String) -> Unit {
+  let i = match g.idx.get(key) { Some(i) => i; None => return }
+  let l = g.decls.get(pkg + "::" + name).unwrap_or([])
+  if !l.contains(i) { l.push(i) }
+  g.decls.set(pkg + "::" + name, l)
+}
+
+///|
 /// Every function, method and constant with a body.
 fn sm_collect(g : SmG, inputs : Array[LlbcInput]) -> Unit {
   for pi, inp in inputs {
@@ -2672,6 +2726,7 @@ fn sm_collect(g : SmG, inputs : Array[LlbcInput]) -> Unit {
               sm_add(g, key, pi, "Px." + sm_path([inp.name, item]), fd.type_params, sm_bounds(tc, fd.type_bounds, [fd]), 0, Map([]), fn() {
                 pir_lower_fn_subst(lg, tc, fd, fi, Map([]), key)
               })
+              sm_decl(g, key, inp.name, item)
             }
           }
           DImpl(id) => {
@@ -2697,6 +2752,10 @@ fn sm_collect(g : SmG, inputs : Array[LlbcInput]) -> Unit {
                     pir_lower_fn_subst(lg, tc, md, fi, Map([]), key, outer=bounds)
                   })
                   if g.idx.get(key) is Some(i) && !ms.contains(i) { ms.push(i) }
+                  let of = qual_pair(ii.target_type).1 + "::" + md.name
+                  sm_decl(g, key, inp.name, of)
+                  let tr = canon_trait_name(tc, ii.trait_name)
+                  sm_decl(g, key, inp.name, (if tr == sm_eq_trait() { "Eq" } else { qual_pair(tr).1 }) + "::" + of)
                 }
               }
               break
@@ -2711,6 +2770,7 @@ fn sm_collect(g : SmG, inputs : Array[LlbcInput]) -> Unit {
               sm_add(g, key, pi, "Px." + sm_path([inp.name, ed.name]), [], [], 0, Map([]), fn() {
                 pir_lower_stmts_fn(lg, tc, ed.name, ed.body, ps, ei.param_tys, ei.ret_ty)
               })
+              sm_decl(g, key, inp.name, ed.name)
               if g.idx.get(key) is Some(i) {
                 g.items[i].exported = Some(ed.any_thread)
                 g.items[i].coded = true
@@ -2721,9 +2781,11 @@ fn sm_collect(g : SmG, inputs : Array[LlbcInput]) -> Unit {
               // A function can have the same name, and `let` is no name.
               let path = if sig_feff_finfo(tc, cd.name) is Some(_) || tc.extern_fns.contains(cd.name) { [inp.name, cd.name, "let"] } else { [inp.name, cd.name] }
               // Of a `#thread_local` binding this is the function that computes a thread's value.
-              sm_add(g, (if cd.is_thread_local { "tl:" } else { "const:" }) + tc.pkg_name + "::" + cd.name, pi, "Px." + sm_path(path), [], [], 0, Map([]), fn() {
+              let key = (if cd.is_thread_local { "tl:" } else { "const:" }) + tc.pkg_name + "::" + cd.name
+              sm_add(g, key, pi, "Px." + sm_path(path), [], [], 0, Map([]), fn() {
                 pir_lower_expr_fn(lg, tc, cd.name, cd.value, ct)
               })
+              sm_decl(g, key, inp.name, cd.name)
             }
           _ => ()
         }
@@ -2733,9 +2795,11 @@ fn sm_collect(g : SmG, inputs : Array[LlbcInput]) -> Unit {
 }
 
 ///|
-/// Extracts every function of `inputs` (upstream first) that has a Lean form.
-pub fn lean_sem_extract(inputs : Array[LlbcInput]) -> LeanSemResult {
-  let g = SmG::{ inputs: inputs, items: [], idx: Map([]), types: [], type_idx: Map([]), lgs: [], impls: Map([]), csyms: Map([]) }
+/// Extracts every function of `inputs` (upstream first) that has a Lean form. `only`, if not empty, names
+/// (as in `SmG.decls`) the functions and constants that are wanted: what these do not reach is left out, also of what
+/// the program starts with, and all that they reach has to have a Lean form.
+pub fn lean_sem_extract(inputs : Array[LlbcInput], only~ : Array[String]) -> LeanSemResult {
+  let g = SmG::{ inputs: inputs, items: [], idx: Map([]), types: [], type_idx: Map([]), lgs: [], impls: Map([]), csyms: Map([]), decls: Map([]) }
   sm_collect(g, inputs)
   sm_add_bounds(g)
   sm_const_cells(g)
@@ -2756,9 +2820,10 @@ pub fn lean_sem_extract(inputs : Array[LlbcInput]) -> LeanSemResult {
     let rec = comp.length() > 1 || ln_self_loop(adj, comp[0])
     for i in comp { g.items[i].scc = si; g.items[i].recursive = rec }
   }
-  let ttext = sm_emit_types(g)
+  let unknown = sm_drop(g, only)
+  let ttext = sm_emit_types(g, only.length() > 0)
   for it in g.items {
-    it.closed = it.use.why.length() == 0
+    it.closed = it.use.why.length() == 0 && !it.dropped
     for j in it.use.tys { if !g.types[j].closed { sm_open(it, "type " + g.types[j].lean + ": " + sm_type_why(g, j, [])) } }
   }
   let mut again = true
@@ -2772,7 +2837,36 @@ pub fn lean_sem_extract(inputs : Array[LlbcInput]) -> LeanSemResult {
     }
   }
   let modules = sm_layout(g, sccs)
-  sm_result(g, inputs, modules, ttext)
+  let r = sm_result(g, inputs, modules, ttext, only.length() > 0)
+  LeanSemResult::{ ..r, unknown: unknown }
+}
+
+///|
+/// Marks what `only` leaves out, and returns the names of it that nothing has.
+fn sm_drop(g : SmG, only : Array[String]) -> Array[String] {
+  if only.length() == 0 { return [] }
+  for it in g.items { it.dropped = true }
+  let todo : Array[Int] = []
+  let unknown : Array[String] = []
+  for n in only {
+    match g.decls.get(n) {
+      Some(l) => todo.extend(l)
+      None => unknown.push(n)
+    }
+  }
+  let mut c = false
+  while todo.pop() is Some(i) {
+    let it = g.items[i]
+    if !it.dropped { continue }
+    if it.calls_c && !c {
+      c = true
+      for j, e in g.items { if e.exported is Some(_) { todo.push(j) } }
+    }
+    it.dropped = false
+    todo.extend(it.deps)
+    todo.extend(it.soft)
+  }
+  unknown
 }
 
 ///|
@@ -2896,7 +2990,7 @@ fn sm_inits(g : SmG, inp : LlbcInput) -> Array[String] {
   for f in inp.pkg.files { for d in f.decls { if d is DConst(cd) { l_push_unique(names, cd.name) } } }
   for n in names {
     let it = match g.idx.get("const:" + inp.tc.pkg_name + "::" + n) { Some(i) => g.items[i]; None => continue }
-    if !it.cell { continue }
+    if !it.cell || it.dropped { continue }
     let whole = match it.lfn { Some(f) => sm_is_cell(g, f.ret_ty); None => false }
     out.push((if whole { "Rt.initCell " } else { "Rt.initSlot " }) + it.lean + " " + it.lean + ".init")
   }
@@ -2906,7 +3000,7 @@ fn sm_inits(g : SmG, inp : LlbcInput) -> Array[String] {
 ///|
 fn sm_exports(g : SmG, pi : Int, threads : Bool) -> Array[String] {
   let out : Array[String] = []
-  for it in g.items { if it.pkg == pi && it.exported is Some(any) && (any || !threads) { out.push(it.lean + ".export") } }
+  for it in g.items { if it.pkg == pi && !it.dropped && it.exported is Some(any) && (any || !threads) { out.push(it.lean + ".export") } }
   out
 }
 
@@ -2931,7 +3025,7 @@ fn sm_uses(inputs : Array[LlbcInput], pi : Int) -> Array[String] {
 }
 
 ///|
-fn sm_result(g : SmG, inputs : Array[LlbcInput], modules : Array[Array[LeanSemModule]], ttext : Array[Array[String]]) -> LeanSemResult {
+fn sm_result(g : SmG, inputs : Array[LlbcInput], modules : Array[Array[LeanSemModule]], ttext : Array[Array[String]], only : Bool) -> LeanSemResult {
   let pkgs : Array[LeanSemPkg] = []
   let missing : Array[(String, String)] = []
   let mut whole = true
@@ -2942,9 +3036,10 @@ fn sm_result(g : SmG, inputs : Array[LlbcInput], modules : Array[Array[LeanSemMo
     }
     let mut items = 0
     for it in g.items {
-      if it.pkg != pi { continue }
-      // Every package in the output is started, and C can call what it exports.
-      if it.closed { items = items + 1 } else if inp.seed || it.exported is Some(_) || it.cell { whole = false }
+      if it.pkg != pi || it.dropped { continue }
+      // Every package in the output is started, and C can call what it exports. What `only` keeps
+      // was asked for, or is reached from that.
+      if it.closed { items = items + 1 } else if only || inp.seed || it.exported is Some(_) || it.cell { whole = false }
       for w in it.use.why { missing.push((it.key, w)) }
       if it.needs.length() > 0 { missing.push((it.key, "it needs " + it.needs)) }
     }
@@ -2954,5 +3049,5 @@ fn sm_result(g : SmG, inputs : Array[LlbcInput], modules : Array[Array[LeanSemMo
   for t in g.types {
     for w in t.use.why { missing.push(("type " + t.lean, w)) }
   }
-  LeanSemResult::{ pkgs: pkgs, missing: if whole { [] } else { missing } }
+  LeanSemResult::{ pkgs: pkgs, missing: if whole { [] } else { missing }, unknown: [] }
 }

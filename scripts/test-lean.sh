@@ -114,6 +114,23 @@ echo "=== [1/7] pionc extract-lean ==="
 cd "$PROJ"
 sh "$ROOT_DIR/tests/lean/heap/extract.sh" "$PIONC" "$HEAP"
 mv "$HEAP/check/Pt" "$HEAP/check/Px" "$PROJ/"
+# `--only` keeps all that has the name in the source and what that reaches, and refuses a name that nothing has.
+"$PIONC" extract-lean --only heap_cases::c_long_tables --out "$HEAP/only" "$ROOT_DIR/tests/lean/heap/heap_cases"
+grep -q '^def Px.heap_cases.c_long_tables ' "$HEAP/only/Px/HeapCases/M0.lean"
+# While C runs it can call any `extern "C" fn` of the program.
+"$PIONC" extract-lean --only heap_cases::from_c --out "$HEAP/from_c" "$ROOT_DIR/tests/lean/heap/heap_cases"
+"$PIONC" extract-lean --only heap_cases::plus_1 --only heap_cases::Sq::area --out "$HEAP/same" "$ROOT_DIR/tests/lean/heap/heap_cases"
+if grep -q '^def Px.heap_cases.c_zig_names ' "$HEAP"/only/Px/HeapCases/M*.lean ||
+  ! grep -q '^def Px.heap_cases.plus_1 ' "$HEAP/same/Px/HeapCases/M0.lean" ||
+  ! grep -qF 'def Px.heap_cases.plus_1.«let».init ' "$HEAP/same/Px/HeapCases/M0.lean" ||
+  ! grep -qF 'def Px.heap_cases.«Shape for Sq».area ' "$HEAP/same/Px/HeapCases/M0.lean" ||
+  ! grep -qF 'Px.heap_cases.on_locks.export' "$HEAP/from_c/Px/HeapCases.lean" ||
+  "$PIONC" extract-lean --only heap_cases::no_such_name --out "$HEAP/none" "$ROOT_DIR/tests/lean/heap/heap_cases" 2>/dev/null ||
+  "$PIONC" extract-lean --only heap_cases::plus_1::let --out "$HEAP/none" "$ROOT_DIR/tests/lean/heap/heap_cases" 2>/dev/null ||
+  [ -e "$HEAP/none" ]; then
+  echo "FAIL: extract-lean --only" >&2
+  exit 1
+fi
 python3 -I "$ROOT_DIR/tests/lean/heap/exec.py" "$ROOT_DIR" "$HEAP/run" "$PROJ" $RUN_PKGS
 (
   cd "$ROOT_DIR"

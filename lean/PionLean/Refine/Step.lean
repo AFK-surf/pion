@@ -10,11 +10,12 @@ one, `Heap.rep H F x y` for what is known of the present heap, `Heap.From H₀ T
 namespace PionLean.Sem
 open Lean Elab Tactic Meta
 
-/-- `t`, whose running out of recursion or steps is a failure like others. -/
+/-- `t`, whose running out of recursion or steps is a failure like others: the message says no longer that it was the
+limits, for `first` does not go on after such an error. -/
 elab "guarded " t:tacticSeq : tactic => do
   let now ← IO.getNumHeartbeats
-  withTheReader Core.Context (fun c => { c with maxHeartbeats := 20000 * 1000, initHeartbeats := now }) do
-    tryCatchRuntimeEx (evalTactic t) fun e => throwError e.toMessageData
+  tryCatchRuntimeEx (withTheReader Core.Context (fun c => { c with maxHeartbeats := 20000 * 1000, initHeartbeats := now }) (evalTactic t)) fun e => do
+    if e.isRuntime then throwError "over the limits" else throw e
 
 /-- Closes `Locs.Disj A B`. -/
 syntax "heap_disj" : tactic
