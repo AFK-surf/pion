@@ -117,6 +117,19 @@ This spec is the **single source of truth** shared by `runtime/`, `vendor/qbe/`,
          what a callback parameter is given, and what it returns to be written to;
          a top-level or `#thread_local` `let` that the callee, or anything it calls, can write to (reading one, or taking a handle out of one to use it, does not count).
          A C function that gets more than one `Ptr` could write one of them to where another points, so it counts as writing to such a `let` when it is used as a value (`let g = c_prepare; g(h.p, SLOT.p)`): what it is given there is not looked at.
+         Called by its name, it counts when it gets a `Ptr` together with another address, also that of memory from `ptr_alloc`, of a buffer or of a text (`c_exec(h.p, sql.as_cstr())`): C could leave the one behind the other, and find it there at a later call.
+         `ptr_null()` and `c_fn_ptr(cb)` are no addresses, and texts and buffers alone hold no `Ptr` that C could leave (`c_open(path.as_cstr(), bytes_data_ptr(b))`).
+         In the function that has the handle, C may likewise get nothing beside it but numbers, `ptr_null()` and `c_fn_ptr(cb)`.
+         Memory that holds a pointer counts so, too, since C, and whoever else gets its address or reads it, gets at every pointer in it:
+         `ptr_write_ptr` counts unless it writes `ptr_null()` or `c_fn_ptr(cb)`;
+         `array_data_ptr` and `fixed_array_data_ptr` count unless the array cannot hold a `Ptr` and its type is clear before the body is checked (`let a : Array[Int] = pick(xs)`).
+         A function of another package counts so in every use when its parameters can bring more than one `Ptr`, at once or one after the other: two parameters, a tuple or a `struct` with two, an `Array`, a `mut` field, a callback that gives or gets one, an `enum` or a generic `struct` with one.
+         Its body is not inspected, and its package's header speaks only of the `let`s of that package.
+         What is in the private fields of a `struct` counts as one, since only functions that got one `Ptr` each can have put it there.
+         Such a function also counts when its result gives, other than in a private field, a place for a `Ptr` (an `Array`, a `Map`, a `Channel`, a `mut` field) or a function that can be given one (`let k = dep::later(h.p); k(SLOT)`): the package may have a `Ptr` already.
+         It counts when a type parameter has a bound, too, also one that only the result has (`fn get[T : Maker](p : Ptr) -> T`): the caller chose the code that it runs then.
+         What such a function does with a single `Ptr` is not noticed, though it counts where the body is inspected: it may follow that one to another, make a number of it (`ptr_addr`), write it into a `Bytes` (a top-level `let` of its package, or one that it is given), or write the address of that `Bytes` to where it points.
+         Numbers and bytes that are read from the memory behind a `Ptr` (`ptr_read_i64`, `bytes_from_ptr`) count as numbers and bytes everywhere, also where they are an address.
          `Ptr`, function values, `dyn Trait`, an unconstrained type parameter, `Strong`, `Weak`, `Scope` and every type containing one of them can hold a `Ptr`; `World` cannot.
        - The result of a call is uniquely owned when the body only returns new values, for methods with a non-`Send` receiver, through `Result` and `Option` taken apart with `match`, `if let`, or `?`, and through functions that hand on such a result.
          Of what the result takes over, the body may keep no part under any name, from where it was made to the end of the function:

@@ -130,40 +130,38 @@ fn uc_slot(params : Array[Param], off : Int, args : Array[Expr], ai : Int) -> In
 
 ///|
 /// `mode == 0`: can hold a `Ptr`; `1`: has a writable place for a `Ptr`; `2`: as
-/// another parameter, can receive a `Ptr` or supply a `Ptr` out-argument.
+/// another parameter, can receive a `Ptr` or supply a `Ptr` out-argument; `3`: as
+/// a result, gives another package a place to put a `Ptr`, or a function to call
+/// with one, which a private field does not.
 fn uc_ptr_ty(tc : TypeChecker, t : Ty, mode : Int, visiting : Array[String]) -> Bool {
   match t {
     TInt | TInt64 | TUInt | TUInt64 | TDouble | TFloat | TBool | TByte | TInt8 | TChar | TString | TStrView
     | TBytes | TBytesView | TImmBytes | TImmBytesView | TStringBuilder | TUnit | TWorld | TAtomicInt | TNever => false
-    TPtr => mode != 1
-    TArray(e) | TFixedArray(e) | TChannel(e) | TMutex(e) => uc_ptr_ty(tc, e, 0, visiting)
-    TMap(k, v) => uc_ptr_ty(tc, k, 0, visiting) || uc_ptr_ty(tc, v, 0, visiting)
+    TPtr => mode == 0 || mode == 2
+    TStrong(e) | TWeak(e) if mode == 3 => uc_ptr_ty(tc, e, 3, visiting)
+    TArray(e) | TFixedArray(e) | TChannel(e) | TMutex(e) => uc_ptr_ty(tc, e, if mode == 3 { 2 } else { 0 }, visiting)
+    TMap(k, v) => uc_ptr_ty(tc, TArray(k), mode, visiting) || uc_ptr_ty(tc, TArray(v), mode, visiting)
     TImmArray(e) | TOption(e) => uc_ptr_ty(tc, e, mode, visiting)
     TResult(a, b) => uc_ptr_ty(tc, a, mode, visiting) || uc_ptr_ty(tc, b, mode, visiting)
-    TTuple(es) => {
-      for e in es { if uc_ptr_ty(tc, e, mode, visiting) { return true } }
-      false
-    }
+    TTuple(es) => { for e in es { if uc_ptr_ty(tc, e, mode, visiting) { return true } }; false }
     TFn(ps, r) => {
       if mode == 0 { return true }
-      for p in ps { if uc_ptr_ty(tc, p, 0, visiting) { return true } }
+      for p in ps { if uc_ptr_ty(tc, p, if mode == 3 { 2 } else { 0 }, visiting) { return true } }
       uc_ptr_ty(tc, r, mode, visiting)
     }
     TStruct(name, args) | TEnum(name, args) => {
       // Answered once for each type without arguments. A question met on the way
       // to another may lean on that one's.
-      if mode != 2 && args.length() == 0 {
+      if mode < 2 && args.length() == 0 {
         let kept = if mode == 1 { tc.fn_facts.takes_ptr } else { tc.fn_facts.holds_ptr }
         match kept.get(name) { Some(b) => return b; None => () }
       }
       let outer = visiting.length() == 0
       let b = uc_named_ptr_ty(tc, t, name, args, mode, visiting)
-      if outer && mode != 2 && args.length() == 0 {
-        (if mode == 1 { tc.fn_facts.takes_ptr } else { tc.fn_facts.holds_ptr }).set(name, b)
-      }
+      if outer && mode < 2 && args.length() == 0 { (if mode == 1 { tc.fn_facts.takes_ptr } else { tc.fn_facts.holds_ptr }).set(name, b) }
       b
     }
-    _ => true
+    _ => mode != 3
   }
 }
 
@@ -177,11 +175,9 @@ fn uc_named_ptr_ty(tc : TypeChecker, t : Ty, name : String, args : Array[Ty], mo
     match tc_lookup_struct_info(tc, name) {
       Some(si) => {
         let subst = make_subst(si.decl.type_params, args)
-        let mut i = 0
-        while i < si.field_tys.length() {
-          let fm = if mode == 1 && si.field_muts[i] { 0 } else { mode }
-          if uc_ptr_ty(tc, subst_ty(si.field_tys[i], subst), fm, visiting) { return true }
-          i = i + 1
+        for i in 0..<si.field_tys.length() {
+          let fm = if !si.field_muts[i] { mode } else if mode == 1 { 0 } else if mode == 3 { 2 } else { mode }
+          if !(mode == 3 && si.decl.fields[i].is_priv) && uc_ptr_ty(tc, subst_ty(si.field_tys[i], subst), fm, visiting) { return true }
         }
         false
       }
@@ -1330,9 +1326,36 @@ fn ug_all(c : UcWrites, es : Array[Expr]) -> Unit {
 
 ///|
 fn ug_callee(c : UcWrites, cal : UcCallee) -> Unit {
-  if c.why == "" && !uc_holds(c.tc, cal, "g") {
+  if c.why != "" { return }
+  if !uc_holds(c.tc, cal, "g") {
     c.why = "calls `" + uc_name(c.tc, cal) + "`"
     c.via = Some((cal, "g"))
+  } else if cal.ip is Some(ip) && uc_two_ptrs(ip.tc, cal.fi.param_tys, 0) {
+    c.why = "gives `" + uc_name(c.tc, cal) + "`, which is in another package, more than one pointer"
+  } else if cal.ip is Some(ip) && uc_ptr_ty(ip.tc, cal.fi.ret_ty, 3, []) {
+    c.why = "gets a place for a pointer, or a function that takes one, from `" + uc_name(c.tc, cal) + "`, which is in another package"
+  }
+}
+
+///|
+/// Whether values of the types `ts` can bring two pointers, at once or one after the other: whoever has both can store the
+/// one where the other points. What is in private fields counts as one: only functions of that package can have put it
+/// there, and each of them got one at most.
+fn uc_two_ptrs(tc : TypeChecker, ts : Array[Ty], depth : Int) -> Bool {
+  let held : Array[Ty] = []
+  for t in ts { if uc_ptr_ty(tc, t, 2, []) { held.push(t) } }
+  if held.length() != 1 { return held.length() > 1 }
+  match held[0] {
+    TPtr => false
+    TOption(e) if depth < 8 => uc_two_ptrs(tc, [e], depth + 1)
+    TTuple(es) if depth < 8 => uc_two_ptrs(tc, es, depth + 1)
+    TStruct(n, args) if args.is_empty() && depth < 8 && tc_lookup_struct_info(tc, n) is Some(si) => {
+      for i, t in si.field_tys {
+        if !si.decl.fields[i].is_priv && uc_ptr_ty(tc, t, 2, []) { return si.field_muts[i] || uc_two_ptrs(tc, si.field_tys, depth + 1) }
+      }
+      false
+    }
+    _ => true
   }
 }
 
@@ -1455,15 +1478,10 @@ fn ug(c : UcWrites, e : Expr) -> Unit {
         EIdent(n, _) if call_is_let(tc, n) => ug_fail(c, "calls `" + n + "`")
         EIdent(n, _) if call_is_decl(tc, n) =>
           match tc.extern_fns.get(n) {
-            Some(ei) => if ug_uses_c(c, n, ei, called=true) { ug_fail(c, "calls `" + n + "`") } else { ug_c_args(c, n, args) }
+            Some(ei) => if ug_uses_c(c, n, ei, called=true) { ug_fail(c, "calls `" + n + "`") } else { ug_c_args(c, ei, n, args) }
             None => match uc_fn(tc, n) { Some(cal) => ug_callee(c, cal); None => ug_fail(c, "calls `" + n + "`") }
           }
-        EIdent(n, _) =>
-          if n == "ptr_write_ptr" && !(args.length() > 0 && ug_is_cell(c, args[0])) {
-            ug_fail(c, "writes a pointer to memory with `ptr_write_ptr`")
-          } else if n == "ptr_addr" {
-            ug_fail(c, "makes a number from a pointer with `ptr_addr`")
-          }
+        EIdent(n, _) => ug_fail(c, ug_raw_why(c, n, args))
         EPath(q, n, _) => ug_path(c, q, n, args=Some(args))
         _ => ug(c, callee)
       }
@@ -1490,51 +1508,6 @@ fn ug_addr_of(c : UcWrites, e : Expr) -> Expr {
 }
 
 ///|
-/// Memory the function got itself.
-fn ug_is_cell(c : UcWrites, e : Expr) -> Bool {
-  match e {
-    EIdent(n, _) =>
-      !c.tc.consts.contains(n) && (match uc_once(c.t, n) {
-        Some(b) if !b.is_mut && !b.reassigned =>
-          match b.init { Some(ECall(f, _, _)) => uc_builtin(c.t, f) == "ptr_alloc"; _ => false }
-        _ => false
-      })
-    _ => false
-  }
-}
-
-fn ug_buf_local(c : UcWrites, e : Expr, d : Int) -> Bool {
-  if d > 8 || ug_from_global(c, e) { return false }
-  match e {
-    ENamedArg(_, _, x, _) | EMove(x, _) => ug_buf_local(c, x, d + 1)
-    EIdent(n, _) => uc_is_param(c.fd, n) || match uc_once(c.t, n) {
-      Some(b) if !b.is_mut && !b.reassigned => match b.init { Some(init) => ug_buf_local(c, init, d + 1); None => false }
-      _ => false
-    }
-    _ => true
-  }
-}
-
-///|
-fn ug_c_args(c : UcWrites, name : String, args : Array[Expr]) -> Unit {
-  if args.length() < 2 { return }
-  let mut ptrs = 0; let mut kept = ""
-  for a in args {
-    let x = match a { ENamedArg(_, _, x, _) => x; x => x }
-    let made = ug_is_cell(c, x) || match x {
-      ECall(f, ds, _) => {
-        let n = uc_builtin(c.t, f)
-        n == "ptr_null" || n == "c_fn_ptr" || ((n == "bytes_data_ptr" || n == "array_data_ptr" || n == "fixed_array_data_ptr") && ds.length() == 1 && ug_buf_local(c, ds[0], 0))
-      }
-      _ => false
-    }
-    if !made && (match uc_ty(c.t, x) { Some(t) => t is TPtr; None => true }) { ptrs = ptrs + 1 }
-    match ug_place(c, x) { Some((n, Some(TPtr))) => kept = n; _ => () }
-  }
-  if ptrs > 1 { ug_fail(c, if kept != "" { "gives the C function `" + name + "` the top-level `" + kept + "` together with another pointer" } else { "gives the C function `" + name + "` more than one pointer" }) }
-}
-
-///|
 fn ug_path(c : UcWrites, q : String, m : String, args~ : Option[Array[Expr]] = None) -> Unit {
   let tc = c.tc
   if str_arr_contains(c.fd.type_params, q) { return ug_fail(c, "calls `" + q + "::" + m + "`") }
@@ -1546,7 +1519,7 @@ fn ug_path(c : UcWrites, q : String, m : String, args~ : Option[Array[Expr]] = N
       match ip.tc.extern_fns.get(m) {
         Some(ei) => {
           ug_fail(c, ug_c_why(ei, q + "::" + m, called~))
-          if args is Some(xs) { ug_c_args(c, m, xs) }
+          if args is Some(xs) { ug_c_args(c, ei, m, xs) }
         }
         None => ug_fail(c, "calls `" + q + "::" + m + "`")
       }
@@ -1873,23 +1846,6 @@ fn uc_keeps(tc : TypeChecker, env : Env, b : VarBinding, cal : UcCallee, slot : 
 }
 
 ///|
-/// An argument of a C function that is no place to write a pointer to: `Send`
-/// data, or an address made for the call.
-fn uc_c_arg_ok(tc : TypeChecker, env : Env, e : Expr) -> Bool {
-  match e {
-    ENamedArg(_, _, x, _) => uc_c_arg_ok(tc, env, x)
-    ECall(EIdent(n, _), ds, _) if !call_is_local(env, n) && call_is_builtin(tc, n) =>
-      n == "ptr_null" || n == "c_fn_ptr" || ((n == "bytes_data_ptr" || n == "array_data_ptr" || n == "fixed_array_data_ptr") && ds.length() == 1 && match ds[0] {
-        EIdent(bn, _) => env_lookup(env, bn) is Some(_)
-        EField(x, _, _) | EIndex(x, _, _) => { let rn = uf_root(x); rn != "" && env_lookup(env, rn) is Some(_) }
-        EPath(_, _, _) => false
-        _ => true
-      })
-    _ => expr_is_known_pure_send(tc, env, e)
-  }
-}
-
-///|
 /// The local argument `e` is, or whose `Ptr` it is (`h.p`).
 fn uc_arg_name(tc : TypeChecker, env : Env, e : Expr, only_unique~ : Bool = true) -> String {
   match e {
@@ -1932,7 +1888,7 @@ fn uc_call_keeps(
       if uc_holds_ptr(tc, ret_ty) { return uc_lose(env, b, "the C function `" + name + "` makes a pointer from it") }
       let mut i = 0
       while i < args.length() {
-        if i != idx && !uc_c_arg_ok(tc, env, args[i]) {
+        if i != idx && !uc_c_number(ei, i) && !uc_c_arg_ok(tc, env, args[i]) {
           let slot = uc_slot(ei.decl.params, 0, args, i)
           return uc_lose(env, b, "the C function `" + name + "` can write a pointer made from it through " +
             (if slot >= 0 { "parameter `" + ei.decl.params[slot].name + "`" } else { "another argument" }))
@@ -2191,8 +2147,15 @@ fn uc_explain(tc : TypeChecker, cal : UcCallee, kind : String, seen : Array[Stri
     tc.fn_facts.missing = true
     return ""
   }
-  if cal.ip is Some(_) {
-    return ""
+  if cal.ip is Some(ip) {
+    if kind != "g" { return "" }
+    return "is in another package" + (if uc_brings_code(ip.tc, cal.fi) {
+      " and runs code that the caller chose: a method of a type parameter or of a `dyn`, or a conversion"
+    } else if mg_has_cb_export(ip.tc, cal.key) {
+      " and gives C a closure"
+    } else {
+      ", where a top-level `let` could keep a pointer"
+    })
   }
   let (why, via) = if kind == "g" {
     let c = uc_writes(ctc, cal.fi)
@@ -2307,17 +2270,11 @@ fn uc_pkg_quiet(tc : TypeChecker) -> Bool {
     let mut quiet = true
     let has_unsafe = !tc.fn_facts.pkg_forbid_unsafe
     for n in tc.consts.keys() {
-      match tc.consts.get(n) {
-        Some(t) if (if has_unsafe { uc_can_stash_unsafe(tc, t, []) } else { uc_takes_ptr(tc, t) }) => { quiet = false; break }
-        _ => ()
-      }
+      if tc.consts.get(n) is Some(t) && (if has_unsafe { uc_can_stash_unsafe(tc, t, []) } else { uc_takes_ptr(tc, t) }) { quiet = false; break }
     }
     if quiet {
       for n in tc.imported_pkgs.keys() {
-        match tc.imported_pkgs.get(n) {
-          Some(ip) if !(if ip.tc.from_stub { ip.tc.stub_fresh.contains(EVERY_FN + ":g") } else { uc_pkg_quiet(ip.tc) }) => { quiet = false; break }
-          _ => ()
-        }
+        if tc.imported_pkgs.get(n) is Some(ip) && !(if ip.tc.from_stub { ip.tc.stub_fresh.contains(EVERY_FN + ":g") } else { uc_pkg_quiet(ip.tc) }) { quiet = false; break }
       }
     }
     tc.fn_facts.quiet = if quiet { 1 } else { 2 }
@@ -2327,10 +2284,10 @@ fn uc_pkg_quiet(tc : TypeChecker) -> Bool {
 
 ///|
 /// Whether `fi` can run code its caller chose other than through the function
-/// values it is given: a trait method of a type parameter or of a `dyn`, or a
-/// conversion.
+/// values it is given: a trait method of a type parameter, which the result alone
+/// can settle (`fn get[T : Make](p : Ptr) -> T`), or of a `dyn`, or a conversion.
 fn uc_brings_code(tc : TypeChecker, fi : FnInfo) -> Bool {
-  if fn_has_into_param(fi.decl.params) { return true }
+  if fn_has_into_param(fi.decl.params) || !fi.decl.type_bounds.is_empty() { return true }
   for t in fi.param_tys { if uc_ty_open(tc, t, []) { return true } }
   false
 }
