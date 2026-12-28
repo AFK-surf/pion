@@ -207,13 +207,15 @@ def plan(rows, producers, cutoff, now=None):
         else:
             keep[ident] = "outside allowlist"
             continue
-        # lean-pion-cas churns rapidly on main; cap it to LEAN_CAS_KEEP newest
+        # lean-pion-cas and lean-proof churn rapidly on main and restore by exact key
+        # (or prefix fallback for lean-pion-cas); cap both to LEAN_CAS_KEEP newest
         # entries per (lane, version) while keeping a short grace window so
         # concurrent PR restores do not hit a cache deleted mid-run.
-        if ident not in priority and lane.startswith("lean-pion-cas-"):
+        # Retired keys (priority == 0) never enter the 72h recent hold.
+        if ident not in priority and lane.startswith(("lean-pion-cas-", "lean-proof-")):
             if now is not None and max(created, accessed) >= now - LEAN_CAS_GRACE:
                 keep.setdefault(ident, "recent")
-        elif max(created, accessed) >= cutoff:
+        elif priority.get(ident) != 0 and max(created, accessed) >= cutoff:
             keep.setdefault(ident, "recent")
         if ident not in priority:
             priority[ident] = 1
@@ -230,7 +232,7 @@ def plan(rows, producers, cutoff, now=None):
                 complete.setdefault(generation, ident)
                 if latest_full_created is None or created > latest_full_created:
                     latest_full_created = created
-        keep_n = LEAN_CAS_KEEP if lane.startswith("lean-pion-cas-") else 2
+        keep_n = LEAN_CAS_KEEP if lane.startswith(("lean-pion-cas-", "lean-proof-")) else 2
         for ident in list(complete.values())[:keep_n]:
             keep.setdefault(ident, "recent complete generation")
         # A partial fill for an input that never completed can still be resumed,

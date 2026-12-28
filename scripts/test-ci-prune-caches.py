@@ -137,7 +137,8 @@ class Protection(unittest.TestCase):
                                     dict(last_accessed_at=NEW)), 20):
             self.rows[i] = entry(i, LEGACY + str(i) * 32, **change)
         self.execute()
-        self.assertEqual(self.fake.deleted, [7])
+        # Retired keys (priority 0) bypass the 72h recent hold; other refs stay protected.
+        self.assertEqual(self.fake.deleted, [7, 22, 21])
 
     def test_retired_msys2_v1(self):
         self.rows[30] = entry(30, "msys2-ucrt64-v1-gcc")
@@ -147,8 +148,8 @@ class Protection(unittest.TestCase):
         self.rows[34] = entry(34, "msys2-ucrt64-v1-other")
         self.rows[35] = entry(35, "msys2-clangarm64-v3-clang")
         candidates, keep = p.plan(self.rows, self.keys, CUTOFF)
-        self.assertEqual(set(candidates), {7, 30, 31})
-        self.assertEqual(keep[32], "recent")
+        self.assertEqual(set(candidates), {7, 30, 31, 32})
+        self.assertNotIn(32, keep)
         self.assertEqual(keep[33], "other ref")
         self.assertEqual(keep[34], "outside allowlist")
         self.assertEqual(keep[35], "outside allowlist")
@@ -267,6 +268,37 @@ class Protection(unittest.TestCase):
         self.assertEqual(set(later_candidates), {7, 41, 42, 43, 44})
         self.assertTrue({50, 51} <= later_keep.keys())
 
+    def test_lean_proof_v4_hard_cap_and_grace(self):
+        # 5 fresh lean-proof-v4 entries (3 aged 2h..3h past 30m grace; 2 newest at 10m/5m kept).
+        lp_pre = p.LEAN_PROOF + "1" * 64 + "-" + "2" * 64 + "-Linux-X64-v4.4.0-" + "3" * 40 + "-"
+        fmt = lambda delta: (NOW - delta).strftime("%Y-%m-%dT%H:%M:%SZ")
+        for ident, mins in ((40, 180), (41, 150), (42, 120), (43, 10), (44, 5)):
+            ts = fmt(p.dt.timedelta(minutes=mins))
+            self.rows[ident] = entry(ident, lp_pre + f"{ident:064x}", created_at=ts, last_accessed_at=ts)
+        # Grace-window checks relative to the two kept newest entries (43, 44).
+        self.rows[50] = entry(50, lp_pre + f"{50:064x}", created_at=fmt(p.dt.timedelta(minutes=29)),
+                              last_accessed_at=fmt(p.dt.timedelta(minutes=29)))
+        self.rows[51] = entry(51, lp_pre + f"{51:064x}", created_at=OLD,
+                              last_accessed_at=fmt(p.dt.timedelta(minutes=15)))
+        self.rows[52] = entry(52, lp_pre + f"{52:064x}", created_at=fmt(p.dt.timedelta(minutes=30)),
+                              last_accessed_at=fmt(p.dt.timedelta(minutes=30)))
+        self.rows[53] = entry(53, lp_pre + f"{53:064x}", created_at=fmt(p.dt.timedelta(minutes=30, seconds=1)),
+                              last_accessed_at=fmt(p.dt.timedelta(minutes=30, seconds=1)))
+        self.rows[60] = entry(60, lp_pre + "a" * 64, ref="refs/pull/1/merge", created_at=NEW, last_accessed_at=NEW)
+        self.rows[61] = entry(61, lp_pre + "short", created_at=NEW, last_accessed_at=NEW)
+        candidates, keep = p.plan(self.rows, self.keys, CUTOFF, now=NOW)
+        self.assertEqual(set(candidates), {7, 40, 41, 42, 53})
+        self.assertEqual(keep[50], "recent")
+        self.assertEqual(keep[51], "recent")
+        self.assertEqual(keep[52], "recent")
+        self.assertTrue({43, 44} <= keep.keys())
+        self.assertEqual(keep[60], "other ref")
+        self.assertEqual(keep[61], "outside allowlist")
+        # Once past the 30m grace window, 50/51/52 become eligible while 43/44 remain.
+        later_candidates, later_keep = p.plan(self.rows, self.keys, CUTOFF, now=NOW + p.dt.timedelta(minutes=31))
+        self.assertEqual(set(later_candidates), {7, 40, 41, 42, 50, 51, 52, 53})
+        self.assertTrue({43, 44} <= later_keep.keys())
+
     def test_aged_orphan_part(self):
         prefix = p.ZIG + "arm64-prep-v5-"
         # Newer complete generation in the same (arm64-prep, version) group.
@@ -305,8 +337,8 @@ class Protection(unittest.TestCase):
         self.rows[34] = entry(34, prefix + "short-full-" + "5" * 16)
         self.rows[35] = entry(35, prefix + h + "-other-" + "6" * 16)
         candidates, keep = p.plan(self.rows, self.keys, CUTOFF)
-        self.assertEqual(set(candidates), {7, 30, 31})
-        self.assertEqual(keep[32], "recent")
+        self.assertEqual(set(candidates), {7, 30, 31, 32})
+        self.assertNotIn(32, keep)
         self.assertEqual(keep[33], "other ref")
         self.assertEqual(keep[34], "outside allowlist")
         self.assertEqual(keep[35], "outside allowlist")
@@ -341,10 +373,10 @@ class Protection(unittest.TestCase):
         self.rows[27] = entry(27, retired_v3 + "6" * 64, last_accessed_at=NEW)
         self.rows[28] = entry(28, retired_v3 + "7" * 64, ref="refs/pull/1/merge")
         candidates, keep = p.plan(self.rows, self.keys, CUTOFF)
-        self.assertEqual(candidates[:2], [7, 25])
-        self.assertEqual(set(candidates), {7, 8, 9, 13, 17, 21, 25})
+        self.assertEqual(candidates[:3], [7, 25, 27])
+        self.assertEqual(set(candidates), {7, 8, 9, 13, 17, 21, 25, 27})
         self.assertTrue({10, 11, 14, 15, 18, 19, 22, 23} <= keep.keys())
-        self.assertEqual(keep[27], "recent")
+        self.assertNotIn(27, keep)
         self.assertEqual(keep[28], "other ref")
         for bad in (12, 16, 20, 24, 26):
             self.assertEqual(keep[bad], "outside allowlist")
@@ -537,7 +569,9 @@ def replay(path):
     for i in candidates:
         row = rows[i]
         assert row["ref"] == p.MAIN
-        if not row["key"].startswith(p.LEAN_CAS):
+        if p.RETIRED.fullmatch(row["key"]):
+            continue
+        if not row["key"].startswith((p.LEAN_CAS, p.LEAN_PROOF)):
             assert max(p.timestamp(row[k]) for k in ("created_at", "last_accessed_at")) < CUTOFF
         else:
             assert max(p.timestamp(row[k]) for k in ("created_at", "last_accessed_at")) < NOW - p.LEAN_CAS_GRACE

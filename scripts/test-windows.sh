@@ -298,6 +298,76 @@ PYEOF
   fi
   echo "[PASS] bg-lib Windows Job Object assign-failure fail-closed verified (rc=$_inj_rc, winerr=5, workload not started)"
 }
+# Bound concurrent background tasks on the 4-vCPU runner (LPT-ordered below)
+# so 30 job trees do not thrash the NT kernel, CAS index lock and wall-clock
+# assertions; each task still uses at most PION_JOBS=2 internal workers (explicit
+# --jobs flags override it, and diag_compile/check.py pops PION_JOBS itself).
+PION_WIN_MAX_BG="${PION_WIN_MAX_BG:-6}"
+bg_queue_task() {
+  bg_task_count
+  while [ "$BG_TASK_COUNT" -ge "$PION_WIN_MAX_BG" ]; do
+    bg_task_wait_any
+    bg_task_count
+  done
+  bg_task "$@"
+}
+bg_queue_task_low() {
+  bg_task_count
+  while [ "$BG_TASK_COUNT" -ge "$PION_WIN_MAX_BG" ]; do
+    bg_task_wait_any
+    bg_task_count
+  done
+  bg_task_low "$@"
+}
+cli_check_one() {
+  _cc_id="$1"
+  _cc_rel="$2"
+  bg_queue_task "$_cc_id" "pionc CLI check ($_cc_rel)" env PIONC_W="$PIONC_W" ROOT_DIR="$ROOT_DIR" \
+    PION_CACHE_DIR="$TMP_DIR/cas_$_cc_id" python3 -S "$ROOT_DIR/tests/e2e/$_cc_rel" "$PIONC_W"
+}
+# Architecture-independent suites rebalanced from windows-x86_64-e2e to
+# windows-arm64 (and run in local MODE=full) so zero tests are dropped while
+# win_e stays under the 3-minute hard cap. Pass PION_JOBS=2 via env per task
+# so it does not leak into caller steps or the windows-arm64 post command.
+enqueue_win_arch_indep_tests() {
+  _wq_prio="${1:-normal}"
+  if [ "$_wq_prio" = low ]; then
+    _wq_fn=bg_queue_task_low
+  else
+    _wq_fn=bg_queue_task
+  fi
+  _wq_pionc_w="$(cygpath -w "$PIONC")"
+  _wq_have_py=0
+  command -v python3 >/dev/null 2>&1 && _wq_have_py=1
+  if [ "$_wq_have_py" = 1 ]; then
+    "$_wq_fn" p144_1 "tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh [1/4]" env PION_JOBS=2 PION_SHARD=1/4 \
+      sh "$ROOT_DIR/tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh" "$PIONC"
+  fi
+  "$_wq_fn" bg_tasks_selftest "scripts/test-bg-tasks.sh" sh "$ROOT_DIR/scripts/test-bg-tasks.sh"
+  "$_wq_fn" setup_pion_rest "scripts/test-setup-pion-ci.sh (non-toolchain)" \
+    env PION_JOBS=2 PION_SETUP_TEST_SKIP=toolchain PION_TEST_REAL_PIONC="$_wq_pionc_w" \
+    sh "$ROOT_DIR/scripts/test-setup-pion-ci.sh"
+  if [ "$_wq_have_py" = 1 ]; then
+    "$_wq_fn" p144_0 "tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh [0/4]" env PION_JOBS=2 PION_SHARD=0/4 \
+      sh "$ROOT_DIR/tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh" "$PIONC"
+  fi
+  "$_wq_fn" cli_docs_docs "pionc CLI check (pionc_docs/check.py)" env PION_JOBS=2 PIONC_W="$_wq_pionc_w" \
+    ROOT_DIR="$ROOT_DIR" PION_CACHE_DIR="$TMP_DIR/cas_cli_docs_docs" \
+    python3 -S "$ROOT_DIR/tests/e2e/pionc_docs/check.py" "$_wq_pionc_w"
+  "$_wq_fn" cli_diag_compile "pionc CLI check (diag_compile/check.py)" env PION_JOBS=2 PIONC_W="$_wq_pionc_w" \
+    ROOT_DIR="$ROOT_DIR" PION_CACHE_DIR="$TMP_DIR/cas_cli_diag_compile" \
+    python3 -S "$ROOT_DIR/tests/e2e/diag_compile/check.py" "$_wq_pionc_w"
+  "$_wq_fn" setup_pion_tc "scripts/test-setup-pion-ci.sh (toolchain-windows)" \
+    env PION_SETUP_TEST_ONLY=toolchain-windows PION_SETUP_TEST_DEADLINE_S=60 sh "$ROOT_DIR/scripts/test-setup-pion-ci.sh"
+  mkdir -p "$TMP_DIR/cas_pkg_install" "$TMP_DIR/cas_diag_deps"
+  "$_wq_fn" pkg_install "tests/e2e/pkg_install/run_e2e.sh" env PION_JOBS=2 CC="$CC" \
+    TMPDIR="$TMP_DIR/cas_pkg_install" PION_CACHE_DIR="$TMP_DIR/cas_pkg_install" \
+    sh "$ROOT_DIR/tests/e2e/pkg_install/run_e2e.sh" "$PIONC"
+  "$_wq_fn" diag_deps "tests/e2e/diag_deps/run_e2e.sh" env PION_JOBS=2 CC="$CC" \
+    TMPDIR="$TMP_DIR/cas_diag_deps" PION_CACHE_DIR="$TMP_DIR/cas_diag_deps" \
+    sh "$ROOT_DIR/tests/e2e/diag_deps/run_e2e.sh" "$PIONC"
+}
+
 if [ "$MODE" != "e2e" ]; then
 verify_bg_win_job
 
@@ -601,6 +671,9 @@ echo "[PASS] Windows ${WIN_ARCH} (${WIN_QBE_T}) multi-unit parallel direct_obj b
 seg_mark "[4.5/5] multi-unit parallel build"
 
 if [ "$MODE" = "bootstrap" ]; then
+  if [ "$WIN_QBE_T" = arm64_win ]; then
+    enqueue_win_arch_indep_tests low
+  fi
   bg_task_join test_rt
   seg_mark "test_rt join"
   bg_task_join s3_smoke
@@ -608,6 +681,12 @@ if [ "$MODE" = "bootstrap" ]; then
   bg_task_join s4_repro
   bg_task_join s4_prov
   bg_task_join fp_asm
+  while [ -n "$BG_TASKS" ]; do
+    bg_task_wait_any
+  done
+  if [ "$WIN_QBE_T" = arm64_win ]; then
+    seg_mark "arch-independent suites join"
+  fi
   if [ "${PION_WIN_BOOTSTRAP_E2E:-0}" = 1 ]; then
     start_x64_package_tests
     bg_task_join diag_deps
@@ -669,20 +748,7 @@ if [ "${PION_WIN_CPU_SAMPLE:-0}" = 1 ] && command -v typeperf.exe >/dev/null 2>&
   MSYS_NO_PATHCONV=1 typeperf.exe '\Processor(*)\% Processor Time' -si 2 > "$TMP_DIR/cpu_sample.csv" 2>/dev/null &
   CPU_SAMPLER_PID="$!"
 fi
-# Bound concurrent background tasks on the 4-vCPU runner (LPT-ordered below)
-# so 30 job trees do not thrash the NT kernel, CAS index lock and wall-clock
-# assertions; each task still uses at most PION_JOBS=2 internal workers (explicit
-# --jobs flags override it, and diag_compile/check.py pops PION_JOBS itself).
-PION_WIN_MAX_BG="${PION_WIN_MAX_BG:-6}"
 export PION_JOBS=2
-bg_queue_task() {
-  bg_task_count
-  while [ "$BG_TASK_COUNT" -ge "$PION_WIN_MAX_BG" ]; do
-    bg_task_wait_any
-    bg_task_count
-  done
-  bg_task "$@"
-}
 # Wave 0: the steps that need none of the MSYS2 packages the CI job installs in
 # the background (gcc, openssl, gzip, diffutils; only Python, the MSYS2 base
 # shell tools, LLVM clang + MSVC, out/pionc_win.exe and out/qbe.exe), started
@@ -690,22 +756,12 @@ bg_queue_task() {
 # done, skip starting shorter Wave 0 tasks early so global LPT ordering keeps
 # the longest tasks on the first slots.
 PIONC_W="$(cygpath -w "$PIONC")"
-cli_check_one() {
-  _cc_id="$1"
-  _cc_rel="$2"
-  bg_queue_task "$_cc_id" "pionc CLI check ($_cc_rel)" env PIONC_W="$PIONC_W" ROOT_DIR="$ROOT_DIR" \
-    PION_CACHE_DIR="$TMP_DIR/cas_$_cc_id" python3 -S "$ROOT_DIR/tests/e2e/$_cc_rel" "$PIONC_W"
-}
 # The cold MSVC build on its own CAS (longest Wave 0 step).
 bg_queue_task msvc_cstub "WIN_CSTUB_PAR MSVC" python3 -S "$ROOT_DIR/scripts/test-windows-msvc-cstub.py" \
   "$TMP_DIR" "$ROOT_DIR" "$PIONC" "$PION_QBE"
 WAVE0_REST_STARTED=0
 if [ -n "${PION_WAIT_PACMAN_DIR:-}" ] && [ ! -f "$PION_WAIT_PACMAN_DIR/pacman.rc" ]; then
   WAVE0_REST_STARTED=1
-  bg_queue_task bg_tasks_selftest "scripts/test-bg-tasks.sh" sh "$ROOT_DIR/scripts/test-bg-tasks.sh"
-  bg_queue_task setup_pion_tc "scripts/test-setup-pion-ci.sh (toolchain-windows)" \
-    env PION_SETUP_TEST_ONLY=toolchain-windows PION_SETUP_TEST_DEADLINE_S=60 sh "$ROOT_DIR/scripts/test-setup-pion-ci.sh"
-  cli_check_one cli_docs_docs pionc_docs/check.py
   cli_check_one cli_docs_wasm diag_wasm_size/check.py
 fi
 seg_mark "[5/5] start Wave 0"
@@ -1165,8 +1221,10 @@ for _p in $STD_E2E_REST; do
 done
 HAVE_OPENSSL_PY=0
 command -v openssl >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1 && HAVE_OPENSSL_PY=1
-HAVE_PY=0
-command -v python3 >/dev/null 2>&1 && HAVE_PY=1
+
+if [ "$MODE" = full ]; then
+  enqueue_win_arch_indep_tests normal
+fi
 
 # shellcheck disable=SC2086
 bg_queue_task std_unit "std unit tests" sh "$ROOT_DIR/scripts/test-windows-std.sh" "$PIONC" "$ROOT_DIR" \
@@ -1174,27 +1232,17 @@ bg_queue_task std_unit "std unit tests" sh "$ROOT_DIR/scripts/test-windows-std.s
 [ "$HAS_STD_FS" = 1 ] && bg_queue_task std_fs "std e2e (std/fs)" sh "$ROOT_DIR/std/fs/e2e/run_e2e.sh" "$PIONC"
 bg_queue_task core_test "compiler unit tests" env PION_CACHE_DIR="$TMP_DIR/cas_core" \
   sh "$ROOT_DIR/scripts/core-test.sh" "$PIONC"
-if [ "$HAVE_PY" = 1 ]; then
-  bg_queue_task p144_1 "tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh [1/4]" env PION_SHARD=1/4 sh "$ROOT_DIR/tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh" "$PIONC"
-fi
 bg_queue_task prebuilt "tests/e2e/prebuilt/run_e2e.sh" env CC="$CC" sh "$ROOT_DIR/tests/e2e/prebuilt/run_e2e.sh" "$PIONC"
 [ "$HAS_STD_JSON" = 1 ] && bg_queue_task std_json "std e2e (std/json)" sh "$ROOT_DIR/std/json/e2e/run_e2e.sh" "$PIONC"
 bg_queue_task embed "tests/e2e/embed_build_info/run_e2e.sh" sh "$ROOT_DIR/tests/e2e/embed_build_info/run_e2e.sh" "$PIONC"
-[ "$WAVE0_REST_STARTED" = 1 ] || bg_queue_task bg_tasks_selftest "scripts/test-bg-tasks.sh" sh "$ROOT_DIR/scripts/test-bg-tasks.sh"
 bg_queue_task p98 "tests/e2e/p98_section_gc/run_e2e.sh" sh "$ROOT_DIR/tests/e2e/p98_section_gc/run_e2e.sh" "$PIONC"
 if [ "$HAVE_OPENSSL_PY" = 1 ]; then
   bg_queue_task fetch "std/fetch e2e" sh "$ROOT_DIR/std/fetch/e2e/run_e2e.sh" "$PIONC"
 fi
-bg_queue_task setup_pion_rest "scripts/test-setup-pion-ci.sh (non-toolchain)" \
-  env PION_SETUP_TEST_SKIP=toolchain PION_TEST_REAL_PIONC="$PIONC_W" sh "$ROOT_DIR/scripts/test-setup-pion-ci.sh"
 if [ "$HAVE_OPENSSL_PY" = 1 ]; then
   bg_queue_task tls "std/tls e2e" sh "$ROOT_DIR/std/tls/e2e/run_e2e.sh" "$PIONC"
 fi
 bg_queue_task fg_git "Windows locked git dependency" sh "$TMP_DIR/fg_git.sh" "$PIONC" "$TMP_DIR"
-if [ "$HAVE_PY" = 1 ]; then
-  bg_queue_task p144_0 "tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh [0/4]" env PION_SHARD=0/4 sh "$ROOT_DIR/tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh" "$PIONC"
-fi
-[ "$WAVE0_REST_STARTED" = 1 ] || cli_check_one cli_docs_docs pionc_docs/check.py
 bg_queue_task proc_unit "std/proc unit tests" sh -euc '
   _rc=0
   J="$("$1" test --json "$2/std/proc")" || _rc=$?
@@ -1222,7 +1270,6 @@ bg_queue_task dial_unit "std/dial unit tests" sh -euc '
   printf "%s" "$J" | grep -q "\"failed\":0"
 ' sh "$PIONC" "$ROOT_DIR"
 bg_queue_task link_test "tests/e2e/p_link_test_section/run_e2e.sh" sh "$ROOT_DIR/tests/e2e/p_link_test_section/run_e2e.sh" "$PIONC"
-cli_check_one cli_diag_compile diag_compile/check.py
 bg_queue_task cstub "Windows cstub CAS + parallel cstub CAS (MinGW)" \
   sh "$ROOT_DIR/scripts/test-windows-cstub.sh" "$PIONC" "$TMP_DIR/cstub"
 bg_queue_task std_os "std/os e2e" sh "$ROOT_DIR/std/os/e2e/run_e2e.sh" "$PIONC"
@@ -1257,23 +1304,9 @@ bg_queue_task bench "V1 benchmark checksums" env PIONC="$PIONC" ROOT_DIR="$ROOT_
   verify_bench mandelbrot_mt "6351041 721219984" -- 4
   verify_bench hashmap_str "200000 208681440 205599 815496841"
 '
-[ "$WAVE0_REST_STARTED" = 1 ] || bg_queue_task setup_pion_tc "scripts/test-setup-pion-ci.sh (toolchain-windows)" \
-  env PION_SETUP_TEST_ONLY=toolchain-windows PION_SETUP_TEST_DEADLINE_S=60 sh "$ROOT_DIR/scripts/test-setup-pion-ci.sh"
-if [ "$MODE" = e2e ] && [ "$WIN_QBE_T" = amd64_win ]; then
-  mkdir -p "$TMP_DIR/cas_pkg_install"
-  bg_queue_task pkg_install "tests/e2e/pkg_install/run_e2e.sh" env CC="$CC" \
-    TMPDIR="$TMP_DIR/cas_pkg_install" PION_CACHE_DIR="$TMP_DIR/cas_pkg_install" \
-    sh "$ROOT_DIR/tests/e2e/pkg_install/run_e2e.sh" "$PIONC"
-fi
 bg_queue_task mgo_win "tests/e2e/mut_global_mt_owned/run_windows.sh" env CC="$CC" \
   sh "$ROOT_DIR/tests/e2e/mut_global_mt_owned/run_windows.sh" "$PIONC"
 bg_queue_task std_term "std/term e2e" sh "$ROOT_DIR/std/term/e2e/run_e2e.sh" "$PIONC"
-if [ "$MODE" = e2e ] && [ "$WIN_QBE_T" = amd64_win ]; then
-  mkdir -p "$TMP_DIR/cas_diag_deps"
-  bg_queue_task diag_deps "tests/e2e/diag_deps/run_e2e.sh" env CC="$CC" \
-    TMPDIR="$TMP_DIR/cas_diag_deps" PION_CACHE_DIR="$TMP_DIR/cas_diag_deps" \
-    sh "$ROOT_DIR/tests/e2e/diag_deps/run_e2e.sh" "$PIONC"
-fi
 [ "$WAVE0_REST_STARTED" = 1 ] || cli_check_one cli_docs_wasm diag_wasm_size/check.py
 bg_queue_task fg_junc "Windows junction collision guards" sh "$TMP_DIR/fg_junc.sh" "$PIONC" "$TMP_DIR"
 bg_queue_task fg_winpar "Windows multi-package parallel build" sh "$TMP_DIR/fg_winpar.sh" "$PIONC" "$TMP_DIR"

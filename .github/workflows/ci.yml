@@ -50,6 +50,10 @@ jobs:
       contents: read
       actions: read # main push: check default-branch caches and queue run artifacts
       pull-requests: read # merge_group: the queued pull request's commit count
+    # Set at job level (not workflow top-level env) so write-isolated publish jobs stay untouched
+    env:
+      GIT_HTTP_LOW_SPEED_LIMIT: "1000"
+      GIT_HTTP_LOW_SPEED_TIME: "5"
     outputs:
       code_changed: ${{ steps.decide.outputs.code_changed }}
       # vendor/qbe/** changed (or unknown): the x86_64 bootstrap also runs K1 on arm64_apple.
@@ -160,7 +164,18 @@ jobs:
             fi
           fi
           unset QUEUE_TOKEN
-          git fetch --no-tags --depth=1 --filter=blob:none origin "$BASE_SHA"
+          fetch_ok=0
+          for attempt in 1 2 3; do
+            if timeout 15s git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=5 fetch --no-tags --depth=1 --filter=blob:none origin "$BASE_SHA"; then
+              fetch_ok=1
+              break
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              echo "git fetch retry $attempt/3 for $BASE_SHA"
+              sleep 2
+            fi
+          done
+          [ "$fetch_ok" -eq 1 ] || { echo "::error title=git fetch failed::could not fetch $BASE_SHA after 3 attempts"; exit 1; }
           BASE_CI="$RUNNER_TEMP/base-ci"
           mkdir -p "$BASE_CI"
           DECIDE_OUT="$RUNNER_TEMP/decide.out"
@@ -264,6 +279,9 @@ jobs:
        contains(format(',{0},', needs.changes.outputs.reuse_miss_caches), ',qbe-san-linux-x86_64,') ||
        (vars.PION_TOOLCHAIN_PUBLISH != 'off' && needs.changes.outputs.reuse_art_linux_x86_64 == ''))
     timeout-minutes: 3
+    env:
+      GIT_HTTP_LOW_SPEED_LIMIT: "1000"
+      GIT_HTTP_LOW_SPEED_TIME: "5"
     outputs:
       # toolchain-publish takes this platform's staged package by this ID only (empty: none).
       toolchain-artifact-id: ${{ steps.hand_toolchain.outputs.artifact-id }}
@@ -453,6 +471,8 @@ jobs:
        contains(format(',{0},', needs.changes.outputs.reuse_miss_caches), ',wasmi,'))
     timeout-minutes: 3
     env:
+      GIT_HTTP_LOW_SPEED_LIMIT: "1000"
+      GIT_HTTP_LOW_SPEED_TIME: "5"
       # Merge queue on, main push: the queue ran this E2E on this very commit;
       # only the default-branch cache producers run: shard 1's Zig cross E2E
       # (the x64-e2e Zig cache only this job writes) and shard 0's wasmi host
@@ -683,6 +703,9 @@ jobs:
          contains(format(',{0},', needs.changes.outputs.reuse_miss_caches), ',qbe-san-linux-arm64,') ||
          (vars.PION_TOOLCHAIN_PUBLISH != 'off' && needs.changes.outputs.reuse_art_linux_arm64 == ''))))
     timeout-minutes: 3
+    env:
+      GIT_HTTP_LOW_SPEED_LIMIT: "1000"
+      GIT_HTTP_LOW_SPEED_TIME: "5"
     outputs:
       # toolchain-publish takes this platform's staged package by this ID only (empty: none).
       toolchain-artifact-id: ${{ steps.hand_toolchain.outputs.artifact-id }}
@@ -940,6 +963,8 @@ jobs:
       !(github.event_name == 'pull_request' && vars.PION_MERGE_QUEUE == 'on' && needs.changes.outputs.arm64_sensitive == 'false')
     timeout-minutes: 3
     env:
+      GIT_HTTP_LOW_SPEED_LIMIT: "1000"
+      GIT_HTTP_LOW_SPEED_TIME: "5"
       PION_E2E_STRESS_PKGS: ${{ needs.changes.outputs.stress_pkgs }}
     steps:
       - name: Record job start
@@ -1088,6 +1113,9 @@ jobs:
          contains(format(',{0},', needs.changes.outputs.reuse_miss_caches), ',qbe-windows-x86_64,') ||
          (vars.PION_TOOLCHAIN_PUBLISH != 'off' && needs.changes.outputs.reuse_art_windows_x86_64 == ''))))
     timeout-minutes: 3
+    env:
+      GIT_HTTP_LOW_SPEED_LIMIT: "1000"
+      GIT_HTTP_LOW_SPEED_TIME: "5"
     defaults:
       run:
         shell: msys2 {0}
@@ -1204,6 +1232,8 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $false
           $env:GIT_TERMINAL_PROMPT = '0'
           $env:GCM_INTERACTIVE = 'never'
+          $env:GIT_HTTP_LOW_SPEED_LIMIT = '1000'
+          $env:GIT_HTTP_LOW_SPEED_TIME = '5'
           $t = $env:RUNNER_TEMP
           $ws = $env:GITHUB_WORKSPACE
           $sha = ($env:GITHUB_SHA).Trim().ToLowerInvariant()
@@ -1234,12 +1264,47 @@ jobs:
               $targets += $sha
               if ($ref) { $targets += "+${ref}:refs/remotes/origin/ci-head" }
             }
+            $fetchDeadlineMs = 75000
+            $perAttemptTimeoutMs = 15000
             $fetched = ''
             $lastErr = ''
             for ($attempt = 1; $attempt -le 3; $attempt++) {
               foreach ($tgt in $targets) {
-                & $git -c protocol.version=2 -C $ws fetch --no-tags --prune --no-recurse-submodules --depth=1 origin $tgt
-                if ($LASTEXITCODE -eq 0) {
+                $remainingMs = $fetchDeadlineMs - [int]($sw.ElapsedMilliseconds - $tFetch)
+                if ($remainingMs -le 1000) {
+                  $lastErr = "fetch budget exhausted after $($sw.ElapsedMilliseconds - $tFetch)ms"
+                  break
+                }
+                $waitMs = [Math]::Min($perAttemptTimeoutMs, $remainingMs)
+                $psi = [Diagnostics.ProcessStartInfo]::new($git)
+                $psi.UseShellExecute = $false
+                $psi.CreateNoWindow = $true
+                $psi.RedirectStandardOutput = $true
+                $psi.RedirectStandardError = $true
+                foreach ($a in @('-c', 'protocol.version=2', '-c', 'http.lowSpeedLimit=1000', '-c', 'http.lowSpeedTime=5', '-C', $ws, 'fetch', '--no-tags', '--prune', '--no-recurse-submodules', '--depth=1', 'origin', $tgt)) {
+                  [void]$psi.ArgumentList.Add($a)
+                }
+                $proc = [Diagnostics.Process]::Start($psi)
+                $outTask = $proc.StandardOutput.ReadToEndAsync()
+                $errTask = $proc.StandardError.ReadToEndAsync()
+                if (-not $proc.WaitForExit($waitMs)) {
+                  try { $proc.Kill($true) } catch {}
+                  try { [void]$proc.WaitForExit(2000) } catch {}
+                  Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $ws '.git\shallow.lock'), (Join-Path $ws '.git\FETCH_HEAD.lock')
+                  if ($errTask.Wait(500) -and $errTask.Result) { Write-Output $errTask.Result.TrimEnd() }
+                  $lastErr = "git fetch $tgt timed out after ${waitMs}ms"
+                  $proc.Dispose()
+                  continue
+                }
+                $exitCode = $proc.ExitCode
+                $outText = ''
+                $errText = ''
+                if ($outTask.Wait(1000)) { $outText = $outTask.Result }
+                if ($errTask.Wait(1000)) { $errText = $errTask.Result }
+                $proc.Dispose()
+                if ($outText) { Write-Output $outText.TrimEnd() }
+                if ($errText) { Write-Output $errText.TrimEnd() }
+                if ($exitCode -eq 0) {
                   $cand = (& $git -C $ws rev-parse FETCH_HEAD).Trim().ToLowerInvariant()
                   if ($LASTEXITCODE -eq 0 -and $cand -eq $sha) {
                     $fetched = $cand
@@ -1247,10 +1312,11 @@ jobs:
                   }
                   $lastErr = "FETCH_HEAD $cand != GITHUB_SHA $sha ($tgt)"
                 } else {
-                  $lastErr = "git fetch $tgt failed ($LASTEXITCODE)"
+                  $lastErr = "git fetch $tgt failed ($exitCode)"
                 }
               }
               if ($fetched -eq $sha) { break }
+              if (($fetchDeadlineMs - [int]($sw.ElapsedMilliseconds - $tFetch)) -le 1000) { break }
               if ($attempt -lt 3) {
                 Write-Output "checkout-bg retry $attempt/3 after: $lastErr"
                 Start-Sleep -Seconds 2
@@ -1556,6 +1622,8 @@ jobs:
       run:
         shell: msys2 {0}
     env:
+      GIT_HTTP_LOW_SPEED_LIMIT: "1000"
+      GIT_HTTP_LOW_SPEED_TIME: "5"
       # Merge queue on, main push: the queue ran test-windows on this commit.
       # What still runs is the native x64 execution of the Zig-cross-compiled
       # amd64_win executable: pull request and queue runs skip it on a Zig cache
@@ -1670,6 +1738,8 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $false
           $env:GIT_TERMINAL_PROMPT = '0'
           $env:GCM_INTERACTIVE = 'never'
+          $env:GIT_HTTP_LOW_SPEED_LIMIT = '1000'
+          $env:GIT_HTTP_LOW_SPEED_TIME = '5'
           $t = $env:RUNNER_TEMP
           $ws = $env:GITHUB_WORKSPACE
           $sha = ($env:GITHUB_SHA).Trim().ToLowerInvariant()
@@ -1700,12 +1770,47 @@ jobs:
               $targets += $sha
               if ($ref) { $targets += "+${ref}:refs/remotes/origin/ci-head" }
             }
+            $fetchDeadlineMs = 75000
+            $perAttemptTimeoutMs = 15000
             $fetched = ''
             $lastErr = ''
             for ($attempt = 1; $attempt -le 3; $attempt++) {
               foreach ($tgt in $targets) {
-                & $git -c protocol.version=2 -C $ws fetch --no-tags --prune --no-recurse-submodules --depth=1 origin $tgt
-                if ($LASTEXITCODE -eq 0) {
+                $remainingMs = $fetchDeadlineMs - [int]($sw.ElapsedMilliseconds - $tFetch)
+                if ($remainingMs -le 1000) {
+                  $lastErr = "fetch budget exhausted after $($sw.ElapsedMilliseconds - $tFetch)ms"
+                  break
+                }
+                $waitMs = [Math]::Min($perAttemptTimeoutMs, $remainingMs)
+                $psi = [Diagnostics.ProcessStartInfo]::new($git)
+                $psi.UseShellExecute = $false
+                $psi.CreateNoWindow = $true
+                $psi.RedirectStandardOutput = $true
+                $psi.RedirectStandardError = $true
+                foreach ($a in @('-c', 'protocol.version=2', '-c', 'http.lowSpeedLimit=1000', '-c', 'http.lowSpeedTime=5', '-C', $ws, 'fetch', '--no-tags', '--prune', '--no-recurse-submodules', '--depth=1', 'origin', $tgt)) {
+                  [void]$psi.ArgumentList.Add($a)
+                }
+                $proc = [Diagnostics.Process]::Start($psi)
+                $outTask = $proc.StandardOutput.ReadToEndAsync()
+                $errTask = $proc.StandardError.ReadToEndAsync()
+                if (-not $proc.WaitForExit($waitMs)) {
+                  try { $proc.Kill($true) } catch {}
+                  try { [void]$proc.WaitForExit(2000) } catch {}
+                  Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $ws '.git\shallow.lock'), (Join-Path $ws '.git\FETCH_HEAD.lock')
+                  if ($errTask.Wait(500) -and $errTask.Result) { Write-Output $errTask.Result.TrimEnd() }
+                  $lastErr = "git fetch $tgt timed out after ${waitMs}ms"
+                  $proc.Dispose()
+                  continue
+                }
+                $exitCode = $proc.ExitCode
+                $outText = ''
+                $errText = ''
+                if ($outTask.Wait(1000)) { $outText = $outTask.Result }
+                if ($errTask.Wait(1000)) { $errText = $errTask.Result }
+                $proc.Dispose()
+                if ($outText) { Write-Output $outText.TrimEnd() }
+                if ($errText) { Write-Output $errText.TrimEnd() }
+                if ($exitCode -eq 0) {
                   $cand = (& $git -C $ws rev-parse FETCH_HEAD).Trim().ToLowerInvariant()
                   if ($LASTEXITCODE -eq 0 -and $cand -eq $sha) {
                     $fetched = $cand
@@ -1713,10 +1818,11 @@ jobs:
                   }
                   $lastErr = "FETCH_HEAD $cand != GITHUB_SHA $sha ($tgt)"
                 } else {
-                  $lastErr = "git fetch $tgt failed ($LASTEXITCODE)"
+                  $lastErr = "git fetch $tgt failed ($exitCode)"
                 }
               }
               if ($fetched -eq $sha) { break }
+              if (($fetchDeadlineMs - [int]($sw.ElapsedMilliseconds - $tFetch)) -le 1000) { break }
               if ($attempt -lt 3) {
                 Write-Output "checkout-bg retry $attempt/3 after: $lastErr"
                 Start-Sleep -Seconds 2
@@ -2001,6 +2107,9 @@ jobs:
          contains(format(',{0},', needs.changes.outputs.reuse_miss_caches), ',msys2-clangarm64,') ||
          (vars.PION_TOOLCHAIN_PUBLISH != 'off' && needs.changes.outputs.reuse_art_windows_arm64 == ''))))
     timeout-minutes: 3
+    env:
+      GIT_HTTP_LOW_SPEED_LIMIT: "1000"
+      GIT_HTTP_LOW_SPEED_TIME: "5"
     defaults:
       run:
         shell: msys2 {0}
@@ -2035,6 +2144,8 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $false
           $env:GIT_TERMINAL_PROMPT = '0'
           $env:GCM_INTERACTIVE = 'never'
+          $env:GIT_HTTP_LOW_SPEED_LIMIT = '1000'
+          $env:GIT_HTTP_LOW_SPEED_TIME = '5'
           $t = $env:RUNNER_TEMP
           $ws = $env:GITHUB_WORKSPACE
           $sha = ($env:GITHUB_SHA).Trim().ToLowerInvariant()
@@ -2065,12 +2176,47 @@ jobs:
               $targets += $sha
               if ($ref) { $targets += "+${ref}:refs/remotes/origin/ci-head" }
             }
+            $fetchDeadlineMs = 75000
+            $perAttemptTimeoutMs = 15000
             $fetched = ''
             $lastErr = ''
             for ($attempt = 1; $attempt -le 3; $attempt++) {
               foreach ($tgt in $targets) {
-                & $git -c protocol.version=2 -C $ws fetch --no-tags --prune --no-recurse-submodules --depth=1 origin $tgt
-                if ($LASTEXITCODE -eq 0) {
+                $remainingMs = $fetchDeadlineMs - [int]($sw.ElapsedMilliseconds - $tFetch)
+                if ($remainingMs -le 1000) {
+                  $lastErr = "fetch budget exhausted after $($sw.ElapsedMilliseconds - $tFetch)ms"
+                  break
+                }
+                $waitMs = [Math]::Min($perAttemptTimeoutMs, $remainingMs)
+                $psi = [Diagnostics.ProcessStartInfo]::new($git)
+                $psi.UseShellExecute = $false
+                $psi.CreateNoWindow = $true
+                $psi.RedirectStandardOutput = $true
+                $psi.RedirectStandardError = $true
+                foreach ($a in @('-c', 'protocol.version=2', '-c', 'http.lowSpeedLimit=1000', '-c', 'http.lowSpeedTime=5', '-C', $ws, 'fetch', '--no-tags', '--prune', '--no-recurse-submodules', '--depth=1', 'origin', $tgt)) {
+                  [void]$psi.ArgumentList.Add($a)
+                }
+                $proc = [Diagnostics.Process]::Start($psi)
+                $outTask = $proc.StandardOutput.ReadToEndAsync()
+                $errTask = $proc.StandardError.ReadToEndAsync()
+                if (-not $proc.WaitForExit($waitMs)) {
+                  try { $proc.Kill($true) } catch {}
+                  try { [void]$proc.WaitForExit(2000) } catch {}
+                  Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $ws '.git\shallow.lock'), (Join-Path $ws '.git\FETCH_HEAD.lock')
+                  if ($errTask.Wait(500) -and $errTask.Result) { Write-Output $errTask.Result.TrimEnd() }
+                  $lastErr = "git fetch $tgt timed out after ${waitMs}ms"
+                  $proc.Dispose()
+                  continue
+                }
+                $exitCode = $proc.ExitCode
+                $outText = ''
+                $errText = ''
+                if ($outTask.Wait(1000)) { $outText = $outTask.Result }
+                if ($errTask.Wait(1000)) { $errText = $errTask.Result }
+                $proc.Dispose()
+                if ($outText) { Write-Output $outText.TrimEnd() }
+                if ($errText) { Write-Output $errText.TrimEnd() }
+                if ($exitCode -eq 0) {
                   $cand = (& $git -C $ws rev-parse FETCH_HEAD).Trim().ToLowerInvariant()
                   if ($LASTEXITCODE -eq 0 -and $cand -eq $sha) {
                     $fetched = $cand
@@ -2078,10 +2224,11 @@ jobs:
                   }
                   $lastErr = "FETCH_HEAD $cand != GITHUB_SHA $sha ($tgt)"
                 } else {
-                  $lastErr = "git fetch $tgt failed ($LASTEXITCODE)"
+                  $lastErr = "git fetch $tgt failed ($exitCode)"
                 }
               }
               if ($fetched -eq $sha) { break }
+              if (($fetchDeadlineMs - [int]($sw.ElapsedMilliseconds - $tFetch)) -le 1000) { break }
               if ($attempt -lt 3) {
                 Write-Output "checkout-bg retry $attempt/3 after: $lastErr"
                 Start-Sleep -Seconds 2
@@ -2461,6 +2608,9 @@ jobs:
     needs: [changes, macos, stage-ssa-cross-host-parity, linux-x86_64-bootstrap, linux-x86_64-e2e, linux-arm64-bootstrap, linux-arm64-e2e, windows-x86_64-bootstrap, windows-x86_64-e2e, windows-arm64, toolchain-publish]
     if: always()
     timeout-minutes: 3
+    env:
+      GIT_HTTP_LOW_SPEED_LIMIT: "1000"
+      GIT_HTTP_LOW_SPEED_TIME: "5"
     steps:
       - name: Record job start
         run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
