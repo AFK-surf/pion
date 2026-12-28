@@ -250,7 +250,6 @@ printf '[package]\nname = "dep"\nversion = "0.1.0"\n' > "$HEAP/neg/dep/pion.toml
 printf 'extern "C" fn size(xs : Array[Int]) -> Int = "dep_size" { xs.length() }\npub fn one() -> Int { 1 }\n' > "$HEAP/neg/dep/src/lib.pion"
 printf '[package]\nname = "root"\nversion = "0.1.0"\n\n[dependencies]\ndep = { path = "../dep" }\n' > "$HEAP/neg/root/pion.toml"
 printf 'import "dep"\nfn two() -> Int { dep::one() + 1 }\n' > "$HEAP/neg/root/src/lib.pion"
-# (The former dual-impl `E_EXTRACT_UNSUPPORTED` case is unreachable under the orphan rule.)
 "$PIONC" extract-lean --pkg root --out "$HEAP/dep" "$HEAP/neg/root" > /dev/null
 grep -rqF 'Px.dep.size.export' "$HEAP/dep/Px" || { echo "FAIL: C cannot call dep::size" >&2; exit 1; }
 # Each of two packages that do not know of each other has the comparison it needs.

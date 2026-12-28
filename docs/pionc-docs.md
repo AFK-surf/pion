@@ -262,7 +262,7 @@ Bad ranges panic; `_bytes` takes ImmBytes.
 ### E_UNSUPPORTED_TARGET | - | §4.2 | Feature only supported on native targets
 ### E_DOCS_NOT_FOUND | - | §5.11 | No doc hit; try `pionc docs search <word>`
 ### E_WASM_IMPORT_CONFLICT | - | §4.4 | Conflicting `#wasm_import` for symbol
-### E_EXTRACT_UNSUPPORTED | - | §3.5 | No translation to Lean (a trait implemented twice for one type)
+### E_EXTRACT_UNSUPPORTED | - | §3.5 | `pionc` could not translate this to Lean: report it
 
 ## cli — `pionc` commands
 

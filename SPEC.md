@@ -498,6 +498,7 @@ compiler/
       llbc.pion            # Desugared, typed IR that code generation and `pionc extract-lean` (§3.5) start from, and the lowering to it
       lean.pion            # Lean 4 names and text of `pionc extract-lean` (§3.5)
       lean_sem.pion        # translation of functions and constants to `PionM` (§3.5)
+      lean_sem_split.pion  # splits definitions too long for one `do` of Lean (§3.5)
       lean_sem_types.pion  # translation of types and their `Codec`s (§3.5)
       mutarg.pion          # codegen lowering of `mut self` receivers to in-out places
       qbe.pion             # QBE IL emitter (arm64_apple & amd64_sysv)
@@ -1827,6 +1828,9 @@ Ordinary compilation never runs it.
     the encoding of the value, which is decoded where the program reads the field or matches on it.
   - A constant is made once, in the order in which the compiled program makes it, unless its initializer is made of literals only: then it is written out.
     A list or a string that is not UTF-8 of more than 256 numbers is written as one hexadecimal number (`Rt.words`, `Rt.swords`: the first element in the lowest bits), since Lean takes minutes to read a list literal of thousands of elements.
+    A list of tuples of numbers is written as such a number for each part (`List.zip`).
+    256 or more steps in a row that only compute, such as a loop unrolled by hand, are written as definitions of their own (`f.«run 1»`, `f.«run 2»`, ..), since the time of Lean's `do` grows with the square of their number.
+    So is what lies 256 or more blocks inside each other, such as the end of a `match` of hundreds of constants (`f.«deep 1»`, ..), unless it sets a variable from outside or leaves the function or a loop.
   - `Array`, `FixedArray`, `Bytes`, `StringBuilder`, `Map`, `Mutex`, `Channel`, `AtomicInt`, an object with a `mut` field and a variable that a closure writes are heap cells; all else is a value.
     A container is one cell, so two threads that use different elements of one array at the same time race.
   - A function value is a name in the code table and what it captured; calls through one, calls between mutually recursive functions, `spawn` and callbacks from C go through that table.
@@ -1852,9 +1856,8 @@ Ordinary compilation never runs it.
     comparison, negation, bits and literals are exact, but for a `Float` literal that would be rounded twice.
     An unspecified function is told apart by its name and the types of its operands and result; what `include_str` and the like give, by the constant that they are the value of.
   - Not modelled, and so trusted: running out of memory, stack, threads or file descriptors, and a file that changes while it is mapped.
-  - Where two packages that do not import each other implement one trait for one type, a call or a trait object uses the implementation that its package sees.
-  - `E_EXTRACT_UNSUPPORTED` names each function that has no translation and why, also one that only calls or uses such a function or type (`it needs ..`), and then nothing is written.
-    These are the ones that give a bounded type parameter a type for which two packages of the program implement the trait, or make a trait object of such a type in a generic function.
+  - No construct of the language is without a translation.
+    Should `pionc` meet one that it does not know, that is a defect of `pionc`: `E_EXTRACT_UNSUPPORTED` names each function that has it and why, also one that only calls or uses such a function or type (`it needs ..`), and then nothing is written.
 - **Models** (`lean/PionLean.lean`, `lean/PionLean/Refine.lean` and `lean/PionLean/Refine/`): a proof about a program can go through a model, a Lean function in the `Result` monad of Aeneas over plain values (`Pion.Array`, `Pion.Map`, `Pion.Bytes`, ... of `PionLean.Basic`), which knows no heap.
   - `Triple Γ m H Q` says that `m`, run alone on the cells `H`, is never stuck, and that `Q b H'` holds when it returns `b` with the cells `H'`.
     `Refines Γ H r m (Ok W S H)` is the triple whose result is related to the value that the model `r` returned: only cells of `W` were written, and the result is made of cells of `S` and new ones.
@@ -3673,7 +3676,7 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
   `<pkg>::<Type>::<name>` for a method, or `<pkg>::<Trait>::<Type>::<name>` for that of one trait) keeps only the functions and constants with that name in the source and all they reach, types included.
   `<pkg>` is resolved as `--pkg` resolves it, among all packages of the program: a canonical ID, or a declared name that only one has;
   the names in the output are the same with and without `--pkg`, except where packages have one module name.
-  All that has the name is kept, such as a function and a constant; what a kept item reaches has to be extractable even if its package was not asked for.
+  All that has the name is kept, such as a function and a constant.
   If something kept calls a C function of a package, which can call back while it runs, every `extern "C" fn` with a body is kept as well.
   `Px.<pkg>.start` then makes only the constants that were kept: it is not the start of the whole program.
   What the rest of the program does to data that it shares with a kept item, on other threads, is not in the output either.

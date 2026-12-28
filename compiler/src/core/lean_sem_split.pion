@@ -1,0 +1,315 @@
+// Splits the lines of a definition of `lean_sem.pion` that are too many for one `do` of Lean: rows of steps
+// that only compute (`sm_long_runs`) and blocks that are nested too deep (`sm_deep`).
+
+///|
+/// How many `let x := e` and `x := e` in a row are too many for one `do` (`sm_long_runs`), and how
+/// many of them one definition gets.
+let SM_RUN : Int = 256
+
+///|
+let SM_RUN_PART : Int = 64
+
+///|
+/// A line that only computes: `let mut x : T := e` (`decl` 2), `let x : T := e` (1) or `x := e` (0).
+/// `ty` is `" : T"`, empty if none is written.
+struct SmPure {
+  name : String
+  ty : String
+  value : String
+  decl : Int
+}
+
+///|
+fn sm_pure_line(line : String) -> Option[SmPure] {
+  let l = lean_blank_strings(line)
+  let at0 = sm_indent(l)
+  let decl = if slice_str(l, at0, at0 + 8) == "let mut " { 2 } else if slice_str(l, at0, at0 + 4) == "let " { 1 } else { 0 }
+  let at = at0 + (match decl { 2 => 8; 1 => 4; _ => 0 })
+  let end = sm_word_end(l, at)
+  if end == at || l.contains("←") { return None }
+  let rest = slice_str(l, end, l.length())
+  let eq = match rest.index_of(" := ") { v if v >= 0 => v; _ => return None }
+  let ty = slice_str(rest, 0, eq)
+  if ty.length() > 0 && (decl == 0 || !ty.starts_with(" : ")) { return None }
+  Some(SmPure::{ name: slice_str(l, at, end), ty: ty, value: slice_str(line, end + eq + 4, line.length()), decl: decl })
+}
+
+///|
+/// The names in `l`, those after a dot and the type of a number (`1#i32`) left out.
+fn sm_name_words(line : String) -> Array[String] {
+  let l = lean_blank_strings(line)
+  let ws : Array[String] = []
+  let mut at = 0
+  while at < l.length() {
+    let end = sm_word_end(l, at)
+    if end == at { at = at + 1; continue }
+    if at == 0 || str_code_at(l, at - 1) != 46 && str_code_at(l, at - 1) != 35 { ws.push(slice_str(l, at, end)) }
+    at = end
+  }
+  ws
+}
+
+///|
+fn sm_indent(l : String) -> Int {
+  let mut n = 0
+  while n < l.length() && str_code_at(l, n) == 32 { n = n + 1 }
+  n
+}
+
+///|
+/// The variables that line `at` of `ls` can read, each with `" : T"`, or `""` if its type is not known. A `let`
+/// before the line counts if it stands in the same block or in one around it, a pattern if the line is in its
+/// arm. So a word that only looks like a variable is at most one argument too many, never one that is not there.
+fn sm_scope(x : SmX, ls : Array[String], at : Int) -> Map[String, String] {
+  let vars = sm_vars(x)
+  let tys : Map[String, String] = Map([])
+  let mut ind = sm_indent(ls[at])
+  let mut k = at
+  while k > 0 {
+    k = k - 1
+    let i = sm_indent(ls[k])
+    if i > ind { continue }
+    // An arm holds what is further in and, if its own first line is in its column, what comes after it there
+    // (`sm_go_on`). Any other line that is further out than all since is around them: what it declares is not there yet.
+    let arm = slice_str(ls[k], i, i + 2) == "| "
+    if if arm { i < ind || sm_indent(ls[k + 1]) == i } else { i == ind } { for d in sm_line_vars(ls[k]) { if !tys.contains(d.0) { tys.set(d.0, sm_ty_of(x, vars, d)) } } }
+    ind = i
+  }
+  for b in x.item.bounds { tys.set("«" + b.tparam + " : " + b.trait_key + "»", " : ClosVal") }
+  if x.item.lfn is Some(f) { for p in f.params { let n = sm_name(p.name); if !tys.contains(n) { tys.set(n, sm_ty_of(x, vars, (n, ""))) } } }
+  tys
+}
+
+///|
+/// The variables of the program by the names they have in Lean.
+fn sm_vars(x : SmX) -> Map[String, String] {
+  let vars : Map[String, String] = Map([])
+  for n in x.vars.keys() { vars.set(sm_name(n), n) }
+  vars
+}
+
+///|
+/// The type that the line says, or else the one that the program gives the variable.
+fn sm_ty_of(x : SmX, vars : Map[String, String], d : (String, String)) -> String {
+  if d.1.length() > 0 { return d.1 }
+  let n = match vars.get(d.0) { Some(n) => n; None => return "" }
+  match x.vars.get(n) { Some(t) => " : " + (if x.boxed.contains(n) { "Addr" } else { sm_ty(x, t) }); None => "" }
+}
+
+///|
+/// The names that a line `let .. := ..`, `let .. ← ..` or `| .. =>` declares, with `" : T"` where it says one.
+fn sm_line_vars(line : String) -> Array[(String, String)] {
+  if sm_typed_let(line) is Some(d) { return if d.0 == "_" { [] } else { [d] } }
+  let out : Array[(String, String)] = []
+  let l = lean_blank_strings(slice_str(line, sm_indent(line), line.length()))
+  let mut end = if l.starts_with("| ") { l.index_of(" =>") } else if l.starts_with("let ") { l.index_of(" := ") } else { return out }
+  let run = l.index_of(" ← ")
+  if end < 0 || run >= 0 && run < end { end = run }
+  for w in sm_name_words(slice_str(l, 0, if end < 0 { l.length() } else { end })) {
+    if !["let", "mut", "_", "some", "none", "true", "false", "Pt", "Sum"].contains(w) && (str_code_at(w, 0) < 48 || str_code_at(w, 0) > 57) { out.push((w, "")) }
+  }
+  out
+}
+
+///|
+/// `x` and `" : T"` of a line `let x : T := ..` or `let x : T ← ..`.
+fn sm_typed_let(line : String) -> Option[(String, String)] {
+  let l = lean_blank_strings(line)
+  let ind = sm_indent(l)
+  if slice_str(l, ind, ind + 4) != "let " { return None }
+  let at = if slice_str(l, ind, ind + 8) == "let mut " { ind + 8 } else { ind + 4 }
+  let end = sm_word_end(l, at)
+  let rest = slice_str(l, end, l.length())
+  if end == at || !rest.starts_with(" : ") { return None }
+  let set = rest.index_of(" := ")
+  let run = rest.index_of(" ← ")
+  let eq = if set < 0 || run >= 0 && run < set { run } else { set }
+  if eq < 0 { None } else { Some((slice_str(l, at, end), slice_str(rest, 0, eq))) }
+}
+
+///|
+/// How deep the blocks of a definition can be (`sm_deep`), and how much of that one definition gets.
+let SM_DEEP : Int = 256
+
+///|
+let SM_DEEP_PART : Int = 128
+
+///|
+/// A `match` of hundreds of constants is as many blocks inside each other, and the time Lean takes
+/// grows faster than the square of that. The `else` of a `let x : T ← if ..` far inside becomes a
+/// definition of its own, `f.«deep 1»` and so on, in `defs`, that takes the variables it reads. One
+/// that assigns a variable from outside or leaves by `return` or `break` stays where it is.
+fn sm_deep(x : SmX, tparams : String, targs : String, lines : Array[String], defs : Array[String]) -> Array[String] {
+  let mut ls = lines
+  let mut count = 0
+  while true {
+    let mut deepest = 0
+    for k, l in ls { if sm_indent(l) > sm_indent(ls[deepest]) { deepest = k } }
+    if ls.length() == 0 || sm_indent(ls[deepest]) < 2 * SM_DEEP { return ls }
+    let mut tys : Map[String, String] = Map([])
+    // Outwards from the deepest line.
+    let mut ind = sm_indent(ls[deepest])
+    let limit = ind - 2 * SM_DEEP_PART
+    let mut cut = -1
+    let mut ty = ""
+    let mut k = deepest
+    while k > 0 && cut < 0 {
+      k = k - 1
+      let i = sm_indent(ls[k])
+      if i >= ind { continue }
+      ind = i
+      if i > limit || slice_str(ls[k], i, ls[k].length()) != "else" { continue }
+      // The `else` of a step with a value is one further in than its `if`, and any other in the same column.
+      let mut h = k - 1
+      while h > 0 && sm_indent(ls[h]) > i { h = h - 1 }
+      if sm_indent(ls[h]) < i && sm_typed_let(ls[h]) is Some(d) && ls[h].contains(" ← if ") && ls[h].ends_with(" then") {
+        tys = sm_scope(x, ls, k + 1)
+        if sm_stays_in(ls, k + 1, i, tys) { cut = k + 1; ty = d.1 }
+      }
+    }
+    if cut < 0 { return ls }
+    let mut end = cut
+    while end < ls.length() && sm_indent(ls[end]) >= ind + 2 { end = end + 1 }
+    let args : Array[String] = []
+    for j in cut..<end { for w in sm_name_words(ls[j]) { if tys.contains(w) { l_push_unique(args, w) } } }
+    count = count + 1
+    let name = x.item.lean + ".«deep " + count.to_string() + "»"
+    let at = sm_indent(ls[cut])
+    defs.push("def " + name + tparams + sm_join(sm_map(args, fn(a) { " (" + a + tys.get(a).unwrap_or("") + ")" }), "") + " : PionM (" + slice_str(ty, 3, ty.length()) + ") := do")
+    for j in cut..<end { defs.push(slice_str(ls[j], at - 2, ls[j].length())) }
+    defs.push("")
+    let out : Array[String] = []
+    for j in 0..<cut { out.push(ls[j]) }
+    ln_line(out, at / 2, name + targs + sm_join(sm_map(args, fn(a) { " " + a }), ""))
+    for j in end..<ls.length() { out.push(ls[j]) }
+    ls = out
+  }
+  ls
+}
+
+///|
+/// Whether `l` reads a variable whose type is not known.
+fn sm_reads_untyped(l : String, tys : Map[String, String]) -> Bool {
+  for w in sm_name_words(l) { if tys.get(w) is Some("") { return true } }
+  false
+}
+
+///|
+/// Whether the block at line `from`, inside one of indentation `ind`, only gives a value: it does not
+/// leave another way, sets nothing from outside, and the type of all that it reads is known.
+fn sm_stays_in(ls : Array[String], from : Int, ind : Int, tys : Map[String, String]) -> Bool {
+  let mut k = from
+  while k < ls.length() && sm_indent(ls[k]) > ind {
+    let l = lean_blank_strings(slice_str(ls[k], sm_indent(ls[k]), ls[k].length()))
+    for w in sm_name_words(l) { if w == "return" || w == "break" || w == "continue" { return false } }
+    if sm_reads_untyped(l, tys) { return false }
+    let end = sm_word_end(l, 0)
+    let rest = slice_str(l, end, l.length())
+    if end > 0 && (rest.starts_with(" := ") || rest.starts_with(" ← ")) && tys.contains(slice_str(l, 0, end)) { return false }
+    if l.starts_with("(") && (l.contains(") := ") || l.contains(") ← ")) { return false }
+    k = k + 1
+  }
+  true
+}
+
+///|
+/// Lean's `do` takes time in the square of the number of steps, and a loop unrolled by hand has
+/// thousands. A long row of steps that only compute becomes definitions of their own, `f.«run 1»`
+/// and so on, in `defs`: each takes the variables it reads and gives those that are used after it.
+fn sm_long_runs(x : SmX, tparams : String, targs : String, lines : Array[String], defs : Array[String]) -> Array[String] {
+  if lines.length() < SM_RUN { return lines }
+  let last : Map[String, Int] = Map([])
+  let vars = sm_vars(x)
+  let pure : Array[Option[SmPure]] = []
+  for k, l in lines {
+    for w in sm_name_words(l) { last.set(w, k) }
+    pure.push(sm_pure_line(l))
+  }
+  // Where the row that starts at a line ends.
+  let runs : Array[(Int, Int)] = []
+  let mut from = 0
+  while from < lines.length() {
+    let ind = sm_indent(lines[from])
+    let mut to = from
+    while to < lines.length() && sm_indent(lines[to]) == ind && pure[to] is Some(_) { to = to + 1 }
+    // The value of the last goes on below it.
+    let whole = if to > from && to < lines.length() && sm_indent(lines[to]) > ind { to - 1 } else { to }
+    if whole - from >= SM_RUN {
+      // A step that reads or makes a variable whose type is not known stays where it is, between two rows.
+      let tys = sm_scope(x, lines, from)
+      let mut row = from
+      for k in from..<whole {
+        let mut known = !sm_reads_untyped(lines[k], tys)
+        for d in sm_line_vars(lines[k]) { let t = sm_ty_of(x, vars, d); tys.set(d.0, t); if t == "" { known = false } }
+        if known { continue }
+        if k - row >= SM_RUN { runs.push((row, k)) }
+        row = k + 1
+      }
+      if whole - row >= SM_RUN { runs.push((row, whole)) }
+    }
+    from = if to == from { from + 1 } else { to }
+  }
+  if runs.length() == 0 { return lines }
+  let out : Array[String] = []
+  let mut done = 0
+  let mut count = 0
+  for run in runs {
+    let (from, to) = run
+    for k in done..<from { out.push(lines[k]) }
+    done = to
+    let ind = sm_indent(lines[from]) / 2
+    let tys = sm_scope(x, lines, from)
+    let mut at = from
+    while at < to {
+      // It ends, in its second half, where the fewest of the names it declares are used below.
+      let decls : Array[String] = []
+      let mut end = at
+      let mut best = -1
+      for k in at..<(if at + SM_RUN_PART < to { at + SM_RUN_PART } else { to }) {
+        if pure[k] is Some(p) { if p.decl > 0 { decls.push(p.name) } }
+        let mut live = 0
+        for d in decls { if last.get(d).unwrap_or(0) > k { live = live + 1 } }
+        if k - at >= SM_RUN_PART / 2 && best < 0 || k + 1 == to && best < 0 || best >= 0 && live <= best { best = live; end = k + 1 }
+      }
+      let args : Array[String] = []
+      let mut params = ""
+      let bound : Map[String, Int] = Map([])
+      let order : Array[String] = []
+      let body : Array[String] = []
+      for k in at..<end {
+        let p = match pure[k] { Some(p) => p; None => continue }
+        for w in sm_name_words(p.value) {
+          if tys.contains(w) && !bound.contains(w) && !args.contains(w) { args.push(w); params = params + " (" + w + tys.get(w).unwrap_or("") + ")" }
+        }
+        if !bound.contains(p.name) { bound.set(p.name, p.decl); order.push(p.name) }
+        ln_line(body, 1, "let " + p.name + (if p.decl == 0 { tys.get(p.name).unwrap_or("") } else { sm_ty_of(x, vars, (p.name, p.ty)) }) + " := " + p.value)
+        for d in sm_line_vars(lines[k]) { tys.set(d.0, sm_ty_of(x, vars, d)) }
+      }
+      // What it assigns, and what it declares for the lines below.
+      let sets : Array[String] = []
+      let lets : Array[String] = []
+      let mut some_mut = false
+      for n in order {
+        match bound.get(n) {
+          Some(0) => sets.push(n)
+          Some(d) => if n != "_" && last.get(n).unwrap_or(0) >= end { lets.push(n); if d == 2 { some_mut = true } }
+          None => ()
+        }
+      }
+      let ty_of = fn(ns : Array[String]) -> String { if ns.length() == 0 { "Unit" } else { sm_join(sm_map(ns, fn(n) { let t = tys.get(n).unwrap_or(""); "(" + slice_str(t, 3, t.length()) + ")" }), " × ") } }
+      count = count + 1
+      let name = x.item.lean + ".«run " + count.to_string() + "»"
+      defs.push("def " + name + tparams + params + " : (" + ty_of(sets) + ") × (" + ty_of(lets) + ") :=")
+      defs.extend(body)
+      ln_line(defs, 1, "(" + ln_tuple(sets) + ", " + ln_tuple(lets) + ")")
+      defs.push("")
+      let r = sm_fresh(x)
+      ln_line(out, ind, "let " + r + " := " + name + targs + sm_join(sm_map(args, fn(a) { " " + a }), ""))
+      if sets.length() > 0 { ln_line(out, ind, ln_tuple(sets) + " := " + r + ".1") }
+      if lets.length() > 0 { ln_line(out, ind, "let " + (if some_mut { "mut " } else { "" }) + ln_tuple(lets) + " := " + r + ".2") }
+      at = end
+    }
+  }
+  for k in done..<lines.length() { out.push(lines[k]) }
+  out
+}
