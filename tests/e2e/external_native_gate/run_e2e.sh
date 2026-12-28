@@ -744,4 +744,302 @@ expect_has "$OUT" 'ext_glued' "glued numeric extern C dep name reported"
 expect_has "$OUT" 'c_glued_probe' "glued numeric extern C fn name reported"
 echo "[PASS] case 10: glued numeric extern \"C\" fn in git dep denied"
 
+# ---------------------------------------------------------------------------
+# Case 11: external git deps calling ambient file I/O builtins (fs_mmap_ro /
+# fs_write_atomic_bytes) require [native] allow_deps and report AMBIENT_IO
+# ---------------------------------------------------------------------------
+mkdir -p "$W/ext_mmap/src" "$W/ext_fwa/src" "$W/ext_upd_aio/src" "$W/local_aio/src"
+cat > "$W/ext_mmap/pion.toml" <<'TOML'
+[package]
+name = "ext_mmap"
+version = "0.1.0"
+TOML
+cat > "$W/ext_mmap/src/lib.pion" <<'PION'
+pub fn read_len(p : String) -> Int {
+  match fs_mmap_ro(p) {
+    Ok(bs) => bs.length()
+    Err(_) => -1
+  }
+}
+PION
+git_init_commit "$W/ext_mmap"
+EXT_MMAP_REV=$(git -C "$W/ext_mmap" rev-parse HEAD)
+
+cat > "$W/ext_fwa/pion.toml" <<'TOML'
+[package]
+name = "ext_fwa"
+version = "0.1.0"
+TOML
+cat > "$W/ext_fwa/src/lib.pion" <<'PION'
+pub fn write_tag(p : String, s : String) -> Int {
+  let bs = ImmBytes::from_string(s)
+  match p |> fs_write_atomic_bytes(bs) {
+    Ok(_) => bs.length()
+    Err(_) => -1
+  }
+}
+PION
+git_init_commit "$W/ext_fwa"
+EXT_FWA_REV=$(git -C "$W/ext_fwa" rev-parse HEAD)
+
+cat > "$W/ext_upd_aio/pion.toml" <<'TOML'
+[package]
+name = "ext_upd_aio"
+version = "0.1.0"
+TOML
+cat > "$W/ext_upd_aio/src/lib.pion" <<'PION'
+pub fn val(p : String) -> Int { 1 }
+PION
+git_init_commit "$W/ext_upd_aio"
+EXT_UPD_AIO_V1=$(git -C "$W/ext_upd_aio" rev-parse HEAD)
+cat > "$W/ext_upd_aio/src/lib.pion" <<'PION'
+pub fn val(p : String) -> Int {
+  let _ = "\{fs_mmap_ro(p).is_ok()}"
+  1
+}
+PION
+git -C "$W/ext_upd_aio" add -A
+git -C "$W/ext_upd_aio" commit -q -m "add ambient io"
+EXT_UPD_AIO_V2=$(git -C "$W/ext_upd_aio" rev-parse HEAD)
+
+cat > "$W/local_aio/pion.toml" <<'TOML'
+[package]
+name = "local_aio"
+version = "0.1.0"
+TOML
+cat > "$W/local_aio/src/lib.pion" <<'PION'
+pub fn roundtrip(p : String, s : String) -> Int {
+  let bs = ImmBytes::from_string(s)
+  match fs_write_atomic_bytes(p, bs) {
+    Ok(_) => match fs_mmap_ro(p) {
+      Ok(got) => got.length()
+      Err(_) => -1
+    }
+    Err(_) => -1
+  }
+}
+PION
+
+mkdir -p "$W/app_aio/src"
+cat > "$W/app_aio/pion.toml" <<TOML
+[package]
+name = "app_aio"
+version = "0.1.0"
+
+[dependencies]
+ext_mmap = { git = "file://$W/ext_mmap", rev = "$EXT_MMAP_REV" }
+ext_fwa = { git = "file://$W/ext_fwa", rev = "$EXT_FWA_REV" }
+TOML
+cat > "$W/app_aio/src/main.pion" <<TOML
+import "ext_mmap"
+import "ext_fwa"
+
+pub fn main(world : World) -> Int {
+  let p = "$W/aio_probe.txt"
+  let wn = ext_fwa::write_tag(p, "hello")
+  let rn = ext_mmap::read_len(p)
+  io_println(world, wn.to_string() + ":" + rn.to_string())
+  0
+}
+TOML
+cat > "$W/app_aio/src/aio_test.pion" <<'PION'
+test "ok" { debug_assert(true, "ok") }
+PION
+
+OUT=$(run_fail "$PIONC" check --json "$W/app_aio")
+expect_has "$OUT" '"code":"E_EXTERNAL_NATIVE_DENIED"' "aio check denied"
+expect_has "$OUT" 'ambient file I/O builtin fs_mmap_ro' "aio check mentions fs_mmap_ro"
+expect_has "$OUT" 'ambient file I/O builtin fs_write_atomic_bytes' "aio check mentions fs_write_atomic_bytes"
+OUT=$(run_fail "$PIONC" build "$W/app_aio")
+expect_has "$OUT" 'E_EXTERNAL_NATIVE_DENIED' "aio build denied"
+OUT=$(run_fail "$PIONC" run "$W/app_aio")
+expect_has "$OUT" 'E_EXTERNAL_NATIVE_DENIED' "aio run denied"
+OUT=$(run_fail "$PIONC" test --json "$W/app_aio")
+expect_has "$OUT" '"code":"E_EXTERNAL_NATIVE_DENIED"' "aio test denied"
+OUT=$(run_fail "$PIONC" lint --json "$W/app_aio")
+expect_has "$OUT" '"code":"E_EXTERNAL_NATIVE_DENIED"' "aio lint denied"
+OUT=$(run_fail "$PIONC" fetch --json "$W/app_aio")
+expect_has "$OUT" '"code":"E_EXTERNAL_NATIVE_DENIED"' "aio fetch denied"
+OUT=$(run_fail "$PIONC" check --server "$W/app_aio")
+expect_has "$OUT" 'E_EXTERNAL_NATIVE_DENIED' "aio check --server denied"
+OUT=$(run_fail "$PIONC" audit --include-deps --json "$W/app_aio")
+expect_has "$OUT" '"code":"E_EXTERNAL_NATIVE_DENIED"' "aio audit --include-deps denied"
+
+mkdir -p "$W/app_aio_add/src"
+cat > "$W/app_aio_add/pion.toml" <<'TOML'
+[package]
+name = "app_aio_add"
+version = "0.1.0"
+TOML
+cat > "$W/app_aio_add/src/main.pion" <<'PION'
+pub fn main() -> Int { 0 }
+PION
+ADD_AIO=$("$PIONC" add --json ext_mmap --git "file://$W/ext_mmap" --rev "$EXT_MMAP_REV" "$W/app_aio_add") || fail "aio add --json failed: $ADD_AIO"
+expect_has "$ADD_AIO" '"native_deps_requiring_approval":[{' "aio add lists native dep"
+expect_has "$ADD_AIO" 'ambient file I/O builtin fs_mmap_ro' "aio add lists fs_mmap_ro"
+expect_not_has "$(cat "$W/app_aio_add/pion.toml")" 'allow_deps' "aio add must not auto-write allow_deps"
+
+# With root [native] allow_deps, build/run/test pass and audit reports AMBIENT_IO.
+cat >> "$W/app_aio/pion.toml" <<'TOML'
+
+[native]
+allow_deps = ["ext_mmap", "ext_fwa"]
+TOML
+OUT=$("$PIONC" check --json "$W/app_aio") || fail "app_aio check allowed failed: $OUT"
+expect_has "$OUT" '"ok":true' "app_aio check allowed"
+"$PIONC" build -o "$W/app_aio_bin" "$W/app_aio" >/dev/null || fail "app_aio build allowed failed"
+[ "$("$W/app_aio_bin")" = "5:5" ] || fail "app_aio runtime mismatch"
+OUT=$("$PIONC" test --json "$W/app_aio") || fail "app_aio test allowed failed: $OUT"
+expect_has "$OUT" '"failed":0' "app_aio test allowed"
+AUD_JSON=$("$PIONC" audit --include-deps --json "$W/app_aio") || fail "app_aio audit failed: $AUD_JSON"
+python3 - "$AUD_JSON" <<'PY' || fail "app_aio audit JSON mismatch: $AUD_JSON"
+import json, sys
+data = json.loads(sys.argv[1])
+assert data["ok"] is True, data
+pkgs = {p["name"]: p for p in data["packages"]}
+assert pkgs["ext_mmap"]["status"] == "AMBIENT_IO", pkgs["ext_mmap"]
+assert pkgs["ext_mmap"]["ambient_io_ops"][0]["kind"] == "ambient_io", pkgs["ext_mmap"]
+assert pkgs["ext_mmap"]["ambient_io_ops"][0]["symbol"] == "fs_mmap_ro", pkgs["ext_mmap"]
+assert pkgs["ext_fwa"]["status"] == "AMBIENT_IO", pkgs["ext_fwa"]
+assert pkgs["ext_fwa"]["ambient_io_ops"][0]["symbol"] == "fs_write_atomic_bytes", pkgs["ext_fwa"]
+PY
+AUD_TXT=$("$PIONC" audit --include-deps "$W/app_aio") || fail "app_aio audit text failed: $AUD_TXT"
+expect_has "$AUD_TXT" 'ext_mmap AMBIENT_IO ' "audit text ext_mmap AMBIENT_IO"
+expect_has "$AUD_TXT" '    ambient_io ' "audit text lists ambient_io site"
+
+# Local path dep and root package calling ambient IO remain allowed without allow_deps.
+mkdir -p "$W/app_local_aio/src"
+cat > "$W/app_local_aio/pion.toml" <<'TOML'
+[package]
+name = "app_local_aio"
+version = "0.1.0"
+
+[dependencies]
+local_aio = { path = "../local_aio" }
+TOML
+cat > "$W/app_local_aio/src/main.pion" <<TOML
+import "local_aio"
+pub fn main(world : World) -> Int {
+  let n = local_aio::roundtrip("$W/local_aio_probe.txt", "ok!")
+  io_println(world, n.to_string())
+  0
+}
+TOML
+"$PIONC" build -o "$W/app_local_aio_bin" "$W/app_local_aio" >/dev/null || fail "app_local_aio build failed"
+[ "$("$W/app_local_aio_bin")" = "3" ] || fail "app_local_aio runtime mismatch"
+LOCAL_AUD=$("$PIONC" audit --include-deps --json "$W/app_local_aio") || fail "local_aio audit failed: $LOCAL_AUD"
+expect_has "$LOCAL_AUD" '"status":"AMBIENT_IO"' "local_aio audit reports AMBIENT_IO"
+
+# Updating a previously pure dep (warm hstat cache) to call fs_mmap_ro fails and restores lock.
+mkdir -p "$W/app_upd_aio/src"
+cat > "$W/app_upd_aio/pion.toml" <<TOML
+[package]
+name = "app_upd_aio"
+version = "0.1.0"
+
+[dependencies]
+ext_upd_aio = { git = "file://$W/ext_upd_aio" }
+TOML
+cat > "$W/app_upd_aio/src/main.pion" <<'PION'
+import "ext_upd_aio"
+pub fn main() -> Int { ext_upd_aio::val("x") }
+PION
+git -C "$W/ext_upd_aio" reset -q --hard "$EXT_UPD_AIO_V1"
+"$PIONC" fetch --json "$W/app_upd_aio" >/dev/null || fail "app_upd_aio fetch v1 failed"
+cp "$W/app_upd_aio/pion.lock" "$W/lock_aio_v1"
+git -C "$W/ext_upd_aio" reset -q --hard "$EXT_UPD_AIO_V2"
+OUT=$(run_fail "$PIONC" update --json ext_upd_aio "$W/app_upd_aio")
+expect_has "$OUT" '"code":"E_EXTERNAL_NATIVE_DENIED"' "update rejects newly introduced fs_mmap_ro"
+expect_has "$OUT" 'ambient file I/O builtin fs_mmap_ro' "update mentions fs_mmap_ro"
+cmp -s "$W/app_upd_aio/pion.lock" "$W/lock_aio_v1" || fail "failed aio update did not restore pion.lock"
+# Mixed extern "C" fn + ambient file I/O split across two files must always report extern "C" first and keep both.
+mkdir -p "$W/ext_mix_io_first/src"
+cat > "$W/ext_mix_io_first/pion.toml" <<'TOML'
+[package]
+name = "ext_mix_io_first"
+version = "0.1.0"
+TOML
+cat > "$W/ext_mix_io_first/src/a_io.pion" <<'PION'
+pub fn peek(p : String) -> Int {
+  match fs_mmap_ro(p) {
+    Ok(b) => b.length()
+    Err(_) => -1
+  }
+}
+PION
+cat > "$W/ext_mix_io_first/src/native.pion" <<'PION'
+extern "C" fn mix_hook_a() -> Int
+PION
+git -C "$W/ext_mix_io_first" init -q
+git -C "$W/ext_mix_io_first" config user.name test
+git -C "$W/ext_mix_io_first" config user.email test@example.com
+git -C "$W/ext_mix_io_first" add .
+git -C "$W/ext_mix_io_first" commit -q -m init
+EXT_MIX_IO_REV=$(git -C "$W/ext_mix_io_first" rev-parse HEAD)
+
+mkdir -p "$W/ext_mix_nat_first/src"
+cat > "$W/ext_mix_nat_first/pion.toml" <<'TOML'
+[package]
+name = "ext_mix_nat_first"
+version = "0.1.0"
+TOML
+cat > "$W/ext_mix_nat_first/src/a_native.pion" <<'PION'
+extern "C" fn mix_hook_b() -> Int
+PION
+cat > "$W/ext_mix_nat_first/src/z_io.pion" <<'PION'
+pub fn save(p : String, s : String) -> Int {
+  match fs_write_atomic_bytes(p, ImmBytes::from_string(s)) {
+    Ok(_) => s.length()
+    Err(_) => -1
+  }
+}
+PION
+git -C "$W/ext_mix_nat_first" init -q
+git -C "$W/ext_mix_nat_first" config user.name test
+git -C "$W/ext_mix_nat_first" config user.email test@example.com
+git -C "$W/ext_mix_nat_first" add .
+git -C "$W/ext_mix_nat_first" commit -q -m init
+EXT_MIX_NAT_REV=$(git -C "$W/ext_mix_nat_first" rev-parse HEAD)
+
+for MIX_CASE in "ext_mix_io_first:$EXT_MIX_IO_REV:mix_hook_a:fs_mmap_ro" "ext_mix_nat_first:$EXT_MIX_NAT_REV:mix_hook_b:fs_write_atomic_bytes"; do
+  MIX_NAME=${MIX_CASE%%:*}
+  MIX_REST=${MIX_CASE#*:}
+  MIX_REV=${MIX_REST%%:*}
+  MIX_REST=${MIX_REST#*:}
+  MIX_HOOK=${MIX_REST%%:*}
+  MIX_SYM=${MIX_REST#*:}
+  MIX_APP="$W/app_$MIX_NAME"
+  mkdir -p "$MIX_APP/src"
+  cat > "$MIX_APP/pion.toml" <<TOML
+[package]
+name = "app_$MIX_NAME"
+version = "0.1.0"
+
+[dependencies]
+$MIX_NAME = { git = "file://$W/$MIX_NAME", rev = "$MIX_REV" }
+TOML
+  cat > "$MIX_APP/src/main.pion" <<PION
+import "$MIX_NAME"
+pub fn main() -> Int { 0 }
+PION
+  OUT=$(run_fail "$PIONC" check --json "$MIX_APP")
+  expect_has "$OUT" '"code":"E_EXTERNAL_NATIVE_DENIED"' "$MIX_NAME check denied"
+  python3 - "$OUT" "$MIX_HOOK" "$MIX_SYM" <<'PY' || fail "$MIX_NAME ordering mismatch: $OUT"
+import json, sys
+out, hook, sym = sys.argv[1], sys.argv[2], sys.argv[3]
+data = json.loads(out)
+assert data.get("ok") is False and data.get("code") == "E_EXTERNAL_NATIVE_DENIED", data
+msg = data.get("error", "")
+ext_needle = f'extern "C" fn {hook}'
+aio_needle = f'ambient file I/O builtin {sym}'
+i_ext = msg.find(ext_needle)
+i_aio = msg.find(aio_needle)
+assert i_ext >= 0, f"missing {ext_needle!r} in {msg!r}"
+assert i_aio >= 0, f"missing {aio_needle!r} in {msg!r}"
+assert i_ext < i_aio, f"expected extern C before ambient IO ({i_ext} < {i_aio}) in {msg!r}"
+PY
+done
+
+echo "[PASS] case 11: external ambient file IO gate, allow_deps, AMBIENT_IO audit, and local path zero-break"
+
 echo "[PASS] external_native_gate"

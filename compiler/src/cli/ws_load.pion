@@ -7437,10 +7437,13 @@ fn drv_src_may_have_extern_c(src : String) -> Bool {
 }
 
 ///|
-/// Lex-based `extern "C" fn` detector guarded by `drv_src_may_have_extern_c`.
-fn drv_first_extern_c_in_source(path : String, src : String) -> Option[(Int, String)] {
-  if !drv_src_may_have_extern_c(src) { return None }
-  let toks = lex(path, src).tokens
+/// Zero-allocation sound prefilter for `fs_mmap_ro` / `fs_write_atomic_bytes` before lexing.
+fn drv_src_may_have_ambient_io(src : String) -> Bool {
+  src.index_of("fs_mmap_ro") >= 0 || src.index_of("fs_write_atomic_bytes") >= 0
+}
+
+///|
+fn drv_first_extern_c_in_tokens(toks : Array[Token]) -> Option[(Int, String)] {
   let mut i = 0
   while i + 2 < toks.length() {
     match toks[i].kind {
@@ -7467,6 +7470,84 @@ fn drv_first_extern_c_in_source(path : String, src : String) -> Option[(Int, Str
 }
 
 ///|
+/// Lex-based `extern "C" fn` detector guarded by `drv_src_may_have_extern_c`.
+fn drv_first_extern_c_in_source(path : String, src : String) -> Option[(Int, String)] {
+  if !drv_src_may_have_extern_c(src) { return None }
+  drv_first_extern_c_in_tokens(lex(path, src).tokens)
+}
+
+///|
+/// Detects ambient file I/O builtin references (`fs_mmap_ro` / `fs_write_atomic_bytes`)
+/// in a token stream, skipping declarations (`fn name`) and member accesses (`.name`).
+fn drv_first_ambient_io_in_tokens(toks : Array[Token]) -> Option[(Int, String)] {
+  let mut i = 0
+  while i < toks.length() {
+    match toks[i].kind {
+      Ident(nm) if nm == "fs_mmap_ro" || nm == "fs_write_atomic_bytes" => {
+        let skip = if i > 0 {
+          match toks[i - 1].kind {
+            KwFn | Dot => true
+            _ => false
+          }
+        } else {
+          false
+        }
+        if !skip {
+          return Some((toks[i].span.line, nm))
+        }
+      }
+      _ => ()
+    }
+    i = i + 1
+  }
+  None
+}
+
+///|
+/// Lex-based ambient file I/O builtin detector guarded by `drv_src_may_have_ambient_io`.
+fn drv_first_ambient_io_in_source(path : String, src : String) -> Option[(Int, String)] {
+  if !drv_src_may_have_ambient_io(src) { return None }
+  drv_first_ambient_io_in_tokens(lex(path, src).tokens)
+}
+
+///|
+/// Scans a source once (when either prefilter hits) for the first `extern "C" fn`
+/// and first ambient file I/O builtin (`fs_mmap_ro` / `fs_write_atomic_bytes`).
+fn drv_native_reasons_in_source(
+  node_dir : String,
+  path : String,
+  src : String,
+) -> (Option[String], Option[String]) {
+  let may_ext = drv_src_may_have_extern_c(src)
+  let may_aio = drv_src_may_have_ambient_io(src)
+  if !may_ext && !may_aio { return (None, None) }
+  let toks = lex(path, src).tokens
+  let rel = pkg_rebase_rel_path(node_dir, path)
+  let shown = if rel.length() > 0 { rel } else { path }
+  let ext_reason = if may_ext {
+    match drv_first_extern_c_in_tokens(toks) {
+      Some((line, fn_name)) => {
+        let mid = if fn_name.length() > 0 { fn_name + " " } else { "" }
+        Some("extern \"C\" fn " + mid + "at " + shown + ":" + line.to_string())
+      }
+      None => None
+    }
+  } else {
+    None
+  }
+  let aio_reason = if may_aio {
+    match drv_first_ambient_io_in_tokens(toks) {
+      Some((line, sym)) =>
+        Some("ambient file I/O builtin " + sym + " at " + shown + ":" + line.to_string())
+      None => None
+    }
+  } else {
+    None
+  }
+  (ext_reason, aio_reason)
+}
+
+///|
 fn drv_strip_dev_source_id_prefix(source_id : String) -> String {
   let mut s = source_id
   while drv_starts_with(s, "dev") {
@@ -7485,18 +7566,19 @@ fn drv_strip_dev_source_id_prefix(source_id : String) -> String {
 
 ///|
 /// Collects unapproved external (`git` / registry / external cache) deps in
-/// `nodes` with `[link*]` / `[link.dep.*]` settings or `extern "C" fn` sources.
+/// `nodes` with `[link*]` / `[link.dep.*]` settings, `extern "C" fn` sources,
+/// or ambient file I/O builtins (`fs_mmap_ro` / `fs_write_atomic_bytes`).
 /// Only `authority_mf` (root package/workspace) authorizes `[native].allow_deps`;
 /// others are recorded as ignored. Same-`<rev>` non-`git|` sibling path deps
 /// of a root inside a Pion git checkout tree are treated as local.
 ///|
-fn drv_ws_find_extern_c_lazy(world : World, node : PkgNodeInput) -> Result[Option[String], String] {
-  if node.paths.length() == 0 { return Ok(None) }
+fn drv_ws_find_extern_c_lazy(world : World, node : PkgNodeInput) -> Result[Array[String], String] {
+  if node.paths.length() == 0 { return Ok([]) }
   let cid = drv_self_compiler_id()
   let cache_disabled = env_get(world, "PION_CACHE_DIR") == Some("")
   let cache_dir = if cid.length() > 0 && !cache_disabled { drv_resolve_cache_dir(world) } else { "" }
   let id_sb = StringBuilder()
-  id_sb.write_string("extc-id-v1\n")
+  id_sb.write_string("extc-id-v2\n")
   drv_ws_stat_key_append(id_sb, node.dir)
   for p in node.paths { drv_ws_stat_key_append(id_sb, p) }
   let extc_p = if cache_dir.length() > 0 {
@@ -7504,7 +7586,7 @@ fn drv_ws_find_extern_c_lazy(world : World, node : PkgNodeInput) -> Result[Optio
   } else { "" }
   let mk_key = fn(fps : Array[String]) -> String {
     let sb = StringBuilder()
-    sb.write_string("extc-v1\n")
+    sb.write_string("extc-v2\n")
     drv_ws_stat_key_append(sb, cid)
     drv_ws_stat_key_append(sb, node.dir)
     for i in 0..<node.paths.length() {
@@ -7518,29 +7600,33 @@ fn drv_ws_find_extern_c_lazy(world : World, node : PkgNodeInput) -> Result[Optio
       let sk = mk_key(sfps)
       if fs_read_if_exists(world, extc_p) is Ok(Some(txt)) {
         let lines = drv_split_lines(txt)
-        if lines.length() == 1 && lines[0] == sk + "\t0" { return Ok(None) }
+        if lines.length() == 1 && lines[0] == sk + "\t0" { return Ok([]) }
       }
     }
   }
   let fd_fps : Array[String] = []
+  let mut ext_reason : Option[String] = None
+  let mut aio_reason : Option[String] = None
   for p in node.paths {
     let (src, fp) = match drv_read_source_with_fd_fp(world, p) {
       Ok(v) => v
       Err(e) => return Err("failed to read " + p + ": " + e)
     }
     fd_fps.push(fp)
-    if drv_first_extern_c_in_source(p, src) is Some((line, fn_name)) {
-      let rel = pkg_rebase_rel_path(node.dir, p)
-      let shown = if rel.length() > 0 { rel } else { p }
-      let mid = if fn_name.length() > 0 { fn_name + " " } else { "" }
-      return Ok(Some("extern \"C\" fn " + mid + "at " + shown + ":" + line.to_string()))
-    }
+    let (ext_r, aio_r) = drv_native_reasons_in_source(node.dir, p, src)
+    match ext_reason { None => ext_reason = ext_r; Some(_) => () }
+    match aio_reason { None => aio_reason = aio_r; Some(_) => () }
+    if ext_reason is Some(_) && aio_reason is Some(_) { break }
   }
+  let found : Array[String] = []
+  if ext_reason is Some(r) { found.push(r) }
+  if aio_reason is Some(r) { found.push(r) }
+  if found.length() > 0 { return Ok(found) }
   if extc_p.length() > 0 && drv_ws_all_stable_fps(fd_fps) {
     let _ = fs_mkdir_p(world, cache_dir + "/hstat")
     let _ = drv_write_cas_text_atomic(world, extc_p, mk_key(fd_fps) + "\t0\n")
   }
-  Ok(None)
+  Ok([])
 }
 
 ///|
@@ -7586,25 +7672,22 @@ fn drv_collect_unapproved_native_deps(
     let reasons = pkg_node_link_native_reasons(node, include_test_links)
     if node.sources.length() < node.paths.length() {
       match drv_ws_find_extern_c_lazy(world, node) {
-        Ok(Some(r)) => reasons.push(r)
-        Ok(None) => ()
+        Ok(rs) => { for r in rs { reasons.push(r) } }
         Err(e) => match lazy_err_out { Some(errs) => errs.push(e); None => reasons.push(e) }
       }
     } else {
+      let mut ext_reason : Option[String] = None
+      let mut aio_reason : Option[String] = None
       let mut si = 0
       while si < node.sources.length() && si < node.paths.length() {
-        match drv_first_extern_c_in_source(node.paths[si], node.sources[si]) {
-          Some((line, fn_name)) => {
-            let rel = pkg_rebase_rel_path(node.dir, node.paths[si])
-            let shown = if rel.length() > 0 { rel } else { node.paths[si] }
-            let mid = if fn_name.length() > 0 { fn_name + " " } else { "" }
-            reasons.push("extern \"C\" fn " + mid + "at " + shown + ":" + line.to_string())
-            break
-          }
-          None => ()
-        }
+        let (ext_r, aio_r) = drv_native_reasons_in_source(node.dir, node.paths[si], node.sources[si])
+        match ext_reason { None => ext_reason = ext_r; Some(_) => () }
+        match aio_reason { None => aio_reason = aio_r; Some(_) => () }
+        if ext_reason is Some(_) && aio_reason is Some(_) { break }
         si = si + 1
       }
+      if ext_reason is Some(r) { reasons.push(r) }
+      if aio_reason is Some(r) { reasons.push(r) }
     }
     if reasons.length() == 0 { continue }
     if !parsed_nonroot {
