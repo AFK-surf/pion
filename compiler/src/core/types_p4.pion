@@ -6579,6 +6579,7 @@ fn check_package_with_imports_mapped_plan_qt(
   if is_stub { stub_names_enter(tc, pkg.files[0]) }
 
   // Pass 2.2: resolve and validate `impl Trait for Type` declarations
+  let user_impl_spans : Map[String, Span] = Map([])
   fi = 0
   while fi < pkg.files.length() {
     let f = pkg.files[fi]
@@ -6611,7 +6612,7 @@ fn check_package_with_imports_mapped_plan_qt(
             continue
           }
           let c_target = canon_target_type_name(tc, id.target_type)
-          let impl_key = c_trait + "::" + c_target
+          let impl_key = impl_key_of(c_trait, c_target)
           if c_trait == "@builtin:Eq" {
             let mut vmi = 0
             while vmi < id.methods.length() {
@@ -7106,9 +7107,40 @@ fn check_package_with_imports_mapped_plan_qt(
               "write `impl " + id.trait_name + " for " + id.target_type + "`",
             )
           }
-          // A refused target (generic, extra type arguments, unknown): the impl
-          // is not registered, so it serves no call and shadows no other impl.
-          let target_rejected = target_generic || (target_ty is TError) || id.target_type_args.length() > 0
+          // A refused target (generic, extra type arguments, unknown) or generic
+          // user-trait impl / method: the impl is not registered, so it serves no
+          // call, shadows no other impl, and never reaches lowering unresolved.
+          let impl_generic = id.type_params.length() > 0
+          if impl_generic {
+            tc_err(
+              tc,
+              id.span,
+              "E_TYPE_MISMATCH",
+              "`impl[" + id.type_params.join(", ") + "] " + id.trait_name + " for " + id.target_type + "`: generic user-trait `impl` blocks are not supported yet",
+              "non-generic `impl` block",
+              "impl[" + id.type_params.join(", ") + "]",
+              "remove the type parameters from `impl` and implement `" + id.trait_name + "` for a concrete type without type parameters",
+            )
+          }
+          let mut has_generic_method = false
+          let mut gmi = 0
+          while gmi < id.methods.length() {
+            let gmd = id.methods[gmi]
+            if gmd.type_params.length() > 0 {
+              has_generic_method = true
+              tc_err(
+                tc,
+                gmd.span,
+                "E_TYPE_MISMATCH",
+                "method `" + gmd.name + "` in `impl " + id.trait_name + " for " + id.target_type + "` cannot declare type parameters: generic methods in user-trait `impl` blocks are not supported yet",
+                "non-generic `impl` method",
+                gmd.name + "[" + gmd.type_params.join(", ") + "]",
+                "remove the type parameters from `" + gmd.name + "`",
+              )
+            }
+            gmi = gmi + 1
+          }
+          let target_rejected = target_generic || (target_ty is TError) || id.target_type_args.length() > 0 || impl_generic || has_generic_method
           if target_rejected {
             tc.rejected_impls.set(span_key(id.span), true)
           }
@@ -7131,6 +7163,50 @@ fn check_package_with_imports_mapped_plan_qt(
               written,
               "implement the trait for a type without type parameters (a struct, an enum, `Int`, `String`, `Bytes`, ...)",
             )
+          }
+          let stl_impl = lookup_source_trait_ex(tc, id.trait_name, id.span, false)
+          if !target_rejected && stl_impl.info is Some(_) {
+            // Coherence: orphan rule + same-package uniqueness (acyclic package graph).
+            let trait_is_local = !has_qual_sep(c_trait) && tc.traits.contains(c_trait)
+            let target_is_local = match target_ty {
+              TStruct(n, _) | TEnum(n, _) => !has_qual_sep(n)
+              _ => false
+            }
+            if !trait_is_local && !target_is_local {
+              let disp_tr = display_trait_name(c_trait)
+              let is_builtin = !(target_ty is TStruct(_, _) || target_ty is TEnum(_, _))
+              let where_decl = if is_builtin { "`" + disp_tr + "`" } else { "`" + disp_tr + "` or `" + c_target + "`" }
+              tc_err(
+                tc,
+                id.span,
+                "E_TYPE_MISMATCH",
+                "orphan `impl " + disp_tr + " for " + c_target + "`: neither trait `" + disp_tr + "` nor type `" + c_target + "` is declared in the current package",
+                "trait or type declared in the current package",
+                disp_tr + " for " + c_target,
+                "define `impl " + disp_tr + " for " + c_target + "` in the package that declares " + where_decl + ", or wrap `" + c_target + "` in a local struct",
+              )
+              tc.rejected_impls.set(span_key(id.span), true)
+              di = di + 1
+              continue
+            }
+            match user_impl_spans.get(impl_key) {
+              Some(prev_sp) => {
+                let disp_tr = display_trait_name(c_trait)
+                tc_err(
+                  tc,
+                  id.span,
+                  "E_DUP_DEF",
+                  "duplicate `impl " + disp_tr + " for " + c_target + "` (first defined at " + prev_sp.file + ":" + prev_sp.line.to_string() + ")",
+                  "single `impl` per trait and type in a package",
+                  "duplicate `impl " + disp_tr + " for " + c_target + "`",
+                  "remove the duplicate `impl " + disp_tr + " for " + c_target + "`",
+                )
+                tc.rejected_impls.set(span_key(id.span), true)
+                di = di + 1
+                continue
+              }
+              None => user_impl_spans.set(impl_key, id.span)
+            }
           }
           let impl_methods : Map[String, FnInfo] = Map([])
           let impl_mnames : Array[String] = []
@@ -7246,7 +7322,6 @@ fn check_package_with_imports_mapped_plan_qt(
               },
             )
           }
-          let stl_impl = lookup_source_trait_ex(tc, id.trait_name, id.span, false)
           match stl_impl.info {
             None =>
               if !stl_impl.errored {
@@ -7630,7 +7705,7 @@ fn check_package_with_imports_mapped_plan_qt(
           }
         DImpl(id) if tc.rejected_impls.contains(span_key(id.span)) => ()
         DImpl(id) => {
-          let ikey = canon_trait_name(tc, id.trait_name) + "::" + canon_target_type_name(tc, id.target_type)
+          let ikey = impl_key_of(canon_trait_name(tc, id.trait_name), canon_target_type_name(tc, id.target_type))
           match tc.impls.get(ikey) {
             Some(iinfo) => {
               let mut mi = 0
@@ -8167,9 +8242,7 @@ fn tc_check_pass3_and_finish(
           }
         DImpl(id) if tc.rejected_impls.contains(span_key(id.span)) => ()
         DImpl(id) => {
-          let impl_key = canon_trait_name(tc, id.trait_name) +
-            "::" +
-            canon_target_type_name(tc, id.target_type)
+          let impl_key = impl_key_of(canon_trait_name(tc, id.trait_name), canon_target_type_name(tc, id.target_type))
           match tc.impls.get(impl_key) {
             Some(iinfo) => {
               let mut mi = 0
@@ -9647,7 +9720,7 @@ fn check_trait_path_call(
   }
   let ty = check_call_arg(tc, env, Some(p0), x, None, name)
   let tname = ty_base_name(ty)
-  let found_impl = if ty is TParam(_) { None } else { tc.impls.get(c_trait + "::" + tname) }
+  let found_impl = if ty is TParam(_) { None } else { tc.impls.get(impl_key_of(c_trait, tname)) }
   let found_fn = match found_impl { Some(ii) => tc_impl_fn_for(tc, ii, tname, mem, false); None => None }
   if at < 0 && found_fn is Some(fi) && fi.decl.params[0].is_move { check_move_arg(tc, env, x, fi.decl.params[0], TError, ty, name) }
   let first = Some((place, ty))

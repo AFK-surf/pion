@@ -205,7 +205,6 @@ Bad ranges panic; `_bytes` takes ImmBytes.
 ### E_TEST_BUILD_BIN_NO_MAIN | - | §5.3 | `[test] build_bin = true` needs `fn main`
 ### E_DUPLICATE_C_SYMBOL | - | §6 | Two pkgs export same `extern "C"` symbol
 ### E_DUPLICATE_PACKAGE | - | §6 | Duplicate pkg name in workspace
-### E_DUP_DEF | duplicate | §6 | Duplicate def; rename one
 ### E_IMPORT_CYCLE | - | §6 | Package cycle; extract shared code
 ### E_UNKNOWN_PACKAGE | - | §6 | Pkg missing in `pion.toml` (`pionc add`)
 ### E_INTERNAL_STUB | - | §6 | `.pionstub` round-trip fail (`PION_STRICT_STUB=1`, compiler bug)

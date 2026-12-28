@@ -346,3 +346,178 @@ test "same-named trait methods: a call under a lock and in a thread" {
     assert((ds.length() == 0) == case.2 && (case.2 || ds[0].code == "E_NOT_SEND"), case.1 + check_result_to_json(ds))
   }
 }
+
+///|
+test "user trait coherence: orphan rule and same-package E_DUP_DEF" {
+  let tr = cu_import(cu_check("tr", [(
+    "tr.pion",
+    "pub trait Tag { fn tag(self : Self) -> Int }\n" +
+    "trait PrivTag { fn ptag(self : Self) -> Int }\n" +
+    "pub struct Item { pub v : Int }\n" +
+    "pub fn get[T : Tag](x : T) -> Int { x.tag() }\n",
+  )], []))
+  let tr2 = cu_import(cu_check("tr2", [(
+    "tr2.pion",
+    "pub trait Tag { fn tag(self : Self) -> Int }\n" +
+    "pub struct Item { pub v : Int }\n",
+  )], []))
+  let facade = cu_import(cu_check("facade", [(
+    "facade.pion",
+    "import \"tr\" as orig\n" +
+    "pub use orig::Tag as AliasTag\n" +
+    "pub use orig::Item as AliasItem\n",
+  )], [tr]))
+
+  // Negative 1: cross-package orphan impls (built-in, Float32, same foreign pkg, other foreign pkg, alias, pub use)
+  let orphan_cases : Array[(String, String, Array[ImportedPkg])] = [
+    ("tr_int", "import \"tr\"\nimpl tr::Tag for Int { fn tag(self : Int) -> Int { 1 } }\n", [tr]),
+    ("tr_alias_int", "import \"tr\" as t\nimpl t::Tag for Int { fn tag(self : Int) -> Int { 2 } }\n", [tr]),
+    ("tr_f32", "import \"tr\" as t\nimpl t::Tag for Float32 { fn tag(self : Float32) -> Int { 1 } }\n", [tr]),
+    ("tr_item", "import \"tr\"\nimpl tr::Tag for tr::Item { fn tag(self : tr::Item) -> Int { self.v } }\n", [tr]),
+    ("tr_other_item", "import \"tr\"\nimport \"tr2\"\nimpl tr::Tag for tr2::Item { fn tag(self : tr2::Item) -> Int { self.v } }\n", [tr, tr2]),
+    ("facade_int", "import \"facade\" as f\nimpl f::AliasTag for Int { fn tag(self : Int) -> Int { 1 } }\n", [tr, facade]),
+    ("facade_item", "import \"facade\" as f\nimpl f::AliasTag for f::AliasItem { fn tag(self : f::AliasItem) -> Int { self.v } }\n", [tr, facade]),
+  ]
+  for c in orphan_cases {
+    let ds = cu_check("bad_" + c.0, [("a.pion", c.1)], c.2).diagnostics
+    let js = check_result_to_json(ds)
+    assert_true(ds.length() == 1 && ds[0].code == "E_TYPE_MISMATCH" && str_contains(ds[0].message, "orphan"), c.0 + ": " + js)
+  }
+
+  // Missing and private traits keep their specific diagnostics instead of orphan.
+  let miss_ds = cu_check("bad_miss", [("a.pion", "import \"tr\"\nimpl tr::NoSuch for Int { fn tag(self : Int) -> Int { 1 } }\n")], [tr]).diagnostics
+  assert_true(miss_ds.length() == 1 && miss_ds[0].code == "E_UNKNOWN_TRAIT", check_result_to_json(miss_ds))
+  let priv_ds = cu_check("bad_priv", [("a.pion", "import \"tr\"\nimpl tr::PrivTag for Int { fn ptag(self : Int) -> Int { 1 } }\n")], [tr]).diagnostics
+  assert_true(priv_ds.length() == 1 && priv_ds[0].code == "E_PRIVATE_SYMBOL", check_result_to_json(priv_ds))
+
+  // Two orphan impls of the same foreign trait for Int both report orphan.
+  let two_orph = cu_check("bad_two_orph", [
+    ("a.pion", "import \"tr\" as t1\nimpl t1::Tag for Int { fn tag(self : Int) -> Int { 1 } }\n"),
+    ("b.pion", "import \"tr\" as t2\nimpl t2::Tag for Int { fn tag(self : Int) -> Int { 2 } }\n"),
+  ], [tr]).diagnostics
+  assert_true(two_orph.length() == 2 && two_orph[0].code == "E_TYPE_MISMATCH" && two_orph[1].code == "E_TYPE_MISMATCH", check_result_to_json(two_orph))
+
+  // Negative 2: duplicate impls in same file, across files, across aliases, pub use, Float/Float32, local Eq trait
+  let dup_cases : Array[(String, Array[(String, String)], Array[ImportedPkg])] = [
+    ("same_file", [(
+      "a.pion",
+      "trait Tag { fn tag(self : Self) -> Int }\nstruct P { v : Int }\n" +
+      "impl Tag for P { fn tag(self : P) -> Int { 1 } }\n" +
+      "impl Tag for P { fn tag(self : P) -> Int { 2 } }\n",
+    )], []),
+    ("cross_file", [
+      ("a.pion", "trait Tag { fn tag(self : Self) -> Int }\nstruct P { v : Int }\nimpl Tag for P { fn tag(self : P) -> Int { 1 } }\n"),
+      ("b.pion", "impl Tag for P { fn tag(self : P) -> Int { 2 } }\n"),
+    ], []),
+    ("trait_alias", [
+      ("a.pion", "import \"tr\" as t1\nstruct P { v : Int }\nimpl t1::Tag for P { fn tag(self : P) -> Int { 1 } }\n"),
+      ("b.pion", "import \"tr\" as t2\nimpl t2::Tag for P { fn tag(self : P) -> Int { 2 } }\n"),
+    ], [tr]),
+    ("target_alias", [
+      ("a.pion", "import \"tr\" as t1\ntrait LTag { fn ltag(self : Self) -> Int }\nimpl LTag for t1::Item { fn ltag(self : t1::Item) -> Int { 1 } }\n"),
+      ("b.pion", "import \"tr\" as t2\nimpl LTag for t2::Item { fn ltag(self : t2::Item) -> Int { 2 } }\n"),
+    ], [tr]),
+    ("pub_use_alias", [
+      ("a.pion", "import \"tr\"\nstruct P { v : Int }\nimpl tr::Tag for P { fn tag(self : P) -> Int { 1 } }\n"),
+      ("b.pion", "import \"facade\" as f\nimpl f::AliasTag for P { fn tag(self : P) -> Int { 2 } }\n"),
+    ], [tr, facade]),
+    ("float_f32", [(
+      "a.pion",
+      "trait LTag { fn ltag(self : Self) -> Int }\n" +
+      "impl LTag for Float { fn ltag(self : Float) -> Int { 1 } }\n" +
+      "impl LTag for Float32 { fn ltag(self : Float32) -> Int { 2 } }\n",
+    )], []),
+    ("local_eq_dup", [(
+      "a.pion",
+      "trait Eq { fn eq2(self : Self) -> Int }\n" +
+      "impl Eq for Int { fn eq2(self : Int) -> Int { 1 } }\n" +
+      "impl Eq for Int { fn eq2(self : Int) -> Int { 2 } }\n",
+    )], []),
+  ]
+  for c in dup_cases {
+    let ds = cu_check("dup_" + c.0, c.1, c.2).diagnostics
+    let js = check_result_to_json(ds)
+    assert_true(ds.length() == 1 && ds[0].code == "E_DUP_DEF" && str_contains(ds[0].message, "first defined at"), c.0 + ": " + js)
+  }
+
+  // Positive cases: local trait on builtin/foreign/local, foreign trait on local, multi inherent impl,
+  // distinct traits/types, shadowed file aliases to different packages, local trait Eq on builtin/foreign.
+  let ok_ds = cu_check("ok_coh", [
+    (
+      "a.pion",
+      "import \"tr\" as d\n" +
+      "trait LTag { fn ltag(self : Self) -> Int }\n" +
+      "trait LTag2 { fn ltag2(self : Self) -> Int }\n" +
+      "trait Eq { fn eq2(self : Self) -> Int }\n" +
+      "struct S1 { v : Int }\n" +
+      "struct S2 { v : Int }\n" +
+      "fn S1::m1(self : S1) -> Int { self.v }\n" +
+      "impl LTag for Int { fn ltag(self : Int) -> Int { self } }\n" +
+      "impl LTag for d::Item { fn ltag(self : d::Item) -> Int { self.v } }\n" +
+      "impl d::Tag for S1 { fn tag(self : S1) -> Int { self.v } }\n" +
+      "impl LTag for S1 { fn ltag(self : S1) -> Int { self.v } }\n" +
+      "impl LTag2 for S1 { fn ltag2(self : S1) -> Int { self.v } }\n" +
+      "impl LTag for S2 { fn ltag(self : S2) -> Int { self.v } }\n" +
+      "impl Eq for Int { fn eq2(self : Int) -> Int { self } }\n" +
+      "impl Eq for d::Item { fn eq2(self : d::Item) -> Int { self.v } }\n",
+    ),
+    (
+      "b.pion",
+      "import \"tr2\" as d\n" +
+      "fn S1::m2(self : S1) -> Int { self.v + 1 }\n" +
+      "impl d::Tag for S1 { fn tag(self : S1) -> Int { self.v + 1 } }\n" +
+      "impl LTag for d::Item { fn ltag(self : d::Item) -> Int { self.v + 1 } }\n",
+    ),
+  ], [tr, tr2]).diagnostics
+  assert_true(ok_ds.length() == 0, "valid impls must pass: " + check_result_to_json(ok_ds))
+
+  // Generic user-trait impl blocks and generic impl methods are rejected up front (no lowering abort).
+  let gen_cases : Array[(String, String)] = [
+    ("gen_impl_f32", "trait Tag { fn tag(self : Self) -> Int }\nimpl[T] Tag for Float32 { fn tag(self : Float32) -> Int { self.to_int() } }\n"),
+    ("gen_method_f32", "trait Tag { fn tag(self : Self) -> Int }\nimpl Tag for Float32 { fn tag[T](self : Float32) -> Int { self.to_int() } }\n"),
+    ("gen_impl_struct", "trait Tag { fn tag(self : Self) -> Int }\nstruct S { v : Int }\nimpl[T] Tag for S { fn tag(self : S) -> Int { self.v } }\n"),
+    ("gen_method_struct", "trait Tag { fn tag(self : Self) -> Int }\nstruct S { v : Int }\nimpl Tag for S { fn tag[T](self : S) -> Int { self.v } }\n"),
+  ]
+  for gc in gen_cases {
+    let ds = cu_check(gc.0, [("a.pion", gc.1)], []).diagnostics
+    let js = check_result_to_json(ds)
+    assert_true(ds.length() >= 1 && ds[0].code == "E_TYPE_MISMATCH" && str_contains(ds[0].message, "not supported"), gc.0 + ": " + js)
+  }
+
+  // Unambiguous impl key separator: `(dep::dep, Y)` and `(dep, dep::Y)` must coexist without false E_DUP_DEF.
+  let dep_amb = cu_import(cu_check("dep", [(
+    "dep.pion",
+    "pub trait dep { fn d(self : Self) -> Int }\npub struct Y { pub v : Int }\n",
+  )], []))
+  let sep_cr = cu_check("dep", [(
+    "app.pion",
+    "import \"dep\" as d\n" +
+    "trait dep { fn d(self : Self) -> Int }\n" +
+    "struct Y { v : Int }\n" +
+    "impl d::dep for Y { fn d(self : Y) -> Int { self.v + 1 } }\n" +
+    "impl dep for d::Y { fn d(self : d::Y) -> Int { self.v + 2 } }\n",
+  )], [dep_amb])
+  assert_true(sep_cr.diagnostics.length() == 0, "ambiguous separator coexistence: " + check_result_to_json(sep_cr.diagnostics))
+  assert_true(sep_cr.tc.impls.contains(impl_key_of("dep::dep", "Y")) && sep_cr.tc.impls.contains(impl_key_of("dep", "dep::Y")), "both keys registered independently")
+
+  // Rejected orphan or duplicate impls touching mutable globals must not emit spurious E_NOT_SEND.
+  let rej_mg_orphan = cu_check("rej_mg_orphan", [(
+    "a.pion",
+    "import \"tr\"\n" +
+    "let LOG : Array[Int] = []\n" +
+    "impl tr::Tag for Int { fn tag(self : Int) -> Int { LOG.push(self); LOG.length() } }\n" +
+    "fn work(w : World) -> Unit { scope(w, fn(s) { spawn(s, fn() { ignore(1) }) }) }\n",
+  )], [tr]).diagnostics
+  assert_true(rej_mg_orphan.length() == 1 && rej_mg_orphan[0].code == "E_TYPE_MISMATCH", "orphan rejected cleanly without E_NOT_SEND: " + check_result_to_json(rej_mg_orphan))
+
+  let rej_mg_dup = cu_check("rej_mg_dup", [(
+    "a.pion",
+    "let LOG : Array[Int] = []\n" +
+    "trait Tag { fn tag(self : Self) -> Int }\n" +
+    "struct P { v : Int }\n" +
+    "impl Tag for P { fn tag(self : P) -> Int { self.v } }\n" +
+    "impl Tag for P { fn tag(self : P) -> Int { LOG.push(self.v); LOG.length() } }\n" +
+    "fn work(w : World) -> Unit { scope(w, fn(s) { spawn(s, fn() { ignore(P::{ v: 1 }.tag()) }) }) }\n",
+  )], []).diagnostics
+  assert_true(rej_mg_dup.length() == 1 && rej_mg_dup[0].code == "E_DUP_DEF", "duplicate rejected cleanly without E_NOT_SEND: " + check_result_to_json(rej_mg_dup))
+}

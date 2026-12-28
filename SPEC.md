@@ -885,6 +885,11 @@ bench "bench name" {
   (One named like an inherent method is reached through a bound, while `Type::m(...)` picks the inherent method.)
   A built-in generic container in a type position takes its type arguments (`Array[T]`, `FixedArray[T]`, `ImmArray[T]`, `Option[T]`, `Channel[T]`, `Mutex[T]`, `Map[K, V]`, `Result[T, E]`): a bare `Array` or a short `Map[K]` is `E_ARITY_MISMATCH` (it used to stand for `Array[<error>]` with no diagnostic).
   The target of an `impl Trait for T` of a user trait is a type without type parameters (a struct, an enum, `Int`, `String`, `Bytes`, ...): user traits have no generic impls yet, so a generic struct or enum or a built-in container (`Array`, `FixedArray`, `Map`, `Option`, `Result`, ...) is `E_TYPE_MISMATCH` as a target, bare (`impl Tr for Box`) or instantiated (`impl Tr for Box[Int]`).
+  User-trait `impl` declarations obey an orphan rule and same-package uniqueness (mirroring built-in `Eq`): `impl Trait for T` may only be declared in the package that declares `Trait` or the package that declares `T`;
+  built-in types (`Int`, `Int64`, `Float`, `Float32`, `Bool`, `String`, `StrView`, `Bytes`, ...) may only receive `impl Trait for T` in the package that declares `Trait`, and violating the orphan rule is `E_TYPE_MISMATCH`.
+  Within one package, a second `impl Trait for T` for the same canonical `(Trait, T)` pair (across files, import aliases, `pub use` re-exports, or `Float`/`Float32`) is `E_DUP_DEF`;
+  the first declaration stays active.
+  Because the package dependency graph is acyclic and user traits have no generic `impl`s, each `(Trait, T)` pair has at most one implementation in a program.
   Its type is `Self` (in an impl `self`, `self : Self` or the impl's target type itself, in every method of the block): any other type (`self : Option[Self]`) is `E_TRAIT_METHOD_SIGNATURE`, and an optional value is a later parameter `p? : T`.
   The trait decides which methods have a receiver: an impl method names its first parameter `self` exactly when the trait method does (`E_TRAIT_METHOD_SIGNATURE`;
   no edit, since renaming the parameter alone could leave or rebind the body's uses of the old name), so `Type::m(...)`, `T::m(...)` and `x.m(...)` classify every impl's method alike.
