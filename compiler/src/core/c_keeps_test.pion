@@ -1,0 +1,351 @@
+// C may keep a closure that it gets, and use what the closure captured on the thread that passed it. So a C import
+// that takes a closure counts as state outside every lock: for what goes there from a guarded value, for the
+// functions that get into one, and for the objects that a function made and gave a closure over to C.
+
+///|
+let CK_LIB : String =
+  #|#![allow_unsafe]
+  #|pub extern "C" fn keep(cb : () -> Int) -> Unit
+  #|pub extern "C" fn on(id : Int, cb : (Int) -> Int) -> Unit
+  #|pub extern "C" fn at(p : Ptr, cb : () -> Int) -> Unit
+  #|pub extern "C" fn copen(cb : () -> Int) -> Ptr
+  #|pub struct Handle { pub p : Ptr }
+  #|pub struct Bag { pub mut id : Int, pub kids : Array[Bag], pub ids : Array[Int] }
+  #|pub fn nb() -> Bag { Bag::{ id: 0, kids: [], ids: [] } }
+  #|pub fn relay(b : Bag) -> Unit { keep(fn() { b.id }) }
+  #|pub fn relay2(b : Bag) -> Unit { relay(b) }
+  #|pub fn Bag::relay(self : Bag) -> Unit { keep(fn() { self.id }) }
+  #|pub fn second(b : Bag, c : Bag) -> Int { keep(fn() { c.id }); b.id }
+  #|pub fn count(b : Bag, n : Int) -> Int { keep(fn() { n }); b.id }
+  #|pub fn one_of(a : Array[Int], b : Array[Int]) -> Int { keep(fn() { b.length() }); a.length() }
+  #|pub fn none_of(a : Array[Int]) -> Int { let c = [1]; keep(fn() { c.length() }); a.length() }
+  #|pub fn tick() -> Unit { keep(fn() { 1 }) }
+  #|pub fn one() -> Int { 1 }
+  #|pub fn mk() -> Bag { let b = nb(); keep(fn() { b.id }); b }
+  #|pub fn mk2() -> Bag { mk() }
+  #|pub fn mkn() -> Bag { let b = nb(); let n = b.id; keep(fn() { n }); b }
+  #|pub fn mko() -> Bag { let b = nb(); keep(one); on(b.id, fn(x) { x }); b }
+  #|pub fn mkl() -> Bag { let b = nb(); let n = b.id; let f = fn() { n }; keep(f); let g = one; keep(fn() { f() + g() }); b }
+  #|pub fn mkl_b() -> Bag { let b = nb(); let f = fn() { b.id }; keep(fn() { f() }); b }
+  #|pub fn pass(f : () -> Int) -> Unit { keep(f) }
+  #|pub fn pass_mv(move f : () -> Int) -> Unit { let g = f; keep(g) }
+  #|pub fn mkp_b() -> Bag { let b = nb(); pass(fn() { b.id }); b }
+  #|pub fn mkp() -> Bag { let b = nb(); let n = b.id; pass_mv(fn() { n }); b }
+  #|pub fn fill(b : Bag) -> Unit { b.kids.push(mk()) }
+  #|pub fn swap(mut b : Bag) -> Unit { b = mk() }
+  #|pub fn with(f : (Bag) -> Unit) -> Unit { f(mk()) }
+  #|pub trait Sk { fn take(self : Self, b : Bag) -> Unit; fn make(self : Self) -> Bag }
+  #|impl Sk for Int { fn take(self : Int, b : Bag) -> Unit { relay(b) } fn make(self : Int) -> Bag { ignore(self); mk() } }
+  #|pub struct Cln { pub n : Int }
+  #|impl Sk for Cln { fn take(self : Cln, b : Bag) -> Unit { ignore(count(b, self.n)) } fn make(self : Cln) -> Bag { ignore(self); mkn() } }
+  #|pub fn gtake[X : Sk](t : X, b : Bag) -> Unit { t.take(b) }
+  #|pub fn gmake[X : Sk](t : X) -> Bag { t.make() }
+  #|pub struct Job { pub mut run : (Bag) -> Unit }
+  #|pub let Q : Mutex[Array[(Bag) -> Unit]] = Mutex::new([])
+  #|pub let G : Mutex[Array[() -> Bag]] = Mutex::new([])
+  #|pub let J : Mutex[Job] = Mutex::new(Job::{ run: fn(b) { ignore(b) } })
+  #|pub fn on_bag(move f : (Bag) -> Unit) -> Unit { Q.with_lock(fn(v) { v.push(move f) }) }
+  #|pub fn gput[X : Sk + Send](t : X) -> Unit { on_bag(fn(b) { t.take(b) }) }
+  #|pub fn grun[X : Sk + Send](w : World, t : X) -> Unit { scope(w, fn(s : Scope) -> Unit { spawn(s, fn() -> Unit { t.take(nb()) }) }) }
+
+///|
+/// Functions of the code itself.
+let CK_OWN : String = "fn own(b : $Bag) -> Unit { $keep(fn() { b.id }) }\nfn own_n(b : $Bag) -> Unit { let n = b.id; $keep(fn() { n }) }\n"
+
+///|
+/// Code, and whether it lets C keep an object that a lock guards. `$` is the package, `@` in a place the code there.
+fn ck_rows() -> Array[(String, Bool)] {
+  // On `b`, part of a guarded value.
+  let acts = [
+    ("$keep(fn() { b.id })", true),
+    ("$on(1, fn(x) { b.id + x })", true),
+    ("let k = b.kids; $keep(fn() { k.length() })", true),
+    ("let n = 1; $keep(fn() { b.id + n })", true),
+    ("let f = fn() { b.id }; $keep(f)", true),
+    ("let one = fn() { b.id }; $keep(one)", true),
+    ("let f = fn() { b.id }; $keep(fn() { f() })", true),
+    ("let mut f = $one; f = fn() { b.id }; $keep(f)", true),
+    ("$pass(fn() { b.id })", true),
+    ("$at(array_data_ptr(b.ids), fn() { 1 })", true),
+    ("let k = $keep; k(fn() { b.id })", true),
+    ("$relay(b)", true),
+    ("$relay2(b.kids[0])", true),
+    ("own(b)", true),
+    ("b.relay()", true),
+    ("ignore($second($nb(), b))", true),
+    ("$gtake(1, b)", true),
+    ("let d : dyn $Sk = 1; d.take(b)", true),
+    // It gets an object that C may have.
+    ("b.kids.push($mk())", true),
+    ("let c = $mk2(); b.kids.push(c)", true),
+    ("b.kids.push($gmake(1))", true),
+    ("$fill(b)", true),
+    ("let mut c = $nb(); $swap(mut c); b.kids.push(c)", true),
+    ("$with(fn(c) { b.kids.push(c) })", true),
+    // C gets `Send` data only.
+    ("let n = b.id; $keep(fn() { n })", false),
+    ("let n = b.id; let f = fn() { n }; $keep(f); let g = $one; $keep(fn() { f() + g() })", false),
+    ("let n = b.id; $pass_mv(fn() { n })", false),
+    ("$keep($one); b.id = 1", false),
+    ("ignore($count(b, b.id))", false),
+    ("own_n(b)", false),
+    ("$tick(); b.id = 1", false),
+    ("$gtake($Cln::{ n: 1 }, b)", false),
+    ("b.kids.push($mkn())", false),
+    ("b.kids.push($gmake($Cln::{ n: 1 }))", false),
+    // C gets an object of the code itself.
+    ("$relay($nb()); b.id = 1", false),
+    ("b.id = $mk().id", false),
+  ]
+  let rows : Array[(String, Bool)] = []
+  for place in [
+    "$J.with_lock(fn(j) { let m = Mutex::new($nb()); m.with_lock(fn(b) { @ }); ignore(j) })",
+    "ignore(Mutex::new([fn(b : $Bag) { @ }]))",
+    "$Q.set([fn(b : $Bag) { @ }])",
+    "$Q.with_lock(fn(v) { v.push(fn(b : $Bag) { @ }) })",
+    "$J.update(fn(j) { ignore(j); $Job::{ run: fn(b) { @ } } })",
+    "$on_bag(fn(b) { @ })",
+    "let f = fn(b : $Bag) { @ }; $on_bag(move f)",
+  ] {
+    for act in acts { let (code, bad) = act; rows.push((place.replace("@", code), bad)) }
+  }
+  // Functions that give the code under the lock an object, and values that get there or to another thread.
+  for place in ["ignore(Mutex::new([@]))", "$G.with_lock(fn(v) { v.push(@) })"] {
+    for act in [("fn() { $mk() }", true), ("fn() { let c = $nb(); $keep(fn() { c.id }); c }", true), ("fn() { $gmake(1) }", true), ("fn() { $mkn() }", false), ("fn() { $tick(); $nb() }", false), ("fn() { let c = $nb(); let n = c.id; $keep(fn() { n }); c }", false), ("fn() { let c = $nb(); let f = fn() { c.id }; $keep(f); c }", true), ("fn() { let c = $nb(); let n = c.id; let f = fn() { n }; $keep(f); c }", false), ("fn() { $keep($one); $nb() }", false), ("fn() { $on(1, fn(x) { x }); $nb() }", false)] {
+      let (code, bad) = act
+      rows.push((place.replace("@", code), bad))
+    }
+  }
+  rows.extend([
+    ("$on_bag($relay)", true),
+    ("ignore(Mutex::new($mk()))", true),
+    ("let b = $mk(); ignore(Mutex::new(move b))", true),
+    ("ignore(Mutex::new($gmake(1)))", true),
+    ("let b = $nb(); $fill(b); ignore(Mutex::new(move b))", true),
+    ("let c : Channel[$Bag] = Channel::new(1); ignore(c.send($mk()))", true),
+    ("$gput(1)", true),
+    // A closure over a `let mut` shares the variable.
+    ("ignore(Mutex::new([fn(j : $Job) { let mut n = 0; $keep(fn() { n }); j.run = fn(b) { n = b.id } }]))", true),
+    ("ignore(Mutex::new([fn(j : $Job) { let mut n = 0; let at = n; $keep(fn() { at }); j.run = fn(b) { n = b.id } }]))", false),
+    ("$gput($Cln::{ n: 1 })", false),
+    ("ignore(Mutex::new($mkn()))", false),
+    ("let b = $mkn(); ignore(Mutex::new(move b))", false),
+    ("ignore(Mutex::new($mko()))", false),
+    ("ignore(Mutex::new($mkl()))", false),
+    ("ignore(Mutex::new($mkl_b()))", true),
+    ("ignore(Mutex::new($mkp()))", false),
+    ("ignore(Mutex::new($mkp_b()))", true),
+    // C gets another object than the one that the lock guards.
+    ("let m = Mutex::new($nb()); m.with_lock(fn(b) { ignore($one_of([1], b.ids)) })", true),
+    ("let m = Mutex::new($nb()); m.with_lock(fn(b) { ignore($one_of(b.ids, [1])) })", false),
+    ("let m = Mutex::new($nb()); m.with_lock(fn(b) { ignore($none_of(b.ids)) })", false),
+    // The new thread gives C an object of its own.
+    ("let f = fn(w : World) { $grun(w, 1) }; ignore(f)", false),
+    ("ignore(Mutex::new($Handle::{ p: $copen(fn() { 1 }) }))", false),
+  ])
+  rows
+}
+
+///|
+/// The rows that are judged otherwise, with the library in the same package or in the imported one `q`.
+fn ck_judge(q : String, deps : Array[ImportedPkg]) -> String {
+  let head = (if q == "" { CK_LIB + "\n" } else { "#![allow_unsafe]\nimport \"dep\"\n" }) + CK_OWN.replace("$", q)
+  let src = StringBuilder()
+  src.write_string(head)
+  let rows = ck_rows()
+  for i, row in rows { src.write_string("fn t\{i}() -> Unit { " + row.0.replace("$", q) + " }\n") }
+  let first = head.split("\n").length()
+  let cr = check_source_files_with_imports("app", ["app.pion"], [src.to_string()], deps, true)
+  let got : Map[Int, String] = Map([])
+  for d in cr.diagnostics { got.set(d.line - first, d.code) }
+  let out : Array[String] = []
+  for k in got.keys() { if k < 0 || k >= rows.length() { out.push("line \{k + first}: " + check_result_to_json(cr.diagnostics)) } }
+  for i, row in rows {
+    let (code, bad) = row
+    let was = got.get(i).unwrap_or("accepted")
+    if was != (if bad { "E_NOT_SEND" } else { "accepted" }) { out.push(was + ": " + code) }
+  }
+  out.join("\n")
+}
+
+///|
+test "C that gets a closure may keep it: an object that a lock guards does not get there" {
+  let bad = ck_judge("", [])
+  assert(bad == "", bad)
+}
+
+///|
+test "C that gets a closure may keep it, also in another package and from its stub" {
+  let cr = check_source_files_with_imports("dep", ["lib.pion"], [CK_LIB], [], true)
+  assert(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let text = emit_pion_stub_ex_tc(cr.pkg, cr.tc, "", "")
+  let sr = check_source_files_with_imports("dep", ["dep.pionstub"], [text], [], true)
+  assert(sr.diagnostics.length() == 0, check_result_to_json(sr.diagnostics))
+  for tc in [cr.tc, sr.tc] {
+    let bad = ck_judge("dep::", [ImportedPkg::{ name: "dep", tc }])
+    assert(bad == "", (if physical_equal(tc, sr.tc) { "stub:\n" } else { "source:\n" }) + bad)
+  }
+}
+
+///|
+test "C that gets a closure may keep it: a call does not count if a `move` parameter would take what C gets" {
+  let src = StringBuilder()
+  src.write_string("#![allow_unsafe]\n")
+  let texts : Array[String] = []
+  // What the closure has, and how it gets to `$`.
+  for has in [("", "1"), ("let n = b.id;", "n"), ("let m = Mutex::new(1);", "m.with_lock(fn(v) { v })"), ("let h = fn() { 1 };", "h()"), ("", "to_c()"), ("", "b.id"), ("let mut n = b.id;", "n"), ("let h = fn() { b.id };", "h()"), ("let p = ptr_null();", "(if ptr_is_null(p) { 1 } else { 0 })"), ("", "any()")] {
+    for way in ["$(fn() { @ })", "let f = fn() { @ }; let g = f; $(g)", "let f = fn() { @ }; $(fn() { f() })", "let run = fn() { let f = fn() { @ }; $(f) }; run()", "let mut f = one; f = fn() { @ }; $(f)", "let mut f = one; let g = fn() { f() }; f = fn() { @ }; $(g)", "let f = if b.id == 0 { fn() { @ } } else { one }; $(f)", "let fs = [fn() { @ }]; $(fs[0])"] {
+      let (first, call) = has
+      let text = first + " " + way.replace("@", call)
+      let i = texts.length()
+      texts.push(text)
+      let head = "(move to_c : () -> Int, any : () -> Int) -> Bag { let b = nb(); ignore(to_c); ignore(any); "
+      src.write_string("fn c\{i}" + head + text.replace("$", "keep") + "; b }\nfn m\{i}" + head + text.replace("$", "taken") + "; nb() }\nfn t\{i}() -> Unit { ignore(Mutex::new(c\{i}(one, one))) }\n")
+    }
+  }
+  src.write_string("fn taken(move f : () -> Int) -> Unit { ignore(f) }\n" + CK_LIB)
+  let (_, json, ds) = check_one(src.to_string())
+  let bad : Map[Int, Bool] = Map([])
+  for d in ds { bad.set(d.line, d.code == "E_NOT_SEND") }
+  let out : Array[String] = []
+  let mut taken = 0
+  for i, text in texts {
+    let line = 3 * i + 2
+    if bad.get(line + 1) == None { taken = taken + 1 }
+    if bad.get(line) is Some(_) || bad.get(line + 1) != bad.get(line + 2) { out.push(text) }
+  }
+  assert(out.length() == 0 && taken == 20 && bad.length() == 2 * (texts.length() - taken), "\{taken} taken; judged otherwise:\n" + out.join("\n") + "\n" + json)
+}
+
+///|
+test "C that gets a closure may keep it: the report names the calls and says what to do" {
+  for row in [
+    ("ignore(Mutex::new([fn(b : Bag) { relay(b) }]))", "C may get a non-Send value with a closure, and use it past the lock (via `relay -> keep`)"),
+    ("ignore(Mutex::new([fn(b : Bag) { keep(fn() { b.id }) }]))", "C may get a non-Send value with a closure, and use it past the lock"),
+    ("on_bag(fn(b) { b.relay() })", "is passed to a `move` parameter (line 2), and may get into a value guarded by a `Mutex` there, to be called under the lock: here C may get a non-Send value with a closure"),
+    ("ignore(Mutex::new(mk2()))", "cannot transfer a non-Send value across `Mutex::new`: C may have kept it, with a closure that it was given (via `mk2 -> mk -> keep`)"),
+    ("let m = Mutex::new(nb()); m.with_lock(fn(b) { b.kids.push(mk()) })", "in a value guarded by a `Mutex`: C may have kept it, with a closure that it was given (via `mk -> keep`)"),
+    // State of the thread too: one report.
+    ("ignore(Mutex::new([fn(b : Bag) { all(b) }]))", "it may share a non-Send value with `#thread_local` state, past the lock"),
+    ("ignore(Mutex::new(both()))", "cannot transfer a non-Send value that may alias `#thread_local` state across `Mutex::new`"),
+  ] {
+    let (code, text) = row
+    let (_, json, ds) = check_one("#![allow_unsafe]\nfn t() -> Unit { " + code + " }\n#thread_local let SEEN : Array[Bag] = []\nfn all(b : Bag) -> Unit { SEEN.push(b); relay(b) }\nfn both() -> Bag { let b = mk(); SEEN.push(b); b }\n" + CK_LIB)
+    assert(ds.length() == 1 && ds[0].line == 2 && ds[0].message.contains(text), code + "\n" + json)
+    assert(ds[0].fixit.contains("read a Send value into an immutable local first (`let id = v.id`)") != text.contains("#thread_local"), json)
+  }
+}
+
+///|
+test "C that gets a closure may keep it: a handle, trait methods and operators under a lock count whatever C gets" {
+  let own =
+    #|impl Eq for Bag { fn equal(a : Bag, b : Bag) -> Bool { @; a.id == b.id } }
+    #|trait Look { fn look(self : Self, b : Bag) -> Unit }
+    #|impl Look for Int { fn look(self : Int, b : Bag) -> Unit { @; ignore(self + b.id) } }
+    #|fn data(h : Handle) -> Unit { @; ignore(h) }
+  for row in [("nb()", "ignore(b == b)", "Bag::equal"), ("nb()", "1.look(b)", "Int::look"), ("Handle::{ p: copen(fn() { 1 }) }", "data(b)", "data")] {
+    let (value, act, name) = row
+    let code = "#![allow_unsafe]\nfn t() -> Unit { let m = Mutex::new(" + value + "); m.with_lock(fn(b) { " + act + " }) }\n" + CK_LIB + "\n" + own
+    let (_, json, ds) = check_one(code.replace("@", "keep(fn() { 1 })"))
+    assert(ds.length() == 1 && ds[0].line == 2 && ds[0].message.contains("(via `" + name + " -> keep`)"), json)
+    assert(ds[0].fixit.contains("pass only that to the function that gives C a closure"), json)
+    // As the report says.
+    let (ok, text, _) = check_one(code.replace("@", "tick()"))
+    assert(ok, text)
+  }
+}
+
+///|
+test "C that gets a closure may keep it, also in a file that is not checked again" {
+  let lib =
+    #|#![allow_unsafe]
+    #|extern "C" fn keep(cb : () -> Int) -> Unit
+    #|pub struct Bag { pub mut id : Int, pub kids : Array[Bag] }
+    #|pub struct Handle { p : Ptr }
+    #|pub fn nb() -> Bag { Bag::{ id: 0, kids: [] } }
+    #|pub fn give(b : Bag) -> Unit { keep(fn() { b.id }) }
+    #|pub fn count(h : Handle, n : Int) -> Int { ignore(h); keep(fn() { n }); n }
+  let mid =
+    #|pub fn made() -> Bag { nb() }
+    #|pub fn seen(b : Bag) -> Int { b.id }
+    #|pub fn beside() -> Int { 1 }
+  let ends =
+    #|pub fn through() -> Bag { made() }
+    #|pub fn first() -> Mutex[Bag] { Mutex::new(through()) }
+    #|pub fn later() -> Unit { ignore(Mutex::new([fn(b : Bag) { ignore(seen(b)) }])) }
+  let web = [lib + "\n", mid + "\n", ends + "\n"]
+  let was = pc_whole(web, [])
+  pc_eq(was.json, PC_CLEAN)
+  let blind : Array[String] = []
+  for e in [
+    ("made() -> Bag { nb() }", "made() -> Bag { let b = nb(); give(b); b }", true),
+    ("seen(b : Bag) -> Int { b.id }", "seen(b : Bag) -> Int { give(b); b.id }", true),
+    ("made() -> Bag { nb() }", "made() -> Bag { let b = nb(); b.id = 1; b }", false),
+    ("beside() -> Int { 1 }", "beside() -> Int { 2 }", false),
+  ] {
+    let (from, to, bad) = e
+    let after = pc_with(web, from, to)
+    let want = pc_whole(after, [])
+    assert_true((want.json != PC_CLEAN) == bad, to + want.json)
+    pc_eq(to + pc_edit(web, after, [], was.rows, want), to + (if bad { "all" } else { "some" }))
+    if !bad { pc_eq(pc_edit(after, web, [], want.rows, was), "some") }
+    // Without the edges of one kind something is missed: `data:` tells other packages what C may get from `count`.
+    for kind in ["data:", "f:"] {
+      if pc_try(web, after, [], pc_forget(was.cr.tc, was.rows, [kind]), want) is Err(_) && !str_arr_contains(blind, kind) { blind.push(kind) }
+    }
+  }
+  sig_sort_strs_fast(blind)
+  pc_eq(blind.join(" "), "data: f:")
+}
+
+///|
+test "C that gets a closure may keep it: a package with no state of its own says so of its functions" {
+  let lib =
+    #|#![allow_unsafe]
+    #|extern "C" fn keep(cb : () -> Int) -> Unit
+    #|pub struct Bag { pub mut id : Int, pub kids : Array[Bag] }
+    #|pub struct Handle { p : Ptr }
+    #|pub fn nb() -> Bag { Bag::{ id: 0, kids: [] } }
+    #|fn hidden() -> Bag { let b = nb(); keep(fn() { b.id }); b }
+    #|pub fn mk() -> Bag { hidden() }
+    #|pub fn relay(b : Bag) -> Unit { keep(fn() { b.id }) }
+    #|pub fn open() -> Handle { Handle::{ p: ptr_null() } }
+    #|pub fn use(h : Handle) -> Int { ignore(h); 1 }
+    #|pub extern "C" fn poll(cb : () -> Int) -> Unit
+    #|pub fn one() -> Int { 1 }
+  // It passes on what C may get from it.
+  let mid =
+    #|#![allow_unsafe]
+    #|import "dep"
+    #|pub fn mk2() -> dep::Bag { dep::mk() }
+    #|pub fn mko() -> dep::Bag { dep::poll(dep::one); dep::nb() }
+    #|pub fn count(h : dep::Handle, n : Int) -> Int { dep::poll(fn() { n }); dep::use(h) }
+  let one = cu_check("dep", [("dep.pion", lib)], [])
+  let stub = emit_pion_stub_ex_tc(one.pkg, one.tc, "", "")
+  assert_true(stub.contains(MUT_GLOBAL_MARK + "c_has:f:mk\n") && !stub.contains("c_has:f:hidden"), stub)
+  for dep in [cu_import(one), cu_stub(one, [])] {
+    let two = cu_check("mid", [("mid.pion", mid)], [dep])
+    for up in [cu_import(two), cu_stub(two, [dep])] {
+      for row in [
+        ("ignore(Mutex::new(dep::mk()))", true),
+        ("ignore(Mutex::new(mid::mk2()))", true),
+        ("ignore(Mutex::new(mid::mko()))", false),
+        ("ignore(Mutex::new([fn(b : dep::Bag) { dep::relay(b) }]))", true),
+        ("ignore(Mutex::new([fn(b : dep::Bag) { dep::poll(fn() { b.id }) }]))", true),
+        ("ignore(Mutex::new([fn(b : dep::Bag) { dep::poll(dep::one); ignore(b.id) }]))", false),
+        ("let m = Mutex::new(dep::nb()); m.with_lock(fn(b) { b.kids.push(dep::mk()) })", true),
+        ("let m = Mutex::new(dep::nb()); m.with_lock(fn(b) { b.kids.push(dep::nb()) })", false),
+        ("let h = dep::open(); ignore(dep::use(h)); ignore(Mutex::new(move h))", false),
+        // `mid::count` could give C the address in `h` as data.
+        ("let h = dep::open(); ignore(mid::count(h, 1)); ignore(Mutex::new(move h))", true),
+      ] {
+        let (body, bad) = row
+        let cr = cu_check("app", [("app.pion", "#![allow_unsafe]\nimport \"dep\"\nimport \"mid\"\nfn f() -> Unit { " + body + " }")], [dep, up])
+        let ds = cr.diagnostics
+        assert_true(if bad { ds.length() == 1 && ds[0].code == "E_NOT_SEND" } else { ds.length() == 0 }, body + "\n" + check_result_to_json(ds))
+      }
+    }
+  }
+  let (_, json, ds) = check_one(lib + "\nfn t() -> Unit { keep(fn() { 1 }, 2) }")
+  assert_true(ds.length() == 1 && ds[0].code == "E_TYPE_MISMATCH", json)
+}

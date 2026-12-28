@@ -2,14 +2,16 @@
 // Which bodies need proof that a non-`Send` value has a single owner.
 //
 // Collecting that proof makes the check of a whole body slower, and a body asks for it in
-// three ways only:
+// four ways only:
 // - it writes `move` or `spawn`;
 // - it stores into a `Mutex` (`check_mutex_value`, and the callbacks that hold its lock);
 // - it calls something with a `move` parameter (`check_move_arg`). The argument need not say
-//   `move`: a local closure is accepted for what was noted at its `let`.
+//   `move`: a local closure is accepted for what was noted at its `let`;
+// - it gives a closure to C, which may keep it (`mg_note_c_call`): what is in a local closure
+//   counts there too, so its name is one of those with a `move` parameter.
 // (`#verify` calls keep a list of their own, `alias_call_names`.)
 // `set`, `update` and `replace` are common method names, so a body that calls one is tracked
-// only when it can do one of the three. Without the proof every value counts as aliased, so
+// only when it can do one of the four. Without the proof every value counts as aliased, so
 // skipping a body by mistake rejects a valid program and never accepts a wrong one.
 //
 // A value of type `Mutex[..]` in a body comes from `Mutex::new`, from a type written there,
@@ -61,6 +63,15 @@ fn tc_collect_owner_names(tc : TypeChecker, pkg : Package) -> Unit {
       }
     }
   }
+  for key in tc.extern_fns.keys() {
+    if tc.extern_fns.get(key) is Some(ei) {
+      let has_mv = params_have_move(ei.decl.params) || uc_c_callback(ei)
+      if has_mv { move_names.set(ei.decl.name, true) }
+      if has_mv || tys_mention_mutex(ei.param_tys) || ty_mentions_mutex(ei.ret_ty) {
+        names.set(ei.decl.name, true)
+      }
+    }
+  }
   // Every declared type is written out, so other files add no name of their own.
   if !declared { return }
   for key in tc.structs.keys() {
@@ -89,15 +100,6 @@ fn tc_collect_owner_names(tc : TypeChecker, pkg : Package) -> Unit {
     if tc.impls.get(key) is Some(ii) {
       for name in ii.method_names {
         if ii.methods.get(name) is Some(fi) { owner_names_add_fn(names, move_names, fi) }
-      }
-    }
-  }
-  for key in tc.extern_fns.keys() {
-    if tc.extern_fns.get(key) is Some(ei) {
-      let has_mv = params_have_move(ei.decl.params)
-      if has_mv { move_names.set(ei.decl.name, true) }
-      if has_mv || tys_mention_mutex(ei.param_tys) || ty_mentions_mutex(ei.ret_ty) {
-        names.set(ei.decl.name, true)
       }
     }
   }
