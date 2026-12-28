@@ -1,0 +1,193 @@
+///|
+// Reports of names: of what is not there (a field, a trait), and of what is there but cannot be
+// written to. What makes one of them right makes all right that say the same name, so they
+// are one report (`Diagnostic.mend`).
+
+///|
+/// The report just made says that `name`, written at `at`, is not there. Where it says which one
+/// is meant, its edit writes that one. What gives `what` (`type Person`) mends it.
+fn tc_mend_name(tc : TypeChecker, at : Span, name : String, what : String) -> Unit {
+  if at.col >= DERIVE_COL_BASE { return }
+  let last = tc.diagnostics[tc.diagnostics.length() - 1]
+  let words = last.fixit.split("`")
+  // `@canon:`: the file calls the package by another name.
+  if at.line > 0 && !starts_with_str(name, "@") && last.edits.length() == 0 && words.length() > 2 && words[0] == "did you mean " && words[2].starts_with("?") {
+    rn_edit(tc, at, name.length(), words[1].to_string(), how="maybe")
+  }
+  tc_mend_path(tc, at, name, what)
+}
+
+///|
+/// As `tc_mend_name`, of a name that is not written at `at`. A path whose first part no `import`
+/// of the package gives lacks that `import`.
+fn tc_mend_path(tc : TypeChecker, at : Span, name : String, what : String) -> Unit {
+  let pkg = nh_missing_import(tc, name)
+  tc_mend(tc, at, if pkg == "" { what } else { "import " + pkg })
+}
+
+///|
+/// The report just made says that `owner` has no `name`, written at `at`.
+fn tc_mend_member(tc : TypeChecker, at : Span, kind : String, owner : String, name : String) -> Unit {
+  tc_member_renamed(tc, owner, name, at)
+  tc_mend_name(tc, at, name, kind + " " + owner + "::" + name)
+}
+
+///|
+/// The report just made says that nothing is called `name`, written at `at`. A function, a
+/// top-level `let` or a variant is missing once, a local in each function that names it.
+fn tc_mend_value(tc : TypeChecker, at : Span, name : String, called~ : Bool = false) -> Unit {
+  let words = tc.diagnostics[tc.diagnostics.length() - 1].fixit.split("`")
+  let near : Array[String] = []
+  if words[0] == "did you mean " { for i, w in words { if i % 2 == 1 { near.push(w.to_string()) } } }
+  let mut is_local = !called && nh_is_lower(name)
+  if near.length() > 0 && is_local {
+    is_local = false
+    for n in near { if !tc.fns.contains(n) && !tc.consts.contains(n) { is_local = true } }
+  }
+  tc_mend_name(tc, at, name, match tc.variant_to_enum.get(if near.length() == 1 { near[0] } else { "" }) {
+    Some(e) => "variant " + e + "::" + name
+    None => "name " + (if is_local { tc.decl_diags.to_string() + " " } else { "" }) + name
+  })
+}
+
+///|
+/// `message`: there is no variable `name` at `sp`. `hint` is what to do if it has no other name.
+fn tc_err_no_local(tc : TypeChecker, env : Env, sp : Span, name : String, message : String, hint : String) -> Unit {
+  if env_lost_name(env, name) { return }
+  let names : Array[String] = []
+  for b in env.sc.binds { names.push(b.name) }
+  let near = nh_did_you_mean(name, names, "").unwrap_or(hint)
+  tc_err(tc, sp, "E_TYPE_MISMATCH", message, "defined variable", name, near)
+  tc_mend_value(tc, sp, name)
+}
+
+///|
+/// The path `qual::name`, written at `at`, names nothing: there is no `name` in `qual`, or no `qual`.
+fn tc_err_no_path(tc : TypeChecker, env : Env, sp : Span, at : Span, qual : String, name : String, kind : String, wanted : String) -> Unit {
+  let path = qual + "::" + name
+  let is_param = str_arr_contains(env.type_params, qual)
+  let is_pkg = resolve_alias_pkg(tc, qual) is Some(_) || nh_missing_import(tc, path) == qual
+  let owner = is_param || is_pkg || is_builtin_receiver_type(qual) || tc_static_qual_ty(tc, qual) is Some(_) ||
+    lookup_trait(tc, canon_trait_name(tc, qual)) is Some(_)
+  if owner && tc_method_lost(tc, name) { return }
+  tc_err(tc, sp, "E_TYPE_MISMATCH", "unknown " + kind + " `" + path + "`", "defined " + wanted, path,
+    if owner { tc_unknown_path_hint(tc, qual, name) } else { tc_unknown_type_hint(tc, qual) })
+  tc_path_renamed(tc, path, at, sp)
+  if !owner {
+    tc_mend_name(tc, at, qual, "type " + qual)
+  } else {
+    // A type parameter is one function's.
+    tc_mend_name(tc, at, path, "path " + (if is_param { tc.decl_diags.to_string() + " " } else { "" }) + path)
+  }
+}
+
+///|
+/// The type `r`, of which `method` is a method, is not there.
+fn tc_err_no_receiver(tc : TypeChecker, sp : Span, r : String, method : String) -> Unit {
+  let near = if has_qual_sep(r) { "" } else { tc_unknown_type_hint(tc, r) }
+  tc_err(tc, sp, "E_TYPE_MISMATCH", "unknown receiver type `" + r + "` in method `" + method + "`",
+    "defined local struct, enum, or built-in type", r,
+    if near.starts_with("did you mean ") { near } else {
+      "declare `struct " + r + "` or `enum " + r + "` in this package, or remove the `" + r + "::` prefix"
+    })
+  tc_mend(tc, sp, "type " + r)
+}
+
+///|
+/// Whether a method `m` was declared for a type that is not there (`tc_err_no_receiver`): it may be the one that is meant.
+fn tc_method_lost(tc : TypeChecker, m : String) -> Bool {
+  let end = "::" + m + "`"
+  for d in tc.diagnostics { if d.message.starts_with("unknown receiver type `") && d.message.ends_with(end) { return true } }
+  false
+}
+
+///|
+/// `sp` names the field `f`, which the struct `s` does not have. `hint` says what it is instead.
+fn tc_err_no_field(tc : TypeChecker, sp : Span, s : String, info : StructInfo, f : String, hint? : String) -> Unit {
+  let near = if hint is Some(_) { None } else { find_closest_name(f, info.field_names, 2) }
+  tc_err(tc, sp, "E_TYPE_MISMATCH", "struct `" + s + "` has no field `" + f + "`", "valid field of `" + s + "`", f, match near {
+    Some(n) => "did you mean `" + n + "`?"
+    None => hint.unwrap_or("check field name on `" + s + "`")
+  })
+  tc_mend_member(tc, tc_member_name_span(tc, sp), "field", s, f)
+}
+
+///|
+/// The trait `name`, written in `place`, is not there.
+fn tc_err_no_trait(tc : TypeChecker, sp : Span, name : String, place : String) -> Unit {
+  let near = if has_qual_sep(name) {
+    let (qual, member) = qual_pair(name)
+    tc_unknown_path_hint(tc, qual, member)
+  } else {
+    nh_did_you_mean(name, tc.traits.keys(), "").unwrap_or("declare `trait " + name + " { ... }` or check its spelling")
+  }
+  tc_err(tc, sp, "E_UNKNOWN_TRAIT", "unknown trait `" + name + "` in " + place, "defined trait", name, near)
+  tc_mend_path(tc, sp, name, "trait " + name)
+}
+
+///|
+/// Whether a bound of the type parameter `tp` is a trait that is not there, which was told
+/// where it is written: `tp` may have any method.
+fn tc_bound_lost(tc : TypeChecker, env : Env, tp : String) -> Bool {
+  for b in env.type_bounds.get(tp).unwrap_or([]) {
+    if b != "@builtin:Send" && b != "@builtin:Eq" && lookup_trait(tc, b) is None { return true }
+  }
+  false
+}
+
+///|
+/// `b` is written to at `sp`, but it is not `mut`.
+fn tc_err_immutable(tc : TypeChecker, sp : Span, b : VarBinding, what : String) -> Unit {
+  let name = b.name
+  let is_let = !b.is_param && b.decl_span.line > 0
+  tc_err(tc, sp, "E_TYPE_MISMATCH", what, "mutable binding", "immutable `" + name + "`",
+    if is_let { "declare `" + name + "` with `let mut " + name + "`" } else { "copy it first: `let mut " + name + " = " + name + "`" })
+  // `let x` -> `let mut x` at the declaration.
+  if is_let { tc_add_edit(tc, text_edit_insert(b.decl_span, 4, "mut ")) }
+  tc_mend(tc, sp, "mut " + [sp.file, b.decl_line.to_string(), b.decl_span.col.to_string(), name].join(":"))
+}
+
+///|
+/// The field `f` of `s` is written to at `sp`, but it is not `mut`.
+fn tc_err_immutable_field(tc : TypeChecker, sp : Span, s : String, f : String, what : String) -> Unit {
+  tc_err(tc, sp, "E_TYPE_MISMATCH", what, "`mut` field", "immutable field `" + f + "`",
+    "declare the field as `mut " + f + " : ...`, or build a new `" + s + "`: `" + s + "::{ ..old, " + f + ": ... }`")
+  tc_mend(tc, sp, "mut " + s + "::" + f)
+}
+
+///|
+/// Where a literal of the struct `s` gives `f` a value: its place among the fields of `info`,
+/// or -1 if there is no such field, which is reported. `seen` holds the fields given so far.
+fn tc_lit_field(tc : TypeChecker, env : Env, s : String, info : StructInfo, f : FieldInit, seen : Map[String, Bool]) -> Int {
+  let name = f.name
+  if seen.contains(name) {
+    tc_err(tc, f.span, "E_TYPE_MISMATCH", "duplicate field `" + name + "` in struct literal `" + s + "`", "unique field", name,
+      "remove the duplicate `" + name + "` initializer")
+  }
+  seen.set(name, true)
+  for i, n in info.field_names { if n == name { return i } }
+  let near = find_closest_name(name, info.field_names, 2)
+  tc_err(tc, f.span, "E_TYPE_MISMATCH", "unknown field `" + name + "` on struct `" + s + "`", "valid field", name, match near {
+    Some(n) => "did you mean `" + n + "`?"
+    None => "remove or rename field `" + name + "`"
+  })
+  let short = rn_is_shorthand(f)
+  tc_member_renamed(tc, s, name, f.span, shorthand=short)
+  tc_mend_name(tc, f.span, name, "field " + s + "::" + name)
+  // `S::{ x }` says one name, not two. The field that is meant is not missing as well.
+  if !short { tc_check_arg_values(tc, env, [f.value], 0) }
+  seen.set(match near { Some(n) => "~" + n; None => "?" + name }, true)
+  -1
+}
+
+///|
+/// The fields of `info` that a literal does not give, which has given those of `seen`. Where as
+/// many names of it are no fields, those were meant.
+fn lit_missing_fields(info : StructInfo, seen : Map[String, Bool]) -> Array[String] {
+  let missing : Array[String] = []
+  for n in info.field_names { if !seen.contains(n) && !seen.contains("~" + n) { missing.push(n) } }
+  if missing.length() == 0 { return missing }
+  let mut lost = 0
+  for k in seen.keys() { if k.starts_with("?") { lost = lost + 1 } }
+  if missing.length() <= lost { [] } else { missing }
+}

@@ -26,6 +26,8 @@ fn nh_did_you_mean(name : String, names : Array[String], qual : String) -> Optio
   if near.length() == 0 || near.length() > 5 {
     return None
   }
+  // `names` often are the keys of a map, whose order changes from run to run.
+  near.sort()
   let last = near[near.length() - 1]
   near.truncate(near.length() - 1)
   Some("did you mean " + if near.length() == 0 { last } else { near.join(", ") + " or " + last } + "?")
@@ -59,14 +61,16 @@ fn tc_unknown_fn_hint(tc : TypeChecker, env : Env, name : String) -> String {
   if str_arr_contains(tc_builtin_method_names(TInt), name) || str_arr_contains(tc_builtin_method_names(TDouble), name) {
     return "call it as a method of its first argument: `x." + name + "(...)`"
   }
-  nh_did_you_mean(name, nh_value_names(tc, env), "").unwrap_or("define `fn " + name + "` before calling it")
+  nh_did_you_mean(name, nh_value_names(tc, env, name), "").unwrap_or("define `fn " + name + "` before calling it")
 }
 
 ///|
-/// What an identifier can name here: locals, functions and top-level `let`s.
-fn nh_value_names(tc : TypeChecker, env : Env) -> Array[String] {
+/// What an identifier can name here: locals, functions, top-level `let`s and, if it is written
+/// as `name` is, variants.
+fn nh_value_names(tc : TypeChecker, env : Env, name : String) -> Array[String] {
   let names = tc.fns.keys()
   names.extend(tc.consts.keys())
+  if !nh_is_lower(name) { names.extend(tc.variant_to_enum.keys()) }
   for b in env.sc.binds {
     if !names.contains(b.name) { names.push(b.name) }
   }
@@ -89,7 +93,7 @@ fn tc_unknown_ident_hint(tc : TypeChecker, env : Env, name : String) -> String {
     "False" | "FALSE" => return "write `false`"
     _ => ()
   }
-  nh_did_you_mean(name, nh_value_names(tc, env), "").unwrap_or("declare `" + name + "` before use")
+  nh_did_you_mean(name, nh_value_names(tc, env, name), "").unwrap_or("declare `" + name + "` before use")
 }
 
 ///|
@@ -122,8 +126,17 @@ fn tc_unknown_type_hint(tc : TypeChecker, name : String) -> String {
 }
 
 ///|
-/// A path `qual::name` that names nothing. Package names begin with a small
-/// letter, so one that is not imported lacks its `import`.
+/// The package that `path` begins with and no `import` gives, "" if none. Package names begin
+/// with a small letter.
+fn nh_missing_import(tc : TypeChecker, path : String) -> String {
+  let at = path.index_of("::")
+  if at < 0 || !nh_is_lower(path) { return "" }
+  let pkg = path.slice(0, at).to_string()
+  if resolve_alias_pkg(tc, pkg) is None { tc_strip_canon_hash(pkg) } else { "" }
+}
+
+///|
+/// A path `qual::name` that names nothing.
 fn tc_unknown_path_hint(tc : TypeChecker, qual : String, name : String) -> String {
   let path = qual + "::" + name
   let names : Array[String] = []
@@ -141,19 +154,20 @@ fn tc_unknown_path_hint(tc : TypeChecker, qual : String, name : String) -> Strin
       for n in ipkg.tc.consts.keys() {
         if ipkg.tc.const_pub.get(n) is Some(true) { names.push(n) }
       }
+      for n in ipkg.tc.traits.keys() {
+        if ipkg.tc.traits.get(n) is Some(t) && t.decl.is_pub { names.push(n) }
+      }
     }
     None => {
-      if nh_is_lower(qual) && !has_qual_sep(qual) {
-        for d in tc.diagnostics {
-          if d.code == "E_UNKNOWN_PACKAGE" && d.found == qual {
-            return "`" + qual + "` could not be imported: see `E_UNKNOWN_PACKAGE`"
-          }
-        }
-        return "add `import \"" + qual + "\"`: no package `" + qual + "` is imported here"
+      let pkg = nh_missing_import(tc, path)
+      if pkg != "" { return "add `import \"" + pkg + "\"`: no package `" + pkg + "` is imported here" }
+      let (at, owner, own) = match resolve_alias_pkg(tc, qual_prefix(qual)) {
+        Some(ipkg) => (ipkg.tc, qual_pair(qual).1, false)
+        None => (tc, qual, true)
       }
-      for k in tc.methods.keys() {
+      for k in at.methods.keys() {
         let (q, m) = qual_pair(k)
-        if q == qual { names.push(m) }
+        if q == owner && (own || at.methods.get(k) is Some(f) && f.decl.is_pub) { names.push(m) }
       }
       if qual == "Array" { names.extend(["new", "make", "with_capacity"]) }
     }

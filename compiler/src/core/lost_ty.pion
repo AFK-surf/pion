@@ -1,0 +1,158 @@
+///|
+// What a missing name leaves unknown. A type, a trait or an `import` that is not there leaves
+// values without a type, in other declarations and files too. What asks for a type there
+// (`let xs = []`, `.Red`, `{ x: 1 }`, `fn(x) { x }`) may only follow from that. So it is not told
+// in the declaration that has such a mistake, nor in one that names something whose declared type
+// is unknown. Everywhere else it is a mistake of its own.
+
+///|
+/// Whether `d` asks for a type that something in the program was to give: not for the type of a parameter,
+/// of a result or of a constant, which its declaration leaves out.
+fn diag_asks_ty(d : Diagnostic) -> Bool {
+  if d.code == "E_MISSING_TYPE" { !d.expected.starts_with("explicit ") } else { d.message.starts_with("cannot infer ") }
+}
+
+///|
+/// Whether a mistake before it in the same declaration has taken the type that is `expected`: what needs
+/// that type (`.Red`, `{ x: 1 }`, `fn(x) { x }`) is not told then. So it is with a value whose type nothing shows.
+fn tc_want_lost(tc : TypeChecker, expected : Option[Ty]) -> Bool {
+  if !(expected is Some(TError)) { return false }
+  for i in tc.decl_diags..<tc.diagnostics.length() {
+    let d = tc.diagnostics[i]
+    if !diag_asks_ty(d) || d.code == "E_MISSING_TYPE" && d.expected.starts_with("known ") { return true }
+  }
+  false
+}
+
+///|
+/// `found`, the reports of `pkg`, without those that ask for a type which a missing name may have taken.
+fn diags_without_lost(tc : TypeChecker, pkg : Package, found : Array[Diagnostic]) -> Array[Diagnostic] {
+  let mut asks = false
+  for d in found { asks = asks || diag_asks_ty(d) }
+  if !asks { return found }
+  // Whether a declaration lacks a type, by its place.
+  let lacks : Map[String, Bool] = Map([])
+  for d in found {
+    if d.mend.starts_with("type ") || d.mend.starts_with("trait ") || d.mend.starts_with("import ") { lacks.set(decl_at(pkg, d).0, true) }
+  }
+  let lost : Map[String, Bool] = Map([])
+  lost_names(tc, true, lost)
+  let mut told = false
+  for k in tc.all_imported_pkg_names {
+    if tc.all_imported_pkgs.get(k) is Some(ip) && ip.tc.diagnostics.length() > 0 { lost_names(ip.tc, false, lost); told = true }
+  }
+  let out : Array[Diagnostic] = []
+  for d in found {
+    if diag_asks_ty(d) && decl_at(pkg, d) is (place, Some(decl)) {
+      if !lacks.contains(place) { lacks.set(place, decl_lost(tc, lost, decl)) }
+      if lacks.get(place) is Some(true) { continue }
+    }
+    out.push(d)
+  }
+  // Something is told in any case.
+  if out.length() == 0 && !told { found } else { out }
+}
+
+///|
+/// The top-level declaration that `d` is in, and its place.
+fn decl_at(pkg : Package, d : Diagnostic) -> (String, Option[Decl]) {
+  let mut from = 0
+  let mut decl = None
+  for f in pkg.files {
+    if f.path == d.file {
+      for x in f.decls {
+        let line = tc_decl_start_line(x)
+        if from <= line && line <= d.line { from = line; decl = Some(x) }
+      }
+    }
+  }
+  (d.file + ":" + from.to_string(), decl)
+}
+
+///|
+/// Adds to `lost` the name of each thing that `tc` declares with an unknown type: `f` of a function, a
+/// constant or a variant of its `own` package, `.f` of what is behind a type, a value or a package.
+fn lost_names(tc : TypeChecker, own : Bool, lost : Map[String, Bool]) -> Unit {
+  let see = fn(name : String, member : Bool, tys : Array[Ty]) {
+    for t in tys { if ty_has_unresolved(t) { lost.set(if own && !member { name } else { "." + name }, true) } }
+  }
+  let see_fn = fn(f : FnInfo, member : Bool) { see(f.decl.name, member, f.param_tys); see(f.decl.name, member, [f.ret_ty]) }
+  for k in tc.fns.keys() { if tc.fns.get(k) is Some(f) { see_fn(f, false) } }
+  for k in tc.methods.keys() { if tc.methods.get(k) is Some(f) { see_fn(f, true) } }
+  for k in tc.impls.keys() { if tc.impls.get(k) is Some(i) { for m in i.method_names { if i.methods.get(m) is Some(f) { see_fn(f, true) } } } }
+  for k in tc.traits.keys() { if tc.traits.get(k) is Some(t) { for m in t.methods { see(m.name, true, m.param_tys); see(m.name, true, [m.ret_ty]) } } }
+  for k in tc.extern_fns.keys() { if tc.extern_fns.get(k) is Some(f) { see(k, false, f.param_tys); see(k, false, [f.ret_ty]) } }
+  for k in tc.consts.keys() { if tc.consts.get(k) is Some(t) { see(k, false, [t]) } }
+  for k in tc.structs.keys() { if tc.structs.get(k) is Some(s) { for i, t in s.field_tys { see(s.field_names[i], true, [t]) } } }
+  for k in tc.enums.keys() { if tc.enums.get(k) is Some(e) { for v in e.variants { see(v.name, false, v.field_tys); see(v.name, true, v.field_tys) } } }
+}
+
+///|
+/// Whether the code of `d` names one of `lost`.
+fn decl_lost(tc : TypeChecker, lost : Map[String, Bool], d : Decl) -> Bool {
+  let mut hit = false
+  let see = fn(e : Expr) { hit = hit || expr_lost(tc, lost, e) }
+  let fns : Array[FnDecl] = match d { DFn(f) => [f]; DImpl(i) => i.methods; _ => [] }
+  for f in fns {
+    for p in f.params { if p.default_expr is Some(e) { see(e) } }
+    stmts_parts(body_at(f), see)
+  }
+  match d { DConst(c) => see(c.value); DTest(t) => stmts_parts(t.body, see); DExternFn(f) => stmts_parts(f.body, see); _ => () }
+  hit
+}
+
+///|
+fn expr_lost(tc : TypeChecker, lost : Map[String, Bool], e : Expr) -> Bool {
+  let member = fn(n : String) -> Bool { lost.contains("." + n) || tc_method_lost(tc, n) }
+  let mut hit = match e {
+    EIdent(n, _) => lost.contains(n)
+    EPath(_, n, _) | EDotVariant(n, _, _) | EField(_, n, _) | EMethodCall(_, n, _, _) => member(n)
+    EIs(_, p, _) => pat_lost(lost, p)
+    _ => false
+  }
+  if e is EStructLit(_, _, fs, _) { for f in fs { hit = hit || member(f.name) } }
+  if e is EMatch(_, arms, _) { for a in arms { hit = hit || pat_lost(lost, a.pat) } }
+  expr_parts(e, fn(x) { hit = hit || expr_lost(tc, lost, x) })
+  hit
+}
+
+///|
+fn pat_lost(lost : Map[String, Bool], p : Pattern) -> Bool {
+  let (name, sub) = match p { PVariant(_, n, ps, _, _) => (n, ps); PTuple(ps, _) => ("", ps); _ => ("", []) }
+  if lost.contains(name) || lost.contains("." + name) { return true }
+  for x in sub { if pat_lost(lost, x) { return true } }
+  false
+}
+
+///|
+/// `see` gets each expression that `e` is made of, not what is within them.
+fn expr_parts(e : Expr, see : (Expr) -> Unit) -> Unit {
+  let all = fn(es : Array[Expr]) { for x in es { see(x) } }
+  match e {
+    EUnary(_, x, _) | EMove(x, _) | EAs(x, _, _) | ETry(x, _) | ENamedArg(_, _, x, _) | EMutArg(x, _) | EField(x, _, _) | EIs(x, _, _) => see(x)
+    EBinary(_, x, y, _) | EIndex(x, y, _) | EScope(x, y, _) | ESpawn(x, y, _) => { see(x); see(y) }
+    EDotVariant(_, es, _) | EArrayLit(es, _) | ETuple(es, _) | EInterp(es, _) => all(es)
+    ECall(x, es, _) | EMethodCall(x, _, es, _) => { see(x); all(es) }
+    EStructLit(_, base, fs, _) => { if base is Some(x) { see(x) }; for f in fs { see(f.value) } }
+    EBlock(ss, _) | EClosure(_, _, ss, _) => stmts_parts(ss, see)
+    EIf(x, yes, no, _) => { see(x); stmts_parts(yes, see); if no is Some(y) { see(y) } }
+    EMatch(x, arms, _) => { see(x); for a in arms { if a.guard_expr is Some(g) { see(g) }; see(a.body) } }
+    _ => ()
+  }
+}
+
+///|
+fn stmts_parts(ss : Array[Stmt], see : (Expr) -> Unit) -> Unit {
+  for s in ss {
+    match s {
+      SLet(_, _, _, x, _) | SLetTuple(_, _, x, _) | SExpr(x, _) | SReturn(Some(x), _) => see(x)
+      SAssign(x, y, _) | SCompoundAssign(_, x, y, _) | SDebugAssert(x, y, _) => { see(x); see(y) }
+      SGuard(x, body, _) | SWhile(x, body, _) | SForIn(_, _, x, body, _) => { see(x); stmts_parts(body, see) }
+      SForRange(_, x, y, _, body, _) => { see(x); see(y); stmts_parts(body, see) }
+      SFor(first, x, next, body, _) => { stmts_parts([first, next], see); see(x); stmts_parts(body, see) }
+      SBenchLoop(body, _) => stmts_parts(body, see)
+      SSkipped(_) => panic(BODY_LEFT_OUT)
+      SReturn(None, _) | SBreak(_) | SContinue(_) => ()
+    }
+  }
+}

@@ -58,6 +58,60 @@ pub fn add(a : Int, b : Int) -> Int {
 }
 ```
 
+### One mistake in several places (`E_TYPE_MISMATCH`)
+
+What one change mends is one report, at the first place. Its fix-it names the others, as in `(also at 7:12, b.pion:3:5)`, and its `edits` are for all of them.
+Nothing is reported of what a mistake leaves unknown, so there may be more to report when it is mended: check again.
+
+```pion
+struct Team { lead : Person }             // unknown type `Person`; ... (also at 3:13)
+
+fn name(p : Person) -> String { p.nam }   // nothing about `p.nam` yet
+```
+
+What to change depends on what is wrong, the one declaration or all its uses:
+
+- A type, function, constant, variant or field that is not there: declare it, or write the name that is meant. A package that is not there: add the `import`.
+- `cannot assign to immutable variable`: `let mut x` at its declaration. A parameter is copied first, `let mut n = n`.
+- `expects 3 argument(s), found 2`: the fix-it says which one is missing if the types show it. If all calls have one more than the declaration, the declaration may lack a parameter.
+- `argument 1 and argument 2 are in each other's place`: swap them.
+- `unknown named argument`, `unknown field`: write the name that is meant. The one that has no value because of it is not reported.
+- `variant ... expects 2 pattern argument(s), found 1`: a pattern for each, `_` for what is not needed. The names that the missing ones would bind are not reported.
+- `enum Result has no variant Some`: the value is another kind than the `match` takes it for, so every arm changes.
+- `add #derive(Eq) to P`: `P` is what lacks it, also where a type that holds a `P` is compared.
+- `closure body type does not match declared return type`: the last value of the closure is not of the type that it returns, whatever its `return`s give. Without a declared type, the `let` or the call that says what the closure returns is reported. Write a value of that type (`0` for the `None` in `fn(x : Int) -> Int { if x > 1 { return x }; None }`), or change the type and what the `return`s give.
+- `P::make is a static method`: it takes no `P`, so it is called by its path. If a field `make` holds a function and that is meant, write `(p.make)()`.
+
+```pion before
+struct P {
+  n : Int
+}
+
+fn P::make() -> P {
+  P::{ n: 1 }
+}
+
+pub fn main() -> Int {
+  let p = P::make()
+  p.make().n
+}
+```
+
+```pion after
+struct P {
+  n : Int
+}
+
+fn P::make() -> P {
+  P::{ n: 1 }
+}
+
+pub fn main() -> Int {
+  let p = P::make()
+  P::make().n + p.n
+}
+```
+
 ### E_ARITY_MISMATCH
 
 The number of arguments or type arguments does not match the declaration.
@@ -737,6 +791,8 @@ test "reads input" (w : World) {
 ### E_MISSING_TYPE
 
 A top-level function omits its return type annotation `-> T` (or an empty collection cannot have its element type inferred). Add the explicit type annotation.
+
+The edit writes the type that the body shows, with what `return` and `?` hand back. For `let v = parse(s)?` and `v + 1` at the end that is `-> Result[Int, String]`: write `Ok(v + 1)` as well, or handle the error with `match` and return an `Int`.
 
 It is also emitted when an implicit `#into` conversion leaves a type parameter of the converter open: with `#into fn End::absorb[T](v : T) -> End`, nothing in `read(None)` says what `T` is, as in the written call `read(End::absorb(None))`. There is no automatic edit, because the type is not in the program. Say it at the value: `read(None as Option[Int])`.
 

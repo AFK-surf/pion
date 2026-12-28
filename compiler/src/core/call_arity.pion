@@ -1,0 +1,196 @@
+///|
+// A call with too many or too few arguments, or with two in the place of each other. The types of the
+// arguments may show which one is missing, or is too much. Otherwise nobody knows, and none is
+// compared with the parameter in its place.
+
+///|
+/// Whether there are as many `args` as `ptys` from the `offset`-th on.
+fn takes_args(ptys : Array[Ty], offset : Int, args : Array[Expr]) -> Bool {
+  args.length() == if ptys.length() > offset { ptys.length() - offset } else { 0 }
+}
+
+///|
+/// `what` takes the `ptys` from the `offset`-th on, and is called at `sp` with more or fewer `args`.
+/// Calls of the same `key` with as many are one report: its declaration may be what is wrong. Where
+/// the arguments begin that the caller still has to check: behind the last. `dot`: `sp` is that of
+/// `x.f(..)`, not its `(`.
+fn tc_err_arity(
+  tc : TypeChecker, env : Env, sp : Span, what : String, key : String, params : Array[Param], ptys : Array[Ty],
+  args : Array[Expr], offset~ : Int = 0, code~ : String = "E_TYPE_MISMATCH", dot~ : Bool = false,
+) -> Int {
+  let wanted : Array[Ty] = []
+  let sig : Array[String] = []
+  for k in offset..<ptys.length() {
+    wanted.push(if ty_has_tparam(ptys[k]) || param_is_into_at(params, k) { TError } else { ptys[k] })
+    sig.push(match param_at(params, k) {
+      Some(p) => (if p.is_mut { "mut " } else if p.is_move { "move " } else { "" }) + p.name + " : "
+      None => ""
+    } + ty_to_string(ptys[k]))
+  }
+  let (want, got) = (wanted.length(), args.length())
+  let hint = if want == 0 { "it takes no arguments" } else { "it takes `(" + sig.join(", ") + ")`" }
+  let at = tc.diagnostics.length()
+  tc_err(tc, sp, code, what + " expects " + want.to_string() + " argument(s), found " + got.to_string(), want.to_string() + " args", got.to_string() + " args", hint)
+  // What else is wrong in the arguments. What asks for a type may do so for want of its place.
+  let calls = tc.pending_gcalls.length()
+  let given = check_args_alone(tc, env, args)
+  tc.pending_gcalls.truncate(calls)
+  if sp.col >= DERIVE_COL_BASE { return got }
+  let (few, many) = if got < want { (got, want) } else { (want, got) }
+  let fits = fn(i : Int, k : Int) -> Bool { if got < want { ty_compat(wanted[k], given[i]) } else { ty_compat(wanted[i], given[k]) } }
+  let only = only_fit(few, many, fits)
+  let odd : Array[String] = []
+  let first : Array[Int] = []
+  for k in 0..<many {
+    if few > 0 && only is Some(fit) && !fit.contains(k) {
+      odd.push(match param_at(params, offset + k) { Some(p) if got < want => "`" + p.name + "`"; _ => "argument " + (k + 1).to_string() })
+    }
+    if k < few && fits(k, k) { first.push(k) }
+  }
+  let why = if odd.length() == 0 { "" } else {
+    ": " + odd.join(", ") + (if odd.length() == 1 { " is " } else { " are " }) + (if got < want { "missing" } else { "too much" })
+  }
+  let d = tc.diagnostics[at]
+  tc.diagnostics[at] = Diagnostic::{ ..d, fixit: d.fixit + why, mend: if key == "" { "" } else { ["args", got.to_string(), key, why].join(" ") } }
+  match only {
+    Some(fit) => arity_edits(tc, at, sp, args, wanted, fit, dot)
+    // Any may be the odd one: the last ones then.
+    None => if first.length() == few { arity_edits(tc, at, sp, args, wanted, first, dot) }
+  }
+  got
+}
+
+///|
+/// The types of the `args` of a call that says nothing of what they are to be.
+fn check_args_alone(tc : TypeChecker, env : Env, args : Array[Expr]) -> Array[Ty] {
+  let given : Array[Ty] = []
+  for a in args {
+    given.push(match a {
+      EClosure(ps, _, _, _) if expr_is_unannotated_closure(a) => TFn(Array::make(ps.length(), TError), TError)
+      ENamedArg(_, _, x, _) | EMutArg(x, _) => check_expr(tc, env, x, Some(TError))
+      _ => check_expr(tc, env, a, Some(TError))
+    })
+  }
+  given
+}
+
+///|
+/// Which of `many` things each of the `few` is, in their order, if only one way `fits`.
+fn only_fit(few : Int, many : Int, fits : (Int, Int) -> Bool) -> Option[Array[Int]] {
+  let at : Array[Int] = []
+  let mut k = 0
+  for i in 0..<few {
+    while k < many && !fits(i, k) { k = k + 1 }
+    if k == many { return None }
+    at.push(k)
+    k = k + 1
+  }
+  // The first way, which must be the last one as well.
+  k = many - 1
+  for n in 0..<few {
+    let i = few - 1 - n
+    while !fits(i, k) { k = k - 1 }
+    if k != at[i] { return None }
+    k = k - 1
+  }
+  Some(at)
+}
+
+///|
+/// The `at`-th report gets the edits: a value for each argument that is missing, or without those
+/// that are too much. `fit` says which parameter each argument is for, or which argument each
+/// parameter gets.
+fn arity_edits(tc : TypeChecker, at : Int, sp : Span, args : Array[Expr], wanted : Array[Ty], fit : Array[Int], dot : Bool) -> Unit {
+  let more = args.length() < wanted.length()
+  let many = if more { wanted.length() } else { args.length() }
+  for n in 0..<(fit.length() + 1) {
+    let from = if n == 0 { 0 } else { fit[n - 1] + 1 }
+    let end = if n < fit.length() { fit[n] } else { many }
+    let before = (if more { n } else { from }) - 1
+    // They follow another argument, or the `(`.
+    let (line, col) = if before >= 0 { (expr_span(args[before]).line, expr_end_col(args[before])) } else { (sp.line, sp.col + 1) }
+    if from == end || line <= 0 || col <= 0 || (before < 0 && dot) { continue }
+    if more {
+      let vals : Array[String] = []
+      for k in from..<end { vals.push(default_val_for_ty(wanted[k])) }
+      let text = vals.join(", ")
+      tc_add_edit_at(tc, at, text_edit_replace(sp.file, line, col, line, col, if before >= 0 { ", " + text } else if args.length() > 0 { text + ", " } else { text }, "maybe"))
+    } else {
+      let last = args[end - 1]
+      let end_col = expr_end_col(last)
+      if expr_span(last).line == line && end_col > 0 && (before >= 0 || end == many) {
+        tc_add_edit_at(tc, at, text_edit_replace(sp.file, line, col, line, end_col, "", "maybe"))
+      }
+    }
+  }
+}
+
+///|
+/// The `args` of a call at `sp` of a function value, `what`, that takes the `ptys`.
+fn check_value_args(tc : TypeChecker, env : Env, sp : Span, what : String, key : String, ptys : Array[Ty], args : Array[Expr]) -> Unit {
+  let mark = tc.diagnostics.length()
+  let first = if args.length() == ptys.length() { 0 } else { tc_err_arity(tc, env, sp, what, key, [], ptys, args, code="E_ARITY_MISMATCH") }
+  for i in first..<args.length() {
+    let aty = check_expr(tc, env, args[i], Some(ptys[i]))
+    if !ty_compat(ptys[i], aty) {
+      let want = ty_to_string(ptys[i])
+      tc_err(tc, expr_span(args[i]), "E_TYPE_MISMATCH", "closure argument type mismatch", want, ty_to_string(aty), "pass `" + want + "`")
+    }
+  }
+  tc_args_swapped(tc, mark, args)
+}
+
+///|
+/// Where two of the `args` of a call were reported, from the `mark`-th report on, and each fits
+/// where the other is, they are one mistake.
+fn tc_args_swapped(tc : TypeChecker, mark : Int, args : Array[Expr]) -> Unit {
+  let ds = tc.diagnostics
+  if ds.length() < mark + 2 { return }
+  let told : Array[(Int, Int)] = []
+  for j in mark..<ds.length() {
+    let y = reported_arg(args, ds[j])
+    if y < 0 { continue }
+    for t in told {
+      let (i, x) = t
+      let (a, b) = (ds[i], ds[j])
+      if x == y || a.expected != b.found || a.found != b.expected { continue }
+      let which = fn(k : Int) -> String { if args[k] is ENamedArg(n, _, _, _) { "`" + n + "`" } else { "argument " + (k + 1).to_string() } }
+      let mend = ["swap", a.file, a.line.to_string(), a.col.to_string()].join(" ")
+      ds[i] = Diagnostic::{ ..a, fixit: which(x) + " and " + which(y) + " are in each other's place: swap them", mend: mend }
+      ds[j] = Diagnostic::{ ..b, mend: mend }
+      if (plain_text(tc, args[x]), plain_text(tc, args[y])) is (Some((xt, xs)), Some((yt, ys))) {
+        tc_add_edit_at(tc, i, text_edit_replace(xs.file, xs.line, xs.col, xs.line, xs.col + xt.length(), yt, "maybe"))
+        tc_add_edit_at(tc, i, text_edit_replace(ys.file, ys.line, ys.col, ys.line, ys.col + yt.length(), xt, "maybe"))
+      }
+      return
+    }
+    told.push((j, y))
+  }
+}
+
+///|
+/// Which of the `args` the mismatch `d` is about, or -1. What is wrong inside `a + b` is told at the
+/// `+` too, where that argument is.
+fn reported_arg(args : Array[Expr], d : Diagnostic) -> Int {
+  if d.code != "E_TYPE_MISMATCH" || d.mend != "" || !d.message.contains("argument") || !d.message.contains("type mismatch") { return -1 }
+  for k, a in args {
+    let sp = expr_span(if a is ENamedArg(_, _, x, _) { x } else { a })
+    if sp.line == d.line && sp.col == d.col { return k }
+  }
+  -1
+}
+
+///|
+/// `e` as it is written, and where, if that is a number, a name, a path or a field of one, without spaces in it.
+fn plain_text(tc : TypeChecker, e : Expr) -> Option[(String, Span)] {
+  let apart = fn(at : Span) -> Bool { tc.member_spans.contains(span_idx_intern_base(tc.span_idx, at)) }
+  match e {
+    EInt(t, sp) | EInt64(t, sp) | EUInt(t, sp) | EUInt64(t, sp) | EDouble(t, sp) | EFloat(t, sp) | EIdent(t, sp) => Some((t, sp))
+    EPath(q, m, sp) if !apart(Span::{ ..sp, col: 0 }) && !starts_with_str(q, "@") => Some((q + "::" + m, sp))
+    EField(o, f, dot) if !apart(dot) => match plain_text(tc, o) {
+      Some((t, sp)) if sp.line == dot.line && sp.col + t.length() == dot.col => Some((t + "." + f, sp))
+      _ => None
+    }
+    _ => None
+  }
+}

@@ -938,6 +938,7 @@ bench "bench name" {
   Calling a static method on a value is `E_TYPE_MISMATCH` ("unknown method `mk` on type `Int`: `G::mk` is a static method"), whose fix-it names the path call (`Int::mk(5)`, `Int::mk(<value>)` for a receiver it cannot quote).
   It carries no edit: whether `Int::mk` resolves back to this method is not checked (an enum variant of that name wins).
   An inherent method (`fn Type::m`, no trait) keeps its own rule: it can be called on a value when its first parameter is `self` or of type `Type`.
+  Else that is the same error, with an edit where the value is a name: `p.make()` becomes `P::make()` (§5.1).
   - `T::m(args)` where `T` is a type parameter in scope resolves `m` among the trait bounds of `T` (`T : A + B`, local, imported `pkg::Trait` or a `pub use` re-export), with `Self` replaced by `T` in the parameter and return types;
     the arguments resolve against the trait's declaration (trait method parameters above), and the return type participates in inference like any call (`let v : Option[Int] = parse_as("42")` instantiates `parse_as[T : FromArg]` with `T = Int`). Two bounds declaring `m` is `E_AMBIGUOUS_TRAIT_METHOD`;
     no bound declaring it is `E_TYPE_MISMATCH`;
@@ -1197,7 +1198,7 @@ bench "bench name" {
   This excludes closures whose return type holds an `Option` or `Result` (through tuples and nested function returns), which may be stored through a reabstraction thunk.
   Other runtime top-level roots keep their RC traffic until `pion_enter_mt()` makes them immortal (see `pion_rc_immortalize`).
   Inside `spawn(...)`, capturing any outer `let mut` variable—directly or via a nested closure—remains a compile-time error `E_NOT_SEND`, and only `Send` or `move` captures are allowed.
-  A closure's return type never overrides its body type: with an explicit `-> R`, a body whose type is incompatible with `R` is `E_TYPE_MISMATCH` ("closure body type does not match declared return type");
+  A closure's return type never overrides its body type: with an explicit `-> R`, a body whose type is incompatible with `R` is `E_TYPE_MISMATCH` ("closure body type does not match declared return type"), whatever a `return` in it gives;
   without one, an expected `(P...) -> R` only refines a compatible body type (`fn(_x) { None }` / `fn(_x) { [] }` / a diverging body take `R`), and an incompatible body keeps its own type so the surrounding `let` / argument / pipe check reports `E_TYPE_MISMATCH` — e.g. `fn(_x) { 7 / 2 }` is `(Int) -> Int`, never `(Int) -> Double`. `R = Unit` keeps the implicit tail discard below.
   When an unannotated closure is immediately invoked (`(fn(...) { ... })(args...)`), the call's expected return type `R` propagates into the closure as its expected return type;
   when an unannotated closure appears in an `if`/`match` branch whose merged branch type is concrete `(P...) -> R`, that concrete return type refines both the closure's inferred type and its tail expression before final validation.
@@ -3167,6 +3168,26 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
 - After an `E_PARSE`: a reserved keyword used as the name of a parameter, `let` or tuple binding, loop variable or closure parameter is reported at that declaration, and its uses within the scope of the binding are read as an identifier instead of being reported again, except where the spelling could be the keyword's own syntax (`scope(`, `guard (`, `match -x`), which keeps that meaning;
   downstream type-checker diagnostics whose line falls inside the enclosing top-level declaration range of an `E_PARSE` error are suppressed while unaffected sibling declarations, clean sibling files, and recoverable `E_HABIT_*` diagnostics continue to report normally.
   Where the mistake leaves something unread that other declarations see, which is anything outside a body, the value of a constant and a `test`, all type-checker diagnostics of the package wait until it is mended.
+- One mistake, one report of the type checker: what a mistake leaves unknown fits every type, and nothing that follows from it is reported.
+  - A parameter, result, field or constant whose type, trait or package is not there is unknown wherever it is used.
+    The declaration that has such a mistake, and each one that names something of an unknown type, is not asked for the type of a value in a body, nor for that of a `.Red`, a `{ x: 1 }` or a `fn(x) { x }`.
+    Every other declaration is.
+  - Where a call has more or fewer arguments than there are parameters, none is compared with a parameter.
+    If their types allow only one way to pair them, the `fixit` names the parameters without an argument, or the arguments that are too much.
+    Two arguments that each fit only in the place of the other are one report.
+    So is a closure with more or fewer parameters than it is called with: nothing is said of its body.
+  - A field or a named argument that is not there stands for a missing one, and so does a value without the name that its parameter asks for: the missing one is not reported as well.
+  - A pattern that does not fit binds its names all the same.
+    If it has fewer parts than there are, as many lower-case names in its scope that are not there are taken for those of the missing parts.
+  - Of the branches of an `if` and the elements of an array literal, the one that does not fit the wanted type is reported, where its value is written.
+  - In a function whose result type is missing or not there, `?` and `return` are not compared with one, but show it: the `-> T` that is missing says what they hand back.
+- What one change mends is one entry: the first report, with the places of the others in its `fixit`, as `(also at 3:6, b.pion:4:7)`, at most 40 of them, and with the `edits` of all, but for one that writes over the text of another.
+  A missing `import` or `mut` names no others, as it is written once.
+  - A name that is not there: a type, trait, function, constant, variant, method, field, named argument or package in the whole package, a variable in one declaration.
+  - What is written to without being `mut`: a variable or a field.
+  - Values of the same wrong type for the same wanted type in one declaration: those that the function returns (its last value, `return`, `?`), those that one closure returns, those of the arms of other `match` expressions, and those in array literals.
+  - Calls of one function with as many arguments and the same ones missing or too much, patterns of one variant with as many parts, and in one declaration patterns for another type than that of the same value.
+  - A type without `Eq`, wherever it or what holds it is compared or derives `Eq`.
 - Repeats: type-checker diagnostics of a package with the same place, `code`, `message`, `expected` and `found` are one entry, with the `edits` of all of them.
   One in a file of a dependency is left out when the check of the dependency reports that `code` at that place.
   So an error in a default value is reported once, at the default, however many calls leave the argument out, in its package and in others.
@@ -3178,8 +3199,15 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
   Each distinct edit is attached once.
   All 12 agent error classes of `benchmarks/agent_eval` carry one:
   - `E_TYPE_MISMATCH` (return type, `"maybe"`) — a function body whose type contradicts the declared return type: rewrites the declared return type to the body's type, after which the callers may need edits.
-  - `E_TYPE_MISMATCH` (arity, `"maybe"`) — too many arguments: deletes the extra ones; too few: appends a type-default placeholder for each missing parameter (`0`, `""`, `false`, ...).
-  - `E_TYPE_MISMATCH` (unknown field, `"maybe"`) — replaces a misspelt field with the closest declared field when it is unique and within Levenshtein distance 2.
+    There is none where the declared type holds the body's (`Option[Int]` and `Int`): the value lacks its `Some(...)`.
+  - `E_TYPE_MISMATCH` (arity, `"maybe"`) — too many arguments: deletes those that the types show to be too much, else the last ones;
+    too few: writes a type-default placeholder (`0`, `""`, `false`, ...) in the place of each missing one, if the types show it, else for the last parameters.
+  - `E_TYPE_MISMATCH` (two arguments in each other's place, `"maybe"`) — writes each in the place of the other where both are a name, a number, a path or a field of one.
+  - `E_TYPE_MISMATCH` (static method called on a value that is a name) — `p.make()` → `P::make()`, with the name that this file has for the type, and none if it has no name for it.
+    It is `"machine"` if that call is right, and `"maybe"` if the method has parameters or type parameters or is `unsafe`, if there are arguments, or if a field of that name holds a function.
+  - `E_TYPE_MISMATCH` (a type without `Eq`, `"maybe"`) — inserts `#derive(Eq)` before its declaration, if that is all it lacks.
+  - `E_TYPE_MISMATCH` / `E_UNKNOWN_VARIANT` (a name that is not there, `"maybe"`) — writes the only name within Levenshtein distance 2 that can stand there (1 for a name of three letters):
+    a type, function, constant, variable, variant, method, field or named argument.
   - `E_TYPE_MISMATCH` / `E_UNKNOWN_VARIANT` (a name the library renamed, `"machine"`) — writes the new name (§3.2 **Renamed names**).
   - `E_TYPE_MISMATCH` (`panic(e)` or `abort(e)` with a name or a field that is no `String`, `"machine"`) — appends `.to_string()` where that is a method without parameters that returns a `String`, else removes the argument.
     Such a call used to compile and to stop like `panic()`.
@@ -3213,6 +3241,7 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
   - `E_GUARD_ELSE_NOT_DIVERGE` — emitted (with advisory `fixit`, no semantic-changing `edits`) when a `guard ... else { ... }` block can fall through without diverging.
   - `E_CONST_CYCLE` — emitted when top-level `let` initializers in a package form a dependency cycle (directly or through the same-package functions that they call, by name or not), reporting the full cycle path.
   - `E_MISSING_TYPE` (`"machine"`) — inserts the inferred return type (`-> T`), or the type of a generic function used as a value where the function around has type parameters of the same names, with a short form written out (`f~` as `f=f as (T) -> T`, a field `f` as `f: f as (T) -> T`) (no edit for an uninferable empty `let` collection: the fix-it names the annotation to add).
+    A `-> T` is `"maybe"` where the last value of the function does not agree with what `return` or `?` hands back before.
   - `E_TYPE_MISMATCH` "cannot assign to immutable variable" (`"machine"`) — `let x` → `let mut x` at the declaration (also for an immutable root passed as `mut <place>`);
     a plain identifier passed to a `mut` parameter gets a `mut ` insertion (`"machine"`).
   - `E_MUT_ALIASING` — `mut` arguments that overlap (§3.4; fix-it, no `edits`).
