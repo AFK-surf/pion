@@ -2907,11 +2907,16 @@ static void deep_worker(void *arg) {
     }
 }
 
-/* Array storage: empty arrays and arrays of at most 456 B of elements are one
- * allocation (data == a + 1 when cap > 0) with no drop_fn unless the elements
- * hold RC; growth moves inline elements to a separate buffer released by
- * pion_arr_drop. Run under ASan/LSan this also checks the inline bytes are
- * never freed on their own and the separate buffer is never leaked. */
+/* Array storage: empty arrays and arrays that fit inside the 512..2048 B slab
+ * classes without crossing a 512 B boundary (nbytes <= 456, or 513..968,
+ * 1025..1480, 1537..1992) are one allocation (data == a + 1 when cap > 0) with
+ * no drop_fn unless the elements hold RC; growth moves inline elements to a
+ * separate buffer released by pion_arr_drop. Run under ASan/LSan this also
+ * checks the inline bytes are never freed on their own and the separate buffer
+ * is never leaked. */
+static int test_arr_fits_inline(int64_t nbytes) {
+    return nbytes == 0 || (nbytes <= 1992 && (((nbytes - 1) & 511) < 456));
+}
 static PionDropFn test_arr_drop_fn(void *a) {
     return (((PionHeader *)a) - 1)->drop_fn;
 }
@@ -2997,28 +3002,31 @@ static void test_arr_inline_storage(void) {
         pion_rc_dec(s);
     }
 
-    /* 3. Inline boundary per stride: cap * stride <= 456 B inline, one more
-     * element is a separate buffer; zeroed arrays (bit 30) start at len == cap. */
+    /* 3. Inline boundary per stride across the 512/1024/1536/2048 B slab classes;
+     * zeroed arrays (bit 30) start at len == cap. */
     static const int32_t strides[][2] = {{0, 8}, {2, 1}, {4, 4}, {16, 16}, {24, 24}, {32, 32}};
+    static const int64_t byte_edges[] = {456, 512, 968, 1024, 1480, 1536, 1992};
     for (size_t si = 0; si < sizeof(strides) / sizeof(strides[0]); si++) {
         int32_t fl = strides[si][0];
         int64_t st = strides[si][1];
-        int64_t max_inl = 456 / st;
-        int64_t caps[] = {1, max_inl, max_inl + 1};
-        for (size_t ci = 0; ci < 3; ci++) {
-            int64_t cap = caps[ci];
-            int inl = cap * st <= 456;
-            PionArray *a = (PionArray *)pion_arr_new(cap, fl);
-            assert(a->cap == cap && a->len == 0);
-            assert(test_arr_inline(a) == inl);
-            assert(((uintptr_t)a->data & 7u) == 0);
-            assert((test_arr_drop_fn(a) == NULL) == inl);
-            pion_rc_dec(a);
+        for (size_t ei = 0; ei < sizeof(byte_edges) / sizeof(byte_edges[0]); ei++) {
+            int64_t base = byte_edges[ei] / st;
+            for (int64_t d = 0; d <= 1; d++) {
+                int64_t cap = base + d;
+                if (cap <= 0) continue;
+                int inl = test_arr_fits_inline(cap * st);
+                PionArray *a = (PionArray *)pion_arr_new(cap, fl);
+                assert(a->cap == cap && a->len == 0);
+                assert(test_arr_inline(a) == inl);
+                assert(((uintptr_t)a->data & 7u) == 0);
+                assert((test_arr_drop_fn(a) == NULL) == inl);
+                pion_rc_dec(a);
 
-            PionArray *z = (PionArray *)pion_arr_new(cap, fl | 0x40000000);
-            assert(z->cap == cap && z->len == cap && test_arr_inline(z) == inl);
-            for (int64_t b = 0; b < cap * st; b++) assert(((uint8_t *)z->data)[b] == 0);
-            pion_rc_dec(z);
+                PionArray *z = (PionArray *)pion_arr_new(cap, fl | 0x40000000);
+                assert(z->cap == cap && z->len == cap && test_arr_inline(z) == inl);
+                for (int64_t b = 0; b < cap * st; b++) assert(((uint8_t *)z->data)[b] == 0);
+                pion_rc_dec(z);
+            }
         }
     }
 
@@ -3068,15 +3076,15 @@ static void test_arr_inline_storage(void) {
         }
         pion_rc_dec(f);
 
-        /* extend / copy / self-extend across the inline boundary */
-        void *src = pion_arr_new(50, 0);
-        for (int64_t i = 0; i < 50; i++) pion_arr_push(src, i);
+        /* extend / copy / self-extend across the inline boundary (130*8=1040 B inline, 260*8=2080 B separate) */
+        void *src = pion_arr_new(130, 0);
+        for (int64_t i = 0; i < 130; i++) pion_arr_push(src, i);
         assert(test_arr_inline(src));
         void *cp = pion_arr_copy(src);
-        assert(test_arr_inline(cp) && pion_arr_len(cp) == 50);
-        pion_arr_extend(cp, cp); /* 100 slots: leaves the inline buffer */
-        assert(!test_arr_inline(cp) && pion_arr_len(cp) == 100);
-        for (int64_t i = 0; i < 100; i++) assert(pion_arr_get(cp, i) == i % 50);
+        assert(test_arr_inline(cp) && pion_arr_len(cp) == 130);
+        pion_arr_extend(cp, cp); /* 260 slots: leaves the inline buffer */
+        assert(!test_arr_inline(cp) && pion_arr_len(cp) == 260);
+        for (int64_t i = 0; i < 260; i++) assert(pion_arr_get(cp, i) == i % 130);
         pion_rc_dec(cp);
         pion_rc_dec(src);
     }
@@ -3093,8 +3101,8 @@ static void test_arr_inline_storage(void) {
         assert((((PionHeader *)s) - 1)->local_rc == 1u);
 
         void *ag = pion_arr_new(2, 1);
-        for (int i = 0; i < 70; i++) pion_arr_push(ag, (int64_t)(uintptr_t)s);
-        assert(!test_arr_inline(ag) && (((PionHeader *)s) - 1)->local_rc == 71u);
+        for (int i = 0; i < 260; i++) pion_arr_push(ag, (int64_t)(uintptr_t)s);
+        assert(!test_arr_inline(ag) && (((PionHeader *)s) - 1)->local_rc == 261u);
         pion_arr_truncate(ag, 10);
         assert((((PionHeader *)s) - 1)->local_rc == 11u);
         pion_rc_dec(ag);
@@ -6459,6 +6467,75 @@ static void test_p57b_hot_str_and_split(void) {
     printf("[PASS] p57b_hot_str_and_split\n");
 }
 
+static void *g_hint_fin_map;
+static void *g_hint_fin_key;
+static int g_hint_fin_lookup;
+
+static void hint_fin_cb(void *p) {
+    (void)p;
+    if (g_hint_fin_lookup) {
+        int64_t v = 0;
+        (void)pion_map_try_get(g_hint_fin_map, g_hint_fin_key, &v);
+    }
+}
+
+static void check_map_hint_sibling_finalizer(int is_array, int lookup) {
+    g_hint_fin_lookup = lookup;
+    void *m = pion_map_new(0);
+    void *seed = pion_str_from_cstr("seed-entry-000", 14);
+    pion_map_set(m, seed, 1);
+    pion_rc_dec(seed);
+    void *res = pion_alloc(8, PION_TAG_STRUCT, hint_fin_cb);
+    void *key = pion_str_from_cstr("victim-key-0001", 15);
+    g_hint_fin_map = m;
+    g_hint_fin_key = key;
+    uintptr_t old = (uintptr_t)key;
+    if (is_array) {
+        void *arr = pion_arr_new(2, 1);
+        pion_arr_push(arr, (int64_t)(uintptr_t)res);
+        pion_arr_push(arr, (int64_t)(uintptr_t)key);
+        pion_rc_dec(res);
+        pion_rc_dec(key);
+        pion_rc_dec(arr);
+    } else {
+        void **box = (void **)pion_alloc(
+            16, (uint16_t)(PION_TAG_STRUCT | PION_FLAG_DROP_MASK), (PionDropFn)(uintptr_t)3u);
+        box[0] = res;
+        box[1] = key;
+        pion_rc_dec(box);
+    }
+    void *k2 = NULL;
+    void *hold[64];
+    int n = 0;
+    for (; n < 64; n++) {
+        void *s = pion_str_from_cstr("other-key-00002", 15);
+        if ((uintptr_t)s == old) {
+            k2 = s;
+            break;
+        }
+        hold[n] = s;
+    }
+#if !defined(__SANITIZE_ADDRESS__) && !defined(PION_TEST_NO_SLAB)
+#if defined(__has_feature)
+#if !__has_feature(address_sanitizer)
+    assert(k2 != NULL);
+#endif
+#else
+    assert(k2 != NULL);
+#endif
+#endif
+    if (k2) {
+        pion_map_set(m, k2, 42);
+        void *k3 = pion_str_from_cstr("other-key-00002", 15);
+        int64_t v = -1;
+        assert(pion_map_try_get(m, k3, &v) == 1 && v == 42);
+        pion_rc_dec(k3);
+        pion_rc_dec(k2);
+    }
+    while (n > 0) pion_rc_dec(hold[--n]);
+    pion_rc_dec(m);
+}
+
 static void test_p61b_map_hint_hit_miss_aba(void) {
     /* 1. try_get hit -> set in-place update (Int and String obj RC) */
     void *mi = pion_map_new(0);
@@ -6533,6 +6610,48 @@ static void test_p61b_map_hint_hit_miss_aba(void) {
     assert(pion_map_try_get(mi, kr, &v) == 0);
     pion_map_set(mi, kr, 99);
     assert(pion_map_get(mi, kr) == 99);
+
+    /* 5. DROP_MASK leaf child invalidates map_hint (tests ST leaf-free in pion_rc_mask*). */
+    {
+        void *dk = pion_str_from_cstr("drop_mask_key", 13);
+        assert(pion_map_try_get(mi, dk, &v) == 0); /* caches (mi, dk) in map_hint */
+        void *box = pion_box4_r((uint64_t)(uintptr_t)dk, 0, 0, 0, 0x0014u);
+        pion_rc_dec(box); /* sole ref: frees dk via DROP_MASK leaf path -> invalidates map_hint */
+        void *dk2 = pion_str_from_cstr("other_key_123", 13);
+        pion_map_set(mi, dk2, 654);
+        assert(pion_map_get(mi, dk2) == 654);
+        void *dk_copy = pion_str_from_cstr("drop_mask_key", 13);
+        assert(pion_map_try_get(mi, dk_copy, &v) == 0);
+        pion_rc_dec(dk_copy);
+        pion_rc_dec(dk2);
+    }
+
+    /* 5b. Sibling finalizer doing a Map lookup must not leave map_hint dangling
+     * when a subsequent leaf child (DROP_MASK struct or Array[Obj]) is freed. */
+    check_map_hint_sibling_finalizer(0, 0);
+    check_map_hint_sibling_finalizer(0, 1);
+    check_map_hint_sibling_finalizer(1, 0);
+    check_map_hint_sibling_finalizer(1, 1);
+
+    /* 6. Short string keys (lengths 0..24) exercise the 9..16 B hash fast path. */
+    {
+        void *ms = pion_map_new(0);
+        void *ks[25];
+        char sbuf[32];
+        for (int len = 0; len <= 24; len++) {
+            for (int j = 0; j < len; j++) sbuf[j] = (char)('a' + ((len * 7 + j) % 26));
+            ks[len] = pion_str_from_cstr(sbuf, len);
+            pion_map_set(ms, ks[len], (int64_t)(len * 100 + 17));
+        }
+        for (int len = 0; len <= 24; len++) {
+            for (int j = 0; j < len; j++) sbuf[j] = (char)('a' + ((len * 7 + j) % 26));
+            void *dup = pion_str_from_cstr(sbuf, len);
+            assert(pion_map_try_get(ms, dup, &v) == 1 && v == (int64_t)(len * 100 + 17));
+            pion_rc_dec(dup);
+            pion_rc_dec(ks[len]);
+        }
+        pion_rc_dec(ms);
+    }
 
     pion_rc_dec(kr);
     pion_rc_dec(k1);

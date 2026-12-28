@@ -132,13 +132,13 @@ int main(void) {
      * allocation reserves bytes past the struct, so a separate buffer placed
      * right after the object never starts at a + 1, and take_imm steals it. */
     const size_t min_obj = sizeof(PionHeader) + sizeof(PionArray) + 8u;
-    static const int64_t caps[] = {0, 58, 600};
+    static const int64_t caps[] = {0, 58, 64, 128, 192, 250, 600};
     for (size_t i = 0; i < sizeof(caps) / sizeof(caps[0]); i++) {
         PionArray *a = (PionArray *)pion_arr_new(caps[i], 0);
         /* What the runtime asked for, not the 16 B-rounded block: the 8 B
          * past the struct are reserved whatever the allocator rounds to. */
         assert(req_size((PionHeader *)a - 1) >= min_obj);
-        if (caps[i] * 8 > 456) {
+        if (caps[i] * 8 > 0 && (caps[i] * 8 > 1992 || (((caps[i] * 8 - 1) & 511) >= 456))) {
             assert(a->data != (int64_t *)(a + 1)); /* separate from the start */
         }
         for (int64_t j = 0; j < 700; j++) pion_arr_push(a, j * 3 + 1);
