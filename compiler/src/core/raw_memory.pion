@@ -1,0 +1,91 @@
+///|
+// =============================================================================
+// Pointers in raw memory
+// =============================================================================
+//
+// For the fact `g` of `fn_facts.pion` (`call_unique.pion` walks the body) and for the
+// C calls beside a handle. A `Ptr` says nothing about the memory behind it: whoever has
+// the address of some memory gets at every pointer in it, and two names can stand for
+// the same memory. So none is followed, not even what a function got itself: no pointer
+// is written to memory, and C gets one from elsewhere only without another address,
+// where it could leave the one behind the other.
+
+///|
+/// Why the call `n(args)` of a built-in function can give away a pointer, or "".
+fn ug_raw_why(c : UcWrites, n : String, args : Array[Expr]) -> String {
+  match n {
+    "ptr_write_ptr" if !(args.length() == 3 && ug_addr(c, args[2]) == 0) => "writes a pointer to memory with `ptr_write_ptr`"
+    "ptr_addr" => "makes a number from a pointer with `ptr_addr`"
+    "array_data_ptr" | "fixed_array_data_ptr" if !(args.length() == 1 && ug_no_ptrs(c, args[0], 0)) =>
+      "takes the address of an array that can hold pointers, or whose type is not clear, with `" + n + "`"
+    _ => ""
+  }
+}
+
+///|
+/// What the `Ptr` `e` is: 0 no address, 1 that of a text or of a buffer, which hold no pointers, 2 another one.
+fn ug_addr(c : UcWrites, e : Expr) -> Int {
+  let (f, args) = match e {
+    EMethodCall(s, "as_cstr", _, _) if uc_ty(c.t, s) is Some(TString) => return 1
+    ECall(f, args, _) => (uc_builtin(c.t, f), args)
+    _ => ("", [])
+  }
+  match f {
+    "ptr_null" | "c_fn_ptr" => 0
+    "str_data_ptr" | "bytes_data_ptr" | "array_data_ptr" | "fixed_array_data_ptr" => 1
+    "ptr_offset" if args.length() == 2 && ug_addr(c, args[0]) == 1 => 1
+    _ => 2
+  }
+}
+
+///|
+/// Whether the value of `e`, an array or what one is made from, is known to hold no pointers.
+fn ug_no_ptrs(c : UcWrites, e : Expr, d : Int) -> Bool {
+  if d > 8 { return false }
+  match uc_ty(c.t, e) {
+    Some(t) => !uc_holds_ptr(c.tc, t)
+    None =>
+      match e {
+        EIdent(n, _) => match uc_once(c.t, n) { Some(b) => b.init is Some(x) && ug_no_ptrs(c, x, d + 1); None => false }
+        EArrayLit(es, _) => es.length() > 0 && ug_no_ptrs(c, es[0], d + 1)
+        ECall(EPath(q, m, _), args, _) if (m == "make" || m == "from_array") && tc_is_builtin_static_path(c.tc, q, m) =>
+          args.length() > 0 && ug_no_ptrs(c, args[args.length() - 1], d + 1)
+        // `x.to_float()`: a method of a number that is not built in counts by itself.
+        EMethodCall(x, _, _, _) => uc_ty(c.t, x) is Some(t) && ty_is_cast_scalar(t)
+        _ => false
+      }
+  }
+}
+
+///|
+/// Whether argument `i` of the C function `ei` is a number, by the declared type: not a `Ptr` nor a closure.
+fn uc_c_number(ei : ExternFnInfo, i : Int) -> Bool {
+  i < ei.param_tys.length() && !(ei.param_tys[i] is TPtr) && !(ei.param_tys[i] is TFn(_, _))
+}
+
+///|
+fn ug_c_args(c : UcWrites, ei : ExternFnInfo, name : String, args : Array[Expr]) -> Unit {
+  let mut addrs = 0
+  let mut other = false
+  let mut kept = ""
+  for i, a in args {
+    if uc_c_number(ei, i) { continue }
+    let k = ug_addr(c, a)
+    if k > 0 { addrs = addrs + 1 }
+    if k == 2 { other = true }
+    match ug_place(c, a) { Some((n, Some(TPtr))) => kept = n; _ => () }
+  }
+  if other && addrs > 1 {
+    ug_fail(c, "gives the C function `" + name + "` " +
+      (if kept != "" { "the top-level `" + kept + "` together with another pointer" } else { "more than one pointer" }))
+  }
+}
+
+///|
+/// Whether `e`, which C gets beside a handle, is no place to write a pointer to: null or a function.
+fn uc_c_arg_ok(tc : TypeChecker, env : Env, e : Expr) -> Bool {
+  match e {
+    ECall(EIdent(n, _), _, _) => (n == "ptr_null" || n == "c_fn_ptr") && !call_is_local(env, n) && call_is_builtin(tc, n)
+    _ => false
+  }
+}

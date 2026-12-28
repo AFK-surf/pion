@@ -137,13 +137,12 @@ fn cu_keep_rows() -> Array[CuRow] {
     cu("H", true, "ignore(ptr_is_null($.p))"),
     cu("H", true, "ignore($.p == ptr_null())"),
     cu("H", true, "ignore(c_exec($.p))"),
-    cu("H", true, "let b = Bytes::new(4); ignore(c_bind($.p, bytes_data_ptr(b), 4L))"),
+    cu("H", true, "ignore(c_bind($.p, ptr_null(), 0L))"),
     cu("H", true, "ignore(c_each($.p, c_fn_ptr(on_row)))"),
     cu("H", true, "ignore(look($))"),
     cu("H", true, "ignore(look2($))"),
     cu("H", true, "ignore(with_p($, fn(n : Int) -> Int { n + 1 }))"),
     cu("H", true, "let q = c_prepare($.p); ignore(c_exec(q)); c_close(q)", but="in place", why="the derived pointer is still in hand"),
-    cu("H", true, "let cell = ptr_alloc(8L); ignore(c_prepare_out($.p, cell)); ptr_free(cell)", but="in place", why="the derived pointer is still in the cell"),
     // A top-level `let` read, or a handle taken out of one and used.
     cu("H", true, "ignore($.id + ONE.id)"),
     cu("H", true, "ignore($.id + c_exec(ONE.p))"),
@@ -165,6 +164,9 @@ fn cu_keep_rows() -> Array[CuRow] {
     cu("H", false, "let x = $; KEEP_F.push(fn() -> Int { x.id })"),
     cu("H", false, "KEEP_S.push(S::{ p: c_prepare($.p), k: 1 })"),
     cu("H", false, "ignore(c_prepare_out($.p, ONE.p))"),
+    // C could leave it behind any address that it gets beside it, and find it there later.
+    cu("H", false, "let cell = ptr_alloc(8L); ignore(c_prepare_out($.p, cell)); ptr_free(cell)"),
+    cu("H", false, "let b = Bytes::new(4); ignore(c_bind($.p, bytes_data_ptr(b), 4L))"),
     // A C function that is called as a value: what it is given there is not looked at.
     cu("H", false, "let g = c_prepare_out; ignore(g($.p, ONE.p))"),
     cu("H", false, "let gs = [c_prepare_out]; ignore(gs[0]($.p, ONE.p))"),
@@ -971,6 +973,14 @@ test "unique after a call: package-level quiet header (*:g)" {
     let b_cold = cu_check("app", [("app.pion", app)], [cu_import(bad)])
     assert_true(b_cold.diagnostics.length() == 1 && b_cold.diagnostics[0].code == "E_NOT_SEND", extra + ": " + check_result_to_json(b_cold.diagnostics))
   }
+  // A package that imports one with such a `let` can write there too.
+  let pool = cu_check("pool", [("lib.pion", "pub let KEEP : Array[Ptr] = []\n")], [])
+  for ip in [cu_import(pool), cu_stub(pool, [])] {
+    let mid = cu_check("dep", [("lib.pion", base_decl), ("more.pion", "import \"pool\"\npub fn kept() -> Int { pool::KEEP.length() }\n")], [ip])
+    assert_true(!emit_pion_stub_ex_tc(mid.pkg, mid.tc, "", "").contains("// @pion-fact * g"), "imports a noisy package")
+    let m_cold = cu_check("app", [("app.pion", app)], [cu_import(mid)])
+    assert_true(m_cold.diagnostics.length() == 1 && m_cold.diagnostics[0].code == "E_NOT_SEND", check_result_to_json(m_cold.diagnostics))
+  }
 }
 
 ///|
@@ -1057,7 +1067,7 @@ test "unique after a call: wave-2 regressions (tparam shadow, branch slot shadow
     ("p0c_alias", false, "fn w2c2() -> Mutex[H] { let h = mk_h(); ignore(c_out_alias(h)); Mutex::new(move h) }"),
     ("p0c_inplace", false, "fn w2c3() -> Mutex[H] { let h = mk_h(); ignore(c_prepare_out(h.p, bytes_data_ptr(G_BUF))); Mutex::new(move h) }"),
     ("p0c_inplace_i64", false, "fn w2c4() -> Mutex[H] { let h = mk_h(); ignore(c_prepare_out(h.p, array_data_ptr(G_I64))); Mutex::new(move h) }"),
-    ("p0c_local_ok", true, "fn w2c5() -> Mutex[H] { let h = mk_h(); ignore(c_out_local(h)); Mutex::new(move h) }"),
+    ("p0c_local", false, "fn w2c5() -> Mutex[H] { let h = mk_h(); ignore(c_out_local(h)); Mutex::new(move h) }"),
   ]
   for c in cases {
     let (label, want_ok, body) = c
@@ -1164,12 +1174,16 @@ test "unique after a call: a C function of another package that is used as a val
     #|pub struct H { pub p : Ptr }
     #|pub enum Ends { Two(Ptr, Ptr) }
     #|pub fn Ends::both(p : Ptr, q : Ptr) -> Int { ignore(p); ignore(q); 1 }
+    #|pub fn Ends::first(p : Ptr) -> Int { ignore(p); 1 }
+  let two = "`use` gives `dep::Ends::both`, which is in another package, more than one pointer"
   for pool in ["", "\npub let POOL : Array[H] = []"] {
     let dep = cu_check("dep", [("dep.pion", lib + pool)], [])
     for ip in [cu_import(dep), cu_stub(dep, [])] {
       for row in [
-        ("dep::Ends::both(h.p, h.p)", if pool == "" { "" } else { "`use` calls `dep::Ends::both`" }),
-        ("let g = dep::Ends::both; g(h.p, h.p)", if pool == "" { "" } else { "`use` calls `dep::Ends::both`" }),
+        ("dep::Ends::first(h.p)", if pool == "" { "" } else { "`use` calls `dep::Ends::first`, which is in another package, where a top-level `let` could keep a pointer" }),
+        ("let g = dep::Ends::first; g(h.p)", if pool == "" { "" } else { "`use` calls `dep::Ends::first`" }),
+        ("dep::Ends::both(h.p, h.p)", if pool == "" { two } else { "`use` calls `dep::Ends::both`" }),
+        ("let g = dep::Ends::both; g(h.p, h.p)", if pool == "" { two } else { "`use` calls `dep::Ends::both`" }),
         ("ignore(dep::Ends::Two(h.p, h.p)); 1", ""),
         ("dep::body(h.p)", "`use` calls `dep::body`"),
         ("let g = dep::body; g(h.p)", "`use` calls `dep::body`"),
@@ -1181,6 +1195,312 @@ test "unique after a call: a C function of another package that is used as a val
         let json = pool + body + "\n" + check_result_to_json(ds)
         assert_true(if why == "" { ds.length() == 0 } else { ds.length() == 1 && ds[0].line == 4 && ds[0].fixit.contains(why) }, json)
       }
+    }
+  }
+}
+
+///|
+test "unique after a call: a function of another package that can store one pointer where another points" {
+  let lib =
+    #|#![allow_unsafe]
+    #|pub extern "C" fn copen() -> Ptr
+    #|pub struct H { pub p : Ptr }
+    #|pub struct Two { pub p : Ptr; pub q : Ptr }
+    #|pub struct Job { pub two : Two; pub n : Int }
+    #|pub struct Name { pub of : Option[H]; pub text : String; pub all : Array[Int] }
+    #|pub fn put(p : Ptr, q : Ptr) -> Int { ptr_write_ptr(q, 0L, p); 1 }
+    #|pub fn H::put(self : H, b : H) -> Int { put(self.p, b.p) }
+    #|pub fn may(p : Option[Ptr], q~ : Ptr = ptr_null()) -> Int { if p is Some(x) { put(x, q) } else { 0 } }
+    #|pub fn job(j : Job) -> Int { put(j.two.p, j.two.q) }
+    #|pub fn two(t : Option[Two]) -> Int { if t is Some(x) { put(x.p, x.q) } else { 0 } }
+    #|pub fn pair(t : (Ptr, Ptr)) -> Int { put(t.0, t.1) }
+    #|pub fn list(xs : Array[Ptr]) -> Int { put(xs[0], xs[1]) }
+    #|pub fn ask(p : Ptr, f : () -> Ptr) -> Int { put(p, f()) }
+    #|pub fn same(a : H, b : H) -> Bool { a.p == b.p }
+    #|pub fn one(p : Ptr, n : Int, s : String, xs : Array[Int], f : (Int) -> Int) -> Int { xs.push(s.length()); if p == ptr_null() { f(n) } else { 0 } }
+    #|pub fn named(n : Name) -> Int { n.all.push(1); n.text.length() }
+    #|pub fn tagged(t : (Int, Option[Ptr])) -> Int { if t.1 is Some(_) { t.0 } else { 0 } }
+    #|pub fn H::live(self : H, w : World) -> Bool { ignore(w); self.p != ptr_null() }
+    #|pub struct Db { priv p : Ptr; priv q : Ptr; pub n : Int }
+    #|pub fn Db::open(p : Ptr) -> Db { Db::{ p, q: ptr_null(), n: 0 } }
+    #|pub fn Db::step(self : Db, n : Int) -> Int { if self.p == self.q { n } else { self.n } }
+    #|pub fn Db::link(self : Db, b : Db) -> Int { put(self.p, b.p) }
+    #|pub struct Half { priv p : Ptr; pub q : Ptr }
+    #|pub fn Half::open(p : Ptr) -> Half { Half::{ p, q: ptr_null() } }
+    #|pub fn Half::step(self : Half) -> Int { put(self.p, self.q) }
+    #|pub struct Op { pub run : (Ptr) -> Int }
+    #|pub struct Late { priv run : (Ptr) -> Int; pub n : Int }
+    #|pub enum How { By(Op); No }
+    #|pub fn later(p : Ptr) -> (Ptr) -> Int { fn(q) { put(p, q) } }
+    #|pub fn putter() -> (Ptr, Ptr) -> Int { put }
+    #|pub fn ops(p : Ptr) -> Result[Array[Op], String] { Ok([Op::{ run: later(p) }]) }
+    #|pub fn how(p : Ptr) -> (Int, How) { (1, How::By(Op::{ run: later(p) })) }
+    #|pub fn table() -> Map[String, (Ptr, Ptr) -> Int] { Map([("put", put)]) }
+    #|pub fn twice() -> () -> (Ptr, Ptr) -> Int { putter }
+    #|pub fn boxed(p : Ptr) -> Strong[Op] { Strong::new(Op::{ run: later(p) }) }
+    #|pub fn late(p : Ptr) -> Late { Late::{ run: later(p), n: 1 } }
+    #|pub fn Late::run(self : Late, q : Ptr) -> Int { (self.run)(q) }
+    #|pub fn adder(n : Int) -> (Int) -> Int { fn(m) { n + m } }
+    #|pub fn each() -> ((Int) -> Int) -> Int { fn(f) { f(1) } }
+    #|pub fn address(p : Ptr) -> () -> Ptr { fn() { p } }
+    #|pub trait Shape { area(self : Self) -> Int }
+    #|impl Shape for Two { fn area(self : Two) -> Int { ignore(self); 1 } }
+    #|pub fn shape(p : Ptr) -> dyn Shape { Two::{ p, q: p } }
+    #|pub struct Cell { pub mut q : Ptr }
+    #|pub struct Nest { pub n : Int; pub c : Cell }
+    #|pub struct Counted { pub p : Ptr; pub mut n : Int; pub mut on : () -> Unit }
+    #|pub enum Leaf { Of(Cell); Gone }
+    #|pub struct Box[T] { pub v : T }
+    #|pub struct Shut { priv all : Array[Ptr]; priv mut at : Ptr; priv run : (Ptr) -> Int; pub mut n : Int }
+    #|pub fn Shut::of(p : Ptr) -> Shut { Shut::{ all: [p], at: p, run: later(p), n: 1 } }
+    #|pub fn Cell::arm(self : Cell) -> () -> Int { let had = self.q; fn() { put(had, self.q) } }
+    #|pub fn nest(x : Nest) -> Int { x.n }
+    #|pub fn count(c : Counted) -> Int { c.n = c.n + 1; c.n }
+    #|pub trait Maker { fn make(p : Ptr) -> Self }
+    #|impl Maker for Op { fn make(p : Ptr) -> Op { Op::{ run: later(p) } } }
+    #|pub fn get[T : Maker](p : Ptr) -> T { T::make(p) }
+    #|pub fn find[T : Maker](p : Ptr) -> Option[T] { Some(T::make(p)) }
+    #|pub fn boxed_t[T : Maker](p : Ptr) -> Box[T] { Box::{ v: T::make(p) } }
+    #|pub fn lazy[T : Maker](p : Ptr) -> () -> T { fn() { T::make(p) } }
+    #|pub fn empty[T]() -> Array[T] { [] }
+    #|pub fn none[T](p : Ptr) -> Option[T] { ignore(p); None }
+    #|extern "C" fn on_exit(f : () -> Unit) -> Int
+    #|pub fn listen(p : Ptr) -> Int { on_exit(fn() { ignore(p) }) }
+  let head =
+    #|#![allow_unsafe]
+    #|import "dep"
+    #|let SLOT : Ptr = dep::copen()
+    #|fn f(w : World) -> Mutex[dep::H] { let h = dep::H::{ p: dep::copen() }; use(w, h); Mutex::new(move h) }
+    #|fn own() -> (Ptr) -> Bool { fn(q) { q == SLOT } }
+    #|struct Mine { n : Int }
+    #|impl dep::Maker for Mine { fn make(p : Ptr) -> Mine { ptr_write_ptr(SLOT, 0L, p); Mine::{ n: 1 } } }
+  let two = fn(f : String) -> String { "`use` gives `dep::" + f + "`, which is in another package, more than one pointer" }
+  let runs = fn(f : String) -> String { "`use` calls `dep::" + f + "`, which is in another package and runs code that the caller chose" }
+  let got = fn(f : String) -> String { "`use` gets a place for a pointer, or a function that takes one, from `dep::" + f + "`, which is in another package" }
+  // What a function that got one pointer returns, and whether another one can be put there.
+  let results = [
+    ("Ptr", "p", false),
+    ("(Int, Option[H])", "(1, Some(H::{ p }))", false),
+    ("ImmArray[Ptr]", "[p].to_imm()", false),
+    ("Strong[H]", "Strong::new(H::{ p })", false),
+    ("() -> Ptr", "fn() { p }", false),
+    ("() -> Unit", "fn() { ignore(p) }", false),
+    // A function that gets no pointer cannot be given one, wherever it is kept.
+    ("Counted", "Counted::{ p, n: 1, on: fn() { ignore(p) } }", false),
+    ("Array[() -> Unit]", "[fn() { ignore(p) }]", false),
+    ("Map[String, () -> Unit]", "Map([(\"p\", fn() { ignore(p) })])", false),
+    // Only functions of `dep` get at what is in private fields.
+    ("Shut", "Shut::of(p)", false),
+    ("Option[Shut]", "Some(Shut::of(p))", false),
+    ("(Shut, Array[Ptr])", "{ let s = Shut::of(p); (s, s.all) }", true),
+    ("Array[Ptr]", "[p]", true),
+    ("FixedArray[H]", "FixedArray::make(1, H::{ p })", true),
+    ("Map[String, Ptr]", "Map([(\"p\", p)])", true),
+    ("Channel[Ptr]", "{ ignore(p); let c : Channel[Ptr] = Channel::new(1); c }", true),
+    ("Mutex[Array[Ptr]]", "{ ignore(p); let m : Mutex[Array[Ptr]] = Mutex::new([]); m }", true),
+    ("ImmArray[Array[Ptr]]", "[[p]].to_imm()", true),
+    ("Result[Array[Ptr], Int]", "Ok([p])", true),
+    ("Array[() -> Ptr]", "[fn() { p }]", true),
+    ("Cell", "Cell::{ q: p }", true),
+    ("Option[Cell]", "Some(Cell::{ q: p })", true),
+    ("Strong[Cell]", "Strong::new(Cell::{ q: p })", true),
+    ("() -> Cell", "{ let c = Cell::{ q: p }; fn() { c } }", true),
+    ("Nest", "Nest::{ n: 1, c: Cell::{ q: p } }", true),
+    ("Leaf", "Leaf::Of(Cell::{ q: p })", true),
+    ("Box[Cell]", "Box::{ v: Cell::{ q: p } }", true),
+  ]
+  let made = StringBuilder::new()
+  made.write_string("#![allow_unsafe]\n")
+  for i, r in results { let (ty, e, _) = r; made.write_string("pub fn r" + i.to_string() + "(p : Ptr) -> " + ty + " { " + e + " }\n") }
+  let dep = cu_check("dep", [("dep.pion", lib), ("made.pion", made.to_string())], [])
+  for ip in [cu_import(dep), cu_stub(dep, [])] {
+    for i, r in results {
+      let (ty, _, counts) = r
+      let f = "r" + i.to_string()
+      let ds = cu_check("app", [("app.pion", head + "\nfn use(w : World, h : dep::H) -> Unit { ignore(w); ignore(dep::" + f + "(h.p)) }")], [ip]).diagnostics
+      assert_true(if counts { ds.length() == 1 && ds[0].code == "E_NOT_SEND" && ds[0].fixit.contains(got(f)) } else { ds.length() == 0 }, ty + "\n" + check_result_to_json(ds))
+    }
+    for row in [
+      ("dep::put(h.p, SLOT)", two("put")),
+      ("let g = dep::put; g(h.p, SLOT)", two("put")),
+      ("let k = fn() -> Int { dep::put(h.p, SLOT) }; k()", two("put")),
+      ("h.put(dep::H::{ p: SLOT })", two("H::put")),
+      ("dep::may(Some(h.p), q=SLOT)", two("may")),
+      ("dep::job(dep::Job::{ two: dep::Two::{ p: h.p, q: SLOT }, n: 1 })", two("job")),
+      ("dep::two(Some(dep::Two::{ p: h.p, q: SLOT }))", two("two")),
+      ("dep::pair((h.p, SLOT))", two("pair")),
+      ("dep::list([h.p, SLOT])", two("list")),
+      ("dep::ask(h.p, fn() { SLOT })", two("ask")),
+      // One after the other: `dep` still has the object when the second one is put there.
+      ("{ let c = dep::Cell::{ q: h.p }; let k = c.arm(); c.q = SLOT; k() }", two("Cell::arm")),
+      ("dep::nest(dep::Nest::{ n: 1, c: dep::Cell::{ q: h.p } })", two("nest")),
+      // Harmless, but only the body shows it.
+      ("dep::same(h, h)", two("same")),
+      // At most one pointer: nothing of the program is where it could stay.
+      ("dep::one(h.p, 1, \"a\", [1], fn(n) { n })", ""),
+      ("dep::named(dep::Name::{ of: Some(h), text: \"a\", all: [1] })", ""),
+      ("dep::tagged((1, Some(h.p)))", ""),
+      ("dep::count(dep::Counted::{ p: h.p, n: 1, on: fn() { () } })", ""),
+      ("h.live(w)", ""),
+      // What is in private fields, only functions of `dep` can have put there, and each got one pointer.
+      ("dep::Db::open(h.p).step(1)", ""),
+      ("dep::Db::open(h.p).link(dep::Db::open(SLOT))", two("Db::link")),
+      ("dep::Half::open(h.p).step()", two("Half::step")),
+      // A function that `dep` made can hold a pointer already, or get two.
+      ("let k = dep::later(h.p); k(SLOT)", got("later")),
+      ("let k = dep::putter(); k(h.p, SLOT)", got("putter")),
+      ("match dep::ops(h.p) { Ok(xs) => (xs[0].run)(SLOT); Err(_) => 0 }", got("ops")),
+      ("match dep::how(h.p).1 { dep::How::By(o) => (o.run)(SLOT); _ => 0 }", got("how")),
+      ("match dep::table().get(\"put\") { Some(k) => k(h.p, SLOT); None => 0 }", got("table")),
+      ("let k = dep::twice(); let g = k(); g(h.p, SLOT)", got("twice")),
+      ("let o = dep::boxed(h.p).get(); (o.run)(SLOT)", got("boxed")),
+      ("dep::late(h.p).n", ""),
+      ("dep::late(h.p).run(SLOT)", two("Late::run")),
+      ("let k = dep::adder(1); k(2)", ""),
+      ("let k = dep::each(); k(fn(n) { n })", ""),
+      ("let k = dep::address(h.p); if k() == SLOT { 1 } else { 0 }", ""),
+      // What the result is given for its type parameter decides which code runs, and what it holds.
+      ("{ let o : dep::Op = dep::get(h.p); (o.run)(SLOT) }", runs("get")),
+      ("{ let o : Option[dep::Op] = dep::find(h.p); if o is Some(k) { (k.run)(SLOT) } else { 0 } }", runs("find")),
+      ("{ let o : dep::Box[dep::Op] = dep::boxed_t(h.p); (o.v.run)(SLOT) }", runs("boxed_t")),
+      ("{ let f : () -> dep::Op = dep::lazy(h.p); (f().run)(SLOT) }", runs("lazy")),
+      ("{ let m : Mine = dep::get(h.p); m.n }", runs("get")),
+      ("{ let a : Array[dep::H] = dep::empty(); a.push(h); a.length() }", got("empty")),
+      ("{ let o : Option[dep::Op] = dep::none(h.p); if o is Some(k) { (k.run)(SLOT) } else { 0 } }", ""),
+      ("dep::listen(h.p)", "`use` calls `dep::listen`, which is in another package and gives C a closure"),
+      ("ignore(dep::shape(h.p)); 1", ""),
+      // The body of a function of the package itself is looked at.
+      ("let k = own(); k(h.p)", ""),
+    ] {
+      let (body, why) = row
+      let ds = cu_check("app", [("app.pion", head + "\nfn use(w : World, h : dep::H) -> Unit { ignore(w); ignore({ " + body + " }) }")], [ip]).diagnostics
+      assert_true(if why == "" { ds.length() == 0 } else { ds.length() == 1 && ds[0].code == "E_NOT_SEND" && ds[0].line == 4 && ds[0].fixit.contains(why) }, body + "\n" + check_result_to_json(ds))
+    }
+  }
+}
+
+///|
+test "unique after a call: memory where C could leave a pointer" {
+  let src =
+    #|#![allow_unsafe]
+    #|extern "C" fn copen() -> Ptr
+    #|extern "C" fn c1(p : Ptr) -> Int
+    #|extern "C" fn c2(p : Ptr, q : Ptr) -> Int
+    #|extern "C" fn c_n(p : Ptr, n : Int, ..., d : Double) -> Int
+    #|extern "C" fn c_each(p : Ptr, f : (Ptr) -> Int) -> Int
+    #|extern "C" fn on_row(p : Ptr) -> Unit { ignore(p) }
+    #|struct H { p : Ptr }
+    #|struct Rows { of : Array[Ptr]; n : (Int, Array[Int]) }
+    #|struct Text { s : String }
+    #|fn Text::as_cstr(self : Text) -> Ptr { ignore(self); SLOT }
+    #|fn[T] Text::make(x : T, n : Int) -> Array[T] { ignore(n); [x] }
+    #|trait Slot { slot(self : Self) -> Ptr }
+    #|impl Slot for Int { fn slot(self : Int) -> Ptr { ignore(self); SLOT } }
+    #|let SLOT : Ptr = copen()
+    #|let NUMS : Array[Int64] = [0L]
+    #|let BY : Map[String, Ptr] = Map([])
+    #|fn cell(a : Ptr, b : Ptr) -> Ptr { let c = ptr_alloc(16L); ptr_write_ptr(c, 0L, a); ptr_write_ptr(c, 8L, b); c }
+    #|fn number(p : Ptr) -> Int64 { let c = ptr_alloc(8L); ptr_write_ptr(c, 0L, p); let n = ptr_read_i64(c, 0L); ptr_free(c); n }
+    #|fn slotted() -> Ptr { let c = ptr_alloc(8L); ignore(c2(SLOT, c)); c }
+    #|fn fill(p : Ptr, b : Bytes) -> Int { c2(p, bytes_data_ptr(b)) }
+  let to_mem = "`use` writes a pointer to memory with `ptr_write_ptr`"
+  let arr = "`use` takes the address of an array that can hold pointers, or whose type is not clear, with `array_data_ptr`"
+  let fixed = arr.replace("with `", "with `fixed_")
+  let two = "`use` gives the C function `c2` more than one pointer"
+  let slot = "`use` gives the C function `c2` the top-level `SLOT` together with another pointer"
+  // What a function does with `h`, why it counts ("" when it does not), and whether the same is accepted where `h` is made.
+  for row in [
+    // Whoever has the address of the memory, or reads it as a number, gets both pointers.
+    ("{ let c = ptr_alloc(16L); ptr_write_ptr(c, 0L, h.p); ptr_write_ptr(c, 8L, SLOT); c1(c) }", to_mem, false),
+    ("{ let c = ptr_alloc(8L); ptr_write_ptr(c, 0L, h.p); NUMS[0] = ptr_read_i64(c, 0L); 1 }", to_mem, false),
+    ("{ let c = ptr_alloc(8L); ptr_write_ptr(c, 0L, SLOT); c2(h.p, c) }", to_mem, false),
+    ("{ let c = ptr_alloc(8L); ptr_write_ptr(SLOT, 0L, c); c2(h.p, c) }", to_mem, false),
+    ("{ let c = ptr_alloc(8L); let t = Text::{ s: \"\" }; ptr_write_ptr(c, 0L, t.as_cstr()); c2(h.p, c) }", to_mem, false),
+    ("{ let c = ptr_alloc(8L); ptr_write_ptr(c, 0L, array_data_ptr(NUMS)); c1(c) + c1(h.p) }", to_mem, true),
+    ("{ let c = ptr_alloc(8L); ptr_write_ptr(c, 0L, \"a\".as_cstr()); c1(c) + c1(h.p) }", to_mem, true),
+    ("{ let m = BY; m[\"a\"] = h.p; 1 }", "`use` can write to the top-level `BY`", false),
+    ("c1(cell(h.p, SLOT))", "`use` calls `cell`, which writes a pointer to memory with `ptr_write_ptr`", false),
+    ("{ NUMS[0] = number(h.p); 1 }", "`use` calls `number`, which writes a pointer to memory with `ptr_write_ptr`", false),
+    ("{ let a = [h.p, SLOT]; c1(array_data_ptr(a)) }", arr, false),
+    ("{ let a = [h.p]; c1(array_data_ptr(a)) }", arr, false),
+    ("{ let a : FixedArray[Ptr] = FixedArray::make(1, h.p); NUMS[0] = ptr_read_i64(fixed_array_data_ptr(a), 0L); 1 }", fixed, false),
+    ("{ let a = [SLOT]; c2(h.p, array_data_ptr(a)) }", two, false),
+    ("{ let a = [SLOT]; c1(array_data_ptr(a)) + c1(h.p) }", arr, true),
+    ("{ let a = FixedArray::make(1, SLOT); c1(fixed_array_data_ptr(a)) + c1(h.p) }", fixed, true),
+    ("{ let a : Array[Ptr] = []; a.push(SLOT); c1(array_data_ptr(a)) + c1(h.p) }", arr, true),
+    ("{ let r = Rows::{ of: [SLOT], n: (1, [2]) }; c1(array_data_ptr(r.of)) + c1(h.p) }", arr, true),
+    ("{ let a = Text::make(SLOT, 2); c1(array_data_ptr(a)) + c1(h.p) }", arr, true),
+    ("{ let a = [1.slot()]; c1(array_data_ptr(a)) + c1(h.p) }", "`use` calls `.slot()`, which is not looked into", true),
+    ("{ let s = \"a\"; let a = [s.as_cstr()]; c1(array_data_ptr(a)) + c1(h.p) }", arr, true),
+    // C leaves the one behind an address that it gets with it, and finds it there when it gets the other one.
+    ("{ let c = ptr_alloc(8L); ignore(c2(SLOT, c)); c2(h.p, c) }", slot, false),
+    ("{ let c = ptr_alloc(8L); ignore(c2(h.p, c)); c2(SLOT, c) }", two, false),
+    ("{ let b = Bytes::new(8); ignore(c2(SLOT, bytes_data_ptr(b))); c2(h.p, bytes_data_ptr(b)) }", slot, false),
+    ("{ let c = slotted(); c2(h.p, c) }", two, false),
+    ("{ let b = Bytes::new(8); ignore(fill(SLOT, b)); fill(h.p, b) }", "`use` calls `fill`, which gives the C function `c2` more than one pointer", false),
+    ("c2(h.p, array_data_ptr(NUMS))", two, false),
+    ("{ let a = NUMS; c2(h.p, array_data_ptr(a)) }", two, false),
+    // So any such address counts, whose memory it is or was.
+    ("{ let c = ptr_alloc(8L); let r = c2(h.p, c); ptr_free(c); r }", two, false),
+    ("{ let c = ptr_alloc(8L); c2(h.p, ptr_offset(c, 4L)) }", two, false),
+    ("{ let b = Bytes::new(8); c2(h.p, bytes_data_ptr(b)) }", two, false),
+    ("{ let a = [1, 2]; c2(h.p, array_data_ptr(a)) }", two, false),
+    ("{ let a = FixedArray::make(2, 0.5.to_float()); c2(h.p, fixed_array_data_ptr(a)) }", two, false),
+    ("{ let s = \"a\"; c2(h.p, s.as_cstr()) }", two, false),
+    ("{ let s = \"a\"; c2(h.p, str_data_ptr(s)) }", two, false),
+    ("c2(h.p, ptr_offset(h.p, 8L))", two, false),
+    // An offset can make any address of one that is none.
+    ("c2(h.p, ptr_offset(c_fn_ptr(on_row), NUMS[0]))", two, false),
+    ("c2(h.p, ptr_offset(ptr_null(), NUMS[0]))", two, false),
+    ("{ ptr_write_ptr(h.p, 0L, ptr_offset(c_fn_ptr(on_row), NUMS[0])); 1 }", to_mem, false),
+    ("{ ptr_write_ptr(h.p, 0L, ptr_offset(ptr_null(), NUMS[0])); 1 }", to_mem, false),
+    ("{ let t = (SLOT, 1); c2(h.p, t.0) }", two, false),
+    ("{ let ptr_null = fn() -> Ptr { SLOT }; c2(h.p, ptr_null()) }", two, false),
+    ("{ let t = Text::{ s: \"\" }; let b = Bytes::new(8); c2(t.as_cstr(), bytes_data_ptr(b)) + c1(h.p) }", two, true),
+    // C could give the function a pointer from there.
+    ("c_each(h.p, fn(q) { if q == SLOT { 1 } else { 0 } })", "`use` calls `c_each`", false),
+    // Null and a function are no memory.
+    ("c2(h.p, ptr_null())", "", true),
+    ("c2(ptr_null(), h.p)", "", true),
+    ("c2(h.p, c_fn_ptr(on_row))", "", true),
+    ("c_n(h.p, \"a\".length(), 0.5)", "", true),
+    ("{ let t = (1, 0.5); c_n(h.p, t.0, t.1) }", "", true),
+    ("{ let c = ptr_alloc(8L); ptr_write_ptr(c, 0L, ptr_null()); c1(c) + c1(h.p) }", "", true),
+    ("{ let c = ptr_alloc(8L); ptr_write_ptr(c, 0L, c_fn_ptr(on_row)); c1(c) + c1(h.p) }", "", true),
+    // A function that is given no pointer has nothing to do with `h`.
+    ("c1(slotted()) + c1(h.p)", "", true),
+    // Texts and buffers hold no pointers, and nothing else is there that C could leave in one.
+    ("{ let s = \"a\"; let b = Bytes::new(8); c2(s.as_cstr(), bytes_data_ptr(b)) + c1(h.p) }", "", true),
+    ("{ let s = \"a\"; c2(str_data_ptr(s), array_data_ptr(NUMS)) + c1(h.p) }", "", true),
+    ("{ let a = FixedArray::make(2, 1); c2(fixed_array_data_ptr(a), ptr_offset(\"a\".as_cstr(), 1L)) + c1(h.p) }", "", true),
+    // The type of the array has to be clear before the body is checked.
+    ("{ let a = [1]; let b = FixedArray::from_array(a); c1(fixed_array_data_ptr(b)) + c1(h.p) }", "", true),
+    ("{ let a = FixedArray::make(2, 0.5.to_float()); c1(fixed_array_data_ptr(a)) + c1(h.p) }", "", true),
+    ("{ let r = Rows::{ of: [], n: (1, [2]) }; c1(array_data_ptr(r.n.1)) + c1(h.p) }", arr, true),
+    ("{ let r = Rows::{ of: [], n: (1, [2]) }; let a : Array[Int] = r.n.1; c1(array_data_ptr(a)) + c1(h.p) }", "", true),
+  ] {
+    let (body, why, here) = row
+    let ds = cu_check("app", [("app.pion", src + "\nfn f() -> Mutex[H] { let h = H::{ p: copen() }; use(h); Mutex::new(move h) }\nfn use(h : H) -> Unit { ignore(" + body + ") }")], []).diagnostics
+    assert_true(if why == "" { ds.length() == 0 } else { ds.length() == 1 && ds[0].code == "E_NOT_SEND" && ds[0].line == 22 && ds[0].fixit.contains(why) }, body + "\n" + check_result_to_json(ds))
+    let ds = cu_check("app", [("app.pion", src + "\nfn f() -> Mutex[H] { let h = H::{ p: copen() }; ignore(" + body + "); Mutex::new(move h) }")], []).diagnostics
+    assert_true(if here { ds.length() == 0 } else { ds.length() == 1 && ds[0].code == "E_NOT_SEND" && ds[0].line == 22 }, "in place: " + body + "\n" + check_result_to_json(ds))
+  }
+  // What is wrong with the call itself is reported, too.
+  for row in [
+    ("{ let c = ptr_alloc(8L); ptr_write_ptr(c, 0L) }", "E_TYPE_MISMATCH"),
+    ("ignore(c2(h.p, array_data_ptr()))", "E_ARITY_MISMATCH"),
+    ("{ ignore(h.p); ignore(c1(array_data_ptr())) }", "E_ARITY_MISMATCH"),
+    ("{ ignore(h.p); let a = FixedArray::make(); ignore(c1(fixed_array_data_ptr(a))) }", "E_ARITY_MISMATCH"),
+    ("{ ignore(h.p); let a = []; ignore(c1(array_data_ptr(a))) }", "E_MISSING_TYPE"),
+    ("ignore(c2(h.p, ptr_offset()))", "E_TYPE_MISMATCH"),
+    ("ignore(c1(h.p, 1))", "E_TYPE_MISMATCH"),
+  ] {
+    let (body, code) = row
+    for f in ["use(h); Mutex::new(move h) }\nfn use(h : H) -> Unit { " + body + " }", body + "; Mutex::new(move h) }"] {
+      let ds = cu_check("app", [("app.pion", src + "\nfn f() -> Mutex[H] { let h = H::{ p: copen() }; " + f)], []).diagnostics
+      let mut n = 0
+      for d in ds { if d.code == code { n = n + 1 } else { assert_eq(d.code, "E_NOT_SEND") } }
+      assert_true(n == 1, f + "\n" + check_result_to_json(ds))
     }
   }
 }
