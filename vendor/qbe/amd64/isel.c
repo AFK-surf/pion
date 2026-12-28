@@ -133,17 +133,34 @@ fixarg(Ref *r, int k, Ins *i, Fn *fn)
 	}
 	else if (op != Ocall && hascon(r0, &c, fn)
 	&& c->type == CAddr && ((c->sym.type & SExt)
-	 || (T.apple && c->sym.type == SThr))) {
+	 || (T.apple && c->sym.type == SThr)
+	 || c->bits.i < -(INT64_C(1) << 24) || c->bits.i > (INT64_C(1) << 24))) {
+		Con orig = *c;
 		r1 = newtmp("isel", Kl, fn);
-		if (c->bits.i) {
+		if (orig.bits.i) {
 			r2 = newtmp("isel", Kl, fn);
-			cc = (Con){.type = CBits};
-			cc.bits.i = c->bits.i;
-			r3 = newcon(&cc, fn);
-			emit(Oadd, Kl, r1, r2, r3);
+			/* flag-neutral: this may sit between cmp and jcc/cmov */
+			r3 = R;
+			memset(&a, 0, sizeof a);
+			a.base = r2;
+			a.scale = 1;
+			if (orig.bits.i < INT32_MIN || orig.bits.i > INT32_MAX) {
+				cc = (Con){.type = CBits};
+				cc.bits.i = orig.bits.i;
+				r3 = newcon(&cc, fn);
+				a.index = newtmp("isel", Kl, fn);
+			} else {
+				a.offset = (Con){.type = CBits};
+				a.offset.bits.i = orig.bits.i;
+			}
+			vgrow(&fn->mem, ++fn->nmem);
+			fn->mem[fn->nmem-1] = a;
+			emit(Oaddr, Kl, r1, MEM(fn->nmem-1), R);
+			if (!req(a.index, R))
+				emit(Ocopy, Kl, a.index, r3, R);
 		} else
 			r2 = r1;
-		if (T.apple && (c->sym.type & SThr)) {
+		if (T.apple && (orig.sym.type & SThr)) {
 			emit(Ocopy, Kl, r2, TMP(RAX), R);
 			r2 = newtmp("isel", Kl, fn);
 			r3 = newtmp("isel", Kl, fn);
@@ -151,7 +168,7 @@ fixarg(Ref *r, int k, Ins *i, Fn *fn)
 			emit(Ocopy, Kl, TMP(RDI), r2, R);
 			emit(Oload, Kl, r3, r2, R);
 		}
-		cc = *c;
+		cc = orig;
 		cc.bits.i = 0;
 		r3 = newcon(&cc, fn);
 		emit(Oaddr, Kl, r2, r3, R);
@@ -1234,6 +1251,19 @@ anumber(AddrNums *tn, Blk *b, Fn *fn)
 				continue;
 			}
 		}
+		if (i->op == Osub && i->cls == Kl && fn->tmp[i->to.val].nuse == 1
+		&& rtype(i->arg[0]) == RTmp && rtype(i->arg[1]) == RCon) {
+			Con *sc = &fn->con[i->arg[1].val];
+			if (sc->type == CBits && sc->bits.i != INT64_MIN) {
+				Con c = {.type = CBits, .bits.i = -sc->bits.i};
+				n->l = i->arg[0];
+				n->r = newcon(&c, fn);
+				n->nl = refn(n->l, tn, fn->con);
+				n->nr = refn(n->r, tn, fn->con);
+				n->n = opn(Oadd, n->nl, n->nr);
+				continue;
+			}
+		}
 		n->l = i->arg[0];
 		n->r = i->arg[1];
 		n->nl = refn(n->l, tn, fn->con);
@@ -1246,6 +1276,7 @@ static int
 addcon_disp32(Con *c0, const Con *c1, int m)
 {
 	int64_t base, prod, sum;
+	int is_addr;
 
 	if (m != 1 && c1->type == CAddr)
 		return 0;
@@ -1260,7 +1291,10 @@ addcon_disp32(Con *c0, const Con *c1, int m)
 		return 0;
 	prod = c1->bits.i * (int64_t)m;
 	sum = base + prod;
+	is_addr = (c0->type == CAddr || c1->type == CAddr);
 	if (sum < INT32_MIN || sum > INT32_MAX)
+		return 0;
+	if (is_addr && (sum < -(INT64_C(1) << 24) || sum > (INT64_C(1) << 24)))
 		return 0;
 	if (c0->type == CUndef) {
 		*c0 = *c1;
