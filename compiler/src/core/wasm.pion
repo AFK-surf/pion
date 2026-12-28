@@ -5389,6 +5389,241 @@ fn wasm_emit_int_cmp_stack(
 }
 
 ///|
+fn wasm_fwd_inst_of(fctx : WasmFnCtx, raw : String) -> Option[WasmInst] {
+  if !fctx.has_fwd {
+    return None
+  }
+  let s = wasm_trim(raw)
+  if s.length() == 0 || s.code_unit_at(0) != 37 {
+    return None
+  }
+  let rid = wasm_rt_get_trimmed(fctx.rt, s)
+  if rid < 0 || (fctx.rt.flags[rid] & WASM_RF_FWD) == 0 {
+    return None
+  }
+  fctx.fwd_expr.get(rid)
+}
+
+///|
+fn wasm_rot_is_safe_leaf(fctx : WasmFnCtx, s : String) -> Bool {
+  if s.length() == 0 {
+    return false
+  }
+  if s.code_unit_at(0) == 37 {
+    let rid = wasm_rt_get_trimmed(fctx.rt, s)
+    if rid < 0 {
+      return false
+    }
+    let bad = WASM_RF_FWD | WASM_RF_PROMOTED | WASM_RF_ADDR_OFF
+    return fctx.rt.def_cnt[rid] == 1 && (fctx.rt.flags[rid] & bad) == 0
+  }
+  wasm_try_parse_int64_lit(s) is Some(_)
+}
+
+///|
+fn wasm_same_rot_base(fctx : WasmFnCtx, raw_a : String, raw_b : String) -> Option[String] {
+  let mut a = wasm_trim(raw_a)
+  let mut b = wasm_trim(raw_b)
+  let mut steps = 0
+  while steps < 4 {
+    match wasm_fwd_inst_of(fctx, a) {
+      Some(ia) if ia.op == "copy" && ia.args.length() >= 1 => a = wasm_trim(ia.args[0])
+      _ => break
+    }
+    steps = steps + 1
+  }
+  steps = 0
+  while steps < 4 {
+    match wasm_fwd_inst_of(fctx, b) {
+      Some(ib) if ib.op == "copy" && ib.args.length() >= 1 => b = wasm_trim(ib.args[0])
+      _ => break
+    }
+    steps = steps + 1
+  }
+  if a == b && wasm_rot_is_safe_leaf(fctx, a) {
+    return Some(a)
+  }
+  if a.length() > 0 && b.length() > 0 && a.code_unit_at(0) == 37 && b.code_unit_at(0) == 37 {
+    match (wasm_try_resolve_int_const(fctx, a), wasm_try_resolve_int_const(fctx, b)) {
+      (Some(va), Some(vb)) if va == vb => return Some(a)
+      _ => ()
+    }
+  }
+  // Match un-CSE'd pure binary operands such as `((d ^ a1) >> 16) | ((d ^ a1) << 16)`.
+  match (wasm_fwd_inst_of(fctx, a), wasm_fwd_inst_of(fctx, b)) {
+    (Some(ia), Some(ib)) =>
+    if ia.op == ib.op && ia.dst_ty == ib.dst_ty && ia.args.length() >= 2 && ib.args.length() >= 2 &&
+    (ia.op == "xor" || ia.op == "and" || ia.op == "or" || ia.op == "add" || ia.op == "sub" || ia.op == "mul") {
+      let a0 = wasm_trim(ia.args[0])
+      let a1 = wasm_trim(ia.args[1])
+      let b0 = wasm_trim(ib.args[0])
+      let b1 = wasm_trim(ib.args[1])
+      let comm = ia.op != "sub"
+      let eq = (a0 == b0 && a1 == b1) || (comm && a0 == b1 && a1 == b0)
+      if eq && wasm_rot_is_safe_leaf(fctx, a0) && wasm_rot_is_safe_leaf(fctx, a1) {
+        return Some(a)
+      }
+    }
+    _ => ()
+  }
+  None
+}
+
+///|
+fn wasm_unwrap_shift_cnt(fctx : WasmFnCtx, raw : String, mask_w : Int64) -> String {
+  let mut s = wasm_trim(raw)
+  let mut steps = 0
+  while steps < 4 {
+    match wasm_fwd_inst_of(fctx, s) {
+      Some(inst) =>
+      if (inst.op == "copy" || inst.op == "extuw" || inst.op == "extsw") && inst.args.length() >= 1 {
+        s = wasm_trim(inst.args[0])
+      } else if inst.op == "and" && inst.args.length() >= 2 {
+        match wasm_try_resolve_int_const(fctx, inst.args[1]) {
+          Some(m) if (m & mask_w) == mask_w => s = wasm_trim(inst.args[0])
+          _ =>
+          match wasm_try_resolve_int_const(fctx, inst.args[0]) {
+            Some(m) if (m & mask_w) == mask_w => s = wasm_trim(inst.args[1])
+            _ => break
+          }
+        }
+      } else {
+        break
+      }
+      None => break
+    }
+    steps = steps + 1
+  }
+  s
+}
+
+///|
+fn wasm_match_sub_mult_w(fctx : WasmFnCtx, raw : String, mask_w : Int64) -> Option[String] {
+  let u = wasm_unwrap_shift_cnt(fctx, raw, mask_w)
+  match wasm_fwd_inst_of(fctx, u) {
+    Some(inst) if inst.op == "sub" && inst.args.length() >= 2 =>
+    match wasm_try_resolve_int_const(fctx, inst.args[0]) {
+      Some(c) if (c & mask_w) == 0L => {
+        let rhs = wasm_unwrap_shift_cnt(fctx, inst.args[1], mask_w)
+        if wasm_rot_is_safe_leaf(fctx, rhs) { Some(rhs) } else { None }
+      }
+      _ => None
+    }
+    _ => None
+  }
+}
+
+///|
+/// Fold complementary logical-shift patterns into native Wasm32 `rotl`/`rotr`.
+/// Strictly requires logical `shr` (never arithmetic `sar`).
+/// - Constant counts: `|`, `^`, `+` when `0 < (kl mod W), (kr mod W)` and sum is `W`;
+///   `|` only when both masked counts are `0` (identity).
+/// - Variable counts: `|` only (since `k mod W == 0` gives `x ^ x == 0` / `x + x == 2*x`).
+fn wasm_try_emit_rotate(
+  ctx : WasmModCtx,
+  fctx : WasmFnCtx,
+  code : Array[Int],
+  inst : WasmInst,
+) -> Bool {
+  let op = inst.op
+  let dty = inst.dst_ty
+  if (dty != WASM_TY_I32 && dty != WASM_TY_I64) ||
+  (op != "or" && op != "xor" && op != "add") ||
+  inst.args.length() < 2 || !fctx.has_fwd {
+    return false
+  }
+  let i0 = match wasm_fwd_inst_of(fctx, inst.args[0]) {
+    Some(x) => x
+    None => return false
+  }
+  let i1 = match wasm_fwd_inst_of(fctx, inst.args[1]) {
+    Some(x) => x
+    None => return false
+  }
+  if i0.dst_ty != dty || i1.dst_ty != dty || i0.args.length() < 2 || i1.args.length() < 2 {
+    return false
+  }
+  let shl_first = i0.op == "shl" && i1.op == "shr"
+  let shr_first = i0.op == "shr" && i1.op == "shl"
+  if !shl_first && !shr_first {
+    return false
+  }
+  let shl_i = if shl_first { i0 } else { i1 }
+  let shr_i = if shl_first { i1 } else { i0 }
+  let x_op = match wasm_same_rot_base(fctx, shl_i.args[0], shr_i.args[0]) {
+    Some(x) => x
+    None => return false
+  }
+  let w : Int64 = if dty == WASM_TY_I32 { 32L } else { 64L }
+  let mask_w : Int64 = w - 1L
+  let kl_u = wasm_unwrap_shift_cnt(fctx, shl_i.args[1], mask_w)
+  let kr_u = wasm_unwrap_shift_cnt(fctx, shr_i.args[1], mask_w)
+  match (wasm_try_resolve_int_const(fctx, kl_u), wasm_try_resolve_int_const(fctx, kr_u)) {
+    (Some(kl), Some(kr)) => {
+      let ml = kl & mask_w
+      let mr = kr & mask_w
+      if ml == 0L && mr == 0L {
+        if op == "or" {
+          wasm_emit_operand(ctx, fctx, code, x_op, dty)
+          fctx.last_ext_pos = -1
+          return true
+        }
+        return false
+      }
+      if ml > 0L && mr > 0L && ml + mr == w {
+        let use_left = if ml < mr { true } else if mr < ml { false } else { shl_first }
+        wasm_emit_operand(ctx, fctx, code, x_op, dty)
+        if dty == WASM_TY_I32 {
+          code.push(0x41)
+          wasm_push_s32(code, (if use_left { ml } else { mr }).to_int())
+          code.push(if use_left { 0x77 } else { 0x78 }) // i32.rotl / i32.rotr
+        } else {
+          code.push(0x42)
+          wasm_push_s64(code, if use_left { ml } else { mr })
+          code.push(if use_left { 0x89 } else { 0x8A }) // i64.rotl / i64.rotr
+        }
+        fctx.last_ext_pos = -1
+        return true
+      }
+      return false
+    }
+    _ => ()
+  }
+  if op != "or" {
+    return false
+  }
+  match wasm_match_sub_mult_w(fctx, shr_i.args[1], mask_w) {
+    Some(kr_base) if kl_u == kr_base && wasm_rot_is_safe_leaf(fctx, kl_u) => {
+      wasm_emit_operand(ctx, fctx, code, x_op, dty)
+      wasm_emit_operand(ctx, fctx, code, kl_u, dty)
+      if dty == WASM_TY_I32 {
+        code.push(0x77) // i32.rotl
+      } else {
+        code.push(0x89) // i64.rotl
+      }
+      fctx.last_ext_pos = -1
+      return true
+    }
+    _ => ()
+  }
+  match wasm_match_sub_mult_w(fctx, shl_i.args[1], mask_w) {
+    Some(kl_base) if kr_u == kl_base && wasm_rot_is_safe_leaf(fctx, kr_u) => {
+      wasm_emit_operand(ctx, fctx, code, x_op, dty)
+      wasm_emit_operand(ctx, fctx, code, kr_u, dty)
+      if dty == WASM_TY_I32 {
+        code.push(0x78) // i32.rotr
+      } else {
+        code.push(0x8A) // i64.rotr
+      }
+      fctx.last_ext_pos = -1
+      return true
+    }
+    _ => ()
+  }
+  false
+}
+
+///|
 fn wasm_emit_pure_expr_stack(
   ctx : WasmModCtx,
   fctx : WasmFnCtx,
@@ -5485,6 +5720,9 @@ fn wasm_emit_pure_expr_stack(
     if dty == WASM_TY_I64 {
       wasm_push_ext_i64(fctx, code, 0xAD) // i64.extend_i32_u
     }
+    return
+  }
+  if wasm_try_emit_rotate(ctx, fctx, code, inst) {
     return
   }
   // Pure integer binop: add/sub/mul/and/or/xor/shl/shr/sar
@@ -6986,6 +7224,10 @@ fn wasm_emit_inst(
           }
         }
       }
+    }
+    if wasm_try_emit_rotate(ctx, fctx, code, inst) {
+      wasm_emit_set_local(fctx, code, inst.dst, dty)
+      return false
     }
     wasm_emit_operand(ctx, fctx, code, inst.args[0], dty)
     wasm_emit_operand(ctx, fctx, code, inst.args[1], dty)
@@ -9265,6 +9507,59 @@ fn wasm_compile_func_checked(
   } else {
     -1
   }
+  // Pass 2c: Same-block redundant load forwarding for non-escaping promoted scalar slots.
+  // Eliminates duplicate `local.get $slot; local.set $t` loads so downstream expression
+  // forwarding and rotate folding see the same underlying SSA temporary.
+  if promoted_alloc_ty.length() > 0 {
+    bi = 0
+    while bi < nb {
+      let insts = f.blocks[bi].insts
+      let cur_rid : Map[Int, Int] = Map([])
+      let cur_op : Map[Int, String] = Map([])
+      let cur_ty : Map[Int, Int] = Map([])
+      let cur_dst : Map[Int, String] = Map([])
+      let mut ii = 0
+      while ii < insts.length() {
+        let inst = insts[ii]
+        let op = inst.op
+        if wasm_is_mem_store_op(op) {
+          if inst.args.length() >= 2 {
+            let a_rid = wasm_rt_get(rt, inst.args[1])
+            if a_rid >= 0 && (rt.flags[a_rid] & WASM_RF_PROMOTED) != 0 {
+              cur_rid.remove(a_rid)
+              cur_op.remove(a_rid)
+              cur_ty.remove(a_rid)
+              cur_dst.remove(a_rid)
+            }
+          }
+        } else if (op == "loadl" || op == "loadw" || op == "loadsw" || op == "loaduw" || op == "loads" || op == "loadd") &&
+        inst.args.length() >= 1 && inst.dst.length() > 0 && inst.dst_ty != WASM_TY_VOID {
+          let a_rid = wasm_rt_get(rt, inst.args[0])
+          if a_rid >= 0 && (rt.flags[a_rid] & WASM_RF_PROMOTED) != 0 {
+            let drid = wasm_rt_get(rt, inst.dst)
+            if drid >= 0 && drid != a_rid && rt.def_cnt[drid] == 1 && rt.use_cnt[drid] > 0 &&
+            (rt.flags[drid] & (WASM_RF_PARAM | WASM_RF_PROMOTED)) == 0 {
+              match (cur_rid.get(a_rid), cur_op.get(a_rid), cur_ty.get(a_rid), cur_dst.get(a_rid)) {
+                (Some(p_rid), Some(p_op), Some(p_ty), Some(p_dst)) if p_rid != drid && p_op == op && p_ty == inst.dst_ty => {
+                  insts[ii] = WasmInst::{ dst: inst.dst, dst_ty: inst.dst_ty, op: "copy", args: [p_dst], arg_tys: [] }
+                  rt.use_cnt[p_rid] = rt.use_cnt[p_rid] + 1
+                }
+                _ => {
+                  cur_rid.set(a_rid, drid)
+                  cur_op.set(a_rid, op)
+                  cur_ty.set(a_rid, inst.dst_ty)
+                  cur_dst.set(a_rid, inst.dst)
+                }
+              }
+            }
+          }
+        }
+        ii = ii + 1
+      }
+      bi = bi + 1
+    }
+  }
+
   // AA1-Z1: Collect pure single-use same-block expression trees BEFORE local coloring
   // and extend transitive leaf live ranges so coloring never clobbers forwarded leaves.
   let fwd_expr : Map[Int, WasmInst] = Map([])
