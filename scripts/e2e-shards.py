@@ -129,6 +129,7 @@ def ci_list(script, env_extra):
     env = dict(os.environ, ROOT_DIR=ROOT, RT_LOG_DIR=d, TMP_DIR=d, OUT_DIR=d, MODE="e2e",
                MULTIARCH_LIB_DIR="/nonexistent", PATH=stub + os.pathsep + os.environ["PATH"])
     env.pop("PION_SKIP_WASM_PLUGIN_JS_E2E", None)
+    env.pop("PION_SKIP_CORE_TEST", None)
     env.update(env_extra)
     try:
         # Only the E2E_CMDS file counts (what run-e2e-parallel.sh reads), never the
@@ -329,7 +330,10 @@ def check():
         for pkg, k, wv in over:
             print("  FAIL: with the %s stress loops shard %d is predicted at %.0f s > %.0f s: move work off shard %d "
                   "or off that package's stressed suites" % (pkg, k, wv, STRESS_BUDGET, k))
-        hashed = [(nm, k, wt) for c, nm, wt, k, st in rows if not st]
+        pinned = [(nm, k, wt) for c, nm, wt, k, st in rows if not st and mark_of(c) is not None]
+        if pinned:
+            print("  generated lines (explicit # shard K): " + ", ".join("%s -> %d (%.1fs)" % h for h in pinned))
+        hashed = [(nm, k, wt) for c, nm, wt, k, st in rows if not st and mark_of(c) is None]
         if hashed:
             print("  generated lines (shard = hash of the name): " + ", ".join("%s -> %d (%.1fs)" % h for h in hashed))
         if not ok:
