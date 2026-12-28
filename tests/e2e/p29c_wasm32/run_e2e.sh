@@ -9084,6 +9084,113 @@ if (exp.p1_block_size(4096n) !== 4112 || exp.p1_block_size(65536n) !== 65552 || 
     }
     tightInst.exports.p1_free(ptrTight);
   }
+  // ABI v5 sub-arena cushion preservation (step 1c): only adopt (tail_b, tail_e) when bp == be.
+  {
+    const runSubArenaChecks = (label) => {
+      const aInst = new WebAssembly.Instance(mod, {});
+      const ae = aInst.exports;
+      const aCtl = ae.__pion_slab_ctl.value >>> 0;
+      const aDv = () => new DataView(ae.memory.buffer);
+      const aSnap = () => {
+        const d = aDv();
+        return { mem: ae.memory.buffer.byteLength, bp: d.getUint32(aCtl + 36, true), be: d.getUint32(aCtl + 40, true), ht: d.getUint32(aCtl + 280, true), huge: d.getUint32(aCtl + 276, true) };
+      };
+      // (a) Single medium size loop (exact 64 KiB cushion leak reproducer)
+      ae.p1_free(ae.p1_alloc(16n));
+      const h1 = ae.p1_alloc(262168n), k1 = ae.p1_alloc(262168n);
+      const pre1c = aSnap();
+      ae.p1_free(h1);
+      const m1 = ae.p1_alloc(115024n);
+      const post1c = aSnap();
+      if (post1c.bp !== pre1c.bp || post1c.be !== pre1c.be) {
+        console.error("FAIL sub-arena 1c replaced non-empty cushion (" + label + "):", { pre1c, post1c });
+        process.exit(1);
+      }
+      ae.p1_free(k1); ae.p1_free(m1);
+      const s1 = aSnap();
+      for (let i = 2; i <= 200; i++) {
+        const h = ae.p1_alloc(262168n), k = ae.p1_alloc(262168n);
+        ae.p1_free(h);
+        const m = ae.p1_alloc(115024n);
+        ae.p1_free(k); ae.p1_free(m);
+      }
+      const s200 = aSnap();
+      if (s200.mem !== s1.mem || s200.bp !== s1.bp || s200.be !== s1.be || s200.ht !== s1.ht || s200.huge !== 0) {
+        console.error("FAIL sub-arena 1c cushion leak (" + label + "):", { s1, s200 });
+        process.exit(1);
+      }
+      // (b) Multi-medium rotation + huge release steady-state 0 growth
+      const bInst = new WebAssembly.Instance(mod, {});
+      const be2 = bInst.exports;
+      const bCtl = be2.__pion_slab_ctl.value >>> 0;
+      const bSnap = () => {
+        const d = new DataView(be2.memory.buffer);
+        return { mem: be2.memory.buffer.byteLength, bp: d.getUint32(bCtl + 36, true), be: d.getUint32(bCtl + 40, true), ht: d.getUint32(bCtl + 280, true), huge: d.getUint32(bCtl + 276, true) };
+      };
+      be2.p1_free(be2.p1_alloc(16n));
+      const sizes = [115024n, 90000n, 70000n, 140000n, 100000n, 160000n, 50000n, 120000n, 180000n, 1024n];
+      let bm50 = null;
+      for (let i = 1; i <= 250; i++) {
+        const h = be2.p1_alloc(262168n), k = be2.p1_alloc(262168n);
+        be2.p1_free(h);
+        const m = be2.p1_alloc(sizes[i % sizes.length]);
+        be2.p1_free(k); be2.p1_free(m);
+        if (i === 50) bm50 = bSnap();
+      }
+      const bm250 = bSnap();
+      if (bm250.mem !== bm50.mem || bm250.bp !== bm50.bp || bm250.be !== bm50.be || bm250.ht !== bm50.ht || bm250.huge !== 0) {
+        console.error("FAIL sub-arena 1c multi-medium growth (" + label + "):", { bm50, bm250 });
+        process.exit(1);
+      }
+      // (c) Exhausted 64 KiB cushion (bp == be) adopts (tail_b, tail_e) and stays 0-growth
+      const cInst = new WebAssembly.Instance(mod, {});
+      const ce = cInst.exports;
+      const cCtl = ce.__pion_slab_ctl.value >>> 0;
+      const cSnap = () => {
+        const d = new DataView(ce.memory.buffer);
+        return { mem: ce.memory.buffer.byteLength, bp: d.getUint32(cCtl + 36, true), be: d.getUint32(cCtl + 40, true), ht: d.getUint32(cCtl + 280, true), huge: d.getUint32(cCtl + 276, true) };
+      };
+      ce.p1_free(ce.p1_alloc(16n));
+      const ch0 = ce.p1_alloc(262168n), ck0 = ce.p1_alloc(262168n);
+      const pins = [];
+      for (let k = 0; k < 128; k++) pins.push(ce.p1_alloc(504n)); // 128 * 512 == 65536 exact
+      const cPre = cSnap();
+      if (cPre.bp !== cPre.be) {
+        console.error("FAIL sub-arena 1c exact0 setup bp!=be (" + label + "):", cPre);
+        process.exit(1);
+      }
+      ce.p1_free(ch0);
+      const cm0 = ce.p1_alloc(115024n); // allocSz = 131088, tail = 135152
+      const cPost = cSnap();
+      const tailB = Number(cm0) - 8 + 131088;
+      if (cPost.bp !== tailB || cPost.be !== tailB + 135152) {
+        console.error("FAIL sub-arena 1c exact0 did not adopt tail (" + label + "):", { cPre, cPost, tailB });
+        process.exit(1);
+      }
+      const pBeforeReuse = cPost.mem;
+      const sAdopt = ce.p1_alloc(64n), mAdopt = ce.p1_alloc(16384n);
+      if (Number(sAdopt) < tailB || Number(sAdopt) >= tailB + 135152 || Number(mAdopt) < tailB || Number(mAdopt) >= tailB + 135152 || cSnap().mem !== pBeforeReuse) {
+        console.error("FAIL sub-arena 1c exact0 reuse outside adopted tail (" + label + "):", { sAdopt, mAdopt, tailB, mem: cSnap().mem, pBeforeReuse });
+        process.exit(1);
+      }
+      ce.p1_free(ck0); ce.p1_free(cm0); ce.p1_free(sAdopt); ce.p1_free(mAdopt);
+      let c1 = null;
+      for (let i = 1; i <= 200; i++) {
+        const h = ce.p1_alloc(262168n), k = ce.p1_alloc(262168n);
+        ce.p1_free(h);
+        const m = ce.p1_alloc(115024n);
+        ce.p1_free(k); ce.p1_free(m);
+        if (i === 1) c1 = cSnap();
+      }
+      const c200 = cSnap();
+      if (c200.mem !== c1.mem || c200.bp !== c1.bp || c200.be !== c1.be || c200.ht !== c1.ht || c200.huge !== 0) {
+        console.error("FAIL sub-arena 1c exact0 loop growth (" + label + "):", { c1, c200 });
+        process.exit(1);
+      }
+      for (const p of pins) ce.p1_free(p);
+    };
+    runSubArenaChecks(wasmPath.split("/").pop());
+  }
 }
 {
   const initPagesPeak = pe.memory.buffer.byteLength >>> 16;
@@ -9268,6 +9375,100 @@ import { pathToFileURL } from "node:url";
     if (getHuge() !== 0) {
       console.error("FAIL T2A mixed cascade shrink huge residual:", getHuge(), getEff(), hp0);
       process.exit(1);
+    }
+    // ABI v5 JS host sub-arena cushion preservation (step 1c) for both Node & Web runtimes
+    {
+      const mkHost = async () => {
+        const rtL = mod.createPionRuntime({});
+        const { instance: instL } = await WebAssembly.instantiate(bytes, rtL.imports);
+        rtL.bindExports(instL.exports);
+        const p = rtL.imports.pion_rt;
+        const ctl = instL.exports.__pion_slab_ctl.value >>> 0;
+        const snap = () => {
+          const d = new DataView(instL.exports.memory.buffer);
+          return { mem: instL.exports.memory.buffer.byteLength, bp: d.getUint32(ctl + 36, true), be: d.getUint32(ctl + 40, true), ht: d.getUint32(ctl + 280, true), huge: d.getUint32(ctl + 276, true) };
+        };
+        return { p, snap };
+      };
+      const tag = rtPath.split("/").pop();
+      // (a) Single medium size loop
+      const { p: pA, snap: snapA } = await mkHost();
+      const hA0 = pA.pion_ptr_alloc(262168n), kA0 = pA.pion_ptr_alloc(262168n);
+      const preA = snapA();
+      pA.pion_ptr_free(hA0);
+      const mA0 = pA.pion_ptr_alloc(115024n);
+      const postA = snapA();
+      if (postA.bp !== preA.bp || postA.be !== preA.be) {
+        console.error("FAIL JS host 1c replaced non-empty cushion (" + tag + "):", { preA, postA });
+        process.exit(1);
+      }
+      pA.pion_ptr_free(kA0); pA.pion_ptr_free(mA0);
+      const a1 = snapA();
+      for (let i = 2; i <= 200; i++) {
+        const h = pA.pion_ptr_alloc(262168n), k = pA.pion_ptr_alloc(262168n);
+        pA.pion_ptr_free(h);
+        const m = pA.pion_ptr_alloc(115024n);
+        pA.pion_ptr_free(k); pA.pion_ptr_free(m);
+      }
+      const a200 = snapA();
+      if (a200.mem !== a1.mem || a200.bp !== a1.bp || a200.be !== a1.be || a200.ht !== a1.ht || a200.huge !== 0) {
+        console.error("FAIL JS host 1c cushion leak (" + tag + "):", { a1, a200 });
+        process.exit(1);
+      }
+      // (b) Multi-medium rotation + huge release
+      const { p: pB, snap: snapB } = await mkHost();
+      const sizes = [115024n, 90000n, 70000n, 140000n, 100000n, 160000n, 50000n, 120000n, 180000n, 1024n];
+      let b50 = null;
+      for (let i = 1; i <= 250; i++) {
+        const h = pB.pion_ptr_alloc(262168n), k = pB.pion_ptr_alloc(262168n);
+        pB.pion_ptr_free(h);
+        const m = pB.pion_ptr_alloc(sizes[i % sizes.length]);
+        pB.pion_ptr_free(k); pB.pion_ptr_free(m);
+        if (i === 50) b50 = snapB();
+      }
+      const b250 = snapB();
+      if (b250.mem !== b50.mem || b250.bp !== b50.bp || b250.be !== b50.be || b250.ht !== b50.ht || b250.huge !== 0) {
+        console.error("FAIL JS host 1c multi-medium growth (" + tag + "):", { b50, b250 });
+        process.exit(1);
+      }
+      // (c) Exhausted cushion (bp == be) adopts (tail_b, tail_e)
+      const { p: pC, snap: snapC } = await mkHost();
+      const ch0 = pC.pion_ptr_alloc(262168n), ck0 = pC.pion_ptr_alloc(262168n);
+      const pins = [];
+      for (let k = 0; k < 128; k++) pins.push(pC.pion_ptr_alloc(504n));
+      const cPre = snapC();
+      if (cPre.bp !== cPre.be) {
+        console.error("FAIL JS host 1c exact0 setup bp!=be (" + tag + "):", cPre);
+        process.exit(1);
+      }
+      pC.pion_ptr_free(ch0);
+      const cm0 = pC.pion_ptr_alloc(115024n);
+      const cPost = snapC();
+      const tailB = Number(cm0) - 8 + 131088;
+      if (cPost.bp !== tailB || cPost.be !== tailB + 135152) {
+        console.error("FAIL JS host 1c exact0 did not adopt tail (" + tag + "):", { cPre, cPost, tailB });
+        process.exit(1);
+      }
+      const sAd = pC.pion_ptr_alloc(64n), mAd = pC.pion_ptr_alloc(16384n);
+      if (Number(sAd) < tailB || Number(sAd) >= tailB + 135152 || Number(mAd) < tailB || Number(mAd) >= tailB + 135152 || snapC().mem !== cPost.mem) {
+        console.error("FAIL JS host 1c exact0 reuse outside tail (" + tag + "):", { sAd, mAd, tailB });
+        process.exit(1);
+      }
+      pC.pion_ptr_free(ck0); pC.pion_ptr_free(cm0); pC.pion_ptr_free(sAd); pC.pion_ptr_free(mAd);
+      let c1 = null;
+      for (let i = 1; i <= 200; i++) {
+        const h = pC.pion_ptr_alloc(262168n), k = pC.pion_ptr_alloc(262168n);
+        pC.pion_ptr_free(h);
+        const m = pC.pion_ptr_alloc(115024n);
+        pC.pion_ptr_free(k); pC.pion_ptr_free(m);
+        if (i === 1) c1 = snapC();
+      }
+      const c200 = snapC();
+      if (c200.mem !== c1.mem || c200.bp !== c1.bp || c200.be !== c1.be || c200.ht !== c1.ht || c200.huge !== 0) {
+        console.error("FAIL JS host 1c exact0 loop growth (" + tag + "):", { c1, c200 });
+        process.exit(1);
+      }
+      for (const x of pins) pC.pion_ptr_free(x);
     }
   }
   // 6d. Cross-runtime randomized allocator invariant fuzzer (20 seeds x 1000 ops: Wasm <-> Node/Web JS parity)
