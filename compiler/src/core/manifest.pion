@@ -266,6 +266,17 @@ pub fn unsafe_policy_default() -> UnsafePolicy {
 }
 
 ///|
+/// A `[workspace.overrides]` entry pinning every git dependency on `url`
+/// (matched via `drv_git_repo_key`) to an immutable `rev` or `tag`.
+/// Effective only in the command's root manifest (or its enclosing workspace).
+pub struct WorkspaceOverride {
+  url : String
+  rev : String
+  tag : String
+  line : Int
+}
+
+///|
 pub struct PackageManifest {
   name : String
   version : String
@@ -306,6 +317,13 @@ pub struct PackageManifest {
   workspace_default_members : Array[String]
   has_workspace_default_members : Bool
   workspace_deps : Array[ManifestDep]
+  /// `[workspace.overrides]`: root-only repository-wide git `rev`/`tag` overrides.
+  workspace_overrides : Array[WorkspaceOverride]
+  /// First semantic validation error inside `[workspace.overrides]`, deferred so
+  /// non-root/external manifests carrying e.g. `branch` still parse cleanly and
+  /// are ignored. Enforced via `manifest_validate_workspace_overrides` on the
+  /// effective root manifest only.
+  workspace_override_error : String
   /// `[verify] enabled = true`: every fn / method / impl method of the
   /// package is `#verify` unless it is `#verify_opaque`.
   verify_enabled : Bool
@@ -966,21 +984,28 @@ fn toml_trim(s : String) -> String {
 ///|
 fn toml_strip_comment(line : String) -> String {
   let len = line.length()
-  let mut in_str = false
+  let mut in_dquote = false
+  let mut in_squote = false
   let mut esc = false
   let mut i = 0
   while i < len {
     let c = str_code_at(line, i)
-    if in_str {
+    if in_dquote {
       if esc {
         esc = false
       } else if c == 92 {
         esc = true
       } else if c == 34 {
-        in_str = false
+        in_dquote = false
+      }
+    } else if in_squote {
+      if c == 39 {
+        in_squote = false
       }
     } else if c == 34 {
-      in_str = true
+      in_dquote = true
+    } else if c == 39 {
+      in_squote = true
     } else if c == 35 {
       return slice_str(line, 0, i)
     }
@@ -992,21 +1017,28 @@ fn toml_strip_comment(line : String) -> String {
 ///|
 fn toml_find_char(s : String, ch : Int, start : Int) -> Int {
   let len = s.length()
-  let mut in_str = false
+  let mut in_dquote = false
+  let mut in_squote = false
   let mut esc = false
   let mut i = start
   while i < len {
     let c = str_code_at(s, i)
-    if in_str {
+    if in_dquote {
       if esc {
         esc = false
       } else if c == 92 {
         esc = true
       } else if c == 34 {
-        in_str = false
+        in_dquote = false
+      }
+    } else if in_squote {
+      if c == 39 {
+        in_squote = false
       }
     } else if c == 34 {
-      in_str = true
+      in_dquote = true
+    } else if c == 39 {
+      in_squote = true
     } else if c == ch {
       return i
     }
@@ -1312,6 +1344,124 @@ fn toml_parse_dep(
     workspace: false,
     std: false,
   })
+}
+
+///|
+fn toml_parse_override(url : String, rhs : String) -> Result[(String, String), String] {
+  let s = toml_trim(rhs)
+  if s.length() < 2 ||
+    str_code_at(s, 0) != 123 ||
+    str_code_at(s, s.length() - 1) != 125 {
+    return Err(
+      "expected `{ rev = \"...\" }` or `{ tag = \"...\" }` in [workspace.overrides] for `" +
+      url +
+      "`, found `" +
+      s +
+      "`",
+    )
+  }
+  let mut rev = ""
+  let mut tag = ""
+  let mut has_rev = false
+  let mut has_tag = false
+  let inner = toml_trim(slice_str(s, 1, s.length() - 1))
+  let mut pos = 0
+  let ilen = inner.length()
+  while pos < ilen {
+    let comma = toml_find_char(inner, 44, pos)
+    let end_p = if comma < 0 { ilen } else { comma }
+    let entry = toml_trim(slice_str(inner, pos, end_p))
+    if entry.length() > 0 {
+      let eq = toml_find_char(entry, 61, 0)
+      if eq <= 0 {
+        return Err(
+          "expected `key = value` in [workspace.overrides] for `" +
+          url +
+          "`, found `" +
+          entry +
+          "`",
+        )
+      }
+      let k = toml_trim(slice_str(entry, 0, eq))
+      let v = toml_trim(slice_str(entry, eq + 1, entry.length()))
+      if k == "rev" || k == "tag" {
+        if (k == "rev" && has_rev) || (k == "tag" && has_tag) {
+          return Err(
+            "duplicate key `" +
+            k +
+            "` in [workspace.overrides] for `" +
+            url +
+            "`",
+          )
+        }
+        let uv = match toml_unquote(v) {
+          Ok(x) => x
+          Err(e) =>
+            return Err(
+              "[workspace.overrides] for `" + url + "` key `" + k + "`: " + e,
+            )
+        }
+        if uv.length() == 0 {
+          return Err(
+            "[workspace.overrides] for `" +
+            url +
+            "` key `" +
+            k +
+            "` must not be empty",
+          )
+        }
+        if str_code_at(uv, 0) == 45 {
+          return Err(
+            "[workspace.overrides] for `" +
+            url +
+            "` key `" +
+            k +
+            "` must not start with `-`",
+          )
+        }
+        if k == "rev" {
+          rev = uv
+          has_rev = true
+        } else {
+          tag = uv
+          has_tag = true
+        }
+      } else if k == "branch" {
+        return Err(
+          "mutable `branch` is not allowed in [workspace.overrides] for `" +
+          url +
+          "`; pin `rev` or `tag` instead",
+        )
+      } else {
+        return Err(
+          "unknown key `" +
+          k +
+          "` in [workspace.overrides] for `" +
+          url +
+          "` (expected `rev` or `tag`)",
+        )
+      }
+    }
+    if comma < 0 {
+      break
+    }
+    pos = comma + 1
+  }
+  if has_rev && has_tag {
+    return Err(
+      "[workspace.overrides] for `" +
+      url +
+      "` sets both `rev` and `tag`; specify only one",
+    )
+  }
+  if !has_rev && !has_tag {
+    return Err(
+      "[workspace.overrides] for `" +
+      url +
+      "` must specify `rev = \"...\"` or `tag = \"...\"`",
+    )
+  }
+  Ok((rev, tag))
 }
 
 ///|
@@ -2188,6 +2338,9 @@ pub fn parse_pion_toml(text : String) -> Result[PackageManifest, String] {
   let workspace_default_members : Array[String] = []
   let mut has_workspace_default_members = false
   let workspace_deps : Array[ManifestDep] = []
+  let workspace_overrides : Array[WorkspaceOverride] = []
+  let workspace_override_keys : Array[String] = []
+  let mut workspace_override_error = ""
   let mut i = 0
   while i < lines.length() {
     let clean = toml_trim(toml_strip_comment(lines[i]))
@@ -2373,6 +2526,80 @@ pub fn parse_pion_toml(text : String) -> Result[PackageManifest, String] {
       match toml_parse_dep(key, raw_val, false) {
         Ok(d) => workspace_deps.push(d)
         Err(e) => return Err("pion.toml line " + start_line.to_string() + ": " + e)
+      }
+    } else if section == "workspace.overrides" {
+      let mut ov_err = ""
+      let mut url = ""
+      if key.length() >= 2 &&
+        str_code_at(key, 0) == 34 &&
+        str_code_at(key, key.length() - 1) == 34 {
+        match toml_unquote(key) {
+          Ok(u) => url = u
+          Err(e) => ov_err = "pion.toml line " + start_line.to_string() + ": " + e
+        }
+      } else if key.length() >= 2 &&
+        str_code_at(key, 0) == 39 &&
+        str_code_at(key, key.length() - 1) == 39 {
+        url = slice_str(key, 1, key.length() - 1)
+      } else {
+        ov_err =
+          "pion.toml line " +
+          start_line.to_string() +
+          ": [workspace.overrides] key must be a quoted git repository URL, found `" +
+          key +
+          "`"
+      }
+      if ov_err.length() == 0 && url.length() == 0 {
+        ov_err =
+          "pion.toml line " +
+          start_line.to_string() +
+          ": [workspace.overrides] repository URL must not be empty"
+      }
+      if ov_err.length() == 0 && str_code_at(url, 0) == 45 {
+        ov_err =
+          "pion.toml line " +
+          start_line.to_string() +
+          ": [workspace.overrides] repository URL `" +
+          url +
+          "` must not start with `-`"
+      }
+      let rkey = if ov_err.length() == 0 { pkg_git_repo_key(url) } else { "" }
+      if ov_err.length() == 0 {
+        let mut dup_i = 0
+        while dup_i < workspace_override_keys.length() {
+          if workspace_override_keys[dup_i] == rkey {
+            let prev = workspace_overrides[dup_i]
+            ov_err =
+              "pion.toml line " +
+              start_line.to_string() +
+              ": duplicate [workspace.overrides] entry for repository `" +
+              url +
+              "` (conflicts with `" +
+              prev.url +
+              "` at line " +
+              prev.line.to_string() +
+              ")"
+            break
+          }
+          dup_i = dup_i + 1
+        }
+      }
+      if ov_err.length() == 0 {
+        match toml_parse_override(url, raw_val) {
+          Ok((ov_rev, ov_tag)) => {
+            workspace_override_keys.push(rkey)
+            workspace_overrides.push(WorkspaceOverride::{
+              url: url,
+              rev: ov_rev,
+              tag: ov_tag,
+              line: start_line,
+            })
+          }
+          Err(e) => ov_err = "pion.toml line " + start_line.to_string() + ": " + e
+        }
+      }
+      if ov_err.length() > 0 && workspace_override_error.length() == 0 {
+        workspace_override_error = ov_err
       }
     } else if section == "registry" {
       if key == "url" {
@@ -2828,6 +3055,8 @@ pub fn parse_pion_toml(text : String) -> Result[PackageManifest, String] {
     workspace_default_members: workspace_default_members,
     has_workspace_default_members: has_workspace_default_members,
     workspace_deps: workspace_deps,
+    workspace_overrides: workspace_overrides,
+    workspace_override_error: workspace_override_error,
     verify_enabled: verify_enabled,
     no_io_enabled: no_io_enabled,
     unsafe_policy: unsafe_policy,
@@ -2835,6 +3064,17 @@ pub fn parse_pion_toml(text : String) -> Result[PackageManifest, String] {
     target_rules: target_rules,
     native_allow_deps: native_allow_deps,
   })
+}
+
+///|
+/// Validates `[workspace.overrides]` on the manifest where it takes effect.
+/// Non-root/external manifests never call this, so their overrides (including
+/// disallowed keys like `branch`) are silently ignored.
+pub fn manifest_validate_workspace_overrides(mf : PackageManifest) -> Result[Unit, String] {
+  if mf.workspace_override_error.length() > 0 {
+    return Err(mf.workspace_override_error)
+  }
+  Ok(())
 }
 
 ///|

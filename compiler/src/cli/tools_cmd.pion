@@ -1381,6 +1381,7 @@ fn drv_pkg_dup_warning_json(
   name : String,
   sources : Array[String],
   paths : Array[String],
+  override_hint~ : String = "",
 ) -> String {
   let sb = StringBuilder()
   sb.write_string("{\"code\":\"W_DUPLICATE_PACKAGE\",\"package\":")
@@ -1413,13 +1414,16 @@ fn drv_pkg_dup_warning_json(
     ),
   )
   sb.write_string(",\"fixit\":")
-  sb.write_string(
-    drv_json_q(
-      "to keep one copy, make every package that depends on `" +
-      name +
-      "` take it from the same source (the same `git` url, rev and subdir, or the same `path`); `sources` lists the ones in use now",
-    ),
-  )
+  let fixit_msg = if override_hint.length() > 0 {
+    "to keep one copy across external dependencies, " +
+    override_hint +
+    "; `sources` lists the ones in use now"
+  } else {
+    "to keep one copy, make every package that depends on `" +
+    name +
+    "` take it from the same source (the same `git` url, rev and subdir, or the same `path`); `sources` lists the ones in use now"
+  }
+  sb.write_string(drv_json_q(fixit_msg))
   sb.write_string("}")
   sb.to_string()
 }
@@ -1499,6 +1503,7 @@ fn drv_pkg_graph_warnings(
   let best_depth = Array::make(n, -1)
   let best_path = Array::make(n, "")
   let dup_names : Map[String, Bool] = Map([])
+  let dup_closures : Map[String, Array[Bool]] = Map([])
   for r in roots {
     if r < 0 || r >= n {
       continue
@@ -1568,6 +1573,21 @@ fn drv_pkg_graph_warnings(
       }
     }
     if c_multi.length() > 0 {
+      for dk in c_multi.keys() {
+        let cm = match dup_closures.get(dk) {
+          Some(arr) => arr
+          None => {
+            let arr = Array::make(n, false)
+            dup_closures.set(dk, arr)
+            arr
+          }
+        }
+        for m in members {
+          if !drv_is_std_dup_copy(nodes[m], std_names) {
+            cm[m] = true
+          }
+        }
+      }
       for m in members {
         let nd = nodes[m]
         if c_multi.contains(nd.declared_name) && !drv_is_std_dup_copy(nd, std_names) {
@@ -1633,7 +1653,9 @@ fn drv_pkg_graph_warnings(
         None => ()
       }
     }
-    dup_out.push(drv_pkg_dup_warning_json(name, sources, paths))
+    let in_closure = dup_closures.get(name).unwrap_or([])
+    let ov_hint = drv_ext_git_override_hint(nodes, dep_lists, name, in_closure)
+    dup_out.push(drv_pkg_dup_warning_json(name, sources, paths, override_hint=ov_hint))
   }
 }
 
@@ -5747,6 +5769,7 @@ fn drv_collect_check_diags(
     // (group order, then name order), each over the selected packages.
     let std_warnings : Array[String] = []
     let dup_warnings : Array[String] = []
+    let extra_warnings : Array[String] = []
     let mut gi = 0
     while gi < groups.length() {
       let g = groups[gi]
@@ -5781,6 +5804,9 @@ fn drv_collect_check_diags(
             wi = wi + 1
           }
           drv_pkg_graph_warnings(ws.nodes, w_deps, [], w_roots, std_warnings, dup_warnings)
+          for w in ws.warnings {
+            extra_warnings.push(w)
+          }
           if all_workspace {
             drv_ws_add_unlisted(world, g.root_dir, ws.nodes, unlisted_out)
           }
@@ -5793,6 +5819,9 @@ fn drv_collect_check_diags(
       warnings_out.push(w)
     }
     for w in dup_warnings {
+      warnings_out.push(w)
+    }
+    for w in extra_warnings {
       warnings_out.push(w)
     }
     match drv_validate_test_pkg_filters(groups, ws_loads, only_pkgs, exclude_pkgs) {
@@ -7558,6 +7587,9 @@ fn drv_lint_eval(
           w_dev.push(wn.dev_deps)
         }
         drv_pkg_graph_warnings_all(nodes, w_deps, w_dev, lint_warnings)
+        for w in ws.warnings {
+          lint_warnings.push(w)
+        }
         if all_workspace {
           drv_ws_add_unlisted(world, root_dir, nodes, unlisted_out)
         }
