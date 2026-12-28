@@ -6,12 +6,13 @@
 ///|
 /// After `RM_HEAD` and `RL_HEAD`. The guarded value of the programs is a `Vl` named `v`.
 let RT_HEAD : String =
-  #|struct Vl { mut get : () -> Bag, mut mk : () -> () -> Bag, mut each : ((Bag) -> Unit) -> Unit, mut take : (() -> Bag) -> Unit, mut turn : (Bag) -> Bag, mut a : Bag, mut on : Bool, mut vs : Array[Vl] }
+  #|struct Vl { mut get : () -> Bag, mut mk : () -> () -> Bag, mut each : ((Bag) -> Unit) -> Unit, mut take : (() -> Bag) -> Unit, mut opt : (() -> Option[Bag]) -> Unit, mut turn : (Bag) -> Bag, mut a : Bag, mut on : Bool, mut vs : Array[Vl] }
   #|fn mk0() -> () -> Bag { nb }
   #|fn each0(f : (Bag) -> Unit) -> Unit { f(nb()) }
   #|fn take0(f : () -> Bag) -> Unit { ignore(f().m.length()) }
+  #|fn opt0(f : () -> Option[Bag]) -> Unit { ignore(f() is Some(_)) }
   #|fn turn0(b : Bag) -> Bag { b }
-  #|fn nl() -> Vl { Vl::{ get: nb, mk: mk0, each: each0, take: take0, turn: turn0, a: nb(), on: true, vs: [] } }
+  #|fn nl() -> Vl { Vl::{ get: nb, mk: mk0, each: each0, take: take0, opt: opt0, turn: turn0, a: nb(), on: true, vs: [] } }
   #|#thread_local let FS : Array[(Bag) -> Unit] = []
   #|#thread_local let GS : Array[() -> Bag] = []
   #|
@@ -44,13 +45,27 @@ let RT_FN : Array[(String, String, Bool)] = [
   ("each", "fn(f) { f(nb()) }", true),
   ("each", "fn(f) { let b = nb(); f(b); TI.m = Map::new() }", true),
   ("each", "fn(f) { let b = nb(); f(b); v.a.kids.push(b) }", true),
+  ("each", "fn(f) { f(v.a) }", true),
+  ("each", "fn(f) { let b = nb(); b.m = v.a.m; f(b) }", true),
+  ("each", "fn(f) { f(nb()); f(v.a) }", true),
   ("take", "fn(f) { TI.kids.push(f()) }", false),
   ("take", "fn(f) { let b = f(); TI.m = b.m }", false),
   ("take", "fn(f) { let b = f(); b.m = TI.m }", false),
+  ("take", "fn(f) { f().kids.push(TI) }", false),
+  ("take", "fn(f) { let b = f(); b.kids.extend(TI.kids) }", false),
+  ("take", "fn(f) { let b = nb(); TI.kids.push(b); f().kids.push(b) }", false),
   ("take", "fn(f) { GS.push(f) }", false),
   ("take", "fn(f) { ignore(f().m.length()) }", true),
   ("take", "fn(f) { let b = f(); b.m = Map::new() }", true),
   ("take", "fn(f) { v.a = f() }", true),
+  ("take", "fn(f) { f().kids.push(nb()) }", true),
+  ("take", "fn(f) { f().kids.push(v.a) }", true),
+  ("opt", "fn(f) { if f() is Some(b) { b.kids.push(TI) } }", false),
+  ("opt", "fn(f) { if f() is Some(b) { b.m = TI.m } }", false),
+  ("opt", "fn(f) { if f() is Some(b) { TI.m = b.m } }", false),
+  ("opt", "fn(f) { ignore(f() is Some(_)) }", true),
+  ("opt", "fn(f) { if f() is Some(b) { b.m = Map::new() } }", true),
+  ("opt", "fn(f) { if f() is Some(b) { v.a.kids.push(b) } }", true),
   ("turn", "fn(b) { TI.m = b.m; b }", false),
   ("turn", "fn(b) { let c = nb(); TI.kids.push(c); ignore(b.m.length()); c }", false),
   ("turn", "fn(b) { let c = nb(); b.m = c.m; TI.m = c.m; b }", false),
@@ -100,6 +115,8 @@ let RT_REPLACE : Array[(String, String, String)] = [
 fn rt_false_report(field : String, code : String, way : String) -> Bool {
   // The function that is given this one may call it, with an object or a function from anywhere.
   if way == "function" || way == "function, in what it returns" || way == "generic function" { return field != "get" && field != "mk" }
+  // The closure that puts it there may run again, with a function that has an object of another run.
+  if way == "closure" && code.contains("b.m = v.a.m") { return true }
   // So may a function that `nl()` left in the object that this one is put in.
   code.ends_with("v.a.kids.push(b) }") && (way.ends_with("in an element") || way.ends_with("in an object") || way.ends_with("in a moved object") || way == "from another field")
 }
@@ -108,7 +125,7 @@ fn rt_false_report(field : String, code : String, way : String) -> Bool {
 fn rt_cases(want : Bool) -> Array[RmCase] {
   let types = [
     ("get", "() -> Bag", "nb"), ("mk", "() -> () -> Bag", "mk0"), ("each", "((Bag) -> Unit) -> Unit", "each0"),
-    ("take", "(() -> Bag) -> Unit", "take0"), ("turn", "(Bag) -> Bag", "turn0"),
+    ("take", "(() -> Bag) -> Unit", "take0"), ("opt", "(() -> Option[Bag]) -> Unit", "opt0"), ("turn", "(Bag) -> Bag", "turn0"),
   ]
   let out : Array[RmCase] = []
   for f in RT_FN {
@@ -331,7 +348,7 @@ let RT_HANDED : Array[String] = ["passed on", "passed on, twice", "passed on, by
 /// The functions `(functions, field, expression)`, each written outside the lock and brought into a
 /// guarded value in every way of `RT_OUT`, or only in those of `RT_HANDED`, or only in the others.
 fn rt_out_list(rows : Array[(String, String, String)], false_report~ : Bool = false, handed~ : Option[Bool] = None) -> Array[RmCase] {
-  let types = Map([("get", "() -> Bag"), ("mk", "() -> () -> Bag"), ("each", "((Bag) -> Unit) -> Unit"), ("take", "(() -> Bag) -> Unit"), ("turn", "(Bag) -> Bag")])
+  let types = Map([("get", "() -> Bag"), ("mk", "() -> () -> Bag"), ("each", "((Bag) -> Unit) -> Unit"), ("take", "(() -> Bag) -> Unit"), ("opt", "(() -> Option[Bag]) -> Unit"), ("turn", "(Bag) -> Bag")])
   let out : Array[RmCase] = []
   for r in rows {
     let ty = types.get(r.1).unwrap_or("")

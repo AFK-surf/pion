@@ -1,0 +1,487 @@
+///|
+// A method of a `dyn` value that runs under a lock, or makes what gets into one or to another thread. What it may do
+// there does not depend on which package has the types, which one calls it, and which one has the impl: none of them
+// knows all of it.
+
+///|
+/// The traits of a program: each has its own, so that its impl is judged by itself. `$` is the program's number.
+let DA_BASE : String =
+  #|pub trait T$ { fn take(self : Self, b : Bag) -> Unit; fn make(self : Self) -> Bag; fn cb(self : Self, f : () -> Bag) -> Unit; fn via(self : Self, d : dyn N$, b : Bag) -> Unit }
+  #|pub trait N$ { fn go(self : Self, b : Bag) -> Unit }
+  #|pub trait P$ { fn on(self : Self, d : dyn T$, b : Bag) -> Unit }
+
+///|
+let DA_BAG : String = "pub struct Bag { pub mut id : Int, pub kids : Array[Bag] }\npub fn nb() -> Bag { Bag::{ id: 0, kids: [] } }\n"
+
+///|
+/// What has the lock: `u$` runs the program. The guarded value is a `St$` named `v`, `@` the package with the traits.
+let DA_USER : String =
+  "pub struct St$ { pub mut b : @Bag, pub mut f : Option[(dyn @T$, @Bag) -> Unit], pub mut g : Option[(dyn @T$) -> @Bag], pub ds : Array[dyn @T$], pub es : Array[dyn @N$] } " +
+  "pub struct Z$ { pub n : Int } impl @T$ for Z$ { pub fn take(self : Z$, b : @Bag) -> Unit { b.id = self.n } pub fn make(self : Z$) -> @Bag { ignore(self); @nb() } " +
+  "pub fn cb(self : Z$, f : () -> @Bag) -> Unit { f().id = self.n } pub fn via(self : Z$, _d : dyn @N$, b : @Bag) -> Unit { b.id = self.n } } " +
+  "fn zz$() -> dyn @T$ { Z$::{ n: 1 } as dyn @T$ } fn own$(b : @Bag) -> Unit { let d = zz$(); d.take(b) } fn with$(b : @Bag, d~ : dyn @T$ = zz$()) -> Unit { d.take(b) } " +
+  "fn relay$(d : dyn @T$, b : @Bag) -> Unit { d.take(b) } fn made$(d : dyn @T$) -> @Bag { let b = d.make(); b } fn mine$() -> @Bag { let d = zz$(); d.make() } " +
+  "pub struct Q$ { pub n : Int } impl @P$ for Q$ { pub fn on(self : Q$, d : dyn @T$, b : @Bag) -> Unit { ignore(self); d.take(b) } } " +
+  "fn gen$[X : @P$ + Send](m : Mutex[St$], x : X) -> Unit { m.with_lock(fn(v) { x.on(v.ds[0], v.b) }) } " +
+  "pub fn u$(m : Mutex[St$]) -> Unit { ignore(m); CODE }\n"
+
+///|
+/// The impl.
+let DA_IMPL : String =
+  "pub struct X$ { pub n : Int } pub struct Y$ { pub n : Int } impl @T$ for X$ { pub fn take(self : X$, b : @Bag) -> Unit { ignore(self); TAKE } pub fn make(self : X$) -> @Bag { ignore(self); MAKE } " +
+  "pub fn cb(self : X$, f : () -> @Bag) -> Unit { ignore(self); let b = f(); TAKE } pub fn via(self : X$, d : dyn @N$, b : @Bag) -> Unit { ignore(self); d.go(b) } } " +
+  "impl @N$ for Y$ { pub fn go(self : Y$, b : @Bag) -> Unit { ignore(self); TAKE } }\n"
+
+///|
+/// A program: the code of the lock callback, or after `!` of all of `u$`, the bodies of the impl's `take` and `make`, and
+/// whether it is refused.
+struct DaRow { code : String, take : String, make : String, refused : Bool }
+
+///|
+/// Programs with an impl that has state for a `Bag`, or only for a number (`numbers`).
+fn da_rows(numbers : Bool) -> Array[DaRow] {
+  // What gets a `dyn` value may get any object, so for state its types show nothing.
+  let any_take = [
+    "v.ds[0].take(v.b)", "for k in v.b.kids { v.ds[0].take(k) }", "relay$(v.ds[0], v.b)", "v.ds[0].cb(fn() { v.b })", "v.ds[0].via(v.es[0], v.b)",
+    "!gen$(m, Q$::{ n: 1 })", "v.f = Some(relay$)", "v.f = Some(fn(_, b) { let d : dyn @T$ = Z$::{ n: 1 }; d.take(b) })",
+    "!ignore(Mutex::new(St$::{ b: @nb(), f: Some(fn(d, b) { d.take(b) }), g: None, ds: [], es: [] }))",
+  ]
+  let any_make = [
+    "v.b.kids.push(v.ds[0].make())", "v.b = made$(v.ds[0])", "let d : dyn @T$ = Z$::{ n: 1 }; v.b.kids.push(d.make())", "v.g = Some(made$)",
+    "!ignore(Mutex::new(St$::{ b: @nb(), f: None, g: Some(fn(d) { d.make() }), ds: [], es: [] }))",
+  ]
+  // The functions `own$`, `with$` and `mine$` get no such value: they make one, of the only impl that their package knows.
+  let own_take = ["own$(v.b)", "with$(v.b)", "v.f = Some(fn(_, b) { own$(b) })"]
+  let own_make = ["v.b.kids.push(mine$())"]
+  let rows : Array[DaRow] = []
+  let add = fn(codes : Array[String], takes : Array[String], makes : Array[String], refused : Bool) {
+    for code in codes { for take in takes { for make in makes { rows.push(DaRow::{ code, take, make, refused }) } } }
+  }
+  let (nothing, new) = (["ignore(b.id)"], ["@nb()"])
+  if numbers {
+    let (take, make) = (["TN.push(b.id)", "b.id = TN.length()"], ["TN.push(1); @nb()"])
+    add(any_take, take, new, true)
+    add(any_make, nothing, make, true)
+    add(own_take, take, new, false)
+    add(own_make, nothing, make, false)
+    add(any_take, nothing, new, false)
+    add(any_make, nothing, new, false)
+    // C gets a number, not the object. That counts for a call in the callback, not for a function that gets into the value.
+    let to_c = ["let n = b.id; keep(fn() { n })"]
+    add(["v.ds[0].take(v.b)", "own$(v.b)", "v.f = Some(fn(_, b) { own$(b) })"], to_c, new, true)
+    add(["v.f = Some(relay$)", "!ignore(Mutex::new(St$::{ b: @nb(), f: Some(fn(_, b) { own$(b) }), g: None, ds: [], es: [] }))"], to_c, new, false)
+  } else {
+    let (take, make) = (["TL.push(b)", "TL.extend(b.kids)", "b.kids.push(TL[0])", "stash(b)", "keep(fn() { b.id })"], ["TL[0]", "let c = @nb(); stash(c); c", "let c = @nb(); keep(fn() { c.id }); c"])
+    add(any_take, take, new, true)
+    add(any_make, nothing, make, true)
+    add(own_take, take, new, true)
+    add(own_make, nothing, make, true)
+    for use in ["let n = Mutex::new(move b); n.with_lock(fn(k) { k.id = 1 })", "let c : Channel[@Bag] = Channel::new(1); ignore(c.send(move b))"] {
+      add(["!let b = mine$(); " + use], nothing, make, true)
+    }
+    // The impl gets nothing that is guarded, and nothing that it has gets there, or to another thread.
+    add(["!m.with_lock(fn(v) { v.b.id = 1 }); zz$().take(@nb())", "!let b = zz$().make(); m.with_lock(fn(v) { v.b.id = b.id })", "v.b.id = 1; ignore(zz$())"], ["TL.push(b)"], ["TL[0]"], false)
+    add(["!let c : Channel[Int] = Channel::new(1); ignore(c.send(mine$().id))"], nothing, ["TL[0]"], false)
+  }
+  rows
+}
+
+///|
+/// What has the lock, the impls with their state, and the traits, as they are written where `up` is before the names of
+/// the package with the traits.
+fn da_parts(rows : Array[DaRow], numbers : Bool, up : String) -> (String, String, String) {
+  let (base, user, impls) = (StringBuilder(), StringBuilder(), StringBuilder())
+  base.write_string(DA_BAG)
+  impls.write_string(if numbers { "#thread_local let TN : Array[Int] = []\n" } else { "#thread_local let TL : Array[" + up + "Bag] = [] fn stash(b : " + up + "Bag) -> Unit { TL.push(b) }\n" })
+  impls.write_string("extern \"C\" fn keep(cb : () -> Int) -> Unit\n")
+  for i, r in rows {
+    let n = i.to_string()
+    let code = if r.code.starts_with("!") { r.code.slice(1, r.code.length()) } else { "m.with_lock(fn(v) { " + r.code + " })" }
+    base.write_string((DA_BASE + "\n").replace("$", n))
+    user.write_string(DA_USER.replace("CODE", code).replace("@", up).replace("$", n))
+    impls.write_string(DA_IMPL.replace("TAKE", r.take).replace("MAKE", r.make).replace("@", up).replace("$", n))
+  }
+  (user.to_string(), impls.to_string(), base.to_string())
+}
+
+///|
+/// The programs that are judged otherwise. `at` tells which one a report is about.
+fn da_judge(rows : Array[DaRow], ds : Array[Diagnostic], once~ : Bool = true, at : (Diagnostic) -> Int) -> String {
+  let told : Map[Int, Int] = Map([])
+  let out : Array[String] = []
+  for d in ds {
+    let i = at(d)
+    if i < 0 || i >= rows.length() || d.code != "E_NOT_SEND" { out.push("line \{d.line}: \{d.code} \{d.message}") } else { told.set(i, told.get(i).unwrap_or(0) + 1) }
+  }
+  for i, r in rows {
+    let n = told.get(i).unwrap_or(0)
+    if (n > 0) != r.refused || (once && n > 1) { out.push("\{n} reports: " + r.code + " | " + r.take + " | " + r.make) }
+  }
+  out.join("\n")
+}
+
+///|
+/// The program that a report names, by its trait, and by the type if the impl is in the package `imp`.
+fn da_named(d : Diagnostic) -> Int {
+  let from = d.message.index_of("`base::T") + 8
+  let mut to = from
+  while to < d.message.length() && d.message[to] >= 48 && d.message[to] <= 57 { to = to + 1 }
+  let n = d.message.slice(from, to)
+  if from < 8 || !(d.message.contains("the impl for `X" + n + "` in `imp` may") || d.message.contains(": this impl may")) { return -1 }
+  n.to_int().unwrap_or(-1)
+}
+
+///|
+test "asks of a `dyn` method: what an impl may do does not depend on the package that has it" {
+  for numbers in [false, true] {
+    let rows = da_rows(numbers)
+    let n = rows.length()
+    let (user, impls, base) = da_parts(rows, numbers, "")
+    let one = cu_check("app", [("app.pion", "#![allow_unsafe]\n" + user + base + impls)], [])
+    let bad = da_judge(rows, one.diagnostics, once=false, fn(d) { if d.line <= n + 1 { d.line - 2 } else { -1 } })
+    assert_true(bad == "", "one package:\n" + bad)
+    let (user, impls, _) = da_parts(rows, numbers, "base::")
+    let head = "import \"base\"\n"
+    let bc = cu_check("base", [("base.pion", base)], [])
+    let ic = cu_check("imp", [("imp.pion", "#![allow_unsafe]\n" + head + impls)], [cu_import(bc)])
+    for own in ["", "#thread_local let SEEN : Array[Int] = []\npub fn note(n : Int) -> Unit { SEEN.push(n) }\n"] {
+      let uc = cu_check("usr", [("usr.pion", head + user + own)], [cu_import(bc)])
+      for stub in [false, true] {
+        let pb = if stub { cu_stub(bc, []) } else { cu_import(bc) }
+        let see = fn(cr : CheckedPackage) -> ImportedPkg { if stub { cu_stub(cr, [pb]) } else { cu_import(cr) } }
+        let (pu, pi) = (see(uc), see(ic))
+        let mid = cu_check("mid", [("mid.pion", "import \"usr\"\npub fn run(m : Mutex[usr::St0]) -> Unit { usr::u0(m) }\n")], [pb, pu])
+        let pm = if stub { cu_stub(mid, [pb, pu]) } else { cu_import(mid) }
+        // The impls are in the package that uses the other one, or that only uses it through a third.
+        for by in [("usr", pu), ("mid", pm)] {
+          let (name, up) = by
+          let app = cu_check("app", [("app.pion", "#![allow_unsafe]\nimport \"" + name + "\"\n" + head + impls)], [pb, up])
+          let bad = da_judge(rows, app.diagnostics, fn(d) { if da_named(d) == d.line - 6 { d.line - 6 } else { -1 } })
+          assert_true(bad == "", "impls in app, over `\{name}`, stub \{stub}:\n" + bad)
+          // The package that brings both together has neither.
+          let app = cu_check("app", [("app.pion", "import \"" + name + "\"\nimport \"imp\"\n")], [pb, pi, up])
+          let bad = da_judge(rows, app.diagnostics, fn(d) { if d.line == 2 { da_named(d) } else { -1 } })
+          assert_true(bad == "", "impls aside, over `\{name}`, stub \{stub}:\n" + bad)
+        }
+      }
+    }
+    // The package with the lock has the types and the traits too.
+    let (user, _, _) = da_parts(rows, numbers, "")
+    let both = cu_check("base", [("base.pion", user + base)], [])
+    for up in [cu_import(both), cu_stub(both, [])] {
+      let app = cu_check("app", [("app.pion", "#![allow_unsafe]\n\n" + head + impls)], [up])
+      let bad = da_judge(rows, app.diagnostics, fn(d) { if da_named(d) == d.line - 6 { d.line - 6 } else { -1 } })
+      assert_true(bad == "", "impls in app, over the package with the traits:\n" + bad)
+    }
+  }
+}
+
+///|
+/// Types, and a package with a lock that runs a method of a `dyn` value there.
+let DA_SMALL : String =
+  #|pub trait T { fn take(self : Self, b : Bag) -> Unit; fn via(self : Self, d : dyn N, b : Bag) -> Unit; fn make(self : Self) -> Bag }
+  #|pub trait N { fn go(self : Self, b : Bag) -> Unit }
+  #|
+
+///|
+fn da_small(usr : String) -> (ImportedPkg, ImportedPkg) {
+  let base = cu_import(cu_check("base", [("base.pion", DA_BAG + DA_SMALL)], []))
+  let head = "import \"base\"\npub struct St { pub b : base::Bag, pub ds : Array[dyn base::T], pub es : Array[dyn base::N] }\n"
+  (base, cu_import(cu_check("usr", [("usr.pion", head + "pub fn u(m : Mutex[St]) -> Unit { m.with_lock(fn(v) { " + usr + " }) }\n")], [base])))
+}
+
+///|
+/// Impls of `base::T` and `base::N` for a type `X`, with state.
+fn da_impl(take~ : String = "b.id = self.n", via~ : String = "ignore((self, d, b.id))", make~ : String = "ignore(self); base::nb()") -> String {
+  "pub struct X { pub n : Int }\nimpl base::T for X {\n  pub fn take(self : X, b : base::Bag) -> Unit { " + take + " }\n  pub fn via(self : X, d : dyn base::N, b : base::Bag) -> Unit { " + via +
+    " }\n  pub fn make(self : X) -> base::Bag { " + make + " }\n}\n"
+}
+
+///|
+let DA_STATE : String = "#thread_local let TL : Array[base::Bag] = []\nfn stash(b : base::Bag) -> Unit { TL.push(b) }\n"
+
+///|
+test "asks of a `dyn` method: an impl that calls a `dyn` method of its own" {
+  let (base, usr) = da_small("v.ds[0].via(v.es[0], v.b)")
+  let head = "import \"base\"\n"
+  let run = head + da_impl(via="ignore(self); d.go(b)")
+  let go = fn(body : String) -> String { head + DA_STATE + "pub struct Y { pub n : Int }\nimpl base::N for Y { pub fn go(self : Y, b : base::Bag) -> Unit { " + body + " } }\n" }
+  for row in [("ignore(self); stash(b)", true), ("b.id = self.n", false)] {
+    let (body, bad) = row
+    // The first impl is in one package, and the second in another.
+    let first = cu_import(cu_check("one", [("one.pion", run)], [base]))
+    let two = cu_import(cu_check("two", [("two.pion", go(body))], [base]))
+    for how in [
+      ("second in app", "import \"usr\"\nimport \"one\"\n" + go(body), [base, usr, first], "the impl for `X` in `one` may share it with `#thread_local` state (via `one::X::via -> Y::go -> stash -> let TL`)", 2),
+      ("first in app", "import \"usr\"\nimport \"two\"\n" + run, [base, usr, two], "this impl may share it with `#thread_local` state (via `X::via -> dyn base::N::go`)", 7),
+      ("both aside", "import \"usr\"\nimport \"one\"\nimport \"two\"\n", [base, usr, first, two], "the impl for `X` in `one` may share it with `#thread_local` state (via `one::X::via -> ", 2),
+    ] {
+      let (name, src, deps, text, line) = how
+      let ds = cu_check("app", [("app.pion", src)], deps).diagnostics
+      let json = name + ": " + body + "\n" + check_result_to_json(ds)
+      assert_true(if bad { ds.length() == 1 && ds[0].line == line && ds[0].message.contains(text) } else { ds.length() == 0 }, json)
+    }
+  }
+}
+
+///|
+/// A package that has impls of its own, and gives a `Bag` to a method of a `dyn` value with `own`.
+fn da_own(imports : String, call : String) -> String {
+  "import \"base\"\n" + imports + "struct Z { n : Int }\nimpl base::N for Z { pub fn go(self : Z, b : base::Bag) -> Unit { b.id = self.n } }\n" + da_impl().replace("X", "Z").replace("pub struct Z { pub n : Int }\n", "") +
+    "fn gen[P : base::T](p : P, d : dyn base::N, b : base::Bag) -> Unit { p.via(d, b) }\n" +
+    "fn own(b : base::Bag) -> Unit { let d = Z::{ n: 1 } as dyn base::N; " + call + " }\nfn made() -> base::Bag { let d = Z::{ n: 1 } as dyn base::T; d.make() }\n"
+}
+
+///|
+test "asks of a `dyn` method: state that has nothing to do with it, on the way there, hides nothing" {
+  let base = cu_import(cu_check("base", [("base.pion", DA_BAG + DA_SMALL)], []))
+  let head = "import \"base\"\n"
+  for other in [
+    ("none", "", ""),
+    ("of the first method", "G.push(self.n); ", "let G : Array[Int] = []\n"),
+    ("of an impl that nothing names", "", "let G : Array[Int] = []\npub struct D { pub n : Int }\nimpl base::N for D { pub fn go(self : D, b : base::Bag) -> Unit { G.push(self.n); b.id = 1 } }\n"),
+  ] {
+    let (name, uses, state) = other
+    let one = cu_import(cu_check("one", [("one.pion", head + state + da_impl(via="ignore(self); " + uses + "d.go(b)"))], [base]))
+    for call in [
+      ("", "let t = Z::{ n: 1 } as dyn base::T; t.via(d, b)", "base::T::via", "X` in `one", 2),
+      ("import \"one\"\n", "one::X::{ n: 1 }.via(d, b)", "base::N::go", "Y` in `two", 3),
+      ("import \"one\"\n", "gen(one::X::{ n: 1 }, d, b)", "base::N::go", "Y` in `two", 3),
+    ] {
+      let (imports, code, method, who, line) = call
+      let usr = cu_check("usr", [("usr.pion", da_own(imports, code) + "pub fn u(m : Mutex[base::Bag]) -> Unit { m.with_lock(fn(b) { own(b) }) }\n")], if imports == "" { [base] } else { [base, one] })
+      for row in [("ignore(self); stash(b)", true), ("b.id = self.n", false)] {
+        let (body, bad) = row
+        let two = cu_import(cu_check("two", [("two.pion", head + DA_STATE + "pub struct Y { pub n : Int }\nimpl base::N for Y { pub fn go(self : Y, b : base::Bag) -> Unit { " + body + " } }\n")], [base]))
+        let ds = cu_check("app", [("app.pion", "import \"usr\"\nimport \"one\"\nimport \"two\"\n")], [base, one, two, cu_import(usr)]).diagnostics
+        let json = name + ": " + code + ": " + body + "\n" + check_result_to_json(ds)
+        assert_true(ds.length() == (if bad { 1 } else { 0 }), json)
+        if bad {
+          assert_true(ds[0].line == line && ds[0].message.starts_with("`usr` calls `" + method + "` of a `dyn` value, "), json)
+          assert_true(ds[0].message.contains(": the impl for `" + who + "` may share it with `#thread_local` state"), json)
+        }
+      }
+    }
+  }
+}
+
+///|
+test "asks of a `dyn` method: a lock or a thread in generic code of another package" {
+  let base = cu_import(cu_check("base", [("base.pion", DA_BAG + DA_SMALL)], []))
+  let locked = ", and what that gets or returns is guarded by a `Mutex` or goes to another thread: the impl for `"
+  let tl = "` in `two` may share it with `#thread_local` state"
+  for row in [
+    ("let m = Mutex::new(base::nb()); m.with_lock(fn(b) { p.take(b) })", "N::go", "Y", "TL.push(b)", locked, tl),
+    ("ignore(Mutex::new(fn(b : base::Bag) { p.take(b) }))", "N::go", "Y", "TL.push(b)", locked, tl),
+    ("let m = Mutex::new(base::nb()); m.with_lock(fn(b) { b.kids.push(p.make()) })", "T::make", "X", "TL[0]", locked, tl),
+    ("ignore(Mutex::new(fn() { p.make() }))", "T::make", "X", "TL[0]", locked, tl),
+    ("scope(w, fn(s : Scope) -> Unit { spawn(s, fn() -> Unit { p.take(base::nb()) }) })", "N::go", "Y", "G.push(b.id)", " on another thread: the impl for `", "` in `two` uses mutable top-level `two::G`"),
+  ] {
+    let (code, method, ty, body, what, state) = row
+    let run = "pub fn run[P : base::T + Send](w : World, p : P) -> Unit { ignore(w); " + code + " }\n"
+    let lib = cu_import(cu_check("lib", [("lib.pion", "import \"base\"\n" + run)], [base]))
+    // This one has no lock, and starts no thread. Its type for `P` calls a method of a `dyn` value that it makes.
+    let usr = da_own("import \"lib\"\n", "d.go(b)") + "pub fn u(w : World) -> Unit { lib::run(w, O::{ n: 1 }) }\n" +
+      da_impl(take="ignore(self); own(b)", make="ignore(self); made()").replace("X", "O")
+    let usr = cu_check("usr", [("usr.pion", usr)], [base, lib])
+    assert_true(usr.diagnostics.length() == 0, code + check_result_to_json(usr.diagnostics))
+    for bad in [true, false] {
+      let (go, make) = if !bad { ("b.id = self.n", "ignore(self); base::nb()") } else if ty == "Y" { ("ignore(self); " + body, "ignore(self); base::nb()") } else { ("b.id = self.n", "ignore(self); " + body) }
+      let impls = "import \"base\"\nlet G : Array[Int] = []\n" + DA_STATE + da_impl(make~) + "pub struct Y { pub n : Int }\nimpl base::N for Y { pub fn go(self : Y, b : base::Bag) -> Unit { " + go + " } }\n"
+      let two = cu_import(cu_check("two", [("two.pion", impls)], [base]))
+      let ds = cu_check("app", [("app.pion", "import \"usr\"\nimport \"two\"\n")], [base, lib, two, cu_import(usr)]).diagnostics
+      let json = code + ": " + go + " " + make + "\n" + check_result_to_json(ds)
+      assert_true(ds.length() == (if bad { 1 } else { 0 }), json)
+      if bad { assert_true(ds[0].line == 2 && ds[0].message.starts_with("`usr` calls `base::" + method + "` of a `dyn` value" + what + ty + state), json) }
+    }
+  }
+}
+
+///|
+test "asks of a `dyn` method: the report is at the impl, or where its package is imported, and says what to do" {
+  let asked = "` of a `dyn` value, and what that gets or returns is guarded by a `Mutex` or goes to another thread: "
+  let fix = "store only Send data in that state, or guard it with a `Mutex` too"
+  let c_fix = "read a Send value into an immutable local first (`let id = b.id`), and give C a closure that captures only that"
+  for row in [
+    ("v.ds[0].take(v.b)", da_impl(take="ignore(self); stash(b)"), "take", 6, "share it with `#thread_local` state", "X::take -> stash -> let TL", fix),
+    ("v.b.kids.push(v.ds[0].make())", da_impl(make="ignore(self); TL[0]"), "make", 8, "share it with `#thread_local` state", "X::make -> let TL", fix),
+    ("v.ds[0].take(v.b)", da_impl(take="ignore(self); keep(fn() { b.id })"), "take", 6, "share it with a C import taking a closure", "X::take -> keep", c_fix),
+  ] {
+    let (use, impls, method, line, what, chain, fix) = row
+    let (base, usr) = da_small(use)
+    let src = "#![allow_unsafe] import \"base\"\n" + DA_STATE + impls + "extern \"C\" fn keep(cb : () -> Int) -> Unit\n"
+    let imp = cu_import(cu_check("imp", [("imp.pion", src)], [base]))
+    let ds = cu_check("app", [("app.pion", src.replace("\"base\"", "\"base\" import \"usr\""))], [base, usr]).diagnostics
+    let json = check_result_to_json(ds)
+    assert_true(ds.length() == 1 && ds[0].code == "E_NOT_SEND" && ds[0].line == line && ds[0].fixit == fix, json)
+    pc_eq(ds[0].message, "`usr` calls `base::T::" + method + asked + "this impl may " + what + " (via `" + chain + "`)")
+    let ds = cu_check("app", [("a.pion", "import \"base\"\npub fn n() -> Int { base::nb().id }\n"), ("b.pion", "import \"usr\"\n\nimport \"imp\"\n")], [base, usr, imp]).diagnostics
+    let json = check_result_to_json(ds)
+    assert_true(ds.length() == 1 && ds[0].code == "E_NOT_SEND" && ds[0].file == "b.pion" && ds[0].line == 3 && ds[0].fixit == fix, json)
+    assert_true(ds[0].message.starts_with("`usr` calls `base::T::" + method + asked + "the impl for `X` in `imp` may " + what), json)
+  }
+}
+
+///|
+test "asks of a `dyn` method: an object that nothing can be put into" {
+  let base = cu_import(cu_check("base", [("base.pion", "pub struct Leaf { pub mut n : Int }\npub trait T { fn take(self : Self, l : Leaf) -> Unit; fn make(self : Self) -> Leaf }\n")], []))
+  let head = "#![allow_unsafe]\nimport \"base\"\n"
+  let own = "struct Z { n : Int } impl base::T for Z { pub fn take(self : Z, l : base::Leaf) -> Unit { l.n = self.n } pub fn make(self : Z) -> base::Leaf { base::Leaf::{ n: self.n } } }\n" +
+    "fn own(l : base::Leaf) -> Unit { let d = Z::{ n: 1 } as dyn base::T; d.take(l) }\nfn mine() -> base::Leaf { let d = Z::{ n: 1 } as dyn base::T; d.make() }\n"
+  for row in [
+    ("take", "Mutex::new(own)", "(base::Leaf) -> Unit"),
+    ("take", "Mutex::new(fn(l : base::Leaf) { own(l) })", "(base::Leaf) -> Unit"),
+    ("take", "let f = fn(l : base::Leaf) { own(l) }; Mutex::new(move f)", "(base::Leaf) -> Unit"),
+    ("take", "let m = Mutex::new(base::Leaf::{ n: 1 }); m.with_lock(fn(l) { own(l) }); m", "base::Leaf"),
+    ("make", "Mutex::new(mine)", "() -> base::Leaf"),
+    ("make", "let a = Mutex::new(1); a.set(2); let l = mine(); Mutex::new(move l)", "base::Leaf"),
+  ] {
+    let (method, code, ty) = row
+    let usr = cu_import(cu_check("usr", [("usr.pion", head + own + "pub fn u() -> Mutex[" + ty + "] { " + code + " }\n")], [base]))
+    let does = if method == "take" {
+      [("TL.push(l)", true), ("keep(fn() { l.n })", true), ("TN.push(l.n)", false), ("l.n = TN.length()", false)]
+    } else {
+      [("TL[0]", true), ("let l = base::Leaf::{ n: 1 }; keep(fn() { l.n }); l", true), ("TN.push(1); base::Leaf::{ n: TN.length() }", false)]
+    }
+    for d in does {
+      let (body, bad) = d
+      let (take, make) = if method == "take" { (body, "base::Leaf::{ n: self.n }") } else { ("l.n = self.n", body) }
+      let state = if body.contains("TL") { "TL : Array[base::Leaf]" } else { "TN : Array[Int]" }
+      let impls = "#thread_local let " + state + " = []\nextern \"C\" fn keep(cb : () -> Int) -> Unit\npub struct X { pub n : Int }\nimpl base::T for X { pub fn take(self : X, l : base::Leaf) -> Unit { ignore(self); " + take +
+        " } pub fn make(self : X) -> base::Leaf { ignore(self); " + make + " } }\n"
+      let ds = cu_check("app", [("app.pion", head + "import \"usr\"\n" + impls)], [base, usr]).diagnostics
+      assert_true(if bad { ds.length() == 1 && ds[0].code == "E_NOT_SEND" && ds[0].line == 7 } else { ds.length() == 0 }, code + " | " + body + "\n" + check_result_to_json(ds))
+    }
+  }
+}
+
+///|
+test "asks of a `dyn` method: a package that has an impl itself" {
+  let base = cu_import(cu_check("base", [("base.pion", DA_BAG + DA_SMALL)], []))
+  let leaks = "import \"base\"\n" + DA_STATE + da_impl(take="ignore(self); stash(b)")
+  // One that uses state, none of which can hold what it gets. The impl of another package is still asked.
+  let own = "import \"base\"\nstruct C { mut n : Int }\nlet G : C = C::{ n: 0 }\n" + da_impl(take="G.n = G.n + 1; b.id = self.n") +
+    "fn own(b : base::Bag) -> Unit { let d = X::{ n: 1 } as dyn base::T; d.take(b) }\npub fn u(m : Mutex[base::Bag]) -> Unit { m.with_lock(fn(b) { own(b) }) }\n"
+  let usr = cu_import(cu_check("usr", [("usr.pion", own)], [base]))
+  let ds = cu_check("app", [("app.pion", leaks.replace("import \"base\"\n", "import \"base\" import \"usr\"\n"))], [base, usr]).diagnostics
+  assert_true(ds.length() == 1 && ds[0].code == "E_NOT_SEND" && ds[0].line == 6, check_result_to_json(ds))
+  // One that a package knows is judged there, once.
+  let imp = cu_import(cu_check("imp", [("imp.pion", leaks)], [base]))
+  let code = "pub struct St { pub b : base::Bag, pub ds : Array[dyn base::T] }\npub fn u(m : Mutex[St]) -> Unit { m.with_lock(fn(v) { v.ds[0].take(v.b) }) }\n"
+  let usr = cu_check("usr", [("usr.pion", "import \"base\"\nimport \"imp\"\n" + code)], [base, imp])
+  assert_true(usr.diagnostics.length() == 1 && usr.diagnostics[0].code == "E_NOT_SEND" && usr.diagnostics[0].line == 4, check_result_to_json(usr.diagnostics))
+  let ds = cu_check("app", [("app.pion", "import \"usr\"\nimport \"imp\"\n")], [base, imp, ImportedPkg::{ name: "usr", tc: usr.tc }]).diagnostics
+  assert_true(ds.length() == 0, check_result_to_json(ds))
+}
+
+///|
+test "asks of a `dyn` method: what the interface of a package says" {
+  let base = cu_import(cu_check("base", [("base.pion", DA_BAG + DA_SMALL)], []))
+  let head = "#![allow_unsafe]\nimport \"base\"\npub struct St { pub b : base::Bag, pub ds : Array[dyn base::T] }\n" + da_impl() +
+    "fn own(b : base::Bag, n : Int) -> Unit { let d = X::{ n } as dyn base::T; d.take(b) }\nfn there() -> Unit { own(base::nb(), 1) }\n"
+  let said = StringBuilder()
+  for row in [
+    ("under a lock", "pub fn u(m : Mutex[St]) -> Unit { m.with_lock(fn(v) { v.ds[0].take(v.b) }) }"),
+    ("function under a lock", "pub fn u(m : Mutex[base::Bag]) -> Unit { m.with_lock(fn(b) { own(b, b.id) }) }"),
+    ("function in the value", "pub fn u() -> Mutex[(base::Bag) -> Unit] { Mutex::new(fn(b : base::Bag) { own(b, b.id) }) }"),
+    ("another thread", "#any_thread\nextern \"C\" fn on_any() -> Unit { there() }"),
+    ("generic code, then a value", da_impl(take="own(b, self.n)").replace("X", "O") + "fn run[P : base::T + Send](p : P) -> Unit { ignore(Mutex::new(fn(b : base::Bag) { p.take(b) })) }\n" +
+      "fn made() -> base::Bag { let d = X::{ n: 1 } as dyn base::T; d.make() }\npub fn u() -> Unit { run(O::{ n: 1 }); let b = made(); ignore(Mutex::new(move b)) }"),
+    ("neither", "pub fn u(m : Mutex[Int]) -> Unit { m.with_lock(fn(n) { ignore(n) }); there() }"),
+  ] {
+    let (name, code) = row
+    let cr = cu_check("usr", [("usr.pion", head + code + "\n")], [base])
+    assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+    said.write_string("\n" + name + ":")
+    for l in emit_pion_stub_ex_tc(cr.pkg, cr.tc, "", "").split("\n") { if l.starts_with(MUT_GLOBAL_MARK) { said.write_string("\n" + l.slice(MUT_GLOBAL_MARK.length(), l.length())) } }
+  }
+  let want =
+    #|
+    #|under a lock:
+    #|dyn_ask:base::T::take|i|P1:?
+    #|dyn_ask:base::T::take|i|S9:base::Bag0:
+    #|dyn_ask:base::T::take|t|P1:?
+    #|dyn_ask:base::T::take|t|S9:base::Bag0:
+    #|dyn_dep:f:u->base::T::take
+    #|function under a lock:
+    #|dyn_ask:base::T::take|i|S9:base::Bag0:
+    #|dyn_ask:base::T::take|t|S9:base::Bag0:
+    #|dyn_dep:f:u->base::T::take
+    #|function in the value:
+    #|dyn_ask:base::T::take|f|S9:base::Bag0:
+    #|dyn_ask:base::T::take|i|S9:base::Bag0:
+    #|dyn_ask:base::T::take|r|
+    #|dyn_dep:f:u->base::T::take
+    #|another thread:
+    #|dyn_ask:base::T::take|r|
+    #|generic code, then a value:
+    #|dyn_ask:base::T::make|g|S9:base::Bag0:
+    #|dyn_ask:base::T::make|r|
+    #|dyn_ask:base::T::take|f|P1:?
+    #|dyn_ask:base::T::take|g|P1:?
+    #|dyn_ask:base::T::take|r|
+    #|dyn_dep:f:u->base::T::make
+    #|dyn_dep:f:u->base::T::take
+    #|dyn_dep:i:O::take->base::T::take
+    #|dyn_dep:it:base::T|O|take->base::T::take
+    #|neither:
+    #|dyn_dep:f:u->base::T::take
+  pc_eq(said.to_string(), want)
+}
+
+///|
+test "asks of a `dyn` method: one that runs on another thread uses no state of a single one" {
+  let base = cu_import(cu_check("base", [("base.pion", DA_BAG + DA_SMALL)], []))
+  let head = "#![allow_unsafe]\nimport \"base\"\n"
+  let there = "struct Z { n : Int } impl base::T for Z { pub fn take(self : Z, b : base::Bag) -> Unit { b.id = self.n } pub fn via(self : Z, _d : dyn base::N, b : base::Bag) -> Unit { b.id = self.n } " +
+    "pub fn make(self : Z) -> base::Bag { ignore(self); base::nb() } } fn there() -> Unit { let d = Z::{ n: 1 } as dyn base::T; d.take(base::nb()) }\n"
+  for row in [
+    ("pub fn u(w : World) -> Unit { scope(w, fn(s : Scope) -> Unit { spawn(s, fn() -> Unit { there() }) }) }\n", true),
+    ("pub fn u(w : World) -> Unit { scope(w, fn(s : Scope) -> Unit { spawn(s, there) }) }\n", true),
+    ("pub fn u() -> Mutex[() -> Unit] { Mutex::new(fn() { there() }) }\n", true),
+    ("#any_thread\nextern \"C\" fn on_any() -> Unit { there() }\n", true),
+    ("pub fn u() -> Unit { there() }\n", false),
+    ("pub fn u(w : World) -> Unit { scope(w, fn(s : Scope) -> Unit { spawn(s, fn() -> Unit { () }); there() }) }\n", false),
+  ] {
+    let (code, bad) = row
+    let usr = cu_check("usr", [("usr.pion", head + there + code)], [base])
+    for state in [("let G : C = C::{ n: 0 }\n", "G.n = G.n + 1", bad), ("#thread_local let G : C = C::{ n: 0 }\n", "G.n = G.n + 1", false), ("let G : Mutex[Int] = Mutex::new(0)\n", "G.update(fn(n) { n + 1 })", false)] {
+      let (lets, does, bad) = state
+      let impls = "struct C { mut n : Int } " + lets + da_impl(take="ignore((self, b.id)); " + does)
+      let one = cu_check("app", [("app.pion", head + there + code + impls)], [base])
+      assert_true((one.diagnostics.length() > 0) == bad, code + lets + check_result_to_json(one.diagnostics))
+      let imp = cu_import(cu_check("imp", [("imp.pion", head + impls)], [base]))
+      for up in [cu_import(usr), cu_stub(usr, [base])] {
+        for how in [("impl in app", head + "import \"usr\"\n" + impls, [base, up], "this impl", 7), ("impl aside", "import \"usr\"\nimport \"imp\"\n", [base, up, imp], "the impl for `X` in `imp`", 2)] {
+          let (name, src, deps, who, line) = how
+          let ds = cu_check("app", [("app.pion", src)], deps).diagnostics
+          let json = name + ": " + code + lets + check_result_to_json(ds)
+          assert_true(ds.length() == (if bad { 1 } else { 0 }), json)
+          if bad {
+            assert_true(ds[0].code == "E_NOT_SEND" && ds[0].line == line, json)
+            assert_true(ds[0].message.starts_with("`usr` calls `base::T::take` of a `dyn` value on another thread: " + who + " uses mutable top-level"), json)
+          }
+        }
+      }
+    }
+  }
+}
+
+///|
+test "asks of a `dyn` method: an impl in a file that is not checked again" {
+  let (base, usr) = da_small("v.ds[0].take(v.b)")
+  let web = [
+    "import \"base\"\nimport \"usr\"\n" + da_impl(take="ignore(self); seen(b)") + "pub fn run(m : Mutex[usr::St]) -> Unit { usr::u(m) }\n",
+    "import \"base\"\n#thread_local let TL : Array[base::Bag] = []\npub fn seen(b : base::Bag) -> Unit { b.id = 1 }\npub fn beside() -> Int { TL.length() }\n",
+  ]
+  let imports = [base, usr]
+  let was = pc_whole(web, imports)
+  pc_eq(was.json, PC_CLEAN)
+  for e in [("{ b.id = 1 }", "{ TL.push(b) }", true), ("{ b.id = 1 }", "{ b.id = 2 }", false), ("{ TL.length() }", "{ TL.length() + 1 }", false)] {
+    let (from, to, bad) = e
+    let after = pc_with(web, from, to)
+    let want = pc_whole(after, imports)
+    assert_true((want.json != PC_CLEAN) == bad, to + want.json)
+    pc_eq(to + pc_edit(web, after, imports, was.rows, want), to + (if bad { "all" } else { "some" }))
+  }
+}

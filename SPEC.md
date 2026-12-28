@@ -153,7 +153,9 @@ This spec is the **single source of truth** shared by `runtime/`, `vendor/qbe/`,
      - **Mutable top-level `!Send` globals across threads**: accessing a mutable or escaping `!Send` top-level `let` binding from `spawn` — whether directly,
        through a helper function/method/trait `impl` (including custom `Eq` `==`/`!=` and omitted default-parameter expressions), via a top-level function value (`spawn(s, work)`),
        via a local or top-level closure (even with `move`), or across packages (persisted in `.pionsig` and `.pionstub` via `// @pion-mut-global <key>`) — or shipping a `!Send` value/closure retaining such access over `Channel::send` or `Mutex::new`,
-       is a compile-time error (`E_NOT_SEND`). Single-threaded code, `Send` top-level bindings (`Mutex`, `AtomicInt`, `Channel`, `ImmArray`/`ImmBytes`, scalars/immutable structs),
+       is a compile-time error (`E_NOT_SEND`).
+       Where such code calls a method of a `dyn` value, every impl of the trait counts, also one in a package that the calling one does not know: the report is then at the impl, or at the import of its package.
+       Single-threaded code, `Send` top-level bindings (`Mutex`, `AtomicInt`, `Channel`, `ImmArray`/`ImmBytes`, scalars/immutable structs),
        and private top-level `Array[T]` / `FixedArray[T]` / `Bytes` lookup tables with `Send` element types whose every reference in the package is strictly read-only remain permitted.
        Naming a private `let` of another package is `E_PRIVATE_SYMBOL` alone, never `E_NOT_SEND` as well, whatever the binding holds.
        A method call on such a table counts as read-only only when resolved to a read-only sequence builtin.
@@ -1349,6 +1351,7 @@ bench "bench name" {
         A function that gets into the guarded value, by itself or in an object, must not reach an object outside the lock: neither one that it captured, nor mutable top-level or `#thread_local` state.
         Later callbacks call it, so what it returns counts as part of the guarded value and must not be held outside the lock as well: `v.make = fn() { let b = new_bag(); LAST.push(b); b }` is rejected.
         A function that it is given counts as holding part of the guarded value: calling it is legal, and keeping it outside is not.
+        What the given function returns is part of the guarded value as well, so nothing from outside may be stored there: `v.fill = fn(f) { f().kids.push(KEPT[0]) }` is rejected.
         A part of one mutex's value cannot be stored into another's.
       - *Calls*: a named function or method may receive guarded values.
         The call counts as storing any object that its arguments reach in any other one that they reach, whenever their types allow it: the receiver has a mutable slot (a container element, a `mut` field, or the variable itself for a `mut` argument) of a non-`Send` type that also occurs in the stored object's type.
@@ -1372,6 +1375,9 @@ bench "bench name" {
         Neither is asked of a call that is proved to return a fresh value, about its result.
         The same goes for a `dyn Trait` method, for what a call returns after it was given such a result (`id(shared()).m = v`), and for a function that is given a container of it.
         For a trait method of a type parameter all this is checked where the generic function is used with a concrete type; for what the method returns or passes on, any such state counts.
+        For a method of a `dyn` value it is checked for every impl of the trait, whichever packages have the call and the impl.
+        A package exports what it asks of such a method (`// @pion-mut-global dyn_ask:<trait>::<method>|<question>|<type>`), also for a function that gets into a guarded value, and for a method that makes an object for `Mutex::new`, `Channel::send` or `spawn`.
+        A package that has an impl which the asking one does not know, or that imports both, checks that impl, and reports it at the method of the impl or at the import.
         What a function value returns counts as outside the lock, and so does any object it was given, from that call on, unless the function is a closure written inside the callback.
       - *Closures*: a closure that captures a guarded value may be called or passed to a named function, but not stored outside, returned or spawned.
         What a parameter of a closure refers to counts as outside the lock, whatever its type: `o.with(fn(b) { b.m = v })` is rejected like `o.m = v`.
@@ -1735,6 +1741,7 @@ bench "bench name" {
   The call passes over a variable of another type, here and in every check of what it runs: `let size = size(x); size(y)` calls the function twice.
   Read as a value, `f` and `pkg::f` are the variable or top-level `let` of that name before the function, and either comes before the `None` of the language.
   The call `pkg::f(x)` runs the function before the `let`.
+  A built-in function of a path, `Option::Some`, `Result::Ok` and `Result::Err` can only be called: with a package that is imported as `Bytes`, the value `Bytes::new` is the function `new` of that package.
   In a call `Q::m(x)`, a type parameter named `Q` comes before everything else.
   Then come a built-in function of that path (`Array::make`), a variant of an enum `Q`, what the package imported as `Q` declares, a function `fn Q::m` or a static method of an `impl` for `Q`, and last the method `m` of a trait `Q`.
   A type or an import that is named `Strong` or `Weak` comes before the built-in `Strong::new` and `Weak::empty`.

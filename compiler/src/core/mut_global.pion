@@ -1631,11 +1631,16 @@ struct MgTaint {
   /// For such a part: whether something in a value of one of the types can get into one of another, or
   /// be in what a variable of one of the second is. All of it may.
   mut mixes : Bool
+  /// Gets each name that is looked up, to export what is asked there (`mg_export_dyn_asks`).
+  mut heard : Option[(String) -> Unit]
+  /// Whether something is looked at that gets into a `Mutex` or to another thread (`mg_find_later`,
+  /// `mg_report_own`).
+  mut later : Bool
 }
 
 ///|
 fn mg_taint(kind : String, tls_only~ : Bool = false, in_c~ : Bool = false, origins~ : Map[String, String] = Map([])) -> MgTaint {
-  MgTaint::{ kind, origins, via: Map([]), tls_only, in_c, holding: fn(_tys : Array[Ty], _places : Array[Ty]) -> MgTaint { mg_taint("") }, mixes: true }
+  MgTaint::{ kind, origins, via: Map([]), tls_only, in_c, holding: fn(_tys : Array[Ty], _places : Array[Ty]) -> MgTaint { mg_taint("") }, mixes: true, heard: None, later: false }
 }
 
 ///|
@@ -1646,6 +1651,7 @@ fn mg_find_first_tainted_edge(
   tainted : MgTaint,
   sp : Span,
 ) -> Option[(String, Span)] {
+  if tainted.heard is Some(hear) { for e in edges { hear(e) } }
   let mut i = 0
   while i < edges.length() {
     if tainted.origins.contains(edges[i]) {
@@ -2445,7 +2451,7 @@ fn mg_find_symbol(
   key : String,
   sp : Span,
 ) -> Option[(String, Span)] {
-  if tainted.origins.contains(key) { Some((key, sp)) } else { None }
+  mg_find_first_tainted_edge([key], tainted, sp)
 }
 
 ///|
@@ -3578,7 +3584,9 @@ fn mg_find_later(
 ) -> Option[(String, Span)] {
   if !tainted.tls_only { return None }
   tl.into_lock = into
+  tainted.later = true
   let hit = mg_find_taint_in_expr(tc, e, sh, tainted, tl, false)
+  tainted.later = false
   tl.into_lock = 0
   hit
 }
@@ -4463,7 +4471,7 @@ fn mg_export_holds(tc : TypeChecker, names : Array[String]) -> Unit {
 /// A conditional export: by itself it taints nothing.
 fn mg_is_dep_export(k : String) -> Bool {
   starts_with_str(k, "dyn_dep:") || starts_with_str(k, "tp_dep:") || starts_with_str(k, "sp_dep:") ||
-    starts_with_str(k, "mv_dep:") || starts_with_str(k, "lk_dep:")
+    starts_with_str(k, "mv_dep:") || starts_with_str(k, "lk_dep:") || starts_with_str(k, "dyn_ask:")
 }
 
 ///|
@@ -4477,11 +4485,7 @@ fn mg_given_parts(tc : TypeChecker, st : RegionState, t : Ty) -> RegParts {
 /// Whether the top-level state behind a taint root can keep a value of type `t`, or, to `take`
 /// something from there, has what can be in one (`MgAskGive`) or be put in one. Unknown state can.
 fn mg_seed_may_hold(tc : TypeChecker, st : RegionState, key : String, t : Ty, kind : MgLockAskKind) -> Bool {
-  let into = match kind {
-    MgAskTake => reg_takes(tc, st, t)
-    MgAskGive => mg_given_parts(tc, st, t)
-    _ => reg_parts(tc, st, t)
-  }
+  let into = mg_asked_parts(tc, st, t, kind)
   let take = kind is MgAskTake || kind is MgAskGive
   if !into.opaque && into.ids.length() == 0 { return false }
   let meets = fn(ct : Ty) -> Bool {
@@ -4731,6 +4735,8 @@ fn tc_check_mut_globals_concurrency(
   let mv_obligs : Map[String, Array[String]] = Map([])
   // The same for what a generic fn passes part of a guarded value to.
   let lk_obligs : Map[String, Array[String]] = Map([])
+  // What packages used here ask of a trait method of a `dyn` value, each after the package's name.
+  let dyn_asks : Map[String, Array[String]] = Map([])
   let seed_work : Array[String] = []
   let mg_keys = mut_globals.keys()
   sig_sort_strs_fast(mg_keys)
@@ -4763,6 +4769,9 @@ fn tc_check_mut_globals_concurrency(
               }
               imported_dyn_edges.push((rhs_dmk, lhs_key))
             }
+          } else if starts_with_str(ek, "dyn_ask:") {
+            let (m, ask) = mg_split_pipe(slice_str(ek, 8, ek.length()))
+            mg_rev_edge_add(dyn_asks, mg_canon_dyn_tail(ip.name, m), ip.name + "|" + ask)
           } else if starts_with_str(ek, "cb:") {
             let (mask, symbol) = mg_split_first_colon(slice_str(ek, 3, ek.length()))
             for k in ["ext:" + ip.name + ":" + symbol, "data:ext:" + ip.name + ":" + symbol] {
@@ -5425,11 +5434,28 @@ fn tc_check_mut_globals_concurrency(
     roots.push(callbacks)
   }
   for key in c_work { if pub_nodes.contains(key) { tc.mut_global_exports.set("c_has:" + key, "") } }
+  // Not every C import that takes a closure, when a function in a guarded value asks (`f`).
+  let reach = fn(key : String, tag : String, t : Ty, kind : MgLockAskKind) -> Option[(String, Map[String, String])] {
+    if tag == "r" { return match paths.origins.get(key) { Some(origin) => Some((origin, paths.via)); None => None } }
+    match mg_lock_escape(tc, key, [t], if tag == "t" { roots } else { globals }, rev_edges, impl_by_key, method_by_key, pub_nodes, kind) {
+      Some((_, origin, via)) => Some((origin, via))
+      None => None
+    }
+  }
+  for m in dyn_asks.keys() {
+    let mut any = false
+    for from in [paths, tls_paths, c_paths, callbacks] { any = any || from.origins.contains("dyn_m:" + m) }
+    if !any { dyn_asks.remove(m) }
+  }
+  if dyn_asks.length() > 0 { mg_check_dyn_asks(pkg, tc, check_file, dyn_asks, impl_by_key.keys(), reach) }
+  // What is asked of the calls under a lock, by node, for impls that other packages have (`dyn_ask:`).
+  let under : Array[(String, MgLockAskKind, Ty)] = []
   let told = tc.diagnostics.length()
   for i in 0..lock_calls.length() {
     let call = lock_calls[i]
     let key = "lock:" + i.to_string()
     for ask in call.asks {
+      under.push((key, ask.kind, ask.ty))
       if call.said && !(ask.kind is MgAskResult) { continue }
       let sources = if !(ask.kind is MgAskKeep) { globals } else if callbacks.origins.contains(key) && mg_callback_reads(tc, callbacks, call.call, ask.arg) { own_state } else { roots }
       match mg_lock_escape(tc, key, [ask.ty], sources, rev_edges, impl_by_key, method_by_key, pub_nodes, ask.kind) {
@@ -5459,6 +5485,7 @@ fn tc_check_mut_globals_concurrency(
         lk_seen.set(own, true)
         let (tys, places) = mg_oblig_param_tys(tc, tm, targ)
         for ask in [MgAskKeep, MgAskTake, MgAskGive] {
+          for t in if ask is MgAskGive { places } else { tys } { under.push((e, ask, t)) }
           match mg_lock_escape(tc, e, if ask is MgAskGive { places } else { tys }, if ask is MgAskKeep { roots } else { globals }, rev_edges, impl_by_key, method_by_key, pub_nodes, ask) {
             Some((_, origin, via)) => {
               lk_paths.origins.set("l" + mg_ask_tag(ask) + ":" + own, origin)
@@ -5495,120 +5522,19 @@ fn tc_check_mut_globals_concurrency(
   for key in tls_work { if starts_with_str(key, "c:") { own.push(slice_str(key, 2, key.length())) } }
   mg_export_holds(tc, own)
 
-  // Export conditional `dyn_dep:<pub_node>-><trait>::<method>` obligations for
-  // untainted dynamic trait calls so downstream packages implementing the trait
-  // with mutable global effects propagate taint through upstream library callers.
-  let ddr_keys = dyn_dep_roots.keys()
-  let mut dri = 0
-  while dri < ddr_keys.length() {
-    let dmk = ddr_keys[dri]
-    if !tainted.contains(dmk) {
-      let tail = slice_str(dmk, 6, dmk.length())
-      let seen : Map[String, Bool] = Map([(dmk, true)])
-      let dyn_pub_nodes : Map[String, Bool] = Map([])
-      let q : Array[String] = [dmk]
-      let mut qi = 0
-      while qi < q.length() {
-        let cur = q[qi]
-        qi = qi + 1
-        if starts_with_str(cur, "ext:") {
-          let (ext_pkg, ext_ek) = mg_split_first_colon(slice_str(cur, 4, cur.length()))
-          if ext_pkg.length() > 0 && starts_with_str(ext_ek, "i:") {
-            let etail = slice_str(ext_ek, 2, ext_ek.length())
-            let (ty_part, m_part) = mg_split_first_qual(etail)
-            if ty_part.length() > 0 {
-              let tk = "ext_impl_ty:" + ext_pkg + ":" + ty_part
-              if !seen.contains(tk) {
-                seen.set(tk, true)
-                q.push(tk)
-              }
-            }
-            if m_part.length() > 0 {
-              let mk = "mname:" + m_part
-              if !seen.contains(mk) {
-                seen.set(mk, true)
-                q.push(mk)
-              }
-            }
-          } else if ext_pkg.length() > 0 && starts_with_str(ext_ek, "m:") {
-            let etail = slice_str(ext_ek, 2, ext_ek.length())
-            let (_, m_part) = mg_split_first_qual(etail)
-            if m_part.length() > 0 {
-              let mk = "mname:" + m_part
-              if !seen.contains(mk) {
-                seen.set(mk, true)
-                q.push(mk)
-              }
-            }
-          }
-        }
-        match impl_by_key.get(cur) {
-          Some((ctarget, ctrait, mname)) => {
-            let ik = "i:" + ctarget + "::" + mname
-            dyn_pub_nodes.set(ik, true)
-            if !seen.contains(ik) {
-              seen.set(ik, true)
-              q.push(ik)
-            }
-            let itk = "impl_ty:" + ctarget
-            if !seen.contains(itk) {
-              seen.set(itk, true)
-              q.push(itk)
-            }
-            let mnk = "mname:" + mname
-            if !seen.contains(mnk) {
-              seen.set(mnk, true)
-              q.push(mnk)
-            }
-            if ctrait.length() > 0 && ctrait != "@builtin:Eq" {
-              let next_dmk = "dyn_m:" + ctrait + "::" + mname
-              dyn_pub_nodes.set(next_dmk, true)
-              if !seen.contains(next_dmk) {
-                seen.set(next_dmk, true)
-                q.push(next_dmk)
-              }
-            }
-          }
-          None => ()
-        }
-        match method_by_key.get(cur) {
-          Some(mname) => {
-            let mnk = "mname:" + mname
-            if !seen.contains(mnk) {
-              seen.set(mnk, true)
-              q.push(mnk)
-            }
-          }
-          None => ()
-        }
-        match rev_edges.get(cur) {
-          Some(callers) => {
-            let mut ci = 0
-            while ci < callers.length() {
-              let caller = callers[ci]
-              if !seen.contains(caller) {
-                seen.set(caller, true)
-                q.push(caller)
-              }
-              ci = ci + 1
-            }
-          }
-          None => ()
-        }
-      }
-      let sks = seen.keys()
-      let mut si = 0
-      while si < sks.length() {
-        let sk = sks[si]
-        if sk != dmk &&
-        !tainted.contains(sk) &&
-        (pub_nodes.contains(sk) || dyn_pub_nodes.contains(sk)) {
-          tc.mut_global_exports.set("dyn_dep:" + sk + "->" + tail, "")
-        }
-        si = si + 1
-      }
+  // Export conditional `dyn_dep:<pub_node>-><trait>::<method>` obligations for dynamic trait calls, so that
+  // what an impl in a downstream package reaches is known of the callers in here. Also of those that reach
+  // other state already: whether that matters depends on the type that is asked about.
+  let leads : Array[(String, Map[String, String])] = []
+  for dmk in dyn_dep_roots.keys() {
+    let tail = slice_str(dmk, 6, dmk.length())
+    let from = mg_taint("", origins=Map([(dmk, "")]))
+    let dyn_pub_nodes : Map[String, Bool] = Map([])
+    mg_propagate_origins(from, [dmk], rev_edges, impl_by_key, method_by_key, dyn_pub_nodes)
+    leads.push((tail, from.origins))
+    for sk in from.origins.keys() {
+      if sk != dmk && (pub_nodes.contains(sk) || dyn_pub_nodes.contains(sk)) { tc.mut_global_exports.set("dyn_dep:" + sk + "->" + tail, "") }
     }
-    dri = dri + 1
   }
 
   // Decls instantiating a generic fn whose own `spawn` needs something of
@@ -5632,6 +5558,7 @@ fn tc_check_mut_globals_concurrency(
     }
   }
   if sp_callers.length() > 0 { mg_mark_boundary_decls(pkg, tc, check_file, sp_callers, edges_out is Some(_)) }
+  if leads.length() > 0 { mg_export_dyn_asks(pkg, tc, check_file, leads, under) }
   fi = 0
   while fi < pkg.files.length() {
     let unchecked_file = fi < check_file.length() && !check_file[fi]
@@ -6054,10 +5981,10 @@ fn mg_report_own(tc : TypeChecker, name : String, own : Array[String], sp : Span
     }
     return
   }
-  match mg_find_first_tainted_edge(own, tainted, sp) {
-    Some((key, hsp)) => mg_report_tainted_key(tc, hsp, tainted, key, "a thread boundary in `" + name + "` (`spawn` / `Channel::send` / `Mutex`), instantiated here")
-    None => ()
-  }
+  tainted.later = true
+  let hit = mg_find_first_tainted_edge(own, tainted, sp)
+  tainted.later = false
+  if hit is Some((key, hsp)) { mg_report_tainted_key(tc, hsp, tainted, key, "a thread boundary in `" + name + "` (`spawn` / `Channel::send` / `Mutex`), instantiated here") }
 }
 
 ///|

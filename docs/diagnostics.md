@@ -381,6 +381,13 @@ Mutex: a bare `m.lock()` on a `Mutex[T]` whose `T` is `!Send` (a mutable referen
   An object that the function made itself counts as given to it once it is in a variable (`let c = new_bag(); SEEN.push(c)`): write `SEEN.push(new_bag())`, or let a function that gets only `Send` data make the object and keep it (`fn keep_new(id : Int) -> Unit { let c = new_bag(); c.id = id; SEEN.push(c) }`).
   Where the report points at a comparison (`==`, `!=`, `contains`, `index_of`), an `Eq::equal` of your own runs there and keeps one side: compare `Send` parts (`a.id == b.id`), or derive `Eq` instead of writing it.
   Where it points at a call with an argument for an `into` parameter, or at a `?`, an `#into` converter runs there and keeps what it converts: let it keep only `Send` data.
+- For "`usr` calls `base::Sink::put` of a `dyn` value, and what that gets or returns is guarded by a `Mutex` or goes to another thread: this impl may share it with ...": the package `usr` runs the method under a lock, or gives what it makes to a `Mutex`, a `Channel` or a thread, and does not know this impl.
+  The report is at the method of the impl, or at the `import` that brings the impl in, and it comes for every impl of the trait, also for a type that never gets to `usr`.
+  Keep only `Send` data in the state (`SEEN_IDS.push(b.id)`), return a new object instead of one that the state has, or guard the state with a `Mutex` as well.
+  Where the method gives C a closure, read the data first and let the closure capture only that (`let id = b.id; on_key(fn() { id })`).
+  An impl that needs such state and is never used by `usr` can implement a trait of its own.
+- For "`usr` calls `base::Job::run` of a `dyn` value on another thread: this impl uses ...": the same for code that another thread runs, and state that only one thread may use.
+  Guard the state with a `Mutex`, count in an `AtomicInt`, or make it immutable; `#thread_local` state is legal there, since each thread has its own.
 - For "this function is passed to a `move` parameter (line 12), and may get into a value guarded by a `Mutex` there" (`on_bag(fn(b) { SEEN.push(b) })`, with `fn on_bag(move f : (Bag) -> Unit)`): what `on_bag` does with the function is not looked at, so it is checked like one that is given to `Mutex::new`, and the same ways out apply.
   If `on_bag` only calls the function, on the thread that passes it, declare the parameter without `move`.
 - For "what this function returns may get into a value guarded by a `Mutex`, which has the function, but may also be held outside the lock" (`v.make = fn() { let b = new_bag(); LAST.push(b); b }`): return an object that nothing else has, and keep only `Send` data of it outside (`LAST_ID.store(b.id)`).

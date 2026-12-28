@@ -1,0 +1,182 @@
+///|
+/// What a package needs of a method of a `dyn` value that gets part of a guarded value, or makes what a lock
+/// or another thread gets: it shares no object with state that others see. And of one that runs on another
+/// thread: it uses no state that has to stay on one. Which state the method reaches is only known where its
+/// impls are, and one may come from a package that uses this one, or from one that knows neither. So a package
+/// exports what it asks (`dyn_ask:<trait>::<method>|<ask>|<type>`), and one that has both checks the impl.
+
+///|
+/// What code gets at in a value of type `t`, for a question of this kind.
+fn mg_asked_parts(tc : TypeChecker, st : RegionState, t : Ty, kind : MgLockAskKind) -> RegParts {
+  match kind {
+    MgAskTake => reg_takes(tc, st, t)
+    MgAskGive => mg_given_parts(tc, st, t)
+    _ => reg_parts(tc, st, t)
+  }
+}
+
+///|
+/// Exports it: of the calls that are given part of a guarded value (`under`: node, question and type), of the
+/// functions that get into one, and of what runs on another thread (`r`). `leads` has, by method, the nodes
+/// that lead to it.
+fn mg_export_dyn_asks(
+  pkg : Package, tc : TypeChecker, check_file : Array[Bool], leads : Array[(String, Map[String, String])],
+  under : Array[(String, MgLockAskKind, Ty)],
+) -> Unit {
+  let st = region_state_new(tc)
+  // The methods that a node leads to.
+  let led : Map[String, Array[String]] = Map([])
+  let methods = fn(node : String) -> Array[String] {
+    if led.get(node) is Some(ms) { return ms }
+    let ms : Array[String] = []
+    for l in leads { if l.1.contains(node) { ms.push(l.0) } }
+    led.set(node, ms)
+    ms
+  }
+  let ask = fn(node : String, tys : Array[Ty], kinds : Array[MgLockAskKind], in_fn : Bool) -> Unit {
+    let ms = methods(node)
+    if ms.length() == 0 { return }
+    for t in tys {
+      for kind in kinds {
+        let of = mg_asked_parts(tc, st, t, kind)
+        if !of.opaque && of.ids.length() == 0 { continue }
+        let what = StringBuilder::new()
+        what.write_string(if in_fn && kind is MgAskKeep { "|f|" } else { "|" + mg_ask_tag(kind) + "|" })
+        ty_code_write(what, if of.opaque { reg_any_ty() } else { t })
+        for m in ms { tc.mut_global_exports.set("dyn_ask:" + m + what.to_string(), "") }
+      }
+    }
+  }
+  for u in under { ask(u.0, [u.2], [u.1], false) }
+  // Where one state would be found that a function in there leads to, any may be. Once for each name.
+  let any = mg_taint("mv", tls_only=true)
+  let asked : Map[String, Bool] = Map([])
+  any.heard = Some(fn(key : String) {
+    if any.later && !asked.contains(key) {
+      asked.set(key, true)
+      ask(key, [reg_any_ty()], [MgAskKeep, MgAskGive], true)
+    }
+  })
+  any.holding = fn(tys : Array[Ty], places : Array[Ty]) -> MgTaint {
+    let part = mg_taint("lk", tls_only=true)
+    part.heard = Some(fn(key : String) {
+      ask(key, tys, [MgAskKeep, MgAskTake], true)
+      ask(key, places, [MgAskGive], true)
+    })
+    part
+  }
+  mg_check_boundary_decls(pkg, tc, check_file, any)
+  let there = mg_taint("sp")
+  let ran : Map[String, Bool] = Map([])
+  let run = fn(node : String) -> Unit {
+    if ran.contains(node) { return }
+    ran.set(node, true)
+    for m in methods(node) { tc.mut_global_exports.set("dyn_ask:" + m + "|r|", "") }
+  }
+  there.heard = Some(run)
+  mg_check_boundary_decls(pkg, tc, check_file, there)
+  for f in pkg.files { for d in f.decls { if d is DExternFn(ed) && ed.any_thread { run("f:" + ed.name) } } }
+}
+
+///|
+/// Reports each impl that does not do for what the packages used here ask of its method (`asks`, by the
+/// method). They have judged those that they know. `reach` finds the state that a node must not reach.
+fn mg_check_dyn_asks(
+  pkg : Package, tc : TypeChecker, check_file : Array[Bool], asks : Map[String, Array[String]], impl_keys : Array[String],
+  reach : (String, String, Ty, MgLockAskKind) -> Option[(String, Map[String, String])],
+) -> Unit {
+  let sorted = fn(xs : Array[String]) -> Array[String] { sig_sort_strs_fast(xs); xs }
+  for m in sorted(asks.keys()) {
+    let (tr, name) = mg_split_last_qual(m)
+    // Node of the impl's method, and the package that has it, "" for this one.
+    let impls : Map[String, String] = Map([])
+    let head = "it:" + tr + "|"
+    for k in impl_keys { if starts_with_str(k, head) && k.ends_with("|" + name) { impls.set(k, "") } }
+    for n in tc.all_imported_pkg_names {
+      if tc.all_imported_pkgs.get(n) is Some(ip) {
+        for ek in ip.tc.mut_global_exports.keys() {
+          // `tls:<node>` and the like, or `dyn_dep:<node>-><method>`.
+          let from = ek.index_of(head)
+          if from < 0 { continue }
+          let k = mg_split_arrow(slice_str(ek, from, ek.length()) + "->").0
+          if k.ends_with("|" + name) { impls.set("ext:" + n + ":" + k, n) }
+        }
+      }
+    }
+    let todo = sorted(asks.get(m).unwrap_or([]))
+    for node in sorted(impls.keys()) {
+      let of = impls.get(node).unwrap_or("")
+      for q in todo {
+        let (by, rest) = mg_split_pipe(q)
+        let user = match tc.all_imported_pkgs.get(by) { Some(ip) => ip; None => continue }
+        if of != "" && (of == by || user.tc.all_imported_pkgs.contains(of)) { continue }
+        let (tag, code) = mg_split_pipe(rest)
+        let kind = match tag { "i" => MgAskTake; "s" => MgAskSupply; "m" => MgAskResult; "g" => MgAskGive; _ => MgAskKeep }
+        let t = match ty_code_read_all(code) { Some(ts) if ts.length() == 1 => qualify_imported_ty(by, ts[0]); _ => reg_any_ty() }
+        if reach(node, tag, t, kind) is Some((origin, via)) {
+          mg_report_dyn_ask(pkg, tc, check_file, node, of, by, m, tag, origin, mg_chain_suffix(tc, via, node, least=2))
+          break
+        }
+      }
+    }
+  }
+}
+
+///|
+/// Reports the impl's method `node` of the package `of` ("" for this one): at its declaration, or where this
+/// package imports it.
+fn mg_report_dyn_ask(
+  pkg : Package, tc : TypeChecker, check_file : Array[Bool], node : String, of : String, by : String, m : String, tag : String, origin : String,
+  chain : String,
+) -> Unit {
+  let mut at : Option[(Int, Span)] = None
+  for fi, f in pkg.files {
+    if of == "" {
+      for d in f.decls {
+        if d is DImpl(id) {
+          let head = "it:" + canon_trait_name(tc, id.trait_name) + "|" + canon_target_type_name(tc, id.target_type) + "|"
+          for md in id.methods { if head + md.name == node { at = Some((fi, md.span)) } }
+        }
+      }
+    } else {
+      for imp in f.imports {
+        if at is None && tc.file_import_aliases.get(f.path) is Some(al) && al.get(imp.alias_name) is Some(n) &&
+          (n == of || (tc.imported_pkgs.get(n) is Some(ip) && ip.tc.all_imported_pkgs.contains(of))) {
+          at = Some((fi, imp.span))
+        }
+      }
+    }
+  }
+  let (fi, sp) = at.unwrap_or((0, span_new(tc.pkg_name + "/pion.toml", 1, 1)))
+  if fi < check_file.length() && !check_file[fi] { tc.fn_facts.missing = true; return }
+  let shown = fn(n : String) -> String { "`" + mg_split_first_qual(tc_display_diag_str(tc, n + "::")).0 + "`" }
+  let (in_c, there) = (origin == MG_IN_C, tag == "r")
+  // The method of another package is where the state is found: only what it uses is of interest.
+  let used = if of == "" { "" } else { tc_display_diag_str(tc, mg_binding(tc, origin)) }
+  let state = if in_c {
+    "a C import taking a closure"
+  } else if origin == "" {
+    "`#thread_local` state"
+  } else if used != "" {
+    "mutable top-level `" + used + "`"
+  } else {
+    mg_format_any_thread_origin(tc, origin)
+  }
+  let what = if there { " on another thread: " } else { ", and what that gets or returns is guarded by a `Mutex` or goes to another thread: " }
+  let who = if of == "" { "this impl" } else { "the impl for `" + mg_split_pipe(mg_split_pipe(node).1).0 + "` in " + shown(of) }
+  tc_err(
+    tc,
+    sp,
+    "E_NOT_SEND",
+    shown(by) + " calls `" + tc_display_diag_str(tc, m) + "` of a `dyn` value" + what + who + (if there { " uses " } else { " may share it with " }) + state + chain,
+    if there { "a method that uses only Send state" } else { "a method that shares only Send data with such state" },
+    "impl that reaches " + state,
+    if in_c {
+      "read a Send value into an immutable local first (`let id = b.id`), and give C a closure that captures only that"
+    } else if there {
+      "guard that state with a `Mutex`, use an `AtomicInt`, or make it immutable"
+    } else {
+      "store only Send data in that state, or guard it with a `Mutex` too"
+    },
+  )
+}

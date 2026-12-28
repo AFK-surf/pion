@@ -1160,6 +1160,35 @@ test "unique after a call: a C function of another package that is used as a val
       assert_true(if why == "" { cr.diagnostics.length() == 0 } else { cr.diagnostics.length() == 1 && json.contains(why) }, body + "\n" + json)
     }
   }
+  // What else a path into that package can be. `pool` is a place that a function of it could write a pointer to.
+  let lib =
+    #|#![allow_unsafe]
+    #|pub extern "C" fn copen() -> Ptr
+    #|pub extern "C" fn two(p : Ptr, q : Ptr) -> Int
+    #|pub extern "C" fn body(p : Ptr) -> Int = "cu_path_body" { ignore(p); 1 }
+    #|pub extern "C" fn on(p : Ptr, f : () -> Int) -> Int
+    #|pub struct H { pub p : Ptr }
+    #|pub enum Ends { Two(Ptr, Ptr) }
+    #|pub fn Ends::both(p : Ptr, q : Ptr) -> Int { ignore(p); ignore(q); 1 }
+  for pool in ["", "\npub let POOL : Array[H] = []"] {
+    let dep = cu_check("dep", [("dep.pion", lib + pool)], [])
+    for ip in [cu_import(dep), cu_stub(dep, [])] {
+      for row in [
+        ("dep::Ends::both(h.p, h.p)", if pool == "" { "" } else { "`use` calls `dep::Ends::both`" }),
+        ("let g = dep::Ends::both; g(h.p, h.p)", if pool == "" { "" } else { "`use` calls `dep::Ends::both`" }),
+        ("ignore(dep::Ends::Two(h.p, h.p)); 1", ""),
+        ("dep::body(h.p)", "`use` calls `dep::body`"),
+        ("let g = dep::body; g(h.p)", "`use` calls `dep::body`"),
+        ("dep::on(h.p, fn() { 1 })", "`use` calls `dep::on`"),
+        ("let g = dep::on; g(h.p, fn() { 1 })", "`use` calls `dep::on`"),
+      ] {
+        let (body, why) = row
+        let ds = cu_check("app", [("app.pion", head + "\nfn use(h : dep::H) -> Int { " + body + " }")], [ip]).diagnostics
+        let json = pool + body + "\n" + check_result_to_json(ds)
+        assert_true(if why == "" { ds.length() == 0 } else { ds.length() == 1 && ds[0].line == 4 && ds[0].fixit.contains(why) }, json)
+      }
+    }
+  }
 }
 
 ///|
