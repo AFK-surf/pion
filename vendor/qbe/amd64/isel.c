@@ -341,6 +341,139 @@ selandtest(Blk *b, Ins *lim, Ref arg[2], int k, int c, Fn *fn)
 	return 1;
 }
 
+static int
+match_clz_fold(Blk *b, Ins *ip, Ref x, int k, Fn *fn, int check_nuse, Ins **cpy_out, Ins **clz_out)
+{
+	Tmp *tx, *ty;
+	Ins *d, *cpy = 0;
+
+	if (rtype(x) != RTmp || isreg(x))
+		return 0;
+	tx = &fn->tmp[x.val];
+	if ((check_nuse && tx->nuse != 1) || tx->ndef != 1 || tx->bid != b->id || tx->slot != -1)
+		return 0;
+	d = tx->def;
+	if (!d || d < b->ins || d >= ip || !req(d->to, x))
+		return 0;
+	if (d->op == Ocopy && k == Kw && d->cls == Kw) {
+		Ref y = d->arg[0];
+		if (rtype(y) != RTmp || isreg(y))
+			return 0;
+		ty = &fn->tmp[y.val];
+		if ((check_nuse && ty->nuse != 1) || ty->ndef != 1 || ty->bid != b->id || ty->slot != -1)
+			return 0;
+		cpy = d;
+		d = ty->def;
+		if (!d || d < b->ins || d >= cpy || !req(d->to, y)
+		|| d->op != Oclz || d->cls != Kl)
+			return 0;
+	} else if (d->op != Oclz || !(d->cls == k || (k == Kw && d->cls == Kl))) {
+		return 0;
+	}
+	if (isreg(d->arg[0]) || (rtype(d->arg[0]) == RTmp && fn->tmp[d->arg[0].val].slot != -1))
+		return 0;
+	*cpy_out = cpy;
+	*clz_out = d;
+	return 1;
+}
+
+static int
+match_clz_op(Ins *ip, Blk *b, Fn *fn, int check_nuse, Ref *x_out, Ins **cpy_out, Ins **clz_out)
+{
+	int k, ck, nb, is_sub;
+	Ref x = R, conref = R;
+	Ins *cpy = 0, *clz_i = 0;
+	Con *c;
+	uint64_t cv;
+
+	if (!ip || !b || (ip->op != Oxor && ip->op != Osub))
+		return 0;
+	k = ip->cls;
+	if (k != Kw && k != Kl)
+		return 0;
+	is_sub = (ip->op == Osub);
+	if (is_sub) {
+		if (rtype(ip->arg[0]) == RCon && rtype(ip->arg[1]) == RTmp)
+			conref = ip->arg[0], x = ip->arg[1];
+	} else {
+		if (rtype(ip->arg[0]) == RCon && rtype(ip->arg[1]) == RTmp)
+			conref = ip->arg[0], x = ip->arg[1];
+		else if (rtype(ip->arg[1]) == RCon && rtype(ip->arg[0]) == RTmp)
+			conref = ip->arg[1], x = ip->arg[0];
+	}
+	if (req(x, R))
+		return 0;
+	c = &fn->con[conref.val];
+	if (c->type != CBits)
+		return 0;
+	cv = KWIDE(k) ? (uint64_t)c->bits.i : (uint64_t)(uint32_t)c->bits.i;
+	if (cv != 31 && cv != 63)
+		return 0;
+	if (!match_clz_fold(b, ip, x, k, fn, check_nuse, &cpy, &clz_i))
+		return 0;
+	ck = clz_i->cls;
+	nb = KWIDE(ck) ? 64 : 32;
+	if (cv != (uint64_t)(nb - 1))
+		return 0;
+	*x_out = x;
+	*cpy_out = cpy;
+	*clz_out = clz_i;
+	return 1;
+}
+
+static int
+can_fold_clz_op(Ins *ip, Blk *b, Fn *fn)
+{
+	Ref x;
+	Ins *cpy, *clz_i;
+
+	/* Ignore nuse here so dead lflag=1 instructions (e.g. Ocopy) dropped
+	 * during sel() cannot flip a clz fold on after flagi() trusted ZF. */
+	return match_clz_op(ip, b, fn, 0, &x, &cpy, &clz_i);
+}
+
+static int
+try_fold_clz_op(Ins i, Blk *b, Ins *ip, Fn *fn)
+{
+	int k = i.cls, ck, nb;
+	int is_sub = (i.op == Osub);
+	Ref x = R, a, n, t, r, r0;
+	Ins *cpy = 0, *clz_i = 0, *i1;
+
+	if (!match_clz_op(ip, b, fn, 1, &x, &cpy, &clz_i))
+		return 0;
+	ck = clz_i->cls;
+	nb = KWIDE(ck) ? 64 : 32;
+	a = clz_i->arg[0];
+	if (cpy) {
+		chuse(cpy->arg[0], -1, fn);
+		*cpy = (Ins){.op = Onop};
+	}
+	chuse(x, -1, fn);
+	*clz_i = (Ins){.op = Onop};
+	n = newtmp("isel", ck, fn);
+	t = newtmp("isel", ck, fn);
+	if (k != ck) {
+		r = newtmp("isel", ck, fn);
+		emit(Ocopy, k, i.to, r, R);
+	} else {
+		r = i.to;
+	}
+	/* bsr gives (N - 1) - clz(a) for a != 0, and ZF selects the a == 0 result:
+	 * clz(0) ^ (N - 1) == 2N - 1, (N - 1) - clz(0) == -1. */
+	emit(Oxselieq, ck, r, n, t);
+	emit(Oxbsr, ck, t, a, R);
+	i1 = curi;
+	emit(Ocopy, ck, n, getcon(is_sub ? -1 : 2 * nb - 1, fn), R);
+	if (rtype(a) == RCon) {
+		r0 = newtmp("isel", ck, fn);
+		i1->arg[0] = r0;
+		emit(Ocopy, ck, r0, a, R);
+		fixarg(&curi->arg[0], ck, curi, fn);
+	}
+	return 1;
+}
+
 static void
 sel(Ins i, Blk *b, Ins *ip, AddrNums *tn, Fn *fn)
 {
@@ -686,14 +819,18 @@ sel(Ins i, Blk *b, Ins *ip, AddrNums *tn, Fn *fn)
 	case Osalloc:
 	case Ocopy:
 	case Oadd:
-	case Osub:
 	case Oneg:
 	case Obswap:
 	case Omul:
 	case Oand:
 	case Oor:
-	case Oxor:
 	case Oxtest:
+		goto Emit;
+	case Osub:
+	case Oxor:
+		if (try_fold_clz_op(i, b, ip, fn))
+			break;
+		goto Emit;
 	case Ostosi:
 	case Odtosi:
 	case Oswtof:
@@ -765,12 +902,12 @@ Emit:
 }
 
 static Ins *
-flagi(Ins *i0, Ins *i)
+flagi(Ins *i0, Ins *i, Blk *b, Fn *fn)
 {
 	while (i>i0) {
 		i--;
 		if (amd64_op[i->op].zflag)
-			return i;
+			return can_fold_clz_op(i, b, fn) ? 0 : i;
 		if (amd64_op[i->op].lflag)
 			continue;
 		return 0;
@@ -796,7 +933,7 @@ selsel(Fn *fn, Blk *b, Ins *i, AddrNums *tn)
 	r = isel0->arg[0];
 	assert(rtype(r) == RTmp);
 	t = &fn->tmp[r.val];
-	fi = flagi(b->ins, isel0);
+	fi = flagi(b->ins, isel0, b, fn);
 	cmpfi = 0;
 	cr[0] = cr[1] = R;
 	gencmp = gencpy = swap = 0;
@@ -896,7 +1033,7 @@ seljmp(Blk *b, Fn *fn)
 		b->s2 = 0;
 		return;
 	}
-	fi = flagi(b->ins, &b->ins[b->nins]);
+	fi = flagi(b->ins, &b->ins[b->nins], b, fn);
 	if (!fi || !req(fi->to, r)
 	|| (fi->cls != Kw && !iscmp(fi->op, &dk, &dc))) {
 		selcmp((Ref[2]){r, CON_Z}, Kw, 0, fn);

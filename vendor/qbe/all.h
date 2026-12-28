@@ -910,6 +910,7 @@ void gcm(Fn *);
 
 /* ifopt.c */
 int ifconvert(Fn *fn);
+int selmask(Fn *fn);
 
 /* simpl.c */
 void simpl(Fn *);

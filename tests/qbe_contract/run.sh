@@ -2987,3 +2987,381 @@ int main(void) {
     subprocess.run([str(exe)], check=True, timeout=5)
     print(f'[PASS] loop_backedge_jump: amd64_sysv/amd64_win/arm64/arm64_apple (-K, text + --obj), Mach-O + ELF decode, host oracle ({host_obj.name})')
 PY
+
+# selmask (ifopt.c) and clz-fold (amd64/isel.c):
+# verify -K text + --obj across targets, exact instruction shapes (0 setcc/cset/xor/sub),
+# negative controls (multi-use, wrong const, reversed sub, dirty-high cnew->Kl, rv64 untouched),
+# and host execution oracle over boundary inputs.
+python3 - "$DIR/selmask_clz_fold.ssa" "$TMP" "$QBE" "$CC_BIN" <<'PY'
+import pathlib, platform, re, subprocess, sys
+
+fix, tmp_s, qbe, cc = sys.argv[1:]
+tmp = pathlib.Path(tmp_s)
+
+def parse_fns(asm_text):
+    fns = {}
+    cur = None
+    body = []
+    for raw in asm_text.splitlines():
+        m = re.match(r'^_?((?:sm|clz)_[a-z0-9_]+|clz(?:32|64)_[a-z0-9_]+):$', raw)
+        if m:
+            cur = m.group(1)
+            body = []
+            continue
+        if cur is not None:
+            if raw.startswith('/* end function'):
+                fns[cur] = body
+                cur = None
+                continue
+            s = raw.strip()
+            if s and not s.startswith('.') and not s.startswith('//') and not s.startswith('#'):
+                body.append(s)
+    return fns
+
+def mnems(lines):
+    out = []
+    for l in lines:
+        if l.endswith(':'):
+            continue
+        out.append(l.split()[0])
+    return out
+
+objs = {}
+for t in ('amd64_sysv', 'amd64_win', 'arm64', 'arm64_apple', 'arm64_win', 'rv64'):
+    s_path = tmp / f'smclz_{t}.s'
+    subprocess.run([qbe, '-K', '-t', t, '-o', str(s_path), fix], check=True)
+    if t != 'rv64':
+        o_path = tmp / f'smclz_{t}.o'
+        subprocess.run([qbe, '-K', '-t', t, '--obj', '-o', str(o_path), fix], check=True)
+        objs[t] = o_path
+    fns = parse_fns(s_path.read_text())
+    if t.startswith('amd64'):
+        for nm in ('sm_ptr_off', 'sm_ptr_off4', 'sm_ptr_off_neg4', 'sm_ptr_off_rev', 'sm_w_cnew'):
+            ms = mnems(fns[nm])
+            assert any(m.startswith('cmov') for m in ms), (t, nm, fns[nm])
+            assert not any(m.startswith('set') or m.startswith('and') or m.startswith('xor') for m in ms), (t, nm, fns[nm])
+            assert len(ms) == 4, (t, nm, fns[nm])  # lea/add + test + cmov + ret
+        for nm in ('sm_cltl', 'sm_ceql', 'sm_extuw', 'sm_extsw', 'sm_neg', 'sm_store_gap', 'sm_cnew_kl_dirty', 'sm_big_cbits', 'sm_other_eq_p'):
+            ms = mnems(fns[nm])
+            assert any(m.startswith('cmov') for m in ms), (t, nm, fns[nm])
+            assert not any(m.startswith('set') or m.startswith('and') for m in ms), (t, nm, fns[nm])
+        msc = mnems(fns['sm_chained_in_blk'])
+        assert sum(m.startswith('cmov') for m in msc) == 2 and not any(m.startswith('set') or m.startswith('and') for m in msc), (t, msc)
+        ms2 = mnems(fns['sm_two_in_blk'])
+        assert sum(m.startswith('cmov') for m in ms2) == 2 and not any(m.startswith('set') for m in ms2), (t, ms2)
+        for nm in ('sm_neg_mask_multi', 'sm_neg_cmp_multi', 'sm_neg_ext_multi', 'sm_neg_sub1', 'sm_neg_caddr'):
+            ms = mnems(fns[nm])
+            assert any(m.startswith('set') for m in ms) and any(m.startswith('and') for m in ms), (t, nm, fns[nm])
+        for nm in ('clz32_xor31', 'clz32_xor31_rev', 'clz32_sub31', 'clz64_xor63', 'clz64_sub63', 'clz64_w_xor63', 'clz64_w_sub63'):
+            ms = mnems(fns[nm])
+            assert any(m.startswith('bsr') for m in ms) and any(m == 'cmovnz' for m in ms), (t, nm, fns[nm])
+            assert not any(m.startswith('xor') or m.startswith('sub') for m in ms), (t, nm, fns[nm])
+            assert len(ms) == 4, (t, nm, fns[nm])  # mov + bsr + cmovnz + ret
+        for nm in ('clz32_neg_multi', 'clz32_neg_xor30', 'clz64_w_neg_xor31', 'clz64_neg_xor31'):
+            assert any(m.startswith('xor') for m in mnems(fns[nm])), (t, nm, fns[nm])
+        for nm in ('clz32_neg_sub_rev', 'clz32_neg_sub_multi'):
+            assert any(m.startswith('sub') for m in mnems(fns[nm])), (t, nm, fns[nm])
+        for nm, want_op in (
+            ('clz32_neg_add31', ('add', 'lea')), ('clz32_neg_mul31', ('imul',)),
+            ('clz32_neg_and31', ('and',)), ('clz32_neg_or31', ('or',)),
+            ('clz64_neg_add63', ('add', 'lea')), ('clz64_neg_mul63', ('imul',)),
+            ('clz64_neg_and63', ('and',)), ('clz64_neg_or63', ('or',)),
+            ('clz64_w_neg_add63', ('add', 'lea')), ('clz64_w_neg_mul63', ('imul',)),
+            ('clz64_w_neg_and63', ('and',)), ('clz64_w_neg_or63', ('or',)),
+        ):
+            ms = mnems(fns[nm])
+            assert any(m.startswith(want_op) for m in ms) and any(m.startswith('xor') for m in ms), (t, nm, fns[nm])
+        for nm in (
+            'clz32_xor31_jnz', 'clz32_sub31_jnz',
+            'clz64_w_dir_xor63_jnz', 'clz64_w_cpy_xor63_jnz',
+            'clz64_w_dir_sub63_jnz', 'clz64_w_cpy_sub63_jnz',
+            'clz32_xor31_gap_jnz', 'clz32_sub31_gap_jnz',
+            'clz64_w_dir_xor63_gap_jnz', 'clz64_w_cpy_xor63_gap_jnz',
+            'clz64_w_dir_sub63_gap_jnz', 'clz64_w_cpy_sub63_gap_jnz',
+            'clz32_xor31_deadcpy_jnz',
+        ):
+            ms = mnems(fns[nm])
+            assert any(m.startswith('bsr') for m in ms) and any(m == 'cmovnz' for m in ms), (t, nm, fns[nm])
+            assert any(m.startswith('test') for m in ms), (t, nm, fns[nm])
+            assert not any(('$31' in l or '$63' in l) and l.lstrip().startswith('xor') for l in fns[nm]), (t, nm, fns[nm])
+            assert not any(('$31' in l or '$63' in l) and l.lstrip().startswith('sub') for l in fns[nm]), (t, nm, fns[nm])
+        for nm in (
+            'clz32_xor31_sel', 'clz32_sub31_sel',
+            'clz64_w_dir_xor63_sel', 'clz64_w_cpy_xor63_sel',
+            'clz64_w_dir_sub63_sel', 'clz64_w_cpy_sub63_sel',
+        ):
+            ms = mnems(fns[nm])
+            assert any(m.startswith('bsr') for m in ms) and any(m.startswith('test') for m in ms), (t, nm, fns[nm])
+            assert not any(('$31' in l or '$63' in l) and (l.lstrip().startswith('xor') or l.lstrip().startswith('sub')) for l in fns[nm]), (t, nm, fns[nm])
+            assert sum(m.startswith('cmov') for m in ms) >= 2, (t, nm, fns[nm])
+        for nm in ('clz32_call_store_xor31', 'clz32_call_store_sub31', 'clz64_w_call_store_xor63', 'clz64_w_call_store_sub63'):
+            ms = mnems(fns[nm])
+            assert any(m.startswith('call') for m in ms) and any(m.startswith('bsr') for m in ms) and any(m == 'cmovnz' for m in ms), (t, nm, fns[nm])
+            assert not any(('$31' in l or '$63' in l) and (l.lstrip().startswith('xor') or l.lstrip().startswith('sub')) for l in fns[nm]), (t, nm, fns[nm])
+        assert not any(l.startswith('set') for l in fns['sm_clz_loop']), (t, 'sm_clz_loop', fns['sm_clz_loop'])
+        assert not any('$31' in l and l.startswith('xor') for l in fns['sm_clz_loop']), (t, 'sm_clz_loop', fns['sm_clz_loop'])
+    elif t.startswith('arm64'):
+        want_len = {'arm64_apple': 4, 'arm64': 5, 'arm64_win': 7}[t]
+        for nm in ('sm_ptr_off', 'sm_ptr_off4', 'sm_ptr_off_neg4', 'sm_ptr_off_rev', 'sm_w_cnew'):
+            ms = mnems(fns[nm])
+            assert 'csel' in ms and 'cset' not in ms and 'and' not in ms, (t, nm, fns[nm])
+            assert len(ms) == want_len, (t, nm, fns[nm])  # add/sub + cmp + csel + ret (+ BTI / win64 frame)
+        for nm in ('sm_cltl', 'sm_ceql', 'sm_extuw', 'sm_extsw', 'sm_neg', 'sm_store_gap', 'sm_cnew_kl_dirty', 'sm_big_cbits', 'sm_other_eq_p'):
+            ms = mnems(fns[nm])
+            assert 'csel' in ms and 'cset' not in ms and 'and' not in ms, (t, nm, fns[nm])
+        msc = mnems(fns['sm_chained_in_blk'])
+        assert msc.count('csel') == 2 and 'cset' not in msc and 'and' not in msc, (t, msc)
+        ms2 = mnems(fns['sm_two_in_blk'])
+        assert ms2.count('csel') == 2 and 'cset' not in ms2, (t, ms2)
+        for nm in ('sm_neg_mask_multi', 'sm_neg_cmp_multi', 'sm_neg_ext_multi', 'sm_neg_sub1', 'sm_neg_caddr'):
+            ms = mnems(fns[nm])
+            assert 'cset' in ms and 'and' in ms, (t, nm, fns[nm])
+        msl = mnems(fns['sm_clz_loop'])
+        assert 'csel' in msl and 'cset' not in msl, (t, 'sm_clz_loop', fns['sm_clz_loop'])
+    else:  # rv64 must stay untouched by selmask (T.cansel == 0)
+        for nm in ('sm_ptr_off', 'sm_ptr_off4', 'sm_cltl', 'sm_extuw', 'sm_neg'):
+            assert 'and' in mnems(fns[nm]), (t, nm, fns[nm])
+
+sysname = platform.system().lower()
+mach = platform.machine().lower()
+host_obj = None
+if sysname == 'linux' and mach in ('x86_64', 'amd64'):
+    host_obj = objs['amd64_sysv']
+elif sysname == 'linux' and mach in ('aarch64', 'arm64'):
+    host_obj = objs['arm64']
+elif sysname == 'darwin' and mach in ('arm64', 'aarch64'):
+    host_obj = objs['arm64_apple']
+
+if host_obj is None:
+    print('[PASS] selmask_clz_fold: 6 targets (-K, text + --obj), asm & negative controls (host oracle skipped)')
+else:
+    drv = tmp / 'smclz_drv.c'
+    drv.write_text("""
+#include <stdint.h>
+#include <stdio.h>
+
+extern int64_t sm_ptr_off(int64_t p, int64_t off);
+extern int64_t sm_ptr_off4(int64_t p);
+extern int64_t sm_ptr_off_neg4(int64_t p);
+extern int64_t sm_ptr_off_rev(int64_t p, int64_t off);
+extern int32_t sm_w_cnew(int32_t p, int32_t off);
+extern int64_t sm_cltl(int64_t x, int64_t a, int64_t b);
+extern int64_t sm_ceql(int64_t x, int64_t a, int64_t b);
+extern int64_t sm_extuw(int64_t x, int32_t a, int32_t b);
+extern int64_t sm_extsw(int64_t x, int32_t a, int32_t b);
+extern int64_t sm_neg(int64_t x, int64_t a, int64_t b);
+extern int64_t sm_two_in_blk(int64_t p1, int64_t p2, int64_t off);
+extern int64_t sm_cnew_kl_dirty(int64_t p, int64_t x);
+extern int64_t sm_store_gap(int64_t p, int64_t off, int64_t *out);
+extern int64_t sm_neg_mask_multi(int64_t p, int64_t off);
+extern int64_t sm_neg_cmp_multi(int64_t p, int64_t off);
+extern int64_t sm_neg_ext_multi(int64_t x, int32_t a, int32_t b);
+extern int64_t sm_neg_sub1(int64_t x, int64_t a, int64_t b);
+extern int32_t clz32_xor31(uint32_t x);
+extern int32_t clz32_xor31_rev(uint32_t x);
+extern int32_t clz32_sub31(uint32_t x);
+extern int64_t clz64_xor63(uint64_t x);
+extern int64_t clz64_sub63(uint64_t x);
+extern int32_t clz64_w_xor63(uint64_t x);
+extern int32_t clz64_w_sub63(uint64_t x);
+extern int32_t clz32_neg_multi(uint32_t x);
+extern int32_t clz32_neg_xor30(uint32_t x);
+extern int32_t clz32_neg_sub_rev(uint32_t x);
+extern int32_t clz64_w_neg_xor31(uint64_t x);
+extern int64_t clz64_neg_xor31(uint64_t x);
+extern int32_t clz32_neg_sub_multi(uint32_t x);
+extern int32_t sm_clz_loop(const uint32_t *base, int32_t n);
+extern int64_t sm_glb[4];
+extern int64_t sm_big_cbits(int64_t a, int64_t b);
+extern int64_t sm_other_eq_p(int64_t p);
+extern int64_t sm_chained_in_blk(int64_t x, int64_t a, int64_t b);
+extern int64_t sm_neg_caddr(int64_t a, int64_t b);
+extern int32_t clz32_neg_add31(uint32_t x);
+extern int32_t clz32_neg_mul31(uint32_t x);
+extern int32_t clz32_neg_and31(uint32_t x);
+extern int32_t clz32_neg_or31(uint32_t x);
+extern int64_t clz64_neg_add63(uint64_t x);
+extern int64_t clz64_neg_mul63(uint64_t x);
+extern int64_t clz64_neg_and63(uint64_t x);
+extern int64_t clz64_neg_or63(uint64_t x);
+extern int32_t clz64_w_neg_add63(uint64_t x);
+extern int32_t clz64_w_neg_mul63(uint64_t x);
+extern int32_t clz64_w_neg_and63(uint64_t x);
+extern int32_t clz64_w_neg_or63(uint64_t x);
+extern int32_t clz32_xor31_jnz(uint32_t x);
+extern int32_t clz32_sub31_jnz(uint32_t x);
+extern int32_t clz64_w_dir_xor63_jnz(uint64_t x);
+extern int32_t clz64_w_cpy_xor63_jnz(uint64_t x);
+extern int32_t clz64_w_dir_sub63_jnz(uint64_t x);
+extern int32_t clz64_w_cpy_sub63_jnz(uint64_t x);
+extern int32_t clz32_xor31_gap_jnz(uint32_t x, int32_t *out);
+extern int32_t clz32_sub31_gap_jnz(uint32_t x, int32_t *out);
+extern int32_t clz64_w_dir_xor63_gap_jnz(uint64_t x, int32_t *out);
+extern int32_t clz64_w_cpy_xor63_gap_jnz(uint64_t x, int32_t *out);
+extern int32_t clz64_w_dir_sub63_gap_jnz(uint64_t x, int32_t *out);
+extern int32_t clz64_w_cpy_sub63_gap_jnz(uint64_t x, int32_t *out);
+extern int32_t clz32_xor31_deadcpy_jnz(uint32_t x);
+extern int32_t clz32_xor31_sel(uint32_t x, int32_t a, int32_t b);
+extern int32_t clz32_sub31_sel(uint32_t x, int32_t a, int32_t b);
+extern int32_t clz64_w_dir_xor63_sel(uint64_t x, int32_t a, int32_t b);
+extern int32_t clz64_w_cpy_xor63_sel(uint64_t x, int32_t a, int32_t b);
+extern int32_t clz64_w_dir_sub63_sel(uint64_t x, int32_t a, int32_t b);
+extern int32_t clz64_w_cpy_sub63_sel(uint64_t x, int32_t a, int32_t b);
+extern int32_t clz32_con0_xor31(void);
+extern int32_t clz32_con1_sub31(void);
+extern int64_t clz64_con_big_xor63(void);
+extern int64_t clz64_con_big_sub63(void);
+extern int32_t clz32_call_store_xor31(uint32_t x, int32_t *out);
+extern int32_t clz32_call_store_sub31(uint32_t x, int32_t *out);
+extern int32_t clz64_w_call_store_xor63(uint64_t x, int32_t *out);
+extern int32_t clz64_w_call_store_sub63(uint64_t x, int32_t *out);
+
+static int32_t ref_clz32(uint32_t x) { return x ? __builtin_clz(x) : 32; }
+static int32_t ref_clz64(uint64_t x) { return x ? __builtin_clzll(x) : 64; }
+
+int main(void) {
+    int64_t ps[] = {0, 0x1000, -16, 0x100000000LL};
+    int64_t offs[] = {0, 4, -4, 32};
+    for (int i = 0; i < 4; i++) {
+        int64_t p = ps[i];
+        if (sm_ptr_off4(p) != (p ? p + 4 : 0)) return 1;
+        if (sm_ptr_off_neg4(p) != (p ? p - 4 : 0)) return 2;
+        if (sm_cnew_kl_dirty(p, p) != ((uint32_t)p ? p : 0)) return 3;
+        for (int j = 0; j < 4; j++) {
+            int64_t o = offs[j];
+            int64_t want = p ? p + o : 0;
+            int64_t out = -1;
+            if (sm_ptr_off(p, o) != want) return 4;
+            if (sm_ptr_off_rev(p, o) != want) return 5;
+            if (sm_store_gap(p, o, &out) != want || out != o) return 6;
+            if (sm_neg_mask_multi(p, o) != want + (p ? -1 : 0)) return 7;
+            if (sm_neg_cmp_multi(p, o) != want + (p ? 1 : 0)) return 8;
+        }
+    }
+    int32_t wps[] = {0, 1, -1, 0x7fffffff};
+    for (int i = 0; i < 4; i++)
+        for (int j = 0; j < 4; j++)
+            if (sm_w_cnew(wps[i], (int32_t)offs[j]) != (wps[i] ? (int32_t)(wps[i] + offs[j]) : 0)) return 9;
+    int64_t xs[] = {0x123456789abcdef0LL, -5, 0};
+    int64_t as[] = {-5, 0, 5};
+    for (int i = 0; i < 3; i++) {
+        for (int a = 0; a < 3; a++) {
+            for (int b = 0; b < 3; b++) {
+                int64_t x = xs[i], va = as[a], vb = as[b];
+                if (sm_cltl(x, va, vb) != (va < vb ? x : 0)) return 10;
+                if (sm_ceql(x, va, vb) != (va == vb ? x : 0)) return 11;
+                if (sm_extuw(x, (int32_t)va, (int32_t)vb) != (va != vb ? x : 0)) return 12;
+                if (sm_extsw(x, (int32_t)va, (int32_t)vb) != (va != vb ? x : 0)) return 13;
+                if (sm_neg(x, va, vb) != (va == vb ? x : 0)) return 14;
+                if (sm_neg_ext_multi(x, (int32_t)va, (int32_t)vb) != ((va != vb ? x : 0) + (va != vb ? 1 : 0))) return 15;
+                if (sm_neg_sub1(x, va, vb) != (x & (1 - (va < vb ? 1 : 0)))) return 16;
+            }
+        }
+    }
+    if (sm_two_in_blk(0, 0x200, 4) != 0x208) return 17;
+    if (sm_two_in_blk(0x100, 0x200, 4) != (0x104 ^ 0x208)) return 18;
+    uint32_t u32s[] = {0u, 1u, 2u, 3u, 0x7fffffffu, 0x80000000u, 0xffffffffu, 0x00ff0000u};
+    for (int i = 0; i < 8; i++) {
+        uint32_t v = u32s[i];
+        int32_t c = ref_clz32(v);
+        if (clz32_xor31(v) != (c ^ 31)) return 19;
+        if (clz32_xor31_rev(v) != (31 ^ c)) return 20;
+        if (clz32_sub31(v) != (31 - c)) return 21;
+        if (clz32_neg_multi(v) != ((c ^ 31) + c)) return 22;
+        if (clz32_neg_xor30(v) != (c ^ 30)) return 23;
+        if (clz32_neg_sub_rev(v) != (c - 31)) return 24;
+        if (clz32_neg_sub_multi(v) != ((31 - c) + c)) return 25;
+    }
+    uint64_t u64s[] = {0ULL, 1ULL, 2ULL, 0x7fffffffULL, 0x80000000ULL, 1ULL << 62, 1ULL << 63, ~0ULL};
+    for (int i = 0; i < 8; i++) {
+        uint64_t v = u64s[i];
+        int32_t c = ref_clz64(v);
+        if (clz64_xor63(v) != (int64_t)(c ^ 63)) return 26;
+        if (clz64_sub63(v) != (int64_t)(63 - c)) return 27;
+        if (clz64_w_xor63(v) != (c ^ 63)) return 28;
+        if (clz64_w_sub63(v) != (63 - c)) return 29;
+        if (clz64_w_neg_xor31(v) != (c ^ 31)) return 30;
+        if (clz64_neg_xor31(v) != (int64_t)(c ^ 31)) return 31;
+    }
+    int32_t want_loop = 0;
+    for (int i = 0; i < 8; i++) want_loop += (ref_clz32(u32s[i]) ^ 31);
+    if (sm_clz_loop(u32s, 8) != want_loop) return 32;
+    if (sm_clz_loop(0, 0) != 0) return 33;
+    if (sm_big_cbits(1, 2) != 0x123456789abcdef0LL || sm_big_cbits(2, 1) != 0) return 34;
+    if (sm_other_eq_p(0) != 0 || sm_other_eq_p(0x123456789abcdef0LL) != 0x123456789abcdef0LL || sm_other_eq_p(-1) != -1) return 35;
+    if (sm_chained_in_blk(0, 1, 2) != 0 || sm_chained_in_blk(0x100, 1, 2) != 0x108 || sm_chained_in_blk(0x100, 2, 1) != 0) return 36;
+    if (sm_neg_caddr(1, 2) != (int64_t)(uintptr_t)&sm_glb[0] || sm_neg_caddr(2, 1) != 0) return 37;
+    for (int i = 0; i < 8; i++) {
+        uint32_t v = u32s[i];
+        int32_t c = ref_clz32(v);
+        if (clz32_neg_add31(v) != (c + 31)) return 38;
+        if (clz32_neg_mul31(v) != (c * 31)) return 39;
+        if (clz32_neg_and31(v) != (c & 31)) return 40;
+        if (clz32_neg_or31(v) != (c | 31)) return 41;
+    }
+    for (int i = 0; i < 8; i++) {
+        uint64_t v = u64s[i];
+        int64_t c = (int64_t)ref_clz64(v);
+        int32_t cw = (int32_t)c;
+        if (clz64_neg_add63(v) != (c + 63)) return 42;
+        if (clz64_neg_mul63(v) != (c * 63)) return 43;
+        if (clz64_neg_and63(v) != (c & 63)) return 44;
+        if (clz64_neg_or63(v) != (c | 63)) return 45;
+        if (clz64_w_neg_add63(v) != (cw + 63)) return 46;
+        if (clz64_w_neg_mul63(v) != (cw * 63)) return 47;
+        if (clz64_w_neg_and63(v) != (cw & 63)) return 48;
+        if (clz64_w_neg_or63(v) != (cw | 63)) return 49;
+    }
+    for (int i = 0; i < 8; i++) {
+        uint32_t v = u32s[i];
+        int32_t c = ref_clz32(v);
+        int32_t wx = c ^ 31, ws = 31 - c, out = -999;
+        if (clz32_xor31_jnz(v) != (wx != 0)) return 50;
+        if (clz32_sub31_jnz(v) != (ws != 0)) return 51;
+        if (clz32_xor31_gap_jnz(v, &out) != (wx != 0) || out != wx) return 52;
+        out = -999;
+        if (clz32_sub31_gap_jnz(v, &out) != (ws != 0) || out != ws) return 53;
+        if (clz32_xor31_deadcpy_jnz(v) != (wx != 0)) return 54;
+        if (clz32_xor31_sel(v, 11, 22) != (wx != 0 ? 11 : 22)) return 55;
+        if (clz32_sub31_sel(v, 11, 22) != (ws != 0 ? 11 : 22)) return 56;
+        out = -999;
+        if (clz32_call_store_xor31(v, &out) != wx || out != 7) return 57;
+        out = -999;
+        if (clz32_call_store_sub31(v, &out) != ws || out != 7) return 58;
+    }
+    for (int i = 0; i < 8; i++) {
+        uint64_t v = u64s[i];
+        int32_t c = ref_clz64(v);
+        int32_t wx = c ^ 63, ws = 63 - c, out = -999;
+        if (clz64_w_dir_xor63_jnz(v) != (wx != 0)) return 59;
+        if (clz64_w_cpy_xor63_jnz(v) != (wx != 0)) return 60;
+        if (clz64_w_dir_sub63_jnz(v) != (ws != 0)) return 61;
+        if (clz64_w_cpy_sub63_jnz(v) != (ws != 0)) return 62;
+        if (clz64_w_dir_xor63_gap_jnz(v, &out) != (wx != 0) || out != wx) return 63;
+        out = -999;
+        if (clz64_w_cpy_xor63_gap_jnz(v, &out) != (wx != 0) || out != wx) return 64;
+        out = -999;
+        if (clz64_w_dir_sub63_gap_jnz(v, &out) != (ws != 0) || out != ws) return 65;
+        out = -999;
+        if (clz64_w_cpy_sub63_gap_jnz(v, &out) != (ws != 0) || out != ws) return 66;
+        if (clz64_w_dir_xor63_sel(v, 11, 22) != (wx != 0 ? 11 : 22)) return 67;
+        if (clz64_w_cpy_xor63_sel(v, 11, 22) != (wx != 0 ? 11 : 22)) return 68;
+        if (clz64_w_dir_sub63_sel(v, 11, 22) != (ws != 0 ? 11 : 22)) return 69;
+        if (clz64_w_cpy_sub63_sel(v, 11, 22) != (ws != 0 ? 11 : 22)) return 70;
+        out = -999;
+        if (clz64_w_call_store_xor63(v, &out) != wx || out != 7) return 71;
+        out = -999;
+        if (clz64_w_call_store_sub63(v, &out) != ws || out != 7) return 72;
+    }
+    if (clz32_con0_xor31() != (32 ^ 31)) return 73;
+    if (clz32_con1_sub31() != (31 - 31)) return 74;
+    if (clz64_con_big_xor63() != (int64_t)(ref_clz64(0x123456789abcdef0ULL) ^ 63)) return 75;
+    if (clz64_con_big_sub63() != (int64_t)(63 - ref_clz64(0x123456789abcdef0ULL))) return 76;
+    return 0;
+}
+""")
+    exe = tmp / 'smclz_run'
+    subprocess.run([cc, str(host_obj), str(drv), '-o', str(exe)], check=True)
+    subprocess.run([str(exe)], check=True, timeout=5)
+    print(f'[PASS] selmask_clz_fold: 6 targets (-K, text + --obj), asm & negative controls, host oracle ({host_obj.name})')
+PY
