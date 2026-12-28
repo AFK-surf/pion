@@ -1170,6 +1170,29 @@ fn pir_emit_eq_w(g : QbeGen, op : String, eq : String) -> String {
 }
 
 ///|
+fn pir_ensure_strview_cmp_fn(g : QbeGen) -> String {
+  let fn_sym = "$pion_" + g.pkg_prefix + "strview_cmp"
+  if g.eq_fn_seen.contains(fn_sym) { return fn_sym }
+  g.eq_fn_seen.set(fn_sym, true)
+  let slot = if g.target_wasm { "    %i_slot =l alloc8 8\n" } else { "" }
+  let body = if !g.target_wasm {
+    "@do_cmp\n    %mc =w call $memcmp(l %p1, l %p2, l %min)\n    %nz =w cnew %mc, 0\n    jnz %nz, @ret_mc, @chk_len\n@ret_mc\n    ret %mc\n"
+  } else {
+    "@do_cmp\n    storel 0, %i_slot\n    jmp @loop\n@loop\n    %i =l loadl %i_slot\n    %done =w cugel %i, %min\n    jnz %done, @chk_len, @body\n@body\n    %a1 =l add %p1, %i\n    %a2 =l add %p2, %i\n    %b1 =w loadub %a1\n    %b2 =w loadub %a2\n    %eq =w ceqw %b1, %b2\n    jnz %eq, @next, @diff\n@diff\n    %blt =w cultw %b1, %b2\n    jnz %blt, @ret_m1, @ret_p1\n@next\n    %ni =l add %i, 1\n    storel %ni, %i_slot\n    jmp @loop\n"
+  }
+  g.extra_fns.push(
+    "function w " + fn_sym + "(l %p1, l %n1, l %p2, l %n2) {\n@start\n" + slot +
+    "    %lt1 =w csltl %n1, %n2\n    jnz %lt1, @m1, @m2\n@m1\n    jmp @m\n@m2\n    jmp @m\n@m\n" +
+    "    %min =l phi @m1 %n1, @m2 %n2\n    %is0 =w ceql %min, 0\n    jnz %is0, @chk_len, @chk_same\n" +
+    "@chk_same\n    %same =w ceql %p1, %p2\n    jnz %same, @chk_len, @do_cmp\n" + body +
+    "@chk_len\n    %l1 =w csltl %n1, %n2\n    jnz %l1, @ret_m1, @chk_gt\n" +
+    "@chk_gt\n    %g1 =w csgtl %n1, %n2\n    jnz %g1, @ret_p1, @ret_0\n" +
+    "@ret_m1\n    ret -1\n@ret_p1\n    ret 1\n@ret_0\n    ret 0\n}\n\n",
+  )
+  fn_sym
+}
+
+///|
 /// The comparison result is a QBE word, never a Pion Bool until widened.
 fn pir_emit_cmp_values_w(pe : PirEmit, op : String, lv : QbeVal, rv : QbeVal) -> String {
   let g = pe.g
@@ -1201,6 +1224,14 @@ fn pir_emit_cmp_values_w(pe : PirEmit, op : String, lv : QbeVal, rv : QbeVal) ->
       let temps : Array[(String, Ty)] = []
       let lreg = pir_coerce_borrowed(pe, lv, target, temps)
       let rreg = pir_coerce_borrowed(pe, rv, target, temps)
+      if ty is TStrView && op != "==" && op != "!=" {
+        let (lp, ll) = pir_view_load_ptr_len(g, lreg)
+        let (rp, rl) = pir_view_load_ptr_len(g, rreg)
+        let cmp = qbe_tmp(g)
+        qbe_emit(g, cmp + " =w call " + pir_ensure_strview_cmp_fn(g) + "(l " + lp + ", l " + ll + ", l " + rp + ", l " + rl + ")")
+        pir_drop_temps(pe, temps)
+        return pir_emit_cmp_w(g, pir_cmp_qbe_op(op, true, false, "w"), cmp, "0")
+      }
       if (op == "==" || op == "!=") && qbe_type_needs_eq_fn(g, ty) {
         let eq_sym = qbe_ensure_eq_fn(g, ty)
         let eq = qbe_tmp(g)

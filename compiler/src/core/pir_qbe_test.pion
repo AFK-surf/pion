@@ -18005,3 +18005,136 @@ test "returning-dest sentinel skipped inside inlined closure body" {
   pir_emit_stmt(pe, LSMatch(LVar("c", TBool), TBool, [LArm::{ pat: LPWild, body: blk }], "r", TInt))
   pir_pop_rc_scope_skip(pe, [])
 }
+
+///|
+test "strview ordering emits zero-alloc strview_cmp" {
+  let src =
+    #|fn sv_lt[T](a : T, b : T) -> Bool { a < b }
+    #|pub fn cmp_all(s : String) -> Int {
+    #|  let a = s.view(0, 1)
+    #|  let b = s.view(1, 2)
+    #|  let mut n = 0
+    #|  if a < b { n = n + 1 }
+    #|  if a <= b { n = n + 2 }
+    #|  if a > b { n = n + 4 }
+    #|  if a >= b { n = n + 8 }
+    #|  if sv_lt(a, b) { n = n + 16 }
+    #|  n
+    #|}
+  let cr = check_source_files_full("sv_ord", ["sv_ord.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  for target in ["", "wasm32"] {
+    let ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, false, target).ssa
+    let helper = pir_test_extract_fn_ssa(ssa, "strview_cmp(")
+    assert_true(helper.length() > 0, "missing strview_cmp for target=" + target + "\n" + ssa)
+    assert_true(!ssa.contains("$pion_str_from_cstr("), "strview_cmp must not allocate String:\n" + ssa)
+    if target == "" {
+      assert_true(helper.contains("call $memcmp("), helper)
+    } else {
+      assert_true(helper.contains("loadub") && helper.contains("cultw"), helper)
+    }
+    let body = pir_test_extract_fn_ssa(ssa, "fn_cmp_all(")
+    assert_true(body.contains("strview_cmp("), body)
+    assert_true(body.contains(" =w csltw ") && body.contains(" =w cslew ") && body.contains(" =w csgtw ") && body.contains(" =w csgew "), body)
+    let gbody = pir_test_extract_fn_ssa(ssa, "sv_lt__mono_0L7_StrView(l %p0")
+    assert_true(gbody.contains("strview_cmp("), gbody)
+  }
+}
+
+///|
+test "llbc eval order snapshots non-scalar eq, mut-container pure, into, thread_local, nested user eq" {
+  let dep_src =
+    #|pub let DEP_EMPTY : Array[Int] = []
+    #|#thread_local
+    #|pub let DEP_TL : Int = { DEP_EMPTY.push(1); 42 }
+    #|pub struct DInner { v : Int }
+    #|impl Eq for DInner {
+    #|  fn equal(self : DInner, other : DInner) -> Bool { DEP_EMPTY.push(2); self.v == other.v }
+    #|}
+  let dep_cr = check_source_files_full("ev_dep", ["lib.pion"], [dep_src])
+  assert_true(dep_cr.diagnostics.length() == 0, check_result_to_json(dep_cr.diagnostics))
+  let src =
+    #|import "ev_dep" as dep
+    #|let G_EMPTY : Array[Int] = []
+    #|#thread_local
+    #|let LOCAL_TL : Int = { G_EMPTY.push(1); 7 }
+    #|struct Msg { n : Int }
+    #|#into
+    #|fn Msg::from_arr(xs : Array[Int]) -> Msg { xs.clear(); Msg::{ n: 5 } }
+    #|struct Inner { v : Int }
+    #|impl Eq for Inner {
+    #|  fn equal(self : Inner, other : Inner) -> Bool { G_EMPTY.push(3); self.v == other.v }
+    #|}
+    #|#derive(Eq)
+    #|struct Outer { inner : Inner }
+    #|#derive(Eq)
+    #|struct DOuter { inner : dep::DInner }
+    #|#derive(Eq)
+    #|struct SelfRec { n : Int; next : Option[SelfRec] }
+    #|fn take_bb(a : Bool, b : Bool) -> Bool { a && b }
+    #|fn take_bm(ok : Bool, into _m : Msg) -> Bool { ok }
+    #|fn take_bi(a : Bool, n : Int) -> (Bool, Int) { (a, n) }
+    #|fn wipe(xs : Array[Int]) -> Bool { xs.clear(); true }
+    #|fn wipe_msg(xs : Array[Int]) -> String { xs.clear(); "wiped" }
+    #|pub fn c_arr_eq(xs : Array[Int]) -> Bool { take_bb(xs == [1], wipe(xs)) }
+    #|pub fn c_to_imm(xs : Array[Int]) -> Unit { debug_assert(!xs.to_imm().is_empty(), wipe_msg(xs)) }
+    #|pub fn c_into_pure(xs : Array[Int]) -> Bool { take_bm(!xs.is_empty(), xs) }
+    #|pub fn c_into_eq(xs : Array[Int]) -> Bool { take_bm(xs == [1], xs) }
+    #|pub fn c_tl_local() -> (Bool, Int) { take_bi(G_EMPTY.is_empty(), LOCAL_TL) }
+    #|pub fn c_tl_dep() -> (Bool, Int) { take_bi(dep::DEP_EMPTY.is_empty(), dep::DEP_TL) }
+    #|pub fn c_nested_eq(a : Outer, b : Outer) -> (Bool, Int) { take_bi(a == b, G_EMPTY.length()) }
+    #|pub fn c_dep_eq(a : DOuter, b : DOuter) -> (Bool, Int) { take_bi(a == b, dep::DEP_EMPTY.length()) }
+    #|pub fn c_self_rec(a : SelfRec, b : SelfRec) -> Bool { a == b }
+    #|struct K { id : Int; s : String }
+    #|impl Eq for K {
+    #|  fn equal(self : K, other : K) -> Bool { G_EMPTY.push(self.id); self.s == other.s }
+    #|}
+    #|enum Tag { Target; Other }
+    #|let TARGET : Tag = Tag::Target
+    #|impl Eq for Tag {
+    #|  fn equal(self : Tag, other : Tag) -> Bool {
+    #|    G_EMPTY.push(9)
+    #|    match (self, other) { (Target, Target) => true; (Other, Other) => true; _ => false }
+    #|  }
+    #|}
+    #|pub fn c_eq_slot[T : Eq](a : T, b : T, x : K, y : K) -> Bool { take_bb(a == b, x == y) }
+    #|pub fn c_eq_slot_call(k1 : K, k2 : K) -> Bool { c_eq_slot(k1, k2, k1, k2) }
+    #|pub fn c_is_pat(v : Tag) -> Bool { take_bb(G_EMPTY.is_empty(), v is TARGET) }
+    #|pub fn c_is_pat_nested(v : Option[Tag]) -> Bool { take_bb(G_EMPTY.is_empty(), v is Some(TARGET)) }
+    #|pub fn c_tl_branch_join(cond : Bool) -> (Bool, Int) {
+    #|  if cond { let _ = LOCAL_TL }
+    #|  take_bi(G_EMPTY.is_empty(), LOCAL_TL)
+    #|}
+  let imports = [ImportedPkg::{ name: "ev_dep", tc: dep_cr.tc }]
+  let cr = check_source_files_with_imports("ev_app", ["app.pion"], [src], imports, false)
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, false, "").ssa
+  let f_arr = pir_test_extract_fn_ssa(ssa, "fn_c_arr_eq(")
+  assert_true(f_arr.index_of("call $pion_eq_") >= 0 && f_arr.index_of("call $pion_eq_") < f_arr.index_of("fn_wipe("), f_arr)
+  let f_imm = pir_test_extract_fn_ssa(ssa, "fn_c_to_imm(")
+  assert_true(f_imm.index_of("ceql") >= 0 && f_imm.index_of("ceql") < f_imm.index_of("fn_wipe_msg("), f_imm)
+  let f_into = pir_test_extract_fn_ssa(ssa, "fn_c_into_pure(")
+  assert_true(f_into.index_of("ceql") >= 0 && f_into.index_of("ceql") < f_into.index_of("Msg__from_arr("), f_into)
+  let f_ieq = pir_test_extract_fn_ssa(ssa, "fn_c_into_eq(")
+  assert_true(f_ieq.index_of("call $pion_eq_") >= 0 && f_ieq.index_of("call $pion_eq_") < f_ieq.index_of("Msg__from_arr("), f_ieq)
+  let f_tll = pir_test_extract_fn_ssa(ssa, "fn_c_tl_local(")
+  assert_true(f_tll.index_of("ceql") >= 0 && f_tll.index_of("ceql") < f_tll.index_of("LOCAL_TL"), f_tll)
+  let f_tld = pir_test_extract_fn_ssa(ssa, "fn_c_tl_dep(")
+  assert_true(f_tld.index_of("ceql") >= 0 && f_tld.index_of("ceql") < f_tld.index_of("DEP_TL"), f_tld)
+  let f_neq = pir_test_extract_fn_ssa(ssa, "fn_c_nested_eq(")
+  assert_true(f_neq.index_of("call $pion_eq_") >= 0 && f_neq.index_of("call $pion_eq_") < f_neq.index_of("G_EMPTY"), f_neq)
+  let f_deq = pir_test_extract_fn_ssa(ssa, "fn_c_dep_eq(")
+  assert_true(f_deq.index_of("call $pion_eq_") >= 0 && f_deq.index_of("call $pion_eq_") < f_deq.index_of("DEP_EMPTY"), f_deq)
+  let f_slot = pir_test_extract_fn_ssa(ssa, "fn_c_eq_slot__mono__ZQ_ZO(l %p0, l %p1, l %p2")
+  assert_true(f_slot.index_of("%tp_eq_T") >= 0, f_slot)
+  let c_slot = f_slot.index_of("call %tp_eq_T(")
+  let c_k = f_slot.index_of("call $pion_eq_")
+  assert_true(c_slot >= 0 && c_k >= 0 && c_slot < c_k, f_slot)
+  let f_isp = pir_test_extract_fn_ssa(ssa, "fn_c_is_pat(")
+  assert_true(f_isp.index_of("ceql") >= 0 && f_isp.index_of("ceql") < f_isp.index_of("call $pion_eq_"), f_isp)
+  let f_ispn = pir_test_extract_fn_ssa(ssa, "fn_c_is_pat_nested(")
+  assert_true(f_ispn.index_of("ceql") >= 0 && f_ispn.index_of("ceql") < f_ispn.index_of("call $pion_eq_"), f_ispn)
+  let f_tlbj = pir_test_extract_fn_ssa(ssa, "fn_c_tl_branch_join(")
+  let j_tlbj = slice_str(f_tlbj, f_tlbj.index_of("@pir_endif_"), f_tlbj.length())
+  assert_true(j_tlbj.index_of("ceql") >= 0 && j_tlbj.index_of("ceql") < j_tlbj.index_of("LOCAL_TL"), f_tlbj)
+}

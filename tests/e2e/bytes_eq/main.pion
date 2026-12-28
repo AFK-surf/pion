@@ -189,7 +189,14 @@ fn bytes_checks(sb : StringBuilder) -> Unit {
   mark(sb, eq_any(e0, e16))
 }
 
-// `Array[StrView]` membership compares view content, not view identity.
+fn sv_lt[T](a : T, b : T) -> Bool { a < b }
+fn sv_le[T](a : T, b : T) -> Bool { a <= b }
+fn sv_gt[T](a : T, b : T) -> Bool { a > b }
+fn sv_ge[T](a : T, b : T) -> Bool { a >= b }
+fn max_sv[T](a : T, b : T) -> T { if a < b { b } else { a } }
+
+// `Array[StrView]` membership compares view content, not view identity,
+// and ordering compares unsigned bytes then length with zero heap allocation.
 fn strview_checks(sb : StringBuilder) -> Unit {
   let s = "hello world"
   let t = "xhello worldx"
@@ -198,6 +205,166 @@ fn strview_checks(sb : StringBuilder) -> Unit {
   mark(sb, vs.contains(t.view(7, 12)))
   mark(sb, !vs.contains(t.view(0, 5)))
   mark(sb, vs == [t.view(1, 6), t.view(7, 12)])
+  let ba = "ba"
+  let vb = ba.view(0, 1)
+  let va = ba.view(1, 2)
+  mark(sb, !(vb < va))
+  mark(sb, va < vb)
+  mark(sb, !(vb <= va))
+  mark(sb, va <= vb)
+  mark(sb, vb > va)
+  mark(sb, !(va > vb))
+  mark(sb, vb >= va)
+  mark(sb, !(va >= vb))
+  let ab = "ab"
+  let p1 = ab.view(0, 1)
+  let p2 = ab.view(0, 2)
+  mark(sb, p1 < p2)
+  mark(sb, p1 <= p2)
+  mark(sb, p2 > p1)
+  mark(sb, p2 >= p1)
+  mark(sb, !(p2 < p1))
+  let e1 = "".view(0, 0)
+  let e2 = ab.view(1, 1)
+  mark(sb, e1 < p1)
+  mark(sb, p1 > e1)
+  mark(sb, !(e1 < e2))
+  mark(sb, !(e1 > e2))
+  mark(sb, e1 <= e2)
+  mark(sb, e1 >= e2)
+  let q = "ab"
+  let q1 = q.view(0, 1)
+  mark(sb, !(p1 < q1))
+  mark(sb, !(p1 > q1))
+  mark(sb, p1 <= q1)
+  mark(sb, p1 >= q1)
+  let hi = "\u{007f}\u{0080}\u{00e9}\u{20ac}"
+  let h0 = hi.view(0, 1)
+  let h1 = hi.view(1, 3)
+  let h2 = hi.view(3, 5)
+  let h3 = hi.view(5, 8)
+  mark(sb, h0 < h1)
+  mark(sb, h1 < h2)
+  mark(sb, h2 < h3)
+  mark(sb, !(h3 < h0))
+  mark(sb, !sv_lt(vb, va))
+  mark(sb, sv_le(p1, p2))
+  mark(sb, sv_gt(vb, va))
+  mark(sb, sv_ge(h2, h1))
+  mark(sb, max_sv(va, vb) == vb)
+  // Different addresses, matching prefix through byte 1 (with NUL), differing at byte 2.
+  let m1 = ("a" + "\u{0000}b").view(0, 3)
+  let m2 = ("a" + "\u{0000}c").view(0, 3)
+  mark(sb, m1 < m2)
+  mark(sb, m1 <= m2)
+  mark(sb, m2 > m1)
+  mark(sb, m2 >= m1)
+  mark(sb, !(m2 < m1))
+  let u1 = ("a" + "\u{0000}\u{007f}").view(0, 3)
+  let u2 = ("a" + "\u{0000}\u{0080}").view(0, 4)
+  mark(sb, u1 < u2)
+  mark(sb, u2 > u1)
+  let np = ("a" + "\u{0000}").view(0, 2)
+  mark(sb, np < m1)
+  mark(sb, m1 > np)
+  mark(sb, !(m1 < np))
+}
+
+let EQ_LOG : Array[Int] = []
+let IS_LOG : Array[Int] = []
+let BR_LOG : Array[Int] = []
+let BR_LOG2 : Array[Int] = []
+let WIPE_ARR : Array[Int] = [1]
+
+#thread_local
+let TL_BR : Int = {
+  BR_LOG.push(1)
+  9
+}
+
+#thread_local
+let TL_BR2 : Int = {
+  BR_LOG2.push(1)
+  9
+}
+
+struct K {
+  id : Int
+  s : String
+}
+
+impl Eq for K {
+  fn equal(self : K, other : K) -> Bool {
+    EQ_LOG.push(self.id)
+    self.s == other.s
+  }
+}
+
+enum Tag {
+  Target
+  Other
+}
+
+let TARGET : Tag = Tag::Target
+
+impl Eq for Tag {
+  fn equal(self : Tag, other : Tag) -> Bool {
+    IS_LOG.push(1)
+    match (self, other) {
+      (Target, Target) => true
+      (Other, Other) => true
+      _ => false
+    }
+  }
+}
+
+struct WK {
+  tag : Int
+}
+
+impl Eq for WK {
+  fn equal(self : WK, other : WK) -> Bool {
+    self.tag == other.tag && WIPE_ARR.length() > 0
+  }
+}
+
+fn take_bb(a : Bool, b : Bool) -> Bool { a && b }
+fn wipe(xs : Array[Int]) -> Bool { xs.clear(); true }
+fn probe_eq[T : Eq](a : T, b : T, x : K, y : K) -> Bool { take_bb(a == b, x == y) }
+fn probe_wipe[T : Eq](a : T, b : T, xs : Array[Int]) -> Bool { take_bb(a == b, wipe(xs)) }
+fn probe_wipe_ne[T : Eq](a : T, b : T, xs : Array[Int]) -> Bool { take_bb(!(a != b), wipe(xs)) }
+
+fn eval_tl_join1(cond : Bool) -> Bool {
+  if cond { let _ = TL_BR }
+  take_bb(BR_LOG.is_empty(), TL_BR == 9)
+}
+
+fn eval_tl_join2(cond : Bool) -> Bool {
+  if cond { let _ = TL_BR2 }
+  take_bb(BR_LOG2.is_empty(), TL_BR2 == 9)
+}
+
+fn eval_order_r2_checks(sb : StringBuilder) -> Unit {
+  let k1 = K::{ id: 1, s: "x" }
+  let k2 = K::{ id: 2, s: "x" }
+  let _ = probe_eq(k1, k2, k2, k1)
+  mark(sb, EQ_LOG.length() == 2 && EQ_LOG[0] == 1 && EQ_LOG[1] == 2)
+  let w1 = WK::{ tag: 7 }
+  let w2 = WK::{ tag: 7 }
+  let ok_w = probe_wipe(w1, w2, WIPE_ARR)
+  mark(sb, ok_w && WIPE_ARR.length() == 0)
+  WIPE_ARR.push(1)
+  let ok_wn = probe_wipe_ne(w1, w2, WIPE_ARR)
+  mark(sb, ok_wn && WIPE_ARR.length() == 0)
+  let xs : Array[Int] = [1]
+  mark(sb, probe_wipe(xs, [1], xs) && xs.length() == 0)
+  let t : Tag = Target
+  let ot : Option[Tag] = Some(Target)
+  mark(sb, take_bb(IS_LOG.is_empty(), t is TARGET) && IS_LOG.length() == 1)
+  mark(sb, take_bb(IS_LOG.length() == 1, ot is Some(TARGET)) && IS_LOG.length() == 2)
+  mark(sb, eval_tl_join1(false))
+  mark(sb, BR_LOG.length() == 1)
+  mark(sb, !eval_tl_join2(true) && BR_LOG2.length() == 1)
 }
 
 pub fn main(world : World) -> Int {
@@ -207,6 +374,8 @@ pub fn main(world : World) -> Int {
   view_checks(sb)
   sb.write_string(" ")
   strview_checks(sb)
+  sb.write_string(" ")
+  eval_order_r2_checks(sb)
   let out = sb.to_string()
   io_println(world, out)
   if out.contains("0") { 1 } else { 0 }
