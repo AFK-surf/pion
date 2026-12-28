@@ -1,0 +1,170 @@
+///|
+/// The report of one change to the tokens of the source: `put` is new before
+/// token `e` (it closes the tokens `opened`), and those from `i` up to `e` are left out.
+fn delim_report(path : String, source : String, lexed : RawLexResult, put : String, opened : Array[Int], i : Int, e : Int) -> Diagnostic {
+  let raw = fn(i : Int) -> String { raw_one_line(source.slice(lexed.starts[i], lexed.ends[i])) }
+  let line = fn(i : Int) -> Int { raw_tok_line(lexed.tokens[i].pos_nl) }
+  let col = fn(i : Int) -> Int { raw_tok_col(lexed.tokens[i].pos_nl) }
+  // Where a token ends: a `#|` string may do so on a later line.
+  let end = fn(i : Int) -> Span {
+    let lines = source.slice(lexed.starts[i], lexed.ends[i]).split("\n")
+    let n = lines.length() - 1
+    span_new(path, line(i) + n, lines[n].length() + (if n == 0 { col(i) } else { 1 }))
+  }
+  let mut what = "expected `" + put + "`"
+  for n, o in opened { what = what + (if n == 0 { " to close" } else { " and" }) + " the `" + raw(o) + "` on line " + line(o).to_string() }
+  if i < e {
+    let gone = raw_one_line(source.slice(lexed.starts[i], lexed.ends[e - 1]))
+    let sp = span_new(path, line(i), col(i))
+    let d = if put == "" {
+      diag_new(sp, "E_PARSE", "unexpected `" + gone + "`", "", gone, "remove this `" + gone + "`")
+    } else {
+      diag_new(sp, "E_PARSE", what + ", found `" + gone + "`", "`" + put + "`", gone, "write `" + put + "`")
+    }
+    for n in i..<e { d.edits.push(text_edit_replace(path, line(n), col(n), end(n).line, end(n).col, if n == i { put } else { "" }, "maybe")) }
+    return d
+  }
+  let o = if opened.length() > 0 { opened[0] } else { -1 }
+  // The first token of the line on which the opener stands, or else of the line before.
+  let b = raw_line_head(lexed.tokens, if o >= 0 { o } else { e - 1 })
+  let t = lexed.tokens[e]
+  let mut sp = span_new(path, line(e), col(e))
+  let mut text = if t.tag is TKwElse && put.ends_with("}") { put + " " } else { put }
+  let mut fix = "insert `" + put + "`"
+  let here = if o >= 0 {
+    col(e) >= col(b) && (t.tag is TKwElse || t.tag is TComma || !(delim_opener(t.tag) is TEof))
+  } else {
+    put != "{" && col(e) <= col(b)
+  }
+  if raw_tok_nl(t.pos_nl) && !here {
+    // At the end of the line before.
+    sp = end(e - 1)
+    if o >= 0 && lexed.tokens[o].tag is TLBrace && line(o) < sp.line || raw(e - 1).starts_with("#|") {
+      text = "\n" + source.slice(lexed.starts[b] + 1 - col(b), lexed.starts[b]) + put
+      fix = fix + " on a line of its own after line " + sp.line.to_string()
+    } else if o < 0 && put != "(" {
+      text = " " + put
+    }
+  }
+  let found = if t.tag is TEof { "end of file" } else { "`" + raw(e) + "`" }
+  let d = diag_new(sp, "E_PARSE", what + ", found " + found, "`" + put + "`", if t.tag is TEof { found } else { raw(e) }, fix)
+  d.edits.push(text_edit_insert_maybe(sp, 0, text))
+  d
+}
+
+///|
+/// Whether token `i` is one that a top-level declaration begins with; without
+/// `also_let` only one that no statement begins with.
+fn raw_starts_decl(toks : Array[RawTok], i : Int, also_let : Bool) -> Bool {
+  match toks[i].tag {
+    TKwLet => also_let
+    TKwFn => also_let || !(toks[i + 1].tag is TLParen)
+    TKwPub | TKwStruct | TKwEnum | TKwVal | TKwType | TKwImport | TKwExtern | TKwTrait | TKwImpl | THash => true
+    TIdent => {
+      let next = toks[i + 1].tag
+      match toks[i].val_str {
+        "test" | "bench" => next is TStringLit || next is TIdent && !raw_tok_nl(toks[i + 1].pos_nl)
+        "unsafe" => next is TKwFn || next is TKwExtern
+        "use" => next is TIdent
+        "const" | "function" => also_let && next is TIdent
+        _ => next is TStringLit
+      }
+    }
+    _ => false
+  }
+}
+
+///|
+/// Where the declaration that token `a` begins, or the attributes above it, ends:
+/// at the next one that stands no further right.
+fn raw_decl_end(toks : Array[RawTok], a : Int) -> Int {
+  let mut attr = toks[a].tag is THash
+  let mut b = a + 1
+  while b < toks.length() - 1 {
+    if raw_tok_col(toks[b].pos_nl) <= raw_tok_col(toks[a].pos_nl) && raw_starts_decl(toks, b, false) {
+      if !attr { break }
+      attr = toks[b].tag is THash
+    }
+    b = b + 1
+  }
+  b
+}
+
+///|
+/// Reads a file with a mistake once more, after the delimiters of each
+/// declaration where they do not pair were mended. `first` is how it was read.
+fn parse_mended(path : String, source : String, nest_limit : Int, starts : Array[Int], first : ParseResult) -> ParseResult {
+  let lexed = lex_raw_impl(path, source, true)
+  let toks = lexed.tokens
+  let last = toks.length() - 1
+  let told = lexed.told.copy()
+  let mended : Array[RawTok] = []
+  let mut same = true
+  let mut budget = 2000000
+  let mut seen = 0
+  let mut a = 0
+  while a < last {
+    let b = raw_decl_end(toks, a)
+    // No news from the line on where the lexer was out of step.
+    while seen < told.length() && (raw_tok_line(told[seen]) < raw_tok_line(toks[a].pos_nl) || !raw_tok_nl(told[seen])) { seen = seen + 1 }
+    let now : Array[RawTok] = []
+    for i in a..=b { now.push(toks[i]) }
+    if !delims_pair(now) {
+      let ds = delim_read(path, source, starts, now)
+      let was = delims_mend(path, source, starts, now, ds, mut budget)
+      let news : Array[Diagnostic] = []
+      let pairs = delim_pairs(now)
+      let mut i = 0
+      let mut k = 0
+      while k < now.length() {
+        let mut put = ""
+        let opened : Array[Int] = []
+        while was[k] < 0 {
+          put = put + (match now[k].tag { TInterpEnd => "}\"", TInterpStart => "\"\\{", t => raw_tok_fixed_str(t) })
+          if pairs[k] >= 0 && pairs[k] < k && was[pairs[k]] >= 0 { opened.push(a + was[pairs[k]]) }
+          k = k + 1
+        }
+        if put != "" || i < was[k] {
+          let d = delim_report(path, source, lexed, put, opened, a + i, a + was[k])
+          if (seen == told.length() || raw_tok_line(toks[a + was[k]].pos_nl) < raw_tok_line(told[seen])) && !raw_told(told, d.line, 9223372036854775807L) { news.push(d) }
+        }
+        i = was[k] + 1
+        k = k + 1
+      }
+      // It has to explain what the parser met; what is left on a line behind it is not said.
+      let left = delim_read(path, source, starts, now)
+      let further = delim_far(left) > delim_far(ds)
+      let mut n = news.length()
+      for d in left {
+        n = n + 1
+        if further { for e in news { if e.line == d.line && e.col <= d.col { n = n - 1; break } } }
+      }
+      if n <= ds.length() || news.length() < 2 && further {
+        same = false
+        let _ = now.pop()
+        for t in now { mended.push(t) }
+        for d in news {
+          lexed.diagnostics.push(d)
+          lexed.told.push(raw_pack_pos(d.line, d.col, false))
+        }
+        a = b
+      }
+    }
+    for i in a..<b { mended.push(toks[i]) }
+    a = b
+  }
+  if same { return first }
+  mended.push(toks[last])
+  let places : Array[Int64] = []
+  for t in lexed.told { places.push(raw_tok_at(t)) }
+  places.sort()
+  let read = parse_tokens(path, source, RawLexResult::{ tokens: mended, starts: [], ends: [], diagnostics: diag_in_order(lexed.diagnostics), told: places, stub_locs: lexed.stub_locs }, nest_limit, starts, None, None)
+  // Whatever was changed, a file with a mistake has one.
+  if read.diagnostics.length() == 0 { return first }
+  // In a file whose delimiters pair as they are, the layout may be what is unusual:
+  // then a line on which the parser stopped does so still.
+  if delims_pair(toks) {
+    for d in first.diagnostics { for e in read.diagnostics { if d.code == "E_PARSE" && e.code == "E_PARSE" && e.line == d.line { return first } } }
+  }
+  read
+}

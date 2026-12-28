@@ -1,0 +1,187 @@
+///|
+/// A change to the tokens: `drop` tokens left out from `at` on, and `put` in their
+/// place (`TEof`: nothing). `next`: the first token still to be judged then.
+struct Mend {
+  at : Int
+  drop : Int
+  put : TokTag
+  next : Int
+}
+
+///|
+fn delim_change(toks : Array[RawTok], m : Mend) -> Unit {
+  let mut pos = if m.at > 0 { raw_tok_at(toks[m.at - 1].pos_nl) } else { 0L }
+  for _ in 0..<m.drop { let _ = toks.remove(m.at) }
+  if m.put is TEof { return }
+  let t = toks[m.at]
+  if t.tag is TComma && raw_tok_nl(t.pos_nl) {
+    // It is the new one that begins this line.
+    pos = t.pos_nl
+    toks[m.at] = RawTok::{ tag: TComma, pos_nl: raw_tok_at(pos), val_str: "" }
+  }
+  toks.insert(m.at, RawTok::{ tag: m.put, pos_nl: pos, val_str: "" })
+}
+
+///|
+/// What could be wrong where the delimiters of `toks` first disagree. The
+/// parser stopped at token `p` (-1: not before that place).
+fn delim_tries(toks : Array[RawTok], f : DelimFault, p : Int) -> Array[Mend] {
+  let v = f.at
+  let tries : Array[Mend] = []
+  // `{{`: nobody writes two blocks in one place, so there is one too many.
+  if f.opener >= 0 && toks[f.opener].tag is TLBrace && toks[f.opener + 1].tag is TLBrace && !raw_tok_nl(toks[f.opener + 1].pos_nl) {
+    tries.push(Mend::{ at: f.opener, drop: 1, put: TEof, next: v - 1 })
+  }
+  // A line written twice.
+  for i in [v, f.opener] {
+    let a = raw_line_head(toks, i)
+    let n = delim_twice(toks, a)
+    if n > 0 { tries.push(Mend::{ at: a, drop: n, put: TEof, next: a }) }
+  }
+  let pairs = delim_pairs(toks)
+  // The same opener again, where nothing but another token can stand.
+  if p > 0 && p <= v && !(delim_closer(toks[p - 1].tag) is TEof) && delim_same(toks[p].tag, toks[p - 1].tag) {
+    tries.push(Mend::{ at: p, drop: 1, put: TEof, next: v })
+  }
+  if p <= v || raw_tok_line(toks[p].pos_nl) == raw_tok_line(toks[v].pos_nl) {
+    // What cannot go on there, or just before, ends: the innermost that is open is to be closed.
+    let mut o = p - 1
+    while o >= 0 && (delim_closer(toks[o].tag) is TEof || pairs[o] >= 0 && pairs[o] < p) { o = o - 1 }
+    for i in [p, p - 1, p - 2] {
+      if o >= 0 && i > o && (p <= v || !(toks[o].tag is TLBrace)) { tries.push(Mend::{ at: i, drop: 0, put: delim_closer(toks[o].tag), next: v + 1 }) }
+    }
+  }
+  if p > 0 && p <= v {
+    // The opener that the closer at `v` lacks:
+    let put = delim_opener(toks[v].tag)
+    // before the first field in `T::{ name: ...`,
+    if put is TLBrace && toks[p].tag is TColon && p > 1 { tries.push(Mend::{ at: p - 1, drop: 0, put: put, next: v + 2 }) }
+    if put is TLParen || put is TLBracket {
+      // between two words that follow each other on the line,
+      let mut i = p
+      while i > 0 && !raw_tok_nl(toks[i].pos_nl) && !(toks[i - 1].tag is TIdent && raw_starts_operand(toks[i].tag)) { i = i - 1 }
+      if i > 0 && !raw_tok_nl(toks[i].pos_nl) { tries.push(Mend::{ at: i, drop: 0, put: put, next: v + 2 }) }
+      // in `f)`,
+      if put is TLParen && toks[v - 1].tag is TIdent { tries.push(Mend::{ at: v, drop: 0, put: put, next: v + 2 }) }
+      // or where the expression begins, unless the closer stands there twice.
+      let on = toks[v + 1].tag is TDot || bin_prec(toks[v + 1].tag) > 0
+      if (p < v || on) && !delim_same(delim_opener(toks[v - 1].tag), put) {
+        i = if toks[p - 1].tag is TComma { p - 1 } else { p }
+        while i > 0 && !raw_tok_nl(toks[i].pos_nl) && !delim_starts(toks[i - 1].tag) { i = if pairs[i - 1] >= 0 && pairs[i - 1] < i { pairs[i - 1] } else { i - 1 } }
+        if i > 0 && !raw_tok_nl(toks[i].pos_nl) { tries.push(Mend::{ at: i, drop: 0, put: put, next: v + 2 }) }
+      }
+    }
+    // Or a closer too many, there or before it.
+    for i in [p, p - 1] { if !(delim_opener(toks[i].tag) is TEof) { tries.push(Mend::{ at: i, drop: 1, put: TEof, next: v }) } }
+    if !(put is TEof) { tries.push(Mend::{ at: p, drop: 0, put: put, next: v + 2 }) }
+  }
+  let closer = !(delim_opener(toks[v].tag) is TEof)
+  let h = if closer { delim_head(toks, v) } else { -1 }
+  if h >= 0 {
+    // A closer too many. The one meant for the line above it in the same column
+    // was read too soon, or that line lacks its opener.
+    let mut e = h + 1
+    while !raw_tok_nl(toks[e].pos_nl) { e = e + 1 }
+    let put = delim_opener(toks[v].tag)
+    let w = if delim_same(toks[e - 1].tag, put) { pairs[e - 1] } else if delim_same(delim_opener(toks[e - 1].tag), put) { e - 1 } else { -1 }
+    tries.push(if w >= 0 { Mend::{ at: w, drop: 1, put: TEof, next: v } } else { Mend::{ at: e, drop: 0, put: put, next: v + 2 } })
+  }
+  tries.push(Mend::{ at: v, drop: 0, put: TEof, next: v })
+  if f.opener >= 0 {
+    let put = delim_closer(toks[f.opener].tag)
+    // `<Tag name={value>`.
+    let mut e = f.opener + 1
+    while e < v && !raw_tok_nl(toks[e].pos_nl) { e = e + 1 }
+    // `(1, "a",`: before that comma.
+    if e == v && toks[v - 1].tag is TComma { tries.push(Mend::{ at: v - 1, drop: 0, put: put, next: v + 1 }) }
+    if toks[e - 1].tag is TGt { tries.push(Mend::{ at: if toks[e - 2].tag is TSlash { e - 2 } else { e - 1 }, drop: 0, put: put, next: v + 1 }) }
+    tries.push(Mend::{ at: v, drop: 0, put: put, next: v + 1 })
+    if closer { tries.push(Mend::{ at: v, drop: 1, put: put, next: v + 1 }) }
+  }
+  if closer || !(delim_closer(toks[v].tag) is TEof) { tries.push(Mend::{ at: v, drop: 1, put: TEof, next: v }) }
+  if f.opener >= 0 { tries.push(Mend::{ at: f.opener, drop: 1, put: TEof, next: v - 1 }) }
+  // (Before the first token of a file nothing is missing.)
+  if closer && v > 0 { tries.push(Mend::{ at: v, drop: 0, put: delim_opener(toks[v].tag), next: v + 2 }) }
+  tries
+}
+
+///|
+/// Where the parser stops in one declaration; the last token is the first of the next one.
+fn delim_read(path : String, source : String, starts : Array[Int], toks : Array[RawTok]) -> Array[Diagnostic] {
+  let alone = toks.copy()
+  let last = alone.length() - 1
+  alone[last] = RawTok::{ tag: TEof, pos_nl: alone[last].pos_nl, val_str: "" }
+  let stops : Array[Diagnostic] = []
+  for d in parse_tokens(path, source, RawLexResult::{ tokens: alone, starts: [], ends: [], diagnostics: [], told: [], stub_locs: Map([]) }, PARSE_NEST_LIMIT, starts, None, None).diagnostics {
+    // `A => ...` where no arm can stand is a stop, too.
+    if d.code == "E_PARSE" || d.code == "E_HABIT_ARROW_FN" { stops.push(d) }
+  }
+  stops
+}
+
+///|
+/// How far it got: up to the first report, or past every place.
+fn delim_far(ds : Array[Diagnostic]) -> Int64 {
+  if ds.length() == 0 { 9223372036854775807L } else { raw_pack_pos(ds[0].line, ds[0].col, false) }
+}
+
+///|
+/// Makes the delimiters of one declaration pair, by its indentation: at each
+/// place where they disagree, the change after which the rest agrees best, and
+/// of several the one with which the parser gets furthest. `ds` is what the
+/// parser says without them. Returns for each token of `toks` which one it was,
+/// -1 for a new one. `budget`: how many more tokens may be read for that.
+fn delims_mend(path : String, source : String, starts : Array[Int], toks : Array[RawTok], ds : Array[Diagnostic], mut budget : Int) -> Array[Int] {
+  let was : Array[Int] = []
+  for i, _ in toks { was.push(i) }
+  let mut stop = delim_far(ds)
+  let mut from = 0
+  while budget > 0 && !delims_pair(toks) {
+    let f = delim_fault(toks, from, false)
+    // More than a hundred are no slips.
+    if f.at < from || f.n > 100 { break }
+    let mut p = toks.length() - 1
+    while p >= 0 && (was[p] < 0 || raw_tok_at(toks[p].pos_nl) != stop) { p = p - 1 }
+    let tries = delim_tries(toks, f, p)
+    let mut best = tries[0]
+    let mut least = f.n
+    let mut far = -1L
+    for m in tries {
+      let after = toks.copy()
+      delim_change(after, m)
+      // Another token in the place of this one is two changes.
+      let n = delim_fault(after, m.next, m.drop == 0 && m.put is TEof).n + (if m.drop > 0 && !(m.put is TEof) { 1 } else { 0 })
+      if n > least { continue }
+      let mut k = delim_far(delim_read(path, source, starts, after))
+      // No further if it stops at what stands there now, unless both are closers.
+      let row = !(delim_opener(toks[m.at].tag) is TEof || delim_opener(after[m.at].tag) is TEof)
+      if m.drop > 0 && !row && k == raw_tok_at(after[m.at].pos_nl) { k = raw_tok_at(toks[m.at].pos_nl) }
+      // Not if it is this change that stops the parser (what follows may do so where
+      // the layout wants the change), nor an opener there that does not help it on.
+      let b = if m.at == f.at { m.at - 1 } else if m.put is TEof { m.at } else { m.at + 1 }
+      if k < stop && b >= 0 && k <= raw_tok_at(after[b].pos_nl) { continue }
+      if k <= stop && m.at <= p && p < f.at && !(delim_closer(m.put) is TEof) { continue }
+      if n < least || k > far {
+        least = n
+        far = k
+        best = m
+      }
+    }
+    delim_change(toks, best)
+    stop = far
+    for _ in 0..<best.drop { let _ = was.remove(best.at) }
+    if !(best.put is TEof) { was.insert(best.at, -1) }
+    from = if best.drop == 0 && best.put is TEof { best.next + 1 } else { best.next }
+    budget = budget - toks.length() * tries.length()
+  }
+  was
+}
+
+///|
+fn delims_pair(toks : Array[RawTok]) -> Bool {
+  let pairs = delim_pairs(toks)
+  for i, t in toks {
+    if pairs[i] < 0 && !(delim_closer(t.tag) is TEof && delim_opener(t.tag) is TEof) { return false }
+  }
+  true
+}

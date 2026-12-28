@@ -1,0 +1,195 @@
+///|
+/// A closer closes none further out than this.
+let DELIM_REACH : Int = 64
+
+///|
+/// For each token of `toks` the one that closes or opens it, -1 for all the
+/// others. A `}` closes the nearest `{`, whatever stands open between the two;
+/// a `)` or `]` reaches no further than the block or `\{...}` around it.
+fn delim_pairs(toks : Array[RawTok]) -> Array[Int] {
+  let pairs : Array[Int] = Array::make(toks.length(), -1)
+  let open : Array[Int] = []
+  for i, t in toks {
+    let opener = delim_opener(t.tag)
+    if !(opener is TEof) {
+      let mut k = open.length() - 1
+      let low = k - DELIM_REACH
+      while k >= 0 && k > low && !delim_same(toks[open[k]].tag, opener) &&
+        (opener is TLBrace || !(toks[open[k]].tag is TLBrace || toks[open[k]].tag is TInterpStart)) {
+        k = k - 1
+      }
+      if k >= 0 && delim_same(toks[open[k]].tag, opener) {
+        pairs[i] = open[k]
+        pairs[open[k]] = i
+        while open.length() > k { let _ = open.pop() }
+      }
+    }
+    if !(delim_closer(t.tag) is TEof) { open.push(i) }
+  }
+  pairs
+}
+
+///|
+/// The token that a closer closes; `TEof` for every other token.
+fn delim_opener(t : TokTag) -> TokTag {
+  match t { TRBrace => TLBrace; TRParen => TLParen; TRBracket => TLBracket; TInterpMid | TInterpEnd => TInterpStart; _ => TEof }
+}
+
+///|
+/// The one that closes an opener; `TEof` for every other token.
+fn delim_closer(t : TokTag) -> TokTag {
+  match t { TLBrace => TRBrace; TLParen => TRParen; TLBracket => TRBracket; TInterpStart | TInterpMid => TInterpEnd; _ => TEof }
+}
+
+///|
+fn delim_same(open : TokTag, want : TokTag) -> Bool {
+  match want {
+    TLBrace => open is TLBrace
+    TLParen => open is TLParen
+    TLBracket => open is TLBracket
+    _ => open is TInterpStart || open is TInterpMid
+  }
+}
+
+///|
+/// Where the next item of a list begins: the list was opened by token `open`
+/// (-1: the file), the last item began at token `start`. After a mistake in
+/// that item the next one is what stands first on a later line in the same
+/// column; or the end of the list. A line further left belongs to a list
+/// around this one, which goes on there.
+fn p_next_item(p : Parser, open : Int, start : Int) -> Int {
+  if p.failed_at >= start {
+    p_resume(p, open, start, false)
+  }
+  p_skip_semis(p)
+  p.pos
+}
+
+///|
+/// The parser gave up in the item that began at token `start`. `commas`: the
+/// items are separated by commas, on one line or on many.
+fn p_resume(p : Parser, open : Int, start : Int, commas : Bool) -> Unit {
+  let last = p.tokens.length() - 1
+  if p.nest_overflow_diag >= 0 || start == last { return }
+  if p.pairs.length() == 0 { p.pairs = delim_pairs(p.tokens) }
+  if commas && p.pairs[open] < open { return }
+  if p.failed_said && raw_told(p.told, raw_tok_line(p.tokens[p.failed_at].pos_nl), raw_tok_at(p.tokens[start].pos_nl)) {
+    // This item is known to be broken: what the parser met is what is left of it.
+    let _ = p.diagnostics.pop()
+    p.failed_said = false
+  }
+  let end = if open < 0 || p.pairs[open] < open { last } else { p.pairs[open] }
+  // The parser is behind the end of this list already.
+  if start > end { return }
+  // The children of a JSX element stand deeper than it.
+  let jsx = if open >= 0 && p.tokens[open].tag is TGt { p_jsx_col(p) } else { 0 }
+  let col = p_list_col(p, open, end)
+  // Whether what is wrong stands in front of a declaration on the same line, as in
+  // `pub(crate) fn`: that one is read (but not an attribute, or a keyword that ends the line).
+  let mut front = open < 0
+  for j in start..<p.failed_at { front = front && (p.tokens[j].tag is TKwPub || !raw_starts_decl(p.tokens, j, true)) }
+  let mut i = start
+  let mut fun = false
+  while i < end {
+    let t = p.tokens[i]
+    if i == p.failed_at && t.tag is TFatArrow && open >= 0 {
+      // Match arms, but this is not the list of a `match`.
+      i = end
+      break
+    }
+    fun = fun || t.tag is TKwFn || t.tag is TStringLit && i > 0 && p.tokens[i - 1].tag is TIdent
+    if open < 0 && fun && i >= p.failed_at && t.tag is TLBrace {
+      // The body of a function (or a `test`) whose head is wrong.
+      p.pos = i + 1
+      p.failed_at = -1
+      p_parse_stmts_to_rbrace(p, [])
+      return
+    }
+    if i > start && i >= p.failed_at {
+      let end_tag = t.tag is TLt && p.tokens[i + 1].tag is TSlash
+      if commas && t.tag is TComma || end_tag && jsx > 0 && i == p.failed_at { break }
+      front = front && !raw_tok_nl(t.pos_nl)
+      if front && !(t.tag is THash) && raw_starts_decl(p.tokens, i, true) && !raw_tok_nl(p.tokens[i + 1].pos_nl) {
+        p.lost = p.lost - 1
+        break
+      }
+      if raw_tok_nl(t.pos_nl) {
+        let c = raw_tok_col(t.pos_nl)
+        if open >= 0 && (c < col || c <= jsx) {
+          if end_tag && jsx > 0 { break }
+          return
+        }
+        if c <= col && !raw_goes_on(p.tokens, i) &&
+          (if open < 0 { raw_starts_decl(p.tokens, i, true) } else { !end_tag && delim_opener(t.tag) is TEof && (jsx > 0 || !(t.tag is TLBrace)) }) { break }
+      }
+    }
+    i = p_past(p, i, end)
+  }
+  if i == last && p.failed_at == last { return }
+  p.pos = i
+  p.resumed_at = i
+  p.failed_at = -1
+}
+
+///|
+/// The column of the first item of a list that stands first on its line.
+fn p_list_col(p : Parser, open : Int, end : Int) -> Int {
+  if p.list_cols.get(open) is Some(c) { return c }
+  let mut i = open + 1
+  while i > 0 && i < end && !raw_tok_nl(p.tokens[i].pos_nl) { i = p_past(p, i, end) }
+  let col = raw_tok_col(p.tokens[i].pos_nl)
+  p.list_cols.set(open, col)
+  col
+}
+
+///|
+/// The token after token `i` and, if it opens something that ends before `end`, all of that.
+fn p_past(p : Parser, i : Int, end : Int) -> Int {
+  if p.pairs[i] > i && p.pairs[i] < end { p.pairs[i] + 1 } else { i + 1 }
+}
+
+///|
+/// Whether the line that token `i` begins goes on with what the line before left open.
+fn raw_goes_on(toks : Array[RawTok], i : Int) -> Bool {
+  if i == 0 { return false }
+  let before = toks[i - 1].tag
+  let t = toks[i].tag
+  (before is TEq || before is TFatArrow || before is TArrow || before is TColon || bin_prec(before) > 0 && !(before is TGt)) &&
+    !(t is TKwLet || t is TKwGuard || t is TKwFor || t is TKwWhile || raw_starts_decl(toks, i, false))
+}
+
+///|
+/// Whether one of the reports of `told` (`RawLexResult`) may be the cause of what is
+/// wrong on `line`: it stands there, or before it but not before `start`.
+fn raw_told(told : Array[Int64], line : Int, start : Int64) -> Bool {
+  // They are in order.
+  let mut lo = 0
+  let mut hi = told.length()
+  while lo < hi {
+    let mid = (lo + hi) / 2
+    if raw_tok_line(told[mid]) <= line { lo = mid + 1 } else { hi = mid }
+  }
+  lo > 0 && (raw_tok_line(told[lo - 1]) == line || raw_tok_at(told[lo - 1]) >= start)
+}
+
+///|
+/// Reports that the interpolation `\{...}` is not closed at this token. The lexer
+/// sees that later, where the string goes on or ends: its report moves here.
+fn p_open_interp(p : Parser) -> Unit {
+  let sp = p_peek_span(p)
+  let found = p_peek_raw(p)
+  let mut i = 0
+  let mut hi = p.lexed
+  while i < hi {
+    let mid = (i + hi) / 2
+    if p.diagnostics[mid].line < sp.line { i = mid + 1 } else { hi = mid }
+  }
+  while i < p.lexed && p.diagnostics[i].line == sp.line && (p.diagnostics[i].expected != "`}`" || p.diagnostics[i].col <= sp.col) { i = i + 1 }
+  if i < p.lexed && p.diagnostics[i].line == sp.line {
+    let at = p_last_end(p)
+    let d = diag_new(at, "E_PARSE", "expected `}`, found `" + found + "`", "`}`", found, p.diagnostics[i].fixit)
+    d.edits.push(text_edit_insert_maybe(at, 0, "}"))
+    p.diagnostics[i] = d
+  }
+  p_expected(p, "expected `}` to close string interpolation", "`}`", "close the interpolation expression with `}`")
+}

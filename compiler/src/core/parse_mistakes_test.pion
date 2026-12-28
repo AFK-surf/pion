@@ -1,0 +1,2478 @@
+///|
+/// What the parser says of `src`: `line:col message; fix-it` for each mistake, with
+/// what its edits put there in quotes, behind their place if they stand elsewhere.
+/// They make the file parse, or what is still wrong follows them.
+fn mistakes_said(src : String) -> String {
+  let out : Array[String] = []
+  let edits : Array[TextEdit] = []
+  let show = fn(s : String) -> String { s.replace("\n", "\\n") }
+  for d in parse_source("a.pion", src).diagnostics {
+    let at = d.line.to_string() + ":" + d.col.to_string()
+    let mut s = (if d.code == "E_PARSE" { "" } else { d.code + " " }) + at + " " + show(d.message) + "; " + d.fixit
+    for e in d.edits {
+      let (from, to) = (e.line.to_string() + ":" + e.col.to_string(), e.end_line.to_string() + ":" + e.end_col.to_string())
+      s = s + " " + (if from != to { from + "-" + to + " " } else if from != at { from + " " } else { "" }) + "'" + show(e.replacement) + "'"
+      edits.push(e)
+    }
+    out.push(s)
+  }
+  if edits.length() > 0 {
+    let left = parse_source("a.pion", apply_edits(src, "a.pion", edits)).diagnostics
+    if left.length() > 0 { out.push("then: " + left[0].line.to_string() + ":" + left[0].col.to_string() + " " + left[0].message) }
+  }
+  out.join("\n")
+}
+
+///|
+/// `cases`: sources with what is said of each behind a line `--`, and a line `==` between two.
+fn check_mistakes(cases : String) -> Unit {
+  for c in cases.split("\n==\n") {
+    let parts = c.split("\n--\n")
+    let said = mistakes_said(parts[0].to_string())
+    assert_true(said == parts[1].to_string(), parts[0].to_string() + "\n--\n" + said)
+  }
+}
+
+///|
+/// The delimiters of `src` that close each other, as `opener..closer` with the places of the two.
+fn pairs_said(src : String) -> String {
+  let r = lex_raw_impl("a.pion", src, true)
+  let out : Array[String] = []
+  for i, k in delim_pairs(r.tokens) {
+    if k > i { out.push(r.starts[i].to_string() + ".." + r.starts[k].to_string()) }
+  }
+  out.join(" ")
+}
+
+///|
+test "parser mistakes: which delimiter closes which" {
+  assert_eq(pairs_said("{ ( [ ] ) }"), "0..10 2..8 4..6")
+  // What a closer passes over is not closed any more.
+  assert_eq(pairs_said("( [ ) ]"), "0..4")
+  assert_eq(pairs_said("{ ( [ } ] )"), "0..6")
+  // A `)` or a `]` stays in its block, and in its interpolation.
+  assert_eq(pairs_said("( { ) }"), "2..6")
+  assert_eq(pairs_said("[ { ] }"), "2..6")
+  assert_eq(pairs_said("( \"a \\{ ) } b\" )"), "0..15 2..10")
+  assert_eq(pairs_said("{ \"a \\{ } b\" }"), "0..13 2..8")
+  let times = fn(s : String, n : Int) -> String { Array::make(n, s).join("") }
+  assert_eq(pairs_said("(" + times("[", 64) + ")"), "0..65")
+  assert_eq(pairs_said("(" + times("[", 65) + ")"), "")
+}
+
+///|
+test "parser mistakes: a missing delimiter is reported where it is to be put" {
+  let cases =
+  #|fn a(x : Int) -> Int {
+  #|  if x > 1 {
+  #|    f(x)
+  #|  x
+  #|}
+  #|--
+  #|3:9 expected `}` to close the `{` on line 2, found `x`; insert `}` on a line of its own after line 3 '\n  }'
+  #|==
+  #|fn a(x : Int) -> Int {
+  #|  if x > 1 {
+  #|    f(x)
+  #|  }
+  #|  x
+  #|
+  #|fn b() -> Int { 1 }
+  #|--
+  #|5:4 expected `}` to close the `{` on line 1, found `fn`; insert `}` on a line of its own after line 5 '\n}'
+  #|==
+  #|fn a(x : Int) -> Int {
+  #|  if x > 1 {
+  #|    f(x)
+  #|  else {
+  #|    x
+  #|  }
+  #|}
+  #|--
+  #|4:3 expected `}` to close the `{` on line 2, found `else`; insert `}` '} '
+  #|==
+  #|fn a(x : Int) -> Int {
+  #|  if x > 1
+  #|    f(x)
+  #|  }
+  #|  x
+  #|}
+  #|--
+  #|2:11 expected `{`, found `f`; insert `{` ' {'
+  #|==
+  #|fn a(xs : Array[Int]) -> Int {
+  #|  let n = sum(xs, 1
+  #|  n
+  #|}
+  #|--
+  #|2:20 expected `)` to close the `(` on line 2, found `n`; insert `)` ')'
+  #|==
+  #|fn a(xs : Array[Int]) -> Int {
+  #|  each(xs, fn(x) {
+  #|    f(x)
+  #|  let n = 1
+  #|  n
+  #|}
+  #|--
+  #|3:9 expected `})` to close the `{` on line 2 and the `(` on line 2, found `let`; insert `})` on a line of its own after line 3 '\n  })'
+  #|==
+  #|fn a() -> Array[Int] {
+  #|  let xs = [
+  #|    1,
+  #|    2,
+  #|  xs
+  #|}
+  #|--
+  #|4:7 expected `]` to close the `[` on line 2, found `xs`; insert `]` ']'
+  #|==
+  #|fn a() -> Int {
+  #|  f(1
+  #|  f(1
+  #|}
+  #|
+  #|fn b() -> Int {
+  #|  if x {
+  #|    1
+  #|  2 }
+  #|--
+  #|2:6 expected `)` to close the `(` on line 2, found `f`; insert `)` ')'
+  #|3:6 expected `)` to close the `(` on line 3, found `}`; insert `)` ')'
+  #|8:6 expected `}` to close the `{` on line 7, found `2`; insert `}` on a line of its own after line 8 '\n  }'
+  #|==
+  #|let a = [f(0 +
+  #|--
+  #|1:15 expected expression, found end of file; provide a valid expression
+  #|==
+  #|fn a() -> Int {
+  #|  let (n, m = pair()
+  #|  n
+  #|}
+  #|--
+  #|2:13 expected `)` to close the `(` on line 2, found `=`; insert `)` ')'
+  #|==
+  #|fn a(x : Int, y : Int -> Int {
+  #|  x
+  #|}
+  #|--
+  #|1:23 expected `)` to close the `(` on line 1, found `->`; insert `)` ')'
+  #|==
+  #|fn a(x : Map[String, Array[Int]) -> Array[Int {
+  #|  x
+  #|}
+  #|--
+  #|1:32 expected `,` or `]`, found `)`; insert matching `]`
+  #|==
+  #|fn a(x : Int) -> Int {
+  #|  let y = x.max)
+  #|  let z = x, 2, 3]
+  #|  y
+  #|}
+  #|--
+  #|2:16 expected `(`, found `)`; insert `(` '('
+  #|3:11 expected `[`, found `x`; insert `[` '['
+  #|==
+  #|fn a() -> P {
+  #|  P:: x: 1, y: 2 }
+  #|}
+  #|--
+  #|2:7 expected `{`, found `x`; insert `{` '{'
+  #|==
+  #|fn a() -> String, Bool) {
+  #|  let n, m) = pair()
+  #|  n
+  #|}
+  #|--
+  #|1:11 expected `(`, found `String`; insert `(` '('
+  #|2:7 expected `(`, found `n`; insert `(` '('
+  #|==
+  #|fn a(x : Int) -> Int {
+  #|  match x {
+  #|    1 => {
+  #|      f(x)
+  #|      2
+  #|    _ => 3
+  #|  }
+  #|}
+  #|--
+  #|5:8 expected `}` to close the `{` on line 3, found `_`; insert `}` on a line of its own after line 5 '\n    }'
+  #|==
+  #|struct P {
+  #|  x : Int
+  #|  y : Int
+  #|
+  #|enum E {
+  #|  A(Int, Int
+  #|  B
+  #|
+  #|trait T {
+  #|  fn m(self : Self) -> Int
+  #|
+  #|impl T for P {
+  #|  fn m(self : P) -> Int {
+  #|    self.x
+  #|  fn n(self : P) -> Int { 1 }
+  #|}
+  #|
+  #|test "t" {
+  #|  f(1)
+  #|
+  #|fn b() -> Int { 1 }
+  #|--
+  #|3:10 expected `}` to close the `{` on line 1, found `enum`; insert `}` on a line of its own after line 3 '\n}'
+  #|6:13 expected `)` to close the `(` on line 6, found `B`; insert `)` ')'
+  #|7:4 expected `}` to close the `{` on line 5, found `trait`; insert `}` on a line of its own after line 7 '\n}'
+  #|10:27 expected `}` to close the `{` on line 9, found `impl`; insert `}` on a line of its own after line 10 '\n}'
+  #|14:11 expected `}` to close the `{` on line 13, found `fn`; insert `}` on a line of its own after line 14 '\n  }'
+  #|19:7 expected `}` to close the `{` on line 18, found `fn`; insert `}` on a line of its own after line 19 '\n}'
+  #|==
+  #|fn a(x : Int) -> Int {
+  #|  walk([1, 2], fn(y) {
+  #|    f(x, y
+  #|--
+  #|3:11 expected `)})}` to close the `(` on line 3 and the `{` on line 2 and the `(` on line 2 and the `{` on line 1, found end of file; insert `)})}` ')})}'
+  #|==
+  #|fn a(x : Int) -> String {
+  #|  let s = "a \{f(x} b"
+  #|  "a \{x b"
+  #|}
+  #|--
+  #|2:19 expected `)` to close the `(` on line 2, found `} b"`; insert `)` ')'
+  #|3:9 expected `}`, found `b`; close the interpolation `\{...}` with `}` '}'
+  #|==
+  #|fn a() -> Int {
+  #|  1
+  #|
+  #|pub fn b() -> Int {
+  #|  1
+  #|
+  #|struct S {
+  #|  x : Int
+  #|
+  #|val struct V {
+  #|  x : Int
+  #|
+  #|enum E {
+  #|  A
+  #|
+  #|import "a" as a
+  #|
+  #|fn c() -> Int {
+  #|  1
+  #|
+  #|extern "C" fn d() -> Int
+  #|
+  #|fn e() -> Int {
+  #|  1
+  #|
+  #|unsafe fn f() -> Int {
+  #|  1
+  #|
+  #|trait T {
+  #|  fn m(self : Self) -> Int
+  #|
+  #|impl T for S {
+  #|  fn m(self : S) -> Int { 1 }
+  #|
+  #|#derive(Eq)
+  #|struct G {
+  #|  x : Int
+  #|
+  #|test "a" {
+  #|  1
+  #|
+  #|bench "b" {
+  #|  1
+  #|
+  #|let N : Int = 1
+  #|--
+  #|2:4 expected `}` to close the `{` on line 1, found `pub`; insert `}` on a line of its own after line 2 '\n}'
+  #|5:4 expected `}` to close the `{` on line 4, found `struct`; insert `}` on a line of its own after line 5 '\n}'
+  #|8:10 expected `}` to close the `{` on line 7, found `val`; insert `}` on a line of its own after line 8 '\n}'
+  #|11:10 expected `}` to close the `{` on line 10, found `enum`; insert `}` on a line of its own after line 11 '\n}'
+  #|14:4 expected `}` to close the `{` on line 13, found `import`; insert `}` on a line of its own after line 14 '\n}'
+  #|19:4 expected `}` to close the `{` on line 18, found `extern`; insert `}` on a line of its own after line 19 '\n}'
+  #|24:4 expected `}` to close the `{` on line 23, found `unsafe`; insert `}` on a line of its own after line 24 '\n}'
+  #|27:4 expected `}` to close the `{` on line 26, found `trait`; insert `}` on a line of its own after line 27 '\n}'
+  #|30:27 expected `}` to close the `{` on line 29, found `impl`; insert `}` on a line of its own after line 30 '\n}'
+  #|33:30 expected `}` to close the `{` on line 32, found `#`; insert `}` on a line of its own after line 33 '\n}'
+  #|37:10 expected `}` to close the `{` on line 36, found `test`; insert `}` on a line of its own after line 37 '\n}'
+  #|40:4 expected `}` to close the `{` on line 39, found `bench`; insert `}` on a line of its own after line 40 '\n}'
+  #|43:4 expected `}` to close the `{` on line 42, found `let`; insert `}` on a line of its own after line 43 '\n}'
+  #|==
+  #|fn a() -> Unit {
+  #|  f(
+  #|    1,
+  #|    #|b
+  #|    #|c
+  #|  g(1)
+  #|}
+  #|--
+  #|5:8 expected `)` to close the `(` on line 2, found `g`; insert `)` on a line of its own after line 5 '\n  )'
+  #|==
+  #|fn a() -> P {
+  #|    x: 1,
+  #|    y: 2,
+  #|  }
+  #|}
+  #|
+  #|fn b() -> Int {
+  #|    (1, 2),
+  #|    (3, 4),
+  #|  ]
+  #|  xs.length()
+  #|}
+  #|--
+  #|1:14 expected `{`, found `x`; insert `{` ' {'
+  #|7:16 expected `[`, found `(`; insert `[` ' ['
+  #|==
+  #|fn a() -> Int {
+  #|  let a, b) = f()
+  #|  a
+  #|}
+  #|
+  #|fn b(c : Int) -> Int {
+  #|  let d = 1, 2)
+  #|  d.0
+  #|}
+  #|
+  #|fn c(a : Int) -> Int {
+  #|  let d : Int, Int) = f()
+  #|  d.0
+  #|}
+  #|
+  #|fn d(a : Int, b : Int) -> Int {
+  #|  while a + b) * 2 > 1 { f() }
+  #|  if a + b) * 2 > 1 { f() }
+  #|  1
+  #|}
+  #|
+  #|fn e(a : Int, b : Int) -> Int {
+  #|  if a + b) * 2 > 1 { f() }
+  #|  1
+  #|}
+  #|
+  #|fn f(a : Int, b : Int) -> Int {
+  #|  match a, b) { _ => 1 }
+  #|}
+  #|
+  #|fn g(a : Int, b : Int) -> Int {
+  #|  for x in a, b] { f(x) }
+  #|  1
+  #|}
+  #|
+  #|fn h(a : Int) -> Int {
+  #|  match a {
+  #|    1 => a + 2) * 3
+  #|    _ => 1
+  #|  }
+  #|}
+  #|
+  #|fn i(a : Int) -> Unit {
+  #|  g({ 1, 2) })
+  #|}
+  #|
+  #|fn j(a : Int) -> Unit {
+  #|  g((1, 2, 3) + [1, 2) + 3])
+  #|}
+  #|
+  #|fn k(a : Int, b : Int) -> (Int, Int) {
+  #|  return a, b)
+  #|}
+  #|
+  #|fn l(a : Int, b : Int) -> Int, Int) {
+  #|  (a, b)
+  #|}
+  #|
+  #|fn m(a : Int, b : Int) -> Unit {
+  #|  f(a, b * a + 1) * 2)
+  #|}
+  #|--
+  #|2:7 expected `(`, found `a`; insert `(` '('
+  #|7:11 expected `(`, found `1`; insert `(` '('
+  #|12:11 expected `(`, found `Int`; insert `(` '('
+  #|17:14 expected `(`, found `)`; insert `(` '('
+  #|18:11 expected `(`, found `)`; insert `(` '('
+  #|23:11 expected `(`, found `)`; insert `(` '('
+  #|28:9 expected `(`, found `a`; insert `(` '('
+  #|32:12 expected `[`, found `a`; insert `[` '['
+  #|38:10 expected `(`, found `a`; insert `(` '('
+  #|44:7 expected `(`, found `1`; insert `(` '('
+  #|48:21 expected `(`, found `2`; insert `(` '('
+  #|52:10 expected `(`, found `a`; insert `(` '('
+  #|55:27 expected `(`, found `Int`; insert `(` '('
+  #|60:22 unexpected `)`; remove this `)` 60:22-60:23 ''
+  #|==
+  #|fn a() -> Int {
+  #|  f([1, 2
+  #|--
+  #|2:10 expected `])}` to close the `[` on line 2 and the `(` on line 2 and the `{` on line 1, found end of file; insert `])}` '])}'
+  #|==
+  #|fn f() -> P {
+  #|  P::{ a: []
+  #|}
+  #|--
+  #|2:13 expected `}` to close the `{` on line 2, found `}`; insert `}` '}'
+  #|==
+  #|fn a(c : Int) -> Int {
+  #|  if c >= 48 ) && c <= 57 { 1 } else { 0 }
+  #|}
+  #|--
+  #|2:6 expected `(`, found `c`; insert `(` '('
+  check_mistakes(cases)
+  // `found` is the text alone, or says that there is none.
+  assert_eq(parse_source("a.pion", "fn a() -> Int { f(1 }\n").diagnostics[0].found, "}")
+  assert_eq(parse_source("a.pion", "fn a() -> Int { f(1").diagnostics[0].found, "end of file")
+}
+
+///|
+test "parser mistakes: a delimiter too many, or another one" {
+  let cases =
+  #|fn a(x : Int) -> Int {
+  #|  f(x))
+  #|  f(x]
+  #|  x
+  #|}
+  #|--
+  #|2:7 unexpected `)`; remove this `)` 2:7-2:8 ''
+  #|3:6 expected `)` to close the `(` on line 3, found `]`; write `)` 3:6-3:7 ')'
+  #|==
+  #|fn a(x : Int) -> Int {
+  #|  each([x], fn(y) {
+  #|    f(y)
+  #|  })
+  #|  })
+  #|  x
+  #|}
+  #|--
+  #|5:3 unexpected `})`; remove this `})` 5:3-5:4 '' 5:4-5:5 ''
+  #|==
+  #|fn a(x : Int) -> Int {
+  #|  if x > 1 {
+  #|    f(x)
+  #|  }
+  #|  }
+  #|  x
+  #|}
+  #|--
+  #|5:3 unexpected `}`; remove this `}` 5:3-5:4 ''
+  #|==
+  #|fn a() -> Int { 1 }
+  #|}
+  #|
+  #|fn b() -> Int { 2 }
+  #|--
+  #|2:1 unexpected `}`; remove this `}` 2:1-2:2 ''
+  #|==
+  #|fn a(x : Int) -> Int {
+  #|  if x > 1 {{
+  #|    f(x)
+  #|  }
+  #|  let y = ((x + 1) * 2
+  #|  y
+  #|}
+  #|--
+  #|2:12 unexpected `{`; remove this `{` 2:12-2:13 ''
+  #|5:23 expected `)` to close the `(` on line 5, found `y`; insert `)` ')'
+  #|==
+  #|fn a(x : Int) -> Int {
+  #|  if x > 1 {
+  #|  if x > 1 {
+  #|    f(x)
+  #|  }
+  #|  x
+  #|}
+  #|--
+  #|3:3 unexpected `if x > 1 {`; remove this `if x > 1 {` 3:3-3:5 '' 3:6-3:7 '' 3:8-3:9 '' 3:10-3:11 '' 3:12-3:13 ''
+  #|==
+  #|fn a(x : Int) -> Int {
+  #|  let y = Some({ x }
+  #|  g()
+  #|  let z = [1, 2)
+  #|  f(z, { x )
+  #|}
+  #|--
+  #|2:21 expected `)` to close the `(` on line 2, found `g`; insert `)` ')'
+  #|4:16 expected `]` to close the `[` on line 4, found `)`; write `]` 4:16-4:17 ']'
+  #|5:12 expected `}` to close the `{` on line 5, found `)`; insert `}` '}'
+  #|==
+  #|struct P {
+  #|  x : Int
+  #|]}
+  #|
+  #|fn a(x : Int) -> Int {
+  #|  match x {
+  #|    ]1 => 2
+  #|    _ => 3
+  #|  )}
+  #|}
+  #|
+  #|fn b(x : Int) -> Int {
+  #|  if x > 1 {
+  #|    2
+  #|  [} else {
+  #|    3
+  #|  }
+  #|}
+  #|
+  #|struct Q {
+  #|  x : Int
+  #|{}
+  #|--
+  #|3:1 unexpected `]`; remove this `]` 3:1-3:2 ''
+  #|7:5 unexpected `]`; remove this `]` 7:5-7:6 ''
+  #|9:3 unexpected `)`; remove this `)` 9:3-9:4 ''
+  #|15:3 unexpected `[`; remove this `[` 15:3-15:4 ''
+  #|22:1 unexpected `{`; remove this `{` 22:1-22:2 ''
+  #|==
+  #|fn a(x : Int) -> Int {
+  #|  if x > 1 {
+  #|  if x > 2 {
+  #|    f(x)
+  #|  }
+  #|  x
+  #|}
+  #|--
+  #|2:13 expected `}` to close the `{` on line 2, found `if`; insert `}` '}'
+  #|==
+  #|fn a(x : Bool) -> Int {
+  #|  if x {
+  #|    1
+  #|  2
+  #|}
+  #|
+  #|fn b(x : Bool) -> Int {
+  #|  if x {
+  #|    1
+  #|  }
+  #|  }
+  #|  2
+  #|}
+  #|--
+  #|3:6 expected `}` to close the `{` on line 2, found `2`; insert `}` on a line of its own after line 3 '\n  }'
+  #|11:3 unexpected `}`; remove this `}` 11:3-11:4 ''
+  #|==
+  #|)
+  #|--
+  #|1:1 unexpected `)`; remove this `)` 1:1-1:2 ''
+  #|==
+  #|  ){
+  #|  }
+  #|--
+  #|1:3 expected top-level declaration (`import`, `fn`, `struct`, `enum`, `let`, `test`), found `)`; start a declaration with `import`, `fn`, `struct`, `enum`, `let`, or `test`
+  #|==
+  #|
+  #|  )(
+  #|  )
+  #|--
+  #|2:3 expected top-level declaration (`import`, `fn`, `struct`, `enum`, `let`, `test`), found `)`; start a declaration with `import`, `fn`, `struct`, `enum`, `let`, or `test`
+  #|==
+  #|x: 1 }
+  #|--
+  #|1:1 expected top-level declaration (`import`, `fn`, `struct`, `enum`, `let`, `test`), found `x`; start a declaration with `import`, `fn`, `struct`, `enum`, `let`, or `test`
+  #|==
+  #|) x : 1 }
+  #|--
+  #|1:1 expected top-level declaration (`import`, `fn`, `struct`, `enum`, `let`, `test`), found `)`; start a declaration with `import`, `fn`, `struct`, `enum`, `let`, or `test`
+  #|==
+  #|fn : 1 }
+  #|--
+  #|1:4 expected function name, found `:`; provide a valid function name
+  #|==
+  #|}
+  #|fn a() -> Int { 1 }
+  #|--
+  #|1:1 unexpected `}`; remove this `}` 1:1-1:2 ''
+  #|==
+  #|  }
+  #|fn a() -> Int { 1 }
+  #|--
+  #|1:3 unexpected `}`; remove this `}` 1:3-1:4 ''
+  #|==
+  #|]
+  #|
+  #|fn a() -> Int {
+  #|  f(1
+  #|}
+  #|--
+  #|1:1 unexpected `]`; remove this `]` 1:1-1:2 ''
+  #|4:6 expected `)` to close the `(` on line 4, found `}`; insert `)` ')'
+  #|==
+  #|else {
+  #|  1
+  #|}
+  #|--
+  #|1:1 expected top-level declaration (`import`, `fn`, `struct`, `enum`, `let`, `test`), found `else`; start a declaration with `import`, `fn`, `struct`, `enum`, `let`, or `test`
+  #|==
+  #|pub fn {main(w : World) -> Int {
+  #|  0
+  #|}
+  #|--
+  #|1:8 unexpected `{`; remove this `{` 1:8-1:9 ''
+  #|==
+  #|struct S {
+  #|  a : Int
+  #|  {b : Int
+  #|}
+  #|--
+  #|3:3 unexpected `{`; remove this `{` 3:3-3:4 ''
+  #|==
+  #|fn g(data : Bytes) -> String ){
+  #|  f(data)
+  #|}
+  #|--
+  #|1:30 unexpected `)`; remove this `)` 1:30-1:31 ''
+  #|==
+  #|fn a() -> Unit {
+  #|  check("a"), "b" ,)
+  #|}
+  #|--
+  #|2:12 unexpected `)`; remove this `)` 2:12-2:13 ''
+  #|==
+  #|fn a(h : Int, s : String) -> Int {
+  #|  let n = (h ^ s.code_unit_at(0).to_int).to_int()) * 3
+  #|  n
+  #|}
+  #|--
+  #|2:50 unexpected `)`; remove this `)` 2:50-2:51 ''
+  #|==
+  #|fn a(h : Int, s : String) -> Byte {
+  #|  b[0] = ((h * 31 + 1) & 0xFF].to_byte()
+  #|}
+  #|--
+  #|2:30 expected `)` to close the `(` on line 2, found `]`; write `)` 2:30-2:31 ')'
+  check_mistakes(cases)
+}
+
+///|
+test "parser mistakes: each mistake is reported, in the order of the source" {
+  let cases =
+  #|fn a(x : Int) -> Int {
+  #|  if x > 1 {
+  #|    f(x)
+  #|  x
+  #|}
+  #|
+  #|fn b(x : Int) -> Int {
+  #|  let y = g(x))
+  #|  y
+  #|}
+  #|
+  #|fn c() -> Int { 1 }
+  #|--
+  #|3:9 expected `}` to close the `{` on line 2, found `x`; insert `}` on a line of its own after line 3 '\n  }'
+  #|8:15 unexpected `)`; remove this `)` 8:15-8:16 ''
+  #|==
+  #|fn a() -> Int {
+  #|  let = 1
+  #|  return )
+  #|  while { }
+  #|  x =
+  #|}
+  #|--
+  #|2:7 expected variable name, found `=`; provide a valid variable name
+  #|3:10 unexpected `)`; remove this `)` 3:10-3:11 ''
+  #|4:9 expected expression, found `{`; provide a valid expression
+  #|6:1 expected expression, found `}`; provide a valid expression
+  #|then: 2:7 expected variable name, found `=`
+  #|==
+  #|import "a" as
+  #|import "b"
+  #|pub use a:item
+  #|
+  #|let N : Int =
+  #|let M : Int = 1
+  #|
+  #|struct P {
+  #|  x Int
+  #|  y : Int
+  #|  z :
+  #|  : Int
+  #|}
+  #|
+  #|enum E {
+  #|  A
+  #|  1
+  #|  B(Int,, Int)
+  #|  C
+  #|  D(
+  #|}
+  #|
+  #|trait T {
+  #|  fn m(self : Self) ->
+  #|  fn n(self : Self) -> Int
+  #|  fn (self : Self) -> Int
+  #|}
+  #|
+  #|impl T for P {
+  #|  fn m(self : P -> Int { 1 }
+  #|  let x = 1
+  #|  fn n(self : P) -> Int { 1 + }
+  #|}
+  #|
+  #|extern "C" fn e(
+  #|  x : Int,
+  #|  y : 1,
+  #|  z Int,
+  #|) -> Int
+  #|
+  #|fn a(
+  #|  x : Int,
+  #|  y : 1,
+  #|  z : Int,
+  #|  : Int,
+  #|) -> Int {
+  #|  x
+  #|}
+  #|--
+  #|2:1 expected import alias, found `import`; provide a valid import alias
+  #|3:10 expected `::` after `pub use a`, found `:`; write `pub use a::Symbol`
+  #|6:1 expected expression, found `let`; provide a valid expression
+  #|9:5 expected `:` and field type for `x`; add `: Type` to field `x`
+  #|12:3 expected type, found `:`; write a valid type name
+  #|17:3 expected variant name, found `1`; provide a valid variant name
+  #|18:9 expected type, found `,`; write a valid type name
+  #|20:5 expected `)` to close the `(` on line 20, found `}`; insert `)` ')'
+  #|25:3 expected type, found `fn`; write a valid type name
+  #|26:6 expected trait method name, found `(`; provide a valid trait method name
+  #|30:17 expected `)` to close the `(` on line 30, found `->`; insert `)` ')'
+  #|31:3 expected `fn` in `impl` block, found `let`; start each `impl` method with `fn`
+  #|32:31 expected expression, found `}`; provide a valid expression
+  #|37:7 expected type, found `1`; write a valid type name
+  #|38:5 expected `:`, found `Int`; insert `:` 38:4 ' :'
+  #|43:7 expected type, found `1`; write a valid type name
+  #|45:3 expected parameter name, found `:`; provide a valid parameter name
+  #|then: 2:1 expected import alias, found `import`
+  #|==
+  #|fn a() -> Int {
+  #|  match x {
+  #|    1 => 2
+  #|    => 3
+  #|    4 = 5
+  #|    6 => {
+  #|      7 +
+  #|    }
+  #|    _ =>
+  #|  }
+  #|  f(
+  #|    1,
+  #|    +,
+  #|    y=2,
+  #|    z=,
+  #|  )
+  #|  P::{
+  #|    a: 1,
+  #|    b: ),
+  #|    c 3,
+  #|    : 4,
+  #|  }
+  #|  [
+  #|    1,
+  #|    *,
+  #|    3 4,
+  #|  ]
+  #|}
+  #|--
+  #|4:5 expected pattern, found `=>`; write a valid pattern or `_`
+  #|5:7 expected `=>` in match arm; wrap multi-statement match arms in `{ ... }`, or add `=> <expr>` after match pattern
+  #|8:5 expected expression, found `}`; provide a valid expression
+  #|10:3 expected expression, found `}`; provide a valid expression
+  #|13:5 expected expression, found `+`; provide a valid expression
+  #|15:7 expected expression, found `,`; provide a valid expression
+  #|19:8 expected expression, found `)`; provide a valid expression
+  #|20:7 expected `:`, found `3`; insert `:` 20:6 ':'
+  #|21:5 expected field name, found `:`; provide a valid field name
+  #|25:5 expected expression, found `*`; provide a valid expression
+  #|26:7 expected `,` or `]`, found `4`; insert `,` 26:6 ','
+  #|then: 4:5 expected pattern, found `=>`
+  #|==
+  #|fn (x : Int) -> Int {
+  #|  g(1 2)
+  #|}
+  #|
+  #|test "a" (w World) {
+  #|  g(1 2)
+  #|}
+  #|
+  #|impl Show {
+  #|  fn m(self : S) -> Int {
+  #|    g(1 2)
+  #|  }
+  #|}
+  #|
+  #|fn c(x : Int) -> {
+  #|  g(1 2)
+  #|}
+  #|
+  #|fn d(x : Int) -> Int
+  #|  g(1 2)
+  #|}
+  #|
+  #|struct {
+  #|  x : Int
+  #|  y Int
+  #|}
+  #|
+  #|fn e(x : Int) -> Int {
+  #|  1
+  #|}
+  #|--
+  #|1:4 expected function name, found `(`; provide a valid function name
+  #|2:7 expected `,` or `)`, found `2`; insert `,` 2:6 ','
+  #|5:13 expected `:`, found `World`; insert `:` 5:12 ' :'
+  #|6:7 expected `,` or `)`, found `2`; insert `,` 6:6 ','
+  #|9:11 expected `for` in `impl` declaration, found `{`; write `impl Show for <Type> { ... }`
+  #|11:9 expected `,` or `)`, found `2`; insert `,` 11:8 ','
+  #|15:18 expected type, found `{`; write a valid type name
+  #|16:7 expected `,` or `)`, found `2`; insert `,` 16:6 ','
+  #|19:21 expected `{`, found `g`; insert `{` ' {'
+  #|20:7 expected `,` or `)`, found `2`; insert `,` 20:6 ','
+  #|23:8 expected struct name, found `{`; provide a valid struct name
+  #|then: 1:4 expected function name, found `(`
+  #|==
+  #|fn a() -> Int {
+  #|  let x =
+  #|  g(1 2)
+  #|  let y = 1 +
+  #|  let z = 2
+  #|  if x >
+  #|    y { g(1 2) }
+  #|  let f = fn(x) ->
+  #|  let w = match x {
+  #|    1 =>
+  #|    2 => 3
+  #|    _ =>
+  #|  }
+  #|  while
+  #|    x { }
+  #|  a :
+  #|  b
+  #|}
+  #|--
+  #|3:7 expected `,` or `)`, found `2`; insert `,` 3:6 ','
+  #|5:3 expected expression, found `let`; provide a valid expression
+  #|7:13 expected `,` or `)`, found `2`; insert `,` 7:12 ','
+  #|9:3 expected type, found `let`; write a valid type name
+  #|11:7 expected pattern, found `=>`; write a valid pattern or `_`
+  #|13:3 expected expression, found `}`; provide a valid expression
+  #|16:5 expected expression, found `:`; provide a valid expression
+  #|then: 5:3 expected expression, found `let`
+  #|==
+  #|fn a() -> Unit {
+  #|  g(
+  #|    1,
+  #|    2 +,
+  #|    3 4,
+  #|    fn(x) { x + },
+  #|    [7 8],
+  #|    x)
+  #|  g(1 +, 2)
+  #|  g([1, 2 +], 3 4)
+  #|}
+  #|--
+  #|4:8 expected expression, found `,`; provide a valid expression
+  #|5:7 expected `,` or `)`, found `4`; insert `,` 5:6 ','
+  #|6:17 expected expression, found `}`; provide a valid expression
+  #|7:8 expected `,` or `]`, found `8`; insert `,` 7:7 ','
+  #|9:8 expected expression, found `,`; provide a valid expression
+  #|10:12 expected expression, found `]`; provide a valid expression
+  #|then: 4:8 expected expression, found `,`
+  #|==
+  #|fn<>
+  #|--
+  #|E_HABIT_ANGLE_GENERICS 1:3 Pion uses square brackets `[T]` for generic type parameters, not angle brackets `<T>`; replace `<...>` with `[...]` 1:3-1:4 '[' 1:4-1:5 ']'
+  #|then: 1:5 expected function name, found end of file
+  #|==
+  #|struct A { x : Array<Int>
+  #|--
+  #|1:26 expected `}` to close the `{` on line 1, found end of file; insert `}` '}'
+  #|then: 1:21 Pion uses square brackets `Array[...]` for generic type arguments, not angle brackets `<...>`
+  #|==
+  #|fn f(x : Option<Int> -> Int {
+  #|  1
+  #|}
+  #|
+  #|fn g(xs : Array<Int>) -> Int
+  #|  1
+  #|}
+  #|
+  #|fn h(xs : Array<Int>, y : Int -> Int {
+  #|  f(1
+  #|}
+  #|
+  #|fn i(xs : Array<Int>, y : Int) -> Int {
+  #|  let y : Option<Int = f(1)
+  #|  1
+  #|}
+  #|
+  #|fn j(xs : Array<Int>, y : Int) -> Int {
+  #|  let y : Option<Int> = f(1
+  #|  1
+  #|}
+  #|
+  #|fn k(xs : Array<Int>, y : Int) -> Int {
+  #|  let y : Map<String, Array<Int> = f(1)
+  #|  1
+  #|}
+  #|--
+  #|E_HABIT_ANGLE_GENERICS 1:16 Pion uses square brackets `Option[...]` for generic type arguments, not angle brackets `<...>`; replace `<...>` with `[...]` 1:16-1:17 '[' 1:20-1:21 ']'
+  #|5:29 expected `{`, found `1`; insert `{` ' {'
+  #|E_HABIT_ANGLE_GENERICS 9:16 Pion uses square brackets `Array[...]` for generic type arguments, not angle brackets `<...>`; replace `<...>` with `[...]` 9:16-9:17 '[' 9:20-9:21 ']'
+  #|11:1 expected `,` or `)`, found `}`; insert matching `)`
+  #|E_HABIT_ANGLE_GENERICS 13:16 Pion uses square brackets `Array[...]` for generic type arguments, not angle brackets `<...>`; replace `<...>` with `[...]` 13:16-13:17 '[' 13:20-13:21 ']'
+  #|14:17 expected `=` in `let` binding `y`; initialize `y` with `= <expr>`
+  #|E_HABIT_ANGLE_GENERICS 18:16 Pion uses square brackets `Array[...]` for generic type arguments, not angle brackets `<...>`; replace `<...>` with `[...]` 18:16-18:17 '[' 18:20-18:21 ']'
+  #|19:28 expected `)` to close the `(` on line 19, found `1`; insert `)` ')'
+  #|E_HABIT_ANGLE_GENERICS 23:16 Pion uses square brackets `Array[...]` for generic type arguments, not angle brackets `<...>`; replace `<...>` with `[...]` 23:16-23:17 '[' 23:20-23:21 ']'
+  #|24:14 expected `=` in `let` binding `y`; initialize `y` with `= <expr>`
+  #|then: 1:22 expected `)` to close the `(` on line 1, found `->`
+  #|==
+  #|const a : Int = f(1
+  #|
+  #|const b : Int = 1)
+  #|
+  #|fn c() -> Int { 1 }
+  #|--
+  #|E_HABIT_JS_CONST 1:1 Pion uses `let` (not `const`) for immutable bindings and top-level constants; replace `const` with `let` 1:1-1:6 'let'
+  #|3:1 expected `,` or `)`, found `const`; insert `,` 1:20 ','
+  #|then: 3:7 expected `,` or `)`, found `b`
+  #|==
+  #|import std::fs
+  #|
+  #|use std::io;
+  #|
+  #|from "a" import b
+  #|
+  #|fn c() -> Unit {
+  #|  f(1
+  #|}
+  #|--
+  #|1:8 expected package path string after `import`, found `std`; write `import "pkg_name"`
+  #|3:1 `use` is only supported as an explicit re-export: `pub use pkg::Symbol [as Alias]`; write `pub use pkg::Symbol` to re-export, or reference the symbol as `pkg::Symbol` directly
+  #|5:17 expected package path string after `import`, found `b`; write `import "pkg_name"`
+  #|8:6 expected `)` to close the `(` on line 8, found `}`; insert `)` ')'
+  #|then: 1:8 expected package path string after `import`, found `std`
+  #|==
+  #|use std::io;
+  #|use std::fs;
+  #|
+  #|const A : Int = f(1
+  #|
+  #|const B : Int = 1)
+  #|
+  #|function c() -> Int {
+  #|  f(1
+  #|}
+  #|--
+  #|1:1 `use` is only supported as an explicit re-export: `pub use pkg::Symbol [as Alias]`; write `pub use pkg::Symbol` to re-export, or reference the symbol as `pkg::Symbol` directly
+  #|2:1 `use` is only supported as an explicit re-export: `pub use pkg::Symbol [as Alias]`; write `pub use pkg::Symbol` to re-export, or reference the symbol as `pkg::Symbol` directly
+  #|E_HABIT_JS_CONST 4:1 Pion uses `let` (not `const`) for immutable bindings and top-level constants; replace `const` with `let` 4:1-4:6 'let'
+  #|6:1 expected `,` or `)`, found `const`; insert `,` 4:20 ','
+  #|E_HABIT_JS_FUNCTION 8:1 Pion uses `fn` (not `function`) to declare functions; replace `function` with `fn` 8:1-8:9 'fn'
+  #|9:6 expected `)` to close the `(` on line 9, found `}`; insert `)` ')'
+  #|then: 1:1 `use` is only supported as an explicit re-export: `pub use pkg::Symbol [as Alias]`
+  #|==
+  #|fn a() -> Unit {
+  #|  const x
+  #|  f(1 2)
+  #|  const y = 1 2
+  #|  function b() { }
+  #|  f(1 2)
+  #|  f(.)
+  #|  f(1 2)
+  #|}
+  #|--
+  #|E_HABIT_JS_CONST 2:3 Pion uses `let` (not `const`) for immutable bindings; replace `const` with `let` 2:3-2:8 'let'
+  #|3:7 expected `,` or `)`, found `2`; insert `,` 3:6 ','
+  #|E_HABIT_JS_CONST 4:3 Pion uses `let` (not `const`) for immutable bindings; replace `const` with `let` 4:3-4:8 'let'
+  #|E_HABIT_JS_FUNCTION 5:3 Pion uses `fn` (not `function`) to declare functions; replace `function` with `fn` 5:3-5:11 'fn'
+  #|6:7 expected `,` or `)`, found `2`; insert `,` 6:6 ','
+  #|7:5 expected variant name after `.`; write `.Variant` or `.Variant(args...)`
+  #|8:7 expected `,` or `)`, found `2`; insert `,` 8:6 ','
+  #|then: 3:3 expected `=` in `let` binding `x`
+  #|==
+  #|pub use "a"
+  #|
+  #|fn a() -> Int { f(1 2) }
+  #|
+  #|pub use a
+  #|
+  #|fn b() -> Int { f(1 2) }
+  #|
+  #|pub use a::*
+  #|
+  #|fn c() -> Int { f(1 2) }
+  #|
+  #|pub use a::"b"
+  #|
+  #|fn d() -> Int { f(1 2) }
+  #|
+  #|pub use a::B::c
+  #|
+  #|fn e() -> Int { f(1 2) }
+  #|
+  #|use a::b
+  #|
+  #|fn f() -> Int { f(1 2) }
+  #|--
+  #|1:5 expected top-level declaration (`import`, `fn`, `struct`, `enum`, `let`, `test`), found `use`; start a declaration with `import`, `fn`, `struct`, `enum`, `let`, or `test`
+  #|3:21 expected `,` or `)`, found `2`; insert `,` 3:20 ','
+  #|7:1 expected `::` after `pub use a`, found `fn`; write `pub use a::Symbol`
+  #|9:12 glob re-export `pub use a::*` is not supported; re-export each symbol explicitly: `pub use pkg::Symbol [as Alias]` (glob `*` re-exports are not supported)
+  #|11:21 expected `,` or `)`, found `2`; insert `,` 11:20 ','
+  #|13:12 expected symbol name after `pub use a::`, found `"b"`; re-export each symbol explicitly: `pub use pkg::Symbol [as Alias]` (glob `*` re-exports are not supported)
+  #|15:21 expected `,` or `)`, found `2`; insert `,` 15:20 ','
+  #|17:13 `pub use` re-exports a top-level symbol of a directly imported package: `pub use pkg::Symbol`; re-export the top-level symbol `a::B` itself; its methods and variants come with it
+  #|19:21 expected `,` or `)`, found `2`; insert `,` 19:20 ','
+  #|21:1 `use` is only supported as an explicit re-export: `pub use pkg::Symbol [as Alias]`; write `pub use pkg::Symbol` to re-export, or reference the symbol as `pkg::Symbol` directly
+  #|23:21 expected `,` or `)`, found `2`; insert `,` 23:20 ','
+  #|then: 1:5 expected top-level declaration (`import`, `fn`, `struct`, `enum`, `let`, `test`), found `use`
+  #|==
+  #|test "a" x {
+  #|  f(1 2)
+  #|}
+  #|
+  #|test "b" {
+  #|  f(1 2)
+  #|}
+  #|
+  #|bench "c" (x) {
+  #|  f(1 2)
+  #|}
+  #|--
+  #|1:10 expected `{`, found `x`; insert `{`
+  #|2:7 expected `,` or `)`, found `2`; insert `,` 2:6 ','
+  #|6:7 expected `,` or `)`, found `2`; insert `,` 6:6 ','
+  #|10:7 expected `,` or `)`, found `2`; insert `,` 10:6 ','
+  #|then: 1:10 expected `{`, found `x`
+  #|==
+  #|fn a() -> Int { 1 } => 2
+  #|
+  #|fn b() -> Int { f(1 2) }
+  #|--
+  #|1:21 expected top-level declaration (`import`, `fn`, `struct`, `enum`, `let`, `test`), found `=>`; start a declaration with `import`, `fn`, `struct`, `enum`, `let`, or `test`
+  #|3:21 expected `,` or `)`, found `2`; insert `,` 3:20 ','
+  #|then: 1:21 expected top-level declaration (`import`, `fn`, `struct`, `enum`, `let`, `test`), found `=>`
+  #|==
+  #|fn a() -> Int {
+  #|  let x y =
+  #|  g(1 2)
+  #|  f(1 2) +
+  #|  g(3 4)
+  #|  let y z =
+  #|  for i in xs {
+  #|    f(5 6)
+  #|  }
+  #|  let y z =
+  #|  while x {
+  #|    f(7 8)
+  #|  }
+  #|  let y z =
+  #|  guard x is Some(_) else { f(9 0) }
+  #|  y z =
+  #|  let b = f(1 2)
+  #|}
+  #|--
+  #|2:9 expected `=` in `let` binding `x`; initialize `x` with `= <expr>`
+  #|4:7 expected `,` or `)`, found `2`; insert `,` 4:6 ','
+  #|5:7 expected `,` or `)`, found `4`; insert `,` 5:6 ','
+  #|6:9 expected `=` in `let` binding `y`; initialize `y` with `= <expr>`
+  #|8:9 expected `,` or `)`, found `6`; insert `,` 8:8 ','
+  #|10:9 expected `=` in `let` binding `y`; initialize `y` with `= <expr>`
+  #|12:9 expected `,` or `)`, found `8`; insert `,` 12:8 ','
+  #|14:9 expected `=` in `let` binding `y`; initialize `y` with `= <expr>`
+  #|15:33 expected `,` or `)`, found `0`; insert `,` 15:32 ','
+  #|17:3 expected expression, found `let`; provide a valid expression
+  #|then: 2:9 expected `=` in `let` binding `x`
+  #|==
+  #|fn a(x : Int) -> Int {
+  #|  match x {
+  #|    1 2 =>
+  #|    f(1 2)
+  #|    3 =>
+  #|    f(3 4)
+  #|  }
+  #|  match x y
+  #|  {
+  #|    1 => 2
+  #|  }
+  #|  if x y
+  #|  {
+  #|    f(5 6)
+  #|  }
+  #|}
+  #|--
+  #|3:7 expected `=>` in match arm; add `=> <expr>` after match pattern
+  #|6:9 expected `,` or `)`, found `4`; insert `,` 6:8 ','
+  #|8:11 expected `{`, found `y`; insert `{`
+  #|12:8 expected `{`, found `y`; insert `{`
+  #|then: 3:7 expected `=>` in match arm
+  #|==
+  #|struct P {
+  #|  x y :
+  #|  Int
+  #|  z : Int
+  #|}
+  #|
+  #|trait T {
+  #|  fn m(x y) ->
+  #|  Int
+  #|  fn n(self : Self) -> Int
+  #|}
+  #|
+  #|fn b(
+  #|  x y :
+  #|  Int,
+  #|  z Int
+  #|) -> Int { 1 }
+  #|--
+  #|2:5 expected `:` and field type for `x`; add `: Type` to field `x`
+  #|8:10 expected `,` or `)`, found `y`; insert `,` 8:9 ','
+  #|14:5 expected `,` or `)`, found `y`; insert `,` 14:4 ','
+  #|16:5 expected `:`, found `Int`; insert `:` 16:4 ' :'
+  #|then: 2:5 expected `:` and field type for `x`
+  #|==
+  #|let N M =
+  #|fn a() -> Int { f(1 2) }
+  #|
+  #|let N M = 1 +
+  #|#[derive(Eq)]
+  #|struct S { x Int }
+  #|
+  #|let N M = f(1,
+  #|import "a" as a
+  #|
+  #|let N M =
+  #|test "a" {
+  #|  f(1 2)
+  #|}
+  #|--
+  #|1:7 expected `=` in constant declaration `N`; add `= <expr>`
+  #|2:21 expected `,` or `)`, found `2`; insert `,` 2:20 ','
+  #|4:7 expected `=` in constant declaration `N`; add `= <expr>`
+  #|6:14 expected `:` and field type for `x`; add `: Type` to field `x`
+  #|8:7 expected `=` in constant declaration `N`; add `= <expr>`
+  #|11:7 expected `=` in constant declaration `N`; add `= <expr>`
+  #|13:7 expected `,` or `)`, found `2`; insert `,` 13:6 ','
+  #|then: 1:7 expected `=` in constant declaration `N`
+  #|==
+  #|let N M =
+  #|g(1 2)
+  #|
+  #|fn b(x y) ->
+  #|Int {
+  #|  g(1 2)
+  #|}
+  #|
+  #|struct S {
+  #|  x : Int
+  #|  y Int :
+  #|  Int
+  #|}
+  #|--
+  #|1:7 expected `=` in constant declaration `N`; add `= <expr>`
+  #|4:8 expected `,` or `)`, found `y`; insert `,` 4:7 ','
+  #|6:7 expected `,` or `)`, found `2`; insert `,` 6:6 ','
+  #|11:5 expected `:` and field type for `y`; add `: Type` to field `y`
+  #|then: 1:7 expected `=` in constant declaration `N`
+  #|==
+  #|import "a"
+  #|import b"
+  #|
+  #|pub struct P {
+  #|  x : (Int
+  #|  y : Int
+  #|}
+  #|--
+  #|2:9 unterminated string literal; close the string literal with `"`
+  #|5:11 expected `)` to close the `(` on line 5, found `y`; insert `)` ')'
+  #|then: 2:9 unterminated string literal
+  #|==
+  #|fn a(] -> Int {
+  #|  20
+  #|}}
+  #|--
+  #|1:6 expected `)` to close the `(` on line 1, found `]`; write `)` 1:6-1:7 ')'
+  #|3:2 unexpected `}`; remove this `}` 3:2-3:3 ''
+  #|==
+  #|struct P
+  #|  x : Int
+  #|}
+  #|
+  #|pub struct Q {
+  #|  x Int
+  #|}
+  #|--
+  #|1:9 expected `{`, found `x`; insert `{` ' {'
+  #|6:5 expected `:` and field type for `x`; add `: Type` to field `x`
+  #|then: 6:5 expected `:` and field type for `x`
+  #|==
+  #|let a : Int == 1
+  #|
+  #|pub struct Q {
+  #|  x Int
+  #|}
+  #|--
+  #|1:13 expected `=` in constant declaration `a`; add `= <expr>`
+  #|4:5 expected `:` and field type for `x`; add `: Type` to field `x`
+  check_mistakes(cases)
+}
+
+///|
+test "parser mistakes: missing commas, colons and `in`" {
+  let cases =
+  #|fn a(
+  #|  x : Int
+  #|  y Int
+  #|) -> Int {
+  #|  f(1 2)
+  #|  g(1, (2 "b"), P::new(3) [4])
+  #|}
+  #|--
+  #|3:3 expected `,` or `)`, found `y`; insert `,` 2:10 ','
+  #|5:7 expected `,` or `)`, found `2`; insert `,` 5:6 ','
+  #|6:11 expected `,` or `)`, found `"b"`; insert `,` 6:10 ','
+  #|then: 3:5 expected `:`, found `Int`
+  #|==
+  #|fn a() -> P {
+  #|  let p = P::{ x: 1 y: 2 }
+  #|  let q = P::{ x 1, y: 2 }
+  #|  P::{
+  #|    x: [1, 2 3]
+  #|    y [4]
+  #|    z: f(
+  #|      5
+  #|      g(6)
+  #|    )
+  #|  }
+  #|}
+  #|--
+  #|2:21 expected `,` or `}`, found `y`; insert `,` 2:20 ','
+  #|3:18 expected `:`, found `1`; insert `:` 3:17 ':'
+  #|5:14 expected `,` or `]`, found `3`; insert `,` 5:13 ','
+  #|6:5 expected `,` or `}`, found `y`; insert `,` 5:16 ','
+  #|9:7 expected `,` or `)`, found `g`; insert `,` 8:8 ','
+  #|then: 6:7 expected `:`, found `[`
+  #|==
+  #|fn a() -> Array[(Int, String)] {
+  #|  [
+  #|    (1, "a")
+  #|    (2, "b"
+  #|    (3, "c"),
+  #|  ]
+  #|}
+  #|--
+  #|4:5 expected `,` or `]`, found `(`; insert `,` 3:13 ','
+  #|5:5 expected `,` or `)`, found `(`; insert `,` 4:12 ','
+  #|then: 4:12 expected `)` to close the `(` on line 4, found `,`
+  #|==
+  #|fn a() -> Array[(Int, String)] {
+  #|  [
+  #|    (1, "a"),
+  #|    (2, "b",
+  #|    (3, "c"),
+  #|  ]
+  #|}
+  #|--
+  #|4:12 expected `)` to close the `(` on line 4, found `,`; insert `)` ')'
+  #|==
+  #|fn a(xs : Array[Int]) -> Unit {
+  #|  for x of xs { f(x) }
+  #|  for x, i of xs { f(x) }
+  #|}
+  #|--
+  #|2:9 expected `in` after the loop variable, found `of`; write `for x in xs { ... }` or `for i = 0; i < n; i += 1 { ... }`
+  #|3:8 expected `in` after the loop variable, found `,`; write `for x in xs { ... }` or `for i = 0; i < n; i += 1 { ... }`
+  #|==
+  #|fn a() -> Unit {
+  #|  f(1
+  #|    #|b
+  #|    #|c
+  #|  )
+  #|  f(
+  #|    #|b
+  #|    #|c
+  #|    2)
+  #|}
+  #|--
+  #|3:5 expected `,` or `)`, found `#|b...`; insert `,` 2:6 ','
+  #|9:5 expected `,` or `)`, found `2`; insert `,` 8:8 '\n    ,'
+  #|==
+  #|fn a(x : Int) -> Unit {
+  #|  f(1 'c')
+  #|  f(2 move x)
+  #|  f(3 match x { _ => 1 })
+  #|  f(4 mut x)
+  #|  f(5 if x > 1 { 1 } else { 2 })
+  #|  f(6 fn(y) { y })
+  #|  f(7 b'c')
+  #|  f(8 "a \{x}")
+  #|  f(9 true)
+  #|  f(10 1.5)
+  #|  f(11 (1, 2))
+  #|  f(12 [1, 2])
+  #|  f(13 x is 1)
+  #|}
+  #|--
+  #|2:7 expected `,` or `)`, found `'c'`; insert `,` 2:6 ','
+  #|3:7 expected `,` or `)`, found `move`; insert `,` 3:6 ','
+  #|4:7 expected `,` or `)`, found `match`; insert `,` 4:6 ','
+  #|5:7 expected `,` or `)`, found `mut`; insert `,` 5:6 ','
+  #|6:7 expected `,` or `)`, found `if`; insert `,` 6:6 ','
+  #|7:7 expected `,` or `)`, found `fn`; insert `,` 7:6 ','
+  #|8:7 expected `,` or `)`, found `b'c'`; insert `,` 8:6 ','
+  #|9:7 expected `,` or `)`, found `"a \{`; insert `,` 9:6 ','
+  #|10:7 expected `,` or `)`, found `true`; insert `,` 10:6 ','
+  #|11:8 expected `,` or `)`, found `1.5`; insert `,` 11:7 ','
+  #|13:10 expected `]` after index expression; close index with `]`
+  #|14:8 expected `,` or `)`, found `x`; insert `,` 14:7 ','
+  #|then: 13:10 expected `]` after index expression
+  check_mistakes(cases)
+}
+
+///|
+test "parser mistakes: no condition or value before the block" {
+  let cases =
+  #|fn a(x : Int) -> Int {
+  #|  if { f(x) }
+  #|  g(x)
+  #|}
+  #|--
+  #|2:6 expected expression, found `{`; provide a valid expression
+  #|==
+  #|fn a(x : Int) -> Int {
+  #|  match {
+  #|    x > 1 => 2
+  #|    x > 2 => 3
+  #|    _ => 4
+  #|  }
+  #|}
+  #|--
+  #|2:9 expected expression, found `{`; provide a valid expression
+  #|==
+  #|fn a(x : Int) -> Int {
+  #|  for y in {
+  #|    f(y)
+  #|  }
+  #|  while {
+  #|    g()
+  #|  }
+  #|  let z = 1 +
+  #|}
+  #|--
+  #|2:12 expected expression, found `{`; provide a valid expression
+  #|5:9 expected expression, found `{`; provide a valid expression
+  #|9:1 expected expression, found `}`; provide a valid expression
+  #|==
+  #|fn a(x : Int) -> Int {
+  #|  if { let y = f(x); y > 1 } { 1 } else { 2 }
+  #|  if { x } && b { 1 } else { 2 }
+  #|  match { x } { 1 => 2, _ => 3 }
+  #|  while { x }
+  #|  {
+  #|    g()
+  #|  }
+  #|  if { p }.ok { 1 }
+  #|  for y in { 1 }..<3 { }
+  #|  if { x } is Some(_) { 1 }
+  #|}
+  #|--
+  #|
+  #|==
+  #|fn a(x : Int) -> Int {
+  #|  if x > 1 { 2 } else if { 3 } else { 4 }
+  #|}
+  #|--
+  #|2:26 expected expression, found `{`; provide a valid expression
+  #|==
+  #|fn a() -> Unit {
+  #|  if {
+  #|    1
+  #|  }
+  #|}
+  #|
+  #|fn b(x : Int) -> Unit {
+  #|  while { x }
+  #|}
+  #|
+  #|fn c(x : Int) -> Unit {
+  #|  match {
+  #|    1 => 2
+  #|  }
+  #|}
+  #|--
+  #|2:6 expected expression, found `{`; provide a valid expression
+  #|8:9 expected expression, found `{`; provide a valid expression
+  #|12:9 expected expression, found `{`; provide a valid expression
+  #|==
+  #|fn a() -> Int {
+  #|  if { let x = 1; x }
+  #|    < 2 { 1 } else { f(1 2) }
+  #|}
+  #|--
+  #|3:26 expected `,` or `)`, found `2`; insert `,` 3:25 ','
+  #|==
+  #|fn a() -> Int {
+  #|  while { let x = 1; x }
+  #|    < 2 { f(1 2) }
+  #|}
+  #|--
+  #|3:15 expected `,` or `)`, found `2`; insert `,` 3:14 ','
+  check_mistakes(cases)
+}
+
+///|
+test "parser mistakes: attributes" {
+  let cases =
+  #|#[derive(Eq)
+  #|pub fn answer() -> Int { 42 }
+  #|
+  #|#[derive(Eq)]
+  #|pub struct S { x : Int }
+  #|--
+  #|1:13 expected `]` to close the `[` on line 1, found `pub`; insert `]` ']'
+  #|then: 1:1 `#derive(...)` only applies to a `struct` or `enum` declaration
+  #|==
+  #|#[derive(Eqq)
+  #|pub struct S { x : Int }
+  #|--
+  #|1:14 expected `]` to close the `[` on line 1, found `pub`; insert `]` ']'
+  #|then: 1:10 unknown derive `Eqq`; Pion supports `#derive(Eq)`, `#derive(Json)`, `#derive(Show)` and `#derive(FromTree)`
+  #|==
+  #|#derive(Eq
+  #|pub struct S { x : Int }
+  #|--
+  #|1:11 expected `)` to close the `(` on line 1, found `pub`; insert `)` ')'
+  #|==
+  #|#derive("Eq", 1)
+  #|pub struct S { x : Int }
+  #|--
+  #|1:9 expected a trait to derive or `)`, found `"Eq"`; write `#derive(Eq, Show)`
+  #|==
+  #|#[derive(Eq, serde::Serialize)]
+  #|pub struct S { x : Int }
+  #|--
+  #|E_DERIVE_UNKNOWN 1:14 unknown derive `serde::Serialize`; Pion supports `#derive(Eq)`, `#derive(Json)`, `#derive(Show)` and `#derive(FromTree)`; write `Json` (Pion's derive for `serde::Serialize`); a `#derive(Json)` needs its provider package imported
+  #|==
+  #|#[no_io = true]
+  #|fn a() -> Unit { }
+  #|--
+  #|1:9 expected `]`, found `=`; insert matching `]`
+  #|==
+  #|#derive Eq
+  #|pub struct S { x : Int }
+  #|--
+  #|1:1 `#derive` requires a parenthesized trait list such as `#derive(Eq)`; write `#derive(Eq)` or remove `#derive`
+  #|==
+  #|#derive(Eq)
+  #|pub Item {
+  #|  x : Int
+  #|}
+  #|--
+  #|2:5 expected top-level declaration (`import`, `fn`, `struct`, `enum`, `let`, `test`), found `Item`; start a declaration with `import`, `fn`, `struct`, `enum`, `let`, or `test`
+  #|==
+  #|#derive(Json)
+  #|struct P {
+  #|  #json(rename = "n"
+  #|  x : Int
+  #|  y : Int
+  #|}
+  #|--
+  #|3:21 expected `)` to close the `(` on line 3, found `x`; insert `)` ')'
+  #|==
+  #|#derive(Eq))
+  #|struct P { x : Int }
+  #|--
+  #|1:12 unexpected `)`; remove this `)` 1:12-1:13 ''
+  #|==
+  #|#wasm_import("env", "f"
+  #|extern "C" fn f(x : Int) -> Int
+  #|--
+  #|1:24 expected `)` to close the `(` on line 1, found `extern`; insert `)` ')'
+  #|==
+  #|struct P {
+  #|  #json(rename = "n")
+  #|  x : Int
+  #|  #json(rename = "m")
+  #|  y : Int
+  #|}
+  #|--
+  #|E_DERIVE_ATTR 2:3 `#json(...)` on a struct field of a type without `#derive(Json)` would be ignored; add `#derive(Json)` above the type or remove `#json(...)`
+  #|==
+  #|struct A { x : Int }
+  #|
+  #|#derive(Eq)
+  #|--
+  #|E_DERIVE_UNKNOWN 3:1 `#derive(...)` only applies to a `struct` or `enum` declaration; move `#derive(...)` directly above a `struct` or `enum`
+  check_mistakes(cases)
+}
+
+///|
+test "parser mistakes: JSX tags" {
+  let cases =
+  #|fn a(on : Bool) -> Unit {
+  #|  <Column gap={1}>
+  #|    <Input value="a">
+  #|    <Input value="b">
+  #|    <Input value="c" />
+  #|  </Column>
+  #|}
+  #|--
+  #|4:5 expected closing tag `</Input>` for the `<Input>` on line 3, found `<`; write `<Input ... />`, or close it with `</Input>` 3:21 '/'
+  #|5:5 expected closing tag `</Input>` for the `<Input>` on line 4, found `<`; write `<Input ... />`, or close it with `</Input>` 4:21 '/'
+  #|==
+  #|fn a(on : Bool) -> Unit {
+  #|  <Column>
+  #|    <Row gap={1}>
+  #|      <Label text="a" />
+  #|      if on {
+  #|        <Label text="b">
+  #|      }
+  #|    <kit::Input value="c" />
+  #|  </Column>
+  #|}
+  #|
+  #|fn b() -> Unit {
+  #|  let r = <Row><Label text="a" />
+  #|  f(r)
+  #|}
+  #|
+  #|fn c() -> Unit {
+  #|  <>
+  #|    <Label text="a" />
+  #|}
+  #|--
+  #|7:7 expected closing tag `</Label>` for the `<Label>` on line 6, found `}`; write `<Label ... />`, or close it with `</Label>` 6:24 '/'
+  #|8:5 expected closing tag `</Row>` for the `<Row>` on line 3, found `<`; close it with `</Row>` 7:8 '\n    </Row>'
+  #|14:3 expected closing tag `</Row>` for the `<Row>` on line 13, found `f`; close it with `</Row>` 13:34 '</Row>'
+  #|20:1 expected `</>` to close the JSX fragment on line 18, found `}`; close it with `</>` 19:23 '\n  </>'
+  #|==
+  #|fn a() -> Unit {
+  #|  <Row>
+  #|    <Label text="a" />
+  #|  <Row>
+  #|}
+  #|
+  #|fn b() -> Unit {
+  #|  <Row><Label text="a" /><Row>
+  #|}
+  #|--
+  #|4:3 expected closing tag `</Row>` for the `<Row>` on line 2, found `<Row>`; write `</Row>` 4:4 '/'
+  #|8:26 expected closing tag `</Row>` for the `<Row>` on line 8, found `<Row>`; write `</Row>` 8:27 '/'
+  #|==
+  #|fn a() -> Unit {
+  #|  <Row>
+  #|    <Label text="a" />
+  #|  </Column>
+  #|}
+  #|
+  #|fn b() -> Unit {
+  #|  <Row>
+  #|    <Label text="a" /
+  #|    <Label text= />
+  #|    <Label text="b" / >
+  #|    x
+  #|  </Row
+  #|}
+  #|--
+  #|4:11 mismatched JSX closing tag: expected `</Row>`, found `</Column>`; change closing tag to `</Row>`
+  #|10:5 expected `>` after `/` in self-closing JSX tag `<Label />`; close self-closing tag with `/>`
+  #|12:5 unexpected token `x` inside JSX children; wrap expressions in `{ ... }` or close the JSX element
+  #|14:1 expected `>` to finish closing tag `</Row>`; add `>` after `</Row`
+  #|==
+  #|fn a(on : Bool) -> Unit {
+  #|  <Row gap={1 on_press={go(1}>
+  #|    if on {
+  #|      <Label text="a" />
+  #|  </Row>
+  #|}
+  #|--
+  #|2:15 expected `}`, found `on_press`; insert matching `}`
+  #|6:2 expected `}`, found end of file; insert matching `}`
+  #|==
+  #|fn a() -> Unit {
+  #|  let x = {<Row>
+  #|      <Box
+  #|    </Row>guard
+  #|--
+  #|4:5 expected attribute name, `>`, or `/>` in JSX element `<Box>`; close the JSX tag with `>` or `/>`
+  #|==
+  #|fn a() -> Unit {
+  #|  <Col>
+  #|    <>
+  #|  </Col>
+  #|  <>
+  #|    <Row/>
+  #|  </Row>
+  #|  <Row>
+  #|    <Row>
+  #|      <Col/>
+  #|  </Row>
+  #|  if { 1 }
+  #|  <Row/>
+  #|}
+  #|--
+  #|4:3 expected `</>` to close the JSX fragment on line 3, found `</Col>`; close it with `</>` 3:7 '</>'
+  #|7:3 expected `</>` to close the JSX fragment on line 5, found `</Row>`; close it with `</>` 6:11 '\n  </>'
+  #|12:6 expected expression, found `{`; provide a valid expression
+  #|then: 8:3 expected expression, found `<`
+  #|==
+  #|fn a() -> Unit {
+  #|  <>
+  #|    <Row/>
+  #|  </Row>
+  #|  <Row>
+  #|    <Row>
+  #|      <Col/>
+  #|  </Row>
+  #|  f(1 2)
+  #|}
+  #|--
+  #|4:3 expected `</>` to close the JSX fragment on line 2, found `</Row>`; close it with `</>` 3:11 '\n  </>'
+  #|9:3 expected closing tag `</Row>` for the `<Row>` on line 5, found `f`; close it with `</Row>` 8:9 '\n  </Row>'
+  #|then: 5:3 expected expression, found `<`
+  #|==
+  #|fn a() -> Unit {
+  #|  <Row>
+  #|    <Row>
+  #|      <Col/>
+  #|  </Row>
+  #|  f(1 2)
+  #|}
+  #|--
+  #|6:3 expected closing tag `</Row>` for the `<Row>` on line 2, found `f`; close it with `</Row>` 5:9 '\n  </Row>'
+  #|then: 7:7 expected `,` or `)`, found `2`
+  #|==
+  #|fn a() -> Unit {
+  #|  <Col>
+  #|    <Row/>
+  #|  </Row>
+  #|  f(1 2)
+  #|}
+  #|--
+  #|4:8 mismatched JSX closing tag: expected `</Col>`, found `</Row>`; change closing tag to `</Col>`
+  #|5:7 expected `,` or `)`, found `2`; insert `,` 5:6 ','
+  #|then: 4:8 mismatched JSX closing tag: expected `</Col>`, found `</Row>`
+  #|==
+  #|fn a(on : Bool) -> Unit {
+  #|  <A>
+  #|    <B x={1 2} />
+  #|    <B x={1 2}></B>
+  #|    <B x=>
+  #|      <C y= />
+  #|    </B>
+  #|    x / y
+  #|    <C>if</C>
+  #|    <C>{ 1 2 }</C>
+  #|  </A>
+  #|  <A>
+  #|    match on {
+  #|      true => <B x=1 y={2}/>
+  #|      false => <B x={1 y={2}/>
+  #|    }
+  #|    for x in y { <B x /> }
+  #|    for x y { <B x /> }
+  #|    <C z={3 4}/>
+  #|  </A>
+  #|}
+  #|--
+  #|3:13 expected `}`, found `2`; insert matching `}`
+  #|4:13 expected `}`, found `2`; insert matching `}`
+  #|6:7 expected `{ ... }` after `=>` for JSX attribute `x`; write `x=>{ ... }`
+  #|9:10 expected expression, found `<`; provide a valid expression
+  #|14:20 expected string literal or `{expr}` for JSX attribute `x`; write `x="..."` or `x={expr}`
+  #|15:24 expected `}`, found `y`; insert matching `}`
+  #|==
+  #|fn a(on : Bool) -> Unit {
+  #|  <A><B x={1 2}/><C 1 /><B></A>
+  #|  <A>1</A>
+  #|  <A><B x= </A>
+  #|  <A>
+  #|  <B x={1 2}/>
+  #|  <C 1/>
+  #|  </A>
+  #|  f(1 2)
+  #|}
+  #|--
+  #|2:14 expected `}`, found `2`; insert matching `}`
+  #|3:6 unexpected token `1` inside JSX children; wrap expressions in `{ ... }` or close the JSX element
+  #|4:12 expected string literal or `{expr}` for JSX attribute `x`; write `x="..."` or `x={expr}`
+  #|6:11 expected `}`, found `2`; insert matching `}`
+  #|7:6 expected attribute name, `>`, or `/>` in JSX element `<C>`; close the JSX tag with `>` or `/>`
+  #|9:7 expected `,` or `)`, found `2`; insert `,` 9:6 ','
+  #|then: 2:14 expected `}`, found `2`
+  check_mistakes(cases)
+}
+
+///|
+test "parser mistakes: characters and quotes that nothing can be made of" {
+  let cases =
+  #|fn a() -> Int {
+  #|  let x = f（1）
+  #|  f(1， 2)
+  #|  @a
+  #|  let y = 你好世界
+  #|  $x
+  #|  1
+  #|}
+  #|--
+  #|2:12 unexpected character `（`; remove or replace unexpected character `（`
+  #|2:16 unexpected character `）`; remove or replace unexpected character `）`
+  #|3:6 unexpected character `，`; remove or replace unexpected character `，`
+  #|4:3 unexpected character `@`; remove or replace unexpected character `@`
+  #|5:11 unexpected characters `你好世界`; remove or replace unexpected characters `你好世界`
+  #|6:3 unexpected character `$`; remove or replace unexpected character `$`
+  #|==
+  #|fn a() -> String {
+  #|  let s = "a
+  #|  let t = b"
+  #|  "c"
+  #|}
+  #|--
+  #|2:11 unterminated string literal; close the string literal with `"`
+  #|3:12 unterminated string literal; close the string literal with `"`
+  #|==
+  #|fn a() -> Char {
+  #|  let s = 'a
+  #|  let t = b'x
+  #|  'c'
+  #|}
+  #|--
+  #|2:11 unterminated char literal; close the char literal with `'`
+  #|3:11 unterminated byte literal; close the byte literal with `'`
+  #|==
+  #|fn a() -> Int {
+  #|  let s = "a \{x"
+  #|  1
+  #|}
+  #|--
+  #|2:17 expected `}`, found `"`; close the interpolation `\{...}` with `}` '}'
+  #|==
+  #|fn a() -> Int {
+  #|  let s = "a \q b \u{zz}"
+  #|  1
+  #|}
+  #|--
+  #|2:14 unknown escape `\q` in a string; write `\\` for a backslash, or leave it out
+  #|2:19 invalid hex digit in `\u{...}` unicode escape; write 1 to 6 hex digits inside `\u{...}`, e.g. `\u{0C}` or `\u{4E2D}`
+  #|==
+  #|fn a() -> Int {
+  #|  f('a, @)
+  #|  f(b'a, @)
+  #|  1
+  #|}
+  #|--
+  #|2:5 unterminated char literal; close the char literal with `'`
+  #|3:5 unterminated byte literal; close the byte literal with `'`
+  #|==
+  #|fn a() -> String {
+  #|  let s = "a \{x \{y} b"
+  #|  s
+  #|}
+  #|--
+  #|2:18 expected `}`, found `\{`; close the interpolation `\{...}` with `}` '}'
+  #|==
+  #|fn a() -> String { "a \{x \{y} b \{z \{w}" }
+  #|--
+  #|1:27 expected `}`, found `\{`; close the interpolation `\{...}` with `}` '}'
+  #|then: 1:39 expected `}`, found `\{`
+  #|==
+  #|fn a() -> String { "a \{x \
+  #|--
+  #|1:27 unexpected character `\`; remove or replace unexpected character `\`
+  #|==
+  #|fn a() -> Int {
+  #|  一
+  #|  二
+  #|  三
+  #|  四
+  #|  五
+  #|  六
+  #|  七
+  #|  八
+  #|  九
+  #|  十
+  #|  一 二 三 四 五 六 七 八 九 十
+  #|  @你好
+  #|  f(1，2，3)
+  #|  "it”
+  #|  “it”
+  #|  “it"
+  #|}
+  #|--
+  #|2:3 unexpected character `一`; remove or replace unexpected character `一`
+  #|3:3 unexpected character `二`; remove or replace unexpected character `二`
+  #|4:3 unexpected character `三`; remove or replace unexpected character `三`
+  #|5:3 unexpected character `四`; remove or replace unexpected character `四`
+  #|6:3 unexpected character `五`; remove or replace unexpected character `五`
+  #|7:3 unexpected character `六`; remove or replace unexpected character `六`
+  #|8:3 unexpected character `七`; remove or replace unexpected character `七`
+  #|9:3 unexpected character `八`; remove or replace unexpected character `八`
+  #|10:3 unexpected character `九`; remove or replace unexpected character `九`
+  #|11:3 unexpected character `十`; remove or replace unexpected character `十`
+  #|12:3 unexpected character `一`; remove or replace unexpected character `一`
+  #|12:7 unexpected character `二`; remove or replace unexpected character `二`
+  #|12:11 unexpected character `三`; remove or replace unexpected character `三`
+  #|12:15 unexpected character `四`; remove or replace unexpected character `四`
+  #|12:19 unexpected character `五`; remove or replace unexpected character `五`
+  #|12:23 unexpected character `六`; remove or replace unexpected character `六`
+  #|12:27 unexpected character `七`; remove or replace unexpected character `七`
+  #|12:31 unexpected character `八`; remove or replace unexpected character `八`
+  #|13:3 unexpected characters `@你好`; remove or replace unexpected characters `@你好`
+  #|14:6 unexpected character `，`; remove or replace unexpected character `，`
+  #|15:3 unterminated string literal; close the string literal with `"`
+  #|16:3 unexpected character `“`; remove or replace unexpected character `“`
+  #|16:8 unexpected character `”`; remove or replace unexpected character `”`
+  #|17:8 unterminated string literal; close the string literal with `"`
+  #|==
+  #|fn a() -> Int { 你好
+  #|--
+  #|1:17 unexpected characters `你好`; remove or replace unexpected characters `你好`
+  #|==
+  #|fn a() -> Int {
+  #|  f(@)
+  #|  g("a)
+  #|  1
+  #|}
+  #|--
+  #|2:5 unexpected character `@`; remove or replace unexpected character `@`
+  #|3:5 unterminated string literal; close the string literal with `"`
+  #|==
+  #|fn a() -> Int {
+  #|  let s = "a \{x \{y} b \{z \{w}"
+  #|  f(1 2)
+  #|  let s = "a \{x y} b \{g(y) z"
+  #|  f("\{1 2}", 3 4)
+  #|  let s = "a \{} b" + "\{x"
+  #|  f("a \{x + } b", 3)
+  #|}
+  #|--
+  #|2:18 expected `}`, found `\{`; close the interpolation `\{...}` with `}` '}'
+  #|3:7 expected `,` or `)`, found `2`; insert `,` 3:6 ','
+  #|4:17 expected `}`, found `y`; close the interpolation `\{...}` with `}` '}'
+  #|5:10 expected `}` to close string interpolation; close the interpolation expression with `}`
+  #|6:27 expected `}`, found `"`; close the interpolation `\{...}` with `}` '}'
+  #|7:14 expected expression, found `} b"`; provide a valid expression
+  #|then: 2:30 expected `}`, found `\{`
+  #|==
+  #|fn a() -> Int {
+  #|  let s = "a \{f(x} b \{g(y)" + "\{z}"
+  #|  f(1 2)
+  #|}
+  #|--
+  #|2:29 expected `}`, found `" + "`; close the interpolation `\{...}` with `}` '}'
+  #|3:7 expected `,` or `)`, found `2`; insert `,` 3:6 ','
+  #|then: 2:19 expected `)` to close the `(` on line 2, found `} b \{`
+  #|==
+  #|fn a(r : R) -> S {
+  #|  match r {
+  #|    Ok(s) => s
+  #|    Err(_) => "{"".trim()
+  #|  }
+  #|}
+  #|--
+  #|4:18 unterminated string literal; close the string literal with `"`
+  #|==
+  #|fn a() -> Int { f(\, \) }
+  #|--
+  #|1:19 unexpected character `\`; remove or replace unexpected character `\`
+  #|==
+  #|let s : String = "a \{1
+  #|--
+  #|1:24 expected `}"` to close the `"a \{` on line 1, found end of file; insert `}"` '}"'
+  #|==
+  #|let s : String = "a \{x
+  #|let t : String = "b"
+  #|--
+  #|1:24 expected `}"` to close the `"a \{` on line 1, found `let`; insert `}"` '}"'
+  #|==
+  #|fn a() -> String {
+  #|  "a \{f(x
+  #|--
+  #|2:11 expected `)}"}` to close the `(` on line 2 and the `"a \{` on line 2 and the `{` on line 1, found end of file; insert `)}"}` ')}"}'
+  #|==
+  #|fn a() -> Int {
+  #|  if x === 1 {
+  #|    let y = f(1
+  #|    return y
+  #|  }
+  #|  let s = "a \q"
+  #|  f(1
+  #|}
+  #|--
+  #|E_HABIT_STRICT_EQ 2:8 Pion uses `==` (not `===`) for equality comparison; replace `===` with `==` 2:8-2:11 '=='
+  #|3:16 expected `)` to close the `(` on line 3, found `return`; insert `)` ')'
+  #|6:14 unknown escape `\q` in a string; write `\\` for a backslash, or leave it out
+  #|7:6 expected `)` to close the `(` on line 7, found `}`; insert `)` ')'
+  #|then: 6:14 unknown escape `\q` in a string
+  #|==
+  #|fn a() -> Int {
+  #|  f(@)
+  #|  f(1
+  #|}
+  #|--
+  #|2:5 unexpected character `@`; remove or replace unexpected character `@`
+  #|3:6 expected `)` to close the `(` on line 3, found `}`; insert `)` ')'
+  #|then: 2:5 unexpected character `@`
+  #|==
+  #|fn a() -> Int {
+  #|  let x = 1
+  #|  f(#|abcdefghijklmnopqrstuvwxyz
+  #|  #|b
+  #|  g(1)
+  #|}
+  #|--
+  #|4:6 expected `)` to close the `(` on line 3, found `g`; insert `)` on a line of its own after line 4 '\n  )'
+  #|==
+  #|fn a() -> Int {
+  #|  f(1 #|abc
+  #|  #|b
+  #|  )
+  #|}
+  #|--
+  #|2:7 expected `,` or `)`, found `#|abc...`; insert `,` 2:6 ','
+  check_mistakes(cases)
+  // The line break at the end of the file.
+  assert_eq(mistakes_said("fn a() -> Int {\n  1 +\n\"\n"), "3:1 unterminated string literal; close the string literal with `\"`")
+  assert_eq(mistakes_said("fn a() -> Int {\n  let x =\n'\n"), "3:1 unterminated char literal; close the char literal with `'`")
+}
+
+///|
+test "parser mistakes: layouts that `pionc fmt` does not write" {
+  let cases =
+  #|fn a(x : Int) -> Int
+  #|{
+  #|  if x > 1
+  #|  {
+  #|    f(x)
+  #|  else
+  #|  {
+  #|    g(x)
+  #|  }
+  #|}
+  #|
+  #|fn b() -> Int { 1 }
+  #|--
+  #|6:3 expected `}` to close the `{` on line 4, found `else`; insert `}` '} '
+  #|==
+  #|fn a(x : Int) -> Int { if x > 1 { f(x) x }
+  #|fn b(x : Int) -> Int { g((x) }
+  #|fn c() -> Int { 1 }
+  #|--
+  #|1:43 expected `}` to close the `{` on line 1, found `fn`; insert `}` '}'
+  #|2:30 expected `)` to close the `(` on line 2, found `}`; insert `)` ')'
+  #|==
+  #|fn a(x : Int) -> Int {
+  #|if x > 1 {
+  #|f(x)
+  #|}
+  #|x
+  #|--
+  #|5:2 expected `}`, found end of file; insert matching `}`
+  #|==
+  #|fn a(x : Int) -> Int {
+  #|  f(x,
+  #|    fn(y) {
+  #|      g(y) }
+  #|  h(x)
+  #|}
+  #|--
+  #|4:13 expected `)` to close the `(` on line 2, found `h`; insert `)` ')'
+  #|==
+  #|fn a() -> Int {
+  #|  fn b() -> Int { 2 }
+  #|  b()
+  #|}
+  #|--
+  #|2:6 expected `(`, found `b`; insert `(`
+  #|==
+  #|fn a() -> Int { let type = g()
+  #|type.x
+  #|}
+  #|--
+  #|1:21 expected variable name, found `type`; `type` is a reserved keyword; choose another variable name
+  #|==
+  #|    fn a(x : Bool) -> Int {
+  #|  f(1 2)
+  #|}
+  #|
+  #|  fn b() -> Int { g(1 2) }
+  #|
+  #|#derive(Eq)
+  #|struct S { x : Int }
+  #|--
+  #|2:7 expected `,` or `)`, found `2`; insert `,` 2:6 ','
+  #|5:23 expected `,` or `)`, found `2`; insert `,` 5:22 ','
+  #|==
+  #|fn a() -> Array[(Int, Int)] {
+  #|  [ (1, 2)
+  #|  , (3, 4
+  #|  , (5, 6)
+  #|  ]
+  #|}
+  #|--
+  #|5:3 expected `)` to close the `(` on line 3, found `]`; insert `)` ')'
+  #|==
+  #|fn a(x : Bool) -> Unit {
+  #|  {
+  #|    f()
+  #|  if x
+  #|  {
+  #|    f()
+  #|  }
+  #|}
+  #|--
+  #|3:8 expected `}` to close the `{` on line 2, found `if`; insert `}` on a line of its own after line 3 '\n  }'
+  #|==
+  #|fn a() -> Unit {
+  #|  f(fn() {
+  #|    g()
+  #|  , 2)
+  #|  f(1 2)
+  #|}
+  #|--
+  #|4:3 expected `}` to close the `{` on line 2, found `,`; insert `}` '}'
+  #|5:7 expected `,` or `)`, found `2`; insert `,` 5:6 ','
+  #|==
+  #|fn a() -> Unit {
+  #|  let x = [
+  #|    P::{ a: 1, b: g(2)
+  #|    , P::{ a: 1, b: 2 }]
+  #|  f(1 2)
+  #|}
+  #|--
+  #|4:5 expected `}` to close the `{` on line 3, found `,`; insert `}` '}'
+  #|5:7 expected `,` or `)`, found `2`; insert `,` 5:6 ','
+  check_mistakes(cases)
+  assert_eq(mistakes_said("fn a(x : Int) -> Int {\n\tif x > 1 {\n\t\tf(x)\n\tx\n}"), "3:7 expected `}` to close the `{` on line 2, found `x`; insert `}` on a line of its own after line 3 '\\n\t}'")
+}
+
+///|
+/// A mistake in one declaration does not hide it from the others, nor what is wrong with them.
+test "parser mistakes: the rest of the file is checked" {
+  let cases =
+  #|fn a() -> Int {
+  #|  if true {
+  #|    b()
+  #|  2
+  #|}
+  #|
+  #|fn b() -> Int { "x" }
+  #|
+  #|fn c() -> Int { a() + missing }
+  #|--
+  #|3:8 expected `}` to close the `{` on line 2, found `2`
+  #|7:1 function `b` body type does not match declared return type
+  #|9:23 undefined identifier `missing`
+  #|==
+  #|#[derive(Eq)
+  #|pub fn answer() -> Int { 42 }
+  #|
+  #|fn a() -> Int { answer() }
+  #|
+  #|fn b() -> Int { answr() }
+  #|--
+  #|1:13 expected `]` to close the `[` on line 1, found `pub`
+  #|6:22 cannot call undefined function `answr`
+  #|==
+  #|fn a(x : Int, y : Int -> Int {
+  #|  x + "a"
+  #|}
+  #|
+  #|fn b() -> Int { a(1, 2) }
+  #|
+  #|fn c() -> Int { a("x", 2) }
+  #|--
+  #|1:23 expected `)` to close the `(` on line 1, found `->`
+  #|7:19 argument 1 type mismatch in call to `a`
+  #|==
+  #|#[derive("x" + Eq), any_thread]
+  #|struct P { x : Int }
+  #|
+  #|#derive(std::Eq)
+  #|struct Q { x : Int }
+  #|
+  #|fn a(p : P, q : Q) -> Bool { p == p && q == q && p == q }
+  #|--
+  #|1:10 expected a trait to derive or `)`, found `"x"`
+  #|4:9 unknown derive `std::Eq`; Pion supports `#derive(Eq)`, `#derive(Json)`, `#derive(Show)` and `#derive(FromTree)`
+  #|7:52 comparison `==` operand type mismatch
+  check_reports(cases)
+}
+
+///|
+/// `cases`: programs with all that is reported of each behind a line `--`, and a line `==` between two.
+fn check_reports(cases : String) -> Unit {
+  for c in cases.split("\n==\n") {
+    let parts = c.split("\n--\n")
+    let (_, _, ds) = check_one(parts[0].to_string())
+    let got : Array[String] = []
+    for d in ds { got.push(d.line.to_string() + ":" + d.col.to_string() + " " + d.message) }
+    assert_true(got.join("\n") == parts[1].to_string(), parts[0].to_string() + "\n--\n" + got.join("\n"))
+  }
+}
+
+///|
+/// Where something that other declarations see could not be read, the type
+/// checker's reports wait: they may only be its consequences.
+test "parser mistakes: a mistake in what others see stands alone" {
+  let cases =
+  #|struct P {
+  #|  x Int
+  #|  y : Int
+  #|}
+  #|
+  #|fn a(p : P) -> Int { p.x + p.z }
+  #|--
+  #|2:5 expected `:` and field type for `x`
+  #|==
+  #|struct P {
+  #|  type : Int
+  #|}
+  #|
+  #|fn a(p : P) -> Int { p.kind }
+  #|--
+  #|2:3 expected field name, found `type`
+  #|==
+  #|enum E {
+  #|  A
+  #|  match
+  #|  B
+  #|}
+  #|
+  #|fn a(e : E) -> Int { match e { A => 0, B => 1, C => 2 } }
+  #|--
+  #|3:3 expected variant name, found `match`
+  #|==
+  #|enum E { A, B(x : Int) }
+  #|
+  #|fn a(e : E) -> Int { match e { A => 0, B(x) => x } }
+  #|--
+  #|1:17 expected `,` or `)`, found `:`
+  #|==
+  #|fn add(int a, int b) -> Int { a + b }
+  #|
+  #|fn a() -> Int { add(1, 2) + add("x") }
+  #|--
+  #|1:12 expected `,` or `)`, found `a`
+  #|==
+  #|impl P {
+  #|  fn sum(self : P) -> Int { self.x }
+  #|}
+  #|
+  #|struct P { x : Int }
+  #|
+  #|fn a(p : P) -> Int { p.sum() + p.y }
+  #|--
+  #|1:8 expected `for` in `impl` declaration, found `{`
+  #|==
+  #|#derive(Eq > Show)
+  #|struct P { x : Int }
+  #|
+  #|fn a(p : P) -> Bool { p == p }
+  #|--
+  #|1:12 expected a trait to derive or `)`, found `>`
+  #|==
+  #|derive#(Eq)
+  #|struct P { x : Int }
+  #|
+  #|fn a(p : P) -> Bool { p == p }
+  #|--
+  #|1:1 expected top-level declaration (`import`, `fn`, `struct`, `enum`, `let`, `test`), found `derive`
+  #|==
+  #|"tls" import
+  #|import "fetch"
+  #|
+  #|fn a() -> Int { tls::open() }
+  #|--
+  #|1:1 expected top-level declaration (`import`, `fn`, `struct`, `enum`, `let`, `test`), found `"tls"`
+  #|==
+  #|let MAX Int = 3
+  #|
+  #|fn a() -> Int { MAX }
+  #|--
+  #|1:9 expected `=` in constant declaration `MAX`
+  #|==
+  #|let type : Int = 3
+  #|
+  #|fn a() -> Int { b() }
+  #|--
+  #|1:5 expected constant name, found `type`
+  #|==
+  #|trait T {
+  #|  fn size(self : Self) - > Int
+  #|}
+  #|
+  #|struct P { x : Int }
+  #|
+  #|impl T for P {
+  #|  fn size(self : P) -> Int { self.x }
+  #|}
+  #|--
+  #|2:24 expected trait method name, found `-`
+  check_reports(cases)
+  // The other files of the package see it, too.
+  let of = fn(a : String) -> String {
+    let b = "fn b() -> Int { add(1, 2) }\n\nfn c() -> Int { \"x\" }"
+    let out : Array[String] = []
+    for d in check_source_files_full("app", ["a.pion", "b.pion"], [a, b]).diagnostics { out.push(d.file + ":" + d.line.to_string()) }
+    out.join(" ")
+  }
+  assert_eq(of("fn add(a : Int, b : Int) -> Int { a + b }"), "b.pion:3")
+  assert_eq(of("fn add(a : Int, b : Int) -> Int { a + b c }"), "a.pion:1 b.pion:3")
+  assert_eq(of("fn add(a Int, b : Int) -> Int { a + b }"), "a.pion:1")
+}
+
+///|
+/// But none of these takes anything from the others.
+test "parser mistakes: a mistake that others do not see" {
+  let cases =
+  #|let A : Int = (1 2)
+  #|
+  #|test "t" { f(1 2) }
+  #|
+  #|fn a() -> Int { b() }
+  #|--
+  #|1:18 expected `,` or `)`, found `2`
+  #|3:16 expected `,` or `)`, found `2`
+  #|5:18 cannot call undefined function `b`
+  #|==
+  #|pub(crate) fn a() -> Int { 1 }
+  #|
+  #|export fn b() -> Int { a() }
+  #|
+  #|$ struct S { x : Int }
+  #|
+  #|pub pub fn c(s : S) -> Int { s.x + b() }
+  #|
+  #|const fn d(s : S) -> Int { s.x + c(s) }
+  #|
+  #|fn e(s : S) -> Int { a() + b() + c(s) + d(s) + s.y }
+  #|--
+  #|1:4 expected top-level declaration (`import`, `fn`, `struct`, `enum`, `let`, `test`), found `(`
+  #|3:1 expected top-level declaration (`import`, `fn`, `struct`, `enum`, `let`, `test`), found `export`
+  #|5:1 unexpected character `$`
+  #|7:5 expected top-level declaration (`import`, `fn`, `struct`, `enum`, `let`, `test`), found `pub`
+  #|9:1 expected top-level declaration (`import`, `fn`, `struct`, `enum`, `let`, `test`), found `const`
+  #|11:49 struct `S` has no field `y`
+  #|==
+  #|static
+  #|fn a() -> Int { 1 }
+  #|
+  #|fn b() -> Int { a() + c() }
+  #|--
+  #|1:1 expected top-level declaration (`import`, `fn`, `struct`, `enum`, `let`, `test`), found `static`
+  check_reports(cases)
+}
+
+///|
+/// A file with every list the parser knows, laid out as `pionc fmt` does.
+let MISTAKES_FILE : String =
+  #|import "std/math" as math
+  #|
+  #|#derive(Eq, Show)
+  #|pub struct Item {
+  #|  name : String
+  #|  sizes : Array[Int]
+  #|}
+  #|
+  #|enum Shape {
+  #|  Dot
+  #|  Box(Int, Int)
+  #|}
+  #|
+  #|trait Named {
+  #|  fn label(self : Self) -> String
+  #|}
+  #|
+  #|fn area(s : Shape) -> Int {
+  #|  match s {
+  #|    Dot => 0
+  #|    Box(w, h) => {
+  #|      let both = w * (h + 1)
+  #|      both
+  #|    }
+  #|  }
+  #|}
+  #|
+  #|let LIMITS : Array[Int] = [1, 20, 300]
+  #|
+  #|fn total(items : Array[Item], extra~ : Int = 0) -> Int {
+  #|  let mut n = extra
+  #|  for item in items {
+  #|    if item.sizes.length() > LIMITS[0] {
+  #|      n = n + item.sizes[0]
+  #|    } else {
+  #|      n = n + area(Shape::Box(1, 2))
+  #|    }
+  #|  }
+  #|  let all = [
+  #|    (1, "one"),
+  #|    (2, "two"),
+  #|  ]
+  #|  walk(all, fn(pair : (Int, String)) -> Int {
+  #|    pair.0
+  #|  })
+  #|  n
+  #|}
+  #|
+  #|impl Named for Item {
+  #|  fn label(self : Item) -> String {
+  #|    "\{self.name}: \{self.sizes.length()} of \{total([self])}"
+  #|  }
+  #|}
+  #|
+  #|fn view(world : World, on : Bool) -> Unit {
+  #|  <Column gap={LIMITS[1]}>
+  #|    <Label text="a" />
+  #|    if on {
+  #|      <Button on_press=>{ go(world, "on") }>
+  #|        <Label text="b" />
+  #|      </Button>
+  #|    }
+  #|  </Column>
+  #|}
+  #|
+  #|fn layouts(xs : Array[Int], p : Option[Item]) -> Int {
+  #|  if xs.length() > 2 && (xs[0] + 1) * 2 < 9 {
+  #|    return walk(
+  #|      [(1, "one")],
+  #|      fn(pair) { pair.0 },
+  #|    )
+  #|  } else if p is Some(item) && item.sizes.length() > 0 {
+  #|    let next = Item::{
+  #|      name: "x",
+  #|      sizes: [1, 2],
+  #|    }
+  #|    return next.sizes.filter(fn(n) { n > 1 })
+  #|      .length()
+  #|  }
+  #|  let f = fn(x : Int) -> Int { (x + 1) * xs[x] }
+  #|  match (f(1), p) {
+  #|    (0, None) => 1
+  #|    (n, Some(item)) if n > 3 => item.name.length()
+  #|    _ => { f(2) }
+  #|  }
+  #|}
+  #|
+  #|test "label" {
+  #|  let item = Item::{ name: "a", sizes: [3] }
+  #|  assert_eq(item.label(), "a: 1 of 3")
+  #|}
+
+///|
+fn mistakes_word(s : String, i : Int) -> Bool {
+  i >= 0 && i < s.length() && is_ident_part(s.code_unit_at(i))
+}
+
+///|
+/// `MISTAKES_FILE` with one mistake at token `i`, or "" if that kind of mistake
+/// is none there.
+fn mistakes_make(kind : String, r : RawLexResult, i : Int) -> String {
+  let src = MISTAKES_FILE
+  let (a, b) = (r.starts[i], r.ends[i])
+  let t = r.tokens[i].tag
+  let put = fn(a : Int, b : Int, text : String) -> String { src.slice(0, a) + text + src.slice(b, src.length()) }
+  let closes = t is TRBrace || t is TRParen || t is TRBracket
+  let delim = closes || t is TLBrace || t is TLParen || t is TLBracket
+  match kind {
+    // Without the delimiter two words would be one.
+    "missing" => if delim { put(a, b, if mistakes_word(src, a - 1) && mistakes_word(src, b) { " " } else { "" }) } else { "" }
+    "twice" => if delim { put(a, a, src.slice(a, b)) } else { "" }
+    "another" => if closes { put(a, b, if t is TRParen { "}" } else { ")" }) } else { "" }
+    "no line" => {
+      let mut e = b
+      while e < src.length() && src.code_unit_at(e) != 10 { e = e + 1 }
+      if closes && raw_tok_nl(r.tokens[i].pos_nl) { put(a, e, "") } else { "" }
+    }
+    "no comma" => if t is TComma { put(a, b, "") } else { "" }
+    "no slash" => if t is TSlash { put(a, b, "") } else { "" }
+    "no `}` in a string" => if t is TInterpMid || t is TInterpEnd { put(a, a + 1, "") } else { "" }
+    "no quote" => if t is TStringLit { put(b - 1, b, "") } else { "" }
+    "no first quote" => if t is TStringLit { put(a, a + 1, "") } else { "" }
+    "no word" => if delim || t is TStringLit || t is TEof { "" } else { put(a, b, "") }
+    _ => abort(kind)
+  }
+}
+
+///|
+/// Every such mistake is reported once, on its line or on the one next to it,
+/// and the edit makes the file parse; but for those that are listed.
+test "parser mistakes: one mistake is one report, next to it" {
+  let r = lex_raw_impl("a.pion", MISTAKES_FILE, true)
+  assert_eq(mistakes_said(MISTAKES_FILE), "")
+  let out : Array[String] = []
+  for kind in ["missing", "twice", "another", "no line", "no comma", "no slash", "no `}` in a string", "no quote", "no first quote", "no word"] {
+    let mut n = 0
+    let mut none = 0
+    let mut mended = 0
+    let odd : Array[String] = []
+    for i, t in r.tokens {
+      let src = mistakes_make(kind, r, i)
+      if src == "" { continue }
+      n = n + 1
+      let ds = parse_source("a.pion", src).diagnostics
+      if ds.length() == 0 {
+        none = none + 1
+        continue
+      }
+      let line = raw_tok_line(t.pos_nl)
+      let edits = ds[0].edits.length() > 0
+      let right = edits && parse_source("a.pion", apply_edits(src, "a.pion", ds[0].edits)).diagnostics.length() == 0
+      if right { mended = mended + 1 }
+      if ds.length() > 1 || ds[0].line < line - 1 || ds[0].line > line + 1 || edits && !right {
+        let mut s = "  " + line.to_string() + ":" + raw_tok_col(t.pos_nl).to_string() + ":"
+        for d in ds { s = s + " " + d.line.to_string() + ":" + d.col.to_string() }
+        odd.push(s + (if edits && !right { " not mended" } else { "" }))
+      }
+    }
+    out.push(kind + ": " + n.to_string() + " places, " + none.to_string() + " say nothing, " + mended.to_string() + " mended")
+    for s in odd { out.push(s) }
+  }
+  let want =
+  #|missing: 172 places, 0 say nothing, 169 mended
+  #|twice: 172 places, 0 say nothing, 172 mended
+  #|  39:13: 42:4
+  #|  43:7: 45:5
+  #|  68:16: 71:6
+  #|another: 86 places, 0 say nothing, 86 mended
+  #|no line: 23 places, 2 say nothing, 21 mended
+  #|no comma: 27 places, 4 say nothing, 23 mended
+  #|no slash: 4 places, 0 say nothing, 4 mended
+  #|no `}` in a string: 3 places, 0 say nothing, 3 mended
+  #|no quote: 11 places, 0 say nothing, 0 mended
+  #|no first quote: 11 places, 0 say nothing, 0 mended
+  #|no word: 361 places, 94 say nothing, 47 mended
+  #|  1:22: 3:1
+  #|  30:44: 30:45 not mended
+  #|  33:5: 35:7
+  #|  56:3: 63:3
+  #|  59:7: 59:14 61:7
+  #|  61:7: 61:7 62:5 not mended
+  #|  67:3: 72:5
+  #|  67:43: 72:5
+  #|  72:54: 80:3
+  assert_true(out.join("\n") == want, out.join("\n"))
+}
+
+///|
+/// Broken all over, or very large: every line still gets one report at most, and
+/// what is read again for it stays in bounds.
+test "parser mistakes: very many in one file" {
+  let times = fn(s : String, n : Int) -> String { Array::make(n, s).join("") }
+  let cases = [
+    (times("fn a() -> Int {\n  if x {\n    1\n  2\n}\n\n", 300), 300, "3:6 expected `}` to close the `{` on line 2, found `2`"),
+    ("fn a() -> Int {\n" + times("  f(1\n", 90) + "}", 90, "2:6 expected `)` to close the `(` on line 2, found `f`"),
+    // From a hundred on in one declaration the parser's own reports are all there is.
+    ("fn a() -> Int {\n" + times("  f(1\n", 150) + "}", 150, "3:3 expected `,` or `)`, found `f`"),
+    ("fn a() -> Int {\n" + times("  f(1))\n", 150) + "}", 150, "2:7 expected expression, found `)`"),
+    ("fn a() -> Int {\n  " + times("(", 3000) + "1" + times("]", 3000) + "\n}", 1, "2:3004 expected `)`, found `]`"),
+    ("fn a() -> Int {\n  f(" + times("{", 3000) + "\n}\n\nfn b() -> Int { 1 }", 1, "2:132 nesting here goes deeper than the parser's limit of 256 levels"),
+    ("fn a() -> Int {\n  if x {\n" + times("    f([1], fn(y) { g(y) })\n", 1000) + "  2\n}", 1, "1002:27 expected `}` to close the `{` on line 2, found `2`"),
+  ]
+  for c in cases {
+    let (src, n, first) = c
+    let ds = parse_source("a.pion", src).diagnostics
+    assert_eq(ds.length(), n)
+    assert_eq(ds[0].line.to_string() + ":" + ds[0].col.to_string() + " " + ds[0].message, first)
+  }
+}

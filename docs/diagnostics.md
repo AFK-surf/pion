@@ -1311,13 +1311,59 @@ pub fn main() -> Int {
 }
 ```
 
-### Missing delimiter at end of file (`E_PARSE`)
+### Delimiter missing, too many or another one (`E_PARSE`)
 
-Close a block or declaration body with `}`, a call or tuple with `)`, and an array or type argument list with `]`.
-Keep the closing delimiter after a trailing semicolon or comma.
-For example, if a function ends in `{ f(`, finish the arguments and add `)` before closing the body with `}`.
-The diagnostic points to the end of the file and names the innermost missing delimiter.
-There is no automatic edit because more arguments, elements or statements may be missing too.
+Each mistake is one report, next to it: the parser takes the indentation as what was meant, and reads the rest of the file as if the mistake were corrected.
+Here the `}` of the `if` is missing:
+
+```pion
+fn a(x : Int) -> Int {
+  if x > 1 {
+    f(x)   // E_PARSE: expected `}` to close the `{` on line 2, found `x`
+  x
+}
+```
+
+The attached edit inserts what is missing, removes what is too many, or writes the delimiter that belongs there.
+It is `"maybe"`, because the layout does not tell everything:
+
+- `f(a, g(b)` lacks a `)` at its end or behind another argument.
+- More than the delimiter may be missing, such as further arguments, elements or statements.
+- In code that is not indented as `pionc fmt` does it, the place may be further off.
+
+Close a block or declaration body with `}`, a call or tuple with `)`, and an array or type argument list with `]`, also after a trailing semicolon or comma.
+Until the report is gone, the types in the top-level declaration that has it are not checked; those of all others are.
+
+### Mistake in what other declarations see (`E_PARSE`)
+
+A name, a parameter, a type, a field, a variant, the head of a method, an attribute or an `import` that cannot be read is missing wherever it is used.
+So the type checker reports nothing in the package until that is mended: correct the `E_PARSE` first and check again, there may be more to report then.
+
+```pion
+struct Point {
+  x Int        // E_PARSE: expected `:` and field type for `x`
+  y : Int
+}
+
+fn norm(p : Point) -> Int {
+  p.x + p.z    // no diagnostic yet
+}
+```
+
+A mistake in a body, in the value of a constant or in a `test` takes nothing from the others: they are checked as usual, and so they are where a missing or misplaced delimiter was put right.
+
+### Missing `,`, `:` or `in` (`E_PARSE`)
+
+`f(1 2)`, `[1 2]` and `(1 "one")` need a `,` between the two, and so do parameters and arguments on lines of their own.
+`fn f(x Int)` and `P::{ x 1 }` need a `:`.
+The attached edit inserts it. It is `"maybe"`, because an operator could be missing instead.
+`for x of xs { ... }` and `for x xs { ... }` are written `for x in xs { ... }`.
+
+### JSX element without its closing tag (`E_PARSE`)
+
+`<Tag ...>` needs a `</Tag>` behind its children. Without children, write `<Tag ... />`.
+The report names the line of the element, and stands at the first child that is indented no deeper than it: before that one the closing tag belongs.
+The attached edit writes it there, or the `/`. It is `"maybe"`, because one of the children may belong outside.
 
 ### Unknown escape in a string (`E_PARSE`)
 
@@ -1364,7 +1410,7 @@ Call arguments, collection and struct literal elements, prefix operators (`-`, `
 The parser reads chains in a loop, so the length of `a + b + ...`, `1 + (1 + (...))`, `a |> f |> ...`, `a.f().g()...` or `if .. else if ..` needs no extra budget.
 The diagnostic points at the token that would open unit 257 and carries no edit, since where to cut is a choice.
 Parsing of that file stops there, and the file publishes no declaration and reports nothing after this diagnostic.
-The other files of the package report as usual, so a use of something the file declares shows up there as unresolved until this is fixed.
+So the type checker reports nothing in the package until this is fixed.
 
 Fix it by naming the inner part, case by case:
 

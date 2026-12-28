@@ -1,0 +1,144 @@
+///|
+/// An opener that nothing has closed yet. `line`: where it stands; `hi`: the
+/// column that line begins in; `lo`: the column the statement around it begins
+/// in; `inner`: the leftmost column of the lines inside it, 0 before the first.
+struct Opened {
+  at : Int
+  tag : TokTag
+  line : Int
+  lo : Int
+  hi : Int
+  mut inner : Int
+}
+
+///|
+/// Where the delimiters first disagree with each other or with the indentation
+/// (`at`, -1: nowhere), the opener that is still open there (`opener`, -1:
+/// none), and how often they do.
+struct DelimFault {
+  mut at : Int
+  mut opener : Int
+  mut n : Int
+}
+
+///|
+fn delim_note(f : DelimFault, i : Int, o : Opened) -> Unit {
+  if f.n == 0 {
+    f.at = i
+    f.opener = o.at
+  }
+  f.n = f.n + 1
+}
+
+///|
+/// Reads the delimiters of `toks`, up to the last one, where all of them have to
+/// be closed. Before token `from` they are taken as they are; if `keep`, the
+/// indentation of that token does not count either.
+fn delim_fault(toks : Array[RawTok], from : Int, keep : Bool) -> DelimFault {
+  let f = DelimFault::{ at: -1, opener: -1, n: 0 }
+  let strict = if keep { from + 1 } else { from }
+  // No line is further left than this one, not even an `else` in the first column.
+  let open = [Opened::{ at: -1, tag: TEof, line: 0, lo: -1, hi: 0, inner: 0 }]
+  let mut col = 1
+  let mut closing = false
+  for i, t in toks {
+    let line = raw_tok_line(t.pos_nl)
+    let nl = raw_tok_nl(t.pos_nl)
+    // What stood before it on its line was left out: that has no indentation then.
+    let lost = !nl && i > 0 && raw_tok_line(toks[i - 1].pos_nl) < line
+    let want = delim_opener(t.tag)
+    if i == toks.length() - 1 {
+      while open.length() > 1 {
+        delim_note(f, i, open[open.length() - 1])
+        let _ = open.pop()
+      }
+      break
+    }
+    if nl || lost {
+      col = raw_tok_col(t.pos_nl)
+      closing = !(want is TEof)
+    }
+    if want is TEof && nl && !raw_goes_on(toks, i) {
+      // A line no deeper than the statement of an opener: its closer is missing.
+      // `else` stands next to where the `}` of its `if` should be.
+      let less = if t.tag is TKwElse { 1 } else { 0 }
+      while i >= strict && col - less <= open[open.length() - 1].lo {
+        delim_note(f, i, open[open.length() - 1])
+        let _ = open.pop()
+      }
+      let o = open[open.length() - 1]
+      if o.inner == 0 || col < o.inner { o.inner = col }
+    }
+    if !(want is TEof) {
+      let top = open.length() - 1
+      let mut k = top
+      while k > 0 {
+        let o = open[k]
+        if delim_same(o.tag, want) &&
+          (i < strict || lost || o.line == line || !(nl || t.tag is TRBrace) || closing && o.lo <= col && col <= o.hi) {
+          break
+        }
+        k = if top - k > DELIM_REACH || o.tag is TLBrace && o.line < line && !closing { 0 } else { k - 1 }
+      }
+      // Each opener above the one it closes lacks its closer; or this closer is one too many.
+      if i >= from && k == 0 { delim_note(f, i, open[top]) }
+      while k > 0 && open.length() > k {
+        if i >= from && open.length() - 1 > k { delim_note(f, i, open[open.length() - 1]) }
+        let _ = open.pop()
+      }
+    }
+    if !(delim_closer(t.tag) is TEof) {
+      let o = open[open.length() - 1]
+      let lo = if o.line == line { o.lo } else if o.inner < col { o.inner } else { col }
+      open.push(Opened::{ at: i, tag: t.tag, line: line, lo: lo, hi: col, inner: 0 })
+    }
+  }
+  f
+}
+
+///|
+/// Whether an expression, a pattern or a type begins after this token.
+fn delim_starts(t : TokTag) -> Bool {
+  match t { TKwLet | TEq | TArrow | TFatArrow | TColon | TComma | TKwReturn | TKwIf | TKwWhile | TKwIn | TKwMatch | TLBrace | TLParen | TLBracket => true; _ => false }
+}
+
+///|
+/// The first token of the line on which token `i` stands.
+fn raw_line_head(toks : Array[RawTok], i : Int) -> Int {
+  let mut b = i
+  while b > 0 && !raw_tok_nl(toks[b].pos_nl) { b = b - 1 }
+  b
+}
+
+///|
+/// The line that token `v` ends the block of, by the indentation: the last one
+/// before it that is no deeper, with deeper ones between. The index of its first
+/// token, or -1.
+fn delim_head(toks : Array[RawTok], v : Int) -> Int {
+  let mut i = raw_line_head(toks, v)
+  let col = raw_tok_col(toks[i].pos_nl)
+  let mut deeper = false
+  i = i - 1
+  while i >= 0 {
+    if raw_tok_nl(toks[i].pos_nl) {
+      let c = raw_tok_col(toks[i].pos_nl)
+      if c <= col { return if deeper { i } else { -1 } }
+      deeper = true
+    }
+    i = i - 1
+  }
+  -1
+}
+
+///|
+/// How many tokens stand on the line that token `i` begins, if the line before
+/// it is the same; or 0, as for the last token, which is no longer this declaration's.
+fn delim_twice(toks : Array[RawTok], i : Int) -> Int {
+  let mut n = 1
+  while i + n < toks.length() && !raw_tok_nl(toks[i + n].pos_nl) { n = n + 1 }
+  if i < n || i + n == toks.length() || raw_tok_col(toks[i].pos_nl) != raw_tok_col(toks[i - n].pos_nl) { return 0 }
+  for k in i..<i + n {
+    if toks[k].val_str != toks[k - n].val_str || raw_tok_fixed_str(toks[k].tag) != raw_tok_fixed_str(toks[k - n].tag) { return 0 }
+  }
+  n
+}

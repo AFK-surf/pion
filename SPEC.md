@@ -743,14 +743,15 @@ bench "bench name" {
   An attribute the compiler would not apply is never ignored: an unknown name without brackets (`#foo`, `#foo(...)`, `#!foo`, `#!foo(...)`;
   with a did-you-mean hint for a near miss such as `#thread_locl`), a `#` or `#!` without a name, arguments on an attribute that takes none (`#no_io(...)`, `#any_thread(...)`, ...), a bare `#derive`, and the inner form of a declaration-only attribute (`#!into`, `#!derive(...)`, `#![wasm_import(...)]`, `#![thread_local]`) are `E_PARSE` (the `(...)` argument list is consumed so no follow-on errors are reported);
   an unknown Rust-style `#[foo]` / `#![foo]` is `E_HABIT_RUST_ATTR` (§5). This holds at the top level, before `impl` blocks and on `impl` methods;
+  in `#derive(...)` anything but names, each with at most one comma behind it, and behind the name or the arguments of any other of these `#[...]` anything but the `]`, is `E_PARSE`, and what can be read of the attribute holds all the same;
   a `#` anywhere else (struct fields, enum variants, trait method signatures, statements) is an ordinary parse error.
   `#![renamed("old", "new")]` (this form only, any number in any file of the package) is below, under **Renamed names**.
   A line-1 `#!...` shebang (§3.1) is not an attribute.
-  `#derive(...)` takes only `Eq`, `Json`, `Show` and `FromTree` (also comma-separated, also `#[derive(...)]`): any other name is `E_DERIVE_UNKNOWN` (a did-you-mean hint for a near miss such as `#derive(Jsn)`;
+  `#derive(...)` takes only `Eq`, `Json`, `Show` and `FromTree` (also comma-separated, also `#[derive(...)]`): any other name, or a path such as `serde::Serialize`, is `E_DERIVE_UNKNOWN` (a did-you-mean hint for a near miss such as `#derive(Jsn)`;
   a name that adds nothing, `Clone` / `Copy` / `Debug` — `Debug` is written out of habit and nothing reads it unless the type is formatted, which is `Show` — or one meaning a derive the list already has, carries a fix-it saying to remove it (compilers before this diagnostic ignored it, so removing it keeps the program's behaviour) and no edit, since in some layouts a removal glues the tokens around it (`true#derive(Clone)pub struct`);
   the derive name a name most likely means, within edit distance 2 when only one is that close or a habit name with one Pion meaning, `PartialEq` for `Eq`, `Display` for `Show`, `Serialize` / `Deserialize` / `ToJson` / `FromJson` for `Json`, carries a `"maybe"` edit writing it — a guess can be wrong (`Neq`), and the derive it writes can fail to compile where the name was ignored (a field type without `Eq`, a hand-written `impl Eq`, a provider package to import);
   that edit is given only for an attribute written on one line as `#derive(` or `#[derive(`, names, commas and blanks, `)` (and `]`), with no stray `)`, `]` or `,` after it;
-  any other layout (across lines, a comment inside, unclosed) keeps the diagnostic with no edit;
+  any other layout (across lines, a comment inside) keeps the diagnostic with no edit;
   any other name keeps no edit and the fix-it lists the derives there are), and `#derive(...)` (`Eq` included) on anything but a `struct` / `enum` is `E_DERIVE_UNKNOWN` too — unknown derive names, and `#derive(Eq)` above a function, `let` or `impl`, used to be ignored silently (behaviour change). The only attribute a struct field or an enum variant takes is `#json(...)` (see **Derives** below).
 - **Renamed names**: `#![renamed("old", "new")]` says what something public of the package is called now.
   The old name is a function, type or constant (`"Badge"`), a variant, field or method (`"Kind::Ghost"`), or an argument (`"Tag(variant)"`, `"Size::area(by)"`);
@@ -1219,7 +1220,9 @@ bench "bench name" {
     otherwise, when nested inside a parent element `<Parent>...</Parent>`, the parent's synthetic child parameter `__jsx_p_N` is injected automatically as the first positional argument (including inside `if`/`for`/`while`/`match`/`{ ... }` blocks in children).
   - Children: non-empty `<Tag ...> children... </Tag>` appends `children=fn(__jsx_p_N) { children... }` as a named argument;
     self-closing `<Tag ... />` or empty `<Tag></Tag>` omits `children`. Fragments `<> ... </>` desugar to `{ ... }` while preserving the enclosing parent stack.
-    Mismatched closing tags report `E_PARSE`.
+    An element or fragment that is not closed is `E_PARSE` at the first of its children that stands no deeper than the line the element begins on, or else where its children end.
+    The `"maybe"` edit writes the closing tag behind the last child, or the `/` of `<Tag ... />` where there is none.
+    A closing tag with the name of an element further out closes that one; one with any other name is `E_PARSE`, and so is `<Tag>` where the `</Tag>` of the element around it belongs.
   - `pionc fmt` formats Pion-JSX (nested tags, fragments, self-closing tags, multi-line attributes) deterministically and idempotently without disturbing `<` / `>` / `..<` / `=>` / `->` operators.
 - Concurrency (Pion native):
   - `scope(world, fn(s : Scope) -> Unit { spawn(s, fn() -> Unit { ... }) })`
@@ -1656,8 +1659,7 @@ bench "bench name" {
 - Must-use `Result` & `-> Unit` implicit tail discard: when a function, closure, block, `if`, or `match` arm expects `Unit`, a non-`Result` tail expression is implicitly discarded (with RC release for heap values) so builder chains and side-effect calls do not require `let _ = ...`. An expression statement whose type is `Result[T, E]` and whose value is discarded — any non-tail statement of a block, or the tail statement of a `-> Unit` body, loop, or `test` body — is still a compile-time error (`E_UNHANDLED_RESULT`, fix-it "handle the Result with `match`, `?`, or explicitly discard with `let _ = ...`"). `let _ = expr` discards explicitly;
   a block's tail value returned to a non-`Unit` function or branch is not discarded.
 - A block or list that requires `}`, `)` or `]` must close explicitly, even after a trailing separator.
-  At end of file the parser reports `E_PARSE` for the innermost missing delimiter unless another `E_PARSE` already covers that position.
-  After an earlier parse error, the parser reports a missing delimiter at end of file only if the source still has an unmatched opening delimiter of that kind.
+  A delimiter that is missing or too many is `E_PARSE` where the indentation says that it belongs or does not (§5.1).
 - Nesting budget: the parser recurses at most 256 units deep in one file (`PARSE_NEST_LIMIT`, `compiler/src/core/parser.pion`).
   The budget limits the depth of the parser's recursion, not the height of the tree it builds, since chains on an explicit stack can still build tall trees.
   A unit is one open level of: a binary expression entered recursively (a call argument, a collection or struct literal element, an index, a condition, a `match` scrutinee or arm, an interpolation), a prefix operator (`-`, `!`, `move`, `&`), a block (a function, closure, `if`/`else` or loop body, a braced `match` arm body, a block expression), a JSX element, a type expression (each type argument, tuple element, function parameter or result) or a pattern (each sub-pattern).
@@ -1667,7 +1669,7 @@ bench "bench name" {
   Going deeper reports one `E_PARSE` at the token that would open unit 257, with fix-it "bind inner sub-expressions to `let` locals, move inner parts into helper functions, or name deep types, so that nothing nests this deep" and no edit.
   Parsing of that file stops there.
   The file publishes no import, `pub use` or declaration, and it reports no later diagnostic of its own.
-  The other files of its package are checked and report as usual (`docs/diagnostics.md`, "E_PARSE: nesting budget").
+  So the type checker's diagnostics of its package wait until this is fixed (§5.1; `docs/diagnostics.md`, "E_PARSE: nesting budget").
 
 ### 3.4 Second-Class `mut` Parameters & `#into` Call-Site Conversions
 
@@ -3114,14 +3116,29 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
   `pionc lint` and `pionc test` report the same field;
   without `--json` one `note:` line per workspace on stderr gives the count and the first 3.
   `--fix` leaves it out.
-- `E_PARSE` noise control: parser `E_PARSE` diagnostics at a `(line, col)` already reported by the lexer (or exact duplicate `(line, col, message)` parser diagnostics) are deduplicated;
-  a reserved keyword used as the name of a parameter, `let` or tuple binding, loop variable or closure parameter is reported at that declaration, and its uses within the scope of the binding are read as an identifier instead of being reported again, except where the spelling could be the keyword's own syntax (`scope(`, `guard (`, `match -x`), which keeps that meaning;
+- One mistake, one `E_PARSE`: at a token that cannot stand where it does, the parser reports once and gives up the item around it, which is a statement, `match` arm, field, variant, method, declaration or JSX child, or one argument, parameter, element or struct literal field.
+  It goes on with the next item of that list: behind the next `,` where commas separate the items, and with the first line that begins in the column of the items (at the top level, one that begins with a declaration keyword, `#` or `test "..."`).
+  A line further left goes on with a list around that one, and a line after one that ends in `=`, `=>`, `->`, `:` or a binary operator begins no item.
+  Where words that do not belong there stand in front of a declaration, as in `pub(crate) fn`, it goes on with that one.
+  The body of a function or `test` and the methods of an `impl` block are read even if what stands before them is wrong.
+  The reports of a file are in the order of the source, and `found` has only the first line of a string over several lines, with `...` behind it.
+  Where the lexer lost its way, by a missing quote or a missing `}` of an interpolation, nothing else is reported on that line, nor a delimiter behind it in that declaration;
+  a text that no token begins with is reported once on a line, and at most eight such texts are.
+- Delimiters that do not pair: the indentation says which one is missing, is too many or has to be another.
+  In each top-level declaration the parser takes, at the first place where its delimiters disagree with each other or with the indentation, the change that leaves the fewest such places, and of several the one with which it gets furthest, and then goes on to the next place.
+  It keeps the changes only if they explain what it met: there is no more to report with them than without, or it is a single one and the parser gets further.
+  Where all delimiters of the file pair, it is the layout that is taken to be wrong if the parser still stops on a line on which it stopped before.
+  The report says which delimiter is expected, what it closes and on which line that stands, or that one is unexpected, and has a `"maybe"` edit;
+  the file is read as if that edit had been applied.
+  This is bounded: no closer reaches past 64 openers, and a declaration with more than a hundred such places, or a file for which more than 2,000,000 tokens would have to be read again, is reported as it stands.
+- After an `E_PARSE`: a reserved keyword used as the name of a parameter, `let` or tuple binding, loop variable or closure parameter is reported at that declaration, and its uses within the scope of the binding are read as an identifier instead of being reported again, except where the spelling could be the keyword's own syntax (`scope(`, `guard (`, `match -x`), which keeps that meaning;
   downstream type-checker diagnostics whose line falls inside the enclosing top-level declaration range of an `E_PARSE` error are suppressed while unaffected sibling declarations, clean sibling files, and recoverable `E_HABIT_*` diagnostics continue to report normally.
+  Where the mistake leaves something unread that other declarations see, which is anything outside a body, the value of a constant and a `test`, all type-checker diagnostics of the package wait until it is mended.
 - Repeats: type-checker diagnostics of a package with the same place, `code`, `message`, `expected` and `found` are one entry, with the `edits` of all of them.
   One in a file of a dependency is left out when the check of the dependency reports that `code` at that place.
   So an error in a default value is reported once, at the default, however many calls leave the argument out, in its package and in others.
 - `edits` (optional, emitted only when non-empty): source patches `[{"file","line","col","end_line","end_col","replacement","applicability"}]` replacing the 1-based range `[line:col, end_line:end_col)` (end exclusive, columns in bytes;
-  an empty range is an insertion). `applicability` is `"machine"` (deterministic, safe to apply blindly without placeholders or follow-up edits) or `"maybe"` (inserts placeholders such as `panic("todo")`/`0`, wraps a binding in `Mutex::new(...)`, requires follow-up edits at other sites, or settles what only the author can: which of two types is meant, that an error may be dropped, that a private name becomes public, which name a misspelt one stands for).
+  an empty range is an insertion). `applicability` is `"machine"` (deterministic, safe to apply blindly without placeholders or follow-up edits) or `"maybe"` (inserts placeholders such as `panic("todo")`/`0`, wraps a binding in `Mutex::new(...)`, requires follow-up edits at other sites, or settles what only the author can: where a missing delimiter belongs, which of two types is meant, that an error may be dropped, that a private name becomes public, which name a misspelt one stands for).
   `pionc check --fix` and `pionc lint --fix` apply only `"machine"` edits.
   Neither writes to a git dependency's checkout in the shared cache or to the standard library shipped with `pionc` (unless it is the target itself).
   Edits of one diagnostic never overlap: apply them from the last offset to the first.
