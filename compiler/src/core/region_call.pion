@@ -269,18 +269,18 @@ fn region_call_set(
 }
 
 ///|
-/// Whether the code of a call can store `src` in `dst`.
-fn reg_fits(dst : RegSeen, src : RegSeen) -> Bool {
-  (dst.slots.opaque || dst.slots.ids.length() > 0) && reg_parts_meet(dst.slots, src.parts)
-}
-
-///|
 /// The callee may store each object in `c.seen` in any other one there, but for what its function
 /// had before. Checks that for those that are new since.
 fn region_call_links(tc : TypeChecker, env : Env, st : RegionState, c : RegCall) -> Bool {
+  if c.done == c.seen.length() { return true }
   // Part of a guarded value in a closure parameter is a debt of the closure: every call of it passes one (`region_debts`).
   let owed = fn(y : RegSeen) -> Bool { y.root && st.nodes[y.at / 8].param_mask != 0L }
   let makes = fn(x : RegSeen) -> Bool { for v in c.news { if v.at / 8 == x.at / 8 { return true } }; false }
+  // Whether `x` has `y`: both have that in a list, and the shorter one tells.
+  let has = fn(x : Int, y : Int) -> Bool {
+    let (down, up) = (st.nodes[x].children, st.nodes[y].parents)
+    if down.length() < up.length() { down.contains(y) } else { up.contains(x) }
+  }
   for a in 0..<c.seen.length() {
     let y = c.seen[a]
     let id = y.at / 8
@@ -291,7 +291,7 @@ fn region_call_links(tc : TypeChecker, env : Env, st : RegionState, c : RegCall)
     // there so, and there are not as many edges as pairs.
     let o = c.oldest.get(y.kind).unwrap_or(a)
     let mut to = c.takers
-    if o != a && !owed(y) && !owed(c.seen[o]) && reg_fits(c.seen[o], y) {
+    if o != a && !owed(y) && !owed(c.seen[o]) && reg_parts_meet(c.seen[o].slots, y.parts) {
       to = [o]
       to.extend(c.params)
     }
@@ -303,8 +303,7 @@ fn region_call_links(tc : TypeChecker, env : Env, st : RegionState, c : RegCall)
         if a < c.done && b < c.done { continue }
         let x = c.seen[b]
         if skip && !makes(x) { continue }
-        let n = st.nodes[x.at / 8]
-        if (x.by == y.by) != same || x.at == y.at || (x.by < 0 && y.by < 0) || !reg_fits(x, y) || n.children.contains(id) || n.children.contains(held / 8) { continue }
+        if (x.by == y.by) != same || x.at == y.at || (x.by < 0 && y.by < 0) || has(x.at / 8, id) || has(x.at / 8, held / 8) || !reg_parts_meet(x.slots, y.parts) { continue }
         let to = if made || c.objs.contains(x.at / 8) { new } else { into }
         if !to.contains(x.at / 8) { to.push(x.at / 8) }
       }
@@ -313,8 +312,7 @@ fn region_call_links(tc : TypeChecker, env : Env, st : RegionState, c : RegCall)
         for j in 0..<c.args.length() {
           let w = match c.refs[j] { Some(w) if (j == y.by) == same && reg_is_place(c.args[j]) && reg_is_slot(st, w.at) => w; _ => continue }
           let is_ty = y.parts.opaque || y.parts.ids.contains(reg_ty_id(tc, st, w.ty))
-          let has = st.nodes[w.at / 8].children
-          if is_ty && w.at / 8 != id && !has.contains(id) && !has.contains(held / 8) { into.push(w.at / 8) }
+          if is_ty && w.at / 8 != id && !has(w.at / 8, id) && !has(w.at / 8, held / 8) { into.push(w.at / 8) }
         }
       }
       if reg_lets_out(st, st.nodes[id], -1, id) && into.contains(reg_outside(st) / 8) {
