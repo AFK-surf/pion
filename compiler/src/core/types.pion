@@ -4369,11 +4369,8 @@ pub fn tc_dot_variant_get(tc : TypeChecker, sp : Span) -> Option[String] {
 }
 
 ///|
-struct ImportedDefaultArgScope {
-  cur_send_tparams : Array[String]
-  in_default_arg_expansion : Bool
-  in_imported_default_arg : Bool
-  swapped : Bool
+/// What the checks of expressions note by position, for the code generator and for later checks.
+struct CheckNotes {
   expr_tys : ExprTyMap
   call_targets : Map[Int64, String]
   resolved_method_calls : ResolvedMethodMap
@@ -4394,6 +4391,8 @@ struct ImportedDefaultArgScope {
   infer_pending : Map[Int64, Bool]
   infer_pending_inits : Map[Int64, Expr]
   hole_tys : Map[Int64, Ty]
+  hole_refs : Map[Int64, Int]
+  hole_rets : Map[Int64, Array[Expr]]
   open_tys : Array[Int64]
   closure_param_refine : Map[Int64, Ty]
   pending_gcalls : Array[PendingGCall]
@@ -4410,17 +4409,49 @@ struct ImportedDefaultArgScope {
 }
 
 ///|
-fn tc_enter_default_arg_scope(
-  tc : TypeChecker,
-  is_def : Bool,
-  is_imported : Bool,
-  arg_env : Env,
-) -> ImportedDefaultArgScope {
-  let saved = ImportedDefaultArgScope::{
-    cur_send_tparams: tc.cur_send_tparams,
-    in_default_arg_expansion: tc.in_default_arg_expansion,
-    in_imported_default_arg: tc.in_imported_default_arg,
-    swapped: is_def && is_imported,
+fn check_notes_new(idx : SpanIndex) -> CheckNotes {
+  CheckNotes::{
+    expr_tys: expr_ty_map_new(),
+    call_targets: Map([]),
+    resolved_method_calls: resolved_method_map_new(idx),
+    never_calls: Map([]),
+    builtin_assert_calls: Map([]),
+    call_arg_order: Map([]),
+    call_type_args: Map([]),
+    mut_recv_calls: Map([]),
+    call_into_convs: Map([]),
+    try_into_convs: Map([]),
+    dot_variant_resolve: Map([]),
+    resolved_trait_methods: Map([]),
+    tparam_trait_calls: Map([]),
+    let_infer: Map([]),
+    let_infer_targs: Map([]),
+    shift_rhs_infer: Map([]),
+    closure_infer: Map([]),
+    infer_pending: Map([]),
+    infer_pending_inits: Map([]),
+    hole_tys: Map([]),
+    hole_refs: Map([]),
+    hole_rets: Map([]),
+    open_tys: [],
+    closure_param_refine: Map([]),
+    pending_gcalls: [],
+    unres_closures: [],
+    closure_cross: Map([]),
+    closure_capture_names: Map([]),
+    mut_captured_lets: Map([]),
+    dyn_method_calls: Map([]),
+    mg_boundaries: Map([]),
+    mg_fn_vals: Map([]),
+    mg_lock_calls: Map([]),
+    mg_non_send_spans: Map([]),
+    decl_non_send_spans: [],
+  }
+}
+
+///|
+fn tc_notes(tc : TypeChecker) -> CheckNotes {
+  CheckNotes::{
     expr_tys: tc.expr_tys,
     call_targets: tc.call_targets,
     resolved_method_calls: tc.resolved_method_calls,
@@ -4441,6 +4472,8 @@ fn tc_enter_default_arg_scope(
     infer_pending: tc.infer_pending,
     infer_pending_inits: tc.infer_pending_inits,
     hole_tys: tc.hole_tys,
+    hole_refs: tc.hole_refs,
+    hole_rets: tc.hole_rets,
     open_tys: tc.open_tys,
     closure_param_refine: tc.closure_param_refine,
     pending_gcalls: tc.pending_gcalls,
@@ -4455,44 +4488,75 @@ fn tc_enter_default_arg_scope(
     mg_non_send_spans: tc.mg_non_send_spans,
     decl_non_send_spans: tc.decl_non_send_spans,
   }
+}
+
+///|
+fn tc_set_notes(tc : TypeChecker, notes : CheckNotes) -> Unit {
+  tc.expr_tys = notes.expr_tys
+  tc.call_targets = notes.call_targets
+  tc.resolved_method_calls = notes.resolved_method_calls
+  tc.never_calls = notes.never_calls
+  tc.builtin_assert_calls = notes.builtin_assert_calls
+  tc.call_arg_order = notes.call_arg_order
+  tc.call_type_args = notes.call_type_args
+  tc.mut_recv_calls = notes.mut_recv_calls
+  tc.call_into_convs = notes.call_into_convs
+  tc.try_into_convs = notes.try_into_convs
+  tc.dot_variant_resolve = notes.dot_variant_resolve
+  tc.resolved_trait_methods = notes.resolved_trait_methods
+  tc.tparam_trait_calls = notes.tparam_trait_calls
+  tc.let_infer = notes.let_infer
+  tc.let_infer_targs = notes.let_infer_targs
+  tc.shift_rhs_infer = notes.shift_rhs_infer
+  tc.closure_infer = notes.closure_infer
+  tc.infer_pending = notes.infer_pending
+  tc.infer_pending_inits = notes.infer_pending_inits
+  tc.hole_tys = notes.hole_tys
+  tc.hole_refs = notes.hole_refs
+  tc.hole_rets = notes.hole_rets
+  tc.open_tys = notes.open_tys
+  tc.closure_param_refine = notes.closure_param_refine
+  tc.pending_gcalls = notes.pending_gcalls
+  tc.unres_closures = notes.unres_closures
+  tc.closure_cross = notes.closure_cross
+  tc.closure_capture_names = notes.closure_capture_names
+  tc.mut_captured_lets = notes.mut_captured_lets
+  tc.dyn_method_calls = notes.dyn_method_calls
+  tc.mg_boundaries = notes.mg_boundaries
+  tc.mg_fn_vals = notes.mg_fn_vals
+  tc.mg_lock_calls = notes.mg_lock_calls
+  tc.mg_non_send_spans = notes.mg_non_send_spans
+  tc.decl_non_send_spans = notes.decl_non_send_spans
+}
+
+///|
+struct ImportedDefaultArgScope {
+  cur_send_tparams : Array[String]
+  in_default_arg_expansion : Bool
+  in_imported_default_arg : Bool
+  /// The caller's, while an imported default argument has its own.
+  notes : Option[CheckNotes]
+}
+
+///|
+fn tc_enter_default_arg_scope(
+  tc : TypeChecker,
+  is_def : Bool,
+  is_imported : Bool,
+  arg_env : Env,
+) -> ImportedDefaultArgScope {
+  let saved = ImportedDefaultArgScope::{
+    cur_send_tparams: tc.cur_send_tparams,
+    in_default_arg_expansion: tc.in_default_arg_expansion,
+    in_imported_default_arg: tc.in_imported_default_arg,
+    notes: if is_def && is_imported { Some(tc_notes(tc)) } else { None },
+  }
   if is_def {
     tc.cur_send_tparams = send_bound_params(arg_env)
     tc.in_default_arg_expansion = true
     if is_imported {
       tc.in_imported_default_arg = true
-      tc.expr_tys = expr_ty_map_new()
-      tc.call_targets = Map([])
-      tc.resolved_method_calls = resolved_method_map_new(tc.span_idx)
-      tc.never_calls = Map([])
-      tc.builtin_assert_calls = Map([])
-      tc.call_arg_order = Map([])
-      tc.call_type_args = Map([])
-      tc.mut_recv_calls = Map([])
-      tc.call_into_convs = Map([])
-      tc.try_into_convs = Map([])
-      tc.dot_variant_resolve = Map([])
-      tc.resolved_trait_methods = Map([])
-      tc.tparam_trait_calls = Map([])
-      tc.let_infer = Map([])
-      tc.let_infer_targs = Map([])
-      tc.shift_rhs_infer = Map([])
-      tc.closure_infer = Map([])
-      tc.infer_pending = Map([])
-      tc.infer_pending_inits = Map([])
-      tc.hole_tys = Map([])
-      tc.open_tys = []
-      tc.closure_param_refine = Map([])
-      tc.pending_gcalls = []
-      tc.unres_closures = []
-      tc.closure_cross = Map([])
-      tc.closure_capture_names = Map([])
-      tc.mut_captured_lets = Map([])
-      tc.dyn_method_calls = Map([])
-      tc.mg_boundaries = Map([])
-      tc.mg_fn_vals = Map([])
-      tc.mg_lock_calls = Map([])
-      tc.mg_non_send_spans = Map([])
-      tc.decl_non_send_spans = []
+      tc_set_notes(tc, check_notes_new(tc.span_idx))
     }
   }
   saved
@@ -4500,46 +4564,14 @@ fn tc_enter_default_arg_scope(
 
 ///|
 fn tc_exit_default_arg_scope(tc : TypeChecker, saved : ImportedDefaultArgScope) -> Unit {
-  if saved.swapped {
+  if saved.notes is Some(notes) {
     // Resolve deferred checks recorded inside this imported default argument
     // against its own temporary tables before restoring caller state, so real
     // diagnostics are preserved and spans never leak into the caller's Pass 3.
     resolve_pending_gcalls(tc)
     resolve_unres_closures(tc)
     tc_settle_holes(tc)
-    tc.expr_tys = saved.expr_tys
-    tc.call_targets = saved.call_targets
-    tc.resolved_method_calls = saved.resolved_method_calls
-    tc.never_calls = saved.never_calls
-    tc.builtin_assert_calls = saved.builtin_assert_calls
-    tc.call_arg_order = saved.call_arg_order
-    tc.call_type_args = saved.call_type_args
-    tc.mut_recv_calls = saved.mut_recv_calls
-    tc.call_into_convs = saved.call_into_convs
-    tc.try_into_convs = saved.try_into_convs
-    tc.dot_variant_resolve = saved.dot_variant_resolve
-    tc.resolved_trait_methods = saved.resolved_trait_methods
-    tc.tparam_trait_calls = saved.tparam_trait_calls
-    tc.let_infer = saved.let_infer
-    tc.let_infer_targs = saved.let_infer_targs
-    tc.shift_rhs_infer = saved.shift_rhs_infer
-    tc.closure_infer = saved.closure_infer
-    tc.infer_pending = saved.infer_pending
-    tc.infer_pending_inits = saved.infer_pending_inits
-    tc.hole_tys = saved.hole_tys
-    tc.open_tys = saved.open_tys
-    tc.closure_param_refine = saved.closure_param_refine
-    tc.pending_gcalls = saved.pending_gcalls
-    tc.unres_closures = saved.unres_closures
-    tc.closure_cross = saved.closure_cross
-    tc.closure_capture_names = saved.closure_capture_names
-    tc.mut_captured_lets = saved.mut_captured_lets
-    tc.dyn_method_calls = saved.dyn_method_calls
-    tc.mg_boundaries = saved.mg_boundaries
-    tc.mg_fn_vals = saved.mg_fn_vals
-    tc.mg_lock_calls = saved.mg_lock_calls
-    tc.mg_non_send_spans = saved.mg_non_send_spans
-    tc.decl_non_send_spans = saved.decl_non_send_spans
+    tc_set_notes(tc, notes)
   }
   tc.cur_send_tparams = saved.cur_send_tparams
   tc.in_default_arg_expansion = saved.in_default_arg_expansion
@@ -10485,7 +10517,7 @@ fn check_method_call(
                   let ir = resolve_into_conversion(tc, env, aty, pty, expr_span(args[i]), sp)
                   match ir.conv {
                     Some(conv) => {
-                      tc_set_call_into(tc, sp, i, Some(conv))
+                      tc_set_call_into(tc, sp, i, conv)
                       eff_aty = pty
                     }
                     None => {
@@ -10846,28 +10878,15 @@ fn check_method_call(
                 []
               }
               let diag_mark = tc.diagnostics.length()
-              let unres_clo_mark = tc.unres_closures.length()
+              let retry = if unbound_param_tps.length() > 0 { Some(tc_retry_mark(tc, env)) } else { None }
               let qt_mark = qt_tx_begin(tc)
-              let eq_uses_mark = tc.eq_uses.length()
-              let op_key_mark = tc.op_keys.length()
-              let op_cur_len = if env.fn_key != "" {
-                match tc.op_tparams.get(env.fn_key) {
-                  Some(a) => a.length()
-                  None => 0
-                }
-              } else {
-                0
-              }
               let arg_exp = if is_def && p_idx < minfo.param_tys.length() {
                 Some(minfo.param_tys[p_idx])
               } else {
                 into_adjust_arg_expected(tc, env, resolved_args[i], exp_p, p_is_into)
               }
               let saved_def_scope = tc_enter_default_arg_scope(tc, is_def, minfo.is_imported, arg_env)
-              let track_cl_retry = unbound_param_tps.length() > 0
-              if track_cl_retry {
-                tc.closure_retry_depth = tc.closure_retry_depth + 1
-              }
+              if retry is Some(_) { tc.closure_retry_depth = tc.closure_retry_depth + 1 }
               let mut aty = check_alias_call_arg(
                 tc,
                 arg_env,
@@ -10878,9 +10897,7 @@ fn check_method_call(
                 facts, p_idx,
                 formal=ty_at(minfo.param_tys, p_idx),
               )
-              if track_cl_retry {
-                tc.closure_retry_depth = tc.closure_retry_depth - 1
-              }
+              if retry is Some(_) { tc.closure_retry_depth = tc.closure_retry_depth - 1 }
               tc_exit_default_arg_scope(tc, saved_def_scope)
               if !is_def {
                 if i < fnval_exp.length() { fnval_exp[i] = tc_fnval_exp_key(arg_exp) }
@@ -10908,7 +10925,7 @@ fn check_method_call(
                   )
                   match ir.conv {
                     Some(conv) => {
-                      tc_set_call_into(tc, sp, raw_i, Some(conv))
+                      tc_set_call_into(tc, sp, raw_i, conv)
                       eff_aty = conv.target_ty
                     }
                     None => {
@@ -10918,34 +10935,9 @@ fn check_method_call(
                   }
                 }
                 if has_tp { unify_tparams_m(minfo.param_tys[p_idx], eff_aty, subst, subst_modes, 1) }
-                if unbound_param_tps.length() > 0 && any_tparam_now_concrete(unbound_param_tps, subst) {
+                if retry is Some(m) {
                   qt_tx_rollback(tc, qt_mark)
-                  tc_drop_diags(tc, diag_mark, env=Some(env))
-                  while tc.unres_closures.length() > unres_clo_mark {
-                    let _ = tc.unres_closures.pop()
-                  }
-                  while tc.eq_uses.length() > eq_uses_mark {
-                    let _ = tc.eq_uses.pop()
-                  }
-                  if env.fn_key != "" {
-                    match tc.op_tparams.get(env.fn_key) {
-                      Some(a) => {
-                        while a.length() > op_cur_len {
-                          let _ = a.pop()
-                        }
-                        if op_cur_len == 0 {
-                          tc.op_tparams.remove(env.fn_key)
-                        }
-                      }
-                      None => ()
-                    }
-                  }
-                  while tc.op_keys.length() > op_key_mark {
-                    let _ = tc.op_keys.pop()
-                  }
-                  if raw_i >= 0 {
-                    tc_set_call_into(tc, sp, raw_i, None)
-                  }
+                  tc_retry_undo(tc, env, m)
                   let exp_p2 : Option[Ty] = Some(
                     subst_ty_mask_unbound(minfo.param_tys[p_idx], minfo.decl.type_params, subst),
                   )
@@ -10978,7 +10970,7 @@ fn check_method_call(
                     )
                     match ir.conv {
                       Some(conv) => {
-                        tc_set_call_into(tc, sp, raw_i, Some(conv))
+                        tc_set_call_into(tc, sp, raw_i, conv)
                         eff_aty = conv.target_ty
                       }
                       None => {
