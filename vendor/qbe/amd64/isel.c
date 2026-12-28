@@ -541,6 +541,30 @@ sel(Ins i, Blk *b, Ins *ip, AddrNums *tn, Fn *fn)
 		if (fn->tmp[r0.val].slot != -1)
 			err("unlikely argument %%%s in %s",
 				fn->tmp[r0.val].name, optab[i.op].name);
+		if (ip && rtype(r0) == RTmp && !isreg(r0) && !req(i.arg[0], r0)) {
+			Tmp *ta = &fn->tmp[r0.val];
+			if (ta->nuse == 1 && ta->ndef == 1 && ta->bid == b->id && ta->slot == -1) {
+				Ins *fi2 = ta->def;
+				if (fi2 && fi2 >= b->ins && fi2 < ip
+				&& fi2->op == Oand && (fi2->cls == Kw || fi2->cls == Kl)
+				&& req(fi2->to, r0)) {
+					Ref a0 = fi2->arg[0], a1 = fi2->arg[1], src = R, conref = R;
+					if (rtype(a0) == RCon && rtype(a1) == RTmp)
+						conref = a0, src = a1;
+					else if (rtype(a1) == RCon && rtype(a0) == RTmp)
+						conref = a1, src = a0;
+					if (!req(src, R) && !isreg(src) && fn->tmp[src.val].slot == -1) {
+						Con *c = &fn->con[conref.val];
+						uint64_t want = (k == Kl) ? 63ULL : 31ULL;
+						if (c->type == CBits && ((uint64_t)c->bits.i & want) == want) {
+							*fi2 = (Ins){.op = Onop};
+							chuse(r0, -1, fn);
+							r0 = src;
+						}
+					}
+				}
+			}
+		}
 		i.arg[1] = TMP(RCX);
 		emit(Ocopy, Kw, R, TMP(RCX), R);
 		emiti(i);

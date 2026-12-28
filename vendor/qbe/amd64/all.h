@@ -131,7 +131,7 @@ amd64_gpr_bit(int r)
  * in the current basic block, allowing redundant same-register Oextuw (movl r,r)
  * elision. */
 static inline uint32_t
-amd64_w32_update(const Ins *i, uint32_t mask)
+amd64_w32_update(const Ins *i, uint32_t mask, const Fn *fn)
 {
 	if (i->op == Onop || i->op == Odbgloc)
 		return mask;
@@ -180,6 +180,16 @@ amd64_w32_update(const Ins *i, uint32_t mask)
 	case Odtosi:
 	case Ocopy:
 		return i->cls == Kw ? (mask | bit) : (mask & ~bit);
+	case Oshl:
+	case Oshr:
+	case Osar:
+	case Oror:
+		if (i->cls == Kw && rtype(i->arg[1]) == RCon) {
+			const Con *c = &fn->con[i->arg[1].val];
+			if (c->type == CBits && (c->bits.i & 31) != 0)
+				return mask | bit;
+		}
+		return mask & ~bit;
 	default:
 		if (INRANGE(i->op, Oflag, Oflag1))
 			return mask | bit;
