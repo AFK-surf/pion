@@ -4485,11 +4485,7 @@ fn mg_lock_escape(
   ask : MgLockAskKind,
 ) -> Option[(Ty, String, Map[String, String])] {
   let mut reached = false
-  for from in roots {
-    if !from.origins.contains(key) { continue }
-    if from.kind != "cb" { reached = true; continue }
-    for t in tys { if !is_send_ty(tc, t, []) { return Some((t, "cb:", from.via)) } }
-  }
+  for from in roots { reached = reached || from.origins.contains(key) }
   if !reached { return None }
   let st = region_state_new(tc)
   for t in tys {
@@ -4518,7 +4514,6 @@ fn mg_holders(
   let holders = mg_taint("lk", tls_only=tls_only)
   let work : Array[String] = []
   for from in roots {
-    if from.kind == "cb" { continue }
     let ks = from.origins.keys()
     sig_sort_strs_fast(ks)
     for k in ks {
@@ -4602,13 +4597,7 @@ fn mg_report_lock_call(
     what + chain,
     "Send, or a function that does not reach such state",
     if inst == "" { ty_to_string(t) } else { "a type whose trait method does" },
-    if !in_c {
-      fix
-    } else if kind is MgAskKeep {
-      "read a Send value under the lock first (`let id = v.id`), and pass only that to the function that gives C a closure"
-    } else {
-      MG_C_FIX
-    },
+    if in_c { MG_C_FIX } else { fix },
   )
 }
 
@@ -4636,9 +4625,8 @@ fn tc_check_mut_globals_concurrency(
       tls_work.push(key)
     }
   }
-  // Only the lock check treats an imported callback as a possible store.
-  // A callback origin holds the argument mask, also exported in the stub
-  // key so changing which argument is kept invalidates the caller.
+  // What leads to a C import taking a closure. The origin is a mask of the arguments that may
+  // get to C, also exported in the stub key so changing which argument is kept invalidates the caller.
   let callbacks = mg_taint("cb")
   let cb_work : Array[String] = []
   // C that keeps a closure has the objects in it, like `#thread_local` state of any type.
@@ -5380,27 +5368,27 @@ fn tc_check_mut_globals_concurrency(
   }
   let own_state = [paths, tls_paths]
   let globals = [paths, tls_paths, c_paths]
-  let roots = own_state.copy()
   if cb_work.length() > 0 {
     sig_sort_strs_fast(cb_work)
     mg_propagate_origins(callbacks, cb_work, rev_edges, impl_by_key, method_by_key, pub_nodes, callbacks=Some(tc))
     for key in cb_work {
       if pub_nodes.contains(key) { tc.mut_global_exports.set("cb:" + callbacks.origins.get(key).unwrap_or("-1") + ":" + key, "") }
     }
-    roots.push(callbacks)
   }
   for key in c_work { if pub_nodes.contains(key) { tc.mut_global_exports.set("c_has:" + key, "") } }
-  // Not every C import that takes a closure, when a function in a guarded value asks (`f`).
+  // What could keep part of a guarded value that the code at `key` is given. C does if it gets an object there
+  // (`c_has:`), and may get what that code is given (`cb:`).
+  let keepers = fn(key : String) -> Array[MgTaint] { if callbacks.origins.contains(key) { globals } else { own_state } }
   let reach = fn(key : String, tag : String, t : Ty, kind : MgLockAskKind) -> Option[(String, Map[String, String])] {
     if tag == "r" { return match paths.origins.get(key) { Some(origin) => Some((origin, paths.via)); None => None } }
-    match mg_lock_escape(tc, key, [t], if tag == "t" { roots } else { globals }, rev_edges, impl_by_key, method_by_key, pub_nodes, kind) {
+    match mg_lock_escape(tc, key, [t], if tag == "t" { keepers(key) } else { globals }, rev_edges, impl_by_key, method_by_key, pub_nodes, kind) {
       Some((_, origin, via)) => Some((origin, via))
       None => None
     }
   }
   for m in dyn_asks.keys() {
     let mut any = false
-    for from in [paths, tls_paths, c_paths, callbacks] { any = any || from.origins.contains("dyn_m:" + m) }
+    for from in globals { any = any || from.origins.contains("dyn_m:" + m) }
     if !any { dyn_asks.remove(m) }
   }
   if dyn_asks.length() > 0 { mg_check_dyn_asks(pkg, tc, check_file, dyn_asks, impl_by_key.keys(), reach) }
@@ -5413,7 +5401,7 @@ fn tc_check_mut_globals_concurrency(
     for ask in call.asks {
       under.push((key, ask.kind, ask.ty))
       if call.said && !(ask.kind is MgAskResult) { continue }
-      let sources = if !(ask.kind is MgAskKeep) { globals } else if callbacks.origins.contains(key) && mg_callback_reads(tc, callbacks, call.call, ask.arg) { own_state } else { roots }
+      let sources = if !(ask.kind is MgAskKeep) { globals } else if callbacks.origins.contains(key) && mg_callback_reads(tc, callbacks, call.call, ask.arg) { own_state } else { keepers(key) }
       match mg_lock_escape(tc, key, [ask.ty], sources, rev_edges, impl_by_key, method_by_key, pub_nodes, ask.kind) {
         Some((_, origin, via)) => {
           // A call of what two of these may have made is one error.
@@ -5442,7 +5430,7 @@ fn tc_check_mut_globals_concurrency(
         let (tys, places) = mg_oblig_param_tys(tc, tm, targ)
         for ask in [MgAskKeep, MgAskTake, MgAskGive] {
           for t in if ask is MgAskGive { places } else { tys } { under.push((e, ask, t)) }
-          match mg_lock_escape(tc, e, if ask is MgAskGive { places } else { tys }, if ask is MgAskKeep { roots } else { globals }, rev_edges, impl_by_key, method_by_key, pub_nodes, ask) {
+          match mg_lock_escape(tc, e, if ask is MgAskGive { places } else { tys }, if ask is MgAskKeep { keepers(e) } else { globals }, rev_edges, impl_by_key, method_by_key, pub_nodes, ask) {
             Some((_, origin, via)) => {
               lk_paths.origins.set("l" + mg_ask_tag(ask) + ":" + own, origin)
               lk_paths.via.set(own, mg_chain_suffix(tc, via, e, least=2))
