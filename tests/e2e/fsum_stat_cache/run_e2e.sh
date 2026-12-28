@@ -580,7 +580,29 @@ env PION_CACHE_DIR="$CAS9A" PION_CAS_TRACE=1 "$PIONC" build -o "$TMP_DIR/out9a2/
 env PION_CACHE_DIR="$CAS9A" PION_CAS_TRACE=1 PION_SIG_VERIFY_DEMAND=1 "$PIONC" build -o "$TMP_DIR/out9a3/app.bin" \
   "$F9A/types.pion" "$F9A/pick.pion" 2>"$TMP_DIR/err9a3" || { cat "$TMP_DIR/err9a3" >&2; fail "ambig verify build failed"; }
 [ "$("$TMP_DIR/out9a3/app.bin")" = "22:11" ] || fail "ambig verify output wrong"
-echo "  cold build pre-records .fsum (warm #1 HIT + PION_SIG_VERIFY_DEMAND=1) & builtin-shadow/indirect/IIFE fail-closed (OK)"
+
+# Negative guard 3: an `equal` or `#into` function runs without being named, so the row of a const
+# with a call only says that one may (`run?:`). Its file has no const of its own.
+for kind in equal into; do
+  F9U="$TMP_DIR/cold_fsum_$kind"
+  CAS9U="$TMP_DIR/cas_cold_fsum_$kind"
+  mkdir -p "$F9U" "$TMP_DIR/out9u1$kind" "$TMP_DIR/out9u2$kind"
+  printf 'let U_ATOM : AtomicInt = AtomicInt::new(4)\nlet AFTER : Int = [22][0]\n' > "$F9U/consts.pion"
+  if [ "$kind" = equal ]; then
+    printf 'struct Box { n : Int }\nimpl Eq for Box { fn equal(self : Box, o : Box) -> Bool { self.n + AFTER == o.n + AFTER } }\n'
+  else
+    printf 'struct Box { n : Int }\n#into\nfn Box::of(n : Int) -> Box { Box::{ n: n + AFTER } }\n'
+  fi > "$F9U/box.pion"
+  printf 'pub fn main(w : World) -> Unit { io_println(w, "u=" + U_ATOM.load().to_string()) }\n' > "$F9U/main.pion"
+  for n in 1 2; do
+    env PION_CACHE_DIR="$CAS9U" PION_CAS_TRACE=1 PION_SIG_VERIFY_DEMAND=1 "$PIONC" build -o "$TMP_DIR/out9u$n$kind/app.bin" \
+      "$F9U/consts.pion" "$F9U/box.pion" "$F9U/main.pion" 2>"$TMP_DIR/err9u" || { cat "$TMP_DIR/err9u" >&2; fail "$kind build $n failed"; }
+    [ "$("$TMP_DIR/out9u$n$kind/app.bin")" = "u=4" ] || fail "$kind build $n wrong output"
+    n_fsum9u=$(ls "$CAS9U"/usig/*.fsum 2>/dev/null | wc -l | tr -d ' ')
+    [ "$n" -eq 2 ] || [ "$n_fsum9u" -eq 0 ] || fail "package with an unnamed $kind unexpectedly wrote cold .fsum ($n_fsum9u)"
+  done
+done
+echo "  cold build pre-records .fsum (warm #1 HIT + PION_SIG_VERIFY_DEMAND=1) & builtin-shadow/indirect/IIFE/unnamed fail-closed (OK)"
 
 echo "=== fsum/hstat/osha [10/14]: Tier-2 lazy .fsig catches cross-file body-only const cycle ==="
 F10="$TMP_DIR/tier2_cycle_pkg"

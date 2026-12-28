@@ -8,7 +8,8 @@
 # files, cold and incremental (edit the read constant, edit the closure body),
 # with PION_SIG_VERIFY_DEMAND=1, native dev / --release and Wasm32. Also a
 # field passed as an argument, a method calling a field of `self` and `for`
-# over a constant array of functions; a cycle through any of them is
+# over a constant array of functions, and what an initializer runs without naming
+# it (`==`, `#into`, a constant in a pattern); a cycle through any of them is
 # E_CONST_CYCLE.
 set -eu
 
@@ -231,7 +232,81 @@ PION
 check_case recv "42 42 42 42 42 43 126 42 126" a.pion b.pion c.pion
 edit_case recv c.pion 's/{ 41 }/{ 51 }/' "52 52 52 52 52 53 156 52 156" a.pion b.pion c.pion
 
-# 5. A cycle through a stored closure is E_CONST_CYCLE, in one file and split.
+# 5. What an initializer runs without naming it: the `equal` of a comparison, of
+# `contains` and of a constant in a pattern, and the `#into` function of an
+# argument and of `?`, also through a function, a closure and a type parameter.
+mk unnamed a.pion <<'PION'
+let U1 : Bool = mk(1) == mk(2)
+let U2 : Bool = [mk(1)].contains(mk(2))
+let U3 : Bool = both(Some(mk(1)), Some(mk(2)))
+let U4 : Bool = is_red(Blue)
+let U5 : Int = match (Blue, 1) { (RED, 1) => 1; _ => 0 }
+let U6 : Int = takes(Src::{ v: 1 })
+let U7 : Int = late(Src::{ v: 1 })()
+let U8 : Int = match fails() { Ok(n) => n; Err(e) => e.v }
+PION
+mk unnamed b.pion <<'PION'
+struct P { n : Int }
+impl Eq for P { fn equal(self : P, o : P) -> Bool { self.n != o.n && Z > 40 } }
+enum Col { Red; Blue }
+impl Eq for Col { fn equal(a : Col, b : Col) -> Bool { ignore((a, b)); Z > 40 } }
+let RED : Col = Red
+struct Src { v : Int }
+struct Dst { v : Int }
+#into
+fn Dst::from(s : Src) -> Dst { Dst::{ v: s.v + Z } }
+fn mk(n : Int) -> P { P::{ n: n } }
+fn both[T : Eq](a : T, b : T) -> Bool { a == b }
+fn is_red(c : Col) -> Bool { c is RED }
+fn takes(into d : Dst) -> Int { d.v }
+fn late(s : Src) -> () -> Int { fn() -> Int { takes(s) } }
+fn fails() -> Result[Int, Dst] {
+  let r : Result[Int, Src] = Err(Src::{ v: 1 })
+  Ok(r? + 1)
+}
+PION
+mk unnamed c.pion <<'PION'
+let Z : Int = make()
+fn make() -> Int { 41 }
+pub fn main(w : World) -> Unit {
+  io_println(w, "\{U1} \{U2} \{U3} \{U4} \{U5} \{U6} \{U7} \{U8}")
+}
+PION
+check_case unnamed "true true true true 1 42 42 42" a.pion b.pion c.pion
+edit_case unnamed c.pion 's/{ 41 }/{ 51 }/' "true true true true 1 52 52 52" a.pion b.pion c.pion
+
+# The same where neither the `equal` nor the `#into` function reads a constant itself: they
+# call functions that they get. `T1` holds the comparison of a `#thread_local` binding.
+mk unnamed_fn a.pion <<'PION'
+#thread_local let TL : Bool = Get::{ f: read_z } == Get::{ f: fn() { 1 } }
+let T1 : Bool = TL
+let T2 : Bool = Get::{ f: read_z } == Get::{ f: fn() { 1 } }
+let T3 : Int = takes(read_z)
+let T4 : Int = match fails() { Ok(n) => n; Err(e) => e.v }
+PION
+mk unnamed_fn b.pion <<'PION'
+struct Get { f : () -> Int }
+impl Eq for Get { fn equal(self : Get, o : Get) -> Bool { (self.f)() > 40 && (o.f)() == 1 } }
+struct Dst { v : Int }
+#into
+fn Dst::run(f : () -> Int) -> Dst { Dst::{ v: f() + 1 } }
+fn takes(into d : Dst) -> Int { d.v }
+fn fails() -> Result[Int, Dst] {
+  Err(read_z)?
+  Ok(1)
+}
+PION
+mk unnamed_fn c.pion <<'PION'
+let Z : Int = make()
+fn make() -> Int { 41 }
+fn read_z() -> Int { Z }
+pub fn main(w : World) -> Unit { io_println(w, "\{T1} \{T2} \{T3} \{T4}") }
+PION
+check_case unnamed_fn "true true 42 42" a.pion b.pion c.pion
+edit_case unnamed_fn c.pion 's/{ 41 }/{ 51 }/' "true true 52 52" a.pion b.pion c.pion
+edit_case unnamed_fn b.pion 's/f() + 1/f() + 2/' "true true 53 53" a.pion b.pion c.pion
+
+# 6. A cycle through a stored closure is E_CONST_CYCLE, in one file and split.
 cycle_case() {
   cname="$1"
   for files in "a.pion b.pion" "one.pion"; do
@@ -276,5 +351,16 @@ let A : Int = BOX.go()
 pub fn main(w : World) -> Unit { io_println(w, A.to_string()) }
 PION
 cycle_case cycle_recv
+mk cycle_unnamed a.pion <<'PION'
+enum Col { Red; Blue }
+impl Eq for Col { fn equal(a : Col, b : Col) -> Bool { ignore((a, b)); A } }
+let RED : Col = Red
+PION
+mk cycle_unnamed b.pion <<'PION'
+let A : Bool = is_red(Blue)
+fn is_red(c : Col) -> Bool { c is RED }
+pub fn main(w : World) -> Unit { io_println(w, A.to_string()) }
+PION
+cycle_case cycle_unnamed
 
 echo "cfdef_closure_const_init: OK"

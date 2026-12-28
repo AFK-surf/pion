@@ -906,6 +906,8 @@ pub struct TypeChecker {
   impl_keys : Array[String]
   /// Secondary index `target_type -> impl_keys` for O(1) impl method resolution.
   impls_by_target : Map[String, Array[String]]
+  /// The `equal` of every `impl Eq` of this package: what comparing a type parameter may run.
+  own_equals : Array[String]
   /// Deterministic complexity counters (read only when PION_SCALE_METRICS_OUT is set).
   mut scale_impl_steps : Int64
   emit_cache : EmitPkgCache
@@ -3958,6 +3960,8 @@ pub struct ResolvedMethodMap {
   flags : Map[Int64, Int]
   builtin_names : Map[String, String]
   mut has_user_bare : Bool
+  /// Whether any `RM_TAG_RUNS` is there.
+  mut has_runs : Bool
 }
 
 ///|
@@ -3968,6 +3972,7 @@ pub fn resolved_method_map_new(idx : SpanIndex) -> ResolvedMethodMap {
     flags: Map([]),
     builtin_names: Map([]),
     has_user_bare: false,
+    has_runs: false,
   }
 }
 
@@ -3979,6 +3984,7 @@ pub fn resolved_method_map_empty() -> ResolvedMethodMap {
     flags: Map([]),
     builtin_names: Map([]),
     has_user_bare: false,
+    has_runs: false,
   }
 }
 
@@ -4002,6 +4008,13 @@ pub let RM_TAG_FW : Int64 = 5L
 
 ///|
 pub let RM_TAG_PAT_CONST : Int64 = 6L
+
+///|
+/// The functions of the program that the expression at the span runs without naming them,
+/// joined by `,`: the `equal` a comparison runs, and what an `#into` conversion runs, `<i>=`
+/// before that of argument `i`. At a `?`, `=` is before what the function returns: that of the
+/// `#into` function, or for `?` the error as it is, where that may hold a function.
+pub let RM_TAG_RUNS : Int64 = 7L
 
 ///|
 pub let LI_TAG_BARE : Int64 = 0L
@@ -4179,6 +4192,7 @@ pub fn rm_set(rm : ResolvedMethodMap, sp : Span, tag : Int64, v : String) -> Uni
   if tag == RM_TAG_BARE && !starts_with_str(v, "__builtin__::") && !starts_with_str(v, "@field::") {
     rm.has_user_bare = true
   }
+  if tag == RM_TAG_RUNS { rm.has_runs = true }
   rm.entries.set(span_idx_intern_base(rm.idx, sp) | tag, v)
 }
 
@@ -4255,6 +4269,22 @@ pub fn rm_get_base(rm : ResolvedMethodMap, base : Int64, tag : Int64) -> Option[
   } else {
     rm.entries.get(base | tag)
   }
+}
+
+///|
+/// Notes in `RM_TAG_RUNS` of `sp` that `name` runs, for argument `slot` (`<i>=`, or `=`)
+/// in place of what was noted for it. With no name nothing runs for it. A function
+/// of another package is `^`: a method that this one implements for a type there may have its name.
+fn rm_note_runs(rm : ResolvedMethodMap, sp : Span, slot : String, name : String) -> Unit {
+  let name = if name.split("::").length() > 2 { "^" } else { name }
+  let had = if rm.has_runs { rm_get(rm, sp, RM_TAG_RUNS) } else { None }
+  if had is None && name == "" { return }
+  let runs : Array[String] = []
+  for r in had.unwrap_or("").split(",") {
+    if r != "" && r != name && (slot == "" || !starts_with_str(r, slot)) { runs.push(r) }
+  }
+  if name != "" { runs.push(slot + name) }
+  rm_set(rm, sp, RM_TAG_RUNS, runs.join(","))
 }
 
 ///|
@@ -7574,6 +7604,7 @@ pub fn tc_register_impl(
 ) -> Unit {
   if !tc.impls.contains(impl_key) {
     tc.impl_keys.push(impl_key)
+    if !tc.in_pkg_import && starts_with_str(impl_key, "@builtin:Eq::") { tc.own_equals.push(info.target_type + "::equal") }
     match tc.impls_by_target.get(info.target_type) {
       Some(arr) => arr.push(impl_key)
       None => tc.impls_by_target.set(info.target_type, [impl_key])
@@ -10451,10 +10482,10 @@ fn check_method_call(
                 let mut into_errored = false
                 let mut into_hint = ""
                 if p_is_into && !ty_compat(pty, aty) && !ty_has_unresolved(pty) {
-                  let ir = resolve_into_conversion(tc, env, aty, pty, expr_span(args[i]))
+                  let ir = resolve_into_conversion(tc, env, aty, pty, expr_span(args[i]), sp)
                   match ir.conv {
                     Some(conv) => {
-                      tc.call_into_convs.set(span_key(sp) + "#" + i.to_string(), conv)
+                      tc_set_call_into(tc, sp, i, Some(conv))
                       eff_aty = pty
                     }
                     None => {
@@ -10767,7 +10798,8 @@ fn check_method_call(
                             minfo.decl,
                             subst,
                             minfo.is_imported,
-                            span_key(sp) + "#" + raw_i.to_string(),
+                            sp,
+                            raw_i,
                             "argument type mismatch in method `" + key + "`",
                           )
                           match inner_eff {
@@ -10872,10 +10904,11 @@ fn check_method_call(
                     subst,
                     minfo.is_imported,
                     expr_span(resolved_args[i]),
+                    sp,
                   )
                   match ir.conv {
                     Some(conv) => {
-                      tc.call_into_convs.set(span_key(sp) + "#" + raw_i.to_string(), conv)
+                      tc_set_call_into(tc, sp, raw_i, Some(conv))
                       eff_aty = conv.target_ty
                     }
                     None => {
@@ -10911,7 +10944,7 @@ fn check_method_call(
                     let _ = tc.op_keys.pop()
                   }
                   if raw_i >= 0 {
-                    tc.call_into_convs.remove(span_key(sp) + "#" + raw_i.to_string())
+                    tc_set_call_into(tc, sp, raw_i, None)
                   }
                   let exp_p2 : Option[Ty] = Some(
                     subst_ty_mask_unbound(minfo.param_tys[p_idx], minfo.decl.type_params, subst),
@@ -10941,10 +10974,11 @@ fn check_method_call(
                       subst,
                       minfo.is_imported,
                       expr_span(resolved_args[i]),
+                      sp,
                     )
                     match ir.conv {
                       Some(conv) => {
-                        tc.call_into_convs.set(span_key(sp) + "#" + raw_i.to_string(), conv)
+                        tc_set_call_into(tc, sp, raw_i, Some(conv))
                         eff_aty = conv.target_ty
                       }
                       None => {
@@ -11100,7 +11134,7 @@ fn check_method_call(
           if use_named {
             tc_record_named_targs(tc, minfo.decl, subst, sp)
           }
-          tc_push_eq_uses(tc, env, minfo.decl, key, subst, sp)
+          tc_push_eq_uses(tc, env, minfo, key, subst, sp)
           if minfo.decl.type_params.length() > 0 {
             tc_record_gcall(tc, minfo.decl, subst, sp)
             tc_let_infer_set(tc, sp, LI_TAG_GMETH, TStruct(sname, []))

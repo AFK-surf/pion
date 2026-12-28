@@ -345,58 +345,55 @@ fn cross_param_at_call(tc : TypeChecker, u : EqUse) -> Option[CrossParam] {
 }
 
 ///|
-fn tc_record_custom_eq_cross_uses(tc : TypeChecker, caller_key : String, t : Ty, sp : Span) -> Unit {
+/// `at` is the expression that compares, `sp` where that is reported.
+fn tc_record_custom_eq_cross_uses(tc : TypeChecker, caller_key : String, t : Ty, sp : Span, at~ : Span = sp) -> Unit {
+  if ty_has_tparam(t) { for f in tc.own_equals { rm_note_runs(tc.resolved_method_calls, at, "", f) } }
   if ty_has_nominal(t) && !ty_has_unresolved(t) && !eq_has_expansive_cycle(tc, t, true) {
-    tc_push_custom_eq_cross_uses(tc, caller_key, t, sp, Map([]))
+    tc_push_custom_eq_cross_uses(tc, caller_key, t, sp, at, Map([]))
   }
 }
 
 ///|
-fn tc_push_custom_eq_cross_uses(tc : TypeChecker, caller_key : String, t : Ty, sp : Span, visited : Map[String, Bool]) -> Unit {
+fn tc_push_custom_eq_cross_uses(tc : TypeChecker, caller_key : String, t : Ty, sp : Span, at : Span, visited : Map[String, Bool]) -> Unit {
   match t {
     TOption(e) | TArray(e) | TFixedArray(e) | TImmArray(e) =>
-      tc_push_custom_eq_cross_uses(tc, caller_key, e, sp, visited)
+      tc_push_custom_eq_cross_uses(tc, caller_key, e, sp, at, visited)
     TResult(a, b) => {
-      tc_push_custom_eq_cross_uses(tc, caller_key, a, sp, visited)
-      tc_push_custom_eq_cross_uses(tc, caller_key, b, sp, visited)
+      tc_push_custom_eq_cross_uses(tc, caller_key, a, sp, at, visited)
+      tc_push_custom_eq_cross_uses(tc, caller_key, b, sp, at, visited)
     }
     TTuple(es) => {
-      for e in es { tc_push_custom_eq_cross_uses(tc, caller_key, e, sp, visited) }
+      for e in es { tc_push_custom_eq_cross_uses(tc, caller_key, e, sp, at, visited) }
     }
     TStruct(name, args) | TEnum(name, args) => {
       let key = tc_eq_ty_key(t)
       if visited.contains(key) { return }
       visited.set(key, true)
-      match tc_lookup_builtin_eq_impl(tc, name) {
-        Some(ii) => {
-          match ii.methods.get("equal") {
-            Some(fi) => {
-              let callee_key = span_key(fi.decl.span)
-              for i, tp in ii.target_param_names {
-                if i < args.length() {
-                  tc.eq_uses.push(EqUse::{
-                    caller_key: caller_key, callee_key: callee_key,
-                    callee_name: name + "::equal", tparam: tp, concrete: args[i],
-                    caller_is_verify: false, callee_is_verify_opaque: fi.decl.is_verify_opaque, span: sp,
-                  })
-                  if (i < ii.target_param_bounds.length() && str_arr_contains(ii.target_param_bounds[i], "@builtin:Eq")) ||
-                    eq_tparams_has(tc, callee_key, tp) {
-                    tc_push_custom_eq_cross_uses(tc, caller_key, args[i], sp, visited)
-                  }
-                }
+      if tc_lookup_builtin_eq_impl(tc, name) is Some(ii) {
+        rm_note_runs(tc.resolved_method_calls, at, "", ii.target_type + "::equal")
+        if ii.methods.get("equal") is Some(fi) {
+          let callee_key = span_key(fi.decl.span)
+          for i, tp in ii.target_param_names {
+            if i < args.length() {
+              tc.eq_uses.push(EqUse::{
+                caller_key: caller_key, callee_key: callee_key,
+                callee_name: name + "::equal", tparam: tp, concrete: args[i],
+                caller_is_verify: false, callee_is_verify_opaque: fi.decl.is_verify_opaque, span: sp,
+              })
+              if (i < ii.target_param_bounds.length() && str_arr_contains(ii.target_param_bounds[i], "@builtin:Eq")) ||
+                eq_tparams_has(tc, callee_key, tp) {
+                tc_push_custom_eq_cross_uses(tc, caller_key, args[i], sp, at, visited)
               }
             }
-            None => ()
           }
-          return
         }
-        None => ()
+        return
       }
       match tc_lookup_struct_info(tc, name) {
         Some(si) if si.decl.derive_eq => {
           let subst = make_subst(si.decl.type_params, args)
           for field in si.field_tys {
-            tc_push_custom_eq_cross_uses(tc, caller_key, subst_ty(field, subst), sp, visited)
+            tc_push_custom_eq_cross_uses(tc, caller_key, subst_ty(field, subst), sp, at, visited)
           }
         }
         _ => ()
@@ -406,7 +403,7 @@ fn tc_push_custom_eq_cross_uses(tc : TypeChecker, caller_key : String, t : Ty, s
           let subst = make_subst(ei.decl.type_params, args)
           for variant in ei.variants {
             for field in variant.field_tys {
-              tc_push_custom_eq_cross_uses(tc, caller_key, subst_ty(field, subst), sp, visited)
+              tc_push_custom_eq_cross_uses(tc, caller_key, subst_ty(field, subst), sp, at, visited)
             }
           }
         }
