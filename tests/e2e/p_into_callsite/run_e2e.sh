@@ -7,6 +7,9 @@ set -eu
 #   2. `Live[T]` + `ReadSignal[T]` + Pion-JSX all 4 forms (`text="hi"`, `text={status}`, `text=>{ ... }`,
 #      `text={.Is("raw")}`) + optional `into bg? : Live[Int64]` across 3 packages (A -> B -> C).
 #   3. `?` (`ETry`) error conversion (`IoErr` -> `AppErr` via static `#into`, `ParseErr` -> `AppErr` via instance `#into`).
+#      A source with a bare `None` in it (`(Some(5L), None, Some(7.0))`) converts with the layout the
+#      target gives that part, through static, instance and `?` converters, in fixed and open targets.
+#      An error that `?` returns as it is (no converter) has the layout of the function's error type.
 #   4. Negative checks: `E_AMBIGUOUS_INTO`, `E_INVALID_INTO`, 1-hop only, non-`into` param, unrelated 3rd pkg, `let into = 42`.
 #   5. `pionc fmt --check --json` idempotency.
 # Verified on both Native QBE and Wasm32 (Node.js) with identical output.
@@ -177,6 +180,226 @@ pkg_a = { path = "../pkg_a" }
 pkg_b = { path = "../pkg_b" }
 EOF
 
+cat > "$PROJ/pkg_c/src/open_parts.pion" <<'EOF'
+import "pkg_a" as a
+
+struct Trio {
+  v : (Option[Int64], Option[(Int64, Double, Int)], Option[Double])
+}
+
+struct Cell[T] {
+  v : T
+}
+
+#into
+fn Cell::live[T](self : Cell[T]) -> a::Live[T] {
+  a::Live::of_value(self.v)
+}
+
+struct Fail[T] {
+  v : T
+  code : Int
+}
+
+#into
+fn Fail::of_pair[T](p : (T, Int)) -> Fail[T] {
+  Fail::{ v: p.0, code: p.1 }
+}
+
+fn num(t : (Option[Int64], Option[(Int64, Double, Int)], Option[Double])) -> Int {
+  let x = match t.0 {
+    Some(v) => v.to_int()
+    None => 1
+  }
+  let y = match t.1 {
+    Some(v) => v.2
+    None => 2
+  }
+  let z = match t.2 {
+    Some(v) => v.to_int()
+    None => 3
+  }
+  x * 100 + y * 10 + z
+}
+
+fn free(into l : a::Live[(Option[Int64], Option[(Int64, Double, Int)], Option[Double])]) -> Int {
+  num(l.eval())
+}
+
+fn named(into l? : a::Live[(Option[Int64], Option[(Int64, Double, Int)], Option[Double])], k~ : Int = 1000) -> Int {
+  match l {
+    Some(v) => num(v.eval()) + k
+    None => k
+  }
+}
+
+fn Trio::at(
+  self : Trio,
+  into l : a::Live[(Option[Int64], Option[(Int64, Double, Int)], Option[Double])],
+  k~ : Int = 1000,
+) -> Int {
+  num(l.eval()) - num(self.v) + k
+}
+
+fn last[T](d : T, into l : a::Live[T]) -> T {
+  ignore(d)
+  l.eval()
+}
+
+fn pair(into p : Fail[Option[(Int64, Double, Int)]], more~ : Int = pair(((None, 1), 0).0, more=0)) -> Int {
+  p.code + more + (if p.v is Some(_) { 100 } else { 0 })
+}
+
+/// The parts that are open lie in something else, which does not hold what the target says of them.
+fn inside(n : Int) -> Result[Int, Fail[Option[(Int64, Double, Int)]]] {
+  let a = pair(((None, n), 3).0) + pair([(None, n)][0])
+  let b = pair(Ok((None, n))?) + pair(if n > 3 { (None, n) } else { (None, 0) })
+  let c : Int = (Err((None, a + b)), 3).0?
+  Ok(c)
+}
+
+struct Later[T] {
+  f : () -> T
+}
+
+#into
+fn Later::of[T](f : () -> T) -> Later[T] {
+  Later::{ f: f }
+}
+
+/// Reading `t.0` first is what shows a wrong layout of `t.1`.
+fn run_later(into l : Later[(Option[(Int64, Double, Int)], Int)]) -> Int {
+  let t = l.f()
+  match t.0 {
+    Some(x) => x.2
+    None => t.1
+  }
+}
+
+fn local_fn(n : Int) -> Int {
+  let f = fn() { (None, n) }
+  run_later(f) + run_later(fn() { (None, n) })
+}
+
+fn call_it(f : () -> (Option[(Int64, Double, Int)], Int)) -> Int {
+  match f() {
+    (Some(x), _) => x.2
+    (None, n) => n
+  }
+}
+
+struct Held {
+  f : () -> (Option[(Int64, Double, Int)], Int)
+}
+
+struct Twice {
+  n : Int
+}
+
+#into
+fn Twice::of(p : (() -> (Option[(Int64, Double, Int)], Int), Int)) -> Twice {
+  Twice::{ n: call_it(p.0) * p.1 }
+}
+
+fn twice(into t : Twice) -> Int {
+  t.n
+}
+
+fn first(p : (() -> (Option[(Int64, Double, Int)], Int), Int)) -> Int {
+  call_it(p.0)
+}
+
+/// A local function that is put in a tuple on its way to the call: `n` each time.
+fn carried_fn(n : Int) -> String {
+  let f = fn() { (None, n) }
+  let r = [
+    run_later((f, 1).0),
+    run_later(((f, 1), 2).0.0),
+    twice((f, 1)),
+    twice([(f, 1)][0]),
+    twice(((f, 1), 2).0),
+    run_later(if n > 3 { (f, 1).0 } else { f }),
+    call_it((f, 1).0),
+    first(((f, 1), 2).0),
+    first([(f, 1)][0]),
+    call_it(Held::{ f: (f, 1).0 }.f),
+  ]
+  let sb = StringBuilder()
+  for v in r {
+    sb.write_string(v.to_string())
+  }
+  sb.to_string()
+}
+
+struct Wrap[T] {
+  inner : T
+}
+
+fn raise_list(n : Int) -> Result[Int, Array[(Option[(Int64, Double, Int)], Int)]] {
+  let r : Int = Err([(None, n)])?
+  Ok(r)
+}
+
+fn raise_wrap(n : Int) -> Result[Int, Wrap[(Option[(Int64, Double, Int)], Int)]] {
+  let r : Int = Err(Wrap::{ inner: (None, n) })?
+  Ok(r)
+}
+
+fn raise_fn(n : Int) -> Result[Int, (() -> (Option[(Int64, Double, Int)], Int), Int)] {
+  let f = fn() { (None, n) }
+  let r : Int = Err((f, 1))?
+  Ok(r)
+}
+
+/// `?` returns the error as it is, without a converter: it is laid out as the function returns it.
+fn raised(n : Int) -> String {
+  let list = match raise_list(n) { Err(e) => read_open(e[0]); Ok(_) => 0 }
+  let wrap = match raise_wrap(n) { Err(e) => read_open(e.inner); Ok(_) => 0 }
+  let late = match raise_fn(n) { Err(e) => first(e); Ok(_) => 0 }
+  list.to_string() + wrap.to_string() + late.to_string()
+}
+
+fn read_open(t : (Option[(Int64, Double, Int)], Int)) -> Int {
+  match t.0 {
+    Some(x) => x.2
+    None => t.1
+  }
+}
+
+fn fails(code : Int) -> Result[Int, Fail[Option[(Int64, Int64)]]] {
+  let n : Int = Err((None, code))?
+  Ok(n)
+}
+
+/// `None` alone does not say what it is an option of: the target of the conversion does.
+pub fn open_parts(y : Int64) -> String {
+  let t = Trio::{ v: (Some(1L), Some((1L, 2.0, 3)), Some(4.0)) }
+  let e = match fails(9) {
+    Err(b) => b.code + (if b.v is Some(_) { 100 } else { 0 })
+    Ok(_) => -1
+  }
+  let r = [
+    free((Some(y), None, Some(7.0))),
+    free(Cell::{ v: (Some(y), None, Some(7.0)) }),
+    free(if y > 9L { (None, None, None) } else { (Some(y), None, None) }),
+    named(l=(Some(y), None, Some(7.0))),
+    t.at((Some(y), None, Some(7.0))),
+    num(last(t.v, (Some(y), None, Some(7.0)))),
+    num(last(t.v, Cell::{ v: (Some(y), None, Some(7.0)) })),
+    e,
+    match inside(7) { Err(b) => b.code; Ok(_) => -1 },
+    local_fn(7),
+  ]
+  let sb = StringBuilder()
+  for n in r {
+    sb.write_string("," + n.to_string())
+  }
+  sb.write_string("," + carried_fn(7))
+  sb.write_string("," + raised(7))
+  sb.to_string()
+}
+EOF
+
 cat > "$PROJ/pkg_c/src/main.pion" <<'EOF'
 import "pkg_a" as a
 import "pkg_b" as b
@@ -222,6 +445,7 @@ pub fn main(world : World) -> Int {
     i = i + 1
   }
   sb.write_string(" " + e1 + " " + e2 + " " + e3)
+  sb.write_string(" open" + open_parts(5L))
   io_println(sb.to_string())
   let _ = world
   0
@@ -340,12 +564,18 @@ if [ "$FMT_JSON" != '{"ok":true,"unformatted":[]}' ]; then
   exit 1
 fi
 
-EXPECTED='into=42 vl=503 [hi|255] [ready|none] [Done: 7|99] [raw|none] [|none] [m:method] io:404 parse:17 ok:42'
+EXPECTED='into=42 vl=503 [hi|255] [ready|none] [Done: 7|99] [raw|none] [|none] [m:method] io:404 parse:17 ok:42 open,527,527,523,1527,1393,527,527,9,32,14,7777777777,777'
 
 NATIVE_OUT=$("$PIONC" run "$PROJ/pkg_c")
 echo "p_into_callsite native -> $NATIVE_OUT"
 if [ "$NATIVE_OUT" != "$EXPECTED" ]; then
   echo "FAIL: p_into_callsite native mismatch! expected='$EXPECTED' got='$NATIVE_OUT'" >&2
+  exit 1
+fi
+
+RELEASE_OUT=$("$PIONC" run --release "$PROJ/pkg_c")
+if [ "$RELEASE_OUT" != "$EXPECTED" ]; then
+  echo "FAIL: p_into_callsite native release mismatch! expected='$EXPECTED' got='$RELEASE_OUT'" >&2
   exit 1
 fi
 
