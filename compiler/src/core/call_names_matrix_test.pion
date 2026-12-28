@@ -841,3 +841,36 @@ test "names: what else a package has of the name of what keeps a pointer" {
     }
   }
 }
+
+///|
+test "names: a function of an import that has the name of a type of the language, read as a value" {
+  // `Bytes::new(…)` is the language's, but no function of the language is a value: then it is what the import `Bytes` has.
+  for path in [("Bytes", "new"), ("Array", "make"), ("Map", "with_capacity"), ("Mutex", "new"), ("AtomicInt", "new"), ("Option", "Some"), ("Result", "Ok"), ("Result", "Err")] {
+    let (ty, name) = path
+    for row in [
+      ("pub extern \"C\" fn " + name + "(p : Ptr, q : Ptr) -> Int", "(h.p, Up::SLOT)", true),
+      ("pub fn " + name + "(p : Ptr, q : Ptr) -> Int { ptr_write_ptr(q, 0L, p); 1 }", "(h.p, Up::SLOT)", true),
+      ("pub fn " + name + "(n : Int) -> Int { n }", "(if ptr_is_null(h.p) { 1 } else { 2 })", false),
+    ] {
+      let (decl, args, bad) = row
+      let fty = if bad { "(Ptr, Ptr) -> Int" } else { "(Int) -> Int" }
+      for way in ["fn hold(h : H) -> Int { let g = Q; g" + args + " }", "fn hold(h : H) -> Int { let gs = [Q]; let g = gs[0]; g" + args + " }", "fn hold(h : H) -> Int { ap(Q, h) } fn ap(g : " + fty + ", h : H) -> Int { g" + args + " }"] {
+        let up = "#![allow_unsafe]\nextern \"C\" fn c_open() -> Ptr\npub fn open() -> Ptr { c_open() }\npub let SLOT : Ptr = open()\n" + decl + "\n"
+        let src = "#![allow_unsafe]\nimport \"up\" as Up\nimport \"up\" as As\nstruct H { p : Ptr }\n" + way.replace("Q", "As::" + name) +
+          "\npub fn give() -> Mutex[H] { let v = H::{ p: Up::open() }; ignore(hold(v)); Mutex::new(move v) }\n"
+        for alias_name in ["Zz", ty] {
+          let got = cn_errors_with(up, src.replace("As", alias_name))
+          assert(got == (if bad { "E_NOT_SEND:6 " } else { "" }), got + "for\n" + up + src.replace("As", alias_name))
+        }
+      }
+    }
+  }
+  // `Option::None` is a value of the language, and `Zz::None` what the import has.
+  let up = "#![allow_unsafe]\nextern \"C\" fn c_open() -> Ptr\npub fn open() -> Ptr { c_open() }\npub let SLOT : Ptr = open()\npub fn None(p : Ptr, q : Ptr) -> Int { ptr_write_ptr(q, 0L, p); 1 }\n"
+  for way in [("let n : Option[Int] = Option::None; if n is None && ptr_is_null(h.p) { 1 } else { 2 }", ""), ("let g = Zz::None; g(h.p, Zz::SLOT)", "E_NOT_SEND:5 ")] {
+    let src = "#![allow_unsafe]\nimport \"up\" as Zz\nstruct H { p : Ptr }\nfn hold(h : H) -> Int { " + way.0 +
+      " }\npub fn give() -> Mutex[H] { let v = H::{ p: Zz::open() }; ignore(hold(v)); Mutex::new(move v) }\n"
+    let got = cn_errors_with(up, src)
+    assert(got == way.1, got + "for " + way.0)
+  }
+}

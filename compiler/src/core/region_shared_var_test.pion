@@ -177,6 +177,36 @@ test "lock regions: closures that share no variable across the lock" {
 }
 
 ///|
+/// After `RS_HEAD`. Calls that make two closures with one variable, in a value of some other type.
+let RS_TWO : String =
+  #|struct Two { a : () -> Unit, b : () -> Unit }
+  #|struct Deep { t : Two, n : Int }
+  #|fn two() -> (() -> Unit, () -> Unit) { let mut n = 0; (fn() { n = n + 1 }, fn() { n = n + 1 }) }
+  #|fn two_s() -> Two { let mut n = 0; Two::{ a: fn() { n = n + 1 }, b: fn() { n = n + 1 } } }
+  #|fn two_d() -> Deep { Deep::{ t: two_s(), n: 1 } }
+  #|fn two_a() -> Array[() -> Unit] { let mut n = 0; [fn() { n = n + 1 }, fn() { n = n + 1 }] }
+  #|fn keep_d(d : Deep) -> Unit { SF.push(d.t.b) }
+  #|fn put_g[T](xs : Array[T], x : T) -> Unit { xs.push(x) }
+  #|
+
+///|
+test "lock regions: a variable that two closures of one call share" {
+  let (apart, same) : (Array[String], Array[String]) = ([], [])
+  for m in [("let (x, y) = two()", "x", "y"), ("let t = two()", "t.0", "t.1"), ("let t = two_s()", "t.a", "t.b"), ("let t = two_d()", "t.t.a", "t.t.b"), ("let t = two_a()", "t[0]", "t[1]")] {
+    let within = fn(uses : String) -> String { "g.with_lock(fn(v) { " + m.0 + "; " + uses.replace("X", m.1).replace("Y", m.2) + " })" }
+    for way in ["v.f = X", "put_f(v, X)", "put_g(v.fs, X)", "v.f = same_f(X)"] {
+      apart.push(within("keep_f(Y); " + way))
+      apart.push(within(way + "; keep_f(Y)"))
+    }
+    for uses in ["keep_f(X); keep_f(Y); v.n = 1", "v.f = X; v.fs.push(Y)"] { same.push(within(uses)) }
+  }
+  apart.push("g.with_lock(fn(v) { let t = two_d(); keep_d(t); put_f(v, t.t.a) })")
+  let accepted = rm_accepted(rs_list(apart), head=RS_HEAD + RS_TWO)
+  assert(accepted.length() == 0, "accepted:\n" + accepted.join("\n"))
+  rm_check_accepted(rs_list(same), head=RS_HEAD + RS_TWO)
+}
+
+///|
 /// Runs `body`, and then a thread gets what the new mutex `g` guards, in each way there is.
 fn rs_leaves(body : String) -> Array[RmCase] {
   let out : Array[RmCase] = []
