@@ -1,0 +1,94 @@
+///|
+// Reports of patterns. What a pattern binds that does not fit is unknown, and so is a name
+// that is not there, if a part of a pattern before it is missing. The arms of a `match` that are all
+// for another type are one mistake.
+
+///|
+/// Binds the names of `pat` to the parts of a `scrut_ty`; `false` if it does not fit, which
+/// is reported: then a name it left unbound is bound to an unknown value.
+fn try_bind_pattern(tc : TypeChecker, env : Env, pat : Pattern, scrut_ty : Ty) -> Bool {
+  let mark = tc.diagnostics.length()
+  bind_pattern(tc, env, pat, scrut_ty)
+  if tc.diagnostics.length() == mark { return true }
+  pat_bind_lost(env, pat)
+  false
+}
+
+///|
+fn pat_bind_lost(env : Env, pat : Pattern) -> Unit {
+  match pat {
+    PIdent(name, sp) =>
+      if env_binding_depth(env, name) < env_depth(env) - 1 { env_define_line(env, name, TError, false, sp.line) }
+    PTuple(sub, _) | PVariant(_, _, sub, _, _) => { for p in sub { pat_bind_lost(env, p) } }
+    _ => ()
+  }
+}
+
+///|
+/// How many parts the patterns in sight lack: they are bound as `?0`, `?1`, ...
+fn env_lost_parts(env : Env) -> Int {
+  let mut n = 0
+  while env.sc.vars.contains("?" + n.to_string()) { n = n + 1 }
+  n
+}
+
+///|
+/// A pattern in this scope lacks `n` parts: so many names that are not there may be those of the parts.
+fn env_lose_names(env : Env, line : Int, n : Int) -> Unit {
+  let from = env_lost_parts(env)
+  for i in from..<from + n { env_define_line(env, "?" + i.to_string(), TError, false, line) }
+}
+
+///|
+/// Whether the local `name`, which is not there, may be one that a pattern lacks (`env_lose_names`).
+/// From here on that part has this name.
+fn env_lost_name(env : Env, name : String) -> Bool {
+  let part = "?" + (env_lost_parts(env) - 1).to_string()
+  guard nh_is_lower(name) && env.sc.vars.get(part) is Some(slot) else { return false }
+  env.sc.vars.remove(part)
+  env.sc.vars.set(name, slot)
+  env.sc.binds[slot] = VarBinding::{ ..env.sc.binds[slot], name: name }
+  true
+}
+
+///|
+/// The pattern at `sp` gives the variant `name`, called `key`, `found` patterns, not one for each
+/// value, which are of the types `tys`. Which one is missing, or is too much, it does not say.
+fn tc_err_pat_arity(tc : TypeChecker, env : Env, sp : Span, key : String, name : String, tys : Array[Ty], found : Int) -> Unit {
+  let want = tys.length()
+  tc_err(tc, sp, "E_TYPE_MISMATCH", "variant `" + name + "` expects " + want.to_string() + " pattern argument(s), found " + found.to_string(),
+    want.to_string() + " pattern arguments", found.to_string() + " pattern arguments",
+    if want == 0 { "it holds nothing: write `" + name + "`" } else if want == 1 {
+      "it holds one `" + ty_to_string(tys[0]) + "`: write `" + name + "(x)`, or `" + name + "(_)`"
+    } else {
+      "it holds `" + ty_to_string(TTuple(tys)) + "`: write a pattern for each, `_` for what is not needed"
+    })
+  tc_mend(tc, sp, "pats " + found.to_string() + " " + key)
+  env_lose_names(env, sp.line, want - found)
+}
+
+///|
+/// The tuple pattern `sub` at `sp` has not as many parts as a value of type `ty`, which has `want`.
+fn tc_err_pat_tuple(tc : TypeChecker, env : Env, sp : Span, sub : Array[Pattern], ty : Ty, want : Int) -> Unit {
+  let found = sub.length()
+  let whole = ty_to_string(ty)
+  tc_err(tc, sp, "E_TYPE_MISMATCH", "tuple pattern has " + found.to_string() + " element(s), but scrutinee `" + whole + "` has " + want.to_string(),
+    want.to_string() + " tuple elements", found.to_string() + " tuple elements", "match the tuple pattern length to `" + whole + "`")
+  env_lose_names(env, sp.line, want - found)
+}
+
+///|
+/// `vname` at `sp`, written with its enum if `path`, is no variant of `ty`, an `Option` or a `Result`: it may be one of the other.
+fn tc_err_no_builtin_variant(tc : TypeChecker, sp : Span, path : Bool, vname : String, ty : Ty) -> Unit {
+  let (owner, hint) = if ty is TOption(_) { ("Option", "use `Some(...)` or `None`") } else { ("Result", "use `Ok(...)` or `Err(...)`") }
+  tc_err(tc, sp, "E_UNKNOWN_VARIANT", "enum `" + owner + "` has no variant `" + vname + "`", "valid variant of `" + owner + "`", vname, hint)
+  let to = match vname { "Some" => "Ok"; "None" => "Err(_)"; "Ok" => "Some"; _ => "" }
+  if to != "" && !path && sp.col < DERIVE_COL_BASE {
+    tc_add_edit(tc, text_edit_replace(sp.file, sp.line, sp.col, sp.line, sp.col + vname.length(), to, "maybe"))
+  }
+  if to != "" || vname == "Err" { tc_mend_kind(tc, sp, ty) } else { tc_mend(tc, sp, "variant " + owner + "::" + vname) }
+}
+
+///|
+/// The pattern at `sp` is for another type than that of the value, `ty`. The other arms are, too.
+fn tc_mend_kind(tc : TypeChecker, sp : Span, ty : Ty) -> Unit { tc_mend(tc, sp, "kind " + tc.decl_diags.to_string() + " " + ty_to_string(ty)) }

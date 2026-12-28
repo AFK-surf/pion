@@ -27,6 +27,108 @@ fn tc_variant_arity_err(tc : TypeChecker, sp : Span, vname : String, want : Int,
 }
 
 ///|
+/// Checks the `args` of the variant `v` of the enum `owner`, which is written at `sp` (`dot`: not at a `(`).
+/// Those of the enum's type parameters `tps` go to `subst`.
+fn check_variant_args(
+  tc : TypeChecker,
+  env : Env,
+  sp : Span,
+  v : VariantInfo,
+  owner : String,
+  tps : Array[String],
+  args : Array[Expr],
+  subst : Map[String, Ty],
+  subst_modes : Map[String, Int],
+  dot : Bool,
+) -> Unit {
+  let mark = tc.diagnostics.length()
+  let first = if args.length() == v.field_tys.length() { 0 } else {
+    tc_err_arity(tc, env, sp, "variant `" + v.name + "`", owner + "::" + v.name, [], v.field_tys, args, dot~)
+  }
+  if tps.length() == 0 {
+    let mut fi = first
+    while fi < args.length() && fi < v.field_tys.length() {
+      let fty = v.field_tys[fi]
+      let aty = check_expr(tc, env, args[fi], Some(fty))
+      if !ty_compat(fty, aty) {
+        tc_err(
+          tc,
+          expr_span(args[fi]),
+          "E_TYPE_MISMATCH",
+          "variant `" + v.name + "` argument type mismatch",
+          ty_to_string(fty),
+          ty_to_string(aty),
+          "pass a value of type `" + ty_to_string(fty) + "`",
+        )
+      }
+      fi = fi + 1
+    }
+  } else {
+    let msg = "variant `" + v.name + "` argument type mismatch"
+    let field_err_mark = tc.diagnostics.length()
+    let checked_atys : Array[Ty] = []
+    let fnval_exp : Array[String] = []
+    let mut fi = first
+    while fi < args.length() && fi < v.field_tys.length() {
+      let exp_f = subst_ty_mask_unbound(v.field_tys[fi], tps, subst)
+      let aty = check_expr(tc, env, args[fi], Some(exp_f))
+      fnval_exp.push(if ty_has_unresolved(exp_f) { ty_to_string(exp_f) } else { "" })
+      checked_atys.push(aty)
+      unify_tparams_m(v.field_tys[fi], aty, subst, subst_modes, 1)
+      let exp_f2 = subst_ty(v.field_tys[fi], subst)
+      if !ty_compat(exp_f2, aty) &&
+        !(ty_has_unresolved(exp_f) && tc_expr_has_generic_fn_value(tc, env, args[fi])) {
+        tc_err(
+          tc,
+          expr_span(args[fi]),
+          "E_TYPE_MISMATCH",
+          msg,
+          ty_to_string(exp_f2),
+          ty_to_string(aty),
+          "pass a value of type `" + ty_to_string(exp_f2) + "`",
+        )
+      }
+      fi = fi + 1
+    }
+    let mut rfi = 0
+    while rfi < checked_atys.length() {
+      let asp = expr_span(args[rfi])
+      if !tc_has_diag_at_span_since(tc, field_err_mark, asp) {
+        let refine_mark = tc.diagnostics.length()
+        if fnval_exp[rfi] != "" {
+          let final_exp = subst_ty_mask_unbound(v.field_tys[rfi], tps, subst)
+          if ty_to_string(final_exp) != fnval_exp[rfi] &&
+            tc_expr_is_refinable(tc, env, args[rfi]) {
+            tc_refine_fn_values(
+              tc,
+              env,
+              args[rfi],
+              final_exp,
+              msg,
+            )
+          }
+        }
+        let final_f = subst_ty(v.field_tys[rfi], subst)
+        tc_check_final_arg_compat(
+          tc,
+          args[rfi],
+          final_f,
+          checked_atys[rfi],
+          field_err_mark,
+          refine_mark,
+          asp,
+          msg,
+          "pass",
+          false,
+        )
+      }
+      rfi = rfi + 1
+    }
+  }
+  tc_args_swapped(tc, mark, args)
+}
+
+///|
 fn check_variant_ctor(
   tc : TypeChecker,
   env : Env,
@@ -45,11 +147,6 @@ fn check_variant_ctor(
   let held = if vname == "None" { 0 } else { 1 }
   if enum_name == "Option" || (enum_name == "" && (vname == "Some" || vname == "None")) {
     if vname != "Some" && vname != "None" {
-      let mut ai = 0
-      while ai < args.length() {
-        let _ = check_expr(tc, env, args[ai], None)
-        ai = ai + 1
-      }
       tc_err(
         tc,
         sp,
@@ -59,6 +156,7 @@ fn check_variant_ctor(
         vname,
         "use `Option::Some(...)` or `Option::None`",
       )
+      tc_check_arg_values(tc, env, args, 0)
       return TError
     }
     if args.length() != held { tc_variant_arity_err(tc, sp, vname, held, args.length()) }
@@ -99,11 +197,6 @@ fn check_variant_ctor(
   }
   if enum_name == "Result" || (enum_name == "" && (vname == "Ok" || vname == "Err")) {
     if vname != "Ok" && vname != "Err" {
-      let mut ai = 0
-      while ai < args.length() {
-        let _ = check_expr(tc, env, args[ai], None)
-        ai = ai + 1
-      }
       tc_err(
         tc,
         sp,
@@ -113,6 +206,7 @@ fn check_variant_ctor(
         vname,
         "use `Result::Ok(...)` or `Result::Err(...)`",
       )
+      tc_check_arg_values(tc, env, args, 0)
       return TError
     }
     if args.length() != held { tc_variant_arity_err(tc, sp, vname, held, args.length()) }
@@ -218,98 +312,12 @@ fn check_variant_ctor(
         let v = einfo.variants[vi]
         if v.name == vname {
           found = true
-          if args.length() != v.field_tys.length() {
-            tc_variant_arity_err(tc, sp, vname, v.field_tys.length(), args.length())
-          }
-          if !is_generic {
-            let mut fi = 0
-            while fi < args.length() && fi < v.field_tys.length() {
-              let fty = v.field_tys[fi]
-              let aty = check_expr(tc, env, args[fi], Some(fty))
-              if !ty_compat(fty, aty) {
-                tc_err(
-                  tc,
-                  expr_span(args[fi]),
-                  "E_TYPE_MISMATCH",
-                  "variant `" + vname + "` argument type mismatch",
-                  ty_to_string(fty),
-                  ty_to_string(aty),
-                  "pass a value of type `" + ty_to_string(fty) + "`",
-                )
-              }
-              fi = fi + 1
-            }
-          } else {
-            let field_err_mark = tc.diagnostics.length()
-            let checked_atys : Array[Ty] = []
-            let fnval_exp : Array[String] = []
-            let mut fi = 0
-            while fi < args.length() && fi < v.field_tys.length() {
-              let exp_f = subst_ty_mask_unbound(v.field_tys[fi], einfo.decl.type_params, subst)
-              let aty = check_expr(tc, env, args[fi], Some(exp_f))
-              fnval_exp.push(if ty_has_unresolved(exp_f) { ty_to_string(exp_f) } else { "" })
-              checked_atys.push(aty)
-              unify_tparams_m(v.field_tys[fi], aty, subst, subst_modes, 1)
-              let exp_f2 = subst_ty(v.field_tys[fi], subst)
-              if !ty_compat(exp_f2, aty) &&
-                !(ty_has_unresolved(exp_f) && tc_expr_has_generic_fn_value(tc, env, args[fi])) {
-                tc_err(
-                  tc,
-                  expr_span(args[fi]),
-                  "E_TYPE_MISMATCH",
-                  "variant `" + vname + "` argument type mismatch",
-                  ty_to_string(exp_f2),
-                  ty_to_string(aty),
-                  "pass a value of type `" + ty_to_string(exp_f2) + "`",
-                )
-              }
-              fi = fi + 1
-            }
-            let mut rfi = 0
-            while rfi < checked_atys.length() {
-              let asp = expr_span(args[rfi])
-              if !tc_has_diag_at_span_since(tc, field_err_mark, asp) {
-                let refine_mark = tc.diagnostics.length()
-                if fnval_exp[rfi] != "" {
-                  let final_exp = subst_ty_mask_unbound(v.field_tys[rfi], einfo.decl.type_params, subst)
-                  if ty_to_string(final_exp) != fnval_exp[rfi] &&
-                    tc_expr_is_refinable(tc, env, args[rfi]) {
-                    tc_refine_fn_values(
-                      tc,
-                      env,
-                      args[rfi],
-                      final_exp,
-                      "variant `" + vname + "` argument type mismatch",
-                    )
-                  }
-                }
-                let final_f = subst_ty(v.field_tys[rfi], subst)
-                tc_check_final_arg_compat(
-                  tc,
-                  args[rfi],
-                  final_f,
-                  checked_atys[rfi],
-                  field_err_mark,
-                  refine_mark,
-                  asp,
-                  "variant `" + vname + "` argument type mismatch",
-                  "pass",
-                  false,
-                )
-              }
-              rfi = rfi + 1
-            }
-          }
+          check_variant_args(tc, env, sp, v, resolved_enum, einfo.decl.type_params, args, subst, subst_modes, args.length() == 0)
           break
         }
         vi = vi + 1
       }
       if !found {
-        let mut ai = 0
-        while ai < args.length() {
-          let _ = check_expr(tc, env, args[ai], None)
-          ai = ai + 1
-        }
         tc_err(
           tc,
           sp,
@@ -319,10 +327,11 @@ fn check_variant_ctor(
           vname,
           tc_unknown_variant_hint(resolved_enum, einfo, vname),
         )
-        tc_member_renamed(tc, resolved_enum, vname, rn_member_at(path_at, written))
+        tc_mend_member(tc, rn_member_at(path_at, written), "variant", resolved_enum, vname)
         if tc.record_types {
           qt_record_call(tc, env, sp, "ECall", "", "unresolved", [], [], TError)
         }
+        tc_check_arg_values(tc, env, args, 0)
         return TError
       }
       let ctor_target = tc_qualify_local_name(tc, resolved_enum) + "::" + vname
@@ -677,27 +686,12 @@ fn check_extern_fn_call(
   sp : Span,
 ) -> Ty {
   tc_require_unsafe(tc, env, sp, "extern_call", einfo.decl.name)
-  if args.length() != einfo.param_tys.length() {
-    tc_err(
-      tc,
-      sp,
-      "E_TYPE_MISMATCH",
-      "extern function `" +
-      einfo.decl.name +
-      "` expects " +
-      einfo.param_tys.length().to_string() +
-      " argument(s), found " +
-      args.length().to_string(),
-      einfo.param_tys.length().to_string() + " args",
-      args.length().to_string() + " args",
-      "pass " + einfo.param_tys.length().to_string() + " argument(s)",
-    )
-    add_arity_edit(tc, sp, args, einfo.param_tys)
-  }
   // C that may keep a closure gets only data if all it gets could go to another thread.
   let keeps = tc.track_mg_tys && uc_c_callback(einfo)
   let mut only_data = keeps && args.length() == einfo.param_tys.length()
-  let mut i = 0
+  let mut i = if args.length() == einfo.param_tys.length() { 0 } else {
+    tc_err_arity(tc, env, sp, "extern function `" + einfo.decl.name + "`", einfo.decl.name, einfo.decl.params, einfo.param_tys, args)
+  }
   while i < args.length() {
     let exp_p : Option[Ty] = if i < einfo.param_tys.length() {
       Some(einfo.param_tys[i])
@@ -2199,35 +2193,14 @@ fn check_mut_place(tc : TypeChecker, env : Env, e : Expr, check_index : Bool) ->
     EIdent(name, sp) => {
       match env_lookup(env, name) {
         Some(b) => {
-          if !b.is_mut {
-            tc_err(
-              tc,
-              sp,
-              "E_TYPE_MISMATCH",
-              "cannot pass immutable `" + name + "` as a `mut` argument",
-              "mutable binding (`let mut` or `mut` parameter)",
-              "immutable `" + name + "`",
-              "declare `" + name + "` with `let mut " + name + "`",
-            )
-            if !b.is_param && b.decl_span.line > 0 {
-              tc_add_edit(tc, text_edit_insert(b.decl_span, 4, "mut "))
-            }
-          }
+          if !b.is_mut { tc_err_immutable(tc, sp, b, "cannot pass immutable `" + name + "` as a `mut` argument") }
           if env.track_unique {
             b.is_unique = false
           }
           b.ty
         }
         None => {
-          tc_err(
-            tc,
-            sp,
-            "E_TYPE_MISMATCH",
-            "undefined variable `" + name + "` in `mut` argument",
-            "local variable",
-            name,
-            "declare `let mut " + name + "` before passing it as `mut`",
-          )
+          tc_err_no_local(tc, env, sp, name, "undefined variable `" + name + "` in `mut` argument", "declare `let mut " + name + "` before passing it as `mut`")
           TError
         }
       }
@@ -2269,31 +2242,14 @@ fn check_mut_place(tc : TypeChecker, env : Env, e : Expr, check_index : Bool) ->
                       "use a public method on `" + sname + "` instead",
                     )
                   } else if !sinfo.field_muts[fi] {
-                    tc_err(
-                      tc,
-                      sp,
-                      "E_TYPE_MISMATCH",
-                      "field `" + fname + "` of `" + sname + "` is not `mut` and cannot be passed as a `mut` argument",
-                      "`mut` field",
-                      "immutable field `" + fname + "`",
-                      "declare the field as `mut " + fname + " : ...` or pass a local copy",
-                    )
+                    tc_err_immutable_field(tc, sp, sname, fname, "field `" + fname + "` of `" + sname + "` is not `mut` and cannot be passed as a `mut` argument")
                   }
                   break
                 }
                 fi = fi + 1
               }
               if !found {
-                tc_err(
-                  tc,
-                  sp,
-                  "E_TYPE_MISMATCH",
-                  "struct `" + sname + "` has no field `" + fname + "`",
-                  "valid field of `" + sname + "`",
-                  fname,
-                  "check field name on `" + sname + "`",
-                )
-                tc_member_renamed(tc, sname, fname, tc_member_name_span(tc, sp))
+                tc_err_no_field(tc, sp, sname, sinfo, fname)
               }
               fty
             }
@@ -3691,9 +3647,10 @@ fn tc_reads_open_elem(tc : TypeChecker, env : Env, e : Expr, ty : Ty) -> Bool {
       let i = tc_find_src(tc, env, n)
       i >= 0 && tc.hole_srcs[i].elem
     }
-    EMethodCall(x, _, args, _) =>
-      (tc_hole_slot_open(tc, x) && !tc_has_diag_at_span_since(tc, 0, expr_span(x))) || tc_any_is_elem(tc, args)
-    EIndex(x, _, _) | ETry(x, _) => tc_hole_slot_open(tc, x)
+    EMethodCall(x, _, args, sp) =>
+      (tc_hole_slot_open(tc, x) && !tc_has_diag_at_span_since(tc, 0, expr_span(x)) && !tc_has_diag_at_span_since(tc, 0, sp)) ||
+        tc_any_is_elem(tc, args)
+    EIndex(x, _, sp) | ETry(x, sp) => tc_hole_slot_open(tc, x) && !tc_has_diag_at_span_since(tc, 0, sp)
     EField(x, _, _) => tc_hole_is_elem(tc, x) || (ty is TError && tc_hole_ty(tc, x) is Some(_))
     ETuple(es, _) | EArrayLit(es, _) | ECall(_, es, _) | EDotVariant(_, es, _) => tc_any_is_elem(tc, es)
     EStructLit(_, _, fields, _) => {
@@ -4407,29 +4364,6 @@ fn params_need_named_resolution(
 }
 
 ///|
-/// The fix-it of an unknown named argument `label` of `fn_name`: that the
-/// parameter takes no name, or the nearest name when one is close and the names
-/// there are (the first 40), in the order they are declared.
-fn tc_unknown_argument_hint(
-  fn_name : String,
-  label : String,
-  positional : Bool,
-  names : Array[String],
-) -> String {
-  if positional {
-    return "`" + label + "` is positional: pass its value in its place, without `" + label + "=`"
-  }
-  if names.is_empty() {
-    return "`" + fn_name + "` takes no named arguments"
-  }
-  let list = "named arguments of `" + fn_name + "`: " + tc_format_method_sample(names, 40)
-  match find_closest_name(label, names, 2) {
-    Some(best) => "did you mean `" + best + "`? " + list
-    None => list
-  }
-}
-
-///|
 /// What a wrong argument is told: a parameter passed by name is called by its
 /// name, a positional one by its number in the declaration.
 fn fn_arg_mismatch_msg(decl : FnDecl, i : Int) -> String {
@@ -4466,6 +4400,9 @@ fn resolve_call_args_impl(
     k = k + 1
   }
   let mut opt_wrapped : Array[Bool] = []
+  // The parameters that unknown names stand for, "" where none is like that, or for a value that is too much.
+  let meant : Array[String] = []
+  let mut more = false
   let mut pos_scan = 0
   let mut ai = 0
   while ai < raw_args.length() {
@@ -4484,32 +4421,7 @@ fn resolve_call_args_impl(
         }
         if found < 0 {
           match tc_opt {
-            Some(tc) => {
-              let named_candidates : Array[String] = []
-              let mut positional = false
-              let mut ci = 0
-              while ci < n {
-                let pc = params[param_offset + ci]
-                if pc.label_kind != 0 || pc.default_expr is Some(_) {
-                  named_candidates.push(pc.name)
-                } else if pc.name == label {
-                  positional = true
-                }
-                ci = ci + 1
-              }
-              let fix = tc_unknown_argument_hint(fn_name, label, positional, named_candidates)
-              tc_err(
-                tc,
-                asp,
-                "E_TYPE_MISMATCH",
-                "unknown named argument `" + label + "` in call to `" + fn_name + "`",
-                "valid named parameter",
-                label,
-                fix,
-              )
-              let shorthand = expr is EIdent(n, vsp) && n == label && vsp.line == asp.line && vsp.col == asp.col
-              let _ = tc_member_renamed(tc, owner, label, asp, is_arg=true, shorthand~)
-            }
+            Some(tc) => meant.push(tc_err_no_param(tc, asp, fn_name, owner, label, expr, params, param_offset))
             None => ()
           }
         } else if raw_idx[found] >= 0 {
@@ -4592,26 +4504,11 @@ fn resolve_call_args_impl(
             raw_idx[slot_idx] = ai
           }
         } else {
-          match tc_opt {
-            Some(tc) => {
-              let mut pos_cnt = 0
-              let mut pi = 0
-              while pi < n {
-                if params[param_offset + pi].label_kind == 0 { pos_cnt = pos_cnt + 1 }
-                pi = pi + 1
-              }
-              tc_err(
-                tc,
-                expr_span(arg),
-                "E_TYPE_MISMATCH",
-                "too many positional arguments in call to `" + fn_name + "`",
-                pos_cnt.to_string() + " positional arg(s)",
-                "extra positional arg",
-                "pass labeled parameters by name (`name=value`) or remove extra argument",
-              )
-            }
-            None => ()
-          }
+          // Those that follow the first one are the same mistake, and so are the parameters it leaves without a value.
+          let told = more
+          more = true
+          meant.push("")
+          if !told && tc_opt is Some(tc) { tc_err_surplus(tc, expr_span(arg), fn_name, params, param_offset, raw_args) }
         }
       }
     }
@@ -4637,25 +4534,6 @@ fn resolve_call_args_impl(
           if pk.label_kind == 2 {
             out[k] = EPath("Option", "None", Span::{ file: sp.file, line: 0, col: 0 })
           } else {
-            match tc_opt {
-              Some(tc) => {
-                let hint = if pk.label_kind == 1 {
-                  "pass `" + pk.name + "=...`"
-                } else {
-                  "provide required argument `" + pk.name + "`"
-                }
-                tc_err(
-                  tc,
-                  sp,
-                  "E_TYPE_MISMATCH",
-                  "missing required argument `" + pk.name + "` in call to `" + fn_name + "`",
-                  "argument `" + pk.name + "`",
-                  "missing",
-                  hint,
-                )
-              }
-              None => ()
-            }
             if missing.length() == 0 {
               missing = Array::with_capacity(n)
               let mut mi = 0
@@ -4667,6 +4545,7 @@ fn resolve_call_args_impl(
     }
     k = k + 1
   }
+  if missing.length() > 0 && tc_opt is Some(tc) { tc_err_no_value(tc, sp, fn_name, owner, params, param_offset, missing, meant) }
   ResolvedCallArgs::{
     args: out,
     missing: missing,
@@ -6204,25 +6083,65 @@ fn into_dot_variant_source_ty(
 }
 
 ///|
-/// Descend only through structural containers. Nominal types are leaves:
-/// their fields may refer back to the same type.
-fn eq_failure_leaf(tc : TypeChecker, t : Ty) -> Ty {
+/// What in `t` cannot be compared. A type of this package that derives `Eq` is not what is
+/// wrong, but a field of it. `seen`: the types that are being looked into.
+fn eq_failure_leaf(tc : TypeChecker, t : Ty, seen : Array[String]) -> Ty {
+  let first = fn(ts : Array[Ty]) -> Ty {
+    for x in ts { if !eq_comparable(tc, x) { return eq_failure_leaf(tc, x, seen) } }
+    t
+  }
   match t {
-    TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) => eq_failure_leaf(tc, e)
-    TResult(a, b) => eq_failure_leaf(tc, if eq_comparable(tc, a) { b } else { a })
-    TTuple(es) => {
-      for e in es {
-        if !eq_comparable(tc, e) { return eq_failure_leaf(tc, e) }
-      }
-      t
+    TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) => eq_failure_leaf(tc, e, seen)
+    TResult(a, b) => first([a, b])
+    TTuple(es) => first(es)
+    TStruct(n, args) | TEnum(n, args) => match eq_local_parts(tc, n, args) {
+      Some((true, _, tys)) if !seen.contains(n) => { seen.push(n); first(tys) }
+      _ => t
     }
     _ => t
   }
 }
 
 ///|
+/// Of the type `n`, if it is of this package: whether it derives `Eq`, where it is declared, and what it holds.
+fn eq_local_parts(tc : TypeChecker, n : String, args : Array[Ty]) -> Option[(Bool, Span, Array[Ty])] {
+  if has_qual_sep(n) { return None }
+  let tys : Array[Ty] = []
+  match (tc.structs.get(n), tc.enums.get(n)) {
+    (Some(s), _) => {
+      let subst = make_subst(s.decl.type_params, args)
+      for f in s.field_tys { tys.push(subst_ty(f, subst)) }
+      Some((s.decl.derive_eq, s.decl.span, tys))
+    }
+    (_, Some(e)) => {
+      let subst = make_subst(e.decl.type_params, args)
+      for v in e.variants { for f in v.field_tys { tys.push(subst_ty(f, subst)) } }
+      Some((e.decl.derive_eq, e.decl.span, tys))
+    }
+    _ => None
+  }
+}
+
+///|
+/// The report just made at `at` says that a `t` cannot be compared: all that is so for the same type in it
+/// is one mistake. If that has only to say `#derive(Eq)`, the edit writes that.
+fn tc_mend_eq(tc : TypeChecker, at : Span, t : Ty) -> Unit {
+  let leaf = eq_failure_leaf(tc, t, [])
+  let (what, local) = match leaf {
+    TStruct(n, args) | TEnum(n, args) => (n, eq_local_parts(tc, n, args))
+    _ => (ty_to_string(leaf), None)
+  }
+  if local is Some((false, decl, tys)) {
+    let mut derives = decl.line > 0
+    for f in tys { if !eq_comparable(tc, f) && ty_base_name(eq_failure_leaf(tc, f, [])) != what { derives = false } }
+    if derives { tc_add_edit(tc, text_edit_replace(decl.file, decl.line, 1, decl.line, 1, "#derive(Eq)\n", "maybe")) }
+  }
+  tc_mend(tc, at, "eq " + what)
+}
+
+///|
 fn eq_failure_fixit(tc : TypeChecker, t : Ty) -> String {
-  let leaf = eq_failure_leaf(tc, t)
+  let leaf = eq_failure_leaf(tc, t, [])
   let outer = ty_to_string(t)
   let inner = ty_to_string(leaf)
   let context = if inner == outer { "" } else { " (inside `" + outer + "`)" }
@@ -8117,24 +8036,10 @@ fn check_fn_call(
   if !use_named &&
     finfo.decl.type_params.length() == 0 &&
     finfo.decl.receiver_type == "" {
-    if args.length() != finfo.param_tys.length() {
-      tc_err(
-        tc,
-        sp,
-        "E_TYPE_MISMATCH",
-        "function `" +
-        finfo.decl.name +
-        "` expects " +
-        finfo.param_tys.length().to_string() +
-        " argument(s), found " +
-        args.length().to_string(),
-        finfo.param_tys.length().to_string() + " args",
-        args.length().to_string() + " args",
-        "pass " + finfo.param_tys.length().to_string() + " argument(s)",
-      )
-      add_arity_edit(tc, sp, args, finfo.param_tys)
+    let mark = tc.diagnostics.length()
+    let mut i = if args.length() == finfo.param_tys.length() { 0 } else {
+      tc_err_arity(tc, env, sp, "function `" + finfo.decl.name + "`", target, finfo.decl.params, finfo.param_tys, args)
     }
-    let mut i = 0
     while i < args.length() {
       let p_is_into = param_is_into_at(finfo.decl.params, i)
       let has_p = i < finfo.param_tys.length()
@@ -8183,6 +8088,7 @@ fn check_fn_call(
       }
       i = i + 1
     }
+    tc_args_swapped(tc, mark, args)
     check_resolved_mut_call(tc, finfo.decl.params, finfo.param_tys, args, finfo.decl.name)
     if tc.record_analyze || env.record_pir_tys {
       tc_set_call_target(tc, sp, target)
@@ -8234,21 +8140,8 @@ fn check_fn_call(
     raw_indices = res.raw_idx
     opt_wrapped_flags = res.opt_wrapped
   } else if args.length() != finfo.param_tys.length() {
-    tc_err(
-      tc,
-      sp,
-      "E_TYPE_MISMATCH",
-      "function `" +
-      finfo.decl.name +
-      "` expects " +
-      finfo.param_tys.length().to_string() +
-      " argument(s), found " +
-      args.length().to_string(),
-      finfo.param_tys.length().to_string() + " args",
-      args.length().to_string() + " args",
-      "pass " + finfo.param_tys.length().to_string() + " argument(s)",
-    )
-    add_arity_edit(tc, sp, args, finfo.param_tys)
+    ignore(tc_err_arity(tc, env, sp, "function `" + finfo.decl.name + "`", target, finfo.decl.params, finfo.param_tys, args))
+    resolved_args = []
   }
   let fnval_exp : Array[String] = []
   let defer_flags : Array[Bool] = []
@@ -8666,6 +8559,7 @@ fn check_fn_call(
     rci = rci + 1
   }
   // Validate trait bounds on generic type parameters
+  tc_args_swapped(tc, call_diag_mark, args)
   tc_check_type_bounds(tc, env, finfo.decl, subst, sp)
   check_resolved_mut_call(tc, finfo.decl.params, finfo.param_tys, args, finfo.decl.name, subst=Some(subst), raw_indices=raw_indices)
   tc_record_call(tc, env, sp, target, finfo.decl.type_params, subst)
@@ -9418,36 +9312,36 @@ fn tc_static_method_hint(
   if trait_name == "" {
     return false
   }
-  // No example where `Q::m` would name something else: a variant `m` of the
-  // enum `Q`, or a type parameter `Q` in scope (for a concrete `Q`).
-  let example = !tc_enum_has_variant(tc, qual, m) &&
-    (recv_ty is TParam(_) || !str_arr_contains(env.type_params, qual))
   let recv_text = match obj {
     EIdent(n, _) | EInt(n, _) => n
     _ => "<value>"
   }
   let call = if passes {
-    qual + "::" + m + "(" + recv_text + (if args.length() > 0 { ", ..." } else { "" }) + ")"
+    ", passing the value as its first argument: `" + qual + "::" + m + "(" + recv_text + (if args.length() > 0 { ", ..." } else { "" }) + ")`"
   } else {
-    qual + "::" + m + "(...)"
+    ": `" + qual + "::" + m + "(...)`"
   }
-  tc_err(
-    tc,
-    sp,
-    "E_TYPE_MISMATCH",
-    "unknown method `" + m + "` on type `" + ty_to_string(recv_ty) + "`: `" + tc_display_diag_str(tc, trait_name) + "::" + m + "` is a static method (its first parameter is not `self`)",
-    "method taking `self`",
-    "static method",
-    if !example {
-      "a static method is called by path, but `" + qual + "::" + m + "` here names " +
-      (if tc_enum_has_variant(tc, qual, m) { "the enum variant `" + m + "`" } else { "a member of the type parameter `" + qual + "`" })
-    } else if passes {
-      "call it by path, passing the value as its first argument: `" + call + "`"
-    } else {
-      "call it by path: `" + call + "`"
-    },
-  )
+  let _ = tc_err_static_dot(tc, env, sp, recv_ty, ty_to_string(recv_ty), tc_display_diag_str(tc, trait_name) + "::" + m, "its first parameter is not `self`", qual, m, call)
   true
+}
+
+///|
+/// `x.m(...)`, where `m`, which is `shown`, takes no `x`, a value of type `on`, first, for the reason
+/// `why`: it is called by path, as `call` says, unless `qual::m` names something else: a variant `m` of
+/// the enum `qual`, or a member of a type parameter `qual`. Whether it does not.
+fn tc_err_static_dot(
+  tc : TypeChecker, env : Env, sp : Span, recv_ty : Ty, on : String, shown : String, why : String, qual : String, m : String, call : String,
+) -> Bool {
+  let variant = tc_enum_has_variant(tc, qual, m)
+  let other = variant || !(recv_ty is TParam(_)) && str_arr_contains(env.type_params, qual)
+  tc_err(tc, sp, "E_TYPE_MISMATCH",
+    "unknown method `" + m + "` on type `" + on + "`: `" + shown + "` is a static method (" + why + ")",
+    "method taking `self`", "static method",
+    if !other { "call it by path" + call } else {
+      "a static method is called by path, but `" + qual + "::" + m + "` here names " +
+      (if variant { "the enum variant `" + m + "`" } else { "a member of the type parameter `" + qual + "`" })
+    })
+  !other
 }
 
 ///|
@@ -9591,6 +9485,7 @@ fn check_binary_combine(
         eq_failure_fixit(tc, bad_ty) +
         (if bad_ty is TEnum(_, _) { ", or use `match` to tell its cases apart" } else { "" }),
       )
+      tc_mend_eq(tc, sp, bad_ty)
     } else if (op == "<" || op == "<=" || op == ">" || op == ">=") &&
       (!op_ty_satisfies(tc, "ord", lty) || !op_ty_satisfies(tc, "ord", rty)) {
       let bad_ty = if !op_ty_satisfies(tc, "ord", lty) { lty } else { rty }
@@ -9647,6 +9542,7 @@ fn check_binary_combine(
         ty_to_string(rty),
         tc_no_else_hint(tc, env, frame.rhs, tc_shadow_hint(env, frame.rhs, lty, "use matching operand types for `" + op + "`")),
       )
+      return TError
     }
     lty
   }
@@ -13949,7 +13845,7 @@ fn check_expr_inner(
       let sty = check_is_scrut(tc, env, scrut, pat)
       tc_check_dup_pattern_bindings(tc, pat)
       env_push(env)
-      bind_pattern(tc, env, pat, sty)
+      ignore(try_bind_pattern(tc, env, pat, sty))
       tc_note_src(tc, env, pat, scrut, sty, false, false)
       env_pop(env)
       TBool
@@ -14087,21 +13983,22 @@ fn check_ident_expr(
   if tc.variant_to_enum.contains(name) {
     return check_variant_ctor(tc, env, "", name, [], expected, sp)
   }
-  tc_err(
-    tc,
-    sp,
-    "E_TYPE_MISMATCH",
-    "undefined identifier `" + name + "`",
-    "defined variable or function",
-    name,
-    if name == "b" && tc.member_spans.contains(span_idx_intern_base(tc.span_idx, sp)) {
-      bytes_literal_fixit()
-    } else if tc.closure_lets.contains(name) {
-      closure_self_hint(name)
-    } else {
-      tc_unknown_ident_hint(tc, env, name)
-    },
-  )
+  tc_err_no_ident(tc, env, name, sp)
+}
+
+///|
+/// Nothing is called `name`, which is written at `sp`.
+fn tc_err_no_ident(tc : TypeChecker, env : Env, name : String, sp : Span) -> Ty {
+  let hint = if name == "b" && tc.member_spans.contains(span_idx_intern_base(tc.span_idx, sp)) {
+    bytes_literal_fixit()
+  } else if tc.closure_lets.contains(name) {
+    closure_self_hint(name)
+  } else {
+    tc_unknown_ident_hint(tc, env, name)
+  }
+  if env_lost_name(env, name) { return TError }
+  tc_err(tc, sp, "E_TYPE_MISMATCH", "undefined identifier `" + name + "`", "defined variable or function", name, hint)
+  tc_mend_value(tc, sp, name)
   TError
 }
 
@@ -14324,15 +14221,6 @@ fn check_path_expr(
     )
     return TError
   }
-  tc_err(
-    tc,
-    sp,
-    "E_TYPE_MISMATCH",
-    "unknown path `" + key + "`",
-    "defined item",
-    key,
-    tc_unknown_path_hint(tc, qual, mem),
-  )
-  tc_path_renamed(tc, key, sp, sp)
+  tc_err_no_path(tc, env, sp, sp, qual, mem, "path", "item")
   TError
 }

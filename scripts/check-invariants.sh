@@ -804,10 +804,11 @@ BODY_READS = {
               "impl_inline_result_ok": 2, "stub_collect_reachable_priv_deps": 3, "emit_file_stub_with_syms": 2, "lg_fn_binds_strong": 1},
     # The checker: what one file's check takes from another's body goes through `fn_facts`
     # and `#edges`, and a file is checked again, or on demand, before its code is made.
+    # `decl_lost` reads a body with an error in it: then nothing is made of the package.
     "check": {"mg_find_mut_globals": 4, "tc_check_mut_globals_concurrency": 4, "mg_check_boundary_decls": 4,
               "flat_body_returns_fresh": 1, "flat_body_preserves_param": 1,
               "uc_bound": 1, "uc_defer_fresh": 1, "uc_fn_fresh_why": 1, "agg_moves_let_go": 1, "uc_param_flow": 1, "uc_writes": 1,
-              "check_package_with_imports_mapped_plan_qt": 1, "tc_check_pass3_and_finish": 22, "qualify_fn_info": 1},
+              "check_package_with_imports_mapped_plan_qt": 1, "tc_check_pass3_and_finish": 22, "qualify_fn_info": 1, "decl_lost": 3},
     # `body_skip.pion`: the way to a body that was left out, and the row it is left out by,
     # which follows from the text of its file.
     "door": {"body_at": 5, "body_size": 3, "body_row": 1, "body_may_skip": 3, "bodies_read": 2},
@@ -824,7 +825,7 @@ BODY_FIELD = {fn for group in ("own", "generic", "door", "lean") for fn in BODY_
     "xpkg_fn_is_inlinable_priv_leaf_tc", "xpkg_fn_is_inlinable_view", "xpkg_fn_is_inlinable_tc", "impl_inline_result_ok",
     "lg_fn_binds_strong", "mg_find_mut_globals",
     "tc_check_mut_globals_concurrency", "mg_check_boundary_decls", "check_package_with_imports_mapped_plan_qt",
-    "tc_check_pass3_and_finish", "qualify_fn_info"}
+    "tc_check_pass3_and_finish", "qualify_fn_info", "decl_lost"}
 # Makes, shares, saves and cuts of the cache, and an emitted function taking its own entry.
 BODY_CACHE_USES = {"lg_new": 1, "llbc_input_new": 1, "emit_pkg_cache_new": 1, "check_package_with_imports_mapped_plan_qt": 1,
                    "pir_lower_fn_cached": 3, "pir_try_emit_fn_decl": 2, "pir_lg_new": 1, "qbe_pkg_unit_begin": 2, "pkg_judge_let_go": 1,

@@ -1,0 +1,156 @@
+///|
+// What is wrong with a function as such: it does not say what it returns, a closure takes other
+// parameters than it gets, or a method is called on a value though it takes none.
+
+///|
+/// Whether `?` on a `t` is in a function whose result type is missing or not there, which is reported
+/// at its signature. A closure that does not say what it returns is not meant: `?` needs that there.
+fn try_tells_ret(env : Env, t : Ty) -> Bool {
+  if !(env.ret_ty is TError) || env.closure_scope_floor > 0 { return false }
+  env_hands_back(env, t)
+  true
+}
+
+///|
+/// `?` on a `t` hands back what that holds instead of a value: the function returns such a thing.
+fn env_hands_back(env : Env, t : Ty) -> Unit {
+  let back = if t is TResult(_, e) { TResult(TError, e) } else { TOption(TError) }
+  env.inferred_ret = Some(match env.inferred_ret {
+    None => back
+    Some(r) if ty_compat(r, back) => ty_prefer_concrete(r, back)
+    // One of the two errors may be converted to the other.
+    Some(TResult(ok, _)) if t is TResult(_, _) => TResult(ok, TError)
+    Some(r) => r
+  })
+}
+
+///|
+/// The `body` of the function, or of the closure `clo`, was checked, with the reports from the `mark`-th on.
+/// The arms of a `match` it ends in give what it returns, as a `return` does; what is told of a closure's
+/// is told apart from the function's (`tc_mend_given`).
+fn tc_end_body(tc : TypeChecker, body : Array[Stmt], mark : Int, clo : String) -> Unit {
+  if tc.diagnostics.length() == mark { return }
+  let ends = [EBlock(body, span_empty())]
+  let arms_at : Map[String, Bool] = Map([])
+  while ends.pop() is Some(e) {
+    match e {
+      EBlock(ss, _) => if ss.length() > 0 { match ss[ss.length() - 1] { SExpr(last, _) | SReturn(Some(last), _) => ends.push(last); _ => () } }
+      EIf(_, yes, Some(no), _) => { ends.push(EBlock(yes, span_empty())); ends.push(no) }
+      EMatch(_, arms, _) => { for a in arms { ends.push(a.body); arms_at.set(span_key(a.span), true) } }
+      _ => ()
+    }
+  }
+  for i in mark..<tc.diagnostics.length() {
+    let d = tc.diagnostics[i]
+    let from = if arms_at.contains(span_key(span_new(d.file, d.line, d.col))) { "given match " } else { "given ret " }
+    if d.mend.starts_with(from) { tc.diagnostics[i] = Diagnostic::{ ..d, mend: d.mend.replace(from, "given ret" + clo + " ") } }
+  }
+}
+
+///|
+/// `?` on a `t` at `sp`, though the function around it, or the closure, does not return such a thing.
+fn tc_err_no_try(tc : TypeChecker, env : Env, sp : Span, t : Ty) -> Unit {
+  let kind = if t is TResult(_, _) { "Result" } else { "Option" }
+  let want = if t is TResult(_, e) { "Result[_, " + ty_to_string(e) + "]" } else { "Option[_]" }
+  let closure = env.closure_scope_floor > 0
+  tc_err(tc, sp, "E_TYPE_MISMATCH", "`?` on `" + kind + "` requires enclosing " + (if closure { "closure" } else { "function" }) + " to return `" + want + "`",
+    want, if env.ret_ty is TError { "a closure that does not say what it returns" } else { ty_to_string(env.ret_ty) },
+    (if closure { "say that it does, `fn(...) -> " + want + " { ... }`," } else { "change the function return type to `" + want + "`" }) + " or handle with `match`")
+  tc_mend_given(tc, sp, "ret", env.ret_ty, t)
+  if !closure { env_hands_back(env, t) }
+}
+
+///|
+/// The `body` of the function `fd`, which is to return a `want`, ends in a `found`. `kind` and, for a method of an
+/// `impl`, the trait `of` say what it is.
+fn tc_check_result(tc : TypeChecker, env : Env, kind : String, of : String, fd : FnDecl, body : Array[Stmt], want : Ty, found : Ty) -> Unit {
+  tc_end_body(tc, body, tc.decl_diags, "")
+  if fd.ret_ty is TyMissing(_) { tc_tell_ret(tc, env, fd.ret_ty, found) }
+  let fits = if want is TNever { tc_lacks_ty(tc) || stmts_diverge(tc, env, body, 1, false) } else { ty_compat(want, found) }
+  if fits { return }
+  let what = kind + " `" + (if of == "" { "" } else { of + "::" }) + fd.name + "`"
+  let ws = ty_to_string(want)
+  if want is TNever {
+    tc_err(tc, fd.span, "E_TYPE_MISMATCH", what + " declared to return `Never` may return normally", ws, ty_to_string(found), "ensure all paths diverge (e.g. `panic(...)`)")
+    return
+  }
+  tc_err(tc, fd.span, "E_TYPE_MISMATCH", what + " body type does not match declared return type", ws, ty_to_string(found),
+    tc_tail_hint(tc, env, body, tc_wrap_hint(want, found, "return a value of type `" + ws + "`")))
+  tc_mend_given(tc, fd.span, "ret", want, found)
+  // A trait says what its methods return.
+  if of == "" && !(fd.ret_ty is TyMissing(_)) && ty_wrapper(want, found) == "" { tc_tell_ret(tc, env, fd.ret_ty, found) }
+}
+
+///|
+/// The function at hand does not say what it returns, or says that it is a `ret`, which was reported: the
+/// report gets the type that its body shows. It ends in a `found`, and `return` and `?` hand back something before.
+fn tc_tell_ret(tc : TypeChecker, env : Env, ret : TypeExpr, found : Ty) -> Unit {
+  let (ty, sure) = match env.inferred_ret {
+    None => (found, true)
+    Some(r) if ty_compat(r, found) => (ty_prefer_concrete(found, r), true)
+    // The last value lacks its `Ok(...)`.
+    Some(TResult(_, e)) => (TResult(found, e), false)
+    Some(TOption(_)) => (TOption(found), false)
+    Some(_) => (found, false)
+  }
+  let text = ty_to_string(ty)
+  if ty is TNever || ty_has_unresolved(ty) || has_qual_sep(text) { return }
+  let sp = type_expr_span(ret)
+  if ret is TyMissing(_) {
+    if tc.open_fn_values is Some(o) && o.asks is None { return }
+    let edit = text_edit_insert(sp, 0, "-> " + text + " ")
+    tc_add_edit_at(tc, tc_find_diag(tc, "E_MISSING_TYPE", sp), if sure { edit } else { TextEdit::{ ..edit, applicability: "maybe" } })
+  } else {
+    let end = type_expr_end_col(ret)
+    if end > 0 { tc_add_edit(tc, text_edit_replace(sp.file, sp.line, sp.col, sp.line, end, text, "maybe")) }
+  }
+}
+
+///|
+/// The closure at `sp` takes `n` parameters and is given a `tys`: what was reported in it, from
+/// the `mark`-th on, may only be so for that.
+fn tc_err_closure_arity(tc : TypeChecker, sp : Span, mark : Int, n : Int, tys : Array[Ty]) -> Ty {
+  tc_drop_diags(tc, mark)
+  let given = tys.length().to_string()
+  tc_err(tc, sp, "E_TYPE_MISMATCH", "this closure takes " + n.to_string() + " parameter(s), but it is called with " + given,
+    given + " parameter(s)", n.to_string(), if tys.length() == 0 {
+      "write `fn() { ... }`: it gets no arguments, but it can use values from outside, such as the `World`"
+    } else { "give it one parameter for each of `" + ty_to_string(TTuple(tys)) + "`; `_` for one it does not need" })
+  TError
+}
+
+///|
+/// Whether the method `info` of the type of `recv` does not take such a value first.
+fn method_is_static(info : FnInfo, recv : Ty) -> Bool {
+  if info.param_tys.length() == 0 { return true }
+  let first = info.param_tys[0]
+  !(first is TParam(_)) && ty_base_name(first) != ty_base_name(recv) && !ty_compat(first, recv)
+}
+
+///|
+/// The static method `m` of `recv`, the type of `obj`, is called on it at `sp`. The type of the call.
+fn tc_err_static_method(tc : TypeChecker, env : Env, sp : Span, obj : Expr, recv : Ty, info : FnInfo, m : String, args : Array[Expr]) -> Ty {
+  // This file may not import the package that the type is from: then it has no name here.
+  let here = tc_render_ty_for_file(tc, match recv { TStruct(n, _) => TStruct(n, []); TEnum(n, _) => TEnum(n, []); t => t }, sp.file)
+  let (pkg, name) = qual_pair(ty_base_name(recv))
+  let qual = here.unwrap_or(tc_strip_canon_hash(pkg) + "::" + name)
+  let bare = info.param_tys.length() == 0
+  let args_shown = if bare { "()`" } else { "(...)`" }
+  // A field of that name with a function in it may be meant as well.
+  let field = recv is TStruct(n, targs) && agg_field_ty(tc, n, targs, m) is Some(TFn(_, _))
+  let call = (if here is None { ", with an `import` of its package" } else { "" }) + ": `" + qual + "::" + m + args_shown +
+    (if field { "; the field `" + m + "` is called as `(x." + m + ")(...)`" } else { "" })
+  let why = if bare { "it has no parameters" } else { "its first parameter is not of type `" + qual + "`" }
+  let on = tc_render_ty_for_file(tc, recv, sp.file).unwrap_or(qual)
+  let by_path = tc_err_static_dot(tc, env, sp, recv, on, qual + "::" + m, why, qual, m, call)
+  let at = tc_member_name_span(tc, sp)
+  // `(p).make()` has a `)` between the two, which the tree does not show.
+  if by_path && here is Some(_) && nh_is_lower(m) && obj is EIdent(n, o) && o.col > 0 && o.line == at.line && o.line == sp.line && o.col + n.length() == sp.col {
+    // By path the call is right, but for what it lacks besides: arguments, a type or an `unsafe`.
+    let whole = bare && args.length() == 0 && info.decl.type_params.length() == 0 && !info.decl.is_unsafe && !field
+    tc_add_edit(tc, text_edit_replace(sp.file, o.line, o.col, at.line, at.col, qual + "::", if whole { "machine" } else { "maybe" }))
+  }
+  let _ = check_args_alone(tc, env, args)
+  if tc.record_types { qt_record_call(tc, env, sp, "EMethodCall", "", "unresolved", [], [], TError) }
+  if ty_has_tparam(info.ret_ty) { TError } else { info.ret_ty }
+}

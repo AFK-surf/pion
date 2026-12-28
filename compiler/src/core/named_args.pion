@@ -1,0 +1,87 @@
+///|
+// A call that gives arguments their names: a name that the function does not take, a value without its
+// name, and what then has no value are one mistake.
+
+///|
+/// `f` takes no `label`, which the call gives at `at` the value `e`. The parameter that is meant, "" if
+/// none is called nearly so.
+fn tc_err_no_param(
+  tc : TypeChecker, at : Span, f : String, owner : String, label : String, e : Expr, params : Array[Param], offset : Int,
+) -> String {
+  let names : Array[String] = []
+  let mut positional = false
+  for k in offset..<params.length() {
+    let p = params[k]
+    if p.label_kind != 0 || p.default_expr is Some(_) { names.push(p.name) } else if p.name == label { positional = true }
+  }
+  tc_err(tc, at, "E_TYPE_MISMATCH", "unknown named argument `" + label + "` in call to `" + f + "`", "valid named parameter", label,
+    tc_unknown_argument_hint(f, label, positional, names))
+  let shorthand = e is EIdent(n, sp) && n == label && sp.line == at.line && sp.col == at.col
+  let mend = ["label", if owner == "" { f } else { owner }, label].join(" ")
+  let near = if positional { label } else { find_closest_name(label, names, 2).unwrap_or("") }
+  let renamed = tc_member_renamed(tc, owner, label, at, is_arg=true, shorthand~)
+  if renamed || shorthand { tc_mend(tc, at, mend) } else { tc_mend_name(tc, at, label, mend) }
+  // `gpa~` passes the local `gpa`: the name of that one stays.
+  if !renamed && shorthand && !positional && near != "" && at.col < DERIVE_COL_BASE {
+    tc_add_edit(tc, text_edit_replace(at.file, at.line, at.col, at.line, at.col + label.length() + 1, near + "=" + label, "maybe"))
+  }
+  near
+}
+
+///|
+/// The fix-it of an unknown named argument `label` of `fn_name`: that the
+/// parameter takes no name, or the nearest name when one is close and the names
+/// there are (the first 40), in the order they are declared.
+fn tc_unknown_argument_hint(
+  fn_name : String,
+  label : String,
+  positional : Bool,
+  names : Array[String],
+) -> String {
+  if positional {
+    return "`" + label + "` is positional: pass its value in its place, without `" + label + "=`"
+  }
+  if names.is_empty() {
+    return "`" + fn_name + "` takes no named arguments"
+  }
+  let list = "named arguments of `" + fn_name + "`: " + tc_format_method_sample(names, 40)
+  match find_closest_name(label, names, 2) {
+    Some(best) => "did you mean `" + best + "`? " + list
+    None => list
+  }
+}
+
+///|
+/// The value at `at` is one more than `f` takes by their place: it lacks its name, or is too much.
+fn tc_err_surplus(tc : TypeChecker, at : Span, f : String, params : Array[Param], offset : Int, args : Array[Expr]) -> Unit {
+  let given : Map[String, Bool] = Map([])
+  for a in args { if a is ENamedArg(n, _, _, _) { given.set(n, true) } }
+  let mut places = 0
+  let names : Array[String] = []
+  for k in offset..<params.length() {
+    if params[k].label_kind == 0 { places = places + 1 } else if !given.contains(params[k].name) { names.push(params[k].name) }
+  }
+  tc_err(tc, at, "E_TYPE_MISMATCH", "too many positional arguments in call to `" + f + "`", places.to_string() + " positional arg(s)", "extra positional arg",
+    if names.length() == 0 { "remove it" } else { "remove it, or pass it by name (`name=value`): " + tc_format_method_sample(names, 40) })
+}
+
+///|
+/// The call at `sp` of `f` gives no value to those of its `params` from the `offset`-th on that are
+/// `missing`. Those that its unknown names or its surplus values stand for (`meant`) are told there.
+/// Calls that lack the same are one report: the declaration (`owner`) may be what is wrong.
+fn tc_err_no_value(
+  tc : TypeChecker, sp : Span, f : String, owner : String, params : Array[Param], offset : Int,
+  missing : Array[Bool], meant : Array[String],
+) -> Unit {
+  let lacks : Array[Int] = []
+  for k, gone in missing { if gone && !meant.contains(params[offset + k].name) { lacks.push(offset + k) } }
+  let mut others = 0
+  for name in meant { if name == "" { others = others + 1 } }
+  if lacks.length() <= others { return }
+  for k in lacks {
+    let name = params[k].name
+    tc_err(tc, sp, "E_TYPE_MISMATCH", "missing required argument `" + name + "` in call to `" + f + "`", "argument `" + name + "`", "missing",
+      if params[k].label_kind == 1 { "pass `" + name + "=...`" } else { "provide required argument `" + name + "`" })
+    tc_mend(tc, sp, ["value", if owner == "" { f } else { owner }, name].join(" "))
+  }
+}

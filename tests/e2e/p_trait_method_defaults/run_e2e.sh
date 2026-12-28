@@ -107,7 +107,7 @@ neg_checks() {
   expect_codes impl_default.pion E_TRAIT_METHOD_SIGNATURE:1
   expect_codes impl_label.pion E_TRAIT_METHOD_SIGNATURE:2
   expect_codes trait_into.pion E_TRAIT_METHOD_SIGNATURE:1
-  expect_codes calls.pion E_ARITY_MISMATCH:3 E_TYPE_MISMATCH:11
+  expect_codes calls.pion E_ARITY_MISMATCH:3 E_TYPE_MISMATCH:8
   # Closure parameters take no labels, `?`, defaults or `into` (nested too).
   expect_codes closure_params.pion E_PARSE:5
   # Any trait method default, literal or computed: rejected at the declaration.

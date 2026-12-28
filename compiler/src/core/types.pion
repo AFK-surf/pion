@@ -425,19 +425,7 @@ fn check_field_assign_target(
                   "use a public method on `" + sname + "` instead",
                 )
               } else if !sinfo.field_muts[fi] {
-                tc_err(
-                  tc,
-                  lsp,
-                  "E_TYPE_MISMATCH",
-                  "cannot assign to immutable field `" +
-                  fname +
-                  "` of struct `" +
-                  sname +
-                  "`",
-                  "`mut` field",
-                  "immutable field `" + fname + "`",
-                  "declare the field as `mut " + fname + " : ...`",
-                )
+                tc_err_immutable_field(tc, lsp, sname, fname, "cannot assign to immutable field `" + fname + "` of struct `" + sname + "`")
               }
               let fty = subst_ty(sinfo.field_tys[fi], subst)
               if tc.record_types {
@@ -447,16 +435,7 @@ fn check_field_assign_target(
             }
             fi = fi + 1
           }
-          tc_err(
-            tc,
-            lsp,
-            "E_TYPE_MISMATCH",
-            "struct `" + sname + "` has no field `" + fname + "`",
-            "valid field of `" + sname + "`",
-            fname,
-            "check field name on `" + sname + "`",
-          )
-          tc_member_renamed(tc, sname, fname, tc_member_name_span(tc, lsp))
+          tc_err_no_field(tc, lsp, sname, sinfo, fname)
           TError
         }
       }
@@ -4636,6 +4615,7 @@ struct ImportedDefaultArgScope {
   in_imported_default_arg : Bool
   /// The caller's, while an imported default argument has its own.
   notes : Option[CheckNotes]
+  diags : Int
 }
 
 ///|
@@ -4650,6 +4630,7 @@ fn tc_enter_default_arg_scope(
     in_default_arg_expansion: tc.in_default_arg_expansion,
     in_imported_default_arg: tc.in_imported_default_arg,
     notes: if is_def && is_imported { Some(tc_notes(tc)) } else { None },
+    diags: tc.diagnostics.length(),
   }
   if is_def {
     tc.cur_send_tparams = send_bound_params(arg_env)
@@ -4672,6 +4653,7 @@ fn tc_exit_default_arg_scope(tc : TypeChecker, saved : ImportedDefaultArgScope) 
     resolve_unres_closures(tc)
     tc_settle_holes(tc)
     tc_set_notes(tc, notes)
+    tc_drop_told(tc, saved.diags)
   }
   tc.cur_send_tparams = saved.cur_send_tparams
   tc.in_default_arg_expansion = saved.in_default_arg_expansion
@@ -4817,7 +4799,8 @@ fn type_expr_end_col(te : TypeExpr) -> Int {
   match te {
     TyName(name, args, sp) => {
       if args.length() == 0 {
-        return sp.col + name.length()
+        // `@canon:`: it is written in another way.
+        return if starts_with_str(name, "@") { -1 } else { sp.col + name.length() }
       }
       let mut i = 0
       while i < args.length() {
@@ -4833,7 +4816,7 @@ fn type_expr_end_col(te : TypeExpr) -> Int {
         last_end + 1
       }
     }
-    TyDynTrait(name, sp) => sp.col + 4 + name.length()
+    TyDynTrait(name, sp) => if starts_with_str(name, "@") { -1 } else { sp.col + 4 + name.length() }
     _ => -1
   }
 }
@@ -4866,7 +4849,7 @@ fn expr_end_col(e : Expr) -> Int {
     EChar(s, sp) => sp.col + s.length() + 2
     EByte(s, sp) => sp.col + s.length() + 3
     EUnit(sp) => sp.col + 2
-    EPath(q, m, sp) => sp.col + q.length() + 2 + m.length()
+    EPath(q, m, sp) => if starts_with_str(q, "@") { -1 } else { sp.col + q.length() + 2 + m.length() }
     EDotVariant(vname, args, sp) =>
       if args.length() == 0 {
         sp.col + 1 + vname.length()
@@ -4879,15 +4862,10 @@ fn expr_end_col(e : Expr) -> Int {
       } else {
         -1
       }
-    EUnary(_, inner, sp) | EMove(inner, sp) =>
-      if expr_span(inner).line == sp.line {
+    EUnary(_, inner, sp) | EMove(inner, sp) | EBinary(_, _, inner, sp) =>
+      // An operand with operands of its own may be in parentheses, which are not in the tree.
+      if expr_span(inner).line == sp.line && !(inner is EBinary(_, _, _, _)) {
         expr_end_col(inner)
-      } else {
-        -1
-      }
-    EBinary(_, _, rhs, sp) =>
-      if expr_span(rhs).line == sp.line {
-        expr_end_col(rhs)
       } else {
         -1
       }
@@ -5034,83 +5012,6 @@ fn default_val_for_ty(t : Ty) -> String {
     TArray(_) | TFixedArray(_) | TImmArray(_) => "[]"
     TOption(_) => "None"
     _ => "panic(\"todo\")"
-  }
-}
-
-///|
-fn add_arity_edit(
-  tc : TypeChecker,
-  sp : Span,
-  args : Array[Expr],
-  param_tys : Array[Ty],
-) -> Unit {
-  let want = param_tys.length()
-  if args.length() > want {
-    let last = args[args.length() - 1]
-    let last_sp = expr_span(last)
-    let last_end = expr_end_col(last)
-    if last_end <= 0 {
-      return
-    }
-    if want == 0 {
-      let first_sp = expr_span(args[0])
-      if first_sp.line == last_sp.line {
-        tc_add_edit(tc, TextEdit::{
-          file: sp.file,
-          line: first_sp.line,
-          col: first_sp.col,
-          end_line: last_sp.line,
-          end_col: last_end,
-          replacement: "",
-          applicability: "maybe",
-        })
-      }
-    } else {
-      let prev = args[want - 1]
-      let prev_sp = expr_span(prev)
-      let prev_end = expr_end_col(prev)
-      if prev_sp.line == last_sp.line && prev_end > 0 {
-        tc_add_edit(tc, TextEdit::{
-          file: sp.file,
-          line: prev_sp.line,
-          col: prev_end,
-          end_line: last_sp.line,
-          end_col: last_end,
-          replacement: "",
-          applicability: "maybe",
-        })
-      }
-    }
-  } else if args.length() < want {
-    let sb = StringBuilder()
-    let mut k = args.length()
-    while k < want {
-      if k > args.length() {
-        sb.write_string(", ")
-      }
-      sb.write_string(default_val_for_ty(param_tys[k]))
-      k = k + 1
-    }
-    if args.length() == 0 {
-      if sp.line > 0 && sp.col > 0 {
-        tc_add_edit(tc, text_edit_insert_maybe(sp, 1, sb.to_string()))
-      }
-    } else {
-      let last = args[args.length() - 1]
-      let last_sp = expr_span(last)
-      let last_end = expr_end_col(last)
-      if last_end > 0 {
-        tc_add_edit(tc, TextEdit::{
-          file: sp.file,
-          line: last_sp.line,
-          col: last_end,
-          end_line: last_sp.line,
-          end_col: last_end,
-          replacement: ", " + sb.to_string(),
-          applicability: "maybe",
-        })
-      }
-    }
   }
 }
 
@@ -5376,17 +5277,7 @@ fn add_missing_impl_edit(
         }
         let last_i = tc.diagnostics.length() - 1
         let d = tc.diagnostics[last_i]
-        tc.diagnostics[last_i] = Diagnostic::{
-          file: d.file,
-          line: d.line,
-          col: d.col,
-          code: d.code,
-          message: d.message,
-          expected: d.expected,
-          found: d.found,
-          fixit: d.fixit + import_hint,
-          edits: d.edits,
-        }
+        tc.diagnostics[last_i] = Diagnostic::{ ..d, fixit: d.fixit + import_hint }
       }
       return
     }
@@ -9672,6 +9563,7 @@ fn check_method_call(
         let slots = tc_method_params4(params, recv_ty, TInt, TInt, TInt)
         let filled : Array[Bool] = [false, false, false, false]
         let slot_names : Array[String] = ["dst", "len", "src_offset", "dst_offset"]
+        let mut misnamed = false
         let mut pos_idx = 0
         let mut ai = 0
         while ai < args.length() {
@@ -9688,6 +9580,8 @@ fn check_method_call(
                   label,
                   "call `src.blit_to(dst, len=n, src_offset=0, dst_offset=0)`",
                 )
+                // It may be the one that is missing.
+                misnamed = true
                 let _ = check_expr(tc, env, inner, None)
               } else {
                 if filled[slot] {
@@ -9783,7 +9677,7 @@ fn check_method_call(
           }
           ai = ai + 1
         }
-        if !filled[0] {
+        if !filled[0] && !misnamed {
           tc_err(
             tc,
             sp,
@@ -9794,7 +9688,7 @@ fn check_method_call(
             "call `src.blit_to(dst, len=n)`",
           )
         }
-        if !filled[1] {
+        if !filled[1] && !misnamed {
           tc_err(
             tc,
             sp,
@@ -10299,6 +10193,7 @@ fn check_method_call(
       let key = sname + "::" + method_name
       match tc.methods.get(key) {
         Some(minfo) => {
+          if method_is_static(minfo, recv_ty) { return tc_err_static_method(tc, env, sp, obj, recv_ty, minfo, method_name, args) }
           if minfo.decl.is_unsafe {
             tc_require_unsafe(tc, env, sp, "unsafe_call", key)
           }
@@ -10313,28 +10208,10 @@ fn check_method_call(
           }
           let use_named = fn_need_named_resolution(minfo.last_named_or_default_idx >= 1, args)
           if !use_named && minfo.decl.type_params.length() == 0 && sargs.length() == 0 {
-            let want_args = if minfo.param_tys.length() > 0 {
-              minfo.param_tys.length() - 1
-            } else {
-              0
+            let mark = tc.diagnostics.length()
+            let mut i = if takes_args(minfo.param_tys, 1, args) { 0 } else {
+              tc_err_arity(tc, env, sp, "method `" + key + "`", key, minfo.decl.params, minfo.param_tys, args, offset=1, dot=true)
             }
-            if args.length() != want_args {
-              tc_err(
-                tc,
-                sp,
-                "E_TYPE_MISMATCH",
-                "method `" +
-                key +
-                "` expects " +
-                want_args.to_string() +
-                " argument(s), found " +
-                args.length().to_string(),
-                want_args.to_string() + " args",
-                args.length().to_string() + " args",
-                "pass " + want_args.to_string() + " argument(s)",
-              )
-            }
-            let mut i = 0
             while i < args.length() {
               let p_idx = i + 1
               let p_is_into = param_is_into_at(minfo.decl.params, p_idx)
@@ -10384,6 +10261,7 @@ fn check_method_call(
               }
               i = i + 1
             }
+            tc_args_swapped(tc, mark, args)
             if minfo.param_tys.length() > 0 {
               let self_pty = minfo.param_tys[0]
               if !ty_compat(self_pty, recv_ty) ||
@@ -10468,28 +10346,9 @@ fn check_method_call(
             default_flags = res.from_default
             raw_indices = res.raw_idx
             opt_wrapped_flags = res.opt_wrapped
-          } else {
-            let want_args = if minfo.param_tys.length() > 0 {
-              minfo.param_tys.length() - 1
-            } else {
-              0
-            }
-            if args.length() != want_args {
-              tc_err(
-                tc,
-                sp,
-                "E_TYPE_MISMATCH",
-                "method `" +
-                key +
-                "` expects " +
-                want_args.to_string() +
-                " argument(s), found " +
-                args.length().to_string(),
-                want_args.to_string() + " args",
-                args.length().to_string() + " args",
-                "pass " + want_args.to_string() + " argument(s)",
-              )
-            }
+          } else if !takes_args(minfo.param_tys, 1, args) {
+            ignore(tc_err_arity(tc, env, sp, "method `" + key + "`", key, minfo.decl.params, minfo.param_tys, args, offset=1, dot=true))
+            resolved_args = []
           }
           let fnval_exp : Array[String] = []
           let defer_flags : Array[Bool] = []
@@ -10949,6 +10808,7 @@ fn check_method_call(
               )
             }
           }
+          tc_args_swapped(tc, call_diag_mark, args)
           tc_check_type_bounds(tc, env, minfo.decl, subst, sp)
           rm_set(tc.resolved_method_calls, sp, RM_TAG_BARE, sname + "::" + method_name)
           let mdiverges = fn_statically_diverges(minfo)
@@ -11059,25 +10919,10 @@ fn check_method_call(
                   let fty = subst_ty(raw_fty, subst)
                   match fty {
                     TFn(ptys, rty) => {
-                      if args.length() != ptys.length() {
-                        tc_err(
-                          tc,
-                          sp,
-                          "E_TYPE_MISMATCH",
-                          "field `" +
-                          sname +
-                          "." +
-                          method_name +
-                          "` expects " +
-                          ptys.length().to_string() +
-                          " argument(s), found " +
-                          args.length().to_string(),
-                          ptys.length().to_string() + " args",
-                          args.length().to_string() + " args",
-                          "pass " + ptys.length().to_string() + " argument(s)",
-                        )
+                      let mark = tc.diagnostics.length()
+                      let mut ai = if args.length() == ptys.length() { 0 } else {
+                        tc_err_arity(tc, env, sp, "field `" + sname + "." + method_name + "`", sname + "." + method_name, [], ptys, args, dot=true)
                       }
-                      let mut ai = 0
                       while ai < args.length() {
                         let exp_p : Option[Ty] = if ai < ptys.length() {
                           Some(ptys[ai])
@@ -11098,6 +10943,7 @@ fn check_method_call(
                         }
                         ai = ai + 1
                       }
+                      tc_args_swapped(tc, mark, args)
                       match rty {
                         TNever => tc_mark_never_call(tc, sp)
                         _ => ()
@@ -11208,6 +11054,7 @@ fn check_method_call(
     }
     return TError
   }
+  if tc_method_lost(tc, method_name) || recv_ty is TParam(tp) && tc_bound_lost(tc, env, tp) { return TError }
   let (fixit, auto_repl, auto_app) = tc_unknown_method_hint(tc, recv_ty, method_name)
   tc_err(
     tc,
@@ -11230,6 +11077,9 @@ fn check_method_call(
       applicability: auto_app,
     })
   }
+  // A type parameter is one function's.
+  let owner = (if recv_ty is TParam(_) { tc.decl_diags.to_string() + " " } else { "" }) + ty_base_name(recv_ty)
+  tc_mend(tc, msp, "method " + owner + "::" + method_name)
   if tc.record_types {
     qt_record_call(tc, env, sp, "EMethodCall", "", "unresolved", [], [], TError)
   }
