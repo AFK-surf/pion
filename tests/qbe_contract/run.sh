@@ -1890,6 +1890,186 @@ int main(void) {
 run_oracle(fixture, 'sx-')
 print('[PASS] signed index execution oracle')
 
+# Zero-extended compares, indexed addressing and cold ABI copies (uxtw).
+fixture = Path(sys.argv[4]).with_name('arm64_unsigned_idx.ssa')
+for target, triple in triples.items():
+    cmd = [sys.argv[3], '-K', '-t', target]
+    asm, obj = (tmp / ('ux-'+target+suffix) for suffix in ('.s', '.o'))
+    for flags, path in [([], asm), (['--obj'], obj)]:
+        subprocess.run(cmd + flags + ['-o', str(path), str(fixture)], check=True)
+    bodies = dict(re.findall(r'^_?ux_(\w+):\n(.*?)^/\* end function', asm.read_text(), re.M | re.S))
+    for name in ('left', 'right', 'twice', 'sgt', 'select', 'bounds_ret', 'cinc', 'both_ux_ux'):
+        assert re.search(r'\bcmp\s+x\d+, w\d+, uxtw\b', bodies[name]), (target, name, bodies[name])
+    assert re.search(r'\bcmp\s+x\d+, w\d+, sxtw\b', bodies['both_sx_ux']), (target, bodies['both_sx_ux'])
+    assert 'uxtw' not in bodies['both_sx_ux'], (target, bodies['both_sx_ux'])
+    for name in ('ldrb', 'ldrb_comm', 'ldrb_shl0', 'ldrsb_l', 'ldrsb_w', 'strb'):
+        assert re.search(r'\[x\d+, w\d+, uxtw\]', bodies[name]), (target, name, bodies[name])
+    for name in ('ldrh', 'ldrsh_l', 'ldrsh_w', 'strh'):
+        assert re.search(r'\[x\d+, w\d+, uxtw #1\]', bodies[name]), (target, name, bodies[name])
+    for name in ('bounds_ret', 'ldrw', 'ldrsw', 'ldrs', 'strw', 'strs', 'loop'):
+        assert re.search(r'\[x\d+, w\d+, uxtw #2\]', bodies[name]), (target, name, bodies[name])
+    for name in ('ldrl', 'ldrd', 'strl', 'strd'):
+        assert re.search(r'\[x\d+, w\d+, uxtw #3\]', bodies[name]), (target, name, bodies[name])
+    for name in ('bounds', 'keep', 'same', 'imm', 'mismatch', 'sub', 'sub_shl',
+                 'nonkw_cmp', 'nonkw_addr', 'shl_bad', 'multi_byte'):
+        assert 'uxtw' not in bodies[name], (target, name, bodies[name])
+    assert 'sxtw' not in bodies['left'], (target, bodies['left'])
+    trace = subprocess.run(cmd + ['-d', 'I', str(fixture)], capture_output=True, text=True, check=True).stderr
+    ir = dict(re.findall(r'> After instruction selection:\s+function \$ux_(\w+)\(\) \{(.*?)\}', trace, re.S))
+    assert 'extuw' not in ir['bounds_ret'] and 'shl' not in ir['bounds_ret'], ir['bounds_ret']
+    hot, cold = ir['bounds'].split('\n@panic\n')
+    assert hot.count('extuw') == 1 and 'extuw' not in cold, ir['bounds']
+    hot, cold = ir['keep'].split('\n@panic\n')
+    assert 'extuw' in hot and 'extuw' not in cold, ir['keep']
+    for name in ('imm', 'mismatch'):
+        hot, cold = ir[name].split('\n@panic\n')
+        assert hot.count('extuw') == 1 and 'extuw' not in cold, ir[name]
+    assert ir['same'].count('extuw') == 1, ir['same']
+    assert 'extuw' not in ir['loop'] and 'shl' not in ir['loop'], ir['loop']
+    if clang:
+        ref = tmp / 'ux-ref.o'
+        subprocess.run([clang, '--target='+triple, '-c', str(asm), '-o', str(ref)], check=True)
+        assert code(obj) == code(ref), (target, 'unsigned index text/object mismatch')
+    print('[PASS]', target, 'unsigned index', len(code(obj)), 'bytes, assembler:', clang or 'SKIPPED')
+
+src.write_text(r'''
+#include <stdint.h>
+#include <setjmp.h>
+#include <stdlib.h>
+extern int ux_left(uint32_t, int64_t), ux_right(uint32_t, uint64_t), ux_twice(uint32_t);
+extern int ux_sgt(uint32_t, int64_t), ux_select(uint32_t, uint64_t, int, int);
+extern int ux_bounds(uint32_t, uint64_t, int *), ux_bounds_ret(uint32_t, uint64_t, int *), ux_cinc(uint32_t, uint64_t, int);
+extern int ux_ldrb(uint32_t, uint8_t *, int), ux_ldrb_comm(uint32_t, uint8_t *, int);
+extern int ux_ldrb_shl0(uint32_t, uint8_t *, int);
+extern int64_t ux_ldrsb_l(uint32_t, int8_t *);
+extern int ux_ldrsb_w(uint32_t, int8_t *);
+extern int ux_ldrh(uint32_t, uint16_t *);
+extern int64_t ux_ldrsh_l(uint32_t, int16_t *);
+extern int ux_ldrsh_w(uint32_t, int16_t *);
+extern int ux_ldrw(uint32_t, uint32_t *, int);
+extern int64_t ux_ldrsw(uint32_t, int32_t *);
+extern int64_t ux_ldrl(uint32_t, uint64_t *);
+extern float ux_ldrs(uint32_t, float *);
+extern double ux_ldrd(uint32_t, double *);
+extern void ux_strb(uint32_t, uint8_t *, int);
+extern void ux_strh(uint32_t, uint16_t *, int);
+extern void ux_strw(uint32_t, uint32_t *, int);
+extern void ux_strl(uint32_t, uint64_t *, int64_t);
+extern void ux_strs(uint32_t, float *, float);
+extern void ux_strd(uint32_t, double *, double);
+extern int64_t ux_keep(uint32_t, uint64_t);
+extern int ux_loop(uint32_t, int *, int), ux_same(uint32_t, int);
+extern int ux_both_sx_ux(int, uint32_t), ux_both_ux_ux(uint32_t, uint32_t);
+extern int ux_imm(uint32_t), ux_mismatch(uint32_t, uint8_t *, int);
+extern int ux_sub(uint32_t, uint8_t *), ux_sub_shl(uint32_t, int *);
+extern int ux_nonkw_cmp(uint64_t, int64_t), ux_nonkw_addr(uint64_t, int *);
+extern int64_t ux_shl_bad(uint32_t, int64_t *);
+extern int ux_multi_byte(uint32_t, uint8_t *, uint8_t **);
+static jmp_buf env;
+void ux_panic(uint64_t i, uint64_t len, uint64_t again) {
+    if (i != 0x80000000ULL || len != 3 || again != i) abort();
+    longjmp(env, 1);
+}
+int main(void) {
+    uint64_t vals[] = {
+        0ULL, 1ULL, 0x7fffffffULL, 0x80000000ULL, 0xffffffffULL,
+        0xdeadbeef80000000ULL, 0x12345678ffffffffULL, 0xffffffff00000001ULL
+    };
+    int64_t refs[] = {-1LL, 0LL, 1234567LL, 0x7fffffffLL, 0x80000000LL, 0xffffffffLL, -0x80000000LL};
+    int (*volatile f_left)(uint64_t, int64_t) = (int (*)(uint64_t, int64_t))(void *)ux_left;
+    int (*volatile f_right)(uint64_t, uint64_t) = (int (*)(uint64_t, uint64_t))(void *)ux_right;
+    int (*volatile f_twice)(uint64_t) = (int (*)(uint64_t))(void *)ux_twice;
+    int (*volatile f_sgt)(uint64_t, int64_t) = (int (*)(uint64_t, int64_t))(void *)ux_sgt;
+    int (*volatile f_sel)(uint64_t, uint64_t, int, int) = (int (*)(uint64_t, uint64_t, int, int))(void *)ux_select;
+    int (*volatile f_cinc)(uint64_t, uint64_t, int) = (int (*)(uint64_t, uint64_t, int))(void *)ux_cinc;
+    int (*volatile f_bux)(uint64_t, uint64_t) = (int (*)(uint64_t, uint64_t))(void *)ux_both_ux_ux;
+    for (int j=0; j<8; ++j) {
+        uint64_t raw = vals[j], u = (uint32_t)raw;
+        int64_t su = (int64_t)u;
+        if (f_twice(raw) != (1234567LL < su)) return 1;
+        for (int k=0; k<7; ++k) {
+            int64_t x = refs[k];
+            if (f_left(raw, x) != (su < x)) return 2;
+            if (f_sgt(raw, x) != (su > x)) return 3;
+            if (f_right(raw, (uint64_t)x) != ((uint64_t)x < u)) return 4;
+            if (f_sel(raw, (uint64_t)x, 17, 23) != (u < (uint64_t)x ? 17 : 23)) return 5;
+            if (f_cinc(raw, (uint64_t)x, 40) != (40 + (u < (uint64_t)x))) return 6;
+        }
+        if (f_bux(raw, 0xdeadbeef00000001ULL) != (u < 1ULL)) return 7;
+    }
+    if (ux_both_sx_ux(-1, 0xffffffffu) != 1 || ux_both_sx_ux(1, 0x80000000u) != 1) return 8;
+    if (ux_both_sx_ux(0, 0u) != 0) return 9;
+
+    /* Test high-bit index 0x80000000 with dirty upper 32 bits against adjusted base pointers. */
+    uint64_t hi = 0xdeadbeef80000000ULL;
+    uint64_t idx = 0x80000000ULL;
+    uint8_t bbuf[4] = {0x11, 0xfe, 0x33, 0x44};
+    uint16_t hbuf[4] = {0x1234, 0xfe02, 0x5678, 0x9abc};
+    uint32_t wbuf[4] = {0x11223344u, 0xfedcba98u, 0x55667788u, 0x99aabbccu};
+    uint64_t lbuf[4] = {0x0102030405060708ULL, 0xf1f2f3f4f5f6f7f8ULL, 2ULL, 3ULL};
+    float sbuf[4] = {1.5f, -2.25f, 3.0f, 4.0f};
+    double dbuf[4] = {1.25, -3.5, 6.75, 8.0};
+
+    uintptr_t bp = (uintptr_t)&bbuf[1] - idx * 1;
+    uintptr_t hp = (uintptr_t)&hbuf[1] - idx * 2;
+    uintptr_t wp = (uintptr_t)&wbuf[1] - idx * 4;
+    uintptr_t lp = (uintptr_t)&lbuf[1] - idx * 8;
+    uintptr_t sp = (uintptr_t)&sbuf[1] - idx * 4;
+    uintptr_t dp = (uintptr_t)&dbuf[1] - idx * 8;
+
+    int (*volatile f_ldrb)(uint64_t, uintptr_t, int) = (int (*)(uint64_t, uintptr_t, int))(void *)ux_ldrb;
+    int (*volatile f_ldrbc)(uint64_t, uintptr_t, int) = (int (*)(uint64_t, uintptr_t, int))(void *)ux_ldrb_comm;
+    int (*volatile f_ldrb0)(uint64_t, uintptr_t, int) = (int (*)(uint64_t, uintptr_t, int))(void *)ux_ldrb_shl0;
+    int64_t (*volatile f_ldsbl)(uint64_t, uintptr_t) = (int64_t (*)(uint64_t, uintptr_t))(void *)ux_ldrsb_l;
+    int (*volatile f_ldsbw)(uint64_t, uintptr_t) = (int (*)(uint64_t, uintptr_t))(void *)ux_ldrsb_w;
+    int (*volatile f_ldrh)(uint64_t, uintptr_t) = (int (*)(uint64_t, uintptr_t))(void *)ux_ldrh;
+    int64_t (*volatile f_ldshl)(uint64_t, uintptr_t) = (int64_t (*)(uint64_t, uintptr_t))(void *)ux_ldrsh_l;
+    int (*volatile f_ldshw)(uint64_t, uintptr_t) = (int (*)(uint64_t, uintptr_t))(void *)ux_ldrsh_w;
+    int (*volatile f_ldrw)(uint64_t, uintptr_t, int) = (int (*)(uint64_t, uintptr_t, int))(void *)ux_ldrw;
+    int64_t (*volatile f_ldrsw)(uint64_t, uintptr_t) = (int64_t (*)(uint64_t, uintptr_t))(void *)ux_ldrsw;
+    int64_t (*volatile f_ldrl)(uint64_t, uintptr_t) = (int64_t (*)(uint64_t, uintptr_t))(void *)ux_ldrl;
+    float (*volatile f_ldrs)(uint64_t, uintptr_t) = (float (*)(uint64_t, uintptr_t))(void *)ux_ldrs;
+    double (*volatile f_ldrd)(uint64_t, uintptr_t) = (double (*)(uint64_t, uintptr_t))(void *)ux_ldrd;
+    void (*volatile f_strb)(uint64_t, uintptr_t, int) = (void (*)(uint64_t, uintptr_t, int))(void *)ux_strb;
+    void (*volatile f_strh)(uint64_t, uintptr_t, int) = (void (*)(uint64_t, uintptr_t, int))(void *)ux_strh;
+    void (*volatile f_strw)(uint64_t, uintptr_t, int) = (void (*)(uint64_t, uintptr_t, int))(void *)ux_strw;
+    void (*volatile f_strl)(uint64_t, uintptr_t, int64_t) = (void (*)(uint64_t, uintptr_t, int64_t))(void *)ux_strl;
+    void (*volatile f_strs)(uint64_t, uintptr_t, float) = (void (*)(uint64_t, uintptr_t, float))(void *)ux_strs;
+    void (*volatile f_strd)(uint64_t, uintptr_t, double) = (void (*)(uint64_t, uintptr_t, double))(void *)ux_strd;
+
+    if (f_ldrb(hi, bp, 1) != 0xfe || f_ldrbc(hi, bp, 1) != 0xfe || f_ldrb0(hi, bp, 1) != 0xfe) return 10;
+    if (f_ldsbl(hi, bp) != -2LL || f_ldsbw(hi, bp) != -2) return 11;
+    if (f_ldrh(hi, hp) != 0xfe02 || f_ldshl(hi, hp) != -510LL || f_ldshw(hi, hp) != -510) return 12;
+    if ((uint32_t)f_ldrw(hi, wp, 1) != 0xfedcba98u || f_ldrsw(hi, wp) != (int64_t)(int32_t)0xfedcba98u) return 13;
+    if ((uint64_t)f_ldrl(hi, lp) != 0xf1f2f3f4f5f6f7f8ULL) return 14;
+    if (f_ldrs(hi, sp) != -2.25f || f_ldrd(hi, dp) != -3.5) return 15;
+
+    f_strb(hi, bp, 0x7a); if (bbuf[1] != 0x7a) return 16;
+    f_strh(hi, hp, 0x4321); if (hbuf[1] != 0x4321) return 17;
+    f_strw(hi, wp, 0x13579bdf); if (wbuf[1] != 0x13579bdfu) return 18;
+    f_strl(hi, lp, 0x0f1e2d3c4b5a6978LL); if (lbuf[1] != 0x0f1e2d3c4b5a6978ULL) return 19;
+    f_strs(hi, sp, 7.25f); if (sbuf[1] != 7.25f) return 20;
+    f_strd(hi, dp, -9.75); if (dbuf[1] != -9.75) return 21;
+
+    int a[] = {11, 22, 33};
+    if (ux_bounds(2, 3, a) != 33 || ux_bounds_ret(2, 3, a) != 33 || ux_bounds_ret(0x80000000u, 3, a) != -1 || ux_keep(1, 3) != 2) return 22;
+    if (ux_loop(2, a, 3) != 33 || ux_same(0x80000000u, 1) || !ux_imm(9)) return 23;
+    if (ux_mismatch(0, bbuf, 1) != 0x11) return 24;
+    if (ux_sub(1, bbuf + 2) != 0x7a || ux_sub_shl(1, a + 2) != 22) return 25;
+    if (ux_nonkw_cmp(0x80000000ULL, 0x80000001LL) != 1 || ux_nonkw_addr(1, a) != 22) return 26;
+    if (ux_shl_bad(1, (int64_t *)lbuf) != (int64_t)lbuf[2]) return 27;
+    uint8_t *outp = 0;
+    if (ux_multi_byte(2, bbuf, &outp) != 0x33 || outp != &bbuf[2]) return 28;
+    if (!setjmp(env)) { ux_bounds(0x80000000u, 3, a); return 29; }
+    return 0;
+}
+''')
+run_oracle(fixture, 'ux-')
+if platform.system() == 'Darwin' and platform.machine().lower() in ('arm64', 'aarch64'):
+    subprocess.run([sys.argv[2], str(src), str(tmp / 'ux-arm64_apple.s'), '-o', str(exe)], check=True)
+    subprocess.run([str(exe)], check=True)
+print('[PASS] unsigned index execution oracle (obj + asm)')
+
 # Force either successor to fall through by putting hlt on the other edge.
 fixture = tmp / 'sign.ssa'
 functions, checks, expected = [], [], {}

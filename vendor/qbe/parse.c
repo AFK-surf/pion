@@ -1826,6 +1826,7 @@ printfn(Fn *fn, FILE *f)
 				case Oxcmp:
 				case Oacmp:
 				case Oacmpsx:
+				case Oacmpux:
 				case Oacmn:
 				case Oafcmp:
 				case Oxtest:

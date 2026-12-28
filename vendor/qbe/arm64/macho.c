@@ -1113,12 +1113,17 @@ me_emit_mem(uint32_t imm_base_op, uint32_t reg_base_op, uint32_t rt, int sz, Ref
 			emit_u32(imm_base_op | (imm12 << 10) | (rn << 5) | rt);
 		} else {
 			int sxtw = m->scale < 0;
-			int sc = sxtw ? -m->scale : m->scale;
+			int uxtw = m->scale > A64_SCALE_UXTW;
+			int sc = sxtw ? -m->scale : (uxtw ? m->scale - A64_SCALE_UXTW : m->scale);
 			uint32_t rm = greg(m->index.val);
+			assert(!(sxtw && uxtw));
+			assert(sc == 1 || sc == 2 || sc == 4 || sc == 8);
 			uint32_t S = (sc > 1) ? 1u : 0u;
 			uint32_t op = reg_base_op;
 			if (sxtw)
 				op = (op & ~(7u << 13)) | (6u << 13);
+			else if (uxtw)
+				op = (op & ~(7u << 13)) | (2u << 13);
 			emit_u32(op | (rm << 16) | (S << 12) | (rn << 5) | rt);
 		}
 		break;
@@ -1555,6 +1560,9 @@ me_emitins(Ins *i, ME *e)
 
 	case Oacmpsx:
 		emit_u32(0xeb20c01fu | (greg(i->arg[1].val) << 16) | (greg(i->arg[0].val) << 5));
+		break;
+	case Oacmpux:
+		emit_u32(0xeb20401fu | (greg(i->arg[1].val) << 16) | (greg(i->arg[0].val) << 5));
 		break;
 	case Oacmp:
 	case Oacmn: {
@@ -2672,7 +2680,7 @@ arm64_macho_fn1(Fn *fn, int far, uint64_t *gpr_out, uchar *tbzp, const TailPlan 
 				if (is_inc1) {
 					Ins *i1 = i + 1;
 					Ins *i2 = i + 2;
-					if ((i1->op == Oacmp || i1->op == Oacmpsx || i1->op == Oacmn || i1->op == Oatst || i1->op == Oafcmp)
+					if ((i1->op == Oacmp || i1->op == Oacmpsx || i1->op == Oacmpux || i1->op == Oacmn || i1->op == Oatst || i1->op == Oafcmp)
 					&& !req(i1->arg[0], i->to) && !req(i1->arg[1], i->to)
 					&& isxsel(i2->op) && i2->cls == i->cls && req(i2->to, ra)
 					&& arm64_reg_dead_after(fn, i2 + 1, &b->ins[b->nins], i->to, live_out)) {
