@@ -4160,10 +4160,17 @@ fn wasm_parse_ssa(ssa : String) -> WasmModuleParsed {
 
 ///|
 /// Defines each blob of `blobs` (compile-time builtin bytes by data symbol,
-/// passed in by the driver) that a live data item refers to and no unit
-/// defines, as one raw item (`kind "x"`, `raw` = `#` + the bytes + NUL, so no
-/// symbol scan ever reads it as a `$` reference).
-fn wasm_add_embed_blobs(datas : Array[WasmDataDef], blobs : Map[String, String]) -> Unit {
+/// passed in by the driver) that a live data item or live function body
+/// refers to and no unit defines, as one raw item (`kind "x"`, `raw` = `#` +
+/// the bytes + NUL, so no symbol scan ever reads it as a `$` reference).
+fn wasm_add_embed_blobs(
+  datas : Array[WasmDataDef],
+  blobs : Map[String, String],
+  units : Array[String],
+  f_unit : Array[Int],
+  f_ba : Array[Int],
+  f_bb : Array[Int],
+) -> Unit {
   if blobs.length() == 0 {
     return
   }
@@ -4173,6 +4180,22 @@ fn wasm_add_embed_blobs(datas : Array[WasmDataDef], blobs : Map[String, String])
     defined.set(datas[di].name, true)
     di = di + 1
   }
+  let add_if_blob = fn(sym : String) -> Unit {
+    if !defined.contains(sym) {
+      match blobs.get(sym) {
+        Some(bytes) => {
+          defined.set(sym, true)
+          datas.push(WasmDataDef::{
+            name: sym,
+            align: 8,
+            items: [WasmDataItem::{ kind: "x", raw: "#" + bytes + "\u{0}" }],
+            addr: 0,
+          })
+        }
+        None => ()
+      }
+    }
+  }
   let n = datas.length()
   di = 0
   while di < n {
@@ -4181,24 +4204,50 @@ fn wasm_add_embed_blobs(datas : Array[WasmDataDef], blobs : Map[String, String])
     while ii < items.length() {
       let r = items[ii].raw
       if items[ii].kind == "l" && r.length() > 1 && r.code_unit_at(0) == 36 {
-        let sym = wasm_trim(slice_str(r, 1, r.length()))
-        match blobs.get(sym) {
-          Some(bytes) =>
-            if !defined.contains(sym) {
-              defined.set(sym, true)
-              datas.push(WasmDataDef::{
-                name: sym,
-                align: 8,
-                items: [WasmDataItem::{ kind: "x", raw: "#" + bytes + "\u{0}" }],
-                addr: 0,
-              })
-            }
-          None => ()
-        }
+        let sym = wasm_extract_sym_name(r)
+        if sym.length() > 0 { add_if_blob(sym) }
       }
       ii = ii + 1
     }
     di = di + 1
+  }
+  let mut fi = 0
+  while fi < f_unit.length() {
+    let ssa = units[f_unit[fi]]
+    let mut i = f_ba[fi]
+    let to = f_bb[fi]
+    while i < to {
+      let c = ssa.code_unit_at(i)
+      if c == 36 {
+        let mut j = i + 1
+        while j < to {
+          let ch = ssa.code_unit_at(j)
+          if (ch >= 97 && ch <= 122) || (ch >= 48 && ch <= 57) || ch == 95 ||
+            (ch >= 65 && ch <= 90) || ch == 46 || ch == 36 {
+            j = j + 1
+          } else {
+            break
+          }
+        }
+        if j > i + 1 {
+          let sym = slice_str(ssa, i + 1, j)
+          if sym.starts_with("pion_embed_") { add_if_blob(sym) }
+        }
+        i = j
+      } else if c == 34 {
+        i = i + 1
+        while i < to {
+          let sc = ssa.code_unit_at(i)
+          if sc == 92 { i = i + 2 } else if sc == 34 { i = i + 1; break } else { i = i + 1 }
+        }
+      } else if c == 35 {
+        i = i + 1
+        while i < to && ssa.code_unit_at(i) != 10 { i = i + 1 }
+      } else {
+        i = i + 1
+      }
+    }
+    fi = fi + 1
   }
 }
 
@@ -6013,6 +6062,8 @@ fn wasm_emit_operand(
             let sm = wasm_try_parse_slot_drop_mask(sym)
             if sm != 0L {
               addr = sm
+            } else if sym.starts_with("pion_embed_") {
+              panic("ICE: unresolved embed blob symbol $" + sym)
             }
           }
         }

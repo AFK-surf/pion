@@ -24318,9 +24318,11 @@ test "static table headers: native reads use local definitions only" {
     assert_true(fallback.contains("$pion_const_" + name), fallback)
   }
   let wasm = t_w1_fn(t_w1_ssa(src, true, "wasm32"), "read")
-  for name in ["ints", "raw", "ascii", "utf"] {
-    assert_true(wasm.contains("$pion_const_" + name), wasm)
+  assert_true(wasm.contains("$pion_const_ints") && wasm.contains("w_arr_get4"), wasm)
+  for name in ["raw", "ascii", "utf"] {
+    assert_true(!wasm.contains("$pion_const_" + name), wasm)
   }
+  assert_true(wasm.contains("_words") && wasm.contains("_hdr, 32") && wasm.contains(", 5"), wasm)
   let other = "pub fn sibling(i : Int) -> Int { ints[i] + raw[i].to_int() }"
   let prep = match cli_prepare_qbe_units("tables", ["a.pion", "b.pion"], [src, other]) {
     Ok(p) => p
@@ -24336,6 +24338,53 @@ test "static table headers: native reads use local definitions only" {
   let ssa = emit_qbe_package_multi(app.pkg, app.tc, true, false, ["tab"]).ssa
   let run = j2_extract_fn(ssa, "export function w $pion_pkg_app_fn_run(")
   assert_true(run.contains("$pion_pkg_tab_const_ints") && !run.contains("$pion_pkg_app_const_ints"), ssa)
+}
+
+///|
+test "static table headers: wasm32 lowers embed blobs directly and injects code refs" {
+  let src =
+    #|let b4095 : ImmBytes = include_bytes("b4095.bin")
+    #|let b4096 : ImmBytes = include_bytes("b4096.bin")
+    #|let txt : String = include_str("t.txt")
+    #|pub fn read_inline() -> Int { b4095[4094].to_int() + txt.code_unit_at(0) }
+    #|pub fn read_blob() -> Int { b4096[4095].to_int() }
+  let cr = check_source_files_full("ebce", ["ebce.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let sb = StringBuilder()
+  let mut k = 0
+  while k < 4096 { sb.write_string("a"); k = k + 1 }
+  let s4096 = sb.to_string()
+  let s4095 = s4096.slice(0, 4095)
+  let vals : Map[String, EmbedVal] = Map([])
+  for r in cr.tc.embed_reqs {
+    let v = if r.kind == EMBED_KIND_STR {
+      EmbedVal::{ kind: r.kind, present: true, text: "hi", sha: "", len: 2 }
+    } else if r.arg == "b4095.bin" {
+      EmbedVal::{ kind: r.kind, present: true, text: s4095, sha: "01", len: 4095 }
+    } else {
+      EmbedVal::{ kind: r.kind, present: true, text: s4096, sha: "02", len: 4096 }
+    }
+    vals.set(embed_span_key(r.span), v)
+  }
+  let emit = fn(target_wasm : Bool, target : String, inline_blobs : Bool) -> String {
+    emit_qbe_package_multi_entry_target_opts_syms(
+      cr.pkg, cr.tc, true, true, [], target_wasm, target, "main", false, 0, false,
+      embed=EmbedTable::{ vals, inline_blobs },
+    ).ssa
+  }
+  let w_blob = emit(true, "wasm32", false)
+  let w_inl_fn = t_w1_fn(w_blob, "read_inline")
+  assert_true(!w_inl_fn.contains("$pion_const_") && !w_inl_fn.contains("bytes_oob") && w_inl_fn.contains("_words") && w_inl_fn.contains("_hdr, 32"), w_inl_fn)
+  let w_blob_fn = t_w1_fn(w_blob, "read_blob")
+  assert_true(!w_blob_fn.contains("$pion_const_b4096") && !w_blob_fn.contains("bytes_oob") && w_blob_fn.contains("$pion_embed_02"), w_blob_fn)
+  let n_blob_fn = t_w1_fn(emit(false, "amd64_sysv", false), "read_blob")
+  assert_true(!n_blob_fn.contains("$pion_const_b4096") && n_blob_fn.contains("$pion_embed_02"), n_blob_fn)
+  // Direct code-only blob injection ignores string literals and comments.
+  let datas : Array[WasmDataDef] = []
+  let blobs : Map[String, String] = Map([("pion_embed_02", "ok"), ("pion_embed_03", "no"), ("pion_embed_04", "no")])
+  let fn_ssa = " %a =l add $pion_embed_02, 1\n # $pion_embed_04\n %s =l copy \"$pion_embed_03\"\n"
+  wasm_add_embed_blobs(datas, blobs, [fn_ssa], [0], [0], [fn_ssa.length()])
+  assert_true(datas.length() == 1 && datas[0].name == "pion_embed_02", "expected only pion_embed_02")
 }
 
 ///|
