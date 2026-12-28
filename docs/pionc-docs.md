@@ -343,7 +343,7 @@ Check registry before writing parsers/codecs.
 
 ### cache | - | §6 | pionc cache
 CAS: `$PION_CACHE_DIR`. Deps: `$PION_DEP_CACHE_DIR` or `$PION_GIT_CACHE_DIR`/`$PION_REGISTRY_CACHE_DIR`. Remote CAS: `$PION_REMOTE_CAS_URL` (`*_TOKEN`, `*_READONLY=1`, `*_TIMEOUT_MS`; off on `--offline`).
-CI: `KEY=$(pionc cache key --slot linux --locks pion.lock)`, restore via `cache key --json` -> `restore_prefix`. Save after `pionc cache pack-ci --locks pion.lock [--drop-testbin] [--drop-testmeta] [--drop-testres] [--drop-reachfp] [--drop-bin] [--used-since <restore time>] [--max-mb N]`.
+CI: `KEY=$(pionc cache key --slot linux --locks pion.lock)`, restore via `cache key --json` -> `restore_prefix`. Save after `pionc cache pack-ci --locks pion.lock [--drop-testbin] [--drop-testmeta] [--drop-testres] [--drop-reachfp] [--drop-cstub] [--drop-bin] [--used-since <restore time>] [--max-mb N]`.
 
 ### clean | - | §6 | pionc clean
 

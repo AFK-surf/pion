@@ -408,6 +408,49 @@ idx_keys | grep -q '^testmeta:' && fail "index still lists testmeta rows after -
 idx_keys | grep -q '^testbin:' || fail "--drop-testmeta removed testbin rows"
 PR="$("$PIONC" cache prune --json)"
 jassert "$PR" 'd["evicted"] == 0 and d["before_bytes"] == d["after_bytes"]' "index consistent after --drop-testmeta"
+
+# --drop-cstub strips indexed and unindexed `obj/cstub_<64hex>.{o,pionscan}` and
+# `obj/cstub_dep_<64hex>.deps` while keeping ordinary `.o`, `obj/rc_*.res`,
+# non-CAS `obj/cstub_custom.o`, `sig/` and `ssa/` intact.
+CH1="$(printf 'a%.0s' $(seq 1 64))"
+CH2="$(printf 'b%.0s' $(seq 1 64))"
+CH3="$(printf 'c%.0s' $(seq 1 64))"
+OH1="$(printf 'd%.0s' $(seq 1 64))"
+RH1="$(printf 'e%.0s' $(seq 1 64))"
+mkdir -p "$CAS/obj" "$CAS/sig" "$CAS/ssa"
+printf 'cstub1' > "$CAS/obj/cstub_${CH1}.o"
+printf 'pscan-v2:0\n' > "$CAS/obj/cstub_${CH1}.pionscan"
+printf 'deps' > "$CAS/obj/cstub_dep_${CH2}.deps"
+printf 'cstub3' > "$CAS/obj/cstub_${CH3}.o"
+printf 'custom' > "$CAS/obj/cstub_custom.o"
+printf 'ordobj' > "$CAS/obj/${OH1}.o"
+printf 'winres' > "$CAS/obj/rc_${RH1}.res"
+printf 'sigtxt' > "$CAS/sig/${OH1}.pionsig"
+printf 'ssatxt' > "$CAS/ssa/${OH1}.ssa"
+NOWMS_CS="$(date +%s)000"
+printf 'cstub_%s\t17\t%s\ncstub_dep_%s\t4\t%s\n%s\t18\t%s\nrc_%s\t6\t%s\n' \
+  "$CH1" "$NOWMS_CS" "$CH2" "$NOWMS_CS" "$OH1" "$NOWMS_CS" "$RH1" "$NOWMS_CS" >> "$CAS/index.tsv"
+OUT="$("$PIONC" cache pack-ci --json)"
+jassert "$OUT" '"obj/cstub" not in d["removed_dirs"] and "obj" not in d["removed_dirs"]' "default pack-ci keeps cstub"
+[ -f "$CAS/obj/cstub_${CH1}.o" ] && [ -f "$CAS/obj/cstub_${CH1}.pionscan" ] && [ -f "$CAS/obj/cstub_dep_${CH2}.deps" ] && [ -f "$CAS/obj/cstub_${CH3}.o" ] || fail "default pack-ci removed cstub files"
+OUT="$("$PIONC" cache pack-ci --json --drop-cstub)"
+echo "pack-ci --drop-cstub -> $OUT"
+jassert "$OUT" '"obj/cstub" in d["removed_dirs"] and "obj" not in d["removed_dirs"] and d["dropped_index_rows"] >= 2' "--drop-cstub report"
+for p in "obj/cstub_${CH1}.o" "obj/cstub_${CH1}.pionscan" "obj/cstub_dep_${CH2}.deps" "obj/cstub_${CH3}.o"; do
+  [ ! -e "$CAS/$p" ] || fail "--drop-cstub left $p"
+done
+for p in "obj/${OH1}.o" "obj/rc_${RH1}.res" "obj/cstub_custom.o" "sig/${OH1}.pionsig" "ssa/${OH1}.ssa"; do
+  [ -f "$CAS/$p" ] || fail "--drop-cstub removed $p"
+done
+idx_keys | grep -qE '^cstub_(dep_)?[0-9a-f]{64}$' && fail "index still lists cstub rows after --drop-cstub"
+idx_keys | grep -qx "cstub_custom" || fail "--drop-cstub dropped non-CAS cstub_custom row"
+idx_keys | grep -qx "$OH1" || fail "--drop-cstub dropped ordinary object row"
+idx_keys | grep -qx "rc_${RH1}" || fail "--drop-cstub dropped rc resource row"
+PR="$("$PIONC" cache prune --json)"
+jassert "$PR" 'd["evicted"] == 0 and d["before_bytes"] == d["after_bytes"]' "index consistent after --drop-cstub"
+OUT2="$("$PIONC" cache pack-ci --json --drop-cstub)"
+jassert "$OUT2" 'd["ok"] is True and d["removed_files"] == 0 and d["removed_dirs"] == []' "--drop-cstub idempotent"
+rm -f "$CAS/obj/cstub_custom.o"
 "$PIONC" test --json --offline "$W/app" | grep -q '"failed":0' || fail "test after --drop-testmeta"
 OUT="$("$PIONC" run --offline "$W/app")"
 [ "$OUT" = "42" ] || fail "run after --drop-bin: $OUT"

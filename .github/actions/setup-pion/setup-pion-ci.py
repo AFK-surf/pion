@@ -355,26 +355,48 @@ def utc_bucket() -> str:
     return f"{day}-h{bucket_h:02d}"
 
 
-def finish_keys(prefix: str, base: dict) -> dict:
+def finish_keys(prefix: str, base: dict, git_cache: bool = True) -> dict:
     """CAS: one snapshot per lock state per UTC bucket (daily by default), restored by the exact lock
-    prefix first, then by the toolchain prefix. Git: one snapshot per lock state."""
+    prefix first, then by the toolchain prefix. Git: one snapshot per lock state (empty when
+    git_cache is False)."""
     git_prefix = f"{prefix}-git-{base['os_arch']}-"
     out = dict(base)
     out["cas_lock_prefix"] = f"{base['key']}-"
     out["cas_key"] = f"{base['key']}-{utc_bucket()}"
     out["cas_restore_prefix"] = base["restore_prefix"]
-    out["git_key"] = f"{git_prefix}{base['locks_hash']}"
-    out["git_restore_prefix"] = git_prefix
+    out["git_key"] = f"{git_prefix}{base['locks_hash']}" if git_cache else ""
+    out["git_restore_prefix"] = git_prefix if git_cache else ""
     return out
 
 
-def builtin_keys(pionc: str, slot: str, prefix: str, locks, cc: str):
-    pion_id_in = inp("pion-id")
+def resolve_pion_id(pion_id_in: str, pion_rev_in: str) -> str:
+    if pion_rev_in:
+        rev = normalize_rev(pion_rev_in)
+        if not TOOLCHAIN_SHA_RE.fullmatch(rev):
+            raise SetupError(f"pion-rev `{pion_rev_in}` must be a full 40-hex commit SHA")
+        if pion_id_in and token(pion_id_in)[:40].lower() != rev:
+            raise SetupError(f"pion-id `{pion_id_in}` conflicts with pion-rev `{rev}`")
+        return rev
+    return pion_id_in
+
+
+def builtin_keys(
+    pionc: str,
+    slot: str,
+    prefix: str,
+    locks,
+    cc: str,
+    pion_id_in: str = "",
+    cas_prefix: str = "",
+    git_cache: bool = True,
+):
+    if not cas_prefix:
+        cas_prefix = f"{prefix}-cas" if git_cache else f"{prefix}-cas.nogit"
     if pion_id_in:
         pion_id = token(pion_id_in)[:40]
     else:
         if not pionc:
-            raise SetupError("no `pionc` found (set `pionc:` or `pion-id:`) to derive the CAS cache key")
+            raise SetupError("no `pionc` found (set `pionc:`, `pion-id:` or `pion-rev:`) to derive the CAS cache key")
         lines = [f"pionc\t{sha256_file(pionc).hexdigest()}"]
         for label, path in (
             ("qbe", find_sibling(pionc, "PION_QBE", ("qbe", "qbe.exe"))),
@@ -391,7 +413,7 @@ def builtin_keys(pionc: str, slot: str, prefix: str, locks, cc: str):
     locks_hash = lh.hexdigest()[:16] if locks else "none"
     oa = os_arch()
     abi = cc_abi(cc)
-    restore_prefix = f"{prefix}-cas-{slot}-{oa}-{pion_id}-{abi}-"
+    restore_prefix = f"{cas_prefix}-{slot}-{oa}-{pion_id}-{abi}-"
     return finish_keys(
         prefix,
         {
@@ -402,14 +424,17 @@ def builtin_keys(pionc: str, slot: str, prefix: str, locks, cc: str):
             "key": f"{restore_prefix}{locks_hash}",
             "restore_prefix": restore_prefix,
         },
+        git_cache=git_cache,
     )
 
 
-def pionc_keys(pionc: str, slot: str, prefix: str, locks, cc_in: str):
+def pionc_keys(pionc: str, slot: str, prefix: str, locks, cc_in: str, cas_prefix: str = "", git_cache: bool = True):
     """`pionc cache key --json` (SPEC.md): {"ok":true,...,"os_arch","locks_hash","key","restore_prefix"}."""
     if not pionc:
         return None
-    argv = [pionc, "cache", "key", "--slot", slot, "--prefix", f"{prefix}-cas"]
+    if not cas_prefix:
+        cas_prefix = f"{prefix}-cas" if git_cache else f"{prefix}-cas.nogit"
+    argv = [pionc, "cache", "key", "--slot", slot, "--prefix", cas_prefix]
     if locks:
         argv += ["--locks", ",".join(locks)]
     if cc_in:
@@ -438,7 +463,31 @@ def pionc_keys(pionc: str, slot: str, prefix: str, locks, cc_in: str):
     ):
         warn("`pionc cache key --json` returned no usable key/restore_prefix/os_arch/locks_hash; using built-in keys")
         return None
-    return finish_keys(prefix, {k: doc.get(k) for k in INFO_FIELDS + ("key", "restore_prefix")})
+    return finish_keys(prefix, {k: doc.get(k) for k in INFO_FIELDS + ("key", "restore_prefix")}, git_cache=git_cache)
+
+
+def compute_keys(slot: str, prefix: str, locks, cc_in: str, pionc: str, git_cache: bool, pion_id_in: str = ""):
+    # Separate fixed literal (`-cas-` vs `-cas.nogit-`) prevents cross-prefix hits in either direction.
+    cas_prefix = f"{prefix}-cas" if git_cache else f"{prefix}-cas.nogit"
+    keys = None
+    # `pion-id:` / `pion-rev:` and `cc: none` have no `pionc cache key` equivalent: keep them on the built-in keys.
+    if not pion_id_in and cc_in.lower() != "none":
+        keys = pionc_keys(pionc, slot, prefix, locks, cc_in, cas_prefix=cas_prefix, git_cache=git_cache)
+    source = "pionc"
+    if keys is None:
+        cc = cc_in or env("CC") or "cc"
+        keys = builtin_keys(
+            pionc,
+            slot,
+            prefix,
+            locks,
+            "" if cc.lower() == "none" else cc,
+            pion_id_in=pion_id_in,
+            cas_prefix=cas_prefix,
+            git_cache=git_cache,
+        )
+        source = "builtin"
+    return keys, source
 
 
 def default_dir(input_name: str, env_name: str, leaf: str) -> str:
@@ -448,32 +497,37 @@ def default_dir(input_name: str, env_name: str, leaf: str) -> str:
     return os.path.abspath(os.path.expanduser(d))
 
 
+def ensure_disjoint_dirs(cas_dir: str, git_dir: str) -> None:
+    a = os.path.normcase(os.path.realpath(cas_dir))
+    b = os.path.normcase(os.path.realpath(git_dir))
+    try:
+        common = os.path.commonpath([a, b])
+    except ValueError:
+        return
+    if common in (a, b):
+        raise SetupError("cas-dir and git-dir must be disjoint (neither equal nor nested)")
+
+
 def cmd_restore() -> int:
     if truthy(inp("win-unzip-shim", "false")):
         install_unzip_shim()
+    git_cache = truthy(inp("git-cache", "true"))
     slot = token(inp("slot") or env("GITHUB_JOB") or "ci")
     prefix = token(inp("prefix", "pion"))
     locks = resolve_locks(inp("locks", "**/pion.lock"))
     cc_in = inp("cc")
+    pion_id_in = resolve_pion_id(inp("pion-id"), inp("pion-rev"))
     pionc = find_pionc()
-    keys = None
-    # `pion-id:` and `cc: none` have no `pionc cache key` equivalent: keep them on the built-in keys.
-    if not inp("pion-id") and cc_in.lower() != "none":
-        keys = pionc_keys(pionc, slot, prefix, locks, cc_in)
-    source = "pionc"
-    if keys is None:
-        cc = cc_in or env("CC") or "cc"
-        keys = builtin_keys(pionc, slot, prefix, locks, "" if cc.lower() == "none" else cc)
-        source = "builtin"
+    keys, source = compute_keys(slot, prefix, locks, cc_in, pionc, git_cache, pion_id_in=pion_id_in)
     cas_dir = default_dir("cas-dir", "PION_CACHE_DIR", "pion-cas")
     # Resolved independently of PION_CACHE_DIR: pionc falls back to $PION_CACHE_DIR/git only when
-    # PION_GIT_CACHE_DIR is unset, so a later PION_CACHE_DIR override would orphan the restored git cache.
+    # PION_GIT_CACHE_DIR is unset, so a later PION_CACHE_DIR override would orphan the restored git cache
+    # (or pollute PION_CACHE_DIR when git-cache is disabled).
     git_dir = default_dir("git-dir", "PION_GIT_CACHE_DIR", "pion-git")
-    if os.path.normcase(git_dir) == os.path.normcase(cas_dir):
-        raise SetupError("cas-dir and git-dir must differ")
+    ensure_disjoint_dirs(cas_dir, git_dir)
     os.makedirs(cas_dir, exist_ok=True)
     os.makedirs(git_dir, exist_ok=True)
-    log(f"setup-pion: keys from {source}: " + json.dumps({k: keys.get(k) for k in KEY_FIELDS + INFO_FIELDS}))
+    log(f"setup-pion: keys from {source} (git-cache={str(git_cache).lower()}): " + json.dumps({k: keys.get(k) for k in KEY_FIELDS + INFO_FIELDS}))
     log(f"setup-pion: PION_CACHE_DIR={cas_dir} PION_GIT_CACHE_DIR={git_dir} locks={locks}")
     env_pairs = [
         ("PION_CACHE_DIR", cas_dir),
@@ -482,6 +536,10 @@ def cmd_restore() -> int:
         ("PION_SETUP_GIT_DIR", git_dir),
         ("PION_SETUP_CAS_KEY", keys["cas_key"]),
         ("PION_SETUP_GIT_KEY", keys["git_key"]),
+        ("PION_SETUP_GIT_CACHE", "true" if git_cache else "false"),
+        ("PION_SETUP_SLOT", slot),
+        ("PION_SETUP_PREFIX", prefix),
+        ("PION_SETUP_CC", cc_in),
         ("PION_SETUP_LOCKS", ",".join(locks)),
         ("PION_SETUP_PIONC", pionc),
         ("PION_SETUP_KEY_SOURCE", source),
@@ -502,6 +560,7 @@ def cmd_restore() -> int:
             ("cas-restore-prefix", keys["cas_restore_prefix"]),
             ("git-key", keys["git_key"]),
             ("git-restore-prefix", keys["git_restore_prefix"]),
+            ("git-cache", "true" if git_cache else "false"),
             ("key-source", source),
         ],
     )
@@ -598,8 +657,16 @@ def pack_git_tree(git_dir: str) -> None:
         remove_transient_children(d)
 
 
-def builtin_pack(cas_dir: str, git_dir: str, drop_ssa: bool, drop_testbin: bool, drop_bin: bool, max_mb: int):
-    before = {"cas": tree_bytes(cas_dir), "git": tree_bytes(git_dir)}
+def builtin_pack(
+    cas_dir: str,
+    git_dir: str,
+    drop_ssa: bool,
+    drop_testbin: bool,
+    drop_bin: bool,
+    max_mb: int,
+    git_cache: bool = True,
+):
+    before = {"cas": tree_bytes(cas_dir), "git": tree_bytes(git_dir) if git_cache else 0}
     if os.path.isdir(cas_dir):
         for d in CAS_TRANSIENT_DIRS:
             rm_any(os.path.join(cas_dir, d))
@@ -649,49 +716,113 @@ def builtin_pack(cas_dir: str, git_dir: str, drop_ssa: bool, drop_testbin: bool,
         remove_transient_children(cas_dir)
         for bucket in CAS_LRU_BUCKETS:
             remove_transient_children(os.path.join(cas_dir, bucket))
-        if os.path.isdir(os.path.join(cas_dir, "git")):
+        if git_cache and os.path.isdir(os.path.join(cas_dir, "git")):
             pack_git_tree(os.path.join(cas_dir, "git"))
-    if os.path.isdir(git_dir):
+    if git_cache and os.path.isdir(git_dir):
         pack_git_tree(git_dir)
     evicted = lru_evict(cas_dir, max_mb * 1024 * 1024) if max_mb > 0 and os.path.isdir(cas_dir) else 0
-    after = {"cas": tree_bytes(cas_dir), "git": tree_bytes(git_dir)}
+    after = {"cas": tree_bytes(cas_dir), "git": tree_bytes(git_dir) if git_cache else 0}
     return {"source": "builtin", "before_bytes": before, "after_bytes": after, "lru_evicted_files": evicted}
 
 
-def pionc_pack(pionc, cas_dir, git_dir, locks, drop_ssa, drop_testbin, drop_bin, max_mb, used_since=None):
+def _pack_ci_error_detail(r) -> str:
+    for stream in (r.stdout, r.stderr):
+        lines = [ln.strip() for ln in (stream or "").splitlines() if ln.strip()]
+        if not lines:
+            continue
+        last = lines[-1]
+        try:
+            doc = json.loads(last)
+            if isinstance(doc, dict) and isinstance(doc.get("error"), str) and doc["error"].strip():
+                return doc["error"].strip()
+        except ValueError:
+            pass
+        return last
+    return f"exited {r.returncode}"
+
+
+def pionc_pack(
+    pionc,
+    cas_dir,
+    git_dir,
+    locks,
+    drop_ssa,
+    drop_testbin,
+    drop_bin,
+    max_mb,
+    used_since=None,
+    git_cache=True,
+    drop_testmeta=False,
+    drop_testres=False,
+    drop_reachfp=False,
+    drop_cstub=False,
+):
+    strict_flags = [
+        flag
+        for flag, enabled in (
+            ("--drop-testmeta", drop_testmeta),
+            ("--drop-testres", drop_testres),
+            ("--drop-reachfp", drop_reachfp),
+            ("--drop-cstub", drop_cstub),
+        )
+        if enabled
+    ]
     pionc = which_or_file(pionc)
     if not pionc:
-        return None
-    argv = [pionc, "cache", "pack-ci", "--cache-dir", cas_dir, "--git-dir", git_dir]
-    if locks:
-        argv += ["--locks", ",".join(locks)]
-    if drop_ssa:
-        argv.append("--drop-ssa")
-    if drop_testbin:
-        argv.append("--drop-testbin")
-    if drop_bin:
-        argv.append("--drop-bin")
-    if used_since is not None:
-        argv += ["--used-since", str(used_since)]
-    if max_mb > 0:
-        argv += ["--max-mb", str(max_mb)]
-    argv.append("--json")
+        return None, "`pionc` not found"
+    nogit_tmp = ""
     try:
-        r = subprocess.run(argv, capture_output=True, text=True, timeout=120)
-    except (OSError, subprocess.SubprocessError):
-        return None
+        argv = [pionc, "cache", "pack-ci", "--cache-dir", cas_dir]
+        if git_cache:
+            argv += ["--git-dir", git_dir]
+            if locks:
+                argv += ["--locks", ",".join(locks)]
+        else:
+            # Point pack-ci at an absent path outside cas_dir so it never packs or prunes git_dir.
+            nogit_tmp = tempfile.mkdtemp(prefix="pion-nogit-")
+            argv += ["--git-dir", os.path.join(nogit_tmp, "disabled")]
+        if drop_ssa:
+            argv.append("--drop-ssa")
+        if drop_testbin:
+            argv.append("--drop-testbin")
+        if drop_testmeta:
+            argv.append("--drop-testmeta")
+        if drop_testres:
+            argv.append("--drop-testres")
+        if drop_reachfp:
+            argv.append("--drop-reachfp")
+        if drop_cstub:
+            argv.append("--drop-cstub")
+        if drop_bin:
+            argv.append("--drop-bin")
+        if used_since is not None:
+            argv += ["--used-since", str(used_since)]
+        if max_mb > 0:
+            argv += ["--max-mb", str(max_mb)]
+        argv.append("--json")
+        try:
+            r = subprocess.run(argv, capture_output=True, text=True, timeout=120)
+        except (OSError, subprocess.SubprocessError) as e:
+            return None, f"`pionc cache pack-ci` failed to run: {e.__class__.__name__}: {e}"
+    finally:
+        if nogit_tmp:
+            shutil.rmtree(nogit_tmp, ignore_errors=True)
     if r.returncode != 0:
-        warn(f"`pionc cache pack-ci` exited {r.returncode}; using the built-in pack")
-        return None
+        detail = _pack_ci_error_detail(r)
+        if not strict_flags:
+            warn(f"`pionc cache pack-ci` exited {r.returncode}; using the built-in pack")
+        return None, detail
     lines = [ln for ln in r.stdout.splitlines() if ln.strip()]
     try:
         doc = json.loads(lines[-1]) if lines else None
     except ValueError:
         doc = None
     if not isinstance(doc, dict) or doc.get("ok") is not True:
-        warn("`pionc cache pack-ci --json` did not report ok; using the built-in pack")
-        return None
-    return {"source": "pionc", "report": doc}
+        detail = _pack_ci_error_detail(r)
+        if not strict_flags:
+            warn("`pionc cache pack-ci --json` did not report ok; using the built-in pack")
+        return None, detail
+    return {"source": "pionc", "report": doc}, ""
 
 
 def skip_empty_git(save_cas: bool, save_git: bool, git_dir: str, reason: str):
@@ -704,14 +835,48 @@ def skip_empty_git(save_cas: bool, save_git: bool, git_dir: str, reason: str):
 
 
 def cmd_save() -> int:
-    cas_key = env("PION_SETUP_CAS_KEY").strip()
-    git_key = env("PION_SETUP_GIT_KEY").strip()
-    cas_dir = env("PION_SETUP_CAS_DIR").strip()
-    git_dir = env("PION_SETUP_GIT_DIR").strip()
-    if not (cas_key and git_key and cas_dir and git_dir):
-        raise SetupError(
-            "no cache keys/dirs in the environment: run `setup-pion` with `mode: restore` earlier in this job"
-        )
+    env_cas_key = env("PION_SETUP_CAS_KEY").strip()
+    env_git_key = env("PION_SETUP_GIT_KEY").strip()
+    env_cas_dir = env("PION_SETUP_CAS_DIR").strip()
+    env_git_dir = env("PION_SETUP_GIT_DIR").strip()
+    git_cache = (env("PION_SETUP_GIT_CACHE", "true") != "false") and truthy(inp("git-cache", "true"))
+    pion_rev_in = inp("pion-rev")
+    pion_id_raw = inp("pion-id")
+    pionc = inp("pionc") or env("PION_SETUP_PIONC")
+    cas_lock_prefix = ""
+    cas_restore_prefix = ""
+    key_source = env("PION_SETUP_KEY_SOURCE")
+    if pion_rev_in or pion_id_raw:
+        pion_id_in = resolve_pion_id(pion_id_raw, pion_rev_in)
+        slot = token(inp("slot") or env("PION_SETUP_SLOT") or env("GITHUB_JOB") or "ci")
+        prefix = token(inp("prefix") or env("PION_SETUP_PREFIX") or "pion")
+        locks_in = inp("locks")
+        locks = resolve_locks(locks_in) if locks_in else [p for p in env("PION_SETUP_LOCKS").split(",") if p]
+        cc_in = inp("cc") or env("PION_SETUP_CC")
+        pionc_resolved = find_pionc() if inp("pionc") else which_or_file(pionc)
+        keys, key_source = compute_keys(slot, prefix, locks, cc_in, pionc_resolved, git_cache, pion_id_in=pion_id_in)
+        cas_key = keys["cas_key"]
+        cas_lock_prefix = keys["cas_lock_prefix"]
+        cas_restore_prefix = keys["cas_restore_prefix"]
+        git_key = keys["git_key"]
+        cas_dir = default_dir("cas-dir", "PION_SETUP_CAS_DIR", "pion-cas") if (inp("cas-dir") or env_cas_dir) else default_dir("cas-dir", "PION_CACHE_DIR", "pion-cas")
+        git_dir = default_dir("git-dir", "PION_SETUP_GIT_DIR", "pion-git") if (inp("git-dir") or env_git_dir) else default_dir("git-dir", "PION_GIT_CACHE_DIR", "pion-git")
+        ensure_disjoint_dirs(cas_dir, git_dir)
+        if pionc_resolved:
+            pionc = pionc_resolved
+        log(f"setup-pion: save keys from {key_source} (git-cache={str(git_cache).lower()}): cas-key={cas_key} git-key={git_key}")
+    else:
+        cas_key = env_cas_key
+        git_key = env_git_key if git_cache else ""
+        cas_dir = env_cas_dir
+        git_dir = env_git_dir
+        locks = [p for p in env("PION_SETUP_LOCKS").split(",") if p]
+        if not (cas_key and cas_dir and (not git_cache or (git_key and git_dir))):
+            raise SetupError(
+                "no cache keys/dirs in the environment: run `setup-pion` with `mode: restore` earlier in this job"
+            )
+        if git_dir:
+            ensure_disjoint_dirs(cas_dir, git_dir)
     default_branch = inp("default-branch") or "main"
     ref = env("GITHUB_REF")
     reason = ""
@@ -732,22 +897,42 @@ def cmd_save() -> int:
             remaining = int(start) + int(timeout_s) - int(env("PION_SETUP_NOW") or time.time())
             if remaining < int(reserve_s):
                 reason = f"only {remaining}s of the {timeout_s}s job budget left (< save-reserve-s {reserve_s})"
-    save_cas = not reason and env("PION_SETUP_CAS_HIT") != "true"
-    save_git = not reason and env("PION_SETUP_GIT_HIT") != "true"
+    rekeyed_cas = cas_key != env_cas_key
+    rekeyed_git = git_cache and git_key != env_git_key
+    save_cas = not reason and (rekeyed_cas or env("PION_SETUP_CAS_HIT") != "true")
+    save_git = git_cache and not reason and (rekeyed_git or env("PION_SETUP_GIT_HIT") != "true")
     if not reason and not (save_cas or save_git):
-        reason = "exact cache hit for both caches"
+        reason = "exact CAS hit (git-cache disabled)" if not git_cache else "exact cache hit for both caches"
+    if not git_cache and save_cas and os.path.lexists(os.path.join(cas_dir, "git")):
+        reason = "nested git/ inside cas-dir while git-cache=false; refusing to save CAS"
+        save_cas = False
+        save_git = False
+        warn(f"skip cache save: {reason}")
     # A repo with no git dependencies would otherwise upload an empty `PION_GIT_CACHE_DIR`
     # entry; checked before packing too, so a CAS hit with an empty git dir packs nothing.
-    save_git, reason = skip_empty_git(save_cas, save_git, git_dir, reason)
+    if git_cache:
+        save_git, reason = skip_empty_git(save_cas, save_git, git_dir, reason)
     if save_cas or save_git:
         max_mb_s = inp("max-mb", "0")
         if not re.fullmatch(r"\d+", max_mb_s):
             raise SetupError(f"max-mb must be a non-negative integer, got {max_mb_s!r}")
         drop_ssa = truthy(inp("drop-ssa", "false"))
         drop_testbin = truthy(inp("drop-testbin", "false"))
+        drop_testmeta = truthy(inp("drop-testmeta", "false"))
+        drop_testres = truthy(inp("drop-testres", "false"))
+        drop_reachfp = truthy(inp("drop-reachfp", "false"))
+        drop_cstub = truthy(inp("drop-cstub", "false"))
         drop_bin = truthy(inp("drop-bin", "false"))
-        locks = [p for p in env("PION_SETUP_LOCKS").split(",") if p]
-        pionc = inp("pionc") or env("PION_SETUP_PIONC")
+        strict_flags = [
+            flag
+            for flag, enabled in (
+                ("--drop-testmeta", drop_testmeta),
+                ("--drop-testres", drop_testres),
+                ("--drop-reachfp", drop_reachfp),
+                ("--drop-cstub", drop_cstub),
+            )
+            if enabled
+        ]
         used_since = None
         if truthy(inp("working-set", "false")):
             for name in ("PION_SETUP_RESTORE_EPOCH", "JOB_START_EPOCH"):
@@ -757,16 +942,40 @@ def cmd_save() -> int:
                     break
             if used_since is None:
                 warn("working-set: no PION_SETUP_RESTORE_EPOCH or JOB_START_EPOCH; keeping the whole CAS")
-        report = pionc_pack(pionc, cas_dir, git_dir, locks, drop_ssa, drop_testbin, drop_bin, int(max_mb_s), used_since)
+        report, pack_err = pionc_pack(
+            pionc,
+            cas_dir,
+            git_dir,
+            locks,
+            drop_ssa,
+            drop_testbin,
+            drop_bin,
+            int(max_mb_s),
+            used_since,
+            git_cache=git_cache,
+            drop_testmeta=drop_testmeta,
+            drop_testres=drop_testres,
+            drop_reachfp=drop_reachfp,
+            drop_cstub=drop_cstub,
+        )
         if report is None:
-            if used_since is not None:
-                # Only `pionc cache pack-ci` knows which rows a run used (`index.tsv`);
-                # file times would be a guess, so the fallback keeps the whole CAS.
-                warn("working-set: `pionc cache pack-ci` unavailable; the built-in pack keeps the whole CAS")
-            report = builtin_pack(cas_dir, git_dir, drop_ssa, drop_testbin, drop_bin, int(max_mb_s))
-        log("setup-pion: pack " + json.dumps(report, sort_keys=True))
-        # Again after packing, which drops transient git state (`repos-v2/`, ...).
-        save_git, reason = skip_empty_git(save_cas, save_git, git_dir, reason)
+            if strict_flags:
+                detail = pack_err.replace("\n", " ").replace("\r", " ").strip()
+                reason = f"strict drop policy ({', '.join(strict_flags)}) could not be enforced: {detail}"
+                save_cas = False
+                save_git = False
+                warn(f"skip cache save: {reason}")
+            else:
+                if used_since is not None:
+                    # Only `pionc cache pack-ci` knows which rows a run used (`index.tsv`);
+                    # file times would be a guess, so the fallback keeps the whole CAS.
+                    warn("working-set: `pionc cache pack-ci` unavailable; the built-in pack keeps the whole CAS")
+                report = builtin_pack(cas_dir, git_dir, drop_ssa, drop_testbin, drop_bin, int(max_mb_s), git_cache=git_cache)
+        if report is not None:
+            log("setup-pion: pack " + json.dumps(report, sort_keys=True))
+            # Again after packing, which drops transient git state (`repos-v2/`, ...).
+            if git_cache:
+                save_git, reason = skip_empty_git(save_cas, save_git, git_dir, reason)
     if reason:
         log(f"setup-pion: skip cache save: {reason}")
     else:
@@ -779,7 +988,11 @@ def cmd_save() -> int:
             ("cas-dir", cas_dir),
             ("git-dir", git_dir),
             ("cas-key", cas_key),
+            ("cas-lock-prefix", cas_lock_prefix),
+            ("cas-restore-prefix", cas_restore_prefix),
             ("git-key", git_key),
+            ("git-cache", "true" if git_cache else "false"),
+            ("key-source", key_source),
             ("skip-reason", reason),
         ],
     )
