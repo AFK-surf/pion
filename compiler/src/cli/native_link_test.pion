@@ -4414,3 +4414,161 @@ test "drv_resolve_simd_archiver honors explicit AR and drv_simd_rt_cflags adds /
   assert_eq(nl_test_has_arg(cl_flags, "/Brepro"), true)
   drv_rm_rf(w, d)
 }
+
+///|
+test "cstub: precomputed map_roots parity with direct helpers across escapes and edge cases" (w : World) {
+  let d = cas_batch_test_dir(w)
+  let tc = d + "/tc"
+  let rt = tc + "/share/pion/runtime"
+  let rt_bad = d + "/rt_unmappable"
+  let rt_dotdot = rt + "/../runtime"
+  let io_dir = tc + "/share/pion/std/ioerr/csrc"
+  let os_pkg = tc + "/share/pion/std/os"
+  let out_dir = d + "/outside"
+  let dotdot_pkg = d + "/sub/../os_dd"
+  for p in [rt, rt_bad, io_dir, os_pkg, out_dir, d + "/sub", d + "/os_dd"] {
+    let _ = fs_mkdir_p(w, p)
+  }
+  let _ = fs_write(w, rt + "/pion_rt.h", "/* rt */\n")
+  let _ = fs_write(w, io_dir + "/pion_ioerr.h", "/* ioerr */\n")
+  let _ = fs_write(w, os_pkg + "/local.h", "/* local */\n")
+  let _ = fs_write(w, out_dir + "/secret.h", "/* secret */\n")
+  let has_sym = fs_symlink(w, out_dir + "/secret.h", os_pkg + "/esc.h") &&
+    fs_symlink(w, out_dir + "/secret.h", rt + "/esc.h") &&
+    fs_symlink(w, out_dir + "/secret.h", io_dir + "/esc.h") &&
+    fs_symlink(w, d + "/missing_target.h", os_pkg + "/broken.h") &&
+    fs_symlink(w, d + "/missing_target.h", rt + "/broken.h") &&
+    fs_symlink(w, d + "/missing_target.h", io_dir + "/broken.h") &&
+    fs_symlink(w, d + "/missing_root", d + "/broken_root")
+  let norm_os = drv_strip_trailing_slash(drv_cstub_norm_seps(os_pkg))
+  let norm_rt = drv_strip_trailing_slash(drv_cstub_norm_seps(rt))
+  let norm_io = drv_strip_trailing_slash(drv_cstub_norm_seps(io_dir))
+  let norm_out = drv_strip_trailing_slash(drv_cstub_norm_seps(out_dir))
+  let mixed_rts = [rt_bad, rt, "", rt_dotdot]
+  let check_pair = fn(mr : String, rts : Array[String], exp_inputs : Array[String], key_inputs : Array[String]) -> Unit {
+    let pre = drv_cstub_make_map_roots(w, mr, rts)
+    for raw in exp_inputs {
+      assert_true(drv_cstub_expand_dep_path_with(w, pre, raw) == drv_cstub_expand_dep_path(w, mr, rts, raw), "exp mismatch mr=" + mr + " raw=" + raw)
+    }
+    for raw in key_inputs {
+      assert_true(drv_cstub_key_path_checked_with(w, pre, raw) == drv_cstub_key_path_checked(w, mr, rts, raw), "key mismatch mr=" + mr + " raw=" + raw)
+    }
+  }
+  let exp_cases = [
+    "",
+    ".",
+    "./local.h",
+    ".\\local.h",
+    "./../outside/secret.h",
+    ".\\..\\outside\\secret.h",
+    "./sub/../local.h",
+    "./esc.h",
+    "./broken.h",
+    "__pion_rt_0__",
+    "__pion_rt_0__/pion_rt.h",
+    "__pion_rt_1__",
+    "__pion_rt_1__/pion_rt.h",
+    "__pion_rt_1__\\pion_rt.h",
+    "__pion_rt_1__/../secret.h",
+    "__pion_rt_1__/esc.h",
+    "__pion_rt_1__/broken.h",
+    "__pion_rt_1__/",
+    "__pion_rt_1__foo",
+    "__pion_rt_2__/pion_rt.h",
+    "__pion_rt_3__/pion_rt.h",
+    "__pion_rt_99__/pion_rt.h",
+    "__pion_ioerr__",
+    "__pion_ioerr__/pion_ioerr.h",
+    "__pion_ioerr__\\pion_ioerr.h",
+    "__pion_ioerr__/../secret.h",
+    "__pion_ioerr__/esc.h",
+    "__pion_ioerr__/broken.h",
+    "__pion_ioerr__/",
+    "__pion_ioerr__foo",
+    norm_os,
+    norm_os + "/local.h",
+    norm_os + "/../outside/secret.h",
+    norm_os + "/esc.h",
+    norm_os + "/broken.h",
+    norm_rt + "/pion_rt.h",
+    norm_rt + "/../secret.h",
+    norm_rt + "/esc.h",
+    norm_rt + "/broken.h",
+    norm_io + "/pion_ioerr.h",
+    norm_io + "/../secret.h",
+    norm_io + "/esc.h",
+    norm_io + "/broken.h",
+    norm_out + "/secret.h",
+    "relative/bad.h",
+  ]
+  let key_cases = [
+    "",
+    norm_os,
+    norm_os + "/local.h",
+    norm_os + "/../outside/secret.h",
+    norm_os + "/esc.h",
+    norm_os + "/broken.h",
+    norm_rt,
+    norm_rt + "/pion_rt.h",
+    norm_rt + "/../secret.h",
+    norm_rt + "/esc.h",
+    norm_rt + "/broken.h",
+    norm_io,
+    norm_io + "/pion_ioerr.h",
+    norm_io + "/../secret.h",
+    norm_io + "/esc.h",
+    norm_io + "/broken.h",
+    rt_bad + "/foo.h",
+    norm_out + "/secret.h",
+  ]
+  check_pair(os_pkg, mixed_rts, exp_cases, key_cases)
+  check_pair("", mixed_rts, exp_cases, key_cases)
+  check_pair(dotdot_pkg, mixed_rts, exp_cases, key_cases)
+  check_pair(d + "/nonexistent_root", mixed_rts, [".", "./a.h", d + "/nonexistent_root/a.h"], [d + "/nonexistent_root/a.h"])
+  assert_true(drv_cstub_expand_dep_path_with(w, drv_cstub_make_map_roots(w, os_pkg, mixed_rts), "__pion_rt_0__/pion_rt.h") is None, "rt0 unmappable")
+  assert_true(drv_cstub_expand_dep_path_with(w, drv_cstub_make_map_roots(w, os_pkg, mixed_rts), "__pion_rt_1__/pion_rt.h") == Some(norm_rt + "/pion_rt.h"), "rt1 expand")
+  assert_true(drv_cstub_expand_dep_path_with(w, drv_cstub_make_map_roots(w, os_pkg, mixed_rts), "__pion_ioerr__/pion_ioerr.h") == Some(norm_io + "/pion_ioerr.h"), "ioerr expand")
+  assert_true(drv_cstub_key_path_checked_with(w, drv_cstub_make_map_roots(w, os_pkg, mixed_rts), norm_rt + "/pion_rt.h") == ("__pion_rt_1__/pion_rt.h", false), "rt1 key")
+  assert_true(drv_cstub_key_path_checked_with(w, drv_cstub_make_map_roots(w, os_pkg, mixed_rts), norm_io + "/pion_ioerr.h") == ("__pion_ioerr__/pion_ioerr.h", false), "ioerr key")
+  assert_true(drv_cstub_expand_dep_path_with(w, drv_cstub_make_map_roots(w, "", mixed_rts), "__pion_ioerr__/pion_ioerr.h") is None, "empty mr ioerr")
+  assert_true(drv_cstub_key_path_checked_with(w, drv_cstub_make_map_roots(w, "", mixed_rts), norm_rt + "/pion_rt.h") == (norm_rt + "/pion_rt.h", false), "empty mr rt key")
+  if has_sym {
+    let pre = drv_cstub_make_map_roots(w, os_pkg, mixed_rts)
+    assert_true(drv_cstub_expand_dep_path_with(w, pre, "./esc.h") is None, "exp pkg esc")
+    assert_true(drv_cstub_expand_dep_path_with(w, pre, "./broken.h") is None, "exp pkg broken")
+    assert_true(drv_cstub_expand_dep_path_with(w, pre, "__pion_rt_1__/esc.h") is None, "exp rt esc")
+    assert_true(drv_cstub_expand_dep_path_with(w, pre, "__pion_rt_1__/broken.h") is None, "exp rt broken")
+    assert_true(drv_cstub_expand_dep_path_with(w, pre, "__pion_ioerr__/esc.h") is None, "exp io esc")
+    assert_true(drv_cstub_expand_dep_path_with(w, pre, "__pion_ioerr__/broken.h") is None, "exp io broken")
+    assert_true(drv_cstub_key_path_checked_with(w, pre, norm_os + "/esc.h").1, "key pkg esc")
+    assert_true(drv_cstub_key_path_checked_with(w, pre, norm_os + "/broken.h").1, "key pkg broken")
+    assert_true(drv_cstub_key_path_checked_with(w, pre, norm_rt + "/esc.h").1, "key rt esc")
+    assert_true(drv_cstub_key_path_checked_with(w, pre, norm_rt + "/broken.h").1, "key rt broken")
+    assert_true(drv_cstub_key_path_checked_with(w, pre, norm_io + "/esc.h").1, "key io esc")
+    assert_true(drv_cstub_key_path_checked_with(w, pre, norm_io + "/broken.h").1, "key io broken")
+    let br = d + "/broken_root"
+    check_pair(br, mixed_rts, [".", "./a.h", br + "/a.h"], [br, br + "/a.h"])
+    // Dangling root symlink whose target parent exists follows pion_fs_canon_path parity;
+    // a symlink loop forces c_fs_canon_path -> None and must fail closed.
+    let loop_a = d + "/loop_a"
+    let loop_b = d + "/loop_b"
+    if fs_symlink(w, loop_b, loop_a) && fs_symlink(w, loop_a, loop_b) {
+      check_pair(loop_a, mixed_rts, [".", "./a.h", loop_a + "/a.h"], [loop_a, loop_a + "/a.h"])
+      assert_true(drv_cstub_expand_dep_path_with(w, drv_cstub_make_map_roots(w, loop_a, mixed_rts), ".") is None, "loop root dot")
+      assert_true(drv_cstub_key_path_checked_with(w, drv_cstub_make_map_roots(w, loop_a, mixed_rts), loop_a + "/a.h").1, "loop root key")
+    }
+    let sym_tc = d + "/sym_tc"
+    if fs_symlink(w, tc, sym_tc) {
+      let sym_os = sym_tc + "/share/pion/std/os"
+      let sym_io = drv_strip_trailing_slash(drv_cstub_norm_seps(sym_tc + "/share/pion/std/ioerr/csrc"))
+      let canon_rt = match drv_cstub_realpath_strict(rt) { Some(v) => v, None => rt }
+      let canon_os = match drv_cstub_realpath_strict(os_pkg) { Some(v) => v, None => os_pkg }
+      check_pair(sym_os, [canon_rt], [sym_io + "/pion_ioerr.h", "__pion_ioerr__/pion_ioerr.h", canon_os + "/local.h"], [sym_io + "/pion_ioerr.h", canon_os + "/local.h", norm_os + "/esc.h"])
+      assert_true(drv_cstub_key_path_checked_with(w, drv_cstub_make_map_roots(w, sym_os, [canon_rt]), canon_os + "/local.h") == ("./local.h", false), "sym_os canon_os")
+    }
+  }
+  drv_rm_rf(w, d)
+  if !has_sym && (unsafe { c_cli_is_windows() }) == 0 {
+    panic("expected fs_symlink to succeed on POSIX")
+  }
+}

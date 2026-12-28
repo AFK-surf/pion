@@ -776,30 +776,57 @@ fn drv_cstub_realpath_strict(p : String) -> Option[String] {
   Some(drv_strip_trailing_slash(drv_cstub_norm_seps(drv_normalize_path(res))))
 }
 
+struct CstubRoot {
+  lex : String
+  lex_pref : String
+  canon : String
+  canon_pref : String
+  token : String
+  exists : Bool
+}
+
+struct CstubMapRoots {
+  mr : String
+  pkg : CstubRoot
+  rts : Array[CstubRoot]
+  ioerr : Option[CstubRoot]
+}
+
+fn drv_cstub_make_root(lex : String, token : String, canon_opt : Option[String], exists : Bool) -> CstubRoot {
+  let r = drv_strip_trailing_slash(drv_cstub_norm_seps(lex))
+  let c = match canon_opt { Some(v) => v, None => "" }
+  CstubRoot::{
+    lex: r,
+    lex_pref: if r.length() > 0 { drv_cstub_prefix_slash(r) } else { "" },
+    canon: c,
+    canon_pref: if c.length() > 0 { drv_cstub_prefix_slash(c) } else { "" },
+    token: token,
+    exists: exists,
+  }
+}
+
+fn drv_cstub_load_root(lex : String, token : String) -> CstubRoot {
+  let r = drv_strip_trailing_slash(drv_cstub_norm_seps(lex))
+  let exists = r.length() > 0 && drv_lstat_kind(r) != 0
+  let c = if r.length() > 0 { drv_cstub_realpath_strict(r) } else { None }
+  drv_cstub_make_root(r, token, c, exists)
+}
+
 ///|
 /// Fail-closed canonical containment check for existing or absent paths under
-/// `root_lex`. Walks up to the nearest existing ancestor so absent shadow
+/// `r.lex`. Walks up to the nearest existing ancestor so absent shadow
 /// candidates cannot slip past a symlinked parent directory, and treats broken
 /// symlinks (where `c_fs_canon_path` fails) as escaping.
-fn drv_cstub_within_canon_root(
-  _world : World,
-  root_lex : String,
-  abs_path : String,
-) -> Bool {
-  if root_lex.length() == 0 || drv_lstat_kind(root_lex) == 0 {
+fn drv_cstub_within_canon_root_c(_world : World, r : CstubRoot, abs_path : String) -> Bool {
+  if r.lex.length() == 0 || !r.exists || r.canon.length() == 0 {
     return false
   }
-  let rc = match drv_cstub_realpath_strict(root_lex) {
-    Some(v) => v
-    None => return false
-  }
-  let rc_pref = drv_cstub_prefix_slash(rc)
   let mut cur = drv_strip_trailing_slash(drv_cstub_norm_seps(abs_path))
   let mut steps = 0
   while cur.length() > 0 && steps < 64 {
     if drv_lstat_kind(cur) != 0 {
       return match drv_cstub_realpath_strict(cur) {
-        Some(cn) => drv_cstub_path_eq(cn, rc) || drv_cstub_path_has_prefix(cn, rc_pref)
+        Some(cn) => drv_cstub_path_eq(cn, r.canon) || drv_cstub_path_has_prefix(cn, r.canon_pref)
         None => false
       }
     }
@@ -813,6 +840,10 @@ fn drv_cstub_within_canon_root(
   false
 }
 
+fn drv_cstub_within_canon_root(world : World, root_lex : String, abs_path : String) -> Bool {
+  drv_cstub_within_canon_root_c(world, drv_cstub_load_root(root_lex, ""), abs_path)
+}
+
 ///|
 fn drv_cstub_rt_dir_abs(world : World, rt_dir : String) -> String {
   drv_strip_trailing_slash(drv_cstub_norm_seps(drv_cstub_abs_lexical_path(world, rt_dir)))
@@ -824,155 +855,138 @@ fn drv_cstub_rt_mappable(world : World, map_root : String, rt_dir : String) -> B
     return false
   }
   let lex = drv_cstub_rt_dir_abs(world, rt_dir)
-  if lex.length() == 0 || drv_cstub_has_dotdot_any_sep(lex) {
-    return false
-  }
-  fs_exists(world, drv_join_path(lex, "pion_rt.h"))
+  lex.length() > 0 && !drv_cstub_has_dotdot_any_sep(lex) && fs_exists(world, drv_join_path(lex, "pion_rt.h"))
 }
 
 ///|
-/// Matches `pn` against `root_lex` (lexically, or against its canonical path
-/// when e.g. macOS `/var` -> `/private/var` differs). Returns
-/// `(matched, mapped_or_orig, unsafe_escape)`: `unsafe_escape` is true when
-/// `pn` falls under the root yet contains `..`, an unsafe relative path, or
-/// escapes the root canonically through a symlink (or broken symlink).
-fn drv_cstub_try_match_root(
-  world : World,
-  pn : String,
-  root_lex : String,
-  token : String,
-) -> (Bool, String, Bool) {
-  if root_lex.length() == 0 {
+/// Precomputes normalized roots, canonical paths, mappable `rt_inc_dirs`, and
+/// the optional `ioerr` sibling once per manifest/flag pass so per-entry checks
+/// never repeat root `stat`/`realpath` calls. Target-path symlink checks stay
+/// per-entry in `drv_cstub_within_canon_root_c`.
+fn drv_cstub_make_map_roots(world : World, map_root : String, rt_inc_dirs : Array[String]) -> CstubMapRoots {
+  let mr = if map_root != "" { drv_strip_trailing_slash(drv_cstub_norm_seps(map_root)) } else { "" }
+  let pkg = drv_cstub_load_root(mr, ".")
+  let rts : Array[CstubRoot] = []
+  let mut ioerr : Option[CstubRoot] = None
+  if map_root != "" {
+    let empty = drv_cstub_make_root("", "", None, false)
+    for ri in 0..<rt_inc_dirs.length() {
+      let rt_dir = rt_inc_dirs[ri]
+      let lex = if rt_dir.length() > 0 { drv_cstub_rt_dir_abs(world, rt_dir) } else { "" }
+      if lex.length() == 0 || drv_cstub_has_dotdot_any_sep(lex) || !fs_exists(world, drv_join_path(lex, "pion_rt.h")) {
+        rts.push(empty)
+        continue
+      }
+      rts.push(drv_cstub_load_root(lex, "__pion_rt_" + ri.to_string() + "__"))
+      if ioerr is None {
+        let d = drv_strip_trailing_slash(drv_cstub_norm_seps(drv_resolve_rel_path(lex, "../std/ioerr/csrc")))
+        if d != "" && !drv_cstub_has_dotdot_any_sep(d) && fs_exists(world, drv_join_path(d, "pion_ioerr.h")) {
+          let dc_opt = drv_cstub_realpath_strict(d)
+          let pd = drv_strip_trailing_slash(drv_cstub_norm_seps(drv_resolve_rel_path(map_root, "../ioerr/csrc")))
+          let mut chosen = drv_cstub_make_root(d, "__pion_ioerr__", dc_opt, drv_lstat_kind(d) != 0)
+          if pd != "" && !drv_cstub_has_dotdot_any_sep(pd) {
+            if (dc_opt, drv_cstub_realpath_strict(pd)) is (Some(dc), Some(pc)) && drv_cstub_path_eq(pc, dc) {
+              chosen = drv_cstub_make_root(pd, "__pion_ioerr__", Some(pc), drv_lstat_kind(pd) != 0)
+            }
+          }
+          ioerr = Some(chosen)
+        }
+      }
+    }
+  }
+  CstubMapRoots::{ mr: mr, pkg: pkg, rts: rts, ioerr: ioerr }
+}
+
+///|
+/// Matches `pn` against precomputed root `r` (lexically or canonically).
+/// Returns `(matched, mapped_or_orig, unsafe_escape)`: `unsafe_escape` is true
+/// on `..`, unsafe relative segments, or canonical symlink escape.
+fn drv_cstub_try_match_root_c(world : World, pn : String, r : CstubRoot) -> (Bool, String, Bool) {
+  if r.lex.length() == 0 {
     return (false, pn, false)
   }
-  let r_lex = drv_strip_trailing_slash(drv_cstub_norm_seps(root_lex))
-  let r_lex_pref = drv_cstub_prefix_slash(r_lex)
-  let lex_exact = drv_cstub_path_eq(pn, r_lex)
-  let lex_under = !lex_exact && drv_cstub_path_has_prefix(pn, r_lex_pref)
-  let r_canon_opt = drv_cstub_realpath_strict(r_lex)
-  let r_canon = match r_canon_opt {
-    Some(v) => v
-    None => ""
-  }
+  let lex_exact = drv_cstub_path_eq(pn, r.lex)
+  let lex_under = !lex_exact && drv_cstub_path_has_prefix(pn, r.lex_pref)
   let mut matched_exact = lex_exact
   let mut matched_under = lex_under
-  let mut base_pref = r_lex_pref
+  let mut base_pref = r.lex_pref
   if !lex_exact && !lex_under {
-    if r_canon.length() == 0 {
+    if r.canon.length() == 0 {
       return (false, pn, false)
     }
-    let r_canon_pref = drv_cstub_prefix_slash(r_canon)
-    if drv_cstub_path_eq(pn, r_canon) {
+    if drv_cstub_path_eq(pn, r.canon) {
       matched_exact = true
-    } else if drv_cstub_path_has_prefix(pn, r_canon_pref) {
+    } else if drv_cstub_path_has_prefix(pn, r.canon_pref) {
       matched_under = true
-      base_pref = r_canon_pref
+      base_pref = r.canon_pref
     } else {
       return (false, pn, false)
     }
   }
-  if drv_cstub_has_dotdot_any_sep(r_lex) || r_canon.length() == 0 {
+  if drv_cstub_has_dotdot_any_sep(r.lex) || r.canon.length() == 0 || drv_cstub_has_dotdot_any_sep(pn) {
     return (true, pn, true)
   }
-  if drv_cstub_has_dotdot_any_sep(pn) {
+  let rel = if matched_exact { "" } else { slice_str(pn, base_pref.length(), pn.length()) }
+  if (matched_under && !drv_cstub_rel_is_safe(rel)) || !drv_cstub_within_canon_root_c(world, r, pn) {
     return (true, pn, true)
   }
-  let rel = if matched_exact {
-    ""
-  } else {
-    slice_str(pn, base_pref.length(), pn.length())
-  }
-  if matched_under && !drv_cstub_rel_is_safe(rel) {
-    return (true, pn, true)
-  }
-  if !drv_cstub_within_canon_root(world, r_lex, pn) {
-    return (true, pn, true)
-  }
-  if rel.length() == 0 {
-    (true, token, false)
-  } else {
-    (true, token + "/" + rel, false)
-  }
+  (true, if rel.length() == 0 { r.token } else { r.token + "/" + rel }, false)
+}
+
+fn drv_cstub_try_match_root(world : World, pn : String, root_lex : String, token : String) -> (Bool, String, Bool) {
+  drv_cstub_try_match_root_c(world, pn, drv_cstub_load_root(root_lex, token))
 }
 
 ///|
 fn drv_cstub_ioerr_dir(world : World, map_root : String, rt_inc_dirs : Array[String]) -> Option[String] {
-  for rt_dir in rt_inc_dirs {
-    if !drv_cstub_rt_mappable(world, map_root, rt_dir) { continue }
-    let d = drv_strip_trailing_slash(drv_cstub_norm_seps(drv_resolve_rel_path(drv_cstub_rt_dir_abs(world, rt_dir), "../std/ioerr/csrc")))
-    if d == "" || drv_cstub_has_dotdot_any_sep(d) || !fs_exists(world, drv_join_path(d, "pion_ioerr.h")) { continue }
-    let pd = drv_strip_trailing_slash(drv_cstub_norm_seps(drv_resolve_rel_path(map_root, "../ioerr/csrc")))
-    if pd != "" && !drv_cstub_has_dotdot_any_sep(pd) {
-      if (drv_cstub_realpath_strict(d), drv_cstub_realpath_strict(pd)) is (Some(dc), Some(pc)) && drv_cstub_path_eq(pc, dc) { return Some(pd) }
-    }
-    return Some(d)
+  match drv_cstub_make_map_roots(world, map_root, rt_inc_dirs).ioerr {
+    Some(r) => Some(r.lex)
+    None => None
   }
-  None
 }
 
 ///|
-/// Relativizes `p` against `map_root` (`./...`), a mappable `rt_inc_dirs[i]`
-/// containing `pion_rt.h` (`__pion_rt_<i>__/...`), or its sibling
-/// `../std/ioerr/csrc` containing `pion_ioerr.h` (`__pion_ioerr__/...`).
-/// External/system paths stay absolute with `unsafe = false`. Paths under a
-/// mapped root that contain `..` or escape via symlink return `(pn, true)` so
-/// the manifest is kept non-relocatable (`scope:<src_path>`).
-fn drv_cstub_key_path_checked(
-  world : World,
-  map_root : String,
-  rt_inc_dirs : Array[String],
-  p : String,
-) -> (String, Bool) {
+/// Relativizes `p` against `roots` (`./...`, `__pion_rt_<i>__/...`,
+/// `__pion_ioerr__/...`). External paths stay absolute with `unsafe = false`.
+fn drv_cstub_key_path_checked_with(world : World, roots : CstubMapRoots, p : String) -> (String, Bool) {
   let pn = drv_cstub_norm_seps(p)
-  if map_root == "" || pn.length() == 0 {
+  if roots.mr == "" || pn.length() == 0 {
     return (pn, false)
   }
-  let (m_pkg, pkg_out, pkg_bad) = drv_cstub_try_match_root(world, pn, map_root, ".")
-  if m_pkg {
-    return (pkg_out, pkg_bad)
-  }
-  for ri in 0..<rt_inc_dirs.length() {
-    if drv_cstub_rt_mappable(world, map_root, rt_inc_dirs[ri]) {
-      let (m_rt, rt_out, rt_bad) = drv_cstub_try_match_root(world, pn, drv_cstub_rt_dir_abs(world, rt_inc_dirs[ri]), "__pion_rt_" + ri.to_string() + "__")
+  let (m_pkg, pkg_out, pkg_bad) = drv_cstub_try_match_root_c(world, pn, roots.pkg)
+  if m_pkg { return (pkg_out, pkg_bad) }
+  for r in roots.rts {
+    if r.lex != "" {
+      let (m_rt, rt_out, rt_bad) = drv_cstub_try_match_root_c(world, pn, r)
       if m_rt { return (rt_out, rt_bad) }
     }
   }
-  if drv_cstub_ioerr_dir(world, map_root, rt_inc_dirs) is Some(id) {
-    let (m_io, io_out, io_bad) = drv_cstub_try_match_root(world, pn, id, "__pion_ioerr__")
+  if roots.ioerr is Some(ir) {
+    let (m_io, io_out, io_bad) = drv_cstub_try_match_root_c(world, pn, ir)
     if m_io { return (io_out, io_bad) }
   }
   (pn, false)
 }
 
+fn drv_cstub_key_path_checked(world : World, map_root : String, rt_inc_dirs : Array[String], p : String) -> (String, Bool) {
+  drv_cstub_key_path_checked_with(world, drv_cstub_make_map_roots(world, map_root, rt_inc_dirs), p)
+}
+
 ///|
-fn drv_cstub_key_rt_inc_dirs_joined(
-  world : World,
-  map_root : String,
-  key_src : String,
-  rt_inc_dirs : Array[String],
-) -> String {
+fn drv_cstub_key_rt_inc_dirs_joined(world : World, map_root : String, key_src : String, rt_inc_dirs : Array[String]) -> String {
   if map_root == "" || !drv_starts_with(key_src, "./") {
     return drv_join_char(rt_inc_dirs, "\n")
   }
+  let roots = drv_cstub_make_map_roots(world, map_root, rt_inc_dirs)
   let out : Array[String] = []
-  let mut ri = 0
-  while ri < rt_inc_dirs.length() {
-    if drv_cstub_rt_mappable(world, map_root, rt_inc_dirs[ri]) {
-      let rt_abs = drv_cstub_rt_dir_abs(world, rt_inc_dirs[ri])
-      let (m_pkg, pkg_out, pkg_bad) = drv_cstub_try_match_root(world, rt_abs, map_root, ".")
-      if m_pkg {
-        if !pkg_bad {
-          out.push(pkg_out)
-        } else {
-          out.push(rt_inc_dirs[ri])
-        }
-      } else {
-        out.push("__pion_rt_" + ri.to_string() + "__")
-      }
+  for ri in 0..<rt_inc_dirs.length() {
+    let r = roots.rts[ri]
+    if r.lex != "" {
+      let (m_pkg, pkg_out, pkg_bad) = drv_cstub_try_match_root_c(world, r.lex, roots.pkg)
+      out.push(if m_pkg { if !pkg_bad { pkg_out } else { rt_inc_dirs[ri] } } else { r.token })
     } else {
       out.push(rt_inc_dirs[ri])
     }
-    ri = ri + 1
   }
   drv_join_char(out, "\n")
 }
@@ -1003,8 +1017,9 @@ fn drv_cstub_key_cc_flags(
   if map_root == "" || !drv_starts_with(key_src, "./") {
     return eff_cc_flags
   }
+  let roots = drv_cstub_make_map_roots(world, map_root, rt_inc_dirs)
   let map_dir = fn(d : String) -> String {
-    let (mapped, bad) = drv_cstub_key_path_checked(world, map_root, rt_inc_dirs, d)
+    let (mapped, bad) = drv_cstub_key_path_checked_with(world, roots, d)
     if bad { d } else { mapped }
   }
   let out : Array[String] = []
@@ -1028,140 +1043,84 @@ fn drv_cstub_key_cc_flags(
 }
 
 ///|
-fn drv_cstub_append_rt_prefix_maps_and_incs(
-  world : World,
-  argv : Array[String],
-  compiler : String,
-  map_root : String,
-  rt_inc_dirs : Array[String],
-) -> Unit {
+fn drv_cstub_append_rt_prefix_maps_and_incs(world : World, argv : Array[String], compiler : String, map_root : String, rt_inc_dirs : Array[String]) -> Unit {
   let prefix = if drv_is_clang_cl_driver(drv_cc_exe(world, compiler)) { "/clang:" } else { "" }
+  let roots = drv_cstub_make_map_roots(world, map_root, rt_inc_dirs)
   if map_root != "" {
     argv.push(prefix + "-ffile-prefix-map=" + map_root + "=.")
-    let mr = drv_strip_trailing_slash(drv_cstub_norm_seps(map_root))
     let map_dir = fn(d : String, tok : String) -> Unit {
-      if !drv_cstub_path_eq(d, mr) && !drv_cstub_path_has_prefix(d, drv_cstub_prefix_slash(mr)) {
-        let (m, out, bad) = drv_cstub_try_match_root(world, d, map_root, ".")
+      if !drv_cstub_path_eq(d, roots.mr) && !drv_cstub_path_has_prefix(d, roots.pkg.lex_pref) {
+        let (m, out, bad) = drv_cstub_try_match_root_c(world, d, roots.pkg)
         argv.push(prefix + "-ffile-prefix-map=" + d + "=" + (if m && !bad { out } else { tok }))
       }
     }
-    for ri in 0..<rt_inc_dirs.length() {
-      if drv_cstub_rt_mappable(world, map_root, rt_inc_dirs[ri]) {
-        map_dir(drv_cstub_rt_dir_abs(world, rt_inc_dirs[ri]), "__pion_rt_" + ri.to_string() + "__")
-      }
+    for r in roots.rts {
+      if r.lex != "" { map_dir(r.lex, r.token) }
     }
-    if drv_cstub_ioerr_dir(world, map_root, rt_inc_dirs) is Some(id) {
-      map_dir(id, "__pion_ioerr__")
-    }
+    if roots.ioerr is Some(ir) { map_dir(ir.lex, ir.token) }
   }
-  for rt_dir in rt_inc_dirs {
-    argv.push("-I" + (if drv_cstub_rt_mappable(world, map_root, rt_dir) { drv_cstub_rt_dir_abs(world, rt_dir) } else { rt_dir }))
+  for ri in 0..<rt_inc_dirs.length() {
+    argv.push("-I" + (if ri < roots.rts.length() && roots.rts[ri].lex != "" { roots.rts[ri].lex } else { rt_inc_dirs[ri] }))
   }
 }
 
 ///|
-/// Expands a single entry from a `scope:reloc` `v5` dependency manifest into
-/// an absolute path in the current worktree. Rejects `..` segments (across both
-/// `/` and `\`), invalid/unmappable `__pion_rt_<i>__` indices, non-absolute
-/// external tokens, and symlink escapes out of `map_root`/`rt_inc_dirs[i]`.
-fn drv_cstub_expand_dep_path(
-  world : World,
-  map_root : String,
-  rt_inc_dirs : Array[String],
-  raw : String,
-) -> Option[String] {
-  if raw.length() == 0 {
-    return None
-  }
-  let mr = if map_root != "" {
-    drv_strip_trailing_slash(drv_cstub_norm_seps(map_root))
-  } else {
-    ""
-  }
+/// Expands a single entry from a `scope:reloc` `v5` dependency manifest using
+/// precomputed `roots`. Rejects `..`, invalid/unmappable `__pion_rt_<i>__`,
+/// non-absolute external tokens, and symlink escapes out of mapped roots.
+fn drv_cstub_expand_dep_path_with(world : World, roots : CstubMapRoots, raw : String) -> Option[String] {
+  if raw.length() == 0 { return None }
   if raw == "." {
-    if mr == "" || drv_cstub_has_dotdot_any_sep(mr) || !drv_cstub_within_canon_root(world, mr, mr) {
-      return None
-    }
-    return Some(mr)
+    return if roots.mr != "" && !drv_cstub_has_dotdot_any_sep(roots.mr) && roots.pkg.exists && roots.pkg.canon.length() > 0 { Some(roots.mr) } else { None }
   }
-  let resolve_under = fn(base : String, rel : String) -> Option[String] {
-    if !drv_cstub_rel_is_safe(rel) {
-      return None
-    }
-    let abs = base + "/" + rel
-    if !drv_cstub_within_canon_root(world, base, abs) {
-      return None
-    }
+  let resolve_under = fn(r : CstubRoot, rel : String) -> Option[String] {
+    if !drv_cstub_rel_is_safe(rel) { return None }
+    let abs = r.lex + "/" + rel
+    if !drv_cstub_within_canon_root_c(world, r, abs) { return None }
     Some(abs)
   }
   if drv_starts_with(raw, "./") || drv_starts_with(raw, ".\\") {
-    if mr == "" || drv_cstub_has_dotdot_any_sep(mr) {
-      return None
-    }
-    let ln = drv_cstub_replace_backslash(raw)
-    return resolve_under(mr, slice_str(ln, 2, ln.length()))
+    if roots.mr == "" || drv_cstub_has_dotdot_any_sep(roots.mr) { return None }
+    return resolve_under(roots.pkg, slice_str(drv_cstub_replace_backslash(raw), 2, raw.length()))
   }
   if drv_starts_with(raw, "__pion_rt_") {
     let ln = drv_cstub_replace_backslash(raw)
     let end = drv_find_substr(ln, "__", 10)
-    if end <= 10 {
-      return None
-    }
+    if end <= 10 { return None }
     let idx = drv_cstub_parse_nonneg_int(slice_str(ln, 10, end))
-    if idx < 0 || idx >= rt_inc_dirs.length() {
-      return None
-    }
-    if !drv_cstub_rt_mappable(world, map_root, rt_inc_dirs[idx]) {
-      return None
-    }
-    let rt_abs = drv_cstub_rt_dir_abs(world, rt_inc_dirs[idx])
+    if idx < 0 || idx >= roots.rts.length() || roots.rts[idx].lex == "" { return None }
+    let r = roots.rts[idx]
     let after = slice_str(ln, end + 2, ln.length())
     if after.length() == 0 {
-      if !drv_cstub_within_canon_root(world, rt_abs, rt_abs) {
-        return None
-      }
-      return Some(rt_abs)
+      return if r.exists && r.canon.length() > 0 { Some(r.lex) } else { None }
     }
-    if !drv_starts_with(after, "/") {
-      return None
-    }
-    return resolve_under(rt_abs, slice_str(after, 1, after.length()))
+    return if drv_starts_with(after, "/") { resolve_under(r, slice_str(after, 1, after.length())) } else { None }
   }
   if raw == "__pion_ioerr__" || drv_starts_with(raw, "__pion_ioerr__/") || drv_starts_with(raw, "__pion_ioerr__\\") {
-    let id = match drv_cstub_ioerr_dir(world, map_root, rt_inc_dirs) { Some(d) => d, None => return None }
+    let ir = match roots.ioerr { Some(r) => r, None => return None }
     if raw.length() == 14 {
-      return if drv_cstub_within_canon_root(world, id, id) { Some(id) } else { None }
+      return if ir.exists && ir.canon.length() > 0 { Some(ir.lex) } else { None }
     }
-    return resolve_under(id, slice_str(drv_cstub_replace_backslash(raw), 15, raw.length()))
+    return resolve_under(ir, slice_str(drv_cstub_replace_backslash(raw), 15, raw.length()))
   }
   let ln = drv_cstub_norm_seps(raw)
-  if !drv_starts_with(ln, "/") && !drv_is_drive_abs(ln) {
-    return None
-  }
-  let root_ok = fn(root : String) -> Bool {
-    if drv_cstub_path_eq(ln, root) || drv_cstub_path_has_prefix(ln, drv_cstub_prefix_slash(root)) {
-      if drv_cstub_has_dotdot_any_sep(raw) || !drv_cstub_within_canon_root(world, root, ln) {
-        return false
-      }
+  if !drv_starts_with(ln, "/") && !drv_is_drive_abs(ln) { return None }
+  let root_ok = fn(r : CstubRoot) -> Bool {
+    if drv_cstub_path_eq(ln, r.lex) || drv_cstub_path_has_prefix(ln, r.lex_pref) {
+      return !drv_cstub_has_dotdot_any_sep(raw) && drv_cstub_within_canon_root_c(world, r, ln)
     }
     true
   }
-  if mr != "" && !root_ok(mr) {
-    return None
+  if roots.mr != "" && !root_ok(roots.pkg) { return None }
+  for r in roots.rts {
+    if r.lex != "" && !root_ok(r) { return None }
   }
-  let mut ri = 0
-  while ri < rt_inc_dirs.length() {
-    if drv_cstub_rt_mappable(world, map_root, rt_inc_dirs[ri]) {
-      if !root_ok(drv_cstub_rt_dir_abs(world, rt_inc_dirs[ri])) {
-        return None
-      }
-    }
-    ri = ri + 1
-  }
-  if drv_cstub_ioerr_dir(world, map_root, rt_inc_dirs) is Some(id) && !root_ok(id) {
-    return None
-  }
+  if roots.ioerr is Some(ir) && !root_ok(ir) { return None }
   Some(ln)
+}
+
+fn drv_cstub_expand_dep_path(world : World, map_root : String, rt_inc_dirs : Array[String], raw : String) -> Option[String] {
+  drv_cstub_expand_dep_path_with(world, drv_cstub_make_map_roots(world, map_root, rt_inc_dirs), raw)
 }
 
 ///|
@@ -2146,6 +2105,7 @@ fn drv_cstub_read_dep_manifest(
   if acount < 0 || lines.length() != hcount + scount + acount + 6 {
     return None
   }
+  let roots = drv_cstub_make_map_roots(world, if is_reloc { map_root } else { "" }, rt_inc_dirs)
   let read_sec = fn(start : Int, count : Int, out_keys : Option[Array[String]], out_abs : Array[String]) -> Bool {
     let mut i = 0
     while i < count {
@@ -2155,7 +2115,7 @@ fn drv_cstub_read_dep_manifest(
       }
       let exp = if is_reloc && !drv_cstub_is_absent_rule(l) {
         let plain = drv_strip_trailing_slash(l)
-        match drv_cstub_expand_dep_path(world, map_root, rt_inc_dirs, plain) {
+        match drv_cstub_expand_dep_path_with(world, roots, plain) {
           Some(v) => if plain == l { v } else { v + "/" }
           None => return false
         }
@@ -2569,11 +2529,12 @@ fn drv_cstub_parse_and_hash_deps(
   let hash_abs_hdrs : Array[String] = []
   let out_sys_dirs : Array[String] = []
   let out_absent : Array[String] = []
+  let reloc_roots = drv_cstub_make_map_roots(world, if reloc { map_root } else { "" }, rt_inc_dirs)
   let relativize = fn(src : Array[String], out_keys : Array[String], out_abs : Option[Array[String]]) -> Bool {
     let mut ri = 0
     while ri < src.length() {
       let plain = drv_strip_trailing_slash(src[ri])
-      let (kp, bad) = drv_cstub_key_path_checked(world, map_root, rt_inc_dirs, plain)
+      let (kp, bad) = drv_cstub_key_path_checked_with(world, reloc_roots, plain)
       if bad {
         return false
       }
