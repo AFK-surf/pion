@@ -335,9 +335,11 @@ pub struct PackageManifest {
   /// `[targets]` file-level conditional compilation rules: normalized relative
   /// path -> non-empty array of valid target/group predicates (OR semantics).
   target_rules : Map[String, Array[String]]
-  /// `[native] allow_deps = [...]`: exact canonical `[package].name` allowlist
-  /// permitting external (`git` / registry) dependencies to use `[link*]` or
-  /// `extern "C"`. Effective only on the root (or root workspace) manifest.
+  /// `[native] allow_deps = [...]`: exact canonical `[package].name` or
+  /// source-qualified `<pkg>@<url>[#<subdir>]` / `<pkg>@path:<abs>` allowlist
+  /// permitting external (`git` / registry) dependencies to use `[link*]`,
+  /// `extern "C"`, or ambient file I/O builtins. Effective only on the root (or
+  /// root workspace) manifest.
   native_allow_deps : Array[String]
 }
 
@@ -705,6 +707,79 @@ fn pkg_strip_userinfo(auth : String) -> String {
 }
 
 ///|
+/// First index of `ch` in `s` from `start`, or -1. For URLs, which have no quoting (`toml_find_char` skips text in quotes).
+fn pkg_find_byte(s : String, ch : Int, start : Int) -> Int {
+  let mut i = start
+  while i < s.length() {
+    if str_code_at(s, i) == ch {
+      return i
+    }
+    i = i + 1
+  }
+  -1
+}
+
+///|
+fn pkg_hex_val(c : Int) -> Int {
+  if c >= 48 && c <= 57 {
+    c - 48
+  } else if c >= 65 && c <= 70 {
+    c - 55
+  } else if c >= 97 && c <= 102 {
+    c - 87
+  } else {
+    -1
+  }
+}
+
+///|
+/// Percent-decoding of the ASCII bytes an authority can be split at, as git does before it looks for the host.
+fn pkg_git_url_decode(s : String) -> String {
+  let sb = StringBuilder()
+  let n = s.length()
+  let mut i = 0
+  while i < n {
+    let hi = if str_code_at(s, i) == 37 && i + 2 < n { pkg_hex_val(str_code_at(s, i + 1)) } else { -1 }
+    let lo = if hi >= 0 { pkg_hex_val(str_code_at(s, i + 2)) } else { -1 }
+    if hi >= 0 && lo >= 0 && hi * 16 + lo > 0 && hi * 16 + lo < 128 {
+      sb.write_char((hi * 16 + lo).unsafe_to_char())
+      i = i + 3
+    } else {
+      sb.write_string(slice_str(s, i, i + 1))
+      i = i + 1
+    }
+  }
+  sb.to_string()
+}
+
+///|
+/// Whether the host git connects to is what follows the last `@` of `auth` (already decoded): no `/` in it,
+/// no unclosed `[`, and nothing but `:<digits>` (at least one digit) after a `]`.
+fn pkg_git_authority_is_plain(auth : String) -> Bool {
+  if pkg_find_byte(auth, 47, 0) >= 0 {
+    return false
+  }
+  let close = pkg_find_byte(auth, 93, 0)
+  if close < 0 {
+    return pkg_find_byte(auth, 91, 0) < 0
+  }
+  if close + 1 == auth.length() {
+    return true
+  }
+  if str_code_at(auth, close + 1) != 58 || close + 2 >= auth.length() {
+    return false
+  }
+  let mut i = close + 2
+  while i < auth.length() {
+    if str_code_at(auth, i) < 48 || str_code_at(auth, i) > 57 {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+///|
 fn pkg_clean_git_net_path(raw_path : String, host_only : String) -> String {
   let mut start = 0
   let n = raw_path.length()
@@ -740,6 +815,10 @@ pub fn pkg_git_repo_key(url : String) -> String {
   }
   if scheme_end > 0 {
     let scheme = pkg_ascii_lower(slice_str(url, 0, scheme_end))
+    if scheme != "https" && scheme != "http" && scheme != "ssh" && scheme != "git" && scheme != "file" &&
+      scheme != "git+ssh" && scheme != "ssh+git" && scheme != "git+https" && scheme != "git+http" {
+      return "raw:" + url
+    }
     let rest = slice_str(url, scheme_end + 3, n)
     if scheme == "file" {
       let mut p = rest
@@ -749,13 +828,28 @@ pub fn pkg_git_repo_key(url : String) -> String {
       }
       return "file:" + pkg_strip_git_suffix(p)
     }
-    let slash = toml_find_char(rest, 47, 0)
-    let raw_auth = if slash >= 0 { slice_str(rest, 0, slash) } else { rest }
-    let raw_path = if slash >= 0 { slice_str(rest, slash + 1, rest.length()) } else { "" }
+    // curl ends an `http(s)://` authority at the first `/`, `?` or `#`; a `\` is rejected as `raw:<url>` because parsers disagree on it.
+    // git percent-decodes every other URL before it looks for the host, and takes a bracketed host first. An authority they read otherwise names no repository.
+    let is_http = scheme == "https" || scheme == "http" || scheme == "git+https" || scheme == "git+http"
+    let mut auth_end = 0
+    while auth_end < rest.length() {
+      let c = str_code_at(rest, auth_end)
+      if c == 47 || (is_http && (c == 63 || c == 35 || c == 92)) {
+        break
+      }
+      auth_end = auth_end + 1
+    }
+    let raw_auth = slice_str(rest, 0, auth_end)
+    if (is_http && auth_end < rest.length() && str_code_at(rest, auth_end) == 92) ||
+      (!is_http && !pkg_git_authority_is_plain(pkg_git_url_decode(raw_auth))) {
+      return "raw:" + url
+    }
+    let path_start = if auth_end < rest.length() && str_code_at(rest, auth_end) == 47 { auth_end + 1 } else { auth_end }
+    let raw_path = slice_str(rest, path_start, rest.length())
     let mut host_port = pkg_ascii_lower(pkg_strip_userinfo(raw_auth))
     if (scheme == "https" || scheme == "git+https") && pkg_ends_with(host_port, ":443") {
       host_port = slice_str(host_port, 0, host_port.length() - 4)
-    } else if scheme == "http" && pkg_ends_with(host_port, ":80") {
+    } else if (scheme == "http" || scheme == "git+http") && pkg_ends_with(host_port, ":80") {
       host_port = slice_str(host_port, 0, host_port.length() - 3)
     } else if (scheme == "ssh" || scheme == "git+ssh") && pkg_ends_with(host_port, ":22") {
       host_port = slice_str(host_port, 0, host_port.length() - 3)
@@ -763,10 +857,10 @@ pub fn pkg_git_repo_key(url : String) -> String {
       host_port = slice_str(host_port, 0, host_port.length() - 5)
     }
     let host_only = if host_port.length() > 0 && str_code_at(host_port, 0) == 91 {
-      let rbr = toml_find_char(host_port, 93, 0)
+      let rbr = pkg_find_byte(host_port, 93, 0)
       if rbr >= 0 { slice_str(host_port, 0, rbr + 1) } else { host_port }
     } else {
-      let col = toml_find_char(host_port, 58, 0)
+      let col = pkg_find_byte(host_port, 58, 0)
       if col >= 0 { slice_str(host_port, 0, col) } else { host_port }
     }
     let clean_path = pkg_clean_git_net_path(raw_path, host_only)
@@ -780,9 +874,12 @@ pub fn pkg_git_repo_key(url : String) -> String {
     !is_win_drive &&
     str_code_at(url, 0) != 47 &&
     str_code_at(url, 0) != 46 {
-    let colon = toml_find_char(url, 58, 0)
-    let slash = toml_find_char(url, 47, 0)
+    let colon = pkg_find_byte(url, 58, 0)
+    let slash = pkg_find_byte(url, 47, 0)
     if colon > 0 && (slash < 0 || colon < slash) {
+      if (colon + 1 < n && str_code_at(url, colon + 1) == 58) || !pkg_git_authority_is_plain(slice_str(url, 0, colon)) {
+        return "raw:" + url
+      }
       let host = pkg_ascii_lower(pkg_strip_userinfo(slice_str(url, 0, colon)))
       let clean_path = pkg_clean_git_net_path(slice_str(url, colon + 1, n), host)
       return "net:" + host + "/" + clean_path
@@ -2677,34 +2774,16 @@ pub fn parse_pion_toml(text : String) -> Result[PackageManifest, String] {
           let mut vi = 0
           while vi < vs.length() {
             let entry = vs[vi]
-            let mut has_wild = false
-            let mut ci = 0
-            while ci < entry.length() {
-              if str_code_at(entry, ci) == 42 {
-                has_wild = true
-                break
-              }
-              ci = ci + 1
+            match manifest_parse_native_allow_entry(entry) {
+              Err(msg) =>
+                return Err(
+                  "pion.toml line " +
+                  start_line.to_string() +
+                  ": " +
+                  msg,
+                )
+              Ok(_) => push_unique_lib(native_allow_deps, entry)
             }
-            if has_wild {
-              return Err(
-                "pion.toml line " +
-                start_line.to_string() +
-                ": wildcard `" +
-                entry +
-                "` is not allowed in [native].allow_deps; list exact package names",
-              )
-            }
-            if !manifest_valid_dep_name(entry) {
-              return Err(
-                "pion.toml line " +
-                start_line.to_string() +
-                ": invalid package name `" +
-                entry +
-                "` in [native].allow_deps",
-              )
-            }
-            push_unique_lib(native_allow_deps, entry)
             vi = vi + 1
           }
         }
@@ -4384,6 +4463,107 @@ pub fn manifest_valid_dep_name(name : String) -> Bool {
     i = i + 1
   }
   true
+}
+
+///|
+/// Parses one `[native].allow_deps` entry into `(pkg_name, origin_spec)`.
+/// `origin_spec` is `""` for bare canonical package names, or `<url>`,
+/// `<url>#<subdir>`, or `path:<abs_dir>` for source-qualified entries.
+pub fn manifest_parse_native_allow_entry(
+  entry : String,
+) -> Result[(String, String), String] {
+  let n = entry.length()
+  let mut at = -1
+  let mut ci = 0
+  while ci < n {
+    let c = str_code_at(entry, ci)
+    if c == 42 {
+      return Err(
+        "wildcard `" +
+        entry +
+        "` is not allowed in [native].allow_deps; list exact package names or \"<pkg>@<url>[#<subdir>]\"",
+      )
+    }
+    if at < 0 && c == 64 {
+      at = ci
+    }
+    ci = ci + 1
+  }
+  if at < 0 {
+    if !manifest_valid_dep_name(entry) {
+      return Err(
+        "invalid package name `" + entry + "` in [native].allow_deps",
+      )
+    }
+    return Ok((entry, ""))
+  }
+  let pkg = slice_str(entry, 0, at)
+  let spec = slice_str(entry, at + 1, n)
+  if !manifest_valid_dep_name(pkg) {
+    return Err(
+      "invalid package name `" + pkg + "` in [native].allow_deps",
+    )
+  }
+  if spec.length() == 0 {
+    return Err(
+      "invalid source qualifier in `" + entry + "` in [native].allow_deps",
+    )
+  }
+  let mut si = 0
+  while si < spec.length() {
+    let c = str_code_at(spec, si)
+    if c <= 32 || c == 127 || c == 124 {
+      return Err(
+        "invalid source qualifier in `" + entry + "` in [native].allow_deps",
+      )
+    }
+    si = si + 1
+  }
+  if mf_starts_with(spec, "path:") {
+    let p = slice_str(spec, 5, spec.length())
+    let is_win_abs = p.length() >= 3 &&
+      ((str_code_at(p, 0) >= 65 && str_code_at(p, 0) <= 90) ||
+        (str_code_at(p, 0) >= 97 && str_code_at(p, 0) <= 122)) &&
+      str_code_at(p, 1) == 58 &&
+      (str_code_at(p, 2) == 47 || str_code_at(p, 2) == 92)
+    if !mf_starts_with(p, "/") && !is_win_abs {
+      return Err(
+        "invalid path source qualifier in `" +
+        entry +
+        "` in [native].allow_deps (expected absolute path after `path:`)",
+      )
+    }
+    return Ok((pkg, spec))
+  }
+  let mut hash = -1
+  let mut hi = 0
+  while hi < spec.length() {
+    if str_code_at(spec, hi) == 35 {
+      hash = hi
+    }
+    hi = hi + 1
+  }
+  if hash >= 0 {
+    let url = slice_str(spec, 0, hash)
+    let sub = slice_str(spec, hash + 1, spec.length())
+    if url.length() == 0 {
+      return Err(
+        "invalid source qualifier in `" + entry + "` in [native].allow_deps (empty git URL)",
+      )
+    }
+    if sub.length() == 0 || mf_starts_with(sub, "/") || toml_find_char(sub, 92, 0) >= 0 || toml_find_char(sub, 35, 0) >= 0 {
+      return Err(
+        "invalid subdir `" + sub + "` in [native].allow_deps",
+      )
+    }
+    let norm_sub = pkg_normalize_subdir(sub)
+    if norm_sub.length() == 0 || norm_sub == ".." || mf_starts_with(norm_sub, "../") {
+      return Err(
+        "invalid subdir `" + sub + "` in [native].allow_deps",
+      )
+    }
+  }
+  Ok((pkg, spec))
 }
 
 ///|

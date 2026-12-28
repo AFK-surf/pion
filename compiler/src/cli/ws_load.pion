@@ -1596,6 +1596,10 @@ struct DrvGitCtx {
   fetched : Map[String, Bool]
   ws_root : Option[DrvEnclosingWs]
   ws_member_canon : Map[String, Bool]
+  /// Set when a workspace member directory is missing, lacks `pion.toml`, or
+  /// fails to read/parse so bare `[native] allow_deps` fails closed.
+  mut has_unreadable_member : Bool
+  mut unreadable_member_reason : String
   /// Manifests met on walks to enclosing workspaces, by directory.
   ws_cache : Map[String, DrvWsWalkEntry]
   anchor_root : String
@@ -7362,11 +7366,19 @@ struct DrvNativeDepFinding {
   ignored_allow_manifests : Array[String]
   /// The one manifest whose `[native] allow_deps` counts for this load.
   root_manifest : String
+  /// Suggested `[native] allow_deps` entry (`pkg` or `pkg@<origin>`), or `""` when unqualifiable.
+  suggested_allow : String
+  /// Explanation when bare `pkg_name` cannot authorize this source.
+  bare_reject_reason : String
 }
 
 ///|
 fn drv_native_allow_hint(f : DrvNativeDepFinding) -> String {
-  "add \"" + f.pkg_name + "\" to [native] allow_deps in root pion.toml (" + f.root_manifest + ")"
+  if f.suggested_allow.length() == 0 {
+    "cannot safely match source URL in [native] allow_deps in root pion.toml (" + f.root_manifest + ")"
+  } else {
+    "add \"" + f.suggested_allow + "\" to [native] allow_deps in root pion.toml (" + f.root_manifest + ")"
+  }
 }
 
 ///|
@@ -7630,6 +7642,281 @@ fn drv_ws_find_extern_c_lazy(world : World, node : PkgNodeInput) -> Result[Array
 }
 
 ///|
+fn drv_native_git_url_key(world : World, ctx : DrvGitCtx, url : String) -> String {
+  let low = drv_ascii_lower(url)
+  let mut base = drv_git_repo_key(world, ctx, url)
+  if drv_starts_with(base, "raw:") {
+    return base
+  }
+  if drv_starts_with(base, "file:") && base.length() > 10 &&
+    slice_str(base, base.length() - 5, base.length()) == "/.git" {
+    base = "file:" + pkg_strip_git_suffix(slice_str(base, 5, base.length() - 5))
+  }
+  if drv_starts_with(low, "http://") || drv_starts_with(low, "git+http://") {
+    "http:" + base
+  } else if drv_starts_with(low, "git://") {
+    "git-proto:" + base
+  } else {
+    base
+  }
+}
+
+///|
+fn drv_native_git_origin_key(
+  world : World,
+  ctx : DrvGitCtx,
+  url : String,
+  subdir : String,
+) -> String {
+  let uk = drv_native_git_url_key(world, ctx, url)
+  let sub = pkg_normalize_subdir(subdir)
+  if sub.length() > 0 { uk + "\n" + sub } else { uk }
+}
+
+///|
+fn drv_native_git_origin_display(url : String, subdir : String) -> String {
+  let u = pkg_strip_git_suffix(url)
+  let sub = pkg_normalize_subdir(subdir)
+  if sub.length() > 0 { u + "#" + sub } else { u }
+}
+
+///|
+/// Computes `(origin_key, origin_display, qualifiable)` for an external node.
+/// Strips `dev<n>|` prefixes and git `rev` so updates within the same `(url, subdir)`
+/// keep matching, while keeping distinct subdirs, URLs, plaintext schemes, and
+/// external non-git paths strictly separated.
+fn drv_native_dep_origin(
+  world : World,
+  ctx : DrvGitCtx,
+  base_sid : String,
+  node_canon : String,
+  node_key : String,
+) -> (String, String, Bool) {
+  if drv_starts_with(base_sid, "git|") {
+    let parts = drv_split_char(base_sid, 124)
+    if parts.length() == 5 {
+      let ok = drv_native_git_origin_key(world, ctx, parts[1], parts[3])
+      let disp = drv_native_git_origin_display(parts[1], parts[3])
+      (ok, disp, !drv_starts_with(ok, "raw:"))
+    } else {
+      ("raw:" + base_sid, base_sid, false)
+    }
+  } else {
+    ("path:" + node_key, "path:" + node_canon, true)
+  }
+}
+
+///|
+fn drv_native_allow_spec_key(world : World, ctx : DrvGitCtx, spec : String) -> String {
+  if drv_starts_with(spec, "path:") {
+    let is_win = unsafe { c_cli_is_windows() } != 0
+    let raw_p = slice_str(spec, 5, spec.length())
+    let canon = if fs_exists(world, raw_p) {
+      drv_canon_dir_cached(world, ctx.canon_memo, raw_p)
+    } else {
+      drv_normalize_path(raw_p)
+    }
+    return "path:" + drv_slash_key(is_win, canon)
+  }
+  let mut hash = -1
+  let mut i = 0
+  while i < spec.length() {
+    if str_code_at(spec, i) == 35 {
+      hash = i
+    }
+    i = i + 1
+  }
+  if hash >= 0 {
+    drv_native_git_origin_key(
+      world,
+      ctx,
+      slice_str(spec, 0, hash),
+      slice_str(spec, hash + 1, spec.length()),
+    )
+  } else {
+    drv_native_git_origin_key(world, ctx, spec, "")
+  }
+}
+
+///|
+fn drv_native_allow_list_matches(
+  world : World,
+  ctx : DrvGitCtx,
+  allow_list : Array[String],
+  pkg_name : String,
+  origin_key : String,
+  qualifiable : Bool,
+) -> Bool {
+  for entry in allow_list {
+    match manifest_parse_native_allow_entry(entry) {
+      Ok((epkg, espec)) =>
+        if epkg == pkg_name {
+          if espec.length() == 0 {
+            return true
+          }
+          if qualifiable && drv_native_allow_spec_key(world, ctx, espec) == origin_key {
+            return true
+          }
+        }
+      Err(_) => ()
+    }
+  }
+  false
+}
+
+///|
+fn drv_native_find_ws_dep(ws_deps : Array[ManifestDep], name : String) -> Option[ManifestDep] {
+  for wd in ws_deps {
+    if wd.name == name {
+      return Some(wd)
+    }
+  }
+  None
+}
+
+///|
+fn drv_native_record_origin(
+  m : Map[String, Array[(String, String)]],
+  pkg_name : String,
+  key : String,
+  display : String,
+) -> Unit {
+  let list = match m.get(pkg_name) {
+    Some(xs) => xs
+    None => {
+      let xs : Array[(String, String)] = []
+      m.set(pkg_name, xs)
+      xs
+    }
+  }
+  for item in list {
+    if item.0 == key {
+      return
+    }
+  }
+  list.push((key, display))
+}
+
+///|
+fn drv_native_origins_contain(list : Array[(String, String)], key : String) -> Bool {
+  for item in list {
+    if item.0 == key {
+      return true
+    }
+  }
+  false
+}
+
+///|
+/// Collects git/registry, path, and std sources directly declared by
+/// `authority_mf` (and workspace member manifests in `ctx.ws_member_canon`),
+/// workspace member package names, and `ctx.old_lock` entries. Marks
+/// `ctx.has_unreadable_member` if any workspace member manifest cannot be read.
+fn drv_collect_root_native_origins(
+  world : World,
+  ctx : DrvGitCtx,
+  authority_mf : PackageManifest,
+  auth_dir_canon : String,
+  manifest_paths : Array[String],
+  manifest_texts : Map[String, String],
+) -> (Map[String, Array[(String, String)]], Map[String, Array[(String, String)]], Map[String, Array[(String, String)]]) {
+  let out : Map[String, Array[(String, String)]] = Map([])
+  let local_out : Map[String, Array[(String, String)]] = Map([])
+  let lock_out : Map[String, Array[(String, String)]] = Map([])
+  let is_win = unsafe { c_cli_is_windows() } != 0
+  let auth_key = drv_slash_key(is_win, auth_dir_canon)
+  let ws_deps = authority_mf.workspace_deps
+  let record_dep = fn(base_dir : String, dep : ManifestDep) -> Unit {
+    let (eff, eff_base) = if dep.workspace {
+      (drv_native_find_ws_dep(ws_deps, dep.name), auth_dir_canon)
+    } else {
+      (Some(dep), base_dir)
+    }
+    match eff {
+      Some(d) => {
+        let pkg_name = if dep.package.length() > 0 { dep.package } else { manifest_dep_pkg_name(d) }
+        if manifest_dep_is_git(d) {
+          drv_native_record_origin(
+            out,
+            pkg_name,
+            drv_native_git_origin_key(world, ctx, d.git, d.subdir),
+            drv_native_git_origin_display(d.git, d.subdir),
+          )
+        } else if d.std {
+          drv_native_record_origin(local_out, pkg_name, "std:" + pkg_name, "std " + pkg_name)
+        } else if d.path.length() > 0 {
+          let pdir = drv_canon_dir_cached(world, ctx.canon_memo, drv_resolve_rel_path(eff_base, d.path))
+          let pkey = drv_slash_key(is_win, pdir)
+          drv_native_record_origin(local_out, pkg_name, "path:" + pkey, "path:" + pdir)
+        }
+      }
+      None => ()
+    }
+  }
+  if authority_mf.name.length() > 0 {
+    drv_native_record_origin(local_out, authority_mf.name, "path:" + auth_key, "path:" + auth_dir_canon)
+  }
+  for d in authority_mf.deps { record_dep(auth_dir_canon, d) }
+  for d in authority_mf.dev_deps { record_dep(auth_dir_canon, d) }
+  for wd in ws_deps {
+    if manifest_dep_is_git(wd) {
+      drv_native_record_origin(
+        out,
+        manifest_dep_pkg_name(wd),
+        drv_native_git_origin_key(world, ctx, wd.git, wd.subdir),
+        drv_native_git_origin_display(wd.git, wd.subdir),
+      )
+    } else if wd.std {
+      let pn = manifest_dep_pkg_name(wd)
+      drv_native_record_origin(local_out, pn, "std:" + pn, "std " + pn)
+    } else if wd.path.length() > 0 {
+      let pdir = drv_canon_dir_cached(world, ctx.canon_memo, drv_resolve_rel_path(auth_dir_canon, wd.path))
+      let pkey = drv_slash_key(is_win, pdir)
+      drv_native_record_origin(local_out, manifest_dep_pkg_name(wd), "path:" + pkey, "path:" + pdir)
+    }
+  }
+  if authority_mf.is_workspace {
+    let seen_mf : Map[String, Bool] = Map([])
+    for mp_raw in manifest_paths {
+      let mp = drv_normalize_path(mp_raw)
+      if seen_mf.contains(mp) { continue }
+      seen_mf.set(mp, true)
+      let mp_dir_canon = drv_canon_dir_cached(world, ctx.canon_memo, drv_file_dir(world, mp))
+      if mp_dir_canon != auth_dir_canon && ctx.ws_member_canon.contains(mp_dir_canon) {
+        match drv_read_manifest_cached(world, manifest_texts, mp_raw) {
+          Some(mmf) => {
+            if mmf.name.length() > 0 {
+              let mp_key = drv_slash_key(is_win, mp_dir_canon)
+              drv_native_record_origin(local_out, mmf.name, "path:" + mp_key, "path:" + mp_dir_canon)
+            }
+            for d in mmf.deps { record_dep(mp_dir_canon, d) }
+            for d in mmf.dev_deps { record_dep(mp_dir_canon, d) }
+          }
+          None => {
+            ctx.has_unreadable_member = true
+            if ctx.unreadable_member_reason.length() == 0 {
+              ctx.unreadable_member_reason = "unreadable or invalid " + mp
+            }
+          }
+        }
+      }
+    }
+  }
+  for le in ctx.old_lock {
+    let pn = lock_entry_pkg_name(le)
+    if pn.length() > 0 && le.git.length() > 0 {
+      drv_native_record_origin(
+        lock_out,
+        pn,
+        drv_native_git_origin_key(world, ctx, le.git, le.subdir),
+        drv_native_git_origin_display(le.git, le.subdir),
+      )
+    }
+  }
+  (out, local_out, lock_out)
+}
+
+///|
 fn drv_collect_unapproved_native_deps(
   world : World,
   ctx : DrvGitCtx,
@@ -7647,28 +7934,128 @@ fn drv_collect_unapproved_native_deps(
   let ng = drv_slash_key(is_win, ctx.git_root_canon)
   let auth_key = drv_slash_key(is_win, auth_dir_canon)
   let auth_co_root = drv_pion_git_checkout_root(ng, auth_key + "/")
-  let mut parsed_nonroot = false
-  let nonroot_allows : Array[(String, Array[String])] = []
+  // Pass 1: identify external nodes and distinct origins per declared package name.
+  let ext_nodes : Array[(Int, String, String, String, Bool)] = []
+  let distinct_origins : Map[String, Array[String]] = Map([])
   let mut ni = 0
   while ni < nodes.length() {
     let node = nodes[ni]
-    ni = ni + 1
-    if drv_starts_with(node.source_id, "std|") { continue }
-    let node_canon = drv_canon_dir_cached(world, ctx.canon_memo, node.dir)
-    let node_key = drv_slash_key(is_win, node_canon)
-    if node.source_id == "path|." || node.source_id == pkg_source_id_path(".", node.declared_name) ||
-      node_canon == auth_dir_canon || node_key == auth_key { continue }
-    let base_sid = drv_strip_dev_source_id_prefix(node.source_id)
-    let is_external = if drv_starts_with(base_sid, "git|") {
-      true
-    } else if auth_co_root.length() > 0 && drv_starts_with(node_key + "/", auth_co_root) {
-      false
-    } else {
-      drv_is_external_pkg(world, ctx, node_canon)
+    if !drv_starts_with(node.source_id, "std|") {
+      let node_canon = drv_canon_dir_cached(world, ctx.canon_memo, node.dir)
+      let node_key = drv_slash_key(is_win, node_canon)
+      if node.source_id != "path|." && node.source_id != pkg_source_id_path(".", node.declared_name) &&
+        node_canon != auth_dir_canon && node_key != auth_key {
+        let base_sid = drv_strip_dev_source_id_prefix(node.source_id)
+        let is_external = if drv_starts_with(base_sid, "git|") {
+          true
+        } else if auth_co_root.length() > 0 && drv_starts_with(node_key + "/", auth_co_root) {
+          false
+        } else {
+          drv_is_external_pkg(world, ctx, node_canon)
+        }
+        if is_external {
+          let pkg_name = node.declared_name
+          let (origin_key, origin_display, qualifiable) = drv_native_dep_origin(
+            world, ctx, base_sid, node_canon, node_key,
+          )
+          let olist = match distinct_origins.get(pkg_name) {
+            Some(xs) => xs
+            None => {
+              let xs : Array[String] = []
+              distinct_origins.set(pkg_name, xs)
+              xs
+            }
+          }
+          push_unique_lib(olist, origin_key)
+          ext_nodes.push((ni, pkg_name, origin_key, origin_display, qualifiable))
+        }
+      }
     }
-    if !is_external { continue }
-    let pkg_name = node.declared_name
-    if drv_str_arr_contains(authority_mf.native_allow_deps, pkg_name) { continue }
+    ni = ni + 1
+  }
+  if ext_nodes.length() == 0 {
+    return findings
+  }
+  let allow_bare : Map[String, Bool] = Map([])
+  let allow_qual : Map[String, Array[String]] = Map([])
+  for entry in authority_mf.native_allow_deps {
+    match manifest_parse_native_allow_entry(entry) {
+      Ok((epkg, espec)) =>
+        if espec.length() == 0 {
+          allow_bare.set(epkg, true)
+        } else {
+          let qlist = match allow_qual.get(epkg) {
+            Some(xs) => xs
+            None => {
+              let xs : Array[String] = []
+              allow_qual.set(epkg, xs)
+              xs
+            }
+          }
+          push_unique_lib(qlist, drv_native_allow_spec_key(world, ctx, espec))
+        }
+      Err(_) => ()
+    }
+  }
+  let (root_origins, local_origins, lock_origins) = drv_collect_root_native_origins(
+    world, ctx, authority_mf, auth_dir_canon, manifest_paths, manifest_texts,
+  )
+  let mut parsed_nonroot = false
+  let nonroot_allows : Array[(String, Array[String])] = []
+  let root_manifest_path = drv_normalize_path(drv_join_path(authority_dir, "pion.toml"))
+  let mut ei = 0
+  while ei < ext_nodes.length() {
+    let (idx, pkg_name, origin_key, origin_display, qualifiable) = ext_nodes[ei]
+    ei = ei + 1
+    let node = nodes[idx]
+    let has_qual = match allow_qual.get(pkg_name) {
+      Some(qlist) => qlist.length() > 0
+      None => false
+    }
+    let matched_qual = match allow_qual.get(pkg_name) {
+      Some(qlist) => qualifiable && drv_str_arr_contains(qlist, origin_key)
+      None => false
+    }
+    if matched_qual { continue }
+    let distinct_count = match distinct_origins.get(pkg_name) {
+      Some(xs) => xs.length()
+      None => 1
+    }
+    let root_list = match root_origins.get(pkg_name) {
+      Some(xs) => xs
+      None => []
+    }
+    let local_list = match local_origins.get(pkg_name) {
+      Some(xs) => xs
+      None => []
+    }
+    let lock_list = match lock_origins.get(pkg_name) {
+      Some(xs) => xs
+      None => []
+    }
+    let bare_conflict = if has_qual && allow_bare.contains(pkg_name) {
+      "bare \"" + pkg_name + "\" is ignored because source-qualified entries exist for \"" + pkg_name + "\""
+    } else if distinct_count >= 2 {
+      "bare \"" + pkg_name + "\" is ambiguous across " + distinct_count.to_string() + " external sources"
+    } else if root_list.length() > 1 {
+      "bare \"" + pkg_name + "\" is ambiguous across " + root_list.length().to_string() + " root dependency sources"
+    } else if root_list.length() == 1 && root_list[0].0 != origin_key {
+      "bare \"" + pkg_name + "\" is bound to root dependency source `" + root_list[0].1 + "`, not `" + origin_display + "`"
+    } else if ctx.has_unreadable_member {
+      let why = if ctx.unreadable_member_reason.length() > 0 { ": " + ctx.unreadable_member_reason } else { "" }
+      "bare \"" + pkg_name + "\" cannot be used while workspace member manifest(s) are unreadable" + why
+    } else if root_list.length() == 1 || drv_native_origins_contain(local_list, origin_key) {
+      ""
+    } else if local_list.length() > 0 {
+      "bare \"" + pkg_name + "\" is bound to root dependency source `" + local_list[0].1 + "`, not `" + origin_display + "`"
+    } else if lock_list.length() > 1 {
+      "bare \"" + pkg_name + "\" is ambiguous across " + lock_list.length().to_string() + " sources in pion.lock (run `pionc update` or use a source-qualified entry)"
+    } else if lock_list.length() == 1 && lock_list[0].0 != origin_key {
+      "bare \"" + pkg_name + "\" is bound to pion.lock source `" + lock_list[0].1 + "`, not `" + origin_display + "` (run `pionc update` or use a source-qualified entry)"
+    } else {
+      ""
+    }
+    if allow_bare.contains(pkg_name) && !has_qual && bare_conflict.length() == 0 { continue }
     let reasons = pkg_node_link_native_reasons(node, include_test_links)
     if node.sources.length() < node.paths.length() {
       match drv_ws_find_extern_c_lazy(world, node) {
@@ -7714,19 +8101,28 @@ fn drv_collect_unapproved_native_deps(
     let mut ai = 0
     while ai < nonroot_allows.length() {
       let (mp, allow_list) = nonroot_allows[ai]
-      if drv_str_arr_contains(allow_list, pkg_name) {
+      if drv_native_allow_list_matches(world, ctx, allow_list, pkg_name, origin_key, qualifiable) {
         push_unique_lib(ignored, mp)
       }
       ai = ai + 1
     }
     drv_sort_strings_in_place(ignored)
+    let suggested_allow = if !qualifiable {
+      ""
+    } else if bare_conflict.length() > 0 || has_qual {
+      pkg_name + "@" + origin_display
+    } else {
+      pkg_name
+    }
     findings.push(DrvNativeDepFinding::{
       pkg_name: pkg_name,
       source_id: node.source_id,
       dir: node.dir,
       reasons: reasons,
       ignored_allow_manifests: ignored,
-      root_manifest: drv_normalize_path(drv_join_path(authority_dir, "pion.toml")),
+      root_manifest: root_manifest_path,
+      suggested_allow: suggested_allow,
+      bare_reject_reason: bare_conflict,
     })
   }
   // Sort deterministically by (pkg_name, source_id).
@@ -7761,6 +8157,11 @@ fn drv_format_native_denied_error(findings : Array[DrvNativeDepFinding]) -> Stri
     sb.write_string(") requires native code authorization (")
     sb.write_string(drv_join_char(f.reasons, ", "))
     sb.write_string(")")
+    if f.bare_reject_reason.length() > 0 {
+      sb.write_string(" [")
+      sb.write_string(f.bare_reject_reason)
+      sb.write_string("]")
+    }
     if f.ignored_allow_manifests.length() > 0 {
       sb.write_string(" [ignoring [native].allow_deps in non-root manifest ")
       sb.write_string(drv_join_char(f.ignored_allow_manifests, ", "))
@@ -9206,6 +9607,8 @@ fn drv_load_workspace_core_ex(
     fetched: Map([]),
     ws_root: enclosing_ws,
     ws_member_canon: Map([]),
+    has_unreadable_member: false,
+    unreadable_member_reason: "",
     ws_cache: Map([]),
     anchor_root: anchor_root,
     tier1_pins: Map([]),
@@ -9317,13 +9720,28 @@ fn drv_load_workspace_core_ex(
                   add_tier1(mdir, mmf)
                   ws_member_mfs.push((mdir, mmf))
                 }
-                None => ()
+                None => {
+                  ctx.has_unreadable_member = true
+                  if ctx.unreadable_member_reason.length() == 0 {
+                    ctx.unreadable_member_reason = "unreadable or invalid " + mmf_path
+                  }
+                }
+              }
+            } else {
+              ctx.has_unreadable_member = true
+              if ctx.unreadable_member_reason.length() == 0 {
+                ctx.unreadable_member_reason = "missing " + mmf_path
               }
             }
             wmi = wmi + 1
           }
         }
-        Err(_) => ()
+        Err(e) => {
+          ctx.has_unreadable_member = true
+          if ctx.unreadable_member_reason.length() == 0 {
+            ctx.unreadable_member_reason = e
+          }
+        }
       }
       let mut wdi = 0
       while wdi < ws.manifest.workspace_deps.length() {

@@ -178,6 +178,43 @@ fn drv_install_classify(
 }
 
 ///|
+/// A sparse checkout holds one member of a workspace, but the bare-name rules of `[native] allow_deps` read every member
+/// manifest. A workspace with bare entries is therefore installed from the whole tree of the commit: the same answer as
+/// a build in a clone of the repository.
+fn drv_install_whole_tree(
+  world : World,
+  ctx : DrvGitCtx,
+  dep : ManifestDep,
+  r : DrvGitResolved,
+) -> Result[DrvGitResolved, String] {
+  let sub = pkg_normalize_subdir(dep.subdir)
+  let mut bare = false
+  match drv_find_enclosing_workspace(world, r.dir) {
+    Some(ws) => {
+      for entry in ws.manifest.native_allow_deps {
+        match manifest_parse_native_allow_entry(entry) {
+          Ok((_, spec)) => if spec.length() == 0 { bare = true }
+          Err(_) => ()
+        }
+      }
+    }
+    None => ()
+  }
+  if sub.length() == 0 || !bare {
+    return Ok(r)
+  }
+  let whole = manifest_dep_new(dep.name, "", dep.git, "", r.origin.rev, "", "")
+  match drv_git_resolve_checkout(world, ctx, whole, r.origin.rev, "", sub) {
+    Err(e) => Err(e)
+    Ok(w) =>
+      Ok(DrvGitResolved::{
+        dir: drv_canon_dir(world, drv_resolve_rel_path(w.origin.checkout_root, sub)),
+        origin: w.origin,
+      })
+  }
+}
+
+///|
 /// Resolves a git source (`dep.git` + ref + subdir) through the shared git
 /// cache. Online, the ref is resolved again every time (a branch or the
 /// default branch follows new commits; a tag is immutable, as for git
@@ -224,7 +261,11 @@ fn drv_install_resolve_git(
   let ctx = drv_install_git_ctx(world, git_root, git_root_source, state_dir, if offline { recorded } else { [] }, offline)
   let r = match drv_git_dep_dir(world, ctx, dep) {
     Err(e) => return Err(e)
-    Ok(r) => r
+    Ok(r) =>
+      match drv_install_whole_tree(world, ctx, dep, r) {
+        Err(e) => return Err(e)
+        Ok(w) => w
+      }
   }
   // A tag is immutable: when it now resolves to another commit than the one
   // recorded for it, say so and keep installing the recorded commit. (The
@@ -256,7 +297,10 @@ fn drv_install_resolve_git(
       Err(e) => Err(e)
       Ok(r2) => {
         let _ = drv_write_text_atomic(world, lock_path, format_pion_lock(ctx2.new_lock))
-        Ok((r2.dir, r2.origin.rev, r2.origin.checkout_root))
+        match drv_install_whole_tree(world, ctx2, dep, r2) {
+          Err(e) => Err(e)
+          Ok(w) => Ok((w.dir, w.origin.rev, w.origin.checkout_root))
+        }
       }
     }
   }
@@ -285,6 +329,8 @@ fn drv_install_git_ctx(
     fetched: Map([]),
     ws_root: None,
     ws_member_canon: Map([]),
+    has_unreadable_member: false,
+    unreadable_member_reason: "",
     ws_cache: Map([]),
     anchor_root: drv_canon_dir(world, state_dir),
     tier1_pins: Map([]),

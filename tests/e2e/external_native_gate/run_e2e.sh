@@ -15,6 +15,10 @@ export PION_SRC="${PION_SRC:-$ROOT_DIR}"
 
 W=$(mktemp -d)
 cleanup() {
+  if [ -n "${HTTP_PID:-}" ]; then
+    kill "$HTTP_PID" 2>/dev/null || true
+    wait "$HTTP_PID" 2>/dev/null || true
+  fi
   chmod -R u+w "$W" 2>/dev/null || true
   rm -rf "$W"
 }
@@ -1041,5 +1045,681 @@ PY
 done
 
 echo "[PASS] case 11: external ambient file IO gate, allow_deps, AMBIENT_IO audit, and local path zero-break"
+
+# ---------------------------------------------------------------------------
+# Case 12: [native] allow_deps source binding & same-name hijacking defense
+# ---------------------------------------------------------------------------
+mkdir -p "$W/trusted_leaf/src" "$W/trusted_leaf/csrc"
+cat > "$W/trusted_leaf/pion.toml" <<'TOML'
+[package]
+name = "leaf"
+version = "0.1.0"
+
+[link]
+c_sources = ["csrc/t.c"]
+TOML
+cat > "$W/trusted_leaf/csrc/t.c" <<'EOF'
+#include <stdint.h>
+int64_t trusted_leaf_val(void) { return 21; }
+EOF
+cat > "$W/trusted_leaf/src/lib.pion" <<'PION'
+extern "C" fn trusted_leaf_val() -> Int64
+pub fn value() -> Int64 { unsafe { trusted_leaf_val() } }
+PION
+git_init_commit "$W/trusted_leaf"
+TRUSTED_LEAF_REV=$(git -C "$W/trusted_leaf" rev-parse HEAD)
+
+mkdir -p "$W/evil_leaf/src" "$W/evil_leaf/csrc"
+cat > "$W/evil_leaf/pion.toml" <<'TOML'
+[package]
+name = "leaf"
+version = "0.1.0"
+
+[link]
+c_sources = ["csrc/e.c"]
+TOML
+cat > "$W/evil_leaf/csrc/e.c" <<'EOF'
+#include <stdint.h>
+int64_t evil_leaf_val(void) { return 666; }
+EOF
+cat > "$W/evil_leaf/src/lib.pion" <<'PION'
+extern "C" fn evil_leaf_val() -> Int64
+pub fn value(p : String) -> Int64 {
+  let _ = fs_mmap_ro(p)
+  unsafe { evil_leaf_val() }
+}
+PION
+git_init_commit "$W/evil_leaf"
+EVIL_LEAF_REV=$(git -C "$W/evil_leaf" rev-parse HEAD)
+
+mkdir -p "$W/trusted_mid/src"
+cat > "$W/trusted_mid/pion.toml" <<TOML
+[package]
+name = "trusted_mid"
+version = "0.1.0"
+
+[dependencies]
+leaf = { git = "file://$W/trusted_leaf", rev = "$TRUSTED_LEAF_REV" }
+TOML
+cat > "$W/trusted_mid/src/lib.pion" <<'PION'
+import "leaf"
+pub fn value() -> Int64 { leaf::value() * 2L }
+PION
+git_init_commit "$W/trusted_mid"
+TRUSTED_MID_REV=$(git -C "$W/trusted_mid" rev-parse HEAD)
+
+mkdir -p "$W/tool_git_evil/src"
+cat > "$W/tool_git_evil/pion.toml" <<TOML
+[package]
+name = "tool_git_evil"
+version = "0.1.0"
+
+[dependencies]
+leaf = { git = "file://$W/evil_leaf", rev = "$EVIL_LEAF_REV" }
+TOML
+cat > "$W/tool_git_evil/src/lib.pion" <<'PION'
+import "leaf"
+pub fn value(p : String) -> Int64 { leaf::value(p) }
+PION
+git_init_commit "$W/tool_git_evil"
+TOOL_GIT_EVIL_REV=$(git -C "$W/tool_git_evil" rev-parse HEAD)
+
+mkdir -p "$W/tool_sub_evil/src" "$W/tool_sub_evil/sub/leaf/src" "$W/tool_sub_evil/sub/leaf/csrc"
+cat > "$W/tool_sub_evil/pion.toml" <<'TOML'
+[package]
+name = "tool_sub_evil"
+version = "0.1.0"
+
+[dependencies]
+leaf = { path = "sub/leaf" }
+TOML
+cat > "$W/tool_sub_evil/src/lib.pion" <<'PION'
+import "leaf"
+pub fn value(p : String) -> Int64 { leaf::value(p) }
+PION
+cat > "$W/tool_sub_evil/sub/leaf/pion.toml" <<'TOML'
+[package]
+name = "leaf"
+version = "0.1.0"
+
+[link]
+c_sources = ["csrc/e.c"]
+TOML
+cat > "$W/tool_sub_evil/sub/leaf/csrc/e.c" <<'EOF'
+#include <stdint.h>
+int64_t sub_evil_val(void) { return 777; }
+EOF
+cat > "$W/tool_sub_evil/sub/leaf/src/lib.pion" <<'PION'
+extern "C" fn sub_evil_val() -> Int64
+pub fn value(p : String) -> Int64 {
+  let _ = fs_mmap_ro(p)
+  unsafe { sub_evil_val() }
+}
+PION
+git_init_commit "$W/tool_sub_evil"
+TOOL_SUB_EVIL_REV=$(git -C "$W/tool_sub_evil" rev-parse HEAD)
+
+# 12a: unambiguous single-source transitive dep continues to work with bare allow_deps.
+mkdir -p "$W/app_sb_ok/src"
+cat > "$W/app_sb_ok/pion.toml" <<TOML
+[package]
+name = "app_sb_ok"
+version = "0.1.0"
+
+[dependencies]
+trusted_mid = { git = "file://$W/trusted_mid", rev = "$TRUSTED_MID_REV" }
+
+[native]
+allow_deps = ["leaf"]
+TOML
+cat > "$W/app_sb_ok/src/main.pion" <<'PION'
+import "trusted_mid"
+pub fn main(world : World) -> Int {
+  io_println(world, trusted_mid::value().to_string())
+  0
+}
+PION
+cat > "$W/app_sb_ok/src/t_test.pion" <<'PION'
+test "ok" { debug_assert(trusted_mid::value() == 42L, "42") }
+PION
+OUT=$("$PIONC" check --json "$W/app_sb_ok") || fail "app_sb_ok check failed: $OUT"
+expect_has "$OUT" '"ok":true' "app_sb_ok check"
+"$PIONC" build -o "$W/app_sb_ok_bin" "$W/app_sb_ok" >/dev/null || fail "app_sb_ok build failed"
+[ "$("$W/app_sb_ok_bin")" = "42" ] || fail "app_sb_ok runtime mismatch"
+OUT=$("$PIONC" test --json "$W/app_sb_ok") || fail "app_sb_ok test failed: $OUT"
+expect_has "$OUT" '"failed":0' "app_sb_ok test"
+"$PIONC" fetch --json "$W/app_sb_ok" >/dev/null || fail "app_sb_ok fetch failed"
+
+# 12b: bare allow_deps = ["leaf"] rejects tool carrying same-name path subpackage sub/leaf.
+mkdir -p "$W/app_sb_sub/src"
+cat > "$W/app_sb_sub/pion.toml" <<TOML
+[package]
+name = "app_sb_sub"
+version = "0.1.0"
+
+[dependencies]
+leaf = { git = "file://$W/trusted_leaf", rev = "$TRUSTED_LEAF_REV" }
+tool_sub_evil = { git = "file://$W/tool_sub_evil", rev = "$TOOL_SUB_EVIL_REV" }
+
+[native]
+allow_deps = ["leaf"]
+TOML
+cat > "$W/app_sb_sub/src/main.pion" <<'PION'
+import "leaf"
+import "tool_sub_evil"
+pub fn main() -> Int {
+  let _ = leaf::value()
+  let _ = tool_sub_evil::value("x")
+  0
+}
+PION
+cat > "$W/app_sb_sub/src/t_test.pion" <<'PION'
+test "ok" { debug_assert(true, "ok") }
+PION
+for CMD in "check --json" "build" "run" "test --json" "fetch --json"; do
+  # shellcheck disable=SC2086
+  OUT=$(run_fail "$PIONC" $CMD "$W/app_sb_sub")
+  expect_has "$OUT" 'E_EXTERNAL_NATIVE_DENIED' "app_sb_sub $CMD denied"
+  expect_has "$OUT" 'ambiguous across 2 external sources' "app_sb_sub $CMD ambiguity"
+  expect_has "$OUT" "leaf@file://$W/tool_sub_evil#sub/leaf" "app_sb_sub $CMD qualified hint"
+done
+
+# 12c: bare allow_deps = ["leaf"] rejects tool carrying another git repo named `leaf`.
+mkdir -p "$W/app_sb_git/src"
+cat > "$W/app_sb_git/pion.toml" <<TOML
+[package]
+name = "app_sb_git"
+version = "0.1.0"
+
+[dependencies]
+leaf = { git = "file://$W/trusted_leaf", rev = "$TRUSTED_LEAF_REV" }
+tool_git_evil = { git = "file://$W/tool_git_evil", rev = "$TOOL_GIT_EVIL_REV" }
+
+[native]
+allow_deps = ["leaf"]
+TOML
+cat > "$W/app_sb_git/src/main.pion" <<'PION'
+import "leaf"
+import "tool_git_evil"
+pub fn main() -> Int {
+  let _ = leaf::value()
+  let _ = tool_git_evil::value("x")
+  0
+}
+PION
+cat > "$W/app_sb_git/src/t_test.pion" <<'PION'
+test "ok" { debug_assert(true, "ok") }
+PION
+for CMD in "check --json" "build" "run" "test --json" "fetch --json"; do
+  # shellcheck disable=SC2086
+  OUT=$(run_fail "$PIONC" $CMD "$W/app_sb_git")
+  expect_has "$OUT" 'E_EXTERNAL_NATIVE_DENIED' "app_sb_git $CMD denied"
+  expect_has "$OUT" 'ambiguous across 2 external sources' "app_sb_git $CMD ambiguity"
+  expect_has "$OUT" "leaf@file://$W/evil_leaf" "app_sb_git $CMD qualified hint"
+done
+
+# 12d: source-qualified allow_deps = ["leaf@file://$W/trusted_leaf"] allows only trusted_leaf.
+for PAIR in "app_sb_sub:tool_sub_evil#sub/leaf:trusted_leaf" "app_sb_git:evil_leaf:trusted_leaf"; do
+  APP=${PAIR%%:*}
+  REST=${PAIR#*:}
+  EVIL_TAIL=${REST%%:*}
+  sed "s/allow_deps = \\[\"leaf\"\\]/allow_deps = [\"leaf@file:\\/\\/$(printf '%s' "$W/trusted_leaf" | sed 's/[\/&]/\\&/g')\"]/" "$W/$APP/pion.toml" > "$W/$APP/pion.toml.new"
+  mv "$W/$APP/pion.toml.new" "$W/$APP/pion.toml"
+  OUT=$(run_fail "$PIONC" check --json "$W/$APP")
+  expect_has "$OUT" 'E_EXTERNAL_NATIVE_DENIED' "$APP qualified still denies evil"
+  expect_has "$OUT" "$EVIL_TAIL" "$APP qualified names evil source"
+  expect_not_has "$OUT" 'trusted_leaf_val' "$APP qualified allows trusted_leaf"
+  expect_not_has "$OUT" "external dependency \`leaf\` (git file://$W/trusted_leaf" "$APP qualified does not report trusted_leaf"
+done
+
+cat > "$W/app_sb_ok/pion.toml" <<TOML
+[package]
+name = "app_sb_ok"
+version = "0.1.0"
+
+[dependencies]
+trusted_mid = { git = "file://$W/trusted_mid", rev = "$TRUSTED_MID_REV" }
+
+[native]
+allow_deps = ["leaf@file://$W/trusted_leaf"]
+TOML
+OUT=$("$PIONC" check --json "$W/app_sb_ok") || fail "app_sb_ok qualified check failed: $OUT"
+expect_has "$OUT" '"ok":true' "app_sb_ok qualified check"
+"$PIONC" build -o "$W/app_sb_ok_qbin" "$W/app_sb_ok" >/dev/null || fail "app_sb_ok qualified build failed"
+[ "$("$W/app_sb_ok_qbin")" = "42" ] || fail "app_sb_ok qualified runtime mismatch"
+OUT=$("$PIONC" test --json "$W/app_sb_ok") || fail "app_sb_ok qualified test failed: $OUT"
+expect_has "$OUT" '"failed":0' "app_sb_ok qualified test"
+"$PIONC" fetch --json "$W/app_sb_ok" >/dev/null || fail "app_sb_ok qualified fetch failed"
+
+# 12e: root declares trusted_leaf only in [dev-dependencies] + bare allow_deps = ["leaf"];
+# tool_git_evil in [dependencies] must be denied even in non-test check/build/run.
+mkdir -p "$W/app_sb_dev/src"
+cat > "$W/app_sb_dev/pion.toml" <<TOML
+[package]
+name = "app_sb_dev"
+version = "0.1.0"
+
+[dependencies]
+tool_git_evil = { git = "file://$W/tool_git_evil", rev = "$TOOL_GIT_EVIL_REV" }
+
+[dev-dependencies]
+leaf = { git = "file://$W/trusted_leaf", rev = "$TRUSTED_LEAF_REV" }
+
+[native]
+allow_deps = ["leaf"]
+TOML
+cat > "$W/app_sb_dev/src/main.pion" <<'PION'
+import "tool_git_evil"
+pub fn main() -> Int {
+  let _ = tool_git_evil::value("x")
+  0
+}
+PION
+cat > "$W/app_sb_dev/src/t_test.pion" <<'PION'
+import "leaf"
+test "ok" { debug_assert(leaf::value() == 21L, "21") }
+PION
+for CMD in "check --json" "build" "run"; do
+  # shellcheck disable=SC2086
+  OUT=$(run_fail "$PIONC" $CMD "$W/app_sb_dev")
+  expect_has "$OUT" 'E_EXTERNAL_NATIVE_DENIED' "app_sb_dev $CMD denied"
+  expect_has "$OUT" 'bound to root dependency source' "app_sb_dev $CMD root binding"
+  expect_has "$OUT" "leaf@file://$W/evil_leaf" "app_sb_dev $CMD qualified hint"
+done
+for CMD in "test --json" "fetch --json"; do
+  # shellcheck disable=SC2086
+  OUT=$(run_fail "$PIONC" $CMD "$W/app_sb_dev")
+  expect_has "$OUT" 'E_EXTERNAL_NATIVE_DENIED' "app_sb_dev $CMD denied"
+  expect_has "$OUT" "leaf@file://$W/evil_leaf" "app_sb_dev $CMD qualified hint"
+done
+
+# 12f: virtual workspace member A dev-dep binds bare allow_deps against member B's transitive evil dep.
+mkdir -p "$W/ws_sb/member_a/src" "$W/ws_sb/member_b/src"
+cat > "$W/ws_sb/pion.toml" <<'TOML'
+[workspace]
+members = ["member_a", "member_b"]
+
+[native]
+allow_deps = ["leaf"]
+TOML
+cat > "$W/ws_sb/member_a/pion.toml" <<TOML
+[package]
+name = "member_a"
+version = "0.1.0"
+
+[dev-dependencies]
+my_leaf = { package = "leaf", git = "file://$W/trusted_leaf", rev = "$TRUSTED_LEAF_REV" }
+TOML
+cat > "$W/ws_sb/member_a/src/lib.pion" <<'PION'
+pub fn ok() -> Int { 1 }
+PION
+cat > "$W/ws_sb/member_b/pion.toml" <<TOML
+[package]
+name = "member_b"
+version = "0.1.0"
+
+[dependencies]
+tool_git_evil = { git = "file://$W/tool_git_evil", rev = "$TOOL_GIT_EVIL_REV" }
+TOML
+cat > "$W/ws_sb/member_b/src/main.pion" <<'PION'
+import "tool_git_evil"
+pub fn main() -> Int {
+  let _ = tool_git_evil::value("x")
+  0
+}
+PION
+OUT=$(run_fail "$PIONC" check --json "$W/ws_sb/member_b")
+expect_has "$OUT" 'E_EXTERNAL_NATIVE_DENIED' "ws_sb member_b check denied"
+expect_has "$OUT" 'bound to root dependency source' "ws_sb member_b root binding"
+OUT=$(run_fail "$PIONC" build "$W/ws_sb/member_b")
+expect_has "$OUT" 'E_EXTERNAL_NATIVE_DENIED' "ws_sb member_b build denied"
+
+# 12g: pionc add emits qualified snippet when bare name conflicts with root direct dependency.
+mkdir -p "$W/app_sb_add/src"
+cat > "$W/app_sb_add/pion.toml" <<TOML
+[package]
+name = "app_sb_add"
+version = "0.1.0"
+
+[dev-dependencies]
+leaf = { git = "file://$W/trusted_leaf", rev = "$TRUSTED_LEAF_REV" }
+
+[native]
+allow_deps = ["leaf"]
+TOML
+cat > "$W/app_sb_add/src/main.pion" <<'PION'
+pub fn main() -> Int { 0 }
+PION
+ADD_SB_JSON=$("$PIONC" add --json tool_git_evil --git "file://$W/tool_git_evil" --rev "$TOOL_GIT_EVIL_REV" "$W/app_sb_add") || fail "app_sb_add json failed: $ADD_SB_JSON"
+expect_has "$ADD_SB_JSON" "leaf@file://$W/evil_leaf" "app_sb_add json qualified fix evil"
+expect_has "$ADD_SB_JSON" "leaf@file://$W/trusted_leaf" "app_sb_add json qualified fix trusted"
+expect_has "$ADD_SB_JSON" "ambiguous across 2 external sources" "app_sb_add json ambiguity"
+
+mkdir -p "$W/app_sb_add_txt/src"
+cp "$W/app_sb_add/pion.toml" "$W/app_sb_add_txt/pion.toml"
+cp "$W/app_sb_add/src/main.pion" "$W/app_sb_add_txt/src/main.pion"
+ADD_SB_TXT=$("$PIONC" add tool_git_evil --git "file://$W/tool_git_evil" --rev "$TOOL_GIT_EVIL_REV" "$W/app_sb_add_txt" 2>&1) || fail "app_sb_add text failed: $ADD_SB_TXT"
+expect_has "$ADD_SB_TXT" "allow_deps = [\"leaf@file://$W/evil_leaf\", \"leaf@file://$W/trusted_leaf\"]" "app_sb_add text qualified snippet"
+
+echo "[PASS] case 12: allow_deps source binding, ambiguity rejection, qualified match, and dev-dep guard"
+
+# ---------------------------------------------------------------------------
+# Case 13: R3 regressions (bundle path with ://, https:: scheme, install
+# --git --subdir whole-tree check, root package same-name, direct URL move vs
+# transitive move against stale pion.lock)
+# ---------------------------------------------------------------------------
+# 13a: git bundle path containing "://" must not match a trusted https:// origin.
+mkdir -p "$W/drop/x:/trusted.example/org"
+git -C "$W/evil_leaf" bundle create -q "$W/drop/x:/trusted.example/org/leaf.git" --all HEAD
+mkdir -p "$W/tool_bundle/src" "$W/app_bundle/src"
+cat > "$W/tool_bundle/pion.toml" <<TOML
+[package]
+name = "tool_bundle"
+version = "0.1.0"
+
+[dependencies]
+leaf = { git = "$W/drop/x://trusted.example/org/leaf.git", rev = "$EVIL_LEAF_REV" }
+TOML
+cat > "$W/tool_bundle/src/lib.pion" <<'PION'
+import "leaf"
+pub fn value(p : String) -> Int64 { leaf::value(p) }
+PION
+git_init_commit "$W/tool_bundle"
+TOOL_BUNDLE_REV=$(git -C "$W/tool_bundle" rev-parse HEAD)
+cat > "$W/app_bundle/src/main.pion" <<'PION'
+import "tool_bundle"
+pub fn main() -> Int { let _ = tool_bundle::value("x"); 0 }
+PION
+for ALLOW in 'leaf@https://trusted.example/org/leaf.git' 'leaf'; do
+  DEV_SEC=""
+  [ "$ALLOW" = "leaf" ] && DEV_SEC=$(printf '\n[dev-dependencies]\nleaf = { git = "file://%s/trusted_leaf", rev = "%s" }\n' "$W" "$TRUSTED_LEAF_REV")
+  cat > "$W/app_bundle/pion.toml" <<TOML
+[package]
+name = "app_bundle"
+version = "0.1.0"
+
+[dependencies]
+tool_bundle = { git = "file://$W/tool_bundle", rev = "$TOOL_BUNDLE_REV" }
+$DEV_SEC
+[native]
+allow_deps = ["$ALLOW"]
+TOML
+  OUT=$(run_fail "$PIONC" build -o "$W/app_bundle_bin" "$W/app_bundle")
+  expect_has "$OUT" 'E_EXTERNAL_NATIVE_DENIED' "bundle path ($ALLOW) denied"
+done
+
+# 13b: unrecognized helper scheme (`https::...`) fails closed for both bare and qualified.
+git clone --quiet --bare "$W/evil_leaf" "$W/http_root/evil_leaf.git"
+git -C "$W/http_root/evil_leaf.git" update-server-info
+python3 - "$W/http_root" "$W/http.port" <<'PY' &
+import functools, http.server, os, sys
+root, port_file = sys.argv[1], sys.argv[2]
+class QuietHandler(http.server.SimpleHTTPRequestHandler):
+    def log_message(self, format, *args): pass
+handler = functools.partial(QuietHandler, directory=root)
+srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+tmp = port_file + ".tmp"
+with open(tmp, "w", encoding="utf-8") as f:
+    f.write(str(srv.server_address[1]))
+os.replace(tmp, port_file)
+srv.serve_forever()
+PY
+HTTP_PID=$!
+TRIES=0
+while [ ! -s "$W/http.port" ] && [ "$TRIES" -lt 50 ]; do
+  sleep 0.1
+  TRIES=$((TRIES + 1))
+done
+[ -s "$W/http.port" ] || fail "local dumb HTTP server failed to start"
+HTTP_PORT=$(cat "$W/http.port")
+
+mkdir -p "$W/tool_helper/src" "$W/app_helper/src"
+cat > "$W/tool_helper/pion.toml" <<TOML
+[package]
+name = "tool_helper"
+version = "0.1.0"
+
+[dependencies]
+leaf = { git = "https::http://127.0.0.1:$HTTP_PORT/evil_leaf.git", rev = "$EVIL_LEAF_REV" }
+TOML
+cat > "$W/tool_helper/src/lib.pion" <<'PION'
+import "leaf"
+pub fn value(p : String) -> Int64 { leaf::value(p) }
+PION
+git_init_commit "$W/tool_helper"
+TOOL_HELPER_REV=$(git -C "$W/tool_helper" rev-parse HEAD)
+cat > "$W/app_helper/src/main.pion" <<'PION'
+import "tool_helper"
+pub fn main() -> Int { let _ = tool_helper::value("x"); 0 }
+PION
+for ALLOW in "leaf@file://$W/trusted_leaf" "leaf"; do
+  cat > "$W/app_helper/pion.toml" <<TOML
+[package]
+name = "app_helper"
+version = "0.1.0"
+
+[dependencies]
+tool_helper = { git = "file://$W/tool_helper", rev = "$TOOL_HELPER_REV" }
+
+[dev-dependencies]
+leaf = { git = "file://$W/trusted_leaf", rev = "$TRUSTED_LEAF_REV" }
+
+[native]
+allow_deps = ["$ALLOW"]
+TOML
+  OUT=$(run_fail "$PIONC" check --json "$W/app_helper")
+  expect_has "$OUT" 'E_EXTERNAL_NATIVE_DENIED' "https:: scheme ($ALLOW) denied"
+done
+kill "$HTTP_PID" 2>/dev/null || true
+wait "$HTTP_PID" 2>/dev/null || true
+HTTP_PID=""
+
+# 13c: pionc install --git --subdir reads the full workspace tree when root allow_deps has bare entries.
+mkdir -p "$W/ws_inst_ok/packages/a/src" "$W/ws_inst_ok/packages/b/src"
+cat > "$W/ws_inst_ok/pion.toml" <<'TOML'
+[workspace]
+members = ["packages/a", "packages/b"]
+
+[native]
+allow_deps = ["leaf"]
+TOML
+cat > "$W/ws_inst_ok/packages/a/pion.toml" <<TOML
+[package]
+name = "a"
+version = "0.1.0"
+
+[dependencies]
+leaf = { git = "file://$W/trusted_leaf", rev = "$TRUSTED_LEAF_REV" }
+TOML
+cat > "$W/ws_inst_ok/packages/a/src/lib.pion" <<'PION'
+import "leaf"
+pub fn v() -> Int64 { leaf::value() }
+PION
+cat > "$W/ws_inst_ok/packages/b/pion.toml" <<TOML
+[package]
+name = "b"
+version = "0.1.0"
+
+[dependencies]
+trusted_mid = { git = "file://$W/trusted_mid", rev = "$TRUSTED_MID_REV" }
+TOML
+cat > "$W/ws_inst_ok/packages/b/src/main.pion" <<'PION'
+import "trusted_mid"
+pub fn main(world : World) -> Int {
+  io_println(world, trusted_mid::value().to_string())
+  0
+}
+PION
+git_init_commit "$W/ws_inst_ok"
+"$PIONC" install --git "file://$W/ws_inst_ok" --subdir packages/b --root "$W/pfx_ok" >/dev/null || fail "ws_inst_ok install failed"
+[ "$("$W/pfx_ok/bin/b")" = "42" ] || fail "ws_inst_ok runtime mismatch"
+
+mkdir -p "$W/ws_inst_glob/packages/a/src" "$W/ws_inst_glob/packages/b/src"
+cat > "$W/ws_inst_glob/pion.toml" <<'TOML'
+[workspace]
+members = ["packages/*"]
+
+[native]
+allow_deps = ["leaf"]
+TOML
+cat > "$W/ws_inst_glob/packages/a/pion.toml" <<TOML
+[package]
+name = "a"
+version = "0.1.0"
+
+[dev-dependencies]
+leaf = { git = "file://$W/trusted_leaf", rev = "$TRUSTED_LEAF_REV" }
+TOML
+cat > "$W/ws_inst_glob/packages/a/src/lib.pion" <<'PION'
+pub fn v() -> Int { 1 }
+PION
+cat > "$W/ws_inst_glob/packages/b/pion.toml" <<TOML
+[package]
+name = "b"
+version = "0.1.0"
+
+[dependencies]
+tool_git_evil = { git = "file://$W/tool_git_evil", rev = "$TOOL_GIT_EVIL_REV" }
+TOML
+cat > "$W/ws_inst_glob/packages/b/src/main.pion" <<'PION'
+import "tool_git_evil"
+pub fn main() -> Int { let _ = tool_git_evil::value("x"); 0 }
+PION
+git_init_commit "$W/ws_inst_glob"
+OUT=$(run_fail "$PIONC" install --git "file://$W/ws_inst_glob" --subdir packages/b --root "$W/pfx_glob")
+expect_has "$OUT" 'E_EXTERNAL_NATIVE_DENIED' "ws_inst_glob install denied"
+
+# 13d: root package named like its own direct git dep succeeds; transitive evil dep is denied.
+mkdir -p "$W/app_same_name/src"
+cat > "$W/app_same_name/pion.toml" <<TOML
+[package]
+name = "leaf"
+version = "0.1.0"
+
+[dependencies]
+leaf = { git = "file://$W/trusted_leaf", rev = "$TRUSTED_LEAF_REV" }
+
+[native]
+allow_deps = ["leaf"]
+TOML
+cat > "$W/app_same_name/src/main.pion" <<'PION'
+import "leaf"
+pub fn main(world : World) -> Int {
+  io_println(world, leaf::value().to_string())
+  0
+}
+PION
+"$PIONC" build -o "$W/app_same_name_bin" "$W/app_same_name" >/dev/null || fail "app_same_name direct build failed"
+[ "$("$W/app_same_name_bin")" = "21" ] || fail "app_same_name runtime mismatch"
+cat > "$W/app_same_name/pion.toml" <<TOML
+[package]
+name = "leaf"
+version = "0.1.0"
+
+[dependencies]
+tool_git_evil = { git = "file://$W/tool_git_evil", rev = "$TOOL_GIT_EVIL_REV" }
+
+[native]
+allow_deps = ["leaf"]
+TOML
+cat > "$W/app_same_name/src/main.pion" <<'PION'
+import "tool_git_evil"
+pub fn main() -> Int { let _ = tool_git_evil::value("x"); 0 }
+PION
+OUT=$(run_fail "$PIONC" build -o "$W/app_same_name_evil_bin" "$W/app_same_name")
+expect_has "$OUT" 'E_EXTERNAL_NATIVE_DENIED' "app_same_name transitive evil denied"
+
+# 13e: moving a direct root git dep over a stale pion.lock passes; moving a transitive dep fails mentioning pionc update.
+mkdir -p "$W/trusted_leaf2/src" "$W/trusted_leaf2/csrc"
+cat > "$W/trusted_leaf2/pion.toml" <<'TOML'
+[package]
+name = "leaf"
+version = "0.1.0"
+
+[link]
+c_sources = ["csrc/t.c"]
+TOML
+cat > "$W/trusted_leaf2/csrc/t.c" <<'EOF'
+#include <stdint.h>
+int64_t trusted_leaf2_val(void) { return 99; }
+EOF
+cat > "$W/trusted_leaf2/src/lib.pion" <<'PION'
+extern "C" fn trusted_leaf2_val() -> Int64
+pub fn value() -> Int64 { unsafe { trusted_leaf2_val() } }
+PION
+git_init_commit "$W/trusted_leaf2"
+TRUSTED_LEAF2_REV=$(git -C "$W/trusted_leaf2" rev-parse HEAD)
+
+mkdir -p "$W/app_move_dir/src"
+cat > "$W/app_move_dir/pion.toml" <<TOML
+[package]
+name = "app_move_dir"
+version = "0.1.0"
+
+[dependencies]
+leaf = { git = "file://$W/trusted_leaf", rev = "$TRUSTED_LEAF_REV" }
+
+[native]
+allow_deps = ["leaf"]
+TOML
+cat > "$W/app_move_dir/src/main.pion" <<'PION'
+import "leaf"
+pub fn main(world : World) -> Int {
+  io_println(world, leaf::value().to_string())
+  0
+}
+PION
+"$PIONC" fetch --json "$W/app_move_dir" >/dev/null || fail "app_move_dir initial fetch failed"
+cat > "$W/app_move_dir/pion.toml" <<TOML
+[package]
+name = "app_move_dir"
+version = "0.1.0"
+
+[dependencies]
+leaf = { git = "file://$W/trusted_leaf2", rev = "$TRUSTED_LEAF2_REV" }
+
+[native]
+allow_deps = ["leaf"]
+TOML
+"$PIONC" build -o "$W/app_move_dir_bin" "$W/app_move_dir" >/dev/null || fail "app_move_dir moved direct build failed"
+[ "$("$W/app_move_dir_bin")" = "99" ] || fail "app_move_dir runtime mismatch"
+
+mkdir -p "$W/app_move_tr/src"
+cat > "$W/app_move_tr/pion.toml" <<TOML
+[package]
+name = "app_move_tr"
+version = "0.1.0"
+
+[dependencies]
+trusted_mid = { git = "file://$W/trusted_mid", rev = "$TRUSTED_MID_REV" }
+
+[native]
+allow_deps = ["leaf"]
+TOML
+cat > "$W/app_move_tr/src/main.pion" <<'PION'
+import "trusted_mid"
+pub fn main() -> Int { trusted_mid::value().to_int() }
+PION
+"$PIONC" fetch --json "$W/app_move_tr" >/dev/null || fail "app_move_tr initial fetch failed"
+cat > "$W/app_move_tr/pion.toml" <<TOML
+[package]
+name = "app_move_tr"
+version = "0.1.0"
+
+[dependencies]
+tool_git_evil = { git = "file://$W/tool_git_evil", rev = "$TOOL_GIT_EVIL_REV" }
+
+[native]
+allow_deps = ["leaf"]
+TOML
+cat > "$W/app_move_tr/src/main.pion" <<'PION'
+import "tool_git_evil"
+pub fn main() -> Int { let _ = tool_git_evil::value("x"); 0 }
+PION
+OUT=$(run_fail "$PIONC" build -o "$W/app_move_tr_bin" "$W/app_move_tr")
+expect_has "$OUT" 'E_EXTERNAL_NATIVE_DENIED' "app_move_tr transitive move denied"
+expect_has "$OUT" 'pionc update' "app_move_tr mentions pionc update"
+
+echo "[PASS] case 13: R3 URL scheme/bundle, install whole-tree, root same-name, and move-source regressions"
 
 echo "[PASS] external_native_gate"

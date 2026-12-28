@@ -602,7 +602,7 @@ compiler/
     provides read-only `b[i]`, `length`, `is_empty`, `copy` (O(1) RC retain), `slice`, `concat`, `read_*`, `blit_to`, `as_view`, `view`, `to_bytes` (independent mutable copy), `to_string`, and is accepted directly by read-only consumers `fs_write_bytes`, `fs_write_atomic_bytes`, `StringBuilder::write_bytes`, `bytes_copy_to_ptr`, `simd_dot_i8_bytes`, `simd_matvec_i8_bytes_f32`, `simd_find_byte_bytes`, `simd_find_any2_bytes`, `simd_find_any3_bytes`, `simd_find_any4_bytes`, `simd_find_ascii_special2_bytes`, `simd_find_ctrl_or2_bytes`, `simd_find_bytes`, `simd_mismatch_bytes`, `simd_cmp_bytes`, `simd_count_chars_bytes`, and `simd_find_range_bytes`;
     all in-place mutation (`b[i] = v`, `b[i] += v`, `set`, `copy_from_string`, writable `bytes_data_ptr`) is rejected at compile time.
     `ImmBytesView` mirrors `BytesView` plus `to_imm_bytes() -> ImmBytes` and deep-freezes its `ImmBytes` owner across threads.
-  - Library-mode OS primitives (explicit exceptions to the `World` capability rule in §2, usable from `--emit-staticlib --no-main`;
+  - Library-mode OS primitives (explicit exceptions to the `World` capability rule in §1, usable from `--emit-staticlib --no-main`;
     in external `git` / registry dependencies, `fs_mmap_ro` and `fs_write_atomic_bytes` require root `[native] allow_deps` or fail with `E_EXTERNAL_NATIVE_DENIED`, and `pionc audit` reports them in `ambient_io_ops` / `AMBIENT_IO`): `fs_mmap_ro(path : String) -> Result[Bytes, String]` (read-only file-mapped `Bytes` backed by `mmap` on POSIX and `CreateFileMappingW`/`MapViewOfFile` on Windows, with `cap = -len` and `munmap`/`UnmapViewOfFile` destructor;
     empty files return a 0-byte `Bytes` with `cap = 0`;
     on Windows, truncating, deleting or replacing the file may fail until the last reference is dropped;
@@ -3658,7 +3658,16 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
     `pionc lint` reports it as `E_UNKNOWN_PACKAGE`;
     the fix is moving it to `[dependencies]`).
   - `E_DUPLICATE_C_SYMBOL`: two `extern "C" fn ... { ... }` definitions across packages export the same C symbol name.
-  - `E_EXTERNAL_NATIVE_DENIED`: an external (`git` or registry) dependency declares native link/compile settings (`[link*]`, `[link.dep.*]`, `[prebuilt.*]`, or `[link.test*]` in test/lint/fetch/add loads), an `extern "C" fn` declaration, or an ambient file I/O builtin reference (`fs_mmap_ro` / `fs_write_atomic_bytes`) without being listed in the root `pion.toml` `[native] allow_deps`.
+  - `E_EXTERNAL_NATIVE_DENIED`: an external (`git` or registry) dependency declares native link/compile settings (`[link*]`, `[link.dep.*]`, `[prebuilt.*]`, or `[link.test*]` in test/lint/fetch/add loads), an `extern "C" fn` declaration, or an ambient file I/O builtin reference (`fs_mmap_ro` / `fs_write_atomic_bytes`) without being authorized by the root `pion.toml` `[native] allow_deps`.
+    Entries are either bare canonical package names (`"<pkg>"`) or source-qualified (`"<pkg>@<url>"`, `"<pkg>@<url>#<subdir>"`, or `"<pkg>@path:<abs_dir>"` for external non-git nodes);
+    when both bare and source-qualified entries exist for the same `<pkg>`, the source-qualified entries override the bare entry.
+    Bare names use a three-level binding order: direct root or workspace member git/registry declarations (including unloaded `[dev-dependencies]` and `[workspace.dependencies]`) take precedence over local names/declarations (member package names, root package name, `path` dependencies including string shorthands, and `std = true`), which take precedence over `pion.lock`.
+    Bare names are rejected when multiple external sources in the load graph declare the same package name, when a higher-precedence binding conflicts or is ambiguous, when a workspace member manifest is missing or unreadable (for `pionc install --git --subdir`, a workspace with bare entries is checked out in full), or when a transitive dependency moves away from `pion.lock` without a matching direct declaration (use `pionc update` or a source-qualified entry).
+    On first use with no `pion.lock`, an unambiguous single external source is trusted.
+    Git source matching normalizes `(url, subdir)` without `rev` (refusing to match `http://`/`git+http://`/`git://` against encrypted URLs);
+    source-qualified entries bind the repository origin and subdirectory only and do not verify that a pinned `rev` is reachable from a branch or tag on the remote (a `rev` fetchable under the same repository URL is accepted, so anyone who can open a pull request on that repository can supply that `rev`).
+    Unrecognized URL schemes (including `https::`/`http::` helpers and bundle paths containing `://`), `http(s)`/`git+http(s)` authorities followed by `\`, git `source_id`s containing `|` in the URL/subdir, and non-HTTP/scp authorities with percent-encoded `/`, unclosed `[`, or invalid/empty bracketed ports fail closed as `raw:` and cannot be matched by a source-qualified entry;
+    quoted characters inside URLs are parsed by raw byte rather than TOML quoting.
     Only the root package (or root workspace) manifest may grant authorization; `[native] allow_deps` in non-root manifests is ignored.
     Inline `test` / `bench` blocks inside production source files also count as references;
     place test-only calls in `*_test.pion`.
@@ -4230,7 +4239,7 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
   enabled = true                # every fn / method / impl method of the production sources is #no_io (default false)
 
   [native]                      # root (or root workspace) allowlist for external git/registry native deps
-  allow_deps = ["ext_c"]        # exact canonical [package].name entries; wildcards (`*`) rejected
+  allow_deps = ["ext_c"]        # bare `<pkg>` (rejected if ambiguous or conflicting with root direct deps) or `<pkg>@<url>[#<subdir>]` / `<pkg>@path:<abs>`; wildcards (`*`) rejected
 
   [targets]
   "src/platform_native.pion" = ["native"]
