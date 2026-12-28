@@ -72,6 +72,23 @@ fn apply[T](f : () -> T) -> T {
   f()
 }
 
+fn app[X, Y](x : X, f : (X) -> Y) -> Y {
+  f(x)
+}
+
+fn run_e(f : () -> Result[Int, Int]) -> String {
+  match f() {
+    Ok(v) => "O" + v.to_string()
+    Err(e) => "E" + e.to_string()
+  }
+}
+
+// `--release` inlines `app`, which binds each closure to a local of the refined type.
+fn inlined(k : Int) -> String {
+  app(fn() { (None, Some(k)) }, fn(f : () -> (Option[String], Option[Int])) { run(f) }) + "," +
+  app(fn() { Err(k) }, fn(f : () -> Result[Int, Int]) { run_e(f) })
+}
+
 fn pick(c : Bool, f : () -> (Option[String], Option[Int])) -> () -> (Option[String], Option[Int]) {
   if c { f } else { fn() { (Some("x"), Some(9)) } }
 }
@@ -144,6 +161,8 @@ pub fn main(world : World) -> Int {
   }
   let (g1, g2) = m()
   out = out + "," + so(g1) + io(g2)
+  // bound by an inlined generic call
+  out = out + "," + inlined(tag.length())
   // many conversions in a loop (RC churn)
   let mut k = 0
   let mut acc = 0
@@ -158,7 +177,7 @@ pub fn main(world : World) -> Int {
   0
 }
 EOF
-EXPECT="RB NN,NN,NN,NN,NN,NN,N,N,N,ON,NN,2000"
+EXPECT="RB NN,NN,NN,NN,NN,NN,N,N,N,ON,NN,NS(5),E5,2000"
 check_out() {
   [ "$2" = "$EXPECT" ] || { echo "FAIL: fn_value_reabstract $1: $2 (want $EXPECT)" >&2; exit 1; }
   echo "fn_value_reabstract $1 -> $2"
