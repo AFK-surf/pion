@@ -486,3 +486,208 @@ test "late types: what a call does is judged once the type it depends on is know
   let (_, json, ds) = check_one("fn f() -> Int { for e in [] { ignore(e.length()) }; nope() }")
   assert(ds.length() == 2 && ds[0].expected == "known element type", json)
 }
+
+///|
+/// How often a declaration of `files` is checked again, and their code, or what is reported. A type between two `@`s
+/// may be left out: unless `written` there are spaces, so that all else keeps its place.
+fn lt_outcome(files : Array[String], written : Bool) -> (Int, String) {
+  let srcs : Array[String] = []
+  for f in files {
+    let mut src = ""
+    for i, part in f.split("@") {
+      if i % 2 == 0 || written { src = src + part } else { for _ in 0..<part.length() { src = src + " " } }
+    }
+    srcs.push(src)
+  }
+  let cr = check_source_files_full("w1", ["w1.pion", "w2.pion"], srcs)
+  let code = if cr.diagnostics.length() > 0 { check_result_to_json(cr.diagnostics) } else { emit_qbe_package_with_tc_target(cr.pkg, cr.tc, false, "amd64_sysv").ssa }
+  (cr.tc.late_decls, code)
+}
+
+///|
+test "late types: the first check of a callback settles nothing about a local outside" {
+  let pre =
+    #|fn fold[A, B](xs : Array[A], z : B, k : (B, A) -> B) -> B { let mut r = z; for x in xs { r = k(r, x) }; r }
+    #|struct Run { n : Int }
+    #|fn Run::fold[A, B](self : Run, xs : Array[A], z : B, k : (B, A) -> B) -> B { ignore(self.n); fold(xs, z, k) }
+    #|fn feed[T](k : ((T) -> Unit) -> Unit) -> Unit { k(fn(x) { ignore(x) }) }
+    #|struct Key { f : (Int) -> Int }
+    #|fn key() -> Key { Key::{ f: fn(n) { n } } }
+    #|struct Box[T] { mut v : Option[T] }
+    #|fn Box::put[T, U](self : Box[T], x : T) -> Option[U] { self.v = Some(x); None }
+    #|fn mk[T]() -> Array[T] { [] }
+    #|fn imm(x : Int) -> ImmArray[Int] { [x] }
+    #|fn pick[T](a : T, b : T) -> T { ignore(b); a }
+    #|fn give[T](x : T, k : (T) -> Unit) -> Unit { k(x) }
+    #|struct With[T] { a : T; k : (T) -> Unit }
+    #|
+  for case in [
+    // Only the second check knows that `v` is an `Array[Int]` and `i` an `ImmArray[Int]`.
+    ("", "let xs = []", "xs.push(v)", "let ys : Array[Array[Int]] = xs; ignore(ys)"),
+    ("", "let xs = []", "let g = fn() { xs.push(v) }; g()", "ignore(xs.length())"),
+    ("", "let m = Map([])", "m.set(\"a\", v)", "ignore(m.length())"),
+    ("", "let mut xs = []", "xs = v", "xs.push(1)"),
+    ("E_TYPE_MISMATCH", "let mut xs = []", "xs = v", "xs.push(\"s\")"),
+    ("E_TYPE_MISMATCH", "let mut r = Ok(4)", "r = Err(v); r = Err(5)", ""),
+    ("E_TYPE_MISMATCH", "feed(fn(k) { ignore(1)", "k(v); k(5)", "() })"),
+    // `[x]` has the type found before it. In the last of these `zs` asks for a second check of the function.
+    ("", "let xs = mk()", "xs.push(i); xs.push([x])", "ignore(xs.length())"),
+    ("", "let mut r = Ok(4)", "r = Err(i); r = Err([x])", "ignore(r)"),
+    ("", "feed(fn(k) { ignore(1)", "give(pick(i, [x]), k)", "() })"),
+    ("", "let c = [1]; let d = move c; let zs = []; let mut o = None", "o = Some(pick(i, [x]))", "zs.push(d); ignore(o)"),
+    // The first check has the same error, and drops it.
+    ("E_MISSING_TYPE", "let xs = []", "ignore(xs)", "let b : Bool = xs; ignore(b)"),
+    ("E_MISSING_TYPE", "let o = None", "ignore(o)", "let n : Int = o; ignore(n)"),
+    ("E_MISSING_TYPE", "let xs = mk()", "ignore(xs)", "xs.push(1)"),
+    ("E_MISSING_TYPE", "let b = Box::{ v: None }", "ignore(b.put(v))", "ignore(b.v)"),
+    ("E_MAP_KEY_TYPE", "let m = Map([])", "m.set(key(), x)", "ignore(m.length())"),
+  ] {
+    let cb = "fn(acc@ : Option[(Array[Int], ImmArray[Int])]@, x@ : Int@)@ -> Option[(Array[Int], ImmArray[Int])]@ { if acc is Some((v, i)) { ignore(i); " + case.2 + " }; Some(([x], imm(x))) }"
+    for call in ["fold([1, 2], None, CB)", "Run::{ n: 1 }.fold([1, 2], None, CB)", "fold([\"s\"], None, fn(p, t) { ignore(fold([1, 2], None, CB)); if p is Some(u) { ignore(u) }; Some(t) })"] {
+      let files = [pre + "fn f() -> Unit { " + case.1 + "; ignore(" + call.replace("CB", cb) + "); " + case.3 + " }\n"]
+      let late = lt_outcome(files, false)
+      let same = lt_outcome(files, true)
+      assert(late.0 == same.0 && late.1 == same.1, case.2 + "; " + case.3 + "\n" + late.1)
+      assert(if case.0 == "" { late.1.contains("$pion_fn_f(") } else { late.1.contains("\"" + case.0 + "\"") }, case.2 + "; " + case.3 + "\n" + late.1)
+    }
+  }
+  // But it sees which locals outside are still open, for the type of its result may depend on them.
+  for body in [
+    "let xs@ : Array[Int]@ = []; ignore(fold([1, 2], None, fn(acc@ : Option[Int]@, x@ : Int@)@ -> Option[Int]@ { ignore(acc); xs.push(x); Some(xs[0]) })); ignore(xs)",
+    "let p = With::{ a: None, k: fn(o@ : Option[Int]@) { ignore(fold([1, 2], None, fn(acc@ : Option[Option[Int]]@, x@ : Int@)@ -> Option[Option[Int]]@ { ignore((acc, x)); let n : Option[Int] = o; ignore(n); Some(o) })) } }; (p.k)(Some(1))",
+  ] {
+    let files = [pre + "fn f() -> Unit { " + body + " }\n"]
+    let late = lt_outcome(files, false).1
+    assert(late == lt_outcome(files, true).1 && late.contains("$pion_fn_f("), body + "\n" + late)
+  }
+  // It does not see what `v.raw()` is, so it cannot say that the `unsafe` is for nothing.
+  let raw = "unsafe fn Run::raw(self : Run) -> Int { self.n }\nfn f() -> Unit { ignore(fold([1], None, fn(acc, x) { if acc is Some(v) { ignore(unsafe { v.raw() }) }; Some(Run::{ n: x }) })) }\n"
+  let cr = check_source_files_full("w1", ["w1.pion"], [pre + raw])
+  assert(cr.diagnostics.length() + cr.tc.unsafe_lints.length() == 0, check_result_to_json(cr.tc.unsafe_lints))
+}
+
+///|
+test "late types: who owns a local outside does not depend on the first check of a callback" {
+  let pre =
+    #|fn ap[T, U](k : (T) -> U, g : () -> T) -> U { k(g()) }
+    #|struct Buf { mut n : Int }
+    #|struct Sink { all : Array[Buf]; n : Int }
+    #|fn sink() -> Sink { Sink::{ all: [], n: 5 } }
+    #|fn Sink::keep(self : Sink, b : Buf) -> Int { self.all.push(b); 1 }
+    #|fn Sink::made(self : Sink) -> Buf { Buf::{ n: self.n } }
+    #|
+  // Only the second check knows what `s.keep` and `s.made` are.
+  for case in [
+    ("", "let", "let b = move a; Buf::{ n: b.n + s.n }", "r"),
+    ("", "let", "a.n = s.n; s.made()", "c"),
+    ("E_NOT_SEND", "let", "a.n = s.n; s.made()", "r"),
+    ("E_NOT_SEND", "let", "ignore(s.keep(a)); 1", "a"),
+    ("E_NOT_SEND", "let mut", "a = s.made(); 1", "a"),
+    ("E_USE_AFTER_MOVE", "let", "ignore(s.keep(move a)); 1", "a"),
+  ] {
+    let files = [pre + "fn f() -> Unit { " + case.1 + " a = Buf::{ n: 1 }; let c = Buf::{ n: 2 }; let r = ap(fn(s@ : Sink@) { " + case.2 + " }, fn() { sink() }); ignore(Mutex::new(move " + case.3 + ")) }\n"]
+    let late = lt_outcome(files, false).1
+    assert(late == lt_outcome(files, true).1, case.2 + "\n" + late)
+    assert(if case.0 == "" { late.contains("$pion_fn_f(") } else { late.contains("\"" + case.0 + "\"") }, case.2 + "\n" + late)
+  }
+  // All that a check can change of it goes back.
+  let tc = check_source_files_full("w1", ["w1.pion"], ["fn keep(n : Int) -> Int { n }\n"]).tc
+  guard tc.fns.get("keep") is Some(fi) else { panic("no `keep`") }
+  let env = env_new(TUnit, [])
+  for i, name in ["a", "b"] { env_define_at(env, name, TInt, true, span_new("w1.pion", i + 2, 1)) }
+  let ask = fn(slot : Int, kind : String) { uc_ask(env, env.sc.binds[slot], UniqAsk::{ cal: UcCallee::{ ip: None, key: "keep", fi }, kind, line: 1 }) }
+  let seen = fn() -> String {
+    let sb = StringBuilder()
+    for b in env.sc.binds {
+      sb.write_string("\{b.name} \{ty_to_string(b.ty)} \{b.is_unique} \{b.uniq_pre_inv} \{b.is_weak} \{b.is_send_clo} \{b.is_escaped}")
+      if env.uc is Some(ut) {
+        for x in ut.asks.get(uc_slot_of(env, b)).unwrap_or([]) { sb.write_string(" " + x.kind) }
+        if ut.lost.get(uc_slot_of(env, b)) is Some(LostText(why)) { sb.write_string(" " + why) }
+      }
+      sb.write_string("\n")
+    }
+    if env.uc is Some(ut) {
+      sb.write_string("\{ut.has_asks} \{ut.last_asks is Some(_)} \{ut.expr_stack.length()} \{ut.if_stack.length()} \{ut.match_scrut_lost.length()}")
+      sb.write_string(" \{ut.match_scrut_asks.length()} \{ut.match_all_asks.length()} \{ut.match_saved_pbl.length()} \{ut.match_saved_pba.length()}\n")
+    }
+    sb.to_string()
+  }
+  for tracked in [false, true] {
+    if tracked {
+      ask(0, "k0")
+      ignore(uc_lose(env, env.sc.binds[1], "kept"))
+    }
+    let before = seen()
+    let m = tc_retry_mark(tc, env)
+    for b in env.sc.binds {
+      b.ty = TString
+      b.is_unique = !b.is_unique
+      b.uniq_pre_inv = 1
+      b.is_weak = true
+      b.is_send_clo = true
+      b.is_escaped = true
+    }
+    ask(0, "k1")
+    ask(1, "k2")
+    ignore(uc_lose(env, env.sc.binds[0], "given away"))
+    uc_clear_asks(env, "b")
+    let ut = uc_track(env)
+    ut.last_asks = Some([])
+    for stack in [ut.expr_stack, ut.if_stack, ut.match_scrut_asks, ut.match_all_asks, ut.match_saved_pba] { stack.push(None) }
+    for stack in [ut.match_scrut_lost, ut.match_saved_pbl] { stack.push(None) }
+    assert(seen() != before, before)
+    tc_retry_undo(tc, env, m)
+    assert_eq(seen(), before)
+    assert((env.uc is Some(_)) == tracked, before)
+  }
+}
+
+///|
+test "late types: what a check notes by position goes with it when another takes its place" {
+  let pre =
+    #|fn fold[A, B](xs : Array[A], z : B, k : (B, A) -> B) -> B { let mut r = z; for x in xs { r = k(r, x) }; r }
+    #|struct Run { n : Int }
+    #|fn Run::fold[A, B](self : Run, xs : Array[A], z : B, k : (B, A) -> B) -> B { ignore(self.n); fold(xs, z, k) }
+    #|struct S { mut n : Int }
+    #|impl Eq for S { fn equal(a : S, b : S) -> Bool { a.n + AFTER == b.n + AFTER } }
+    #|#derive(Eq)
+    #|struct Box { v : Int }
+    #|let ALL : Array[Int] = []
+    #|let ONE : S = S::{ n: 1 }
+    #|let AFTER : Int = after()
+    #|fn after() -> Int { f(); 1 }
+    #|#into fn Box::from(s : S) -> Box { Box::{ v: s.n + 100 } }
+    #|fn S::next(mut self : S) -> Int { self = S::{ n: self.n + 1 }; self.n }
+    #|fn Box::next(self : Box) -> Int { self.v }
+    #|fn S::keep(self : S, move k : () -> Int) -> Int { ignore(k); self.n }
+    #|fn Box::keep(self : Box, k : () -> Int) -> Int { self.v + k() }
+    #|fn S::eat(self : S, into b : Box) -> Int { self.n + b.v }
+    #|fn eat(into b : Box) -> Int { b.v }
+    #|fn or[T](a : T, into b : T) -> T { ignore(a); b }
+    #|fn bad[T](x : T) -> Result[Int, T] { Err(x) }
+    #|fn count[K](k : K) -> Int { let m : Map[K, Int] = Map([]); m.set(k, 1); m.length() }
+    #|fn other() -> Int { ALL.push(1); eat(S::{ n: 1 }) }
+    #|
+  // The first check does not know that `v` is a `Box`, and takes `e` for an `S`: a value that cannot cross a thread
+  // or be a key, with methods of its own, and with an `equal` that must not run before `f` has.
+  for case in [
+    "ignore(eat(e))",
+    "ignore(S::{ n: 1 }.eat(e))",
+    "let g = fn() -> Result[Int, Box] { Ok(bad(e)? + 1) }; ignore(g())",
+    "let mut y = e; ignore(y.next())",
+    "ignore(e.v + 1)",
+    "ignore(count(e))",
+    "ignore(e == e)",
+    "ignore(Mutex::new(e))",
+    "ignore(e); ignore(Mutex::new(or(v, ONE)))",
+    "ignore(e.keep(fn() { ALL.length() })); ignore(Mutex::new(1))",
+  ] {
+    let cb = "fn(acc@ : Option[Box]@, x@ : Int@)@ -> Option[Box]@ { if acc is Some(v) { USE }; Some(Box::{ v: x }) }"
+    let twice = "let mut r@ : Result[Int, Box]@ = Ok(4); for x in [1, 2] { if r is Err(v) { USE }; r = Err(Box::{ v: x }) }"
+    for body in ["ignore(fold([1, 2], None, CB))", "ignore(Run::{ n: 1 }.fold([1, 2], None, CB))", twice, twice.replace("{ if", "{\nif")] {
+      let files = [pre, "fn g() -> Int { eat(S::{ n: 1 }) } fn f() -> Unit { " + body.replace("CB", cb).replace("USE", "let e = or(v, ONE); " + case) + " }\n"]
+      let late = lt_outcome(files, false).1
+      assert(late == lt_outcome(files, true).1 && late.contains("$pion_fn_f("), case + "\n" + body + "\n" + late)
+    }
+  }
+}

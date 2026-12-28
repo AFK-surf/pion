@@ -8891,8 +8891,8 @@ fn ty_fill_is_send(tc : TypeChecker, was : Ty, ty : Ty) -> Bool {
 }
 
 ///|
-/// Lengths of the lists a declaration's check adds to, taken before it (`tc_end_decl`).
-struct DeclMark {
+/// Lengths of the lists a check adds to, taken before it (`tc_undo_check`).
+struct CheckMark {
   diags : Int
   embeds : Int
   sites : Int
@@ -8901,14 +8901,15 @@ struct DeclMark {
   gcall_sites : Int
   gcalls : Int
   closures : Int
+  open_tys : Int
+  sends : Int
+  non_sends : Int
   had_locks : Bool
 }
 
 ///|
-fn tc_decl_mark(tc : TypeChecker) -> DeclMark {
-  tc.late_again = false
-  tc.decl_diags = tc.diagnostics.length()
-  DeclMark::{
+fn tc_check_mark(tc : TypeChecker) -> CheckMark {
+  CheckMark::{
     diags: tc.diagnostics.length(),
     embeds: tc.embed_reqs.length(),
     sites: tc.unsafe_sites.length(),
@@ -8917,8 +8918,37 @@ fn tc_decl_mark(tc : TypeChecker) -> DeclMark {
     gcall_sites: tc.generic_call_sites.length(),
     gcalls: tc.pending_gcalls.length(),
     closures: tc.unres_closures.length(),
+    open_tys: tc.open_tys.length(),
+    sends: tc.decl_send_spans.length(),
+    non_sends: tc.decl_non_send_spans.length(),
     had_locks: tc.lock_sites is Some(_),
   }
+}
+
+///|
+/// Drops what the check begun at `m` has added, for the same code is checked again (`env` as
+/// in `tc_drop_diags`).
+fn tc_undo_check(tc : TypeChecker, m : CheckMark, env~ : Option[Env] = None) -> Unit {
+  tc_drop_diags(tc, m.diags, env~)
+  if !m.had_locks { tc.lock_sites = None }
+  tc.embed_reqs.truncate(m.embeds)
+  tc.unsafe_sites.truncate(m.sites)
+  tc.unsafe_lints.truncate(m.lints)
+  tc.eq_uses.truncate(m.eq_uses)
+  tc.generic_call_sites.truncate(m.gcall_sites)
+  tc.pending_gcalls.truncate(m.gcalls)
+  tc.unres_closures.truncate(m.closures)
+  tc.open_tys.truncate(m.open_tys)
+  tc.decl_send_spans.truncate(m.sends)
+  tc.decl_send_tys.truncate(m.sends)
+  tc.decl_non_send_spans.truncate(m.non_sends)
+}
+
+///|
+fn tc_decl_mark(tc : TypeChecker) -> CheckMark {
+  tc.late_again = false
+  tc.decl_diags = tc.diagnostics.length()
+  tc_check_mark(tc)
 }
 
 ///|
@@ -8946,33 +8976,22 @@ fn tc_unknown_at(tc : TypeChecker) -> Int {
 /// a type decided late must be known from where the value was made on; nothing the first
 /// check found stands. Otherwise every type the code generator reads is now final, so what
 /// must see final types (such as `Send` over bindings typed late) belongs here.
-fn tc_end_decl(tc : TypeChecker, m : DeclMark, sp : Span) -> Bool {
-  // The first error decides. An unknown type may have caused it, and then what came after it:
-  // the next check finds again what is wrong without that.
+fn tc_end_decl(tc : TypeChecker, m : CheckMark, sp : Span) -> Bool {
+  // The first error decides. What was not known yet may have caused it, and then what came after it:
+  // the next check finds again what is wrong without that. An error that asks for a type stands.
   let first = if tc.diagnostics.length() > m.diags { Some(tc.diagnostics[m.diags]) } else { None }
   let want_again = tc.late_again && match first {
-    Some(d) => d.code == "E_NOT_SEND" || d.expected == "known type" || d.expected == "concrete receiver type"
+    Some(d) => d.code != "E_MISSING_TYPE" || d.expected == "known type" || d.expected == "concrete receiver type"
     None => true
   }
   let again = want_again && tc.decl_late_passes < 8
   tc.late_again = false
   if again {
     tc.decl_late_passes = tc.decl_late_passes + 1
-    tc_drop_diags(tc, m.diags)
-    if !m.had_locks { tc.lock_sites = None }
+    tc_undo_check(tc, m)
     tc.late_decls = tc.late_decls + 1
-    tc.embed_reqs.truncate(m.embeds)
-    tc.unsafe_sites.truncate(m.sites)
-    tc.unsafe_lints.truncate(m.lints)
-    tc.eq_uses.truncate(m.eq_uses)
-    tc.generic_call_sites.truncate(m.gcall_sites)
-    tc.pending_gcalls.truncate(m.gcalls)
-    tc.unres_closures.truncate(m.closures)
     tc.closure_check_cache.clear()
-    let from = span_idx_intern_base(tc.span_idx, sp)
-    tc_forget_from(tc.let_infer, from)
-    tc_forget_from(tc.closure_infer, from)
-    tc.open_tys.clear()
+    tc_forget_notes(tc, sp)
   } else {
     // Another error may be why a type is unknown: then that is the only report.
     let at = tc_unknown_at(tc)
@@ -9004,11 +9023,50 @@ fn tc_end_decl(tc : TypeChecker, m : DeclMark, sp : Span) -> Bool {
 }
 
 ///|
-/// Drops the entries of the declaration being checked: it starts at `from`, and those
-/// after it in its file are not checked yet.
-fn tc_forget_from(m : Map[Int64, Ty], from : Int64) -> Unit {
+/// Drops what the check of the declaration at `sp` has noted. Those after it in its file are not checked yet.
+/// Left out is what does not depend on types, and `expr_tys`, where the next check writes over all of it.
+fn tc_forget_notes(tc : TypeChecker, sp : Span) -> Unit {
+  let from = span_idx_intern_base(tc.span_idx, sp)
+  let n = tc_notes(tc)
+  for m in [n.let_infer, n.closure_infer, n.shift_rhs_infer] { notes_forget(m, from) }
+  for m in [n.never_calls, n.builtin_assert_calls, n.mut_recv_calls, n.mg_non_send_spans, n.infer_pending] { notes_forget(m, from) }
+  for m in [n.resolved_method_calls.entries, n.call_targets, n.dot_variant_resolve, n.resolved_trait_methods, n.tparam_trait_calls, n.dyn_method_calls, n.mg_fn_vals] {
+    notes_forget(m, from)
+  }
+  for m in [n.resolved_method_calls.flags, n.mg_boundaries] { notes_forget(m, from) }
+  notes_forget(n.call_arg_order, from)
+  notes_forget(n.call_type_args, from)
+  notes_forget(n.try_into_convs, from)
+  notes_forget(n.closure_cross, from)
+  notes_forget(n.mg_lock_calls, from)
+  notes_forget(n.infer_pending_inits, from)
+  for k in n.call_into_convs.keys() { if span_key_from(k, sp) { n.call_into_convs.remove(k) } }
+  for k in n.let_infer_targs.keys() { if span_key_from(k, sp) { n.let_infer_targs.remove(k) } }
+}
+
+///|
+fn notes_forget[V](m : Map[Int64, V], from : Int64) -> Unit {
+  if m.length() == 0 { return }
   let file = from >> 45
   for k in m.keys() { if k >= from && k >> 45 == file { m.remove(k) } }
+}
+
+///|
+/// Whether `k`, a `span_key` and more after a `#`, is of a place from `sp` on in its file.
+fn span_key_from(k : String, sp : Span) -> Bool {
+  let head = sp.file + ":"
+  if !k.starts_with(head) { return false }
+  let mut line = 0
+  let mut n = 0
+  let mut i = head.length()
+  while i < k.length() && k[i] != 35 {
+    if k[i] == 58 {
+      line = n
+      n = 0
+    } else { n = n * 10 + k[i] - 48 }
+    i = i + 1
+  }
+  line > sp.line || line == sp.line && n >= sp.col
 }
 
 ///|
