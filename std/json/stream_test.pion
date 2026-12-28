@@ -398,7 +398,7 @@ test "the plain form handed to to_double keeps every value" {
         Ok(d) => d.to_bits() == want.to_bits() || (!num_is_finite(want))
         Err(e) => !num_is_finite(want) && e.kind is Range
       }
-      let ns = num_scan_new()
+      let ns = reader("")
       num_scan(ns, v, 0)
       let raw_ok = v.length() > 64 || num_plain(ns, v).to_double().unwrap_or(0.0).to_bits() == v.to_double().unwrap_or(0.0).to_bits()
       if !ok || !raw_ok {
@@ -460,9 +460,9 @@ test "map_to_string / map_from_str: symmetric with the array pair" {
 }
 
 fn st_fast_slow(text : String) -> (Double, Double) {
-  let ns = num_scan_new()
+  let ns = reader("")
   num_scan(ns, text, 0)
-  assert(ns.err == "" && ns.end == text.length(), "not a JSON number: " + text)
+  assert(ns.ns_err == "" && ns.ns_end == text.length(), "not a JSON number: " + text)
   (num_fast_double(ns), num_plain(ns, text).to_double().unwrap_or(0.0))
 }
 
@@ -547,15 +547,15 @@ test "Clinger fast path: bit-identical to the general path, and only where exact
 
 test "num_scan exponent Int64 saturation does not cancel with long fractions" {
   // 1. 1e1000000000 keeps exact Int64 exponent; huge exponent saturates >= 10^12.
-  let ns1 = num_scan_new()
+  let ns1 = reader("")
   num_scan(ns1, "1e1000000000", 0)
-  assert(ns1.err == "" && ns1.exp == 1000000000L, "1e1000000000 exp=" + ns1.exp.to_string())
-  let ns2 = num_scan_new()
+  assert(ns1.ns_err == "" && ns1.ns_exp == 1000000000L, "1e1000000000 exp=" + ns1.ns_exp.to_string())
+  let ns2 = reader("")
   num_scan(ns2, "1e99999999999999999999", 0)
-  assert(ns2.err == "" && ns2.exp >= 1000000000000L, "huge exp=" + ns2.exp.to_string())
-  let ns3 = num_scan_new()
+  assert(ns2.ns_err == "" && ns2.ns_exp >= 1000000000000L, "huge exp=" + ns2.ns_exp.to_string())
+  let ns3 = reader("")
   num_scan(ns3, "1e-99999999999999999999", 0)
-  assert(ns3.err == "" && ns3.exp <= -1000000000000L, "huge neg exp=" + ns3.exp.to_string())
+  assert(ns3.ns_err == "" && ns3.ns_exp <= -1000000000000L, "huge neg exp=" + ns3.ns_exp.to_string())
   // 2. Small positive control: 0.<100 zeros>1e101 cancels cleanly to 1.0.
   let sb = StringBuilder()
   sb.write_string("0.")
@@ -574,7 +574,7 @@ test "num_scan exponent Int64 saturation does not cancel with long fractions" {
   // 3. Synthetic huge-exponent cancellation guard: fast path returns NaN,
   //    general path clamps to e400 and reports Range (never Ok(1.0)).
   let syn = "0.0000000001e1000000000"
-  let nss = num_scan_new()
+  let nss = reader("")
   num_scan(nss, syn, 0)
   let fd = num_fast_double(nss)
   assert(fd != fd, "huge exp must bypass fast path")
@@ -1052,7 +1052,7 @@ test "container state across the packed / spilled stack boundary" {
       let _ = r.skip_value()
       assert_true(r.next_element().unwrap_or(false), "child " + level.to_string())
     }
-    assert_true(r.stack_hi.length() == (if level > 21 { level - 21 } else { 0 }), "spill " + level.to_string())
+    assert_true(rd_stack_hi_len(r) == (if level > 21 { level - 21 } else { 0 }), "spill " + level.to_string())
     level = level + 1
   }
   assert_true(Int::read_json(r).unwrap_or(0) == 7, "leaf")
@@ -1072,7 +1072,7 @@ test "container state across the packed / spilled stack boundary" {
     assert_true(r.depth == level - 1, "depth " + level.to_string())
     level = level - 1
   }
-  assert_true(r.state == 0 && r.stack_lo == 0UL && r.stack_hi.length() == 0, "back at the top")
+  assert_true(r.state == 0 && r.stack_lo == 0UL && rd_stack_hi_len(r) == 0, "back at the top")
   assert_true(finish(r, Ok(())).is_ok(), "nothing left")
   // Out-of-order calls are still refused.
   let r2 = reader("{\"a\":[]}")
@@ -1108,28 +1108,28 @@ test "peek_object_tag error rollback below the packed stack" {
     }
     let st = r.state
     let lo = r.stack_lo
-    let hi = r.stack_hi.length()
+    let hi = rd_stack_hi_len(r)
     let key_q = r.key_is("q")
     match r.peek_object_tag("t") {
       Ok(_) => assert_true(false, "malformed object accepted")
       Err(e) => assert_true(e.kind is Syntax && e.reason.contains("'}'"), e.to_string())
     }
     let d = depth.to_string()
-    assert_true(r.depth == depth && r.state == st && r.stack_lo == lo && r.stack_hi.length() == hi, "rollback " + d)
-    assert_true(r.stack_hi.length() == (if depth > 21 { depth - 21 } else { 0 }), "spill " + d)
+    assert_true(r.depth == depth && r.state == st && r.stack_lo == lo && rd_stack_hi_len(r) == hi, "rollback " + d)
+    assert_true(rd_stack_hi_len(r) == (if depth > 21 { depth - 21 } else { 0 }), "spill " + d)
     assert_true(r.key_is("q") == key_q, "key " + d)
   }
 }
 
 test "single-pass Clinger scan: the 2^53 edge, zeros and reuse" {
-  let ns = num_scan_new()
+  let ns = reader("")
   // 9007199254740992 = 2^53 is the largest exact `w`; one more digit unit is not.
   num_scan(ns, "900719925474099.2", 0)
-  assert_true(!ns.mag_overflow && ns.mag == 9007199254740992UL && !ns.is_int, "2^53 kept")
+  assert_true(!ns.ns_mag_overflow && ns.ns_mag == 9007199254740992UL && !ns.ns_is_int, "2^53 kept")
   let (f1, s1) = st_fast_slow("900719925474099.2")
   assert_true(f1.to_bits() == s1.to_bits(), "2^53 fast " + st_bits(f1) + " slow " + st_bits(s1))
   num_scan(ns, "900719925474099.3", 0)
-  assert_true(ns.mag_overflow, "2^53 + 1 overflows")
+  assert_true(ns.ns_mag_overflow, "2^53 + 1 overflows")
   let f2 = num_fast_double(ns)
   assert_true(f2 != f2, "2^53 + 1 takes the general path")
   let cases = [
@@ -1159,22 +1159,22 @@ test "single-pass Clinger scan: the 2^53 edge, zeros and reuse" {
   assert_true(num_fast_double(ns).to_bits() == -9223372036854775807L - 1L, "-0.0 keeps its sign")
   num_scan(ns, "0.500000000000000000000", 0)
   let tzf = num_fast_double(ns)
-  assert_true(ns.mag_overflow && tzf != tzf, "trailing zeros past 2^53 take the general path")
+  assert_true(ns.ns_mag_overflow && tzf != tzf, "trailing zeros past 2^53 take the general path")
   num_scan(ns, "1234567890123456789.5", 0)
-  assert_true(ns.mag_overflow && !ns.is_int, "19 integer digits then a fraction")
+  assert_true(ns.ns_mag_overflow && !ns.ns_is_int, "19 integer digits then a fraction")
   num_scan(ns, "1234567890123456789", 0)
-  assert_true(ns.is_int && !ns.mag_overflow && ns.mag == 1234567890123456789UL, "19 digits exact")
+  assert_true(ns.ns_is_int && !ns.ns_mag_overflow && ns.ns_mag == 1234567890123456789UL, "19 digits exact")
   // A failed scan, then a good one on the same scratch: the error is cleared.
   num_scan(ns, "1.", 0)
-  assert_true(ns.err.length() != 0, "1. fails")
+  assert_true(ns.ns_err.length() != 0, "1. fails")
   num_scan(ns, "2.5", 0)
-  assert_true(ns.err == "" && num_fast_double(ns) == 2.5, "reuse after an error")
+  assert_true(ns.ns_err == "" && num_fast_double(ns) == 2.5, "reuse after an error")
   let r = reader("1. 2.5 -7")
   match r.read_double() {
     Ok(_) => assert_true(false, "1. accepted")
     Err(e) => assert_true(e.kind is Syntax && e.offset == 2, e.to_string())
   }
-  assert_true(r.read_double().unwrap_or(0.0) == 2.5 && r.ns.err == "", "reader reuse")
+  assert_true(r.read_double().unwrap_or(0.0) == 2.5 && r.ns_err == "", "reader reuse")
   assert_true(Int::read_json(r).unwrap_or(0) == -7, "then an integer")
 }
 
@@ -1360,7 +1360,7 @@ test "E185: short string encode/decode boundaries, commas, array_to_string, 16-2
 }
 
 test "E186 scanner boundaries and short escaped runs" {
-  let ns = num_scan_new()
+  let ns = reader("")
   for pair in [
     ("123456789012345678", 123456789012345678UL),
     ("1234567890123456789", 1234567890123456789UL),
@@ -1370,12 +1370,12 @@ test "E186 scanner boundaries and short escaped runs" {
   ] {
     for suffix in ["", ","] {
       num_scan(ns, pair.0 + suffix, 0)
-      assert_true(ns.err == "" && ns.end == pair.0.length() && ns.is_int && !ns.mag_overflow && ns.mag == pair.1, pair.0)
+      assert_true(ns.ns_err == "" && ns.ns_end == pair.0.length() && ns.ns_is_int && !ns.ns_mag_overflow && ns.ns_mag == pair.1, pair.0)
     }
   }
   for text in ["18446744073709551616", "900719925474099.3", "9007199254740992.0", "18446744073709551615.1"] {
     num_scan(ns, text, 0)
-    assert_true(ns.err == "" && ns.end == text.length() && ns.mag_overflow, text)
+    assert_true(ns.ns_err == "" && ns.ns_end == text.length() && ns.ns_mag_overflow, text)
   }
   assert_true(to_string("a\"b\\c\x01") == "\"a\\\"b\\\\c\\u0001\"", "short escapes")
   assert_true(to_string("\n\r\t\x08\x0c") == "\"\\n\\r\\t\\b\\f\"", "control bytes")
@@ -1523,7 +1523,7 @@ test "integer range errors retain the full token and starting offset" {
 }
 
 fn st_check_decimal(text : String) -> Unit {
-  let ns = num_scan_new()
+  let ns = reader("")
   num_scan(ns, text, 0)
   let expected = num_plain(ns, text).to_double().unwrap_or(0.0 / 0.0)
   let r = reader(" " + text + ",")
@@ -1577,11 +1577,11 @@ test "read_double decimal midpoints, table bounds and fallback" {
     }
   }
   for text in ["01", "1.", "-.5", "1.e2", "00.5", "00.1", "-", "-x", "1e", "1E+"] {
-    let ns = num_scan_new()
+    let ns = reader("")
     num_scan(ns, text, 0)
     let r = reader(text)
     match r.read_double() {
-      Err(e) => assert_true(e.kind is Syntax && e.offset == ns.end && r.pos == ns.end, text)
+      Err(e) => assert_true(e.kind is Syntax && e.offset == ns.ns_end && r.pos == ns.ns_end, text)
       Ok(_) => assert_true(false, text)
     }
   }
@@ -1634,4 +1634,151 @@ test "read_array compact separators and error paths" {
       }
     }
   }
+}
+
+test "string_is zero-alloc fast path, cache and RFC 8259 edges" {
+  // Leading whitespace, empty string, DEL (0x7F), and position preservation.
+  let r_ws = reader("  \"ok\"")
+  assert_true(r_ws.string_is("ok") && r_ws.pos == 2, "leading ws match keeps pos")
+  assert_true(r_ws.skip_value().is_ok() && r_ws.pos == 6, "cached skip after string_is")
+
+  let r_empty = reader("\"\"")
+  assert_true(r_empty.string_is("") && r_empty.pos == 0, "empty match")
+  assert_true(r_empty.read_string().unwrap_or("x") == "", "read_string after string_is")
+
+  let r_del = reader("\"a\x7Fb\"")
+  assert_true(r_del.string_is("a\x7Fb") && r_del.pos == 0, "0x7F DEL allowed")
+  assert_true(!r_del.string_is("a\x7Fc") && r_del.pos == 0, "0x7F mismatch")
+
+  // Unescaped control chars must be rejected even when lit matches byte-for-byte.
+  for ctrl in ["\x00", "\x01", "\n", "\x1f"] {
+    let raw = "\"a" + ctrl + "b\""
+    let r = reader(raw)
+    assert_true(!r.string_is("a" + ctrl + "b") && r.pos == 0, "control char rejected")
+    assert_true(r.skip_value().is_err(), "invalid string not cached by string_is")
+  }
+
+  // Escapes, surrogate pairs, UTF-8, and invalid UTF-8 / unpaired surrogates.
+  let r_esc = reader("\"a\\u0062c\"")
+  assert_true(r_esc.string_is("abc") && r_esc.pos == 0, "escape match keeps pos")
+  assert_true(!r_esc.string_is("abd") && r_esc.pos == 0, "escape mismatch keeps pos")
+  assert_true(r_esc.skip_value().is_ok() && r_esc.pos == 10, "cached skip after escaped string_is")
+
+  let r_esc0 = reader("\"\\u0061\"")
+  assert_true(r_esc0.string_is("a") && r_esc0.pos == 0, "leading escape match")
+  assert_true(r_esc0.read_string().unwrap_or("") == "a", "read_string after escaped string_is")
+
+  let r_pair = reader("\"\\uD83D\\uDE00\"")
+  assert_true(r_pair.string_is("😀") && r_pair.pos == 0, "surrogate pair match")
+
+  let r_bad_sur = reader("\"\\uD800\"")
+  assert_true(!r_bad_sur.string_is("\u{fffd}") && r_bad_sur.pos == 0, "unpaired surrogate false")
+  assert_true(r_bad_sur.skip_value().is_err(), "unpaired surrogate not cached")
+
+  let r_utf8 = reader("\"é\"")
+  assert_true(r_utf8.string_is("é") && r_utf8.pos == 0, "UTF-8 match")
+  assert_true(!r_utf8.string_is("e") && r_utf8.pos == 0, "UTF-8 mismatch")
+
+  let r_bad_utf8 = reader("\"\xff\"")
+  assert_true(!r_bad_utf8.string_is("\xff") && r_bad_utf8.pos == 0, "invalid UTF-8 false")
+  assert_true(r_bad_utf8.skip_value().is_err(), "invalid UTF-8 not cached")
+
+  // Mismatch positions, prefix/longer, and truncated input.
+  let r_mis = reader("\"abc\"")
+  assert_true(!r_mis.string_is("xbc") && r_mis.pos == 0, "mismatch byte 0")
+  assert_true(!r_mis.string_is("axc") && r_mis.pos == 0, "mismatch middle")
+  assert_true(!r_mis.string_is("abx") && r_mis.pos == 0, "mismatch end")
+  assert_true(!r_mis.string_is("ab") && r_mis.pos == 0, "shorter lit")
+  assert_true(!r_mis.string_is("abcd") && r_mis.pos == 0, "longer lit")
+  assert_true(!reader("\"a").string_is("a"), "truncated string")
+  assert_true(!reader("\"").string_is(""), "lone quote")
+}
+
+test "read_uint64 fast path and fallback boundaries" {
+  let ok_cases = [
+    ("0", 0UL),
+    (" 0,", 0UL),
+    ("-0", 0UL),
+    ("1", 1UL),
+    ("123456789012345678", 123456789012345678UL),
+    ("1234567890123456789", 1234567890123456789UL),
+    ("1234567890123456789,", 1234567890123456789UL),
+    ("9999999999999999999", 9999999999999999999UL),
+    ("18446744073709551615", 18446744073709551615UL),
+    ("18446744073709551615 ", 18446744073709551615UL),
+  ]
+  for pair in ok_cases {
+    let r = reader(pair.0)
+    assert_true(r.read_uint64().unwrap_or(99UL) == pair.1, pair.0)
+  }
+  for bad in ["18446744073709551616", "-1", "01", "1.0", "1e0", "0.0", "0e0", "1234567890123456789.0", ""] {
+    let r = reader(bad)
+    assert_true(r.read_uint64().is_err(), bad)
+  }
+}
+
+test "skip_value, next_key and read_string SIMD paths and lazy buffers" {
+  for ok in [
+    "0", "1", "1234567890123456789012345", "-1", "-0", "\"\"", "\"a\"",
+    "\"0123456789abcdef\"", "\"0123456789abcdef0123456789abcdef01234567\"",
+    "\"a\\\"b\\nc\\u0041\"", "\"é中😀\"", "\"\x7F\"",
+  ] {
+    let r = reader(" " + ok + ",")
+    assert_true(r.skip_value().is_ok() && r.pos == ok.length() + 1, "skip ok " + ok)
+  }
+  for bad in ["01", "1.", "1e+", "\"\x01\"", "\"\xff\"", "\"unterminated", "\x0b1"] {
+    assert_true(reader(bad).skip_value().is_err(), "skip err " + bad)
+  }
+  // Empty key, long key, escaped key followed by plain key (clears kesc/kbuf), ws before colon.
+  let doc = "{\"\":1,\"k\\u0031\":2,\"0123456789abcdef0123456789abcdef01234567\" : 3,\"é\":4}"
+  let r = reader(doc)
+  assert_true(r.begin_object().is_ok(), "begin")
+  assert_true(r.next_key().unwrap_or(false) && r.key_is("") && r.skip_value().is_ok(), "empty key")
+  assert_true(r.next_key().unwrap_or(false) && r.key_is("k1") && r.skip_value().is_ok(), "escaped key")
+  assert_true(r.next_key().unwrap_or(false) && r.key_is("0123456789abcdef0123456789abcdef01234567") && r.skip_value().is_ok(), "long key")
+  assert_true(r.next_key().unwrap_or(false) && r.key_is("é") && r.skip_value().is_ok(), "utf8 key")
+  assert_true(!r.next_key().unwrap_or(true), "object end")
+  for bad in ["{\"", "{\"abc", "{\"\x01\":1}", "{\"a\" 1}"] {
+    let rb = reader(bad)
+    let _ = rb.begin_object()
+    assert_true(rb.next_key().is_err(), "bad key " + bad)
+  }
+  // Lazy stack_hi spill across depths 20, 21, 22, 128 and reject 129.
+  let sb = StringBuilder()
+  for depth in [20, 21, 22, 128] {
+    sb.reset()
+    let mut i = 0
+    while i < depth { sb.write_byte(b'['); i = i + 1 }
+    sb.write_byte(b'1')
+    i = 0
+    while i < depth { sb.write_byte(b']'); i = i + 1 }
+    assert_true(reader(sb.to_string()).skip_value().is_ok(), "depth ok " + depth.to_string())
+  }
+  sb.reset()
+  let mut k = 0
+  while k < 129 { sb.write_byte(b'['); k = k + 1 }
+  k = 0
+  while k < 129 { sb.write_byte(b']'); k = k + 1 }
+  assert_true(reader(sb.to_string()).skip_value().is_err(), "depth 129 rejected")
+}
+
+test "skip_value refreshes sstart for unknown_variant_named offset" {
+  // Both cached (string_is hit) and direct ASCII skip must point at "X" (offset 7), not "old" (offset 1).
+  let r1 = reader("[\"old\",\"X\"]")
+  assert_true(r1.begin_array().is_ok() && r1.next_element().unwrap_or(false), "r1 first")
+  assert_true(r1.read_string().unwrap_or("") == "old", "r1 old")
+  assert_true(r1.next_element().unwrap_or(false), "r1 second")
+  assert_true(r1.string_is("X"), "r1 string_is hit")
+  assert_true(r1.skip_value().is_ok(), "r1 skip cached")
+  let e1 = r1.unknown_variant_named("X", "A|B")
+  assert_true(e1.offset == 7, "cached skip offset=" + e1.offset.to_string())
+
+  let r2 = reader("[\"old\",\"X\"]")
+  assert_true(r2.begin_array().is_ok() && r2.next_element().unwrap_or(false), "r2 first")
+  assert_true(r2.read_string().unwrap_or("") == "old", "r2 old")
+  assert_true(r2.next_element().unwrap_or(false), "r2 second")
+  assert_true(!r2.string_is("Y"), "r2 string_is miss")
+  assert_true(r2.skip_value().is_ok(), "r2 skip ascii")
+  let e2 = r2.unknown_variant_named("X", "A|B")
+  assert_true(e2.offset == 7, "ascii skip offset=" + e2.offset.to_string())
 }

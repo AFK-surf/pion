@@ -121,24 +121,38 @@ pub struct Reader {
   priv mut state : Int
   /// The states of the enclosing containers, 3 bits per level, innermost in
   /// the low bits: levels `1..21` need no allocation; deeper ones spill to
-  /// `stack_hi`.
+  /// `stack_hi` (allocated on demand).
   priv mut stack_lo : UInt64
-  priv stack_hi : Array[Int]
+  priv mut stack_hi : Option[Array[Int]]
   /// Current object key: raw span `src[kstart..kend)` when it had no escapes,
   /// otherwise decoded into `kbuf`.
   priv mut kstart : Int
   priv mut kend : Int
   priv mut kesc : Bool
   priv mut kbuf : String
-  priv ubuf : StringBuilder
+  priv mut ubuf : Option[StringBuilder]
   /// Content span of the string `rd_scan_string` stepped over last.
   priv mut sstart : Int
   priv mut send : Int
   priv mut sesc : Bool
+  /// Position and end offset (past closing quote) of the last validated string
+  /// peeked without consuming (`string_is`), so a following `skip_value` does
+  /// not scan it twice.
+  priv mut svalid_pos : Int
+  priv mut svalid_end : Int
   /// Last successful bounded integer read.
   priv mut integer : Int64
-  /// Scratch result of the number scanner (reused for every number).
-  priv ns : NumScan
+  /// Inline scratch result of `num_scan` (no separate allocation per `Reader`).
+  priv mut ns_err : String
+  priv mut ns_end : Int
+  priv mut ns_neg : Bool
+  priv mut ns_is_int : Bool
+  priv mut ns_mag : UInt64
+  priv mut ns_mag_overflow : Bool
+  priv mut ns_digits : Int
+  priv mut ns_dot : Int
+  priv mut ns_mend : Int
+  priv mut ns_exp : Int64
 }
 
 /// The default nesting limit (the same as serde_json's).
@@ -158,17 +172,46 @@ pub fn reader_with_depth(text : String, max_depth : Int) -> Reader {
     max_depth,
     state: 0,
     stack_lo: 0UL,
-    stack_hi: [],
+    stack_hi: None,
     kstart: 0,
     kend: 0,
     kesc: false,
     kbuf: "",
-    ubuf: StringBuilder(),
+    ubuf: None,
     sstart: 0,
     send: 0,
     sesc: false,
+    svalid_pos: -1,
+    svalid_end: 0,
     integer: 0L,
-    ns: num_scan_new(),
+    ns_err: "",
+    ns_end: 0,
+    ns_neg: false,
+    ns_is_int: false,
+    ns_mag: 0UL,
+    ns_mag_overflow: false,
+    ns_digits: 0,
+    ns_dot: -1,
+    ns_mend: 0,
+    ns_exp: 0L,
+  }
+}
+
+fn rd_ubuf(r : Reader) -> StringBuilder {
+  match r.ubuf {
+    Some(sb) => sb
+    None => {
+      let sb = StringBuilder()
+      r.ubuf = Some(sb)
+      sb
+    }
+  }
+}
+
+fn rd_stack_hi_len(r : Reader) -> Int {
+  match r.stack_hi {
+    Some(hi) => hi.length()
+    None => 0
   }
 }
 
@@ -272,7 +315,14 @@ fn rd_enter(r : Reader, object : Bool) -> Result[Unit, DecodeError] {
   if r.depth < 21 {
     r.stack_lo = (r.stack_lo << 3UL) | r.state.to_int64().to_uint64()
   } else {
-    r.stack_hi.push(r.state)
+    match r.stack_hi {
+      Some(hi) => hi.push(r.state)
+      None => {
+        let hi : Array[Int] = Array::with_capacity(4)
+        hi.push(r.state)
+        r.stack_hi = Some(hi)
+      }
+    }
   }
   r.depth = r.depth + 1
   r.pos = r.pos + 1
@@ -287,7 +337,10 @@ fn rd_leave(r : Reader) -> Unit {
     r.state = (r.stack_lo & 7UL).to_int()
     r.stack_lo = r.stack_lo >> 3UL
   } else {
-    r.state = r.stack_hi.pop().unwrap_or(0)
+    r.state = match r.stack_hi {
+      Some(hi) => hi.pop().unwrap_or(0)
+      None => 0
+    }
   }
 }
 
@@ -332,24 +385,10 @@ fn rd_scan_string_from(r : Reader, start : Int, init_i : Int) -> Option[DecodeEr
   let mut utf8 = false
   let mut msg = "unterminated string"
   while i < n {
-    // Most runs between escapes end before a SIMD search pays off.
-    let lim = if n - i > 16 { i + 16 } else { n }
-    while i < lim {
-      let b = src.code_unit_at(i)
-      if b == 34 || b == 92 || b < 32 || b >= 0x80 {
-        break
-      }
-      i = i + 1
-    }
-    if i == lim {
-      if i == n {
-        break
-      }
-      i = simd_find_ascii_special2_str(src, i, n, 34, 92)
-      if i < 0 {
-        i = n
-        break
-      }
+    i = simd_find_ascii_special2_str(src, i, n, 34, 92)
+    if i < 0 {
+      i = n
+      break
     }
     let c = src.code_unit_at(i)
     if c == 34 {
@@ -484,28 +523,20 @@ pub fn Reader::read_string(self : Reader) -> Result[String, DecodeError] {
     return Err(self.type_error("string"))
   }
   let start = self.pos + 1
-  let lim = if n - start > 24 { start + 24 } else { n }
-  let mut j = start
-  while j < lim {
-    let b = src.code_unit_at(j)
-    if b == 34 {
-      self.sstart = start
-      self.send = j
-      self.sesc = false
-      self.pos = j + 1
-      return Ok(src.slice(start, j))
-    }
-    if b == 92 || b < 32 || b >= 0x80 {
-      break
-    }
-    j = j + 1
+  let j = simd_find_ascii_special2_str(src, start, n, 34, 92)
+  if j >= 0 && src.code_unit_at(j) == 34 {
+    self.sstart = start
+    self.send = j
+    self.sesc = false
+    self.pos = j + 1
+    return Ok(src.slice(start, j))
   }
-  match rd_scan_string_from(self, start, j) {
+  match rd_scan_string_from(self, start, if j >= 0 { j } else { n }) {
     Some(e) => return Err(e)
     None => ()
   }
   if self.sesc {
-    Ok(rd_unescape(self.ubuf, self.src, self.sstart, self.send))
+    Ok(rd_unescape(rd_ubuf(self), self.src, self.sstart, self.send))
   } else {
     Ok(self.src.slice(self.sstart, self.send))
   }
@@ -553,51 +584,50 @@ pub fn Reader::next_key(self : Reader) -> Result[Bool, DecodeError] {
       return Err(rd_err(self, Syntax, "expected ',' or '}' in object"))
     }
     let p2 = self.pos + 1
-    self.pos = p2
     c = if p2 < n {
       let b0 = src.code_unit_at(p2)
-      if b0 > 32 { b0 } else { rd_next(self) }
+      if b0 > 32 {
+        self.pos = p2
+        b0
+      } else {
+        self.pos = p2
+        rd_next(self)
+      }
     } else {
+      self.pos = p2
       rd_next(self)
     }
+  } else {
+    self.state = 4
   }
-  self.state = 4
   if c != 34 {
     return Err(rd_err(self, Syntax, "expected string key in object"))
   }
   let start = self.pos + 1
-  let lim = if n - start > 24 { start + 24 } else { n }
-  let mut j = start
-  while j < lim {
-    let b = src.code_unit_at(j)
-    if b == 34 {
-      self.kstart = start
-      self.kend = j
-      if self.kesc {
-        self.kbuf = ""
-        self.kesc = false
-      }
-      let q = j + 1
-      if q < n && src.code_unit_at(q) == 58 {
-        self.pos = q + 1
-        return Ok(true)
-      }
-      self.pos = q
-      return rd_key_colon(self)
+  let j = simd_find_ascii_special2_str(src, start, n, 34, 92)
+  if j >= 0 && src.code_unit_at(j) == 34 {
+    self.kstart = start
+    self.kend = j
+    if self.kesc {
+      self.kbuf = ""
+      self.kesc = false
     }
-    if b == 92 || b < 32 || b >= 0x80 {
-      break
+    let q = j + 1
+    if q < n && src.code_unit_at(q) == 58 {
+      self.pos = q + 1
+      return Ok(true)
     }
-    j = j + 1
+    self.pos = q
+    return rd_key_colon(self)
   }
-  match rd_scan_string_from(self, start, j) {
+  match rd_scan_string_from(self, start, if j >= 0 { j } else { n }) {
     Some(e) => return Err(e)
     None => ()
   }
   self.kstart = self.sstart
   self.kend = self.send
   if self.sesc {
-    self.kbuf = rd_unescape(self.ubuf, src, self.sstart, self.send)
+    self.kbuf = rd_unescape(rd_ubuf(self), src, self.sstart, self.send)
   } else if self.kesc {
     self.kbuf = ""
   }
@@ -761,27 +791,75 @@ pub fn Reader::peek_string(self : Reader) -> Bool {
   rd_next(self) == 34
 }
 
-/// Whether the next value is the string `lit` (nothing consumed; `false` when
-/// it is not a string or is malformed).
-pub fn Reader::string_is(self : Reader, lit : String) -> Bool {
-  if rd_next(self) != 34 {
-    return false
-  }
-  let save = self.pos
-  let res = rd_scan_string(self)
+fn rd_string_is_slow(self : Reader, save : Int, start : Int, init_i : Int, lit : String) -> Bool {
+  let src = self.src
+  let res = rd_scan_string_from(self, start, init_i)
+  let end_pos = self.pos
   self.pos = save
   match res {
     None => {
-      let s = self.sstart
-      let e = self.send
+      self.svalid_pos = save
+      self.svalid_end = end_pos
       if self.sesc {
-        rd_unescape(self.ubuf, self.src, s, e) == lit
-      } else {
-        e - s == lit.length() && self.src.slice(s, e) == lit
+        return rd_unescape(rd_ubuf(self), src, self.sstart, self.send) == lit
       }
+      let s = self.sstart
+      let len = self.send - s
+      if len != lit.length() {
+        return false
+      }
+      let mut i = 0
+      while i < len {
+        if src.code_unit_at(s + i) != lit.code_unit_at(i) {
+          return false
+        }
+        i = i + 1
+      }
+      true
     }
     Some(_) => false
   }
+}
+
+/// Whether the next value is the string `lit` (nothing consumed; `false` when
+/// it is not a string or is malformed).
+pub fn Reader::string_is(self : Reader, lit : String) -> Bool {
+  let src = self.src
+  let n = src.length()
+  let p = self.pos
+  let c = if p < n {
+    let b0 = src.code_unit_at(p)
+    if b0 > 32 { b0 } else { rd_next(self) }
+  } else {
+    rd_next(self)
+  }
+  if c != 34 {
+    return false
+  }
+  let save = self.pos
+  let start = save + 1
+  let m = lit.length()
+  if m >= n - start {
+    return false
+  }
+  let mut i = 0
+  while i < m {
+    let cb = src.code_unit_at(start + i)
+    if cb != lit.code_unit_at(i) || (cb - 32).to_uint() >= 96U || cb == 34 || cb == 92 {
+      if cb == 92 || cb >= 0x80 {
+        return rd_string_is_slow(self, save, start, start + i, lit)
+      }
+      return false
+    }
+    i = i + 1
+  }
+  if src.code_unit_at(start + m) == 34 {
+    self.sstart = start
+    self.svalid_pos = save
+    self.svalid_end = start + m + 1
+    return true
+  }
+  false
 }
 
 /// Consumes `null` and returns `true` when the next value is `null`.
@@ -817,7 +895,15 @@ pub fn Reader::expect_null(self : Reader) -> Result[Unit, DecodeError] {
 
 /// Skips one complete, valid value (nesting counts against the limit).
 pub fn Reader::skip_value(self : Reader) -> Result[Unit, DecodeError] {
-  let c = rd_next(self)
+  let src = self.src
+  let n = src.length()
+  let p = self.pos
+  let c = if p < n {
+    let b0 = src.code_unit_at(p)
+    if b0 > 32 { b0 } else { rd_next(self) }
+  } else {
+    rd_next(self)
+  }
   if c == 123 {
     self.begin_object()?
     while self.next_key()? {
@@ -831,7 +917,19 @@ pub fn Reader::skip_value(self : Reader) -> Result[Unit, DecodeError] {
     }
     Ok(())
   } else if c == 34 {
-    match rd_scan_string(self) {
+    let start = self.pos + 1
+    if self.pos == self.svalid_pos {
+      self.sstart = start
+      self.pos = self.svalid_end
+      return Ok(())
+    }
+    let j = simd_find_ascii_special2_str(src, start, n, 34, 92)
+    if j >= 0 && src.code_unit_at(j) == 34 {
+      self.sstart = start
+      self.pos = j + 1
+      return Ok(())
+    }
+    match rd_scan_string_from(self, start, if j >= 0 { j } else { n }) {
       Some(e) => Err(e)
       None => Ok(())
     }
@@ -841,12 +939,30 @@ pub fn Reader::skip_value(self : Reader) -> Result[Unit, DecodeError] {
     if rd_word_after_first(self, "false") { Ok(()) } else { Err(rd_err(self, Syntax, "invalid literal")) }
   } else if c == 110 {
     if rd_word_after_first(self, "null") { Ok(()) } else { Err(rd_err(self, Syntax, "invalid literal")) }
-  } else if c == 45 || (c >= 48 && c <= 57) {
-    let ns = self.ns
-    num_scan(ns, self.src, self.pos)
-    self.pos = ns.end
-    if ns.err.length() != 0 {
-      return Err(rd_err(self, Syntax, ns.err))
+  } else if c == 45 || (c - 48).to_uint() <= 9U {
+    let src = self.src
+    let n = src.length()
+    let start = self.pos
+    if c >= 49 && c <= 57 {
+      let mut i = start + 1
+      let mut stop = -1
+      while i < n {
+        let b = src.code_unit_at(i)
+        if (b - 48).to_uint() > 9U {
+          stop = b
+          break
+        }
+        i = i + 1
+      }
+      if stop != 46 && (stop | 32) != 101 {
+        self.pos = i
+        return Ok(())
+      }
+    }
+    num_scan(self, src, start)
+    self.pos = self.ns_end
+    if self.ns_err.length() != 0 {
+      return Err(rd_err(self, Syntax, self.ns_err))
     }
     Ok(())
   } else if c < 0 {
@@ -869,7 +985,7 @@ pub fn Reader::peek_object_tag(self : Reader, tag_key : String) -> Result[String
   let depth = self.depth
   let saved_state = self.state
   let saved_lo = self.stack_lo
-  let open = self.stack_hi.length()
+  let open = rd_stack_hi_len(self)
   // The enclosing object's current key (`key` / `key_is` / `duplicate_key`
   // of a caller in the middle of one) survives the scan.
   let ks = self.kstart
@@ -910,8 +1026,13 @@ pub fn Reader::peek_object_tag(self : Reader, tag_key : String) -> Result[String
   match err {
     Some(e) => {
       // Back to the container stack the call started with.
-      while self.stack_hi.length() > open {
-        let _ = self.stack_hi.pop()
+      match self.stack_hi {
+        Some(hi) => {
+          while hi.length() > open {
+            let _ = hi.pop()
+          }
+        }
+        None => ()
       }
       self.state = saved_state
       self.stack_lo = saved_lo
@@ -1053,54 +1174,88 @@ fn rd_read_int_in_raw(self : Reader, min : Int64, max : Int64, ty : String) -> O
       }
     }
   }
-  let ns = self.ns
-  num_scan(ns, self.src, start)
-  if ns.err.length() != 0 {
-    self.pos = ns.end
-    return Some(rd_err(self, Syntax, ns.err))
+  num_scan(self, self.src, start)
+  if self.ns_err.length() != 0 {
+    self.pos = self.ns_end
+    return Some(rd_err(self, Syntax, self.ns_err))
   }
-  if !ns.is_int {
-    return Some(rd_err(self, Type, "expected integer (" + ty + "), found number `" + self.src.slice(start, ns.end) + "`"))
+  if !self.ns_is_int {
+    return Some(rd_err(self, Type, "expected integer (" + ty + "), found number `" + self.src.slice(start, self.ns_end) + "`"))
   }
   // Only error paths build text: a successful read allocates nothing.
-  let fits = !ns.mag_overflow &&
-  (if ns.neg { ns.mag <= 9223372036854775808UL } else { ns.mag <= 9223372036854775807UL })
+  let fits = !self.ns_mag_overflow &&
+  (if self.ns_neg { self.ns_mag <= 9223372036854775808UL } else { self.ns_mag <= 9223372036854775807UL })
   let v = if !fits {
     0L
-  } else if ns.neg {
-    0L - ns.mag.reinterpret_as_int64()
+  } else if self.ns_neg {
+    0L - self.ns_mag.reinterpret_as_int64()
   } else {
-    ns.mag.reinterpret_as_int64()
+    self.ns_mag.reinterpret_as_int64()
   }
   if !fits || v < min || v > max {
-    return Some(rd_range_err(self, start, ns.end, ty))
+    return Some(rd_range_err(self, start, self.ns_end, ty))
   }
-  self.pos = ns.end
+  self.pos = self.ns_end
   self.integer = v
   None
 }
 
 /// Reads a non-negative integer up to `UInt64` max.
 pub fn Reader::read_uint64(self : Reader) -> Result[UInt64, DecodeError] {
-  let c = rd_next(self)
-  if c != 45 && !(c >= 48 && c <= 57) {
+  let src = self.src
+  let n = src.length()
+  let p = self.pos
+  let c = if p < n {
+    let b0 = src.code_unit_at(p)
+    if b0 > 32 { b0 } else { rd_next(self) }
+  } else {
+    rd_next(self)
+  }
+  if c != 45 && (c - 48).to_uint() > 9U {
     return Err(self.type_error("integer (UInt64)"))
   }
   let start = self.pos
-  let ns = self.ns
-  num_scan(ns, self.src, start)
-  if ns.err.length() != 0 {
-    self.pos = ns.end
-    return Err(rd_err(self, Syntax, ns.err))
+  if c >= 49 && c <= 57 {
+    // Every 19-digit magnitude fits in UInt64 (< 2^64).
+    let mut i = start + 1
+    let lim = if n - start > 19 { start + 19 } else { n }
+    let mut v = (c - 48).to_int64().to_uint64()
+    let mut stop = -1
+    while i < lim {
+      let b = src.code_unit_at(i)
+      let d = b - 48
+      if d.to_uint() > 9U {
+        stop = b
+        break
+      }
+      v = v * 10UL + d.to_int64().to_uint64()
+      i = i + 1
+    }
+    if (i < lim || i == n) && stop != 46 && (stop | 32) != 101 {
+      self.pos = i
+      return Ok(v)
+    }
+  } else if c == 48 {
+    let j = start + 1
+    let b = if j < n { src.code_unit_at(j) } else { -1 }
+    if (b - 48).to_uint() > 9U && b != 46 && (b | 32) != 101 {
+      self.pos = j
+      return Ok(0UL)
+    }
   }
-  if !ns.is_int {
-    return Err(rd_err(self, Type, "expected integer (UInt64), found number `" + self.src.slice(start, ns.end) + "`"))
+  num_scan(self, src, start)
+  if self.ns_err.length() != 0 {
+    self.pos = self.ns_end
+    return Err(rd_err(self, Syntax, self.ns_err))
   }
-  if ns.mag_overflow || (ns.neg && ns.mag != 0UL) {
-    return Err(rd_range_err(self, start, ns.end, "UInt64"))
+  if !self.ns_is_int {
+    return Err(rd_err(self, Type, "expected integer (UInt64), found number `" + src.slice(start, self.ns_end) + "`"))
   }
-  self.pos = ns.end
-  Ok(ns.mag)
+  if self.ns_mag_overflow || (self.ns_neg && self.ns_mag != 0UL) {
+    return Err(rd_range_err(self, start, self.ns_end, "UInt64"))
+  }
+  self.pos = self.ns_end
+  Ok(self.ns_mag)
 }
 
 /// Reads any JSON number as a correctly rounded `Double`.
@@ -1118,10 +1273,9 @@ pub fn Reader::read_double(self : Reader) -> Result[Double, DecodeError] {
     return Err(self.type_error("number"))
   }
   let start = self.pos
-  let ns = self.ns
   // Leave the scratch untouched for plain decimals. After an error let
   // num_scan clear it, as it does for every other numeric reader.
-  if ns.err.length() == 0 {
+  if self.ns_err.length() == 0 {
     let neg = c == 45
     let mut i = if neg { start + 1 } else { start }
     let mut ch = if neg { num_code(src, i, n) } else { c }
@@ -1200,40 +1354,40 @@ pub fn Reader::read_double(self : Reader) -> Result[Double, DecodeError] {
       }
     }
   }
-  num_scan(ns, src, start)
-  if ns.err.length() != 0 {
-    self.pos = ns.end
-    return Err(rd_err(self, Syntax, ns.err))
+  num_scan(self, src, start)
+  if self.ns_err.length() != 0 {
+    self.pos = self.ns_end
+    return Err(rd_err(self, Syntax, self.ns_err))
   }
   // Clinger's fast path (`num_fast_double`) inline: no `Result` round trip.
-  if !ns.mag_overflow && ns.mag <= 9007199254740992UL {
-    let q = ns.exp - (if ns.mend > ns.dot { ns.mend - ns.dot - 1 } else { 0 }).to_int64()
+  if !self.ns_mag_overflow && self.ns_mag <= 9007199254740992UL {
+    let q = self.ns_exp - (if self.ns_mend > self.ns_dot { self.ns_mend - self.ns_dot - 1 } else { 0 }).to_int64()
     if q >= -22L && q <= 22L {
-      let w = ns.mag.reinterpret_as_int64().to_double()
+      let w = self.ns_mag.reinterpret_as_int64().to_double()
       let qi = q.to_int()
       let d = if qi >= 0 { w * num_pow10[qi] } else { w / num_pow10[0 - qi] }
-      self.pos = ns.end
-      return Ok(if ns.neg { -d } else { d })
+      self.pos = self.ns_end
+      return Ok(if self.ns_neg { -d } else { d })
     }
   }
-  if ns.end - start <= 64 {
-    match src.view(start, ns.end).to_double() {
+  if self.ns_end - start <= 64 {
+    match src.view(start, self.ns_end).to_double() {
       Some(d) => if num_is_finite(d) {
-        self.pos = ns.end
+        self.pos = self.ns_end
         return Ok(d)
       }
       None => ()
     }
   }
-  let d = rd_double_slow(self, start, ns.end)?
-  self.pos = ns.end
+  let d = rd_double_slow(self, start, self.ns_end)?
+  self.pos = self.ns_end
   Ok(d)
 }
 
 /// The one way text becomes a `Double`: Clinger's exact fast path
 /// (`num_fast_double`) when it applies, otherwise `rd_double_slow`.
 fn rd_double_at(r : Reader, start : Int, end : Int) -> Result[Double, DecodeError] {
-  let fast = num_fast_double(r.ns)
+  let fast = num_fast_double(r)
   if fast == fast {
     return Ok(fast)
   }
@@ -1248,7 +1402,7 @@ fn rd_double_slow(r : Reader, start : Int, end : Int) -> Result[Double, DecodeEr
   let parsed = if end - start <= 64 {
     r.src.view(start, end).to_double()
   } else {
-    num_plain(r.ns, r.src).to_double()
+    num_plain(r, r.src).to_double()
   }
   match parsed {
     Some(d) => if num_is_finite(d) {
@@ -1952,21 +2106,20 @@ impl FromJson for JsonValue {
       }
     } else if c == 45 || (c >= 48 && c <= 57) {
       let start = r.pos
-      let ns = r.ns
-      num_scan(ns, r.src, start)
-      r.pos = ns.end
-      if ns.err.length() != 0 {
-        return Err(rd_err(r, Syntax, ns.err))
+      num_scan(r, r.src, start)
+      r.pos = r.ns_end
+      if r.ns_err.length() != 0 {
+        return Err(rd_err(r, Syntax, r.ns_err))
       }
-      if ns.is_int && !ns.mag_overflow {
-        if !ns.neg && ns.mag <= 9223372036854775807UL {
-          return Ok(JInt(ns.mag.reinterpret_as_int64()))
+      if r.ns_is_int && !r.ns_mag_overflow {
+        if !r.ns_neg && r.ns_mag <= 9223372036854775807UL {
+          return Ok(JInt(r.ns_mag.reinterpret_as_int64()))
         }
-        if ns.neg && ns.mag <= 9223372036854775808UL {
-          return Ok(JInt(0L - ns.mag.reinterpret_as_int64()))
+        if r.ns_neg && r.ns_mag <= 9223372036854775808UL {
+          return Ok(JInt(0L - r.ns_mag.reinterpret_as_int64()))
         }
       }
-      let d = rd_double_at(r, start, ns.end)?
+      let d = rd_double_at(r, start, r.ns_end)?
       Ok(JFloat(d))
     } else if c < 0 {
       Err(rd_err(r, Syntax, "unexpected end of input"))
