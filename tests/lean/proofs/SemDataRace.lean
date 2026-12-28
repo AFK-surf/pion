@@ -938,7 +938,7 @@ theorem rmw_wait_cannot_twp (ct : CodeTable) :
     | intro a _ ih => intro haa; exact ih a haa haa
   exact hno_loop _ hsn1 (rmw_wait_selfLoop_reachable ct)
 
-/-- Negative witness 3: `rmwE` on a cell with `lock ≠ .idle` (e.g. `.writing`) is stuck. -/
+/-- Negative witness 3: `rmwE` on a cell with `lock ≠ .idle` (e.g. `.writing`) that C does not have is stuck. -/
 theorem rmw_locked_stuck (ct : CodeTable) :
     let σ : PionState := ⟨Iris.Std.insert ∅ 0 (Cell.mk (.bits 32 0#32) .writing false (fun _ _ => True)), [], [], ct, 0⟩
     ¬ PrimStep.NotStuck (rmwE 0 (fun v => some (v, v)), σ) := by
@@ -957,8 +957,23 @@ theorem rmw_locked_stuck (ct : CodeTable) :
       have hg : Iris.Std.get? σ.heap 0 = some (Cell.mk (.bits 32 0#32) .writing false (fun _ _ => True)) :=
         LawfulPartialMap.get?_insert_eq rfl
       rw [hg] at hget; cases hget; cases hlk
+    | rmw_busy_step hget _ hexp =>
+      obtain ⟨heq1, _⟩ := ITree.vis_inj heq; cases heq1
+      have hg : Iris.Std.get? σ.heap 0 = some (Cell.mk (.bits 32 0#32) .writing false (fun _ _ => True)) :=
+        LawfulPartialMap.get?_insert_eq rfl
+      rw [hg] at hget; cases hget
+      rcases hexp with h | ⟨_, h, _⟩ <;> cases h
     | div_step => exact (ITree.vis_ne_div heq).elim
     | _ => cases (ITree.vis_inj heq).1
+
+/-- But C may use a cell that it has through a callback (`Rt.C.share`) while Pion reads it. -/
+theorem rmw_locked_shared_waits (ct : CodeTable) (id : ClosId) (f : Val → Option (Val × Val)) :
+    let cb : CallbackEntry := ⟨id, [.loc 0], fun _ _ => True, fun _ _ => True, false⟩
+    let σ : PionState := ⟨Iris.Std.insert ∅ 0 (Cell.mk (.bits 32 0#32) (.reading 0) false (fun _ _ => True)), [], [cb], ct, 0⟩
+    PrimStep.NotStuck (rmwE 0 f, σ) := by
+  intro cb σ
+  exact .inr ⟨_, _, _, _, PionPrimStep.rmw_busy_step (LawfulPartialMap.get?_insert_eq rfl)
+    (by simp) (.inr ⟨cb, List.mem_singleton.mpr rfl, List.mem_singleton.mpr rfl⟩)⟩
 
 /-- Negative witness 4: on an exposed idle cell `0`, `rmwE` whose `f` returns a new
     value containing an unexposed location `1` is stuck (`hexpOk` rejects it). -/
@@ -986,6 +1001,12 @@ theorem rmwExposed_unexposedWrite_stuck (ct : CodeTable) :
     | rmw_wait_step hget _ _ _ hf =>
       obtain ⟨heq1, _⟩ := ITree.vis_inj heq; cases heq1
       cases hf
+    | rmw_busy_step hget hlk _ =>
+      obtain ⟨heq1, _⟩ := ITree.vis_inj heq; cases heq1
+      have hg0 : Iris.Std.get? σ.heap 0 = some (Cell.mk .unit .idle true (fun _ _ => True)) := by
+        dsimp only [σ, h2, h1]
+        rw [LawfulPartialMap.get?_insert_ne (by decide), LawfulPartialMap.get?_insert_eq rfl]
+      rw [hg0] at hget; cases hget; exact hlk rfl
     | div_step => exact (ITree.vis_ne_div heq).elim
     | _ => cases (ITree.vis_inj heq).1
 

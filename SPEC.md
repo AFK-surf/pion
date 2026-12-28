@@ -1813,10 +1813,12 @@ Types are classified as **Forbidden** (`World`, `Ptr`, `Scope`, `Channel`, `Mute
   - Memory given to C is `expose`d for good (C may change it at any time from then on) or lent for one call (`lend`).
     What the model trusts about C is listed at the top of `Lang.lean`.
   - Examples, including programs that must not verify, are `tests/lean/proofs/Sem*.lean`; `CheckAxioms.lean` lists their theorems.
-- **Heap output** (`pionc extract-lean --heap`, `compiler/src/core/lean_sem.pion`): every function, method and constant of the extracted packages and all they reach, whether or not it is marked `#verify`.
+- **Heap output** (`pionc extract-lean --heap`, `compiler/src/core/lean_sem.pion` and `lean_sem_types.pion`): every function, method and constant of the extracted packages and all they reach, whether or not it is marked `#verify`.
   It will replace the output described in the rest of this section once the proofs in this repository have moved to it.
   - The input is the IR that code generation starts from, before any optimization; each function is one Lean definition in `PionM`, a `do` block that follows the source statement by statement.
-    A generic function is one definition, with a parameter for each bound and for each type compared with `==`.
+    A generic function is one definition, with a parameter for each bound (also one that only an `impl Eq` for a part of what it compares asks for) and for each type compared with `==`;
+    one for each type that it applies other operators to (`a + b` on a `T`), which are then steps;
+    and one for each type of which it gives values to C.
   - `Pt/<Pkg>.lean` holds a package's types with their `Codec` instances, `Px/<Pkg>/M<n>.lean` its functions, and `Px/<Pkg>.lean` what a program is made of.
     `Px.<pkg>.codes` is the package's part of the code table;
     `exports` and `threads` say which of its `extern "C" fn`s with a body C may call, and which of them from threads of its own;
@@ -1826,6 +1828,8 @@ Types are classified as **Forbidden** (`World`, `Ptr`, `Scope`, `Channel`, `Mute
     An exported function without `#any_thread` is called only on the thread that runs Pion, while an external call lasts: a host that calls `pion_enter_mt()` itself and then uses such a function from another thread is outside the model, and a proof says nothing about it.
     A run in which a constant gets another address than the one its name stands for does not go on, so what is proved of `start` is what holds as long as it runs;
     that a program ends is proved of `main` or another function, from a heap in which the constants are there.
+  - Where Lean has no declaration for a recursive type (generic types that contain each other, a type inside an argument of another generic type, or one defined through itself with other arguments), the field that closes the circle is a `Val`:
+    the encoding of the value, which is decoded where the program reads the field or matches on it.
   - A constant is made once, in the order in which the compiled program makes it, unless its initializer is made of literals only: then it is written out.
   - `Array`, `FixedArray`, `Bytes`, `StringBuilder`, `Map`, `Mutex`, `Channel`, `AtomicInt`, an object with a `mut` field and a variable that a closure writes are heap cells; all else is a value.
     A container is one cell, so two threads that use different elements of one array at the same time race.
@@ -1835,8 +1839,18 @@ Types are classified as **Forbidden** (`World`, `Ptr`, `Scope`, `Channel`, `Mute
   - A thread has a number: a `Mutex` knows which thread holds it, and a `#thread_local` binding has one value for each.
     A function that C calls back while a call lasts runs on the thread of that call; an `#any_thread` function may run on any thread of C's.
   - The C function that `send_via` or `recv_via` calls may take values out of the channel, put any value of the type in, close it, and give any value of the type as the result;
-    that it uses the channel only until it returns is trusted.
+    until it returns it may also pass the channel to an `extern "C" fn` with a body, and that it does not use it later is trusted.
+    Only when it returns `0` does `recv_via` look for a value.
   - Once `array_data_ptr` or `bytes_data_ptr` gave the address of a buffer to C, its contents may change at any time, but not its length.
+    The length of an array may change too once C also has the array itself: for good, or as an argument of a call until that returns.
+  - C makes plain values, strings, arrays and `Bytes` itself, and tuples, `Option`s and `Result`s of what it has.
+    An array or `Bytes` that it passes to an `extern "C" fn` with a body, or puts into an array or a channel, it still has: it may change it, and pass the same one again.
+    One in the result of an external call, if there are only plain values in it, is new and Pion's alone.
+    Any other object, and any function, C only has from the program: it can store it, put it where a value of that type belongs, and give it back, but not look into it.
+    It gets them through an array of them whose address is taken, a channel, and what an `extern "C" fn` with a body takes and gives;
+    a value that C could not have given ends the run, so a proof says nothing about C code that does that.
+    A function in an array that C has the address of may be called by C at any time, on any thread;
+    a function that C gets as an argument is only passed on, to an `extern "C" fn` with a body that takes one.
   - Left open, so that a proof holds for every outcome: whether `debug_assert` runs, the order of `Map.keys`, whether `Weak.upgrade` finds the object gone, and `physical_equal` of equal values that are not cells, functions without captures among them.
   - `extern "C"` functions, and `World` methods, are external calls with any result of the declared type; memory whose raw pointer the program takes belongs to C from then on.
   - Arithmetic of `Double` and `Float` is an unspecified function of its operands, the same one every time;
@@ -1845,14 +1859,7 @@ Types are classified as **Forbidden** (`World`, `Ptr`, `Scope`, `Channel`, `Mute
   - Not modelled, and so trusted: running out of memory, stack, threads or file descriptors, and a file that changes while it is mapped.
   - Where two packages that do not import each other implement one trait for one type, a call or a trait object uses the implementation that its package sees.
   - `E_EXTRACT_UNSUPPORTED` names each function that has no translation and why, also one that only calls or uses such a function or type (`it needs ..`), and then nothing is written.
-    These are the ones that use generic types that refer to each other, or a type that contains itself as an argument of a generic struct or enum (`struct Chain { next : Option[Box[Chain]] }`, or a `Phantom[Tree[T]]` in `Tree[T]`), or a type that is defined through itself with other type arguments (`Phantom[Sneaky[Option[T]]]` in `Sneaky[T]`);
-    that take the address of the elements of an array whose elements are, or contain, objects or functions, or whose element type is a type parameter;
-    a variable whose only definition is an array literal of functions, and whose only use is that its address is taken, is no such array: C may call the functions in it, if what they take and give is plain values or, for a parameter, functions that take and give plain values;
-    that use `send_via` or `recv_via` on a channel of such elements, or of a type parameter;
-    that use an operator other than `==` and `!=` on values of a type parameter (`fn plus[T](a : T, b : T) -> T { a + b }`), where no trait says what it does;
-    that give a bounded type parameter a type for which two packages of the program implement the trait, or make a trait object of such a type in a generic function;
-    that call an `extern "C" fn` with an argument or a result that C could reach an object through, other than a container of plain values lent for the call;
-    and an `extern "C" fn` with a body that has such a parameter or result.
+    These are the ones that give a bounded type parameter a type for which two packages of the program implement the trait, or make a trait object of such a type in a generic function.
   - `scripts/test-lean.sh` checks that the compiler and `std` translate completely, that Lean accepts the output for `heap_cases`, `code` and `heap_forms` of `tests/lean/heap`,
     and that every `c_*` function of the first two and of `tests/lean/diff/diff_cases` has the same result natively and in Lean.
     For the latter `tests/lean/heap/exec.py` compiles the same generated code and library against a version of `PionM` that runs.

@@ -27,8 +27,9 @@ abbrev Byte := Aeneas.Std.U8
 
 def Str.lit (s : String) : Str := ⟨Pion.StringBuilder.bytesOfString s⟩
 
-/-- For panic messages: one character per byte. -/
-def Str.show (s : Str) : String := String.ofList (s.bytes.map fun b => Char.ofNat b.bv.toNat)
+/-- For panic messages: one character per byte, up to a NUL, where C's `%s` ends. -/
+def Str.show (s : Str) : String :=
+  String.ofList ((s.bytes.map fun b => Char.ofNat b.bv.toNat).takeWhile (· ≠ '\x00'))
 
 instance : Codec Str where
   encode s := Codec.encode s.bytes
@@ -946,41 +947,6 @@ def atomicM {α β : Type} [Codec α] (a : Addr) (f : α → Option (α × β)) 
   | some (_, r) => ITree.ret r
   | none => ubM .typeError
 
-/-! ## Functions in the hands of C
-
-C gets a function value as a handle, which it can only pass back to an exported function: what
-the function captured stays Pion's. -/
-
-/-- The functions given so far; the handle is the index. A cell with `[]` in the initial heap. -/
-opaque closTable : Addr
-
-def giveClos (c : ClosVal) : PionM Val :=
-  atomicM closTable fun cs : List ClosVal => some (cs ++ [c], .ctor "clos" cs.length [])
-/-- C cannot make up a handle: of one that was not given nothing follows. -/
-def takeClos : Val → PionM Val
-  | .ctor "clos" i [] =>
-    atomicM closTable fun cs : List ClosVal => cs[i]?.map fun c => (cs, Codec.encode c)
-  | _ => ubM .typeError
-def handleOk : ExpRel → Val → Prop := fun _ v => ∃ i, v = .ctor "clos" i []
-
-/-- The code through which C enters a function that has functions as parameters. -/
-def cEntryId : ClosId := "Rt.cEntry"
-def cEntryArgs : List Bool → List Val → PionM (List Val)
-  | true :: bs, v :: vs => do return (← takeClos v) :: (← cEntryArgs bs vs)
-  | _ :: bs, v :: vs => do return v :: (← cEntryArgs bs vs)
-  | _, vs => pure vs
-def cEntryCode : List Val → List Val → Expr
-  | [c, fns], args => do
-    let c ← decodeM ClosVal c
-    let fns ← decodeM (List Bool) fns
-    let args ← cEntryArgs fns args
-    callE c.id c.env args
-  | _, _ => ubE .typeError
-
-/-- What C calls when it calls `c`, of whose parameters `fns` says which are functions. -/
-def cEntry (fns : List Bool) (c : ClosVal) : ClosVal :=
-  if fns.any id then ⟨cEntryId, [Codec.encode c, Codec.encode fns]⟩ else c
-
 namespace AtomicInt
 
 abbrev I := Aeneas.Std.I32
@@ -1095,6 +1061,9 @@ def replace (m : Addr) (x : α) : PionM α := do
 
 end Mutex
 
+/-- C did what it cannot do, such as making up an object: nothing follows. -/
+def never {α : Type} : PionM α := loopM (fun _ : Unit => pure (.inl ())) ()
+
 namespace Channel
 
 /-- The buffered values, oldest first; whether it is closed; the capacity, none if `≤ 0`. -/
@@ -1133,44 +1102,6 @@ def try_drain (c dst : Addr) (max : Aeneas.Std.I32) : PionM (Aeneas.Std.I32 ⊕ 
   if xs.isEmpty then return if closed then .inr () else .inl 0#i32
   store (List α) dst (← fits ((← load (List α) dst) ++ xs))
   return .inl (len xs.length)
-
-/-! C can put any value of the type into a channel: `pionc extract-lean` refuses a type with
-objects, which C could change or make. -/
-
-/-- What C does with a channel it was given: `n` times it takes the oldest value, puts one in,
-closes it or calls back. -/
-def useC (c : Addr) : Nat → PionM Unit
-  | 0 => pure ()
-  | n + 1 => do
-    match ← chooseM (Bool × Bool) fun _ => True with
-    | (false, false) => atomicM c fun s : St α => some ((s.1.tail, s.2), ())
-    | (false, true) => match ← chooseM (Option α) fun _ => True with
-      | some x => atomicM c fun s : St α => some (if s.2.1 then s else (s.1 ++ [x], s.2), ())
-      | none => pure ()
-    | (true, false) => close α c
-    | (true, true) => do let _ ← extWaitE
-    useC c n
-
-/-- A call of the C function `f` that has the channel `c`. The result `0` comes with a value if
-`wants`, any other without. -/
-def via (fn : String) (wants : Bool) (c : Addr) (f : PionLean.Sem.Ptr) (ctx : Aeneas.Std.I64) :
-    PionM (Option α × Aeneas.Std.I64) :=
-  ITree.vis (.extStart fn [Codec.encode f, Codec.encode ctx] []) fun cid => do
-    useC α c (← chooseM Aeneas.Std.U64 fun _ => True).bv.toNat
-    let _ ← extWaitE
-    let r ← if wants then chooseM (Option α) fun _ => True else pure none
-    let rc ← ITree.vis (.extRet cid [] fun _ v =>
-      ∃ rc : Aeneas.Std.I64, v = Codec.encode rc ∧ (rc.bv = 0#64 → wants = true → r.isSome))
-      (decodeM Aeneas.Std.I64)
-    pure (r, rc)
-def send_via (c : Addr) (f : PionLean.Sem.Ptr) (ctx : Aeneas.Std.I64) (_ : α) :
-    PionM Aeneas.Std.I64 := do
-  return (← via α "send_via" false c f ctx).2
-def recv_via (c : Addr) (f : PionLean.Sem.Ptr) (ctx : Aeneas.Std.I64) :
-    PionM (α ⊕ Aeneas.Std.I64) := do
-  match ← via α "recv_via" true c f ctx with
-  | (some x, rc) => pure (if rc.bv = 0#64 then .inl x else .inr rc)
-  | (none, rc) => pure (.inr rc)
 
 end Channel
 
@@ -1228,9 +1159,6 @@ Memory reached through a raw pointer belongs to C: each access is a call of its 
 result may be anything. A container passed to a call is lent to it; one whose address was
 taken (`array_data_ptr`) may change at any time from then on. -/
 
-/-- Whatever C leaves in an array it was given. -/
-def lendArr (α : Type) [Codec α] (mode : LendMode) (a : Addr) : LendSpec :=
-  ⟨a.loc, mode, fun v => ∃ xs : List α, xs.length ≤ maxLen ∧ v = Codec.encode xs⟩
 def lendStr (mode : LendMode) (a : Addr) : LendSpec :=
   ⟨a.loc, mode, fun v => ∃ s : Str, s.bytes.length ≤ maxLen ∧ v = Codec.encode s⟩
 def lendBytes (mode : LendMode) (b : Addr) : PionM LendSpec := do
@@ -1261,7 +1189,7 @@ def checkCopy (xs : List Byte) (off : Aeneas.Std.I32) (dst : PionLean.Sem.Ptr) (
 def extNoRet (α : Type) (f : String) (args : List Val) (lend : List LendSpec := []) : PionM α :=
   (extNoRetE f args lend).bind fun _ => unreachableM
 
-/-! Objects in the result of a call are new: what C gives is their content. -/
+/-! Containers of plain values in the result of a call are new: what C gives is their content. -/
 
 def inArr {α : Type} (β : Type) [Codec β] (f : α → PionM β) (xs : List α) : PionM Addr := do
   Array.lit β (← xs.mapM f)
@@ -1287,7 +1215,7 @@ def buffer (a : Addr) (n : Nat) : PionM PionLean.Sem.Ptr := do
   let k ← chooseM (Option Aeneas.Std.U64) fun k => k = none → n = 0
   match k with
   | none => pure null
-  | some k => pure ⟨.ctor "buffer" k.bv.toNat [.loc a.loc]⟩
+  | some k => pure ⟨.ctor "buffer" k.bv.toNat [.ctor "cell" a.loc []]⟩
 /-- Of an array or a fixed array. -/
 def array_data_ptr (α : Type) [Codec α] (a : Addr) : PionM PionLean.Sem.Ptr := do
   let n := (← load (List α) a).length
@@ -1298,36 +1226,287 @@ def bytes_data_ptr (b : Addr) : PionM PionLean.Sem.Ptr := do
   (exposeE b.loc bufShape).bind fun _ =>
     buffer b c.own.length
 
-/-- Of an array of functions. C may call each of those that are in it now, at any time, any
-number of times and from any thread, with arguments and a result of the function's types, or
-pass it to an exported function. `fns` says which parameters are functions.
-Only for an array that nothing is stored in later (`lean_sem.pion` looks): what C finds in it is
-what is in it now. -/
-def clos_data_ptr (argOk : List (ExpRel → Val → Prop)) (retOk : ExpRel → Val → Prop)
-    (fns : List Bool) (a : Addr) : PionM PionLean.Sem.Ptr := do
-  for c in ← load (List ClosVal) a do
-    let e := cEntry fns c
-    for anyThread in [false, true] do
-      (registerCbE e.id e.env (fun e vs => List.Forall₂ (fun ok v => ok e v) argOk vs) retOk
-        (anyThread := anyThread)).bind fun _ => pure ()
-    let _ ← giveClos c
-  extT PionLean.Sem.Ptr "array_data_ptr" []
-
-/-- From here on C may call an `extern "C" fn` with a body: during any external call, or with
-`anyThread` at any time from any thread. `fns` says which parameters are functions. -/
+/-- From here on C may call the function `c`: during any external call, or with `anyThread` at any
+time from any thread, any number of times, with arguments and a result of its types. -/
 def register (anyThread : Bool) (argOk : List (ExpRel → Val → Prop)) (retOk : ExpRel → Val → Prop)
-    (fns : List Bool) (c : ClosVal) : PionM Unit :=
-  let e := cEntry fns c
-  (registerCbE e.id e.env (fun e vs => List.Forall₂ (fun ok v => ok e v) argOk vs) retOk
+    (c : ClosVal) : PionM Unit :=
+  (registerCbE c.id c.env (fun e vs => List.Forall₂ (fun ok v => ok e v) argOk vs) retOk
     (anyThread := anyThread)).bind fun _ => pure ()
-/-- `c_fn_ptr` of such a function; `anyThread` when it is `#any_thread`. -/
-def ofCFn (anyThread : Bool) (argOk : List (ExpRel → Val → Prop)) (retOk : ExpRel → Val → Prop)
-    (fns : List Bool) (c : ClosVal) : PionM PionLean.Sem.Ptr := do
-  register false argOk retOk fns c
-  if anyThread then register true argOk retOk fns c
+/-- `c_fn_ptr` of an `extern "C" fn` with a body, which `regs` registers. -/
+def ofCFn (regs : List (PionM Unit)) : PionM PionLean.Sem.Ptr := do
+  for r in regs do r
   extT PionLean.Sem.Ptr "c_fn_ptr" []
 
 end Ptr
+
+/-! ### Objects in the hands of C
+
+Of the objects that Pion has, C itself makes strings, `Bytes` and arrays. Any other (a function, a
+struct with an object in it, a `Map`, a `Mutex`, a value of a type parameter, ..) it has from Pion:
+C keeps it, stores it or gives it back, and does not look into it or change it. An array, `Bytes`
+or `StringBuilder` that C was given in this way it may change at any time from then on.
+
+What C passes is a `View`: a plain value is itself, an object is its number in `objects`. For
+each type there is a way to `give` a value to C and one to `take` it from C; for a type parameter
+that is a dictionary with the methods `give`, `take` and `name`. -/
+
+namespace C
+
+abbrev View := PionLean.Sem.Ptr
+
+/-- The objects given so far, each with the name of its type; the number is the index. A cell with
+`[]` in the initial heap. -/
+opaque objects : Addr
+
+/-- Any value that C can have, for `Channel.useC`: of plain values, and of others. -/
+def anyVal (α : Type) [Codec α] : PionM (Option α) := chooseM (Option α) fun _ => True
+def anyObj {α : Type} (take : View → PionM α) : PionM (Option α) := do
+  return some (← take (← chooseM View fun _ => True))
+def drop {α : Type} (give : α → PionM View) (x : α) : PionM Unit := do let _ ← give x
+
+def giveVal (α : Type) [Codec α] (x : α) : PionM View := pure ⟨Codec.encode x⟩
+def takeVal (α : Type) [Codec α] (v : View) : PionM α :=
+  match Codec.decode v.v with
+  | some x => pure x
+  | none => never
+
+def nameVal (ty : PionM String) : PionM View := do return ⟨Codec.encode (← ty)⟩
+def nameVia (d : ClosVal) : PionM String := callImpl String d "name" []
+def giveVia (α : Type) [Codec α] (d : ClosVal) (x : α) : PionM View := callImpl View d "give" [Codec.encode x]
+def takeVia (α : Type) [Codec α] (d : ClosVal) (v : View) : PionM α := callImpl α d "take" [v.v]
+
+def giveObj (α : Type) [Codec α] (ty : PionM String) (x : α) : PionM View := do
+  let n ← ty
+  atomicM objects fun os : List (String × Val) =>
+    some (os ++ [(n, Codec.encode x)], ⟨.ctor "object" os.length []⟩)
+def takeObj (α : Type) [Codec α] (ty : PionM String) : View → PionM α
+  | ⟨.ctor "object" i []⟩ => do
+    let n ← ty
+    match ← atomicM objects fun os : List (String × Val) => some (os, os[i]?) with
+    | some (m, v) => if m = n then decodeM α v else never
+    | none => never
+  | _ => never
+/-- `f` with a view of `x` that is C's only until `f` is done. -/
+def lendObj (α : Type) [Codec α] (ty : PionM String) (x : α) {β : Type} (f : View → PionM β) : PionM β := do
+  let v ← giveObj α ty x
+  let y ← f v
+  atomicM objects fun os : List (String × Val) => some (match v.v with
+    | .ctor _ i _ => os.set i ("", .unit)
+    | _ => os, ())
+  pure y
+
+def giveOption {α : Type} (f : α → PionM View) : Option α → PionM View
+  | none => giveVal (Option View) none
+  | some x => do giveVal (Option View) (some (← f x))
+def takeOption {α : Type} (f : View → PionM α) (v : View) : PionM (Option α) := do
+  match ← takeVal (Option View) v with
+  | none => pure none
+  | some x => do return some (← f x)
+def giveSum {α β : Type} (f : α → PionM View) (g : β → PionM View) : α ⊕ β → PionM View
+  | .inl x => do giveVal (View ⊕ View) (.inl (← f x))
+  | .inr x => do giveVal (View ⊕ View) (.inr (← g x))
+def takeSum {α β : Type} (f : View → PionM α) (g : View → PionM β) (v : View) : PionM (α ⊕ β) := do
+  match ← takeVal (View ⊕ View) v with
+  | .inl x => do return .inl (← f x)
+  | .inr x => do return .inr (← g x)
+def givePair {α β : Type} (f : α → PionM View) (g : β → PionM View) (p : α × β) : PionM View := do
+  let x ← f p.1
+  let y ← g p.2
+  giveVal (View × View) (x, y)
+def takePair {α β : Type} (f : View → PionM α) (g : View → PionM β) (v : View) : PionM (α × β) := do
+  let (x, y) ← takeVal (View × View) v
+  let x ← f x
+  let y ← g y
+  pure (x, y)
+def giveList {α : Type} (f : α → PionM View) (xs : List α) : PionM View := do
+  giveVal (List View) (← xs.mapM f)
+def takeList {α : Type} (f : View → PionM α) (v : View) : PionM (List α) := do
+  (← takeVal (List View) v).mapM f
+
+/-- What C does to one element of an array that it shares with Pion, whose type has the dictionary
+`d`: `(i, none)` reads it, `(i, some x)` puts `x` there. With `whole` C has the array itself and not
+only the address of its buffer: past the end it adds an element, or takes the last one away. For an
+array that it has only until a call returns, `whole` is a cell, which says whether that is so. -/
+def slotId : ClosId := "Rt.C.slot"
+def slotCode : List Val → List Val → Expr
+  | [d, a, whole], [arg] => do
+    let d ← dictM d
+    let a ← decodeM Addr a
+    let whole ← match ← decodeM (Bool ⊕ Addr) whole with
+      | .inl b => pure b
+      | .inr w => atomicM w fun b : Bool => some (b, b)
+    let (i, v) ← takeVal (Aeneas.Std.U64 × Option View) ⟨arg⟩
+    let i := i.bv.toNat
+    match v with
+    | none =>
+      let x ← atomicM a fun xs : List Val =>
+        some (if i < xs.length || !whole then xs else xs.dropLast, xs[i]?)
+      match x with
+      | some x => return (← giveVia Val d x).v
+      | none => pure .unit
+    | some v => do
+      let x ← takeVia Val d v
+      atomicM a fun xs : List Val =>
+        some (if i < xs.length then xs.set i x
+          else if whole && xs.length < maxLen then xs ++ [x] else xs, ())
+      pure .unit
+  | _, _ => ubE .typeError
+
+/-- From here on C may do that at any time. -/
+def share (d : ClosVal) (whole : Bool ⊕ Addr) (a : Addr) : PionM Unit := do
+  for anyThread in [false, true] do
+    (registerCbE slotId [dict d, Codec.encode a, Codec.encode whole] (fun _ vs => vs.length = 1)
+      (fun _ _ => True) (anyThread := anyThread)).bind fun _ => pure ()
+
+/-- C may put any value of the type into a cell: another number of elements, too. -/
+def anyShape (α : Type) [Codec α] (len : α → Nat) : ShapeRel := fun v v' =>
+  v = v' ∨ ∃ x : α, len x ≤ maxLen ∧ v' = Codec.encode x
+
+theorem anyShape_isPreorder (α : Type) [Codec α] (len : α → Nat) :
+    ShapeRel.IsPreorder (anyShape α len) := by
+  refine ⟨fun _ => .inl rfl, ?_⟩
+  rintro _ _ _ (rfl | h) h'
+  · exact h'
+  · rcases h' with rfl | h'
+    · exact .inr h
+    · exact .inr h'
+
+/-! An array or `Bytes` that C made itself it still has when Pion gets it: the new cell is an object
+of C's like any other, which it can pass again, also in the same call. -/
+
+/-- An array of plain values, of which `d` is the dictionary. `share` is for a cell that is exposed
+already, with a shape that keeps the length (`array_data_ptr`). -/
+def giveFlat (α : Type) [Codec α] (d : ClosVal) (ty : PionM String) (a : Addr) : PionM View :=
+  (exposeE a.loc (anyShape (List α) List.length)).bind fun _ => do
+    share d (.inl true) a
+    giveObj Addr ty a
+def takeFlat (α : Type) [Codec α] (d : ClosVal) (ty : PionM String) (v : View) : PionM Addr :=
+  match v with
+  | ⟨.arr _⟩ => do
+    let a ← Array.lit α (← takeVal (List α) v)
+    let _ ← giveFlat α d ty a
+    pure a
+  | _ => takeObj Addr ty v
+/-- An array for one call: what `extStart` says of it, and the cell of `share` if C has its buffer
+for good (`array_data_ptr`). -/
+structure Lent where
+  spec : LendSpec
+  whole : Option Addr
+/-- C leaves whatever it likes in it. If it has the buffer for good, it does so at any time until
+the call is `done`, as `share` says. -/
+def lendArr (α : Type) [Codec α] (d : ClosVal) (mode : LendMode) (a : Addr) : PionM Lent := do
+  let s : LendSpec := ⟨a.loc, mode, fun v => ∃ xs : List α, xs.length ≤ maxLen ∧ v = Codec.encode xs⟩
+  if mode = .readWrite then
+    if (← (isExposedE a.loc).bind (decodeM Bool)) then
+      let w ← alloc Bool true
+      share d (.inr w) a
+      return ⟨s, some w⟩
+  pure ⟨s, none⟩
+/-- The call that `l` is of has returned. -/
+def done (l : Lent) : PionM Unit :=
+  match l.whole with
+  | some w => atomicM w fun _ : Bool => some (false, ())
+  | none => pure ()
+/-- An array of others. -/
+def giveArr (d : ClosVal) (ty : PionM String) (a : Addr) : PionM View := do
+  share d (.inl true) a
+  giveObj Addr ty a
+def takeArr (d : ClosVal) (ty : PionM String) (v : View) : PionM Addr :=
+  match v with
+  | ⟨.arr _⟩ => do
+    let a ← Array.lit Val (← takeList (takeVia Val d) v)
+    let _ ← giveArr d ty a
+    pure a
+  | _ => takeObj Addr ty v
+def giveBytes (ty : PionM String) (b : Addr) : PionM View :=
+  (exposeE b.loc bufShape).bind fun _ => giveObj Addr ty b
+def takeBytes (ty : PionM String) (v : View) : PionM Addr :=
+  match v with
+  | ⟨.arr _⟩ => do
+    let b ← Bytes.lit (← takeVal (List Byte) v)
+    let _ ← giveBytes ty b
+    pure b
+  | _ => takeObj Addr ty v
+def giveBuilder (ty : PionM String) (b : Addr) : PionM View :=
+  (exposeE b.loc (anyShape Str fun s => s.bytes.length)).bind fun _ => giveObj Addr ty b
+
+/-- The code through which C enters a function that has objects as parameters or gives one. -/
+def entryId : ClosId := "Rt.C.entry"
+def entryCode : List Val → List Val → Expr
+  | [c, ps, r], args => do
+    let c ← decodeM ClosVal c
+    let ps ← decodeM (List ClosVal) ps
+    let r ← decodeM ClosVal r
+    let args ← (ps.zip args).mapM fun (d, v) => takeVia Val d ⟨v⟩
+    let y ← callE c.id c.env args
+    return (← giveVia Val r y).v
+  | _, _ => ubE .typeError
+
+/-- `Ptr.register` for such a function; `ps` and `r` are the dictionaries of its parameters and
+result. -/
+def register (anyThread : Bool) (ps : List ClosVal) (r : ClosVal) (c : ClosVal) : PionM Unit :=
+  (registerCbE entryId [Codec.encode c, Codec.encode ps, Codec.encode r]
+    (fun _ vs => vs.length = ps.length) (fun _ _ => True) (anyThread := anyThread)).bind fun _ => pure ()
+/-- A function in an array that C has: C may call it itself, and not only pass it on. -/
+def giveFn (reg : Bool → ClosVal → PionM Unit) (ty : PionM String) (c : ClosVal) : PionM View := do
+  reg false c
+  reg true c
+  giveObj ClosVal ty c
+
+/-- `array_data_ptr` of an array of objects. -/
+def array_data_ptr (d : ClosVal) (a : Addr) : PionM PionLean.Sem.Ptr := do
+  share d (.inl false) a
+  Ptr.buffer a (← load (List Val) a).length
+
+end C
+
+namespace Channel
+
+/-! C can take values out of a channel, which `give` hands to it, and put any in that it can have:
+`get` is one, if there is any. -/
+
+variable (α : Type) [Codec α]
+
+/-- What C does with a channel it was given: `n` times it takes the oldest value, puts one in,
+closes it or calls back. -/
+def useC (get : PionM (Option α)) (give : α → PionM Unit) (c : Addr) : Nat → PionM Unit
+  | 0 => pure ()
+  | n + 1 => do
+    match ← chooseM (Bool × Bool) fun _ => True with
+    | (false, false) => match ← atomicM c fun s : St α => some ((s.1.tail, s.2), s.1.head?) with
+      | some x => give x
+      | none => pure ()
+    | (false, true) => match ← get with
+      | some x => atomicM c fun s : St α => some (if s.2.1 then s else (s.1 ++ [x], s.2), ())
+      | none => pure ()
+    | (true, false) => close α c
+    | (true, true) => do let _ ← extWaitE
+    useC get give c n
+
+/-- A call of the C function `f` that has the channel `c`, of the type that `ty` names, until it
+returns: it may pass it to a function that it calls back. -/
+def via (ty : PionM String) (get : PionM (Option α)) (give : α → PionM Unit) (fn : String) (c : Addr)
+    (f : PionLean.Sem.Ptr) (ctx : Aeneas.Std.I64) : PionM Aeneas.Std.I64 :=
+  C.lendObj Addr ty c fun v =>
+    ITree.vis (.extStart fn [Codec.encode f, Codec.encode ctx, v.v] []) fun cid => do
+      useC α get give c (← chooseM Aeneas.Std.U64 fun _ => True).bv.toNat
+      let _ ← extWaitE
+      ITree.vis (.extRet cid [] (Codec.retOk Aeneas.Std.I64)) (decodeM Aeneas.Std.I64)
+def send_via (ty : PionM String) (get : PionM (Option α)) (give : α → PionM Unit) (c : Addr)
+    (f : PionLean.Sem.Ptr) (ctx : Aeneas.Std.I64) (x : α) : PionM Aeneas.Std.I64 := do
+  give x
+  via α ty get give "send_via" c f ctx
+/-- The value is there only if the result is `0`, and C had one to give. -/
+def recv_via (ty : PionM String) (get : PionM (Option α)) (give : α → PionM Unit) (c : Addr)
+    (f : PionLean.Sem.Ptr) (ctx : Aeneas.Std.I64) : PionM (α ⊕ Aeneas.Std.I64) := do
+  let rc ← via α ty get give "recv_via" c f ctx
+  if rc.bv = 0#64 then
+    match ← get with
+    | some x => pure (.inl x)
+    | none => never
+  else pure (.inr rc)
+
+end Channel
 
 /-! ## A whole program
 
@@ -1338,19 +1517,19 @@ def tableOf (cs : List (ClosId × (List Val → List Val → Expr))) : CodeTable
   (cs.find? fun c => c.1 = id).map Prod.snd
 
 def codes : List (ClosId × (List Val → List Val → Expr)) :=
-  [("implfn:=|equal", eqCode), (spawnId, spawnCode), (cEntryId, cEntryCode)]
+  [("implfn:=|equal", eqCode), (spawnId, spawnCode), (C.slotId, C.slotCode), (C.entryId, C.entryCode)]
 
 /-- The constant at the address `x` is what `m` makes. Which address that is, is up to the
 allocator: runs in which it is not the `x` that the program's text stands for do not go on. -/
 def initCell (x : Addr) (m : PionM Addr) : PionM Unit := do
   let a ← m
-  if a.loc = x.loc then pure () else loopM (fun _ : Unit => pure (.inl ())) ()
+  if a.loc = x.loc then pure () else never
 /-- Likewise for a constant whose value, which `m` computes, is kept in a cell at `x`. -/
 def initSlot {α : Type} [Codec α] (x : Addr) (m : PionM α) : PionM Unit :=
   initCell x do alloc α (← m)
 
 def init : PionM Unit := do
-  initSlot closTable (pure ([] : List ClosVal))
+  initSlot C.objects (pure ([] : List (String × Val)))
   initSlot threadLocals (pure ([] : List ((Tid × String) × Option Val)))
 
 end Rt

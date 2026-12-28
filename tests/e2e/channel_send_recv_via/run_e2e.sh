@@ -124,6 +124,14 @@ int64_t via_c_recv(int64_t ctx, void *ch, int64_t *out) {
   return 0;
 }
 
+/* C gives the channel back to Pion before it returns. */
+extern int32_t via_seen(void *ch);
+int64_t via_c_pass(int64_t ctx, void *ch, int64_t *out) {
+  (void)ctx;
+  (void)out;
+  return 100 + via_seen(ch);
+}
+
 int64_t via_c_recv_uninit(int64_t ctx, void *ch, int64_t *out) {
   (void)ctx;
   (void)ch;
@@ -147,6 +155,9 @@ pub extern "C" fn via_set_force_rc(idx : Int, rc : Int64) -> Unit = "via_set_for
 pub extern "C" fn ext_send(ctx : Int64, ch : Ptr, v : Int64) -> Int64 = "via_c_send"
 pub extern "C" fn ext_recv(ctx : Int64, ch : Ptr, out : Ptr) -> Int64 = "via_c_recv"
 pub extern "C" fn ext_recv_uninit(ctx : Int64, ch : Ptr, out : Ptr) -> Int64 = "via_c_recv_uninit"
+pub extern "C" fn ext_pass(ctx : Int64, ch : Ptr, out : Ptr) -> Int64 = "via_c_pass"
+pub let PASSED : Channel[Mutex[Int]] = Channel::new(1)
+extern "C" fn via_seen(ch : Channel[Mutex[Int]]) -> Int = "via_seen" { if physical_equal(ch, PASSED) { 7 } else { 0 } }
 pub extern "C" fn ext_bsend(ctx : Int64, ch : Ptr, v : Int64) -> Int64 = "via_c_bsend"
 pub extern "C" fn ext_brecv(ctx : Int64, ch : Ptr, out : Ptr) -> Int64 = "via_c_brecv"
 pub extern "C" fn ext_echo(ctx : Int64, ch : Ptr, v : Int64) -> Int64 = "via_c_echo"
@@ -397,6 +408,8 @@ pub fn main(w : World) -> Int {
   // Uninitialized slot path (ctx 3 never writes *out)
   check(match unsafe { cu.recv_via(c_fn_ptr(vialib::ext_recv), 3L) } { Err(rc) => rc == -7L; _ => false }, "uninit -7")
   check(match unsafe { cu.recv_via(c_fn_ptr(vialib::ext_recv_uninit), 0L) } { Err(rc) => rc == 4294967296L; _ => false }, "uninit 1<<32")
+
+  check(match unsafe { vialib::PASSED.recv_via(c_fn_ptr(vialib::ext_pass), 0L) } { Err(rc) => rc == 107L; _ => false }, "channel passed back")
 
   // 2. Int64 negative & Int
   let ci64 : Channel[Int64] = Channel::new(4)

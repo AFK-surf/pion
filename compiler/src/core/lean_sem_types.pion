@@ -1,0 +1,712 @@
+// `lean_sem.pion`'s types: their Lean declarations and how values of them are encoded (`Pt/<Pkg>.lean`), and
+// patterns that look into a field which is kept encoded because Lean has no declaration for the recursion.
+
+///|
+/// A struct (one variant) or an enum.
+struct SmType {
+  pkg : Int
+  lean : String
+  type_params : Array[String]
+  is_struct : Bool
+  /// A plain struct with a `mut` field: its values are addresses of cells.
+  is_obj : Bool
+  /// `==` compares fields.
+  derive_eq : Bool
+  variants : Array[(String, Array[String], Array[Ty])]
+  use : SmUse
+  mut scc : Int
+  mut closed : Bool
+  /// The types that it contains and that contain it, where Lean has no declaration for them as they
+  /// are (`sm_boxed`).
+  mut knot : Option[Array[Int]]
+}
+
+///|
+/// The type item of `pkg::Name`.
+fn sm_type(g : SmG, n : String) -> Option[Int] {
+  if g.type_idx.get(n) is Some(i) { return Some(i) }
+  let q = split_qual_name(n)
+  let mut pi = 0
+  while pi < g.inputs.length() && g.inputs[pi].name != q.prefix { pi = pi + 1 }
+  if pi == g.inputs.length() { return None }
+  let tc = g.inputs[pi].tc
+  let vs : Array[(String, Array[String], Array[Ty])] = []
+  let gq = fn(ts : Array[Ty]) -> Array[Ty] {
+    let out : Array[Ty] = []
+    for t in ts { out.push(l_gq_ty(q.prefix, t)) }
+    out
+  }
+  let mut is_struct = true
+  let mut is_obj = false
+  let mut derive_eq = false
+  let mut tps : Array[String] = []
+  if tc.structs.get(q.name) is Some(si) {
+    is_obj = !si.decl.is_val && si.field_muts.contains(true)
+    derive_eq = si.decl.derive_eq
+    tps = si.decl.type_params
+    vs.push(("mk", si.field_names, gq(si.field_tys)))
+  } else if tc.enums.get(q.name) is Some(ei) {
+    is_struct = false
+    derive_eq = ei.decl.derive_eq
+    tps = ei.decl.type_params
+    for v in ei.variants { vs.push((v.name, [], gq(v.field_tys))) }
+  } else {
+    return None
+  }
+  let i = g.types.length()
+  g.type_idx.set(n, i)
+  g.types.push(SmType::{
+    pkg: pi, lean: "Pt." + sm_path([q.prefix, q.name]), type_params: tps, is_struct: is_struct, is_obj: is_obj,
+    derive_eq: derive_eq, variants: vs, use: SmUse::{ why: [], tys: [] }, scc: -1, closed: false, knot: None,
+  })
+  Some(i)
+}
+
+///|
+fn sm_ty(x : SmX, t : Ty) -> String { sm_ty_in(x.g, x.item.use, t, false) }
+
+///|
+/// `t` in Lean. In a type declaration (`decl`) an address does not say what it points to.
+fn sm_ty_in(g : SmG, u : SmUse, t : Ty, decl : Bool) -> String {
+  match t {
+    TInt => "I32"
+    TInt64 => "I64"
+    TUInt => "U32"
+    TUInt64 => "U64"
+    TByte => "U8"
+    TInt8 => "I8"
+    TBool => "Bool"
+    TChar => "Char"
+    TDouble => "Pion.Double"
+    TFloat => "Flt"
+    TString | TStrView => "Str"
+    TUnit | TNever | TWorld => "Unit"
+    TPtr => "Ptr"
+    TBytesView => "Rt.BytesView"
+    TFn(_, _) => "ClosVal"
+    TDynTrait(_) => "Dyn"
+    TOption(e) => "(Option " + sm_ty_in(g, u, e, decl) + ")"
+    TResult(a, b) => "(Sum " + sm_ty_in(g, u, a, decl) + " " + sm_ty_in(g, u, b, decl) + ")"
+    TTuple(es) => "(" + sm_join(sm_map(es, fn(e) { sm_ty_in(g, u, e, decl) }), " × ") + ")"
+    TImmArray(e) => "(List " + sm_ty_in(g, u, e, decl) + ")"
+    TImmBytes | TImmBytesView => "(List U8)"
+    TArray(e) | TFixedArray(e) => if decl { "Addr" } else { "(Arr " + sm_ty_in(g, u, e, false) + ")" }
+    TMap(k, v) => if decl { "Addr" } else { "(Dict " + sm_ty_in(g, u, k, false) + " " + sm_ty_in(g, u, v, false) + ")" }
+    TStringBuilder | TBytes | TAtomicInt | TMutex(_) | TChannel(_) | TStrong(_) | TWeak(_) | TScope => "Addr"
+    TParam(n) => sm_tparam(n)
+    TStruct(n, args) | TEnum(n, args) =>
+      match sm_type(g, n) {
+        Some(i) => {
+          if g.types[i].is_obj {
+            if decl { return "Addr" }
+            return "(Obj " + sm_named_ty(g, u, i, args, false) + ")"
+          }
+          sm_named_ty(g, u, i, args, decl)
+        }
+        None => { l_push_unique(u.why, "type unknown: " + n); "?" }
+      }
+    // Nothing says it, as of the error side of an `Ok`, so that no value is there; `Widen` gives
+    // each use of it the type that this one wants.
+    TError => "Rt.Nothing"
+  }
+}
+
+///|
+/// The struct or enum itself (what the cell holds, for one that lives in a cell).
+fn sm_named_ty(g : SmG, u : SmUse, i : Int, args : Array[Ty], decl : Bool) -> String {
+  if !u.tys.contains(i) { u.tys.push(i) }
+  if args.length() == 0 { return g.types[i].lean }
+  "(" + g.types[i].lean + " " + sm_join(sm_map(args, fn(a) { sm_ty_in(g, u, a, decl) }), " ") + ")"
+}
+
+///|
+/// The types that the declaration of a type with a field of type `t` names.
+fn sm_named(g : SmG, t : Ty, out : Array[Int]) -> Unit {
+  let all = fn(ts : Array[Ty]) { for e in ts { sm_named(g, e, out) } }
+  match t {
+    TOption(e) | TImmArray(e) => sm_named(g, e, out)
+    TResult(a, b) => all([a, b])
+    TTuple(es) => all(es)
+    TStruct(n, args) | TEnum(n, args) => if sm_type(g, n) is Some(i) && !g.types[i].is_obj { if !out.contains(i) { out.push(i) }; all(args) }
+    _ => ()
+  }
+}
+
+///|
+/// Every type that type `i` contains, itself only if it is one of them.
+fn sm_reach(g : SmG, i : Int) -> Array[Int] {
+  let out : Array[Int] = []
+  let mut k = -1
+  while k < out.length() {
+    for v in g.types[if k < 0 { i } else { out[k] }].variants { for ft in v.2 { sm_named(g, ft, out) } }
+    k = k + 1
+  }
+  out
+}
+
+///|
+/// Lean declares a recursive type if it is built from itself, with its own parameters, by `Option`,
+/// tuples and the like, and several that contain each other if they have no parameters.
+fn sm_declares(g : SmG, i : Int, group : Array[Int], t : Ty) -> Bool {
+  let all = fn(ts : Array[Ty]) -> Bool { for e in ts { if !sm_declares(g, i, group, e) { return false } }; true }
+  match t {
+    TOption(e) | TImmArray(e) => sm_declares(g, i, group, e)
+    TResult(a, b) => all([a, b])
+    TTuple(es) => all(es)
+    TStruct(n, args) | TEnum(n, args) => match sm_type(g, n) {
+      Some(j) if !g.types[j].is_obj => {
+        if group.contains(j) {
+          for k, a in args { if !(a is TParam(p) && group.length() == 1 && p == g.types[i].type_params[k]) { return false } }
+          return true
+        }
+        let named : Array[Int] = []
+        for a in args { sm_named(g, a, named) }
+        for k in named { if group.contains(k) { return false } }
+        true
+      }
+      _ => true
+    }
+    _ => true
+  }
+}
+
+///|
+/// Field type `ft` of type `i` closes a circle that Lean has no declaration for: the field is a
+/// `Val`, the encoding of its value.
+fn sm_boxed(g : SmG, i : Int, ft : Ty) -> Bool {
+  let knot = match g.types[i].knot {
+    Some(k) => k
+    None => {
+      let group : Array[Int] = []
+      let from = sm_reach(g, i)
+      if from.contains(i) { for j in from { if j == i || sm_reach(g, j).contains(i) { group.push(j) } } }
+      let mut ok = true
+      for j in group { for v in g.types[j].variants { for t in v.2 { ok = ok && sm_declares(g, j, group, t) } } }
+      let knot = if ok { [] } else { group }
+      g.types[i].knot = Some(knot)
+      knot
+    }
+  }
+  if knot.length() == 0 { return false }
+  let named : Array[Int] = []
+  sm_named(g, ft, named)
+  for k in named { if knot.contains(k) { return true } }
+  false
+}
+
+///|
+/// The type of a field in the declaration of type `i`.
+fn sm_field_ty(g : SmG, i : Int, ft : Ty) -> String { if sm_boxed(g, i, ft) { "Val" } else { sm_ty_in(g, g.types[i].use, ft, true) } }
+
+///|
+/// The arguments of constructor `v` of type `i`, instantiated with `t`.
+fn sm_ctor_args(x : SmX, ind : Int, i : Int, v : String, t : Ty, es : Array[LExpr]) -> String {
+  let sb = StringBuilder()
+  let tys = sm_ctor_tys(x.g, i, v, t)
+  for k, e in es {
+    let a = sm_expr(x, ind, e)
+    sb.write_string(" " + (if k < tys.length() && sm_boxed(x.g, i, tys[k].0) { "(Codec.encode (" + a + " : " + sm_ty(x, tys[k].1) + "))" } else { a }))
+  }
+  sb.to_string()
+}
+
+///|
+/// The field types of constructor `v` of type `i`: as declared, and in `t`.
+fn sm_ctor_tys(g : SmG, i : Int, v : String, t : Ty) -> Array[(Ty, Ty)] {
+  let sub = make_subst(g.types[i].type_params, match t { TStruct(_, args) | TEnum(_, args) => args; _ => [] })
+  let out : Array[(Ty, Ty)] = []
+  for c in g.types[i].variants { if c.0 == v { for ft in c.2 { out.push((ft, subst_ty(ft, sub))) } } }
+  out
+}
+
+///|
+/// The type of field `f` of `t`, which is type `i`, if it is kept as a `Val`.
+fn sm_boxed_field(g : SmG, i : Int, f : String, t : Ty) -> Option[Ty] {
+  let tys = sm_ctor_tys(g, i, "mk", t)
+  for k, n in g.types[i].variants[0].1 { if n == f && sm_boxed(g, i, tys[k].0) { return Some(tys[k].1) } }
+  None
+}
+
+///|
+struct SmUnbox {
+  g : SmG
+  mut next : Int
+  /// The variables that take a field as it is.
+  taken : Map[String, Bool]
+}
+
+///|
+fn sm_unbox_name(u : SmUnbox) -> String {
+  u.next = u.next + 1
+  "boxed'" + u.next.to_string() // no name of the program has a `'`
+}
+
+///|
+/// `b` where no pattern looks into a field that is a `Val` (`sm_boxed`): the pattern takes the field, and
+/// the arm the value in it. Where that value decides whether the arm is the one, each arm is asked in turn.
+fn sm_unbox(u : SmUnbox, b : LBlock) -> LBlock {
+  let out : Array[LStmt] = []
+  for s in b.stmts {
+    match s {
+      LSIf(c, a, e, d, t) => out.push(LSIf(c, sm_unbox(u, a), sm_unbox(u, e), d, t))
+      LSLoop(a) => out.push(LSLoop(sm_unbox(u, a)))
+      LSMatch(v, vt, arms, d, t) => {
+        let mut asks = false
+        let all : Array[(LPat, Array[(String, Ty, LPat)], LBlock)] = []
+        for arm in arms {
+          let had : Array[(String, Ty, LPat)] = []
+          let p = sm_unbox_pat(u, arm.pat, vt, had)
+          if had.length() == 0 { all.push((p, had, arm.body)); continue }
+          let split : Array[LPat] = []
+          sm_pat_alts(arm.pat, split)
+          for q in split {
+            let subs : Array[(String, Ty, LPat)] = []
+            let p = sm_unbox_pat(u, q, vt, subs)
+            for e in subs { if !(e.2 is LPVar(_, _)) { asks = true } }
+            all.push((p, subs, arm.body))
+          }
+        }
+        if !asks {
+          let to : Array[LArm] = []
+          for a in all { to.push(LArm::{ pat: a.0, body: sm_unbox(u, sm_unbox_arm(a.1, a.2)) }) }
+          out.push(LSMatch(v, vt, to, d, t))
+        } else {
+          let n = sm_unbox_name(u)
+          out.push(LSLet(n, vt, v))
+          let chain = sm_unbox_chain(u, LVar(n, vt), vt, all, 0, d, t)
+          out.extend(chain)
+        }
+      }
+      _ => out.push(s)
+    }
+  }
+  LBlock::{ stmts: out, tail: b.tail }
+}
+
+///|
+/// Arm `k` and those after it: is it this one, then its body, else the rest.
+fn sm_unbox_chain(u : SmUnbox, v : LExpr, vt : Ty, arms : Array[(LPat, Array[(String, Ty, LPat)], LBlock)], k : Int, d : String, t : Ty) -> Array[LStmt] {
+  if k == arms.length() { return [LSPanic("unreachable", Span::{ file: "", line: 0, col: 0 })] }
+  let (p, subs, body) = arms[k]
+  let yes = LLit("bool", "true", TBool)
+  let no = LArm::{ pat: LPWild, body: LBlock::{ stmts: [], tail: Some(LLit("bool", "false", TBool)) } }
+  let mut test = LBlock::{ stmts: [], tail: Some(yes) }
+  for j in 0..<subs.length() {
+    let (n, ft, q) = subs[subs.length() - 1 - j]
+    if q is LPVar(_, _) { continue }
+    let hit = sm_unbox_name(u)
+    test = LBlock::{ stmts: [LSMatch(LPure("Rt.Unbox", [LVar(n, ft)], ft), ft, [LArm::{ pat: sm_pat_bare(q), body: test }, no], hit, TBool)], tail: Some(LVar(hit, TBool)) }
+  }
+  let ok = sm_unbox_name(u)
+  let to = if d == "" { "" } else { sm_unbox_name(u) }
+  let stop = LArm::{ pat: LPWild, body: LBlock::{ stmts: [LSPanic("unreachable", Span::{ file: "", line: 0, col: 0 })], tail: None } }
+  let value = fn(b : LBlock, n : String) -> Option[LExpr] { if n == "" || b.tail is None { None } else { Some(LVar(n, t)) } }
+  let mut run = body
+  for j in 0..<subs.length() {
+    let (n, ft, q) = subs[subs.length() - 1 - j]
+    let in_ = if d == "" { "" } else { sm_unbox_name(u) }
+    run = match q {
+      LPVar(m, mt) => LBlock::{ stmts: sm_cat([LSLet(m, mt, LPure("Rt.Unbox", [LVar(n, ft)], ft))], run.stmts), tail: run.tail }
+      _ => LBlock::{ stmts: [LSMatch(LPure("Rt.Unbox", [LVar(n, ft)], ft), ft, [LArm::{ pat: q, body: run }, stop], in_, t)], tail: value(run, in_) }
+    }
+  }
+  let ask = sm_unbox(u, LBlock::{ stmts: [LSMatch(v, vt, [LArm::{ pat: sm_pat_keep(p, subs), body: test }, no], ok, TBool)], tail: None })
+  let mine = sm_unbox(u, LBlock::{ stmts: [LSMatch(v, vt, [LArm::{ pat: p, body: run }, stop], to, t)], tail: value(run, to) })
+  let last = k + 1 == arms.length()
+  let after = if d == "" { "" } else { sm_unbox_name(u) }
+  let rest = sm_unbox_chain(u, v, vt, arms, k + 1, after, t)
+  let rest_tail = if last || after == "" || sm_all_leave(arms, k + 1) { None } else { Some(LVar(after, t)) }
+  sm_cat(ask.stmts, [LSIf(LVar(ok, TBool), mine, LBlock::{ stmts: rest, tail: rest_tail }, d, t)])
+}
+
+///|
+fn sm_unbox_fn(g : SmG, lfn : LFnDef) -> LFnDef {
+  let u = SmUnbox::{ g: g, next: 0, taken: Map([]) }
+  let body = sm_unbox(u, lfn.body)
+  if u.next == 0 { return lfn }
+  LFnDef::{ ..lfn, body: body }
+}
+
+///|
+fn sm_all_leave(arms : Array[(LPat, Array[(String, Ty, LPat)], LBlock)], k : Int) -> Bool {
+  for j in k..<arms.length() { if arms[j].2.tail is Some(_) { return false } }
+  true
+}
+
+///|
+fn sm_cat(a : Array[LStmt], b : Array[LStmt]) -> Array[LStmt] {
+  let out = a.copy()
+  out.extend(b)
+  out
+}
+
+///|
+fn sm_unbox_arm(subs : Array[(String, Ty, LPat)], body : LBlock) -> LBlock {
+  let out : Array[LStmt] = []
+  for e in subs { if e.2 is LPVar(n, t) { out.push(LSLet(n, t, LPure("Rt.Unbox", [LVar(e.0, e.1)], e.1))) } }
+  if out.length() == 0 { body } else { LBlock::{ stmts: sm_cat(out, body.stmts), tail: body.tail } }
+}
+
+///|
+/// `p` without a pattern for the value in a field that is a `Val`: `out` gets the variable for the field,
+/// the type of the value and that pattern.
+fn sm_unbox_pat(u : SmUnbox, p : LPat, t : Ty, out : Array[(String, Ty, LPat)]) -> LPat {
+  let each = fn(ps : Array[LPat], ts : Array[Ty]) -> Array[LPat] {
+    let r : Array[LPat] = []
+    for k, q in ps { r.push(sm_unbox_pat(u, q, if k < ts.length() { ts[k] } else { TError }, out)) }
+    r
+  }
+  match (p, t) {
+    (LPTuple(ps), TTuple(ts)) => LPTuple(each(ps, ts))
+    (LPOr(ps), _) => { let r : Array[LPat] = []; for q in ps { r.push(sm_unbox_pat(u, q, t, out)) }; LPOr(r) }
+    (LPCtor("Option", v, ps), TOption(e)) => LPCtor("Option", v, each(ps, [e]))
+    (LPCtor("Result", v, ps), TResult(a, b)) => LPCtor("Result", v, each(ps, [if v == "Ok" { a } else { b }]))
+    (LPCtor(ek, v, ps), _) if sm_type(u.g, ek) is Some(i) => {
+      let tys = sm_ctor_tys(u.g, i, if u.g.types[i].is_struct { "mk" } else { v }, t)
+      let r : Array[LPat] = []
+      for k, q in ps {
+        if q is LPWild || (match q { LPVar(n, _) => u.taken.contains(n); _ => false }) || k >= tys.length() || !sm_boxed(u.g, i, tys[k].0) {
+          r.push(if k < tys.length() { sm_unbox_pat(u, q, tys[k].1, out) } else { q })
+          continue
+        }
+        let n = sm_unbox_name(u)
+        u.taken.set(n, true)
+        out.push((n, tys[k].1, q))
+        r.push(LPVar(n, tys[k].1))
+      }
+      LPCtor(ek, v, r)
+    }
+    _ => p
+  }
+}
+
+///|
+/// The patterns without `|` that `p` stands for.
+fn sm_pat_alts(p : LPat, out : Array[LPat]) -> Unit {
+  let every = fn(ps : Array[LPat]) -> Array[Array[LPat]] {
+    let mut rows : Array[Array[LPat]] = [[]]
+    for q in ps {
+      let qs : Array[LPat] = []
+      sm_pat_alts(q, qs)
+      let next : Array[Array[LPat]] = []
+      for row in rows { for a in qs { let n = row.copy(); n.push(a); next.push(n) } }
+      rows = next
+    }
+    rows
+  }
+  match p {
+    LPOr(ps) => { for q in ps { sm_pat_alts(q, out) } }
+    LPTuple(ps) => { for r in every(ps) { out.push(LPTuple(r)) } }
+    LPCtor(e, v, ps) => { for r in every(ps) { out.push(LPCtor(e, v, r)) } }
+    _ => out.push(p)
+  }
+}
+
+///|
+/// `p` with `_` for its variables, but those that `subs` look into.
+fn sm_pat_keep(p : LPat, subs : Array[(String, Ty, LPat)]) -> LPat {
+  let each = fn(ps : Array[LPat]) -> Array[LPat] {
+    let r : Array[LPat] = []
+    for q in ps { r.push(sm_pat_keep(q, subs)) }
+    r
+  }
+  match p {
+    LPVar(n, _) => { for e in subs { if e.0 == n && !(e.2 is LPVar(_, _)) { return p } }; LPWild }
+    LPCtor(e, v, ps) => LPCtor(e, v, each(ps))
+    LPTuple(ps) => LPTuple(each(ps))
+    LPOr(ps) => LPOr(each(ps))
+    _ => p
+  }
+}
+
+///|
+fn sm_pat_bare(p : LPat) -> LPat { sm_pat_keep(p, []) }
+
+///|
+/// Why type `i` has no Lean form.
+fn sm_type_why(g : SmG, i : Int, seen : Array[Int]) -> String {
+  let t = g.types[i]
+  if t.use.why.length() > 0 { return t.use.why[0] }
+  seen.push(i)
+  for j in t.use.tys { if !g.types[j].closed && !seen.contains(j) { return "type " + g.types[j].lean + ": " + sm_type_why(g, j, seen) } }
+  "it refers to a type that has none"
+}
+
+///|
+/// How the values of one recursive group of types are encoded: the group, and the types
+/// built from it (`Option[T]`, `(T, Int)`, ..) that need functions of their own.
+struct SmCodec {
+  g : SmG
+  u : SmUse
+  scc : Int
+  base : String
+  args : String
+  aux : Array[Ty]
+}
+
+///|
+/// `t` in a declaration names a type of the group. An argument counts, whether or not a value of it
+/// is there: the declaration and the `Codec` of a generic type are those of its arguments too.
+fn sm_rec(c : SmCodec, t : Ty) -> Bool {
+  let any = fn(ts : Array[Ty]) -> Bool { for e in ts { if sm_rec(c, e) { return true } }; false }
+  match t {
+    TOption(e) | TImmArray(e) => sm_rec(c, e)
+    TResult(a, b) => any([a, b])
+    TTuple(es) => any(es)
+    TStruct(n, args) | TEnum(n, args) =>
+      match sm_type(c.g, n) {
+        Some(i) => !c.g.types[i].is_obj && (c.g.types[i].scc == c.scc || any(args))
+        None => false
+      }
+    _ => false
+  }
+}
+
+///|
+/// The function `what` (`enc`, `dec`, `law`) for `t`, which is `sm_rec`.
+fn sm_codec_fn(c : SmCodec, what : String, t : Ty) -> String {
+  match t {
+    TStruct(n, args) | TEnum(n, args) if sm_type(c.g, n) is Some(i) && c.g.types[i].scc == c.scc => {
+      for j, a in args { if !(a is TParam(p) && p == c.g.types[i].type_params[j]) { l_push_unique(c.u.why, "recursion with other type arguments") } }
+      return c.g.types[i].lean + "." + what + "'"
+    }
+    _ => ()
+  }
+  for i, a in c.aux { if ty_to_string(a) == ty_to_string(t) { return c.base + "." + what + "'" + i.to_string() } }
+  c.aux.push(t)
+  c.base + "." + what + "'" + (c.aux.length() - 1).to_string()
+}
+
+///|
+/// The declaration of the types `ts` (indices) and their codecs.
+fn sm_emit_type_group(g : SmG, ts : Array[Int], recursive : Bool, out : Array[String]) -> Unit {
+  let t0 = g.types[ts[0]]
+  let tps = StringBuilder()
+  let targs = StringBuilder()
+  for p in t0.type_params {
+    tps.write_string(" (" + sm_tparam(p) + " : Type)")
+    targs.write_string(" " + sm_tparam(p))
+  }
+  if ts.length() > 1 { out.push("mutual") }
+  for i in ts {
+    let t = g.types[i]
+    if t.is_struct {
+      out.push("structure " + t.lean + tps.to_string() + " where")
+      let (_, names, tys) = t.variants[0]
+      for k, n in names { out.push("  " + sm_name(n) + " : " + sm_field_ty(g, i, tys[k])) }
+    } else {
+      out.push("inductive " + t.lean + tps.to_string() + " where")
+      for v in t.variants {
+        let sb = StringBuilder()
+        for k, ft in v.2 { sb.write_string(" (a" + k.to_string() + " : " + sm_field_ty(g, i, ft) + ")") }
+        out.push("  | " + sm_name(v.0) + sb.to_string())
+      }
+    }
+  }
+  if ts.length() > 1 { out.push("end") }
+  out.push("")
+  let binders = StringBuilder()
+  for p in t0.type_params { binders.write_string(" {" + sm_tparam(p) + " : Type} [Codec " + sm_tparam(p) + "]") }
+  let c = SmCodec::{ g: g, u: t0.use, scc: t0.scc, base: t0.lean, args: targs.to_string(), aux: [] }
+  let enc : Array[String] = []
+  let dec : Array[String] = []
+  let law : Array[String] = []
+  let b = binders.to_string()
+  for i in ts {
+    let t = g.types[i]
+    let ty = t.lean + c.args
+    enc.push("def " + t.lean + ".enc'" + b + " : " + ty + " → Val")
+    dec.push("def " + t.lean + ".dec'" + b + " : Val → Option (" + ty + ")")
+    law.push("theorem " + t.lean + ".law'" + b + " : ∀ x : " + ty + ", " + t.lean + ".dec' (" + t.lean + ".enc' x) = some x")
+    if !recursive {
+      sm_codec_flat(g, i, c.args, enc, dec, law)
+      continue
+    }
+    for k, v in t.variants {
+      sm_codec_case(c, t.lean + "." + (if t.is_struct { "mk" } else { sm_name(v.0) }), t.lean, k, lean_string_lit(t.lean), v.2, recursive, enc, dec, law)
+    }
+    dec.push("  | _ => none")
+  }
+  let mut k = 0
+  while k < c.aux.length() {
+    sm_codec_aux(c, k, b, enc, dec, law)
+    k = k + 1
+  }
+  let group = ts.length() + c.aux.length() > 1
+  for part in [enc, dec, law] {
+    if group { out.push("mutual") }
+    out.extend(part)
+    if group { out.push("end") }
+    out.push("")
+  }
+  for i in ts {
+    let n = g.types[i].lean
+    out.push("instance " + n + ".codec'" + b + " : Codec (" + n + c.args + ") := ⟨" + n + ".enc', " + n + ".dec', " + n + ".law', _, fun _ _ h => h⟩")
+  }
+  out.push("")
+}
+
+///|
+/// The functions of a type that does not contain itself, which take time in proportion to
+/// its size: a struct may have hundreds of fields, an enum hundreds of variants.
+fn sm_codec_flat(g : SmG, ti : Int, args : String, enc : Array[String], dec : Array[String], law : Array[String]) -> Unit {
+  let t = g.types[ti]
+  if t.variants.length() == 0 { enc.push("  | x => nomatch x"); law.push("  | x => nomatch x") }
+  let mut plain = true
+  let ctors : Array[String] = []
+  for v in t.variants {
+    if v.2.length() > 0 { plain = false }
+    ctors.push(t.lean + "." + (if t.is_struct { "mk" } else { sm_name(v.0) }))
+  }
+  let cases : Array[String] = []
+  for k, v in t.variants {
+    let vars = StringBuilder()
+    let es : Array[String] = []
+    let d = StringBuilder()
+    for i, ft in v.2 {
+      let a = "a" + i.to_string()
+      vars.write_string(" " + a)
+      es.push("Codec.encode " + a)
+      d.write_string("dField fs fun (" + a + " : " + sm_field_ty(g, ti, ft) + ") fs => ")
+    }
+    let x = ctors[k] + vars.to_string()
+    enc.push("  | " + x + " => .ctor " + lean_string_lit(t.lean) + " " + k.to_string() + " [" + sm_join(es, ", ") + "]")
+    cases.push(d.to_string() + "some (" + x + ")")
+    law.push("  | " + x + " => " + (if v.2.length() == 0 { "rfl" } else { "by simp (maxSteps := 10000000) only [" + t.lean + ".enc', " + t.lean + ".dec', dField_cons]" }))
+  }
+  if t.is_struct {
+    dec.push("  | .ctor _ _ fs => " + cases[0])
+  } else if plain {
+    dec.push("  | .ctor _ k _ => ([" + sm_join(ctors, ", ") + "] : List (" + t.lean + args + "))[k]?")
+  } else {
+    dec.push("  | .ctor _ k fs => match k with")
+    for k, e in cases { dec.push("    | " + k.to_string() + " => " + e) }
+    dec.push("    | _ => none")
+  }
+  dec.push("  | _ => none")
+}
+
+///|
+/// One constructor `ctor` with fields `tys`, as variant `k` of the functions of `f`.
+fn sm_codec_case(c : SmCodec, ctor : String, f : String, k : Int, id : String, tys : Array[Ty], recursive : Bool, enc : Array[String], dec : Array[String], law : Array[String]) -> Unit {
+  let vars = StringBuilder()
+  let lawvars = StringBuilder()
+  let es : Array[String] = []
+  let ps : Array[String] = []
+  let ds = StringBuilder()
+  let lemmas = StringBuilder()
+  let mut plain = false
+  for i, t in tys {
+    let a = "a" + i.to_string()
+    vars.write_string(" " + a)
+    ps.push(a)
+    if recursive && sm_rec(c, t) {
+      es.push(sm_codec_fn(c, "enc", t) + " " + a)
+      ds.write_string(" (← " + sm_codec_fn(c, "dec", t) + " " + a + ")")
+      lemmas.write_string(", " + sm_codec_fn(c, "law", t) + " " + a)
+      lawvars.write_string(" " + a)
+    } else {
+      es.push("Codec.encode " + a)
+      ds.write_string(" (← Codec.decode " + a + ")")
+      lawvars.write_string(" _")
+      plain = true
+    }
+  }
+  enc.push("  | " + ctor + vars.to_string() + " => .ctor " + id + " " + k.to_string() + " [" + sm_join(es, ", ") + "]")
+  dec.push("  | .ctor _ " + k.to_string() + " [" + sm_join(ps, ", ") + "] => " + (if tys.length() == 0 { "some " + ctor } else { "do return " + ctor + ds.to_string() }))
+  law.push("  | " + ctor + lawvars.to_string() + " => by simp [" + f + ".enc', " + f + ".dec'" + (if plain { ", Codec.decode_encode" } else { "" }) + lemmas.to_string() + "]")
+}
+
+///|
+/// The functions of auxiliary type `k`, encoded as its `Codec` instance does.
+fn sm_codec_aux(c : SmCodec, k : Int, b : String, enc : Array[String], dec : Array[String], law : Array[String]) -> Unit {
+  let t = c.aux[k]
+  let n = k.to_string()
+  let (e, d, l) = (c.base + ".enc'" + n, c.base + ".dec'" + n, c.base + ".law'" + n)
+  let ty = sm_ty_in(c.g, c.u, t, true)
+  let sub = fn(what : String, s : Ty) -> String {
+    if sm_rec(c, s) { sm_codec_fn(c, what, s) } else if what == "enc" { "Codec.encode" } else if what == "dec" { "Codec.decode" } else { "" }
+  }
+  let lem = fn(s : Ty, v : String) -> String { if sm_rec(c, s) { ", " + sm_codec_fn(c, "law", s) + " " + v } else { ", Codec.decode_encode" } }
+  enc.push("def " + e + b + " : " + ty + " → Val")
+  dec.push("def " + d + b + " : Val → Option " + ty)
+  law.push("theorem " + l + b + " : ∀ x : " + ty + ", " + d + " (" + e + " x) = some x")
+  match t {
+    TOption(s) => {
+      enc.push("  | none => .ctor \"Option\" 0 []")
+      enc.push("  | some x => .ctor \"Option\" 1 [" + sub("enc", s) + " x]")
+      dec.push("  | .ctor _ 0 [] => some none")
+      dec.push("  | .ctor _ 1 [a] => do return some (← " + sub("dec", s) + " a)")
+      dec.push("  | _ => none")
+      law.push("  | none => by simp [" + e + ", " + d + "]")
+      law.push("  | some x => by simp [" + e + ", " + d + lem(s, "x") + "]")
+    }
+    TResult(s, r) => {
+      enc.push("  | .inl x => .ctor \"Sum\" 0 [" + sub("enc", s) + " x]")
+      enc.push("  | .inr x => .ctor \"Sum\" 1 [" + sub("enc", r) + " x]")
+      dec.push("  | .ctor _ 0 [a] => do return .inl (← " + sub("dec", s) + " a)")
+      dec.push("  | .ctor _ 1 [a] => do return .inr (← " + sub("dec", r) + " a)")
+      dec.push("  | _ => none")
+      law.push("  | .inl x => by simp [" + e + ", " + d + lem(s, "x") + "]")
+      law.push("  | .inr x => by simp [" + e + ", " + d + lem(r, "x") + "]")
+    }
+    TTuple(ss) => {
+      let (s, r) = if ss.length() == 2 { (ss[0], ss[1]) } else { (ss[0], TTuple(ss.copy())) }
+      let rest = match r { TTuple(rs) if ss.length() > 2 => { let _ = rs.remove(0); TTuple(rs) } ; o => o }
+      enc.push("  | (x, y) => .ctor \"Pair\" 0 [" + sub("enc", s) + " x, " + sub("enc", rest) + " y]")
+      dec.push("  | .ctor _ _ [a, b] => do return (← " + sub("dec", s) + " a, ← " + sub("dec", rest) + " b)")
+      dec.push("  | _ => none")
+      law.push("  | (x, y) => by simp [" + e + ", " + d + lem(s, "x") + lem(rest, "y") + "]")
+    }
+    TImmArray(s) => {
+      enc.push("  | xs => .arr (" + e + "s xs)")
+      dec.push("  | .arr xs => " + d + "s xs")
+      dec.push("  | _ => none")
+      law.push("  | xs => by simp [" + e + ", " + d + ", " + l + "s xs]")
+      enc.push("def " + e + "s" + b + " : " + ty + " → List Val")
+      enc.push("  | [] => []")
+      enc.push("  | x :: xs => " + sub("enc", s) + " x :: " + e + "s xs")
+      dec.push("def " + d + "s" + b + " : List Val → Option " + ty)
+      dec.push("  | [] => some []")
+      dec.push("  | x :: xs => do return (← " + sub("dec", s) + " x) :: (← " + d + "s xs)")
+      law.push("theorem " + l + "s" + b + " : ∀ x : " + ty + ", " + d + "s (" + e + "s x) = some x")
+      law.push("  | [] => by simp [" + e + "s, " + d + "s]")
+      law.push("  | x :: xs => by simp [" + e + "s, " + d + "s" + lem(s, "x") + ", " + l + "s xs]")
+    }
+    _ => l_push_unique(c.u.why, "recursion through " + sm_ty_kind(t))
+  }
+}
+
+///|
+/// The type declarations of each package, dependencies first.
+fn sm_emit_types(g : SmG) -> Array[Array[String]] {
+  // Naming the types of the fields adds those types to `g.types`.
+  let mut i = 0
+  let adj : Array[Array[Int]] = []
+  while i < g.types.length() {
+    let t = g.types[i]
+    for v in t.variants { for ft in v.2 { let _ = sm_field_ty(g, i, ft) } }
+    adj.push(t.use.tys)
+    i = i + 1
+  }
+  let text : Array[Array[String]] = []
+  for _ in g.inputs { text.push([]) }
+  let sccs = ln_sccs(adj)
+  for si, comp in sccs { for k in comp { g.types[k].scc = si } }
+  for comp in sccs {
+    let lines : Array[String] = []
+    sm_emit_type_group(g, comp, comp.length() > 1 || ln_self_loop(adj, comp[0]), lines)
+    let mut ok = true
+    for k in comp {
+      let t = g.types[k]
+      if t.use.why.length() > 0 { ok = false }
+      if comp.length() > 1 && t.type_params.length() > 0 { l_push_unique(t.use.why, "mutually recursive generic types"); ok = false }
+      for j in t.use.tys { if g.types[j].scc != t.scc && !g.types[j].closed { ok = false } }
+    }
+    if ok {
+      for k in comp { g.types[k].closed = true }
+      text[g.types[comp[0]].pkg].extend(lines)
+    }
+  }
+  text
+}
