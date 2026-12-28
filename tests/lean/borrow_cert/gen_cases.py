@@ -1,16 +1,14 @@
 #!/usr/bin/env python3
-"""Borrow certificate differential cases: the single source of truth.
+"""Borrow certificate cases: the single source of truth.
 
 usage: python3 gen_cases.py OUT_DIR
 
-Writes, from the table below and the two templates next to this file:
+Writes, from the table below and the template next to this file:
   OUT_DIR/native_cases.pion   native_cases.pion.in + `main` (one `report_case` per case),
                               appended by scripts/test-lean.sh to
                               compiler/src/core/borrow_cert_core.pion and run natively;
-  OUT_DIR/BorrowCertEval.lean Eval.lean.in + `main` (one `reportCase` per case), run on
-                              the extracted Lean;
   OUT_DIR/expected.out        the verdict written in the table for every case, which
-                              both outputs must equal (`diff -u`).
+                              the output must equal (`diff -u`).
 Nothing is generated into the repository.
 """
 import os
@@ -122,14 +120,6 @@ def pion_ctor(t):
     return t[0] if len(t) == 1 else "%s(%s)" % (t[0], ", ".join(str(x) for x in t[1:]))
 
 
-def lean_int(x):
-    return "(i %d)" % x if x >= 0 else "(i (%d))" % x
-
-
-def lean_ctor(t):
-    return "." + t[0] if len(t) == 1 else "(.%s %s)" % (t[0], " ".join(lean_int(x) for x in t[1:]))
-
-
 def b(x):
     return "true" if x else "false"
 
@@ -145,22 +135,6 @@ def pion_case(c):
             "[%s]" % ", ".join(map(str, c["wr"])), b(c["wro"]), str(c["ms"]), steps]
     return ("  report_case(\n    world,\n    \"%s\",\n    base_query(\n%s    ),\n  )\n"
             % (c["name"], "".join("      %s,\n" % a for a in args)))
-
-
-def lean_case(c):
-    steps = "\n      , ".join("mkStep %d .%s %s %s %s %s [%s]" % (
-        s["pt"], s["cov"], b(s["rb"]), b(s["mu"]), b(s["dr"]), lean_ctor(s["esc"]),
-        ", ".join(lean_ctor(e) for e in s["effs"])) for s in c["steps"])
-    steps = "[ %s ]" % steps if steps else "[]"
-
-    def il(l):
-        return "[%s]" % ", ".join(map(str, l))
-    alu = "(%d)" % c["alu"] if c["alu"] < 0 else str(c["alu"])
-    return ("  reportCase \"%s\" <|\n    baseQuery %d %s %d %d %d %d %s %s %s\n"
-            "      %s %s %s %s %d\n      %s\n"
-            % (c["name"], c["S"], b(c["tail"]), c["L"], c["B"], c["st"], c["en"], alu,
-               lean_ctor(c["kind"]), lean_ctor(c["root"]), il(c["wf"]), b(c["wfo"]),
-               il(c["wr"]), b(c["wro"]), c["ms"], steps))
 
 
 def check_table():
@@ -185,17 +159,13 @@ def main():
     here = os.path.dirname(os.path.abspath(__file__))
     check_table()
     os.makedirs(out, exist_ok=True)
-    jobs = (("native_cases.pion.in", "native_cases.pion",
-             "pub fn main(world : World) -> Int {\n%s  0\n}" % "\n".join(pion_case(c) for c in cases)),
-            ("Eval.lean.in", "BorrowCertEval.lean",
-             "def main : IO Unit := do\n%s" % "\n".join(lean_case(c) for c in cases)))
-    for tmpl, dst, body in jobs:
-        with open(os.path.join(here, tmpl), encoding="utf-8") as f:
-            text = f.read()
-        if text.count("@CASES@\n") != 1:
-            sys.exit("FAIL: %s must hold one @CASES@ line" % tmpl)
-        with open(os.path.join(out, dst), "w", encoding="utf-8") as f:
-            f.write(text.replace("@CASES@\n", body + "\n"))
+    with open(os.path.join(here, "native_cases.pion.in"), encoding="utf-8") as f:
+        text = f.read()
+    if text.count("@CASES@\n") != 1:
+        sys.exit("FAIL: native_cases.pion.in must hold one @CASES@ line")
+    body = "pub fn main(world : World) -> Int {\n%s  0\n}\n" % "\n".join(pion_case(c) for c in cases)
+    with open(os.path.join(out, "native_cases.pion"), "w", encoding="utf-8") as f:
+        f.write(text.replace("@CASES@\n", body))
     with open(os.path.join(out, "expected.out"), "w", encoding="utf-8") as f:
         for c in cases:
             f.write("%s: %s %s\n" % (c["name"], c["expect"], b(c["expect"] == A)))

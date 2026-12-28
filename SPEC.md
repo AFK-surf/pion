@@ -23,7 +23,7 @@ This spec is the **single source of truth** shared by `runtime/`, `vendor/qbe/`,
      If recoverable panics / unwinding are ever introduced on native targets, trap-branch RC pair penetration MUST likewise be disabled in lockstep.
      The diagnostic env toggle `PION_J2_DISABLE` (`3`/`3a`/`3b`/`2a`/`shared_cleanup`/`ssa_dedup`/`xblock_rc`/`pir_borrow`/`all`) applies consistently across `pionc build`, `pionc run`, `pionc test`, and `pionc bench` (matching `compiler_fp` so shared dependency `.o` CAS artifacts never diverge).
      Specifically, `pir_borrow` (bit `512`, not included in `all`) disables only the PIR statement-sequence Fusion 2/3/4 borrow-elision branches in `pir_qbe.pion` (including the `borrow_oi_ptr_region` fallback) as an experimental baseline toggle, without altering other RC passes or default output.
-     Fusion 2 interior slot pointers, Fusion 3 (including `borrow_oi_ptr_region`) element borrows and Fusion 4 field/local borrows are emitted only after the `#verify` borrow-interval kernel (`borrow_cert_core.pion`) approves the interval rebuilt from typed PIR by `borrow_cert_bridge.pion`.
+     Fusion 2 interior slot pointers, Fusion 3 (including `borrow_oi_ptr_region`) element borrows and Fusion 4 field/local borrows are emitted only after the borrow-interval kernel (`borrow_cert_core.pion`) approves the interval rebuilt from typed PIR by `borrow_cert_bridge.pion`.
      In `borrow_oi_ptr_path`, `borrow_cert_bridge.pion`, and `pir_expr_can_defer_rc_inc`, branch-selecting `LIte` expressions are likewise supported by unioning both branches' watched mutable fields and roots and taking the minimum local liveness bound before invoking `borrow_cert_core.pion`.
      String literals (`LLit("string", _, _)`) and pure global constant references (`LConstRef` resolving via `pir_const_sym`) both qualify as immortal/borrowable `LIte` arms in `pir_expr_can_defer_rc_inc`, while `pir_blk_can_defer_rc_inc` keeps its existing `LLit` exclusion for bare block tails.
      A rejected candidate keeps the conservative emission.
@@ -70,7 +70,7 @@ This spec is the **single source of truth** shared by `runtime/`, `vendor/qbe/`,
      A generic may hold and use maps: a type parameter that reaches a `Map` key stays concrete, and map values share the object classes.
      Keys are found in the parameter and return types that mention a type parameter or are unresolved (a fixed `Map[String, Int]` parameter is not scanned), in written types, map constructions and `Map::set` receivers, through struct and enum fields with their type arguments substituted.
      A type that cannot be scanned in bounded work (one that grows as it is substituted, or a generic nominal type without a declaration) shares nothing.
-     A generic with an unresolved key or a `set` call on a receiver that is not a typed map shares no class, nor does one whose own body or signature reaches sync types, handles, trait objects, threads or `#verify`;
+     A generic with an unresolved key or a `set` call on a receiver that is not a typed map shares no class, nor does one whose own body or signature reaches sync types, handles, trait objects or threads;
      a caller of such a generic calls its concrete instance, which its own class then carries.
      Key-containing arguments with packed values or actual maps never share a class.
      A compound assignment to a field declared with a fixed primitive type does not by itself prevent sharing.
@@ -121,7 +121,7 @@ This spec is the **single source of truth** shared by `runtime/`, `vendor/qbe/`,
        - The result of a call is uniquely owned when the body only returns new values, for methods with a non-`Send` receiver, through `Result` and `Option` taken apart with `match`, `if let`, or `?`, and through functions that hand on such a result.
          Of what the result takes over, the body may keep no part under any name, from where it was made to the end of the function:
          in `match next() { Some(b) if keep(b) => mk(); Some(c) => c; None => mk() }` the guard kept it, and in `(store(v), v)` the call beside it.
-         For thread boundaries (outside `#verify` aliasing proofs), any `Send` component of a struct, tuple, array, or enum literal (such as a `Mutex`, `Channel`, or `AtomicInt`) preserves the outer literal's unique ownership, while `Ptr`, `Strong`/`Weak`, and unconstrained type parameters keep the strict rule.
+         For thread boundaries, any `Send` component of a struct, tuple, array, or enum literal (such as a `Mutex`, `Channel`, or `AtomicInt`) preserves the outer literal's unique ownership, while `Ptr`, `Strong`/`Weak`, and unconstrained type parameters keep the strict rule.
          A free function that makes a handle from a handle (`fn accept(l : Listener) -> Conn`) returns a uniquely owned one unless the result contains the argument or its `Ptr`;
          the method form (`db.prepare()`) does not.
        - The address of a `Bytes` or an array (`bytes_data_ptr`, `array_data_ptr`, `fixed_array_data_ptr`) given to an `extern "C" fn` counts as kept by C.
@@ -193,7 +193,6 @@ This spec is the **single source of truth** shared by `runtime/`, `vendor/qbe/`,
      Safe callables can return `Ptr` and accept nominal structs or enums that encapsulate pointers.
      The diagnostic is `E_UNSAFE_REQUIRED` in deny mode, `W_UNSAFE_REQUIRED` in warn mode, and `E_UNSAFE_FORBIDDEN` in a forbidding file.
      A trait declaration and its implementation must agree on method safety (`E_TRAIT_METHOD_SIGNATURE`).
-     `#verify` rejects `unsafe fn` and `unsafe { ... }` with `E_VERIFY_UNSUPPORTED`.
      A block with no unsafe operation reports `L_UNUSED_UNSAFE`.
    - Unsafe operations include calls to explicitly unsafe functions or C ABI functions, integer-to-`Ptr` casts, raw memory allocation and access, pointer arithmetic, conversions copying data through raw pointers, and extraction of raw addresses from managed data or C function declarations.
      Pure pointer transport, address inspection and null tests, checked container accesses, and `Int::unsafe_to_char()` are safe.
@@ -494,9 +493,10 @@ compiler/
       sig.pion             # .pionsig serializer/deserializer
       types.pion           # Type checker + exhaustive match + Send + World capability + `mut` arguments + ResolvedInfo side tables
       ty_summary.pion      # What a declared type holds (plain data, functions, custom `Eq`): one summary per declaration
-      verify.pion          # `#verify` static rules (move / borrow / escape / closure / forbidden types)
-      llbc.pion            # Pion-LLBC: desugared verification IR of the `#verify` closure (§3.5)
-      lean.pion            # functional lowering + Lean 4 emitter of `pionc extract-lean` (§3.5)
+      llbc.pion            # Desugared, typed IR that code generation and `pionc extract-lean` (§3.5) start from, and the lowering to it
+      lean.pion            # Lean 4 names and text of `pionc extract-lean` (§3.5)
+      lean_sem.pion        # translation of functions and constants to `PionM` (§3.5)
+      lean_sem_types.pion  # translation of types and their `Codec`s (§3.5)
       mutarg.pion          # codegen lowering of `mut self` receivers to in-out places
       qbe.pion             # QBE IL emitter (arm64_apple & amd64_sysv)
       *_p<N>.pion          # `sig`/`types`/`wasm`/`qbe.pion` continued: split at `///|` blocks so the parallel build compiles each as its own unit
@@ -519,7 +519,7 @@ compiler/
 ## 3. Core Language Grammar
 
 ### 3.1 Lexical Elements
-- Shebang: an optional Unix shebang `#!...` starting at byte offset `0` on line 1 (when the 3rd byte is not `[`, so `#![verify]` inner attributes at line 1 remain untouched) is ignored up to the first `\n`, preserving 1-based line numbers;
+- Shebang: an optional Unix shebang `#!...` starting at byte offset `0` on line 1 (when the 3rd byte is not `[`, so `#![no_io]` inner attributes at line 1 remain untouched) is ignored up to the first `\n`, preserving 1-based line numbers;
   `pionc fmt` preserves it verbatim at line 1.
 - Comments: `// line comment` (including `///|` block separators ignored as comments).
 - Identifiers: `[a-zA-Z_][a-zA-Z0-9_]*`
@@ -634,13 +634,11 @@ pub use alias::Symbol [as ExportName]   // explicit single-symbol re-export (see
 // declaring `fn pkg::name(...)` on an imported package alias, a `trait`, or an undeclared identifier
 // is a compile-time error (`E_TYPE_MISMATCH`).
 
-[#verify | #verify_opaque] [pub] fn name(mut p1 : Type1, p2 : Type2) -> RetType { ... }
+[pub] fn name(mut p1 : Type1, p2 : Type2) -> RetType { ... }
 // `mut p : T` (also `mut self : Self`/`mut self : T`): second-class in-out parameter (§3.4);
 // call sites pass `mut <place>`: `f(mut x)`, `f(mut s.field)`, `f(mut arr[i])`.
 // `move p : T` / `move w~ : T` / `move opt? : T`: the caller hands over a uniquely owned or `Send` value (§3.4), so the body may put it in a `Mutex`.
 
-#verify impl Name for TypeName { ... }   // every method #verify unless it is #verify_opaque
-#![verify]                               // file-level: lowering of `[verify] enabled = true` (§6)
 #![no_io]                                // file-level (alias `#![render_thread]`): every fn / method / impl method #no_io; lowering of `[no_io] enabled = true` (§6)
 
 [pub] extern "C" fn name(p1 : Type1, [..., v1 : VarType1, ...]) -> RetType [= "c_symbol"] [{ ... }]
@@ -739,12 +737,11 @@ bench "bench name" {
 }
 ```
 - Optional trailing commas and optional semicolons (newline-terminated statements, matching MoonBit).
-- Attributes `#verify` / `#[verify]` and `#verify_opaque` / `#[verify_opaque]` apply to `fn`s, methods, `impl` methods and (`#verify` only) whole `impl` blocks;
-  they combine with `#no_io` and `#derive(Eq)` (§3.4).
-- **Attributes fail closed**: the only declaration attributes are `#derive(...)`, `#no_io`, `#render_thread`, `#any_thread`, `#into`, `#verify`, `#verify_opaque`, `#wasm_import(...)` and `#thread_local` (each also as `#[...]`), and the only file-level inner attributes are `#![no_io]`, `#![render_thread]` and `#![verify]` (also written `#!no_io`, `#!render_thread`, `#!verify`).
+- **Attributes fail closed**: the only declaration attributes are `#derive(...)`, `#no_io`, `#render_thread`, `#any_thread`, `#into`, `#wasm_import(...)` and `#thread_local` (each also as `#[...]`), and the only file-level inner attributes are `#![no_io]` and `#![render_thread]` (also written `#!no_io`, `#!render_thread`).
+  The removed `#verify`, `#verify_opaque`, `#verify impl` and `#![verify]` are `E_VERIFY_REMOVED`, whose `"machine"` edit deletes the attribute (no edit when `(` follows it or its `]` is missing).
   `#any_thread` / `#[any_thread]` is only allowed on bodied `extern "C" fn` declarations (`#![any_thread]`, `#any_thread(...)`, bodyless `extern "C" fn` imports, `pub use`, `import`, end of file, methods, and any other declaration are `E_PARSE`).
   An attribute the compiler would not apply is never ignored: an unknown name without brackets (`#foo`, `#foo(...)`, `#!foo`, `#!foo(...)`;
-  with a did-you-mean hint for a near miss such as `#thread_locl`), a `#` or `#!` without a name, arguments on an attribute that takes none (`#verify(...)`, `#no_io(...)`, ...), a bare `#derive`, and the inner form of a declaration-only attribute (`#!into`, `#!derive(...)`, `#!verify_opaque`, `#![wasm_import(...)]`, `#![thread_local]`) are `E_PARSE` (the `(...)` argument list is consumed so no follow-on errors are reported);
+  with a did-you-mean hint for a near miss such as `#thread_locl`), a `#` or `#!` without a name, arguments on an attribute that takes none (`#no_io(...)`, `#any_thread(...)`, ...), a bare `#derive`, and the inner form of a declaration-only attribute (`#!into`, `#!derive(...)`, `#![wasm_import(...)]`, `#![thread_local]`) are `E_PARSE` (the `(...)` argument list is consumed so no follow-on errors are reported);
   an unknown Rust-style `#[foo]` / `#![foo]` is `E_HABIT_RUST_ATTR` (§5). This holds at the top level, before `impl` blocks and on `impl` methods;
   a `#` anywhere else (struct fields, enum variants, trait method signatures, statements) is an ordinary parse error.
   `#![renamed("old", "new")]` (this form only, any number in any file of the package) is below, under **Renamed names**.
@@ -772,14 +769,13 @@ bench "bench name" {
   a read on a conditional path (`if` branch, `match` arm, loop body) never serves reads after that path, so initialization stays on demand.
   `mut` fields, `Array`/`Map` contents etc. are mutated in place, the binding itself is not assignable.
   Exactly one attribute on a top-level `let` (`#![thread_local]`, `#thread_local(...)`, a duplicate, end of file, any other declaration or a method are `E_PARSE`;
-  it does not combine with any other declaration attribute such as `#verify`, `#verify_opaque`, `#no_io` / `#render_thread`, `#any_thread`, `#derive`, `#into` or `#wasm_import`, while a file-level `#![no_io]` still applies to it). A pure Wasm32 initializer that reads one is never dropped as dead code.
+  it does not combine with any other declaration attribute such as `#no_io` / `#render_thread`, `#any_thread`, `#derive`, `#into` or `#wasm_import`, while a file-level `#![no_io]` still applies to it). A pure Wasm32 initializer that reads one is never dropped as dead code.
   - **Types and threads**: any type is allowed, including `!Send` values and `Strong[T]` / `Weak[T]` (§3.3: they never cross a thread). A `spawn` body or a function passed to a `move` function parameter with a `Send` return type (named function, closure literal, or immutable local bound to one) may read the binding — it touches only the running thread's own copy, so it is not a mutable shared global (`E_NOT_SEND`) — unless the initializer itself reads or calls into shared mutable top-level state, which is reported as for any other mutable global;
     A `!Send` value derived from the binding on the current thread cannot be transferred to a worker, to a `move` parameter (including a generic `move x : T` or a `move` function parameter returning `!Send`), or into a `Channel` or `Mutex`, even through a call returning the value (including a closure returned by a call).
     Nor may a function that is passed to a `move` parameter share a `!Send` object that it is given or returns with the binding, since the parameter may put it into a `Mutex` (§3.4).
     The frontend follows dependencies on mutable thread-local bindings to conservatively identify results that could retain an alias.
     A worker's thread-local objects keep owner-thread (non-atomic) reference counting.
-  - **Restrictions**: reading the binding in a `#verify` function is `E_VERIFY_UNSUPPORTED` (and `pionc extract-lean` rejects one reached through a constant with `E_EXTRACT_UNSUPPORTED`);
-    it cannot be a `match` constant pattern (`E_TYPE_MISMATCH`: bind it and compare in a guard). It is never folded as a scalar constant, never inlined across packages, and its `.pionsig` line is `#thread_local const NAME: Type`;
+  - **Restrictions**: it cannot be a `match` constant pattern (`E_TYPE_MISMATCH`: bind it and compare in a guard). It is never folded as a scalar constant, never inlined across packages, and its `.pionsig` line is `#thread_local const NAME: Type`;
     `.pionstub` keeps `#thread_local` and the type with a `panic()` body (the initializer never leaves its package). `pub use` re-exports resolve to the defining package's binding.
   - **Native lifetime**: values live in a per-thread slot table of the runtime (`pion_tl_get`, §4.2). On thread exit the runtime first releases the thread's `#thread_local` objects (while the thread's slab is still live), then drains the slab;
     any `#thread_local` read during that teardown panics.
@@ -794,7 +790,7 @@ bench "bench name" {
 - `pub` marks items exported in `.pionsig` and accessible from downstream packages via `alias::symbol`. Referencing a non-`pub` symbol from an imported package is a compile-time error (`E_PRIVATE_SYMBOL`).
 - **Re-exports (`pub use alias::Symbol [as ExportName]`)**: a package may re-export one `pub` top-level symbol (`fn` / `extern fn`, `struct`, `enum`, `trait`, top-level `let`) of a package that the same file imports, under `ExportName` (default: `Symbol`). `use` is a contextual keyword (only `use <ident>` at the top level, after `pub`;
   `use` stays a valid identifier everywhere else).
-  - **One explicit symbol per declaration**: glob re-exports (`pub use pkg::*`), nested paths (`pub use pkg::Type::method`), a bare `use pkg::Symbol` (no `pub`) and attributes (`#no_io`, `#verify`, ...) on a `pub use` are parse errors (`E_PARSE`). Methods, variants, fields and `impl`s are never re-exported separately: they belong to the re-exported type.
+  - **One explicit symbol per declaration**: glob re-exports (`pub use pkg::*`), nested paths (`pub use pkg::Type::method`), a bare `use pkg::Symbol` (no `pub`) and attributes (`#no_io`, ...) on a `pub use` are parse errors (`E_PARSE`). Methods, variants, fields and `impl`s are never re-exported separately: they belong to the re-exported type.
   - **Checks** (reported in the re-exporting package): the alias must be imported by the same file (`E_UNKNOWN_PACKAGE`);
     the symbol must exist (`E_TYPE_MISMATCH`, "has no top-level symbol") and be `pub` (`E_PRIVATE_SYMBOL` with a `pub ` edit);
     `ExportName` must not clash with a top-level declaration of the package or another re-export (`E_DUP_DEF`).
@@ -805,7 +801,7 @@ bench "bench name" {
     re-exporting a re-export copies the already-canonical target, so chains `a::X` → `b::Y` → `c::Z` collapse to `a::X` (package imports form a DAG,
     so a chain cannot cycle). A downstream package needs only `import "b"` (no `import "a"`) and every use of `b::Y` — types (`b::Y`, `b::Box[Int]`, `dyn b::Trait`),
     struct literals and spreads (`b::Y::{ ..base }`), static methods and `#into` converters (`b::Y::new(...)`), enum constructors and patterns (`b::E::Case(v)`, `.Case`),
-    functions and function values (`b::f(...)`, `let g = b::f`, generics, named/default/optional/`into` parameters, `#no_io` / `#verify` attributes), constants (`b::MAX`),
+    functions and function values (`b::f(...)`, `let g = b::f`, generics, named/default/optional/`into` parameters, `#no_io` attributes), constants (`b::MAX`),
     trait bounds and impls (`T : b::Trait`, `impl b::Trait for Local`) — is exactly the canonical symbol: values pass between `b::Y` and `a::X` without conversion,
     and codegen (native and `wasm32`) calls the original symbol with no wrapper and no runtime or binary-size cost.
   - **Tooling**: `.pionsig` records `use <imported package path>::Symbol as ExportName` lines (kind `use`;
@@ -845,7 +841,7 @@ bench "bench name" {
   - The last non-`Unit` expression of the timed body is automatically passed through `black_box(...)` (§3.3) and then released, so its computation cannot be removed as dead code.
   - Rules (all reported by `pionc check`): `bench_loop` anywhere other than as a direct top-level statement of a `bench` block — including inside nested blocks, loops, `if`/`match` arms and closures, or inside `test`/`fn` bodies — is `E_BENCH_LOOP_CONTEXT`;
     a second `bench_loop` in the same `bench` is `E_BENCH_LOOP_DUPLICATE`;
-    `return` inside `bench_loop` (outside a nested closure), and `break`/`continue` that would leave `bench_loop` itself (i.e. not inside an inner `while`/`for` loop), are `E_BENCH_LOOP_CONTROL_FLOW`. `bench_loop` is rejected in `#verify` / Lean extraction.
+    `return` inside `bench_loop` (outside a nested closure), and `break`/`continue` that would leave `bench_loop` itself (i.e. not inside an inner `while`/`for` loop), are `E_BENCH_LOOP_CONTROL_FLOW`.
   - Top-level `let` constants used by a bench are initialized once and (except mutable `!Send` globals, §1) immortalized (`pion_rc_immortalize`), so RC operations on them are not real RC traffic;
     build per-iteration fixtures in setup instead (see `BEST_PRACTICES.md` §6).
 - Files named `*_test.pion` (in the package root, recursively under `src/`, or in `tests/` when `tests/` does not contain its own `pion.toml`) belong to their package only under `pionc test` (the root package of a workspace, or a directory target);
@@ -922,7 +918,7 @@ bench "bench name" {
     of the impls of several traits the one counts that the file can name, as for a method call (**Which trait a call means**), and two or more left are `E_AMBIGUOUS_TRAIT_METHOD`;
     a `self` method is `E_TYPE_MISMATCH` as above.
   - Code generation is monomorphized: Native and Wasm32 (dev / `--release`, per-package units and `.pionstub` generic bodies) call the concrete impl method directly.
-    `#verify` / `pionc extract-lean` passes the trait dictionary;
+    `pionc extract-lean` passes the trait dictionary;
     a static method is a dictionary field without a receiver (`seed : Result Self`, `weight : I64 → Result I64`) and an impl whose methods are all static still gets its target as `Self`.
   - Only static methods are path-call candidates and only methods whose first parameter is `self` or of type `Self` are method-call (`t.m(...)`) candidates, so a static `A::foo()` and a `B::foo(self : Self)` of two bounds (or two impls of a type) coexist: `T::foo()` / `Int::foo()` calls `A`'s, `v.foo()` calls `B`'s, and `E_AMBIGUOUS_TRAIT_METHOD` needs two static candidates.
   - `mut_global`: a mutable top-level `let` reached through `T::m` (per instantiation) or `Type::m` (including an impl declared by an imported package for a built-in or foreign type) is `E_NOT_SEND` across `spawn`, like a method call.
@@ -1037,7 +1033,7 @@ bench "bench name" {
     the `.pionsig` type line gets a ` #derive(Json, Show) #json(rename_all = ...) field=#json(...)` suffix), dependents re-expand them;
     which package provides the traits is part of a `pub` derived type's API but of no signature, so `.pionsig` ends with sorted `// @pion-derive-provider <Type>|<Json|Show|FromTree>=<package id>` lines (canonical package ids: an alias rename or an unrelated import leaves the `.pionsig` byte-identical, swapping the provider changes it and so invalidates dependents' `pionc check`;
     `parse_pionsig` skips them, and a package without `pub` `#derive(Json|Show|FromTree)` types has none);
-    `pionc fmt`, `lint`, `query defs` / `analyze`, `doc` and stubs see the declarations as written (`SourceFile.user_decls` hides the expansion, which is idempotent when `check --server` re-checks a file). Generated functions are never `#verify` (calling one from `#verify` code is `E_VERIFY_UNVERIFIED_CALLEE`) and `extract-lean` does not emit them.
+    `pionc fmt`, `lint`, `query defs` / `analyze`, `doc` and stubs see the declarations as written (`SourceFile.user_decls` hides the expansion, which is idempotent when `check --server` re-checks a file). `extract-lean` translates the generated functions like any other.
 - **Trait objects (`dyn Trait`)**: `dyn Trait` / `dyn pkg::Trait` is a type usable anywhere a type is (parameters, returns, locals, struct fields, `Array[dyn T]`, `Option[dyn T]`). A value of any type with an `impl Trait for Type` (structs, enums, `Int`, `String`, ...) converts to `dyn Trait` implicitly where that type is expected (`let d : dyn Describe = Dog::{ ... }`, arguments, returns, array literal elements, `push`, `Some(...)`) or explicitly with `expr as dyn Trait`;
   a type without the impl is `E_TRAIT_NOT_IMPLEMENTED` (with an `impl` skeleton edit). Method calls on a `dyn Trait` value dispatch dynamically and are type-checked against the trait's signatures.
   - **Object safety**: every method of the trait must take the receiver `self : Self` as its first parameter (a static `fn take(v : Self)` has none), must not mention `Self` in any other parameter and must not return `Self`;
@@ -1102,7 +1098,8 @@ bench "bench name" {
    `Char`) and unit enums without custom `impl Eq`, plus compile-time monomorphized composite value keys: tuples `(T0, ..., Tk)` (`2..6` fields) and immutable pure-scalar POD structs (`1..6` non-`mut` fields) without custom `impl Eq` whose fields are all from those hashable scalar types (mutable/heap-field keys and any type transitively carrying a custom built-in `impl Eq` are rejected with `E_MAP_KEY_TYPE`). Floating-point keys (`Double` and `Float`,
    both standalone and inside composite tuple/struct keys) normalize `-0.0` to `+0.0` (`0`) before hashing and compare with IEEE-754 equality (`ceqd`/`ceqs`),
    so `-0.0` and `+0.0` always hash to and hit the same slot identically on Native and Wasm32;
-   `NaN` keys never match, so each `set` inserts a new entry (`#verify` rejects `Map` keys containing `Double`/`Float`). Each concrete value-key `Map[K, V]` monomorphizes to a compact single-buffer SwissTable layout (`1 B` control fingerprint + naturally-packed key/value slots, e.g. `17 B/slot` for `Map[(Int, Int, Int), Int]`) with backward-shift deletion, zero key heap allocation when destructuring tuple/struct literals at call sites, zero-alloc `m.get(k).unwrap_or(d)` scalarization, and recursive `Mutex` freeze support.
+   `NaN` keys never match, so each `set` inserts a new entry.
+   Each concrete value-key `Map[K, V]` monomorphizes to a compact single-buffer SwissTable layout (`1 B` control fingerprint + naturally-packed key/value slots, e.g. `17 B/slot` for `Map[(Int, Int, Int), Int]`) with backward-shift deletion, zero key heap allocation when destructuring tuple/struct literals at call sites, zero-alloc `m.get(k).unwrap_or(d)` scalarization, and recursive `Mutex` freeze support.
 - Tuple destructuring & element indexing: `let (a, b) = expr` / `let (a, _, c) : (T1, T2, T3) = expr` (`_` ignores an element), and `t.0` / `t.1` tuple element access;
   tuple literals propagate element expected types (`(n, None)` as `(Node, Option[Node])` uses null-niche `0`).
   Tuple indices chain from left to right, so `t.0.1` means `(t.0).1`.
@@ -1138,7 +1135,7 @@ bench "bench name" {
     2. The iteration count is fixed to `init_len = arr.length()` sampled once at loop entry (elements pushed during the loop are not visited).
     3. Each iteration `i` (`0 <= i < init_len`) indexes the live entry object at index `i`: if the body shrinks `arr` below `init_len`, the next iteration's bounds check traps when `i >= live_len`;
        if the loop exits early via `break` or `return` before reading past `live_len`, no trap occurs.
-    4. `#verify` Pion-LLBC lowering (`compiler/src/core/llbc.pion`) hoists `nn = length(arr)` before `LSLoop` while keeping per-iteration `get` inside the loop, matching native/Wasm32 QBE lowering unconditionally for both place and non-place iterables.
+    4. The lowering to the IR of code generation (`compiler/src/core/llbc.pion`) hoists `nn = length(arr)` before `LSLoop` and keeps the per-iteration `get` inside the loop, for place and non-place iterables alike.
   - Error propagation: postfix `expr?` on `Result[T, E]` (enclosing function returns `Result[_, E2]`, applying a single-hop `#into` conversion when `E != E2`) and `Option[T]` (enclosing function returns `Option[_]`)
   - `match scrutinee { Pat [if guard_cond] => expr, ... }` (supports arbitrarily nested tuple, variant, literal, constant, and wildcard patterns such as `Some((a, b))`, `Ok((a, (b, c)))`, `(Some((a, b)), None)`, `Some((1, b))`, `MATCH`, `pkg::MATCH`;
     bare uppercase `NAME` and two-segment `pkg::NAME` without parentheses resolve as package-level constant patterns when not matching an enum variant — for `Option`/`Result` scrutinees variants always apply, for `enum` scrutinees variants take precedence over same-typed unit-enum constants, and for other concrete scrutinees constant patterns are allowed for `Int`/`Int64`/`UInt`/`UInt64`/`Byte`/`Int8`/`Char`/`Bool`/`String`/`StrView`/unit `enum` while `.NAME`, `NAME()`, `A::B::C`, `Double`/`Float`, `TParam` scrutinees, non-scalar constants, or undefined uppercase names fail closed with `E_TYPE_MISMATCH`;
@@ -1369,7 +1366,7 @@ bench "bench name" {
         This holds from the call on: `link(t, o)` with two new or outside objects is legal, and `t.m = v` after it is rejected.
         A guarded argument whose type can be kept by mutable top-level state the function uses is rejected too, also when that state is in another package, or is reached through a function value given to the call or through `==`, and also when the guarded value is stored in the argument only after the call (`keep(t); t.m = v`).
         So is a guarded argument that can take in an object which such state has: `fn fill(b : Bag) { b.m = CACHE.m }` with `fill(v)`.
-        A non-`Send` result counts as holding every argument it shares a non-`Send` type with, unless the call is proved to return a fresh value (the `E_VERIFY_ALIASING` rules, §3.4): then it holds none of them, so a copy made from fresh parts can be stored outside.
+        A non-`Send` result counts as holding every argument it shares a non-`Send` type with, unless the call is proved to return a fresh value (*Fresh values*, §3.4): then it holds none of them, so a copy made from fresh parts can be stored outside.
         When part of the guarded value is stored in the result of a named function, that function must not reach mutable top-level or `#thread_local` state that can hold a value of the result's type: `fn shared() -> Bag { CACHE }` with `shared().m = v` is rejected.
         The other way round, what a named function returns, leaves in an argument or passes to a closure may get into the guarded value (`v.a = shared()`) only if the function reaches no such state that has an object which can be in there, and for a function that it made, no such state at all.
         Neither is asked of a call that is proved to return a fresh value, about its result.
@@ -1440,7 +1437,7 @@ bench "bench name" {
     - **Known gap**: a package that does not use the handles, directly or through its dependencies, may move closures and `dyn Trait` values to another thread.
       If another package passes it a value that hides a handle (e.g. a closure capturing a `Weak` given to a helper that `spawn`s it), this is not detected, and using the handle there is a data race.
       The same holds for a top-level `let` whose closure or `dyn Trait` value hides a handle.
-    - `ImmArray[Weak[T]]` is legal and `!Send`. The handles are allowed in `#no_io` / `#render_thread` code (no IO, no lock) and forbidden in `#verify` (`E_VERIFY_UNSUPPORTED`). `==` is not defined on them;
+    - `ImmArray[Weak[T]]` is legal and `!Send`. The handles are allowed in `#no_io` / `#render_thread` code (no IO, no lock). `==` is not defined on them;
       `physical_equal` compares cells (two `downgrade()`s of one `Strong` are identical).
   - `Strong` and `Weak` are not reserved: a package that declares a struct or enum of that name, or imports a package under that alias, gets its own.
 - Contracts: `assert(cond : Bool[, msg : String][,])` (non-keyword, shadowable by user definitions including enum constructors;
@@ -1464,8 +1461,7 @@ bench "bench name" {
     `sqrt()` (`=d sqrt`), `cbrt()`, `pow(y)`, `exp()`, `ln()`, `sin()`, `cos()`, `tan()`, `atan2(x)`, `asin()`, `acos()`, `atan()` (all 0-byte runtime;
     direct C `libm` calls on Native and `pion_rt` imports on Wasm32). Built-in primitive methods take precedence over user `impl Trait for Primitive` methods of the same name.
   - Numeric ordering methods on all integer and floating-point types (`Int`, `Int8`, `Int64`, `UInt`, `UInt64`, `Byte`, `Float`, `Double`, 0-byte runtime, Native + Wasm32): `a.min(b) -> Self`, `a.max(b) -> Self`, `a.clamp(lo, hi) -> Self` (propagates `NaN` symmetrically on `Float`/`Double`), and `a.compare(b) -> Int` (overflow-free `-1`/`0`/`1` on integers;
-    total order on `Float`/`Double` where `-0.0` vs `+0.0` is `0`, `NaN.compare(NaN) == 0`, `NaN.compare(non_nan) == 1`, `non_nan.compare(NaN) == -1`;
-    only `Double::compare` is currently permitted inside `#verify`).
+    total order on `Float`/`Double` where `-0.0` vs `+0.0` is `0`, `NaN.compare(NaN) == 0`, `NaN.compare(non_nan) == 1`, `non_nan.compare(NaN) == -1`).
   - Bitwise methods on `Int`, `UInt`, `Int64`, `UInt64` (0-byte runtime;
     native hardware `ror` / `xor -1` / branchless SWAR (ARM64 `count_ones`: NEON `cnt`), Wasm32 native `rotr`/`xor -1`/`clz`/`ctz`/`popcnt`): `lnot() -> Self` (bitwise NOT, 0 args), `rotate_left(n : Int) -> Self` and `rotate_right(n : Int) -> Self` (wrapping `n` modulo bit width `W`, including negative `n`, matching §3.5), `leading_zeros() -> Int`, `trailing_zeros() -> Int`, `count_ones() -> Int` (`clz(0) = ctz(0) = W`, `popcnt(0) = 0`)
   - `Float` (IEEE-754 f32, QBE `s`, C ABI `float`, 0-byte runtime): `Float::from_double(Double)`, `Float::from_int(Int)`, `Float::from_bits(Int)`, and methods `to_double()`, `to_int()`, `to_int64()`, `to_bits()`, `reinterpret_as_int()`, `reinterpret_as_uint()`, `is_nan()` (`x != x`), `is_inf()` (`(bits & 0x7fffffff) == 0x7f800000`), `is_finite()` (`(bits & 0x7f800000) != 0x7f800000`), `abs()`, `sqrt()` (direct QBE `=s sqrt` / Wasm `f32.sqrt`), `cbrt()`, `pow(y)`, `exp()`, `ln()`, `sin()`, `cos()`, `tan()`, `atan2(x)`, `asin()`, `acos()`, `atan()`, `floor()`, `ceil()`, `round()`, `trunc()`, `to_string()`
@@ -1491,22 +1487,19 @@ bench "bench name" {
     non-constant literals perform a single allocation with zero extra copy), read-only indexing `xs[i]` (bounds-checked), `length()`, `is_empty()`, `contains(v)`, `index_of(v) -> Option[Int]`, `copy()` (O(1) RC retain returning the same immutable buffer), `to_array()` (independent mutable shallow copy via `pion_arr_copy`), `for [i,] x in xs`, and element-wise `==` / `!=` whenever `T` is value-comparable.
     All in-place mutation (`push`, `pop`, `remove`, `insert`, `set`, `clear`, `reverse`, `sort`, `swap`, `xs[i] = v`, `xs[i] += v`, `mut xs[i]`), writable `array_data_ptr(xs)` / `fixed_array_data_ptr(xs)`, and implicit conversion to/from `Array[T]` are compile-time errors.
     `ImmArray[T]` is `Send` iff `T : Send` (so `val struct` may hold `ImmArray[T]` when `T : Send`), and deep-freezes recursively on cross-thread transfer (`spawn`, `Channel::send`, `Mutex::new`/`set`).
-  - `arr.remove(i : Int) -> T`, `arr.insert(i : Int, v : T) -> Unit`, and `arr.index_of(v : T) -> Option[Int]` (compiler-emitted inline/on-demand helpers, `libpionrt.a +0 B`, Native == Wasm32 parity;
-    rejected in Lean 4 extraction with `E_EXTRACT_UNSUPPORTED`, along with `ImmArray::contains`): `remove(i)` checks `0 <= i < len` (`pion_panic_oob`), shifts `[i+1 .. len)` left by one slot with zero RC churn, decrements `len`, and returns the removed element;
+  - `arr.remove(i : Int) -> T`, `arr.insert(i : Int, v : T) -> Unit`, and `arr.index_of(v : T) -> Option[Int]` (compiler-emitted inline/on-demand helpers, `libpionrt.a +0 B`, Native == Wasm32 parity): `remove(i)` checks `0 <= i < len` (`pion_panic_oob`), shifts `[i+1 .. len)` left by one slot with zero RC churn, decrements `len`, and returns the removed element;
     `insert(i, v)` evaluates arguments left-to-right, checks `0 <= i <= len` (`pion_panic_oob` before mutating or freezing `v`), grows capacity as needed, deep-freezes `v` when `arr` is frozen, shifts `[i .. len)` right by one slot, and stores `v` at `i` (supports empty-array element-type inference `let a = []; a.insert(0, x)`);
     `index_of(v)` (also on `FixedArray[T]` and `ImmArray[T]`;
-    strictly 1 argument, rejected with `E_VERIFY_UNSUPPORTED` inside `#verify` for floating-point or custom `impl Eq` element types matching `contains`) requires value-comparable `T` (`eq_comparable`), uses `T`'s `==` (including custom `impl Eq`), and returns unboxed `Some(first_index)` or `None`.
+    strictly 1 argument) requires value-comparable `T` (`eq_comparable`), uses `T`'s `==` (including custom `impl Eq`), and returns unboxed `Some(first_index)` or `None`.
   - `arr.swap(i : Int, j : Int) -> Unit` on `Array[T]` and `FixedArray[T]`: inline bounds checks (`pion_panic_oob`) and an in-place exchange of the two elements' storage — two 64-bit data slots, two bytes for compact `Bool`/`Byte` arrays, or every 8-byte field slot of a flat POD struct element (`elem_stride` 16/24/32);
     both sides are loaded before either store, so `i == j` is a no-op (element ownership stays in the array: no RC traffic, 0 runtime bytes)
   - `arr.extend(other : Array[T]) -> Unit` on `Array[T]` (not `FixedArray[T]` / `ImmArray[T]`): appends all elements of `other` to `arr` in one capacity reservation + bulk `memcpy` (retaining and, when `arr` is frozen, deep-freezing object elements across generic, compact, and flat-struct layouts;
-    self-aliasing `a.extend(a)` is well-defined and doubles `a`;
-    in `#verify`, requires `Copy` element type and extracts to `Pion.Array.extend`)
+    self-aliasing `a.extend(a)` is well-defined and doubles `a`)
   - `Map::clear() -> Unit` (`pion_map_clear`)
   - `ignore(x : T) -> Unit` (releases non-borrowed heap value, 0-byte runtime)
   - `black_box[T](x : T) -> T` (built-in optimization barrier for benchmarks;
     shadowed by a user-defined `fn black_box` exactly like `physical_equal`;
-    exactly 1 positional argument, otherwise `E_ARITY_MISMATCH` / `E_TYPE_MISMATCH` for a named argument;
-    rejected in `#verify` with `E_VERIFY_UNSUPPORTED`):
+    exactly 1 positional argument, otherwise `E_ARITY_MISMATCH` / `E_TYPE_MISMATCH` for a named argument):
     - Native lowering: a call to one of four module-local (non-exported, so multi-package builds never collide and `libpionrt.a` gains 0 bytes) identity functions, one per QBE register class — `function w $__pion_bb_w(w %x)`, `l $__pion_bb_l`, `s $__pion_bb_s`, `d $__pion_bb_d` (each `@start ret %x`), emitted only when used.
       Floats stay in the float register bank.
       `Unit`/`Never` arguments are evaluated and yield `0` with no call;
@@ -1515,8 +1508,7 @@ bench "bench name" {
     - Wasm32 lowering: the `__pion_bb_{w,l,s,d}` helpers become an opaque store + load of the value through a reserved 8-byte sink slot in exported linear memory (`__pion_slab_ctl + 88`), which `wasm-opt -Oz` and V8 cannot dead-code-eliminate or constant-fold.
   - `physical_equal[T](a : T, b : T) -> Bool` (built-in, shadowed by any package-level function, extern function, function-typed top-level `let`, or callable function-typed local binding of the same name;
     non-callable bindings do not shadow calls, matching Pion's standard call resolution;
-    strictly 2 positional arguments, Native + Wasm32, 0-byte runtime;
-    forbidden in `#verify` / `extract-lean` with `E_VERIFY_UNSUPPORTED` / `E_EXTRACT_UNSUPPORTED`): evaluates `a` then `b` left-to-right (preserving side effects, including `Unit`, and releasing owned left temporaries on early exit in `b`) and compares representation identity:
+    strictly 2 positional arguments, Native + Wasm32, 0-byte runtime): evaluates `a` then `b` left-to-right (preserving side effects, including `Unit`, and releasing owned left temporaries on early exit in `b`) and compares representation identity:
     - Heap reference types (plain `struct`, `> 8 B` or RC-bearing `val struct`, boxed `enum`, `Array`, `FixedArray`, `ImmArray`, `Map`, `Bytes`, `StringBuilder`, `> 8 B` or RC-bearing tuples, closures, `Channel`, `Mutex`, `AtomicInt`, `dyn Trait`, boxed `Result`): compares underlying object pointer identity (`true` for aliases of the same allocation, `false` for distinct allocations;
       for non-`spawn` local closures that capture neither outer variables nor enclosing type parameters, each syntactic creation site is hoisted to a static immortal singleton, so repeated evaluations of the same creation site return `true` while distinct anonymous closure sites return `false`). For named function values with zero captured `%tp_*` flags (top-level functions, inherent static methods, `extern "C"` functions, and polymorphic generic instantiations), each compilation unit emits a deduplicated static immortal closure header (`PION_FLAG_NAMED_FN = 0x8000` -> `flags = 0x8003`) storing the canonical target function symbol at payload offset `+8` (for a capture-free value of a private generic, its one `$__pion_fnid_<symbol>` identity, as "Monomorphization limits" describes);
       `physical_equal` (for `TFn` and polymorphic `TParam`) compares pointers first and falls back to comparing the `+8` canonical target when both operands carry `PION_FLAG_NAMED_FN`,
@@ -1620,7 +1612,6 @@ bench "bench name" {
     non-numeric operands (including `String`, `Bool`, structs, enums, containers, `Unit`) are rejected with `E_TYPE_MISMATCH`.
   - `<<` and `>>` require an integer type (`Int`, `Int64`, `UInt`, `UInt64`, `Byte`, `Int8`) on the left, and as the count an `Int` or a value of the type on the left.
     The count is taken modulo 32 for `Int` and `UInt`, and modulo 64 for `Int64`, `UInt64`, `Byte` and `Int8`, on every target (`b << 8` is `0` for a `Byte`).
-    In `#verify` functions a count outside the type's width panics instead (§3.4).
     Other operands are rejected with `E_TYPE_MISMATCH`.
   - The index in `x[i]` is an `Int`, and in `m[k]` a key of the map `m`; another type is rejected with `E_TYPE_MISMATCH`.
   - Ordering operators `<`, `<=`, `>`, `>=` are defined only on numeric types, `Bool`, `Char`, `String`, `StrView`, and unboxed payload-less `enum`s (compared by variant tag, including across packages);
@@ -1638,7 +1629,7 @@ bench "bench name" {
     Otherwise it type-checks the whole package first and records the set;
     a hit still type-checks changed units before emitting their objects, and a package with a bodied C export always uses its whole-package source record instead.
     Because a unit that instantiates a generic carries that generic's body in its own object while `sigs_hash` holds no bodies, every unit object key of such a package also combines, under `sigs_hash` and beneath the entry and init-symbol tags, the ordered paths of its generic units with each one's generic-body digest.
-    The digest (`#generic-body v1 <digest>` row, recorded in the package summary) hashes the stub text of that file's generic functions and generic or generic-method `impl`s, bodies included, with the lines code generation writes from them (`panic`/`abort`/`assert`/`debug_assert`, default arguments, `#verify` arithmetic checks, generic function and method declarations and the closures inside them) and without the file path.
+    The digest (`#generic-body v1 <digest>` row, recorded in the package summary) hashes the stub text of that file's generic functions and generic or generic-method `impl`s, bodies included, with the lines code generation writes from them (`panic`/`abort`/`assert`/`debug_assert`, default arguments, generic function and method declarations and the closures inside them) and without the file path.
     Editing a generic body or moving such a line re-emits the package's units;
     editing non-generic code, even in a file that declares generics, re-emits only that unit;
     a package without generic bodies keeps its keys unchanged.
@@ -1668,7 +1659,7 @@ bench "bench name" {
   The file publishes no import, `pub use` or declaration, and it reports no later diagnostic of its own.
   The other files of its package are checked and report as usual (`docs/diagnostics.md`, "E_PARSE: nesting budget").
 
-### 3.4 Second-Class `mut` Parameters, `#into` Call-Site Conversions & `#verify`
+### 3.4 Second-Class `mut` Parameters & `#into` Call-Site Conversions
 
 **Opt-in single-hop `#into` conversions (`into` parameters & `?`).**
 - **Contextual `into` parameter modifier**: `into p : T`, `into w~ : T = def`, and `into opt? : T` opt that parameter into single-hop call-site conversion.
@@ -1702,22 +1693,18 @@ bench "bench name" {
 **`mut` parameters (all code).** A parameter written `mut p : T` (top-level `fn`s, methods, trait methods and `impl` methods; `mut self` included) is an in-out parameter:
 - It must be a plain positional parameter: `mut p~`, `mut p?`, `mut p : T = d`, `mut` on `extern "C" fn` parameters and on closure parameters are `E_PARSE`.
 - Inside the body `p` is a mutable binding: `p = v`, `p.f = v`, `p[i] = v`, and passing `mut p` down are allowed.
-  A closure may not capture a `mut` parameter (`E_TYPE_MISMATCH`;
-  `E_VERIFY_CLOSURE_CAPTURE` in `#verify` code).
+  A closure may not capture a `mut` parameter (`E_TYPE_MISMATCH`).
 - Call sites pass `mut <place>` where a place is `x`, `x.f1.f2`, `a[i]` or a combination, rooted at a `let mut` binding or a `mut` parameter;
   a field written through it must be a `mut` field;
   an index must be a simple expression (locals, literals, fields, arithmetic;
   no calls). A method whose receiver is `mut self` is called as `recv.m(...)` without `mut`, and `recv` must be such a place.
   Violations are `E_TYPE_MISMATCH`: an immutable root (with the `let` → `let mut` edit), a plain argument for a `mut` parameter (with a `mut ` insertion edit for identifiers), `mut` for a non-`mut` parameter, a non-place, an argument type that is not exactly the parameter type.
   `mut <place>` anywhere else (an expression, a builtin's argument) is `E_TYPE_MISMATCH` (or `E_PARSE` outside an argument list).
-- Aliasing (`E_VERIFY_ALIASING`, all code): within one call (receiver included), the place of a `mut` argument must not equal, contain or be contained in the place of any other argument (`f(mut a, mut a)`, `f(mut s, mut s.x)`, `f(mut s.x, s)`, `f(mut a[i], mut a[j])` are rejected;
+- Aliasing (`E_MUT_ALIASING`): within one call (receiver included), the place of a `mut` argument must not equal, contain or be contained in the place of any other argument (`f(mut a, mut a)`, `f(mut s, mut s.x)`, `f(mut s.x, s)`, `f(mut a[i], mut a[j])` are rejected;
   distinct fields `f(mut s.x, mut s.y)` are fine), and must not be rooted at a local read by another `mut` argument's index (`f(mut a[k], mut k)`).
-  Ordinary callers of `#verify` or `#verify_opaque` functions may pass an overlapping place by value to a Copy parameter, such as `f(mut n, n)` when the second parameter is `Int`.
-  This uses the resolved parameter type after generic instantiation and applies to positional and named arguments.
-  When an omitted `#verify` or `#verify_opaque` argument defaults to a place rooted at an earlier parameter, check overlap against the earlier argument's place.
-  A borrow through a value wrapper, branch result, or inline aggregate participates in the same check.
-  When ordinary code passes multiple non-Copy arguments, each pair involving a non-Copy mutable argument must have evidence of disjoint storage.
-  A fresh value or a unique local root can establish disjointness, including distinct projections of one unique root.
+  An argument without `mut` whose parameter is of a plain value type (no mutable storage in it, after generic instantiation) receives its value before the call and may overlap: `f(mut n, n)`.
+  The rule compares places, not the objects behind them: two names of one array may be passed, and each `mut` place is assigned its own final value.
+- *Fresh values*: the checks of unique ownership and of what goes into a `Mutex` (§1) ask whether the result of a call is fresh, that is, whether nothing outside it reaches its mutable storage.
   A struct literal (its `..base` included), a tuple, an array literal and an enum constructor, whether written `.V(..)`, `E::V(..)` or `pkg::E::V(..)`, are fresh when every part of them is.
   A call to a non-generic function or static method is fresh when every value it returns is built from fresh parts: constructors, new storage, other such calls, and locals that it moves into the result without keeping, passing on or reusing them.
   A parameter, a global, a captured variable, a pattern binding and a part that occurs twice are not fresh parts, and nothing is proved for a function that calls a closure or parameter named like a package function.
@@ -1726,10 +1713,8 @@ bench "bench name" {
   A generic function whose body only returns the payload of its first argument (`fn[T] ok(r : Result[T, E]) -> T { match r { Ok(v) => v; Err(_) => panic("..") } }`) returns a value as fresh as that argument.
   A built-in method that copies its receiver (such as `Bytes::slice` or `Array::copy`) returns new storage; a trait method of the same name on a type without that built-in does not count as one.
   A top-level `let` comes before an enum variant of the same name, so calling it does not count as a constructor.
-  What cannot be proved this way, the result of a closure or of a method with `self` included, is reported.
+  What cannot be proved this way, the result of a closure or of a method with `self` included, is not fresh.
   For the `pub` functions of a dependency the answer comes from the `// @pion-fresh` lines of its interface files (§6).
-  Evaluate all arguments before relying on a borrowed root's uniqueness.
-  Ordinary calls through a type parameter's trait bound require the same evidence for pairs that may share mutable storage.
 - A function with `mut` parameters cannot be used as a first-class value (`E_TYPE_MISMATCH`);
   a trait with `mut` parameters is not object-safe for `dyn` (call it through a generic bound);
   an `impl` method's `mut` markers must match its trait's (`E_TRAIT_METHOD_SIGNATURE`).
@@ -1789,45 +1774,17 @@ this ABI is part of `PION_COMPILER_ABI_REV` `pionc-v0.17`.
 - `move` is part of the interface: it is written to `.pionsig` / `.pionstub` and enters the interface hash, so adding or removing it re-checks importers.
 - **ABI**: none of its own. The argument is passed as any borrowed argument, the caller still releases its reference, and `Mutex::new` freezes the value in place.
 
-**`#verify`.** A `#verify` function / method (or every method of a `#verify impl`, or every function of a `[verify] enabled = true` package, §6;
-`#verify_opaque` opts out) is additionally checked by these rules;
-non-`#verify` code is unaffected.
-Types are classified as **Forbidden** (`World`, `Ptr`, `Scope`, `Channel`, `Mutex`, `AtomicInt`, `Strong`, `Weak`, `Float`, `dyn Trait`, `ImmArray[U]` where `U` is Forbidden or Unique, or anything containing them), **Unique** (`Array`, `FixedArray`, `Bytes`, `StringBuilder`, `Map`, structs with a `mut` field, generic parameters, and anything containing a Unique type) or **Copy** (everything else: integers, `Double` as an opaque 64-bit bit pattern, `Bool`, `Byte`, `Char`, `Unit`, `String`, `ImmArray[C]` of a Copy type `C`, immutable structs / enums / tuples / `Option` / `Result` of Copy types).
-- `E_VERIFY_UNSUPPORTED`: a Forbidden type in a parameter, the return type, a binding or an expression (reported once per type per function);
-  `physical_equal(...)`;
-  `black_box(...)` (a benchmarking barrier only;
-  `bench_loop` is likewise rejected by Lean extraction);
-  built-in `simd_*` bulk functions (`simd_fill_rgba8`, `simd_fill_rgba8_bytes`, etc.;
-  move into `#verify_opaque` helpers);
-  custom built-in `impl Eq` equality (`==`/`!=`, `.contains`, `#derive(Eq)` containers, generic forwarding, or `[T : Eq]` bounds reaching a custom `impl Eq` type, including cross-package;
-  payload-less enums with custom `impl Eq` do not emit default `BEq` instances in Lean 4);
-  floating-point `Double` literals / arithmetic / comparison operators (`==`/`!=`/`<`/`<=`/`>`/`>=`), `Map` keys containing `Double` or `Float` (including through generic instantiation), or non-bit-pattern methods on `Double` (only `Double::from_bits`, `.to_bits()`, `.reinterpret_as_uint64()`, `.reinterpret_as_int64()`, `.is_nan()`, `.is_inf()`, `.is_finite()`, `.compare(other)` with total-order semantics `NaN == NaN > +Inf > ... > +0.0 == -0.0 > ... > -Inf`, and `UInt64::reinterpret_as_double()` are allowed on `Double` in `#verify`);
-  or shallow-copying / aliasing builtins on `Unique` elements (`Array::make`, `FixedArray::make`, `FixedArray::fill`, `FixedArray::blit_to`, `Array::copy`, `Array::extend`, `FixedArray::copy` require a `Copy` element type;
-  `Map::copy` requires `Copy` key and value types;
-  `Map::get` requires a `Copy` value type).
-- `E_VERIFY_MOVE`: a Unique local is moved by `let y = x`, `y = x`, storage into a struct / enum / array / tuple literal or a storing builtin (`push`, `set`, `fill`, variant constructors), `Option::unwrap_or` / `Result::unwrap_or` on a `Unique` payload, `return` / tail position;
-  moving a path `x.f` / `x[i]` moves `x` (and moving out of a compound `Unique` `EField` / `EIndex` or non-place `match` / `is` scrutinee consumes its operand). Reading a moved binding is an error;
-  moves merge across `if` / `match` branches (moved on any non-diverging branch ⇒ moved after, and `match` arm guards carry their moves into later arms on fallthrough), short-circuit `&&` / `||` preserve pre-RHS moves, loop bodies propagate `continue` into C-style `for` step expressions and the next iteration and preserve both 0-iteration entry moves and `break` moves after the loop, and `x = new` revives `x`. `x.copy()` produces an owned copy for `Copy`-element containers.
-- `E_VERIFY_BORROW_ESCAPE`: a non-`mut` Unique parameter is a read-only borrow (calls with non-`mut` parameters never consume the argument): it may be read, indexed, passed on read-only and `.copy()`ed (for `Copy`-element containers), but not written (field / element assignment, mutating builtins such as `push` / `pop` / `set` / `swap` / `clear` / `sort` / `fill` / `blit_to` / `extend`) nor moved (bound by `let`, stored, returned, consumed by `unwrap_or` or a non-place `match` / `is` scrutinee). Mutating through a non-place receiver expression (such as `mk().push(1)` or `({ a }).push(1)`) is also rejected with `E_VERIFY_BORROW_ESCAPE`. Pattern and `for x in` bindings projected from a borrowed (or any place) Unique value are read-only too.
-  So are the names of an arm's pattern in the guard of that arm, whatever was matched: when the guard fails, the arms below take the same value apart again, in Lean as it was before the guard.
-- `E_VERIFY_MUT_ESCAPE`: a `mut` parameter (or a Unique binding projected from it) cannot be moved out (bound by `let`, stored, returned); use `.copy()`.
-- `E_VERIFY_CLOSURE_CAPTURE`: a closure may capture only immutable Copy bindings.
-- `E_VERIFY_ALIASING` (borrowed views): while `for x in r` iterates (any element type) or a `match` arm / `is` branch / `guard ... is` binding holds a Unique part of a place rooted at `r`, `r` is pinned: writing through it (field / element assignment, mutating builtins, `mut self` calls), rebinding it, passing it as `mut <place>` or moving it is an error until the loop body / arm / branch / enclosing block ends.
-- `E_VERIFY_UNVERIFIED_CALLEE`: `#verify` code may call `#verify` / `#verify_opaque` functions and methods, `extern "C"` functions, builtins, closures and trait-bound methods;
-  calling an unmarked user function is an error (the marks travel in `.pionsig` / `.pionstub`). Instantiating a generic callee's bound `T : Trait` with a concrete type from `#verify` code requires every method of that `impl` to be `#verify` / `#verify_opaque`.
-- Runtime arithmetic (only in `#verify` functions, so ordinary code keeps its codegen): integer `/` and `%` panic with `division by zero` when the divisor is 0 (including `Byte` and `Int8`), and signed `Int` / `Int64` / `Int8` `MIN / -1` and `MIN % -1` panic with `integer overflow in division`;
-  `<<` / `>>` panic with `shift amount out of range` unless `0 <= rhs < 8` (`Byte`, `Int8`) / `32` (`Int`, `UInt`) / `64` (`Int64`, `UInt64`), comparing the count at its own width (a 64-bit count is never truncated, so `1L << (1L << 32)` panics). Other integer arithmetic wraps (two's complement for signed, 8-bit unsigned wrapping for `Byte` arithmetic, negation, and compound assignments) in all code.
-
-**ResolvedInfo side tables** (on `TypeChecker`, recorded for expressions and calls inside `#verify` functions, for the Lean extractor): `expr_tys` (`span_key(expr span)` / pattern-binding span → type), `call_targets` (call span → `pkg::fn`, `pkg::Type::method`, `Trait::Type::method`, `builtin::...`, `closure::name`), `call_type_args` (generic instantiation), `call_arg_order` (resolved parameter slot → written argument index, `-1` for defaults / implicit `None`), next to `let_infer`, `closure_infer`, `dot_variant_resolve`;
+**ResolvedInfo side tables** (on `TypeChecker`): `expr_tys` (`span_key(expr span)` / pattern-binding span → type), `call_targets` (call span → `pkg::fn`, `pkg::Type::method`, `Trait::Type::method`, `builtin::...`, `closure::name`), `call_type_args` (generic instantiation), `call_arg_order` (resolved parameter slot → written argument index, `-1` for defaults / implicit `None`), next to `let_infer`, `closure_infer`, `dot_variant_resolve`;
 `mut_recv_calls` marks `mut self` calls for codegen.
 
 
-### 3.5 Lean 4 Extraction (`pionc extract-lean`, Pion-LLBC)
+### 3.5 Lean 4 Extraction (`pionc extract-lean`)
 
-`pionc extract-lean` (§5.5) translates the `#verify` closure of a checked workspace into Lean 4 on top of `Aeneas.Std` and the thin `PionLean` library (`lean/`, Lean `v4.36.0`, Aeneas `2e3d448828`). Ordinary compilation never runs it and gains no syntax for it.
+`pionc extract-lean` (§5.5) translates every function, method and constant of a checked program into Lean 4, on top of the `PionLean` library (`lean/`, Lean `v4.36.0`, Aeneas `2e3d448828`). There is no syntax for it: nothing is marked in the source, and code that type-checks is not restricted.
+Ordinary compilation never runs it.
 
 - **Heap semantics library** (`lean/PionLean/Sem.lean` and `lean/PionLean/Sem/`): an operational semantics of Pion with a heap, threads, external calls and callbacks, over Aeneas interaction trees, with an Iris program logic on top.
-  `pionc extract-lean --heap` translates to it (below); `lean/PionLean.lean` does not import it: a proof that needs it imports `PionLean.Sem`.
+  The output is written in it (below); `lean/PionLean.lean` does not import it: a proof about a program imports `PionLean.Sem` or `PionLean.Refine`.
   - `Value` holds the first-order heap values and the `Codec` between them and Lean types; `Lang` the steps of a program.
     A plain read or write takes two steps, so two threads racing on one cell can reach a stuck state; undefined behaviour is stuck, while a panic records `.abort` and is not.
   - `Logic` holds the partial and total weakest preconditions (`WP`, `TWP`) and their rules, `Tactics` the typed heap operations and the `pion_bind` / `pion_step` tactics.
@@ -1835,8 +1792,7 @@ Types are classified as **Forbidden** (`World`, `Ptr`, `Scope`, `Channel`, `Mute
   - Memory given to C is `expose`d for good (C may change it at any time from then on) or lent for one call (`lend`).
     What the model trusts about C is listed at the top of `Lang.lean`.
   - Examples, including programs that must not verify, are `tests/lean/proofs/Sem*.lean`; `CheckAxioms.lean` lists their theorems.
-- **Heap output** (`pionc extract-lean --heap`, `compiler/src/core/lean_sem.pion` and `lean_sem_types.pion`): every function, method and constant of the extracted packages and all they reach, whether or not it is marked `#verify`.
-  It will replace the output described in the rest of this section once the proofs in this repository have moved to it.
+- **Output** (`compiler/src/core/lean_sem.pion` and `lean_sem_types.pion`): every function, method and constant of the extracted packages and all they reach.
   - The input is the IR that code generation starts from, before any optimization; each function is one Lean definition in `PionM`, a `do` block that follows the source statement by statement.
     A generic function is one definition, with a parameter for each bound (also one that only an `impl Eq` for a part of what it compares asks for) and for each type compared with `==`;
     one for each type that it applies other operators to (`a + b` on a `T`), which are then steps;
@@ -1856,8 +1812,7 @@ Types are classified as **Forbidden** (`World`, `Ptr`, `Scope`, `Channel`, `Mute
   - `Array`, `FixedArray`, `Bytes`, `StringBuilder`, `Map`, `Mutex`, `Channel`, `AtomicInt`, an object with a `mut` field and a variable that a closure writes are heap cells; all else is a value.
     A container is one cell, so two threads that use different elements of one array at the same time race.
   - A function value is a name in the code table and what it captured; calls through one, calls between mutually recursive functions, `spawn` and callbacks from C go through that table.
-  - Outside `#verify` functions `/` and `%` by zero, and the overflow of `MIN / -1`, are undefined behaviour (the target decides), so a proof has to exclude them, and a shift takes its count modulo the width of the machine register.
-    In a `#verify` function they panic, as they do in the compiled program.
+  - `/` and `%` by zero, and the overflow of `MIN / -1`, are undefined behaviour (the target decides), so a proof has to exclude them, and a shift takes its count modulo the width of the machine register.
   - A thread has a number: a `Mutex` knows which thread holds it, and a `#thread_local` binding has one value for each.
     A function that C calls back while a call lasts runs on the thread of that call; an `#any_thread` function may run on any thread of C's.
   - The C function that `send_via` or `recv_via` calls may take values out of the channel, put any value of the type in, close it, and give any value of the type as the result;
@@ -1882,46 +1837,26 @@ Types are classified as **Forbidden** (`World`, `Ptr`, `Scope`, `Channel`, `Mute
   - Where two packages that do not import each other implement one trait for one type, a call or a trait object uses the implementation that its package sees.
   - `E_EXTRACT_UNSUPPORTED` names each function that has no translation and why, also one that only calls or uses such a function or type (`it needs ..`), and then nothing is written.
     These are the ones that give a bounded type parameter a type for which two packages of the program implement the trait, or make a trait object of such a type in a generic function.
-  - `scripts/test-lean.sh` checks that the compiler and `std` translate completely, that Lean accepts the output for `heap_cases`, `code` and `heap_forms` of `tests/lean/heap`,
-    and that every `c_*` function of the first two and of `tests/lean/diff/diff_cases` has the same result natively and in Lean.
-    For the latter `tests/lean/heap/exec.py` compiles the same generated code and library against a version of `PionM` that runs.
-- **Closure.** Every `#verify` function, method and `impl` method (non-`#verify_opaque`) of the extracted packages, plus everything they reach: called `#verify` functions (any package), `#verify impl` dictionaries passed for trait bounds, the structs / enums / traits / constants they mention, and called `#verify_opaque` / `extern "C"` functions (as axioms only).
-- **Pion-LLBC** (`compiler/src/core/llbc.pion`): a structured IR built from the AST and the ResolvedInfo side tables.
-  Pure expression trees (literals, variables, wrapping arithmetic, comparisons, field / tuple reads, constructors) and monadic steps (calls, `/ % << >>`, indexing, `?`, `mut` arguments) are separated in strict left-to-right order (a pure operand is copied when a later operand may write it);
-  `for` (C-style, `..` / `..<` / `..=` without computing `end + 1`, `for [i,] x in arr`), `while`, `guard`, `?`, compound assignment, named / default / optional arguments (`call_arg_order`), leading-dot variants, `..base`, tuple destructuring, `is` / `&&` conditions, literal patterns and match guards (falling through to later arms) are desugared into `if` / `match` / `loop` / `break` / `continue` / `return`. Every binding gets a function-unique name and a type;
-  struct / enum / trait names are globally qualified.
-- **Lean output per package `pkg`** (module root `Pkg`, `my_pkg` → `MyPkg`;
-  namespace `pkg`): `Pkg/Types.lean` (structs → `structure`, recursive structs / enums → `inductive` (mutually recursive SCCs in `mutual … end`;
-  a recursive struct gets `Name.f` accessors and `Name.set_f` updates), traits → `structure Trait (Self : Type _)` of methods, `#derive(Eq)` and payload-less enums → `deriving BEq` + `Pion.Eq` instance), `Pkg/Funs.lean` (constants, functions, `impl` dictionaries `Type.Insts.Trait`, in dependency order;
-  (mutually) recursive functions are `partial_fixpoint` in `mutual … end`), `Pkg/FunsExternal_Template.lean` (axioms of the external callees, rewritten on every run;
-  definitions that transitively call one are `noncomputable`, everything else stays executable with `#eval`) and `Pkg/FunsExternal.lean` (a copy of the template, written only when absent or still identical to the previously generated template, so a package builds out of the box and a user-edited file is never overwritten). Upstream packages are imported as `Dep.Types` / `Dep.Funs`. Lean keywords are `«»`-escaped;
-  user items named like names the generated code uses (`ok`, `loop`, `Result`, `Option`, …) get a trailing `_`. All emitted prelude references (`_root_.Aeneas.Std.*`, `_root_.Pion.*`, `_root_.Option.*`, `_root_.Bool.*`, `_root_.BEq`, `_root_.inferInstance`, …) and resolved global user items (`_root_.<pkg>.<name>`) are root-qualified so enclosing type namespaces, fields, constructors, or inherent methods cannot shadow them;
-  references to types or functions inside a currently-elaborating recursive `mutual` group use package-qualified `<pkg>.<name>` without `_root_.`.
-- **Types.** `Int` `Std.I32`, `Int64` `Std.I64`, `UInt` `Std.U32`, `UInt64` `Std.U64`, `Byte` `Std.U8`, `Int8` `Std.I8`, `Double` `Pion.Double` (64-bit bit-pattern wrapper), `Bool`, `Char`, `String`, `Unit`, `Option[T]` `Option T`, `Result[T, E]` `Pion.Res T E`, `Array[T]` `Pion.Array T`, `FixedArray[T]` `Pion.FixedArray T`, `ImmArray[T]` `Pion.ImmArray T`, `Bytes` `Pion.Bytes`, `ImmBytes` `Pion.ImmBytes`, `StringBuilder` `Pion.StringBuilder`, `Map[K, V]` `Pion.Map K V`, tuples `A × B × C`;
-  type parameters stay polymorphic (`{T : Type _}`), each bound `T : Tr` is an explicit dictionary parameter `(inst_T_Tr : Tr T)`, and a type parameter compared with `==` or used as a `Map` key gets `[Pion.Eq T]`.
-- **Functions.** `def f (a : A) … : Result R`;
-  with `mut` parameters the result is `R × B × C` (`B × C` when `R = Unit`, a single `B` for one) and every exit returns the final values of the `mut` parameters.
-  Mutable state is threaded functionally with fresh SSA names: `x = e` → `let x1 := e`, `s.f.g = e` → nested `{ s with f := { s.f with g := e } }`, `a[i] = e` → `Pion.Array.set`, and a `mut <place>` argument is read before the call and written back field by field afterwards (`mut s.x, mut s.y` update the same `s` in order). Integer `+ - * & | ^` and unary `-` are the wrapping `Pion.I32.add/sub/mul/band/bor/bxor/neg` (per scalar type);
-  `/ % << >>` are `Pion.I32.div/rem/shl/shr`, failing exactly like the native `#verify` checks (`divisionByZero`;
-  `integerOverflow` for `MIN / -1`, `MIN % -1` and a shift amount outside `[0, bits)`);
-  a shift of a non-`Int` left operand by an `Int` count is the mixed `Pion.I64/U32/U64.shl_i32/shr_i32`;
-  `lnot` and `rotate_left(n : Int)` / `rotate_right(n : Int)` on `Int`/`Int64`/`UInt`/`UInt64` are total pure helpers (`Pion.I32/I64/U32/U64.{lnot,rotate_left,rotate_right}`, rotating by `n` modulo bit-width via Lean's `BitVec.rotateLeft`/`BitVec.rotateRight`, matching QBE `ror` and Wasm32 `i32.rotr`/`i64.rotr` without trap checks);
-  `UInt64::mul_hi(other : UInt64) -> UInt64` is the total pure helper `Pion.U64.mul_hi` (`BitVec.ofNat 64 ((a.bv.toNat * b.bv.toNat) / (2 ^ 64))`, matching QBE `umulh` and Wasm32 32×32 lowering);
-  comparisons are `Bool` (`Prop` in `if` conditions);
-  `assert(c[, msg])` lowers to `if c then ... else Pion.panic` (evaluating `msg` only when `c` is `false`, shadowed by user `assert`), `debug_assert(c, …)` is `Pion.debugAssert c`, unreachable code `Pion.panic`.
-- **Control flow.** Each loop becomes `f_loopN.body` (`Result (ControlFlow σ σ)` over the loop-carried variables σ, or `ControlFlow σ (Sum R σ)` when it may `return`) and `f_loopN := loop (fun σ => f_loopN.body …) σ` (`Aeneas.Std.loop`);
-  other free variables are parameters.
-  An `if` / `match` whose other branches diverge, or that contains `break` / `continue`, takes the rest of the block into its branches;
-  one that updates outer variables returns them as a tuple (`Sum R σ` with an early `return`) that the rest of the block destructures;
-  one in tail position ends the function itself.
-  The generated `do` blocks use only the subset of Aeneas' `do` elaborator (no early `return`, every `if` has an `else`).
-- **Not extractable** (`E_EXTRACT_UNSUPPORTED`, nothing is written): closures and closure calls, string interpolation, `as`, builtins without a `PionLean` model (e.g. `Array::sort`, `String` methods other than `length`, integer bitop methods `leading_zeros`/`trailing_zeros`/`count_ones`), `Byte` and `Int8` shifts, trait dictionaries inside a recursion cycle.
-  (A loop of a recursive function is emitted as a directly recursive `partial_fixpoint` definition in the function's `mutual` block instead of through `Aeneas.Std.loop`.) `String` and `StringBuilder::to_string` assume valid UTF-8 byte sequences in `#verify` (matching Lean's `String`);
-  a string literal or pattern whose bytes are not valid UTF-8 (raw `\x80`..`\xFF` escapes) is not extractable.
+- **Models** (`lean/PionLean.lean`, `lean/PionLean/Refine.lean` and `lean/PionLean/Refine/`): a proof about a program can go through a model, a Lean function in the `Result` monad of Aeneas over plain values (`Pion.Array`, `Pion.Map`, `Pion.Bytes`, ... of `PionLean.Basic`), which knows no heap.
+  - `Triple Γ m H Q` says that `m`, run alone on the cells `H`, is never stuck, and that `Q b H'` holds when it returns `b` with the cells `H'`.
+    `Refines Γ H r m (Ok W S H)` is the triple whose result is related to the value that the model `r` returned: only cells of `W` were written, and the result is made of cells of `S` and new ones.
+    `H.rep F x a` relates a value `x` of the model to the address `a` of what holds it in `H`, in the cells `F`.
+    The representation of each type says which parts must lie in disjoint cells: the fields of an object and of a tuple that hold cells do, the elements of an array need not.
+    Arguments that the function changes, or whose cells its result may keep, are disjoint from the others where the theorem says so (`F.Disj G`), and arguments that are only read may share cells.
+    A model cannot tell that two of its values are one object, so a call that breaks such a premise is outside of what the theorem says.
+  - The tactic `prefine` proves such a statement by following the program and the model statement by statement: a loop is matched with the loop of the model, and a call with the theorem `<f>.ref` of the function called.
+    What it cannot decide it leaves to extensible tactics: `peq` (two values are equal), `pcond` (two conditions are), `pdiv` (a divisor is not zero and no quotient overflows).
+  - `Refines.spec` carries a contract of the model over to the program.
+  - Both are statements of partial correctness: a panic and a run without end are allowed, also where the model has none.
+    That a program returns is proved with the total weakest precondition (`TWP`, for example `Px.soundk.second_or.total` in `tests/soundness/lean/Spec.lean`).
+  - A model is part of the proof, kept by hand and never regenerated: `tests/lean/models` holds those of the programs proved here, `tests/lean/proofs/<Name>Refine.lean` the refinements and `<Name>Program.lean` the theorems about the programs.
+- **Gate.** `scripts/test-lean.sh` checks that the compiler and `std` translate completely, that Lean accepts the output for the packages of `tests/lean/extract-pkgs.txt` and the proofs about it without `sorry`,
+  and that every `c_*` function of the packages of its `run` lines has the same result natively and in Lean.
+  For the latter `tests/lean/heap/exec.py` compiles the same generated code and library against a version of `PionM` that runs.
 
 ### 3.6 Verified QBE Translation Validation (`tools/qbe_tv`, `tools/qbe_tv_cli`)
 
-`tools/qbe_tv` (`[verify] enabled = true`, extracted to Lean as `QbeTv`) checks that a QBE function after the SSA optimisations refines the function before them;
+`tools/qbe_tv` (extracted to Lean as `Px.QbeTv`) checks that a QBE function after the SSA optimisations refines the function before them;
 `tools/qbe_tv_cli` (`qbe-tv`) is the untrusted text front end.
 
 - **Subset.** `ir.pion`: integer `w` / `l` values (a `w` value is kept zero-extended), `par`, unary / binary operators with `vendor/qbe/fold.c` semantics (`div` / `udiv` / `rem` / `urem` trap on 0 and on `MIN / -1`), selects (`Inst.Sel`: `sel0 c` and each `sel1 t, e` after it, `t` when the `w` value `c` is not 0, else `e`), loads / stores of 1 / 2 / 4 / 8 bytes, calls, `alloc`, phis, `jmp` / `jnz` / `ret` / `hlt`.
@@ -1957,13 +1892,14 @@ Types are classified as **Forbidden** (`World`, `Ptr`, `Scope`, `Channel`, `Mute
   `mem.c` promoting an l-class `loadsw`/`loaduw` of a 4-byte slot to a copy instead of an extension (and not promoting one of an `s` store),
   `copy.c` `copyref` replacing `=l cnew %w, 0` by the narrower `w` temp, and B13 `phicopyref` replacing an `l` 0/1 phi by the `w` `jnz` argument) give exact results through text assembly and `--obj`,
   and their trace validates (except B10/B11c/B11d, whose slot rewrites precede the first traced snapshot or use class `s`). `tests/e2e/p100_qbe_soundness` adds the pure-Pion B7 reproducer (dev,
-  `--release`, Wasm32). `scripts/test-lean.sh` extracts `tools/qbe_tv`, builds `QbeTv` and checks the proofs about it: `tests/lean/proofs/QbeTvSem.lean` (exact 32 / 64-bit operator semantics,
+  `--release`, Wasm32). `scripts/test-lean.sh` extracts `tools/qbe_tv`, builds `Px.QbeTv` and checks the proofs about it and its model `tests/lean/models/QbeTv.lean`: `tests/lean/proofs/QbeTvSem.lean` (exact 32 / 64-bit operator semantics,
   QBE function semantics, the value-graph denotation, `vg_intern` / `check_vg_dag` / `vid_mentions_blk`), `QbeTvCanon.lean` (soundness of `fits_bits` and of every `canon.pion` rewrite,
   over any graph `check_vg_dag` accepts), `QbeTvInst.lean` (`vg_canon_bin_inst` and `vg_canon_sel`) and `QbeTvProofs.lean`.
-- **Proof (end to end).** `validate_fn_sound` (and `verify_cert_sound` for any `Cert`) is proved with zero `sorry` / `admit` / `bv_decide` / `native_decide`, and `#print axioms` of it and of every other theorem in `tests/lean/proofs/CheckAxioms.lean` shows only `propext`, `Classical.choice` and `Quot.sound`:
+- **Proof (end to end).** Of the model: `validate_fn_sound` (and `verify_cert_sound` for any `Cert`) is proved with zero `sorry` / `admit` / `bv_decide` / `native_decide`, and `#print axioms` of it and of every other theorem in `tests/lean/proofs/CheckAxioms.lean` shows only `propext`, `Classical.choice` and `Quot.sound`:
   `validate_fn src tgt = ok true → evalFunc src oracle args w0 fuel = some res → ∃ fuel', evalFunc tgt oracle args w0 fuel' = some res`, for every world type, world oracle, argument list, initial world and fuel.
   The layers: `QbeTvFacts.lean` (`wf_code`: blocks, an entry block without phis, successors in range and every instruction destination in `[0, ntemps)` (code 16 otherwise);
   `build_info`, `check_facts`, `check_avail`), `QbeTvReplay.lean` (`check_src_defs` / `check_tgt_defs`, the phi definitions: fold, sole predecessor, select, equal arguments), `QbeTvChain.lean` (the facts carried along a pair: `chain_enter`, `edge_cf_set`, `entry_ok`), `QbeTvSim.lean` (the source run against a look-ahead symbolic environment fixed on each block entry), `QbeTvChecks.lean` (views, `match_effect_c`, the skips, `head_ok` / `edge_ok` / `next_ok`, `check_end`, trivial blocks), `QbeTvTgt.lean` (the target invariant and its stability while the source moves inside a pair) and `QbeTvProofs.lean` (one replay step and the replay loop, induction on the source fuel over the pairs, the decomposition of `cert_fail_code = 0`).
+  Of the program: `QbeTvRefine.lean` and `QbeTvRefine/` prove that every function of `tools/qbe_tv` refines its model, and `QbeTvProgram.lean` that `Px.QbeTv.validate_fn` accepts only when the target refines the source as above (`validate_fn_program`).
 
 ### 3.7 QBE Backend Contract Check (K1) and the Lean Inputs Lock
 
@@ -1995,11 +1931,10 @@ Types are classified as **Forbidden** (`World`, `Ptr`, `Scope`, `Channel`, `Mute
 - **Where it runs.** `tests/qbe_contract/run.sh <qbe>` (both parts, under a second, no `pionc`) runs in `test-linux.sh` after the QBE smoke test.
   CI sets `PION_QBE_CHECK=1` for the Linux x86_64 and arm64 bootstraps, the Linux E2E and the Windows x86_64 and arm64 bootstraps; macOS jobs do not run it.
   When `vendor/qbe/` changes (`scripts/ci-changes.py`, output `qbe_changed`), the Linux x86_64 bootstrap also runs `qbe -K -t arm64_apple` over the whole compiler's SSA (`PION_QBE_CROSS_CHECK=1`).
-- **Lean inputs lock.** `scripts/lean-lock.sh <pionc>` runs `pionc extract-lean` for the packages of `tests/lean/extract-pkgs.txt` into a temporary directory and `tests/lean/heap/extract.sh`, and hashes, by relative path and content,
-  every file they write together with `lean/PionLean.lean`, `lean/PionLean/**`, `lean/lakefile.lean`, `lean/lean-toolchain`, `lean/lake-manifest.json`, `tests/lean/**/*.lean`,
-  `tests/lean/extract-pkgs.txt`, `pion.toml` and `src/**` of the differential runners and negative extraction packages (`tests/lean/diff/native_runner`, `tests/lean/pr3_soundness/native_runner`,
-  `tests/lean/pr3_soundness/neg_sb_write_char`, `tests/lean/pr3_soundness/neg_raw_byte`), the borrow certificate case generator `tests/lean/borrow_cert/gen_cases.py` with its templates `native_cases.pion.in` and `Eval.lean.in`, the scripts of `tests/lean/heap`,
-  `tests/soundness/verify/**` (the base kernels and `Spec.lean`), `tests/soundness/run_mutations.sh`, `tests/soundness/mutations.py`,
+- **Lean inputs lock.** `scripts/lean-lock.sh <pionc>` runs `tests/lean/heap/extract.sh`, which translates the packages of `tests/lean/extract-pkgs.txt` into a temporary directory, and hashes, by relative path and content,
+  every file written together with `lean/PionLean.lean`, `lean/PionLean/**`, `lean/lakefile.lean`, `lean/lean-toolchain`, `lean/lake-manifest.json`, `tests/lean/**/*.lean`,
+  `tests/lean/extract-pkgs.txt`, the scripts of `tests/lean/heap`, the borrow certificate case generator `tests/lean/borrow_cert/gen_cases.py` with its template `native_cases.pion.in`,
+  `tests/soundness/lean/**` (the base kernels and `Spec.lean`), `tests/soundness/run_mutations.sh`, `tests/soundness/mutations.py`,
   and `scripts/test-lean.sh` (its `AENEAS_REV`).
   `test-linux.sh` fails unless the fingerprint matches `tests/lean/inputs.lock` and the lock has `status verified`.
   `--update` rewrites the lock with `status pending`.
@@ -2480,7 +2415,7 @@ A runtime built as one object (`pionc`'s MSVC runtime object) compiles them into
   `n == 0` touches no memory (null pointers allowed);
   `n < 0` calls `pion_panic_oob(n, 0)` before any access (Wasm32 also for `n > 2^30 - 1`, which no 32-bit memory can hold). Results equal the forward element-by-element loop `i = 0 .. n - 1` under any aliasing: inputs may overlap each other (e.g. `l == r`) and `dst` may equal any input (`dst == base` computes from the old lane values);
   when `dst` partially overlaps an input (`dst != p` and `|dst - p| < 4n`) every backend runs the forward scalar loop instead of the vector path.
-  Raw `Ptr` arguments are not bounds-checked (`array_data_ptr` / `fixed_array_data_ptr` caller responsibilities apply). Rejected in `#verify` (`E_VERIFY_UNSUPPORTED`).
+  Raw `Ptr` arguments are not bounds-checked (`array_data_ptr` / `fixed_array_data_ptr` caller responsibilities apply).
 **Streaming IEEE CRC-32** (reflected polynomial `0xEDB88320U`, as in zlib):
 - `simd_crc32_ieee_bytes(crc : UInt, b : Bytes, start : Int, end : Int) -> UInt` also accepts `ImmBytes`.
 - `simd_crc32_ieee_imm_bytes(crc : UInt, b : ImmBytes, start : Int, end : Int) -> UInt` shares the same read-only, non-escaping ABI (`pion_simd_crc32_ieee_bytes`).
@@ -2544,7 +2479,6 @@ A runtime built as one object (`pionc`'s MSVC runtime object) compiles them into
   a null needle `pion_panic_oob(0, 0)`).
   The comparisons check the range of `a` in this way, then that of `b`, before reading either, and `simd_find_range_bytes` the range of `hay`, then that of `needle`.
   The `Bytes` search forms also accept `ImmBytes` arguments (haystack and needle).
-  Rejected in `#verify` (`E_VERIFY_UNSUPPORTED`).
 - Inline zero-runtime-byte readers: `b.read_i8(off : Int) -> Int8` (bounds-checked `loadsb`) and `b.read_f32_le(off : Int) -> Float` (overflow-safe `len >= 4 && off <=u len - 4` bounds-checked little-endian IEEE-754 `loads`)
 - `void*   pion_bytes_to_str(void *b);` (`b.to_string() -> String`)
 
@@ -2939,7 +2873,6 @@ Process `argv`, `env_get`, and subprocesses (`CreateProcessW` for `proc_exec*`;
 - Inline float pointer access (inline QBE IR, 0 runtime bytes): `ptr_read_f64(p : Ptr, off : Int64) -> Double`, `ptr_write_f64(p : Ptr, off : Int64, v : Double) -> Unit`, `ptr_read_f32(p : Ptr, off : Int64) -> Double` (`=s loads` + `exts`), `ptr_write_f32(p : Ptr, off : Int64, v : Double) -> Unit` (`truncd` + `stores`), and the exact single-precision `ptr_read_float(p : Ptr, off : Int64) -> Float` / `ptr_write_float(p : Ptr, off : Int64, v : Float) -> Unit` (a bare `=s loads` / `stores` with no `Double` round trip: the value stays in an FP register — x86_64 `movss`, ARM64 `ldr`/`str s<n>`, Wasm32 `f32.load`/`f32.store` — and every bit pattern, including NaN payloads, round-trips exactly).
   All six reject wrong arity (`E_ARITY_MISMATCH`), named arguments, and non-`Ptr` / non-`Int64` / wrong-precision operands (`E_TYPE_MISMATCH`;
   `Double` values need an explicit `.to_float()` for `ptr_write_float`);
-  `Ptr`, `Float` and `Double` arithmetic stay rejected in `#verify`.
 - Direct libm math builtins (inline QBE calls to `$cbrt`, `$tan`, `$asin`, `$acos`, `$atan`, `$atan2`, `$exp`, `$log`, `$round`, `$trunc`, 0 runtime bytes): `math_cbrt`, `math_tan`, `math_asin`, `math_acos`, `math_atan`, `math_atan2(y, x)`, `math_exp`, `math_log`, `math_round`, `math_trunc`.
 - `StringBuilder::write_byte(b : Byte) -> Unit` (calls `$pion_strbuf_push_byte`), `StringBuilder::write_double(d : Double) -> Unit` (calls `$pion_strbuf_push_double`), and `StringBuilder::write_bytes(bs : Bytes | ImmBytes) -> Unit` (calls `$pion_strbuf_push_buf`, one bulk copy).
 - `void*   pion_ptr_alloc(int64_t bytes);` (`ptr_alloc(bytes : Int64) -> Ptr`, zeroed; FFI boundary, always uses libc `calloc` regardless of `PION_RT_*` overrides)
@@ -3221,7 +3154,8 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
   - `E_MISSING_TYPE` (`"machine"`) — inserts the inferred return type (`-> T`), or the type of a generic function used as a value where the function around has type parameters of the same names, with a short form written out (`f~` as `f=f as (T) -> T`, a field `f` as `f: f as (T) -> T`) (no edit for an uninferable empty `let` collection: the fix-it names the annotation to add).
   - `E_TYPE_MISMATCH` "cannot assign to immutable variable" (`"machine"`) — `let x` → `let mut x` at the declaration (also for an immutable root passed as `mut <place>`);
     a plain identifier passed to a `mut` parameter gets a `mut ` insertion (`"machine"`).
-  - `E_VERIFY_UNSUPPORTED`, `E_VERIFY_MOVE`, `E_VERIFY_BORROW_ESCAPE`, `E_VERIFY_MUT_ESCAPE`, `E_VERIFY_ALIASING`, `E_VERIFY_CLOSURE_CAPTURE`, `E_VERIFY_UNVERIFIED_CALLEE` — `mut` / `#verify` rules of §3.4 (fix-its, no `edits`).
+  - `E_MUT_ALIASING` — `mut` arguments that overlap (§3.4; fix-it, no `edits`).
+  - `E_VERIFY_REMOVED` (`"machine"`) — `#verify`, `#verify_opaque`, `#verify impl` and `#![verify]` were removed: the edit deletes the attribute.
   - `E_BENCH_LOOP_CONTEXT`, `E_BENCH_LOOP_DUPLICATE`, `E_BENCH_LOOP_CONTROL_FLOW` — `bench` / `bench_loop` rules of §3.2 (fix-its, no `edits`).
   - `E_TEST_PARAMS` (`"maybe"`) — a `test` / `bench` parameter list other than one `World` parameter (§3.2); the edit rewrites the list to `(<name> : World) `.
   - `E_DERIVE_UNKNOWN` — an unknown `#derive` name: `"maybe"` writing the derive name another most likely means (§3.2 **Attributes fail closed**);
@@ -3233,7 +3167,7 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
     - `E_HABIT_ANGLE_GENERICS` — `<T>` generics in `fn`/`struct`/`enum` type parameter lists or type arguments (`Vec<Int>`, `Option<Int>`);
       attaches `"machine"` edits replacing `<...>` with `[...]` on clear single-line forms.
     - `E_HABIT_RUST_REF` — Rust-style `&mut x` (`"machine"` edit → `mut x`), `&x` (`"maybe"` edit → `x`), or `&T`/`&mut T` in type position.
-    - `E_HABIT_RUST_ATTR` — unsupported Rust-style `#[...]` attributes (while keeping `#derive(Eq)`/`#[derive(...)]`, `#no_io`/`#[no_io]`, `#render_thread`/`#[render_thread]`, `#any_thread`/`#[any_thread]`, `#verify`/`#[verify]`/`#![verify]`, `#verify_opaque`/`#[verify_opaque]`, `#thread_local`/`#[thread_local]`, and the file-level `#![no_io]`/`#![render_thread]`).
+    - `E_HABIT_RUST_ATTR` — unsupported Rust-style `#[...]` attributes (while keeping `#derive(Eq)`/`#[derive(...)]`, `#no_io`/`#[no_io]`, `#render_thread`/`#[render_thread]`, `#any_thread`/`#[any_thread]`, `#thread_local`/`#[thread_local]`, and the file-level `#![no_io]`/`#![render_thread]`).
     - `E_HABIT_JS_CONST` — `const x = ...` at top level or statement position (`"machine"` edit `const` → `let`).
     - `E_HABIT_JS_FUNCTION` — `function foo(...)` or `function(...) { ... }` (`"machine"` edit `function` → `fn`).
     - `E_HABIT_STRICT_EQ` — `===` / `!==` (`"machine"` edit → `==` / `!=`).
@@ -3689,26 +3623,20 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
 - Not to be confused with `pionc docs` (§5.11), the built-in language quick reference.
 
 
-### 5.5 `pionc extract-lean --out <dir> [--heap] [--pkg <name>]... [--locked] [--offline] [--json] [<path>]`
+### 5.5 `pionc extract-lean --out <dir> [--pkg <name>]... [--locked] [--offline] [--json] [<path>]`
 - `<path>`: a file, a package directory or a workspace root (default `.` when it has `pion.toml` / `src/`);
   `--out` is required (exit 1 otherwise).
   `--pkg <name>` (`--pkg=<name>`, `--package`, `-p`) may be repeated (preserving order and deduplicating identical names;
-  an empty value such as `--pkg=` exits 1) to extract the union of those packages' `#verify` closures (and the items of their transitive dependencies they reach) in a single process.
+  an empty value such as `--pkg=` exits 1) to extract the union of those packages (and the items of their transitive dependencies they reach) in a single process.
   When `<path>` is a workspace root and every requested `--pkg` uniquely matches a local workspace member (by canonical ID or declared name), only those members and their union transitive dependency closure are loaded (unrelated workspace members and their git dependencies are not fetched, while existing `pion.lock` entries for other members are preserved).
   `--locked` and `--offline` follow standard workspace lockfile/network rules.
-- The sources are fully type-checked, including the `#verify` rules (§3.4);
+- The sources are fully type-checked;
   any diagnostic — or an `E_EXTRACT_UNSUPPORTED` construct (§3.5) — is printed (`check --json` format with `--json`, `file:line:col: CODE: message` otherwise), nothing is written, and the exit code is 1.
-- Successful extractions (zero diagnostics) are cached in `$PION_CACHE_DIR/lean/<key>.lcache` (indexed as `lean:<key>`, subject to standard CAS pinning, LRU eviction, `pionc cache stats`/`clear`/`pack-ci`, and `$PION_CACHE_SALT`), keyed by the SHA-256 of the format version, the compiler's semantic fingerprint (`drv_compute_self_fp`), and the ordered selected package closure (`lean_name`, root-extraction flag, dependency aliases/mappings, and ordered `(rel_path, sha256(source))` pairs;
-  single-file/directory targets are cached by `pkg_name` and ordered `(path, sha256(source))` pairs).
-  A cache hit skips parsing, type-checking, LLBC lowering, and Lean emission, verifies the trailing payload SHA-256 (silently failing open to full recomputation on any corruption), and runs the identical disk-writing (`FunsExternal.lean` protection included) and stdout / `--json` reporting path.
-- Writes `<dir>/<Pkg>/{Types,Funs,FunsExternal_Template}.lean` (and `FunsExternal.lean` when absent or unmodified since the last extraction) for every package with something in the closure, upstream first;
-  build them with a Lake library per package next to `lean/` (`scripts/test-lean.sh`).
-  Packages whose `lean_module_name` is unique within the extracted subgraph keep their clean declared module name (e.g. `Vlib`), while colliding Lean module names (e.g. two distinct `json` sources or `my_pkg` vs `my__pkg`) are disambiguated using their canonical package ID.
-- JSON output: `{"ok":true,"out":"<dir>","packages":[{"name":"vlib","lean_mod":"Vlib","files":["Vlib/Types.lean",...],"types":N,"funs":N,"externals":["opaque_len",...]}]}` (`types`: structs + enums + traits;
-  `funs`: functions + constants + trait dictionaries).
-- `--heap` writes the heap output of §3.5 instead: `<dir>/Pt/<Pkg>.lean`, `<dir>/Px/<Pkg>/M<n>.lean` and `<dir>/Px/<Pkg>.lean` for every extracted package and those it reaches, upstream first.
-  It is not cached.
-  JSON output: `{"ok":true,"out":"<dir>","packages":[{"name":"vlib","items":N},...]}` (`items`: functions, function bodies of closures and constants).
+- Writes `<dir>/Pt/<Pkg>.lean`, `<dir>/Px/<Pkg>/M<n>.lean` and `<dir>/Px/<Pkg>.lean` (§3.5) for every extracted package and those it reaches, upstream first;
+  build them as Lake libraries `Pt` and `Px` next to `lean/` (`scripts/test-lean.sh`).
+  Packages whose Lean module name is unique within the extracted subgraph keep their declared name (e.g. `Vlib`), while colliding ones (e.g. two distinct `json` sources or `my_pkg` vs `my__pkg`) are told apart by their canonical package ID.
+- JSON output: `{"ok":true,"out":"<dir>","packages":[{"name":"vlib","items":N},...]}` (`items`: functions, function bodies of closures and constants).
+- Nothing is cached: every run translates again.
 
 ### 5.6 `pionc lint [--fix [--wrap-unsafe]] [--rule <code>]... [--locked] [--offline] [--target <target>] [--workspace] [--json] [input1 ...]`
 - Built-in independent linter enforcing 20 mandatory, zero-configuration `L_*` rules (no `pion.toml` `[lint]` toggles, no `--disable`/`--allow`/`--max-*` flags, no inline `#allow(...)` suppressions), plus 1 explicit opt-in rule enabled via repeatable `--rule <code>` / `--rule=<code>` (passing an unknown, empty, or missing rule code fails with exit `1`).
@@ -3728,7 +3656,7 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
     When a selected package itself declares non-empty `[targets]` rules, `L_IMPLICIT_IMPORT` and `L_UNUSED_IMPORT` retain their diagnostics and `fixit` hints with no `"machine"` edits.
     When only dependencies declare `[targets]` rules, non-derive import `"machine"` edits remain enabled, while in files containing `#derive(...)` any dependency (including transitive dependencies) whose inactive `[targets]` files may conditionally supply `Show`, `WriteJson` or `FromJson` suppresses non-duplicate import deletion and insertion `"machine"` edits.
     When a selected package (or any transitive dependency it loads) declares non-empty `[targets]` rules, `L_UNUSED_MUT` conservatively treats any `let mut` binding used as a method-call receiver as needing mutability so single-target `--fix` never breaks another target's `mut self` receivers.
-  - Physical line counts (`L_FILE_TOO_LONG`) and `--fix` edit offsets are always computed against the original on-disk file text (never counting `#![verify]` / `#![no_io]` injected by `[verify]` / `[no_io] enabled = true`).
+  - Physical line counts (`L_FILE_TOO_LONG`) and `--fix` edit offsets are always computed against the original on-disk file text (never counting `#![no_io]` injected by `[no_io] enabled = true`).
 - **Output & exit code**:
   - Default / `--json`: `{"ok":bool,"diagnostics":[...][,"warnings":[...]]}` (`warnings` as in §5.1;
     diagnostics sorted deterministically by `(file, line, col, code, message)` and deduplicated;
@@ -3844,7 +3772,7 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
 It cannot be combined with `--rule`.
 Where an operation encloses another unguarded operation, a single unsafe block wraps the enclosing call or expression.
 Unparenthesized control-flow heads receive parentheses around the new block.
-Function-value conversions, function signatures, `#![forbid_unsafe]` files and `#verify` bodies are left for manual migration.
+Function-value conversions, function signatures and `#![forbid_unsafe]` files are left for manual migration.
 
 Unlike plain `--fix`, it goes on past errors it cannot fix.
 Every site that can be wrapped is wrapped, also in a file, package or dependency graph with other errors.
@@ -3870,7 +3798,7 @@ Resolution uses the requested target and reads the lockfile without updating it.
 JSON success output is `{"ok":true,"packages":[...]}`.
 Each package has `name`, `status`, and a `files` array.
 For a manifest package, `name` is the declared package name.
-Packages and files report `forbid_unsafe`, `unsafe_check`, `unsafe_fns`, `unsafe_blocks`, `unguarded_ops`, `extern_decls`, and `verify_opaque_fns`.
+Packages and files report `forbid_unsafe`, `unsafe_check`, `unsafe_fns`, `unsafe_blocks`, `unguarded_ops`, and `extern_decls`.
 A package's `forbid_unsafe` is true when all included files forbid unsafe, and `unsafe_check` is `mixed` when file policies differ.
 Each unguarded operation has `kind`, `file`, `line`, `col`, and `symbol`.
 Package and file reports also include `guarded_ops` and `extern_items`.
@@ -3908,7 +3836,7 @@ Its diagnostics are therefore not all the work there is: fix the sources and aud
   - A check request whose options (`include_tests`, `include_types`, `filter_files`) and active files with their sources equal those of the last answered request, or of the last clean full check, reuses that check's type-checker answer and `types` (the last eight answers are kept);
     its compile-time builtin calls (`include_str`, `include_bytes`, …) are resolved again, reading their files now.
   - Without `include_types`, a request with the active file set of one of the last three full checks that reported nothing, whose changed files parse cleanly and differ from that check's sources only in the bodies of non-generic functions, checks only the changed files (Pass 3 of those files and of every generic declaration, `check_parsed_files_with_imports_selective`), with the other files' mutable-global writes, and the answers they rest on (`#asked` rows, §6), taken from that check.
-    A changed file's body edit counts only when its `emit_file_sig_entries` rows (signatures, `#fdep` / `#feff` / `#cdep` rows, the generic-body digest) and its `file_interface_extra` text (imports, re-exports, visibility, `#no_io` / `#verify` flags, default values, constant initializers, tests) are unchanged.
+    A changed file's body edit counts only when its `emit_file_sig_entries` rows (signatures, `#fdep` / `#feff` / `#cdep` rows, the generic-body digest) and its `file_interface_extra` text (imports, re-exports, visibility, `#no_io` flags, default values, constant initializers, tests) are unchanged.
     The package qualifies only when that full check had no compile-time builtin call, no bodied `extern "C" fn`, and no file pairing a thread boundary with a mutable global (`peff_needs_mg_tcset`), as for a selective unit build.
     The selective answer is used only when it reports nothing, records no compile-time builtin call, gives the answers about function bodies the other files rest on (`fn_facts_selective_ok`), and leaves every changed file's mutable-global rows (`collect_pkg_mg_peff_per_file`) and its signature rows under the new method resolutions (`emit_file_sig_entries_resolved`: the edges of the constant initialization plan) as they were;
     anything else runs the full check, which alone produces diagnostics.
@@ -4121,7 +4049,7 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
 - **Data**: `compiler/src/cli/docs_index.pion`, generated by `python3 scripts/gen-docs-index.py` from `docs/pionc-docs.md` (curated topics), `docs/diagnostics.md` (first paragraph of each code) and `check_method_call` / `check_int_bitop_method` / `is_world_builtin` in `compiler/src/core/types.pion` (built-in method and `World` builtin lists), the `world-builtins` entry of `docs/pionc-docs.md` (one `name(params) -> Ret | description` line per `World` builtin, expanded to one entry each, its return type checked against `check_world_builtin_call`), and for each `std/<pkg>` the first sentence of its §7 item (continuation lines indented under the item belong to it) and every `pub` name in its non-test sources;
   a `cli` entry's usage line is taken from `drv_usage_text()` at run time, and the generator checks that every usage line belongs to exactly one `cli` entry.
   `--check` fails when the module is stale, when a diagnostic code the compiler emits (a `"E_*"` / `"L_*"` literal outside `*_test.pion`) is undocumented or a documented one is no longer emitted, when an entry names an unknown `§` section, diagnostic code or built-in `Type::method`, when a `World` builtin has no signature or a wrong return type, when a std package has no §7 item (or §7 names a missing one), or when the index text is over its caps, which are set by where the text comes from: 45,000 bytes for the hand-written topics (every topic but `std`, `World` built-in signatures included) and 12,000 bytes for the `std` topic the generator scans from §7 and the packages' sources.
-- **Topics**: `syntax`, `types`, `verify`, `builtins`, `errors`, `cli`, `world`, `std` (generated: one entry per standard-library package, body `exports: <pub names>`). Each entry has a `key`, `aliases`, an optional `spec` section, a `title` and a `body`.
+- **Topics**: `syntax`, `types`, `lean`, `builtins`, `errors`, `cli`, `world`, `std` (generated: one entry per standard-library package, body `exports: <pub names>`). Each entry has a `key`, `aliases`, an optional `spec` section, a `title` and a `body`.
 - **Lookup**: no arguments (or `--json` only) lists the topics;
   `<topic> [<heading>...]` lists that topic's entries, keeping those whose key, aliases and title contain every heading word (ASCII case-insensitive);
   any other `<symbol>` is matched exactly against keys and aliases (case-sensitive first, then ASCII case-insensitive), and `Type::method` (`Array::push`) resolves to the `builtins` entry of `Type` when the type checker lists that method;
@@ -4226,9 +4154,6 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
   [registry]
   url = "https://example.com/pion-index.git"   # registry for `pionc add <name>` / `pionc search` (a local path is relative to this pion.toml)
 
-  [verify]
-  enabled = true                # every fn / method / impl method is #verify unless #verify_opaque (default false)
-
   [no_io]                       # alias: [render_thread]
   enabled = true                # every fn / method / impl method of the production sources is #no_io (default false)
 
@@ -4265,24 +4190,12 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
     - **`pion.lock`**: git dev-dependencies are pinned in the same `pion.lock` as every other git dependency.
       `pionc fetch`, `add`, `update` and `remove` resolve the dev-dependencies of every production-reachable local package, so the lock is complete for a later `pionc test --locked --offline`. A load that skips such a package's declared `[dev-dependencies]` (production commands, `pionc test` without `--deps`) keeps the existing lock entries it did not resolve instead of pruning them, so `build --locked` accepts a lock that also pins dev-dependencies and never rewrites it.
       Under `--locked`, a load that resolves dev-dependencies (`pionc test`, `lint`, `check --include-tests`, `fetch`) reports an unlocked dependency or an out-of-date `pion.lock` with the hint to refresh it by `pionc fetch` or `pionc check --include-tests` without `--locked`, since a production command never locks dev-dependencies.
-  - `[verify]` accepts only `enabled = true|false` (other keys / values are rejected with the line number). The driver lowers `enabled = true` by appending the file-level attribute `#![verify]` after the last line of each of the package's sources (no line / column shift;
-    the switch is thereby part of every source-content CAS key), so the marks also reach `.pionsig` / `.pionstub` and downstream `#verify` callers.
-  - `[test]` accepts only `build_bin = true|false` (default `false`;
-    other keys or values are rejected with the line number);
-    in a virtual workspace root (no `[package]`) it is an error, like `[no_io]` (each member declares its own). `build_bin = true` makes `pionc test` build the package's executable first and export its path to the tests (`PION_TEST_BIN`, §5.3). It changes no test binary and no CAS key (the executable has its own `bin/` key, as for `pionc build`).
-  - `[native]` authorizes external (`git` or registry, and their transitive subpackages inside the same checkout) dependencies that declare any non-empty `[link*]` field (`c_sources`, `rc_sources`, `libs`, `frameworks`, `search_paths`, `rpaths`, `objects`, `flags`, `cc_flags`), `[link.dep.*]` `cc_flags`, `[prebuilt.*]`, `[link.test*]` (in test/lint/fetch/add loads), or any `extern "C" fn` in their compiled sources.
-    Only `allow_deps` is accepted (a TOML string array; duplicate keys, non-arrays, invalid package names, and wildcards containing `*` are manifest errors; repeated entries are deduplicated).
-    It is permitted in a virtual workspace root (no `[package]`).
-    Only the root package (or enclosing root workspace) manifest grants authorization; `[native] allow_deps` declared in transitive dependencies or workspace member manifests is ignored.
-    Entries match the dependency's canonical `[package].name` (`declared_name`), not a local dependency alias.
-    `std/*`, the root package, workspace members, and non-external local `path` dependencies are always allowed without listing.
-    Missing authorization fails closed at workspace load time (before compilation, linking, or cache hits) with `E_EXTERNAL_NATIVE_DENIED` and the fix hint `add "<pkg>" to [native] allow_deps in root pion.toml (<path>)`, where `<path>` is the manifest that grants authorization for this load (the workspace root's when a member is loaded on its own).
+  - A `[verify]` section is an error at its header line: `#verify` was removed (`E_VERIFY_REMOVED`), so delete the section.
   - `[no_io]` (and its exact alias `[render_thread]`, which sets the same switch) accepts only `enabled = true|false` (other keys / values are rejected with the line number);
-    declaring the table twice, or both `[no_io]` and `[render_thread]`, is an error, and so is declaring it in a virtual workspace root (no `[package]`), where it would apply to no package (each member declares its own). The driver lowers `enabled = true` exactly like `[verify]`, appending `#![no_io]` after the last line of each production source (after any `#![verify]`;
-    no line / column shift;
+    declaring the table twice, or both `[no_io]` and `[render_thread]`, is an error, and so is declaring it in a virtual workspace root (no `[package]`), where it would apply to no package (each member declares its own). The driver lowers `enabled = true` by appending the file-level attribute `#![no_io]` after the last line of each production source (no line / column shift;
     part of every source-content CAS key), so every top-level `fn`, inherent method, `impl` method, bodied `extern "C" fn` and top-level `let` initializer — with its nested closures — is checked as `#no_io` (`E_NO_IO_VIOLATION`);
-    `pionc check --server` applies the root package's `[verify]` / `[no_io]` switches to its production `files` overlays the same way.
-    It applies to `pionc check`, `build`, `run`, `test`, `bench`, `lint`, `query`, `doc` and every other command that loads the package graph, for the package's production sources only: `*_test.pion` files are appended unmodified (like with `[verify]`), so tests may still use `World`. A package whose sources need `World` (`pub fn main(world : World)`, worker threads) keeps those in a separate package without the switch.
+    `pionc check --server` applies the root package's `[no_io]` switch to its production `files` overlays the same way.
+    It applies to `pionc check`, `build`, `run`, `test`, `bench`, `lint`, `query`, `doc` and every other command that loads the package graph, for the package's production sources only: `*_test.pion` files are appended unmodified, so tests may still use `World`. A package whose sources need `World` (`pub fn main(world : World)`, worker threads) keeps those in a separate package without the switch.
     `pionc lint` measures and edits the on-disk text with both suffixes stripped.
   - `[unsafe]` configures the checking of explicitly unsafe operations in the package.
     `check` accepts `"allow"`, `"warn"`, and `"deny"`, with `"deny"` as the default.
@@ -4853,12 +4766,12 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
   and so does a stub that does not type-check as dependents load it (the package's own imports, `.pionstub` path), which without it every dependent would silently drop for the package's source;
   `PION_STRICT_STUB=1` checks freshly emitted stubs without altering normal CAS keys, so gate runs should use a fresh `PION_CACHE_DIR`.
   Position directives: a `.pionstub` carries a `/*@loc <line> ["<file>"]*/` directive in front of the nodes whose source position non-`--profile` code generation can write:
-  `panic` / `abort` / `assert` / `debug_assert` calls and `debug_assert` statements, and the binary and compound-assignment `/ % << >>` that `#verify` checks (in `#verify` / `#verify_opaque` bodies, and in every default-argument and `#json(default = ...)` expression, which expand into their callers), skipping width-independent safe integer literal right-hand sides (`1 <= d < 128` for `/ %`, `0 <= d < 8` for `<< >>`).
+  `panic` / `abort` / `assert` / `debug_assert` calls and `debug_assert` statements.
   In a multi-file package the calls `x.m(...)` and `Type::m(...)` get one too when some type has an `m` from impls of several traits that are not all the package's own.
   Of the positions an importer takes from an upstream's `.pionstub` into non-`--profile` code, code generation is the only reader, through one function (`qbe_resolve_loc`): a node of an upstream stub maps through its directive (a `#derive`-synthesized span through its origin column), and a stub node without one is the compiler error `E_INTERNAL_STUB_LOC`, never its stub line (a lowering-synthesized node without a source span, such as a dead `panic("unreachable")` branch, reads none);
   a node of an upstream read from its sources (cold builds, `--profile`) is named after its most specific owning package root, matching its directive.
   So an edit that moves no marked node of a carried body (a comment or a line above a generic function that reports no position, below every reported position, or in a non-generic body) keeps the stub, and with it every importer's key.
-  Conservative boundaries: the stub does not depend on the build mode or target types, so moving a `debug_assert` that `--release` erases, or a `#verify` `/ % << >>` with a non-literal constant, a wider-type-only safe constant (`>= 128` for `/ %`, `>= 8` for `<< >>`, or negative), or a floating-point operand, still changes importers' keys.
+  Conservative boundaries: the stub does not depend on the build mode, so moving a `debug_assert` that `--release` erases still changes importers' keys.
   A `--profile` build's importers always read their upstreams' sources (`.syms` and sample sites need every function's and statement's position), and their keys hash those sources (`drv_stub_hash`).
 - **Cross-Package Incremental Isolation**: `pionc check` CAS keys depend on upstream packages' `.pionsig` SHA-256 hashes including lookup shadow names (never upstream function bodies or `.pionstub` `// @pion-feff` lines),
   while downstream codegen CAS keys (Native `.o` and multi-package `--target wasm32` `.ssa`/`.wasm`) also incorporate upstream `.pionstub` content hashes (`drv_stub_hash`,
@@ -4945,9 +4858,10 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
   `qsha`/`rsha` are streaming content SHA-256 digests of `qbe_bin` and `rt_lib` via `pion_cli_sha256_file` (`qbe_bin` resolved once: `$PION_QBE` or the default `qbe` as a bare name is looked up in `PATH`, and every `qbe` run uses that same file;
   fail-closed: a file that exists but cannot be read stops the build with `E_CACHE_FP`, one that does not exist becomes `|qbe:absent:<path>` / `|rt:absent:<path>`, under which no `qbe` run or link can produce an entry, and an unreadable linked `libpionrt_simd.a` is `E_CACHE_FP` too)) using the running `pionc` binary's image identity (`pion_cli_self_image_id`: Mach-O `LC_UUID` on macOS, ELF `NT_GNU_BUILD_ID` on Linux, or PE headers + CodeView GUID and age on Windows;
   without a UUID, build ID or CodeView record, hash the executable once per process as `macho:sha256:<hex>`, `proc-exe:sha256:<hex>` or `pe-img:<timestamp>:<image-size>:<checksum>:sha256:<hex>`, retaining the metadata fallback if hashing fails;
-  falling back to `self:<pionc_size>:<pionc_mtime_ms>` only when no image identity is available, plus target assembly policy flags such as `-Wa,-mbig-obj` on `amd64_win`) and `PION_COMPILER_ABI_REV` is currently `pionc-v0.52`.
-  This revision escapes the name of a function, method, type or trait that would bring a `__mono_` or a `_M<digit>` of its own into a symbol (§4.1): an object of an earlier revision knows such a function by another name.
-  Previous revisions include `pionc-v0.51` (extends wide 3-word `%__sret` to concrete `Result[Option[T], E]` where `Option[T]` uses the 2-word boxed layout and `T` is a non-RC, non-`Unit`, non-view scalar (e.g. `UInt64`, `Int64`, `Double`, `Ptr`, a 5..8 B packed `val struct`, or a single-word packed `Option[Int]`, `Result[Int, Int]`, or `(Int, Int)`) and `E` is non-view, using the layout `[res_tag (0=Ok, 1=Err), opt_tag (0=None, 1=Some), val]` with no `tag == 2` (`None` and `Err` write `0` at `+16`);
+  falling back to `self:<pionc_size>:<pionc_mtime_ms>` only when no image identity is available, plus target assembly policy flags such as `-Wa,-mbig-obj` on `amd64_win`) and `PION_COMPILER_ABI_REV` is currently `pionc-v0.53`.
+  This revision removes `#verify`: signatures and stubs carry no verify marks, and `/ % << >>` have no panic position of their own.
+  Previous revisions include `pionc-v0.52` (escapes the name of a function, method, type or trait that would bring a `__mono_` or a `_M<digit>` of its own into a symbol (§4.1): an object of an earlier revision knows such a function by another name),
+  `pionc-v0.51` (extends wide 3-word `%__sret` to concrete `Result[Option[T], E]` where `Option[T]` uses the 2-word boxed layout and `T` is a non-RC, non-`Unit`, non-view scalar (e.g. `UInt64`, `Int64`, `Double`, `Ptr`, a 5..8 B packed `val struct`, or a single-word packed `Option[Int]`, `Result[Int, Int]`, or `(Int, Int)`) and `E` is non-view, using the layout `[res_tag (0=Ok, 1=Err), opt_tag (0=None, 1=Some), val]` with no `tag == 2` (`None` and `Err` write `0` at `+16`);
   copies from arbitrary `Option[T]` pointers check `opt_tag != 0` before loading `+8` (preventing out-of-bounds reads on 32 B `$pion_none_hdr`), escaping or narrowed paths reuse `qbe_box_inline_opt8`, and non-escaping `Channel::recv` / `Channel::try_recv` / `Channel::recv_timeout` on such element types write directly into stack `Option` slots or 3-word wide stack buffers while `Ok(v)` return forwarding keeps `v` unescaped, with 0 B C runtime delta);
   `pionc-v0.50` (lets the text of a `val struct` function decide who allocates a result that escapes:
   a function whose every exit builds a new, non-constant struct (a struct literal without `..base`, in tail position, in `return`, or at the end of an `if` / `match` / block there) always gets a non-null `%__sret`, fills it without a test, and leaves the heap box to the caller;
@@ -5189,16 +5103,16 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
     Only when a package's `const` initializers actually require function-body dependency analysis (`summarize_file_sigs_try_lite` returns `None`) does Tier 2 lazily materialize full per-function `#fdep` signatures in `.fsig` alongside `.fsigh` (`sha256(.fsig)`, or `sha256(.sig)` for non-lite units).
     In a package of two or more units, `.peff` holds the unit's type-checked PIR release effects (`#feff` rows of its genuinely checked non-generic, non-placeholder function bodies that the syntactic `#feff` summary would accept, with their exact same-package callees), behind a `peff3` header binding the compiler fingerprint, package, unit index and path, source hash and the declaration-environment `sigs_hash`, and closed by a SHA-256 of the body;
     each effect row must be in the canonical `#feff` encoding with a unique key, unique `name` or `Type::name` callee keys, at most 12 written fields and no `F`/`E`/`C` flag or noescape mask;
-    `#fact` rows, then `#asked` rows, each kind strictly increasing by function key, hold what the checks behind `E_VERIFY_ALIASING` and unique ownership after a call (§1) read from function bodies (below);
+    `#fact` rows, then `#asked` rows, each kind strictly increasing by function key, hold what the checks of `Mutex` values and of unique ownership after a call (§1) read from function bodies (below);
     an optional single `#mg B`, `#mg D` or `#mg BD` row records a checked thread boundary (`spawn`, `Channel.send`, `Mutex.new`, `Mutex.set` or `Mutex.unlock`), a declaration always in class 2, or both.
     A final optional suffix of `// @pion-mut-global <name>` rows lists strictly increasing identifiers of private lookup candidates written or escaped in this unit alone.
     A `.peff` record that fails any check is ignored and recomputed by checking that unit.
     The union of the suffixes determines private table ownership, and the digest covers the distribution across files even when several units write the same table.
     The diagnostic `#mg` row affects neither function effects nor object keys.
     What a check needs to know of a function's body it asks when it needs it, one fact at a time: whether the result is fresh (`r=2`;
-    `1` is good enough to be stored behind a lock, `0` not proved), whether the call keeps no reference to parameter `n` (`k`), returns none (`a`) and puts nothing reachable elsewhere into it (`i`), whether a `#verify` function reaches only such functions (`p`);
+    `1` is good enough to be stored behind a lock, `0` not proved), whether the call keeps no reference to parameter `n` (`k`), returns none (`a`) and puts nothing reachable elsewhere into it (`i`);
     for unique ownership after a call (§1), whether the function writes no pointer it was given to a top-level `let` (`g`), also turns no `Ptr` into a number (`n`), returns a new value (`w`) and lets go of parameter `n` in all three ways at once (`u`), which unlike `k`, `a` and `i` follows `Send` parts, `match` and methods.
-    `#fact <fn>|r=2|k=?1|a=?1|i=?1|p=?|g=?|n=?|w=?|u=?1|r<g:r,h:k0;k1<h:a2` answers it in the unit of the function, one digit per parameter, `?` or a missing digit where nobody asked;
+    `#fact <fn>|r=2|k=?1|a=?1|i=?1|g=?|n=?|w=?|u=?1|r<g:r,h:k0;k1<h:a2` answers it in the unit of the function, one digit per parameter, `?` or a missing digit where nobody asked;
     its last field lists for each answered kind the facts the answer rests on, a proved one on proved ones and one not proved on ones not proved.
     `#asked <fn>|r=2` records in the asking unit an answer about a function of another unit that its check read, or that one of its own answers read without resting on it.
     Functions that call each other start from "not proved" and are evaluated again while an answer they read turns to proved, so the answers do not depend on the order of the questions.
@@ -5269,7 +5183,6 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
   - `testmeta/<sha256>.tsv` (`pionc test` source-hash metadata fast path mapping `test_src_key` to `NONE` or the test object key `<okey>` + escaped test names and their source files, indexed as `testmeta:<sha256>.tsv`, §5.3)
   - `testres/<sha256>` (`pionc test` cached pure-test passes, `pass-v1\n`, indexed as `testres:<sha256>`, §5.3)
   - `reachfp/<sha256>` (`pionc test` cached per-package reachability fingerprints with trailing SHA-256 digest, indexed as `reachfp:<sha256>`, §5.3)
-  - `lean/<sha256>.lcache` (`pionc extract-lean` cached extracted package files and metadata with trailing SHA-256 integrity digest, indexed as `lean:<sha256>`, §5.5)
   - `pins/<pid>_<seq>.pin` + `.pin.lock` (kernel-locked per-process live CAS pin files; automatically released on crash/SIGKILL and cleaned by subsequent runs)
   - `index.tsv` (`<key>\t<bytes>\t<last_access_ms>`, keys whitelist-validated via `cas_is_safe_key`; bucket removals verify real directories via `lstat`)
 - Eviction: during a command (`build`/`test`/`check`), all HIT/MISS CAS keys are pinned both in-memory and in `$PION_CACHE_DIR/pins/`, preventing intra-batch, cross-phase, and cross-process self-eviction;

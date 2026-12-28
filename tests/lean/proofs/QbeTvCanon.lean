@@ -99,14 +99,11 @@ theorem bne_W {c : Cls} (h : ¬ (c != Cls.W) = true) : c = .W := by
 theorem i32_ge_iff (a b : Std.I32) : a ≥ b ↔ b.val ≤ a.val := Iff.rfl
 theorem i32_gt_iff (a b : Std.I32) : a > b ↔ b.val < a.val := Iff.rfl
 
-theorem shr_i32_ok {x : Std.U64} {w : Std.I32} {t : Std.U64} (h : Pion.U64.shr_i32 x w = ok t) :
-    0 ≤ w.val ∧ w.val < 64 ∧ t.bv = x.bv >>> w.val.toNat := by
+theorem shr_i32_ok {x : Std.U64} {w : Std.I32} {t : Std.U64} (h : Pion.U64.shr_i32 x w = ok t)
+    (h0 : 0 ≤ w.val) (h1 : w.val < 64) : t.bv = x.bv >>> w.val.toNat := by
   unfold Pion.U64.shr_i32 at h
-  split at h
-  · rename_i hw
-    rw [← ok_inj' h]
-    exact ⟨hw.1, hw.2, rfl⟩
-  · simp at h
+  rw [Pion.i32_count h0 h1] at h
+  rw [← ok_inj' h]
 
 theorem nat_lt_pow_of_shr {x n : Nat} (h : x >>> n = 0) : x < 2 ^ n := by
   rw [Nat.shiftRight_eq_div_pow] at h
@@ -251,7 +248,7 @@ theorem fits_bits_sound (vg : ValGraph) (hd : ValGraphDAG vg) :
   cases nd with
   | SConst c x =>
     obtain ⟨t, ht, h⟩ := bind_eq_ok h
-    obtain ⟨_, _, htv⟩ := shr_i32_ok ht
+    have htv := shr_i32_ok ht (by omega) (by omega)
     rw [← ok_inj' h] at hr
     have h0 : x.bv >>> w.val.toNat = 0 := by
       rw [← htv]
@@ -1150,14 +1147,12 @@ def clsBitsN : Cls → Nat
 theorem cls_bits_spec (c : Cls) : cls_bits c = ok ⟨BitVec.ofNat 32 (clsBitsN c)⟩ := by
   cases c <;> rfl
 
-theorem shl1_ok {k : Std.I32} {t : Std.U64} (h : Pion.U64.shl_i32 1#u64 k = ok t) :
-    0 ≤ k.val ∧ k.val < 64 ∧ t.bv = 1#64 <<< k.val.toNat := by
+theorem shl1_ok {k : Std.I32} {t : Std.U64} (h : Pion.U64.shl_i32 1#u64 k = ok t)
+    (h0 : 0 ≤ k.val) (h1 : k.val < 64) : t.bv = 1#64 <<< k.val.toNat := by
   unfold Pion.U64.shl_i32 at h
-  split at h
-  · rename_i hk
-    rw [← ok_inj' h]
-    exact ⟨hk.1, hk.2, rfl⟩
-  · simp at h
+  rw [Pion.i32_count h0 h1] at h
+  rw [← ok_inj' h]
+  rfl
 
 theorem log2_exact_ok {c : Cls} {y : Std.U64} {k : Std.I32} (h : log2_exact c y = ok k)
     (hk : 0 < k.val) : y.bv = 1#64 <<< k.val.toNat ∧ k.val < clsBitsN c := by
@@ -1180,7 +1175,8 @@ theorem log2_exact_ok {c : Cls} {y : Std.U64} {k : Std.I32} (h : log2_exact c y 
           have : k.val < (⟨BitVec.ofNat 32 (clsBitsN c)⟩ : Std.I32).val := hlt
           rwa [hbits] at this
         obtain ⟨t, ht, hc⟩ := bind_eq_ok hc
-        obtain ⟨_, _, htv⟩ := shl1_ok ht
+        have htv := shl1_ok ht (Int.le_trans (by decide) hk1)
+          (Int.lt_of_lt_of_le hlt' (by cases c <;> simp [clsBitsN]))
         split at hc
         · rename_i he
           rw [← ok_inj' hc]
@@ -1219,7 +1215,7 @@ theorem low_mask_bits_ok {y : Std.U64} {n : Std.I32} (h : low_mask_bits y = ok n
       · rename_i hlt
         have hlt' : k.val < 64 := by simpa [i32_lt_iff] using hlt
         obtain ⟨t, ht, hc⟩ := bind_eq_ok hc
-        obtain ⟨_, _, htv⟩ := shl1_ok ht
+        have htv := shl1_ok ht (Int.le_trans (by decide) hk1) hlt'
         split at hc
         · rename_i he
           rw [← ok_inj' hc]

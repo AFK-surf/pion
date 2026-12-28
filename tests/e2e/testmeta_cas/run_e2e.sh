@@ -378,7 +378,7 @@ PYEOF
 echo "(5) cache stats / prune (evicts testmeta) / clean -> OK"
 
 # ----------------------------------------------------------------------------
-# 6. `[verify] enabled = true` violations MUST fail in both --jobs 1 and --jobs 4
+# 6. Errors in the package itself MUST fail in both --jobs 1 and --jobs 4
 #    and NEVER write `testmeta`
 # ----------------------------------------------------------------------------
 WS_V="$TMP_DIR/ws_verify"
@@ -399,15 +399,12 @@ wf > "$WS_V/vapp/pion.toml" <<'EOF'
 name = "vapp"
 version = "0.1.0"
 
-[verify]
-enabled = true
-
 [dependencies]
 vdep = { path = "../vdep" }
 EOF
 wf > "$WS_V/vapp/src/lib.pion" <<'EOF'
 import "vdep"
-pub fn bad_float(x : Float) -> Float { x + 1.0 }
+pub fn bad_float(x : Float) -> Float { x + "s" }
 EOF
 wf > "$WS_V/vapp/src/vapp_test.pion" <<'EOF'
 test "vapp_bad" { debug_assert(bad_float(1.0) > 0.0, "vapp_bad") }
@@ -416,17 +413,17 @@ for J in 1 4; do
   CAS_V="$TMP_DIR/cas_verify_j${J}"
   mkdir -p "$CAS_V"
   if PION_CACHE_DIR="$CAS_V" "$PIONC" test --deps --jobs "$J" --json "$WS_V/vapp" > "$TMP_DIR/v_j${J}.json" 2>&1; then
-    fail "(6) expected [verify] enabled = true violation to fail under --jobs $J"
+    fail "(6) expected a type error to fail under --jobs $J"
   fi
   python3 -S - "$TMP_DIR/v_j${J}.json" "$CAS_V" <<'PYEOF'
 import glob, json, os, sys
 d = json.load(open(sys.argv[1]))
 assert d["ok"] is False, d
 metas = glob.glob(os.path.join(sys.argv[2], "testmeta", "*.tsv"))
-assert len(metas) == 0, f"[verify] failure must not write testmeta: {metas}"
+assert len(metas) == 0, f"a failed check must not write testmeta: {metas}"
 PYEOF
 done
-echo "(6) [verify] enabled = true violation fails under --jobs 1 & 4 with 0 testmeta -> OK"
+echo "(6) a type error fails under --jobs 1 & 4 with 0 testmeta -> OK"
 
 # ----------------------------------------------------------------------------
 # 7. Deterministic TOCTOU mid-run file edit via CC wrapper MUST NOT poison testmeta

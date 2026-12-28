@@ -820,7 +820,7 @@ fi
 FMT_JSON="$("$PIONC" fmt --check --json "$ROOT_DIR/examples/text_stats" "$ROOT_DIR/benchmarks/pion" "$ROOT_DIR/std" \
   "$ROOT_DIR/examples/http_event_server" "$ROOT_DIR/tests/e2e/p17a_ergonomics_mt.pion" \
   "$ROOT_DIR/examples/https_server" "$ROOT_DIR/tests/e2e/dyn_trait.pion" \
-  "$ROOT_DIR/tests/e2e/p22a_systems_io.pion" "$ROOT_DIR/tests/e2e/proc_utf8_io.pion" "$ROOT_DIR/tests/e2e/p25a_c_varargs.pion" "$ROOT_DIR/examples/pion_station" "$ROOT_DIR/tests/soundness/verify")"
+  "$ROOT_DIR/tests/e2e/p22a_systems_io.pion" "$ROOT_DIR/tests/e2e/proc_utf8_io.pion" "$ROOT_DIR/tests/e2e/p25a_c_varargs.pion" "$ROOT_DIR/examples/pion_station" "$ROOT_DIR/tests/soundness/lean")"
 echo "pionc_linux fmt --check --json -> $FMT_JSON"
 if [ "$FMT_JSON" != '{"ok":true,"unformatted":[]}' ]; then
   echo "FAIL: fmt --check failed on Linux: $FMT_JSON" >&2
@@ -1098,7 +1098,7 @@ PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/remote_cas/run_e2e.sh" "$PIONC"  # sha
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/upstream_monos/run_e2e.sh" "$PIONC"  # shard 0
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/profile_ws_slice/run_e2e.sh" "$PIONC"  # shard 0
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/extsimd_pkg_cas/run_e2e.sh" "$PIONC"  # shard 0
-# P132: `x % 2^k == 0` evaluates `x` once, folds only divisors the operand width represents (qbe_try_emit_mod_pow2_eq_zero; every power-of-two divisor of 6 integer types over all 8-bit values and wide boundaries, side-effecting operands, `if` and value contexts incl. an operand that leaves; narrowed-to-0 divisors keep the #verify division-by-zero panic and match a variable divisor otherwise), and `break` / `continue` are E_TYPE_MISMATCH outside a loop body (incl. every `while` / C-style `for` condition and step) while nested loop init / bounds / iterables leave / continue the enclosing loop (dev + --release native, ASan/LSan, Wasm32; `pionc check` negatives).
+# P132: `x % 2^k == 0` evaluates `x` once, folds only divisors the operand width represents (qbe_try_emit_mod_pow2_eq_zero; every power-of-two divisor of 6 integer types over all 8-bit values and wide boundaries, side-effecting operands, `if` and value contexts incl. an operand that leaves; narrowed-to-0 divisors match a variable divisor), and `break` / `continue` are E_TYPE_MISMATCH outside a loop body (incl. every `while` / C-style `for` condition and step) while nested loop init / bounds / iterables leave / continue the enclosing loop (dev + --release native, ASan/LSan, Wasm32; `pionc check` negatives).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p132_mod_pow2_loop_break/run_e2e.sh" "$PIONC"  # shard 0
 # P32-A: relocatable zero-env toolchain, default ".", --help/--version, check --fix, doctor, cache/clean, remove, package-release.
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p32a_toolchain/run_e2e.sh" "$PIONC"  # shard 1
@@ -1161,7 +1161,7 @@ PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p166_dead_call_pop_remove/run_e2e.sh" 
 # Real `as`: its [5/5] builds the tests/tv/qbe_bugs reproducers through QBE text
 # assembly (and cc compiles their C driver) besides `--obj`.
 PATH="$ORIG_PATH" sh "$ROOT_DIR/scripts/test-tv.sh" "$PIONC" "$OUT_DIR/qbe"  # shard 0
-# Negative mutation gate of the trusted checkers (qbe_tv, qbe -K + check_abi.py, borrow_cert_core, #verify + extract-lean): each accepts its control and rejects every single-edit mutant for the stated reason (docs/soundness-record.md).
+# Negative mutation gate of the trusted checkers (qbe_tv, qbe -K + check_abi.py, borrow_cert_core, extract-lean + Lean): each accepts its control and rejects every single-edit mutant for the stated reason (docs/soundness-record.md).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/soundness/run_mutations.sh" "$PIONC" "$OUT_DIR/qbe"  # shard 1
 # Concrete enums storing 2..=8-word 0-RC `val struct` fields inline (SSA layout, 0 key boxes under --profile=alloc, ASan/LSan + Wasm32).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/inline_pod_enum_payload/run_e2e.sh" "$PIONC"  # shard 0
@@ -1338,8 +1338,8 @@ sh "$ROOT_DIR/tests/e2e/startup_elide_empty_init/run_e2e.sh" "$PIONC"  # shard 1
 # Round 232: untyped tuple array literal -> generic Array[(K, V)] monomorphization (dev, --release, wasm32, ASan/LSan).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/generic_tuple_array_lit/run_e2e.sh" "$PIONC"  # shard 1
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/scope_inline_return/run_e2e.sh" "$PIONC"  # shard 1
-# P35-A: second-class `mut` parameters, `mut self`, `#verify` rules and runtime checks (native + ASan/LSan + Wasm32, cross-package `[verify]`).
-PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p35a_verify_mut/run_e2e.sh" "$PIONC"  # shard 0
+# P35-A: second-class `mut` parameters, `mut self`, cross-package (native + ASan/LSan + Wasm32).
+PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p35a_mut_params/run_e2e.sh" "$PIONC"  # shard 0
 # C-style `for x = init; cond; step` loop-scoped fresh binding (dev, --release, wasm32, ASan/LSan).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/for_init_scoping/run_e2e.sh" "$PIONC"  # shard 1
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p143_struct_parent_first_alloc/run_e2e.sh" "$PIONC"  # shard 0

@@ -4247,7 +4247,7 @@ fn generic_body_mark_line(digest : String) -> String {
 /// functions and of every `impl` that is generic or has a generic method,
 /// bodies included, with the positions code generation writes
 /// (`stub_write_loc`: `panic` / `abort` / `debug_assert`, default arguments,
-/// `#verify` arithmetic checks, declaration and closure symbols) as line-only `/*@loc N*/` marks. The file path
+/// declaration and closure symbols) as line-only `/*@loc N*/` marks. The file path
 /// never enters it (the unit's path is keyed beside it), so a cached `.sig`
 /// shared by source hash carries the same digest wherever the file lives.
 /// An edit outside these declarations that moves none of those lines keeps it.
@@ -4290,7 +4290,6 @@ pub fn generic_body_digest(f : SourceFile) -> String {
     last_san_file: "@unit",
     static_tables: Map([]),
     embed_lets: Map([]),
-    verify: false,
     in_default: false,
     by_file: Map([]),
     by_file_used: false,
@@ -5720,12 +5719,6 @@ struct StubLocCtx {
   static_tables : Map[String, Bool]
   /// Compile-time builtin calls without a static shape use `= panic()`.
   embed_lets : Map[String, Bool]
-  /// Whether the code being written runs the `#verify` arithmetic checks
-  /// (`qbe_emit_verify_arith_check`), whose panics carry the position of the
-  /// `/ % << >>` they guard: the body of a `#verify` / `#verify_opaque`
-  /// function, and any default-argument or `#json(default = ...)` expression
-  /// (expanded into whatever function calls it, a `#verify` one included).
-  mut verify : Bool
   /// Writing a default argument, whose nodes `stub_pos.pion` finds by position.
   mut in_default : Bool
   /// Methods whose calls mean what the imports of their file say (`tc_methods_by_file`).
@@ -5748,7 +5741,6 @@ fn stub_loc_disabled() -> StubLocCtx {
     last_san_file: "",
     static_tables: Map([]),
     embed_lets: Map([]),
-    verify: false,
     in_default: false,
     by_file: Map([]),
     by_file_used: false,
@@ -5756,25 +5748,9 @@ fn stub_loc_disabled() -> StubLocCtx {
 }
 
 ///|
-/// True when `#verify` `op` with AST RHS `rhs` may emit a runtime panic check
-/// in `qbe_emit_verify_arith_check`. Skips integer literals that
-/// `verify_arith_const_always_safe` proves safe across every integer width.
-fn stub_verify_arith_needs_loc(op : String, rhs : Expr) -> Bool {
-  if op != "/" && op != "%" && op != "<<" && op != ">>" {
-    return false
-  }
-  match rhs {
-    EInt(s, _) | EInt64(s, _) | EUInt(s, _) | EUInt64(s, _) =>
-      !verify_arith_const_always_safe(op, qbe_parse_int64_lit(s))
-    _ => true
-  }
-}
-
-///|
 /// Writes the `/*@loc*/` directive of `sp`. Callers mark the nodes whose
 /// position non-`--profile` code generation can write (`panic` / `abort` /
-/// `debug_assert`, and `#verify` `/ % << >>` except width-independent safe
-/// integer literals: see `StubLocCtx.verify` and `stub_verify_arith_needs_loc`).
+/// `debug_assert`).
 /// Of the positions an importer takes from a stub into its code, code generation
 /// (`qbe_resolve_loc`) is the only reader and stops with `E_INTERNAL_STUB_LOC`
 /// on a stub node it needs without one. (Positions a package writes from its own
@@ -5898,9 +5874,6 @@ fn stub_write_expr_loc(sb : StringBuilder, loc : StubLocCtx, e : Expr) -> Unit {
       sb.write_string("(")
       stub_write_expr_loc(sb, loc, lhs)
       sb.write_string(" ")
-      if loc.verify && stub_verify_arith_needs_loc(op, rhs) {
-        stub_write_loc(sb, loc, sp)
-      }
       sb.write_string(op)
       sb.write_string(" ")
       stub_write_expr_loc(sb, loc, rhs)
@@ -6249,9 +6222,6 @@ fn stub_write_stmt_inline_loc(sb : StringBuilder, loc : StubLocCtx, st : Stmt) -
       stub_write_expr_loc(sb, loc, rhs)
     }
     SCompoundAssign(op, lhs, rhs, sp) => {
-      if loc.verify && stub_verify_arith_needs_loc(op, rhs) {
-        stub_write_loc(sb, loc, sp)
-      }
       stub_write_stmt_head(sb, loc, lhs, sp)
       sb.write_string(" ")
       sb.write_string(op)
@@ -6560,7 +6530,7 @@ fn stub_keep_impl_body(id : ImplDecl, m : FnDecl, syms : Option[XpkgPubSyms]) ->
 
 ///|
 /// Importers link exported private functions directly. Only bodies needed for
-/// specialization, verification or cross-package inlining must travel with them.
+/// specialization or cross-package inlining must travel with them.
 fn stub_priv_needs_body(
   fd : FnDecl,
   xpkg_syms : Option[XpkgPubSyms],
@@ -6568,8 +6538,6 @@ fn stub_priv_needs_body(
 ) -> Bool {
   !exports_internals ||
   fd.type_params.length() > 0 ||
-  fd.is_verify ||
-  fd.is_verify_opaque ||
   match xpkg_syms {
     Some(syms) => xpkg_fn_is_inlinable_priv_leaf(syms, fd)
     None => false
@@ -6979,11 +6947,6 @@ fn emit_file_stub_with_syms(
         if fd.is_into {
           sb.write_string("#into\n")
         }
-        if fd.is_verify_opaque {
-          sb.write_string("#verify_opaque\n")
-        } else if fd.is_verify {
-          sb.write_string("#verify\n")
-        }
         let emit_body = fd.type_params.length() > 0 ||
           (keep_priv_fns.contains(stub_fn_key(fd)) && stub_priv_needs_body(fd, xpkg_syms, exports_internals)) ||
           match xpkg_syms {
@@ -7015,9 +6978,7 @@ fn emit_file_stub_with_syms(
         sb.write_string(type_expr_to_string(fd.ret_ty))
         if emit_body {
           sb.write_string(" {\n")
-          loc.verify = fd.is_verify || fd.is_verify_opaque
           stub_write_stmts_loc(sb, loc, body_at(fd))
-          loc.verify = false
           sb.write_string("}\n")
         } else {
           sb.write_string(" { panic() }\n")
@@ -7130,11 +7091,6 @@ fn emit_file_stub_with_syms(
         let mut i = 0
         while i < id.methods.length() {
           let m = id.methods[i]
-          if m.is_verify_opaque {
-            sb.write_string("  #verify_opaque\n")
-          } else if m.is_verify {
-            sb.write_string("  #verify\n")
-          }
           let emit_mbody = stub_keep_impl_body(id, m, xpkg_syms)
           if loc.generic_symbol_lines && emit_mbody {
             stub_write_loc(sb, loc, m.span)
@@ -7156,9 +7112,7 @@ fn emit_file_stub_with_syms(
           sb.write_string(type_expr_to_string(m.ret_ty))
           if emit_mbody {
             sb.write_string(" {\n")
-            loc.verify = m.is_verify || m.is_verify_opaque
             stub_write_stmts_loc(sb, loc, body_at(m))
-            loc.verify = false
             sb.write_string("  }\n")
           } else {
             sb.write_string(" { panic() }\n")
@@ -7660,7 +7614,6 @@ fn stub_pre_mg(
       Some(tc) => embed_let_names(pkg, tc.embed_reqs)
       None => Map([])
     },
-    verify: false,
     in_default: false,
     by_file: match tc_opt { Some(tc) if pkg.files.length() > 1 => tc_methods_by_file(tc); _ => Map([]) },
     by_file_used: false,
@@ -9548,8 +9501,6 @@ fn iface_extra_put_fn(sb : StringBuilder, fd : FnDecl) -> Unit {
   iface_extra_put_flag(sb, fd.is_pub)
   iface_extra_put_flag(sb, fd.no_io)
   iface_extra_put_flag(sb, fd.is_into)
-  iface_extra_put_flag(sb, fd.is_verify)
-  iface_extra_put_flag(sb, fd.is_verify_opaque)
   iface_extra_put_params(sb, fd.params)
   sb.write_string(type_expr_to_string(fd.ret_ty))
   sb.write_string("\n")
@@ -9576,7 +9527,7 @@ fn iface_extra_put_json_defaults(sb : StringBuilder, attrs : Array[Option[JsonAt
 /// What of a file's declarations other files see beyond its
 /// `emit_file_sig_entries` rows (`check --server`'s early cut-off compares
 /// both): imports and re-exports, visibility and the
-/// `#no_io` / `#verify` / `#into` flags, every default value and constant
+/// `#no_io` / `#into` flags, every default value and constant
 /// initializer in full, and the file's tests. Two versions of a file with the
 /// same rows and the same text here differ only in non-generic function
 /// bodies.
@@ -9652,7 +9603,6 @@ pub fn file_interface_extra(f : SourceFile) -> String {
       DImpl(id) => {
         sb.write_string("impl " + id.trait_name + " for " + id.target_type + " ")
         iface_extra_put_flag(sb, id.is_pub)
-        iface_extra_put_flag(sb, id.is_verify)
         sb.write_string("\n")
         for md in id.methods {
           iface_extra_put_fn(sb, md)

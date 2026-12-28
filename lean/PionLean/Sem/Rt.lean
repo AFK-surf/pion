@@ -302,19 +302,6 @@ def clampSlice {α : Type} (xs : List α) (lo hi : Aeneas.Std.I32) : List α :=
 def indexOf {α : Type} [Codec α] (xs : List α) (x : α) : Option Aeneas.Std.I32 :=
   (xs.findIdx? (fun y => eq y x)).map len
 
-/-! In a `#verify` function a shift by as many bits as the number has or more, and a division
-without a result, panic. -/
-
-def checkShift {w : Nat} (bits : Nat) (n : BitVec w) : PionM Unit :=
-  if n.toNat < bits then pure () else panicM "shift amount out of range"
-def uCheckDiv {ty : Aeneas.Std.UScalarTy} (_ y : Aeneas.Std.UScalar ty) : PionM Unit :=
-  if y.bv == 0 then panicM "division by zero" else pure ()
-def iCheckDiv {ty : Aeneas.Std.IScalarTy} (x y : Aeneas.Std.IScalar ty) : PionM Unit :=
-  if y.bv == 0 then panicM "division by zero"
-  else if x.bv == BitVec.intMin ty.numBits && y.bv == BitVec.allOnes ty.numBits then
-    panicM "integer overflow in division"
-  else pure ()
-
 /-! ## Array, FixedArray -/
 
 namespace Array

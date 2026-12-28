@@ -458,32 +458,6 @@ test "names: a package has a `let` and a function of one name" {
 }
 
 ///|
-test "names: what else has the name of a variant that holds an argument" {
-  let head =
-    #|struct Bag { mut n : Int }
-    #|enum Ev { Hold(Bag), Nop }
-    #|#verify
-    #|fn both(mut b : Bag, e : Ev) -> Int { b.n = 5; match e { Ev::Hold(x) => x.n, Ev::Nop => 0 } }
-    #|#verify
-    #|fn look(b : Bag, e : Ev) -> Int { b.n + (match e { Ev::Hold(x) => x.n, Ev::Nop => 0 }) }
-    #|
-  for body in ["let mut c = b; both(mut c, Hold(c))", "look(b, Hold(b))"] {
-    for mark in ["", "#verify\n"] {
-      let alone = cn_errors(head + "\n" + mark + "fn q(b : Bag) -> Int { " + body + " }\n")
-      for other in [("", ", Hold : Int", "ignore(Hold); "), ("", "", "let Hold = 1; ignore(Hold); "), ("let Hold : Int = 7", "", "")] {
-        let src = head + other.0 + "\n" + mark + "fn q(b : Bag" + other.1 + ") -> Int { " + other.2 + body + " }\n"
-        let got = cn_errors(src)
-        assert(got == alone, got + "is not " + alone + "for\n" + src)
-      }
-    }
-  }
-  // A parameter that is a function is called, and what it gives may have the same object.
-  let src = head.replace("Hold(Bag), Nop", "Hold(Bag), Put(Int), Nop").replace("Ev::Nop => 0", "_ => 0") + "\nfn q(b : Bag, Put : (Int) -> Ev) -> Int { let mut c = b; both(mut c, Put(1)) }\n"
-  let got = cn_errors(src)
-  assert(got == "E_VERIFY_ALIASING:8 ", got + "for\n" + src)
-}
-
-///|
 /// What stands next to a function `<N>` that is called: code before the call, a declaration, and whether the call then
 /// runs that, `<F>` of the type `<T>`, instead of what it runs without them.
 let CN_NEXT : Array[(String, String, Bool)] = [
@@ -496,66 +470,13 @@ let CN_NEXT : Array[(String, String, Bool)] = [
 
 ///|
 /// Checks `src(before, decl)` for each of them. It has no error, and only `code` where the call runs `<F>`.
-fn cn_next(name : String, ty : String, f : String, code : String, src : (String, String) -> String, refused~ : Bool = false) -> Unit {
+fn cn_next(name : String, ty : String, f : String, code : String, src : (String, String) -> String) -> Unit {
   for row in CN_NEXT {
     let put = fn(s : String) -> String { s.replace("<N>", name).replace("<T>", ty).replace("<F>", f) }
     let text = src(put(row.0), put(row.1))
     let ds = check_one(text).2
     for d in ds { assert(d.code == code, cn_codes(ds) + "for\n" + text) }
-    assert((ds.length() > 0) == (row.2 || (refused && row.0 != "")), cn_codes(ds) + "for\n" + text)
-  }
-}
-
-///|
-test "names: what else has the name of a function that a `#verify` function gets a new value from" {
-  let mk = "fn mk() -> Result[U, E] { Ok(base()) }\n"
-  let keep = "fn(q : Bytes) -> Int { SINK.push(q); 1 }"
-  for row in [
-    // The name, its type, what it is instead; declarations, code before, and the value with its type.
-    ("size", "(Bytes) -> Int", keep, SIZE, "let d = pat(3); LET let n = size(d); ignore(n); ", "d", "Bytes"),
-    ("size", "(Bytes) -> Int", keep, SIZE, "let d = pat(3); LET let mut n = 0; for i in 0..<3 { n = n + size(d) }; ignore(n); ", "d", "Bytes"),
-    ("ignore", "(Bytes) -> Unit", "fn(q : Bytes) { SINK.push(q) }", "", "let d = pat(3); LET ignore(d); ", "d", "Bytes"),
-    ("pat", "(Int) -> Bytes", "fn(_n : Int) -> Bytes { STASH }", "", "LET ", "pat(3)", "Bytes"),
-    ("pat", "(Int) -> Bytes", "fn(_n : Int) -> Bytes { STASH }", "", "LET let d = pat(3); ", "d", "Bytes"),
-    ("base", "() -> U", "fn() -> U { STASH_U }", "", "LET ", "base()", "U"),
-    ("ok", "(Result[U, E]) -> U", "fn(_r : Result[U, E]) -> U { STASH_U }", mk, "LET ", "ok(mk())", "U"),
-  ] {
-    let (name, ty, f, decls, code, value, rt) = row
-    let to = if rt == "U" { "s.u" } else { "s.b" }
-    let src = fn(decls : String, body : String) -> String { vt_agg_common() + decls + "\nfn app(mut s : S) -> Int { " + body + " }\n" }
-    cn_next(name, ty, f, "E_VERIFY_ALIASING", fn(l, d) { src(decls + d, code.replace("LET ", l) + to + "(" + value + ")") })
-    // Nothing is known of what a function returns that is ignored or unwrapped before, or that is made past a variable.
-    if name == "ignore" || name == "ok" { continue }
-    cn_next(name, ty, f, "E_VERIFY_ALIASING", refused=true, fn(l, d) { src(decls + d + "\nfn w() -> " + rt + " { " + code.replace("LET ", l) + value + " }", to + "(w())") })
-  }
-  // What a loop calls does not keep it for the next round.
-  cn_next("size", "(Bytes) -> Int", keep, "E_VERIFY_ALIASING", fn(l, d) {
-    vt_agg_common() + SIZE + "#verify\nfn with(mut s : S, m : Bytes) -> Int { m.length() }\n" + d + "\nfn app(mut s : S) -> Int { let d = pat(3); " + l +
-      "let mut n = 0; for i in 0..<3 { n = n + size(d) + with(mut s, d) }; n }\n"
-  })
-  // `Map(…)` makes a map, whatever a function of that name gives.
-  for decl in ["", "fn Map[T](r : Result[T, E]) -> T { match r { Ok(v) => v; Err(e) => panic(e.msg) } }"] {
-    let j = vt_agg("#verify\nfn S::m(mut self : S, m : Map[Int, Bytes]) -> Int { m.length() }\n" + decl, "s.m(Map([(1, pat(1))]))")
-    assert(vt_count(j, "\"code\"") == 1 && j.contains("E_VERIFY_ALIASING"), j)
-  }
-  // A `let` that is a function is not the built-in of its name, and only gets to see its argument.
-  for row in [
-    ("let physical_equal : (Int, Int) -> Bool = fn(a, b) { a == b }", "if physical_equal(1, 2) { 1 } else { 2 }"),
-    ("let size : (Bytes) -> Int = fn(b) { b.length() }", "let d = pat(3); size(d) + d.length()"),
-  ] {
-    let j = vt_agg(row.0, row.1)
-    assert(j.contains("\"ok\":true"), j)
-  }
-  // A built-in function and a variant hold what they get, whatever the package declares under that name.
-  for row in [
-    ("U::size", "let mut k = 0", "U::size(1, d)", true),
-    ("FixedArray::make", "let mut k = FixedArray::from_array([raw])", "FixedArray::make(1, d)", false),
-    ("A::V4", "let mut k = A::None", "A::V4(d, 1)", false),
-  ] {
-    let (name, before, call, fine) = row
-    let ps = if name == "A::V4" { "q : Bytes, _n : Int" } else { "_n : Int, q : Bytes" }
-    let j = vt_agg("#verify\nfn " + name + "(" + ps + ") -> Int { q.length() }", "let d = pat(3); " + before + "; for i in 0..<3 { k = " + call + " }; ignore(k); s.b(d)")
-    assert(if fine { j.contains("\"ok\":true") } else { vt_count(j, "\"code\"") == 1 && j.contains("E_VERIFY_ALIASING") }, name + "\n" + j)
+    assert((ds.length() > 0) == row.2, cn_codes(ds) + "for\n" + text)
   }
 }
 
@@ -579,16 +500,16 @@ test "names: what else has the name of what makes the value of a mutex, or gives
 
 ///|
 test "names: what else has the name of `panic`, which gives no value" {
-  let head = "struct U { d : Bytes }\nstruct S { mut d : Bytes }\n#verify\nfn S::u(mut self : S, _m : U) -> Int { 1 }\nlet STASH : U = U::{ d: Bytes::new(1) }\nfn mk() -> Result[U, Int] { Ok(U::{ d: Bytes::new(1) }) }\n"
+  let head = "struct U { d : Bytes }\nlet STASH : U = U::{ d: Bytes::new(1) }\nfn mk() -> Result[U, Int] { Ok(U::{ d: Bytes::new(1) }) }\n"
   for row in [
     ("", true),
     ("let panic : Int = 1", true),
     ("let panic : (String) -> U = fn(_m : String) -> U { STASH }", false),
     ("fn panic(_m : String) -> U { STASH }", false),
   ] {
-    let src = head + row.0 + "\nfn unw[X](o : Result[U, X]) -> U { match o { Ok(v) => v; Err(_) => panic(\"\") } }\npub fn q(mut s : S) -> Int { s.u(unw(mk())) }\n"
+    let src = head + row.0 + "\nfn unw[X](o : Result[U, X]) -> U { match o { Ok(v) => v; Err(_) => panic(\"\") } }\npub fn q() -> Unit { let _ = Mutex::new(unw(mk())) }\n"
     let got = cn_errors(src)
-    assert(got == (if row.1 { "" } else { "E_VERIFY_ALIASING:9 " }), got + "for\n" + src)
+    assert(got == (if row.1 { "" } else { "E_NOT_SEND:6 " }), got + "for\n" + src)
   }
 }
 

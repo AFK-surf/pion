@@ -201,11 +201,11 @@ else:
 rc, j = docs_json()
 names = [t["name"] for t in j.get("topics", [])]
 check("docs --json lists topics", rc == 0 and j.get("ok") is True and j.get("mode") == "list"
-      and names == ["syntax", "types", "verify", "builtins", "errors", "cli", "world", "std"], j)
+      and names == ["syntax", "types", "lean", "builtins", "errors", "cli", "world", "std"], j)
 check("docs --json index size (hand-written 45,000 + std topic 12,000 at most)", 20_000 <= j.get("bytes", 0) <= 57_000, j.get("bytes"))
 print(f"index: {j.get('entries')} entries, {j.get('bytes')} bytes")
 rc, out, _ = run("docs")
-check("docs text listing", rc == 0 and "topics:" in out and "verify" in out, out)
+check("docs text listing", rc == 0 and "topics:" in out and "lean" in out, out)
 
 
 def keys(j):
@@ -213,16 +213,16 @@ def keys(j):
 
 
 # 3. Topics.
-rc, j = docs_json("verify")
-check("docs verify", rc == 0 and j["ok"] and j["mode"] == "topic" and "verify/#verify" in keys(j)
+rc, j = docs_json("lean")
+check("docs lean", rc == 0 and j["ok"] and j["mode"] == "topic" and "lean/extract-lean" in keys(j)
       and any("Float" in e["body"] for e in j["entries"]), j)
 rc, j = docs_json("builtins")
 bodies = "\n".join(e["body"] for e in j.get("entries", []))
 check("docs builtins", rc == 0 and j["ok"] and "builtins/Array" in keys(j)
       and "methods(Array):" in bodies and " push " in bodies and "methods(Map):" in bodies, keys(j))
-rc, j = docs_json("errors", "verify")
-check("docs errors <heading>", rc == 0 and j["ok"] and j["count"] >= 7
-      and all(e["key"].startswith("E_VERIFY") or "verify" in (e["title"] + e["key"]).lower() for e in j["entries"]), keys(j))
+rc, j = docs_json("errors", "mut")
+check("docs errors <heading>", rc == 0 and j["ok"] and j["count"] >= 2
+      and all("mut" in (e["title"] + e["key"]).lower() for e in j["entries"]), keys(j))
 
 # 4. Symbols.
 rc, j = docs_json("E_PROFILE_STRIPPED")
@@ -235,8 +235,8 @@ rc, j = docs_json("Array::push")
 check("docs Array::push", rc == 0 and j["ok"] and keys(j) == ["builtins/Array"], j)
 rc, j = docs_json("Int64::to_double")
 check("docs Int64::to_double (alias type)", rc == 0 and keys(j) == ["builtins/Int"], j)
-rc, j = docs_json("#verify")
-check("docs #verify", rc == 0 and keys(j) == ["verify/#verify"], j)
+rc, j = docs_json("verify")
+check("docs verify (alias)", rc == 0 and keys(j) == ["lean/extract-lean"], j)
 rc, j = docs_json("World")
 check("docs World", rc == 0 and keys(j) == ["world/World"] and "fs_read" in j["entries"][0]["body"], j)
 gen = runpy.run_path(str(root / "scripts/gen-docs-index.py"))
@@ -288,13 +288,13 @@ with tempfile.TemporaryDirectory() as d:
           and jl["entries"][0]["body"].startswith("signatures: unavailable"), p.stdout + p.stderr)
 
 # 5. Search.
-rc, j = docs_json("search", "verify", "float")
-check("docs search verify float", rc == 0 and j["ok"] and j["mode"] == "search" and j["count"] >= 1
-      and all("verify" in (e["topic"] + e["key"] + e["title"] + e["body"]).lower()
+rc, j = docs_json("search", "model", "float")
+check("docs search model float", rc == 0 and j["ok"] and j["mode"] == "search" and j["count"] >= 1
+      and all("model" in (e["topic"] + e["key"] + e["title"] + e["body"]).lower()
               and "float" in (e["topic"] + e["key"] + e["title"] + e["body"]).lower() for e in j["entries"]), j)
-rc, j = docs_json("--topic", "verify", "--search", "closure")
-check("docs --topic verify --search closure", rc == 0 and j["ok"] and j["count"] >= 1
-      and all(e["topic"] == "verify" for e in j["entries"]), j)
+rc, j = docs_json("--topic", "lean", "--search", "closure")
+check("docs --topic lean --search closure", rc == 0 and j["ok"] and j["count"] >= 1
+      and all(e["topic"] == "lean" for e in j["entries"]), j)
 rc, j = docs_json("search", "e")
 check("docs search default limit 30", rc == 0 and j["count"] == 30 and j["total"] > 30 and j["truncated"] is True, j.get("count"))
 rc, j = docs_json("search", "e", "--limit", "3")
@@ -311,7 +311,7 @@ check("docs search miss", rc == 1 and j.get("ok") is False and j.get("code") == 
 rc, j = docs_json("--topic", "nosuch", "x")
 check("docs unknown --topic", rc == 1 and j.get("ok") is False and j.get("code") == "E_INVALID_ARGS", j)
 for bad in ("0", "-2", "x"):
-    rc, j = docs_json("search", "verify", "--limit", bad)
+    rc, j = docs_json("search", "model", "--limit", bad)
     check(f"docs --limit {bad}", rc == 1 and j.get("ok") is False and j.get("code") == "E_INVALID_ARGS", j)
 rc, j = docs_json("--bogus")
 check("docs unknown option", rc == 1 and j.get("ok") is False and j.get("code") == "E_INVALID_ARGS", j)
@@ -336,8 +336,8 @@ check("docs jsx", rc == 0 and keys(j) == ["syntax/tags"], j)
 # 6b. Review round 2 regressions: blank words, --topic "", Type::method parsing, search forms.
 rc, j = docs_json("  World")
 check("docs '  World' (leading spaces)", rc == 0 and keys(j) == ["world/World"], j)
-rc, j = docs_json("  verify  ")
-check("docs '  verify  ' (topic with spaces)", rc == 0 and j.get("mode") == "topic" and "verify/#verify" in keys(j), j)
+rc, j = docs_json("  lean  ")
+check("docs '  lean  ' (topic with spaces)", rc == 0 and j.get("mode") == "topic" and "lean/extract-lean" in keys(j), j)
 rc, j = docs_json("   ")
 check("docs '   ' (blank query: miss, no suggestions)", rc == 1 and j.get("ok") is False
       and j.get("code") == "E_DOCS_NOT_FOUND" and j.get("suggestions") == [], j)
@@ -347,8 +347,8 @@ rc, j = docs_json("Array::methods(Array):")
 check("docs Array::methods(Array): is a miss", rc == 1 and j.get("ok") is False, j)
 rc, j = docs_json("array::push")
 check("docs array::push (case-insensitive)", rc == 0 and keys(j) == ["builtins/Array"], j)
-rc, j = docs_json("search", "verify", "--search", "float")
-check("docs search verify --search float", rc == 0 and j.get("mode") == "search" and j.get("query") == "verify float"
+rc, j = docs_json("search", "model", "--search", "float")
+check("docs search model --search float", rc == 0 and j.get("mode") == "search" and j.get("query") == "model float"
       and j["count"] >= 1, j)
 rc, j = docs_json("--topic", "cli", "search")
 check("docs --topic cli search -> cli/search", rc == 0 and j.get("mode") == "symbol" and keys(j) == ["cli/search"], j)

@@ -2,7 +2,7 @@
 set -eu
 
 # Translation-validation gate for QBE's SSA optimisations
-# (`tools/qbe_tv`, the `#verify` kernel; `tools/qbe_tv_cli`, the front end).
+# (`tools/qbe_tv`, the kernel; `tools/qbe_tv_cli`, the front end).
 #
 #   1. build `qbe-tv` with <pionc>;
 #   2. compile tests/tv/opt_suite.pion and tests/lean/{codec,algos,captable}

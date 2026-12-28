@@ -1,6 +1,6 @@
 ///|
 // =============================================================================
-// Fresh aggregates (`E_VERIFY_ALIASING` evidence)
+// Fresh aggregates
 // =============================================================================
 //
 // A call hands its caller a fresh value when nothing outside the result can
@@ -316,17 +316,6 @@ fn fn_hides_callee(tc : TypeChecker, fd : FnDecl) -> Bool {
 }
 
 ///|
-/// `fn_hides_callee` for what a loop repeats. Names bound outside the loop, its
-/// variables included, are in `env`, where `flat_call_arg_allowed` looks first.
-fn loop_hides_callee(tc : TypeChecker, cond : Option[Expr], step : Option[Stmt], body : Array[Stmt]) -> Bool {
-  let s = agg_scan_new()
-  match cond { Some(c) => agg_scan_cond(s, c, false); None => () }
-  match step { Some(st) => agg_scan_stmt(s, st, false); None => () }
-  agg_scan_stmts(s, body, false)
-  agg_scan_hides_callee(s, tc)
-}
-
-///|
 /// Parameters and everything the body binds; the tail is not among `rets`.
 fn agg_scan_fn(fd : FnDecl, tail : Expr) -> AggScan {
   let s = agg_scan_new()
@@ -418,7 +407,7 @@ fn agg_built_at(
   }
   for x in c.rest {
     if flat_expr_mentions_any(x, other) ||
-      !flat_expr_safe(tc, None, known, x, flat, false, "", []) {
+      !flat_expr_safe(tc, known, x, flat, false, "", []) {
       return false
     }
   }
@@ -700,7 +689,7 @@ fn agg_local_moves(c : AggFresh, n : String, ty : Ty) -> Bool {
         } else if ty_is_flat_unique(c.tc, ty) {
           let known = agg_known_tys(c)
           known.set(n, ty)
-          flat_stmts_safe(c.tc, None, known, between, [n], false, "", [])
+          flat_stmts_safe(c.tc, known, between, [n], false, "", [])
         } else {
           !flat_stmts_mention_any(between, [n])
         }
@@ -712,54 +701,6 @@ fn agg_local_moves(c : AggFresh, n : String, ty : Ty) -> Bool {
     i = i + 1
   }
   false
-}
-
-///|
-/// `fn[T] ok(r : Result[T, E]) -> T { match r { Ok(v) => v; Err(_) => panic("..") } }`:
-/// the function returns a part of its first argument and keeps nothing, so its
-/// result is as fresh as that argument. Generic functions only: their bodies
-/// are present wherever the package's files are checked apart.
-fn fn_relays_payload(tc : TypeChecker, name : String) -> Bool {
-  let fi = match tc.fns.get(name) { Some(x) => x; None => return false }
-  let fd = fi.decl
-  if fi.is_imported || fd.type_params.length() == 0 || fd.params.length() == 0 || fd.body.length() != 1 { return false }
-  let mut i = 0
-  while i < fd.params.length() {
-    let p = fd.params[i]
-    if p.is_mut || p.is_into || p.default_expr is Some(_) || i > 0 && (i >= fi.param_tys.length() || !agg_ty_is_copy(tc, fi.param_tys[i])) {
-      return false
-    }
-    i = i + 1
-  }
-  match fd.body[0] {
-    SExpr(EMatch(EIdent(p, _), arms, _), _) | SReturn(Some(EMatch(EIdent(p, _), arms, _)), _) if p == fd.params[0].name => {
-      for arm in arms {
-        if arm.guard_expr is Some(_) { return false }
-        let relays = match (arm.pat, arm.body) {
-          (PVariant(_, _, subs, _, _), EIdent(x, _)) =>
-            subs.length() == 1 && (match subs[0] { PIdent(v, _) => v == x; _ => false })
-          _ => false
-        }
-        if !relays {
-          // `Err(panic) => panic("..")` calls the payload.
-          let ns : Array[String] = []
-          mg_pat_collect_names(arm.pat, ns)
-          if ns.contains("panic") || ns.contains("abort") || !agg_diverges(tc, arm.body) { return false }
-        }
-      }
-      true
-    }
-    _ => false
-  }
-}
-
-///|
-fn agg_diverges(tc : TypeChecker, e : Expr) -> Bool {
-  match e {
-    ECall(EIdent(n, _), _, _) => (n == "panic" || n == "abort") && call_is_builtin(tc, n)
-    EBlock(stmts, _) if stmts.length() == 1 => match stmts[0] { SExpr(x, _) => agg_diverges(tc, x); _ => false }
-    _ => false
-  }
 }
 
 ///|

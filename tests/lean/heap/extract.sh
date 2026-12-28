@@ -1,16 +1,16 @@
 #!/bin/sh
 set -eu
-# extract.sh <pionc> <out>: what `pionc extract-lean --heap` writes for the test packages.
-#   <out>/run   heap_cases, code and diff_cases, which exec.py makes runnable;
-#   <out>/real  the first two and heap_forms, to be checked against `PionLean.Sem`.
+# extract.sh <pionc> <out>: what `pionc extract-lean` writes for the packages of
+# tests/lean/extract-pkgs.txt, those of `check` in <out>/check, those of `run` in <out>/run.
 PIONC=$1
 OUT=$2
-LEAN=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
 rm -rf "$OUT"
 mkdir -p "$OUT"
-for p in heap/heap_cases heap/code diff/diff_cases; do
-  "$PIONC" extract-lean --heap --out "$OUT/run" "$LEAN/$p"
-done
-for p in heap_cases code heap_forms; do
-  "$PIONC" extract-lean --heap --out "$OUT/real" "$LEAN/heap/$p"
-done
+while read -r what pkg; do
+  case "$what" in
+    ''|'#'*) ;;
+    check|run) "$PIONC" extract-lean --out "$OUT/$what" "$ROOT/$pkg" ;;
+    *) echo "FAIL: tests/lean/extract-pkgs.txt: $what $pkg" >&2; exit 1 ;;
+  esac
+done < "$ROOT/tests/lean/extract-pkgs.txt"

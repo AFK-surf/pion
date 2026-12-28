@@ -79,26 +79,16 @@ fn ty_sum_find_enum(tc : TypeChecker, name : String) -> Option[EnumInfo] {
 ///|
 /// Declaration-level monotone summaries (`PureSendSummary`, cached only when
 /// `tc.in_pass3 == true`), mirroring `pure_send_decl_summary`:
-///   kind 0 (`v_unique_cache`):     `ok` = NOT unique
-///   kind 1 (`v_float_cache`):      `ok` = NO float (`Double`/`Float`)
 ///   kind 2 (`custom_eq_cache`):    `ok` = NO custom `impl Eq`
 ///   kind 3 (`ty_has_fn_cache`):    `ok` = NO `TFn`/`TError`/`TDynTrait`/unknown
-///   kind 4 (`v_eq_tparams_cache`): `req[i]` = formal param `i` reachable for Eq (matches `collect_eq_tparams_rec`)
 ///   kind 5 (`ty_plain_cache`):     `ok` = plain data all the way down (`ty_is_plain`)
-/// Kinds 0, 1 and 4 are only asked by the `#verify` rules.
 fn ty_sum_cache(tc : TypeChecker, kind : Int) -> Map[String, PureSendSummary] {
-  if kind == 0 {
-    tc.v_unique_cache
-  } else if kind == 1 {
-    tc.v_float_cache
-  } else if kind == 2 {
+  if kind == 2 {
     tc.custom_eq_cache
   } else if kind == 3 {
     tc.ty_has_fn_cache
-  } else if kind == 5 {
-    tc.ty_plain_cache
   } else {
-    tc.v_eq_tparams_cache
+    tc.ty_plain_cache
   }
 }
 
@@ -191,36 +181,6 @@ fn ty_sum_get_or_add(
     idx_map.set(key, idx)
     return idx
   }
-  if kind == 4 {
-    match tc_lookup_builtin_eq_impl(tc, name) {
-      Some(iinfo) => {
-        let req : Array[Bool] = []
-        let mut bi = 0
-        while bi < iinfo.target_param_bounds.length() {
-          req.push(str_arr_contains(iinfo.target_param_bounds[bi], "@builtin:Eq"))
-          bi = bi + 1
-        }
-        let idx = nodes.length()
-        nodes.push(PureDeclNode::{
-          key: key,
-          is_struct: is_struct,
-          name: name,
-          tparams: [],
-          from_cache: false,
-          expanded: true,
-          base_ok: true,
-          has_unknown: false,
-          req: req,
-          rev_deps: [],
-          rev_conds: [],
-          conds: [],
-        })
-        idx_map.set(key, idx)
-        return idx
-      }
-      None => ()
-    }
-  }
   let tparams_opt : Option[Array[String]] = if is_struct {
     match ty_sum_lookup_struct(tc, kind, name) {
       Some(si) => Some(si.decl.type_params)
@@ -302,20 +262,13 @@ fn ty_sum_ingest_nominal(
   }
   if nodes[cidx].has_unknown {
     pure_decl_mark_unk(nodes, unk_q, owner_idx)
-    if kind == 4 && nodes[cidx].tparams.length() == 0 {
-      let mut ai = 0
-      while ai < cargs.length() {
-        work.push(cargs[ai])
-        ai = ai + 1
-      }
-    }
   }
   let mut m = 0
   while m < nodes[cidx].req.length() {
     if nodes[cidx].req[m] {
       if m < cargs.length() {
         work.push(cargs[m])
-      } else if kind == 0 || kind == 3 || kind == 5 {
+      } else if kind == 3 || kind == 5 {
         pure_decl_mark_bad(nodes, bad_q, owner_idx)
         return
       }
@@ -329,13 +282,12 @@ fn ty_sum_ingest_nominal(
           activated: false,
         })
         nodes[cidx].rev_conds.push((owner_idx, ci))
-      } else if kind == 0 || kind == 3 || kind == 5 {
-        let missing_ty = if kind == 0 { TArray(TInt) } else { TError }
+      } else if kind == 3 || kind == 5 {
         let ci = nodes[owner_idx].conds.length()
         nodes[owner_idx].conds.push(PureDeclCond::{
           target_idx: cidx,
           param_idx: m,
-          arg_ty: missing_ty,
+          arg_ty: TError,
           activated: false,
         })
         nodes[cidx].rev_conds.push((owner_idx, ci))
@@ -382,29 +334,11 @@ fn ty_sum_ingest_ty(
       continue
     }
     match cur {
-      TArray(e) | TFixedArray(e) =>
-        if kind == 0 {
-          pure_decl_mark_bad(nodes, bad_q, owner_idx)
-        } else {
-          work.push(e)
-        }
-      TBytes | TBytesView | TStringBuilder =>
-        if kind == 0 {
-          pure_decl_mark_bad(nodes, bad_q, owner_idx)
-        }
-      TDouble | TFloat =>
-        if kind == 1 {
-          pure_decl_mark_bad(nodes, bad_q, owner_idx)
-        }
+      TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) => work.push(e)
       TFn(_, _) | TError | TDynTrait(_) =>
         if kind == 3 {
           pure_decl_mark_bad(nodes, bad_q, owner_idx)
         }
-      TImmArray(e) =>
-        if kind != 0 {
-          work.push(e)
-        }
-      TOption(e) => work.push(e)
       TChannel(e) | TMutex(e) | TStrong(e) | TWeak(e) =>
         if kind == 3 {
           work.push(e)
@@ -414,9 +348,7 @@ fn ty_sum_ingest_ty(
         work.push(b)
       }
       TMap(k, v) =>
-        if kind == 0 {
-          pure_decl_mark_bad(nodes, bad_q, owner_idx)
-        } else if kind == 1 || kind == 3 {
+        if kind == 3 {
           work.push(k)
           work.push(v)
         }
@@ -430,7 +362,7 @@ fn ty_sum_ingest_ty(
       TParam(pn) => {
         let found = ty_sum_find_tparam_rev(nodes[owner_idx].tparams, pn)
         if found < 0 {
-          if kind == 0 || kind == 3 || kind == 5 {
+          if kind == 3 || kind == 5 {
             pure_decl_mark_bad(nodes, bad_q, owner_idx)
           }
         } else if !nodes[owner_idx].req[found] {
@@ -513,7 +445,7 @@ fn ty_sum_decl_summary(
           }
           Some(si) => {
             let mut has_mut = false
-            if kind == 0 || kind == 5 {
+            if kind == 5 {
               let mut fi = 0
               while fi < si.field_muts.length() {
                 if si.field_muts[fi] {
@@ -676,40 +608,20 @@ fn ty_sum_ok_mode_seen_known(
         return false
       }
       match cur {
-        TArray(e) | TFixedArray(e) =>
-          if kind == 0 {
-            return false
-          } else {
-            cur = e
-            continue
-          }
-        TBytes | TBytesView | TStringBuilder =>
-          if kind == 0 {
-            return false
-          }
-        TDouble | TFloat =>
-          if kind == 1 {
-            return false
-          }
+        TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) => {
+          cur = e
+          continue
+        }
         TFn(_, _) | TError | TDynTrait(_) =>
           if kind == 3 {
             return false
           }
         TParam(_) =>
-          if kind == 0 || kind == 3 || kind == 5 {
+          if kind == 3 || kind == 5 {
             if !tparam_ok {
               return false
             }
           }
-        TImmArray(e) =>
-          if kind != 0 {
-            cur = e
-            continue
-          }
-        TOption(e) => {
-          cur = e
-          continue
-        }
         TChannel(e) | TMutex(e) | TStrong(e) | TWeak(e) =>
           if kind == 3 {
             cur = e
@@ -724,9 +636,7 @@ fn ty_sum_ok_mode_seen_known(
           continue
         }
         TMap(k, v) =>
-          if kind == 0 {
-            return false
-          } else if kind == 1 || kind == 3 {
+          if kind == 3 {
             match work {
               Some(ws) => ws.push(v)
               None => work = Some([v])
@@ -764,7 +674,7 @@ fn ty_sum_ok_mode_seen_known(
           while j < req.length() {
             if req[j] {
               if j >= args.length() {
-                if kind == 0 || kind == 3 || kind == 5 {
+                if kind == 3 || kind == 5 {
                   return false
                 }
               } else if !pushed {
@@ -794,7 +704,7 @@ fn ty_sum_ok_mode_seen_known(
           while j < req.length() {
             if req[j] {
               if j >= args.length() {
-                if kind == 0 || kind == 3 || kind == 5 {
+                if kind == 3 || kind == 5 {
                   return false
                 }
               } else if !pushed {

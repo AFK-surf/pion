@@ -3,7 +3,7 @@ Helpers shared by the proofs over extracted code: bind / `spec` rules and
 non-overflowing wrapping `Int` arithmetic.
 -/
 import PionLean
-open Aeneas Aeneas.Std Result Pion WP
+open Aeneas Aeneas.Std Result Pion «WP»
 
 namespace PionProofs
 

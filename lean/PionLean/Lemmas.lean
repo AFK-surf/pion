@@ -1,6 +1,6 @@
 /-
 `@[step]` specifications of the fallible `PionLean` operations, so proofs over
-extracted code can run `step` / `step*` (Aeneas' new name for `progress`).
+models can run `step` / `step*` (Aeneas' new name for `progress`).
 -/
 import PionLean.Basic
 
@@ -46,75 +46,97 @@ namespace Pion
   unfold U32.rem
   exact Std.U32.rem_spec x hnz
 
+/-- A count within the width is the count of the shift. -/
+theorem i32_count {y : Std.I32} {m : Nat} (h0 : 0 ≤ y.val) (h1 : y.val < m) : y.bv.toNat % m = y.val.toNat := by
+  have h : y.val = y.bv.toInt := rfl
+  rw [BitVec.toInt_eq_toNat_cond] at h
+  split at h
+  · rw [Nat.mod_eq_of_lt (by omega)]; omega
+  · omega
+theorem i64_count {y : Std.I64} {m : Nat} (h0 : 0 ≤ y.val) (h1 : y.val < m) : y.bv.toNat % m = y.val.toNat := by
+  have h : y.val = y.bv.toInt := rfl
+  rw [BitVec.toInt_eq_toNat_cond] at h
+  split at h
+  · rw [Nat.mod_eq_of_lt (by omega)]; omega
+  · omega
+theorem i8_count {y : Std.I8} {m : Nat} (h0 : 0 ≤ y.val) (h1 : y.val < m) : y.bv.toNat % m = y.val.toNat := by
+  have h : y.val = y.bv.toInt := rfl
+  rw [BitVec.toInt_eq_toNat_cond] at h
+  split at h
+  · rw [Nat.mod_eq_of_lt (by omega)]; omega
+  · omega
+theorem u32_count {y : Std.U32} {m : Nat} (h : y.val < m) : y.bv.toNat % m = y.val := Nat.mod_eq_of_lt h
+theorem u64_count {y : Std.U64} {m : Nat} (h : y.val < m) : y.bv.toNat % m = y.val := Nat.mod_eq_of_lt h
+
 @[step] theorem I32.shl_spec (x : Std.I32) {y : Std.I32} (h0 : 0 ≤ y.val) (h1 : y.val < 32) :
     I32.shl x y ⦃ z => z.bv = x.bv <<< y.val.toNat ⦄ := by
   unfold I32.shl
-  simp [h0, h1]
+  simp [i32_count h0 h1]
 
 @[step] theorem I32.shr_spec (x : Std.I32) {y : Std.I32} (h0 : 0 ≤ y.val) (h1 : y.val < 32) :
     I32.shr x y ⦃ z => z.bv = x.bv.sshiftRight y.val.toNat ⦄ := by
   unfold I32.shr
-  simp [h0, h1]
+  simp [i32_count h0 h1]
 
 @[step] theorem I64.shl_i32_spec (x : Std.I64) {y : Std.I32} (h0 : 0 ≤ y.val) (h1 : y.val < 64) :
     I64.shl_i32 x y ⦃ z => z.bv = x.bv <<< y.val.toNat ⦄ := by
   unfold I64.shl_i32
-  simp [h0, h1]
+  simp [i32_count h0 h1]
 
 @[step] theorem I64.shr_i32_spec (x : Std.I64) {y : Std.I32} (h0 : 0 ≤ y.val) (h1 : y.val < 64) :
     I64.shr_i32 x y ⦃ z => z.bv = x.bv.sshiftRight y.val.toNat ⦄ := by
   unfold I64.shr_i32
-  simp [h0, h1]
+  simp [i32_count h0 h1]
 
 @[step] theorem U32.shl_i32_spec (x : Std.U32) {y : Std.I32} (h0 : 0 ≤ y.val) (h1 : y.val < 32) :
     U32.shl_i32 x y ⦃ z => z.bv = x.bv <<< y.val.toNat ⦄ := by
   unfold U32.shl_i32
-  simp [h0, h1]
+  simp [i32_count h0 h1]
 
 @[step] theorem U32.shr_i32_spec (x : Std.U32) {y : Std.I32} (h0 : 0 ≤ y.val) (h1 : y.val < 32) :
     U32.shr_i32 x y ⦃ z => z.bv = x.bv >>> y.val.toNat ⦄ := by
   unfold U32.shr_i32
-  simp [h0, h1]
+  simp [i32_count h0 h1]
 
 @[step] theorem U64.shl_i32_spec (x : Std.U64) {y : Std.I32} (h0 : 0 ≤ y.val) (h1 : y.val < 64) :
     U64.shl_i32 x y ⦃ z => z.bv = x.bv <<< y.val.toNat ⦄ := by
   unfold U64.shl_i32
-  simp [h0, h1]
+  simp [i32_count h0 h1]
 
 @[step] theorem U64.shr_i32_spec (x : Std.U64) {y : Std.I32} (h0 : 0 ≤ y.val) (h1 : y.val < 64) :
     U64.shr_i32 x y ⦃ z => z.bv = x.bv >>> y.val.toNat ⦄ := by
   unfold U64.shr_i32
-  simp [h0, h1]
+  simp [i32_count h0 h1]
 
 @[step] theorem I64.shl_spec (x : Std.I64) {y : Std.I64} (h0 : 0 ≤ y.val) (h1 : y.val < 64) :
     I64.shl x y ⦃ z => z.bv = x.bv <<< y.val.toNat ⦄ := by
   unfold I64.shl
-  simp [h0, h1]
+  simp [i64_count h0 h1]
 
 @[step] theorem I64.shr_spec (x : Std.I64) {y : Std.I64} (h0 : 0 ≤ y.val) (h1 : y.val < 64) :
     I64.shr x y ⦃ z => z.bv = x.bv.sshiftRight y.val.toNat ⦄ := by
   unfold I64.shr
-  simp [h0, h1]
+  simp [i64_count h0 h1]
 
 @[step] theorem U32.shl_spec (x : Std.U32) {y : Std.U32} (h : y.val < 32) :
     U32.shl x y ⦃ z => z.bv = x.bv <<< y.val ⦄ := by
   unfold U32.shl
-  simp [h]
+  simp [Nat.mod_eq_of_lt h]
 
 @[step] theorem U32.shr_spec (x : Std.U32) {y : Std.U32} (h : y.val < 32) :
     U32.shr x y ⦃ z => z.bv = x.bv >>> y.val ⦄ := by
   unfold U32.shr
-  simp [h]
+  simp [Nat.mod_eq_of_lt h]
 
 @[step] theorem U64.shl_spec (x : Std.U64) {y : Std.U64} (h : y.val < 64) :
     U64.shl x y ⦃ z => z.bv = x.bv <<< y.val ⦄ := by
   unfold U64.shl
-  simp [h]
+  simp [Nat.mod_eq_of_lt h]
 
 @[step] theorem U64.shr_spec (x : Std.U64) {y : Std.U64} (h : y.val < 64) :
     U64.shr x y ⦃ z => z.bv = x.bv >>> y.val ⦄ := by
   unfold U64.shr
-  simp [h]
+  simp [Nat.mod_eq_of_lt h]
 
 @[step] theorem U64.div_spec (x : Std.U64) {y : Std.U64} (hnz : y.val ≠ 0) :
     U64.div x y ⦃ z => z.val = x.val / y.val ⦄ := by
@@ -142,22 +164,22 @@ namespace Pion
 @[step] theorem I8.shl_spec (x : Std.I8) {y : Std.I8} (h0 : 0 ≤ y.val) (h1 : y.val < 8) :
     I8.shl x y ⦃ z => z.bv = x.bv <<< y.val.toNat ⦄ := by
   unfold I8.shl
-  simp [h0, h1]
+  simp [i8_count (m := 64) h0 (by omega)]
 
 @[step] theorem I8.shr_spec (x : Std.I8) {y : Std.I8} (h0 : 0 ≤ y.val) (h1 : y.val < 8) :
     I8.shr x y ⦃ z => z.bv = x.bv.sshiftRight y.val.toNat ⦄ := by
   unfold I8.shr
-  simp [h0, h1]
+  simp [i8_count (m := 64) h0 (by omega)]
 
 @[step] theorem I8.shl_i32_spec (x : Std.I8) {y : Std.I32} (h0 : 0 ≤ y.val) (h1 : y.val < 8) :
     I8.shl_i32 x y ⦃ z => z.bv = x.bv <<< y.val.toNat ⦄ := by
   unfold I8.shl_i32
-  simp [h0, h1]
+  simp [i32_count (m := 64) h0 (by omega)]
 
 @[step] theorem I8.shr_i32_spec (x : Std.I8) {y : Std.I32} (h0 : 0 ≤ y.val) (h1 : y.val < 8) :
     I8.shr_i32 x y ⦃ z => z.bv = x.bv.sshiftRight y.val.toNat ⦄ := by
   unfold I8.shr_i32
-  simp [h0, h1]
+  simp [i32_count (m := 64) h0 (by omega)]
 
 /-! ## Containers -/
 

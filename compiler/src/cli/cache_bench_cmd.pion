@@ -404,6 +404,7 @@ fn drv_cache_clear_impl(
   let s_tmeta = drv_clear_dir_files(world, drv_join_path(cache_dir, "testmeta"))
   let s_tres = drv_clear_dir_files(world, drv_join_path(cache_dir, "testres"))
   let s_rfp = drv_clear_dir_files(world, drv_join_path(cache_dir, "reachfp"))
+  // Older compilers kept a bucket of Lean modules.
   let s_lean = drv_clear_dir_files(world, drv_join_path(cache_dir, "lean"))
   let s_sig = drv_clear_dir_files(world, drv_join_path(cache_dir, "sig"))
   let s_ssa = drv_clear_dir_files(world, drv_join_path(cache_dir, "ssa"))
@@ -724,7 +725,6 @@ fn drv_run_cache_cmd(world : World, args : Array[String]) -> Int {
     let s_rfp = drv_bucket_stats(world, cache_dir, "reachfp")
     let s_schedule = drv_bucket_stats(world, cache_dir, "test-schedule")
     let s_tmeta = DrvDirStats::{ files: s_tmeta0.files + s_tres.files + s_rfp.files + s_schedule.files, bytes: s_tmeta0.bytes + s_tres.bytes + s_rfp.bytes + s_schedule.bytes }
-    let s_lean = drv_bucket_stats(world, cache_dir, "lean")
     let s_sig1 = drv_bucket_stats(world, cache_dir, "sig")
     let s_sig2 = drv_bucket_stats(world, cache_dir, "usig")
     let s_sig3 = drv_bucket_stats(world, cache_dir, "ssa")
@@ -746,8 +746,8 @@ fn drv_run_cache_cmd(world : World, args : Array[String]) -> Int {
     let (s_git, s_git_co, s_git_sp) = drv_git_cache_stats(world, git_root)
     let bin_files = s_bin1.files + s_bin2.files + s_prov.files + s_bin3.files + s_tmeta.files
     let bin_bytes = s_bin1.bytes + s_bin2.bytes + s_prov.bytes + s_bin3.bytes + s_tmeta.bytes
-    let sig_files = s_sig1.files + s_sig2.files + s_sig3.files + s_lean.files
-    let sig_bytes = s_sig1.bytes + s_sig2.bytes + s_sig3.bytes + s_lean.bytes
+    let sig_files = s_sig1.files + s_sig2.files + s_sig3.files
+    let sig_bytes = s_sig1.bytes + s_sig2.bytes + s_sig3.bytes
     let total_files = s_obj.files + bin_files + sig_files + s_ccver.files + s_hstat.files + s_git.files + s_pre.removed_files
     let total_bytes = s_obj.bytes + bin_bytes + sig_bytes + s_ccver.bytes + s_hstat.bytes + s_git.bytes + s_pre.removed_bytes
     if as_json {
@@ -2091,7 +2091,7 @@ fn drv_pack_ci_note_dir(
 /// eviction removed.
 fn drv_pack_ci_cas_bucket_totals(world : World, cache_dir : String) -> (Int, Int64) {
   let buckets = [
-    "obj", "rt", "bin", "prov", "testbin", "benchbin", "testmeta", "testres", "reachfp", "sig", "usig", "ssa", "lean",
+    "obj", "rt", "bin", "prov", "testbin", "benchbin", "testmeta", "testres", "reachfp", "sig", "usig", "ssa",
     "ccver", "hstat", "test-schedule", "v1/prof_bm", "v1/cliid",
   ]
   let mut f = 0
@@ -2742,7 +2742,7 @@ fn drv_run_cache_pack_ci(world : World, args : Array[String], start : Int) -> In
     let (f5, b5) = drv_cas_reap_transients(
       world,
       cache_dir,
-      ["", "obj", "rt", "bin", "prov", "testbin", "benchbin", "testmeta", "testres", "reachfp", "sig", "usig", "ssa", "lean", "ccver", "hstat", "test-schedule"],
+      ["", "obj", "rt", "bin", "prov", "testbin", "benchbin", "testmeta", "testres", "reachfp", "sig", "usig", "ssa", "ccver", "hstat", "test-schedule"],
       now,
       0L,
     )
@@ -3130,7 +3130,6 @@ fn drv_run_doctor_cmd(world : World, args : Array[String]) -> Int {
   let st_schedule = drv_bucket_stats(world, cache_dir, "test-schedule")
   let st_tres = drv_bucket_stats(world, cache_dir, "testres")
   let st_rfp = drv_bucket_stats(world, cache_dir, "reachfp")
-  let st_lean = drv_bucket_stats(world, cache_dir, "lean")
   let st_sig = drv_bucket_stats(world, cache_dir, "sig")
   let st_usig = drv_bucket_stats(world, cache_dir, "usig")
   let st_ssa = drv_bucket_stats(world, cache_dir, "ssa")
@@ -3144,7 +3143,6 @@ fn drv_run_doctor_cmd(world : World, args : Array[String]) -> Int {
   st_tres.files +
   st_rfp.files +
   st_schedule.files +
-  st_lean.files +
   st_sig.files +
   st_usig.files +
   st_ssa.files +
@@ -3158,7 +3156,6 @@ fn drv_run_doctor_cmd(world : World, args : Array[String]) -> Int {
   st_tres.bytes +
   st_rfp.bytes +
   st_schedule.bytes +
-  st_lean.bytes +
   st_sig.bytes +
   st_usig.bytes +
   st_ssa.bytes +
@@ -3660,130 +3657,9 @@ fn drv_resolve_ws_pkg_roots(
 }
 
 ///|
-fn drv_hash_len_field(sb : StringBuilder, s : String) -> Unit {
-  sb.write_string(s.length().to_string())
-  sb.write_string(":")
-  sb.write_string(s)
-  sb.write_string("\n")
-}
-
-///|
-fn drv_extract_lean_cache_probe(
-  world : World,
-  cache_dir : String,
-  pin : DrvCasPinSession,
-  cache_key : String,
-  trace_cas : Bool,
-) -> Option[Array[LeanPkgOut]] {
-  let ek = "lean:" + cache_key
-  let cache_path = cache_dir + "/lean/" + cache_key + ".lcache"
-  if drv_cas_pin_and_verify(world, cache_dir, pin, [ek], [cache_path]) {
-    match fs_read(world, cache_path) {
-      Ok(raw) =>
-        match lean_cache_decode(raw) {
-          Some(outs) => {
-            if trace_cas {
-              io_eprintln(world, "[cas] extract-lean HIT key=" + drv_prefix16(cache_key))
-            }
-            drv_cas_record_and_evict_pinned(world, cache_dir, ek, raw.length().to_int64(), pin)
-            return Some(outs)
-          }
-          None => ()
-        }
-      Err(_) => ()
-    }
-  }
-  if trace_cas {
-    io_eprintln(world, "[cas] extract-lean MISS key=" + drv_prefix16(cache_key))
-  }
-  None
-}
-
-///|
-fn drv_extract_lean_cache_store(
-  world : World,
-  cache_dir : String,
-  pin : DrvCasPinSession,
-  cache_key : String,
-  outs : Array[LeanPkgOut],
-) -> Unit {
-  let ek = "lean:" + cache_key
-  let lean_dir = cache_dir + "/lean"
-  let _ = fs_mkdir_p(world, lean_dir)
-  let cache_path = lean_dir + "/" + cache_key + ".lcache"
-  let payload = lean_cache_encode(outs)
-  let tmp = drv_tmp_path(cache_path, drv_tmp_tag(world, cache_path))
-  match fs_write(world, tmp, payload) {
-    Ok(_) =>
-      if drv_cas_publish_file_pinned(world, cache_dir, pin, [ek], tmp, cache_path) {
-        drv_cas_record_and_evict_pinned(world, cache_dir, ek, payload.length().to_int64(), pin)
-      } else {
-        let _ = fs_remove(world, tmp)
-      }
-    Err(_) => {
-      let _ = fs_remove(world, tmp)
-    }
-  }
-}
-
-///|
-fn drv_extract_lean_write_and_report(
-  world : World,
-  out_dir : String,
-  as_json : Bool,
-  outs : Array[LeanPkgOut],
-) -> Int {
-  let mut oi = 0
-  while oi < outs.length() {
-    let o = outs[oi]
-    let _ = fs_mkdir_p(world, drv_join_path(out_dir, o.lean_mod))
-    // `FunsExternal.lean` is the user's: it is (re)written only when absent or
-    // still identical to the previously generated template (never edited).
-    let old_tmpl = match fs_read(world, drv_join_path(out_dir, o.lean_mod + "/FunsExternal_Template.lean")) {
-      Ok(t) => t
-      Err(_) => ""
-    }
-    let mut fi = 0
-    while fi < o.files.length() {
-      let f = o.files[fi]
-      let path = drv_join_path(out_dir, f.path)
-      let mut write = !f.only_if_absent || !fs_exists(world, path)
-      if !write && old_tmpl.length() > 0 {
-        match fs_read(world, path) {
-          Ok(cur) => write = cur == old_tmpl
-          Err(_) => ()
-        }
-      }
-      if write {
-        if !drv_write_text_atomic(world, path, f.content) {
-          return drv_cmd_fail(world, as_json, "failed to write " + path)
-        }
-      }
-      fi = fi + 1
-    }
-    oi = oi + 1
-  }
-  if as_json {
-    io_println(world, lean_extract_json(out_dir, outs))
-  } else {
-    oi = 0
-    while oi < outs.length() {
-      let o = outs[oi]
-      io_println(
-        world,
-        "extracted " + o.name + " -> " + drv_join_path(out_dir, o.lean_mod) + " (types=" + o.types.to_string() + ", funs=" + o.funs.to_string() + ", externals=" + o.externals.length().to_string() + ")",
-      )
-      oi = oi + 1
-    }
-  }
-  0
-}
-
-///|
-/// `extract-lean --heap`: the emitter that will replace the `#verify` one (`lean_sem.pion`).
 /// Writes `Pt/<Pkg>.lean` (types), `Px/<Pkg>/M<n>.lean` (functions) and `Px/<Pkg>.lean`, or nothing if a
 /// function has no Lean form.
-fn drv_extract_lean_heap(world : World, out_dir : String, as_json : Bool, inputs : Array[LlbcInput]) -> Int {
+fn drv_extract_lean_write(world : World, out_dir : String, as_json : Bool, inputs : Array[LlbcInput]) -> Int {
   let res = lean_sem_extract(inputs)
   if res.missing.length() > 0 {
     let msgs = StringBuilder()
@@ -3855,12 +3731,9 @@ fn drv_extract_lean_heap(world : World, out_dir : String, as_json : Bool, inputs
 }
 
 ///|
-/// `pionc extract-lean --out <dir> [--heap] [--pkg <name>|--package <name>|-p <name>]... [--locked] [--offline] [--json] [path]` (SPEC §5.5):
-/// type-checks (including the `#verify` rules) a file, package directory or
-/// workspace, builds the Pion-LLBC of its `#verify` closure and writes one
-/// `<out>/<Pkg>/{Types,Funs,FunsExternal_Template}.lean` set per extracted
-/// package (and `FunsExternal.lean` when it does not exist yet). Nothing is
-/// written when any diagnostic is reported.
+/// `pionc extract-lean --out <dir> [--pkg <name>|--package <name>|-p <name>]... [--locked] [--offline] [--json] [path]` (SPEC §5.5):
+/// type-checks a file, package directory or workspace and writes the Lean form of each selected package and of the
+/// packages it uses. Nothing is written when any diagnostic is reported.
 fn drv_run_extract_lean_cmd(world : World, args : Array[String]) -> Int {
   let mut as_json = false
   let mut ji = 2
@@ -3871,7 +3744,6 @@ fn drv_run_extract_lean_cmd(world : World, args : Array[String]) -> Int {
     ji = ji + 1
   }
   let mut locked = false
-  let mut heap = false
   let mut offline = false
   let mut out_dir = ""
   let only_pkgs : Array[String] = []
@@ -3885,8 +3757,6 @@ fn drv_run_extract_lean_cmd(world : World, args : Array[String]) -> Int {
       show_help = true
     } else if a == "--json" {
       as_json = true
-    } else if a == "--heap" {
-      heap = true
     } else if a == "--locked" {
       locked = true
     } else if a == "--offline" {
@@ -3936,6 +3806,8 @@ fn drv_run_extract_lean_cmd(world : World, args : Array[String]) -> Int {
         seen_only_pkgs.set(p, true)
         only_pkgs.push(p)
       }
+    } else if a.length() > 1 && drv_starts_with(a, "-") {
+      return drv_cmd_fail_code(world, as_json, "E_INVALID_ARGS", "unknown option `" + a + "` for `pionc extract-lean`")
     } else {
       targets.push(a)
     }
@@ -3958,14 +3830,9 @@ fn drv_run_extract_lean_cmd(world : World, args : Array[String]) -> Int {
       return drv_cmd_fail(world, as_json, "no target specified and no pion.toml in current directory")
     }
   }
-  let cache_dir = drv_resolve_cache_dir(world)
-  let trace_cas = drv_env_str(world, "PION_CAS_TRACE") == "1" || drv_env_str(world, "PION_TRACE_CAS") == "1"
-  let self_fp = drv_compute_self_fp(world, "extract-lean-v1")
-  let mut cache_key = ""
   let inputs : Array[LlbcInput] = []
   let diags : Array[Diagnostic] = []
   let mut handled = false
-  let pin = drv_cas_pin_open(world, cache_dir)
   if targets.length() == 1 {
     match drv_detect_manifest_dir(world, targets[0]) {
       Some(root_dir) => {
@@ -3976,7 +3843,6 @@ fn drv_run_extract_lean_cmd(world : World, args : Array[String]) -> Int {
         while opi < only_pkgs.length() {
           match drv_resolve_ws_pkg_roots(world, root_dir, only_pkgs[opi]) {
             Err(msg) => {
-              drv_cas_pin_close(world, pin)
               return drv_cmd_fail(world, as_json, msg)
             }
             Ok(rs) =>
@@ -4003,7 +3869,6 @@ fn drv_run_extract_lean_cmd(world : World, args : Array[String]) -> Int {
         }
         match drv_load_workspace_roots_target(world, root_dir, explicit_roots, locked, offline, "", "", 0) {
           Err(msg) => {
-            drv_cas_pin_close(world, pin)
             return drv_cmd_fail(world, as_json, msg)
           }
           Ok(ws) => {
@@ -4019,7 +3884,6 @@ fn drv_run_extract_lean_cmd(world : World, args : Array[String]) -> Int {
             }
             let topo = topo_sort_packages(names, dep_lists)
             if topo.diagnostics.length() > 0 {
-              drv_cas_pin_close(world, pin)
               io_println(world, check_result_to_json(topo.diagnostics))
               return 1
             }
@@ -4050,7 +3914,6 @@ fn drv_run_extract_lean_cmd(world : World, args : Array[String]) -> Int {
                 } else if decl_matches.length() == 1 {
                   decl_matches[0]
                 } else if decl_matches.length() > 1 {
-                  drv_cas_pin_close(world, pin)
                   return drv_cmd_fail(
                     world,
                     as_json,
@@ -4061,7 +3924,6 @@ fn drv_run_extract_lean_cmd(world : World, args : Array[String]) -> Int {
                     "); pass one of the canonical ids to --pkg",
                   )
                 } else {
-                  drv_cas_pin_close(world, pin)
                   return drv_cmd_fail(world, as_json, "unknown package `" + req + "`")
                 }
                 if !target_canons.contains(resolved) {
@@ -4145,7 +4007,7 @@ fn drv_run_extract_lean_cmd(world : World, args : Array[String]) -> Int {
               }
               ci = ci + 1
             }
-            // Build deterministic CAS key across the entire selected closure before type-checking.
+            // The selected packages, those they depend on first.
             let sel_indices : Array[Int] = []
             let mut k = 0
             while k < topo.order.length() {
@@ -4154,59 +4016,6 @@ fn drv_run_extract_lean_cmd(world : World, args : Array[String]) -> Int {
                 sel_indices.push(idx)
               }
               k = k + 1
-            }
-            let ksb = StringBuilder()
-            drv_hash_len_field(ksb, "extract-lean-v1")
-            drv_hash_len_field(ksb, self_fp)
-            drv_hash_len_field(ksb, "ws")
-            drv_hash_len_field(ksb, sel_indices.length().to_string())
-            let mut ski = 0
-            while ski < sel_indices.length() {
-              let node = nodes[sel_indices[ski]]
-              let lean_name = match lean_pkg_names.get(node.name) {
-                Some(n) => n
-                None => node.name
-              }
-              let extract_verify = only_pkgs.length() == 0 || target_canons.contains(node.name)
-              drv_hash_len_field(ksb, lean_name)
-              drv_hash_len_field(ksb, if extract_verify { "1" } else { "0" })
-              drv_hash_len_field(ksb, node.dep_aliases.length().to_string())
-              let mut dai = 0
-              while dai < node.dep_aliases.length() {
-                drv_hash_len_field(ksb, node.dep_aliases[dai])
-                dai = dai + 1
-              }
-              drv_hash_len_field(ksb, node.deps.length().to_string())
-              let mut mdi = 0
-              while mdi < node.deps.length() {
-                let dn = node.deps[mdi]
-                let mln = match lean_pkg_names.get(dn) {
-                  Some(ln) => ln
-                  None => dn
-                }
-                drv_hash_len_field(ksb, mln)
-                mdi = mdi + 1
-              }
-              let mut n_srcs = node.paths.length()
-              if node.sources.length() < n_srcs {
-                n_srcs = node.sources.length()
-              }
-              drv_hash_len_field(ksb, n_srcs.to_string())
-              let mut si = 0
-              while si < n_srcs {
-                let rel = pkg_rebase_rel_path(node.dir, node.paths[si])
-                drv_hash_len_field(ksb, rel + "\n" + sha256_hex(node.sources[si]))
-                si = si + 1
-              }
-              ski = ski + 1
-            }
-            cache_key = sha256_hex(ksb.to_string())
-            match drv_extract_lean_cache_probe(world, cache_dir, pin, cache_key, trace_cas) {
-              Some(cached_outs) if !heap => {
-                drv_cas_pin_close(world, pin)
-                return drv_extract_lean_write_and_report(world, out_dir, as_json, cached_outs)
-              }
-              _ => ()
             }
             let imported : Array[ImportedPkg] = []
             k = 0
@@ -4237,7 +4046,7 @@ fn drv_run_extract_lean_cmd(world : World, args : Array[String]) -> Int {
                   node.dep_aliases,
                   mapped_deps,
                   true,
-                  heap,
+                  true,
                 )
               })
               let mut di = 0
@@ -4264,40 +4073,15 @@ fn drv_run_extract_lean_cmd(world : World, args : Array[String]) -> Int {
   }
   if !handled {
     if only_pkgs.length() > 0 {
-      drv_cas_pin_close(world, pin)
       return drv_cmd_fail(world, as_json, "--pkg requires a pion.toml package or workspace")
     }
     match drv_load_targets(world, targets) {
       Err(msg) => {
-        drv_cas_pin_close(world, pin)
         return drv_cmd_fail(world, as_json, msg)
       }
       Ok(loaded) => {
-        let ksb = StringBuilder()
-        drv_hash_len_field(ksb, "extract-lean-v1")
-        drv_hash_len_field(ksb, self_fp)
-        drv_hash_len_field(ksb, "raw")
-        drv_hash_len_field(ksb, loaded.pkg_name)
-        let mut n_srcs = loaded.paths.length()
-        if loaded.sources.length() < n_srcs {
-          n_srcs = loaded.sources.length()
-        }
-        drv_hash_len_field(ksb, n_srcs.to_string())
-        let mut si = 0
-        while si < n_srcs {
-          drv_hash_len_field(ksb, loaded.paths[si] + "\n" + sha256_hex(loaded.sources[si]))
-          si = si + 1
-        }
-        cache_key = sha256_hex(ksb.to_string())
-        match drv_extract_lean_cache_probe(world, cache_dir, pin, cache_key, trace_cas) {
-          Some(cached_outs) if !heap => {
-            drv_cas_pin_close(world, pin)
-            return drv_extract_lean_write_and_report(world, out_dir, as_json, cached_outs)
-          }
-          _ => ()
-        }
         let cr = drv_tc_types(fn() {
-          check_source_files_with_imports_mapped(loaded.pkg_name, loaded.paths, loaded.sources, [], [], [], false, heap)
+          check_source_files_with_imports_mapped(loaded.pkg_name, loaded.paths, loaded.sources, [], [], [], false, true)
         })
         let mut di = 0
         while di < cr.diagnostics.length() {
@@ -4309,25 +4093,10 @@ fn drv_run_extract_lean_cmd(world : World, args : Array[String]) -> Int {
     }
   }
   if diags.length() > 0 {
-    drv_cas_pin_close(world, pin)
     drv_print_extract_diags(world, as_json, diags)
     return 1
   }
-  if heap {
-    drv_cas_pin_close(world, pin)
-    return drv_extract_lean_heap(world, out_dir, as_json, inputs)
-  }
-  let outs = lean_extract(inputs, diags)
-  if diags.length() > 0 {
-    drv_cas_pin_close(world, pin)
-    drv_print_extract_diags(world, as_json, diags)
-    return 1
-  }
-  if cache_key.length() > 0 {
-    drv_extract_lean_cache_store(world, cache_dir, pin, cache_key, outs)
-  }
-  drv_cas_pin_close(world, pin)
-  drv_extract_lean_write_and_report(world, out_dir, as_json, outs)
+  drv_extract_lean_write(world, out_dir, as_json, inputs)
 }
 
 ///|
@@ -4661,9 +4430,8 @@ struct DrvServerSnapshot {
   test_paths : Array[String]
   test_sources : Array[String]
   test_parsed : Map[String, ParseResult]
-  /// The root package's `[verify]` / `[no_io]` switches: re-applied to every
-  /// production `files` overlay (the `base_sources` already carry them).
-  verify_enabled : Bool
+  /// The root package's `[no_io]` switch: re-applied to every
+  /// production `files` overlay (the `base_sources` already carry it).
   no_io_enabled : Bool
   unsafe_policy : UnsafePolicy
   /// Early cut-off state of this snapshot (`drv_cs_*`): a `reload` builds a
@@ -4699,7 +4467,7 @@ fn drv_server_overlay_src(snap : DrvServerSnapshot, rel : String, src : String) 
   if drv_ends_with(rel, "_test.pion") {
     return src + manifest_unsafe_suffix(snap.unsafe_policy, true)
   }
-  manifest_apply_unsafe(manifest_apply_no_io(manifest_apply_verify([src], snap.verify_enabled), snap.no_io_enabled), snap.unsafe_policy)[0]
+  manifest_apply_unsafe(manifest_apply_no_io([src], snap.no_io_enabled), snap.unsafe_policy)[0]
 }
 
 ///|
@@ -4868,7 +4636,6 @@ fn drv_load_server_snapshot(
         test_paths: test_paths,
         test_sources: test_sources,
         test_parsed: Map([]),
-        verify_enabled: root_node.verify_enabled,
         no_io_enabled: root_node.no_io_enabled,
         unsafe_policy: root_node.unsafe_policy,
         cs_answers: [],
@@ -4946,7 +4713,6 @@ fn drv_load_server_snapshot(
         test_paths: test_paths,
         test_sources: test_sources,
         test_parsed: Map([]),
-        verify_enabled: false,
         no_io_enabled: false,
         unsafe_policy: unsafe_policy_default(),
         cs_answers: [],

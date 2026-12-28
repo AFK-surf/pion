@@ -1,4 +1,4 @@
-import RegionCertCore.Funs
+import Models.RegionCertCore
 
 open Aeneas.Std Result
 open region_cert_core

@@ -1,8 +1,6 @@
 #!/bin/sh
 # A `.pionstub` marks (`/*@loc*/`) the nodes whose source position
-# non-`--profile` code generation can write (`panic` / `abort` / `debug_assert`,
-# and the `#verify` checks of `/ % << >>` except width-independent safe integer
-# literals `1 <= d < 128` for `/ %` and `0 <= d < 8` for `<< >>`, also in
+# non-`--profile` code generation can write (`panic` / `abort` / `debug_assert`, also in
 # default-argument and `#json(default = ...)` expressions), so importers
 # compiled against it write the positions their sources give, and an edit that
 # moves no marked node keeps their keys:
@@ -19,11 +17,9 @@
 #       keeping a `Strong`) is not an unmarked stub node;
 #   (b) every position the program reports is the source position: a default
 #       argument's `debug_assert` (direct and via `mid::mid_dflt[Tok]`), a
-#       `#json(default = panic(..))`, a `#verify` compound `/=` split over
-#       lines, a piped `panic`, a `panic` in an interpolation;
+#       `#json(default = panic(..))`, a piped `panic`, a `panic` in an interpolation;
 #   (c) line moves: a comment above a reported position -> MISS and the new line;
-#       inside the `/=` node (between its start and the operator) -> MISS;
-#       above a safe `#verify` `/ 2` and `<< 1`, above generic functions that
+#       above `/ 2` and `<< 1`, above generic functions that
 #       report no position (a `match`, a closure, a `guard`) or below every
 #       reported position, or in a non-generic body -> HIT;
 #   (d) `--profile` builds see upstream sources: a comment inside `clean` (below
@@ -75,14 +71,6 @@ pub fn take(v : Int, x : Int = {
 }) -> Int {
   x
 }
-#verify
-pub fn vdiv[T](t : T, d : Int) -> Int {
-  let mut n = 47
-  n // @cdiv
-  // SLOT_IN
-  /= d
-  n
-}
 pub fn piped[T](t : T) -> Int {
   "pipe-boom" |> // @pipe
   panic
@@ -91,9 +79,8 @@ pub fn ipanic[T](t : T, d : Int) -> String {
   "v=\{if d > 0 { panic("ipanic-boom") } else { 1 }}" // @ipanic
 }
 // SLOT_BELOW
-#verify
 pub fn vhalf[T](t : T, n : Int) -> Int {
-  // SLOT_VSAFE
+  // SLOT_ARITH
   (n / 2) + (n << 1)
 }
 pub fn held[T](t : T) -> Int {
@@ -158,11 +145,6 @@ import "json"
 pub struct Tok {
   v : Int
 }
-#verify
-fn run_cdiv(d : Int) -> Int {
-  base::vdiv(3, d)
-}
-#verify
 fn run_vhalf(n : Int) -> Int {
   base::vhalf(4, n)
 }
@@ -181,19 +163,17 @@ pub fn main(world : World) -> Int {
     io_println(world, base::take(3).to_string())
   } else if a == "mdflt" {
     io_println(world, mid::mid_dflt(Tok::{ v: 1 }, 3).to_string())
-  } else if a == "cdiv" {
-    io_println(world, run_cdiv(0).to_string())
   } else if a == "pipe" {
     io_println(world, base::piped(Tok::{ v: 2 }).to_string())
   } else {
     let s = mid::mid_clean(Tok::{ v: 1 }) + mid::mid_dflt(Tok::{ v: 1 }, -1) + base::clean(Tok::{ v: 2 }, 0) + base::held(Tok::{ v: 3 })
-    io_println(world, (s + base::take(-1) + run_cdiv(7) + run_vhalf(10) + mid::m1(2)).to_string())
+    io_println(world, (s + base::take(-1) + run_vhalf(10) + mid::m1(2)).to_string())
   }
   0
 }
 EOF
 
-CASES="jdef dflt mdflt cdiv pipe ipanic"
+CASES="jdef dflt mdflt pipe ipanic"
 CAS="$TMP_DIR/cas"
 build_dir() { # <app_dir> <cas> <out> [flags...]: prints the trace
   # Every output is named `app` (in its own directory): ld64 derives LC_UUID and
@@ -308,7 +288,7 @@ for p in base mid app; do
   check_positions "(a) warm $p" "$TMP_DIR/o_$p/app"
 done
 echo "(a) sibling layout per-package rebuild with upstream HITs == cold build (SSA, all .o, executable): OK"
-echo "(b) direct & mono default-arg debug_assert / #json default / #verify /= / pipe / interpolation panic report source positions: OK"
+echo "(b) direct & mono default-arg debug_assert / #json default / pipe / interpolation panic report source positions: OK"
 
 # (a2) nested dependency layout: `base` nested under `app/vendor/base`
 WSN="$TMP_DIR/ws_nested"
@@ -360,8 +340,7 @@ move_case() { # <label> <marker> <app HIT|MISS>
 }
 move_case "comment above every position" "// SLOT_TOP" MISS
 move_case "comment above the default argument" "// SLOT_DFLT" MISS
-move_case "comment inside the /= node (start and operator apart)" "  // SLOT_IN" MISS
-move_case "comment above safe #verify / 2 and << 1" "  // SLOT_VSAFE" HIT
+move_case "comment above / 2 and << 1" "  // SLOT_ARITH" HIT
 move_case "comment above a generic body that reports no position (closure, guard, match)" "// SLOT_PLAIN_GEN" HIT
 move_case "comment below every position" "// SLOT_BELOW" HIT
 move_case "comment in a non-generic body" "  // SLOT_PLAIN" HIT

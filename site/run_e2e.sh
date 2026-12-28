@@ -26,7 +26,7 @@ const fs = require("fs"), [said, page, lean, def] = process.argv.slice(1).map((f
 const d = JSON.parse(said).diagnostics;
 if (d.length !== 1 || JSON.stringify(d[0]) !== JSON.stringify(JSON.parse(page))) { console.error("FAIL: site/data/code/race.json is not what pionc check --json says: " + said); process.exit(1); }
 if (!lean.includes(def.trim())) { console.error("FAIL: site/data/code/clamp.lean is not what pionc extract-lean writes:\n" + lean); process.exit(1); }
-' "$TMPD/code/race.said" site/data/code/race.json "$TMPD/code/lean/Clamp/Funs.lean" site/data/code/clamp.lean
+' "$TMPD/code/race.said" site/data/code/race.json "$TMPD/code/lean/Px/Clamp/M0.lean" site/data/code/clamp.lean
 
 # Built once, then run outside the repository, so that every source is found from --src.
 "$PIONC" build site -o "$TMPD/pion_site"

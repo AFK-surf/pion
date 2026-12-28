@@ -16,10 +16,14 @@ fn helper(n : Int) -> Int {
 pub fn shaped(n : Int, k~ : Int = helper(1)) -> Int {
   n + k
 }
+
+pub fn mapped(n : Int, ok~ : Bool = fs_mmap_ro("/x").is_ok()) -> Int {
+  if ok { n } else { 0 }
+}
 """
 OK = 'import "dep"\n\nfn main() -> Int {\n  dep::api(41) - dep::shaped(40)\n}\n'
 PRIVATE = OK + "\nfn zz() -> Int {\n  dep::helper(1)\n}\n"
-DEFAULT = OK + "\n#verify\nfn zz(a : Int) -> Int {\n  dep::shaped(a)\n}\n"
+DEFAULT = OK + "\n#no_io\nfn zz(a : Int) -> Int {\n  dep::mapped(a)\n}\n"
 
 for name, extra in (("dep", ""), ("app", '\n[dependencies]\ndep = { path = "../dep" }\n')):
     (WORK / name / "src").mkdir(parents=True)
@@ -52,8 +56,8 @@ def at(line):
     edits = out["diagnostics"][0]["edits"]
     assert [(e["file"].endswith("dep/src/dep.pion"), e["line"], e["col"], e["replacement"]) for e in edits] == [(True, line, 1, "pub ")], out
     d = json.loads(check(DEFAULT))["diagnostics"][0]
-    assert d["code"] == "E_VERIFY_UNVERIFIED_CALLEE" and d["file"].endswith("dep/src/dep.pion"), d
-    assert (d["line"], d["col"]) == (line + 4, 41), d
+    assert d["code"] == "E_NO_IO_VIOLATION" and d["file"].endswith("dep/src/dep.pion"), d
+    assert (d["line"], d["col"]) == (line + 8, 47), d
 
 
 def moved(trace):

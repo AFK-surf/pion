@@ -1901,7 +1901,6 @@ name = "imm_lean"
 version = "0.1.0"
 EOF
 wf > "$TMP_DIR/lean_pkg/src/lib.pion" <<'EOF'
-#verify
 pub fn sum_imm(xs : ImmArray[Int]) -> Int {
   let mut s = 0
   for v in xs {
@@ -1912,7 +1911,7 @@ pub fn sum_imm(xs : ImmArray[Int]) -> Int {
 EOF
 LEAN_JSON="$("$PIONC" extract-lean --json --out "$TMP_DIR/lean_out" "$TMP_DIR/lean_pkg")"
 echo "$LEAN_JSON" | grep -q '"ok":true' || { echo "FAIL: extract-lean: $LEAN_JSON" >&2; exit 1; }
-grep -q "Pion.ImmArray" "$TMP_DIR/lean_out/ImmLean/Funs.lean" || { echo "FAIL: missing Pion.ImmArray in Funs.lean" >&2; exit 1; }
+grep -rq "sum_imm" "$TMP_DIR/lean_out/Px/ImmLean" || { echo "FAIL: extract-lean lacks sum_imm" >&2; exit 1; }
 echo "PASS: J3 extract-lean CLI"
 
 # =====================================================================

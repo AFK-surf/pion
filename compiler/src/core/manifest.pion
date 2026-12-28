@@ -324,9 +324,6 @@ pub struct PackageManifest {
   /// are ignored. Enforced via `manifest_validate_workspace_overrides` on the
   /// effective root manifest only.
   workspace_override_error : String
-  /// `[verify] enabled = true`: every fn / method / impl method of the
-  /// package is `#verify` unless it is `#verify_opaque`.
-  verify_enabled : Bool
   /// `[no_io] enabled = true` (alias `[render_thread]`): every fn / method /
   /// impl method of the package's production sources is `#no_io`.
   no_io_enabled : Bool
@@ -383,7 +380,6 @@ pub struct PkgNodeInput {
   link_dep_cc_flags : Map[String, Array[String]]
   link_dep_prebuilt : Map[String, String]
   prebuilts : Array[PrebuiltPkg]
-  verify_enabled : Bool
   no_io_enabled : Bool
   unsafe_policy : UnsafePolicy
   test_build_bin : Bool
@@ -438,7 +434,6 @@ pub fn pkg_node_input_new(
     link_dep_cc_flags: Map([]),
     link_dep_prebuilt: Map([]),
     prebuilts: [],
-    verify_enabled: false,
     no_io_enabled: false,
     unsafe_policy: unsafe_policy_default(),
     test_build_bin: false,
@@ -893,28 +888,10 @@ pub fn pkg_rebase_rel_path(anchor_dir : String, target_dir : String) -> String {
 }
 
 ///|
-/// Lowers `[verify] enabled = true` onto a package's sources: each source gets
-/// the file-level inner attribute `#![verify]` appended after its last line
-/// (no line/column shift for diagnostics). Being part of the source text, the
-/// flag is part of every source-content CAS key automatically.
-pub fn manifest_apply_verify(sources : Array[String], enabled : Bool) -> Array[String] {
-  if !enabled {
-    return sources
-  }
-  let out : Array[String] = []
-  let mut i = 0
-  while i < sources.length() {
-    out.push(sources[i] + "\n#![verify]\n")
-    i = i + 1
-  }
-  out
-}
-
-///|
 /// Lowers `[no_io] enabled = true` (or its alias `[render_thread]`) onto a
-/// package's production sources exactly like `manifest_apply_verify`: each
-/// source gets the file-level inner attribute `#![no_io]` appended after its
-/// last line (no line/column shift; part of every source-content CAS key).
+/// package's production sources: each source gets the file-level inner
+/// attribute `#![no_io]` appended after its last line (no line/column shift for
+/// diagnostics; as source text it is part of every source-content CAS key).
 pub fn manifest_apply_no_io(sources : Array[String], enabled : Bool) -> Array[String] {
   if !enabled {
     return sources
@@ -2319,7 +2296,6 @@ pub fn parse_pion_toml(text : String) -> Result[PackageManifest, String] {
   // Header line of the first `[link.dep.*]` section (0 = absent).
   let mut link_dep_line = 0
   let mut registry = ""
-  let mut verify_enabled = false
   let mut no_io_enabled = false
   let mut unsafe_policy = unsafe_policy_default()
   let mut unsafe_line = 0
@@ -2374,6 +2350,13 @@ pub fn parse_pion_toml(text : String) -> Result[PackageManifest, String] {
       }
       if section == "test" && test_line == 0 {
         test_line = i + 1
+      }
+      if section == "verify" {
+        return Err(
+          "pion.toml line " +
+          (i + 1).to_string() +
+          ": [verify] was removed (`pionc extract-lean` translates every function); delete the section",
+        )
       }
       if section == "unsafe" {
         if unsafe_line > 0 {
@@ -2607,28 +2590,6 @@ pub fn parse_pion_toml(text : String) -> Result[PackageManifest, String] {
           Ok(v) => registry = v
           Err(e) => return Err("pion.toml line " + start_line.to_string() + ": " + e)
         }
-      }
-    } else if section == "verify" {
-      if key == "enabled" {
-        if raw_val == "true" {
-          verify_enabled = true
-        } else if raw_val == "false" {
-          verify_enabled = false
-        } else {
-          return Err(
-            "pion.toml line " +
-            start_line.to_string() +
-            ": `enabled` in [verify] must be `true` or `false`",
-          )
-        }
-      } else {
-        return Err(
-          "pion.toml line " +
-          start_line.to_string() +
-          ": unknown key `" +
-          key +
-          "` in [verify]",
-        )
       }
     } else if section == "unsafe" {
       let prefix = "pion.toml line " + start_line.to_string() + ": "
@@ -3057,7 +3018,6 @@ pub fn parse_pion_toml(text : String) -> Result[PackageManifest, String] {
     workspace_deps: workspace_deps,
     workspace_overrides: workspace_overrides,
     workspace_override_error: workspace_override_error,
-    verify_enabled: verify_enabled,
     no_io_enabled: no_io_enabled,
     unsafe_policy: unsafe_policy,
     test_build_bin: test_build_bin,

@@ -53,6 +53,13 @@ import PionProofs.SemExpose
 import PionProofs.SemExternTrace
 import PionProofs.SemFailKinds
 import PionProofs.SemInsertionSort
+import PionProofs.CodecProgram
+import PionProofs.AlgosProgram
+import PionProofs.VlibProgram
+import PionProofs.CapTableProgram
+import PionProofs.RegionCertProgram
+import PionProofs.BorrowCertProgram
+import PionProofs.QbeTvProgram
 
 #print axioms PionProofs.CodecP.pack_unpack_roundtrip
 #print axioms PionProofs.CodecP.pack_rejects_invalid
@@ -75,6 +82,7 @@ import PionProofs.SemInsertionSort
 #print axioms PionProofs.swap_spec
 #print axioms PionProofs.avg2_spec
 #print axioms PionProofs.safe_div_spec
+#print axioms PionProofs.VlibP.safe_div_program
 #print axioms PionProofs.move_rect_spec
 #print axioms PionProofs.sb_write_string_roundtrip
 #print axioms PionProofs.map_set_remove_law
@@ -1190,3 +1198,19 @@ import PionProofs.SemInsertionSort
 #print axioms PionLean.Sem.Examples.anyThread_can_reuse_same_tid
 #print axioms PionLean.Sem.Examples.anyThread_never_even_tid
 #print axioms PionLean.Sem.Examples.spawn_distinct_even_nonzero_tids
+#print axioms PionProofs.AlgosP.binary_search_program
+#print axioms PionProofs.AlgosP.insertion_sort_program
+#print axioms PionProofs.BorrowCertP.borrow_cert_approves_program
+#print axioms PionProofs.CapTableP.create_program
+#print axioms PionProofs.CapTableP.insert_program
+#print axioms PionProofs.CapTableP.copy_cap_program
+#print axioms PionProofs.CapTableP.mint_program
+#print axioms PionProofs.CapTableP.delete_program
+#print axioms PionProofs.CapTableP.revoke_badge_program
+#print axioms PionProofs.CodecP.pack_unpack_program
+#print axioms PionProofs.CodecP.pack_rejects_invalid_program
+#print axioms PionProofs.CodecP.restrict_rights_program
+#print axioms PionProofs.QbeTvP.validate_fn_program
+#print axioms PionProofs.QbeTvLoad.validate_load_fn_program
+#print axioms PionProofs.RegionCert.reg_link_store_program
+#print axioms PionProofs.RegionCert.reg_check_replace_with_leaf_program

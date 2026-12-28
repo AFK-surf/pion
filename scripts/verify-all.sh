@@ -1087,7 +1087,7 @@ sh "$ROOT_DIR/tests/e2e/p95_wasm_nested_loop_liveout/run_e2e.sh" "$PIONC2"
 # Built-in independent linter (`pionc lint` + transactional `--fix`).
 # offload S: `pionc lint` front-end JSON diagnostics and `--fix` idempotency (run_e2e.sh:2-10); nothing native is built
 sh "$ROOT_DIR/tests/e2e/pionc_lint/run_e2e.sh" "$PIONC2"
-# P132: `x % 2^k == 0` evaluates `x` once, folds only divisors the operand width represents (qbe_try_emit_mod_pow2_eq_zero; every power-of-two divisor of 6 integer types over all 8-bit values and wide boundaries, side-effecting operands, `if` and value contexts incl. an operand that leaves; narrowed-to-0 divisors keep the #verify division-by-zero panic and match a variable divisor otherwise), and `break` / `continue` are E_TYPE_MISMATCH outside a loop body (incl. every `while` / C-style `for` condition and step) while nested loop init / bounds / iterables leave / continue the enclosing loop (dev + --release native, ASan/LSan, Wasm32; `pionc check` negatives).
+# P132: `x % 2^k == 0` evaluates `x` once, folds only divisors the operand width represents (qbe_try_emit_mod_pow2_eq_zero; every power-of-two divisor of 6 integer types over all 8-bit values and wide boundaries, side-effecting operands, `if` and value contexts incl. an operand that leaves; narrowed-to-0 divisors match a variable divisor), and `break` / `continue` are E_TYPE_MISMATCH outside a loop body (incl. every `while` / C-style `for` condition and step) while nested loop init / bounds / iterables leave / continue the enclosing loop (dev + --release native, ASan/LSan, Wasm32; `pionc check` negatives).
 # offload S: `x % 2^k == 0` lowering and `break`/`continue` outside loops, native == Wasm32 (run_e2e.sh:2-30); ASan is a by-the-way memory check
 sh "$ROOT_DIR/tests/e2e/p132_mod_pow2_loop_break/run_e2e.sh" "$PIONC2"
 # Constant initialization order through callables stored in constants (`(C.f)()`, nested fields, struct spreads, tuple / array closures, fields passed as arguments, methods calling a field of `self`, `for` over constant arrays; one file and multi-file, cold / incremental / PION_SIG_VERIFY_DEMAND=1, native dev + --release and Wasm32; cycles are E_CONST_CYCLE).
@@ -1126,9 +1126,9 @@ sh "$ROOT_DIR/tests/e2e/p109_concat_scratch/run_e2e.sh" "$PIONC2"
 # P30-C: Bugs #16a & #16b (generic higher-order closure return infer + struct method own tparam unification; native + ASan + Wasm32).
 # offload S: generic type inference, native == Wasm32 (run_e2e.sh:1-10); ASan is a by-the-way memory check
 sh "$ROOT_DIR/tests/e2e/p30c_generic_infer/run_e2e.sh" "$PIONC2"
-# P35-A: second-class `mut` parameters, `mut self`, `#verify` rules and runtime checks (native + ASan/LSan + Wasm32, cross-package `[verify]`).
-# offload S: `#verify` mut parameter semantics, native == Wasm32 (run_e2e.sh:1-10); ASan is a by-the-way memory check
-sh "$ROOT_DIR/tests/e2e/p35a_verify_mut/run_e2e.sh" "$PIONC2"
+# P35-A: second-class `mut` parameters, `mut self`, cross-package (native + ASan/LSan + Wasm32).
+# offload S: `mut` parameter semantics, native == Wasm32 (run_e2e.sh:1-10); ASan is a by-the-way memory check
+sh "$ROOT_DIR/tests/e2e/p35a_mut_params/run_e2e.sh" "$PIONC2"
 # Round 232: untyped tuple array literal -> generic Array[(K, V)] monomorphization (dev, --release, wasm32, ASan).
 # offload S: generic tuple array literal semantics, native == Wasm32 (run_e2e.sh:1-10); ASan is a by-the-way memory check
 sh "$ROOT_DIR/tests/e2e/generic_tuple_array_lit/run_e2e.sh" "$PIONC2"

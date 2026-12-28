@@ -21,8 +21,6 @@ impl Named for Pt { fn name(self : Pt) -> String { named(self) } }
 let LOG : Array[Int] = []
 let KEPT : Bytes = Bytes::new(1)
 let SINK : Array[Bytes] = []
-#verify
-fn touch(mut a : Bytes, b : Bytes) -> Unit { a[0] = b[0] }
 """
 SPAWN = "pub fn {n}_go(w : World) -> Unit {{ scope(w, fn(s : Scope) -> Unit {{ spawn(s, {f}) }}) }}\n"
 CASES = [
@@ -51,8 +49,6 @@ CASES = [
      "c.length()", "{ let m : Map[T, Int] = Map([]); m.length() + c.length() }", "E_MAP_KEY_TYPE"),
     ("num2", "pub fn num2_u(s : String) -> Int { num2_f(s, 9).length() }\n",
      "fn num2_f[T](a : T, n : Int) -> Array[T] { let c = [a]; let mut i = n; while i > 9 { i = i / 3; c.push(a) }; c }\n", "i / 3; c.push(a)", "i / 3; c.push(a * a)", "E_TYPE_MISMATCH"),
-    ("veq", "#verify\npub fn veq_u(a : Double) -> Int { veq_f(a, a) }\n",
-     "#verify\nfn veq_f[T](a : T, b : T) -> Int { 1 }\n", "{ 1 }", "{ if a == b { 1 } else { 2 } }", "E_VERIFY_UNSUPPORTED"),
     ("mg", SPAWN.format(n="mg", f="fn() -> Unit { mg_f(1) }"),
      "fn mg_f(i : Int) -> Unit { mg_g(i) }\nfn mg_g(i : Int) -> Unit { ignore(i) }\n", "{ ignore(i) }", "{ LOG.push(i) }", "E_NOT_SEND"),
     ("mg2", SPAWN.format(n="mg2", f="mg2_a"),
@@ -69,10 +65,10 @@ CASES = [
      "fn lock_f(i : Int) -> Int { i }\n", "{ i }", "{ LOG.push(i); i }", "E_NOT_SEND"),
     ("move", "pub fn move_u() -> Mutex[Array[Int]] { Mutex::new(move_f(3)) }\n",
      "fn move_f(n : Int) -> Array[Int] { [n] }\n", "[n]", "LOG.push(n); LOG", "E_NOT_SEND"),
-    ("fact", "pub fn fact_u(mut x : Bytes) -> Unit { touch(mut x, fact_f()) }\n",
-     "fn fact_f() -> Bytes { fact_g() }\nfn fact_g() -> Bytes { Bytes::new(2) }\n", "Bytes::new(2)", "KEPT", "E_VERIFY_ALIASING"),
-    ("factb", "pub fn factb_u(x : Bytes) -> Unit { let mut b = Bytes::new(1); factb_f(b, 1); touch(mut b, x) }\n",
-     "fn factb_f(b : Bytes, n : Int) -> Unit { ignore(b.length() + n) }\n", "ignore(b.length() + n)", "SINK.push(b); ignore(n)", "E_VERIFY_ALIASING"),
+    ("fact", "pub fn fact_u() -> Unit { let _ = Mutex::new(fact_f()) }\n",
+     "fn fact_f() -> Bytes { fact_g() }\nfn fact_g() -> Bytes { Bytes::new(2) }\n", "Bytes::new(2)", "KEPT", "E_NOT_SEND"),
+    ("factb", "pub fn factb_u() -> Unit { let mut b = Bytes::new(1); factb_f(b, 1); let _ = Mutex::new(move b) }\n",
+     "fn factb_f(b : Bytes, n : Int) -> Unit { ignore(b.length() + n) }\n", "ignore(b.length() + n)", "SINK.push(b); ignore(n)", "E_NOT_SEND"),
     ("cycle", "let CYCLE_K : Int = cycle_f(1)\npub fn cycle_u() -> Int { CYCLE_K }\n",
      "fn cycle_f(n : Int) -> Int { n + 1 }\n", "n + 1", "n + CYCLE_K", "E_CONST_CYCLE"),
     ("decl", "pub fn decl_u() -> Int { decl_f(1) }\n",

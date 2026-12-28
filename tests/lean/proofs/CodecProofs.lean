@@ -3,8 +3,8 @@ Proofs over the extracted 64-bit capability descriptor codec
 (`tests/lean/codec`): layout tag 0..3, rights 4..7, badge 8..31, pfn 32..63.
 Bit-level reasoning with `BitVec` lemmas.
 -/
-import Codec.Funs
-open Aeneas Aeneas.Std Result Pion WP
+import Models.Codec
+open Aeneas Aeneas.Std Result Pion «WP»
 
 set_option maxRecDepth 100000
 
@@ -30,10 +30,10 @@ theorem b_ok {α β : Type} (x : α) (f : α → Result β) :
     (do let y ← (ok x : Result α); f y) = f x := by simp
 
 theorem shr_lit (x k : Std.U64) (h : k.val < 64) : Pion.U64.shr x k = ok ⟨x.bv >>> k.val⟩ := by
-  simp [Pion.U64.shr, h]
+  simp only [Pion.U64.shr, Pion.u64_count h]
 
 theorem shl_lit (x k : Std.U64) (h : k.val < 64) : Pion.U64.shl x k = ok ⟨x.bv <<< k.val⟩ := by
-  simp [Pion.U64.shl, h]
+  simp only [Pion.U64.shl, Pion.u64_count h]
 
 theorem unpack_eq (raw : Std.U64) :
     unpack raw = ok (Desc.mk ⟨raw.bv &&& 15#64⟩ ⟨(raw.bv >>> 4) &&& 15#64⟩

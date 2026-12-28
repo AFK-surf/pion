@@ -1676,7 +1676,7 @@ fn qt_record_builtin_call_sig(
 
 ///|
 fn tc_record_ty(tc : TypeChecker, env : Env, e : Expr, ty : Ty) -> Unit {
-  if env.in_verify || env.record_pir_tys {
+  if env.record_pir_tys {
     tc.expr_tys.set(span_idx_intern_base(tc.span_idx, expr_span(e)), ty)
   } else if tc.track_mg_non_send && !is_send_scalar(ty) {
     tc_defer_mg_send(tc, expr_span(e), ty)
@@ -1768,8 +1768,10 @@ fn mut_path_to_string(p : Array[String]) -> String {
 
 ///|
 /// Two place paths alias when one is a prefix of the other (`s` / `s.x`,
-/// `a` / `a[*]`, `a[*]` / `a[*]`); distinct fields (`s.x` / `s.y`) do not.
+/// `a` / `a[*]`, `a[*]` / `a[*]`); distinct fields (`s.x` / `s.y`) do not, nor
+/// does an argument that is no place (an empty path).
 pub fn mut_paths_overlap(a : Array[String], b : Array[String]) -> Bool {
+  if a.length() == 0 || b.length() == 0 { return false }
   let n = if a.length() < b.length() { a.length() } else { b.length() }
   let mut i = 0
   while i < n {
@@ -1802,73 +1804,6 @@ fn mut_place_index_idents(e : Expr, out : Array[String]) -> Unit {
 }
 
 ///|
-fn collect_alias_paths(
-  tc : TypeChecker, env : Env, e : Expr, shadowed : Array[String], out : Array[Array[String]],
-) -> Unit {
-  match e {
-    EIdent(n, _) => if !str_arr_contains(shadowed, n) { out.push([n]) }
-    ENamedArg(_, _, x, _) | EMutArg(x, _) | EMove(x, _) | EAs(x, _, _) | ETry(x, _) =>
-      collect_alias_paths(tc, env, x, shadowed, out)
-    EField(x, f, _) => {
-      let start = out.length()
-      collect_alias_paths(tc, env, x, shadowed, out)
-      if mut_place_path(x).length() > 0 {
-        let mut i = start
-        while i < out.length() { out[i].push(f); i = i + 1 }
-      }
-    }
-    EIndex(x, _, _) => {
-      let start = out.length()
-      collect_alias_paths(tc, env, x, shadowed, out)
-      if mut_place_path(x).length() > 0 {
-        let mut i = start
-        while i < out.length() { out[i].push("[*]"); i = i + 1 }
-      }
-    }
-    EBlock(stmts, _) => {
-      let mark = shadowed.length()
-      let mut i = 0
-      while i + 1 < stmts.length() {
-        match stmts[i] {
-          SLet(n, _, _, _, _) => shadowed.push(n)
-          SLetTuple(ns, _, _, _) => { for n in ns { shadowed.push(n) } }
-          _ => ()
-        }
-        i = i + 1
-      }
-      if i < stmts.length() {
-        match stmts[i] {
-          SExpr(x, _) => collect_alias_paths(tc, env, x, shadowed, out)
-          _ => ()
-        }
-      }
-      shadowed.truncate(mark)
-    }
-    EIf(_, yes, no, sp) => {
-      collect_alias_paths(tc, env, EBlock(yes, sp), shadowed, out)
-      match no { Some(x) => collect_alias_paths(tc, env, x, shadowed, out); None => () }
-    }
-    EMatch(_, arms, _) => { for arm in arms {
-      let mark = shadowed.length()
-      qualify_pat_bindings(arm.pat, shadowed)
-      collect_alias_paths(tc, env, arm.body, shadowed, out)
-      shadowed.truncate(mark)
-    } }
-    ETuple(xs, _) | EArrayLit(xs, _) | EDotVariant(_, xs, _) =>
-      { for x in xs { collect_alias_paths(tc, env, x, shadowed, out) } }
-    EStructLit(_, spread, fields, _) => {
-      match spread { Some(x) => collect_alias_paths(tc, env, x, shadowed, out); None => () }
-      for f in fields { collect_alias_paths(tc, env, f.value, shadowed, out) }
-    }
-    ECall(callee, xs, _) => {
-      let ctor = alias_constructor(tc, env, callee) && !(callee is EIdent(n, _) && str_arr_contains(shadowed, n))
-      if ctor { for x in xs { collect_alias_paths(tc, env, x, shadowed, out) } }
-    }
-    _ => ()
-  }
-}
-
-///|
 /// Whether `callee` builds a variant: a local and a top-level `let` that are functions, and a
 /// declared function, come before a variant of the same name.
 fn alias_constructor(tc : TypeChecker, env : Env, callee : Expr) -> Bool {
@@ -1882,50 +1817,30 @@ fn alias_constructor(tc : TypeChecker, env : Env, callee : Expr) -> Bool {
 }
 
 ///|
-fn alias_paths_for_arg(tc : TypeChecker, env : Env, arg : Expr, verified : Bool) -> Array[Array[String]] {
-  let paths : Array[Array[String]] = []
-  if verified {
-    collect_alias_paths(tc, env, arg, [], paths)
-  } else {
-    let path = mut_place_path(arg)
-    if path.length() > 0 { paths.push(path) }
-  }
-  paths
-}
-
-///|
-/// `E_VERIFY_ALIASING`: within one call (receiver included), a `mut`
+/// `E_MUT_ALIASING`: within one call (receiver included), a `mut`
 /// argument's place must not equal, contain or be contained in any other
 /// argument's place, and must not be rooted at a local that another `mut`
-/// argument's index reads. Enforced in all code (in-out arguments are
-/// copied in and written back, so overlapping places would alias).
+/// argument's index reads: in-out arguments are copied in and written back,
+/// so overlapping places would alias.
 fn check_mut_call_aliasing(
   tc : TypeChecker,
   args : Array[Expr],
   muts : Array[Bool],
-  paths : Array[Array[Array[String]]],
+  paths : Array[Array[String]],
+  is_value : (Int) -> Bool,
   fn_name : String,
 ) -> Unit {
   let mut j = 1
   while j < args.length() {
     let mut i2 = 0
     while i2 < j {
-      let mi = i2 < muts.length() && muts[i2]
-      let mj = j < muts.length() && muts[j]
-      if mi || mj {
-        for pa in paths[i2] {
-          for pb in paths[j] {
-            if mut_paths_overlap(pa, pb) {
-              let a = mut_path_to_string(pa)
-              let b = mut_path_to_string(pb)
-              tc_err(tc, expr_span(args[j]), "E_VERIFY_ALIASING",
-                "arguments `" + a + "` and `" + b + "` of call to `" + fn_name + "` overlap: a `mut` argument must not alias another argument of the same call",
-                "disjoint argument places", a + " / " + b,
-                "pass disjoint places (distinct fields are fine), or take an independent copy")
-              break
-            }
-          }
-        }
+      if (muts[i2] || muts[j]) && mut_paths_overlap(paths[i2], paths[j]) && !is_value(i2) && !is_value(j) {
+        let a = mut_path_to_string(paths[i2])
+        let b = mut_path_to_string(paths[j])
+        tc_err(tc, expr_span(args[j]), "E_MUT_ALIASING",
+          "arguments `" + a + "` and `" + b + "` of call to `" + fn_name + "` overlap: a `mut` argument must not alias another argument of the same call",
+          "disjoint argument places", a + " / " + b,
+          "pass disjoint places (distinct fields are fine), or take an independent copy")
       }
       i2 = i2 + 1
     }
@@ -1933,21 +1848,21 @@ fn check_mut_call_aliasing(
   }
   let mut i = 0
   while i < args.length() {
-    if i < muts.length() && muts[i] {
+    if muts[i] {
       let idents : Array[String] = []
       mut_place_index_idents(args[i], idents)
       if idents.length() > 0 {
         let mut j2 = 0
         while j2 < args.length() {
-          if j2 != i && j2 < muts.length() && muts[j2] && paths[j2].length() > 0 {
-            if str_arr_contains(idents, paths[j2][0][0]) {
+          if j2 != i && muts[j2] && paths[j2].length() > 0 {
+            if str_arr_contains(idents, paths[j2][0]) {
               tc_err(
                 tc,
                 expr_span(args[j2]),
-                "E_VERIFY_ALIASING",
-                "`mut` argument `" + mut_path_to_string(paths[j2][0]) + "` of call to `" + fn_name + "` overlaps the index of `mut` argument `" + mut_path_to_string(mut_place_path(args[i])) + "`",
+                "E_MUT_ALIASING",
+                "`mut` argument `" + mut_path_to_string(paths[j2]) + "` of call to `" + fn_name + "` overlaps the index of `mut` argument `" + mut_path_to_string(mut_place_path(args[i])) + "`",
                 "disjoint argument places",
-                mut_path_to_string(paths[j2][0]),
+                mut_path_to_string(paths[j2]),
                 "copy the index into a separate local first",
               )
             }
@@ -1957,195 +1872,6 @@ fn check_mut_call_aliasing(
       }
     }
     i = i + 1
-  }
-}
-
-///|
-/// Resolve the root of a default's place against earlier parameter slots.
-fn mut_default_arg_paths(
-  tc : TypeChecker, env : Env, expr : Expr, params : Array[Param], paths : Array[Array[Array[String]]],
-) -> Array[Array[String]] {
-  let out : Array[Array[String]] = []
-  for path in alias_paths_for_arg(tc, env, expr, true) {
-    let mut j = 0
-    while j < paths.length() && j < params.length() {
-      if params[j].name == path[0] {
-        for root in paths[j] {
-          let full : Array[String] = []
-          for part in root { full.push(part) }
-          let mut k = 1
-          while k < path.length() { full.push(path[k]); k = k + 1 }
-          out.push(full)
-        }
-        break
-      }
-      j = j + 1
-    }
-  }
-  out
-}
-
-///|
-fn fn_has_verify_mut(fd : FnDecl) -> Bool {
-  (fd.is_verify || fd.is_verify_opaque) && params_have_mut(fd.params)
-}
-
-///|
-enum AliasArgEvidence {
-  Fresh
-  Borrow(Array[String])
-}
-
-///|
-fn alias_facts(env : Env, fd : FnDecl) -> Option[Map[Int, AliasArgEvidence]] {
-  if env.track_verify_alias && fn_has_verify_mut(fd) { Some(Map([])) } else { None }
-}
-
-///|
-fn alias_fact(env : Env, facts : Option[Map[Int, AliasArgEvidence]], slot : Int) -> Bool {
-  match facts {
-    Some(fs) => match fs.get(slot) {
-      Some(Fresh) => true
-      Some(Borrow(roots)) => alias_roots_unique(env, roots)
-      None => false
-    }
-    None => false
-  }
-}
-
-///|
-fn alias_roots_unique(env : Env, roots : Array[String]) -> Bool {
-  for root in roots { if !alias_path_unique(env, [root]) { return false } }
-  true
-}
-
-///|
-fn alias_path_unique(env : Env, path : Array[String]) -> Bool {
-  if path.length() == 0 { return false }
-  match env.sc.vars.get(path[0]) {
-    Some(slot) => {
-      if env.loop_preserved_unique.contains(slot) { return true }
-      let b = env.sc.binds[slot]
-      uniq_usable(env, b) && !b.is_weak
-    }
-    None => false
-  }
-}
-
-///|
-fn alias_borrow_root(e : Expr) -> String {
-  match e {
-    EIdent(n, _) => n
-    EField(x, _, _) => alias_borrow_root(x)
-    EMutArg(x, _) => alias_mut_borrow_root(x)
-    _ => ""
-  }
-}
-
-///|
-fn alias_mut_borrow_root(e : Expr) -> String {
-  match e {
-    EIndex(x, idx, _) if mut_index_is_simple(idx) => alias_mut_borrow_root(x)
-    EField(x, _, _) => alias_mut_borrow_root(x)
-    EIdent(n, _) => n
-    _ => ""
-  }
-}
-
-///|
-/// Borrow roots of a value assembled without running user code. A failed
-/// walk keeps all invalidations made while checking the expression.
-fn alias_wrapper_roots(tc : TypeChecker, env : Env, e : Expr, roots : Array[String]) -> Bool {
-  let root = alias_borrow_root(e)
-  if root != "" {
-    if !str_arr_contains(roots, root) { roots.push(root) }
-    return true
-  }
-  if expr_is_simple_default_lit(e) { return true }
-  let children : Array[Expr] = match e {
-    EAs(x, _, _) | ENamedArg(_, _, x, _) => [x]
-    ETuple(xs, _) | EArrayLit(xs, _) | EDotVariant(_, xs, _) => xs
-    ECall(callee, xs, _) if alias_constructor(tc, env, callee) => xs
-    EStructLit(_, spread, fields, _) => {
-      let xs : Array[Expr] = []
-      match spread { Some(x) => xs.push(x); None => () }
-      for f in fields { xs.push(f.value) }
-      xs
-    }
-    EBlock(stmts, _) if stmts.length() == 1 => match stmts[0] {
-      SExpr(x, _) => [x]
-      _ => return false
-    }
-    EIf(cond, yes, Some(no), sp) => {
-      if !(cond is EIdent(_, _) || cond is EBool(_, _)) { return false }
-      let xs : Array[String] = []
-      if !alias_wrapper_roots(tc, env, EBlock(yes, sp), xs) ||
-        !alias_wrapper_roots(tc, env, no, xs) {
-        return false
-      }
-      for x in xs { if uniq_expr_mentions_ident(cond, x) { return false } }
-      for x in xs { if !str_arr_contains(roots, x) { roots.push(x) } }
-      return true
-    }
-    _ => return false
-  }
-  for child in children { if !alias_wrapper_roots(tc, env, child, roots) { return false } }
-  true
-}
-
-///|
-fn alias_invalidate_args(env : Env, args : Array[Expr], facts : Option[Map[Int, AliasArgEvidence]]) -> Unit {
-  for arg in args { uniq_invalidate_place(env, arg) }
-  match facts {
-    Some(fs) => { for slot in fs.keys() {
-      match fs.get(slot) {
-        Some(Borrow(roots)) => { for root in roots { env_set_unique(env, root, false) } }
-        _ => ()
-      }
-    } }
-    None => ()
-  }
-}
-
-///|
-fn alias_record_receiver(env : Env, facts : Option[Map[Int, AliasArgEvidence]], recv : Expr, pre : Bool) -> Unit {
-  match facts {
-    Some(fs) if pre => {
-      let root = alias_borrow_root(recv)
-      if root == "" {
-        fs.set(0, Fresh)
-      } else {
-        fs.set(0, Borrow([root]))
-        uniq_restore_ident(env, root, true)
-      }
-    }
-    _ => ()
-  }
-}
-
-///|
-fn check_alias_call_arg(
-  tc : TypeChecker, env : Env, param : Option[Param], e : Expr,
-  expected : Option[Ty], name : String, facts : Option[Map[Int, AliasArgEvidence]], slot : Int,
-  formal~ : Ty = TError,
-) -> Ty {
-  match facts {
-    None => check_call_arg(tc, env, param, e, expected, name, formal~)
-    Some(fs) => {
-      let roots : Array[String] = []
-      let pre = alias_wrapper_roots(tc, env, e, roots) &&
-        roots.length() > 0 && alias_roots_unique(env, roots)
-      let ty = check_call_arg(tc, env, param, e, expected, name, formal~)
-      if pre {
-        for root in roots { uniq_restore_ident(env, root, true) }
-        fs.set(slot, Borrow(roots))
-      } else if env.last_expr_fresh && !env.last_expr_weak {
-        fs.set(slot, Fresh)
-      } else {
-        fs.remove(slot)
-      }
-      ty
-    }
   }
 }
 
@@ -2314,18 +2040,6 @@ fn alias_seen_contains(seen : AliasSeen, t : Ty) -> Bool {
 }
 
 ///|
-fn ty_args_all_prim_leaf(args : Array[Ty]) -> Bool {
-  let mut i = 0
-  while i < args.length() {
-    if !ty_is_prim_leaf(args[i]) {
-      return false
-    }
-    i = i + 1
-  }
-  true
-}
-
-///|
 /// Whether `t` has an unknown part or, with `tparams`, a type parameter. Visits a
 /// shared part of the type once, where `ty_has_unresolved` visits it once per path.
 fn ty_has_unresolved_dag(t : Ty, tparams~ : Bool = false) -> Bool {
@@ -2416,249 +2130,44 @@ fn ty_has_unresolved_dag(t : Ty, tparams~ : Bool = false) -> Bool {
 }
 
 ///|
-fn collect_mutable_heap_tags(
-  tc : TypeChecker,
-  t : Ty,
-  tags : Map[String, Bool],
-  visiting : Array[String],
-) -> Bool {
-  if visiting.length() > 32 {
-    return false
-  }
-  match t {
-    TInt | TInt64 | TUInt | TUInt64 | TDouble | TFloat | TBool | TByte | TInt8 | TChar
-    | TString | TStrView | TUnit | TImmBytes | TImmBytesView | TNever => true
-    TBytes | TBytesView => {
-      tags.set("Bytes", true)
-      true
-    }
-    TStringBuilder => {
-      tags.set("StringBuilder", true)
-      true
-    }
-    TArray(e) => {
-      tags.set("Array:" + tc_eq_ty_key(e), true)
-      collect_mutable_heap_tags(tc, e, tags, visiting)
-    }
-    TFixedArray(e) => {
-      tags.set("FixedArray:" + tc_eq_ty_key(e), true)
-      collect_mutable_heap_tags(tc, e, tags, visiting)
-    }
-    TMap(k, v) => {
-      tags.set("Map:" + tc_eq_ty_key(t), true)
-      collect_mutable_heap_tags(tc, k, tags, visiting) &&
-        collect_mutable_heap_tags(tc, v, tags, visiting)
-    }
-    TImmArray(e) | TOption(e) => collect_mutable_heap_tags(tc, e, tags, visiting)
-    TResult(ok, err) =>
-      collect_mutable_heap_tags(tc, ok, tags, visiting) &&
-        collect_mutable_heap_tags(tc, err, tags, visiting)
-    TTuple(es) => {
-      for e in es {
-        if !collect_mutable_heap_tags(tc, e, tags, visiting) {
-          return false
-        }
-      }
-      true
-    }
-    TStruct(name, args) => {
-      if ty_args_all_prim_leaf(args) && ty_is_plain(tc, t) {
-        return true
-      }
-      let key = tc_eq_ty_key(t)
-      if str_arr_contains(visiting, key) {
-        return true
-      }
-      match tc_lookup_struct_info(tc, name) {
-        None => false
-        Some(si) => {
-          let mut has_mut = false
-          for fm in si.field_muts {
-            if fm {
-              has_mut = true
-              break
-            }
-          }
-          if has_mut {
-            tags.set("MutStruct:" + key, true)
-          }
-          let next_vis = visiting.copy()
-          next_vis.push(key)
-          let subst = make_subst(si.decl.type_params, args)
-          for fty in si.field_tys {
-            if !collect_mutable_heap_tags(tc, subst_ty(fty, subst), tags, next_vis) {
-              return false
-            }
-          }
-          true
-        }
-      }
-    }
-    TEnum(name, args) => {
-      if ty_args_all_prim_leaf(args) && ty_is_plain(tc, t) {
-        return true
-      }
-      let key = tc_eq_ty_key(t)
-      if str_arr_contains(visiting, key) {
-        return true
-      }
-      match tc_lookup_enum_info_qualified(tc, name) {
-        None => false
-        Some(ei) => {
-          let next_vis = visiting.copy()
-          next_vis.push(key)
-          let subst = make_subst(ei.decl.type_params, args)
-          for v in ei.variants {
-            for fty in v.field_tys {
-              if !collect_mutable_heap_tags(tc, subst_ty(fty, subst), tags, next_vis) {
-                return false
-              }
-            }
-          }
-          true
-        }
-      }
-    }
-    _ => false
-  }
-}
-
-///|
-fn tys_cannot_alias(tc : TypeChecker, ty_i : Ty, ty_j : Ty) -> Bool {
-  if ty_has_unresolved_dag(ty_i, tparams=true) || ty_has_unresolved_dag(ty_j, tparams=true) {
-    return false
-  }
-  let tags_i : Map[String, Bool] = Map([])
-  let ok_i = ty_is_plain(tc, ty_i) ||
-    collect_mutable_heap_tags(tc, ty_i, tags_i, [])
-  if !ok_i {
-    return false
-  }
-  let tags_j : Map[String, Bool] = Map([])
-  let ok_j = ty_is_plain(tc, ty_j) ||
-    collect_mutable_heap_tags(tc, ty_j, tags_j, [])
-  if !ok_j {
-    return false
-  }
-  for k in tags_i.keys() {
-    if tags_j.contains(k) {
-      return false
-    }
-  }
-  true
-}
-
-///|
-fn check_verify_shared_args(
-  tc : TypeChecker, env : Env, args : Array[Expr], muts : Array[Bool],
-  paths : Array[Array[Array[String]]], noncopy : Array[Bool],
-  proven : Array[Bool], tys : Array[Ty], name : String,
-) -> Unit {
-  let mut j = 1
-  while j < args.length() {
-    let mut i = 0
-    while i < j {
-      if noncopy[i] && noncopy[j] && (muts[i] || muts[j]) && !tys_cannot_alias(tc, tys[i], tys[j]) {
-        let mut same_root = false
-        for a in paths[i] {
-          for b in paths[j] {
-            if a[0] == b[0] { same_root = true }
-          }
-        }
-        let a_safe = proven[i]
-        let b_safe = proven[j]
-        if !(if same_root { a_safe && b_safe } else { a_safe || b_safe }) {
-          tc_err(tc, expr_span(args[j]), "E_VERIFY_ALIASING",
-            "cannot prove that arguments " + (i + 1).to_string() + " and " + (j + 1).to_string() + " of `" + name + "` are disjoint",
-            "disjoint mutable and borrowed values", "arguments may share mutable state",
-            "use a fresh value or take an independent copy before the call")
-          return
-        }
-      }
-      i = i + 1
-    }
-    j = j + 1
-  }
-}
-
-///|
-/// Align source arguments with resolved slots, including the implicit receiver
-/// and any default places rooted in earlier parameter slots.
+/// Checks the `mut` places of a call against its other arguments. `params` and
+/// `ptys` are the callee's (receiver included), `raw_indices` the written
+/// argument of each slot after the receiver (`-1`: omitted; none: in order).
 fn check_resolved_mut_call(
   tc : TypeChecker,
-  env : Env,
-  info : FnInfo,
+  params : Array[Param],
+  ptys : Array[Ty],
   args : Array[Expr],
-  resolved : Array[Expr],
-  subst : Map[String, Ty],
-  sp : Span,
+  name : String,
+  subst~ : Option[Map[String, Ty]] = None,
   raw_indices~ : Array[Int] = [],
   recv~ : Option[Expr] = None,
-  alias_params~ : Option[Array[Param]] = None,
-  concrete_ptys~ : Option[Array[Ty]] = None,
-  facts~ : Option[Map[Int, AliasArgEvidence]] = None,
 ) -> Unit {
-  let params = match alias_params { Some(ps) => ps; None => info.decl.params }
   if !params_have_mut(params) { return }
-  let verified = info.decl.is_verify || info.decl.is_verify_opaque
-  let ptys = match concrete_ptys { Some(ts) => ts; None => info.param_tys }
-  let noncopy : Array[Bool] = []
-  let proven : Array[Bool] = []
-  let arg_tys : Array[Ty] = []
   let places : Array[Expr] = []
+  let tys : Array[Ty] = []
   let muts : Array[Bool] = []
-  let paths : Array[Array[Array[String]]] = []
-  let offset = match recv {
-    Some(obj) => {
-      places.push(obj)
-      let is_mut = param_is_mut_at(params, 0)
-      let rty = if ptys.length() > 0 { subst_ty(ptys[0], subst) } else { TError }
-      let nc = verified && !env.in_verify && (ptys.length() == 0 || !is_verify_copy_ty(tc, rty))
-      muts.push(is_mut)
-      noncopy.push(nc)
-      proven.push(alias_fact(env, facts, 0))
-      arg_tys.push(rty)
-      paths.push(if !is_mut && !nc && !env.in_verify && verified { [] } else { alias_paths_for_arg(tc, env, obj, verified) })
-      1
-    }
-    None => 0
+  if recv is Some(obj) {
+    places.push(obj)
+    tys.push(ty_at(ptys, 0))
+    muts.push(param_is_mut_at(params, 0))
   }
-  let mut i = 0
-  while i < resolved.length() {
-    let raw = if raw_indices.length() == 0 { i } else if i < raw_indices.length() { raw_indices[i] } else { -1 }
-    let slot = i + offset
-    let is_mut = param_is_mut_at(params, slot)
-    let sty = if slot < ptys.length() { subst_ty(ptys[slot], subst) } else { TError }
-    let nc = verified && !env.in_verify && (slot >= ptys.length() || !is_verify_copy_ty(tc, sty))
-    let is_copy = !is_mut && !env.in_verify && verified && !nc
-    let arg = if raw < 0 || raw >= args.length() { EUnit(sp) } else {
-      match args[raw] { ENamedArg(_, _, inner, _) => inner; e => e }
-    }
-    let path = if is_copy { [] } else if raw < 0 && verified {
-      mut_default_arg_paths(tc, env, resolved[i], params, paths)
-    } else {
-      alias_paths_for_arg(tc, env, arg, verified && !is_mut)
-    }
-    places.push(arg)
-    muts.push(is_mut)
-    paths.push(path)
-    noncopy.push(nc)
-    arg_tys.push(sty)
-    proven.push(if raw < 0 {
-      alias_fact(env, facts, slot) || (path.length() == 1 && alias_path_unique(env, path[0]))
-    } else {
-      alias_fact(env, facts, slot)
-    })
-    i = i + 1
+  let offset = places.length()
+  let slots = if raw_indices.length() > 0 { raw_indices.length() } else { args.length() }
+  for i in 0..<slots {
+    let raw = if raw_indices.length() > 0 { raw_indices[i] } else { i }
+    if raw < 0 || raw >= args.length() { continue }
+    places.push(match args[raw] { ENamedArg(_, _, inner, _) => inner; e => e })
+    tys.push(ty_at(ptys, i + offset))
+    muts.push(param_is_mut_at(params, i + offset))
   }
-  let mark = tc.diagnostics.length()
-  check_mut_call_aliasing(tc, places, muts, paths, info.decl.name)
-  if verified && !env.in_verify && tc.diagnostics.length() == mark {
-    check_verify_shared_args(tc, env, places, muts, paths, noncopy, proven, arg_tys, info.decl.name)
+  let paths : Array[Array[String]] = []
+  for e in places { paths.push(mut_place_path(e)) }
+  // A value without mutable storage is passed as it was before the call.
+  let is_value = fn(i : Int) -> Bool {
+    !muts[i] && agg_ty_is_copy(tc, match subst { Some(s) => subst_ty(tys[i], s); None => tys[i] })
   }
-  if info.decl.is_verify_opaque && env.track_verify_alias {
-    alias_invalidate_args(env, places, facts)
-  }
+  check_mut_call_aliasing(tc, places, muts, paths, is_value, name)
 }
 
 ///|
@@ -3284,7 +2793,7 @@ fn env_own_move_param(tc : TypeChecker, env : Env, params : Array[Param], pi : I
 }
 
 ///|
-/// Records `call_arg_order` for a resolved call (inside `#verify` / PIR code).
+/// Records `call_arg_order` for a resolved call (inside PIR code).
 /// Uses `raw_indices` directly from `resolve_call_args_impl` (never reverse-searching
 /// by `span_key`, which collides when desugared JSX args share `start_span`).
 fn tc_record_arg_order(
@@ -3297,7 +2806,7 @@ fn tc_record_arg_order(
 ) -> Unit {
   // PIR interprets an absent order as positional. Keep explicit identity
   // orders for verification, and all resolved named/default argument slots.
-  if !env.in_verify && (!use_named || (!env.record_pir_tys && !tc.track_mg_tys)) {
+  if (!use_named || (!env.record_pir_tys && !tc.track_mg_tys)) {
     return
   }
   let order : Array[Int] = if use_named {
@@ -3315,78 +2824,6 @@ fn tc_record_arg_order(
 }
 
 ///|
-/// `E_VERIFY_UNVERIFIED_CALLEE`: `#verify` code may only call `#verify` /
-/// `#verify_opaque` functions and methods (plus extern "C" functions,
-/// builtins, closures and trait-bound methods).
-fn tc_verify_unsafe_call(tc : TypeChecker, sp : Span, target : String) -> Unit {
-  tc_err(tc, sp, "E_VERIFY_UNSUPPORTED", "`#verify` function cannot call `unsafe fn` `" + target + "`",
-    "safe verified callee", target, "call a safe `#verify` or `#verify_opaque` function")
-}
-
-///|
-fn tc_check_verify_callee(tc : TypeChecker, env : Env, fd : FnDecl, target : String, sp : Span) -> Unit {
-  if env.in_verify && fd.is_unsafe {
-    tc_verify_unsafe_call(tc, sp, target)
-  } else if env.in_verify && !fd.is_verify && !fd.is_verify_opaque {
-    tc_err(
-      tc,
-      sp,
-      "E_VERIFY_UNVERIFIED_CALLEE",
-      "`#verify` function `" + env.verify_fn_name + "` calls unverified function `" + target + "`",
-      "`#verify` or `#verify_opaque` callee",
-      target,
-      if fd.span.col >= DERIVE_COL_BASE {
-        // Generated by `#derive`: there is no declaration to annotate.
-        "`" + target + "` is generated by `#derive` and is never `#verify`: call it outside the `#verify` function, or from a `#verify_opaque` helper"
-      } else {
-        "mark `" + target + "` with `#verify` (checked) or `#verify_opaque` (trusted boundary)"
-      },
-    )
-  }
-}
-
-///|
-/// `E_VERIFY_UNVERIFIED_CALLEE` through a trait bound: `#verify` code that
-/// instantiates `T : Trait` with a concrete type reaches every method of
-/// that `impl`, so each one must be `#verify` / `#verify_opaque`.
-fn tc_check_verify_impl(
-  tc : TypeChecker,
-  env : Env,
-  ii : ImplInfo,
-  trait_name : String,
-  type_name : String,
-  callee : String,
-  sp : Span,
-) -> Unit {
-  let mut i = 0
-  while i < ii.method_names.length() {
-    match ii.methods.get(ii.method_names[i]) {
-      Some(mi) if env.in_verify && mi.decl.is_unsafe =>
-        tc_verify_unsafe_call(tc, sp, trait_name + "::" + type_name + "::" + ii.method_names[i])
-      Some(mi) =>
-        if !mi.decl.is_verify && !mi.decl.is_verify_opaque {
-          let target = trait_name + "::" + type_name + "::" + ii.method_names[i]
-          tc_err(
-            tc,
-            sp,
-            "E_VERIFY_UNVERIFIED_CALLEE",
-            "`#verify` function `" + env.verify_fn_name + "` instantiates `" + callee + "` with `" + type_name + "`, whose trait method `" + target + "` is unverified",
-            "`#verify` or `#verify_opaque` impl method",
-            target,
-            if mi.decl.span.col >= DERIVE_COL_BASE {
-              "`" + target + "` is generated by `#derive` and is never `#verify`: instantiate `" + callee + "` outside the `#verify` function, or from a `#verify_opaque` helper"
-            } else {
-              "mark `impl " + trait_name + " for " + type_name + "` with `#verify` (or the method with `#verify_opaque`)"
-            },
-          )
-        }
-      None => ()
-    }
-    i = i + 1
-  }
-}
-
-///|
 fn tc_record_call(
   tc : TypeChecker,
   env : Env,
@@ -3396,14 +2833,14 @@ fn tc_record_call(
   subst : Map[String, Ty],
 ) -> Unit {
   if tparams.length() > 0 { tc_check_scope_targs(tc, tparams, subst, sp, target) }
-  if !env.in_verify && !tc.record_analyze && !env.record_pir_tys && !(tc.track_mg_tys && tparams.length() > 0) {
+  if !tc.record_analyze && !env.record_pir_tys && !(tc.track_mg_tys && tparams.length() > 0) {
     return
   }
   let k = span_idx_intern_base(tc.span_idx, sp)
-  if env.in_verify || tc.record_analyze || env.record_pir_tys {
+  if tc.record_analyze || env.record_pir_tys {
     tc.call_targets.set(k, target)
   }
-  if (env.in_verify || env.record_pir_tys || tc.track_mg_tys) && tparams.length() > 0 {
+  if (env.record_pir_tys || tc.track_mg_tys) && tparams.length() > 0 {
     let targs : Array[Ty] = []
     let mut i = 0
     while i < tparams.length() {
@@ -3818,7 +3255,7 @@ fn tc_refine_fn_values_ex(
   exact : Bool,
 ) -> Bool {
   let hole = tc_hole_ty(tc, e)
-  if !(exp is TError) && !ty_contains_never(exp) && (tc.record_analyze || env.in_verify || env.record_pir_tys) {
+  if !(exp is TError) && !ty_contains_never(exp) && (tc.record_analyze || env.record_pir_tys) {
     let ek = span_idx_intern_base(tc.span_idx, expr_span(e))
     match tc.expr_tys.get(ek) {
       Some(cur) if ty_has_unresolved(cur) => tc.expr_tys.set(ek, if ty_has_unresolved(exp) { ty_fill_unresolved(cur, exp) } else { exp })
@@ -4547,10 +3984,10 @@ fn tc_refine_relay(
   tc_check_type_bounds(tc, env, cf.decl, fresh, call_sp)
   tc_push_eq_uses(tc, env, cf, cf.decl.name, fresh, call_sp)
   tc.let_infer.set(key, TTuple(targs))
-  if tc.record_analyze || env.in_verify || env.record_pir_tys || tc.track_mg_tys {
+  if tc.record_analyze || env.record_pir_tys || tc.track_mg_tys {
     let ck = span_idx_intern_base(tc.span_idx, call_sp)
     tc.call_type_args.set(ck, targs)
-    if tc.record_analyze || env.in_verify || env.record_pir_tys {
+    if tc.record_analyze || env.record_pir_tys {
       let rty = subst_ty(cf.ret_ty, cs)
       if !ty_has_unresolved(rty) { tc.expr_tys.set(ck, rty) }
     }
@@ -4729,8 +4166,6 @@ fn tc_push_eq_uses(
           tparam: tp,
           concrete: concrete,
           caller_key: env.fn_key,
-          caller_is_verify: env.in_verify,
-          callee_is_verify_opaque: fd.is_verify_opaque,
           span: sp,
         })
         // What a function of another package compares, no body of this one shows.
@@ -5316,7 +4751,6 @@ fn make_default_arg_env(
         init_end_col: 0,
         is_unique: false,
         uniq_pre_inv: 0,
-        is_weak: false,
         is_send_clo: false,
         is_escaped: false,
         repeat_depth: 0,
@@ -5361,14 +4795,11 @@ fn make_default_arg_env(
     in_default_expr: true,
     in_no_io: env.in_no_io,
     no_io_fn_name: env.no_io_fn_name,
-    in_verify: env.in_verify,
-    verify_fn_name: env.verify_fn_name,
     record_pir_tys: env.record_pir_tys,
     mut_params: Map([]),
     moved_shadow_stack: [Map([])],
     moved_shadow_pool: [],
-    track_verify_alias: env.track_verify_alias,
-    track_unique: env.track_verify_alias || up_to < params.length() && (match params[up_to].default_expr {
+    track_unique: up_to < params.length() && (match params[up_to].default_expr {
       Some(e) => expr_has_move(e) || (tc.move_param_names.length() > 0 && expr_may_own(tc.move_param_names, e, true))
       None => false
     }),
@@ -5378,16 +4809,12 @@ fn make_default_arg_env(
     children_all_fresh: true,
     children_all_lit_fresh: true,
     pat_bind_fresh: false,
-    last_expr_weak: false,
-    children_weak: false,
-    pat_bind_weak: false,
     last_ident_move_ok: false,
     last_ident_move_sc: false,
     move_fix_cands: None,
     uc: None,
     branch_depth: 0,
     uniq_repeat_depth: 0,
-    loop_preserved_unique: Map([]),
     uniq_last_recv_ty: TError,
     next_clo_once: false,
     next_clo_immediate: false,
@@ -6386,7 +5813,6 @@ fn resolve_into_conversion_impl(
     let c = chosen_tier[0]
     match c.finfo {
       Some(fi) => {
-        tc_check_verify_callee(tc, env, fi.decl, c.display_name, sp)
         if fi.decl.type_params.length() > 0 {
           tc_push_eq_uses(tc, env, fi, c.display_name, c.subst, sp, at=at)
           tc_check_scope_targs(tc, fi.decl.type_params, c.subst, sp, c.display_name)
@@ -6824,20 +6250,6 @@ fn tc_check_type_bounds(
                     ty_to_string(concrete_ty),
                     eq_failure_fixit(tc, concrete_ty),
                   )
-                } else if env.in_verify && !decl.is_verify_opaque && ty_has_custom_eq(tc, concrete_ty) {
-                  tc_err(
-                    tc,
-                    sp,
-                    "E_VERIFY_UNSUPPORTED",
-                    "type `" +
-                    ty_to_string(concrete_ty) +
-                    "` uses custom `impl Eq`, which is not supported for `Eq` bound on `" +
-                    decl.name +
-                    "` in `#verify`",
-                    "structural `#derive(Eq)` or primitive type",
-                    ty_to_string(concrete_ty),
-                    "move custom `impl Eq` comparisons into a `#verify_opaque` helper",
-                  )
                 }
               } else {
                 let impl_key = req_tr + "::" + tname
@@ -6865,11 +6277,6 @@ fn tc_check_type_bounds(
                   )
                   if dv_hint.length() == 0 && mi_edit {
                     add_missing_impl_edit(tc, req_tr, concrete_ty)
-                  }
-                } else if env.in_verify {
-                  match tc.impls.get(impl_key) {
-                    Some(ii) => tc_check_verify_impl(tc, env, ii, req_tr, tname, decl.name, sp)
-                    None => ()
                   }
                 }
               }
@@ -8411,94 +7818,6 @@ fn expr_has_move(e : Expr) -> Bool {
 }
 
 ///|
-fn alias_name_triggers(names : Map[String, Int], name : String, has_bounds : Bool) -> Bool {
-  match names.get(name) {
-    Some(kind) => kind == 1 || has_bounds && kind == 2
-    None => false
-  }
-}
-
-///|
-fn stmts_call_alias_name(names : Map[String, Int], body : Array[Stmt], has_bounds : Bool) -> Bool {
-  for stmt in body {
-    if stmt_calls_alias_name(names, stmt, has_bounds) { return true }
-  }
-  false
-}
-
-///|
-fn stmt_calls_alias_name(names : Map[String, Int], stmt : Stmt, has_bounds : Bool) -> Bool {
-  match stmt {
-    SSkipped(_) => panic(BODY_LEFT_OUT)
-    SLet(_, _, _, e, _) | SLetTuple(_, _, e, _) | SExpr(e, _) => expr_calls_alias_name(names, e, has_bounds)
-    SAssign(l, r, _) | SCompoundAssign(_, l, r, _) | SDebugAssert(l, r, _) =>
-      expr_calls_alias_name(names, l, has_bounds) || expr_calls_alias_name(names, r, has_bounds)
-    SGuard(c, body, _) | SWhile(c, body, _) =>
-      expr_calls_alias_name(names, c, has_bounds) || stmts_call_alias_name(names, body, has_bounds)
-    SBenchLoop(body, _) => stmts_call_alias_name(names, body, has_bounds)
-    SFor(init, cond, step, body, _) =>
-      stmt_calls_alias_name(names, init, has_bounds) || expr_calls_alias_name(names, cond, has_bounds) ||
-      stmt_calls_alias_name(names, step, has_bounds) || stmts_call_alias_name(names, body, has_bounds)
-    SForRange(_, lo, hi, _, body, _) =>
-      expr_calls_alias_name(names, lo, has_bounds) || expr_calls_alias_name(names, hi, has_bounds) ||
-      stmts_call_alias_name(names, body, has_bounds)
-    SForIn(_, _, iter, body, _) =>
-      expr_calls_alias_name(names, iter, has_bounds) || stmts_call_alias_name(names, body, has_bounds)
-    SReturn(Some(e), _) => expr_calls_alias_name(names, e, has_bounds)
-    SReturn(None, _) | SBreak(_) | SContinue(_) => false
-  }
-}
-
-///|
-fn exprs_call_alias_name(names : Map[String, Int], exprs : Array[Expr], has_bounds : Bool) -> Bool {
-  for e in exprs {
-    if expr_calls_alias_name(names, e, has_bounds) { return true }
-  }
-  false
-}
-
-///|
-fn expr_calls_alias_name(names : Map[String, Int], e : Expr, has_bounds : Bool) -> Bool {
-  match e {
-    EInt(_, _) | EInt64(_, _) | EUInt(_, _) | EUInt64(_, _) | EDouble(_, _) | EFloat(_, _)
-    | EBool(_, _) | EByte(_, _) | EChar(_, _) | EString(_, _) | EIdent(_, _) | EPath(_, _, _) | EUnit(_) => false
-    ECall(callee, args, _) =>
-      (match callee {
-        EIdent(name, _) | EPath(_, name, _) => alias_name_triggers(names, name, has_bounds)
-        _ => true
-      }) || exprs_call_alias_name(names, args, has_bounds)
-    EMethodCall(recv, name, args, _) =>
-      alias_name_triggers(names, name, has_bounds) || expr_calls_alias_name(names, recv, has_bounds) ||
-      exprs_call_alias_name(names, args, has_bounds)
-    EMove(x, _) | EUnary(_, x, _) | EField(x, _, _) | EIs(x, _, _) | EAs(x, _, _)
-    | ETry(x, _) | ENamedArg(_, _, x, _) | EMutArg(x, _) => expr_calls_alias_name(names, x, has_bounds)
-    EBinary(_, l, r, _) | EIndex(l, r, _) | EScope(l, r, _) | ESpawn(l, r, _) =>
-      expr_calls_alias_name(names, l, has_bounds) || expr_calls_alias_name(names, r, has_bounds)
-    EDotVariant(_, args, _) | EArrayLit(args, _) | ETuple(args, _) | EInterp(args, _) =>
-      exprs_call_alias_name(names, args, has_bounds)
-    EStructLit(_, spread, fields, _) => {
-      if spread is Some(x) && expr_calls_alias_name(names, x, has_bounds) { return true }
-      for field in fields {
-        if expr_calls_alias_name(names, field.value, has_bounds) { return true }
-      }
-      false
-    }
-    EBlock(body, _) | EClosure(_, _, body, _) => stmts_call_alias_name(names, body, has_bounds)
-    EIf(cond, yes, no, _) =>
-      expr_calls_alias_name(names, cond, has_bounds) || stmts_call_alias_name(names, yes, has_bounds) ||
-      (no is Some(x) && expr_calls_alias_name(names, x, has_bounds))
-    EMatch(scrutinee, arms, _) => {
-      if expr_calls_alias_name(names, scrutinee, has_bounds) { return true }
-      for arm in arms {
-        if (arm.guard_expr is Some(guard_expr) && expr_calls_alias_name(names, guard_expr, has_bounds)) ||
-          expr_calls_alias_name(names, arm.body, has_bounds) { return true }
-      }
-      false
-    }
-  }
-}
-
-///|
 fn tc_check_moves_fn_decl_with(
   tc : TypeChecker,
   ms : MoveState,
@@ -8548,7 +7867,7 @@ fn tc_note_missing_move(
   e : Expr,
   allow_send_clo~ : Bool = false,
 ) -> Unit {
-  if env.in_verify || env.in_default_arg { return }
+  if env.in_default_arg { return }
   let inner = match e { ENamedArg(_, _, x, _) => x; x => x }
   let (name, sp) = match inner {
     EIdent(n, isp) if isp.line > 0 && isp.col > 0 && isp.col < DERIVE_COL_BASE => (n, isp)
@@ -8613,7 +7932,7 @@ fn tc_finish_move_fixes(
 
 ///|
 /// Whether a value of type `t` is safe to share as a component of a fresh
-/// non-`Send` aggregate across threads (never used under `#verify` aliasing).
+/// non-`Send` aggregate across threads.
 fn ty_is_send_lit_part(tc : TypeChecker, t : Ty) -> Bool {
   ty_is_pure_immut_send(tc, t) ||
     (!(t is TError) && !ty_has_unresolved(t) && is_send_ty(tc, t, []) &&
@@ -8705,7 +8024,6 @@ fn check_fn_call(
   if finfo.decl.is_unsafe {
     tc_require_unsafe(tc, env, sp, "unsafe_call", target)
   }
-  let facts = alias_facts(env, finfo.decl)
   let use_named = fn_need_named_resolution(finfo.last_named_or_default_idx >= 0, args)
   if !use_named &&
     finfo.decl.type_params.length() == 0 &&
@@ -8733,14 +8051,13 @@ fn check_fn_call(
       let has_p = i < finfo.param_tys.length()
       let exp_p : Option[Ty] = if has_p { Some(finfo.param_tys[i]) } else { None }
       let arg_exp = into_adjust_arg_expected(tc, env, args[i], exp_p, p_is_into)
-      let aty = check_alias_call_arg(
+      let aty = check_call_arg(
         tc,
         env,
         param_at(finfo.decl.params, i),
         args[i],
         arg_exp,
         finfo.decl.name,
-        facts, i,
         formal=ty_at(finfo.param_tys, i),
       )
       if has_p {
@@ -8777,13 +8094,9 @@ fn check_fn_call(
       }
       i = i + 1
     }
-    check_resolved_mut_call(tc, env, finfo, args, args, tc.empty_ty_map, sp, facts=facts)
-    tc_check_verify_callee(tc, env, finfo.decl, target, sp)
-    if env.in_verify || tc.record_analyze || env.record_pir_tys {
+    check_resolved_mut_call(tc, finfo.decl.params, finfo.param_tys, args, finfo.decl.name)
+    if tc.record_analyze || env.record_pir_tys {
       tc_set_call_target(tc, sp, target)
-    }
-    if env.in_verify {
-      tc_record_arg_order(tc, env, sp, false, [], args.length())
     }
     if fn_statically_diverges(finfo) {
       tc_mark_never_call(tc, sp)
@@ -9053,14 +8366,13 @@ fn check_fn_call(
       }
       let saved_def_scope = tc_enter_default_arg_scope(tc, is_def, finfo.is_imported, arg_env)
       if retry is Some(_) { tc.closure_retry_depth = tc.closure_retry_depth + 1 }
-      let mut aty = check_alias_call_arg(
+      let mut aty = check_call_arg(
         tc,
         arg_env,
         param_at(finfo.decl.params, i),
         resolved_args[i],
         arg_exp,
         finfo.decl.name,
-        facts, i,
         formal=ty_at(finfo.param_tys, i),
       )
       if retry is Some(_) { tc.closure_retry_depth = tc.closure_retry_depth - 1 }
@@ -9266,8 +8578,7 @@ fn check_fn_call(
   }
   // Validate trait bounds on generic type parameters
   tc_check_type_bounds(tc, env, finfo.decl, subst, sp)
-  check_resolved_mut_call(tc, env, finfo, args, resolved_args, subst, sp, raw_indices=raw_indices, facts=facts)
-  tc_check_verify_callee(tc, env, finfo.decl, target, sp)
+  check_resolved_mut_call(tc, finfo.decl.params, finfo.param_tys, args, finfo.decl.name, subst=Some(subst), raw_indices=raw_indices)
   tc_record_call(tc, env, sp, target, finfo.decl.type_params, subst)
   tc_record_arg_order(tc, env, sp, use_named, raw_indices, resolved_args.length())
   if use_named {
@@ -10171,9 +9482,6 @@ fn check_binary_combine(
         while ti < tps.length() {
           if str_arr_contains(env.type_params, tps[ti]) {
             let _ = eq_tparams_add(tc, env.fn_key, tps[ti])
-            if env.in_verify {
-              let _ = verify_eq_tparams_add(tc, env.fn_key, tps[ti])
-            }
           }
           ti = ti + 1
         }
@@ -10319,7 +9627,7 @@ fn check_binary_chain(
             }
             env_pop(env)
             cur_ty = TBool
-            if env.in_verify || tc.record_analyze || env.record_pir_tys {
+            if tc.record_analyze || env.record_pir_tys {
               tc.expr_tys.set(span_idx_intern_base(tc.span_idx, sp), cur_ty)
             }
             if tc.record_types {
@@ -10421,7 +9729,7 @@ fn check_binary_chain(
         }
       }
       cur_ty = check_binary_combine(tc, env, frame, lty, rty)
-      if env.in_verify || tc.record_analyze || env.record_pir_tys {
+      if tc.record_analyze || env.record_pir_tys {
         tc.expr_tys.set(span_idx_intern_base(tc.span_idx, sp), cur_ty)
       }
       if tc.record_types {
@@ -10442,7 +9750,7 @@ fn check_binary_chain(
       let lty = cur_ty
       let _ = frames.pop()
       cur_ty = check_binary_combine(tc, env, frame, lty, rty)
-      if env.in_verify || tc.record_analyze || env.record_pir_tys {
+      if tc.record_analyze || env.record_pir_tys {
         tc.expr_tys.set(span_idx_intern_base(tc.span_idx, sp), cur_ty)
       }
       if tc.record_types {
@@ -10701,7 +10009,6 @@ fn tc_retry_undo(tc : TypeChecker, env : Env, m : RetryMark) -> Unit {
     b.ty = was.ty
     b.is_unique = was.is_unique
     b.uniq_pre_inv = was.uniq_pre_inv
-    b.is_weak = was.is_weak
     b.is_send_clo = was.is_send_clo
     b.is_escaped = was.is_escaped
   }
@@ -10741,8 +10048,6 @@ fn closure_build_cache_key(
   }
   sb.write_string("\n")
   sb.write_string(env.fn_key)
-  sb.write_string("|")
-  sb.write_string(if env.in_verify { "1" } else { "0" })
   sb.write_string("|")
   sb.write_string(if env.record_pir_tys { "1" } else { "0" })
   sb.write_string("|")
@@ -12280,7 +11585,6 @@ struct GuardUse {
   name : String
   lost : Option[UniqLost]
   asks : Option[Array[UniqAsk]]
-  weak : Bool
 }
 
 ///|
@@ -12313,9 +11617,9 @@ fn uniq_guard_leave(env : Env, pat : Pattern, watched : Array[(VarBinding, Int, 
     let same = physical_equal(env.sc.binds[slot], b)
     let (lost, asks) = match env.uc { Some(ut) if same => (ut.lost.get(slot), ut.asks.get(slot)); _ => (None, None) }
     if !b.is_unique || !same {
-      uses.push(GuardUse::{ pat: pat, name: b.name, lost: Some(lost.unwrap_or(LostText("the guard of an earlier arm uses it"))), asks: None, weak: true })
-    } else if asks is Some(_) || b.is_weak {
-      uses.push(GuardUse::{ pat: pat, name: b.name, lost: None, asks: asks, weak: b.is_weak })
+      uses.push(GuardUse::{ pat: pat, name: b.name, lost: Some(lost.unwrap_or(LostText("the guard of an earlier arm uses it"))), asks: None })
+    } else if asks is Some(_) {
+      uses.push(GuardUse::{ pat: pat, name: b.name, lost: None, asks: asks })
     }
     if !was {
       b.is_unique = false
@@ -12330,7 +11634,6 @@ fn uniq_after_guards(tc : TypeChecker, env : Env, pat : Pattern, uses : Array[Gu
   for u in uses {
     for n in pat_names_again(tc, u.pat, u.name, pat) {
       if env_lookup(env, n) is Some(b) && b.is_unique {
-        if u.weak { b.is_weak = true }
         match u.lost {
           Some(l) => { b.is_unique = false; uc_track(env).lost.set(uc_slot_of(env, b), l) }
           None => uc_bind_asks(env, b, u.asks)
@@ -12374,26 +11677,14 @@ fn uniq_note_stored(env : Env, place : Expr) -> Unit {
   if !env.track_unique { return }
   let has_asks = match env.uc { Some(ut) => ut.last_asks is Some(_); None => false }
   if !env.last_expr_fresh || has_asks { uniq_invalidate_place(env, place) }
-  if env.last_expr_weak {
-    match env_lookup(env, alias_borrow_root(place)) {
-      Some(b) => b.is_weak = true
-      None => ()
-    }
-  }
 }
 
 ///|
 /// The local a place starts at, and whether it is unique now.
-fn uniq_save_root(env : Env, e : Expr, root : String) -> (String, Bool) {
-  if !env.track_verify_alias {
-    let mut x = e
-    while x is EField(inner, _, _) { x = inner }
-    return uniq_save_ident(env, x)
-  }
-  match env_lookup(env, root) {
-    Some(b) => (root, b.is_unique)
-    None => (root, false)
-  }
+fn uniq_save_root(env : Env, e : Expr) -> (String, Bool) {
+  let mut x = e
+  while x is EField(inner, _, _) { x = inner }
+  uniq_save_ident(env, x)
 }
 
 ///|
@@ -12879,385 +12170,22 @@ fn flat_resolve_arg_param_slot(
 }
 
 ///|
-fn tc_has_impure_into_fn(tc : TypeChecker) -> Bool {
-  if !tc.in_pass3 || tc.impure_into_state == 0 { tc.impure_into_state = if tc_impure_into_decl(tc) { 2 } else { 1 } }
-  if tc.impure_into_state == 2 { return true }
-  for k in tc.verify_into_fns {
-    match (match tc.fns.get(k) { Some(fi) => Some(fi); None => tc.methods.get(k) }) {
-      Some(fi) => if !verify_fn_is_closed_pure(tc, k, fi) { return true }
-      None => ()
-    }
-  }
-  false
-}
-
-///|
-/// Whether some conversion is impure by its declaration alone. Lists those it
-/// takes a body to tell in `verify_into_fns`.
-fn tc_impure_into_decl(tc : TypeChecker) -> Bool {
-  while tc.verify_into_fns.length() > 0 { let _ = tc.verify_into_fns.pop() }
-  for fn_name in tc.fns.keys() {
-    match tc.fns.get(fn_name) {
-      Some(fi) if fi.decl.is_into => {
-        if fi.decl.is_verify_opaque || fi.is_imported { return true }
-        if fi.decl.is_verify { tc.verify_into_fns.push(fn_name) }
-      }
-      _ => ()
-    }
-  }
-  for mkey in tc.method_names {
-    match tc.methods.get(mkey) {
-      Some(fi) if fi.decl.is_into => {
-        if fi.decl.is_verify_opaque || fi.is_imported { return true }
-        if fi.decl.is_verify { tc.verify_into_fns.push(mkey) }
-      }
-      _ => ()
-    }
-  }
-  for pn in tc.all_imported_pkg_names {
-    match tc.all_imported_pkgs.get(pn) {
-      Some(ipkg) => {
-        for fn_name in ipkg.tc.fns.keys() {
-          match ipkg.tc.fns.get(fn_name) {
-            Some(fi) if fi.decl.is_into => return true
-            _ => ()
-          }
-        }
-        for mkey in ipkg.tc.method_names {
-          match ipkg.tc.methods.get(mkey) {
-            Some(fi) if fi.decl.is_into => return true
-            _ => ()
-          }
-        }
-      }
-      None => ()
-    }
-  }
-  false
-}
-
-///|
-fn verify_closed_pure_method_ok(tc : TypeChecker, mname : String) -> Bool {
-  let suffix = "::" + mname
-  for k in tc.methods.keys() {
-    if k.ends_with(suffix) {
-      match tc.methods.get(k) {
-        Some(mfi) => if !verify_fn_is_closed_pure(tc, k, mfi) { return false }
-        None => return false
-      }
-    }
-  }
-  for sname in tc.struct_names {
-    match tc.structs.get(sname) {
-      Some(si) => {
-        let mut i = 0
-        while i < si.field_names.length() && i < si.field_tys.length() {
-          if si.field_names[i] == mname && ty_has_fn_ty(tc, si.field_tys[i], []) {
-            return false
-          }
-          i = i + 1
-        }
-      }
-      None => ()
-    }
-  }
-  for tn in tc.trait_names {
-    match tc.traits.get(tn) {
-      Some(ti) => {
-        for m in ti.methods {
-          if m.name == mname { return false }
-        }
-      }
-      None => ()
-    }
-  }
-  for pn in tc.all_imported_pkg_names {
-    match tc.all_imported_pkgs.get(pn) {
-      Some(ipkg) => {
-        for tn in ipkg.tc.trait_names {
-          match ipkg.tc.traits.get(tn) {
-            Some(ti) => {
-              for m in ti.methods {
-                if m.name == mname { return false }
-              }
-            }
-            None => ()
-          }
-        }
-      }
-      None => ()
-    }
-  }
-  true
-}
-
-///|
-fn verify_closed_pure_expr(tc : TypeChecker, e : Expr, locals : Array[String]) -> Bool {
-  match e {
-    EClosure(_, _, _, _) | EScope(_, _, _) | ESpawn(_, _, _) => false
-    EIdent(n, _) =>
-      if !str_arr_contains(locals, n) {
-        match tc.consts.get(n) {
-          Some(ct) => !ty_has_fn_ty(tc, ct, [])
-          None => true
-        }
-      } else {
-        true
-      }
-    ECall(callee, args, _) => {
-      for a in args { if !verify_closed_pure_expr(tc, a, locals) { return false } }
-      match callee {
-        EIdent(cn, _) => {
-          if str_arr_contains(locals, cn) || tc.extern_fns.contains(cn) || tc.consts.contains(cn) {
-            return false
-          }
-          if cn == "Some" || cn == "Ok" || cn == "Err" {
-            return true
-          }
-          match tc.fns.get(cn) {
-            Some(cfi) => return verify_fn_is_closed_pure(tc, cn, cfi)
-            None => ()
-          }
-          cn == "panic" || cn == "assert" || cn == "debug_assert" || cn == "ignore" ||
-            cn == "StringBuilder" || cn == "Map" || tc.variant_to_enum.contains(cn)
-        }
-        EPath(q, m, _) => {
-          if (q == "Option" && (m == "Some" || m == "None")) ||
-            (q == "Result" && (m == "Ok" || m == "Err")) {
-            return true
-          }
-          let (qa, qs) = qual_pair(q)
-          if qa != "" {
-            return match resolve_pkg_for_lookup(tc, qa, false) {
-              Some(ipkg) =>
-                match ipkg.tc.enums.get(qs) {
-                  Some(ei) => enum_info_has_variant(ei, m)
-                  None => false
-                }
-              None => false
-            }
-          }
-          if tc_is_imported_pkg_alias(tc, q) {
-            return match resolve_pkg_for_lookup(tc, q, false) {
-              Some(ipkg) =>
-                !ipkg.tc.fns.contains(m) && !ipkg.tc.extern_fns.contains(m) &&
-                  !ipkg.tc.consts.contains(m) && ipkg.tc.variant_to_enum.contains(m)
-              None => false
-            }
-          }
-          let mkey = q + "::" + m
-          match tc.methods.get(mkey) {
-            Some(cfi) => return verify_fn_is_closed_pure(tc, mkey, cfi)
-            None => ()
-          }
-          match tc_lookup_enum_info_qualified(tc, q) {
-            Some(ei) if enum_info_has_variant(ei, m) => return true
-            _ => ()
-          }
-          tc_impl_method_kind(tc, q, m) == 0 && (
-            q == "Array" || q == "FixedArray" || q == "Bytes" || q == "StringBuilder" ||
-              q == "Map" || q == "Int" || q == "Int64" || q == "UInt" || q == "UInt64" ||
-              q == "Byte" || q == "Int8" || q == "Char" || q == "Double" || q == "Float" ||
-              q == "String" || q == "ImmBytes" || q == "ImmArray"
-          )
-        }
-        _ => false
-      }
-    }
-    EMethodCall(obj, mname, args, _) => {
-      if !verify_closed_pure_expr(tc, obj, locals) { return false }
-      for a in args { if !verify_closed_pure_expr(tc, a, locals) { return false } }
-      verify_closed_pure_method_ok(tc, mname)
-    }
-    ETry(x, _) => !tc_has_impure_into_fn(tc) && verify_closed_pure_expr(tc, x, locals)
-    EMove(x, _) | EUnary(_, x, _) | EField(x, _, _) | EIs(x, _, _) | EAs(x, _, _)
-    | ENamedArg(_, _, x, _) | EMutArg(x, _) => verify_closed_pure_expr(tc, x, locals)
-    EBinary(op, l, r, _) => {
-      if !verify_closed_pure_expr(tc, l, locals) { return false }
-      let r_locals = if op == "&&" { flat_extend_locals(locals, flat_cond_is_names(l)) } else { locals }
-      verify_closed_pure_expr(tc, r, r_locals)
-    }
-    EIndex(l, r, _) => verify_closed_pure_expr(tc, l, locals) && verify_closed_pure_expr(tc, r, locals)
-    EDotVariant(_, es, _) | EArrayLit(es, _) | ETuple(es, _) | EInterp(es, _) => {
-      for x in es { if !verify_closed_pure_expr(tc, x, locals) { return false } }
-      true
-    }
-    EStructLit(_, sp_opt, fields, _) => {
-      match sp_opt { Some(se) => if !verify_closed_pure_expr(tc, se, locals) { return false }; None => () }
-      for f in fields { if !verify_closed_pure_expr(tc, f.value, locals) { return false } }
-      true
-    }
-    EBlock(stmts, _) => verify_closed_pure_stmts(tc, stmts, locals)
-    EIf(c, yes, no_opt, _) =>
-      verify_closed_pure_expr(tc, c, locals) &&
-        verify_closed_pure_stmts(tc, yes, flat_extend_locals(locals, flat_cond_is_names(c))) &&
-        (match no_opt { Some(ne) => verify_closed_pure_expr(tc, ne, locals); None => true })
-    EMatch(sc, arms, _) => {
-      if !verify_closed_pure_expr(tc, sc, locals) { return false }
-      for arm in arms {
-        let pnames : Array[String] = []
-        mg_pat_collect_names(arm.pat, pnames)
-        let mut arm_locals = flat_extend_locals(locals, pnames)
-        match arm.guard_expr {
-          Some(ge) => {
-            if !verify_closed_pure_expr(tc, ge, arm_locals) { return false }
-            arm_locals = flat_extend_locals(arm_locals, flat_cond_is_names(ge))
-          }
-          None => ()
-        }
-        if !verify_closed_pure_expr(tc, arm.body, arm_locals) { return false }
-      }
-      true
-    }
-    _ => true
-  }
-}
-
-///|
-fn verify_closed_pure_stmts(tc : TypeChecker, stmts : Array[Stmt], locals : Array[String]) -> Bool {
-  let mut cur = locals
-  for s in stmts {
-    match s {
-      SSkipped(_) => panic(BODY_LEFT_OUT)
-      SLet(n, _, _, init, _) => {
-        if !verify_closed_pure_expr(tc, init, cur) { return false }
-        cur = flat_extend_locals(cur, [n])
-      }
-      SLetTuple(ns, _, init, _) => {
-        if !verify_closed_pure_expr(tc, init, cur) { return false }
-        cur = flat_extend_locals(cur, ns)
-      }
-      SAssign(l, r, _) | SCompoundAssign(_, l, r, _) | SDebugAssert(l, r, _) =>
-        if !verify_closed_pure_expr(tc, l, cur) || !verify_closed_pure_expr(tc, r, cur) { return false }
-      SGuard(c, body, _) => {
-        if !verify_closed_pure_expr(tc, c, cur) || !verify_closed_pure_stmts(tc, body, cur) { return false }
-        cur = flat_extend_locals(cur, flat_cond_is_names(c))
-      }
-      SWhile(c, body, _) => {
-        if !verify_closed_pure_expr(tc, c, cur) { return false }
-        if !verify_closed_pure_stmts(tc, body, flat_extend_locals(cur, flat_cond_is_names(c))) { return false }
-      }
-      SBenchLoop(body, _) => if !verify_closed_pure_stmts(tc, body, cur) { return false }
-      SFor(is_, c, ss, body, _) => {
-        if !verify_closed_pure_stmts(tc, [is_], cur) { return false }
-        let sh : Array[String] = match is_ { SLet(n, _, _, _, _) => [n]; SLetTuple(ns, _, _, _) => ns; _ => [] }
-        let next_l = flat_extend_locals(cur, sh)
-        if !verify_closed_pure_expr(tc, c, next_l) || !verify_closed_pure_stmts(tc, [ss], next_l) ||
-          !verify_closed_pure_stmts(tc, body, next_l) {
-          return false
-        }
-      }
-      SForRange(vn, se, ee, _, body, _) =>
-        if !verify_closed_pure_expr(tc, se, cur) || !verify_closed_pure_expr(tc, ee, cur) ||
-          !verify_closed_pure_stmts(tc, body, flat_extend_locals(cur, [vn])) {
-          return false
-        }
-      SForIn(idx_n, vn, ie, body, _) =>
-        if !verify_closed_pure_expr(tc, ie, cur) ||
-          !verify_closed_pure_stmts(tc, body, flat_extend_locals(cur, [idx_n, vn])) {
-          return false
-        }
-      SReturn(Some(e), _) | SExpr(e, _) => if !verify_closed_pure_expr(tc, e, cur) { return false }
-      SReturn(None, _) | SBreak(_) | SContinue(_) => ()
-    }
-  }
-  true
-}
-
-///|
-fn verify_fn_is_closed_pure(tc : TypeChecker, fkey : String, fi : FnInfo) -> Bool {
-  if tc.from_stub || fi.is_imported || !fi.decl.is_verify || fi.decl.is_verify_opaque || fi.decl.type_params.length() > 0 {
-    return false
-  }
-  for p in fi.decl.params { if p.is_into { return false } }
-  fact_holds(tc, fkey + ":p")
-}
-
-///|
-fn verify_body_is_closed_pure(tc : TypeChecker, fi : FnInfo) -> Bool {
-  let locals : Array[String] = []
-  for p in fi.decl.params {
-    match p.default_expr {
-      Some(de) => if !verify_closed_pure_expr(tc, de, locals) { return false }
-      None => ()
-    }
-    locals.push(p.name)
-  }
-  verify_closed_pure_stmts(tc, body_at(fi.decl), locals)
-}
-
-///|
-fn flat_verify_callee_preserves_slot(
-  callee_tc : TypeChecker,
-  fkey : String,
-  fi : FnInfo,
-  slot : Int,
-) -> Bool {
-  if callee_tc.from_stub || fi.is_imported || !fi.decl.is_verify || fi.decl.is_verify_opaque ||
-    fi.decl.type_params.length() > 0 || !ty_is_plain(callee_tc, fi.ret_ty) {
-    return false
-  }
-  let target_ty = if slot >= 0 && slot < fi.param_tys.length() { fi.param_tys[slot] } else { return false }
-  let mut pk = 0
-  while pk < fi.param_tys.length() {
-    if ty_has_fn_ty(callee_tc, fi.param_tys[pk], []) { return false }
-    pk = pk + 1
-  }
-  pk = 0
-  while pk < fi.decl.params.length() {
-    if pk != slot && fi.decl.params[pk].is_mut {
-      let pty_k = if pk < fi.param_tys.length() { fi.param_tys[pk] } else { TError }
-      if !(ty_is_plain(callee_tc, pty_k) || ty_is_flat_unique(callee_tc, pty_k) ||
-        tys_cannot_alias(callee_tc, pty_k, target_ty)) {
-        return false
-      }
-    }
-    pk = pk + 1
-  }
-  verify_fn_is_closed_pure(callee_tc, fkey, fi)
-}
-
-///|
 fn flat_call_arg_allowed(
   tc : TypeChecker,
-  env : Option[Env],
   callee : Expr,
   args : Array[Expr],
   arg_idx : Int,
   targets : Array[String],
-  locals : Array[String],
 ) -> Bool {
   match callee {
-    EIdent(fn_name, _) => {
-      match env {
-        Some(e) if call_is_local(e, fn_name) => return false
-        _ => ()
-      }
+    EIdent(fn_name, _) =>
       match tc.fns.get(fn_name) {
         Some(fi) if call_is_decl(tc, fn_name) => {
           let slot = flat_resolve_arg_param_slot(fi.decl.params, args, arg_idx, targets)
-          if slot < 0 { return false }
-          flat_verify_callee_preserves_slot(tc, fn_name, fi, slot) || fn_preserves_flat_arg(tc, fn_name, slot)
+          slot >= 0 && fn_preserves_flat_arg(tc, fn_name, slot)
         }
         _ => false
       }
-    }
-    EPath(q, m, _) => {
-      if str_arr_contains(locals, q) || uc_path_is_ctor(tc, q, m) { return false }
-      match resolve_pkg_for_lookup(tc, q, false) {
-        Some(_) => false
-        None => {
-          let mkey = q + "::" + m
-          match tc.methods.get(mkey) {
-            Some(fi) => {
-              let slot = flat_resolve_arg_param_slot(fi.decl.params, args, arg_idx, targets)
-              slot >= 0 && flat_verify_callee_preserves_slot(tc, mkey, fi, slot)
-            }
-            None => false
-          }
-        }
-      }
-    }
     _ => false
   }
 }
@@ -13265,7 +12193,6 @@ fn flat_call_arg_allowed(
 ///|
 fn flat_expr_safe(
   tc : TypeChecker,
-  env : Option[Env],
   known_tys : Map[String, Ty],
   e : Expr,
   targets : Array[String],
@@ -13284,10 +12211,10 @@ fn flat_expr_safe(
     EIndex(obj, idx, _) =>
       match obj {
         EIdent(n, _) if str_arr_contains(targets, n) =>
-          flat_expr_safe(tc, env, known_tys, idx, targets, check_ret, ret_cand, locals)
+          flat_expr_safe(tc, known_tys, idx, targets, check_ret, ret_cand, locals)
         _ =>
-          flat_expr_safe(tc, env, known_tys, obj, targets, check_ret, ret_cand, locals) &&
-            flat_expr_safe(tc, env, known_tys, idx, targets, check_ret, ret_cand, locals)
+          flat_expr_safe(tc, known_tys, obj, targets, check_ret, ret_cand, locals) &&
+            flat_expr_safe(tc, known_tys, idx, targets, check_ret, ret_cand, locals)
       }
     EMethodCall(obj, mname, args, _) => {
       match obj {
@@ -13298,7 +12225,7 @@ fn flat_expr_safe(
           }
           if !m_ok { return false }
           for a in args {
-            if !flat_expr_safe(tc, env, known_tys, a, targets, check_ret, ret_cand, locals) { return false }
+            if !flat_expr_safe(tc, known_tys, a, targets, check_ret, ret_cand, locals) { return false }
           }
           return true
         }
@@ -13319,25 +12246,25 @@ fn flat_expr_safe(
               }
             _ => false
           }
-          if !recv_ok || !flat_expr_safe(tc, env, known_tys, obj, targets, check_ret, ret_cand, locals) {
+          if !recv_ok || !flat_expr_safe(tc, known_tys, obj, targets, check_ret, ret_cand, locals) {
             return false
           }
           let mut ai = 1
           while ai < args.length() {
-            if !flat_expr_safe(tc, env, known_tys, args[ai], targets, check_ret, ret_cand, locals) { return false }
+            if !flat_expr_safe(tc, known_tys, args[ai], targets, check_ret, ret_cand, locals) { return false }
             ai = ai + 1
           }
           return true
         }
       }
-      if !flat_expr_safe(tc, env, known_tys, obj, targets, check_ret, ret_cand, locals) { return false }
+      if !flat_expr_safe(tc, known_tys, obj, targets, check_ret, ret_cand, locals) { return false }
       for a in args {
-        if !flat_expr_safe(tc, env, known_tys, a, targets, check_ret, ret_cand, locals) { return false }
+        if !flat_expr_safe(tc, known_tys, a, targets, check_ret, ret_cand, locals) { return false }
       }
       true
     }
     ECall(callee, args, _) => {
-      if !flat_expr_safe(tc, env, known_tys, callee, targets, check_ret, ret_cand, locals) { return false }
+      if !flat_expr_safe(tc, known_tys, callee, targets, check_ret, ret_cand, locals) { return false }
       let mut direct_idx = -1
       let mut ai = 0
       while ai < args.length() {
@@ -13349,12 +12276,12 @@ fn flat_expr_safe(
         ai = ai + 1
       }
       if direct_idx >= 0 {
-        if !flat_call_arg_allowed(tc, env, callee, args, direct_idx, targets, locals) { return false }
+        if !flat_call_arg_allowed(tc, callee, args, direct_idx, targets) { return false }
         ai = 0
         while ai < args.length() {
           if ai != direct_idx {
             if flat_expr_mentions_any(args[ai], targets) { return false }
-            if check_ret && !flat_expr_safe(tc, env, known_tys, args[ai], targets, true, ret_cand, locals) {
+            if check_ret && !flat_expr_safe(tc, known_tys, args[ai], targets, true, ret_cand, locals) {
               return false
             }
           }
@@ -13363,61 +12290,61 @@ fn flat_expr_safe(
         return true
       }
       for a in args {
-        if !flat_expr_safe(tc, env, known_tys, a, targets, check_ret, ret_cand, locals) { return false }
+        if !flat_expr_safe(tc, known_tys, a, targets, check_ret, ret_cand, locals) { return false }
       }
       true
     }
     EMove(x, _) | EUnary(_, x, _) | EField(x, _, _) | EIs(x, _, _) | EAs(x, _, _)
     | ETry(x, _) | ENamedArg(_, _, x, _) | EMutArg(x, _) =>
-      flat_expr_safe(tc, env, known_tys, x, targets, check_ret, ret_cand, locals)
+      flat_expr_safe(tc, known_tys, x, targets, check_ret, ret_cand, locals)
     EBinary(op, l, r, _) => {
-      if !flat_expr_safe(tc, env, known_tys, l, targets, check_ret, ret_cand, locals) { return false }
+      if !flat_expr_safe(tc, known_tys, l, targets, check_ret, ret_cand, locals) { return false }
       if op == "&&" {
         let is_names = flat_cond_is_names(l)
         let r_targets = flat_filter_targets(targets, is_names)
         let r_rc = if ret_cand != "" && str_arr_contains(is_names, ret_cand) { "" } else { ret_cand }
         let r_locals = if check_ret { flat_extend_locals(locals, is_names) } else { locals }
         let r_tys = flat_shadow_known_tys(known_tys, is_names)
-        flat_expr_safe(tc, env, r_tys, r, r_targets, check_ret, r_rc, r_locals)
+        flat_expr_safe(tc, r_tys, r, r_targets, check_ret, r_rc, r_locals)
       } else {
-        flat_expr_safe(tc, env, known_tys, r, targets, check_ret, ret_cand, locals)
+        flat_expr_safe(tc, known_tys, r, targets, check_ret, ret_cand, locals)
       }
     }
     EScope(l, r, _) | ESpawn(l, r, _) =>
-      flat_expr_safe(tc, env, known_tys, l, targets, check_ret, ret_cand, locals) &&
-        flat_expr_safe(tc, env, known_tys, r, targets, check_ret, ret_cand, locals)
+      flat_expr_safe(tc, known_tys, l, targets, check_ret, ret_cand, locals) &&
+        flat_expr_safe(tc, known_tys, r, targets, check_ret, ret_cand, locals)
     EDotVariant(_, es, _) | EArrayLit(es, _) | ETuple(es, _) | EInterp(es, _) => {
       for x in es {
-        if !flat_expr_safe(tc, env, known_tys, x, targets, check_ret, ret_cand, locals) { return false }
+        if !flat_expr_safe(tc, known_tys, x, targets, check_ret, ret_cand, locals) { return false }
       }
       true
     }
     EStructLit(_, sp_opt, fields, _) => {
       match sp_opt {
-        Some(se) => if !flat_expr_safe(tc, env, known_tys, se, targets, check_ret, ret_cand, locals) { return false }
+        Some(se) => if !flat_expr_safe(tc, known_tys, se, targets, check_ret, ret_cand, locals) { return false }
         None => ()
       }
       for f in fields {
-        if !flat_expr_safe(tc, env, known_tys, f.value, targets, check_ret, ret_cand, locals) { return false }
+        if !flat_expr_safe(tc, known_tys, f.value, targets, check_ret, ret_cand, locals) { return false }
       }
       true
     }
-    EBlock(stmts, _) => flat_stmts_safe(tc, env, known_tys, stmts, targets, check_ret, ret_cand, locals)
+    EBlock(stmts, _) => flat_stmts_safe(tc, known_tys, stmts, targets, check_ret, ret_cand, locals)
     EIf(cond, yes, no_opt, _) => {
-      if !flat_expr_safe(tc, env, known_tys, cond, targets, check_ret, ret_cand, locals) { return false }
+      if !flat_expr_safe(tc, known_tys, cond, targets, check_ret, ret_cand, locals) { return false }
       let is_names = flat_cond_is_names(cond)
       let yes_targets = flat_filter_targets(targets, is_names)
       let yes_rc = if ret_cand != "" && str_arr_contains(is_names, ret_cand) { "" } else { ret_cand }
       let yes_locals = if check_ret { flat_extend_locals(locals, is_names) } else { locals }
       let yes_tys = flat_shadow_known_tys(known_tys, is_names)
-      flat_stmts_safe(tc, env, yes_tys, yes, yes_targets, check_ret, yes_rc, yes_locals) &&
+      flat_stmts_safe(tc, yes_tys, yes, yes_targets, check_ret, yes_rc, yes_locals) &&
         (match no_opt {
-          Some(ne) => flat_expr_safe(tc, env, known_tys, ne, targets, check_ret, ret_cand, locals)
+          Some(ne) => flat_expr_safe(tc, known_tys, ne, targets, check_ret, ret_cand, locals)
           None => true
         })
     }
     EMatch(scrut, arms, _) => {
-      if !flat_expr_safe(tc, env, known_tys, scrut, targets, check_ret, ret_cand, locals) { return false }
+      if !flat_expr_safe(tc, known_tys, scrut, targets, check_ret, ret_cand, locals) { return false }
       for arm in arms {
         let pnames : Array[String] = []
         mg_pat_collect_names(arm.pat, pnames)
@@ -13427,7 +12354,7 @@ fn flat_expr_safe(
         let mut arm_tys = flat_shadow_known_tys(known_tys, pnames)
         match arm.guard_expr {
           Some(ge) => {
-            if !flat_expr_safe(tc, env, arm_tys, ge, rem, check_ret, arm_rc, arm_locals) { return false }
+            if !flat_expr_safe(tc, arm_tys, ge, rem, check_ret, arm_rc, arm_locals) { return false }
             let g_names = flat_cond_is_names(ge)
             if g_names.length() > 0 {
               rem = flat_filter_targets(rem, g_names)
@@ -13438,7 +12365,7 @@ fn flat_expr_safe(
           }
           None => ()
         }
-        if !flat_expr_safe(tc, env, arm_tys, arm.body, rem, check_ret, arm_rc, arm_locals) { return false }
+        if !flat_expr_safe(tc, arm_tys, arm.body, rem, check_ret, arm_rc, arm_locals) { return false }
       }
       true
     }
@@ -13451,7 +12378,6 @@ fn flat_expr_safe(
 /// or a fresh flat init; shadowing `ret_cand` clears `ret_cand` while keeping `check_ret = true`.
 fn flat_stmt_safe(
   tc : TypeChecker,
-  env : Option[Env],
   known_tys : Map[String, Ty],
   s : Stmt,
   targets : Array[String],
@@ -13463,31 +12389,31 @@ fn flat_stmt_safe(
   match s {
     SSkipped(_) => panic(BODY_LEFT_OUT)
     SLet(_, _, _, init, _) | SLetTuple(_, _, init, _) =>
-      flat_expr_safe(tc, env, known_tys, init, targets, check_ret, ret_cand, locals)
+      flat_expr_safe(tc, known_tys, init, targets, check_ret, ret_cand, locals)
     SAssign(lhs, rhs, _) | SCompoundAssign(_, lhs, rhs, _) => {
       let lhs_ok = match lhs {
         EIdent(n, _) if str_arr_contains(targets, n) => false
         EIndex(EIdent(n, _), idx, _) if str_arr_contains(targets, n) =>
-          flat_expr_safe(tc, env, known_tys, idx, targets, check_ret, ret_cand, locals)
-        _ => flat_expr_safe(tc, env, known_tys, lhs, targets, check_ret, ret_cand, locals)
+          flat_expr_safe(tc, known_tys, idx, targets, check_ret, ret_cand, locals)
+        _ => flat_expr_safe(tc, known_tys, lhs, targets, check_ret, ret_cand, locals)
       }
-      lhs_ok && flat_expr_safe(tc, env, known_tys, rhs, targets, check_ret, ret_cand, locals)
+      lhs_ok && flat_expr_safe(tc, known_tys, rhs, targets, check_ret, ret_cand, locals)
     }
     SGuard(cond, body, _) =>
-      flat_expr_safe(tc, env, known_tys, cond, targets, check_ret, ret_cand, locals) &&
-        flat_stmts_safe(tc, env, known_tys, body, targets, check_ret, ret_cand, locals)
+      flat_expr_safe(tc, known_tys, cond, targets, check_ret, ret_cand, locals) &&
+        flat_stmts_safe(tc, known_tys, body, targets, check_ret, ret_cand, locals)
     SWhile(cond, body, _) => {
-      if !flat_expr_safe(tc, env, known_tys, cond, targets, check_ret, ret_cand, locals) { return false }
+      if !flat_expr_safe(tc, known_tys, cond, targets, check_ret, ret_cand, locals) { return false }
       let is_names = flat_cond_is_names(cond)
       let b_targets = flat_filter_targets(targets, is_names)
       let b_rc = if ret_cand != "" && str_arr_contains(is_names, ret_cand) { "" } else { ret_cand }
       let b_locals = if check_ret { flat_extend_locals(locals, is_names) } else { locals }
       let b_tys = flat_shadow_known_tys(known_tys, is_names)
-      flat_stmts_safe(tc, env, b_tys, body, b_targets, check_ret, b_rc, b_locals)
+      flat_stmts_safe(tc, b_tys, body, b_targets, check_ret, b_rc, b_locals)
     }
-    SBenchLoop(body, _) => flat_stmts_safe(tc, env, known_tys, body, targets, check_ret, ret_cand, locals)
+    SBenchLoop(body, _) => flat_stmts_safe(tc, known_tys, body, targets, check_ret, ret_cand, locals)
     SFor(init_s, cond, step_s, body, _) => {
-      if !flat_stmt_safe(tc, env, known_tys, init_s, targets, check_ret, ret_cand, locals) { return false }
+      if !flat_stmt_safe(tc, known_tys, init_s, targets, check_ret, ret_cand, locals) { return false }
       let sh : Array[String] = match init_s {
         SLet(n, _, _, _, _) => [n]
         SLetTuple(ns, _, _, _) => ns
@@ -13497,13 +12423,13 @@ fn flat_stmt_safe(
       let next_rc = if ret_cand != "" && str_arr_contains(sh, ret_cand) { "" } else { ret_cand }
       let next_locals = if check_ret { flat_extend_locals(locals, sh) } else { locals }
       let next_tys = flat_shadow_known_tys(known_tys, sh)
-      flat_expr_safe(tc, env, next_tys, cond, rem, check_ret, next_rc, next_locals) &&
-        flat_stmt_safe(tc, env, next_tys, step_s, rem, check_ret, next_rc, next_locals) &&
-        flat_stmts_safe(tc, env, next_tys, body, rem, check_ret, next_rc, next_locals)
+      flat_expr_safe(tc, next_tys, cond, rem, check_ret, next_rc, next_locals) &&
+        flat_stmt_safe(tc, next_tys, step_s, rem, check_ret, next_rc, next_locals) &&
+        flat_stmts_safe(tc, next_tys, body, rem, check_ret, next_rc, next_locals)
     }
     SForRange(vn, s_e, e_e, _, body, _) => {
-      if !flat_expr_safe(tc, env, known_tys, s_e, targets, check_ret, ret_cand, locals) ||
-        !flat_expr_safe(tc, env, known_tys, e_e, targets, check_ret, ret_cand, locals) {
+      if !flat_expr_safe(tc, known_tys, s_e, targets, check_ret, ret_cand, locals) ||
+        !flat_expr_safe(tc, known_tys, e_e, targets, check_ret, ret_cand, locals) {
         return false
       }
       let sh = [vn]
@@ -13511,35 +12437,35 @@ fn flat_stmt_safe(
       let next_rc = if ret_cand == vn { "" } else { ret_cand }
       let next_locals = if check_ret { flat_extend_locals(locals, sh) } else { locals }
       let next_tys = flat_shadow_known_tys(known_tys, sh)
-      flat_stmts_safe(tc, env, next_tys, body, rem, check_ret, next_rc, next_locals)
+      flat_stmts_safe(tc, next_tys, body, rem, check_ret, next_rc, next_locals)
     }
     SForIn(idx_n, vn, iter_e, body, _) => {
-      if !flat_expr_safe(tc, env, known_tys, iter_e, targets, check_ret, ret_cand, locals) { return false }
+      if !flat_expr_safe(tc, known_tys, iter_e, targets, check_ret, ret_cand, locals) { return false }
       let sh = [idx_n, vn]
       let rem = flat_filter_targets(targets, sh)
       let next_rc = if ret_cand != "" && str_arr_contains(sh, ret_cand) { "" } else { ret_cand }
       let next_locals = if check_ret { flat_extend_locals(locals, sh) } else { locals }
       let next_tys = flat_shadow_known_tys(known_tys, sh)
-      flat_stmts_safe(tc, env, next_tys, body, rem, check_ret, next_rc, next_locals)
+      flat_stmts_safe(tc, next_tys, body, rem, check_ret, next_rc, next_locals)
     }
     SReturn(opt, _) =>
       if check_ret {
         match opt {
           Some(EIdent(n, _)) => ret_cand != "" && n == ret_cand
-          Some(e) => flat_expr_is_fresh_init(tc, env, known_tys, e, ret_cand, locals)
+          Some(e) => flat_expr_is_fresh_init(tc, known_tys, e, ret_cand, locals)
           None => false
         }
       } else {
         match opt {
-          Some(e) => flat_expr_safe(tc, env, known_tys, e, targets, false, "", locals)
+          Some(e) => flat_expr_safe(tc, known_tys, e, targets, false, "", locals)
           None => true
         }
       }
     SDebugAssert(c, m, _) =>
-      flat_expr_safe(tc, env, known_tys, c, targets, check_ret, ret_cand, locals) &&
-        flat_expr_safe(tc, env, known_tys, m, targets, check_ret, ret_cand, locals)
+      flat_expr_safe(tc, known_tys, c, targets, check_ret, ret_cand, locals) &&
+        flat_expr_safe(tc, known_tys, m, targets, check_ret, ret_cand, locals)
     SExpr(e, _) =>
-      flat_expr_safe(tc, env, known_tys, e, targets, check_ret, ret_cand, locals)
+      flat_expr_safe(tc, known_tys, e, targets, check_ret, ret_cand, locals)
     SBreak(_) | SContinue(_) => true
   }
 }
@@ -13547,7 +12473,6 @@ fn flat_stmt_safe(
 ///|
 fn flat_stmts_safe(
   tc : TypeChecker,
-  env : Option[Env],
   known_tys : Map[String, Ty],
   stmts : Array[Stmt],
   targets : Array[String],
@@ -13562,7 +12487,7 @@ fn flat_stmts_safe(
   let mut locals_owned = false
   let mut cur_tys = known_tys
   for s in stmts {
-    if !flat_stmt_safe(tc, env, cur_tys, s, cur, check_ret, rc, cur_locals) { return false }
+    if !flat_stmt_safe(tc, cur_tys, s, cur, check_ret, rc, cur_locals) { return false }
     let sh : Array[String] = match s {
       SLet(n, _, _, _, _) => [n]
       SLetTuple(ns, _, _, _) => ns
@@ -13588,7 +12513,6 @@ fn flat_stmts_safe(
 ///|
 fn flat_expr_is_fresh_init(
   tc : TypeChecker,
-  env : Option[Env],
   known_tys : Map[String, Ty],
   e : Expr,
   ret_cand : String,
@@ -13597,7 +12521,7 @@ fn flat_expr_is_fresh_init(
   match e {
     EArrayLit(es, _) => {
       for x in es {
-        if !flat_expr_safe(tc, env, known_tys, x, [], true, ret_cand, locals) { return false }
+        if !flat_expr_safe(tc, known_tys, x, [], true, ret_cand, locals) { return false }
       }
       true
     }
@@ -13613,7 +12537,7 @@ fn flat_expr_is_fresh_init(
       }
       if !callee_ok { return false }
       for a in args {
-        if !flat_expr_safe(tc, env, known_tys, a, [], true, ret_cand, locals) { return false }
+        if !flat_expr_safe(tc, known_tys, a, [], true, ret_cand, locals) { return false }
       }
       true
     }
@@ -13669,11 +12593,11 @@ fn flat_body_returns_fresh(
       }
       i = i + 1
     }
-    if flat_expr_is_fresh_init(tc, None, prefix_tys, last_e, "", prefix_locals) {
+    if flat_expr_is_fresh_init(tc, prefix_tys, last_e, "", prefix_locals) {
       let prefix : Array[Stmt] = []
       i = 0
       while i + 1 < body.length() { prefix.push(body[i]); i = i + 1 }
-      if flat_stmts_safe(tc, None, param_known_tys, prefix, [], true, "", locals) { return true }
+      if flat_stmts_safe(tc, param_known_tys, prefix, [], true, "", locals) { return true }
     }
     return false
   }
@@ -13687,7 +12611,7 @@ fn flat_body_returns_fresh(
     match body[i] {
       SLet(n, _, _, init, _) => {
         if n == ret_name {
-          if flat_expr_is_fresh_init(tc, None, cur_tys, init, "", prior_locals) {
+          if flat_expr_is_fresh_init(tc, cur_tys, init, "", prior_locals) {
             let_idx = i
             after_locals = prior_locals.copy()
             after_locals.push(n)
@@ -13726,8 +12650,8 @@ fn flat_body_returns_fresh(
     match after_base_tys.get(k) { Some(t) => after_tys.set(k, t); None => () }
   }
   after_tys.set(ret_name, ret_ty)
-  flat_stmts_safe(tc, None, param_known_tys, before, [], true, "", locals) &&
-    flat_stmts_safe(tc, None, after_tys, after, [ret_name], true, ret_name, after_locals, top_cand_must_survive=true)
+  flat_stmts_safe(tc, param_known_tys, before, [], true, "", locals) &&
+    flat_stmts_safe(tc, after_tys, after, [ret_name], true, ret_name, after_locals, top_cand_must_survive=true)
 }
 
 ///|
@@ -13764,7 +12688,7 @@ fn flat_body_preserves_param(
         }
       }
       _ => {
-        if !flat_stmt_safe(tc, None, cur_tys, s, targets, false, "", []) { return false }
+        if !flat_stmt_safe(tc, cur_tys, s, targets, false, "", []) { return false }
         let sh : Array[String] = match s {
           SLet(n, _, _, _, _) => if str_arr_contains(targets, n) || cur_tys.contains(n) { [n] } else { [] }
           SLetTuple(ns, _, _, _) => ns
@@ -13834,73 +12758,6 @@ fn fn_preserves_flat_arg(tc : TypeChecker, name : String, idx : Int) -> Bool {
 ///|
 fn fn_body_preserves_flat_arg(tc : TypeChecker, info : FnInfo, idx : Int) -> Bool {
   flat_body_preserves_param(tc, info.decl, idx, fn_known_param_tys(info)) && !fn_hides_callee(tc, info.decl)
-}
-
-///|
-fn loop_enter_flat_unique(
-  tc : TypeChecker,
-  env : Env,
-  cond : Option[Expr],
-  step : Option[Stmt],
-  body : Array[Stmt],
-  shadowed : Array[String],
-) -> Option[Array[Int]] {
-  let added : Array[Int] = []
-  let known_tys : Map[String, Ty] = Map([])
-  let locals = env.type_params.copy()
-  for k in env.sc.vars.keys() {
-    locals.push(k)
-    match env.sc.vars.get(k) {
-      Some(s) => known_tys.set(k, env.sc.binds[s].ty)
-      None => ()
-    }
-  }
-  for name in env.sc.vars.keys() {
-    if str_arr_contains(shadowed, name) { continue }
-    match env.sc.vars.get(name) {
-      Some(slot) => {
-        if env.loop_preserved_unique.contains(slot) { continue }
-        let b = env.sc.binds[slot]
-        if uniq_usable(env, b) && !b.is_weak && ty_is_flat_unique(tc, b.ty) {
-          let targets = [name]
-          let cond_ok = match cond {
-            Some(c) => flat_expr_safe(tc, Some(env), known_tys, c, targets, false, "", locals)
-            None => true
-          }
-          let step_ok = match step {
-            Some(st) => flat_stmt_safe(tc, Some(env), known_tys, st, targets, false, "", locals)
-            None => true
-          }
-          if cond_ok && step_ok && flat_stmts_safe(tc, Some(env), known_tys, body, targets, false, "", locals) {
-            env.loop_preserved_unique.set(slot, true)
-            added.push(slot)
-          }
-        }
-      }
-      None => ()
-    }
-  }
-  if added.length() == 0 { return None }
-  if loop_hides_callee(tc, cond, step, body) {
-    for slot in added { env.loop_preserved_unique.remove(slot) }
-    return None
-  }
-  Some(added)
-}
-
-///|
-fn loop_exit_flat_unique(env : Env, preserved : Option[Array[Int]]) -> Unit {
-  let added = match preserved {
-    Some(slots) => slots
-    None => return
-  }
-  for slot in added {
-    env.loop_preserved_unique.remove(slot)
-    if slot >= 0 && slot < env.sc.binds.length() {
-      env.sc.binds[slot].is_unique = true
-      env.sc.binds[slot].is_weak = false
-    }
-  }
 }
 
 ///|
@@ -14093,7 +12950,7 @@ fn check_expr(
       _ => if ty_may_have_hole(ty) { tc_note_hole(tc, env, expr, ty, expected) } else { ty }
     }
   }
-  if !(expected is Some(TDynTrait(_))) && !tc.record_analyze && !env.in_verify {
+  if !(expected is Some(TDynTrait(_))) && !tc.record_analyze {
     match expr {
       EBool(_, _) => return TBool
       EByte(_, _) => return TByte
@@ -14135,7 +12992,7 @@ fn check_expr(
     _ => ty0
   }
   let ty = if tc.scope_live { tc_check_scope_value(tc, expr, ty) } else { ty }
-  if env.in_verify || tc.record_analyze || env.record_pir_tys {
+  if tc.record_analyze || env.record_pir_tys {
     let ek = span_idx_intern_base(tc.span_idx, expr_span(expr))
     // Its own type: `ty` may be the trait object it is converted to.
     tc.expr_tys.set(ek, ty0)
@@ -14191,9 +13048,6 @@ fn check_expr_slow(
   let u_parent_children_fresh = env.children_all_fresh
   let u_parent_children_lit_fresh = env.children_all_lit_fresh
   let mut u_uc_pushed = false
-  let u_parent_weak = env.children_weak
-  // What only the rules for threads take for unowned.
-  let mut u_weak = false
   if env.track_unique {
     env.children_all_fresh = true
     env.children_all_lit_fresh = true
@@ -14205,7 +13059,6 @@ fn check_expr_slow(
       }
       _ => ()
     }
-    env.children_weak = false
     match expr {
       ECall(_, _, _) | EMethodCall(_, _, _, _) | ESpawn(_, _, _) => tc.uniq_lost = None
       _ => ()
@@ -14216,7 +13069,6 @@ fn check_expr_slow(
           Some(mb) => {
             uc_settle(tc, env, mb)
             if !uniq_usable(env, mb) { tc.uniq_lost = uc_lost_of(env, mb) }
-            u_weak = mb.is_weak
             u_move_was_u = uniq_usable(env, mb)
             u_move_was_sc = mb.is_send_clo
           }
@@ -14271,19 +13123,19 @@ fn check_expr_slow(
         }
       }
       EField(obj, _, _) => {
-        let (sn, su) = uniq_save_root(env, obj, alias_borrow_root(obj))
+        let (sn, su) = uniq_save_root(env, obj)
         u_saved_name = sn
         u_saved_u = su
       }
       EIndex(obj, idx, _) => {
-        let (sn, su) = uniq_save_root(env, obj, alias_mut_borrow_root(obj))
+        let (sn, su) = uniq_save_root(env, obj)
         if sn.length() > 0 && !uniq_expr_mentions_ident(idx, sn) {
           u_saved_name = sn
           u_saved_u = su
         }
       }
       EMethodCall(obj, mname, args, _) => {
-        let (rn, pre) = uniq_save_root(env, obj, alias_borrow_root(obj))
+        let (rn, pre) = uniq_save_root(env, obj)
         if rn != "" && !uniq_exprs_mention_ident(args, rn) {
           u_saved_name = rn
           u_saved_u = pre
@@ -14303,7 +13155,7 @@ fn check_expr_slow(
         }
         if mname == "blit_to" && args.length() >= 1 {
           let dst_arg = match args[0] { ENamedArg(_, _, x, _) => x; x => x }
-          let (dn, du) = uniq_save_root(env, dst_arg, alias_borrow_root(dst_arg))
+          let (dn, du) = uniq_save_root(env, dst_arg)
           if dn != "" && du && !uniq_expr_mentions_ident(obj, dn) {
             let mut rest_ok = true
             let mut ai = 1
@@ -14472,7 +13324,6 @@ fn check_expr_slow(
               ) {
                 rb.is_unique = true
                 if u_last_child_fresh && u_last_child_asks is Some(_) { uc_bind_asks(env, rb, u_last_child_asks) }
-                if env.children_weak || (!rb.is_weak && u_m_cal is Some(_)) { rb.is_weak = true }
               }
             }
             None => ()
@@ -14505,7 +13356,6 @@ fn check_expr_slow(
                     Some(ab) if !ty_is_pure_immut_send(tc, ab.ty) &&
                       uc_keeps(tc, env, ab, cal, uc_slot(cal.fi.decl.params, 1, args, idx), expr_span(expr).line) => {
                       ab.is_unique = true
-                      ab.is_weak = true
                     }
                     _ => ()
                   }
@@ -14520,7 +13370,6 @@ fn check_expr_slow(
           true
         } else if (mname == "replace" || (mname == "replace_with" && env.mutex_takes)) && env.uniq_last_recv_ty is TMutex(_) {
           // The value taken out has no other owner left, but its parts may alias each other.
-          u_weak = true
           true
         } else if !(u_children_fresh && !non_fresh_m) && ({
           if !u_m_cal_done {
@@ -14530,7 +13379,6 @@ fn check_expr_slow(
           u_m_cal is Some(_)
         }) {
           // With nothing shared going in, nothing shared is taken to come out.
-          u_weak = true
           match u_m_cal { Some(cal) => uc_defer_fresh(tc, env, cal, expr_span(expr).line); None => false }
         } else if non_fresh_m {
           false
@@ -14540,12 +13388,8 @@ fn check_expr_slow(
             TArray(et) | TFixedArray(et) | TMap(_, et) => ty_is_pure_immut_send(tc, et)
             _ => false
           }
-          if flat_copy && ty_is_flat_unique(tc, ty) {
-            env.children_weak = false
-          }
           flat_copy
         } else {
-          u_weak = true
           if u_children_fresh && u_children_asks is Some(_) { uc_track(env).last_asks = u_children_asks }
           u_children_fresh
         }
@@ -14562,7 +13406,6 @@ fn check_expr_slow(
                     ab.is_unique = true
                   } else if uc_call_keeps(tc, env, callee, args, idx, ab, ty, field=!direct) {
                     ab.is_unique = true
-                    ab.is_weak = true
                   }
                 None => ()
               }
@@ -14578,19 +13421,13 @@ fn check_expr_slow(
           if ty_is_pure_immut_send(tc, ty) {
             true
           } else {
-            u_weak = env.track_verify_alias && !u_children_fresh
             if u_children_lit_fresh && u_children_asks is Some(_) { uc_track(env).last_asks = u_children_asks }
             u_children_lit_fresh
           }
         } else {
           let strict_fresh = uniq_call_returns_fresh(tc, env, callee, args, ty, u_children_fresh, strict=true)
-          u_weak = env.track_verify_alias && !strict_fresh && !(match callee {
-            EIdent(cn, _) => u_children_fresh && !call_is_local(env, cn) && call_is_decl(tc, cn) && fn_relays_payload(tc, cn)
-            _ => false
-          })
           if strict_fresh {
             // Nothing of the arguments is left in the result.
-            env.children_weak = false
             true
           } else if uniq_call_returns_fresh(tc, env, callee, args, ty, u_children_fresh) {
             if u_children_fresh && u_children_asks is Some(_) && !ty_is_pure_immut_send(tc, ty) &&
@@ -14599,7 +13436,6 @@ fn check_expr_slow(
             }
             true
           } else {
-            u_weak = true
             uc_call_fresh(tc, env, callee)
           }
         }
@@ -14627,7 +13463,6 @@ fn check_expr_slow(
         if ty_is_pure_immut_send(tc, ty) {
           env.last_expr_fresh = true
         } else {
-          u_weak = env.track_verify_alias && !u_children_fresh
           if u_children_lit_fresh && u_children_asks is Some(_) { uc_track(env).last_asks = u_children_asks }
           env.last_expr_fresh = u_children_lit_fresh
         }
@@ -14673,16 +13508,8 @@ fn check_expr_slow(
       }
       _ => ()
     }
-    if env.track_verify_alias {
-      env.last_expr_weak = (u_weak || (if expr is EBlock(_, _) || expr is EIf(_, _, _, _) || expr is EMatch(_, _, _) {
-        env.last_expr_weak
-      } else {
-        env.children_weak
-      })) && !ty_is_pure_immut_send(tc, ty)
-      env.children_weak = u_parent_weak || env.last_expr_weak
-    }
   }
-  if env.in_verify || tc.record_analyze || env.record_pir_tys {
+  if tc.record_analyze || env.record_pir_tys {
     let ek = span_idx_intern_base(tc.span_idx, expr_span(expr))
     // Its own type: `ty` may be the trait object it is converted to.
     tc.expr_tys.set(ek, ty0)
@@ -14812,7 +13639,7 @@ fn check_expr_slow(
 }
 
 ///|
-/// Inside `#verify` code, calls not resolved to a user function / method get
+/// Calls not resolved to a user function / method get
 /// a `builtin::...` / `closure::...` target.
 fn tc_record_fallback_target_at(tc : TypeChecker, env : Env, expr : Expr, k : Int64) -> Unit {
   match expr {
@@ -15011,10 +13838,6 @@ fn check_expr_inner(
         if tc.forbid_unsafe {
           tc_unsafe_forbidden(tc, sp, "`unsafe` block")
         }
-        if env.in_verify {
-          tc_err(tc, sp, "E_VERIFY_UNSUPPORTED", "`#verify` does not allow `unsafe` blocks",
-            "verified safe code", "unsafe block", "use a verified safe operation")
-        }
         env.in_unsafe = true
         if tc.collect_unsafe_sites {
           env.unsafe_guard_kind = "unsafe_block"
@@ -15026,7 +13849,7 @@ fn check_expr_inner(
       let t = check_stmts(tc, env, stmts, expected)
       env_pop(env)
       if marked {
-        if !env.unsafe_block_hit && tc.in_pass3 && !tc.forbid_unsafe && !env.in_verify {
+        if !env.unsafe_block_hit && tc.in_pass3 && !tc.forbid_unsafe {
           tc.unsafe_lints.push(lint_unused_unsafe(sp))
         }
         env.in_unsafe = saved_unsafe

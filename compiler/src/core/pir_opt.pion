@@ -168,87 +168,73 @@ fn pir_static_table(g : QbeGen, lg : LG, key : String) -> Bool {
 }
 
 ///|
-/// Scans an expression (`verify_mode=false`: non-static `LConstRef`/`LFnRef`/
-/// unresolved call; `verify_mode=true`: `LClosure`, fallible int binop, or
-/// unsafe verify arithmetic builtin).
-fn pir_expr_scan_flag(g : QbeGen, lg : LG, e : LExpr, verify_mode : Bool) -> Bool {
+/// Whether an expression has a non-static `LConstRef`, an `LFnRef` or an
+/// unresolved call.
+fn pir_expr_scan_flag(g : QbeGen, lg : LG, e : LExpr) -> Bool {
   match e {
     LVar(_, _) | LLit(_, _, _) => false
-    LConstRef(key, _) => !verify_mode && !pir_static_table(g, lg, key)
-    LFnRef(_, _, _) => !verify_mode
-    LUn(_, x, _) | LField(x, _, _, _) | LTupleGet(x, _, _) => pir_expr_scan_flag(g, lg, x, verify_mode)
+    LConstRef(key, _) => !pir_static_table(g, lg, key)
+    LFnRef(_, _, _) => true
+    LUn(_, x, _) | LField(x, _, _, _) | LTupleGet(x, _, _) => pir_expr_scan_flag(g, lg, x)
     LBin(op, l, r, ty) =>
-      (verify_mode && l_is_fallible_op(op) && l_is_int_ty(ty)) ||
-      pir_expr_scan_flag(g, lg, l, verify_mode) || pir_expr_scan_flag(g, lg, r, verify_mode)
+      pir_expr_scan_flag(g, lg, l) || pir_expr_scan_flag(g, lg, r)
     LIte(c, t, el, _) =>
-      pir_expr_scan_flag(g, lg, c, verify_mode) ||
-      pir_expr_scan_flag(g, lg, t, verify_mode) ||
-      pir_expr_scan_flag(g, lg, el, verify_mode)
+      pir_expr_scan_flag(g, lg, c) ||
+      pir_expr_scan_flag(g, lg, t) ||
+      pir_expr_scan_flag(g, lg, el)
     LCtor(_, _, xs, _) | LStruct(_, xs, _) | LTuple(xs, _) | LArrayLit(xs, _) | LPure(_, xs, _) => {
-      if verify_mode {
-        match e {
-          LPure(bn, _, _) if xs.length() >= 2 =>
-            if !pir_verify_arith_op_safe(g, bn, xs[0], xs[1]) { return true }
-          _ => ()
-        }
-      }
       for x in xs {
-        if pir_expr_scan_flag(g, lg, x, verify_mode) { return true }
+        if pir_expr_scan_flag(g, lg, x) { return true }
       }
       false
     }
     LClosure(_, _, _, body, _, _) =>
-      if verify_mode { true } else { pir_block_scan_flag(g, lg, body, false) }
+      pir_block_scan_flag(g, lg, body)
   }
 }
 
 ///|
-fn pir_block_scan_flag(g : QbeGen, lg : LG, blk : LBlock, verify_mode : Bool) -> Bool {
+fn pir_block_scan_flag(g : QbeGen, lg : LG, blk : LBlock) -> Bool {
   for st in blk.stmts {
     match st {
       LSLet(_, _, e) | LSLetTuple(_, _, e) | LSAssign(_, e) | LSSetField(_, _, _, _, e) | LSReturn(e) | LSAssert(e, _, _) =>
-        if pir_expr_scan_flag(g, lg, e, verify_mode) { return true }
+        if pir_expr_scan_flag(g, lg, e) { return true }
       LSCall(_, _, callee, args, _, _, _) => {
         match callee {
-          CClosure(ce) => if pir_expr_scan_flag(g, lg, ce, verify_mode) { return true }
-          CConst(_) => if !verify_mode { return true }
-          CItem(k, targs, dicts) =>
-            if !verify_mode {
-              if !pir_inline_dicts_concrete(dicts) { return true }
-              match pir_resolve_citem(g, lg, k, targs, dicts, emit_mono=false) {
-                Some(_) => ()
-                None => return true
-              }
+          CClosure(ce) => if pir_expr_scan_flag(g, lg, ce) { return true }
+          CConst(_) => return true
+          CItem(k, targs, dicts) => {
+            if !pir_inline_dicts_concrete(dicts) { return true }
+            match pir_resolve_citem(g, lg, k, targs, dicts, emit_mono=false) {
+              Some(_) => ()
+              None => return true
             }
-          CBuiltin(bn) =>
-            if verify_mode && args.length() >= 2 &&
-              !pir_verify_arith_op_safe(g, bn, pir_arg_expr(args[0]), pir_arg_expr(args[1])) {
-              return true
-            }
-          CDictMethod(_, _) => if !verify_mode { return true }
+          }
+          CBuiltin(_) => ()
+          CDictMethod(_, _) => return true
         }
         for arg in args {
-          if pir_expr_scan_flag(g, lg, pir_arg_expr(arg), verify_mode) { return true }
+          if pir_expr_scan_flag(g, lg, pir_arg_expr(arg)) { return true }
         }
       }
       LSIf(c, tb, eb, _, _) =>
-        if pir_expr_scan_flag(g, lg, c, verify_mode) ||
-          pir_block_scan_flag(g, lg, tb, verify_mode) ||
-          pir_block_scan_flag(g, lg, eb, verify_mode) {
+        if pir_expr_scan_flag(g, lg, c) ||
+          pir_block_scan_flag(g, lg, tb) ||
+          pir_block_scan_flag(g, lg, eb) {
           return true
         }
       LSMatch(sc, _, arms, _, _) => {
-        if pir_expr_scan_flag(g, lg, sc, verify_mode) { return true }
+        if pir_expr_scan_flag(g, lg, sc) { return true }
         for arm in arms {
-          if pir_block_scan_flag(g, lg, arm.body, verify_mode) { return true }
+          if pir_block_scan_flag(g, lg, arm.body) { return true }
         }
       }
-      LSLoop(body) => if pir_block_scan_flag(g, lg, body, verify_mode) { return true }
+      LSLoop(body) => if pir_block_scan_flag(g, lg, body) { return true }
       LSBreak | LSContinue | LSPanic(_, _) | LSToElse(_) => ()
     }
   }
   match blk.tail {
-    Some(e) => pir_expr_scan_flag(g, lg, e, verify_mode)
+    Some(e) => pir_expr_scan_flag(g, lg, e)
     None => false
   }
 }
@@ -897,43 +883,6 @@ fn pir_guard_check_body(body : Array[Stmt], ctc : TypeChecker, cfd : FnDecl, xg 
 }
 
 ///|
-/// Inlining into an unchecked caller must preserve every panic emitted by
-/// qbe_emit_verify_arith_check. Only trust literals and local folded constants.
-fn pir_verify_arith_op_safe(g : QbeGen, bn : String, e0 : LExpr, e1 : LExpr) -> Bool {
-  let shift = bn.ends_with(".shl") || bn.ends_with(".shl_i32") || bn.ends_with(".shr") || bn.ends_with(".shr_i32")
-  if !shift && !bn.ends_with(".div") && !bn.ends_with(".rem") { return true }
-  let ty = l_expr_ty(e0)
-  if !l_is_int_ty(ty) { return true }
-  let mut rhs = pir_const_i64_of(e1)
-  match e1 {
-    LConstRef(key, ct) => match pir_const_sym(g, key) {
-      Some((pkg, name, _)) => if pkg == g.tc.pkg_name {
-        match ct {
-          TUInt64 => match g.const_u64_vals.get(name) { Some(v) => if v >= 0L { rhs = Some(v) }; None => () }
-          TInt64 => rhs = g.const_i64_vals.get(name)
-          TInt | TUInt | TByte | TInt8 => {
-            if ct is TUInt { rhs = g.const_u32_vals.get(name) }
-            if rhs is None {
-              match g.const_int_vals.get(name) { Some(v) => rhs = Some(v.to_int64()); None => () }
-            }
-          }
-          _ => ()
-        }
-      }
-      None => ()
-    }
-    _ => ()
-  }
-  let d = match rhs { Some(v) => v; None => return false }
-  let b = ty is TByte || ty is TInt8
-  let w = ty is TInt || ty is TUInt
-  let signed = ty is TInt || ty is TInt64 || ty is TInt8
-  if shift { return d >= 0L && d < (if b { 8L } else if w { 32L } else { 64L }) }
-  let pos = d > 0L && (if b { if signed { d < 128L } else { d < 256L } } else { !w || d < 2147483648L })
-  pos || (signed && d <= -2L && (if b { d >= -128L } else { !w || d >= -2147483648L }))
-}
-
-///|
 fn pir_get_inline_cand_in(
   ctx : PirInlineCtx, key : String, targs : Array[Ty], norm_active : Map[String, Bool],
 ) -> Option[PirInlineCand] {
@@ -941,7 +890,7 @@ fn pir_get_inline_cand_in(
   let is_gen = targs.length() > 0
   let is_impl = starts_with_str(key, "implfn:")
   if (is_gen || is_impl) && !ctx.g.release { return None }
-  if !is_gen && !ctx.g.unit_mode && !ctx.g.in_verify {
+  if !is_gen && !ctx.g.unit_mode {
     match ctx.lg.pir_inline_cand_cache.get(key) {
       Some(cached) => return cached
       None => ()
@@ -951,18 +900,17 @@ fn pir_get_inline_cand_in(
     Some((cpkg, item, ctc, cfi)) => {
       if !pir_same_file_allowed(ctx.g, cpkg, item) { return None }
       let cfd = cfi.decl
-      if ctx.g.in_verify && !cfd.is_verify { return None }
       // The shared positive and negative caches outlive a mono request.
       let is_xpkg = cpkg != ctx.g.tc.pkg_name
       if !is_gen && pkg_asks_for(ctx.g, ctx.lg, cpkg, cfd) is Some(a) {
-        let cand = pkg_ask_inline_cand(a, key, ctx.g.in_verify)
-        ctx.lg.pir_inline_cand_cache.set(if ctx.g.in_verify { "V|" + key } else { key }, cand)
+        let cand = pkg_ask_inline_cand(a, key)
+        ctx.lg.pir_inline_cand_cache.set(key, cand)
         return cand
       }
       let mut bounded = false; for tb in cfd.type_bounds { for tr in tb.traits { if tr != "Send" && tr != "@builtin:Send" { bounded = true } } }
       if bounded && (!is_gen || is_xpkg) { return None }
       if is_gen && is_xpkg && !cfd.is_pub && cpkg != ctx.g.mono_pkg { return None }
-      let mut cache_key = if ctx.g.in_verify { "V|" + key } else { key }
+      let mut cache_key = key
       let no_key = if is_gen { key + "@M:NO" } else { "" }
       let qual_subst : Map[String, Ty] = Map([])
       if is_gen {
@@ -1000,7 +948,6 @@ fn pir_get_inline_cand_in(
       let ec_inl_key = if !is_gen && !ctx.g.unit_mode && (is_xpkg || ctx.lg.asks is None) {
         (if ctx.g.release { "R" } else { "D" }) +
         (if ctx.g.target_wasm { "W" } else { "N" }) +
-        (if ctx.g.in_verify { "V" } else { "P" }) +
         (if is_xpkg { "X|" } else { "S|" }) + key
       } else { "" }
       if ec_inl_key != "" {
@@ -1070,7 +1017,7 @@ fn pir_get_inline_cand_in(
               pir_block_any_stmt(clfn.body, PIR_BLK_CALLS_KEY, key) ||
               lg_fn_binds_strong(ctx.lg, clfn) ||
               (!is_gen && qbe_lfn_uses_ret_copy_param(ctx.g, key, clfn)) ||
-              (bounded && pir_block_scan_flag(ctx.g, ctx.lg, clfn.body, false)) {
+              (bounded && pir_block_scan_flag(ctx.g, ctx.lg, clfn.body)) {
               None
             } else {
               let er_used : Map[String, Bool] = Map([])
@@ -1079,9 +1026,7 @@ fn pir_get_inline_cand_in(
                 pir_collect_all_names_block(clfn.body, er_used)
               }
               match pir_elim_early_returns_from(clfn.body.stmts, 0, clfn.body.tail, clfn.ret_ty, [0], er_used) {
-                Some(norm_body0) => if cfd.is_verify && !ctx.g.in_verify && pir_block_scan_flag(ctx.g, ctx.lg, norm_body0, true) {
-                  None
-                } else {
+                Some(norm_body0) => {
                   let cost0 = pir_block_cost(norm_body0)
                   // Pre-inline tiny same-pkg leaf helpers (`div255` -> `w16`,
                   // `lerp16` -> `mul16`/`inv255`/`div255`) using caller-independent
@@ -1123,7 +1068,7 @@ fn pir_get_inline_cand_in(
                   }
                   // Inlined, the branches of such an `if` would box the tuple a call writes through a pointer.
                   let boxes = cand_ok && pir_block_any_stmt(norm_body, PIR_BLK_HAS_DISPATCH, "") && qbe_ty_is_sret_ret(ctx.g, clfn.ret_ty)
-                  if cand_ok && !boxes && (!is_xpkg || !pir_block_scan_flag(ctx.g, ctx.lg, norm_body, false)) {
+                  if cand_ok && !boxes && (!is_xpkg || !pir_block_scan_flag(ctx.g, ctx.lg, norm_body)) {
                     Some(PirInlineCand::{
                       lfn: clfn, body: norm_body, cost: cost, has_call: has_call,
                       has_inl_work: has_call || pir_block_any_stmt(norm_body, PIR_BLK_HAS_CLO_BIND, ""),
@@ -2150,7 +2095,7 @@ fn pir_fn_no_arr_mut_vis(g : QbeGen, lg : LG, key : String, req_kind : Int, mut_
   match pir_lookup_citem_fn(g, lg, key) {
     Some((cpkg, item, ctc, cfi)) => {
       let cfd = cfi.decl
-      if cfd.type_params.length() != 0 || cfd.type_bounds.length() != 0 || (g.in_verify && !cfd.is_verify) {
+      if cfd.type_params.length() != 0 || cfd.type_bounds.length() != 0 {
         g.no_arr_mut_cache.set(ckey, false); return false
       }
       // Effect summaries do not record what 32 / 64 ask about: only a body scan can answer.

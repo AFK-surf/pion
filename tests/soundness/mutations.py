@@ -23,16 +23,13 @@ reason, fails the gate.
                   unretained escape, a root that dies early, a step missing...).
   region_cert     production Region checker: one accepted source with five
                   single-edit violations of containment and ownership.
-  verify          tests/soundness/verify (pionc check + extract-lean accept it):
-                  mutants that leave the `#verify` subset (rejected by `pionc
-                  check` or `pionc extract-lean` with their E_VERIFY_* /
-                  E_EXTRACT_UNSUPPORTED code); with PION_SOUNDNESS_LEAN_PROJ set
-                  to the Lake project scripts/test-lean.sh builds
-                  ($LEAN_WORK/proj), also mutants that stay extractable but
-                  break a contract of tests/soundness/verify/Spec.lean (a false
-                  ensures, a violated requires, an out-of-bounds index, a wrong
-                  arithmetic bound, a wrong branch result): Lean must reject the
-                  named theorem. Without it these are listed as skipped.
+  lean            tests/soundness/lean, run when PION_SOUNDNESS_LEAN_PROJ is the
+                  Lake project scripts/test-lean.sh builds ($LEAN_WORK/proj):
+                  Lean checks tests/soundness/lean/Spec.lean about the code that
+                  `pionc extract-lean` writes for the base kernels, and must
+                  reject the named theorem about each mutant of them (a wrong
+                  branch result, bound, constant, index or loop, a lost write, a
+                  call that can panic). Without it these are listed as skipped.
 
 PION_MUTATION_JOBS controls parallel extraction for the Lean batch (default 2).
 
@@ -381,167 +378,122 @@ def chain_region_cert():
             ds[0]["message"] if ok else ("FAIL (wrong reason)", out))
 
 
-# ---------------------------------------------------------------- 4. #verify / extract-lean
+# ---------------------------------------------------------------- 4. extract-lean
 
-VERIFY_STATIC = [
-    # name, old, new, tool, expected code
-    ("double_arithmetic", "if x >= 0 { x / 2 } else { 0 }", "let f = 1.5 * 2.0\n  if f > 0.0 { x / 2 } else { 0 }",
-     "check", "E_VERIFY_UNSUPPORTED"),
-    ("unverified_callee", "if x > 0 { 1 } else if x < 0 { -1 } else { 0 }",
-     "if x > 0 { unverified(0) } else if x < 0 { -1 } else { 0 }", "check", "E_VERIFY_UNVERIFIED_CALLEE"),
-    ("closure_captures_mutable", "  for x in xs {\n", "  let f = fn(y : Int) -> Int { y + s }\n  for x in xs {\n",
-     "check", "E_VERIFY_CLOSURE_CAPTURE"),
-    ("mut_param_escapes", "  xs.push(v)\n  xs.push(v)\n", "  let ys = xs\n  ys.push(v)\n", "check", "E_VERIFY_MUT_ESCAPE"),
-    ("write_through_borrow", "if xs.length() > 0 { xs[0] } else { d }",
-     "xs.push(d)\n  if xs.length() > 0 { xs[0] } else { d }", "check", "E_VERIFY_BORROW_ESCAPE"),
-    ("aliased_mut_arguments", "  xs.push(v)\n  xs.push(v)\n}\n",
-     "  xs.push(v)\n  xs.push(v)\n}\n\n///|\n#verify\npub fn alias(mut xs : Array[Int]) -> Unit {\n"
-     "  push_twice(mut xs, xs[0])\n}\n", "check", "E_VERIFY_ALIASING"),
-    ("string_interpolation", "if x >= 0 { x / 2 } else { 0 }", "let s = \"v=\\{x}\"\n  if x >= 0 { x / 2 } else { s.length() }",
-     "extract", "E_EXTRACT_UNSUPPORTED"),
-    ("unmodelled_builtin", "let mut s = 0\n", "let mut s = 0\n  let mut sb = StringBuilder::new()\n  sb.write_char('a')\n",
-     "extract", "E_EXTRACT_UNSUPPORTED"),
-]
-
-VERIFY_LEAN = [
+LEAN_MUTANTS = [
     # name, old, new, theorem that must fail
-    ("wrong_branch_result", "else if x > hi { hi }", "else if x > hi { x }", "clamp_range"),
-    ("false_ensures_bound", "{ x / 2 }", "{ x / 2 + 1 }", "half_bounds"),
-    ("out_of_bounds_index", "{ xs[0] }", "{ xs[1] }", "first_or_total"),
-    ("violated_requires", "xs.length() >= 2", "xs.length() >= 1", "second_or_total"),
-    ("wrong_comparison_boundary", "if x > 0 { 1 }", "if x >= 0 { 1 }", "sign_cases"),
-    ("load_missing_mask", "((v & 0xFFFF_FFFFUL) >> 8) & 255UL", "(v & 0xFFFF_FFFFUL) >> 8", "forward_b10_spec"),
-    ("load_wrong_shift", "((v & 0xFFFF_FFFFUL) >> 8) & 255UL", "((v & 0xFFFF_FFFFUL) >> 16) & 255UL", "forward_b10_spec"),
+    ("wrong_branch_result", "else if x > hi { hi }", "else if x > hi { x }", "Px.soundk.clamp.ref"),
+    ("wrong_arithmetic_bound", "{ x / 2 }", "{ x / 2 + 1 }", "Px.soundk.half.ref"),
+    ("wrong_index", "{ xs[0] }", "{ xs[1] }", "Px.soundk.first_or.ref"),
+    ("call_that_panics", "xs.length() >= 2", "xs.length() >= 1", "Px.soundk.second_or.total"),
+    ("wrong_comparison_boundary", "if x > 0 { 1 }", "if x >= 0 { 1 }", "Px.soundk.sign.ref"),
+    ("lost_write", "  xs.push(v)\n  xs.push(v)\n", "  xs.push(v)\n", "Px.soundk.push_twice.ref"),
+    ("wrong_loop_state", "s = s + x", "s = x", "Px.soundk.total.ref"),
+    ("load_missing_mask", "((v & 0xFFFF_FFFFUL) >> 8) & 255UL", "(v & 0xFFFF_FFFFUL) >> 8", "Px.soundk.forward_b10.ref"),
+    ("load_wrong_shift", "((v & 0xFFFF_FFFFUL) >> 8) & 255UL", "((v & 0xFFFF_FFFFUL) >> 16) & 255UL",
+     "Px.soundk.forward_b10.ref"),
 ]
 
 
-def verify_pkg(name, src):
-    pkg = os.path.join(WORK, "verify", name)
-    write(os.path.join(pkg, "pion.toml"), open(os.path.join(HERE, "verify", "pion.toml")).read())
-    write(os.path.join(pkg, "src", "lib.pion"), src)
-    return pkg
-
-
-def static_case(base, case):
-    name, old, new, tool, code = case
-    pkg = verify_pkg(name, edit(base, old, new))
-    env = env_cas("verify_" + name)
-    rc_c, out_c = run([PIONC, "check", "--json", pkg], env=env)
-    if tool == "check":
-        rc, out = rc_c, out_c
-    else:
-        if rc_c != 0:
-            return (name, code, False, ("FAIL (wrong reason)", "pionc check already rejects it: " + out_c[-300:]))
-        rc, out = run([PIONC, "extract-lean", "--json", "--out", os.path.join(pkg, "lean"), pkg], env=env)
-    try:
-        doc = json.loads(out)
-    except ValueError:
-        return (name, code, False, ("FAIL (wrong reason)", "rc=%d %s" % (rc, out[-300:])))
-    codes = [d.get("code") for d in doc.get("diagnostics", [])]
-    if rc != 0 and codes and codes[0] == code:
-        return (name, code, True, "%s: %s" % (code, doc["diagnostics"][0].get("message", "")))
-    if rc == 0:
-        return (name, code, False, ("FAIL (accepted!)", out.strip()[:300]))
-    return (name, code, False, ("FAIL (wrong reason)", "codes=%s" % codes))
-
-
-def extract_lean_case(job):
+def extract(job):
+    """The Lean text of one version of the kernels, its modules in the order of their imports."""
     name, src, _ = job
-    pkg = verify_pkg("lean_" + name, src)
-    out_dir = os.path.join(pkg, "lean")
-    rc, out = run([PIONC, "extract-lean", "--json", "--out", out_dir, pkg], env=env_cas("verify_lean_" + name))
+    pkg = os.path.join(WORK, "lean", name)
+    write(os.path.join(pkg, "pion.toml"), open(os.path.join(HERE, "lean", "pion.toml")).read())
+    write(os.path.join(pkg, "src", "lib.pion"), src)
+    out_dir = os.path.join(pkg, "out")
+    rc, out = run([PIONC, "extract-lean", "--json", "--out", out_dir, pkg], env=env_cas("lean_" + name))
     if rc != 0:
         raise RuntimeError(f"extract-lean {name} rc={rc}: {out}")
-    return [open(os.path.join(out_dir, "Soundk", f + ".lean")).read()
-            for f in ("Types", "FunsExternal", "Funs")]
+    seen, parts = set(), []
+
+    def add(module):
+        path = os.path.join(out_dir, *module.split(".")) + ".lean"
+        if module in seen or not os.path.exists(path):
+            return [module]
+        seen.add(module)
+        lines = open(path).read().splitlines()
+        outside = [m for l in lines if l.startswith("import ") for m in add(l.split()[1]) if m not in seen]
+        # each module opens a `noncomputable section`
+        parts.append([l for l in lines if not l.startswith("import ")] + ["end"])
+        return outside
+
+    return add("Px.Soundk"), parts
 
 
-def lean_cases(spec, jobs):
+def lean_batch(spec, jobs):
+    """One Lean file with every job, and for each line of it (job, theorem)."""
     # Keep the knob for extraction. Lean elaborates the whole batch in one process.
     workers = max(1, int(os.environ.get("PION_MUTATION_JOBS", "2")))
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-        extracted = list(pool.map(extract_lean_case, jobs))
-
-    imports = dict.fromkeys(["import PionLean", "import PionProofs.Common"])
-    lines = []
+        extracted = list(pool.map(extract, jobs))
+    imports = sorted({"PionLean.Refine", *(m for ms, _ in extracted for m in ms)})
+    lines = ["import " + m for m in imports]
     locations = {}
-    control_theorems = re.findall(r"^theorem (\w+)", spec, re.M)
-    for i, (job, parts) in enumerate(zip(jobs, extracted)):
-        name, _, _ = job
+    theorems = re.findall(r"^theorem (\S+)", spec, re.M)
+    for i, ((name, _, _), (_, parts)) in enumerate(zip(jobs, extracted)):
         lines.append(f"namespace Case_{i}")
         for part in parts:
-            for line in part.splitlines():
-                if line.startswith("import "):
-                    if not line.startswith("import Soundk."):
-                        imports[line] = None
-                else:
-                    locations[len(lines)] = (name, None)
-                    lines.append(line.replace("_root_.soundk.", f"_root_.Case_{i}.soundk."))
+            for line in part:
+                lines.append(line)
+                locations[len(lines)] = (name, None)
         theorem = None
         for line in spec.splitlines():
-            match = re.match(r"theorem (\w+)", line)
-            if match:
+            if match := re.match(r"theorem (\S+)", line):
                 theorem = match[1]
+            lines.append(line)
             locations[len(lines)] = (name, theorem)
-            lines.append(line.replace("_root_.soundk.", f"_root_.Case_{i}.soundk."))
         if i == 0:
-            for theorem in control_theorems:
-                lines.append(f"#print axioms Case_0.SoundSpec.{theorem}")
+            lines += [f"#print axioms {t}" for t in theorems]
         lines.append(f"end Case_{i}")
+    return "\n".join(lines) + "\n", locations, theorems
 
+
+def lean_cases(spec, jobs):
+    text, locations, theorems = lean_batch(spec, jobs)
     lean_file = os.path.join(WORK, "AllLeanCases.lean")
-    write(lean_file, "\n".join([*imports, *lines]) + "\n")
+    write(lean_file, text)
     rc, out = run(["lake", "env", "lean", lean_file], cwd=LEAN_PROJ)
-    print(f"verify+lean batch exited with {rc}", flush=True)
+    print(f"lean batch exited with {rc}", flush=True)
     if rc != 1:
         raise RuntimeError(f"unexpected Lean batch exit {rc}: {out}")
     errors = {}
     for match in re.finditer(r"(?m)^.*?:(\d+):\d+: error(?:\([^)]*\))?: (.*)", out):
-        loc = locations.get(int(match[1]) - len(imports) - 1)
+        loc = locations.get(int(match[1]))
         if loc is None:
             raise RuntimeError(f"unmapped Lean diagnostic: {match[0]}")
         name, theorem = loc
         errors.setdefault(name, []).append((theorem, match[2]))
-    printed = re.findall(r"^'Case_0\.SoundSpec\.(\w+)' (?:depends on axioms: \[([^\]]*)\]|does not depend on any axioms)", out, re.M)
+    printed = re.findall(r"^'Case_0\.(\S+)' (?:depends on axioms: \[([^\]]*)\]|does not depend on any axioms)", out, re.M)
     allowed = {"propext", "Classical.choice", "Quot.sound"}
-    if [name for name, _ in printed] != control_theorems or any(
+    if len(printed) != len(theorems) or any(
             set(axioms.replace(",", " ").split()) - allowed for _, axioms in printed):
         raise RuntimeError(f"control axiom check failed: {out}")
     return errors
 
 
-def chain_verify(pool):
-    base = open(os.path.join(HERE, "verify", "src", "lib.pion")).read()
-    pkg = verify_pkg("control", base)
-    env = env_cas("verify_control")
-    rc1, out1 = run([PIONC, "check", "--json", pkg], env=env)
-    rc2, out2 = run([PIONC, "extract-lean", "--json", "--out", os.path.join(pkg, "lean"), pkg], env=env)
-    ctl = rc1 == 0 and rc2 == 0
-    row("verify", "control: base kernels", "check + extract-lean accept", ctl,
-        "accepted" if ctl else ("FAIL (control rejected)", (out1 + out2)[-400:]),
-        status="PASS (accepted)" if ctl else None)
-    for name, code, ok, detail in pool.map(lambda c: static_case(base, c), VERIFY_STATIC):
-        row("verify", name, code, ok, detail)
-    spec = open(os.path.join(HERE, "verify", "Spec.lean")).read()
+def chain_lean():
+    base = open(os.path.join(HERE, "lean", "src", "lib.pion")).read()
+    spec = open(os.path.join(HERE, "lean", "Spec.lean")).read()
     if not LEAN_PROJ:
-        for name, _, _, thm in VERIFY_LEAN:
-            row("verify+lean", name, "Lean rejects " + thm, True,
+        for name, _, _, thm in LEAN_MUTANTS:
+            row("lean", name, "Lean rejects " + thm, True,
                 "PION_SOUNDNESS_LEAN_PROJ not set (scripts/test-lean.sh Lake project)", status="SKIP (no Lean)")
         return
-    jobs = [("control", base, None)] + [(n, edit(base, o, w), t) for n, o, w, t in VERIFY_LEAN]
+    jobs = [("control", base, None)] + [(n, edit(base, o, w), t) for n, o, w, t in LEAN_MUTANTS]
     errors = lean_cases(spec, jobs)
     control_errors = errors.get("control", [])
-    row("verify+lean", "control: Spec.lean proves the base", "0 errors", not control_errors,
+    row("lean", "control: Spec.lean proves the base", "0 errors", not control_errors,
         ("FAIL (control rejected)", str(control_errors)) if control_errors else "0 errors, axioms checked",
         status=None if control_errors else "PASS (accepted)")
     for name, _, expected in jobs[1:]:
         diagnostics = errors.get(name, [])
         if not diagnostics:
-            row("verify+lean", name, "Lean rejects " + expected, False, ("FAIL (accepted!)", "Spec.lean checks"))
+            row("lean", name, "Lean rejects " + expected, False, ("FAIL (accepted!)", "Spec.lean checks"))
         elif any(theorem != expected for theorem, _ in diagnostics):
-            row("verify+lean", name, "Lean rejects " + expected, False, ("FAIL (wrong reason)", str(diagnostics)))
+            row("lean", name, "Lean rejects " + expected, False, ("FAIL (wrong reason)", str(diagnostics)))
         else:
-            row("verify+lean", name, "Lean rejects " + expected, True, expected + ": " + diagnostics[0][1])
+            row("lean", name, "Lean rejects " + expected, True, expected + ": " + diagnostics[0][1])
 
 
 def main():
@@ -549,11 +501,10 @@ def main():
     os.makedirs(WORK, exist_ok=True)
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(os.cpu_count() or 1, 8))) as pool:
         futs = [pool.submit(chain_qbe_tv), pool.submit(chain_qbe_contract), pool.submit(chain_borrow_cert),
-                pool.submit(chain_region_cert)]
-        chain_verify(pool)
+                pool.submit(chain_region_cert), pool.submit(chain_lean)]
         for f in futs:
             f.result()
-    order = {"qbe_tv": 0, "qbe -K": 1, "check_abi": 2, "borrow_cert": 3, "region_cert": 4, "verify": 5, "verify+lean": 6}
+    order = {"qbe_tv": 0, "qbe -K": 1, "check_abi": 2, "borrow_cert": 3, "region_cert": 4, "lean": 5}
     ROWS.sort(key=lambda r: order[r[0]])
     w = [max(len(r[i]) for r in ROWS) for i in range(4)]
     for r in ROWS:
@@ -564,12 +515,13 @@ def main():
     controls = [r for r in ROWS if r[3] == "PASS (accepted)"]
     per = {}
     for r in rejected:
-        key = {"qbe -K": "qbe_contract", "check_abi": "qbe_contract", "verify+lean": "verify"}.get(r[0], r[0])
+        key = {"qbe -K": "qbe_contract", "check_abi": "qbe_contract"}.get(r[0], r[0])
         per[key] = per.get(key, 0) + 1
     print("summary: %d mutants rejected (%s), %d controls accepted, %d skipped, %d failed, %.2fs"
           % (len(rejected), ", ".join("%s %d" % kv for kv in sorted(per.items())), len(controls), len(skipped),
              len(bad), time.time() - t0))
-    short = [k for k in ("qbe_tv", "qbe_contract", "borrow_cert", "region_cert", "verify") if per.get(k, 0) < 5]
+    chains = ["qbe_tv", "qbe_contract", "borrow_cert", "region_cert"] + (["lean"] if LEAN_PROJ else [])
+    short = [k for k in chains if per.get(k, 0) < 5]
     if bad or short:
         if short:
             print("FAIL: fewer than 5 rejected mutants for %s" % short, file=sys.stderr)

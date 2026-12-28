@@ -133,7 +133,7 @@ theorem src_view_sound {vg : ValGraph} {f : Func} {vids : Pion.Array Std.I32} {f
         rw [ite_eq_left (by rw [← hcv]; exact hnz)]
       cases ok_inj' h
       refine ⟨vg_extends_trans e1 e2, d2, B, hBb, hb0, fun cv' s1' s2' he => ?_, fun G hG W o regs env hfs hta => ?_⟩
-      · simp only [TView.VJnz.injEq] at he
+      · simp only [Pt.qbe_tv.TView.VJnz.injEq] at he
         obtain ⟨rfl, -, -⟩ := he
         by_cases hvc : Valid vg1 cv0
         · exact Or.inl (h2v hvc).1
@@ -1323,7 +1323,7 @@ theorem vg_is_phi_of_spec {vg : ValGraph} {v blk : Std.I32} {r : Bool} (h : vg_i
     | SPhi c b k =>
       simp only at h2
       cases ok_inj' h2
-      simp only [beq_iff_eq, Option.some.injEq, SymNode.SPhi.injEq]
+      simp only [beq_iff_eq, Option.some.injEq, Pt.qbe_tv.SymNode.SPhi.injEq]
       constructor
       · rintro rfl; exact ⟨c, k, rfl, rfl, rfl⟩
       · rintro ⟨c', k', -, hb, -⟩; exact hb

@@ -134,7 +134,6 @@ HOTSPOT_LIMITS = {
     "core/trait_pick.pion": 290,
     "core/types*.pion": 50000,
     "core/ty_summary.pion": 970,
-    "core/verify*.pion": 3230,
     "core/weak*.pion": 3400,
 }
 
@@ -215,7 +214,7 @@ LEGACY_UNGATED_PION_FILES = frozenset({
 MAX_TLS_MACOS_LOC = 4400          # Bounded std/tls/csrc/tls_macos.c LOC ceiling
 
 MAX_PIR_TOTAL_LOC = 22000         # P5 bounded-retirement ceiling across all non-test pir_*.pion
-MAX_BORROW_CERT_BRIDGE_LOC = 1100  # borrow_cert_bridge.pion stays a pure PIR -> `#verify` projection (no emitters)
+MAX_BORROW_CERT_BRIDGE_LOC = 1100  # borrow_cert_bridge.pion stays a pure PIR -> certificate projection (no emitters)
 BORROW_CERT_BRIDGE_EMIT_FN_RE = re.compile(r"\b(?:pub\s+)?fn(?:\s*\[[^\]]*\])?\s+(?:[A-Za-z0-9_]+::)*\w*emit\w*\b")
 BORROW_CERT_BRIDGE_EMIT_CALL_RE = re.compile(r"\b(?:qbe_emit\w*|pir_(?:try_)?emit\w*)\s*\(")
 BORROW_CERT_BRIDGE_FEFF_RE = re.compile(r"\b(?:pir_fn_no_arr_mut_vis|pir_loop_citem_ro|no_arr_mut_cache)\b|\bsig_feff_")
@@ -317,7 +316,6 @@ def _fn_at(spans: list, pos: int) -> str:
 # Only the owning mutator can keep the map and its insertion-order index in sync.
 INDEXED_TABLES = {
     "eq_tparams": "eq_keys",
-    "verify_eq_tparams": "verify_eq_keys",
     "op_tparams": "op_keys",
     "map_key_obligations": "map_key_ob_keys",
     "eq_trait_obligations": "eq_trait_ob_keys",
@@ -805,8 +803,8 @@ BODY_READS = {
               "impl_inline_result_ok": 2, "stub_collect_reachable_priv_deps": 3, "emit_file_stub_with_syms": 2, "lg_fn_binds_strong": 1},
     # The checker: what one file's check takes from another's body goes through `fn_facts`
     # and `#edges`, and a file is checked again, or on demand, before its code is made.
-    "check": {"mg_find_mut_globals": 4, "tc_check_mut_globals_concurrency": 4, "mg_check_boundary_decls": 4, "verify_check_fn": 1,
-              "verify_body_is_closed_pure": 1, "flat_body_returns_fresh": 1, "flat_body_preserves_param": 1,
+    "check": {"mg_find_mut_globals": 4, "tc_check_mut_globals_concurrency": 4, "mg_check_boundary_decls": 4,
+              "flat_body_returns_fresh": 1, "flat_body_preserves_param": 1,
               "uc_bound": 1, "uc_defer_fresh": 1, "uc_fn_fresh_why": 1, "agg_moves_let_go": 1, "uc_param_flow": 1, "uc_writes": 1,
               "check_package_with_imports_mapped_plan_qt": 1, "tc_check_pass3_and_finish": 22, "qualify_fn_info": 1},
     # `body_skip.pion`: the way to a body that was left out, and the row it is left out by,
@@ -824,7 +822,7 @@ BODY_FIELD = {fn for group in ("own", "generic", "door", "lean") for fn in BODY_
     "sig_compute_borrow_effect_with_acc", "xpkg_fn_is_inlinable_priv_leaf_view", "xpkg_fn_inline_cost_tc",
     "xpkg_fn_is_inlinable_priv_leaf_tc", "xpkg_fn_is_inlinable_view", "xpkg_fn_is_inlinable_tc", "impl_inline_result_ok",
     "lg_fn_binds_strong", "mg_find_mut_globals",
-    "tc_check_mut_globals_concurrency", "mg_check_boundary_decls", "verify_check_fn", "check_package_with_imports_mapped_plan_qt",
+    "tc_check_mut_globals_concurrency", "mg_check_boundary_decls", "check_package_with_imports_mapped_plan_qt",
     "tc_check_pass3_and_finish", "qualify_fn_info"}
 # Makes, shares, saves and cuts of the cache, and an emitted function taking its own entry.
 BODY_CACHE_USES = {"lg_new": 1, "llbc_input_new": 1, "emit_pkg_cache_new": 1, "check_package_with_imports_mapped_plan_qt": 1,
@@ -1798,7 +1796,7 @@ def check_repo(repo_root: str, out_dir: str = "", warnings: list[str] | None = N
             errors.append(
                 f"[pir-budget] LBlock/LStmt/LExpr fns in pir_*.pion is {pir_tree_fns} (limit <= {MAX_PIR_TREE_FNS})"
             )
-        # The borrow certificate bridge only projects PIR into the `#verify` kernel: it never
+        # The borrow certificate bridge only projects PIR into the certificate kernel: it never
         # emits QBE and never consults the `#feff` permission verdicts (its trust boundary).
         bridge_p = os.path.join(core_dir, "borrow_cert_bridge.pion")
         if os.path.isfile(bridge_p):
@@ -2090,7 +2088,6 @@ def run_self_test() -> int:
                                 "core/sig_extra.pion": 1050, "core/sig_test.pion": 1}),
             ("core/types*.pion", {"core/types.pion": 30000, "core/types_p2.pion": 20000, "core/types_test.pion": 1}),
             ("core/ty_summary.pion", {"core/ty_summary.pion": 970}),
-            ("core/verify*.pion", {"core/verify.pion": 3030, "core/verify_p2.pion": 200, "core/verify_test.pion": 1}),
             ("core/weak*.pion", {"core/weak.pion": 3000, "core/weak_p2.pion": 400, "core/weak_test.pion": 1}),
         ):
             paths = []
@@ -2247,7 +2244,7 @@ def run_self_test() -> int:
             print("FAIL self-test: failed to catch split untyped norm predicate in pir_*.pion", file=sys.stderr)
             return 1
 
-        # Case 10b: the borrow certificate bridge must stay a pure `#verify` projection.
+        # Case 10b: the borrow certificate bridge must stay a pure projection.
         bridge_f = os.path.join(tmp, "compiler", "src", "core", "borrow_cert_bridge.pion")
         ok_fn = "fn borrow_cert_ok(g : QbeGen) -> Bool {\n"
         for label, body, want in (
@@ -2591,7 +2588,7 @@ def run_self_test() -> int:
         for e in seam_errs:
             print("FAIL self-test: " + e, file=sys.stderr)
         return 1
-    print("[PASS] check-invariants.sh --self-test (clean + 5 indexed tables + ss names: 3 violations + 17 hotspot LOC boundaries + 1 tls_macos.c LOC boundary + ungated new files: 4 e2e/unit violations, 4 stale warnings + orphan e2e: 2 violations, 3 accepted forms + 4 pionc size boundaries + 13 violation gates + borrow cert bridge: 13 violations, 2 accepted forms + cli seams: 14 violations, 7 accepted forms + cas class: 12 violations + body reads: 14 violations + tmp names: 5 violations + slice emit: 4 violations + pionc build: 4 violations + size rows: 7 violations + trap exec: 5 violations + sh func env leak: 22 violations + rc stubs: 7 violations + rc stubs x64: 12 violations)")
+    print("[PASS] check-invariants.sh --self-test (clean + 4 indexed tables + ss names: 3 violations + 17 hotspot LOC boundaries + 1 tls_macos.c LOC boundary + ungated new files: 4 e2e/unit violations, 4 stale warnings + orphan e2e: 2 violations, 3 accepted forms + 4 pionc size boundaries + 13 violation gates + borrow cert bridge: 13 violations, 2 accepted forms + cli seams: 14 violations, 7 accepted forms + cas class: 12 violations + body reads: 14 violations + tmp names: 5 violations + slice emit: 4 violations + pionc build: 4 violations + size rows: 7 violations + trap exec: 5 violations + sh func env leak: 22 violations + rc stubs: 7 violations + rc stubs x64: 12 violations)")
     return 0
 
 

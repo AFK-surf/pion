@@ -58,9 +58,9 @@ fn cross{i}(b : Big) -> Int { let mut s = b.a; <cross> }
 fn Big::m{i}(self : Big) -> Int { <method> }
 fn copy{i}(v : Wide, n : Int) -> Wide { let mut i = n; while i > 9 { i = i / 3 }; <copy> }
 fn some{i}(v : Wide, n : Int) -> Option[Wide] { let mut i = n; while i > 9 { i = i / 3 }; <some> }
-#verify
+#no_io
 fn proved{i}(n : Int) -> Int { <proved> }
-#verify
+#no_io
 fn both{i}(mut a : Array[Int], b : Array[Int]) -> Unit { a.push(b[0]) }
 fn reads{i}(xs : Array[Int]) -> Int { <reads> }
 pub fn fresh{i}(n : Int) -> Array[Int] { <fresh> }
@@ -123,7 +123,7 @@ fn fresh_more{i}(n : Int) -> Array[Int] { [n, n] }
 fn hidden{i}(n : Int) -> Int { n * {i} }
 fn copy_more{i}(v : Wide) -> Wide { v }
 fn pick_more{i}(xs : Array[Array[Int]]) -> Array[Int] { xs[0] }
-#verify
+#no_io
 fn proved_more{i}(n : Int) -> Int { n - {i} }
 """
 # Threads and a lock, in a few files: one that has them is checked at every build.
@@ -181,7 +181,7 @@ def source(pkg, i, forms, blank):
         text = re.sub(r"(pub fn %s\{i\}\([^{\n]*\{)" % name, lambda m: m[1] + "\n" + WEIGHT, text)
     if i % 3 == 1:
         # A function on the line on which another ends, or on that of its attribute.
-        text = re.sub(r"\n(fn (?:loops|calls|views|gen|cross|some)\{)", r"; \1", text).replace("#verify\n", "#verify ")
+        text = re.sub(r"\n(fn (?:loops|calls|views|gen|cross|some)\{)", r"; \1", text).replace("#no_io\n", "#no_io ")
     text = re.sub(r"<(\w+)>", lambda m: FORMS[m[1]][forms[m[1]]], text)
     # A build does not parse the bodies of a file that stayed if they are on several lines
     # and cannot be inlined: so in every other file, with a loop in half of those.

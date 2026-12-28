@@ -5,15 +5,6 @@ pub struct PureSendSummary {
 }
 
 ///|
-/// Declaration-level monotone summary for `#verify` forbiddenness (`verify.pion`).
-/// `req_masks[i]` bits: 1 = forbidden, 2 = unique (`ImmArray`), 4 = float (`Map` key),
-/// 8 = `Map` key equality tparam obligation.
-pub struct VerifyForbSummary {
-  base_ok : Bool
-  req_masks : Array[Int]
-}
-
-///|
 pub enum Ty {
   TInt
   TInt64
@@ -582,8 +573,6 @@ pub struct VarBinding {
   mut is_unique : Bool
   /// Count of enclosing out-of-order `UniqOrder` frames pre-invalidating this binding; below zero while a guard is watched.
   mut uniq_pre_inv : Int
-  /// Unique by the rules for threads only, not by those for `mut` arguments of `#verify`.
-  mut is_weak : Bool
   mut is_send_clo : Bool
   mut is_escaped : Bool
   repeat_depth : Int
@@ -652,11 +641,8 @@ struct Env {
   /// True while checking a `#no_io` / `#render_thread` function (or any closure inside it).
   mut in_no_io : Bool
   mut no_io_fn_name : String
-  /// True while checking a `#verify` function (or any closure inside it).
-  mut in_verify : Bool
-  mut verify_fn_name : String
   /// True while checking a P2-1 PIR-eligible function so `expr_tys` /
-  /// `call_targets` / `call_arg_order` are populated without `#verify` checks.
+  /// `call_targets` / `call_arg_order` are populated.
   mut record_pir_tys : Bool
   /// Names of the enclosing function's `mut` parameters.
   mut_params : Map[String, Bool]
@@ -665,7 +651,6 @@ struct Env {
   /// Reusable cleared moved-shadow maps popped by `env_pop` (avoids per-block Map alloc/grow).
   moved_shadow_pool : Array[Map[String, Span]]
   /// Unique-ownership tracking for cross-thread `move !Send` (enabled only in the bodies `stmts_track_owner` picks).
-  mut track_verify_alias : Bool
   mut track_unique : Bool
   mut last_expr_fresh : Bool
   mut last_expr_send_clo : Bool
@@ -673,10 +658,6 @@ struct Env {
   mut children_all_fresh : Bool
   mut children_all_lit_fresh : Bool
   mut pat_bind_fresh : Bool
-  /// `is_weak` of what the three fields above say (only with `track_verify_alias`).
-  mut last_expr_weak : Bool
-  mut children_weak : Bool
-  mut pat_bind_weak : Bool
   /// Whether the `EIdent` just checked was uniquely owned (or a Send closure) before losing uniqueness.
   mut last_ident_move_ok : Bool
   mut last_ident_move_sc : Bool
@@ -686,7 +667,6 @@ struct Env {
   mut uc : Option[UcTrack]
   mut branch_depth : Int
   mut uniq_repeat_depth : Int
-  loop_preserved_unique : Map[Int, Bool]
   mut uniq_last_recv_ty : Ty
   mut next_clo_once : Bool
   /// The next closure literal is passed directly to an immediate built-in that does not retain it.
@@ -724,8 +704,6 @@ pub struct EqUse {
   tparam : String
   concrete : Ty
   caller_key : String
-  caller_is_verify : Bool
-  callee_is_verify_opaque : Bool
   span : Span
 }
 
@@ -858,8 +836,6 @@ pub struct UnsafeSite {
   guard_kind : String
   guard_span : Span
   enclosing : String
-  /// In a `#verify` body, where an unsafe block is itself an error.
-  in_verify : Bool
 }
 
 ///|
@@ -924,7 +900,6 @@ pub struct TypeChecker {
   mut own_csym_start : Int
   mut own_wsym_start : Int
   mut own_eq_start : Int
-  mut own_veq_start : Int
   mut own_op_start : Int
   mut own_mkob_start : Int
   mut own_etob_start : Int
@@ -988,9 +963,6 @@ pub struct TypeChecker {
   /// Generic fn decl key -> type params its body compares with `==` / `!=`.
   eq_tparams : Map[String, Array[String]]
   eq_keys : Array[String]
-  /// Generic fn decl key -> type params compared with `==` / `!=` inside transparent `#verify` bodies (stops at `#verify_opaque`).
-  verify_eq_tparams : Map[String, Array[String]]
-  verify_eq_keys : Array[String]
   /// Generic fn decl key -> operator-constrained type params (`"num:" + tp`, `"add:" + tp`, `"int:" + tp`, `"ord:" + tp`).
   op_tparams : Map[String, Array[String]]
   op_keys : Array[String]
@@ -1100,7 +1072,7 @@ pub struct TypeChecker {
   /// unknown element type (consumed by the enclosing method call).
   infer_hit : Array[Ty]
   /// ResolvedInfo side tables, recorded for every expression / call inside a
-  /// `#verify` or PIR-eligible function (consumed by the Lean extractor & PIR):
+  /// PIR-eligible function (consumed by PIR and the Lean extractor):
   /// `span_idx(expr_span(e))` -> the expression's final type.
   mut expr_tys : ExprTyMap
   /// `span_idx(fn.span)` -> true for functions whose bodies had PIR side tables
@@ -1213,22 +1185,13 @@ pub struct TypeChecker {
   mut eq_cache_stamp : Int
   eq_comparable_cache : Map[String, Bool]
   eq_expansive_cache : Map[String, Bool]
-  /// What `E_VERIFY_ALIASING` read from function bodies.
+  /// What the ownership checks read from function bodies.
   fn_facts : FnFacts
-  /// Whether the finalized declaration tables contain a verified mut signature.
-  mut has_verify_mut_decl : Bool
-  /// Callable names that may need uniqueness evidence, including defaults and imports.
-  alias_call_names : Map[String, Int]
   /// Names of declarations here and in imports whose type mentions `Mutex` or which have a
   /// `move` parameter (`owner_names.pion`).
   owner_names : Map[String, Bool]
   /// Subset of `owner_names`: functions/methods/externs/traits with a `move` parameter, and C that gets a closure.
   move_param_names : Map[String, Bool]
-  /// `tc_has_impure_into_fn` during Pass 3: 0 = unknown, 1 = it depends on
-  /// `verify_into_fns`, 2 = true.
-  mut impure_into_state : Int
-  /// The `#verify` conversions of this package.
-  verify_into_fns : Array[String]
   /// Functions loaded from unit `.stub` files (never inspect their `{ panic() }` bodies).
   unit_stub_fns : Map[String, Bool]
   /// Public consts/fns/methods/impls that transitively access a mutable top-level `!Send` global.
@@ -1268,14 +1231,10 @@ pub struct TypeChecker {
   /// Declared types with no `Channel`/`Mutex` anywhere in their fields, for
   /// `check_shared_containers_in_ty` during Pass 3.
   no_shared_container_cache : Map[String, Bool]
-  /// Package-wide declaration summary memos of `ty_summary.pion` and the `#verify` type classes during Pass 3.
-  v_unique_cache : Map[String, PureSendSummary]
-  v_float_cache : Map[String, PureSendSummary]
+  /// Package-wide declaration summary memos of `ty_summary.pion` during Pass 3.
   custom_eq_cache : Map[String, PureSendSummary]
   ty_has_fn_cache : Map[String, PureSendSummary]
   ty_plain_cache : Map[String, PureSendSummary]
-  v_forb_cache : Map[String, VerifyForbSummary]
-  v_eq_tparams_cache : Map[String, PureSendSummary]
   send_struct_cache : Map[String, Bool]
   send_enum_cache : Map[String, Bool]
   send_struct1_send_cache : Array[Map[String, Bool]]
@@ -1331,7 +1290,7 @@ fn tc_require_unsafe(tc : TypeChecker, env : Env, sp : Span, kind : String, sym 
     tc.unsafe_sites.push(UnsafeSite::{
       span: sp, kind: kind, symbol: sym, covered: env.in_unsafe,
       guard_kind: env.unsafe_guard_kind, guard_span: env.unsafe_guard_span,
-      enclosing: env.unsafe_enclosing, in_verify: env.in_verify,
+      enclosing: env.unsafe_enclosing,
     })
   }
   if tc.forbid_unsafe {
@@ -1343,7 +1302,7 @@ fn tc_require_unsafe(tc : TypeChecker, env : Env, sp : Span, kind : String, sym 
       UnsafeAllow => ()
       UnsafeWarn => tc.unsafe_lints.push(diag_new(sp, "W_UNSAFE_REQUIRED",
         "`" + sym + "` requires an unsafe context", "unsafe context", sym, "wrap this operation in `unsafe { ... }`"))
-      UnsafeDeny => if !tc.audit_only && (!tc.assume_wrapped || env.in_verify) {
+      UnsafeDeny => if !tc.audit_only && (!tc.assume_wrapped) {
         tc_err(tc, sp, "E_UNSAFE_REQUIRED",
           "`" + sym + "` requires an unsafe context", "unsafe context", sym, "wrap this operation in `unsafe { ... }`")
       }
@@ -1360,7 +1319,7 @@ fn tc_unsafe_fn_value(tc : TypeChecker, env : Env, sp : Span, sym : String, expl
   if !explicit && tc.in_pass3 && tc.collect_unsafe_sites {
     tc.unsafe_sites.push(UnsafeSite::{
       span: sp, kind: "function_value", symbol: sym, covered: false,
-      guard_kind: "", guard_span: span_empty(), enclosing: env.unsafe_enclosing, in_verify: env.in_verify,
+      guard_kind: "", guard_span: span_empty(), enclosing: env.unsafe_enclosing,
     })
   }
   if tc.forbid_unsafe {
@@ -1386,7 +1345,7 @@ fn tc_check_pointer_param(
   if tc.collect_unsafe_sites {
     tc.unsafe_sites.push(UnsafeSite::{
       span: p.span, kind: "pointer_param", symbol: p.name, covered: false,
-      guard_kind: "", guard_span: span_empty(), enclosing: enclosing, in_verify: false,
+      guard_kind: "", guard_span: span_empty(), enclosing: enclosing,
     })
   }
   if forbid {
@@ -1404,13 +1363,9 @@ fn tc_check_pointer_param(
 }
 
 ///|
-fn tc_check_unsafe_decl(tc : TypeChecker, sp : Span, is_unsafe : Bool, is_verify : Bool) -> Unit {
+fn tc_check_unsafe_decl(tc : TypeChecker, sp : Span, is_unsafe : Bool) -> Unit {
   if is_unsafe && tc.forbid_unsafe {
     tc_unsafe_forbidden(tc, sp, "`unsafe fn`")
-  }
-  if is_unsafe && is_verify {
-    tc_err(tc, sp, "E_VERIFY_UNSUPPORTED", "`#verify` cannot apply to an `unsafe fn`",
-      "verified safe function", "unsafe function", "remove `unsafe` after making the body safe")
   }
 }
 
@@ -1446,13 +1401,10 @@ fn env_new(ret_ty : Ty, type_params : Array[String]) -> Env {
     in_default_expr: false,
     in_no_io: false,
     no_io_fn_name: "",
-    in_verify: false,
-    verify_fn_name: "",
     record_pir_tys: false,
     mut_params: Map([]),
     moved_shadow_stack: [Map([])],
     moved_shadow_pool: [],
-    track_verify_alias: false,
     track_unique: false,
     last_expr_fresh: true,
     last_expr_send_clo: false,
@@ -1460,16 +1412,12 @@ fn env_new(ret_ty : Ty, type_params : Array[String]) -> Env {
     children_all_fresh: true,
     children_all_lit_fresh: true,
     pat_bind_fresh: false,
-    last_expr_weak: false,
-    children_weak: false,
-    pat_bind_weak: false,
     last_ident_move_ok: false,
     last_ident_move_sc: false,
     move_fix_cands: None,
     uc: None,
     branch_depth: 0,
     uniq_repeat_depth: 0,
-    loop_preserved_unique: Map([]),
     uniq_last_recv_ty: TError,
     next_clo_once: false,
     next_clo_immediate: false,
@@ -1524,13 +1472,10 @@ fn env_new_pooled(
     in_default_expr: false,
     in_no_io: false,
     no_io_fn_name: "",
-    in_verify: false,
-    verify_fn_name: "",
     record_pir_tys: false,
     mut_params: Map([]),
     moved_shadow_stack: [sh0],
     moved_shadow_pool: tc.env_moved_shadow_pool,
-    track_verify_alias: false,
     track_unique: false,
     last_expr_fresh: true,
     last_expr_send_clo: false,
@@ -1538,16 +1483,12 @@ fn env_new_pooled(
     children_all_fresh: true,
     children_all_lit_fresh: true,
     pat_bind_fresh: false,
-    last_expr_weak: false,
-    children_weak: false,
-    pat_bind_weak: false,
     last_ident_move_ok: false,
     last_ident_move_sc: false,
     move_fix_cands: None,
     uc: None,
     branch_depth: 0,
     uniq_repeat_depth: 0,
-    loop_preserved_unique: Map([]),
     uniq_last_recv_ty: TError,
     next_clo_once: false,
     next_clo_immediate: false,
@@ -1610,8 +1551,6 @@ fn env_for_default_arg(env : Env, is_expanded : Bool) -> Env {
   def_env.in_default_expr = true
   def_env.in_no_io = env.in_no_io
   def_env.no_io_fn_name = env.no_io_fn_name
-  def_env.in_verify = env.in_verify
-  def_env.verify_fn_name = env.verify_fn_name
   def_env.record_pir_tys = env.record_pir_tys
   def_env
 }
@@ -1648,8 +1587,6 @@ fn env_for_default_arg_callee(
   def_env.in_default_expr = true
   def_env.in_no_io = env.in_no_io
   def_env.no_io_fn_name = env.no_io_fn_name
-  def_env.in_verify = env.in_verify
-  def_env.verify_fn_name = env.verify_fn_name
   def_env.record_pir_tys = env.record_pir_tys
   def_env
 }
@@ -1829,7 +1766,6 @@ fn env_define_line(
     init_end_col: -1,
     is_unique: false,
     uniq_pre_inv: 0,
-    is_weak: false,
     is_send_clo: false,
     is_escaped: false,
     repeat_depth: env.uniq_repeat_depth,
@@ -1853,12 +1789,11 @@ fn env_set_unique(env : Env, name : String, u : Bool) -> Unit {
 
 ///|
 /// Defines what is known of a binding just made from a fresh value.
-fn env_set_fresh(env : Env, name : String, weak : Bool) -> Unit {
+fn env_set_fresh(env : Env, name : String) -> Unit {
   match env_lookup(env, name) {
     Some(b) => {
       b.is_unique = true
       uc_clear_asks(env, name)
-      b.is_weak = weak
     }
     None => ()
   }
@@ -1894,7 +1829,6 @@ fn env_define_param(
     init_end_col: -1,
     is_unique: false,
     uniq_pre_inv: 0,
-    is_weak: false,
     is_send_clo: false,
     is_escaped: false,
     repeat_depth: env.uniq_repeat_depth,
@@ -1930,7 +1864,6 @@ fn env_define_param_at(
     init_end_col: -1,
     is_unique: false,
     uniq_pre_inv: 0,
-    is_weak: false,
     is_send_clo: false,
     is_escaped: false,
     repeat_depth: env.uniq_repeat_depth,
@@ -2010,7 +1943,6 @@ fn env_define_let(
     init_end_col: init_end_col,
     is_unique: false,
     uniq_pre_inv: 0,
-    is_weak: false,
     is_send_clo: false,
     is_escaped: false,
     repeat_depth: env.uniq_repeat_depth,
@@ -3114,8 +3046,6 @@ fn qualify_fn_info(ipkg : ImportedPkg, fi : FnInfo) -> FnInfo {
       is_unsafe: d.is_unsafe,
       no_io: d.no_io,
       is_into: d.is_into,
-      is_verify: d.is_verify,
-      is_verify_opaque: d.is_verify_opaque,
       receiver_type: d.receiver_type,
       name: d.name,
       type_params: d.type_params,
@@ -3388,15 +3318,6 @@ fn import_pkg_into_tc(tc : TypeChecker, ipkg : ImportedPkg) -> Unit {
     }
     ei = ei + 1
   }
-  let mut vei = if skip_obs { itc.own_veq_start } else { 0 }
-  while vei < ipkg.tc.verify_eq_keys.length() {
-    let vek = ipkg.tc.verify_eq_keys[vei]
-    match ipkg.tc.verify_eq_tparams.get(vek) {
-      Some(tps) => verify_eq_tparams_add_all(tc, vek, tps)
-      None => ()
-    }
-    vei = vei + 1
-  }
   let mut oi = if skip_obs { itc.own_op_start } else { 0 }
   while oi < ipkg.tc.op_keys.length() {
     let ok = ipkg.tc.op_keys[oi]
@@ -3572,7 +3493,6 @@ fn import_pkg_into_tc(tc : TypeChecker, ipkg : ImportedPkg) -> Unit {
   tc.own_csym_start = tc.exported_c_sym_names.length()
   tc.own_wsym_start = tc.wasm_import_sym_names.length()
   tc.own_eq_start = tc.eq_keys.length()
-  tc.own_veq_start = tc.verify_eq_keys.length()
   tc.own_op_start = tc.op_keys.length()
   tc.own_mkob_start = tc.map_key_ob_keys.length()
   tc.own_etob_start = tc.eq_trait_ob_keys.length()
@@ -5505,45 +5425,6 @@ fn eq_tparams_add_all(tc : TypeChecker, key : String, tps : Array[String]) -> Un
   let mut i = 0
   while i < tps.length() {
     let _ = eq_tparams_add(tc, key, tps[i])
-    i = i + 1
-  }
-}
-
-///|
-fn verify_eq_tparams_has(tc : TypeChecker, key : String, tparam : String) -> Bool {
-  match tc.verify_eq_tparams.get(key) {
-    Some(tps) => str_arr_contains(tps, tparam)
-    None => false
-  }
-}
-
-///|
-fn verify_eq_tparams_add(tc : TypeChecker, key : String, tparam : String) -> Bool {
-  match tc.verify_eq_tparams.get(key) {
-    Some(tps) =>
-      if str_arr_contains(tps, tparam) {
-        false
-      } else {
-        if !tc.in_pkg_import && !tc.own_ob_dirty && tc.own_veq_start > 0 &&
-          str_arr_contains_before(tc.verify_eq_keys, tc.own_veq_start, key) {
-          tc.own_ob_dirty = true
-        }
-        tps.push(tparam)
-        true
-      }
-    None => {
-      tc.verify_eq_tparams.set(key, [tparam])
-      tc.verify_eq_keys.push(key)
-      true
-    }
-  }
-}
-
-///|
-fn verify_eq_tparams_add_all(tc : TypeChecker, key : String, tps : Array[String]) -> Unit {
-  let mut i = 0
-  while i < tps.length() {
-    let _ = verify_eq_tparams_add(tc, key, tps[i])
     i = i + 1
   }
 }
@@ -7908,7 +7789,6 @@ fn check_method_call(
   sp : Span,
   obj : Expr,
   params : Option[Array[Ty]],
-  recv_pre~ : Bool = false,
 ) -> Ty {
   // Builtin methods on standard types
   match recv_ty {
@@ -9520,9 +9400,6 @@ fn check_method_call(
           while cti < tps.length() {
             if str_arr_contains(env.type_params, tps[cti]) {
               let _ = eq_tparams_add(tc, env.fn_key, tps[cti])
-              if env.in_verify {
-                let _ = verify_eq_tparams_add(tc, env.fn_key, tps[cti])
-              }
             }
             cti = cti + 1
           }
@@ -9588,9 +9465,6 @@ fn check_method_call(
               while cti < tps.length() {
                 if str_arr_contains(env.type_params, tps[cti]) {
                   let _ = eq_tparams_add(tc, env.fn_key, tps[cti])
-                  if env.in_verify {
-                    let _ = verify_eq_tparams_add(tc, env.fn_key, tps[cti])
-                  }
                 }
                 cti = cti + 1
               }
@@ -9697,9 +9571,6 @@ fn check_method_call(
           while cti < tps.length() {
             if str_arr_contains(env.type_params, tps[cti]) {
               let _ = eq_tparams_add(tc, env.fn_key, tps[cti])
-              if env.in_verify {
-                let _ = verify_eq_tparams_add(tc, env.fn_key, tps[cti])
-              }
             }
             cti = cti + 1
           }
@@ -9934,9 +9805,6 @@ fn check_method_call(
           while cti < tps.length() {
             if str_arr_contains(env.type_params, tps[cti]) {
               let _ = eq_tparams_add(tc, env.fn_key, tps[cti])
-              if env.in_verify {
-                let _ = verify_eq_tparams_add(tc, env.fn_key, tps[cti])
-              }
             }
             cti = cti + 1
           }
@@ -10467,8 +10335,6 @@ fn check_method_call(
             }
             check_move_recv(tc, env, obj, minfo.decl.params[0], ty_at(minfo.param_tys, 0), eff_recv, key, method_name, args.length(), recv_alt)
           }
-          let facts = alias_facts(env, minfo.decl)
-          alias_record_receiver(env, facts, obj, recv_pre)
           let use_named = fn_need_named_resolution(minfo.last_named_or_default_idx >= 1, args)
           if !use_named && minfo.decl.type_params.length() == 0 && sargs.length() == 0 {
             let want_args = if minfo.param_tys.length() > 0 {
@@ -10499,14 +10365,13 @@ fn check_method_call(
               let has_p = p_idx < minfo.param_tys.length()
               let exp_p : Option[Ty] = if has_p { Some(minfo.param_tys[p_idx]) } else { None }
               let arg_exp = into_adjust_arg_expected(tc, env, args[i], exp_p, p_is_into)
-              let aty = check_alias_call_arg(
+              let aty = check_call_arg(
                 tc,
                 env,
                 param_at(minfo.decl.params, p_idx),
                 args[i],
                 arg_exp,
                 key,
-                facts, p_idx,
                 formal=ty_at(minfo.param_tys, p_idx),
               )
               if has_p {
@@ -10564,13 +10429,9 @@ fn check_method_call(
               tc_mark_never_call(tc, sp)
             }
             let mtarget = tc_qualify_local_name(tc, sname) + "::" + method_name
-            check_resolved_mut_call(tc, env, minfo, args, args, tc.empty_ty_map, sp, recv=Some(obj), facts=facts)
-            tc_check_verify_callee(tc, env, minfo.decl, mtarget, sp)
-            if env.in_verify || tc.record_analyze || env.record_pir_tys {
+            check_resolved_mut_call(tc, minfo.decl.params, minfo.param_tys, args, minfo.decl.name, recv=Some(obj))
+            if tc.record_analyze || env.record_pir_tys {
               tc_set_call_target(tc, sp, mtarget)
-            }
-            if env.in_verify {
-              tc_record_arg_order(tc, env, sp, false, [], args.length())
             }
             if ty_has_unresolved(recv_ty) && minfo.param_tys.length() > 0 {
               let refined_recv = minfo.param_tys[0]
@@ -10888,14 +10749,13 @@ fn check_method_call(
               }
               let saved_def_scope = tc_enter_default_arg_scope(tc, is_def, minfo.is_imported, arg_env)
               if retry is Some(_) { tc.closure_retry_depth = tc.closure_retry_depth + 1 }
-              let mut aty = check_alias_call_arg(
+              let mut aty = check_call_arg(
                 tc,
                 arg_env,
                 param_at(minfo.decl.params, p_idx),
                 resolved_args[i],
                 arg_exp,
                 key,
-                facts, p_idx,
                 formal=ty_at(minfo.param_tys, p_idx),
               )
               if retry is Some(_) { tc.closure_retry_depth = tc.closure_retry_depth - 1 }
@@ -11120,8 +10980,7 @@ fn check_method_call(
             tc_mark_never_call(tc, sp)
           }
           let mtarget = tc_qualify_local_name(tc, sname) + "::" + method_name
-          check_resolved_mut_call(tc, env, minfo, args, resolved_args, subst, sp, raw_indices=raw_indices, recv=Some(obj), facts=facts)
-          tc_check_verify_callee(tc, env, minfo.decl, mtarget, sp)
+          check_resolved_mut_call(tc, minfo.decl.params, minfo.param_tys, args, minfo.decl.name, subst=Some(subst), raw_indices=raw_indices, recv=Some(obj))
           tc_record_call(tc, env, sp, mtarget, minfo.decl.type_params, subst)
           tc_record_arg_order(tc, env, sp, use_named, raw_indices, resolved_args.length())
           if use_named {
@@ -11334,7 +11193,7 @@ fn check_method_call(
             let alt = if balt != "" && bparams[0].label_kind == 0 { balt + "::" + method_name } else { "" }
             check_move_recv(tc, env, obj, bparams[0], recv_ty, recv_ty, p.bound + "::" + method_name, method_name, args.length(), alt)
           }
-          return check_bound_call(tc, env, tp, p, args, sp, "EMethodCall", 1, recv=Some(obj), recv_pre=recv_pre)
+          return check_bound_call(tc, env, tp, p, args, sp, "EMethodCall", 1, recv=Some(obj))
         }
         None => ()
       }
@@ -11363,7 +11222,7 @@ fn check_method_call(
         }
         None => ()
       }
-      return check_impl_call(tc, env, p, method_name, args, sp, "EMethodCall", 1, recv=Some(obj), recv_pre=recv_pre)
+      return check_impl_call(tc, env, p, method_name, args, sp, "EMethodCall", 1, recv=Some(obj))
     }
     None => ()
   }

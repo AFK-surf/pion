@@ -3,9 +3,9 @@ Proofs over the extracted capability table (`tests/lean/captable`): the
 `count` invariant, frame lemmas, monotonicity of `mint` and completeness of
 `revoke_badge`.
 -/
-import Captable.Funs
+import Models.Captable
 import PionProofs.Common
-open Aeneas Aeneas.Std Result Pion WP
+open Aeneas Aeneas.Std Result Pion «WP»
 
 set_option maxRecDepth 10000
 

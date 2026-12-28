@@ -8,23 +8,18 @@ set -eu
 #
 # The fingerprint is one SHA-256 over, by stable relative path and content:
 #   - every file `pionc extract-lean` really writes for the packages of
-#     tests/lean/extract-pkgs.txt (extracted here into a temporary directory,
-#     as test-lean.sh extracts them), so a change of the extractor or of a
-#     #verify package such as tools/qbe_tv that changes the extracted Lean
-#     changes it, and what tests/lean/heap/extract.sh writes with `--heap`;
+#     tests/lean/extract-pkgs.txt (extracted here into a temporary directory by
+#     tests/lean/heap/extract.sh, as test-lean.sh does), so a change of the
+#     extractor or of a package such as tools/qbe_tv that changes the extracted
+#     Lean changes it;
 #   - lean/PionLean.lean, lean/PionLean/**, lean/lakefile.lean,
 #     lean/lean-toolchain, lean/lake-manifest.json;
-#   - tests/lean/**/*.lean and tests/lean/extract-pkgs.txt;
-#   - native differential runners and negative extraction packages
-#     (pion.toml and src/** under tests/lean/diff/native_runner,
-#     tests/lean/pr3_soundness/native_runner,
-#     tests/lean/pr3_soundness/neg_sb_write_char,
-#     tests/lean/pr3_soundness/neg_raw_byte) and the borrow certificate
-#     case generator tests/lean/borrow_cert/gen_cases.py with its templates
-#     native_cases.pion.in and Eval.lean.in;
-#   - the scripts of tests/lean/heap;
-#   - tests/soundness/verify/** (the base kernels and Spec.lean of the Lean
-#     tier), tests/soundness/run_mutations.sh and tests/soundness/mutations.py;
+#   - tests/lean/**/*.lean, tests/lean/extract-pkgs.txt and the scripts of
+#     tests/lean/heap;
+#   - the borrow certificate case generator tests/lean/borrow_cert/gen_cases.py
+#     with its template native_cases.pion.in;
+#   - tests/soundness/lean/** (the base kernels and Spec.lean),
+#     tests/soundness/run_mutations.sh and tests/soundness/mutations.py;
 #   - scripts/test-lean.sh (its AENEAS_REV pins the Aeneas library).
 #
 #   --check   (default, CI) require a matching fingerprint and status verified;
@@ -45,14 +40,6 @@ LOCK="$ROOT_DIR/tests/lean/inputs.lock"
 GEN=$(mktemp -d)
 trap 'rm -rf "$GEN" "$GEN.log"' EXIT INT TERM
 
-while IFS= read -r pkg; do
-  case "$pkg" in ''|'#'*) continue ;; esac
-  if ! OUT=$("$PIONC" extract-lean --json --out "$GEN" "$ROOT_DIR/$pkg" 2>&1); then
-    printf '%s\n' "$OUT" >&2
-    echo "FAIL: pionc extract-lean $pkg" >&2
-    exit 1
-  fi
-done < "$ROOT_DIR/tests/lean/extract-pkgs.txt"
 sh "$ROOT_DIR/tests/lean/heap/extract.sh" "$PIONC" "$GEN/heap" > "$GEN.log" 2>&1 || { cat "$GEN.log" >&2; exit 1; }
 
 python3 -SI - "$ROOT_DIR" "$GEN" "$LOCK" "$MODE" <<'PYEOF'
@@ -87,25 +74,12 @@ for sub, keep in (("lean/PionLean.lean", every), ("lean/PionLean", every),
                   ("lean/lakefile.lean", every), ("lean/lean-toolchain", every),
                   ("lean/lake-manifest.json", every), ("tests/lean", lean),
                   ("tests/lean/extract-pkgs.txt", every), ("scripts/test-lean.sh", every),
-                  ("tests/lean/diff/native_runner",
-                   lambda rel: rel == "tests/lean/diff/native_runner/pion.toml"
-                   or rel.startswith("tests/lean/diff/native_runner/src/")),
-                  ("tests/lean/pr3_soundness/native_runner",
-                   lambda rel: rel == "tests/lean/pr3_soundness/native_runner/pion.toml"
-                   or rel.startswith("tests/lean/pr3_soundness/native_runner/src/")),
-                  ("tests/lean/pr3_soundness/neg_sb_write_char",
-                   lambda rel: rel == "tests/lean/pr3_soundness/neg_sb_write_char/pion.toml"
-                   or rel.startswith("tests/lean/pr3_soundness/neg_sb_write_char/src/")),
-                  ("tests/lean/pr3_soundness/neg_raw_byte",
-                   lambda rel: rel == "tests/lean/pr3_soundness/neg_raw_byte/pion.toml"
-                   or rel.startswith("tests/lean/pr3_soundness/neg_raw_byte/src/")),
                   ("tests/lean/borrow_cert/gen_cases.py", every),
                   ("tests/lean/borrow_cert/native_cases.pion.in", every),
-                  ("tests/lean/borrow_cert/Eval.lean.in", every),
                   ("tests/lean/heap", lambda rel: rel.endswith((".py", ".sh"))),
                   ("tests/soundness/run_mutations.sh", every),
                   ("tests/soundness/mutations.py", every),
-                  ("tests/soundness/verify", every)):
+                  ("tests/soundness/lean", every)):
     found = walk(root, sub, keep)
     if not found:
         sys.exit("FAIL: Lean input %s missing" % sub)

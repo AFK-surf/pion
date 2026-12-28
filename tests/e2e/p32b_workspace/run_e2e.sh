@@ -1506,8 +1506,8 @@ ei2 = [i for i, f in enumerate(files_bb) if "flt_slot_ext" in f]
 assert len(bi2) == 1 and len(ei2) == 1 and ei2[0] < bi2[0], f"expected fext before fbase (reached via fbb): {files_bb}"
 PY
 
-# 6h. Cross-package default-arg diagnostics (`#verify` calling `#verify_opaque`
-# fn with default arg calling unverified fn) must preserve real source file/line/col
+# 6h. Cross-package default-arg diagnostics (`#no_io` calling a fn whose
+# default arg reads a file) must preserve real source file/line/col
 # identically across cold/warm caches and --jobs 1 vs --jobs 4 (never `.pionstub`).
 VDEF_WS="$TMP_DIR/vdef_ws"
 mkdir -p "$VDEF_WS/base/src" "$VDEF_WS/c1/src" "$VDEF_WS/c2/src"
@@ -1525,8 +1525,7 @@ pub fn plain() -> Int {
   1
 }
 
-#verify_opaque
-pub fn pick(x : Int = plain()) -> Int {
+pub fn pick(x : Bool = fs_mmap_ro("/x").is_ok()) -> Bool {
   x
 }
 EOF
@@ -1541,8 +1540,8 @@ EOF
 wf > "$VDEF_WS/c1/src/lib.pion" <<'EOF'
 import "vdbase"
 
-#verify
-pub fn use1() -> Int {
+#no_io
+pub fn use1() -> Bool {
   vdbase::pick()
 }
 EOF
@@ -1557,8 +1556,8 @@ EOF
 wf > "$VDEF_WS/c2/src/lib.pion" <<'EOF'
 import "vdbase"
 
-#verify
-pub fn use2() -> Int {
+#no_io
+pub fn use2() -> Bool {
   vdbase::pick()
 }
 EOF
@@ -1574,7 +1573,7 @@ VD_WARM_J4="$(PION_CACHE_DIR="$TMP_DIR/pc_vd_j4" "$PIONC" check --jobs 4 --json 
 VD_WARM_J4_RC=$?
 set -e
 if [ "$VD_COLD_J1_RC" -eq 0 ] || [ "$VD_COLD_J4_RC" -eq 0 ] || [ "$VD_WARM_J1_RC" -eq 0 ] || [ "$VD_WARM_J4_RC" -eq 0 ]; then
-  echo "FAIL: cross-pkg default-arg verify check should fail" >&2
+  echo "FAIL: cross-pkg default-arg check should fail" >&2
   exit 1
 fi
 if [ "$VD_COLD_J1" != "$VD_COLD_J4" ] || [ "$VD_COLD_J1" != "$VD_WARM_J1" ] || [ "$VD_COLD_J1" != "$VD_WARM_J4" ]; then
@@ -1592,10 +1591,10 @@ assert d["ok"] is False, d
 diags = d["diagnostics"]
 assert len(diags) == 2, diags
 for diag in diags:
-    assert diag["code"] == "E_VERIFY_UNVERIFIED_CALLEE", diag
+    assert diag["code"] == "E_NO_IO_VIOLATION", diag
     assert not diag["file"].endswith(".pionstub"), f"leaked stub path: {diag}"
     assert diag["file"].endswith("lib.pion") and ("/base/" in diag["file"] or "\\base\\" in diag["file"]), diag
-    assert diag["line"] == 6 and diag["col"] == 28, f"expected base/src/lib.pion:6:28, got {diag}"
+    assert diag["line"] == 5 and diag["col"] == 34, f"expected base/src/lib.pion:5:34, got {diag}"
 PY
 
 # 6i. Deep serial-chain + side-branch + tiny-leaf fan-out + DAG-width boundary

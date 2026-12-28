@@ -4526,18 +4526,16 @@ fn p35_count(hay : String, needle : String) -> Int {
 }
 
 ///|
-test "p35a: mut params / #verify parse, fmt, pionsig and stub round-trip" {
+test "p35a: mut params parse, fmt, pionsig and stub round-trip" {
   let src =
     #|pub struct S {
     #|  mut x : Int
     #|}
     #|
-    #|#verify
     #|pub fn bump(mut x : Int, by : Int) -> Unit {
     #|  x = x + by
     #|}
     #|
-    #|#verify_opaque
     #|pub fn S::reset(mut self : S) -> Unit {
     #|  self = S::{ x: 0 }
     #|}
@@ -4560,15 +4558,14 @@ test "p35a: mut params / #verify parse, fmt, pionsig and stub round-trip" {
     #|
   let fmted = format_source(src)
   assert(format_source(fmted) == fmted, "fmt idempotent")
-  assert(str_contains(fmted, "#verify\npub fn bump(mut x : Int, by : Int) -> Unit {"), "fmt keeps #verify + mut param")
+  assert(str_contains(fmted, "pub fn bump(mut x : Int, by : Int) -> Unit {"), "fmt keeps the mut param")
   assert(str_contains(fmted, "  bump(mut v, b)\n"), "fmt keeps mut argument")
   let cr = p35_check(src)
   assert(cr.diagnostics.length() == 0, "p35 sig source checks: " + check_result_to_json(cr.diagnostics))
   let sig = cli_emit_sig("p35", ["p35.pion"], [src])
-  assert(str_contains(sig, "#verify fn bump(mut x: Int, by: Int) -> Unit"), "sig: #verify + mut param")
-  assert(str_contains(sig, "#verify_opaque fn S::reset(mut self: S) -> Unit"), "sig: #verify_opaque method")
+  assert(str_contains(sig, "\nfn bump(mut x: Int, by: Int) -> Unit"), "sig: mut param")
+  assert(str_contains(sig, "\nfn S::reset(mut self: S) -> Unit"), "sig: mut self")
   assert(str_contains(sig, "fn plain(a: Int, b: Int) -> Int"), "sig: plain fn unchanged")
-  assert(!str_contains(sig, "#verify fn plain"), "sig: no marker on plain fn")
   assert(str_contains(sig, "tick(mut self: Self) -> Unit"), "sig: trait mut self")
   match parse_pionsig(sig) {
     Ok(parsed) => {
@@ -4581,15 +4578,15 @@ test "p35a: mut params / #verify parse, fmt, pionsig and stub round-trip" {
         }
         i = i + 1
       }
-      assert(saw_bump, "parse_pionsig names `#verify fn bump`")
+      assert(saw_bump, "parse_pionsig names `fn bump`")
     }
     Err(e) => abort("parse_pionsig failed: " + e)
   }
-  // Signatures without `mut` / `#verify` stay byte-identical to the pre-P35 format.
+  // Signatures without `mut` stay byte-identical to the pre-P35 format.
   let legacy = cli_emit_sig("old", ["old.pion"], ["pub fn add(a : Int, b~ : Int = 1) -> Int { a + b }\n"])
   assert(legacy == "pionsig v1\npkg old\nfn add(a: Int, b~: Int = 1) -> Int\n", "legacy sig bytes: " + legacy)
   let stub = emit_pion_stub(cr.pkg)
-  assert(str_contains(stub, "#verify\npub fn bump(mut x : Int, by : Int) -> Unit { panic() }"), "stub: #verify fn")
+  assert(str_contains(stub, "pub fn bump(mut x : Int, by : Int) -> Unit { panic() }"), "stub: mut param")
   assert(str_contains(stub, "  fn tick(mut self : S) -> Unit { panic() }"), "stub: impl mut self")
   let spr = parse_source("p35.pionstub", stub)
   assert(spr.diagnostics.length() == 0, "stub re-parses")
@@ -4600,10 +4597,7 @@ test "p35a: mut params / #verify parse, fmt, pionsig and stub round-trip" {
       DFn(fd) =>
         if fd.name == "bump" {
           found = true
-          assert(fd.is_verify && !fd.is_verify_opaque, "stub keeps #verify")
           assert(fd.params[0].is_mut && !fd.params[1].is_mut, "stub keeps mut flags")
-        } else if fd.name == "reset" {
-          assert(fd.is_verify_opaque && !fd.is_verify, "stub keeps #verify_opaque")
         }
       _ => ()
     }
@@ -4702,116 +4696,7 @@ test "p35a: mut arguments in ordinary code" {
 }
 
 ///|
-test "p35a: E_VERIFY_UNSUPPORTED" {
-  let body =
-    #|fn f(x : Float, w : World, p : Ptr, a : AtomicInt) -> Int {
-    #|  0
-    #|}
-  assert(p35_count(p35_json(body), "E_VERIFY_UNSUPPORTED") == 0, "no #verify: not checked")
-  let j = p35_json("#verify\n" + body)
-  assert(p35_count(j, "E_VERIFY_UNSUPPORTED") == 4, "4 forbidden types: " + j)
-  let dynj = p35_json(
-    "trait D {\n  d(self : Self) -> Int\n}\n#verify\nfn g(x : dyn D) -> Int {\n  0\n}\n",
-  )
-  assert(str_contains(dynj, "type `dyn D` is not supported"), "dyn Trait: " + dynj)
-}
-
-///|
-test "p35a: E_VERIFY_MOVE with branch merge, copy() ok" {
-  let body =
-    #|fn f(c : Bool) -> Int {
-    #|  let a = [1, 2]
-    #|  if c {
-    #|    let b = a
-    #|    let _ = b
-    #|  }
-    #|  a.length()
-    #|}
-    #|fn g(c : Bool) -> Int {
-    #|  let a = [1, 2]
-    #|  let b = match c {
-    #|    true => a
-    #|    false => [3]
-    #|  }
-    #|  a.length() + b.length()
-    #|}
-  assert(p35_count(p35_json(body), "E_VERIFY_MOVE") == 0, "no #verify: not checked")
-  let vj = p35_json("#verify\n" + body)
-  assert(p35_count(vj, "E_VERIFY_MOVE") == 1, "if-branch move merges: " + vj)
-  let vj2 = p35_json(
-    "#verify\nfn g(c : Bool) -> Int {\n  let a = [1, 2]\n  let b = match c {\n    true => a\n    false => [3]\n  }\n  a.length() + b.length()\n}\n",
-  )
-  assert(p35_count(vj2, "E_VERIFY_MOVE") == 1, "match-arm move merges: " + vj2)
-  let ok =
-    #|#verify
-    #|fn h() -> Int {
-    #|  let mut a = [1, 2]
-    #|  let b = a.copy()
-    #|  let c = a
-    #|  a = [5]
-    #|  a.length() + b.length() + c.length()
-    #|}
-  let okj = p35_json(ok)
-  assert(okj == "{\"ok\":true,\"diagnostics\":[]}", "copy + reassign restore: " + okj)
-  let lp =
-    #|#verify
-    #|fn k(n : Int) -> Int {
-    #|  let a = [1]
-    #|  let mut i = 0
-    #|  let mut t = 0
-    #|  while i < n {
-    #|    let b = a
-    #|    t = t + b.length()
-    #|    i = i + 1
-    #|  }
-    #|  t
-    #|}
-  assert(p35_count(p35_json(lp), "E_VERIFY_MOVE") == 1, "move in loop body is caught")
-}
-
-///|
-test "p35a: E_VERIFY_BORROW_ESCAPE / E_VERIFY_MUT_ESCAPE" {
-  let body =
-    #|struct Box {
-    #|  items : Array[Int]
-    #|}
-    #|fn f(a : Array[Int]) -> Array[Int] {
-    #|  a
-    #|}
-    #|fn g(a : Array[Int]) -> Box {
-    #|  Box::{ items: a }
-    #|}
-    #|fn h(a : Array[Int]) -> Unit {
-    #|  a[0] = 1
-    #|  a.push(2)
-    #|}
-    #|fn ok(a : Array[Int]) -> Int {
-    #|  let c = a.copy()
-    #|  a[0] + a.length() + c.length() + f2(a)
-    #|}
-    #|fn f2(a : Array[Int]) -> Int {
-    #|  a.length()
-    #|}
-  let plain = p35_json(body)
-  assert(p35_count(plain, "E_VERIFY_") == 0, "no #verify: not checked")
-  let vbody =
-    "struct Box {\n  items : Array[Int]\n}\n" +
-    "#verify\nfn f(a : Array[Int]) -> Array[Int] {\n  a\n}\n" +
-    "#verify\nfn g(a : Array[Int]) -> Box {\n  Box::{ items: a }\n}\n" +
-    "#verify\nfn h(a : Array[Int]) -> Unit {\n  a[0] = 1\n  a.push(2)\n}\n" +
-    "#verify\nfn ok(a : Array[Int]) -> Int {\n  let c = a.copy()\n  a[0] + a.length() + c.length() + f2(a)\n}\n" +
-    "#verify\nfn f2(a : Array[Int]) -> Int {\n  a.length()\n}\n" +
-    "#verify\nfn m1(mut a : Array[Int]) -> Array[Int] {\n  a\n}\n" +
-    "#verify\nfn m2(mut a : Array[Int]) -> Box {\n  a.push(1)\n  Box::{ items: a }\n}\n" +
-    "#verify\nfn m3(mut a : Array[Int]) -> Int {\n  let b = a.copy()\n  a.push(1)\n  a = [1]\n  b.length()\n}\n"
-  let vj = p35_json(vbody)
-  assert(p35_count(vj, "E_VERIFY_BORROW_ESCAPE") == 4, "return/store/write/push on borrowed: " + vj)
-  assert(p35_count(vj, "E_VERIFY_MUT_ESCAPE") == 2, "return/store of mut param: " + vj)
-  assert(p35_count(vj, "\"code\"") == 6, "nothing else: " + vj)
-}
-
-///|
-test "p35a: E_VERIFY_ALIASING and disjoint fields" {
+test "p35a: E_MUT_ALIASING and disjoint fields" {
   let src =
     #|struct S {
     #|  mut x : Int
@@ -4841,70 +4726,20 @@ test "p35a: E_VERIFY_ALIASING and disjoint fields" {
     #|  two(mut s.x, mut s.y)
     #|}
   let j = p35_json(src)
-  assert(p35_count(j, "E_VERIFY_ALIASING") == 5, "5 overlapping calls: " + j)
+  assert(p35_count(j, "E_MUT_ALIASING") == 5, "5 overlapping calls: " + j)
   assert(p35_count(j, "\"code\"") == 5, "disjoint s.x / s.y accepted: " + j)
 }
 
 ///|
-test "p35a: E_VERIFY_CLOSURE_CAPTURE" {
-  let body =
-    #|fn f() -> Int {
-    #|  let mut n = 1
-    #|  let g = fn() -> Int { n }
-    #|  let a = [1]
-    #|  let h = fn() -> Int { a.length() }
-    #|  let k = 3
-    #|  let ok = fn(x : Int) -> Int { k + x }
-    #|  g() + h() + ok(1)
-    #|}
-  assert(p35_count(p35_json(body), "E_VERIFY_") == 0, "no #verify: not checked")
-  let vj = p35_json("#verify\n" + body)
-  assert(p35_count(vj, "E_VERIFY_CLOSURE_CAPTURE") == 2, "let mut + Unique captures: " + vj)
-  assert(p35_count(vj, "\"code\"") == 2, "Copy capture accepted: " + vj)
-}
-
-///|
-test "p35a: E_VERIFY_UNVERIFIED_CALLEE, opaque/extern/builtin ok, normal -> verify ok" {
-  let src =
-    #|extern "C" fn labs(x : Int) -> Int
-    #|fn plain(x : Int) -> Int {
-    #|  x
-    #|}
-    #|#verify_opaque
-    #|fn trusted(x : Int) -> Int {
-    #|  plain(x)
-    #|}
-    #|#verify
-    #|fn v(x : Int) -> Int {
-    #|  x
-    #|}
-    #|#verify
-    #|fn f(x : Int) -> Int {
-    #|  plain(x) + trusted(x) + v(x) + labs(x) + [x].length()
-    #|}
-    #|fn normal() -> Int {
-    #|  v(1) + f(2)
-    #|}
-    #|struct P {
-    #|  mut a : Int
-    #|}
-    #|fn P::get(self : P) -> Int {
-    #|  self.a
-    #|}
-    #|#verify impl Show for P {
-    #|  fn show(self : P) -> Int {
-    #|    self.get()
-    #|  }
-    #|}
-    #|trait Show {
-    #|  show(self : Self) -> Int
-    #|}
-    #|#![allow_unsafe]
-  let j = p35_json(src)
-  assert(p35_count(j, "E_VERIFY_UNVERIFIED_CALLEE") == 2, "plain fn + plain method: " + j)
-  assert(str_contains(j, "calls unverified function `p35::plain`"), "target name")
-  assert(str_contains(j, "calls unverified function `p35::P::get`"), "method target via #verify impl")
-  assert(p35_count(j, "\"code\"") == 2, "opaque / extern / builtin / normal->verify accepted: " + j)
+test "p35a: a number beside its own `mut` place is a copy" {
+  for t in ["Int", "Int64", "UInt", "Double", "Float", "Bool", "String"] {
+    let j = p35_json(
+      "fn f(mut a : " + t + ", b : " + t + ") -> Unit {\n  a = b\n}\n" +
+      "fn g[T](mut a : T, b : T) -> Unit {\n  a = b\n}\n" +
+      "fn run(x : " + t + ") -> " + t + " {\n  let mut n = x\n  f(mut n, n)\n  g(mut n, n)\n  n\n}\n",
+    )
+    assert(p35_count(j, "\"code\"") == 0, t + ": " + j)
+  }
 }
 
 ///|
@@ -4913,65 +4748,57 @@ test "p35a: ResolvedInfo side tables" {
     #|fn id[T](x : T) -> T {
     #|  x
     #|}
-    #|#verify_opaque
     #|fn opt(a : Int, b~ : Int = 5, c? : Int) -> Int {
     #|  a + b
     #|}
-    #|#verify
     #|fn f(xs : Array[Int]) -> Int {
     #|  let n = xs.length()
     #|  let y = opt(1, c=2)
     #|  n + y
     #|}
-    #|#verify
     #|fn g(s : String) -> Int {
     #|  idv(s, 1)
     #|}
-    #|#verify
     #|fn idv[T](x : T, y : Int) -> Int {
     #|  y
     #|}
   let cr = p35_check(src)
   assert(cr.diagnostics.length() == 0, "side table source checks: " + check_result_to_json(cr.diagnostics))
   let tc = cr.tc
-  // `xs.length()` at line 10: method-call span is the `.` (col 14).
-  match tc_call_target_get(tc, span_new("p35.pion", 10, 13)) {
+  // `xs.length()` at line 8: method-call span is the `.` (col 14).
+  match tc_call_target_get(tc, span_new("p35.pion", 8, 13)) {
     Some(t) => assert(t == "builtin::Array::length", "builtin target: " + t)
     None => abort("missing call_targets for xs.length()")
   }
-  match tc_expr_ty_get(tc, span_new("p35.pion", 10, 11)) {
+  match tc_expr_ty_get(tc, span_new("p35.pion", 8, 11)) {
     Some(t) => assert(ty_to_string(t) == "Array[Int]", "expr_tys xs: " + ty_to_string(t))
     None => abort("missing expr_tys for xs")
   }
-  match tc_call_target_get(tc, span_new("p35.pion", 11, 14)) {
+  match tc_call_target_get(tc, span_new("p35.pion", 9, 14)) {
     Some(t) => assert(t == "p35::opt", "user fn target: " + t)
     None => abort("missing call_targets for opt(...)")
   }
-  match tc_call_arg_order_get(tc, span_new("p35.pion", 11, 14)) {
+  match tc_call_arg_order_get(tc, span_new("p35.pion", 9, 14)) {
     Some(o) => {
       assert(o.length() == 3, "3 resolved slots")
       assert(o[0] == 0 && o[1] == -1 && o[2] == 1, "named/default order")
     }
     None => abort("missing call_arg_order")
   }
-  match tc_expr_ty_get(tc, span_new("p35.pion", 12, 5)) {
+  match tc_expr_ty_get(tc, span_new("p35.pion", 10, 5)) {
     Some(t) => assert(ty_to_string(t) == "Int", "expr_tys n + y")
     None => abort("missing expr_tys for n + y")
   }
-  match tc_call_arg_order_get(tc, span_new("p35.pion", 16, 6)) {
-    Some(o) => assert_true(o.length() == 2 && o[0] == 0 && o[1] == 1, "verified positional order")
-    None => abort("missing verified positional order")
-  }
-  match tc_call_type_args_get(tc, span_new("p35.pion", 16, 6)) {
+  match tc_call_type_args_get(tc, span_new("p35.pion", 13, 6)) {
     Some(ts) => assert(ts.length() == 1 && ty_to_string(ts[0]) == "String", "type args of idv")
     None => abort("missing call_type_args for idv(s)")
   }
-  // Non-`#verify` functions record nothing when PIR is disabled (zero cost for ordinary code).
+  // Nothing is recorded when PIR is disabled.
   let prev_pir = qbe_pir_is_enabled()
   qbe_set_pir_enabled(false)
   let cr_nopir = p35_check(src)
   qbe_set_pir_enabled(prev_pir)
-  assert(!tc_expr_ty_contains(cr_nopir.tc, span_new("p35.pion", 2, 3)), "no expr_tys outside #verify when PIR off")
+  assert(!tc_expr_ty_contains(cr_nopir.tc, span_new("p35.pion", 2, 3)), "no expr_tys when PIR off")
 }
 
 ///|
@@ -4995,15 +4822,12 @@ test "PIR: positional calls use implicit slots, named defaults keep a map" {
 test "p35a: call_arg_order preserves raw_idx when two args share a span" {
   let src =
     #|struct Box { n : Int }
-    #|#verify_opaque
     #|fn take3(a : Int, b? : Int, c? : Int) -> Int {
     #|  a
     #|}
-    #|#verify_opaque
     #|fn Box::take3(self : Box, a : Int, b? : Int, c? : Int) -> Int {
     #|  self.n + a
     #|}
-    #|#verify
     #|fn caller(bx : Box, x : Int, y : Int) -> Int {
     #|  0
     #|}
@@ -5100,39 +4924,6 @@ test "p35a: call_arg_order preserves raw_idx when two args share a span" {
 }
 
 ///|
-test "p35a: [verify] enabled = true and #![verify]" {
-  let toml = "[package]\nname = \"v\"\n\n[verify]\nenabled = true\n"
-  match parse_pion_toml(toml) {
-    Ok(m) => assert(m.verify_enabled, "[verify] enabled = true")
-    Err(e) => abort("manifest: " + e)
-  }
-  match parse_pion_toml("[package]\nname = \"v\"\n") {
-    Ok(m) => assert(!m.verify_enabled, "default off")
-    Err(e) => abort("manifest: " + e)
-  }
-  match parse_pion_toml("[package]\nname = \"v\"\n[verify]\nstrict = true\n") {
-    Ok(_) => abort("unknown [verify] key must fail")
-    Err(e) => assert(str_contains(e, "line 4") && str_contains(e, "unknown key `strict` in [verify]"), e)
-  }
-  let srcs = manifest_apply_verify(["fn a() -> Int {\n  1\n}\n#verify_opaque\nfn b() -> Int {\n  2\n}\n"], true)
-  assert(manifest_apply_verify(["x"], false)[0] == "x", "disabled: sources unchanged")
-  let pr = parse_source("v.pion", srcs[0])
-  assert(pr.diagnostics.length() == 0, "#![verify] parses")
-  match pr.file.decls[0] {
-    DFn(fd) => assert(fd.is_verify, "package switch marks fn #verify")
-    _ => abort("decl 0")
-  }
-  match pr.file.decls[1] {
-    DFn(fd) => assert(!fd.is_verify && fd.is_verify_opaque, "#verify_opaque wins")
-    _ => abort("decl 1")
-  }
-  let j = p35_json("fn plain() -> Int {\n  1\n}\nfn f() -> Int {\n  plain()\n}\n\n#![verify]\n")
-  assert(p35_count(j, "E_VERIFY_UNVERIFIED_CALLEE") == 0, "all fns verified: calls are fine: " + j)
-  let j2 = p35_json("fn f(x : Float) -> Int {\n  0\n}\n\n#![verify]\n")
-  assert(p35_count(j2, "E_VERIFY_UNSUPPORTED") == 1, "rules apply under #![verify]: " + j2)
-}
-
-///|
 fn pnio_all_no_io(diags : Array[Diagnostic], json : String) -> Unit {
   let mut i = 0
   while i < diags.length() {
@@ -5145,7 +4936,7 @@ fn pnio_all_no_io(diags : Array[Diagnostic], json : String) -> Unit {
 ///|
 test "pnio_a: [no_io] / [render_thread] enabled = true manifest switch" {
   match parse_pion_toml("[package]\nname = \"ui\"\n\n[no_io]\nenabled = true\n") {
-    Ok(m) => assert(m.no_io_enabled && !m.verify_enabled, "[no_io] enabled = true")
+    Ok(m) => assert(m.no_io_enabled && m.name == "ui", "[no_io] enabled = true")
     Err(e) => abort("manifest: " + e)
   }
   match parse_pion_toml("[package]\nname = \"ui\"\n[render_thread]\nenabled = true\n") {
@@ -5172,9 +4963,12 @@ test "pnio_a: [no_io] / [render_thread] enabled = true manifest switch" {
     Ok(_) => abort("non-bool [no_io] value must fail")
     Err(e) => assert(str_contains(e, "line 4") && str_contains(e, "`enabled` in [no_io] must be `true` or `false`"), e)
   }
-  match parse_pion_toml("[package]\nname = \"ui\"\n[verify]\nenabled = true\n[no_io]\nenabled = true\n") {
-    Ok(m) => assert(m.no_io_enabled && m.verify_enabled, "both switches")
-    Err(e) => abort("manifest: " + e)
+  // `[verify]` is gone, whatever it says: every function is translated.
+  for body in ["enabled = true\n", "enabled = false\n", "strict = true\n", ""] {
+    match parse_pion_toml("[package]\nname = \"ui\"\n[verify]\n" + body) {
+      Ok(_) => abort("[verify] must fail")
+      Err(e) => assert(str_contains(e, "line 3") && str_contains(e, "[verify] was removed"), e)
+    }
   }
   assert(manifest_apply_no_io(["x"], false)[0] == "x", "disabled: sources unchanged")
   let applied = manifest_apply_no_io(["a", "b"], true)
@@ -5189,15 +4983,6 @@ test "pnio_a: [no_io] / [render_thread] enabled = true manifest switch" {
   // Off: the same body passes the no-IO rule (only the missing capability).
   let (_, json_off, _) = check_one(manifest_apply_no_io([body], false)[0])
   assert(p35_count(json_off, "E_NO_IO_VIOLATION") == 0, json_off)
-  // Stacked after `#![verify]` (the driver's order): both apply.
-  let both = manifest_apply_no_io(manifest_apply_verify(["fn f(x : Int) -> Int {\n  x + 1\n}\n"], true), true)[0]
-  assert(both == "fn f(x : Int) -> Int {\n  x + 1\n}\n\n#![verify]\n\n#![no_io]\n", both)
-  let pr = parse_source("ui.pion", both)
-  assert(pr.diagnostics.length() == 0, "#![verify] + #![no_io] parse")
-  match pr.file.decls[0] {
-    DFn(fd) => assert(fd.is_verify && fd.no_io, "both file-level marks applied")
-    _ => abort("decl 0")
-  }
 }
 
 ///|
@@ -5458,11 +5243,10 @@ test "pnio_c: #![no_io] covers let / bodied extern, wrapped World, impl-block mi
   let (ok3, json3, _) = check_one(ok_src)
   assert_true(ok3, json3)
 
-  // `#![no_io]` / `#![verify]` inside an `impl` block is a parse error, not a no-op.
+  // `#![no_io]` inside an `impl` block is a parse error, not a no-op.
   let impl_srcs = [
     "struct S {\n  v : Int\n}\ntrait G {\n  g(self : Self) -> Int\n}\nimpl G for S {\n  #![no_io]\n  fn g(self : S) -> Int {\n    self.v\n  }\n}\n",
     "struct S {\n  v : Int\n}\ntrait G {\n  g(self : Self) -> Int\n}\nimpl G for S {\n  #![render_thread]\n  fn g(self : S) -> Int {\n    self.v\n  }\n}\n",
-    "struct S {\n  v : Int\n}\ntrait G {\n  g(self : Self) -> Int\n}\nimpl G for S {\n  #![verify]\n  fn g(self : S) -> Int {\n    self.v\n  }\n}\n",
   ]
   let mut ii = 0
   while ii < impl_srcs.length() {
@@ -5493,206 +5277,6 @@ test "pnio_c: #![no_io] covers let / bodied extern, wrapped World, impl-block mi
     Ok(m) => assert(m.no_io_enabled && m.is_workspace, "hybrid root keeps its own switch")
     Err(e) => abort("hybrid root: " + e)
   }
-}
-
-///|
-test "p68a: #verify StringBuilder, Map and Double bit-pattern rules" {
-  let ok_src =
-    #|#verify
-    #|fn ok_sb(mut sb : StringBuilder) -> String {
-    #|  sb.write_string("hi")
-    #|  sb.write_byte(b'!')
-    #|  sb.write_substring("abcdef", 1, 4)
-    #|  let _n = sb.length()
-    #|  sb.to_string()
-    #|}
-    #|#verify
-    #|fn ok_map(mut m : Map[String, Int]) -> Int {
-    #|  m.set("a", 1)
-    #|  let has = m.contains("a")
-    #|  let v = match m.get("a") { Some(x) => x; None => 0 }
-    #|  m.remove("a")
-    #|  if has { v + m.length() } else { 0 }
-    #|}
-    #|#verify
-    #|fn ok_dbl(bits : Int64) -> UInt64 {
-    #|  let d = Double::from_bits(bits)
-    #|  let b2 = d.to_bits()
-    #|  let u = d.reinterpret_as_uint64()
-    #|  let d2 = u.reinterpret_as_double()
-    #|  if b2 == bits { d2.reinterpret_as_uint64() } else { 0UL }
-    #|}
-  let j_ok = p35_json(ok_src)
-  assert(str_contains(j_ok, "\"ok\":true"), "p68a valid code must pass: " + j_ok)
-
-  let bad_sb_borrow =
-    #|#verify
-    #|fn bad(sb : StringBuilder) -> Unit {
-    #|  sb.write_string("x")
-    #|}
-  let j_sbb = p35_json(bad_sb_borrow)
-  assert(p35_count(j_sbb, "E_VERIFY_BORROW_ESCAPE") == 1, "sb read-only write: " + j_sbb)
-
-  let bad_map_move =
-    #|#verify
-    #|fn bad() -> Int {
-    #|  let m : Map[String, Int] = Map::new()
-    #|  let m2 = m
-    #|  let _ = m2
-    #|  m.length()
-    #|}
-  let j_mm = p35_json(bad_map_move)
-  assert(p35_count(j_mm, "E_VERIFY_MOVE") == 1, "map move-after-use: " + j_mm)
-
-  let bad_dbl_arith =
-    #|#verify
-    #|fn bad1(a : Double, b : Double) -> Double {
-    #|  a + b
-    #|}
-    #|#verify
-    #|fn bad2(a : Double, b : Double) -> Bool {
-    #|  a < b
-    #|}
-    #|#verify
-    #|fn bad3() -> Double {
-    #|  1.5
-    #|}
-  let j_da = p35_json(bad_dbl_arith)
-  assert(p35_count(j_da, "E_VERIFY_UNSUPPORTED") == 3, "Double arith/cmp/lit rejected: " + j_da)
-}
-
-///|
-test "p35a: E_VERIFY_ALIASING for writes under a live for / match / is view" {
-  let bad =
-    #|struct C {
-    #|  mut v : Int
-    #|}
-    #|#verify
-    #|fn touch(mut a : Array[Int]) -> Unit {
-    #|  a.push(0)
-    #|}
-    #|#verify
-    #|fn f1(mut arr : Array[C]) -> Int {
-    #|  let mut t = 0
-    #|  for x in arr {
-    #|    arr[0].v = 99
-    #|    t = t + x.v
-    #|  }
-    #|  t
-    #|}
-    #|#verify
-    #|fn f2(mut arr : Array[Int]) -> Int {
-    #|  let mut t = 0
-    #|  for x in arr {
-    #|    arr.push(x)
-    #|    touch(mut arr)
-    #|    t = t + x
-    #|  }
-    #|  t
-    #|}
-    #|#verify
-    #|fn f3(mut opt : Option[Array[Int]]) -> Int {
-    #|  match opt {
-    #|    Some(xs) => {
-    #|      opt = None
-    #|      xs.length()
-    #|    }
-    #|    None => 0
-    #|  }
-    #|}
-    #|#verify
-    #|fn f4(mut opt : Option[Array[Int]]) -> Int {
-    #|  if opt is Some(xs) {
-    #|    opt = None
-    #|    return xs.length()
-    #|  }
-    #|  0
-    #|}
-  let j = p35_json(bad)
-  assert(p35_count(j, "E_VERIFY_ALIASING") == 5, "5 writes under a live view: " + j)
-  assert(p35_count(j, "\"code\"") == 5, "nothing else: " + j)
-  let ok =
-    #|#verify
-    #|fn g1(arr : Array[Int]) -> Int {
-    #|  let mut t = 0
-    #|  for x in arr {
-    #|    t = t + x + arr.length()
-    #|  }
-    #|  t
-    #|}
-    #|#verify
-    #|fn g2(mut arr : Array[Int]) -> Int {
-    #|  let mut t = 0
-    #|  for x in arr {
-    #|    t = t + x
-    #|  }
-    #|  arr.push(t)
-    #|  t
-    #|}
-    #|#verify
-    #|fn g3(mut opt : Option[Array[Int]]) -> Int {
-    #|  let n = match opt {
-    #|    Some(xs) => xs.length()
-    #|    None => 0
-    #|  }
-    #|  opt = None
-    #|  n
-    #|}
-    #|#verify
-    #|fn g4(mut opt : Option[Int]) -> Int {
-    #|  match opt {
-    #|    Some(v) => {
-    #|      opt = None
-    #|      v
-    #|    }
-    #|    None => 0
-    #|  }
-    #|}
-  let okj = p35_json(ok)
-  assert(okj == "{\"ok\":true,\"diagnostics\":[]}", "read-only views / Copy bindings pass: " + okj)
-}
-
-///|
-test "p35a: E_VERIFY_UNVERIFIED_CALLEE through a generic trait bound" {
-  let src =
-    #|trait Step {
-    #|  step(self : Self) -> Int
-    #|}
-    #|struct Evil {
-    #|  v : Int
-    #|}
-    #|struct Good {
-    #|  v : Int
-    #|}
-    #|impl Step for Evil {
-    #|  fn step(self : Evil) -> Int {
-    #|    self.v
-    #|  }
-    #|}
-    #|#verify impl Step for Good {
-    #|  fn step(self : Good) -> Int {
-    #|    self.v
-    #|  }
-    #|}
-    #|#verify
-    #|fn run[T : Step](t : T) -> Int {
-    #|  t.step()
-    #|}
-    #|#verify
-    #|fn bad() -> Int {
-    #|  run(Evil::{ v: 1 })
-    #|}
-    #|#verify
-    #|fn good() -> Int {
-    #|  run(Good::{ v: 1 })
-    #|}
-    #|fn plain() -> Int {
-    #|  run(Evil::{ v: 1 })
-    #|}
-  let j = p35_json(src)
-  assert(p35_count(j, "E_VERIFY_UNVERIFIED_CALLEE") == 1, "unverified impl via bound: " + j)
-  assert(str_contains(j, "trait method `Step::Evil::step` is unverified"), "names the impl method: " + j)
-  assert(p35_count(j, "\"code\"") == 1, "#verify impl and non-#verify caller pass: " + j)
 }
 
 ///|
@@ -6219,8 +5803,8 @@ test "p91_data_ptr_temp_check" {
 }
 
 ///|
-test "j3_imm_array_typecheck_send_verify" {
-  // Positive: constructors, literals, methods, val struct, Send, ==, #verify Copy
+test "j3_imm_array_typecheck_send" {
+  // Positive: constructors, literals, methods, val struct, Send, ==
   let ok_src =
     #|#derive(Eq)
     #|val struct Bundle {
@@ -6265,8 +5849,7 @@ test "j3_imm_array_typecheck_send_verify" {
     #|  if empty1.is_empty() && empty2.is_empty() && nested.length() == 1 { sum } else { 0 }
     #|}
     #|
-    #|#verify
-    #|pub fn verify_imm_ok(xs : ImmArray[Int], ss : ImmArray[String]) -> Int {
+    #|pub fn plain_imm_ok(xs : ImmArray[Int], ss : ImmArray[String]) -> Int {
     #|  let a = xs
     #|  let b = xs
     #|  let eq = a == b
@@ -6324,21 +5907,7 @@ test "j3_imm_array_typecheck_send_verify" {
     si = si + 1
   }
 
-  // #verify rejections: ImmArray[Unique] and ImmArray[Forbidden]
-  let bad_verify : Array[String] = [
-    "#verify\npub fn f(xs : ImmArray[Array[Int]]) -> Int { xs.length() }",
-    "#verify\npub fn f[T](xs : ImmArray[T]) -> Int { xs.length() }",
-    "struct MutBox { mut x : Int }\n#verify\npub fn f(xs : ImmArray[MutBox]) -> Int { xs.length() }",
-    "#verify\npub fn f(xs : ImmArray[Ptr]) -> Int { xs.length() }",
-  ]
-  let mut vi = 0
-  while vi < bad_verify.length() {
-    let json_v = p35_json(bad_verify[vi])
-    assert_true(json_v.contains("\"code\":\"E_VERIFY_UNSUPPORTED\""), "bad_verify[" + vi.to_string() + "]: " + json_v)
-    vi = vi + 1
-  }
-
-  // Review item 1: Nested generic Wrap[Wrap[...]] cycle detection in Send & #verify
+  // Review item 1: Nested generic Wrap[Wrap[...]] cycle detection in Send
   let nested_send_bad1 =
     #|struct Wrap[T] { inner : T }
     #|pub fn f(w : World) -> Unit {
@@ -6367,13 +5936,6 @@ test "j3_imm_array_typecheck_send_verify" {
     #|}
   let (ok_ns3, json_ns3, _) = check_one(nested_send_ok)
   assert_true(ok_ns3, json_ns3)
-
-  let nested_verify_bad =
-    #|struct Wrap[T] { inner : T }
-    #|#verify
-    #|pub fn f(xs : ImmArray[Wrap[Wrap[Ptr]]]) -> Int { xs.length() }
-  let json_nv = p35_json(nested_verify_bad)
-  assert_true(json_nv.contains("\"code\":\"E_VERIFY_UNSUPPORTED\""), json_nv)
 
   // Review item 2: Strict arity checking for ImmArray type args, constructors, and methods
   let bad_arity : Array[String] = [
@@ -6430,45 +5992,11 @@ test "j3_imm_array_typecheck_send_verify" {
   let (ok_db, json_db, _) = check_one(deep_eq_bad)
   assert_true(!ok_db && json_db.contains("\"code\":\"E_TYPE_MISMATCH\""), json_db)
 
-  // Review item 5: #verify rejects ==/!= on ImmArray[Double] and #derive(Eq) struct with Double
-  let verify_dbl_eq1 =
-    #|#verify
-    #|pub fn f(xs : ImmArray[Double]) -> Bool { xs == xs }
-  let json_vd1 = p35_json(verify_dbl_eq1)
-  assert_true(json_vd1.contains("\"code\":\"E_VERIFY_UNSUPPORTED\""), json_vd1)
-
-  let verify_dbl_eq2 =
-    #|#derive(Eq)
-    #|struct DBox { d : Double }
-    #|#verify
-    #|pub fn g(a : DBox, b : DBox) -> Bool { a == b }
-  let json_vd2 = p35_json(verify_dbl_eq2)
-  assert_true(json_vd2.contains("\"code\":\"E_VERIFY_UNSUPPORTED\""), json_vd2)
-
-  // R2 item 2: #verify float equality through generic call & .contains
-  let verify_gen_dbl_bad =
-    #|#verify
+  let gen_int_eq_ok =
     #|fn same[T](a : T, b : T) -> Bool { a == b }
-    #|#verify
-    #|pub fn caller(x : ImmArray[Double]) -> Bool { same(x, x) }
-  let json_vgd_bad = p35_json(verify_gen_dbl_bad)
-  assert_true(json_vgd_bad.contains("\"code\":\"E_VERIFY_UNSUPPORTED\""), json_vgd_bad)
-
-  let verify_gen_int_ok =
-    #|#verify
-    #|fn same[T](a : T, b : T) -> Bool { a == b }
-    #|#verify
     #|pub fn caller(x : ImmArray[Int]) -> Bool { same(x, x) }
-  let json_vgi_ok = p35_json(verify_gen_int_ok)
+  let json_vgi_ok = p35_json(gen_int_eq_ok)
   assert_true(json_vgi_ok.contains("\"ok\":true"), json_vgi_ok)
-
-  let verify_contains_dbl_bad =
-    #|#verify
-    #|pub fn has_d(xs : Array[ImmArray[Double]], target : ImmArray[Double]) -> Bool {
-    #|  xs.contains(target)
-    #|}
-  let json_vcd_bad = p35_json(verify_contains_dbl_bad)
-  assert_true(json_vcd_bad.contains("\"code\":\"E_VERIFY_UNSUPPORTED\""), json_vcd_bad)
 
   // R2 item 3a: 20-deep outer-to-inner generic relay chain comparing ImmArray[T]
   let chain20_bad =
@@ -6529,61 +6057,25 @@ test "j3_imm_array_typecheck_send_verify" {
   let (ok_ph, json_ph, _) = check_one(phantom_eq_ok)
   assert_true(ok_ph, json_ph)
 
-  // R4 item 2: Array/FixedArray .contains on Box[T] propagates T via collect_eq_tparams_in_ty
-  let verify_arr_box_contains_bad =
+  let arr_box_contains_ok =
     #|#derive(Eq)
     #|struct Box[T] { value : T }
-    #|#verify
     #|fn has_arr[T](xs : Array[Box[T]], x : Box[T]) -> Bool { xs.contains(x) }
-    #|#verify
-    #|pub fn caller(xs : Array[Box[ImmArray[Double]]], x : Box[ImmArray[Double]]) -> Bool {
-    #|  has_arr(xs, x)
-    #|}
-  let json_abc_bad = p35_json(verify_arr_box_contains_bad)
-  assert_true(json_abc_bad.contains("\"code\":\"E_VERIFY_UNSUPPORTED\""), json_abc_bad)
-
-  let verify_farr_box_contains_bad =
-    #|#derive(Eq)
-    #|struct Box[T] { value : T }
-    #|#verify
-    #|fn has_farr[T](xs : FixedArray[Box[T]], x : Box[T]) -> Bool { xs.contains(x) }
-    #|#verify
-    #|pub fn caller(xs : FixedArray[Box[ImmArray[Double]]], x : Box[ImmArray[Double]]) -> Bool {
-    #|  has_farr(xs, x)
-    #|}
-  let json_fbc_bad = p35_json(verify_farr_box_contains_bad)
-  assert_true(json_fbc_bad.contains("\"code\":\"E_VERIFY_UNSUPPORTED\""), json_fbc_bad)
-
-  let verify_arr_box_contains_ok =
-    #|#derive(Eq)
-    #|struct Box[T] { value : T }
-    #|#verify
-    #|fn has_arr[T](xs : Array[Box[T]], x : Box[T]) -> Bool { xs.contains(x) }
-    #|#verify
     #|pub fn caller(xs : Array[Box[Int]], x : Box[Int]) -> Bool {
     #|  has_arr(xs, x)
     #|}
-  let json_abc_ok = p35_json(verify_arr_box_contains_ok)
+  let json_abc_ok = p35_json(arr_box_contains_ok)
   assert_true(json_abc_ok.contains("\"ok\":true"), json_abc_ok)
 
-  let verify_phantom_contains_ok =
+  let phantom_contains_ok =
     #|#derive(Eq)
     #|struct Marker[T] { tag : Int }
     #|fn has_m[T](xs : Array[Marker[T]], x : Marker[T]) -> Bool { xs.contains(x) }
     #|pub fn caller(xs : Array[Marker[Array[Int]]], x : Marker[Array[Int]]) -> Bool {
     #|  has_m(xs, x)
     #|}
-  let (ok_pm, json_pm, _) = check_one(verify_phantom_contains_ok)
+  let (ok_pm, json_pm, _) = check_one(phantom_contains_ok)
   assert_true(ok_pm, json_pm)
-
-  // R4 item 3: #verify_opaque generic callee skips #verify float-eq propagation error
-  let verify_opaque_dbl_ok =
-    #|#verify_opaque
-    #|fn eq_any[T](a : T, b : T) -> Bool { a == b }
-    #|#verify
-    #|pub fn caller(x : ImmArray[Double]) -> Bool { eq_any(x, x) }
-  let json_vo_ok = p35_json(verify_opaque_dbl_ok)
-  assert_true(json_vo_ok.contains("\"ok\":true"), json_vo_ok)
 
   // R5 item 2: Cross-package enum payload with shadowed local Box[T] qualifies imported fields
   let r5_lib_src =
@@ -6595,62 +6087,16 @@ test "j3_imm_array_typecheck_send_verify" {
   assert_true(r5_lib_cr.diagnostics.length() == 0, check_result_to_json(r5_lib_cr.diagnostics))
   let r5_imp = [ImportedPkg::{ name: "r5lib", tc: r5_lib_cr.tc }]
 
-  let r5_shadow_bad =
-    #|import "r5lib"
-    #|#derive(Eq)
-    #|struct Box[T] { tag : Int }
-    #|#verify
-    #|fn has[T](xs : Array[r5lib::E[T]], x : r5lib::E[T]) -> Bool { xs.contains(x) }
-    #|#verify
-    #|pub fn caller(xs : Array[r5lib::E[ImmArray[Double]]], x : r5lib::E[ImmArray[Double]]) -> Bool {
-    #|  has(xs, x)
-    #|}
-  let r5_bad_cr = check_source_files_with_imports("r5app", ["main.pion"], [r5_shadow_bad], r5_imp, true)
-  let r5_bad_json = check_result_to_json(r5_bad_cr.diagnostics)
-  assert_true(r5_bad_json.contains("\"code\":\"E_VERIFY_UNSUPPORTED\""), r5_bad_json)
-
   let r5_shadow_ok =
     #|import "r5lib"
     #|#derive(Eq)
     #|struct Box[T] { tag : Int }
-    #|#verify
     #|fn has[T](xs : Array[r5lib::E[T]], x : r5lib::E[T]) -> Bool { xs.contains(x) }
-    #|#verify
     #|pub fn caller(xs : Array[r5lib::E[Int]], x : r5lib::E[Int]) -> Bool {
     #|  has(xs, x)
     #|}
   let r5_ok_cr = check_source_files_with_imports("r5app", ["main.pion"], [r5_shadow_ok], r5_imp, true)
   assert_true(r5_ok_cr.diagnostics.length() == 0, check_result_to_json(r5_ok_cr.diagnostics))
-
-  // R5 item 3: Multi-layer #verify_opaque relay stops verify float-eq propagation, keeps comparability
-  let r5_relay_ok =
-    #|#verify_opaque
-    #|fn eq_any[T](a : T, b : T) -> Bool { a == b }
-    #|#verify
-    #|fn relay[T](a : T, b : T) -> Bool { eq_any(a, b) }
-    #|#verify
-    #|pub fn caller(x : ImmArray[Double]) -> Bool { relay(x, x) }
-  let json_r5_relay_ok = p35_json(r5_relay_ok)
-  assert_true(json_r5_relay_ok.contains("\"ok\":true"), json_r5_relay_ok)
-
-  let r5_relay_self_bad =
-    #|#verify_opaque
-    #|fn eq_any[T](a : T, b : T) -> Bool { a == b }
-    #|#verify
-    #|fn relay_self[T](a : T, b : T) -> Bool { a == b && eq_any(a, b) }
-    #|#verify
-    #|pub fn caller(x : ImmArray[Double]) -> Bool { relay_self(x, x) }
-  let json_r5_self_bad = p35_json(r5_relay_self_bad)
-  assert_true(json_r5_self_bad.contains("\"code\":\"E_VERIFY_UNSUPPORTED\""), json_r5_self_bad)
-
-  let r5_relay_non_eq =
-    #|#verify_opaque
-    #|fn eq_any[T](a : T, b : T) -> Bool { a == b }
-    #|#verify
-    #|fn relay[T](a : T, b : T) -> Bool { eq_any(a, b) }
-    #|pub fn caller(a : Map[String, Int], b : Map[String, Int]) -> Bool { relay(a, b) }
-  let (ok_r5_neq, json_r5_neq, _) = check_one(r5_relay_non_eq)
-  assert_true(!ok_r5_neq && json_r5_neq.contains("\"code\":\"E_TYPE_MISMATCH\""), json_r5_neq)
 }
 
 ///|
@@ -6850,19 +6296,6 @@ test "wave_l0: nested tuple patterns, Array is_empty/truncate, Double methods/ha
   let (_, j_ar, _) = check_one("pub fn f(o : Option[(Int, Int)]) -> Int { match o { Some((a, b), 9) => a + b\n None => 0 } }")
   assert_true(j_ar.contains("\"code\":\"E_TYPE_MISMATCH\""), j_ar)
 
-  // #verify must reject Map keys containing Double or Float (standalone or composite)
-  let bad_verify_maps : Array[String] = [
-    "#verify\npub fn f(m : Map[Double, Int]) -> Int { m.length() }",
-    "#verify\npub fn f(m : Map[(Int, Double), Int]) -> Int { m.length() }",
-    "struct DKey { x : Double, y : Int }\n#verify\npub fn f(m : Map[DKey, Int]) -> Int { m.length() }",
-  ]
-  let mut vi = 0
-  while vi < bad_verify_maps.length() {
-    let vj = p35_json(bad_verify_maps[vi])
-    assert_true(vj.contains("\"code\":\"E_VERIFY_UNSUPPORTED\""), "bad_verify_maps[" + vi.to_string() + "]: " + vj)
-    vi = vi + 1
-  }
-
   // Wave L0 R3: Maranget multi-column pattern matrix exhaustiveness
   let ok_maranget =
     #|enum Two { Pair(Bool, Option[Int]) }
@@ -6907,48 +6340,14 @@ test "wave_l0: nested tuple patterns, Array is_empty/truncate, Double methods/ha
   let (ok_pl, json_pl, _) = check_one(ok_pipe_let)
   assert_true(ok_pl, "if let / while let with |> pipe must check clean: " + json_pl)
 
-  // Wave L0 R3: #verify generic Map[K, V] float key cross-callsite propagation
-  let v_gen_bad1 =
-    #|#verify
-    #|pub fn probe[K](k : K) -> Bool {
-    #|  let m : Map[K, Int] = Map::new()
-    #|  m.contains(k)
-    #|}
-    #|#verify
-    #|pub fn caller(d : Double) -> Bool {
-    #|  probe(d)
-    #|}
-  let vj_gb1 = p35_json(v_gen_bad1)
-  assert_true(vj_gb1.contains("\"code\":\"E_VERIFY_UNSUPPORTED\""), vj_gb1)
-
-  let v_gen_bad2 =
-    #|#verify
-    #|pub fn probe[K](k : K) -> Bool {
-    #|  let m : Map[K, Int] = Map::new()
-    #|  m.contains(k)
-    #|}
-    #|#verify
-    #|pub fn wrap[T](x : T) -> Bool {
-    #|  probe(x)
-    #|}
-    #|#verify
-    #|pub fn caller(d : Double) -> Bool {
-    #|  wrap(d)
-    #|}
-  let vj_gb2 = p35_json(v_gen_bad2)
-  assert_true(vj_gb2.contains("\"code\":\"E_VERIFY_UNSUPPORTED\""), vj_gb2)
-
   let v_gen_ok =
-    #|#verify
     #|pub fn probe[K](k : K) -> Bool {
     #|  let m : Map[K, Int] = Map::new()
     #|  m.contains(k)
     #|}
-    #|#verify
     #|pub fn wrap[T](x : T) -> Bool {
     #|  probe(x)
     #|}
-    #|#verify
     #|pub fn caller(n : Int) -> Bool {
     #|  probe(n) && wrap(n) && probe((1, 2)) && wrap((1, 2))
     #|}
@@ -7564,7 +6963,6 @@ test "j1.r3: first-class Never, uninhabited T, scoped never_calls, debug_assert 
 
   // 4. Iterative binary checker preserves tc.expr_tys for BOTH inner `+` and outer `*`
   let ver_src =
-    #|#verify
     #|pub fn f(a : Int, b : Int, c : Int) -> Int { (a + b) * c }
   let ver_cr = check_source_files_full("ver_bin", ["ver_bin.pion"], [ver_src])
   assert_true(ver_cr.diagnostics.length() == 0, check_result_to_json(ver_cr.diagnostics))
@@ -8976,7 +8374,6 @@ test "j1.r12: reassigned mut container, param local alias, user get method & ass
     r4_cyc.diagnostics.length() >= 1 && r4_cyc.diagnostics[0].code == "E_CONST_CYCLE",
     check_result_to_json(r4_cyc.diagnostics),
   )
-
 }
 
 test "j1.r13: rebind old/new aliases, assigned param alias, conditional closure write-back & alias direct_callp" {
@@ -9146,7 +8543,6 @@ test "j1.r13: rebind old/new aliases, assigned param alias, conditional closure 
     r4_cyc.diagnostics.length() >= 1 && r4_cyc.diagnostics[0].code == "E_CONST_CYCLE",
     check_result_to_json(r4_cyc.diagnostics),
   )
-
 }
 
 test "j1.r14: rebound shared cslot write-back, closure param-alias call #fcbcall, block env shadowing & alias forwarding" {
@@ -13416,6 +12812,23 @@ test "j1.r31 default arg lexical hygiene, active_fdef fixed-point rescan & 65/66
 }
 
 ///|
+/// Whether the lowered body of `name` reads the constant `key` for its call.
+fn ft_calls_with_const(cr : CheckedPackage, name : String, key : String) -> Bool {
+  let info = match cr.tc.fns.get(name) { Some(fi) => fi; None => return false }
+  let body = pir_t_lower(pir_lg_new(cr.tc, true), cr.tc, info).body
+  for s in body.stmts {
+    match s {
+      LSLet(_, _, LConstRef(k, _)) => if k == key { return true }
+      LSCall(_, _, _, args, _, _, _) => {
+        for arg in args { if arg is AVal(LConstRef(k, _)) && k == key { return true } }
+      }
+      _ => ()
+    }
+  }
+  false
+}
+
+///|
 test "j1.r32 default arg decl privacy, llbc isolation, forbid return & generic default type_params/subst" {
   // 1. Astra #1: declaration-site default_expr must NOT bypass cross-pkg privacy;
   //    dependency's own pub fn default_expr calling private helper still expands cleanly.
@@ -13457,43 +12870,10 @@ test "j1.r32 default arg decl privacy, llbc isolation, forbid return & generic d
   assert_eq(priv_ok.diagnostics.length(), 0)
 
   // 2. Astra #2: llbc.pion isolates default_expr from caller parameter `K`
-  let cr2 = lt_check(
-    "r32_llbc",
-    "let K : Int = 7\n" +
-    "#verify fn g(x : Int = K) -> Int { x }\n" +
-    "#verify fn outer(K : Int) -> Int { g() }\n",
-    [],
-  )
-  let lres = llbc_build([llbc_input_new("r32_llbc", cr2.pkg, cr2.tc, true)])
-  assert_eq(lres.diagnostics.length(), 0)
-  let mut found_const_arg = false
-  let mut pi = 0
-  while pi < lres.pkgs.length() {
-    let mut fi = 0
-    while fi < lres.pkgs[pi].fns.length() {
-      let lf = lres.pkgs[pi].fns[fi]
-      if lf.lean_name == "outer" {
-        let mut si = 0
-        while si < lf.body.stmts.length() {
-          match lf.body.stmts[si] {
-            LSLet(_, _, LConstRef(_, _)) => found_const_arg = true
-            LSCall(_, _, _, args, _, _, _) =>
-              if args.length() == 1 {
-                match args[0] {
-                  AVal(LConstRef(_, _)) => found_const_arg = true
-                  _ => ()
-                }
-              }
-            _ => ()
-          }
-          si = si + 1
-        }
-      }
-      fi = fi + 1
-    }
-    pi = pi + 1
-  }
-  assert_true(found_const_arg, "expected `outer` LLBC call to `g` to pass LConstRef K, not param LVar K")
+  let src2 = "let K : Int = 7\nfn g(x : Int = K) -> Int { x }\nfn outer(K : Int) -> Int { g() }\n"
+  let cr2 = check_source_files_full("r32_llbc", ["main.pion"], [src2])
+  assert_eq(cr2.diagnostics.length(), 0)
+  assert_true(ft_calls_with_const(cr2, "outer", "const:r32_llbc::K"), "expected `outer` LLBC call to `g` to pass LConstRef K, not param LVar K")
 
   // 3. Astra #3: forbid `return` directly in default_expr; allow `return` inside closure in default_expr
   let ret_bad = check_source_files_full(
@@ -13546,61 +12926,14 @@ test "j1.r32 default arg decl privacy, llbc isolation, forbid return & generic d
 ///|
 test "j1.r33 cross-pkg llbc default pkg switch, qualify TypeExpr/Pat, DImpl default check & forbid ? in default_expr" {
   // 1. Astra #1: cross-pkg LLBC evaluates default_expr in defining package `dep` (not caller `app`)
-  let dep_cr = lt_check(
-    "dep",
-    "let K : Int = 7\n" +
-    "#verify pub fn g(x : Int = K) -> Int { x }\n",
-    [],
-  )
+  let dep_cr = check_source_files_full("dep", ["dep.pion"], ["let K : Int = 7\npub fn g(x : Int = K) -> Int { x }\n"])
+  assert_eq(dep_cr.diagnostics.length(), 0)
   let imp1 = [ImportedPkg::{ name: "dep", tc: dep_cr.tc }]
-  let app_cr = lt_check(
-    "app",
-    "import \"dep\"\n" +
-    "let K : Int = 9\n" +
-    "#verify pub fn caller() -> Int { dep::g() }\n",
-    imp1,
+  let app_cr = check_source_files_with_imports(
+    "app", ["app.pion"], ["import \"dep\"\nlet K : Int = 9\npub fn caller() -> Int { dep::g() }\n"], imp1, true,
   )
-  let lres = llbc_build([
-    llbc_input_new("dep", dep_cr.pkg, dep_cr.tc, false),
-    llbc_input_new("app", app_cr.pkg, app_cr.tc, true),
-  ])
-  assert_eq(lres.diagnostics.length(), 0)
-  let mut found_dep_k = false
-  let mut pi = 0
-  while pi < lres.pkgs.length() {
-    if lres.pkgs[pi].name == "app" {
-      let mut fi = 0
-      while fi < lres.pkgs[pi].fns.length() {
-        let lf = lres.pkgs[pi].fns[fi]
-        if lf.lean_name == "caller" {
-          let mut si = 0
-          while si < lf.body.stmts.length() {
-            match lf.body.stmts[si] {
-              LSLet(_, _, LConstRef(ck, _)) =>
-                if ck == "const:dep::K" {
-                  found_dep_k = true
-                }
-              LSCall(_, _, _, args, _, _, _) =>
-                if args.length() == 1 {
-                  match args[0] {
-                    AVal(LConstRef(ck, _)) =>
-                      if ck == "const:dep::K" {
-                        found_dep_k = true
-                      }
-                    _ => ()
-                  }
-                }
-              _ => ()
-            }
-            si = si + 1
-          }
-        }
-        fi = fi + 1
-      }
-    }
-    pi = pi + 1
-  }
-  assert_true(found_dep_k, "expected `app::caller` LLBC call to `dep::g` to pass LConstRef `dep::K`")
+  assert_eq(app_cr.diagnostics.length(), 0)
+  assert_true(ft_calls_with_const(app_cr, "caller", "const:dep::K"), "expected `app::caller` LLBC call to `dep::g` to pass LConstRef `dep::K`")
 
   // 2. Astra #2: qualify_imported_expr qualifies TypeExpr (SLet/EAs/EClosure) without qualifying callee's generic `T`
   let dep2_cr = check_source_files_full(
@@ -14872,7 +14205,7 @@ test "wave_l1a: A1 constant patterns, fail-closed, exhaustiveness, stub roundtri
 }
 
 ///|
-test "wave_l1a: A2 unified EIs scoping in &&, !, ||, value pos, match guard & #verify" {
+test "wave_l1a: A2 unified EIs scoping in &&, !, ||, value pos & match guard" {
   let ok_src =
     #|struct G { set : Bool, tag : String }
     #|fn check_neg(g : Option[G]) -> Int {
@@ -14895,7 +14228,7 @@ test "wave_l1a: A2 unified EIs scoping in &&, !, ||, value pos, match guard & #v
     #|    _ => 0
     #|  }
     #|}
-    #|#verify fn check_verify(a : Option[Int], b : Option[Int]) -> Int {
+    #|fn check_both(a : Option[Int], b : Option[Int]) -> Int {
     #|  let ok = !(a is Some(x) && x > 0)
     #|  let m = match a {
     #|    Some(v) if b is Some(w) && w > v => v + w
@@ -15185,39 +14518,7 @@ test "wave_l1a: A6 struct literal dup/missing fields & add_missing_impl_edit ali
 }
 
 ///|
-test "wave_l1a: A2-5 verify aliasing in right-hand && is-chain & A3-6/A3-7 move order + opt-arg closure" {
-  // A2-5 negative: mutating pinned root inside nested `flag && (opt is Some(xs) && { opt = None; ... })`
-  let v_bad = check_source_files_full(
-    "l1a_a2_vbad",
-    ["main.pion"],
-    [
-      "#verify\n" +
-      "fn bad(flag : Bool, mut opt : Option[Array[Int]]) -> Bool {\n" +
-      "  let b = flag && (opt is Some(xs) && { opt = None; xs.length() > 0 })\n" +
-      "  b\n" +
-      "}\n",
-    ],
-  )
-  assert_true(
-    check_result_to_json(v_bad.diagnostics).contains("E_VERIFY_ALIASING"),
-    "expected E_VERIFY_ALIASING: " + check_result_to_json(v_bad.diagnostics),
-  )
-
-  // A2-5 positive: mutating root after the && expression is allowed
-  let v_ok = check_source_files_full(
-    "l1a_a2_vok",
-    ["main.pion"],
-    [
-      "#verify\n" +
-      "fn good(flag : Bool, mut opt : Option[Array[Int]]) -> Bool {\n" +
-      "  let b = flag && (opt is Some(xs) && xs.length() > 0)\n" +
-      "  opt = None\n" +
-      "  b\n" +
-      "}\n",
-    ],
-  )
-  assert_true(v_ok.diagnostics.length() == 0, check_result_to_json(v_ok.diagnostics))
-
+test "wave_l1a: A3-6/A3-7 move order + opt-arg closure" {
   // A3-6 positive 1: concrete closure param not deferred past later `move v`
   // A3-6 positive 2: generic closure param deferred for T inference preserves source-order `env.moved`
   // A3-7 positive: optional parameter `f? : (T) -> Int` with unannotated closure inferred from later `v : T`
@@ -15965,7 +15266,7 @@ test "wave_l1a: A2-5 verify aliasing in right-hand && is-chain & A3-6/A3-7 move 
 }
 
 ///|
-test "wave_l1b: physical_equal typing, arity, named-arg rejection, shadowing, and #verify rejection" {
+test "wave_l1b: physical_equal typing, arity, named-arg rejection, and shadowing" {
   let ok_src =
     #|struct Box { x : Int }
     #|fn f(a : Box, b : Box, d : Double) -> Bool {
@@ -15988,25 +15289,18 @@ test "wave_l1b: physical_equal typing, arity, named-arg rejection, shadowing, an
 
   let bad_mismatch = check_source_files("t_pe_m", ["t.pion"], ["fn f(x : Int, s : String) -> Bool { physical_equal(x, s) }"])
   assert_true(bad_mismatch.diagnostics.length() > 0 && bad_mismatch.diagnostics[0].code == "E_TYPE_MISMATCH", check_result_to_json(bad_mismatch.diagnostics))
-
-  let bad_verify = check_source_files("t_pe_v", ["t.pion"], ["#verify\nfn f(a : Int, b : Int) -> Bool { physical_equal(a, b) }"])
-  assert_true(bad_verify.diagnostics.length() > 0 && bad_verify.diagnostics[0].code == "E_VERIFY_UNSUPPORTED", check_result_to_json(bad_verify.diagnostics))
 }
 
-test "wave_l1b: Double/Float is_nan/is_inf/is_finite typing and #verify boundary" {
+test "wave_l1b: Double/Float is_nan/is_inf/is_finite typing" {
   let ok_src =
     #|fn f(d : Double, x : Float) -> Bool {
     #|  d.is_nan() || d.is_inf() || d.is_finite() || x.is_nan() || x.is_inf() || x.is_finite()
     #|}
-    #|#verify
     #|fn vf(d : Double) -> Bool {
     #|  d.is_nan() || d.is_inf() || d.is_finite()
     #|}
   let ok_cr = check_source_files("t_flt_ok", ["t.pion"], [ok_src])
   assert_true(ok_cr.diagnostics.length() == 0, check_result_to_json(ok_cr.diagnostics))
-
-  let bad_vflt = check_source_files("t_vflt", ["t.pion"], ["#verify\nfn vf(x : Float) -> Bool { x.is_finite() }"])
-  assert_true(bad_vflt.diagnostics.length() > 0 && bad_vflt.diagnostics[0].code == "E_VERIFY_UNSUPPORTED", check_result_to_json(bad_vflt.diagnostics))
 }
 
 test "diagnostic witnesses: Eq bounds point to the failing element" {
@@ -16140,15 +15434,11 @@ test "wave_l1b: @builtin:Eq bound, anti-hijacking, structural == and mutable cyc
   )
   assert_true(ok_fa_sym, "FixedArray/Option::None/tuple LHS symmetry: " + json_fa_sym)
 
-  // 5. #verify physical_equal non-callable param cannot bypass ban; callable param is allowed
-  let (ok_vbad, json_vbad, _) = check_one(
-    "#verify\nfn f(physical_equal : Int) -> Bool { physical_equal(1, 1) }",
-  )
-  assert_true(!ok_vbad && json_vbad.contains("\"code\":\"E_VERIFY_UNSUPPORTED\""), "verify non-callable physical_equal param: " + json_vbad)
+  // 5. A callable parameter may be named `physical_equal`
   let (ok_vgood, json_vgood, _) = check_one(
-    "#verify\nfn g(physical_equal : (Int, Int) -> Bool) -> Bool { physical_equal(1, 1) }",
+    "fn g(physical_equal : (Int, Int) -> Bool) -> Bool { physical_equal(1, 1) }",
   )
-  assert_true(ok_vgood, "verify callable physical_equal param: " + json_vgood)
+  assert_true(ok_vgood, "callable physical_equal param: " + json_vgood)
 
   // 6. Compound argument forwarding to explicit `@builtin:Eq` bound propagates Eq obligation
   let (ok_wrap_bad, json_wrap_bad, _) = check_one(
@@ -16300,26 +15590,13 @@ test "wave_l1b: @builtin:Eq bound, anti-hijacking, structural == and mutable cyc
   let (ok_m8, j_m8, _) = check_one(mv_rhs_self_eq)
   assert_true(!ok_m8 && j_m8.contains("\"code\":\"E_USE_AFTER_MOVE\""), "mv_rhs_self_eq: " + j_m8)
 
-  // 11. #verify separation: [T : Eq] bound without `==` in body allows Double; actual `==` in body rejects Double
+  // 11. A `[T : Eq]` bound accepts Double through a generic caller
   let v_bound_only_ok =
-    #|#verify
     #|fn req_v[T : Eq](_x : T) -> Int { 1 }
-    #|#verify
     #|fn wrap_v[U](x : Option[U]) -> Int { req_v(x) }
-    #|#verify
     #|fn entry_v(x : Double) -> Int { wrap_v(Some(x)) }
   let (ok_vb, j_vb, _) = check_one(v_bound_only_ok)
-  assert_true(ok_vb, "verify bound-only Eq with Double must pass: " + j_vb)
-
-  let v_cmp_bad =
-    #|#verify
-    #|fn req_cmp[T : Eq](x : T) -> Bool { x == x }
-    #|#verify
-    #|fn wrap_cmp[U](x : Option[U]) -> Bool { req_cmp(x) }
-    #|#verify
-    #|fn entry_cmp(x : Double) -> Bool { wrap_cmp(Some(x)) }
-  let (ok_vc, j_vc, _) = check_one(v_cmp_bad)
-  assert_true(!ok_vc && j_vc.contains("\"code\":\"E_VERIFY_UNSUPPORTED\""), "verify actual == with Double must fail: " + j_vc)
+  assert_true(ok_vb, "bound-only Eq with Double must pass: " + j_vb)
 
   // 12. Non-regular growing polymorphic recursion terminates with E_TYPE_MISMATCH; finite nesting, Box[Wide], Reset[Int], & swapped params pass
   let (ok_nest, j_nest, _) = check_one(
@@ -17187,7 +16464,7 @@ test "r242: closures matching their expected return type still infer from contex
 }
 
 ///|
-test "f3d0: builtin impl Eq identity, anti-hijacking, orphan, conflicts, generics, sig and #verify" {
+test "f3d0: builtin impl Eq identity, anti-hijacking, orphan, conflicts, generics and sig" {
   // 1. Basic concrete + generic impl Eq, pub impl, private helper, inherent equal coexistence
   let ok_basic = check_source_files_full(
     "f3d0_basic",
@@ -17523,12 +16800,6 @@ test "f3d0: builtin impl Eq identity, anti-hijacking, orphan, conflicts, generic
   )
   assert_true(!ok_tr_shell && j_tr_shell.contains("\"code\":\"E_TRAIT_NOT_IMPLEMENTED\""), "compound generic forwarding lost Mark bound on Shell: " + j_tr_shell)
 
-  // P1-3: Explicit `#verify impl Eq` must be rejected with E_VERIFY_UNSUPPORTED
-  let (ok_v_impl, j_v_impl, _) = check_one(
-    "struct K { id : Int }\n#verify\nimpl Eq for K { fn equal(a : K, b : K) -> Bool { a.id == b.id } }",
-  )
-  assert_true(!ok_v_impl && j_v_impl.contains("\"code\":\"E_VERIFY_UNSUPPORTED\""), "#verify impl Eq must be rejected: " + j_v_impl)
-
   // 4. .pionsig roundtrip for generic impl Eq
   let sig_text = emit_pionsig(ok_basic.pkg)
   assert_true(sig_text.contains("impl[A, B : Eq] Eq for Pair[A, B]"), sig_text)
@@ -17536,33 +16807,6 @@ test "f3d0: builtin impl Eq identity, anti-hijacking, orphan, conflicts, generic
     Ok(psig) => assert_true(psig.entries.length() > 0, "parsed pionsig entries")
     Err(e) => assert_true(false, "parse_pionsig failed: " + e)
   }
-
-  // 5. #verify rejects custom impl Eq directly, via #derive(Eq) wrapper, via .contains, via generic forwarding, and cross-package
-  let v_bad_cases : Array[String] = [
-    "struct K { x : Int }\nimpl Eq for K { fn equal(a : K, b : K) -> Bool { a.x == b.x } }\n#verify\nfn f(a : K, b : K) -> Bool { a == b }",
-    "struct K { x : Int }\nimpl Eq for K { fn equal(a : K, b : K) -> Bool { a.x == b.x } }\n#derive(Eq)\nstruct W { k : K }\n#verify\nfn f(a : W, b : W) -> Bool { a == b }",
-    "struct K { x : Int }\nimpl Eq for K { fn equal(a : K, b : K) -> Bool { a.x == b.x } }\n#verify\nfn f(xs : Array[K], k : K) -> Bool { xs.contains(k) }",
-    "struct K { x : Int }\nimpl Eq for K { fn equal(a : K, b : K) -> Bool { a.x == b.x } }\n#verify\nfn g[T : Eq](a : T, b : T) -> Bool { a == b }\n#verify\nfn f(a : K, b : K) -> Bool { g(a, b) }",
-  ]
-  let mut vi = 0
-  while vi < v_bad_cases.length() {
-    let (ok_v, j_v, _) = check_one(v_bad_cases[vi])
-    assert_true(!ok_v && j_v.contains("\"code\":\"E_VERIFY_UNSUPPORTED\""), "v_bad[" + vi.to_string() + "]: " + j_v)
-    vi = vi + 1
-  }
-  let v_xpkg = check_source_files_with_imports(
-    "app_vxpkg",
-    ["app.pion"],
-    [
-      #|import "dep_beq2"
-      #|#verify
-      #|pub fn f(a : dep_beq2::K, b : dep_beq2::K) -> Bool { a == b }
-    ],
-    [imported_pkg_new("dep_beq2", dep_eq.tc)],
-    true,
-  )
-  let v_xpkg_j = check_result_to_json(v_xpkg.diagnostics)
-  assert_true(v_xpkg.diagnostics.length() > 0 && v_xpkg_j.contains("\"code\":\"E_VERIFY_UNSUPPORTED\""), v_xpkg_j)
 }
 
 ///|
@@ -19820,15 +19064,6 @@ test "strbuf to_bytes take_bytes write_builder types and diagnostics" {
       str_contains(j3, "StringBuilder::write_builder"),
     j3,
   )
-
-  let bad_verify_borrow =
-    #|#verify
-    #|pub fn mut_borrowed(sb : StringBuilder, other : StringBuilder) -> Bytes {
-    #|  sb.write_builder(other)
-    #|  sb.take_bytes()
-    #|}
-  let (ok4, j4, d4) = check_one(bad_verify_borrow)
-  assert_true(!ok4 && d4.length() >= 2 && str_contains(j4, "E_VERIFY_BORROW_ESCAPE"), j4)
 }
 
 ///|
@@ -20318,7 +19553,6 @@ test "eq_comparable cache stamp invalidation and Env pooled scope isolation" {
     ImplInfo::{
       decl: ImplDecl::{
         is_pub: false,
-        is_verify: false,
         type_params: [],
         type_bounds: [],
         trait_name: "Eq",
@@ -20760,12 +19994,6 @@ test "aot_script_mode_shebang_lex_and_fmt" {
   assert_true(cr.diagnostics.length() == 1, check_result_to_json(cr.diagnostics))
   assert_eq(cr.diagnostics[0].line, 3)
 
-  // 2. `#![verify]` at line 1 is NOT treated as a shebang.
-  let attr_src = "#![verify]\nfn f(x : Float) -> Int {\n  0\n}\n"
-  let attr_cr = check_source_files_full("attr_l1", ["attr.pion"], [attr_src])
-  let attr_j = check_result_to_json(attr_cr.diagnostics)
-  assert_true(attr_j.contains("E_VERIFY_UNSUPPORTED"), attr_j)
-
   // 3. `format_source` preserves line-1 shebang verbatim, normalizes CRLF, and is idempotent.
   let raw_fmt = "#!/usr/bin/env -S pionc run --release\r\n\r\nfn main(w : World) -> Unit {\r\n  io_println(w, \"hi\")\r\n}\r\n"
   let f1 = format_source(raw_fmt)
@@ -20773,9 +20001,9 @@ test "aot_script_mode_shebang_lex_and_fmt" {
   assert_eq(f1, f2)
   assert_true(f1.starts_with("#!/usr/bin/env -S pionc run --release\n\nfn main"), f1)
 
-  // 4. `format_source` keeps `#![verify]` on line 1 untouched as an attribute.
-  let attr_fmt = format_source("#![verify]\nfn ok(x : Int) -> Int {\n  x + 1\n}\n")
-  assert_eq(attr_fmt, "#![verify]\nfn ok(x : Int) -> Int {\n  x + 1\n}\n")
+  // 4. `format_source` keeps `#![no_io]` on line 1 untouched as an attribute.
+  let attr_fmt = format_source("#![no_io]\nfn ok(x : Int) -> Int {\n  x + 1\n}\n")
+  assert_eq(attr_fmt, "#![no_io]\nfn ok(x : Int) -> Int {\n  x + 1\n}\n")
 }
 
 ///|
@@ -22354,15 +21582,6 @@ test "numeric ord methods: Int/Int8/Int64/UInt/UInt64/Byte/Float/Double min/max/
   }
   assert_true(bump(7).clamp(bump(1), bump(5)) == 5 && log.length() == 3, "clamp single-eval")
   assert_true(bump(3).compare(bump(9)) == -1 && log.length() == 5, "compare single-eval")
-
-  // 2. `#verify` rejects unsupported integer min/max/clamp/compare cleanly
-  let vbad =
-    #|#verify
-    #|fn v_int_ord(a : Int, b : Int) -> Int {
-    #|  a.min(b) + a.compare(b)
-    #|}
-  let vj = p35_json(vbad)
-  assert_true(p35_count(vj, "E_VERIFY_UNSUPPORTED") == 2, "#verify rejects Int min/compare: " + vj)
 }
 
 ///|
@@ -22575,33 +21794,6 @@ test "array remove, insert, and index_of typechecking, inference, and negative g
     i = i + 1
   }
   assert_true(saw_del_hint && saw_find_hint && saw_noeq_err && arity_cnt >= 8, "expected delete/find hints, non-Eq error, and >=8 arity errors: " + j_b)
-
-  // 3. #verify rejects custom impl Eq and float element types for index_of across all 3 array types
-  let bad_verify =
-    #|struct CustomK { v : Int }
-    #|impl Eq for CustomK {
-    #|  fn equal(self : CustomK, other : CustomK) -> Bool { self.v == other.v }
-    #|}
-    #|#verify
-    #|pub fn v_arr_eq(xs : Array[CustomK], k : CustomK) -> Option[Int] { xs.index_of(k) }
-    #|#verify
-    #|pub fn v_fa_eq(xs : FixedArray[CustomK], k : CustomK) -> Option[Int] { xs.index_of(k) }
-    #|#verify
-    #|pub fn v_ia_eq(xs : ImmArray[CustomK], k : CustomK) -> Option[Int] { xs.index_of(k) }
-    #|#verify
-    #|pub fn v_arr_flt(xs : Array[Double], k : Double) -> Option[Int] { xs.index_of(k) }
-    #|#verify
-    #|pub fn v_fa_flt(xs : FixedArray[Float], k : Float) -> Option[Int] { xs.index_of(k) }
-    #|#verify
-    #|pub fn v_ia_flt(xs : ImmArray[Double], k : Double) -> Option[Int] { xs.index_of(k) }
-  let (ok_v, j_v, d_v) = check_one(bad_verify)
-  let mut v_unsup = 0
-  let mut vi = 0
-  while vi < d_v.length() {
-    if d_v[vi].code == "E_VERIFY_UNSUPPORTED" { v_unsup = v_unsup + 1 }
-    vi = vi + 1
-  }
-  assert_true(!ok_v && v_unsup >= 6, "expected 6 E_VERIFY_UNSUPPORTED for index_of with custom Eq / float: " + j_v)
 }
 
 ///|
@@ -25513,7 +24705,6 @@ test "E211: diamond import still diagnoses sibling C and wasm conflicts" {
 ///|
 fn import_test_constraints(tc : TypeChecker, key : String, param : String) -> Unit {
   let _ = eq_tparams_add(tc, key, param)
-  let _ = verify_eq_tparams_add(tc, key, param)
   let _ = op_tparams_add(tc, key, param + ":+")
   let _ = map_key_obligations_add(tc, key, TParam(param))
   let _ = eq_trait_obligations_add(tc, key, TraitObligation::{ target_ty: TParam(param), trait_name: "@builtin:Eq" })
@@ -25530,7 +24721,6 @@ test "E211: local obligations can extend an imported relative span" {
   assert_true(b.tc.own_ob_dirty, "local additions must replay the prefix")
   let c = import_test_pkg("c", "", [a, b])
   assert_eq(c.tc.eq_tparams.get(key).unwrap_or([]).length(), 2)
-  assert_eq(c.tc.verify_eq_tparams.get(key).unwrap_or([]).length(), 2)
   assert_eq(c.tc.op_tparams.get(key).unwrap_or([]).length(), 2)
   assert_eq(c.tc.map_key_obligations.get(key).unwrap_or([]).length(), 2)
   assert_eq(c.tc.eq_trait_obligations.get(key).unwrap_or([]).length(), 2)
@@ -25860,36 +25050,6 @@ test "builtin assert: typing, arity, named args, non-diverging guard, and user s
   let (okm3, jsonm3, dsm3) = check_one(p12_inner)
   assert_true(!okm3 && dsm3.length() == 1 && dsm3[0].code == "E_USE_AFTER_MOVE", jsonm3)
 
-  // P1-3: #verify isolates lazy msg branch.
-  let p13_bad =
-    #|#verify
-    #|fn f() -> Int {
-    #|  let mut a = [1]
-    #|  let b = a
-    #|  assert(true, { a = [2]; "bad" })
-    #|  a.length() + b.length()
-    #|}
-  let (okv1, jsonv1, dsv1) = check_one(p13_bad)
-  assert_true(!okv1 && dsv1.length() == 1 && dsv1[0].code == "E_VERIFY_MOVE", jsonv1)
-  let p13_ok =
-    #|#verify
-    #|fn f() -> Int {
-    #|  let a = [1]
-    #|  assert(true, { let _b = a; "bad" })
-    #|  a.length()
-    #|}
-  let (okv2, jsonv2, _) = check_one(p13_ok)
-  assert_true(okv2, jsonv2)
-  let p13_inner =
-    #|#verify
-    #|fn f() -> Int {
-    #|  let a = [1]
-    #|  assert(true, { let _b = a; let _ = a.length(); "bad" })
-    #|  0
-    #|}
-  let (okv3, jsonv3, dsv3) = check_one(p13_inner)
-  assert_true(!okv3 && dsv3.length() == 1 && dsv3[0].code == "E_VERIFY_MOVE", jsonv3)
-
   // P1-4: lowercase enum ctor `assert` keeps working and never shadows imported default arg.
   let ctor_src =
     #|enum Event {
@@ -25985,10 +25145,8 @@ test "builtin assert: typing, arity, named args, non-diverging guard, and user s
   let (ok21c, json21c, ds21c) = check_one(p21_cont)
   assert_true(!ok21c && ds21c.length() == 1 && ds21c[0].code == "E_NOT_SEND", json21c)
 
-  // R3 P2-2: #verify with diverging condition suppresses E_VERIFY_MOVE on unreachable msg
-  // while still running static E_VERIFY_UNSUPPORTED checks on msg.
+  // R3 P2-2: a diverging condition makes the message unreachable
   let p22_ok =
-    #|#verify
     #|fn f() -> Unit {
     #|  let a = [1]
     #|  let _b = a
@@ -25996,13 +25154,6 @@ test "builtin assert: typing, arity, named args, non-diverging guard, and user s
     #|}
   let (ok22, json22, _) = check_one(p22_ok)
   assert_true(ok22, json22)
-  let p22_unsup =
-    #|#verify
-    #|fn f() -> Unit {
-    #|  assert(panic(), { let _x = 1.5; "m" })
-    #|}
-  let (ok22u, json22u, ds22u) = check_one(p22_unsup)
-  assert_true(!ok22u && ds22u.length() == 1 && ds22u[0].code == "E_VERIFY_UNSUPPORTED", json22u)
 
   // R3 P2-4: arity mismatch must not suppress move checking on the extra 3rd argument.
   let p24_bad =
@@ -26338,8 +25489,8 @@ test "builtin assert: typing, arity, named args, non-diverging guard, and user s
 
   // R6 P1-1: imported default arg call_arg_order isolation at identical lib.pion:5:14.
   let r6p1_dep_src =
-    #|#verify pub fn flip(a : Bool = true, b : Bool = false) -> Bool { a }
-    #|#verify pub fn g(w : Bool = {
+    #|pub fn flip(a : Bool = true, b : Bool = false) -> Bool { a }
+    #|pub fn g(w : Bool = {
     #|  let _ = 0
     #|  let _ = 0
     #|  assert(flip(b=false, a=true))
@@ -26349,8 +25500,8 @@ test "builtin assert: typing, arity, named args, non-diverging guard, and user s
   assert_true(r6p1_dep_cr.diagnostics.length() == 0, check_result_to_json(r6p1_dep_cr.diagnostics))
   let r6p1_c_src =
     #|import "r6p1dep"
-    #|#verify pub fn pick(a : Bool = true, b : Bool = false) -> Bool { a }
-    #|#verify pub fn f() -> Bool {
+    #|pub fn pick(a : Bool = true, b : Bool = false) -> Bool { a }
+    #|pub fn f() -> Bool {
     #|  let _ = 0
     #|  assert(pick(false, true))
     #|  r6p1dep::g()
@@ -26413,8 +25564,8 @@ test "builtin assert: typing, arity, named args, non-diverging guard, and user s
 
   // R6 P1-2: imported default arg call_type_args isolation at identical lib.pion:5:14.
   let r6p2_dep_src =
-    #|#verify pub fn flip[T](x : T) -> Bool { true }
-    #|#verify pub fn g(w : Bool = {
+    #|pub fn flip[T](x : T) -> Bool { true }
+    #|pub fn g(w : Bool = {
     #|  let _ = 0
     #|  let _ = 0
     #|  assert(flip(1))
@@ -26424,8 +25575,8 @@ test "builtin assert: typing, arity, named args, non-diverging guard, and user s
   assert_true(r6p2_dep_cr.diagnostics.length() == 0, check_result_to_json(r6p2_dep_cr.diagnostics))
   let r6p2_c_src =
     #|import "r6p2dep"
-    #|#verify pub fn pick[T](x : T) -> Bool { true }
-    #|#verify pub fn f() -> Bool {
+    #|pub fn pick[T](x : T) -> Bool { true }
+    #|pub fn f() -> Bool {
     #|  let _ = 0
     #|  assert(pick(true))
     #|  r6p2dep::g()
@@ -26679,7 +25830,6 @@ test "concurrency review rejects thread-local values at synchronous boundaries" 
     #|pub fn run(w : World) -> Unit { scope(w, fn(s) { spawn(s, worker) }) }
   )
   assert_true(ok, json)
-
 }
 
 ///|
@@ -27074,29 +26224,11 @@ test "unsafe function values respect package policy" {
 }
 
 ///|
-test "unsafe blocks report redundancy and reject verify" {
+test "unsafe blocks report redundancy" {
   let redundant = check_source_files_full("unsafe_test", ["unsafe_test.pion"], ["fn f() -> Int { unsafe { 1 } }"])
   assert_eq(redundant.diagnostics.length(), 0)
   assert_eq(redundant.tc.unsafe_lints.length(), 1)
   assert_eq(redundant.tc.unsafe_lints[0].code, "L_UNUSED_UNSAFE")
-  let (_, _, verify) = check_one("#verify\nfn f() -> Int { unsafe { 1 } }")
-  assert_true(verify.length() > 0 && verify[0].code == "E_VERIFY_UNSUPPORTED", diagnostics_array_to_json(verify))
-}
-
-///|
-test "unsafe callees are unsupported in verify even in allow and warn" {
-  let direct = "#verify_opaque\nunsafe fn raw(x : Int) -> Int { x }\n#verify\nfn f(x : Int) -> Int { raw(x) }\n"
-  let bound = "trait Read { unsafe fn get(self : Self) -> Int }\n#verify\nfn f[T : Read](x : T) -> Int { x.get() }\n"
-  for src in [direct, bound] {
-    for policy in ["#![allow_unsafe]\n", "#![warn_unsafe]\n"] {
-      let (_, _, ds) = check_one(src + policy)
-      let mut rejected = false
-      for d in ds {
-        rejected = rejected || d.code == "E_VERIFY_UNSUPPORTED" && d.message.contains("cannot call `unsafe fn`")
-      }
-      assert_true(rejected, diagnostics_array_to_json(ds))
-    }
-  }
 }
 
 ///|
@@ -27803,219 +26935,6 @@ test "pure_immut_send_cache wide tree, 129-chain, Shift40, Rot77, and conditiona
   }
   assert_eq(ty_is_pure_immut_send(cr_q20.tc, TStruct("DagField", [])), true)
   assert_eq(ty_is_pure_immut_send(cr_q20.tc, TStruct("BadDagField", [])), false)
-}
-
-///|
-fn alias_gate_test_check(
-  name : String, source : String, imports : Array[ImportedPkg], force : Bool,
-) -> CheckedPackage {
-  let (pkg, parse_diags) = parse_package_sources(name, [name + ".pion"], [source])
-  assert_true(parse_diags.length() == 0, check_result_to_json(parse_diags))
-  check_package_with_imports_mapped_plan_qt(
-    pkg, [], imports, [], [], true, false, None, false, 0, Map([]), false,
-    force_verify_alias=force,
-  )
-}
-
-///|
-fn alias_gate_test_compare(name : String, source : String, imports~ : Array[ImportedPkg] = []) -> CheckedPackage {
-  let optimized = alias_gate_test_check(name, source, imports, false)
-  let forced = alias_gate_test_check(name, source, imports, true)
-  assert_eq(check_result_to_json(optimized.diagnostics), check_result_to_json(forced.diagnostics))
-  optimized
-}
-
-///|
-let ALIAS_GATE_VERIFY_API : String =
-  #|#verify
-  #|pub fn verified(mut a : Array[Int], src : Array[Int]) -> Int { src.length() }
-
-///|
-test "alias gate: verified mut receiver triggers with no explicit mut argument" {
-  let declarations =
-    #|struct GateReceiver { mut a : Array[Int] }
-    #|#verify
-    #|fn GateReceiver::probe(mut self : GateReceiver, src : Array[Int]) -> Int { src.length() }
-  let source = declarations +
-    #|
-    #|fn run() -> Int {
-    #|  let mut item = GateReceiver::{ a: [1] }
-    #|  let src = item.a
-    #|  item.probe(src)
-    #|}
-  let cr = alias_gate_test_compare("receiver", source)
-  assert_true(alias_name_triggers(cr.tc.alias_call_names, "probe", false), "mut receiver must trigger")
-  assert_true(check_result_to_json(cr.diagnostics).contains("E_VERIFY_ALIASING"), check_result_to_json(cr.diagnostics))
-  let valid = declarations +
-    #|
-    #|fn run() -> Int {
-    #|  let mut item = GateReceiver::{ a: [1] }
-    #|  item.probe([2])
-    #|}
-  let positive = alias_gate_test_compare("receiver_positive", valid)
-  assert_true(positive.diagnostics.length() == 0, check_result_to_json(positive.diagnostics))
-}
-
-///|
-test "alias gate: non-simple defaults reach a fixed point" {
-  let source = ALIAS_GATE_VERIFY_API +
-    #|
-    #|fn outer(mut buf : Array[Int], n : Int = inner(mut buf)) -> Int { n }
-    #|fn inner(mut buf : Array[Int], n : Int = verified(mut buf, [0])) -> Int { n }
-    #|fn run() -> Int { let mut buf = [1]; outer(mut buf) }
-  let cr = alias_gate_test_compare("defaults", source)
-  assert_true(alias_name_triggers(cr.tc.alias_call_names, "outer", false), "default closure did not reach outer")
-  assert_true(alias_name_triggers(cr.tc.alias_call_names, "inner", false), "default call did not trigger")
-}
-
-///|
-test "alias gate: mut trait methods trigger with bounds only" {
-  let source = ALIAS_GATE_VERIFY_API +
-    #|
-    #|trait GateStep { fn step(mut self : Self, src : Self) -> Int }
-    #|fn run[T : GateStep](mut a : T, b : T) -> Int { a.step(b) }
-    #|struct Unrelated { n : Int }
-    #|fn Unrelated::step(self : Unrelated) -> Int { self.n }
-    #|fn ordinary(a : Unrelated) -> Int { a.step() }
-  let cr = alias_gate_test_compare("bounds", source)
-  assert_true(alias_name_triggers(cr.tc.alias_call_names, "step", true), "bound call must trigger")
-  assert_true(!alias_name_triggers(cr.tc.alias_call_names, "step", false), "plain call must not trigger")
-  assert_true(check_result_to_json(cr.diagnostics).contains("E_VERIFY_ALIASING"), check_result_to_json(cr.diagnostics))
-  let positive = alias_gate_test_compare("bounds_positive", ALIAS_GATE_VERIFY_API +
-    #|
-    #|trait GateStep { fn step(mut self : Self, src : Array[Int]) -> Int }
-    #|fn run[T : GateStep](mut a : T) -> Int { a.step([2]) }
-  )
-  assert_true(positive.diagnostics.length() == 0, check_result_to_json(positive.diagnostics))
-}
-
-///|
-test "alias gate: inherent and trait impl bodies accept distinct arguments" {
-  let source = ALIAS_GATE_VERIFY_API +
-    #|
-    #|struct Foo { n : Int }
-    #|fn Foo::m(self : Foo) -> Int { let mut buf = [1]; verified(mut buf, [2]) }
-    #|trait Probe { fn run(self : Self) -> Int }
-    #|impl Probe for Foo {
-    #|  fn run(self : Foo) -> Int { let mut buf = [1]; verified(mut buf, [2]) }
-    #|}
-  let cr = alias_gate_test_compare("impl_positive", source)
-  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
-}
-
-///|
-test "alias gate: move parameters trigger without move syntax at the call" {
-  let source = ALIAS_GATE_VERIFY_API +
-    #|
-    #|fn consume(move buf : Array[Int]) -> Int { buf.length() }
-    #|fn run() -> Int { consume([1]) }
-  let cr = alias_gate_test_compare("move_param", source)
-  assert_eq(cr.tc.alias_call_names.get("consume"), Some(1))
-  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
-  let (pkg, _) = parse_package_sources("move_param", ["move_param.pion"], [source])
-  match pkg.files[0].decls[2] {
-    DFn(fd) => {
-      assert_true(!stmts_has_move(fd.body), "literal argument has no move syntax")
-      assert_true(stmts_call_alias_name(cr.tc.alias_call_names, fd.body, false), "move parameter must trigger")
-    }
-    _ => abort("expected caller")
-  }
-}
-
-///|
-test "alias gate: indirect callees and imported bound names reach the scanner" {
-  let dep = alias_gate_test_compare("dep", "pub trait GateStep { fn step(mut self : Self, src : Array[Int]) -> Int }")
-  let source =
-    #|import "dep"
-    #|struct Box[T] { value : T }
-    #|trait Probe { fn run(self : Self) -> Int }
-    #|impl[T : dep::GateStep] Probe for Box[T] {
-    #|  fn run(self : Box[T]) -> Int { let mut value = self.value; value.step([2]) }
-    #|}
-    #|fn indirect(callbacks : Array[() -> Int]) -> Int { callbacks[0]() }
-  let cr = alias_gate_test_compare("imported_bounds", source, imports=[ImportedPkg::{ name: "dep", tc: dep.tc }])
-  let names = cr.tc.alias_call_names
-  assert_eq(names.get("step"), Some(2))
-  let (pkg, _) = parse_package_sources("imported_bounds", ["imported_bounds.pion"], [source])
-  for decl in pkg.files[0].decls {
-    match decl {
-      DImpl(impl_decl) => {
-        let method = impl_decl.methods[0]
-        assert_eq(method.type_bounds.length(), 0)
-        assert_true(!stmts_call_alias_name(names, method.body, false), "unbounded method must skip imported bound name")
-        assert_true(stmts_call_alias_name(names, method.body, impl_decl.type_bounds.length() > 0), "impl bound must trigger")
-      }
-      DFn(fd) if fd.name == "indirect" =>
-        assert_true(stmts_call_alias_name(Map([]), fd.body, false), "indirect callee must trigger without a name")
-      _ => ()
-    }
-  }
-}
-
-///|
-test "alias gate: missing mut retains diagnostics" {
-  let source = ALIAS_GATE_VERIFY_API +
-    #|
-    #|fn run() -> Int { let mut buf = [1]; verified(buf, [2]) }
-  let cr = alias_gate_test_compare("missing", source)
-  assert_true(cr.diagnostics.length() > 0, "missing mut must still be diagnosed")
-}
-
-///|
-test "alias gate: closure, initializer and test bodies are scanned" {
-  let source = ALIAS_GATE_VERIFY_API +
-    #|
-    #|fn run() -> Int {
-    #|  let cb = fn() { let mut buf = [1]; verified(mut buf, [2]) }
-    #|  cb()
-    #|}
-    #|let result : Int = { let mut buf = [1]; verified(mut buf, [2]) }
-    #|test "body" { let mut buf = [1]; let _ = verified(mut buf, [2]) }
-  let cr = alias_gate_test_compare("bodies", source)
-  let (pkg, _) = parse_package_sources("bodies", ["bodies.pion"], [source])
-  let names = cr.tc.alias_call_names
-  for decl in pkg.files[0].decls {
-    match decl {
-      DFn(fd) if fd.name == "run" => assert_true(stmts_call_alias_name(names, fd.body, false), "closure must be scanned")
-      DConst(cd) => assert_true(expr_calls_alias_name(names, cd.value, false), "initializer must be scanned")
-      DTest(td) => assert_true(stmts_call_alias_name(names, td.body, false), "test must be scanned")
-      _ => ()
-    }
-  }
-}
-
-///|
-test "alias gate: unrelated name collisions conservatively keep tracking" {
-  let source = ALIAS_GATE_VERIFY_API +
-    #|
-    #|struct SameName { n : Int }
-    #|fn SameName::verified(self : SameName) -> Int { self.n }
-    #|fn plain(s : SameName) -> Int { s.verified() }
-  let cr = alias_gate_test_compare("collision", source)
-  assert_true(alias_name_triggers(cr.tc.alias_call_names, "verified", false), "collision must remain conservative")
-}
-
-///|
-test "alias gate: imported names participate in the local default closure" {
-  let dep = alias_gate_test_compare("dep", ALIAS_GATE_VERIFY_API)
-  let source =
-    #|import "dep"
-    #|fn local(mut buf : Array[Int], n : Int = dep::verified(mut buf, [0])) -> Int { n }
-    #|fn run() -> Int { let mut buf = [1]; local(mut buf) }
-  let cr = alias_gate_test_compare("cross", source, imports=[ImportedPkg::{ name: "dep", tc: dep.tc }])
-  assert_true(alias_name_triggers(cr.tc.alias_call_names, "local", false), "import must be visible to default closure")
-}
-
-///|
-test "alias gate: renamed public re-exports propagate trigger names" {
-  let dep = alias_gate_test_compare("dep", ALIAS_GATE_VERIFY_API)
-  let imports = [ImportedPkg::{ name: "dep", tc: dep.tc }]
-  let bridge = alias_gate_test_compare("bridge", "import \"dep\"\npub use dep::verified as renamed\n", imports=imports)
-  assert_true(alias_name_triggers(bridge.tc.alias_call_names, "renamed", false), "renamed export must trigger")
-  let source =
-    #|import "bridge"
-    #|fn run() -> Int { let mut buf = [1]; bridge::renamed(mut buf, [2]) }
-  let _ = alias_gate_test_compare("reexport", source, imports=[ImportedPkg::{ name: "bridge", tc: bridge.tc }])
 }
 
 ///|
