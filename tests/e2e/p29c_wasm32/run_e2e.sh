@@ -9689,7 +9689,7 @@ let USED_UNIT_STR : String = "USED_UNIT_KEEP_5678"
 let SIDE_EFFECT_VAL : Int = unsafe { host_on_init() }
 
 fn get_unit_sum() -> Int {
-  USED_UNIT_STR.length() + SIDE_EFFECT_VAL
+  USED_UNIT_STR.length() + USED_UNIT_STR.code_unit_at(0) + SIDE_EFFECT_VAL
 }
 EOF
 cat > "$DCE_DIR/app/main.pion" <<'EOF'
@@ -9753,8 +9753,8 @@ let initCalls = 0;
 const uInst = new WebAssembly.Instance(uMod, { env: { on_init: () => { initCalls++; return 100; } } });
 const r1 = uInst.exports.check_runtime() | 0;
 const r2 = uInst.exports.check_runtime() | 0;
-// "USED_UNIT_KEEP_5678".length (19) + 100 + "USED_LIB_KEEP_1111".length (18) = 137
-assert(r1 === 137 && r2 === 137, `unit_dce runtime result mismatch: r1=${r1} r2=${r2}`);
+// "USED_UNIT_KEEP_5678".length (19) + 'U' (85) + 100 + "USED_LIB_KEEP_1111".length (18) = 222
+assert(r1 === 222 && r2 === 222, `unit_dce runtime result mismatch: r1=${r1} r2=${r2}`);
 assert(initCalls === 1, `unit_dce side-effect init must run exactly once, got ${initCalls}`);
 console.log("  wasm_dce_p0 (trap_panic + multi_pkg_unit_dce + runtime): OK");
 ' "$DCE_DIR/trap_on.wasm" "$DCE_DIR/trap_off.wasm" "$DCE_DIR/unit_dce.wasm" "$PION_WASM_RT"

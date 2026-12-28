@@ -424,5 +424,130 @@ EOF
   check_wasm_oob bytes_read_u64_oob 8 10 "$TMP_DIR/wc_rel.wasm"
   flush_wasm_batch
   echo "4. wasm32 --release Node parity & 13 OOB/wrap/shrunk trap cases -> OK"
+
+  cat > "$TMP_DIR/wasm_static_lut.pion" <<'EOF'
+let k_u32 : ImmArray[UInt] = [0x428a2f98U, 0x71374491U, 0xb5c0fbcfU, 0xe9b5dba5U]
+let k_i32 : ImmArray[Int] = [11, 22, 33, 44]
+let k_b : ImmArray[Byte] = [b'\x01', b'\x02', b'\x03', b'\x04']
+let k_i64 : ImmArray[Int64] = [100L, -200L]
+let k_str : ImmArray[String] = ["alpha", "beta"]
+let k_raw : ImmBytes = ImmBytes::from_string("01234567")
+let k_raw3 : ImmBytes = ImmBytes::from_string("abc")
+let k_ascii : String = "Pion"
+let k_utf : String = "é猫"
+fn static_ok(x : Int, bs : Bytes) -> Int {
+  let m = x & 3
+  let b0 = bs[0].to_int() & 3
+  let u = k_u32[m] ^ k_u32[0] ^ k_u32[3]
+  let s = k_i32[m] + k_i32[0] + k_i32[3] + k_b[b0].to_int() + k_b[0].to_int() + k_b[3].to_int()
+  let w = k_raw.read_u32_le(x & 4).to_int() + k_raw.read_u32_le(0).to_int() + k_raw.read_u32_le(4).to_int()
+  let t = k_ascii.code_unit_at(0) + k_ascii.code_unit_at(x & 3) + k_utf.code_unit_at(0) + k_utf.code_unit_at(4)
+  u.to_int() ^ s ^ w ^ t ^ k_i64[x & 1].to_int() ^ k_str[x & 1].length()
+}
+fn static_mut_neg(s : String) -> Int {
+  let mut b = s.code_unit_at(0)
+  b = -1
+  k_i32[b]
+}
+pub fn main(world : World) -> Int {
+  let args = args_get(world)
+  let mode = if args.length() > 1 { args[1] } else { "ok" }
+  if mode == "ok" {
+    let bs = Bytes::new(4)
+    bs[0] = b'\xfe'
+    let out = static_ok(-1, bs) + static_ok(2, bs) + k_raw[7].to_int() + k_raw[0].to_int()
+    io_println(world, out.to_string() + ":" + k_str[0] + ":" + k_str[1])
+  } else if mode == "dyn_neg" {
+    let i = if args.length() > 2 { args[2].to_int().unwrap_or(0) } else { -1 }
+    io_println(world, k_u32[i].to_string())
+  } else if mode == "dyn_len" {
+    let i = if args.length() > 2 { args[2].to_int().unwrap_or(0) } else { 4 }
+    io_println(world, k_i32[i].to_string())
+  } else if mode == "lit_neg" {
+    io_println(world, k_i32[-1].to_string())
+  } else if mode == "lit_len" {
+    io_println(world, k_b[4].to_int().to_string())
+  } else if mode == "str_lit_oob" {
+    io_println(world, k_str[2])
+  } else if mode == "i64_mask_oob" {
+    let x = if args.length() > 2 { args[2].to_int().unwrap_or(0) } else { 4 }
+    io_println(world, k_i32[x & 2147483647].to_string())
+  } else if mode == "bytes_w4_oob" {
+    io_println(world, k_raw.read_u32_le(5).to_string())
+  } else if mode == "bytes_w4_neg" {
+    io_println(world, k_raw.read_u32_le(-1).to_string())
+  } else if mode == "bytes3_w4_oob" {
+    io_println(world, k_raw3.read_u32_le(0).to_string())
+  } else if mode == "mut_neg" {
+    io_println(world, static_mut_neg("a").to_string())
+  } else {
+    panic("unknown mode: " + mode)
+  }
+  0
+}
+EOF
+  "$PIONC" build --release -o "$TMP_DIR/wsl_nat" "$TMP_DIR/wasm_static_lut.pion"
+  "$PIONC" build --release --no-provenance --target wasm32 --emit-ssa "$TMP_DIR/wsl_rel.ssa" -o "$TMP_DIR/wsl_rel.wasm" "$TMP_DIR/wasm_static_lut.pion"
+  WSL_FN="$(awk '/fn_static_ok\(/{p=1} p{print} p && /^}/{exit}' "$TMP_DIR/wsl_rel.ssa")"
+  [ -n "$WSL_FN" ] || { echo "FAIL: missing fn_static_ok in wasm_static_lut.ssa" >&2; exit 1; }
+  printf '%s\n' "$WSL_FN" | grep -Eq 'w_arr_get|w_arr_ep|arr_oob|br4_oob|str_oob|\$pion_const_' && {
+    echo "FAIL: wasm32 static_ok kept helper/oob/const load:" >&2
+    printf '%s\n' "$WSL_FN" >&2
+    exit 1
+  }
+  [ "$(printf '%s\n' "$WSL_FN" | grep -c 'call \$pion_panic_oob')" = "1" ] || {
+    echo "FAIL: wasm32 static_ok expected only bs[0] panic_oob:" >&2
+    printf '%s\n' "$WSL_FN" >&2
+    exit 1
+  }
+  NAT_WSL="$("$TMP_DIR/wsl_nat" ok)"
+  printf 'ok\t%s\t%s\t\t\n' "$TMP_DIR/wsl_rel.wasm" "$NAT_WSL" >> "$WASM_BATCH_TSV"
+  check_wasm_oob dyn_neg -1 4 "$TMP_DIR/wsl_rel.wasm"
+  check_wasm_oob dyn_len 4 4 "$TMP_DIR/wsl_rel.wasm"
+  check_wasm_oob lit_neg -1 4 "$TMP_DIR/wsl_rel.wasm"
+  check_wasm_oob lit_len 4 4 "$TMP_DIR/wsl_rel.wasm"
+  check_wasm_oob str_lit_oob 2 2 "$TMP_DIR/wsl_rel.wasm"
+  check_wasm_oob i64_mask_oob 4 4 "$TMP_DIR/wsl_rel.wasm"
+  check_wasm_oob bytes_w4_oob 5 8 "$TMP_DIR/wsl_rel.wasm"
+  check_wasm_oob bytes_w4_neg -1 8 "$TMP_DIR/wsl_rel.wasm"
+  check_wasm_oob bytes3_w4_oob 0 3 "$TMP_DIR/wsl_rel.wasm"
+  check_wasm_oob mut_neg -1 4 "$TMP_DIR/wsl_rel.wasm"
+  flush_wasm_batch
+  echo "5. wasm32 --release static_hdrs BCE SSA & 10 OOB/width/neg trap cases -> OK"
+
+  mkdir -p "$TMP_DIR/emb_pkg/src"
+  python3 -S - "$TMP_DIR/emb_pkg/src" <<'PY'
+import os, sys
+d = sys.argv[1]
+open(os.path.join(d, "b4095.bin"), "wb").write(b"\x11" * 4094 + b"\xab")
+open(os.path.join(d, "b4096.bin"), "wb").write(b"\x22" * 4095 + b"\xcd")
+PY
+  cat > "$TMP_DIR/emb_pkg/pion.toml" <<'EOF'
+[package]
+name = "emb_bce"
+version = "0.1.0"
+EOF
+  cat > "$TMP_DIR/emb_pkg/src/main.pion" <<'EOF'
+let B4095 : ImmBytes = include_bytes("b4095.bin")
+let B4096 : ImmBytes = include_bytes("b4096.bin")
+fn read4095() -> Int { B4095[4094].to_int() }
+pub fn main(world : World) -> Int {
+  io_println(world, read4095().to_string() + ":" + B4096[4095].to_int().to_string())
+  0
+}
+EOF
+  "$PIONC" build --release --no-provenance --target wasm32 --emit-ssa "$TMP_DIR/emb_inline.ssa" -o "$TMP_DIR/emb_inline.wasm" "$TMP_DIR/emb_pkg"
+  R4095_FN="$(awk '/fn_read4095\(/{p=1} p{print} p && /^}/{exit}' "$TMP_DIR/emb_inline.ssa")"
+  [ -n "$R4095_FN" ] || { echo "FAIL: missing fn_read4095 in emb_inline.ssa" >&2; exit 1; }
+  printf '%s\n' "$R4095_FN" | grep -Eq 'w_arr_get|w_arr_ep|arr_oob|bytes_oob|br4_oob|pion_panic_oob|\$pion_const_' && {
+    echo "FAIL: wasm32 read4095 kept helper/oob/const load:" >&2
+    printf '%s\n' "$R4095_FN" >&2
+    exit 1
+  }
+  "$PIONC" build --release --no-provenance --target wasm32 -o "$TMP_DIR/emb_blob.wasm" "$TMP_DIR/emb_pkg"
+  [ "$(wc -c < "$TMP_DIR/emb_blob.wasm")" -ge 4096 ] || { echo "FAIL: emb_blob.wasm missing 4096B blob" >&2; exit 1; }
+  printf 'ok\t%s\t%s\t\t\n' "$TMP_DIR/emb_blob.wasm" "171:205" >> "$WASM_BATCH_TSV"
+  flush_wasm_batch
+  echo "6. wasm32 --release include_bytes 4095B inline BCE & 4096B blob pure-static-index -> OK"
 fi
 echo "=== downward_bce: ALL PASSED ==="

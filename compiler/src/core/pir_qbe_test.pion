@@ -12883,6 +12883,14 @@ test "pir scale=0 lut bce, static table bce, and merged vchk guards" {
   "  acc\n" +
   "}\n" +
   "pub fn static_get_256(x : Int) -> Int { let b = x & 255; sl256[b] }\n" +
+  "pub fn static_get_lit_ok() -> Int { sl256[0] + sl256[255] }\n" +
+  "pub fn static_get_lit_neg() -> Int { sl256[-1] }\n" +
+  "pub fn static_get_lit_len() -> Int { sl256[256] }\n" +
+  "pub fn static_bytes_lit_ok() -> UInt { sb256.read_u32_le(0) + sb256.read_u32_le(252) }\n" +
+  "pub fn static_bytes_lit_neg() -> UInt { sb256.read_u32_le(-1) }\n" +
+  "pub fn static_bytes_lit_oob() -> UInt { sb256.read_u32_le(253) }\n" +
+  "pub fn static_bytes3_lit_oob() -> UInt { sb3.read_u32_le(0) }\n" +
+  "pub fn static_get_i64_mask(x : Int) -> Int { sl256[x & 2147483647] }\n" +
   "pub fn static_get_bs0(bs : Bytes) -> Int { let b = bs[0].to_int(); sl256[b] }\n" +
   "pub fn static_get_200(x : Int) -> Int { sl200[x & 255] }\n" +
   "pub fn static_bytes_w4_ok(x : Int) -> UInt { sb256.read_u32_le(x & 252) }\n" +
@@ -13055,6 +13063,14 @@ test "pir scale=0 lut bce, static table bce, and merged vchk guards" {
   }
   let sg256 = pir_test_extract_fn_ssa(nat.ssa, "fn_static_get_256(")
   assert_true(sg256.length() > 20 && !sg256.contains("arr_oob") && !sg256.contains("bytes_oob") && !sg256.contains("pion_panic_oob"), "static_get_256 must drop static table OOB:\n" + sg256)
+  for name in ["static_get_lit_ok", "static_bytes_lit_ok"] {
+    let f = pir_test_extract_fn_ssa(nat.ssa, "fn_" + name + "(")
+    assert_true(f.length() > 20 && !f.contains("_oob") && !f.contains("pion_panic_oob"), name + " must drop static literal-index OOB:\n" + f)
+  }
+  for name in ["static_get_lit_neg", "static_get_lit_len", "static_get_i64_mask", "static_bytes_lit_neg", "static_bytes_lit_oob", "static_bytes3_lit_oob"] {
+    let f = pir_test_extract_fn_ssa(nat.ssa, "fn_" + name + "(")
+    assert_true(f.contains("_oob") && f.contains("pion_panic_oob"), name + " must keep OOB:\n" + f)
+  }
   let sbw4 = pir_test_extract_fn_ssa(nat.ssa, "fn_static_bytes_w4_ok(")
   assert_true(sbw4.length() > 20 && !sbw4.contains("br4_oob") && !sbw4.contains("bytes_oob") && !sbw4.contains("pion_panic_oob"), "static_bytes_w4_ok must drop static bytes OOB:\n" + sbw4)
   let sbs0 = pir_test_extract_fn_ssa(nat.ssa, "fn_static_get_bs0(")
@@ -13087,9 +13103,23 @@ test "pir scale=0 lut bce, static table bce, and merged vchk guards" {
   assert_true(fast_of(vbw).length() > 20 && !fast_of(vbw).contains("_oob") && vbw_vchk.contains(", 8\n") && vbw_vchk.contains(" =l loadl ") && count_sub(vbw_vchk, " =w csgel ") == 3 && count_sub(vbw_vchk, " =w csltl ") == 2, "vchk_bytes_write must keep writable cap check and merge range guards:\n" + vbw)
   let wm255 = pir_test_extract_fn_ssa(wasm.ssa, "fn_mask_255_loop(")
   assert_true(wm255.contains("@wh_fast_") && !wm255.contains("@wh_vchk_") && !wm255.contains("@wh_slow_") && (wm255.contains("__pion_w_arr_get") || wm255.contains("arr_oob")), "wasm32 mask_255_loop must keep static xs BCE and lut check:\n" + wm255)
-  for name in ["ifbreak_rt_no_clone", "ifbreak_static_lut", "static_get_256"] {
+  let wif_rt = pir_test_extract_fn_ssa(wasm.ssa, "fn_ifbreak_rt_no_clone(")
+  assert_true(!wif_rt.contains("@wh_fast_") && (wif_rt.contains("pion_panic_oob") || wif_rt.contains("__pion_w_arr_get")), "wasm32 ifbreak_rt_no_clone must keep checks:\n" + wif_rt)
+  let wib = pir_test_extract_fn_ssa(wasm.ssa, "fn_ifbreak_static_lut(")
+  assert_true(wib.length() > 20 && !wib.contains("@wh_fast_") && !wib.contains("__pion_w_arr_get") && !wib.contains("arr_oob") && !wib.contains("$pion_const_") && wib.contains("str_oob"), "wasm32 ifbreak_static_lut must drop static table check/helper while keeping str_oob:\n" + wib)
+  for name in ["static_get_256", "static_get_lit_ok", "static_bytes_w4_ok", "static_bytes_lit_ok"] {
     let wf = pir_test_extract_fn_ssa(wasm.ssa, "fn_" + name + "(")
-    assert_true(!wf.contains("@wh_fast_") && (wf.contains("pion_panic_oob") || wf.contains("__pion_w_arr_get")), "wasm32 " + name + " must keep checks:\n" + wf)
+    assert_true(wf.length() > 20 && !wf.contains("@wh_fast_") && !wf.contains("__pion_w_arr_get") && !wf.contains("_oob") && !wf.contains("pion_panic_oob") && !wf.contains("$pion_const_"), "wasm32 " + name + " must drop static table check/helper:\n" + wf)
+  }
+  let wsbs0 = pir_test_extract_fn_ssa(wasm.ssa, "fn_static_get_bs0(")
+  assert_true(!wsbs0.contains("__pion_w_arr_get") && !wsbs0.contains("arr_oob") && !wsbs0.contains("$pion_const_sl256") && wsbs0.contains("bytes_oob"), "wasm32 static_get_bs0 must drop sl256 helper while keeping bs[0] check:\n" + wsbs0)
+  for name in ["static_get_200", "static_get_lit_neg", "static_get_lit_len", "static_get_i64_mask", "static_nonbce_join_neg", "static_nonbce_shadow_neg", "static_nonbce_branch_neg", "static_nonbce_mut_neg"] {
+    let wf = pir_test_extract_fn_ssa(wasm.ssa, "fn_" + name + "(")
+    assert_true(wf.contains("__pion_w_arr_get") || (wf.contains("arr_oob") && wf.contains("pion_panic_oob")), "wasm32 " + name + " must keep OOB check:\n" + wf)
+  }
+  for name in ["static_bytes_w4_bad", "static_bytes3_w4_bad", "static_bytes_lit_neg", "static_bytes_lit_oob", "static_bytes3_lit_oob"] {
+    let wf = pir_test_extract_fn_ssa(wasm.ssa, "fn_" + name + "(")
+    assert_true(wf.contains("br4_oob") && wf.contains("pion_panic_oob"), "wasm32 " + name + " must keep br4_oob:\n" + wf)
   }
 }
 
