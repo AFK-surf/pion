@@ -2,37 +2,10 @@
 ///| `parse` and by the streaming `Reader`) and `Double` formatting. Text ->
 ///| `Double` conversion is the builtin `String::to_double` (see `rd_double_at`).
 
-/// Result of scanning one JSON number at `src[start..end)`; one per `Reader`,
-/// refilled in place by `num_scan` (no allocation per number).
-struct NumScan {
-  /// `""` when the text is a valid JSON number, otherwise the reason.
-  mut err : String
-  mut end : Int
-  mut neg : Bool
-  /// No fraction and no exponent.
-  mut is_int : Bool
-  /// Integer magnitude when `is_int` (valid only when `!mag_overflow`); with a
-  /// fraction, the digits without the point while they stay `<= 2^53`
-  /// (`mag_overflow` past that), for `num_fast_double`.
-  mut mag : UInt64
-  mut mag_overflow : Bool
-  /// Where the digits start, where the integer digits end (the `.`, if any),
-  /// where the fraction ends, and the exponent, saturated above `Int` max
-  /// length + `Double` exponent range (`+/-10^12`).
-  mut digits : Int
-  mut dot : Int
-  mut mend : Int
-  mut exp : Int64
-}
-
-fn num_scan_new() -> NumScan {
-  NumScan::{ err: "", end: 0, neg: false, is_int: false, mag: 0UL, mag_overflow: false, digits: 0, dot: -1, mend: 0, exp: 0L }
-}
-
-fn num_fail(ns : NumScan, err : String, end : Int) -> Unit {
-  ns.err = err
-  ns.end = end
-  ns.is_int = false
+fn num_fail(r : Reader, err : String, end : Int) -> Unit {
+  r.ns_err = err
+  r.ns_end = end
+  r.ns_is_int = false
 }
 
 fn num_is_digit(c : Int) -> Bool {
@@ -48,12 +21,12 @@ fn num_code(src : String, i : Int, n : Int) -> Int {
 }
 
 /// Scans `-? (0 | [1-9][0-9]*) (. [0-9]+)? ([eE] [+-]? [0-9]+)?` at `start`
-/// into `ns`. O(length); never allocates. One pass also gathers what
+/// into `r.ns_*`. O(length); never allocates. One pass also gathers what
 /// Clinger's fast path needs: `mag` keeps accumulating the fraction digits
 /// (the digits as written, without the point) until the value would pass
 /// `2^53`, where `mag_overflow` is set instead (that only happens with a
 /// fraction, so `is_int` numbers keep their exact `UInt64` magnitude).
-fn num_scan(ns : NumScan, src : String, start : Int) -> Unit {
+fn num_scan(r : Reader, src : String, start : Int) -> Unit {
   let n = src.length()
   let mut i = start
   let mut c = num_code(src, i, n)
@@ -62,9 +35,9 @@ fn num_scan(ns : NumScan, src : String, start : Int) -> Unit {
     i = i + 1
     c = num_code(src, i, n)
   }
-  ns.neg = neg
+  r.ns_neg = neg
   if !num_is_digit(c) {
-    return num_fail(ns, "expected digit", i)
+    return num_fail(r, "expected digit", i)
   }
   let mut mag = 0UL
   let mut ovf = false
@@ -73,7 +46,7 @@ fn num_scan(ns : NumScan, src : String, start : Int) -> Unit {
     i = i + 1
     c = num_code(src, i, n)
     if num_is_digit(c) {
-      return num_fail(ns, "leading zero in number", i)
+      return num_fail(r, "leading zero in number", i)
     }
   } else {
     // The first digit is already loaded. Another 18 always fit in UInt64.
@@ -108,7 +81,7 @@ fn num_scan(ns : NumScan, src : String, start : Int) -> Unit {
     i = i + 1
     let d0 = num_code(src, i, n) - 48
     if d0.to_uint() > 9U {
-      return num_fail(ns, "expected digit after decimal point", i)
+      return num_fail(r, "expected digit after decimal point", i)
     }
     // With mag <= 2^53, even the first rejected multiply-add fits in UInt64.
     if !ovf && mag <= 9007199254740992UL {
@@ -147,7 +120,7 @@ fn num_scan(ns : NumScan, src : String, start : Int) -> Unit {
       i = i + 1
     }
     if !num_is_digit(num_code(src, i, n)) {
-      return num_fail(ns, "expected digit in exponent", i)
+      return num_fail(r, "expected digit in exponent", i)
     }
     while true {
       let c = num_code(src, i, n)
@@ -163,31 +136,31 @@ fn num_scan(ns : NumScan, src : String, start : Int) -> Unit {
       exp = 0L - exp
     }
   }
-  ns.digits = if neg { start + 1 } else { start }
-  ns.mend = mend
-  ns.dot = dot
-  ns.exp = exp
-  if ns.err.length() != 0 {
-    ns.err = ""
+  r.ns_digits = if neg { start + 1 } else { start }
+  r.ns_mend = mend
+  r.ns_dot = dot
+  r.ns_exp = exp
+  if r.ns_err.length() != 0 {
+    r.ns_err = ""
   }
-  ns.end = i
-  ns.is_int = i == dot
-  ns.mag = mag
-  ns.mag_overflow = ovf
+  r.ns_end = i
+  r.ns_is_int = i == dot
+  r.ns_mag = mag
+  r.ns_mag_overflow = ovf
 }
 
-/// The number `num_scan` just scanned into `ns`, rewritten without changing
+/// The number `num_scan` just scanned into `r.ns_*`, rewritten without changing
 /// its value as `-?0.<digits>e<p>`: the significant digits as written, from the
 /// first to the last non-zero one (no rounding), with the decimal exponent
 /// folded in and `p` clamped to +/-400 (beyond that the value is 0 or Infinity
 /// whatever the digits). Every platform's `strtod` then reads the plainest
 /// form of the number.
-fn num_plain(ns : NumScan, src : String) -> String {
-  let dot = ns.dot
+fn num_plain(r : Reader, src : String) -> String {
+  let dot = r.ns_dot
   let mut f = -1
   let mut l = 0
-  let mut i = ns.digits
-  while i < ns.mend {
+  let mut i = r.ns_digits
+  while i < r.ns_mend {
     if src.code_unit_at(i) > 48 {
       if f < 0 {
         f = i
@@ -198,14 +171,14 @@ fn num_plain(ns : NumScan, src : String) -> String {
   }
   if f < 0 {
     // all zeros: `0.0e<p>`, keeping the sign
-    f = ns.digits
+    f = r.ns_digits
     l = f
   }
   // decimal point position relative to the first significant digit
-  let mut p = ns.exp + (if f > dot { dot - f + 1 } else { dot - f }).to_int64()
+  let mut p = r.ns_exp + (if f > dot { dot - f + 1 } else { dot - f }).to_int64()
   p = if p > 400L { 400L } else if p < -400L { -400L } else { p }
   let sb = StringBuilder()
-  sb.write_string(if ns.neg { "-0." } else { "0." })
+  sb.write_string(if r.ns_neg { "-0." } else { "0." })
   let split = dot > f && dot < l
   sb.write_substring(src, f, if split { dot } else { l + 1 })
   if split {
@@ -224,25 +197,25 @@ let num_pow10 : ImmArray[Double] = [
   1000000000000000000000.0, 10000000000000000000000.0,
 ]
 
-/// Clinger's fast path for the number `num_scan` just scanned into `ns`. When
+/// Clinger's fast path for the number `num_scan` just scanned into `r.ns_*`. When
 /// the digits as written, without the point, form an integer `w <= 2^53`
-/// (`ns.mag`, gathered by `num_scan`) and the decimal exponent `q` of the last
+/// (`r.ns_mag`, gathered by `num_scan`) and the decimal exponent `q` of the last
 /// digit is in `-22..22`, both `w` and `10^|q|` are exact `Double`s, so the one
 /// IEEE multiply (or divide) `w * 10^q` is the correctly rounded value.
 /// Otherwise NaN (never a JSON value), and the caller takes the general path.
 /// O(1); never allocates.
-fn num_fast_double(ns : NumScan) -> Double {
-  if ns.mag_overflow || ns.mag > 9007199254740992UL {
+fn num_fast_double(r : Reader) -> Double {
+  if r.ns_mag_overflow || r.ns_mag > 9007199254740992UL {
     return 0.0 / 0.0
   }
-  let q = ns.exp - (if ns.mend > ns.dot { ns.mend - ns.dot - 1 } else { 0 }).to_int64()
+  let q = r.ns_exp - (if r.ns_mend > r.ns_dot { r.ns_mend - r.ns_dot - 1 } else { 0 }).to_int64()
   if q < -22L || q > 22L {
     return 0.0 / 0.0
   }
-  let w = ns.mag.reinterpret_as_int64().to_double()
+  let w = r.ns_mag.reinterpret_as_int64().to_double()
   let qi = q.to_int()
   let d = if qi >= 0 { w * num_pow10[qi] } else { w / num_pow10[0 - qi] }
-  if ns.neg { -d } else { d }
+  if r.ns_neg { -d } else { d }
 }
 
 fn num_is_finite(d : Double) -> Bool {
