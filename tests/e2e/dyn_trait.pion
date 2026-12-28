@@ -39,9 +39,32 @@ impl Describe for Int {
   }
 }
 
+pub val struct BigVal {
+  a : Int64
+  b : Int64
+}
+
+impl Describe for BigVal {
+  fn describe(self : BigVal) -> String {
+    "big:" + self.a.to_string()
+  }
+  fn score(self : BigVal, bonus : Int) -> Int {
+    self.a.to_int() + self.b.to_int() + bonus
+  }
+}
+
 pub struct Holder {
   tag : String
   item : dyn Describe
+}
+
+pub struct PairBox {
+  a : (dyn Describe, Int)
+  b : Int
+}
+
+pub enum WrapBox {
+  MkPair((dyn Describe, Int), Int)
 }
 
 fn render(x : dyn Describe) -> String {
@@ -56,6 +79,48 @@ fn make_item(kind : Int) -> dyn Describe {
     return Rect::{ w: 3, h: 4 }
   }
   42
+}
+
+fn make_bb_item(kind : Int) -> dyn Describe {
+  if kind == 0 {
+    return black_box(Dog::{ name: "bbm" })
+  }
+  black_box(77)
+}
+
+fn bad_peq(d : dyn Describe) -> Bool {
+  let t = (Ok(1), Ok(1), d)
+  physical_equal(t, (Err(7), Ok(1), d))
+}
+
+fn bad_peq_if(c : Bool, d : dyn Describe) -> Bool {
+  let t = (Ok(1), Ok(1), d)
+  physical_equal(t, if c { (Err(7), Ok(1), d) } else { (Ok(2), Ok(1), d) })
+}
+
+fn bad_res_err(d : dyn Describe) -> Bool {
+  let t = (Ok(d), Ok(1))
+  physical_equal(t, (Ok(7), Err(9)))
+}
+
+fn snap_peq(c : Bool, t : ((dyn Describe, Int), Int)) -> Bool {
+  physical_equal(t, ((7, 1), if c { 2 } else { 3 }))
+}
+
+fn snap_bb(c : Bool) -> ((dyn Describe, Int), Int) {
+  black_box(((7, 1), if c { 2 } else { 3 }))
+}
+
+fn snap_arr_tup(c : Bool, d : dyn Describe) -> Array[(dyn Describe, Int)] {
+  black_box([(7, 1), if c { (d, 2) } else { (d, 3) }])
+}
+
+fn snap_struct_tup(c : Bool) -> PairBox {
+  PairBox::{ a: (7, 1), b: if c { 2 } else { 3 } }
+}
+
+fn snap_enum_tup(c : Bool) -> WrapBox {
+  MkPair((7, 1), if c { 2 } else { 3 })
 }
 
 pub fn main(world : World) -> Int {
@@ -149,6 +214,124 @@ pub fn main(world : World) -> Int {
   cur = Dog::{ name: "last" }
   if cur.describe() != "dog:last" {
     return 11
+  }
+
+  // 6. black_box & physical_equal implicit dyn Trait boxing
+  let bb_dog : dyn Describe = black_box(Dog::{ name: "bb" })
+  let bb_int : dyn Describe = black_box(13)
+  let bb_nested : dyn Describe = black_box(black_box(Dog::{ name: "nn" }))
+  if bb_dog.describe() != "dog:bb" || bb_int.describe() != "int:13" || bb_nested.describe() != "dog:nn" {
+    io_println(world, "FAIL bb direct")
+    return 12
+  }
+  if make_bb_item(0).describe() != "dog:bbm" || make_bb_item(1).describe() != "int:77" {
+    io_println(world, "FAIL bb return")
+    return 13
+  }
+  if render(black_box(Dog::{ name: "arg" })) != "dog:arg=13" || render(black_box(12)) != "int:12=22" {
+    io_println(world, "FAIL bb arg")
+    return 14
+  }
+  let bb_arr1 : Array[dyn Describe] = [black_box(Dog::{ name: "e" }), black_box(5)]
+  let bb_arr2 : Array[dyn Describe] = black_box([Dog::{ name: "f" }, 6])
+  bb_arr1.push(black_box(Dog::{ name: "p" }))
+  bb_arr1.push(black_box(8))
+  if bb_arr1[0].describe() != "dog:e" || bb_arr1[1].describe() != "int:5" ||
+  bb_arr1[2].describe() != "dog:p" || bb_arr1[3].describe() != "int:8" ||
+  bb_arr2[0].describe() != "dog:f" || bb_arr2[1].describe() != "int:6" {
+    io_println(world, "FAIL bb array")
+    return 15
+  }
+  let bb_opt1 : Option[dyn Describe] = black_box(Some(Dog::{ name: "o1" }))
+  let bb_opt2 : Option[dyn Describe] = Some(black_box(19))
+  let bb_o1s = match bb_opt1 { Some(v) => v.describe(); None => "none" }
+  let bb_o2s = match bb_opt2 { Some(v) => v.describe(); None => "none" }
+  if bb_o1s != "dog:o1" || bb_o2s != "int:19" {
+    io_println(world, "FAIL bb option")
+    return 16
+  }
+  let bb_res1 : Result[dyn Describe, Int] = black_box(Ok(Dog::{ name: "ok" }))
+  let bb_res2 : Result[Int, dyn Describe] = black_box(Err(21))
+  let bb_r1s = match bb_res1 { Ok(v) => v.describe(); Err(_) => "err" }
+  let bb_r2s = match bb_res2 { Err(v) => v.describe(); Ok(_) => "ok" }
+  if bb_r1s != "dog:ok" || bb_r2s != "int:21" {
+    io_println(world, "FAIL bb result")
+    return 17
+  }
+  let bb_tup1 : (dyn Describe, Int) = black_box((Dog::{ name: "t1" }, 1))
+  let bb_tup2 : (dyn Describe, Int) = black_box((23, 2))
+  let bb_tup3 : (dyn Describe, Int) = (black_box(Dog::{ name: "t3" }), 3)
+  if bb_tup1.0.describe() != "dog:t1" || bb_tup1.1 != 1 ||
+  bb_tup2.0.describe() != "int:23" || bb_tup2.1 != 2 ||
+  bb_tup3.0.describe() != "dog:t3" || bb_tup3.1 != 3 {
+    io_println(world, "FAIL bb tuple")
+    return 18
+  }
+  let bb_if1 : dyn Describe = black_box(if false { bb_dog } else { Dog::{ name: "el" } })
+  let bb_if2 : dyn Describe = black_box(if false { bb_dog } else { 29 })
+  let bb_if3 : dyn Describe = black_box(if true { bb_dog } else { 29 })
+  let bb_h = Holder::{ tag: "bb", item: black_box(Dog::{ name: "hf" }) }
+  let bb_clo : () -> dyn Describe = fn() -> dyn Describe { black_box(Dog::{ name: "cl" }) }
+  if bb_if1.describe() != "dog:el" || bb_if2.describe() != "int:29" ||
+  bb_if3.describe() != "dog:bb" || bb_h.item.describe() != "dog:hf" ||
+  bb_clo().describe() != "dog:cl" {
+    io_println(world, "FAIL bb if/holder/clo")
+    return 19
+  }
+  cur = black_box(Dog::{ name: "m1" })
+  if cur.describe() != "dog:m1" {
+    return 20
+  }
+  cur = black_box(31)
+  if cur.describe() != "int:31" {
+    return 21
+  }
+  let same_dog = Dog::{ name: "peq" }
+  let peq_d : dyn Describe = same_dog
+  let peq_i : dyn Describe = 37
+  let peq_t : (dyn Describe, Int) = (same_dog, 1)
+  let peq_ok_t = (Ok(1), peq_d)
+  if !physical_equal(peq_d, peq_d) ||
+  physical_equal(peq_d, same_dog) ||
+  physical_equal(peq_i, 37) ||
+  physical_equal(peq_d, black_box(same_dog)) ||
+  physical_equal(peq_i, black_box(37)) ||
+  physical_equal(peq_t, (same_dog, 1)) ||
+  physical_equal(peq_ok_t, (Ok(1), same_dog)) ||
+  physical_equal(bb_arr2, [same_dog]) ||
+  physical_equal(bb_opt1, Some(same_dog)) {
+    io_println(world, "FAIL physical_equal dyn")
+    return 22
+  }
+  let none_opt : Option[dyn Describe] = None
+  if !physical_equal(None, none_opt) || physical_equal([], bb_arr2) {
+    io_println(world, "FAIL physical_equal empty dyn")
+    return 23
+  }
+  let bb_big : dyn Describe = black_box(BigVal::{ a: 5L, b: 9L })
+  if bb_big.describe() != "big:5" || physical_equal(bb_big, BigVal::{ a: 5L, b: 9L }) {
+    io_println(world, "FAIL bb/peq val struct")
+    return 24
+  }
+  if bad_peq(peq_d) || bad_peq_if(true, peq_d) || bad_peq_if(false, peq_d) || bad_res_err(peq_d) {
+    io_println(world, "FAIL peq partial unresolved")
+    return 25
+  }
+  let sn_t : ((dyn Describe, Int), Int) = ((7, 1), 2)
+  let sn_r1 = snap_bb(true)
+  let sn_r2 = snap_bb(false)
+  if snap_peq(true, sn_t) || snap_peq(false, sn_t) || sn_r1.0.0.describe() != "int:7" || sn_r1.0.1 != 1 || sn_r1.1 != 2 || sn_r2.0.0.describe() != "int:7" || sn_r2.1 != 3 {
+    io_println(world, "FAIL snap tuple peq/bb")
+    return 26
+  }
+  let sn_arr = snap_arr_tup(false, peq_d)
+  let sn_pair = snap_struct_tup(true)
+  let sn_wrap = match snap_enum_tup(true) {
+    MkPair((v, n), k) => v.describe() == "int:7" && n == 1 && k == 2
+  }
+  if sn_arr[0].0.describe() != "int:7" || sn_arr[1].0.describe() != "dog:peq" || sn_pair.a.0.describe() != "int:7" || sn_pair.b != 2 || !sn_wrap {
+    io_println(world, "FAIL snap arr/struct/enum tuple")
+    return 27
   }
 
   io_println(world, "dyn_trait ok")
