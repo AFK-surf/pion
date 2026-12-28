@@ -955,7 +955,9 @@ E2E
 if [ "$MODE" = "e2e" ]; then
   # core-test.sh and p98 run inside the sharded E2E pool when split from --bootstrap-only (~14-20s).
   # The cli unit tests build C with the host cc, which may run `as`: ORIG_PATH.
-  printf '%s\n' 'PATH="$ORIG_PATH" PION_CACHE_DIR="$OUT_DIR/cas_core_e2e" sh "$ROOT_DIR/scripts/core-test.sh" "$PIONC"; RC=$?; rm -rf "$OUT_DIR/cas_core_e2e"; exit $RC' >> "$E2E_CMDS"
+  if [ "${PION_SKIP_CORE_TEST:-0}" != "1" ]; then
+    printf '%s\n' 'PATH="$ORIG_PATH" PION_CACHE_DIR="$OUT_DIR/cas_core_e2e" sh "$ROOT_DIR/scripts/core-test.sh" "$PIONC"; RC=$?; rm -rf "$OUT_DIR/cas_core_e2e"; exit $RC' >> "$E2E_CMDS"
+  fi
   printf '%s\n' 'PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p98_section_gc/run_e2e.sh" "$PIONC"' >> "$E2E_CMDS"
 fi
 cat >> "$E2E_CMDS" <<'E2E'
@@ -1042,7 +1044,7 @@ PION_P114_ALL=1 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p114_qbe_jtbl_edge_spi
 # P26-A: native link (c_sources .c/.cc invoke system cc/c++ which need real `as`).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/native_link/run_e2e.sh" "$PIONC"  # shard 1
 # LIBRARY_PATH static archives in the nativebin/testbin CAS (content-keyed, fail-closed bypasses).
-PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/libpath_bin_cache/run_e2e.sh" "$PIONC"  # shard 0
+PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/libpath_bin_cache/run_e2e.sh" "$PIONC"  # shard 1
 # P29-A: multi-target (--target all 9 POSIX/mobile targets, --emit-asm, --emit-staticlib, --emit-cdylib C host calls).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p29a_multi_target/run_e2e.sh" "$PIONC"  # shard 1
 PION_SHARD=2/6 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/wave_j1_soundness/run_e2e.sh" "$PIONC"  # shard 0

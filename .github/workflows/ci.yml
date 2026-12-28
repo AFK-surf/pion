@@ -564,7 +564,7 @@ jobs:
       # first beside the E2E pool instead of after it: the Zig one used to add its
       # whole 30-45 s, the wasmi one 11-30 s, serially to its shard. Both still run
       # with PION_CI_CACHE_ONLY=1 (they are the default-branch cache producers).
-      - name: test-linux (--e2e-only --shard ${{ matrix.shard }}/2; shard 0 + wasmi/invariants/repro, shard 1 + Zig cross E2E alongside)
+      - name: test-linux (--e2e-only --shard ${{ matrix.shard }}/2; shard 0 + wasmi, shard 1 + Zig cross E2E/invariants/repro alongside)
         id: zige2e
         env:
           PION_REQUIRE_SANITIZERS: "1"
@@ -578,7 +578,7 @@ jobs:
           INV_PID=""
           REPRO_PID=""
           LINT_LOGS=""
-          if [ "${{ matrix.shard }}" = 0 ] && [ "$PION_CI_CACHE_ONLY" != 1 ]; then
+          if [ "${{ matrix.shard }}" = 1 ] && [ "$PION_CI_CACHE_ONLY" != 1 ]; then
             # Run read-only out/ invariants and isolated-tmp repro checks beside
             # test-linux.sh instead of serially before it (fail-closed join below).
             LINT_LOGS=$(mktemp -d)
@@ -637,7 +637,7 @@ jobs:
             repro_rc=0
             wait "$REPRO_PID" || repro_rc=$?
             REPRO_PID=""
-            echo "::group::repro checks (shard 0)"
+            echo "::group::repro checks (shard 1)"
             cat "$LINT_LOGS/repro.log"
             echo "::endgroup::"
             if [ "$repro_rc" != 0 ]; then
@@ -649,7 +649,7 @@ jobs:
             inv_rc=0
             wait "$INV_PID" || inv_rc=$?
             INV_PID=""
-            echo "::group::invariants checks (shard 0)"
+            echo "::group::invariants checks (shard 1)"
             cat "$LINT_LOGS/invariants.log"
             echo "::endgroup::"
             if [ "$inv_rc" != 0 ]; then
@@ -878,12 +878,68 @@ jobs:
             ${{ vars.PION_TOOLCHAIN_PUBLISH != 'off' &&
                 ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
                  (github.event_name == 'merge_group' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/'))) }}
+          RUN_CORE_TEST: ${{ (github.event_name != 'push' || vars.PION_MERGE_QUEUE != 'on') && '1' || '0' }}
         run: |
           set -o pipefail
+          CORE_PID=""
+          CORE_LOG="${RUNNER_TEMP:-/tmp}/core-test-arm64.log"
+          CORE_CAS="${RUNNER_TEMP:-/tmp}/cas_core_arm64"
+          cleanup_core() {
+            if [ -n "$CORE_PID" ]; then
+              wait "$CORE_PID" 2>/dev/null || true
+            fi
+            rm -rf "$CORE_CAS" "$CORE_LOG"
+          }
+          trap cleanup_core EXIT
           . scripts/ci-overlap-stage.sh
           start_stage out/pionc_linux
+          if [ "$RUN_CORE_TEST" = "1" ]; then
+            rm -rf "$CORE_CAS" "$CORE_LOG"
+            mkdir -p "$CORE_CAS"
+            (
+              set -eu
+              export PION_QBE="$PWD/out/qbe"
+              export PION_RT_LIB="$PWD/out/libpionrt.a"
+              export PION_CACHE_DIR="$CORE_CAS"
+              export PION_REQUIRE_SANITIZERS=1
+              export PION_QBE_CHECK=1
+              if [ -s "$PWD/out/libpionrt_asan.a" ]; then
+                export PION_ASAN_RT_LIB="$PWD/out/libpionrt_asan.a"
+                export PION_RT_ASAN_LIB="$PWD/out/libpionrt_asan.a"
+              fi
+              if [ -s "$PWD/out/libpionrt_tsan.a" ]; then
+                export PION_TSAN_RT_LIB="$PWD/out/libpionrt_tsan.a"
+              fi
+              if [ -s "$PWD/out/libpionrt_prof.a" ]; then
+                export PION_RT_PROF_LIB="$PWD/out/libpionrt_prof.a"
+              fi
+              if [ -s "$PWD/out/libpionrt_cli_prof.a" ]; then
+                export PION_RT_CLI_PROF_LIB="$PWD/out/libpionrt_cli_prof.a"
+              fi
+              if [ -x "$PWD/out/qbe-san/qbe" ]; then
+                export PION_QBE_SAN_DIR="$PWD/out/qbe-san"
+                export PION_QBE_SAN="$PWD/out/qbe-san/qbe"
+              fi
+              T0=$(date +%s)
+              sh scripts/core-test.sh out/pionc_linux
+              echo "[TIME] core-test (aarch64) $(( $(date +%s) - T0 ))s"
+            ) > "$CORE_LOG" 2>&1 &
+            CORE_PID=$!
+          fi
           rc=0
           PION_CI_ZIG_LIBCACHE="$HOME/.cache/pion-ci-zig-libs" PION_CI_ZIG_MISS="${{ github.event_name != 'push' && 'skip' || 'allow' }}" PION_CI_ZIG_DEADLINE="${{ github.event_name == 'push' && '$((JOB_START_EPOCH + 150))' || '' }}" sh scripts/ci-cross-zig.sh out/pionc_linux 2>&1 | tee zig-e2e.log || rc=$?
+          if [ -n "$CORE_PID" ]; then
+            core_rc=0
+            wait "$CORE_PID" || core_rc=$?
+            CORE_PID=""
+            echo "::group::core-test (aarch64)"
+            cat "$CORE_LOG"
+            echo "::endgroup::"
+            if [ "$core_rc" != 0 ]; then
+              echo "::error title=core-test (aarch64) failed::core-test (aarch64) exited $core_rc (see the log above)"
+              rc=1
+            fi
+          fi
           join_stage
           exit "$rc"
 
@@ -1077,6 +1133,8 @@ jobs:
         env:
           PION_REQUIRE_SANITIZERS: "1"
           PION_QBE_CHECK: "1"
+          # core-test.sh runs in linux-arm64-bootstrap after out-linux-arm64 upload.
+          PION_SKIP_CORE_TEST: "1"
           # p124_arm64_win: skip the seed.ssa arm64_win cross-compile (~20 s). Linux
           # x86_64 E2E already runs it on every PR/queue run and Windows ARM64
           # bootstraps arm64_win natively; the fixtures and hello.pion still run here.
