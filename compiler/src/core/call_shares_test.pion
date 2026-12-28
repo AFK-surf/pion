@@ -1,0 +1,247 @@
+///|
+// What a call makes with a function that it is given. That function may share the object with `#thread_local` state, or
+// give C a closure over it; then what the call returns may get neither into a `Mutex` nor to another thread.
+
+///|
+let CS_HEAD : String =
+  #|#![allow_unsafe]
+  #|struct Bag { mut n : Int, mut kids : Array[Bag] }
+  #|#thread_local let SEEN : Array[Bag] = []
+  #|#thread_local let RUNS : Array[() -> Int] = []
+  #|#thread_local let NUMS : Array[Int] = []
+  #|extern "C" fn keep(f : () -> Int) -> Unit
+  #|fn nb() -> Bag { Bag::{ n: 0, kids: [] } }
+  #|fn yes() -> Bool { [1].length() == 1 }
+  #|fn stash(b : Bag) -> Unit { SEEN.push(b) }
+  #|fn Bag::stash(self : Bag) -> Unit { SEEN.push(self) }
+  #|fn call(f : () -> Bag) -> Bag { f() }
+  #|fn made(f : (Bag) -> Unit) -> Bag { let b = nb(); f(b); b }
+  #|fn through(b : Bag, f : (Bag) -> Unit) -> Bag { f(b); b }
+  #|fn gen[T](f : () -> T) -> T { f() }
+  #|fn some(f : () -> Bag) -> Option[Bag] { Some(f()) }
+  #|fn list(f : () -> Bag) -> Array[Bag] { [f()] }
+  #|struct One { mut b : Bag }
+  #|fn One::of(f : () -> Bag) -> One { One::{ b: f() } }
+  #|fn One::set(self : One, f : () -> Bag) -> One { self.b = f(); self }
+  #|struct Run { f : () -> Bag }
+  #|fn Run::go(self : Run) -> Bag { (self.f)() }
+  #|struct Later { f : () -> Unit }
+  #|fn Later::of(f : () -> Unit) -> Later { Later::{ f: f } }
+  #|struct Pair { b : Bag, f : (Bag) -> Unit }
+  #|enum Get { G(() -> Bag); No }
+  #|fn guard_it(move b : Bag) -> Unit { ignore(Mutex::new(move b)) }
+  #|fn with(b : Bag, f : (Bag) -> Unit) -> () -> Unit { fn() { f(b) } }
+  #|fn count(xs : Array[Bag], f : (Bag) -> Unit) -> Array[Int] { let o : Array[Int] = []; for x in xs { f(x); o.push(x.n) }; o }
+  #|fn change(xs : Array[Bag], f : (Bag) -> Bag) -> Array[Bag] { let o : Array[Bag] = []; for x in xs { o.push(f(x)) }; o }
+  #|trait Put { fn put(b : Bag) -> Unit }
+  #|trait Make { fn make(n : Int, f : () -> Bag) -> Bag }
+  #|struct Stash { n : Int } impl Put for Stash { fn put(b : Bag) -> Unit { SEEN.push(b) } }
+  #|struct Clear { n : Int } impl Put for Clear { fn put(b : Bag) -> Unit { b.n = 0 } }
+  #|fn put_send[T : Put](t : T) -> Unit { let c : Channel[Bag] = Channel::new(1); let q = made(fn(b) { T::put(b) }); ignore((c.send(move q), t)) }
+  #|fn put_guard[T : Put](t : T) -> Unit { let m = Mutex::new(nb()); m.update(fn(_v) { made(fn(b) { T::put(b) }) }); ignore(t) }
+  #|
+
+///|
+/// What a function `() -> Bag` does, and whether it shares what it returns.
+let CS_GIVES : Array[(String, Bool)] = [
+  ("SEEN[0]", true),
+  ("let b = nb(); SEEN.push(b); b", true),
+  ("let b = nb(); let k = nb(); SEEN.push(k); b.kids.push(k); b", true),
+  ("let b = nb(); b.kids.push(SEEN[0]); b", true),
+  ("let b = nb(); stash(b); b", true),
+  ("let b = nb(); RUNS.push(fn() { b.n }); b", true),
+  ("let b = nb(); keep(fn() { b.n }); b", true),
+  ("nb()", false),
+  ("SEEN.push(nb()); nb()", false),
+  ("let b = nb(); NUMS.push(b.n); b.n = NUMS.length(); b", false),
+]
+
+///|
+/// The same for a function `(Bag) -> Unit` and `b`, which it gets.
+let CS_GETS : Array[(String, Bool)] = [
+  ("SEEN.push(b)", true),
+  ("b.kids.push(SEEN[0])", true),
+  ("let k = b; k.stash()", true),
+  ("let f = fn() { SEEN.push(b) }; f()", true),
+  ("keep(fn() { b.n })", true),
+  ("NUMS.push(b.n)", false),
+  ("b.kids.push(nb())", false),
+]
+
+///|
+/// Calls that are given the function, `@`, and make a `Bag`, and whether a harmless one is accepted everywhere.
+let CS_CALLS_GIVE : Array[(String, Bool)] = [
+  ("call(fn() { @ })", true),
+  ("gen(fn() { @ })", true),
+  ("call(fn() { call(fn() { @ }) })", true),
+  ("Run::{ f: fn() { @ } }.go()", false),
+  ("One::of(fn() { @ }).b", false),
+  ("{ let f = fn() { @ }; call(f) }", false),
+  ("if yes() { nb() } else { call(fn() { @ }) }", false),
+]
+
+///|
+let CS_CALLS_GET : Array[(String, Bool)] = [("made(fn(b) { @ })", true), ("through(nb(), fn(b) { @ })", true), ("call(fn() { made(fn(b) { @ }) })", true)]
+
+///|
+/// How what `X` makes crosses.
+let CS_CROSS : Array[String] = [
+  "let c : Channel[Bag] = Channel::new(1); let q = X; ignore(c.send(move q))",
+  "let c : Channel[Bag] = Channel::new(1); let q = X; let r = move q; ignore(c.try_send(move r))",
+  "let c : Channel[Bag] = Channel::new(1); let mut q = nb(); q = X; ignore(c.send(move q))",
+  "let c : Channel[Bag] = Channel::new(1); let q = nb(); q.kids.push(X); ignore(c.send(move q))",
+  "let q = X; scope(w, fn(s) { spawn(s, fn() { let y = move q; y.n = 1 }) })",
+  "ignore(Mutex::new(X))",
+  "guard_it(X)",
+  "let m = Mutex::new(nb()); m.update(fn(_v) { X })",
+  "let m = Mutex::new(nb()); m.update(fn(v) { if yes() { v } else { let q = X; q } })",
+  "let m = Mutex::new(nb()); ignore(m.replace_with(fn(_v) { (X, 1) }))",
+  "let m = Mutex::new(nb()); m.with_lock(fn(v) { v.kids.push(X) })",
+  // A function has it.
+  "let c : Channel[() -> Unit] = Channel::new(1); let q = X; let f = fn() { let y = move q; y.n = 1 }; ignore(c.send(move f))",
+  "let c : Channel[Later] = Channel::new(1); let q = X; let r = Later::{ f: fn() { let g = fn() { ignore((move q).n) }; g() } }; ignore(c.send(move r))",
+  "let q = X; let f = fn() { let y = move q; y.n = 1 }; scope(w, fn(s) { spawn(s, move f) })",
+  "let q = X; let f = fn() { (move q).n }; ignore(Mutex::new(move f))",
+]
+
+///|
+/// Values that only keep the function `@`, and their types.
+let CS_KEEPS : Array[(String, String)] = [
+  ("Option[() -> Bag]", "Some(@)"),
+  ("Result[() -> Bag, Int]", "Ok(@)"),
+  ("Result[Int, () -> Bag]", "Err(@)"),
+  ("Get", "Get::G(@)"),
+  ("Get", ".G(@)"),
+  ("Map[String, () -> Bag]", "Map([(\"a\", @)])"),
+  ("FixedArray[() -> Bag]", "FixedArray::make(1, @)"),
+  ("ImmArray[() -> Bag]", "[@].to_imm()"),
+  ("(Run, Int)", "(Run::{ f: @ }, 1)"),
+]
+
+///|
+/// The programs that are judged otherwise, each a line of its own. With a program is what its one report says, `""` for
+/// none, or `"*"` and what one of its reports says.
+fn cs_wrong(rows : Array[(String, String)], head~ : String = CS_HEAD) -> String {
+  let src = StringBuilder()
+  src.write_string(head)
+  let first = head.split("\n").length()
+  let told : Array[Array[String]] = []
+  for i, row in rows {
+    src.write_string("fn t\{i}(w : World) -> Unit { " + row.0 + "; ignore(w) }\n")
+    told.push([])
+  }
+  let (_, _, ds) = check_one(src.to_string())
+  let out : Array[String] = []
+  for d in ds {
+    let i = d.line - first
+    if i < 0 || i >= rows.length() || d.code != "E_NOT_SEND" { out.push("line \{d.line}: \{d.code} \{d.message}") } else { told[i].push(d.message) }
+  }
+  for i, row in rows {
+    let all = told[i].join("; ")
+    let right = if row.1 == "" { all == "" } else if starts_with_str(row.1, "*") { all != "" && all.contains(row.1.replace("*", "")) } else { told[i].length() == 1 && all.contains(row.1) }
+    if !right { out.push(row.0 + " => " + all) }
+  }
+  out.join("\n")
+}
+
+///|
+test "what a call makes with a function: it does not cross if the function shares it" {
+  let rows : Array[(String, String)] = []
+  for both in [(CS_CALLS_GIVE, CS_GIVES), (CS_CALLS_GET, CS_GETS)] {
+    for call in both.0 {
+      for act in both.1 {
+        if act.1 || call.1 { for cross in CS_CROSS { rows.push((cross.replace("X", call.0.replace("@", act.0)), if act.1 { "*" } else { "" })) } }
+      }
+    }
+  }
+  let wrong = cs_wrong(rows)
+  assert(wrong == "", wrong)
+  // With state that all threads use.
+  let shared : Array[(String, String)] = []
+  for row in rows { if row.1 != "" { shared.push(row) } }
+  let wrong = cs_wrong(shared, head=CS_HEAD.replace("#thread_local let", "let"))
+  assert(wrong == "", wrong)
+}
+
+///|
+test "what a call makes with a function: other ways to take it out or put it in, and what has no part of it" {
+  let c = "let c : Channel[Bag] = Channel::new(1); "
+  let one = "let c : Channel[One] = Channel::new(1); "
+  let later = "let c : Channel[Later] = Channel::new(1); "
+  let many = "let c : Channel[FixedArray[Bag]] = Channel::new(1); "
+  let sent = "may alias `#thread_local` state across `Channel::send`"
+  let give = "fn() { let b = nb(); SEEN.push(b); b }"
+  let wrong = cs_wrong([
+    (c + "match some(\{give}) { Some(q) => ignore(c.send(move q)), None => () }", sent),
+    (c + "if some(\{give}) is Some(q) { ignore(c.send(move q)) }", sent),
+    (c + "guard some(\{give}) is Some(q) else { return }; ignore(c.send(move q))", sent),
+    (c + "let q = nb(); q.kids = list(\{give}); ignore(c.send(move q))", sent),
+    (c + "let q = nb(); for _i in 0..<2 { q.kids.push(call(\{give})) }; ignore(c.send(move q))", sent),
+    (c + "let q = nb() |> through(fn(b) { stash(b) }); ignore(c.send(move q))", sent),
+    (one + "let q = One::of(\{give}); ignore(c.send(move q))", sent),
+    (one + "let q = One::of(fn() { nb() }).set(\{give}); ignore(c.send(move q))", sent),
+    // Of the built-in functions, this one returns what the function made.
+    (many + "let q = FixedArray::makei(2, fn(_i : Int) { call(\{give}) }); ignore(c.send(move q))", sent),
+    (many + "let q = FixedArray::makei(2, fn(_i : Int) { let b = nb(); SEEN.push(b); b }); ignore(c.send(move q))", sent),
+    (many + "let q = FixedArray::makei(2, fn(i : Int) { let b = nb(); NUMS.push(i); b.n = i; b }); ignore(c.send(move q))", ""),
+    ("let q = call(\{give}); scope(w, fn(s) { spawn(s, fn() { let y = move q; y.n = 1 }) })", "may alias `#thread_local` state across `spawn`"),
+    ("let m = Mutex::new(nb()); m.update(fn(_v) { call(\{give}) })", "value may be aliased"),
+    ("let m = Mutex::new(nb()); ignore(m.replace_with(fn(_v) { (match some(\{give}) { Some(x) => x, None => nb() }, 1) }))", "write `move x`"),
+    // A function that is written in the callback has what it uses from around it, moved or not.
+    ("let m : Mutex[Option[() -> Unit]] = Mutex::new(None); let b = nb(); m.update(fn(_v) { Some(fn() { (move b).n = 1 }) })", "value may be aliased"),
+    ("let m : Mutex[Option[() -> Unit]] = Mutex::new(None); let b = nb(); m.update(fn(_v) { let y = move b; Some(fn() { y.n = 1 }) })", ""),
+    // `Array` is a type parameter there.
+    ("() } fn mk[Array : Make](t : Array, w : World) -> Unit { " + c + "let q = Array::make(1, \{give}); ignore((c.send(move q), t))", sent),
+    // The type that a generic function gets decides.
+    ("put_send(Stash::{ n: 1 })", "across a thread boundary in `put_send`"),
+    ("put_send(Clear::{ n: 1 }); put_guard(Clear::{ n: 1 })", ""),
+    // What crosses is a function that shares nothing which crosses with it, alone or in what a call or a literal made.
+    ("let c : Channel[() -> Unit] = Channel::new(1); let q = fn() { SEEN.push(nb()) }; ignore(c.send(move q))", ""),
+    ("let c : Channel[Option[() -> Unit]] = Channel::new(1); let q = Some(fn() { SEEN.push(nb()) }); ignore(c.send(move q))", ""),
+    (later + "let q = Later::{ f: fn() { SEEN.push(nb()) } }; ignore(c.send(move q))", ""),
+    (later + "let q = Later::of(fn() { SEEN.push(nb()) }); ignore(c.send(move q))", ""),
+    ("let c : Channel[Pair] = Channel::new(1); let q = Pair::{ b: call(fn() { nb() }), f: fn(b) { SEEN.push(b); ignore(call(\{give})) } }; ignore(c.send(move q))", ""),
+    // Another thread makes and keeps it.
+    ("let c : Channel[Run] = Channel::new(1); let q = Run::{ f: fn() { call(\{give}) } }; ignore(c.send(move q))", ""),
+    ("let c : Channel[Run] = Channel::new(1); let f = \{give}; let q = Run::{ f: move f }; ignore(c.send(move q))", ""),
+    // The thread that calls it shares only what it made itself, with state of its own.
+    ("let q = Run::{ f: fn() { let k = SEEN; k.push(nb()); nb() } }; ignore(Mutex::new(move q))", ""),
+    ("let m : Mutex[Array[Run]] = Mutex::new([]); m.with_lock(fn(v) { let q = Run::{ f: fn() { let k = SEEN; k.push(nb()); nb() } }; v.push(q) })", ""),
+    ("scope(w, fn(s) { spawn(s, fn() { let q = call(\{give}); q.n = 1 }) })", ""),
+    // What a function value or the callback of a lock returns "may be aliased" anyway: this is the second report.
+    (c + "let g = fn(f : () -> Bag) { f() }; let q = g(\{give}); ignore(c.send(move q))", "*" + sent),
+    (c + "let n = Mutex::new(1); let q = n.with_lock(fn(_v) { call(\{give}) }); ignore(c.send(move q))", "*" + sent),
+    (c + "let n = Mutex::new(1); let q = n.replace_with(fn(v) { (v, call(\{give})) }); ignore(c.send(move q))", "*" + sent),
+    ("ignore(Mutex::new((fn() { SEEN[0] })()))", "*may alias `#thread_local` state across `Mutex::new`"),
+  ])
+  assert(wrong == "", wrong)
+}
+
+///|
+test "what a call makes with a function: a value that only keeps the function may go to another thread, not into a `Mutex`" {
+  let rows : Array[(String, String)] = []
+  let give = "fn() { let b = nb(); SEEN.push(b); b }"
+  for k in CS_KEEPS {
+    for f in [give, "fn() { SEEN[0] }", "fn() { call(\{give}) }", "fn() { let b = call(\{give}); b }", "fn() { call(move g) }"] {
+      let q = "let g = \{give}; let q : \{k.0} = \{k.1.replace("@", f)}; "
+      rows.push(("let c : Channel[\{k.0}] = Channel::new(1); \{q}ignore(c.send(move q))", ""))
+      rows.push((q + "scope(w, fn(s) { spawn(s, fn() { let y = move q; ignore((y, 1)) }) })", ""))
+      rows.push((q + "ignore(Mutex::new(move q))", "*"))
+    }
+    let q = "let b = call(\{give}); let q : \{k.0} = \{k.1.replace("@", "fn() { b }")}; "
+    rows.push(("let c : Channel[\{k.0}] = Channel::new(1); \{q}ignore(c.send(move q))", "*"))
+  }
+  let wrong = cs_wrong(rows)
+  assert(wrong == "", wrong)
+}
+
+///|
+test "what a call makes with a function: it is refused too if the call only keeps the function or returns something else" {
+  let sent = "may alias `#thread_local` state across `Channel::send`"
+  let wrong = cs_wrong([
+    ("let c : Channel[() -> Unit] = Channel::new(1); let q = with(nb(), fn(b) { SEEN.push(b) }); ignore(c.send(move q))", sent),
+    ("let c : Channel[Array[Int]] = Channel::new(1); let q = count([nb()], fn(b) { SEEN.push(b) }); ignore(c.send(move q))", sent),
+    ("let c : Channel[Array[Bag]] = Channel::new(1); let q = change([nb()], fn(b) { SEEN.push(b); nb() }); ignore(c.send(move q))", sent),
+  ])
+  assert(wrong == "", wrong)
+}

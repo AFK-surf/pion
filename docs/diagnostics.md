@@ -434,6 +434,12 @@ Mutex: a bare `m.lock()` on a `Mutex[T]` whose `T` is `!Send` (a mutable referen
 - For a generic channel sender or mutex writer, perform the transfer where the payload type is known to be `Send` or use a payload that is independently proven to be uniquely owned. If the type argument contains a `Strong` or `Weak`, keep it on its original thread and pass plain data such as an ID to the generic call.
 - For a value derived from a mutable `#thread_local` binding, compute `Send` data before the transfer or read the binding on the receiving thread. A copy (`NUMS.copy()`, or `x.copy()` after `if cached() is Some(x)`) counts as derived: put plain data in an array made here, `let xs : Array[Int] = []; xs.extend(NUMS)`.
   `move` does not help there, since the binding still has the object.
+  What a call makes counts as derived as well when it is given a function that shares an object, which it gets or returns, with the binding (`let b = call(fn() { let k = new_bag(); SEEN.push(k); k })`): the call may run that function and return the object.
+  Whether it does is not looked at, so this also holds where the call only keeps the function, or returns something else, such as the numbers that it read.
+  A constructor or a built-in function that only keeps it does not count (`Some(f)`, `Map([("a", f)])`): a thread that gets `f` and calls it uses `#thread_local` state of its own.
+  Let the function keep only `Send` data (`SEEN_IDS.push(k.id)`), or pass on a `Send` copy of the result (`ids.to_imm()`).
+  For what a callback of `update` or `replace_with` returns, the report is "value may be aliased", and the same goes for an object that anything else outside the lock has.
+  A function written there that uses an object from around the callback has one too: move that object in first, `m.update(fn(_v) { let y = move b; Some(fn() { y.n }) })`.
   For a local moved into a lock callback (`let x = cached(); m.with_lock(fn(v) { let y = move x; y.kids.push(v.a) })`), use a new object and fill it with `Send` data: `let c = new_bag(); for k in x.m.keys() { c.m.set(k, x.m.get(k).unwrap_or(0)) }`.
 
 `pionc check --fix` can migrate a nonempty same-block pair on a stable path, with the `let v = m.lock()` and `m.unlock(...)` statements each on its own line.
