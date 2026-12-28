@@ -18551,3 +18551,252 @@ test "pir_amd64_anumber_osub_boundaries" {
     ptr_free(p)
   }
 }
+
+///|
+test "pir_map_get_borrow_rc_elision_and_negative_guards" {
+  let src =
+    #|extern "C" fn touch() -> Unit
+    #|pub fn pos_str_push(m : Map[String, Array[Int64]], k : String, v : Int64) -> Unit {
+    #|  match m.get(k) {
+    #|    Some(arr) => arr.push(v)
+    #|    None => m.set(k, [v])
+    #|  }
+    #|}
+    #|pub fn pos_vmap_push(m : Map[Int, Array[Int64]], k : Int, v : Int64) -> Unit {
+    #|  match m.get(k) {
+    #|    Some(arr) => arr.push(v)
+    #|    None => m.set(k, [v])
+    #|  }
+    #|}
+    #|pub fn pos_str_read_loop(m : Map[String, Array[Int64]], k : String) -> Int64 {
+    #|  let mut sum : Int64 = 0L
+    #|  match m.get(k) {
+    #|    Some(arr) => {
+    #|      let mut j = 0
+    #|      while j < arr.length() {
+    #|        sum = sum ^ arr[j]
+    #|        j = j + 1
+    #|      }
+    #|    }
+    #|    None => ()
+    #|  }
+    #|  sum
+    #|}
+    #|pub fn neg_remove(m : Map[String, Array[Int64]], k : String) -> Unit {
+    #|  match m.get(k) {
+    #|    Some(arr) => { m.remove(k); arr.push(1L) }
+    #|    None => ()
+    #|  }
+    #|}
+    #|pub fn neg_set(m : Map[String, Array[Int64]], k : String) -> Unit {
+    #|  match m.get(k) {
+    #|    Some(arr) => { m.set(k, [2L]); arr.push(1L) }
+    #|    None => ()
+    #|  }
+    #|}
+    #|pub fn neg_call(m : Map[String, Array[Int64]], k : String) -> Unit {
+    #|  match m.get(k) {
+    #|    Some(arr) => { unsafe { touch() }; arr.push(1L) }
+    #|    None => ()
+    #|  }
+    #|}
+    #|pub fn neg_escape_assign(m : Map[String, Array[Int64]], k : String) -> Int {
+    #|  let mut out : Array[Int64] = []
+    #|  match m.get(k) {
+    #|    Some(arr) => { out = arr }
+    #|    None => ()
+    #|  }
+    #|  out.length()
+    #|}
+    #|pub fn neg_return(m : Map[String, Array[Int64]], k : String) -> Array[Int64] {
+    #|  match m.get(k) {
+    #|    Some(arr) => return arr
+    #|    None => ()
+    #|  }
+    #|  []
+    #|}
+    #|pub fn neg_rc_push(m : Map[String, Array[String]], k : String) -> Unit {
+    #|  match m.get(k) {
+    #|    Some(arr) => arr.push("x")
+    #|    None => ()
+    #|  }
+    #|}
+    #|pub fn neg_opt_live(m : Map[String, Array[Int64]], k : String) -> Int {
+    #|  let opt = m.get(k)
+    #|  match opt {
+    #|    Some(arr) => arr.push(1L)
+    #|    None => ()
+    #|  }
+    #|  match opt { Some(a) => a.length(); None => 0 }
+    #|}
+  let cr = check_source_files_full("mget_borrow", ["t.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let ssa = emit_qbe_package_with_tc(cr.pkg, cr.tc, false).ssa
+  for pos in ["pos_str_push", "pos_vmap_push", "pos_str_read_loop"] {
+    let b = pir_t_extract_fn(ssa, pos)
+    let h_idx = b.index_of("@pir_mget_h_")
+    let m_idx = b.index_of("@pir_mget_m_")
+    assert_true(h_idx >= 0 && m_idx > h_idx, pos + ":\n" + b)
+    let hit_arm = b.slice(h_idx, m_idx)
+    assert_true(!b.contains("call $pion_rc_inc(") && !hit_arm.contains("call $pion_rc_dec("), pos + ":\n" + b)
+    assert_true(!b.contains("cnel ") || pos == "pos_str_read_loop", pos + " must skip Option slot check:\n" + b)
+  }
+  assert_true(pir_t_extract_fn(ssa, "pos_vmap_push").contains("$pion_vmap_try_get_"), "vmap try_get")
+  for neg in ["neg_remove", "neg_set", "neg_call", "neg_escape_assign", "neg_return", "neg_rc_push", "neg_opt_live"] {
+    let b = pir_t_extract_fn(ssa, neg)
+    assert_true(b.contains("call $pion_rc_inc(") && b.contains("call $pion_rc_dec("), neg + " must keep RC:\n" + b)
+  }
+  let m : Map[String, Array[Int64]] = Map([])
+  match m.get("a") {
+    Some(arr) => arr.push(1L)
+    None => m.set("a", [10L])
+  }
+  match m.get("a") {
+    Some(arr) => arr.push(20L)
+    None => m.set("a", [2L])
+  }
+  let mut acc = 0L
+  let k = "a"
+  match m.get(k) {
+    Some(arr) => {
+      let mut j = 0
+      while j < arr.length() {
+        acc = acc + arr[j]
+        j = j + 1
+      }
+    }
+    None => ()
+  }
+  assert_eq(acc, 30L)
+  match m.get(k) {
+    Some(arr) => { m.remove(k); arr.push(99L); assert_eq(arr.length(), 3) }
+    None => assert_true(false, "expected hit")
+  }
+  assert_true(m.get(k) is None, "removed key")
+}
+
+///|
+test "pir_strbuf_write_byte_inline_and_arr_set_move_elision" {
+  let src =
+    #|struct Slot { nums : Array[Int64], label : String, left : Int64 }
+    #|fn mk(s : Int64) -> Slot {
+    #|  let sb = StringBuilder()
+    #|  let mut j = 0
+    #|  while j < 8 {
+    #|    sb.write_byte((65 + j).to_byte())
+    #|    j = j + 1
+    #|  }
+    #|  Slot::{ nums: [s], label: sb.to_string(), left: s }
+    #|}
+    #|pub fn wb_no_loop(sb : StringBuilder) -> Unit { sb.write_byte(b'x') }
+    #|pub fn set_move_arr(ring : Array[Slot], idx : Int, s : Int64) -> Unit {
+    #|  let slot = mk(s)
+    #|  ring[idx] = slot
+    #|}
+    #|pub fn set_move_farr(ring : FixedArray[Slot], idx : Int, s : Int64) -> Unit {
+    #|  let slot = mk(s)
+    #|  ring[idx] = slot
+    #|}
+    #|pub fn set_move_ctor(ring : Array[Slot], idx : Int, s : Int64) -> Unit {
+    #|  ring[idx] = Slot::{ nums: [s], label: "ok", left: s }
+    #|}
+    #|pub fn set_keep_live(ring : Array[Slot], idx : Int, s : Int64) -> Int64 {
+    #|  let slot = mk(s)
+    #|  ring[idx] = slot
+    #|  slot.left
+    #|}
+    #|pub fn set_keep_pinned(ring : Array[Slot], idx : Int, s : Int64) -> Int {
+    #|  let slot = mk(s)
+    #|  let pin = slot.nums
+    #|  ring[idx] = slot
+    #|  pin.length()
+    #|}
+    #|pub fn set_keep_idx(ring : Array[Slot], s : Int64) -> Unit {
+    #|  let slot = mk(s)
+    #|  ring[slot.nums.length() - 1] = slot
+    #|}
+  let cr = check_source_files_full("wb_and_move", ["t.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let ssa = emit_qbe_package_with_tc(cr.pkg, cr.tc, false).ssa
+  let mk_b = pir_t_extract_fn(ssa, "mk")
+  assert_true(mk_b.contains("@sb_fast_") && mk_b.contains("@sb_slow_"), "write_byte loop must inline:\n" + mk_b)
+  let nl_b = pir_t_extract_fn(ssa, "wb_no_loop")
+  assert_true(!nl_b.contains("@sb_fast_") && nl_b.contains("call $pion_strbuf_push_byte("), "write_byte outside loop:\n" + nl_b)
+  for mv_fn in ["set_move_arr", "set_move_farr", "set_move_ctor", "set_keep_idx"] {
+    let b = pir_t_extract_fn(ssa, mv_fn)
+    assert_true(!b.contains("call $pion_arr_set(") && !b.contains("call $pion_rc_inc(") && b.contains("@adopt_fz_") && b.contains("call $pion_rc_freeze("), mv_fn + ":\n" + b)
+    assert_eq(p58_count_substr(b, "call $pion_rc_dec("), 1)
+  }
+  for kp_fn in ["set_keep_live", "set_keep_pinned"] {
+    let b = pir_t_extract_fn(ssa, kp_fn)
+    assert_true(b.contains("call $pion_arr_set(") && b.contains("call $pion_rc_dec("), kp_fn + ":\n" + b)
+  }
+}
+
+///|
+test "pir_map_get_borrow_blocks_custom_eq_and_arm_tmp_mentions" {
+  let src =
+    #|val struct EvilKey { x : Int }
+    #|enum EvilEnum { A, B }
+    #|#thread_local
+    #|let G_MAP : Map[String, Array[Int64]] = Map([])
+    #|impl Eq for EvilKey {
+    #|  fn equal(self : EvilKey, other : EvilKey) -> Bool {
+    #|    G_MAP.remove("k")
+    #|    self.x == other.x
+    #|  }
+    #|}
+    #|impl Eq for EvilEnum {
+    #|  fn equal(self : EvilEnum, other : EvilEnum) -> Bool {
+    #|    G_MAP.remove("k")
+    #|    true
+    #|  }
+    #|}
+    #|pub fn neg_val_eq(m : Map[String, Array[Int64]], k : String, a : EvilKey, b : EvilKey) -> Unit {
+    #|  match m.get(k) {
+    #|    Some(arr) => if a == b { arr.push(1L) }
+    #|    None => ()
+    #|  }
+    #|}
+    #|pub fn neg_enum_eq(m : Map[String, Array[Int64]], k : String, a : EvilEnum, b : EvilEnum) -> Unit {
+    #|  match m.get(k) {
+    #|    Some(arr) => if a == b { arr.push(1L) }
+    #|    None => ()
+    #|  }
+    #|}
+    #|pub fn neg_opt_ret_nested(m : Map[String, Option[String]], k : String) -> Option[Option[String]] {
+    #|  let opt = m.get(k)
+    #|  match opt {
+    #|    Some(_) => return opt
+    #|    None => return opt
+    #|  }
+    #|}
+    #|pub fn neg_opt_ret_arr(m : Map[String, Array[Int64]], k : String) -> Option[Array[Int64]] {
+    #|  let opt = m.get(k)
+    #|  match opt {
+    #|    Some(_) => return opt
+    #|    None => return opt
+    #|  }
+    #|}
+    #|pub fn neg_contains_ret_if(m : Map[String, Int], k : String) -> Bool {
+    #|  let b = m.contains(k)
+    #|  if b { return b } else { return b }
+    #|}
+  let cr = check_source_files_full("mget_r2", ["t.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let ssa = emit_qbe_package_with_tc(cr.pkg, cr.tc, false).ssa
+  for fn_name in ["neg_val_eq", "neg_enum_eq", "neg_opt_ret_nested", "neg_opt_ret_arr"] {
+    let b = pir_t_extract_fn(ssa, fn_name)
+    assert_true(b.contains("call $pion_rc_inc("), fn_name + " must keep rc_inc:\n" + b)
+  }
+  let m1 : Map[String, Option[String]] = Map([])
+  m1.set("k", Some("hi"))
+  let opt1 = m1.get("k")
+  let r1 = match opt1 { Some(_) => opt1; None => None }
+  assert_true(match r1 { Some(Some(s)) => s == "hi"; _ => false }, "Option[Option[String]]")
+  let m2 : Map[String, Array[Int64]] = Map([])
+  m2.set("k", [7L, 8L])
+  let opt2 = m2.get("k")
+  let r2 = match opt2 { Some(_) => opt2; None => None }
+  assert_true(match r2 { Some(a) => a.length() == 2 && a[1] == 8L; _ => false }, "Option[Array[Int64]]")
+}
