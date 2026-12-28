@@ -583,20 +583,8 @@ pub fn Reader::next_key(self : Reader) -> Result[Bool, DecodeError] {
     if c != 44 {
       return Err(rd_err(self, Syntax, "expected ',' or '}' in object"))
     }
-    let p2 = self.pos + 1
-    c = if p2 < n {
-      let b0 = src.code_unit_at(p2)
-      if b0 > 32 {
-        self.pos = p2
-        b0
-      } else {
-        self.pos = p2
-        rd_next(self)
-      }
-    } else {
-      self.pos = p2
-      rd_next(self)
-    }
+    self.pos = self.pos + 1
+    c = rd_next(self)
   } else {
     self.state = 4
   }
@@ -697,15 +685,7 @@ pub fn Reader::next_element(self : Reader) -> Result[Bool, DecodeError] {
   if st != 1 && st != 2 {
     return Err(rd_err(self, Syntax, "next_element outside an array (call begin_array first)"))
   }
-  let src = self.src
-  let n = src.length()
-  let p = self.pos
-  let c = if p < n {
-    let b0 = src.code_unit_at(p)
-    if b0 > 32 { b0 } else { rd_next(self) }
-  } else {
-    rd_next(self)
-  }
+  let c = rd_next(self)
   if c == 93 {
     rd_leave(self)
     return Ok(false)
@@ -714,15 +694,8 @@ pub fn Reader::next_element(self : Reader) -> Result[Bool, DecodeError] {
     if c != 44 {
       return Err(rd_err(self, Syntax, "expected ',' or ']' in array"))
     }
-    let p2 = self.pos + 1
-    self.pos = p2
-    let c2 = if p2 < n {
-      let b2 = src.code_unit_at(p2)
-      if b2 > 32 { b2 } else { rd_next(self) }
-    } else {
-      rd_next(self)
-    }
-    if c2 == 93 {
+    self.pos = self.pos + 1
+    if rd_next(self) == 93 {
       return Err(rd_err(self, Syntax, "trailing comma in array"))
     }
   }
@@ -864,20 +837,12 @@ pub fn Reader::string_is(self : Reader, lit : String) -> Bool {
 
 /// Consumes `null` and returns `true` when the next value is `null`.
 pub fn Reader::take_null(self : Reader) -> Bool {
-  let src = self.src
-  let n = src.length()
-  let p = self.pos
-  let c = if p < n {
-    let b0 = src.code_unit_at(p)
-    if b0 > 32 { b0 } else { rd_next(self) }
-  } else {
-    rd_next(self)
-  }
-  if c != 110 {
+  if rd_next(self) != 110 {
     return false
   }
+  let src = self.src
   let i = self.pos
-  if n - i >= 4 && src.code_unit_at(i + 1) == 117 && src.code_unit_at(i + 2) == 108 && src.code_unit_at(i + 3) == 108 {
+  if src.length() - i >= 4 && src.code_unit_at(i + 1) == 117 && src.code_unit_at(i + 2) == 108 && src.code_unit_at(i + 3) == 108 {
     self.pos = i + 4
     return true
   }
@@ -897,13 +862,7 @@ pub fn Reader::expect_null(self : Reader) -> Result[Unit, DecodeError] {
 pub fn Reader::skip_value(self : Reader) -> Result[Unit, DecodeError] {
   let src = self.src
   let n = src.length()
-  let p = self.pos
-  let c = if p < n {
-    let b0 = src.code_unit_at(p)
-    if b0 > 32 { b0 } else { rd_next(self) }
-  } else {
-    rd_next(self)
-  }
+  let c = rd_next(self)
   if c == 123 {
     self.begin_object()?
     while self.next_key()? {
@@ -933,33 +892,11 @@ pub fn Reader::skip_value(self : Reader) -> Result[Unit, DecodeError] {
       Some(e) => Err(e)
       None => Ok(())
     }
-  } else if c == 116 {
-    if rd_word_after_first(self, "true") { Ok(()) } else { Err(rd_err(self, Syntax, "invalid literal")) }
-  } else if c == 102 {
-    if rd_word_after_first(self, "false") { Ok(()) } else { Err(rd_err(self, Syntax, "invalid literal")) }
-  } else if c == 110 {
-    if rd_word_after_first(self, "null") { Ok(()) } else { Err(rd_err(self, Syntax, "invalid literal")) }
+  } else if c == 116 || c == 102 || c == 110 {
+    let w = if c == 116 { "true" } else if c == 102 { "false" } else { "null" }
+    if rd_word_after_first(self, w) { Ok(()) } else { Err(rd_err(self, Syntax, "invalid literal")) }
   } else if c == 45 || (c - 48).to_uint() <= 9U {
-    let src = self.src
-    let n = src.length()
-    let start = self.pos
-    if c >= 49 && c <= 57 {
-      let mut i = start + 1
-      let mut stop = -1
-      while i < n {
-        let b = src.code_unit_at(i)
-        if (b - 48).to_uint() > 9U {
-          stop = b
-          break
-        }
-        i = i + 1
-      }
-      if stop != 46 && (stop | 32) != 101 {
-        self.pos = i
-        return Ok(())
-      }
-    }
-    num_scan(self, src, start)
+    num_scan(self, src, self.pos)
     self.pos = self.ns_end
     if self.ns_err.length() != 0 {
       return Err(rd_err(self, Syntax, self.ns_err))
@@ -1131,7 +1068,7 @@ fn rd_read_int_in_raw(self : Reader, min : Int64, max : Int64, ty : String) -> O
   } else {
     rd_next(self)
   }
-  if c != 45 && !(c >= 48 && c <= 57) {
+  if c != 45 && (c - 48).to_uint() > 9U {
     return Some(self.type_error("integer (" + ty + ")"))
   }
   let start = self.pos
@@ -1148,14 +1085,14 @@ fn rd_read_int_in_raw(self : Reader, min : Int64, max : Int64, ty : String) -> O
       let mut stop = -1
       while i < lim {
         let b = src.code_unit_at(i)
-        if b < 48 || b > 57 {
+        if (b - 48).to_uint() > 9U {
           stop = b
           break
         }
         v = v * 10L + (b - 48).to_int64()
         i = i + 1
       }
-      if (i < lim || i == n) && stop != 46 && stop != 101 && stop != 69 {
+      if (i < lim || i == n) && stop != 46 && (stop | 32) != 101 {
         let sv = if neg { 0L - v } else { v }
         if sv < min || sv > max {
           return Some(rd_range_err(self, start, i, ty))
@@ -1167,7 +1104,7 @@ fn rd_read_int_in_raw(self : Reader, min : Int64, max : Int64, ty : String) -> O
     } else if d0 == 48 && !neg {
       let j = i + 1
       let b = if j < n { src.code_unit_at(j) } else { -1 }
-      if (b < 48 || b > 57) && b != 46 && b != 101 && b != 69 && min <= 0L && max >= 0L {
+      if (b - 48).to_uint() > 9U && b != 46 && (b | 32) != 101 && min <= 0L && max >= 0L {
         self.pos = j
         self.integer = 0L
         return None
@@ -1269,7 +1206,7 @@ pub fn Reader::read_double(self : Reader) -> Result[Double, DecodeError] {
   } else {
     rd_next(self)
   }
-  if c != 45 && !(c >= 48 && c <= 57) {
+  if c != 45 && (c - 48).to_uint() > 9U {
     return Err(self.type_error("number"))
   }
   let start = self.pos
@@ -1354,30 +1291,19 @@ pub fn Reader::read_double(self : Reader) -> Result[Double, DecodeError] {
       }
     }
   }
-  num_scan(self, src, start)
+  rd_read_double_slow(self, start)
+}
+
+fn rd_read_double_slow(self : Reader, start : Int) -> Result[Double, DecodeError] {
+  num_scan(self, self.src, start)
   if self.ns_err.length() != 0 {
     self.pos = self.ns_end
     return Err(rd_err(self, Syntax, self.ns_err))
   }
-  // Clinger's fast path (`num_fast_double`) inline: no `Result` round trip.
-  if !self.ns_mag_overflow && self.ns_mag <= 9007199254740992UL {
-    let q = self.ns_exp - (if self.ns_mend > self.ns_dot { self.ns_mend - self.ns_dot - 1 } else { 0 }).to_int64()
-    if q >= -22L && q <= 22L {
-      let w = self.ns_mag.reinterpret_as_int64().to_double()
-      let qi = q.to_int()
-      let d = if qi >= 0 { w * num_pow10[qi] } else { w / num_pow10[0 - qi] }
-      self.pos = self.ns_end
-      return Ok(if self.ns_neg { -d } else { d })
-    }
-  }
-  if self.ns_end - start <= 64 {
-    match src.view(start, self.ns_end).to_double() {
-      Some(d) => if num_is_finite(d) {
-        self.pos = self.ns_end
-        return Ok(d)
-      }
-      None => ()
-    }
+  let fast = num_fast_double(self)
+  if fast == fast {
+    self.pos = self.ns_end
+    return Ok(fast)
   }
   let d = rd_double_slow(self, start, self.ns_end)?
   self.pos = self.ns_end
@@ -1437,9 +1363,11 @@ pub fn finish[T](r : Reader, res : Result[T, DecodeError]) -> Result[T, DecodeEr
   if res.is_err() {
     return res
   }
-  rd_skip_ws(r)
   if r.pos != r.src.length() {
-    return Err(rd_err(r, Syntax, "trailing characters after JSON value"))
+    rd_skip_ws(r)
+    if r.pos != r.src.length() {
+      return Err(rd_err(r, Syntax, "trailing characters after JSON value"))
+    }
   }
   res
 }
@@ -1463,7 +1391,18 @@ pub fn to_string[T : WriteJson](v : T) -> String {
 /// Decodes one JSON document (only whitespace may follow it).
 pub fn from_str[T : FromJson](text : String) -> Result[T, DecodeError] {
   let r = reader(text)
-  finish(r, T::read_json(r))
+  match T::read_json(r) {
+    Ok(v) => {
+      if r.pos != r.src.length() {
+        rd_skip_ws(r)
+        if r.pos != r.src.length() {
+          return Err(rd_err(r, Syntax, "trailing characters after JSON value"))
+        }
+      }
+      Ok(v)
+    }
+    Err(e) => Err(e)
+  }
 }
 
 /// `xs` as a JSON array text.
@@ -1602,43 +1541,128 @@ pub fn Reader::next_derived_key(
   if error is Some(_) {
     return -1
   }
+  let src = self.src
+  let n = src.length()
+  let mut st = self.state
+  let mut q = self.pos
+  let mut began = true
   if previous < 0 {
+    if q < n && src.code_unit_at(q) == 123 && self.depth < 21 && self.depth < self.max_depth {
+      self.stack_lo = (self.stack_lo << 3UL) | st.to_int64().to_uint64()
+      self.depth = self.depth + 1
+      q = q + 1
+      st = 3
+    } else {
+      began = false
+    }
+  }
+  let seen_v = seen
+  if began && !self.kesc && q < n {
+    let mut ready = st == 3
+    if st == 4 {
+      let b = src.code_unit_at(q)
+      if b == 44 {
+        q = q + 1
+        ready = true
+      } else if b == 125 && self.depth > 0 && self.depth <= 21 && (required ^ (seen_v & required)) == 0UL {
+        self.pos = q + 1
+        self.depth = self.depth - 1
+        self.state = (self.stack_lo & 7UL).to_int()
+        self.stack_lo = self.stack_lo >> 3UL
+        return -1
+      }
+    }
+    let idx = previous + 1
+    let bit = if idx < 64 { 1UL << idx } else { 0UL }
+    let p = cursor
+    let klen = keys.length()
+    if ready && (seen_v & bit) == 0UL && p >= 0 && p + 1 < klen {
+      let len = (keys.code_unit_at(p) << 7) + keys.code_unit_at(p + 1)
+      let kp = p + 2
+      if len <= klen - kp && len <= n - q - 3 && src.code_unit_at(q) == 34 {
+        let start = q + 1
+        let end = start + len
+        if src.code_unit_at(end) == 34 && src.code_unit_at(end + 1) == 58 {
+          if rd_match_key(src, start, keys, kp, len) {
+            self.kstart = start
+            self.kend = end
+            self.pos = end + 2
+            self.state = 4
+            cursor = kp + len
+            seen = seen_v | bit
+            return idx
+          }
+        }
+      }
+    }
+  }
+  if began && previous < 0 {
+    self.pos = q
+    self.state = 3
+  }
+  let packed = rd_next_derived_key_slow(self, keys, required, previous, cursor, mut seen, mut error, began)
+  cursor = (packed >> 32).to_int()
+  packed.to_int()
+}
+
+fn rd_match_key(src : String, start : Int, keys : String, kp : Int, len : Int) -> Bool {
+  let mut i = 0
+  let mut bad = 0
+  while i < len {
+    let b = src.code_unit_at(start + i)
+    if b != keys.code_unit_at(kp + i) || b == 34 || b == 92 {
+      return false
+    }
+    bad = bad | (b - 32) | b
+    i = i + 1
+  }
+  bad.to_uint() < 128U
+}
+
+fn rd_next_derived_key_slow(
+  self : Reader,
+  keys : String,
+  required : UInt64,
+  previous : Int,
+  cursor_in : Int,
+  mut seen : UInt64,
+  mut error : Option[DecodeError],
+  began : Bool,
+) -> Int64 {
+  let mut cursor = cursor_in
+  if !began {
     match self.begin_object() {
       Err(e) => {
         error = Some(e)
-        return -1
+        return (cursor.to_int64() << 32) | 0xFFFFFFFFL
       }
       Ok(_) => ()
     }
   }
   while true {
-    let i = if rd_expected_field(self, keys, mut cursor) {
-      previous + 1
-    } else {
-      match self.next_key() {
-        Err(e) => {
-          error = Some(e)
-          return -1
-        }
-        Ok(more) => if !more { break }
+    match self.next_key() {
+      Err(e) => {
+        error = Some(e)
+        return (cursor.to_int64() << 32) | 0xFFFFFFFFL
       }
-      rd_find_field(self, keys, previous, mut cursor)
+      Ok(more) => if !more { break }
     }
+    let i = rd_find_field(self, keys, previous, mut cursor)
     if i >= 0 {
       if i < 64 {
         let bit = 1UL << i
         if (seen & bit) != 0UL {
           error = Some(self.duplicate_key())
-          return -1
+          return (cursor.to_int64() << 32) | 0xFFFFFFFFL
         }
         seen = seen | bit
       }
-      return i
+      return (cursor.to_int64() << 32) | (i.to_int64() & 0xFFFFFFFFL)
     }
     match self.skip_value() {
       Err(e) => {
         error = Some(e)
-        return -1
+        return (cursor.to_int64() << 32) | 0xFFFFFFFFL
       }
       Ok(_) => ()
     }
@@ -1658,54 +1682,7 @@ pub fn Reader::next_derived_key(
     missing = missing >> 1UL
     p = p + 2 + len
   }
-  -1
-}
-
-// The next unescaped ASCII field in compact input can be read and
-// compared in one pass. Leave the reader alone on any mismatch.
-fn rd_expected_field(r : Reader, keys : String, mut cursor : Int) -> Bool {
-  let p = cursor
-  if p < 0 || p >= keys.length() - 1 {
-    return false
-  }
-  let len = tree_key_length(keys, p)
-  let src = r.src
-  let n = src.length()
-  let mut q = r.pos
-  if r.state == 4 {
-    if q >= n || src.code_unit_at(q) != 44 {
-      return false
-    }
-    q = q + 1
-  } else if r.state != 3 {
-    return false
-  }
-  if len > keys.length() - p - 2 || len > n - q - 3 || src.code_unit_at(q) != 34 {
-    return false
-  }
-  let start = q + 1
-  let end = start + len
-  if src.code_unit_at(end) != 34 || src.code_unit_at(end + 1) != 58 {
-    return false
-  }
-  let mut i = 0
-  while i < len {
-    let b = src.code_unit_at(start + i)
-    if b < 32 || b >= 128 || b == 34 || b == 92 || b != keys.code_unit_at(p + 2 + i) {
-      return false
-    }
-    i = i + 1
-  }
-  r.kstart = start
-  r.kend = end
-  if r.kesc {
-    r.kbuf = ""
-    r.kesc = false
-  }
-  r.pos = end + 2
-  r.state = 4
-  cursor = p + 2 + len
-  true
+  (cursor.to_int64() << 32) | 0xFFFFFFFFL
 }
 
 // Only advance the hint on a match. An unknown key does not change the

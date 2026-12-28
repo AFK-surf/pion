@@ -1,0 +1,322 @@
+///| Tests for Wasm32 codegen optimizations: dead rc_inc/rc_dec cancellation,
+///| constant-tf stk_hdr inline, depth-bounded rc_dec_slow dispatch, and trap-panic sb_chk inline.
+
+///|
+fn wo_assert(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    abort(msg)
+  }
+}
+
+///|
+fn wo_find_bytes(hay : Bytes, start : Int, end : Int, needle : Array[Int]) -> Int {
+  let nn = needle.length()
+  if nn == 0 {
+    return start
+  }
+  let mut i = start
+  while i + nn <= end {
+    let mut j = 0
+    while j < nn && hay[i + j].to_int() == needle[j] {
+      j = j + 1
+    }
+    if j == nn {
+      return i
+    }
+    i = i + 1
+  }
+  -1
+}
+
+///|
+fn wo_read_u32(bs : Bytes, pos : Int, end : Int) -> (Int, Int) {
+  let mut res = 0
+  let mut shift = 0
+  let mut p = pos
+  while p < end {
+    let b = bs[p].to_int()
+    p = p + 1
+    res = res | ((b & 0x7F) << shift)
+    if (b & 0x80) == 0 {
+      return (res, p)
+    }
+    shift = shift + 7
+  }
+  (res, p)
+}
+
+///|
+fn wo_read_str(bs : Bytes, pos : Int, end : Int) -> (String, Int) {
+  let (slen, p0) = wo_read_u32(bs, pos, end)
+  let sb = StringBuilder::new()
+  let mut i = 0
+  while i < slen && p0 + i < end {
+    sb.write_byte(bs[p0 + i])
+    i = i + 1
+  }
+  (sb.to_string(), p0 + slen)
+}
+
+///|
+fn wo_import_names(bs : Bytes) -> Array[String] {
+  let out : Array[String] = []
+  let mut pos = 8
+  while pos < bs.length() {
+    let sec_id = bs[pos].to_int()
+    pos = pos + 1
+    let (sec_len, p0) = wo_read_u32(bs, pos, bs.length())
+    let sec_end = p0 + sec_len
+    if sec_id == 2 {
+      let (cnt, p1) = wo_read_u32(bs, p0, sec_end)
+      let mut p = p1
+      let mut i = 0
+      while i < cnt && p < sec_end {
+        let (_mod_name, p2) = wo_read_str(bs, p, sec_end)
+        let (field_name, p3) = wo_read_str(bs, p2, sec_end)
+        let kind = bs[p3].to_int()
+        let (_idx, p4) = wo_read_u32(bs, p3 + 1, sec_end)
+        if kind == 0 {
+          out.push(field_name)
+        }
+        p = p4
+        i = i + 1
+      }
+    }
+    pos = sec_end
+  }
+  out
+}
+
+///|
+fn wo_has_str(xs : Array[String], want : String) -> Bool {
+  let mut i = 0
+  while i < xs.length() {
+    if xs[i] == want {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+///|
+fn wo_func_index_by_name(bs : Bytes, want : String) -> Int {
+  let mut pos = 8
+  while pos < bs.length() {
+    let sec_id = bs[pos].to_int()
+    pos = pos + 1
+    let (sec_len, p0) = wo_read_u32(bs, pos, bs.length())
+    let sec_end = p0 + sec_len
+    if sec_id == 0 {
+      let (sec_name, p1) = wo_read_str(bs, p0, sec_end)
+      if sec_name == "name" {
+        let mut p = p1
+        while p < sec_end {
+          let sub_id = bs[p].to_int()
+          p = p + 1
+          let (sub_len, p2) = wo_read_u32(bs, p, sec_end)
+          let sub_end = p2 + sub_len
+          if sub_id == 1 {
+            let (cnt, p3) = wo_read_u32(bs, p2, sub_end)
+            let mut q = p3
+            let mut i = 0
+            while i < cnt && q < sub_end {
+              let (fn_idx, q1) = wo_read_u32(bs, q, sub_end)
+              let (fn_name, q2) = wo_read_str(bs, q1, sub_end)
+              if fn_name == want {
+                return fn_idx
+              }
+              q = q2
+              i = i + 1
+            }
+          }
+          p = sub_end
+        }
+      }
+    }
+    pos = sec_end
+  }
+  -1
+}
+
+///|
+fn wo_func_body_range(bs : Bytes, def_idx : Int) -> (Int, Int) {
+  let mut pos = 8
+  while pos < bs.length() {
+    let sec_id = bs[pos].to_int()
+    pos = pos + 1
+    let (sec_len, p0) = wo_read_u32(bs, pos, bs.length())
+    let sec_end = p0 + sec_len
+    if sec_id == 10 {
+      let (cnt, p1) = wo_read_u32(bs, p0, sec_end)
+      let mut p = p1
+      let mut i = 0
+      while i < cnt && p < sec_end {
+        let (blen, bstart) = wo_read_u32(bs, p, sec_end)
+        if i == def_idx {
+          return (bstart, bstart + blen)
+        }
+        p = bstart + blen
+        i = i + 1
+      }
+    }
+    pos = sec_end
+  }
+  (-1, -1)
+}
+
+///|
+fn wo_call_bytes(fn_idx : Int) -> Array[Int] {
+  let out : Array[Int] = [0x10]
+  wasm_push_u32(out, fn_idx)
+  out
+}
+
+///|
+test "wasm_opt_dead_rc_inc_dec_cancel_and_prof_rc" {
+  // Same-register pair cancels when internal; PROF_RC keeps both imported calls.
+  let ssa_same =
+    #|export function w $main(w %argc, l %argv) {
+    #|@start
+    #|  %p =l call $pion_alloc_uninit(w 16, w 1, l 0)
+    #|  call $pion_rc_inc(l %p)
+    #|  call $pion_rc_dec(l %p)
+    #|  ret 0
+    #|}
+  let w_opt = emit_wasm_from_ssa_opts(ssa_same, true)
+  let imp_n = wo_import_names(w_opt).length()
+  let main_idx = wo_func_index_by_name(w_opt, "main")
+  let inc_idx = wo_func_index_by_name(w_opt, "pion_rc_inc")
+  let dec_idx = wo_func_index_by_name(w_opt, "pion_rc_dec")
+  wo_assert(main_idx >= imp_n && inc_idx >= 0 && dec_idx >= 0, "expected named main/rc funcs")
+  let (ms, me) = wo_func_body_range(w_opt, main_idx - imp_n)
+  wo_assert(wo_find_bytes(w_opt, ms, me, wo_call_bytes(inc_idx)) < 0, "in-block rc_inc must cancel")
+  wo_assert(wo_find_bytes(w_opt, ms, me, wo_call_bytes(dec_idx)) < 0, "in-block rc_dec must cancel")
+
+  let w_prof = emit_wasm_from_ssa_prof_flags(ssa_same, true, WASM_PROF_RC, 0)
+  let imp_prof = wo_import_names(w_prof)
+  wo_assert(wo_has_str(imp_prof, "pion_rc_inc"), "PROF_RC must keep pion_rc_inc import")
+  wo_assert(wo_has_str(imp_prof, "pion_rc_dec"), "PROF_RC must keep pion_rc_dec import")
+  let pm_idx = wo_func_index_by_name(w_prof, "main")
+  let pi_idx = wo_func_index_by_name(w_prof, "pion_rc_inc")
+  let pd_idx = wo_func_index_by_name(w_prof, "pion_rc_dec")
+  let (ps, pe) = wo_func_body_range(w_prof, pm_idx - imp_prof.length())
+  wo_assert(wo_find_bytes(w_prof, ps, pe, wo_call_bytes(pi_idx)) >= 0, "PROF_RC must keep rc_inc call")
+  wo_assert(wo_find_bytes(w_prof, ps, pe, wo_call_bytes(pd_idx)) >= 0, "PROF_RC must keep rc_dec call")
+
+  // Cross-block unique-predecessor reload cancels; intervening store blocks cancellation.
+  let ssa_pred =
+    #|export function w $main(w %argc, l %argv) {
+    #|@start
+    #|  %b =l call $pion_alloc_uninit(w 16, w 1, l 0)
+    #|  %p1 =l add %b, 8
+    #|  %v1 =l loadl %p1
+    #|  jnz %argc, @then, @else
+    #|@then
+    #|  %p2 =l add %b, 8
+    #|  %v2 =l loadl %p2
+    #|  call $pion_rc_inc(l %v2)
+    #|  call $pion_rc_dec(l %v1)
+    #|  ret 1
+    #|@else
+    #|  ret 0
+    #|}
+  let w_pred = emit_wasm_from_ssa_opts(ssa_pred, true)
+  let imp_p = wo_import_names(w_pred).length()
+  let (ts, te) = wo_func_body_range(w_pred, wo_func_index_by_name(w_pred, "main") - imp_p)
+  wo_assert(wo_find_bytes(w_pred, ts, te, wo_call_bytes(wo_func_index_by_name(w_pred, "pion_rc_inc"))) < 0, "unique-pred reload rc_inc must cancel")
+
+  let ssa_store =
+    #|export function w $main(w %argc, l %argv) {
+    #|@start
+    #|  %b =l call $pion_alloc_uninit(w 16, w 1, l 0)
+    #|  %p1 =l add %b, 8
+    #|  %v1 =l loadl %p1
+    #|  storel 0, %p1
+    #|  %p2 =l add %b, 8
+    #|  %v2 =l loadl %p2
+    #|  call $pion_rc_inc(l %v2)
+    #|  call $pion_rc_dec(l %v1)
+    #|  ret 0
+    #|}
+  let w_store = emit_wasm_from_ssa_opts(ssa_store, true)
+  let imp_s = wo_import_names(w_store).length()
+  let (ss, se) = wo_func_body_range(w_store, wo_func_index_by_name(w_store, "main") - imp_s)
+  wo_assert(wo_find_bytes(w_store, ss, se, wo_call_bytes(wo_func_index_by_name(w_store, "pion_rc_inc"))) >= 0, "store between loads must block cancellation")
+
+  // Entry block 0 with a back-edge must NOT treat the loop tail as its sole predecessor.
+  let ssa_loop0 =
+    #|export function w $main(w %argc, l %argv) {
+    #|@start
+    #|  %p2 =l add %argv, 8
+    #|  %v2 =l loadl %p2
+    #|  call $pion_rc_inc(l %v2)
+    #|  call $pion_rc_dec(l %v1)
+    #|  %p1 =l add %argv, 8
+    #|  %v1 =l loadl %p1
+    #|  jnz %argc, @start, @done
+    #|@done
+    #|  ret 0
+    #|}
+  let w_loop0 = emit_wasm_from_ssa_opts(ssa_loop0, true)
+  let imp_l = wo_import_names(w_loop0).length()
+  let (ls, le) = wo_func_body_range(w_loop0, wo_func_index_by_name(w_loop0, "main") - imp_l)
+  wo_assert(wo_find_bytes(w_loop0, ls, le, wo_call_bytes(wo_func_index_by_name(w_loop0, "pion_rc_inc"))) >= 0, "entry block back-edge must block cancellation")
+}
+
+///|
+test "wasm_opt_stk_hdr_and_sb_chk_inline" {
+  let ssa =
+    #|function l $__pion_rtw2_sb_chk(l %obj, w %start, w %end, w %is_str) {
+    #|@start
+    #|  ret 0
+    #|}
+    #|export function l $main(l %obj, w %start, w %end) {
+    #|@start
+    #|  %h =l call $__pion_rtw2_stk_hdr(l %obj, w 196609)
+    #|  %p =l call $__pion_rtw2_sb_chk(l %obj, w %start, w %end, w 1)
+    #|  %r =l add %h, %p
+    #|  ret %r
+    #|}
+  let w = emit_wasm_from_ssa_prof_flags(ssa, true, 0, WASM_FLAG_TRAP_PANIC)
+  let imps = wo_import_names(w)
+  let main_idx = wo_func_index_by_name(w, "main")
+  let (ms, me) = wo_func_body_range(w, main_idx - imps.length())
+  wo_assert(!wo_has_str(imps, "__pion_rtw2_stk_hdr"), "const-tf stk_hdr must be inlined without import")
+  let stk_idx = wo_func_index_by_name(w, "__pion_rtw2_stk_hdr")
+  wo_assert(stk_idx < 0 || wo_find_bytes(w, ms, me, wo_call_bytes(stk_idx)) < 0, "const-tf stk_hdr must not emit helper call")
+  wo_assert(!wo_has_str(imps, "__pion_rtw2_sb_chk"), "trap-panic sb_chk must be inlined without import")
+  let sb_idx = wo_func_index_by_name(w, "__pion_rtw2_sb_chk")
+  wo_assert(sb_idx < 0 || wo_find_bytes(w, ms, me, wo_call_bytes(sb_idx)) < 0, "trap-panic sb_chk must not emit helper call")
+  // Verify exact encoded header word rt_v = (196609L << 32) | 1L appears as i64.const.
+  let rt_pat : Array[Int] = [0x42]
+  wasm_push_s64(rt_pat, (196609L << 32) | 1L)
+  wo_assert(wo_find_bytes(w, ms, me, rt_pat) >= 0, "inlined stk_hdr must store (tf << 32) | 1L")
+  // Verify inlined sb_chk emits trap (unreachable = 0x00) inside main for trap-panic mode.
+  wo_assert(wo_find_bytes(w, ms, me, [0x04, 0x40, 0x00, 0x0B]) >= 0, "inlined sb_chk must emit bounds trap")
+}
+
+///|
+test "wasm_opt_rc_dec_slow_drop_s2_after_depth_guard" {
+  // Verify pion_rc_dec_slow checks depth >= 64 BEFORE calling __pion_drop_s2 for drop_fn == -4L,
+  // and does not return early before the d == 0 defer drain loop.
+  let ssa =
+    #|export function w $main(w %argc, l %argv) {
+    #|@start
+    #|  %p =l call $pion_alloc_uninit(w 16, w 4, l -4)
+    #|  call $pion_rc_dec(l %p)
+    #|  ret 0
+    #|}
+  let w = emit_wasm_from_ssa_opts(ssa, true)
+  let imp_n = wo_import_names(w).length()
+  let slow_idx = wo_func_index_by_name(w, "pion_rc_dec_slow")
+  let s2_idx = wo_func_index_by_name(w, "__pion_drop_s2")
+  let inner_idx = wo_func_index_by_name(w, "__pion_rc_dec_slow_inner")
+  wo_assert(slow_idx >= imp_n && s2_idx >= 0 && inner_idx >= 0, "expected rc_dec_slow, drop_s2, inner")
+  let (ss, se) = wo_func_body_range(w, slow_idx - imp_n)
+  let guard_pos = wo_find_bytes(w, ss, se, [0x41, 0xC0, 0x00, 0x4F]) // i32.const 64; i32.ge_u
+  let s2_pos = wo_find_bytes(w, ss, se, wo_call_bytes(s2_idx))
+  let inner_pos = wo_find_bytes(w, ss, se, wo_call_bytes(inner_idx))
+  wo_assert(guard_pos >= 0 && s2_pos > guard_pos, "drop_s2 dispatch must follow depth >= 64 guard")
+  wo_assert(inner_pos > s2_pos, "drop_s2 must sit in the d < 64 branch beside inner and fall through to defer drain")
+}

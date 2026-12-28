@@ -1782,3 +1782,100 @@ test "skip_value refreshes sstart for unknown_variant_named offset" {
   let e2 = r2.unknown_variant_named("X", "A|B")
   assert_true(e2.offset == 7, "ascii skip offset=" + e2.offset.to_string())
 }
+
+test "next_derived_key: fast path, slow fallbacks, and error paths" {
+  // Two-byte length-prefixed keys: "id" (2), "name" (4), "a\"b" (3), "é" (2).
+  let keys = "\x00\x02id\x00\x04name\x00\x03a\"b\x00\x02é"
+  let req = 3UL // id and name required
+  let run_keys = fn(doc : String, max_depth : Int) -> (Array[Int], Option[DecodeError]) {
+    let r = reader_with_depth(doc, max_depth)
+    let out : Array[Int] = []
+    let mut prev = -1
+    let mut cursor = 0
+    let mut seen = 0UL
+    let mut err : Option[DecodeError] = None
+    while true {
+      let i = r.next_derived_key(keys, req, prev, mut cursor, mut seen, mut err)
+      if i < 0 {
+        break
+      }
+      out.push(i)
+      prev = i
+      match r.skip_value() {
+        Ok(_) => ()
+        Err(e) => {
+          err = Some(e)
+          break
+        }
+      }
+    }
+    (out, err)
+  }
+
+  // In-order compact fast path + trailing close.
+  let (o1, e1) = run_keys("{\"id\":1,\"name\":\"ok\"}", DEFAULT_MAX_DEPTH)
+  assert_true(e1.is_none() && o1.length() == 2 && o1[0] == 0 && o1[1] == 1, "in-order fast path")
+
+  // Escaped key followed by plain key (clears kesc), unknown key skipped, out-of-order match.
+  let (o2, e2) = run_keys("{\"\\u006eame\":\"x\",\"extra\":[true,false,null],\"id\":2}", DEFAULT_MAX_DEPTH)
+  assert_true(e2.is_none() && o2.length() == 2 && o2[0] == 1 && o2[1] == 0, "escaped+unknown+ooo")
+
+  // Key containing quote or non-ASCII UTF-8 falls back safely to slow path.
+  let (o3, e3) = run_keys("{\"id\":1,\"name\":\"ok\",\"a\\\"b\":3,\"é\":4}", DEFAULT_MAX_DEPTH)
+  assert_true(e3.is_none() && o3.length() == 4 && o3[2] == 2 && o3[3] == 3, "quote and utf8 keys")
+
+  // Duplicate key rejected.
+  let (_o4, e4) = run_keys("{\"id\":1,\"id\":2,\"name\":\"ok\"}", DEFAULT_MAX_DEPTH)
+  assert_true(e4 is Some(e) && e.kind == Duplicate, "duplicate key rejected")
+
+  // Missing required key reported in declaration order.
+  let (_o5, e5) = run_keys("{\"name\":\"ok\"}", DEFAULT_MAX_DEPTH)
+  assert_true(e5 is Some(e) && e.kind == Missing, "missing key reported")
+
+  // Empty object with no required keys succeeds; with required keys reports Missing.
+  let r0 = reader("{}")
+  let mut c0 = 0
+  let mut s0 = 0UL
+  let mut err0 : Option[DecodeError] = None
+  assert_true(r0.next_derived_key(keys, 0UL, -1, mut c0, mut s0, mut err0) == -1 && err0.is_none(), "empty obj optional")
+  let r0b = reader("{}")
+  let mut c0b = 0
+  let mut s0b = 0UL
+  let mut err0b : Option[DecodeError] = None
+  assert_true(r0b.next_derived_key(keys, req, -1, mut c0b, mut s0b, mut err0b) == -1 && (err0b is Some(e) && e.kind == Missing), "empty obj missing")
+
+  // max_depth == 0 rejects entering object.
+  let (_o7, e7) = run_keys("{\"id\":1,\"name\":\"ok\"}", 0)
+  assert_true(e7.is_some(), "max_depth 0 rejected")
+
+  // Packed cursor stays valid across slow-path fallback on key with control byte.
+  let (_o8, e8) = run_keys("{\"id\":1,\"\x01\":2,\"name\":\"ok\"}", DEFAULT_MAX_DEPTH)
+  assert_true(e8.is_some(), "control byte in key rejected")
+}
+
+test "from_str trailing whitespace/chars and skip_value/number edge cases" {
+  let ok_ws : Result[Int, DecodeError] = from_str(" \t\n42\r\n ")
+  assert_true(ok_ws.unwrap_or(-1) == 42, "from_str trailing ws")
+  let bad_tail : Result[Int, DecodeError] = from_str("42 x")
+  assert_true(bad_tail.is_err(), "from_str trailing chars")
+  for lit in ["true", "false", "null", "0", "-0", "1e0", "1E0", "123456789012345678", "1234567890123456789"] {
+    assert_true(reader(lit).skip_value().is_ok(), "skip ok " + lit)
+  }
+  for bad in ["tru", "fals", "nul", "tx", "01", "[1,]"] {
+    assert_true(reader(bad).skip_value().is_err(), "skip bad " + bad)
+  }
+  let i0 : Result[Int, DecodeError] = from_str("0")
+  assert_true(i0.unwrap_or(-1) == 0, "int 0")
+  let i18 : Result[Int64, DecodeError] = from_str("123456789012345678")
+  assert_true(i18.unwrap_or(-1L) == 123456789012345678L, "int64 18 digits")
+  let i19 : Result[Int64, DecodeError] = from_str("1234567890123456789")
+  assert_true(i19.unwrap_or(-1L) == 1234567890123456789L, "int64 19 digits")
+  let ie1 : Result[Int, DecodeError] = from_str("1e0")
+  assert_true(ie1.is_err(), "int rejects 1e0")
+  let ie2 : Result[Int, DecodeError] = from_str("1E0")
+  assert_true(ie2.is_err(), "int rejects 1E0")
+  let d1 : Result[Double, DecodeError] = from_str("1e0")
+  assert_true(d1.unwrap_or(-1.0) == 1.0, "double 1e0")
+  let d2 : Result[Double, DecodeError] = from_str("1E0")
+  assert_true(d2.unwrap_or(-1.0) == 1.0, "double 1E0")
+}
