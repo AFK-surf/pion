@@ -3365,3 +3365,545 @@ int main(void) {
     subprocess.run([str(exe)], check=True, timeout=5)
     print(f'[PASS] selmask_clz_fold: 6 targets (-K, text + --obj), asm & negative controls, host oracle ({host_obj.name})')
 PY
+
+# amd64/isel.c anumber() Osub constant addressing folding:
+# verify -K text + --obj across targets, exact instruction shapes on amd64_sysv/amd64_win,
+# multi-use/stack-slot/overflow/Kw/CAddr/non-commutative guards, and Linux x86-64 host run.
+python3 - "$DIR/amd64_anumber_osub.ssa" "$TMP" "$QBE" "$CC_BIN" <<'PY'
+import pathlib, platform, re, subprocess, sys
+
+fix, tmp_s, qbe, cc = sys.argv[1:]
+tmp = pathlib.Path(tmp_s)
+
+def parse_fns(asm_text):
+    fns = {}
+    cur = None
+    body = []
+    for raw in asm_text.splitlines():
+        m = re.match(r'^_?(osub_(?:pos|neg|caddr_pos|caddr_neg|flag)_[a-z0-9_]+):$', raw)
+        if m:
+            cur = m.group(1)
+            body = []
+            continue
+        if cur is not None:
+            if raw.startswith('/* end function'):
+                fns[cur] = body
+                cur = None
+                continue
+            s = raw.strip()
+            if s and not s.startswith('.') and not s.startswith('//') and not s.startswith('#'):
+                body.append(s)
+    return fns
+
+objs = {}
+for t in ('amd64_sysv', 'amd64_apple', 'amd64_win', 'arm64', 'arm64_apple', 'arm64_win', 'rv64'):
+    s_path = tmp / f'osub_{t}.s'
+    subprocess.run([qbe, '-K', '-t', t, '-o', str(s_path), fix], check=True)
+    if t not in ('amd64_apple', 'rv64'):
+        o_path = tmp / f'osub_{t}.o'
+        subprocess.run([qbe, '-K', '-t', t, '--obj', '-o', str(o_path), fix], check=True)
+        objs[t] = o_path
+    if t not in ('amd64_sysv', 'amd64_win'):
+        continue
+    fns = parse_fns(s_path.read_text())
+    def body(name):
+        if name not in fns:
+            raise AssertionError(f'osub ({t}): missing {name}')
+        return '\n'.join(fns[name])
+    def count(name, pat):
+        return len(re.findall(pat, body(name), re.M))
+
+    # Positive checks
+    sum4_asm = body('osub_pos_sum4')
+    for disp in ('-1(', '-2(', '-3('):
+        if disp not in sum4_asm:
+            raise AssertionError(f'osub ({t}) sum4 missing {disp}:\n{sum4_asm}')
+    if count('osub_pos_sum4', r'^subq\s+\$4,') != 1:
+        raise AssertionError(f'osub ({t}) sum4 expected 1 subq $4:\n{sum4_asm}')
+    sum4_lines = fns['osub_pos_sum4']
+    # Extract the loop body starting at `movq` (after prologue/entry test).
+    loop_start = next((idx for idx, l in enumerate(sum4_lines) if l.startswith('movq ') and not l.endswith(':')), None)
+    loop_end = next((idx for idx in range(loop_start or 0, len(sum4_lines)) if sum4_lines[idx].startswith('jmp ')), None)
+    if loop_start is None or loop_end is None or (loop_end - loop_start + 1) > 12:
+        raise AssertionError(f'osub ({t}) sum4 loop too many ins:\n{sum4_asm}')
+
+    for name, pat in [
+        ('osub_pos_load_p_m8', r'^movq\s+-8\(%[a-z0-9]+\),\s*%rax$'),
+        ('osub_pos_store_p_m8', r'^movq\s+%[a-z0-9]+,\s+-8\(%[a-z0-9]+\)$'),
+        ('osub_pos_load_p_i_m1', r'^movzb[ql]\s+-1\(%[a-z0-9]+,\s*%[a-z0-9]+,\s*1\),\s*%[a-z0-9]+$'),
+        ('osub_pos_load_p_i_m1_s8', r'^movq\s+-8\(%[a-z0-9]+,\s*%[a-z0-9]+,\s*8\),\s*%rax$'),
+        ('osub_pos_load_p16_i_m1_s4', r'^movl\s+12\(%[a-z0-9]+,\s*%[a-z0-9]+,\s*4\),\s*%eax$'),
+        ('osub_pos_load_p_i_m1_s4_p16', r'^movl\s+12\(%[a-z0-9]+,\s*%[a-z0-9]+,\s*4\),\s*%eax$'),
+        ('osub_pos_load_p_i32min_disp', r'^movq\s+-2147483648\(%[a-z0-9]+\),\s*%rax$'),
+        ('osub_pos_shared_addr', r'^movzb[ql]\s+-1\(%[a-z0-9]+,\s*%[a-z0-9]+,\s*1\),\s*%[a-z0-9]+$'),
+    ]:
+        if count(name, pat) < 1 or count(name, r'^subq\s+\$') != 0:
+            raise AssertionError(f'osub ({t}) {name} failed /{pat}/ or kept subq:\n{body(name)}')
+
+    # Multi-use sub must stay unfolded and preserve subq.
+    for name in ('osub_pos_multi_use_jnz', 'osub_pos_multi_use_arith'):
+        if count(name, r'^subq\s+\$1,') != 1:
+            raise AssertionError(f'osub ({t}) {name} lost subq $1:\n{body(name)}')
+
+    # Stack slot positive checks (subq only allowed for prologue rsp allocation).
+    slot_sub8 = body('osub_pos_slot_sub8_asm')
+    if not re.search(r'^movq\s+-8\(%rsp\),\s*%rax$', slot_sub8, re.M):
+        raise AssertionError(f'osub ({t}) osub_pos_slot_sub8_asm missing -8(%rsp):\n{slot_sub8}')
+    slot_i = body('osub_pos_slot_add_sub_i')
+    if not re.search(r'^movq\s+-?\d+\(%[a-z0-9]+,\s*%[a-z0-9]+,\s*8\),\s*%rax$', slot_i, re.M):
+        raise AssertionError(f'osub ({t}) osub_pos_slot_add_sub_i missing folded slot load:\n{slot_i}')
+    if re.search(r'^subq\s+\$1,', slot_i, re.M):
+        raise AssertionError(f'osub ({t}) osub_pos_slot_add_sub_i kept subq $1:\n{slot_i}')
+    slot_rbp = body('osub_pos_slot_sub8_rbp_asm')
+    if t == 'amd64_win':
+        if not re.search(r'^movq\s+-120\(%rbp\),\s*%rax$', slot_rbp, re.M):
+            raise AssertionError(f'osub ({t}) osub_pos_slot_sub8_rbp_asm expected -120(%rbp):\n{slot_rbp}')
+    elif not re.search(r'^movq\s+-8\(%rsp\),\s*%rax$', slot_rbp, re.M):
+        raise AssertionError(f'osub ({t}) osub_pos_slot_sub8_rbp_asm expected -8(%rsp):\n{slot_rbp}')
+
+    # Negative checks: none of these may fold into a memory displacement.
+    for name in ('osub_neg_const_lhs', 'osub_neg_neg_int32_min', 'osub_neg_scale8_overflow'):
+        btxt = body(name)
+        if not re.search(r'^subq\b', btxt, re.M):
+            raise AssertionError(f'osub ({t}) {name} unexpectedly eliminated subq:\n{btxt}')
+    for name in (
+        'osub_neg_int64_min',
+        'osub_neg_u32_overflow',
+        'osub_neg_neg_disp32_overflow',
+        'osub_neg_caddr',
+    ):
+        btxt = body(name)
+        if not re.search(r'^negq\b', btxt, re.M) or not re.search(r'^movq\s+\(%[a-z0-9]+\),\s*%rax$', btxt, re.M):
+            raise AssertionError(f'osub ({t}) {name} unexpectedly folded into disp:\n{btxt}')
+    if '-1(' in body('osub_neg_kw_sub') or not re.search(r'^subl\s+\$1,', body('osub_neg_kw_sub'), re.M):
+        raise AssertionError(f'osub ({t}) osub_neg_kw_sub unexpectedly folded:\n{body("osub_neg_kw_sub")}')
+    if '2147483648(' in body('osub_neg_neg_int32_min'):
+        raise AssertionError(f'osub ({t}) osub_neg_neg_int32_min emitted illegal disp32:\n{body("osub_neg_neg_int32_min")}')
+    if '-2147483649(' in body('osub_neg_neg_disp32_overflow'):
+        raise AssertionError(f'osub ({t}) osub_neg_neg_disp32_overflow emitted illegal disp32:\n{body("osub_neg_neg_disp32_overflow")}')
+    if count('osub_neg_boundary_combine', r'^movq\s+2147483647\(%[a-z0-9]+\),\s*%rax$') != 1 or count('osub_neg_boundary_combine', r'^subq\b') != 0:
+        raise AssertionError(f'osub ({t}) osub_neg_boundary_combine unexpected asm:\n{body("osub_neg_boundary_combine")}')
+    slot_big = body('osub_neg_slot_sub_big')
+    if '-2147483649(' in slot_big or not re.search(r'^subq\s+%[a-z0-9]+,\s*%rax$', slot_big, re.M):
+        raise AssertionError(f'osub ({t}) osub_neg_slot_sub_big unexpectedly folded:\n{slot_big}')
+
+    # CAddr +/-16 MiB offset ceiling checks (small code model R_X86_64_PC32 safety).
+    ca_pos_big = body('osub_caddr_neg_pos_big_s8')
+    if '+2147483640' in ca_pos_big or 'leaq osub_caddr_answer(%rip),' not in ca_pos_big or not re.search(r'^subq\s+\$-268435455,', ca_pos_big, re.M):
+        raise AssertionError(f'osub ({t}) osub_caddr_neg_pos_big_s8 folded large offset into CAddr:\n{ca_pos_big}')
+    ca_neg_big = body('osub_caddr_neg_neg_big_s8')
+    if '-2147483640' in ca_neg_big or 'leaq osub_caddr_answer(%rip),' not in ca_neg_big or not re.search(r'^subq\s+\$268435455,', ca_neg_big, re.M):
+        raise AssertionError(f'osub ({t}) osub_caddr_neg_neg_big_s8 folded large offset into CAddr:\n{ca_neg_big}')
+    ca_small = body('osub_caddr_pos_small_s8')
+    if 'leaq osub_caddr_answer-8(%rip),' not in ca_small or re.search(r'^subq\s+\$1,', ca_small, re.M):
+        raise AssertionError(f'osub ({t}) osub_caddr_pos_small_s8 failed to fold small offset:\n{ca_small}')
+
+# Pre-existing GVN fold produces $sym+2147483647 before isel; arm64/macho.c
+# still rejects 24-bit Mach-O addends, so keep the unscaled CAddr regression
+# on amd64 targets (and link/run it on Linux x86-64).
+caddr_big_ssa = tmp / 'osub_caddr_big.ssa'
+caddr_big_ssa.write_text("""export data $osub_caddr_unscaled_answer = { w 73 }
+
+export function w $osub_caddr_neg_unscaled_big(l %i) {
+@start
+	%d =l sub %i, -2147483647
+	%a =l add $osub_caddr_unscaled_answer, %d
+	%r =w loaduw %a
+	ret %r
+}
+""")
+caddr_big_objs = {}
+for t in ('amd64_sysv', 'amd64_apple', 'amd64_win'):
+    cs_path = tmp / f'osub_caddr_big_{t}.s'
+    subprocess.run([qbe, '-K', '-t', t, '-o', str(cs_path), str(caddr_big_ssa)], check=True)
+    if t != 'amd64_apple':
+        co_path = tmp / f'osub_caddr_big_{t}.o'
+        subprocess.run([qbe, '-K', '-t', t, '--obj', '-o', str(co_path), str(caddr_big_ssa)], check=True)
+        caddr_big_objs[t] = co_path
+    if t in ('amd64_sysv', 'amd64_win'):
+        cfns = parse_fns(cs_path.read_text())
+        ca_unscaled = '\n'.join(cfns['osub_caddr_neg_unscaled_big'])
+        if '+2147483647' in ca_unscaled or 'leaq osub_caddr_unscaled_answer(%rip),' not in ca_unscaled or not re.search(r'^leaq\s+2147483647\(%[a-z0-9]+\),\s*%[a-z0-9]+$', ca_unscaled, re.M) or re.search(r'^addq\s+\$2147483647,', ca_unscaled, re.M):
+            raise AssertionError(f'osub ({t}) osub_caddr_neg_unscaled_big did not emit flag-neutral leaq split:\n{ca_unscaled}')
+    else:
+        cs_txt = cs_path.read_text()
+        if '+2147483647' in cs_txt or 'leaq _osub_caddr_unscaled_answer(%rip),' not in cs_txt or not re.search(r'^\s*leaq\s+2147483647\(%[a-z0-9]+\),\s*%[a-z0-9]+$', cs_txt, re.M) or re.search(r'^\s*addq\s+\$2147483647,', cs_txt, re.M):
+            raise AssertionError(f'osub ({t}) osub_caddr_neg_unscaled_big did not emit flag-neutral leaq split:\n{cs_txt}')
+
+# Flag-neutral CAddr split regressions: oversized (>16 MiB and >32-bit) global
+# addends and extern addends must use leaq rather than EFLAGS-clobbering addq
+# when fixarg() runs between cmp and cmov/jcc.
+def assert_flag_neutral(t, fn_name, lines):
+    cmp_idx = next((idx for idx, ln in enumerate(lines) if ln.startswith('cmpq ')), None)
+    if cmp_idx is None:
+        raise AssertionError(f'osub ({t}) {fn_name} missing cmpq:\n' + '\n'.join(lines))
+    use_idx = next(
+        (idx for idx in range(cmp_idx + 1, len(lines)) if re.match(r'^(cmov[a-z]+|j(?:g|ge|l|le|e|ne|z|nz|a|ae|b|be))\s', lines[idx])),
+        None,
+    )
+    if use_idx is None:
+        raise AssertionError(f'osub ({t}) {fn_name} missing flag consumer after cmpq:\n' + '\n'.join(lines))
+    between = lines[cmp_idx + 1:use_idx]
+    for ln in between:
+        if re.match(r'^(add|sub)[bwlq]?\s', ln):
+            raise AssertionError(f'osub ({t}) {fn_name} clobbered EFLAGS with `{ln}` between cmpq and `{lines[use_idx]}`:\n' + '\n'.join(lines))
+    return between
+
+flag_ssa = tmp / 'osub_flag.ssa'
+flag_ssa.write_text("""export data $osub_flag_big = { w 42 }
+export data $osub_flag_bss = { z 33554436 }
+
+export function l $osub_flag_phi_32m(l %x, l %y, l %alt) {
+@start
+	%a =l add $osub_flag_big, 33554432
+	%c =w csltl %x, %y
+	jnz %c, @join, @alt
+@alt
+	jmp @join
+@join
+	%p =l phi @start %a, @alt %alt
+	ret %p
+}
+
+export function l $osub_flag_phi_16m(l %x, l %y, l %alt) {
+@start
+	%a =l add $osub_flag_big, 16777216
+	%c =w csltl %x, %y
+	jnz %c, @join, @alt
+@alt
+	jmp @join
+@join
+	%p =l phi @start %a, @alt %alt
+	ret %p
+}
+
+export function l $osub_flag_phi_16m_p1(l %x, l %y, l %alt) {
+@start
+	%a =l add $osub_flag_big, 16777217
+	%c =w csltl %x, %y
+	jnz %c, @join, @alt
+@alt
+	jmp @join
+@join
+	%p =l phi @start %a, @alt %alt
+	ret %p
+}
+
+export function l $osub_flag_xsel_32m(l %x, l %y, l %alt) {
+@start
+	%a =l add $osub_flag_big, 33554432
+	%c =w csltl %x, %y
+	jnz %c, @t, @f
+@t
+	jmp @join
+@f
+	jmp @join
+@join
+	%p =l phi @t %a, @f %alt
+	ret %p
+}
+
+export function l $osub_flag_xsel_16m_p1(l %x, l %y, l %alt) {
+@start
+	%a =l add $osub_flag_big, 16777217
+	%c =w csltl %x, %y
+	jnz %c, @t, @f
+@t
+	jmp @join
+@f
+	jmp @join
+@join
+	%p =l phi @t %a, @f %alt
+	ret %p
+}
+
+export function w $osub_flag_cmp_load_32m(l %x, l %y) {
+@start
+	%a =l add $osub_flag_bss, 33554432
+	%c =w csltl %x, %y
+	%v =w loaduw %a
+	jnz %c, @then, @else
+@then
+	%r1 =w add %v, %c
+	%r1b =w add %r1, 10
+	ret %r1b
+@else
+	%r2 =w add %v, %c
+	ret %r2
+}
+
+export function l $osub_flag_phi_2p33(l %x, l %y, l %alt) {
+@start
+	%a =l add $osub_flag_big, 8589934592
+	%c =w csltl %x, %y
+	jnz %c, @join, @alt
+@alt
+	jmp @join
+@join
+	%p =l phi @start %a, @alt %alt
+	%q =l sub %p, 8589934592
+	ret %q
+}
+
+export function l $osub_flag_xsel_2p33(l %x, l %y, l %alt) {
+@start
+	%a =l add $osub_flag_big, 8589934592
+	%c =w csltl %x, %y
+	jnz %c, @t, @f
+@t
+	jmp @join
+@f
+	jmp @join
+@join
+	%p =l phi @t %a, @f %alt
+	%q =l sub %p, 8589934592
+	ret %q
+}
+
+export function l $osub_flag_jcc_2p33(l %x, l %y, l %out) {
+@start
+	%a =l add $osub_flag_big, 8589934592
+	%c =w csltl %x, %y
+	storel %a, %out
+	jnz %c, @lt, @ge
+@lt
+	%q =l loadl %out
+	%r1 =l sub %q, 8589934592
+	%c64 =l extuw %c
+	%r1b =l add %r1, %c64
+	ret %r1b
+@ge
+	%c64b =l extuw %c
+	ret %c64b
+}
+""")
+flag_objs = {}
+for t in ('amd64_sysv', 'amd64_apple', 'amd64_win'):
+    fs_path = tmp / f'osub_flag_{t}.s'
+    subprocess.run([qbe, '-K', '-t', t, '-o', str(fs_path), str(flag_ssa)], check=True)
+    if t != 'amd64_apple':
+        fo_path = tmp / f'osub_flag_{t}.o'
+        subprocess.run([qbe, '-K', '-t', t, '--obj', '-o', str(fo_path), str(flag_ssa)], check=True)
+        flag_objs[t] = fo_path
+    sym_pfx = '_' if t == 'amd64_apple' else ''
+    ffns = parse_fns(fs_path.read_text())
+    f16_lines = ffns['osub_flag_phi_16m']
+    assert_flag_neutral(t, 'osub_flag_phi_16m', f16_lines)
+    if f'leaq {sym_pfx}osub_flag_big+16777216(%rip),' not in '\n'.join(f16_lines):
+        raise AssertionError(f'osub ({t}) osub_flag_phi_16m failed to fold +16777216:\n' + '\n'.join(f16_lines))
+    for fn_name, sym, disp in (
+        ('osub_flag_phi_32m', f'{sym_pfx}osub_flag_big', '33554432'),
+        ('osub_flag_phi_16m_p1', f'{sym_pfx}osub_flag_big', '16777217'),
+        ('osub_flag_xsel_32m', f'{sym_pfx}osub_flag_big', '33554432'),
+        ('osub_flag_xsel_16m_p1', f'{sym_pfx}osub_flag_big', '16777217'),
+        ('osub_flag_cmp_load_32m', f'{sym_pfx}osub_flag_bss', '33554432'),
+    ):
+        lines = ffns[fn_name]
+        between = '\n'.join(assert_flag_neutral(t, fn_name, lines))
+        if f'leaq {sym}(%rip),' not in between or not re.search(rf'^leaq\s+{disp}\(%[a-z0-9]+\),\s*%[a-z0-9]+$', between, re.M):
+            raise AssertionError(f'osub ({t}) {fn_name} missing flag-neutral leaq split:\n' + '\n'.join(lines))
+    for fn_name in ('osub_flag_phi_2p33', 'osub_flag_xsel_2p33', 'osub_flag_jcc_2p33'):
+        lines = ffns[fn_name]
+        between = '\n'.join(assert_flag_neutral(t, fn_name, lines))
+        if (
+            f'leaq {sym_pfx}osub_flag_big(%rip),' not in between
+            or not re.search(r'^movq\s+\$8589934592,\s*%[a-z0-9]+$', between, re.M)
+            or not re.search(r'^leaq\s+\(%[a-z0-9]+,\s*%[a-z0-9]+,\s*1\),\s*%[a-z0-9]+$', between, re.M)
+        ):
+            raise AssertionError(f'osub ({t}) {fn_name} missing flag-neutral 64-bit leaq split:\n' + '\n'.join(lines))
+
+# extern $sym + 8 between cmp and cmov/jcc (amd64_win rejects SExt).
+ext_ssa = tmp / 'osub_ext.ssa'
+ext_ssa.write_text("""export function l $osub_flag_ext_phi(l %a, l %b) {
+@start
+	%c =w csltl %a, %b
+	jnz %c, @lt, @ge
+@lt
+	%p =l add extern $osub_ext, 8
+	jmp @join
+@ge
+	%q =l add %a, 0
+	jmp @join
+@join
+	%r =l phi @lt %p, @ge %q
+	ret %r
+}
+
+export function w $osub_flag_ext_cmp_load(l %a, l %b) {
+@start
+	%p =l add extern $osub_ext, 8
+	%c =w csltl %a, %b
+	%v =w loaduw %p
+	jnz %c, @lt, @ge
+@lt
+	%r1 =w add %v, %c
+	%r1b =w add %r1, 10
+	ret %r1b
+@ge
+	%r2 =w add %v, %c
+	ret %r2
+}
+""")
+ext_objs = {}
+for t in ('amd64_sysv', 'amd64_apple'):
+    es_path = tmp / f'osub_ext_{t}.s'
+    subprocess.run([qbe, '-K', '-t', t, '-o', str(es_path), str(ext_ssa)], check=True)
+    if t == 'amd64_sysv':
+        eo_path = tmp / f'osub_ext_{t}.o'
+        subprocess.run([qbe, '-K', '-t', t, '--obj', '-o', str(eo_path), str(ext_ssa)], check=True)
+        ext_objs[t] = eo_path
+    sym_pfx = '_' if t == 'amd64_apple' else ''
+    efns = parse_fns(es_path.read_text())
+    for fn_name in ('osub_flag_ext_phi', 'osub_flag_ext_cmp_load'):
+        lines = efns[fn_name]
+        between = '\n'.join(assert_flag_neutral(t, fn_name, lines))
+        if f'movq {sym_pfx}osub_ext@gotpcrel(%rip),' not in between or not re.search(r'^leaq\s+8\(%[a-z0-9]+\),\s*%[a-z0-9]+$', between, re.M):
+            raise AssertionError(f'osub ({t}) {fn_name} missing flag-neutral extern leaq split:\n' + '\n'.join(lines))
+
+mach = platform.machine().lower()
+sysn = platform.system().lower()
+if not (sysn == 'linux' and mach in ('x86_64', 'amd64')):
+    print('[PASS] amd64_anumber_osub: 7 targets (-K, text + --obj), asm & negative controls (host oracle skipped)')
+    sys.exit(0)
+
+drv = tmp / 'osub_drv.c'
+drv.write_text(r"""
+#include <stdint.h>
+#include <stdio.h>
+
+extern int64_t osub_sym;
+extern int32_t osub_flag_big;
+int64_t osub_ext[2] = {11, 22};
+extern int64_t osub_pos_sum4(const uint8_t *p, int64_t n);
+extern int64_t osub_pos_load_p_m8(const uint8_t *p);
+extern void osub_pos_store_p_m8(uint8_t *p, int64_t v);
+extern uint32_t osub_pos_load_p_i_m1(const uint8_t *p, int64_t i);
+extern int64_t osub_pos_load_p_i_m1_s8(const int64_t *p, int64_t i);
+extern int32_t osub_pos_load_p16_i_m1_s4(const uint8_t *p, int64_t i);
+extern int32_t osub_pos_load_p_i_m1_s4_p16(const uint8_t *p, int64_t i);
+extern int64_t osub_pos_load_p_i32min_disp(uintptr_t p);
+extern uint32_t osub_pos_shared_addr(uint8_t *p, int64_t i);
+extern uint32_t osub_pos_multi_use_jnz(const uint8_t *p, int64_t i);
+extern int64_t osub_pos_multi_use_arith(const uint8_t *p, int64_t i);
+extern int64_t osub_pos_slot_add_sub_i(int64_t v0, int64_t v1, int64_t i);
+extern uint32_t osub_neg_const_lhs(uintptr_t p);
+extern int64_t osub_neg_int64_min(uintptr_t p);
+extern int64_t osub_neg_neg_int32_min(uintptr_t p);
+extern int64_t osub_neg_u32_overflow(uintptr_t p);
+extern int64_t osub_neg_neg_disp32_overflow(uintptr_t p);
+extern int64_t osub_neg_scale8_overflow(const int64_t *p, int64_t i);
+extern uint32_t osub_neg_kw_sub(const uint8_t *p, uint32_t i);
+extern uint64_t osub_neg_kw_wrap_val(uint32_t i);
+extern int64_t osub_neg_caddr(uintptr_t p);
+extern int64_t osub_neg_boundary_combine(uintptr_t p);
+extern uint32_t osub_caddr_neg_pos_big_s8(int64_t i);
+extern uint32_t osub_caddr_neg_neg_big_s8(int64_t i);
+extern uint32_t osub_caddr_neg_unscaled_big(int64_t i);
+extern uint32_t osub_caddr_pos_small_s8(int64_t i);
+extern uint64_t osub_flag_phi_32m(int64_t x, int64_t y, uint64_t alt);
+extern uint64_t osub_flag_phi_16m(int64_t x, int64_t y, uint64_t alt);
+extern uint64_t osub_flag_phi_16m_p1(int64_t x, int64_t y, uint64_t alt);
+extern uint64_t osub_flag_xsel_32m(int64_t x, int64_t y, uint64_t alt);
+extern uint64_t osub_flag_xsel_16m_p1(int64_t x, int64_t y, uint64_t alt);
+extern uint32_t osub_flag_cmp_load_32m(int64_t x, int64_t y);
+extern uint64_t osub_flag_phi_2p33(int64_t x, int64_t y, uint64_t alt);
+extern uint64_t osub_flag_xsel_2p33(int64_t x, int64_t y, uint64_t alt);
+extern uint64_t osub_flag_jcc_2p33(int64_t x, int64_t y, uint64_t *out);
+extern uint64_t osub_flag_ext_phi(int64_t a, int64_t b);
+extern uint32_t osub_flag_ext_cmp_load(int64_t a, int64_t b);
+
+int main(void) {
+    uint8_t buf[64];
+    for (int k = 0; k < 64; k++) buf[k] = (uint8_t)(k + 1);
+
+    if (osub_pos_sum4(buf, 0) != 0) return 1;
+    if (osub_pos_sum4(buf, 4) != 10) return 2;
+    if (osub_pos_sum4(buf, 16) != 136) return 3;
+    if (osub_pos_sum4(buf, 64) != 64 * 65 / 2) return 4;
+
+    int64_t qbuf[8] = {0x1122334455667788LL, -2, 3, 4, 5, 6, 7, 8};
+    if (osub_pos_load_p_m8((const uint8_t *)&qbuf[1]) != qbuf[0]) return 5;
+    osub_pos_store_p_m8((uint8_t *)&qbuf[2], 0x0102030405060708LL);
+    if (qbuf[1] != 0x0102030405060708LL) return 6;
+
+    if (osub_pos_load_p_i_m1(buf, 1) != 1 || osub_pos_load_p_i_m1(buf, 10) != 10) return 7;
+    if (osub_pos_load_p_i_m1_s8(qbuf, 1) != qbuf[0] || osub_pos_load_p_i_m1_s8(qbuf, 4) != qbuf[3]) return 8;
+
+    int32_t *ibuf = (int32_t *)(buf + 16);
+    ibuf[0] = 0x12345678;
+    ibuf[3] = -987654321;
+    if (osub_pos_load_p16_i_m1_s4(buf, 1) != 0x12345678) return 9;
+    if (osub_pos_load_p16_i_m1_s4(buf, 4) != -987654321) return 10;
+    if (osub_pos_load_p_i_m1_s4_p16(buf, 1) != 0x12345678) return 11;
+    if (osub_pos_load_p_i_m1_s4_p16(buf, 4) != -987654321) return 12;
+
+    uintptr_t a = (uintptr_t)&qbuf[0];
+    if (osub_pos_load_p_i32min_disp(a + 2147483648ULL) != qbuf[0]) return 13;
+
+    uint8_t sbuf[8] = {10, 20, 30, 40, 50, 60, 70, 80};
+    if (osub_pos_shared_addr(sbuf, 3) != 60 || sbuf[2] != 7) return 14;
+
+    if (osub_pos_multi_use_jnz(buf, 1) != 1) return 15;
+    if (osub_pos_multi_use_jnz(buf, 2) != 102) return 16;
+    if (osub_pos_multi_use_arith(buf, 1) != 1) return 17;
+    if (osub_pos_multi_use_arith(buf, 5) != 9) return 18;
+
+    if (osub_pos_slot_add_sub_i(1111, 2222, 1) != 1111) return 19;
+    if (osub_pos_slot_add_sub_i(1111, 2222, 2) != 2222) return 20;
+
+    if (osub_neg_const_lhs((uintptr_t)16 - (uintptr_t)&buf[3]) != 4) return 21;
+    if (osub_neg_int64_min(a + 0x8000000000000000ULL) != qbuf[0]) return 22;
+    if (osub_neg_neg_int32_min(a - 2147483648ULL) != qbuf[0]) return 23;
+    if (osub_neg_u32_overflow(a + 0x100000000ULL) != qbuf[0]) return 24;
+    if (osub_neg_neg_disp32_overflow(a + 2147483649ULL) != qbuf[0]) return 25;
+    if (osub_neg_scale8_overflow(qbuf, 268435457LL) != qbuf[0]) return 26;
+    if (osub_neg_scale8_overflow(qbuf, 268435458LL) != qbuf[1]) return 27;
+    if (osub_neg_kw_sub(buf, 1) != 1 || osub_neg_kw_sub(buf, 5) != 5) return 28;
+    if (osub_neg_kw_wrap_val(0) != 0xffffffffULL) return 29;
+    if (osub_neg_caddr(a + (uintptr_t)&osub_sym) != qbuf[0]) return 30;
+    if (osub_neg_boundary_combine(a + 1ULL - 2147483648ULL) != qbuf[0]) return 31;
+    if (osub_caddr_neg_pos_big_s8(-268435455LL) != 73) return 32;
+    if (osub_caddr_neg_neg_big_s8(268435455LL) != 73) return 33;
+    if (osub_caddr_neg_unscaled_big(-2147483647LL) != 73) return 34;
+    if (osub_caddr_pos_small_s8(1LL) != 73) return 35;
+
+    uint64_t fbase = (uint64_t)(uintptr_t)&osub_flag_big;
+    uint64_t alt = 0x12345678ULL;
+    if (osub_flag_phi_32m(1, 2, alt) != fbase + 33554432ULL) return 36;
+    if (osub_flag_phi_32m(2, 1, alt) != alt) return 37;
+    if (osub_flag_phi_16m(1, 2, alt) != fbase + 16777216ULL) return 38;
+    if (osub_flag_phi_16m(2, 1, alt) != alt) return 39;
+    if (osub_flag_phi_16m_p1(1, 2, alt) != fbase + 16777217ULL) return 40;
+    if (osub_flag_phi_16m_p1(2, 1, alt) != alt) return 41;
+    if (osub_flag_xsel_32m(1, 2, alt) != fbase + 33554432ULL) return 42;
+    if (osub_flag_xsel_32m(2, 1, alt) != alt) return 43;
+    if (osub_flag_xsel_16m_p1(1, 2, alt) != fbase + 16777217ULL) return 44;
+    if (osub_flag_xsel_16m_p1(2, 1, alt) != alt) return 45;
+    if (osub_flag_cmp_load_32m(1, 2) != 11) return 46;
+    if (osub_flag_cmp_load_32m(2, 1) != 0) return 47;
+    uint64_t off2p33 = 8589934592ULL;
+    uint64_t alt2p33 = fbase + 1234ULL + off2p33;
+    if (osub_flag_phi_2p33(1, 2, alt2p33) != fbase) return 48;
+    if (osub_flag_phi_2p33(2, 1, alt2p33) != fbase + 1234ULL) return 49;
+    if (osub_flag_xsel_2p33(1, 2, alt2p33) != fbase) return 50;
+    if (osub_flag_xsel_2p33(2, 1, alt2p33) != fbase + 1234ULL) return 51;
+    uint64_t out2p33 = 0;
+    if (osub_flag_jcc_2p33(1, 2, &out2p33) != fbase + 1ULL || out2p33 != fbase + off2p33) return 52;
+    out2p33 = 0;
+    if (osub_flag_jcc_2p33(2, 1, &out2p33) != 0 || out2p33 != fbase + off2p33) return 53;
+    if (osub_flag_ext_phi(1, 2) != (uint64_t)(uintptr_t)&osub_ext[1]) return 54;
+    if (osub_flag_ext_phi(2, 1) != 2ULL) return 55;
+    if (osub_flag_ext_cmp_load(1, 2) != 33) return 56;
+    if (osub_flag_ext_cmp_load(2, 1) != 22) return 57;
+    return 0;
+}
+""")
+for mode, inps in (
+    ('asm', [tmp / 'osub_amd64_sysv.s', tmp / 'osub_caddr_big_amd64_sysv.s', tmp / 'osub_flag_amd64_sysv.s', tmp / 'osub_ext_amd64_sysv.s']),
+    ('obj', [objs['amd64_sysv'], caddr_big_objs['amd64_sysv'], flag_objs['amd64_sysv'], ext_objs['amd64_sysv']]),
+):
+    exe = tmp / f'osub_run_{mode}'
+    subprocess.run([cc, *[str(p) for p in inps], str(drv), '-o', str(exe)], check=True)
+    subprocess.run([str(exe)], check=True, timeout=5)
+print('[PASS] amd64_anumber_osub: 7 targets (-K, text + --obj), asm & negative controls, Linux host oracle (asm + obj)')
+PY
