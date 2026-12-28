@@ -152,6 +152,10 @@ FAMILY_TEMPLATES: Dict[str, Tuple[str, ...]] = {
         "match_guard_leak_tl_mutex",
         "for_in_guarded_arr_leak",
         "generic_with_lock_trait_source_leak",
+        "dot_move_recv_inherent",
+        "dot_move_recv_trait",
+        "dot_move_recv_generic",
+        "dot_move_recv_undeclared_impl",
     ),
     "control_accept": (
         "unique_bag_mutex_mutate",
@@ -1586,6 +1590,60 @@ def gen_lock_escape(rng: random.Random, p: str, cid: str, tpl: str) -> Generated
             f"fn {p}_adopt[T : {p}_Source](t : T, h : {p}_Holder) -> Unit {{ h.kids.push(t.give()) }}",
             f"fn {p}_fill[T : {p}_Source + Send](t : T) -> Unit {{ {p}_LOCK.with_lock(fn(h) {{ {p}_adopt(t, h) }}) }}",
             f"pub fn {p}_run() -> Unit {{ {p}_fill({p}_Keeper::{{ id: {k} }}) }}",
+        )
+    elif tpl == "dot_move_recv_inherent":
+        src = _join_decls(
+            pay.decls,
+            f"struct {p}_B {{ inner : {ty} }}",
+            f"fn {p}_B::extra(move b : {p}_B) -> Int {{ let _ = Mutex::new(move b); 1 }}",
+            f"pub fn {p}_run() -> Unit {{",
+            f"  let inner = {pay.init}",
+            f"  let b = {p}_B::{{ inner: inner }}",
+            f"  let _ = b.extra()",
+            f"  let _ = {pay.read_int('inner')}",
+            f"}}",
+        )
+    elif tpl == "dot_move_recv_trait":
+        src = _join_decls(
+            pay.decls,
+            f"struct {p}_B {{ inner : {ty} }}",
+            f"trait {p}_T {{ fn extra(move b : Self) -> Int }}",
+            f"impl {p}_T for {p}_B {{ fn extra(move b : {p}_B) -> Int {{ let _ = Mutex::new(move b); 1 }} }}",
+            f"pub fn {p}_run() -> Unit {{",
+            f"  let inner = {pay.init}",
+            f"  let b = {p}_B::{{ inner: inner }}",
+            f"  let _ = b.extra()",
+            f"  let _ = {pay.read_int('inner')}",
+            f"}}",
+        )
+    elif tpl == "dot_move_recv_generic":
+        src = _join_decls(
+            pay.decls,
+            f"struct {p}_B {{ inner : {ty} }}",
+            f"trait {p}_T {{ fn extra(move b : Self) -> Int }}",
+            f"impl {p}_T for {p}_B {{ fn extra(move b : {p}_B) -> Int {{ let _ = Mutex::new(move b); 1 }} }}",
+            f"fn {p}_go[X : {p}_T](x : X) -> Int {{ x.extra() }}",
+            f"pub fn {p}_run() -> Unit {{",
+            f"  let inner = {pay.init}",
+            f"  let b = {p}_B::{{ inner: inner }}",
+            f"  let _ = {p}_go(b)",
+            f"  let _ = {pay.read_int('inner')}",
+            f"}}",
+        )
+    elif tpl == "dot_move_recv_undeclared_impl":
+        src = _join_decls(
+            pay.decls,
+            f"struct {p}_A {{ n : Int }}",
+            f"struct {p}_B {{ inner : {ty} }}",
+            f"trait {p}_T {{ fn m(self : Self) -> Int }}",
+            f"impl {p}_T for {p}_A {{ fn m(self : {p}_A) -> Int {{ self.n }} fn extra(self : {p}_A) -> Int {{ self.n }} }}",
+            f"impl {p}_T for {p}_B {{ fn m(self : {p}_B) -> Int {{ {pay.read_int('self.inner')} }} fn extra(move b : {p}_B) -> Int {{ let _ = Mutex::new(move b); 1 }} }}",
+            f"pub fn {p}_run() -> Unit {{",
+            f"  let inner = {pay.init}",
+            f"  let b = {p}_B::{{ inner: inner }}",
+            f"  let _ = b.extra()",
+            f"  let _ = {pay.read_int('inner')}",
+            f"}}",
         )
     else:  # for_in_guarded_arr_leak
         src = _join_decls(

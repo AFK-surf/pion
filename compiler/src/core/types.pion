@@ -1070,6 +1070,7 @@ pub struct TypeChecker {
   mut late_tys : Map[Int64, Ty]
   mut late_again : Bool
   mut late_pass : Bool
+  mut decl_late_passes : Int
   mut late_decls : Int
   /// The number of diagnostics before the declaration being checked.
   mut decl_diags : Int
@@ -10393,6 +10394,15 @@ fn check_method_call(
           if minfo.decl.is_unsafe {
             tc_require_unsafe(tc, env, sp, "unsafe_call", key)
           }
+          if minfo.decl.params.length() > 0 && minfo.decl.params[0].is_move {
+            let recv_alt = if has_qual_sep(sname) || minfo.decl.params[0].label_kind != 0 { "" } else { key }
+            let eff_recv = if minfo.decl.type_params.length() == 0 && ty_has_unresolved(recv_ty) && minfo.param_tys.length() > 0 {
+              ty_fill_unresolved(recv_ty, minfo.param_tys[0])
+            } else {
+              recv_ty
+            }
+            check_move_recv(tc, env, obj, minfo.decl.params[0], ty_at(minfo.param_tys, 0), eff_recv, key, method_name, args.length(), recv_alt)
+          }
           let facts = alias_facts(env, minfo.decl)
           alias_record_receiver(env, facts, obj, recv_pre)
           let use_named = fn_need_named_resolution(minfo.last_named_or_default_idx >= 1, args)
@@ -11113,6 +11123,9 @@ fn check_method_call(
             if !ty_has_unresolved(refined_recv) && !ty_contains_never(refined_recv) {
               tc.infer_hit.push(refined_recv)
             }
+            if minfo.decl.params.length() > 0 && minfo.decl.params[0].is_move {
+              tc_note_late_move_recv(tc, env, obj, recv_ty, refined_recv)
+            }
           }
           let mret = subst_ty_mask_unbound(minfo.ret_ty, minfo.decl.type_params, subst)
           if tc.record_types {
@@ -11258,6 +11271,9 @@ fn check_method_call(
                   tname + "::" + method_name,
                 )
               }
+              if tinfo.decl.methods[mi].params.length() > 0 && tinfo.decl.methods[mi].params[0].is_move {
+                check_move_recv(tc, env, obj, tinfo.decl.methods[mi].params[0], ty_at(tm.param_tys, 0), recv_ty, "dyn " + tname + "::" + method_name, method_name, args.length(), "")
+              }
               check_trait_call_args(tc, env, tinfo.decl.methods[mi].params, tm.param_tys, 1, args, "dyn " + tname + "::" + method_name, sp, recv=Some(obj), is_unsafe=tinfo.decl.methods[mi].is_unsafe)
               match tm.ret_ty {
                 TNever => tc_mark_never_call(tc, sp)
@@ -11285,6 +11301,12 @@ fn check_method_call(
           if p.rivals != "" {
             tc_err_which_trait(tc, env, sp, recv_ty, p.info.decl.methods[p.at].params, method_name, p.bound, p.rivals)
           }
+          let bparams = p.info.decl.methods[p.at].params
+          if bparams.length() > 0 && bparams[0].is_move {
+            let balt = tc_trait_in_file(tc, p.bound, sp.file)
+            let alt = if balt != "" && bparams[0].label_kind == 0 { balt + "::" + method_name } else { "" }
+            check_move_recv(tc, env, obj, bparams[0], recv_ty, recv_ty, p.bound + "::" + method_name, method_name, args.length(), alt)
+          }
           return check_bound_call(tc, env, tp, p, args, sp, "EMethodCall", 1, recv=Some(obj), recv_pre=recv_pre)
         }
         None => ()
@@ -11294,11 +11316,26 @@ fn check_method_call(
   match if recv_ty is TParam(_) { None } else { tc_pick_impl(tc, ty_base_name(recv_ty), method_name, sp) } {
     Some(p) => {
       let c_trait = p.impl_of.trait_name
+      let iparams = tc_trait_method_params(tc, c_trait, method_name, p.info.decl.params)
       if p.rivals != "" {
-        let params = tc_trait_method_params(tc, p.impl_of.trait_name, method_name, p.info.decl.params)
-        tc_err_which_trait(tc, env, sp, recv_ty, params, method_name, c_trait, p.rivals)
+        tc_err_which_trait(tc, env, sp, recv_ty, iparams, method_name, c_trait, p.rivals)
       }
       if p.several { tc.resolved_trait_methods.set(span_idx_intern_base(tc.span_idx, sp), c_trait) }
+      let mp0 : Option[Param] = if iparams.length() > 0 && iparams[0].is_move {
+        Some(iparams[0])
+      } else if p.info.decl.params.length() > 0 && p.info.decl.params[0].is_move {
+        Some(p.info.decl.params[0])
+      } else {
+        None
+      }
+      match mp0 {
+        Some(mp) => {
+          let talt = tc_trait_in_file(tc, c_trait, sp.file)
+          let alt = if talt != "" && mp.label_kind == 0 { talt + "::" + method_name } else { "" }
+          check_move_recv(tc, env, obj, mp, ty_at(p.info.param_tys, 0), recv_ty, p.impl_of.trait_name + "::" + p.impl_of.target_type + "::" + method_name, method_name, args.length(), alt)
+        }
+        None => ()
+      }
       return check_impl_call(tc, env, p, method_name, args, sp, "EMethodCall", 1, recv=Some(obj), recv_pre=recv_pre)
     }
     None => ()

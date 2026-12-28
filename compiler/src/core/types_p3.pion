@@ -2994,7 +2994,18 @@ fn uniq_is_nullary_variant(tc : TypeChecker, env : Env, e : Expr, ty : Ty) -> Bo
 /// uniquely owned like the operand of `Mutex::new`, since the callee may hand it
 /// to another thread. Where it comes from (`#thread_local` or mutable top-level
 /// state) is checked with the other thread boundaries in `mut_global.pion`.
-fn check_move_arg(tc : TypeChecker, env : Env, e : Expr, p : Param, formal : Ty, t : Ty, fn_name : String) -> Unit {
+fn check_move_arg(
+  tc : TypeChecker,
+  env : Env,
+  e : Expr,
+  p : Param,
+  formal : Ty,
+  t : Ty,
+  fn_name : String,
+  recv_alt~ : String = "",
+  recv_m~ : String = "",
+  recv_rest~ : String = "",
+) -> Unit {
   if t is TError || t is TNever || is_send_ty(tc, t, []) { return }
   // `f(v=x)` for `move v? : T` checks a synthetic `Some(x)`: the written argument is `x`.
   let e = match e {
@@ -3005,13 +3016,15 @@ fn check_move_arg(tc : TypeChecker, env : Env, e : Expr, p : Param, formal : Ty,
   let is_safe_move_fn = is_fn && (match t { TFn(_, ret) => is_send_ty(tc, ret, []); _ => false })
   mg_mark_expr_boundary(tc, expr_span(e), if is_safe_move_fn { MG_MOVE_FN_PARAM_TAG } else { MG_MOVE_PARAM_TAG }, 5)
   let what = "`move` parameter `" + p.name + "` of `" + fn_name + "`"
-  if !ty_has_unresolved(t) {
-    // `Strong` / `Weak` stay on their thread even when uniquely owned.
-    let c = match t {
-      TFn(_, _) => expr_cross_class(tc, env, e, t)
-      _ => boundary_ty_cross_class(tc, t)
-    }
-    if check_cross_class(tc, c, t, expr_span(e), "cannot pass this value to " + what) { return }
+  // `Strong` / `Weak` handles and opaque (`fn`/`dyn`) fields stay rejected even
+  // when another type argument is still unresolved; unknown slots alone wait.
+  let c = match t {
+    TFn(_, _) => if !ty_has_unresolved(t) { expr_cross_class(tc, env, e, t) } else { CROSS_PLAIN }
+    _ => boundary_ty_cross_class(tc, if ty_has_unresolved(t) { ty_default_holes(t) } else { t })
+  }
+  if (!ty_has_unresolved(t) || c != CROSS_PLAIN) &&
+    check_cross_class(tc, c, t, expr_span(e), "cannot pass this value to " + what) {
+    return
   }
   if env.last_expr_send_clo || (!is_fn && uc_settle_expr(tc, env)) { return }
   if is_fn {
@@ -3083,6 +3096,15 @@ fn check_move_arg(tc : TypeChecker, env : Env, e : Expr, p : Param, formal : Ty,
   } else {
     match e {
       EIdent(name, _) | EMove(EIdent(name, _), _) => {
+        let hint = if recv_m != "" && e is EIdent(_, _) {
+          if recv_alt != "" {
+            "call `" + recv_alt + "(move " + name + recv_rest + ")` (or `(move " + name + ")." + recv_m + "(...)`) for an unaliased local, or call it on a freshly created value"
+          } else {
+            "transfer an unaliased local with `(move " + name + ")." + recv_m + "(...)`, or call it on a freshly created value"
+          }
+        } else {
+          "pass a freshly created value or transfer an unaliased local with `move " + name + "`"
+        }
         tc_err(
           tc,
           expr_span(e),
@@ -3090,13 +3112,9 @@ fn check_move_arg(tc : TypeChecker, env : Env, e : Expr, p : Param, formal : Ty,
           "cannot pass non-Send value `" + name + "` to " + what + ": value may be aliased",
           "uniquely owned value or Send",
           ty_to_string(t),
-          tc_not_send_hint(
-            tc,
-            t,
-            "pass a freshly created value or transfer an unaliased local with `move " + name + "`",
-          ),
+          tc_not_send_hint(tc, t, hint),
         )
-        tc_note_missing_move(tc, env, e)
+        if recv_m == "" { tc_note_missing_move(tc, env, e) }
         return
       }
       _ => ()
@@ -3115,10 +3133,126 @@ fn check_move_arg(tc : TypeChecker, env : Env, e : Expr, p : Param, formal : Ty,
     ty_to_string(t),
     if is_fn {
       "pass a closure literal (or an immutable local bound to one) capturing only `Send` values, or a named function"
+    } else if recv_m != "" {
+      if recv_alt != "" {
+        "call it on a freshly created value, or bind an unaliased local and write `" + recv_alt + "(move x" + recv_rest + ")` (or `(move x)." + recv_m + "(...)`)"
+      } else {
+        "call it on a freshly created value, or bind an unaliased local and write `(move x)." + recv_m + "(...)`"
+      }
     } else {
       "pass a freshly created value or transfer an unaliased local with `move`"
     },
   )
+}
+
+///|
+/// Counts unresolved `TError` slots inside `t`.
+fn ty_unresolved_count(t : Ty) -> Int {
+  match t {
+    TError => 1
+    TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) | TChannel(e) | TMutex(e) | TStrong(e) | TWeak(e) =>
+      ty_unresolved_count(e)
+    TResult(o, e) => ty_unresolved_count(o) + ty_unresolved_count(e)
+    TMap(k, v) => ty_unresolved_count(k) + ty_unresolved_count(v)
+    TStruct(_, es) | TEnum(_, es) | TTuple(es) => ty_unresolved_count_arr(es)
+    TFn(ps, r) => ty_unresolved_count_arr(ps) + ty_unresolved_count(r)
+    _ => 0
+  }
+}
+
+///|
+fn ty_unresolved_count_arr(ts : Array[Ty]) -> Int {
+  let mut n = 0
+  for t in ts { n = n + ty_unresolved_count(t) }
+  n
+}
+
+///|
+/// Records a refined type for a dot-call `move` receiver whose check ran with
+/// unresolved slots so `tc_end_decl` rechecks the declaration from creation.
+fn tc_note_late_move_recv(tc : TypeChecker, env : Env, obj : Expr, was : Ty, refined : Ty) -> Unit {
+  if refined is TError || refined is TNever { return }
+  let inner = match obj { EMove(e, _) => e; e => e }
+  let sk = span_idx_intern_base(tc.span_idx, expr_span(obj))
+  let base = match tc.late_tys.get(sk) {
+    Some(prev) if ty_compat(prev, was) => ty_fill_unresolved(was, prev, keep_never=true)
+    _ => was
+  }
+  let full = ty_fill_unresolved(base, refined, keep_never=true)
+  let holes_was = ty_unresolved_count(base)
+  let holes_new = ty_unresolved_count(full)
+  let cls_was = boundary_ty_cross_class(tc, ty_default_holes(base))
+  let cls_new = boundary_ty_cross_class(tc, ty_default_holes(full))
+  let send_was = is_send_ty(tc, base, [])
+  let send_new = is_send_ty(tc, full, [])
+  if !(holes_new < holes_was || cls_new > cls_was || (send_was && !send_new)) { return }
+  tc.late_tys.set(sk, full)
+  tc.late_again = true
+  match inner {
+    EIdent(name, _) => {
+      let si = tc_find_src(tc, env, name)
+      if si >= 0 {
+        let s = tc.hole_srcs[si]
+        let src_sk = span_idx_intern_base(tc.span_idx, expr_span(s.scrut))
+        let mut sty = tc_fill_pat(tc, s.scrut_ty, s.pat, s.bind.name, full, s.each, keep_never=true)
+        match tc.late_tys.get(src_sk) {
+          Some(prev) if ty_compat(prev, sty) => sty = ty_fill_unresolved(sty, prev, keep_never=true)
+          _ => ()
+        }
+        tc.late_tys.set(src_sk, sty)
+      } else {
+        match env_lookup(env, name) {
+          Some(b) if b.decl_span.line > 0 && b.init_span.line > 0 => {
+            let dk = span_idx_lookup_base(tc.span_idx, b.decl_span)
+            if dk >= 0L && (tc.infer_pending.contains(dk) || (!tc.late_pass && b.ty is TError && ty_is_pending_generic(base))) {
+              let b_base = match tc.late_tys.get(dk) {
+                Some(prev) if ty_compat(prev, b.ty) => ty_fill_unresolved(b.ty, prev, keep_never=true)
+                _ => b.ty
+              }
+              let full_b = ty_fill_unresolved(b_base, full, keep_never=true)
+              if !ty_has_unresolved(full_b) && ty_to_string(full_b) != ty_to_string(b_base) {
+                tc.late_tys.set(dk, full_b)
+              }
+            }
+          }
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+}
+
+///|
+/// Checks the receiver `obj` of a dot-call `obj.m(...)` whose first parameter is
+/// `move`. Must run before checking `args` so `env.last_expr_fresh` and deferred
+/// `uc` asks still describe `obj`.
+fn check_move_recv(
+  tc : TypeChecker,
+  env : Env,
+  obj : Expr,
+  p : Param,
+  formal : Ty,
+  t : Ty,
+  fn_name : String,
+  method_name : String,
+  nargs : Int,
+  alt : String,
+) -> Unit {
+  if t is TError || t is TNever || is_send_ty(tc, t, []) { return }
+  let rest = if nargs > 0 { ", ..." } else { "" }
+  if !env.track_unique {
+    if !tc.late_pass { tc.late_again = true }
+    let saved_fresh = env.last_expr_fresh
+    let saved_clo = env.last_expr_send_clo
+    env.last_expr_fresh = false
+    env.last_expr_send_clo = false
+    check_move_arg(tc, env, obj, p, formal, t, fn_name, recv_alt=alt, recv_m=method_name, recv_rest=rest)
+    env.last_expr_fresh = saved_fresh
+    env.last_expr_send_clo = saved_clo
+    return
+  }
+  check_move_arg(tc, env, obj, p, formal, t, fn_name, recv_alt=alt, recv_m=method_name, recv_rest=rest)
 }
 
 ///|
@@ -4021,7 +4155,7 @@ fn ty_may_have_hole(t : Ty) -> Bool {
 }
 
 ///|
-/// `t` with every unknown part taken as `Int` (only for `tc_settle_holes`).
+/// `t` with every unknown part taken as `Int` (`tc_settle_holes` and cross-class checks).
 fn ty_default_holes(t : Ty) -> Ty {
   match t {
     TError => TInt
@@ -4059,7 +4193,7 @@ fn tc_note_hole(tc : TypeChecker, env : Env, expr : Expr, ty : Ty, expected : Op
   if tc.late_tys.length() > 0 {
     match tc_late_ty(tc, env, key, expr_span(expr)) {
       Some(late) if ty_compat(late, ty) => {
-        let full = ty_fill_unresolved(ty, late)
+        let full = ty_fill_unresolved(ty, late, keep_never=true)
         if ty_to_string(full) != ty_to_string(ty) {
           tc.hole_tys.set(key, ty)
           tc_refine_fn_values(tc, env, expr, full, "in a value of type `" + ty_to_string(full) + "`")
@@ -4420,8 +4554,21 @@ fn tc_refine_relay(
   let res = resolve_call_args_impl(None, cf.decl.params, offset, args, cf.decl.name, call_sp)
   let mut ok = !ty_has_container_hole(subst_ty_mask_unbound(cf.ret_ty, tps, cs)) || ty_has_container_hole(exp)
   match recv {
-    Some(obj) if cf.param_tys.length() > 0 =>
-      ok = tc_refine_fn_values_ex(tc, env, obj, subst_ty_mask_unbound(cf.param_tys[0], tps, cs), label, true) && ok
+    Some(obj) if cf.param_tys.length() > 0 => {
+      let r_ty = subst_ty_mask_unbound(cf.param_tys[0], tps, cs)
+      if cf.decl.params.length() > 0 && cf.decl.params[0].is_move {
+        let inner = match obj { EMove(e, _) => e; e => e }
+        let was_opt = match tc_hole_ty(tc, obj) {
+          Some(t) => Some(t)
+          None => tc_hole_ty(tc, inner)
+        }
+        match was_opt {
+          Some(was) => tc_note_late_move_recv(tc, env, obj, was, r_ty)
+          None => ()
+        }
+      }
+      ok = tc_refine_fn_values_ex(tc, env, obj, r_ty, label, true) && ok
+    }
     _ => ()
   }
   let mut i = 0
