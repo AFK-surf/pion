@@ -4115,6 +4115,116 @@ fn li_eq_op_call_name(name : String) -> Bool {
 }
 
 ///|
+fn tc_record_eq_tparams(tc : TypeChecker, env : Env, ty : Ty) -> Unit {
+  if env.fn_key != "" && env.type_params.length() > 0 && ty_has_tparam(ty) {
+    let tps : Array[String] = []
+    collect_eq_tparams_in_ty(tc, ty, tps, Map([]))
+    let mut cti = 0
+    while cti < tps.length() {
+      if str_arr_contains(env.type_params, tps[cti]) {
+        let _ = eq_tparams_add(tc, env.fn_key, tps[cti])
+      }
+      cti = cti + 1
+    }
+    let _ = record_eq_trait_obligations(tc, env.fn_key, ty)
+  }
+}
+
+///|
+fn check_seq_eq_method(
+  tc : TypeChecker,
+  env : Env,
+  ty_name : String,
+  elem : Ty,
+  method_name : String,
+  args : Array[Expr],
+  sp : Span,
+  params : Option[Array[Ty]],
+  push_infer_hit : Bool,
+) -> Ty {
+  let is_iof = method_name == "index_of"
+  let elem_unres = ty_has_unresolved(elem)
+  if !elem_unres {
+    match elem {
+      TError | TNever => ()
+      _ => {
+        tc_let_infer_set_eq_op_method(tc, sp, method_name, elem)
+        tc_record_custom_eq_cross_uses(tc, env.fn_key, elem, sp)
+      }
+    }
+    tc_record_eq_tparams(tc, env, elem)
+    if !eq_comparable(tc, elem) {
+      let ename = ty_to_string(elem)
+      tc_err(
+        tc,
+        sp,
+        "E_TYPE_MISMATCH",
+        "`" + ty_name + "::" + method_name + "` is not supported on non-`Eq` element type `" + ename + "`",
+        "value-comparable type",
+        ename,
+        "derive `Eq` or implement `Eq` for `" + ename + "`",
+      )
+    }
+  } else if !push_infer_hit {
+    tc_record_eq_tparams(tc, env, elem)
+  }
+  if args.length() != tc_method_params1(params, elem) {
+    tc_check_arg_values(tc, env, args, 0)
+    tc_err(
+      tc,
+      sp,
+      "E_ARITY_MISMATCH",
+      "`" + ty_name + "::" + method_name + "` expects 1 argument, found " + args.length().to_string(),
+      "1 arg",
+      args.length().to_string() + " args",
+      "pass a value of type `" + ty_to_string(elem) + "`",
+    )
+  } else {
+    let arg_exp : Option[Ty] = if push_infer_hit && elem_unres { None } else { Some(elem) }
+    let aty = check_expr(tc, env, args[0], arg_exp)
+    if !ty_compat(elem, aty) {
+      tc_err(
+        tc,
+        sp,
+        "E_TYPE_MISMATCH",
+        "`" + ty_name + "::" + method_name + "` element type mismatch",
+        ty_to_string(elem),
+        ty_to_string(aty),
+        "pass a value of type `" + ty_to_string(elem) + "`",
+      )
+    }
+    if elem_unres && !(aty is TNever) {
+      let eq_ty = if ty_has_unresolved(aty) || ty_contains_never(aty) { ty_prefer_concrete(elem, aty) } else { aty }
+      match eq_ty {
+        TError | TNever => ()
+        _ => {
+          tc_let_infer_set_eq_op_method(tc, sp, method_name, eq_ty)
+          tc_record_custom_eq_cross_uses(tc, env.fn_key, eq_ty, sp)
+          if !eq_comparable(tc, eq_ty) {
+            let ename = ty_to_string(eq_ty)
+            tc_err(
+              tc,
+              sp,
+              "E_TYPE_MISMATCH",
+              "`" + ty_name + "::" + method_name + "` is not supported on non-`Eq` element type `" + ename + "`",
+              "value-comparable type",
+              ename,
+              "derive `Eq` or implement `Eq` for `" + ename + "`",
+            )
+          }
+          tc_record_eq_tparams(tc, env, eq_ty)
+        }
+      }
+      if push_infer_hit && !ty_has_unresolved(aty) && !ty_contains_never(aty) {
+        tc.infer_hit.clear()
+        tc.infer_hit.push(aty)
+      }
+    }
+  }
+  if is_iof { TOption(TInt) } else { TBool }
+}
+
+///|
 fn tc_let_infer_set_eq_op_method(tc : TypeChecker, sp : Span, m : String, ty : Ty) -> Unit {
   if !li_eq_op_method_name(m) {
     panic("tc_let_infer_set_eq_op_method: unregistered method `" + m + "`")
@@ -9458,98 +9568,7 @@ fn check_method_call(
         return TImmArray(elem)
       }
       if method_name == "contains" || method_name == "index_of" {
-        let is_iof = method_name == "index_of"
-        if !ty_has_unresolved(elem) {
-          match elem {
-            TError | TNever => ()
-            _ => {
-              tc_let_infer_set_eq_op_method(tc, sp, method_name, elem)
-              tc_record_custom_eq_cross_uses(tc, env.fn_key, elem, sp)
-            }
-          }
-        }
-        if !ty_has_unresolved(elem) && env.fn_key != "" && env.type_params.length() > 0 && ty_has_tparam(elem) {
-          let tps : Array[String] = []
-          collect_eq_tparams_in_ty(tc, elem, tps, Map([]))
-          let mut cti = 0
-          while cti < tps.length() {
-            if str_arr_contains(env.type_params, tps[cti]) {
-              let _ = eq_tparams_add(tc, env.fn_key, tps[cti])
-            }
-            cti = cti + 1
-          }
-          let _ = record_eq_trait_obligations(tc, env.fn_key, elem)
-        }
-        if !ty_has_unresolved(elem) && !eq_comparable(tc, elem) {
-          let ename = ty_to_string(elem)
-          tc_err(
-            tc,
-            sp,
-            "E_TYPE_MISMATCH",
-            "`Array::" + method_name + "` is not supported on non-`Eq` element type `" + ename + "`",
-            "value-comparable type",
-            ename,
-            "derive `Eq` or implement `Eq` for `" + ename + "`",
-          )
-        }
-        if args.length() != tc_method_params1(params, elem) {
-          tc_check_arg_values(tc, env, args, 0)
-          tc_err(
-            tc,
-            sp,
-            "E_ARITY_MISMATCH",
-            "`Array::" + method_name + "` expects 1 argument, found " + args.length().to_string(),
-            "1 arg",
-            args.length().to_string() + " args",
-            "pass a value of type `" + ty_to_string(elem) + "`",
-          )
-        } else {
-          let arg_exp : Option[Ty] = if ty_has_unresolved(elem) { None } else { Some(elem) }
-          let aty = check_expr(tc, env, args[0], arg_exp)
-          if !ty_compat(elem, aty) {
-            tc_err(
-              tc,
-              sp,
-              "E_TYPE_MISMATCH",
-              "`Array::" + method_name + "` element type mismatch",
-              ty_to_string(elem),
-              ty_to_string(aty),
-              "pass a value of type `" + ty_to_string(elem) + "`",
-            )
-          }
-          if ty_has_unresolved(elem) &&
-            !ty_has_unresolved(aty) &&
-            !ty_contains_never(aty) {
-            tc_record_custom_eq_cross_uses(tc, env.fn_key, aty, sp)
-            if !eq_comparable(tc, aty) {
-              let ename = ty_to_string(aty)
-              tc_err(
-                tc,
-                sp,
-                "E_TYPE_MISMATCH",
-                "`Array::" + method_name + "` is not supported on non-`Eq` element type `" + ename + "`",
-                "value-comparable type",
-                ename,
-                "derive `Eq` or implement `Eq` for `" + ename + "`",
-              )
-            }
-            if env.fn_key != "" && env.type_params.length() > 0 && ty_has_tparam(aty) {
-              let tps : Array[String] = []
-              collect_eq_tparams_in_ty(tc, aty, tps, Map([]))
-              let mut cti = 0
-              while cti < tps.length() {
-                if str_arr_contains(env.type_params, tps[cti]) {
-                  let _ = eq_tparams_add(tc, env.fn_key, tps[cti])
-                }
-                cti = cti + 1
-              }
-              let _ = record_eq_trait_obligations(tc, env.fn_key, aty)
-            }
-            tc.infer_hit.clear()
-            tc.infer_hit.push(aty)
-          }
-        }
-        return if is_iof { TOption(TInt) } else { TBool }
+        return check_seq_eq_method(tc, env, "Array", elem, method_name, args, sp, params, true)
       }
       if method_name == "clear" || method_name == "reverse" {
         check_no_args(tc, env, method_name, args, sp)
@@ -9629,66 +9648,7 @@ fn check_method_call(
         return TUnit
       }
       if method_name == "contains" || method_name == "index_of" {
-        let is_iof = method_name == "index_of"
-        if !ty_has_unresolved(elem) {
-          match elem {
-            TError | TNever => ()
-            _ => {
-              tc_let_infer_set_eq_op_method(tc, sp, method_name, elem)
-              tc_record_custom_eq_cross_uses(tc, env.fn_key, elem, sp)
-            }
-          }
-        }
-        if env.fn_key != "" && env.type_params.length() > 0 && ty_has_tparam(elem) {
-          let tps : Array[String] = []
-          collect_eq_tparams_in_ty(tc, elem, tps, Map([]))
-          let mut cti = 0
-          while cti < tps.length() {
-            if str_arr_contains(env.type_params, tps[cti]) {
-              let _ = eq_tparams_add(tc, env.fn_key, tps[cti])
-            }
-            cti = cti + 1
-          }
-          let _ = record_eq_trait_obligations(tc, env.fn_key, elem)
-        }
-        if !ty_has_unresolved(elem) && !eq_comparable(tc, elem) {
-          let ename = ty_to_string(elem)
-          tc_err(
-            tc,
-            sp,
-            "E_TYPE_MISMATCH",
-            "`FixedArray::" + method_name + "` is not supported on non-`Eq` element type `" + ename + "`",
-            "value-comparable type",
-            ename,
-            "derive `Eq` or implement `Eq` for `" + ename + "`",
-          )
-        }
-        if args.length() != tc_method_params1(params, elem) {
-          tc_check_arg_values(tc, env, args, 0)
-          tc_err(
-            tc,
-            sp,
-            "E_ARITY_MISMATCH",
-            "`FixedArray::" + method_name + "` expects 1 argument, found " + args.length().to_string(),
-            "1 arg",
-            args.length().to_string() + " args",
-            "pass a value of type `" + ty_to_string(elem) + "`",
-          )
-        } else {
-          let aty = check_expr(tc, env, args[0], Some(elem))
-          if !ty_compat(elem, aty) {
-            tc_err(
-              tc,
-              sp,
-              "E_TYPE_MISMATCH",
-              "`FixedArray::" + method_name + "` element type mismatch",
-              ty_to_string(elem),
-              ty_to_string(aty),
-              "pass a value of type `" + ty_to_string(elem) + "`",
-            )
-          }
-        }
-        return if is_iof { TOption(TInt) } else { TBool }
+        return check_seq_eq_method(tc, env, "FixedArray", elem, method_name, args, sp, params, false)
       }
       if method_name == "fill" {
         if tc_method_arity(tc, env, recv_ty, method_name, args, sp, tc_method_params1(params, elem), "value") {
@@ -9863,66 +9823,7 @@ fn check_method_call(
         return TArray(elem)
       }
       if method_name == "contains" || method_name == "index_of" {
-        let is_iof = method_name == "index_of"
-        if !ty_has_unresolved(elem) {
-          match elem {
-            TError | TNever => ()
-            _ => {
-              tc_let_infer_set_eq_op_method(tc, sp, method_name, elem)
-              tc_record_custom_eq_cross_uses(tc, env.fn_key, elem, sp)
-            }
-          }
-        }
-        if env.fn_key != "" && env.type_params.length() > 0 && ty_has_tparam(elem) {
-          let tps : Array[String] = []
-          collect_eq_tparams_in_ty(tc, elem, tps, Map([]))
-          let mut cti = 0
-          while cti < tps.length() {
-            if str_arr_contains(env.type_params, tps[cti]) {
-              let _ = eq_tparams_add(tc, env.fn_key, tps[cti])
-            }
-            cti = cti + 1
-          }
-          let _ = record_eq_trait_obligations(tc, env.fn_key, elem)
-        }
-        if !ty_has_unresolved(elem) && !eq_comparable(tc, elem) {
-          let ename = ty_to_string(elem)
-          tc_err(
-            tc,
-            sp,
-            "E_TYPE_MISMATCH",
-            "`ImmArray::" + method_name + "` is not supported on non-`Eq` element type `" + ename + "`",
-            "value-comparable type",
-            ename,
-            "derive `Eq` or implement `Eq` for `" + ename + "`",
-          )
-        }
-        if args.length() != tc_method_params1(params, elem) {
-          tc_check_arg_values(tc, env, args, 0)
-          tc_err(
-            tc,
-            sp,
-            "E_ARITY_MISMATCH",
-            "`ImmArray::" + method_name + "` expects 1 argument, found " + args.length().to_string(),
-            "1 arg",
-            args.length().to_string() + " args",
-            "pass a value of type `" + ty_to_string(elem) + "`",
-          )
-        } else {
-          let aty = check_expr(tc, env, args[0], Some(elem))
-          if !ty_compat(elem, aty) {
-            tc_err(
-              tc,
-              sp,
-              "E_TYPE_MISMATCH",
-              "`ImmArray::" + method_name + "` element type mismatch",
-              ty_to_string(elem),
-              ty_to_string(aty),
-              "pass a value of type `" + ty_to_string(elem) + "`",
-            )
-          }
-        }
-        return if is_iof { TOption(TInt) } else { TBool }
+        return check_seq_eq_method(tc, env, "ImmArray", elem, method_name, args, sp, params, false)
       }
     }
     TMap(kty, vty) => {

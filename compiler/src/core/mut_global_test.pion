@@ -1862,3 +1862,158 @@ test "implicit calls: eq scalar narrowing at overflow col and deferred arg diagn
   assert_true(!ok_o && ds_o.length() > 0 && ds_o[0].code == "E_NOT_SEND", "expected E_NOT_SEND: " + json_o)
   assert_true(ds_o[0].message.contains("LOG_A") && !ds_o[0].message.contains("LOG_B"), "first diag should blame LOG_A: " + ds_o[0].message)
 }
+
+///|
+test "implicit calls: unresolved container eq methods and partial == record IcEqOp" {
+  let header =
+    #|let LOG : Array[Int] = []
+    #|struct S { n : Int }
+    #|impl Eq for S { fn equal(a : S, b : S) -> Bool { LOG.push(a.n); a.n == b.n } }
+    #|struct NoEq { n : Int }
+    #|#derive(Eq) struct Clean { n : Int }
+    #|
+  let body =
+    #|pub fn f() -> Unit { let xs = []; for i in [1, 2] { ignore(i); ignore(xs.contains(S::{ n: 1 })); xs.push(S::{ n: i }) } }
+    #|
+  let generic_body =
+    #|pub fn g[T : Eq](v : T) -> Unit { let xs = []; for i in [1, 2] { ignore(i); ignore(xs.contains(v)); xs.push(v) } }
+    #|pub fn f() -> Unit { g(S::{ n: 1 }) }
+    #|
+  let caller =
+    #|import "dep" as d
+    #|pub fn main(w : World) -> Unit { scope(w, fn(s : Scope) -> Unit { spawn(s, fn() -> Unit { d::f() }) }) }
+    #|
+  let padding =
+    #|pub fn pad1() -> Int { 1 }
+    #|pub fn pad2() -> Int { 2 }
+    #|pub fn pad3() -> Int { 3 }
+    #|pub fn pad4() -> Int { 4 }
+    #|
+  // 8-case matrix: contains/index_of x concrete S / generic T x source / .pionstub.
+  for method in ["contains", "index_of"] {
+    for pair in [("S", body), ("T", generic_body)] {
+      let src = header + pair.1.replace("contains", method) + padding
+      let dep = check_source_files_with_imports("dep", ["dep.pion"], [src], [], true)
+      assert_eq(dep.diagnostics.length(), 0)
+      let stub = emit_pion_stub_ex_tc(dep.pkg, dep.tc, "", "")
+      assert_true(stub.length() > 0, "empty stub for " + method + " " + pair.0)
+      let warm = check_source_files_with_imports("dep", ["dep.pionstub"], [stub], [], true)
+      assert_eq(warm.diagnostics.length(), 0)
+      let mut eqn = 0
+      for k in dep.tc.implicit_calls.keys() {
+        if dep.tc.implicit_calls.get(k) is Some(IcEqOp(_)) { eqn = eqn + 1 }
+      }
+      assert_eq(eqn, 1)
+      for tc in [dep.tc, warm.tc] {
+        assert_true(tc.mut_global_exports.contains("f:f"), "missing mut_global_exports f:f for " + method + " " + pair.0)
+        let app = check_source_files_with_imports("app", ["app.pion"], [caller], [ImportedPkg::{ name: "dep", tc }], true)
+        assert_true(mg_test_has_not_send(app.diagnostics), method + " " + pair.0 + ": " + check_result_to_json(app.diagnostics))
+      }
+    }
+  }
+
+  // Same-package sibling gaps: Array, FixedArray, ImmArray, partial Result, and partial == / !=.
+  let neg_send = [
+    ("arr_empty_direct_contains", "ignore([].contains(S::{ n: 1 }))"),
+    ("arr_empty_direct_iof", "ignore([].index_of(S::{ n: 1 }))"),
+    ("arr_none_contains", "let xs = [None]; ignore(xs.contains(Some(S::{ n: 1 }))); xs.push(Some(S::{ n: 2 }))"),
+    ("arr_none_iof", "let xs = [None]; ignore(xs.index_of(Some(S::{ n: 1 }))); xs.push(Some(S::{ n: 2 }))"),
+    ("arr_none_direct", "ignore([None].contains(Some(S::{ n: 1 })))"),
+    ("arr_ok_s_ok_s", "ignore([Ok(S::{ n: 1 })].contains(Ok(S::{ n: 2 })))"),
+    ("arr_ok_s_err_1", "ignore([Ok(S::{ n: 1 })].contains(Err(1)))"),
+    ("imm_new_contains", "ignore(ImmArray::new().contains(S::{ n: 1 }))"),
+    ("imm_new_iof", "ignore(ImmArray::new().index_of(S::{ n: 1 }))"),
+    ("fixed_from_empty_contains", "ignore(FixedArray::from_array([]).contains(S::{ n: 1 }))"),
+    ("fixed_from_empty_iof", "ignore(FixedArray::from_array([]).index_of(S::{ n: 1 }))"),
+    ("imm_from_empty_contains", "ignore(ImmArray::from_array([]).contains(S::{ n: 1 }))"),
+    ("fixed_make_none_contains", "ignore(FixedArray::make(0, None).contains(Some(S::{ n: 1 })))"),
+    ("imm_make_none_contains", "ignore(ImmArray::make(0, None).contains(Some(S::{ n: 1 })))"),
+    ("imm_make_none_iof", "ignore(ImmArray::make(0, None).index_of(Some(S::{ n: 1 })))"),
+    ("fixed_ok_s_ok_s", "ignore(FixedArray::make(1, Ok(S::{ n: 1 })).contains(Ok(S::{ n: 2 })))"),
+    ("imm_ok_s_ok_s", "ignore(ImmArray::make(1, Ok(S::{ n: 1 })).contains(Ok(S::{ n: 2 })))"),
+    ("eq_err1_ok_s", "let a = Err(1); let b = Ok(S::{ n: 1 }); ignore(a == b)"),
+    ("eq_ok1_err_s", "let a = Ok(1); let b = Err(S::{ n: 1 }); ignore(a != b)"),
+  ]
+  for pair in neg_send {
+    let src = header + "fn f() -> Unit {\n  " + pair.1 + "\n}\npub fn main(w : World) -> Int { scope(w, fn(s : Scope) -> Unit { spawn(s, fn() -> Unit { f() }) }); 0 }\n"
+    let (ok, json, ds) = check_one(src)
+    assert_true(!ok && mg_test_has_not_send(ds), pair.0 + " should fail E_NOT_SEND: " + json)
+  }
+
+  // Mixed partial Result equality reports both E_TYPE_MISMATCH and E_NOT_SEND.
+  let both_src = header + "fn f() -> Unit { let a = Ok(NoEq::{ n: 1 }); let b = Err(S::{ n: 1 }); ignore(a == b) }\npub fn main(w : World) -> Int { scope(w, fn(s : Scope) -> Unit { spawn(s, fn() -> Unit { f() }) }); 0 }\n"
+  let (ok_both, json_both, ds_both) = check_one(both_src)
+  let mut has_mm = false
+  for d in ds_both { if d.code == "E_TYPE_MISMATCH" { has_mm = true } }
+  assert_true(!ok_both && has_mm && mg_test_has_not_send(ds_both), "eq_ok_noneq_err_s: " + json_both)
+
+  let neg_noneq = [
+    ("imm_new_noneq", "ignore(ImmArray::new().contains(NoEq::{ n: 1 }))"),
+    ("fixed_from_empty_noneq", "ignore(FixedArray::from_array([]).contains(NoEq::{ n: 1 }))"),
+    ("imm_from_empty_noneq", "ignore(ImmArray::from_array([]).contains(NoEq::{ n: 1 }))"),
+    ("fixed_make_none_noneq", "ignore(FixedArray::make(0, None).contains(Some(NoEq::{ n: 1 })))"),
+    ("imm_make_none_noneq", "ignore(ImmArray::make(0, None).contains(Some(NoEq::{ n: 1 })))"),
+  ]
+  for pair in neg_noneq {
+    let src = header + "fn f() -> Unit {\n  " + pair.1 + "\n}\npub fn main() -> Int { f(); 0 }\n"
+    let (ok, json, ds) = check_one(src)
+    let mut found = false
+    for d in ds { if d.code == "E_TYPE_MISMATCH" { found = true } }
+    assert_true(!ok && found, pair.0 + " should fail E_TYPE_MISMATCH: " + json)
+  }
+
+  // `Eq::equal` that moves its type parameter to another thread, with a part of the compared type unknown.
+  let boxed =
+    #|struct Box[T] { value : T }
+    #|impl[T] Eq for Box[T] { fn equal(self : Box[T], other : Box[T]) -> Bool { ignore((self, other)); let v : Option[T] = None; let _ = Mutex::new(move v); true } }
+    #|fn nv() -> Option[Never] { None }
+    #|
+  let crossing = [
+    "Ok(a) == Ok(a)", "Err(a) != Err(a)", "(a, None) == (a, None)", "[Ok(a)] == [Ok(a)]", "[Ok(a)].contains(Ok(a))",
+    "[Ok(a)].index_of(Err(1)) is Some(_)", "ImmArray::new().contains(a)", "FixedArray::from_array([]).contains(a)",
+    "ImmArray::make(1, Ok(a)).contains(Ok(a))", "FixedArray::make(1, (a, None)).index_of((a, None)) is Some(_)",
+    "Box::{ value: Ok(h) } == Box::{ value: Ok(h) }", "[Box::{ value: (h, None) }].contains(Box::{ value: (h, None) })",
+    "[(a, None)].contains((a, nv()))",
+  ]
+  for e in crossing {
+    for pair in [("Strong[Int]", false), ("Int", true)] {
+      let (ok, json, ds) = check_one(boxed + "pub fn f(a : Box[" + pair.0 + "], h : " + pair.0 + ") -> Bool { ignore((a, h)); " + e + " }\n")
+      assert_true(ok == pair.1 && (ok || mg_test_has_not_send(ds)), "Box[" + pair.0 + "] in " + e + ": " + json)
+    }
+  }
+
+  // What a comparison asks of `T` holds for a receiver whose element type comes from the argument.
+  for e in ["ImmArray::new().contains(x)", "FixedArray::from_array([]).contains(x)", "FixedArray::make(0, None).contains(Some(x))", "[(x, None)].contains((x, nv()))"] {
+    let g = header + "fn nv() -> Option[Never] { None }\npub fn g[T](x : T) -> Bool { " + e + " }\n"
+    let (ok, json, ds) = check_one(g + "pub fn h() -> Bool { g(NoEq::{ n: 1 }) }\n")
+    assert_true(!ok && ds[0].code == "E_TYPE_MISMATCH", "g(NoEq) with " + e + ": " + json)
+    let (ok_clean, json_clean, _) = check_one(g + "pub fn h() -> Bool { g(Clean::{ n: 1 }) }\n")
+    assert_true(ok_clean, "g(Clean) with " + e + ": " + json_clean)
+  }
+
+  // `Never` inside the argument's type hides nothing; an argument that never returns compares nothing.
+  for pair in [("[(S::{ n: 1 }, None)].contains((S::{ n: 1 }, nv()))", false), ("ImmArray::make(1, (S::{ n: 1 }, None)).contains((S::{ n: 1 }, nv()))", false), ("[Ok(1)].contains(panic(\"x\"))", true)] {
+    let src = header + "fn nv() -> Option[Never] { None }\nfn f() -> Unit { ignore(" + pair.0 + ") }\npub fn main(w : World) -> Int { scope(w, fn(s : Scope) -> Unit { spawn(s, fn() -> Unit { f() }) }); 0 }\n"
+    let (ok, json, ds) = check_one(src)
+    assert_true(ok == pair.1 && (ok || mg_test_has_not_send(ds)), "never in " + pair.0 + ": " + json)
+  }
+
+  // Positive cases: clean Eq types without mut global access remain accepted in spawn.
+  let pos_cases = [
+    "let xs = []; ignore(xs.contains(1)); xs.push(2)",
+    "let xs = []; ignore(xs.index_of(1)); xs.push(2)",
+    "let xs = []; ignore(xs.contains(Clean::{ n: 1 })); xs.push(Clean::{ n: 2 })",
+    "let xs = []; ignore(xs.index_of(Clean::{ n: 1 })); xs.push(Clean::{ n: 2 })",
+    "ignore(ImmArray::new().contains(Clean::{ n: 1 }))",
+    "ignore(FixedArray::from_array([]).contains(Clean::{ n: 1 }))",
+    "ignore(FixedArray::make(0, None).contains(Some(Clean::{ n: 1 })))",
+    "ignore(ImmArray::make(0, None).contains(Some(Clean::{ n: 1 })))",
+    "let a = Err(1); let b = Ok(Clean::{ n: 1 }); ignore(a == b)",
+    "let a = Ok(1); let b = Err(Clean::{ n: 1 }); ignore(a == b)",
+  ]
+  for body_pos in pos_cases {
+    let src = header + "fn f() -> Unit {\n  " + body_pos + "\n}\npub fn main(w : World) -> Int { scope(w, fn(s : Scope) -> Unit { spawn(s, fn() -> Unit { f() }) }); 0 }\n"
+    let (ok, json, _) = check_one(src)
+    assert_true(ok, "positive case rejected: " + body_pos + "\n" + json)
+  }
+}
