@@ -18314,3 +18314,123 @@ test "llbc eval order snapshots non-scalar eq, mut-container pure, into, thread_
   let j_tlbj = slice_str(f_tlbj, f_tlbj.index_of("@pir_endif_"), f_tlbj.length())
   assert_true(j_tlbj.index_of("ceql") >= 0 && j_tlbj.index_of("ceql") < j_tlbj.index_of("LOCAL_TL"), f_tlbj)
 }
+
+///|
+test "as_cstr pins owning slot, survives unpin/restore, blocks moves, and tracks field chains" {
+  let src =
+  #|struct Wrap { s : String }
+  #|fn mk_str(i : Int) -> String { "ac_" + i.to_string() + "_0123456789abcdef" }
+  #|pub fn ac_consume(i : Int) -> Int64 {
+  #|  let s = "ac_c_" + i.to_string() + "_0123456789abcdef"
+  #|  let p = unsafe { s.as_cstr() }
+  #|  let mut sink = s
+  #|  sink = "other"
+  #|  let _ = sink.length()
+  #|  unsafe { ptr_read_f64(p, 0L) }.to_bits()
+  #|}
+  #|pub fn ac_match_unpin(i : Int) -> Int64 {
+  #|  let opt : Option[String] = Some("ac_m_" + i.to_string() + "_0123456789abcdef")
+  #|  let p = match opt {
+  #|    Some(v) => unsafe { v.as_cstr() }
+  #|    None => unsafe { "fallback".as_cstr() }
+  #|  }
+  #|  let mut sink = opt
+  #|  sink = None
+  #|  let _ = match sink { Some(t) => t.length(); None => 0 }
+  #|  unsafe { ptr_read_f64(p, 0L) }.to_bits()
+  #|}
+  #|pub fn ac_bce_loop(xs : Array[Int], i : Int) -> Int64 {
+  #|  let owner = "ac_b_" + i.to_string() + "_0123456789abcdef"
+  #|  let mut p = unsafe { "init_fallback_str".as_cstr() }
+  #|  let mut k = 0
+  #|  let mut sum = 0
+  #|  while k < xs.length() {
+  #|    sum = sum + xs[k]
+  #|    if k == 0 { p = unsafe { owner.as_cstr() } }
+  #|    k = k + 1
+  #|  }
+  #|  let mut sink = owner
+  #|  sink = "overwrite_bce"
+  #|  let _ = sink.length() + sum
+  #|  unsafe { ptr_read_f64(p, 0L) }.to_bits()
+  #|}
+  #|pub fn ac_field_chain(i : Int) -> Int64 {
+  #|  let w = Wrap::{ s: "ac_w_" + i.to_string() + "_0123456789abcdef" }
+  #|  let p = unsafe { w.s.as_cstr() }
+  #|  let mut sink = w
+  #|  sink = Wrap::{ s: "other" }
+  #|  let _ = sink.s.length()
+  #|  unsafe { ptr_read_f64(p, 0L) }.to_bits()
+  #|}
+  #|pub fn ac_mk_temp(i : Int) -> Int64 {
+  #|  let p = unsafe { mk_str(i).as_cstr() }
+  #|  unsafe { ptr_read_f64(p, 0L) }.to_bits()
+  #|}
+  let cr = check_source_files_full("as_cstr_pin", ["ac.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let wrap_ty = TStruct("Wrap", [])
+  let s = LVar("s", TString)
+  let w = LVar("w", wrap_ty)
+  let g = qbe_new(cr.tc, false, false)
+  let f = LFnDef::{
+    key: "ac", pkg: "as_cstr_pin", lean_name: "ac", type_params: [], bounds: [], eq_tparams: [],
+    params: [], ret_ty: TInt, body: LBlock::{ stmts: [], tail: None }, var_tys: Map([]), var_spans: Map([]), callees: [], has_debug_assert: false,
+  }
+  let pe = pir_new_emit(g, lg_new([]), f, false, false, Map([]), Map([]), Map([]), Map([]), Map([]), EMPTY_SPAN, [])
+  pe.ssa_vals.set("s", "%s")
+  pe.ssa_vals.set("w", "%w")
+  pe.mut_vars.set("x", true)
+  pe.slot_tys.set("x", TString)
+  pe.mut_vars.set("m", true)
+  pir_push_rc_scope(pe)
+  qbe_emit_lbl(g, "@start")
+  pir_register_rc_local(pe, "s", TString, "%s")
+  pir_register_rc_local(pe, "w", wrap_ty, "%w")
+  assert_true(pir_try_move_rc_var(pe, "s", TString, 0, []) is Some(_), "s should be movable before as_cstr")
+  assert_true(pir_try_move_rc_var(pe, "w", wrap_ty, 0, []) is Some(_), "w should be movable before as_cstr")
+  let _ = pir_emit_fallible_builtin(pe, "Pion.String.as_cstr", [AVal(s)], TPtr, EMPTY_SPAN)
+  assert_true(!pe.pinned_borrow_anchors.contains("s") && pe.data_ptr_pins.contains("s"), "as_cstr must write data_ptr_pins for s")
+  let _ = pir_emit_fallible_builtin(pe, "Pion.String.as_cstr", [AVal(LField(w, "s", wrap_ty, TString))], TPtr, EMPTY_SPAN)
+  assert_true(!pe.pinned_borrow_anchors.contains("w") && pe.data_ptr_pins.contains("w"), "w.s.as_cstr must pin root w in data_ptr_pins")
+  // Simulate LSMatch unpin and BCE restore.
+  pe.pinned_borrow_anchors.set("s", true)
+  pe.pinned_borrow_anchors.remove("s")
+  pe.pinned_borrow_anchors.set("ephem", true)
+  pir_restore_pinned_anchors(pe, [])
+  assert_true(!pe.pinned_borrow_anchors.contains("ephem"), "restore must drop ephemeral anchor")
+  assert_true(pir_is_pinned_owner(pe, "s") && pir_is_pinned_owner(pe, "w"), "as_cstr pins must survive LSMatch unpin and restore")
+  assert_true(pir_try_move_rc_var(pe, "s", TString, 0, []) is None, "as_cstr pin must block pir_try_move_rc_var on s")
+  assert_true(pir_try_move_rc_var(pe, "w", wrap_ty, 0, []) is None, "w.s.as_cstr pin must block pir_try_move_rc_var on w")
+  let st_let = LSLet("m", TString, s)
+  let st_assign = LSAssign("x", s)
+  assert_true(qbe_let_move_plan(pe, st_let, [st_let], 1, None, []) is None, "as_cstr pin must block let move")
+  assert_true(qbe_let_move_plan(pe, st_assign, [st_assign], 1, None, []) is None, "as_cstr pin must block assign move")
+  let inc = "call $pion_rc_inc"
+  let dec = "call $pion_rc_dec"
+  for is_rel in [false, true] {
+    let raw = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, is_rel, "amd64_sysv").ssa
+    let mtag = if is_rel { "release" } else { "dev" }
+    for fn_name in ["ac_consume", "ac_match_unpin", "ac_bce_loop"] {
+      let fssa = pir_t_extract_fn(raw, fn_name)
+      let owner_reg = pir_t_assign_lhs_reg(fssa, "call $__pion_str_m")
+      assert_true(owner_reg.length() > 0, mtag + " " + fn_name + ": missing owner concat reg\n" + fssa)
+      let read_pos = fssa.index_of(" =d loadd ")
+      let dec_pos = fssa.index_of(dec + "(l " + owner_reg + ")")
+      assert_true(fssa.contains(inc + "(l " + owner_reg + ")"), mtag + " " + fn_name + ": missing rc_inc on " + owner_reg + "\n" + fssa)
+      assert_true(read_pos >= 0 && dec_pos > read_pos, mtag + " " + fn_name + ": rc_dec must follow read on " + owner_reg + "\n" + fssa)
+    }
+    let fwrap = pir_t_extract_fn(raw, "ac_field_chain")
+    let wrap_reg = pir_t_assign_lhs_reg(fwrap, "call $pion_box")
+    assert_true(wrap_reg.length() > 0, mtag + " ac_field_chain: missing Wrap box reg\n" + fwrap)
+    let w_read = fwrap.index_of(" =d loadd ")
+    let w_dec = fwrap.index_of(dec + "(l " + wrap_reg + ")")
+    assert_true(fwrap.contains(inc + "(l " + wrap_reg + ")"), mtag + " ac_field_chain: missing rc_inc on " + wrap_reg + "\n" + fwrap)
+    assert_true(w_read >= 0 && w_dec > w_read, mtag + " ac_field_chain: rc_dec must follow read on " + wrap_reg + "\n" + fwrap)
+    let ftmp = pir_t_extract_fn(raw, "ac_mk_temp")
+    let tmp_reg = pir_t_assign_lhs_reg(ftmp, "call $")
+    assert_true(tmp_reg.length() > 0, mtag + " ac_mk_temp: missing mk_str reg\n" + ftmp)
+    let t_read = ftmp.index_of(" =d loadd ")
+    let t_dec = ftmp.index_of(dec + "(l " + tmp_reg + ")")
+    assert_true(t_read >= 0 && t_dec > t_read, mtag + " ac_mk_temp: temp rc_dec must follow read on " + tmp_reg + "\n" + ftmp)
+  }
+}
