@@ -2723,12 +2723,12 @@ amd64_elf_fn(Fn *fn)
 				if (E0.is_coff)
 					E0.secs[E0.cur_text_sec].relocs[E0.secs[E0.cur_text_sec].nrelocs - 1].is_direct_call = 1;
 				emit_u32(0);
-				w32 = amd64_w32_update(i, w32);
+				w32 = amd64_w32_update(i, w32, fn);
 				rccall = 0;
 				continue;
 			}
 			if (amd64_moveback(b->ins, i, mov64)) {
-				w32 = amd64_w32_update(i, w32);
+				w32 = amd64_w32_update(i, w32, fn);
 				continue;
 			}
 			{
@@ -2738,7 +2738,7 @@ amd64_elf_fn(Fn *fn)
 						strcpy(tailstub, rcstub);
 					else
 						rccall = rc;
-					w32 = amd64_w32_update(i, w32);
+					w32 = amd64_w32_update(i, w32, fn);
 					continue;
 				}
 			}
@@ -2746,11 +2746,11 @@ amd64_elf_fn(Fn *fn)
 			&& req(i->to, i->arg[0]) && (w32 & amd64_gpr_bit(i->to.val)))
 				continue;
 			if (dead[n+1] && (emit_zero_idiom(i, fn) || emit_lea_add(i, fn))) {
-				w32 = amd64_w32_update(i, w32);
+				w32 = amd64_w32_update(i, w32, fn);
 				continue;
 			}
 			emitins(*i, &e);
-			w32 = amd64_w32_update(i, w32);
+			w32 = amd64_w32_update(i, w32, fn);
 			if (i->op != Onop && i->op != Odbgloc)
 				mov64 = amd64_gpcopy(i) ? i : 0;
 		}

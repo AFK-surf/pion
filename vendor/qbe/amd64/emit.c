@@ -970,12 +970,12 @@ emitblk(Blk *b, E *e, Ins *skip, Ins *mov64, int rcstubs, char *tailstub)
 			con = &e->fn->con[i->arg[0].val];
 			fprintf(e->f, "\tcallq %s%s%s\n", T.assym, rcstub,
 				(con->sym.type & SExt) && !T.windows ? "@plt" : "");
-			w32 = amd64_w32_update(i, w32);
+			w32 = amd64_w32_update(i, w32, e->fn);
 			rccall = 0;
 			continue;
 		}
 		if (amd64_moveback(b->ins, i, mov64)) {
-			w32 = amd64_w32_update(i, w32);
+			w32 = amd64_w32_update(i, w32, e->fn);
 			continue;
 		}
 		if (rcstubs) {
@@ -985,7 +985,7 @@ emitblk(Blk *b, E *e, Ins *skip, Ins *mov64, int rcstubs, char *tailstub)
 					strcpy(tailstub, rcstub);
 				else
 					rccall = rc;
-				w32 = amd64_w32_update(i, w32);
+				w32 = amd64_w32_update(i, w32, e->fn);
 				continue;
 			}
 		}
@@ -994,11 +994,11 @@ emitblk(Blk *b, E *e, Ins *skip, Ins *mov64, int rcstubs, char *tailstub)
 			continue;
 		if (dead[n+1] && (emit_zero_idiom(i, e)
 		|| emit_lea_add(i, e))) {
-			w32 = amd64_w32_update(i, w32);
+			w32 = amd64_w32_update(i, w32, e->fn);
 			continue;
 		}
 		emitins(*i, e);
-		w32 = amd64_w32_update(i, w32);
+		w32 = amd64_w32_update(i, w32, e->fn);
 		if (i->op != Onop && i->op != Odbgloc)
 			mov64 = amd64_gpcopy(i) ? i : 0;
 	}

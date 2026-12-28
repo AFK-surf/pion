@@ -1212,6 +1212,8 @@ PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p123_amd64_guarded_exchange/run_e2e.sh
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/rc_mut_borrow_elision/run_e2e.sh" "$PIONC"  # shard 1
 # P102: QBE codegen optimizations (test %r,%r, SIB shl folding + disp32/CAddr guards, short rel8, multi-byte NOP, acc imm32, arm64 stp/ldp).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p102_qbe_codegen_opts/run_e2e.sh" "$PIONC"  # shard 1
+# QBE amd64 shift peepholes (fixed non-zero Kw shift extuw elision, redundant variable shift-count low-bit mask elision).
+PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/qbe_amd64_shift_peepholes/run_e2e.sh" "$PIONC"  # shard 1
 # E2E: `[link.test]` / `[link.test.<os>]` test-only native link sections (direct + transitive, isolated from `pionc build`).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p_link_test_section/run_e2e.sh" "$PIONC"  # shard 0
 # f32 batch lerp / scaled-sum / floor-sum update (Native SIMD + QBE fallback + Wasm32, bit-exact 0-FMA).
